@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_SETTINGS, loadSettings, streamSize } from "./Play";
+import { DEFAULT_SETTINGS, loadSettings, offeredCodecs, streamSize } from "./Play";
 
 describe("play settings", () => {
   it("fall back to the defaults when nothing or garbage is stored", () => {
@@ -24,5 +24,11 @@ describe("stream size", () => {
 
   it("uses a chosen resolution as it is", () => {
     expect(streamSize("2560x1440", screen)).toEqual({ width: 2560, height: 1440 });
+  });
+});
+
+describe("offered codecs", () => {
+  it("leave out AV1, which Chromium refuses from Pixelforge", () => {
+    expect(offeredCodecs(["hevc", "h264", "av1"])).toEqual(["hevc", "h264"]);
   });
 });

@@ -50,6 +50,13 @@ export const DEFAULT_SETTINGS: PlaySettings = {
 };
 
 const STORAGE_KEY = "pyroshine-play";
+
+/** Codecs the menu offers. Chromium refuses Pixelforge's AV1 key frames ("marked as type key but
+ * wasn't a key frame"), though dav1d and Moonlight decode them, so AV1 is not offered until that is
+ * understood; Automatic chooses HEVC or H.264 first anyway. */
+export function offeredCodecs(decodable: BrowserCodec[]): BrowserCodec[] {
+  return decodable.filter((codec) => codec !== "av1");
+}
 const RESOLUTIONS = ["1280x720", "1920x1080", "2560x1440", "3840x2160"];
 const FRAME_RATES = [30, 60, 90, 120, 144];
 
@@ -106,7 +113,7 @@ export function PlayPage() {
         const [decodable, problem] = await Promise.all([loaded.decodableCodecs(), loaded.hdrProblem()]);
         if (!live) return;
         setEngine(loaded);
-        setCodecs(decodable);
+        setCodecs(offeredCodecs(decodable));
         setHdrProblem(problem);
       })
       .catch((error) => live && setEngineError(errorMessage(error)));
@@ -153,7 +160,7 @@ export function PlayPage() {
       bitrateKbps: Math.round(settings.bitrateMbps * 1000),
       audioChannels: Math.min(settings.audioChannels, Math.max(2, speakers)),
       hdr: settings.hdr && serverHdr && !hdrProblem,
-      codec: settings.codec === "auto" ? undefined : settings.codec,
+      codec: settings.codec === "auto" || !codecs.includes(settings.codec) ? undefined : settings.codec,
       rawMouse: settings.rawMouse,
       fullscreen: settings.fullscreen,
       stats: settings.stats,
@@ -249,7 +256,7 @@ export function PlayPage() {
               <TextField
                 select
                 label="Video codec"
-                value={settings.codec}
+                value={settings.codec === "auto" || codecs.includes(settings.codec) ? settings.codec : "auto"}
                 onChange={(event) => setSettings({ codec: event.target.value as PlaySettings["codec"] })}
               >
                 <MenuItem value="auto">Automatic</MenuItem>

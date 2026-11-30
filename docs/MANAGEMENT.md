@@ -75,7 +75,8 @@ browser.
 - **Browsers:** a recent Chrome, Edge or Firefox with WebTransport and
   WebCodecs. The page must be opened as `localhost`/`127.0.0.1` or over HTTPS,
   the only pages browsers allow to stream. Codecs are those both the browser
-  decodes and this GPU encodes (H.264, HEVC, AV1); PyroWave needs Pyrolight.
+  decodes and this GPU encodes (HEVC or H.264; AV1 is not offered yet, as
+  Chromium refuses its key frames); PyroWave needs Pyrolight.
 - **The stream bar:** move the pointer to the top edge (or tap it) for full
   screen, the on-screen controller, the microphone, statistics, **Disconnect**
   (the session keeps running) and **Stop session**. Ctrl+Alt+Shift+Q
