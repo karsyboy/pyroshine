@@ -19,10 +19,10 @@ columns.
  3 files changed, 39 insertions(+), 4 deletions(-)
 
 diff --git a/src/encoder/codec.rs b/src/encoder/codec.rs
-index c33aa70..5c619b9 100644
+index 2ddbca1..69a3c65 100644
 --- a/src/encoder/codec.rs
 +++ b/src/encoder/codec.rs
-@@ -1239,6 +1239,26 @@ pub(crate) fn query_video_caps(
+@@ -1247,6 +1247,26 @@ pub(crate) fn query_video_caps(
      })
  }
  
@@ -49,7 +49,7 @@ index c33aa70..5c619b9 100644
  /// Query capabilities, create the video session, DPB images, command resources,
  /// the encode pipeline and the GOP structure — the ~85% of encoder
  /// initialization that is identical across codecs.
-@@ -1493,8 +1513,8 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
+@@ -1511,8 +1531,8 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
  
      let pipeline = EncodePipeline::new(&PipelineConfig {
          context,

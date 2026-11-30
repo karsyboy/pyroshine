@@ -39,7 +39,7 @@ index 561256b..2be6fe4 100644
                  ash::vk::native::StdVideoAV1ChromaSamplePosition_STD_VIDEO_AV1_CHROMA_SAMPLE_POSITION_UNKNOWN
              },
 diff --git a/src/encoder/h264/session_params.rs b/src/encoder/h264/session_params.rs
-index 1604338..eb2c1cb 100644
+index 9192f62..42bfb0e 100644
 --- a/src/encoder/h264/session_params.rs
 +++ b/src/encoder/h264/session_params.rs
 @@ -92,12 +92,12 @@ impl H264 {
@@ -73,7 +73,7 @@ index 1604338..eb2c1cb 100644
              pHrdParameters: ptr::null(),
          };
 diff --git a/src/encoder/h265/session_params.rs b/src/encoder/h265/session_params.rs
-index d9a8806..b4ea316 100644
+index f9d3a47..ad637ae 100644
 --- a/src/encoder/h265/session_params.rs
 +++ b/src/encoder/h265/session_params.rs
 @@ -123,6 +123,11 @@ impl H265 {

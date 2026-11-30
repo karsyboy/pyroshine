@@ -12,13 +12,13 @@ Subject: [PATCH 02/13] h265: complete Main 4:4:4 profile constraints in cached
  create mode 100644 src/encoder/h265/profile.rs
 
 diff --git a/src/encoder/h265/mod.rs b/src/encoder/h265/mod.rs
-index bf63aba..546691e 100644
+index 21244d4..72cf338 100644
 --- a/src/encoder/h265/mod.rs
 +++ b/src/encoder/h265/mod.rs
-@@ -5,6 +5,7 @@
- //! (`record`), and its VPS/SPS/PPS generation (`session_params`).
+@@ -6,6 +6,7 @@
  
  mod init;
+ mod level;
 +mod profile;
  mod record;
  mod session_params;
@@ -248,7 +248,7 @@ index 0000000..f8ebae5
 +    }
 +}
 diff --git a/src/encoder/h265/session_params.rs b/src/encoder/h265/session_params.rs
-index 4fcd6ce..d9a8806 100644
+index 559f7af..f9d3a47 100644
 --- a/src/encoder/h265/session_params.rs
 +++ b/src/encoder/h265/session_params.rs
 @@ -383,11 +383,16 @@ impl H265 {

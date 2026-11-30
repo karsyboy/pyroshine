@@ -34,10 +34,10 @@ ANV reports no alignment yet codes 8x8-aligned frames.
  6 files changed, 104 insertions(+), 47 deletions(-)
 
 diff --git a/src/encoder/av1/init.rs b/src/encoder/av1/init.rs
-index 7ee8d16..ae2ee6b 100644
+index eb34c55..efe33a5 100644
 --- a/src/encoder/av1/init.rs
 +++ b/src/encoder/av1/init.rs
-@@ -98,6 +98,9 @@ impl Av1 {
+@@ -99,6 +99,9 @@ impl Av1 {
              av1_caps.bidirectional_compound_reference_name_mask
          );
          let common = init.common;
@@ -47,7 +47,7 @@ index 7ee8d16..ae2ee6b 100644
  
          let codec = Av1 {
              frame_num: 0,
-@@ -107,18 +110,14 @@ impl Av1 {
+@@ -108,18 +111,14 @@ impl Av1 {
              single_reference_name_mask: av1_caps.single_reference_name_mask,
              bidirectional_reference_name_mask: av1_caps.bidirectional_compound_reference_name_mask,
              bidirectional_past_count,

@@ -1,7 +1,7 @@
 # Local Pixelforge patches
 
 Base: https://github.com/hgaiser/pixelforge, the revision recorded in
-`../pixelforge-patches/UPSTREAM` (v0.14.0, `49e869d5118ad770a0fc82c299d4cb589130ba11`; published to crates.io without a Git tag, so Cargo pins the commit).
+`../pixelforge-patches/UPSTREAM` (v0.14.1, `b5c20ff981a35901bc40b690dd7b570b55a01182`).
 The crate files Pyroshine builds (`Cargo.toml`, `src/`, `shader/`, license, README,
 changelog) are copied with their BSD-2-Clause license, with `benches/` and `tests/`
 so the crate builds and tests on its own: the manifest names a bench target and
@@ -53,6 +53,12 @@ queue: callers that submit to a context queue themselves must use
 `VideoContext::submit`/`submit2`/`wait_queue_idle`. `invalidate_reference_frames`
 returns whether references were invalidated, and the next frame after an
 invalidation reports `is_recovery_frame`.
+
+Upstream v0.14.1 keeps the H.264 and H.265 DPB within the stream's level
+(`CommonInitRequest::max_dpb_pictures`, measured on the aligned coded extent)
+and aligns the bitstream buffer size to the device. Patch 0003 replaces the
+request's `align_unit` with the device-derived coded extent; the level limit
+reads that same extent, so the rebase only moved context lines.
 
 Upstream v0.14.0 splits instance creation out (`VideoInstance`,
 `VideoContextBuilder::build_on`), so contexts made one after another can share

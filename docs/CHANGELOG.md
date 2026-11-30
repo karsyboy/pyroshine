@@ -14,6 +14,10 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Fixed
+
+- **H.264 and HEVC streams stay within their level.** Pixelforge v0.14.1 sizes the reference picture buffer from the stream's level instead of only from what the GPU allows, so a large reference window no longer raises a stream past level 5.2, which many decoders stop at, and the bitstream buffer is aligned to the device (from upstream Moonshine and Pixelforge, by Hans Gaiser). Pyroshine's own Pixelforge changes are carried forward.
+
 ## [v0.18.9] - 2026-11-24
 
 ### Fixed
