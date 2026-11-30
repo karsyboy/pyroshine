@@ -245,7 +245,7 @@ journalctl -u "pyroshine@$USER" -b -n 100 --no-pager
 ```
 
 Look for the latest **Pyroshine is ready and waiting for connections.** An
-active process may still be waiting for D-Bus or restarting after failure.
+active process may still be running its health check or restarting after failure.
 Desktop login or lingering provides the user's runtime directory/bus.
 Use `sudo journalctl` if needed. See [host troubleshooting](TIPS.md) or
 [application logs](TIPS.md#debug-a-failing-application).

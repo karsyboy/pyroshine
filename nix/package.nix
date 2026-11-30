@@ -103,17 +103,23 @@ rustPlatform.buildRustPackage {
     substituteInPlace $out/share/applications/pyroshine.desktop \
       --replace-fail 'Exec=pyroshine ' "Exec=$out/bin/moonshine "
 
-    # Input-group access + active-seat ACLs for /dev/uinput and /dev/uhid,
-    # picked up by services.udev.packages.
-    install -Dm644 dist/60-moonshine.rules $out/lib/udev/rules.d/60-moonshine.rules
-    # Gives the sandbox's pads to the moonshine group, not the seat's user.
-    install -Dm644 dist/72-moonshine-isolation.rules $out/lib/udev/rules.d/72-moonshine-isolation.rules
+    # Runs a game in gamescope at the client's resolution (see
+    # docs/TIPS.md), also under upstream's name. gamescope itself comes from
+    # the user's PATH.
+    install -Dm755 dist/pyroshine-gamescope $out/bin/pyroshine-gamescope
+    ln -s pyroshine-gamescope $out/bin/moonshine-gamescope
 
-    # Polkit rule that lets the 'moonshine' group hold a block-type sleep
-    # inhibitor (used by the suspend-inhibit tip in docs/TIPS.md). The group itself
-    # is declared in the NixOS module; the rule is referenced from there.
-    install -Dm644 dist/50-moonshine-inhibit-sleep.rules \
-      $out/share/polkit-1/rules.d/50-moonshine-inhibit-sleep.rules
+    # Input-group access + active-seat ACLs for /dev/uinput and /dev/uhid,
+    # and /dev/cuse for the sandbox's uinput proxy; picked up by
+    # services.udev.packages. The same files as the native packages.
+    install -Dm644 dist/60-pyroshine.rules $out/lib/udev/rules.d/60-pyroshine.rules
+    # Gives the sandbox's pads to the pyroshine group, not the seat's user.
+    install -Dm644 dist/72-pyroshine-isolation.rules $out/lib/udev/rules.d/72-pyroshine-isolation.rules
+
+    # Polkit rule that lets the 'pyroshine' group hold a block-type sleep
+    # inhibitor. The group itself is declared in the NixOS module.
+    install -Dm644 dist/50-pyroshine-inhibit-sleep.rules \
+      $out/share/polkit-1/rules.d/50-pyroshine-inhibit-sleep.rules
   '';
 
   postFixup = ''

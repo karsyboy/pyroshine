@@ -183,12 +183,20 @@ async fn wait(requests: &Notify, delay: Duration) -> bool {
 }
 
 async fn supervise(requests: Arc<Notify>) {
-	let connection = match zbus::Connection::session().await {
-		Ok(connection) => connection,
-		Err(error) => {
-			tracing::info!("No session bus ({error}); the desktop tray is not started");
-			return;
-		},
+	// The server starts without waiting for the session bus (a user manager can start after
+	// the service), so keep looking for it.
+	let mut logged = false;
+	let connection = loop {
+		match zbus::Connection::session().await {
+			Ok(connection) => break connection,
+			Err(error) => {
+				if !logged {
+					tracing::info!("No session bus yet ({error}); the desktop tray starts once there is one");
+					logged = true;
+				}
+				wait(&requests, POLL).await;
+			},
+		}
 	};
 	// The session the tray was hidden in; it stays hidden until another.
 	let mut hidden: Option<Desktop> = None;

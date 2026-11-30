@@ -1458,13 +1458,12 @@ fn check_xdg_runtime(report: &mut HealthReport) {
 	}
 }
 
-/// Where the gamepad isolation rule can be installed (the package's and the upstream name).
+/// Where the gamepad isolation rule can be installed: by a native package, a portable install
+/// or Nix (`services.udev.packages` links it under /etc).
 const ISOLATION_RULE_PATHS: &[&str] = &[
 	"/usr/lib/udev/rules.d/72-pyroshine-isolation.rules",
 	"/etc/udev/rules.d/72-pyroshine-isolation.rules",
-	"/usr/lib/udev/rules.d/72-moonshine-isolation.rules",
-	"/etc/udev/rules.d/72-moonshine-isolation.rules",
-	"/run/udev/rules.d/72-moonshine-isolation.rules",
+	"/run/udev/rules.d/72-pyroshine-isolation.rules",
 ];
 
 /// The group that the isolation rule gives the stream's gamepads, and the uinput proxy's CUSE
@@ -1498,7 +1497,7 @@ fn check_sandbox(report: &mut HealthReport) {
 			"Gamepad isolation",
 			"  The rule 72-pyroshine-isolation.rules is not installed. Games in the sandbox see only the stream's \
 			 gamepads, but the desktop's user also gets them.\n  Reinstall the Pyroshine package, or install \
-			 dist/72-moonshine-isolation.rules to /etc/udev/rules.d/ and run `sudo udevadm control --reload`."
+			 dist/72-pyroshine-isolation.rules to /etc/udev/rules.d/ and run `sudo udevadm control --reload`."
 				.into(),
 			elapsed(start),
 		);
@@ -1755,7 +1754,7 @@ fn check_uinput(report: &mut HealthReport) {
 				format!(
 					"  Cannot access /dev/uinput: {e}\n  \
 					 The uinput module is loaded, so this is a permissions problem.\n  \
-					 Ensure the udev rules are installed: /usr/lib/udev/rules.d/60-moonshine.rules\n  \
+					 Ensure the udev rules are installed: /usr/lib/udev/rules.d/60-pyroshine.rules\n  \
 					 And that your user is in the 'input' group: `sudo usermod -aG input $USER`\n  \
 					 Then log out and back in (or reboot)."
 				)
@@ -1764,8 +1763,8 @@ fn check_uinput(report: &mut HealthReport) {
 					"  Cannot access /dev/uinput: {e}\n  \
 					 The uinput kernel module is not loaded.\n  \
 					 Load it now: `sudo modprobe uinput`\n  \
-					 Persistent: the moonshine package ships a modules-load.d drop-in\n  \
-					 (moonshine.conf) that loads it at boot."
+					 Persistent: the pyroshine package ships a modules-load.d drop-in\n  \
+					 (pyroshine.conf) that loads it at boot."
 				)
 			};
 			report.add_warn("uinput", msg, start.elapsed().as_millis() as u64);
@@ -1784,7 +1783,7 @@ fn check_uhid(report: &mut HealthReport) {
 				format!(
 					"  Cannot access /dev/uhid: {e}\n  \
 					 The uhid module is loaded, so this is a permissions problem.\n  \
-					 Ensure the udev rules are installed: /usr/lib/udev/rules.d/60-moonshine.rules\n  \
+					 Ensure the udev rules are installed: /usr/lib/udev/rules.d/60-pyroshine.rules\n  \
 					 And that your user is in the 'input' group: `sudo usermod -aG input $USER`\n  \
 					 Then log out and back in (or reboot)."
 				)
@@ -1793,8 +1792,8 @@ fn check_uhid(report: &mut HealthReport) {
 					"  Cannot access /dev/uhid: {e}\n  \
 					 The uhid kernel module is not loaded.\n  \
 					 Load it now: `sudo modprobe uhid`\n  \
-					 Persistent: the moonshine package ships a modules-load.d drop-in\n  \
-					 (moonshine.conf) that loads it at boot."
+					 Persistent: the pyroshine package ships a modules-load.d drop-in\n  \
+					 (pyroshine.conf) that loads it at boot."
 				)
 			};
 			report.add_warn("uhid", msg, start.elapsed().as_millis() as u64);

@@ -201,7 +201,7 @@ impl ManagementService {
 			let management = management.clone();
 			let shutdown = shutdown.clone();
 			async move {
-				let _ = shutdown.wrap_cancel(dbus::serve(management, management_bus())).await;
+				let _ = shutdown.wrap_cancel(dbus::serve(management, management_bus)).await;
 			}
 		}));
 		tasks.push(tokio::spawn({

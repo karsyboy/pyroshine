@@ -68,7 +68,7 @@ flowchart LR
 
 | Component | Responsibility | Does not own |
 | --- | --- | --- |
-| `src/main.rs` | Load config, start the application library, wait for the user D-Bus session, run host checks, construct services, handle SIGTERM/SIGINT | Session state |
+| `src/main.rs` | Load config, start the application library, run host checks, construct services, handle SIGTERM/SIGINT | Session state |
 | `config.rs` | Deserialize `config.toml` | Runtime reconfiguration |
 | `app_scanner/` | The application catalog: discover Steam, Lutris, Heroic, Bottles, Faugus Launcher and desktop-entry applications, follow their changes, keep stable IDs and visibility choices, render box art | Sessions (a launch copies its entry) |
 | `healthcheck.rs`, `gpu.rs` | Probe GPU, Vulkan, DMA-BUF and encoder profiles; verify the capture and encode devices are the same GPU | Encoding |
@@ -127,7 +127,7 @@ so session completion means every worker has exited and released what it owns.
 
 `src/main.rs` loads or creates the configuration, starts the application
 library (its initial scan runs on the `library` thread while the host checks
-run), waits for the user D-Bus session, then runs the health check. Listeners
+run), then runs the health check without waiting for the user's D-Bus session. Listeners
 start once the initial catalog is published, or after 30 s with the manual
 entries if a scan hangs. `pyroshine healthcheck`
 runs the same checks and exits. `--no-health-check` skips the report but still
@@ -177,9 +177,13 @@ a library or extension name:
 
 The server then constructs, in order, TLS identity, `SessionManager`,
 `ClientManager`, the management service, the RTSP server, the webserver and
-mDNS discovery, and waits for a shutdown signal. The management service is
-optional: failing to connect to the session bus or to own its name is logged
-and the server runs unchanged.
+mDNS discovery, and waits for a shutdown signal. The session bus is optional
+for streaming: the management service connects to it in the background,
+retrying from 1 s up to every 30 s while it is missing (a user manager that
+starts after the service), and gives up only when another process owns its
+name; the tray launcher keeps looking for it every 10 s. Applications take
+their base environment from the user manager when it answers within a timeout,
+otherwise from the server's.
 
 ## Client lifecycle
 

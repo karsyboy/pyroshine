@@ -236,10 +236,6 @@ async fn run() -> Result<(), ()> {
 		app_scanner::service::LibraryPaths::standard(),
 	);
 
-	tracing::debug!("Waiting for D-Bus session bus...");
-	wait_for_dbus().await?;
-	tracing::debug!("D-Bus session bus available.");
-
 	// Run health checks unless the user explicitly disabled them.
 	// If health checks are disabled, we still probe the GPU for supported codecs and HDR support.
 	let (supported_codecs, hdr_supported, dma_buf_supported, gpu_name, encoder_table, health) = if args.no_health_check
@@ -372,37 +368,6 @@ fn init_tracing() {
 		.with(tracing_subscriber::fmt::layer().with_ansi(std::io::stdout().is_terminal()))
 		.with(EnvFilter::try_from_env("MOONSHINE_LOG").unwrap_or_else(|_| EnvFilter::new("error")))
 		.init();
-}
-
-async fn wait_for_dbus() -> Result<(), ()> {
-	let mut terminate =
-		signal(SignalKind::terminate()).map_err(|e| tracing::error!("Failed to bind to SIGTERM signal: {e}"))?;
-	let mut interrupt =
-		signal(SignalKind::interrupt()).map_err(|e| tracing::error!("Failed to bind to SIGINT signal: {e}"))?;
-
-	loop {
-		tokio::select! {
-			_ = terminate.recv() => {
-				tracing::info!("Received SIGTERM while waiting for D-Bus, exiting.");
-				return Err(());
-			},
-			_ = interrupt.recv() => {
-				tracing::info!("Received SIGINT while waiting for D-Bus, exiting.");
-				return Err(());
-			},
-			res = zbus::Connection::session() => {
-				match res {
-					Ok(_conn) => {
-						return Ok(())
-					},
-					Err(e) => {
-						tracing::warn!("Failed to connect to D-Bus session bus: {e}. Retrying in 20 seconds...");
-						tokio::time::sleep(std::time::Duration::from_secs(20)).await;
-					},
-				}
-			}
-		}
-	}
 }
 
 pub struct Moonshine {

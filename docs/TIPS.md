@@ -59,10 +59,10 @@ sudo systemctl start "pyroshine@$USER"
 | Color conversion warning/failure | The GPU converted the check pattern to the listed format with wrong colors, so those profiles are not offered (streams would show wrong colors). This is a Pyroshine or driver bug, not a setting: report it with the check output or **Copy diagnostics**. Meanwhile use the profiles the check still lists, or PyroWave. |
 | Codecs: only PyroWave can stream from this GPU | No encoder for H.264/HEVC/AV1 is usable: the driver has no Vulkan Video encoder (Intel GPUs with Mesa; the **Vulkan** line says why) and VA-API or NVENC is missing or unusable (each profile's reason says which). On Intel, install libva and Intel's media driver (`intel-media-driver`) and restart; otherwise stream with Pyrolight and PyroWave. Moonlight clients are refused with the list of available profiles. See [GPU compatibility](GPU_COMPATIBILITY.md). |
 | Capture/Vulkan device mismatch | The capture and encoder must use the same physical GPU. Follow [GPU selection](CONFIGURATION.md#compositor), using the identities in the error. There is no cross-GPU copy fallback. |
-| Runtime dir / waiting for D-Bus | Use a regular desktop login or enable [lingering](INSTALLATION.md#headless-setup); the packaged wrapper sets the runtime/bus paths. Do not run the server as root. |
+| Runtime dir / no session bus | Use a regular desktop login or enable [lingering](INSTALLATION.md#headless-setup); the packaged wrapper sets the runtime/bus paths. Streaming starts without the session bus, but the tray, `pyroshine pair`/`diag` and Desktop Mode need it. Do not run the server as root. |
 | kcmp(2) blocked/unavailable | A warning when a seccomp filter blocks it or the kernel lacks `CONFIG_CHECKPOINT_RESTORE`: the PyroWave DMA-BUF import cache compares inode numbers instead (Linux 5.3 or later), and streaming works. `kcmp(2)` is preferred because a local process cannot fool it; allow it in the seccomp profile if you can. Any other error is a failure. |
 | PyroWave unavailable | Optional if a conventional codec passes; use H.264/HEVC/AV1. For PyroWave, keep the package's matching library and compatible Pyrolight client; see [PyroWave](PYROWAVE.md). |
-| Sleep inhibit warning | The native/portable service grants the `pyroshine` group; a direct terminal check may lack it. See [sleep inhibition](#prevent-the-host-from-suspending-while-streaming). NixOS uses `moonshine`. |
+| Sleep inhibit warning | The native/portable service grants the `pyroshine` group; a direct terminal check may lack it. See [sleep inhibition](#prevent-the-host-from-suspending-while-streaming). The NixOS module grants it too. |
 | input group warning | Needed for gamepads when logged out; follow [headless setup](INSTALLATION.md#headless-setup). Not required with working active-seat ACLs. |
 
 Passing the standalone check verifies host prerequisites; it does not test an
@@ -109,8 +109,8 @@ Native packages and the portable installer provide input-device rules and load
 `uinput`/`uhid`. If the healthcheck reports missing modules, load them with
 `sudo modprobe uinput uhid`. If they are loaded but access is denied, check the
 installed rules: `/usr/lib/udev/rules.d/60-pyroshine.rules` for native packages,
-`/etc/udev/rules.d/60-pyroshine.rules` for portable installs. The healthcheck's
-inherited `60-moonshine.rules` hint applies to NixOS, not native Pyroshine packages.
+`/etc/udev/rules.d/60-pyroshine.rules` for portable installs; NixOS installs the
+same file through `services.udev.packages`.
 After correcting integration, reload with `sudo udevadm control --reload-rules`
 and `sudo udevadm trigger`, or reboot.
 
@@ -239,9 +239,9 @@ sudo systemctl restart "pyroshine@$USER"
 
 ## Prevent the host from suspending while streaming
 
-The native/portable service grants the `pyroshine` group and inhibits sleep
-automatically during streams. [NixOS](NIXOS.md#headless-input-and-sleep)
-requires membership in `moonshine`. For direct binary launches:
+The native/portable service and the [NixOS](NIXOS.md#headless-input-and-sleep)
+module grant the `pyroshine` group and inhibit sleep automatically during
+streams. For direct binary launches:
 
 ```sh
 sudo usermod -aG pyroshine "$USER"
@@ -299,6 +299,21 @@ sudo nvidia-smi -rgc
 ## Use Gamescope with the client's resolution
 
 Install Gamescope and set the game's Steam launch option:
+
+```sh
+pyroshine-gamescope -- %command%
+```
+
+`pyroshine-gamescope` ships with Pyroshine (also as `moonshine-gamescope`). In a
+stream it runs the game in fullscreen Gamescope at the client's resolution and
+frame rate; outside a stream it runs the game as it is, so the same launch option
+also works on the desktop. Extra Gamescope arguments go before the `--`, for
+example `pyroshine-gamescope --hdr-enabled -- %command%`. For an application's
+`command`, use `["pyroshine-gamescope", "--", "/path/to/game"]`. If the command
+is not found, use its full path: `/usr/bin/pyroshine-gamescope` for the packages,
+`/opt/pyroshine/bin/pyroshine-gamescope` for the portable install.
+
+The wrapper runs this command, which you can also write out yourself to change it:
 
 ```sh
 /usr/bin/gamescope -f -W "$MOONSHINE_CLIENT_WIDTH" -H "$MOONSHINE_CLIENT_HEIGHT" -w "$MOONSHINE_CLIENT_WIDTH" -h "$MOONSHINE_CLIENT_HEIGHT" -r "$MOONSHINE_CLIENT_FRAMERATE" -- %command%

@@ -38,7 +38,7 @@ pub(crate) use launcher::{
 	ExitOutcome, LaunchError, LaunchSpec, STOP_DEADLINE, SandboxedApplication, init_pid, is_running, stop_named,
 };
 
-/// The name suffix of the sandbox's pads. The udev rule (`72-moonshine-isolation.rules`) matches
+/// The name suffix of the sandbox's pads. The udev rule (`72-pyroshine-isolation.rules`) matches
 /// the input nodes by this name: inputtino does not set `phys` for uinput pads, and the DualSense
 /// driver leaves `phys` empty on its input devices (the HID device keeps it, in `HID_PHYS`).
 pub(crate) const NAME_SUFFIX: &str = " (sandbox)";

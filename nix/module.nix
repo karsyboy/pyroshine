@@ -1,7 +1,7 @@
 # NixOS module for the Pyroshine game streaming server.
 #
-# Runs moonshine as a *system* service on behalf of a regular user (upstream's
-# moonshine@.service template, with start-moonshine.sh's env bootstrapping done
+# Runs moonshine as a *system* service on behalf of a regular user (the
+# pyroshine@.service template, with start-pyroshine.sh's env bootstrapping done
 # declaratively), NOT as a systemd user unit: nixos-rebuild switch only manages
 # the lifecycle of system units — user units merely get a daemon-reload — so as
 # a user unit every change (including a new config store path in ExecStart)
@@ -135,13 +135,21 @@ in
     # gamepad/keyboard/mouse.
     services.udev.packages = [ cfg.package ];
 
-    # Group that opt-in users join so the suspend-inhibit polkit rule
-    # (shipped in the package) lets Moonshine hold a block-type sleep
-    # inhibitor. See docs/TIPS.md. The rule itself needs no wiring here: nixpkgs
-    # builds polkit with --datadir=/run/current-system/sw/share and its module
-    # links /share/polkit-1 into the system path, so
-    # share/polkit-1/rules.d/50-moonshine-inhibit-sleep.rules is picked up
-    # from environment.systemPackages above.
+    # Group that the package's udev and polkit rules give the stream's
+    # gamepads, the uinput proxy's /dev/cuse and the block-type sleep
+    # inhibitor to. The service runs with it (SupplementaryGroups below), so
+    # the user does not have to join it: polkit gets the groups of the process
+    # from the D-Bus daemon. See docs/TIPS.md. The polkit rule needs no wiring
+    # here: nixpkgs builds polkit with --datadir=/run/current-system/sw/share
+    # and its module links /share/polkit-1 into the system path, so
+    # share/polkit-1/rules.d/50-pyroshine-inhibit-sleep.rules is picked up
+    # from environment.systemPackages above. Without polkitd, logind refuses
+    # the inhibitor to every process that does not run as root.
+    security.polkit.enable = true;
+    users.groups.pyroshine = { };
+    # Before 0.20 the module used a `moonshine` group, and docs/NIXOS.md told
+    # users to add it to their extraGroups. Keep declaring it so those
+    # configurations still evaluate; nothing grants it any access now.
     users.groups.moonshine = { };
 
     # Virtual input backends used by inputtino (upstream ships this as a
@@ -175,7 +183,7 @@ in
       environment = {
         MOONSHINE_LOG = cfg.logFilter;
         # What the user manager would have provided, set by hand as in
-        # upstream's start-moonshine.sh: the Wayland socket goes in the
+        # start-pyroshine.sh: the Wayland socket goes in the
         # runtime dir, and the apps get the session bus.
         XDG_RUNTIME_DIR = runtimeDir;
         DBUS_SESSION_BUS_ADDRESS = "unix:path=${runtimeDir}/bus";
@@ -187,11 +195,11 @@ in
         # deliberately NOT granted here: the games in the sandbox inherit the
         # service's groups, and `input` would give them every input device.
         # Headless users who want gamepads must add the user to `input`.
-        # `moonshine` gives the service and its games the stream's gamepads and
+        # `pyroshine` gives the service and its games the stream's gamepads and
         # /dev/cuse (the uinput proxy), and lets it keep the computer awake.
         SupplementaryGroups = [
           "video"
-          "moonshine"
+          "pyroshine"
         ];
         Nice = -10;
         IOSchedulingClass = "best-effort";

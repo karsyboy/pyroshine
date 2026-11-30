@@ -24,9 +24,12 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 - **`host_gamepads`** gives an application the computer's own controllers besides the stream's, and **`[sandbox] devices`** adds device nodes to the sandbox (from upstream Moonshine).
 - **Steam's "Switch to Desktop" ends the session.** The default Steam commands now use `-steamos3`, and the sandbox gives Steam a `steamos-session-select` that closes it (from upstream Moonshine, by Martha Augsburger).
 - `moonshine-bench --profile` and `--test-pads`, and a `moonshine-sandbox-test` tool that runs a command in the sandbox without a GPU.
+- **`pyroshine-gamescope`** runs a game in Gamescope at the client's resolution and frame rate, for example as the Steam launch option `pyroshine-gamescope -- %command%`; outside a stream it runs the game as it is. Packages also install it as `moonshine-gamescope` (from upstream Moonshine, by BigDiaB).
 
 ### Fixed
 
+- **Pyroshine starts without waiting for the session bus.** It used to wait for the user's D-Bus session before its health check, retrying every 20 s, so a user manager that started late held up streaming. The management interface and the tray now connect in the background and retry; streaming works meanwhile (from upstream Moonshine, by Hans Gaiser).
+- **NixOS: the module and the packages share one set of rules.** The NixOS service now runs in the `pyroshine` group like the packaged service, installs the packages' udev and polkit rules, and enables polkit, so sleep inhibition works and the health check no longer warns that the stream's gamepads belong to a group the server is not in. A `moonshine` group in `extraGroups` from older instructions is harmless (polkit part from upstream Moonshine).
 - **H.264 and HEVC streams stay within their level.** Pixelforge v0.14.1 sizes the reference picture buffer from the stream's level instead of only from what the GPU allows, so a large reference window no longer raises a stream past level 5.2, which many decoders stop at, and the bitstream buffer is aligned to the device (from upstream Moonshine and Pixelforge, by Hans Gaiser). Pyroshine's own Pixelforge changes are carried forward.
 
 ## [v0.18.9] - 2026-11-24

@@ -10,7 +10,7 @@ use zbus::Connection;
 ///
 /// Moonshine acquires the inhibit on the user's behalf; the `moonshine` group
 /// plus the polkit rule shipped with Moonshine grant the required permission
-/// (see `dist/50-moonshine-inhibit-sleep.rules`).
+/// (see `dist/50-pyroshine-inhibit-sleep.rules`).
 pub(crate) struct SleepInhibitor {
 	_fd: OwnedFd,
 }

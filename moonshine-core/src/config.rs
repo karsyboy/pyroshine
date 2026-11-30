@@ -62,10 +62,10 @@ pub struct Config {
 
 	/// Inhibit system sleep (suspend) while a session is active.
 	///
-	/// Moonshine asks logind to block sleep for the duration of a stream. This
-	/// requires the user to be in the `moonshine` group and the polkit rule
-	/// shipped with Moonshine to be installed (handled by the packages). Set to
-	/// `false` to disable.
+	/// Pyroshine asks logind to block sleep for the duration of a stream. This
+	/// requires the server to run in the `pyroshine` group and the polkit rule
+	/// shipped with Pyroshine to be installed (handled by the packages and the
+	/// NixOS module). Set to `false` to disable.
 	#[serde(default = "default_inhibit_sleep")]
 	pub inhibit_sleep: bool,
 

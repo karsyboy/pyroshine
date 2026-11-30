@@ -33,10 +33,10 @@ Related repositories:
   this preserves compatibility and eases upstream synchronization.
 - Nix also retains the `moonshine` package/executable and `services.moonshine`
   module interface; follow `docs/NIXOS.md` for that integration.
-- `dist/` holds `pyroshine-*` files (used by `nfpm.yaml` and the release
-  workflow) alongside upstream-named `moonshine-*` files, some of which Nix uses
-  (`nix/package.nix`). Check both when changing service, udev or policy
-  integration.
+- `dist/` holds one set of `pyroshine-*` service, udev, polkit and AppArmor
+  files, used by `nfpm.yaml`, the release workflow and Nix (`nix/package.nix`);
+  the Nix module and the packaged service both run in the `pyroshine` group.
+  Upstream's `moonshine-*` copies are not kept.
 - Preserve license notices and attribution.
 
 ## Repository map

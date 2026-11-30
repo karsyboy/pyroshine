@@ -215,7 +215,7 @@ fn wait_for_node(node: &Path) -> Result<(), String> {
 	}
 	if node.exists() {
 		tracing::warn!(
-			"udevd did not process {}: its group and mode may be wrong (is 60-moonshine.rules installed?).",
+			"udevd did not process {}: its group and mode may be wrong (is 60-pyroshine.rules installed?).",
 			node.display()
 		);
 		return Ok(());

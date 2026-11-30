@@ -98,12 +98,14 @@ Nix path.
 
 Lingering is enabled automatically so the user's systemd manager and D-Bus bus
 remain available without a graphical login. For headless gamepads, add `input`
-to the user's groups. For automatic sleep inhibition, add `moonshine`: the
-module declares this group and installs its policy, but does not grant it to
-the service or user automatically.
+to the user's groups. The service runs in the `pyroshine` group, which the
+package's udev and polkit rules use for the stream's gamepads, the sandbox's
+uinput proxy and sleep inhibition, and the module enables polkit; the user does
+not need to join it. A `moonshine` entry in `extraGroups` from older versions
+of this guide is harmless and can be removed.
 
 ```nix
-users.users.alice.extraGroups = [ "input" "moonshine" ];
+users.users.alice.extraGroups = [ "input" ];
 ```
 
 Rebuild, then log out/in; reboot if the already-running user manager retains its

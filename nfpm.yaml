@@ -32,6 +32,15 @@ contents:
     dst: /usr/bin/pyroshine
   - src: ./dist/start-pyroshine.sh
     dst: /usr/bin/start-pyroshine.sh
+  # Runs a game in gamescope at the client's resolution (docs/TIPS.md).
+  - src: ./dist/pyroshine-gamescope
+    dst: /usr/bin/pyroshine-gamescope
+    file_info:
+      mode: 0755
+  # Upstream Moonshine's name for the same wrapper, used in its guides.
+  - src: /usr/bin/pyroshine-gamescope
+    dst: /usr/bin/moonshine-gamescope
+    type: symlink
   - src: ./target/release/libpyrowave-shared.so.1
     dst: /usr/lib/libpyrowave-shared.so.1
   - src: ./dist/60-pyroshine.rules

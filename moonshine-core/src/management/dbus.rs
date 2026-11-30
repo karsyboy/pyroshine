@@ -8,6 +8,7 @@
 //! are the hub's events (see `hub`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use moonshine_management::{BUS_NAME, ManagementError, OBJECT_PATH, UI_BUS_NAME};
@@ -395,33 +396,58 @@ impl ManagementInterface {
 	pub(super) async fn library_changed(emitter: &SignalEmitter<'_>, snapshot: &str) -> zbus::Result<()>;
 }
 
-/// Serve the interface on `bus` and forward hub events as signals until the
-/// connection fails. Failure to connect or to own the name is logged; the
-/// server (and its web interface) keeps running without D-Bus management.
-pub(super) async fn serve(management: Arc<Management>, bus: zbus::Result<zbus::connection::Builder<'static>>) {
+/// The first wait before connecting again to a bus that is not there yet, and the longest.
+const RECONNECT_DELAY: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
+
+/// Serve the interface on the bus that `bus` connects to and forward hub events as signals until
+/// the connection fails. The server never waits for the session bus: it streams without one,
+/// and this connects in the background, trying again while the bus is missing (a user manager
+/// that starts after the service). If another process owns the name, D-Bus management stays
+/// off; the web interface is unaffected either way.
+pub(super) async fn serve(
+	management: Arc<Management>,
+	bus: impl Fn() -> zbus::Result<zbus::connection::Builder<'static>>,
+) {
 	// Subscribe before the name is visible, so no event published after a
 	// client's first read can be missed.
 	let events = management.hub.subscribe();
-	let connection = match bus.and_then(|builder| builder.name(BUS_NAME)).and_then(|builder| {
-		builder.serve_at(
-			OBJECT_PATH,
-			ManagementInterface {
-				management: management.clone(),
+	let mut delay = RECONNECT_DELAY.0;
+	let mut attempts = 0u32;
+	let connection = loop {
+		let connection = match bus().and_then(|builder| builder.name(BUS_NAME)).and_then(|builder| {
+			builder.serve_at(
+				OBJECT_PATH,
+				ManagementInterface {
+					management: management.clone(),
+				},
+			)
+		}) {
+			Ok(builder) => builder.build().await,
+			Err(error) => Err(error),
+		};
+		match connection {
+			Ok(connection) => break connection,
+			Err(error @ zbus::Error::NameTaken) => {
+				tracing::warn!(
+					"Desktop management interface unavailable ({error}): another process owns {BUS_NAME}. \
+					 Pyroshine continues without it; the web management interface is unaffected."
+				);
+				return;
 			},
-		)
-	}) {
-		Ok(builder) => builder.build().await,
-		Err(error) => Err(error),
-	};
-	let connection = match connection {
-		Ok(connection) => connection,
-		Err(error) => {
-			tracing::warn!(
-				"Desktop management interface unavailable ({error}); Pyroshine continues without it. \
-				 The web management interface is unaffected."
-			);
-			return;
-		},
+			Err(error) => {
+				attempts += 1;
+				if attempts == 1 {
+					tracing::warn!(
+						"Desktop management interface unavailable ({error}); Pyroshine streams without it and \
+						 keeps trying to reach the session bus. The web management interface is unaffected."
+					);
+				} else {
+					tracing::debug!("Session bus still unavailable ({error}); trying again in {delay:?}");
+				}
+				tokio::time::sleep(delay).await;
+				delay = (delay * 2).min(RECONNECT_DELAY.1);
+			},
+		}
 	};
 	tracing::info!(
 		name = BUS_NAME,

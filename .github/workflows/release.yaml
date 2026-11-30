@@ -233,7 +233,7 @@ jobs:
            ./dist/pyroshine-modules.conf ./dist/pyroshine-sysusers.conf \
            ./dist/pyroshine@.service ./dist/pyroshine-desktop-guard.service ./dist/pyroshine.desktop \
            ./dist/pyroshine-atomic-update.conf "$STAGE/share/pyroshine/"
-        cp ./dist/pyroshine-install.sh "$STAGE/bin/"
+        cp ./dist/pyroshine-install.sh ./dist/pyroshine-gamescope "$STAGE/bin/"
         cp README.md CONTRIBUTING.md LICENSE "$STAGE/"
         cp -R docs "$STAGE/docs"
         tar --zstd -cf "./pyroshine-${{ needs.validate.outputs.tag }}-linux-amd64.tar.zst" \
