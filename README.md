@@ -70,7 +70,7 @@ pacman repository on Arch Linux / CachyOS:
 | Arch Linux / CachyOS | `pyroshine-*.pkg.tar.zst` | `sudo pacman -U ./pyroshine-[0-9]*.pkg.tar.zst` |
 | Debian / Ubuntu | `pyroshine_*.deb` | `sudo apt install ./pyroshine_*.deb` |
 | Fedora / RHEL | `pyroshine-*.rpm` | `sudo dnf install ./pyroshine-[0-9]*.rpm` |
-| SteamOS / other Linux | `pyroshine-install.sh` | Follow the [portable installation guide](docs/INSTALLATION.md#portable-installer-and-steamos) |
+| Any of these, SteamOS / other Linux | `pyroshine-install.sh` | Picks the method for your system; see the [install script guide](docs/INSTALLATION.md#install-script-and-steamos) |
 | NixOS | Flake / service module | Follow the [NixOS guide](docs/NIXOS.md) |
 
 Every installation is one package with the server, its web management

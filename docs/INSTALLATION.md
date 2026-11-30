@@ -64,20 +64,37 @@ do not start the server or open the firewall.
 
 Continue with [Start → Set up → Pair → Play](../README.md#2-start).
 
-## Portable installer and SteamOS
+## Install script and SteamOS
 
-Run as the normal streaming user with sudo access, curl, tar/zstd and systemd.
-On SteamOS, use Desktop Mode; set a password with `passwd` if sudo needs one.
+`pyroshine-install.sh` installs, upgrades and removes Pyroshine with the method
+that fits the system. Run it as the normal streaming user with sudo access, curl
+and systemd. On SteamOS, use Desktop Mode; set a password with `passwd` if sudo
+needs one.
 
 ```sh
 curl -fsSL https://github.com/karsyboy/pyroshine/releases/latest/download/pyroshine-install.sh -o pyroshine-install.sh
 bash pyroshine-install.sh --no-start --no-healthcheck
 ```
 
-Choose your user; enable lingering for logged-out use. The installer writes the
-server/library to `/opt/pyroshine` and integration to `/etc`. It registers files
-for SteamOS atomic updates when `/etc/atomic-update.conf.d` exists. Compatibility
-with every future SteamOS update is not guaranteed.
+| System | Method | What it installs |
+| --- | --- | --- |
+| Arch Linux, CachyOS and other Arch derivatives | `pacman` | adds the signed [`[pyrowave]` repository](https://github.com/karsyboy/pyrowave-packages#setup) (checking its key fingerprint) and runs `pacman -Syu pyroshine-bin`, or keeps `pyroshine-prerelease-bin` |
+| Debian, Ubuntu and derivatives | `deb` | the release `.deb` |
+| Fedora, RHEL and derivatives | `rpm` | the release `.rpm` |
+| Fedora Atomic (Bazzite, Silverblue, Kinoite) | `ostree` | the release `.rpm`, layered with `rpm-ostree`; reboot to finish |
+| SteamOS and other distributions | `opt` | the portable tarball in `/opt/pyroshine`, integration in `/etc` |
+
+An existing installation keeps its method; `--method` chooses one and
+`--dry-run` only shows the commands. Every download is checked against the
+release's `SHA256SUMS`. Run the script again to upgrade and with `--uninstall`
+to remove Pyroshine. It does not touch a `pyroshine` package installed with
+`pacman -U`, and NixOS uses the [module](NIXOS.md) instead. The script asks
+which user to install for, whether to enable lingering for logged-out use and
+whether to add the user to `input` for headless gamepads.
+
+The `opt` method registers files for SteamOS atomic updates when
+`/etc/atomic-update.conf.d` exists. Compatibility with every future SteamOS
+update is not guaranteed.
 
 Check before starting; fix any `FAIL`, then run:
 

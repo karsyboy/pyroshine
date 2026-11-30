@@ -1,5 +1,29 @@
 #!/usr/bin/env bash
+# Install, upgrade or remove Pyroshine. It picks the installation method for the system it runs on:
+#
+#   pacman  Arch and Arch-based distros: pyroshine-bin from the signed [pyrowave] repository
+#   deb     Debian, Ubuntu and derivatives: the release .deb
+#   rpm     Fedora, RHEL and derivatives: the release .rpm
+#   ostree  Fedora Atomic (Bazzite, Silverblue, Kinoite, ...): the release .rpm, layered
+#   opt     SteamOS and any other distro: the release tarball, unpacked into /opt/pyroshine
+#
+# An existing installation keeps its method. NixOS is not installed by this script: it uses the
+# services.moonshine module (docs/NIXOS.md). Based on upstream Moonshine's moonshine-install.sh.
+#
+# Usage: curl -fsSL https://github.com/karsyboy/pyroshine/releases/latest/download/pyroshine-install.sh | bash
 set -euo pipefail
+
+# The release workflow writes the release tag here. Otherwise the script uses the latest release.
+VERSION="__VERSION__"
+REPO="karsyboy/pyroshine"
+MIN_GLIBC="2.39"   # the glibc of the release build (ubuntu-24.04 in .github/workflows/release.yaml)
+PYROSHINE_HOME="/opt/pyroshine"
+USER="${USER:-$(id -un)}"
+
+# The [pyrowave] pacman repository (github.com/karsyboy/pyrowave-packages).
+PACMAN_REPO_SERVER="https://github.com/karsyboy/pyrowave-packages/releases/download/x86_64"
+PACMAN_REPO_KEY_URL="https://raw.githubusercontent.com/karsyboy/pyrowave-packages/main/keys/pyrowave.asc"
+PACMAN_REPO_KEY="A8054CC188EAE0293E3EA5B509DC88C65239130E"
 
 # --- terminal styling ---
 
@@ -15,13 +39,16 @@ else
   BOLD='' DIM='' CYAN='' GREEN='' YELLOW='' RED='' RESET=''
 fi
 
-trap 'echo -ne "${RESET}"' EXIT
-
 info()  { echo -e "${BOLD}${CYAN}::${RESET} ${BOLD}$*${RESET}"; }
 step()  { echo -e "  ${DIM}->${RESET} $*"; }
 ok()    { echo -e " ${BOLD}${GREEN}✓${RESET} $*"; }
 warn()  { echo -e " ${BOLD}${YELLOW} !${RESET} $*" >&2; }
 die()   { echo -e " ${BOLD}${RED}✗${RESET} $*" >&2; exit 1; }
+
+# When the script is piped into bash, stdin is the script itself. Interactive commands read the
+# terminal instead, or nothing when there is no terminal.
+has_tty() { (</dev/tty true) 2>/dev/null; }
+with_tty() { if has_tty; then "$@" </dev/tty; else "$@" </dev/null; fi; }
 
 prompt() {
   local question="$1" var="$2" default="$3"
@@ -33,10 +60,7 @@ prompt() {
     prompt_str="  ${question} [y/N] "
   fi
 
-  if [[ -t 0 ]]; then
-    read -r -p "$prompt_str" yn
-    yn="${yn:-$default}"
-  elif (</dev/tty true) 2>/dev/null; then
+  if has_tty; then
     read -r -p "$prompt_str" yn </dev/tty
     yn="${yn:-$default}"
   else
@@ -44,17 +68,14 @@ prompt() {
     yn="$default"
   fi
 
-  [[ "$yn" =~ ^[Yy] ]] && eval "$var=true" || eval "$var=false"
+  if [[ "$yn" =~ ^[Yy] ]]; then printf -v "$var" true; else printf -v "$var" false; fi
 }
 
 prompt_text() {
   local question="$1" var="$2" default="$3"
   local val prompt_str="  ${question} [${default}] "
 
-  if [[ -t 0 ]]; then
-    read -r -p "$prompt_str" val
-    val="${val:-$default}"
-  elif (</dev/tty true) 2>/dev/null; then
+  if has_tty; then
     read -r -p "$prompt_str" val </dev/tty
     val="${val:-$default}"
   else
@@ -62,343 +83,613 @@ prompt_text() {
     val="$default"
   fi
 
-  eval "$var=\$val"
+  printf -v "$var" '%s' "$val"
 }
 
 # --- help ---
 
 print_help() {
-  echo "pyroshine-install.sh — install Pyroshine (pyroshine runtime)"
-  echo ""
-  echo "Options:"
-  echo "  --uninstall      Remove pyroshine completely"
-  echo "  --enable         Enable the service on boot (default: prompt)"
-  echo "  --no-enable      Do not enable on boot"
-  echo "  --linger         Enable lingering for headless use (default: prompt)"
-  echo "  --no-linger      Do not enable lingering"
-  echo "  --start          Start the service after install (default: prompt)"
-  echo "  --no-start       Do not start after install"
-  echo "  --healthcheck    Run a health check after install (default: prompt)"
-  echo "  --no-healthcheck Skip the health check"
-  echo "  --user USER      Install for this user (default: current user)"
-  echo "  --help           Show this message"
-  echo ""
-  echo "Run as your normal user. The script will ask for sudo when needed."
+  cat <<EOF
+pyroshine-install.sh — install, upgrade or remove Pyroshine
+
+The script picks the installation method for this system. Run it again to upgrade.
+
+Options:
+  --method METHOD   Use this method: pacman, deb, rpm, ostree or opt (default: detect)
+  --dry-run         Show the method and the commands, but change nothing
+  --uninstall       Remove Pyroshine completely
+  --enable          Enable the service on boot (default: prompt)
+  --no-enable       Do not enable on boot
+  --linger          Enable lingering for headless use (default: prompt)
+  --no-linger       Do not enable lingering
+  --input-group     Add the user to the input group, for gamepads when headless (default: prompt)
+  --no-input-group  Do not change the user's groups
+  --start           Start the service after install (default: prompt)
+  --no-start        Do not start after install
+  --healthcheck     Run a health check after install (default: prompt)
+  --no-healthcheck  Skip the health check
+  --user USER       Install for this user (default: current user)
+  --help            Show this message
+
+Run as your normal user. The script asks for sudo when needed.
+EOF
   exit 0
 }
 
-[[ "${1:-}" == "--help" ]] || [[ "${1:-}" == "-h" ]] && print_help
+# --- system detection ---
 
-# --- guards ---
+# shellcheck disable=SC1091
+os_field() { ( . /etc/os-release 2>/dev/null; eval "printf '%s' \"\${$1:-}\"" ); }
+OS_ID="$(os_field ID)"
+OS_LIKE="$(os_field ID_LIKE)"
+OS_NAME="$(os_field PRETTY_NAME)"
+OS_NAME="${OS_NAME:-${OS_ID:-this system}}"
 
-if [[ $EUID -eq 0 ]]; then
-  die "do not run with sudo. Run as your normal user."
-fi
+# True when the distro is, or derives from, one of the given IDs.
+os_is() {
+  local id
+  for id in "$@"; do
+    [[ " $OS_ID $OS_LIKE " == *" $id "* ]] && return 0
+  done
+  return 1
+}
 
-USER="$USER"
+is_ostree() { [[ -e /run/ostree-booted ]]; }
 
-if [[ "$(uname -m)" != "x86_64" ]]; then
-  die "pyroshine only supports x86_64"
-fi
+# The [pyrowave] package that is installed: the stable or the prerelease channel.
+pacman_package() {
+  local package
+  for package in pyroshine-bin pyroshine-prerelease-bin; do
+    if pacman -Q "$package" &>/dev/null; then
+      echo "$package"
+      return
+    fi
+  done
+}
 
-if ! command -v sudo &>/dev/null; then
-  die "sudo not found"
-fi
-
-# --- parse args ---
-
-UNINSTALL=false
-ENABLE_ON_BOOT=""
-LINGER=""
-START_NOW=""
-HEALTHCHECK=""
-TARGET_USER=""
-
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --uninstall) UNINSTALL=true; shift ;;
-    --enable) ENABLE_ON_BOOT=true; shift ;;
-    --no-enable) ENABLE_ON_BOOT=false; shift ;;
-    --linger) LINGER=true; shift ;;
-    --no-linger) LINGER=false; shift ;;
-    --start) START_NOW=true; shift ;;
-    --no-start) START_NOW=false; shift ;;
-    --healthcheck) HEALTHCHECK=true; shift ;;
-    --no-healthcheck) HEALTHCHECK=false; shift ;;
-    --user) TARGET_USER="$2"; shift 2 ;;
-    *) die "unknown option: $1" ;;
-  esac
-done
-
-# --- uninstall ---
-
-if [[ "$UNINSTALL" == "true" ]]; then
-  info "Uninstalling pyroshine"
-
-  if systemctl is-active --quiet "pyroshine@${USER}" 2>/dev/null; then
-    step "Stopping pyroshine@${USER}.service..."
-    sudo systemctl stop "pyroshine@${USER}" || true
+# The method of an existing installation, if any.
+installed_method() {
+  if [[ -x "${PYROSHINE_HOME}/bin/pyroshine" ]]; then
+    echo opt
+  elif command -v pacman &>/dev/null && [[ -n "$(pacman_package)" ]]; then
+    echo pacman
+  elif is_ostree && rpm-ostree status 2>/dev/null | grep -qE '(^|[[:space:]])pyroshine(-[0-9][^[:space:]]*)?([[:space:]]|$)'; then
+    echo ostree
+  elif command -v dpkg-query &>/dev/null && dpkg-query -W -f='${Status}' pyroshine 2>/dev/null | grep -q 'install ok installed'; then
+    echo deb
+  elif ! is_ostree && command -v rpm &>/dev/null && rpm -q pyroshine &>/dev/null; then
+    echo rpm
   fi
+}
 
-  if systemctl is-enabled --quiet "pyroshine@${USER}" 2>/dev/null; then
-    step "Disabling pyroshine@${USER}.service..."
-    sudo systemctl disable "pyroshine@${USER}" || true
+# Other pacman packages that this script must not touch: the release's own .pkg.tar.zst installed
+# with `pacman -U` (named pyroshine), or a package you built yourself.
+foreign_package() {
+  if command -v pacman &>/dev/null; then
+    # Not 'pacman -Q pyroshine': that also finds pyroshine-bin, which provides pyroshine.
+    pacman -Qq 2>/dev/null | grep -xE 'pyroshine|pyroshine-git' | head -n1 || true
   fi
+}
 
-  # The guard is a user unit independent of the server. Restore before removal.
-  if systemctl --user cat pyroshine-desktop-guard.service >/dev/null 2>&1; then
-    systemctl --user stop pyroshine-desktop-guard.service || die "Restore Desktop Mode before uninstalling."
+system_method() {
+  if [[ "$OS_ID" == "nixos" ]]; then echo nixos
+  elif [[ "$OS_ID" == "steamos" ]]; then echo opt          # read-only Arch: use /opt, not pacman
+  elif is_ostree; then echo ostree
+  elif os_is arch; then echo pacman
+  elif os_is debian ubuntu; then echo deb
+  elif os_is fedora rhel centos; then echo rpm
+  else echo opt
   fi
-  step "Removing files..."
-  sudo rm -rf /opt/pyroshine
-  sudo rm -f /etc/systemd/system/pyroshine@.service
-  sudo rm -f /etc/systemd/user/pyroshine-desktop-guard.service
-  sudo rm -f /etc/udev/rules.d/60-pyroshine.rules
-  sudo rm -f /etc/udev/rules.d/72-pyroshine-isolation.rules
-  if [[ -f /etc/apparmor.d/pyroshine ]]; then
-    sudo rm -f /etc/apparmor.d/pyroshine
-    printf pyroshine | sudo tee /sys/kernel/security/apparmor/.remove >/dev/null 2>&1 || true
-  fi
-  sudo rm -f /etc/modules-load.d/pyroshine.conf
-  sudo rm -f /etc/sysusers.d/pyroshine.conf
-  sudo rm -f /etc/vulkan/implicit_layer.d/VkLayer_pyroshine_wsi.json
-  sudo rm -f /etc/polkit-1/rules.d/50-pyroshine-inhibit-sleep.rules
-  sudo rm -f /etc/profile.d/pyroshine.sh
-  sudo rm -f /etc/atomic-update.conf.d/pyroshine.conf
-  sudo rm -f /usr/local/share/applications/pyroshine.desktop
-  systemctl --user daemon-reload || true
-  sudo systemctl daemon-reload || true
-  sudo udevadm control --reload || true
-
-  ok "pyroshine uninstalled"
-  exit 0
-fi
+}
 
 # --- download ---
 
-VERSION="__VERSION__"
-if [[ "$VERSION" == "__VERSION__" ]]; then
-  info "Resolving latest release"
-  VERSION=$(curl -fsSL "https://api.github.com/repos/karsyboy/pyroshine/releases/latest" \
-    | grep -oP '"tag_name":\s*"\K[^"]+')
-  if [[ -z "$VERSION" ]]; then
-    die "could not resolve latest version from GitHub API"
-  fi
-fi
+need_curl() { command -v curl &>/dev/null || die "curl not found. Install curl first."; }
 
-info "Installing Pyroshine ${VERSION}"
-
-URL="https://github.com/karsyboy/pyroshine/releases/download/${VERSION}/pyroshine-${VERSION}-linux-amd64.tar.zst"
-step "Downloading ${DIM}${URL}${RESET}"
-TMPFILE="$(mktemp)"
-curl -fsSL --retry 3 -o "$TMPFILE" "$URL"
-
-SIZE=$(du -h "$TMPFILE" | cut -f1)
-step "Downloaded (${SIZE})"
-
-step "Extracting..."
-TMPDIR="$(mktemp -d)"
-tar --zstd -xf "$TMPFILE" -C "$TMPDIR"
-S="$TMPDIR/pyroshine"
-
-echo ""
-
-# --- prompts ---
-
-if [[ -z "$TARGET_USER" ]]; then
-  prompt_text "Install for which user?" TARGET_USER "$USER"
-fi
-USER="$TARGET_USER"
-
-USER_UID=$(id -u "$USER" 2>/dev/null || true)
-if [[ -z "${USER_UID:-}" ]]; then
-  die "user '$USER' does not exist"
-fi
-
-if loginctl show-user "$USER" -p Linger 2>/dev/null | grep -q "Linger=yes"; then
-  LINGER_NEEDED=false
-  step "Linger already enabled for ${USER}"
-else
-  LINGER_NEEDED=true
-fi
-
-echo ""
-
-if [[ -z "$ENABLE_ON_BOOT" ]]; then
-  prompt "Enable on boot?" ENABLE_ON_BOOT Y
-fi
-
-if $LINGER_NEEDED && [[ -z "$LINGER" ]]; then
-  prompt "Run while logged out?" LINGER Y
-elif [[ -z "$LINGER" ]]; then
-  LINGER=false
-fi
-
-if [[ -z "$START_NOW" ]]; then
-  prompt "Start now?" START_NOW Y
-fi
-
-if [[ -z "$HEALTHCHECK" ]]; then
-  prompt "Run health check?" HEALTHCHECK Y
-fi
-
-# Restore any active desktop before replacing the executable or its guard unit.
-systemctl --user stop pyroshine-desktop-guard.service 2>/dev/null || {
-  if systemctl --user is-active --quiet pyroshine-desktop-guard.service; then
-    die "Cannot stop the desktop guard; restore Desktop Mode before upgrading."
+resolve_version() {
+  if [[ "$VERSION" == "__VERSION__" ]]; then
+    need_curl
+    step "Resolving the latest release..."
+    VERSION=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
+      | grep -oP '"tag_name":\s*"\K[^"]+' || true)
+    [[ -n "$VERSION" ]] || die "could not resolve the latest version from the GitHub API"
   fi
 }
 
-# --- build and run privileged commands ---
-
-PYROSHINE_HOME="/opt/pyroshine"
-
-CMDS=(
-  # Stop existing service
-  "systemctl stop 'pyroshine@${USER}' 2>/dev/null || true"
-
-  # Create directories
-  "mkdir -p '${PYROSHINE_HOME}/bin'"
-  "mkdir -p /etc/udev/rules.d"
-  "mkdir -p /etc/modules-load.d"
-  "mkdir -p /etc/sysusers.d"
-  "mkdir -p /etc/polkit-1/rules.d"
-  # Deploy pyroshine binary
-  "cp '${S}/bin/pyroshine' '${PYROSHINE_HOME}/bin/pyroshine'"
-  "chmod 755 '${PYROSHINE_HOME}/bin/pyroshine'"
-
-  # Remove presentation-layer artifacts left by previous portable releases.
-  "rm -f '${PYROSHINE_HOME}/lib/libmoonshine_wsi.so'"
-  "rm -f /etc/vulkan/implicit_layer.d/VkLayer_pyroshine_wsi.json /etc/vulkan/implicit_layer.d/VkLayer_moonshine_wsi.json"
-
-  # Deploy PyroWave encoder library
-  "mkdir -p '${PYROSHINE_HOME}/lib'"
-  # API 1.0 moved the soname to .so.1; drop the previous release's library.
-  "rm -f '${PYROSHINE_HOME}/lib/libpyrowave-shared.so.0'"
-  "cp '${S}/lib/libpyrowave-shared.so.1' '${PYROSHINE_HOME}/lib/libpyrowave-shared.so.1'"
-  "chmod 755 '${PYROSHINE_HOME}/lib/libpyrowave-shared.so.1'"
-
-  # Deploy the web management interface (served by pyroshine from share/)
-  "rm -rf '${PYROSHINE_HOME}/share/pyroshine/web'"
-  "mkdir -p '${PYROSHINE_HOME}/share/pyroshine'"
-  "cp -R '${S}/share/pyroshine/web' '${PYROSHINE_HOME}/share/pyroshine/web'"
-
-  # Deploy the install script itself for future upgrades/uninstall
-  "cp '${S}/bin/pyroshine-install.sh' '${PYROSHINE_HOME}/bin/pyroshine-install.sh'"
-  "chmod 755 '${PYROSHINE_HOME}/bin/pyroshine-install.sh'"
-
-  # Deploy start script with path patched
-  "sed -e 's|/usr/bin/pyroshine|${PYROSHINE_HOME}/bin/pyroshine|g' -e '/set -e/a export LD_LIBRARY_PATH=\"${PYROSHINE_HOME}/lib:\${LD_LIBRARY_PATH:-}\"' '${S}/share/pyroshine/start-pyroshine.sh' > '${PYROSHINE_HOME}/start-pyroshine.sh'"
-  "chmod 755 '${PYROSHINE_HOME}/start-pyroshine.sh'"
-
-  # Deploy service unit with path patched
-  "sed 's|/usr/bin/start-pyroshine.sh|${PYROSHINE_HOME}/start-pyroshine.sh|' '${S}/share/pyroshine/pyroshine@.service' > /etc/systemd/system/pyroshine@.service"
-
-  # The user-session guard runs outside the streaming server's cgroup.
-  "mkdir -p /etc/systemd/user"
-  "sed 's|/usr/bin/pyroshine|${PYROSHINE_HOME}/start-pyroshine.sh|' '${S}/share/pyroshine/pyroshine-desktop-guard.service' > /etc/systemd/user/pyroshine-desktop-guard.service"
-
-  # Deploy udev rules
-  "cp '${S}/share/pyroshine/60-pyroshine.rules' /etc/udev/rules.d/60-pyroshine.rules"
-  "cp '${S}/share/pyroshine/72-pyroshine-isolation.rules' /etc/udev/rules.d/72-pyroshine-isolation.rules"
-
-  # The AppArmor profile, which lets the application sandbox use user namespaces (Ubuntu). It
-  # names the binary by its path, so point it at the copy here.
-  "if [[ -d /etc/apparmor.d ]]; then sed 's|/usr/bin/pyroshine|${PYROSHINE_HOME}/bin/pyroshine|' '${S}/share/pyroshine/pyroshine.apparmor' > /etc/apparmor.d/pyroshine; fi"
-
-  # Deploy modules-load config
-  "cp '${S}/share/pyroshine/pyroshine-modules.conf' /etc/modules-load.d/pyroshine.conf"
-
-  # Deploy sysusers config
-  "cp '${S}/share/pyroshine/pyroshine-sysusers.conf' /etc/sysusers.d/pyroshine.conf"
-
-  # Deploy polkit sleep-inhibit rules
-  "cp '${S}/share/pyroshine/50-pyroshine-inhibit-sleep.rules' /etc/polkit-1/rules.d/50-pyroshine-inhibit-sleep.rules"
-
-  # Create profile.d for PATH
-  "echo 'export PATH=\"\${PATH}:${PYROSHINE_HOME}/bin\"' > /etc/profile.d/pyroshine.sh"
-
-  # Preserve /etc integration across SteamOS atomic updates
-  "if [[ -d /etc/atomic-update.conf.d ]]; then cp '${S}/share/pyroshine/pyroshine-atomic-update.conf' /etc/atomic-update.conf.d/pyroshine.conf; fi"
-
-  # Reload systemd
-  "systemctl daemon-reload"
-
-  # Apply sysusers (creates pyroshine group)
-  "systemd-sysusers || true"
-
-  # Load kernel modules before the udev trigger, so the rules also apply to their nodes
-  "modprobe uinput || true"
-  "modprobe uhid || true"
-  "modprobe cuse || true"
-
-  # Reload udev rules
-  "udevadm control --reload || true"
-  "udevadm trigger || true"
-
-  # Load the AppArmor profile
-  "if [[ -f /etc/apparmor.d/pyroshine && -d /sys/kernel/security/apparmor ]] && command -v apparmor_parser &>/dev/null; then apparmor_parser -r -W /etc/apparmor.d/pyroshine || true; fi"
-
-  # Reload polkit
-  "systemctl reload-or-restart polkit.service || true"
-)
-
-CMDS+=(
-  # Application-menu entry for the web interface. The server shows the tray
-  # itself in desktop sessions.
-  "mkdir -p /usr/local/share/applications"
-  "sed 's|^Exec=pyroshine |Exec=${PYROSHINE_HOME}/bin/pyroshine |' '${S}/share/pyroshine/pyroshine.desktop' > /usr/local/share/applications/pyroshine.desktop"
-)
-
-if $LINGER_NEEDED && [[ "$LINGER" == "true" ]]; then
-  CMDS+=("loginctl enable-linger '${USER}' || true")
-fi
-
-if [[ "$HEALTHCHECK" == "true" ]]; then
-  CMDS+=("echo ''")
-  CMDS+=("echo ':: Running health check'")
-  CMDS+=("systemd-run --quiet --wait --pipe -p 'User=${USER}' -p 'SupplementaryGroups=pyroshine' -p 'DeviceAllow=/dev/uinput rw' -p 'DeviceAllow=/dev/uhid rw' -p 'DeviceAllow=char-drm rw' -p 'DeviceAllow=char-nvidia rw' -p 'DeviceAllow=char-nvidia-uvm rw' '${PYROSHINE_HOME}/start-pyroshine.sh' healthcheck || true")
-fi
-
-if [[ "$ENABLE_ON_BOOT" == "true" ]] || [[ "$START_NOW" == "true" ]]; then
-  if [[ "$ENABLE_ON_BOOT" == "true" ]] && [[ "$START_NOW" == "true" ]]; then
-    CMDS+=("systemctl enable --now 'pyroshine@${USER}'")
-  elif [[ "$ENABLE_ON_BOOT" == "true" ]]; then
-    CMDS+=("systemctl enable 'pyroshine@${USER}'")
-  else
-    CMDS+=("systemctl start 'pyroshine@${USER}'")
+# Download the release's SHA256SUMS into $WORKDIR once.
+fetch_sums() {
+  [[ -f "$WORKDIR/SHA256SUMS" ]] && return
+  need_curl
+  if ! curl -fsSL --retry 3 -o "$WORKDIR/SHA256SUMS" "https://github.com/${REPO}/releases/download/${VERSION}/SHA256SUMS"; then
+    rm -f "$WORKDIR/SHA256SUMS"
+    die "could not download SHA256SUMS for ${VERSION}"
   fi
-fi
+}
 
-echo ""
-echo -e "  ${DIM}The following commands will be run with sudo:${RESET}"
-echo ""
-for cmd in "${CMDS[@]}"; do
-  echo "  $cmd"
-done
-echo ""
+# The release asset whose name matches the extended regex $1, from SHA256SUMS. Package file names
+# carry the packager's version spelling (a prerelease is not spelled alike in .deb and .rpm), so
+# they are looked up rather than built.
+asset_matching() {
+  fetch_sums
+  local sum name found=""
+  while read -r sum name; do
+    name="${name#\*}"
+    name="${name#./}"
+    if [[ "$name" =~ $1 ]]; then
+      [[ -z "$found" ]] || die "SHA256SUMS of ${VERSION} lists more than one asset matching $1"
+      found="$name"
+    fi
+  done <"$WORKDIR/SHA256SUMS"
+  [[ -n "$found" ]] || die "release ${VERSION} has no asset matching $1"
+  echo "$found"
+}
 
-sudo bash -c "$(printf '%s\n' "${CMDS[@]}")"
+# Download a release asset into $WORKDIR and verify it against the release's SHA256SUMS.
+fetch() {
+  local asset="$1" base="https://github.com/${REPO}/releases/download/${VERSION}"
+  need_curl
+  fetch_sums
 
-# Cleanup temp files
-rm -rf "$TMPDIR" "$TMPFILE"
+  step "Downloading ${DIM}${base}/${asset}${RESET}"
+  curl -fsSL --retry 3 -o "$WORKDIR/$asset" "$base/$asset" || die "could not download ${asset}"
 
-ok "Pyroshine ${VERSION} installed"
+  local line="" sum name
+  while read -r sum name; do
+    name="${name#\*}"
+    [[ "${name#./}" == "$asset" ]] && line="$sum  $asset"
+  done <"$WORKDIR/SHA256SUMS"
+  [[ -n "$line" ]] || die "SHA256SUMS has no checksum for ${asset}"
+  (cd "$WORKDIR" && sha256sum --quiet -c - <<<"$line") || die "checksum mismatch for ${asset}"
+  step "Verified $(du -h "$WORKDIR/$asset" | cut -f1) against SHA256SUMS"
+}
 
-if [[ "$ENABLE_ON_BOOT" != "true" ]] && [[ "$START_NOW" != "true" ]]; then
+# --- methods ---
+#
+# Each install_<method> adds its root commands to CMDS, except pacman: pacman runs interactively
+# first, so you see and confirm what it upgrades.
+
+install_pacman() {
+  if ! grep -qE '^\[pyrowave\]' /etc/pacman.conf; then
+    step "Adding the signed [pyrowave] repository to /etc/pacman.conf"
+    if ! $DRY_RUN; then
+      need_curl
+      curl -fsSL --retry 3 -o "$WORKDIR/pyrowave.asc" "$PACMAN_REPO_KEY_URL" || die "could not download the repository key"
+      # Check the key before pacman trusts it: the file must hold exactly the published key.
+      if command -v gpg &>/dev/null; then
+        local fingerprints
+        fingerprints="$(gpg --batch --with-colons --show-keys "$WORKDIR/pyrowave.asc" 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')"
+        [[ "$fingerprints" == "$PACMAN_REPO_KEY" ]] || die "the downloaded repository key is not ${PACMAN_REPO_KEY}"
+      fi
+      with_tty sudo pacman-key --add "$WORKDIR/pyrowave.asc"
+      with_tty sudo pacman-key --lsign-key "$PACMAN_REPO_KEY"
+      printf '\n[pyrowave]\nServer = %s\n' "$PACMAN_REPO_SERVER" | sudo tee -a /etc/pacman.conf >/dev/null
+    fi
+  fi
+
+  # Keep the channel that is installed (stable or prerelease).
+  local package
+  package="$(pacman_package)"
+  package="${package:-pyroshine-bin}"
+  # -Syu, not -Sy: installing one package from a refreshed database without the rest is a
+  # partial upgrade, which Arch does not support.
+  step "Running: ${BOLD}sudo pacman -Syu --needed ${package}${RESET}"
+  $DRY_RUN || with_tty sudo pacman -Syu --needed "$package"
+}
+
+install_deb() {
+  local deb
+  if $DRY_RUN; then deb="pyroshine_<version>_amd64.deb"; else deb="$(asset_matching '^pyroshine_.*_amd64\.deb$')"; fetch "$deb"; fi
+  CMDS+=("DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall '$WORKDIR/$deb'")
+}
+
+install_rpm() {
+  local rpm
+  if $DRY_RUN; then rpm="pyroshine-<version>.x86_64.rpm"; else rpm="$(asset_matching '^pyroshine-[0-9].*\.x86_64\.rpm$')"; fetch "$rpm"; fi
+  CMDS+=("dnf install -y '$WORKDIR/$rpm'")
+}
+
+install_ostree() {
+  local rpm
+  if $DRY_RUN; then rpm="pyroshine-<version>.x86_64.rpm"; else rpm="$(asset_matching '^pyroshine-[0-9].*\.x86_64\.rpm$')"; fetch "$rpm"; fi
+  if [[ "$INSTALLED" == "ostree" ]]; then
+    # A layered package cannot be installed again: swap the old one for the new one.
+    CMDS+=("rpm-ostree uninstall pyroshine --install '$WORKDIR/$rpm'")
+  else
+    CMDS+=("rpm-ostree install '$WORKDIR/$rpm'")
+  fi
+}
+
+install_opt() {
+  local tarball="pyroshine-${VERSION}-linux-amd64.tar.zst" S="$WORKDIR/pyroshine"
+  command -v zstd &>/dev/null || die "zstd not found. Install zstd first."
+  if ! $DRY_RUN; then
+    fetch "$tarball"
+    step "Extracting..."
+    tar --zstd -xf "$WORKDIR/$tarball" -C "$WORKDIR"
+  fi
+
+  CMDS+=(
+    "mkdir -p '${PYROSHINE_HOME}/bin' '${PYROSHINE_HOME}/lib' '${PYROSHINE_HOME}/share/pyroshine' /etc/udev/rules.d /etc/modules-load.d /etc/sysusers.d /etc/polkit-1/rules.d /etc/systemd/user /usr/local/share/applications"
+
+    # The server
+    "install -m755 '${S}/bin/pyroshine' '${PYROSHINE_HOME}/bin/pyroshine'"
+
+    # Remove presentation-layer artifacts left by previous portable releases.
+    "rm -f '${PYROSHINE_HOME}/lib/libmoonshine_wsi.so'"
+    "rm -f /etc/vulkan/implicit_layer.d/VkLayer_pyroshine_wsi.json /etc/vulkan/implicit_layer.d/VkLayer_moonshine_wsi.json"
+
+    # The PyroWave encoder library. API 1.0 moved the soname to .so.1; drop the old library.
+    "rm -f '${PYROSHINE_HOME}/lib/libpyrowave-shared.so.0'"
+    "install -m755 '${S}/lib/libpyrowave-shared.so.1' '${PYROSHINE_HOME}/lib/libpyrowave-shared.so.1'"
+
+    # The web management interface, served from share/
+    "rm -rf '${PYROSHINE_HOME}/share/pyroshine/web'"
+    "cp -R '${S}/share/pyroshine/web' '${PYROSHINE_HOME}/share/pyroshine/web'"
+
+    # The gamescope wrapper (docs/TIPS.md), also under upstream's name
+    "install -m755 '${S}/bin/pyroshine-gamescope' '${PYROSHINE_HOME}/bin/pyroshine-gamescope'"
+    "ln -sf pyroshine-gamescope '${PYROSHINE_HOME}/bin/moonshine-gamescope'"
+
+    # The install script itself, for upgrades and uninstalling
+    "install -m755 '${S}/bin/pyroshine-install.sh' '${PYROSHINE_HOME}/bin/pyroshine-install.sh'"
+
+    # The start script, with its paths patched
+    "sed -e 's|/usr/bin/pyroshine|${PYROSHINE_HOME}/bin/pyroshine|g' -e '/set -e/a export LD_LIBRARY_PATH=\"${PYROSHINE_HOME}/lib:\${LD_LIBRARY_PATH:-}\"' '${S}/share/pyroshine/start-pyroshine.sh' > '${PYROSHINE_HOME}/start-pyroshine.sh'"
+    "chmod 755 '${PYROSHINE_HOME}/start-pyroshine.sh'"
+
+    # The service, and the user-session Desktop Mode guard (outside the server's cgroup)
+    "sed 's|/usr/bin/start-pyroshine.sh|${PYROSHINE_HOME}/start-pyroshine.sh|' '${S}/share/pyroshine/pyroshine@.service' > /etc/systemd/system/pyroshine@.service"
+    "sed 's|/usr/bin/pyroshine|${PYROSHINE_HOME}/start-pyroshine.sh|' '${S}/share/pyroshine/pyroshine-desktop-guard.service' > /etc/systemd/user/pyroshine-desktop-guard.service"
+
+    # udev rules, modules-load config, sysusers config and the polkit sleep-inhibit rule
+    "cp '${S}/share/pyroshine/60-pyroshine.rules' /etc/udev/rules.d/60-pyroshine.rules"
+    "cp '${S}/share/pyroshine/72-pyroshine-isolation.rules' /etc/udev/rules.d/72-pyroshine-isolation.rules"
+    "cp '${S}/share/pyroshine/pyroshine-modules.conf' /etc/modules-load.d/pyroshine.conf"
+    "cp '${S}/share/pyroshine/pyroshine-sysusers.conf' /etc/sysusers.d/pyroshine.conf"
+    "cp '${S}/share/pyroshine/50-pyroshine-inhibit-sleep.rules' /etc/polkit-1/rules.d/50-pyroshine-inhibit-sleep.rules"
+
+    # The application-menu entry for the web interface (the server shows the tray itself)
+    "sed 's|^Exec=pyroshine |Exec=${PYROSHINE_HOME}/bin/pyroshine |' '${S}/share/pyroshine/pyroshine.desktop' > /usr/local/share/applications/pyroshine.desktop"
+
+    # PATH
+    "echo 'export PATH=\"\${PATH}:${PYROSHINE_HOME}/bin\"' > /etc/profile.d/pyroshine.sh"
+
+    # The AppArmor profile, which lets the application sandbox use user namespaces (Ubuntu). It
+    # names the binary by its path, so point it at the copy here.
+    "if [[ -d /etc/apparmor.d ]]; then sed 's|/usr/bin/pyroshine|${PYROSHINE_HOME}/bin/pyroshine|' '${S}/share/pyroshine/pyroshine.apparmor' > /etc/apparmor.d/pyroshine; fi"
+
+    # Preserve /etc integration across SteamOS atomic updates
+    "if [[ -d /etc/atomic-update.conf.d ]]; then cp '${S}/share/pyroshine/pyroshine-atomic-update.conf' /etc/atomic-update.conf.d/pyroshine.conf; fi"
+
+    # The packages do these steps in their post-install scripts. Load the modules before the udev
+    # trigger, so the rules also apply to their nodes.
+    "systemctl daemon-reload"
+    "systemd-sysusers || true"
+    "modprobe uinput || true"
+    "modprobe uhid || true"
+    "modprobe cuse || true"
+    "udevadm control --reload || true"
+    "udevadm trigger || true"
+    "if [[ -f /etc/apparmor.d/pyroshine && -d /sys/kernel/security/apparmor ]] && command -v apparmor_parser &>/dev/null; then apparmor_parser -r -W /etc/apparmor.d/pyroshine || true; fi"
+    "systemctl reload-or-restart polkit.service || true"
+  )
+}
+
+uninstall_cmds() {
+  case "$1" in
+    pacman) CMDS+=("pacman -Rns --noconfirm '$(pacman_package)'") ;;
+    deb)    CMDS+=("apt-get remove -y pyroshine") ;;
+    rpm)    CMDS+=("dnf remove -y pyroshine") ;;
+    ostree) CMDS+=("rpm-ostree uninstall pyroshine") ;;
+    opt)
+      CMDS+=(
+        "rm -rf '${PYROSHINE_HOME}'"
+        "rm -f /etc/systemd/system/pyroshine@.service"
+        "rm -f /etc/systemd/user/pyroshine-desktop-guard.service"
+        "rm -f /etc/udev/rules.d/60-pyroshine.rules"
+        "rm -f /etc/udev/rules.d/72-pyroshine-isolation.rules"
+        "rm -f /etc/modules-load.d/pyroshine.conf"
+        "rm -f /etc/sysusers.d/pyroshine.conf"
+        "rm -f /etc/vulkan/implicit_layer.d/VkLayer_pyroshine_wsi.json"
+        "rm -f /etc/polkit-1/rules.d/50-pyroshine-inhibit-sleep.rules"
+        "rm -f /etc/profile.d/pyroshine.sh"
+        "rm -f /etc/atomic-update.conf.d/pyroshine.conf"
+        "rm -f /usr/local/share/applications/pyroshine.desktop"
+        "if [[ -f /etc/apparmor.d/pyroshine ]]; then rm -f /etc/apparmor.d/pyroshine; printf pyroshine > /sys/kernel/security/apparmor/.remove 2>/dev/null || true; fi"
+        "systemctl daemon-reload || true"
+        "udevadm control --reload || true"
+      )
+      ;;
+  esac
+}
+
+# Run the collected root commands in one sudo call, after showing them.
+run_cmds() {
   echo ""
-  step "Service not started. Run when ready:"
-  echo -e "    ${BOLD}systemctl start pyroshine@${USER}${RESET}"
-elif [[ "$START_NOW" != "true" ]]; then
+  if $DRY_RUN; then
+    echo -e "  ${DIM}Dry run. These commands would run with sudo:${RESET}"
+  else
+    echo -e "  ${DIM}The following commands will be run with sudo:${RESET}"
+  fi
   echo ""
-  step "Service enabled but not started. Run when ready:"
-  echo -e "    ${BOLD}systemctl start pyroshine@${USER}${RESET}"
-fi
+  local cmd
+  for cmd in "${CMDS[@]}"; do
+    echo "  $cmd"
+  done
+  echo ""
+  $DRY_RUN || sudo bash -c "set -e; $(printf '%s\n' "${CMDS[@]}")" </dev/null
+}
 
-echo ""
-echo -e "  ${DIM}status${RESET}  ${BOLD}systemctl status pyroshine@${USER}${RESET}"
-echo -e "  ${DIM}config${RESET}  ${BOLD}/home/${USER}/.config/moonshine/config.toml${RESET}"
-echo -e "  ${DIM}manage${RESET}  ${BOLD}pyroshine web setup${RESET}, then open ${BOLD}http://127.0.0.1:47990/${RESET}"
-echo ""
+# Restore Desktop Mode before the server's executable or the guard's unit changes: the guard is a
+# user unit that runs independently of the server.
+stop_desktop_guard() {
+  $DRY_RUN && return
+  [[ "$1" == "$USER" ]] || return 0
+  if systemctl --user cat pyroshine-desktop-guard.service >/dev/null 2>&1; then
+    systemctl --user stop pyroshine-desktop-guard.service 2>/dev/null \
+      || die "Cannot stop the desktop guard; restore Desktop Mode first."
+  fi
+}
 
-ok "Done"
+print_nixos() {
+  info "NixOS: use the services.moonshine module"
+  echo ""
+  echo "  This script does not install on NixOS. Add Pyroshine's flake and this to your configuration:"
+  echo ""
+  echo "    services.moonshine = {"
+  echo "      enable = true;"
+  echo "      user = \"${USER}\";"
+  echo "    };"
+  echo ""
+  echo -e "  See ${BOLD}https://github.com/${REPO}/blob/main/docs/NIXOS.md${RESET}."
+  exit 0
+}
+
+# --- main ---
+
+main() {
+  local METHOD="" UNINSTALL=false ENABLE_ON_BOOT="" LINGER="" INPUT_GROUP="" START_NOW="" HEALTHCHECK="" TARGET_USER=""
+  DRY_RUN=false
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help) print_help ;;
+      --method) METHOD="${2:-}"; shift 2 ;;
+      --dry-run) DRY_RUN=true; shift ;;
+      --uninstall) UNINSTALL=true; shift ;;
+      --enable) ENABLE_ON_BOOT=true; shift ;;
+      --no-enable) ENABLE_ON_BOOT=false; shift ;;
+      --linger) LINGER=true; shift ;;
+      --no-linger) LINGER=false; shift ;;
+      --input-group) INPUT_GROUP=true; shift ;;
+      --no-input-group) INPUT_GROUP=false; shift ;;
+      --start) START_NOW=true; shift ;;
+      --no-start) START_NOW=false; shift ;;
+      --healthcheck) HEALTHCHECK=true; shift ;;
+      --no-healthcheck) HEALTHCHECK=false; shift ;;
+      --user) TARGET_USER="${2:-}"; shift 2 ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+
+  case "$METHOD" in
+    ""|pacman|deb|rpm|ostree|opt) ;;
+    *) die "unknown method: ${METHOD} (use pacman, deb, rpm, ostree or opt)" ;;
+  esac
+
+  # --- guards ---
+
+  [[ $EUID -ne 0 ]] || die "do not run with sudo. Run as your normal user."
+  [[ "$(uname -m)" == "x86_64" ]] || die "Pyroshine only supports x86_64"
+
+  if [[ -z "$METHOD" && "$OS_ID" == "nixos" ]]; then
+    print_nixos
+  fi
+
+  command -v sudo &>/dev/null || die "sudo not found"
+  [[ -d /run/systemd/system ]] || die "Pyroshine needs systemd, and systemd is not running"
+
+  INSTALLED="$(installed_method)"
+  WORKDIR="$(mktemp -d)"
+  trap 'rm -rf "$WORKDIR"; echo -ne "${RESET}"' EXIT
+  CMDS=()
+
+  # --- uninstall ---
+
+  if $UNINSTALL; then
+    local method="${METHOD:-$INSTALLED}"
+    [[ -n "$method" ]] || die "Pyroshine is not installed by this script"
+    info "Uninstalling Pyroshine (${method})"
+
+    stop_desktop_guard "$USER"
+    local unit
+    while read -r unit _; do
+      CMDS+=("systemctl disable --now '${unit}' || true")
+    done < <(systemctl list-units --all --plain --no-legend 'pyroshine@*.service' 2>/dev/null)
+    uninstall_cmds "$method"
+    run_cmds
+    $DRY_RUN || systemctl --user daemon-reload 2>/dev/null || true
+
+    if $DRY_RUN; then
+      ok "Dry run finished"
+    elif [[ "$method" == "ostree" ]]; then
+      ok "Pyroshine removed from the next deployment. Reboot to finish."
+    else
+      ok "Pyroshine uninstalled"
+    fi
+    exit 0
+  fi
+
+  # --- choose the method ---
+
+  local foreign
+  foreign="$(foreign_package)"
+  if [[ -n "$foreign" && -z "$METHOD" ]]; then
+    die "Pyroshine is installed as the pacman package '${foreign}'. Upgrade it with pacman, or remove it first to use the [pyrowave] repository."
+  fi
+
+  local reason
+  if [[ -n "$METHOD" ]]; then
+    reason="chosen with --method"
+  elif [[ -n "$INSTALLED" ]]; then
+    METHOD="$INSTALLED"; reason="the method of the current installation"
+  else
+    METHOD="$(system_method)"; reason="detected for ${OS_NAME}"
+    if [[ "$METHOD" == "opt" && "$OS_ID" != "steamos" ]]; then
+      warn "No Pyroshine package for ${OS_NAME}. Installing the release tarball into ${PYROSHINE_HOME}."
+    fi
+  fi
+  if [[ -n "$INSTALLED" && "$INSTALLED" != "$METHOD" ]]; then
+    die "Pyroshine is already installed with the '${INSTALLED}' method. Run with --uninstall first."
+  fi
+  if [[ "$METHOD" == "pacman" ]] && ! command -v pacman &>/dev/null; then
+    die "the pacman method needs pacman"
+  fi
+
+  # The release binary links against the glibc of its build system. The pacman package is the
+  # same binary.
+  local glibc
+  glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
+  glibc="${glibc#glibc }"
+  [[ -n "$glibc" ]] || die "Pyroshine needs glibc, and this system does not use it"
+  if [[ "$(printf '%s\n' "$MIN_GLIBC" "$glibc" | sort -V | head -n1)" != "$MIN_GLIBC" ]]; then
+    die "Pyroshine needs glibc ${MIN_GLIBC} or newer, and ${OS_NAME} has ${glibc}. Upgrade the distro, or build from source (see CONTRIBUTING.md)."
+  fi
+
+  if [[ "$METHOD" == "pacman" ]]; then
+    info "Installing Pyroshine from the [pyrowave] pacman repository (${reason})"
+  else
+    resolve_version
+    info "Installing Pyroshine ${VERSION} with the '${METHOD}' method (${reason})"
+  fi
+  echo ""
+
+  # --- prompts ---
+
+  if [[ -z "$TARGET_USER" ]]; then
+    prompt_text "Install for which user?" TARGET_USER "$USER"
+  fi
+  local user="$TARGET_USER"
+  id -u "$user" &>/dev/null || die "user '$user' does not exist"
+
+  local linger_needed=true
+  if loginctl show-user "$user" -p Linger 2>/dev/null | grep -q "Linger=yes"; then
+    linger_needed=false
+    step "Linger already enabled for ${user}"
+  fi
+
+  local input_needed=true
+  if id -nG "$user" | tr ' ' '\n' | grep -qx input; then
+    input_needed=false
+    step "${user} is already in the input group"
+  fi
+
+  echo ""
+
+  # An rpm-ostree deployment is only active after a reboot: the service cannot run before then.
+  local reboot_needed=false
+  [[ "$METHOD" == "ostree" ]] && reboot_needed=true
+
+  if [[ -z "$ENABLE_ON_BOOT" ]]; then
+    prompt "Enable on boot?" ENABLE_ON_BOOT Y
+  fi
+  if $linger_needed && [[ -z "$LINGER" ]]; then
+    prompt "Run while logged out?" LINGER Y
+  fi
+  if $input_needed && [[ -z "$INPUT_GROUP" ]]; then
+    prompt "Allow virtual gamepads when streaming headless (adds ${user} to the input group)?" INPUT_GROUP Y
+  fi
+  if $reboot_needed; then
+    START_NOW=false; HEALTHCHECK=false
+  else
+    if [[ -z "$START_NOW" ]]; then
+      prompt "Start now?" START_NOW Y
+    fi
+    if [[ -z "$HEALTHCHECK" ]]; then
+      prompt "Run health check?" HEALTHCHECK Y
+    fi
+  fi
+  echo ""
+
+  # --- install ---
+
+  local start_script="/usr/bin/start-pyroshine.sh"
+  [[ "$METHOD" == "opt" ]] && start_script="${PYROSHINE_HOME}/start-pyroshine.sh"
+
+  # Root commands outside the user's temporary directory need read access to it.
+  chmod 755 "$WORKDIR"
+
+  stop_desktop_guard "$user"
+  # pacman runs at once, before the root commands: the stop and start below then restart the
+  # service on the new binary.
+  CMDS+=("systemctl stop 'pyroshine@${user}' 2>/dev/null || true")
+  "install_${METHOD}"
+
+  if $linger_needed && [[ "$LINGER" == "true" ]]; then
+    CMDS+=("loginctl enable-linger '${user}' || true")
+  fi
+
+  if $input_needed && [[ "$INPUT_GROUP" == "true" ]]; then
+    # Fedora Atomic keeps system groups in /usr/lib/group, which usermod cannot change.
+    CMDS+=("if ! grep -q '^input:' /etc/group && [[ -f /usr/lib/group ]]; then grep '^input:' /usr/lib/group >> /etc/group; fi")
+    CMDS+=("usermod -aG input '${user}'")
+  fi
+
+  if [[ "$HEALTHCHECK" == "true" ]]; then
+    CMDS+=("echo ''")
+    CMDS+=("echo ':: Running health check'")
+    CMDS+=("systemd-run --quiet --wait --pipe -p 'User=${user}' -p 'SupplementaryGroups=pyroshine' '${start_script}' healthcheck || true")
+  fi
+
+  if ! $reboot_needed; then
+    if [[ "$ENABLE_ON_BOOT" == "true" && "$START_NOW" == "true" ]]; then
+      CMDS+=("systemctl enable --now 'pyroshine@${user}'")
+    elif [[ "$ENABLE_ON_BOOT" == "true" ]]; then
+      CMDS+=("systemctl enable 'pyroshine@${user}'")
+    elif [[ "$START_NOW" == "true" ]]; then
+      CMDS+=("systemctl start 'pyroshine@${user}'")
+    fi
+  fi
+
+  run_cmds
+
+  if $DRY_RUN; then
+    ok "Dry run finished"
+    exit 0
+  fi
+
+  if [[ "$METHOD" == "pacman" ]]; then
+    ok "Pyroshine installed"
+  else
+    ok "Pyroshine ${VERSION} installed"
+  fi
+
+  echo ""
+  if $reboot_needed; then
+    step "Reboot to activate the new deployment. Then run:"
+    if [[ "$ENABLE_ON_BOOT" == "true" ]]; then
+      echo -e "    ${BOLD}sudo systemctl enable --now pyroshine@${user}${RESET}"
+    else
+      echo -e "    ${BOLD}sudo systemctl start pyroshine@${user}${RESET}"
+    fi
+    echo -e "    ${BOLD}pyroshine healthcheck${RESET}"
+  elif [[ "$START_NOW" != "true" ]]; then
+    step "Service not started. Run when ready:"
+    echo -e "    ${BOLD}sudo systemctl start pyroshine@${user}${RESET}"
+  fi
+  if $input_needed && [[ "$INPUT_GROUP" == "true" ]]; then
+    step "Log out and back in (or reboot) so the input group takes effect"
+  fi
+
+  echo ""
+  echo -e "  ${DIM}status${RESET}  ${BOLD}systemctl status pyroshine@${user}${RESET}"
+  echo -e "  ${DIM}config${RESET}  ${BOLD}$(getent passwd "$user" | cut -d: -f6)/.config/moonshine/config.toml${RESET}"
+  echo -e "  ${DIM}manage${RESET}  ${BOLD}pyroshine web setup${RESET}, then open ${BOLD}http://127.0.0.1:47990/${RESET}"
+  echo ""
+
+  ok "Done"
+}
+
+# Everything runs from main, so bash has read the whole script before it starts: this matters when
+# the script is piped into bash.
+main "$@"

@@ -131,7 +131,7 @@ module); the health check reports it as "uinput proxy".
 If startup reports `GLIBC_2.39 not found`, upgrade the distribution or
 [build from source](../CONTRIBUTING.md#manually-building-the-app). If a `.so` is missing, native
 package users should check that the package manager resolved its dependencies;
-portable users must supply [host runtime libraries](INSTALLATION.md#portable-installer-and-steamos).
+portable users must supply [host runtime libraries](INSTALLATION.md#install-script-and-steamos).
 `ldd /opt/pyroshine/bin/pyroshine` lists direct missing libraries for a portable
 install, but Vulkan/EGL/encoder libraries loaded at runtime also need to work.
 The [compatibility guide](INSTALLATION.md#platform-compatibility) distinguishes package

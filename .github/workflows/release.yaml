@@ -258,16 +258,20 @@ jobs:
           nfpm package --config nfpm.yaml --packager "$fmt" --target .
         done
 
+    # Bare asset names, as they are downloaded: `sha256sum -c --ignore-missing SHA256SUMS` works
+    # in a download folder, and the install script checks each download against this file.
     - name: Generate checksums
       run: |
+        cp ./dist/pyroshine-install.sh .
         sha256sum \
-          ./pyroshine-${{ needs.validate.outputs.tag }}-linux-amd64.tar.zst \
-          ./pyroshine_*.deb \
-          ./pyroshine-*.rpm \
-          ./pyroshine-*.pkg.tar.zst \
-          ./dist/pyroshine-install.sh \
-          ./release-validation.json \
+          pyroshine-${{ needs.validate.outputs.tag }}-linux-amd64.tar.zst \
+          pyroshine_*.deb \
+          pyroshine-*.rpm \
+          pyroshine-*.pkg.tar.zst \
+          pyroshine-install.sh \
+          release-validation.json \
           > SHA256SUMS
+        cat SHA256SUMS
 
     - name: Create GitHub release
       uses: softprops/action-gh-release@v2
@@ -281,7 +285,7 @@ jobs:
           ./pyroshine_*.deb
           ./pyroshine-*.rpm
           ./pyroshine-*.pkg.tar.zst
-          ./dist/pyroshine-install.sh
+          ./pyroshine-install.sh
           ./release-validation.json
           ./SHA256SUMS
 
