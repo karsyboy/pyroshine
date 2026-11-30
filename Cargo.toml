@@ -46,3 +46,7 @@ inputtino-sys = { path = "vendor/inputtino/bindings/rust/inputtino-sys" }
 # Pixelforge v0.14.1 with Pyroshine's local changes; see vendor/pixelforge/LOCAL_CHANGES.md.
 [patch."https://github.com/hgaiser/pixelforge"]
 pixelforge = { path = "vendor/pixelforge" }
+
+# Building the FEC encoder cache at the start of a stream takes about 30 s without optimizations.
+[profile.dev.package.fec-rs]
+opt-level = 3
