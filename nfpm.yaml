@@ -129,6 +129,9 @@ overrides:
       - xdg-utils
       - libva2
       - libva-drm2
+    # pyroshine-gamescope runs a game in gamescope at the client's resolution.
+    suggests:
+      - gamescope
   rpm:
     depends:
       - glibc
@@ -149,6 +152,8 @@ overrides:
       - xdg-desktop-portal
       - xdg-utils
       - libva
+    suggests:
+      - gamescope
   archlinux:
     depends:
       - glibc
