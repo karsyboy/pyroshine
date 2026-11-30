@@ -1140,15 +1140,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "der"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a69dedd701da44b0536442edf09c81a64b0ab97a7a4a5e3d1971f00027cbc63d"
-dependencies = [
- "const-oid 0.10.2",
-]
-
-[[package]]
 name = "der-parser"
 version = "10.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2517,7 +2508,7 @@ dependencies = [
 
 [[package]]
 name = "moonshine"
-version = "0.18.9"
+version = "0.20.0"
 dependencies = [
  "async-shutdown",
  "clap",
@@ -2539,7 +2530,7 @@ dependencies = [
 
 [[package]]
 name = "moonshine-core"
-version = "0.18.9"
+version = "0.20.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2578,7 +2569,6 @@ dependencies = [
  "pipewire",
  "pixelforge",
  "pixelforge-ash",
- "pkcs8 0.11.0",
  "pulseaudio",
  "quinn-udp 0.6.3",
  "rayon",
@@ -2628,7 +2618,7 @@ dependencies = [
 
 [[package]]
 name = "moonshine-management"
-version = "0.18.9"
+version = "0.20.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2637,7 +2627,7 @@ dependencies = [
 
 [[package]]
 name = "moonshine-tools"
-version = "0.18.9"
+version = "0.20.0"
 dependencies = [
  "async-shutdown",
  "clap",
@@ -3085,9 +3075,9 @@ version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8ffb9f10fa047879315e6625af03c164b16962a5368d724ed16323b68ace47f"
 dependencies = [
- "der 0.7.10",
- "pkcs8 0.10.2",
- "spki 0.7.3",
+ "der",
+ "pkcs8",
+ "spki",
 ]
 
 [[package]]
@@ -3096,18 +3086,8 @@ version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f950b2377845cebe5cf8b5165cb3cc1a5e0fa5cfa3e1f7f55707d8fd82e0a7b7"
 dependencies = [
- "der 0.7.10",
- "spki 0.7.3",
-]
-
-[[package]]
-name = "pkcs8"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
-dependencies = [
- "der 0.8.1",
- "spki 0.8.0",
+ "der",
+ "spki",
 ]
 
 [[package]]
@@ -3677,10 +3657,10 @@ dependencies = [
  "num-integer",
  "num-traits",
  "pkcs1",
- "pkcs8 0.10.2",
+ "pkcs8",
  "rand_core 0.6.4",
  "signature",
- "spki 0.7.3",
+ "spki",
  "subtle",
  "zeroize",
 ]
@@ -4170,16 +4150,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
 dependencies = [
  "base64ct",
- "der 0.7.10",
-]
-
-[[package]]
-name = "spki"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d9efca8738c78ee9484207732f728b1ef517bbb1833d6fc0879ca898a522f6f"
-dependencies = [
- "der 0.8.1",
+ "der",
 ]
 
 [[package]]

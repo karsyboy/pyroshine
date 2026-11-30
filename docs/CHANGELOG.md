@@ -14,8 +14,11 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+## [v0.20.0] - 2026-11-30
+
 ### Changed
 
+- **Feature parity with upstream Moonshine v0.20.** This release brings in Moonshine's v0.19 and v0.20 features: the application sandbox and profiles, streaming in the browser, the getting-started guide, `-steamos3` and "Switch to Desktop", the gamescope wrapper, the per-distribution install script, starting without the session bus, and Pixelforge v0.14.1. Moonshine's reference-frame recovery, bitrate overhead fit, keyboard layout, pairing and healthcheck fixes were already in Pyroshine 0.18.8. Left out on purpose: the ferriscope compositor and its WSI layer (Pyroshine keeps its own compositor and never intercepts Vulkan), Moonshine's control panel (Pyroshine's web interface, tray and `pyroshine pair` cover it), the `stream.video.rate_control` option and the per-frame statistics socket.
 - **Every Game Mode application runs in a sandbox** (from upstream Moonshine, by Hans Gaiser). Applications start under bubblewrap in a PID namespace of their own, so stopping a session stops every process the game started, also ones that went to the background. The sandbox shows the game only the stream's gamepads, and a udev rule keeps those pads away from the desktop's user. Each sandbox gets a systemd user manager and session bus of its own, so `systemctl --user` works in the stream, and a uinput proxy lets Steam Input create its controllers. It is not a security boundary. The sandbox replaces the `moonshine-session.service` user unit. Pre and post commands now run on the host, outside the sandbox. The application's journal lines carry its title, so read them with `journalctl -t '<title>'`. Exit reports, the check for a running desktop Steam, frame limits and the user manager's environment work as before. Desktop Mode is unchanged and its gamepads still go to the desktop. **bubblewrap is now required**; on Ubuntu the `.deb` installs an AppArmor profile so the sandbox may use user namespaces. The packaged service now delegates its cgroup and drops its `DeviceAllow` list. Checked with the sandbox tests on an AMD host; Steam Input, the Deck and DualSense pads in the sandbox, and NVIDIA have not been tested yet.
 
 ### Added
