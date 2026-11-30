@@ -343,6 +343,36 @@ listener) are owned and joined by the device's destructor, which therefore
 returns only after no callback can run and the kernel device is gone; see
 `vendor/inputtino/LOCAL_CHANGES.md`.
 
+## Browser clients
+
+The web interface's Play page is a client of the same session model
+(`session/browser.rs`, `management/web/stream.rs`). A browser owns an
+authorization generation whose endpoint is a `BrowserEndpoint` instead of a
+network address: `StreamAuthorization::admits_peer` is false for it, so no
+PING, ENet connection or microphone datagram from the network is ever admitted
+for that generation. `SessionManager::stream_to_browser` takes a Moonlight
+client's steps: `/launch` (initialize with the endpoint, launch) or `/resume`
+for a session whose client left, then ANNOUNCE and PLAY with contexts the web
+interface negotiated (unencrypted, as the WebTransport connection is). A
+session that another client streams is refused. While the generation is
+current:
+
+| Path | Browser delivery |
+| --- | --- |
+| Video | The packet consumer reads the current authorization per frame; for a browser it hands the encoded frame, with its in-flight credit, to the packet handler instead of packetizing. The handler forwards it under the same start, pause and generation rules as a batch, so capture admission still bounds the frames in flight. |
+| Audio | The handler forwards the Opus payload of each data packet; audio FEC is not sent. |
+| Control | The control loop adopts the browser's command receiver as the active owner (presence is attached at once), dispatches input, key-frame and invalidation requests and `Start` as the active peer's messages, sends it feedback, and detaches it like a disconnected peer when its link closes. A new generation (a Moonlight `/resume`) sends the browser `Ended`. Browser commands are awaited between ENet polls, so input does not wait for the ENet timeout. |
+| Microphone | The receiver takes the browser's plain Opus packets on the same decode path. |
+
+`management/web/stream.rs` carries the endpoint over WebTransport (QUIC, UDP
+on the web interface's address and port): upstream Moonshine's wire protocol,
+Reed-Solomon shards sized to the path's datagram limit, and a sender that waits
+while more than two frames are queued, holding the frame's credit. A stream
+needs a single-use token from an authenticated administrator request, bound to
+the page's address and valid 30 s, and the WebTransport request must come from
+the interface's own origin and host name. Its self-signed certificate is
+replaced every 10 days and pinned by the page (`serverCertificateHashes`).
+
 ## Session ownership and shutdown
 
 The manager's lifecycle is explicit; absence of state never means idle:

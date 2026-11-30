@@ -522,6 +522,15 @@ export interface UpdateStatus {
 }
 
 /// `GetLibrary` / `daemon://library`: the application catalog.
+/** A single-use token for a browser stream (`POST /api/v1/stream/token`). */
+export interface StreamToken {
+  token: string;
+  /** The UDP port; the host is the page's own. */
+  port: number;
+  /** SHA-256 of the stream's self-signed certificate, for `serverCertificateHashes`. */
+  certificate_hash: number[];
+}
+
 export interface LibrarySnapshot {
   generation: number;
   scanning: boolean;

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 
 export type Page =
   | "dashboard"
+  | "play"
   | "library"
   | "clients"
   | "history"
@@ -9,7 +10,7 @@ export type Page =
   | "diagnostics"
   | "updates"
   | "maintenance";
-const pages: Page[] = ["dashboard", "library", "clients", "history", "settings", "diagnostics", "updates", "maintenance"];
+const pages: Page[] = ["dashboard", "play", "library", "clients", "history", "settings", "diagnostics", "updates", "maintenance"];
 
 /// Other names a link may use for a page (the tray and older bookmarks).
 const aliases: Record<string, Page> = {

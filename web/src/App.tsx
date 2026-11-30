@@ -35,12 +35,15 @@ import NewReleases from "@mui/icons-material/NewReleases";
 import BuildOutlined from "@mui/icons-material/BuildOutlined";
 import Build from "@mui/icons-material/Build";
 import MenuIcon from "@mui/icons-material/Menu";
+import PlayCircleOutline from "@mui/icons-material/PlayCircleOutlined";
+import PlayCircle from "@mui/icons-material/PlayCircle";
 import { useAuth } from "./state/auth";
 import { useDaemon } from "./state/daemon";
 import { useRoute, type Page } from "./state/route";
 import { DashboardPage } from "./pages/Dashboard";
 import { ClientsPage } from "./pages/Clients";
 import { LibraryPage } from "./pages/Library";
+import { PlayPage } from "./pages/Play";
 import { SettingsPage } from "./pages/Settings";
 import { DiagnosticsPage } from "./pages/Diagnostics";
 import { HistoryPageView } from "./pages/History";
@@ -51,6 +54,7 @@ import { Unavailable } from "./components/Unavailable";
 
 const destinations: { page: Page; label: string; icon: typeof Dashboard; active: typeof Dashboard }[] = [
   { page: "dashboard", label: "Dashboard", icon: DashboardOutlined, active: Dashboard },
+  { page: "play", label: "Play", icon: PlayCircleOutline, active: PlayCircle },
   { page: "library", label: "Applications", icon: SportsEsportsOutlined, active: SportsEsports },
   { page: "clients", label: "Clients", icon: DevicesOutlined, active: Devices },
   { page: "history", label: "History", icon: HistoryOutlined, active: History },
@@ -184,6 +188,8 @@ function Content({ page, params, navigate }: { page: Page; params: URLSearchPara
   switch (page) {
     case "clients":
       return <ClientsPage request={params.get("request")} />;
+    case "play":
+      return <PlayPage />;
     case "library":
       return <LibraryPage navigate={navigate} />;
     case "history": {

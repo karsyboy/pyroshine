@@ -221,5 +221,7 @@ export const http: Backend = {
   updateSettings: (automatic, channel) => request("PUT", "updates/settings", { automatic, channel }),
   dismissUpdate: (version) => request("POST", "updates/dismiss", { version }),
 
+  streamToken: () => request("POST", "stream/token", {}),
+
   stream,
 };

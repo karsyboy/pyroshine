@@ -60,7 +60,36 @@ allowed_hosts = ["streambox.lan"]
 Restart the service. By default HTTPS uses Pyroshine's own self-signed
 certificate, which browsers warn about until you accept it; set `certificate`
 and `private_key` to use one your devices trust. Allow TCP 47990 only from
-your trusted network, and never forward it to the internet.
+your trusted network (and UDP 47990 to [play in the browser](#play-in-the-browser)),
+and never forward them to the internet.
+
+## Play in the browser
+
+**Play** streams an application to the browser you manage Pyroshine with,
+without installing a client: video, audio, keyboard, mouse, touch, gamepads,
+an on-screen controller and the microphone. Choose the resolution (**This
+screen** uses the display's pixels), frame rate, bitrate, codec, HDR and audio
+layout, then select an application. The settings are remembered in this
+browser.
+
+- **Browsers:** a recent Chrome, Edge or Firefox with WebTransport and
+  WebCodecs. The page must be opened as `localhost`/`127.0.0.1` or over HTTPS,
+  the only pages browsers allow to stream. Codecs are those both the browser
+  decodes and this GPU encodes (H.264, HEVC, AV1); PyroWave needs Pyrolight.
+- **The stream bar:** move the pointer to the top edge (or tap it) for full
+  screen, the on-screen controller, the microphone, statistics, **Disconnect**
+  (the session keeps running) and **Stop session**. Ctrl+Alt+Shift+Q
+  disconnects, Ctrl+Alt+Shift+Z releases the mouse, Ctrl+Alt+Shift+X toggles
+  full screen.
+- **Sessions:** the browser is a client like Moonlight. A Moonlight or
+  Pyrolight client that resumes the session takes it over, and **Resume here**
+  continues a session whose client left. A session another device streams is
+  not taken over: end that stream first.
+- **Network:** the stream uses the interface's port over UDP (47990 by
+  default) with WebTransport, encrypted by TLS with a certificate the page
+  pins; the interface's address rules apply to it too. For another device
+  ([below](#access-from-another-device)), also allow UDP 47990.
+  `[management] browser_streaming = false` turns it off.
 
 ## Pair a client
 

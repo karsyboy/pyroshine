@@ -21,6 +21,7 @@ import WarningAmber from "@mui/icons-material/WarningAmber";
 import { api, errorMessage } from "../api/client";
 import type { DesktopStatus, AudioDetails, CapturePathStats, CaptureStats, Finding, GpuEngineStats, GpuStats, SessionDetails, SessionPhase, SteamGameState, StreamStats } from "../api/types";
 import { ConfirmDialog, Facts, Hint, PageHeader, StatusDot, phaseLabels } from "../components/common";
+import { GuideCard } from "../components/Guide";
 import { Sparkline } from "../components/Sparkline";
 import { useDaemon, useNow } from "../state/daemon";
 import { usePreferences } from "../state/preferences";
@@ -714,6 +715,7 @@ export function DashboardPage({ navigate }: { navigate: (to: string) => void }) 
   return (
     <>
       <PageHeader title="Dashboard" subtitle={daemon.server ? `${daemon.server.name} · Pyroshine ${daemon.server.version}` : undefined} />
+      <GuideCard navigate={navigate} />
       <Hero onEnd={() => setConfirm(true)} navigate={navigate} />
       {desktop && <DesktopPanel status={desktop} busy={desktopBusy} onAuthorize={() => void desktopAction(false)} onRestore={() => void desktopAction(true)} />}
       {daemon.session?.phase === "idle" && lastStop?.unexpected && (

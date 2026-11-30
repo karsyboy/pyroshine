@@ -12,6 +12,7 @@ import type {
   HistoryEntry,
   HistoryPage,
   LibrarySnapshot,
+  StreamToken,
   Overview,
   PairingResolution,
   PairingSnapshot,
@@ -97,6 +98,9 @@ export interface Backend {
   checkUpdates(): Promise<UpdateStatus>;
   updateSettings(automatic: boolean, channel: UpdateStatus["channel"]): Promise<UpdateStatus>;
   dismissUpdate(version: string): Promise<UpdateStatus>;
+
+  /** A token to stream to this browser (see the Play page). */
+  streamToken(): Promise<StreamToken>;
 
   /** Follow live state; returns the function that stops following. */
   stream(handlers: StreamHandlers): () => void;

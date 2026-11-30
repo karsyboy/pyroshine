@@ -55,6 +55,7 @@ unless explicitly marked as root. `docs/ARCHITECTURE.md` explains how they fit t
 | `calibration/` | Authenticated UDP bandwidth calibration: plan, wire format, run sender, recommendation, reference receiver; video-port arbitration with sessions |
 | `rtsp.rs`, `ingress.rs`, `discovery.rs` | RTSP negotiation; bounded connection supervision; mDNS |
 | `session/manager.rs`, `session/mod.rs`, `session/lifecycle.rs` | Session states, transitions, teardown ownership, worker guards and start latches |
+| `session/browser.rs` | A browser (the web interface's Play page) as a session client: endpoint carried by an authorization generation, encoded frames, commands and events |
 | `session/application.rs`, `session/inhibit.rs` | Application launch in its sandbox, environment and exit reports; logind sleep inhibition |
 | `sandbox/` | Upstream Moonshine's bubblewrap application sandbox: bwrap launch and named registry (`launcher.rs`), init, session pads (`devices.rs`, `device_helper.rs`), uinput proxy, per-sandbox user manager, host pre/post commands, profiles |
 | `session/authorization.rs`, `session/keys.rs`, `session/negotiation.rs` | Authorization generations; validated keys and nonce ownership; shared numeric domains |
@@ -66,7 +67,7 @@ unless explicitly marked as root. `docs/ARCHITECTURE.md` explains how they fit t
 | `session/stream/video/pipeline/` | DMA-BUF import, compute conversion (`convert.rs`, `shaders/`), conventional encoders behind `backend.rs` (Pixelforge/Vulkan Video, `vaapi/`, `nvenc/`, runtime-loaded with generated `sys.rs` bindings), HDR metadata, padding removal, failure classification |
 | `session/stream/video/pyrowave.rs`, `pyrowave_protocol.rs` | Dynamic PyroWave C API, ABI/provenance checks, native resource ownership; dialect/profile negotiation |
 | `session/status.rs` | Public session phase from manager status and control-stream peer ownership |
-| `management/` | Management of the running server: shared operations (`ops.rs`), event hub (`hub.rs`), web interface (`web/`: HTTP API, SSE, static files) with administrator auth (`auth.rs`), session-bus adapter (`dbus.rs`), config store (`config_store.rs`), editor schema (`schema.rs`), telemetry, session history (`history.rs`), release checks (`updates.rs`) |
+| `management/` | Management of the running server: shared operations (`ops.rs`), event hub (`hub.rs`), web interface (`web/`: HTTP API, SSE, static files, WebTransport browser streams in `stream.rs`) with administrator auth (`auth.rs`), session-bus adapter (`dbus.rs`), config store (`config_store.rs`), editor schema (`schema.rs`), telemetry, session history (`history.rs`), release checks (`updates.rs`) |
 | `gpu_sensors/` | Capture GPU readings for telemetry: sysfs/hwmon sensors, per-process DRM fdinfo engine time, runtime-loaded NVML |
 | `support/` | Redacted support bundles (`pyroshine diag`, `GetSupportBundle`): collection, redaction, tar writer |
 
