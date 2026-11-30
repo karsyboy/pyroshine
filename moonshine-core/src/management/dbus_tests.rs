@@ -290,6 +290,7 @@ async fn foreground_only_changes_emit_session_snapshots_without_lifecycle_change
 			client_ip: "127.0.0.1".parse().unwrap(),
 			client_identity: None,
 			vrr_requested: false,
+			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				RemoteInputKey::from_bytes([7; 16]),
 				RemoteInputKeyId::new(1),
@@ -357,6 +358,7 @@ async fn authorization_changes_emit_current_client_address() {
 			client_ip: "127.0.0.1".parse().unwrap(),
 			client_identity: None,
 			vrr_requested: false,
+			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				RemoteInputKey::from_bytes([7; 16]),
 				RemoteInputKeyId::new(1),

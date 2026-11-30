@@ -10,13 +10,20 @@
 //! generation can only be enforced by source IP. Source ports are deliberately
 //! unconstrained so NAT rebinding and dynamic client ports keep working.
 //!
+//! A generation can instead belong to a browser streaming from the web interface
+//! (`session::browser`). Its endpoint is the browser's WebTransport link, which
+//! the web interface authenticated, so it admits no network peer at all.
+//!
 //! Neither identifier is cryptographic: RTSP is plaintext, so an on-path
 //! observer can learn them. Control messages are additionally authenticated by
 //! AES-GCM with the HTTPS-delivered session key (see the control stream).
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+
+use crate::session::browser::BrowserEndpoint;
 
 /// Moonlight `x-ml-general.featureFlags` bit for `X-SS-Ping-Payload` and
 /// `X-SS-Connect-Data` support.
@@ -51,6 +58,8 @@ pub struct StreamAuthorization {
 	/// The launch/resume request asked for VRR presentation
 	/// (`clientVrrRequested=1`). It belongs to this generation's client only.
 	vrr_requested: bool,
+	/// The browser this generation streams to, instead of a network client.
+	browser: Option<Arc<BrowserEndpoint>>,
 }
 
 impl StreamAuthorization {
@@ -73,7 +82,19 @@ impl StreamAuthorization {
 			control_connect_data: connect_data.max(1),
 			session_id_v1: false,
 			vrr_requested: false,
+			browser: None,
 		})
+	}
+
+	/// Give this generation to a browser: media go to `endpoint`, and no network peer is admitted.
+	pub(crate) fn with_browser(mut self, endpoint: Option<Arc<BrowserEndpoint>>) -> Self {
+		self.browser = endpoint;
+		self
+	}
+
+	/// The browser this generation streams to.
+	pub(crate) fn browser(&self) -> Option<&Arc<BrowserEndpoint>> {
+		self.browser.as_ref()
 	}
 
 	/// Record the generation's `clientVrrRequested` launch/resume parameter.
@@ -120,9 +141,10 @@ impl StreamAuthorization {
 		self.session_id_v1 = true;
 	}
 
-	/// Whether a TCP/UDP peer address belongs to the authorized client.
+	/// Whether a TCP/UDP peer address belongs to the authorized client. Never for a browser's
+	/// generation: its client is not on the network.
 	pub fn admits_peer(&self, ip: IpAddr) -> bool {
-		canonical_ip(ip) == self.client_ip
+		self.browser.is_none() && canonical_ip(ip) == self.client_ip
 	}
 
 	/// Whether a datagram may (re)discover the client endpoint of a media stream.
@@ -275,6 +297,18 @@ mod tests {
 		let new = StreamAuthorization::new(old.generation() + 1, old.client_ip()).unwrap();
 		let stale = session_ping(old.ping_payload(MediaStream::Video), 99);
 		assert!(!new.admits_media_ping(MediaStream::Video, from("192.168.1.20", 5), &stale));
+	}
+
+	#[test]
+	fn a_browser_generation_admits_no_network_peer() {
+		let (endpoint, _link) = BrowserEndpoint::new();
+		let auth = authorization().with_browser(Some(endpoint));
+		assert!(auth.browser().is_some());
+		assert!(!auth.admits_peer(auth.client_ip()));
+		let ping = session_ping(auth.ping_payload(MediaStream::Video), 1);
+		assert!(!auth.admits_media_ping(MediaStream::Video, from("192.168.1.20", 5), &ping));
+		assert!(!auth.admits_media_ping(MediaStream::Video, from("192.168.1.20", 5), b"PING"));
+		assert!(!auth.admits_control_connect(from("192.168.1.20", 1), auth.control_connect_data()));
 	}
 
 	#[test]

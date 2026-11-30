@@ -293,6 +293,20 @@ pub(crate) async fn handle(context: &Context, request: Request<Incoming>, peer: 
 			respond(management.op_desktop_restore().await.map(|status| json(&status)))
 		},
 		(&Method::GET, "session") => json(&management.op_session()),
+		(&Method::POST, "stream/token") => match &context.webtransport {
+			Some(webtransport) => {
+				audit!("browser_stream_token");
+				match webtransport.issue_token(peer.ip()) {
+					Ok(token) => json(&token),
+					Err(reason) => error(StatusCode::INTERNAL_SERVER_ERROR, "stream_unavailable", &reason),
+				}
+			},
+			None => error(
+				StatusCode::NOT_FOUND,
+				"stream_unavailable",
+				"Streaming to the browser is off ([management] browser_streaming).",
+			),
+		},
 		(&Method::POST, "session/end") => {
 			audit!("end_session");
 			respond(management.op_end_session(&actor).await.map(|()| no_content()))

@@ -15,6 +15,11 @@
 //! session (`super::auth`); the listener's address grants nothing. Requests
 //! pass `http::guard` first: Host allow-list (DNS rebinding), same-origin
 //! checks and a CSRF token for changes, size limits, then the session.
+//!
+//! The Play page streams to the browser over WebTransport on the same address
+//! and port over UDP (see `stream`): the page asks for a single-use token as
+//! an administrator, and the stream accepts only that token from the page's
+//! own origin.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -37,6 +42,7 @@ mod api;
 mod assets;
 mod events;
 mod http;
+mod stream;
 #[cfg(test)]
 mod tests;
 
@@ -77,6 +83,9 @@ pub struct ManagementConfig {
 	/// Show the desktop tray (status icon and pairing notifications) while
 	/// the user's desktop session runs. Headless hosts never start it.
 	pub tray: bool,
+	/// Let the Play page stream to the browser, over WebTransport on `port`
+	/// (UDP).
+	pub browser_streaming: bool,
 }
 
 impl Default for ManagementConfig {
@@ -91,6 +100,7 @@ impl Default for ManagementConfig {
 			allowed_hosts: Vec::new(),
 			web_root: None,
 			tray: true,
+			browser_streaming: true,
 		}
 	}
 }
@@ -139,11 +149,15 @@ pub(crate) struct Context {
 	pub assets: Assets,
 	pub hosts: Hosts,
 	pub https: bool,
+	/// The Play page's streams, when browser streaming is on.
+	pub webtransport: Option<Arc<stream::WebTransport>>,
 }
 
 /// A bound, not yet serving, web interface.
 pub(crate) struct WebServer {
 	listener: std::net::TcpListener,
+	address: SocketAddr,
+	browser_streaming: bool,
 	tls: Option<Arc<TlsAcceptor>>,
 	url: String,
 	assets: Assets,
@@ -215,6 +229,8 @@ impl WebServer {
 		}
 		Some(Self {
 			listener,
+			address,
+			browser_streaming: config.browser_streaming,
 			tls,
 			url,
 			assets,
@@ -237,11 +253,25 @@ impl WebServer {
 			},
 		};
 		tracing::info!(url = self.url, "Web management interface available");
+		let webtransport = if self.browser_streaming {
+			stream::serve(
+				management.clone(),
+				self.address,
+				Arc::new(self.hosts.clone()),
+				self.tls.is_some(),
+				shutdown.clone(),
+			)
+			.inspect_err(|reason| tracing::warn!("Streaming to the browser is off: {reason}"))
+			.ok()
+		} else {
+			None
+		};
 		let context = Arc::new(Context {
 			management,
 			assets: self.assets,
 			hosts: self.hosts,
 			https: self.tls.is_some(),
+			webtransport,
 		});
 		let ingress = Ingress::new("Web management", MAX_CONNECTIONS, shutdown);
 		loop {

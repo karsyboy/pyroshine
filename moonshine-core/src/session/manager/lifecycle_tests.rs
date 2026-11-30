@@ -468,6 +468,7 @@ fn context() -> SessionContext {
 		client_ip: "127.0.0.1".parse().unwrap(),
 		client_identity: None,
 		vrr_requested: false,
+		browser: None,
 	}
 }
 

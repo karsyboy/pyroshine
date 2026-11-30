@@ -810,6 +810,14 @@ pub(crate) fn config_schema() -> ConfigSchema {
 		)
 		.advanced(),
 		Field::new(
+			"management.browser_streaming",
+			"web",
+			"Stream to the browser",
+			"Let the Play page stream to this browser over WebTransport, on this interface's port over \
+			 UDP. Chrome, Edge and Firefox; the page must be opened as localhost or over HTTPS.",
+			FieldKind::Bool,
+		),
+		Field::new(
 			"management.allowed_hosts",
 			"web",
 			"Allowed host names",

@@ -40,6 +40,7 @@ pub(crate) fn body(bytes: impl Into<Bytes>) -> Body {
 /// Host names browsers may use. Checking `Host` defeats DNS rebinding: a
 /// page from an attacker's domain that resolves to this host still sends its
 /// own name, which is not listed.
+#[derive(Clone)]
 pub(crate) struct Hosts {
 	port: u16,
 	/// The machine's own names, accepted when the listener is reachable from

@@ -976,6 +976,7 @@ impl Webserver {
 				client_ip: peer_address.ip(),
 				client_identity,
 				vrr_requested,
+				browser: None,
 			})
 			.await;
 

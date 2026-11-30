@@ -40,7 +40,7 @@ pub(crate) use pacing_timer::PacingTimer;
 pub(crate) use packetizer::wire_shard_size;
 pub(crate) use pipeline::KcmpProbe;
 use pipeline::VideoPipeline;
-pub(crate) use shard_batch::{ShardBatch, ShardBuf};
+pub(crate) use shard_batch::{NetworkCredit, ShardBatch, ShardBuf};
 
 /// Configuration for the video stream.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -498,6 +498,8 @@ pub(super) enum VideoPacketMessage {
 		generation: u64,
 		ready: tokio::sync::oneshot::Sender<()>,
 	},
+	/// An encoded frame for a browser's generation (see `session::browser`).
+	Encoded(crate::session::browser::EncodedFrame),
 	/// A live PyroWave bitrate, ordered before the first batch encoded with
 	/// it: frames are paced over their bytes at the bitrate they were encoded
 	/// for. The next `BeginEpoch` restores the negotiated rate.
@@ -720,7 +722,7 @@ impl VideoStream {
 			packet_rx,
 			pause_rx,
 			socket,
-			authorization_rx,
+			authorization_rx.clone(),
 			generation,
 			demand.clone(),
 			start.waiter(),
@@ -751,6 +753,7 @@ impl VideoStream {
 			demand.clone(),
 			stop_cause,
 			rate_rx,
+			authorization_rx,
 		)
 		.map_err(|()| tracing::error!("Failed to create video pipeline"))?;
 
@@ -861,6 +864,42 @@ fn spawn_handle_video_packets(
 							let tos = if context.qos { 160 } else { 0 };
 							let _ = socket.set_tos_v4(tos);
 							let _ = ready.send(());
+						},
+						Ok(Some(VideoPacketMessage::Encoded(frame))) => {
+							// The frame's credit is released when it is sent or dropped here.
+							let browser = {
+								let current = authorization.borrow();
+								(started && !paused && current.generation() == active_generation)
+									.then(|| current.browser().cloned())
+									.flatten()
+							};
+							let Some(browser) = browser else {
+								continue;
+							};
+							let result = {
+								let send = stop_session_manager.wrap_cancel(browser.send_video(frame));
+								tokio::pin!(send);
+								loop {
+									tokio::select! {
+										biased;
+										Ok(()) = pause_rx.changed() => {
+											paused = true;
+											client_address = None;
+											break None;
+										},
+										Ok(()) = authorization.changed() => {
+											if authorization.borrow_and_update().generation() != active_generation {
+												break None;
+											}
+										},
+										result = &mut send => break Some(result),
+									}
+								}
+							};
+							if matches!(result, Some(Err(_))) {
+								break;
+							}
+							delivery_changed = true;
 						},
 						Ok(Some(VideoPacketMessage::PacingBitrate(bitrate_bps))) => {
 							if let Some(pacing) = pacing.as_mut() {
@@ -1008,14 +1047,16 @@ fn spawn_handle_video_packets(
 				},
 			}
 			if delivery_changed {
+				let current = authorization.borrow();
 				demand.set(
 					deliverable(
 						client_address,
 						started && !paused,
 						active_generation,
-						authorization.borrow().generation(),
+						current.generation(),
 					)
-					.is_some(),
+					.is_some()
+						|| browser_deliverable(started && !paused, active_generation, &current),
 				);
 			}
 		}
@@ -1038,6 +1079,18 @@ fn deliverable(
 			enabled && *discovered == active_generation && current_generation == active_generation
 		})
 		.map(|(_, address)| address)
+}
+
+/// Whether frames go to a browser: once started and not paused, while the active epoch's
+/// generation is current and belongs to a browser that is still connected.
+fn browser_deliverable(
+	enabled: bool,
+	active_generation: u64,
+	current: &crate::session::authorization::StreamAuthorization,
+) -> bool {
+	enabled
+		&& current.generation() == active_generation
+		&& current.browser().is_some_and(|browser| browser.is_connected())
 }
 
 #[cfg(test)]

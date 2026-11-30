@@ -923,6 +923,7 @@ async fn run_packet_consumer(
 	ctx: VideoStreamContext,
 	config: VideoStreamConfig,
 	mut fec_feedback_rx: watch::Receiver<FrameFecStatus>,
+	authorization_rx: crate::session::AuthorizationReceiver,
 ) -> Result<(), String> {
 	let mut failures = FailurePolicy::default();
 	let mut logged_padding = false;
@@ -1054,6 +1055,56 @@ async fn run_packet_consumer(
 		} else {
 			FrameType::Predicted
 		};
+		// A browser does its own framing over an encrypted connection: hand it the frame. The
+		// packet handler delivers it only while its generation is current, like a batch.
+		if authorization_rx.borrow().browser().is_some() {
+			let stats = FrameStats {
+				channel_wait: frame_context.channel_wait,
+				import: frame_context.import,
+				convert: frame_context.convert,
+				slot_wait: frame_context.slot_wait,
+				outstanding: frame_context.outstanding,
+				submit: frame_context.submit,
+				consumer_queue: consumer_queue_dur,
+				encode_wait: encode_wait_dur,
+				packetize: std::time::Duration::ZERO,
+				enqueue: std::time::Duration::ZERO,
+				send: std::time::Duration::ZERO,
+				total: t_start.saturating_duration_since(frame_context.created_at),
+				encoded_bytes,
+				wire_bytes: encoded_bytes,
+				packet_count: 1,
+				attempted_packet_count: 1,
+				failed_packet_count: 0,
+				discarded_packet_count: 0,
+				data_shards: 0,
+				parity_shards: 0,
+				fec_percentage: 0,
+				requested_fec_percentage: 0,
+				stale_frames_dropped: 0,
+				is_key_frame,
+				source_interval,
+				content_age,
+				vrr_capture,
+				capture_origin,
+			};
+			let frame = crate::session::browser::EncodedFrame {
+				data: packet.data,
+				key_frame: is_key_frame,
+				recovery: frame_type == FrameType::Recovery,
+				frame_number,
+				captured_at: frame_context.created_at,
+				_credit: Some(_in_flight),
+			};
+			if packet_tx.send(VideoPacketMessage::Encoded(frame)).await.is_err() {
+				tracing::debug!("Couldn't hand over an encoded frame, video packet channel closed.");
+				break;
+			}
+			failures.record_success();
+			let _ = stats_tx.send(stats);
+			continue;
+		}
+
 		let mut packetize = || {
 			packetizer.packetize(
 				&packet.data,
@@ -1286,6 +1337,7 @@ impl VideoPipeline {
 		demand: crate::session::stream::MediaDemand,
 		stop_cause: crate::session::failure::StopCauseSlot,
 		rate_rx: super::rate::RateReceiver,
+		authorization_rx: crate::session::AuthorizationReceiver,
 	) -> Result<Self, ()> {
 		tracing::debug!("Initializing video pipeline.");
 
@@ -1303,6 +1355,7 @@ impl VideoPipeline {
 			demand: DemandTracker::new(demand),
 			fec_pool,
 			stop_cause,
+			authorization_rx,
 		};
 
 		// Capture the main (multi-threaded) runtime handle so the OS-threaded
@@ -1363,6 +1416,9 @@ struct VideoPipelineInner {
 	fec_pool: Option<Arc<rayon::ThreadPool>>,
 	/// Receives the failure that ends the stream.
 	stop_cause: crate::session::failure::StopCauseSlot,
+	/// The current authorization: frames for a browser's generation are handed over encoded
+	/// instead of packetized (see `session::browser`).
+	authorization_rx: crate::session::AuthorizationReceiver,
 }
 
 /// Longest wait for the compositor's render of a composited capture
@@ -2385,6 +2441,7 @@ impl VideoPipelineInner {
 			let ctx = self.context.clone();
 			let config = self.config.clone();
 			let fec_feedback_rx = self.fec_feedback_rx.clone();
+			let authorization_rx = self.authorization_rx.clone();
 			let in_flight = in_flight.clone();
 			// The packetize/send half is pure async work (await the encode future,
 			// packetize, send) with no blocking GPU calls, so it runs as a task on
@@ -2402,6 +2459,7 @@ impl VideoPipelineInner {
 				ctx,
 				config,
 				fec_feedback_rx,
+				authorization_rx,
 			))
 		});
 
@@ -3247,6 +3305,11 @@ mod tests {
 				context.clone(),
 				VideoStreamConfig::default(),
 				fec_rx,
+				watch::channel(
+					crate::session::authorization::StreamAuthorization::new(1, std::net::Ipv4Addr::LOCALHOST.into())
+						.unwrap(),
+				)
+				.1,
 			));
 			let (applied, mut waiting) = tokio::sync::oneshot::channel();
 			consumer_tx

@@ -749,6 +749,7 @@ async fn malformed_resume_from_another_client_preserves_reported_address() {
 			client_ip: client,
 			client_identity: None,
 			vrr_requested: false,
+			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([7; 16]),
 				crate::session::RemoteInputKeyId::new(1),
@@ -1106,6 +1107,7 @@ async fn catalog_refresh_during_an_active_stream_leaves_it_untouched() {
 			client_ip: client,
 			client_identity: None,
 			vrr_requested: false,
+			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([7; 16]),
 				crate::session::RemoteInputKeyId::new(1),
@@ -1204,6 +1206,7 @@ async fn serverinfo_reports_steam_game_state_with_the_running_game() {
 			client_ip: "127.0.0.1".parse().unwrap(),
 			client_identity: None,
 			vrr_requested: false,
+			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([7; 16]),
 				crate::session::RemoteInputKeyId::new(1),
@@ -1312,6 +1315,7 @@ async fn live_bitrate_requires_a_paired_caller_and_its_own_stream() {
 			client_ip: client.ip(),
 			client_identity: None,
 			vrr_requested: false,
+			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([7; 16]),
 				crate::session::RemoteInputKeyId::new(1),
@@ -1390,6 +1394,7 @@ async fn launch_of_another_application_asks_for_confirmation_first() {
 			client_ip: peer.ip(),
 			client_identity: None,
 			vrr_requested: false,
+			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([7; 16]),
 				crate::session::RemoteInputKeyId::new(1),

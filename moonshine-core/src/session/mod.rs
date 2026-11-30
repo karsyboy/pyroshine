@@ -34,6 +34,7 @@ use self::stream::video::VideoStreamConfig;
 
 pub mod application;
 pub mod authorization;
+pub mod browser;
 pub(crate) mod capture;
 pub mod compositor;
 pub mod failure;
@@ -194,6 +195,10 @@ pub struct SessionContext {
 	/// The launching client asked for VRR presentation (`clientVrrRequested`).
 	/// Carried by its authorization generation, like a resume's request.
 	pub vrr_requested: bool,
+
+	/// The browser that launched the session from the web interface, instead of a network
+	/// client (see `session::browser`). Carried by its authorization generation.
+	pub browser: Option<std::sync::Arc<browser::BrowserEndpoint>>,
 }
 
 /// Session-level values carried by the authenticated HTTP `/resume` request.
@@ -209,6 +214,8 @@ pub(crate) struct ResumeRequest {
 	pub audio_channel_mask: Option<u32>,
 	/// `clientVrrRequested`; absent means not requested by this client.
 	pub vrr_requested: bool,
+	/// A browser resumes the session from the web interface.
+	pub browser: Option<std::sync::Arc<browser::BrowserEndpoint>>,
 }
 
 /// Configuration and shared channels used to build production sessions.

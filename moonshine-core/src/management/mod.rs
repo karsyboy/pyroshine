@@ -118,6 +118,10 @@ pub(crate) struct Management {
 	/// Recent operator-relevant events, oldest first.
 	events: Mutex<VecDeque<ServerEvent>>,
 	pairing_enabled: bool,
+	/// The codec profiles that passed the startup probes, as GameStream advertises them.
+	supported_codecs: u32,
+	/// Whether HDR is advertised.
+	hdr_advertised: bool,
 	/// How long a session waits for its client before it is reported as
 	/// disconnected (the configured stream timeout).
 	client_patience: Duration,
@@ -273,6 +277,8 @@ impl Management {
 			events: Mutex::new(VecDeque::with_capacity(EVENT_LOG)),
 			config: ConfigStore::open(facts.config_path),
 			pairing_enabled: config.webserver.enable_pairing,
+			supported_codecs: facts.supported_codecs,
+			hdr_advertised: facts.hdr_advertised,
 			client_patience: Duration::from_secs(config.stream.timeout.max(1)),
 			session: watch::channel(SessionSnapshot {
 				phase: SessionPhase::Idle,

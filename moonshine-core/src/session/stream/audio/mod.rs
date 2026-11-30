@@ -685,7 +685,18 @@ fn spawn_handle_audio_packets(
 							let _ = ready.send(());
 						},
 						Ok(Some(AudioPacketMessage::Packet { generation, data: packet })) => {
-							if let Some((_, client_address)) = client_address.filter(|(discovered, _)| started && !paused && *discovered == generation && generation == active_generation && generation == authorization.borrow().generation())
+							let deliverable = started && !paused && generation == active_generation;
+							let browser = {
+								let current = authorization.borrow();
+								(deliverable && generation == current.generation()).then(|| current.browser().cloned()).flatten()
+							};
+							if let Some(browser) = browser {
+								// A browser gets the Opus data packets of its unencrypted context;
+								// it conceals a lost packet instead of using audio FEC.
+								if let Some(opus) = crate::session::browser::audio_payload(&packet) {
+									browser.send_audio(opus.to_vec());
+								}
+							} else if let Some((_, client_address)) = client_address.filter(|(discovered, _)| started && !paused && *discovered == generation && generation == active_generation && generation == authorization.borrow().generation())
 								&& let Err(e) = stop.wrap_cancel(socket.send_to(packet.as_slice(), client_address)).await.unwrap_or(Ok(0)) {
 									tracing::warn!("Failed to send packet to client: {e}");
 								}

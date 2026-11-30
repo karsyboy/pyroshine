@@ -489,9 +489,15 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 
 	/// Start a new authorization generation for `client_ip`, replacing every
 	/// identifier the previous generation handed out.
-	fn rotate_authorization(&mut self, client_ip: IpAddr, vrr_requested: bool) -> Result<(), ()> {
-		let authorization =
-			StreamAuthorization::new(self.next_generation, client_ip)?.with_vrr_requested(vrr_requested);
+	fn rotate_authorization(
+		&mut self,
+		client_ip: IpAddr,
+		vrr_requested: bool,
+		browser: Option<Arc<crate::session::browser::BrowserEndpoint>>,
+	) -> Result<(), ()> {
+		let authorization = StreamAuthorization::new(self.next_generation, client_ip)?
+			.with_vrr_requested(vrr_requested)
+			.with_browser(browser);
 		self.next_generation += 1;
 		self.progress_at = Instant::now();
 		match &self.authorization_tx {
@@ -732,6 +738,16 @@ impl<B: SessionBackend> SessionCore<B> {
 	}
 
 	/// Authorize an RTSP peer for the current launch/resume generation.
+	/// The current generation, when it belongs to `endpoint` (see `session::browser`).
+	pub(crate) async fn browser_grant(
+		&self,
+		endpoint: &Arc<crate::session::browser::BrowserEndpoint>,
+	) -> Option<StreamAuthorization> {
+		let guard = self.lock().await;
+		let authorization = guard.authorization_tx.as_ref()?.borrow().clone();
+		(authorization.browser() == Some(endpoint)).then_some(authorization)
+	}
+
 	pub(crate) async fn authorize_stream(&self, peer: IpAddr) -> Option<StreamAuthorization> {
 		let guard = self.lock().await;
 		let authorization = guard.authorization_tx.as_ref()?.borrow().clone();
@@ -1117,6 +1133,7 @@ impl<B: SessionBackend> SessionCore<B> {
 
 		let client_ip = context.client_ip;
 		let vrr_requested = context.vrr_requested;
+		let browser = context.browser.clone();
 		let core = self.clone();
 		let task = tokio::spawn(async move {
 			let result = ticket
@@ -1133,7 +1150,7 @@ impl<B: SessionBackend> SessionCore<B> {
 					if guard.committable(&ticket).is_none() {
 						guard.orphan(&ticket, state);
 						Err(SessionFailure::cancelled())
-					} else if guard.rotate_authorization(client_ip, vrr_requested).is_err() {
+					} else if guard.rotate_authorization(client_ip, vrr_requested, browser).is_err() {
 						let failure = SessionFailure::see_log(
 							"internal_error",
 							"Pyroshine could not authorize the client for the new session.",
@@ -1668,7 +1685,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				.map_err(|e| tracing::warn!("Desktop client selection task failed: {e}"))?
 				.map_err(|e| tracing::warn!("Cannot apply the resuming client's desktop scale: {e}"))?;
 		}
-		guard.rotate_authorization(client_ip, request.vrr_requested)?;
+		guard.rotate_authorization(client_ip, request.vrr_requested, request.browser.clone())?;
 		// Keys were validated at the HTTP boundary; the ledger keeps nonce
 		// allocation continuous when the client resumes with the same key.
 		let keys = guard.key_ledger.publish(keys);
@@ -1817,6 +1834,130 @@ impl SessionManager {
 	/// Follow control-stream ownership of the current generation.
 	pub(crate) fn subscribe_presence(&self) -> watch::Receiver<ClientPresence> {
 		self.presence_tx.subscribe()
+	}
+
+	/// Stream to a browser (see `session::browser`): launch `start.application` for it, or let
+	/// it join the running session when that session's client left. A session that another
+	/// client streams, or one that is starting or stopping, is refused with a reason for the
+	/// user. The steps are a Moonlight client's: `/launch` or `/resume`, then ANNOUNCE and PLAY.
+	pub(crate) async fn stream_to_browser(
+		&self,
+		start: crate::session::browser::BrowserStart,
+		endpoint: Arc<crate::session::browser::BrowserEndpoint>,
+	) -> Result<(), String> {
+		use crate::session::browser::BrowserStart;
+		use crate::session::status::LifecycleStatus;
+
+		let BrowserStart {
+			application,
+			peer,
+			video,
+			audio,
+		} = start;
+		let keys = crate::session::browser::session_keys()?;
+		let status = self.core.subscribe_status().borrow().clone();
+		let launches = matches!(status.lifecycle, LifecycleStatus::Idle);
+		match status.lifecycle {
+			LifecycleStatus::Idle => {
+				let Some((application, application_id)) = application else {
+					return Err("No session runs to resume.".to_string());
+				};
+				let title = application.title.clone();
+				self.core
+					.initialize_session(SessionContext {
+						application,
+						application_id,
+						resolution: (video.width, video.height),
+						refresh_rate: video.fps,
+						keys: crate::session::SessionKeys::Keys(keys),
+						audio_channels: audio.audio_config.channels,
+						audio_channel_mask: audio.audio_config.channel_mask,
+						hdr: video.format.hdr,
+						hdr_mode: Some(video.format.hdr),
+						client_ip: peer,
+						client_identity: None,
+						vrr_requested: false,
+						browser: Some(endpoint.clone()),
+					})
+					.await
+					.map_err(|failure| failure.message)?;
+				let launched = tokio::time::timeout(
+					Duration::from_secs(crate::session::APP_LAUNCH_HTTP_TIMEOUT_SECS),
+					self.core.launch_session(),
+				)
+				.await;
+				match launched {
+					Ok(Ok(())) => {},
+					Ok(Err(failure)) => {
+						let _ = self.stop_session().await;
+						return Err(failure.message);
+					},
+					Err(_) => {
+						let _ = self.stop_session().await;
+						return Err(format!("{title} did not finish launching in time."));
+					},
+				}
+			},
+			LifecycleStatus::Live(live) if live.streams_committed && live.transition.is_none() && !live.stopping => {
+				let presence = *self.presence_tx.borrow();
+				if presence.attached && Some(presence.generation) == live.generation {
+					return Err("Another device streams now. Stop that stream first.".to_string());
+				}
+				let running = self
+					.core
+					.get_session_context()
+					.await
+					.map(|context| context.application_id);
+				if let Some((application, application_id)) = &application
+					&& running != Some(*application_id)
+				{
+					return Err(format!(
+						"Another application runs. Resume it, or stop it before you start {}.",
+						application.title
+					));
+				}
+				self.core
+					.resume_session(
+						keys,
+						crate::session::ResumeRequest {
+							resolution: Some((video.width, video.height)),
+							refresh_rate: Some(video.fps),
+							hdr: Some(video.format.hdr),
+							audio_channels: Some(audio.audio_config.channels),
+							audio_channel_mask: Some(audio.audio_config.channel_mask),
+							browser: Some(endpoint.clone()),
+							..Default::default()
+						},
+						peer,
+					)
+					.await
+					.map_err(|()| "The session could not be resumed.".to_string())?;
+			},
+			LifecycleStatus::Live(_) => {
+				return Err("A device is starting or changing the stream. Try again in a moment.".to_string());
+			},
+			LifecycleStatus::Stopping | LifecycleStatus::Failed => {
+				return Err("The previous session is stopping. Try again in a moment.".to_string());
+			},
+		}
+
+		let failed = || "The stream failed to start. The log of Pyroshine says why.".to_string();
+		let grant = self
+			.core
+			.browser_grant(&endpoint)
+			.await
+			.ok_or_else(|| "Another device took over the session before the browser could stream.".to_string())?;
+		if self.core.set_stream_context(&grant, video, audio, false).await.is_err()
+			|| self.core.start_session(&grant).await.is_err()
+		{
+			// A session that the browser launched has no other client: stop it. A resumed one
+			// waits for its client, as after any failed resume.
+			if launches {
+				let _ = self.stop_session().await;
+			}
+			return Err(failed());
+		}
+		Ok(())
 	}
 
 	/// Receiver for per-frame statistics, for management telemetry. The
@@ -2113,7 +2254,7 @@ impl SessionManager {
 impl<B: SessionBackend> SessionCore<B> {
 	pub(crate) async fn authorize_client_for_test(&self, client_ip: IpAddr) -> StreamAuthorization {
 		let mut guard = self.lock().await;
-		guard.rotate_authorization(client_ip, false).unwrap();
+		guard.rotate_authorization(client_ip, false, None).unwrap();
 		guard.authorization_tx.as_ref().unwrap().borrow().clone()
 	}
 }

@@ -82,6 +82,7 @@ url = "2.5.8"
 uuid = { version = "1.28.0", features = ["v4"] }
 walkdir = "2.5.0"
 which = "8.0.6"
+wtransport = { version = "0.7.2", default-features = false, features = ["aws-lc-rs", "self-signed", "quinn"] }
 x509-parser = "0.18.1"
 yaml_serde = "0.10"
 xcursor = "0.3.11"

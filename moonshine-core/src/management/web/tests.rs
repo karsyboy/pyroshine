@@ -61,6 +61,8 @@ async fn start() -> Server {
 	));
 	let server = WebServer {
 		listener,
+		address,
+		browser_streaming: true,
 		tls: None,
 		url: format!("http://{address}/"),
 		assets: Assets::from_files(
@@ -371,6 +373,35 @@ async fn desktop_controls_require_authentication_and_csrf_before_any_host_action
 	for path in ["/api/v1/desktop/authorize", "/api/v1/desktop/restore"] {
 		assert_eq!(browser.send("POST", path, &[], Some("{}")).await.status, 403);
 	}
+}
+
+#[tokio::test]
+async fn browser_stream_tokens_need_a_session_and_csrf_and_pin_the_certificate() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	assert_eq!(
+		browser
+			.send("POST", "/api/v1/stream/token", &[], Some("{}"))
+			.await
+			.status,
+		401
+	);
+	browser.sign_in(&server).await;
+	// Without this page's origin and CSRF token.
+	assert_eq!(
+		browser
+			.send("POST", "/api/v1/stream/token", &[], Some("{}"))
+			.await
+			.status,
+		403
+	);
+	let reply = browser.post("/api/v1/stream/token", serde_json::json!({})).await;
+	assert_eq!(reply.status, 200);
+	let token = reply.json();
+	assert_eq!(token["port"], server.address.port());
+	assert_eq!(token["token"].as_str().map(str::len), Some(48));
+	// SHA-256 of the self-signed certificate, for `serverCertificateHashes`.
+	assert_eq!(token["certificate_hash"].as_array().map(Vec::len), Some(32));
 }
 
 #[tokio::test]

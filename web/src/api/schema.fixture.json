@@ -67,6 +67,7 @@
     "management": {
       "address": "127.0.0.1",
       "allowed_hosts": [],
+      "browser_streaming": true,
       "enabled": true,
       "port": 47990,
       "tls": false,
@@ -363,6 +364,18 @@
         },
         "label": "HTTPS private key",
         "path": "management.private_key",
+        "required": false,
+        "section": "web"
+      },
+      {
+        "advanced": false,
+        "caution": null,
+        "help": "Let the Play page stream to this browser over WebTransport, on this interface's port over UDP. Chrome, Edge and Firefox; the page must be opened as localhost or over HTTPS.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Stream to the browser",
+        "path": "management.browser_streaming",
         "required": false,
         "section": "web"
       },

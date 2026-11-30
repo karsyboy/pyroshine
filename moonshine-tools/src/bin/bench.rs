@@ -1281,6 +1281,7 @@ async fn run_benchmark(
 		client_ip: std::net::Ipv4Addr::LOCALHOST.into(),
 		client_identity: None,
 		vrr_requested: args.vrr,
+		browser: None,
 	};
 
 	tracing::info!("Initializing session...");

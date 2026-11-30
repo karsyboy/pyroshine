@@ -21,6 +21,10 @@
 //! looks like block padding loses it. A once-padded packet of whole blocks that
 //! happens to end like padding is cut by a few bytes; Opus decodes the rest.
 //!
+//! A browser streaming from the web interface sends its packets as plain Opus
+//! over its own encrypted connection (see `session::browser`); they take the same
+//! decoding path while the browser's generation is current.
+//!
 //! Nothing goes back to the client. The receiver only accepts datagrams from
 //! the authorized client's address that decrypt under the current session key,
 //! decodes them in arrival order (late packets are dropped, short gaps are
@@ -275,6 +279,11 @@ impl Receiver {
 			keys.material().generation(),
 			crate::session::authorization::canonical_ip(from.ip()),
 		);
+		self.play(sender, packet.sequence, &opus)
+	}
+
+	/// Decode one Opus packet of `sender` (key generation and client) in sequence order.
+	fn play(&mut self, sender: (u64, IpAddr), sequence: u16, opus: &[u8]) -> Received {
 		if self.sender != Some(sender) {
 			if self.sender.is_some() {
 				tracing::info!(client = %sender.1, "Microphone sender changed");
@@ -285,26 +294,26 @@ impl Receiver {
 
 		let mut concealed = 0;
 		if let Some(last) = self.last_sequence {
-			let distance = packet.sequence.wrapping_sub(last) as i16;
+			let distance = sequence.wrapping_sub(last) as i16;
 			if distance <= 0 && distance > RESTART_DISTANCE {
 				self.stats.late += 1;
 				return Received::Late;
 			}
 			if distance > 1 && distance as u16 - 1 <= MAX_CONCEALED_PACKETS {
 				concealed = distance as u16 - 1;
-				self.conceal(concealed, &opus);
+				self.conceal(concealed, opus);
 			}
 		}
-		self.last_sequence = Some(packet.sequence);
+		self.last_sequence = Some(sequence);
 		self.last_packet = Some(Instant::now());
 		self.stats.packets += 1;
 
-		if let Ok(samples) = opus::packet::get_nb_samples(&opus, MICROPHONE_SAMPLE_RATE)
+		if let Ok(samples) = opus::packet::get_nb_samples(opus, MICROPHONE_SAMPLE_RATE)
 			&& (1..=MAX_PACKET_SAMPLES).contains(&samples)
 		{
 			self.packet_samples = samples;
 		}
-		match self.decoder.decode_float(&opus, &mut self.pcm, false) {
+		match self.decoder.decode_float(opus, &mut self.pcm, false) {
 			Ok(samples) => self.feed.push(&self.pcm[..samples]),
 			Err(error) => {
 				self.stats.decode_errors += 1;
@@ -399,10 +408,15 @@ async fn receive(
 	socket: UdpSocket,
 	mut receiver: Receiver,
 	keys_rx: SessionKeysReceiver,
-	authorization_rx: AuthorizationReceiver,
+	mut authorization_rx: AuthorizationReceiver,
 	stop: ShutdownManager<SessionShutdownReason>,
 	_delay: DelayShutdownToken<SessionShutdownReason>,
 ) {
+	// A browser's packets, while its generation is current.
+	let mut browser = authorization_rx
+		.borrow_and_update()
+		.browser()
+		.and_then(|endpoint| endpoint.take_microphone());
 	let mut buf = vec![0u8; MAX_DATAGRAM];
 	let mut idle = tokio::time::interval(Duration::from_secs(1));
 	idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -410,6 +424,25 @@ async fn receive(
 	let mut unauthorized: u64 = 0;
 	loop {
 		tokio::select! {
+			Ok(()) = authorization_rx.changed() => {
+				browser = authorization_rx
+					.borrow_and_update()
+					.browser()
+					.and_then(|endpoint| endpoint.take_microphone());
+			},
+			Some((sequence, opus)) = next_browser_packet(&mut browser) => {
+				let sender = {
+					let authorization = authorization_rx.borrow();
+					(authorization.generation(), authorization.client_ip())
+				};
+				// The receiver follows 16-bit sequences; the browser's count wraps with them.
+				if matches!(receiver.play(sender, sequence as u16, &opus), Received::Played { .. })
+					&& started_at.is_none()
+				{
+					started_at = Some(Instant::now());
+					tracing::info!("Microphone started (browser)");
+				}
+			},
 			_ = idle.tick() => {
 				if receiver.expire(Instant::now())
 					&& let Some(started) = started_at.take()
@@ -451,6 +484,22 @@ async fn receive(
 		log_stopped(&mut receiver, started);
 	}
 	tracing::debug!("Microphone receiver stopped");
+}
+
+/// The next microphone packet of the browser, or never without one.
+async fn next_browser_packet(
+	browser: &mut Option<tokio::sync::mpsc::Receiver<(u32, Vec<u8>)>>,
+) -> Option<(u32, Vec<u8>)> {
+	match browser {
+		Some(receiver) => match receiver.recv().await {
+			Some(packet) => Some(packet),
+			None => {
+				*browser = None;
+				std::future::pending().await
+			},
+		},
+		None => std::future::pending().await,
+	}
 }
 
 fn log_stopped(receiver: &mut Receiver, started: Instant) {

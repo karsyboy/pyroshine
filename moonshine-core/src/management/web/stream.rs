@@ -1,0 +1,1081 @@
+//! Streaming to the browser over WebTransport: the web interface's Play page.
+//!
+//! The wire protocol, the frame sharding with Reed-Solomon parity and the send backpressure are
+//! upstream Moonshine's (`ui/src/stream.rs`, by Hans Gaiser), so the browser code stays close to
+//! upstream's. The session side is Pyroshine's: the browser owns an authorization generation
+//! (see `session::browser`), so a browser takes the same launch, resume, takeover and teardown
+//! paths as a Moonlight client.
+//!
+//! The page asks for a token (`POST /api/v1/stream/token`, an administrator request), opens a
+//! WebTransport session at `https://<host>:<port>/stream?token=<token>` on the web interface's
+//! port (UDP, same address) and opens one bidirectional stream for control messages. Its first
+//! message is `start`, with what it wants to stream. The certificate is self-signed, replaced
+//! every 10 days, and pinned by the page with `serverCertificateHashes`.
+//!
+//! # Wire protocol
+//!
+//! All numbers are little-endian.
+//!
+//! Datagrams from the server:
+//!
+//! | Type | Layout |
+//! |------|--------|
+//! | 1 video | type u8, flags u8 (bit 0 key frame, bit 1 recovery frame), frame u32, block u8, blocks u8, shard index u8, data shards u8, parity shards u8, reserved u8, first data shard u16, frame length u32, timestamp u64 (µs), shard |
+//! | 2 audio | type u8, sequence u32, timestamp u64 (µs), Opus packet |
+//!
+//! Datagrams from the browser:
+//!
+//! | Type | Layout |
+//! |------|--------|
+//! | 3 microphone | type u8, sequence u32, Opus packet (mono, 48 kHz) |
+//!
+//! A video frame is cut into shards of one size (the last one padded with zeros), in blocks of
+//! at most 255 shards. Each block has its data shards (index `0..data`), then its Reed-Solomon
+//! parity shards (index `data..data + parity`), as `fec-rs` (Moonlight's code) makes them. A block
+//! can be rebuilt from any `data` of its shards. The shard size is the datagram's length minus the
+//! header; data shard `i` of a block is at byte `(first + i) * shard size` of the frame.
+//!
+//! Control messages, on the bidirectional stream: length u32 (of what follows), type u8, payload.
+//!
+//! | From | Type | Payload |
+//! |------|------|---------|
+//! | browser | 1 start | first: JSON [`StreamRequest`]; then, empty, when it is ready for the media |
+//! | browser | 2 input | a Moonlight input packet (event type u32 and payload) |
+//! | browser | 3 key frame | none: a frame was lost |
+//! | browser | 4 stop | none: end the session |
+//! | browser | 5 ping | browser time f64 (ms) |
+//! | browser | 6 invalidate | first frame u32, last frame u32: frames from `first` were lost, and `last` is the newest frame seen |
+//! | server | 1 ready | JSON [`StreamParams`] |
+//! | server | 2 feedback | a Moonlight feedback packet (rumble and so on) |
+//! | server | 3 ended | the reason, UTF-8 |
+//! | server | 4 pong | the browser time f64 from the ping, server time u64 (µs) |
+//! | server | 5 error | what went wrong, UTF-8 |
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
+use tokio::sync::mpsc;
+use wtransport::endpoint::IncomingSession;
+use wtransport::error::SendDatagramError;
+use wtransport::quinn::congestion;
+use wtransport::{Connection, Endpoint, Identity, RecvStream, SendStream, ServerConfig};
+
+use super::http::Hosts;
+use crate::management::Management;
+use crate::session::browser::{BrowserCommand, BrowserEndpoint, BrowserEvent, BrowserLink, BrowserStart, EncodedFrame};
+use crate::session::stream::audio::{AudioChannels, AudioConfig, AudioStreamContext};
+use crate::session::stream::video::{
+	BitDepth, ChromaFormat, ColorRange, NegotiatedVideoFormat, VideoCodec, VideoStreamContext, video_bitrate_within,
+};
+
+/// A video codec, as the browser names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum BrowserCodec {
+	H264,
+	Hevc,
+	Av1,
+}
+
+impl From<BrowserCodec> for VideoCodec {
+	fn from(codec: BrowserCodec) -> Self {
+		match codec {
+			BrowserCodec::H264 => VideoCodec::H264,
+			BrowserCodec::Hevc => VideoCodec::Hevc,
+			BrowserCodec::Av1 => VideoCodec::Av1,
+		}
+	}
+}
+
+/// What the browser wants to stream.
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct StreamRequest {
+	/// The application to launch, as Moonlight knows its ID; `None` to resume the running
+	/// session. Ignored when the browser joins the running session.
+	#[serde(default)]
+	pub application_id: Option<i32>,
+	pub width: u32,
+	pub height: u32,
+	pub fps: u32,
+	pub bitrate_kbps: u32,
+	/// The codecs that the browser can decode, best first.
+	pub codecs: Vec<BrowserCodec>,
+	/// The codecs that the browser can decode in 10 bits (for HDR), best first.
+	#[serde(default)]
+	pub codecs_10bit: Vec<BrowserCodec>,
+	/// Stream HDR10 (10 bits, BT.2020, PQ) when this computer can.
+	#[serde(default)]
+	pub hdr: bool,
+	/// Audio channels: 2, 6 (5.1) or 8 (7.1).
+	#[serde(default = "stereo")]
+	pub audio_channels: u8,
+}
+
+fn stereo() -> u8 {
+	2
+}
+
+/// The stream as the server started it.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct StreamParams {
+	pub codec: BrowserCodec,
+	/// 10-bit video, whose frames are BT.2020 PQ while the content is HDR (the bitstream says).
+	pub hdr: bool,
+	pub width: u32,
+	pub height: u32,
+	pub fps: u32,
+	pub bitrate_kbps: u32,
+	/// Parity shards per 100 data shards of video (at least 2 per block); 0 for none.
+	pub fec_percent: u8,
+	pub audio_channels: u8,
+	/// Opus multistream streams and coupled streams.
+	pub audio_streams: u8,
+	pub audio_coupled_streams: u8,
+	/// Opus multistream mapping, in WAVE channel order (FL FR FC LFE RL RR SL SR). A decoder that
+	/// takes an `OpusHead` wants it in Vorbis order.
+	pub audio_mapping: Vec<u8>,
+	pub audio_sample_rate: u32,
+}
+
+/// How long a token is valid.
+const TOKEN_LIFETIME: Duration = Duration::from_secs(30);
+
+/// How long a self-signed certificate is used. Browsers accept a certificate by its hash only when
+/// it is valid for at most 14 days, so a new one replaces it before that.
+const CERTIFICATE_ROTATION: Duration = Duration::from_secs(10 * 24 * 60 * 60);
+
+/// The size of the datagram send buffer. Larger than a key frame at a high bitrate; the sender
+/// waits long before it fills (see [`MAX_QUEUED_FRAMES`]), because a full buffer drops the oldest
+/// datagrams.
+const DATAGRAM_SEND_BUFFER: usize = 8 * 1024 * 1024;
+
+/// The sender waits while more than this many average frames are queued. Meanwhile the frame
+/// holds its encoder credit, so capture admission drops captures before they are encoded.
+const MAX_QUEUED_FRAMES: usize = 2;
+
+/// The longest the sender waits for room for one frame before it drops it.
+const MAX_FRAME_WAIT: Duration = Duration::from_millis(500);
+
+/// The largest control message from the browser.
+const MAX_CONTROL_MESSAGE: usize = 64 * 1024;
+
+/// The header of a video datagram.
+const VIDEO_HEADER: usize = 1 + 1 + 4 + 1 + 1 + 1 + 1 + 1 + 1 + 2 + 4 + 8;
+
+/// The fewest parity shards in a block, when FEC is on.
+const MIN_PARITY_SHARDS: usize = 2;
+
+/// The most shards (data and parity) in one block: GF(2^8) has 256 elements.
+const MAX_BLOCK_SHARDS: usize = 255;
+
+/// Moonlight's default video packet size, kept in the browser's context for a Moonlight client
+/// that takes the session over (the browser path does not packetize).
+const TAKEOVER_PACKET_SIZE: usize = 1392;
+
+/// Bitrates the page may ask for, in kb/s.
+const BITRATE_KBPS: std::ops::RangeInclusive<u32> = 500..=500_000;
+
+const DATAGRAM_VIDEO: u8 = 1;
+const DATAGRAM_AUDIO: u8 = 2;
+const DATAGRAM_MICROPHONE: u8 = 3;
+
+const CLIENT_START: u8 = 1;
+const CLIENT_INPUT: u8 = 2;
+const CLIENT_KEY_FRAME: u8 = 3;
+const CLIENT_STOP: u8 = 4;
+const CLIENT_PING: u8 = 5;
+const CLIENT_INVALIDATE: u8 = 6;
+
+const SERVER_READY: u8 = 1;
+const SERVER_FEEDBACK: u8 = 2;
+const SERVER_ENDED: u8 = 3;
+const SERVER_PONG: u8 = 4;
+const SERVER_ERROR: u8 = 5;
+
+/// What the page needs to open WebTransport.
+#[derive(Debug, Serialize)]
+pub(crate) struct TokenResponse {
+	pub token: String,
+	/// The UDP port; the host is the page's own.
+	pub port: u16,
+	/// SHA-256 of the self-signed certificate, for `serverCertificateHashes`.
+	pub certificate_hash: Vec<u8>,
+}
+
+struct Token {
+	/// The page's address.
+	peer: IpAddr,
+	expires: Instant,
+}
+
+/// Who may open a stream: the names and scheme of the web interface's own pages.
+struct Access {
+	hosts: Arc<Hosts>,
+	https: bool,
+}
+
+/// The WebTransport side of the web interface.
+pub(crate) struct WebTransport {
+	port: u16,
+	/// The hash of the current self-signed certificate.
+	certificate_hash: Mutex<Vec<u8>>,
+	tokens: Mutex<HashMap<String, Token>>,
+	/// The time base of the timestamps on the wire.
+	epoch: Instant,
+}
+
+impl WebTransport {
+	/// A new single-use token for a page at `peer`.
+	pub(crate) fn issue_token(&self, peer: IpAddr) -> Result<TokenResponse, String> {
+		use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+		let mut bytes = [0u8; 24];
+		SystemRandom::new()
+			.fill(&mut bytes)
+			.map_err(|_| "Failed to make a stream token.".to_string())?;
+		let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+
+		let now = Instant::now();
+		let mut tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+		tokens.retain(|_, token| token.expires > now);
+		tokens.insert(
+			token.clone(),
+			Token {
+				peer: peer.to_canonical(),
+				expires: now + TOKEN_LIFETIME,
+			},
+		);
+
+		Ok(TokenResponse {
+			token,
+			port: self.port,
+			certificate_hash: self
+				.certificate_hash
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner)
+				.clone(),
+		})
+	}
+
+	/// Take a token, if it is valid and was issued to `peer`.
+	fn redeem(&self, token: &str, peer: IpAddr) -> bool {
+		let mut tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+		match tokens.remove(token) {
+			Some(entry) => entry.expires > Instant::now() && same_peer(entry.peer, peer.to_canonical()),
+			None => false,
+		}
+	}
+
+	fn micros(&self, at: Instant) -> u64 {
+		at.saturating_duration_since(self.epoch).as_micros() as u64
+	}
+}
+
+/// Whether two addresses can be the same browser. The page and the stream can use different
+/// address families (TCP over IPv4, QUIC over IPv6), so only addresses of one family are compared,
+/// and all loopback addresses are one.
+fn same_peer(a: IpAddr, b: IpAddr) -> bool {
+	if a.is_loopback() || b.is_loopback() {
+		return a.is_loopback() && b.is_loopback();
+	}
+	a.is_ipv4() != b.is_ipv4() || a == b
+}
+
+/// Start the WebTransport server on the web interface's address and port (UDP).
+pub(crate) fn serve(
+	management: Arc<Management>,
+	address: SocketAddr,
+	hosts: Arc<Hosts>,
+	https: bool,
+	shutdown: async_shutdown::ShutdownManager<crate::ShutdownReason>,
+) -> Result<Arc<WebTransport>, String> {
+	let identity = self_signed()?;
+	let webtransport = Arc::new(WebTransport {
+		port: address.port(),
+		certificate_hash: Mutex::new(hash(&identity)),
+		tokens: Mutex::new(HashMap::new()),
+		epoch: Instant::now(),
+	});
+	let endpoint = Arc::new(
+		Endpoint::server(server_config(address, identity))
+			.map_err(|e| format!("cannot listen for browser streams on udp://{address}: {e}"))?,
+	);
+	tracing::info!("Web management listening for browser streams on udp://{address}");
+
+	let access = Arc::new(Access { hosts, https });
+	tokio::spawn(shutdown.wrap_cancel(accept(endpoint.clone(), management, webtransport.clone(), access)));
+	tokio::spawn(shutdown.wrap_cancel({
+		let webtransport = webtransport.clone();
+		async move {
+			loop {
+				tokio::time::sleep(CERTIFICATE_ROTATION).await;
+				let identity = match self_signed() {
+					Ok(identity) => identity,
+					Err(e) => {
+						tracing::warn!("{e}");
+						continue;
+					},
+				};
+				let hash = hash(&identity);
+				if let Err(e) = endpoint.reload_config(server_config(address, identity), false) {
+					tracing::warn!("Failed to replace the browser streaming certificate: {e}");
+					continue;
+				}
+				*webtransport
+					.certificate_hash
+					.lock()
+					.unwrap_or_else(PoisonError::into_inner) = hash;
+				tracing::debug!("Replaced the browser streaming certificate.");
+			}
+		}
+	}));
+	Ok(webtransport)
+}
+
+fn self_signed() -> Result<Identity, String> {
+	Identity::self_signed(["localhost"]).map_err(|e| format!("Failed to make a certificate for browser streams: {e}"))
+}
+
+fn hash(identity: &Identity) -> Vec<u8> {
+	identity.certificate_chain().as_slice()[0].hash().as_ref().to_vec()
+}
+
+fn server_config(address: SocketAddr, identity: Identity) -> ServerConfig {
+	let mut transport = wtransport::config::QuicTransportConfig::default();
+	transport.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
+	transport.datagram_receive_buffer_size(Some(256 * 1024));
+	transport.max_idle_timeout(Some(Duration::from_secs(10).try_into().expect("a valid idle timeout")));
+	// Keep the connection open while the application starts, which can take long.
+	transport.keep_alive_interval(Some(Duration::from_secs(2)));
+	transport.congestion_controller_factory(Arc::new(congestion::CubicConfig::default()));
+	ServerConfig::builder()
+		.with_bind_address(address)
+		.with_custom_transport(identity, transport)
+		.build()
+}
+
+async fn accept(
+	endpoint: Arc<Endpoint<wtransport::endpoint::endpoint_side::Server>>,
+	management: Arc<Management>,
+	webtransport: Arc<WebTransport>,
+	access: Arc<Access>,
+) {
+	loop {
+		let incoming = endpoint.accept().await;
+		tokio::spawn(session(
+			incoming,
+			management.clone(),
+			webtransport.clone(),
+			access.clone(),
+		));
+	}
+}
+
+/// Whether a WebTransport request comes from one of the web interface's own pages: a name the
+/// interface answers to (DNS rebinding), and that page's origin.
+fn from_own_page(access: &Access, authority: &str, origin: Option<&str>) -> bool {
+	let scheme = if access.https { "https" } else { "http" };
+	access.hosts.accepts(authority)
+		&& origin.is_some_and(|origin| origin.eq_ignore_ascii_case(&format!("{scheme}://{authority}")))
+}
+
+async fn session(
+	incoming: IncomingSession,
+	management: Arc<Management>,
+	webtransport: Arc<WebTransport>,
+	access: Arc<Access>,
+) {
+	let request = match incoming.await {
+		Ok(request) => request,
+		Err(e) => {
+			tracing::debug!("A browser stream failed to connect: {e}");
+			return;
+		},
+	};
+	let peer = request.remote_address();
+
+	if !from_own_page(&access, request.authority(), request.origin()) {
+		tracing::warn!(target: "pyroshine::audit", %peer, "Refused a browser stream that does not come from the Pyroshine page");
+		request.forbidden().await;
+		return;
+	}
+	let token = request
+		.path()
+		.strip_prefix("/stream?")
+		.and_then(|query| query.split('&').find_map(|pair| pair.strip_prefix("token=")))
+		.unwrap_or_default()
+		.to_string();
+	if !webtransport.redeem(&token, peer.ip()) {
+		tracing::warn!(target: "pyroshine::audit", %peer, "Refused a browser stream without a valid token");
+		request.forbidden().await;
+		return;
+	}
+
+	let connection = match request.accept().await {
+		Ok(connection) => connection,
+		Err(e) => {
+			tracing::debug!("A browser stream from {peer} failed to open: {e}");
+			return;
+		},
+	};
+
+	let (mut send, mut recv) = match tokio::time::timeout(Duration::from_secs(10), connection.accept_bi()).await {
+		Ok(Ok(streams)) => streams,
+		_ => {
+			tracing::debug!("The browser at {peer} opened no control stream.");
+			return;
+		},
+	};
+
+	// The first message says what to stream.
+	let request: StreamRequest = match read_message(&mut recv).await {
+		Some((CLIENT_START, payload)) => match serde_json::from_slice(&payload) {
+			Ok(request) => request,
+			Err(e) => {
+				let _ = write_message(
+					&mut send,
+					SERVER_ERROR,
+					format!("The start message is not valid: {e}").as_bytes(),
+				)
+				.await;
+				return;
+			},
+		},
+		_ => return,
+	};
+
+	tracing::info!(target: "pyroshine::audit", %peer, ?request, "A browser starts a stream");
+	let started = match negotiate(&management, &request, peer.ip()) {
+		Ok((start, params)) => {
+			let (endpoint, link) = BrowserEndpoint::new();
+			management
+				.sessions
+				.stream_to_browser(start, endpoint)
+				.await
+				.map(|()| (params, link))
+		},
+		Err(reason) => Err(reason),
+	};
+	let (params, link) = match started {
+		Ok(started) => started,
+		Err(reason) => {
+			tracing::warn!("The browser stream from {peer} failed to start: {reason}");
+			let _ = write_message(&mut send, SERVER_ERROR, reason.as_bytes()).await;
+			let _ = send.finish().await;
+			// Give the message time to arrive before the connection closes.
+			tokio::time::sleep(Duration::from_millis(500)).await;
+			return;
+		},
+	};
+
+	let ready = serde_json::to_vec(&params).unwrap_or_default();
+	if write_message(&mut send, SERVER_READY, &ready).await.is_err() {
+		return;
+	}
+
+	run(connection, send, recv, link, params, &webtransport, &management).await;
+	tracing::info!("The browser stream from {peer} ended.");
+}
+
+/// The stream contexts for `request`, as RTSP would negotiate them for a Moonlight client, and
+/// the parameters the browser decodes with.
+fn negotiate(
+	management: &Management,
+	request: &StreamRequest,
+	peer: IpAddr,
+) -> Result<(BrowserStart, StreamParams), String> {
+	let config = &management.running_config;
+	let application = match request.application_id {
+		Some(id) => {
+			let catalog = management.library.catalog();
+			let entry = catalog
+				.find(id)
+				.ok_or_else(|| "The application is not in the library.".to_string())?;
+			Some((entry.application.clone(), id))
+		},
+		None => None,
+	};
+
+	let hdr = request.hdr && management.hdr_advertised;
+	let codecs = if hdr { &request.codecs_10bit } else { &request.codecs };
+	let format = codecs
+		.iter()
+		.map(|codec| {
+			let codec = VideoCodec::from(*codec);
+			if hdr {
+				NegotiatedVideoFormat::hdr10(codec, ChromaFormat::Yuv420, ColorRange::Limited)
+			} else {
+				NegotiatedVideoFormat::sdr(codec, ChromaFormat::Yuv420, BitDepth::Eight, ColorRange::Limited)
+			}
+		})
+		.find(|format| crate::healthcheck::supports_video_format(management.supported_codecs, *format))
+		.ok_or_else(|| {
+			format!(
+				"This computer encodes no {}codec that this browser decodes.",
+				if hdr { "10-bit " } else { "" }
+			)
+		})?;
+	let codec = *codecs
+		.iter()
+		.find(|codec| VideoCodec::from(**codec) == format.codec)
+		.expect("the format came from this list");
+
+	let channels = match request.audio_channels {
+		6 => AudioChannels::Surround51,
+		8 => AudioChannels::Surround71,
+		_ => AudioChannels::Stereo,
+	};
+	let channel_mask = match channels {
+		AudioChannels::Stereo => 0x3,
+		AudioChannels::Surround51 => 0x3f,
+		AudioChannels::Surround71 => 0x63f,
+	};
+	let audio = AudioStreamContext {
+		packet_duration_ms: 10,
+		qos: false,
+		// High-quality surround packets do not fit one datagram on every path (Tailscale's MTU is
+		// 1280), so surround uses the normal quality.
+		audio_config: AudioConfig::from_channels(channels, channel_mask, channels == AudioChannels::Stereo),
+		encrypt_audio: false,
+	};
+
+	let fec_percent = config.stream.video.fec_percentage.min(100);
+	let requested = usize::try_from(request.bitrate_kbps.clamp(*BITRATE_KBPS.start(), *BITRATE_KBPS.end()))
+		.unwrap_or(usize::MAX)
+		.saturating_mul(1000);
+	let audio_bitrate = usize::try_from(audio.opus_bitrate()).unwrap_or(0);
+	let video = VideoStreamContext {
+		width: request.width,
+		height: request.height,
+		fps: request.fps,
+		packet_size: TAKEOVER_PACKET_SIZE,
+		bitrate: video_bitrate_within(requested, fec_percent, audio_bitrate),
+		minimum_fec_packets: 2,
+		qos: false,
+		format,
+		// The browser recovers from a lost frame with reference frame invalidation, as a Moonlight
+		// client that leaves the reference count to the host does.
+		max_reference_frames: crate::rtsp::reference_frames(0, request.fps),
+		encrypt_video: false,
+		..Default::default()
+	};
+	video.validate()?;
+
+	let stream_config = &audio.audio_config.stream_config;
+	let params = StreamParams {
+		codec,
+		hdr,
+		width: video.width,
+		height: video.height,
+		fps: video.fps,
+		bitrate_kbps: (video.bitrate / 1000) as u32,
+		fec_percent,
+		audio_channels: stream_config.channels as u8,
+		audio_streams: stream_config.streams,
+		audio_coupled_streams: stream_config.coupled_streams,
+		audio_mapping: stream_config.mapping[..stream_config.channels as usize].to_vec(),
+		audio_sample_rate: audio.sample_rate_hz(),
+	};
+	Ok((
+		BrowserStart {
+			application,
+			peer,
+			video,
+			audio,
+		},
+		params,
+	))
+}
+
+/// What the browser's control stream carries besides commands for the session.
+enum ControlEvent {
+	Ping(f64),
+	Stop,
+}
+
+async fn run(
+	connection: Connection,
+	mut send: SendStream,
+	recv: RecvStream,
+	mut link: BrowserLink,
+	params: StreamParams,
+	webtransport: &WebTransport,
+	management: &Arc<Management>,
+) {
+	let (control_tx, mut control_rx) = mpsc::channel::<ControlEvent>(16);
+	let mut reader = tokio::spawn(read_commands(recv, link.commands.clone(), control_tx));
+
+	let average_frame = (params.bitrate_kbps as usize * 1000 / 8) / params.fps.max(1) as usize
+		* (100 + usize::from(params.fec_percent))
+		/ 100;
+	let mut audio_sequence = 0u32;
+	let mut audio_too_large = false;
+	let mut skip_until_key_frame = false;
+	let mut fec = Fec::new(params.fec_percent);
+
+	loop {
+		tokio::select! {
+			frame = link.video.recv() => {
+				let Some(frame) = frame else { break };
+				if skip_until_key_frame && !frame.key_frame {
+					continue;
+				}
+				match send_frame(&connection, &frame, average_frame, webtransport, &mut fec).await {
+					Ok(true) => skip_until_key_frame = false,
+					Ok(false) => {
+						// The frame did not go out: everything after it is useless until a key frame.
+						skip_until_key_frame = true;
+						let _ = link.commands.try_send(BrowserCommand::RequestKeyFrame);
+					},
+					Err(()) => break,
+				}
+			},
+			packet = link.audio.recv() => {
+				let Some(packet) = packet else { break };
+				let mut datagram = Vec::with_capacity(13 + packet.len());
+				datagram.push(DATAGRAM_AUDIO);
+				datagram.extend_from_slice(&audio_sequence.to_le_bytes());
+				datagram.extend_from_slice(&webtransport.micros(Instant::now()).to_le_bytes());
+				datagram.extend_from_slice(&packet);
+				audio_sequence = audio_sequence.wrapping_add(1);
+				match connection.send_datagram(datagram) {
+					Ok(()) => {},
+					// A packet larger than the path allows: the browser hears a short gap.
+					Err(SendDatagramError::TooLarge) => {
+						if !audio_too_large {
+							audio_too_large = true;
+							tracing::warn!(
+								"An audio packet of {} bytes is too large for the network path to the browser ({:?} bytes); such packets are dropped.",
+								packet.len(),
+								connection.max_datagram_size()
+							);
+						}
+					},
+					Err(_) => break,
+				}
+			},
+			event = link.events.recv() => match event {
+				Some(BrowserEvent::Feedback(packet)) => {
+					if write_message(&mut send, SERVER_FEEDBACK, &packet).await.is_err() {
+						break;
+					}
+				},
+				Some(BrowserEvent::Ended(reason)) => {
+					let _ = write_message(&mut send, SERVER_ENDED, reason.as_bytes()).await;
+					let _ = send.finish().await;
+					tokio::time::sleep(Duration::from_millis(200)).await;
+					break;
+				},
+				None => {
+					let _ = write_message(&mut send, SERVER_ENDED, b"The session ended.").await;
+					let _ = send.finish().await;
+					tokio::time::sleep(Duration::from_millis(200)).await;
+					break;
+				},
+			},
+			Some(event) = control_rx.recv() => match event {
+				ControlEvent::Ping(sent_at) => {
+					let mut payload = Vec::with_capacity(16);
+					payload.extend_from_slice(&sent_at.to_le_bytes());
+					payload.extend_from_slice(&webtransport.micros(Instant::now()).to_le_bytes());
+					if write_message(&mut send, SERVER_PONG, &payload).await.is_err() {
+						break;
+					}
+				},
+				ControlEvent::Stop => {
+					tracing::info!("The browser ended the session");
+					let _ = management.op_end_session("web:browser").await;
+				},
+			},
+			datagram = connection.receive_datagram() => {
+				let Ok(datagram) = datagram else { break };
+				if let Some(packet) = microphone_packet(&datagram) {
+					// Never wait here: the video and audio go out in this loop.
+					let _ = link.microphone.try_send(packet);
+				}
+			},
+			_ = &mut reader => break,
+			_ = connection.closed() => break,
+		}
+	}
+
+	reader.abort();
+	connection.close(0u32.into(), b"");
+}
+
+/// Send one frame as datagrams. Waits while the send queue is long; the frame keeps its encoder
+/// credit meanwhile, so capture admission drops captures instead. Returns false when the frame was
+/// dropped, and an error when the connection is gone.
+async fn send_frame(
+	connection: &Connection,
+	frame: &EncodedFrame,
+	average_frame: usize,
+	webtransport: &WebTransport,
+	fec: &mut Fec,
+) -> Result<bool, ()> {
+	let max_datagram = connection.max_datagram_size().ok_or(())?;
+	if max_datagram <= VIDEO_HEADER {
+		return Err(());
+	}
+	let flags = u8::from(frame.key_frame) | (u8::from(frame.recovery) << 1);
+	let timestamp = webtransport.micros(frame.captured_at);
+	let Some(datagrams) = fec.datagrams(
+		&frame.data,
+		frame.frame_number,
+		flags,
+		timestamp,
+		max_datagram - VIDEO_HEADER,
+	) else {
+		tracing::warn!("A frame of {} bytes is too large to send.", frame.data.len());
+		return Ok(false);
+	};
+	let bytes: usize = datagrams.iter().map(Vec::len).sum();
+
+	// Wait while the queue holds more than a few frames, or the frame does not fit.
+	let quic = connection.quic_connection();
+	let limit = average_frame * MAX_QUEUED_FRAMES;
+	let started = Instant::now();
+	loop {
+		let space = quic.datagram_send_buffer_space();
+		let queued = DATAGRAM_SEND_BUFFER.saturating_sub(space);
+		if space >= bytes && queued <= limit {
+			break;
+		}
+		if started.elapsed() > MAX_FRAME_WAIT {
+			tracing::debug!(
+				"Dropped a frame of {} bytes: the network is too slow.",
+				frame.data.len()
+			);
+			return Ok(false);
+		}
+		tokio::time::sleep(Duration::from_millis(1)).await;
+	}
+
+	for datagram in datagrams {
+		match connection.send_datagram(datagram) {
+			Ok(()) => {},
+			// The path's datagram size shrank since the shards were cut: the next frame fits.
+			Err(SendDatagramError::TooLarge) => return Ok(false),
+			Err(_) => return Err(()),
+		}
+	}
+	Ok(true)
+}
+
+/// Cuts frames into shards and adds Reed-Solomon parity shards.
+struct Fec {
+	percent: usize,
+	/// Codecs by (data shards, parity shards).
+	codecs: HashMap<(usize, usize), fec_rs::ReedSolomon>,
+}
+
+impl Fec {
+	fn new(percent: u8) -> Self {
+		Self {
+			percent: usize::from(percent),
+			codecs: HashMap::new(),
+		}
+	}
+
+	/// The parity shards for a block of `data` data shards.
+	fn parity(&self, data: usize) -> usize {
+		if self.percent == 0 {
+			return 0;
+		}
+		(data * self.percent)
+			.div_ceil(100)
+			.max(MIN_PARITY_SHARDS)
+			.min(MAX_BLOCK_SHARDS - data)
+	}
+
+	/// The most data shards in one block.
+	fn max_block_data(&self) -> usize {
+		let mut data = MAX_BLOCK_SHARDS * 100 / (100 + self.percent);
+		while data > 1 && data + self.parity(data) > MAX_BLOCK_SHARDS {
+			data -= 1;
+		}
+		data
+	}
+
+	/// The datagrams of a frame, with at most `max_shard` bytes of shard each. `None` when the
+	/// frame is too large.
+	fn datagrams(
+		&mut self,
+		frame: &[u8],
+		number: u32,
+		flags: u8,
+		timestamp: u64,
+		max_shard: usize,
+	) -> Option<Vec<Vec<u8>>> {
+		let length = frame.len();
+		let shards = length.div_ceil(max_shard).max(1);
+		// Even shards: the padding is less than one byte per shard.
+		let shard_size = length.div_ceil(shards).max(1);
+		let blocks = shards.div_ceil(self.max_block_data());
+		if blocks > usize::from(u8::MAX) || shards > usize::from(u16::MAX) || u32::try_from(length).is_err() {
+			return None;
+		}
+
+		let mut datagrams = Vec::new();
+		let mut first = 0;
+		for block in 0..blocks {
+			// Spread the shards evenly over the blocks.
+			let data = shards / blocks + usize::from(block < shards % blocks);
+			let parity = self.parity(data);
+			let mut block_shards: Vec<Vec<u8>> = (0..data + parity)
+				.map(|index| {
+					let mut shard = vec![0u8; shard_size];
+					if index < data {
+						let start = ((first + index) * shard_size).min(length);
+						let end = (start + shard_size).min(length);
+						shard[..end - start].copy_from_slice(&frame[start..end]);
+					}
+					shard
+				})
+				.collect();
+			if parity > 0 {
+				let codec = match self.codecs.entry((data, parity)) {
+					std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+					std::collections::hash_map::Entry::Vacant(entry) => {
+						entry.insert(fec_rs::ReedSolomon::new(data, parity).ok()?)
+					},
+				};
+				codec.encode(&mut block_shards).ok()?;
+			}
+
+			for (index, shard) in block_shards.into_iter().enumerate() {
+				let mut datagram = Vec::with_capacity(VIDEO_HEADER + shard.len());
+				datagram.push(DATAGRAM_VIDEO);
+				datagram.push(flags);
+				datagram.extend_from_slice(&number.to_le_bytes());
+				datagram.push(block as u8);
+				datagram.push(blocks as u8);
+				datagram.push(index as u8);
+				datagram.push(data as u8);
+				datagram.push(parity as u8);
+				datagram.push(0);
+				datagram.extend_from_slice(&(first as u16).to_le_bytes());
+				datagram.extend_from_slice(&(length as u32).to_le_bytes());
+				datagram.extend_from_slice(&timestamp.to_le_bytes());
+				datagram.extend_from_slice(&shard);
+				datagrams.push(datagram);
+			}
+			first += data;
+		}
+		Some(datagrams)
+	}
+}
+
+/// Read the browser's control messages until the stream closes.
+async fn read_commands(
+	mut recv: RecvStream,
+	commands: mpsc::Sender<BrowserCommand>,
+	control: mpsc::Sender<ControlEvent>,
+) {
+	while let Some((kind, payload)) = read_message(&mut recv).await {
+		let command = match kind {
+			CLIENT_START => BrowserCommand::Start,
+			CLIENT_INPUT => BrowserCommand::Input(payload),
+			CLIENT_KEY_FRAME => BrowserCommand::RequestKeyFrame,
+			CLIENT_INVALIDATE => {
+				let Some((first, last)) = payload.split_first_chunk::<4>().and_then(|(first, rest)| {
+					let last = <[u8; 4]>::try_from(rest).ok()?;
+					Some((u32::from_le_bytes(*first), u32::from_le_bytes(last)))
+				}) else {
+					continue;
+				};
+				BrowserCommand::InvalidateReferenceFrames { first, last }
+			},
+			CLIENT_STOP => {
+				let _ = control.send(ControlEvent::Stop).await;
+				continue;
+			},
+			CLIENT_PING => {
+				if let Ok(bytes) = <[u8; 8]>::try_from(payload.as_slice()) {
+					let _ = control.try_send(ControlEvent::Ping(f64::from_le_bytes(bytes)));
+				}
+				continue;
+			},
+			kind => {
+				tracing::debug!("Ignored an unknown control message ({kind}) from the browser.");
+				continue;
+			},
+		};
+		if commands.send(command).await.is_err() {
+			break;
+		}
+	}
+}
+
+/// A microphone packet from a browser datagram: its sequence number and Opus packet.
+fn microphone_packet(datagram: &[u8]) -> Option<(u32, Vec<u8>)> {
+	let (&kind, rest) = datagram.split_first()?;
+	if kind != DATAGRAM_MICROPHONE {
+		return None;
+	}
+	let (sequence, data) = rest.split_first_chunk::<4>()?;
+	if data.is_empty() {
+		return None;
+	}
+	Some((u32::from_le_bytes(*sequence), data.to_vec()))
+}
+
+async fn read_message(recv: &mut RecvStream) -> Option<(u8, Vec<u8>)> {
+	let length = recv.read_u32_le().await.ok()? as usize;
+	if length == 0 || length > MAX_CONTROL_MESSAGE {
+		return None;
+	}
+	let mut message = vec![0u8; length];
+	recv.read_exact(&mut message).await.ok()?;
+	let kind = message.remove(0);
+	Some((kind, message))
+}
+
+async fn write_message(send: &mut SendStream, kind: u8, payload: &[u8]) -> Result<(), ()> {
+	let mut message = Vec::with_capacity(5 + payload.len());
+	message.extend_from_slice(&(payload.len() as u32 + 1).to_le_bytes());
+	message.push(kind);
+	message.extend_from_slice(payload);
+	send.write_all(&message).await.map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn webtransport() -> WebTransport {
+		WebTransport {
+			port: 1,
+			certificate_hash: Mutex::new(Vec::new()),
+			tokens: Mutex::new(HashMap::new()),
+			epoch: Instant::now(),
+		}
+	}
+
+	#[test]
+	fn tokens_are_single_use_and_bound_to_the_peer() {
+		let webtransport = webtransport();
+		let peer: IpAddr = "192.168.1.2".parse().unwrap();
+		let token = webtransport.issue_token(peer).unwrap().token;
+		assert!(!webtransport.redeem(&token, "192.168.1.3".parse().unwrap()));
+
+		let token = webtransport.issue_token(peer).unwrap().token;
+		assert!(webtransport.redeem(&token, "::ffff:192.168.1.2".parse().unwrap()));
+		assert!(!webtransport.redeem(&token, peer));
+		assert!(!webtransport.redeem("", peer));
+
+		let loopback = webtransport.issue_token("127.0.0.1".parse().unwrap()).unwrap().token;
+		assert!(webtransport.redeem(&loopback, "::1".parse().unwrap()));
+		let remote = webtransport.issue_token(peer).unwrap().token;
+		assert!(!webtransport.redeem(&remote, "127.0.0.1".parse().unwrap()));
+	}
+
+	#[test]
+	fn expired_tokens_are_refused() {
+		let webtransport = webtransport();
+		let peer: IpAddr = "127.0.0.1".parse().unwrap();
+		let token = webtransport.issue_token(peer).unwrap().token;
+		webtransport.tokens.lock().unwrap().get_mut(&token).unwrap().expires = Instant::now() - Duration::from_secs(1);
+		assert!(!webtransport.redeem(&token, peer));
+	}
+
+	#[test]
+	fn only_the_interface_own_pages_open_streams() {
+		let access = Access {
+			hosts: Arc::new(Hosts::new(47990, "127.0.0.1".parse().unwrap(), &[])),
+			https: false,
+		};
+		assert!(from_own_page(
+			&access,
+			"127.0.0.1:47990",
+			Some("http://127.0.0.1:47990")
+		));
+		assert!(from_own_page(
+			&access,
+			"localhost:47990",
+			Some("http://localhost:47990")
+		));
+		// Another page, a page on another port, HTTPS on an HTTP interface, no origin, and a
+		// name that is not this host's (DNS rebinding).
+		assert!(!from_own_page(&access, "127.0.0.1:47990", Some("http://evil.example")));
+		assert!(!from_own_page(
+			&access,
+			"127.0.0.1:47990",
+			Some("http://127.0.0.1:8080")
+		));
+		assert!(!from_own_page(
+			&access,
+			"127.0.0.1:47990",
+			Some("https://127.0.0.1:47990")
+		));
+		assert!(!from_own_page(&access, "127.0.0.1:47990", None));
+		assert!(!from_own_page(
+			&access,
+			"evil.example:47990",
+			Some("http://evil.example:47990")
+		));
+	}
+
+	#[test]
+	fn blocks_hold_at_most_255_shards() {
+		for percent in [0u8, 1, 20, 50, 100] {
+			let fec = Fec::new(percent);
+			let data = fec.max_block_data();
+			assert!(
+				data >= 1 && data + fec.parity(data) <= MAX_BLOCK_SHARDS,
+				"{percent}%: {data}"
+			);
+			if percent > 0 {
+				assert!(fec.parity(1) >= MIN_PARITY_SHARDS);
+			}
+		}
+	}
+
+	#[test]
+	fn any_data_shards_of_a_block_rebuild_the_frame() {
+		let frame: Vec<u8> = (0..54_321u32).map(|i| (i * 7 + i / 255) as u8).collect();
+		let mut fec = Fec::new(20);
+		let datagrams = fec.datagrams(&frame, 7, 1, 42, 1000).unwrap();
+		// Rebuild every block after losing its first `parity` shards.
+		let mut rebuilt = vec![0u8; frame.len()];
+		let mut by_block: HashMap<u8, Vec<&Vec<u8>>> = HashMap::new();
+		for datagram in &datagrams {
+			assert_eq!(datagram[0], DATAGRAM_VIDEO);
+			assert_eq!(u32::from_le_bytes(datagram[2..6].try_into().unwrap()), 7);
+			by_block.entry(datagram[6]).or_default().push(datagram);
+		}
+		for shards in by_block.values() {
+			let data = usize::from(shards[0][9]);
+			let parity = usize::from(shards[0][10]);
+			let first = usize::from(u16::from_le_bytes(shards[0][12..14].try_into().unwrap()));
+			let shard_size = shards[0].len() - VIDEO_HEADER;
+			let mut slots: Vec<Option<Vec<u8>>> = shards.iter().map(|d| Some(d[VIDEO_HEADER..].to_vec())).collect();
+			for slot in slots.iter_mut().take(parity) {
+				*slot = None;
+			}
+			fec_rs::ReedSolomon::new(data, parity)
+				.unwrap()
+				.reconstruct(&mut slots)
+				.unwrap();
+			for (index, shard) in slots.into_iter().take(data).enumerate() {
+				let start = (first + index) * shard_size;
+				if start >= frame.len() {
+					continue;
+				}
+				let end = (start + shard_size).min(frame.len());
+				rebuilt[start..end].copy_from_slice(&shard.unwrap()[..end - start]);
+			}
+		}
+		assert_eq!(rebuilt, frame);
+	}
+
+	#[test]
+	fn microphone_datagrams_carry_a_sequence_and_opus() {
+		assert_eq!(microphone_packet(&[3, 5, 0, 0, 0, 9, 9]), Some((5, vec![9, 9])));
+		assert_eq!(microphone_packet(&[3, 5, 0, 0, 0]), None);
+		assert_eq!(microphone_packet(&[1, 5, 0, 0, 0, 9]), None);
+	}
+}
