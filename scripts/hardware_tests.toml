@@ -169,6 +169,12 @@ requires = ["input-devices"]
 env = { MOONSHINE_TEST_DEVICES = "1" }
 
 [[test]]
+name = "session::stream::control::input::gamepad::compatibility_tests::game_mode_pads_are_tagged_for_the_sandbox"
+requires = ["input-devices"]
+env = { MOONSHINE_TEST_DEVICES = "1" }
+timeout = 60
+
+[[test]]
 name = "session::stream::video::packetizer::tests::transport_packetizer_measurements"
 kind = "informational"
 

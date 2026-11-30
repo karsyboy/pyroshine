@@ -1057,6 +1057,76 @@ mod compatibility_tests {
 	/// are joined, so each destruction is prompt and the process returns to
 	/// its thread count. `MOONSHINE_TEST_DEVICES=1 cargo test -p moonshine-core
 	/// native_devices_join -- --ignored --nocapture`
+	/// Game Mode's pads carry the session's sandbox tag: the uinput pads (Xbox, Switch) by their
+	/// name, the HID pads (DualSense, Steam Deck) by their HID `phys`, which the sandbox's device
+	/// task and the isolation udev rule match. Desktop Mode's pads stay untagged.
+	#[test]
+	#[ignore = "needs /dev/uhid and /dev/uinput access: MOONSHINE_TEST_DEVICES=1"]
+	fn game_mode_pads_are_tagged_for_the_sandbox() {
+		use super::super::ownership::FeedbackRoute;
+		use std::sync::Arc;
+		assert!(
+			std::env::var_os("MOONSHINE_TEST_DEVICES").is_some(),
+			"set MOONSHINE_TEST_DEVICES=1"
+		);
+		let tag = format!("moonshine/pyroshine-test-{}/", std::process::id());
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		let local = tokio::task::LocalSet::new();
+		local.block_on(&runtime, async {
+			let create = |index: u8, kind: u8, capabilities: u16, tag: Option<&str>| {
+				let [low, high] = capabilities.to_le_bytes();
+				let info = GamepadInfo::from_bytes(&[index, kind, low, high, 0, 0, 0, 0]).unwrap();
+				let route = FeedbackRoute::new(index, true, Arc::new(tokio::sync::Notify::new()));
+				Gamepad::new(&info, route, GamepadEmulation::Auto, tag).expect("device creation")
+			};
+			// Xbox, DualSense, Switch, Steam Deck; and an untagged Xbox pad (Desktop Mode).
+			let pads = [
+				create(0, 1, 0, Some(&tag)),
+				create(1, 2, 0, Some(&tag)),
+				create(2, 3, 0, Some(&tag)),
+				create(3, 4, 0x1000, Some(&tag)),
+				create(4, 1, 0, None),
+			];
+			tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+			let read = |path: std::path::PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+			let names: Vec<String> = std::fs::read_dir("/sys/class/input")
+				.unwrap()
+				.filter_map(Result::ok)
+				.map(|entry| read(entry.path().join("name")).trim().to_string())
+				.filter(|name| !name.is_empty())
+				.collect();
+			// The HID devices themselves: a driver (and so a hidraw node) may bind later.
+			let hid_phys: Vec<String> = std::fs::read_dir("/sys/bus/hid/devices")
+				.unwrap()
+				.filter_map(Result::ok)
+				.filter_map(|entry| {
+					read(entry.path().join("uevent"))
+						.lines()
+						.find_map(|line| line.strip_prefix("HID_PHYS=").map(str::to_string))
+				})
+				.collect();
+			eprintln!("names: {names:?}\nHID phys: {hid_phys:?}");
+			for name in [
+				"Moonshine XOne controller (sandbox)",
+				"Moonshine Switch controller (sandbox)",
+			] {
+				assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
+			}
+			for index in [1, 3] {
+				let phys = format!("{tag}{index}");
+				assert!(hid_phys.contains(&phys), "{phys} in {hid_phys:?}");
+			}
+			assert!(
+				names.iter().any(|n| n == "Moonshine XOne controller"),
+				"the untagged pad keeps its name: {names:?}"
+			);
+			drop(pads);
+		});
+	}
+
 	#[test]
 	#[ignore = "needs /dev/uhid and /dev/uinput access: MOONSHINE_TEST_DEVICES=1"]
 	fn native_devices_join_their_threads_on_destruction() {
