@@ -1644,6 +1644,104 @@ mod tests {
 		/// Session status reports media as flowing only while the peer that
 		/// authenticated the current generation owns the control stream: a
 		/// disconnect leaves a retained session, a resume awaits the new peer.
+		/// A browser's generation (see `session::browser`) is owned by the browser at once: its
+		/// commands drive input and the media, a new generation ends its stream, and a closed link
+		/// detaches it like a disconnected peer.
+		#[tokio::test]
+		async fn a_browser_generation_is_owned_until_replaced_or_closed() {
+			use crate::session::browser::{BrowserCommand, BrowserEndpoint, BrowserEvent};
+			let server = Server::start(60);
+			let (endpoint, mut link) = BrowserEndpoint::new();
+			server.authorization_tx.send_replace(
+				StreamAuthorization::new(2, CLIENT_IP.into())
+					.unwrap()
+					.with_browser(Some(endpoint)),
+			);
+			let mut presence = server.presence.clone();
+			tokio::time::timeout(
+				Duration::from_secs(5),
+				presence.wait_for(|presence| presence.generation == 2 && presence.attached),
+			)
+			.await
+			.expect("the browser owns its generation without a network peer")
+			.unwrap();
+
+			link.commands.send(BrowserCommand::Start).await.unwrap();
+			link.commands
+				.send(BrowserCommand::Input(vec![0x03, 0, 0, 0, 0, 0x41, 0, 0, 0, 0]))
+				.await
+				.unwrap();
+			let deadline = std::time::Instant::now() + Duration::from_secs(5);
+			while server.presses.load(Ordering::SeqCst) == 0 {
+				assert!(std::time::Instant::now() < deadline, "the browser's key press arrived");
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+
+			// A Moonlight /resume replaces the browser's generation and ends its stream.
+			server
+				.authorization_tx
+				.send_replace(StreamAuthorization::new(3, CLIENT_IP.into()).unwrap());
+			let event = tokio::time::timeout(Duration::from_secs(5), link.events.recv())
+				.await
+				.expect("the browser learns that it lost the session");
+			assert!(matches!(event, Some(BrowserEvent::Ended(_))), "{event:?}");
+			tokio::time::timeout(
+				Duration::from_secs(5),
+				presence.wait_for(|presence| presence.generation == 3 && !presence.attached),
+			)
+			.await
+			.expect("the new generation waits for its own client")
+			.unwrap();
+			server
+				.stop
+				.trigger_shutdown(SessionShutdownReason::UserStopped)
+				.unwrap();
+			server.stop.wait_shutdown_complete().await;
+		}
+
+		#[tokio::test]
+		async fn a_closed_browser_link_detaches_the_session_for_resume() {
+			use crate::session::browser::BrowserEndpoint;
+			let server = Server::start(60);
+			let (endpoint, link) = BrowserEndpoint::new();
+			server.authorization_tx.send_replace(
+				StreamAuthorization::new(2, CLIENT_IP.into())
+					.unwrap()
+					.with_browser(Some(endpoint)),
+			);
+			let mut presence = server.presence.clone();
+			tokio::time::timeout(
+				Duration::from_secs(5),
+				presence.wait_for(|presence| presence.generation == 2 && presence.attached),
+			)
+			.await
+			.unwrap()
+			.unwrap();
+			drop(link);
+			tokio::time::timeout(
+				Duration::from_secs(5),
+				presence.wait_for(|presence| presence.generation == 2 && !presence.attached && presence.was_attached),
+			)
+			.await
+			.expect("the session reports that its client left")
+			.unwrap();
+			assert_eq!(
+				server.video_pauses.load(Ordering::SeqCst),
+				1,
+				"video delivery paused for resume"
+			);
+			assert_eq!(
+				server.audio_pauses.load(Ordering::SeqCst),
+				1,
+				"audio delivery paused for resume"
+			);
+			server
+				.stop
+				.trigger_shutdown(SessionShutdownReason::UserStopped)
+				.unwrap();
+			server.stop.wait_shutdown_complete().await;
+		}
+
 		#[tokio::test]
 		async fn presence_reports_active_peer_ownership_per_generation() {
 			let mut server = Server::start(60);

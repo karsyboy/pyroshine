@@ -1442,6 +1442,94 @@ mod tests {
 			.unwrap();
 	}
 
+	#[tokio::test]
+	async fn encoded_frames_reach_only_the_current_started_browser_generation() {
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::time::Duration;
+
+		use crate::session::authorization::StreamAuthorization;
+		use crate::session::browser::{BrowserEndpoint, BrowserLink, EncodedFrame};
+
+		let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
+		let stop = ShutdownManager::new();
+		let start = StartLatch::new();
+		let (tx, rx) = mpsc::channel(16);
+		let (_pause_tx, pause_rx) = watch::channel(0u64);
+		let (endpoint, mut link) = BrowserEndpoint::new();
+		let ip = "127.0.0.1".parse().unwrap();
+		let browser = StreamAuthorization::new(1, ip).unwrap().with_browser(Some(endpoint));
+		let (authorization_tx, authorization_rx) = watch::channel(browser);
+		let demand = MediaDemand::new();
+		spawn_handle_video_packets(
+			rx,
+			pause_rx,
+			socket,
+			authorization_rx,
+			1,
+			demand.clone(),
+			start.waiter(),
+			stop.clone(),
+			worker(&stop),
+			None,
+			60,
+			false,
+		);
+		let credits = std::sync::Arc::new(AtomicUsize::new(0));
+		let frame = |number: u32| {
+			credits.fetch_add(1, Ordering::AcqRel);
+			EncodedFrame {
+				data: vec![number as u8],
+				key_frame: true,
+				recovery: false,
+				frame_number: number,
+				captured_at: std::time::Instant::now(),
+				_credit: Some(NetworkCredit::new(credits.clone())),
+			}
+		};
+		let nothing_arrives = |link: &mut BrowserLink| {
+			assert!(link.video.try_recv().is_err(), "a frame was delivered");
+		};
+
+		// Before StartB: dropped, not queued.
+		tx.send(VideoPacketMessage::Encoded(frame(1))).await.unwrap();
+		tokio::time::sleep(Duration::from_millis(20)).await;
+		nothing_arrives(&mut link);
+
+		start.open();
+		// The handler wants frames once it has seen StartB for the browser's generation.
+		let deadline = std::time::Instant::now() + Duration::from_secs(1);
+		while !demand.wanted() {
+			assert!(
+				std::time::Instant::now() < deadline,
+				"a started browser generation wants frames"
+			);
+			tokio::time::sleep(Duration::from_millis(1)).await;
+		}
+		tx.send(VideoPacketMessage::Encoded(frame(2))).await.unwrap();
+		let delivered = tokio::time::timeout(Duration::from_secs(1), link.video.recv())
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(delivered.frame_number, 2);
+		drop(delivered);
+
+		// A Moonlight /resume replaces the browser's generation: nothing more reaches it.
+		authorization_tx.send_replace(StreamAuthorization::new(2, ip).unwrap());
+		tx.send(VideoPacketMessage::Encoded(frame(3))).await.unwrap();
+		tokio::time::sleep(Duration::from_millis(20)).await;
+		nothing_arrives(&mut link);
+		assert!(!demand.wanted(), "a replaced browser generation wants no frames");
+
+		// Every frame's encoder credit came back, delivered or dropped.
+		let deadline = std::time::Instant::now() + Duration::from_secs(1);
+		while credits.load(Ordering::Acquire) != 0 {
+			assert!(std::time::Instant::now() < deadline, "credits were not released");
+			tokio::time::sleep(Duration::from_millis(5)).await;
+		}
+		stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
+		stop.wait_shutdown_complete().await;
+	}
+
 	#[tokio::test(flavor = "current_thread")]
 	async fn queued_pause_notification_cannot_pause_the_following_epoch() {
 		use std::time::Duration;
