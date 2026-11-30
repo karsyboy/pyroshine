@@ -417,6 +417,7 @@ async fn receive(
 		.borrow_and_update()
 		.browser()
 		.and_then(|endpoint| endpoint.take_microphone());
+	let mut authorization_open = true;
 	let mut buf = vec![0u8; MAX_DATAGRAM];
 	let mut idle = tokio::time::interval(Duration::from_secs(1));
 	idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -424,11 +425,15 @@ async fn receive(
 	let mut unauthorized: u64 = 0;
 	loop {
 		tokio::select! {
-			Ok(()) = authorization_rx.changed() => {
-				browser = authorization_rx
-					.borrow_and_update()
-					.browser()
-					.and_then(|endpoint| endpoint.take_microphone());
+			changed = authorization_rx.changed(), if authorization_open => match changed {
+				Ok(()) => {
+					browser = authorization_rx
+						.borrow_and_update()
+						.browser()
+						.and_then(|endpoint| endpoint.take_microphone());
+				},
+				// The session is ending; the stop below ends this loop.
+				Err(_) => authorization_open = false,
 			},
 			Some((sequence, opus)) = next_browser_packet(&mut browser) => {
 				let sender = {
@@ -488,8 +493,8 @@ async fn receive(
 
 /// The next microphone packet of the browser, or never without one.
 async fn next_browser_packet(
-	browser: &mut Option<tokio::sync::mpsc::Receiver<(u32, Vec<u8>)>>,
-) -> Option<(u32, Vec<u8>)> {
+	browser: &mut Option<tokio::sync::mpsc::Receiver<crate::session::browser::MicrophonePacket>>,
+) -> Option<crate::session::browser::MicrophonePacket> {
 	match browser {
 		Some(receiver) => match receiver.recv().await {
 			Some(packet) => Some(packet),

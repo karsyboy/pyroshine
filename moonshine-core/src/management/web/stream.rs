@@ -911,7 +911,7 @@ async fn read_commands(
 }
 
 /// A microphone packet from a browser datagram: its sequence number and Opus packet.
-fn microphone_packet(datagram: &[u8]) -> Option<(u32, Vec<u8>)> {
+fn microphone_packet(datagram: &[u8]) -> Option<crate::session::browser::MicrophonePacket> {
 	let (&kind, rest) = datagram.split_first()?;
 	if kind != DATAGRAM_MICROPHONE {
 		return None;

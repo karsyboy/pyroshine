@@ -86,6 +86,9 @@ const AUDIO_QUEUE: usize = 32;
 const COMMAND_QUEUE: usize = 256;
 /// Events queued for the browser.
 const EVENT_QUEUE: usize = 32;
+/// A microphone packet from the browser: its sequence number and an Opus packet (mono, 48 kHz).
+pub type MicrophonePacket = (u32, Vec<u8>);
+
 /// Microphone packets queued for the decoder.
 const MICROPHONE_QUEUE: usize = 32;
 
@@ -101,7 +104,7 @@ pub struct BrowserEndpoint {
 	/// Taken by the control loop when it adopts the generation.
 	commands: Mutex<Option<mpsc::Receiver<BrowserCommand>>>,
 	/// Taken by the microphone receiver when it adopts the generation.
-	microphone: Mutex<Option<mpsc::Receiver<(u32, Vec<u8>)>>>,
+	microphone: Mutex<Option<mpsc::Receiver<MicrophonePacket>>>,
 }
 
 impl std::fmt::Debug for BrowserEndpoint {
@@ -127,7 +130,7 @@ pub struct BrowserLink {
 	/// Dropping this sender detaches the browser from the session.
 	pub commands: mpsc::Sender<BrowserCommand>,
 	/// Opus packets from the browser's microphone (mono, 48 kHz) with their sequence numbers.
-	pub microphone: mpsc::Sender<(u32, Vec<u8>)>,
+	pub microphone: mpsc::Sender<MicrophonePacket>,
 }
 
 impl BrowserEndpoint {
@@ -184,7 +187,7 @@ impl BrowserEndpoint {
 	}
 
 	/// The microphone receiver, once.
-	pub(crate) fn take_microphone(&self) -> Option<mpsc::Receiver<(u32, Vec<u8>)>> {
+	pub(crate) fn take_microphone(&self) -> Option<mpsc::Receiver<MicrophonePacket>> {
 		self.microphone.lock().unwrap_or_else(PoisonError::into_inner).take()
 	}
 }

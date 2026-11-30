@@ -638,6 +638,28 @@ impl BrowserControl {
 		tracing::info!("A browser owns the session");
 		Some(Self { endpoint, commands })
 	}
+
+	/// Wait up to [`BROWSER_ENET_POLL`] for a command, then take what else is queued, up to
+	/// [`BROWSER_COMMAND_BATCH`] so that ENet is still polled during an input burst. Also returns
+	/// whether the browser's link closed (after the returned commands).
+	async fn next_commands(&mut self) -> (Vec<BrowserCommand>, bool) {
+		let first = tokio::select! {
+			command = self.commands.recv() => command,
+			() = tokio::time::sleep(BROWSER_ENET_POLL) => return (Vec::new(), false),
+		};
+		let Some(first) = first else {
+			return (Vec::new(), true);
+		};
+		let mut commands = vec![first];
+		while commands.len() < BROWSER_COMMAND_BATCH {
+			match self.commands.try_recv() {
+				Ok(command) => commands.push(command),
+				Err(mpsc::error::TryRecvError::Empty) => break,
+				Err(mpsc::error::TryRecvError::Disconnected) => return (commands, true),
+			}
+		}
+		(commands, false)
+	}
 }
 
 /// Dispatch a browser's command like the active peer's control message.
@@ -741,64 +763,39 @@ async fn run_control_loop(
 
 		// A browser's commands must not wait for the ENet poll. While a browser owns the session,
 		// ENet only serves connections to refuse, so it is polled between commands.
-		let mut service_timeout = Duration::from_millis(10);
-		if let Some(control) = browser.as_mut() {
-			service_timeout = Duration::from_millis(1);
-			let first = tokio::select! {
-				command = control.commands.recv() => Some(command),
-				() = tokio::time::sleep(BROWSER_ENET_POLL) => None,
-			};
-			let mut fatal = false;
-			if let Some(first) = first {
-				let mut next = first;
-				let mut handled = 0;
-				loop {
-					match next {
-						Some(command) => {
-							handle_browser_command(
-								command,
-								&mut input_handler,
-								&video_handle,
-								&audio_trigger,
-								&mut audio_triggered,
-								&feedback_tx,
-							)
-							.await;
-						},
-						None => {
-							tracing::info!("The browser left; paused media delivery and released input for resume");
-							browser = None;
-							if detach_active_peer(
-								&mut input_handler,
-								&audio_trigger,
-								&video_handle,
-								&mut feedback_tx,
-								&mut feedback_rx,
-							)
-							.await
-							.is_err()
-							{
-								fatal = true;
-							}
-							break;
-						},
-					}
-					handled += 1;
-					let Some(control) = browser.as_mut() else { break };
-					if handled >= BROWSER_COMMAND_BATCH {
-						break;
-					}
-					match control.commands.try_recv() {
-						Ok(command) => next = Some(command),
-						Err(mpsc::error::TryRecvError::Empty) => break,
-						Err(mpsc::error::TryRecvError::Disconnected) => next = None,
-					}
+		let service_timeout = if let Some(control) = browser.as_mut() {
+			let (commands, left) = control.next_commands().await;
+			for command in commands {
+				handle_browser_command(
+					command,
+					&mut input_handler,
+					&video_handle,
+					&audio_trigger,
+					&mut audio_triggered,
+					&feedback_tx,
+				)
+				.await;
+			}
+			if left {
+				tracing::info!("The browser left; paused media delivery and released input for resume");
+				browser = None;
+				if detach_active_peer(
+					&mut input_handler,
+					&audio_trigger,
+					&video_handle,
+					&mut feedback_tx,
+					&mut feedback_rx,
+				)
+				.await
+				.is_err()
+				{
+					break;
 				}
 			}
-			if fatal {
-				break;
-			}
-		}
+			Duration::from_millis(1)
+		} else {
+			Duration::from_millis(10)
+		};
 
 		let event = host
 			.service(service_timeout)
