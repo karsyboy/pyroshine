@@ -20,6 +20,10 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 - **Video packetizer and transmit pacing overhead reduced.** `Packetizer` now reuses pooled shard buffers without re-zeroing the entire allocation every frame, and `ChunkPacer` bounds oversized frame pacing within the capture slot without misclassifying minor timer jitter or final chunks as socket backpressure.
 - **NixOS `services.moonshine` priority defaults.** Configured `Nice = -10`, `IOSchedulingClass = "best-effort"`, `IOSchedulingPriority = 0`, `MemoryLow = "512M"`, and `AmbientCapabilities = [ "CAP_SYS_NICE" ]`.
 
+### Fixed
+
+- **Moonlight resume after a detached encoder release no longer tears down the rebuilt video encoder before the client finishes attaching.** Starting or resuming a video epoch now resets `DemandTracker`'s attach-grace baseline so a reconnecting client gets a fresh 60-second `DETACHED_ENCODER_RELEASE` window to finish ENet setup and UDP video ping instead of inheriting the stale detach timestamp and failing with "No video received from host."
+
 ## [v0.18.7] - 2026-11-17
 
 ### Added

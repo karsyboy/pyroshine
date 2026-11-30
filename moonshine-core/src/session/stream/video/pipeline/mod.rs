@@ -1408,13 +1408,28 @@ impl DemandTracker {
 		wanted
 	}
 
+	/// Reset the attach/detach baseline when starting or resuming an epoch so
+	/// a reconnecting client gets a fresh [`DETACHED_ENCODER_RELEASE`] window
+	/// to finish attaching (ENet + UDP video ping) instead of inheriting an
+	/// expired `unwanted_since` from an earlier detach.
+	fn reset_attach_grace(&self) {
+		let now = std::time::Instant::now();
+		let wanted = self.demand.wanted();
+		self.wanted_since.set(wanted.then_some(now));
+		self.unwanted_since.set((!wanted).then_some(now));
+	}
+
 	/// Whether no client has received frames for [`DETACHED_ENCODER_RELEASE`].
 	fn release_due(&self) -> bool {
+		self.release_due_after(DETACHED_ENCODER_RELEASE)
+	}
+
+	fn release_due_after(&self, timeout: std::time::Duration) -> bool {
 		!self.wanted()
 			&& self
 				.unwanted_since
 				.get()
-				.is_some_and(|since| since.elapsed() >= DETACHED_ENCODER_RELEASE)
+				.is_some_and(|since| since.elapsed() >= timeout)
 	}
 
 	/// See [`crate::session::stream::MediaDemand::wakes`].
@@ -1447,6 +1462,38 @@ impl DemandTracker {
 	}
 }
 
+/// After a [`LoopExit::Release`], sleep until a client's epoch arrives (a
+/// reset keeps `context`, a reconfiguration replaces it), refresh `demand`'s
+/// attach grace window, and return the activation for the rebuilt encoder;
+/// `None` when the session stops.
+fn wait_for_epoch_activation(
+	demand: &DemandTracker,
+	context: &mut VideoStreamContext,
+	reset_request_rx: &mut std::sync::mpsc::Receiver<EpochActivation>,
+	reconfigure_rx: &std::sync::mpsc::Receiver<VideoReconfigureCommand>,
+	stop_session_manager: &ShutdownManager<SessionShutdownReason>,
+) -> Option<EpochActivation> {
+	loop {
+		let wakes = demand.wakes();
+		if stop_session_manager.is_shutdown_triggered() {
+			return None;
+		}
+		if let Ok(command) = reconfigure_rx.try_recv() {
+			*context = command.context;
+			demand.reset_attach_grace();
+			return Some(EpochActivation {
+				generation: command.generation,
+				applied: command.applied,
+			});
+		}
+		if let Ok(activation) = reset_request_rx.try_recv() {
+			demand.reset_attach_grace();
+			return Some(activation);
+		}
+		demand.demand.wait_for_wake(wakes, PAUSED_WAKE_BOUND);
+	}
+}
+
 impl VideoPipelineInner {
 	/// After a [`LoopExit::Release`], sleep until a client's epoch arrives (a
 	/// reset keeps the context, a reconfiguration replaces it) and return its
@@ -1457,23 +1504,13 @@ impl VideoPipelineInner {
 		reconfigure_rx: &std::sync::mpsc::Receiver<VideoReconfigureCommand>,
 		stop_session_manager: &ShutdownManager<SessionShutdownReason>,
 	) -> Option<EpochActivation> {
-		loop {
-			let wakes = self.demand.wakes();
-			if stop_session_manager.is_shutdown_triggered() {
-				return None;
-			}
-			if let Ok(command) = reconfigure_rx.try_recv() {
-				self.context = command.context;
-				return Some(EpochActivation {
-					generation: command.generation,
-					applied: command.applied,
-				});
-			}
-			if let Ok(activation) = reset_request_rx.try_recv() {
-				return Some(activation);
-			}
-			self.demand.demand.wait_for_wake(wakes, PAUSED_WAKE_BOUND);
-		}
+		wait_for_epoch_activation(
+			&self.demand,
+			&mut self.context,
+			reset_request_rx,
+			reconfigure_rx,
+			stop_session_manager,
+		)
 	}
 
 	fn activate_reconfigured_epoch(
@@ -1561,6 +1598,7 @@ impl VideoPipelineInner {
 				break;
 			}
 			frame_rx.reset();
+			self.demand.reset_attach_grace();
 			let result = if self.context.format.codec == VideoCodec::PyroWave {
 				self.run_pyrowave_encoding_loop(
 					&frame_rx,
@@ -2083,6 +2121,7 @@ impl VideoPipelineInner {
 			}
 			while let Ok(activation) = reset_request_rx.try_recv() {
 				frame_rx.reset();
+				self.demand.reset_attach_grace();
 				epoch += 1;
 				// The consumer orders BeginEpoch behind every batch of the old
 				// epoch so those complete or discard before activating this one.
@@ -2470,6 +2509,7 @@ impl VideoPipelineInner {
 			while let Ok(activation) = reset_request_rx.try_recv() {
 				tracing::info!("Resetting video frame counter for resumed client and forcing IDR.");
 				frame_rx.reset();
+				self.demand.reset_attach_grace();
 				let activation_generation = activation.generation;
 				// The consumer orders activation after every old encoder future/batch.
 				frame_ctx_tx
@@ -3446,6 +3486,99 @@ mod tests {
 		assert!(!tracker.may_replay(grace), "the last frame may predate the pause");
 		std::thread::sleep(grace);
 		assert!(tracker.may_replay(grace));
+	}
+
+	/// Regression: after `LoopExit::Release`, waking `wait_for_epoch_activation`
+	/// (via reconfigure or unchanged reset) while `!demand.wanted()` must reset
+	/// `unwanted_since` so the newly built encoder does not immediately re-exit
+	/// into `LoopExit::Release` before ENet/UDP ping sets `demand.set(true)`.
+	#[test]
+	fn epoch_wake_after_detached_release_resets_attach_grace() {
+		use super::{ShutdownManager, VideoReconfigureCommand, VideoStreamContext};
+		use std::time::Duration;
+
+		let short_timeout = Duration::from_millis(25);
+		for wake_by_reconfigure in [true, false] {
+			let demand = crate::session::stream::MediaDemand::new();
+			let tracker = super::DemandTracker::new(demand.clone());
+			let stop = ShutdownManager::new();
+			let (_frame_tx, frame_rx) = crate::session::capture::admission::capture_channel();
+			let (reset_tx, mut reset_rx) = std::sync::mpsc::channel();
+			let (reconfig_tx, reconfig_rx) = std::sync::mpsc::channel();
+			let mut context = VideoStreamContext::default();
+
+			// Simulate a client that detached past the release timeout,
+			// triggering LoopExit::Release.
+			demand.set(false);
+			assert!(!tracker.wanted());
+			std::thread::sleep(short_timeout + Duration::from_millis(5));
+			assert!(
+				tracker.release_due_after(short_timeout),
+				"precondition: expired unwanted_since would immediately trigger LoopExit::Release"
+			);
+
+			// Client reconnects (PLAY / Reconfigure or Reset) while !demand.wanted()
+			// (before ENet control + UDP video ping arrive).
+			let (applied_tx, _applied_rx) = tokio::sync::oneshot::channel();
+			if wake_by_reconfigure {
+				let next_ctx = VideoStreamContext {
+					width: 3840,
+					height: 2160,
+					..VideoStreamContext::default()
+				};
+				reconfig_tx
+					.send(VideoReconfigureCommand {
+						context: next_ctx,
+						generation: 2,
+						applied: applied_tx,
+					})
+					.unwrap();
+			} else {
+				reset_tx
+					.send(super::EpochActivation {
+						generation: 2,
+						applied: applied_tx,
+					})
+					.unwrap();
+			}
+			demand.wake();
+
+			let activation =
+				super::wait_for_epoch_activation(&tracker, &mut context, &mut reset_rx, &reconfig_rx, &stop)
+					.expect("epoch activation should wake wait_for_epoch_activation");
+			assert_eq!(activation.generation, 2);
+			if wake_by_reconfigure {
+				assert_eq!((context.width, context.height), (3840, 2160));
+			}
+
+			// Still !demand.wanted(), but the attach grace window was reset so the
+			// new epoch must not immediately release its encoder.
+			assert!(!tracker.wanted());
+			assert!(
+				!tracker.release_due_after(short_timeout) && !tracker.release_due(),
+				"new epoch must get a fresh DETACHED_ENCODER_RELEASE grace window"
+			);
+
+			// Delayed UDP video ping sets demand.set(true) while the loop is
+			// waiting paused; wait_paused must wake and stay attached.
+			let wakes = tracker.wakes();
+			let delayed_demand = demand.clone();
+			let pinger = std::thread::spawn(move || {
+				std::thread::sleep(Duration::from_millis(10));
+				delayed_demand.set(true);
+			});
+			let _ = tracker.wait_paused(&frame_rx, wakes);
+			pinger.join().unwrap();
+			assert!(tracker.wanted());
+			assert!(!tracker.release_due_after(short_timeout));
+
+			// If the client disconnects again and stays gone, a fresh release
+			// timeout still fires.
+			demand.set(false);
+			assert!(!tracker.release_due_after(short_timeout));
+			std::thread::sleep(short_timeout + Duration::from_millis(5));
+			assert!(tracker.release_due_after(short_timeout));
+		}
 	}
 
 	/// A model of the pinned Pixelforge input-slot contract: two slots,
