@@ -89,7 +89,8 @@ journalctl -u "pyroshine@$USER" -b -n 60 --no-pager
 ```
 
 The host supplies Opus, libevdev, libxkbcommon, GBM/EGL, Wayland, Vulkan/driver,
-C++ runtime and Xwayland; the archive does not bundle them. Use your host's
+C++ runtime, Xwayland and bubblewrap (`bwrap`, for the application sandbox); the
+archive does not bundle them. Use your host's
 supported package mechanism for missing libraries. See
 [dependency troubleshooting](TIPS.md#missing-libraries-or-an-older-system).
 The installer also deploys the web interface and its application-menu entry;

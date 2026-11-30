@@ -212,18 +212,10 @@ fn child_processes() -> usize {
 		.count()
 }
 
-/// Whether the application unit the session backend creates (including a
-/// `MOONSHINE_APPLICATION_UNIT` override) is still active.
+/// Whether the application sandbox the session backend creates (including a
+/// `MOONSHINE_APPLICATION_UNIT` override) still runs.
 fn application_unit_active() -> bool {
-	std::process::Command::new("systemctl")
-		.args([
-			"--user",
-			"is-active",
-			"--quiet",
-			moonshine_core::session::application_unit_name(),
-		])
-		.status()
-		.is_ok_and(|status| status.success())
+	moonshine_core::session::application_running()
 }
 
 /// Loopback stand-in for the client's video socket: discovers the endpoint

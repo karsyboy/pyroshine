@@ -10,7 +10,8 @@ If journal access is denied, prefix `journalctl` with `sudo`.
 | Server fails to start | Read `journalctl -u "pyroshine@$USER" -b -n 100 --no-pager`, then [check the host](#healthcheck-fails). |
 | Pairing does not finish | [Use a fresh request and its PIN](#pairing-does-not-complete). |
 | Launch or stream fails with an error | Read the client's error message, then **Diagnostics → Recent problems** in the web interface; [details](#read-why-a-launch-or-stream-failed). |
-| Steam opens locally / "Steam is already running on the host" | Quit desktop Steam, then retry; [Steam workaround](#close-a-desktop-steam-before-streaming-steam). |
+| Steam opens locally / "Steam is already running on the host" | Quit desktop Steam, then retry; [Steam workaround](#close-a-desktop-steam-before-streaming-steam), or [give the stream its own Steam](#use-another-steam-account-in-the-stream). |
+| Server refuses to start: "bubblewrap cannot create a sandbox" | Install `bubblewrap`; on Ubuntu, [allow the sandbox](#ubuntu-allow-the-application-sandbox). |
 | Steam or games missing / cannot launch | [Check default applications](#steam-or-games-are-missing). |
 | Keyboard, mouse or gamepad unavailable | [Check input access](#keyboard-mouse-or-gamepads-do-not-work). |
 | Web interface unreachable / no tray | [Web interface troubleshooting](MANAGEMENT.md#troubleshooting); `pyroshine pair` still works. |
@@ -117,6 +118,14 @@ Without an active desktop seat, [input group membership](INSTALLATION.md#headles
 is needed. Ensure the user's systemd manager and streamed games have the new
 groups, not only a new shell. Do not make devices world-writable.
 
+In Game Mode the game sees only the stream's gamepads: the sandbox starts it
+with an empty `/dev/input`. `72-pyroshine-isolation.rules` gives the stream's
+gamepads to the `pyroshine` group instead of the user at the seat; the service
+runs with that group, and the health check reports when it does not. To give
+one application your own controllers too, set `host_gamepads = true` for it.
+Steam Input's virtual controllers in the stream need `/dev/cuse` (the `cuse`
+module); the health check reports it as "uinput proxy".
+
 ## Missing libraries or an older system
 
 If startup reports `GLIBC_2.39 not found`, upgrade the distribution or
@@ -167,6 +176,66 @@ entry with a `pre_command` is not checked for a running Steam, since its hook
 runs first; put the same `pre_command` on the `type = "steam"` scanner to
 close a desktop Steam before streamed games too.
 See [upstream issue #134](https://github.com/hgaiser/moonshine/issues/134).
+A pre command runs on the host, outside the sandbox, so it can stop the
+desktop's Steam. To keep the desktop's Steam running, give the streamed one
+[a profile](#use-another-steam-account-in-the-stream) instead.
+
+## Use another Steam account in the stream
+
+Give the application a profile, a home folder of its own
+(`~/.local/share/moonshine/profiles/<name>`) with its own `/tmp`:
+
+```toml
+[[application]]
+title = "Steam (Alice)"
+command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
+profile = "alice"
+```
+
+The first stream starts a new Steam: it downloads its files (about 3 GB) and
+asks for a login. Log in in the stream; Steam keeps the login in the profile.
+The profile's Steam and the desktop's Steam do not see each other, so the
+desktop's Steam can keep running (an application with a profile is not checked
+for it). To list the profile's own games, add a Steam scanner with the same
+profile:
+
+```toml
+[[application_scanner]]
+type = "steam"
+library = "~/.local/share/Steam"
+command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]
+profile = "alice"
+```
+
+The other scanners have a `profile` too (see
+[Configuration](CONFIGURATION.md#application_scanner)). A profile has its own
+Steam library, so each profile downloads its games again, and Steam lets one
+account play one game at a time. To delete a profile, remove its folder while
+no stream uses it: `rm -rf ~/.local/share/moonshine/profiles/<name>` (Steam
+leaves some folders read-only; `chmod -R u+w` it first if `rm` refuses). That
+deletes its login, settings, games and saves that are not in the cloud.
+
+## Leave a Steam stream from Steam's power menu
+
+With the default `-steamos3` in the Steam command, Steam's power menu offers
+**Switch to Desktop**; choosing it closes Steam, which ends the session. Steam
+runs Pyroshine's `steamos-session-select` for it, which the sandbox puts first
+in `PATH`. Without `-steamos3`, Steam looks for that program inside its own
+runtime and nothing happens.
+
+## Ubuntu: allow the application sandbox
+
+Every Game Mode application runs in a bubblewrap sandbox, which needs
+unprivileged user namespaces. Ubuntu 23.10 and later allow them only for
+programs with an AppArmor profile. The `.deb` installs one
+(`/etc/apparmor.d/pyroshine`), and the portable installer writes one for its
+own path. If the health check still reports "bubblewrap cannot create a
+sandbox", load it again:
+
+```sh
+sudo apparmor_parser -r -W /etc/apparmor.d/pyroshine
+sudo systemctl restart "pyroshine@$USER"
+```
 
 ## Prevent the host from suspending while streaming
 
@@ -421,11 +490,14 @@ stdout = "journal"
 stderr = "journal"
 ```
 
-Restart, retry the launch, then read its logs:
+Restart, retry the launch, then read its logs. The lines carry the
+application's title:
 
 ```sh
-journalctl --user -u moonshine-session.service -e
+journalctl -t 'Steam' -e
 ```
 
-Add `-f` to follow retries. Scanners also accept `stdout`/`stderr`; file output
-such as `"append:/path/to/log.txt"` and other systemd output values are supported.
+Add `-f` to follow retries. The sandbox's own errors (for example a command
+that cannot start) go to the same output. Scanners also accept
+`stdout`/`stderr`; file output such as `"append:/path/to/log.txt"` and the
+other systemd output names are supported.

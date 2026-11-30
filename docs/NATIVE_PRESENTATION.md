@@ -208,8 +208,8 @@ The removed layer also capped frame rates. Pyroshine does not intercept
 presentation for that again: the optional [`[frame_limit]`](CONFIGURATION.md#frame_limit)
 setting asks games to limit themselves through limiters already in their
 process (DXVK and vkd3d-proton under Proton, or MangoHud's Vulkan layer when the
-user installed and selected it). It only sets environment variables on the
-application unit, one limiter per launch, and never overrides values the user
+user installed and selected it). It only sets environment variables in the
+application's sandbox, one limiter per launch, and never overrides values the user
 set. Capture pacing stays authoritative: a game limited to the stream rate and
 a game that renders faster are captured the same way.
 
@@ -219,12 +219,13 @@ Build with `cargo build --release --workspace`. Use the pinned PyroWave library
 from the [contributor instructions](../CONTRIBUTING.md). The commands below run
 the production session/capture/encoder path, with loopback transport. They do
 not validate Moonlight decoding or a client's physical HDR display. Close an
-existing Pyroshine session before using the benchmark's application unit.
+existing Pyroshine session before running the benchmark: it competes for the GPU.
 
 Enable `MOONSHINE_LOG=moonshine_core=debug` for server color/path diagnostics and
 `WAYLAND_DEBUG=1` in the test application's `env` configuration for wire events.
 Keep `stream.video.log_stats = true`. Save server logs and
-`journalctl --user -u moonshine-session.service` while the application runs.
+the application's output (`stdout = "journal"`, then `journalctl -t '<title>'`)
+while it runs.
 Look for `Native Wayland color state committed`, declared primaries/transfer
 function/metadata, `Content switched to HDR (BT.2020/PQ)` or scRGB, `Capture path
 changed`, and direct/composited frame counters. A mode negotiated with `--hdr`
@@ -286,7 +287,9 @@ its launch journal. No Pyroshine/Moonshine layer should appear in the loaded
 layer chain. During a benchmark:
 
 ```sh
-pid=$(systemctl --user show moonshine-session.service -p MainPID --value)
+# The sandbox's init runs the application as its first non-systemd child.
+init=$(pgrep -f -- '__moonshine-sandbox-init' | head -n1)
+pid=$(pgrep -P "$init" | while read -r p; do [ "$(cat /proc/$p/comm)" != systemd ] && echo "$p"; done | head -n1)
 rg 'lib(moonshine|pyroshine)_wsi' /proc/"$pid"/maps
 tr '\0' '\n' < /proc/"$pid"/environ | \
   rg 'ENABLE_MOONSHINE_WSI|MOONSHINE_WAYLAND_DISPLAY|VK_INSTANCE_LAYERS'

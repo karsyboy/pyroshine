@@ -42,6 +42,10 @@ standard codecs.
 - For H.264, HEVC, and AV1, a hardware encoder: Vulkan Video, VA-API (Intel
   GPUs need `intel-media-driver`), or NVENC. Without one, the host streams
   PyroWave to Pyrolight only.
+- bubblewrap (`bwrap`), with unprivileged user namespaces allowed: every Game
+  Mode application runs in a sandbox that shows it only the stream's gamepads.
+  Packages depend on it; on Ubuntu the `.deb` adds the AppArmor profile it
+  needs ([details](docs/CONFIGURATION.md#sandbox)).
 - Native Steam at `/usr/bin/steam` for the default applications. Install Steam
   and your games separately; other launchers and Flatpak Steam need
   [configuration](docs/TIPS.md#steam-or-games-are-missing).

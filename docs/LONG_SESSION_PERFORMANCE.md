@@ -19,7 +19,7 @@ sampling, but preserves benchmark `FrameStats`, operational warnings/errors and
 
 ```sh
 journalctl -u "pyroshine@$USER" --since '30 minutes ago' -o short-iso --no-pager
-journalctl --user -u moonshine-session.service --since '30 minutes ago' -o short-iso --no-pager
+journalctl -t '<application title>' --since '30 minutes ago' -o short-iso --no-pager
 journalctl -k --since '30 minutes ago' --no-pager
 ```
 

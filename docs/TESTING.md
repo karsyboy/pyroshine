@@ -39,7 +39,7 @@ The session state machine is covered by deterministic tests against a fake
 backend in `moonshine-core/src/session/manager/lifecycle_tests.rs`: every
 transition held, cancelled or failed; 100 full and 100 reconnect cycles across
 every negotiated axis; stale generations and completed sessions unable to
-affect newer ones; every application unit stopped exactly once; bounded
+affect newer ones; every application sandbox stopped exactly once; bounded
 teardown. Control-stream peer replacement, silent and clean client loss and
 retained controllers are in `session/stream/control/`; media epochs, endpoint
 discovery and pause/stop interruption in `session/stream/video/mod.rs` and
@@ -87,8 +87,9 @@ the regression tests for the compositor-thread teardown order (see
 exiting compositor thread released its EGL state, eight of them hung on an
 RTX 3080 in release builds, while a debug build's slower teardown passed.
 
-The systemd tests create `pyroshine-test-<pid>-*.service` units and never
-touch `moonshine-session.service`; the XWayland tests start private
+The sandbox tests (requirement `sandbox`: bubblewrap that can nest) run
+sandboxes named `pyroshine-test-<pid>-*` and never touch the live service's;
+the XWayland tests start private
 compositors. The device test creates virtual controllers through `/dev/uinput`
 and `/dev/uhid`.
 
@@ -97,7 +98,7 @@ and `/dev/uhid`.
 `moonshine-bench --cycles N` and `--reconnect-cycles N` drive the production
 backend through repeated sessions and reconnects. Each cycle checks streaming
 continuity and, after every full stop, that the video port is free, the
-application unit is stopped, no child process (XWayland) remains and no more
+application sandbox is stopped, no child process (XWayland) remains and no more
 DMA-BUF descriptors are open than before the first session. See
 [lifecycle cycles](BENCHMARKING.md#lifecycle-cycles). Restrict
 `--cycle-codecs` to codecs the GPU encodes; `record_baseline.py` does so from
@@ -106,7 +107,7 @@ the probed capabilities.
 ## Testing beside a live service or without a toolchain
 
 A test host may run a live Pyroshine service. Benchmarks use their own
-application unit (`MOONSHINE_APPLICATION_UNIT`) and network namespace, and
+application sandbox name (`MOONSHINE_APPLICATION_UNIT`) and network namespace, and
 `record_baseline.py` refuses to measure while a live session is active; see
 [benchmarking](BENCHMARKING.md#recording-an-identified-baseline).
 

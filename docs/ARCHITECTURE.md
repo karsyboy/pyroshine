@@ -80,7 +80,8 @@ flowchart LR
 | `ingress.rs` | Bounded, cancellable tasks for accepted HTTP, HTTPS and RTSP connections | Protocol semantics |
 | `session/manager.rs` | The single session's lifecycle, transitions, authorization generations, keys and teardown | Resource creation details |
 | `session/mod.rs` (`SystemSession`) | Builds the capture source, application and streams for each transition | Lifecycle decisions |
-| `session/application.rs` | Run the application, pre/post commands and output routing as the `moonshine-session.service` systemd user unit | — |
+| `session/application.rs` | Launch the application in its sandbox: environment, frame limit, pre-launch checks, exit reports | — |
+| `sandbox/` | The bubblewrap sandbox (from upstream Moonshine): bwrap arguments and launch, the init (PID 1), the device helper and task that add the session's pads, the uinput proxy, the per-sandbox user manager, pre/post commands on the host, profiles; a registry by name for the teardown | Session lifecycle |
 | `session/capture/` | Capture backend selection, start and readiness contract, capabilities, output mode; the shared frame contract (`frame.rs`) and capture admission (`admission.rs`) | Scene, focus, encoding |
 | `session/compositor/` | The isolated capture backend: Wayland/XWayland server, scene, focus, cursor, Steam classification, output, capture and frame export | Codec negotiation, transport |
 | `session/stream/video/` | Import, convert and encode captured frames; packetize, protect, encrypt, pace and send | Scene composition |
@@ -250,7 +251,7 @@ application while resetting or replacing encoders and transport state.
 | Unchanged reconnect | Pauses both streams, keeps the video pipeline and Pulse sockets, resets client-visible sequencing and encoder state (IDR), and activates transport before PLAY completes |
 | Changed reconnect | Pauses both epochs, reconfigures compositor output only for resolution, refresh rate or HDR changes (configuring existing windows held at the output size to the new size), and commits new video/audio resources before activating delivery |
 | Failed ANNOUNCE pause | One medium may already be paused and a worker no longer answers; the session is handed to teardown |
-| Cancel, application exit or failure | One teardown stops the application unit and joins every worker; only then can a new launch start |
+| Cancel, application exit or failure | One teardown stops the application's sandbox and joins every worker; only then can a new launch start |
 
 Negotiation invariants:
 
@@ -383,30 +384,32 @@ device must outlive the thread, not only the compositor loop.
 
 **Teardown** has a single owner per session, started by user cancel, a worker or
 application exit (through a per-session watchdog that only hands over), a failed
-transition, or service shutdown. In order, it stops the application unit while
-the compositor and audio still serve it (if a transition is in flight, that is
-cancelled first and the unit is stopped after it hands back), triggers the
+transition, or service shutdown. In order, it stops the application's sandbox
+while the compositor and audio still serve it (if a transition is in flight,
+that is cancelled first and the sandbox is stopped after it hands back), triggers the
 session stop, drops the owned state, waits for every worker and transition,
 drops state handed back by transitions, then reports `Idle` and returns freed
 heap memory to the system (`malloc_trim` on a blocking thread: each session's
 threads get their own glibc arenas, which otherwise keep it). The
-unit name is recorded before a launch starts, so a launch cancelled after
-systemd accepted the unit is still stopped. `Application` drop never blocks;
-stopping the unit is an awaited, bounded D-Bus job.
+sandbox name is recorded before a launch starts, and the sandbox registers under
+it as soon as bwrap reports its init, so a launch cancelled after that is still
+stopped; a launch cancelled earlier kills bwrap (`kill_on_drop`), and the init
+dies with it. `Application` drop never blocks; stopping the sandbox is an
+awaited, bounded task on a blocking thread.
 
-`Idle` requires established application termination: after the stop job,
-systemd must report the unit unloaded, or inactive/failed with no process left
-in its cgroup (a unit awaiting garbage collection counts as stopped). The stop
-job's own result is not trusted on its own. The client waits as long as
-systemd's stop policy allows (5 s SIGTERM allowance for the application and
-again for `ExecStopPost` hooks, then SIGKILL; `application.rs` derives the
-deadline and the manager uses it). If termination cannot be established, the
-session follows the terminal teardown policy below instead of becoming idle.
-A launch first stops a leftover unit of the same name and refuses to start
-until it is unloaded.
+`Idle` requires established application termination: the sandbox's init (PID 1
+of its namespace) must have exited, which ends every process left in the
+namespace. The stop sends the init SIGTERM; it forwards SIGTERM to every
+process and SIGKILLs what is left after 5 s; Pyroshine waits 8 s on the init's
+pidfd, then SIGKILLs it and waits 2 s more (`sandbox::launcher`). Then the
+device helper, the uinput proxy and the sandbox's cgroup go, and the post
+commands start on their own thread (the session does not wait for them). If
+termination cannot be established, the session follows the terminal teardown
+policy below instead of becoming idle. A launch first stops a sandbox still
+registered under the same name and refuses to start if it does not stop.
 
-**Deadlines.** Application stop is bounded to 15 s (`APPLICATION_STOP_DEADLINE`:
-the 12 s stop-job wait plus the 2 s termination check and bus connection) and
+**Deadlines.** Application stop is bounded to 11 s (`APPLICATION_STOP_DEADLINE`:
+the 8 s SIGTERM wait, 2 s after SIGKILL, and 1 s of slack) and
 worker exit to the rest of a 25 s end-to-end deadline
 (`SESSION_TEARDOWN_DEADLINE`). Exceeding the deadline, or failing to establish
 that the application terminated, is terminal: the session stays `Stopping`, new
@@ -903,15 +906,15 @@ clocks for every driver, amdgpu's `gpu_busy_percent`, `vcn_busy_percent` and
 VRAM counters, Intel's actual frequency, and NVML (loaded at runtime from the
 NVIDIA driver) for NVIDIA. GPU time is attributed from DRM fdinfo
 (`drm-engine-*`, or xe's `drm-cycles-*`, per client ID, deduplicated across
-descriptors) to two process groups: the application unit's cgroup (looked up
-through systemd's `ControlGroup`) and Pyroshine's own service cgroup, which
-includes XWayland. The proprietary NVIDIA driver publishes no fdinfo counters:
+descriptors) to two process groups: the application's sandbox (its init and
+every process below it, also in Steam's nested sandboxes) and Pyroshine's own
+service cgroup without them, which includes XWayland. The proprietary NVIDIA driver publishes no fdinfo counters:
 there, a group is present when NVML's running-process lists name one of its
 processes (with its memory), and its busy shares average NVML's per-process
 utilization samples in the window, which exist only for processes busy in a
 recent sampling period. NVML is loaded and initialized once per process and
 never shut down. Missing sensors are omitted, never reported as zero. Opening
-the GPU, the cgroup lookup and each reading have a 3 s deadline; a step that
+the GPU and each reading have a 3 s deadline; a step that
 misses it is abandoned for the stream with a warning, and statistics continue
 without it. Each stream logs `Collecting stream statistics` with the backend.
 

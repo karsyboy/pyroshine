@@ -73,11 +73,16 @@ if __name__ == '__main__':
         raise SystemExit('Executable provenance does not match baseline/remediation.')
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / 'artifacts.json').write_text(json.dumps(artifacts, indent=2) + '\n')
-    # The production benchmark uses the session unit and video port. Refuse
-    # to replace a live user's application or flood the occupied port.
-    unit = subprocess.run(['systemctl', '--user', 'is-active', 'moonshine-session.service'], capture_output=True, text=True)
-    if unit.stdout.strip() == 'active':
-        raise SystemExit('A live session owns moonshine-session.service; finish it before benchmarking.')
+    # The production benchmark uses the video port and the GPU. Refuse to
+    # compete with a live user's application (a running sandbox's init has
+    # `__moonshine-sandbox-init` as argv[1]) or flood the occupied port.
+    for cmdline in Path('/proc').glob('[0-9]*/cmdline'):
+        try:
+            argv = cmdline.read_bytes().split(b'\0')
+        except OSError:
+            continue
+        if len(argv) > 1 and argv[1] == b'__moonshine-sandbox-init':
+            raise SystemExit('A live session runs an application sandbox; finish it before benchmarking.')
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         try:
             probe.bind(('127.0.0.1', 47998))

@@ -240,13 +240,13 @@ manifest entry in the same change; the checker reports a known-defect test
 that passes as an error. GPU entries run only with `--gpu` and are otherwise
 reported as not run.
 
-With a user systemd session, the application-unit stop cases (slow exit,
-ignored SIGTERM, descendants, failing post hook):
+With bubblewrap installed, the application sandbox cases (exit reports, a
+crash, ignored SIGTERM and descendants on stop, the working directory of the
+application and its hooks):
 
 ```sh
-MOONSHINE_TEST_SYSTEMD=1 cargo test -p moonshine-core \
-  session::application::tests::transient_unit_stop_establishes_termination \
-  -- --ignored --exact --nocapture
+MOONSHINE_TEST_SANDBOX=1 cargo test -p moonshine-core \
+  session::application::tests::sandbox -- --ignored --test-threads 1 --nocapture
 ```
 
 With access to `/dev/uhid` and `/dev/uinput` (the installed udev rules grant

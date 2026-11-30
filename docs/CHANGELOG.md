@@ -14,6 +14,17 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Changed
+
+- **Every Game Mode application runs in a sandbox** (from upstream Moonshine, by Hans Gaiser). Applications start under bubblewrap in a PID namespace of their own, so stopping a session stops every process the game started, also ones that went to the background. The sandbox shows the game only the stream's gamepads, and a udev rule keeps those pads away from the desktop's user. Each sandbox gets a systemd user manager and session bus of its own, so `systemctl --user` works in the stream, and a uinput proxy lets Steam Input create its controllers. It is not a security boundary. The sandbox replaces the `moonshine-session.service` user unit. Pre and post commands now run on the host, outside the sandbox. The application's journal lines carry its title, so read them with `journalctl -t '<title>'`. Exit reports, the check for a running desktop Steam, frame limits and the user manager's environment work as before. Desktop Mode is unchanged and its gamepads still go to the desktop. **bubblewrap is now required**; on Ubuntu the `.deb` installs an AppArmor profile so the sandbox may use user namespaces. The packaged service now delegates its cgroup and drops its `DeviceAllow` list. Checked with the sandbox tests on an AMD host; Steam Input, the Deck and DualSense pads in the sandbox, and NVIDIA have not been tested yet.
+
+### Added
+
+- **Profiles.** An application or scanner with `profile = "<name>"` runs with a home folder of its own and a private `/tmp`, for example to stream a second Steam account while the desktop's Steam keeps running. Scanners read the launcher's data in the profile (from upstream Moonshine).
+- **`host_gamepads`** gives an application the computer's own controllers besides the stream's, and **`[sandbox] devices`** adds device nodes to the sandbox (from upstream Moonshine).
+- **Steam's "Switch to Desktop" ends the session.** The default Steam commands now use `-steamos3`, and the sandbox gives Steam a `steamos-session-select` that closes it (from upstream Moonshine, by Martha Augsburger).
+- `moonshine-bench --profile` and `--test-pads`, and a `moonshine-sandbox-test` tool that runs a command in the sandbox without a GPU.
+
 ### Fixed
 
 - **H.264 and HEVC streams stay within their level.** Pixelforge v0.14.1 sizes the reference picture buffer from the stream's level instead of only from what the GPU allows, so a large reference window no longer raises a stream past level 5.2, which many decoders stop at, and the bitstream buffer is aligned to the device (from upstream Moonshine and Pixelforge, by Hans Gaiser). Pyroshine's own Pixelforge changes are carried forward.

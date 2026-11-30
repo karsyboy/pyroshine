@@ -94,6 +94,11 @@ pub fn application_unit_name() -> &'static str {
 	})
 }
 
+/// Whether this process's application sandbox (see [`application_unit_name`]) still runs.
+pub fn application_running() -> bool {
+	crate::sandbox::is_running(application_unit_name())
+}
+
 /// The `$XDG_RUNTIME_DIR` subdirectory of the sessions' PulseAudio socket:
 /// `moonshine` for the server's unit, else the application unit's stem, so a
 /// benchmark or test instance does not replace the server's socket.

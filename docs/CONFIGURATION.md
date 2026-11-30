@@ -95,6 +95,7 @@ command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
 | `stream` | table | RTSP, timeout, video, audio, and control settings. |
 | `compositor` | table | GPU, capture, HDR, window focus, and keyboard settings. |
 | `frame_limit` | table, off | Optional frame limiting of launched games; see [`[frame_limit]`](#frame_limit). |
+| `sandbox` | table | The sandbox every Game Mode application runs in; see [`[sandbox]`](#sandbox). |
 
 ## `[webserver]`
 
@@ -382,11 +383,13 @@ retains the NVIDIA/AMD/other preference and stable node sorting.
 | `working_directory` | optional path string, unset | Directory the application starts in, for a game that loads its data relative to where it runs. `~` and environment variables are expanded; the result must be an absolute path to an existing directory, or the launch fails. `pre_command` and `post_command` run there too. Unset starts in your home directory. |
 | `boxart` | optional path string, unset | Local cover image (PNG, JPEG, WebP, BMP or ICO). Missing art is resolved from an icon named like the title when possible. |
 | `output_scale` | optional number, effective `1.0` | Wayland output scale for this application. Finite values from `0.25` through `8.0` are accepted; other values fall back to `1.0`. The physical video resolution stays at the client's requested size. |
-| `pre_command` | array of command arrays, `[]` | Run in order before launching the app, via systemd `ExecStartPre`. A failed command can prevent launch. Every entry must name an executable found in `PATH` (or an absolute path); otherwise the launch fails and the log names the entry (for example `pre_command[1]`). |
-| `post_command` | array of command arrays, `[]` | Run after the session's application unit stops, via systemd `ExecStopPost`. Useful for cleanup. Resolved like `pre_command`; an unresolvable entry fails the launch rather than being skipped. Post commands share the unit's 5-second stop allowance. |
-| `stdout` | optional string, effective `"null"` | systemd `StandardOutput` destination, e.g. `journal`, `file:/path`, or `append:/path`. |
-| `stderr` | optional string, effective `"null"` | systemd `StandardError` destination. Set `journal` to capture errors. |
-| `launch_timeout_secs` | nonnegative integer, `2` | Time allowed for the application to reach an active state after launch; separate from the wait for pre-commands. Increase for slow launchers. |
+| `pre_command` | array of command arrays, `[]` | Run in order on the host, outside the sandbox, before the application starts, with its environment and working directory. A failed command, or one still running after 90 seconds, stops the launch. They can see and stop your desktop's processes (for example a desktop Steam). Every entry must name an executable found in `PATH` (or an absolute path); otherwise the launch fails and the log names the entry (for example `pre_command[1]`). |
+| `post_command` | array of command arrays, `[]` | Run in order on the host after the application's sandbox stopped, also after a failed launch. Useful for cleanup. The session does not wait for them; each may take up to 90 seconds. Resolved like `pre_command`; an unresolvable entry fails the launch rather than being skipped. |
+| `stdout` | optional string, effective `"null"` | Where the output goes, with systemd's `StandardOutput` names: `journal` (read it with `journalctl -t '<title>'`), `inherit` (Pyroshine's log), `file:/path`, `append:/path` or `truncate:/path`. The pre and post commands write there too. |
+| `stderr` | optional string, effective `"null"` | Where the error output goes, with the same names. Set `journal` to capture errors; the sandbox's own errors go there too. |
+| `launch_timeout_secs` | nonnegative integer, `2` | An exit within this many seconds of the launch counts as a failed launch, which the client sees. The wait for `pre_command` is separate. |
+| `profile` | optional string, unset | Run the application with a home folder of its own, `~/.local/share/moonshine/profiles/<name>`, and a private `/tmp`, for example [a second Steam account](TIPS.md#use-another-steam-account-in-the-stream). Letters, digits, `_`, `-` and `.`, not starting with `.`. The folder is created at the first launch. |
+| `host_gamepads` | boolean, `false` | Also give the application the computer's own controllers. By default the sandbox shows it only the stream's gamepads. |
 | `env` | table of strings, `{}` | Extra environment variables for the application, for example `env = { COSMIC_BACKEND = "winit" }`. They override the variables Pyroshine sets (such as `DISPLAY` and the frame limiter's). Names use letters, digits and `_` and do not start with a digit. Support bundles keep the names and redact the values. |
 | `frame_limit_mode` | optional `"off"`, `"stream"` or `"custom"`; unset uses [`[frame_limit]`](#frame_limit) | Frame limiting for this application. `"off"` opts out of a global limit. |
 | `frame_limit_fps` | optional integer `10`–`1000` | Frame rate for `"custom"`; unset uses `frame_limit.fps`. |
@@ -398,6 +401,10 @@ variable expansion, pipes, or redirection, explicitly run a shell, for example
 in arbitrary argument strings or boxart paths (`working_directory` does expand them). Empty or unresolvable hook
 commands fail launch, with the entry named in the log. TLS paths and scanner
 source paths explicitly support shell-style path expansion.
+
+Every Game Mode application runs in a sandbox; see [`[sandbox]`](#sandbox).
+It gets the environment of your user's systemd manager (as a user service
+would), then Pyroshine's variables, then `env`.
 
 Applications inherit `MOONSHINE_CLIENT_WIDTH`, `MOONSHINE_CLIENT_HEIGHT`, and
 `MOONSHINE_CLIENT_FRAMERATE`; these are runtime environment variables, not TOML
@@ -448,7 +455,7 @@ disconnect_grace_secs = 30
 A manually configured `[[application]]` may use `mode = "desktop"` and
 `command = []` to name the entry explicitly; only one Desktop Mode entry is
 automatically added. `mode` defaults to `"game"`. Desktop Mode executes no
-commands, hooks or application unit. `output_scale` applies to Game Mode;
+commands, hooks or sandbox, and its gamepads go to your desktop. `output_scale` applies to Game Mode;
 managed Desktop Mode remembers the scale chosen by each paired client, starting
 at 100% for a new client. On KDE, adjust the virtual display's scale in
 **Display Configuration** while streaming; see [Desktop Mode](DESKTOP_MODE.md).
@@ -462,8 +469,8 @@ removed and renamed games reach clients without a restart (see
 a restart. Each entry requires `type`.
 
 All scanner types accept `pre_command`, `post_command`, `stdout`, `stderr`,
-`launch_timeout_secs`, `env` and the `frame_limit_*` overrides, with the same defaults
-and behavior as applications.
+`launch_timeout_secs`, `env`, `profile` and the `frame_limit_*` overrides, with the same
+defaults and behavior as applications.
 Those values are copied to each discovered application. Scanners do not accept
 `output_scale`, `title`, `boxart` or `working_directory` overrides.
 
@@ -554,6 +561,22 @@ include_terminal = false
 resolve_icons = true
 ```
 
+With `profile`, the scanner reads the launcher's data in the profile's home
+folder: a path in your home folder (with `~`, `$HOME` or written out) means the
+same path there, and the applications it finds start with that profile. Start
+the launcher once with the same profile (an `[[application]]` with that
+`profile`) and install games there; a new profile is empty. The default paths
+come from your own home folder, so set the path if the profile uses another
+installation of the launcher (for example the Flatpak).
+
+```toml
+[[application_scanner]]
+type = "steam"
+library = "~/.local/share/Steam"
+command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]
+profile = "alice"
+```
+
 For Flatpak Steam, see the [D-Bus wrapper recipe](TIPS.md#run-flatpak-steam-inside-pyroshines-compositor);
 Flatpak Bottles and Flatpak Faugus Launcher use [the same wrapper](TIPS.md#run-flatpak-bottles-or-faugus-launcher-inside-pyroshines-compositor).
 A bare `bottles-cli` only works for a natively installed Bottles. Bottles starts
@@ -615,7 +638,7 @@ frame_limit_mode = "off"
 
 - The limit applies only to the application Pyroshine launches and its
   children (including games started by a Steam client Pyroshine launched). It
-  is set on that application's systemd unit: your desktop Steam, Steam's own
+  is set in that application's environment: your desktop Steam, Steam's own
   settings and games you start locally are never affected, and no helper
   process runs.
 - It is fixed when the application starts. A reconnect at another frame rate
@@ -631,6 +654,37 @@ frame_limit_mode = "off"
   `frame_limit_mode = "off"` for such games, or the two limits may disagree.
 - Settings change at the next launch of a game; `pyroshine healthcheck` and the
   **Diagnostics** page report what the configured limiter covers on this host.
+
+## `[sandbox]`
+
+[Source](../moonshine-core/src/sandbox/mod.rs). Every Game Mode application
+runs in a [bubblewrap](https://github.com/containers/bubblewrap) sandbox
+(from upstream Moonshine). It is not a security boundary: the application still
+sees your files (outside a profile) and your session bus. The sandbox:
+
+- shows the application only the stream's gamepads (and with `host_gamepads`
+  your own controllers): its `/dev/input` starts empty, and the session's pads
+  are added while it runs. The package's udev rule keeps the stream's pads from
+  your desktop, so desktop games do not take them;
+- runs the application in its own PID namespace, so stopping the session stops
+  every process it started, also ones that went to the background;
+- gives it a systemd user manager and session bus of its own, so programs that
+  run `systemctl --user` (such as `start-cosmic`) work in the stream. This needs
+  the packaged service, whose cgroup is delegated;
+- lets applications create input devices, such as Steam Input's controllers,
+  through a uinput proxy (the `cuse` module and the package's udev rule);
+- puts Pyroshine's `steamos-session-select` first in `PATH` for Steam, so
+  **Switch to Desktop** in Steam's power menu ends the session. Steam runs it
+  only with `-steamos3`, which the default Steam commands use.
+
+| Setting | Type / default | Effect |
+| --- | --- | --- |
+| `devices` | array of paths, `[]` | More device nodes or folders to show in the sandbox's `/dev`, for example `/dev/ttyACM0`. The GPU, `/dev/fuse`, `/dev/ntsync` and sound devices are always there. |
+
+bubblewrap must be installed and able to nest a sandbox (Steam's games run in
+one). The health check fails without it. On Ubuntu, unprivileged user
+namespaces need the package's AppArmor profile; see
+[the tip](TIPS.md#ubuntu-allow-the-application-sandbox).
 
 ## Diagnostics outside config.toml
 

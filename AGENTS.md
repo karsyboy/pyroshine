@@ -55,7 +55,8 @@ unless explicitly marked as root. `docs/ARCHITECTURE.md` explains how they fit t
 | `calibration/` | Authenticated UDP bandwidth calibration: plan, wire format, run sender, recommendation, reference receiver; video-port arbitration with sessions |
 | `rtsp.rs`, `ingress.rs`, `discovery.rs` | RTSP negotiation; bounded connection supervision; mDNS |
 | `session/manager.rs`, `session/mod.rs`, `session/lifecycle.rs` | Session states, transitions, teardown ownership, worker guards and start latches |
-| `session/application.rs`, `session/inhibit.rs` | Application systemd unit and environment; logind sleep inhibition |
+| `session/application.rs`, `session/inhibit.rs` | Application launch in its sandbox, environment and exit reports; logind sleep inhibition |
+| `sandbox/` | Upstream Moonshine's bubblewrap application sandbox: bwrap launch and named registry (`launcher.rs`), init, session pads (`devices.rs`, `device_helper.rs`), uinput proxy, per-sandbox user manager, host pre/post commands, profiles |
 | `session/authorization.rs`, `session/keys.rs`, `session/negotiation.rs` | Authorization generations; validated keys and nonce ownership; shared numeric domains |
 | `session/capture/` | Capture backend seam: selection, start/readiness contract (`start_capture_thread`), capabilities, output mode and pacing; the shared frame contract (`frame.rs`) and capture admission (`admission.rs`) |
 | `session/compositor/` | Isolated Game Mode capture backend, a headless Smithay compositor: scene, focus, cursor, Steam classification, input injection, XWayland ownership, native color-management protocols, capture eligibility and DMA-BUF export |
