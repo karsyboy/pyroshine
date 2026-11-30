@@ -100,6 +100,7 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 		30,
 		false,
 		Default::default(),
+		Default::default(),
 		shutdown.clone(),
 	)
 	.unwrap();
@@ -220,6 +221,7 @@ impl Fixture {
 			"127.0.0.1".into(),
 			30,
 			false,
+			Default::default(),
 			Default::default(),
 			shutdown.clone(),
 		)

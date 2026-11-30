@@ -511,6 +511,7 @@ pub fn recheck_in_server(config: &Config, previous: Option<&HealthReport>, sessi
 	check_uinput(&mut report);
 	check_uhid(&mut report);
 	check_input_group(&mut report);
+	check_sandbox(&mut report);
 	check_dirs(&mut report, config);
 	check_frame_limit(&mut report, config);
 	report.duration = started.elapsed();
@@ -549,6 +550,7 @@ pub fn run_healthcheck(config: Option<&Config>) -> HealthReport {
 	check_uinput(&mut report);
 	check_uhid(&mut report);
 	check_input_group(&mut report);
+	check_sandbox(&mut report);
 
 	if let Some(config) = config {
 		check_dirs(&mut report, config);
@@ -1453,6 +1455,83 @@ fn check_xdg_runtime(report: &mut HealthReport) {
 				start.elapsed().as_millis() as u64,
 			);
 		},
+	}
+}
+
+/// Where the gamepad isolation rule can be installed (the package's and the upstream name).
+const ISOLATION_RULE_PATHS: &[&str] = &[
+	"/usr/lib/udev/rules.d/72-pyroshine-isolation.rules",
+	"/etc/udev/rules.d/72-pyroshine-isolation.rules",
+	"/usr/lib/udev/rules.d/72-moonshine-isolation.rules",
+	"/etc/udev/rules.d/72-moonshine-isolation.rules",
+	"/run/udev/rules.d/72-moonshine-isolation.rules",
+];
+
+/// The group that the isolation rule gives the stream's gamepads, and the uinput proxy's CUSE
+/// device, to. The service runs with it.
+const SANDBOX_GROUP: &str = "pyroshine";
+
+/// The application sandbox: bubblewrap and a test sandbox (fatal: every Game Mode application
+/// runs in a sandbox), the udev rule that keeps the session's pads from the desktop's user and
+/// the group that rule gives them to, and the CUSE device of the uinput proxy that Steam Input
+/// needs in the sandbox.
+fn check_sandbox(report: &mut HealthReport) {
+	let elapsed = |start: Instant| u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+	let start = Instant::now();
+	match crate::sandbox::check() {
+		Ok(bwrap) => report.add_passed(
+			"Sandbox",
+			format!("bubblewrap works ({})", bwrap.display()),
+			elapsed(start),
+		),
+		Err(e) => {
+			report.add_failed("Sandbox", format!("  {e}"), elapsed(start));
+			return;
+		},
+	}
+
+	let start = Instant::now();
+	let in_group = is_member_of_group(SANDBOX_GROUP);
+	if !ISOLATION_RULE_PATHS.iter().any(|path| Path::new(path).exists()) {
+		report.add_warn(
+			"Gamepad isolation",
+			"  The rule 72-pyroshine-isolation.rules is not installed. Games in the sandbox see only the stream's \
+			 gamepads, but the desktop's user also gets them.\n  Reinstall the Pyroshine package, or install \
+			 dist/72-moonshine-isolation.rules to /etc/udev/rules.d/ and run `sudo udevadm control --reload`."
+				.into(),
+			elapsed(start),
+		);
+	} else if in_group {
+		report.add_passed(
+			"Gamepad isolation",
+			format!("The rule is installed, and Pyroshine runs in the {SANDBOX_GROUP} group"),
+			elapsed(start),
+		);
+	} else {
+		report.add_warn(
+			"Gamepad isolation",
+			format!(
+				"  The rule gives the stream's gamepads to the {SANDBOX_GROUP} group, but Pyroshine does not run \
+				 in it, so games cannot open them.\n  The pyroshine@USER service runs with the group. When you \
+				 run Pyroshine yourself, add your user to it: `sudo usermod -aG {SANDBOX_GROUP} $USER`."
+			),
+			elapsed(start),
+		);
+	}
+
+	let start = Instant::now();
+	match std::fs::OpenOptions::new().read(true).write(true).open("/dev/cuse") {
+		Ok(_) => report.add_passed("uinput proxy", "/dev/cuse is usable".into(), elapsed(start)),
+		Err(e) => report.add_warn(
+			"uinput proxy",
+			format!(
+				"  Cannot open /dev/cuse ({e}). Applications in the sandbox cannot create input devices, such as \
+				 Steam Input's controllers.\n  Load the cuse module (`sudo modprobe cuse`) and install the package's \
+				 udev rule, which gives /dev/cuse to the {SANDBOX_GROUP} group."
+			),
+			elapsed(start),
+		),
 	}
 }
 

@@ -658,7 +658,7 @@ custom_unknown_key = "kept"
 # Main entry.
 [[application]]
 title = "Steam"
-command = ["/usr/bin/steam", "steam://open/bigpicture"] # big picture
+command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"] # big picture
 
 # Desktop session.
 [[application]]
@@ -767,7 +767,9 @@ pre_command = [["/usr/bin/true", "--flag with space"]]
 		let steam = text.find("# Main entry.").unwrap();
 		let script = text.find("Shell script").unwrap();
 		assert!(plasma < steam && steam < script, "{text}");
-		assert!(text.contains("command = [\"/usr/bin/steam\", \"steam://open/bigpicture\"] # big picture"));
+		assert!(
+			text.contains("command = [\"/usr/bin/steam\", \"-steamos3\", \"steam://open/bigpicture\"] # big picture")
+		);
 		assert!(text.contains("pre_command = [[\"/usr/bin/true\", \"--flag with space\"]]"));
 		let reread = config_json(&parse(text).unwrap());
 		assert_eq!(reread[APPLICATIONS][2]["command"][2], "echo \"quoted\" && exit 0");

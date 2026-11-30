@@ -129,7 +129,7 @@ export function ItemDialog({
 
 /// Starting values for a new scanner, from the configuration reference.
 export const scannerPresets: Record<string, Item> = {
-  steam: { library: "$HOME/.local/share/Steam", command: ["/usr/bin/steam", "-bigpicture", "steam://rungameid/{game_id}"] },
+  steam: { library: "$HOME/.local/share/Steam", command: ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"] },
   lutris: { command: ["/usr/bin/lutris", "lutris:rungame/{slug}"] },
   heroic: { command: ["/usr/bin/heroic", "heroic://launch?appName={app_name}&runner={runner}"] },
   bottles: {

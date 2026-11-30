@@ -12,6 +12,10 @@ name = "moonshine-library"
 path = "src/bin/library.rs"
 
 [[bin]]
+name = "moonshine-sandbox-test"
+path = "src/bin/sandbox_test.rs"
+
+[[bin]]
 name = "moonshine-udp-probe"
 path = "src/bin/udp_probe.rs"
 

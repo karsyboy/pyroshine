@@ -6,6 +6,7 @@
         "boxart": null,
         "command": [
           "/usr/bin/steam",
+          "-steamos3",
           "steam://open/bigpicture"
         ],
         "launch_timeout_secs": 2,
@@ -16,6 +17,7 @@
       {
         "command": [
           "/usr/bin/steam",
+          "-steamos3",
           "-bigpicture",
           "steam://rungameid/{game_id}"
         ],
@@ -71,6 +73,9 @@
       "tray": true
     },
     "name": "Pyroshine",
+    "sandbox": {
+      "devices": []
+    },
     "stream": {
       "audio": {
         "microphone": true,
@@ -1042,6 +1047,19 @@
         "section": "desktop"
       },
       {
+        "advanced": true,
+        "caution": null,
+        "help": "More device nodes or folders to show in the sandbox's /dev, for example /dev/ttyACM0. The GPU, /dev/fuse, /dev/ntsync and sound devices are always there. Takes effect at the next launch.",
+        "kind": {
+          "expands": false,
+          "type": "path_list"
+        },
+        "label": "Extra devices",
+        "path": "sandbox.devices",
+        "required": false,
+        "section": "sandbox"
+      },
+      {
         "advanced": false,
         "caution": null,
         "help": "Ask launched games to render at most this many frames per second. Capture pacing is unchanged; this saves GPU time games spend on frames the stream drops. Applies only to applications Pyroshine launches, at their next launch. Applications can override it.",
@@ -1333,7 +1351,7 @@
             {
               "advanced": true,
               "caution": null,
-              "help": "Commands run in order before launching the application (systemd ExecStartPre). A failing command can prevent launch.",
+              "help": "Commands run in order on the host, outside the sandbox, before launching the application. A failing command stops the launch.",
               "kind": {
                 "type": "command_list"
               },
@@ -1345,7 +1363,7 @@
             {
               "advanced": true,
               "caution": null,
-              "help": "Commands run after the application stops (systemd ExecStopPost). Useful for cleanup.",
+              "help": "Commands run in order on the host after the application stops, also after a failed launch. Useful for cleanup.",
               "kind": {
                 "type": "command_list"
               },
@@ -1357,7 +1375,7 @@
             {
               "advanced": true,
               "caution": null,
-              "help": "systemd StandardOutput destination. Unset discards output (\"null\").",
+              "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
               "kind": {
                 "optional": true,
                 "placeholder": "null",
@@ -1378,7 +1396,7 @@
             {
               "advanced": true,
               "caution": null,
-              "help": "systemd StandardError destination. Use \"journal\" to capture errors.",
+              "help": "Where the error output goes, with the same names as standard output. Use \"journal\" to capture errors.",
               "kind": {
                 "optional": true,
                 "placeholder": "null",
@@ -1411,7 +1429,7 @@
             {
               "advanced": true,
               "caution": null,
-              "help": "Time allowed to reach an active state after launch, separate from the wait for pre-commands. Increase for slow launchers.",
+              "help": "An exit within this many seconds of the launch counts as a failed launch. The wait for the before-launch commands is separate.",
               "kind": {
                 "max": 3600.0,
                 "min": 0.0,
@@ -1494,6 +1512,33 @@
               "path": "frame_limit_method",
               "required": false,
               "section": "applications"
+            },
+            {
+              "advanced": true,
+              "caution": null,
+              "help": "Run the application with a home folder of its own (~/.local/share/moonshine/profiles/<name>) and a private /tmp, for example a second Steam account. Letters, digits, _, - and . only.",
+              "kind": {
+                "optional": true,
+                "placeholder": "none",
+                "suggestions": [],
+                "type": "text"
+              },
+              "label": "Profile",
+              "path": "profile",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "caution": null,
+              "help": "Also give the application the computer's own controllers, besides the stream's gamepads. Off: the sandbox shows it only the stream's gamepads.",
+              "kind": {
+                "type": "bool"
+              },
+              "label": "Host controllers",
+              "path": "host_gamepads",
+              "required": false,
+              "section": "applications"
             }
           ],
           "type": "applications"
@@ -1546,7 +1591,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "Commands run in order before launching each discovered application (systemd ExecStartPre). A failing command can prevent launch.",
+                  "help": "Commands run in order on the host, outside the sandbox, before launching each discovered application. A failing command stops the launch.",
                   "kind": {
                     "type": "command_list"
                   },
@@ -1558,7 +1603,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "Commands run after each discovered application stops (systemd ExecStopPost). Useful for cleanup.",
+                  "help": "Commands run in order on the host after each discovered application stops, also after a failed launch. Useful for cleanup.",
                   "kind": {
                     "type": "command_list"
                   },
@@ -1570,7 +1615,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "systemd StandardOutput destination. Unset discards output (\"null\").",
+                  "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
                   "kind": {
                     "optional": true,
                     "placeholder": "null",
@@ -1591,7 +1636,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "systemd StandardError destination. Use \"journal\" to capture errors.",
+                  "help": "Where the error output goes, with the same names as standard output. Use \"journal\" to capture errors.",
                   "kind": {
                     "optional": true,
                     "placeholder": "null",
@@ -1624,7 +1669,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "Time allowed to reach an active state after launch, separate from the wait for pre-commands. Increase for slow launchers.",
+                  "help": "An exit within this many seconds of the launch counts as a failed launch. The wait for the before-launch commands is separate.",
                   "kind": {
                     "max": 3600.0,
                     "min": 0.0,
@@ -1705,6 +1750,21 @@
                   },
                   "label": "Frame limiter",
                   "path": "frame_limit_method",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
+                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "kind": {
+                    "optional": true,
+                    "placeholder": "none",
+                    "suggestions": [],
+                    "type": "text"
+                  },
+                  "label": "Profile",
+                  "path": "profile",
                   "required": false,
                   "section": "scanners"
                 }
@@ -1748,7 +1808,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "Commands run in order before launching each discovered application (systemd ExecStartPre). A failing command can prevent launch.",
+                  "help": "Commands run in order on the host, outside the sandbox, before launching each discovered application. A failing command stops the launch.",
                   "kind": {
                     "type": "command_list"
                   },
@@ -1760,7 +1820,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "Commands run after each discovered application stops (systemd ExecStopPost). Useful for cleanup.",
+                  "help": "Commands run in order on the host after each discovered application stops, also after a failed launch. Useful for cleanup.",
                   "kind": {
                     "type": "command_list"
                   },
@@ -1772,7 +1832,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "systemd StandardOutput destination. Unset discards output (\"null\").",
+                  "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
                   "kind": {
                     "optional": true,
                     "placeholder": "null",
@@ -1793,7 +1853,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "systemd StandardError destination. Use \"journal\" to capture errors.",
+                  "help": "Where the error output goes, with the same names as standard output. Use \"journal\" to capture errors.",
                   "kind": {
                     "optional": true,
                     "placeholder": "null",
@@ -1826,7 +1886,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "Time allowed to reach an active state after launch, separate from the wait for pre-commands. Increase for slow launchers.",
+                  "help": "An exit within this many seconds of the launch counts as a failed launch. The wait for the before-launch commands is separate.",
                   "kind": {
                     "max": 3600.0,
                     "min": 0.0,
@@ -1907,6 +1967,21 @@
                   },
                   "label": "Frame limiter",
                   "path": "frame_limit_method",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
+                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "kind": {
+                    "optional": true,
+                    "placeholder": "none",
+                    "suggestions": [],
+                    "type": "text"
+                  },
+                  "label": "Profile",
+                  "path": "profile",
                   "required": false,
                   "section": "scanners"
                 }
@@ -1951,7 +2026,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "Commands run in order before launching each discovered application (systemd ExecStartPre). A failing command can prevent launch.",
+                  "help": "Commands run in order on the host, outside the sandbox, before launching each discovered application. A failing command stops the launch.",
                   "kind": {
                     "type": "command_list"
                   },
@@ -1963,7 +2038,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "Commands run after each discovered application stops (systemd ExecStopPost). Useful for cleanup.",
+                  "help": "Commands run in order on the host after each discovered application stops, also after a failed launch. Useful for cleanup.",
                   "kind": {
                     "type": "command_list"
                   },
@@ -1975,7 +2050,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "systemd StandardOutput destination. Unset discards output (\"null\").",
+                  "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
                   "kind": {
                     "optional": true,
                     "placeholder": "null",
@@ -1996,7 +2071,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "systemd StandardError destination. Use \"journal\" to capture errors.",
+                  "help": "Where the error output goes, with the same names as standard output. Use \"journal\" to capture errors.",
                   "kind": {
                     "optional": true,
                     "placeholder": "null",
@@ -2029,7 +2104,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "Time allowed to reach an active state after launch, separate from the wait for pre-commands. Increase for slow launchers.",
+                  "help": "An exit within this many seconds of the launch counts as a failed launch. The wait for the before-launch commands is separate.",
                   "kind": {
                     "max": 3600.0,
                     "min": 0.0,
@@ -2110,6 +2185,21 @@
                   },
                   "label": "Frame limiter",
                   "path": "frame_limit_method",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
+                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "kind": {
+                    "optional": true,
+                    "placeholder": "none",
+                    "suggestions": [],
+                    "type": "text"
+                  },
+                  "label": "Profile",
+                  "path": "profile",
                   "required": false,
                   "section": "scanners"
                 }
@@ -2171,7 +2261,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "Commands run in order before launching each discovered application (systemd ExecStartPre). A failing command can prevent launch.",
+                  "help": "Commands run in order on the host, outside the sandbox, before launching each discovered application. A failing command stops the launch.",
                   "kind": {
                     "type": "command_list"
                   },
@@ -2183,7 +2273,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "Commands run after each discovered application stops (systemd ExecStopPost). Useful for cleanup.",
+                  "help": "Commands run in order on the host after each discovered application stops, also after a failed launch. Useful for cleanup.",
                   "kind": {
                     "type": "command_list"
                   },
@@ -2195,7 +2285,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "systemd StandardOutput destination. Unset discards output (\"null\").",
+                  "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
                   "kind": {
                     "optional": true,
                     "placeholder": "null",
@@ -2216,7 +2306,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "systemd StandardError destination. Use \"journal\" to capture errors.",
+                  "help": "Where the error output goes, with the same names as standard output. Use \"journal\" to capture errors.",
                   "kind": {
                     "optional": true,
                     "placeholder": "null",
@@ -2249,7 +2339,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "Time allowed to reach an active state after launch, separate from the wait for pre-commands. Increase for slow launchers.",
+                  "help": "An exit within this many seconds of the launch counts as a failed launch. The wait for the before-launch commands is separate.",
                   "kind": {
                     "max": 3600.0,
                     "min": 0.0,
@@ -2330,6 +2420,21 @@
                   },
                   "label": "Frame limiter",
                   "path": "frame_limit_method",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
+                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "kind": {
+                    "optional": true,
+                    "placeholder": "none",
+                    "suggestions": [],
+                    "type": "text"
+                  },
+                  "label": "Profile",
+                  "path": "profile",
                   "required": false,
                   "section": "scanners"
                 }
@@ -2385,7 +2490,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "Commands run in order before launching each discovered application (systemd ExecStartPre). A failing command can prevent launch.",
+                  "help": "Commands run in order on the host, outside the sandbox, before launching each discovered application. A failing command stops the launch.",
                   "kind": {
                     "type": "command_list"
                   },
@@ -2397,7 +2502,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "Commands run after each discovered application stops (systemd ExecStopPost). Useful for cleanup.",
+                  "help": "Commands run in order on the host after each discovered application stops, also after a failed launch. Useful for cleanup.",
                   "kind": {
                     "type": "command_list"
                   },
@@ -2409,7 +2514,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "systemd StandardOutput destination. Unset discards output (\"null\").",
+                  "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
                   "kind": {
                     "optional": true,
                     "placeholder": "null",
@@ -2430,7 +2535,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "systemd StandardError destination. Use \"journal\" to capture errors.",
+                  "help": "Where the error output goes, with the same names as standard output. Use \"journal\" to capture errors.",
                   "kind": {
                     "optional": true,
                     "placeholder": "null",
@@ -2463,7 +2568,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "Time allowed to reach an active state after launch, separate from the wait for pre-commands. Increase for slow launchers.",
+                  "help": "An exit within this many seconds of the launch counts as a failed launch. The wait for the before-launch commands is separate.",
                   "kind": {
                     "max": 3600.0,
                     "min": 0.0,
@@ -2544,6 +2649,21 @@
                   },
                   "label": "Frame limiter",
                   "path": "frame_limit_method",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
+                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "kind": {
+                    "optional": true,
+                    "placeholder": "none",
+                    "suggestions": [],
+                    "type": "text"
+                  },
+                  "label": "Profile",
+                  "path": "profile",
                   "required": false,
                   "section": "scanners"
                 }
@@ -2594,7 +2714,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "Commands run in order before launching each discovered application (systemd ExecStartPre). A failing command can prevent launch.",
+                  "help": "Commands run in order on the host, outside the sandbox, before launching each discovered application. A failing command stops the launch.",
                   "kind": {
                     "type": "command_list"
                   },
@@ -2606,7 +2726,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "Commands run after each discovered application stops (systemd ExecStopPost). Useful for cleanup.",
+                  "help": "Commands run in order on the host after each discovered application stops, also after a failed launch. Useful for cleanup.",
                   "kind": {
                     "type": "command_list"
                   },
@@ -2618,7 +2738,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "systemd StandardOutput destination. Unset discards output (\"null\").",
+                  "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
                   "kind": {
                     "optional": true,
                     "placeholder": "null",
@@ -2639,7 +2759,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "systemd StandardError destination. Use \"journal\" to capture errors.",
+                  "help": "Where the error output goes, with the same names as standard output. Use \"journal\" to capture errors.",
                   "kind": {
                     "optional": true,
                     "placeholder": "null",
@@ -2672,7 +2792,7 @@
                 {
                   "advanced": true,
                   "caution": null,
-                  "help": "Time allowed to reach an active state after launch, separate from the wait for pre-commands. Increase for slow launchers.",
+                  "help": "An exit within this many seconds of the launch counts as a failed launch. The wait for the before-launch commands is separate.",
                   "kind": {
                     "max": 3600.0,
                     "min": 0.0,
@@ -2753,6 +2873,21 @@
                   },
                   "label": "Frame limiter",
                   "path": "frame_limit_method",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
+                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "kind": {
+                    "optional": true,
+                    "placeholder": "none",
+                    "suggestions": [],
+                    "type": "text"
+                  },
+                  "label": "Profile",
+                  "path": "profile",
                   "required": false,
                   "section": "scanners"
                 }
@@ -2890,6 +3025,11 @@
         "description": "Optional limits that stop launched games rendering frames the stream cannot send.",
         "id": "frame_limit",
         "title": "Frame limiting"
+      },
+      {
+        "description": "Every Game Mode application runs in a bubblewrap sandbox that shows it only the stream's gamepads.",
+        "id": "sandbox",
+        "title": "Application sandbox"
       },
       {
         "description": "Logging for performance investigation.",

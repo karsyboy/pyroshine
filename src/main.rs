@@ -130,8 +130,19 @@ fn default_config_path() -> PathBuf {
 	}
 }
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> Result<(), ()> {
+fn main() -> Result<(), ()> {
+	// The sandbox's helper processes are this binary too. They must start before any thread does:
+	// the device helper enters the sandbox's namespaces, which needs a single-threaded process.
+	moonshine_core::sandbox::run_helper_if_requested();
+
+	tokio::runtime::Builder::new_multi_thread()
+		.enable_all()
+		.build()
+		.map_err(|e| eprintln!("Failed to start the async runtime: {e}"))?
+		.block_on(run())
+}
+
+async fn run() -> Result<(), ()> {
 	let args = Args::parse();
 
 	init_tracing();
@@ -234,6 +245,11 @@ async fn main() -> Result<(), ()> {
 	let (supported_codecs, hdr_supported, dma_buf_supported, gpu_name, encoder_table, health) = if args.no_health_check
 	{
 		tracing::info!("Health checks disabled (--no-health-check); probing GPU capabilities only.");
+		// Every Game Mode application runs in a sandbox, so this check stays.
+		tokio::task::spawn_blocking(moonshine_core::sandbox::check)
+			.await
+			.map_err(|e| tracing::error!("Failed to run the sandbox check: {e}"))?
+			.map_err(|e| tracing::error!("{e}"))?;
 		let capabilities = tokio::task::spawn_blocking({
 			let cfg = config.clone();
 			move || healthcheck::probe_capabilities(Some(&cfg))
@@ -423,6 +439,7 @@ impl Moonshine {
 			config.stream.timeout,
 			config.inhibit_sleep,
 			config.frame_limit.clone(),
+			config.sandbox.clone(),
 			shutdown.clone(),
 		)?;
 		let client_manager = ClientManager::new(cert.clone(), pkey.clone())?;

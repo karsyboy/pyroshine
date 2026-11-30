@@ -2139,6 +2139,8 @@ mod receive_tests {
 			hdr: false,
 			extra_env: Default::default(),
 			frame_limit: None,
+			sandbox: Default::default(),
+			session_name: "test".into(),
 		};
 		let envs = crate::session::application::make_envs(&context, &[], &Default::default()).unwrap();
 		let unit = openal_info(&envs);

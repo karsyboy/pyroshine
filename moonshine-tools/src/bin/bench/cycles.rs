@@ -473,6 +473,7 @@ fn session_manager(
 		STREAM_TIMEOUT_SECS,
 		false,
 		super::frame_limit(args)?,
+		Default::default(),
 		shutdown.clone(),
 	)
 	.map_err(|()| boxed_error("Failed to create session manager"))

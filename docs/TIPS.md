@@ -156,7 +156,7 @@ existing Steam entry to close it automatically:
 ```toml
 [[application]]
 title = "Steam"
-command = ["/usr/bin/steam", "steam://open/bigpicture"]
+command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
 pre_command = [
     ["/usr/bin/bash", "-c", "if pgrep -x steam >/dev/null; then /usr/bin/steam -shutdown &>/dev/null; for i in $(seq 1 30); do ! pgrep -x steam >/dev/null && break; sleep 1; done; fi"],
 ]
@@ -416,7 +416,7 @@ Applications discard output by default. Capture it by editing the existing entry
 ```toml
 [[application]]
 title = "Steam"
-command = ["/usr/bin/steam", "steam://open/bigpicture"]
+command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
 stdout = "journal"
 stderr = "journal"
 ```

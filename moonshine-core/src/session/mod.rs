@@ -97,7 +97,7 @@ pub fn application_unit_name() -> &'static str {
 /// The `$XDG_RUNTIME_DIR` subdirectory of the sessions' PulseAudio socket:
 /// `moonshine` for the server's unit, else the application unit's stem, so a
 /// benchmark or test instance does not replace the server's socket.
-pub(crate) fn pulse_runtime_subdir() -> &'static str {
+pub fn pulse_runtime_subdir() -> &'static str {
 	pulse_subdir_for(application_unit_name())
 }
 
@@ -225,6 +225,8 @@ pub(crate) struct SystemSession {
 	pub(crate) video_port: crate::calibration::VideoPortArbiter,
 	/// `[frame_limit]`, applied when an application launches.
 	pub(crate) frame_limit: frame_limit::FrameLimitConfig,
+	/// `[sandbox]`, for each application.
+	pub(crate) sandbox: crate::sandbox::SandboxConfig,
 }
 
 impl SessionBackend for SystemSession {
@@ -267,7 +269,7 @@ impl SessionBackend for SystemSession {
 	}
 
 	async fn launch(&self, session: InitializedSession) -> Result<LaunchedSession, SessionFailure> {
-		session.launch(&self.frame_limit).await
+		session.launch(&self.frame_limit, &self.sandbox).await
 	}
 
 	async fn start(
@@ -444,7 +446,13 @@ impl InitializedSession {
 		)
 		.await
 		.map_err(|()| stream_setup_failure("video", video_port))?;
-		let control_stream = ControlStream::new(control_config, address, endpoints.input, stop.clone())
+		// Game Mode's pads go to the application's sandbox; Desktop Mode's to the desktop.
+		let device_tag = context
+			.application
+			.mode
+			.is_game()
+			.then(|| crate::sandbox::device_tag(pulse_runtime_subdir()));
+		let control_stream = ControlStream::new(control_config, address, endpoints.input, device_tag, stop.clone())
 			.map_err(|()| stream_setup_failure("control", control_port))?;
 
 		Ok(Self {
@@ -466,6 +474,7 @@ impl InitializedSession {
 	pub(crate) async fn launch(
 		self,
 		frame_limit: &frame_limit::FrameLimitConfig,
+		sandbox: &crate::sandbox::SandboxConfig,
 	) -> Result<LaunchedSession, SessionFailure> {
 		let Self {
 			context,
@@ -517,6 +526,8 @@ impl InitializedSession {
 			context.application.clone(),
 			ApplicationContext {
 				unit_name: application_unit_name().to_string(),
+				session_name: pulse_runtime_subdir().to_string(),
+				sandbox: sandbox.clone(),
 				pulse_socket_path,
 				xdisplay: display.xdisplay,
 				wayland_display: display.wayland_display.clone(),

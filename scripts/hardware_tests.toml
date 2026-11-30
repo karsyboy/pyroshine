@@ -24,6 +24,7 @@
 #   openal-info          OpenAL Soft's openal-info (1.23 or newer prefers PipeWire)
 #   pipewire             the user's PipeWire socket ($XDG_RUNTIME_DIR/pipewire-0)
 #   systemd-user         a reachable user systemd manager
+#   sandbox              bubblewrap that can nest a sandbox (the application sandbox)
 #   kde-wayland          a signed-in, unlocked KDE Wayland session
 #   desktop-takeover     explicit MOONSHINE_TEST_TAKEOVER=1 and a saved desktop input grant
 #   input-devices        writable /dev/uinput and /dev/uhid
@@ -50,19 +51,22 @@ name = "gpu_sensors::tests::reads_this_hosts_gpus"
 requires = ["render-node"]
 
 [[test]]
-name = "session::application::tests::launch_failures_and_exits_report_the_exit_status"
-requires = ["systemd-user"]
-env = { MOONSHINE_TEST_SYSTEMD = "1" }
+name = "session::application::tests::sandbox::sandbox_launch_failures_and_exits_report_the_exit_status"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 120
 
 [[test]]
-name = "session::application::tests::transient_unit_stop_establishes_termination"
-requires = ["systemd-user"]
-env = { MOONSHINE_TEST_SYSTEMD = "1" }
+name = "session::application::tests::sandbox::sandbox_stop_establishes_termination"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
 
 [[test]]
-name = "session::application::tests::working_directory_reaches_the_unit_and_its_hooks"
-requires = ["systemd-user"]
-env = { MOONSHINE_TEST_SYSTEMD = "1" }
+name = "session::application::tests::sandbox::sandbox_working_directory_reaches_the_application_and_its_hooks"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
 
 [[test]]
 name = "session::compositor::color_management::tests::invalid_native_color_constructors_disconnect_only_the_offending_client"

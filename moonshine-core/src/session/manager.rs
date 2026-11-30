@@ -1729,6 +1729,7 @@ impl SessionManager {
 		stream_timeout: u64,
 		inhibit_sleep: bool,
 		frame_limit: crate::session::frame_limit::FrameLimitConfig,
+		sandbox: crate::sandbox::SandboxConfig,
 		shutdown: ShutdownManager<ShutdownReason>,
 	) -> Result<Self, ()> {
 		let stats_tx = broadcast::channel(256).0;
@@ -1757,6 +1758,7 @@ impl SessionManager {
 			presence_tx: presence_tx.clone(),
 			video_port,
 			frame_limit,
+			sandbox,
 		};
 		let core = SessionCore::new(backend, shutdown)?;
 		spawn_desktop_deadlines(
@@ -2050,6 +2052,7 @@ impl SessionManager {
 			"127.0.0.1".into(),
 			30,
 			false,
+			Default::default(),
 			Default::default(),
 			shutdown,
 		)

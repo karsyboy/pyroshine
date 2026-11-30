@@ -532,7 +532,19 @@ pub(crate) struct Gamepad {
 impl Gamepad {
 	/// Create the native device. Its feedback callbacks hold `route`, never a
 	/// particular peer's channel, so the device can outlive its first owner.
-	pub fn new(info: &GamepadInfo, route: FeedbackRoute, policy: GamepadEmulation) -> Result<Self, ()> {
+	///
+	/// `device_tag` (Game Mode only) tags the device for the session's application sandbox:
+	/// its `phys` starts with the tag and its name ends in [`crate::sandbox::NAME_SUFFIX`], so
+	/// the sandbox's device task adds it and the udev rule keeps it from the desktop's user.
+	/// Desktop Mode streams to the desktop, so its devices stay untagged. `uniq` keeps the
+	/// MAC-like form, so the pad's identity (Steam's saved settings, SDL's serial) stays.
+	pub fn new(
+		info: &GamepadInfo,
+		route: FeedbackRoute,
+		policy: GamepadEmulation,
+		device_tag: Option<&str>,
+	) -> Result<Self, ()> {
+		let phys = device_tag.map(|tag| format!("{tag}{}", info.index));
 		let identity = info.virtual_identity(policy);
 		let kind = identity.kind();
 		tracing::debug!(index = info.index, incoming = ?info.kind, ?policy, virtual_identity = ?identity,
@@ -542,20 +554,25 @@ impl Gamepad {
 		if identity.is_valve() {
 			return Ok(Self {
 				gamepad: NativeGamepad::Valve(
-					valve::ValveGamepad::new(identity, info.index, route)
+					valve::ValveGamepad::new(identity, info.index, route, phys.as_deref())
 						.map_err(|e| tracing::warn!("Failed to create Valve controller: {e}"))?,
 				),
 				fingers: Default::default(),
 			});
 		}
 		let id = format!("00:11:22:33:44:{:02x}", info.index);
+		let phys = phys.as_deref().unwrap_or(id.as_str());
+		let name = |name: &str| match device_tag {
+			Some(_) => format!("{name}{}", crate::sandbox::NAME_SUFFIX),
+			None => name.to_string(),
+		};
 		let definition = match kind {
 			GamepadKind::Unknown | GamepadKind::Steam | GamepadKind::Xbox => DeviceDefinition::new(
-				match identity {
+				&name(match identity {
 					VirtualIdentity::XboxElite => "Moonshine Xbox Elite controller",
 					VirtualIdentity::XboxEliteSeries2 => "Moonshine Xbox Elite Series 2 controller",
 					_ => "Moonshine XOne controller",
-				},
+				}),
 				0x045e,
 				match identity {
 					VirtualIdentity::XboxElite => 0x02e3,
@@ -563,27 +580,27 @@ impl Gamepad {
 					_ => 0x02dd,
 				},
 				0x0100,
-				id.as_str(),
+				phys,
 				id.as_str(),
 			),
 			GamepadKind::PlayStation => DeviceDefinition::new(
-				if info.is_dualsense_edge() {
+				&name(if info.is_dualsense_edge() {
 					"Moonshine DualSense Edge controller"
 				} else {
 					"Moonshine PS5 controller"
-				},
+				}),
 				SONY_VENDOR,
 				info.playstation_product(),
 				0x8111,
-				id.as_str(),
+				phys,
 				id.as_str(),
 			),
 			GamepadKind::Nintendo => DeviceDefinition::new(
-				"Moonshine Switch controller",
+				&name("Moonshine Switch controller"),
 				0x057e,
 				0x2009,
 				0x8111,
-				id.as_str(),
+				phys,
 				id.as_str(),
 			),
 		};
@@ -665,6 +682,20 @@ impl Gamepad {
 				}));
 			}
 		});
+
+		// The sandbox cannot recognize uinput pads by `phys` (inputtino does not set it for them):
+		// tell it their nodes.
+		if let Some(tag) = device_tag {
+			let nodes = match &gamepad {
+				Joypad::XboxOne(pad) => pad.get_nodes().ok(),
+				Joypad::Switch(pad) => pad.get_nodes().ok(),
+				_ => None,
+			};
+			if let Some(nodes) = nodes {
+				let nodes: Vec<String> = nodes.iter().map(|n| n.to_string_lossy().into_owned()).collect();
+				crate::sandbox::announce_nodes(tag, &nodes);
+			}
+		}
 
 		Ok(Self {
 			gamepad: NativeGamepad::Inputtino(gamepad),
@@ -1043,7 +1074,7 @@ mod compatibility_tests {
 			for (index, kind) in (0..16u8).map(|index| (index, 2u8)).chain([(0, 1), (1, 3)]) {
 				let info = GamepadInfo::from_bytes(&[index, kind, 0xff, 0, 0, 0, 0, 0]).unwrap();
 				let route = FeedbackRoute::new(index, true, Arc::new(tokio::sync::Notify::new()));
-				pads.push(Gamepad::new(&info, route, GamepadEmulation::Auto).expect("device creation"));
+				pads.push(Gamepad::new(&info, route, GamepadEmulation::Auto, None).expect("device creation"));
 			}
 			// The gamepad thread is the only Rust caller; native report and event
 			// threads run concurrently with it.

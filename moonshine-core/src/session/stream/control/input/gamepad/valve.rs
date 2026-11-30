@@ -63,7 +63,9 @@ fn report_period_ms(model: VirtualIdentity) -> u64 {
 	if model == VirtualIdentity::SteamDeck { 4 } else { 10 }
 }
 
-fn create_event(model: VirtualIdentity, index: u8) -> Vec<u8> {
+/// The `UHID_CREATE2` request. `phys` tags the pad for the application sandbox (see
+/// `crate::sandbox::device_tag`); without it, the serial is the `phys` as before.
+fn create_event(model: VirtualIdentity, index: u8, phys: Option<&str>) -> Vec<u8> {
 	let mut payload = vec![0; 280 + DESCRIPTOR.len()];
 	let name = if model == VirtualIdentity::SteamDeck {
 		"Steam Deck"
@@ -72,7 +74,11 @@ fn create_event(model: VirtualIdentity, index: u8) -> Vec<u8> {
 	};
 	payload[..name.len()].copy_from_slice(name.as_bytes());
 	let serial = format!("PYROVALVE{index:02X}");
-	payload[128..128 + serial.len()].copy_from_slice(serial.as_bytes());
+	// `phys[64]` and `uniq[64]`, NUL-terminated.
+	let phys = phys
+		.map(|phys| &phys.as_bytes()[..phys.len().min(63)])
+		.unwrap_or(serial.as_bytes());
+	payload[128..128 + phys.len()].copy_from_slice(phys);
 	payload[192..192 + serial.len()].copy_from_slice(serial.as_bytes());
 	payload[256..258].copy_from_slice(&(DESCRIPTOR.len() as u16).to_ne_bytes());
 	payload[258..260].copy_from_slice(&3u16.to_ne_bytes()); // BUS_USB
@@ -380,18 +386,24 @@ pub(super) struct ValveGamepad {
 }
 
 impl ValveGamepad {
-	pub(super) fn new(model: VirtualIdentity, index: u8, route: FeedbackRoute) -> io::Result<Self> {
+	pub(super) fn new(model: VirtualIdentity, index: u8, route: FeedbackRoute, phys: Option<&str>) -> io::Result<Self> {
 		let file = OpenOptions::new()
 			.read(true)
 			.write(true)
 			.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
 			.open("/dev/uhid")?;
-		Self::from_file(model, index, route, file)
+		Self::from_file(model, index, route, file, phys)
 	}
 
-	fn from_file(model: VirtualIdentity, index: u8, route: FeedbackRoute, file: std::fs::File) -> io::Result<Self> {
+	fn from_file(
+		model: VirtualIdentity,
+		index: u8,
+		route: FeedbackRoute,
+		file: std::fs::File,
+		phys: Option<&str>,
+	) -> io::Result<Self> {
 		let fd = Rc::new(AsyncFd::new(file)?);
-		write_event(fd.get_ref(), &create_event(model, index))?;
+		write_event(fd.get_ref(), &create_event(model, index, phys))?;
 		let report = Rc::new(RefCell::new(Report::new(model)));
 		let reader = tokio::task::spawn_local(read_features(
 			fd.clone(),
@@ -585,7 +597,7 @@ mod tests {
 	#[test]
 	fn native_models_have_valve_descriptor_identity_and_report_layout() {
 		for model in [VirtualIdentity::SteamController, VirtualIdentity::SteamDeck] {
-			let create = create_event(model, 15);
+			let create = create_event(model, 15, None);
 			assert_eq!(u32::from_ne_bytes(create[..4].try_into().unwrap()), UHID_CREATE2);
 			assert_eq!(u32::from_ne_bytes(create[264..268].try_into().unwrap()), 0x28de);
 			assert_eq!(
@@ -601,6 +613,25 @@ mod tests {
 			);
 			assert_eq!(report.bytes.len(), 64);
 		}
+	}
+
+	#[test]
+	fn the_sandbox_tag_is_the_phys_and_the_serial_stays_the_uniq() {
+		// After the event type: name[128], phys[64], uniq[64].
+		let field = |create: &[u8], at: usize| {
+			let bytes = &create[4 + at..4 + at + 64];
+			String::from_utf8_lossy(&bytes[..bytes.iter().position(|&b| b == 0).unwrap()]).into_owned()
+		};
+		let tagged = create_event(VirtualIdentity::SteamDeck, 2, Some("moonshine/moonshine/2"));
+		assert_eq!(field(&tagged, 128), "moonshine/moonshine/2");
+		assert_eq!(field(&tagged, 192), "PYROVALVE02");
+		let plain = create_event(VirtualIdentity::SteamDeck, 2, None);
+		assert_eq!(field(&plain, 128), "PYROVALVE02");
+		let long = "x".repeat(80);
+		assert_eq!(
+			field(&create_event(VirtualIdentity::SteamDeck, 2, Some(&long)), 128).len(),
+			63
+		);
 	}
 
 	#[test]
@@ -802,7 +833,7 @@ mod tests {
 						Some(FeedbackCommand::EnableMotionEvent(_))
 					));
 				}
-				let pad = ValveGamepad::from_file(VirtualIdentity::SteamDeck, 0, route.clone(), file).unwrap();
+				let pad = ValveGamepad::from_file(VirtualIdentity::SteamDeck, 0, route.clone(), file, None).unwrap();
 				let create = receive_kind(&host, UHID_CREATE2).await;
 				assert_eq!(&create[284..], DESCRIPTOR);
 				let command = [0, 0xeb, 9, 0, 0, 0, 0x34, 0x12, 0x78, 0x56, 2, 0];

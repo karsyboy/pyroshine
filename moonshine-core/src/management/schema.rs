@@ -289,7 +289,7 @@ fn launch_fields(section: &str, scanner: bool) -> Vec<FieldSpec> {
 			section,
 			"Before launch",
 			&format!(
-				"Commands run in order before launching {of} (systemd ExecStartPre). A failing command can prevent launch."
+				"Commands run in order on the host, outside the sandbox, before launching {of}. A failing command stops the launch."
 			),
 			FieldKind::CommandList,
 		)
@@ -299,7 +299,7 @@ fn launch_fields(section: &str, scanner: bool) -> Vec<FieldSpec> {
 			"post_command",
 			section,
 			"After session",
-			&format!("Commands run after {of} stops (systemd ExecStopPost). Useful for cleanup."),
+			&format!("Commands run in order on the host after {of} stops, also after a failed launch. Useful for cleanup."),
 			FieldKind::CommandList,
 		)
 		.advanced()
@@ -308,7 +308,7 @@ fn launch_fields(section: &str, scanner: bool) -> Vec<FieldSpec> {
 			"stdout",
 			section,
 			"Standard output",
-			"systemd StandardOutput destination. Unset discards output (\"null\").",
+			"Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
 			text(true, Some("null"), OUTPUT_SUGGESTIONS),
 		)
 		.advanced()
@@ -317,7 +317,7 @@ fn launch_fields(section: &str, scanner: bool) -> Vec<FieldSpec> {
 			"stderr",
 			section,
 			"Standard error",
-			"systemd StandardError destination. Use \"journal\" to capture errors.",
+			"Where the error output goes, with the same names as standard output. Use \"journal\" to capture errors.",
 			text(true, Some("null"), OUTPUT_SUGGESTIONS),
 		)
 		.advanced()
@@ -337,7 +337,7 @@ fn launch_fields(section: &str, scanner: bool) -> Vec<FieldSpec> {
 			"launch_timeout_secs",
 			section,
 			"Launch timeout",
-			"Time allowed to reach an active state after launch, separate from the wait for pre-commands. Increase for slow launchers.",
+			"An exit within this many seconds of the launch counts as a failed launch. The wait for the before-launch commands is separate.",
 			integer(0.0, 3600.0, Some("s")),
 		)
 		.advanced()
@@ -375,6 +375,21 @@ fn launch_fields(section: &str, scanner: bool) -> Vec<FieldSpec> {
 				choices(&[FrameLimitMethod::Proton, FrameLimitMethod::Mangohud], frame_limit_method),
 				"Global setting",
 			),
+		)
+		.advanced()
+		.0,
+		Field::new(
+			"profile",
+			section,
+			"Profile",
+			&if scanner {
+				"Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.".to_string()
+			} else {
+				format!(
+					"Run {of} with a home folder of its own (~/.local/share/moonshine/profiles/<name>) and a private /tmp, for example a second Steam account. Letters, digits, _, - and . only."
+				)
+			},
+			text(true, Some("none"), &[]),
 		)
 		.advanced()
 		.0,
@@ -445,6 +460,17 @@ fn application_fields() -> Vec<FieldSpec> {
 		.0,
 	];
 	fields.extend(launch_fields(section, false));
+	fields.push(
+		Field::new(
+			"host_gamepads",
+			section,
+			"Host controllers",
+			"Also give the application the computer's own controllers, besides the stream's gamepads. Off: the sandbox shows it only the stream's gamepads.",
+			FieldKind::Bool,
+		)
+		.advanced()
+		.0,
+	);
 	fields
 }
 
@@ -664,6 +690,11 @@ pub(crate) fn config_schema() -> ConfigSchema {
 			"frame_limit",
 			"Frame limiting",
 			"Optional limits that stop launched games rendering frames the stream cannot send.",
+		),
+		section(
+			"sandbox",
+			"Application sandbox",
+			"Every Game Mode application runs in a bubblewrap sandbox that shows it only the stream's gamepads.",
 		),
 		section("diagnostics", "Diagnostics", "Logging for performance investigation."),
 	];
@@ -1119,6 +1150,14 @@ pub(crate) fn config_schema() -> ConfigSchema {
 			FieldKind::Bool,
 		),
 		Field::new(
+			"sandbox.devices",
+			"sandbox",
+			"Extra devices",
+			"More device nodes or folders to show in the sandbox's /dev, for example /dev/ttyACM0. The GPU, /dev/fuse, /dev/ntsync and sound devices are always there. Takes effect at the next launch.",
+			FieldKind::PathList { expands: false },
+		)
+		.advanced(),
+		Field::new(
 			"frame_limit.mode",
 			"frame_limit",
 			"Frame limit",
@@ -1266,6 +1305,7 @@ pub(crate) mod tests {
 		config["management"]["allowed_hosts"] = json!(["streambox.lan"]);
 		config["compositor"]["keyboard"]["options"] = json!("caps:escape");
 		config["stream"]["control"]["gamepad"]["home_button"]["trigger"] = json!("back_start");
+		config["sandbox"] = json!({"devices": ["/dev/ttyACM0"]});
 		let launch = json!({
 			"pre_command": [["/usr/bin/true"]],
 			"post_command": [["/usr/bin/true"]],
@@ -1276,6 +1316,7 @@ pub(crate) mod tests {
 			"frame_limit_mode": "custom",
 			"frame_limit_fps": 90,
 			"frame_limit_method": "mangohud",
+			"profile": "alice",
 		});
 		let mut application = json!({
 			"title": "Game",
@@ -1284,6 +1325,7 @@ pub(crate) mod tests {
 			"working_directory": "~/Games/Game",
 			"boxart": "/tmp/art.png",
 			"output_scale": 1.5,
+			"host_gamepads": true,
 		});
 		merge(&mut application, &launch);
 		config["application"] = json!([application]);

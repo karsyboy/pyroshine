@@ -377,9 +377,15 @@ impl ControlStream {
 		config: ControlStreamConfig,
 		address: String,
 		input_tx: calloop::channel::Sender<CaptureInputEvent>,
+		device_tag: Option<String>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, ()> {
-		let input_handler = InputHandler::new(input_tx, stop_session_manager.clone(), config.gamepad.clone())?;
+		let input_handler = InputHandler::new(
+			input_tx,
+			stop_session_manager.clone(),
+			config.gamepad.clone(),
+			device_tag,
+		)?;
 
 		let socket_address = SocketAddr::new(
 			address
@@ -1245,7 +1251,7 @@ mod tests {
 						}
 					}
 				});
-				let input_handler = InputHandler::new(input_tx, stop.clone(), Default::default()).unwrap();
+				let input_handler = InputHandler::new(input_tx, stop.clone(), Default::default(), None).unwrap();
 				let (video_handle, probe) = VideoStreamHandle::for_test();
 				let video_pauses = Arc::new(AtomicUsize::new(0));
 				let mut packet_rx = probe.packet_rx;

@@ -10,7 +10,7 @@ use walkdir::WalkDir;
 
 use super::icons::IconIndex;
 use super::watch::{Filter, WatchTarget};
-use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path, launcher_target};
+use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path, expand_path_for, launcher_target};
 use crate::session::application::ApplicationConfig;
 
 fn default_true() -> bool {
@@ -62,6 +62,11 @@ pub struct DesktopApplicationScannerConfig {
 	/// override the variables Pyroshine sets, such as `DISPLAY`.
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`). The scanner
+	/// reads the launcher's data in the profile's home folder: a path in the home folder means
+	/// the same path there.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub profile: Option<String>,
 }
 
 const SKIPPED_EXEC_FIELD_CODES: [char; 10] = ['f', 'F', 'u', 'U', 'd', 'D', 'n', 'N', 'v', 'm'];
@@ -91,7 +96,7 @@ pub(crate) fn scan(config: &DesktopApplicationScannerConfig, icons: &mut IconInd
 	let mut parsed_units = Vec::new();
 
 	for directory in &config.directories {
-		let Some(directory) = expand_path(directory) else {
+		let Some(directory) = expand_path_for(directory, config.profile.as_deref()) else {
 			parsed_units.push(Err(Unit::failed(
 				directory.display().to_string(),
 				UnitError::Unavailable(format!("Cannot expand {}", directory.display())),
@@ -200,7 +205,11 @@ pub(crate) fn scan(config: &DesktopApplicationScannerConfig, icons: &mut IconInd
 /// Every configured directory and its subdirectories (bounded).
 pub(crate) fn watch_targets(config: &DesktopApplicationScannerConfig) -> Vec<WatchTarget> {
 	let mut targets = Vec::new();
-	for directory in config.directories.iter().filter_map(|directory| expand_path(directory)) {
+	for directory in config
+		.directories
+		.iter()
+		.filter_map(|directory| expand_path_for(directory, config.profile.as_deref()))
+	{
 		let mut subdirectories: Vec<PathBuf> = WalkDir::new(&directory)
 			.follow_links(true)
 			.into_iter()
@@ -278,6 +287,8 @@ fn parse_desktop_application(
 			launch_timeout_secs: config.launch_timeout_secs,
 			frame_limit: config.frame_limit.clone(),
 			env: config.env.clone(),
+			profile: config.profile.clone(),
+			host_gamepads: false,
 		},
 	})
 }
@@ -677,6 +688,7 @@ mod tests {
 			launch_timeout_secs: 10,
 			frame_limit: Default::default(),
 			env: Default::default(),
+			profile: None,
 		}
 	}
 

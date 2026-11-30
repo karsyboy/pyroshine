@@ -5,7 +5,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
 use super::watch::{Filter, WatchTarget};
-use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path};
+use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for};
 use crate::session::application::ApplicationConfig;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -45,6 +45,11 @@ pub struct LutrisApplicationScannerConfig {
 	/// override the variables Pyroshine sets, such as `DISPLAY`.
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`). The scanner
+	/// reads the launcher's data in the profile's home folder: a path in the home folder means
+	/// the same path there.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub profile: Option<String>,
 }
 
 fn default_pga_db() -> PathBuf {
@@ -65,7 +70,7 @@ fn is_valid_slug(slug: &str) -> bool {
 /// that cannot be opened or queried, typically while Lutris writes to it, is
 /// an error of the unit, so its games are kept until a retry succeeds.
 pub(crate) fn scan(config: &LutrisApplicationScannerConfig) -> SourceScan {
-	let Some(db_path) = expand_path(&config.pga_db) else {
+	let Some(db_path) = expand_path_for(&config.pga_db, config.profile.as_deref()) else {
 		return SourceScan::failed(UnitError::Unavailable(format!(
 			"Cannot expand the Lutris database path {}",
 			config.pga_db.display()
@@ -133,6 +138,8 @@ pub(crate) fn scan(config: &LutrisApplicationScannerConfig) -> SourceScan {
 			launch_timeout_secs: config.launch_timeout_secs,
 			frame_limit: config.frame_limit.clone(),
 			env: config.env.clone(),
+			profile: config.profile.clone(),
+			host_gamepads: false,
 		};
 		// The same game can be installed twice (different runners).
 		let native_id = if slugs.insert(slug.clone()) {
@@ -170,7 +177,7 @@ fn read_games(db_path: &Path) -> rusqlite::Result<Vec<(i64, String, String)>> {
 
 /// The database's directory, filtered to the database and its journals.
 pub(crate) fn watch_targets(config: &LutrisApplicationScannerConfig) -> Vec<WatchTarget> {
-	let Some(db_path) = expand_path(&config.pga_db) else {
+	let Some(db_path) = expand_path_for(&config.pga_db, config.profile.as_deref()) else {
 		return Vec::new();
 	};
 	let mut targets = vec![WatchTarget::directory(
@@ -266,6 +273,7 @@ mod tests {
 			launch_timeout_secs: 2,
 			frame_limit: Default::default(),
 			env: Default::default(),
+			profile: None,
 		}
 	}
 

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use steamlocate::{Library, SteamDir};
 
 use super::watch::{Filter, WatchTarget};
-use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path};
+use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for};
 use crate::session::application::ApplicationConfig;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -43,6 +43,11 @@ pub struct SteamApplicationScannerConfig {
 	/// override the variables Pyroshine sets, such as `DISPLAY`.
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`). The scanner
+	/// reads the launcher's data in the profile's home folder: a path in the home folder means
+	/// the same path there.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub profile: Option<String>,
 }
 
 /// Steam tools that are installed like games but cannot be played.
@@ -59,7 +64,7 @@ const LIBRARY_CACHE_ART: [(&str, bool); 4] = [
 
 /// Scan every library folder and the installation's non-Steam shortcuts.
 pub(crate) fn scan(config: &SteamApplicationScannerConfig) -> SourceScan {
-	let Some(root) = expand_path(&config.library) else {
+	let Some(root) = expand_path_for(&config.library, config.profile.as_deref()) else {
 		return SourceScan::failed(UnitError::Unavailable(format!(
 			"Cannot expand the Steam library path {}",
 			config.library.display()
@@ -160,6 +165,8 @@ fn discovered(
 		launch_timeout_secs: config.launch_timeout_secs,
 		frame_limit: config.frame_limit.clone(),
 		env: config.env.clone(),
+		profile: config.profile.clone(),
+		host_gamepads: false,
 	};
 	let (candidates, origin) = art.find(art_id);
 	Discovered::new(game_id, application).with_artwork(candidates, origin)
@@ -201,7 +208,7 @@ fn scan_shortcuts(config: &SteamApplicationScannerConfig, steam_dir: &SteamDir, 
 /// `libraryfolders.vdf`, every library's manifests and user shortcuts, plus art locations
 /// for the periodic check.
 pub(crate) fn watch_targets(config: &SteamApplicationScannerConfig) -> Vec<WatchTarget> {
-	let Some(root) = expand_path(&config.library) else {
+	let Some(root) = expand_path_for(&config.library, config.profile.as_deref()) else {
 		return Vec::new();
 	};
 	let mut targets = vec![WatchTarget::directory(
@@ -367,6 +374,7 @@ pub(crate) mod tests {
 			launch_timeout_secs: 2,
 			frame_limit: Default::default(),
 			env: Default::default(),
+			profile: None,
 		}
 	}
 

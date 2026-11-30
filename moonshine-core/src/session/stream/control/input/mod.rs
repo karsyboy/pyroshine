@@ -158,12 +158,22 @@ pub(crate) struct InputHandler {
 }
 
 impl InputHandler {
+	/// `device_tag` tags the session's gamepads for the application sandbox (Game Mode only; see
+	/// [`Gamepad::new`]).
 	pub fn new(
 		input_tx: calloop::channel::Sender<CaptureInputEvent>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		gamepad_config: GamepadConfig,
+		device_tag: Option<String>,
 	) -> Result<Self, ()> {
-		Self::with_gamepads(input_tx, stop_session_manager, gamepad_config, Gamepad::new)
+		Self::with_gamepads(
+			input_tx,
+			stop_session_manager,
+			gamepad_config,
+			move |info: &GamepadInfo, route: FeedbackRoute, policy: GamepadEmulation| {
+				Gamepad::new(info, route, policy, device_tag.as_deref())
+			},
+		)
 	}
 
 	fn with_gamepads<D, F>(
@@ -798,7 +808,7 @@ mod tests {
 		use super::*;
 		let stop = ShutdownManager::new();
 		let (tx, rx) = calloop::channel::channel();
-		let mut handler = InputHandler::new(tx, stop.clone(), Default::default()).unwrap();
+		let mut handler = InputHandler::new(tx, stop.clone(), Default::default(), None).unwrap();
 		let (feedback, _feedback_rx) = mpsc::channel(10);
 		for event in [
 			InputEvent::KeyDown(keyboard::Key::A),

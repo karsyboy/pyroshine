@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::watch::{Filter, WatchTarget};
-use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path};
+use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for};
 use crate::session::application::ApplicationConfig;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -45,6 +45,11 @@ pub struct HeroicApplicationScannerConfig {
 	/// override the variables Pyroshine sets, such as `DISPLAY`.
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`). The scanner
+	/// reads the launcher's data in the profile's home folder: a path in the home folder means
+	/// the same path there.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub profile: Option<String>,
 }
 
 /// Directory Heroic writes its per store library caches into.
@@ -203,7 +208,7 @@ struct HeroicInstalledGame {
 /// rewrites them in place) fails the units that depend on it, so their games
 /// are kept until a retry reads them again.
 pub(crate) fn scan(config: &HeroicApplicationScannerConfig) -> SourceScan {
-	let Some(config_dir) = expand_path(&config.config_dir) else {
+	let Some(config_dir) = expand_path_for(&config.config_dir, config.profile.as_deref()) else {
 		return SourceScan::failed(UnitError::Unavailable(format!(
 			"Cannot expand the Heroic configuration path {}",
 			config.config_dir.display()
@@ -292,6 +297,8 @@ pub(crate) fn scan(config: &HeroicApplicationScannerConfig) -> SourceScan {
 				launch_timeout_secs: config.launch_timeout_secs,
 				frame_limit: config.frame_limit.clone(),
 				env: config.env.clone(),
+				profile: config.profile.clone(),
+				host_gamepads: false,
 			};
 
 			applications.push(
@@ -321,7 +328,7 @@ pub(crate) fn scan(config: &HeroicApplicationScannerConfig) -> SourceScan {
 /// Library files, installed-games manifests and the directories holding
 /// them; the configuration directory itself catches stores Heroic adds.
 pub(crate) fn watch_targets(config: &HeroicApplicationScannerConfig) -> Vec<WatchTarget> {
-	let Some(config_dir) = expand_path(&config.config_dir) else {
+	let Some(config_dir) = expand_path_for(&config.config_dir, config.profile.as_deref()) else {
 		return Vec::new();
 	};
 	let mut targets = vec![
@@ -511,6 +518,7 @@ mod tests {
 			launch_timeout_secs: 2,
 			frame_limit: Default::default(),
 			env: Default::default(),
+			profile: None,
 		}
 	}
 

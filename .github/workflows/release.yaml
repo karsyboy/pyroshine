@@ -228,7 +228,8 @@ jobs:
         cp ./target/release/moonshine "$STAGE/bin/pyroshine"
         cp -R ./web/dist "$STAGE/share/pyroshine/web"
         cp ./target/release/libpyrowave-shared.so.1 "$STAGE/lib/"
-        cp ./dist/start-pyroshine.sh ./dist/60-pyroshine.rules ./dist/50-pyroshine-inhibit-sleep.rules \
+        cp ./dist/start-pyroshine.sh ./dist/60-pyroshine.rules ./dist/72-pyroshine-isolation.rules \
+           ./dist/pyroshine.apparmor ./dist/50-pyroshine-inhibit-sleep.rules \
            ./dist/pyroshine-modules.conf ./dist/pyroshine-sysusers.conf \
            ./dist/pyroshine@.service ./dist/pyroshine-desktop-guard.service ./dist/pyroshine.desktop \
            ./dist/pyroshine-atomic-update.conf "$STAGE/share/pyroshine/"

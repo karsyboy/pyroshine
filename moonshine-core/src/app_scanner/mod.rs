@@ -68,6 +68,20 @@ pub enum ApplicationScannerConfig {
 	Faugus(FaugusApplicationScannerConfig),
 }
 
+impl ApplicationScannerConfig {
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`).
+	pub fn profile(&self) -> Option<&str> {
+		match self {
+			Self::Steam(config) => config.profile.as_deref(),
+			Self::Desktop(config) => config.profile.as_deref(),
+			Self::Lutris(config) => config.profile.as_deref(),
+			Self::Heroic(config) => config.profile.as_deref(),
+			Self::Bottles(config) => config.profile.as_deref(),
+			Self::Faugus(config) => config.profile.as_deref(),
+		}
+	}
+}
+
 /// Launcher a scanner reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -343,6 +357,34 @@ pub(crate) fn expand_path(path: &std::path::Path) -> Option<PathBuf> {
 	Some(PathBuf::from(path.as_ref()))
 }
 
+/// A path that a scanner reads, with `~` and variables expanded. With a profile, a path in the
+/// home folder moves into the profile's folder: the sandbox mounts the profile over the home
+/// folder, so the launcher keeps its files there. A path outside the home folder stays.
+pub(crate) fn expand_path_for(path: &std::path::Path, profile: Option<&str>) -> Option<PathBuf> {
+	let expanded = expand_path(path)?;
+	let Some(profile) = profile else {
+		return Some(expanded);
+	};
+	let profile_home = crate::sandbox::profiles::profile_dir(profile)
+		.map_err(|e| tracing::warn!("{e}"))
+		.ok()?;
+	let home = dirs::home_dir()?;
+	Some(in_profile(expanded, &home, &profile_home))
+}
+
+/// `path` with the home folder replaced by `profile_home`. A path in the profiles folder (the
+/// profile's own folder, typed out) stays.
+fn in_profile(path: PathBuf, home: &std::path::Path, profile_home: &std::path::Path) -> PathBuf {
+	if profile_home.parent().is_some_and(|profiles| path.starts_with(profiles)) {
+		return path;
+	}
+	match path.strip_prefix(home) {
+		Ok(relative) if relative.as_os_str().is_empty() => profile_home.to_path_buf(),
+		Ok(relative) => profile_home.join(relative),
+		Err(_) => path,
+	}
+}
+
 /// Identity a launcher command starts, when it is a shortcut to an
 /// application another scanner owns: `steam://rungameid/<id>`,
 /// `lutris:rungameid/<id>`, `lutris:rungame/<slug>`,
@@ -416,6 +458,29 @@ fn bottles_shortcut_target(command: &[String]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn paths_in_the_home_folder_move_into_the_profile() {
+		use std::path::{Path, PathBuf};
+		let home = Path::new("/home/alice");
+		let profile = Path::new("/home/alice/.local/share/moonshine/profiles/bob");
+		let moved = |path: &str| super::in_profile(PathBuf::from(path), home, profile);
+		assert_eq!(moved("/home/alice/.config/heroic"), profile.join(".config/heroic"));
+		assert_eq!(moved("/home/alice"), profile);
+		// Outside the home folder, and in the profiles folder: no change.
+		assert_eq!(moved("/mnt/games/Steam"), PathBuf::from("/mnt/games/Steam"));
+		assert_eq!(moved("/home/alice2/x"), PathBuf::from("/home/alice2/x"));
+		assert_eq!(
+			moved("/home/alice/.local/share/moonshine/profiles/bob/.config/heroic"),
+			profile.join(".config/heroic")
+		);
+		// Without a profile, only the expansion.
+		assert_eq!(
+			super::expand_path_for(Path::new("/mnt/x"), None),
+			Some(PathBuf::from("/mnt/x"))
+		);
+		assert_eq!(super::expand_path_for(Path::new("~/x"), Some("../evil")), None);
+	}
+
 	use super::*;
 
 	#[test]

@@ -368,14 +368,10 @@ pub(crate) fn unix_millis(time: SystemTime) -> u64 {
 }
 
 /// Reads the capture GPU once per window, attributing its time to the
-/// application's unit and to Pyroshine.
+/// application's sandbox and to Pyroshine.
 pub(crate) struct GpuProbe {
 	sampler: GpuSampler,
 	application_label: String,
-	/// The application unit's cgroup, looked up until found.
-	application_cgroup: Option<String>,
-	/// The lookup missed its deadline; it is not retried for this stream.
-	cgroup_abandoned: bool,
 }
 
 impl GpuProbe {
@@ -383,33 +379,36 @@ impl GpuProbe {
 		Self {
 			sampler,
 			application_label,
-			application_cgroup: None,
-			cgroup_abandoned: false,
 		}
 	}
 
 	/// Blocking: reads sysfs, procfs or NVML.
 	fn sample(&mut self) -> GpuStats {
 		let mut groups = Vec::with_capacity(2);
-		if let Some(cgroup) = &self.application_cgroup {
+		// The sandbox's processes run below Pyroshine's own (in its cgroup, or a delegated one
+		// below it), so they are taken out of Pyroshine's group.
+		let application = crate::session::application::application_pids();
+		if !application.is_empty() {
 			groups.push(ProcessGroup {
 				role: "application",
 				label: self.application_label.clone(),
-				pids: gpu_sensors::cgroup_pids(cgroup),
+				pids: application.clone(),
 			});
 		}
+		let mut own = gpu_sensors::own_processes();
+		own.retain(|pid| application.binary_search(pid).is_err());
 		groups.push(ProcessGroup {
 			role: "pyroshine",
 			label: "Pyroshine".into(),
-			pids: gpu_sensors::own_processes(),
+			pids: own,
 		});
 		self.sampler.sample(&groups)
 	}
 }
 
-/// Longest wait for opening the GPU, looking up the application's cgroup or
-/// one GPU reading. Statistics never wait longer: a step that misses it is
-/// abandoned for the rest of the stream, with a warning naming it.
+/// Longest wait for opening the GPU or one GPU reading. Statistics never wait
+/// longer: a step that misses it is abandoned for the rest of the stream, with a
+/// warning naming it.
 pub(crate) const GPU_DEADLINE: Duration = Duration::from_secs(3);
 
 /// One GPU reading on a blocking thread. The probe is dropped (GPU readings
@@ -417,23 +416,6 @@ pub(crate) const GPU_DEADLINE: Duration = Duration::from_secs(3);
 /// a reading still running then finishes in the background.
 async fn sample_gpu(probe: &mut Option<GpuProbe>) -> Option<GpuStats> {
 	let mut taken = probe.take()?;
-	if taken.application_cgroup.is_none() && !taken.cgroup_abandoned {
-		match tokio::time::timeout(GPU_DEADLINE, crate::session::application::application_cgroup()).await {
-			Ok(Some(cgroup)) => {
-				tracing::debug!(cgroup, "Attributing GPU time to the application unit");
-				taken.application_cgroup = Some(cgroup);
-			},
-			Ok(None) => tracing::debug!("The application unit's cgroup is unknown; its GPU time is not attributed yet"),
-			Err(_) => {
-				tracing::warn!(
-					"Looking up the application unit's cgroup did not finish within {} s; its GPU time is not \
-					 attributed for this stream",
-					GPU_DEADLINE.as_secs()
-				);
-				taken.cgroup_abandoned = true;
-			},
-		}
-	}
 	let reading = tokio::task::spawn_blocking(move || {
 		let stats = taken.sample();
 		(taken, stats)

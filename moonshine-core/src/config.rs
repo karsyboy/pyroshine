@@ -7,6 +7,7 @@ pub use crate::app_scanner::lutris::LutrisApplicationScannerConfig;
 pub use crate::app_scanner::steam::SteamApplicationScannerConfig;
 pub use crate::management::history::HistoryConfig;
 pub use crate::management::web::ManagementConfig;
+pub use crate::sandbox::SandboxConfig;
 pub use crate::session::application::{ApplicationConfig, SessionMode};
 pub use crate::session::capture::portal::DesktopConfig;
 use crate::session::compositor::CompositorConfig;
@@ -67,6 +68,11 @@ pub struct Config {
 	/// `false` to disable.
 	#[serde(default = "default_inhibit_sleep")]
 	pub inhibit_sleep: bool,
+
+	/// The sandbox every Game Mode application runs in: only the session's own gamepads, and
+	/// profiles.
+	#[serde(default)]
+	pub sandbox: SandboxConfig,
 }
 
 fn default_inhibit_sleep() -> bool {
@@ -178,11 +184,17 @@ impl Config {
 			let owner = format!("application '{}'", application.title);
 			application.frame_limit.validate(&owner)?;
 			crate::session::application::validate_environment(&application.env, &owner)?;
+			if let Some(profile) = &application.profile {
+				crate::sandbox::profiles::validate_name(profile).map_err(|e| format!("profile of {owner}: {e}"))?;
+			}
 		}
 		for scanner in &self.application_scanners {
 			let owner = format!("the {} scanner", scanner.kind().id());
 			scanner.frame_limit().validate(&owner)?;
 			crate::session::application::validate_environment(scanner.env(), &owner)?;
+			if let Some(profile) = scanner.profile() {
+				crate::sandbox::profiles::validate_name(profile).map_err(|e| format!("profile of {owner}: {e}"))?;
+			}
 		}
 		if !STREAM_TIMEOUT_SECS.contains(&self.stream.timeout) {
 			return Err(format!(
@@ -244,7 +256,11 @@ impl Default for Config {
 			stream: Default::default(),
 			applications: vec![ApplicationConfig {
 				title: "Steam".to_string(),
-				command: vec!["/usr/bin/steam".to_string(), "steam://open/bigpicture".to_string()],
+				command: vec![
+					"/usr/bin/steam".to_string(),
+					"-steamos3".to_string(),
+					"steam://open/bigpicture".to_string(),
+				],
 				boxart: None,
 				..Default::default()
 			}],
@@ -252,6 +268,7 @@ impl Default for Config {
 				library: "$HOME/.local/share/Steam".into(),
 				command: vec![
 					"/usr/bin/steam".to_string(),
+					"-steamos3".to_string(),
 					"-bigpicture".to_string(),
 					"steam://rungameid/{game_id}".to_string(),
 				],
@@ -262,12 +279,14 @@ impl Default for Config {
 				launch_timeout_secs: 2,
 				frame_limit: Default::default(),
 				env: Default::default(),
+				profile: None,
 			})],
 			library: LibraryConfig::default(),
 			compositor: CompositorConfig::default(),
 			desktop: DesktopConfig::default(),
 			frame_limit: FrameLimitConfig::default(),
 			inhibit_sleep: true,
+			sandbox: SandboxConfig::default(),
 		}
 	}
 }

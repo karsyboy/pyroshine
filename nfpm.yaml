@@ -36,6 +36,13 @@ contents:
     dst: /usr/lib/libpyrowave-shared.so.1
   - src: ./dist/60-pyroshine.rules
     dst: /usr/lib/udev/rules.d/60-pyroshine.rules
+  - src: ./dist/72-pyroshine-isolation.rules
+    dst: /usr/lib/udev/rules.d/72-pyroshine-isolation.rules
+  # Lets the application sandbox use user namespaces on Ubuntu.
+  - src: ./dist/pyroshine.apparmor
+    dst: /etc/apparmor.d/pyroshine
+    type: config|noreplace
+    packager: deb
   - src: ./dist/pyroshine-modules.conf
     dst: /usr/lib/modules-load.d/pyroshine.conf
   - src: ./dist/pyroshine-desktop-guard.service
@@ -104,6 +111,8 @@ overrides:
       - libvulkan1
       - libwayland-client0
       - xwayland
+      # Every Game Mode application runs in a bubblewrap sandbox.
+      - bubblewrap
     # The tray opens the browser through the desktop portal or xdg-open;
     # libva is loaded at runtime for VA-API encoding (Intel GPUs).
     recommends:
@@ -125,6 +134,8 @@ overrides:
       - libwayland-client
       - vulkan-loader
       - xorg-x11-server-Xwayland
+      # Every Game Mode application runs in a bubblewrap sandbox.
+      - bubblewrap
     recommends:
       - xdg-desktop-portal
       - xdg-utils
@@ -145,3 +156,5 @@ overrides:
       - vulkan-icd-loader
       - wayland
       - xorg-xwayland
+      # Every Game Mode application runs in a bubblewrap sandbox.
+      - bubblewrap

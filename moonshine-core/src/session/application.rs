@@ -1,14 +1,13 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
-use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
-use zbus::proxy::SignalStream;
-use zbus::{Connection, MatchRule, MessageStream, Proxy};
-use zvariant::OwnedObjectPath;
+use zbus::{Connection, Proxy};
+
+use crate::sandbox::{ExitOutcome, LaunchError, LaunchSpec, SandboxConfig, SandboxedApplication};
 
 pub fn default_launch_timeout() -> u64 {
 	2
@@ -75,15 +74,17 @@ pub struct ApplicationConfig {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub post_command: Vec<Vec<String>>,
 
-	/// systemd StandardOutput value. If not set, defaults to "null".
+	/// Where the application's output goes, with systemd's `StandardOutput` names: `null` (the
+	/// default), `journal`, `inherit` (Pyroshine's own output), `file:<path>`, `append:<path>`
+	/// or `truncate:<path>`. The pre and post commands write there too.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub stdout: Option<String>,
 
-	/// systemd StandardError value. If not set, defaults to "null".
+	/// Where the application's error output goes, with the same values as `stdout`.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub stderr: Option<String>,
 
-	/// Seconds to wait for the application to reach an active state after launch.
+	/// Seconds after the launch in which an exit counts as a failed launch.
 	#[serde(default = "default_launch_timeout")]
 	pub launch_timeout_secs: u64,
 
@@ -96,6 +97,17 @@ pub struct ApplicationConfig {
 	/// variables Pyroshine sets, such as `DISPLAY`.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub env: BTreeMap<String, String>,
+
+	/// A profile: the application runs with a home folder of its own
+	/// (`~/.local/share/moonshine/profiles/<name>`) and a private `/tmp`, so for example Steam
+	/// in the stream can use another account than Steam on the desktop.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub profile: Option<String>,
+
+	/// Whether the application also gets the computer's own controllers, besides the stream's
+	/// gamepads. Off by default.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub host_gamepads: bool,
 }
 
 impl Default for ApplicationConfig {
@@ -114,6 +126,8 @@ impl Default for ApplicationConfig {
 			launch_timeout_secs: default_launch_timeout(),
 			frame_limit: Default::default(),
 			env: BTreeMap::new(),
+			profile: None,
+			host_gamepads: false,
 		}
 	}
 }
@@ -125,63 +139,23 @@ const SYSTEMD_BUS: &str = "org.freedesktop.systemd1";
 const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
 const SYSTEMD_MANAGER: &str = "org.freedesktop.systemd1.Manager";
 
-const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
-const PROPERTIES_CHANGED: &str = "PropertiesChanged";
-const UNIT_INTERFACE: &str = "org.freedesktop.systemd1.Unit";
-const SERVICE_INTERFACE: &str = "org.freedesktop.systemd1.Service";
-const ACTIVE_STATE_PROPERTY: &str = "ActiveState";
+/// Upper bound of [`stop_application_unit`]. The session manager's teardown allows exactly this
+/// long.
+pub(crate) const APPLICATION_STOP_DEADLINE: Duration = crate::sandbox::STOP_DEADLINE;
 
-/// systemd's `TimeoutStopUSec` for the application unit: how long the
-/// application may take to exit after SIGTERM before systemd sends SIGKILL.
-/// The same allowance bounds `ExecStopPost` hooks.
-const UNIT_STOP_TIMEOUT: Duration = Duration::from_secs(5);
-/// Client-side wait for the stop job: the SIGTERM allowance, the post-hook
-/// allowance, and slack for SIGKILL and job bookkeeping. A process that exits
-/// within systemd's allowance is never reported as a failed stop.
-const STOP_JOB_TIMEOUT: Duration = Duration::from_secs(2 * UNIT_STOP_TIMEOUT.as_secs() + 2);
-/// Wait for systemd to report the unit inactive with no processes, or unloaded.
-const UNIT_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Upper bound of [`stop_application_unit`], including the session-bus
-/// connection. The session manager's teardown allows exactly this long.
-pub(crate) const APPLICATION_STOP_DEADLINE: Duration =
-	Duration::from_secs(STOP_JOB_TIMEOUT.as_secs() + UNIT_SETTLE_TIMEOUT.as_secs() + 1);
-
-/// Start-job wait (includes `ExecStartPre`), decoupled from `launch_timeout_secs` so a `pre_command` isn't cut off.
-const START_JOB_TIMEOUT: Duration = Duration::from_secs(90);
-
-/// systemd only emits JobRemoved/UnitRemoved/PropertiesChanged bus signals to
-/// connections that have called org.freedesktop.systemd1.Manager.Subscribe().
-/// Without it, waiting for those signals only works when some *other* client
-/// on the user bus happens to hold a subscription. Call this once for every
-/// new session bus connection, before waiting on any systemd signals.
-async fn subscribe_to_systemd_signals(conn: &Connection) -> Result<(), ()> {
-	conn.call_method(Some(SYSTEMD_BUS), SYSTEMD_PATH, Some(SYSTEMD_MANAGER), "Subscribe", &())
-		.await
-		.map_err(|e| tracing::error!("Failed to subscribe to systemd signals: {e}"))?;
-	Ok(())
-}
-
-#[derive(Clone)]
-pub(crate) struct LaunchOptions<'a> {
-	/// Application title, for operator-facing messages.
-	pub title: &'a str,
-	pub unit_name: &'a str,
-	pub program: &'a str,
-	pub args: &'a [String],
-	pub envs: &'a [String],
-	/// The expanded, absolute working directory, if one is configured.
-	pub working_directory: Option<&'a str>,
-	pub timeout: Duration,
-	pub pre_commands: &'a Vec<Vec<String>>,
-	pub post_commands: &'a Vec<Vec<String>>,
-	pub stdout_value: &'a Option<String>,
-	pub stderr_value: &'a Option<String>,
-}
+/// How long reading the user manager's environment may take.
+const MANAGER_ENVIRONMENT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Runtime context required to launch an application.
 pub(crate) struct ApplicationContext {
-	/// systemd transient unit name (e.g. `"moonshine-session.service"`).
+	/// The sandbox's registry name (see [`super::application_unit_name`]): one application
+	/// runs under it at a time, and the session's teardown stops it by this name.
 	pub unit_name: String,
+	/// Names the session: tags its pads for the sandbox (see [`crate::sandbox::device_tag`])
+	/// and names its folder in `$XDG_RUNTIME_DIR`.
+	pub session_name: String,
+	/// The `[sandbox]` settings.
+	pub sandbox: SandboxConfig,
 	/// Path to the PulseAudio socket created by the audio stream.
 	pub pulse_socket_path: PathBuf,
 	/// X11 display number reported by XWayland (e.g. `0` → `":0"`).
@@ -196,118 +170,125 @@ pub(crate) struct ApplicationContext {
 	pub frame_limit: Option<crate::session::frame_limit::FrameLimit>,
 }
 
-/// A launched application unit and its exit monitor.
+/// A launched application in its sandbox, and its exit monitor.
 ///
-/// Dropping this only stops observing the unit. Stopping the unit is an
-/// asynchronous systemd job owned by the session manager's teardown (see
-/// [`stop_application_unit`]), which records the unit before the launch starts
-/// so a cancelled launch is cleaned up as well.
+/// Dropping this only stops observing the application. Stopping the sandbox is owned by the
+/// session manager's teardown (see [`stop_application_unit`]), which records the sandbox's name
+/// before the launch starts, so a cancelled launch is cleaned up as well.
 pub(crate) struct Application {
 	config: ApplicationConfig,
 	exit_monitor: Option<JoinHandle<()>>,
 }
 
 impl Application {
-	/// Launch the application unit. `cause` receives the application's exit
-	/// status if it ends the session.
+	/// Launch the application in a sandbox. `cause` receives the application's exit status if
+	/// it ends the session.
 	pub async fn spawn(
 		config: ApplicationConfig,
 		context: ApplicationContext,
 		stop: ShutdownManager<SessionShutdownReason>,
 		cause: StopCauseSlot,
 	) -> Result<Self, SessionFailure> {
-		let Some(program) = config.command.first() else {
+		if config.command.is_empty() {
 			tracing::error!("Application command is empty.");
 			return Err(SessionFailure::new(
 				"application_command_empty",
 				format!("The application \"{}\" has no command.", config.title),
 			)
 			.with_hint("Set its command in the Pyroshine configuration."));
-		};
-		let args = &config.command[1..];
+		}
 		let working_directory = config
 			.working_directory
 			.as_deref()
 			.map(|directory| resolve_working_directory(&config.title, directory))
 			.transpose()?;
+		let profile_home = config
+			.profile
+			.as_deref()
+			.map(|name| {
+				crate::sandbox::profiles::profile_dir(name).map_err(|e| {
+					tracing::error!("{e}");
+					SessionFailure::new("application_profile_invalid", e)
+						.with_hint("Fix the application's profile in the Pyroshine configuration.")
+				})
+			})
+			.transpose()?;
 
-		tracing::info!(program, ?args, ?working_directory, "Launching application.");
+		tracing::info!(command = ?config.command, ?working_directory, profile = ?config.profile, "Launching application.");
 
-		// Connect to the user session bus.
-		let conn = Connection::session().await.map_err(|e| {
-			tracing::error!("Failed to connect to session bus: {e}");
-			session_bus_failure(&e.to_string())
-		})?;
-		subscribe_to_systemd_signals(&conn)
-			.await
-			.map_err(|()| session_bus_failure("subscribing to systemd signals failed"))?;
-
-		let limit_env = match context.frame_limit {
-			Some(limit) => frame_limit_environment(&conn, &config.title, limit).await,
-			None => Vec::new(),
-		};
-		let envs = make_envs(&context, &limit_env, &config.env)?;
-
-		// Stop any leftover unit from a previous session. A unit whose processes
-		// cannot be shown gone, or that is still loaded, cannot be replaced
-		// safely: refuse the launch rather than overlap it.
-		stop_unit(&conn, &context.unit_name, Settled::Unloaded)
-			.await
-			.map_err(|()| {
+		// The previous session's application must be gone: two sandboxes would share the
+		// session's sockets and pads.
+		if crate::sandbox::is_running(&context.unit_name) {
+			crate::sandbox::stop_named(&context.unit_name).await.map_err(|()| {
 				tracing::error!(
-					unit = context.unit_name,
-					"A previous application unit is still present; refusing to launch over it"
+					name = context.unit_name,
+					"The previous application is still running; refusing to launch over it"
 				);
 				SessionFailure::new(
 					"previous_application_running",
 					"The previous session's application is still running.",
 				)
-				.with_hint(format!("Stop it with: systemctl --user stop {}", context.unit_name))
+				.with_hint("Restart Pyroshine to stop it.")
 			})?;
+		}
 
-		// With the previous unit gone, a running Steam belongs to someone else
-		// and would take this launch over (see `steam_instance`).
-		if let Some(failure) = crate::session::steam_instance::check_current_user(&config).await {
+		// A running Steam belongs to someone else and would take this launch over (see
+		// `steam_instance`). A profile has its own Steam.
+		if config.profile.is_none()
+			&& let Some(failure) = crate::session::steam_instance::check_current_user(&config).await
+		{
 			return Err(failure);
 		}
 
-		// Launch the application as a transient systemd service unit.
-		let options = LaunchOptions {
-			title: &config.title,
-			unit_name: &context.unit_name,
-			program,
-			args,
-			envs: &envs,
-			working_directory: working_directory.as_deref(),
-			timeout: Duration::from_secs(config.launch_timeout_secs),
+		// The base of the environment: the user manager's, as a user service would get it.
+		let base = base_environment().await;
+		let limit_env = match context.frame_limit {
+			Some(limit) => frame_limit_environment(&base, &config.title, limit).await,
+			None => Vec::new(),
+		};
+		let mut envs = base;
+		envs.extend(make_envs(&context, &limit_env, &config.env)?);
+
+		// Check the commands before anything runs, with the application's own `PATH`.
+		tokio::task::spawn_blocking({
+			let config = config.clone();
+			let path = env_value(&envs, "PATH").map(str::to_string);
+			move || check_commands(&config, path.as_deref())
+		})
+		.await
+		.map_err(|e| SessionFailure::see_log("application_start_failed", format!("The command check failed: {e}")))??;
+
+		let launched_at = Instant::now();
+		let sandbox = SandboxedApplication::spawn(LaunchSpec {
+			sandbox: &context.sandbox,
+			registry_name: &context.unit_name,
+			name: &config.title,
+			session_name: &context.session_name,
+			command: &config.command,
+			envs,
+			working_directory,
 			pre_commands: &config.pre_command,
 			post_commands: &config.post_command,
-			stdout_value: &config.stdout,
-			stderr_value: &config.stderr,
-		};
+			stdout: &config.stdout,
+			stderr: &config.stderr,
+			host_gamepads: config.host_gamepads,
+			steam_integration: crate::session::steam_instance::launches_steam(&config.command),
+			launch_timeout: Duration::from_secs(config.launch_timeout_secs),
+			profile_home,
+		})
+		.await
+		.map_err(|error| launch_failure(&config, error, launched_at))?;
 
-		let watch = match start_transient_service(&conn, &options).await {
-			Ok(started) => started,
-			Err(failure) => {
-				// Best effort cleanup on launch failure; the session's teardown
-				// stops (and verifies) the unit again.
-				stop_unit(&conn, &context.unit_name, Settled::Terminated).await.ok();
-				return Err(failure);
-			},
-		};
-		let exit_monitor = spawn_unit_exit_monitor(
-			conn.clone(),
+		let exit_monitor = spawn_exit_monitor(
 			ExitReport {
 				title: config.title.clone(),
-				unit_name: context.unit_name.clone(),
-				output: output_hint(&context.unit_name, &config.stdout, &config.stderr),
-				launched_at: Instant::now(),
+				output: output_hint(&config.title, &config.stdout, &config.stderr),
+				launched_at,
 			},
-			watch,
+			sandbox,
 			stop,
 			cause,
 		);
-
 		Ok(Self {
 			config,
 			exit_monitor: Some(exit_monitor),
@@ -315,28 +296,136 @@ impl Application {
 	}
 }
 
-fn session_bus_failure(error: &str) -> SessionFailure {
-	SessionFailure::new(
-		"session_bus_unavailable",
-		format!("Pyroshine cannot reach the user session bus to start the application ({error})."),
-	)
-	.with_hint(
-		"Pyroshine starts applications through the user's systemd instance. Run it as the logged-in desktop user \
-		 (the packaged pyroshine@USER service does this).",
-	)
+impl Drop for Application {
+	fn drop(&mut self) {
+		// Never block here: this runs on runtime workers. The owning session's teardown stops
+		// the sandbox before it reports completion.
+		tracing::debug!("Releasing application '{}' handle.", self.config.title);
+		if let Some(handle) = self.exit_monitor.take() {
+			handle.abort();
+		}
+	}
 }
 
-/// Where the operator can read the application's output, as configured by
-/// its `stdout`/`stderr` settings.
-fn output_hint(unit_name: &str, stdout: &Option<String>, stderr: &Option<String>) -> String {
-	let journal = format!("journalctl --user -u {unit_name} -e");
+/// The last value of `key` in `KEY=value` entries: a later entry wins.
+fn env_value<'a>(envs: &'a [String], key: &str) -> Option<&'a str> {
+	envs.iter()
+		.rev()
+		.find_map(|entry| entry.strip_prefix(key)?.strip_prefix('='))
+		.filter(|value| !value.is_empty())
+}
+
+/// Find `program` as the launch would: a path as it is, a name in `path` (`PATH`).
+fn resolve_program(program: &str, path: Option<&str>) -> Result<PathBuf, which::Error> {
+	let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+	which::which_in(program, path.or(std::env::var("PATH").ok().as_deref()), cwd)
+}
+
+/// Check every pre and post command, in order: each must name a program that can be found.
+/// Fails on the first that is empty or cannot be resolved, naming the stage, its index and the
+/// program. Arguments are never in the error: users may keep secrets in them.
+fn check_hooks(stage: &str, commands: &[Vec<String>], path: Option<&str>) -> Result<(), String> {
+	for (index, command) in commands.iter().enumerate() {
+		let program = command
+			.first()
+			.filter(|program| !program.trim().is_empty())
+			.ok_or_else(|| format!("{stage}[{index}] is empty"))?;
+		resolve_program(program, path)
+			.map_err(|error| format!("{stage}[{index}]: executable '{program}' cannot be resolved: {error}"))?;
+	}
+	Ok(())
+}
+
+/// Check the application's commands before the launch: the hooks run on the host, and the
+/// application's program must exist. With a profile, the home folder differs in the sandbox, so
+/// the program is left to the sandbox, which reports a missing one with exit status 127.
+fn check_commands(config: &ApplicationConfig, path: Option<&str>) -> Result<(), SessionFailure> {
+	for (stage, commands) in [
+		("pre_command", &config.pre_command),
+		("post_command", &config.post_command),
+	] {
+		check_hooks(stage, commands, path).map_err(|error| {
+			tracing::error!(%error, "Application hook cannot run; not launching");
+			SessionFailure::new("application_hook_invalid", format!("Application hook {error}."))
+				.with_hint("Fix the application's pre_command/post_command in the Pyroshine configuration.")
+		})?;
+	}
+	let Some(program) = config.command.first() else {
+		return Ok(());
+	};
+	if config.profile.is_none() && resolve_program(program, path).is_err() {
+		tracing::error!("Main program '{program}' not found in PATH.");
+		return Err(SessionFailure::new(
+			"application_not_found",
+			format!("The application command '{program}' was not found."),
+		)
+		.with_hint(
+			"Install it, or use an absolute path in the application's command (commands are looked up in the \
+			 PATH of the user's systemd manager, or of the Pyroshine service).",
+		));
+	}
+	Ok(())
+}
+
+/// The session failure for a launch that did not get its application running.
+fn launch_failure(config: &ApplicationConfig, error: LaunchError, launched_at: Instant) -> SessionFailure {
+	let output = output_hint(&config.title, &config.stdout, &config.stderr);
+	match error {
+		LaunchError::Setup(message) => {
+			tracing::error!("{message}");
+			SessionFailure::new(
+				"application_sandbox_failed",
+				format!(
+					"Pyroshine could not start the sandbox for \"{}\": {message}",
+					config.title
+				),
+			)
+			.with_hint(
+				"Run `pyroshine --health-check` (the sandbox check) and see Pyroshine's log. bubblewrap must be \
+				 installed and unprivileged user namespaces allowed.",
+			)
+		},
+		LaunchError::PreCommand => SessionFailure::new(
+			"application_pre_command_failed",
+			format!("A pre command of \"{}\" failed.", config.title),
+		)
+		.with_hint(output),
+		LaunchError::EarlyExit(outcome) => {
+			let exit = ExitStatus::from(&outcome);
+			let cause = ExitReport {
+				title: config.title.clone(),
+				output,
+				launched_at,
+			}
+			.cause(&exit);
+			let mut failure = SessionFailure::new("application_exited", cause.detail);
+			if let Some(hint) = cause.hint {
+				failure = failure.with_hint(hint);
+			}
+			failure
+		},
+	}
+}
+
+/// Where the operator can read the application's output, as configured by its `stdout`/`stderr`
+/// settings. The journal lines carry the application's title as their identifier.
+fn output_hint(title: &str, stdout: &Option<String>, stderr: &Option<String>) -> String {
+	let identifier: String = title.chars().filter(|c| !c.is_control()).collect();
+	let journal = format!("journalctl -t '{}' -e", identifier.replace('\'', "'\\''"));
 	for value in [stderr, stdout].into_iter().flatten() {
-		let (setting, path) = split_standard_io(&Some(value.clone()));
-		if let Some((_, path)) = path.filter(|(property, _)| *property != "FileDescriptorName") {
-			return format!("Its output is in {path}.");
+		for prefix in ["file:", "append:", "truncate:"] {
+			if let Some(path) = value.strip_prefix(prefix) {
+				return format!("Its output is in {path}.");
+			}
 		}
-		if setting.starts_with("journal") || setting.starts_with("kmsg") {
+		if ["journal", "kmsg", "syslog"]
+			.iter()
+			.any(|prefix| value.starts_with(prefix))
+		{
 			return format!("Read its output with: {journal}");
+		}
+		if value == "inherit" {
+			return "Its output is in Pyroshine's log.".to_string();
 		}
 	}
 	format!(
@@ -345,53 +434,86 @@ fn output_hint(unit_name: &str, stdout: &Option<String>, stderr: &Option<String>
 	)
 }
 
-impl Drop for Application {
-	fn drop(&mut self) {
-		// Never block here: this runs on runtime workers. The owning session's
-		// teardown stops the unit before it reports completion.
-		tracing::debug!("Releasing application '{}' handle.", self.config.title);
-		if let Some(handle) = self.exit_monitor.take() {
-			handle.abort();
+/// Stop the session's application sandbox and establish that it terminated.
+///
+/// `Ok` means no sandbox runs under `unit_name` any more. `Err` means termination could not be
+/// established. Idempotent; bounded by [`APPLICATION_STOP_DEADLINE`].
+pub(crate) async fn stop_application_unit(unit_name: &str) -> Result<(), ()> {
+	tracing::info!(name = unit_name, "Stopping the application's sandbox.");
+	crate::sandbox::stop_named(unit_name).await
+}
+
+/// The processes of the running application: its sandbox's init and every process below it,
+/// also in nested sandboxes such as Steam's runtime. Empty when no application runs. Blocking:
+/// it reads `/proc`.
+pub(crate) fn application_pids() -> Vec<u32> {
+	sandbox_pids(super::application_unit_name())
+}
+
+/// The processes of the sandbox registered under `name` (see [`application_pids`]).
+fn sandbox_pids(name: &str) -> Vec<u32> {
+	let Some(init) = crate::sandbox::init_pid(name) else {
+		return Vec::new();
+	};
+	let mut pids = Vec::new();
+	let mut pending = vec![init];
+	let mut seen = HashSet::new();
+	while let Some(pid) = pending.pop() {
+		if !seen.insert(pid) {
+			continue;
 		}
+		pids.push(pid);
+		let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+			continue;
+		};
+		for task in tasks.filter_map(Result::ok) {
+			if let Ok(children) = std::fs::read_to_string(task.path().join("children")) {
+				pending.extend(
+					children
+						.split_whitespace()
+						.filter_map(|child| child.parse::<u32>().ok()),
+				);
+			}
+		}
+	}
+	pids.sort_unstable();
+	pids
+}
+
+/// The environment of the systemd user manager, the base for applications: it has `PATH`,
+/// `LANG` and the variables the desktop imported, as a user service gets them. Without a user
+/// manager, Pyroshine's own environment.
+async fn base_environment() -> Vec<String> {
+	let from_manager = async {
+		let conn = Connection::session().await.ok()?;
+		let proxy = Proxy::new(&conn, SYSTEMD_BUS, SYSTEMD_PATH, SYSTEMD_MANAGER)
+			.await
+			.ok()?;
+		proxy.get_property::<Vec<String>>("Environment").await.ok()
+	};
+	match tokio::time::timeout(MANAGER_ENVIRONMENT_TIMEOUT, from_manager).await {
+		Ok(Some(environment)) if !environment.is_empty() => environment,
+		_ => {
+			tracing::debug!("No systemd user manager; the sandbox gets Pyroshine's own environment.");
+			std::env::vars().map(|(key, value)| format!("{key}={value}")).collect()
+		},
 	}
 }
 
-/// Stop the session's application unit and establish that it terminated.
-///
-/// `Ok` means systemd reports the unit gone, or inactive/failed with no
-/// processes left in its cgroup (it may still be awaiting garbage collection).
-/// `Err` means termination could not be established: the stop failed, timed
-/// out, or the bus was unavailable. Idempotent; bounded by
-/// [`APPLICATION_STOP_DEADLINE`].
-pub(crate) async fn stop_application_unit(unit_name: &str) -> Result<(), ()> {
-	tracing::info!(unit = unit_name, "Stopping application unit.");
-	stop_unit_owned(unit_name.to_string()).await
-}
-
-/// Environment that applies `limit` to the application unit (see
-/// `session::frame_limit`). Only runs when a limit is configured.
+/// Environment that applies `limit` to the application (see `session::frame_limit`). Only runs
+/// when a limit is configured.
 async fn frame_limit_environment(
-	conn: &Connection,
+	base: &[String],
 	title: &str,
 	limit: crate::session::frame_limit::FrameLimit,
 ) -> Vec<(String, String)> {
 	use crate::session::frame_limit;
-	// The unit inherits the user manager's environment; a limit the user set
-	// there is theirs to keep.
-	let inherited: std::collections::HashSet<String> =
-		match Proxy::new(conn, SYSTEMD_BUS, SYSTEMD_PATH, SYSTEMD_MANAGER).await {
-			Ok(proxy) => proxy
-				.get_property::<Vec<String>>("Environment")
-				.await
-				.unwrap_or_else(|error| {
-					tracing::debug!(%error, "Cannot read the user manager environment");
-					Vec::new()
-				})
-				.into_iter()
-				.filter_map(|entry| entry.split_once('=').map(|(key, _)| key.to_string()))
-				.collect(),
-			Err(_) => Default::default(),
-		};
+	// The application gets the user manager's environment; a limit the user set there is
+	// theirs to keep.
+	let inherited: HashSet<String> = base
+		.iter()
+		.filter_map(|entry| entry.split_once('=').map(|(key, _)| key.to_string()))
+		.collect();
 	let mangohud = limit.method == frame_limit::FrameLimitMethod::Mangohud
 		&& tokio::task::spawn_blocking(frame_limit::mangohud_layer_installed)
 			.await
@@ -406,7 +528,7 @@ async fn frame_limit_environment(
 			fps = limit.fps,
 			?method,
 			variables = ?applied.variables,
-			"Frame limit applied to the application unit"
+			"Frame limit applied to the application"
 		),
 		None => tracing::info!(application = title, "Frame limit left to the user environment"),
 	}
@@ -479,19 +601,19 @@ pub(crate) fn make_envs(
 	}
 	envs.extend(context.extra_env.iter().map(|(key, value)| format!("{key}={value}")));
 
-	// Unit-scoped: only this application and its children see these.
+	// Only this application and its children see these.
 	envs.extend(frame_limit.iter().map(|(key, value)| format!("{key}={value}")));
 
-	// The application's own variables come last: systemd keeps the last
-	// assignment, so they override everything above.
+	// The application's own variables come last: the last assignment wins, so they override
+	// everything above.
 	envs.extend(config_env.iter().map(|(key, value)| format!("{key}={value}")));
 
 	Ok(envs)
 }
 
 // Upgrade validation only: these settings have no supported native equivalent.
-/// Check an `env` table: systemd rejects a launch whose environment has an
-/// invalid name or a NUL, so report it where the setting is entered instead.
+/// Check an `env` table: a launch whose environment has an invalid name or a NUL fails, so
+/// report it where the setting is entered instead.
 pub fn validate_environment(env: &BTreeMap<String, String>, owner: &str) -> Result<(), String> {
 	for (key, value) in env {
 		let mut chars = key.chars();
@@ -527,337 +649,78 @@ fn obsolete_presentation_environment(key: &str, value: &str) -> bool {
 		|| (key == "VK_INSTANCE_LAYERS" && value.split(':').any(|layer| layer == "VK_LAYER_MOONSHINE_wsi"))
 }
 
-/// Wait for a `JobRemoved` signal matching the given job path, accepting only
-/// `"done"` as success. The error is systemd's job result (for example
-/// `failed`), `timeout` or `unavailable`.
-async fn wait_for_job_signal(
-	job_stream: &mut SignalStream<'_>,
-	job_path: &OwnedObjectPath,
-	timeout: Duration,
-	label: &str,
-) -> Result<(), String> {
-	let result = tokio::time::timeout(timeout, async {
-		while let Some(message) = job_stream.next().await {
-			let body: (u32, OwnedObjectPath, String, String) = message.body().deserialize().map_err(|e| {
-				tracing::error!("Failed to deserialize JobRemoved signal: {e}");
-				"unavailable".to_string()
-			})?;
-			let (_, ref path, ref unit, ref result) = body;
-
-			if path != job_path {
-				continue;
-			}
-
-			return match result.as_str() {
-				"done" => Ok(()),
-				other => {
-					tracing::warn!(result = other, unit = unit, "{label} job finished unsuccessfully.");
-					Err(other.to_string())
-				},
-			};
-		}
-		Err("unavailable".to_string())
-	})
-	.await;
-
-	match result {
-		Ok(Ok(())) => Ok(()),
-		Ok(Err(result)) => {
-			tracing::warn!(label, "Received failure result for {label} job.");
-			Err(result)
-		},
-		Err(_) => {
-			tracing::warn!(timeout_secs = timeout.as_secs(), "Timed out waiting for {label} job.");
-			Err("timeout".to_string())
-		},
-	}
-}
-
-/// What a stop must reach before it counts as complete.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Settled {
-	/// No process of the unit remains (it may still be loaded).
-	Terminated,
-	/// The unit is unloaded, so a transient unit of the same name can start.
-	Unloaded,
-}
-
-/// The unit as systemd reports it after a stop.
-#[derive(Debug, PartialEq, Eq)]
-enum UnitState {
-	Absent,
-	Loaded { active_state: String, processes: usize },
-}
-
-impl UnitState {
-	fn reached(&self, settled: Settled) -> bool {
-		match self {
-			Self::Absent => true,
-			Self::Loaded {
-				active_state,
-				processes,
-			} => {
-				settled == Settled::Terminated
-					&& *processes == 0
-					&& matches!(active_state.as_str(), "inactive" | "failed")
-			},
-		}
-	}
-}
-
-fn no_such_unit(error: &zbus::Error) -> bool {
-	matches!(error, zbus::Error::MethodError(name, ..) if name.as_str() == "org.freedesktop.systemd1.NoSuchUnit")
-}
-
-/// The cgroup of the running application unit (relative to the cgroup2
-/// root), for attributing GPU time to the application. `None` when the unit
-/// is not loaded or the user's systemd cannot be reached.
-pub(crate) async fn application_cgroup() -> Option<String> {
-	let unit_name = super::application_unit_name();
-	let conn = Connection::session().await.ok()?;
-	let path: OwnedObjectPath = conn
-		.call_method(
-			Some(SYSTEMD_BUS),
-			SYSTEMD_PATH,
-			Some(SYSTEMD_MANAGER),
-			"GetUnit",
-			&(unit_name,),
-		)
-		.await
-		.ok()?
-		.body()
-		.deserialize()
-		.ok()?;
-	let cgroup: zvariant::OwnedValue = conn
-		.call_method(
-			Some(SYSTEMD_BUS),
-			&path,
-			Some(PROPERTIES_INTERFACE),
-			"Get",
-			&(SERVICE_INTERFACE, "ControlGroup"),
-		)
-		.await
-		.ok()?
-		.body()
-		.deserialize()
-		.ok()?;
-	String::try_from(cgroup).ok().filter(|cgroup| !cgroup.is_empty())
-}
-
-/// Query whether `unit_name` is loaded, its `ActiveState` and the processes
-/// left in its cgroup.
-async fn unit_state(conn: &Connection, unit_name: &str) -> Result<UnitState, ()> {
-	let path: OwnedObjectPath = match conn
-		.call_method(
-			Some(SYSTEMD_BUS),
-			SYSTEMD_PATH,
-			Some(SYSTEMD_MANAGER),
-			"GetUnit",
-			&(unit_name,),
-		)
-		.await
-	{
-		Ok(reply) => reply
-			.body()
-			.deserialize()
-			.map_err(|e| tracing::warn!("Failed to deserialize GetUnit reply for {unit_name}: {e}"))?,
-		Err(error) if no_such_unit(&error) => return Ok(UnitState::Absent),
-		Err(error) => {
-			tracing::warn!("Failed to look up unit {unit_name}: {error}");
-			return Err(());
-		},
-	};
-	let active_state: zvariant::OwnedValue = conn
-		.call_method(
-			Some(SYSTEMD_BUS),
-			&path,
-			Some(PROPERTIES_INTERFACE),
-			"Get",
-			&(UNIT_INTERFACE, ACTIVE_STATE_PROPERTY),
-		)
-		.await
-		.map_err(|e| tracing::warn!("Failed to read ActiveState of {unit_name}: {e}"))?
-		.body()
-		.deserialize()
-		.map_err(|e| tracing::warn!("Failed to deserialize ActiveState of {unit_name}: {e}"))?;
-	let active_state = String::try_from(active_state)
-		.map_err(|e| tracing::warn!("Unexpected ActiveState type for {unit_name}: {e}"))?;
-	let processes: Vec<(String, u32, String)> = match conn
-		.call_method(
-			Some(SYSTEMD_BUS),
-			SYSTEMD_PATH,
-			Some(SYSTEMD_MANAGER),
-			"GetUnitProcesses",
-			&(unit_name,),
-		)
-		.await
-	{
-		Ok(reply) => reply
-			.body()
-			.deserialize()
-			.map_err(|e| tracing::warn!("Failed to deserialize the processes of {unit_name}: {e}"))?,
-		Err(error) if no_such_unit(&error) => return Ok(UnitState::Absent),
-		Err(error) => {
-			tracing::warn!("Failed to list the processes of {unit_name}: {error}");
-			return Err(());
-		},
-	};
-	Ok(UnitState::Loaded {
-		active_state,
-		processes: processes.len(),
-	})
-}
-
-/// Stop a unit via the user session bus and establish the `settled` outcome.
-///
-/// The stop job's own result is informative only: systemd may report
-/// `canceled` (another stop replaced it) or `failed` (an `ExecStopPost` hook
-/// failed) after the processes are gone. What counts is the unit state
-/// afterwards, observed for up to [`UNIT_SETTLE_TIMEOUT`].
-async fn stop_unit(conn: &Connection, unit_name: &str, settled: Settled) -> Result<(), ()> {
-	// Subscribe to JobRemoved before calling StopUnit to avoid races.
-	let proxy = Proxy::new(conn, SYSTEMD_BUS, SYSTEMD_PATH, SYSTEMD_MANAGER)
-		.await
-		.map_err(|e| tracing::error!("Failed to create systemd proxy: {e}"))?;
-	let mut job_removed_stream = proxy
-		.receive_signal("JobRemoved")
-		.await
-		.map_err(|e| tracing::error!("Failed to subscribe to JobRemoved signals: {e}"))?;
-
-	// Call StopUnit, which queues a stop job but does not wait for it to complete.
-	match conn
-		.call_method(
-			Some(SYSTEMD_BUS),
-			SYSTEMD_PATH,
-			Some(SYSTEMD_MANAGER),
-			"StopUnit",
-			&(unit_name, "replace"),
-		)
-		.await
-	{
-		Ok(reply) => {
-			let job_path: OwnedObjectPath = reply
-				.body()
-				.deserialize()
-				.map_err(|e| tracing::warn!("Failed to deserialize StopUnit reply for {unit_name}: {e}"))?;
-			// Bounded by systemd's own stop policy; the state check decides.
-			let _ = wait_for_job_signal(&mut job_removed_stream, &job_path, STOP_JOB_TIMEOUT, "Stop").await;
-		},
-		Err(error) if no_such_unit(&error) => {
-			tracing::debug!(unit = unit_name, "Unit was already stopped.");
-			return Ok(());
-		},
-		Err(error) => {
-			tracing::error!("Failed to stop unit {unit_name}: {error}");
-			return Err(());
-		},
-	}
-
-	let deadline = tokio::time::Instant::now() + UNIT_SETTLE_TIMEOUT;
-	let mut last = None;
-	loop {
-		match unit_state(conn, unit_name).await {
-			Ok(state) if state.reached(settled) => {
-				tracing::debug!(unit = unit_name, ?state, "Unit stopped.");
-				return Ok(());
-			},
-			Ok(state) => last = Some(state),
-			Err(()) => {},
-		}
-		if tokio::time::Instant::now() >= deadline {
-			tracing::error!(
-				unit = unit_name,
-				?settled,
-				state = ?last,
-				"Could not establish that the unit stopped"
-			);
-			return Err(());
-		}
-		tokio::time::sleep(Duration::from_millis(50)).await;
-	}
-}
-
-/// Stop a unit with a new session bus connection.
-async fn stop_unit_owned(unit_name: String) -> Result<(), ()> {
-	let conn = Connection::session().await.map_err(|e| {
-		tracing::error!("Failed to connect to session bus: {e}");
-	})?;
-	subscribe_to_systemd_signals(&conn).await?;
-	stop_unit(&conn, &unit_name, Settled::Terminated).await
-}
-
-/// How the application's main process ended, as systemd reported it on the
-/// unit's `Service` interface.
+/// How the application's main process ended. The sandbox's init exits with the application's
+/// status, 128 + the signal number when a signal ended it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ExitStatus {
-	/// systemd's service `Result`, for example `success`, `exit-code`,
-	/// `signal`, `core-dump` or `oom-kill`.
-	result: Option<String>,
-	/// `ExecMainCode`: `CLD_EXITED` (1), `CLD_KILLED` (2) or `CLD_DUMPED` (3).
+	/// The exit status, when the process exited.
 	code: Option<i32>,
-	/// `ExecMainStatus`: the exit status or the signal number.
-	status: Option<i32>,
+	/// The signal that ended it.
+	signal: Option<i32>,
 }
 
-const CLD_EXITED: i32 = 1;
-const CLD_KILLED: i32 = 2;
-const CLD_DUMPED: i32 = 3;
+/// The init's own failure (see `sandbox::init`).
+const INIT_FAILED: i32 = 125;
+/// The command could not be started.
+const COMMAND_NOT_STARTED: i32 = 127;
+
+impl From<&ExitOutcome> for ExitStatus {
+	fn from(outcome: &ExitOutcome) -> Self {
+		use std::os::unix::process::ExitStatusExt;
+		let ExitOutcome::Status(status) = outcome else {
+			return Self::default();
+		};
+		match (status.code(), status.signal()) {
+			(Some(code), _) if code > 128 && code < 128 + 65 => Self {
+				code: None,
+				signal: Some(code - 128),
+			},
+			(code, signal) => Self { code, signal },
+		}
+	}
+}
 
 impl ExitStatus {
-	fn absorb(&mut self, changed: &HashMap<String, zvariant::Value<'_>>) {
-		if let Some(zvariant::Value::Str(result)) = changed.get("Result") {
-			self.result = Some(result.to_string());
-		}
-		if let Some(zvariant::Value::I32(code)) = changed.get("ExecMainCode") {
-			// Zero means no main process has exited yet.
-			self.code = (*code != 0).then_some(*code);
-		}
-		if let Some(zvariant::Value::I32(status)) = changed.get("ExecMainStatus") {
-			self.status = Some(*status);
-		}
-	}
-
 	/// What happened to the process, completing "<title> ...".
 	fn describe(&self) -> String {
-		if self.result.as_deref() == Some("oom-kill") {
-			return "was killed because the system ran out of memory".into();
-		}
-		match (self.code, self.status) {
-			(Some(CLD_EXITED), Some(0)) => "exited normally".into(),
-			(Some(CLD_EXITED), Some(status)) => format!("exited with status {status}"),
-			(Some(CLD_KILLED), Some(signal)) => format!("was killed by {}", signal_name(signal)),
-			(Some(CLD_DUMPED), Some(signal)) => format!("crashed ({}, core dumped)", signal_name(signal)),
-			// Without an exit code, `success` may be the value from before the
-			// process started; claim nothing.
-			_ => match self.result.as_deref() {
-				Some("timeout") => "timed out".into(),
-				_ => "exited".into(),
-			},
+		match (self.code, self.signal) {
+			(Some(0), _) => "exited normally".into(),
+			(Some(INIT_FAILED), _) => "could not be started in the sandbox (status 125)".into(),
+			(Some(COMMAND_NOT_STARTED), _) => "could not be started: its command was not found (status 127)".into(),
+			(Some(status), _) => format!("exited with status {status}"),
+			(None, Some(signal)) if signal_crashes(signal) => format!("crashed ({})", signal_name(signal)),
+			(None, Some(signal)) => format!("was killed by {}", signal_name(signal)),
+			(None, None) => "exited".into(),
 		}
 	}
 
-	/// The process failed rather than quitting on its own: a non-zero
-	/// status, a fatal signal or a resource limit.
+	/// The process failed rather than quitting on its own: a non-zero status or a fatal signal.
 	fn failed(&self) -> bool {
-		match (self.code, self.status) {
-			(Some(CLD_EXITED), Some(status)) => status != 0,
-			(Some(CLD_KILLED | CLD_DUMPED), _) => true,
-			_ => self
-				.result
-				.as_deref()
-				.is_some_and(|result| !matches!(result, "success" | "exit-code")),
+		match (self.code, self.signal) {
+			(Some(status), _) => status != 0,
+			(None, Some(_)) => true,
+			(None, None) => false,
 		}
 	}
 
 	/// A crash rather than an exit the application chose.
 	fn crashed(&self) -> bool {
-		self.code == Some(CLD_DUMPED)
-			|| self.result.as_deref() == Some("oom-kill")
-			|| (self.code == Some(CLD_KILLED)
-				&& self
-					.status
-					.is_some_and(|signal| ![libc::SIGTERM, libc::SIGINT, libc::SIGHUP].contains(&signal)))
+		self.signal
+			.is_some_and(|signal| ![libc::SIGTERM, libc::SIGINT, libc::SIGHUP].contains(&signal))
 	}
+}
+
+/// Signals whose default action dumps core: a crash of the program itself.
+fn signal_crashes(signal: i32) -> bool {
+	[
+		libc::SIGQUIT,
+		libc::SIGILL,
+		libc::SIGABRT,
+		libc::SIGBUS,
+		libc::SIGFPE,
+		libc::SIGSEGV,
+	]
+	.contains(&signal)
 }
 
 fn signal_name(signal: i32) -> String {
@@ -878,150 +741,8 @@ fn signal_name(signal: i32) -> String {
 	name.to_string()
 }
 
-/// How long an exit waits for systemd's exit-status signal, which follows
-/// the state change in the same batch.
-const EXIT_STATUS_WAIT: Duration = Duration::from_millis(250);
-
 /// An exit within this long after launch is reported as a startup failure.
 const EARLY_EXIT: Duration = Duration::from_secs(30);
-
-/// systemd's object path for `unit_name` (`sd_bus_path_encode`): every byte
-/// other than an ASCII letter or a non-leading digit becomes `_xx`.
-fn unit_object_path(unit_name: &str) -> String {
-	let mut path = String::from("/org/freedesktop/systemd1/unit/");
-	for (index, byte) in unit_name.bytes().enumerate() {
-		if byte.is_ascii_alphabetic() || (index > 0 && byte.is_ascii_digit()) {
-			path.push(byte as char);
-		} else {
-			path.push_str(&format!("_{byte:02x}"));
-		}
-	}
-	path
-}
-
-/// Property changes of one unit, subscribed before the unit starts so its exit
-/// status is seen even when systemd unloads the unit right after it exits
-/// (`CollectMode=inactive-or-failed`).
-struct UnitWatch {
-	unit_name: String,
-	path: OwnedObjectPath,
-	stream: MessageStream,
-	exit: ExitStatus,
-}
-
-impl UnitWatch {
-	async fn new(conn: &Connection, unit_name: &str, path: OwnedObjectPath) -> Result<Self, String> {
-		let rule = MatchRule::builder()
-			.msg_type(zbus::message::Type::Signal)
-			.sender(SYSTEMD_BUS)
-			.and_then(|builder| builder.path(path.clone()))
-			.and_then(|builder| builder.interface(PROPERTIES_INTERFACE))
-			.and_then(|builder| builder.member(PROPERTIES_CHANGED))
-			.map_err(|e| format!("cannot build the match rule: {e}"))?
-			.build();
-		let stream = MessageStream::for_match_rule(rule, conn, None)
-			.await
-			.map_err(|e| format!("cannot follow the unit: {e}"))?;
-		Ok(Self {
-			unit_name: unit_name.to_string(),
-			path,
-			stream,
-			exit: ExitStatus::default(),
-		})
-	}
-
-	/// The next terminal `ActiveState` (`inactive` or `failed`), recording
-	/// exit-status changes on the way. `None` once the stream ends or a signal
-	/// cannot be read.
-	///
-	/// The subscription predates the unit, so it also delivers the state the
-	/// unit was loaded in (`inactive`, before it started). A terminal state is
-	/// therefore confirmed with systemd before it counts: a unit that is still
-	/// running, or gone (unloaded after it exited), answers authoritatively. A
-	/// confirmation that fails even after retrying is no answer: the signal is
-	/// not trusted and watching continues. A later state change is confirmed
-	/// again, and the exit monitor also ends on `UnitRemoved`.
-	async fn next_terminal_state(&mut self, conn: &Connection) -> Option<&'static str> {
-		loop {
-			let state = self.next_active_state().await?;
-			let Some(terminal) = terminal_state(&state) else {
-				continue;
-			};
-			match exit_confirmed(&query_activity(conn, &self.unit_name).await) {
-				Some(true) => {
-					// A stale state can be confirmed when the process has exited
-					// since: its exit status is then still queued behind it.
-					self.drain_exit_status().await;
-					return Some(terminal);
-				},
-				Some(false) => {},
-				None => tracing::warn!(
-					unit = self.unit_name,
-					"Could not confirm a reported application exit with systemd; still watching"
-				),
-			}
-		}
-	}
-
-	/// Read queued signals until the exit status is known, briefly.
-	async fn drain_exit_status(&mut self) {
-		let deadline = tokio::time::Instant::now() + EXIT_STATUS_WAIT;
-		while self.exit.code.is_none() {
-			match tokio::time::timeout_at(deadline, self.next_active_state()).await {
-				Ok(Some(_)) => {},
-				Ok(None) | Err(_) => return,
-			}
-		}
-	}
-
-	async fn next_active_state(&mut self) -> Option<String> {
-		while let Some(Ok(signal)) = self.stream.next().await {
-			let body = signal.body();
-			let Ok((iface, changed, _)) =
-				body.deserialize::<(String, HashMap<String, zvariant::Value<'_>>, Vec<String>)>()
-			else {
-				tracing::error!("Failed to deserialize PropertiesChanged signal");
-				return None;
-			};
-			match iface.as_str() {
-				SERVICE_INTERFACE => self.exit.absorb(&changed),
-				UNIT_INTERFACE => {
-					if let Some(zvariant::Value::Str(state)) = changed.get(ACTIVE_STATE_PROPERTY) {
-						return Some(state.to_string());
-					}
-				},
-				_ => {},
-			}
-		}
-		None
-	}
-
-	/// Read the exit status directly when no change signal carried it (the
-	/// process exited before the subscription, or signals were coalesced).
-	/// Best effort: the unit may already be unloaded.
-	async fn complete_exit_status(&mut self, conn: &Connection) {
-		self.drain_exit_status().await;
-		if self.exit.code.is_some() {
-			return;
-		}
-		let reply = tokio::time::timeout(
-			Duration::from_millis(500),
-			conn.call_method(
-				Some(SYSTEMD_BUS),
-				&self.path,
-				Some(PROPERTIES_INTERFACE),
-				"GetAll",
-				&(SERVICE_INTERFACE,),
-			),
-		)
-		.await;
-		if let Ok(Ok(reply)) = reply
-			&& let Ok(properties) = reply.body().deserialize::<HashMap<String, zvariant::Value<'_>>>()
-		{
-			self.exit.absorb(&properties);
-		}
-	}
-}
 
 /// What to do about an early or failed exit. A command that quits cleanly
 /// right away usually handed off to a process that was already running (a
@@ -1041,7 +762,6 @@ fn exit_hint(exit: &ExitStatus, output: &str) -> String {
 /// What the exit monitor needs to explain an exit.
 struct ExitReport {
 	title: String,
-	unit_name: String,
 	/// Where the application's output can be read.
 	output: String,
 	launched_at: Instant,
@@ -1067,227 +787,38 @@ impl ExitReport {
 	}
 }
 
-fn spawn_unit_exit_monitor(
-	conn: Connection,
+fn spawn_exit_monitor(
 	report: ExitReport,
-	mut watch: UnitWatch,
+	sandbox: SandboxedApplication,
 	stop: ShutdownManager<SessionShutdownReason>,
 	cause: StopCauseSlot,
 ) -> JoinHandle<()> {
+	let mut exited = sandbox.exited();
 	tokio::spawn(async move {
 		tokio::select! {
-			state = wait_for_unit_terminal_state(&conn, &report.unit_name, &mut watch) => {
-				match state {
-					Ok(state) => {
-						watch.complete_exit_status(&conn).await;
-						let exit_cause = report.cause(&watch.exit);
-						tracing::info!(
-							unit = report.unit_name,
-							state,
-							exit = ?watch.exit,
-							"{} Stopping session.",
-							exit_cause.detail
-						);
-						// Recorded before the stop so teardown reports it.
-						cause.record(exit_cause);
-						let _ = stop.trigger_shutdown(SessionShutdownReason::ApplicationStopped);
-					},
-					Err(()) => {
-						tracing::warn!(unit = report.unit_name, "Application unit monitor stopped unexpectedly.");
-					},
-				}
+			outcome = exited.wait_for(Option::is_some) => {
+				let Ok(outcome) = outcome else {
+					tracing::warn!("Application exit monitor stopped unexpectedly.");
+					return;
+				};
+				let outcome = outcome.clone().expect("waited for an exit status");
+				let exit = ExitStatus::from(&outcome);
+				let exit_cause = report.cause(&exit);
+				tracing::info!(status = outcome.describe(), "{} Stopping session.", exit_cause.detail);
+				// Recorded before the stop so teardown reports it.
+				cause.record(exit_cause);
+				let _ = stop.trigger_shutdown(SessionShutdownReason::ApplicationStopped);
 			},
 			_ = stop.wait_shutdown_triggered() => {},
 		}
+		drop(sandbox);
 	})
 }
 
-async fn wait_for_unit_terminal_state(conn: &Connection, unit_name: &str, watch: &mut UnitWatch) -> Result<String, ()> {
-	let proxy = Proxy::new(conn, SYSTEMD_BUS, SYSTEMD_PATH, SYSTEMD_MANAGER)
-		.await
-		.map_err(|e| tracing::error!("Failed to create systemd proxy: {e}"))?;
-	let mut unit_removed_stream = proxy
-		.receive_signal("UnitRemoved")
-		.await
-		.map_err(|e| tracing::error!("Failed to subscribe to UnitRemoved signals: {e}"))?;
-
-	// Only an answer from systemd ends the session here. If the state cannot
-	// be read, the unit is followed by its signals instead.
-	match query_activity(conn, unit_name).await {
-		Ok(Activity::Absent) => return Ok("removed".to_string()),
-		Ok(Activity::State(state)) => {
-			if let Some(state) = terminal_state(&state) {
-				return Ok(state.to_string());
-			}
-		},
-		Err(error) => tracing::warn!(
-			unit = unit_name,
-			error,
-			"Could not read the application unit's state; following its signals"
-		),
-	}
-
-	loop {
-		tokio::select! {
-			state = watch.next_terminal_state(conn) => {
-				return state.map(str::to_string).ok_or(());
-			},
-			message = unit_removed_stream.next() => {
-				let Some(message) = message else {
-					return Err(());
-				};
-				let (id, _path): (String, OwnedObjectPath) = message
-					.body()
-					.deserialize()
-					.map_err(|e| tracing::error!("Failed to deserialize UnitRemoved signal: {e}"))?;
-				if id == unit_name {
-					if let Some(state) = unit_removed_state(&query_activity(conn, unit_name).await) {
-						return Ok(state.to_string());
-					}
-					tracing::debug!(unit = unit_name, "Application unit is still running after UnitRemoved (systemd reload)");
-				}
-			},
-		}
-	}
-}
-
-/// What a `UnitRemoved` signal for the application unit establishes, given
-/// the unit's state queried after it: the terminal state, or `None` while the
-/// unit still runs. Reloading systemd (`systemctl daemon-reload`) emits
-/// `UnitRemoved` for running units too. Without an answer the signal itself
-/// is systemd's, so the unit counts as removed.
-fn unit_removed_state(activity: &Result<Activity, String>) -> Option<&'static str> {
-	match activity {
-		Ok(Activity::State(state)) => terminal_state(state),
-		Ok(Activity::Absent) | Err(_) => Some("removed"),
-	}
-}
-
-/// What systemd answered about a unit's activity.
-#[derive(Debug, PartialEq, Eq)]
-enum Activity {
-	/// Loaded, with this `ActiveState`.
-	State(String),
-	/// Not loaded: systemd collected it after it stopped.
-	Absent,
-}
-
-/// Query a unit's `ActiveState` by name. An error means systemd gave no
-/// answer (bus failure, timeout, unexpected reply), never that the unit
-/// stopped.
-async fn unit_activity(conn: &Connection, unit_name: &str) -> Result<Activity, String> {
-	let reply = conn
-		.call_method(
-			Some(SYSTEMD_BUS),
-			SYSTEMD_PATH,
-			Some(SYSTEMD_MANAGER),
-			"GetUnit",
-			&(unit_name,),
-		)
-		.await;
-	let path: OwnedObjectPath = match reply {
-		Ok(reply) => {
-			reply
-				.body()
-				.deserialize::<(OwnedObjectPath,)>()
-				.map_err(|e| format!("unexpected GetUnit reply: {e}"))?
-				.0
-		},
-		Err(error) if no_such_unit(&error) => return Ok(Activity::Absent),
-		Err(error) => return Err(format!("GetUnit failed: {error}")),
-	};
-	let reply = conn
-		.call_method(
-			Some(SYSTEMD_BUS),
-			&path,
-			Some(PROPERTIES_INTERFACE),
-			"Get",
-			&(UNIT_INTERFACE, ACTIVE_STATE_PROPERTY),
-		)
-		.await
-		.map_err(|e| format!("reading ActiveState failed: {e}"))?;
-	let (state,): (zvariant::OwnedValue,) = reply
-		.body()
-		.deserialize()
-		.map_err(|e| format!("unexpected ActiveState reply: {e}"))?;
-	String::try_from(state)
-		.map(Activity::State)
-		.map_err(|e| format!("unexpected ActiveState type: {e}"))
-}
-
-/// Delays before each attempt of [`query_activity`].
-const ACTIVITY_RETRY_DELAYS: [Duration; 3] = [Duration::ZERO, Duration::from_millis(200), Duration::from_secs(1)];
-/// Bound of one [`unit_activity`] attempt.
-const ACTIVITY_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// [`unit_activity`], retried briefly so a transient bus failure is not
-/// mistaken for an answer. Every attempt is bounded; dropping the future
-/// cancels it.
-async fn query_activity(conn: &Connection, unit_name: &str) -> Result<Activity, String> {
-	let mut error = String::new();
-	for delay in ACTIVITY_RETRY_DELAYS {
-		tokio::time::sleep(delay).await;
-		match tokio::time::timeout(ACTIVITY_QUERY_TIMEOUT, unit_activity(conn, unit_name)).await {
-			Ok(Ok(activity)) => return Ok(activity),
-			Ok(Err(e)) => error = e,
-			Err(_) => error = format!("no answer within {ACTIVITY_QUERY_TIMEOUT:?}"),
-		}
-	}
-	Err(error)
-}
-
-/// Whether an answer establishes that the unit has stopped: `Some(true)` for
-/// a terminal or unloaded unit, `Some(false)` while it runs, `None` when
-/// systemd gave no answer.
-fn exit_confirmed(activity: &Result<Activity, String>) -> Option<bool> {
-	match activity {
-		Ok(Activity::Absent) => Some(true),
-		Ok(Activity::State(state)) => Some(terminal_state(state).is_some()),
-		Err(_) => None,
-	}
-}
-
-fn terminal_state(state: &str) -> Option<&'static str> {
-	match state {
-		"inactive" => Some("inactive"),
-		"failed" => Some("failed"),
-		_ => None,
-	}
-}
-
-/// Split a systemd `StandardOutput`/`StandardError` setting into the enum value
-/// and, for path-based settings, the companion path property.
-///
-/// Unit files accept `StandardOutput=file:/path`, but over D-Bus
-/// (StartTransientUnit) the path must go in a separate property:
-/// `StandardOutput=file` + `StandardOutputFile=/path`. Sending the combined
-/// `file:/path` string is rejected with "Invalid StandardOutput setting".
-/// Mirrors systemd's `bus_append_standard_inputs()` in bus-unit-util.c.
-fn split_standard_io(value: &Option<String>) -> (String, Option<(&'static str, String)>) {
-	let Some(v) = value.as_deref() else {
-		return ("null".to_string(), None);
-	};
-	for (prefix, prop) in [
-		("file:", "File"),
-		("append:", "FileToAppend"),
-		("truncate:", "FileToTruncate"),
-		("fd:", "FileDescriptorName"),
-	] {
-		if let Some(path) = v.strip_prefix(prefix) {
-			return (v[..prefix.len() - 1].to_string(), Some((prop, path.to_string())));
-		}
-	}
-	(v.to_string(), None)
-}
-
-/// Launch the application as a transient systemd service unit via D-Bus.
-///
-/// Returns the unit's object path and a watch subscribed before the unit
-/// started, so the exit monitor sees how the application ends.
 /// Expand a configured working directory and check it before launch.
 ///
-/// systemd needs an absolute path, and fails the unit with a bare `CHDIR`
-/// status when the directory does not exist; checking here gives a clear error.
+/// The sandbox needs an absolute path, and fails with a bare `chdir` error when the directory
+/// does not exist; checking here gives a clear error.
 fn resolve_working_directory(title: &str, directory: &Path) -> Result<String, SessionFailure> {
 	let configured = directory.to_string_lossy();
 	let invalid = |reason: String| {
@@ -1315,357 +846,35 @@ fn resolve_working_directory(title: &str, directory: &Path) -> Result<String, Se
 		.ok_or_else(|| invalid(format!("{} is not valid UTF-8", path.display())))
 }
 
-async fn start_transient_service(conn: &Connection, options: &LaunchOptions<'_>) -> Result<UnitWatch, SessionFailure> {
-	let internal = |message: &str| SessionFailure::see_log("application_start_failed", message.to_string());
-	// Resolve exec entries in a blocking task — `which::which` does filesystem lookups.
-	let (pre_entries, main_entry, post_entries) = tokio::task::spawn_blocking({
-		let pre_commands = options.pre_commands.clone();
-		let post_commands = options.post_commands.clone();
-		let main_program = options.program.to_string();
-		let args = options.args.to_vec();
-		move || -> Result<_, SessionFailure> {
-			let program_for_error = main_program.clone();
-			// Every configured hook is installed in order, or the launch fails;
-			// systemd can only enforce hooks it is given.
-			let hooks = |stage, commands| {
-				build_exec_entries(stage, commands).map_err(|error| {
-					tracing::error!(%error, "Application hook cannot be installed; not launching");
-					SessionFailure::new("application_hook_invalid", format!("Application hook {error}."))
-						.with_hint("Fix the application's pre_command/post_command in the Pyroshine configuration.")
-				})
-			};
-			Ok((
-				hooks("pre_command", &pre_commands)?,
-				build_exec_entry(main_program, args.clone()).ok_or_else(move || {
-					tracing::error!("Main program '{}' not found in PATH.", program_for_error);
-					SessionFailure::new(
-						"application_not_found",
-						format!("The application command '{program_for_error}' was not found."),
-					)
-					.with_hint(
-						"Install it, or use an absolute path in the application's command \
-						 (commands are looked up in the PATH of the Pyroshine service).",
-					)
-				})?,
-				hooks("post_command", &post_commands)?,
-			))
-		}
-	})
-	.await
-	.map_err(|e| {
-		tracing::error!("spawn_blocking panicked: {e}");
-		internal("Resolving the application command failed unexpectedly.")
-	})??;
-
-	tracing::debug!(?pre_entries, ?main_entry, ?post_entries, "Building transient service");
-
-	// Split StandardOutput/StandardError into the enum value plus an optional
-	// companion path property. Unit-file syntax (`StandardOutput=file:/path`) is
-	// not accepted over D-Bus; the path must be a separate property
-	// (`StandardOutput=file` + `StandardOutputFile=/path`).
-	let (stdout_setting, stdout_path) = split_standard_io(options.stdout_value);
-	let (stderr_setting, stderr_path) = split_standard_io(options.stderr_value);
-
-	let exec_array = |entries: &[(String, Vec<String>, bool)]| {
-		build_exec_array(entries).map_err(|()| internal("The application command could not be encoded for systemd."))
-	};
-
-	// Properties: a(sv) — array of (property_name: s, value: v)
-	// zvariant::Value has D-Bus type 'v' (variant), so Vec<(String, Value)> serialises as a(sv).
-	//
-	// IMPORTANT: do NOT use zvariant::Array::from(Vec<Value>) — it always produces `av`
-	// (array of variant). Build typed arrays with Array::new(signature) + append() instead.
-	let mut properties: Vec<(String, zvariant::Value<'_>)> = vec![
-		("Type".to_string(), zvariant::Value::Str("exec".into())),
-		("Slice".to_string(), zvariant::Value::Str("moonshine.slice".into())),
-		// Environment: as
-		("Environment".to_string(), zvariant::Value::from(options.envs.to_vec())),
-		// A lingering user manager can retain activation from an older install.
-		// Unset it at the final systemd environment merge, including ExecStartPre.
-		(
-			"UnsetEnvironment".to_string(),
-			zvariant::Value::from(vec![
-				"ENABLE_MOONSHINE_WSI",
-				"MOONSHINE_WAYLAND_DISPLAY",
-				"MOONSHINE_HDR",
-				"MOONSHINE_LIMITER_FILE",
-			]),
-		),
-		// ExecStart: a(sasb)
-		("ExecStart".to_string(), exec_array(&[main_entry])?),
-		(
-			"TimeoutStopUSec".to_string(),
-			zvariant::Value::U64(UNIT_STOP_TIMEOUT.as_micros() as u64),
-		),
-		(
-			"CollectMode".to_string(),
-			zvariant::Value::Str("inactive-or-failed".into()),
-		),
-		// StandardOutput/StandardError: bare enum value
-		(
-			"StandardOutput".to_string(),
-			zvariant::Value::Str(stdout_setting.into()),
-		),
-		("StandardError".to_string(), zvariant::Value::Str(stderr_setting.into())),
-	];
-
-	// Path-based outputs carry their path in a companion property.
-	if let Some((prop, path)) = stdout_path {
-		properties.push((format!("StandardOutput{prop}"), zvariant::Value::Str(path.into())));
-	}
-	if let Some((prop, path)) = stderr_path {
-		properties.push((format!("StandardError{prop}"), zvariant::Value::Str(path.into())));
-	}
-
-	// The pre and post commands run there too, as `ExecStartPre`/`ExecStopPost` do.
-	if let Some(directory) = options.working_directory {
-		properties.push(("WorkingDirectory".to_string(), zvariant::Value::Str(directory.into())));
-	}
-
-	// Only include ExecStartPre/ExecStopPost when non-empty: an empty a(sasb) array still
-	// needs a valid element signature, and omitting absent properties is cleaner.
-	if !pre_entries.is_empty() {
-		properties.push(("ExecStartPre".to_string(), exec_array(&pre_entries)?));
-	}
-	if !post_entries.is_empty() {
-		properties.push(("ExecStopPost".to_string(), exec_array(&post_entries)?));
-	}
-
-	// Aux units: empty a(sa(sv))
-	let aux: Vec<(&str, Vec<(&str, zvariant::Value)>)> = Vec::new();
-
-	let output = output_hint(options.unit_name, options.stdout_value, options.stderr_value);
-	let exited = |exit: &ExitStatus, stage: &str| {
-		SessionFailure::new(
-			"application_exited",
-			format!("{} {} {stage}.", options.title, exit.describe()),
-		)
-		.with_hint(exit_hint(exit, &output))
-	};
-
-	// Follow the unit before it exists: an application that exits at once
-	// is unloaded immediately, together with its exit status.
-	let expected_path = OwnedObjectPath::try_from(unit_object_path(options.unit_name))
-		.map_err(|e| internal(&format!("The unit name cannot be followed: {e}")))?;
-	let mut watch = UnitWatch::new(conn, options.unit_name, expected_path)
-		.await
-		.map_err(|e| {
-			tracing::error!("Failed to follow the application unit: {e}");
-			internal("Pyroshine could not follow the application unit.")
-		})?;
-
-	// Subscribe to JobRemoved before calling StartTransientUnit to avoid a race condition.
-	let proxy = Proxy::new(conn, SYSTEMD_BUS, SYSTEMD_PATH, SYSTEMD_MANAGER)
-		.await
-		.map_err(|e| {
-			tracing::error!("Failed to create systemd proxy: {e}");
-			internal("Pyroshine could not talk to systemd.")
-		})?;
-	let mut job_stream = proxy.receive_signal("JobRemoved").await.map_err(|e| {
-		tracing::error!("Failed to subscribe to JobRemoved signals: {e}");
-		internal("Pyroshine could not talk to systemd.")
-	})?;
-
-	// Call StartTransientUnit.
-	let reply = conn
-		.call_method(
-			Some(SYSTEMD_BUS),
-			SYSTEMD_PATH,
-			Some(SYSTEMD_MANAGER),
-			"StartTransientUnit",
-			&(options.unit_name, "replace", &properties, &aux),
-		)
-		.await
-		.map_err(|e| {
-			tracing::warn!("Failed to start transient service: {e}");
-			SessionFailure::new(
-				"application_start_rejected",
-				format!("systemd refused to start {}: {e}", options.title),
-			)
-			.with_hint("Check the application's stdout/stderr settings and command in the Pyroshine configuration.")
-		})?;
-
-	let (job_path,): (OwnedObjectPath,) = reply.body().deserialize().map_err(|e| {
-		tracing::warn!("Failed to deserialize StartTransientUnit reply: {e}");
-		internal("systemd sent an unexpected reply.")
-	})?;
-
-	// Wait for the launch job to complete.
-	if let Err(result) = wait_for_job_signal(&mut job_stream, &job_path, START_JOB_TIMEOUT, "Application launch").await
-	{
-		watch.complete_exit_status(conn).await;
-		let failure = if !options.pre_commands.is_empty() {
-			SessionFailure::new(
-				"application_start_failed",
-				format!(
-					"{} could not start (systemd start job result: {result}). One of its pre_command hooks may have failed.",
-					options.title
-				),
-			)
-			.with_hint(output.clone())
-		} else if watch.exit.code.is_some() {
-			exited(&watch.exit, "while starting")
-		} else {
-			SessionFailure::new(
-				"application_start_failed",
-				format!(
-					"{} could not start (systemd start job result: {result}).",
-					options.title
-				),
-			)
-			.with_hint(output.clone())
-		};
-		return Err(failure);
-	}
-
-	// Get the unit object path — now that the job is done, the unit should exist.
-	let unit_path = conn
-		.call_method(
-			Some(SYSTEMD_BUS),
-			SYSTEMD_PATH,
-			Some(SYSTEMD_MANAGER),
-			"GetUnit",
-			&options.unit_name,
-		)
-		.await;
-	let path: OwnedObjectPath = match unit_path {
-		Ok(reply) => {
-			reply
-				.body()
-				.deserialize::<(OwnedObjectPath,)>()
-				.map_err(|e| {
-					tracing::error!("Failed to deserialize unit object path: {e}");
-					internal("systemd sent an unexpected reply.")
-				})?
-				.0
-		},
-		Err(error) if no_such_unit(&error) => {
-			// Already exited and unloaded.
-			watch.complete_exit_status(conn).await;
-			tracing::warn!(exit = ?watch.exit, "Application exited immediately after launch.");
-			return Err(exited(&watch.exit, "immediately after launch"));
-		},
-		Err(e) => {
-			tracing::error!("Failed to get unit object path: {e}");
-			return Err(internal("systemd did not report the application unit."));
-		},
-	};
-	if path != watch.path {
-		// systemd's path encoding is stable; follow the reported path anyway.
-		tracing::warn!(expected = %watch.path, reported = %path, "Unexpected application unit path");
-		watch = UnitWatch::new(conn, options.unit_name, path.clone())
-			.await
-			.map_err(|e| {
-				tracing::error!("Failed to follow the application unit: {e}");
-				internal("Pyroshine could not follow the application unit.")
-			})?;
-	}
-
-	// Check current state — catches apps that exit immediately.
-	let activity = query_activity(conn, options.unit_name).await;
-	match exit_confirmed(&activity) {
-		Some(true) => {
-			watch.complete_exit_status(conn).await;
-			tracing::warn!(?activity, exit = ?watch.exit, "Application exited immediately after launch.");
-			return Err(exited(&watch.exit, "immediately after launch"));
-		},
-		Some(false) => {},
-		None => {
-			tracing::error!(?activity, "Failed to read the application unit's state");
-			return Err(internal("Pyroshine could not read the application unit's state."));
-		},
-	}
-
-	// Wait for ActiveState to change to a terminal failure state.
-	let early_exit = tokio::time::timeout(options.timeout, watch.next_terminal_state(conn)).await;
-
-	if let Ok(Some(state)) = early_exit {
-		watch.complete_exit_status(conn).await;
-		tracing::warn!(state, exit = ?watch.exit, "Application exited shortly after launch.");
-		return Err(exited(
-			&watch.exit,
-			&format!(
-				"within {} of launch",
-				crate::session::failure::human_duration(options.timeout)
-			),
-		));
-	}
-	// The unit is still alive after the launch timeout (or its signals ended,
-	// which the exit monitor reports): the launch succeeded.
-	tracing::info!("Application launched in service {}", options.unit_name);
-	Ok(watch)
-}
-
-/// Resolve configured `stage` (`pre_command`/`post_command`) hooks into exec
-/// entries `(absolute_path, argv, ignore_errors=false)`, in order.
-///
-/// Fails on the first entry that is empty or whose executable cannot be
-/// resolved, naming the stage, its index and the executable. Arguments are not
-/// included in the error: users may keep secrets in them.
-fn build_exec_entries(stage: &str, commands: &[Vec<String>]) -> Result<Vec<(String, Vec<String>, bool)>, String> {
-	commands
-		.iter()
-		.enumerate()
-		.map(|(index, cmd)| {
-			let first = cmd
-				.first()
-				.filter(|program| !program.trim().is_empty())
-				.ok_or_else(|| format!("{stage}[{index}] is empty"))?;
-			let abs = which::which(first)
-				.map_err(|error| format!("{stage}[{index}]: executable '{first}' cannot be resolved: {error}"))?;
-			let abs_str = abs
-				.to_str()
-				.ok_or_else(|| format!("{stage}[{index}]: resolved path {} is not UTF-8", abs.display()))?
-				.to_string();
-			let argv: Vec<String> = std::iter::once(abs_str.clone())
-				.chain(cmd[1..].iter().cloned())
-				.collect();
-			Ok((abs_str, argv, false))
-		})
-		.collect()
-}
-
-/// Build a single exec command entry from a program path and args.
-/// Returns (absolute_path, argv, ignore_errors=false), or None if the program is not found.
-fn build_exec_entry(program: String, args: Vec<String>) -> Option<(String, Vec<String>, bool)> {
-	let abs = which::which(&program).ok()?;
-	let abs_str = abs.to_str()?.to_string();
-	let argv: Vec<String> = std::iter::once(abs_str.clone()).chain(args.iter().cloned()).collect();
-	Some((abs_str, argv, false))
-}
-
-/// Build a properly-typed `a(sasb)` array for systemd ExecStart/ExecStartPre/ExecStopPost.
-///
-/// Must use `Array::new(signature)` + `append()` rather than `Array::from(Vec<Value>)`,
-/// which always produces `av` regardless of the element type.
-fn build_exec_array(entries: &[(String, Vec<String>, bool)]) -> Result<zvariant::Value<'static>, ()> {
-	let element_sig = zvariant::Signature::structure([
-		zvariant::Signature::Str,
-		zvariant::Signature::array(zvariant::Signature::Str),
-		zvariant::Signature::Bool,
-	]);
-	let mut arr = zvariant::Array::new(&element_sig);
-	for entry in entries {
-		arr.append(zvariant::Value::from(entry.clone()))
-			.map_err(|e| tracing::error!("Failed to append exec entry: {e}"))?;
-	}
-	Ok(zvariant::Value::Array(arr))
-}
-
 #[cfg(test)]
 mod tests {
-	/// Review 2026-10-05 CFG-002: every configured pre/post hook reaches the
-	/// unit in order, or unit preparation fails naming the stage, index and
-	/// executable. An empty or unresolvable entry is never silently dropped.
-	/// An executable that exists regardless of `PATH` (another test replaces
-	/// `PATH` temporarily).
+	use super::ApplicationConfig;
+
+	fn test_context() -> super::ApplicationContext {
+		super::ApplicationContext {
+			unit_name: "test.service".into(),
+			session_name: "test".into(),
+			sandbox: Default::default(),
+			pulse_socket_path: "/tmp/audio/socket".into(),
+			xdisplay: 5,
+			wayland_display: "wayland-pyroshine-test".into(),
+			hdr: true,
+			extra_env: Default::default(),
+			frame_limit: None,
+		}
+	}
+
+	/// An executable that exists regardless of `PATH`.
 	fn absolute_executable() -> String {
 		std::env::current_exe().unwrap().to_str().unwrap().to_string()
 	}
 
+	/// Review 2026-10-05 CFG-002: every configured pre/post hook can run, or the launch fails
+	/// naming the stage, index and executable. An empty or unresolvable entry is never silently
+	/// dropped, and arguments never reach the error.
 	#[test]
 	fn unresolvable_hooks_fail_with_their_position() {
-		let error = super::build_exec_entries(
+		let error = super::check_hooks(
 			"pre_command",
 			&[
 				vec![absolute_executable()],
@@ -1675,6 +884,7 @@ mod tests {
 				],
 				vec!["/bin/sh".to_string(), "-c".to_string(), "exit 0".to_string()],
 			],
+			None,
 		)
 		.unwrap_err();
 		assert!(
@@ -1683,463 +893,366 @@ mod tests {
 		);
 		assert!(!error.contains("hunter2"), "arguments are not logged: {error}");
 		for empty in [Vec::new(), vec![String::new()], vec!["  ".to_string()]] {
-			let error = super::build_exec_entries("post_command", &[vec![absolute_executable()], empty]).unwrap_err();
+			let error = super::check_hooks("post_command", &[vec![absolute_executable()], empty], None).unwrap_err();
 			assert_eq!(error, "post_command[1] is empty");
 		}
-		assert_eq!(super::build_exec_entries("post_command", &[]), Ok(Vec::new()));
+		assert_eq!(super::check_hooks("post_command", &[], None), Ok(()));
+		// The application's PATH decides.
+		assert!(super::check_hooks("pre_command", &[vec!["sh".to_string()]], Some("/nonexistent")).is_err());
+		assert!(super::check_hooks("pre_command", &[vec!["sh".to_string()]], Some("/usr/bin:/bin")).is_ok());
 	}
 
-	/// Valid hooks keep their order and arguments (current behavior to retain).
 	#[test]
-	fn resolvable_hooks_keep_order_and_arguments() {
-		let commands = vec![
-			vec![absolute_executable()],
-			vec!["/bin/sh".to_string(), "-c".to_string(), "exit 0".to_string()],
-		];
-		let entries = super::build_exec_entries("pre_command", &commands).unwrap();
-		assert_eq!(entries.len(), 2);
-		assert!(entries[0].0 == absolute_executable() && entries[0].1.len() == 1);
-		assert_eq!(entries[1].0, "/bin/sh");
-		assert_eq!(entries[1].1[1..], ["-c".to_string(), "exit 0".to_string()]);
-		assert!(
-			entries
-				.iter()
-				.all(|(path, argv, ignore_errors)| argv[0] == *path && !ignore_errors)
-		);
-	}
-
-	/// Review 2026-10-05 STAB-003: the client-side wait for the stop job must
-	/// cover the stop allowance the unit is created with; otherwise a process
-	/// that exits within systemd's allowance (for example after three seconds)
-	/// is reported as a failed stop and teardown proceeds while it still runs.
-	#[test]
-	fn stop_job_wait_covers_the_unit_stop_allowance() {
-		assert!(
-			super::STOP_JOB_TIMEOUT > super::UNIT_STOP_TIMEOUT,
-			"review 2026-10-05 STAB-003: the stop job wait ({:?}) is shorter than the unit's TimeoutStopUSec ({:?})",
-			super::STOP_JOB_TIMEOUT,
-			super::UNIT_STOP_TIMEOUT
-		);
-		assert!(
-			super::APPLICATION_STOP_DEADLINE >= super::STOP_JOB_TIMEOUT + super::UNIT_SETTLE_TIMEOUT,
-			"the overall stop deadline covers the job wait and the state check"
-		);
-	}
-
-	/// Review 2026-10-05 STAB-003 against the real user systemd: each stop is
-	/// reported complete only once the unit's processes are gone, within the
-	/// stop deadline, including an exit that takes longer than the old 2 s wait
-	/// and a process that ignores SIGTERM until systemd kills it.
-	/// `MOONSHINE_TEST_SYSTEMD=1 cargo test -p moonshine-core transient_unit_stop -- --ignored --nocapture`
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	#[ignore = "needs a user systemd session: MOONSHINE_TEST_SYSTEMD=1"]
-	async fn transient_unit_stop_establishes_termination() {
-		use super::*;
-		assert!(
-			std::env::var_os("MOONSHINE_TEST_SYSTEMD").is_some(),
-			"set MOONSHINE_TEST_SYSTEMD=1"
-		);
-		let conn = Connection::session().await.unwrap();
-		subscribe_to_systemd_signals(&conn).await.unwrap();
-		let secs = Duration::from_secs;
-		// (name, shell script, post hooks, minimum and maximum stop time)
-		type StopCase = (&'static str, &'static str, Vec<Vec<String>>, Duration, Duration);
-		let cases: [StopCase; 5] = [
-			("immediate", "exec sleep 600", Vec::new(), Duration::ZERO, secs(2)),
-			(
-				"slow-exit",
-				"trap 'sleep 3; exit 0' TERM; while :; do sleep 0.1; done",
-				Vec::new(),
-				secs(3),
-				secs(5),
-			),
-			(
-				"ignores-term",
-				"trap '' TERM; while :; do sleep 0.1; done",
-				Vec::new(),
-				UNIT_STOP_TIMEOUT,
-				UNIT_STOP_TIMEOUT + secs(3),
-			),
-			(
-				"descendants",
-				"setsid sh -c \"trap '' TERM; while :; do sleep 0.1; done\" & wait",
-				Vec::new(),
-				Duration::ZERO,
-				UNIT_STOP_TIMEOUT + secs(3),
-			),
-			(
-				"failing-post-hook",
-				"exec sleep 600",
-				vec![vec!["false".to_string()]],
-				Duration::ZERO,
-				secs(3),
-			),
-		];
-		for (name, script, post, min, max) in cases {
-			let unit = format!("pyroshine-test-{}-{name}.service", std::process::id());
-			let args = vec!["-c".to_string(), script.to_string()];
-			let options = LaunchOptions {
-				title: name,
-				unit_name: &unit,
-				program: "sh",
-				args: &args,
-				envs: &[],
-				working_directory: None,
-				timeout: Duration::from_millis(500),
-				pre_commands: &Vec::new(),
-				post_commands: &post,
-				stdout_value: &None,
-				stderr_value: &None,
-			};
-			start_transient_service(&conn, &options).await.unwrap();
-			let started = std::time::Instant::now();
-			let stopped = stop_application_unit(&unit).await;
-			let elapsed = started.elapsed();
-			eprintln!("{name}: {stopped:?} after {elapsed:?}");
-			assert!(stopped.is_ok(), "{name}: termination was not established");
-			assert!(elapsed >= min && elapsed <= max, "{name}: took {elapsed:?}");
-			assert!(elapsed <= APPLICATION_STOP_DEADLINE, "{name}");
-			let state = unit_state(&conn, &unit).await.unwrap();
-			assert!(state.reached(Settled::Terminated), "{name}: {state:?}");
-			// The next launch's leftover cleanup waits until the unit is unloaded.
-			stop_unit(&conn, &unit, Settled::Unloaded).await.unwrap();
-			assert_eq!(unit_state(&conn, &unit).await.unwrap(), UnitState::Absent, "{name}");
-		}
-		// An absent unit is already stopped.
-		assert_eq!(stop_application_unit("pyroshine-test-absent.service").await, Ok(()));
-	}
-
-	/// Launch failures and exits name the exit status systemd reported, even
-	/// though the unit is unloaded as soon as it exits.
-	/// The unit, and its pre-command, start in the configured working directory.
-	/// `MOONSHINE_TEST_SYSTEMD=1 cargo test -p moonshine-core working_directory_reaches -- --ignored`
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	#[ignore = "needs a user systemd session: MOONSHINE_TEST_SYSTEMD=1"]
-	async fn working_directory_reaches_the_unit_and_its_hooks() {
-		use super::*;
-		assert!(
-			std::env::var_os("MOONSHINE_TEST_SYSTEMD").is_some(),
-			"set MOONSHINE_TEST_SYSTEMD=1"
-		);
-		let conn = Connection::session().await.unwrap();
-		subscribe_to_systemd_signals(&conn).await.unwrap();
-		let directory = tempfile::tempdir().unwrap();
-		let resolved = resolve_working_directory("Game", directory.path()).unwrap();
-		let unit = format!("pyroshine-test-{}-working-directory.service", std::process::id());
-		// Relative paths: the files appear only if both run in the directory.
-		let args = vec!["-c".to_string(), "pwd > main.txt; exec sleep 30".to_string()];
-		let pre = vec![vec!["sh".to_string(), "-c".to_string(), "pwd > pre.txt".to_string()]];
-		let options = LaunchOptions {
-			title: "Game",
-			unit_name: &unit,
-			program: "sh",
-			args: &args,
-			envs: &[],
-			working_directory: Some(&resolved),
-			timeout: Duration::from_millis(500),
-			pre_commands: &pre,
-			post_commands: &Vec::new(),
-			stdout_value: &None,
-			stderr_value: &None,
-		};
-		start_transient_service(&conn, &options).await.unwrap();
-		let main = directory.path().join("main.txt");
-		for _ in 0..50 {
-			if main.is_file() {
-				break;
-			}
-			tokio::time::sleep(Duration::from_millis(100)).await;
-		}
-		stop_unit(&conn, &unit, Settled::Unloaded).await.unwrap();
-		for file in ["pre.txt", "main.txt"] {
-			let written = std::fs::read_to_string(directory.path().join(file)).unwrap();
-			assert_eq!(written.trim(), resolved, "{file}");
-		}
-	}
-
-	/// `MOONSHINE_TEST_SYSTEMD=1 cargo test -p moonshine-core exit_status -- --ignored --nocapture`
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	#[ignore = "needs a user systemd session: MOONSHINE_TEST_SYSTEMD=1"]
-	async fn launch_failures_and_exits_report_the_exit_status() {
-		use super::*;
-		assert!(
-			std::env::var_os("MOONSHINE_TEST_SYSTEMD").is_some(),
-			"set MOONSHINE_TEST_SYSTEMD=1"
-		);
-		let conn = Connection::session().await.unwrap();
-		subscribe_to_systemd_signals(&conn).await.unwrap();
-		let cases = [
-			("exit-3", "exit 3", "exited with status 3 "),
-			("immediate-success", "exit 0", "exited normally "),
-		];
-		for (name, script, expected) in cases {
-			let unit = format!("pyroshine-test-{}-{name}.service", std::process::id());
-			let args = vec!["-c".to_string(), script.to_string()];
-			let options = LaunchOptions {
-				title: "Test game",
-				unit_name: &unit,
-				program: "sh",
-				args: &args,
-				envs: &[],
-				working_directory: None,
-				timeout: Duration::from_millis(1500),
-				pre_commands: &Vec::new(),
-				post_commands: &Vec::new(),
-				stdout_value: &None,
-				stderr_value: &None,
-			};
-			let failure = start_transient_service(&conn, &options).await.err().expect(name);
-			eprintln!("{name}: {failure:?}");
-			assert_eq!(failure.code, "application_exited", "{name}");
-			assert!(failure.message.starts_with("Test game "), "{name}: {}", failure.message);
-			assert!(failure.message.contains(expected), "{name}: {}", failure.message);
-			let hint = failure.hint.as_deref().unwrap();
-			assert!(hint.contains("stdout = \"journal\""), "{name}");
-			assert_eq!(
-				hint.contains("hands off"),
-				name == "immediate-success",
-				"{name}: {hint}"
-			);
-			stop_unit(&conn, &unit, Settled::Unloaded).await.unwrap();
-		}
-
-		// A program that does not exist never reaches systemd.
-		let options = LaunchOptions {
-			title: "Missing",
-			unit_name: "pyroshine-test-missing.service",
-			program: "pyroshine-test-no-such-program",
-			args: &[],
-			envs: &[],
-			working_directory: None,
-			timeout: Duration::from_millis(500),
-			pre_commands: &Vec::new(),
-			post_commands: &Vec::new(),
-			stdout_value: &None,
-			stderr_value: &None,
-		};
-		let failure = start_transient_service(&conn, &options).await.err().unwrap();
+	fn a_missing_program_fails_before_the_launch_unless_a_profile_has_it() {
+		let mut config: ApplicationConfig =
+			toml::from_str("title = \"Game\"\ncommand = [\"pyroshine-no-such-program\"]").unwrap();
+		let failure = super::check_commands(&config, None).unwrap_err();
 		assert_eq!(failure.code, "application_not_found");
-
-		// An exit after the launch window reaches the exit monitor, which
-		// records the cause before it stops the session.
-		let unit = format!("pyroshine-test-{}-late-exit.service", std::process::id());
-		let args = vec!["-c".to_string(), "sleep 1; exit 7".to_string()];
-		let journal = Some("journal".to_string());
-		let options = LaunchOptions {
-			title: "Late game",
-			unit_name: &unit,
-			program: "sh",
-			args: &args,
-			envs: &[],
-			working_directory: None,
-			timeout: Duration::from_millis(200),
-			pre_commands: &Vec::new(),
-			post_commands: &Vec::new(),
-			stdout_value: &journal,
-			stderr_value: &journal,
-		};
-		let watch = start_transient_service(&conn, &options).await.unwrap();
-		let stop = ShutdownManager::new();
-		let cause = StopCauseSlot::default();
-		let report = ExitReport {
-			title: "Late game".into(),
-			unit_name: unit.clone(),
-			output: output_hint(&unit, &journal, &journal),
-			launched_at: Instant::now(),
-		};
-		let monitor = spawn_unit_exit_monitor(conn.clone(), report, watch, stop.clone(), cause.clone());
-		let reason = tokio::time::timeout(Duration::from_secs(10), stop.wait_shutdown_triggered())
-			.await
-			.unwrap();
-		assert_eq!(reason, SessionShutdownReason::ApplicationStopped);
-		let cause = cause.get().expect("the exit monitor records a cause");
-		eprintln!("late exit: {cause:?}");
-		assert!(
-			cause.detail.starts_with("Late game exited with status 7, "),
-			"{}",
-			cause.detail
-		);
-		assert!(cause.unexpected, "an early failing exit is unexpected");
+		config.profile = Some("bob".into());
+		assert!(super::check_commands(&config, None).is_ok());
+		config.pre_command = vec![vec![String::new()]];
 		assert_eq!(
-			cause.hint.as_deref(),
-			Some(format!("Read its output with: journalctl --user -u {unit} -e").as_str())
+			super::check_commands(&config, None).unwrap_err().code,
+			"application_hook_invalid"
 		);
-		monitor.await.unwrap();
-		stop_unit(&conn, &unit, Settled::Unloaded).await.unwrap();
+	}
 
-		// A crash after launch is unexpected and names the signal.
-		let unit = format!("pyroshine-test-{}-crash.service", std::process::id());
-		let args = vec!["60".to_string()];
-		let options = LaunchOptions {
-			title: "Crashing game",
-			unit_name: &unit,
-			program: "sleep",
-			args: &args,
-			envs: &[],
-			working_directory: None,
-			timeout: Duration::from_millis(200),
-			pre_commands: &Vec::new(),
-			post_commands: &Vec::new(),
-			stdout_value: &None,
-			stderr_value: &None,
-		};
-		let watch = start_transient_service(&conn, &options).await.unwrap();
-		let stop = ShutdownManager::new();
-		let cause = StopCauseSlot::default();
-		let report = ExitReport {
-			title: "Crashing game".into(),
-			unit_name: unit.clone(),
-			output: output_hint(&unit, &None, &None),
-			launched_at: Instant::now(),
-		};
-		let monitor = spawn_unit_exit_monitor(conn.clone(), report, watch, stop.clone(), cause.clone());
-		conn.call_method(
-			Some(SYSTEMD_BUS),
-			SYSTEMD_PATH,
-			Some(SYSTEMD_MANAGER),
-			"KillUnit",
-			&(unit.as_str(), "main", libc::SIGSEGV),
-		)
-		.await
-		.unwrap();
-		tokio::time::timeout(Duration::from_secs(30), stop.wait_shutdown_triggered())
-			.await
-			.unwrap();
-		let cause = cause.get().unwrap();
-		eprintln!("crash: {cause:?}");
-		assert!(cause.detail.contains("SIGSEGV"), "{}", cause.detail);
-		assert!(cause.unexpected);
-		monitor.await.unwrap();
-		stop_unit(&conn, &unit, Settled::Unloaded).await.unwrap();
+	#[test]
+	fn env_value_takes_the_last_entry() {
+		let envs = [
+			"PATH=/a".to_string(),
+			"PATHX=/x".into(),
+			"PATH=/b".into(),
+			"EMPTY=".into(),
+		];
+		assert_eq!(super::env_value(&envs, "PATH"), Some("/b"));
+		assert_eq!(super::env_value(&envs, "EMPTY"), None);
+	}
+
+	/// The sandbox tests need bubblewrap: `MOONSHINE_TEST_SANDBOX=1 cargo test -p moonshine-core
+	/// sandbox_ -- --ignored`.
+	mod sandbox {
+		use std::time::Duration;
+
+		use async_shutdown::ShutdownManager;
+
+		use super::super::{Application, ApplicationConfig, ApplicationContext, stop_application_unit};
+		use crate::session::failure::{SessionFailure, StopCauseSlot};
+		use crate::session::manager::SessionShutdownReason;
+
+		fn require_sandbox() {
+			assert!(
+				std::env::var_os("MOONSHINE_TEST_SANDBOX").is_some(),
+				"set MOONSHINE_TEST_SANDBOX=1"
+			);
+		}
+
+		fn context(name: &str) -> ApplicationContext {
+			let session_name = format!("pyroshine-test-{}-{name}", std::process::id());
+			ApplicationContext {
+				unit_name: format!("{session_name}.service"),
+				session_name,
+				sandbox: Default::default(),
+				pulse_socket_path: "/tmp/pyroshine-test-audio/native".into(),
+				xdisplay: 99,
+				wayland_display: "wayland-pyroshine-test".into(),
+				hdr: false,
+				extra_env: Default::default(),
+				frame_limit: None,
+			}
+		}
+
+		fn shell(title: &str, script: &str, launch_timeout_secs: u64) -> ApplicationConfig {
+			ApplicationConfig {
+				title: title.into(),
+				command: vec!["sh".into(), "-c".into(), script.into()],
+				launch_timeout_secs,
+				..Default::default()
+			}
+		}
+
+		async fn launch(
+			name: &str,
+			config: ApplicationConfig,
+		) -> (
+			Result<Application, SessionFailure>,
+			String,
+			ShutdownManager<SessionShutdownReason>,
+			StopCauseSlot,
+		) {
+			let context = context(name);
+			let unit = context.unit_name.clone();
+			let stop = ShutdownManager::new();
+			let cause = StopCauseSlot::default();
+			let launched = Application::spawn(config, context, stop.clone(), cause.clone()).await;
+			(launched, unit, stop, cause)
+		}
+
+		fn alive(pid: u32) -> bool {
+			std::fs::read_to_string(format!("/proc/{pid}/stat"))
+				.is_ok_and(|stat| stat.rsplit(") ").next().is_some_and(|rest| !rest.starts_with('Z')))
+		}
+
+		fn children(pid: u32) -> Vec<u32> {
+			std::fs::read_dir(format!("/proc/{pid}/task"))
+				.into_iter()
+				.flatten()
+				.filter_map(Result::ok)
+				.filter_map(|task| std::fs::read_to_string(task.path().join("children")).ok())
+				.flat_map(|children| {
+					children
+						.split_whitespace()
+						.filter_map(|pid| pid.parse().ok())
+						.collect::<Vec<u32>>()
+				})
+				.collect()
+		}
+
+		#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+		#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
+		async fn sandbox_launch_failures_and_exits_report_the_exit_status() {
+			require_sandbox();
+			for (name, script, expected) in [
+				("exit-3", "exit 3", "exited with status 3, "),
+				("immediate-success", "exit 0", "exited normally, "),
+			] {
+				let (launched, unit, _, _) = launch(name, shell("Test game", script, 2)).await;
+				let failure = launched.err().expect(name);
+				eprintln!("{name}: {failure:?}");
+				assert_eq!(failure.code, "application_exited", "{name}");
+				assert!(failure.message.starts_with("Test game "), "{name}: {}", failure.message);
+				assert!(failure.message.contains(expected), "{name}: {}", failure.message);
+				let hint = failure.hint.as_deref().unwrap();
+				assert!(hint.contains("stdout = \"journal\""), "{name}");
+				assert_eq!(
+					hint.contains("hands off"),
+					name == "immediate-success",
+					"{name}: {hint}"
+				);
+				assert!(
+					!crate::sandbox::is_running(&unit),
+					"{name}: an early exit leaves nothing registered"
+				);
+			}
+
+			// A program that does not exist never reaches the sandbox.
+			let mut missing = shell("Missing", "", 2);
+			missing.command = vec!["pyroshine-test-no-such-program".into()];
+			let (launched, _, _, _) = launch("missing", missing).await;
+			assert_eq!(launched.err().unwrap().code, "application_not_found");
+
+			// An exit after the launch window reaches the exit monitor, which records the cause
+			// before it stops the session.
+			let mut late = shell("Late game", "sleep 1; exit 7", 0);
+			late.stdout = Some("journal".into());
+			late.stderr = Some("journal".into());
+			let (launched, unit, stop, cause) = launch("late-exit", late).await;
+			let application = launched.unwrap();
+			let reason = tokio::time::timeout(Duration::from_secs(10), stop.wait_shutdown_triggered())
+				.await
+				.unwrap();
+			assert_eq!(reason, SessionShutdownReason::ApplicationStopped);
+			let recorded = cause.get().expect("the exit monitor records a cause");
+			eprintln!("late exit: {recorded:?}");
+			assert!(
+				recorded.detail.starts_with("Late game exited with status 7, "),
+				"{}",
+				recorded.detail
+			);
+			assert!(recorded.unexpected, "an early failing exit is unexpected");
+			assert_eq!(
+				recorded.hint.as_deref(),
+				Some("Read its output with: journalctl -t 'Late game' -e")
+			);
+			drop(application);
+			stop_application_unit(&unit).await.unwrap();
+
+			// A crash after launch is unexpected and names the signal.
+			let (launched, unit, stop, cause) = launch("crash", shell("Crashing game", "exec sleep 60", 0)).await;
+			let application = launched.unwrap();
+			let init = crate::sandbox::init_pid(&unit).unwrap();
+			// The init starts the sandbox's own user manager first, then the game.
+			let mut game = None;
+			for _ in 0..50 {
+				game = children(init).into_iter().find(|pid| {
+					std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm.trim() == "sleep")
+				});
+				if game.is_some() {
+					break;
+				}
+				tokio::time::sleep(Duration::from_millis(100)).await;
+			}
+			let game = game.expect("the game runs");
+			// SAFETY: plain syscall.
+			assert_eq!(unsafe { libc::kill(game as i32, libc::SIGSEGV) }, 0);
+			tokio::time::timeout(Duration::from_secs(30), stop.wait_shutdown_triggered())
+				.await
+				.unwrap();
+			let recorded = cause.get().unwrap();
+			eprintln!("crash: {recorded:?}");
+			assert!(recorded.detail.contains("SIGSEGV"), "{}", recorded.detail);
+			assert!(recorded.unexpected);
+			drop(application);
+			stop_application_unit(&unit).await.unwrap();
+		}
+
+		/// Stopping the sandbox ends every process in it, also ones that ignore SIGTERM and ones
+		/// that went to the background, within the stop deadline.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+		#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
+		async fn sandbox_stop_establishes_termination() {
+			require_sandbox();
+			let script = "trap '' TERM; sleep 300 & exec sleep 300";
+			let (launched, unit, _, _) = launch("stop", shell("Stubborn game", script, 0)).await;
+			let application = launched.unwrap();
+			let init = crate::sandbox::init_pid(&unit).unwrap();
+			let mut pids = vec![init];
+			let sleeping = |pids: &[u32]| {
+				pids.iter()
+					.filter(|pid| {
+						std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm.trim() == "sleep")
+					})
+					.count()
+			};
+			for _ in 0..50 {
+				pids = super::super::sandbox_pids(&unit);
+				if sleeping(&pids) >= 2 {
+					break;
+				}
+				tokio::time::sleep(Duration::from_millis(100)).await;
+			}
+			assert!(pids.contains(&init), "{pids:?}");
+			assert_eq!(sleeping(&pids), 2, "the game and its background child: {pids:?}");
+			drop(application);
+			let started = std::time::Instant::now();
+			tokio::time::timeout(super::super::APPLICATION_STOP_DEADLINE, stop_application_unit(&unit))
+				.await
+				.expect("the stop is bounded")
+				.expect("the stop establishes termination");
+			eprintln!("stopped in {:?}", started.elapsed());
+			assert!(pids.iter().all(|&pid| !alive(pid)), "every process is gone: {pids:?}");
+			assert!(!crate::sandbox::is_running(&unit));
+			// Idempotent.
+			stop_application_unit(&unit).await.unwrap();
+		}
+
+		/// The application, and its pre and post commands, start in the configured working
+		/// directory.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+		#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
+		async fn sandbox_working_directory_reaches_the_application_and_its_hooks() {
+			require_sandbox();
+			let directory = tempfile::tempdir().unwrap();
+			let resolved = super::super::resolve_working_directory("Game", directory.path()).unwrap();
+			let mut config = shell("Game", "pwd > main.txt; exec sleep 30", 0);
+			config.working_directory = Some(directory.path().to_path_buf());
+			let hook = |file: &str| vec!["sh".to_string(), "-c".to_string(), format!("pwd > {file}")];
+			config.pre_command = vec![hook("pre.txt")];
+			config.post_command = vec![hook("post.txt")];
+			let (launched, unit, _, _) = launch("working-directory", config).await;
+			let application = launched.unwrap();
+			let wait_for = |file: &str| {
+				let path = directory.path().join(file);
+				async move {
+					for _ in 0..100 {
+						if std::fs::read_to_string(&path).is_ok_and(|text| text.ends_with('\n')) {
+							return std::fs::read_to_string(&path).unwrap();
+						}
+						tokio::time::sleep(Duration::from_millis(100)).await;
+					}
+					panic!("{} was not written", path.display());
+				}
+			};
+			let main = wait_for("main.txt").await;
+			drop(application);
+			stop_application_unit(&unit).await.unwrap();
+			let post = wait_for("post.txt").await;
+			for (file, written) in [
+				(
+					"pre.txt",
+					std::fs::read_to_string(directory.path().join("pre.txt")).unwrap(),
+				),
+				("main.txt", main),
+				("post.txt", post),
+			] {
+				assert_eq!(written.trim(), resolved, "{file}");
+			}
+		}
 	}
 
 	#[test]
 	fn exit_status_descriptions() {
-		use super::{CLD_DUMPED, CLD_EXITED, CLD_KILLED, ExitStatus};
-		let status = |result: &str, code, status| ExitStatus {
-			result: Some(result.into()),
-			code: Some(code),
-			status: Some(status),
-		};
-		let clean = status("success", CLD_EXITED, 0);
+		use super::{ExitOutcome, ExitStatus};
+		use std::os::unix::process::ExitStatusExt;
+		let status = |raw: i32| ExitStatus::from(&ExitOutcome::Status(std::process::ExitStatus::from_raw(raw)));
+		// Raw wait statuses: an exit status in the second byte, a signal in the first.
+		let clean = status(0);
 		assert_eq!(clean.describe(), "exited normally");
 		assert!(!clean.failed() && !clean.crashed());
-		let failed = status("exit-code", CLD_EXITED, 2);
+		let failed = status(2 << 8);
 		assert_eq!(failed.describe(), "exited with status 2");
 		assert!(failed.failed() && !failed.crashed());
-		let segv = status("core-dump", CLD_DUMPED, libc::SIGSEGV);
-		assert_eq!(segv.describe(), "crashed (SIGSEGV, core dumped)");
+		// The init reports a signal as 128 + its number.
+		let segv = status((128 + libc::SIGSEGV) << 8);
+		assert_eq!(segv.describe(), "crashed (SIGSEGV)");
 		assert!(segv.crashed());
-		let killed = status("signal", CLD_KILLED, libc::SIGKILL);
+		let killed = status((128 + libc::SIGKILL) << 8);
 		assert_eq!(killed.describe(), "was killed by SIGKILL");
 		assert!(killed.crashed(), "SIGKILL from outside Pyroshine's stop is a crash");
-		assert!(!status("signal", CLD_KILLED, libc::SIGTERM).crashed());
-		let oom = status("oom-kill", CLD_KILLED, libc::SIGKILL);
-		assert_eq!(oom.describe(), "was killed because the system ran out of memory");
-		assert_eq!(ExitStatus::default().describe(), "exited");
-	}
-
-	#[test]
-	fn unit_object_paths_follow_systemd_encoding() {
+		assert!(!status((128 + libc::SIGTERM) << 8).crashed());
+		assert!(status(127 << 8).describe().contains("not found"));
+		assert!(status(125 << 8).describe().contains("sandbox"));
+		// bwrap itself killed by a signal.
+		assert_eq!(status(libc::SIGKILL).describe(), "was killed by SIGKILL");
 		assert_eq!(
-			super::unit_object_path("moonshine-session.service"),
-			"/org/freedesktop/systemd1/unit/moonshine_2dsession_2eservice"
-		);
-		assert_eq!(
-			super::unit_object_path("1app@x.service"),
-			"/org/freedesktop/systemd1/unit/_31app_40x_2eservice"
+			ExitStatus::from(&ExitOutcome::Unknown("gone".into())).describe(),
+			"exited"
 		);
 	}
 
 	#[test]
 	fn output_hints_follow_the_configured_destination() {
-		let unit = "moonshine-session.service";
-		assert!(super::output_hint(unit, &None, &None).starts_with("Its output is discarded"));
+		assert!(super::output_hint("Game", &None, &None).starts_with("Its output is discarded"));
 		assert_eq!(
-			super::output_hint(unit, &None, &Some("journal".into())),
-			"Read its output with: journalctl --user -u moonshine-session.service -e"
+			super::output_hint("Game", &None, &Some("journal".into())),
+			"Read its output with: journalctl -t 'Game' -e"
 		);
 		assert_eq!(
-			super::output_hint(unit, &Some("append:/tmp/game.log".into()), &None),
+			super::output_hint("It's", &Some("journal".into()), &None),
+			"Read its output with: journalctl -t 'It'\\''s' -e"
+		);
+		assert_eq!(
+			super::output_hint("Game", &Some("append:/tmp/game.log".into()), &None),
 			"Its output is in /tmp/game.log."
 		);
-	}
-
-	#[test]
-	fn unit_state_decides_termination() {
-		use super::{Settled, UnitState};
-		let loaded = |state: &str, processes| UnitState::Loaded {
-			active_state: state.to_string(),
-			processes,
-		};
-		assert!(UnitState::Absent.reached(Settled::Terminated));
-		assert!(UnitState::Absent.reached(Settled::Unloaded));
-		for state in ["inactive", "failed"] {
-			assert!(loaded(state, 0).reached(Settled::Terminated), "{state}");
-			assert!(!loaded(state, 0).reached(Settled::Unloaded), "{state}");
-			assert!(
-				!loaded(state, 1).reached(Settled::Terminated),
-				"{state}: a process remains"
-			);
-		}
-		for state in ["active", "deactivating", "activating", "reloading"] {
-			assert!(!loaded(state, 0).reached(Settled::Terminated), "{state}");
-		}
-	}
-
-	/// Only an answer from systemd confirms an application exit; a failed or
-	/// undecodable query is no answer and must not end the session.
-	#[test]
-	fn only_systemd_answers_confirm_an_exit() {
-		use super::{Activity, exit_confirmed};
-		assert_eq!(exit_confirmed(&Ok(Activity::Absent)), Some(true));
-		for state in ["inactive", "failed"] {
-			assert_eq!(
-				exit_confirmed(&Ok(Activity::State(state.into()))),
-				Some(true),
-				"{state}"
-			);
-		}
-		for state in ["active", "activating", "deactivating", "reloading"] {
-			assert_eq!(
-				exit_confirmed(&Ok(Activity::State(state.into()))),
-				Some(false),
-				"{state}"
-			);
-		}
-		for error in ["GetUnit failed: timeout", "unexpected ActiveState reply: signature"] {
-			assert_eq!(exit_confirmed(&Err(error.into())), None, "{error}");
-		}
-	}
-
-	/// A reload's `UnitRemoved` for a running unit must not end the session.
-	#[test]
-	fn unit_removed_during_reload_keeps_a_running_unit() {
-		use super::{Activity, unit_removed_state};
-		for state in ["active", "activating", "deactivating", "reloading"] {
-			assert_eq!(unit_removed_state(&Ok(Activity::State(state.into()))), None, "{state}");
-		}
-		for state in ["inactive", "failed"] {
-			assert_eq!(unit_removed_state(&Ok(Activity::State(state.into()))), Some(state));
-		}
-		assert_eq!(unit_removed_state(&Ok(Activity::Absent)), Some("removed"));
 		assert_eq!(
-			unit_removed_state(&Err("GetUnit failed: timeout".into())),
-			Some("removed")
+			super::output_hint("Game", &Some("inherit".into()), &None),
+			"Its output is in Pyroshine's log."
 		);
+	}
+
+	#[test]
+	fn profile_and_host_gamepads_are_optional() {
+		let unset: ApplicationConfig = toml::from_str("title = \"Game\"\ncommand = [\"g\"]").unwrap();
+		assert_eq!((unset.profile.as_deref(), unset.host_gamepads), (None, false));
+		let set: ApplicationConfig =
+			toml::from_str("title = \"Game\"\ncommand = [\"g\"]\nprofile = \"bob\"\nhost_gamepads = true").unwrap();
+		assert_eq!((set.profile.as_deref(), set.host_gamepads), (Some("bob"), true));
+		let written = toml::to_string(&unset).unwrap();
+		assert!(
+			!written.contains("profile") && !written.contains("host_gamepads"),
+			"{written}"
+		);
+	}
+
+	#[test]
+	fn application_pids_are_empty_without_a_sandbox() {
+		assert!(super::application_pids().is_empty());
 	}
 
 	#[test]
 	fn launch_environment_exposes_real_displays_without_presentation_injection() {
-		let context = super::ApplicationContext {
-			unit_name: "test.service".into(),
-			pulse_socket_path: "/tmp/audio/socket".into(),
-			xdisplay: 5,
-			wayland_display: "wayland-pyroshine-test".into(),
-			hdr: true,
-			extra_env: Default::default(),
-			frame_limit: None,
-		};
+		let context = test_context();
 		let env = super::make_envs(&context, &[], &Default::default()).unwrap();
 		// Disabled limiting adds nothing.
 		assert!(
@@ -2170,7 +1283,7 @@ mod tests {
 			("DXVK_FRAME_RATE".to_string(), "30".to_string()),
 		]);
 		let overridden = super::make_envs(&context, &[("DXVK_FRAME_RATE".into(), "60".into())], &configured).unwrap();
-		// systemd keeps the last assignment, so the application's own values win.
+		// The last assignment wins, so the application's own values win.
 		assert_eq!(
 			&overridden[overridden.len() - 2..],
 			["DISPLAY=:9", "DXVK_FRAME_RATE=30"]
@@ -2190,8 +1303,6 @@ mod tests {
 			"VK_LAYER_MESA_device_select:VK_LAYER_MOONSHINE_wsi"
 		));
 	}
-
-	use super::{ApplicationConfig, split_standard_io};
 
 	#[test]
 	fn working_directory_is_optional() {
@@ -2270,60 +1381,5 @@ output_scale = 1.5
 		)
 		.unwrap();
 		assert_eq!(scaled.output_scale, Some(1.5));
-	}
-
-	#[test]
-	fn test_standard_io_defaults_to_null() {
-		assert_eq!(split_standard_io(&None), ("null".to_string(), None));
-	}
-
-	#[test]
-	fn test_standard_io_passes_bare_enums_through() {
-		assert_eq!(
-			split_standard_io(&Some("journal".to_string())),
-			("journal".to_string(), None)
-		);
-		assert_eq!(
-			split_standard_io(&Some("inherit".to_string())),
-			("inherit".to_string(), None)
-		);
-		assert_eq!(
-			split_standard_io(&Some("kmsg+console".to_string())),
-			("kmsg+console".to_string(), None)
-		);
-	}
-
-	#[test]
-	fn test_standard_io_splits_file_paths() {
-		assert_eq!(
-			split_standard_io(&Some("file:/var/log/app.log".to_string())),
-			("file".to_string(), Some(("File", "/var/log/app.log".to_string())))
-		);
-	}
-
-	#[test]
-	fn test_standard_io_splits_append_and_truncate() {
-		assert_eq!(
-			split_standard_io(&Some("append:/var/log/app.log".to_string())),
-			(
-				"append".to_string(),
-				Some(("FileToAppend", "/var/log/app.log".to_string()))
-			)
-		);
-		assert_eq!(
-			split_standard_io(&Some("truncate:/var/log/app.log".to_string())),
-			(
-				"truncate".to_string(),
-				Some(("FileToTruncate", "/var/log/app.log".to_string()))
-			)
-		);
-	}
-
-	#[test]
-	fn test_standard_io_splits_fd_names() {
-		assert_eq!(
-			split_standard_io(&Some("fd:stdout".to_string())),
-			("fd".to_string(), Some(("FileDescriptorName", "stdout".to_string())))
-		);
 	}
 }

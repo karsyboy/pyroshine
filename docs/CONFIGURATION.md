@@ -63,7 +63,7 @@ individual fields, with one exception: if `[webserver]` is present, `port`,
 
 A newly generated file contains a Steam Big Picture entry and a Steam scanner
 using `$HOME/.local/share/Steam` and
-`["/usr/bin/steam", "-bigpicture", "steam://rungameid/{game_id}"]`.
+`["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]`.
 When reading an existing file, omitting `application` supplies the Steam entry,
 but omitting `application_scanner` gives an empty scanner list. Keep or explicitly
 add the Steam scanner if you want discovery in a hand-written file.
@@ -78,7 +78,7 @@ application_scanner = []
 
 [[application]]
 title = "Steam"
-command = ["/usr/bin/steam", "steam://open/bigpicture"]
+command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
 ```
 
 ## Top-level settings
@@ -526,7 +526,7 @@ Examples (add only the scanners you want; this list replaces the default scanner
 [[application_scanner]]
 type = "steam"
 library = "$HOME/.local/share/Steam"
-command = ["/usr/bin/steam", "-bigpicture", "steam://rungameid/{game_id}"]
+command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]
 
 [[application_scanner]]
 type = "lutris"

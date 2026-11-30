@@ -39,6 +39,7 @@ network-interface = "2.0.5"
 notify-rust = "4.18.2"
 opus = "0.4.0"
 pkcs8 = "0.11.0"
+rustix = { version = "1.1", features = ["event", "fs", "net", "pipe", "process"] }
 pixelforge = { git = "https://github.com/hgaiser/pixelforge", tag = "v0.14.1", features = ["dmabuf"] }
 pulseaudio = "0.3.1"
 rcgen = "0.14.10"

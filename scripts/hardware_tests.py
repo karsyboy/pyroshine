@@ -41,6 +41,7 @@ REQUIREMENTS = (
     "openal-info",
     "pipewire",
     "systemd-user",
+    "sandbox",
     "kde-wayland",
     "desktop-takeover",
     "input-devices",
@@ -185,6 +186,16 @@ def probe(args):
         if shutil.which("systemctl") else None
     state = systemd.stdout.strip() if systemd else ""
     found["systemd-user"] = (state in ("running", "degraded"), f"user manager: {state or 'unreachable'}")
+    bwrap = shutil.which("bwrap")
+    if bwrap:
+        # A sandbox in a sandbox, as Steam's games need (the server's own check).
+        nested = subprocess.run([bwrap, "--unshare-user", "--unshare-pid", "--bind", "/", "/", "--dev", "/dev",
+                                 "--proc", "/proc", bwrap, "--unshare-user", "--dev-bind", "/", "/", "true"],
+                                capture_output=True, text=True)
+        found["sandbox"] = (nested.returncode == 0,
+                            f"{bwrap} nests" if nested.returncode == 0 else f"bwrap cannot nest: {nested.stderr.strip()}")
+    else:
+        found["sandbox"] = (False, "bubblewrap (bwrap) not installed")
     desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").split(":")
     display = os.environ.get("WAYLAND_DISPLAY", "")
     socket = display if os.path.isabs(display) else os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), display)

@@ -154,6 +154,11 @@ if [[ "$UNINSTALL" == "true" ]]; then
   sudo rm -f /etc/systemd/system/pyroshine@.service
   sudo rm -f /etc/systemd/user/pyroshine-desktop-guard.service
   sudo rm -f /etc/udev/rules.d/60-pyroshine.rules
+  sudo rm -f /etc/udev/rules.d/72-pyroshine-isolation.rules
+  if [[ -f /etc/apparmor.d/pyroshine ]]; then
+    sudo rm -f /etc/apparmor.d/pyroshine
+    printf pyroshine | sudo tee /sys/kernel/security/apparmor/.remove >/dev/null 2>&1 || true
+  fi
   sudo rm -f /etc/modules-load.d/pyroshine.conf
   sudo rm -f /etc/sysusers.d/pyroshine.conf
   sudo rm -f /etc/vulkan/implicit_layer.d/VkLayer_pyroshine_wsi.json
@@ -295,6 +300,11 @@ CMDS=(
 
   # Deploy udev rules
   "cp '${S}/share/pyroshine/60-pyroshine.rules' /etc/udev/rules.d/60-pyroshine.rules"
+  "cp '${S}/share/pyroshine/72-pyroshine-isolation.rules' /etc/udev/rules.d/72-pyroshine-isolation.rules"
+
+  # The AppArmor profile, which lets the application sandbox use user namespaces (Ubuntu). It
+  # names the binary by its path, so point it at the copy here.
+  "if [[ -d /etc/apparmor.d ]]; then sed 's|/usr/bin/pyroshine|${PYROSHINE_HOME}/bin/pyroshine|' '${S}/share/pyroshine/pyroshine.apparmor' > /etc/apparmor.d/pyroshine; fi"
 
   # Deploy modules-load config
   "cp '${S}/share/pyroshine/pyroshine-modules.conf' /etc/modules-load.d/pyroshine.conf"
@@ -317,13 +327,17 @@ CMDS=(
   # Apply sysusers (creates pyroshine group)
   "systemd-sysusers || true"
 
+  # Load kernel modules before the udev trigger, so the rules also apply to their nodes
+  "modprobe uinput || true"
+  "modprobe uhid || true"
+  "modprobe cuse || true"
+
   # Reload udev rules
   "udevadm control --reload || true"
   "udevadm trigger || true"
 
-  # Load kernel modules
-  "modprobe uinput || true"
-  "modprobe uhid || true"
+  # Load the AppArmor profile
+  "if [[ -f /etc/apparmor.d/pyroshine && -d /sys/kernel/security/apparmor ]] && command -v apparmor_parser &>/dev/null; then apparmor_parser -r -W /etc/apparmor.d/pyroshine || true; fi"
 
   # Reload polkit
   "systemctl reload-or-restart polkit.service || true"
