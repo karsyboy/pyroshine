@@ -18,6 +18,7 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 - **Desktop Mode's Authorize remote input and Restore desktop buttons moved to Settings → Desktop Mode.** Home shows a notice linking there only while Desktop Mode waits for a reconnect or couldn't restore the displays.
 - **Shorter, plainer wording across the web interface** and in the settings descriptions.
+- **Home's stream graphs follow upstream Moonshine v0.20's.** The small trend lines under each reading became four larger graphs over the last two minutes: frame latency stacked by pipeline stage with the slowest frame of each second, the bitrate on the wire against its target with keyframes marked, frames sent and the game's frame rate against the target, and GPU and encoder load. Point at or touch a graph to read a moment (the latency graph lists every stage), and turn off **Follow** to hold it. Home keeps the last stream's graphs after it ends. The stream card is tidier too: one row of mode, video, bitrates, audio and duration, and **Play in this browser** beside **Pair a client** while nothing streams.
 
 ### Removed
 

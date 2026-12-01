@@ -502,3 +502,62 @@ describe("capture mode display", () => {
     expect(render(snapshot)).not.toContain("Capture backend");
   });
 });
+
+describe("live graphs", () => {
+  const point = (epoch: number, extra: Partial<StreamStats> = {}): StreamStats => ({
+    epoch,
+    at_ms: 0,
+    window_ms: 1000,
+    frames: 60,
+    fps: 60,
+    key_frames: 1,
+    encoded_bitrate_bps: 20_000_000,
+    wire_bitrate_bps: 24_000_000,
+    transport_overhead_percent: 20,
+    packets: 2_000,
+    failed_packets: 0,
+    discarded_packets: 0,
+    stale_frames_dropped: 0,
+    samples_dropped: 0,
+    stages: [
+      { id: "encode", label: "Encode", avg_us: 2_000, p50_us: 2_000, p95_us: 2_400, max_us: 2_600 },
+      { id: "total", label: "Total pipeline", avg_us: 2_500, p50_us: 2_500, p95_us: 2_900, max_us: 3_100 },
+    ],
+    ...extra,
+  });
+
+  function renderHistory(phase: SessionSnapshot["phase"], history: StreamStats[]) {
+    const snapshot: SessionSnapshot = phase === "idle" ? { ...fixture, phase, session: null } : { ...fixture, phase };
+    (daemon as { history: StreamStats[] }).history = history;
+    try {
+      return render(snapshot);
+    } finally {
+      (daemon as { history: StreamStats[] }).history = [];
+    }
+  }
+
+  it("draws the stream's graphs with their latest readings", () => {
+    const epoch = fixture.session!.epoch;
+    const html = renderHistory("streaming", [point(epoch), point(epoch, { fps: 59 })]);
+    expect(html).toContain("Live graphs");
+    expect(html).toContain("Frame latency");
+    expect(html).toContain("2.50 ms");
+    expect(html).toContain("24.0 Mb/s");
+    expect(html).toContain("59 fps");
+    expect(html).toContain("Follow");
+    // Legend entries use the server's stage names, as the stage table does.
+    expect(html).toContain("Encode");
+    // No GPU readings, no GPU graph.
+    expect(html).not.toContain("Video encoder");
+  });
+
+  it("keeps the last stream's graphs once the session ends", () => {
+    const html = renderHistory("idle", [point(1)]);
+    expect(html).toContain("Last stream");
+    expect(html).not.toContain("Follow");
+  });
+
+  it("shows no graphs before any stream", () => {
+    expect(renderHistory("idle", [])).not.toContain("Frame latency");
+  });
+});

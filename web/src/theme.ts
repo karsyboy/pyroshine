@@ -14,6 +14,31 @@ declare module "@mui/material/styles" {
     /** The pixel edge around a button face. */
     edge: string;
   }
+  interface Palette {
+    chart: ChartPalette;
+  }
+  interface PaletteOptions {
+    chart?: ChartPalette;
+  }
+}
+
+/** Colors of Home's live graphs. Pipeline stages run bottom to top of the latency stack, and
+ *  neighbours alternate warm and cool so adjacent bands stay apart; queue waits are muted. */
+export interface ChartPalette {
+  /** The main series of a graph (potion cyan, as on Moonshine). */
+  data: string;
+  /** A second series beside it. */
+  second: string;
+  grid: string;
+  capture_queue: string;
+  import: string;
+  convert: string;
+  submit: string;
+  encode: string;
+  output_queue: string;
+  packetize: string;
+  send_queue: string;
+  send: string;
 }
 
 /** Pixel-stepped corners, as Moonshine's buttons have. */
@@ -59,6 +84,20 @@ export const theme = createTheme({
         text: { primary: "#1c1638", secondary: "#5d5786" },
         divider: "#dcd5ef",
         action: { hover: "rgba(109, 79, 194, 0.08)", selected: "rgba(109, 79, 194, 0.14)" },
+        chart: {
+          data: "#13808a",
+          second: "#6d4fc2",
+          grid: "#ebe6f6",
+          capture_queue: "#b3aecb",
+          import: "#3f6fd6",
+          convert: "#e0782a",
+          submit: "#8a6fd8",
+          encode: "#1b9aa6",
+          output_queue: "#c9b48a",
+          packetize: "#c4479c",
+          send_queue: "#9ba6bb",
+          send: "#6aa62a",
+        },
       },
     },
     dark: {
@@ -73,6 +112,20 @@ export const theme = createTheme({
         text: { primary: "#eeeaff", secondary: "#a59fcb" },
         divider: "#2e2759",
         action: { hover: "rgba(169, 156, 240, 0.08)", selected: "rgba(169, 156, 240, 0.16)" },
+        chart: {
+          data: "#5adce6",
+          second: "#a99cf0",
+          grid: "#241d52",
+          capture_queue: "#6b6499",
+          import: "#6b93ff",
+          convert: "#f08c3c",
+          submit: "#a48cf0",
+          encode: "#5adce6",
+          output_queue: "#8f7d5a",
+          packetize: "#e46cc4",
+          send_queue: "#5d6b86",
+          send: "#9ad66a",
+        },
       },
     },
   },

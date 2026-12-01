@@ -11,9 +11,8 @@ import type {
   UpdateStatus,
 } from "../api/types";
 import { useAuth } from "./auth";
+import { HISTORY } from "./history";
 
-/// Seconds of statistics kept for the dashboard's charts.
-export const HISTORY = 90;
 /// Events kept for the Diagnostics page (the server keeps 50).
 export const EVENTS = 50;
 
@@ -102,7 +101,6 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
     setOverview({ ...next, connected: true });
     setLoaded(true);
     setReconnecting(false);
-    if (!next.stats) setHistory([]);
     api.recentEvents().then(setEvents, () => setEvents([]));
   }, [notify]);
 
@@ -166,9 +164,10 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
     });
   }, [authenticated, apply, notify, signedOut]);
 
-  // Clear history when the stream ends.
+  // Home keeps the last stream's graphs after it ends, as Moonshine does; a new session starts
+  // them over.
   useEffect(() => {
-    if (overview.session?.phase !== "streaming") setHistory([]);
+    if (overview.session?.phase === "starting") setHistory([]);
   }, [overview.session?.phase]);
 
   const value = useMemo(

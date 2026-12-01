@@ -290,6 +290,13 @@ While streaming:
   stream's frame rate, packets the network could not carry, or frames that need
   composition. The host cannot see problems on the client or beyond its own
   network socket.
+- **Live graphs** plot the last two minutes, one point per second: frame
+  latency stacked by pipeline stage with the slowest frame as a line, the
+  bitrate on the wire with keyframes marked, the frames sent and the game's own
+  frame rate against the target, and GPU and video encoder load. Point at a
+  graph (or touch it) to read a moment; the latency graph lists every stage.
+  Turn off **Follow** to hold the picture while data keeps arriving. After the
+  stream ends, Home keeps its graphs, dimmed, until the next session starts.
 - **Capture path** shows whether frames go straight from the game to the
   encoder (**Direct export**) or are composited first, and why.
 - **GPU** shows how busy the capture GPU and its video encoder are, clocks,
