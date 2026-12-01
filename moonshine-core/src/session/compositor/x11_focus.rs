@@ -1076,18 +1076,18 @@ impl X11Focus {
 	/// Fallback: use `XResQueryClientIds` to query X server directly
 	/// for the PID of the client that owns this window resource.
 	/// Gamescope: `get_win_pid()` — uses XResQueryClientIds only.
+	///
+	/// The PID is in the compositor's PID namespace, so `/proc/<pid>` names the
+	/// client. The X server knows it from the client's socket (XRes), as
+	/// gamescope asks; `_NET_WM_PID` is only the fallback: it is the number the
+	/// client calls itself, and in the application sandbox's PID namespace that
+	/// names another process here, or none.
 	pub fn get_window_pid(&self, window_id: u32) -> u32 {
-		// Try _NET_WM_PID first — uses cached atom.
-		let pid = self.read_cardinal_prop_by_atom(window_id as Window, self.atoms.net_wm_pid, 0);
-
+		let pid = self.get_window_pid_xres(window_id as Window);
 		if pid != 0 {
 			return pid;
 		}
-
-		// Fallback: XResQueryClientIds — query X server for client PID.
-		// Gamescope uses this as its primary method.
-		// Works even when _NET_WM_PID is not set (e.g., Proton/Wine windows).
-		self.get_window_pid_xres(window_id as Window)
+		self.read_cardinal_prop_by_atom(window_id as Window, self.atoms.net_wm_pid, 0)
 	}
 
 	/// XRes fallback: query X server for the PID of the client owning a window.

@@ -315,6 +315,28 @@ fn get_appid_from_pid(pid: u32) -> u32 {
 	0
 }
 
+/// The PID a process knows itself by: the last `NSpid` entry of
+/// `/proc/<pid>/status`, its PID in its own namespace. A process in the
+/// application sandbox, and the sandboxed Steam with it, see each other by
+/// these numbers, not by the compositor's. 0 when the process is gone.
+fn pid_in_own_namespace(pid: u32) -> u32 {
+	std::fs::read_to_string(format!("/proc/{pid}/status"))
+		.ok()
+		.and_then(|status| own_namespace_pid(&status))
+		.unwrap_or(0)
+}
+
+/// The last `NSpid` entry of a `/proc/<pid>/status` text.
+fn own_namespace_pid(status: &str) -> Option<u32> {
+	status
+		.lines()
+		.find_map(|line| line.strip_prefix("NSpid:"))?
+		.split_whitespace()
+		.next_back()?
+		.parse()
+		.ok()
+}
+
 /// Scan a null-byte-separated cmdline for Steam app ID.
 /// Detects two patterns:
 ///   - `SteamLaunch AppId=<N>` — classic Steam launch
@@ -917,15 +939,17 @@ impl MoonshineCompositor {
 
 	/// Build WindowMetadata from an X11 surface for focus priority decisions.
 	fn x11_surface_metadata(&self, window: &smithay::xwayland::xwm::X11Surface) -> WindowMetadata {
-		// Derive app_id from _NET_WM_PID + process tree lookup.
+		// Derive app_id from the client's PID + process tree lookup.
 		// Gamescope: get_appid_from_pid() walks /proc/<pid>/cmdline
 		// looking for "SteamLaunch AppId=N" in the parent process chain.
 		let pid = self.with_x11_focus(|xf| xf.get_window_pid(window.window_id()));
+		let steam_pid = if pid != 0 { pid_in_own_namespace(pid) } else { 0 };
 		tracing::debug!(
 			target: "focus",
 			window_id = window.window_id(),
 			pid,
-			"x11_surface_metadata: read _NET_WM_PID"
+			steam_pid,
+			"x11_surface_metadata: client PID"
 		);
 		let mut app_id = if pid != 0 { get_appid_from_pid(pid) } else { 0 };
 
@@ -1068,6 +1092,7 @@ impl MoonshineCompositor {
 			outdated_interactive_focus: false,
 			x11_window_id: Some(window.window_id()),
 			pid,
+			steam_pid,
 			transient_for: window.is_transient_for(),
 			skip_taskbar,
 			skip_pager,
@@ -2172,6 +2197,7 @@ impl XdgShellHandler for MoonshineCompositor {
 			.and_then(|client| client.get_credentials(&self.display_handle).ok())
 			.map_or(0, |creds| creds.pid as u32);
 		let app_id = if pid != 0 { get_appid_from_pid(pid) } else { 0 };
+		let steam_pid = if pid != 0 { pid_in_own_namespace(pid) } else { 0 };
 
 		// Read fullscreen state before surface is consumed by new_wayland_window.
 		let fullscreen = surface.with_committed_state(|state| {
@@ -2192,6 +2218,7 @@ impl XdgShellHandler for MoonshineCompositor {
 		let meta = WindowMetadata {
 			app_id,
 			pid,
+			steam_pid,
 			map_sequence: self.map_sequence_counter,
 			geometry: self.output_rect(),
 			fullscreen,
@@ -2757,6 +2784,7 @@ impl XwmHandler for MoonshineCompositor {
 					},
 					smithay::xwayland::xwm::WmWindowProperty::Pid => {
 						meta.pid = new_meta.pid;
+						meta.steam_pid = new_meta.steam_pid;
 						meta.app_id = new_meta.app_id;
 						meta.steam_app_id = new_meta.steam_app_id;
 						meta.steam_legacy_big_picture = new_meta.steam_legacy_big_picture;
@@ -3076,7 +3104,7 @@ impl XwmHandler for MoonshineCompositor {
 #[cfg(test)]
 mod tests {
 	use super::OutputSizeNudge;
-	use super::scan_cmdline_for_app_id;
+	use super::{own_namespace_pid, pid_in_own_namespace, scan_cmdline_for_app_id};
 	use smithay::utils::{Logical, Size};
 
 	const OUTPUT: (i32, i32) = (1920, 1080);
@@ -3139,6 +3167,18 @@ mod tests {
 		// Matching, then leaving fullscreen back to the earlier size.
 		assert!(!nudge.due(output, output, true));
 		assert!(nudge.due(window, output, true));
+	}
+
+	#[test]
+	fn own_namespace_pid_is_the_last_nspid_entry() {
+		let sandboxed = "Name:\tWow.exe\nTgid:\t371234\nPid:\t371234\nNSpid:\t371234\t4912\nPPid:\t1\n";
+		assert_eq!(own_namespace_pid(sandboxed), Some(4912));
+		assert_eq!(own_namespace_pid("Name:\tsh\nNSpid:\t1234\n"), Some(1234));
+		assert_eq!(own_namespace_pid("Name:\tsh\nPid:\t1234\n"), None);
+		assert_eq!(pid_in_own_namespace(std::process::id()), {
+			let status = std::fs::read_to_string("/proc/self/status").unwrap();
+			own_namespace_pid(&status).unwrap()
+		});
 	}
 
 	// ---- cmdline scanning tests (T1) ----

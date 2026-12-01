@@ -1196,6 +1196,102 @@ mod xwayland_tests {
 		window
 	}
 
+	/// The display the sandboxed helper connects to; unset outside that test.
+	const SANDBOXED_DISPLAY: &str = "MOONSHINE_TEST_SANDBOXED_DISPLAY";
+
+	/// A game in the application sandbox: a client in a PID namespace of its
+	/// own (as bwrap gives Steam and its games) whose `_NET_WM_PID` is its PID
+	/// there, below a process launched as Steam launches games. Its window must
+	/// be listed for Steam under that game, with the PID Steam knows it by.
+	/// Steam's window switcher (Battle.net, then World of Warcraft) lists only
+	/// those windows; reading `/proc` at the namespace PID found no game, so
+	/// none were listed.
+	#[test]
+	#[ignore = "needs a GPU render node, Xwayland and unprivileged user namespaces"]
+	fn sandboxed_window_is_focusable_under_its_steam_app() {
+		use std::io::BufRead as _;
+		let (stop, _handles, launched) = launch();
+		let display = format!(":{}", launched.ready().display.xdisplay);
+		// The helper's command line carries Steam's launch marker, like the
+		// reaper above a game; its own PID namespace makes it PID 1 there.
+		let mut helper = std::process::Command::new("unshare")
+			.args(["--user", "--map-current-user", "--pid", "--fork", "--"])
+			.arg(std::env::current_exe().unwrap())
+			// libtest names a test by its path without the crate.
+			.arg(format!(
+				"{}::sandboxed_window_helper",
+				module_path!().split_once("::").unwrap().1
+			))
+			.args(["SteamLaunch", "AppId=4242"])
+			.args(["--exact", "--ignored", "--nocapture", "--test-threads=1"])
+			.env(SANDBOXED_DISPLAY, &display)
+			.stdin(std::process::Stdio::piped())
+			.stdout(std::process::Stdio::piped())
+			.spawn()
+			.expect("unshare");
+		let mut output = std::io::BufReader::new(helper.stdout.take().unwrap())
+			.lines()
+			.map_while(Result::ok);
+		let (window, pid) = output
+			.by_ref()
+			.find_map(|line| {
+				// libtest prints "test <name> ... " on the same line first.
+				let (_, rest) = line.split_once("sandboxed window ")?;
+				let (window, pid) = rest.split_once(" pid ")?;
+				Some((window.parse::<u32>().ok()?, pid.parse::<u32>().ok()?))
+			})
+			.expect("the helper's window");
+		assert_eq!(pid, 1, "the helper runs in a PID namespace of its own");
+
+		let (conn, screen_num) = x11rb::connect(Some(&display)).unwrap();
+		let root = conn.setup().roots[screen_num].root;
+		let atom = conn
+			.intern_atom(false, b"GAMESCOPE_FOCUSABLE_WINDOWS")
+			.unwrap()
+			.reply()
+			.unwrap()
+			.atom;
+		let focusable = || -> Vec<u32> {
+			conn.get_property(false, root, atom, AtomEnum::ANY, 0, 1024)
+				.unwrap()
+				.reply()
+				.ok()
+				.and_then(|reply| reply.value32().map(Iterator::collect))
+				.unwrap_or_default()
+		};
+		let listed = wait_until(|| focusable().chunks(3).any(|entry| entry == [window, 4242, pid]));
+		assert!(listed, "GAMESCOPE_FOCUSABLE_WINDOWS = {:?}", focusable());
+
+		// Read the helper's output to its end: libtest reports there as it exits.
+		drop(helper.stdin.take());
+		output.for_each(drop);
+		assert!(helper.wait().unwrap().success());
+		drop(conn);
+		shut_down(stop);
+	}
+
+	/// Run by `sandboxed_window_is_focusable_under_its_steam_app` inside its PID
+	/// namespace; returns at once anywhere else.
+	#[test]
+	#[ignore = "helper of sandboxed_window_is_focusable_under_its_steam_app"]
+	fn sandboxed_window_helper() {
+		let Ok(display) = std::env::var(SANDBOXED_DISPLAY) else {
+			return;
+		};
+		let (conn, screen_num) = x11rb::connect(Some(&display)).unwrap();
+		let root = conn.setup().roots[screen_num].root;
+		let pid = std::process::id();
+		let window = map_fullscreen(&conn, root, &[(b"_NET_WM_PID", pid)]);
+		// Flushed at once: the test reads it while this keeps running.
+		let mut out = std::io::stdout().lock();
+		std::io::Write::write_all(&mut out, format!("sandboxed window {window} pid {pid}\n").as_bytes()).unwrap();
+		std::io::Write::flush(&mut out).unwrap();
+		drop(out);
+		// Keep the window until the test closes stdin.
+		let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+		drop(conn);
+	}
+
 	/// The Grim Dawn sequence observed on hardware: the Steam overlay takes
 	/// keyboard focus (`STEAM_INPUT_FOCUS=1`), the deactivated Wine game asks
 	/// to be iconic, and Steam hides the overlay again without changing the

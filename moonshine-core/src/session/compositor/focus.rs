@@ -156,8 +156,14 @@ pub(crate) struct WindowMetadata {
 	/// X11 window ID of this window (None for Wayland-only windows).
 	pub x11_window_id: Option<u32>,
 
-	/// Owning client PID (0 when unknown).
+	/// Owning client PID in the compositor's PID namespace, for `/proc` (0 when
+	/// unknown).
 	pub pid: u32,
+
+	/// The same process's PID as it and Steam see it: in the application
+	/// sandbox's PID namespace it differs from `pid`. Published to Steam in
+	/// `GAMESCOPE_FOCUSABLE_WINDOWS`; 0 when unknown (then `pid` is published).
+	pub steam_pid: u32,
 
 	/// X11 window ID of the transient-for parent (None = no parent).
 	pub transient_for: Option<u32>,
@@ -667,8 +673,10 @@ pub(crate) fn steam_focus_contract(
 /// game's windows appears here: without its entry a native Wayland game
 /// stays behind Steam's UI. Native windows are therefore listed with their
 /// compositor ID ([`WindowMetadata::steam_window_id`]) and Wayland client PID.
+/// The PID is the one Steam knows the process by ([`WindowMetadata::steam_pid`]).
 pub(crate) fn focusable_window(meta: &WindowMetadata) -> [u32; 3] {
-	[meta.steam_window_id(), meta.app_id, meta.pid]
+	let pid = if meta.steam_pid != 0 { meta.steam_pid } else { meta.pid };
+	[meta.steam_window_id(), meta.app_id, pid]
 }
 
 /// Whether a Wayland `xdg-activation` request may choose the focus window.
@@ -1057,6 +1065,23 @@ mod tests {
 		assert_eq!(contract.window, 0x8000_0003);
 		assert_eq!(contract.window, native_game_meta().steam_window_id());
 		assert_eq!(focusable_window(&game), [0x8000_0003, NATIVE_GAME_APP, 4242]);
+	}
+
+	/// In the application sandbox Steam and the game share a PID namespace of
+	/// their own: Steam knows the game by its PID there, not the compositor's.
+	#[test]
+	fn focusable_window_names_the_pid_steam_knows() {
+		let sandboxed = WindowMetadata {
+			pid: 371_234,
+			steam_pid: 4912,
+			..native_game_meta()
+		};
+		assert_eq!(focusable_window(&sandboxed), [0x8000_0003, NATIVE_GAME_APP, 4912]);
+		let unknown = WindowMetadata {
+			steam_pid: 0,
+			..sandboxed
+		};
+		assert_eq!(focusable_window(&unknown), [0x8000_0003, NATIVE_GAME_APP, 371_234]);
 	}
 
 	#[test]
