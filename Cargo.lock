@@ -2613,7 +2613,6 @@ dependencies = [
  "xcursor",
  "yaml_serde",
  "zbus",
- "zvariant",
 ]
 
 [[package]]
