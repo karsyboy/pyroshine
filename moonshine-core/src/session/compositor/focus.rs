@@ -184,6 +184,12 @@ pub(crate) struct WindowMetadata {
 	pub requested_width: u32,
 	pub requested_height: u32,
 
+	/// The size the client gave its window (when mapping it or in a
+	/// `ConfigureRequest`) while that size exceeded the output. A window held
+	/// at the output size keeps this size instead; see
+	/// `fill_output_geometry`.
+	pub size_above_output: Option<smithay::utils::Size<i32, smithay::utils::Logical>>,
+
 	/// `_WINE_HWND_STYLE` bits (0 when unset).
 	pub hwnd_style: u32,
 

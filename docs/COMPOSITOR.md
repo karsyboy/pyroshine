@@ -225,6 +225,22 @@ them past the output and crop them. External overlays are drawn unscaled.
 Absolute and relative pointer input, and the cursor, use the transform of the
 pointer focus window, so they follow the overlay while it takes input.
 
+A focused fullscreen game (and Steam Big Picture) is held at the output size, so
+a game below the stream's resolution re-renders at it or is fitted up. A game
+whose window asks for a size wider or taller than the stream (when it maps or in
+a `ConfigureRequest`) keeps that size instead: it would otherwise go on drawing
+at its own resolution into the smaller window, and only the top-left part of
+each frame would reach the stream. While it is the focus window, the output
+scale drops below the configured `output_scale` until the logical output, and so
+XWayland's screen, covers the game; the game is centered in it, and the whole
+scene is rendered down into the unchanged stream resolution. A larger window
+alone is not enough, because Xwayland clamps the pointer to its screen. This
+mirrors gamescope's separate nested and output resolutions. A request back at or
+below the stream size, or focus moving to another window, restores the
+configured scale, and capture reports the game as `scaling` meanwhile. A client
+resuming at a resolution that covers the game drops the recorded size, so the
+game follows the output again from then on.
+
 Passive notifications are excluded from primary focus, dropdown selection, and
 pointer hit testing. Mapping, updating, or unmapping one changes the video scene
 but does not reapply unchanged input targets. Compositor-owned root properties
@@ -429,7 +445,11 @@ the overlay, `input_focus_window_is_raised_in_the_x_stack` requires the X pointe
 to be over the overlay while it is the input focus and over the game again after
 it closes, `steam_overlay_over_a_smaller_window_keeps_its_own_scale` requires
 pointer input to map 1:1 onto a full-size overlay above a fitted 640x480 game
-and through the game's transform again once it closes, and
+and through the game's transform again once it closes,
+`fullscreen_game_above_the_stream_resolution_is_fitted_not_cropped` requires a
+fullscreen game larger than the stream to keep its size, XWayland's screen to
+cover it, pointer input to reach its far corner, and a smaller request to restore
+the output size, and
 `x11_errors_on_destroyed_focus_windows_are_not_fatal` requires asynchronous X
 errors from vanished windows to leave the process running:
 
