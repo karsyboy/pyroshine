@@ -8,235 +8,221 @@
 </p>
 
 Pyroshine is a Linux game-streaming server based on
-[Moonshine](https://github.com/hgaiser/moonshine). It streams games to
-[Moonlight](https://moonlight-stream.org/) and
-[Pyrolight](https://github.com/karsyboy/pyrolight) in a separate session,
-so your local desktop stays usable. A monitor or desktop login is optional.
-On a Steam Deck, [PyroDeck](https://github.com/karsyboy/pyrodeck) launches
-streams from your Steam library.
+[Moonshine](https://github.com/hgaiser/moonshine). It runs each game in its
+own hidden session on the host and streams it to
+[Moonlight](https://moonlight-stream.org/) or
+[Pyrolight](https://github.com/karsyboy/pyrolight). Your desktop stays usable
+while you stream, and the host needs no monitor or desktop login. On a Steam
+Deck, [PyroDeck](https://github.com/karsyboy/pyrodeck) starts streams from
+your Steam library.
 
-- Hardware H.264, HEVC, and AV1 encoding for Moonlight-compatible clients.
-- GPU PyroWave encoding in 4:2:0 and 4:4:4, SDR and HDR10, for Pyrolight.
-- [Native HDR](docs/NATIVE_PRESENTATION.md) with compatible games and clients.
-- VRR capture that follows the game's frame timing when Pyrolight requests it.
-- Keyboard, mouse, touch, pen, controllers, haptics, and surround audio.
-- Native model support for Xbox Elite, classic Steam Controller, Steam Deck,
-  and DualSense Edge with matching Pyrolight clients; see
-  [controller support and limits](docs/NATIVE_CONTROLLERS.md).
-- A [web management interface](docs/MANAGEMENT.md) for pairing, settings,
-  clients, stream status, session history and diagnostics, the same on a
-  desktop or a headless server, plus an optional desktop tray.
-
-PyroWave is an intra-only wavelet codec designed for high-bandwidth local
-networks. Select it explicitly in Pyrolight; Moonlight clients use the
-standard codecs.
+- H.264, HEVC and AV1 hardware encoding for any Moonlight-compatible client.
+- PyroWave, a high-bandwidth wavelet codec for Pyrolight on a fast local
+  network, in 4:2:0 or 4:4:4, SDR or HDR10.
+- [Native HDR](docs/NATIVE_PRESENTATION.md), and VRR capture when Pyrolight
+  asks for it.
+- Keyboard, mouse, touch, pen, controllers with haptics, and surround sound.
+  Xbox Elite, Steam Controller, Steam Deck and DualSense Edge stream as
+  themselves with Pyrolight ([details](docs/NATIVE_CONTROLLERS.md)).
+- A [web interface](docs/MANAGEMENT.md) for pairing, settings, applications,
+  stream status and diagnostics, which also streams to a browser. A tray icon
+  appears while you are signed in to a desktop.
 
 ## Requirements
 
-- Linux with systemd. Prebuilt packages and portable releases require
-  **x86_64 and glibc 2.39 or later**; see
-  [platform compatibility](docs/INSTALLATION.md#platform-compatibility).
-- A GPU and driver with EGL/GBM capture and Vulkan DMA-BUF import on the same
-  GPU. See [GPU compatibility](docs/GPU_COMPATIBILITY.md); the healthcheck
-  below verifies your setup.
-- For H.264, HEVC, and AV1, a hardware encoder: Vulkan Video, VA-API (Intel
-  GPUs need `intel-media-driver`), or NVENC. Without one, the host streams
-  PyroWave to Pyrolight only.
-- bubblewrap (`bwrap`), with unprivileged user namespaces allowed: every Game
-  Mode application runs in a sandbox that shows it only the stream's gamepads.
-  Packages depend on it; on Ubuntu the `.deb` adds the AppArmor profile it
-  needs ([details](docs/CONFIGURATION.md#sandbox)).
-- Native Steam at `/usr/bin/steam` for the default applications. Install Steam
-  and your games separately; other launchers and Flatpak Steam need
-  [configuration](docs/TIPS.md#steam-or-games-are-missing).
-- Moonlight 6.0 or later, or Pyrolight, on a trusted LAN or VPN. Allow the
-  [streaming ports](docs/INSTALLATION.md#network-and-firewall) through the host
-  firewall; keep them off the public internet.
+- **System:** x86_64 Linux with systemd and **glibc 2.39 or newer** for the
+  prebuilt releases (check with `getconf GNU_LIBC_VERSION`). Older systems
+  need a [source build](CONTRIBUTING.md#manually-building-the-app).
+- **GPU:** one GPU that both captures and encodes. For H.264/HEVC/AV1 it needs
+  a hardware encoder; Intel GPUs also need `intel-media-driver`. A GPU without
+  one can still stream PyroWave to Pyrolight. The health check in
+  [step 2](#2-start) tells you what your GPU supports; see
+  [GPU compatibility](docs/GPU_COMPATIBILITY.md).
+- **Steam:** native Steam installed at `/usr/bin/steam` by the user who will
+  stream. Flatpak Steam and other launchers work after
+  [a configuration change](docs/TIPS.md#steam-or-games-are-missing).
+- **Client:** Moonlight 6.0 or newer, or Pyrolight, on a trusted LAN or VPN.
 
-PyroWave additionally requires Pyrolight and a hardware Vulkan GPU that passes
-Pyroshine's PyroWave probe. Its matching encoder library is included in releases.
-HDR needs a compatible game, GPU profile, client, and display; VRR presentation
-needs Pyrolight and a VRR display. Both are optional.
+PyroWave additionally needs Pyrolight and a hardware Vulkan GPU on both ends.
+HDR needs a compatible game, client and display. Both are optional. The full
+list is in [platform compatibility](docs/INSTALLATION.md#platform-compatibility).
 
 ## Installation
 
-Download the file for your system from the
-[releases page](https://github.com/karsyboy/pyroshine/releases), or use the
-pacman repository on Arch Linux / CachyOS:
+Pick the row for your host, then follow the [quick start](#quick-start).
 
-| System | Download | Install |
+| Host | How to install | Notes |
 | --- | --- | --- |
-| Arch Linux / CachyOS (pacman repository) | `pyroshine-bin` | Add the [`[pyrowave]` repository](https://github.com/karsyboy/pyrowave-packages#setup), then `sudo pacman -Syu pyroshine-bin` |
-| Arch Linux / CachyOS | `pyroshine-*.pkg.tar.zst` | `sudo pacman -U ./pyroshine-[0-9]*.pkg.tar.zst` |
-| Debian / Ubuntu | `pyroshine_*.deb` | `sudo apt install ./pyroshine_*.deb` |
-| Fedora / RHEL | `pyroshine-*.rpm` | `sudo dnf install ./pyroshine-[0-9]*.rpm` |
-| Any of these, SteamOS / other Linux | `pyroshine-install.sh` | Picks the method for your system; see the [install script guide](docs/INSTALLATION.md#install-script-and-steamos) |
-| NixOS | Flake / service module | Follow the [NixOS guide](docs/NIXOS.md) |
+| Arch Linux, CachyOS | [`[pyrowave]` pacman repository](#1-install) | Updates arrive with `sudo pacman -Syu`. |
+| Debian, Ubuntu, Fedora, RHEL | [Release package](#1-install) | Or use the install script, which picks the package for you. |
+| Fedora Atomic (Bazzite, Silverblue, Kinoite) | [Install script](docs/INSTALLATION.md#install-script-and-steamos) | Reboot after installing, before step 2. |
+| SteamOS and other distributions | [Install script](docs/INSTALLATION.md#install-script-and-steamos) | Installs to `/opt/pyroshine`; run in Desktop Mode. |
+| Any host without a desktop login | One of the above, plus [headless setup](docs/INSTALLATION.md#headless-setup) | Needed for logged-out streaming and gamepads. |
+| NixOS | [NixOS guide](docs/NIXOS.md) | Uses the `moonshine` command and `moonshine.service`. |
 
-Every installation is one package with the server, its web management
-interface and a desktop tray: while you are signed in to a desktop, the
-service shows a status icon with pairing notifications; on a headless host it
-skips it. Nothing needs GTK, WebKitGTK or Node.js.
-
-- Native packages install the server, PyroWave library, service, and device
-  permissions. They do not start the server or configure the firewall.
-- Package availability does not guarantee compatibility with older distribution
-  releases. Check the glibc baseline above before installing.
-- Each release includes `SHA256SUMS` for checking downloads.
-- To upgrade, install the newer release the same way, or run `sudo pacman -Syu`
-  with the repository, then restart the service; this ends active streams. See
-  [upgrades](docs/INSTALLATION.md#upgrades-and-configuration).
+Every installation includes the server, the web interface and the tray. It
+does not start the server or open the firewall. Upgrades and every other
+method are in the [installation guide](docs/INSTALLATION.md).
 
 ## Quick start
 
-These steps assume a native package installation. Run commands on the host as
-the user who owns your Steam library. Portable and NixOS installations use
-the commands in their installation guides.
+Run each command **on the host, as the user who owns your Steam library**
+(the streaming user). Do not run Pyroshine as root; commands that need root
+start with `sudo`.
 
 ### 1. Install
 
-Install the server using the [installation options above](#installation).
-Install Steam and your games as the same user before starting Pyroshine.
+1. Install Steam and at least one game as the streaming user.
+2. Install Pyroshine for your system:
+
+   - **Arch Linux / CachyOS:** add the
+     [`[pyrowave]` repository](https://github.com/karsyboy/pyrowave-packages#setup),
+     then run:
+
+     ```sh
+     sudo pacman -Syu pyroshine-bin
+     ```
+
+   - **Debian / Ubuntu / Fedora / RHEL:** download your package from the
+     [releases page](https://github.com/karsyboy/pyroshine/releases), then
+     run one of these in the download folder:
+
+     ```sh
+     sudo apt install ./pyroshine_*.deb
+     ```
+
+     ```sh
+     sudo dnf install ./pyroshine-[0-9]*.rpm
+     ```
+
+   - **Fedora Atomic, SteamOS and other distributions:** follow the
+     [install script guide](docs/INSTALLATION.md#install-script-and-steamos),
+     then come back to step 2.
+
+3. On a headless host, complete the
+   [headless setup](docs/INSTALLATION.md#headless-setup) now.
 
 ### 2. Start
 
-For headless use, keep the user's session alive while logged out and grant
-access to gamepad devices:
+1. Check the host before starting the server:
 
-```sh
-sudo loginctl enable-linger "$USER"
-sudo usermod -aG input "$USER"
-```
+   ```sh
+   pyroshine "$HOME/.config/moonshine/config.toml" healthcheck
+   ```
 
-Log out and back in after changing groups; reboot if the user manager retains
-old groups. A normal desktop session with working device permissions does not
-need these headless steps.
+   After a portable install (SteamOS and other `/opt` installs), use
+   `/opt/pyroshine/start-pyroshine.sh` wherever this guide says `pyroshine`:
+   it finds the bundled PyroWave library.
 
-Run the healthcheck **before starting the server**; it checks the configured
-ports and reports conflicts if the server is already running:
+   Success ends with **Health checks passed**. **WARN** lines for **Gamepad
+   isolation**, **uinput proxy** or **Sleep inhibit** are expected here: they
+   need the `pyroshine` group, which the service adds. Fix any **FAIL** line with
+   [healthcheck troubleshooting](docs/TIPS.md#healthcheck-fails). The first
+   run also creates `~/.config/moonshine/config.toml` with Steam already set up.
 
-```sh
-pyroshine "$HOME/.config/moonshine/config.toml" healthcheck
-```
+2. Start the service and have it start at boot:
 
-Fix any `FAIL` results using [healthcheck troubleshooting](docs/TIPS.md#healthcheck-fails),
-then start the service:
+   ```sh
+   sudo systemctl enable --now "pyroshine@$USER"
+   ```
 
-```sh
-sudo systemctl enable --now "pyroshine@$USER"
-systemctl status "pyroshine@$USER" --no-pager
-journalctl -u "pyroshine@$USER" -b -n 60 --no-pager
-```
+3. Confirm it is ready:
 
-Expect **active (running)** and **Pyroshine is ready and waiting for connections.**
-Fresh configurations include Steam and Steam library scanning automatically.
+   ```sh
+   journalctl -u "pyroshine@$USER" -b -n 60 --no-pager
+   ```
+
+   Look for **Pyroshine is ready and waiting for connections.** Use
+   `sudo journalctl` if you are not allowed to read the journal.
+
+4. Allow the [streaming ports](docs/INSTALLATION.md#network-and-firewall)
+   through the host's firewall, from your LAN or VPN only.
 
 ### 3. Set up the web interface
 
-Pyroshine serves its management interface at <http://127.0.0.1:47990/> on the
-host. Choose the administrator password once with a setup code:
+1. Get a one-time setup code:
 
-```sh
-pyroshine web setup
-```
+   ```sh
+   pyroshine web setup
+   ```
 
-Open the printed address, enter the code and a password. On a desktop, the
-**Pyroshine** menu entry or the tray opens the same page. On a headless host,
-forward the port from your computer first and open the address there:
+2. Open <http://127.0.0.1:47990/> in a browser on the host. On a headless
+   host, first run `ssh -N -L 47990:127.0.0.1:47990 user@host` on your own
+   computer and open the same address there.
+3. Enter the code and choose an administrator password. The **Home** page
+   appears.
 
-```sh
-ssh -L 47990:127.0.0.1:47990 user@host
-```
-
-See [the web interface guide](docs/MANAGEMENT.md) for details and remote access.
+Later, open the page from the **Pyroshine** application-menu entry or the
+tray icon. See [the web interface guide](docs/MANAGEMENT.md#sign-in) for
+password resets and remote access.
 
 ### 4. Pair
 
-Select the host in Moonlight or Pyrolight to start pairing. In the web
-interface, open **Clients** (or the tray's pairing notification), verify the
-requester, enter the client's PIN, and select **Pair**. Wait for the device
-under **Paired clients** and the application list on the client.
+1. In Moonlight or Pyrolight, select the host. If it is not listed, add the
+   host's LAN or VPN address (`hostname -I` shows it). The client shows a PIN.
+2. In the web interface, open **Clients**. The request appears there. On a
+   desktop, the tray also shows a notification that opens it.
+3. Check that the request is from your device, enter the PIN and select
+   **Pair**.
 
-To pair from a terminal instead, run this on the host or in an SSH terminal as
-the streaming user, without sudo:
-
-```sh
-pyroshine pair
-```
-
-Start pairing in the client, verify and confirm the requester in the terminal,
-and enter the client's PIN when prompted. Wait for **Device paired**.
-
-If the host is missing, add its LAN or VPN IP manually in the client. Run
-`hostname -I` on the host to find its addresses.
+Pairing worked when the device is listed under **Paired clients** and the
+client shows the host's applications. No browser? Run `pyroshine pair` instead
+([terminal pairing](docs/MANAGEMENT.md#pair-from-a-terminal)).
 
 ### 5. Play
 
-Quit Steam on the host's local desktop first. In Moonlight or Pyrolight,
-select **Steam** or an installed game and sign in if needed.
+1. Quit Steam on the host's desktop, if it is running.
+2. In the client, select **Steam** or a game.
 
-Installed and removed games appear in clients' lists on their own. Add other
-applications on the web interface's **Applications** page or follow the
-[configuration guide](docs/CONFIGURATION.md#application). Saved settings and
-applications apply after a restart, which ends active streams: choose
-**Restart now** in the web interface, or run:
-
-```sh
-sudo systemctl restart "pyroshine@$USER"
-```
+Games you install or remove appear in the client's list on their own. To add
+other applications, use the web interface's **Applications** page. Saved
+settings and new manual applications apply after a restart, which ends any
+active stream: select **Restart now** in the web interface.
 
 ## Streaming with PyroWave
 
-1. Pair Pyrolight with the host using the steps above.
-2. In Pyrolight's **Settings**, select **PyroWave** as the **Video codec**.
-   The option appears when the client's GPU passes its decoder probe.
-3. Start with SDR and 4:2:0. Enable **HDR** or **YUV 4:4:4** when the host,
-   game, and client support the selected mode.
-4. Use **Calibrate network bandwidth** in Pyrolight to choose a bitrate your
-   network can sustain. PyroWave needs much more bandwidth than standard codecs.
+1. Pair Pyrolight as above.
+2. In Pyrolight's **Settings**, set **Video codec** to **PyroWave**. The
+   option appears when the client's GPU can decode it.
+3. Start with SDR and 4:2:0. Turn on **HDR** or **YUV 4:4:4** once that works.
+4. Run **Calibrate network bandwidth** in Pyrolight to pick a bitrate your
+   network can carry. PyroWave needs far more bandwidth than the standard
+   codecs.
 
-Unsupported modes fail with an error instead of silently changing codecs.
-See the [Pyrolight streaming guide](https://github.com/karsyboy/pyrolight#streaming-with-pyrowave)
-for client settings and bitrate guidance.
+If the host cannot stream the chosen mode, the stream fails with an error
+instead of switching codecs. See the
+[Pyrolight streaming guide](https://github.com/karsyboy/pyrolight#streaming-with-pyrowave)
+for client settings and the
+[PyroWave bitrate tip](docs/TIPS.md#stop-high-pyrowave-bitrates-from-losing-frames-on-the-host)
+for links of 1 Gb/s and faster.
 
 ## Troubleshooting
 
-- **Host missing or connection fails:** check the service's ready message,
-  add the host IP manually, and verify the
-  [firewall ports](docs/INSTALLATION.md#network-and-firewall).
-- **Server fails to start:** read the service log above, then follow
-  [healthcheck troubleshooting](docs/TIPS.md#healthcheck-fails). Stop a running
-  server before repeating the standalone healthcheck.
-- **Pairing does not finish:** retry with a fresh request and PIN. If no
-  notification appears, open **Clients** in the web interface. See
-  [pairing help](docs/TIPS.md#pairing-does-not-complete).
-- **Steam opens locally or the client reports 503:** quit the host's desktop
-  Steam before launching streamed Steam. See the
-  [Steam workaround](docs/TIPS.md#close-a-desktop-steam-before-streaming-steam).
-- **Gamepads do not work when logged out:** check
-  [headless setup](docs/INSTALLATION.md#headless-setup) and
-  [input permissions](docs/TIPS.md#keyboard-mouse-or-gamepads-do-not-work).
-- **PyroWave is unavailable:** check the host's healthcheck or the web
-  interface's **Logs → Diagnostics**, use matching server/client releases, and compare with
-  H.264, HEVC, or AV1 to isolate codec-specific issues.
+| Symptom | Start here |
+| --- | --- |
+| The client cannot find or reach the host | [Host not found](docs/TIPS.md#host-not-found-or-connection-fails) |
+| The service does not start | [Healthcheck fails](docs/TIPS.md#healthcheck-fails) |
+| Pairing does not finish | [Pairing does not complete](docs/TIPS.md#pairing-does-not-complete) |
+| Steam opens on the host, or the client says Steam is already running | [Close desktop Steam](docs/TIPS.md#close-a-desktop-steam-before-streaming-steam) |
+| Gamepads do not work | [Input troubleshooting](docs/TIPS.md#keyboard-mouse-or-gamepads-do-not-work) |
+| A launch or stream fails with an error | [Why a launch failed](docs/TIPS.md#read-why-a-launch-or-stream-failed) |
+| PyroWave is not offered | [PyroWave unavailable](docs/TIPS.md#pyrowave-is-not-offered) |
 
-When [reporting a bug](https://github.com/karsyboy/pyroshine/issues), include the
-release, OS, GPU and driver, client version, stream settings, and host and client
-logs. Capture host logs with `journalctl -u "pyroshine@$USER" -b --no-pager`;
-use `sudo journalctl` if access is denied. See
-[application logs](docs/TIPS.md#debug-a-failing-application) for game launch failures.
+When you [report a bug](https://github.com/karsyboy/pyroshine/issues), attach
+a support bundle: run `pyroshine diag` as the streaming user, or use
+**Logs → Diagnostics → Save support bundle**
+([details](docs/TIPS.md#collect-a-support-bundle)). Also say which client and
+stream settings you used.
 
 ## Documentation
 
-- [Installation, headless setup, networking, and upgrades](docs/INSTALLATION.md)
-- [Web interface and tray](docs/MANAGEMENT.md)
+- [Installation, headless setup, firewall and upgrades](docs/INSTALLATION.md)
+- [Web interface, pairing and the tray](docs/MANAGEMENT.md)
+- [Troubleshooting and recipes](docs/TIPS.md)
 - [Configuration reference](docs/CONFIGURATION.md)
-- [Troubleshooting and application recipes](docs/TIPS.md)
-- [Security administration and recovery](docs/SECURITY_ADMINISTRATION.md)
-- [NixOS installation](docs/NIXOS.md)
-- [Native HDR and presentation](docs/NATIVE_PRESENTATION.md)
+- [NixOS](docs/NIXOS.md)
 - [All documentation](docs/README.md)
-- [Building, testing, and releasing](CONTRIBUTING.md)
+- [Building, testing and releasing](CONTRIBUTING.md)
 
 ## AI-assisted development
 

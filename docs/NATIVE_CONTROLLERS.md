@@ -151,7 +151,9 @@ Compare local Inputtino changes with upstream before updating; preserve the
 workspace's patch of only inputtino-sys and the existing Nix source inclusion.
 The Valve adapter has no new dependency or packaging permission requirement.
 
-## Automated validation
+## Validation
+
+### Automated validation
 
 Run the workspace checks in [CONTRIBUTING](../CONTRIBUTING.md#validation), including
 locked build/test/clippy and fmt. Input tests include model/fallback policies,
@@ -174,7 +176,7 @@ and ordinary-button isolation. Common-c tests verify capability values, arrival,
 touch and input sizes/offsets, byte order, old masks and all four high button bits.
 Run their CMake suites from Pyrolight as documented in its contributor guide.
 
-## Physical and Steam acceptance
+### Physical and Steam acceptance
 
 Record host/client revisions, kernel, SDL runtime, Steam version, model,
 connection transport and active controller profile. Automated tests do not complete

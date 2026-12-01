@@ -1,7 +1,7 @@
 # Pairing, identity and revocation
 
 Pair using the [web interface](MANAGEMENT.md#pair-a-client) or
-[`pyroshine pair`](INSTALLATION.md#pair-from-a-terminal). Both approve through
+[`pyroshine pair`](MANAGEMENT.md#pair-from-a-terminal). Both approve through
 the server's management operations, using the exact pending request token and
 the PIN shown by the client. The CLI waits for that request's completion;
 accepted PIN submission alone is not proof of trust.

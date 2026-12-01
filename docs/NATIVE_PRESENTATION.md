@@ -299,7 +299,7 @@ Both searches should have no matching activation/library entries. Loader
 enumeration can find a leftover host installation without loading it; remove
 that obsolete installation using the migration steps. Package contents must
 contain neither the library nor its manifests. Inspect the actual game process
-when a launcher owns the unit's main PID.
+when a launcher (such as Steam) is the sandbox's first child.
 
 ### E/F — Steam and previous failures
 

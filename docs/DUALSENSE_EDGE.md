@@ -47,7 +47,9 @@ native `inputtino-sys` backend. See [local patch maintenance](../vendor/inputtin
 before changing identity/report layouts. Client normalization, wire flags, host
 routing, virtual HID identity and Steam Input must agree end to end.
 
-## Automated checks
+## Validation
+
+### Automated checks
 
 From the client repository:
 
@@ -91,7 +93,7 @@ DualSense suppression, ordinary-button isolation, common report size and offsets
 Rust tests cover standard/Edge/unknown metadata, emulation policy and high-bit
 packet decoding, and preservation/release of Edge bits through hold-to-Home timers. Native sources are rebuilt when the local patch changes.
 
-## Physical and Steam acceptance procedure
+### Physical and Steam acceptance procedure
 
 1. Install the new client and host with the protocol header update. Keep the
    host's existing uinput/UHID/hidraw permissions and modules configured. Set
@@ -145,7 +147,7 @@ packet decoding, and preservation/release of Edge bits through hold-to-Home time
     DualSense, Xbox and Nintendo controller. Also exercise new-client/old-host and
     old-client/new-host combinations for baseline compatibility.
 
-## Validation boundary
+### Validation boundary
 
 Automated tests/builds cannot establish physical USB/Bluetooth delivery, Steam's
 identification, feedback or reconnect behavior. Perform the acceptance checks on

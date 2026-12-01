@@ -4,7 +4,7 @@ Which GPUs and drivers Pyroshine can stream from, what each one encodes, and
 how that is decided and checked. The capture GPU is also the encode GPU:
 Pyroshine never copies frames to another GPU or through the CPU. For how the
 capture device is selected and verified, see
-[architecture](ARCHITECTURE.md#startup-and-capability-advertisement); for what
+[how profiles are probed](#how-profiles-are-probed); for what
 each codec and format does, see the [capability inventory](CAPABILITIES.md).
 
 ## Encoders
@@ -42,6 +42,53 @@ A profile is advertised only when the startup probe created its encoder with
 the stream's constant-bitrate configuration on the capture GPU (VA-API and
 NVENC also encode one frame) and the converter's color self-check passed for
 that encoder's input format; nothing is inferred from the GPU vendor or name.
+
+## How profiles are probed
+
+The startup probe (`gpu.rs`, `healthcheck.rs` `check_codecs`) decides what
+the host advertises. Paths are relative to `moonshine-core/src/`.
+
+Advertised codecs and HDR come from encoder and profile probes, not from finding
+a library or extension name:
+
+- `gpu.rs` selects the Vulkan device by the opened capture node and independently
+  verifies it matches the GBM/EGL render node
+  used for capture (`VK_EXT_physical_device_drm`, with the complete PCI address
+  as a fallback). An unresolvable or mismatched identity advertises no codec,
+  HDR or DMA-BUF capability and prevents launch. No cross-device
+  capture-to-encode path exists. The context does not require Vulkan Video
+  encode: a GPU without it (Intel Xe2 and newer under Mesa, or any driver that
+  lacks the encode extensions) gets a compute-only context on the same device,
+  so capture, import, PyroWave and the VA-API/NVENC encoders work and no
+  Vulkan Video profile is advertised. Encode support counts only when the driver exposes
+  `VK_KHR_video_queue` and `VK_KHR_video_encode_queue` with a video encode
+  queue, and the probe records why each missing codec is unavailable.
+- The compositor publishes the verified, shared `VideoContext` before it reports
+  ready. Conventional encoding, DMA-BUF import and PyroWave device matching use
+  that context for the whole session, including reconnects.
+- A conventional codec bit is set only after creating its exact profile with
+  constant-bitrate rate control on one of the encoders `stream.video.encoder`
+  allows, tried in the order Vulkan Video (Pixelforge), VA-API, NVENC (a
+  profile without CBR, such as ANV's Gen12 encoder, is not usable; VA-API and
+  NVENC also encode one frame), and after the stream converter's known-answer
+  self-check passes for the input format that encoder takes (NV12, P010,
+  YUV444, YUV444P10, or packed XYUV/Y410 for VA-API and NVENC 4:4:4), on the
+  configured conversion queue. The chosen encoder of each profile is recorded
+  (`EncoderTable`) and used by every stream of that profile until restart. A GPU that converts with
+  wrong colors keeps those profiles unadvertised and reports a **Color
+  conversion** warning, or a failure when no profile remains. Stream setup runs
+  the same self-check and stops the stream with a color-conversion cause
+  instead of sending corrupted video. PyroWave bits are set only after loading
+  the pinned C API, matching the Vulkan device and creating each SDR/HDR
+  encoder. A missing or incompatible PyroWave library leaves the conventional
+  codecs available.
+- Every probed profile keeps its result: the health check lists the profiles
+  not offered with their reasons, and `moonshine-bench --capabilities` reports
+  the driver, Vulkan Video encode support and each profile's reason.
+- A stream's encoder bitrate is the negotiated bitrate limited to the
+  profile's maximum (`maxBitrate`; 120 Mbps for H.264/HEVC on an RTX 3080),
+  logged when it applies; Pixelforge rejects a rate-control mode or bitrate
+  the profile does not support instead of passing it to the driver.
 
 ## Support by GPU
 

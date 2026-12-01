@@ -410,7 +410,7 @@ focus/lifetime events change its contents.
 
 Foreground tests cover metadata fallbacks, deduplicated publication, missing
 metadata, session lifetime/reconnect isolation, DTO compatibility, private
-D-Bus `GetSession`/`SessionChanged` updates without lifecycle changes, dashboard
+D-Bus `GetSession`/`SessionChanged` updates without lifecycle changes, Home page
 rendering and tray fallback. The ignored
 `foreground_follows_primary_focus_titles_and_window_lifetime` XWayland test
 checks game/launcher transitions, title updates, notification/overlay input
@@ -459,11 +459,11 @@ cargo test -p moonshine-core --all-features --lib -- --ignored xwayland_tests
 
 ### Hardware acceptance
 
-For foreground reporting, run these checks with the web interface's dashboard open. They
+For foreground reporting, run these checks with the web interface's **Home** page open. They
 require a GPU host, Moonlight, Steam and a game; automated metadata tests do not
 establish real game behavior:
 
-1. Launch the **Steam** Moonlight entry. Confirm the dashboard/tray report Steam
+1. Launch the **Steam** Moonlight entry. Confirm **Home** and the tray report Steam
    and Session details retain its Moonlight name and application ID.
 2. Launch a Proton/XWayland game such as Grim Dawn. Confirm the prominent name
    changes to the game while the Moonlight name/ID remain unchanged. Exit the

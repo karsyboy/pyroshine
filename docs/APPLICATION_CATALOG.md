@@ -1,0 +1,119 @@
+# Application catalog
+
+How Pyroshine discovers applications, keeps their IDs stable and offers them
+to clients. User-facing scanner settings are in the
+[configuration reference](CONFIGURATION.md#application_scanner) and the
+[Applications page](MANAGEMENT.md#applications). Paths are relative to
+`moonshine-core/src/`.
+
+## Ownership
+
+`app_scanner/` owns what clients are offered. The `library` thread runs every
+scanner, follows their metadata and publishes immutable `CatalogSnapshot`s
+through a `watch` channel; `/applist`, `/appasset` and `/launch` clone the
+snapshot current when the request starts, and `/launch` copies the chosen
+entry's `ApplicationConfig` into the `SessionContext`. The catalog is therefore
+never consulted by a running session: a refresh cannot stop, restart or
+reconfigure it, and `/serverinfo` keeps reporting the launched ID. The worker
+never takes session-manager locks.
+
+```text
+launcher metadata ──inotify / periodic fingerprint──► library thread
+  (manifests, pga.db,                                  scan changed sources (units)
+   library JSON, .desktop)                             reconcile + identities + visibility
+                                                       ──watch──► CatalogSnapshot (Arc)
+                                                                   ├─ webserver: applist, appasset, launch
+                                                                   └─ management: GetLibrary, LibraryChanged
+```
+
+## Units and failures
+
+A scanner reports results per unit (a Steam library
+folder, the installation's user shortcuts, a Heroic library file, a desktop-entry
+directory, the Lutris database, the Bottles Library, the Faugus `games.json`).
+A unit that cannot be read keeps its previous entries, marked stale, for up to
+seven days; a source that cannot list its units keeps all of them; a single
+unreadable Steam manifest keeps that game. Units are dropped only when the
+launcher stops listing them. Results are retained across restarts in the cache
+directory and reused only under an identical scanner configuration.
+
+## Change detection
+
+Each scanner names directories and the file names that
+matter in them. They are watched with inotify, non-recursively; unrelated
+activity (downloads, shader caches, API caches) never wakes the worker. A burst
+of changes is scanned once it is quiet for 2 s (at most 10 s after it starts),
+no sooner than 15 s after the source's previous scan, and only that source is
+scanned. Watches are re-armed after every scan, which follows replaced,
+unmounted and newly created directories; a queue overflow marks every source
+changed. Every `[library].poll_interval_secs`, a stat-only fingerprint of each
+source's metadata is compared, covering what inotify cannot report. Units that
+failed to parse are retried after 2, 5, 15, 30 and 60 s. `RescanLibrary` scans
+everything at once.
+
+## Identity
+
+Manual entries keep the ID earlier releases derived from the title
+(SipHash-1-3 of the title, implemented in `identity.rs` so a toolchain update
+cannot renumber them). Discovered entries are keyed by launcher identity
+(`steam:620`, `heroic:legendary/Fortnite`, `lutris:<slug>`, `bottles:<program ID>`, `faugus:<game ID>`, desktop file ID); a
+new key takes the title-derived ID when it is free, so the first run after an
+upgrade reports the IDs clients already know, and a collision gets a
+SHA-256-derived ID instead. The assignment is recorded in `library.toml`, so
+renames, reinstalls, reordering and restarts keep it. An ID of a removed game is
+not reused for another title; at most 10,000 records are kept, removed visible
+entries first. A file written by a newer version is used but never rewritten; a
+corrupt one is moved aside.
+
+Steam non-Steam shortcuts come from `userdata/*/config/shortcuts.vdf`. Their
+identity is `steam:<64-bit rungameid>`: the saved 32-bit shortcut app ID shifted
+left by 32 bits, with `0x02000000` in the low word. The saved ID is authoritative;
+it must not be recalculated from the executable and title. Scanner commands
+substitute that full launch ID into `{game_id}`, while custom grid art and
+Steam's game-state logs use the saved 32-bit ID. Store games retain their
+existing identities. Steam owns shortcut launch options and Proton setup.
+
+## Reconciliation
+
+`catalog.rs` applies these rules: manual entries first; a discovered entry
+with a manual entry's title is shadowed by it; a launcher shortcut to an entry
+another scanner provides, or the same identity found twice, is a duplicate;
+hidden entries keep their ID but are not offered; equal titles from different
+launchers get the launcher's name appended.
+
+## Launcher identities
+
+`/applist` reports, per offered entry, the launcher
+identities it starts (`<PyroshineSource>steam:620</PyroshineSource>`): a
+discovered entry's own key, or for a manual entry the keys it shadows. Clients
+such as PyroDeck use them to find a game without matching titles; standard
+Moonlight ignores them. See [Client integration](CLIENT_INTEGRATION.md).
+
+## Box art
+
+Entries carry ordered candidates (launcher art, then icons, then a
+theme icon named like the title). `/appasset` renders the first one that
+decodes on a blocking thread, at most two at a time, letterboxed to Moonlight's
+tile, and caches the PNG keyed by the source's path, size, mtime and inode
+(128 MiB / 2,048 files, least recently used first). Undecodable sources are
+skipped until they change. Nothing is fetched from the network.
+
+## Validation
+
+- The `app_scanner` unit tests cover each launcher's parser, identities
+  (`identity.rs`), reconciliation (`catalog.rs`), change watching
+  (`watch.rs`), box art and the worker (`service_tests.rs`).
+- `moonshine-library` runs the library against a configuration without a
+  server, with its IDs and caches in a temporary directory, and reports what
+  it found and what it cost. `--follow 120` keeps it running for two minutes
+  and reports every change while you install or remove a game:
+
+  ```sh
+  cargo run --release -p moonshine-tools --bin moonshine-library -- ~/.config/moonshine/config.toml --follow 120
+  ```
+
+- On a host with Steam, install or remove a small game while the server runs:
+  it should appear in or leave **Applications** and the client's list within
+  about 15 seconds. Hide a game and restart: it stays hidden with the same ID.
+- [Client integration](CLIENT_INTEGRATION.md#validation) covers the launcher
+  identities clients read.

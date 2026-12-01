@@ -103,7 +103,7 @@ desktop environment and client used.
    Restart the service: the page shows it is reconnecting and recovers on its
    own, still signed in. Sign out in one tab: the other returns to sign-in.
 6. **Desktop tray (KDE Plasma Wayland).** Log in: exactly one tray icon appears
-   (plain logo). Left-click opens the dashboard in the default browser, focused.
+   (plain logo). Left-click opens **Home** in the default browser, focused.
    A pairing request turns the icon indigo and shows one notification (a
    retrying client updates it); clicking it opens that request. Streaming shows
    the green badge, a disconnected client the amber one; **End Session** works

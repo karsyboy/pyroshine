@@ -1,166 +1,173 @@
-# Tips and troubleshooting
+# Troubleshooting and recipes
 
-Start with the symptom below. Commands assume a native/portable installation
-running for your current user. [NixOS](NIXOS.md) uses `moonshine.service`.
-If journal access is denied, prefix `journalctl` with `sudo`.
+Find your symptom in the table, or browse the groups below. The
+[optional recipes](#optional-recipes) at the end change how games run.
 
-| Problem | First action |
+Commands assume a native or portable installation running as the current
+user. Portable installs run `/opt/pyroshine/start-pyroshine.sh` where this
+guide says `pyroshine`. [NixOS](NIXOS.md) runs `moonshine` and
+`moonshine.service`. If you are not allowed to read the journal, put `sudo`
+before `journalctl`.
+
+| Symptom | First step |
 | --- | --- |
-| Host missing or connection fails | [Check address and firewall](#host-not-found-or-connection-fails). |
-| Server fails to start | Read `journalctl -u "pyroshine@$USER" -b -n 100 --no-pager`, then [check the host](#healthcheck-fails). |
-| Pairing does not finish | [Use a fresh request and its PIN](#pairing-does-not-complete). |
-| Launch or stream fails with an error | Read the client's error message, then **Diagnostics → Recent problems** in the web interface; [details](#read-why-a-launch-or-stream-failed). |
-| Steam opens locally / "Steam is already running on the host" | Quit desktop Steam, then retry; [Steam workaround](#close-a-desktop-steam-before-streaming-steam), or [give the stream its own Steam](#use-another-steam-account-in-the-stream). |
-| Server refuses to start: "bubblewrap cannot create a sandbox" | Install `bubblewrap`; on Ubuntu, [allow the sandbox](#ubuntu-allow-the-application-sandbox). |
-| Steam or games missing / cannot launch | [Check default applications](#steam-or-games-are-missing). |
-| Keyboard, mouse or gamepad unavailable | [Check input access](#keyboard-mouse-or-gamepads-do-not-work). |
-| Web interface unreachable / no tray | [Web interface troubleshooting](MANAGEMENT.md#troubleshooting); `pyroshine pair` still works. |
-| New settings have no effect | Choose **Restart now** after saving (or restart the service); this ends an active session. |
+| The client cannot find or reach the host | [Check the address and firewall](#host-not-found-or-connection-fails) |
+| Pairing does not finish | [Use a fresh request and its PIN](#pairing-does-not-complete) |
+| The server does not start | Read `journalctl -u "pyroshine@$USER" -b -n 100 --no-pager`, then [check the host](#healthcheck-fails) |
+| "bubblewrap cannot create a sandbox" | Install `bubblewrap`; on Ubuntu, [allow the sandbox](#ubuntu-allow-the-application-sandbox) |
+| PyroWave is missing from the client | [PyroWave is not offered](#pyrowave-is-not-offered) |
+| Steam or games are missing, or cannot launch | [Check the applications](#steam-or-games-are-missing) |
+| Steam opens on the host, or "Steam is already running on the host" | [Quit desktop Steam](#close-a-desktop-steam-before-streaming-steam), or [give the stream its own Steam](#use-another-steam-account-in-the-stream) |
+| A launch or stream fails with an error | [Read why it failed](#read-why-a-launch-or-stream-failed) |
+| Keyboard, mouse or gamepads do not work | [Check input access](#keyboard-mouse-or-gamepads-do-not-work) |
+| "Slow connection to PC" at high PyroWave bitrates | [Fix the host's network queue](#stop-high-pyrowave-bitrates-from-losing-frames-on-the-host) |
+| The web interface does not load, or there is no tray | [Web interface troubleshooting](MANAGEMENT.md#troubleshooting); `pyroshine pair` still works |
+| New settings have no effect | Select **Restart now** after saving, or restart the service; this ends an active stream |
 
-## Host not found or connection fails
+## Connection and pairing
+
+### Host not found or connection fails
 
 1. Check the [service status and ready message](INSTALLATION.md#service-diagnostics).
-2. Run `hostname -I` on the host. In Moonlight/Pyrolight, add its LAN or VPN IP
-   manually. Choose the address reachable from that device, not a container
-   address. Default listeners use IPv4 (`0.0.0.0`).
-3. Check the [firewall ports](INSTALLATION.md#network-and-firewall). Host discovery
-   uses multicast and may not cross VLANs/subnets or a VPN. A manually added IP
-   can work even when discovery does not. Guest Wi-Fi/client isolation can block
-   both discovery and streaming.
+2. Run `hostname -I` on the host. In Moonlight or Pyrolight, add the LAN or
+   VPN address that the client can reach (not a container address). Listeners
+   use IPv4 (`0.0.0.0`) by default.
+3. Check the [firewall ports](INSTALLATION.md#network-and-firewall). Discovery
+   uses multicast and may not cross VLANs, subnets or a VPN; a manually added
+   address can work when discovery does not. Guest Wi-Fi or client isolation
+   can block both.
 4. If pairing works but streaming fails, check UDP 47998–48000 as well as TCP
-   48010. Client and host must share a compatible advertised codec. Start with
-   SDR and a codec listed by the web interface's **Home** or healthcheck.
+   48010. Start with SDR and a codec that **Home** or the health check lists.
 
-Do not solve discovery problems by exposing ports on a public router; use a VPN.
+Do not expose ports on a public router to fix discovery; use a VPN.
 
-## Healthcheck fails
+### Pairing does not complete
 
-The standalone healthcheck binds the configured ports. Stop the server before
-running it, as your streaming user; this ends any active stream:
+- Start pairing in the client first. An empty **Clients** page or "No pending
+  pairing request" can mean the request expired, disconnected or was replaced.
+  Retry and use the newest PIN.
+- Approve in **Clients**, or run `pyroshine pair` as the server's user,
+  without sudo. If the command cannot connect, check that the service runs and
+  that the user has a session bus (a desktop login or lingering). A PIN
+  belongs to one request; after the client sends a new request, enter its new
+  PIN.
+- If new pairings are off, turn on **Settings → Pairing & security → Allow
+  new pairings** (`webserver.enable_pairing`), save and restart.
+- **PIN accepted** does not prove pairing finished. Wait for the client's
+  application list; a wrong PIN can still fail the next step.
+- The host-local `/pin` page of older releases now answers 410; use one of the
+  ways above.
+
+## Server and host checks
+
+### Healthcheck fails
+
+The standalone health check binds the server's ports, so stop the server
+first. This ends any active stream. Run it as the streaming user:
 
 ```sh
 sudo systemctl stop "pyroshine@$USER"
 pyroshine "$HOME/.config/moonshine/config.toml" healthcheck
 ```
 
-For portable installations, replace `pyroshine` with
-`/opt/pyroshine/start-pyroshine.sh`. For a service override, use its actual config
-path. There is no `--config` option. Fix `FAIL` results, then start again:
+If a service override uses another configuration file, pass that path; there
+is no `--config` option. Fix each **FAIL**, then start again:
 
 ```sh
 sudo systemctl start "pyroshine@$USER"
 ```
 
-| Report | Corrective action |
+While the server runs, use **Run checks** on **Logs → Diagnostics** instead.
+It repeats the checks without stopping the server, and repeats the GPU probes
+only while nothing streams. Passing the check proves the host's prerequisites;
+it does not test a client, a game or a stream.
+
+| Report | What to do |
 | --- | --- |
-| Ports in use | If the server is stopped, inspect `sudo ss -lntup` for another listener (for example Sunshine/Moonshine). Stop the conflicting service or configure distinct ports; do not run two servers on the defaults. |
-| Render nodes / GPU / EGL / Vulkan / DMA-BUF / Codecs | Install the current hardware driver for your GPU using your distribution's instructions, then repeat the check. A GPU name alone does not guarantee the required capabilities. No usable encode profile or DMA-BUF support means this host cannot stream with the current setup. |
-| Render access denied | Inspect `ls -l /dev/dri/renderD*` and the group named in the check. Give the streaming user that device group's access, then log out/in (reboot if the headless user manager retains old groups). Do not use world-writable device permissions. |
-| Color conversion warning/failure | The GPU converted the check pattern to the listed format with wrong colors, so those profiles are not offered (streams would show wrong colors). This is a Pyroshine or driver bug, not a setting: report it with the check output or **Copy diagnostics**. Meanwhile use the profiles the check still lists, or PyroWave. |
-| Codecs: only PyroWave can stream from this GPU | No encoder for H.264/HEVC/AV1 is usable: the driver has no Vulkan Video encoder (Intel GPUs with Mesa; the **Vulkan** line says why) and VA-API or NVENC is missing or unusable (each profile's reason says which). On Intel, install libva and Intel's media driver (`intel-media-driver`) and restart; otherwise stream with Pyrolight and PyroWave. Moonlight clients are refused with the list of available profiles. See [GPU compatibility](GPU_COMPATIBILITY.md). |
-| Capture/Vulkan device mismatch | The capture and encoder must use the same physical GPU. Follow [GPU selection](CONFIGURATION.md#compositor), using the identities in the error. There is no cross-GPU copy fallback. |
-| Runtime dir / no session bus | Use a regular desktop login or enable [lingering](INSTALLATION.md#headless-setup); the packaged wrapper sets the runtime/bus paths. Streaming starts without the session bus, but the tray, `pyroshine pair`/`diag` and Desktop Mode need it. Do not run the server as root. |
-| kcmp(2) blocked/unavailable | A warning when a seccomp filter blocks it or the kernel lacks `CONFIG_CHECKPOINT_RESTORE`: the PyroWave DMA-BUF import cache compares inode numbers instead (Linux 5.3 or later), and streaming works. `kcmp(2)` is preferred because a local process cannot fool it; allow it in the seccomp profile if you can. Any other error is a failure. |
-| PyroWave unavailable | Optional if a conventional codec passes; use H.264/HEVC/AV1. For PyroWave, keep the package's matching library and compatible Pyrolight client; see [PyroWave](PYROWAVE.md). |
-| Sleep inhibit warning | The native/portable service grants the `pyroshine` group; a direct terminal check may lack it. See [sleep inhibition](#prevent-the-host-from-suspending-while-streaming). The NixOS module grants it too. |
-| input group warning | Needed for gamepads when logged out; follow [headless setup](INSTALLATION.md#headless-setup). Not required with working active-seat ACLs. |
+| Ports in use | With the server stopped, look for another listener with `sudo ss -lntup` (for example Sunshine or Moonshine). Stop it or give one server different ports; two servers cannot share the defaults. |
+| Render nodes, GPU, EGL, Vulkan, DMA-BUF or Codecs | Install the current driver for your GPU and check again. Without a usable encoder profile or DMA-BUF support, this host cannot stream with its current setup. |
+| Render access denied | Check `ls -l /dev/dri/renderD*` and the group the check names. Give the streaming user that group, then log out and in (reboot if a headless user manager keeps the old groups). Never make devices world-writable. |
+| Color conversion warning or failure | The GPU converted the test pattern with wrong colors, so those profiles are not offered. This is a Pyroshine or driver bug, not a setting: report it with the check output or **Copy diagnostics**. Meanwhile use the profiles still listed, or PyroWave. |
+| Codecs: only PyroWave can stream from this GPU | No H.264/HEVC/AV1 encoder works: the driver has no Vulkan Video encoder (Intel GPUs with Mesa; the **Vulkan** line says why) and VA-API or NVENC is missing (each profile's reason says which). On Intel, install libva and `intel-media-driver` ([table](INSTALLATION.md#platform-compatibility)) and restart. Otherwise stream PyroWave with Pyrolight. See [GPU compatibility](GPU_COMPATIBILITY.md). |
+| Capture/Vulkan device mismatch | Capture and encoding must use the same GPU. Select it with [`compositor.gpu`](CONFIGURATION.md#compositor), using the identities in the error. There is no cross-GPU fallback. |
+| Runtime dir or no session bus | Sign in to a desktop or enable [lingering](INSTALLATION.md#headless-setup); the packaged wrapper sets the runtime and bus paths. Streaming works without the session bus, but the tray, `pyroshine pair`, `pyroshine diag` and Desktop Mode need it. Never run the server as root. |
+| bubblewrap cannot create a sandbox | Install `bubblewrap`. On Ubuntu, [load the AppArmor profile](#ubuntu-allow-the-application-sandbox). |
+| kcmp(2) blocked or unavailable | A warning only: a seccomp filter blocks it or the kernel lacks `CONFIG_CHECKPOINT_RESTORE`. Pyroshine compares DMA-BUF inode numbers instead (Linux 5.3 or newer) and streams. Allow `kcmp` in the seccomp profile if you can; a local process cannot fool it. |
+| PyroWave unavailable | Optional when a standard codec passes. See [PyroWave is not offered](#pyrowave-is-not-offered). |
+| Gamepad isolation, uinput proxy or Sleep inhibit warnings about the `pyroshine` group | Expected when you run the check from a terminal: the `pyroshine@` service and the NixOS module add the group. When you run the server yourself, see [sleep inhibition](#prevent-the-host-from-suspending-while-streaming). |
+| input group warning | Needed for gamepads while nobody is signed in; follow [headless setup](INSTALLATION.md#headless-setup). Not needed at an active desktop seat. |
 
-Passing the standalone check verifies host prerequisites; it does not test an
-actual client, game or stream. Startup runs its own check before listening.
-While the server runs, use **Run checks** on the web interface's **Logs →
-Diagnostics** instead: it repeats the checks without stopping the server, treats the server's
-own listeners as in use by it, and repeats the GPU probes only while no session
-streams. Each failed check shows what to change.
+### PyroWave is not offered
 
-## Pairing does not complete
+PyroWave is optional. When the health check or **Logs → Diagnostics** reports
+it as unavailable:
 
-- Start pairing in the client first. An empty **Clients** page or "No pending
-  pairing request" can mean the request expired, disconnected or was replaced.
-  Retry and use the latest PIN/link.
-- Approve in the web interface's **Clients** page, or run `pyroshine pair` as
-  the server's user, without sudo. If the command cannot connect, check the
-  service and lingering/session bus. A PIN applies to the request it was
-  entered for; after the client sends a new request, enter its new PIN.
-- The host-local `/pin` page of older releases answers 410; use one of the above.
-- If new requests are disabled, enable **Allow new pairings** in the web interface's settings
-  (or `webserver.enable_pairing`), save, and restart before retrying.
-- **PIN accepted** is not proof that pairing completed. Wait for the client's
-  application list; a wrong PIN can still fail the later handshake.
+1. Use matching server and client releases; PyroWave needs Pyrolight, not
+   Moonlight.
+2. Keep the PyroWave library that came with your package. A portable install
+   finds it only through `/opt/pyroshine/start-pyroshine.sh`, so run the check
+   with the wrapper.
+3. Check that the GPU passes as hardware Vulkan; software Vulkan is refused.
+   See [PyroWave](PYROWAVE.md).
 
-## Steam or games are missing
+To tell a PyroWave problem from a general one, try H.264, HEVC or AV1 with the
+same client.
 
-Fresh configurations already include **Steam** and a scanner for
-`$HOME/.local/share/Steam`, launching `/usr/bin/steam`. Install and sign in to
-Steam as the service's user, and install games before starting Pyroshine.
-The scanner reads Steam's library locations and runs at server startup; restart
-to pick up newly installed games. Pyroshine does not install games for you.
-
-If Steam is listed but cannot launch, check that `/usr/bin/steam` exists and
-quit any Steam already running on the local desktop. For Flatpak Steam, use the
-[Flatpak recipe](#run-flatpak-steam-inside-pyroshines-compositor). For NixOS use
-its [Steam configuration](NIXOS.md#install-and-configure). For other launchers,
-set applications/scanners in the GUI or [configuration reference](CONFIGURATION.md#application).
-Keep executable paths absolute when outside the service's PATH.
-For crashes or launch timeouts, capture [application logs](#debug-a-failing-application).
-
-## Keyboard, mouse or gamepads do not work
-
-Native packages and the portable installer provide input-device rules and load
-`uinput`/`uhid`. If the healthcheck reports missing modules, load them with
-`sudo modprobe uinput uhid`. If they are loaded but access is denied, check the
-installed rules: `/usr/lib/udev/rules.d/60-pyroshine.rules` for native packages,
-`/etc/udev/rules.d/60-pyroshine.rules` for portable installs; NixOS installs the
-same file through `services.udev.packages`.
-After correcting integration, reload with `sudo udevadm control --reload-rules`
-and `sudo udevadm trigger`, or reboot.
-
-Without an active desktop seat, [input group membership](INSTALLATION.md#headless-setup)
-is needed. Ensure the user's systemd manager and streamed games have the new
-groups, not only a new shell. Do not make devices world-writable.
-
-In Game Mode the game sees only the stream's gamepads: the sandbox starts it
-with an empty `/dev/input`. `72-pyroshine-isolation.rules` gives the stream's
-gamepads to the `pyroshine` group instead of the user at the seat; the service
-runs with that group, and the health check reports when it does not. To give
-one application your own controllers too, set `host_gamepads = true` for it.
-Steam Input's virtual controllers in the stream need `/dev/cuse` (the `cuse`
-module); the health check reports it as "uinput proxy".
-
-## Missing libraries or an older system
+### Missing libraries or an older system
 
 If startup reports `GLIBC_2.39 not found`, upgrade the distribution or
-[build from source](../CONTRIBUTING.md#manually-building-the-app). If a `.so` is missing, native
-package users should check that the package manager resolved its dependencies;
-portable users must supply [host runtime libraries](INSTALLATION.md#install-script-and-steamos).
-`ldd /opt/pyroshine/bin/pyroshine` lists direct missing libraries for a portable
-install, but Vulkan/EGL/encoder libraries loaded at runtime also need to work.
-The [compatibility guide](INSTALLATION.md#platform-compatibility) distinguishes package
-availability from verified compatibility.
+[build from source](../CONTRIBUTING.md#manually-building-the-app). If a `.so`
+is missing, package users should check that the package manager installed the
+dependencies; portable users must install the
+[host libraries](INSTALLATION.md#run-the-script). For a portable install,
+`ldd /opt/pyroshine/bin/pyroshine` lists missing direct libraries; Vulkan,
+EGL and encoder libraries loaded at runtime must also work.
 
-## Application recipes
+### Ubuntu: allow the application sandbox
 
-These are optional adjustments. Edit existing application entries rather than
-adding a second Steam entry with the same title. Restart after configuration
-changes. See the [reference](CONFIGURATION.md) for command fields and scanners.
+Every Game Mode application runs in a bubblewrap sandbox, which needs
+unprivileged user namespaces. Ubuntu 23.10 and newer allow them only for
+programs with an AppArmor profile. The `.deb` installs one
+(`/etc/apparmor.d/pyroshine`), and the install script writes one for its own
+path. If the health check still reports "bubblewrap cannot create a
+sandbox", load the profile again:
 
-- [Close local Steam automatically](#close-a-desktop-steam-before-streaming-steam)
-- [Prevent suspend](#prevent-the-host-from-suspending-while-streaming)
-- [GameMode](#run-games-in-high-performance-mode)
-- [Gamescope resolution](#use-gamescope-with-the-clients-resolution)
-- [Game fullscreen resolution](#match-a-games-fullscreen-resolution-to-the-stream)
-- [Flatpak Steam](#run-flatpak-steam-inside-pyroshines-compositor)
-- [Flatpak Bottles or Faugus Launcher](#run-flatpak-bottles-or-faugus-launcher-inside-pyroshines-compositor)
-- [A full remote desktop](#run-a-desktop-environment-for-a-full-remote-desktop)
-- [Application logs](#debug-a-failing-application)
+```sh
+sudo apparmor_parser -r -W /etc/apparmor.d/pyroshine
+sudo systemctl restart "pyroshine@$USER"
+```
 
-## Close a desktop Steam before streaming Steam
+## Games and applications
 
-Steam is single-instance per user: a Steam already running on the host's
-desktop would take a streamed Steam launch over and open the game locally.
-Pyroshine therefore refuses the launch while another Steam of the service's
-user runs, and the client shows "Steam is already running on the host
-(process N)". It never closes that Steam itself. Quit it manually, or edit the
-existing Steam entry to close it automatically:
+### Steam or games are missing
+
+New configurations already include **Steam** and a Steam scanner for
+`$HOME/.local/share/Steam`, which launch `/usr/bin/steam`. Install and sign in
+to Steam as the service's user. Installed, removed and renamed games reach
+clients within seconds while Pyroshine runs; if one is missing, select
+**Rescan** on the **Applications** page. Pyroshine does not install games for
+you.
+
+If Steam is listed but does not launch, check that `/usr/bin/steam` exists and
+quit any Steam already running on the host's desktop. For other setups:
+
+- Flatpak Steam: use the [Flatpak recipe](#run-flatpak-steam-inside-pyroshines-compositor).
+- NixOS: use its [Steam configuration](NIXOS.md#install-and-configure).
+- Other launchers: add a scanner or application on the **Applications** page,
+  or see the [configuration reference](CONFIGURATION.md#application). Use
+  absolute paths for programs outside the service's `PATH`.
+
+For crashes or launch timeouts, [capture the application's logs](#debug-a-failing-application).
+
+### Close a desktop Steam before streaming Steam
+
+Steam runs once per user: a Steam already open on the host's desktop would
+take a streamed launch over and open the game on the host. Pyroshine therefore
+refuses the launch while another Steam of the same user runs, and the client
+shows "Steam is already running on the host (process N)". Pyroshine never
+closes that Steam itself.
+
+Quit it by hand, or edit the existing Steam entry to close it automatically:
 
 ```toml
 [[application]]
@@ -171,19 +178,210 @@ pre_command = [
 ]
 ```
 
-This closes local Steam and waits up to 30 seconds before streaming it. An
-entry with a `pre_command` is not checked for a running Steam, since its hook
-runs first; put the same `pre_command` on the `type = "steam"` scanner to
-close a desktop Steam before streamed games too.
+This closes the desktop's Steam and waits up to 30 seconds before the stream
+starts. A pre command runs on the host, outside the sandbox, so it can stop the
+desktop's Steam. An entry with a `pre_command` is not checked for a running
+Steam, since its hook runs first. Put the same `pre_command` on the
+`type = "steam"` scanner to close a desktop Steam before streamed games too.
 See [upstream issue #134](https://github.com/hgaiser/moonshine/issues/134).
-A pre command runs on the host, outside the sandbox, so it can stop the
-desktop's Steam. To keep the desktop's Steam running, give the streamed one
-[a profile](#use-another-steam-account-in-the-stream) instead.
 
-## Use another Steam account in the stream
+To keep the desktop's Steam running instead, give the streamed Steam
+[a profile](#use-another-steam-account-in-the-stream).
 
-Give the application a profile, a home folder of its own
-(`~/.local/share/moonshine/profiles/<name>`) with its own `/tmp`:
+### Read why a launch or stream failed
+
+Pyroshine reports failures where you can see them:
+
+- **Launch failures** (a missing command, a failed hook, an application that
+  exits right away, a port held by another program) are sent to the client,
+  which shows them in its error dialog, for example *The application command
+  'heroic' was not found*. An application that exits during launch names its
+  exit status or signal.
+- **Rejected stream settings** (a codec, 4:4:4 or HDR combination the GPU did
+  not pass at startup, invalid audio settings) reach Moonlight only as an
+  RTSP error code. **Logs → Diagnostics → Recent problems** shows the exact
+  request and the profiles that work.
+- **Sessions that end unexpectedly** show the cause on **Home**: the
+  application's exit status or signal and how long after launch it ended, or
+  the encoder failure that stopped the stream.
+
+The tray also notifies about these, and **Logs → Session history** keeps each
+session's stop reason. **Copy diagnostics** copies the host checks, session,
+latest statistics and recent problems as one JSON report; it contains no
+keys, PINs or certificates.
+
+### Debug a failing application
+
+Applications discard their output by default. To capture it, edit the
+existing entry:
+
+```toml
+[[application]]
+title = "Steam"
+command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
+stdout = "journal"
+stderr = "journal"
+```
+
+Restart Pyroshine, launch the application again, then read its log. The lines
+carry the application's title:
+
+```sh
+journalctl -t 'Steam' -e
+```
+
+Add `-f` to follow new attempts. The sandbox's own errors (for example a
+command that cannot start) go to the same place. Scanners accept
+`stdout`/`stderr` too. File output such as `"append:/path/to/log.txt"` and
+the other [output names](CONFIGURATION.md#application) also work.
+
+## Input
+
+### Keyboard, mouse or gamepads do not work
+
+Packages and the install script add the input-device rules and load the
+`uinput`, `uhid` and `cuse` modules.
+
+1. If the health check reports missing modules, load them:
+
+   ```sh
+   sudo modprobe uinput uhid cuse
+   ```
+
+2. If access is still denied, check that the rules are installed:
+   `/usr/lib/udev/rules.d/60-pyroshine.rules` and `72-pyroshine-isolation.rules`
+   for packages, the same names under `/etc/udev/rules.d/` for portable
+   installs. NixOS installs them through `services.udev.packages`.
+3. After fixing the rules, reload them (or reboot):
+
+   ```sh
+   sudo udevadm control --reload-rules
+   sudo udevadm trigger
+   ```
+
+4. Without an active desktop seat, the user needs the
+   [`input` group](INSTALLATION.md#headless-setup). The user's systemd manager
+   and the streamed games must have the new group, not only a new shell; log
+   out and in, or reboot.
+
+Never make devices world-writable.
+
+In Game Mode the game sees only the stream's gamepads: the sandbox starts it
+with an empty `/dev/input`. `72-pyroshine-isolation.rules` gives the stream's
+gamepads to the `pyroshine` group instead of the user at the seat; the service
+runs with that group, and the health check warns when it does not. To give one
+application your own controllers too, set
+[`host_gamepads = true`](CONFIGURATION.md#application) on it. Steam Input's
+virtual controllers in the stream need `/dev/cuse` (the `cuse` module); the
+health check reports it as "uinput proxy".
+
+## Stream quality and performance
+
+### Stop high PyroWave bitrates from losing frames on the host
+
+At 1 Gb/s and above, PyroWave keeps the host's network link nearly full. Most
+distributions queue outgoing packets with `fq_codel`, which drops packets that
+wait more than 5 ms. Frames then go missing before they leave the host, and
+the client shows "Slow connection to PC". Pyroshine logs a warning when the
+host's network queue dropped packets during a stream:
+
+```sh
+journalctl -u "pyroshine@$USER" | grep "network queue dropped"
+```
+
+1. Find the interface that reaches your client (shown after `dev`):
+
+   ```sh
+   ip route get <client address>
+   ```
+
+2. Switch that interface to the `fq` queue. This applies at once and lasts
+   until reboot (replace `eno1`):
+
+   ```sh
+   sudo tc qdisc replace dev eno1 root fq
+   ```
+
+3. To keep it after a reboot, make `fq` the default, then reboot:
+
+   ```sh
+   echo 'net.core.default_qdisc = fq' | sudo tee /etc/sysctl.d/90-pyroshine-fq.conf
+   ```
+
+Delete that file to return to the distribution's default. A lower bitrate also
+helps: [bandwidth calibration](BANDWIDTH_CALIBRATION.md) recommends one for your
+link.
+
+### Lower PyroWave latency on a lightly loaded NVIDIA GPU
+
+With only the desktop, a video or a frame-capped game running, an NVIDIA GPU
+can stay at idle clocks while it streams, and PyroWave encodes several
+milliseconds more slowly. On an RTX 3080 at 1080p60, host latency was 8.5 ms
+instead of 3.5 ms. A game that loads the GPU raises the clocks by itself.
+
+To hold the clocks while you stream lighter content, lock the graphics clock
+to a value your GPU supports (`nvidia-smi -q -d SUPPORTED_CLOCKS` lists them):
+
+```sh
+sudo nvidia-smi -lgc 1710,1710
+```
+
+The lock lasts until you reset it or the driver unloads, and the GPU draws more
+power meanwhile. Reset it after streaming:
+
+```sh
+sudo nvidia-smi -rgc
+```
+
+### Match a game's fullscreen resolution to the stream
+
+Set the in-game resolution to the client's resolution, or use borderless or
+windowed mode at that size, so frames reach the client without scaling. A
+fullscreen game still set to a larger resolution from another client or
+monitor is shown whole, scaled down into the stream, and the mouse reaches all
+of it, so you can open its settings and change the resolution. Smaller windows
+are scaled up. To render at a different internal resolution on purpose, use
+[Gamescope](#use-gamescope-with-the-clients-resolution).
+
+## Bug reports
+
+### Collect a support bundle
+
+Attach a support bundle to a bug report. In the web interface, use
+**Logs → Diagnostics → Save support bundle**. From a terminal or over SSH, run
+this as the streaming user (without sudo):
+
+```sh
+pyroshine diag
+```
+
+It writes `pyroshine-diag-<date>-<time>.tar.gz` to the current folder
+(`-o <file or folder>` chooses another place). The bundle holds the diagnostic
+report, the last two minutes of stream statistics with GPU readings, host and
+GPU details, the configuration, the service status and recent log, and
+`vulkaninfo --summary`.
+
+Identifying values are replaced: the home directory, user and host names, the
+server name, client names and IDs, certificate fingerprints, UUIDs and IP
+addresses (`<lan-ip-1>`, `<ip-1>`, numbered consistently). Review the files
+before sharing.
+
+When the server cannot be reached (it is stopped, older than the command, or
+runs as another user), `pyroshine diag` collects what it can itself and lists
+what it could not. It also runs the health check, unless a Pyroshine server is
+running or you pass `--no-health-check`. `--offline` skips asking the server.
+
+## Optional recipes
+
+These change how games run. Edit the existing application entry rather than
+adding a second one with the same title, and restart after changing the
+configuration. See the [configuration reference](CONFIGURATION.md) for every
+field.
+
+### Use another Steam account in the stream
+
+Give the application a profile: a home folder of its own
+(`~/.local/share/moonshine/profiles/<name>`) with its own `/tmp`.
 
 ```toml
 [[application]]
@@ -193,11 +391,12 @@ profile = "alice"
 ```
 
 The first stream starts a new Steam: it downloads its files (about 3 GB) and
-asks for a login. Log in in the stream; Steam keeps the login in the profile.
-The profile's Steam and the desktop's Steam do not see each other, so the
-desktop's Steam can keep running (an application with a profile is not checked
-for it). To list the profile's own games, add a Steam scanner with the same
-profile:
+asks you to sign in. Sign in within the stream; Steam keeps the login in the
+profile. The profile's Steam and the desktop's Steam do not see each other, so
+the desktop's Steam can keep running (an application with a profile is not
+checked for it).
+
+To list the profile's own games, add a Steam scanner with the same profile:
 
 ```toml
 [[application_scanner]]
@@ -207,124 +406,67 @@ command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{gam
 profile = "alice"
 ```
 
-The other scanners have a `profile` too (see
-[Configuration](CONFIGURATION.md#application_scanner)). A profile has its own
-Steam library, so each profile downloads its games again, and Steam lets one
-account play one game at a time. To delete a profile, remove its folder while
-no stream uses it: `rm -rf ~/.local/share/moonshine/profiles/<name>` (Steam
-leaves some folders read-only; `chmod -R u+w` it first if `rm` refuses). That
-deletes its login, settings, games and saves that are not in the cloud.
+The other scanners take a `profile` too (see
+[configuration](CONFIGURATION.md#application_scanner)). Each profile has its
+own Steam library, so it downloads its games again, and Steam lets one
+account play one game at a time.
 
-## Leave a Steam stream from Steam's power menu
-
-With the default `-steamos3` in the Steam command, Steam's power menu offers
-**Switch to Desktop**; choosing it closes Steam, which ends the session. Steam
-runs Pyroshine's `steamos-session-select` for it, which the sandbox puts first
-in `PATH`. Without `-steamos3`, Steam looks for that program inside its own
-runtime and nothing happens.
-
-## Ubuntu: allow the application sandbox
-
-Every Game Mode application runs in a bubblewrap sandbox, which needs
-unprivileged user namespaces. Ubuntu 23.10 and later allow them only for
-programs with an AppArmor profile. The `.deb` installs one
-(`/etc/apparmor.d/pyroshine`), and the portable installer writes one for its
-own path. If the health check still reports "bubblewrap cannot create a
-sandbox", load it again:
+To delete a profile, remove its folder while no stream uses it. This deletes
+its login, settings, games and any saves that are not in the cloud. If `rm`
+refuses, run `chmod -R u+w` on the folder first (Steam leaves some folders
+read-only):
 
 ```sh
-sudo apparmor_parser -r -W /etc/apparmor.d/pyroshine
-sudo systemctl restart "pyroshine@$USER"
+rm -rf ~/.local/share/moonshine/profiles/<name>
 ```
 
-## Prevent the host from suspending while streaming
+### Leave a Steam stream from Steam's power menu
 
-The native/portable service and the [NixOS](NIXOS.md#headless-input-and-sleep)
-module grant the `pyroshine` group and inhibit sleep automatically during
-streams. For direct binary launches:
+With `-steamos3` in the Steam command (the default), Steam's power menu offers
+**Switch to Desktop**. Choosing it closes Steam, which ends the session: Steam
+runs Pyroshine's `steamos-session-select`, which the sandbox puts first in
+`PATH`. Without `-steamos3`, Steam looks for that program in its own runtime
+and nothing happens.
+
+### Prevent the host from suspending while streaming
+
+The `pyroshine@` service and the [NixOS](NIXOS.md#headless-input-and-sleep)
+module run with the `pyroshine` group and keep the host awake during streams
+automatically. When you start the server yourself, join the group, then log
+out and in:
 
 ```sh
 sudo usermod -aG pyroshine "$USER"
 ```
 
-Log out/in to refresh groups. Manual installs also need the shipped policy and
-group; follow [manual installation](../CONTRIBUTING.md#manual-installation-and-upgrade).
-A sleep-inhibition warning does not prevent streaming, but the host may suspend.
-To disable inhibition, set at the top of the configuration:
+Manual installs also need the shipped polkit rule and group; see
+[manual installation](../CONTRIBUTING.md#manual-installation-and-upgrade).
+Without them the health check warns and the host may suspend, but streaming
+works. To turn sleep inhibition off, set this at the top of the configuration:
 
 ```toml
 inhibit_sleep = false
 ```
 
-## Run games in high-performance mode
+### Run games in high-performance mode
 
-Install [GameMode](https://github.com/FeralInteractive/gamemode), then set each
-game's Steam launch option:
+Install [GameMode](https://github.com/FeralInteractive/gamemode), then set
+each game's Steam launch option:
 
 ```sh
 gamemoderun %command%
 ```
 
-Use it for games, not Steam's application command: Steam can pass its
-`LD_PRELOAD` into child processes and prevent launch. The daemon normally starts
-through D-Bus. Check with `gamemoded -t`; if your package requires the `gamemode`
-group, join it and log out/in:
+Use it for games, not for Steam's own application command: Steam can pass its
+`LD_PRELOAD` to child processes and break the launch. Check the daemon with
+`gamemoded -t`. If your package requires the `gamemode` group, join it and log
+out and in:
 
 ```sh
 sudo usermod -aG gamemode "$USER"
 ```
 
-Without a working daemon, games may run without the requested optimizations.
-
-## Stop high PyroWave bitrates from losing frames on the host
-
-At 1 Gb/s and above, PyroWave keeps the host's network link nearly full. Most
-distributions queue outgoing packets with `fq_codel`, which drops packets that
-wait in the queue longer than 5 ms, so frames go missing before they leave the
-host and the client shows "Slow connection to PC". Pyroshine warns in its log
-when the host's network queue dropped packets during a stream:
-
-```sh
-journalctl -u pyroshine@$USER | grep "network queue dropped"
-```
-
-Use the `fq` queue on the interface that reaches your clients (`eno1` here; `ip
-route get <client address>` shows it). It applies at once and lasts until reboot:
-
-```sh
-sudo tc qdisc replace dev eno1 root fq
-```
-
-To keep it after a reboot, make `fq` the default and reboot:
-
-```sh
-echo 'net.core.default_qdisc = fq' | sudo tee /etc/sysctl.d/90-pyroshine-fq.conf
-```
-
-Delete that file to go back to the distribution's default. A lower bitrate also
-helps: [bandwidth calibration](BANDWIDTH_CALIBRATION.md) recommends one for your link.
-
-## Lower PyroWave latency on a lightly loaded NVIDIA GPU
-
-With only the desktop, a video or a frame-capped game running, an NVIDIA GPU can
-stay at idle clocks while it streams. PyroWave then encodes several milliseconds
-more slowly: on an RTX 3080 at 1080p60, host latency was 8.5 ms instead of 3.5 ms.
-A game that loads the GPU raises the clocks by itself. To hold them while you
-stream lighter content, lock the graphics clock (pick a value your GPU supports,
-listed by `nvidia-smi -q -d SUPPORTED_CLOCKS`):
-
-```sh
-sudo nvidia-smi -lgc 1710,1710
-```
-
-The lock lasts until you reset it or the driver unloads, and the GPU draws more
-power while it holds. Reset it after streaming:
-
-```sh
-sudo nvidia-smi -rgc
-```
-
-## Use Gamescope with the client's resolution
+### Use Gamescope with the client's resolution
 
 Install Gamescope and set the game's Steam launch option:
 
@@ -332,43 +474,37 @@ Install Gamescope and set the game's Steam launch option:
 pyroshine-gamescope -- %command%
 ```
 
-`pyroshine-gamescope` ships with Pyroshine (also as `moonshine-gamescope`). In a
-stream it runs the game in fullscreen Gamescope at the client's resolution and
-frame rate; outside a stream it runs the game as it is, so the same launch option
-also works on the desktop. Extra Gamescope arguments go before the `--`, for
-example `pyroshine-gamescope --hdr-enabled -- %command%`. For an application's
-`command`, use `["pyroshine-gamescope", "--", "/path/to/game"]`. If the command
-is not found, use its full path: `/usr/bin/pyroshine-gamescope` for the packages,
-`/opt/pyroshine/bin/pyroshine-gamescope` for the portable install.
+`pyroshine-gamescope` ships with Pyroshine (also as `moonshine-gamescope`). In
+a stream it runs the game in fullscreen Gamescope at the client's resolution
+and frame rate; outside a stream it runs the game unchanged, so the same
+launch option works on the desktop. Extra Gamescope arguments go before the
+`--`, for example `pyroshine-gamescope --hdr-enabled -- %command%`. In an
+application's `command`, use `["pyroshine-gamescope", "--", "/path/to/game"]`.
+If the command is not found, use its full path:
+`/usr/bin/pyroshine-gamescope` (packages) or
+`/opt/pyroshine/bin/pyroshine-gamescope` (portable).
 
-The wrapper runs this command, which you can also write out yourself to change it:
+The wrapper runs the following command, which you can write out yourself to
+change it:
 
 ```sh
 /usr/bin/gamescope -f -W "$MOONSHINE_CLIENT_WIDTH" -H "$MOONSHINE_CLIENT_HEIGHT" -w "$MOONSHINE_CLIENT_WIDTH" -h "$MOONSHINE_CLIENT_HEIGHT" -r "$MOONSHINE_CLIENT_FRAMERATE" -- %command%
 ```
 
-Pyroshine supplies these variables to streamed applications and their children.
-`-W/-H` set output size, `-w/-h` set game render size, and `-r` sets refresh rate.
-Lower render sizes upscale; higher ones supersample. For 1.5× supersampling:
+Pyroshine sets these variables for streamed applications and their children.
+`-W`/`-H` set the output size, `-w`/`-h` the game's render size, and `-r` the
+refresh rate. Smaller render sizes upscale; larger ones supersample. For 1.5×
+supersampling:
 
 ```sh
 /usr/bin/gamescope -f -W "$MOONSHINE_CLIENT_WIDTH" -H "$MOONSHINE_CLIENT_HEIGHT" -w $((MOONSHINE_CLIENT_WIDTH * 3 / 2)) -h $((MOONSHINE_CLIENT_HEIGHT * 3 / 2)) -r "$MOONSHINE_CLIENT_FRAMERATE" -- %command%
 ```
 
-Gamescope can also help with focus/scaling problems. Outside a stream, provide
-fallbacks such as `${MOONSHINE_CLIENT_WIDTH:-2560}`; Pyroshine's variables are absent.
+Outside a stream these variables are absent, so give fallbacks such as
+`${MOONSHINE_CLIENT_WIDTH:-2560}` in a hand-written command. Gamescope can also
+help with focus or scaling problems.
 
-## Match a game's fullscreen resolution to the stream
-
-Set the in-game resolution to the client's resolution, or use borderless/windowed
-mode at that size, so frames reach the client without scaling. A fullscreen game
-still set to a larger resolution from another client or monitor is shown whole,
-scaled down into the stream, and the mouse reaches all of it, so you can open its
-settings and change the resolution. Smaller windows are scaled up. Use
-[Gamescope above](#use-gamescope-with-the-clients-resolution) to render at a
-different internal resolution on purpose.
-
-## Run Flatpak Steam inside Pyroshine's compositor
+### Run Flatpak Steam inside Pyroshine's compositor
 
 Replace the native Steam entry with:
 
@@ -393,11 +529,11 @@ command = [
 ]
 ```
 
-The separate D-Bus session prevents host portals from redirecting Flatpak to the
-physical desktop. It keeps Pyroshine's display and audio environment effective.
-Quit any existing Flatpak Steam before launching the stream.
+The separate D-Bus session stops the host's portals from moving Flatpak to
+the physical desktop, so Pyroshine's display and audio stay in effect. Quit
+any running Flatpak Steam before starting the stream.
 
-## Run Flatpak Bottles or Faugus Launcher inside Pyroshine's compositor
+### Run Flatpak Bottles or Faugus Launcher inside Pyroshine's compositor
 
 Wrap the Bottles scanner's commands the same way:
 
@@ -428,12 +564,11 @@ command = [
 ]
 ```
 
-As with Flatpak Steam, the separate D-Bus session keeps the host portal from
-moving the game to the physical desktop.
+### Run a desktop environment for a full remote desktop
 
-## Run a desktop environment for a full remote desktop
-
-Add your installed desktop as an application, for example Plasma:
+To stream your signed-in desktop itself, use [Desktop Mode](DESKTOP_MODE.md).
+To start a separate desktop session inside the stream instead, add your
+installed desktop as an application, for example Plasma:
 
 ```toml
 [[application]]
@@ -451,98 +586,23 @@ command = ["/usr/bin/start-cosmic"]
 env = { COSMIC_BACKEND = "winit" }
 ```
 
-Run a nested compositor as a Wayland client, not as an X11 client. Pyroshine's
-compositor gives a Wayland window the stream's resolution, but keeps an X11
-window at the size it asks for and scales it to the stream, as it does for
-games. COSMIC's compositor uses its X11 backend when `DISPLAY` is set, and its
-X11 window asks for 1280x800, so the desktop would stay at 1280x800 whatever the
-stream's resolution; `COSMIC_BACKEND = "winit"` selects its Wayland backend.
+Run a nested compositor as a Wayland client, not an X11 client. Pyroshine
+gives a Wayland window the stream's resolution, but keeps an X11 window at the
+size it asks for and scales it, as it does for games. COSMIC's compositor uses
+its X11 backend when `DISPLAY` is set, and its X11 window asks for 1280x800, so
+the desktop would stay at that size; `COSMIC_BACKEND = "winit"` selects its
+Wayland backend. Other nested compositors, such as `/usr/bin/sway`, work the
+same way.
 
-Other nested compositors use the same mechanism, such as `/usr/bin/sway`.
-The packaged service supplies the runtime directory and session bus; Plasma
-needs no extra wrapper. Log out of local Plasma first: two full sessions for
-one user conflict through D-Bus and user services.
+Sign out of the local Plasma session first: two full sessions of one user
+conflict through D-Bus and user services. The packaged service provides the
+runtime directory and session bus, so Plasma needs no extra wrapper.
 
-`output_scale` is optional (default `1.0`); it changes logical desktop size while
-preserving the client's physical stream resolution. Fully stop/relaunch after
-changing it. Use this setting rather than nested `kscreen-doctor` changes or
-`QT_SCALE_FACTOR`, which can produce mismatched geometry/clipped panels.
+`output_scale` is optional (default `1.0`). It changes the logical desktop
+size while the stream keeps the client's physical resolution. Stop and
+relaunch the application after changing it. Use this setting rather than
+`kscreen-doctor` inside the stream or `QT_SCALE_FACTOR`, which can give
+mismatched geometry or clipped panels.
 
-This starts an already-authenticated user's desktop. A display manager/login
-screen cannot run as a streamed application; keep host logins managed by the
-system display manager.
-
-## Read why a launch or stream failed
-
-Pyroshine reports the cause of a failure where you can see it:
-
-- **Launch failures** (missing command, failed hook, an application that exits
-  right away, a port held by another program) are returned to the client, which
-  shows them in its error dialog, for example *The application command 'heroic'
-  was not found*. An application that exits during launch names its exit status
-  or signal.
-- **Rejected stream settings** (a codec, 4:4:4 or HDR combination the GPU did not
-  pass at startup, invalid audio settings) reach Moonlight only as an RTSP error
-  code. The web interface's **Diagnostics → Recent problems** lists the exact
-  request and the profiles that work.
-- **Sessions that end unexpectedly** show the cause on **Home**: the
-  application's exit status or signal and how long after launch it ended, or
-  the encoder failure that stopped the stream.
-
-The desktop tray also notifies about these. **Logs → Session history** keeps each session's stop
-reason after the page is closed.
-**Copy diagnostics** on **Logs → Diagnostics** copies the host checks, session,
-latest stream statistics and recent problems as one JSON report for a bug report;
-it contains no keys, PINs or certificates.
-
-## Collect a support bundle
-
-For a bug report, attach a support bundle. In the web interface, use
-**Diagnostics → Save support bundle**. From a terminal or over SSH, run as the
-streaming user (without sudo):
-
-```sh
-pyroshine diag
-```
-
-It writes `pyroshine-diag-<date>-<time>.tar.gz` to the current directory
-(`-o <file or directory>` chooses another place). The bundle holds the
-diagnostic report, the last two minutes of stream statistics with GPU
-readings, host and GPU details, the configuration, the service status and its
-recent log, and `vulkaninfo --summary`. The web interface downloads the same
-file.
-
-Identifying values are replaced: the home directory, user and host names, the
-server name, client names and IDs, certificate fingerprints, UUIDs and IP
-addresses (`<lan-ip-1>`, `<ip-1>`, numbered consistently). Review the files
-before sharing.
-
-When the running server cannot be reached (it is stopped, older than the
-command, or runs as another user), `pyroshine diag` collects what it can
-itself and lists what it could not. It also runs the health check, unless a
-Pyroshine server is running or `--no-health-check` is given. `--offline` skips
-asking the server.
-
-## Debug a failing application
-
-Applications discard output by default. Capture it by editing the existing entry:
-
-```toml
-[[application]]
-title = "Steam"
-command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
-stdout = "journal"
-stderr = "journal"
-```
-
-Restart, retry the launch, then read its logs. The lines carry the
-application's title:
-
-```sh
-journalctl -t 'Steam' -e
-```
-
-Add `-f` to follow retries. The sandbox's own errors (for example a command
-that cannot start) go to the same output. Scanners also accept
-`stdout`/`stderr`; file output such as `"append:/path/to/log.txt"` and the
-other systemd output names are supported.
+This starts the desktop of a user who is already signed in. A display manager
+or login screen cannot run as a streamed application.

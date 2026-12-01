@@ -158,6 +158,22 @@ launch. PyroWave has no 10-bit SDR format, so its `dynamicRangeMode=1` stays
 HDR10. A codec the GPU cannot encode in 10-bit SDR is refused, as any
 unverified profile is.
 
+## Audio quality
+
+The stream layout and the bitrate are negotiated separately, independent of the
+video codec. The client chooses the layout: channel count, and for surround the
+GameStream high-quality layout (`x-nv-audio.surround.AudioQuality`), whose
+separate mono streams it must decode. The bitrate of stereo and the normal
+surround layouts comes from an audio quality level (`AudioQuality` in
+`moonshine-core/src/session/stream/audio/mod.rs`). DESCRIBE advertises the highest level as
+`x-moonshine-audio.quality:2`; Pyrolight requests a level (`0` standard, `1`
+high, `2` maximum) with the same attribute in ANNOUNCE. A higher number selects
+the highest level; malformed or duplicated values are rejected with 400. Other
+clients get `[stream.audio] quality`. Opus packets carry their own size, so every
+client decodes every level. The high-quality surround layouts keep their fixed
+bitrates. User-facing levels and bitrates are in
+[`[stream.audio]`](CONFIGURATION.md#streamaudio).
+
 ## Live bitrate
 
 A paired client may change the encoder bitrate of its own stream without
@@ -235,7 +251,7 @@ cargo test -p moonshine-core --lib -- app_scanner::catalog webserver steam_insta
 - `app_scanner::steam::tests` and `app_scanner::service::tests::steam_shortcuts_*`:
   saved shortcut launch IDs, custom art, profile/file watches, catalog refresh,
   rename stability and retention during failed reads.
-- `webserver::security_tests::serverinfo_advertises_the_app_sources_version`.
+- `webserver::security_tests::serverinfo_advertises_integration_versions`.
 - `session::steam_game::tests`: log parsing from real Steam lines, the state
   machine, tailing across partial writes and rotation, read bounds, and the
   observer ending with the session.

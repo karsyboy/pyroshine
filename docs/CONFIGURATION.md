@@ -6,6 +6,28 @@ and required fields follow the Rust configuration types in
 Environment variables and client-negotiated stream parameters are separate
 from this file.
 
+## Common settings
+
+| To change | Setting |
+| --- | --- |
+| The host name clients show | [`name`](#top-level-settings) |
+| Whether new clients may pair | [`webserver.enable_pairing`](#webserver) |
+| Streaming ports | [`[webserver]`](#webserver), [`[stream]`](#stream) and its [video](#streamvideo), [audio](#streamaudio) and [control](#streamcontrol) tables |
+| Opening the web interface to other devices | [`[management]` `address` and `tls`](#management) |
+| Which encoder H.264/HEVC/AV1 use | [`stream.video.encoder`](#streamvideo) |
+| PyroWave pacing or queue | [`stream.video.pyrowave_pacing` and `pyrowave_queue`](#streamvideo) |
+| Periodic statistics in the log | [`stream.video.log_stats`](#streamvideo) |
+| Audio bitrate or the client microphone | [`[stream.audio]`](#streamaudio) |
+| Controller type or the Home-button shortcut | [`[stream.control.gamepad]`](#streamcontrolgamepad) |
+| The GPU on a multi-GPU host | [`compositor.gpu`](#compositor) |
+| HDR, VRR capture or the keyboard layout | [`[compositor]`](#compositor), [`[compositor.keyboard]`](#compositorkeyboard) |
+| Applications and launchers | [`[[application]]`](#application), [`[[application_scanner]]`](#application_scanner), [`[library]`](#library) |
+| Streaming the signed-in desktop | [`[desktop]`](#desktop) |
+| Capping game frame rates | [`[frame_limit]`](#frame_limit) |
+| Session history | [`[history]`](#history) |
+| Extra devices in the application sandbox | [`[sandbox]`](#sandbox) |
+| Where the file lives | [File location and loading](#file-location-and-loading) |
+
 ## File location and loading
 
 The CLI reads `$XDG_CONFIG_HOME/moonshine/config.toml` when `XDG_CONFIG_HOME` is
@@ -86,7 +108,7 @@ command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
 | Setting | Type / default | Effect |
 | --- | --- | --- |
 | `name` | string, `"Pyroshine"` | Host name shown to clients and advertised through discovery. |
-| `address` | string, `"0.0.0.0"` | Bind address for web and stream listeners. `0.0.0.0` is IPv4; `::` enables dual-stack IPv4/IPv6. With a specific non-loopback address, the pairing PIN page is additionally served on `127.0.0.1` at the HTTP port. |
+| `address` | string, `"0.0.0.0"` | Bind address for web and stream listeners. `0.0.0.0` is IPv4; `::` enables dual-stack IPv4/IPv6. With a specific non-loopback address, an extra loopback listener on the HTTP port serves only host-local revocation (`POST /unpair`). |
 | `inhibit_sleep` | boolean, `true` | Ask logind to block suspend while streaming. Requires the shipped polkit rule and `pyroshine` group access; the packaged service grants that group. Failure logs a warning and does not prevent streaming. |
 | `application` | array of tables, Steam entry | Static applications exposed to clients; see below. |
 | `application_scanner` | array of tables, Steam scanner in generated config; `[]` if omitted from an existing file | Discover installed applications and keep them current while Pyroshine runs; see below. |
@@ -129,7 +151,7 @@ microphone is on, `stream.audio.microphone_port`) share a port, `[stream].timeou
 address. The web interface's settings editor applies the same checks.
 
 Pair through the [web interface](MANAGEMENT.md#pair-a-client) or
-[from a terminal](INSTALLATION.md#pair-from-a-terminal). See
+[from a terminal](MANAGEMENT.md#pair-from-a-terminal). See
 [Security administration](SECURITY_ADMINISTRATION.md) for request lifetimes,
 identity recovery and revocation.
 
@@ -141,7 +163,7 @@ GameStream ports, with its own administrator sign-in.
 
 | Setting | Type / default | Effect |
 | --- | --- | --- |
-| `enabled` | boolean, `true` | Serve the web interface. Without it, manage Pyroshine with the tray and `pyroshine pair`. |
+| `enabled` | boolean, `true` | Serve the web interface. Without it, pair with `pyroshine pair`; the tray can still end a session and show notifications, but its pages do not open. |
 | `address` | IP string, `"127.0.0.1"` | Listen address. Loopback keeps it on the host; reach it through an SSH tunnel. Any other address (for example `"0.0.0.0"` or `"::"` for all) requires `tls = true`. |
 | `port` | integer, `47990` | TCP port. Must differ from the GameStream TCP ports. |
 | `tls` | boolean, `false` | Serve HTTPS. Required for a non-loopback `address`. |
@@ -646,7 +668,8 @@ frame_limit_mode = "off"
 - It is fixed when the application starts. A reconnect at another frame rate
   keeps the running game's limit; restart the game to change it.
 - Your own settings win: a `DXVK_FRAME_RATE`, `VKD3D_FRAME_RATE` or MangoHud
-  configuration (`MANGOHUD_CONFIG`, `MANGOHUD_CONFIGFILE`, `DISABLE_MANGOHUD`)
+  configuration (`MANGOHUD_CONFIG`, `MANGOHUD_CONFIGFILE`, `DISABLE_MANGOHUD`,
+  `MANGOHUD_DLSYM`)
   in the user manager's environment is kept, and a game's own launch options
   (Steam's `… %command%`, `env` in the command) apply after Pyroshine's.
 - With `"mangohud"`, MangoHud's own configuration file is not read for these

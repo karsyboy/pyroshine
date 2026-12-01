@@ -101,18 +101,25 @@ Loss of the server process or its capture-worker ownership connection triggers
 restoration. Guard restart replays a journal only in the same graphical login,
 identified by user, boot, logind session and Wayland socket identity.
 
-To restore without a running server:
+To restore the desktop by hand:
 
-```sh
-pyroshine desktop restore
-```
+1. In the web interface, open **Settings → Desktop Mode** and select
+   **Restore desktop**. The page also reports incomplete recovery. **Home**
+   links there while Desktop Mode waits for a reconnect or could not restore
+   the displays.
+2. If the server is not running, run this on the host as the streaming user
+   instead (the guard does the work):
 
-The Dashboard provides the same operation and reports incomplete recovery.
+   ```sh
+   pyroshine desktop restore
+   ```
+
+3. If saved monitors are disconnected, the available displays recover and the
+   journal is kept. Reconnect the missing monitors and restore again.
+
 The session cannot become Idle or accept another launch until recovery is
-confirmed. If saved monitors are disconnected, available displays recover and
-the journal remains; reconnect missing monitors and retry Restore. If no
-physical output is available, the guard retains its virtual output while it
-can, rather than intentionally removing the last usable image. Exact window
+confirmed. If no physical output is available, the guard keeps its virtual
+output while it can, rather than removing the last usable image. Exact window
 placement is not journaled.
 
 Inspect the guard independently:

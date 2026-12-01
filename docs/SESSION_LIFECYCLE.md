@@ -1,0 +1,227 @@
+# Session lifecycle
+
+This guide holds the session manager's contracts: how a launch becomes a
+stream, how negotiation and reconnects change it, who may control it, and how
+it is torn down. The [architecture overview](ARCHITECTURE.md#client-lifecycle)
+shows where these fit. Paths are relative to `moonshine-core/src/`.
+
+## Transitions and negotiation
+
+`session/manager.rs` owns the single optional session; `session/mod.rs` builds
+its `Initialized`, `Launched` and `Active` states. Application and compositor
+lifetime is separate from a client's *stream epoch*: a reconnect can keep the
+application while resetting or replacing encoders and transport state.
+
+| Step | Owner and contract |
+| --- | --- |
+| HTTP launch | Authenticated GameStream API initializes and launches the application and compositor |
+| RTSP ANNOUNCE | Validates negotiated formats and numeric domains; for an active session, pauses the live epoch, then publishes pending video/audio contexts |
+| RTSP PLAY | After checking every prerequisite, constructs initial streams or commits a reconnect transition. The first PLAY applies the ANNOUNCE output mode (resolution, refresh rate, HDR) to the running compositor before starting streams, or fails; the session context then reports the negotiated mode, as after a reconnect |
+| Control `StartB` | Opens the persistent audio/video start latches; tools open the same latches through the manager |
+| HTTP resume | Validates and publishes session keys and retains requested session parameters; RTSP remains authoritative for encoded stream properties. Accepted for a streaming session and for a launched (or launching) one whose client gave up before its first PLAY, where the resuming client's PLAY constructs the initial streams; refused before launch and during the first PLAY |
+| Unchanged reconnect | Pauses both streams, keeps the video pipeline and Pulse sockets, resets client-visible sequencing and encoder state (IDR), and activates transport before PLAY completes |
+| Changed reconnect | Pauses both epochs, reconfigures compositor output only for resolution, refresh rate or HDR changes (configuring existing windows held at the output size to the new size), and commits new video/audio resources before activating delivery |
+| Failed ANNOUNCE pause | One medium may already be paused and a worker no longer answers; the session is handed to teardown |
+| Cancel, application exit or failure | One teardown stops the application's sandbox and joins every worker; only then can a new launch start |
+
+Negotiation invariants:
+
+- **Pending is not active.** Keep pending and active contexts separate until
+  PLAY. Epoch barriers ensure old frames and packets never enter a new stream.
+- **Validate before changing anything.** Launch, resume and ANNOUNCE values are
+  checked against shared numeric domains (`session/negotiation.rs`,
+  `VideoStreamContext::validate`) before the manager pauses, rekeys or
+  reconfigures. A rejected request leaves the working stream unchanged. The
+  domains are consumer limits (representable extents, one-datagram shards,
+  32-bit rate control, implemented audio durations), not quality caps.
+- **No silent fallback.** An unsupported codec, chroma, bit depth or range fails
+  negotiation; the server never substitutes another format.
+- **Epochs belong to one generation.** PLAY snapshots its authorization
+  generation and the keys published for it under the manager lock; the start
+  request or reconnect plan carries that snapshot to every worker, and each new
+  epoch (`BeginEpoch`) is activated for that generation. The video and audio
+  senders deliver only after `StartB`, to an endpoint discovered by the active
+  epoch's generation, while that generation is the current authorization. A
+  `/resume` therefore ends delivery to the replaced client immediately, without
+  waiting for ANNOUNCE, and interrupts a paced send in progress; a PING of the
+  new generation discovers an endpoint but delivers nothing until its PLAY
+  activates an epoch. A PLAY whose generation a newer `/resume` replaced while
+  it reconfigured fails; the manager records the contexts the workers now run so
+  the next reconnect is planned against reality.
+- **Lifecycle commands do not wait for `StartB`.** The start latch gates
+  capture, encoding and sending only. Pause, reset, reconfiguration and epoch
+  activation are served before it, so a client that completed PLAY and
+  disappeared before `StartB` can be resumed (unchanged or changed mode).
+- **Audio follows the same barrier.** Every reconnect, including unchanged
+  settings, runs Pause → producer reset → begin epoch for audio as for video.
+  Opus and RTP/FEC state are recreated and Pulse discards queued PCM before
+  activation. Pulse client connections survive; a layout change rebuilds output
+  converters without closing application sockets.
+
+## Authorization and keys
+
+- Each authenticated `/launch` or `/resume` starts an **authorization
+  generation** (`session/authorization.rs`): the paired client's normalized
+  address plus fresh session identifiers. RTSP accepts only that address, and
+  ANNOUNCE/PLAY commit only within the generation that issued them. RTSP
+  possession alone never implies pairing authorization.
+- Media PINGs must come from that address and, for clients announcing
+  `ML_FF_SESSION_ID_V1`, echo the generation's ping payload; source ports may
+  differ for NAT. A PING discovers an endpoint but cannot activate a paused epoch.
+- The control stream (`stream/control/peers.rs`) admits candidates by address
+  and connect data, but dispatches only the peer that authenticates with the
+  HTTPS-delivered AES-GCM key. Only that active peer extends the stream timeout
+  and receives feedback.
+- Session keys (`session/keys.rs`) carry a server-owned generation; consumers
+  detect changes by generation, never by the client's `rikeyid`. AES-GCM nonce
+  counters for video and control belong to the key bytes through a
+  process-lifetime ledger, so recreation, reconnect or a later session reusing
+  the key continues the same counters. An encrypted video epoch encrypts every
+  shard or emits none; nonce exhaustion retires the key. Audio uses the
+  protocol's AES-CBC IV (`rikeyid` plus RTP sequence).
+
+## Input ownership across reconnects
+
+The authenticated controlling peer owns input. When it disconnects or its
+generation is replaced, the control stream releases held keys and buttons,
+cancels touch, pen and text input, neutralizes every virtual controller,
+cancels pending Home/Guide timers and revokes the feedback route before the
+cleanup is acknowledged.
+
+Virtual controllers stay plugged in across ownership changes, so a retained game
+does not observe an unplug. Native Inputtino callbacks hold an owner-switchable
+route (`control/input/ownership.rs`), never a peer's channel; feedback produced
+while unowned is dropped. The next peer's first input for a slot claims it and
+replays LED and trigger-effect state (never rumble). A different controller
+identity, a controller missing from the client's active mask, or teardown
+destroys the device. A delayed disconnect from a replaced generation cannot
+release the new owner's input.
+
+Feedback delivery never blocks: the control loop drains the owner's bounded
+feedback channel while it may itself wait to queue gamepad commands, so a
+blocking producer could stall input, reconnect and shutdown. When the channel is
+full, the route coalesces per kind (the latest rumble supersedes an undelivered
+one, so a stop is never lost; LED, trigger and motion-enable state is re-sent
+from current state) and the gamepad timer task retries until the owner accepts
+it or is revoked. Native controller threads (report, UHID event, force-feedback
+listener) are owned and joined by the device's destructor, which therefore
+returns only after no callback can run and the kernel device is gone; see
+`vendor/inputtino/LOCAL_CHANGES.md`.
+
+## Browser clients
+
+The web interface's Play page is a client of the same session model
+(`session/browser.rs`, `management/web/stream.rs`). A browser owns an
+authorization generation whose endpoint is a `BrowserEndpoint` instead of a
+network address: `StreamAuthorization::admits_peer` is false for it, so no
+PING, ENet connection or microphone datagram from the network is ever admitted
+for that generation. `SessionManager::stream_to_browser` takes a Moonlight
+client's steps: `/launch` (initialize with the endpoint, launch) or `/resume`
+for a session whose client left, then ANNOUNCE and PLAY with contexts the web
+interface negotiated (unencrypted, as the WebTransport connection is). A
+session that another client streams is refused. While the generation is
+current:
+
+| Path | Browser delivery |
+| --- | --- |
+| Video | The packet consumer reads the current authorization per frame; for a browser it hands the encoded frame, with its in-flight credit, to the packet handler instead of packetizing. The handler forwards it under the same start, pause and generation rules as a batch, so capture admission still bounds the frames in flight. |
+| Audio | The handler forwards the Opus payload of each data packet; audio FEC is not sent. |
+| Control | The control loop adopts the browser's command receiver as the active owner (presence is attached at once), dispatches input, key-frame and invalidation requests and `Start` as the active peer's messages, sends it feedback, and detaches it like a disconnected peer when its link closes. A new generation (a Moonlight `/resume`) sends the browser `Ended`. Browser commands are awaited between ENet polls, so input does not wait for the ENet timeout. |
+| Microphone | The receiver takes the browser's plain Opus packets on the same decode path. |
+
+`management/web/stream.rs` carries the endpoint over WebTransport (QUIC, UDP
+on the web interface's address and port): upstream Moonshine's wire protocol,
+Reed-Solomon shards sized to the path's datagram limit, and a sender that waits
+while more than two frames are queued, holding the frame's credit. A stream
+needs a single-use token from an authenticated administrator request, bound to
+the page's address and valid 30 s, and the WebTransport request must come from
+the interface's own origin and host name. Its self-signed certificate is
+replaced every 10 days and pinned by the page (`serverCertificateHashes`).
+
+## Session ownership and shutdown
+
+The manager's lifecycle is explicit; absence of state never means idle:
+
+| State | Meaning |
+| --- | --- |
+| `Idle` | No session and no owned resources. The only state that accepts `/launch`. |
+| `Live` | A session record (epoch, stop manager, authoritative context, live stream contexts, the application sandbox's name, start latches) plus either the owned state or one in-flight transition that checked it out. HTTP and RTSP see the context in both cases. |
+| `Stopping` | One teardown task owns everything. The session is not reported; its keys, pending contexts and authorization are retired, and a replacement launch waits (bounded) for completion. |
+
+**Transitions** (initialize, launch, PLAY start/resume, active ANNOUNCE pause)
+validate every prerequisite under the manager mutex, then run in a
+manager-owned task with the mutex released. An HTTP timeout or dropped RTSP
+connection does not drop the work. Each transition holds its session's
+completion token and runs under the session's cancellation, so a stop cancels
+it at any await and teardown waits until it hands back what it checked out. A
+result commits only if the session epoch and transition id are still current
+and the session is not stopping. A failed transition never leaves half-applied
+state: it starts a full teardown. Duplicate, premature or stale requests are
+rejected without touching the retained application or streams.
+
+**Workers** (compositor, video pipeline thread and packet task, audio encoder
+and packet task, PulseAudio server, control stream, gamepad thread) register a
+`lifecycle::WorkerGuard` before they are spawned and drop it last, after their
+sockets, threads, GPU objects and frames. Stream workers produce and send media
+only after `StartB`, through a persistent `lifecycle::StartLatch`: it may open
+before, during or after workers wait, duplicate opens are no-ops, and a stop
+before `StartB` cancels the wait and releases the worker's socket. While waiting
+they keep serving pause, reset and reconfiguration commands.
+
+**XWayland** is owned by the compositor (`compositor/xwayland_process.rs`),
+which holds a pidfd for the child it spawned. Teardown closes its Wayland
+client, waits (then `SIGKILL`s via the pidfd), and releases the display lock and
+sockets before the compositor's worker guard drops. A surviving process keeps
+the session `Stopping`. A retained-session reconnect does not touch XWayland.
+
+The **compositor thread** is joined before its worker guard drops, and it holds
+the capture Vulkan device until then. The GPU driver releases the thread's EGL
+state in thread-local destructors after the compositor returns; on NVIDIA,
+destroying a Vulkan device while they run deadlocks inside the driver. Since
+the video pipeline usually drops the last reference to the capture device, the
+device must outlive the thread, not only the compositor loop.
+
+**Teardown** has a single owner per session, started by user cancel, a worker or
+application exit (through a per-session watchdog that only hands over), a failed
+transition, or service shutdown. In order, it stops the application's sandbox
+while the compositor and audio still serve it (if a transition is in flight,
+that is cancelled first and the sandbox is stopped after it hands back), triggers the
+session stop, drops the owned state, waits for every worker and transition,
+drops state handed back by transitions, then reports `Idle` and returns freed
+heap memory to the system (`malloc_trim` on a blocking thread: each session's
+threads get their own glibc arenas, which otherwise keep it). The
+sandbox name is recorded before a launch starts, and the sandbox registers under
+it as soon as bwrap reports its init, so a launch cancelled after that is still
+stopped; a launch cancelled earlier kills bwrap (`kill_on_drop`), and the init
+dies with it. `Application` drop never blocks; stopping the sandbox is an
+awaited, bounded task on a blocking thread.
+
+`Idle` requires established application termination: the sandbox's init (PID 1
+of its namespace) must have exited, which ends every process left in the
+namespace. The stop sends the init SIGTERM; it forwards SIGTERM to every
+process and SIGKILLs what is left after 5 s; Pyroshine waits 8 s on the init's
+pidfd, then SIGKILLs it and waits 2 s more (`sandbox::launcher`). Then the
+device helper, the uinput proxy and the sandbox's cgroup go, and the post
+commands start on their own thread (the session does not wait for them). If
+termination cannot be established, the session follows the terminal teardown
+policy below instead of becoming idle. A launch first stops a sandbox still
+registered under the same name and refuses to start if it does not stop.
+
+**Deadlines.** Application stop is bounded to 11 s (`APPLICATION_STOP_DEADLINE`:
+the 8 s SIGTERM wait, 2 s after SIGKILL, and 1 s of slack) and
+worker exit to the rest of a 25 s end-to-end deadline
+(`SESSION_TEARDOWN_DEADLINE`). Exceeding the deadline, or failing to establish
+that the application terminated, is terminal: the session stays `Stopping`, new
+sessions are refused, and the service shuts down for its supervisor to restart
+it. Service shutdown (SIGTERM/SIGINT) completes
+only after session teardown finishes or fails within the same deadline.
+
+## Validation
+
+- `session/manager/lifecycle_tests.rs` drives the manager through a fake
+  backend with barriers and fault injection at every transition await.
+- Stream workers have socket-release tests in their modules.
+- Changes to negotiation, reconnects, keys or teardown also need the
+  [reconnect validation](reconnect-validation.md) matrix with a real client,
+  and the benchmark's [lifecycle cycles](BENCHMARKING.md#lifecycle-cycles) on
+  the GPU. Unit tests do not prove remote-client resume.

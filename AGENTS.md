@@ -1,270 +1,246 @@
 # Working in Pyroshine
 
-Pyroshine is a Linux game-streaming server derived from Moonshine, serving
-Moonlight-compatible clients and adding native PyroWave streaming. This file is
-a repository map and engineering contract for coding agents. It points to the
-authoritative documents; read the ones relevant to the change, not every guide.
+Pyroshine is a Linux game-streaming server derived from Moonshine. It serves
+Moonlight-compatible clients and adds native PyroWave streaming. This file
+tells coding agents how the repository is laid out, which rules every change
+keeps, and which checks to run. It links to the guides that hold the details;
+read the ones relevant to your change, not every guide.
 
 Related repositories:
 
-- [Pyrolight](https://github.com/karsyboy/pyrolight):
-  the client fork. Protocol, capability-bit and PyroWave wire changes must stay
-  compatible with it (and its `moonlight-common-c` submodule fork).
-- [`Themaister/pyrowave`](https://github.com/Themaister/pyrowave): the codec, vendored
-  in `vendor/pyrowave/` with a numbered patch series; Pyrolight builds its decoder
-  from the same tree.
+- [Pyrolight](https://github.com/karsyboy/pyrolight): the client fork.
+  Protocol, capability-bit and PyroWave wire changes must stay compatible with
+  it and its `moonlight-common-c` submodule fork.
+- [`Themaister/pyrowave`](https://github.com/Themaister/pyrowave): the codec,
+  vendored in `vendor/pyrowave/` with a numbered patch series. Pyrolight
+  builds its decoder from the same tree.
 
 ## Working approach
 
-- Inspect the relevant code, tests and guide before editing. Treat the current
-  implementation as the source of truth; documents can be stale.
-- Prefer root-cause fixes over symptom workarounds, and explain the cause.
+- Inspect the relevant code, tests and guide before editing. The current
+  implementation is the source of truth; documents can be stale.
+- Prefer root-cause fixes over workarounds, and explain the cause.
 - Keep changes focused. Avoid unrelated refactors, renames and formatting churn.
-- Preserve existing behavior, protocols and defaults unless the task explicitly
-  changes them. If you find an unrelated defect, report it instead of silently
-  redesigning behavior.
+- Preserve existing behavior, protocols and defaults unless the task changes
+  them. Report an unrelated defect instead of silently redesigning behavior.
 
 ## Identity and compatibility
 
-- Native packages and portable installations expose the `pyroshine` command and
-  service; the Rust server artifact remains `moonshine`.
-- Internal crate names, config/state paths, `MOONSHINE_*` environment variables,
-  and protocol identifiers intentionally retain `moonshine`. Do not rename them:
-  this preserves compatibility and eases upstream synchronization.
-- Nix also retains the `moonshine` package/executable and `services.moonshine`
-  module interface; follow `docs/NIXOS.md` for that integration.
-- `dist/` holds one set of `pyroshine-*` service, udev, polkit and AppArmor
-  files, used by `nfpm.yaml`, the release workflow and Nix (`nix/package.nix`);
-  the Nix module and the packaged service both run in the `pyroshine` group.
-  Upstream's `moonshine-*` copies are not kept.
+- Packages and portable installs expose the `pyroshine` command and
+  `pyroshine@.service`; the Rust server binary is still `moonshine`.
+- Crate names, config and state paths (`~/.config/moonshine`,
+  `~/.local/share/moonshine`), `MOONSHINE_*` environment variables and
+  protocol identifiers keep `moonshine`. Do not rename them: they preserve
+  compatibility and ease upstream synchronization.
+- Nix keeps the `moonshine` package and executable and the
+  `services.moonshine` module; see `docs/NIXOS.md`.
+- `dist/` holds the one set of `pyroshine-*` service, udev, polkit and
+  AppArmor files, used by `nfpm.yaml`, the release workflow and Nix
+  (`nix/package.nix`). The packaged service and the Nix module both run in the
+  `pyroshine` group. Upstream's `moonshine-*` copies are not kept.
 - Preserve license notices and attribution.
 
 ## Repository map
 
-Paths are relative to the repository root; core rows use `moonshine-core/src/`
-unless explicitly marked as root. `docs/ARCHITECTURE.md` explains how they fit together.
+Rows use paths under `moonshine-core/src/` unless marked as root.
+`docs/ARCHITECTURE.md` shows how they fit together.
 
 | Area | Responsibility |
 | --- | --- |
-| Root `src/main.rs` | CLI, config loading, startup probes, server wiring, shutdown; `pair.rs` and `diag.rs` subcommands |
-| `desktop/` | Independently supervised existing-desktop output/audio guard, native KDE/GNOME adapters, private lifecycle RPC, durable recovery and reconnect grace |
-| `config.rs`, `healthcheck.rs`, `gpu.rs` | Config loading/defaults; host/codec capability checks; capture/encode GPU identity |
-| `app_scanner/` | Application catalog: Steam, Lutris, Heroic, Bottles, Faugus Launcher and desktop-entry discovery, change watching (`watch.rs`), stable IDs and visibility (`identity.rs`, `library.toml`), reconciliation (`catalog.rs`), box art cache (`artwork.rs`), worker (`service.rs`) |
+| Root `src/main.rs` | CLI, config loading, startup probes, server wiring, shutdown; `pair.rs`, `diag.rs`, `web.rs` and `restart.rs` |
+| Root `src/tray/` | Desktop tray (`ksni`, notifications, browser launcher; no GUI toolkit), run by the server as a child process (`launcher.rs`) |
+| `config.rs`, `healthcheck.rs`, `gpu.rs` | Config loading and defaults; host and codec checks; capture/encode GPU identity |
+| `app_scanner/` | Application catalog: launcher scanners, change watching, stable IDs and visibility (`library.toml`), reconciliation, box art, worker |
 | `clients.rs`, `state.rs`, `durable.rs`, `tls.rs`, `crypto.rs` | Paired-client trust, durable `state.toml`, atomic private writes, TLS identity, AES helpers |
-| `webserver/` (`mod.rs`, `pairing.rs`, `bandwidth.rs`) | GameStream HTTP/HTTPS API, operator pairing, PyroWave bandwidth probe |
-| `calibration/` | Authenticated UDP bandwidth calibration: plan, wire format, run sender, recommendation, reference receiver; video-port arbitration with sessions |
+| `webserver/` | GameStream HTTP/HTTPS API, operator pairing, PyroWave bandwidth probe |
+| `calibration/` | Authenticated UDP bandwidth calibration and video-port arbitration with sessions |
 | `rtsp.rs`, `ingress.rs`, `discovery.rs` | RTSP negotiation; bounded connection supervision; mDNS |
 | `session/manager.rs`, `session/mod.rs`, `session/lifecycle.rs` | Session states, transitions, teardown ownership, worker guards and start latches |
-| `session/browser.rs` | A browser (the web interface's Play page) as a session client: endpoint carried by an authorization generation, encoded frames, commands and events |
-| `session/application.rs`, `session/inhibit.rs` | Application launch in its sandbox, environment and exit reports; logind sleep inhibition |
-| `sandbox/` | Upstream Moonshine's bubblewrap application sandbox: bwrap launch and named registry (`launcher.rs`), init, session pads (`devices.rs`, `device_helper.rs`), uinput proxy, per-sandbox user manager, host pre/post commands, profiles |
-| `session/authorization.rs`, `session/keys.rs`, `session/negotiation.rs` | Authorization generations; validated keys and nonce ownership; shared numeric domains |
-| `session/capture/` | Capture backend seam: selection, start/readiness contract (`start_capture_thread`), capabilities, output mode and pacing; the shared frame contract (`frame.rs`) and capture admission (`admission.rs`) |
-| `session/compositor/` | Isolated Game Mode capture backend, a headless Smithay compositor: scene, focus, cursor, Steam classification, input injection, XWayland ownership, native color-management protocols, capture eligibility and DMA-BUF export |
-| `session/stream/audio/` | Embedded PulseAudio-compatible server, Opus encoding, audio FEC/encryption, UDP |
-| `session/stream/control/` | ENet control protocol, peer authorization (`peers.rs`), input decoding/routing, Inputtino devices, ownership and feedback |
-| `session/stream/video/` | Negotiated formats, stream epochs, packetization, FEC, GSO/pacing, diagnostics |
-| `session/stream/video/pipeline/` | DMA-BUF import, compute conversion (`convert.rs`, `shaders/`), conventional encoders behind `backend.rs` (Pixelforge/Vulkan Video, `vaapi/`, `nvenc/`, runtime-loaded with generated `sys.rs` bindings), HDR metadata, padding removal, failure classification |
-| `session/stream/video/pyrowave.rs`, `pyrowave_protocol.rs` | Dynamic PyroWave C API, ABI/provenance checks, native resource ownership; dialect/profile negotiation |
-| `session/status.rs` | Public session phase from manager status and control-stream peer ownership |
-| `management/` | Management of the running server: shared operations (`ops.rs`), event hub (`hub.rs`), web interface (`web/`: HTTP API, SSE, static files, WebTransport browser streams in `stream.rs`) with administrator auth (`auth.rs`), session-bus adapter (`dbus.rs`), config store (`config_store.rs`), editor schema (`schema.rs`), telemetry, session history (`history.rs`), release checks (`updates.rs`) |
-| `gpu_sensors/` | Capture GPU readings for telemetry: sysfs/hwmon sensors, per-process DRM fdinfo engine time, runtime-loaded NVML |
-| `support/` | Redacted support bundles (`pyroshine diag`, `GetSupportBundle`): collection, redaction, tar writer |
+| `session/authorization.rs`, `session/keys.rs`, `session/negotiation.rs` | Authorization generations; keys and nonce ownership; shared numeric domains |
+| `session/browser.rs` | The web interface's Play page as a session client |
+| `session/application.rs`, `session/inhibit.rs` | Application launch in its sandbox, environment and exit reports; sleep inhibition |
+| `sandbox/` | Upstream Moonshine's bubblewrap sandbox: launch and registry, init, session pads, uinput proxy, per-sandbox user manager, host pre/post commands, profiles |
+| `session/capture/` | Capture backend seam, start/readiness contract, frame contract (`frame.rs`) and capture admission (`admission.rs`) |
+| `session/compositor/` | Game Mode capture backend: headless Smithay compositor, scene, focus, cursor, Steam classification, input injection, XWayland, color management, DMA-BUF export |
+| `desktop/` | Desktop Mode: the separately supervised output/audio guard, KDE/GNOME adapters, lifecycle RPC, recovery and reconnect grace |
+| `session/stream/audio/` | Embedded PulseAudio-compatible server, Opus, audio FEC/encryption, UDP, client microphone |
+| `session/stream/control/` | ENet control protocol, peer authorization, input routing, Inputtino devices, feedback |
+| `session/stream/video/` | Formats, stream epochs, packetization, FEC, GSO and pacing, diagnostics; PyroWave C API (`pyrowave.rs`) and negotiation (`pyrowave_protocol.rs`) |
+| `session/stream/video/pipeline/` | DMA-BUF import, compute conversion, conventional encoders behind `backend.rs` (Pixelforge/Vulkan Video, `vaapi/`, `nvenc/` with generated `sys.rs` bindings), HDR metadata, padding removal, failure classification |
+| `session/status.rs` | Public session phase |
+| `management/` | Operations (`ops.rs`), event hub, web interface (`web/`, including WebTransport streams and `auth.rs`), D-Bus adapter, config store, editor schema, telemetry, history, update checks |
+| `gpu_sensors/`, `support/` | GPU readings for telemetry; redacted support bundles |
 
-Other workspace and integration areas:
+Other areas:
 
-- `moonshine-tools/`: developer tools, including the `moonshine-bench` pipeline benchmark and
-  `moonshine-library` (scan launchers with isolated state, report timing and follow changes), and
-  `moonshine-udp-probe` (UDP bandwidth calibration client for real-network measurements).
-- `moonshine-management/`: the management API contract (D-Bus names, JSON documents,
-  error names, proxies) shared by the daemon, the web interface, the tray and the CLI.
-- `web/`: the web management interface (React/Material UI, npm only), built into
-  static files the server serves (packaged with the server).
-- Root `src/tray/`: the desktop tray (`ksni` StatusNotifierItem, notifications, browser
-  launcher; no GUI toolkit), run by the server as a child process in desktop sessions
-  (`launcher.rs`). The web interface and the tray are clients of the management
-  interface only; `moonshine-core` and `moonshine-management` must never depend on them.
-- `scripts/`: vendored PyroWave build helper, embedded SPIR-V regeneration
-  (`build-shaders.sh`), VA-API/NVENC binding regeneration
-  (`generate-encoder-ffi.sh`), changelog tooling/tests, measurement harnesses, the
-  baseline recorder and result comparison (`record_baseline.py`,
-  `bench_results.py`) and the hardware-test registry/runner
-  (`hardware_tests.toml`, `hardware_tests.py`).
-- `dist/`, `nfpm.yaml`, `.github/workflows/release.yaml`: native/portable packaging,
-  installers, systemd, device permissions and system policy. The Arch
-  `pyroshine-bin` PKGBUILD lives in `karsyboy/pyrowave-packages`.
-- `nix/`, `flake.nix`: Nix package, dependency build, development shell and service module.
-- `vendor/inputtino/`, `vendor/pixelforge/`, `vendor/pyrowave/`: generated dependencies
-  with numbered patch series; shared maintenance workflow in `vendor/README.md`.
+- `moonshine-management/`: the management contract (D-Bus names, JSON
+  documents, errors, proxies). `moonshine-core` and `moonshine-management`
+  must never depend on the web interface or the tray.
+- `moonshine-tools/`: `moonshine-bench`, `moonshine-library`,
+  `moonshine-udp-probe` and `moonshine-desktop-probe`.
+- `web/`: the React/Material UI web interface (npm only), served as static files.
+- `scripts/`: PyroWave build, shader and encoder-binding regeneration,
+  changelog tooling, vendor maintenance, measurement harnesses, baselines and
+  the hardware-test registry.
+- `dist/`, `nfpm.yaml`, `.github/workflows/`: packaging, installer, systemd,
+  device permissions and releases. The Arch `pyroshine-bin` PKGBUILD lives in
+  `karsyboy/pyrowave-packages`.
+- `nix/`, `flake.nix`: Nix package, development shell and service module.
+- `vendor/inputtino/`, `vendor/pixelforge/`, `vendor/pyrowave/`: generated
+  trees with numbered patch series (`vendor/README.md`).
 
-## Choose the source of truth
+## Where to look
 
-| Change | Consult |
+| Change | Guide |
 | --- | --- |
-| Components, data flow, startup, session lifecycle, invariants | `docs/ARCHITECTURE.md` |
-| Build, install locally, contribute, release | `CONTRIBUTING.md`; CI commands in `.github/workflows/ci.yaml` |
-| Configuration fields, defaults or semantics | `docs/CONFIGURATION.md` and the owning Rust config/default implementations |
-| PyroWave, codec negotiation, GPU ownership, FEC or transport | `docs/PYROWAVE.md`, `docs/PYROWAVE_COMPATIBILITY.md` |
-| Capture backends, the frame contract or future capture modes | `docs/CAPTURE_BACKENDS.md` |
-| Existing Wayland desktop takeover, native outputs, remote audio or recovery | `docs/DESKTOP_MODE.md` |
-| Capture, cursor lifetime, focus, Steam surfaces/overlays or input | `docs/COMPOSITOR.md` |
-| Native presentation, HDR/color management and Wine/Proton setup | `docs/NATIVE_PRESENTATION.md` |
-| Capture admission, completion or pipeline backpressure | `docs/PIPELINE_OPTIMIZATION.md` |
-| Performance measurements | `docs/BENCHMARKING.md`; lifetime/soak diagnostics in `docs/LONG_SESSION_PERFORMANCE.md` |
-| Test tiers, hardware tests, baselines and regression gates | `docs/TESTING.md`; feature status and coverage in `docs/CAPABILITIES.md` |
-| GPU/driver support, encoder requirements, capture-device probing | `docs/GPU_COMPATIBILITY.md`, `gpu.rs`, `healthcheck.rs` `check_codecs` |
-| Reconnect or stream reconfiguration | `docs/reconnect-validation.md` |
-| Native controller backend/Edge mapping | `docs/DUALSENSE_EDGE.md`, `vendor/inputtino/LOCAL_CHANGES.md` |
+| Components, data flow, invariants | `docs/ARCHITECTURE.md` |
+| Session states, negotiation, authorization, teardown | `docs/SESSION_LIFECYCLE.md`; reconnects: `docs/reconnect-validation.md` |
+| Application discovery and IDs | `docs/APPLICATION_CATALOG.md` |
+| Web interface, management API, tray | `docs/MANAGEMENT_ARCHITECTURE.md`, `docs/MANAGEMENT.md`, `web/README.md`; security: `docs/SECURITY_ADMINISTRATION.md` |
+| Client-facing protocol extensions | `docs/CLIENT_INTEGRATION.md` |
+| Configuration fields and defaults | `docs/CONFIGURATION.md` and the owning Rust config types |
+| Capture backends and the frame contract | `docs/CAPTURE_BACKENDS.md` |
+| Capture, cursor, focus, Steam surfaces and input | `docs/COMPOSITOR.md` |
+| Admission, encoders, completion and transport | `docs/PIPELINE_OPTIMIZATION.md` |
+| GPU and driver support, capability probing | `docs/GPU_COMPATIBILITY.md`, `gpu.rs`, `healthcheck.rs` (`check_codecs`) |
+| PyroWave, FEC, pacing, calibration | `docs/PYROWAVE.md`, `docs/PYROWAVE_COMPATIBILITY.md`, `docs/BANDWIDTH_CALIBRATION.md` |
+| HDR, color management, Wine/Proton | `docs/NATIVE_PRESENTATION.md` |
+| Desktop Mode | `docs/DESKTOP_MODE.md` |
+| Native controllers | `docs/NATIVE_CONTROLLERS.md`, `docs/DUALSENSE_EDGE.md`, `vendor/inputtino/LOCAL_CHANGES.md` |
 | Pairing, trust state, TLS identity | `docs/SECURITY_ADMINISTRATION.md` |
-| Web interface, management API, tray | `docs/ARCHITECTURE.md` (Management), `docs/MANAGEMENT.md`, `docs/SECURITY_ADMINISTRATION.md` (Web management), `web/README.md` |
-| Packaging, service or host integration | `docs/INSTALLATION.md`, `CONTRIBUTING.md`; `docs/NIXOS.md` for Nix |
-| Release notes and inherited history | `docs/CHANGELOG.md`; `docs/UPSTREAM_CHANGELOG.md` is the upstream archive |
+| Tests, hardware tests, baselines | `docs/TESTING.md`, `docs/CAPABILITIES.md`, `docs/BENCHMARKING.md`, `docs/LONG_SESSION_PERFORMANCE.md` |
+| Build, packaging, releases | `CONTRIBUTING.md`, `docs/INSTALLATION.md`, `docs/NIXOS.md` |
+| Release notes | `docs/CHANGELOG.md`; `docs/UPSTREAM_CHANGELOG.md` is an archive |
 
-## Architectural boundaries
+## Architectural rules
 
-- Managed Desktop Mode display/audio control belongs to the separately supervised
-  user guard in `desktop/`. Frames travel directly through PipeWire and capture
-  admission; never route media payloads through its administrative RPC. A desktop
+- Desktop Mode display and audio control belong to the separately supervised
+  user guard in `desktop/`. Frames travel through PipeWire and capture
+  admission; never route media through its administrative RPC. A desktop
   teardown is not Idle until restoration is verified.
-- Keep protocol/session orchestration, compositor scene decisions, encoding,
-  packet transport, input/control and packaging in their owning
-  layers. Extend existing interfaces rather than coupling unrelated layers or
-  introducing parallel systems; inspect nearby patterns first.
-- Capture, rendering, encoding, packetization, UDP/FEC/pacing, Wayland presentation
-  and controller/input routing are latency-sensitive. Avoid adding unnecessary
-  allocations, copies, blocking I/O, locks, synchronous waits, per-frame logging
-  or indirection in these loops. Preserve bounded queues/backpressure and buffer
-  release semantics; existing GPU completion waits are ownership requirements,
-  not invitations to remove synchronization without proof.
-- For session/audio/video/HDR/resolution/codec/reconnect changes, cover initial
-  connection, disconnect, reconnect, changed parameters and unchanged-mode resume.
-  Check stream epochs/state transitions, cleanup and stale keys/frames/resources
-  from the prior connection. Use the reconnect validation matrix.
-- Capture visibility and input focus are distinct but interacting responsibilities.
-  Review cursor, scene, Steam overlays and input routing together before fixing
-  capture/focus/cursor/Steam-input symptoms; follow `docs/COMPOSITOR.md`.
-- Applications present on their actual Wayland/XWayland surfaces. Do not add
+- Keep session orchestration, compositor scene decisions, encoding, packet
+  transport, input and packaging in their owning layers. Extend existing
+  interfaces instead of coupling layers or adding parallel systems.
+- Capture, rendering, encoding, packetization, UDP/FEC/pacing, Wayland
+  presentation and input routing are latency-sensitive. Do not add needless
+  allocations, copies, blocking I/O, locks, synchronous waits, per-frame
+  logging or indirection there. Keep bounded queues, backpressure and buffer
+  release semantics. Existing GPU completion waits are ownership
+  requirements; do not remove them without proof.
+- Session, audio, video, HDR, resolution, codec and reconnect changes must
+  cover initial connection, disconnect, reconnect with changed and unchanged
+  settings, epochs, cleanup and stale keys, frames or resources. Use the
+  reconnect validation matrix.
+- Capture visibility and input focus are separate but interacting. Review
+  cursor, scene, Steam overlays and input routing together
+  (`docs/COMPOSITOR.md`).
+- Applications present on their own Wayland/XWayland surfaces. Never add
   Vulkan interception or replacement surfaces. Native color descriptions are
-  the only HDR declarations; buffer depth/format never implies HDR.
-- At unsafe/native boundaries (Vulkan, DMA-BUF handles, Inputtino, PyroWave), keep
-  new `unsafe` scopes narrow. Explain non-obvious ownership, lifetime,
-  synchronization, ABI and cleanup assumptions, including failure paths.
+  the only HDR declarations; buffer depth or format never implies HDR.
+- At native boundaries (Vulkan, DMA-BUF handles, Inputtino, PyroWave), keep
+  `unsafe` scopes narrow and explain ownership, lifetime, synchronization, ABI
+  and cleanup assumptions, including failure paths.
 
 ## Dependencies and configuration
 
 - Root `Cargo.toml` patches only `inputtino-sys` to the vendored native backend
-  and `pixelforge` to `vendor/pixelforge`; the public Rust `inputtino` API and the
-  `moonshine-core` Pixelforge dependency stay on their pinned upstream Git sources.
-  Do not replace or reorganize this arrangement casually. Follow each
-  `LOCAL_CHANGES.md` when updating, comparing the patch with upstream and
-  coordinating Nix and the shared workflow in `vendor/README.md`. Both vendor
-  trees are generated: never edit either by hand; update a numbered patch in
-  `vendor/inputtino-patches/` or `vendor/pixelforge-patches/` and run the matching
-  `scripts/vendor-*.sh` (`--check` verifies source reconstruction and Cargo pins;
-  `--test` runs the dependency's regression tests). Inputtino's public Rust crate
-  has an explicit revision matching its vendored native base.
-- For PyroWave pins, C API assumptions or build changes, follow the pinned
-  dependency process in `docs/PYROWAVE.md`. PyroWave is a generated vendor tree
-  like Pixelforge: change it only through `vendor/pyrowave-patches/` and
-  `scripts/vendor-pyrowave.sh`; Granite changes are patch files inside that
-  series (`vendor/pyrowave/patches/`). Keep Rust provenance/API requirements,
-  `nix/pyrowave.nix` and documented pins synchronized (`--check` verifies them);
-  never substitute another PyroWave source or ABI. Check that the client's
-  pinned decoder still accepts the bitstream family before changing pins.
-- Configuration additions/removals/renames/default or behavior changes must update
-  owning Rust structures/defaults, examples and `docs/CONFIGURATION.md` together,
-  plus the editor schema in `management/schema.rs` (its tests fail otherwise) and
-  the UI fixture (`MOONSHINE_UPDATE_UI_FIXTURES=1 cargo test -p moonshine-core
-  ui_schema_fixture_is_current`).
-  Update healthcheck/capability behavior where affected. Keep user-facing settings
-  documented; code-only options must be intentionally internal/diagnostic.
+  and `pixelforge` to `vendor/pixelforge`. The public Rust `inputtino` API and
+  `moonshine-core`'s Pixelforge dependency stay on their pinned Git sources.
+  Do not reorganize this.
+- Vendor trees are generated: never edit them by hand. Change a numbered patch
+  in `vendor/inputtino-patches/`, `vendor/pixelforge-patches/` or
+  `vendor/pyrowave-patches/` (Granite changes are patches inside the PyroWave
+  series) and run the matching `scripts/vendor-*.sh`. `--check` verifies the
+  reconstruction and pins; `--test` runs the dependency's tests. Follow each
+  `LOCAL_CHANGES.md` and `vendor/README.md`, and keep Nix in step.
+- For PyroWave pins, C API or build changes, follow the pinned dependency
+  process in `docs/PYROWAVE.md`. Keep Rust provenance checks, `nix/pyrowave.nix`
+  and the documented pins in sync; never substitute another PyroWave source or
+  ABI; check that Pyrolight's pinned decoder accepts the bitstream.
+- A configuration change (field added, removed or renamed, or a default or
+  behavior changed) updates, in the same change: the Rust types and defaults,
+  examples, `docs/CONFIGURATION.md`, the editor schema in
+  `management/schema.rs` (its tests fail otherwise), the UI fixture
+  (`MOONSHINE_UPDATE_UI_FIXTURES=1 cargo test -p moonshine-core ui_schema_fixture_is_current`)
+  and any affected health check. Undocumented options must be intentionally
+  internal.
 
-## Validation
+## Checks
 
-Run commands from the repository root. Use the narrowest relevant test while
-iterating. For completed implementation work, run appropriate workspace checks
-from CI (native prerequisites are in `CONTRIBUTING.md`):
+Run from the repository root; iterate with the narrowest test. Native build
+prerequisites are in `CONTRIBUTING.md`. CI (`.github/workflows/ci.yaml`) runs:
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-features --all-targets -- -D warnings
 cargo test --workspace --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features
+cargo machete
+python3 scripts/changelog.py check
+python3 -m unittest discover -s scripts -p 'test_changelog.py'
+python3 -m unittest discover -s scripts -p 'test_bench_results.py'
+python3 -m unittest discover -s scripts -p 'test_vendor_dependency.py'
+scripts/vendor-inputtino.sh --check
+scripts/vendor-pixelforge.sh --check
+scripts/vendor-pyrowave.sh --check
+scripts/vendor-pixelforge.sh --test
+python3 scripts/hardware_tests.py check-registry
+python3 scripts/known_defects.py
 ```
 
-CI also runs `cargo machete` (install with `cargo install cargo-machete`),
-`python3 scripts/changelog.py check`,
-`python3 -m unittest discover -s scripts -p 'test_changelog.py'`,
-`python3 -m unittest discover -s scripts -p 'test_bench_results.py'`,
-`python3 scripts/hardware_tests.py check-registry` (every `#[ignore]`d test
-must be listed in `scripts/hardware_tests.toml` with its requirements; add the
-entry with the test), and
-`python3 scripts/known_defects.py` (known-defect characterizations must still
-fail for their recorded reason; native controller tests under ASan/UBSan).
-When fixing a listed finding, un-ignore its tests and remove their entries in
-`scripts/known_defects.toml` in the same change; never weaken them to pass.
-Its test leg builds PyroWave with `scripts/build-pyrowave.sh` and runs the
-`#[ignore]`d `session::stream::video::pyrowave::tests::ffi_loads_pinned_api` in
-`moonshine-core` with `--ignored`, `MOONSHINE_TEST_PYROWAVE=1` and
-`MOONSHINE_PYROWAVE_LIBRARY` pointing to the built library; use the full
-invocation in `CONTRIBUTING.md` or CI. Hardware-dependent tests are ignored by
-default so a run without hardware reports them as not executed, never as passed.
-On GPU hosts run them with `python3 scripts/hardware_tests.py run --json <file>`
-and record baselines with `scripts/record_baseline.py`; `docs/TESTING.md` has
-the full command set, including hosts without a toolchain.
+CI also builds PyroWave and runs the ignored
+`session::stream::video::pyrowave::tests::ffi_loads_pinned_api` test against
+it; `CONTRIBUTING.md` has the invocation. Web interface changes also run
+`npm ci && npm run typecheck && npm test && npm run build` in `web/`.
+Management tests need `dbus-daemon`.
 
-- Web interface changes run the `web/` checks listed in `CONTRIBUTING.md`
-  (npm typecheck/test/build); the tray is checked with the workspace.
-  Management-interface tests need `dbus-daemon`. Management HTTP changes keep
-  `management/web/tests.rs` (authentication, CSRF, Host/origin, limits) passing;
-  never weaken a web protection to make a client work.
-- Documentation-only work needs Markdown, relative-link and path checks and
-  `git diff --check`, not a full native build. Select other checks according to
-  the affected behavior.
-- Fix reproducible bugs with regression coverage when reasonably automatable.
-  Test externally meaningful behavior or stable internal contracts, not incidental
-  implementation details. For live-only behavior, cover lower-level contracts
-  where practical and record the remaining manual checks.
-- GPU capture, PyroWave/Vulkan/HDR, compositor/Steam/controller behavior,
-  reconnects and transport/performance need relevant documented GPU/client,
-  benchmark or acceptance checks in addition to automated coverage. Report tested
-  hardware/clients and checks not performed; a build/unit test is not hardware validation.
+- Every `#[ignore]`d test must be listed in `scripts/hardware_tests.toml` with
+  its requirements; add the entry with the test.
+- When fixing a finding in `scripts/known_defects.toml`, un-ignore its tests
+  and remove its entry in the same change; never weaken a test to pass.
+- Keep `management/web/tests.rs` (authentication, CSRF, Host and origin
+  checks, limits) passing; never weaken a web protection to make a client work.
+- Fix reproducible bugs with a regression test when that is practical. Test
+  behavior and stable contracts, not incidental implementation details.
+- Hardware tests are ignored by default, so a run without hardware reports
+  them as not run, never as passed. On GPU hosts use
+  `python3 scripts/hardware_tests.py run --json <file>` and
+  `scripts/record_baseline.py` (`docs/TESTING.md`).
+- GPU capture, PyroWave/Vulkan/HDR, compositor, Steam, controllers,
+  reconnects and transport need the relevant GPU, client, benchmark or
+  acceptance checks as well. Report the hardware and clients tested and the
+  checks not performed; a build or unit test is not hardware validation.
+- Documentation-only changes need Markdown, relative-link, anchor and path
+  checks and `git diff --check`, not a native build.
 
-## Change discipline and documentation
+## Changes and documentation
 
-- Remove obsolete paths when a replacement is intentionally complete; add
-  compatibility shims only for an actual compatibility requirement. Update
-  relevant tests and docs with the implementation.
-- Record meaningful user-visible changes under `Unreleased` in `docs/CHANGELOG.md`
-  using the contributor guide's categories. Do not add fork entries to the
-  archived `docs/UPSTREAM_CHANGELOG.md`; follow `CONTRIBUTING.md` for release work.
-- Comments should explain architectural intent, compatibility/protocol quirks,
-  safety invariants and non-obvious performance decisions that could otherwise
-  be incorrectly simplified. Avoid narrating code; document public/complicated
-  interfaces where it materially helps humans and agents maintain them.
+- Remove obsolete paths when a replacement is complete; add compatibility
+  shims only for a real compatibility need. Update tests and docs with the
+  code.
+- Record user-visible changes under `Unreleased` in `docs/CHANGELOG.md`, using
+  the categories in `CONTRIBUTING.md`. Never add fork entries to
+  `docs/UPSTREAM_CHANGELOG.md`.
+- Comments explain intent, protocol quirks, safety invariants and
+  non-obvious performance decisions; do not narrate code.
 
-Documentation follows two audiences:
+Documentation has two audiences:
 
-- **User-facing** (`README.md`, `INSTALLATION.md`, `CONFIGURATION.md`, `TIPS.md`,
-  `SECURITY_ADMINISTRATION.md`, `NIXOS.md`): task-oriented, concise, with
-  prerequisites, copyable commands and links to deeper material. Keep
-  implementation detail out unless users act on it.
-- **Technical** (`ARCHITECTURE.md` and subsystem guides): current design,
-  responsibilities, contracts, invariants and acceptance checks. Describe the
-  resulting design, not how it evolved; history belongs in `docs/CHANGELOG.md`
-  and commit messages. Keep rationale only when it prevents an incorrect
-  simplification. Put design sections first and automated checks and hardware
-  acceptance procedures in a final validation section. Do not commit dated
-  investigation reports to `docs/`.
+- **User guides** (`README.md`, `INSTALLATION.md`, `MANAGEMENT.md`,
+  `CONFIGURATION.md`, `TIPS.md`, `SECURITY_ADMINISTRATION.md`, `NIXOS.md`):
+  task-oriented, plain language, numbered steps with the command next to each
+  step, who runs it and what success looks like.
+- **Technical guides** (`ARCHITECTURE.md` and the subsystem guides): the
+  current design, contracts and invariants, with a final validation section
+  for automated and hardware checks. Describe the design, not its history;
+  keep rationale only where it prevents a wrong simplification. Do not commit
+  dated investigation reports to `docs/`.
 
-Style: one `#` title, descriptive `##` headings, short paragraphs, tables for
-reference data, `sh`/`toml`-tagged code blocks, relative links between repository
-documents, and no marketing or unsupported claims. Link a new guide from
-`docs/README.md`; prefer one authoritative location plus links over duplicated
-explanations.
-
-Update this file when architectural boundaries, canonical commands, document
-locations or repository-wide invariants change; ordinary features need no edit.
+Use one `#` title, descriptive `##` headings, short paragraphs, tables for
+reference data, `sh`/`toml`-tagged code blocks and relative links. Give each
+topic one authoritative place and link to it. Link new guides from
+`docs/README.md`. Update this file when boundaries, canonical commands,
+document locations or repository-wide rules change.
 
 ## Upstream synchronization
 

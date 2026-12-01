@@ -69,15 +69,16 @@ remain available.
 
 ## Vendored dependency maintenance
 
-Inputtino and Pixelforge use the same pinned-source and numbered-patch workflow.
-See [vendor maintenance](vendor/README.md) before editing patches or updating
-upstream pins. CI checks both trees and their Cargo declarations for drift.
+Inputtino, Pixelforge and PyroWave use the same pinned-source and
+numbered-patch workflow. See [vendor maintenance](vendor/README.md) before
+editing patches or updating upstream pins. CI checks all three trees and their
+Cargo declarations for drift.
 
 ## Manual installation and upgrade
 
 These instructions install local build outputs into the same system paths used
 by native packages. Use this layout for a manually maintained installation on a
-writable Linux system. For SteamOS use the [portable installer](docs/INSTALLATION.md#portable-installer-and-steamos).
+writable Linux system. For SteamOS use the [install script](docs/INSTALLATION.md#install-script-and-steamos).
 Avoid mixing this layout with a package-managed or `/opt/pyroshine` installation:
 package upgrades can overwrite local artifacts, and `/etc` units can take precedence over the files installed here. Choose one method
 and remove the old integration with its original package manager or installer
@@ -98,13 +99,19 @@ install the artifacts and integration files:
 ```sh
 sudo install -Dm755 target/release/moonshine /usr/bin/pyroshine
 sudo install -Dm755 dist/start-pyroshine.sh /usr/bin/start-pyroshine.sh
+sudo install -Dm755 dist/pyroshine-gamescope /usr/bin/pyroshine-gamescope
 sudo install -Dm644 dist/pyroshine-desktop-guard.service /usr/lib/systemd/user/pyroshine-desktop-guard.service
 sudo install -Dm755 /tmp/pyrowave-install/lib/libpyrowave-shared.so.1 /usr/lib/libpyrowave-shared.so.1
 sudo install -Dm644 dist/pyroshine@.service /usr/lib/systemd/system/pyroshine@.service
 sudo install -Dm644 dist/60-pyroshine.rules /usr/lib/udev/rules.d/60-pyroshine.rules
+sudo install -Dm644 dist/72-pyroshine-isolation.rules /usr/lib/udev/rules.d/72-pyroshine-isolation.rules
 sudo install -Dm644 dist/pyroshine-modules.conf /usr/lib/modules-load.d/pyroshine.conf
 sudo install -Dm644 dist/pyroshine-sysusers.conf /usr/lib/sysusers.d/pyroshine.conf
 sudo install -Dm644 dist/50-pyroshine-inhibit-sleep.rules /usr/share/polkit-1/rules.d/50-pyroshine-inhibit-sleep.rules
+sudo install -Dm644 dist/pyroshine.desktop /usr/share/applications/pyroshine.desktop
+sudo rm -rf /usr/share/pyroshine/web
+sudo mkdir -p /usr/share/pyroshine
+sudo cp -R web/dist /usr/share/pyroshine/web
 sudo install -Dm644 LICENSE /usr/share/licenses/pyroshine/LICENSE
 sudo ldconfig
 sudo systemd-sysusers
@@ -113,7 +120,16 @@ sudo udevadm control --reload
 sudo udevadm trigger
 sudo modprobe uinput
 sudo modprobe uhid
+sudo modprobe cuse
 sudo systemctl reload-or-restart polkit.service
+```
+
+The web files come from `cd web && npm ci && npm run build`. On Ubuntu 23.10
+and newer, the application sandbox also needs the AppArmor profile:
+
+```sh
+sudo install -Dm644 dist/pyroshine.apparmor /etc/apparmor.d/pyroshine
+sudo apparmor_parser -r -W /etc/apparmor.d/pyroshine
 ```
 
 If `/usr/lib` is outside your loader's search path, install PyroWave in your
