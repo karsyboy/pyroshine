@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { LibraryApplication, LibrarySnapshot, LibrarySource } from "../api/types";
-import { LibraryContent, LibraryPage, PAGE_SIZE, filterApplications } from "./Library";
+import { LibraryContent, LibraryPage, PAGE_SIZE, filterApplications, rowKeys } from "./Library";
 
 const library = vi.hoisted(() => ({
   state: {
@@ -85,6 +85,17 @@ describe("filtering", () => {
     expect(titles({ query: "", view: "hidden", source: "all" })).toEqual(["steam:400"]);
     expect(titles({ query: "", view: "not_offered", source: "all" })).toEqual(["steam:400", "desktop:portal.desktop"]);
     expect(titles({ query: "", view: "all", source: "manual" })).toEqual(["manual:0"]);
+  });
+});
+
+describe("row keys", () => {
+  it("stay unique when the server lists one key twice, and the same under any filter", () => {
+    const first = app({ key: "steam:2694490", title: "Path of Exile 2" });
+    const duplicate = app({ key: "steam:2694490", title: "Path of Exile 2", state: "duplicate", offered: false });
+    const faugus = app({ key: "faugus:battlenet", title: "Battle.net", source: "faugus", source_label: "Faugus Launcher" });
+    const keys = rowKeys([first, duplicate, faugus]);
+    expect([keys.get(first), keys.get(duplicate), keys.get(faugus)]).toEqual(["steam:2694490", "steam:2694490#1", "faugus:battlenet"]);
+    expect(new Set(keys.values()).size).toBe(3);
   });
 });
 

@@ -49,6 +49,20 @@ export interface Filter {
   source: string;
 }
 
+/// A React key for each entry, unique and the same under every filter. The server lists a game
+/// found twice by one launcher (installed in two Steam library folders) twice under one key, the
+/// second as a duplicate; rows sharing a key left a stale row behind when the filter changed.
+export function rowKeys(applications: LibraryApplication[]): Map<LibraryApplication, string> {
+  const seen = new Map<string, number>();
+  return new Map(
+    applications.map((application) => {
+      const count = seen.get(application.key) ?? 0;
+      seen.set(application.key, count + 1);
+      return [application, count === 0 ? application.key : `${application.key}#${count}`];
+    }),
+  );
+}
+
 /// Entries matching the search (title, source, ID or launcher ID), view and source.
 export function filterApplications(applications: LibraryApplication[], filter: Filter): LibraryApplication[] {
   const query = filter.query.trim().toLowerCase();
@@ -278,6 +292,7 @@ export function LibraryContent({
     () => Array.from(new Map(snapshot.applications.map((a) => [a.source, a.source_label])).entries()),
     [snapshot.applications],
   );
+  const keys = useMemo(() => rowKeys(snapshot.applications), [snapshot.applications]);
   const scanning = snapshot.scanning || rescanning;
   const [scannerMenu, setScannerMenu] = useState<HTMLElement | null>(null);
 
@@ -411,7 +426,7 @@ export function LibraryContent({
         ) : (
           <Box role="list" aria-label="Applications">
             {matches.slice(0, limit).map((application, index) => (
-              <Box role="listitem" key={application.key}>
+              <Box role="listitem" key={keys.get(application) ?? application.key}>
                 {index > 0 && <Divider />}
                 <ApplicationRow
                   application={application}

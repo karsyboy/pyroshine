@@ -37,6 +37,7 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Fixed
 
+- **The Applications list no longer keeps a row from another launcher when the source filter changes.** A game installed in two Steam library folders is listed twice under one key (the second as a duplicate), and the page reused one of those rows for whatever came first under the new filter.
 - **`SHA256SUMS` lists the release's file names.** It listed `./dist/pyroshine-install.sh` and `./`-prefixed names, so `sha256sum -c` in a download folder could not find the install script.
 - **Pyroshine starts without waiting for the session bus.** It used to wait for the user's D-Bus session before its health check, retrying every 20 s, so a user manager that started late held up streaming. The management interface and the tray now connect in the background and retry; streaming works meanwhile (from upstream Moonshine, by Hans Gaiser).
 - **NixOS: the module and the packages share one set of rules.** The NixOS service now runs in the `pyroshine` group like the packaged service, installs the packages' udev and polkit rules, and enables polkit, so sleep inhibition works and the health check no longer warns that the stream's gamepads belong to a group the server is not in. A `moonshine` group in `extraGroups` from older instructions is harmless (polkit part from upstream Moonshine).
