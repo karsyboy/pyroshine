@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -350,6 +351,8 @@ impl SandboxedApplication {
 			private_runtime: user_manager
 				.as_ref()
 				.map(|(_, manager)| private_runtime(manager, &spec)),
+			x11_sockets: x11_sockets(),
+			x11_locks: x11_locks(),
 		};
 		let mut args = bwrap_args(&plan);
 		args.extend(["--".into(), INIT_PATH.into(), INIT_ARG.into(), init_arg.into()]);
@@ -592,6 +595,12 @@ pub(super) struct MountPlan {
 	pub steam_helpers: bool,
 	/// A private `$XDG_RUNTIME_DIR`, for the sandbox's own user manager.
 	pub private_runtime: Option<PrivateRuntime>,
+	/// The host's X11 sockets (the compositor's Xwayland among them), bound in the sandbox's own
+	/// `/tmp/.X11-unix`.
+	pub x11_sockets: Vec<PathBuf>,
+	/// The host's X11 lock files (`/tmp/.X<n>-lock`), bound over themselves when the sandbox shares
+	/// the host's `/tmp`.
+	pub x11_locks: Vec<PathBuf>,
 }
 
 /// A tmpfs over `$XDG_RUNTIME_DIR`, with only the session's own sockets from the host's.
@@ -671,9 +680,20 @@ pub(super) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 			&format!("{STEAM_HELPERS}/steamos-session-select"),
 		]);
 	}
-	if plan.profile_home.is_some() {
-		// The X11 sockets, for Xwayland, in the private /tmp.
-		push(&[&"--bind", &"/tmp/.X11-unix", &"/tmp/.X11-unix"]);
+	// A /tmp/.X11-unix of the sandbox's own user, with the host's X11 sockets (the compositor's
+	// Xwayland). The host's folder belongs to root, which the user namespace shows as `nobody`: an
+	// Xwayland started in the sandbox (pyroshine-gamescope's) does not accept such a folder.
+	push(&[&"--perms", &"1777", &"--tmpfs", &X11_SOCKETS]);
+	for socket in &plan.x11_sockets {
+		push(&[&"--bind", socket, socket]);
+	}
+	// An Xwayland in the sandbox cannot see the host's processes, so it takes each lock file of the
+	// host's /tmp for a stale one and removes it, taking the display of a running X server. A mount
+	// point cannot be removed: it skips them.
+	if plan.profile_home.is_none() {
+		for lock in &plan.x11_locks {
+			push(&[&"--ro-bind", lock, lock]);
+		}
 	}
 	push(&[
 		&"--ro-bind-data",
@@ -769,6 +789,47 @@ fn sandbox_devices(config: &SandboxConfig, host_gamepads: bool) -> Vec<Entry> {
 		}
 	}
 	devices
+}
+
+/// The folder of the X11 sockets.
+const X11_SOCKETS: &str = "/tmp/.X11-unix";
+
+/// The host's X11 sockets, when the sandbox starts. The compositor's Xwayland is listening by then
+/// (its display is part of the application's launch context).
+fn x11_sockets() -> Vec<PathBuf> {
+	let Ok(entries) = std::fs::read_dir(X11_SOCKETS) else {
+		return Vec::new();
+	};
+	let mut sockets: Vec<PathBuf> = entries
+		.filter_map(Result::ok)
+		.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_socket()))
+		.map(|entry| entry.path())
+		.collect();
+	sockets.sort();
+	sockets
+}
+
+/// The host's X11 lock files.
+fn x11_locks() -> Vec<PathBuf> {
+	let Ok(entries) = std::fs::read_dir("/tmp") else {
+		return Vec::new();
+	};
+	let mut locks: Vec<PathBuf> = entries
+		.filter_map(Result::ok)
+		.filter(|entry| {
+			is_x11_lock(&entry.file_name().to_string_lossy()) && entry.file_type().is_ok_and(|kind| kind.is_file())
+		})
+		.map(|entry| entry.path())
+		.collect();
+	locks.sort();
+	locks
+}
+
+/// `.X<display>-lock`.
+fn is_x11_lock(name: &str) -> bool {
+	name.strip_prefix(".X")
+		.and_then(|rest| rest.strip_suffix("-lock"))
+		.is_some_and(|display| !display.is_empty() && display.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The entries of the host's `/run`, except udev's database and Pyroshine's own mount points.
@@ -1135,14 +1196,42 @@ mod tests {
 	}
 
 	#[test]
+	fn the_host_x11_lock_files_cannot_be_removed_without_a_profile() {
+		let plan = MountPlan {
+			home: "/home/alice".into(),
+			x11_sockets: vec!["/tmp/.X11-unix/X1".into()],
+			x11_locks: vec!["/tmp/.X1-lock".into()],
+			..Default::default()
+		};
+		let a = args(&plan);
+		assert!(has(&a, &["--perms", "1777", "--tmpfs", "/tmp/.X11-unix"]));
+		assert!(has(&a, &["--bind", "/tmp/.X11-unix/X1", "/tmp/.X11-unix/X1"]));
+		assert!(has(&a, &["--ro-bind", "/tmp/.X1-lock", "/tmp/.X1-lock"]));
+	}
+
+	#[test]
+	fn only_display_lock_files_are_protected() {
+		assert!(is_x11_lock(".X0-lock"));
+		assert!(is_x11_lock(".X12-lock"));
+		assert!(!is_x11_lock(".X-lock"));
+		assert!(!is_x11_lock(".Xa-lock"));
+		assert!(!is_x11_lock(".X11-unix"));
+		assert!(!is_x11_lock("X1-lock"));
+	}
+
+	#[test]
 	fn a_profile_gets_its_own_home_and_tmp() {
 		let plan = MountPlan {
 			home: "/home/alice".into(),
 			profile_home: Some("/home/alice/.local/share/moonshine/profiles/bob".into()),
 			working_directory: Some("/home/alice/Games".into()),
+			x11_sockets: vec!["/tmp/.X11-unix/X1".into()],
+			x11_locks: vec!["/tmp/.X1-lock".into()],
 			..Default::default()
 		};
 		let a = args(&plan);
+		// The private /tmp has no lock files of the host.
+		assert!(!a.iter().any(|x| x == "/tmp/.X1-lock"));
 		assert!(has(
 			&a,
 			&[
@@ -1152,7 +1241,12 @@ mod tests {
 			]
 		));
 		assert!(has(&a, &["--tmpfs", "/tmp"]));
-		assert!(has(&a, &["--bind", "/tmp/.X11-unix", "/tmp/.X11-unix"]));
+		// The sandbox's own X11 folder over the private /tmp, and the host's sockets in it.
+		assert!(has(&a, &["--perms", "1777", "--tmpfs", "/tmp/.X11-unix"]));
+		assert!(has(&a, &["--bind", "/tmp/.X11-unix/X1", "/tmp/.X11-unix/X1"]));
+		let pos = |x: &str| a.iter().position(|y| y == x).unwrap();
+		assert!(pos("/tmp") < pos("/tmp/.X11-unix"));
+		assert!(pos("/tmp/.X11-unix") < pos("/tmp/.X11-unix/X1"));
 		assert!(!has(&a, &["--bind", "/dev/shm", "/dev/shm"]));
 		assert!(has(&a, &["--chdir", "/home/alice/Games"]));
 	}
