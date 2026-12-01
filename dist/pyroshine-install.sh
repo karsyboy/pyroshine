@@ -666,13 +666,15 @@ main() {
 
   echo ""
   if $reboot_needed; then
-    step "Reboot to activate the new deployment. Then run:"
+    # The health check binds the server's ports: run it before the service starts, or it reports
+    # the service's own listeners as in use.
+    step "Reboot to activate the new deployment. Then check the host, and start the service once it passes:"
+    echo -e "    ${BOLD}pyroshine healthcheck${RESET}"
     if [[ "$ENABLE_ON_BOOT" == "true" ]]; then
       echo -e "    ${BOLD}sudo systemctl enable --now pyroshine@${user}${RESET}"
     else
       echo -e "    ${BOLD}sudo systemctl start pyroshine@${user}${RESET}"
     fi
-    echo -e "    ${BOLD}pyroshine healthcheck${RESET}"
   elif [[ "$START_NOW" != "true" ]]; then
     step "Service not started. Run when ready:"
     echo -e "    ${BOLD}sudo systemctl start pyroshine@${user}${RESET}"

@@ -4,8 +4,8 @@ Find your symptom in the table, or browse the groups below. The
 [optional recipes](#optional-recipes) at the end change how games run.
 
 Commands assume a native or portable installation running as the current
-user. Portable installs run `/opt/pyroshine/start-pyroshine.sh` where this
-guide says `pyroshine`. [NixOS](NIXOS.md) runs `moonshine` and
+user. On a portable install, open a new login shell so `pyroshine` is on your
+`PATH`, or run `/opt/pyroshine/start-pyroshine.sh` in its place. [NixOS](NIXOS.md) runs `moonshine` and
 `moonshine.service`. If you are not allowed to read the journal, put `sudo`
 before `journalctl`.
 
@@ -104,9 +104,9 @@ it as unavailable:
 
 1. Use matching server and client releases; PyroWave needs Pyrolight, not
    Moonlight.
-2. Keep the PyroWave library that came with your package. A portable install
-   finds it only through `/opt/pyroshine/start-pyroshine.sh`, so run the check
-   with the wrapper.
+2. Keep the PyroWave library that came with your package or portable install.
+   Pyroshine 0.20.0 and older find a portable install's library only through
+   `/opt/pyroshine/start-pyroshine.sh`, so run the check with that wrapper.
 3. Check that the GPU passes as hardware Vulkan; software Vulkan is refused.
    See [PyroWave](PYROWAVE.md).
 

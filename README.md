@@ -110,9 +110,9 @@ start with `sudo`.
    pyroshine "$HOME/.config/moonshine/config.toml" healthcheck
    ```
 
-   After a portable install (SteamOS and other `/opt` installs), use
-   `/opt/pyroshine/start-pyroshine.sh` wherever this guide says `pyroshine`:
-   it finds the bundled PyroWave library.
+   After a portable install (SteamOS and other `/opt` installs), `pyroshine`
+   is on your `PATH` once you open a new login shell. Until then, use
+   `/opt/pyroshine/start-pyroshine.sh` wherever this guide says `pyroshine`.
 
    Success ends with **Health checks passed**. **WARN** lines for **Gamepad
    isolation**, **uinput proxy** or **Sleep inhibit** are expected here: they

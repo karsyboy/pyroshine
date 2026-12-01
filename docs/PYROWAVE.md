@@ -49,8 +49,10 @@ then run the full test suite and the manual GPU matrix below. Pyrolight builds
 its decoder from this same tree at a pinned Pyroshine commit, so re-pin it
 after a change that reaches the decoder or the bitstream.
 
-At runtime Pyroshine normally searches the loader paths for
-`libpyrowave-shared.so.1` and then `libpyrowave-shared.so`. Administrators and
+At runtime Pyroshine first loads `lib/libpyrowave-shared.so.1` beside its
+executable's directory (`/opt/pyroshine/lib` for the portable install,
+`/usr/lib` for packages) when that file exists, then searches the loader paths
+for `libpyrowave-shared.so.1` and `libpyrowave-shared.so`. Administrators and
 developers may set `MOONSHINE_PYROWAVE_LIBRARY` to one explicit library path
 for packaging tests or diagnostics. When set, no fallback path is attempted;
 the library must expose exactly C API 1.1.0, so an unpatched upstream build is

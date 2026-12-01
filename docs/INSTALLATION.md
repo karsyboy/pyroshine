@@ -147,11 +147,10 @@ and, if you have never set one, set a password with `passwd` so sudo works.
      ```
 
    - **opt (SteamOS and other distributions):** start the service the same
-     way. Use `/opt/pyroshine/start-pyroshine.sh` wherever other guides say
-     `pyroshine`, for example
-     `/opt/pyroshine/start-pyroshine.sh web setup`. The wrapper sets the
-     library path for the bundled PyroWave library; a new login shell also
-     puts `/opt/pyroshine/bin` on your `PATH`.
+     way. A new login shell puts `/opt/pyroshine/bin` on your `PATH`; until
+     you open one, use `/opt/pyroshine/start-pyroshine.sh` wherever other
+     guides say `pyroshine`, for example
+     `/opt/pyroshine/start-pyroshine.sh web setup`.
 
      ```sh
      sudo systemctl enable --now "pyroshine@$USER"
@@ -169,9 +168,8 @@ and, if you have never set one, set a password with `passwd` so sudo works.
      sudo systemctl enable --now "pyroshine@$USER"
      ```
 
-     The script's closing message lists these in the opposite order. Run the
-     check first: while the service runs, the check reports its ports as in
-     use.
+     Run the check first: while the service runs, the check reports its ports
+     as in use.
 
 4. If you added the user to `input`, log out and back in (or reboot).
 5. Continue with [step 2 of the quick start](../README.md#2-start) at

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
 use std::os::fd::{AsFd, AsRawFd, IntoRawFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -342,17 +342,47 @@ struct Api {
 	packetize: Packetize,
 }
 
+/// The pinned library's soname.
+const LIBRARY_SONAME: &str = "libpyrowave-shared.so.1";
+
+/// Where [`Api::load`] looks for the library, in order.
+///
+/// An explicit `MOONSHINE_PYROWAVE_LIBRARY` is the only candidate. Otherwise
+/// the copy installed beside the executable (`<prefix>/bin/pyroshine` with
+/// `<prefix>/lib/libpyrowave-shared.so.1`) comes first, so the server finds the
+/// library it was released with however it is started: the portable install's
+/// `/opt/pyroshine/bin/pyroshine` on `PATH` has no `LD_LIBRARY_PATH` from its
+/// start script, and a packaged `/usr/bin/pyroshine` finds its own
+/// `/usr/lib` copy. That directory is as trusted as the executable itself.
+/// The dynamic loader's search follows.
+fn library_candidates(override_path: Option<std::ffi::OsString>, executable: Option<&Path>) -> Vec<PathBuf> {
+	if let Some(path) = override_path {
+		return vec![path.into()];
+	}
+	let mut candidates = Vec::new();
+	let bundled = executable
+		.and_then(Path::parent)
+		.and_then(Path::parent)
+		.map(|prefix| prefix.join("lib").join(LIBRARY_SONAME));
+	// Only an existing file: a missing one would only add noise to the error.
+	if let Some(bundled) = bundled.filter(|path| path.is_file()) {
+		candidates.push(bundled);
+	}
+	candidates.push(LIBRARY_SONAME.into());
+	candidates.push("libpyrowave-shared.so".into());
+	candidates
+}
+
 impl Api {
 	fn load() -> Result<Rc<Self>, String> {
-		let candidates: Vec<PathBuf> = match std::env::var_os("MOONSHINE_PYROWAVE_LIBRARY") {
-			Some(path) => vec![path.into()],
-			None => vec!["libpyrowave-shared.so.1".into(), "libpyrowave-shared.so".into()],
-		};
+		let executable = std::env::current_exe().ok();
+		let candidates = library_candidates(std::env::var_os("MOONSHINE_PYROWAVE_LIBRARY"), executable.as_deref());
 		let mut errors = Vec::new();
 		for candidate in candidates {
-			// SAFETY: loading arbitrary paths is avoided unless the administrator
-			// explicitly sets the override. Every symbol and the ABI version are
-			// checked before the resulting safe wrapper is returned.
+			// SAFETY: only the administrator's explicit override, the library
+			// installed beside this executable and the dynamic loader's search
+			// are loaded. Every symbol and the ABI version are checked before the
+			// resulting safe wrapper is returned.
 			let library = match unsafe { Library::new(&candidate) } {
 				Ok(library) => library,
 				Err(error) => {
@@ -1352,6 +1382,55 @@ fn drm_fourcc_to_vk(fourcc: u32) -> Result<vk::Format, String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A portable install (`<prefix>/bin/pyroshine`, `<prefix>/lib/...`)
+	/// started without its start script still loads its own library first.
+	#[test]
+	fn library_beside_the_executable_comes_first() {
+		let prefix = tempfile::tempdir().unwrap();
+		std::fs::create_dir_all(prefix.path().join("bin")).unwrap();
+		std::fs::create_dir_all(prefix.path().join("lib")).unwrap();
+		let bundled = prefix.path().join("lib").join(LIBRARY_SONAME);
+		std::fs::write(&bundled, b"").unwrap();
+		let executable = prefix.path().join("bin").join("pyroshine");
+
+		assert_eq!(
+			library_candidates(None, Some(&executable)),
+			vec![
+				bundled,
+				PathBuf::from(LIBRARY_SONAME),
+				PathBuf::from("libpyrowave-shared.so")
+			]
+		);
+	}
+
+	#[test]
+	fn missing_bundled_library_leaves_the_loader_search() {
+		let prefix = tempfile::tempdir().unwrap();
+		let executable = prefix.path().join("bin").join("pyroshine");
+
+		assert_eq!(
+			library_candidates(None, Some(&executable)),
+			vec![PathBuf::from(LIBRARY_SONAME), PathBuf::from("libpyrowave-shared.so")]
+		);
+		assert_eq!(
+			library_candidates(None, None),
+			vec![PathBuf::from(LIBRARY_SONAME), PathBuf::from("libpyrowave-shared.so")]
+		);
+	}
+
+	#[test]
+	fn explicit_library_is_the_only_candidate() {
+		let prefix = tempfile::tempdir().unwrap();
+		std::fs::create_dir_all(prefix.path().join("lib")).unwrap();
+		std::fs::write(prefix.path().join("lib").join(LIBRARY_SONAME), b"").unwrap();
+		let executable = prefix.path().join("bin").join("pyroshine");
+
+		assert_eq!(
+			library_candidates(Some("/custom/libpyrowave.so".into()), Some(&executable)),
+			vec![PathBuf::from("/custom/libpyrowave.so")]
+		);
+	}
 
 	/// Nightjar's HDR10 streams carry SDR frames as 10-bit sRGB SDR; other
 	/// HDR10 streams (Pyrolight) and SDR streams are unchanged.
