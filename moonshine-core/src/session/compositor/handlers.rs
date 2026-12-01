@@ -2263,10 +2263,22 @@ impl MoonshineCompositor {
 	}
 }
 
-/// Whether `size` is wider or taller than `output`: a window of that size
-/// held at the output size would be cropped.
+/// How far a window may extend past the output and still only fill it. A
+/// maximized Wine window overhangs the screen by its frame on every side, as
+/// on Windows (2886x1926 for World of Warcraft on 2880x1920); the smallest
+/// resolution step above a stream (1920x1080 to 1920x1200) is 120 pixels.
+const FRAME_OVERHANG: i32 = 64;
+
+/// Whether `size` is wider or taller than `output` by more than a window
+/// frame: a resolution of its own, cropped if held at the output size.
 fn exceeds(size: Size<i32, Logical>, output: Size<i32, Logical>) -> bool {
-	size.w > output.w || size.h > output.h
+	size.w > output.w + FRAME_OVERHANG || size.h > output.h + FRAME_OVERHANG
+}
+
+/// Whether `size` is the output's, give or take a window frame: a window
+/// asking to fill the output, maximized or fullscreen.
+fn fills(size: Size<i32, Logical>, output: Size<i32, Logical>) -> bool {
+	!exceeds(size, output) && !exceeds(output, size)
 }
 
 /// The output scale at which a `physical` output is at least `size` in
@@ -3157,11 +3169,16 @@ impl XwmHandler for MoonshineCompositor {
 		if let Some(elem) = elem.filter(|e| self.window_metadata.get(e).is_some_and(|m| m.should_fill_output())) {
 			let current = window.geometry().size;
 			let requested = Size::from((w.map_or(current.w, |w| w as i32), h.map_or(current.h, |h| h as i32)));
+			// A request to fill the output as it is (Wine maximizing again to
+			// a screen grown for this game) keeps the recorded size: recording
+			// it would grow the screen once more, and Wine would follow.
+			let fills_output = fills(requested, self.output_rect().size);
 			let above = exceeds(requested, self.stream_output_size()).then_some(requested);
-			let changed = self
-				.window_metadata
-				.get_mut(&elem)
-				.is_some_and(|meta| std::mem::replace(&mut meta.size_above_output, above) != above);
+			let changed = !fills_output
+				&& self
+					.window_metadata
+					.get_mut(&elem)
+					.is_some_and(|meta| std::mem::replace(&mut meta.size_above_output, above) != above);
 			if changed {
 				// Fit the output to (or back from) the new size if this is
 				// the focus window, before answering with its geometry.
@@ -3246,13 +3263,21 @@ mod tests {
 	const OUTPUT: (i32, i32) = (1920, 1080);
 
 	#[test]
-	fn only_sizes_wider_or_taller_than_the_output_exceed_it() {
+	fn only_sizes_beyond_a_frame_overhang_exceed_the_output() {
 		let exceeds = |size: (i32, i32)| super::exceeds(Size::from(size), Size::from(OUTPUT));
 		assert!(exceeds((3840, 2160)));
 		assert!(exceeds((2560, 1080)));
-		assert!(exceeds((1280, 1200)));
+		assert!(exceeds((1920, 1200)));
 		assert!(!exceeds(OUTPUT));
 		assert!(!exceeds((1280, 720)));
+		// A maximized window's frame overhang.
+		assert!(!exceeds((1926, 1086)));
+		assert!(!exceeds((1936, 1116)));
+		let fills = |size: (i32, i32)| super::fills(Size::from(size), Size::from(OUTPUT));
+		assert!(fills(OUTPUT));
+		assert!(fills((1926, 1086)));
+		assert!(!fills((2560, 1440)));
+		assert!(!fills((1280, 720)));
 	}
 
 	#[test]

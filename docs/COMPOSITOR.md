@@ -227,8 +227,9 @@ pointer focus window, so they follow the overlay while it takes input.
 
 A focused fullscreen game (and Steam Big Picture) is held at the output size, so
 a game below the stream's resolution re-renders at it or is fitted up. A game
-whose window asks for a size wider or taller than the stream (when it maps or in
-a `ConfigureRequest`) keeps that size instead: it would otherwise go on drawing
+whose window asks for a size wider or taller than the stream by more than a
+window frame (64 pixels; when it maps or in a `ConfigureRequest`) keeps that
+size instead: it would otherwise go on drawing
 at its own resolution into the smaller window, and only the top-left part of
 each frame would reach the stream. While it is the focus window, the output
 scale drops below the configured `output_scale` until the logical output, and so
@@ -239,7 +240,11 @@ mirrors gamescope's separate nested and output resolutions. A request back at or
 below the stream size, or focus moving to another window, restores the
 configured scale, and capture reports the game as `scaling` meanwhile. A client
 resuming at a resolution that covers the game drops the recorded size, so the
-game follows the output again from then on.
+game follows the output again from then on. A maximized Wine window overhangs
+the screen by its frame on every side, as on Windows; that overhang is held at
+the output size and stays exportable, and a request that fills a screen already
+grown for the game (Wine maximizing it again) keeps the recorded size, so the
+screen never grows in steps after Wine.
 
 Passive notifications are excluded from primary focus, dropdown selection, and
 pointer hit testing. Mapping, updating, or unmapping one changes the video scene
@@ -449,7 +454,10 @@ and through the game's transform again once it closes,
 `fullscreen_game_above_the_stream_resolution_is_fitted_not_cropped` requires a
 fullscreen game larger than the stream to keep its size, XWayland's screen to
 cover it, pointer input to reach its far corner, and a smaller request to restore
-the output size, and
+the output size,
+`maximized_window_frame_overhang_keeps_the_stream_size` requires a maximized
+window's frame overhang to leave the window at the output size and the screen
+unchanged, also on a screen grown for a larger game, and
 `x11_errors_on_destroyed_focus_windows_are_not_fatal` requires asynchronous X
 errors from vanished windows to leave the process running:
 

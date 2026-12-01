@@ -137,6 +137,11 @@ requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
+name = "session::compositor::xwayland_tests::maximized_window_frame_overhang_keeps_the_stream_size"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
 name = "session::compositor::xwayland_tests::wine_wayland_swapchain_subsurface_is_exported_directly"
 requires = ["render-node", "xwayland"]
 timeout = 120

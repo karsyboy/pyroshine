@@ -1918,6 +1918,57 @@ mod xwayland_tests {
 		shut_down(stop);
 	}
 
+	/// A maximized Wine window overhangs the screen by its frame on every side,
+	/// as on Windows (2886x1926 for World of Warcraft on a 2880x1920 stream).
+	/// That is not a resolution above the stream: the window stays at the
+	/// output size (and exportable) and the screen does not grow. Once a game
+	/// above the stream has grown the screen, Wine maximizing it again to the
+	/// grown screen plus its frame must not grow the screen further.
+	#[test]
+	#[ignore = "needs a GPU render node and Xwayland"]
+	fn maximized_window_frame_overhang_keeps_the_stream_size() {
+		const GAME_APP: u32 = 219990;
+		let (stop, _handles, launched) = launch();
+		let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
+		let root = conn.setup().roots[screen_num].root;
+		let size = |window| {
+			let geometry = conn.get_geometry(window).unwrap().reply().unwrap();
+			(geometry.width, geometry.height)
+		};
+		let resize = |window, width: u32, height: u32| {
+			conn.configure_window(
+				window,
+				&x11rb::protocol::xproto::ConfigureWindowAux::new()
+					.width(width)
+					.height(height),
+			)
+			.unwrap();
+			conn.flush().unwrap();
+		};
+		let settle = || std::thread::sleep(std::time::Duration::from_millis(300));
+
+		let game = map_fullscreen(&conn, root, &[(b"STEAM_GAME", GAME_APP)]);
+		request_fullscreen(&conn, root, game);
+		assert!(wait_until(|| cardinal(&conn, root, b"_NET_ACTIVE_WINDOW") == Some(game)));
+
+		resize(game, u32::from(WIDTH) + 6, u32::from(HEIGHT) + 6);
+		settle();
+		assert_eq!(size(root), (WIDTH, HEIGHT), "a frame overhang grew the screen");
+		assert_eq!(size(game), (WIDTH, HEIGHT), "a frame overhang was kept");
+
+		// A real resolution above the stream grows the screen once...
+		resize(game, 2560, 1440);
+		assert!(wait_until(|| size(root) == (2560, 1440) && size(game) == (2560, 1440)));
+		// ...and maximizing to it plus a frame keeps it there.
+		resize(game, 2566, 1446);
+		settle();
+		assert_eq!(size(root), (2560, 1440), "the screen grew again for a frame overhang");
+		assert_eq!(size(game), (2560, 1440));
+
+		drop(conn);
+		shut_down(stop);
+	}
+
 	/// A focus target destroyed while the compositor selects its events yields
 	/// an asynchronous BadWindow. It must be ignored: Xlib's default handler
 	/// exits the process, which took the whole server down on hardware.
