@@ -1601,6 +1601,18 @@ mod xwayland_tests {
 				})
 				.unwrap();
 		};
+		// An absolute move is mapped through the transform in effect when the
+		// compositor processes it, and the pointer is not mapped again when the
+		// transform changes. The transform follows the focus window's committed
+		// buffer, which can land after X input focus moves (the game takes focus
+		// on its first, full-size buffer; its 640x480 one comes later), so the
+		// move is resent until it lands. A wrong transform never lands it.
+		let moves_to = |output: (i16, i16), scene: (i16, i16)| {
+			wait_until(|| {
+				move_to(output.0, output.1);
+				pointer() == scene
+			})
+		};
 
 		// 640x480 on 1280x720 is fitted at 1.5x, offset 160 px horizontally.
 		let game = map_fullscreen(&conn, root, &[(b"STEAM_GAME", GAME_APP)]);
@@ -1616,9 +1628,8 @@ mod xwayland_tests {
 			wait_until(|| input_focus(&conn) == game),
 			"the game never received focus"
 		);
-		move_to(1000, 540);
 		assert!(
-			wait_until(|| pointer() == (560, 360)),
+			moves_to((1000, 540), (560, 360)),
 			"output (1000, 540) maps to {:?} in the game's scaled scene, not (560, 360)",
 			pointer()
 		);
@@ -1632,9 +1643,8 @@ mod xwayland_tests {
 			wait_until(|| input_focus(&conn) == overlay),
 			"the overlay never took focus"
 		);
-		move_to(1200, 700);
 		assert!(
-			wait_until(|| pointer() == (1200, 700)),
+			moves_to((1200, 700), (1200, 700)),
 			"output (1200, 700) maps to {:?} under the full-size overlay, not 1:1",
 			pointer()
 		);
@@ -1645,9 +1655,8 @@ mod xwayland_tests {
 		conn.unmap_window(overlay).unwrap();
 		conn.flush().unwrap();
 		assert!(wait_until(|| input_focus(&conn) == game));
-		move_to(1000, 540);
 		assert!(
-			wait_until(|| pointer() == (560, 360)),
+			moves_to((1000, 540), (560, 360)),
 			"the game's transform did not return: {:?}",
 			pointer()
 		);
