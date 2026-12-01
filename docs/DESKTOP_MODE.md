@@ -37,8 +37,8 @@ pyroshine desktop authorize
 ```
 
 Authorize remote keyboard and pointer access in the host consent dialog. This
-input-only authorization does not change displays. The Dashboard also provides
-**Authorize remote input**. Permission can be requested again when the host
+input-only authorization does not change displays. The web interface's
+**Settings → Desktop Mode** page also provides **Authorize remote input**. Permission can be requested again when the host
 revokes it. `input = false` permits viewing without an input portal session.
 
 Select **Desktop Mode** in the streaming client. Games selected from the library

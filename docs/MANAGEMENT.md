@@ -23,8 +23,7 @@ are configured in [`[management]`](CONFIGURATION.md#management).
 The interface has six pages: **Home** (the stream and the host at a glance),
 **Play**, **Clients**, **Applications**, **Settings** (with the **Updates** and
 **Maintenance** tabs) and **Logs** (with the **Diagnostics** and **Session
-history** tabs). On the first visit a short guide points out each part; open
-it again with **Guide** under the page list. The page follows the device's
+history** tabs). The page follows the device's
 light or dark appearance; the button above the banner chooses one.
 
 ## Sign in
@@ -334,10 +333,12 @@ Use `sudo journalctl` if journal access is denied.
 
 ## Desktop Mode controls
 
-**Home** shows native Desktop Mode capability failures, the active virtual
-mode, remote audio routing and a reconnect countdown. **Authorize remote input**
-opens a consent dialog on the host without changing displays. **Restore desktop**
-restores displays/audio and ends Desktop Mode. See [Desktop Mode](DESKTOP_MODE.md)
+**Settings → Desktop Mode** shows, below the settings, native Desktop Mode
+capability failures, the active virtual mode, remote audio routing and a
+reconnect countdown. **Authorize remote input** opens a consent dialog on the
+host without changing displays. **Restore desktop** restores displays/audio and
+ends Desktop Mode. **Home** links there while Desktop Mode waits for a reconnect
+or could not restore the displays. See [Desktop Mode](DESKTOP_MODE.md)
 for setup and recovery without the daemon.
 
 The shared management contract exposes `GetDesktop`, `AuthorizeDesktop` and

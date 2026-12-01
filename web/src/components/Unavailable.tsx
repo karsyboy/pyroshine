@@ -29,8 +29,7 @@ export function Unavailable({ title }: { title: string }) {
             <Stack direction="row" sx={{ gap: 1, alignItems: "center", color: "text.secondary" }}>
               {daemon.reconnecting && <CircularProgress size={16} aria-label="Reconnecting" />}
               <Typography color="text.secondary" sx={{ maxWidth: 640 }}>
-                This page reconnects automatically as soon as the service answers again. A stream that is running is not
-                affected by this page.
+                This page will reconnect when the service is back. Running streams aren't affected.
               </Typography>
             </Stack>
             <Typography color="text.secondary" sx={{ maxWidth: 640 }}>
@@ -41,7 +40,7 @@ export function Unavailable({ title }: { title: string }) {
               <CopyableCommand command='sudo systemctl start "pyroshine@$USER"' />
             </Stack>
             <Typography variant="body2" color="text.secondary" sx={{ maxWidth: 640 }}>
-              Opened from another computer? The SSH tunnel or VPN to the host must be up as well.
+              Using another computer? Make sure your VPN or SSH tunnel to the host is connected.
             </Typography>
             {error && <Alert severity="error">{error}</Alert>}
             <Button

@@ -58,8 +58,8 @@ const Context = createContext<DaemonState | null>(null);
 const outcomes: Record<string, [Notice["severity"], string]> = {
   paired: ["success", "Client paired. It can now start streaming."],
   rejected: ["info", "Pairing request rejected."],
-  expired: ["warning", "A pairing request expired. Start pairing again in Moonlight."],
-  failed: ["error", "Pairing failed. Check that the PIN matches the one Moonlight shows, then try again."],
+  expired: ["warning", "A pairing request expired. Start pairing again on the client."],
+  failed: ["error", "Pairing failed. Check the PIN on the client and try again."],
   cancelled: ["info", "The client cancelled pairing."],
   replaced: ["info", "The client sent a new pairing request."],
 };

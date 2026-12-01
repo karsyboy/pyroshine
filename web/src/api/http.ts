@@ -31,7 +31,7 @@ function remember(state: AuthState): AuthState {
 
 const unreachable: UiError = {
   kind: "unavailable",
-  message: "Pyroshine cannot be reached. Check that the service is running; this page reconnects on its own.",
+  message: "Can't reach Pyroshine. Make sure the service is running. This page will reconnect automatically.",
 };
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -52,7 +52,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   }
   if (response.status === 204) return undefined as T;
   if (response.ok) return (await response.json()) as T;
-  let error: UiError = { kind: "failed", message: `Pyroshine answered ${response.status}.` };
+  let error: UiError = { kind: "failed", message: `Pyroshine returned an error (${response.status}).` };
   try {
     const parsed = (await response.json()) as { error?: UiError };
     if (parsed.error) error = parsed.error;
@@ -207,7 +207,7 @@ export const http: Backend = {
     if (!response.ok) {
       const parsed = (await response.json().catch(() => ({}))) as { error?: UiError };
       if (response.status === 401) onSignedOut?.();
-      throw parsed.error ?? { kind: "failed", message: `Pyroshine answered ${response.status}.` };
+      throw parsed.error ?? { kind: "failed", message: `Pyroshine returned an error (${response.status}).` };
     }
     return { blob: await response.blob(), name: attachmentName(response, "pyroshine-diag.tar.gz") };
   },

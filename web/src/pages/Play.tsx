@@ -268,12 +268,12 @@ export function PlayPage() {
 
   return (
     <Box>
-      <PageHeader title="Play" subtitle="Stream an application to this browser. Choose with the mouse, the arrow keys or a gamepad." />
+      <PageHeader title="Play" subtitle="Stream a game to this browser. Use the mouse, arrow keys or a gamepad to choose." />
       <Stack spacing={2.5}>
         {engineError && <Alert severity="error">The stream engine did not load: {engineError}</Alert>}
         {missing && <Alert severity="warning">{missing}</Alert>}
         {engine && !missing && codecs.length === 0 && (
-          <Alert severity="warning">This browser decodes none of the video codecs. Check that hardware decoding is on.</Alert>
+          <Alert severity="warning">This browser can't decode any of the video codecs. Make sure hardware decoding is on.</Alert>
         )}
         {ended && (
           <Alert severity={ended.failed ? "error" : "info"} onClose={() => setEnded(null)}>
@@ -290,13 +290,13 @@ export function PlayPage() {
           action={streaming ? "Playing" : session ? (resumable ? "Resume here" : "Playing elsewhere") : "Play"}
           canPlay={canPlay}
           summary={settingsSummary(settings, codecName)}
-          note={session && !resumable && !streaming ? "End that stream, or the session, to play here." : null}
+          note={session && !resumable && !streaming ? "End the other stream to play here." : null}
           onPlay={launch}
           onSettings={() => setSettingsOpen(true)}
         />
 
         {applications.length === 0 && library.snapshot && (
-          <Typography color="text.secondary">No applications are offered to clients. Add one on the Applications page.</Typography>
+          <Typography color="text.secondary">No applications yet. Add one on the Applications page.</Typography>
         )}
         <Box
           ref={grid}
@@ -397,7 +397,6 @@ function Stage({
       component="section"
       aria-label="Selected application"
       data-dark=""
-      data-guide="play"
       sx={{ position: "relative", overflow: "hidden", color: "text.primary", bgcolor: NIGHT.sky, border: 1, borderColor: "divider", borderRadius: 1 }}
     >
       {art && (
@@ -594,7 +593,7 @@ function SettingsDrawer({
         </IconButton>
       </Stack>
       <Typography variant="body2" color="text.secondary" sx={{ mt: -1.5 }}>
-        Saved in this browser, for the next stream.
+        Saved in this browser and used for your next stream.
       </Typography>
       <TextField select label="Resolution" value={settings.resolution} onChange={(event) => setSettings({ resolution: event.target.value })}>
         <MenuItem value="screen">This screen</MenuItem>
@@ -659,15 +658,15 @@ function SettingsDrawer({
                 HDR
               </Typography>
               <Typography variant="caption" color="text.secondary">
-                {!serverHdr ? "This computer does not offer HDR." : hdrProblem ? sentence(hdrProblem) : "10-bit HDR10 when the game renders HDR."}
+                {!serverHdr ? "HDR isn't available on this host." : hdrProblem ? sentence(hdrProblem) : "10-bit HDR10 when the game renders HDR."}
               </Typography>
             </Box>
           }
         />
-        {toggle("fullscreen", "Full screen", "Opens the stream in full screen when started with the mouse or keyboard.")}
-        {toggle("controller", "On-screen controller", "Touch buttons over the stream, for phones and tablets.")}
-        {toggle("stats", "Statistics", "Latency, frame rate and bitrate over the stream.")}
-        {toggle("rawMouse", "Raw mouse motion", "Mouse movement without the system's acceleration.")}
+        {toggle("fullscreen", "Full screen", "Start the stream in full screen.")}
+        {toggle("controller", "On-screen controller", "Touch controls for phones and tablets.")}
+        {toggle("stats", "Statistics", "Show latency, frame rate and bitrate.")}
+        {toggle("rawMouse", "Raw mouse motion", "Turn off mouse acceleration.")}
       </Stack>
     </Drawer>
   );

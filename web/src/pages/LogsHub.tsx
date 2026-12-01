@@ -12,7 +12,7 @@ export function LogsHub({ params, navigate }: { params: URLSearchParams; navigat
   return (
     <TabbedPage
       title="Logs"
-      subtitle="Startup checks, recent events and the GPU's load, a support bundle for bug reports, and every session streamed."
+      subtitle="Host checks, recent problems, support bundles and past sessions."
       tabs={tabs.logs.map((value) => ({ value, label: labels[value] }))}
       current={current}
       onChange={(tab) => navigate(tab === "diagnostics" ? "logs" : `logs?tab=${tab}`)}

@@ -14,6 +14,15 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Changed
+
+- **Desktop Mode's Authorize remote input and Restore desktop buttons moved to Settings → Desktop Mode.** Home shows a notice linking there only while Desktop Mode waits for a reconnect or couldn't restore the displays.
+- **Shorter, plainer wording across the web interface** and in the settings descriptions.
+
+### Removed
+
+- **The web interface's guided tour** and its **Guide** button.
+
 ### Fixed
 
 - **High PyroWave bitrates no longer drop frames on the host's own network queue.** A late frame could be sent at up to four times its bitrate, and a bitrate above what the host's link carries always overflowed it; the excess queued in front of the network card, where the default `fq_codel` dropped whole 64 KiB send batches after Pyroshine had sent them. The client then missed dozens of packets in a row per FEC block, so 1–1.5 Gb/s PyroWave on 2.5 GbE lost about one frame in eight however clean the wire was. The sender never paces faster than 93% of the host's Ethernet link, a PyroWave bitrate above what the link carries is lowered to the most it can (about 1.97 Gb/s on 2.5 GbE at no parity, leaving each frame a tenth of its interval to absorb a late encode; logged), and automatic FEC only uses the headroom left beside the video. A GSO send now carries at most 16 packets instead of up to 47, so one dropped send fits within the FEC parity. Pyroshine warns when the host's network queue drops packets during a stream; it reads the queue's own drop counter, since `fq_codel` drops reach no socket counter, and the [tips](TIPS.md#stop-high-pyrowave-bitrates-from-losing-frames-on-the-host) show how to switch the interface to `fq`, which stopped the loss in a short real-link test on 2.5 GbE. Wi-Fi, bridged and VPN routes are not bounded. Unit-tested; not yet checked on a real 2.5 GbE stream.

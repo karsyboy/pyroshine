@@ -21,7 +21,7 @@ import MenuIcon from "@mui/icons-material/Menu";
 import NotificationsNone from "@mui/icons-material/NotificationsNone";
 import { useAuth } from "./state/auth";
 import { useDaemon, useNow } from "./state/daemon";
-import { parse, useRoute, type Page } from "./state/route";
+import { useRoute, type Page } from "./state/route";
 import { DashboardPage } from "./pages/Dashboard";
 import { ClientsPage } from "./pages/Clients";
 import { LibraryPage } from "./pages/Library";
@@ -31,7 +31,6 @@ import { LogsHub } from "./pages/LogsHub";
 import { SignInPage } from "./pages/SignIn";
 import { Unavailable } from "./components/Unavailable";
 import { Banner } from "./components/Banner";
-import { Guide, guideAtStart } from "./components/Guide";
 import { phaseLabels, phaseColors } from "./components/common";
 import { DISPLAY_FONT, MONO_FONT, NIGHT, PIXEL_CORNERS, PIXEL_CORNERS_SMALL, insetRing } from "./theme";
 import { relative, uptime } from "./util/format";
@@ -55,11 +54,11 @@ interface NavigationProps {
 
 /// The page list, Moonshine style: a pixel dot by each name, a four-point star on the open page
 /// (like the stars in the banner) and a count where something waits.
-function Navigation({ page, navigate, badges, onNavigate, onGuide }: NavigationProps & { onNavigate?: () => void; onGuide: () => void }) {
+function Navigation({ page, navigate, badges, onNavigate }: NavigationProps & { onNavigate?: () => void }) {
   const daemon = useDaemon();
   const now = useNow(60_000);
   return (
-    <Stack component="nav" aria-label="Pyroshine" sx={{ gap: 0.5 }} data-guide="pages">
+    <Stack component="nav" aria-label="Pyroshine" sx={{ gap: 0.5 }}>
       {destinations.map(({ page: target, label }) => {
         const selected = target === page;
         const count = badges[target] ?? 0;
@@ -131,18 +130,6 @@ function Navigation({ page, navigate, badges, onNavigate, onGuide }: NavigationP
             <br />
             Up {uptime(now - daemon.server.started_at_ms)}
           </Typography>
-          <Button
-            size="small"
-            variant="text"
-            color="inherit"
-            onClick={() => {
-              onNavigate?.();
-              onGuide();
-            }}
-            sx={{ alignSelf: "flex-start", mt: 1, color: "text.secondary" }}
-          >
-            Guide
-          </Button>
         </>
       )}
     </Stack>
@@ -156,7 +143,7 @@ function SchemeToggle() {
   const current = mode ?? "system";
   const label = current === "system" ? "auto" : current;
   return (
-    <Tooltip title="Color scheme: auto follows this device">
+    <Tooltip title="Color scheme (auto matches your device)">
       <ButtonBase
         onClick={() => setMode(order[(order.indexOf(current) + 1) % order.length])}
         aria-label={`Color scheme: ${label}`}
@@ -201,7 +188,7 @@ function Notifications({ navigate }: { navigate: (to: string) => void }) {
   };
   return (
     <>
-      <ButtonBase data-guide="notifications" aria-label={`Notifications${count ? `: ${count} waiting` : ""}`} onClick={(event) => setAnchor(event.currentTarget)} sx={headerButton}>
+      <ButtonBase aria-label={`Notifications${count ? `: ${count} waiting` : ""}`} onClick={(event) => setAnchor(event.currentTarget)} sx={headerButton}>
         <Badge color="primary" badgeContent={count} max={9}>
           <NotificationsNone fontSize="small" />
         </Badge>
@@ -209,12 +196,12 @@ function Notifications({ navigate }: { navigate: (to: string) => void }) {
       <Menu anchorEl={anchor} open={anchor !== null} onClose={() => setAnchor(null)} slotProps={{ paper: { sx: { width: 360, maxWidth: "calc(100vw - 32px)" } } }}>
         {pending.map((request) => (
           <MenuItem key={request.request} onClick={() => go(`clients?request=${request.request}`)}>
-            <ListItemText primary="Pairing request" secondary={`${request.requester} asks to pair. Enter its PIN on the Clients page.`} slotProps={{ secondary: { sx: { whiteSpace: "normal" } } }} />
+            <ListItemText primary="Pairing request" secondary={`${request.requester} wants to pair. Enter its PIN on the Clients page.`} slotProps={{ secondary: { sx: { whiteSpace: "normal" } } }} />
           </MenuItem>
         ))}
         {update && (
           <MenuItem onClick={() => go("settings?tab=updates")}>
-            <ListItemText primary={`Pyroshine ${update.latest?.version ?? ""} is available`} secondary="See what is new on the Updates tab." />
+            <ListItemText primary={`Pyroshine ${update.latest?.version ?? ""} is available`} secondary="See the Updates tab for details." />
           </MenuItem>
         )}
         {events.map((event) => (
@@ -328,9 +315,6 @@ export function App() {
   const theme = useTheme();
   const wide = useMediaQuery(theme.breakpoints.up("md"));
   const [drawer, setDrawer] = useState(false);
-  // Opens by itself only on Home: a link to another page (a pairing notification) must not be
-  // taken over by the tour.
-  const [guide, setGuide] = useState(() => guideAtStart() && parse(window.location.hash).page === "dashboard");
 
   if (!auth.state?.authenticated) return <SignInPage />;
 
@@ -343,17 +327,16 @@ export function App() {
   const live = daemon.session?.phase === "streaming";
   document.title = `${titles[route.page]} · Pyroshine`;
 
-  const touring = guide && daemon.loaded && daemon.server !== null;
   return (
     <>
-    <Box sx={{ minHeight: "100vh", bgcolor: "background.default" }} inert={touring}>
+    <Box sx={{ minHeight: "100vh", bgcolor: "background.default" }}>
       <Banner live={live} compact={!wide}>
         <Masthead compact={!wide} navigate={navigate} onMenu={wide ? undefined : () => setDrawer(true)} />
       </Banner>
       {!wide && (
         <Drawer open={drawer} onClose={() => setDrawer(false)}>
           <Box sx={{ width: 260, p: 2 }}>
-            <Navigation page={route.page} navigate={navigate} badges={badges} onNavigate={() => setDrawer(false)} onGuide={() => setGuide(true)} />
+            <Navigation page={route.page} navigate={navigate} badges={badges} onNavigate={() => setDrawer(false)} />
           </Box>
         </Drawer>
       )}
@@ -361,19 +344,19 @@ export function App() {
         {wide && (
           <Box sx={{ width: 220, flexShrink: 0 }}>
             <Box sx={{ position: "sticky", top: 24 }}>
-              <Navigation page={route.page} navigate={navigate} badges={badges} onGuide={() => setGuide(true)} />
+              <Navigation page={route.page} navigate={navigate} badges={badges} />
             </Box>
           </Box>
         )}
         <Box component="main" sx={{ flexGrow: 1, minWidth: 0, maxWidth: 1240 }}>
           {daemon.restarting && (
             <Alert severity="info" icon={<CircularProgress size={18} />} sx={{ mb: 2 }}>
-              Pyroshine is restarting. This page reconnects when it is back.
+              Pyroshine is restarting. This page will reconnect when it's back.
             </Alert>
           )}
           {!daemon.restarting && daemon.reconnecting && daemon.server && (
             <Alert severity="warning" icon={<CircularProgress size={18} />} sx={{ mb: 2 }}>
-              Connection to Pyroshine lost; reconnecting. What this page shows may be out of date.
+              Lost connection to Pyroshine. Reconnecting… Information here may be out of date.
             </Alert>
           )}
           {stale && (
@@ -387,8 +370,8 @@ export function App() {
               }
             >
               {assets && assets !== daemon.server?.version
-                ? `The installed web interface is for Pyroshine ${assets}, but the server runs ${daemon.server?.version}. Install matching packages.`
-                : `This page is from Pyroshine ${__APP_VERSION__}; the server now runs ${daemon.server?.version}. Reload to use the matching page.`}
+                ? `The web interface is version ${assets} but the server is ${daemon.server?.version}. Install matching packages.`
+                : `This page is version ${__APP_VERSION__} but the server is now ${daemon.server?.version}. Reload the page.`}
             </Alert>
           )}
           <Content page={route.page} params={route.params} navigate={navigate} />
@@ -404,9 +387,6 @@ export function App() {
         ))}
       </Stack>
     </Box>
-    {touring && (
-      <Guide onClose={() => setGuide(false)} navigate={navigate} current={window.location.hash.replace(/^#\/?/, "") || "dashboard"} />
-    )}
     </>
   );
 }

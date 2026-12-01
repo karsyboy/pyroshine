@@ -90,7 +90,7 @@ export function useLibraryConfig(): LibraryConfig {
       } catch (failure) {
         if (errorKind(failure) === "conflict") {
           await load();
-          throw new Error("The configuration file changed meanwhile; it was reloaded. Check the change and save again.");
+          throw new Error("The configuration file changed and was reloaded. Check your change and save again.");
         }
         throw failure;
       }

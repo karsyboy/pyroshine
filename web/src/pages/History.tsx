@@ -201,8 +201,7 @@ export function SessionDetail({ entry, previous }: { entry: HistoryEntry; previo
       <Box>
         <Typography variant="subtitle2">Performance on this host</Typography>
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
-          Measured by Pyroshine while frames were sent. What the client displayed (its decode time, network loss on
-          the way) is not visible to the host and not included.
+          Measured on the host. Client decode time and network loss aren't included.
         </Typography>
         {performance ? (
           <Stack sx={{ gap: 2 }}>
@@ -254,7 +253,7 @@ export function SessionDetail({ entry, previous }: { entry: HistoryEntry; previo
           </Stack>
         ) : (
           <Typography variant="body2" color="text.secondary">
-            No statistics were collected: the session never streamed a complete one-second window.
+            No statistics: the session ended before a full second was streamed.
           </Typography>
         )}
       </Box>
@@ -386,7 +385,7 @@ export function HistoryPageView({ selected, navigate }: { selected: number | nul
     <>
       <PageHeader
         title="Session history"
-        subtitle="Past sessions, how they ended and how they performed on this host."
+        subtitle="Past sessions, how they ended and how they performed."
         actions={
           <>
             <Button variant="outlined" startIcon={loading ? <CircularProgress size={16} /> : <Refresh />} disabled={loading} onClick={() => void load()}>
@@ -407,7 +406,7 @@ export function HistoryPageView({ selected, navigate }: { selected: number | nul
       {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
       {page && !page.available && (
         <Alert severity="info" sx={{ mb: 2 }}>
-          {page.error ?? "Session history is not recorded."} Turn it on in <b>Settings → Session history</b>.
+          {page.error ?? "Session history is off."} Turn it on in <b>Settings → Session history</b>.
         </Alert>
       )}
       {page?.available && page.error && (
@@ -431,7 +430,7 @@ export function HistoryPageView({ selected, navigate }: { selected: number | nul
           {entries.length === 0 ? (
             <CardContent sx={{ p: 3 }}>
               <Typography color="text.secondary">
-                {problemsOnly ? "No session ended unexpectedly." : "No sessions yet. Finished sessions appear here."}
+                {problemsOnly ? "No session ended unexpectedly." : "No sessions yet."}
               </Typography>
             </CardContent>
           ) : (
@@ -460,7 +459,7 @@ export function HistoryPageView({ selected, navigate }: { selected: number | nul
         onConfirm={() => void clear()}
         onClose={() => setConfirmClear(false)}
       >
-        Every recorded session is removed. Streaming and pairing are not affected.
+        All recorded sessions will be deleted. Pairing and settings aren't affected.
       </ConfirmDialog>
     </>
   );

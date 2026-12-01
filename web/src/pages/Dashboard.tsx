@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
@@ -19,21 +19,22 @@ import CheckCircleOutlined from "@mui/icons-material/CheckCircleOutlined";
 import InfoOutlined from "@mui/icons-material/InfoOutlined";
 import WarningAmber from "@mui/icons-material/WarningAmber";
 import { api, errorMessage } from "../api/client";
-import type { DesktopStatus, AudioDetails, CapturePathStats, CaptureStats, Finding, GpuEngineStats, GpuStats, SessionDetails, SessionPhase, SteamGameState, StreamStats } from "../api/types";
+import type { AudioDetails, CapturePathStats, CaptureStats, Finding, GpuEngineStats, GpuStats, SessionDetails, SessionPhase, SteamGameState, StreamStats } from "../api/types";
 import { ConfirmDialog, Facts, Hint, PageHeader, StatusDot, phaseLabels } from "../components/common";
 import { Sparkline } from "../components/Sparkline";
 import { useDaemon, useNow } from "../state/daemon";
 import { usePreferences } from "../state/preferences";
+import { DesktopRecoveryNotice } from "./DesktopMode";
 import { bitrate, bytes, channels, duration, micros, percent } from "../util/format";
 
 const headlines: Record<SessionPhase, string> = {
-  idle: "Pyroshine is ready for connections.",
+  idle: "Ready to stream",
   starting: "Starting the session…",
   streaming: "Streaming",
   client_disconnected: "Session running",
   reconnecting: "Client reconnecting…",
   stopping: "Ending the session…",
-  error: "The session could not be stopped cleanly",
+  error: "The session didn't stop cleanly",
 };
 
 function formatChips(session: SessionDetails, stats: StreamStats | null): string[] {
@@ -118,7 +119,7 @@ function Diagnosis({ findings: all }: { findings: Finding[] }) {
             <Typography variant="body2" color="text.secondary">
               {hidden > 0
                 ? "No warnings."
-                : "Nothing on the host limits the stream right now. Problems on the client or network after the host are not visible here."}
+                : "No problems on the host. Network or client issues don't show up here."}
             </Typography>
           </Stack>
         ) : (
@@ -152,7 +153,6 @@ function Hero({ onEnd, navigate }: { onEnd: () => void; navigate: (to: string) =
 
   return (
     <Card
-      data-guide="stream"
       sx={{
         mb: 3,
         borderColor: phase === "streaming" ? "success.main" : phase === "client_disconnected" ? "warning.main" : "divider",
@@ -173,7 +173,7 @@ function Hero({ onEnd, navigate }: { onEnd: () => void; navigate: (to: string) =
             <Typography variant="h5">{headlines[phase]}</Typography>
             <Typography color="text.secondary">
               {daemon.server
-                ? `Moonlight clients on your network can find “${daemon.server.name}” and start an application.`
+                ? `Clients on your network can find “${daemon.server.name}” and start streaming.`
                 : null}
             </Typography>
             <Button variant="outlined" startIcon={<AddLink />} onClick={() => navigate("clients")}>
@@ -198,7 +198,7 @@ function Hero({ onEnd, navigate }: { onEnd: () => void; navigate: (to: string) =
               </Stack>
               {phase === "client_disconnected" && (
                 <Alert severity="warning" variant="outlined" sx={{ mt: 2 }}>
-                  Client disconnected. {session.capture?.mode === "desktop" ? "Displays and audio restore after the configured reconnect grace period." : `${session.application.title} keeps running until you end the session or resume from Moonlight.`}
+                  Client disconnected. {session.capture?.mode === "desktop" ? "Displays and audio switch back if it doesn't reconnect in time." : `${session.application.title} keeps running until you end the session or the client reconnects.`}
                 </Alert>
               )}
               {phase === "reconnecting" && (
@@ -332,8 +332,8 @@ function Performance({ stats, history }: { stats: StreamStats; history: StreamSt
         </Table>
       </Card>
       <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 1 }}>
-        One-second windows from the video pipeline's own frame timings.
-        {stats.samples_dropped > 0 && ` ${stats.samples_dropped} samples were skipped so the stream is never slowed.`}
+        Per-second frame timings from the video pipeline.
+        {stats.samples_dropped > 0 && ` ${stats.samples_dropped} samples skipped to avoid slowing the stream.`}
       </Typography>
     </Box>
   );
@@ -391,8 +391,8 @@ function FramePacing({ capture, history, streamFps }: { capture: CaptureStats; h
       </Stack>
       <Typography variant="caption" color="text.secondary" sx={{ display: "block" }}>
         {capture.pacing === "fixed"
-          ? "Frames are captured on the stream's refresh clock. A client with VRR presentation (Pyrolight with VRR enabled) switches the host to VRR capture."
-          : "Frames are captured as the application presents them, up to the stream's frame rate, and sent with their real frame times, which a VRR client paces the display by."}
+          ? "Captured at the stream's fixed refresh rate. Pyrolight with VRR on switches this to VRR capture."
+          : "Captured as the game presents frames, up to the stream's frame rate, so a VRR client can match its timing."}
       </Typography>
     </Box>
   );
@@ -657,24 +657,6 @@ function StreamDetails({ session }: { session: SessionDetails }) {
   );
 }
 
-export function DesktopPanel({ status, busy, onAuthorize, onRestore }: { status: DesktopStatus; busy: boolean; onAuthorize: () => void; onRestore: () => void }) {
-  const now = useNow();
-  if (status.phase === "disabled") return null;
-  const active = ["active", "grace", "preparing", "restoring", "recovery_required"].includes(status.phase);
-  const remaining = status.grace_deadline_ms == null ? null : Math.max(0, Math.ceil((status.grace_deadline_ms - now) / 1000));
-  return <Card sx={{ mb: 3 }}><CardContent>
-    <Typography variant="h6">Desktop Mode</Typography>
-    {status.reason && <Alert severity={status.phase === "recovery_required" ? "error" : "info"} sx={{ my: 1 }}>{status.reason}</Alert>}
-    {status.mode && active && <Typography>{status.mode.width} × {status.mode.height} @ {status.mode.refresh_millihertz / 1000} Hz · SDR virtual display</Typography>}
-    {remaining != null && <Typography>Physical displays restore in {remaining} seconds unless the client reconnects.</Typography>}
-    {status.audio_remote_only && <Typography color="text.secondary">Desktop sound is routed to the client. Local audio routing restores when Desktop Mode ends.</Typography>}
-    {(status.supported || active) && <Stack direction="row" sx={{ gap: 1, mt: 2 }}>
-      <Button disabled={busy || active || !status.supported} onClick={onAuthorize}>Authorize remote input</Button>
-      <Button disabled={busy || !active} onClick={onRestore} variant="outlined">Restore desktop</Button>
-    </Stack>}
-  </CardContent></Card>;
-}
-
 /// Under the stream while nothing streams, as on Moonshine's Home: the host's health at a glance
 /// (the full report is on Logs) and what this server offers its clients.
 function Overview({ navigate }: { navigate: (to: string) => void }) {
@@ -691,7 +673,7 @@ function Overview({ navigate }: { navigate: (to: string) => void }) {
           <PanelTitle id="overview-health">Host health</PanelTitle>
           {checks.length === 0 ? (
             <Typography variant="body2" color="text.secondary">
-              The startup checks have not reported yet.
+              Startup checks haven't finished yet.
             </Typography>
           ) : (
             <>
@@ -758,23 +740,6 @@ export function DashboardPage({ navigate }: { navigate: (to: string) => void }) 
   const daemon = useDaemon();
   const [confirm, setConfirm] = useState(false);
   const [ending, setEnding] = useState(false);
-  const [desktop, setDesktop] = useState<DesktopStatus | null>(null);
-  const [desktopBusy, setDesktopBusy] = useState(false);
-  useEffect(() => {
-    if (!daemon.connected) return;
-    let active = true;
-    const poll = () => { void api.desktopStatus().then((status) => { if (active) setDesktop(status); }).catch(() => {}); };
-    poll(); const timer = setInterval(poll, 2000);
-    return () => { active = false; clearInterval(timer); };
-  }, [daemon.connected]);
-  const desktopAction = async (restore: boolean) => {
-    setDesktopBusy(true);
-    try {
-      if (restore) { setDesktop(await api.restoreDesktop()); daemon.notify("success", "Desktop configuration restored."); }
-      else { await api.authorizeDesktop(); daemon.notify("success", "Remote input authorized on the host."); }
-    } catch (error) { daemon.notify("error", errorMessage(error)); }
-    finally { setDesktopBusy(false); }
-  };
   const session = daemon.session?.session;
   const lastStop = daemon.session?.last_stop;
 
@@ -795,7 +760,7 @@ export function DashboardPage({ navigate }: { navigate: (to: string) => void }) 
     <>
       <PageHeader title="Home" />
       <Hero onEnd={() => setConfirm(true)} navigate={navigate} />
-      {desktop && <DesktopPanel status={desktop} busy={desktopBusy} onAuthorize={() => void desktopAction(false)} onRestore={() => void desktopAction(true)} />}
+      <DesktopRecoveryNotice navigate={navigate} />
       {daemon.session?.phase === "idle" && lastStop?.unexpected && (
         <Alert severity="warning" sx={{ mb: 3 }}>
           The last session ended unexpectedly at {new Date(lastStop.at_ms).toLocaleTimeString()}: {lastStop.detail ?? lastStop.message}
@@ -830,7 +795,7 @@ export function DashboardPage({ navigate }: { navigate: (to: string) => void }) 
         onConfirm={() => void end()}
         onClose={() => setConfirm(false)}
       >
-        {session?.capture?.mode === "desktop" ? "This ends Desktop Mode and restores displays and audio routing. Your desktop applications remain open." : <>This closes <strong>{session?.application.title ?? "the application"}</strong> and disconnects the client. Unsaved game progress may be lost.</>}
+        {session?.capture?.mode === "desktop" ? "This ends Desktop Mode and switches your displays and audio back. Your apps stay open." : <>This closes <strong>{session?.application.title ?? "the application"}</strong> and disconnects the client. Unsaved progress may be lost.</>}
       </ConfirmDialog>
     </>
   );

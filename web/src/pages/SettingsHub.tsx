@@ -15,12 +15,12 @@ export function SettingsHub({ params, navigate }: { params: URLSearchParams; nav
   return (
     <TabbedPage
       title="Settings"
-      subtitle="The server's configuration, its updates, and maintenance of the service and this page."
+      subtitle="Configuration, updates and maintenance."
       tabs={tabs.settings.map((value) => ({ value, label: labels[value], badge: value === "updates" ? update : 0 }))}
       current={current}
       onChange={(tab) => navigate(tab === "configuration" ? "settings" : `settings?tab=${tab}`)}
     >
-      {current === "updates" ? <UpdatesPage /> : current === "maintenance" ? <MaintenancePage navigate={navigate} /> : <SettingsPage />}
+      {current === "updates" ? <UpdatesPage /> : current === "maintenance" ? <MaintenancePage navigate={navigate} /> : <SettingsPage initialSection={params.get("section")} />}
     </TabbedPage>
   );
 }

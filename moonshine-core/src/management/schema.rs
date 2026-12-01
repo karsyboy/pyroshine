@@ -657,7 +657,7 @@ fn scanner_variants() -> Vec<ScannerVariant> {
 pub(crate) fn config_schema() -> ConfigSchema {
 	let sections = vec![
 		section("general", "General", "Host identity and power management."),
-		section("network", "Network", "Listener address, ports and client timeout."),
+		section("network", "Network", "Address, ports and client timeout."),
 		section(
 			"security",
 			"Pairing & security",
@@ -688,7 +688,7 @@ pub(crate) fn config_schema() -> ConfigSchema {
 		section(
 			"desktop",
 			"Desktop Mode",
-			"Stream the desktop you are logged in to, with its applications, as its own entry.",
+			"Stream your logged-in desktop as its own entry.",
 		),
 		section(
 			"scanners",
@@ -698,7 +698,7 @@ pub(crate) fn config_schema() -> ConfigSchema {
 		section(
 			"web",
 			"Web management",
-			"This management interface: its address, HTTPS and the host names browsers may use.",
+			"Address, HTTPS and allowed host names for this web interface.",
 		),
 		section(
 			"history",
@@ -708,12 +708,12 @@ pub(crate) fn config_schema() -> ConfigSchema {
 		section(
 			"frame_limit",
 			"Frame limiting",
-			"Optional limits that stop launched games rendering frames the stream cannot send.",
+			"Cap the frame rate of launched games so they don't render frames the stream can't send.",
 		),
 		section(
 			"sandbox",
 			"Application sandbox",
-			"Every Game Mode application runs in a bubblewrap sandbox that shows it only the stream's gamepads.",
+			"Game Mode applications run in a sandbox that only sees the stream's controllers.",
 		),
 		section("diagnostics", "Diagnostics", "Logging for performance investigation."),
 	];
@@ -771,14 +771,14 @@ pub(crate) fn config_schema() -> ConfigSchema {
 			"stream.timeout",
 			"network",
 			"Client timeout",
-			"Seconds a streaming client may go without a ping before it is treated as disconnected. The session and application keep running for a resume.",
+			"Seconds without a ping before a client counts as disconnected. The game keeps running so the client can resume.",
 			integer(1.0, 86_400.0, Some("s")),
 		),
 		Field::new(
 			"management.tray",
 			"general",
 			"Desktop tray icon",
-			"Show the status icon and pairing notifications while you are signed in to a desktop. Headless hosts never show it.",
+			"Show a tray icon and pairing notifications on your desktop.",
 			FieldKind::Bool,
 		),
 		Field::new(
@@ -981,7 +981,7 @@ pub(crate) fn config_schema() -> ConfigSchema {
 			"stream.video.fec_threads",
 			"video",
 			"Error correction threads",
-			"Threads that compute error correction for large frames. 0 uses a quarter of this computer's CPU threads (at least 1, at most 4); a larger value is capped at its thread count. Takes effect on the next stream.",
+			"CPU threads used for error correction on large frames. 0 picks automatically (a quarter of your CPU threads, 1 to 4). Takes effect on the next stream.",
 			integer(0.0, 256.0, Some("threads")),
 		)
 		.advanced(),
@@ -1158,19 +1158,19 @@ pub(crate) fn config_schema() -> ConfigSchema {
 			"desktop.enabled",
 			"desktop",
 			"Offer Desktop Mode",
-			"Offer managed Desktop Mode on KDE Plasma or GNOME Wayland: use a client-sized virtual display, disable physical displays, and restore their configuration afterward. Authorize input on the host before unattended use.",
+			"Offer Desktop Mode on KDE Plasma or GNOME (Wayland). While streaming, a virtual display sized for the client replaces your monitors, which come back when the stream ends.",
 			FieldKind::Bool,
 		),
         Field::new(
             "desktop.disconnect_grace_secs", "desktop", "Reconnect grace",
-            "Seconds to retain the virtual display after client loss. Reconnecting cancels restoration; zero restores immediately. Explicit Stop always restores immediately.",
+            "How long to keep the virtual display after the client disconnects, so it can reconnect. 0 restores your monitors right away. Ending the session always restores them immediately.",
             integer(0.0,86400.0,Some("s")),
         ),
 		Field::new(
 			"desktop.title",
 			"desktop",
 			"Entry title",
-			"Name of the Desktop Mode entry in Moonlight. It also derives the entry's ID.",
+			"Name of the Desktop Mode entry in the client's app list. Changing it also changes the entry's ID.",
 			text(false, Some("Desktop Mode"), &[]),
 		),
 		Field::new(
@@ -1184,7 +1184,7 @@ pub(crate) fn config_schema() -> ConfigSchema {
 			"desktop.audio",
 			"desktop",
 			"Desktop audio",
-			"Route desktop playback to a streaming sink while Desktop Mode runs, then restore its previous routing. Off leaves host audio unchanged.",
+			"Send desktop sound to the client during Desktop Mode, then switch it back afterward. Off leaves host audio alone.",
 			FieldKind::Bool,
 		),
 		Field::new(
@@ -1199,7 +1199,7 @@ pub(crate) fn config_schema() -> ConfigSchema {
 			"frame_limit.mode",
 			"frame_limit",
 			"Frame limit",
-			"Ask launched games to render at most this many frames per second. Capture pacing is unchanged; this saves GPU time games spend on frames the stream drops. Applies only to applications Pyroshine launches, at their next launch. Applications can override it.",
+			"Limit games launched by Pyroshine to this frame rate, saving GPU time on frames the stream would drop. Takes effect the next time a game is launched. Games can override it.",
 			choices(
 				&[FrameLimitMode::Off, FrameLimitMode::Stream, FrameLimitMode::Custom],
 				frame_limit_mode,
@@ -1231,7 +1231,7 @@ pub(crate) fn config_schema() -> ConfigSchema {
 			"compositor.detached_frame_rate",
 			"display",
 			"Frame rate without a client",
-			"Frame rate the game is paced to while no client receives the stream, to save power and GPU time. 0 keeps the stream's frame rate. Games that do not wait for the compositor are unaffected.",
+			"Frame rate while no client is connected, to save power. 0 keeps the stream's frame rate. Games that don't wait for the compositor ignore this.",
 			integer(0.0, 1000.0, Some("FPS")),
 		)
 		.advanced(),

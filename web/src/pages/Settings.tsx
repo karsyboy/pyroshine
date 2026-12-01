@@ -22,6 +22,7 @@ import { changedFields, getPath, issueField, normalize, setPath } from "../confi
 import { useDaemon } from "../state/daemon";
 import { setPreference, usePreferences } from "../state/preferences";
 import { PIXEL_CORNERS, insetRing } from "../theme";
+import { DesktopModeControls } from "./DesktopMode";
 
 /// Sections edited on another page: static applications, scanners and
 /// discovery options live on the Applications page, beside what they produce.
@@ -30,8 +31,8 @@ const ELSEWHERE = new Set(["applications", "scanners"]);
 function RestartNotice({ saved }: { saved: boolean }) {
   return (
     <Alert severity="info" icon={<RestartAlt />} sx={{ mb: 3 }}>
-      <AlertTitle>{saved ? "Configuration saved. Restart Pyroshine to apply changes." : "Restart Pyroshine to apply the saved configuration."}</AlertTitle>
-      Pyroshine reads its configuration when it starts. Restarting ends any active session.
+      <AlertTitle>{saved ? "Settings saved. Restart Pyroshine to apply them." : "Restart Pyroshine to apply your saved settings."}</AlertTitle>
+      Restarting ends any active stream.
       <Box sx={{ mt: 1.5 }}>
         <RestartButton variant="contained" label="Restart now" />
       </Box>
@@ -49,15 +50,14 @@ function DiagnosticsPreferences() {
         This browser
       </Typography>
       <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
-        Saved in this browser and applied immediately; no restart needed.
+        Saved in this browser. Applies right away.
       </Typography>
       <Card sx={{ px: 3 }}>
         <Stack direction={{ xs: "column", md: "row" }} sx={{ gap: { xs: 1, md: 3 }, py: 2, alignItems: { md: "center" } }}>
           <Box sx={{ flex: 1, minWidth: 0 }}>
             <Typography variant="subtitle2">Informational findings</Typography>
             <Typography variant="body2" color="text.secondary" sx={{ mt: 0.25 }}>
-              Show the dashboard's informational findings, such as a game rendering below the stream rate or composited
-              frames. Warnings are always shown, and Copy diagnostics still includes every finding.
+              Show minor notes on Home, like a game running below the stream's frame rate. Warnings always show.
             </Typography>
           </Box>
           <Switch
@@ -156,13 +156,13 @@ function SectionNav({
   );
 }
 
-export function SettingsPage() {
+export function SettingsPage({ initialSection }: { initialSection?: string | null } = {}) {
   const daemon = useDaemon();
   const [document, setDocument] = useState<ConfigDocument | null>(null);
   const [schema, setSchema] = useState<ConfigSchema | null>(null);
   const [draft, setDraft] = useState<ConfigValues | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [section, setSection] = useState("general");
+  const [section, setSection] = useState(initialSection ?? "general");
   const [advanced, setAdvanced] = useState(false);
   const [issues, setIssues] = useState<ConfigIssue[]>([]);
   const [saving, setSaving] = useState(false);
@@ -263,7 +263,7 @@ export function SettingsPage() {
       const outcome = await api.saveConfig(values, document.revision);
       await load();
       setJustSaved(outcome.restart_required);
-      daemon.notify("success", outcome.restart_required ? "Configuration saved. Restart Pyroshine to apply it." : "Configuration saved.");
+      daemon.notify("success", outcome.restart_required ? "Settings saved. Restart Pyroshine to apply them." : "Settings saved.");
     } catch (error) {
       if (errorKind(error) === "conflict") setConflict(true);
       else if (errorKind(error) === "invalid") setIssues([{ path: null, message: errorMessage(error) }]);
@@ -295,14 +295,14 @@ export function SettingsPage() {
       {(justSaved || (document.restart_required && changed.size === 0)) && <RestartNotice saved={justSaved} />}
       {generalIssues.length > 0 && (
         <Alert severity="error" sx={{ mb: 3 }}>
-          <AlertTitle>The configuration was not saved</AlertTitle>
+          <AlertTitle>Settings weren't saved</AlertTitle>
           {generalIssues.map((issue, index) => (
             <div key={index}>{issue.path ? `${issue.path}: ${issue.message}` : issue.message}</div>
           ))}
         </Alert>
       )}
 
-      <Stack direction={{ xs: "column", lg: "row" }} sx={{ gap: { xs: 2, lg: 3 }, alignItems: { lg: "flex-start" } }} data-guide="settings">
+      <Stack direction={{ xs: "column", lg: "row" }} sx={{ gap: { xs: 2, lg: 3 }, alignItems: { lg: "flex-start" } }}>
         <SectionNav schema={sections} section={current.id} setSection={setSection} changed={changed} issues={issueFields} />
         <Box sx={{ flex: 1, minWidth: 0 }}>
           <Typography variant="h5">{current.title}</Typography>
@@ -333,6 +333,11 @@ export function SettingsPage() {
             <Button size="small" sx={{ mt: 1.5 }} onClick={() => setAdvanced(true)}>
               Show {hiddenAdvanced} advanced {hiddenAdvanced === 1 ? "setting" : "settings"}
             </Button>
+          )}
+          {current.id === "desktop" && (
+            <Box sx={{ mt: 3 }}>
+              <DesktopModeControls />
+            </Box>
           )}
           {current.id === "diagnostics" && <DiagnosticsPreferences />}
         </Box>
@@ -381,7 +386,7 @@ export function SettingsPage() {
         }}
         onClose={() => setDiscard(false)}
       >
-        Your edits since the configuration was loaded will be lost.
+        Your unsaved changes will be lost.
       </ConfirmDialog>
       <ConfirmDialog
         open={conflict}
@@ -393,8 +398,8 @@ export function SettingsPage() {
         }}
         onClose={() => setConflict(false)}
       >
-        The configuration file was changed outside this page since it was loaded. Reload it and apply your changes
-        again; nothing was overwritten.
+        The configuration file was changed somewhere else. Reload and make your changes again. Nothing was
+        overwritten.
       </ConfirmDialog>
     </Box>
   );

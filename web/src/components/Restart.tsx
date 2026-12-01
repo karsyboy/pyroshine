@@ -48,10 +48,9 @@ export function RestartButton({ variant = "outlined", label = "Restart Pyroshine
         onClose={() => setOpen(false)}
       >
         {phase !== "idle"
-          ? `This ends the running session${application ? ` and closes ${application}` : ""}; save your progress first. `
+          ? `This ends the current stream${application ? ` and closes ${application}` : ""}. Save your progress first. `
           : ""}
-        Pyroshine stops and starts again with the saved settings. Pairings, settings and history are kept; this page
-        reconnects by itself in a few seconds.
+        Pairings, settings and history are kept.
       </ConfirmDialog>
     </>
   );

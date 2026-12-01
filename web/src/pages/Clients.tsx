@@ -246,7 +246,7 @@ function ClientRow({ client }: { client: PairedClient }) {
         onClose={() => setConfirm(false)}
       >
         {client.label ?? "This client"} will need to pair again before it can connect.
-        {streaming && " Revoking also ends the current session, because sessions do not record which client started them."}
+        {streaming && " This also ends the current stream."}
       </ConfirmDialog>
     </Box>
   );
@@ -267,30 +267,28 @@ export function ClientsPage({ request }: { request: string | null }) {
 
   return (
     <>
-      <PageHeader title="Clients" subtitle="Approve pairing requests and manage the devices that can stream from this host." />
+      <PageHeader title="Clients" subtitle="Approve new devices and manage the ones that can stream from this PC." />
 
       <Typography variant="h6" sx={{ mb: 1.5 }}>
         Pairing requests
       </Typography>
       {daemon.pairing && !daemon.pairing.enabled && (
         <Alert severity="info" sx={{ mb: 2 }}>
-          New pairings are disabled (Settings → Pairing &amp; security → Allow new pairings).
+          Pairing is turned off. Turn it on in Settings → Pairing &amp; security → Allow new pairings.
         </Alert>
       )}
       {missing && !missingDismissed && (
         <Alert severity="warning" sx={{ mb: 2 }} onClose={() => setMissingDismissed(true)}>
-          That pairing request is no longer waiting. It may have expired, been completed, or been replaced by a newer
-          request from the same client.
+          That pairing request is gone. It expired, finished, or the device sent a new one.
         </Alert>
       )}
-      <Stack sx={{ gap: 2, mb: 4 }} data-guide="pairing">
+      <Stack sx={{ gap: 2, mb: 4 }}>
         {requests.length === 0 ? (
           <Card>
             <CardContent sx={{ p: 3 }}>
               <Typography sx={{ mb: 1 }}>No client is waiting to pair.</Typography>
               <Typography variant="body2" color="text.secondary">
-                In Moonlight, add this host (it is discovered automatically on the local network) and select it. Moonlight
-                shows a PIN and the request appears here — this page opens from the notification.
+                Select this PC in Moonlight or Pyrolight. The client shows a PIN and the request appears here.
               </Typography>
             </CardContent>
           </Card>
@@ -310,7 +308,7 @@ export function ClientsPage({ request }: { request: string | null }) {
         <Typography variant="h6">Paired clients</Typography>
         <Chip size="small" label={clients.length} />
       </Stack>
-      <Card sx={{ mb: 3 }} data-guide="clients">
+      <Card sx={{ mb: 3 }}>
         {clients.length === 0 ? (
           <CardContent sx={{ p: 3 }}>
             <Typography color="text.secondary">No paired clients.</Typography>
@@ -326,14 +324,13 @@ export function ClientsPage({ request }: { request: string | null }) {
       </Card>
       {daemon.clients && daemon.clients.legacy_client_ids.length > 0 && (
         <Alert severity="info" sx={{ mb: 3 }}>
-          The pairing state also lists {daemon.clients.legacy_client_ids.length} older client IDs without a known
-          certificate. They cannot authorize connections on their own.
+          {daemon.clients.legacy_client_ids.length} older client IDs have no certificate on file. They can't connect on
+          their own.
         </Alert>
       )}
       <Typography variant="body2" color="text.secondary">
-        To pair from a terminal instead (for example when this page is unreachable), run{" "}
-        <Box component="code">pyroshine pair</Box> on the host or over SSH as the streaming user, without sudo, then
-        start pairing in the client, confirm the requester and enter its PIN in the terminal.
+        You can also pair from a terminal: run <Box component="code">pyroshine pair</Box> on the host (no sudo), then
+        start pairing on the client and enter its PIN.
       </Typography>
     </>
   );

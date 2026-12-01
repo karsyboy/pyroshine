@@ -68,7 +68,7 @@ function HealthSummary({ health }: { health: HealthReport }) {
 
 function HealthCard({ health, running, now }: { health: HealthReport | null; running: boolean; now: number }) {
   return (
-    <Card data-guide="health">
+    <Card>
       <CardContent>
         <Stack direction="row" sx={{ alignItems: "center", gap: 1.5, mb: 1 }}>
           <Typography variant="h6">Host checks</Typography>
@@ -121,7 +121,7 @@ function EventsCard({ events, now }: { events: ServerEvent[]; now: number }) {
         </Typography>
         {newest.length === 0 ? (
           <Typography variant="body2" color="text.secondary">
-            No rejected launches, failed negotiations or unexpected stops since Pyroshine started.
+            No problems since Pyroshine started.
           </Typography>
         ) : (
           <Stack sx={{ gap: 2 }} aria-label="Recent problems">
@@ -153,7 +153,7 @@ function ReportDialog({ report, onClose }: { report: string | null; onClose: () 
       <DialogTitle>Diagnostic report</DialogTitle>
       <DialogContent>
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-          Select and copy the report. It contains no keys, PINs or certificates.
+          Copy this report. It contains no keys, PINs or certificates.
         </Typography>
         <TextField
           value={report ?? ""}
@@ -189,7 +189,7 @@ export function DiagnosticsPage() {
     } catch (error) {
       notify(
         "error",
-        errorKind(error) === "incompatible" ? "This Pyroshine version cannot re-run its checks; restart it instead." : errorMessage(error),
+        errorKind(error) === "incompatible" ? "This version can't re-run checks. Restart Pyroshine instead." : errorMessage(error),
       );
     } finally {
       setRunning(false);
@@ -202,11 +202,11 @@ export function DiagnosticsPage() {
     try {
       const bundle = await api.supportBundle();
       download(bundle.blob, bundle.name);
-      notify("success", `Support bundle ${bundle.name} downloaded. Identifying values are redacted; review it before sharing.`);
+      notify("success", `Support bundle ${bundle.name} downloaded. Personal details are removed, but look it over before sharing.`);
     } catch (error) {
       notify(
         "error",
-        errorKind(error) === "incompatible" ? "This Pyroshine version cannot build support bundles; update it." : errorMessage(error),
+        errorKind(error) === "incompatible" ? "This version can't create support bundles. Update Pyroshine." : errorMessage(error),
       );
     } finally {
       setSaving(false);
@@ -233,7 +233,7 @@ export function DiagnosticsPage() {
     <>
       <PageHeader
         title="Diagnostics"
-        subtitle="What Pyroshine detected on this host, and recent problems with their causes."
+        subtitle="Host checks, recent problems and server details."
         actions={
           <>
             <Button variant="outlined" startIcon={<ContentCopy />} onClick={() => void copyReport()}>
@@ -285,7 +285,7 @@ export function DiagnosticsPage() {
                 ]}
               />
               <Typography variant="body2" color="text.secondary" sx={{ mt: 2, mb: 1 }}>
-                Verified codec profiles (offered to clients until Pyroshine restarts)
+                Codecs offered to clients
               </Typography>
               <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap" }}>
                 {server.capabilities.codecs.length === 0 ? (
@@ -311,19 +311,6 @@ export function DiagnosticsPage() {
                 ["Video / audio / control", `UDP ${listeners.video_port} / ${listeners.audio_port} / ${listeners.control_port}`],
               ]}
             />
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardContent>
-            <Typography variant="h6" sx={{ mb: 1 }}>
-              Management
-            </Typography>
-            <Typography variant="body2" color="text.secondary">
-              This page is served by Pyroshine itself. Closing it never stops Pyroshine or a
-              stream. The desktop tray, when installed, only opens these pages and shows notifications; without it,
-              open this address in any browser, or pair from a terminal with <code>pyroshine pair</code>.
-            </Typography>
           </CardContent>
         </Card>
       </Stack>
