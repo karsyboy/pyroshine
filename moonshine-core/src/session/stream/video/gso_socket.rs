@@ -19,13 +19,6 @@ const MAX_PACING_SEGMENTS: usize = 64;
 /// keeps a single drop within ~8.5% of such a block at about three times the
 /// sendmsg rate (≈11k/s at 2 Gb/s), which pacing already spreads.
 const MAX_GSO_SEGMENTS_PER_SEND: usize = 16;
-/// Target kernel UDP socket send buffer size (`SO_SNDBUF`).
-///
-/// Linux defaults (`net.core.wmem_default` ~ 212 KiB) are smaller than a single
-/// 4K PyroWave frame (~650 KiB on wire), causing spurious `WouldBlock` events
-/// between paced chunks. The kernel clamps this to `net.core.wmem_max` when
-/// needed; permission/limit failures are ignored cleanly.
-const TARGET_SEND_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 /// Keep the uncontended raw-send path, but let Tokio observe every failed
 /// retry. Quinn uses sendmsg directly and cannot clear Tokio's cached readiness.
@@ -394,20 +387,14 @@ impl UdpGsoSocket {
 		let socket = UdpSocket::bind((address, port))
 			.await
 			.map_err(|e| tracing::error!("Failed to bind to UDP socket: {e}"))?;
-		let sock_ref = socket2::SockRef::from(&socket);
-		match sock_ref.set_send_buffer_size(TARGET_SEND_BUFFER_BYTES) {
-			Ok(()) => {
-				let actual = sock_ref.send_buffer_size().unwrap_or(0);
-				tracing::debug!(
-					requested = TARGET_SEND_BUFFER_BYTES,
-					actual,
-					"Configured video UDP SO_SNDBUF"
-				);
-			},
-			Err(error) => {
-				tracing::debug!(%error, requested = TARGET_SEND_BUFFER_BYTES, "Unable to raise video UDP SO_SNDBUF");
-			},
-		}
+		// Keep the OS default SO_SNDBUF (`net.core.wmem_default`, ~208 KiB); do
+		// not raise it. For UDP it is the only bound on what one socket queues
+		// below it, since sent bytes stay charged until the NIC completes them.
+		// A larger buffer let a frame park milliseconds of GSO sends in the
+		// qdisc, past `fq`'s per-flow limit (100 sends) or `fq_codel`'s 5 ms
+		// target, which drop them after sendmsg already succeeded. At the
+		// default the socket reports WouldBlock first and the rest of the frame
+		// waits in the pacer, where nothing is dropped.
 		let udp_state = UdpSocketState::new(UdpSockRef::from(&socket))
 			.map_err(|e| tracing::error!("Failed to initialize UDP socket state: {e}"))?;
 		// Diagnostic-only bypass; intentionally not a user-facing tuning knob.
@@ -740,6 +727,18 @@ mod tests {
 		let mut batch = ShardBuf::new(shards, shard_size, 0).into_batch();
 		batch.set_frame_metadata(1, encoded_size, shards, 0, 1);
 		batch
+	}
+
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn video_socket_keeps_the_os_default_send_buffer() {
+		// The default varies by host (`net.core.wmem_default`), so a fresh UDP
+		// socket bound the same way is the expected value.
+		let video = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
+		let fresh = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+		let video_sndbuf = socket2::SockRef::from(&video.socket).send_buffer_size().unwrap();
+		let fresh_sndbuf = socket2::SockRef::from(&fresh).send_buffer_size().unwrap();
+		assert_eq!(video_sndbuf, fresh_sndbuf);
 	}
 
 	#[test]
