@@ -654,7 +654,7 @@ frame_limit_mode = "off"
 - Gamescope inside a game's launch options has its own limiter (`-r`); set
   `frame_limit_mode = "off"` for such games, or the two limits may disagree.
 - Settings change at the next launch of a game; `pyroshine healthcheck` and the
-  **Diagnostics** page report what the configured limiter covers on this host.
+  web interface's **Logs → Diagnostics** report what the configured limiter covers on this host.
 
 ## `[sandbox]`
 

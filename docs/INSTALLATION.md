@@ -244,7 +244,7 @@ do not forward these ports to the internet. Use a VPN.
 After a native package upgrade, restart `sudo systemctl restart "pyroshine@$USER"`.
 Restarts end active streams; they also apply
 saved settings. Open web interface pages reconnect on their own; reload them
-after an upgrade when they say so. The web interface's **Updates** page can
+after an upgrade when they say so. The web interface's **Settings → Updates** can
 check for new releases and shows these steps for your installation.
 
 Back up `~/.config/moonshine` (config/TLS identity) and

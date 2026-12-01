@@ -217,7 +217,7 @@ for client settings and bitrate guidance.
   [headless setup](docs/INSTALLATION.md#headless-setup) and
   [input permissions](docs/TIPS.md#keyboard-mouse-or-gamepads-do-not-work).
 - **PyroWave is unavailable:** check the host's healthcheck or the web
-  interface's **Diagnostics**, use matching server/client releases, and compare with
+  interface's **Logs → Diagnostics**, use matching server/client releases, and compare with
   H.264, HEVC, or AV1 to isolate codec-specific issues.
 
 When [reporting a bug](https://github.com/karsyboy/pyroshine/issues), include the

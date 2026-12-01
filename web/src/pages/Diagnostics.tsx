@@ -68,7 +68,7 @@ function HealthSummary({ health }: { health: HealthReport }) {
 
 function HealthCard({ health, running, now }: { health: HealthReport | null; running: boolean; now: number }) {
   return (
-    <Card>
+    <Card data-guide="health">
       <CardContent>
         <Stack direction="row" sx={{ alignItems: "center", gap: 1.5, mb: 1 }}>
           <Typography variant="h6">Host checks</Typography>

@@ -283,7 +283,7 @@ export function ClientsPage({ request }: { request: string | null }) {
           request from the same client.
         </Alert>
       )}
-      <Stack sx={{ gap: 2, mb: 4 }}>
+      <Stack sx={{ gap: 2, mb: 4 }} data-guide="pairing">
         {requests.length === 0 ? (
           <Card>
             <CardContent sx={{ p: 3 }}>
@@ -310,7 +310,7 @@ export function ClientsPage({ request }: { request: string | null }) {
         <Typography variant="h6">Paired clients</Typography>
         <Chip size="small" label={clients.length} />
       </Stack>
-      <Card sx={{ mb: 3 }}>
+      <Card sx={{ mb: 3 }} data-guide="clients">
         {clients.length === 0 ? (
           <CardContent sx={{ p: 3 }}>
             <Typography color="text.secondary">No paired clients.</Typography>

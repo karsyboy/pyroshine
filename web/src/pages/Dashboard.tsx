@@ -21,7 +21,6 @@ import WarningAmber from "@mui/icons-material/WarningAmber";
 import { api, errorMessage } from "../api/client";
 import type { DesktopStatus, AudioDetails, CapturePathStats, CaptureStats, Finding, GpuEngineStats, GpuStats, SessionDetails, SessionPhase, SteamGameState, StreamStats } from "../api/types";
 import { ConfirmDialog, Facts, Hint, PageHeader, StatusDot, phaseLabels } from "../components/common";
-import { GuideCard } from "../components/Guide";
 import { Sparkline } from "../components/Sparkline";
 import { useDaemon, useNow } from "../state/daemon";
 import { usePreferences } from "../state/preferences";
@@ -153,6 +152,7 @@ function Hero({ onEnd, navigate }: { onEnd: () => void; navigate: (to: string) =
 
   return (
     <Card
+      data-guide="stream"
       sx={{
         mb: 3,
         borderColor: phase === "streaming" ? "success.main" : phase === "client_disconnected" ? "warning.main" : "divider",
@@ -170,7 +170,7 @@ function Hero({ onEnd, navigate }: { onEnd: () => void; navigate: (to: string) =
 
         {!session ? (
           <Stack sx={{ gap: 2, alignItems: "flex-start" }}>
-            <Typography variant="h4">{headlines[phase]}</Typography>
+            <Typography variant="h5">{headlines[phase]}</Typography>
             <Typography color="text.secondary">
               {daemon.server
                 ? `Moonlight clients on your network can find “${daemon.server.name}” and start an application.`
@@ -183,7 +183,7 @@ function Hero({ onEnd, navigate }: { onEnd: () => void; navigate: (to: string) =
         ) : (
           <Stack direction={{ xs: "column", md: "row" }} sx={{ gap: 3, justifyContent: "space-between" }}>
             <Box sx={{ minWidth: 0 }}>
-              <Typography variant="h4" sx={{ mb: 0.5, overflowWrap: "anywhere" }}>
+              <Typography variant="h5" sx={{ mb: 0.5, overflowWrap: "anywhere" }}>
                 {session.foreground_application?.title ?? session.application.title}
               </Typography>
               {mode && (
@@ -675,6 +675,85 @@ export function DesktopPanel({ status, busy, onAuthorize, onRestore }: { status:
   </CardContent></Card>;
 }
 
+/// Under the stream while nothing streams, as on Moonshine's Home: the host's health at a glance
+/// (the full report is on Logs) and what this server offers its clients.
+function Overview({ navigate }: { navigate: (to: string) => void }) {
+  const server = useDaemon().server;
+  if (!server) return null;
+  const checks = server.health?.checks ?? [];
+  const count = (outcome: string) => checks.filter((check) => check.outcome === outcome).length;
+  const open = checks.filter((check) => check.outcome !== "passed");
+  const { address, https_port } = server.listeners;
+  return (
+    <Box sx={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))", gap: 3, alignItems: "start" }}>
+      <Card component="section" aria-labelledby="overview-health">
+        <CardContent>
+          <PanelTitle id="overview-health">Host health</PanelTitle>
+          {checks.length === 0 ? (
+            <Typography variant="body2" color="text.secondary">
+              The startup checks have not reported yet.
+            </Typography>
+          ) : (
+            <>
+              <Stack direction="row" sx={{ gap: 0.75, flexWrap: "wrap", mb: open.length ? 1.5 : 0 }}>
+                <Chip size="small" color="success" label={`${count("passed")} passed`} />
+                {count("warning") > 0 && <Chip size="small" color="warning" label={`${count("warning")} warning${count("warning") === 1 ? "" : "s"}`} />}
+                {count("failed") > 0 && <Chip size="small" color="error" label={`${count("failed")} failed`} />}
+              </Stack>
+              {open.slice(0, 3).map((check) => (
+                <Stack key={check.name} direction="row" sx={{ gap: 1, py: 1, borderTop: 1, borderColor: "divider", alignItems: "flex-start" }}>
+                  <WarningAmber fontSize="small" color={check.outcome === "failed" ? "error" : "warning"} sx={{ mt: 0.125 }} />
+                  <Box sx={{ minWidth: 0 }}>
+                    <Typography variant="body2" sx={{ fontWeight: 500 }}>
+                      {check.name}
+                    </Typography>
+                    <Typography variant="body2" color="text.secondary" sx={{ display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
+                      {check.message}
+                    </Typography>
+                  </Box>
+                </Stack>
+              ))}
+            </>
+          )}
+          <Button size="small" variant="outlined" sx={{ mt: 1.5 }} onClick={() => navigate("logs")}>
+            {open.length ? "See what to change" : "Open logs"}
+          </Button>
+        </CardContent>
+      </Card>
+      <Card component="section" aria-labelledby="overview-server">
+        <CardContent>
+          <PanelTitle id="overview-server">This server</PanelTitle>
+          <Facts
+            dense
+            rows={[
+              ["GPU", server.capabilities.gpu || "—"],
+              [
+                "Codecs",
+                <Stack key="codecs" direction="row" sx={{ gap: 0.5, flexWrap: "wrap" }}>
+                  {server.capabilities.codecs.map((codec) => (
+                    <Chip key={codec.id} size="small" label={codec.label} />
+                  ))}
+                </Stack>,
+              ],
+              ["HDR", server.capabilities.hdr_advertised ? "Offered to clients" : "Not offered"],
+              ["Address", `${address} · HTTPS ${https_port}`],
+              ["Pairing", server.pairing_enabled ? "Open to new devices" : "Closed"],
+            ]}
+          />
+        </CardContent>
+      </Card>
+    </Box>
+  );
+}
+
+function PanelTitle({ id, children }: { id: string; children: string }) {
+  return (
+    <Typography id={id} component="h2" variant="overline" sx={{ display: "block", color: "text.secondary", mb: 1.5, lineHeight: 1.2 }}>
+      {children}
+    </Typography>
+  );
+}
+
 export function DashboardPage({ navigate }: { navigate: (to: string) => void }) {
   const daemon = useDaemon();
   const [confirm, setConfirm] = useState(false);
@@ -714,8 +793,7 @@ export function DashboardPage({ navigate }: { navigate: (to: string) => void }) 
 
   return (
     <>
-      <PageHeader title="Dashboard" subtitle={daemon.server ? `${daemon.server.name} · Pyroshine ${daemon.server.version}` : undefined} />
-      <GuideCard navigate={navigate} />
+      <PageHeader title="Home" />
       <Hero onEnd={() => setConfirm(true)} navigate={navigate} />
       {desktop && <DesktopPanel status={desktop} busy={desktopBusy} onAuthorize={() => void desktopAction(false)} onRestore={() => void desktopAction(true)} />}
       {daemon.session?.phase === "idle" && lastStop?.unexpected && (
@@ -742,6 +820,7 @@ export function DashboardPage({ navigate }: { navigate: (to: string) => void }) 
         </Typography>
       )}
       {session && <StreamDetails session={session} />}
+      {!session && <Overview navigate={navigate} />}
       <ConfirmDialog
         open={confirm}
         title="End the session?"

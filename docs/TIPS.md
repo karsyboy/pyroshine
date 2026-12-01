@@ -29,7 +29,7 @@ If journal access is denied, prefix `journalctl` with `sudo`.
    both discovery and streaming.
 4. If pairing works but streaming fails, check UDP 47998–48000 as well as TCP
    48010. Client and host must share a compatible advertised codec. Start with
-   SDR and a codec listed by the host's **Diagnostics** or healthcheck.
+   SDR and a codec listed by the web interface's **Home** or healthcheck.
 
 Do not solve discovery problems by exposing ports on a public router; use a VPN.
 
@@ -67,8 +67,8 @@ sudo systemctl start "pyroshine@$USER"
 
 Passing the standalone check verifies host prerequisites; it does not test an
 actual client, game or stream. Startup runs its own check before listening.
-While the server runs, use **Run checks** on the GUI's **Diagnostics** page
-instead: it repeats the checks without stopping the server, treats the server's
+While the server runs, use **Run checks** on the web interface's **Logs →
+Diagnostics** instead: it repeats the checks without stopping the server, treats the server's
 own listeners as in use by it, and repeats the GPU probes only while no session
 streams. Each failed check shows what to change.
 
@@ -455,13 +455,13 @@ Pyroshine reports the cause of a failure where you can see it:
   pass at startup, invalid audio settings) reach Moonlight only as an RTSP error
   code. The web interface's **Diagnostics → Recent problems** lists the exact
   request and the profiles that work.
-- **Sessions that end unexpectedly** show the cause on the dashboard: the
+- **Sessions that end unexpectedly** show the cause on **Home**: the
   application's exit status or signal and how long after launch it ended, or
   the encoder failure that stopped the stream.
 
-The desktop tray also notifies about these. **History** keeps each session's stop
+The desktop tray also notifies about these. **Logs → Session history** keeps each session's stop
 reason after the page is closed.
-**Copy diagnostics** on the Diagnostics page copies the host checks, session,
+**Copy diagnostics** on **Logs → Diagnostics** copies the host checks, session,
 latest stream statistics and recent problems as one JSON report for a bug report;
 it contains no keys, PINs or certificates.
 

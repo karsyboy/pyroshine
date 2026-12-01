@@ -20,6 +20,13 @@ stream.
 `pyroshine web url` prints the address the server uses. The port and address
 are configured in [`[management]`](CONFIGURATION.md#management).
 
+The interface has six pages: **Home** (the stream and the host at a glance),
+**Play**, **Clients**, **Applications**, **Settings** (with the **Updates** and
+**Maintenance** tabs) and **Logs** (with the **Diagnostics** and **Session
+history** tabs). On the first visit a short guide points out each part; open
+it again with **Guide** under the page list. The page follows the device's
+light or dark appearance; the button above the banner chooses one.
+
 ## Sign in
 
 The first time, choose an administrator password with a setup code that only
@@ -35,9 +42,10 @@ signed in for up to 30 days, or 7 days without use.
 
 - **Forgot the password:** `pyroshine web setup --reset` issues a code that
   sets a new password and signs out every browser.
-- **Change the password:** **Maintenance → Administrator password**. Other
-  browsers are signed out.
-- **Signed-in browsers:** **Maintenance** lists them; **Sign out** ends one.
+- **Change the password:** **Settings → Maintenance → Administrator password**.
+  Other browsers are signed out.
+- **Signed-in browsers:** **Settings → Maintenance** lists them; **Sign out**
+  ends one.
 
 A loopback address grants nothing by itself: other users and programs on the
 host need the password too. A paired Moonlight client has no access to the
@@ -67,10 +75,14 @@ and never forward them to the internet.
 
 **Play** streams an application to the browser you manage Pyroshine with,
 without installing a client: video, audio, keyboard, mouse, touch, gamepads,
-an on-screen controller and the microphone. Choose the resolution (**This
+an on-screen controller and the microphone. It works like a console's menu:
+choose an application with the mouse, the arrow keys or a gamepad's D-pad, and
+press **Play** (Enter, or A on a gamepad; double-clicking a poster also plays
+it). **Stream settings** (Y or Start on a gamepad) sets the resolution (**This
 screen** uses the display's pixels), frame rate, bitrate, codec, HDR and audio
-layout, then select an application. The settings are remembered in this
-browser.
+layout; they are remembered in this browser. A stream started from a gamepad
+does not open in full screen, since browsers allow that only after a click or
+key press: use the stream bar's **Full screen**.
 
 - **Browsers:** a recent Chrome, Edge or Firefox with WebTransport and
   WebCodecs. The page must be opened as `localhost`/`127.0.0.1` or over HTTPS,
@@ -173,7 +185,8 @@ Invalid values are refused with the setting highlighted; if the file changed
 since the page loaded it (another browser, an editor), saving reports a
 conflict and nothing is overwritten. Saved settings apply when Pyroshine
 restarts, which ends active streams: choose **Restart now** in the notice after
-saving, or **Restart Pyroshine** on **Diagnostics** or **Maintenance**, and
+saving, or **Restart Pyroshine** on **Logs → Diagnostics** or **Settings →
+Maintenance**, and
 confirm. Pyroshine shuts down normally and starts again by itself (it does not
 need systemd); the page shows that it is restarting and reconnects when it is
 back. From a terminal:
@@ -187,7 +200,7 @@ NixOS's generated configuration is read-only: edit
 
 ## Stream status
 
-The dashboard shows the active application/client, duration, video/audio formats,
+**Home** shows the active application/client, duration, video/audio formats,
 the encoder backend and GPU, and streaming performance. The application name
 follows the foreground game; **Moonlight application** retains the original
 launcher. Disconnected sessions retain status until stopped. Frame pacing
@@ -210,10 +223,10 @@ the game and Pyroshine each used. Values a driver does not report are left out;
 NVIDIA readings come from the driver's NVML library, which samples a process
 only while it is busy, so light work can show **No recent sample**.
 
-When a session ends unexpectedly, the dashboard names the cause, such as the
+When a session ends unexpectedly, **Home** names the cause, such as the
 game's exit status or signal and how long after launch it ended.
 
-**Diagnostics** lists **Recent problems** (rejected launches, refused codec or
+**Logs → Diagnostics** lists **Recent problems** (rejected launches, refused codec or
 HDR requests, unexpected stops) with what to do, the **Host checks** with a fix
 for each failed check, and the version, GPU, verified codec profiles and ports.
 **Run checks** repeats the host checks without restarting Pyroshine; while a
@@ -227,7 +240,7 @@ addresses are replaced with placeholders.
 
 ## Session history
 
-**History** lists past sessions, newest first: the application (and the game
+**Logs → Session history** lists past sessions, newest first: the application (and the game
 started from it), the client, when and how long, the negotiated mode, codec and
 HDR, disconnects and resumes, and how the session ended. A session shows its
 timeline and a summary measured on the host: frame rate, bitrates, dropped
@@ -245,7 +258,7 @@ affected.
 
 ## Updates
 
-**Updates** checks the project's releases on GitHub: once a day when you turn
+**Settings → Updates** checks the project's releases on GitHub: once a day when you turn
 on automatic checks (off by default), or when you select **Check now**. Choose
 stable releases only or include prereleases. When a newer release exists, the
 page links to its release notes and shows the update steps for how this host
@@ -255,7 +268,7 @@ stop the reminder for it.
 
 ## Maintenance
 
-**Maintenance** shows the running version, configuration file and process,
+**Settings → Maintenance** shows the running version, configuration file and process,
 **Restart Pyroshine**, the commands to restart the service and read its log,
 the administrator password and the signed-in browsers.
 
@@ -282,7 +295,7 @@ password or token to the page.
 | Indigo keypad | Pairing request waiting |
 | Grey logo | Service unavailable |
 
-Left-click opens the dashboard, or the waiting pairing request. The menu shows
+Left-click opens **Home**, or the waiting pairing request. The menu shows
 the session (application, mode, codec, HDR, client) and opens **Pyroshine**,
 **Pair a Client** (or the waiting request), **Session History** and
 **Updates**. **End Session** closes the streamed application and disconnects
@@ -321,7 +334,7 @@ Use `sudo journalctl` if journal access is denied.
 
 ## Desktop Mode controls
 
-The Dashboard shows native Desktop Mode capability failures, the active virtual
+**Home** shows native Desktop Mode capability failures, the active virtual
 mode, remote audio routing and a reconnect countdown. **Authorize remote input**
 opens a consent dialog on the host without changing displays. **Restore desktop**
 restores displays/audio and ends Desktop Mode. See [Desktop Mode](DESKTOP_MODE.md)

@@ -21,6 +21,7 @@ import { FieldControl, FieldRow } from "../components/fields";
 import { changedFields, getPath, issueField, normalize, setPath } from "../config/draft";
 import { useDaemon } from "../state/daemon";
 import { setPreference, usePreferences } from "../state/preferences";
+import { PIXEL_CORNERS, insetRing } from "../theme";
 
 /// Sections edited on another page: static applications, scanners and
 /// discovery options live on the Applications page, beside what they produce.
@@ -96,21 +97,23 @@ function SectionNav({
     }
   }, [section]);
   return (
-    // Below md the list becomes a horizontally scrolling strip above the
-    // fields, so it does not take half of a phone's width.
+    // Below lg (beside the page rail, the form needs the width) the list becomes a
+    // strip above the fields.
     <Stack
       ref={nav}
       component="nav"
       aria-label="Settings sections"
-      direction={{ xs: "row", md: "column" }}
+      direction={{ xs: "row", lg: "column" }}
       sx={{
-        width: { xs: "100%", md: 220 },
+        width: { xs: "100%", lg: 200 },
         flexShrink: 0,
         gap: 0.5,
-        position: { md: "sticky" },
-        top: 0,
+        position: { lg: "sticky" },
+        top: 16,
         alignSelf: "flex-start",
-        overflowX: { xs: "auto", md: "visible" },
+        // Phones scroll the strip; wider screens wrap it so every section shows.
+        flexWrap: { xs: "nowrap", sm: "wrap", lg: "nowrap" },
+        overflowX: { xs: "auto", sm: "visible" },
         scrollbarWidth: "none",
       }}
     >
@@ -129,18 +132,22 @@ function SectionNav({
               gap: 1,
               whiteSpace: "nowrap",
               justifyContent: "space-between",
-              px: 2,
-              py: 1.25,
-              borderRadius: 7,
-              bgcolor: selected ? "action.selected" : "transparent",
-              "&:hover": { bgcolor: "action.hover" },
+              px: 1.5,
+              py: 1,
+              clipPath: PIXEL_CORNERS,
+              color: selected ? "text.primary" : "text.secondary",
+              bgcolor: selected ? "background.raised" : "transparent",
+              boxShadow: (theme) => (selected ? `inset 2px 0 0 ${theme.vars!.palette.primary.main}` : "none"),
+              transition: "background-color .12s, color .12s",
+              "&:hover": { bgcolor: "background.raised", color: "text.primary" },
+              "&.Mui-focusVisible": { boxShadow: (theme) => insetRing(theme.vars!.palette.primary.main) },
             }}
           >
-            <Typography variant="body2" sx={{ fontWeight: selected ? 700 : 500 }}>
+            <Typography variant="body2" sx={{ fontWeight: 500 }}>
               {candidate.title}
             </Typography>
             {(dirty || invalid) && (
-              <Box sx={{ width: 8, height: 8, borderRadius: "50%", bgcolor: invalid ? "error.main" : "primary.main" }} aria-label={invalid ? "has errors" : "changed"} />
+              <Box sx={{ width: 6, height: 6, bgcolor: invalid ? "error.main" : "primary.main" }} aria-label={invalid ? "has errors" : "changed"} />
             )}
           </ButtonBase>
         );
@@ -295,7 +302,7 @@ export function SettingsPage() {
         </Alert>
       )}
 
-      <Stack direction={{ xs: "column", md: "row" }} sx={{ gap: { xs: 2, md: 3 }, alignItems: "flex-start" }}>
+      <Stack direction={{ xs: "column", lg: "row" }} sx={{ gap: { xs: 2, lg: 3 }, alignItems: { lg: "flex-start" } }} data-guide="settings">
         <SectionNav schema={sections} section={current.id} setSection={setSection} changed={changed} issues={issueFields} />
         <Box sx={{ flex: 1, minWidth: 0 }}>
           <Typography variant="h5">{current.title}</Typography>
@@ -338,10 +345,12 @@ export function SettingsPage() {
             position: "fixed",
             bottom: 24,
             left: "50%",
-            transform: "translateX(calc(-50% + 48px))",
-            px: 3,
-            py: 1.5,
-            borderRadius: 7,
+            transform: { xs: "translateX(-50%)", md: "translateX(calc(-50% + 126px))" },
+            maxWidth: "calc(100vw - 32px)",
+            px: 2.5,
+            py: 1.25,
+            border: 1,
+            borderColor: "divider",
             display: "flex",
             alignItems: "center",
             gap: 2,

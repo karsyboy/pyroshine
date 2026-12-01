@@ -284,7 +284,7 @@ export function LibraryContent({
   return (
     <>
       <PageHeader
-        title="Library"
+        title="Applications"
         subtitle={
           <>
             {offered} offered to clients{hidden > 0 && ` · ${hidden} hidden`}
@@ -316,7 +316,7 @@ export function LibraryContent({
         </Alert>
       )}
 
-      <Stack direction="row" sx={{ alignItems: "center", gap: 1, mb: 1.5, flexWrap: "wrap" }}>
+      <Stack direction="row" sx={{ alignItems: "center", gap: 1, mb: 1.5, flexWrap: "wrap" }} data-guide="launchers">
         <Typography variant="h6" sx={{ flexGrow: 1 }}>
           Game launchers
         </Typography>
@@ -353,7 +353,7 @@ export function LibraryContent({
         </Alert>
       )}
 
-      <Card>
+      <Card data-guide="applications">
         <Stack direction="row" sx={{ gap: 2, p: 2, flexWrap: "wrap", alignItems: "center" }}>
           <TextField
             size="small"
@@ -568,7 +568,7 @@ export function LibraryPage(_props: { navigate: (to: string) => void }) {
   if (error) {
     return (
       <>
-        <PageHeader title="Library" />
+        <PageHeader title="Applications" />
         <Alert
           severity={error.kind === "incompatible" ? "info" : "error"}
           action={
@@ -589,7 +589,7 @@ export function LibraryPage(_props: { navigate: (to: string) => void }) {
   if (!snapshot) {
     return (
       <>
-        <PageHeader title="Library" />
+        <PageHeader title="Applications" />
         <LinearProgress aria-label="Loading the library" />
       </>
     );

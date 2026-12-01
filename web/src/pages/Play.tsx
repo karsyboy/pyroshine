@@ -1,22 +1,24 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import Alert from "@mui/material/Alert";
-import AlertTitle from "@mui/material/AlertTitle";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
-import Card from "@mui/material/Card";
-import CardActionArea from "@mui/material/CardActionArea";
-import CardContent from "@mui/material/CardContent";
-import CardMedia from "@mui/material/CardMedia";
+import ButtonBase from "@mui/material/ButtonBase";
+import Drawer from "@mui/material/Drawer";
 import FormControlLabel from "@mui/material/FormControlLabel";
+import IconButton from "@mui/material/IconButton";
 import MenuItem from "@mui/material/MenuItem";
 import Stack from "@mui/material/Stack";
 import Switch from "@mui/material/Switch";
 import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
+import Close from "@mui/icons-material/Close";
 import PlayArrow from "@mui/icons-material/PlayArrow";
+import Tune from "@mui/icons-material/Tune";
 import { api, artworkUrl, errorMessage } from "../api/client";
 import type { LibraryApplication } from "../api/types";
 import { PageHeader } from "../components/common";
+import { useGamepadActions } from "../components/gamepad";
+import { DISPLAY_FONT, MONO_FONT, NIGHT, PIXEL_CORNERS_SMALL } from "../theme";
 import { useDaemon } from "../state/daemon";
 import { useLibrary } from "../state/library";
 import { loadEngine, type BrowserCodec, type StreamEngine } from "../stream/engine";
@@ -96,6 +98,28 @@ function localStorageOrNull(): Storage | null {
   }
 }
 
+/** The next selection in a grid of `count` items, `columns` wide, after a move. Up and down keep
+ * the column; down from the row above a short last row lands on the last item. */
+export function moveSelection(index: number, count: number, columns: number, dx: number, dy: number): number {
+  if (count === 0) return 0;
+  const width = Math.max(1, columns);
+  if (dy !== 0) {
+    const next = index + dy * width;
+    if (next < 0) return index;
+    if (next >= count) return Math.floor(index / width) < Math.floor((count - 1) / width) ? count - 1 : index;
+    return next;
+  }
+  return Math.max(0, Math.min(count - 1, index + dx));
+}
+
+/** One line for the stage: what the next stream asks for. */
+export function settingsSummary(settings: PlaySettings, codecName: string | null): string {
+  const resolution = settings.resolution === "screen" ? "This screen" : settings.resolution.replace("x", " × ");
+  const parts = [resolution, `${settings.fps} FPS`, `${settings.bitrateMbps} Mb/s`, codecName ?? "Automatic codec"];
+  if (settings.hdr) parts.push("HDR");
+  return parts.join(" · ");
+}
+
 export function PlayPage() {
   const daemon = useDaemon();
   const library = useLibrary(daemon.connected);
@@ -105,6 +129,10 @@ export function PlayPage() {
   const [hdrProblem, setHdrProblem] = useState<string | null>(null);
   const [settings, setSettingsState] = useState<PlaySettings>(() => loadSettings(localStorageOrNull()));
   const [ended, setEnded] = useState<{ message: string; failed: boolean } | null>(null);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [streaming, setStreaming] = useState(false);
+  const grid = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let live = true;
@@ -142,16 +170,21 @@ export function PlayPage() {
         .sort((a, b) => a.title.localeCompare(b.title)),
     [library.snapshot],
   );
+  const version = library.snapshot?.generation ?? 0;
+  const index = Math.max(0, applications.findIndex((application) => application.key === selectedKey));
+  const selected = applications[index] ?? null;
 
   const play = (applicationId: number | null, title: string) => {
     if (!engine) return;
     setEnded(null);
+    setStreaming(true);
     const size = streamSize(settings.resolution, {
       width: window.screen.width,
       height: window.screen.height,
       ratio: window.devicePixelRatio || 1,
     });
-    // In this click: the engine starts audio and full screen in the user gesture.
+    // In this click: the engine starts audio and full screen in the user gesture. From a gamepad
+    // there is no gesture: the stream opens in the page, and audio starts at the next key or click.
     engine.open({
       applicationId,
       title,
@@ -166,20 +199,77 @@ export function PlayPage() {
       stats: settings.stats,
       controller: settings.controller,
       requestToken: () => api.streamToken(),
-      onClose: (message, failed) => setEnded({ message, failed }),
+      onClose: (message, failed) => {
+        setStreaming(false);
+        setEnded({ message, failed });
+      },
     });
   };
 
   const ready = engine !== null && missing === null && codecs.length > 0;
   const resumable = session !== null && (phase === "client_disconnected" || phase === "reconnecting");
+  // While a session runs, the stage shows it: resume it here, or see that another device has it.
+  const running = session ? (applications.find((application) => application.id === session.application.id) ?? null) : null;
+  const featured = session ? running : selected;
+  const featuredTitle = session ? session.application.title : (selected?.title ?? null);
+  const canPlay = ready && !streaming && (session ? resumable : selected !== null);
+  const stageStatus = streaming
+    ? "Streaming in this browser"
+    : session
+      ? resumable
+        ? "Running · its client left"
+        : "Running on another device"
+      : (featured?.source_label ?? null);
+
+  const launch = () => {
+    if (!canPlay) return;
+    if (session) play(null, session.application.title);
+    else if (selected) play(selected.id, selected.title);
+  };
+
+  const tile = (at: number) => grid.current?.querySelectorAll<HTMLElement>("[data-tile]")[at] ?? null;
+  const select = (at: number) => {
+    const application = applications[at];
+    if (!application) return;
+    setSelectedKey(application.key);
+    const element = tile(at);
+    element?.focus({ preventScroll: true });
+    element?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  };
+  const columns = () => (grid.current ? getComputedStyle(grid.current).gridTemplateColumns.split(" ").filter(Boolean).length : 1);
+  const move = (dx: number, dy: number) => select(moveSelection(index, applications.length, columns(), dx, dy));
+
+  const padConnected = useGamepadActions(!streaming, (action) => {
+    if (settingsOpen) {
+      if (action === "back" || action === "menu") setSettingsOpen(false);
+      return;
+    }
+    if (action === "left") move(-1, 0);
+    else if (action === "right") move(1, 0);
+    else if (action === "up") move(0, -1);
+    else if (action === "down") move(0, 1);
+    else if (action === "accept") launch();
+    else if (action === "menu") setSettingsOpen(true);
+  });
+
+  const onGridKey = (event: ReactKeyboardEvent) => {
+    const moves: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    const step = moves[event.key];
+    if (step) {
+      event.preventDefault();
+      move(...step);
+    } else if (event.key === "Home" || event.key === "End") {
+      event.preventDefault();
+      select(event.key === "Home" ? 0 : applications.length - 1);
+    }
+  };
+
+  const codecName = settings.codec !== "auto" && codecs.includes(settings.codec) ? (engine?.CODEC_NAMES[settings.codec] ?? settings.codec) : null;
 
   return (
     <Box>
-      <PageHeader
-        title="Play"
-        subtitle="Stream an application to this browser. Moonlight clients can take the stream over, and this browser can join a session whose client left."
-      />
-      <Stack spacing={2}>
+      <PageHeader title="Play" subtitle="Stream an application to this browser. Choose with the mouse, the arrow keys or a gamepad." />
+      <Stack spacing={2.5}>
         {engineError && <Alert severity="error">The stream engine did not load: {engineError}</Alert>}
         {missing && <Alert severity="warning">{missing}</Alert>}
         {engine && !missing && codecs.length === 0 && (
@@ -190,191 +280,395 @@ export function PlayPage() {
             {ended.message}
           </Alert>
         )}
+        {library.error && <Alert severity="error">{library.error.message}</Alert>}
 
-        {session && (
-          <Alert
-            severity={resumable ? "info" : "warning"}
-            action={
-              <Button
-                color="inherit"
-                startIcon={<PlayArrow />}
-                disabled={!ready || !resumable}
-                onClick={() => play(null, session.application.title)}
-              >
-                Resume here
-              </Button>
-            }
-          >
-            <AlertTitle>{session.application.title} is running</AlertTitle>
-            {resumable
-              ? "Its client left: resume it in this browser."
-              : "Another device streams it now. End that stream, or the session, to play here."}
-          </Alert>
+        <Stage
+          application={featured}
+          title={featuredTitle}
+          version={version}
+          status={stageStatus}
+          action={streaming ? "Playing" : session ? (resumable ? "Resume here" : "Playing elsewhere") : "Play"}
+          canPlay={canPlay}
+          summary={settingsSummary(settings, codecName)}
+          note={session && !resumable && !streaming ? "End that stream, or the session, to play here." : null}
+          onPlay={launch}
+          onSettings={() => setSettingsOpen(true)}
+        />
+
+        {applications.length === 0 && library.snapshot && (
+          <Typography color="text.secondary">No applications are offered to clients. Add one on the Applications page.</Typography>
         )}
-
-        <Card variant="outlined">
-          <CardContent>
-            <Typography variant="h6" component="h2" sx={{ mb: 2 }}>
-              Stream settings
-            </Typography>
-            <Box sx={{ display: "grid", gap: 2, gridTemplateColumns: "repeat(auto-fill, minmax(200px, 1fr))" }}>
-              <TextField
-                select
-                label="Resolution"
-                value={settings.resolution}
-                onChange={(event) => setSettings({ resolution: event.target.value })}
-              >
-                <MenuItem value="screen">This screen</MenuItem>
-                {RESOLUTIONS.map((resolution) => (
-                  <MenuItem key={resolution} value={resolution}>
-                    {resolution.replace("x", " × ")}
-                  </MenuItem>
-                ))}
-              </TextField>
-              <TextField
-                select
-                label="Frame rate"
-                value={settings.fps}
-                onChange={(event) => setSettings({ fps: Number(event.target.value) })}
-              >
-                {FRAME_RATES.map((fps) => (
-                  <MenuItem key={fps} value={fps}>
-                    {fps} FPS
-                  </MenuItem>
-                ))}
-              </TextField>
-              <TextField
-                type="number"
-                label="Bitrate (Mb/s)"
-                value={settings.bitrateMbps}
-                slotProps={{ htmlInput: { min: 1, max: 500, step: 1 } }}
-                onChange={(event) => {
-                  const value = Number(event.target.value);
-                  if (Number.isFinite(value) && value > 0) setSettings({ bitrateMbps: Math.min(500, value) });
+        <Box
+          ref={grid}
+          role="list"
+          aria-label="Applications"
+          onKeyDown={onGridKey}
+          sx={{ display: "grid", gap: { xs: 1.5, sm: 2.5 }, gridTemplateColumns: { xs: "repeat(auto-fill, minmax(104px, 1fr))", sm: "repeat(auto-fill, minmax(132px, 1fr))" } }}
+        >
+          {applications.map((application, at) => (
+            <Box role="listitem" key={application.key}>
+              <Tile
+                application={application}
+                version={version}
+                selected={at === index}
+                onSelect={() => (at === index && !session ? launch() : select(at))}
+                onPlay={() => {
+                  select(at);
+                  if (ready && !session) play(application.id, application.title);
                 }}
               />
-              <TextField
-                select
-                label="Video codec"
-                value={settings.codec === "auto" || codecs.includes(settings.codec) ? settings.codec : "auto"}
-                onChange={(event) => setSettings({ codec: event.target.value as PlaySettings["codec"] })}
-              >
-                <MenuItem value="auto">Automatic</MenuItem>
-                {codecs.map((codec) => (
-                  <MenuItem key={codec} value={codec}>
-                    {engine?.CODEC_NAMES[codec] ?? codec}
-                  </MenuItem>
-                ))}
-              </TextField>
-              <TextField
-                select
-                label="Audio"
-                value={settings.audioChannels}
-                onChange={(event) => setSettings({ audioChannels: Number(event.target.value) })}
-              >
-                <MenuItem value={2}>Stereo</MenuItem>
-                <MenuItem value={6} disabled={speakers < 6}>
-                  5.1 surround
-                </MenuItem>
-                <MenuItem value={8} disabled={speakers < 8}>
-                  7.1 surround
-                </MenuItem>
-              </TextField>
             </Box>
-            <Stack direction="row" sx={{ mt: 1, flexWrap: "wrap", columnGap: 2 }}>
-              <FormControlLabel
-                control={
-                  <Switch
-                    checked={settings.hdr && serverHdr && !hdrProblem}
-                    disabled={!serverHdr || hdrProblem !== null}
-                    onChange={(event) => setSettings({ hdr: event.target.checked })}
-                  />
-                }
-                label={
-                  !serverHdr
-                    ? "HDR (this computer does not offer HDR)"
-                    : hdrProblem
-                      ? `HDR (${hdrProblem})`
-                      : "HDR"
-                }
-              />
-              <FormControlLabel
-                control={
-                  <Switch checked={settings.fullscreen} onChange={(event) => setSettings({ fullscreen: event.target.checked })} />
-                }
-                label="Full screen"
-              />
-              <FormControlLabel
-                control={
-                  <Switch checked={settings.controller} onChange={(event) => setSettings({ controller: event.target.checked })} />
-                }
-                label="On-screen controller"
-              />
-              <FormControlLabel
-                control={<Switch checked={settings.stats} onChange={(event) => setSettings({ stats: event.target.checked })} />}
-                label="Statistics"
-              />
-              <FormControlLabel
-                control={
-                  <Switch checked={settings.rawMouse} onChange={(event) => setSettings({ rawMouse: event.target.checked })} />
-                }
-                label="Raw mouse motion"
-              />
-            </Stack>
-          </CardContent>
-        </Card>
-
-        {library.error && <Alert severity="error">{library.error.message}</Alert>}
-        <Box sx={{ display: "grid", gap: 2, gridTemplateColumns: "repeat(auto-fill, minmax(170px, 1fr))" }}>
-          {applications.map((application) => (
-            <ApplicationCard
-              key={application.key}
-              application={application}
-              version={library.snapshot?.generation ?? 0}
-              disabled={!ready || session !== null}
-              onPlay={() => play(application.id, application.title)}
-            />
           ))}
         </Box>
-        {session !== null && applications.length > 0 && (
-          <Typography variant="body2" color="text.secondary">
-            End the running session to start another application.
+        {applications.length > 0 && <ControlHints gamepad={padConnected} />}
+      </Stack>
+
+      <SettingsDrawer
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        settings={settings}
+        setSettings={setSettings}
+        codecs={codecs}
+        codecNames={engine?.CODEC_NAMES}
+        speakers={speakers}
+        serverHdr={serverHdr}
+        hdrProblem={hdrProblem}
+      />
+    </Box>
+  );
+}
+
+/** Box art, or without it a night-sky poster with the title's initial, so the grid stays even. */
+function Poster({ application, title, version }: { application: LibraryApplication | null; title: string; version: number }) {
+  if (application?.artwork) {
+    return <Box component="img" src={artworkUrl(application.key, version)} alt="" sx={{ display: "block", width: "100%", aspectRatio: "2 / 3", objectFit: "cover" }} />;
+  }
+  return (
+    <Box
+      aria-hidden="true"
+      sx={{
+        aspectRatio: "2 / 3",
+        display: "grid",
+        placeItems: "center",
+        background: `linear-gradient(180deg, ${NIGHT.sky} 0%, #1b1340 60%, #3a1d4a 100%)`,
+        fontFamily: DISPLAY_FONT,
+        // The initial scales with the poster (container units), from a 104 px tile to the stage.
+        containerType: "inline-size",
+        lineHeight: 1,
+        color: NIGHT.ember,
+        textShadow: "0 3px 0 #5a1d00",
+        textTransform: "lowercase",
+        "& > span": { fontSize: "40cqi" },
+      }}
+    >
+      <span>{Array.from(title.trim())[0] ?? "?"}</span>
+    </Box>
+  );
+}
+
+/** The featured application, large, on a night stage with its art blurred behind. The stage stays
+ * dark in both schemes, like the banner, so it carries the dark palette. */
+function Stage({
+  application,
+  title,
+  version,
+  status,
+  action,
+  canPlay,
+  summary,
+  note,
+  onPlay,
+  onSettings,
+}: {
+  application: LibraryApplication | null;
+  title: string | null;
+  version: number;
+  status: string | null;
+  action: string;
+  canPlay: boolean;
+  summary: string;
+  note: string | null;
+  onPlay: () => void;
+  onSettings: () => void;
+}) {
+  const art = application?.artwork ? artworkUrl(application.key, version) : null;
+  return (
+    <Box
+      component="section"
+      aria-label="Selected application"
+      data-dark=""
+      data-guide="play"
+      sx={{ position: "relative", overflow: "hidden", color: "text.primary", bgcolor: NIGHT.sky, border: 1, borderColor: "divider", borderRadius: 1 }}
+    >
+      {art && (
+        <Box
+          aria-hidden="true"
+          sx={{ position: "absolute", inset: -48, backgroundImage: `url(${art})`, backgroundSize: "cover", backgroundPosition: "center", filter: "blur(40px) saturate(1.3)", opacity: 0.5 }}
+        />
+      )}
+      <Box
+        aria-hidden="true"
+        sx={{
+          position: "absolute",
+          inset: 0,
+          background: art
+            ? "linear-gradient(90deg, rgba(14, 10, 31, 0.94) 0%, rgba(14, 10, 31, 0.7) 50%, rgba(14, 10, 31, 0.35) 100%)"
+            : "radial-gradient(120% 140% at 100% 100%, rgba(255, 138, 61, 0.16) 0%, rgba(14, 10, 31, 0) 60%)",
+        }}
+      />
+      <Stack direction="row" sx={{ position: "relative", gap: { xs: 2, sm: 3.5 }, p: { xs: 2, sm: 3.5 }, alignItems: "center" }}>
+        <Box sx={{ width: { xs: 92, sm: 148 }, flexShrink: 0, boxShadow: "0 12px 32px rgba(0, 0, 0, 0.5)" }}>
+          <Poster application={application} title={title ?? "?"} version={version} />
+        </Box>
+        <Box sx={{ minWidth: 0, flex: 1 }}>
+          {status && (
+            <Typography variant="overline" sx={{ display: "block", color: "text.secondary", lineHeight: 1.4 }}>
+              {status}
+            </Typography>
+          )}
+          <Typography
+            component="h2"
+            sx={{ fontFamily: DISPLAY_FONT, fontWeight: 600, fontSize: { xs: 26, sm: 40 }, lineHeight: 1.05, overflowWrap: "anywhere", mt: 0.5 }}
+          >
+            {title ?? "Nothing to play yet"}
           </Typography>
-        )}
+          <Stack direction="row" sx={{ gap: 1.25, mt: { xs: 2, sm: 3 }, flexWrap: "wrap" }}>
+            <Button variant="contained" size="large" startIcon={<PlayArrow />} disabled={!canPlay} onClick={onPlay} sx={{ px: 3, fontWeight: 600 }}>
+              {action}
+            </Button>
+            <Button variant="outlined" size="large" startIcon={<Tune />} onClick={onSettings}>
+              Stream settings
+            </Button>
+          </Stack>
+          <Typography variant="body2" sx={{ mt: 1.5, color: "text.secondary", fontFamily: MONO_FONT, fontSize: 12.5 }}>
+            {note ?? summary}
+          </Typography>
+        </Box>
       </Stack>
     </Box>
   );
 }
 
-function ApplicationCard({
+function Tile({
   application,
   version,
-  disabled,
+  selected,
+  onSelect,
   onPlay,
 }: {
   application: LibraryApplication;
   version: number;
-  disabled: boolean;
+  selected: boolean;
+  onSelect: () => void;
   onPlay: () => void;
 }) {
   return (
-    <Card variant="outlined">
-      <CardActionArea disabled={disabled} onClick={onPlay} aria-label={`Play ${application.title}`}>
-        {application.artwork && (
-          <CardMedia
-            component="img"
-            image={artworkUrl(application.key, version)}
-            alt=""
-            sx={{ aspectRatio: "2 / 3", objectFit: "cover" }}
-          />
-        )}
-        <CardContent sx={{ display: "flex", alignItems: "center", gap: 1, py: 1.5 }}>
-          <PlayArrow fontSize="small" color={disabled ? "disabled" : "primary"} />
-          <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>
-            {application.title}
+    <ButtonBase
+      data-tile=""
+      tabIndex={selected ? 0 : -1}
+      aria-current={selected ? "true" : undefined}
+      aria-label={`${application.title}${selected ? ". Press Enter to play" : ""}`}
+      onClick={onSelect}
+      onDoubleClick={onPlay}
+      sx={(theme) => ({
+        display: "block",
+        width: "100%",
+        textAlign: "left",
+        borderRadius: 1,
+        transition: "transform .15s ease, opacity .15s ease",
+        opacity: selected ? 1 : 0.82,
+        transform: selected ? "translateY(-4px)" : "none",
+        "&:hover": { opacity: 1 },
+        "& .poster": {
+          overflow: "hidden",
+          borderRadius: 1,
+          outline: selected ? `3px solid ${theme.vars!.palette.primary.main}` : `1px solid ${theme.vars!.palette.divider}`,
+          outlineOffset: selected ? 2 : 0,
+          boxShadow: selected ? "0 10px 28px rgba(255, 138, 61, 0.28)" : "none",
+          transition: "box-shadow .15s ease",
+        },
+        "&.Mui-focusVisible .poster": { outline: `3px solid ${theme.vars!.palette.primary.main}`, outlineOffset: 2 },
+        "@media (prefers-reduced-motion: reduce)": { transition: "none", transform: "none" },
+      })}
+    >
+      <Box className="poster">
+        <Poster application={application} title={application.title} version={version} />
+      </Box>
+      <Typography
+        variant="body2"
+        title={application.title}
+        sx={{ mt: 1, px: 0.25, fontWeight: selected ? 600 : 500, color: selected ? "text.primary" : "text.secondary", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+      >
+        {application.title}
+      </Typography>
+    </ButtonBase>
+  );
+}
+
+/** The engine's reasons are clauses ("this display is not in HDR mode"); shown alone, a sentence. */
+const sentence = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1)}${/[.!?]$/.test(text) ? "" : "."}`;
+
+/** A console's button legend, for the gamepad when one is connected and for the keyboard. */
+function ControlHints({ gamepad }: { gamepad: boolean }) {
+  const hints: [string, string][] = gamepad
+    ? [["A", "Play"], ["Y", "Stream settings"], ["✥", "Choose"]]
+    : [["Enter", "Play"], ["← →", "Choose"], ["Double-click", "Play at once"]];
+  return (
+    // Phones show the keyboard's legend only with a gamepad connected.
+    <Stack
+      direction="row"
+      sx={{ display: { xs: gamepad ? "flex" : "none", sm: "flex" }, gap: 2.5, flexWrap: "wrap", justifyContent: "flex-end", color: "text.secondary" }}
+      aria-hidden="true"
+    >
+      {hints.map(([key, label]) => (
+        <Stack key={label} direction="row" sx={{ gap: 0.75, alignItems: "center", fontSize: 13 }}>
+          <Box
+            component="kbd"
+            sx={{
+              minWidth: 22,
+              px: 0.75,
+              textAlign: "center",
+              fontFamily: MONO_FONT,
+              fontSize: 11.5,
+              lineHeight: "20px",
+              clipPath: PIXEL_CORNERS_SMALL,
+              bgcolor: "background.raised",
+              color: "text.primary",
+            }}
+          >
+            {key}
+          </Box>
+          {label}
+        </Stack>
+      ))}
+    </Stack>
+  );
+}
+
+function SettingsDrawer({
+  open,
+  onClose,
+  settings,
+  setSettings,
+  codecs,
+  codecNames,
+  speakers,
+  serverHdr,
+  hdrProblem,
+}: {
+  open: boolean;
+  onClose: () => void;
+  settings: PlaySettings;
+  setSettings: (change: Partial<PlaySettings>) => void;
+  codecs: BrowserCodec[];
+  codecNames: Record<string, string> | undefined;
+  speakers: number;
+  serverHdr: boolean;
+  hdrProblem: string | null;
+}) {
+  const toggle = (key: "fullscreen" | "controller" | "stats" | "rawMouse", label: string, detail: string) => (
+    <FormControlLabel
+      key={key}
+      sx={{ alignItems: "flex-start", m: 0, gap: 1.5, justifyContent: "space-between", flexDirection: "row-reverse" }}
+      control={<Switch checked={settings[key]} onChange={(event) => setSettings({ [key]: event.target.checked })} />}
+      label={
+        <Box sx={{ pt: 0.75 }}>
+          <Typography variant="body2" sx={{ fontWeight: 500 }}>
+            {label}
           </Typography>
-        </CardContent>
-      </CardActionArea>
-    </Card>
+          <Typography variant="caption" color="text.secondary">
+            {detail}
+          </Typography>
+        </Box>
+      }
+    />
+  );
+  return (
+    <Drawer anchor="right" open={open} onClose={onClose} slotProps={{ paper: { sx: { width: "min(380px, 100vw)", p: 3, gap: 2.5 } } }}>
+      <Stack direction="row" sx={{ alignItems: "center", justifyContent: "space-between" }}>
+        <Typography component="h2" sx={{ fontFamily: DISPLAY_FONT, fontSize: 24, textTransform: "lowercase" }}>
+          Stream settings
+        </Typography>
+        <IconButton aria-label="Close" onClick={onClose}>
+          <Close />
+        </IconButton>
+      </Stack>
+      <Typography variant="body2" color="text.secondary" sx={{ mt: -1.5 }}>
+        Saved in this browser, for the next stream.
+      </Typography>
+      <TextField select label="Resolution" value={settings.resolution} onChange={(event) => setSettings({ resolution: event.target.value })}>
+        <MenuItem value="screen">This screen</MenuItem>
+        {RESOLUTIONS.map((resolution) => (
+          <MenuItem key={resolution} value={resolution}>
+            {resolution.replace("x", " × ")}
+          </MenuItem>
+        ))}
+      </TextField>
+      <TextField select label="Frame rate" value={settings.fps} onChange={(event) => setSettings({ fps: Number(event.target.value) })}>
+        {FRAME_RATES.map((fps) => (
+          <MenuItem key={fps} value={fps}>
+            {fps} FPS
+          </MenuItem>
+        ))}
+      </TextField>
+      <TextField
+        type="number"
+        label="Bitrate (Mb/s)"
+        value={settings.bitrateMbps}
+        slotProps={{ htmlInput: { min: 1, max: 500, step: 1 } }}
+        onChange={(event) => {
+          const value = Number(event.target.value);
+          if (Number.isFinite(value) && value > 0) setSettings({ bitrateMbps: Math.min(500, value) });
+        }}
+      />
+      <TextField
+        select
+        label="Video codec"
+        value={settings.codec === "auto" || codecs.includes(settings.codec) ? settings.codec : "auto"}
+        onChange={(event) => setSettings({ codec: event.target.value as PlaySettings["codec"] })}
+      >
+        <MenuItem value="auto">Automatic</MenuItem>
+        {codecs.map((codec) => (
+          <MenuItem key={codec} value={codec}>
+            {codecNames?.[codec] ?? codec}
+          </MenuItem>
+        ))}
+      </TextField>
+      <TextField select label="Audio" value={settings.audioChannels} onChange={(event) => setSettings({ audioChannels: Number(event.target.value) })}>
+        <MenuItem value={2}>Stereo</MenuItem>
+        <MenuItem value={6} disabled={speakers < 6}>
+          5.1 surround
+        </MenuItem>
+        <MenuItem value={8} disabled={speakers < 8}>
+          7.1 surround
+        </MenuItem>
+      </TextField>
+      <Stack sx={{ gap: 1.5 }}>
+        <FormControlLabel
+          sx={{ alignItems: "flex-start", m: 0, gap: 1.5, justifyContent: "space-between", flexDirection: "row-reverse" }}
+          control={
+            <Switch
+              checked={settings.hdr && serverHdr && !hdrProblem}
+              disabled={!serverHdr || hdrProblem !== null}
+              onChange={(event) => setSettings({ hdr: event.target.checked })}
+            />
+          }
+          label={
+            <Box sx={{ pt: 0.75 }}>
+              <Typography variant="body2" sx={{ fontWeight: 500 }}>
+                HDR
+              </Typography>
+              <Typography variant="caption" color="text.secondary">
+                {!serverHdr ? "This computer does not offer HDR." : hdrProblem ? sentence(hdrProblem) : "10-bit HDR10 when the game renders HDR."}
+              </Typography>
+            </Box>
+          }
+        />
+        {toggle("fullscreen", "Full screen", "Opens the stream in full screen when started with the mouse or keyboard.")}
+        {toggle("controller", "On-screen controller", "Touch buttons over the stream, for phones and tablets.")}
+        {toggle("stats", "Statistics", "Latency, frame rate and bitrate over the stream.")}
+        {toggle("rawMouse", "Raw mouse motion", "Mouse movement without the system's acceleration.")}
+      </Stack>
+    </Drawer>
   );
 }

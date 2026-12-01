@@ -30,7 +30,7 @@ describe("foreground session display", () => {
 
   it("shows the foreground prominently in a retained session and preserves Moonlight identity", () => {
     const html = render(snapshot);
-    expect(html).toMatch(/<h4[^>]*>Grim Dawn<\/h4>/);
+    expect(html).toMatch(/<h5[^>]*>Grim Dawn<\/h5>/);
     expect(html).toContain("Foreground application");
     expect(html).toContain("Moonlight application");
     expect(html).toContain("Steam");
@@ -42,14 +42,14 @@ describe("foreground session display", () => {
     const session = snapshot.session!;
     for (const title of ["Grim Dawn", "Grim Dawn - Running", "Steam"]) {
       const html = render({ ...snapshot, session: { ...session, foreground_application: { title } } });
-      expect(html).toMatch(new RegExp(`<h4[^>]*>${title}<\\/h4>`));
+      expect(html).toMatch(new RegExp(`<h5[^>]*>${title}<\\/h5>`));
     }
     expect(session.application).toEqual({ id: 42, title: "Steam" });
   });
 
   it.each([null, undefined])("falls back for unavailable metadata or an older daemon (%s)", (foreground) => {
     const html = render({ ...snapshot, session: { ...snapshot.session!, foreground_application: foreground } });
-    expect(html).toMatch(/<h4[^>]*>Steam<\/h4>/);
+    expect(html).toMatch(/<h5[^>]*>Steam<\/h5>/);
   });
 });
 
