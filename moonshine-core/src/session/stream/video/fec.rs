@@ -35,13 +35,22 @@ pub(crate) struct FrameFecStatus {
 pub(crate) struct FecController {
 	mode: FecMode,
 	current: u8,
+	/// Where protection starts, and restarts for a resumed client.
+	initial: u8,
 	min: u8,
 	max: u8,
+	/// The configured upper bound; [`Self::limit_max`] lowers `max` below it.
+	configured_max: u8,
 	window_reports: u32,
 	window_missing_data: u32,
 	window_recovered_blocks: u32,
 	window_unrecoverable_blocks: u32,
 	clean_windows: u8,
+	/// When the current sample window began. Moonlight reports only frames
+	/// that lost packets, so on a clean link no report ever arrives: a window
+	/// also ends after [`Self::WINDOW_DURATION`], and one without reports is
+	/// the clean window that lets protection decay.
+	window_started: std::time::Instant,
 	last_serial: u64,
 	pyrowave: bool,
 	last_max_warning: Option<std::time::Instant>,
@@ -49,6 +58,7 @@ pub(crate) struct FecController {
 
 impl FecController {
 	const REPORTS_PER_WINDOW: u32 = 120;
+	const WINDOW_DURATION: std::time::Duration = std::time::Duration::from_secs(1);
 
 	pub(crate) fn new(mode: FecMode, configured: u8, min: u8, max: u8, pyrowave: bool) -> Self {
 		let max = max.max(min);
@@ -60,13 +70,16 @@ impl FecController {
 		Self {
 			mode,
 			current,
+			initial: current,
 			min,
 			max,
+			configured_max: max,
 			window_reports: 0,
 			window_missing_data: 0,
 			window_recovered_blocks: 0,
 			window_unrecoverable_blocks: 0,
 			clean_windows: 0,
+			window_started: std::time::Instant::now(),
 			last_serial: 0,
 			pyrowave,
 			last_max_warning: None,
@@ -75,6 +88,20 @@ impl FecController {
 
 	pub(crate) fn percentage(&self) -> u8 {
 		self.current
+	}
+
+	/// Bound automatic parity by `ceiling` (never below the configured minimum
+	/// nor above the configured maximum), e.g. the headroom the host's link
+	/// leaves beside the video bitrate. Parity the link cannot carry is
+	/// dropped in front of the NIC together with the data it protects. A later
+	/// call with a higher ceiling restores the range up to the configured
+	/// maximum. Fixed and disabled FEC are left alone.
+	pub(crate) fn limit_max(&mut self, ceiling: u8) {
+		if self.mode != FecMode::Auto {
+			return;
+		}
+		self.max = self.configured_max.min(ceiling).max(self.min);
+		self.current = self.current.min(self.max);
 	}
 
 	pub(crate) fn minimum_packets(&self, requested: u32) -> u32 {
@@ -102,7 +129,39 @@ impl FecController {
 		}
 	}
 
+	/// End the sample window once [`Self::WINDOW_DURATION`] passed, whether or
+	/// not the client reported anything. Called once per frame.
+	pub(crate) fn tick(&mut self, now: std::time::Instant) {
+		if self.mode == FecMode::Auto && now.saturating_duration_since(self.window_started) >= Self::WINDOW_DURATION {
+			self.finish_window_at(now);
+		}
+	}
+
+	/// Return to the starting protection for a resumed client: the link may
+	/// differ, and the frames encoded while no client was attached drew no
+	/// reports, which must not have counted as a clean link.
+	pub(crate) fn restart(&mut self, now: std::time::Instant) {
+		if self.mode == FecMode::Auto {
+			self.current = self.initial.clamp(self.min, self.max);
+		}
+		self.clean_windows = 0;
+		self.restart_window(now);
+	}
+
+	/// Start a fresh window, discarding partial samples.
+	pub(crate) fn restart_window(&mut self, now: std::time::Instant) {
+		self.window_reports = 0;
+		self.window_missing_data = 0;
+		self.window_recovered_blocks = 0;
+		self.window_unrecoverable_blocks = 0;
+		self.window_started = now;
+	}
+
 	fn finish_window(&mut self) {
+		self.finish_window_at(std::time::Instant::now());
+	}
+
+	fn finish_window_at(&mut self, now: std::time::Instant) {
 		let previous = self.current;
 		tracing::debug!(
 			effective_fec_percentage = self.current,
@@ -154,16 +213,35 @@ impl FecController {
 			);
 			self.last_max_warning = Some(std::time::Instant::now());
 		}
-		self.window_reports = 0;
-		self.window_missing_data = 0;
-		self.window_recovered_blocks = 0;
-		self.window_unrecoverable_blocks = 0;
+		self.restart_window(now);
 	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn limit_max_bounds_automatic_parity_within_the_configured_range() {
+		let mut fec = FecController::new(FecMode::Auto, 20, 2, 25, true);
+		fec.limit_max(5);
+		assert_eq!(fec.percentage(), 5);
+		for serial in 1..=FecController::REPORTS_PER_WINDOW as u64 {
+			fec.observe(report(serial, 10, 0));
+		}
+		assert_eq!(fec.percentage(), 5, "loss cannot raise parity past the link's headroom");
+		fec.limit_max(0);
+		assert_eq!(fec.percentage(), 2, "the configured minimum still holds");
+		fec.limit_max(u8::MAX);
+		for serial in 200..200 + FecController::REPORTS_PER_WINDOW as u64 {
+			fec.observe(report(serial, 10, 0));
+		}
+		assert_eq!(fec.percentage(), 7, "a higher ceiling restores the configured range");
+
+		let mut fixed = FecController::new(FecMode::Fixed, 20, 0, 25, true);
+		fixed.limit_max(0);
+		assert_eq!(fixed.percentage(), 20);
+	}
 
 	fn report(serial: u64, missing: u16, parity: u16) -> FrameFecStatus {
 		FrameFecStatus {
@@ -197,6 +275,54 @@ mod tests {
 			controller.observe(report(serial, 0, 0));
 		}
 		assert_eq!(controller.percentage(), 9);
+	}
+
+	/// Moonlight sends FEC status only for frames that lost packets. Windows
+	/// used to end only after 120 reports, so a clean link never completed one
+	/// and parity stayed at its starting 20% for the whole stream.
+	#[test]
+	fn automatic_fec_decays_on_a_link_that_reports_nothing() {
+		let start = std::time::Instant::now();
+		let mut controller = FecController::new(FecMode::Auto, 20, 0, 25, true);
+		controller.restart_window(start);
+		let second = FecController::WINDOW_DURATION;
+		// Within a window nothing changes.
+		controller.tick(start + second / 2);
+		assert_eq!(controller.percentage(), 20);
+		// PyroWave sheds 1% per two clean windows.
+		for n in 1..=4 {
+			controller.tick(start + second * n);
+		}
+		assert_eq!(controller.percentage(), 18);
+		for n in 5..=60 {
+			controller.tick(start + second * n);
+		}
+		assert_eq!(controller.percentage(), 0);
+
+		// A window with an unrecoverable block still raises protection when
+		// it ends by time, before 120 reports arrive.
+		controller.observe(report(1, 10, 0));
+		controller.tick(start + second * 61);
+		assert_eq!(controller.percentage(), 5);
+
+		// Conventional codecs decay over five clean windows; fixed FEC never moves.
+		let mut conventional = FecController::new(FecMode::Auto, 10, 0, 25, false);
+		conventional.restart_window(start);
+		for n in 1..=5 {
+			conventional.tick(start + second * n);
+		}
+		assert_eq!(conventional.percentage(), 9);
+		let mut fixed = FecController::new(FecMode::Fixed, 20, 0, 25, true);
+		fixed.tick(start + second * 100);
+		assert_eq!(fixed.percentage(), 20);
+
+		// A resumed client starts from the configured protection again, within
+		// the link's ceiling.
+		controller.restart(start);
+		assert_eq!(controller.percentage(), 20);
+		controller.limit_max(12);
+		controller.restart(start);
+		assert_eq!(controller.percentage(), 12);
 	}
 
 	#[test]

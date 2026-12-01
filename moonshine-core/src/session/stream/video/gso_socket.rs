@@ -12,6 +12,13 @@ use super::shard_batch::{ShardBatch, TransportCompletion, TransportOutcome};
 pub(super) const MAX_UDP_PAYLOAD: usize = 65507;
 /// Use the common 64-segment GSO cadence for pacing even when GSO is off.
 const MAX_PACING_SEGMENTS: usize = 64;
+/// Datagrams per GSO send. A GSO send is one skb in the qdisc, and an AQM
+/// qdisc (fq_codel, the common default) drops whole skbs: at the 47 datagrams
+/// a 64 KiB send holds at 1392-byte shards, one drop removed a quarter of a
+/// 190-shard FEC block, more than the 25% maximum parity can repair. Sixteen
+/// keeps a single drop within ~8.5% of such a block at about three times the
+/// sendmsg rate (≈11k/s at 2 Gb/s), which pacing already spreads.
+const MAX_GSO_SEGMENTS_PER_SEND: usize = 16;
 /// Target kernel UDP socket send buffer size (`SO_SNDBUF`).
 ///
 /// Linux defaults (`net.core.wmem_default` ~ 212 KiB) are smaller than a single
@@ -77,11 +84,21 @@ pub(crate) struct FramePacing {
 	/// one is sent, and waits for it: a send that runs past the next slot
 	/// delays that frame.
 	pub frame_interval: Duration,
+	/// Usable share of the host's physical link to the client in bits per
+	/// second ([`super::link_budget::usable_link_bps`]); 0 when unknown. No
+	/// chunk is scheduled faster than this, also when a late frame catches
+	/// up: the excess would only queue in front of the NIC, where the qdisc
+	/// drops whole GSO super-packets.
+	pub link_bps: u64,
+	/// Rate a frame is sent at when it is faster than the bitrate window
+	/// ([`super::link_budget::burst_bps`]); 0 spreads every frame across its
+	/// bitrate window. The frame still never goes slower than the bitrate.
+	pub burst_bps: u64,
 }
 
 /// A late frame finishes within this many tenths of its capture slot, so the
 /// frame captured at the next tick does not wait behind it.
-const LATE_FRAME_SLOT_TENTHS: u32 = 9;
+pub(super) const LATE_FRAME_SLOT_TENTHS: u32 = 9;
 /// A late frame is never sent faster than this multiple of the bitrate, also
 /// when it was late only for part of its window (it waited for the previous
 /// frame's send or a slow encode): no catch-up burst approaches line rate.
@@ -124,6 +141,7 @@ fn pacing_schedule(
 	requested: Instant,
 	pacing_duration: Duration,
 	frame_interval: Duration,
+	link_floor: Duration,
 	started: Instant,
 ) -> (Instant, Duration, bool, Duration) {
 	let lateness = started.saturating_duration_since(requested);
@@ -139,6 +157,14 @@ fn pacing_schedule(
 			.min(slot_cap)
 			.max(pacing_duration / LATE_FRAME_MAX_SPEEDUP)
 	};
+	// Every window below also honors the link: a frame larger than the link
+	// carries in one slot is late however it is scheduled, and sending it
+	// faster than the link only moves the wait into the qdisc, which drops.
+	let target_duration = if target_duration.is_zero() {
+		target_duration
+	} else {
+		target_duration.max(link_floor)
+	};
 	if target_duration.is_zero() || requested >= started {
 		return (requested, target_duration, false, lateness);
 	}
@@ -152,7 +178,8 @@ fn pacing_schedule(
 			// the bitrate when little of the window remains.
 			let window = deadline
 				.duration_since(started)
-				.max(pacing_duration / LATE_FRAME_MAX_SPEEDUP);
+				.max(pacing_duration / LATE_FRAME_MAX_SPEEDUP)
+				.max(link_floor);
 			(started, window, false, lateness)
 		},
 		_ => {
@@ -167,7 +194,8 @@ fn pacing_schedule(
 			let slot_end = requested.checked_add(frame_interval * LATE_FRAME_SLOT_TENTHS / 10);
 			let window = slot_end
 				.map_or(pacing_duration, |end| end.saturating_duration_since(started))
-				.clamp(pacing_duration / LATE_FRAME_MAX_SPEEDUP, pacing_duration);
+				.clamp(pacing_duration / LATE_FRAME_MAX_SPEEDUP, pacing_duration)
+				.max(link_floor);
 			(started, window, true, lateness)
 		},
 	}
@@ -206,6 +234,9 @@ fn rebase_after_chunk(
 /// frame deadline rebase at 1x so overdue chunks never dump in a microburst.
 struct ChunkPacer {
 	base_duration: Duration,
+	/// Shortest time the link can carry the whole frame in; re-plans never
+	/// compress the remainder below its share of it.
+	link_floor: Duration,
 	planned_wire_bytes: u64,
 	segment_origin: Instant,
 	segment_duration: Duration,
@@ -214,9 +245,16 @@ struct ChunkPacer {
 }
 
 impl ChunkPacer {
-	fn new(origin: Instant, scheduled_duration: Duration, base_duration: Duration, planned_wire_bytes: u64) -> Self {
+	fn new(
+		origin: Instant,
+		scheduled_duration: Duration,
+		base_duration: Duration,
+		link_floor: Duration,
+		planned_wire_bytes: u64,
+	) -> Self {
 		Self {
 			base_duration,
+			link_floor,
 			planned_wire_bytes,
 			segment_origin: origin,
 			segment_duration: scheduled_duration,
@@ -255,8 +293,11 @@ impl ChunkPacer {
 		if !waited && completed < self.frame_deadline + self.base_duration {
 			let natural_remaining = scaled_duration(self.base_duration, remaining_wire, self.planned_wire_bytes);
 			let window_remaining = self.frame_deadline.saturating_duration_since(completed);
+			let link_remaining = scaled_duration(self.link_floor, remaining_wire, self.planned_wire_bytes);
 			self.segment_origin = completed;
-			self.segment_duration = window_remaining.max(natural_remaining / LATE_FRAME_MAX_SPEEDUP);
+			self.segment_duration = window_remaining
+				.max(natural_remaining / LATE_FRAME_MAX_SPEEDUP)
+				.max(link_remaining);
 			self.segment_start_wire = next_preceding;
 			// Keep frame_deadline anchored unless LATE_FRAME_MAX_SPEEDUP caps compression.
 			self.frame_deadline = self.segment_origin + self.segment_duration;
@@ -342,7 +383,6 @@ pub(crate) struct UdpGsoSocket {
 	pacing_timer_initialized: bool,
 }
 
-#[cfg(test)]
 impl std::os::fd::AsRawFd for UdpGsoSocket {
 	fn as_raw_fd(&self) -> std::os::fd::RawFd {
 		self.socket.as_raw_fd()
@@ -404,14 +444,13 @@ impl UdpGsoSocket {
 	/// Datagrams [`Self::send_batch`] submits (and paces) together for a shard size.
 	pub fn segments_per_send(&self, shard_size: usize) -> usize {
 		if !self.disable_gso && self.udp_state.max_gso_segments() > 1 {
-			gso_segments_per_send(self.udp_state.max_gso_segments(), shard_size)
+			gso_segments_per_send(
+				self.udp_state.max_gso_segments().min(MAX_GSO_SEGMENTS_PER_SEND),
+				shard_size,
+			)
 		} else {
 			pacing_segments_per_send(shard_size)
 		}
-	}
-
-	pub fn set_tos_v4(&self, tos: u32) -> std::io::Result<()> {
-		self.socket.set_tos_v4(tos)
 	}
 
 	pub async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
@@ -445,11 +484,7 @@ impl UdpGsoSocket {
 
 		let gso_available = !self.disable_gso && self.udp_state.max_gso_segments() > 1;
 		let mut gso_active = gso_available;
-		let segments_per_send = if gso_available {
-			gso_segments_per_send(self.udp_state.max_gso_segments(), shard_size)
-		} else {
-			pacing_segments_per_send(shard_size)
-		};
+		let segments_per_send = self.segments_per_send(shard_size);
 		stats.gso_segments_per_send = if gso_available { segments_per_send } else { 0 };
 		let chunk_bytes = segments_per_send.saturating_mul(shard_size).max(shard_size);
 		let pacing_duration = pacing
@@ -462,7 +497,29 @@ impl UdpGsoSocket {
 				Err(error) => tracing::warn!(%error, "High-resolution video pacing unavailable; using Tokio timer"),
 			}
 		}
+		// Under link pacing, a frame is done in the time it takes at its burst
+		// rate when that is shorter than its bitrate window: its last datagram,
+		// which the decoder waits for, arrives that much sooner.
+		let pacing_duration = match pacing {
+			Some(pacing) if pacing.burst_bps > 0 && !pacing_duration.is_zero() => {
+				pacing_duration.min(super::link_budget::serialization_floor(
+					pacing.burst_bps,
+					stats.planned_wire_bytes,
+					u64::try_from(shard_count).unwrap_or(u64::MAX),
+				))
+			},
+			_ => pacing_duration,
+		};
 		stats.pacing_duration = pacing_duration;
+		let link_floor = pacing
+			.map(|pacing| {
+				super::link_budget::serialization_floor(
+					pacing.link_bps,
+					stats.planned_wire_bytes,
+					u64::try_from(shard_count).unwrap_or(u64::MAX),
+				)
+			})
+			.unwrap_or_default();
 		let requested_pacing_origin = batch.pacing_origin().unwrap_or(started);
 		// A frame whose pacing window elapsed during encode, or while it waited
 		// behind the previous frame, is already late. Rebase it instead of
@@ -472,6 +529,7 @@ impl UdpGsoSocket {
 			requested_pacing_origin,
 			pacing_duration,
 			pacing.map(|pacing| pacing.frame_interval).unwrap_or_default(),
+			link_floor,
 			started,
 		);
 		stats.pacing_rebased = pacing_rebased;
@@ -481,6 +539,7 @@ impl UdpGsoSocket {
 			pacing_origin,
 			scheduled_pacing_duration,
 			pacing_duration,
+			link_floor,
 			stats.planned_wire_bytes,
 		);
 		let header_size = network_header_size(addr) as u64;
@@ -672,6 +731,8 @@ mod tests {
 		FramePacing {
 			bitrate_bps,
 			frame_interval: Duration::from_secs(1) / 60,
+			link_bps: 0,
+			burst_bps: 0,
 		}
 	}
 
@@ -748,6 +809,39 @@ mod tests {
 		}
 	}
 
+	/// Link pacing finishes a frame in its burst time when that is shorter
+	/// than its bitrate window, and never takes longer than the bitrate window.
+	#[tokio::test]
+	async fn link_pacing_shortens_the_window_but_never_slows_a_frame() {
+		// 100 datagrams of 1408 bytes carry 137,600 encoded bytes: 11 ms at
+		// 100 Mb/s. At an 800 Mb/s burst they take 100 * (1408 + 28 + 38) * 8
+		// bits, about 1.47 ms.
+		let send = |burst_bps| async move {
+			let (mut socket, _receiver, destination) = loopback_socket(true).await;
+			let mut batch = test_batch(100, 1408, 100 * 1376);
+			let pacing = FramePacing {
+				burst_bps,
+				frame_interval: Duration::ZERO,
+				..test_pacing(100_000_000)
+			};
+			socket.send_batch(&mut batch, destination, Some(pacing)).await
+		};
+		let bitrate = send(0).await;
+		assert_eq!(bitrate.pacing_duration, Duration::from_micros(11_008));
+		let burst = send(800_000_000).await;
+		assert_eq!(burst.pacing_duration, Duration::from_micros(1_474));
+		assert_eq!(burst.outcome.submitted_datagrams, 100);
+		assert!(
+			burst.elapsed < bitrate.elapsed,
+			"{:?} vs {:?}",
+			burst.elapsed,
+			bitrate.elapsed
+		);
+		// A burst slower than the bitrate leaves the bitrate window in charge.
+		let slow = send(10_000_000).await;
+		assert_eq!(slow.pacing_duration, Duration::from_micros(11_008));
+	}
+
 	#[tokio::test]
 	async fn fallback_and_no_gso_rebase_after_100_and_500_ms_stalls() {
 		for fallback in [false, true] {
@@ -760,11 +854,14 @@ mod tests {
 				let stats = socket
 					.send_batch(&mut batch, destination, Some(test_pacing(100_000_000)))
 					.await;
+				let segments = socket.segments_per_send(1408);
 				assert_eq!(stats.outcome.submitted_datagrams, 100);
 				assert!(stats.backpressure_rebases >= 1);
-				assert_eq!(socket.chunk_starts.len(), 3);
-				// An overdue third chunk cannot follow the second immediately.
-				assert!(socket.chunk_starts[2].duration_since(socket.chunk_starts[1]) >= Duration::from_millis(4));
+				assert_eq!(socket.chunk_starts.len(), 100usize.div_ceil(segments));
+				// An overdue third chunk cannot follow the second immediately:
+				// it keeps (most of) its 1x share of the frame's pacing window.
+				let share = stats.pacing_duration.mul_f64(segments as f64 / 100.0);
+				assert!(socket.chunk_starts[2].duration_since(socket.chunk_starts[1]) >= share.mul_f64(0.75));
 			}
 		}
 	}
@@ -887,6 +984,17 @@ mod tests {
 	}
 
 	#[test]
+	fn gso_send_group_stays_within_one_drop_of_fec() {
+		// One qdisc drop removes a whole GSO send. At the 25% FEC maximum, a
+		// 190-shard PyroWave block has 47 parity shards: two dropped groups
+		// must still be repairable.
+		let shard_size = 1392;
+		let segments = gso_segments_per_send(64.min(MAX_GSO_SEGMENTS_PER_SEND), shard_size);
+		assert_eq!(segments, MAX_GSO_SEGMENTS_PER_SEND);
+		assert!(2 * segments <= 190 / 4);
+	}
+
+	#[test]
 	fn gso_segment_count_cap_binds() {
 		assert_eq!(gso_segments_per_send(8, 100), 8);
 	}
@@ -994,7 +1102,7 @@ mod tests {
 
 		// Encoding used part of the window: the remainder carries every chunk.
 		let requested = started - Duration::from_millis(5);
-		let (origin, duration, rebased, lateness) = pacing_schedule(requested, window, slot, started);
+		let (origin, duration, rebased, lateness) = pacing_schedule(requested, window, slot, Duration::ZERO, started);
 		assert_eq!(origin, started);
 		assert_eq!(duration, Duration::from_millis(5));
 		assert!(!rebased);
@@ -1003,7 +1111,7 @@ mod tests {
 		// Little of the window remains (the frame waited behind the previous
 		// send): the remainder is stretched to the bounded catch-up rate.
 		let requested = started - Duration::from_micros(9_500);
-		let (origin, duration, rebased, _) = pacing_schedule(requested, window, slot, started);
+		let (origin, duration, rebased, _) = pacing_schedule(requested, window, slot, Duration::ZERO, started);
 		assert_eq!(origin, started);
 		assert_eq!(duration, window / LATE_FRAME_MAX_SPEEDUP);
 		assert!(!rebased);
@@ -1011,7 +1119,7 @@ mod tests {
 		// The window elapsed, the next capture slot (at 18 ms of 20) has not: the
 		// frame finishes before it instead of adding a full window to its encode.
 		let requested = started - Duration::from_millis(12);
-		let (origin, duration, rebased, lateness) = pacing_schedule(requested, window, slot, started);
+		let (origin, duration, rebased, lateness) = pacing_schedule(requested, window, slot, Duration::ZERO, started);
 		assert_eq!(origin, started);
 		assert_eq!(duration, Duration::from_millis(6));
 		assert!(rebased);
@@ -1022,21 +1130,73 @@ mod tests {
 			started - Duration::from_millis(11),
 			window,
 			Duration::from_millis(100),
+			Duration::ZERO,
 			started,
 		);
 		assert_eq!(duration, window);
 
 		// The slot is (nearly) gone: the catch-up rate stays bounded.
 		for late in [17, 25, 1000] {
-			let (origin, duration, rebased, _) =
-				pacing_schedule(started - Duration::from_millis(late), window, slot, started);
+			let (origin, duration, rebased, _) = pacing_schedule(
+				started - Duration::from_millis(late),
+				window,
+				slot,
+				Duration::ZERO,
+				started,
+			);
 			assert_eq!(origin, started);
 			assert_eq!(duration, window / LATE_FRAME_MAX_SPEEDUP);
 			assert!(rebased);
 		}
 		// Unknown slot length behaves like a slot that has passed.
-		let (_, duration, _, _) = pacing_schedule(started - Duration::from_millis(12), window, Duration::ZERO, started);
+		let (_, duration, _, _) = pacing_schedule(
+			started - Duration::from_millis(12),
+			window,
+			Duration::ZERO,
+			Duration::ZERO,
+			started,
+		);
 		assert_eq!(duration, window / LATE_FRAME_MAX_SPEEDUP);
+	}
+
+	/// 2026-11-30: late 4K PyroWave frames caught up at four times a
+	/// 1.5 Gb/s bitrate on a 2.5 GbE host, the excess queued in front of the
+	/// NIC, and `fq_codel` dropped whole GSO super-packets. No schedule may be
+	/// shorter than the link needs for the frame.
+	#[test]
+	fn no_schedule_outruns_the_link() {
+		let window = Duration::from_millis(8);
+		let slot = Duration::from_millis(8);
+		let link_floor = Duration::from_millis(5);
+		let started = Instant::now();
+		for late in [0, 4, 7, 12, 1000] {
+			let (_, duration, _, _) =
+				pacing_schedule(started - Duration::from_millis(late), window, slot, link_floor, started);
+			assert!(duration >= link_floor, "{late} ms late: {duration:?}");
+		}
+		// A frame the link cannot carry within its slot takes the link's time,
+		// not the slot's.
+		let (_, duration, _, _) = pacing_schedule(started, window, slot, Duration::from_millis(11), started);
+		assert_eq!(duration, Duration::from_millis(11));
+		// Without pacing there is nothing to bound.
+		let (_, duration, _, _) = pacing_schedule(started, Duration::ZERO, slot, link_floor, started);
+		assert!(duration.is_zero());
+
+		// A slipped wakeup re-plans the remainder, still no faster than its
+		// share of the link: 200 of 300 bytes left need 2/3 of the 6 ms floor.
+		let origin = Instant::now();
+		let mut pacer = ChunkPacer::new(
+			origin,
+			Duration::from_millis(6),
+			Duration::from_millis(6),
+			Duration::from_millis(6),
+			300,
+		);
+		assert!(!pacer.on_chunk_sent(0, 100, origin + Duration::from_millis(5), false));
+		let remainder = pacer
+			.deadline_for(300)
+			.saturating_duration_since(origin + Duration::from_millis(5));
+		assert!(remainder >= Duration::from_millis(4), "{remainder:?}");
 	}
 
 	#[tokio::test]
@@ -1066,7 +1226,10 @@ mod tests {
 		let mut batch = test_batch(47, 1408, 47 * 1376 - 8);
 		let stats = socket.send_batch(&mut batch, destination, None).await;
 		if gso_available {
-			assert_eq!(stats.gso_sends + stats.fallback_chunks, 2);
+			assert_eq!(
+				stats.gso_sends + stats.fallback_chunks,
+				47usize.div_ceil(MAX_GSO_SEGMENTS_PER_SEND) as u32
+			);
 		} else {
 			assert_eq!(stats.per_shard_sends, 47);
 		}
@@ -1135,7 +1298,7 @@ mod tests {
 	fn chunk_pacer_absorbs_within_window_jitter_without_stretching_deadline() {
 		let origin = Instant::now();
 		let duration = Duration::from_millis(30);
-		let mut pacer = ChunkPacer::new(origin, duration, duration, 300);
+		let mut pacer = ChunkPacer::new(origin, duration, duration, Duration::ZERO, 300);
 
 		// Chunk 0 (100/300) slips slightly past its 10 ms slot to 12 ms with no
 		// kernel backpressure: absorb the 2 ms overrun across the remaining
@@ -1146,7 +1309,7 @@ mod tests {
 		assert_eq!(pacer.frame_deadline, origin + duration);
 
 		// A full overrun past frame_deadline + base_duration or a readiness wait rebases at 1x.
-		let mut stalled = ChunkPacer::new(origin, duration, duration, 300);
+		let mut stalled = ChunkPacer::new(origin, duration, duration, Duration::ZERO, 300);
 		let stall_at = origin + Duration::from_millis(100);
 		assert!(stalled.on_chunk_sent(100, 100, stall_at, false));
 		assert_eq!(
@@ -1155,12 +1318,12 @@ mod tests {
 		);
 
 		// Final chunk finishing past frame_deadline has no remaining chunks to rebase.
-		let mut final_chunk = ChunkPacer::new(origin, duration, duration, 300);
+		let mut final_chunk = ChunkPacer::new(origin, duration, duration, Duration::ZERO, 300);
 		assert!(!final_chunk.on_chunk_sent(200, 100, origin + Duration::from_millis(31), false));
 
 		// A small overrun past frame_deadline without WouldBlock compresses remaining
 		// chunks smoothly rather than counting as socket backpressure.
-		let mut slight_overrun = ChunkPacer::new(origin, duration, duration, 300);
+		let mut slight_overrun = ChunkPacer::new(origin, duration, duration, Duration::ZERO, 300);
 		let overrun_at = origin + Duration::from_millis(31);
 		assert!(!slight_overrun.on_chunk_sent(100, 100, overrun_at, false));
 		assert_eq!(
@@ -1170,8 +1333,13 @@ mod tests {
 
 		// Oversized pacing durations are bounded within the frame slot (up to 4x rate).
 		let now = Instant::now();
-		let (sched_origin, sched_duration, rebased, _) =
-			pacing_schedule(now, Duration::from_millis(20), Duration::from_millis(10), now);
+		let (sched_origin, sched_duration, rebased, _) = pacing_schedule(
+			now,
+			Duration::from_millis(20),
+			Duration::from_millis(10),
+			Duration::ZERO,
+			now,
+		);
 		assert_eq!(sched_origin, now);
 		assert_eq!(sched_duration, Duration::from_millis(9));
 		assert!(!rebased);

@@ -45,6 +45,11 @@ impl PyroWaveDialect {
 /// layout it supports in DESCRIBE; a client that implements it echoes the
 /// same value in ANNOUNCE, and only then does the host use it.
 pub const FEC_BLOCKS_ATTRIBUTE: &str = "x-ss-pyrowave.fecBlocks";
+/// DESCRIBE offers it with [`LINK_MBPS_OFFER`]; a client that understands it
+/// answers in ANNOUNCE with the speed in Mb/s of its own wired Ethernet link to
+/// the host, and omits it on Wi-Fi or an unknown link.
+pub const LINK_MBPS_ATTRIBUTE: &str = "x-ss-pyrowave.linkMbps";
+pub const LINK_MBPS_OFFER: &str = "1";
 
 /// How many Reed-Solomon blocks one video frame may span, and how their
 /// indices are written to `NV_VIDEO_PACKET::multiFecBlocks`.

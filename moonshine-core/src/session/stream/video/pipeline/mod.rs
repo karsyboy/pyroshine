@@ -649,6 +649,15 @@ async fn run_pyrowave_packet_consumer(
 		config.fec_max_percentage,
 		true,
 	);
+	let link_fec_ceiling = |bitrate: u64| {
+		super::link_budget::fec_ceiling(
+			ctx.path_link_mbps(),
+			ctx.packet_size,
+			bitrate,
+			config.fec_max_percentage,
+		)
+	};
+	fec_controller.limit_max(link_fec_ceiling(ctx.bitrate as u64));
 	let mut diagnostics = PipelineWindow::new(config.log_stats);
 	let mut last_encoded: Option<super::pyrowave::EncodedFrame> = None;
 	let return_encoded_buf = |buf: Vec<u8>| {
@@ -672,8 +681,10 @@ async fn run_pyrowave_packet_consumer(
 		if fec_feedback_rx.has_changed().unwrap_or(false) {
 			fec_controller.observe(*fec_feedback_rx.borrow_and_update());
 		}
+		fec_controller.tick(std::time::Instant::now());
 		let (encoded, target, is_replay) = match msg {
 			PyroWaveConsumerMessage::PacingBitrate(bitrate) => {
+				fec_controller.limit_max(link_fec_ceiling(bitrate));
 				if packet_tx
 					.send(VideoPacketMessage::PacingBitrate(bitrate))
 					.await
@@ -685,6 +696,7 @@ async fn run_pyrowave_packet_consumer(
 			},
 			PyroWaveConsumerMessage::ResetCounters(EpochActivation { generation, applied }) => {
 				frame_number = 0;
+				fec_controller.restart(std::time::Instant::now());
 				sequence_number = 0;
 				rtp_clock.reset(std::time::Instant::now());
 				let (ready, waiting) = tokio::sync::oneshot::channel();
@@ -953,9 +965,11 @@ async fn run_packet_consumer(
 		if fec_feedback_rx.has_changed().unwrap_or(false) {
 			fec_controller.observe(*fec_feedback_rx.borrow_and_update());
 		}
+		fec_controller.tick(std::time::Instant::now());
 		let (frame_context, future, credit) = match msg {
 			ConsumerMessage::ResetCounters(EpochActivation { generation, applied }) => {
 				frame_number = 0;
+				fec_controller.restart(std::time::Instant::now());
 				sequence_number = 0;
 				rtp_clock.reset(std::time::Instant::now());
 				let (ready, waiting) = tokio::sync::oneshot::channel();
@@ -1988,13 +2002,20 @@ impl VideoPipelineInner {
 		self.activate_reconfigured_epoch(runtime, &packet_tx, applied)?;
 		let quality_reference_bytes =
 			quality_reference_frame_bytes(ctx.width, ctx.height, ctx.format.chroma, ctx.format.bit_depth);
-		let fec_controller = FecController::new(
+		let mut fec_controller = FecController::new(
 			self.config.fec_mode,
 			self.config.fec_percentage,
 			self.config.fec_min_percentage,
 			self.config.fec_max_percentage,
 			true,
 		);
+		fec_controller.limit_max(super::link_budget::fec_ceiling(
+			ctx.path_link_mbps(),
+			ctx.packet_size,
+			ctx.bitrate as u64,
+			self.config.fec_max_percentage,
+		));
+		let link_bitrate = self.config.pyrowave_link_bitrate(ctx);
 		tracing::info!(
 			codec = "PyroWave",
 			dialect = ?ctx.pyrowave_dialect,
@@ -2013,6 +2034,10 @@ impl VideoPipelineInner {
 			fec_min_percentage = self.config.fec_min_percentage,
 			fec_max_percentage = self.config.fec_max_percentage,
 			initial_fec_percentage = fec_controller.percentage(),
+			host_link_mbps = ctx.link_mbps,
+			client_link_mbps = ctx.client_link_mbps,
+			pacing_link_mbps = ctx.pacing_link_mbps,
+			link_bitrate_bps = ?link_bitrate,
 			pyrowave_source = SOURCE_URL,
 			pyrowave_revision = SOURCE_REVISION,
 			pyrowave_patches = SOURCE_PATCHES,
@@ -2134,7 +2159,10 @@ impl VideoPipelineInner {
 				}
 			}
 			if let Some(mut rate) = self.rate_rx.take() {
-				match encoder.set_bitrate(rate.requested() as usize, ctx.fps) {
+				// A live rate change stays within the host's link, as the
+				// negotiated rate does.
+				let requested = (rate.requested() as usize).min(link_bitrate.unwrap_or(usize::MAX));
+				match encoder.set_bitrate(requested, ctx.fps) {
 					Ok(accepted) => {
 						// Ordered ahead of the next batch, which is the first one
 						// encoded with this budget.

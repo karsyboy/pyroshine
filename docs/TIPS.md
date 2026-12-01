@@ -276,6 +276,34 @@ sudo usermod -aG gamemode "$USER"
 
 Without a working daemon, games may run without the requested optimizations.
 
+## Stop high PyroWave bitrates from losing frames on the host
+
+At 1 Gb/s and above, PyroWave keeps the host's network link nearly full. Most
+distributions queue outgoing packets with `fq_codel`, which drops packets that
+wait in the queue longer than 5 ms, so frames go missing before they leave the
+host and the client shows "Slow connection to PC". Pyroshine warns in its log
+when the host's network queue dropped packets during a stream:
+
+```sh
+journalctl -u pyroshine@$USER | grep "network queue dropped"
+```
+
+Use the `fq` queue on the interface that reaches your clients (`eno1` here; `ip
+route get <client address>` shows it). It applies at once and lasts until reboot:
+
+```sh
+sudo tc qdisc replace dev eno1 root fq
+```
+
+To keep it after a reboot, make `fq` the default and reboot:
+
+```sh
+echo 'net.core.default_qdisc = fq' | sudo tee /etc/sysctl.d/90-pyroshine-fq.conf
+```
+
+Delete that file to go back to the distribution's default. A lower bitrate also
+helps: [bandwidth calibration](BANDWIDTH_CALIBRATION.md) recommends one for your link.
+
 ## Lower PyroWave latency on a lightly loaded NVIDIA GPU
 
 With only the desktop, a video or a frame-capped game running, an NVIDIA GPU can

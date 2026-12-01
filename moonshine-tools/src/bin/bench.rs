@@ -1340,6 +1340,10 @@ async fn run_benchmark(
 		format: negotiated_format,
 		max_reference_frames: 1,
 		encrypt_video: args.encrypt_video,
+		// The bench sends over loopback, which has no physical link to bound.
+		link_mbps: 0,
+		client_link_mbps: 0,
+		pacing_link_mbps: 0,
 	};
 
 	let audio_ctx = AudioStreamContext {

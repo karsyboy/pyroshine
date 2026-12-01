@@ -171,7 +171,9 @@ GET /bitrate?bitrate=20000   (HTTPS, paired client certificate)
 This is the runtime call that Vibepollo and Foundation Sunshine define;
 Nightjar sends it from its stream menu and automatic bitrate. `bitrate` is in kbps, like `x-ml-video.configuredBitrateKbps`, and
 the reply's `<bitrate>` is the rate the encoder accepted: the profile's maximum
-may lower it, and PyroWave's per-frame budget is aligned down to 4 bytes.
+may lower it, PyroWave is bounded by the host's Ethernet link
+([link bound](PYROWAVE.md#bitrate-and-bandwidth)), and PyroWave's per-frame
+budget is aligned down to 4 bytes.
 
 | Status | `<bitrate>` | Cause |
 | --- | --- | --- |

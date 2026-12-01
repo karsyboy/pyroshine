@@ -105,6 +105,7 @@ A compatible client selects the following ANNOUNCE SDP attributes:
 | `x-nv-video[0].encoderCscMode` bit 0 | `0` limited, `1` full range |
 | `x-ss-pyrowave.version` | `1` |
 | `x-ss-pyrowave.fecBlocks` | `16`: the extended FEC block layout, only when DESCRIBE offered it (see [FEC policy](#fec-policy)) |
+| `x-ss-pyrowave.linkMbps` | `1`–`1000000`: the client's wired Ethernet speed in Mb/s, only when DESCRIBE offered it (`x-ss-pyrowave.linkMbps:1`) and the client's route to the host is wired; omitted otherwise (see [transport pacing](#transport-pacing-and-diagnostics)) |
 
 Wire v1 uses an 8-bit intermediate for SDR and a 10-bit intermediate for HDR10.
 An HDR10 stream to Nightjar encodes SDR content as 10-bit SDR (sRGB transfer,
@@ -144,6 +145,21 @@ encoded with the budget derived from the new rate by the same rule, and the
 sender paces frames at it from that frame on. A reconnect restores the rate its
 ANNOUNCE negotiates. Pyroshine itself runs no bitrate controller.
 
+The one bound the host applies is the network link. When the route to the
+client leaves through a physical, full-duplex Ethernet interface, or the client
+reports its wired speed (`x-ss-pyrowave.linkMbps`), ANNOUNCE lowers a PyroWave
+bitrate the slower of those links cannot carry to the most it can: 93% of the
+link speed, minus IP/UDP headers and Ethernet framing, sent within nine tenths
+of each frame interval (the rest absorbs a late encode instead of delaying every
+later frame), at the least FEC the stream can use (`fec_percentage` when fixed, `fec_min_percentage` when
+automatic), and logs the change. A live `/bitrate` change is bounded the same
+way. On 2.5 GbE with 1392-byte packets that is about 1.97 Gb/s at no parity
+and 1.65 Gb/s at 20%. Without the bound, frames the link cannot serialize queue
+in front of the NIC, where the qdisc drops whole GSO super-packets after
+`sendmsg` succeeded: dozens of consecutive shards per FEC block, which no
+parity recovers. Wi-Fi, bridges and VPNs report no speed and bound nothing
+(`link_budget.rs`).
+
 Actual throughput depends on content and format. Measure encoded payload, UDP
 bytes (including FEC/protocol/encryption) and estimated Ethernet bytes separately;
 see [benchmarking](BENCHMARKING.md#gpu-cost-and-admission-diagnostics). Resolution
@@ -151,20 +167,52 @@ or the requested bitrate alone does not establish physical-link headroom.
 
 ## Transport pacing and diagnostics
 
-PyroWave produces a complete intra frame at once. Pyroshine retains UDP GSO,
-but spaces GSO super-packets across the frame's bitrate-derived transmit window
-instead of submitting every chunk back-to-back. The schedule is anchored to the
+PyroWave produces a complete intra frame at once, and the client decodes it only
+once its last datagram arrived, so the time a frame's send takes is latency.
+Pyroshine retains UDP GSO, but spaces GSO super-packets across the frame's
+transmit window instead of submitting every chunk back-to-back.
+
+The window depends on `[stream.video] pyrowave_pacing`. Bitrate pacing spreads
+each frame across the time its encoded size represents at the stream bitrate:
+safe for any path, but below the link's capacity it costs most of a frame
+interval (about 5–6 ms at 500 Mb/s and 120 FPS on 2.5 GbE). Link pacing sends a
+frame at 80% of the slower known wired link instead, and never slower than the
+bitrate window; at 500 Mb/s on 2.5 GbE that is about 1.4 ms. The 80% leaves the
+switch ports a frame crosses room for other traffic. In the default `auto`
+mode, link pacing needs both ends' speeds: the host's own route
+(`link_budget.rs`) and the client's `x-ss-pyrowave.linkMbps`, which Pyrolight
+sends only for a wired route. A Wi-Fi, VPN or other client keeps bitrate
+pacing, because an access point or slower hop downstream would drop or queue
+the burst. `link` also uses link pacing when only one end is known; `bitrate`
+never does. ANNOUNCE logs the resolved mode and burst rate.
+
+Within that window, the sender's schedule is the same in both modes. The schedule is anchored to the
 capture timestamp, so GPU encode time consumes part of the window rather than
 being added to it. The sender distributes chunks across the remaining time
 without reordering or interleaving frames, and never faster than four times
-the bitrate. If the whole window elapsed during encode or while the frame waited
+the bitrate, nor faster than the usable share of the host's link. If the whole window elapsed during encode or while the frame waited
 behind the previous one, the frame is spread across the time left before the
 next capture slot (nine tenths of the frame interval after capture), never
 slower than the bitrate window. Restarting a full window there would add it to
 the delay and make every following frame wait behind it, for example while the
 GPU stays at idle clocks or a game contends for its queue. If socket
 backpressure consumes scheduled slots, the sender rebases the remaining
-schedule instead of emitting an unbounded catch-up burst.
+schedule instead of emitting an unbounded catch-up burst. A frame the link
+cannot carry within its slot takes the link's time and delays the next one,
+rather than overflowing the host's transmit queue.
+
+A GSO send carries at most 16 datagrams. The qdisc holds each send as one
+skb, and an AQM qdisc such as `fq_codel` drops whole skbs: a full 64 KiB send
+(47 datagrams at 1392-byte shards) is a quarter of a 190-shard FEC block, more
+than the 25% parity maximum repairs, while 16 stay within it twice over.
+
+Those drops happen after `sendmsg` succeeded and reach no socket or UDP
+counter (`UdpSndbufErrors` counts send-buffer waits the sender retries). The
+sender reads the drop counter of the root qdisc on the interface that routes to
+the client over rtnetlink every five seconds, and warns at most once a minute
+when it grew during a stream. The counter covers all of the interface's traffic.
+[Tips](TIPS.md#stop-high-pyrowave-bitrates-from-losing-frames-on-the-host)
+covers the `fq` qdisc, which does not drop a single flow for queueing delay.
 
 The encode thread does not wait for a frame's paced send: it captures and
 encodes the next frame meanwhile, within two frames admitted and not yet sent,
@@ -201,10 +249,17 @@ The default mode is `fixed`, preserving existing configurations that only set
 minimum-parity request. `fixed` retains that minimum for small frames. `auto`
 consumes Moonlight's existing Sunshine `SS_FRAME_FEC_STATUS` feedback, raises
 protection after persistent/recovered loss (more quickly after unrecoverable
-blocks), and decays slowly after sustained clean windows. Changes are clamped
+blocks), and decays slowly after sustained clean windows. Moonlight reports
+only frames that lost packets, so a sample window ends after 120 reports or one
+second, whichever comes first, and a second without reports is a clean window;
+a resumed client starts again from `fec_percentage`. Changes are clamped
 to the configured range and take effect only at a subsequent frame boundary.
 The PyroWave policy decays clean-link protection sooner because every frame is
-independently decodable.
+independently decodable. On a known Ethernet link, automatic PyroWave parity is
+also capped at the headroom the link leaves beside the video bitrate (never
+below `fec_min_percentage`): parity the link cannot carry is dropped together
+with the data it protects. A stream at the link's full bitrate therefore runs
+at the minimum parity.
 
 Large frames must fit representable Reed-Solomon blocks: at most 255 shards
 each, at most four blocks per frame in GameStream's header. At 1392-byte packets

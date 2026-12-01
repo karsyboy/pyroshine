@@ -40,26 +40,23 @@ pub(super) fn response(permit: OwnedSemaphorePermit) -> Response<ResponseBody> {
 /// Identify the interface owning the selected route's source, then require a
 /// physical, active, full-duplex Ethernet device. Bridges/VPNs stay unknown.
 pub(crate) fn routed_link_mbps(local: IpAddr, peer: IpAddr) -> u64 {
+	routed_interface(local, peer).map_or(0, |(name, _)| {
+		physical_link_mbps(&std::path::Path::new("/sys/class/net").join(name))
+	})
+}
+
+/// Name and index of the interface owning the source address the kernel
+/// selects to reach `peer` (no packet is sent).
+pub(crate) fn routed_interface(local: IpAddr, peer: IpAddr) -> Option<(String, u32)> {
 	use network_interface::{NetworkInterface, NetworkInterfaceConfig};
-	let Ok(socket) = std::net::UdpSocket::bind((if local.is_ipv4() { "0.0.0.0" } else { "::" }, 0)) else {
-		return 0;
-	};
-	if socket.connect((peer, 9)).is_err() {
-		return 0;
-	}
-	let Ok(source) = socket.local_addr() else {
-		return 0;
-	};
-	let Ok(interfaces) = NetworkInterface::show() else {
-		return 0;
-	};
-	let Some(interface) = interfaces
+	let socket = std::net::UdpSocket::bind((if local.is_ipv4() { "0.0.0.0" } else { "::" }, 0)).ok()?;
+	socket.connect((peer, 9)).ok()?;
+	let source = socket.local_addr().ok()?;
+	NetworkInterface::show()
+		.ok()?
 		.into_iter()
 		.find(|i| i.addr.iter().any(|a| a.ip() == source.ip()))
-	else {
-		return 0;
-	};
-	physical_link_mbps(&std::path::Path::new("/sys/class/net").join(interface.name))
+		.map(|i| (i.name, i.index))
 }
 
 fn physical_link_mbps(path: &std::path::Path) -> u64 {

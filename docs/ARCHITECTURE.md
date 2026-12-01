@@ -594,7 +594,13 @@ client's FEC status feedback. `gso_socket.rs` sends with UDP GSO and a
 per-datagram fallback; raw `WouldBlock` retries must go through Tokio readiness. PyroWave frames are paced across a
 bitrate-derived window anchored to capture time (`pacing_timer.rs`); a frame
 whose window elapsed during encode is sent before the next capture slot, and
-the schedule rebases after backpressure rather than bursting.
+the schedule rebases after backpressure rather than bursting. No schedule is
+faster than the host's Ethernet link to the client (`link_budget.rs`), which
+also bounds the PyroWave bitrate and its automatic FEC. When the client asks for
+QoS, `session/stream/qos.rs` marks video and audio with DSCP CS5 and CS7 (IPv4
+TOS and IPv6 traffic class) and gives audio the interactive local priority, so
+it leads a priority-banded qdisc; video stays best effort there, as the default
+priomap would otherwise demote it.
 
 **Failures.** All encoder backends report frame failures through
 `pipeline/failure.rs` with the failed stage, a recovery (`DropFrame`,

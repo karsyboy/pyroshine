@@ -148,6 +148,9 @@ impl Settings {
 			format,
 			max_reference_frames: 1,
 			encrypt_video: self.encrypt,
+			link_mbps: 0,
+			client_link_mbps: 0,
+			pacing_link_mbps: 0,
 		}
 	}
 

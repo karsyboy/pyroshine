@@ -16,11 +16,14 @@ mod diagnostics;
 pub(crate) mod fec;
 mod format;
 mod gso_socket;
+pub(crate) mod link_budget;
 mod pacing_timer;
 mod packetizer;
 mod pipeline;
 pub(crate) mod pyrowave;
+mod qdisc_stats;
 mod rtp_clock;
+pub use link_budget::PyroWavePacing;
 pub use pipeline::ConversionQueueMode;
 pub use pipeline::{EncoderBackend, EncoderPreference, EncoderTable};
 pub(crate) use pipeline::{convert, encode_caps, nvenc, vaapi};
@@ -76,6 +79,9 @@ pub struct VideoStreamConfig {
 	pub log_stats: bool,
 	/// GPU scheduling preference for cross-process PyroWave encoding; auto prefers graphics.
 	pub pyrowave_queue: pyrowave::PyroWaveQueueMode,
+	/// How fast PyroWave frames are sent: at the stream bitrate, or at a share
+	/// of a known wired link (see [`PyroWavePacing`]).
+	pub pyrowave_pacing: PyroWavePacing,
 	/// Queue for H.264/HEVC/AV1 RGB-to-YCbCr conversion; auto prefers a
 	/// dedicated compute family so a GPU-bound game cannot delay it.
 	pub conversion_queue: pipeline::ConversionQueueMode,
@@ -153,6 +159,24 @@ impl VideoStreamConfig {
 			FecMode::Auto => self.fec_max_percentage.max(self.fec_percentage),
 		}
 	}
+
+	/// The parity percentage a stream cannot go below: the configured one when
+	/// fixed, the lower bound when automatic.
+	pub fn least_fec_percentage(&self) -> u8 {
+		match self.fec_mode {
+			FecMode::Off => 0,
+			FecMode::Fixed => self.fec_percentage,
+			FecMode::Auto => self.fec_min_percentage,
+		}
+	}
+
+	/// Highest PyroWave bitrate the host link to the client carries with this
+	/// stream's least FEC (automatic FEC then only uses the headroom left, see
+	/// [`link_budget::fec_ceiling`]). `None` when the link is unknown.
+	pub(crate) fn pyrowave_link_bitrate(&self, ctx: &VideoStreamContext) -> Option<usize> {
+		link_budget::max_video_bitrate(ctx.path_link_mbps(), ctx.packet_size, self.least_fec_percentage())
+			.map(|bps| usize::try_from(bps).unwrap_or(usize::MAX))
+	}
 }
 
 /// The video bitrate that keeps a stream within `configured` bits per second,
@@ -185,6 +209,7 @@ impl Default for VideoStreamConfig {
 			log_frame_spikes: false,
 			log_stats: true,
 			pyrowave_queue: pyrowave::PyroWaveQueueMode::Auto,
+			pyrowave_pacing: PyroWavePacing::Auto,
 			conversion_queue: pipeline::ConversionQueueMode::Auto,
 			encoder: pipeline::EncoderPreference::Auto,
 			encoder_table: pipeline::EncoderTable::default(),
@@ -319,6 +344,20 @@ pub struct VideoStreamContext {
 
 	/// Whether the client has enabled video encryption.
 	pub encrypt_video: bool,
+
+	/// Physical Ethernet speed in Mb/s of the host interface that routes to the
+	/// client, 0 when unknown (Wi-Fi, bridges, VPNs, browser streams). With
+	/// [`Self::client_link_mbps`] it bounds the PyroWave bitrate, its FEC and
+	/// its pacing; see `link_budget.rs`.
+	pub link_mbps: u64,
+
+	/// Wired Ethernet speed in Mb/s the PyroWave client reported for its end
+	/// (`x-ss-pyrowave.linkMbps`), 0 when it reported none.
+	pub client_link_mbps: u64,
+
+	/// Link whose burst share PyroWave frames are sent at, 0 to pace them at
+	/// the bitrate; resolved from `pyrowave_pacing` and both links at ANNOUNCE.
+	pub pacing_link_mbps: u64,
 }
 
 impl VideoStreamContext {
@@ -328,7 +367,15 @@ impl VideoStreamContext {
 		(self.format.codec == VideoCodec::PyroWave).then(|| FramePacing {
 			bitrate_bps: u64::try_from(self.bitrate).unwrap_or(u64::MAX),
 			frame_interval: std::time::Duration::from_secs(1) / self.fps.max(1),
+			link_bps: link_budget::usable_link_bps(self.path_link_mbps()),
+			burst_bps: link_budget::burst_bps(self.pacing_link_mbps),
 		})
+	}
+
+	/// The slower of the known links between host and client, 0 when neither
+	/// is known.
+	pub(crate) fn path_link_mbps(&self) -> u64 {
+		link_budget::path_link_mbps(self.link_mbps, self.client_link_mbps)
 	}
 
 	/// Check every value that timing, allocation, encoder and transport code
@@ -420,6 +467,9 @@ impl VideoStreamContext {
 		changed!(qos, "QoS");
 		changed!(max_reference_frames, "max reference frames");
 		changed!(encrypt_video, "video encryption");
+		changed!(link_mbps, "host link speed");
+		changed!(client_link_mbps, "client link speed");
+		changed!(pacing_link_mbps, "PyroWave pacing");
 		if self.format.codec != requested.format.codec {
 			changed.push("codec");
 		}
@@ -687,9 +737,7 @@ impl VideoStream {
 		} = self;
 
 		// Apply QoS to UDP socket.
-		if context.qos {
-			let _ = socket.set_tos_v4(160);
-		}
+		crate::session::stream::qos::apply(&socket, crate::session::stream::qos::MediaClass::Video, context.qos);
 
 		// Persistent gate for pipeline + packet handler.
 		let start = StartLatch::new();
@@ -822,6 +870,7 @@ fn spawn_handle_video_packets(
 		// Rate-limits the GSO-fallback warning.
 		let mut last_send_warn: Option<std::time::Instant> = None;
 		let mut transport_window = diagnostics::TransportWindow::new(log_stats);
+		let mut egress_queue_drops = diagnostics::EgressQueueDrops::new();
 
 		while !stop_session_manager.is_shutdown_triggered() {
 			let mut delivery_changed = false;
@@ -861,8 +910,11 @@ fn spawn_handle_video_packets(
 							active_generation = generation;
 							paused = false;
 							delivery_changed = true;
-							let tos = if context.qos { 160 } else { 0 };
-							let _ = socket.set_tos_v4(tos);
+							crate::session::stream::qos::apply(
+								&socket,
+								crate::session::stream::qos::MediaClass::Video,
+								context.qos,
+							);
 							let _ = ready.send(());
 						},
 						Ok(Some(VideoPacketMessage::Encoded(frame))) => {
@@ -948,6 +1000,7 @@ fn spawn_handle_video_packets(
 								{
 									Ok(send_stats) => {
 										transport_window.record(&send_stats, packet_rx.len());
+										egress_queue_drops.poll(addr.ip(), pacing.map_or(0, |pacing| pacing.link_bps));
 										if (send_stats.fallback_chunks > 0 || send_stats.outcome.failed_datagrams > 0)
 											&& last_send_warn
 												.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1))
@@ -1281,6 +1334,8 @@ mod tests {
 		let pacing = FramePacing {
 			bitrate_bps: 100_000_000,
 			frame_interval: Duration::from_millis(12),
+			link_bps: 0,
+			burst_bps: 0,
 		};
 		let window = Duration::from_millis(5);
 		let stop = ShutdownManager::new();
@@ -1379,6 +1434,8 @@ mod tests {
 		let pacing = FramePacing {
 			bitrate_bps: 100_000_000,
 			frame_interval: Duration::from_millis(12),
+			link_bps: 0,
+			burst_bps: 0,
 		};
 		let stop = ShutdownManager::new();
 		let mut socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
@@ -1615,6 +1672,8 @@ mod tests {
 			Some(FramePacing {
 				bitrate_bps: 650_000_000,
 				frame_interval: Duration::from_secs(1) / 120,
+				link_bps: 0,
+				burst_bps: 0,
 			}),
 			120,
 			false,
@@ -2279,6 +2338,41 @@ mod tests {
 		tokio::time::timeout(Duration::from_secs(1), stop.wait_shutdown_complete())
 			.await
 			.unwrap();
+	}
+
+	/// The negotiated PyroWave bitrate is bounded by the host's link at the
+	/// least FEC the stream can use; automatic FEC then only has the headroom.
+	#[test]
+	fn pyrowave_link_bitrate_uses_the_least_fec() {
+		let ctx = VideoStreamContext {
+			packet_size: 1392,
+			link_mbps: 2_500,
+			..Default::default()
+		};
+		let at = |fec| link_budget::max_video_bitrate(2_500, 1392, fec).map(|bps| bps as usize);
+		let auto = VideoStreamConfig {
+			fec_mode: FecMode::Auto,
+			fec_percentage: 20,
+			fec_min_percentage: 0,
+			fec_max_percentage: 25,
+			..Default::default()
+		};
+		assert_eq!(auto.pyrowave_link_bitrate(&ctx), at(0));
+		let fixed = VideoStreamConfig {
+			fec_mode: FecMode::Fixed,
+			fec_percentage: 20,
+			..Default::default()
+		};
+		assert_eq!(fixed.pyrowave_link_bitrate(&ctx), at(20));
+		let unknown = VideoStreamContext { link_mbps: 0, ..ctx };
+		assert_eq!(auto.pyrowave_link_bitrate(&unknown), None);
+		assert_eq!(
+			ctx.changed_fields(&VideoStreamContext {
+				link_mbps: 1_000,
+				..ctx.clone()
+			}),
+			vec!["host link speed"]
+		);
 	}
 
 	#[test]

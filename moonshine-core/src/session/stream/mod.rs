@@ -7,6 +7,7 @@ use crate::session::stream::video::VideoStreamConfig;
 
 pub mod audio;
 pub mod control;
+pub(crate) mod qos;
 pub mod video;
 
 #[cfg(test)]

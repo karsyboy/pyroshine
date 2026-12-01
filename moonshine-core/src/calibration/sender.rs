@@ -36,8 +36,6 @@ const SATURATION_LOSS_PERCENT: u64 = 10;
 const FINAL_REPORT_WAIT: Duration = Duration::from_millis(600);
 /// Slack beyond the plan before the host is considered unable to keep up.
 const OVERRUN_ALLOWANCE: Duration = Duration::from_secs(2);
-/// DSCP CS5 (as the video stream marks it when the client asks for QoS).
-const VIDEO_TOS: u32 = 160;
 
 /// Why a run ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,8 +231,9 @@ async fn send(
 		}
 	}
 	let destination = consent.destination.expect("handshake completed");
-	if context.qos && destination.is_ipv4() {
-		let _ = socket.set_tos_v4(VIDEO_TOS);
+	// Marked as the stream's video will be, so the measured path matches it.
+	if context.qos {
+		crate::session::stream::qos::apply(&*socket, crate::session::stream::qos::MediaClass::Video, true);
 	}
 
 	let mut timer = PacingTimer::new().ok();
@@ -318,6 +317,10 @@ async fn send(
 					Some(FramePacing {
 						bitrate_bps: encoded as u64 * 8 * u64::from(plan.fps),
 						frame_interval: interval,
+						// Calibration measures the path, including rates above the
+						// host's link; it must not be bounded by it.
+						link_bps: 0,
+						burst_bps: 0,
 					})
 				},
 			};

@@ -111,6 +111,7 @@
         "log_stats": true,
         "max_packet_size": 0,
         "port": 47998,
+        "pyrowave_pacing": "auto",
         "pyrowave_queue": "auto"
       }
     },
@@ -696,6 +697,36 @@
         },
         "label": "PyroWave GPU queue",
         "path": "stream.video.pyrowave_queue",
+        "required": false,
+        "section": "video"
+      },
+      {
+        "advanced": true,
+        "caution": null,
+        "help": "How fast PyroWave frames are sent. A frame can't be shown until all of it arrives, so on a wired link sending it in a quick burst lowers latency. Takes effect on the next stream.",
+        "kind": {
+          "options": [
+            {
+              "description": "At 80% of the slower link when both ends report wired Ethernet; at the bitrate otherwise (recommended).",
+              "label": "Automatic",
+              "value": "auto"
+            },
+            {
+              "description": "Spread each frame across the time its size represents at the bitrate. Safest for Wi-Fi; most latency.",
+              "label": "Bitrate",
+              "value": "bitrate"
+            },
+            {
+              "description": "At 80% of whichever link is known, also when the client's is not. Can overflow a slower hop downstream.",
+              "label": "Link",
+              "value": "link"
+            }
+          ],
+          "type": "choice",
+          "unset_label": null
+        },
+        "label": "PyroWave pacing",
+        "path": "stream.video.pyrowave_pacing",
         "required": false,
         "section": "video"
       },

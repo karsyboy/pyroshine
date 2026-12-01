@@ -1,5 +1,6 @@
 use crate::session::stream::video::pyrowave_protocol::{
-	BITSTREAM_ID, FEC_BLOCKS_ATTRIBUTE, FecBlockLayout, PyroWaveDialect, record_client_follows_hdr_mode,
+	BITSTREAM_ID, FEC_BLOCKS_ATTRIBUTE, FecBlockLayout, LINK_MBPS_ATTRIBUTE, LINK_MBPS_OFFER, PyroWaveDialect,
+	record_client_follows_hdr_mode,
 };
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
@@ -221,6 +222,7 @@ impl RtspServer {
 				"a={FEC_BLOCKS_ATTRIBUTE}:{}\r\n",
 				FecBlockLayout::EXTENDED_VALUE
 			));
+			result.push_str(&format!("a={LINK_MBPS_ATTRIBUTE}:{LINK_MBPS_OFFER}\r\n"));
 		}
 
 		// Emit surround-params for each Opus configuration.
@@ -502,6 +504,21 @@ impl RtspServer {
 			},
 		};
 		let pyrowave_sdr_as_sdr = negotiated_pyrowave_sdr_as_sdr(pyrowave_dialect, &sdp_session);
+		let client_link_mbps = match negotiated_client_link_mbps(pyrowave_dialect.is_some(), &sdp_session) {
+			Ok(mbps) => mbps,
+			Err(reason) => {
+				tracing::warn!(reason, "PyroWave ANNOUNCE rejected");
+				self.report_rejection(
+					"pyrowave_negotiation_failed",
+					format!("The client's PyroWave stream request was rejected: {reason}."),
+					"Update Pyrolight and Pyroshine to releases that speak the same PyroWave version.",
+				);
+				return rtsp_types::Response::builder(request.version(), rtsp_types::StatusCode::BadRequest)
+					.header(headers::CSEQ, cseq.to_string())
+					.header(headers::CONTENT_TYPE, "text/plain")
+					.build(format!("PyroWave ANNOUNCE rejected: {reason}").into_bytes());
+			},
+		};
 		let fec_layout = match negotiated_fec_layout(pyrowave_dialect.is_some(), &sdp_session) {
 			Ok(layout) => layout,
 			Err(reason) => {
@@ -650,7 +667,45 @@ impl RtspServer {
 			format,
 			max_reference_frames,
 			encrypt_video,
+			link_mbps: 0,
+			client_link_mbps,
+			pacing_link_mbps: 0,
 		};
+		if video_stream_context.format.codec == VideoCodec::PyroWave {
+			use crate::session::stream::video::link_budget;
+			video_stream_context.link_mbps = link_budget::host_link_mbps(grant.client_ip());
+			video_stream_context.pacing_link_mbps = link_budget::pacing_link_mbps(
+				self.video_config.pyrowave_pacing,
+				video_stream_context.link_mbps,
+				client_link_mbps,
+			);
+			tracing::info!(
+				mode = ?self.video_config.pyrowave_pacing,
+				host_link_mbps = video_stream_context.link_mbps,
+				client_link_mbps,
+				burst_bps = link_budget::burst_bps(video_stream_context.pacing_link_mbps),
+				"PyroWave frames are {}",
+				if video_stream_context.pacing_link_mbps == 0 {
+					"spread across their bitrate window"
+				} else {
+					"sent at the wired link's burst share"
+				}
+			);
+			if let Some(link_bitrate) = self.video_config.pyrowave_link_bitrate(&video_stream_context)
+				&& link_bitrate < video_stream_context.bitrate
+			{
+				// The host would otherwise drop its own datagrams in front of
+				// the NIC, which no FEC recovers (see link_budget).
+				tracing::warn!(
+					requested_bitrate_bps = video_stream_context.bitrate,
+					bitrate_bps = link_bitrate,
+					link_mbps = video_stream_context.link_mbps,
+					fec_percentage = self.video_config.least_fec_percentage(),
+					"Lowering the PyroWave bitrate to what the host's network link can send"
+				);
+				video_stream_context.bitrate = link_bitrate;
+			}
+		}
 		// Reject before the session manager pauses or reconfigures anything.
 		if let Err(reason) = video_stream_context.validate() {
 			tracing::warn!(reason, "Rejecting invalid video negotiation");
@@ -733,8 +788,9 @@ impl RtspServer {
 
 		// Moonlight sends the bitrate the user picked so the host can fit the
 		// stream's FEC and other traffic inside it, as Sunshine does. PyroWave
-		// keeps the requested rate: its link budget comes from calibration and
-		// its FEC from its own block layout.
+		// keeps the requested rate, bounded above only by the host's own link
+		// (see above): the network beyond it is measured by calibration, and
+		// its FEC comes from its own block layout.
 		if video_stream_context.format.codec != VideoCodec::PyroWave {
 			let video_bitrate = crate::session::stream::video::video_bitrate_within(
 				bitrate,
@@ -1100,6 +1156,24 @@ fn negotiated_pyrowave_dialect(
 		unique_sdp_attribute(session, "x-ss-video[0].pyrowaveAdaptiveFec")?,
 	)
 	.map(Some)
+}
+
+/// The wired link speed a PyroWave client reported for its end (see
+/// [`LINK_MBPS_ATTRIBUTE`]); 0 when it reported none. Only a value DESCRIBE
+/// could have asked for is accepted: a positive Mb/s no faster than
+/// 1 Tb/s, once.
+fn negotiated_client_link_mbps(pyrowave: bool, session: &sdp_types::Session) -> Result<u64, &'static str> {
+	if !pyrowave {
+		return Ok(0);
+	}
+	match unique_sdp_attribute(session, LINK_MBPS_ATTRIBUTE)? {
+		None => Ok(0),
+		Some(value) => value
+			.parse::<u64>()
+			.ok()
+			.filter(|mbps| (1..=1_000_000).contains(mbps))
+			.ok_or("Invalid client link speed"),
+	}
 }
 
 /// The FEC block layout a PyroWave client echoed (see [`FecBlockLayout`]).
@@ -2149,6 +2223,45 @@ mod tests {
 			assert!(layout(true, malformed).is_err(), "{malformed}");
 			// Conventional codecs ignore the PyroWave attribute entirely.
 			assert_eq!(layout(false, malformed), Ok(FecBlockLayout::GameStream));
+		}
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
+	/// DESCRIBE offers the client link speed with PyroWave; a PyroWave client
+	/// answers with its wired speed or nothing, and nothing else is accepted.
+	#[tokio::test]
+	async fn client_link_speed_is_offered_and_validated() {
+		use super::*;
+		use crate::healthcheck::{CODEC_HEVC, CODEC_PYROWAVE};
+		let shutdown = ShutdownManager::new();
+		let mut server = RtspServer::for_test(SessionManager::for_test(shutdown.clone()), RtspLimits::default());
+		server.supported_codecs = CODEC_HEVC;
+		assert!(!server.description().contains(LINK_MBPS_ATTRIBUTE));
+		server.supported_codecs = CODEC_PYROWAVE;
+		assert!(server.description().contains("a=x-ss-pyrowave.linkMbps:1\r\n"));
+
+		let base = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\n";
+		let link = |pyrowave: bool, extra: &str| {
+			negotiated_client_link_mbps(
+				pyrowave,
+				&sdp_types::Session::parse(format!("{base}{extra}").as_bytes()).unwrap(),
+			)
+		};
+		let native = include_str!("../tests/protocol/native-announce.sdp");
+		let native = sdp_types::Session::parse(native.as_bytes()).unwrap();
+		assert_eq!(negotiated_client_link_mbps(true, &native), Ok(0));
+		assert_eq!(link(true, "a=x-ss-pyrowave.linkMbps:2500\r\n"), Ok(2_500));
+		assert_eq!(link(true, "a=x-ss-pyrowave.linkMbps:1000000\r\n"), Ok(1_000_000));
+		for malformed in [
+			"a=x-ss-pyrowave.linkMbps:0\r\n",
+			"a=x-ss-pyrowave.linkMbps:-1\r\n",
+			"a=x-ss-pyrowave.linkMbps:1000001\r\n",
+			"a=x-ss-pyrowave.linkMbps:fast\r\n",
+			"a=x-ss-pyrowave.linkMbps\r\n",
+			"a=x-ss-pyrowave.linkMbps:1000\r\na=x-ss-pyrowave.linkMbps:1000\r\n",
+		] {
+			assert!(link(true, malformed).is_err(), "{malformed}");
+			assert_eq!(link(false, malformed), Ok(0));
 		}
 		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 	}

@@ -110,6 +110,93 @@ impl TransportWindow {
 	}
 }
 
+/// Watches the drop counter of the root qdisc on the interface that routes
+/// to the client. An AQM qdisc such as fq_codel discards queued datagrams
+/// after `sendmsg` succeeded, so those losses never reach the socket or any
+/// UDP counter (`UdpSndbufErrors` only counts send-buffer waits the sender
+/// retries and enqueue failures); with GSO one discarded skb is a whole send
+/// group, which the client sees as dozens of missing datagrams. The counter
+/// covers all traffic on the interface, so the warning names the queue
+/// without claiming every drop was video. One netlink dump per [`INTERVAL`].
+pub(super) struct EgressQueueDrops {
+	checked: Instant,
+	peer: Option<std::net::IpAddr>,
+	interface: Option<(String, u32)>,
+	last: Option<u32>,
+	last_warning: Option<Instant>,
+}
+
+impl EgressQueueDrops {
+	const WARNING_INTERVAL: Duration = Duration::from_secs(60);
+
+	pub fn new() -> Self {
+		Self {
+			checked: Instant::now(),
+			peer: None,
+			interface: None,
+			last: None,
+			last_warning: None,
+		}
+	}
+
+	pub fn poll(&mut self, peer: std::net::IpAddr, usable_link_bps: u64) {
+		if self.peer != Some(peer) {
+			// A new client may route through another interface: resolve it
+			// and take a baseline now so the first window counts.
+			self.peer = Some(peer);
+			let unspecified = if peer.is_ipv4() {
+				std::net::IpAddr::from([0, 0, 0, 0])
+			} else {
+				std::net::IpAddr::from([0u16; 8])
+			};
+			self.interface = crate::webserver::routed_interface(unspecified, peer);
+			self.last = self.read().map(|(_, drops)| drops);
+			self.checked = Instant::now();
+			return;
+		}
+		if self.checked.elapsed() < INTERVAL {
+			return;
+		}
+		self.checked = Instant::now();
+		let Some((kind, drops)) = self.read() else {
+			return;
+		};
+		let dropped = self.last.map_or(0, |last| drops.wrapping_sub(last));
+		self.last = Some(drops);
+		if dropped > 0
+			&& self
+				.last_warning
+				.is_none_or(|warned| warned.elapsed() >= Self::WARNING_INTERVAL)
+		{
+			self.last_warning = Some(Instant::now());
+			let interface = self.interface.as_ref().map_or("", |(name, _)| name.as_str());
+			tracing::warn!(
+				interface,
+				qdisc = kind,
+				dropped_packets = dropped,
+				usable_link_bps,
+				"The host's network queue dropped outgoing packets while video streamed (all traffic on the \
+				 interface): the client loses whole send groups. Lower the bitrate, or give the interface the \
+				 fq qdisc (`tc qdisc replace dev {interface} root fq`; see the PyroWave bitrate tip in docs/TIPS.md)"
+			);
+		}
+	}
+
+	/// Root qdisc kind and drop counter; `None` when the route has no
+	/// interface or the dump fails (logged once per interface at debug).
+	fn read(&mut self) -> Option<(String, u32)> {
+		let (name, index) = self.interface.as_ref()?;
+		match super::qdisc_stats::root_qdisc(*index) {
+			Ok(qdisc) => qdisc.map(|qdisc| (qdisc.kind, qdisc.drops)),
+			Err(error) => {
+				tracing::debug!(%error, interface = name, "Cannot read the egress qdisc statistics");
+				self.interface = None;
+				None
+			},
+		}
+	}
+}
+
 pub(super) struct PipelineWindow {
 	enabled: bool,
 	started: Instant,

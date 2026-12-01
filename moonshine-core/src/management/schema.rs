@@ -15,7 +15,9 @@ use crate::session::compositor::{CaptureMode, VirtualConnectorStrategy, VrrCaptu
 use crate::session::frame_limit::{FrameLimitMethod, FrameLimitMode};
 use crate::session::stream::audio::AudioQuality;
 use crate::session::stream::control::input::gamepad::{GamepadEmulation, HomeTrigger};
-use crate::session::stream::video::{ConversionQueueMode, EncoderPreference, FecMode, PyroWaveQueueMode};
+use crate::session::stream::video::{
+	ConversionQueueMode, EncoderPreference, FecMode, PyroWavePacing, PyroWaveQueueMode,
+};
 
 /// Paths of the list settings edited as structured entries.
 pub(crate) const APPLICATIONS: &str = "application";
@@ -125,6 +127,23 @@ fn queue_mode(mode: PyroWaveQueueMode) -> (&'static str, &'static str) {
 		PyroWaveQueueMode::Compute => (
 			"Compute",
 			"Request a compute queue (high priority when permitted); the library falls back to graphics.",
+		),
+	}
+}
+
+fn pacing_mode(mode: PyroWavePacing) -> (&'static str, &'static str) {
+	match mode {
+		PyroWavePacing::Auto => (
+			"Automatic",
+			"At 80% of the slower link when both ends report wired Ethernet; at the bitrate otherwise (recommended).",
+		),
+		PyroWavePacing::Bitrate => (
+			"Bitrate",
+			"Spread each frame across the time its size represents at the bitrate. Safest for Wi-Fi; most latency.",
+		),
+		PyroWavePacing::Link => (
+			"Link",
+			"At 80% of whichever link is known, also when the client's is not. Can overflow a slower hop downstream.",
 		),
 	}
 }
@@ -978,6 +997,17 @@ pub(crate) fn config_schema() -> ConfigSchema {
 					PyroWaveQueueMode::Compute,
 				],
 				queue_mode,
+			),
+		)
+		.advanced(),
+		Field::new(
+			"stream.video.pyrowave_pacing",
+			"video",
+			"PyroWave pacing",
+			"How fast PyroWave frames are sent. A frame can't be shown until all of it arrives, so on a wired link sending it in a quick burst lowers latency. Takes effect on the next stream.",
+			choices(
+				&[PyroWavePacing::Auto, PyroWavePacing::Bitrate, PyroWavePacing::Link],
+				pacing_mode,
 			),
 		)
 		.advanced(),

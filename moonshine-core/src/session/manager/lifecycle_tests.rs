@@ -620,6 +620,9 @@ fn video() -> VideoStreamContext {
 		),
 		max_reference_frames: 1,
 		encrypt_video: false,
+		link_mbps: 0,
+		client_link_mbps: 0,
+		pacing_link_mbps: 0,
 	}
 }
 

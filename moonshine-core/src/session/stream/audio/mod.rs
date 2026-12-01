@@ -513,9 +513,11 @@ impl AudioStream {
 		authorization_rx: AuthorizationReceiver,
 	) -> Result<AudioStartHandle, ()> {
 		// Apply QoS to UDP socket.
-		if context.qos {
-			let _ = self.udp_socket.set_tos_v4(224);
-		}
+		crate::session::stream::qos::apply(
+			&self.udp_socket,
+			crate::session::stream::qos::MediaClass::Audio,
+			context.qos,
+		);
 
 		// Persistent gate for encoder and packet handler.
 		let start = StartLatch::new();
@@ -681,7 +683,7 @@ fn spawn_handle_audio_packets(
 							active_generation = generation;
 							paused = false;
 							demand.set(true);
-							let _ = socket.set_tos_v4(if qos { 224 } else { 0 });
+							crate::session::stream::qos::apply(&socket, crate::session::stream::qos::MediaClass::Audio, qos);
 							let _ = ready.send(());
 						},
 						Ok(Some(AudioPacketMessage::Packet { generation, data: packet })) => {

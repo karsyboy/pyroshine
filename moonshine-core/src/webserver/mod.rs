@@ -43,7 +43,7 @@ use self::pairing::handle_pair_request;
 use super::session::stream::audio::AudioChannels;
 
 mod bandwidth;
-pub(crate) use bandwidth::routed_link_mbps;
+pub(crate) use bandwidth::{routed_interface, routed_link_mbps};
 #[cfg(test)]
 mod bandwidth_tests;
 mod pairing;
