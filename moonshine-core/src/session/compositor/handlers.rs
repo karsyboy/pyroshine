@@ -1100,6 +1100,8 @@ impl MoonshineCompositor {
 			maybe_a_dropdown,
 			requested_width,
 			requested_height,
+			// Set by `map_window_request` and `configure_request`.
+			size_above_output: None,
 			hwnd_style,
 			hwnd_style_ex,
 			map_sequence: 0, // assigned by caller
@@ -2077,7 +2079,9 @@ impl MoonshineCompositor {
 		self.override_underlay_window =
 			self.carry_override_underlay(Some(&best), previous_override.as_ref(), previous_underlay.as_ref());
 
-		// Step 5: Hold the focused game window at the output size.
+		// Step 5: Hold the focused game window at the output size, growing the
+		// output first when the game is larger than the stream.
+		self.fit_output_to_game(&best);
 		self.enforce_output_geometry(&best);
 
 		// Step 6: Apply focus (keyboard/pointer target, activation, Smithay seat).
@@ -2093,10 +2097,12 @@ impl MoonshineCompositor {
 	/// own size.
 	///
 	/// Correcting geometry here rather than refusing the client's
-	/// `ConfigureRequest` fixes a wrong-sized window whatever caused it.
+	/// `ConfigureRequest` fixes a wrong-sized window whatever caused it. A game
+	/// that asked for a size above the stream keeps it; see
+	/// [`Self::fit_output_to_game`].
 	///
 	/// Gamescope: `determine_and_apply_focus()`
-	fn enforce_output_geometry(&self, window: &Window) {
+	fn enforce_output_geometry(&mut self, window: &Window) {
 		let Some(meta) = self.window_metadata.get(window) else {
 			return;
 		};
@@ -2107,21 +2113,109 @@ impl MoonshineCompositor {
 		let Some(x11) = window.x11_surface() else {
 			return;
 		};
-		let geo = self.output_rect();
-		if x11.geometry().size == geo.size {
+		let geo = self.fill_output_geometry(window);
+		// `geometry()` follows the X server's ConfigureNotify, so right after
+		// a configure it still reports the previous size; the size last sent
+		// must match too, or a correction issued meanwhile is skipped.
+		if x11.geometry() == geo && x11.last_configure() == geo {
 			return;
 		}
 
 		tracing::debug!(
 			target: "focus",
 			window_id = x11.window_id(),
-			current = ?x11.geometry().size,
-			output = ?geo.size,
+			current = ?x11.geometry(),
+			output = ?self.output_rect().size,
+			target = ?geo,
 			"Resizing game window to output size"
 		);
 		if let Err(e) = x11.configure(geo) {
 			tracing::warn!("Failed to resize game window to output size: {e}");
 		}
+	}
+
+	/// The logical output size at the configured scale: what the stream
+	/// shows 1:1, whatever scale a larger game has put the output at.
+	pub(crate) fn stream_output_size(&self) -> Size<i32, Logical> {
+		Size::<i32, smithay::utils::Physical>::from((self.width as i32, self.height as i32))
+			.to_f64()
+			.to_logical(self.base_output_scale)
+			.to_i32_ceil()
+	}
+
+	/// The size above the stream a window held at the output size asked for.
+	/// A recorded size the stream has since grown to cover is dropped, so
+	/// the window follows the output again.
+	fn game_size_above_stream(&mut self, window: &Window) -> Option<Size<i32, Logical>> {
+		let stream = self.stream_output_size();
+		let meta = self.window_metadata.get_mut(window)?;
+		if !meta.should_fill_output() {
+			return None;
+		}
+		match meta.size_above_output {
+			Some(size) if exceeds(size, stream) => Some(size),
+			Some(_) => {
+				meta.size_above_output = None;
+				None
+			},
+			None => None,
+		}
+	}
+
+	/// The geometry a window held at the output size is given: the output,
+	/// or the larger size the game asked for, centered in the output that
+	/// [`Self::fit_output_to_game`] grew to cover it.
+	fn fill_output_geometry(&mut self, window: &Window) -> Rectangle<i32, Logical> {
+		let output = self.output_rect();
+		match self.game_size_above_stream(window) {
+			Some(size) => {
+				let size = Size::from((size.w.min(output.size.w), size.h.min(output.size.h)));
+				let loc = output.loc + Point::from(((output.size.w - size.w) / 2, (output.size.h - size.h) / 2));
+				Rectangle::new(loc, size)
+			},
+			None => output,
+		}
+	}
+
+	/// Lower the output scale while the focus `window` is a game larger than
+	/// the stream, so the logical output (and XWayland's screen) covers it,
+	/// and restore the configured scale otherwise.
+	///
+	/// A game draws at the resolution its own settings name. Below the
+	/// stream's, holding it at the output size makes it re-render there or be
+	/// scaled up. Above it, the game keeps drawing at its resolution into the
+	/// smaller window, so only the top-left part of each frame reached the
+	/// stream, often hiding the settings needed to fix it. Keeping the window
+	/// at its own size is not enough on its own: Xwayland clamps the pointer
+	/// to its screen, so the part beyond the stream size could not be
+	/// clicked. A larger logical output renders the whole game, downscaled,
+	/// into the unchanged stream resolution, and input reaches all of it.
+	/// Gamescope gets the same from its separate nested (game) and output
+	/// resolutions.
+	fn fit_output_to_game(&mut self, window: &Window) {
+		let base = self.base_output_scale;
+		let target = match self.game_size_above_stream(window) {
+			Some(size) => covering_scale((self.width, self.height), size).min(base),
+			None => base,
+		};
+		let current = self.output.current_scale().fractional_scale();
+		if (current - target).abs() < 1e-9 {
+			return;
+		}
+		self.output
+			.change_current_state(None, None, Some(smithay::output::Scale::Fractional(target)), None);
+		self.damage_tracker = smithay::backend::renderer::damage::OutputDamageTracker::from_output(&self.output);
+		self.screen_dirty = true;
+		tracing::info!(
+			game = ?self.window_metadata.get(window).and_then(|m| m.size_above_output).map(|s| (s.w, s.h)),
+			stream = ?(self.width, self.height),
+			scale = target,
+			"Fitting the output to a game larger than the stream"
+		);
+		// Every other window held at the output size follows the new
+		// logical size; the focus decision in progress resizes `window`.
+		let others: Vec<_> = self.space.elements().filter(|w| *w != window).cloned().collect();
+		self.resize_to_output(&others);
 	}
 
 	/// Re-apply the output size to existing windows after the output mode
@@ -2134,9 +2228,23 @@ impl MoonshineCompositor {
 	/// `new_toplevel`/`commit` rule (every toplevel at the output size); X11
 	/// windows follow `configure_request` (only windows that fill the output).
 	pub(crate) fn resize_windows_to_output(&mut self) {
-		let output = self.output_rect();
+		// Refit the output scale for the new mode before sizing anything, so
+		// no window is sized by the previous mode's fitted scale.
+		if let Some(focus) = self.focused_window.clone() {
+			self.fit_output_to_game(&focus);
+		}
 		let windows: Vec<_> = self.space.elements().cloned().collect();
-		for window in &windows {
+		self.resize_to_output(&windows);
+		// Overlay interactivity and dropdown placement compare against the
+		// output size, so the focus decision itself may change.
+		self.reevaluate_focus();
+	}
+
+	/// Size `windows` by the output-size rules of
+	/// [`Self::resize_windows_to_output`], without a new focus decision.
+	fn resize_to_output(&mut self, windows: &[Window]) {
+		let output = self.output_rect();
+		for window in windows {
 			if let Some(toplevel) = window.toplevel() {
 				if !toplevel.is_initial_configure_sent() {
 					continue;
@@ -2152,10 +2260,25 @@ impl MoonshineCompositor {
 				self.enforce_output_geometry(window);
 			}
 		}
-		// Overlay interactivity and dropdown placement compare against the
-		// output size, so the focus decision itself may change.
-		self.reevaluate_focus();
 	}
+}
+
+/// Whether `size` is wider or taller than `output`: a window of that size
+/// held at the output size would be cropped.
+fn exceeds(size: Size<i32, Logical>, output: Size<i32, Logical>) -> bool {
+	size.w > output.w || size.h > output.h
+}
+
+/// The output scale at which a `physical` output is at least `size` in
+/// logical units on both axes (the aspect ratio stays the stream's), bounded
+/// at the smallest configurable `output_scale` (an 8K game on a 1080p
+/// stream). A larger request is centered and cropped at that bound rather
+/// than growing XWayland's screen without limit.
+fn covering_scale(physical: (u32, u32), size: Size<i32, Logical>) -> f64 {
+	const MIN_SCALE: f64 = 0.25;
+	let x = physical.0 as f64 / size.w.max(1) as f64;
+	let y = physical.1 as f64 / size.h.max(1) as f64;
+	x.min(y).max(MIN_SCALE)
 }
 
 /// Set a window's activated state and deliver it. Smithay only stages the
@@ -2862,6 +2985,8 @@ impl XwmHandler for MoonshineCompositor {
 
 		// Store metadata for focus priority decisions.
 		let mut meta = self.x11_surface_metadata(&window);
+		let size = window.geometry().size;
+		meta.size_above_output = exceeds(size, self.stream_output_size()).then_some(size);
 
 		// Set map_sequence and damage_sequence for game windows.
 		self.map_sequence_counter += 1;
@@ -3024,15 +3149,26 @@ impl XwmHandler for MoonshineCompositor {
 		h: Option<u32>,
 		_reorder: Option<Reorder>,
 	) {
-		// Keep primary XWayland windows at the virtual output geometry.
-		// Capture sizing still comes from their actual committed buffers;
-		// lower-resolution content is scaled by the compositor.
+		// Keep primary XWayland windows at the virtual output geometry, or at a
+		// requested size above the stream's (`fit_output_to_game`). Capture
+		// sizing still comes from their actual committed buffers; content that
+		// does not match the output is scaled by the compositor.
 		let elem = self.find_window_by_x11_surface(&window);
-		let is_game = elem
-			.as_ref()
-			.is_some_and(|e| self.window_metadata.get(e).is_some_and(|m| m.should_fill_output()));
-		if is_game {
-			let _ = window.configure(self.output_rect());
+		if let Some(elem) = elem.filter(|e| self.window_metadata.get(e).is_some_and(|m| m.should_fill_output())) {
+			let current = window.geometry().size;
+			let requested = Size::from((w.map_or(current.w, |w| w as i32), h.map_or(current.h, |h| h as i32)));
+			let above = exceeds(requested, self.stream_output_size()).then_some(requested);
+			let changed = self
+				.window_metadata
+				.get_mut(&elem)
+				.is_some_and(|meta| std::mem::replace(&mut meta.size_above_output, above) != above);
+			if changed {
+				// Fit the output to (or back from) the new size if this is
+				// the focus window, before answering with its geometry.
+				self.reevaluate_focus();
+			}
+			let geo = self.fill_output_geometry(&elem);
+			let _ = window.configure(geo);
 			return;
 		}
 
@@ -3108,6 +3244,26 @@ mod tests {
 	use smithay::utils::{Logical, Size};
 
 	const OUTPUT: (i32, i32) = (1920, 1080);
+
+	#[test]
+	fn only_sizes_wider_or_taller_than_the_output_exceed_it() {
+		let exceeds = |size: (i32, i32)| super::exceeds(Size::from(size), Size::from(OUTPUT));
+		assert!(exceeds((3840, 2160)));
+		assert!(exceeds((2560, 1080)));
+		assert!(exceeds((1280, 1200)));
+		assert!(!exceeds(OUTPUT));
+		assert!(!exceeds((1280, 720)));
+	}
+
+	#[test]
+	fn covering_scale_fits_the_binding_axis_within_bounds() {
+		let scale = |size: (i32, i32)| super::covering_scale((1920, 1080), Size::from(size));
+		assert_eq!(scale((3840, 2160)), 0.5);
+		assert_eq!(scale((3840, 1080)), 0.5);
+		assert_eq!(scale((2560, 1600)), 0.675);
+		assert_eq!(scale((7680, 4320)), 0.25);
+		assert_eq!(scale((16384, 16384)), 0.25);
+	}
 
 	/// Drives the commit → configure → ack + commit loop with a client that
 	/// draws at `draw(configures_seen)`; returns configures sent over `commits`.

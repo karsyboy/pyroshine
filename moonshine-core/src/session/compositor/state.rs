@@ -556,6 +556,10 @@ pub(crate) struct MoonshineCompositor {
 	/// Overscan × magnification scale (`STEAM_SCREEN_SCALE` ×
 	/// `STEAM_SCREEN_MAGNIFICATION`), normally 1.0.
 	pub global_scale: f64,
+	/// The application's configured output scale. The current scale drops
+	/// below it while a focused game is larger than the stream (see
+	/// `fit_output_to_game`), and returns to it afterwards.
+	pub(crate) base_output_scale: f64,
 	/// The last focus-window size mismatch logged as output scaling
 	/// (source, window geometry, output), so each change is logged once.
 	scaling_report: std::cell::Cell<Option<[(i32, i32); 3]>>,
@@ -863,6 +867,7 @@ impl MoonshineCompositor {
 		let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
 		let mut seat_state = SeatState::new();
 		let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&display_handle);
+		let base_output_scale = output.current_scale().fractional_scale();
 		let data_device_state = DataDeviceState::new::<Self>(&display_handle);
 		let activation_state = XdgActivationState::new::<Self>(&display_handle);
 		let single_pixel_buffer_state = SinglePixelBufferState::new::<Self>(&display_handle);
@@ -1100,6 +1105,7 @@ impl MoonshineCompositor {
 				upscale_scaler: super::scaling::UpscaleScaler::from_env(),
 				upscale_filter: smithay::backend::renderer::TextureFilter::Linear,
 				global_scale: 1.0,
+				base_output_scale,
 				scaling_report: std::cell::Cell::new(None),
 				override_window: None,
 				override_underlay_window: None,
@@ -1446,7 +1452,10 @@ impl MoonshineCompositor {
 			external_overlay: self.external_overlay_window.is_some(),
 			dropdown: self.override_window.is_some(),
 			decoration: !self.decoration_windows.is_empty() || self.override_underlay_window.is_some(),
-			scaling: self.compute_output_scale().is_some(),
+			// An output fitted to a game larger than the stream is reported as
+			// scaling (the game's resolution), not as a configured scale.
+			scaling: self.compute_output_scale().is_some()
+				|| self.output.current_scale().fractional_scale() != self.base_output_scale,
 			fractional_scale: self.output.current_scale().fractional_scale() != 1.0,
 		};
 		if let Some(reason) = extras.rejection(self.capture_mode) {

@@ -132,6 +132,11 @@ requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
+name = "session::compositor::xwayland_tests::fullscreen_game_above_the_stream_resolution_is_fitted_not_cropped"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
 name = "session::compositor::xwayland_tests::wine_wayland_swapchain_subsurface_is_exported_directly"
 requires = ["render-node", "xwayland"]
 timeout = 120

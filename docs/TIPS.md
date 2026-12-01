@@ -333,10 +333,12 @@ fallbacks such as `${MOONSHINE_CLIENT_WIDTH:-2560}`; Pyroshine's variables are a
 ## Match a game's fullscreen resolution to the stream
 
 Set the in-game resolution to the client's resolution, or use borderless/windowed
-mode at that size. A saved fullscreen mode from another monitor can hide menus
-or render at the wrong size (for example in Civilization VI under Proton).
-Pyroshine scales smaller windows; use [Gamescope above](#use-gamescope-with-the-clients-resolution)
-to render at a different internal resolution.
+mode at that size, so frames reach the client without scaling. A fullscreen game
+still set to a larger resolution from another client or monitor is shown whole,
+scaled down into the stream, and the mouse reaches all of it, so you can open its
+settings and change the resolution. Smaller windows are scaled up. Use
+[Gamescope above](#use-gamescope-with-the-clients-resolution) to render at a
+different internal resolution on purpose.
 
 ## Run Flatpak Steam inside Pyroshine's compositor
 

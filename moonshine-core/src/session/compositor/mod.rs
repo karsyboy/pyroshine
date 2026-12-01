@@ -1728,6 +1728,196 @@ mod xwayland_tests {
 		shut_down(stop);
 	}
 
+	/// Ask the window manager to make `window` fullscreen (`_NET_WM_STATE`).
+	fn request_fullscreen(conn: &impl Connection, root: u32, window: u32) {
+		let atom = |name: &[u8]| conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
+		let (state, fullscreen) = (atom(b"_NET_WM_STATE"), atom(b"_NET_WM_STATE_FULLSCREEN"));
+		conn.send_event(
+			false,
+			root,
+			EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+			ClientMessageEvent::new(32, window, state, [1u32, fullscreen, 0, 1, 0]),
+		)
+		.unwrap();
+		conn.flush().unwrap();
+	}
+
+	/// A fullscreen game set to a resolution above the stream's (its settings
+	/// remember another client's) must keep that size and be fitted into the
+	/// stream. Holding its window at the output size showed only the top-left
+	/// part of each frame, so the settings needed to fix it were out of view,
+	/// and every part of the fitted game must stay reachable by the pointer.
+	/// A game set below the stream keeps filling the output.
+	#[test]
+	#[ignore = "needs a GPU render node and Xwayland"]
+	fn fullscreen_game_above_the_stream_resolution_is_fitted_not_cropped() {
+		const GAME_APP: u32 = 219990;
+		let (stop, handles, mut launched) = launch();
+		let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
+		let root = conn.setup().roots[screen_num].root;
+		let size = |window| {
+			let geometry = conn.get_geometry(window).unwrap().reply().unwrap();
+			(geometry.width, geometry.height)
+		};
+		let pointer = || {
+			let reply = conn.query_pointer(root).unwrap().reply().unwrap();
+			(reply.root_x, reply.root_y)
+		};
+		let move_to = |x: i16, y: i16| {
+			handles
+				.input
+				.send(crate::session::capture::input::CaptureInputEvent::MouseMoveAbsolute {
+					x,
+					y,
+					screen_width: WIDTH as i16,
+					screen_height: HEIGHT as i16,
+				})
+				.unwrap();
+		};
+		let resize = |window, width: u32, height: u32| {
+			conn.configure_window(
+				window,
+				&x11rb::protocol::xproto::ConfigureWindowAux::new()
+					.width(width)
+					.height(height),
+			)
+			.unwrap();
+			conn.flush().unwrap();
+		};
+
+		let game = map_fullscreen(&conn, root, &[(b"STEAM_GAME", GAME_APP)]);
+		request_fullscreen(&conn, root, game);
+		assert!(wait_until(|| cardinal(&conn, root, b"_NET_ACTIVE_WINDOW") == Some(game)));
+
+		// 2560x1440 on the 1280x720 stream: kept, and fitted at 0.5.
+		resize(game, 2560, 1440);
+		assert!(
+			wait_until(|| size(game) == (2560, 1440)),
+			"the game was held at {:?} instead of its own 2560x1440",
+			size(game)
+		);
+		std::thread::sleep(std::time::Duration::from_millis(200));
+		assert_eq!(size(game), (2560, 1440), "the game was resized after focus settled");
+		move_to(640, 360);
+		assert!(
+			wait_until(|| pointer() == (1280, 720)),
+			"output (640, 360) maps to {:?}, not the game's center (1280, 720)",
+			pointer()
+		);
+		move_to(1270, 710);
+		assert!(
+			wait_until(|| pointer() == (2540, 1420)),
+			"output (1270, 710) maps to {:?}, not (2540, 1420) near the game's corner",
+			pointer()
+		);
+
+		assert_eq!(size(root), (2560, 1440), "Xwayland's screen does not cover the game");
+
+		// A wider aspect than the stream's: the screen keeps the stream's
+		// aspect, and the game is centered in it.
+		resize(game, 2560, 1080);
+		assert!(wait_until(|| size(game) == (2560, 1080)));
+		// Root coordinates: Smithay's XWM reparents the window into a frame.
+		let position = || {
+			let reply = conn.translate_coordinates(game, root, 0, 0).unwrap().reply().unwrap();
+			(reply.dst_x, reply.dst_y)
+		};
+		assert!(
+			wait_until(|| position() == (0, 180)),
+			"the game was placed at {:?}",
+			position()
+		);
+		assert_eq!(size(root), (2560, 1440));
+
+		// Settings changed back below the stream: the output size again.
+		resize(game, 640, 480);
+		assert!(
+			wait_until(|| size(game) == (WIDTH, HEIGHT)),
+			"a smaller game was left at {:?}",
+			size(game)
+		);
+		assert!(
+			wait_until(|| size(root) == (WIDTH, HEIGHT)),
+			"Xwayland's screen stayed at {:?}",
+			size(root)
+		);
+		move_to(1270, 710);
+		assert!(
+			wait_until(|| pointer() == (1270, 710)),
+			"input stayed scaled: {:?}",
+			pointer()
+		);
+		conn.destroy_window(game).unwrap();
+		conn.flush().unwrap();
+
+		// A game whose window is created above the stream size.
+		let game = conn.generate_id().unwrap();
+		conn.create_window(
+			x11rb::COPY_DEPTH_FROM_PARENT,
+			game,
+			root,
+			0,
+			0,
+			1920,
+			1080,
+			0,
+			WindowClass::INPUT_OUTPUT,
+			x11rb::COPY_FROM_PARENT,
+			&CreateWindowAux::new().background_pixel(0),
+		)
+		.unwrap();
+		set_cardinal(&conn, game, b"STEAM_GAME", GAME_APP);
+		conn.map_window(game).unwrap();
+		conn.flush().unwrap();
+		request_fullscreen(&conn, root, game);
+		assert!(wait_until(|| cardinal(&conn, root, b"_NET_ACTIVE_WINDOW") == Some(game)));
+		assert!(
+			wait_until(|| size(root) == (1920, 1080)),
+			"Xwayland's screen is {:?} for a 1920x1080 game",
+			size(root)
+		);
+		assert_eq!(size(game), (1920, 1080));
+
+		// A client resuming at the game's resolution streams it 1:1; the
+		// recorded size is dropped, so the game then follows the output.
+		let reconfigure = |launched: &mut super::LaunchedCompositor, width, height| {
+			tokio::runtime::Builder::new_current_thread()
+				.build()
+				.unwrap()
+				.block_on(launched.reconfigure(super::OutputMode {
+					width,
+					height,
+					refresh_rate: 60,
+					hdr: false,
+					capture_pacing: super::CapturePacing::Fixed,
+				}))
+				.expect("live reconfiguration");
+		};
+		reconfigure(&mut launched, 1920, 1080);
+		assert!(
+			wait_until(|| size(root) == (1920, 1080) && size(game) == (1920, 1080)),
+			"screen {:?} and game {:?} at the game's resolution",
+			size(root),
+			size(game)
+		);
+		move_to(1270, 710);
+		assert!(
+			wait_until(|| pointer() == (1270, 710)),
+			"input stayed scaled at the game's resolution: {:?}",
+			pointer()
+		);
+		reconfigure(&mut launched, 1280, 720);
+		assert!(
+			wait_until(|| size(root) == (WIDTH, HEIGHT) && size(game) == (WIDTH, HEIGHT)),
+			"screen {:?} and game {:?} did not follow the output",
+			size(root),
+			size(game)
+		);
+
+		drop(conn);
+		shut_down(stop);
+	}
+
 	/// A focus target destroyed while the compositor selects its events yields
 	/// an asynchronous BadWindow. It must be ignored: Xlib's default handler
 	/// exits the process, which took the whole server down on hardware.

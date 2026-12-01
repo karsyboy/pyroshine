@@ -14,6 +14,12 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Fixed
+
+- A fullscreen game set to a resolution above the stream's, often saved from another client or monitor,
+  showed only its top-left part. It now keeps its resolution and is scaled down whole into the stream,
+  with the mouse reaching all of it, so its settings can be opened to pick the stream's resolution.
+
 ## [v0.20.0] - 2026-11-30
 
 ### Changed
