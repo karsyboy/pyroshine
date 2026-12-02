@@ -613,7 +613,7 @@ async fn follow_stats(management: &Management) {
 		active_tx.send_replace(streaming.is_some());
 		if let Some(epoch) = streaming {
 			let receiver = management.sessions.frame_stats_receiver();
-			let client_fec = management.sessions.client_fec_counters();
+			let counters = management.sessions.stream_counters();
 			let (target, application) = {
 				let snapshot = session.borrow();
 				let details = snapshot.session.as_ref();
@@ -652,7 +652,7 @@ async fn follow_stats(management: &Management) {
 			let gpu = sampler.map(|sampler| telemetry::GpuProbe::new(sampler, application));
 			let aggregation = telemetry::aggregate(
 				receiver,
-				client_fec,
+				counters,
 				epoch,
 				target,
 				gpu,

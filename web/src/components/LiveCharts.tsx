@@ -79,6 +79,7 @@ export interface ChartTargets {
 function ChartGrid({ points, targets, axis, dim }: { points: StreamStats[]; targets: ChartTargets; axis: TimeAxis; dim?: boolean }) {
   const gpu = points.some((point) => point.gpu?.busy_percent != null || point.gpu?.encoder_busy_percent != null);
   const fec = points.some((point) => point.fec);
+  const network = points.some((point) => point.network);
   return (
     <Box
       sx={{
@@ -92,6 +93,7 @@ function ChartGrid({ points, targets, axis, dim }: { points: StreamStats[]; targ
       <BitrateChart points={points} target={targets.bitrateBps} axis={axis} />
       <FrameRateChart points={points} target={targets.fps} axis={axis} />
       {fec && <FecChart points={points} axis={axis} />}
+      {network && <NetworkChart points={points} axis={axis} />}
       {gpu && <GpuChart points={points} axis={axis} />}
     </Box>
   );
@@ -156,6 +158,7 @@ export function timelineWindows(timeline: TimelinePoint[], labels?: Map<string, 
           }
         : null,
     fec: point.fec ?? null,
+    network: point.network ?? null,
   }));
 }
 
@@ -860,16 +863,30 @@ function FecChart({ points, axis }: { points: StreamStats[]; axis: TimeAxis }) {
   return (
     <Chart
       title="FEC and client loss"
-      description="Parity the frames carried in percent, with the seconds in which the client reported repaired or lost blocks marked"
+      description="Parity the frames carried in percent, the largest share of a block the client lost as dots, and the seconds in which the client reported repaired or lost blocks marked"
       points={points}
       axis={axis}
       draw={(frame, pts) => {
-        const peak = Math.max(5, ...pts.map((point) => Math.max(point.fec?.percent_max ?? 0, point.fec?.requested_percent_max ?? 0)));
+        const peak = Math.max(
+          5,
+          ...pts.map((point) =>
+            Math.max(point.fec?.percent_max ?? 0, point.fec?.requested_percent_max ?? 0, point.fec?.client_worst_block_loss_percent ?? 0),
+          ),
+        );
         const max = niceMax(peak * 1.15, [5, 10, 15, 20, 25, 30, 40, 50, 60, 80, 100, 150, 200]);
         const layout = axes(frame, max, [0, max / 2, max], (v) => `${+v.toFixed(1)} %`);
         if (!pts.length) return layout;
         area(layout, pts, (point) => point.fec?.percent_avg ?? 0, layout.color("chart-data"));
         line(layout, pts, (point) => point.fec?.percent_max, layout.color("chart-second"), 1);
+        const { ctx } = layout;
+        ctx.fillStyle = layout.color("error-main");
+        pts.forEach((point, i) => {
+          const worst = point.fec?.client_worst_block_loss_percent;
+          if (!worst) return;
+          ctx.beginPath();
+          ctx.arc(layout.x(i), layout.y(worst), 2.5, 0, Math.PI * 2);
+          ctx.fill();
+        });
         marks(layout, pts, repaired, layout.color("warning-main"));
         marks(layout, pts, lost, layout.color("error-main"));
         return layout;
@@ -889,6 +906,7 @@ function FecChart({ points, axis }: { points: StreamStats[]; axis: TimeAxis }) {
       legend={[
         { label: "Parity (average)", color: "var(--mui-palette-chart-data)" },
         { label: "Highest", color: "var(--mui-palette-chart-second)", line: true },
+        { label: "Worst block lost (dots)", color: "var(--mui-palette-error-main)" },
         { label: "Loss repaired", color: "var(--mui-palette-warning-main)" },
         { label: "Blocks lost", color: "var(--mui-palette-error-main)" },
       ]}
@@ -909,6 +927,12 @@ function FecTooltip({ point }: { point: StreamStats }) {
     ["Missing packets", `${fec.client_missing_packets}`],
     ["Blocks repaired", `${fec.client_recovered_blocks}`],
     ["Blocks lost", `${fec.client_unrecoverable_blocks}`],
+    ...(fec.client_reports && fec.client_worst_block_loss_percent != null
+      ? ([
+          ["Worst block", `${fec.client_worst_block_loss_percent.toFixed(1)} % lost`],
+          ["Block size", fec.client_block_data_packets ? `${Math.round(fec.client_block_data_packets / fec.client_reports)} data packets` : "—"],
+        ] as [string, string][])
+      : []),
   ];
   return (
     <Box sx={{ display: "grid", gap: 0.25 }}>
@@ -921,6 +945,89 @@ function FecTooltip({ point }: { point: StreamStats }) {
         </Box>
       ))}
       <Box sx={{ color: "text.secondary", mt: 0.25 }}>The client reports only blocks that lost packets.</Box>
+    </Box>
+  );
+}
+
+const hostDrops = (point: StreamStats) => (point.network?.host_queue_drops ?? 0) > 0;
+const recoveryRequests = (point: StreamStats) => (point.network?.idr_requests ?? 0) + (point.network?.reference_invalidations ?? 0) > 0;
+
+function NetworkChart({ points, axis }: { points: StreamStats[]; axis: TimeAxis }) {
+  const rtt = points.some((point) => point.network?.rtt_avg_ms != null);
+  return (
+    <Chart
+      title="Network"
+      description="Round-trip time to the client and time spent waiting for the video socket, in milliseconds per second, with host queue drops and the client's recovery requests marked"
+      points={points}
+      axis={axis}
+      draw={(frame, pts) => {
+        const peak = Math.max(4, ...pts.map((point) => Math.max(point.network?.rtt_max_ms ?? 0, point.network?.socket_wait_ms ?? 0)));
+        const max = niceMax(peak * 1.15, [5, 10, 20, 40, 60, 100, 150, 200, 300, 500, 1000]);
+        const layout = axes(frame, max, [0, max / 2, max], (v) => `${+v.toFixed(1)} ms`);
+        if (!pts.length) return layout;
+        area(layout, pts, (point) => point.network?.socket_wait_ms ?? 0, layout.color("warning-main"), 0.12);
+        if (rtt) {
+          line(layout, pts, (point) => point.network?.rtt_max_ms, layout.color("chart-second"), 1);
+          line(layout, pts, (point) => point.network?.rtt_avg_ms, layout.color("chart-data"), 1.75);
+        }
+        marks(layout, pts, recoveryRequests, layout.color("primary-main"));
+        marks(layout, pts, hostDrops, layout.color("error-main"));
+        return layout;
+      }}
+      readout={(point) => {
+        const network = point.network;
+        if (!network) return "No reading";
+        const parts = [
+          network.socket_waits ? `${network.socket_wait_ms.toFixed(1)} ms socket waits` : "no socket waits",
+          network.host_queue_drops ? `${network.host_queue_drops} host drops` : null,
+        ].filter(Boolean);
+        return (
+          <>
+            {network.rtt_avg_ms != null && <b>{network.rtt_avg_ms.toFixed(1)} ms RTT</b>}
+            {`${network.rtt_avg_ms != null ? " · " : ""}${parts.join(" · ")}`}
+          </>
+        );
+      }}
+      legend={[
+        ...(rtt
+          ? [
+              { label: "Round trip", color: "var(--mui-palette-chart-data)", line: true },
+              { label: "Highest", color: "var(--mui-palette-chart-second)", line: true },
+            ]
+          : []),
+        { label: "Socket waits", color: "var(--mui-palette-warning-main)" },
+        { label: "Client recovery request", color: "var(--mui-palette-primary-main)" },
+        { label: "Host queue drop", color: "var(--mui-palette-error-main)" },
+      ]}
+      tooltip={(point) => <NetworkTooltip point={point} />}
+    />
+  );
+}
+
+function NetworkTooltip({ point }: { point: StreamStats }) {
+  const network = point.network;
+  if (!network) return null;
+  const row = { display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", gap: 2, whiteSpace: "nowrap", "& > span:last-of-type": { textAlign: "right" } } as const;
+  const ms = (value: number | null | undefined) => (value == null ? "—" : `${value.toFixed(1)} ms`);
+  const rows: [string, string][] = [
+    ["Round trip", `${ms(network.rtt_avg_ms)} (highest ${ms(network.rtt_max_ms)})`],
+    ["Socket waits", `${network.socket_waits} (${network.socket_wait_ms.toFixed(1)} ms)`],
+    ["Host queue drops", `${network.host_queue_drops}`],
+    ["Keyframe requests", `${network.idr_requests}`],
+    ["Reference invalidations", `${network.reference_invalidations}`],
+    ["Audio underruns", `${network.audio_underruns}`],
+  ];
+  return (
+    <Box sx={{ display: "grid", gap: 0.25 }}>
+      {rows.map(([label, value]) => (
+        <Box key={label} sx={row}>
+          <Box component="span" sx={{ color: "text.secondary" }}>
+            {label}
+          </Box>
+          <span>{value}</span>
+        </Box>
+      ))}
+      <Box sx={{ color: "text.secondary", mt: 0.25 }}>Socket waits pace the stream; they lose nothing.</Box>
     </Box>
   );
 }

@@ -16,7 +16,7 @@
 use std::time::{Duration, Instant, SystemTime};
 
 use moonshine_management::dto::{
-	CapturePathStats, CaptureStats, CompositionReason, FecStats, GpuStats, StageStats, StreamStats,
+	CapturePathStats, CaptureStats, CompositionReason, FecStats, GpuStats, NetworkStats, StageStats, StreamStats,
 };
 use tokio::sync::broadcast::{self, error::TryRecvError};
 use tokio::sync::watch;
@@ -25,8 +25,8 @@ use super::findings::{self, StreamTarget};
 use crate::gpu_sensors::{self, GpuSampler, ProcessGroup};
 use crate::session::capture::frame::CapturePath;
 use crate::session::compositor::DirectReject;
+use crate::session::stream::counters::{StreamCounters, StreamTotals};
 use crate::session::stream::video::FrameStats;
-use crate::session::stream::video::fec::{ClientFecCounters, ClientFecTotals};
 
 /// How often buffered samples are read. The channel holds 256 frames, enough
 /// for 1000 FPS at this period.
@@ -307,8 +307,8 @@ impl StatsWindow {
 	}
 
 	/// The window's parity and the client's loss reports (`client`, the
-	/// reports received during the window); `None` without sampled frames.
-	fn finish_fec(&self, client: ClientFecTotals) -> Option<FecStats> {
+	/// counts of the window); `None` without sampled frames.
+	fn finish_fec(&self, client: &StreamTotals) -> Option<FecStats> {
 		let sampled = self.frames - self.samples_dropped;
 		(sampled > 0).then(|| FecStats {
 			percent_avg: self.fec_percent_sum as f64 / sampled as f64,
@@ -317,22 +317,24 @@ impl StatsWindow {
 			requested_percent_max: self.fec_requested_max,
 			data_shards: self.data_shards,
 			parity_shards: self.parity_shards,
-			client_reports: client.reports,
-			client_missing_packets: client.missing_data_packets,
-			client_recovered_blocks: client.recovered_blocks,
-			client_unrecoverable_blocks: client.unrecoverable_blocks,
+			client_reports: client.fec_reports,
+			client_missing_packets: client.fec_missing_data_packets,
+			client_recovered_blocks: client.fec_recovered_blocks,
+			client_unrecoverable_blocks: client.fec_unrecoverable_blocks,
+			client_worst_block_loss_percent: client.fec_worst_block_loss_permille as f64 / 10.0,
+			client_block_data_packets: client.fec_block_data_packets,
 		})
 	}
 
-	/// Summarize the window and start the next one. `client_fec` holds the
-	/// client's FEC reports received during the window.
+	/// Summarize the window and start the next one. `counters` holds the
+	/// window's counts of stream events (see [`StreamCounters`]).
 	pub(crate) fn finish(
 		&mut self,
 		now: Instant,
 		epoch: u64,
 		target: &StreamTarget,
 		gpu: Option<GpuStats>,
-		client_fec: ClientFecTotals,
+		counters: StreamTotals,
 	) -> StreamStats {
 		let window = self.elapsed(now).max(Duration::from_millis(1));
 		let seconds = window.as_secs_f64();
@@ -367,7 +369,8 @@ impl StatsWindow {
 			})
 			.collect();
 		let capture = self.finish_capture();
-		let fec = self.finish_fec(client_fec);
+		let fec = self.finish_fec(&counters);
+		let network = network(&counters);
 		let mut stats = StreamStats {
 			epoch,
 			at_ms: unix_millis(SystemTime::now()),
@@ -389,6 +392,7 @@ impl StatsWindow {
 			findings: Vec::new(),
 			gpu,
 			fec,
+			network: Some(network),
 		};
 		stats.findings = findings::analyze(&stats, target);
 		let buffers = std::mem::take(&mut self.stage_micros);
@@ -403,6 +407,20 @@ impl StatsWindow {
 			..Self::new(now)
 		};
 		stats
+	}
+}
+
+/// The window's network counts.
+fn network(counts: &StreamTotals) -> NetworkStats {
+	NetworkStats {
+		rtt_avg_ms: (counts.rtt_samples > 0).then(|| counts.rtt_sum_ms as f64 / counts.rtt_samples as f64),
+		rtt_max_ms: (counts.rtt_samples > 0).then_some(counts.rtt_max_ms as f64),
+		socket_waits: counts.socket_waits,
+		socket_wait_ms: counts.socket_wait_us as f64 / 1000.0,
+		host_queue_drops: counts.host_queue_drops,
+		idr_requests: counts.idr_requests,
+		reference_invalidations: counts.reference_invalidations,
+		audio_underruns: counts.audio_underruns,
 	}
 }
 
@@ -490,7 +508,7 @@ async fn sample_gpu(probe: &mut Option<GpuProbe>) -> Option<GpuStats> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn aggregate(
 	mut receiver: broadcast::Receiver<FrameStats>,
-	client_fec: std::sync::Arc<ClientFecCounters>,
+	counters: std::sync::Arc<StreamCounters>,
 	epoch: u64,
 	target: StreamTarget,
 	mut gpu: Option<GpuProbe>,
@@ -499,7 +517,7 @@ pub(crate) async fn aggregate(
 	mut publish: impl FnMut(&StreamStats),
 ) {
 	let mut window = StatsWindow::new(Instant::now());
-	let mut client_reports = client_fec.totals();
+	let mut previous = counters.take();
 	let mut drain = tokio::time::interval(DRAIN_PERIOD);
 	drain.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 	loop {
@@ -528,9 +546,9 @@ pub(crate) async fn aggregate(
 		let now = Instant::now();
 		if window.elapsed(now) + DRAIN_PERIOD / 2 >= WINDOW {
 			let gpu = sample_gpu(&mut gpu).await;
-			let reports = client_fec.totals();
-			let stats = window.finish(now, epoch, &target, gpu, reports.since(&client_reports));
-			client_reports = reports;
+			let reading = counters.take();
+			let stats = window.finish(now, epoch, &target, gpu, reading.since(&previous));
+			previous = reading;
 			publish(&stats);
 			latest.send_replace(Some(stats));
 		}
@@ -604,7 +622,7 @@ mod tests {
 				1,
 				&TARGET,
 				None,
-				ClientFecTotals::default(),
+				StreamTotals::default(),
 			)
 			.capture
 			.unwrap();
@@ -628,7 +646,7 @@ mod tests {
 				1,
 				&TARGET,
 				None,
-				ClientFecTotals::default(),
+				StreamTotals::default(),
 			)
 			.capture
 			.unwrap();
@@ -644,7 +662,7 @@ mod tests {
 					1,
 					&TARGET,
 					None,
-					ClientFecTotals::default()
+					StreamTotals::default()
 				)
 				.capture
 				.is_none()
@@ -663,7 +681,7 @@ mod tests {
 			7,
 			&TARGET,
 			None,
-			ClientFecTotals::default(),
+			StreamTotals::default(),
 		);
 		assert_eq!(stats.epoch, 7);
 		assert_eq!(stats.frames, 100);
@@ -690,7 +708,7 @@ mod tests {
 			7,
 			&TARGET,
 			None,
-			ClientFecTotals::default(),
+			StreamTotals::default(),
 		);
 		assert_eq!(next.frames, 0);
 		assert!(next.stages.is_empty());
@@ -710,7 +728,7 @@ mod tests {
 			1,
 			&TARGET,
 			None,
-			ClientFecTotals::default(),
+			StreamTotals::default(),
 		);
 		assert_eq!(stats.frames, 100);
 		assert_eq!(stats.samples_dropped, 50);
@@ -732,31 +750,25 @@ mod tests {
 			stats.parity_shards = usize::from(percent);
 			window.record(&stats);
 		}
-		let counters = ClientFecCounters::default();
-		let before = counters.totals();
+		let counters = StreamCounters::default();
+		let before = counters.take();
 		let block = |received_data: u16, received_parity: u16| FrameFecStatus {
 			total_data_packets: 100,
 			received_data_packets: received_data,
 			received_parity_packets: received_parity,
 			..Default::default()
 		};
-		counters.record(&block(97, 5)); // recovered
-		counters.record(&block(90, 2)); // lost for good
-		counters.record(&block(100, 0)); // nothing missing
-		let client = counters.totals().since(&before);
-		assert_eq!(
-			client,
-			ClientFecTotals {
-				reports: 3,
-				missing_data_packets: 13,
-				recovered_blocks: 1,
-				unrecoverable_blocks: 1,
-			}
-		);
-		let fec = window
-			.finish(start + Duration::from_secs(1), 1, &TARGET, None, client)
-			.fec
-			.unwrap();
+		counters.record_fec_status(&block(97, 5)); // recovered
+		counters.record_fec_status(&block(90, 2)); // lost for good
+		counters.record_fec_status(&block(100, 0)); // nothing missing
+		counters.record_rtt(4);
+		counters.record_socket_waits(2, Duration::from_micros(700));
+		let client = counters.take().since(&before);
+		let stats = window.finish(start + Duration::from_secs(1), 1, &TARGET, None, client);
+		let fec = stats.fec.unwrap();
+		let network = stats.network.unwrap();
+		assert_eq!((network.rtt_avg_ms, network.rtt_max_ms), (Some(4.0), Some(4.0)));
+		assert_eq!((network.socket_waits, network.socket_wait_ms), (2, 0.7));
 		assert_eq!(
 			(fec.percent_min, fec.percent_max, fec.requested_percent_max),
 			(0, 20, 25)
@@ -771,13 +783,15 @@ mod tests {
 			),
 			(13, 1, 1)
 		);
+		assert_eq!(fec.client_worst_block_loss_percent, 10.0);
+		assert_eq!(fec.client_block_data_packets, 300);
 		// The next window starts over, and one without frames reports no FEC.
 		let empty = window.finish(
 			start + Duration::from_secs(2),
 			1,
 			&TARGET,
 			None,
-			ClientFecTotals::default(),
+			StreamTotals::default(),
 		);
 		assert!(empty.fec.is_none());
 	}
@@ -864,7 +878,7 @@ mod tests {
 				1,
 				&TARGET,
 				None,
-				ClientFecTotals::default(),
+				StreamTotals::default(),
 			)
 			.capture
 			.unwrap()
@@ -893,7 +907,7 @@ mod tests {
 				1,
 				&TARGET,
 				None,
-				ClientFecTotals::default(),
+				StreamTotals::default(),
 			)
 			.capture
 			.unwrap()

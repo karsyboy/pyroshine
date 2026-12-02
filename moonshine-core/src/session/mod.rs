@@ -233,7 +233,7 @@ pub(crate) struct SystemSession {
 	pub(crate) inhibit_sleep: bool,
 	pub(crate) stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
 	/// Totals of the client's FEC reports, for management telemetry.
-	pub(crate) client_fec: std::sync::Arc<stream::video::fec::ClientFecCounters>,
+	pub(crate) counters: std::sync::Arc<stream::counters::StreamCounters>,
 	pub(crate) presence_tx: std::sync::Arc<watch::Sender<status::ClientPresence>>,
 	/// Shares the video UDP port with bandwidth calibration runs.
 	pub(crate) video_port: crate::calibration::VideoPortArbiter,
@@ -277,7 +277,7 @@ impl SessionBackend for SystemSession {
 			stop,
 			cause,
 			self.stats_tx.clone(),
-			self.client_fec.clone(),
+			self.counters.clone(),
 			foreground_tx,
 		)
 		.await
@@ -421,7 +421,7 @@ impl InitializedSession {
 		stop: ShutdownManager<SessionShutdownReason>,
 		cause: StopCauseSlot,
 		stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
-		client_fec: std::sync::Arc<stream::video::fec::ClientFecCounters>,
+		counters: std::sync::Arc<stream::counters::StreamCounters>,
 		foreground_tx: watch::Sender<Option<moonshine_management::dto::ForegroundApplication>>,
 	) -> Result<Self, SessionFailure> {
 		// Create HDR metadata watch channel.
@@ -450,7 +450,8 @@ impl InitializedSession {
 		};
 		let audio = AudioStream::new(audio_config, address.clone(), audio_source, stop.clone())
 			.await
-			.map_err(|()| stream_setup_failure("audio", audio_port))?;
+			.map_err(|()| stream_setup_failure("audio", audio_port))?
+			.with_counters(counters.clone());
 		let video_stream = VideoStream::new(
 			video_config.clone(),
 			address.clone(),
@@ -458,7 +459,7 @@ impl InitializedSession {
 			hdr_metadata_tx,
 			stop.clone(),
 			stats_tx,
-			client_fec,
+			counters,
 			cause.clone(),
 		)
 		.await

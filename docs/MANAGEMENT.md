@@ -287,15 +287,19 @@ While streaming:
 
 - **Diagnosis** says what limits the stream on the host, with what to change:
   for example an encoder that cannot keep up, a game rendering below the
-  stream's frame rate, packets the network could not carry, or frames that need
-  composition. The host cannot see problems on the client or beyond its own
-  network socket.
+  stream's frame rate, packets the network could not carry, video the client
+  lost (how much of a block a burst took against the parity, and whether the
+  host's own network queue dropped packets), or frames that need composition.
+  Apart from the client's loss reports, the host cannot see problems on the
+  client or beyond its own network socket.
 - **Live graphs** plot the last two minutes, one point per second: frame
   latency stacked by pipeline stage with the slowest frame as a line, the
   bitrate on the wire with keyframes marked, the frames sent and the game's own
   frame rate against the target, the FEC parity the frames carried with the
-  seconds in which the client reported repaired or lost blocks, and GPU and
-  video encoder load. Point at a
+  largest share of a block the client lost and the seconds in which it reported
+  repaired or lost blocks, the network (round-trip time to the client, time
+  waiting for the video socket, host queue drops and the client's requests to
+  recover from loss), and GPU and video encoder load. Point at a
   graph (or touch it) to read a moment; the latency graph lists every stage.
   Turn off **Follow** to hold the picture while data keeps arriving. After the
   stream ends, Home keeps its graphs, dimmed, until the next session starts.
@@ -346,18 +350,21 @@ ended. Open a session to see:
 - **Events:** disconnects, resumes, a stream mode that changed on resume, and
   the stop.
 - **A summary:** frame rate and the game's own frame rate, bitrates, FEC
-  parity and how long it was on, packets the client reported missing with the
-  blocks repaired and lost, keyframes, dropped frames and packets, how many
-  frames were composited, per-stage times, GPU load and temperature, and
-  recurring findings, compared with the previous session of the same
-  application.
+  parity with how long it was on and at its maximum, packets the client
+  reported missing with the blocks repaired and lost, the worst burst against
+  the block size and parity, round-trip time, host queue drops and socket
+  waits, the keyframes and reference invalidations the client requested,
+  audio underruns, keyframes, dropped frames and packets, how many frames were
+  composited, per-stage times, GPU load and temperature, and recurring
+  findings, compared with the previous session of the same application.
 - **The graphs Home shows, over the whole session:** one point per second for
   sessions up to about six minutes; longer sessions average neighbouring
   seconds, keeping the slowest frame and every loss report. Gaps are times
   without a client. Sessions recorded by earlier versions have no graphs.
 
 Everything is measured on the host except the client's reports of lost
-packets. **Only unexpected stops** lists failed sessions.
+packets and requests to recover from loss. **Only unexpected stops** lists
+failed sessions.
 
 History is stored on the host in `~/.local/share/moonshine/history.sqlite3`,
 for 90 days and at most 1000 sessions by default. A session's graphs take

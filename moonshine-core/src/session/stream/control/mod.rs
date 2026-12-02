@@ -881,9 +881,11 @@ async fn run_control_loop(
 
 				match control_message {
 					ControlMessage::RequestIdrFrame => {
+						video_handle.counters().record_idr_request();
 						video_handle.request_idr_frame();
 					},
 					ControlMessage::InvalidateReferenceFrames { first, last } => {
+						video_handle.counters().record_reference_invalidation();
 						video_handle.invalidate_reference_frames(first, last);
 					},
 					ControlMessage::StartB => {
@@ -896,6 +898,9 @@ async fn run_control_loop(
 					},
 					ControlMessage::Ping => {
 						peers.keep_alive(peer_id, std::time::Instant::now());
+						if let Some(peer) = host.peer(peer_id) {
+							video_handle.counters().record_rtt(peer.round_trip_time());
+						}
 					},
 					ControlMessage::InputData(event) => {
 						let _ = input_handler.handle_raw_input(event, feedback_tx.clone()).await;

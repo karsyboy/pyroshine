@@ -546,6 +546,10 @@ pub struct StreamStats {
 	/// absent without frames (and from older daemons).
 	#[serde(default)]
 	pub fec: Option<FecStats>,
+	/// Round-trip time, socket waits, host queue drops, client recovery
+	/// requests and audio underruns; absent from older daemons.
+	#[serde(default)]
+	pub network: Option<NetworkStats>,
 }
 
 /// Forward error correction over one statistics window (or a span of them
@@ -570,6 +574,40 @@ pub struct FecStats {
 	pub client_recovered_blocks: u64,
 	/// Blocks that lost more packets than their parity could repair.
 	pub client_unrecoverable_blocks: u64,
+	/// Largest share of one reported block's data the client did not
+	/// receive, in percent: a burst larger than the parity percentage cannot
+	/// be repaired.
+	#[serde(default)]
+	pub client_worst_block_loss_percent: f64,
+	/// Data packets of the reported blocks; with `client_reports`, their
+	/// average size.
+	#[serde(default)]
+	pub client_block_data_packets: u64,
+}
+
+/// The network around the video stream over one statistics window (or a span
+/// of them, or a whole session in its summary).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NetworkStats {
+	/// Round-trip time to the client, ENet's smoothed estimate on the control
+	/// channel, read at the client's pings. Absent without pings.
+	#[serde(default)]
+	pub rtt_avg_ms: Option<f64>,
+	#[serde(default)]
+	pub rtt_max_ms: Option<f64>,
+	/// Times the video socket's send buffer was full, and the time spent
+	/// waiting for room. Waits pace the stream; they lose nothing.
+	pub socket_waits: u64,
+	pub socket_wait_ms: f64,
+	/// Packets the host's network queue dropped (all traffic on the
+	/// interface, read every few seconds).
+	pub host_queue_drops: u64,
+	/// Keyframes and reference-frame invalidations the client requested
+	/// after losing frames.
+	pub idr_requests: u64,
+	pub reference_invalidations: u64,
+	/// Times an application's audio stream ran dry.
+	pub audio_underruns: u64,
 }
 
 /// Activity of the capture GPU over one statistics window. Every reading is
@@ -1051,6 +1089,8 @@ pub struct TimelinePoint {
 	#[serde(default)]
 	pub fec: Option<FecStats>,
 	#[serde(default)]
+	pub network: Option<NetworkStats>,
+	#[serde(default)]
 	pub gpu_busy_percent: Option<f64>,
 	#[serde(default)]
 	pub encoder_busy_percent: Option<f64>,
@@ -1156,6 +1196,11 @@ pub struct PerformanceSummary {
 	/// Parity and the client's loss reports over the session.
 	#[serde(default)]
 	pub fec: Option<FecSummary>,
+	/// Round-trip time (average and highest), and the session's totals of
+	/// socket waits, host queue drops, client recovery requests and audio
+	/// underruns.
+	#[serde(default)]
+	pub network: Option<NetworkStats>,
 }
 
 /// Forward error correction over a whole session.
@@ -1173,6 +1218,15 @@ pub struct FecSummary {
 	/// block was lost for good.
 	pub windows_with_loss: u32,
 	pub windows_with_unrecoverable_loss: u32,
+	/// Largest share of one block the client lost, in percent.
+	#[serde(default)]
+	pub worst_block_loss_percent: f64,
+	/// Average data packets per reported block.
+	#[serde(default)]
+	pub block_data_packets_avg: Option<f64>,
+	/// Streaming time with parity at the configured maximum.
+	#[serde(default)]
+	pub at_max_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
