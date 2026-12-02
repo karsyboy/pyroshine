@@ -11,7 +11,10 @@
 //!
 //! - The [`Recorder`] follows the management session snapshots and statistics
 //!   windows in memory. It produces a row write when a session opens, when
-//!   its client disconnects or resumes, and when it ends.
+//!   its client disconnects or resumes, every [`CHECKPOINT_WINDOWS`] windows
+//!   of streaming (so a session Pyroshine stops during keeps its graphs), and
+//!   when it ends. Each window also extends the session's bounded
+//!   [`Timeline`], stored in its own column and read only for one session.
 //! - Writes go to one writer thread over a bounded channel with `try_send`;
 //!   when the thread is behind (a slow disk), the write is dropped and
 //!   counted, the stream is unaffected.
@@ -33,14 +36,15 @@ use std::time::{Duration, SystemTime};
 
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
-	FindingCount, HistoryEntry, HistoryEvent, HistoryMode, HistoryPage, HistoryStop, HistoryVideo, PerformanceSummary,
-	SessionDetails, SessionPhase, SessionSnapshot, StageSummary, StreamStats,
+	FecSummary, FindingCount, HistoryEntry, HistoryEvent, HistoryMode, HistoryPage, HistoryStop, HistoryVideo,
+	PerformanceSummary, SessionDetails, SessionPhase, SessionSnapshot, StageSummary, StreamStats, TimelinePoint,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use super::telemetry::unix_millis;
+use super::timeline::Timeline;
 
 /// `[history]`: the session history.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -103,6 +107,9 @@ const QUEUE: usize = 64;
 const MAX_EVENTS: usize = 32;
 /// Findings kept per session summary.
 const MAX_FINDINGS: usize = 8;
+/// Statistics windows (about seconds of streaming) between writes of a
+/// running session, so one Pyroshine stops during keeps most of its timeline.
+const CHECKPOINT_WINDOWS: u32 = 120;
 /// Longest a page query may take before the web interface reports it.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const SCHEMA_VERSION: i32 = 1;
@@ -142,6 +149,29 @@ struct Accumulator {
 	encoder_busy: (f64, u32),
 	temperature_max: Option<f64>,
 	findings: BTreeMap<String, FindingCount>,
+	key_frames: u64,
+	source_fps: (f64, u32),
+	captured_frames: u64,
+	composited_frames: u64,
+	samples_dropped: u64,
+	fec: FecTotal,
+}
+
+#[derive(Default)]
+struct FecTotal {
+	/// Windows that reported FEC, frames they covered and their weighted
+	/// percentage.
+	windows: u32,
+	frames: u64,
+	weighted_percent: f64,
+	percent_max: u8,
+	protected_ms: u64,
+	client_reports: u64,
+	client_missing_packets: u64,
+	client_recovered_blocks: u64,
+	client_unrecoverable_blocks: u64,
+	windows_with_loss: u32,
+	windows_with_unrecoverable_loss: u32,
 }
 
 impl Accumulator {
@@ -175,6 +205,34 @@ impl Accumulator {
 			if let Some(temperature) = gpu.temperature_c {
 				self.temperature_max = Some(self.temperature_max.map_or(temperature, |max| max.max(temperature)));
 			}
+		}
+		self.key_frames += stats.key_frames;
+		self.samples_dropped += stats.samples_dropped;
+		if let Some(capture) = &stats.capture {
+			if capture.source_fps > 0.0 {
+				self.source_fps.0 += capture.source_fps;
+				self.source_fps.1 += 1;
+			}
+			if let Some(path) = &capture.path {
+				self.captured_frames += path.direct_frames + path.direct_late_frames + path.composited_frames;
+				self.composited_frames += path.composited_frames;
+			}
+		}
+		if let Some(fec) = &stats.fec {
+			let total = &mut self.fec;
+			total.windows += 1;
+			total.frames += stats.frames;
+			total.weighted_percent += fec.percent_avg * stats.frames as f64;
+			total.percent_max = total.percent_max.max(fec.percent_max);
+			if fec.percent_max > 0 {
+				total.protected_ms += stats.window_ms;
+			}
+			total.client_reports += fec.client_reports;
+			total.client_missing_packets += fec.client_missing_packets;
+			total.client_recovered_blocks += fec.client_recovered_blocks;
+			total.client_unrecoverable_blocks += fec.client_unrecoverable_blocks;
+			total.windows_with_loss += u32::from(fec.client_missing_packets > 0);
+			total.windows_with_unrecoverable_loss += u32::from(fec.client_unrecoverable_blocks > 0);
 		}
 		for finding in &stats.findings {
 			let count = self.findings.entry(finding.id.clone()).or_insert_with(|| FindingCount {
@@ -222,6 +280,26 @@ impl Accumulator {
 			encoder_busy_avg_percent: average(self.encoder_busy),
 			gpu_temperature_max_c: self.temperature_max,
 			findings,
+			key_frames: Some(self.key_frames),
+			source_fps_avg: average(self.source_fps),
+			composited_percent: (self.captured_frames > 0)
+				.then(|| self.composited_frames as f64 * 100.0 / self.captured_frames as f64),
+			samples_dropped: Some(self.samples_dropped),
+			fec: (self.fec.windows > 0).then(|| FecSummary {
+				percent_avg: if self.fec.frames > 0 {
+					self.fec.weighted_percent / self.fec.frames as f64
+				} else {
+					0.0
+				},
+				percent_max: self.fec.percent_max,
+				protected_ms: self.fec.protected_ms,
+				client_reports: self.fec.client_reports,
+				client_missing_packets: self.fec.client_missing_packets,
+				client_recovered_blocks: self.fec.client_recovered_blocks,
+				client_unrecoverable_blocks: self.fec.client_unrecoverable_blocks,
+				windows_with_loss: self.fec.windows_with_loss,
+				windows_with_unrecoverable_loss: self.fec.windows_with_unrecoverable_loss,
+			}),
 		})
 	}
 }
@@ -231,6 +309,25 @@ struct Open {
 	entry: HistoryEntry,
 	phase: SessionPhase,
 	stats: Accumulator,
+	timeline: Timeline,
+	/// Windows since the last write.
+	unsaved_windows: u32,
+}
+
+impl Open {
+	/// A row write of the session as it stands, with its timeline.
+	fn write(&mut self, finished: bool) -> Write {
+		self.unsaved_windows = 0;
+		let timeline = self.timeline.snapshot();
+		Write {
+			key: self.key.clone(),
+			entry: HistoryEntry {
+				timeline: (!timeline.is_empty()).then_some(timeline),
+				..self.entry.clone()
+			},
+			finished,
+		}
+	}
 }
 
 /// Follows session snapshots and statistics; see the module documentation.
@@ -257,7 +354,7 @@ impl Recorder {
 		}
 	}
 
-	fn update(&mut self, details: &SessionDetails, label: Option<String>) {
+	fn update(&mut self, details: &SessionDetails, label: Option<String>, now_ms: u64) {
 		let open = self.open.as_mut().expect("open session");
 		let entry = &mut open.entry;
 		entry.application.clone_from(&details.application.title);
@@ -280,6 +377,7 @@ impl Recorder {
 			hdr: details.requested.hdr,
 		});
 		if let Some(video) = &details.video {
+			let previous = entry.video.take();
 			entry.video = Some(HistoryVideo {
 				codec: video.codec.clone(),
 				codec_label: video.codec_label.clone(),
@@ -292,7 +390,31 @@ impl Recorder {
 				bitrate_bps: video.bitrate_bps,
 				encoder: video.encoder.as_ref().map(|encoder| encoder.backend_label.clone()),
 				gpu: video.encoder.as_ref().map(|encoder| encoder.gpu.clone()),
+				packet_size: Some(video.packet_size),
+				encrypted: Some(video.encrypted),
+				transport: video.transport.clone(),
 			});
+			// A resumed client may negotiate another mode; the entry keeps the
+			// latest, so the change is recorded as an event.
+			if let (Some(before), Some(after)) = (previous, entry.video.as_ref()) {
+				let describe = |video: &HistoryVideo| {
+					format!(
+						"{}×{} @ {} fps, {} {} {}-bit{}, {} Mb/s",
+						video.width,
+						video.height,
+						video.fps,
+						video.codec_label,
+						video.chroma,
+						video.bit_depth,
+						if video.hdr { " HDR" } else { "" },
+						video.bitrate_bps / 1_000_000
+					)
+				};
+				let (from, to) = (describe(&before), describe(after));
+				if from != to {
+					push_event(entry, now_ms, "video_changed", Some(format!("{from} → {to}")));
+				}
+			}
 		}
 		if let Some(audio) = &details.audio {
 			entry.audio_channels = Some(audio.channels);
@@ -326,11 +448,7 @@ impl Recorder {
 		let detail = open.entry.stop.as_ref().map(|stop| stop.message.clone());
 		push_event(&mut open.entry, ended, "stopped", detail);
 		open.entry.performance = open.stats.summary();
-		Some(Write {
-			key: open.key,
-			entry: open.entry,
-			finished: true,
-		})
+		Some(open.write(true))
 	}
 
 	/// Follow a session snapshot. `label` names the client at an address.
@@ -367,13 +485,17 @@ impl Recorder {
 							events: Vec::new(),
 							stop: None,
 							performance: None,
+							server_version: Some(env!("CARGO_PKG_VERSION").into()),
+							timeline: None,
 						},
 						phase: snapshot.phase,
 						stats: Accumulator::default(),
+						timeline: Timeline::new(),
+						unsaved_windows: 0,
 					});
 				}
 				let label = self.record_address.then(|| label(&details.client_address)).flatten();
-				self.update(details, label);
+				self.update(details, label, now_ms);
 				let open = self.open.as_mut().expect("open session");
 				let previous = std::mem::replace(&mut open.phase, snapshot.phase);
 				let mut changed = opened;
@@ -393,11 +515,7 @@ impl Recorder {
 					_ => {},
 				}
 				if changed {
-					writes.push(Write {
-						key: open.key.clone(),
-						entry: open.entry.clone(),
-						finished: false,
-					});
+					writes.push(open.write(false));
 				}
 			},
 			// Teardown in progress: the stop arrives with the next snapshot.
@@ -407,10 +525,17 @@ impl Recorder {
 		writes
 	}
 
-	pub(crate) fn observe_stats(&mut self, stats: &StreamStats) {
-		if let Some(open) = self.open.as_mut().filter(|open| open.entry.epoch == stats.epoch) {
-			open.stats.add(stats);
-		}
+	/// Add a statistics window; returns a checkpoint write every
+	/// [`CHECKPOINT_WINDOWS`] windows.
+	pub(crate) fn observe_stats(&mut self, stats: &StreamStats) -> Option<Write> {
+		let open = self.open.as_mut().filter(|open| open.entry.epoch == stats.epoch)?;
+		open.stats.add(stats);
+		open.timeline.add(stats);
+		open.unsaved_windows += 1;
+		(open.unsaved_windows >= CHECKPOINT_WINDOWS).then(|| {
+			open.entry.performance = open.stats.summary();
+			open.write(false)
+		})
 	}
 }
 
@@ -504,6 +629,13 @@ impl Store {
 				)
 				.map_err(fail)?;
 		}
+		// The timeline column is additive and keeps `user_version` 1, so an
+		// older Pyroshine still opens the database and ignores the column.
+		if connection.prepare("SELECT timeline FROM sessions LIMIT 0").is_err() {
+			connection
+				.execute_batch("ALTER TABLE sessions ADD COLUMN timeline TEXT")
+				.map_err(fail)?;
+		}
 		let _ = connection.pragma_update(None, "journal_mode", "WAL");
 		let _ = connection.pragma_update(None, "synchronous", "NORMAL");
 		Ok(Self {
@@ -547,16 +679,29 @@ impl Store {
 		Ok(open.len())
 	}
 
+	/// Store a write. The timeline goes to its own column; a write without
+	/// one keeps the stored timeline.
 	fn write(&self, write: &Write) -> rusqlite::Result<()> {
-		let record = serde_json::to_string(&write.entry).expect("history entries serialize");
+		let timeline = write
+			.entry
+			.timeline
+			.as_ref()
+			.map(|timeline| serde_json::to_string(timeline).expect("timelines serialize"));
+		let record = serde_json::to_string(&HistoryEntry {
+			timeline: None,
+			..write.entry.clone()
+		})
+		.expect("history entries serialize");
 		self.connection.execute(
-			"INSERT INTO sessions (session_key, started_at_ms, ended_at_ms, record) VALUES (?1, ?2, ?3, ?4)
-			 ON CONFLICT(session_key) DO UPDATE SET ended_at_ms = excluded.ended_at_ms, record = excluded.record",
+			"INSERT INTO sessions (session_key, started_at_ms, ended_at_ms, record, timeline) VALUES (?1, ?2, ?3, ?4, ?5)
+			 ON CONFLICT(session_key) DO UPDATE SET ended_at_ms = excluded.ended_at_ms, record = excluded.record,
+			 timeline = COALESCE(excluded.timeline, timeline)",
 			params![
 				write.key,
 				write.entry.started_at_ms as i64,
 				write.entry.ended_at_ms.map(|at| at as i64),
-				record
+				record,
+				timeline
 			],
 		)?;
 		Ok(())
@@ -573,13 +718,29 @@ impl Store {
 		Ok(())
 	}
 
+	/// One session, with its timeline.
 	fn entry(&self, id: i64) -> rusqlite::Result<Option<HistoryEntry>> {
 		self.connection
-			.query_row("SELECT id, record FROM sessions WHERE id = ?1", params![id], |row| {
-				Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-			})
+			.query_row(
+				"SELECT id, record, timeline FROM sessions WHERE id = ?1",
+				params![id],
+				|row| {
+					Ok((
+						row.get::<_, i64>(0)?,
+						row.get::<_, String>(1)?,
+						row.get::<_, Option<String>>(2)?,
+					))
+				},
+			)
 			.optional()
-			.map(|row| row.and_then(|(id, record)| decode(id, &record)))
+			.map(|row| {
+				row.and_then(|(id, record, timeline)| {
+					decode(id, &record).map(|entry| HistoryEntry {
+						timeline: timeline.and_then(|json| serde_json::from_str::<Vec<TimelinePoint>>(&json).ok()),
+						..entry
+					})
+				})
+			})
 	}
 
 	fn page(&self, limit: u32, before: Option<i64>) -> rusqlite::Result<(u64, Vec<HistoryEntry>)> {
@@ -715,7 +876,8 @@ impl History {
 
 	pub(crate) fn observe_stats(&self, stats: &StreamStats) {
 		if self.commands.is_some() {
-			self.recorder.lock().unwrap().observe_stats(stats);
+			let checkpoint = self.recorder.lock().unwrap().observe_stats(stats);
+			self.submit(checkpoint.into_iter().collect());
 		}
 	}
 
@@ -834,9 +996,12 @@ fn writer(
 									|row| row.get::<_, i64>(0),
 								)
 								.ok();
+							// Announced without its timeline; a page never
+							// carries one.
 							if let Some(id) = stored {
 								on_saved(&HistoryEntry {
 									id,
+									timeline: None,
 									..write.entry.clone()
 								});
 							}
@@ -920,6 +1085,7 @@ mod tests {
 				minimum_fec_packets: 2,
 				max_reference_frames: 1,
 				pyrowave_dialect: None,
+				transport: None,
 				encoder: Some(EncoderDetails {
 					backend: "vulkan_video".into(),
 					backend_label: "Vulkan Video".into(),
@@ -998,6 +1164,7 @@ mod tests {
 				vram_total_bytes: None,
 				processes: Vec::new(),
 			}),
+			fec: None,
 		}
 	}
 
@@ -1168,6 +1335,126 @@ mod tests {
 		assert!(page[0].ended_at_ms.is_some());
 		use std::os::unix::fs::PermissionsExt;
 		assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+	}
+
+	/// The timeline is kept apart from the record: pages never carry it, one
+	/// session does, a write without one keeps it, and a database from before
+	/// timelines gains the column without a new schema version.
+	#[test]
+	fn timelines_are_stored_apart_from_pages() {
+		let directory = tempfile::tempdir().unwrap();
+		let path = directory.path().join("history.sqlite3");
+		Connection::open(&path)
+			.unwrap()
+			.execute_batch(
+				"CREATE TABLE sessions (
+					id INTEGER PRIMARY KEY AUTOINCREMENT,
+					session_key TEXT NOT NULL UNIQUE,
+					started_at_ms INTEGER NOT NULL,
+					ended_at_ms INTEGER,
+					record TEXT NOT NULL
+				 );
+				 PRAGMA user_version = 1;",
+			)
+			.unwrap();
+		let now = SystemTime::now();
+		let store = Store::open(&path, &HistoryConfig::default(), now).unwrap();
+		let version: i32 = store
+			.connection
+			.query_row("PRAGMA user_version", [], |row| row.get(0))
+			.unwrap();
+		assert_eq!(version, 1, "older Pyroshine versions still open the database");
+
+		let mut write = entry(1, unix_millis(now));
+		write.entry.timeline = Some(vec![TimelinePoint {
+			at_ms: 2_000,
+			span_ms: 1_000,
+			windows: 1,
+			frames: 60,
+			..Default::default()
+		}]);
+		store.write(&write).unwrap();
+		let (_, page) = store.page(10, None).unwrap();
+		assert!(page[0].timeline.is_none());
+		let id = page[0].id;
+		assert_eq!(store.entry(id).unwrap().unwrap().timeline.unwrap()[0].frames, 60);
+
+		// Closing an interrupted session rewrites the record without a timeline.
+		write.entry.timeline = None;
+		store.write(&write).unwrap();
+		assert_eq!(store.entry(id).unwrap().unwrap().timeline.unwrap().len(), 1);
+	}
+
+	/// A running session is written every few minutes with its timeline and
+	/// summary so far, the summary covers FEC and the client's loss, and a
+	/// client that resumes in another mode is recorded.
+	#[test]
+	fn streaming_is_checkpointed_with_its_timeline_and_fec() {
+		use moonshine_management::dto::FecStats;
+		let mut recorder = Recorder::new(true);
+		recorder.observe(
+			&snapshot(SessionPhase::Streaming, Some(details(5, true)), None),
+			1_000,
+			no_label,
+		);
+		let mut checkpoints = Vec::new();
+		for second in 1..=u64::from(CHECKPOINT_WINDOWS) * 2 {
+			let protected = second < 10;
+			let lost = second == 3;
+			let mut window = stats(5, 60.0);
+			window.at_ms = 1_000 + second * 1_000;
+			window.fec = Some(FecStats {
+				percent_avg: if protected { 20.0 } else { 0.0 },
+				percent_max: if protected { 20 } else { 0 },
+				client_reports: u64::from(lost),
+				client_missing_packets: u64::from(lost) * 12,
+				client_unrecoverable_blocks: u64::from(lost),
+				..Default::default()
+			});
+			checkpoints.extend(recorder.observe_stats(&window));
+		}
+		assert_eq!(checkpoints.len(), 2);
+		assert!(!checkpoints[0].finished);
+		assert_eq!(
+			checkpoints[0].entry.timeline.as_ref().unwrap().len(),
+			CHECKPOINT_WINDOWS as usize
+		);
+		let performance = checkpoints[1].entry.performance.as_ref().unwrap();
+		let fec = performance.fec.as_ref().unwrap();
+		assert_eq!((fec.percent_max, fec.protected_ms), (20, 9_000));
+		assert!((fec.percent_avg - 20.0 * 9.0 / 240.0).abs() < 1e-9);
+		assert_eq!((fec.client_missing_packets, fec.client_unrecoverable_blocks), (12, 1));
+		assert_eq!((fec.windows_with_loss, fec.windows_with_unrecoverable_loss), (1, 1));
+		assert_eq!(
+			checkpoints[1].entry.server_version.as_deref(),
+			Some(env!("CARGO_PKG_VERSION"))
+		);
+
+		let mut resumed = details(5, true);
+		let video = resumed.video.as_mut().unwrap();
+		(video.width, video.height) = (2560, 1440);
+		recorder.observe(
+			&snapshot(SessionPhase::ClientDisconnected, Some(details(5, true)), None),
+			300_000,
+			no_label,
+		);
+		let writes = recorder.observe(
+			&snapshot(SessionPhase::Streaming, Some(resumed), None),
+			310_000,
+			no_label,
+		);
+		let change = writes[0]
+			.entry
+			.events
+			.iter()
+			.find(|event| event.kind == "video_changed")
+			.unwrap();
+		let detail = change.detail.as_deref().unwrap();
+		assert!(
+			detail.starts_with("1920×1080") && detail.contains("→ 2560×1440"),
+			"{detail}"
+		);
+		assert_eq!(change.at_ms, 310_000);
 	}
 
 	#[test]

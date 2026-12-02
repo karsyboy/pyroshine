@@ -14,6 +14,12 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Added
+
+- **Session history keeps the stream's graphs.** Opening a session in **Logs → Session history** shows the graphs Home shows while streaming, over the whole session: frame latency by stage, bitrate, frame rate, FEC and GPU load. Sessions up to about six minutes keep one point per second; longer ones average neighbouring seconds but keep the slowest frame and every loss report, so a session's graphs stay under about 300 KB. Gaps mark times without a client. A running session is saved every two minutes, so one cut short by a Pyroshine restart keeps most of its graphs. Sessions recorded before this version have no graphs.
+- **FEC and client loss on Home and in the history.** A new graph shows the parity the frames carried each second and marks the seconds in which the client reported blocks that were repaired or lost. Home's video card shows the FEC policy and, for PyroWave, how frames are paced with the known link speeds. The client's loss reports are counted as they arrive on the control stream, not only the ones the encoder sees.
+- **More to troubleshoot with in each session.** A session now records the packet size, encryption, FEC policy, PyroWave pacing and link speeds, the Pyroshine version, a stream mode that changed when the client resumed, and a summary of FEC (average, highest, how long it was on), missing packets with repaired and lost blocks, keyframes, the game's own frame rate and how many frames were composited.
+
 ## [v0.20.1] - 2026-12-02
 
 ### Changed

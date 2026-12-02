@@ -393,6 +393,7 @@ mod tests {
 			capture: Some(capture(60.0)),
 			findings: Vec::new(),
 			gpu: None,
+			fec: None,
 		}
 	}
 

@@ -173,6 +173,11 @@ frame (the frame time the client sees in RTP), summarized as the window's
 frame pacing, and its `CaptureOrigin`: direct export, direct export with late
 layers, or composition and the first `DirectReject` that required it (a fixed
 enum, never a per-frame string), summarized as the window's capture path.
+The FEC percentage each frame's layout carried is summarized as the window's
+`fec`, together with the client's FEC status reports. Those are counted on the
+control stream as they arrive (`fec::ClientFecCounters`, relaxed atomics
+shared through the session manager), and each window reports the difference,
+so it includes reports the encoder never reads.
 
 ## GPU readings
 
@@ -268,9 +273,17 @@ is expensive and holds logs.
 
 `history.rs` keeps a `Recorder` that follows the session
 snapshots and statistics windows in memory and produces a row write when a
-session opens, its client disconnects or resumes, and when it ends (with the
-stop record and a summary of the windows: frame rate, bitrates, drops,
-per-stage averages and worst p95, GPU load and temperature, finding counts).
+session opens, its client disconnects or resumes, every 120 windows of
+streaming, and when it ends (with the stop record and a summary of the
+windows: frame rate, bitrates, FEC and client loss, drops, per-stage averages
+and worst p95, GPU load and temperature, finding counts). Each window also
+extends the session's timeline (`timeline.rs`): at most 360 points; when it
+fills, neighbouring points merge in pairs (never across a gap in streaming)
+and later points cover twice as many windows, keeping sums, extremes and
+weighted averages. The timeline is stored in its own `timeline` column, added
+in place without changing `user_version` so an older Pyroshine still opens the
+database; pages never read it, and a write without one keeps the stored
+timeline.
 Writes go to one writer thread owning SQLite (`history.sqlite3`, bundled
 `rusqlite`) over a bounded channel with `try_send`: a slow disk drops a write
 and counts it; nothing on a management task, let alone a media path, waits for

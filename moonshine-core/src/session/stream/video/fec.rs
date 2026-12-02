@@ -30,6 +30,65 @@ pub(crate) struct FrameFecStatus {
 	pub block_count: u8,
 }
 
+/// Running totals of the client's FEC status reports, for management
+/// telemetry. Counted on the control stream as each report arrives, so the
+/// totals include reports the encoder never sees (it reads only the latest
+/// one per frame). Moonlight reports only blocks that lost packets.
+#[derive(Debug, Default)]
+pub(crate) struct ClientFecCounters {
+	reports: std::sync::atomic::AtomicU64,
+	missing_data_packets: std::sync::atomic::AtomicU64,
+	recovered_blocks: std::sync::atomic::AtomicU64,
+	unrecoverable_blocks: std::sync::atomic::AtomicU64,
+}
+
+/// A reading of [`ClientFecCounters`]; subtract two for a window's counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClientFecTotals {
+	pub reports: u64,
+	pub missing_data_packets: u64,
+	pub recovered_blocks: u64,
+	pub unrecoverable_blocks: u64,
+}
+
+impl ClientFecCounters {
+	pub(crate) fn record(&self, status: &FrameFecStatus) {
+		use std::sync::atomic::Ordering::Relaxed;
+		let missing = status.total_data_packets.saturating_sub(status.received_data_packets);
+		self.reports.fetch_add(1, Relaxed);
+		self.missing_data_packets.fetch_add(u64::from(missing), Relaxed);
+		if missing > 0 {
+			if missing <= status.received_parity_packets {
+				self.recovered_blocks.fetch_add(1, Relaxed);
+			} else {
+				self.unrecoverable_blocks.fetch_add(1, Relaxed);
+			}
+		}
+	}
+
+	pub(crate) fn totals(&self) -> ClientFecTotals {
+		use std::sync::atomic::Ordering::Relaxed;
+		ClientFecTotals {
+			reports: self.reports.load(Relaxed),
+			missing_data_packets: self.missing_data_packets.load(Relaxed),
+			recovered_blocks: self.recovered_blocks.load(Relaxed),
+			unrecoverable_blocks: self.unrecoverable_blocks.load(Relaxed),
+		}
+	}
+}
+
+impl ClientFecTotals {
+	/// Counts since `earlier`.
+	pub(crate) fn since(&self, earlier: &Self) -> Self {
+		Self {
+			reports: self.reports.saturating_sub(earlier.reports),
+			missing_data_packets: self.missing_data_packets.saturating_sub(earlier.missing_data_packets),
+			recovered_blocks: self.recovered_blocks.saturating_sub(earlier.recovered_blocks),
+			unrecoverable_blocks: self.unrecoverable_blocks.saturating_sub(earlier.unrecoverable_blocks),
+		}
+	}
+}
+
 /// Parity controller that raises fast and lowers slowly.
 ///
 /// A block the client could not recover raises protection at once, to the
