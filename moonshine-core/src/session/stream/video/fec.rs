@@ -30,6 +30,150 @@ pub(crate) struct FrameFecStatus {
 	pub block_count: u8,
 }
 
+/// Keeps automatic parity inside the stream's bitrate. The encoder's budget
+/// shrinks by the parity's share, so video plus parity stay at the bitrate
+/// the client asked for instead of adding to it: parity on a link that is
+/// already full would cause the loss it is meant to repair.
+///
+/// The budget follows a parity raise at once, holds for [`Self::HOLD`] after
+/// the last raise, then recovers [`Self::STEP`] points per [`Self::STEP_INTERVAL`].
+/// Loss tends to come back in bursts, so the picture stays at one quality
+/// through a lossy stretch instead of pumping with each parity change. A
+/// clean link keeps automatic parity at zero and the encoder at the full
+/// bitrate.
+#[derive(Debug)]
+pub(crate) struct ParityBudget {
+	percent: u8,
+	raised_at: Option<std::time::Instant>,
+	stepped_at: Option<std::time::Instant>,
+}
+
+impl ParityBudget {
+	const HOLD: std::time::Duration = std::time::Duration::from_secs(10);
+	const STEP: u8 = 2;
+	const STEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+	pub(crate) fn new() -> Self {
+		Self {
+			percent: 0,
+			raised_at: None,
+			stepped_at: None,
+		}
+	}
+
+	/// The parity share the encoder budgets for.
+	pub(crate) fn percent(&self) -> u8 {
+		self.percent
+	}
+
+	/// Follow the controller's current `parity`; returns the new budget
+	/// percentage when it changed.
+	pub(crate) fn update(&mut self, parity: u8, now: std::time::Instant) -> Option<u8> {
+		if parity > self.percent {
+			self.percent = parity;
+			self.raised_at = Some(now);
+			self.stepped_at = Some(now);
+			return Some(parity);
+		}
+		let held = self
+			.raised_at
+			.is_none_or(|raised| now.saturating_duration_since(raised) >= Self::HOLD);
+		let due = self
+			.stepped_at
+			.is_none_or(|stepped| now.saturating_duration_since(stepped) >= Self::STEP_INTERVAL);
+		if parity < self.percent && held && due {
+			self.percent = self.percent.saturating_sub(Self::STEP).max(parity);
+			self.stepped_at = Some(now);
+			return Some(self.percent);
+		}
+		None
+	}
+
+	/// Start over for a resumed client, whose controller starts over too.
+	pub(crate) fn reset(&mut self) {
+		*self = Self::new();
+	}
+
+	/// The encoder's share of `bitrate` when `percent` parity rides on top.
+	pub(crate) fn video_bitrate(bitrate: usize, percent: u8) -> usize {
+		let video = bitrate as u128 * 100 / (100 + u128::from(percent));
+		usize::try_from(video).unwrap_or(usize::MAX)
+	}
+}
+
+/// The encoder's side of [`ParityBudget`]: follows the parity level the
+/// packet consumer's [`FecController`] publishes ([`Self::level`]) and the
+/// stream's bitrate, and says when the encoder's own bitrate should change.
+/// Only automatic FEC is budgeted; with fixed or no FEC the encoder keeps the
+/// stream's bitrate.
+#[derive(Debug)]
+pub(crate) struct EncoderBudget {
+	budget: Option<ParityBudget>,
+	level: std::sync::Arc<std::sync::atomic::AtomicU8>,
+	cap: u64,
+	stale: bool,
+}
+
+impl EncoderBudget {
+	/// `initial_parity` is where the consumer's controller starts, so the
+	/// first frames are already budgeted for it.
+	pub(crate) fn new(mode: FecMode, initial_parity: u8, cap: u64) -> Self {
+		Self {
+			budget: (mode == FecMode::Auto).then(ParityBudget::new),
+			level: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(initial_parity)),
+			cap,
+			stale: true,
+		}
+	}
+
+	/// Where the packet consumer publishes its controller's parity, once per
+	/// frame.
+	pub(crate) fn level(&self) -> std::sync::Arc<std::sync::atomic::AtomicU8> {
+		self.level.clone()
+	}
+
+	pub(crate) fn enabled(&self) -> bool {
+		self.budget.is_some()
+	}
+
+	/// The stream's bitrate changed (a live request, a resume, a rollback);
+	/// the encoder was given `cap` and needs its budget again.
+	pub(crate) fn set_cap(&mut self, cap: u64) {
+		self.cap = cap;
+		self.stale = true;
+	}
+
+	/// A resumed client's controller starts over; so does the budget.
+	pub(crate) fn restart(&mut self, cap: u64) {
+		if let Some(budget) = self.budget.as_mut() {
+			budget.reset();
+		}
+		self.set_cap(cap);
+	}
+
+	/// The bitrate to give the encoder now, when it should change.
+	pub(crate) fn poll(&mut self, now: std::time::Instant) -> Option<u64> {
+		let budget = self.budget.as_mut()?;
+		let changed = budget
+			.update(self.level.load(std::sync::atomic::Ordering::Relaxed), now)
+			.is_some();
+		if !changed && !self.stale {
+			return None;
+		}
+		self.stale = false;
+		let cap = usize::try_from(self.cap).unwrap_or(usize::MAX);
+		Some(ParityBudget::video_bitrate(cap, budget.percent()) as u64)
+	}
+
+	pub(crate) fn percent(&self) -> u8 {
+		self.budget.as_ref().map_or(0, ParityBudget::percent)
+	}
+
+	pub(crate) fn cap(&self) -> u64 {
+		self.cap
+	}
+}
+
 /// Parity controller that raises fast and lowers slowly.
 ///
 /// A block the client could not recover raises protection at once, to the
@@ -306,6 +450,93 @@ mod tests {
 		for n in from..=to {
 			controller.tick(start + SECOND * n);
 		}
+	}
+
+	/// Parity stays inside the bitrate: the encoder's share drops at once
+	/// when parity rises, holds through a lossy stretch, then recovers in
+	/// small steps.
+	#[test]
+	fn the_parity_budget_drops_at_once_and_recovers_slowly() {
+		assert_eq!(ParityBudget::video_bitrate(700_000_000, 0), 700_000_000);
+		assert_eq!(ParityBudget::video_bitrate(700_000_000, 20), 583_333_333);
+		assert_eq!(ParityBudget::video_bitrate(1_200_000_000, 20), 1_000_000_000);
+
+		let start = Instant::now();
+		let mut budget = ParityBudget::new();
+		assert_eq!(budget.update(0, start), None, "a clean link keeps the full bitrate");
+		assert_eq!(budget.update(15, start), Some(15));
+		assert_eq!(
+			budget.update(20, start + SECOND),
+			Some(20),
+			"a further raise applies at once"
+		);
+
+		// The controller already lowered parity; the budget holds for ten
+		// seconds after the last raise.
+		for second in 2..=10 {
+			assert_eq!(budget.update(5, start + SECOND * second), None);
+		}
+		assert_eq!(budget.update(5, start + SECOND * 11), Some(18));
+		assert_eq!(
+			budget.update(5, start + SECOND * 11 + SECOND / 2),
+			None,
+			"one step per second"
+		);
+		assert_eq!(budget.update(5, start + SECOND * 12), Some(16));
+		// Never below the parity still in use.
+		for second in 13..=30 {
+			budget.update(5, start + SECOND * second);
+		}
+		assert_eq!(budget.percent(), 5);
+		// A raise during the recovery holds again.
+		assert_eq!(budget.update(12, start + SECOND * 31), Some(12));
+		assert_eq!(budget.update(0, start + SECOND * 35), None);
+
+		budget.reset();
+		assert_eq!(budget.percent(), 0);
+	}
+
+	/// Every encoder follows the published parity through one helper: only
+	/// automatic FEC is budgeted, the first frames are budgeted for the
+	/// starting parity, and a new bitrate or a resume applies the budget
+	/// again.
+	#[test]
+	fn the_encoder_budget_follows_the_published_parity_and_bitrate() {
+		use std::sync::atomic::Ordering::Relaxed;
+		let start = Instant::now();
+		let mut fixed = EncoderBudget::new(FecMode::Fixed, 20, 100_000_000);
+		assert!(!fixed.enabled());
+		assert_eq!(fixed.poll(start), None, "fixed parity rides on top, as before");
+
+		let mut budget = EncoderBudget::new(FecMode::Auto, 0, 100_000_000);
+		assert_eq!(
+			budget.poll(start),
+			Some(100_000_000),
+			"the first frames get the full bitrate"
+		);
+		assert_eq!(budget.poll(start), None);
+		budget.level().store(25, Relaxed);
+		assert_eq!(budget.poll(start + SECOND), Some(80_000_000));
+		assert_eq!(budget.percent(), 25);
+
+		// A live bitrate change: the encoder was given the new bitrate and
+		// needs its budget again.
+		budget.set_cap(60_000_000);
+		assert_eq!(budget.poll(start + SECOND * 2), Some(48_000_000));
+		assert_eq!(budget.cap(), 60_000_000);
+
+		// A resumed client starts over from the controller's level.
+		budget.level().store(0, Relaxed);
+		budget.restart(60_000_000);
+		assert_eq!(budget.poll(start + SECOND * 3), Some(60_000_000));
+		assert_eq!(budget.percent(), 0);
+
+		let mut started_high = EncoderBudget::new(FecMode::Auto, 20, 120_000_000);
+		assert_eq!(
+			started_high.poll(start),
+			Some(100_000_000),
+			"budgeted from the first frame"
+		);
 	}
 
 	#[test]

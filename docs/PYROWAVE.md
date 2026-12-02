@@ -266,7 +266,22 @@ raises protection before the next frame, `fec_percentage = 0` is a practical
 starting point for PyroWave; each point of parity lengthens every frame's send
 by that share. A resumed client starts again from `fec_percentage`. Changes
 are clamped to the configured range and take effect at the next frame
-boundary. On a known Ethernet link, automatic PyroWave parity is
+boundary.
+
+Automatic parity stays inside the stream's bitrate, for every codec: the
+encoder's bitrate shrinks by the parity's share (the bitrate × 100 /
+(100 + parity)), so video plus parity stay at the bitrate the client asked
+for. PyroWave resizes its frame budget; Vulkan Video, VA-API and NVENC change
+their CBR target from the next frame without a keyframe, as a live bitrate
+request does. Parity added on top would load a link that may already be full, causing
+the loss it is meant to repair. The budget follows a parity raise at once,
+holds for 10 seconds after the last raise and then recovers 2 points per
+second, so the picture keeps one quality through a lossy stretch instead of
+changing with every parity step. A clean link keeps automatic parity, and so
+the budget, at zero; wired streams encode at the full bitrate. The bitrate
+reported to the client, and the one PyroWave frames are paced at, stay the
+stream's. Fixed parity (`fec_mode = "fixed"`) still adds parity on top of the
+bitrate. Packet headers are not part of the budget. On a known Ethernet link, automatic PyroWave parity is
 also capped at the headroom the link leaves beside the video bitrate (never
 below `fec_min_percentage`): parity the link cannot carry is dropped together
 with the data it protects. A stream at the link's full bitrate therefore runs
