@@ -249,15 +249,24 @@ fec_max_percentage = 25
 The default mode is `fixed`, preserving existing configurations that only set
 `fec_percentage`. `off` emits exactly zero parity and overrides Moonlight's
 minimum-parity request. `fixed` retains that minimum for small frames. `auto`
-consumes Moonlight's existing Sunshine `SS_FRAME_FEC_STATUS` feedback, raises
-protection after persistent/recovered loss (more quickly after unrecoverable
-blocks), and decays slowly after sustained clean windows. Moonlight reports
-only frames that lost packets, so a sample window ends after 120 reports or one
-second, whichever comes first, and a second without reports is a clean window;
-a resumed client starts again from `fec_percentage`. Changes are clamped
-to the configured range and take effect only at a subsequent frame boundary.
-The PyroWave policy decays clean-link protection sooner because every frame is
-independently decodable. On a known Ethernet link, automatic PyroWave parity is
+consumes Moonlight's existing Sunshine `SS_FRAME_FEC_STATUS` feedback. A block
+the client could not recover raises protection as soon as its report arrives,
+to the share of the block's data that was lost plus half again, and by a
+further step (5 points for PyroWave, 4 otherwise) when that frame already
+carried the current level; frames sent before a raise report the older level
+and do not raise it again. Recovered loss adds one or two points at the end of
+a sample window. Moonlight reports only frames that lost packets, so a sample
+window ends after 120 reports or one second, whichever comes first, and a
+second without reports is a clean window. After any loss, protection holds
+for 5 seconds (PyroWave) or 10 seconds (other codecs) before clean windows
+lower it: PyroWave sheds a quarter of its protection above the minimum every
+clean window, because every frame is independently decodable, and other codecs
+lose one point per five clean windows. Because the first unrecoverable block
+raises protection before the next frame, `fec_percentage = 0` is a practical
+starting point for PyroWave; each point of parity lengthens every frame's send
+by that share. A resumed client starts again from `fec_percentage`. Changes
+are clamped to the configured range and take effect at the next frame
+boundary. On a known Ethernet link, automatic PyroWave parity is
 also capped at the headroom the link leaves beside the video bitrate (never
 below `fec_min_percentage`): parity the link cannot carry is dropped together
 with the data it protects. A stream at the link's full bitrate therefore runs

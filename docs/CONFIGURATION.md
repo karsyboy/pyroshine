@@ -224,7 +224,7 @@ is moved aside (`history.sqlite3.corrupt-<time>`) and a new one started.
 | --- | --- | --- |
 | `port` | integer, `47998` | Video listener port (UDP). |
 | `fec_percentage` | integer (0–255), `20` | Parity protection as a percentage of data packets in fixed mode; initial percentage in auto mode. Actual wire protection depends on packet counts and protocol limits. |
-| `fec_mode` | string, `"fixed"` | `off` disables parity, including client-requested minimums; `fixed` uses the configured percentage; `auto` adjusts from client FEC status feedback. Without feedback, auto retains its initial value. |
+| `fec_mode` | string, `"fixed"` | `off` disables parity, including client-requested minimums; `fixed` uses the configured percentage; `auto` raises parity as soon as the client reports a block it could not recover, holds it for a few seconds after loss, and lowers it on a clean link (see [FEC policy](PYROWAVE.md#fec-policy)). |
 | `fec_min_percentage` | integer (0–255), `0` | Lower bound for auto FEC. |
 | `fec_max_percentage` | integer (0–255), `25` | Upper bound for auto FEC. Use a value at least as large as the minimum; the controller raises a smaller maximum to the minimum. |
 | `pyrowave_queue` | string, `"auto"` | Queue selection and global priority for PyroWave. `"auto"` and `"graphics"` select graphics at normal (`MEDIUM`) priority. `"compute"` requests the async compute queue at `HIGH` global priority, which needs `CAP_SYS_NICE` on AMD; without it, compute runs at normal priority, and the library falls back to graphics when compute is unavailable. |
