@@ -14,6 +14,10 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Changed
+
+- **Automatic FEC no longer pushes the stream above its bitrate.** Parity used to ride on top of the bitrate the client asked for, so a 700 Mb/s PyroWave stream sent about 870 Mb/s while FEC was at 20 %, adding load to a link that might already be losing packets. With `fec_mode = "auto"`, every encoder (PyroWave, and H.264, HEVC and AV1 on Vulkan Video, VA-API and NVENC) now makes room for the parity instead: video plus parity stay at the bitrate. The encoder's share drops as soon as parity rises, holds for 10 seconds, then recovers gradually, so the picture stays steady through a lossy stretch; the conventional encoders change their target without a keyframe. On a clean link parity stays at 0 % and the encoder keeps the full bitrate, so wired streams are unchanged. Fixed FEC still adds parity on top.
+
 ### Added
 
 - **Session history keeps the stream's graphs.** Opening a session in **Logs → Session history** shows the graphs Home shows while streaming, over the whole session: frame latency by stage, bitrate, frame rate, FEC and GPU load. Sessions up to about six minutes keep one point per second; longer ones average neighbouring seconds but keep the slowest frame and every loss report, so a session's graphs stay under about 300 KB. Gaps mark times without a client. A running session is saved every two minutes, so one cut short by a Pyroshine restart keeps most of its graphs. Sessions recorded before this version have no graphs.

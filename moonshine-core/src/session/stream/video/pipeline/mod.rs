@@ -32,7 +32,7 @@ use crate::session::lifecycle::{StartWaiter, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
 
 use crate::session::stream::video::diagnostics::PipelineWindow;
-use crate::session::stream::video::fec::{FecController, FrameFecStatus};
+use crate::session::stream::video::fec::{EncoderBudget, FecController, FrameFecStatus};
 use crate::session::stream::video::gso_socket::duration_micros_u64;
 use crate::session::stream::video::packetizer::{FrameType, Packetizer};
 use crate::session::stream::video::pyrowave::{
@@ -638,6 +638,7 @@ async fn run_pyrowave_packet_consumer(
 	ctx: VideoStreamContext,
 	config: VideoStreamConfig,
 	mut fec_feedback_rx: watch::Receiver<FrameFecStatus>,
+	parity_level: Arc<std::sync::atomic::AtomicU8>,
 ) -> Result<(), String> {
 	let mut frame_number = 0u32;
 	let mut sequence_number = 0u32;
@@ -682,6 +683,8 @@ async fn run_pyrowave_packet_consumer(
 			fec_controller.observe(*fec_feedback_rx.borrow_and_update());
 		}
 		fec_controller.tick(std::time::Instant::now());
+		// The encoder budgets the next frames for this parity (ParityBudget).
+		parity_level.store(fec_controller.percentage(), std::sync::atomic::Ordering::Relaxed);
 		let (encoded, target, is_replay) = match msg {
 			PyroWaveConsumerMessage::PacingBitrate(bitrate) => {
 				fec_controller.limit_max(link_fec_ceiling(bitrate));
@@ -936,6 +939,7 @@ async fn run_packet_consumer(
 	config: VideoStreamConfig,
 	mut fec_feedback_rx: watch::Receiver<FrameFecStatus>,
 	authorization_rx: crate::session::AuthorizationReceiver,
+	parity_level: Arc<std::sync::atomic::AtomicU8>,
 ) -> Result<(), String> {
 	let mut failures = FailurePolicy::default();
 	let mut logged_padding = false;
@@ -966,6 +970,8 @@ async fn run_packet_consumer(
 			fec_controller.observe(*fec_feedback_rx.borrow_and_update());
 		}
 		fec_controller.tick(std::time::Instant::now());
+		// The encoder budgets the next frames for this parity (EncoderBudget).
+		parity_level.store(fec_controller.percentage(), std::sync::atomic::Ordering::Relaxed);
 		let (frame_context, future, credit) = match msg {
 			ConsumerMessage::ResetCounters(EpochActivation { generation, applied }) => {
 				frame_number = 0;
@@ -2016,6 +2022,10 @@ impl VideoPipelineInner {
 			self.config.fec_max_percentage,
 		));
 		let link_bitrate = self.config.pyrowave_link_bitrate(ctx);
+		// Automatic parity rides inside the bitrate: the consumer's controller
+		// publishes its level, and the encoder's budget makes room for it.
+		let mut parity_budget =
+			EncoderBudget::new(self.config.fec_mode, fec_controller.percentage(), ctx.bitrate as u64);
 		tracing::info!(
 			codec = "PyroWave",
 			dialect = ?ctx.pyrowave_dialect,
@@ -2050,7 +2060,9 @@ impl VideoPipelineInner {
 				"Requested PyroWave bitrate provides a suspiciously low per-frame quality budget"
 			);
 		}
-		if fec_controller.percentage() >= 10 {
+		// Automatic parity fits inside the bitrate (ParityBudget); fixed parity
+		// rides on top of it.
+		if !parity_budget.enabled() && fec_controller.percentage() >= 10 {
 			let estimated_fec_bps = ctx.bitrate.saturating_mul(fec_controller.percentage() as usize) / 100;
 			tracing::warn!(
 				encoded_bitrate_bps = ctx.bitrate,
@@ -2102,6 +2114,7 @@ impl VideoPipelineInner {
 				ctx.clone(),
 				self.config.clone(),
 				fec_feedback_rx,
+				parity_budget.level(),
 			)),
 		);
 		// Counts epochs, so a completion of an older epoch cannot apply a rate
@@ -2164,6 +2177,7 @@ impl VideoPipelineInner {
 				let requested = (rate.requested() as usize).min(link_bitrate.unwrap_or(usize::MAX));
 				match encoder.set_bitrate(requested, ctx.fps) {
 					Ok(accepted) => {
+						parity_budget.set_cap(accepted as u64);
 						// Ordered ahead of the next batch, which is the first one
 						// encoded with this budget.
 						if frame_ctx_tx
@@ -2200,6 +2214,7 @@ impl VideoPipelineInner {
 				pending_rate = None;
 				pending_rate_assigned = false;
 				encoder.set_bitrate(ctx.bitrate, ctx.fps)?;
+				parity_budget.restart(ctx.bitrate as u64);
 				tracing::info!("Reset PyroWave counters and activated resumed video epoch");
 				resend_last = true;
 			}
@@ -2212,6 +2227,17 @@ impl VideoPipelineInner {
 			// PyroWave has no inter-frame references; loss reports require no
 			// encoder-state invalidation. Drain the channel so it cannot lag.
 			while invalidate_request_rx.try_recv().is_ok() {}
+			if let Some(video) = parity_budget.poll(std::time::Instant::now()) {
+				match encoder.set_bitrate(usize::try_from(video).unwrap_or(usize::MAX), ctx.fps) {
+					Ok(applied) => tracing::debug!(
+						bitrate_bps = parity_budget.cap(),
+						parity_percentage = parity_budget.percent(),
+						video_bitrate_bps = applied,
+						"Video budget leaves room for automatic FEC"
+					),
+					Err(error) => tracing::warn!(%error, "Cannot fit automatic FEC inside the video bitrate"),
+				}
+			}
 
 			// No captures while no client can receive them (PERF-001), and no
 			// client buffers held for them either.
@@ -2465,9 +2491,21 @@ impl VideoPipelineInner {
 		let credit_limit = conventional_credit_limit();
 		let credit_wake = Arc::new(super::shard_batch::CreditWake::default());
 		let (frame_ctx_tx, frame_ctx_rx) = mpsc::channel::<ConsumerMessage>(MAX_FRAMES_IN_FLIGHT + 2);
+		// Automatic parity rides inside the bitrate: the consumer's controller
+		// publishes its level, and the encoder's budget makes room for it.
+		let initial_parity = FecController::new(
+			self.config.fec_mode,
+			self.config.fec_percentage,
+			self.config.fec_min_percentage,
+			self.config.fec_max_percentage,
+			false,
+		)
+		.percentage();
+		let mut parity_budget = EncoderBudget::new(self.config.fec_mode, initial_parity, ctx.bitrate as u64);
 		let consumer = ConsumerTask::new(runtime, {
 			let ctx = self.context.clone();
 			let config = self.config.clone();
+			let parity_level = parity_budget.level();
 			let fec_feedback_rx = self.fec_feedback_rx.clone();
 			let authorization_rx = self.authorization_rx.clone();
 			let in_flight = in_flight.clone();
@@ -2488,6 +2526,7 @@ impl VideoPipelineInner {
 				config,
 				fec_feedback_rx,
 				authorization_rx,
+				parity_level,
 			))
 		});
 
@@ -2535,6 +2574,7 @@ impl VideoPipelineInner {
 		let mut installed_rate = encoder
 			.set_bitrate(ctx.bitrate.try_into().map_err(|_| "bitrate exceeds u32")?)
 			.map_err(|e| e.to_string())?;
+		parity_budget.set_cap(u64::from(installed_rate));
 		let mut pending_rate: Option<super::rate::PendingRate> = None;
 		let mut submitted_count: u64 = 0;
 		let mut frame_number_base: u64 = 0;
@@ -2595,6 +2635,7 @@ impl VideoPipelineInner {
 				installed_rate = encoder
 					.set_bitrate(ctx.bitrate.try_into().map_err(|_| "bitrate exceeds u32")?)
 					.map_err(|e| e.to_string())?;
+				parity_budget.restart(u64::from(installed_rate));
 				submitted_count = encoder.next_display_order();
 				frame_number_base = submitted_count;
 				last_invalidation = None;
@@ -2611,8 +2652,22 @@ impl VideoPipelineInner {
 						}
 						rate.stage(accepted);
 						pending_rate = Some(rate);
+						parity_budget.set_cap(u64::from(accepted));
 					},
 					Err(error) => rate.finish(super::rate::RateState::Failed, None, Some(error.to_string())),
+				}
+			}
+			// The rate reported to the client stays the stream's bitrate; only
+			// the encoder's share of it makes room for automatic parity.
+			if let Some(video) = parity_budget.poll(std::time::Instant::now()) {
+				match encoder.set_bitrate(u32::try_from(video).unwrap_or(u32::MAX)) {
+					Ok(applied) => tracing::debug!(
+						bitrate_bps = parity_budget.cap(),
+						parity_percentage = parity_budget.percent(),
+						video_bitrate_bps = applied,
+						"Video budget leaves room for automatic FEC"
+					),
+					Err(error) => tracing::warn!(%error, "Cannot fit automatic FEC inside the video bitrate"),
 				}
 			}
 
@@ -2775,6 +2830,7 @@ impl VideoPipelineInner {
 								if let Some(rate) = pending_rate.take() {
 									rate.finish(super::rate::RateState::Failed, None, Some(e.to_string()));
 									encoder.set_bitrate(installed_rate).map_err(|error| error.to_string())?;
+									parity_budget.set_cap(u64::from(installed_rate));
 								}
 								// The IDR stays pending and is retried on the next frame.
 								apply_failure(&mut failures, &encoder_failure(EncodeStage::Submit, &e), None)?;
@@ -3214,6 +3270,7 @@ impl VideoPipelineInner {
 						if let Some(rate) = pending_rate.take() {
 							rate.finish(super::rate::RateState::Failed, None, Some(e.to_string()));
 							encoder.set_bitrate(installed_rate).map_err(|error| error.to_string())?;
+							parity_budget.set_cap(u64::from(installed_rate));
 						}
 						// The input was converted but never encoded: re-anchor the
 						// reference chain with an IDR on the next frame.
@@ -3338,6 +3395,7 @@ mod tests {
 						.unwrap(),
 				)
 				.1,
+				Default::default(),
 			));
 			let (applied, mut waiting) = tokio::sync::oneshot::channel();
 			consumer_tx
