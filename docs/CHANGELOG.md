@@ -14,6 +14,8 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+## [v0.20.1] - 2026-12-02
+
 ### Changed
 
 - **Automatic FEC raises protection as soon as a block is lost, so a stream can start without parity.** With `fec_mode = "auto"`, a block the client could not recover used to raise parity by 5 points only at the end of a one-second window, so a stream that started at 0% lost frames for several seconds before it was protected. Now the client's report raises parity before the next frame, to the share of the block that was lost plus half again. Protection then holds for 5 seconds after loss (10 for H.264, HEVC and AV1) instead of starting to fall at once. On a clean PyroWave link it falls by a quarter each second instead of one point every two seconds, so 20% reaches 0% in about ten seconds instead of forty. `fec_percentage = 0` is now a practical starting point for PyroWave: on a 1 Gb/s stream, 20% parity added about 1 ms to every frame's send. Checked with the controller's unit tests; not yet tested against a real lossy link.
