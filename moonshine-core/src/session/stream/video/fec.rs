@@ -30,8 +30,14 @@ pub(crate) struct FrameFecStatus {
 	pub block_count: u8,
 }
 
-/// Deliberately small step controller. Decisions are made only after a complete
-/// sample window and are consumed by the packetizer at the next frame boundary.
+/// Parity controller that raises fast and lowers slowly.
+///
+/// A block the client could not recover raises protection at once, to the
+/// share of the block that was lost plus half again, so a stream may start
+/// with little or no parity. Recovered loss raises it in small steps at the
+/// end of a sample window. Any loss holds the level for [`Self::hold`] before
+/// clean windows lower it again. The packetizer reads the level at the next
+/// frame boundary.
 pub(crate) struct FecController {
 	mode: FecMode,
 	current: u8,
@@ -54,11 +60,23 @@ pub(crate) struct FecController {
 	last_serial: u64,
 	pyrowave: bool,
 	last_max_warning: Option<std::time::Instant>,
+	/// Protection is not lowered before this instant: the client lost
+	/// packets recently.
+	hold_until: Option<std::time::Instant>,
 }
 
 impl FecController {
 	const REPORTS_PER_WINDOW: u32 = 120;
 	const WINDOW_DURATION: std::time::Duration = std::time::Duration::from_secs(1);
+
+	/// How long protection stays put after the client reported loss. Loss
+	/// comes in bursts; lowering parity between two bursts of one congested
+	/// period would leave the second unprotected.
+	fn hold(&self) -> std::time::Duration {
+		// A frame PyroWave loses is one frame; a predictive codec's loss
+		// corrupts every frame up to the next keyframe, so it holds longer.
+		std::time::Duration::from_secs(if self.pyrowave { 5 } else { 10 })
+	}
 
 	pub(crate) fn new(mode: FecMode, configured: u8, min: u8, max: u8, pyrowave: bool) -> Self {
 		let max = max.max(min);
@@ -83,6 +101,7 @@ impl FecController {
 			last_serial: 0,
 			pyrowave,
 			last_max_warning: None,
+			hold_until: None,
 		}
 	}
 
@@ -109,6 +128,10 @@ impl FecController {
 	}
 
 	pub(crate) fn observe(&mut self, report: FrameFecStatus) {
+		self.observe_at(report, std::time::Instant::now());
+	}
+
+	fn observe_at(&mut self, report: FrameFecStatus, now: std::time::Instant) {
 		if self.mode != FecMode::Auto || report.serial == 0 || report.serial == self.last_serial {
 			return;
 		}
@@ -118,14 +141,44 @@ impl FecController {
 		self.window_reports += 1;
 		self.window_missing_data += missing_data;
 		if missing_data > 0 {
+			self.hold_until = Some(now + self.hold());
 			if missing_data <= usable_parity {
 				self.window_recovered_blocks += 1;
 			} else {
 				self.window_unrecoverable_blocks += 1;
+				self.raise_for_lost_block(&report, missing_data);
 			}
 		}
 		if self.window_reports >= Self::REPORTS_PER_WINDOW {
-			self.finish_window();
+			self.finish_window_at(now);
+		}
+	}
+
+	/// Raise protection at once for a block the client could not recover: to
+	/// the share of its data that was lost plus half again, and by a further
+	/// step when the frame already carried the current level. Frames sent
+	/// before an earlier raise still report the older level and do not
+	/// escalate again.
+	fn raise_for_lost_block(&mut self, report: &FrameFecStatus, missing_data: u32) {
+		let total_data = u32::from(report.total_data_packets).max(1);
+		let lost = (missing_data * 100).div_ceil(total_data);
+		let target = lost.saturating_add(lost.div_ceil(2)).min(u32::from(u8::MAX)) as u8;
+		let previous = self.current;
+		let mut raised = self.current.max(target);
+		if report.fec_percentage >= self.current {
+			raised = raised.max(self.current.saturating_add(if self.pyrowave { 5 } else { 4 }));
+		}
+		self.current = raised.clamp(self.min, self.max);
+		self.clean_windows = 0;
+		if self.current != previous {
+			tracing::info!(
+				previous_fec_percentage = previous,
+				effective_fec_percentage = self.current,
+				missing_data_packets = missing_data,
+				total_data_packets = report.total_data_packets,
+				frame_fec_percentage = report.fec_percentage,
+				"Raised automatic video FEC after an unrecoverable block"
+			);
 		}
 	}
 
@@ -145,6 +198,7 @@ impl FecController {
 			self.current = self.initial.clamp(self.min, self.max);
 		}
 		self.clean_windows = 0;
+		self.hold_until = None;
 		self.restart_window(now);
 	}
 
@@ -155,10 +209,6 @@ impl FecController {
 		self.window_recovered_blocks = 0;
 		self.window_unrecoverable_blocks = 0;
 		self.window_started = now;
-	}
-
-	fn finish_window(&mut self) {
-		self.finish_window_at(std::time::Instant::now());
 	}
 
 	fn finish_window_at(&mut self, now: std::time::Instant) {
@@ -172,7 +222,7 @@ impl FecController {
 			"Video FEC feedback window"
 		);
 		if self.window_unrecoverable_blocks > 0 {
-			self.current = self.current.saturating_add(if self.pyrowave { 5 } else { 4 });
+			// Already raised when the report arrived.
 			self.clean_windows = 0;
 		} else if self.window_recovered_blocks >= 3 || self.window_missing_data >= 6 {
 			self.current = self.current.saturating_add(2);
@@ -180,13 +230,21 @@ impl FecController {
 		} else if self.window_recovered_blocks > 0 || self.window_missing_data > 0 {
 			self.current = self.current.saturating_add(1);
 			self.clean_windows = 0;
+		} else if self.hold_until.is_some_and(|until| now < until) {
+			self.clean_windows = 0;
 		} else {
 			self.clean_windows = self.clean_windows.saturating_add(1);
-			// Intra-only PyroWave can tolerate an isolated dropped frame, so its
-			// clean-link overhead decays sooner than predictive codecs.
-			let clean_windows_before_decay = if self.pyrowave { 2 } else { 5 };
+			// Intra-only PyroWave tolerates an isolated dropped frame: after the
+			// hold it sheds a quarter of its protection above the minimum every
+			// clean window (20% reaches 0% in about ten seconds). Predictive
+			// codecs keep lowering one point per five clean windows.
+			let (clean_windows_before_decay, step) = if self.pyrowave {
+				(1, (self.current.saturating_sub(self.min) / 4).max(1))
+			} else {
+				(5, 1)
+			};
 			if self.clean_windows >= clean_windows_before_decay {
-				self.current = self.current.saturating_sub(1);
+				self.current = self.current.saturating_sub(step);
 				self.clean_windows = 0;
 			}
 		}
@@ -220,36 +278,33 @@ impl FecController {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::time::{Duration, Instant};
 
-	#[test]
-	fn limit_max_bounds_automatic_parity_within_the_configured_range() {
-		let mut fec = FecController::new(FecMode::Auto, 20, 2, 25, true);
-		fec.limit_max(5);
-		assert_eq!(fec.percentage(), 5);
-		for serial in 1..=FecController::REPORTS_PER_WINDOW as u64 {
-			fec.observe(report(serial, 10, 0));
-		}
-		assert_eq!(fec.percentage(), 5, "loss cannot raise parity past the link's headroom");
-		fec.limit_max(0);
-		assert_eq!(fec.percentage(), 2, "the configured minimum still holds");
-		fec.limit_max(u8::MAX);
-		for serial in 200..200 + FecController::REPORTS_PER_WINDOW as u64 {
-			fec.observe(report(serial, 10, 0));
-		}
-		assert_eq!(fec.percentage(), 7, "a higher ceiling restores the configured range");
+	const SECOND: Duration = FecController::WINDOW_DURATION;
 
-		let mut fixed = FecController::new(FecMode::Fixed, 20, 0, 25, true);
-		fixed.limit_max(0);
-		assert_eq!(fixed.percentage(), 20);
-	}
-
-	fn report(serial: u64, missing: u16, parity: u16) -> FrameFecStatus {
+	/// One block of 100 data packets that lost `missing` of them, with
+	/// `parity` parity packets received, from a frame sent at `fec` percent.
+	fn report(serial: u64, missing: u16, parity: u16, fec: u8) -> FrameFecStatus {
 		FrameFecStatus {
 			serial,
 			total_data_packets: 100,
 			received_data_packets: 100 - missing,
 			received_parity_packets: parity,
+			fec_percentage: fec,
 			..Default::default()
+		}
+	}
+
+	fn auto(initial: u8, min: u8, max: u8, pyrowave: bool, start: Instant) -> FecController {
+		let mut controller = FecController::new(FecMode::Auto, initial, min, max, pyrowave);
+		controller.restart_window(start);
+		controller
+	}
+
+	/// Clean one-second windows from `from` through `to` seconds after `start`.
+	fn clean_windows(controller: &mut FecController, start: Instant, from: u32, to: u32) {
+		for n in from..=to {
+			controller.tick(start + SECOND * n);
 		}
 	}
 
@@ -260,77 +315,147 @@ mod tests {
 		assert_eq!(controller.minimum_packets(2), 0);
 	}
 
+	/// Starting without parity is safe because the first unrecoverable block
+	/// raises protection before the next frame, not at the end of a window.
 	#[test]
-	fn automatic_fec_reacts_and_decays_with_hysteresis() {
-		let mut controller = FecController::new(FecMode::Auto, 5, 0, 25, true);
-		for serial in 1..=120 {
-			controller.observe(report(serial, 3, 1));
-		}
-		assert_eq!(controller.percentage(), 10);
-		for serial in 121..=240 {
-			controller.observe(report(serial, 0, 0));
-		}
-		assert_eq!(controller.percentage(), 10);
-		for serial in 241..=360 {
-			controller.observe(report(serial, 0, 0));
-		}
-		assert_eq!(controller.percentage(), 9);
+	fn an_unrecoverable_block_raises_protection_at_once() {
+		let start = Instant::now();
+		let mut fec = auto(0, 0, 20, true, start);
+		assert_eq!(fec.percentage(), 0);
+
+		// 3% of the block lost without parity: 3% plus half again.
+		fec.observe_at(report(1, 3, 0, 0), start);
+		assert_eq!(fec.percentage(), 5);
+
+		// Frames already sent at 0% keep reporting the same loss; they do not
+		// raise protection again.
+		fec.observe_at(report(2, 3, 0, 0), start);
+		fec.observe_at(report(3, 4, 0, 0), start);
+		assert_eq!(fec.percentage(), 6, "only the larger loss counts");
+
+		// A frame that carried the current level and still lost a block adds a
+		// step on top of what that loss needs.
+		fec.observe_at(report(4, 7, 6, 6), start);
+		assert_eq!(fec.percentage(), 11);
+
+		// A burst larger than the maximum can repair clamps to the maximum.
+		fec.observe_at(report(5, 60, 11, 11), start);
+		assert_eq!(fec.percentage(), 20);
+
+		// The window that saw the loss does not raise it a second time.
+		fec.tick(start + SECOND);
+		assert_eq!(fec.percentage(), 20);
 	}
 
-	/// Moonlight sends FEC status only for frames that lost packets. Windows
-	/// used to end only after 120 reports, so a clean link never completed one
-	/// and parity stayed at its starting 20% for the whole stream.
 	#[test]
-	fn automatic_fec_decays_on_a_link_that_reports_nothing() {
-		let start = std::time::Instant::now();
-		let mut controller = FecController::new(FecMode::Auto, 20, 0, 25, true);
-		controller.restart_window(start);
-		let second = FecController::WINDOW_DURATION;
-		// Within a window nothing changes.
-		controller.tick(start + second / 2);
-		assert_eq!(controller.percentage(), 20);
-		// PyroWave sheds 1% per two clean windows.
-		for n in 1..=4 {
-			controller.tick(start + second * n);
-		}
-		assert_eq!(controller.percentage(), 18);
-		for n in 5..=60 {
-			controller.tick(start + second * n);
-		}
-		assert_eq!(controller.percentage(), 0);
+	fn recovered_loss_raises_in_steps_at_the_end_of_a_window() {
+		let start = Instant::now();
+		let mut fec = auto(5, 0, 25, true, start);
+		fec.observe_at(report(1, 1, 2, 5), start);
+		assert_eq!(fec.percentage(), 5, "recovered loss waits for the window");
+		fec.tick(start + SECOND);
+		assert_eq!(fec.percentage(), 6);
 
-		// A window with an unrecoverable block still raises protection when
-		// it ends by time, before 120 reports arrive.
-		controller.observe(report(1, 10, 0));
-		controller.tick(start + second * 61);
-		assert_eq!(controller.percentage(), 5);
-
-		// Conventional codecs decay over five clean windows; fixed FEC never moves.
-		let mut conventional = FecController::new(FecMode::Auto, 10, 0, 25, false);
-		conventional.restart_window(start);
-		for n in 1..=5 {
-			conventional.tick(start + second * n);
+		for serial in 2..=4 {
+			fec.observe_at(report(serial, 1, 2, 6), start + SECOND);
 		}
-		assert_eq!(conventional.percentage(), 9);
+		fec.tick(start + SECOND * 2);
+		assert_eq!(fec.percentage(), 8, "three recovered blocks add two points");
+	}
+
+	/// Moonlight sends FEC status only for frames that lost packets, so a
+	/// clean link never sends a report: windows also end after one second.
+	#[test]
+	fn pyrowave_holds_after_loss_then_sheds_protection_quickly() {
+		let start = Instant::now();
+		let mut fec = auto(0, 0, 20, true, start);
+		fec.observe_at(report(1, 10, 0, 0), start);
+		assert_eq!(fec.percentage(), 15);
+
+		// Held for five seconds after the loss.
+		clean_windows(&mut fec, start, 1, 4);
+		assert_eq!(fec.percentage(), 15);
+
+		// Then a quarter of the protection above the minimum per clean window:
+		// 15, 12, 9, 7, 6, ... reaches 0% ten windows after the hold.
+		clean_windows(&mut fec, start, 5, 5);
+		assert_eq!(fec.percentage(), 12);
+		clean_windows(&mut fec, start, 6, 7);
+		assert_eq!(fec.percentage(), 7);
+		clean_windows(&mut fec, start, 8, 14);
+		assert_eq!(fec.percentage(), 0);
+
+		// Loss during the decay restarts the hold.
+		let mut fec = auto(0, 0, 20, true, start);
+		fec.observe_at(report(1, 10, 0, 0), start);
+		clean_windows(&mut fec, start, 1, 5);
+		assert_eq!(fec.percentage(), 12);
+		fec.observe_at(report(2, 1, 2, 12), start + SECOND * 5 + SECOND / 2);
+		clean_windows(&mut fec, start, 6, 10);
+		assert_eq!(fec.percentage(), 13, "the recovered loss added a point and held it");
+		clean_windows(&mut fec, start, 11, 11);
+		assert_eq!(fec.percentage(), 10);
+
+		// The decay stops at the configured minimum.
+		let mut floored = auto(20, 4, 20, true, start);
+		clean_windows(&mut floored, start, 1, 30);
+		assert_eq!(floored.percentage(), 4);
+	}
+
+	#[test]
+	fn conventional_codecs_hold_longer_and_decay_slowly() {
+		let start = Instant::now();
+		let mut fec = auto(0, 0, 25, false, start);
+		fec.observe_at(report(1, 10, 0, 0), start);
+		assert_eq!(fec.percentage(), 15);
+		clean_windows(&mut fec, start, 1, 10);
+		assert_eq!(fec.percentage(), 15, "held for ten seconds");
+		clean_windows(&mut fec, start, 11, 15);
+		assert_eq!(fec.percentage(), 14, "one point per five clean windows");
+
+		// An unrecoverable block at the current level steps by four.
+		fec.observe_at(report(2, 5, 0, 14), start + SECOND * 16);
+		assert_eq!(fec.percentage(), 18);
+	}
+
+	#[test]
+	fn fixed_fec_never_moves_and_resume_restarts_from_the_configured_level() {
+		let start = Instant::now();
 		let mut fixed = FecController::new(FecMode::Fixed, 20, 0, 25, true);
-		fixed.tick(start + second * 100);
+		fixed.observe_at(report(1, 50, 0, 20), start);
+		fixed.tick(start + SECOND * 100);
 		assert_eq!(fixed.percentage(), 20);
 
 		// A resumed client starts from the configured protection again, within
-		// the link's ceiling.
-		controller.restart(start);
-		assert_eq!(controller.percentage(), 20);
-		controller.limit_max(12);
-		controller.restart(start);
-		assert_eq!(controller.percentage(), 12);
+		// the link's ceiling, and without the previous client's hold.
+		let mut fec = auto(20, 0, 25, true, start);
+		fec.observe_at(report(1, 1, 0, 20), start);
+		assert_eq!(fec.percentage(), 25);
+		fec.restart(start);
+		assert_eq!(fec.percentage(), 20);
+		fec.tick(start + SECOND);
+		assert_eq!(fec.percentage(), 15, "no hold after a restart");
+		fec.limit_max(12);
+		fec.restart(start);
+		assert_eq!(fec.percentage(), 12);
 	}
 
 	#[test]
-	fn automatic_fec_is_clamped() {
-		let mut controller = FecController::new(FecMode::Auto, 24, 5, 25, true);
-		for serial in 1..=240 {
-			controller.observe(report(serial, 10, 0));
-		}
-		assert_eq!(controller.percentage(), 25);
+	fn limit_max_bounds_automatic_parity_within_the_configured_range() {
+		let start = Instant::now();
+		let mut fec = auto(20, 2, 25, true, start);
+		fec.limit_max(5);
+		assert_eq!(fec.percentage(), 5);
+		fec.observe_at(report(1, 10, 0, 5), start);
+		assert_eq!(fec.percentage(), 5, "loss cannot raise parity past the link's headroom");
+		fec.limit_max(0);
+		assert_eq!(fec.percentage(), 2, "the configured minimum still holds");
+		fec.limit_max(u8::MAX);
+		fec.observe_at(report(2, 10, 0, 2), start);
+		assert_eq!(fec.percentage(), 15, "a higher ceiling restores the configured range");
+
+		let mut fixed = FecController::new(FecMode::Fixed, 20, 0, 25, true);
+		fixed.limit_max(0);
+		assert_eq!(fixed.percentage(), 20);
 	}
 }
