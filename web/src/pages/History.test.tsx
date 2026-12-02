@@ -105,6 +105,19 @@ const entry: HistoryEntry = {
       client_unrecoverable_blocks: 1,
       windows_with_loss: 1,
       windows_with_unrecoverable_loss: 1,
+      worst_block_loss_percent: 35,
+      block_data_packets_avg: 181,
+      at_max_ms: 4_000,
+    },
+    network: {
+      rtt_avg_ms: 3.4,
+      rtt_max_ms: 41,
+      socket_waits: 120,
+      socket_wait_ms: 1500,
+      host_queue_drops: 0,
+      idr_requests: 2,
+      reference_invalidations: 0,
+      audio_underruns: 3,
     },
   },
   server_version: "0.20.1",
@@ -122,6 +135,18 @@ describe("session detail", () => {
     expect(html).toContain("0.20.1");
     expect(html).toContain("Session graphs");
     expect(html).toContain("FEC and client loss");
+    expect(html).toContain("at its maximum for 0:04");
+    expect(html).toContain("35 % of one block of 181 data packets, against up to 15 % parity");
+    expect(html).toContain("3.4 ms average · 41 ms highest");
+    expect(html).toContain("0 packets dropped by the host&#x27;s queue · 120 socket waits (1.5 s)");
+    expect(html).toContain("2 keyframes · 0 reference invalidations");
+    expect(html).toContain("3 underruns");
+  });
+
+  it("says when the client did not report its link", () => {
+    const wifi = { ...entry, video: { ...entry.video!, transport: { ...entry.video!.transport!, pacing: "bitrate", client_link_mbps: null } } };
+    const html = renderToStaticMarkup(<SessionDetail entry={wifi} />);
+    expect(html).toContain("Spread across each frame&#x27;s bitrate window (host 2.5 Gb/s); the client reported no wired link (Wi-Fi or an older client)");
   });
 
   it("has no graphs for a session recorded before timelines were kept", () => {

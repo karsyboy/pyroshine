@@ -22,9 +22,12 @@ const MAX_GSO_SEGMENTS_PER_SEND: usize = 16;
 
 /// Keep the uncontended raw-send path, but let Tokio observe every failed
 /// retry. Quinn uses sendmsg directly and cannot clear Tokio's cached readiness.
+/// Time spent waiting for room in the send buffer is added to `waited`; the
+/// uncontended path reads no clock.
 async fn send_with_readiness(
 	socket: &UdpSocket,
 	would_block_events: &mut u32,
+	waited: &mut Duration,
 	mut send: impl FnMut() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
 	let mut send = || {
@@ -38,7 +41,10 @@ async fn send_with_readiness(
 		Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
 			// The closure must use raw I/O only. On another WouldBlock,
 			// async_io clears readiness before awaiting a fresh writable event.
-			socket.async_io(Interest::WRITABLE, send).await
+			let started = Instant::now();
+			let result = socket.async_io(Interest::WRITABLE, send).await;
+			*waited += started.elapsed();
+			result
 		},
 		result => result,
 	}
@@ -315,6 +321,8 @@ pub(crate) struct SendStats {
 	pub gso_sends: u32,
 	pub per_shard_sends: u32,
 	pub would_block_events: u32,
+	/// Time spent waiting for room in the socket's send buffer.
+	pub writable_wait: Duration,
 	pub fallback_chunks: u32,
 	pub gso_segments_per_send: usize,
 	pub final_chunk_segments: usize,
@@ -576,23 +584,35 @@ impl UdpGsoSocket {
 					segment_size: Some(shard_size),
 					src_ip: None,
 				};
-				let result = send_with_readiness(&self.socket, &mut stats.would_block_events, || {
-					#[cfg(test)]
-					if self.faults.reject_gso {
-						return Err(std::io::ErrorKind::InvalidInput.into());
-					}
-					let result = self.udp_state.try_send(UdpSockRef::from(&self.socket), &transmit);
-					chunk_would_block |= matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
-					result
-				})
+				let result = send_with_readiness(
+					&self.socket,
+					&mut stats.would_block_events,
+					&mut stats.writable_wait,
+					|| {
+						#[cfg(test)]
+						if self.faults.reject_gso {
+							return Err(std::io::ErrorKind::InvalidInput.into());
+						}
+						let result = self.udp_state.try_send(UdpSockRef::from(&self.socket), &transmit);
+						chunk_would_block |= matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+						result
+					},
+				)
 				.await;
 				if let Err(e) = result {
 					gso_active = false;
 					stats.fallback_chunks = stats.fallback_chunks.saturating_add(1);
 					outcome.last_error = Some(e.kind());
 					stats.per_shard_sends = stats.per_shard_sends.saturating_add(
-						self.send_shards(chunk, shard_size, addr, &mut stats.would_block_events, outcome, true)
-							.await,
+						self.send_shards(
+							chunk,
+							shard_size,
+							addr,
+							(&mut stats.would_block_events, &mut stats.writable_wait),
+							outcome,
+							true,
+						)
+						.await,
 					);
 				} else {
 					stats.gso_sends = stats.gso_sends.saturating_add(1);
@@ -601,8 +621,15 @@ impl UdpGsoSocket {
 				}
 			} else {
 				stats.per_shard_sends = stats.per_shard_sends.saturating_add(
-					self.send_shards(chunk, shard_size, addr, &mut stats.would_block_events, outcome, false)
-						.await,
+					self.send_shards(
+						chunk,
+						shard_size,
+						addr,
+						(&mut stats.would_block_events, &mut stats.writable_wait),
+						outcome,
+						false,
+					)
+					.await,
 				);
 			}
 
@@ -635,7 +662,7 @@ impl UdpGsoSocket {
 		bytes: &[u8],
 		shard_size: usize,
 		addr: SocketAddr,
-		would_block: &mut u32,
+		(would_block, waited): (&mut u32, &mut Duration),
 		outcome: &mut TransportOutcome,
 		already_attempted: bool,
 	) -> u32 {
@@ -657,7 +684,7 @@ impl UdpGsoSocket {
 				}
 			}
 			// Use the same readiness and stall observation as raw GSO sends.
-			let result = send_with_readiness(&self.socket, would_block, || {
+			let result = send_with_readiness(&self.socket, would_block, waited, || {
 				#[cfg(test)]
 				if self.faults.fail_after.is_some_and(|n| outcome.submitted_datagrams >= n) {
 					return Err(std::io::ErrorKind::NetworkUnreachable.into());
@@ -899,7 +926,8 @@ mod tests {
 		fill();
 		let attempts = Cell::new(0);
 		let mut would_block = 0;
-		let mut send = Box::pin(send_with_readiness(&socket, &mut would_block, || {
+		let mut waited = Duration::default();
+		let mut send = Box::pin(send_with_readiness(&socket, &mut would_block, &mut waited, || {
 			attempts.set(attempts.get() + 1);
 			// Fail promptly if a regression starts spinning inside a single poll.
 			assert!(attempts.get() <= 16, "raw send spun on stale readiness");
@@ -951,11 +979,17 @@ mod tests {
 		let (mut socket, receiver, destination) = loopback_socket(false).await;
 		socket.socket.writable().await.unwrap();
 		let mut would_block = 0;
-		let mut send = Box::pin(send_with_readiness(&socket.socket, &mut would_block, || {
-			// Inject a false-positive writable event without depending on UDP
-			// buffer sizes. The kernel-backpressure test above covers real I/O.
-			Err(std::io::ErrorKind::WouldBlock.into())
-		}));
+		let mut waited = Duration::default();
+		let mut send = Box::pin(send_with_readiness(
+			&socket.socket,
+			&mut would_block,
+			&mut waited,
+			|| {
+				// Inject a false-positive writable event without depending on UDP
+				// buffer sizes. The kernel-backpressure test above covers real I/O.
+				Err(std::io::ErrorKind::WouldBlock.into())
+			},
+		));
 		assert!(send.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
 		drop(send);
 		assert_eq!(would_block, 2);
@@ -970,10 +1004,10 @@ mod tests {
 	async fn raw_send_fast_path_and_errors_do_not_wait_for_readiness() {
 		let (socket, _, _) = loopback_socket(false).await;
 		let mut would_block = 0;
-		send_with_readiness(&socket.socket, &mut would_block, || Ok(()))
+		send_with_readiness(&socket.socket, &mut would_block, &mut Duration::default(), || Ok(()))
 			.await
 			.unwrap();
-		let error = send_with_readiness(&socket.socket, &mut would_block, || {
+		let error = send_with_readiness(&socket.socket, &mut would_block, &mut Duration::default(), || {
 			Err(std::io::ErrorKind::InvalidInput.into())
 		})
 		.await

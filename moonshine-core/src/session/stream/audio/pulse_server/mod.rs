@@ -217,6 +217,8 @@ struct ServerState {
 
 pub(crate) struct PulseServer {
 	generation: u64,
+	/// Counts underruns for management telemetry.
+	counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 	listener: UnixListener,
 	poll: mio::Poll,
 	clock: mio_timerfd::TimerFd,
@@ -313,6 +315,7 @@ impl PulseServer {
 		reconfigure_rx: crossbeam_channel::Receiver<PulseReconfigure>,
 		generation: u64,
 		microphone: Option<MicrophoneFeed>,
+		counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 	) -> Result<(), Error> {
 		listener.set_nonblocking(true)?;
 		let listener = UnixListener::from_std(listener);
@@ -392,6 +395,7 @@ impl PulseServer {
 
 		let server = Self {
 			generation,
+			counters,
 			listener,
 			poll,
 			clock,
@@ -899,6 +903,7 @@ impl PulseServer {
 						// Buffer underrun: notify client and (re-)enter prebuffering.
 						if !stream.underrun {
 							tracing::warn!("Buffer underrun for stream {}", id);
+							self.counters.record_audio_underrun();
 							pulse::write_command_message(
 								&mut ClientWriter(&mut client.outgoing),
 								u32::MAX,
@@ -1054,6 +1059,7 @@ mod epoch_tests {
 			command_rx,
 			1,
 			None,
+			Default::default(),
 		)
 		.unwrap();
 		let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
@@ -1146,6 +1152,7 @@ mod receive_tests {
 				command_rx,
 				1,
 				None,
+				Default::default(),
 			)
 			.unwrap();
 			Self {
@@ -1863,6 +1870,7 @@ mod receive_tests {
 				command_rx,
 				1,
 				None,
+				Default::default(),
 			)
 			.unwrap();
 			let pacat = |frames: usize| {
@@ -1992,6 +2000,7 @@ mod receive_tests {
 			command_rx,
 			1,
 			Some(feed.clone()),
+			Default::default(),
 		)
 		.unwrap();
 		// The encoder side keeps the clock's frames flowing.

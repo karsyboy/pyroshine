@@ -139,7 +139,9 @@ impl EgressQueueDrops {
 		}
 	}
 
-	pub fn poll(&mut self, peer: std::net::IpAddr, usable_link_bps: u64) {
+	/// Read the drop counter when it is due; returns the packets dropped since
+	/// the previous reading.
+	pub fn poll(&mut self, peer: std::net::IpAddr, usable_link_bps: u64) -> u64 {
 		if self.peer != Some(peer) {
 			// A new client may route through another interface: resolve it
 			// and take a baseline now so the first window counts.
@@ -152,14 +154,14 @@ impl EgressQueueDrops {
 			self.interface = crate::webserver::routed_interface(unspecified, peer);
 			self.last = self.read().map(|(_, drops)| drops);
 			self.checked = Instant::now();
-			return;
+			return 0;
 		}
 		if self.checked.elapsed() < INTERVAL {
-			return;
+			return 0;
 		}
 		self.checked = Instant::now();
 		let Some((kind, drops)) = self.read() else {
-			return;
+			return 0;
 		};
 		let dropped = self.last.map_or(0, |last| drops.wrapping_sub(last));
 		self.last = Some(drops);
@@ -180,6 +182,7 @@ impl EgressQueueDrops {
 				 fq qdisc (`tc qdisc replace dev {interface} root fq`; see the PyroWave bitrate tip in docs/TIPS.md)"
 			);
 		}
+		u64::from(dropped)
 	}
 
 	/// Root qdisc kind and drop counter; `None` when the route has no

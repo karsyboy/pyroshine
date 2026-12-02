@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use moonshine_management::dto::{FecStats, StreamStats, TimelinePoint};
+use moonshine_management::dto::{FecStats, NetworkStats, StreamStats, TimelinePoint};
 
 /// Points kept per session.
 pub(crate) const MAX_POINTS: usize = 360;
@@ -151,6 +151,11 @@ fn point(stats: &StreamStats) -> TimelinePoint {
 			percent_avg: round(fec.percent_avg, 2),
 			..fec
 		}),
+		network: stats.network.clone().map(|network| NetworkStats {
+			rtt_avg_ms: network.rtt_avg_ms.map(|rtt| round(rtt, 1)),
+			socket_wait_ms: round(network.socket_wait_ms, 2),
+			..network
+		}),
 		gpu_busy_percent: stats
 			.gpu
 			.as_ref()
@@ -213,6 +218,24 @@ fn merge(into: &mut TimelinePoint, next: &TimelinePoint) {
 			client_missing_packets: a.client_missing_packets + b.client_missing_packets,
 			client_recovered_blocks: a.client_recovered_blocks + b.client_recovered_blocks,
 			client_unrecoverable_blocks: a.client_unrecoverable_blocks + b.client_unrecoverable_blocks,
+			client_worst_block_loss_percent: a.client_worst_block_loss_percent.max(b.client_worst_block_loss_percent),
+			client_block_data_packets: a.client_block_data_packets + b.client_block_data_packets,
+		}),
+		(a, b) => a.or_else(|| b.clone()),
+	};
+	into.network = match (into.network.take(), &next.network) {
+		(Some(a), Some(b)) => Some(NetworkStats {
+			rtt_avg_ms: mean(a.rtt_avg_ms, span_a, b.rtt_avg_ms, span_b).map(|rtt| round(rtt, 1)),
+			rtt_max_ms: match (a.rtt_max_ms, b.rtt_max_ms) {
+				(Some(a), Some(b)) => Some(a.max(b)),
+				(a, b) => a.or(b),
+			},
+			socket_waits: a.socket_waits + b.socket_waits,
+			socket_wait_ms: round(a.socket_wait_ms + b.socket_wait_ms, 2),
+			host_queue_drops: a.host_queue_drops + b.host_queue_drops,
+			idr_requests: a.idr_requests + b.idr_requests,
+			reference_invalidations: a.reference_invalidations + b.reference_invalidations,
+			audio_underruns: a.audio_underruns + b.audio_underruns,
 		}),
 		(a, b) => a.or_else(|| b.clone()),
 	};
@@ -290,6 +313,18 @@ mod tests {
 				client_missing_packets: unrecoverable * 10,
 				client_recovered_blocks: 0,
 				client_unrecoverable_blocks: unrecoverable,
+				client_worst_block_loss_percent: unrecoverable as f64 * 10.0,
+				client_block_data_packets: unrecoverable * 100,
+			}),
+			network: Some(NetworkStats {
+				rtt_avg_ms: Some(3.0),
+				rtt_max_ms: Some(if at_ms == 4_000_000 { 80.0 } else { 5.0 }),
+				socket_waits: 2,
+				socket_wait_ms: 0.5,
+				host_queue_drops: u64::from(at_ms == 4_000_000) * 16,
+				idr_requests: 0,
+				reference_invalidations: 0,
+				audio_underruns: 0,
 			}),
 		}
 	}
@@ -339,6 +374,26 @@ mod tests {
 			1
 		);
 		assert_eq!(points.iter().map(|point| fec(point).percent_max).max(), Some(20));
+		let worst = points
+			.iter()
+			.map(|point| fec(point).client_worst_block_loss_percent)
+			.fold(0.0, f64::max);
+		assert_eq!(worst, 10.0);
+		let network = |point: &TimelinePoint| point.network.clone().unwrap();
+		assert_eq!(
+			points.iter().map(|point| network(point).host_queue_drops).sum::<u64>(),
+			16
+		);
+		assert_eq!(
+			points.iter().map(|point| network(point).socket_waits).sum::<u64>(),
+			2 * seconds
+		);
+		let rtt_peak = points
+			.iter()
+			.filter_map(|point| network(point).rtt_max_ms)
+			.fold(0.0, f64::max);
+		assert_eq!(rtt_peak, 80.0, "a latency spike survives merging");
+		assert!(points.iter().all(|point| network(point).rtt_avg_ms == Some(3.0)));
 		assert_eq!(points.iter().map(|point| point.fps_min).fold(f64::MAX, f64::min), 30.0);
 		assert_eq!(points.last().unwrap().at_ms, seconds * 1000);
 		let slowest = points.iter().map(|point| point.latency_max_us).fold(0.0, f64::max);

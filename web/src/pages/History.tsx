@@ -107,6 +107,9 @@ function Comparison({ entry, previous }: { entry: HistoryEntry; previous: Histor
     ["Wire bitrate", bitrate(now.wire_bitrate_avg_bps), bitrate(then.wire_bitrate_avg_bps)],
     ["Encode time (average)", micros(encode(now)), micros(encode(then))],
     ["GPU busy", percent(now.gpu_busy_avg_percent), percent(then.gpu_busy_avg_percent)],
+    ...(now.network?.rtt_avg_ms != null && then.network?.rtt_avg_ms != null
+      ? ([["Round trip (average)", `${now.network.rtt_avg_ms.toFixed(1)} ms`, `${then.network.rtt_avg_ms.toFixed(1)} ms`]] as [string, string, string][])
+      : []),
     ...(now.fec && then.fec
       ? ([
           ["FEC (average)", `${now.fec.percent_avg.toFixed(1)} %`, `${then.fec.percent_avg.toFixed(1)} %`],
@@ -149,12 +152,34 @@ function fecRows(entry: HistoryEntry): [string, string][] {
   if (!fec) return [];
   const streamed = entry.performance?.streaming_ms ?? 0;
   const protectedShare = streamed > 0 ? ` · on for ${duration(fec.protected_ms)} of ${duration(streamed)}` : "";
+  const atMax = fec.at_max_ms ? ` · at its maximum for ${duration(fec.at_max_ms)}` : "";
   const loss = fec.client_missing_packets
     ? `${fec.client_missing_packets} missing packets in ${fec.windows_with_loss} s · ${fec.client_recovered_blocks} blocks repaired · ${fec.client_unrecoverable_blocks} lost${fec.client_unrecoverable_blocks ? ` (in ${fec.windows_with_unrecoverable_loss} s)` : ""}`
     : "None reported";
-  return [
-    ["FEC", `${fec.percent_avg.toFixed(1)} % average · up to ${fec.percent_max} %${protectedShare}`],
+  const rows: [string, string][] = [
+    ["FEC", `${fec.percent_avg.toFixed(1)} % average · up to ${fec.percent_max} %${protectedShare}${atMax}`],
     ["Client loss", loss],
+  ];
+  if (fec.client_missing_packets && fec.worst_block_loss_percent) {
+    const size = fec.block_data_packets_avg ? ` of ${Math.round(fec.block_data_packets_avg)} data packets` : "";
+    rows.push(["Worst burst", `${fec.worst_block_loss_percent.toFixed(0)} % of one block${size}, against up to ${fec.percent_max} % parity`]);
+  }
+  return rows;
+}
+
+/// The network around the stream over the session, as fact rows.
+function networkRows(entry: HistoryEntry): [string, string][] {
+  const network = entry.performance?.network;
+  if (!network) return [];
+  const ms = (value: number) => (value >= 1000 ? `${(value / 1000).toFixed(1)} s` : `${value.toFixed(0)} ms`);
+  return [
+    [
+      "Round trip",
+      network.rtt_avg_ms != null ? `${network.rtt_avg_ms.toFixed(1)} ms average · ${network.rtt_max_ms?.toFixed(0) ?? "—"} ms highest` : "Not measured",
+    ],
+    ["Host network", `${network.host_queue_drops} packets dropped by the host's queue · ${network.socket_waits} socket waits (${ms(network.socket_wait_ms)})`],
+    ["Client requests", `${network.idr_requests} keyframes · ${network.reference_invalidations} reference invalidations`],
+    ["Audio", `${network.audio_underruns} underrun${network.audio_underruns === 1 ? "" : "s"}`],
   ];
 }
 
@@ -246,6 +271,7 @@ export function SessionDetail({ entry, previous }: { entry: HistoryEntry; previo
                 ...(performance.source_fps_avg != null ? [["Game frame rate", `${performance.source_fps_avg.toFixed(1)} fps average`] as [string, string]] : []),
                 ["Bitrate", `${bitrate(performance.encoded_bitrate_avg_bps)} encoded · ${bitrate(performance.wire_bitrate_avg_bps)} on the wire`],
                 ...fecRows(entry),
+                ...networkRows(entry),
                 ...(performance.key_frames != null ? [["Keyframes", `${performance.key_frames}`] as [string, string]] : []),
                 ["Dropped", `${performance.stale_frames_dropped} stale frames · ${performance.failed_packets} failed and ${performance.discarded_packets} discarded packets`],
                 ...(performance.composited_percent != null

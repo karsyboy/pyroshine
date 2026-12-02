@@ -524,7 +524,7 @@ pub(crate) struct VideoStreamHandle {
 	reset_tx: std::sync::mpsc::Sender<pipeline::EpochActivation>,
 	fec_feedback_tx: watch::Sender<FrameFecStatus>,
 	/// Totals of the client's FEC reports, for management telemetry.
-	client_fec: std::sync::Arc<fec::ClientFecCounters>,
+	counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 	packet_tx: mpsc::Sender<VideoPacketMessage>,
 	pause_tx: watch::Sender<u64>,
 	reconfigure_tx: std::sync::mpsc::Sender<VideoReconfigureCommand>,
@@ -626,6 +626,11 @@ impl VideoStreamHandle {
 		waiting.await.map_err(|_| ())?
 	}
 
+	/// The stream's event counts, for management telemetry.
+	pub(crate) fn counters(&self) -> &crate::session::stream::counters::StreamCounters {
+		&self.counters
+	}
+
 	pub(crate) fn report_fec_status(&self, mut status: FrameFecStatus) {
 		tracing::trace!(
 			frame_index = status.frame_index,
@@ -641,7 +646,7 @@ impl VideoStreamHandle {
 			block_count = status.block_count,
 			"Received Moonlight frame FEC status"
 		);
-		self.client_fec.record(&status);
+		self.counters.record_fec_status(&status);
 		let serial = self.fec_feedback_tx.borrow().serial.wrapping_add(1).max(1);
 		status.serial = serial;
 		self.fec_feedback_tx.send_replace(status);
@@ -674,7 +679,7 @@ impl VideoStreamHandle {
 			invalidate_tx: broadcast::channel(16).0,
 			reset_tx: std::sync::mpsc::channel().0,
 			fec_feedback_tx: watch::channel(FrameFecStatus::default()).0,
-			client_fec: Default::default(),
+			counters: Default::default(),
 			packet_tx,
 			reconfigure_tx: std::sync::mpsc::channel().0,
 			demand: MediaDemand::new(),
@@ -688,7 +693,7 @@ pub(crate) struct VideoStream {
 	frame_rx: crate::session::capture::admission::CaptureReceiver,
 	hdr_metadata_tx: watch::Sender<HdrModeState>,
 	stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
-	client_fec: std::sync::Arc<fec::ClientFecCounters>,
+	counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 	/// Receives the encoder's failure if it ends the session.
 	stop_cause: crate::session::failure::StopCauseSlot,
 }
@@ -702,7 +707,7 @@ impl VideoStream {
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		_stop: ShutdownManager<SessionShutdownReason>,
 		stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
-		client_fec: std::sync::Arc<fec::ClientFecCounters>,
+		counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 		stop_cause: crate::session::failure::StopCauseSlot,
 	) -> Result<Self, ()> {
 		tracing::debug!("Initializing video stream.");
@@ -721,7 +726,7 @@ impl VideoStream {
 			frame_rx,
 			hdr_metadata_tx,
 			stats_tx,
-			client_fec,
+			counters,
 			stop_cause,
 		})
 	}
@@ -741,7 +746,7 @@ impl VideoStream {
 			frame_rx,
 			hdr_metadata_tx,
 			stats_tx,
-			client_fec,
+			counters,
 			stop_cause,
 		} = self;
 
@@ -788,6 +793,7 @@ impl VideoStream {
 			pacing,
 			context.fps,
 			config.log_stats,
+			counters.clone(),
 		);
 
 		// Spawn pipeline thread — registered now, gated behind the start latch.
@@ -821,7 +827,7 @@ impl VideoStream {
 			invalidate_tx,
 			reset_tx,
 			fec_feedback_tx,
-			client_fec,
+			counters,
 			packet_tx,
 			pause_tx,
 			reconfigure_tx,
@@ -854,6 +860,7 @@ fn spawn_handle_video_packets(
 	mut pacing: Option<FramePacing>,
 	mut fps: u32,
 	log_stats: bool,
+	counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 ) {
 	// An activated epoch is not yet deliverable until StartB and the current
 	// client's PING. In particular, do not discard the only recovery frame of
@@ -1010,7 +1017,10 @@ fn spawn_handle_video_packets(
 								{
 									Ok(send_stats) => {
 										transport_window.record(&send_stats, packet_rx.len());
-										egress_queue_drops.poll(addr.ip(), pacing.map_or(0, |pacing| pacing.link_bps));
+										counters.record_socket_waits(send_stats.would_block_events, send_stats.writable_wait);
+										counters.record_host_queue_drops(
+											egress_queue_drops.poll(addr.ip(), pacing.map_or(0, |pacing| pacing.link_bps)),
+										);
 										if (send_stats.fallback_chunks > 0 || send_stats.outcome.failed_datagrams > 0)
 											&& last_send_warn
 												.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1))
@@ -1205,6 +1215,7 @@ mod tests {
 				None,
 				120,
 				false,
+				Default::default(),
 			);
 			handle.trigger();
 			let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1306,6 +1317,7 @@ mod tests {
 			Some(pacing),
 			120,
 			false,
+			Default::default(),
 		);
 		handle.trigger();
 		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1540,6 +1552,7 @@ mod tests {
 			None,
 			60,
 			false,
+			Default::default(),
 		);
 		let credits = std::sync::Arc::new(AtomicUsize::new(0));
 		let frame = |number: u32| {
@@ -1620,6 +1633,7 @@ mod tests {
 			None,
 			60,
 			false,
+			Default::default(),
 		);
 		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		start.open();
@@ -1687,6 +1701,7 @@ mod tests {
 			}),
 			120,
 			false,
+			Default::default(),
 		);
 		start.open();
 		let mut buf = [0u8; 64];
@@ -1773,6 +1788,7 @@ mod tests {
 			None,
 			60,
 			false,
+			Default::default(),
 		);
 		(address, id, tx)
 	}
@@ -2003,6 +2019,7 @@ mod tests {
 			None,
 			60,
 			false,
+			Default::default(),
 		);
 		start.open();
 		let current = authorization_tx.borrow().clone();
@@ -2094,6 +2111,7 @@ mod tests {
 			None,
 			60,
 			false,
+			Default::default(),
 		);
 		start.open();
 		let old = authorization_tx.borrow().clone();
@@ -2180,6 +2198,7 @@ mod tests {
 			None,
 			120,
 			false,
+			Default::default(),
 		);
 		start.open();
 		let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -2246,6 +2265,7 @@ mod tests {
 			None,
 			60,
 			false,
+			Default::default(),
 		);
 		start.open();
 		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -2335,6 +2355,7 @@ mod tests {
 			None,
 			60,
 			false,
+			Default::default(),
 		);
 		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		client.send_to(b"PING", server).await.unwrap();

@@ -250,6 +250,8 @@ export interface StreamStats {
   gpu?: GpuStats | null;
   /** Parity the frames carried and the client's loss reports; absent from older daemons. */
   fec?: FecStats | null;
+  /** Round trip, socket waits, host queue drops, client requests, audio underruns; absent from older daemons. */
+  network?: NetworkStats | null;
 }
 
 /** Forward error correction over one window (or a span of windows in a session timeline). */
@@ -266,6 +268,27 @@ export interface FecStats {
   client_missing_packets: number;
   client_recovered_blocks: number;
   client_unrecoverable_blocks: number;
+  /** Largest share of one reported block the client lost, in percent; absent from older daemons. */
+  client_worst_block_loss_percent?: number;
+  /** Data packets of the reported blocks; divided by `client_reports`, their average size. */
+  client_block_data_packets?: number;
+}
+
+/** The network around the video stream over a window (or a span, or a whole session). */
+export interface NetworkStats {
+  /** Round-trip time to the client (ENet's smoothed estimate at the client's pings). */
+  rtt_avg_ms?: number | null;
+  rtt_max_ms?: number | null;
+  /** Times the video socket's send buffer was full and the time spent waiting; waits lose nothing. */
+  socket_waits: number;
+  socket_wait_ms: number;
+  /** Packets the host's network queue dropped (whole interface, read every few seconds). */
+  host_queue_drops: number;
+  /** Keyframes and reference-frame invalidations the client asked for after losing frames. */
+  idr_requests: number;
+  reference_invalidations: number;
+  /** Times an application's audio stream ran dry. */
+  audio_underruns: number;
 }
 
 /** Capture GPU readings over one window. Each value is null when the driver does not report it. */
@@ -539,6 +562,7 @@ export interface TimelinePoint {
   discarded_packets: number;
   composited_frames?: number;
   fec?: FecStats | null;
+  network?: NetworkStats | null;
   gpu_busy_percent?: number | null;
   encoder_busy_percent?: number | null;
   gpu_temperature_c?: number | null;
@@ -565,6 +589,7 @@ export interface PerformanceSummary {
   composited_percent?: number | null;
   samples_dropped?: number | null;
   fec?: FecSummary | null;
+  network?: NetworkStats | null;
 }
 
 export interface FecSummary {
@@ -578,6 +603,10 @@ export interface FecSummary {
   client_unrecoverable_blocks: number;
   windows_with_loss: number;
   windows_with_unrecoverable_loss: number;
+  worst_block_loss_percent?: number;
+  block_data_packets_avg?: number | null;
+  /** Streaming time with parity at the configured maximum. */
+  at_max_ms?: number;
 }
 
 export interface HistoryPage {

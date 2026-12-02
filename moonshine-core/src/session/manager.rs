@@ -1726,7 +1726,7 @@ fn publish_pending<B: SessionBackend>(
 pub struct SessionManager {
 	core: SessionCore<SystemSession>,
 	stats_tx: broadcast::Sender<FrameStats>,
-	client_fec: Arc<crate::session::stream::video::fec::ClientFecCounters>,
+	counters: Arc<crate::session::stream::counters::StreamCounters>,
 	/// Control-stream ownership of the current generation (see `session::status`).
 	presence_tx: Arc<watch::Sender<ClientPresence>>,
 	/// Failures reported to the operator (see [`Problem`]).
@@ -1751,7 +1751,7 @@ impl SessionManager {
 		shutdown: ShutdownManager<ShutdownReason>,
 	) -> Result<Self, ()> {
 		let stats_tx = broadcast::channel(256).0;
-		let client_fec = Arc::new(crate::session::stream::video::fec::ClientFecCounters::default());
+		let counters = Arc::new(crate::session::stream::counters::StreamCounters::default());
 		let presence_tx = Arc::new(watch::channel(ClientPresence::default()).0);
 		let video_port = crate::calibration::VideoPortArbiter::default();
 		let calibration = crate::calibration::Calibration::new(
@@ -1774,7 +1774,7 @@ impl SessionManager {
 			stream_timeout,
 			inhibit_sleep,
 			stats_tx: stats_tx.clone(),
-			client_fec: client_fec.clone(),
+			counters: counters.clone(),
 			presence_tx: presence_tx.clone(),
 			video_port,
 			frame_limit,
@@ -1790,7 +1790,7 @@ impl SessionManager {
 		Ok(Self {
 			core,
 			stats_tx,
-			client_fec,
+			counters,
 			presence_tx,
 			problems_tx: broadcast::channel(32).0,
 			calibration,
@@ -1973,8 +1973,8 @@ impl SessionManager {
 
 	/// Totals of the client's FEC status reports across sessions; telemetry
 	/// reports the difference between two readings.
-	pub(crate) fn client_fec_counters(&self) -> Arc<crate::session::stream::video::fec::ClientFecCounters> {
-		self.client_fec.clone()
+	pub(crate) fn stream_counters(&self) -> Arc<crate::session::stream::counters::StreamCounters> {
+		self.counters.clone()
 	}
 
 	pub(crate) async fn subscribe_foreground(

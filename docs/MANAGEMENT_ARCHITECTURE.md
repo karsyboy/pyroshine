@@ -174,10 +174,17 @@ frame pacing, and its `CaptureOrigin`: direct export, direct export with late
 layers, or composition and the first `DirectReject` that required it (a fixed
 enum, never a per-frame string), summarized as the window's capture path.
 The FEC percentage each frame's layout carried is summarized as the window's
-`fec`, together with the client's FEC status reports. Those are counted on the
-control stream as they arrive (`fec::ClientFecCounters`, relaxed atomics
-shared through the session manager), and each window reports the difference,
-so it includes reports the encoder never reads.
+`fec`, together with the client's FEC status reports. Events outside the frame
+statistics are counted where they happen in one `stream::counters::StreamCounters`
+(relaxed atomics, one set for the server's lifetime, shared through the session
+manager): FEC reports (with the worst share of a block lost), keyframe and
+reference-invalidation requests and the control channel's round-trip time at
+each client ping on the control stream, socket-buffer waits per frame and host
+queue drops in the video sender, and audio underruns in the Pulse server. Each
+window reports the difference since the previous reading in `fec` and
+`network`; the maxima reset on each reading, which only the aggregator takes.
+Nothing is counted per packet, and the socket wait clock is read only when the
+send buffer is full.
 
 ## GPU readings
 

@@ -431,9 +431,20 @@ pub(crate) struct AudioStream {
 	microphone: Option<microphone::MicrophoneSocket>,
 	source: AudioSource,
 	stop: ShutdownManager<SessionShutdownReason>,
+	/// Counts audio underruns for management telemetry.
+	counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 }
 
 impl AudioStream {
+	/// Count this stream's audio underruns in `counters`.
+	pub(crate) fn with_counters(
+		mut self,
+		counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
+	) -> Self {
+		self.counters = counters;
+		self
+	}
+
 	pub async fn new(
 		config: AudioStreamConfig,
 		address: String,
@@ -453,6 +464,7 @@ impl AudioStream {
 				microphone,
 				source,
 				stop,
+				counters: Default::default(),
 			});
 		}
 		let pulse_socket_dir = dirs::runtime_dir()
@@ -502,6 +514,7 @@ impl AudioStream {
 			microphone,
 			source: AudioSource::Pulse,
 			stop,
+			counters: Default::default(),
 		})
 	}
 
@@ -562,6 +575,7 @@ impl AudioStream {
 				pulse_reconfigure_rx,
 				generation,
 				microphone_feed,
+				self.counters.clone(),
 			)
 			.map_err(|e| tracing::error!("Failed to create PulseServer: {e}"))?,
 			(AudioSource::Desktop { capture }, _) => desktop::DesktopAudio::spawn(

@@ -3,9 +3,9 @@
 //! [`analyze`] turns one [`StreamStats`] window into [`Finding`]s: which part
 //! of the host limits the stream, and what the operator can change. It runs
 //! once per published window on the management task, never on a media path,
-//! and sees only what the host measures. Problems on the client (decoder
-//! speed, display pacing) or on the network after the host's socket are
-//! outside it.
+//! and sees what the host measures plus the client's FEC loss reports.
+//! Other problems on the client (decoder speed, display pacing) are outside
+//! it.
 //!
 //! Rules are deliberately conservative: a finding names a cause only when the
 //! window's numbers show it, and a window that looks healthy has none.
@@ -153,6 +153,59 @@ pub(crate) fn analyze(stats: &StreamStats, target: &StreamTarget) -> Vec<Finding
 				megabits(target.bitrate_bps as f64)
 			),
 			hint: Some("Lower the bitrate in the client, or use a wired connection.".into()),
+		});
+	}
+
+	let host_drops = stats.network.as_ref().map_or(0, |network| network.host_queue_drops);
+	if let Some(fec) = stats.fec.as_ref().filter(|fec| fec.client_unrecoverable_blocks > 0) {
+		let block = (fec.client_reports > 0).then(|| fec.client_block_data_packets / fec.client_reports);
+		let parity = if fec.percent_min == fec.percent_max {
+			format!("{} %", fec.percent_max)
+		} else {
+			format!("{}–{} %", fec.percent_min, fec.percent_max)
+		};
+		let hint = if host_drops > 0 {
+			"The host's own network queue dropped packets: lower the bitrate, or give the interface the fq qdisc (see \
+			 the PyroWave bitrate tip in docs/TIPS.md)."
+		} else if fec.client_worst_block_loss_percent > f64::from(fec.percent_max) {
+			"Packets were lost after the host, in bursts larger than the parity can repair. Use a wired connection or \
+			 a less busy Wi-Fi channel, lower the bitrate, or raise [stream.video] fec_max_percentage."
+		} else {
+			"Packets were lost after the host. Use a wired connection or a less busy Wi-Fi channel, or lower the \
+			 bitrate."
+		};
+		findings.push(Finding {
+			id: "client_loss".into(),
+			severity: "warning".into(),
+			title: format!(
+				"The client lost {} block{} of video",
+				fec.client_unrecoverable_blocks,
+				if fec.client_unrecoverable_blocks == 1 { "" } else { "s" }
+			),
+			detail: format!(
+				"{} packets were missing; up to {:.0} % of one block{}, with {parity} parity. {} block{} were repaired.",
+				fec.client_missing_packets,
+				fec.client_worst_block_loss_percent,
+				block.map_or(String::new(), |block| format!(" of {block} packets")),
+				fec.client_recovered_blocks,
+				if fec.client_recovered_blocks == 1 { "" } else { "s" }
+			),
+			hint: Some(hint.into()),
+		});
+	}
+	if host_drops > 0 {
+		findings.push(Finding {
+			id: "host_queue_drops".into(),
+			severity: "warning".into(),
+			title: "The host's network queue dropped packets".into(),
+			detail: format!(
+				"The queue of the interface that routes to the client dropped {host_drops} packets (all traffic on the \
+				 interface)."
+			),
+			hint: Some(
+				"Lower the bitrate, or give the interface the fq qdisc (see the PyroWave bitrate tip in docs/TIPS.md)."
+					.into(),
+			),
 		});
 	}
 
@@ -394,6 +447,7 @@ mod tests {
 			findings: Vec::new(),
 			gpu: None,
 			fec: None,
+			network: None,
 		}
 	}
 
@@ -524,6 +578,52 @@ mod tests {
 		// When the host also misses the game's frames, it is not the game.
 		stats.fps = 20.0;
 		assert!(!ids(&stats).contains(&"game_bound".to_string()));
+	}
+
+	/// Loss the client reports names the burst against the parity, and the
+	/// hint follows where the packets were lost.
+	#[test]
+	fn client_loss_names_the_burst_and_where_it_happened() {
+		use moonshine_management::dto::{FecStats, NetworkStats};
+		let mut stats = healthy();
+		stats.fec = Some(FecStats {
+			percent_avg: 20.0,
+			percent_min: 20,
+			percent_max: 20,
+			requested_percent_max: 20,
+			client_reports: 4,
+			client_missing_packets: 150,
+			client_recovered_blocks: 1,
+			client_unrecoverable_blocks: 3,
+			client_worst_block_loss_percent: 35.0,
+			client_block_data_packets: 724,
+			..Default::default()
+		});
+		let findings = analyze(&stats, &TARGET);
+		assert_eq!(findings[0].id, "client_loss");
+		assert_eq!(findings[0].title, "The client lost 3 blocks of video");
+		assert!(
+			findings[0]
+				.detail
+				.contains("up to 35 % of one block of 181 packets, with 20 % parity"),
+			"{}",
+			findings[0].detail
+		);
+		assert!(findings[0].hint.as_ref().unwrap().contains("fec_max_percentage"));
+
+		stats.network = Some(NetworkStats {
+			host_queue_drops: 16,
+			..Default::default()
+		});
+		let ids = ids(&stats);
+		assert_eq!(ids, ["client_loss", "host_queue_drops"]);
+		let findings = analyze(&stats, &TARGET);
+		assert!(findings[0].hint.as_ref().unwrap().contains("fq qdisc"));
+
+		// Repaired loss alone is not a finding.
+		stats.network = None;
+		stats.fec.as_mut().unwrap().client_unrecoverable_blocks = 0;
+		assert!(analyze(&stats, &TARGET).is_empty());
 	}
 
 	#[test]

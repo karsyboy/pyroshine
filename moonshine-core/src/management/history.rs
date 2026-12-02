@@ -37,7 +37,8 @@ use std::time::{Duration, SystemTime};
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
 	FecSummary, FindingCount, HistoryEntry, HistoryEvent, HistoryMode, HistoryPage, HistoryStop, HistoryVideo,
-	PerformanceSummary, SessionDetails, SessionPhase, SessionSnapshot, StageSummary, StreamStats, TimelinePoint,
+	NetworkStats, PerformanceSummary, SessionDetails, SessionPhase, SessionSnapshot, StageSummary, StreamStats,
+	TimelinePoint,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -155,6 +156,21 @@ struct Accumulator {
 	composited_frames: u64,
 	samples_dropped: u64,
 	fec: FecTotal,
+	network: NetworkTotal,
+}
+
+#[derive(Default)]
+struct NetworkTotal {
+	windows: u32,
+	/// Round-trip averages weighted by window, and the highest.
+	rtt: (f64, u32),
+	rtt_max: Option<f64>,
+	socket_waits: u64,
+	socket_wait_ms: f64,
+	host_queue_drops: u64,
+	idr_requests: u64,
+	reference_invalidations: u64,
+	audio_underruns: u64,
 }
 
 #[derive(Default)]
@@ -172,10 +188,14 @@ struct FecTotal {
 	client_unrecoverable_blocks: u64,
 	windows_with_loss: u32,
 	windows_with_unrecoverable_loss: u32,
+	worst_block_loss_percent: f64,
+	block_data_packets: u64,
+	at_max_ms: u64,
 }
 
 impl Accumulator {
-	fn add(&mut self, stats: &StreamStats) {
+	/// Add a window; `fec_max` is the configured maximum parity, when known.
+	fn add(&mut self, stats: &StreamStats, fec_max: Option<u8>) {
 		self.windows += 1;
 		self.streaming_ms += stats.window_ms;
 		self.frames += stats.frames;
@@ -233,6 +253,28 @@ impl Accumulator {
 			total.client_unrecoverable_blocks += fec.client_unrecoverable_blocks;
 			total.windows_with_loss += u32::from(fec.client_missing_packets > 0);
 			total.windows_with_unrecoverable_loss += u32::from(fec.client_unrecoverable_blocks > 0);
+			total.worst_block_loss_percent = total.worst_block_loss_percent.max(fec.client_worst_block_loss_percent);
+			total.block_data_packets += fec.client_block_data_packets;
+			if fec_max.is_some_and(|max| max > 0 && fec.percent_max >= max) {
+				total.at_max_ms += stats.window_ms;
+			}
+		}
+		if let Some(network) = &stats.network {
+			let total = &mut self.network;
+			total.windows += 1;
+			if let Some(rtt) = network.rtt_avg_ms {
+				total.rtt.0 += rtt;
+				total.rtt.1 += 1;
+			}
+			if let Some(rtt) = network.rtt_max_ms {
+				total.rtt_max = Some(total.rtt_max.map_or(rtt, |max: f64| max.max(rtt)));
+			}
+			total.socket_waits += network.socket_waits;
+			total.socket_wait_ms += network.socket_wait_ms;
+			total.host_queue_drops += network.host_queue_drops;
+			total.idr_requests += network.idr_requests;
+			total.reference_invalidations += network.reference_invalidations;
+			total.audio_underruns += network.audio_underruns;
 		}
 		for finding in &stats.findings {
 			let count = self.findings.entry(finding.id.clone()).or_insert_with(|| FindingCount {
@@ -299,6 +341,20 @@ impl Accumulator {
 				client_unrecoverable_blocks: self.fec.client_unrecoverable_blocks,
 				windows_with_loss: self.fec.windows_with_loss,
 				windows_with_unrecoverable_loss: self.fec.windows_with_unrecoverable_loss,
+				worst_block_loss_percent: self.fec.worst_block_loss_percent,
+				block_data_packets_avg: (self.fec.client_reports > 0)
+					.then(|| self.fec.block_data_packets as f64 / self.fec.client_reports as f64),
+				at_max_ms: self.fec.at_max_ms,
+			}),
+			network: (self.network.windows > 0).then(|| NetworkStats {
+				rtt_avg_ms: average(self.network.rtt),
+				rtt_max_ms: self.network.rtt_max,
+				socket_waits: self.network.socket_waits,
+				socket_wait_ms: self.network.socket_wait_ms,
+				host_queue_drops: self.network.host_queue_drops,
+				idr_requests: self.network.idr_requests,
+				reference_invalidations: self.network.reference_invalidations,
+				audio_underruns: self.network.audio_underruns,
 			}),
 		})
 	}
@@ -529,7 +585,13 @@ impl Recorder {
 	/// [`CHECKPOINT_WINDOWS`] windows.
 	pub(crate) fn observe_stats(&mut self, stats: &StreamStats) -> Option<Write> {
 		let open = self.open.as_mut().filter(|open| open.entry.epoch == stats.epoch)?;
-		open.stats.add(stats);
+		let fec_max = open
+			.entry
+			.video
+			.as_ref()
+			.and_then(|video| video.transport.as_ref())
+			.map(|transport| transport.fec_max_percentage);
+		open.stats.add(stats, fec_max);
 		open.timeline.add(stats);
 		open.unsaved_windows += 1;
 		(open.unsaved_windows >= CHECKPOINT_WINDOWS).then(|| {
@@ -1165,6 +1227,7 @@ mod tests {
 				processes: Vec::new(),
 			}),
 			fec: None,
+			network: None,
 		}
 	}
 
@@ -1390,13 +1453,19 @@ mod tests {
 	/// client that resumes in another mode is recorded.
 	#[test]
 	fn streaming_is_checkpointed_with_its_timeline_and_fec() {
-		use moonshine_management::dto::FecStats;
+		use moonshine_management::dto::{FecStats, TransportDetails};
 		let mut recorder = Recorder::new(true);
-		recorder.observe(
-			&snapshot(SessionPhase::Streaming, Some(details(5, true)), None),
-			1_000,
-			no_label,
-		);
+		let mut session = details(5, true);
+		session.video.as_mut().unwrap().transport = Some(TransportDetails {
+			fec_mode: "auto".into(),
+			fec_percentage: 0,
+			fec_min_percentage: 0,
+			fec_max_percentage: 20,
+			pacing: Some("bitrate".into()),
+			host_link_mbps: Some(2500),
+			client_link_mbps: None,
+		});
+		recorder.observe(&snapshot(SessionPhase::Streaming, Some(session), None), 1_000, no_label);
 		let mut checkpoints = Vec::new();
 		for second in 1..=u64::from(CHECKPOINT_WINDOWS) * 2 {
 			let protected = second < 10;
@@ -1409,7 +1478,19 @@ mod tests {
 				client_reports: u64::from(lost),
 				client_missing_packets: u64::from(lost) * 12,
 				client_unrecoverable_blocks: u64::from(lost),
+				client_worst_block_loss_percent: if lost { 35.0 } else { 0.0 },
+				client_block_data_packets: u64::from(lost) * 181,
 				..Default::default()
+			});
+			window.network = Some(NetworkStats {
+				rtt_avg_ms: Some(if lost { 12.0 } else { 3.0 }),
+				rtt_max_ms: Some(if lost { 40.0 } else { 5.0 }),
+				socket_waits: 1,
+				socket_wait_ms: 0.25,
+				host_queue_drops: 0,
+				idr_requests: u64::from(lost),
+				reference_invalidations: 0,
+				audio_underruns: u64::from(second == 100),
 			});
 			checkpoints.extend(recorder.observe_stats(&window));
 		}
@@ -1425,6 +1506,17 @@ mod tests {
 		assert!((fec.percent_avg - 20.0 * 9.0 / 240.0).abs() < 1e-9);
 		assert_eq!((fec.client_missing_packets, fec.client_unrecoverable_blocks), (12, 1));
 		assert_eq!((fec.windows_with_loss, fec.windows_with_unrecoverable_loss), (1, 1));
+		assert_eq!(fec.worst_block_loss_percent, 35.0);
+		assert_eq!(fec.block_data_packets_avg, Some(181.0));
+		assert_eq!(fec.at_max_ms, 9_000, "the windows at the configured 20 %");
+		let network = performance.network.as_ref().unwrap();
+		assert_eq!(network.rtt_max_ms, Some(40.0));
+		assert!((network.rtt_avg_ms.unwrap() - (3.0 * 239.0 + 12.0) / 240.0).abs() < 1e-9);
+		assert_eq!(
+			(network.socket_waits, network.idr_requests, network.audio_underruns),
+			(240, 1, 1)
+		);
+		assert!((network.socket_wait_ms - 60.0).abs() < 1e-9);
 		assert_eq!(
 			checkpoints[1].entry.server_version.as_deref(),
 			Some(env!("CARGO_PKG_VERSION"))
