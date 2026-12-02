@@ -79,6 +79,20 @@ export interface VideoDetails {
   pyrowave_dialect: string | null;
   /** Encoder backend and GPU; absent from older daemons. */
   encoder?: EncoderDetails | null;
+  /** Parity policy and transport pacing; absent from older daemons. */
+  transport?: TransportDetails | null;
+}
+
+export interface TransportDetails {
+  fec_mode: "off" | "fixed" | "auto" | string;
+  /** The fixed percentage, or where automatic FEC starts. */
+  fec_percentage: number;
+  fec_min_percentage: number;
+  fec_max_percentage: number;
+  /** PyroWave only: `link` (sent at the wired link's burst share) or `bitrate` (spread over the frame's bitrate window). */
+  pacing?: "link" | "bitrate" | string | null;
+  host_link_mbps?: number | null;
+  client_link_mbps?: number | null;
 }
 
 export interface EncoderDetails {
@@ -234,6 +248,24 @@ export interface StreamStats {
   findings?: Finding[];
   /** Capture GPU activity; absent when the driver exposes no sensors (and from older daemons). */
   gpu?: GpuStats | null;
+  /** Parity the frames carried and the client's loss reports; absent from older daemons. */
+  fec?: FecStats | null;
+}
+
+/** Forward error correction over one window (or a span of windows in a session timeline). */
+export interface FecStats {
+  percent_avg: number;
+  percent_min: number;
+  percent_max: number;
+  /** Highest percentage configured or chosen by automatic FEC. */
+  requested_percent_max: number;
+  data_shards: number;
+  parity_shards: number;
+  /** Moonlight reports only blocks that lost packets: zero means no loss was reported. */
+  client_reports: number;
+  client_missing_packets: number;
+  client_recovered_blocks: number;
+  client_unrecoverable_blocks: number;
 }
 
 /** Capture GPU readings over one window. Each value is null when the driver does not report it. */
@@ -470,13 +502,46 @@ export interface HistoryEntry {
     bitrate_bps: number;
     encoder?: string | null;
     gpu?: string | null;
+    packet_size?: number | null;
+    encrypted?: boolean | null;
+    transport?: TransportDetails | null;
   } | null;
   audio_channels?: number | null;
   disconnects: number;
   reconnects: number;
-  events: { at_ms: number; kind: "disconnected" | "reconnected" | "stopped" | string; detail?: string | null }[];
+  events: { at_ms: number; kind: "disconnected" | "reconnected" | "video_changed" | "stopped" | string; detail?: string | null }[];
   stop?: { reason: string; message: string; detail?: string | null; hint?: string | null; unexpected: boolean } | null;
   performance?: PerformanceSummary | null;
+  /** Pyroshine version that recorded the session; absent from older records. */
+  server_version?: string | null;
+  /** Statistics over time; only when one session is requested, and absent from older records. */
+  timeline?: TimelinePoint[] | null;
+}
+
+/** One or more consecutive statistics windows of a session; long sessions merge neighbours. */
+export interface TimelinePoint {
+  at_ms: number;
+  span_ms: number;
+  windows: number;
+  frames: number;
+  fps: number;
+  fps_min: number;
+  source_fps?: number | null;
+  key_frames: number;
+  encoded_bitrate_bps: number;
+  wire_bitrate_bps: number;
+  /** Average microseconds per stage id, including `total`. */
+  stage_avg_us: Record<string, number>;
+  latency_p95_us: number;
+  latency_max_us: number;
+  stale_frames_dropped: number;
+  failed_packets: number;
+  discarded_packets: number;
+  composited_frames?: number;
+  fec?: FecStats | null;
+  gpu_busy_percent?: number | null;
+  encoder_busy_percent?: number | null;
+  gpu_temperature_c?: number | null;
 }
 
 export interface PerformanceSummary {
@@ -495,6 +560,24 @@ export interface PerformanceSummary {
   encoder_busy_avg_percent?: number | null;
   gpu_temperature_max_c?: number | null;
   findings: { id: string; severity: string; title: string; windows: number }[];
+  key_frames?: number | null;
+  source_fps_avg?: number | null;
+  composited_percent?: number | null;
+  samples_dropped?: number | null;
+  fec?: FecSummary | null;
+}
+
+export interface FecSummary {
+  percent_avg: number;
+  percent_max: number;
+  /** Streaming time with any parity. */
+  protected_ms: number;
+  client_reports: number;
+  client_missing_packets: number;
+  client_recovered_blocks: number;
+  client_unrecoverable_blocks: number;
+  windows_with_loss: number;
+  windows_with_unrecoverable_loss: number;
 }
 
 export interface HistoryPage {

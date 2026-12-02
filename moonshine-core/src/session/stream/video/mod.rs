@@ -523,6 +523,8 @@ pub(crate) struct VideoStreamHandle {
 	invalidate_tx: broadcast::Sender<(u32, u32)>,
 	reset_tx: std::sync::mpsc::Sender<pipeline::EpochActivation>,
 	fec_feedback_tx: watch::Sender<FrameFecStatus>,
+	/// Totals of the client's FEC reports, for management telemetry.
+	client_fec: std::sync::Arc<fec::ClientFecCounters>,
 	packet_tx: mpsc::Sender<VideoPacketMessage>,
 	pause_tx: watch::Sender<u64>,
 	reconfigure_tx: std::sync::mpsc::Sender<VideoReconfigureCommand>,
@@ -639,6 +641,7 @@ impl VideoStreamHandle {
 			block_count = status.block_count,
 			"Received Moonlight frame FEC status"
 		);
+		self.client_fec.record(&status);
 		let serial = self.fec_feedback_tx.borrow().serial.wrapping_add(1).max(1);
 		status.serial = serial;
 		self.fec_feedback_tx.send_replace(status);
@@ -671,6 +674,7 @@ impl VideoStreamHandle {
 			invalidate_tx: broadcast::channel(16).0,
 			reset_tx: std::sync::mpsc::channel().0,
 			fec_feedback_tx: watch::channel(FrameFecStatus::default()).0,
+			client_fec: Default::default(),
 			packet_tx,
 			reconfigure_tx: std::sync::mpsc::channel().0,
 			demand: MediaDemand::new(),
@@ -684,11 +688,13 @@ pub(crate) struct VideoStream {
 	frame_rx: crate::session::capture::admission::CaptureReceiver,
 	hdr_metadata_tx: watch::Sender<HdrModeState>,
 	stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
+	client_fec: std::sync::Arc<fec::ClientFecCounters>,
 	/// Receives the encoder's failure if it ends the session.
 	stop_cause: crate::session::failure::StopCauseSlot,
 }
 
 impl VideoStream {
+	#[allow(clippy::too_many_arguments)]
 	pub async fn new(
 		config: VideoStreamConfig,
 		address: String,
@@ -696,6 +702,7 @@ impl VideoStream {
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		_stop: ShutdownManager<SessionShutdownReason>,
 		stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
+		client_fec: std::sync::Arc<fec::ClientFecCounters>,
 		stop_cause: crate::session::failure::StopCauseSlot,
 	) -> Result<Self, ()> {
 		tracing::debug!("Initializing video stream.");
@@ -714,6 +721,7 @@ impl VideoStream {
 			frame_rx,
 			hdr_metadata_tx,
 			stats_tx,
+			client_fec,
 			stop_cause,
 		})
 	}
@@ -733,6 +741,7 @@ impl VideoStream {
 			frame_rx,
 			hdr_metadata_tx,
 			stats_tx,
+			client_fec,
 			stop_cause,
 		} = self;
 
@@ -812,6 +821,7 @@ impl VideoStream {
 			invalidate_tx,
 			reset_tx,
 			fec_feedback_tx,
+			client_fec,
 			packet_tx,
 			pause_tx,
 			reconfigure_tx,
@@ -1848,6 +1858,7 @@ mod tests {
 				ShutdownManager::new(),
 				broadcast::channel(1).0,
 				Default::default(),
+				Default::default(),
 			)
 			.await
 			.is_err()
@@ -1897,6 +1908,7 @@ mod tests {
 					watch::channel(HdrModeState::new(false)).0,
 					stop.clone(),
 					broadcast::channel(1).0,
+					Default::default(),
 					Default::default(),
 				)
 				.await

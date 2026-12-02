@@ -1,17 +1,18 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Box from "@mui/material/Box";
 import FormControlLabel from "@mui/material/FormControlLabel";
 import Stack from "@mui/material/Stack";
 import Switch from "@mui/material/Switch";
 import Typography from "@mui/material/Typography";
-import type { StreamStats } from "../api/types";
+import type { StreamStats, TimelinePoint } from "../api/types";
 import { HISTORY } from "../state/history";
 import { MONO_FONT } from "../theme";
-import { bitrate, micros } from "../util/format";
+import { bitrate, duration, micros } from "../util/format";
 
 // Home's live graphs, in the style of upstream Moonshine v0.20's Stream panel: canvas plots with a
 // stacked pipeline, keyframe ticks, dashed targets, a hover line and a tooltip. Each point is one of
-// the server's one-second statistics windows.
+// the server's one-second statistics windows. The session history draws the same graphs over a whole
+// session from its stored timeline (`SessionCharts`), where a point may cover several windows.
 
 /** The latency stack, bottom to top; the colors are the theme's `chart` palette. */
 export const STAGES: { id: string; label: string }[] = [
@@ -30,17 +31,168 @@ export const stageColor = (id: string) => `var(--mui-palette-chart-${id})`;
 
 const SECONDS = HISTORY;
 
+/** Where points sit on a graph's time axis and how times are labelled. */
+interface TimeAxis {
+  /** Position of point `i` across the plot: 0 is the left edge, 1 the right. */
+  position: (points: StreamStats[], i: number) => number;
+  /** Labels under the plot. */
+  ticks: { at: number; label: string }[];
+  /** When point `i` was measured, for the readout of a hovered point. */
+  describe: (points: StreamStats[], i: number) => string;
+  /** Streaming stopped before point `i` (a client away); lines break there. */
+  gap: (points: StreamStats[], i: number) => boolean;
+}
+
+/** The last `SECONDS` one-second windows, the newest at the right edge. */
+const LIVE_AXIS: TimeAxis = {
+  position: (points, i) => 1 - (points.length - 1 - i) / (SECONDS - 1),
+  ticks: [
+    ...[0, 0.25, 0.5, 0.75].map((at) => ({ at, label: `−${Math.round(SECONDS * (1 - at))} s` })),
+    { at: 1, label: "now" },
+  ],
+  describe: (points, i) => `${i - points.length + 1} s`,
+  gap: () => false,
+};
+
+/** A whole session by elapsed time, from `startMs` to `endMs`. */
+function sessionAxis(startMs: number, endMs: number): TimeAxis {
+  const length = Math.max(1, endMs - startMs);
+  return {
+    position: (points, i) => Math.min(1, Math.max(0, (points[i].at_ms - startMs) / length)),
+    ticks: [0, 0.25, 0.5, 0.75, 1].map((at) => ({ at, label: duration(length * at) })),
+    describe: (points, i) => {
+      const point = points[i];
+      const covers = point.window_ms > 1500 ? `, ${Math.round(point.window_ms / 1000)} s average` : "";
+      return `at ${duration(point.at_ms - startMs)}${covers}`;
+    },
+    gap: (points, i) => i > 0 && points[i].at_ms - points[i].window_ms - points[i - 1].at_ms > 3 * Math.max(1000, points[i].window_ms),
+  };
+}
+
 /** The stream's targets, drawn as dashed lines. */
 export interface ChartTargets {
   fps?: number;
   bitrateBps?: number;
 }
 
+/** The graphs of the statistics windows in `points`, on `axis`. */
+function ChartGrid({ points, targets, axis, dim }: { points: StreamStats[]; targets: ChartTargets; axis: TimeAxis; dim?: boolean }) {
+  const gpu = points.some((point) => point.gpu?.busy_percent != null || point.gpu?.encoder_busy_percent != null);
+  const fec = points.some((point) => point.fec);
+  return (
+    <Box
+      sx={{
+        display: "grid",
+        gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 440px), 1fr))",
+        gap: 2,
+        opacity: dim ? 0.6 : 1,
+      }}
+    >
+      <LatencyChart points={points} axis={axis} />
+      <BitrateChart points={points} target={targets.bitrateBps} axis={axis} />
+      <FrameRateChart points={points} target={targets.fps} axis={axis} />
+      {fec && <FecChart points={points} axis={axis} />}
+      {gpu && <GpuChart points={points} axis={axis} />}
+    </Box>
+  );
+}
+
+/** A session's stored timeline as statistics windows, so the live graphs can draw it. */
+export function timelineWindows(timeline: TimelinePoint[], labels?: Map<string, string>): StreamStats[] {
+  return timeline.map((point) => ({
+    epoch: 0,
+    at_ms: point.at_ms,
+    window_ms: point.span_ms,
+    frames: point.frames,
+    fps: point.fps,
+    key_frames: point.key_frames,
+    encoded_bitrate_bps: point.encoded_bitrate_bps,
+    wire_bitrate_bps: point.wire_bitrate_bps,
+    transport_overhead_percent: null,
+    packets: 0,
+    failed_packets: point.failed_packets,
+    discarded_packets: point.discarded_packets,
+    stale_frames_dropped: point.stale_frames_dropped,
+    samples_dropped: 0,
+    stages: Object.entries(point.stage_avg_us).map(([id, avg]) => ({
+      id,
+      label: labels?.get(id) ?? STAGES.find((s) => s.id === id)?.label ?? id,
+      avg_us: avg,
+      p50_us: avg,
+      p95_us: id === "total" ? point.latency_p95_us : avg,
+      max_us: id === "total" ? point.latency_max_us : avg,
+    })),
+    capture:
+      point.source_fps != null
+        ? {
+            pacing: "fixed",
+            source_fps: point.source_fps,
+            interval_p50_us: 0,
+            interval_p95_us: 0,
+            interval_p99_us: 0,
+            interval_max_us: 0,
+            interval_stddev_us: 0,
+            uneven_percent: 0,
+            content_age_p50_us: 0,
+            content_age_p95_us: 0,
+          }
+        : null,
+    gpu:
+      point.gpu_busy_percent != null || point.encoder_busy_percent != null
+        ? {
+            driver: "",
+            source: "",
+            busy_percent: point.gpu_busy_percent ?? null,
+            encoder_busy_percent: point.encoder_busy_percent ?? null,
+            core_clock_mhz: null,
+            memory_clock_mhz: null,
+            temperature_c: point.gpu_temperature_c ?? null,
+            hotspot_c: null,
+            power_w: null,
+            power_limit_w: null,
+            vram_used_bytes: null,
+            vram_total_bytes: null,
+            processes: [],
+          }
+        : null,
+    fec: point.fec ?? null,
+  }));
+}
+
+/** A finished (or running) session's graphs from its stored timeline. */
+export function SessionCharts({
+  points,
+  startMs,
+  endMs,
+  targets,
+}: {
+  points: StreamStats[];
+  startMs: number;
+  endMs: number;
+  targets: ChartTargets;
+}) {
+  const axis = useMemo(() => sessionAxis(startMs, endMs), [startMs, endMs]);
+  const widest = Math.max(...points.map((point) => point.window_ms));
+  return (
+    <Box component="section" aria-label="Session graphs">
+      <Stack direction="row" sx={{ alignItems: "baseline", gap: 1.5, flexWrap: "wrap", mb: 1.5 }}>
+        <Typography variant="subtitle2" component="h2">
+          Graphs
+        </Typography>
+        <Typography variant="body2" color="text.secondary">
+          The whole session{widest > 1500 ? `; each point averages up to ${Math.round(widest / 1000)} s` : ", one point per second"}. Gaps are
+          times without a client.
+        </Typography>
+      </Stack>
+      <ChartGrid points={points} targets={targets} axis={axis} />
+    </Box>
+  );
+}
+
 export function LiveCharts({ history, targets, live }: { history: StreamStats[]; targets: ChartTargets; live: boolean }) {
   const [follow, setFollow] = useState(true);
   const [frozen, setFrozen] = useState<StreamStats[] | null>(null);
   const points = live && !follow && frozen ? frozen : history;
-  const gpu = points.some((point) => point.gpu?.busy_percent != null || point.gpu?.encoder_busy_percent != null);
   const span = SECONDS % 60 === 0 ? `${SECONDS / 60} minutes` : `${SECONDS} seconds`;
 
   return (
@@ -77,19 +229,7 @@ export function LiveCharts({ history, targets, live }: { history: StreamStats[];
           />
         )}
       </Stack>
-      <Box
-        sx={{
-          display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 440px), 1fr))",
-          gap: 2,
-          opacity: live ? 1 : 0.6,
-        }}
-      >
-        <LatencyChart points={points} />
-        <BitrateChart points={points} target={targets.bitrateBps} />
-        <FrameRateChart points={points} target={targets.fps} />
-        {gpu && <GpuChart points={points} />}
-      </Box>
+      <ChartGrid points={points} targets={targets} axis={LIVE_AXIS} dim={!live} />
     </Box>
   );
 }
@@ -104,9 +244,10 @@ interface Layout {
   x1: number;
   y0: number;
   y1: number;
-  step: number;
-  /** The x of point `i` of `n`, the newest at the right edge. */
+  /** The x of point `i`. */
   x: (i: number) => number;
+  /** Lines break before point `i`. */
+  gap: (i: number) => boolean;
   /** The y of a value on the current axis. */
   y: (value: number) => number;
   color: (name: string) => string;
@@ -119,8 +260,12 @@ interface Frame {
   h: number;
   y0: number;
   y1: number;
-  /** Points on the time axis; the newest sits at the right edge. */
-  n: number;
+  /** Position of point `i` across the plot, 0 to 1. */
+  position: (i: number) => number;
+  /** Labels under the plot. */
+  ticks: { at: number; label: string }[];
+  /** Lines break before point `i`. */
+  gap: (i: number) => boolean;
   color: (name: string) => string;
 }
 
@@ -141,13 +286,11 @@ function axes(base: Frame, max: number, ticks: number[], label: (value: number) 
   // As wide as the widest label, so none is cut off.
   const x0 = Math.max(34, Math.ceil(Math.max(0, ...ticks.map((tick) => ctx.measureText(label(tick)).width))) + 10);
   const x1 = w - 6;
-  const step = (x1 - x0) / (SECONDS - 1);
   const layout: Layout = {
     ...base,
     x0,
     x1,
-    step,
-    x: (i) => x1 - (base.n - 1 - i) * step,
+    x: (i) => x0 + base.position(i) * (x1 - x0),
     y: (value) => base.y0 - (Math.min(value, max) / max) * (base.y0 - base.y1),
   };
   ctx.strokeStyle = base.color("chart-grid");
@@ -162,15 +305,11 @@ function axes(base: Frame, max: number, ticks: number[], label: (value: number) 
     ctx.textBaseline = "middle";
     ctx.fillText(label(tick), x0 - 6, y);
   }
-  ctx.textAlign = "center";
   ctx.textBaseline = "alphabetic";
-  for (const fraction of [0, 0.25, 0.5, 0.75]) {
-    const seconds = Math.round(SECONDS * (1 - fraction));
-    ctx.textAlign = fraction === 0 ? "left" : "center";
-    ctx.fillText(`−${seconds} s`, x0 + (x1 - x0) * fraction, h - 3);
+  for (const tick of base.ticks) {
+    ctx.textAlign = tick.at === 0 ? "left" : tick.at === 1 ? "right" : "center";
+    ctx.fillText(tick.label, x0 + (x1 - x0) * tick.at, h - 3);
   }
-  ctx.textAlign = "right";
-  ctx.fillText("now", x1, h - 3);
   return layout;
 }
 
@@ -184,6 +323,7 @@ function line(layout: Layout, points: StreamStats[], value: (point: StreamStats)
       open = false;
       return;
     }
+    if (layout.gap(i)) open = false;
     const x = layout.x(i);
     const y = layout.y(v);
     if (open) ctx.lineTo(x, y);
@@ -196,17 +336,36 @@ function line(layout: Layout, points: StreamStats[], value: (point: StreamStats)
   ctx.stroke();
 }
 
+/** Index ranges `[first, last]` of points without a gap in streaming between them. */
+function runs(layout: Layout, n: number): [number, number][] {
+  const result: [number, number][] = [];
+  let first = 0;
+  for (let i = 1; i < n; i++) {
+    if (layout.gap(i)) {
+      result.push([first, i - 1]);
+      first = i;
+    }
+  }
+  if (n) result.push([first, n - 1]);
+  return result;
+}
+
 function area(layout: Layout, points: StreamStats[], value: (point: StreamStats) => number, color: string, alpha = 0.18) {
   const { ctx } = layout;
   if (!points.length) return;
-  ctx.beginPath();
-  points.forEach((point, i) => (i ? ctx.lineTo(layout.x(i), layout.y(value(point))) : ctx.moveTo(layout.x(i), layout.y(value(point)))));
-  ctx.lineTo(layout.x(points.length - 1), layout.y0);
-  ctx.lineTo(layout.x(0), layout.y0);
-  ctx.closePath();
   ctx.globalAlpha = alpha;
   ctx.fillStyle = color;
-  ctx.fill();
+  for (const [first, last] of runs(layout, points.length)) {
+    ctx.beginPath();
+    for (let i = first; i <= last; i++) {
+      if (i === first) ctx.moveTo(layout.x(i), layout.y(value(points[i])));
+      else ctx.lineTo(layout.x(i), layout.y(value(points[i])));
+    }
+    ctx.lineTo(layout.x(last), layout.y0);
+    ctx.lineTo(layout.x(first), layout.y0);
+    ctx.closePath();
+    ctx.fill();
+  }
   ctx.globalAlpha = 1;
   line(layout, points, value, color);
 }
@@ -246,6 +405,7 @@ function Chart({
   title,
   description,
   points,
+  axis,
   draw,
   readout,
   legend,
@@ -254,6 +414,7 @@ function Chart({
   title: string;
   description: string;
   points: StreamStats[];
+  axis: TimeAxis;
   draw: Draw;
   readout: (point: StreamStats, newest: boolean) => ReactNode;
   legend: LegendEntry[];
@@ -265,6 +426,7 @@ function Chart({
   const scheme = useSchemeVersion();
   const x0 = useRef(34);
   const index = hover != null && hover < points.length ? hover : null;
+  const xOf = (width: number, i: number) => x0.current + axis.position(points, i) * (width - 6 - x0.current);
 
   useEffect(() => {
     const element = canvas.current;
@@ -286,7 +448,20 @@ function Chart({
     ctx.clearRect(0, 0, size.w, size.h);
     const style = getComputedStyle(element);
     const color = (name: string) => style.getPropertyValue(`--mui-palette-${name}`).trim() || "#888";
-    const layout = draw({ ctx, w: size.w, h: size.h, y0: size.h - 18, y1: 6, n: points.length, color }, points);
+    const layout = draw(
+      {
+        ctx,
+        w: size.w,
+        h: size.h,
+        y0: size.h - 18,
+        y1: 6,
+        position: (i) => axis.position(points, i),
+        ticks: axis.ticks,
+        gap: (i) => axis.gap(points, i),
+        color,
+      },
+      points,
+    );
     x0.current = layout.x0;
     if (index != null) {
       const x = Math.round(layout.x(index)) + 0.5;
@@ -299,7 +474,7 @@ function Chart({
       ctx.stroke();
       ctx.setLineDash([]);
     }
-  }, [points, size, scheme, index, draw]);
+  }, [points, size, scheme, index, draw, axis]);
 
   // Pointer events cover mouse, touch and pen. A horizontal swipe slides over the graph and a
   // vertical one still scrolls the page (touch-action: pan-y).
@@ -307,15 +482,17 @@ function Chart({
     const element = canvas.current;
     if (!element || !points.length) return;
     const rect = element.getBoundingClientRect();
-    const x1 = rect.width - 6;
-    const step = (x1 - x0.current) / (SECONDS - 1);
-    const i = points.length - 1 - Math.round((x1 - (event.clientX - rect.left)) / step);
-    setHover(Math.max(0, Math.min(points.length - 1, i)));
+    const x = event.clientX - rect.left;
+    let nearest = 0;
+    for (let i = 1; i < points.length; i++) {
+      if (Math.abs(xOf(rect.width, i) - x) < Math.abs(xOf(rect.width, nearest) - x)) nearest = i;
+    }
+    setHover(nearest);
   };
 
   const newest = points.length ? points[points.length - 1] : null;
   const selected = index != null ? points[index] : newest;
-  const tipX = index != null && canvas.current ? tooltipLeft(canvas.current, points.length, index, x0.current) : null;
+  const tipX = index != null && canvas.current ? tooltipLeft(canvas.current, xOf(canvas.current.clientWidth, index)) : null;
 
   return (
     <Box
@@ -340,7 +517,7 @@ function Chart({
           sx={{ fontFamily: MONO_FONT, fontSize: 12.5, color: "text.secondary", fontVariantNumeric: "tabular-nums", "& b": { color: "text.primary", fontWeight: 500, fontSize: 15 } }}
         >
           {selected ? readout(selected, index == null) : "Waiting for frames…"}
-          {index != null && ` · ${index - points.length + 1} s`}
+          {index != null && ` · ${axis.describe(points, index)}`}
         </Typography>
       </Stack>
       <Box
@@ -408,11 +585,10 @@ function Chart({
   );
 }
 
-/** Beside the hover line, on the side with more room. */
-function tooltipLeft(element: HTMLCanvasElement, n: number, i: number, x0: number): number {
+/** Beside the hover line at `lineX`, on the side with more room. */
+function tooltipLeft(element: HTMLCanvasElement, lineX: number): number {
   const width = element.clientWidth;
-  const x1 = width - 6;
-  const x = x1 - (n - 1 - i) * ((x1 - x0) / (SECONDS - 1)) + 16; // the card's padding
+  const x = lineX + 16; // the card's padding
   const tip = 360;
   return Math.max(0, Math.min(width + 32 - tip, x > width / 2 ? x - tip - 12 : x + 12));
 }
@@ -446,7 +622,7 @@ function stageLabels(points: StreamStats[]): Map<string, string> {
   return labels;
 }
 
-function LatencyChart({ points }: { points: StreamStats[] }) {
+function LatencyChart({ points, axis }: { points: StreamStats[]; axis: TimeAxis }) {
   const present = STAGES.filter((s) => points.some((point) => stage(point, s.id)));
   const shown = present.length ? present : STAGES.filter((s) => ["import", "convert", "encode", "send"].includes(s.id));
   const labels = stageLabels(points);
@@ -455,6 +631,7 @@ function LatencyChart({ points }: { points: StreamStats[] }) {
       title="Frame latency"
       description="Time of each pipeline stage per frame, stacked, with the slowest frame of each second"
       points={points}
+      axis={axis}
       draw={drawLatency}
       readout={(point) => {
         const total = stage(point, "total");
@@ -481,12 +658,17 @@ const drawLatency: Draw = (frame, points) => {
   for (const s of STAGES) {
     const top = points.map((point, i) => base[i] + ms(stage(point, s.id)?.avg_us));
     if (top.every((v, i) => v === base[i])) continue;
-    ctx.beginPath();
-    points.forEach((_, i) => (i ? ctx.lineTo(layout.x(i), layout.y(top[i])) : ctx.moveTo(layout.x(i), layout.y(top[i]))));
-    for (let i = points.length - 1; i >= 0; i--) ctx.lineTo(layout.x(i), layout.y(base[i]));
-    ctx.closePath();
     ctx.fillStyle = layout.color(`chart-${s.id}`);
-    ctx.fill();
+    for (const [first, last] of runs(layout, points.length)) {
+      ctx.beginPath();
+      for (let i = first; i <= last; i++) {
+        if (i === first) ctx.moveTo(layout.x(i), layout.y(top[i]));
+        else ctx.lineTo(layout.x(i), layout.y(top[i]));
+      }
+      for (let i = last; i >= first; i--) ctx.lineTo(layout.x(i), layout.y(base[i]));
+      ctx.closePath();
+      ctx.fill();
+    }
     base = top;
   }
   line(layout, points, (point) => ms(stage(point, "total")?.max_us), layout.color("text-primary"), 1.25);
@@ -536,12 +718,15 @@ function LatencyTooltip({ point, labels }: { point: StreamStats; labels: Map<str
   );
 }
 
-function BitrateChart({ points, target: goal }: { points: StreamStats[]; target?: number }) {
+function BitrateChart({ points, target: goal, axis }: { points: StreamStats[]; target?: number; axis: TimeAxis }) {
+  // Every frame of an intra-only codec (PyroWave) is a keyframe; marking them all says nothing.
+  const intra = points.some((point) => point.frames > 0) && points.every((point) => point.key_frames >= point.frames);
   return (
     <Chart
       title="Bitrate"
       description="Bitrate on the wire, with the target bitrate and keyframes marked"
       points={points}
+      axis={axis}
       draw={(frame, pts) => {
         const peak = Math.max(1, ...pts.map((point) => point.wire_bitrate_bps / 1e6), (goal ?? 0) / 1e6);
         const max = niceMax(peak * 1.05, [5, 10, 20, 40, 60, 80, 100, 150, 200, 300, 400, 500, 750, 1000, 1500, 2000, 2500]);
@@ -554,7 +739,7 @@ function BitrateChart({ points, target: goal }: { points: StreamStats[]; target?
         const { ctx } = layout;
         ctx.fillStyle = layout.color("primary-main");
         pts.forEach((point, i) => {
-          if (!point.key_frames) return;
+          if (!point.key_frames || intra) return;
           const x = Math.round(layout.x(i));
           ctx.fillRect(x - 1, layout.y1, 2, 6);
           ctx.globalAlpha = 0.35;
@@ -568,26 +753,27 @@ function BitrateChart({ points, target: goal }: { points: StreamStats[]; target?
       readout={(point) => (
         <>
           <b>{bitrate(point.wire_bitrate_bps)}</b> on the wire · {bitrate(point.encoded_bitrate_bps)} encoded
-          {point.key_frames ? " · keyframe" : ""}
+          {point.key_frames && !intra ? " · keyframe" : ""}
         </>
       )}
       legend={[
         { label: "Wire", color: "var(--mui-palette-chart-data)" },
         { label: "Encoded", color: "var(--mui-palette-chart-second)", line: true },
         ...(goal ? [{ label: `Target ${bitrate(goal)}`, color: "var(--mui-palette-text-secondary)", line: true, dashed: true }] : []),
-        { label: "Keyframe", color: "var(--mui-palette-primary-main)" },
+        ...(intra ? [] : [{ label: "Keyframe", color: "var(--mui-palette-primary-main)" }]),
       ]}
     />
   );
 }
 
-function FrameRateChart({ points, target: goal }: { points: StreamStats[]; target?: number }) {
+function FrameRateChart({ points, target: goal, axis }: { points: StreamStats[]; target?: number; axis: TimeAxis }) {
   const game = points.some((point) => point.capture && point.capture.source_fps > 0);
   return (
     <Chart
       title="Frame rate"
       description="Frames sent per second and the game's own frame rate, against the stream's target"
       points={points}
+      axis={axis}
       draw={(frame, pts) => {
         const want = goal || Math.max(60, ...pts.map((point) => point.fps));
         const max = niceMax(want * 1.15, [35, 70, 105, 140, 175, 280]);
@@ -615,7 +801,7 @@ function FrameRateChart({ points, target: goal }: { points: StreamStats[]; targe
   );
 }
 
-function GpuChart({ points }: { points: StreamStats[] }) {
+function GpuChart({ points, axis }: { points: StreamStats[]; axis: TimeAxis }) {
   const encoder = points.some((point) => point.gpu?.encoder_busy_percent != null);
   const busy = points.some((point) => point.gpu?.busy_percent != null);
   return (
@@ -623,6 +809,7 @@ function GpuChart({ points }: { points: StreamStats[] }) {
       title="GPU"
       description="Capture GPU busy and its video encoder busy, in percent"
       points={points}
+      axis={axis}
       draw={(frame, pts) => {
         const layout = axes(frame, 100, [0, 50, 100], (v) => `${v} %`);
         if (busy) area(layout, pts, (point) => point.gpu?.busy_percent ?? 0, layout.color("warning-main"), 0.14);
@@ -649,5 +836,91 @@ function GpuChart({ points }: { points: StreamStats[] }) {
         ...(encoder ? [{ label: "Video encoder", color: "var(--mui-palette-chart-data)", line: true }] : []),
       ]}
     />
+  );
+}
+
+/** Marks above the plot at the points `pick` selects, with a faint line down. */
+function marks(layout: Layout, points: StreamStats[], pick: (point: StreamStats) => boolean, color: string) {
+  const { ctx } = layout;
+  ctx.fillStyle = color;
+  points.forEach((point, i) => {
+    if (!pick(point)) return;
+    const x = Math.round(layout.x(i));
+    ctx.fillRect(x - 1, layout.y1, 3, 6);
+    ctx.globalAlpha = 0.3;
+    ctx.fillRect(x, layout.y1 + 6, 1, layout.y0 - layout.y1 - 6);
+    ctx.globalAlpha = 1;
+  });
+}
+
+const lost = (point: StreamStats) => (point.fec?.client_unrecoverable_blocks ?? 0) > 0;
+const repaired = (point: StreamStats) => !lost(point) && (point.fec?.client_missing_packets ?? 0) > 0;
+
+function FecChart({ points, axis }: { points: StreamStats[]; axis: TimeAxis }) {
+  return (
+    <Chart
+      title="FEC and client loss"
+      description="Parity the frames carried in percent, with the seconds in which the client reported repaired or lost blocks marked"
+      points={points}
+      axis={axis}
+      draw={(frame, pts) => {
+        const peak = Math.max(5, ...pts.map((point) => Math.max(point.fec?.percent_max ?? 0, point.fec?.requested_percent_max ?? 0)));
+        const max = niceMax(peak * 1.15, [5, 10, 15, 20, 25, 30, 40, 50, 60, 80, 100, 150, 200]);
+        const layout = axes(frame, max, [0, max / 2, max], (v) => `${+v.toFixed(1)} %`);
+        if (!pts.length) return layout;
+        area(layout, pts, (point) => point.fec?.percent_avg ?? 0, layout.color("chart-data"));
+        line(layout, pts, (point) => point.fec?.percent_max, layout.color("chart-second"), 1);
+        marks(layout, pts, repaired, layout.color("warning-main"));
+        marks(layout, pts, lost, layout.color("error-main"));
+        return layout;
+      }}
+      readout={(point) => {
+        const fec = point.fec;
+        if (!fec) return "No frames";
+        const loss = fec.client_missing_packets
+          ? `${fec.client_recovered_blocks} repaired · ${fec.client_unrecoverable_blocks} lost block${fec.client_unrecoverable_blocks === 1 ? "" : "s"}`
+          : "no loss reported";
+        return (
+          <>
+            <b>{fec.percent_avg.toFixed(fec.percent_avg < 10 ? 1 : 0)} % parity</b> · {loss}
+          </>
+        );
+      }}
+      legend={[
+        { label: "Parity (average)", color: "var(--mui-palette-chart-data)" },
+        { label: "Highest", color: "var(--mui-palette-chart-second)", line: true },
+        { label: "Loss repaired", color: "var(--mui-palette-warning-main)" },
+        { label: "Blocks lost", color: "var(--mui-palette-error-main)" },
+      ]}
+      tooltip={(point) => <FecTooltip point={point} />}
+    />
+  );
+}
+
+function FecTooltip({ point }: { point: StreamStats }) {
+  const fec = point.fec;
+  if (!fec) return null;
+  const row = { display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", gap: 2, whiteSpace: "nowrap", "& > span:last-of-type": { textAlign: "right" } } as const;
+  const rows: [string, string][] = [
+    ["Parity", `${fec.percent_avg.toFixed(1)} % (${fec.percent_min}–${fec.percent_max} %)`],
+    ["Requested", `up to ${fec.requested_percent_max} %`],
+    ["Parity packets", fec.data_shards ? `${fec.parity_shards} for ${fec.data_shards} data` : "—"],
+    ["Client reports", `${fec.client_reports}`],
+    ["Missing packets", `${fec.client_missing_packets}`],
+    ["Blocks repaired", `${fec.client_recovered_blocks}`],
+    ["Blocks lost", `${fec.client_unrecoverable_blocks}`],
+  ];
+  return (
+    <Box sx={{ display: "grid", gap: 0.25 }}>
+      {rows.map(([label, value]) => (
+        <Box key={label} sx={row}>
+          <Box component="span" sx={{ color: "text.secondary" }}>
+            {label}
+          </Box>
+          <span>{value}</span>
+        </Box>
+      ))}
+      <Box sx={{ color: "text.secondary", mt: 0.25 }}>The client reports only blocks that lost packets.</Box>
+    </Box>
   );
 }

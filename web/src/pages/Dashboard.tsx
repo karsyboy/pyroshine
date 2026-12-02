@@ -23,6 +23,7 @@ import { api, errorMessage } from "../api/client";
 import type { AudioDetails, CapturePathStats, CaptureStats, Finding, GpuEngineStats, GpuStats, SessionDetails, SessionPhase, SteamGameState, StreamStats } from "../api/types";
 import { ConfirmDialog, Facts, Hint, PageHeader, StatusDot, phaseColors, phaseLabels } from "../components/common";
 import { LiveCharts, STAGES, stageColor, type ChartTargets } from "../components/LiveCharts";
+import { fecPolicy, pacingDescription } from "../util/transport";
 import { useDaemon, useNow } from "../state/daemon";
 import { usePreferences } from "../state/preferences";
 import { DesktopRecoveryNotice } from "./DesktopMode";
@@ -648,6 +649,8 @@ function StreamDetails({ session }: { session: SessionDetails }) {
                 ["Target bitrate", bitrate(video.bitrate_bps)],
                 ["Packet size", `${video.packet_size} bytes`],
                 ["Minimum FEC", `${video.minimum_fec_packets} packets per frame`],
+                ...(video.transport ? [["FEC", fecPolicy(video.transport)] as [string, string]] : []),
+                ...(video.transport && pacingDescription(video.transport) ? [["Pacing", pacingDescription(video.transport)!] as [string, string]] : []),
                 ["Encryption", video.encrypted ? "AES-128-GCM" : "Off"],
               ]}
             />

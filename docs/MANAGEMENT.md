@@ -293,7 +293,9 @@ While streaming:
 - **Live graphs** plot the last two minutes, one point per second: frame
   latency stacked by pipeline stage with the slowest frame as a line, the
   bitrate on the wire with keyframes marked, the frames sent and the game's own
-  frame rate against the target, and GPU and video encoder load. Point at a
+  frame rate against the target, the FEC parity the frames carried with the
+  seconds in which the client reported repaired or lost blocks, and GPU and
+  video encoder load. Point at a
   graph (or touch it) to read a moment; the latency graph lists every stage.
   Turn off **Follow** to hold the picture while data keeps arriving. After the
   stream ends, Home keeps its graphs, dimmed, until the next session starts.
@@ -336,14 +338,30 @@ placeholders. `pyroshine diag` writes the same bundle from a terminal
 **Logs → Session history** lists past sessions, newest first: the application
 (and the game started from it), the client, when and for how long, the
 negotiated mode, codec and HDR, disconnects and resumes, and how the session
-ended. Each session has a timeline and a summary measured on the host: frame
-rate, bitrates, dropped frames and packets, per-stage times, GPU load and
-temperature, and recurring findings, compared with the previous session of
-the same application. Nothing comes from the client. **Only unexpected stops**
-lists failed sessions.
+ended. Open a session to see:
+
+- **What was negotiated:** mode, codec, encoder, packet size, encryption, the
+  FEC policy, how PyroWave frames were paced and the wired link speeds, and
+  the Pyroshine version that recorded it.
+- **Events:** disconnects, resumes, a stream mode that changed on resume, and
+  the stop.
+- **A summary:** frame rate and the game's own frame rate, bitrates, FEC
+  parity and how long it was on, packets the client reported missing with the
+  blocks repaired and lost, keyframes, dropped frames and packets, how many
+  frames were composited, per-stage times, GPU load and temperature, and
+  recurring findings, compared with the previous session of the same
+  application.
+- **The graphs Home shows, over the whole session:** one point per second for
+  sessions up to about six minutes; longer sessions average neighbouring
+  seconds, keeping the slowest frame and every loss report. Gaps are times
+  without a client. Sessions recorded by earlier versions have no graphs.
+
+Everything is measured on the host except the client's reports of lost
+packets. **Only unexpected stops** lists failed sessions.
 
 History is stored on the host in `~/.local/share/moonshine/history.sqlite3`,
-for 90 days and at most 1000 sessions by default. See
+for 90 days and at most 1000 sessions by default. A session's graphs take
+at most about 300 KB however long it streamed. See
 [`[history]`](CONFIGURATION.md#history) to change this, stop recording client
 addresses, or turn history off. **Clear** deletes it. If history cannot be
 written (full or read-only disk), the page says so; streaming is never
