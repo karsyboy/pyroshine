@@ -750,6 +750,7 @@ fn find_surface_at(
 			.window_metadata
 			.get(window)
 			.is_some_and(|m| !m.accepts_pointer_input())
+			|| state.hides_behind_focus(window)
 		{
 			continue;
 		}

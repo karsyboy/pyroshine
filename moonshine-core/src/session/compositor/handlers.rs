@@ -582,12 +582,7 @@ impl CompositorHandler for MoonshineCompositor {
 		}
 
 		// If the surface is a toplevel, refresh the space.
-		if let Some(window) = self
-			.space
-			.elements()
-			.find(|w| w.toplevel().map(|t| t.wl_surface() == surface).unwrap_or(false))
-			.cloned()
-		{
+		if let Some(window) = self.find_window_by_surface(surface) {
 			window.on_commit();
 
 			// wlroots' wayland backend drops the size from the initial
@@ -604,6 +599,20 @@ impl CompositorHandler for MoonshineCompositor {
 					state.size = Some(output_size);
 				});
 				toplevel.send_configure();
+			}
+
+			// A native toplevel cannot place itself, so one that keeps a size
+			// below the output (a windowed Wine game or dialog) is centered,
+			// as Wine centers an X11 one, with black around it. Remapping
+			// raises it, so only a changed place is mapped.
+			let size = window.geometry().size;
+			if !size.is_empty() && window.toplevel().is_some_and(|toplevel| toplevel.parent().is_none()) {
+				let location = centered_location(size, self.output_rect());
+				if self.space.element_location(&window) != Some(location) {
+					self.space.map_element(window.clone(), location, false);
+					self.overlay_dirty = true;
+					self.focus_state.mark_dirty();
+				}
 			}
 
 			// Damage sequence tracking (Task 2.1):
@@ -2263,6 +2272,13 @@ impl MoonshineCompositor {
 	}
 }
 
+/// The place of a native toplevel of `size` in `output`: centered when it is
+/// smaller, at the output's origin otherwise (a larger one is fitted down
+/// around its place).
+fn centered_location(size: Size<i32, Logical>, output: Rectangle<i32, Logical>) -> Point<i32, Logical> {
+	output.loc + Point::from(((output.size.w - size.w).max(0) / 2, (output.size.h - size.h).max(0) / 2))
+}
+
 /// How far a window may extend past the output and still only fill it. A
 /// maximized Wine window overhangs the screen by its frame on every side, as
 /// on Windows (2886x1926 for World of Warcraft on 2880x1920); the smallest
@@ -3155,8 +3171,8 @@ impl XwmHandler for MoonshineCompositor {
 		&mut self,
 		_xwm: XwmId,
 		window: X11Surface,
-		_x: Option<i32>,
-		_y: Option<i32>,
+		x: Option<i32>,
+		y: Option<i32>,
 		w: Option<u32>,
 		h: Option<u32>,
 		_reorder: Option<Reorder>,
@@ -3189,10 +3205,20 @@ impl XwmHandler for MoonshineCompositor {
 			return;
 		}
 
-		// Grant geometry changes but ignore position (we control placement).
+		// Grant the request, position included, as a desktop window manager
+		// would: Wine centers a game set to a resolution below the screen's
+		// itself, and the scene is drawn as the X server places each window.
+		// Answering with `geometry()` (relative to the window, so at 0,0)
+		// moved every window that resized itself to the screen's corner.
 		// `enforce_output_geometry` corrects a game window that resizes itself
 		// away from the output.
-		let mut geo = window.geometry();
+		let mut geo = Rectangle::new(window.last_configure().loc, window.geometry().size);
+		if let Some(x) = x {
+			geo.loc.x = x;
+		}
+		if let Some(y) = y {
+			geo.loc.y = y;
+		}
 		if let Some(w) = w {
 			geo.size.w = w as i32;
 		}
@@ -3257,6 +3283,20 @@ impl XwmHandler for MoonshineCompositor {
 #[cfg(test)]
 mod tests {
 	use super::OutputSizeNudge;
+
+	#[test]
+	fn smaller_native_toplevels_are_centered_and_larger_ones_stay_at_the_origin() {
+		use smithay::utils::{Rectangle, Size};
+		let output = Rectangle::from_size(Size::from((3840, 2160)));
+		let place = |w, h| {
+			let loc = super::centered_location(Size::from((w, h)), output);
+			(loc.x, loc.y)
+		};
+		assert_eq!(place(884, 398), (1478, 881));
+		assert_eq!(place(3840, 2160), (0, 0));
+		assert_eq!(place(1920, 2400), (960, 0));
+		assert_eq!(place(5120, 2880), (0, 0));
+	}
 	use super::{own_namespace_pid, pid_in_own_namespace, scan_cmdline_for_app_id};
 	use smithay::utils::{Logical, Size};
 

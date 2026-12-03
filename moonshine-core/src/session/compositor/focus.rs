@@ -354,6 +354,17 @@ impl WindowMetadata {
 		self.steam_legacy_big_picture || self.app_id == crate::session::compositor::x11_focus::STEAM_BIG_PICTURE_APPID
 	}
 
+	/// Returns `true` for Steam's own UI below its overlays: Big Picture and
+	/// its windows, which a game that takes focus covers. Gamescope paints
+	/// only the focus window and the layers above it, so the parts of the
+	/// output a smaller game leaves are black rather than Steam's.
+	pub fn is_steam_backdrop(&self) -> bool {
+		self.is_steam()
+			&& !self
+				.flags
+				.intersects(WindowFlags::OVERLAY | WindowFlags::NOTIFICATION | WindowFlags::EXTERNAL_OVERLAY)
+	}
+
 	/// Returns `true` if Steam's focus contract can identify this window.
 	pub fn is_steam_controlled_candidate(&self) -> bool {
 		self.has_game_id() || self.is_steam() || self.flags.contains(WindowFlags::STREAMING_CLIENT)

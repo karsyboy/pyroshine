@@ -1155,6 +1155,97 @@ mod xwayland_tests {
 		false
 	}
 
+	/// An output point and its color.
+	type PointColor = ((i32, i32), [u8; 3]);
+
+	/// Reads pixels of captured frames back on the CPU, through a renderer of
+	/// its own. Test-only: production frames stay on the GPU.
+	struct FrameReader {
+		renderer: smithay::backend::renderer::gles::GlesRenderer,
+	}
+
+	impl FrameReader {
+		fn new() -> Self {
+			use smithay::backend::egl::{EGLContext, EGLDisplay};
+			let path = super::find_render_node(&None).unwrap();
+			let fd = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+			let device = smithay::backend::allocator::gbm::GbmDevice::new(fd).unwrap();
+			// SAFETY: the EGL display owns its GBM device and outlives the
+			// renderer, which owns a reference to it; the test uses it on one
+			// thread.
+			let display = unsafe { EGLDisplay::new(device) }.unwrap();
+			let context = EGLContext::new(&display).unwrap();
+			// SAFETY: as above.
+			let renderer = unsafe { smithay::backend::renderer::gles::GlesRenderer::new(context) }.unwrap();
+			Self { renderer }
+		}
+
+		/// The RGB of each output point of the next captured frame, waiting
+		/// up to a second for one; `None` without a frame.
+		fn next(
+			&mut self,
+			frames: &crate::session::capture::admission::CaptureReceiver,
+			points: &[(i32, i32)],
+		) -> Option<Vec<[u8; 3]>> {
+			use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
+			use smithay::backend::allocator::{Fourcc, Modifier};
+			use smithay::backend::renderer::{Bind, ExportMem};
+			let frame = frames.recv_timeout(std::time::Duration::from_secs(1)).ok()?;
+			let mut builder = Dmabuf::builder(
+				(frame.width as i32, frame.height as i32),
+				Fourcc::try_from(frame.format).unwrap(),
+				Modifier::from(frame.modifier),
+				DmabufFlags::empty(),
+			);
+			for plane in frame.planes() {
+				builder.add_plane(plane.fd.try_clone_to_owned().unwrap(), plane.offset, plane.stride);
+			}
+			let mut dmabuf = builder.build().unwrap();
+			let colors = {
+				let fb = self.renderer.bind(&mut dmabuf).unwrap();
+				points
+					.iter()
+					.map(|&(x, y)| {
+						let mapping = self
+							.renderer
+							.copy_framebuffer(
+								&fb,
+								smithay::utils::Rectangle::new((x, y).into(), (1, 1).into()),
+								Fourcc::Abgr8888,
+							)
+							.unwrap();
+						let bytes = self.renderer.map_texture(&mapping).unwrap();
+						[bytes[0], bytes[1], bytes[2]]
+					})
+					.collect()
+			};
+			frame.consumed.store(true, std::sync::atomic::Ordering::Release);
+			Some(colors)
+		}
+
+		/// Wait until the captured output shows `expected` at every point.
+		fn shows(
+			&mut self,
+			frames: &crate::session::capture::admission::CaptureReceiver,
+			expected: &[PointColor],
+		) -> Result<(), Vec<PointColor>> {
+			let points: Vec<_> = expected.iter().map(|(point, _)| *point).collect();
+			let mut last = Vec::new();
+			let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+			while std::time::Instant::now() < deadline {
+				let Some(colors) = self.next(frames, &points) else {
+					continue;
+				};
+				let close = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 8);
+				if expected.iter().zip(&colors).all(|((_, want), got)| close(*want, *got)) {
+					return Ok(());
+				}
+				last = points.iter().copied().zip(colors).collect();
+			}
+			Err(last)
+		}
+	}
+
 	fn cardinal(conn: &impl Connection, window: u32, name: &[u8]) -> Option<u32> {
 		let atom = conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
 		let reply = conn
@@ -1573,13 +1664,13 @@ mod xwayland_tests {
 		shut_down(stop);
 	}
 
-	/// A windowed game smaller than the output is fitted to it, but the Steam
+	/// A windowed game larger than the output is fitted to it, but the Steam
 	/// overlay spans the X screen and is drawn with its own transform (as in
 	/// gamescope). Pointer input must follow the overlay's transform while it
 	/// has input focus, or clicks miss and the overlay looks cropped.
 	#[test]
 	#[ignore = "needs a GPU render node and Xwayland"]
-	fn steam_overlay_over_a_smaller_window_keeps_its_own_scale() {
+	fn steam_overlay_over_a_fitted_game_keeps_its_own_scale() {
 		const GAME_APP: u32 = 219990;
 		let (stop, handles, launched) = launch();
 		let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
@@ -1605,8 +1696,8 @@ mod xwayland_tests {
 		// compositor processes it, and the pointer is not mapped again when the
 		// transform changes. The transform follows the focus window's committed
 		// buffer, which can land after X input focus moves (the game takes focus
-		// on its first, full-size buffer; its 640x480 one comes later), so the
-		// move is resent until it lands. A wrong transform never lands it.
+		// on its first, full-size buffer; its 1920x1080 one comes later), so
+		// the move is resent until it lands. A wrong transform never lands it.
 		let moves_to = |output: (i16, i16), scene: (i16, i16)| {
 			wait_until(|| {
 				move_to(output.0, output.1);
@@ -1614,13 +1705,13 @@ mod xwayland_tests {
 			})
 		};
 
-		// 640x480 on 1280x720 is fitted at 1.5x, offset 160 px horizontally.
+		// 1920x1080 on 1280x720 is fitted at 2/3.
 		let game = map_fullscreen(&conn, root, &[(b"STEAM_GAME", GAME_APP)]);
 		conn.configure_window(
 			game,
 			&x11rb::protocol::xproto::ConfigureWindowAux::new()
-				.width(640)
-				.height(480),
+				.width(1920)
+				.height(1080),
 		)
 		.unwrap();
 		conn.flush().unwrap();
@@ -1629,8 +1720,8 @@ mod xwayland_tests {
 			"the game never received focus"
 		);
 		assert!(
-			moves_to((1000, 540), (560, 360)),
-			"output (1000, 540) maps to {:?} in the game's scaled scene, not (560, 360)",
+			moves_to((400, 300), (600, 450)),
+			"output (400, 300) maps to {:?} in the game's scaled scene, not (600, 450)",
 			pointer()
 		);
 
@@ -1656,9 +1747,175 @@ mod xwayland_tests {
 		conn.flush().unwrap();
 		assert!(wait_until(|| input_focus(&conn) == game));
 		assert!(
-			moves_to((1000, 540), (560, 360)),
+			moves_to((400, 300), (600, 450)),
 			"the game's transform did not return: {:?}",
 			pointer()
+		);
+
+		drop(conn);
+		shut_down(stop);
+	}
+
+	/// A windowed game is shown like a monitor shows it: at its own size,
+	/// where it placed itself (Wine centers a window set below the screen's
+	/// resolution), with black around it instead of Steam's UI, which takes no
+	/// clicks there. Only a game larger than the output is scaled, down to fit
+	/// around its own place in the scene. The scene was drawn at each window's
+	/// own origin while input used its place, every resize moved the window
+	/// to the screen's corner, and a smaller game was scaled up (so were the
+	/// small popups it focused, cropping the game behind them).
+	#[test]
+	#[ignore = "needs a GPU render node and Xwayland"]
+	fn windowed_game_is_shown_at_its_size_and_place() {
+		const GAME_APP: u32 = 219990;
+		let (stop, handles, launched) = launch();
+		let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
+		let root = conn.setup().roots[screen_num].root;
+		let pointer = || {
+			let reply = conn.query_pointer(root).unwrap().reply().unwrap();
+			(reply.root_x, reply.root_y)
+		};
+		let move_to = |x: i16, y: i16| {
+			handles
+				.input
+				.send(crate::session::capture::input::CaptureInputEvent::MouseMoveAbsolute {
+					x,
+					y,
+					screen_width: WIDTH as i16,
+					screen_height: HEIGHT as i16,
+				})
+				.unwrap();
+		};
+		// The transform follows the game's committed buffer, which can land
+		// after focus moves, so the move is resent until it lands.
+		let moves_to = |output: (i16, i16), scene: (i16, i16)| {
+			wait_until(|| {
+				move_to(output.0, output.1);
+				pointer() == scene
+			})
+		};
+		let position = |window| {
+			let reply = conn.translate_coordinates(window, root, 0, 0).unwrap().reply().unwrap();
+			(reply.dst_x, reply.dst_y)
+		};
+		let configure = |window, aux: &x11rb::protocol::xproto::ConfigureWindowAux| {
+			conn.configure_window(window, aux).unwrap();
+			conn.flush().unwrap();
+		};
+
+		const RED: [u8; 3] = [255, 0, 0];
+		const WHITE: [u8; 3] = [255, 255, 255];
+		const BLACK: [u8; 3] = [0, 0, 0];
+		let mut reader = FrameReader::new();
+
+		// Steam's UI in white.
+		let steam = conn.generate_id().unwrap();
+		conn.create_window(
+			x11rb::COPY_DEPTH_FROM_PARENT,
+			steam,
+			root,
+			0,
+			0,
+			WIDTH,
+			HEIGHT,
+			0,
+			WindowClass::INPUT_OUTPUT,
+			x11rb::COPY_FROM_PARENT,
+			&CreateWindowAux::new().background_pixel(0xffffff),
+		)
+		.unwrap();
+		set_cardinal(&conn, steam, b"STEAM_GAME", 769);
+		conn.map_window(steam).unwrap();
+		conn.flush().unwrap();
+		assert!(wait_until(
+			|| cardinal(&conn, root, b"_NET_ACTIVE_WINDOW") == Some(steam)
+		));
+		// Sample points avoid the cursor, drawn at the output's center.
+		assert_eq!(reader.shows(&handles.frames, &[((600, 330), WHITE)]), Ok(()));
+
+		// A red game, created at the corner, then centered by itself, as
+		// Wine does.
+		let game = conn.generate_id().unwrap();
+		conn.create_window(
+			x11rb::COPY_DEPTH_FROM_PARENT,
+			game,
+			root,
+			0,
+			0,
+			640,
+			360,
+			0,
+			WindowClass::INPUT_OUTPUT,
+			x11rb::COPY_FROM_PARENT,
+			&CreateWindowAux::new().background_pixel(0xff0000),
+		)
+		.unwrap();
+		set_cardinal(&conn, game, b"STEAM_GAME", GAME_APP);
+		conn.map_window(game).unwrap();
+		conn.flush().unwrap();
+		assert!(wait_until(|| cardinal(&conn, root, b"_NET_ACTIVE_WINDOW") == Some(game)));
+		configure(game, &x11rb::protocol::xproto::ConfigureWindowAux::new().x(320).y(180));
+		assert!(
+			wait_until(|| position(game) == (320, 180)),
+			"the game was placed at {:?}, not where it asked",
+			position(game)
+		);
+		// Drawn 1:1 where it is, with black (not Steam) around it.
+		assert_eq!(
+			reader.shows(
+				&handles.frames,
+				&[
+					((330, 190), RED),
+					((600, 330), RED),
+					((950, 530), RED),
+					((310, 170), BLACK),
+					((970, 550), BLACK),
+					((100, 100), BLACK),
+					((1270, 710), BLACK),
+				]
+			),
+			Ok(())
+		);
+
+		// 1:1, not fitted up: output points are the game's own.
+		assert!(
+			moves_to((400, 250), (400, 250)),
+			"output (400, 250) maps to {:?}, not 1:1 onto the game",
+			pointer()
+		);
+		assert!(
+			moves_to((955, 535), (955, 535)),
+			"output (955, 535) maps to {:?}, not 1:1 near the game's corner",
+			pointer()
+		);
+		// Outside the game is black: Steam's window there takes no input.
+		move_to(100, 100);
+		std::thread::sleep(std::time::Duration::from_millis(300));
+		assert_ne!(
+			pointer(),
+			(100, 100),
+			"the pointer reached Steam's window behind the game"
+		);
+
+		// Larger than the output at (100, 50): scaled down by 2/3 around its
+		// place, so its top-left is the output's.
+		configure(
+			game,
+			&x11rb::protocol::xproto::ConfigureWindowAux::new()
+				.width(1920)
+				.height(1080)
+				.x(100)
+				.y(50),
+		);
+		assert!(
+			moves_to((300, 300), (550, 500)),
+			"output (300, 300) maps to {:?}, not the game's (450, 450) at root (550, 500)",
+			pointer()
+		);
+		assert_eq!(position(game), (100, 50));
+		assert_eq!(
+			reader.shows(&handles.frames, &[((2, 2), RED), ((640, 600), RED), ((1277, 717), RED)]),
+			Ok(())
 		);
 
 		drop(conn);
