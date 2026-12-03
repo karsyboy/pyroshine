@@ -71,7 +71,7 @@ flowchart LR
 | --- | --- | --- |
 | `src/main.rs` | Load config, start the application library, run host checks, construct services, handle SIGTERM/SIGINT | Session state |
 | `config.rs` | Deserialize `config.toml` | Runtime reconfiguration |
-| `app_scanner/` | The application catalog: discover Steam, Lutris, Heroic, Bottles, Faugus Launcher and desktop-entry applications, follow their changes, keep stable IDs and visibility choices, render box art | Sessions (a launch copies its entry) |
+| `app_scanner/` | The application catalog: discover Steam, Lutris, Heroic, Epic Games Launcher, Bottles, Faugus Launcher and desktop-entry applications, follow their changes, keep stable IDs and visibility choices, render box art | Sessions (a launch copies its entry) |
 | `healthcheck.rs`, `gpu.rs` | Probe GPU, Vulkan, DMA-BUF and encoder profiles; verify the capture and encode devices are the same GPU | Encoding |
 | `discovery.rs` | Advertise `_nvstream._tcp` over mDNS | — |
 | `tls.rs`, `clients.rs`, `state.rs`, `durable.rs` | Server identity, paired-client trust, durable `state.toml` | Session authorization |

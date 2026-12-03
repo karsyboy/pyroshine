@@ -364,7 +364,7 @@ export function LibraryContent({
       ) : (
         <Alert severity="info" sx={{ mb: 3 }}>
           <AlertTitle>No game launchers added</AlertTitle>
-          Use Add launcher to list games from Steam, Lutris, Heroic, Bottles, Faugus Launcher or desktop entries automatically.
+          Use Add launcher to list games from Steam, Lutris, Heroic, the Epic Games Launcher, Bottles, Faugus Launcher or desktop entries automatically.
         </Alert>
       )}
 

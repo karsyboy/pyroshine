@@ -503,6 +503,7 @@ Those values are copied to each discovered application. Scanners do not accept
 | `steam` | `library`: required path string | `command`: required array; `{game_id}` is replaced in each argument | Installed Steam games and non-Steam shortcuts added to the host's Steam Library. |
 | `lutris` | `pga_db`: path string, defaults to the user's data directory + `/lutris/pga.db` (usually `~/.local/share/lutris/pga.db`) | `command`: required array; `{slug}` is replaced | Installed entries from the Lutris database. |
 | `heroic` | `config_dir`: path string, defaults to native Heroic config when present, otherwise an existing Flatpak Heroic config, otherwise the native path | `command`: required array; `{app_name}` and `{runner}` are replaced | Installed games across Heroic stores and sideloaded apps; excludes DLC. Native config is usually `~/.config/heroic`; Flatpak config is `~/.var/app/com.heroicgameslauncher.hgl/config/heroic`. |
+| `epic` | `data_dir`: path string, defaults to the user's data directory + `/com.epicgames.eglv2` (usually `~/.local/share/com.epicgames.eglv2`). `cache_dir`: optional path string, defaults to `~/.cache/com.epicgames.eglv2` | `command`: required array; `{app_id}` (the URL-encoded `namespace:item:app` of the launcher's deep link), `{namespace}`, `{item_id}`, `{artifact_id}`, `{app_name}`, `{install_dir}` and `{name}` are replaced | Games installed by the Linux Epic Games Launcher (EGL v2), from its `installations.jsonl`, with titles and release names from its catalog caches. Games start through the launcher's deep link, so it keeps handling sign-in, updates and cloud saves. Unfinished installs, add-ons and Fab content are left out; a game installed twice is listed once, from its newest install. If the catalog has no release name for a game yet, its deep link uses the artifact ID, which may not start it, and a warning is logged; the next scan after the launcher refreshes its catalog fixes the link. |
 | `bottles` | `data_dir`: path string, defaults to the first of `~/.local/share/bottles` and `~/.var/app/com.usebottles.bottles/data/bottles` that holds a `library.yml` | `command`: required array; `{bottle}`, `{program_id}` and `{name}` are replaced. `umu_command`: optional array for UMU entries; `{umu_game}` and `{name}` are replaced | Programs added to the Bottles Library ("Add to Library"), not every program Bottles finds. UMU entries appear once Bottles reports them ready, and only with `umu_command`; entries Bottles starts through Steam are left to the Steam scanner. |
 | `faugus` | `data_dir`: path string, defaults to the first of `~/.local/share/faugus-launcher` and `~/.var/app/io.github.Faugus.faugus-launcher/data/faugus-launcher` that holds a `games.json`, then the same under `~/.config` and the Flatpak `config` directory, where older Faugus releases kept it | `command`: required array; `{game_id}` is replaced. `include_hidden`: boolean, `false` | Games in the [Faugus Launcher](https://github.com/Faugus/faugus-launcher) library. Each starts in the folder holding its executable (its `working_directory`), as from Faugus' own window; `faugus-launcher --game` alone keeps the caller's directory, and some games quit at once elsewhere. Hidden games are skipped unless `include_hidden = true`; games using Faugus' Steam runner are left to the Steam scanner. |
 | `desktop` | `directories`: required array of path strings | No `command` field; uses the desktop entry's `Exec` | Recursively scan `.desktop` files in the supplied directories. |
@@ -525,7 +526,8 @@ Box art comes from local files only, best first: for Steam, art you set in
 Steam (`userdata/*/config/grid`), then the portrait, capsule and header art
 Steam caches in `appcache/librarycache`, then the icon of a Steam desktop
 shortcut; for Lutris, cover art, banners and its shortcut icon; for Heroic, the
-cover art it cached; for Bottles, the grid art it downloaded, then the
+cover art it cached; for the Epic Games Launcher, the box art its own window
+has shown (it caches nothing else); for Bottles, the grid art it downloaded, then the
 program's icon; for Faugus, the game's cover, then its banner and icon; for desktop entries, the entry's icon. If an image cannot
 be read or decoded, the next one is used; clients show a placeholder when none
 works. Nothing is downloaded.
@@ -533,7 +535,7 @@ works. Nothing is downloaded.
 Each discovered game keeps its client-facing ID across rescans, renames,
 reinstalls and restarts (see [Applications](MANAGEMENT.md#applications)). The
 catalog leaves out what clients do not need twice: a desktop shortcut that
-starts a Steam, Lutris, Heroic, Bottles or Faugus game already in the catalog, the same game
+starts a Steam, Lutris, Heroic, Epic, Bottles or Faugus game already in the catalog, the same game
 found by two scanners of one launcher, Steam's Proton and runtime tools, and
 DLC. Games with equal titles from different launchers get the launcher in their
 title, for example `Hades (Steam)` and `Hades (Heroic)`. Individual games can be
@@ -568,6 +570,10 @@ stderr = "journal"
 [[application_scanner]]
 type = "heroic"
 command = ["/usr/bin/heroic", "heroic://launch?appName={app_name}&runner={runner}"]
+
+[[application_scanner]]
+type = "epic"
+command = ["epic-games-launcher", "com.epicgames.launcher://apps/{app_id}?action=launch&silent=true"]
 
 [[application_scanner]]
 type = "bottles"
@@ -617,7 +623,7 @@ running, and clients see the change in their app list.
 
 | Setting | Type / default | Effect |
 | --- | --- | --- |
-| `auto_refresh` | boolean, `true` | Watch each scanner's launcher metadata (Steam manifests, library folders and non-Steam shortcuts, the Lutris database, Heroic library files, the Bottles Library, the Faugus library and its art, desktop-entry directories) and rescan a launcher a few seconds after it changes. When `false`, the list changes only at startup and with **Rescan** in the web interface. |
+| `auto_refresh` | boolean, `true` | Watch each scanner's launcher metadata (Steam manifests, library folders and non-Steam shortcuts, the Lutris database, Heroic library files, the Epic Games Launcher's installations log, catalog caches and image cache, the Bottles Library, the Faugus library and its art, desktop-entry directories) and rescan a launcher a few seconds after it changes. When `false`, the list changes only at startup and with **Rescan** in the web interface. |
 | `poll_interval_secs` | integer, `300`; `30`–`86400` | Seconds between checks for changes that file notifications cannot report, such as network file systems, a drive that is mounted later or an exhausted inotify watch limit. A check compares file metadata only; a launcher is rescanned only when it changed. |
 
 A launcher location that cannot be read (an unmounted drive holding a Steam

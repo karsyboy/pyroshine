@@ -30,7 +30,8 @@ launcher metadata ──inotify / periodic fingerprint──► library thread
 
 A scanner reports results per unit (a Steam library
 folder, the installation's user shortcuts, a Heroic library file, a desktop-entry
-directory, the Lutris database, the Bottles Library, the Faugus `games.json`).
+directory, the Lutris database, the Epic Games Launcher's `installations.jsonl`, the Bottles
+Library, the Faugus `games.json`).
 A unit that cannot be read keeps its previous entries, marked stale, for up to
 seven days; a source that cannot list its units keeps all of them; a single
 unreadable Steam manifest keeps that game. Units are dropped only when the
@@ -56,7 +57,7 @@ everything at once.
 Manual entries keep the ID earlier releases derived from the title
 (SipHash-1-3 of the title, implemented in `identity.rs` so a toolchain update
 cannot renumber them). Discovered entries are keyed by launcher identity
-(`steam:620`, `heroic:legendary/Fortnite`, `lutris:<slug>`, `bottles:<program ID>`, `faugus:<game ID>`, desktop file ID); a
+(`steam:620`, `heroic:legendary/Fortnite`, `lutris:<slug>`, `epic:<namespace>:<item>`, `bottles:<program ID>`, `faugus:<game ID>`, desktop file ID); a
 new key takes the title-derived ID when it is free, so the first run after an
 upgrade reports the IDs clients already know, and a collision gets a
 SHA-256-derived ID instead. The assignment is recorded in `library.toml`, so

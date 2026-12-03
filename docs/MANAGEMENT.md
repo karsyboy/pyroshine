@@ -198,8 +198,8 @@ rules apply to it too. From another device, also allow UDP 47990.
 
 **Applications** lists everything clients can be offered, with the box art
 clients show: your own (manual) entries and the games Pyroshine found through
-its scanners (Steam, Lutris, Heroic, Bottles, Faugus Launcher and desktop
-entries). Installed, removed and renamed games appear here and in clients'
+its scanners (Steam, Lutris, Heroic, Epic Games Launcher, Bottles, Faugus
+Launcher and desktop entries). Installed, removed and renamed games appear here and in clients'
 lists within seconds, without a restart. An active stream is never
 interrupted, even when its game is removed or hidden.
 
@@ -225,8 +225,8 @@ read, for example a Steam library on a drive that is not mounted, the card
 says why and what to do. Its games stay offered from the last good scan
 (marked *Offline library*) until the drive is back.
 
-- **Add launcher** adds a Steam, Lutris, Heroic, Bottles, Faugus Launcher or
-  desktop-entry scanner with its usual paths and command filled in. **Edit**
+- **Add launcher** adds a Steam, Lutris, Heroic, Epic Games Launcher, Bottles,
+  Faugus Launcher or desktop-entry scanner with its usual paths and command filled in. **Edit**
   on a card changes its library location, command and options, or removes it.
 - **Discovery options** turns automatic updates on or off and sets the
   periodic check (see [`[library]`](CONFIGURATION.md#library)).

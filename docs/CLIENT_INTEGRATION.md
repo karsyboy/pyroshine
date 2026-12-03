@@ -32,6 +32,7 @@ Identities are the catalog keys described in the
 | `steam` | Steam app ID or a non-Steam shortcut's 64-bit launch ID (decimal) | `steam:892970`, `steam:17375808096043008000` |
 | `heroic` | store and app name | `heroic:legendary/Fortnite` |
 | `lutris` | game slug | `lutris:quake` |
+| `epic` | catalog namespace and item ID; a second release of the same item adds its app name | `epic:fn:4fe75bbc5a674f4f9b356b5c90567da5` |
 | `bottles` | program ID, or `umu:` and the UMU game for UMU entries | `bottles:3f2c9e1a-6b4d-4f8e-9a1c-2d7e5b8c0f14`, `bottles:umu:umu-1245620` |
 | `faugus` | Faugus game ID | `faugus:hades` |
 | `desktop` | desktop file ID | `desktop:org.prismlauncher.PrismLauncher.desktop` |

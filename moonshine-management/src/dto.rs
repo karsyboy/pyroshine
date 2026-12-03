@@ -836,7 +836,7 @@ pub struct LibrarySnapshot {
 pub struct LibrarySource {
 	/// Position among the configured scanners.
 	pub scanner: u32,
-	/// `steam`, `lutris`, `heroic`, `bottles`, `faugus` or `desktop`.
+	/// `steam`, `lutris`, `heroic`, `epic`, `bottles`, `faugus` or `desktop`.
 	pub kind: String,
 	pub label: String,
 	/// The configured location it reads.
@@ -866,7 +866,7 @@ pub struct LibraryApplication {
 	pub id: i32,
 	/// Title as clients see it.
 	pub title: String,
-	/// `manual`, `steam`, `lutris`, `heroic`, `bottles`, `faugus` or `desktop`.
+	/// `manual`, `steam`, `lutris`, `heroic`, `epic`, `bottles`, `faugus` or `desktop`.
 	pub source: String,
 	pub source_label: String,
 	pub manual: bool,

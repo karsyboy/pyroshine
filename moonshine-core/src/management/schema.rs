@@ -569,6 +569,38 @@ fn scanner_variants() -> Vec<ScannerVariant> {
 			],
 		),
 		variant(
+			"epic",
+			"Epic Games Launcher",
+			"Games installed by the Linux Epic Games Launcher, started through its deep links so it keeps handling sign-in, updates and cloud saves. Add-ons and Fab content are left out.",
+			vec![
+				Field::new(
+					"data_dir",
+					section,
+					"Epic data directory",
+					"The directory holding installations.jsonl. Defaults to the user's data directory (usually ~/.local/share/com.epicgames.eglv2).",
+					path(false, true, true),
+				)
+				.0,
+				Field::new(
+					"cache_dir",
+					section,
+					"Epic cache directory",
+					"The directory whose images folder holds the box art the launcher has shown. Defaults to ~/.cache/com.epicgames.eglv2.",
+					path(true, true, true),
+				)
+				.0,
+				scanner_command(&[
+					"{app_id}",
+					"{namespace}",
+					"{item_id}",
+					"{artifact_id}",
+					"{app_name}",
+					"{install_dir}",
+					"{name}",
+				]),
+			],
+		),
+		variant(
 			"bottles",
 			"Bottles",
 			"Programs added to the Bottles Library, and its UMU games once they are ready.",
@@ -1371,6 +1403,7 @@ pub(crate) mod tests {
 			json!({"type": "steam", "library": "~/.steam", "command": ["steam"]}),
 			json!({"type": "lutris", "pga_db": "/tmp/pga.db", "command": ["lutris"]}),
 			json!({"type": "heroic", "config_dir": "/tmp/heroic", "command": ["heroic"]}),
+			json!({"type": "epic", "data_dir": "/tmp/egl", "cache_dir": "/tmp/egl-cache", "command": ["epic-games-launcher"]}),
 			json!({"type": "bottles", "data_dir": "/tmp/bottles", "command": ["bottles-cli"], "umu_command": ["bottles-cli", "umu"]}),
 			json!({"type": "faugus", "data_dir": "/tmp/faugus-launcher", "command": ["faugus-launcher"], "include_hidden": true}),
 			json!({"type": "desktop", "directories": ["/tmp"], "include_terminal": true, "resolve_icons": false}),

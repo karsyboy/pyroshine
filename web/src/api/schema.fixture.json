@@ -2252,6 +2252,244 @@
               "label": "Heroic Games Launcher"
             },
             {
+              "description": "Games installed by the Linux Epic Games Launcher, started through its deep links so it keeps handling sign-in, updates and cloud saves. Add-ons and Fab content are left out.",
+              "fields": [
+                {
+                  "advanced": false,
+                  "caution": null,
+                  "help": "The directory holding installations.jsonl. Defaults to the user's data directory (usually ~/.local/share/com.epicgames.eglv2).",
+                  "kind": {
+                    "directory": true,
+                    "expands": true,
+                    "optional": false,
+                    "type": "path"
+                  },
+                  "label": "Epic data directory",
+                  "path": "data_dir",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": false,
+                  "caution": null,
+                  "help": "The directory whose images folder holds the box art the launcher has shown. Defaults to ~/.cache/com.epicgames.eglv2.",
+                  "kind": {
+                    "directory": true,
+                    "expands": true,
+                    "optional": true,
+                    "type": "path"
+                  },
+                  "label": "Epic cache directory",
+                  "path": "cache_dir",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": false,
+                  "caution": null,
+                  "help": "Command used for each discovered application; placeholders are replaced in every argument.",
+                  "kind": {
+                    "placeholders": [
+                      "{app_id}",
+                      "{namespace}",
+                      "{item_id}",
+                      "{artifact_id}",
+                      "{app_name}",
+                      "{install_dir}",
+                      "{name}"
+                    ],
+                    "type": "command"
+                  },
+                  "label": "Launch command",
+                  "path": "command",
+                  "required": true,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
+                  "help": "Commands run in order on the host, outside the sandbox, before launching each discovered application. A failing command stops the launch.",
+                  "kind": {
+                    "type": "command_list"
+                  },
+                  "label": "Before launch",
+                  "path": "pre_command",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
+                  "help": "Commands run in order on the host after each discovered application stops, also after a failed launch. Useful for cleanup.",
+                  "kind": {
+                    "type": "command_list"
+                  },
+                  "label": "After session",
+                  "path": "post_command",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
+                  "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
+                  "kind": {
+                    "optional": true,
+                    "placeholder": "null",
+                    "suggestions": [
+                      "null",
+                      "journal",
+                      "inherit",
+                      "file:/path/to/log",
+                      "append:/path/to/log"
+                    ],
+                    "type": "text"
+                  },
+                  "label": "Standard output",
+                  "path": "stdout",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
+                  "help": "Where the error output goes, with the same names as standard output. Use \"journal\" to capture errors.",
+                  "kind": {
+                    "optional": true,
+                    "placeholder": "null",
+                    "suggestions": [
+                      "null",
+                      "journal",
+                      "inherit",
+                      "file:/path/to/log",
+                      "append:/path/to/log"
+                    ],
+                    "type": "text"
+                  },
+                  "label": "Standard error",
+                  "path": "stderr",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
+                  "help": "Extra environment variables for each discovered application. They override the variables Pyroshine sets, such as DISPLAY. Takes effect at the next launch.",
+                  "kind": {
+                    "type": "environment"
+                  },
+                  "label": "Environment",
+                  "path": "env",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
+                  "help": "An exit within this many seconds of the launch counts as a failed launch. The wait for the before-launch commands is separate.",
+                  "kind": {
+                    "max": 3600.0,
+                    "min": 0.0,
+                    "optional": false,
+                    "type": "integer",
+                    "unit": "s"
+                  },
+                  "label": "Launch timeout",
+                  "path": "launch_timeout_secs",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
+                  "help": "Frame limiting for each discovered application. Unset uses the global frame limit setting. Takes effect at the next launch.",
+                  "kind": {
+                    "options": [
+                      {
+                        "description": "Launch applications unchanged.",
+                        "label": "Off",
+                        "value": "off"
+                      },
+                      {
+                        "description": "Limit to the frame rate of the stream that launches the application.",
+                        "label": "Match stream FPS",
+                        "value": "stream"
+                      },
+                      {
+                        "description": "Limit to the frame rate set below.",
+                        "label": "Custom FPS",
+                        "value": "custom"
+                      }
+                    ],
+                    "type": "choice",
+                    "unset_label": "Global setting"
+                  },
+                  "label": "Frame limit",
+                  "path": "frame_limit_mode",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
+                  "help": "Frame rate for a custom frame limit. Unset uses the global value.",
+                  "kind": {
+                    "max": 1000.0,
+                    "min": 10.0,
+                    "optional": true,
+                    "type": "integer",
+                    "unit": "FPS"
+                  },
+                  "label": "Frame limit FPS",
+                  "path": "frame_limit_fps",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
+                  "help": "Limiter used for this application. Unset uses the global limiter.",
+                  "kind": {
+                    "options": [
+                      {
+                        "description": "Direct3D games under Proton or Wine. Native Linux games are not limited.",
+                        "label": "Proton (DXVK, vkd3d-proton)",
+                        "value": "proton"
+                      },
+                      {
+                        "description": "Vulkan games, including Proton's, through MangoHud's layer with its overlay hidden. Needs MangoHud installed; OpenGL is not limited.",
+                        "label": "MangoHud",
+                        "value": "mangohud"
+                      }
+                    ],
+                    "type": "choice",
+                    "unset_label": "Global setting"
+                  },
+                  "label": "Frame limiter",
+                  "path": "frame_limit_method",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
+                  "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
+                  "kind": {
+                    "optional": true,
+                    "placeholder": "none",
+                    "suggestions": [],
+                    "type": "text"
+                  },
+                  "label": "Profile",
+                  "path": "profile",
+                  "required": false,
+                  "section": "scanners"
+                }
+              ],
+              "id": "epic",
+              "label": "Epic Games Launcher"
+            },
+            {
               "description": "Programs added to the Bottles Library, and its UMU games once they are ready.",
               "fields": [
                 {
