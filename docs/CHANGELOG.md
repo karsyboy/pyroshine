@@ -14,8 +14,11 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+## [v0.21.0] - 2026-12-02
+
 ### Changed
 
+- **Automatic FEC raises protection as soon as a block is lost, so a stream can start without parity.** With `fec_mode = "auto"`, a block the client could not recover used to raise parity by 5 points only at the end of a one-second window, so a stream that started at 0% lost frames for several seconds before it was protected. Now the client's report raises parity before the next frame, to the share of the block that was lost plus half again. Protection then holds for 5 seconds after loss (10 for H.264, HEVC and AV1) instead of starting to fall at once. On a clean PyroWave link it falls by a quarter each second instead of one point every two seconds, so 20% reaches 0% in about ten seconds instead of forty. `fec_percentage = 0` is now a practical starting point for PyroWave: on a 1 Gb/s stream, 20% parity added about 1 ms to every frame's send. Checked with the controller's unit tests; not yet tested against a real lossy link.
 - **Automatic FEC no longer pushes the stream above its bitrate.** Parity used to ride on top of the bitrate the client asked for, so a 700 Mb/s PyroWave stream sent about 870 Mb/s while FEC was at 20 %, adding load to a link that might already be losing packets. With `fec_mode = "auto"`, every encoder (PyroWave, and H.264, HEVC and AV1 on Vulkan Video, VA-API and NVENC) now makes room for the parity instead: video plus parity stay at the bitrate. The encoder's share drops as soon as parity rises, holds for 10 seconds, then recovers gradually, so the picture stays steady through a lossy stretch; the conventional encoders change their target without a keyframe. On a clean link parity stays at 0 % and the encoder keeps the full bitrate, so wired streams are unchanged. Fixed FEC still adds parity on top.
 - **Pixelforge v0.15.0.** Pyroshine's Vulkan Video encoder library is updated to Pixelforge v0.15.0 (from upstream Moonshine, by Hans Gaiser), which reads each encoded frame back from cached memory and locks every GPU queue for device-wide waits. Pyroshine now holds those locks when it waits for the GPU after a failed colour conversion, so the wait no longer races the encoder's readback thread. Pyroshine's own Pixelforge changes are carried forward.
 
@@ -31,12 +34,6 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 ### Fixed
 
 - **A game at another resolution than the stream is shown like on a monitor, not zoomed and cut off.** In Game Mode a game window smaller than the stream used to be scaled up to fill it, and so was any small window the game focused: a 74x36 popup zoomed the whole picture, game included, about 50 times, hiding the menus needed to change the resolution back. Windows were also drawn at the corner of the screen while clicks went to where the game had placed them, and a windowed game that resized itself was moved to the corner. Now a game window is drawn 1:1 where it placed itself (Wine centers a windowed game), with black around it instead of Steam's Big Picture, which no longer takes clicks there. A game larger than the stream is scaled down to fit, and a fullscreen game set to a lower resolution keeps Proton's letterboxing. A scaling mode chosen in Steam (Fit, Fill, Stretch, Integer) still scales up.
-
-## [v0.20.1] - 2026-12-02
-
-### Changed
-
-- **Automatic FEC raises protection as soon as a block is lost, so a stream can start without parity.** With `fec_mode = "auto"`, a block the client could not recover used to raise parity by 5 points only at the end of a one-second window, so a stream that started at 0% lost frames for several seconds before it was protected. Now the client's report raises parity before the next frame, to the share of the block that was lost plus half again. Protection then holds for 5 seconds after loss (10 for H.264, HEVC and AV1) instead of starting to fall at once. On a clean PyroWave link it falls by a quarter each second instead of one point every two seconds, so 20% reaches 0% in about ten seconds instead of forty. `fec_percentage = 0` is now a practical starting point for PyroWave: on a 1 Gb/s stream, 20% parity added about 1 ms to every frame's send. Checked with the controller's unit tests; not yet tested against a real lossy link.
 
 ## [v0.20.0] - 2026-12-01
 
