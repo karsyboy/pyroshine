@@ -14,6 +14,8 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+## [v0.21.2] - 2026-12-03
+
 ### Changed
 
 - **"This screen" in the web player streams at the size it is shown at.** It used to stream at the display's size even in a window, so the browser shrank the picture to fit. Now a stream that starts in a window streams at the window's size, and one that starts in full screen (the **Full screen** setting) at the display's. The stream bar's **Full screen** button (or Ctrl+Alt+Shift+X, or Escape to leave) switches, and the stream follows: it reconnects at the new size, which takes a moment, and the host's display changes with it. Audio, input and the microphone carry on. Fixed resolutions are unchanged. Checked in a test browser by resizing its window; switching real full screen in Chrome or Edge has not been tried yet.
