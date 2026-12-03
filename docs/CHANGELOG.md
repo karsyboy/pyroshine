@@ -14,6 +14,11 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Security
+
+- **rustls 0.23.47.** The TLS library used by pairing, the HTTPS API and the web interface moves from 0.23.45 to 0.23.47, which fixes four advisories: a session's debug output could include TLS secrets (GHSA-c8m5-c952-6cm4), a compressed certificate could make a client allocate up to 1 GiB before authentication (GHSA-h2v8-394m-p7vv), a forged ServerHello could make later connections skip post-quantum key exchange (GHSA-w44r-93j7-qv28), and a rejected encrypted ClientHello could leak buffered data (GHSA-vp88-798v-h67f).
+- **mio 0.7 removed.** The audio packet clocks used the unmaintained `mio-timerfd` crate, the only user of mio 0.7, which carries a named-pipe advisory (GHSA-r8w9-5wcg-vfj7). That bug is Windows-only and never affected Pyroshine, but the clocks now use a small timerfd wrapper of their own, so mio 0.7 is no longer built. Audio timing is unchanged.
+
 ## [v0.21.0] - 2026-12-02
 
 ### Changed

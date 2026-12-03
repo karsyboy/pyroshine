@@ -18,6 +18,7 @@ use self::pulse_server::{CAPTURE_SAMPLE_RATE, PulseServer};
 mod buffer;
 mod desktop;
 mod encoder;
+mod interval_timer;
 mod microphone;
 mod pulse_server;
 

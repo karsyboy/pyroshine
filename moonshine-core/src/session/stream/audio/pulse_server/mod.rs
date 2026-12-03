@@ -221,7 +221,7 @@ pub(crate) struct PulseServer {
 	counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 	listener: UnixListener,
 	poll: mio::Poll,
-	clock: mio_timerfd::TimerFd,
+	clock: super::interval_timer::IntervalTimer,
 	clock_rate_hz: u32,
 
 	frame_tx: crossbeam_channel::Sender<AudioFrame>,
@@ -323,8 +323,8 @@ impl PulseServer {
 
 		let clock_rate_hz = clock_rate_hz(packet_duration_ms)?;
 
-		let mut clock = mio_timerfd::TimerFd::new(mio_timerfd::ClockId::Monotonic)?;
-		clock.set_timeout_interval(&time::Duration::from_nanos(1_000_000_000 / clock_rate_hz as u64))?;
+		let mut clock = super::interval_timer::IntervalTimer::new()?;
+		clock.set_interval(time::Duration::from_nanos(1_000_000_000 / clock_rate_hz as u64))?;
 
 		let sink_name = std::ffi::CString::new(SINK_NAME).unwrap();
 
@@ -605,7 +605,7 @@ impl PulseServer {
 		};
 		let clock_rate_hz = clock_rate_hz(packet_duration_ms)?;
 		self.clock
-			.set_timeout_interval(&time::Duration::from_nanos(1_000_000_000 / u64::from(clock_rate_hz)))?;
+			.set_interval(time::Duration::from_nanos(1_000_000_000 / u64::from(clock_rate_hz)))?;
 		self.clock_rate_hz = clock_rate_hz;
 		let tick_frames = (CAPTURE_SAMPLE_RATE / clock_rate_hz) as usize;
 		if tick_frames != self.server_state.tick_frames {

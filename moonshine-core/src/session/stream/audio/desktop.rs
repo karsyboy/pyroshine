@@ -359,7 +359,7 @@ fn run(
 	mut generation: u64,
 	microphone: Option<MicrophoneFeed>,
 ) {
-	let mut clock = match mio_timerfd::TimerFd::new(mio_timerfd::ClockId::Monotonic) {
+	let mut clock = match super::interval_timer::IntervalTimer::new() {
 		Ok(clock) => clock,
 		Err(error) => {
 			tracing::error!(%error, "Desktop audio has no clock");
@@ -367,7 +367,7 @@ fn run(
 		},
 	};
 	let interval = |ms: u32| Duration::from_millis(u64::from(ms));
-	if let Err(error) = clock.set_timeout_interval(&interval(packet_duration_ms)) {
+	if let Err(error) = clock.set_interval(interval(packet_duration_ms)) {
 		tracing::error!(%error, "Desktop audio has no clock");
 		return;
 	}
@@ -433,7 +433,7 @@ fn run(
 					_ => 2,
 				};
 				packet_duration_ms = request.packet_duration_ms;
-				let _ = clock.set_timeout_interval(&interval(packet_duration_ms));
+				let _ = clock.set_interval(interval(packet_duration_ms));
 				// A new format needs a new stream; PipeWire converts the sink's layout.
 				drop(capture.take());
 				capture = must_capture
