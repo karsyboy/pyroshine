@@ -2040,6 +2040,17 @@ mod xwayland_tests {
 				})
 				.unwrap();
 		};
+		// An absolute move is mapped through the transform in effect when the
+		// compositor processes it, and that transform follows the game's
+		// committed buffer, which lands after its resize. A move sent in
+		// between is mapped by the previous size and not mapped again, so
+		// moves are resent until they land; a wrong transform never lands.
+		let moves_to = |output: (i16, i16), scene: (i16, i16)| {
+			wait_until(|| {
+				move_to(output.0, output.1);
+				pointer() == scene
+			})
+		};
 		let resize = |window, width: u32, height: u32| {
 			conn.configure_window(
 				window,
@@ -2064,15 +2075,13 @@ mod xwayland_tests {
 		);
 		std::thread::sleep(std::time::Duration::from_millis(200));
 		assert_eq!(size(game), (2560, 1440), "the game was resized after focus settled");
-		move_to(640, 360);
 		assert!(
-			wait_until(|| pointer() == (1280, 720)),
+			moves_to((640, 360), (1280, 720)),
 			"output (640, 360) maps to {:?}, not the game's center (1280, 720)",
 			pointer()
 		);
-		move_to(1270, 710);
 		assert!(
-			wait_until(|| pointer() == (2540, 1420)),
+			moves_to((1270, 710), (2540, 1420)),
 			"output (1270, 710) maps to {:?}, not (2540, 1420) near the game's corner",
 			pointer()
 		);
@@ -2107,9 +2116,8 @@ mod xwayland_tests {
 			"Xwayland's screen stayed at {:?}",
 			size(root)
 		);
-		move_to(1270, 710);
 		assert!(
-			wait_until(|| pointer() == (1270, 710)),
+			moves_to((1270, 710), (1270, 710)),
 			"input stayed scaled: {:?}",
 			pointer()
 		);
@@ -2166,9 +2174,8 @@ mod xwayland_tests {
 			size(root),
 			size(game)
 		);
-		move_to(1270, 710);
 		assert!(
-			wait_until(|| pointer() == (1270, 710)),
+			moves_to((1270, 710), (1270, 710)),
 			"input stayed scaled at the game's resolution: {:?}",
 			pointer()
 		);
