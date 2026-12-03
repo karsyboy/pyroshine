@@ -12,6 +12,9 @@ export interface StreamOptions {
   title: string;
   width: number;
   height: number;
+  /** Stream at the window's size instead of width × height (the display's in full screen), and
+   * reconnect at the new size when the stream enters or leaves full screen. */
+  fit?: boolean;
   fps: number;
   bitrateKbps: number;
   audioChannels: number;

@@ -175,8 +175,10 @@ client for PyroWave's own transport, its pacing and link-speed budget.
 1. Open **Play**.
 2. Choose an application with the mouse, the arrow keys or a gamepad's D-pad.
 3. Optional: open **Stream settings** (Y or Start on a gamepad) to set the
-   resolution (**This screen** uses the display's pixels), frame rate,
-   bitrate, codec, HDR and audio layout. This browser remembers them.
+   resolution, frame rate, bitrate, codec, HDR and audio layout. This
+   browser remembers them. **This screen** streams at the size the stream
+   is shown at: the display's pixels in full screen, the window's pixels
+   otherwise. **Full screen** decides which one a stream starts in.
 4. Press **Play** (Enter, or A on a gamepad; double-clicking a poster also
    plays it).
 
@@ -187,6 +189,10 @@ browsers allow that only after a click or key press. Use the stream bar's
 **Stream bar.** Move the pointer to the top edge (or tap it) for **Full
 screen**, the on-screen controller, **Microphone**, **Statistics**,
 **Disconnect** (the session keeps running) and **Stop session**.
+With **This screen**, switching full screen on or off changes the stream to
+the new size, so the whole picture stays visible at its full sharpness: the
+stream reconnects at the new size, which takes a moment, and the game's
+display on the host changes size with it.
 
 | Shortcut | Action |
 | --- | --- |

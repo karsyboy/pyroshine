@@ -39,6 +39,15 @@ const RECOVERY_TIMEOUT_MS = 250;
 const RECOVERY_ERROR_MS = 1000;
 // The audio buffer target.
 const AUDIO_TARGET_S = 0.03;
+// A stream that fits the window ("This screen") follows it in and out of full screen: once the
+// window has kept its new size this long (a phone may rotate too), the stream reconnects at it.
+const FIT_SETTLE_MS = 300;
+// How long a stream that starts in full screen waits for it before it takes its size.
+const FULLSCREEN_WAIT_MS = 2000;
+// While the host still holds the previous connection, a reconnect at the new size is refused:
+// ask again this often, for this long.
+const REFIT_RETRY_MS = 250;
+const REFIT_TIMEOUT_MS = 10000;
 // The microphone: Opus packets of 10 ms, with in-band FEC against lost packets.
 const MICROPHONE_PACKET_S = 0.01;
 const MICROPHONE_BITRATE = 32000;
@@ -363,6 +372,9 @@ class PyroWaveRenderer {
 
 // ---------- The player ----------
 
+/// The on-screen controller, as a gamepad for its arrival message.
+const SCREEN_PAD = { id: "on-screen controller", vibrationActuator: navigator.vibrate ? {} : null };
+
 class Player {
   constructor(options) {
     this.options = options;
@@ -389,6 +401,12 @@ class Player {
     this.gesture = null;
     this.lastTap = null;
     this.rest = { x: 0, y: 0, scroll: 0 };
+    // The current WebTransport connection; messages and datagrams of an older one are ignored.
+    this.connection = null;
+    // While the stream reconnects at a new size: { size, until }.
+    this.refitting = null;
+    this.fitPending = false;
+    this.awaitingFrame = true;
   }
 
   // -- UI --
@@ -471,7 +489,7 @@ class Player {
     this.pads.set("screen", { slot, state: "" });
     this.screenPad.show();
     this.root.classList.add("pad-on");
-    this.sendArrival({ id: "on-screen controller", vibrationActuator: navigator.vibrate ? {} : null }, slot);
+    this.sendArrival(SCREEN_PAD, slot);
     button.setAttribute("aria-pressed", "true");
   }
 
@@ -552,7 +570,7 @@ class Player {
     } catch {
       this.audioContext = null;
     }
-    if (this.options.fullscreen) this.enterFullscreen(true);
+    const fullscreen = this.options.fullscreen ? this.enterFullscreen(true) : null;
 
     const missing = missingFeatures();
     if (missing) return this.fail(missing);
@@ -560,20 +578,50 @@ class Player {
     // A chosen codec limits the list that Pyroshine selects from to that codec. PyroWave needs
     // the user's choice: it takes far more bitrate than the others.
     const chosen = list => this.options.codec ? list.filter(c => c === this.options.codec) : list.filter(c => c !== "pyrowave");
-    const codecs = chosen(await decodableCodecs());
-    const codecs10 = chosen(await decodableCodecs(true));
-    if (!codecs.length) {
+    this.codecs = chosen(await decodableCodecs());
+    this.codecs10 = chosen(await decodableCodecs(true));
+    if (!this.codecs.length) {
       return this.fail(this.options.codec
         ? `This browser cannot decode ${CODEC_NAMES[this.options.codec]}. Select another codec in the advanced options.`
         : "This browser can decode none of the video codecs. Check that hardware decoding is on.");
     }
 
+    // A stream that fits the window starts at the size it opens at, in full screen or not, and
+    // follows the window in and out of full screen. Full screen is waited for, within reason: a
+    // browser that never answers must not hold the stream back.
+    if (fullscreen) await Promise.race([fullscreen, new Promise(resolve => setTimeout(resolve, FULLSCREEN_WAIT_MS))]);
+    if (this.options.fit) this.on(document, "fullscreenchange", () => this.scheduleFit());
+    this.setStatus("Starting the application…");
+    await this.connect(this.options.applicationId ?? null, this.fittedSize());
+  }
+
+  /// The stream size: with `fit` ("This screen"), the window's device pixels, which are the
+  /// display's in full screen, made even (H.264 and HEVC 4:2:0 crop in 2-pixel units).
+  fittedSize() {
+    if (!this.options.fit) return { width: this.options.width, height: this.options.height };
+    const ratio = window.devicePixelRatio || 1;
+    const even = value => Math.max(2, Math.round(value / 2) * 2);
+    return { width: even(window.innerWidth * ratio), height: even(window.innerHeight * ratio) };
+  }
+
+  /// Open a WebTransport connection and ask for the stream: launch `applicationId`, or with null
+  /// resume the running session. Messages from an older connection are ignored from here on.
+  async connect(applicationId, size) {
+    const connection = {};
+    this.connection = connection;
+    this.writer = null;
+    this.transport = null;
+    this.datagramWriter = null;
+    const current = () => this.connection === connection && !this.closed;
+
     let token;
     try {
       token = await this.options.requestToken();
     } catch (e) {
-      return this.fail(`Pyroshine refused the stream: ${e.message}`);
+      if (current()) this.fail(`Pyroshine refused the stream: ${e.message}`);
+      return;
     }
+    if (!current()) return;
 
     const options = {};
     if (token.certificate_hash) {
@@ -583,45 +631,106 @@ class Player {
     // The stream goes to the page's own host, on the web interface's port over UDP.
     let host = location.hostname;
     if (host.includes(":") && !host.startsWith("[")) host = `[${host}]`;
+    let transport;
     try {
-      this.transport = new WebTransport(`https://${host}:${token.port}/stream?token=${token.token}`, options);
-      await this.transport.ready;
+      transport = new WebTransport(`https://${host}:${token.port}/stream?token=${token.token}`, options);
+      connection.transport = transport;
+      await transport.ready;
     } catch (e) {
+      try { transport?.close(); } catch { /* Not open. */ }
+      if (!current()) return;
       const message = e.message || String(e);
       if (e.name === "SecurityError" || /Content Security Policy/i.test(message)) {
         return this.fail(`The page cannot connect to ${host}:${token.port} (${message}).`);
       }
       return this.fail(`The stream connection to ${host}:${token.port} failed (${message}). Make sure that this device can reach that address, and that no firewall blocks UDP port ${token.port}.`);
     }
-    this.transport.closed.then(() => this.close("The connection closed.")).catch(() => this.close("The connection was lost."));
+    if (!current()) { try { transport.close(); } catch { /* Closed already. */ } return; }
+    this.transport = transport;
+    transport.closed
+      .then(() => { if (current()) this.close("The connection closed."); })
+      .catch(() => { if (current()) this.close("The connection was lost."); });
 
-    const control = await this.transport.createBidirectionalStream();
-    this.writer = control.writable.getWriter();
-    this.readControl(control.readable.getReader());
+    const control = await transport.createBidirectionalStream();
+    connection.writer = control.writable.getWriter();
+    if (!current()) { connection.writer.close().catch(() => {}); return; }
+    this.writer = connection.writer;
+    this.readControl(control.readable.getReader(), connection);
 
-    try { this.transport.datagrams.incomingHighWaterMark = 4096; } catch { /* Not in every browser. */ }
-    this.readDatagrams(this.transport.datagrams.readable.getReader());
+    try { transport.datagrams.incomingHighWaterMark = 4096; } catch { /* Not in every browser. */ }
+    this.readDatagrams(transport.datagrams.readable.getReader(), connection);
 
-    this.setStatus("Starting the application…");
     this.send(CLIENT.start, new TextEncoder().encode(JSON.stringify({
-      application_id: this.options.applicationId ?? null,
-      width: this.options.width,
-      height: this.options.height,
+      application_id: applicationId,
+      width: size.width,
+      height: size.height,
       fps: this.options.fps,
       bitrate_kbps: this.options.bitrateKbps,
       audio_channels: this.options.audioChannels ?? 2,
       hdr: Boolean(this.options.hdr),
       yuv444: Boolean(this.options.yuv444),
-      codecs,
-      codecs_10bit: codecs10,
+      codecs: this.codecs,
+      codecs_10bit: this.codecs10,
     })));
   }
 
+  /// Leave the current connection without ending the session: the host keeps it running for a
+  /// client to resume, as when a Moonlight client disconnects.
+  disconnect() {
+    const connection = this.connection;
+    this.connection = null;
+    this.writer = null;
+    this.transport = null;
+    this.datagramWriter = null;
+    connection?.writer?.close().catch(() => {});
+    try { connection?.transport?.close(); } catch { /* Closed already. */ }
+  }
+
+  scheduleFit() {
+    clearTimeout(this.fitTimer);
+    this.fitTimer = setTimeout(() => this.fit(), FIT_SETTLE_MS);
+  }
+
+  /// Reconnect at the window's size when it changed: the host resizes the session's display, as
+  /// for a Moonlight client that resumes at another resolution. The page, full screen, audio and
+  /// input stay; the video starts again at the next key frame.
+  fit() {
+    if (this.closed) return;
+    // Still starting, or already reconnecting: fit once that stream is ready.
+    if (!this.params || this.refitting) { this.fitPending = true; return; }
+    const size = this.fittedSize();
+    if (size.width === this.streamWidth && size.height === this.streamHeight) return;
+    this.releaseAll();
+    this.refitting = { size, until: performance.now() + REFIT_TIMEOUT_MS };
+    this.awaitingFrame = true;
+    this.setStatus(`Changing the stream to ${size.width}×${size.height}…`);
+    this.disconnect();
+    this.connect(null, size).catch(e => this.fail(String(e.message || e)));
+  }
+
+  /// The host refused the reconnect at the new size. It refuses while it still holds the previous
+  /// connection or changes the stream: ask again for a while.
+  refitRefused(message) {
+    const refit = this.refitting;
+    this.disconnect();
+    if (performance.now() > refit.until) {
+      this.fail(`The stream could not change to ${refit.size.width}×${refit.size.height}: ${message} Resume it from the Play page.`);
+      return;
+    }
+    setTimeout(() => {
+      if (this.closed || this.refitting !== refit) return;
+      this.connect(null, refit.size).catch(e => this.fail(String(e.message || e)));
+    }, REFIT_RETRY_MS);
+  }
+
   async onReady(params) {
+    const first = !this.params;
     this.params = params;
     this.streamWidth = params.width;
     this.streamHeight = params.height;
-    if (params.codec === "pyrowave") {
+    if (!first) {
+      this.restartVideo();
+    } else if (params.codec === "pyrowave") {
       if (this.useVideo) return this.fail("The session streams PyroWave. Select PyroWave in the advanced options to stream it here.");
       try {
         this.renderer = await PyroWaveRenderer.create(this.view, message => this.fail(`The GPU stopped: ${message}`));
@@ -636,19 +745,47 @@ class Player {
     }
     this.root.querySelector(".stream-title").textContent =
       `${this.options.title || "Stream"} · ${params.width}×${params.height} @ ${params.fps} · ${CODEC_NAMES[params.codec] ?? params.codec.toUpperCase()}`;
-    await this.setupAudio(params).catch(e => this.hint(`No audio: ${e.message}`));
-    this.bindInput();
-    this.keepAwake();
-    this.timers = [
-      setInterval(() => this.ping(), 1000),
-      setInterval(() => this.checkLoss(), 20),
-      setInterval(() => this.renderStats(), 500),
-    ];
-    this.pollGamepads();
-    if (this.options.controller) this.setScreenPad(true);
-    this.setStatus("Waiting for the first frame…");
+    if (first) {
+      await this.setupAudio(params).catch(e => this.hint(`No audio: ${e.message}`));
+      this.bindInput();
+      this.keepAwake();
+      this.timers = [
+        setInterval(() => this.ping(), 1000),
+        setInterval(() => this.checkLoss(), 20),
+        setInterval(() => this.renderStats(), 500),
+      ];
+      this.pollGamepads();
+      if (this.options.controller) this.setScreenPad(true);
+      this.setStatus("Waiting for the first frame…");
+    }
+    this.refitting = null;
+    this.awaitingFrame = true;
     this.send(CLIENT.start);
     this.view.focus();
+    // A full screen change while it started, or a window that settled after the size was taken.
+    if (this.fitPending || (first && this.options.fit)) {
+      this.fitPending = false;
+      this.scheduleFit();
+    }
+  }
+
+  /// After a reconnect: decode from the new stream's first key frame, and connect the gamepads
+  /// again, since the host's input devices start again with the new connection.
+  restartVideo() {
+    this.frames.clear();
+    this.next = null;
+    this.waitingKey = true;
+    this.recovering = null;
+    this.decodeStart.clear();
+    this.lastKeyRequest = 0;
+    try { this.decoder?.close(); } catch { /* Closed already. */ }
+    this.decoder = null;
+    // The canvas takes the stream's size; the <video> element and PyroWave follow the frames.
+    if (this.renderer instanceof CanvasRenderer) this.renderer = new CanvasRenderer(this.view, this.streamWidth, this.streamHeight);
+    for (const [index, entry] of this.pads) {
+      if (index === "screen") this.sendArrival(SCREEN_PAD, entry.slot);
+      else this.pads.delete(index); // pollGamepads finds it again and sends its arrival
+    }
   }
 
   send(kind, payload = new Uint8Array(0)) {
@@ -669,7 +806,7 @@ class Player {
     this.send(CLIENT.ping, payload);
   }
 
-  async readControl(reader) {
+  async readControl(reader, connection) {
     let pending = new Uint8Array(0);
     try {
       for (;;) {
@@ -681,7 +818,7 @@ class Player {
         while (pending.length >= 4) {
           const length = new DataView(pending.buffer, pending.byteOffset).getUint32(0, true);
           if (pending.length < 4 + length) break;
-          this.onControl(pending[4], pending.subarray(5, 4 + length));
+          if (this.connection === connection) this.onControl(pending[4], pending.subarray(5, 4 + length));
           pending = pending.slice(4 + length);
         }
       }
@@ -691,7 +828,10 @@ class Player {
   onControl(kind, payload) {
     const text = () => new TextDecoder().decode(payload);
     if (kind === SERVER.ready) this.onReady(JSON.parse(text()));
-    else if (kind === SERVER.error) this.fail(text());
+    else if (kind === SERVER.error) {
+      if (this.refitting) this.refitRefused(text());
+      else this.fail(text());
+    }
     else if (kind === SERVER.ended) this.close(text());
     else if (kind === SERVER.pong) {
       const sent = new DataView(payload.buffer, payload.byteOffset).getFloat64(0, true);
@@ -703,11 +843,11 @@ class Player {
     }
   }
 
-  async readDatagrams(reader) {
+  async readDatagrams(reader, connection) {
     try {
       for (;;) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done || this.connection !== connection) break;
         // For tests: drop a share of the video datagrams, as a bad network would.
         if (value[0] === DATAGRAM.video && this.options.testLoss && Math.random() < this.options.testLoss) continue;
         if (value[0] === DATAGRAM.video) this.onVideoChunk(value);
@@ -890,7 +1030,8 @@ class Player {
         const c = header.color;
         this.color = `${c.bt2020Primaries ? "bt2020" : "bt709"} ${c.pq ? "pq" : "srgb"}${c.limitedRange ? "" : " full"} ${header.yuv444 ? "4:4:4" : "4:2:0"}`;
         this.stats.frames++;
-        if (++this.totals.frames === 1) this.setStatus("");
+        this.totals.frames++;
+        if (this.awaitingFrame) { this.awaitingFrame = false; this.setStatus(""); }
       });
     } catch (e) {
       console.warn("A PyroWave frame could not be decoded:", e);
@@ -909,7 +1050,8 @@ class Player {
       this.color = c ? `${c.primaries ?? "?"} ${c.transfer ?? "?"}${c.fullRange ? " full" : ""}` : null;
       this.renderer.draw(videoFrame);
       this.stats.frames++;
-      if (++this.totals.frames === 1) this.setStatus("");
+      this.totals.frames++;
+      if (this.awaitingFrame) { this.awaitingFrame = false; this.setStatus(""); }
     } else {
       videoFrame.close();
     }
@@ -1500,8 +1642,8 @@ class Player {
     this.stopVibration();
     for (const [target, type, handler, options] of this.listeners) target.removeEventListener(type, handler, options);
     for (const timer of this.timers || []) clearInterval(timer);
-    this.writer?.close().catch(() => {});
-    try { this.transport?.close(); } catch { /* Closed already. */ }
+    clearTimeout(this.fitTimer);
+    this.disconnect();
     try { this.decoder?.close(); } catch { /* Closed already. */ }
     try { this.renderer?.close(); } catch { /* Closed already. */ }
     try { this.audioDecoder?.close(); } catch { /* Closed already. */ }
@@ -1551,7 +1693,8 @@ window.MoonshineStream = {
   decodableCodecs,
   CODEC_NAMES,
   speakerChannels,
-  /// Open a stream. Options: applicationId, title, width, height, fps, bitrateKbps, audioChannels,
+  /// Open a stream. Options: applicationId, title, width, height, fit (stream at the window's size
+  /// instead, and follow it in and out of full screen), fps, bitrateKbps, audioChannels,
   /// hdr, codec ("hevc", "h264", "av1" or "pyrowave"; omit it to let Pyroshine select, which never
   /// selects PyroWave), yuv444 (full chroma, for PyroWave), requestToken (an async
   /// function that returns the stream token), rawMouse (false: the

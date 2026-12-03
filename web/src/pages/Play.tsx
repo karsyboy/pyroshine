@@ -25,7 +25,7 @@ import { loadEngine, type BrowserCodec, type StreamEngine } from "../stream/engi
 
 /** The stream settings, remembered in this browser. */
 export interface PlaySettings {
-  /** "screen" (this display's size) or "WIDTHxHEIGHT". */
+  /** "screen" (the stream window's size: this display's in full screen) or "WIDTHxHEIGHT". */
   resolution: string;
   fps: number;
   bitrateMbps: number;
@@ -206,6 +206,9 @@ export function PlayPage() {
       applicationId,
       title,
       ...size,
+      // "This screen": the window's size, which is the display's in full screen. The stream
+      // follows the window in and out of full screen.
+      fit: settings.resolution === "screen",
       fps: settings.fps,
       bitrateKbps: Math.round(settings.bitrateMbps * 1000),
       audioChannels: Math.min(settings.audioChannels, Math.max(2, speakers)),
@@ -734,7 +737,13 @@ function SettingsDrawer({
             </Box>
           }
         />
-        {toggle("fullscreen", "Full screen", "Start the stream in full screen.")}
+        {toggle(
+          "fullscreen",
+          "Full screen",
+          settings.resolution === "screen"
+            ? "Start the stream in full screen, at this display's size. Off, it starts in this window, at the window's size. The stream's Full screen button switches, and the stream follows."
+            : "Start the stream in full screen.",
+        )}
         {toggle("controller", "On-screen controller", "Touch controls for phones and tablets.")}
         {toggle("stats", "Statistics", "Show latency, frame rate and bitrate.")}
         {toggle("rawMouse", "Raw mouse motion", "Turn off mouse acceleration.")}
