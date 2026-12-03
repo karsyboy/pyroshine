@@ -1,7 +1,7 @@
 # Local Pixelforge patches
 
 Base: https://github.com/hgaiser/pixelforge, the revision recorded in
-`../pixelforge-patches/UPSTREAM` (v0.14.1, `b5c20ff981a35901bc40b690dd7b570b55a01182`).
+`../pixelforge-patches/UPSTREAM` (v0.15.0, `3483eee6cc6824e687ba77f152261f4d95e5e23d`).
 The crate files Pyroshine builds (`Cargo.toml`, `src/`, `shader/`, license, README,
 changelog) are copied with their BSD-2-Clause license, with `benches/` and `tests/`
 so the crate builds and tests on its own: the manifest names a bench target and
@@ -64,6 +64,18 @@ Upstream v0.14.0 splits instance creation out (`VideoInstance`,
 `VideoContextBuilder::build_on`), so contexts made one after another can share
 one Vulkan instance and the driver is not unloaded between streams. Patch 0004's
 instance clean-up on failure now covers only `VideoInstance` creation.
+
+Upstream v0.15.0 locks every queue of a context for device-wide calls
+(`VideoContext::lock_all_queues`, returning a `QueueGuard`; `lock_queue` returns one
+too), reads the bitstream back from host-cached memory, fixes decoder slot reuse and
+frame lifetimes, and writes Cr to its own byte in its 8-bit 4:4:4 RGB conversion,
+which Pyroshine's own converter never runs. Patch 0011's graphics queue is one of
+the locked queues, so `lock_all_queues` covers it. Its optional `pyrowave` feature, a
+compute-shader PyroWave encoder, stays off: Pyroshine's PyroWave is the vendored
+library in `../pyrowave`. Patches 0004 and 0007 sit beside the builder's new
+`device_owner` and `required_pyrowave` fields, so a selected device may also be
+compute-only for PyroWave; patch 0006 now changes the encoder's `input_plan`, which
+moved within `src/encoder/external.rs`.
 
 Pyroshine converts frames itself and submits them with
 `Encoder::submit(Frame::input(slot))` from a YUV `Source`, so none of upstream's

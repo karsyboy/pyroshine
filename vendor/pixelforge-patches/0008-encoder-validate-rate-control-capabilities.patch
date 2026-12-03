@@ -11,8 +11,8 @@ requirements that drivers do not report: ANV's Gen12 encoder offers only
 disabled rate control, and NVIDIA limits H.264/HEVC to 120 Mbps on an
 RTX 3080.
 ---
- src/encoder/capabilities.rs | 83 ++++++++++++++++++++++++++++++++++++-
- src/encoder/codec.rs        | 29 +++++++++++++
+ src/encoder/capabilities.rs | 83 ++++++++++++++++++++++++++++++++++++++++++++-
+ src/encoder/codec.rs        | 29 ++++++++++++++++
  2 files changed, 111 insertions(+), 1 deletion(-)
 
 diff --git a/src/encoder/capabilities.rs b/src/encoder/capabilities.rs
@@ -201,5 +201,5 @@ index 073313b..78d2645 100644
      let input_image_extent = public_caps.input_image_extent(config.codec, width, height)?;
      let aligned_width = coded_extent.width;
 -- 
-2.56.1
+2.53.0
 

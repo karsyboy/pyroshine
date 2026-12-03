@@ -14,12 +14,12 @@ device without encode, creating compute/transfer queues only, so callers
 can still convert and import external memory on it. The video queue
 extension is enabled only with an encode queue.
 ---
- src/vulkan.rs       | 185 +++++++++++++++++++++++++++++++++++++-------
+ src/vulkan.rs       | 176 +++++++++++++++++++++++++++++++++++++++++++++-------
  src/vulkan/adopt.rs |   1 +
- 2 files changed, 160 insertions(+), 26 deletions(-)
+ 2 files changed, 153 insertions(+), 24 deletions(-)
 
 diff --git a/src/vulkan.rs b/src/vulkan.rs
-index 1a1e8d2..65c248d 100644
+index c93780a..5704197 100644
 --- a/src/vulkan.rs
 +++ b/src/vulkan.rs
 @@ -114,6 +114,22 @@ impl DeviceSelector {
@@ -45,23 +45,23 @@ index 1a1e8d2..65c248d 100644
  /// Destroy the instance, and its validation messenger, if `VideoInstance`
  /// initialization fails before ownership transfers.
  struct InstanceGuard<'a> {
-@@ -151,6 +167,7 @@ pub struct VideoContextBuilder {
-     unified_image_layouts: Option<bool>,
-     queues: QueueOverrides,
+@@ -155,6 +171,7 @@ pub struct VideoContextBuilder {
+     #[cfg(feature = "pyrowave")]
+     required_pyrowave: bool,
      device_selector: Option<DeviceSelector>,
 +    allow_without_encode: bool,
  }
  
  impl Default for VideoContextBuilder {
-@@ -171,6 +188,7 @@ impl VideoContextBuilder {
-             unified_image_layouts: None,
-             queues: QueueOverrides::default(),
+@@ -178,6 +195,7 @@ impl VideoContextBuilder {
+             #[cfg(feature = "pyrowave")]
+             required_pyrowave: false,
              device_selector: None,
 +            allow_without_encode: false,
          }
      }
  
-@@ -261,6 +279,20 @@ impl VideoContextBuilder {
+@@ -314,6 +332,20 @@ impl VideoContextBuilder {
          self
      }
  
@@ -82,7 +82,7 @@ index 1a1e8d2..65c248d 100644
      /// Build the VideoContext, on a Vulkan instance of its own.
      ///
      /// The same as [`Self::build_on`] with a new instance from
-@@ -857,6 +889,8 @@ struct VideoContextInner {
+@@ -954,6 +986,8 @@ struct VideoContextInner {
      memory_properties: vk::PhysicalDeviceMemoryProperties,
      device_properties: vk::PhysicalDeviceProperties,
      supported_encode_codecs: Vec<Codec>,
@@ -91,15 +91,15 @@ index 1a1e8d2..65c248d 100644
      supported_decode_codecs: Vec<Codec>,
      has_push_descriptor: bool,
      has_video_encode_rgb_conversion: bool,
-@@ -1295,6 +1329,7 @@ impl VideoContext {
+@@ -1435,6 +1469,7 @@ impl VideoContext {
          let mut transfer_queue_family = u32::MAX;
          let mut compute_queue_family = u32::MAX;
          let mut supported_encode_codecs = Vec::new();
 +        let mut encode_unsupported = Vec::new();
          let mut supported_decode_codecs = Vec::new();
- 
-         let has_extension =
-@@ -1396,27 +1431,66 @@ impl VideoContext {
+         let compute_only = builder.compute_only();
+         #[cfg(feature = "pyrowave")]
+@@ -1544,27 +1579,66 @@ impl VideoContext {
                  continue;
              }
  
@@ -186,7 +186,7 @@ index 1a1e8d2..65c248d 100644
                  }
              }
  
-@@ -1440,11 +1514,26 @@ impl VideoContext {
+@@ -1588,7 +1662,9 @@ impl VideoContext {
                  .iter()
                  .all(|codec| decode_codecs.contains(codec));
  
@@ -196,17 +196,24 @@ index 1a1e8d2..65c248d 100644
 +            // video entirely.
              let has_video_support = encode_queue.is_some() || decode_queue.is_some();
              let has_compute_support = compute_q != u32::MAX;
--
--            if has_video_support && encode_supported && decode_supported && has_compute_support {
+ 
+@@ -1601,7 +1677,11 @@ impl VideoContext {
+             #[cfg(not(feature = "pyrowave"))]
+             let pyrowave_supported = true;
+ 
+-            if (has_video_support || compute_only)
 +            let accept_without_encode = builder.allow_without_encode
 +                && builder.device_selector.is_some()
 +                && builder.required_encode_codecs.is_empty();
 +
-+            if (has_video_support || accept_without_encode)
-+                && encode_supported
-+                && decode_supported
-+                && has_compute_support
-+            {
++            if (has_video_support || compute_only || accept_without_encode)
+                 && encode_supported
+                 && decode_supported
+                 && has_compute_support
+@@ -1614,6 +1694,12 @@ impl VideoContext {
+                     }
+                     selected_pyrowave = pyrowave.ok();
+                 }
 +                if encode_codecs.is_empty() {
 +                    info!(
 +                        "Selected device {} has no usable Vulkan Video encode",
@@ -216,7 +223,7 @@ index 1a1e8d2..65c248d 100644
                  selected_device = Some(physical_device);
                  selected_device_exts = Some(available_extensions);
                  video_encode_queue_family = encode_queue;
-@@ -1457,6 +1546,7 @@ impl VideoContext {
+@@ -1626,6 +1712,7 @@ impl VideoContext {
                  };
                  compute_queue_family = compute_q;
                  supported_encode_codecs = encode_codecs;
@@ -224,19 +231,19 @@ index 1a1e8d2..65c248d 100644
                  supported_decode_codecs = decode_codecs;
                  info!("Selected device: {}", device_name);
                  break;
-@@ -1470,7 +1560,10 @@ impl VideoContext {
+@@ -1639,7 +1726,10 @@ impl VideoContext {
                      has_compute_support
                  );
-                 if !has_video_support {
+                 if !has_video_support && !compute_only {
 -                    warn!("  - No queue with VIDEO_ENCODE_KHR flag found");
 +                    warn!("  - No video encode or decode queue family found");
 +                }
 +                for (codec, reason) in &device_unsupported {
 +                    warn!("  - {:?} encode unavailable: {}", codec, reason);
                  }
-                 if !encode_supported {
-                     warn!(
-@@ -1534,12 +1627,15 @@ impl VideoContext {
+                 #[cfg(feature = "pyrowave")]
+                 if let Err(reason) = &pyrowave
+@@ -1713,7 +1803,8 @@ impl VideoContext {
              })
              .collect();
  
@@ -244,17 +251,9 @@ index 1a1e8d2..65c248d 100644
 +        // Required device extensions; the video queue extension only with a
 +        // video queue (a compute-only context must not require it).
          let mut extension_names = vec![
--            ash::khr::video_queue::NAME.as_ptr(),
              ash::khr::synchronization2::NAME.as_ptr(),
              ash::khr::timeline_semaphore::NAME.as_ptr(),
-         ];
-+        if video_encode_queue_family.is_some() || video_decode_queue_family.is_some() {
-+            extension_names.push(ash::khr::video_queue::NAME.as_ptr());
-+        }
- 
-         // DMA-BUF and sync_file input, with the `dmabuf` feature, wherever the
-         // device offers them.
-@@ -1777,6 +1873,7 @@ impl VideoContext {
+@@ -1977,6 +2068,7 @@ impl VideoContext {
                  memory_properties,
                  device_properties,
                  supported_encode_codecs,
@@ -262,7 +261,7 @@ index 1a1e8d2..65c248d 100644
                  supported_decode_codecs,
                  has_push_descriptor,
                  has_video_encode_rgb_conversion: has_rgb_conversion,
-@@ -1973,6 +2070,27 @@ impl VideoContext {
+@@ -2176,6 +2268,27 @@ impl VideoContext {
          self.inner.supported_encode_codecs.contains(&codec)
      }
  
@@ -290,7 +289,7 @@ index 1a1e8d2..65c248d 100644
      /// Check if the selected device supports decoding the given codec.
      pub fn supports_decode(&self, codec: Codec) -> bool {
          self.inner.supported_decode_codecs.contains(&codec)
-@@ -2054,6 +2172,21 @@ mod selection_tests {
+@@ -2257,6 +2370,21 @@ mod selection_tests {
          );
      }
  
@@ -313,17 +312,17 @@ index 1a1e8d2..65c248d 100644
      fn codec_support_on_another_gpu_never_satisfies_selection() {
          let selector = DeviceSelector {
 diff --git a/src/vulkan/adopt.rs b/src/vulkan/adopt.rs
-index 4009280..2eed77d 100644
+index c968f04..00240f9 100644
 --- a/src/vulkan/adopt.rs
 +++ b/src/vulkan/adopt.rs
-@@ -464,6 +464,7 @@ impl VideoContextBuilder {
+@@ -576,6 +576,7 @@ impl VideoContextBuilder {
                  memory_properties,
                  device_properties,
                  supported_encode_codecs: encode_plan.map(|e| e.codecs.clone()).unwrap_or_default(),
 +                encode_unsupported: Vec::new(),
                  supported_decode_codecs,
-                 has_push_descriptor: encode_plan.is_some_and(|e| e.push_descriptor),
-                 has_video_encode_rgb_conversion: encode_plan.is_some_and(|e| e.rgb_conversion),
+                 has_push_descriptor: encode_plan.is_some_and(|e| e.push_descriptor)
+                     || plan.has_pyrowave(),
 -- 
-2.56.1
+2.53.0
 

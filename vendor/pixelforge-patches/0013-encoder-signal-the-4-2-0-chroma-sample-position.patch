@@ -12,11 +12,11 @@ ColorDescription::chroma_location (ChromaLocation, default Left, so the
 upstream signalling is unchanged), written as H.264/H.265 VUI
 chroma_loc_info and AV1 chroma_sample_position, for 4:2:0 only.
 ---
- src/encoder/av1/session_params.rs  |  7 +--
- src/encoder/h264/session_params.rs | 16 +++----
- src/encoder/h265/session_params.rs | 14 ++++--
- src/encoder/mod.rs                 | 74 ++++++++++++++++++++++++++++++
- src/lib.rs                         |  8 ++--
+ src/encoder/av1/session_params.rs  |  7 ++--
+ src/encoder/h264/session_params.rs | 16 ++++-----
+ src/encoder/h265/session_params.rs | 14 +++++---
+ src/encoder/mod.rs                 | 74 ++++++++++++++++++++++++++++++++++++++
+ src/lib.rs                         |  8 ++---
  5 files changed, 99 insertions(+), 20 deletions(-)
 
 diff --git a/src/encoder/av1/session_params.rs b/src/encoder/av1/session_params.rs
@@ -112,7 +112,7 @@ index f9d3a47..ad637ae 100644
              reserved2: 0,
              def_disp_win_left_offset: 0,
 diff --git a/src/encoder/mod.rs b/src/encoder/mod.rs
-index ae5d53a..9d5c296 100644
+index 249ff9b..c9a9eda 100644
 --- a/src/encoder/mod.rs
 +++ b/src/encoder/mod.rs
 @@ -375,6 +375,51 @@ pub struct ColorDescription {
@@ -232,10 +232,10 @@ index ae5d53a..9d5c296 100644
          fn test_srgb() {
              let cd = ColorDescription::srgb();
 diff --git a/src/lib.rs b/src/lib.rs
-index 7c14554..0a44426 100644
+index ff49402..76a4e10 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -468,10 +468,10 @@ pub use decoder::{
+@@ -561,10 +561,10 @@ pub use decoder::{
  #[cfg(feature = "dmabuf")]
  pub use encoder::external::{DmaBuf, DmaBufFormat, DmaBufImage, DmaBufModifier, DmaBufPlane};
  pub use encoder::{
@@ -251,5 +251,5 @@ index 7c14554..0a44426 100644
  pub use encoder::{
      Conversion, ConversionPreference, Handoff, InputSlot, RgbSource, Source, SourceImage,
 -- 
-2.56.1
+2.53.0
 

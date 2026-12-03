@@ -3118,7 +3118,11 @@ impl VideoPipelineInner {
 							format!("GPU color conversion failed: {e}"),
 						)
 					} else {
-						// SAFETY: plain queue-idle wait on this pipeline's own device.
+						// vkDeviceWaitIdle needs host access to every queue of the device to be
+						// externally synchronized; the encoder's readback thread may be
+						// submitting, so hold all of Pixelforge's queue locks for the wait.
+						let _queues = context.lock_all_queues();
+						// SAFETY: idle wait on this pipeline's own device, with every queue locked.
 						match unsafe { context.device().device_wait_idle() } {
 							Ok(()) => EncodeFailure::new(
 								EncodeStage::Convert,

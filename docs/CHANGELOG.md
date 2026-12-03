@@ -17,6 +17,7 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 ### Changed
 
 - **Automatic FEC no longer pushes the stream above its bitrate.** Parity used to ride on top of the bitrate the client asked for, so a 700 Mb/s PyroWave stream sent about 870 Mb/s while FEC was at 20 %, adding load to a link that might already be losing packets. With `fec_mode = "auto"`, every encoder (PyroWave, and H.264, HEVC and AV1 on Vulkan Video, VA-API and NVENC) now makes room for the parity instead: video plus parity stay at the bitrate. The encoder's share drops as soon as parity rises, holds for 10 seconds, then recovers gradually, so the picture stays steady through a lossy stretch; the conventional encoders change their target without a keyframe. On a clean link parity stays at 0 % and the encoder keeps the full bitrate, so wired streams are unchanged. Fixed FEC still adds parity on top.
+- **Pixelforge v0.15.0.** Pyroshine's Vulkan Video encoder library is updated to Pixelforge v0.15.0 (from upstream Moonshine, by Hans Gaiser), which reads each encoded frame back from cached memory and locks every GPU queue for device-wide waits. Pyroshine now holds those locks when it waits for the GPU after a failed colour conversion, so the wait no longer races the encoder's readback thread. Pyroshine's own Pixelforge changes are carried forward.
 
 ### Added
 

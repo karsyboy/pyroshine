@@ -4,7 +4,7 @@
 //! - Core encoder types and configuration (`EncodeConfig`, `EncodedPacket`, etc.)
 //! - GOP structure management (`gop` module) - reusable for H.264/H.265.
 
-mod api;
+pub(crate) mod api;
 pub(crate) mod av1;
 mod bframes;
 mod capabilities;
@@ -12,7 +12,7 @@ pub use capabilities::{EncoderCapabilities, codec_block_size};
 pub(crate) mod codec;
 #[cfg(feature = "dmabuf")]
 pub mod external;
-mod frame;
+pub(crate) mod frame;
 pub(crate) mod gop;
 pub(crate) mod h264;
 pub(crate) mod h265;

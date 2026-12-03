@@ -5,24 +5,23 @@ Subject: [PATCH 03/13] Expose encoder capabilities and actual extents from
  shared profile construction
 
 ---
- src/encoder/api.rs          |  19 +++
+ src/encoder/api.rs          |  19 ++++
  src/encoder/av1/init.rs     |   6 +-
- src/encoder/capabilities.rs | 238 ++++++++++++++++++++++++++++++++++++
- src/encoder/codec.rs        |  49 +++-----
+ src/encoder/capabilities.rs | 238 ++++++++++++++++++++++++++++++++++++++++++++
+ src/encoder/codec.rs        |  49 ++++-----
  src/encoder/h264/init.rs    |   1 -
  src/encoder/h265/init.rs    |   3 +-
  src/encoder/mod.rs          |   2 +
- src/encoder/resources.rs    |  32 +----
+ src/encoder/resources.rs    |  32 +-----
  src/lib.rs                  |   3 +-
  src/video.rs                |   9 --
  10 files changed, 288 insertions(+), 74 deletions(-)
- create mode 100644 src/encoder/capabilities.rs
 
 diff --git a/src/encoder/api.rs b/src/encoder/api.rs
-index 346ae4f..9ff3b95 100644
+index 89189c1..dbfffe9 100644
 --- a/src/encoder/api.rs
 +++ b/src/encoder/api.rs
-@@ -133,6 +133,25 @@ impl Encoder {
+@@ -142,6 +142,25 @@ impl Encoder {
          })
      }
  
@@ -462,11 +461,11 @@ index 7073a6b..0bab9a7 100644
              max_dpb_pictures: Some(&max_dpb_pictures),
              max_frame_references: h265_caps.max_p_picture_l0_reference_count as usize,
 diff --git a/src/encoder/mod.rs b/src/encoder/mod.rs
-index 16f80e6..351309b 100644
+index ac7d7c7..5efcea6 100644
 --- a/src/encoder/mod.rs
 +++ b/src/encoder/mod.rs
 @@ -7,6 +7,8 @@
- mod api;
+ pub(crate) mod api;
  pub(crate) mod av1;
  mod bframes;
 +mod capabilities;
@@ -530,10 +529,10 @@ index 1c8fcb6..50b5ce7 100644
 -    }
  }
 diff --git a/src/lib.rs b/src/lib.rs
-index ac423b2..6f2cd49 100644
+index c9557b3..fc80978 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -470,7 +470,8 @@ pub use encoder::external::{DmaBuf, DmaBufFormat, DmaBufImage, DmaBufModifier, D
+@@ -563,7 +563,8 @@ pub use encoder::external::{DmaBuf, DmaBufFormat, DmaBufImage, DmaBufModifier, D
  pub use encoder::{
      BFrameReferences, BFrameSupport, BitDepth, ChromaFormat, Codec, ColorDescription, Dimensions,
      EncodeConfig, EncodeContentHint, EncodeFuture, EncodeUsageHint, EncodedPacket, Encoder,
@@ -544,7 +543,7 @@ index ac423b2..6f2cd49 100644
  pub use encoder::{
      Conversion, ConversionPreference, Handoff, InputSlot, RgbSource, Source, SourceImage,
 diff --git a/src/video.rs b/src/video.rs
-index be7ce1c..47efb3f 100644
+index 61a714a..4b9e42c 100644
 --- a/src/video.rs
 +++ b/src/video.rs
 @@ -23,15 +23,6 @@ pub(crate) fn gcd(mut a: u32, mut b: u32) -> u32 {
@@ -564,5 +563,5 @@ index be7ce1c..47efb3f 100644
  pub(crate) fn align_up(value: u32, alignment: u32) -> u32 {
      if alignment <= 1 {
 -- 
-2.56.1
+2.53.0
 

@@ -9,14 +9,14 @@ startup bitrate. set_bitrate clamps the requested CBR target to the startup
 bitrate and the profile limit instead, and next_display_order reports the
 display order of the next encode attempt.
 ---
- src/encoder/api.rs | 107 +++++++++++++++++++++++++++++++++++++++++++++
+ src/encoder/api.rs | 107 +++++++++++++++++++++++++++++++++++++++++++++++++++++
  1 file changed, 107 insertions(+)
 
 diff --git a/src/encoder/api.rs b/src/encoder/api.rs
-index 9ff3b95..fe72679 100644
+index dbfffe9..f514e8d 100644
 --- a/src/encoder/api.rs
 +++ b/src/encoder/api.rs
-@@ -198,6 +198,25 @@ impl Encoder {
+@@ -207,6 +207,25 @@ impl Encoder {
          Ok(())
      }
  
@@ -42,7 +42,7 @@ index 9ff3b95..fe72679 100644
      /// The encoder's input image for the next frame, to write it in place.
      ///
      /// Write the frame into [`InputSlot::image`] and submit it with
-@@ -624,3 +643,91 @@ fn create_codec_encoder(
+@@ -633,3 +652,91 @@ fn create_codec_encoder(
          Codec::AV1 => Box::new(super::av1::Av1::create(context, config, rgb_input)?),
      })
  }
@@ -135,5 +135,5 @@ index 9ff3b95..fe72679 100644
 +    }
 +}
 -- 
-2.56.1
+2.53.0
 

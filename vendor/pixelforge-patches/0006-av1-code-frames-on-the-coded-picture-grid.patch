@@ -25,12 +25,12 @@ Upstream v0.12 sizes only the sequence header to the grid (its
 leaves the black edge; this patch replaces it and keeps its 8x8 minimum:
 ANV reports no alignment yet codes 8x8-aligned frames.
 ---
- src/encoder/av1/init.rs           | 13 +++----
- src/encoder/av1/mod.rs            | 32 ++--------------
- src/encoder/av1/record.rs         | 16 +++++---
- src/encoder/av1/session_params.rs |  8 ++--
- src/encoder/capabilities.rs       | 61 +++++++++++++++++++++++++++++++
- src/encoder/external.rs           | 21 ++++++++++-
+ src/encoder/av1/init.rs           | 13 ++++-----
+ src/encoder/av1/mod.rs            | 32 +++-----------------
+ src/encoder/av1/record.rs         | 16 ++++++----
+ src/encoder/av1/session_params.rs |  8 ++---
+ src/encoder/capabilities.rs       | 61 +++++++++++++++++++++++++++++++++++++++
+ src/encoder/external.rs           | 21 ++++++++++++--
  6 files changed, 104 insertions(+), 47 deletions(-)
 
 diff --git a/src/encoder/av1/init.rs b/src/encoder/av1/init.rs
@@ -245,10 +245,10 @@ index 7c7d666..d0cecd6 100644
      fn rejects_zero_overflow_and_aligned_extent_past_maximum() {
          let limits = caps((1, 1), (1, 1), 8192);
 diff --git a/src/encoder/external.rs b/src/encoder/external.rs
-index d24f4fa..6ae2945 100644
+index c76a981..8077f58 100644
 --- a/src/encoder/external.rs
 +++ b/src/encoder/external.rs
-@@ -362,6 +362,23 @@ impl Encoder {
+@@ -865,6 +865,23 @@ impl Encoder {
              Source::Rgb(rgb) => Some(rgb.format.vk_format()),
              Source::Yuv => None,
          };
@@ -272,7 +272,7 @@ index d24f4fa..6ae2945 100644
          let plan = match self.conversion() {
              Conversion::None => {
                  if config.chroma_format == ChromaFormat::Yuv422 {
-@@ -371,13 +388,13 @@ impl Encoder {
+@@ -874,13 +891,13 @@ impl Encoder {
                  }
                  InputPlan {
                      vk_format: get_video_format(config.chroma_format, config.bit_depth),
@@ -289,5 +289,5 @@ index d24f4fa..6ae2945 100644
              },
              Conversion::Shader => InputPlan {
 -- 
-2.56.1
+2.53.0
 

@@ -6,24 +6,24 @@ Subject: [PATCH 04/13] Select the capture device by DRM identity with PCI
 
 ---
  src/lib.rs    |   2 +-
- src/vulkan.rs | 161 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/vulkan.rs | 161 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
  2 files changed, 162 insertions(+), 1 deletion(-)
 
 diff --git a/src/lib.rs b/src/lib.rs
-index 6f2cd49..7c14554 100644
+index fc80978..ff49402 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -480,7 +480,7 @@ pub use encoder::{
+@@ -573,7 +573,7 @@ pub use encoder::{
  pub use error::PixelForgeError;
  pub use image::{DownloadedFrame, YuvDownloader, YuvLayout, YuvUploader};
  pub use sync::TimelinePoint;
--pub use vulkan::{VideoContextBuilder, VideoInstance};
-+pub use vulkan::{DeviceSelector, VideoContextBuilder, VideoInstance};
+-pub use vulkan::{QueueGuard, VideoContextBuilder, VideoInstance};
++pub use vulkan::{DeviceSelector, QueueGuard, VideoContextBuilder, VideoInstance};
  
  /// Re-export VideoContext for convenience.
  pub use vulkan::VideoContext;
 diff --git a/src/vulkan.rs b/src/vulkan.rs
-index 07a8849..1a1e8d2 100644
+index 75ce9e0..c93780a 100644
 --- a/src/vulkan.rs
 +++ b/src/vulkan.rs
 @@ -54,6 +54,89 @@ unsafe extern "system" fn debug_utils_callback(
@@ -116,23 +116,23 @@ index 07a8849..1a1e8d2 100644
  /// Builder for creating a VideoContext.
  #[must_use]
  pub struct VideoContextBuilder {
-@@ -67,6 +150,7 @@ pub struct VideoContextBuilder {
-     /// that adopts a caller's device assumes they were not enabled.
-     unified_image_layouts: Option<bool>,
-     queues: QueueOverrides,
+@@ -71,6 +154,7 @@ pub struct VideoContextBuilder {
+     /// Whether the device must run PyroWave.
+     #[cfg(feature = "pyrowave")]
+     required_pyrowave: bool,
 +    device_selector: Option<DeviceSelector>,
  }
  
  impl Default for VideoContextBuilder {
-@@ -86,6 +170,7 @@ impl VideoContextBuilder {
-             required_decode_codecs: Vec::new(),
-             unified_image_layouts: None,
-             queues: QueueOverrides::default(),
+@@ -93,6 +177,7 @@ impl VideoContextBuilder {
+             device_owner: None,
+             #[cfg(feature = "pyrowave")]
+             required_pyrowave: false,
 +            device_selector: None,
          }
      }
  
-@@ -167,6 +252,15 @@ impl VideoContextBuilder {
+@@ -220,6 +305,15 @@ impl VideoContextBuilder {
          self
      }
  
@@ -148,7 +148,7 @@ index 07a8849..1a1e8d2 100644
      /// Build the VideoContext, on a Vulkan instance of its own.
      ///
      /// The same as [`Self::build_on`] with a new instance from
-@@ -1130,6 +1224,12 @@ impl VideoInstance {
+@@ -1270,6 +1364,12 @@ impl VideoInstance {
          let instance = unsafe { entry.create_instance(&create_info, None) }
              .map_err(|e| PixelForgeError::InstanceCreation(e.to_string()))?;
  
@@ -161,7 +161,7 @@ index 07a8849..1a1e8d2 100644
          info!("Created Vulkan instance");
  
          let debug_messenger = if has_debug_utils {
-@@ -1149,11 +1249,15 @@ impl VideoInstance {
+@@ -1289,11 +1389,15 @@ impl VideoInstance {
              let messenger = unsafe { debug_utils.create_debug_utils_messenger(&create_info, None) }
                  .map_err(|e| PixelForgeError::InstanceCreation(e.to_string()))?;
              info!("Validation layer messages are routed to tracing");
@@ -177,7 +177,7 @@ index 07a8849..1a1e8d2 100644
          Ok(Self {
              inner: std::sync::Arc::new(VideoInstanceInner {
                  entry,
-@@ -1285,6 +1389,13 @@ impl VideoContext {
+@@ -1433,6 +1537,13 @@ impl VideoContext {
                  }
              };
  
@@ -191,7 +191,7 @@ index 07a8849..1a1e8d2 100644
              // Check codec support for encoding.
              let mut encode_codecs = Vec::new();
              if let Some(eq) = encode_queue {
-@@ -1379,6 +1490,11 @@ impl VideoContext {
+@@ -1554,6 +1665,11 @@ impl VideoContext {
          }
  
          let physical_device = selected_device.ok_or_else(|| {
@@ -201,9 +201,9 @@ index 07a8849..1a1e8d2 100644
 +                    selector.drm_render_node, selector.pci_bus, builder.required_encode_codecs));
 +            }
              PixelForgeError::NoSuitableDevice(
-                 "No device with required video support found. Ensure your GPU drivers support Vulkan Video extensions (VK_KHR_video_queue, VK_KHR_video_encode_queue, etc.).".to_string(),
-             )
-@@ -1913,3 +2029,48 @@ mod tests {
+                 if compute_only {
+                     "No device that can run PyroWave found".to_string()
+@@ -2116,3 +2232,48 @@ mod tests {
          }
      }
  }
@@ -253,5 +253,5 @@ index 07a8849..1a1e8d2 100644
 +    }
 +}
 -- 
-2.56.1
+2.53.0
 

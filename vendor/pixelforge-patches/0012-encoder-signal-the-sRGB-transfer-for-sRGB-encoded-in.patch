@@ -28,7 +28,7 @@ index 7ca8e2d..561256b 100644
              _ => ash::vk::native::StdVideoAV1TransferCharacteristics_STD_VIDEO_AV1_TRANSFER_CHARACTERISTICS_BT_709,
          };
 diff --git a/src/encoder/mod.rs b/src/encoder/mod.rs
-index 351309b..ae5d53a 100644
+index 5efcea6..249ff9b 100644
 --- a/src/encoder/mod.rs
 +++ b/src/encoder/mod.rs
 @@ -369,7 +369,7 @@ impl StreamColor {
@@ -89,5 +89,5 @@ index 351309b..ae5d53a 100644
          fn test_bt2020_pq() {
              let cd = ColorDescription::bt2020_pq();
 -- 
-2.56.1
+2.53.0
 

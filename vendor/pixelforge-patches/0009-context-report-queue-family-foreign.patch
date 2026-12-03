@@ -15,10 +15,10 @@ transfers can choose the family.
  1 file changed, 11 insertions(+)
 
 diff --git a/src/vulkan.rs b/src/vulkan.rs
-index 65c248d..0423b45 100644
+index 5704197..ef80d11 100644
 --- a/src/vulkan.rs
 +++ b/src/vulkan.rs
-@@ -1011,6 +1011,17 @@ impl VideoContext {
+@@ -1139,6 +1139,17 @@ impl VideoContext {
          self.inner.external
      }
  
@@ -37,5 +37,5 @@ index 65c248d..0423b45 100644
      pub(crate) fn wait_point(&self, point: crate::sync::TimelinePoint) -> crate::error::Result<()> {
          let semaphores = [point.semaphore];
 -- 
-2.56.1
+2.53.0
 

@@ -166,6 +166,10 @@ pub struct VideoContextBuilder {
     /// that adopts a caller's device assumes they were not enabled.
     unified_image_layouts: Option<bool>,
     queues: QueueOverrides,
+    device_owner: Option<Box<dyn Send + Sync>>,
+    /// Whether the device must run PyroWave.
+    #[cfg(feature = "pyrowave")]
+    required_pyrowave: bool,
     device_selector: Option<DeviceSelector>,
     allow_without_encode: bool,
 }
@@ -187,6 +191,9 @@ impl VideoContextBuilder {
             required_decode_codecs: Vec::new(),
             unified_image_layouts: None,
             queues: QueueOverrides::default(),
+            device_owner: None,
+            #[cfg(feature = "pyrowave")]
+            required_pyrowave: false,
             device_selector: None,
             allow_without_encode: false,
         }
@@ -220,6 +227,40 @@ impl VideoContextBuilder {
     pub fn require_decode(mut self, codec: Codec) -> Self {
         self.required_decode_codecs.push(codec);
         self
+    }
+
+    /// Require a device that can run [PyroWave](crate::pyrowave).
+    ///
+    /// PyroWave runs on compute shaders and needs `VK_KHR_push_descriptor`,
+    /// `VK_KHR_shader_float16_int8`, `VK_KHR_8bit_storage` and
+    /// `VK_EXT_subgroup_size_control`, with the features `shaderFloat16`,
+    /// `shaderInt16`, `storageBuffer8BitAccess`, `storageBuffer16BitAccess`,
+    /// `subgroupSizeControl`, `computeFullSubgroups` and
+    /// `shaderStorageImageWriteWithoutFormat`, and subgroups of 16 to 64
+    /// lanes with the basic, vote, arithmetic, ballot, shuffle,
+    /// relative shuffle and clustered operations in compute shaders. Every
+    /// current desktop GPU has them.
+    ///
+    /// Without a codec asked for with [`Self::require_encode`] or
+    /// [`Self::require_decode`], the context needs no video queue: it then
+    /// creates none and enables no video extension, and works on GPUs without
+    /// Vulkan Video.
+    ///
+    /// A context built without this still runs PyroWave if the device can;
+    /// see [`VideoContext::supports_pyrowave`].
+    #[cfg(feature = "pyrowave")]
+    pub fn require_pyrowave(mut self) -> Self {
+        self.required_pyrowave = true;
+        self
+    }
+
+    /// A PyroWave context with no codec asked for, which needs no video.
+    fn compute_only(&self) -> bool {
+        #[cfg(feature = "pyrowave")]
+        let pyrowave = self.required_pyrowave;
+        #[cfg(not(feature = "pyrowave"))]
+        let pyrowave = false;
+        pyrowave && self.required_encode_codecs.is_empty() && self.required_decode_codecs.is_empty()
     }
 
     /// Submit video encode work to `queue` on an adopted device.
@@ -267,6 +308,18 @@ impl VideoContextBuilder {
     /// and [`Self::build_on`].
     pub fn with_compute_queue(mut self, queue: DeviceQueue) -> Self {
         self.queues.compute = Some(queue);
+        self
+    }
+
+    /// Keep `owner` alive for as long as the adopted context and anything
+    /// holding a clone of it, such as a decoded frame. Pass what keeps your
+    /// instance and device alive (an `Arc` of your renderer's device, say), and
+    /// they cannot be destroyed under resources pixelforge still has on them.
+    /// The owner must not hold this context or a clone of it. That reference
+    /// cycle would keep both the context and its owner alive indefinitely.
+    /// Ignored by a context that creates its own device.
+    pub fn with_device_owner(mut self, owner: impl Send + Sync + 'static) -> Self {
+        self.device_owner = Some(Box::new(owner));
         self
     }
 
@@ -440,6 +493,33 @@ pub struct DeviceFeatures {
     /// `videoEncodeRgbConversion`, from
     /// `VkPhysicalDeviceVideoEncodeRgbConversionFeaturesVALVE`.
     pub video_encode_rgb_conversion: bool,
+    /// `shaderFloat16`, from `VkPhysicalDeviceShaderFloat16Int8Features`.
+    /// PyroWave only.
+    #[cfg(feature = "pyrowave")]
+    pub shader_float16: bool,
+    /// `shaderInt16`, from `VkPhysicalDeviceFeatures`. PyroWave only.
+    #[cfg(feature = "pyrowave")]
+    pub shader_int16: bool,
+    /// `storageBuffer8BitAccess`, from `VkPhysicalDevice8BitStorageFeatures`.
+    /// PyroWave only.
+    #[cfg(feature = "pyrowave")]
+    pub storage_buffer8_bit_access: bool,
+    /// `storageBuffer16BitAccess`, from
+    /// `VkPhysicalDevice16BitStorageFeatures`. PyroWave only.
+    #[cfg(feature = "pyrowave")]
+    pub storage_buffer16_bit_access: bool,
+    /// `subgroupSizeControl`, from
+    /// `VkPhysicalDeviceSubgroupSizeControlFeatures`. PyroWave only.
+    #[cfg(feature = "pyrowave")]
+    pub subgroup_size_control: bool,
+    /// `computeFullSubgroups`, from
+    /// `VkPhysicalDeviceSubgroupSizeControlFeatures`. PyroWave only.
+    #[cfg(feature = "pyrowave")]
+    pub compute_full_subgroups: bool,
+    /// `shaderStorageImageWriteWithoutFormat`, from
+    /// `VkPhysicalDeviceFeatures`. PyroWave only.
+    #[cfg(feature = "pyrowave")]
+    pub shader_storage_image_write_without_format: bool,
 }
 
 /// The queue families pixelforge selects for decoding on a given device.
@@ -835,6 +915,12 @@ fn check_decode_support(
     }
 }
 
+/// Holds one or more queue locks until the guard is dropped.
+#[must_use]
+pub struct QueueGuard<'a> {
+    _guards: Vec<std::sync::MutexGuard<'a, ()>>,
+}
+
 /// One lock for each distinct queue the context uses.
 ///
 /// A `VkQueue` is externally synchronized: two threads may not submit to it at
@@ -875,6 +961,17 @@ impl QueueLocks {
         mutex
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_all(&self) -> QueueGuard<'_> {
+        let guards = self
+            .locks
+            .iter()
+            .map(|(_, mutex)| mutex)
+            .chain(std::iter::once(&self.other))
+            .map(|mutex| mutex.lock().unwrap_or_else(|p| p.into_inner()))
+            .collect();
+        QueueGuard { _guards: guards }
     }
 }
 
@@ -918,12 +1015,18 @@ struct VideoContextInner {
     has_push_descriptor: bool,
     has_video_encode_rgb_conversion: bool,
     has_unified_image_layouts: bool,
+    /// What the device reports for PyroWave, if it was enabled.
+    #[cfg(feature = "pyrowave")]
+    pyrowave: Option<crate::pyrowave::device::PyroWaveSupport>,
     #[cfg_attr(not(feature = "dmabuf"), allow(dead_code))]
     external: ExternalSupport,
     /// Whether this context created (and therefore must destroy) the device and
     /// instance. A context adopted from a caller's device borrows them and
     /// destroys neither.
     owns_device: bool,
+    /// What the caller asked to keep alive with an adopted context. Dropped
+    /// after `Drop for VideoContextInner` has released everything on the device.
+    _device_owner: Option<Box<dyn Send + Sync>>,
     /// Semaphores whose owners are gone but which a submission may still be
     /// waiting on, destroyed with the context. See
     /// [`VideoContext::retire_semaphore`].
@@ -974,6 +1077,31 @@ impl VideoContext {
     /// Get the Vulkan device.
     pub fn device(&self) -> &ash::Device {
         &self.inner.device
+    }
+
+    /// Hold one of this context's queues for a call that [`submit`](Self::submit)
+    /// and its siblings do not cover, such as `vkQueuePresentKHR`. No pixelforge
+    /// submission or queue wait runs on `queue` until the guard is dropped.
+    /// For device-wide calls, use [`Self::lock_all_queues`].
+    ///
+    /// The lock is not reentrant. While holding the guard, do not take another
+    /// queue guard from this context or call its submit or wait methods for
+    /// `queue` on the same thread.
+    pub fn lock_queue(&self, queue: vk::Queue) -> QueueGuard<'_> {
+        QueueGuard {
+            _guards: vec![self.inner.queue_locks.lock(queue)],
+        }
+    }
+
+    /// Hold all of this context's queues for a device-wide call such as
+    /// `vkDeviceWaitIdle` before replacing a swapchain. The caller must also
+    /// keep any queues it manages outside this context out of use during the call.
+    ///
+    /// The locks are not reentrant. Do not call this while holding another
+    /// queue guard from this context, or call this context's submit or wait
+    /// methods on the same thread while holding the returned guard.
+    pub fn lock_all_queues(&self) -> QueueGuard<'_> {
+        self.inner.queue_locks.lock_all()
     }
 
     /// `vkQueueSubmit` on one of this context's queues, under the queue's lock.
@@ -1175,6 +1303,18 @@ impl VideoContext {
     /// to be sampled, copied from, or used as a reference.
     pub fn has_unified_image_layouts(&self) -> bool {
         self.inner.has_unified_image_layouts
+    }
+
+    /// Whether [PyroWave](crate::pyrowave) encoders and decoders can be made
+    /// on this context.
+    #[cfg(feature = "pyrowave")]
+    pub fn supports_pyrowave(&self) -> bool {
+        self.inner.pyrowave.is_some()
+    }
+
+    #[cfg(feature = "pyrowave")]
+    pub(crate) fn pyrowave_support(&self) -> Option<crate::pyrowave::device::PyroWaveSupport> {
+        self.inner.pyrowave
     }
 }
 
@@ -1381,6 +1521,9 @@ impl VideoContext {
         let mut supported_encode_codecs = Vec::new();
         let mut encode_unsupported = Vec::new();
         let mut supported_decode_codecs = Vec::new();
+        let compute_only = builder.compute_only();
+        #[cfg(feature = "pyrowave")]
+        let mut selected_pyrowave = None;
 
         let has_extension =
             |extensions: &[vk::ExtensionProperties], name: &std::ffi::CStr| -> bool {
@@ -1458,6 +1601,11 @@ impl VideoContext {
             }
             if compute_q != u32::MAX {
                 debug!("Found compute queue at family {}", compute_q);
+            }
+            // A context for PyroWave alone uses no video queue.
+            if compute_only {
+                encode_queue = None;
+                decode_queue = None;
             }
 
             // Get list of available device extensions
@@ -1569,15 +1717,33 @@ impl VideoContext {
             // video entirely.
             let has_video_support = encode_queue.is_some() || decode_queue.is_some();
             let has_compute_support = compute_q != u32::MAX;
+
+            #[cfg(feature = "pyrowave")]
+            let pyrowave = crate::pyrowave::device::query(&instance, physical_device, |name| {
+                has_extension(&available_extensions, name)
+            });
+            #[cfg(feature = "pyrowave")]
+            let pyrowave_supported = !builder.required_pyrowave || pyrowave.is_ok();
+            #[cfg(not(feature = "pyrowave"))]
+            let pyrowave_supported = true;
+
             let accept_without_encode = builder.allow_without_encode
                 && builder.device_selector.is_some()
                 && builder.required_encode_codecs.is_empty();
 
-            if (has_video_support || accept_without_encode)
+            if (has_video_support || compute_only || accept_without_encode)
                 && encode_supported
                 && decode_supported
                 && has_compute_support
+                && pyrowave_supported
             {
+                #[cfg(feature = "pyrowave")]
+                {
+                    if let Err(reason) = &pyrowave {
+                        debug!("Device {} cannot run PyroWave: {}", device_name, reason);
+                    }
+                    selected_pyrowave = pyrowave.ok();
+                }
                 if encode_codecs.is_empty() {
                     info!(
                         "Selected device {} has no usable Vulkan Video encode",
@@ -1611,11 +1777,17 @@ impl VideoContext {
                     decode_supported,
                     has_compute_support
                 );
-                if !has_video_support {
+                if !has_video_support && !compute_only {
                     warn!("  - No video encode or decode queue family found");
                 }
                 for (codec, reason) in &device_unsupported {
                     warn!("  - {:?} encode unavailable: {}", codec, reason);
+                }
+                #[cfg(feature = "pyrowave")]
+                if let Err(reason) = &pyrowave
+                    && builder.required_pyrowave
+                {
+                    warn!("  - Cannot run PyroWave: {}", reason);
                 }
                 if !encode_supported {
                     warn!(
@@ -1641,7 +1813,11 @@ impl VideoContext {
                     selector.drm_render_node, selector.pci_bus, builder.required_encode_codecs));
             }
             PixelForgeError::NoSuitableDevice(
-                "No device with required video support found. Ensure your GPU drivers support Vulkan Video extensions (VK_KHR_video_queue, VK_KHR_video_encode_queue, etc.).".to_string(),
+                if compute_only {
+                    "No device that can run PyroWave found".to_string()
+                } else {
+                    "No device with required video support found. Ensure your GPU drivers support Vulkan Video extensions (VK_KHR_video_queue, VK_KHR_video_encode_queue, etc.).".to_string()
+                },
             )
         })?;
 
@@ -1735,6 +1911,15 @@ impl VideoContext {
             push_ext(ash::khr::push_descriptor::NAME.as_ptr());
         } else {
             warn!("VK_KHR_push_descriptor not available; the colour converter will be unavailable");
+        }
+
+        #[cfg(feature = "pyrowave")]
+        let mut pyrowave_features = crate::pyrowave::device::EnabledFeatures::new();
+        #[cfg(feature = "pyrowave")]
+        if selected_pyrowave.is_some() {
+            for name in crate::pyrowave::device::EXTENSIONS {
+                push_ext(name.as_ptr());
+            }
         }
 
         // Lets an encoder take RGB input and convert it to YUV itself, so a
@@ -1859,6 +2044,16 @@ impl VideoContext {
             .push(&mut sync2_features)
             .push(&mut timeline_features);
 
+        #[cfg(feature = "pyrowave")]
+        let core_features =
+            crate::pyrowave::device::EnabledFeatures::core(vk::PhysicalDeviceFeatures::default());
+        #[cfg(feature = "pyrowave")]
+        if selected_pyrowave.is_some() {
+            device_create_info = pyrowave_features
+                .chain(device_create_info)
+                .enabled_features(&core_features);
+        }
+
         if has_unified_layouts {
             device_create_info = device_create_info.push(&mut unified_layout_features);
         }
@@ -1902,7 +2097,7 @@ impl VideoContext {
         info!("Transfer queue family: {}", transfer_queue_family);
         info!("Compute queue family: {}", compute_queue_family);
         info!("Graphics queue family: {}", graphics_queue_family);
-        info!("Created Vulkan device with video support");
+        info!("Created Vulkan device");
 
         Ok(Self {
             inner: std::sync::Arc::new(VideoContextInner {
@@ -1938,8 +2133,11 @@ impl VideoContext {
                 has_push_descriptor,
                 has_video_encode_rgb_conversion: has_rgb_conversion,
                 has_unified_image_layouts: has_unified_layouts,
+                #[cfg(feature = "pyrowave")]
+                pyrowave: selected_pyrowave,
                 external,
                 owns_device: true,
+                _device_owner: None,
                 retired_semaphores: Default::default(),
                 _instance: Some(owner.clone()),
             }),
