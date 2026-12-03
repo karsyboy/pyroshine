@@ -1159,7 +1159,7 @@ impl MoonshineCompositor {
 			if alpha == 0.0 {
 				return;
 			}
-			let location = (window.geometry().loc - output_geo.loc).to_physical_precise_round(scale);
+			let location = (surface_origin(space, window) - output_geo.loc).to_physical_precise_round(scale);
 
 			for e in window
 				.render_elements::<SpaceRenderElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>>(
@@ -1211,7 +1211,7 @@ impl MoonshineCompositor {
 	/// top-left in physical output coordinates).
 	///
 	/// `None` when no scaling is needed: no window to anchor to, or the window
-	/// already fills the output.
+	/// already fits the output (see [`Self::window_output_scale`]).
 	fn compute_output_scale(&self) -> Option<SceneTransform> {
 		// The scaling base is the focus window; its dropdown is fitted with it.
 		self.window_output_scale(self.focused_window.as_ref()?, self.override_window.as_ref())
@@ -1246,7 +1246,15 @@ impl MoonshineCompositor {
 	}
 
 	/// The transform that fits `window` (grown to include `fit`, if any) to
-	/// the output; `None` when it already fills the output.
+	/// the output; `None` when it already fits.
+	///
+	/// With Steam's default `AUTO` scaler only a window larger than the output
+	/// is scaled, down to fit and centered, like a monitor showing a picture
+	/// above its resolution. A smaller window is drawn 1:1 where it is, with
+	/// the rest of the output black: scaling it up also scaled every popup the
+	/// game focused (a 74x36 window zoomed the scene 52 times) and the game
+	/// behind it. A scaler Steam publishes explicitly (`FIT`, `FILL`,
+	/// `STRETCH`, `INTEGER`) still scales up as gamescope does.
 	fn window_output_scale(
 		&self,
 		window: &smithay::desktop::Window,
@@ -1257,6 +1265,7 @@ impl MoonshineCompositor {
 		}
 		let out = self.output_rect();
 		let geo = window.geometry();
+		let origin = surface_origin(&self.space, window);
 
 		// The scaling source is the committed buffer size when available rather
 		// than the window geometry: a window can present a swapchain larger than
@@ -1265,10 +1274,9 @@ impl MoonshineCompositor {
 
 		// Grow the source to include the override/dropdown window, so it stays
 		// on-screen without pushing the scale below 1.
-		if let Some(fit) = fit {
-			let fit_geo = fit.geometry();
-			let fit_right = fit_geo.loc.x - geo.loc.x + fit_geo.size.w;
-			let fit_bottom = fit_geo.loc.y - geo.loc.y + fit_geo.size.h;
+		if let Some(fit_geo) = fit.and_then(|fit| self.space.element_geometry(fit)) {
+			let fit_right = fit_geo.loc.x - origin.x + fit_geo.size.w;
+			let fit_bottom = fit_geo.loc.y - origin.y + fit_geo.size.h;
 			source_w = source_w.max(fit_right.clamp(0, out.size.w));
 			source_h = source_h.max(fit_bottom.clamp(0, out.size.h));
 		}
@@ -1279,7 +1287,7 @@ impl MoonshineCompositor {
 			out.size.h as f64,
 			source_w as f64,
 			source_h as f64,
-			f64::MAX,
+			1.0,
 			self.global_scale,
 		);
 		let is_focus = self.focused_window.as_ref() == Some(window);
@@ -1304,12 +1312,12 @@ impl MoonshineCompositor {
 		}
 
 		let output_scale = smithay::utils::Scale::from(self.output.current_scale().fractional_scale());
-		let origin = (geo.loc - out.loc).to_physical_precise_round(output_scale);
+		let origin = (origin - out.loc).to_physical_precise_round(output_scale);
 		tracing::debug!(
 			target: "focus",
 			base_x11 = ?window.x11_surface().map(|x| x.window_id()),
 			base_size = ?(geo.size.w, geo.size.h),
-			base_loc = ?(geo.loc.x, geo.loc.y),
+			base_loc = ?(origin.x, origin.y),
 			output = ?(out.size.w, out.size.h),
 			scale_x = scale.scale_x,
 			scale_y = scale.scale_y,
@@ -1332,9 +1340,14 @@ impl MoonshineCompositor {
 		let Some((scale, origin)) = self.input_output_scale() else {
 			return point;
 		};
+		// The origin is in physical output pixels; the offset and `point` are
+		// logical.
+		let origin = origin
+			.to_f64()
+			.to_logical(self.output.current_scale().fractional_scale());
 		smithay::utils::Point::from((
-			(point.x - scale.offset_x) / scale.scale_x + origin.x as f64,
-			(point.y - scale.offset_y) / scale.scale_y + origin.y as f64,
+			(point.x - scale.offset_x) / scale.scale_x + origin.x,
+			(point.y - scale.offset_y) / scale.scale_y + origin.y,
 		))
 	}
 
@@ -1672,7 +1685,7 @@ impl MoonshineCompositor {
 			return Err(());
 		};
 		let location: Point<i32, smithay::utils::Physical> =
-			(window.geometry().loc - output_geo.loc).to_physical_precise_round(1.0);
+			(surface_origin(&self.space, window) - output_geo.loc).to_physical_precise_round(1.0);
 		let Some(surface) = window.wl_surface().map(|s| s.into_owned()) else {
 			return Ok(None);
 		};
@@ -2540,11 +2553,16 @@ impl MoonshineCompositor {
 				self.external_overlay_window.as_ref(),
 			],
 		};
+		let game_focus = self
+			.focused_window
+			.as_ref()
+			.filter(|focus| self.window_metadata.get(*focus).is_some_and(|m| !m.is_steam()));
 		let opacity = |window: &smithay::desktop::Window| {
-			self.window_metadata
-				.get(window)
-				.map(|m| m.opacity as f32 / 255.0)
-				.unwrap_or(1.0)
+			let meta = self.window_metadata.get(window);
+			if hidden_behind_focus(window, meta, game_focus, self.input_focus_window.as_ref()) {
+				return 0.0;
+			}
+			meta.map(|m| m.opacity as f32 / 255.0).unwrap_or(1.0)
 		};
 
 		let mut elements = if has_transforms {
@@ -3530,6 +3548,49 @@ fn presentation_refresh(pacing: crate::session::capture::CapturePacing, period: 
 /// One refresh interval of an output mode (millihertz), 60 Hz when unset.
 fn refresh_interval_for(mode: Option<Mode>) -> std::time::Duration {
 	std::time::Duration::from_nanos(1_000_000_000_000 / mode.map_or(60_000, |mode| mode.refresh.max(1)) as u64)
+}
+
+impl MoonshineCompositor {
+	/// Whether `window` is Steam's own UI behind a focused game; see
+	/// [`hidden_behind_focus`].
+	pub(crate) fn hides_behind_focus(&self, window: &smithay::desktop::Window) -> bool {
+		let game_focus = self
+			.focused_window
+			.as_ref()
+			.filter(|focus| self.window_metadata.get(*focus).is_some_and(|m| !m.is_steam()));
+		hidden_behind_focus(
+			window,
+			self.window_metadata.get(window),
+			game_focus,
+			self.input_focus_window.as_ref(),
+		)
+	}
+}
+
+/// Whether `window` (with metadata `meta`) is Steam's own UI behind
+/// `game_focus`, a focused window that is not Steam's (see
+/// [`super::focus::WindowMetadata::is_steam_backdrop`]): neither drawn nor
+/// given pointer input, so a game smaller than the output is surrounded by
+/// black that does not click through to Steam. Steam's window that takes
+/// input over the game (`input_focus`) stays.
+fn hidden_behind_focus(
+	window: &smithay::desktop::Window,
+	meta: Option<&super::focus::WindowMetadata>,
+	game_focus: Option<&smithay::desktop::Window>,
+	input_focus: Option<&smithay::desktop::Window>,
+) -> bool {
+	game_focus.is_some_and(|focus| focus != window)
+		&& input_focus != Some(window)
+		&& meta.is_some_and(|m| m.is_steam_backdrop())
+}
+
+/// Where `window`'s root surface is drawn in the scene: its place in the
+/// space, less the offset of its geometry inside the surface (as Smithay's
+/// own space rendering places it). X11 windows sit where the X server has
+/// them, so a window Wine placed away from the origin is drawn where pointer
+/// input finds it.
+fn surface_origin(space: &Space<smithay::desktop::Window>, window: &smithay::desktop::Window) -> Point<i32, Logical> {
+	space.element_location(window).unwrap_or_default() - window.geometry().loc
 }
 
 fn select_surface_source_size(surface_size: Option<(i32, i32)>, buffer_size: Option<(i32, i32)>) -> Option<(i32, i32)> {

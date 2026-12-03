@@ -152,7 +152,12 @@ requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
-name = "session::compositor::xwayland_tests::steam_overlay_over_a_smaller_window_keeps_its_own_scale"
+name = "session::compositor::xwayland_tests::steam_overlay_over_a_fitted_game_keeps_its_own_scale"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::xwayland_tests::windowed_game_is_shown_at_its_size_and_place"
 requires = ["render-node", "xwayland"]
 timeout = 120
 

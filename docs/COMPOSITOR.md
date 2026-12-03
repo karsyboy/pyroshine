@@ -216,14 +216,33 @@ passive notification. Property and geometry events update this classification.
 There is no second fixed-pixel-width detector. Classified layers paint above the
 game, its decorations, and dropdowns with their cached window opacity.
 
+Every window is drawn where it is in the scene: an X11 window where the X
+server places it (a window's own `ConfigureRequest` position is granted, as a
+desktop window manager would), a native toplevel where it is mapped. Pointer
+hit testing uses the same places, so what is drawn is what is clicked.
+
+The output behaves like a monitor of the stream's resolution. With Steam's
+default `AUTO` scaler, a focus window that fits the output is drawn 1:1, and
+whatever it leaves uncovered is black: Steam's own UI (Big Picture, app 769,
+below its overlays) is neither drawn nor hit by the pointer while a game window
+has focus, as gamescope paints only the focus window and the layers above it.
+Wine centers a windowed game set below the screen's resolution itself; Proton
+letterboxes a fullscreen game set to a mode below the screen's inside its
+output-sized window. A focus window larger than the output is scaled down to
+fit and centered. A smaller one is never scaled up: that also scaled every
+small window the game focused (a 74x36 popup zoomed the scene 52 times) and the
+game behind it. A scaler Steam publishes explicitly (`FIT`, `FILL`, `STRETCH`,
+`INTEGER`) scales up as in gamescope.
+
 Output scaling is per layer, as in gamescope's `paint_window` calls. The focus
 window, its dropdowns, decorations and other scene windows share one transform
-that fits the focus window (grown to include an open dropdown) to the output.
-The Steam overlay and notification are fitted by their own size instead: they
-span the X screen, so sharing a smaller windowed game's transform would enlarge
-them past the output and crop them. External overlays are drawn unscaled.
-Absolute and relative pointer input, and the cursor, use the transform of the
-pointer focus window, so they follow the overlay while it takes input.
+that fits the focus window (grown to include an open dropdown) to the output,
+anchored at the focus window's place in the scene. The Steam overlay and
+notification are fitted by their own size instead: they span the X screen, so
+sharing a windowed game's transform would resize them with it. External
+overlays are drawn unscaled. Absolute and relative pointer input, and the
+cursor, use the transform of the pointer focus window, so they follow the
+overlay while it takes input.
 
 A focused fullscreen game (and Steam Big Picture) is held at the output size, so
 a game below the stream's resolution re-renders at it or is fitted up. A game
@@ -448,9 +467,14 @@ focus to a Steam window and to `None` and requires the game to get it back,
 subwindow focused inside Steam's window to keep focus when a game is exited from
 the overlay, `input_focus_window_is_raised_in_the_x_stack` requires the X pointer
 to be over the overlay while it is the input focus and over the game again after
-it closes, `steam_overlay_over_a_smaller_window_keeps_its_own_scale` requires
-pointer input to map 1:1 onto a full-size overlay above a fitted 640x480 game
-and through the game's transform again once it closes,
+it closes, `steam_overlay_over_a_fitted_game_keeps_its_own_scale` requires
+pointer input to map 1:1 onto a full-size overlay above a 1920x1080 game fitted
+down to the 1280x720 output and through the game's transform again once it
+closes, `windowed_game_is_shown_at_its_size_and_place` requires a windowed game
+to keep the position it asks for, to be captured 1:1 there with black (not
+Steam's window) around it and pointer input mapped 1:1 onto it but not onto
+Steam's window, and a game larger than the output to be fitted down around its
+own place,
 `fullscreen_game_above_the_stream_resolution_is_fitted_not_cropped` requires a
 fullscreen game larger than the stream to keep its size, XWayland's screen to
 cover it, pointer input to reach its far corner, and a smaller request to restore
