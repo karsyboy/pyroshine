@@ -639,6 +639,7 @@ async fn run_pyrowave_packet_consumer(
 	config: VideoStreamConfig,
 	mut fec_feedback_rx: watch::Receiver<FrameFecStatus>,
 	parity_level: Arc<std::sync::atomic::AtomicU8>,
+	authorization_rx: crate::session::AuthorizationReceiver,
 ) -> Result<(), String> {
 	let mut frame_number = 0u32;
 	let mut sequence_number = 0u32;
@@ -783,6 +784,70 @@ async fn run_pyrowave_packet_consumer(
 		let encoded_import = encoded.import;
 		let encoded_submit = encoded.submit;
 		let encoded_wait = encoded.encode_wait;
+
+		// A browser frames and protects frames itself over an encrypted connection: hand it the
+		// whole wire-v1 frame (start-of-frame header and blocks), which its WebGPU decoder reads.
+		// The packet handler delivers it only while its generation is current, like a batch. The
+		// frame is copied because the encoded buffer stays here for a replay.
+		if authorization_rx.borrow().browser().is_some() {
+			let frame = crate::session::browser::EncodedFrame {
+				data: encoded.data[..encoded.data_size].to_vec(),
+				key_frame: true,
+				recovery: false,
+				frame_number,
+				captured_at: target.created_at,
+				_credit: Some(target.credit),
+			};
+			if is_replay {
+				return_encoded_buf(encoded.data);
+			} else if let Some(prev) = last_encoded.replace(encoded) {
+				return_encoded_buf(prev.data);
+			}
+			let handed_over = std::time::Instant::now();
+			let stats = FrameStats {
+				channel_wait: target.channel_wait,
+				import: encoded_import,
+				convert: std::time::Duration::ZERO,
+				slot_wait: std::time::Duration::ZERO,
+				outstanding: target.outstanding.min(u8::MAX as usize) as u8,
+				submit: encoded_submit,
+				consumer_queue: target.consumer_queue,
+				encode_wait: encoded_wait,
+				packetize: std::time::Duration::ZERO,
+				enqueue: std::time::Duration::ZERO,
+				send: std::time::Duration::ZERO,
+				total: handed_over.saturating_duration_since(target.created_at),
+				encoded_bytes,
+				wire_bytes: encoded_bytes,
+				packet_count: 1,
+				attempted_packet_count: 1,
+				failed_packet_count: 0,
+				discarded_packet_count: 0,
+				data_shards: 0,
+				parity_shards: 0,
+				fec_percentage: 0,
+				requested_fec_percentage: 0,
+				stale_frames_dropped: 0,
+				is_key_frame: true,
+				source_interval,
+				content_age: target.created_at.saturating_duration_since(target.source_time),
+				vrr_capture: target.vrr_capture,
+				capture_origin: target.capture_origin,
+			};
+			if packet_tx.send(VideoPacketMessage::Encoded(frame)).await.is_err() {
+				return Err("video packet channel closed".to_string());
+			}
+			// The encode thread applies a staged rate on its first frame's completion.
+			let _ = completion_tx.try_send(PyroWaveCompletion {
+				epoch: target.epoch,
+				frame_number,
+				rate_generation: target.rate_generation,
+				send: std::time::Duration::ZERO,
+			});
+			let _ = stats_tx.send(stats);
+			continue;
+		}
+
 		let mut packetize = || {
 			packetizer.packetize(
 				&encoded.data[..encoded.data_size],
@@ -2115,6 +2180,7 @@ impl VideoPipelineInner {
 				self.config.clone(),
 				fec_feedback_rx,
 				parity_budget.level(),
+				self.authorization_rx.clone(),
 			)),
 		);
 		// Counts epochs, so a completion of an older epoch cannot apply a rate

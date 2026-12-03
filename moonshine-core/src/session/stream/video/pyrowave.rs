@@ -74,7 +74,9 @@ const API_VERSION: (u32, u32, u32) = (1, 1, 0);
 type ResultCode = i32;
 const SUCCESS: ResultCode = 0;
 
-fn wire_v1_frame_budget(bitrate: usize, fps: u32) -> Option<usize> {
+/// The bytes each frame of a `bitrate` stream may take, or `None` outside wire v1's 1 KiB to
+/// 3 MiB frames.
+pub(crate) fn wire_v1_frame_budget(bitrate: usize, fps: u32) -> Option<usize> {
 	let divisor = (fps as usize).checked_mul(8)?;
 	let bytes = bitrate.checked_div(divisor)? & !3;
 	(1024..=PYROWAVE_MAX_FRAME_BYTES - 8).contains(&bytes).then_some(bytes)

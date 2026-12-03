@@ -30,6 +30,8 @@ export interface PlaySettings {
   fps: number;
   bitrateMbps: number;
   codec: BrowserCodec | "auto";
+  /** Full chroma (4:4:4), when the codec is PyroWave. */
+  yuv444: boolean;
   hdr: boolean;
   audioChannels: number;
   fullscreen: boolean;
@@ -43,6 +45,7 @@ export const DEFAULT_SETTINGS: PlaySettings = {
   fps: 60,
   bitrateMbps: 20,
   codec: "auto",
+  yuv444: false,
   hdr: false,
   audioChannels: 2,
   fullscreen: true,
@@ -55,9 +58,16 @@ const STORAGE_KEY = "pyroshine-play";
 
 /** Codecs the menu offers. Chromium refuses Pixelforge's AV1 key frames ("marked as type key but
  * wasn't a key frame"), though dav1d and Moonlight decode them, so AV1 is not offered until that is
- * understood; Automatic chooses HEVC or H.264 first anyway. */
-export function offeredCodecs(decodable: BrowserCodec[]): BrowserCodec[] {
-  return decodable.filter((codec) => codec !== "av1");
+ * understood; Automatic chooses HEVC or H.264 first anyway. PyroWave needs WebGPU here and a host
+ * that encodes it (`hostCodecs`, the capability IDs). */
+export function offeredCodecs(decodable: BrowserCodec[], hostCodecs: string[]): BrowserCodec[] {
+  return decodable.filter((codec) => codec !== "av1" && (codec !== "pyrowave" || hostCodecs.includes("pyrowave")));
+}
+
+/** The bitrate PyroWave needs for a picture, in Mb/s: about 1 bit per pixel (1.5 with full chroma),
+ * so 125 Mb/s at 1080p60, within the 500 Mb/s the stream allows. */
+export function pyrowaveBitrateMbps(width: number, height: number, fps: number, yuv444: boolean): number {
+  return Math.max(20, Math.min(500, Math.round((width * height * fps * (yuv444 ? 1.5 : 1)) / 1e6)));
 }
 const RESOLUTIONS = ["1280x720", "1920x1080", "2560x1440", "3840x2160"];
 const FRAME_RATES = [30, 60, 90, 120, 144];
@@ -116,6 +126,7 @@ export function moveSelection(index: number, count: number, columns: number, dx:
 export function settingsSummary(settings: PlaySettings, codecName: string | null): string {
   const resolution = settings.resolution === "screen" ? "This screen" : settings.resolution.replace("x", " × ");
   const parts = [resolution, `${settings.fps} FPS`, `${settings.bitrateMbps} Mb/s`, codecName ?? "Automatic codec"];
+  if (settings.codec === "pyrowave" && codecName && settings.yuv444) parts.push("4:4:4");
   if (settings.hdr) parts.push("HDR");
   return parts.join(" · ");
 }
@@ -125,8 +136,9 @@ export function PlayPage() {
   const library = useLibrary(daemon.connected);
   const [engine, setEngine] = useState<StreamEngine | null>(null);
   const [engineError, setEngineError] = useState<string | null>(null);
-  const [codecs, setCodecs] = useState<BrowserCodec[]>([]);
-  const [hdrProblem, setHdrProblem] = useState<string | null>(null);
+  const [decodable, setDecodable] = useState<BrowserCodec[]>([]);
+  // Why this browser shows no HDR: for the WebCodecs codecs, and for PyroWave (WebGPU).
+  const [hdrProblems, setHdrProblems] = useState<{ video: string | null; pyrowave: string | null }>({ video: null, pyrowave: null });
   const [settings, setSettingsState] = useState<PlaySettings>(() => loadSettings(localStorageOrNull()));
   const [ended, setEnded] = useState<{ message: string; failed: boolean } | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
@@ -138,11 +150,11 @@ export function PlayPage() {
     let live = true;
     loadEngine()
       .then(async (loaded) => {
-        const [decodable, problem] = await Promise.all([loaded.decodableCodecs(), loaded.hdrProblem()]);
+        const [codecs, video, pyrowave] = await Promise.all([loaded.decodableCodecs(), loaded.hdrProblem(), loaded.hdrProblem("pyrowave")]);
         if (!live) return;
         setEngine(loaded);
-        setCodecs(offeredCodecs(decodable));
-        setHdrProblem(problem);
+        setDecodable(codecs);
+        setHdrProblems({ video, pyrowave });
       })
       .catch((error) => live && setEngineError(errorMessage(error)));
     return () => {
@@ -159,7 +171,12 @@ export function PlayPage() {
   };
 
   const missing = engine?.missingFeatures() ?? null;
-  const serverHdr = daemon.server?.capabilities.hdr_advertised ?? false;
+  const hostCodecs = useMemo(() => (daemon.server?.capabilities.codecs ?? []).map((codec) => codec.id), [daemon.server]);
+  const codecs = useMemo(() => offeredCodecs(decodable, hostCodecs), [decodable, hostCodecs]);
+  const pyrowave = settings.codec === "pyrowave" && codecs.includes("pyrowave");
+  const serverHdr = (daemon.server?.capabilities.hdr_advertised ?? false) && (!pyrowave || hostCodecs.includes("pyrowave_hdr"));
+  const hdrProblem = pyrowave ? hdrProblems.pyrowave : hdrProblems.video;
+  const yuv444 = pyrowave && settings.yuv444 && hostCodecs.includes("pyrowave_444");
   const speakers = engine?.speakerChannels() ?? 2;
   const session = daemon.session?.session ?? null;
   const phase = daemon.session?.phase ?? "idle";
@@ -194,6 +211,7 @@ export function PlayPage() {
       audioChannels: Math.min(settings.audioChannels, Math.max(2, speakers)),
       hdr: settings.hdr && serverHdr && !hdrProblem,
       codec: settings.codec === "auto" || !codecs.includes(settings.codec) ? undefined : settings.codec,
+      yuv444,
       rawMouse: settings.rawMouse,
       fullscreen: settings.fullscreen,
       stats: settings.stats,
@@ -330,6 +348,7 @@ export function PlayPage() {
         setSettings={setSettings}
         codecs={codecs}
         codecNames={engine?.CODEC_NAMES}
+        full444={hostCodecs.includes("pyrowave_444")}
         speakers={speakers}
         serverHdr={serverHdr}
         hdrProblem={hdrProblem}
@@ -551,6 +570,7 @@ function SettingsDrawer({
   setSettings,
   codecs,
   codecNames,
+  full444,
   speakers,
   serverHdr,
   hdrProblem,
@@ -561,6 +581,8 @@ function SettingsDrawer({
   setSettings: (change: Partial<PlaySettings>) => void;
   codecs: BrowserCodec[];
   codecNames: Record<string, string> | undefined;
+  /** The host encodes PyroWave 4:4:4. */
+  full444: boolean;
   speakers: number;
   serverHdr: boolean;
   hdrProblem: string | null;
@@ -582,6 +604,21 @@ function SettingsDrawer({
       }
     />
   );
+  const pyrowave = settings.codec === "pyrowave" && codecs.includes("pyrowave");
+  // PyroWave takes several times the bitrate of the other codecs: choosing it raises a lower bitrate
+  // to what this picture needs.
+  const pyrowaveBitrate = (yuv444: boolean) => {
+    const size = streamSize(settings.resolution, {
+      width: window.screen.width,
+      height: window.screen.height,
+      ratio: window.devicePixelRatio || 1,
+    });
+    return pyrowaveBitrateMbps(size.width, size.height, settings.fps, yuv444 && full444);
+  };
+  const withPyroWaveBitrate = (yuv444: boolean) => {
+    const needed = pyrowaveBitrate(yuv444);
+    return settings.bitrateMbps < needed ? { bitrateMbps: needed } : {};
+  };
   return (
     <Drawer anchor="right" open={open} onClose={onClose} slotProps={{ paper: { sx: { width: "min(380px, 100vw)", p: 3, gap: 2.5 } } }}>
       <Stack direction="row" sx={{ alignItems: "center", justifyContent: "space-between" }}>
@@ -615,6 +652,11 @@ function SettingsDrawer({
         label="Bitrate (Mb/s)"
         value={settings.bitrateMbps}
         slotProps={{ htmlInput: { min: 1, max: 500, step: 1 } }}
+        helperText={
+          pyrowave
+            ? `PyroWave needs far more than the other codecs: about ${pyrowaveBitrate(settings.yuv444)} Mb/s for this picture (1 bit per pixel, 1.5 with 4:4:4), on a fast wired network.`
+            : undefined
+        }
         onChange={(event) => {
           const value = Number(event.target.value);
           if (Number.isFinite(value) && value > 0) setSettings({ bitrateMbps: Math.min(500, value) });
@@ -624,7 +666,15 @@ function SettingsDrawer({
         select
         label="Video codec"
         value={settings.codec === "auto" || codecs.includes(settings.codec) ? settings.codec : "auto"}
-        onChange={(event) => setSettings({ codec: event.target.value as PlaySettings["codec"] })}
+        onChange={(event) => {
+          const codec = event.target.value as PlaySettings["codec"];
+          setSettings({ codec, ...(codec === "pyrowave" ? withPyroWaveBitrate(settings.yuv444) : {}) });
+        }}
+        helperText={
+          codecs.includes("pyrowave")
+            ? "Automatic chooses HEVC or H.264. PyroWave, only when chosen here, is decoded with WebGPU: the least delay, for several times the bitrate."
+            : undefined
+        }
       >
         <MenuItem value="auto">Automatic</MenuItem>
         {codecs.map((codec) => (
@@ -633,6 +683,27 @@ function SettingsDrawer({
           </MenuItem>
         ))}
       </TextField>
+      {pyrowave && full444 && (
+        <FormControlLabel
+          sx={{ alignItems: "flex-start", m: 0, gap: 1.5, justifyContent: "space-between", flexDirection: "row-reverse" }}
+          control={
+            <Switch
+              checked={settings.yuv444}
+              onChange={(event) => setSettings({ yuv444: event.target.checked, ...(event.target.checked ? withPyroWaveBitrate(true) : {}) })}
+            />
+          }
+          label={
+            <Box sx={{ pt: 0.75 }}>
+              <Typography variant="body2" sx={{ fontWeight: 500 }}>
+                Full chroma (4:4:4)
+              </Typography>
+              <Typography variant="caption" color="text.secondary">
+                Colour at full resolution, for sharp coloured text. It takes about half more bitrate.
+              </Typography>
+            </Box>
+          }
+        />
+      )}
       <TextField select label="Audio" value={settings.audioChannels} onChange={(event) => setSettings({ audioChannels: Number(event.target.value) })}>
         <MenuItem value={2}>Stereo</MenuItem>
         <MenuItem value={6} disabled={speakers < 6}>

@@ -3,7 +3,8 @@
 
 import type { StreamToken } from "../api/types";
 
-export type BrowserCodec = "hevc" | "h264" | "av1";
+/** PyroWave is decoded with WebGPU, and only streamed when chosen. */
+export type BrowserCodec = "hevc" | "h264" | "av1" | "pyrowave";
 
 export interface StreamOptions {
   /** The application to launch; null resumes the running session. */
@@ -15,8 +16,10 @@ export interface StreamOptions {
   bitrateKbps: number;
   audioChannels: number;
   hdr: boolean;
-  /** Limit the codecs to this one; undefined lets Pyroshine choose. */
+  /** Limit the codecs to this one; undefined lets Pyroshine choose, which never chooses PyroWave. */
   codec?: BrowserCodec;
+  /** Full chroma (4:4:4), for PyroWave. */
+  yuv444?: boolean;
   /** false: the captured mouse keeps this device's acceleration. */
   rawMouse: boolean;
   fullscreen: boolean;
@@ -29,8 +32,8 @@ export interface StreamOptions {
 export interface StreamEngine {
   /** What this browser lacks for streaming, or null. */
   missingFeatures(): string | null;
-  /** Why this browser cannot show HDR, or null when it can. */
-  hdrProblem(): Promise<string | null>;
+  /** Why this browser cannot show HDR (of `codec`, if given), or null when it can. */
+  hdrProblem(codec?: BrowserCodec): Promise<string | null>;
   /** The codecs this browser decodes, best first. */
   decodableCodecs(tenBit?: boolean): Promise<BrowserCodec[]>;
   CODEC_NAMES: Record<BrowserCodec, string>;

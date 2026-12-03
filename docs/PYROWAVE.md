@@ -388,6 +388,18 @@ layout, when negotiated, only widens the block index. Every PyroWave frame is
 independently decodable, so IDR requests resend the last complete PyroWave frame
 and reference-frame invalidation has no codec state to modify.
 
+The web interface's browser stream can also carry PyroWave, when the user
+chooses it. The browser asks for `pyrowave` (and `yuv444` for 4:4:4) in its
+stream request; the host negotiates it like a Moonlight format, from the same
+`pyrowave`, `pyrowave_444` and `pyrowave_hdr` capabilities, and refuses a
+bitrate whose frames fall outside wire v1's 1 KiB to 3 MiB. The PyroWave packet
+consumer then hands each whole wire-v1 frame to the browser instead of
+packetizing it; the browser's WebTransport framing and FEC carry it, and
+`web/public/stream/pyrowave.js` (upstream Moonshine's WebGPU port of the
+decoder shaders) reads the header's size, chroma, matrix, range, siting and
+transfer. No dialect, pacing link or extended FEC layout is negotiated for a
+browser.
+
 ## Validation matrix
 
 The automated suite covers format independence, wire-v1 capability masks,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_SETTINGS, loadSettings, moveSelection, offeredCodecs, settingsSummary, streamSize } from "./Play";
+import { DEFAULT_SETTINGS, loadSettings, moveSelection, offeredCodecs, pyrowaveBitrateMbps, settingsSummary, streamSize } from "./Play";
 import { padActions } from "../components/gamepad";
 
 describe("play settings", () => {
@@ -30,7 +30,22 @@ describe("stream size", () => {
 
 describe("offered codecs", () => {
   it("leave out AV1, which Chromium refuses from Pixelforge", () => {
-    expect(offeredCodecs(["hevc", "h264", "av1"])).toEqual(["hevc", "h264"]);
+    expect(offeredCodecs(["hevc", "h264", "av1"], [])).toEqual(["hevc", "h264"]);
+  });
+
+  it("offer PyroWave only when the browser decodes it and the host encodes it", () => {
+    expect(offeredCodecs(["hevc", "pyrowave"], ["hevc", "pyrowave"])).toEqual(["hevc", "pyrowave"]);
+    expect(offeredCodecs(["hevc", "pyrowave"], ["hevc"])).toEqual(["hevc"]);
+    expect(offeredCodecs(["hevc"], ["hevc", "pyrowave"])).toEqual(["hevc"]);
+  });
+});
+
+describe("PyroWave bitrate", () => {
+  it("takes 1 bit per pixel, 1.5 with full chroma, within 20 to 500 Mb/s", () => {
+    expect(pyrowaveBitrateMbps(1920, 1080, 60, false)).toBe(124);
+    expect(pyrowaveBitrateMbps(1920, 1080, 60, true)).toBe(187);
+    expect(pyrowaveBitrateMbps(640, 360, 30, false)).toBe(20);
+    expect(pyrowaveBitrateMbps(3840, 2160, 120, true)).toBe(500);
   });
 });
 
@@ -65,5 +80,8 @@ describe("settings summary", () => {
   it("names what the next stream asks for", () => {
     expect(settingsSummary(DEFAULT_SETTINGS, null)).toBe("This screen · 60 FPS · 20 Mb/s · Automatic codec");
     expect(settingsSummary({ ...DEFAULT_SETTINGS, resolution: "1920x1080", hdr: true }, "HEVC")).toBe("1920 × 1080 · 60 FPS · 20 Mb/s · HEVC · HDR");
+    expect(settingsSummary({ ...DEFAULT_SETTINGS, codec: "pyrowave", yuv444: true, bitrateMbps: 187 }, "PyroWave")).toBe(
+      "This screen · 60 FPS · 187 Mb/s · PyroWave · 4:4:4",
+    );
   });
 });

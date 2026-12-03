@@ -124,7 +124,7 @@ current:
 
 | Path | Browser delivery |
 | --- | --- |
-| Video | The packet consumer reads the current authorization per frame; for a browser it hands the encoded frame, with its in-flight credit, to the packet handler instead of packetizing. The handler forwards it under the same start, pause and generation rules as a batch, so capture admission still bounds the frames in flight. |
+| Video | The packet consumer (the conventional one, or PyroWave's) reads the current authorization per frame; for a browser it hands the encoded frame, with its in-flight credit, to the packet handler instead of packetizing. A PyroWave frame goes whole (its wire-v1 bytes, copied because the consumer keeps the encoded buffer for a replay), and its completion is reported at once so a staged live rate applies. The handler forwards it under the same start, pause and generation rules as a batch, so capture admission still bounds the frames in flight. |
 | Audio | The handler forwards the Opus payload of each data packet; audio FEC is not sent. |
 | Control | The control loop adopts the browser's command receiver as the active owner (presence is attached at once), dispatches input, key-frame and invalidation requests and `Start` as the active peer's messages, sends it feedback, and detaches it like a disconnected peer when its link closes. A new generation (a Moonlight `/resume`) sends the browser `Ended`. Browser commands are awaited between ENet polls, so input does not wait for the ENet timeout. |
 | Microphone | The receiver takes the browser's plain Opus packets on the same decode path. |

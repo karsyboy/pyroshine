@@ -29,7 +29,8 @@ use crate::session::stream::video::NetworkCredit;
 
 /// An encoded video frame for the browser, which does its own framing.
 pub struct EncodedFrame {
-	/// The bitstream: Annex B for H.264 and HEVC, OBUs for AV1.
+	/// The bitstream: Annex B for H.264 and HEVC, OBUs for AV1, and for PyroWave a whole wire-v1
+	/// frame (its start-of-frame header and blocks), which the browser decodes with WebGPU.
 	pub data: Vec<u8>,
 	pub key_frame: bool,
 	/// The frame recovers from a reference frame invalidation without referring to lost frames.

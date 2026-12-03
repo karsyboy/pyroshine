@@ -79,6 +79,9 @@ pub(crate) enum BrowserCodec {
 	H264,
 	Hevc,
 	Av1,
+	/// Decoded with WebGPU (`web/public/stream/pyrowave.js`). The browser lists it only when the
+	/// user chose it: it takes several times the bitrate of the others.
+	Pyrowave,
 }
 
 impl From<BrowserCodec> for VideoCodec {
@@ -87,6 +90,7 @@ impl From<BrowserCodec> for VideoCodec {
 			BrowserCodec::H264 => VideoCodec::H264,
 			BrowserCodec::Hevc => VideoCodec::Hevc,
 			BrowserCodec::Av1 => VideoCodec::Av1,
+			BrowserCodec::Pyrowave => VideoCodec::PyroWave,
 		}
 	}
 }
@@ -110,6 +114,9 @@ pub(crate) struct StreamRequest {
 	/// Stream HDR10 (10 bits, BT.2020, PQ) when this computer can.
 	#[serde(default)]
 	pub hdr: bool,
+	/// Keep full chroma (4:4:4) when the stream is PyroWave. The other codecs stream 4:2:0.
+	#[serde(default)]
+	pub yuv444: bool,
 	/// Audio channels: 2, 6 (5.1) or 8 (7.1).
 	#[serde(default = "stereo")]
 	pub audio_channels: u8,
@@ -505,10 +512,15 @@ fn negotiate(
 		.iter()
 		.map(|codec| {
 			let codec = VideoCodec::from(*codec);
-			if hdr {
-				NegotiatedVideoFormat::hdr10(codec, ChromaFormat::Yuv420, ColorRange::Limited)
+			let chroma = if request.yuv444 && codec == VideoCodec::PyroWave {
+				ChromaFormat::Yuv444
 			} else {
-				NegotiatedVideoFormat::sdr(codec, ChromaFormat::Yuv420, BitDepth::Eight, ColorRange::Limited)
+				ChromaFormat::Yuv420
+			};
+			if hdr {
+				NegotiatedVideoFormat::hdr10(codec, chroma, ColorRange::Limited)
+			} else {
+				NegotiatedVideoFormat::sdr(codec, chroma, BitDepth::Eight, ColorRange::Limited)
 			}
 		})
 		.find(|format| crate::healthcheck::supports_video_format(management.supported_codecs, *format))
@@ -563,6 +575,16 @@ fn negotiate(
 		..Default::default()
 	};
 	video.validate()?;
+	// A PyroWave frame takes the frame's share of the bitrate, within wire v1's 1 KiB to 3 MiB.
+	if format.codec == VideoCodec::PyroWave
+		&& crate::session::stream::video::pyrowave::wire_v1_frame_budget(video.bitrate, video.fps).is_none()
+	{
+		return Err(format!(
+			"PyroWave needs between 1 KiB and 3 MiB for each frame: {} Mb/s at {} FPS is outside that. Change the bitrate or the frame rate.",
+			video.bitrate / 1_000_000,
+			video.fps
+		));
+	}
 
 	let stream_config = &audio.audio_config.stream_config;
 	let params = StreamParams {
@@ -1070,6 +1092,25 @@ mod tests {
 			}
 		}
 		assert_eq!(rebuilt, frame);
+	}
+
+	#[test]
+	fn pyrowave_and_full_chroma_are_asked_for_by_name() {
+		let request: StreamRequest = serde_json::from_value(serde_json::json!({
+			"width": 1920, "height": 1080, "fps": 60, "bitrate_kbps": 125_000,
+			"codecs": ["pyrowave"], "codecs_10bit": ["pyrowave"], "yuv444": true,
+		}))
+		.unwrap();
+		assert_eq!(request.codecs, [BrowserCodec::Pyrowave]);
+		assert!(request.yuv444);
+		assert_eq!(VideoCodec::from(BrowserCodec::Pyrowave), VideoCodec::PyroWave);
+		// Older pages send neither.
+		let request: StreamRequest = serde_json::from_value(serde_json::json!({
+			"width": 1920, "height": 1080, "fps": 60, "bitrate_kbps": 20_000, "codecs": ["hevc"],
+		}))
+		.unwrap();
+		assert!(!request.yuv444);
+		assert_eq!(serde_json::to_value(BrowserCodec::Pyrowave).unwrap(), "pyrowave");
 	}
 
 	#[test]

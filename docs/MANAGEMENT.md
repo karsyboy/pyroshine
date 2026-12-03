@@ -160,7 +160,17 @@ on-screen controller and the microphone.
 and WebCodecs. The page must be open as `localhost`/`127.0.0.1` (directly or
 through an SSH tunnel) or over HTTPS. The codec is one that both the browser
 decodes and this GPU encodes: HEVC or H.264. AV1 is not offered yet, because
-Chromium refuses its key frames. PyroWave needs Pyrolight.
+Chromium refuses its key frames.
+
+**PyroWave in the browser.** Where the browser has WebGPU and this computer
+encodes PyroWave, **Stream settings** also offers **PyroWave**: the least
+delay, for several times the bitrate of HEVC (about 125 Mb/s at 1080p60), so
+use it on a fast wired network. Automatic never chooses it. Choosing it raises
+a lower bitrate to what the picture needs, and **Full chroma (4:4:4)** keeps
+colour at full resolution for about half more bitrate. HDR works with PyroWave
+too. Chrome and Edge on Linux need `chrome://flags/#enable-unsafe-webgpu` and
+`chrome://flags/#enable-vulkan` turned on for WebGPU. Pyrolight remains the
+client for PyroWave's own transport, its pacing and link-speed budget.
 
 1. Open **Play**.
 2. Choose an application with the mouse, the arrow keys or a gamepad's D-pad.

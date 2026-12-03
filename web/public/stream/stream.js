@@ -10,7 +10,8 @@
 // datagrams, control messages and input on one bidirectional stream. While an application in the
 // session records, the microphone goes to the server too (Opus, in datagrams). WebCodecs decodes the video
 // (shown in a <video> element, or drawn on a canvas) and the audio (played through an
-// AudioWorklet). Input goes to the server as Moonlight input packets, so the server handles it as
+// AudioWorklet). PyroWave, which WebCodecs does not have, is decoded with WebGPU (pyrowave.js) and
+// drawn on a canvas. Input goes to the server as Moonlight input packets, so the server handles it as
 // it handles Moonlight's.
 //
 // The Play page (web/src/pages/Play.tsx) opens a stream with `window.MoonshineStream.open(...)`.
@@ -19,6 +20,8 @@ import { FrameShards, parseVideoDatagram } from "./fec.js";
 import { OnScreenPad } from "./stream-pad.js";
 
 const AUDIO_WORKLETS = new URL("./stream-audio.js", import.meta.url).href;
+// Loaded on demand: only a browser with WebGPU decodes PyroWave.
+const PYROWAVE_MODULE = new URL("./pyrowave.js", import.meta.url).href;
 
 const CLIENT = { start: 1, input: 2, keyFrame: 3, stop: 4, ping: 5, invalidate: 6 };
 const SERVER = { ready: 1, feedback: 2, ended: 3, pong: 4, error: 5, microphone: 6 };
@@ -90,7 +93,7 @@ const CODEC_TESTS = {
 };
 
 /// The names that the control panel shows for the codecs.
-const CODEC_NAMES = { hevc: "HEVC", h264: "H.264", av1: "AV1" };
+const CODEC_NAMES = { hevc: "HEVC", h264: "H.264", av1: "AV1", pyrowave: "PyroWave" };
 
 // 10-bit (HDR) profiles: HEVC Main 10, AV1 Main at 10 bits.
 const CODEC_TESTS_10BIT = {
@@ -98,9 +101,24 @@ const CODEC_TESTS_10BIT = {
   av1: "av01.0.13M.10",
 };
 
-/// The codecs this browser decodes (in 10 bits with `tenBit`), best (hardware) first.
+/// Whether this browser can decode PyroWave: it needs WebGPU.
+let pyrowaveSupport = null;
+function canDecodePyroWave() {
+  pyrowaveSupport ??= import(PYROWAVE_MODULE).then(m => m.pyrowaveAdapter()).then(Boolean).catch(() => false);
+  return pyrowaveSupport;
+}
+
+/// The codecs this browser decodes (in 10 bits with `tenBit`), best (hardware) first. PyroWave,
+/// last, only when the user chooses it.
 async function decodableCodecs(tenBit = false) {
-  if (typeof VideoDecoder === "undefined") return [];
+  const found = [];
+  if (typeof VideoDecoder !== "undefined") found.push(...await videoDecoderCodecs(tenBit));
+  if (await canDecodePyroWave()) found.push("pyrowave");
+  return found;
+}
+
+/// The codecs WebCodecs decodes here.
+async function videoDecoderCodecs(tenBit) {
   const found = [];
   for (const acceleration of ["prefer-hardware", "no-preference"]) {
     for (const [name, codec] of Object.entries(tenBit ? CODEC_TESTS_10BIT : CODEC_TESTS)) {
@@ -274,6 +292,75 @@ class CanvasRenderer {
   close() {}
 }
 
+/// Decodes PyroWave frames with WebGPU and draws them on a canvas. In HDR the canvas shows light
+/// above SDR white where the browser and the display can.
+class PyroWaveRenderer {
+  static async create(canvas, onLost) {
+    const pyrowave = await import(PYROWAVE_MODULE);
+    const adapter = await pyrowave.pyrowaveAdapter();
+    if (!adapter) throw new Error("this browser has no WebGPU, which PyroWave needs");
+    const device = await adapter.requestDevice();
+    device.lost.then(info => { if (info.reason !== "destroyed") onLost(info.message); });
+    return new PyroWaveRenderer(pyrowave, device, canvas);
+  }
+
+  constructor(pyrowave, device, canvas) {
+    this.device = device;
+    this.decoder = new pyrowave.PyroWaveDecoder(device);
+    this.renderer = new pyrowave.PyroWaveRenderer(device, canvas);
+    this.pending = 0;
+    // The newest frame that waits for the GPU, which drops the frames before it.
+    this.waiting = null;
+    this.closed = false;
+  }
+
+  /// Decode and draw a frame (a Uint8Array). Calls `done` with the time to the end of the decode
+  /// on the GPU, and the frame header, or with null when a newer frame replaced it while it waited
+  /// for the GPU. Throws on a malformed frame.
+  draw(data, tenBit, done) {
+    // The decoder reads the frame as 32-bit words.
+    const bytes = data.byteOffset % 4 ? data.slice() : data;
+    if (this.pending > 1) {
+      // The GPU is behind. Every frame stands alone, so only the newest has to wait: it is drawn
+      // once the GPU is free, also when no frame comes after it (a static screen).
+      this.waiting?.done(null);
+      this.waiting = { bytes, tenBit, done };
+      return;
+    }
+    this.submit(bytes, tenBit, done);
+  }
+
+  submit(bytes, tenBit, done) {
+    const started = performance.now();
+    const header = this.decoder.decode(bytes);
+    // Resolves once the work submitted so far, the decode, is done.
+    this.device.queue.onSubmittedWorkDone().then(() => done(performance.now() - started, header));
+    this.renderer.draw(this.decoder.planes, header, tenBit);
+    this.pending++;
+    this.device.queue.onSubmittedWorkDone().then(() => {
+      this.pending--;
+      const next = this.waiting;
+      this.waiting = null;
+      if (next && !this.closed) {
+        try {
+          this.submit(next.bytes, next.tenBit, next.done);
+        } catch (e) {
+          console.warn("A PyroWave frame could not be decoded:", e);
+        }
+      }
+    });
+  }
+
+  play() {}
+
+  close() {
+    this.closed = true;
+    this.decoder.destroy();
+    this.renderer.destroy();
+    this.device.destroy();
+  }
+}
+
 // ---------- The player ----------
 
 class Player {
@@ -310,7 +397,8 @@ class Player {
     // The <video> element where the browser can feed it; the canvas otherwise, or when asked
     // (options.renderer "canvas", or localStorage "moonshine-stream-renderer" = "canvas", to compare).
     const forced = this.options.renderer ?? localStorage.getItem("moonshine-stream-renderer");
-    this.useVideo = canPlayFrames() && forced !== "canvas";
+    // PyroWave draws on a canvas of its own.
+    this.useVideo = canPlayFrames() && forced !== "canvas" && this.options.codec !== "pyrowave";
     const root = document.createElement("div");
     root.className = "stream-root";
     root.innerHTML = `
@@ -469,8 +557,9 @@ class Player {
     const missing = missingFeatures();
     if (missing) return this.fail(missing);
 
-    // A chosen codec limits the list that Pyroshine selects from to that codec.
-    const chosen = list => this.options.codec ? list.filter(c => c === this.options.codec) : list;
+    // A chosen codec limits the list that Pyroshine selects from to that codec. PyroWave needs
+    // the user's choice: it takes far more bitrate than the others.
+    const chosen = list => this.options.codec ? list.filter(c => c === this.options.codec) : list.filter(c => c !== "pyrowave");
     const codecs = chosen(await decodableCodecs());
     const codecs10 = chosen(await decodableCodecs(true));
     if (!codecs.length) {
@@ -522,6 +611,7 @@ class Player {
       bitrate_kbps: this.options.bitrateKbps,
       audio_channels: this.options.audioChannels ?? 2,
       hdr: Boolean(this.options.hdr),
+      yuv444: Boolean(this.options.yuv444),
       codecs,
       codecs_10bit: codecs10,
     })));
@@ -531,9 +621,21 @@ class Player {
     this.params = params;
     this.streamWidth = params.width;
     this.streamHeight = params.height;
-    this.renderer = this.useVideo ? new VideoRenderer(this.view) : new CanvasRenderer(this.view, params.width, params.height);
+    if (params.codec === "pyrowave") {
+      if (this.useVideo) return this.fail("The session streams PyroWave. Select PyroWave in the advanced options to stream it here.");
+      try {
+        this.renderer = await PyroWaveRenderer.create(this.view, message => this.fail(`The GPU stopped: ${message}`));
+      } catch (e) {
+        return this.fail(`PyroWave cannot run here: ${e.message}`);
+      }
+      // Every PyroWave frame stands alone: a lost frame needs no recovery frame, the next frame
+      // replaces it. A key frame request makes the server send its last frame again.
+      this.invalidation = false;
+    } else {
+      this.renderer = this.useVideo ? new VideoRenderer(this.view) : new CanvasRenderer(this.view, params.width, params.height);
+    }
     this.root.querySelector(".stream-title").textContent =
-      `${this.options.title || "Stream"} · ${params.width}×${params.height} @ ${params.fps} · ${params.codec.toUpperCase()}`;
+      `${this.options.title || "Stream"} · ${params.width}×${params.height} @ ${params.fps} · ${CODEC_NAMES[params.codec] ?? params.codec.toUpperCase()}`;
     await this.setupAudio(params).catch(e => this.hint(`No audio: ${e.message}`));
     this.bindInput();
     this.keepAwake();
@@ -738,6 +840,8 @@ class Player {
     }
     this.stats.recovered += frame.shards.recovered;
 
+    if (this.params.codec === "pyrowave") return this.drawPyroWave(data);
+
     if (!this.decoder || this.decoder.state === "closed") {
       if (!frame.key) { this.waitingKey = true; return; }
       this.createDecoder(codecString(this.params.codec, data, this.params.hdr));
@@ -773,6 +877,24 @@ class Player {
     this.recovering = null;
     this.waitingKey = true;
     this.requestKeyFrame();
+  }
+
+  /// Decode and draw a PyroWave frame.
+  drawPyroWave(data) {
+    if (this.closed) return;
+    try {
+      this.renderer.draw(data, this.params.hdr, (ms, header) => {
+        // Null: a newer frame replaced this one while it waited for the GPU.
+        if (!header || this.closed) return;
+        this.stats.decodeMs.push(ms);
+        const c = header.color;
+        this.color = `${c.bt2020Primaries ? "bt2020" : "bt709"} ${c.pq ? "pq" : "srgb"}${c.limitedRange ? "" : " full"} ${header.yuv444 ? "4:4:4" : "4:2:0"}`;
+        this.stats.frames++;
+        if (++this.totals.frames === 1) this.setStatus("");
+      });
+    } catch (e) {
+      console.warn("A PyroWave frame could not be decoded:", e);
+    }
   }
 
   render(videoFrame) {
@@ -1413,11 +1535,13 @@ function speakerChannels() {
   return speakers;
 }
 
-/// Why this browser cannot show an HDR stream in HDR, or null when it can.
-async function hdrProblem() {
+/// Why this browser cannot show an HDR stream (of `codec`, if given) in HDR, or null when it can.
+async function hdrProblem(codec) {
   if (!window.matchMedia?.("(dynamic-range: high)").matches) return "this display is not in HDR mode";
+  // PyroWave draws HDR on a WebGPU canvas in extended range.
+  if (codec === "pyrowave") return (await canDecodePyroWave()) ? null : "this browser has no WebGPU";
   if (!canPlayFrames()) return "this browser shows HDR video only as SDR (Chrome and Edge show it in HDR)";
-  if (!(await decodableCodecs(true)).length) return "this browser cannot decode 10-bit video";
+  if (!(await videoDecoderCodecs(true)).length) return "this browser cannot decode 10-bit video";
   return null;
 }
 
@@ -1428,7 +1552,8 @@ window.MoonshineStream = {
   CODEC_NAMES,
   speakerChannels,
   /// Open a stream. Options: applicationId, title, width, height, fps, bitrateKbps, audioChannels,
-  /// hdr, codec ("hevc", "h264" or "av1"; omit it to let Pyroshine select), requestToken (an async
+  /// hdr, codec ("hevc", "h264", "av1" or "pyrowave"; omit it to let Pyroshine select, which never
+  /// selects PyroWave), yuv444 (full chroma, for PyroWave), requestToken (an async
   /// function that returns the stream token), rawMouse (false: the
   /// captured mouse keeps this device's acceleration), fullscreen (try full
   /// screen at once: call `open` in a user gesture), stats (show the statistics at once),
