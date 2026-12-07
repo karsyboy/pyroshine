@@ -14,20 +14,23 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+## [v0.22.0] - 2026-12-07
+
 ### Added
 
-- **Play: settings for one application, and recently played first.** Right-click a poster (long-press on a touch screen, or the context menu key) to give that application its own stream settings; its poster shows a badge and the stage says which settings the next stream uses. **Stream settings** switches between the defaults and the selected application, and **Use the defaults again** removes them. The posters are ordered with the running application first, then the ones this browser played most recently, then the rest by name. The arrow keys, Home, End and Enter work anywhere on the page when no control has focus. Ported from Moonshine 2c55cb0's play page into Pyroshine's own Play page; the settings stay in this browser. See [Play in the browser](MANAGEMENT.md#play-in-the-browser).
+- **Play: settings for one application, and recently played first.** Right-click a poster (long-press on a touch screen, or the context menu key) to give that application its own stream settings; its poster shows a badge and the stage says which settings the next stream uses. **Stream settings** switches between the defaults and the selected application, and **Use the defaults again** removes them. The posters are ordered with the running application first, then the ones this browser played most recently, then the rest by name. The arrow keys, Home, End and Enter work anywhere on the page when no control has focus. Ported from Moonshine 2c55cb0's play page into Pyroshine's own Play page; the settings stay in this browser. See [Play in the browser](MANAGEMENT.md#play-in-the-browser). Checked in a test browser with a mouse and keyboard; the long press on a phone or tablet has not been tried yet.
 
 ### Changed
 
-- **Browser streams use BBR congestion control.** The web player's WebTransport connection used Cubic, which upstream Moonshine found could not hold 50 Mb/s over a 50 ms round trip (up to 2 s of delay without loss, lost frames at 0.1% loss) and failed at 20 Mb/s when packets arrived out of order. BBR keeps the link's delay in those cases. Quinn marks its BBR as experimental. Ported from Moonshine d53a7c5.
+- **Browser streams use BBR congestion control.** The web player's WebTransport connection used Cubic, which upstream Moonshine found could not hold 50 Mb/s over a 50 ms round trip (up to 2 s of delay without loss, lost frames at 0.1% loss) and failed at 20 Mb/s when packets arrived out of order. BBR keeps the link's delay in those cases. Quinn marks its BBR as experimental. Ported from Moonshine d53a7c5. Checked with a browser stream on this computer only; a slow or lossy network has not been tried yet.
 
 ### Fixed
 
-- **NixOS: `/dev/uinput` for headless gamepads.** The Nix module now enables `hardware.uinput`, whose udev rule gives `/dev/uinput` to the `uinput` group after the package's rule runs. Headless users add both `uinput` and `input` to their groups; see [NixOS](NIXOS.md#headless-input-and-sleep). Ported from Moonshine e8cc3df (moonshine#297).
+- **NixOS: `/dev/uinput` for headless gamepads.** The Nix module now enables `hardware.uinput`, whose udev rule gives `/dev/uinput` to the `uinput` group after the package's rule runs. Headless users add both `uinput` and `input` to their groups; see [NixOS](NIXOS.md#headless-input-and-sleep). Ported from Moonshine e8cc3df (moonshine#297); not yet tried on a NixOS machine.
 - Desktop Mode no longer stays blocked with "Recovery belongs to a different
   graphical login" after a reboot or a new login. A recovery journal from a login
-  that has ended is now archived instead of blocking every later launch.
+  that has ended is now archived instead of blocking every later launch. Covered
+  by the Desktop Mode tests; a real reboot has not been tried with this build yet.
 
 ## [v0.21.2] - 2026-12-03
 
