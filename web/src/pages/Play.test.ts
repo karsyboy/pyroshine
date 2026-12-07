@@ -1,5 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_SETTINGS, loadSettings, moveSelection, offeredCodecs, pyrowaveBitrateMbps, settingsSummary, streamSize } from "./Play";
+import {
+  DEFAULT_SETTINGS,
+  effectiveSettings,
+  loadAppSettings,
+  loadRecent,
+  loadSettings,
+  markPlayed,
+  moveSelection,
+  offeredCodecs,
+  playOrder,
+  pyrowaveBitrateMbps,
+  settingsDifferences,
+  settingsSummary,
+  streamSize,
+} from "./Play";
 import { padActions } from "../components/gamepad";
 
 describe("play settings", () => {
@@ -83,5 +97,53 @@ describe("settings summary", () => {
     expect(settingsSummary({ ...DEFAULT_SETTINGS, codec: "pyrowave", yuv444: true, bitrateMbps: 187 }, "PyroWave")).toBe(
       "This screen · 60 FPS · 187 Mb/s · PyroWave · 4:4:4",
     );
+  });
+});
+
+describe("per-game settings", () => {
+  const { fullscreen: _device, ...base } = DEFAULT_SETTINGS;
+
+  it("load only object entries and fill options added since", () => {
+    const stored = loadAppSettings({ getItem: () => JSON.stringify({ "steam:1": { fps: 120, fullscreen: false }, bad: 3, list: [] }) });
+    expect(Object.keys(stored)).toEqual(["steam:1"]);
+    expect(stored["steam:1"]).toEqual({ ...base, fps: 120 });
+    expect(loadAppSettings({ getItem: () => "[1]" })).toEqual({});
+    expect(loadAppSettings({ getItem: () => "{not json" })).toEqual({});
+  });
+
+  it("apply to their game only, with this device's full screen choice", () => {
+    const defaults = { ...DEFAULT_SETTINGS, fullscreen: false };
+    const apps = { "steam:1": { ...base, fps: 120 } };
+    expect(effectiveSettings(defaults, apps, "steam:1")).toEqual({ ...base, fps: 120, fullscreen: false });
+    expect(effectiveSettings(defaults, apps, "steam:2")).toBe(defaults);
+    expect(effectiveSettings(defaults, apps, null)).toBe(defaults);
+  });
+
+  it("name how they differ from the defaults", () => {
+    const name = (codec: string) => codec.toUpperCase();
+    expect(settingsDifferences(base, base, name)).toEqual([]);
+    expect(settingsDifferences({ ...base, fps: 120, codec: "pyrowave", yuv444: true, rawMouse: false }, base, name)).toEqual([
+      "120 FPS",
+      "PYROWAVE",
+      "4:4:4",
+      "Accelerated mouse",
+    ]);
+  });
+});
+
+describe("recently played", () => {
+  it("keeps the most recent first, once each", () => {
+    expect(markPlayed(["a", "b", "c"], "c")).toEqual(["c", "a", "b"]);
+    expect(markPlayed([], "a")).toEqual(["a"]);
+    expect(loadRecent({ getItem: () => JSON.stringify(["a", 3, "b"]) })).toEqual(["a", "b"]);
+    expect(loadRecent({ getItem: () => "{}" })).toEqual([]);
+  });
+
+  it("orders the shelf: running game, recent games, then the rest by name", () => {
+    const app = (key: string, id: number, title: string) => ({ key, id, title });
+    const apps = [app("d", 4, "Delta"), app("a", 1, "Alpha"), app("c", 3, "Charlie"), app("b", 2, "Bravo")];
+    expect(playOrder(apps, ["c", "b"], null).map((a) => a.key)).toEqual(["c", "b", "a", "d"]);
+    expect(playOrder(apps, ["c", "b"], 4).map((a) => a.key)).toEqual(["d", "c", "b", "a"]);
+    expect(playOrder(apps, [], null).map((a) => a.key)).toEqual(["a", "b", "c", "d"]);
   });
 });
