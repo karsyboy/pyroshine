@@ -132,6 +132,26 @@ struct PairingClient {
 impl PairingClient {
 	fn new(unique_id: &str, pin: &str) -> Self {
 		let (cert_pem, key_pem) = crate::tls::create_certificate().unwrap();
+		Self::with_identity(unique_id, pin, cert_pem, key_pem)
+	}
+
+	/// A client with an RSA-4096 identity, which Moonlight generates by default since moonlight-qt
+	/// 141ac1a2.
+	fn rsa_4096(unique_id: &str, pin: &str) -> Self {
+		use aws_lc_rs::encoding::AsDer;
+		use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
+		let key = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa4096).unwrap();
+		let der: aws_lc_rs::encoding::Pkcs8V1Der = key.as_der().unwrap();
+		let key_pem = rsa::RsaPrivateKey::from_pkcs8_der(der.as_ref())
+			.unwrap()
+			.to_pkcs8_pem(LineEnding::LF)
+			.unwrap()
+			.to_string();
+		let (cert_pem, key_pem) = crate::tls::self_signed_certificate(key_pem).unwrap();
+		Self::with_identity(unique_id, pin, cert_pem, key_pem)
+	}
+
+	fn with_identity(unique_id: &str, pin: &str, cert_pem: String, key_pem: String) -> Self {
 		Self {
 			unique_id: unique_id.into(),
 			cert_pem,
@@ -354,6 +374,36 @@ async fn pairing_requires_operator_approval_outside_the_gamestream_routes() {
 	assert!(client.complete(&server).await);
 	assert!(client_manager.is_cert_paired(&client.fingerprint()).unwrap());
 	assert!(client_manager.pending_approval(&client.unique_id).is_none());
+}
+
+/// A client with an RSA-4096 identity pairs (its larger signatures pass the pairing secret check)
+/// and authenticates over HTTPS.
+#[tokio::test]
+async fn rsa_4096_client_pairs() {
+	let Fixture {
+		server,
+		client_manager,
+		_directory,
+	} = fixture(true, WebLimits::default());
+	let client = PairingClient::rsa_4096("0123456789ABCDEF", "4321");
+	let server_cert = client.request_server_cert(&server);
+	client.wait_pending(&client_manager).await;
+	let token = shown_token(&client_manager, &client.unique_id);
+	client_manager
+		.register_pin(&client.unique_id, &client.pin, &token)
+		.unwrap();
+	let (status, body) = tokio::time::timeout(Duration::from_secs(5), server_cert)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(status, 200, "{body}");
+
+	assert!(client.complete(&server).await);
+	assert!(client_manager.is_cert_paired(&client.fingerprint()).unwrap());
+
+	// Its certificate then authenticates HTTPS requests.
+	let address = serve_https(&server).await;
+	assert_eq!(credential_request(address, &client, "/applist").await, 200);
 }
 
 /// A wrong operator PIN cannot complete pairing.

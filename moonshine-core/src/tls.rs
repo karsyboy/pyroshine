@@ -369,7 +369,12 @@ pub(crate) fn create_certificate() -> Result<(String, String), Box<dyn std::erro
 	let mut rng = rsa::rand_core::OsRng;
 	let private_key = RsaPrivateKey::new(&mut rng, 2048)?;
 	let key_pem = private_key.to_pkcs8_pem(LineEnding::LF)?.to_string();
+	self_signed_certificate(key_pem)
+}
 
+/// A self-signed certificate for `key_pem` (PKCS#8): the certificate and the key, as PEM.
+pub(crate) fn self_signed_certificate(key_pem: String) -> Result<(String, String), Box<dyn std::error::Error>> {
+	let mut rng = rsa::rand_core::OsRng;
 	let mut params = CertificateParams::default();
 	params.not_before = SystemTime::now().into();
 	params.not_after = (SystemTime::now() + Duration::from_secs(3650 * 24 * 60 * 60)).into();
