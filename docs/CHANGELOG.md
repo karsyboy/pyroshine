@@ -14,6 +14,14 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Changed
+
+- **Browser streams use BBR congestion control.** The web player's WebTransport connection used Cubic, which upstream Moonshine found could not hold 50 Mb/s over a 50 ms round trip (up to 2 s of delay without loss, lost frames at 0.1% loss) and failed at 20 Mb/s when packets arrived out of order. BBR keeps the link's delay in those cases. Quinn marks its BBR as experimental. Ported from Moonshine d53a7c5.
+
+### Fixed
+
+- **NixOS: `/dev/uinput` for headless gamepads.** The Nix module now enables `hardware.uinput`, whose udev rule gives `/dev/uinput` to the `uinput` group after the package's rule runs. Headless users add both `uinput` and `input` to their groups; see [NixOS](NIXOS.md#headless-input-and-sleep). Ported from Moonshine e8cc3df (moonshine#297).
+
 ## [v0.21.2] - 2026-12-03
 
 ### Changed
