@@ -135,6 +135,22 @@ fn connection_closed(stream: &UnixStream) -> bool {
 	// SAFETY: one initialized pollfd. Only EOF/hangup, never media, is observed.
 	unsafe { libc::poll(&mut poll, 1, 0) > 0 && poll.revents & (libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR) != 0 }
 }
+/// Whether the login that wrote a journal can no longer be running: a previous
+/// boot, or (same boot) its Wayland socket is gone or now belongs to another
+/// compositor. A live concurrent login keeps its socket inode, so it is never
+/// treated as ended.
+fn login_ended(recorded: &Identity, current: &Identity) -> bool {
+	if recorded.uid != current.uid {
+		return false;
+	}
+	if recorded.boot != current.boot {
+		return true;
+	}
+	match std::fs::metadata(&recorded.socket) {
+		Ok(metadata) => metadata.ino() != recorded.inode || metadata.uid() != recorded.uid,
+		Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+	}
+}
 fn dead(fd: &OwnedFd) -> bool {
 	let mut poll = libc::pollfd {
 		fd: fd.as_raw_fd(),
@@ -220,7 +236,10 @@ impl Guard {
 		self.grace_deadline_ms = None;
 		self.grace_deadline = None;
 		if journal.identity != self.identity {
-			return Err("Recovery belongs to a different graphical login; refusing to replay it".into());
+			if !login_ended(&journal.identity, &self.identity) {
+				return Err("Recovery belongs to a different graphical login; refusing to replay it".into());
+			}
+			return self.retire_ended_login(&journal);
 		}
 		let started = Instant::now();
 		let current = self.native.snapshot()?;
@@ -279,6 +298,36 @@ impl Guard {
 		}
 		std::fs::remove_file(&self.path).map_err(|e| e.to_string())?;
 		crate::durable::sync_parent(&self.path).map_err(|e| e.to_string())?;
+		self.journal = None;
+		self.owner = None;
+		self.owner_connection = None;
+		self.audio = None;
+		self.phase = "idle".into();
+		self.error = None;
+		Ok(())
+	}
+	/// A journal from a login whose compositor is gone cannot be replayed: its
+	/// virtual outputs died with that compositor, and the compositor's own saved
+	/// layout for the physical displays applies again. Return the audio default
+	/// (the sound server can outlive a login), then archive the journal so it no
+	/// longer blocks Desktop Mode.
+	fn retire_ended_login(&mut self, journal: &Journal) -> Result<()> {
+		if let Some(snapshot) = &journal.audio {
+			if self.audio.is_none() {
+				self.audio = Some(Audio::connect()?);
+			}
+			self.audio
+				.as_mut()
+				.ok_or("Audio recovery is unavailable")?
+				.restore(snapshot)?;
+		}
+		let archive = self.path.with_file_name("desktop-recovery.ended.json");
+		std::fs::rename(&self.path, &archive).map_err(|e| e.to_string())?;
+		crate::durable::sync_parent(&self.path).map_err(|e| e.to_string())?;
+		tracing::warn!(
+			archive = %archive.display(),
+			"Desktop recovery journal belongs to a login that has ended; archived it without replaying displays"
+		);
 		self.journal = None;
 		self.owner = None;
 		self.owner_connection = None;
@@ -923,13 +972,17 @@ mod tests {
 			fail_restore: false,
 			retired: Vec::new(),
 		}));
+		// A real file stands in for the live login's Wayland socket.
+		let socket = directory.path().join("wayland-0");
+		std::fs::write(&socket, b"").unwrap();
+		let metadata = std::fs::metadata(&socket).unwrap();
 		let guard = Guard {
 			native: Box::new(Fake(state.clone())),
 			identity: Identity {
-				uid: 1000,
+				uid: metadata.uid(),
 				boot: "boot".into(),
-				socket: "wayland-0".into(),
-				inode: 3,
+				socket,
+				inode: metadata.ino(),
 				session: Some("login".into()),
 			},
 			path,
@@ -1609,6 +1662,37 @@ mod tests {
 		guard.identity.session = Some("another-login".into());
 		guard.recover();
 		assert_eq!(guard.phase, "recovery_required");
+		assert!(state.borrow().retired.is_empty());
+	}
+	#[test]
+	fn journal_from_a_previous_boot_is_archived_without_replay() {
+		let (_directory, mut guard, state) = fixture();
+		let physical = state.borrow().current.clone();
+		let target = prepare(&mut guard);
+		commit(&mut guard, &target);
+		// The reboot ended the compositor and its virtual output.
+		state.borrow_mut().current = physical.clone();
+		guard.identity.boot = "next-boot".into();
+		guard.recover();
+		assert_eq!(guard.phase, "idle");
+		assert!(guard.journal.is_none());
+		assert!(!guard.path.exists());
+		assert!(guard.path.with_file_name("desktop-recovery.ended.json").exists());
+		assert!(state.borrow().retired.is_empty());
+		assert_eq!(state.borrow().current, physical);
+		// Desktop Mode can start again.
+		prepare(&mut guard);
+	}
+	#[test]
+	fn journal_from_an_ended_login_in_the_same_boot_is_archived() {
+		let (_directory, mut guard, state) = fixture();
+		let target = prepare(&mut guard);
+		commit(&mut guard, &target);
+		std::fs::remove_file(&guard.identity.socket).unwrap();
+		guard.identity.session = Some("next-login".into());
+		guard.recover();
+		assert_eq!(guard.phase, "idle");
+		assert!(!guard.path.exists());
 		assert!(state.borrow().retired.is_empty());
 	}
 	#[test]

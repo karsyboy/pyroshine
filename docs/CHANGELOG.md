@@ -14,6 +14,12 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Fixed
+
+- Desktop Mode no longer stays blocked with "Recovery belongs to a different
+  graphical login" after a reboot or a new login. A recovery journal from a login
+  that has ended is now archived instead of blocking every later launch.
+
 ## [v0.21.2] - 2026-12-03
 
 ### Changed

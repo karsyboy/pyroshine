@@ -99,7 +99,13 @@ The independently supervised guard owns native outputs, audio routing and a
 private recovery journal. It survives termination of the server's service.
 Loss of the server process or its capture-worker ownership connection triggers
 restoration. Guard restart replays a journal only in the same graphical login,
-identified by user, boot, logind session and Wayland socket identity.
+identified by user, boot, logind session and Wayland socket identity. A journal
+from a login that has ended (a previous boot, or a Wayland socket that is gone
+or now belongs to another compositor) is not replayed: its virtual outputs
+ended with that compositor. The guard restores the saved default audio output,
+moves the journal to `desktop-recovery.ended.json` beside it and returns to
+idle. A journal from another login that is still running keeps recovery
+required.
 
 To restore the desktop by hand:
 
