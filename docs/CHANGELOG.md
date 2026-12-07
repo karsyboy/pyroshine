@@ -31,6 +31,11 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
   graphical login" after a reboot or a new login. A recovery journal from a login
   that has ended is now archived instead of blocking every later launch. Covered
   by the Desktop Mode tests; a real reboot has not been tried with this build yet.
+- **Builds no longer fetch the tray library from Git.** The tray now uses
+  `ksni` 0.3.8 from crates.io instead of a Git revision, whose submodule
+  download from git.launchpad.net was refused and stopped the release build. The
+  focus token Plasma sends with a tray click still reaches the browser window;
+  checked on a private D-Bus session bus, not yet clicked in a Plasma panel.
 
 ## [v0.21.2] - 2026-12-03
 

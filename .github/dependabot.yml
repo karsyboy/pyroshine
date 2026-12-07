@@ -5,8 +5,8 @@
 #
 # The vendored Inputtino and Pixelforge trees are generated from pinned
 # upstream revisions plus patch series (vendor/README.md); the Vendor upstream
-# workflow proposes their updates, so Dependabot leaves them alone. Smithay,
-# ash and ksni are deliberately pinned to Git revisions and are updated by hand.
+# workflow proposes their updates, so Dependabot leaves them alone. Smithay
+# and ash are deliberately pinned to Git revisions and are updated by hand.
 
 version: 2
 updates:
@@ -26,8 +26,6 @@ updates:
       - dependency-name: pixelforge
       - dependency-name: smithay
       - dependency-name: ash
-      # Git-pinned for an unreleased tray API (see Cargo.toml).
-      - dependency-name: ksni
     groups:
       cargo-minor-patch:
         update-types: [minor, patch]

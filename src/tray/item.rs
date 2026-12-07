@@ -113,8 +113,19 @@ pub struct PyroTray {
 	menu_icons: HashMap<(MenuIcon, Style), Vec<u8>>,
 	/// The desktop's light or dark style, for the menu icons.
 	style: Style,
-	/// Token the tray host provided for the click being handled.
-	activation_token: Option<String>,
+}
+
+/// The XDG activation token the tray host sent for the click being handled,
+/// so the browser window may take focus. Only valid inside a tray callback.
+/// Plasma can deliver it just after the click itself, so one short retry
+/// catches it in most cases (as ksni's own example does); without it the
+/// browser still opens, only without focus.
+fn click_activation_token() -> Option<String> {
+	let token = ksni::current_xdg_activation_token().or_else(|| {
+		std::thread::sleep(std::time::Duration::from_millis(1));
+		ksni::current_xdg_activation_token()
+	})?;
+	super::browser::activation_token(&token)
 }
 
 impl PyroTray {
@@ -125,7 +136,7 @@ impl PyroTray {
 	fn open(&mut self, page: &str) {
 		let service = self.service.clone();
 		let notifier = self.notifier.clone();
-		let token = self.activation_token.take();
+		let token = click_activation_token();
 		let page = page.to_string();
 		self.runtime.spawn(async move {
 			if let Err(error) = service.open(&page, token).await {
@@ -177,12 +188,6 @@ impl Tray for PyroTray {
 			description: description.join("\n"),
 			..Default::default()
 		}
-	}
-
-	/// Plasma passes the activation token for a click on the item just
-	/// before activating it.
-	fn provide_xdg_activation_token(&mut self, token: String) {
-		self.activation_token = super::browser::activation_token(&token);
 	}
 
 	/// Left click opens the dashboard (at a waiting pairing request first).
@@ -387,7 +392,6 @@ pub async fn spawn(service: Arc<Service>, notifier: Notifier, hide: Arc<Notify>)
 		icons,
 		menu_icons: icons::menu_icons(),
 		style: Style::default(),
-		activation_token: None,
 	};
 	// The panel may start after the tray, so a missing
 	// StatusNotifierWatcher is not fatal: the icon appears once one does.
