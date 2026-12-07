@@ -105,20 +105,23 @@ Nix path.
 ## Headless input and sleep
 
 Lingering is enabled automatically so the user's systemd manager and D-Bus bus
-remain available without a graphical login. For headless gamepads, add `input`
-to the user's groups. The service runs in the `pyroshine` group, which the
+remain available without a graphical login. For headless gamepads, add
+`uinput` (so the service can create virtual devices through `/dev/uinput`, which
+the module's `hardware.uinput` gives to that group) and `input` (for
+`/dev/uhid`, which the DualSense uses, and so games can read the virtual
+gamepads) to the user's groups. The service runs in the `pyroshine` group, which the
 package's udev and polkit rules use for the stream's gamepads, the sandbox's
 uinput proxy and sleep inhibition, and the module enables polkit; the user does
 not need to join it. A `moonshine` entry in `extraGroups` from older versions
 of this guide is harmless and can be removed.
 
 ```nix
-users.users.alice.extraGroups = [ "input" ];
+users.users.alice.extraGroups = [ "uinput" "input" ];
 ```
 
 Rebuild, then log out/in; reboot if the already-running user manager retains its
-old groups. With an active desktop seat, input-device ACLs normally make `input`
-optional. The service grants `video` for GPU access. A monitor and GUI are not
+old groups. With an active desktop seat, input-device ACLs normally make both
+groups optional. The service grants `video` for GPU access. A monitor and GUI are not
 required. See [input troubleshooting](TIPS.md#keyboard-mouse-or-gamepads-do-not-work)
 for module/device checks.
 

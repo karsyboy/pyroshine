@@ -172,15 +172,25 @@ too. Chrome and Edge on Linux need `chrome://flags/#enable-unsafe-webgpu` and
 `chrome://flags/#enable-vulkan` turned on for WebGPU. Pyrolight remains the
 client for PyroWave's own transport, its pacing and link-speed budget.
 
-1. Open **Play**.
+1. Open **Play**. The application that is running comes first, then the ones
+   this browser played most recently, then the rest by name.
 2. Choose an application with the mouse, the arrow keys or a gamepad's D-pad.
 3. Optional: open **Stream settings** (Y or Start on a gamepad) to set the
    resolution, frame rate, bitrate, codec, HDR and audio layout. This
    browser remembers them. **This screen** streams at the size the stream
    is shown at: the display's pixels in full screen, the window's pixels
-   otherwise. **Full screen** decides which one a stream starts in.
+   otherwise. **Full screen** decides which one a stream starts in, for
+   every application.
 4. Press **Play** (Enter, or A on a gamepad; double-clicking a poster also
    plays it).
+
+**Settings for one application.** Right-click a poster, long-press it on a
+touch screen, or press the context menu key to open its settings. They start
+as the defaults; the first change gives that application its own settings,
+and its poster shows a settings badge. The switch at the top of **Stream
+settings** moves between **All games** (the defaults) and the selected
+application. **Use the defaults again** removes an application's own
+settings. Resuming a session uses its application's settings.
 
 A stream started from a gamepad does not open in full screen, because
 browsers allow that only after a click or key press. Use the stream bar's

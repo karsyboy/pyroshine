@@ -10,6 +10,8 @@ import MenuItem from "@mui/material/MenuItem";
 import Stack from "@mui/material/Stack";
 import Switch from "@mui/material/Switch";
 import TextField from "@mui/material/TextField";
+import ToggleButton from "@mui/material/ToggleButton";
+import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import Typography from "@mui/material/Typography";
 import Close from "@mui/icons-material/Close";
 import PlayArrow from "@mui/icons-material/PlayArrow";
@@ -55,6 +57,15 @@ export const DEFAULT_SETTINGS: PlaySettings = {
 };
 
 const STORAGE_KEY = "pyroshine-play";
+/** Applications with their own settings: { [application key]: a full copy of the settings }. */
+const APP_STORAGE_KEY = "pyroshine-play-apps";
+/** The applications this browser streamed, most recent first (application keys). */
+const RECENT_STORAGE_KEY = "pyroshine-play-recent";
+const RECENT_LIMIT = 100;
+
+/** Settings an application can have its own value for. Full screen is this device's, for all. */
+type AppSettings = Omit<PlaySettings, "fullscreen">;
+export type AppSettingsMap = Record<string, AppSettings>;
 
 /** Codecs the menu offers. Chromium refuses Pixelforge's AV1 key frames ("marked as type key but
  * wasn't a key frame"), though dav1d and Moonlight decode them, so AV1 is not offered until that is
@@ -81,12 +92,75 @@ export function loadSettings(storage: Pick<Storage, "getItem"> | null): PlaySett
   }
 }
 
-function saveSettings(settings: PlaySettings) {
+function save(key: string, value: unknown) {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+    localStorage.setItem(key, JSON.stringify(value));
   } catch {
     /* Private mode: the settings last for this page only. */
   }
+}
+
+/** Per-application settings; an entry missing a newer option takes the default's. */
+export function loadAppSettings(storage: Pick<Storage, "getItem"> | null): AppSettingsMap {
+  try {
+    const saved = JSON.parse(storage?.getItem(APP_STORAGE_KEY) ?? "{}") as unknown;
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return {};
+    const apps: AppSettingsMap = {};
+    for (const [key, value] of Object.entries(saved as Record<string, unknown>)) {
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        const { fullscreen: _device, ...rest } = { ...DEFAULT_SETTINGS, ...(value as Partial<PlaySettings>) };
+        apps[key] = rest;
+      }
+    }
+    return apps;
+  } catch {
+    return {};
+  }
+}
+
+/** The settings a stream of `key` uses: its own, or the defaults. Full screen is always the
+ * default's. */
+export function effectiveSettings(defaults: PlaySettings, apps: AppSettingsMap, key: string | null | undefined): PlaySettings {
+  const own = key ? apps[key] : undefined;
+  return own ? { ...own, fullscreen: defaults.fullscreen } : defaults;
+}
+
+export function loadRecent(storage: Pick<Storage, "getItem"> | null): string[] {
+  try {
+    const saved = JSON.parse(storage?.getItem(RECENT_STORAGE_KEY) ?? "[]") as unknown;
+    return Array.isArray(saved) ? saved.filter((key): key is string => typeof key === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** `recent` with `key` moved to the front. */
+export function markPlayed(recent: string[], key: string): string[] {
+  return [key, ...recent.filter((other) => other !== key)].slice(0, RECENT_LIMIT);
+}
+
+/** The shelf order: the running application, then the recently played ones (most recent first),
+ * then the rest by name. */
+export function playOrder<T extends { key: string; id: number; title: string }>(applications: T[], recent: string[], runningId: number | null): T[] {
+  const rank = new Map(recent.map((key, at) => [key, at]));
+  const place = (application: T) => (application.id === runningId ? -1 : (rank.get(application.key) ?? Number.MAX_SAFE_INTEGER));
+  return [...applications].sort((a, b) => place(a) - place(b) || a.title.localeCompare(b.title));
+}
+
+/** Short texts for each setting where `settings` differs from `base`. */
+export function settingsDifferences(settings: AppSettings, base: AppSettings, codecName: (codec: string) => string): string[] {
+  const differences: string[] = [];
+  if (settings.resolution !== base.resolution) differences.push(settings.resolution === "screen" ? "This screen" : settings.resolution.replace("x", " × "));
+  if (settings.fps !== base.fps) differences.push(`${settings.fps} FPS`);
+  if (settings.bitrateMbps !== base.bitrateMbps) differences.push(`${settings.bitrateMbps} Mb/s`);
+  if (settings.codec !== base.codec) differences.push(settings.codec === "auto" ? "Automatic codec" : codecName(settings.codec));
+  if (settings.codec === "pyrowave" && settings.yuv444 !== base.yuv444) differences.push(settings.yuv444 ? "4:4:4" : "4:2:0");
+  if (settings.hdr !== base.hdr) differences.push(settings.hdr ? "HDR" : "No HDR");
+  if (settings.audioChannels !== base.audioChannels) differences.push(settings.audioChannels === 2 ? "Stereo" : `${settings.audioChannels === 6 ? "5.1" : "7.1"} audio`);
+  if (settings.stats !== base.stats) differences.push(settings.stats ? "Statistics" : "No statistics");
+  if (settings.controller !== base.controller) differences.push(settings.controller ? "On-screen controller" : "No on-screen controller");
+  if (settings.rawMouse !== base.rawMouse) differences.push(settings.rawMouse ? "Raw mouse" : "Accelerated mouse");
+  return differences;
 }
 
 /** The stream size for a resolution setting: this display's pixels for "screen", made even (H.264
@@ -139,10 +213,16 @@ export function PlayPage() {
   const [decodable, setDecodable] = useState<BrowserCodec[]>([]);
   // Why this browser shows no HDR: for the WebCodecs codecs, and for PyroWave (WebGPU).
   const [hdrProblems, setHdrProblems] = useState<{ video: string | null; pyrowave: string | null }>({ video: null, pyrowave: null });
-  const [settings, setSettingsState] = useState<PlaySettings>(() => loadSettings(localStorageOrNull()));
+  const [defaults, setDefaults] = useState<PlaySettings>(() => loadSettings(localStorageOrNull()));
+  const [appSettings, setAppSettings] = useState<AppSettingsMap>(() => loadAppSettings(localStorageOrNull()));
+  const [recent, setRecent] = useState<string[]>(() => loadRecent(localStorageOrNull()));
   const [ended, setEnded] = useState<{ message: string; failed: boolean } | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // What the drawer edits: the defaults (null) or an application's own settings (its key), and the
+  // application it was opened for, which it offers to switch to.
+  const [editing, setEditing] = useState<string | null>(null);
+  const [drawerApp, setDrawerApp] = useState<LibraryApplication | null>(null);
   const [streaming, setStreaming] = useState(false);
   const grid = useRef<HTMLDivElement>(null);
 
@@ -162,37 +242,75 @@ export function PlayPage() {
     };
   }, []);
 
+  // A change of the defaults, or of the edited application's settings: its first change copies the
+  // defaults. Full screen is this device's, so it always goes to the defaults.
   const setSettings = (change: Partial<PlaySettings>) => {
-    setSettingsState((previous) => {
-      const next = { ...previous, ...change };
-      saveSettings(next);
-      return next;
-    });
+    const { fullscreen, ...appChange } = change;
+    if (editing === null || fullscreen !== undefined) {
+      const next = { ...defaults, ...(editing === null ? change : { fullscreen }) };
+      setDefaults(next);
+      save(STORAGE_KEY, next);
+    }
+    if (editing !== null && Object.keys(appChange).length > 0) {
+      const { fullscreen: _device, ...base } = effectiveSettings(defaults, appSettings, editing);
+      const next = { ...appSettings, [editing]: { ...base, ...appChange } };
+      setAppSettings(next);
+      save(APP_STORAGE_KEY, next);
+    }
+  };
+  const useDefaults = (key: string) => {
+    const { [key]: _removed, ...rest } = appSettings;
+    setAppSettings(rest);
+    save(APP_STORAGE_KEY, rest);
+    setEditing(null);
   };
 
   const missing = engine?.missingFeatures() ?? null;
   const hostCodecs = useMemo(() => (daemon.server?.capabilities.codecs ?? []).map((codec) => codec.id), [daemon.server]);
   const codecs = useMemo(() => offeredCodecs(decodable, hostCodecs), [decodable, hostCodecs]);
-  const pyrowave = settings.codec === "pyrowave" && codecs.includes("pyrowave");
-  const serverHdr = (daemon.server?.capabilities.hdr_advertised ?? false) && (!pyrowave || hostCodecs.includes("pyrowave_hdr"));
-  const hdrProblem = pyrowave ? hdrProblems.pyrowave : hdrProblems.video;
-  const yuv444 = pyrowave && settings.yuv444 && hostCodecs.includes("pyrowave_444");
   const speakers = engine?.speakerChannels() ?? 2;
   const session = daemon.session?.session ?? null;
   const phase = daemon.session?.phase ?? "idle";
   const applications = useMemo(
     () =>
-      (library.snapshot?.applications ?? [])
-        .filter((application) => application.offered)
-        .sort((a, b) => a.title.localeCompare(b.title)),
-    [library.snapshot],
+      playOrder(
+        (library.snapshot?.applications ?? []).filter((application) => application.offered),
+        recent,
+        session?.application.id ?? null,
+      ),
+    [library.snapshot, recent, session?.application.id],
   );
   const version = library.snapshot?.generation ?? 0;
   const index = Math.max(0, applications.findIndex((application) => application.key === selectedKey));
   const selected = applications[index] ?? null;
+  const codecLabel = (codec: string) => engine?.CODEC_NAMES[codec as BrowserCodec] ?? codec;
+  // How an application's own settings differ from the defaults, for its tile and the stage.
+  const differences = (key: string | undefined) => {
+    const own = key ? appSettings[key] : undefined;
+    if (!own) return null;
+    const { fullscreen: _device, ...base } = defaults;
+    return settingsDifferences(own, base, codecLabel);
+  };
+  // The codec, HDR and chroma that a stream with `settings` gets on this browser and host.
+  const capabilities = (settings: PlaySettings) => {
+    const pyrowave = settings.codec === "pyrowave" && codecs.includes("pyrowave");
+    const serverHdr = (daemon.server?.capabilities.hdr_advertised ?? false) && (!pyrowave || hostCodecs.includes("pyrowave_hdr"));
+    const hdrProblem = pyrowave ? hdrProblems.pyrowave : hdrProblems.video;
+    return { pyrowave, serverHdr, hdrProblem, yuv444: pyrowave && settings.yuv444 && hostCodecs.includes("pyrowave_444") };
+  };
 
-  const play = (applicationId: number | null, title: string) => {
+  const play = (application: LibraryApplication | null, title: string) => {
     if (!engine) return;
+    const applicationId = application?.id ?? null;
+    // A resumed session uses its application's settings.
+    const key = application?.key ?? applications.find((candidate) => candidate.id === session?.application.id)?.key;
+    const settings = effectiveSettings(defaults, appSettings, key);
+    const { serverHdr, hdrProblem, yuv444 } = capabilities(settings);
+    if (application) {
+      const next = markPlayed(recent, application.key);
+      setRecent(next);
+      save(RECENT_STORAGE_KEY, next);
+    }
     setEnded(null);
     setStreaming(true);
     const size = streamSize(settings.resolution, {
@@ -245,7 +363,20 @@ export function PlayPage() {
   const launch = () => {
     if (!canPlay) return;
     if (session) play(null, session.application.title);
-    else if (selected) play(selected.id, selected.title);
+    else if (selected) play(selected, selected.title);
+  };
+
+  /** Open the drawer: an application's settings (its own, or the defaults until it has its own
+   * once changed), or the defaults. */
+  const openSettings = (application: LibraryApplication | null, own: boolean) => {
+    setDrawerApp(application);
+    setEditing(application && own ? application.key : null);
+    setSettingsOpen(true);
+  };
+  const featuredForSettings = () => (session ? running : selected);
+  const openFeaturedSettings = () => {
+    const application = featuredForSettings();
+    openSettings(application, application !== null && appSettings[application.key] !== undefined);
   };
 
   const tile = (at: number) => grid.current?.querySelectorAll<HTMLElement>("[data-tile]")[at] ?? null;
@@ -270,8 +401,34 @@ export function PlayPage() {
     else if (action === "up") move(0, -1);
     else if (action === "down") move(0, 1);
     else if (action === "accept") launch();
-    else if (action === "menu") setSettingsOpen(true);
+    else if (action === "menu") openFeaturedSettings();
   });
+
+  // The keyboard drives the shelf from anywhere on the page, not only from a focused tile: the
+  // arrow keys, Home and End choose, Enter plays. Not while a stream runs, the drawer is open, or
+  // another control (a field, a button, a link) has focus.
+  const pageKeys = useRef<(event: KeyboardEvent) => void>(() => {});
+  pageKeys.current = (event: KeyboardEvent) => {
+    if (streaming || settingsOpen || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+    const focused = document.activeElement;
+    if (focused && focused !== document.body) return;
+    const moves: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    if (moves[event.key]) {
+      event.preventDefault();
+      move(...moves[event.key]);
+    } else if (event.key === "Home" || event.key === "End") {
+      event.preventDefault();
+      select(event.key === "Home" ? 0 : applications.length - 1);
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      launch();
+    }
+  };
+  useEffect(() => {
+    const listener = (event: KeyboardEvent) => pageKeys.current(event);
+    document.addEventListener("keydown", listener);
+    return () => document.removeEventListener("keydown", listener);
+  }, []);
 
   const onGridKey = (event: ReactKeyboardEvent) => {
     const moves: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
@@ -285,11 +442,18 @@ export function PlayPage() {
     }
   };
 
-  const codecName = settings.codec !== "auto" && codecs.includes(settings.codec) ? (engine?.CODEC_NAMES[settings.codec] ?? settings.codec) : null;
+  const featuredSettings = effectiveSettings(defaults, appSettings, featured?.key);
+  const codecName = featuredSettings.codec !== "auto" && codecs.includes(featuredSettings.codec) ? codecLabel(featuredSettings.codec) : null;
+  const featuredOwn = featured ? appSettings[featured.key] !== undefined : false;
+  const editedSettings = effectiveSettings(defaults, appSettings, editing);
+  const edited = capabilities(editedSettings);
 
   return (
     <Box>
-      <PageHeader title="Play" subtitle="Stream a game to this browser. Use the mouse, arrow keys or a gamepad to choose." />
+      <PageHeader
+        title="Play"
+        subtitle="Stream a game to this browser. Use the mouse, arrow keys or a gamepad to choose; right-click or long-press a game for its own settings."
+      />
       <Stack spacing={2.5}>
         {engineError && <Alert severity="error">The stream engine did not load: {engineError}</Alert>}
         {missing && <Alert severity="warning">{missing}</Alert>}
@@ -310,10 +474,10 @@ export function PlayPage() {
           status={stageStatus}
           action={streaming ? "Playing" : session ? (resumable ? "Resume here" : "Playing elsewhere") : "Play"}
           canPlay={canPlay}
-          summary={settingsSummary(settings, codecName)}
+          summary={`${featuredOwn ? "Own settings · " : ""}${settingsSummary(featuredSettings, codecName)}`}
           note={session && !resumable && !streaming ? "End the other stream to play here." : null}
           onPlay={launch}
-          onSettings={() => setSettingsOpen(true)}
+          onSettings={openFeaturedSettings}
         />
 
         {applications.length === 0 && library.snapshot && (
@@ -332,10 +496,15 @@ export function PlayPage() {
                 application={application}
                 version={version}
                 selected={at === index}
+                differences={differences(application.key)}
                 onSelect={() => (at === index && !session ? launch() : select(at))}
                 onPlay={() => {
                   select(at);
-                  if (ready && !session) play(application.id, application.title);
+                  if (ready && !session) play(application, application.title);
+                }}
+                onSettings={() => {
+                  select(at);
+                  openSettings(application, true);
                 }}
               />
             </Box>
@@ -347,14 +516,19 @@ export function PlayPage() {
       <SettingsDrawer
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
-        settings={settings}
+        settings={editedSettings}
         setSettings={setSettings}
+        application={drawerApp}
+        own={editing !== null && appSettings[editing] !== undefined}
+        editingApplication={editing !== null}
+        onScope={(application) => setEditing(application ? drawerApp!.key : null)}
+        onUseDefaults={() => editing !== null && useDefaults(editing)}
         codecs={codecs}
         codecNames={engine?.CODEC_NAMES}
         full444={hostCodecs.includes("pyrowave_444")}
         speakers={speakers}
-        serverHdr={serverHdr}
-        hdrProblem={hdrProblem}
+        serverHdr={edited.serverHdr}
+        hdrProblem={edited.hdrProblem}
       />
     </Box>
   );
@@ -470,28 +644,74 @@ function Stage({
   );
 }
 
+/** How long a touch stays down to open the application's settings. */
+const LONG_PRESS_MS = 500;
+
 function Tile({
   application,
   version,
   selected,
+  differences,
   onSelect,
   onPlay,
+  onSettings,
 }: {
   application: LibraryApplication;
   version: number;
   selected: boolean;
+  /** How its own settings differ from the defaults; null without its own settings. */
+  differences: string[] | null;
   onSelect: () => void;
   onPlay: () => void;
+  onSettings: () => void;
 }) {
+  // A long touch opens the settings, and the click that ends it does not play. Right-click, the
+  // context menu key and Android's long press arrive as `contextmenu`; iOS needs the timer.
+  const press = useRef<{ timer: number | null; opened: boolean }>({ timer: null, opened: false });
+  const cancelPress = () => {
+    if (press.current.timer !== null) window.clearTimeout(press.current.timer);
+    press.current.timer = null;
+  };
+  // Only a touch is followed by a click to swallow: a right-click or the context menu key is not.
+  const openSettings = () => {
+    press.current.opened = press.current.timer !== null;
+    cancelPress();
+    onSettings();
+  };
+  useEffect(() => cancelPress, []);
+  const own = differences !== null;
+  const ownText = own ? `Own settings${differences.length > 0 ? `: ${differences.join(", ")}` : ""}` : null;
   return (
     <ButtonBase
       data-tile=""
       tabIndex={selected ? 0 : -1}
       aria-current={selected ? "true" : undefined}
-      aria-label={`${application.title}${selected ? ". Press Enter to play" : ""}`}
-      onClick={onSelect}
+      aria-label={`${application.title}${ownText ? `. ${ownText}` : ""}${selected ? ". Press Enter to play" : ""}`}
+      title={ownText ?? undefined}
+      onClick={() => {
+        if (press.current.opened) {
+          press.current.opened = false;
+          return;
+        }
+        onSelect();
+      }}
       onDoubleClick={onPlay}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        openSettings();
+      }}
+      onPointerDown={(event) => {
+        press.current.opened = false;
+        if (event.pointerType !== "touch") return;
+        cancelPress();
+        press.current.timer = window.setTimeout(openSettings, LONG_PRESS_MS);
+      }}
+      onPointerUp={cancelPress}
+      onPointerCancel={cancelPress}
+      onPointerLeave={cancelPress}
       sx={(theme) => ({
+        position: "relative",
+        WebkitTouchCallout: "none",
         display: "block",
         width: "100%",
         textAlign: "left",
@@ -515,6 +735,14 @@ function Tile({
       <Box className="poster">
         <Poster application={application} title={application.title} version={version} />
       </Box>
+      {own && (
+        <Box
+          aria-hidden="true"
+          sx={{ position: "absolute", top: 6, right: 6, display: "grid", placeItems: "center", width: 26, height: 26, borderRadius: "50%", bgcolor: "rgba(14, 10, 31, 0.82)", color: NIGHT.ember }}
+        >
+          <Tune sx={{ fontSize: 16 }} />
+        </Box>
+      )}
       <Typography
         variant="body2"
         title={application.title}
@@ -533,7 +761,7 @@ const sentence = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(
 function ControlHints({ gamepad }: { gamepad: boolean }) {
   const hints: [string, string][] = gamepad
     ? [["A", "Play"], ["Y", "Stream settings"], ["✥", "Choose"]]
-    : [["Enter", "Play"], ["← →", "Choose"], ["Double-click", "Play at once"]];
+    : [["Enter", "Play"], ["← →", "Choose"], ["Double-click", "Play at once"], ["Right-click", "Game's settings"]];
   return (
     // Phones show the keyboard's legend only with a gamepad connected.
     <Stack
@@ -571,6 +799,11 @@ function SettingsDrawer({
   onClose,
   settings,
   setSettings,
+  application,
+  own,
+  editingApplication,
+  onScope,
+  onUseDefaults,
   codecs,
   codecNames,
   full444,
@@ -582,6 +815,14 @@ function SettingsDrawer({
   onClose: () => void;
   settings: PlaySettings;
   setSettings: (change: Partial<PlaySettings>) => void;
+  /** The application the drawer was opened for, if any: it can switch to its settings. */
+  application: LibraryApplication | null;
+  /** The edited application has its own settings (not the defaults). */
+  own: boolean;
+  /** The drawer edits the application's settings, not the defaults. */
+  editingApplication: boolean;
+  onScope: (application: boolean) => void;
+  onUseDefaults: () => void;
   codecs: BrowserCodec[];
   codecNames: Record<string, string> | undefined;
   /** The host encodes PyroWave 4:4:4. */
@@ -632,9 +873,36 @@ function SettingsDrawer({
           <Close />
         </IconButton>
       </Stack>
+      {application && (
+        <ToggleButtonGroup
+          exclusive
+          fullWidth
+          size="small"
+          value={editingApplication ? "application" : "defaults"}
+          onChange={(_, value) => value && onScope(value === "application")}
+          aria-label="Settings for"
+          sx={{ mt: -1 }}
+        >
+          <ToggleButton value="defaults">All games</ToggleButton>
+          <ToggleButton value="application" sx={{ minWidth: 0 }}>
+            <Box component="span" sx={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {application.title}
+            </Box>
+          </ToggleButton>
+        </ToggleButtonGroup>
+      )}
       <Typography variant="body2" color="text.secondary" sx={{ mt: -1.5 }}>
-        Saved in this browser and used for your next stream.
+        {!editingApplication
+          ? "The defaults, for every game without its own settings. Saved in this browser."
+          : own
+            ? `${application?.title ?? "This game"} has its own settings, saved in this browser.`
+            : `${application?.title ?? "This game"} uses the defaults. A change here gives it its own settings.`}
       </Typography>
+      {editingApplication && own && (
+        <Button variant="outlined" size="small" onClick={onUseDefaults} sx={{ alignSelf: "flex-start", mt: -1 }}>
+          Use the defaults again
+        </Button>
+      )}
       <TextField select label="Resolution" value={settings.resolution} onChange={(event) => setSettings({ resolution: event.target.value })}>
         <MenuItem value="screen">This screen</MenuItem>
         {RESOLUTIONS.map((resolution) => (
@@ -740,9 +1008,11 @@ function SettingsDrawer({
         {toggle(
           "fullscreen",
           "Full screen",
-          settings.resolution === "screen"
-            ? "Start the stream in full screen, at this display's size. Off, it starts in this window, at the window's size. The stream's Full screen button switches, and the stream follows."
-            : "Start the stream in full screen.",
+          `${
+            settings.resolution === "screen"
+              ? "Start the stream in full screen, at this display's size. Off, it starts in this window, at the window's size. The stream's Full screen button switches, and the stream follows."
+              : "Start the stream in full screen."
+          }${editingApplication ? " For all games on this device." : ""}`,
         )}
         {toggle("controller", "On-screen controller", "Touch controls for phones and tablets.")}
         {toggle("stats", "Statistics", "Show latency, frame rate and bitrate.")}
