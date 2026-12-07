@@ -7,13 +7,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use aws_lc_rs::encoding::AsDer;
+use aws_lc_rs::rand::SecureRandom;
 use rcgen::{
 	BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose, SerialNumber,
-};
-use rsa::rand_core::RngCore;
-use rsa::{
-	RsaPrivateKey,
-	pkcs8::{EncodePrivateKey, LineEnding},
 };
 
 use crate::config::Config;
@@ -365,20 +362,24 @@ fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, ()> {
 /// - Key usages: digital signature, key encipherment, key agreement
 /// - Serial number: random 64-bit value
 pub(crate) fn create_certificate() -> Result<(String, String), Box<dyn std::error::Error>> {
-	// rsa depends on rand_core 0.6, so we use its bundled OsRng
-	let mut rng = rsa::rand_core::OsRng;
-	let private_key = RsaPrivateKey::new(&mut rng, 2048)?;
-	let key_pem = private_key.to_pkcs8_pem(LineEnding::LF)?.to_string();
-	self_signed_certificate(key_pem)
+	let key = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048)?;
+	self_signed_certificate(pkcs8_pem(&key)?)
+}
+
+/// `key` as a PKCS#8 PEM private key.
+pub(crate) fn pkcs8_pem(key: &aws_lc_rs::rsa::KeyPair) -> Result<String, Box<dyn std::error::Error>> {
+	let der: aws_lc_rs::encoding::Pkcs8V1Der = key.as_der()?;
+	Ok(KeyPair::try_from(der.as_ref())?.serialize_pem())
 }
 
 /// A self-signed certificate for `key_pem` (PKCS#8): the certificate and the key, as PEM.
 pub(crate) fn self_signed_certificate(key_pem: String) -> Result<(String, String), Box<dyn std::error::Error>> {
-	let mut rng = rsa::rand_core::OsRng;
+	let mut serial = [0u8; 8];
+	aws_lc_rs::rand::SystemRandom::new().fill(&mut serial)?;
 	let mut params = CertificateParams::default();
 	params.not_before = SystemTime::now().into();
 	params.not_after = (SystemTime::now() + Duration::from_secs(3650 * 24 * 60 * 60)).into();
-	params.serial_number = Some(SerialNumber::from(rng.next_u64()));
+	params.serial_number = Some(SerialNumber::from(u64::from_ne_bytes(serial)));
 
 	let mut distinguished_name = DistinguishedName::new();
 	distinguished_name.push(DnType::CommonName, "Moonshine");

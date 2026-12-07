@@ -138,15 +138,8 @@ impl PairingClient {
 	/// A client with an RSA-4096 identity, which Moonlight generates by default since moonlight-qt
 	/// 141ac1a2.
 	fn rsa_4096(unique_id: &str, pin: &str) -> Self {
-		use aws_lc_rs::encoding::AsDer;
-		use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
 		let key = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa4096).unwrap();
-		let der: aws_lc_rs::encoding::Pkcs8V1Der = key.as_der().unwrap();
-		let key_pem = rsa::RsaPrivateKey::from_pkcs8_der(der.as_ref())
-			.unwrap()
-			.to_pkcs8_pem(LineEnding::LF)
-			.unwrap()
-			.to_string();
+		let key_pem = crate::tls::pkcs8_pem(&key).unwrap();
 		let (cert_pem, key_pem) = crate::tls::self_signed_certificate(key_pem).unwrap();
 		Self::with_identity(unique_id, pin, cert_pem, key_pem)
 	}

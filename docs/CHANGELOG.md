@@ -14,6 +14,10 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Security
+
+- **The `rsa` crate removed.** `rsa` 0.9 carries the Marvin timing advisory (GHSA-c38w-74pg-36hr), which lets an attacker who can time many RSA decryptions recover the key. Pyroshine never decrypted with it: it only generated the server's 2048-bit TLS key on first start. That key, the certificate's random serial number and the RSA-4096 pairing test's key now come from aws-lc-rs, the library that already handles Pyroshine's TLS, so `rsa` is no longer built. Existing keys and certificates are kept as they are. Covered by the TLS identity and pairing tests, including an RSA-4096 client; a first start with a real client has not been tried yet.
+
 ## [v0.22.0] - 2026-12-07
 
 ### Added
