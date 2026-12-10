@@ -303,7 +303,8 @@ to 1,088,000 bits/s.
 
 | Setting | Type / default | Effect |
 | --- | --- | --- |
-| `emulation` | string, `"auto"` | Virtual controller family: `auto`, `xbox`, `playstation`, or `nintendo`. Auto preserves supported native models (Elite, DualSense/Edge, Switch, classic Steam Controller and Steam Deck) and uses Xbox when native model metadata is unavailable. See [native controllers](NATIVE_CONTROLLERS.md). Advanced motion, touch, and feedback features depend on the selected family. |
+| `emulation` | string, `"auto"` | Virtual controller family: `auto`, `xbox`, `playstation`, or `nintendo`. Auto preserves supported native models (Xbox Elite, DualSense/Edge, Switch, classic Steam Controller, Steam Deck and other Steam controllers) and picks the controller for an unknown model by `motion_profile`. See [native controllers](NATIVE_CONTROLLERS.md). Advanced motion, touch, and feedback features depend on the selected family. |
+| `motion_profile` | string, `"dualsense"` | With `auto`, the virtual controller for a controller of unknown type that has a gyroscope or an accelerometer: `dualsense`, `dualshock4`, `switch_pro`, `steam_controller` (seen only by Steam and SDL), or `off` (an Xbox controller without motion). Unknown controllers without motion sensors and every known type keep their own controller. |
 | `home_button` | table | Intentional Home/Guide shortcut below. |
 
 ### `[stream.control.gamepad.home_button]`
@@ -348,6 +349,7 @@ Recommended example:
 ```toml
 [stream.control.gamepad]
 emulation = "auto"
+motion_profile = "dualsense"
 
 [stream.control.gamepad.home_button]
 trigger = "back_start"

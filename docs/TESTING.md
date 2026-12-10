@@ -31,9 +31,9 @@ CI (`.github/workflows/ci.yaml`) runs, on every pull request to `main`:
 | Documentation | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features` |
 | Unused dependencies | `cargo machete` |
 | Pinned PyroWave ABI | the `ffi_loads_pinned_api` invocation in the CI file |
-| Known defects, native sanitizers | `python3 scripts/known_defects.py` |
+| Known defects | `python3 scripts/known_defects.py` |
 | Changelog | `python3 scripts/changelog.py check` |
-| Vendored sources | `scripts/vendor-inputtino.sh --check`, `scripts/vendor-pixelforge.sh --check`/`--test` |
+| Vendored sources | `scripts/vendor-pixelforge.sh --check`/`--test`, `scripts/vendor-pyrowave.sh --check` |
 
 The session state machine is covered by deterministic tests against a fake
 backend in `moonshine-core/src/session/manager/lifecycle_tests.rs`: every

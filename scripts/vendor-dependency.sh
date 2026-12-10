@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Shared implementation for vendor-inputtino.sh, vendor-pixelforge.sh and
-# vendor-pyrowave.sh.
+# Shared implementation for vendor-pixelforge.sh and vendor-pyrowave.sh.
 # See vendor/README.md. Do not invoke this helper directly.
 set -euo pipefail
 
@@ -11,10 +10,6 @@ case "${dependency}" in
   pixelforge)
     upstream="https://github.com/hgaiser/pixelforge"
     files=(Cargo.toml LICENSE README.md CHANGELOG.md benches src shader tests)
-    ;;
-  inputtino)
-    upstream="https://github.com/games-on-whales/inputtino"
-    files=(CMakeLists.txt LICENSE bindings cmake include share src tests)
     ;;
   pyrowave)
     # The library build and its tests; Metal, Android, evaluation data and
@@ -66,21 +61,10 @@ if [[ "${mode}" == test ]]; then
     fi
     cargo test --manifest-path "${copy}/Cargo.toml" \
       --target-dir "${CARGO_TARGET_DIR:-${root}/target}/vendor-pixelforge" --lib
-  elif [[ "${dependency}" == pyrowave ]]; then
+  else
     # CPU-only checks; the GPU tests are in vendor/pyrowave/LOCAL_CHANGES.md.
     build="${CARGO_TARGET_DIR:-${root}/target}/vendor-pyrowave"
     "${root}/scripts/build-pyrowave.sh" "${build}" "${build}/install"
-  else
-    build="${CARGO_TARGET_DIR:-${root}/target}/vendor-inputtino"
-    sanitize="-fsanitize=address,undefined -fno-omit-frame-pointer"
-    cmake -S "${vendor}" -B "${build}" -DCMAKE_BUILD_TYPE=Debug \
-      -DBUILD_TESTING=OFF -DINPUTTINO_EDGE_TESTS=ON -DINPUTTINO_ELITE_TESTS=ON \
-      -DINPUTTINO_PS5_FEATURE_TESTS=ON "-DCMAKE_CXX_FLAGS=${sanitize}" \
-      -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined \
-      -DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=address,undefined
-    cmake --build "${build}" --parallel
-    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
-      ctest --test-dir "${build}" --output-on-failure
   fi
   exit 0
 fi

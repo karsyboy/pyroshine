@@ -104,7 +104,7 @@ jobs:
         grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/validation/pyrowave-ffi.log"
         grep -q 'pyrowave-ffi: loaded' "$RUNNER_TEMP/validation/pyrowave-ffi.log"
 
-    - name: Known defects and native sanitizer tests
+    - name: Known defects
       run: python3 scripts/known_defects.py --json "$RUNNER_TEMP/validation/known-defects.json"
 
     - name: Web interface checks
@@ -207,14 +207,9 @@ jobs:
         npm run build
         test "$(python3 -c 'import json; print(json.load(open("dist/pyroshine-web.json"))["version"])')" = "${{ needs.validate.outputs.version }}"
 
-    - name: Strip and fixup
+    - name: Strip
       run: |
         strip ./target/release/moonshine
-        # Remove libunwind — pulled in transitively via libc++ on Ubuntu but
-        # never called at runtime (no C++ exceptions in the code path).
-        # Can be removed if inputtino-sys is changed to link -lc++ statically
-        # or dropped entirely.
-        patchelf --remove-needed libunwind.so.1 ./target/release/moonshine
 
     - name: Bake version into install script
       run: |

@@ -1297,7 +1297,7 @@ async fn run_benchmark(
 	}
 
 	if let Some(delay) = args.test_pads {
-		// inputtino's pads are not Send: they live on a thread of their own.
+		// The pads live on a thread of their own, which removes them after a while.
 		let session_name = moonshine_core::session::pulse_runtime_subdir().to_string();
 		std::thread::spawn(move || {
 			std::thread::sleep(Duration::from_secs(delay));

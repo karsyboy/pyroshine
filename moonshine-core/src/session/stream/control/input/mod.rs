@@ -7,7 +7,7 @@ use tokio::sync::Mutex;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
 
-use self::gamepad::{Gamepad, GamepadConfig, GamepadEmulation, VirtualGamepad, VirtualIdentity};
+use self::gamepad::{Gamepad, GamepadConfig, VirtualGamepad, VirtualIdentity};
 use self::ownership::FeedbackRoute;
 use self::remap::{HoldToHome, HoldTransition};
 use self::touch::{Pen, PointerEventKind, Touch};
@@ -28,6 +28,7 @@ mod mouse;
 mod ownership;
 mod remap;
 mod touch;
+pub(crate) mod virtual_pad;
 
 #[derive(FromRepr)]
 #[repr(u32)]
@@ -170,8 +171,8 @@ impl InputHandler {
 			input_tx,
 			stop_session_manager,
 			gamepad_config,
-			move |info: &GamepadInfo, route: FeedbackRoute, policy: GamepadEmulation| {
-				Gamepad::new(info, route, policy, device_tag.as_deref())
+			move |info: &GamepadInfo, route: FeedbackRoute, identity: VirtualIdentity| {
+				Gamepad::new(info, route, identity, device_tag.as_deref())
 			},
 		)
 	}
@@ -184,7 +185,7 @@ impl InputHandler {
 	) -> Result<Self, ()>
 	where
 		D: VirtualGamepad + 'static,
-		F: Fn(&GamepadInfo, FeedbackRoute, GamepadEmulation) -> Result<D, ()> + Send + 'static,
+		F: Fn(&GamepadInfo, FeedbackRoute, VirtualIdentity) -> Result<D, ()> + Send + 'static,
 	{
 		let (gamepad_tx, gamepad_rx) = mpsc::channel(10);
 
@@ -379,7 +380,7 @@ struct GamepadSlot<D: VirtualGamepad> {
 	/// Hold-to-Home button remap state machine.
 	remap: HoldToHome,
 
-	/// Current owner's feedback destination, shared with native callbacks.
+	/// Current owner's feedback destination, shared with the pad's thread.
 	route: FeedbackRoute,
 
 	/// Gamepad index assigned by the client (0-15).
@@ -404,11 +405,11 @@ impl<D: VirtualGamepad> GamepadSlot<D> {
 		info: &GamepadInfo,
 		config: &GamepadConfig,
 		timer_wake: Arc<Notify>,
-		create_gamepad: &impl Fn(&GamepadInfo, FeedbackRoute, GamepadEmulation) -> Result<D, ()>,
+		create_gamepad: &impl Fn(&GamepadInfo, FeedbackRoute, VirtualIdentity) -> Result<D, ()>,
 	) -> Result<Self, ()> {
-		let identity = info.virtual_identity(config.emulation);
+		let identity = info.virtual_identity(config);
 		let route = FeedbackRoute::new(info.index, identity.has_motion(), timer_wake.clone());
-		let device = create_gamepad(info, route.clone(), config.emulation)?;
+		let device = create_gamepad(info, route.clone(), identity)?;
 		Ok(Self {
 			info: *info,
 			identity,
@@ -534,11 +535,11 @@ fn ensure_slot<D: VirtualGamepad>(
 	info: &GamepadInfo,
 	config: &GamepadConfig,
 	timer_wake: &Arc<Notify>,
-	create_gamepad: &impl Fn(&GamepadInfo, FeedbackRoute, GamepadEmulation) -> Result<D, ()>,
+	create_gamepad: &impl Fn(&GamepadInfo, FeedbackRoute, VirtualIdentity) -> Result<D, ()>,
 ) -> bool {
 	let idx = info.index as usize;
 	if let Some(slot) = slots[idx].as_mut()
-		&& slot.identity == info.virtual_identity(config.emulation)
+		&& slot.identity == info.virtual_identity(config)
 	{
 		// Same native device: keep it plugged in for the running game.
 		slot.info = *info;
@@ -550,7 +551,6 @@ fn ensure_slot<D: VirtualGamepad>(
 	match GamepadSlot::new(info, config, timer_wake.clone(), create_gamepad) {
 		Ok(slot) => {
 			slots[idx] = Some(slot);
-			tracing::info!("Gamepad {} connected.", info.index);
 			true
 		},
 		Err(()) => false,
@@ -572,7 +572,7 @@ async fn run_gamepad_handler<D, F>(
 	create_gamepad: F,
 ) where
 	D: VirtualGamepad + 'static,
-	F: Fn(&GamepadInfo, FeedbackRoute, GamepadEmulation) -> Result<D, ()>,
+	F: Fn(&GamepadInfo, FeedbackRoute, VirtualIdentity) -> Result<D, ()>,
 {
 	let gamepads: Slots<D> = Arc::new(Mutex::new([const { None }; 16]));
 	let timer_wake = Arc::new(Notify::new());
@@ -859,8 +859,8 @@ mod tests {
 		stop.wait_shutdown_complete().await;
 	}
 
-	/// Recording stand-in for an Inputtino device, so ownership can be tested
-	/// without uinput/uhid access.
+	/// Recording stand-in for a virtual pad, so ownership can be tested
+	/// without uhid access.
 	mod fake {
 		use super::super::*;
 		use std::sync::Mutex as StdMutex;
@@ -881,7 +881,7 @@ mod tests {
 			pub fn snapshot(&self) -> Vec<String> {
 				self.events.lock().unwrap().clone()
 			}
-			/// The feedback route held by the device's native callbacks.
+			/// The feedback route held by the device's thread.
 			pub fn route(&self, device: usize) -> FeedbackRoute {
 				self.routes.lock().unwrap()[device].clone()
 			}
@@ -892,7 +892,7 @@ mod tests {
 			log: Log,
 		}
 
-		pub fn factory(log: Log) -> impl Fn(&GamepadInfo, FeedbackRoute, GamepadEmulation) -> Result<Pad, ()> + Send {
+		pub fn factory(log: Log) -> impl Fn(&GamepadInfo, FeedbackRoute, VirtualIdentity) -> Result<Pad, ()> + Send {
 			move |info, route, _| {
 				let id = {
 					let mut routes = log.routes.lock().unwrap();
@@ -1018,7 +1018,7 @@ mod tests {
 			std::iter::from_fn(|| rx.try_recv().ok()).collect()
 		}
 
-		/// Inputtino invokes feedback callbacks on its own native threads.
+		/// Each virtual pad delivers its feedback from its own thread.
 		fn native_feedback(route: &FeedbackRoute, command: FeedbackCommand) {
 			let route = route.clone();
 			std::thread::spawn(move || route.deliver(command)).join().unwrap();
@@ -1107,9 +1107,9 @@ mod tests {
 			for (device, (kind, caps)) in [
 				(1u8, 0u16),
 				(1, 0x400),
-				(1, 0x2400),
 				(4, 0x800),
 				(4, 0x1000),
+				(4, 0),
 				(2, 0x200),
 				(2, 0),
 				(3, 0),
@@ -1131,8 +1131,10 @@ mod tests {
 					);
 				}
 				assert_eq!(events.last().unwrap(), &format!("create {device} index 0"));
-				// Same native identity reuses the device, even if capability bits change.
+				// Same native identity reuses the device, even if capability bits change: the
+				// Elite Series 2 bit too, since both Elite generations are one Series 2 pad.
 				bytes[2] |= 0x40;
+				bytes[3] |= 0x20;
 				harness
 					.send(
 						InputEvent::GamepadInfo(GamepadInfo::from_bytes(&bytes).unwrap()),

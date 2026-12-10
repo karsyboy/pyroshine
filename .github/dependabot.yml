@@ -3,7 +3,7 @@
 # changes. See
 # https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
 #
-# The vendored Inputtino and Pixelforge trees are generated from pinned
+# The vendored Pixelforge and PyroWave trees are generated from pinned
 # upstream revisions plus patch series (vendor/README.md); the Vendor upstream
 # workflow proposes their updates, so Dependabot leaves them alone. Smithay
 # and ash are deliberately pinned to Git revisions and are updated by hand.
@@ -21,8 +21,6 @@ updates:
     commit-message:
       prefix: deps
     ignore:
-      - dependency-name: inputtino
-      - dependency-name: inputtino-sys
       - dependency-name: pixelforge
       - dependency-name: smithay
       - dependency-name: ash

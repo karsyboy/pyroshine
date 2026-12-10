@@ -64,7 +64,7 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | `session/compositor/` | Game Mode capture backend: headless Smithay compositor, scene, focus, cursor, Steam classification, input injection, XWayland, color management, DMA-BUF export |
 | `desktop/` | Desktop Mode: the separately supervised output/audio guard, KDE/GNOME adapters, lifecycle RPC, recovery and reconnect grace |
 | `session/stream/audio/` | Embedded PulseAudio-compatible server, Opus, audio FEC/encryption, UDP, client microphone |
-| `session/stream/control/` | ENet control protocol, peer authorization, input routing, Inputtino devices, feedback |
+| `session/stream/control/` | ENet control protocol, peer authorization, input routing, uhid virtual pads (`input/virtual_pad/`), feedback |
 | `session/stream/video/` | Formats, stream epochs, packetization, FEC, GSO and pacing, diagnostics; PyroWave C API (`pyrowave.rs`) and negotiation (`pyrowave_protocol.rs`) |
 | `session/stream/video/pipeline/` | DMA-BUF import, compute conversion, conventional encoders behind `backend.rs` (Pixelforge/Vulkan Video, `vaapi/`, `nvenc/` with generated `sys.rs` bindings), HDR metadata, padding removal, failure classification |
 | `session/status.rs` | Public session phase |
@@ -86,8 +86,8 @@ Other areas:
   device permissions and releases. The Arch `pyroshine-bin` PKGBUILD lives in
   `karsyboy/pyrowave-packages`.
 - `nix/`, `flake.nix`: Nix package, development shell and service module.
-- `vendor/inputtino/`, `vendor/pixelforge/`, `vendor/pyrowave/`: generated
-  trees with numbered patch series (`vendor/README.md`).
+- `vendor/pixelforge/`, `vendor/pyrowave/`: generated trees with numbered
+  patch series (`vendor/README.md`).
 
 ## Where to look
 
@@ -106,7 +106,7 @@ Other areas:
 | PyroWave, FEC, pacing, calibration | `docs/PYROWAVE.md`, `docs/PYROWAVE_COMPATIBILITY.md`, `docs/BANDWIDTH_CALIBRATION.md` |
 | HDR, color management, Wine/Proton | `docs/NATIVE_PRESENTATION.md` |
 | Desktop Mode | `docs/DESKTOP_MODE.md` |
-| Native controllers | `docs/NATIVE_CONTROLLERS.md`, `docs/DUALSENSE_EDGE.md`, `vendor/inputtino/LOCAL_CHANGES.md` |
+| Native controllers | `docs/NATIVE_CONTROLLERS.md`, `docs/DUALSENSE_EDGE.md` |
 | Pairing, trust state, TLS identity | `docs/SECURITY_ADMINISTRATION.md` |
 | Tests, hardware tests, baselines | `docs/TESTING.md`, `docs/CAPABILITIES.md`, `docs/BENCHMARKING.md`, `docs/LONG_SESSION_PERFORMANCE.md` |
 | Build, packaging, releases | `CONTRIBUTING.md`, `docs/INSTALLATION.md`, `docs/NIXOS.md` |
@@ -137,22 +137,21 @@ Other areas:
 - Applications present on their own Wayland/XWayland surfaces. Never add
   Vulkan interception or replacement surfaces. Native color descriptions are
   the only HDR declarations; buffer depth or format never implies HDR.
-- At native boundaries (Vulkan, DMA-BUF handles, Inputtino, PyroWave), keep
+- At native boundaries (Vulkan, DMA-BUF handles, uhid, PyroWave), keep
   `unsafe` scopes narrow and explain ownership, lifetime, synchronization, ABI
   and cleanup assumptions, including failure paths.
 
 ## Dependencies and configuration
 
-- Root `Cargo.toml` patches only `inputtino-sys` to the vendored native backend
-  and `pixelforge` to `vendor/pixelforge`. The public Rust `inputtino` API and
-  `moonshine-core`'s Pixelforge dependency stay on their pinned Git sources.
-  Do not reorganize this.
+- Root `Cargo.toml` patches only `pixelforge` to `vendor/pixelforge`;
+  `moonshine-core`'s Pixelforge dependency stays on its pinned Git source. Do
+  not reorganize this.
 - Vendor trees are generated: never edit them by hand. Change a numbered patch
-  in `vendor/inputtino-patches/`, `vendor/pixelforge-patches/` or
-  `vendor/pyrowave-patches/` (Granite changes are patches inside the PyroWave
-  series) and run the matching `scripts/vendor-*.sh`. `--check` verifies the
-  reconstruction and pins; `--test` runs the dependency's tests. Follow each
-  `LOCAL_CHANGES.md` and `vendor/README.md`, and keep Nix in step.
+  in `vendor/pixelforge-patches/` or `vendor/pyrowave-patches/` (Granite
+  changes are patches inside the PyroWave series) and run the matching
+  `scripts/vendor-*.sh`. `--check` verifies the reconstruction and pins;
+  `--test` runs the dependency's tests. Follow each `LOCAL_CHANGES.md` and
+  `vendor/README.md`, and keep Nix in step.
 - For PyroWave pins, C API or build changes, follow the pinned dependency
   process in `docs/PYROWAVE.md`. Keep Rust provenance checks, `nix/pyrowave.nix`
   and the documented pins in sync; never substitute another PyroWave source or
@@ -180,7 +179,6 @@ python3 scripts/changelog.py check
 python3 -m unittest discover -s scripts -p 'test_changelog.py'
 python3 -m unittest discover -s scripts -p 'test_bench_results.py'
 python3 -m unittest discover -s scripts -p 'test_vendor_dependency.py'
-scripts/vendor-inputtino.sh --check
 scripts/vendor-pixelforge.sh --check
 scripts/vendor-pyrowave.sh --check
 scripts/vendor-pixelforge.sh --test
@@ -249,8 +247,7 @@ the `upstream` remote (branch `main`); `origin` is the fork. Verify with
 `git remote -v` rather than assuming. Fork history begins after upstream
 v0.16.1 (see `docs/UPSTREAM_CHANGELOG.md`). Pinned third-party sources have
 their own upstreams: PyroWave (`Themaister/pyrowave`, vendored with local
-patches; see `vendor/pyrowave/LOCAL_CHANGES.md`), Inputtino
-(`games-on-whales/inputtino`; see `vendor/inputtino/LOCAL_CHANGES.md`), Pixelforge
+patches; see `vendor/pyrowave/LOCAL_CHANGES.md`), Pixelforge
 (`hgaiser/pixelforge`, vendored with local patches; see
 `vendor/pixelforge/LOCAL_CHANGES.md`), the Git-pinned Smithay revision in
 `Cargo.toml`, and `pixelforge-ash`, the ash release Pixelforge depends on.

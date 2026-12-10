@@ -1,21 +1,12 @@
-mod valve;
-
-use inputtino::{
-	BatteryState as InputtinoBatterState, DeviceDefinition, Joypad, JoypadMotionType, JoypadStickPosition, PS5Joypad,
-	SwitchJoypad, XboxOneJoypad,
-};
 use serde::{Deserialize, Serialize};
 use strum_macros::FromRepr;
 
 use super::ownership::FeedbackRoute;
+use super::virtual_pad::{self, Feedback, ProfileKind, TouchPoint, VirtualPad};
 use crate::session::stream::control::{
 	FeedbackCommand,
-	feedback::{RumbleCommand, SetLedCommand, TriggerEffectCommand},
+	feedback::{RumbleCommand, RumbleTriggersCommand, SetLedCommand, TriggerEffectCommand},
 };
-
-const SONY_VENDOR: u16 = 0x054c;
-const DUALSENSE_PRODUCT: u16 = 0x0ce6;
-const DUALSENSE_EDGE_PRODUCT: u16 = 0x0df2;
 
 /// Intentional synthetic Guide shortcut. Physical Guide is already carried by
 /// Moonlight's SPECIAL flag; no shortcut is needed for clients that send it.
@@ -75,6 +66,9 @@ pub struct GamepadConfig {
 	pub home_button: HomeButtonConfig,
 	/// Virtual controller family; auto preserves native client features.
 	pub emulation: GamepadEmulation,
+	/// With `auto` emulation, the virtual pad for a controller of unknown type that has a
+	/// gyroscope or an accelerometer. Known controller types keep their own virtual pad.
+	pub motion_profile: MotionProfile,
 }
 
 #[derive(Default, Clone, Copy, Debug, Serialize, Deserialize)]
@@ -87,6 +81,34 @@ pub enum GamepadEmulation {
 	Nintendo,
 }
 
+/// The virtual pad for a client pad of unknown kind that has motion sensors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionProfile {
+	/// Such pads get an Xbox pad, and lose their motion sensors.
+	Off,
+	/// A DualSense (PS5) pad.
+	#[default]
+	Dualsense,
+	/// A DualShock 4 (PS4) pad.
+	Dualshock4,
+	/// A Switch Pro Controller.
+	SwitchPro,
+	/// A Steam Controller (the 2026 model). Only Steam and SDL see it: it has no kernel driver.
+	SteamController,
+}
+
+impl MotionProfile {
+	/// Every value, in the order the web interface offers them.
+	pub const ALL: [Self; 5] = [
+		Self::Off,
+		Self::Dualsense,
+		Self::Dualshock4,
+		Self::SwitchPro,
+		Self::SteamController,
+	];
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, FromRepr)]
 #[repr(u8)]
 pub(crate) enum GamepadKind {
@@ -94,6 +116,7 @@ pub(crate) enum GamepadKind {
 	Xbox = 0x01,
 	PlayStation = 0x02,
 	Nintendo = 0x03,
+	/// A Steam Controller or Steam Deck: an Xbox layout with touchpads and motion sensors.
 	Steam = 0x04,
 }
 
@@ -107,16 +130,16 @@ enum GamepadCapability {
 	_Rumble = 0x02,
 
 	/// Can rumble triggers.
-	_TriggerRumble = 0x04,
+	TriggerRumble = 0x04,
 
 	/// Reports touchpad events.
 	_Touchpad = 0x08,
 
 	/// Can report accelerometer events.
-	_Acceleration = 0x10,
+	Acceleration = 0x10,
 
 	/// Can report gyroscope events.
-	_Gyro = 0x20,
+	Gyro = 0x20,
 
 	/// Reports battery state.
 	_BatteryState = 0x40,
@@ -124,12 +147,16 @@ enum GamepadCapability {
 	// Can set RGB LED state.
 	_RgbLed = 0x80,
 
+	/// Has two touchpads (left and right, such as a Steam Deck); touch events name the touchpad.
+	DualTouchpad = 0x100,
+
 	/// LI_CCAP_DUALSENSE_EDGE; subtype, never a new controller family.
 	DualSenseEdge = 0x200,
 	XboxElite = 0x400,
 	SteamController = 0x800,
 	SteamDeck = 0x1000,
-	XboxEliteSeries2 = 0x2000,
+	/// Refines `XboxElite`; Series 1 and 2 share the virtual Elite Series 2.
+	_XboxEliteSeries2 = 0x2000,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,15 +196,7 @@ impl GamepadInfo {
 	}
 
 	fn is_dualsense_edge(&self) -> bool {
-		self.kind == GamepadKind::PlayStation && self.has_capability(&GamepadCapability::DualSenseEdge)
-	}
-
-	fn playstation_product(&self) -> u16 {
-		if self.is_dualsense_edge() {
-			DUALSENSE_EDGE_PRODUCT
-		} else {
-			DUALSENSE_PRODUCT
-		}
+		self.kind == GamepadKind::PlayStation && self.has_capability(GamepadCapability::DualSenseEdge)
 	}
 
 	pub fn default_for_index(index: u8) -> Self {
@@ -189,91 +208,61 @@ impl GamepadInfo {
 		}
 	}
 
-	fn has_capability(&self, capability: &GamepadCapability) -> bool {
-		(self.capabilities & *capability as u16) != 0
+	fn has_capability(&self, capability: GamepadCapability) -> bool {
+		(self.capabilities & capability as u16) != 0
 	}
 
-	/// The virtual device this arrival produces under `policy`.
-	pub fn virtual_identity(&self, policy: GamepadEmulation) -> VirtualIdentity {
-		match policy {
-			GamepadEmulation::Xbox => VirtualIdentity::Xbox,
-			GamepadEmulation::Nintendo => VirtualIdentity::Switch,
-			GamepadEmulation::Playstation => {
-				if self.is_dualsense_edge() {
-					VirtualIdentity::DualSenseEdge
-				} else {
-					VirtualIdentity::DualSense
+	/// The virtual pad this arrival produces under `config`'s emulation policy and motion
+	/// profile. It decides both creation and whether a slot's device can be reused.
+	pub fn virtual_identity(&self, config: &GamepadConfig) -> VirtualIdentity {
+		let playstation = if self.is_dualsense_edge() {
+			ProfileKind::DualSenseEdge
+		} else {
+			ProfileKind::DualSense
+		};
+		match config.emulation {
+			GamepadEmulation::Xbox => return ProfileKind::XboxOne,
+			GamepadEmulation::Nintendo => return ProfileKind::SwitchPro,
+			GamepadEmulation::Playstation => return playstation,
+			GamepadEmulation::Auto => {},
+		}
+		match self.kind {
+			GamepadKind::Xbox if self.has_capability(GamepadCapability::XboxElite) => ProfileKind::XboxElite,
+			GamepadKind::Xbox => ProfileKind::XboxOne,
+			GamepadKind::PlayStation => playstation,
+			GamepadKind::Nintendo => ProfileKind::SwitchPro,
+			GamepadKind::Steam => match self.capabilities
+				& (GamepadCapability::SteamController as u16 | GamepadCapability::SteamDeck as u16)
+			{
+				0x800 => ProfileKind::SteamControllerClassic,
+				0x1000 => ProfileKind::SteamDeck,
+				// Without a model (upstream Moonlight's Steam Deck) or with contradictory
+				// models: the 2026 Steam Controller, which has every control of both.
+				_ => ProfileKind::SteamController,
+			},
+			GamepadKind::Unknown => {
+				let has_motion = self.has_capability(GamepadCapability::Gyro)
+					|| self.has_capability(GamepadCapability::Acceleration);
+				match config.motion_profile {
+					_ if !has_motion => ProfileKind::XboxOne,
+					MotionProfile::Off => ProfileKind::XboxOne,
+					MotionProfile::Dualsense => ProfileKind::DualSense,
+					MotionProfile::Dualshock4 => ProfileKind::DualShock4,
+					MotionProfile::SwitchPro => ProfileKind::SwitchPro,
+					MotionProfile::SteamController => ProfileKind::SteamController,
 				}
 			},
-			GamepadEmulation::Auto => match self.kind {
-				GamepadKind::Xbox if self.has_capability(&GamepadCapability::XboxElite) => {
-					if self.has_capability(&GamepadCapability::XboxEliteSeries2) {
-						VirtualIdentity::XboxEliteSeries2
-					} else {
-						VirtualIdentity::XboxElite
-					}
-				},
-				GamepadKind::PlayStation => {
-					if self.is_dualsense_edge() {
-						VirtualIdentity::DualSenseEdge
-					} else {
-						VirtualIdentity::DualSense
-					}
-				},
-				GamepadKind::Nintendo => VirtualIdentity::Switch,
-				GamepadKind::Steam => match self.capabilities
-					& (GamepadCapability::SteamController as u16 | GamepadCapability::SteamDeck as u16)
-				{
-					0x800 => VirtualIdentity::SteamController,
-					0x1000 => VirtualIdentity::SteamDeck,
-					// Missing or contradictory metadata must not select native hardware.
-					_ => VirtualIdentity::Xbox,
-				},
-				_ => VirtualIdentity::Xbox,
-			},
 		}
 	}
 }
 
-/// Models that determine native hardware identity and slot recreation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum VirtualIdentity {
-	Xbox,
-	XboxElite,
-	XboxEliteSeries2,
-	DualSense,
-	DualSenseEdge,
-	Switch,
-	SteamController,
-	SteamDeck,
-}
-
-impl VirtualIdentity {
-	pub fn has_motion(self) -> bool {
-		matches!(
-			self,
-			Self::DualSense | Self::DualSenseEdge | Self::SteamController | Self::SteamDeck
-		)
-	}
-
-	fn is_valve(self) -> bool {
-		matches!(self, Self::SteamController | Self::SteamDeck)
-	}
-
-	fn kind(self) -> GamepadKind {
-		match self {
-			Self::Xbox | Self::XboxElite | Self::XboxEliteSeries2 => GamepadKind::Xbox,
-			Self::DualSense | Self::DualSenseEdge => GamepadKind::PlayStation,
-			Self::Switch => GamepadKind::Nintendo,
-			Self::SteamController | Self::SteamDeck => GamepadKind::Steam,
-		}
-	}
-}
+/// The virtual pad models; the model decides native hardware identity and slot recreation.
+pub(crate) type VirtualIdentity = ProfileKind;
 
 /// Operations the gamepad thread applies to a virtual controller.
 ///
-/// Implemented by the Inputtino-backed [`Gamepad`]; tests substitute a
-/// recording device to exercise ownership without uinput/uhid access.
+/// Implemented by the uhid-backed [`Gamepad`]; tests substitute a
+/// recording device to exercise ownership without uhid access.
 pub(crate) trait VirtualGamepad {
 	/// Return every persistent input to rest without removing the device.
 	fn neutralize(&mut self);
@@ -413,10 +402,20 @@ impl GamepadUpdate {
 	}
 }
 
+/// Moonlight's motion types (`LI_MOTION_TYPE_*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum MotionType {
+	/// m/s², gravity included.
+	Acceleration = 0x01,
+	/// Degrees per second.
+	Gyroscope = 0x02,
+}
+
 #[derive(Debug)]
 pub(crate) struct GamepadMotion {
 	pub index: u8,
-	motion_type: JoypadMotionType,
+	motion_type: MotionType,
 	// zero: [u8; 2], // Alignment/reserved
 	x: f32,
 	y: f32,
@@ -445,8 +444,8 @@ impl GamepadMotion {
 		Ok(Self {
 			index: buffer[0],
 			motion_type: match buffer[1] {
-				1 => JoypadMotionType::ACCELERATION,
-				2 => JoypadMotionType::GYROSCOPE,
+				1 => MotionType::Acceleration,
+				2 => MotionType::Gyroscope,
 				_ => {
 					tracing::warn!("Unknown gamepad motion type: {}", buffer[1]);
 					return Err(());
@@ -460,8 +459,8 @@ impl GamepadMotion {
 	}
 }
 
-/// Motion samples are passed to the native device; reject NaN/infinity
-/// instead of relying on float-to-integer conversion behavior there.
+/// Motion samples become the virtual pad's integer sensor values; reject NaN/infinity
+/// instead of relying on float-to-integer saturation.
 fn finite_motion(bytes: [u8; 4]) -> Result<f32, ()> {
 	let value = f32::from_le_bytes(bytes);
 	if !value.is_finite() {
@@ -516,190 +515,127 @@ impl GamepadBattery {
 	}
 }
 
-enum NativeGamepad {
-	Inputtino(Joypad),
-	Valve(valve::ValveGamepad),
+pub(crate) struct Gamepad {
+	/// The virtual pad that buttons, sticks, triggers, touchpad and motion go to.
+	pad: VirtualPad,
+	/// The next touch contact number (7 bits).
+	next_touch_id: u8,
+	/// Where the client's touches go on the virtual pad.
+	touch_layout: TouchLayout,
 }
 
-pub(crate) struct Gamepad {
-	/// The selected native backend, used to inject button presses, stick
-	/// positions, triggers, touchpad events, and motion data.
-	gamepad: NativeGamepad,
-	/// Touchpad contacts currently placed, released when ownership is lost.
-	fingers: std::collections::BTreeSet<u32>,
+/// Where the client's touches go on the virtual pad's touch points ([`virtual_pad::PadState::touch`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TouchLayout {
+	/// The pad has no touch input that Moonlight can fill: the classic Steam Controller, whose
+	/// pads Moonlight sends as the D-pad and right stick.
+	None,
+	/// Each finger (pointer 0 and 1) has its own point on the whole touchpad.
+	Fingers,
+	/// Two touchpads on a pad with one: the left one is the touchpad's left half, the right one
+	/// its right half.
+	Halves,
+	/// The Steam Controller's and Steam Deck's trackpads: point 0 is the right one, point 1 the
+	/// left one. A client with one touchpad has only the right one.
+	Trackpads { dual: bool },
+}
+
+impl TouchLayout {
+	fn new(profile: ProfileKind, dual_touchpad: bool) -> Self {
+		match profile {
+			ProfileKind::SteamController => Self::Trackpads { dual: dual_touchpad },
+			// The Deck's own client always names the touchpad of each touch.
+			ProfileKind::SteamDeck => Self::Trackpads { dual: true },
+			ProfileKind::SteamControllerClassic => Self::None,
+			_ if dual_touchpad => Self::Halves,
+			_ => Self::Fingers,
+		}
+	}
+
+	/// The touch point and the X position for a touch, or `None` to ignore the touch.
+	fn place(self, touch: &GamepadTouch) -> Option<(usize, f32)> {
+		let finger = usize::try_from(touch.pointer_id).ok()?;
+		match self {
+			Self::None => None,
+			Self::Fingers => (finger < 2).then_some((finger, touch.x)),
+			Self::Halves => match touch.touchpad {
+				pad @ (0 | 1) if finger == 0 => Some((usize::from(pad), (f32::from(pad) + touch.x) / 2.0)),
+				_ => None,
+			},
+			Self::Trackpads { dual: true } => match touch.touchpad {
+				0 if finger == 0 => Some((1, touch.x)),
+				1 if finger == 0 => Some((0, touch.x)),
+				_ => None,
+			},
+			Self::Trackpads { dual: false } => (finger == 0).then_some((0, touch.x)),
+		}
+	}
 }
 
 impl Gamepad {
-	/// Create the native device. Its feedback callbacks hold `route`, never a
+	/// Create the virtual pad `kind` for `info`. Its feedback goes to `route`, never to a
 	/// particular peer's channel, so the device can outlive its first owner.
 	///
 	/// `device_tag` (Game Mode only) tags the device for the session's application sandbox:
 	/// its `phys` starts with the tag and its name ends in [`crate::sandbox::NAME_SUFFIX`], so
 	/// the sandbox's device task adds it and the udev rule keeps it from the desktop's user.
-	/// Desktop Mode streams to the desktop, so its devices stay untagged. `uniq` keeps the
-	/// MAC-like form, so the pad's identity (Steam's saved settings, SDL's serial) stays.
+	/// Desktop Mode streams to the desktop, so its devices stay untagged. The pad's address (its
+	/// `uniq`) depends only on its index, so the pad's identity (Steam's saved settings, SDL's
+	/// serial) stays the same across sessions.
 	pub fn new(
 		info: &GamepadInfo,
 		route: FeedbackRoute,
-		policy: GamepadEmulation,
+		kind: ProfileKind,
 		device_tag: Option<&str>,
 	) -> Result<Self, ()> {
-		let phys = device_tag.map(|tag| format!("{tag}{}", info.index));
-		let identity = info.virtual_identity(policy);
-		let kind = identity.kind();
-		tracing::debug!(index = info.index, incoming = ?info.kind, ?policy, virtual_identity = ?identity,
-			edge = info.is_dualsense_edge(), supported_buttons = format_args!("{:#010x}", info.supported_buttons),
+		let mac = [0x00, 0x11, 0x22, 0x33, info.index, 0x00];
+		let address = mac.map(|b| format!("{b:02x}")).join(":");
+		let phys = match device_tag {
+			Some(tag) => format!("{tag}{}", info.index),
+			None => address,
+		};
+		let name = match device_tag {
+			Some(_) if kind.sandbox_suffix() => format!("{}{}", kind.name(), crate::sandbox::NAME_SUFFIX),
+			_ => kind.name().to_string(),
+		};
+
+		let id = u16::from(info.index);
+		let trigger_rumble = info.has_capability(GamepadCapability::TriggerRumble);
+		let on_feedback = move |feedback| {
+			// Only clients that say their pad has trigger motors expect trigger rumble.
+			if matches!(feedback, Feedback::TriggerRumble { .. }) && !trigger_rumble {
+				return;
+			}
+			// Never blocks: the route coalesces what the owner has no room for.
+			route.deliver(feedback_command(id, feedback));
+		};
+		let pad = VirtualPad::new(kind, &name, &phys, mac, on_feedback)
+			.map_err(|e| tracing::warn!("Failed to create gamepad: {e}"))?;
+		tracing::info!(
+			index = info.index,
+			client_kind = ?info.kind,
 			capabilities = format_args!("{:#06x}", info.capabilities),
-			"Creating virtual controller");
-		if identity.is_valve() {
-			return Ok(Self {
-				gamepad: NativeGamepad::Valve(
-					valve::ValveGamepad::new(identity, info.index, route, phys.as_deref())
-						.map_err(|e| tracing::warn!("Failed to create Valve controller: {e}"))?,
-				),
-				fingers: Default::default(),
-			});
-		}
-		let id = format!("00:11:22:33:44:{:02x}", info.index);
-		let phys = phys.as_deref().unwrap_or(id.as_str());
-		let name = |name: &str| match device_tag {
-			Some(_) => format!("{name}{}", crate::sandbox::NAME_SUFFIX),
-			None => name.to_string(),
-		};
-		let definition = match kind {
-			GamepadKind::Unknown | GamepadKind::Steam | GamepadKind::Xbox => DeviceDefinition::new(
-				&name(match identity {
-					VirtualIdentity::XboxElite => "Moonshine Xbox Elite controller",
-					VirtualIdentity::XboxEliteSeries2 => "Moonshine Xbox Elite Series 2 controller",
-					_ => "Moonshine XOne controller",
-				}),
-				0x045e,
-				match identity {
-					VirtualIdentity::XboxElite => 0x02e3,
-					VirtualIdentity::XboxEliteSeries2 => 0x0b00,
-					_ => 0x02dd,
-				},
-				0x0100,
-				phys,
-				id.as_str(),
-			),
-			GamepadKind::PlayStation => DeviceDefinition::new(
-				&name(if info.is_dualsense_edge() {
-					"Moonshine DualSense Edge controller"
-				} else {
-					"Moonshine PS5 controller"
-				}),
-				SONY_VENDOR,
-				info.playstation_product(),
-				0x8111,
-				phys,
-				id.as_str(),
-			),
-			GamepadKind::Nintendo => DeviceDefinition::new(
-				&name("Moonshine Switch controller"),
-				0x057e,
-				0x2009,
-				0x8111,
-				phys,
-				id.as_str(),
-			),
-		};
+			supported_buttons = format_args!("{:#010x}", info.supported_buttons),
+			profile = ?kind,
+			"Gamepad connected."
+		);
 
-		if kind == GamepadKind::PlayStation {
-			tracing::debug!(
-				vendor = format_args!("{SONY_VENDOR:#06x}"),
-				product = format_args!("{:#06x}", info.playstation_product()),
-				"Selected virtual PlayStation identity"
-			);
-		}
-
-		let mut gamepad = match kind {
-			GamepadKind::Unknown | GamepadKind::Steam | GamepadKind::Xbox => Joypad::XboxOne(
-				XboxOneJoypad::new(&definition).map_err(|e| tracing::warn!("Failed to create gamepad: {e}"))?,
-			),
-			GamepadKind::PlayStation => {
-				let mut gamepad =
-					PS5Joypad::new(&definition).map_err(|e| tracing::warn!("Failed to create gamepad: {e}"))?;
-
-				gamepad.set_on_led({
-					let route = route.clone();
-					let index = info.index;
-					move |r, g, b| {
-						route.deliver(FeedbackCommand::SetLed(SetLedCommand {
-							id: index as u16,
-							rgb: (r as u8, g as u8, b as u8),
-						}));
-					}
-				});
-
-				gamepad.set_on_trigger_effect({
-					let route = route.clone();
-					let index = info.index;
-					move |trigger_event_flags, type_left, type_right, left, right| {
-						let left: &[u8; 10] = if let Ok(left) = left.try_into() {
-							left
-						} else {
-							tracing::warn!("Couldn't convert left trigger effect.");
-							return;
-						};
-
-						let right: &[u8; 10] = if let Ok(right) = right.try_into() {
-							right
-						} else {
-							tracing::warn!("Couldn't convert right trigger effect.");
-							return;
-						};
-
-						// tracing::info!("Trigger effect: {:?} {:?} {:?} {:?}", type_left, type_right, left, right);
-
-						route.deliver(FeedbackCommand::TriggerEffect(TriggerEffectCommand {
-							id: index as u16,
-							trigger_event_flags,
-							type_left,
-							type_right,
-							left: left.to_owned(),
-							right: right.to_owned(),
-						}));
-					}
-				});
-
-				// Gyro/accelerometer reports are enabled per owner when the
-				// route is claimed (see `FeedbackRoute::claim`).
-				Joypad::PS5(gamepad)
-			},
-			GamepadKind::Nintendo => Joypad::Switch(
-				SwitchJoypad::new(&definition).map_err(|e| tracing::warn!("Failed to create gamepad: {e}"))?,
-			),
-		};
-
-		gamepad.set_on_rumble({
-			let index = info.index;
-			move |low_frequency, high_frequency| {
-				route.deliver(FeedbackCommand::Rumble(RumbleCommand {
-					id: index as u16,
-					low_frequency: low_frequency as u16,
-					high_frequency: high_frequency as u16,
-				}));
-			}
-		});
-
-		// The sandbox cannot recognize uinput pads by `phys` (inputtino does not set it for them):
-		// tell it their nodes.
+		// The device task recognizes the pad's nodes by their HID `phys`; tell it the nodes too,
+		// in case it cannot read that. The driver makes them shortly after the pad.
 		if let Some(tag) = device_tag {
-			let nodes = match &gamepad {
-				Joypad::XboxOne(pad) => pad.get_nodes().ok(),
-				Joypad::Switch(pad) => pad.get_nodes().ok(),
-				_ => None,
-			};
-			if let Some(nodes) = nodes {
-				let nodes: Vec<String> = nodes.iter().map(|n| n.to_string_lossy().into_owned()).collect();
-				crate::sandbox::announce_nodes(tag, &nodes);
-			}
+			let nodes = pad.nodes_waiter();
+			let tag = tag.to_string();
+			std::thread::spawn(move || {
+				let nodes = nodes();
+				tracing::debug!(?nodes, "Virtual gamepad nodes.");
+				crate::sandbox::announce_nodes(&tag, &nodes);
+			});
 		}
 
 		Ok(Self {
-			gamepad: NativeGamepad::Inputtino(gamepad),
-			fingers: Default::default(),
+			pad,
+			next_touch_id: 0,
+			touch_layout: TouchLayout::new(kind, info.has_capability(GamepadCapability::DualTouchpad)),
 		})
 	}
 }
@@ -709,111 +645,155 @@ impl VirtualGamepad for Gamepad {
 	/// The accelerometer keeps its last (orientation) sample: zero would read
 	/// as free fall rather than rest.
 	fn neutralize(&mut self) {
-		if let NativeGamepad::Valve(valve) = &self.gamepad {
-			valve.neutralize();
-			return;
-		}
-		let NativeGamepad::Inputtino(gamepad) = &self.gamepad else {
-			return;
-		};
-		self.set_pressed(0);
-		gamepad.set_stick(JoypadStickPosition::LS, 0, 0);
-		gamepad.set_stick(JoypadStickPosition::RS, 0, 0);
-		gamepad.set_triggers(0, 0);
-		if let NativeGamepad::Inputtino(Joypad::PS5(gamepad)) = &self.gamepad {
-			for finger in std::mem::take(&mut self.fingers) {
-				gamepad.release_finger(finger);
-			}
-			gamepad.set_motion(JoypadMotionType::GYROSCOPE, 0.0, 0.0, 0.0);
-		}
+		self.pad.update(virtual_pad::PadState::neutralize);
 	}
 
 	fn set_pressed(&self, button_flags: u32) {
-		if let NativeGamepad::Valve(valve) = &self.gamepad {
-			valve.set_pressed(button_flags);
-		}
-		if let NativeGamepad::Inputtino(gamepad) = &self.gamepad {
-			gamepad.set_pressed(button_flags as i32);
-		}
+		self.pad.update(|state| state.buttons = button_flags);
 	}
 
 	/// Apply a gamepad update (sticks, triggers) to the device.
 	fn apply_update(&self, update: &GamepadUpdate) {
-		if let NativeGamepad::Valve(valve) = &self.gamepad {
-			valve.apply_update(update);
-			return;
-		}
-		let NativeGamepad::Inputtino(gamepad) = &self.gamepad else {
-			return;
-		};
-		// Send analog triggers.
-		gamepad.set_stick(JoypadStickPosition::LS, update.left_stick.0, update.left_stick.1);
-		gamepad.set_stick(JoypadStickPosition::RS, update.right_stick.0, update.right_stick.1);
-		gamepad.set_triggers(update.left_trigger as i16, update.right_trigger as i16);
+		self.pad.update(|state| {
+			state.left_stick = update.left_stick;
+			state.right_stick = update.right_stick;
+			state.left_trigger = update.left_trigger;
+			state.right_trigger = update.right_trigger;
+		});
 	}
 
 	fn touch(&mut self, touch: &GamepadTouch) {
-		if let NativeGamepad::Valve(valve) = &self.gamepad {
-			valve.touch(touch);
+		// The touch event types.
+		const DOWN: u8 = 0x01;
+		const UP: u8 = 0x02;
+		const MOVE: u8 = 0x03;
+		const CANCEL: u8 = 0x04;
+		const HOVER_LEAVE: u8 = 0x06;
+		const CANCEL_ALL: u8 = 0x07;
+
+		// The event decides the contact's life, not its pressure: a light touch is a touch.
+		let pressed = match touch.event_type {
+			DOWN | MOVE => true,
+			UP | CANCEL | HOVER_LEAVE => false,
+			CANCEL_ALL => {
+				self.pad
+					.update(|state| state.touch.iter_mut().for_each(|point| point.active = false));
+				return;
+			},
+			// Hover and button-only events do not touch the pad.
+			_ => return,
+		};
+		let Some((slot, x)) = self.touch_layout.place(touch) else {
 			return;
-		}
-		if let NativeGamepad::Inputtino(Joypad::PS5(gamepad)) = &self.gamepad {
-			if touch.pressure > 0.5 {
-				self.fingers.insert(touch.pointer_id);
-				gamepad.place_finger(
-					touch.pointer_id,
-					(touch.x * PS5Joypad::TOUCHPAD_WIDTH as f32) as u16,
-					(touch.y * PS5Joypad::TOUCHPAD_HEIGHT as f32) as u16,
-				);
-			} else {
-				self.fingers.remove(&touch.pointer_id);
-				gamepad.release_finger(touch.pointer_id);
+		};
+		let next_touch_id = &mut self.next_touch_id;
+		self.pad.update(|state| {
+			let point = &mut state.touch[slot];
+			if !pressed {
+				point.active = false;
+				return;
 			}
-		}
+			if !point.active {
+				// A new contact gets a new number.
+				*next_touch_id = (*next_touch_id + 1) & 0x7F;
+				point.id = *next_touch_id;
+			}
+			*point = TouchPoint {
+				id: point.id,
+				active: true,
+				x,
+				y: touch.y,
+				pressure: touch.pressure,
+			};
+		});
 	}
 
 	fn set_motion(&self, motion: &GamepadMotion) {
-		if let NativeGamepad::Valve(valve) = &self.gamepad {
-			valve.set_motion(motion);
-			return;
-		}
-		if let NativeGamepad::Inputtino(Joypad::PS5(gamepad)) = &self.gamepad {
-			gamepad.set_motion(
-				motion.motion_type,
-				motion.x.to_radians(),
-				motion.y.to_radians(),
-				motion.z.to_radians(),
-			);
-		}
+		let values = [motion.x, motion.y, motion.z];
+		self.pad.update(|state| match motion.motion_type {
+			MotionType::Acceleration => state.accel = values,
+			MotionType::Gyroscope => state.gyro = values,
+		});
 	}
 
 	fn set_battery(&self, gamepad_battery: &GamepadBattery) {
-		if let NativeGamepad::Valve(valve) = &self.gamepad {
-			valve.set_battery(gamepad_battery);
-			return;
-		}
-		if let NativeGamepad::Inputtino(Joypad::PS5(gamepad)) = &self.gamepad {
-			let state = match gamepad_battery.battery_state {
-				BatteryState::Discharging => InputtinoBatterState::BATTERY_DISCHARGING,
-				BatteryState::Charging => InputtinoBatterState::BATTERY_CHARGHING,
-				BatteryState::Full => InputtinoBatterState::BATTERY_FULL,
-				BatteryState::NotPresent => return,
-				BatteryState::NotCharging => return,
-				BatteryState::Unknown => return,
-				_ => {
-					tracing::warn!("Unknown battery state: {:?}", gamepad_battery.battery_state);
-					return;
-				},
-			};
+		let battery_state = match gamepad_battery.battery_state {
+			BatteryState::Discharging => virtual_pad::BatteryState::Discharging,
+			BatteryState::Charging => virtual_pad::BatteryState::Charging,
+			BatteryState::Full => virtual_pad::BatteryState::Full,
+			BatteryState::NotPresent | BatteryState::NotCharging | BatteryState::Unknown => return,
+			BatteryState::PercentageUnknown => {
+				tracing::warn!("Unknown battery state: {:?}", gamepad_battery.battery_state);
+				return;
+			},
+		};
+		let percentage = gamepad_battery.battery_percentage;
+		self.pad.update(|state| {
+			state.battery_state = battery_state;
+			if percentage != 0xFF {
+				state.battery_percent = percentage.min(100);
+			}
+		});
+	}
+}
 
-			gamepad.set_battery(state, gamepad_battery.battery_percentage);
-		}
+/// The message to the client for a pad's feedback.
+fn feedback_command(id: u16, feedback: Feedback) -> FeedbackCommand {
+	match feedback {
+		Feedback::Rumble {
+			low_frequency,
+			high_frequency,
+		} => FeedbackCommand::Rumble(RumbleCommand {
+			id,
+			low_frequency,
+			high_frequency,
+		}),
+		Feedback::TriggerRumble { left, right } => {
+			FeedbackCommand::RumbleTriggers(RumbleTriggersCommand { id, left, right })
+		},
+		Feedback::Led { red, green, blue } => FeedbackCommand::SetLed(SetLedCommand {
+			id,
+			rgb: (red, green, blue),
+		}),
+		Feedback::TriggerEffect {
+			flags,
+			type_left,
+			type_right,
+			left,
+			right,
+		} => FeedbackCommand::TriggerEffect(TriggerEffectCommand {
+			id,
+			trigger_event_flags: flags,
+			type_left,
+			type_right,
+			left,
+			right,
+		}),
 	}
 }
 
 #[cfg(test)]
 mod compatibility_tests {
 	use super::*;
+
+	fn auto() -> GamepadConfig {
+		GamepadConfig::default()
+	}
+
+	fn policy(emulation: GamepadEmulation) -> GamepadConfig {
+		GamepadConfig {
+			emulation,
+			..Default::default()
+		}
+	}
+
+	fn info(kind: u8, capabilities: u16) -> GamepadInfo {
+		let mut bytes = vec![0, kind];
+		bytes.extend_from_slice(&capabilities.to_le_bytes());
+		bytes.extend_from_slice(&0u32.to_le_bytes());
+		GamepadInfo::from_bytes(&bytes).unwrap()
+	}
+
 	#[test]
 	fn all_moonlight_controller_kinds_and_future_values_are_accepted() {
 		for raw in [0, 1, 2, 3, 4, 255] {
@@ -828,117 +808,69 @@ mod compatibility_tests {
 		}
 		assert!(GamepadInfo::from_bytes(&[0, 4]).is_err());
 	}
+
 	#[test]
-	fn auto_preserves_native_families_and_forced_policy_overrides_every_kind() {
-		for kind in [
-			GamepadKind::Unknown,
-			GamepadKind::Xbox,
-			GamepadKind::PlayStation,
-			GamepadKind::Nintendo,
-			GamepadKind::Steam,
-		] {
-			assert_eq!(
-				GamepadInfo {
-					kind,
-					..GamepadInfo::default_for_index(0)
-				}
-				.virtual_identity(GamepadEmulation::Xbox)
-				.kind(),
-				GamepadKind::Xbox
-			);
-			assert_eq!(
-				GamepadInfo {
-					kind,
-					..GamepadInfo::default_for_index(0)
-				}
-				.virtual_identity(GamepadEmulation::Playstation)
-				.kind(),
-				GamepadKind::PlayStation
-			);
-			assert_eq!(
-				GamepadInfo {
-					kind,
-					..GamepadInfo::default_for_index(0)
-				}
-				.virtual_identity(GamepadEmulation::Nintendo)
-				.kind(),
-				GamepadKind::Nintendo
-			);
+	fn forced_policy_overrides_every_kind() {
+		for kind in [0, 1, 2, 3, 4, 255] {
+			for caps in [0u16, 0x30, 0x200, 0x400, 0x800, 0x1000, 0xffff] {
+				let info = info(kind, caps);
+				assert_eq!(
+					info.virtual_identity(&policy(GamepadEmulation::Xbox)),
+					ProfileKind::XboxOne
+				);
+				assert_eq!(
+					info.virtual_identity(&policy(GamepadEmulation::Nintendo)),
+					ProfileKind::SwitchPro
+				);
+				let edge = kind == 2 && caps & 0x200 != 0;
+				assert_eq!(
+					info.virtual_identity(&policy(GamepadEmulation::Playstation)),
+					if edge {
+						ProfileKind::DualSenseEdge
+					} else {
+						ProfileKind::DualSense
+					}
+				);
+			}
 		}
-		assert_eq!(
-			GamepadInfo {
-				kind: GamepadKind::PlayStation,
-				..GamepadInfo::default_for_index(0)
-			}
-			.virtual_identity(GamepadEmulation::Auto)
-			.kind(),
-			GamepadKind::PlayStation
-		);
-		assert_eq!(
-			GamepadInfo {
-				kind: GamepadKind::Nintendo,
-				..GamepadInfo::default_for_index(0)
-			}
-			.virtual_identity(GamepadEmulation::Auto)
-			.kind(),
-			GamepadKind::Nintendo
-		);
-		assert_eq!(
-			GamepadInfo {
-				kind: GamepadKind::Steam,
-				..GamepadInfo::default_for_index(0)
-			}
-			.virtual_identity(GamepadEmulation::Auto)
-			.kind(),
-			GamepadKind::Xbox
-		);
-		assert_eq!(
-			GamepadInfo::default_for_index(0)
-				.virtual_identity(GamepadEmulation::Auto)
-				.kind(),
-			GamepadKind::Xbox
-		);
 	}
+
 	#[test]
 	fn edge_identity_requires_playstation_and_explicit_capability() {
 		for kind in [0, 1, 2, 3, 4, 255] {
 			for caps in [0u16, 0xff, 0x100, 0x200, 0xffff] {
-				let mut arrival = [0u8; 8];
-				arrival[1] = kind;
-				arrival[2..4].copy_from_slice(&caps.to_le_bytes());
-				arrival[4..8].copy_from_slice(&0x000f0000u32.to_le_bytes());
-				let info = GamepadInfo::from_bytes(&arrival).unwrap();
+				let info = info(kind, caps);
 				let edge = kind == 2 && caps & 0x200 != 0;
 				assert_eq!(info.is_dualsense_edge(), edge);
-				assert_eq!(info.playstation_product(), if edge { 0x0df2 } else { 0x0ce6 });
-				assert_eq!(
-					info.virtual_identity(GamepadEmulation::Playstation).kind(),
-					GamepadKind::PlayStation
-				);
+				assert_eq!(info.virtual_identity(&auto()) == ProfileKind::DualSenseEdge, edge);
 			}
 		}
 		assert!(!GamepadInfo::default_for_index(0).is_dualsense_edge());
 	}
 
+	/// Auto keeps the client's model, from its family and subtype bits, never from its buttons.
 	#[test]
 	fn explicit_models_preserve_auto_identity_without_button_count_heuristics() {
-		use VirtualIdentity::*;
+		use ProfileKind::*;
 		for (kind, caps, model) in [
-			(1, 0, Xbox),
+			(1, 0, XboxOne),
+			(1, 0x30, XboxOne),
 			(1, 0x400, XboxElite),
-			(1, 0x2400, XboxEliteSeries2),
-			(1, 0x2000, Xbox),
+			(1, 0x2400, XboxElite),
+			(1, 0x2000, XboxOne),
+			(1, 0x1800, XboxOne),
 			(2, 0, DualSense),
 			(2, 0x200, DualSenseEdge),
-			(3, 0, Switch),
-			(4, 0x800, SteamController),
-			(4, 0x1000, SteamDeck),
-			(4, 0, Xbox),
-			(4, 0x1800, Xbox),
-			(255, 0xffff, Xbox),
-			(1, 0x1800, Xbox),
-			(4, 0x200, Xbox),
 			(2, 0x2400, DualSense),
+			(3, 0, SwitchPro),
+			(3, 0x30, SwitchPro),
+			(4, 0x800, SteamControllerClassic),
+			(4, 0x1000, SteamDeck),
+			(4, 0, SteamController),
+			(4, 0x1800, SteamController),
+			(4, 0x200, SteamController),
+			(255, 0xffcf, XboxOne),
+			(255, 0xffff, DualSense),
 		] {
 			for buttons in [0u32, 0xf0000] {
 				let mut packet = [0u8; 8];
@@ -946,18 +878,39 @@ mod compatibility_tests {
 				packet[2..4].copy_from_slice(&(caps as u16).to_le_bytes());
 				packet[4..8].copy_from_slice(&buttons.to_le_bytes());
 				let info = GamepadInfo::from_bytes(&packet).unwrap();
-				assert_eq!(info.virtual_identity(GamepadEmulation::Auto), model);
-				assert_eq!(info.virtual_identity(GamepadEmulation::Xbox), Xbox);
-				assert_eq!(info.virtual_identity(GamepadEmulation::Nintendo), Switch);
-				assert_eq!(
-					info.virtual_identity(GamepadEmulation::Playstation),
-					if model == DualSenseEdge {
-						DualSenseEdge
-					} else {
-						DualSense
-					}
-				);
+				assert_eq!(info.virtual_identity(&auto()), model, "kind {kind}, caps {caps:#x}");
 			}
+		}
+	}
+
+	#[test]
+	fn motion_profile_applies_only_to_unknown_pads_with_motion() {
+		const GYRO: u16 = GamepadCapability::Gyro as u16;
+		const ACCEL: u16 = GamepadCapability::Acceleration as u16;
+		let with = |motion_profile| GamepadConfig {
+			motion_profile,
+			..Default::default()
+		};
+		for (profile, expected) in [
+			(MotionProfile::Off, ProfileKind::XboxOne),
+			(MotionProfile::Dualsense, ProfileKind::DualSense),
+			(MotionProfile::Dualshock4, ProfileKind::DualShock4),
+			(MotionProfile::SwitchPro, ProfileKind::SwitchPro),
+			(MotionProfile::SteamController, ProfileKind::SteamController),
+		] {
+			assert_eq!(info(0, GYRO).virtual_identity(&with(profile)), expected);
+			assert_eq!(info(0, ACCEL).virtual_identity(&with(profile)), expected);
+			// Without sensors, an Xbox pad; known kinds keep their own pad.
+			assert_eq!(info(0, 0).virtual_identity(&with(profile)), ProfileKind::XboxOne);
+			assert_eq!(info(1, GYRO).virtual_identity(&with(profile)), ProfileKind::XboxOne);
+			assert_eq!(info(3, GYRO).virtual_identity(&with(profile)), ProfileKind::SwitchPro);
+			// A forced policy wins.
+			let forced = GamepadConfig {
+				emulation: GamepadEmulation::Xbox,
+				motion_profile: profile,
+				..Default::default()
+			};
+			assert_eq!(info(0, GYRO).virtual_identity(&forced), ProfileKind::XboxOne);
 		}
 	}
 
@@ -980,6 +933,43 @@ mod compatibility_tests {
 			let cancelled = GamepadTouch::from_bytes(&bytes).unwrap();
 			assert_eq!(cancelled.pressure, 0.0);
 		}
+	}
+
+	fn touch(touchpad: u8, pointer_id: u32, x: f32) -> GamepadTouch {
+		let mut bytes = vec![0, 0x01, 0, touchpad];
+		bytes.extend(pointer_id.to_le_bytes());
+		for value in [x, 0.5, 1.0f32] {
+			bytes.extend(value.to_le_bytes());
+		}
+		GamepadTouch::from_bytes(&bytes).unwrap()
+	}
+
+	#[test]
+	fn touch_layouts() {
+		// One touchpad: each finger has its own point.
+		let fingers = TouchLayout::new(ProfileKind::DualSense, false);
+		assert_eq!(fingers.place(&touch(0, 1, 0.25)), Some((1, 0.25)));
+		assert_eq!(fingers.place(&touch(0, 2, 0.25)), None);
+		// Two touchpads on a DualSense: the halves of its touchpad.
+		let halves = TouchLayout::new(ProfileKind::DualSenseEdge, true);
+		assert_eq!(halves.place(&touch(0, 0, 0.5)), Some((0, 0.25)));
+		assert_eq!(halves.place(&touch(1, 0, 0.5)), Some((1, 0.75)));
+		// A Steam Controller: the left touchpad is point 1, the right one point 0.
+		let trackpads = TouchLayout::new(ProfileKind::SteamController, true);
+		assert_eq!(trackpads.place(&touch(0, 0, 0.5)), Some((1, 0.5)));
+		assert_eq!(trackpads.place(&touch(1, 0, 0.5)), Some((0, 0.5)));
+		// With one touchpad, it is the right trackpad.
+		let right = TouchLayout::new(ProfileKind::SteamController, false);
+		assert_eq!(right.place(&touch(0, 0, 0.5)), Some((0, 0.5)));
+		assert_eq!(right.place(&touch(0, 1, 0.5)), None);
+		// The Deck keeps its two pads apart even without the dual-touchpad capability.
+		let deck = TouchLayout::new(ProfileKind::SteamDeck, false);
+		assert_eq!(deck.place(&touch(0, 0, 0.5)), Some((1, 0.5)));
+		assert_eq!(deck.place(&touch(1, 0, 0.5)), Some((0, 0.5)));
+		assert_eq!(deck.place(&touch(2, 0, 0.5)), None);
+		// No invented classic touch.
+		let classic = TouchLayout::new(ProfileKind::SteamControllerClassic, true);
+		assert_eq!(classic.place(&touch(0, 0, 0.5)), None);
 	}
 
 	#[test]
@@ -1045,23 +1035,52 @@ mod compatibility_tests {
 	fn configuration_defaults_and_invalid_policies() {
 		let config: GamepadConfig = toml::from_str("").unwrap();
 		assert!(matches!(config.emulation, GamepadEmulation::Auto));
+		assert_eq!(config.motion_profile, MotionProfile::Dualsense);
 		for value in ["auto", "xbox", "playstation", "nintendo"] {
 			assert!(toml::from_str::<GamepadConfig>(&format!("emulation = \"{value}\"")).is_ok());
 		}
 		assert!(toml::from_str::<GamepadConfig>("emulation = \"invalid\"").is_err());
+		for (value, expected) in [
+			("off", MotionProfile::Off),
+			("dualsense", MotionProfile::Dualsense),
+			("dualshock4", MotionProfile::Dualshock4),
+			("switch_pro", MotionProfile::SwitchPro),
+			("steam_controller", MotionProfile::SteamController),
+		] {
+			let config: GamepadConfig = toml::from_str(&format!("motion_profile = \"{value}\"")).unwrap();
+			assert_eq!(config.motion_profile, expected);
+		}
+		assert!(toml::from_str::<GamepadConfig>("motion_profile = \"invalid\"").is_err());
 	}
 
-	/// Review 2026-10-05 STAB-005 through the production wrapper on real
-	/// devices: sixteen DualSense (UHID) slots plus Xbox and Switch (uinput)
-	/// pads receive input while their native threads run, then are destroyed. Native threads
-	/// are joined, so each destruction is prompt and the process returns to
-	/// its thread count. `MOONSHINE_TEST_DEVICES=1 cargo test -p moonshine-core
-	/// native_devices_join -- --ignored --nocapture`
-	/// Game Mode's pads carry the session's sandbox tag: the uinput pads (Xbox, Switch) by their
-	/// name, the HID pads (DualSense, Steam Deck) by their HID `phys`, which the sandbox's device
-	/// task and the isolation udev rule match. Desktop Mode's pads stay untagged.
 	#[test]
-	#[ignore = "needs /dev/uhid and /dev/uinput access: MOONSHINE_TEST_DEVICES=1"]
+	fn feedback_becomes_the_client_message() {
+		assert_eq!(
+			feedback_command(3, Feedback::TriggerRumble { left: 1, right: 2 }),
+			FeedbackCommand::RumbleTriggers(RumbleTriggersCommand {
+				id: 3,
+				left: 1,
+				right: 2
+			})
+		);
+		assert_eq!(
+			feedback_command(
+				4,
+				Feedback::Led {
+					red: 1,
+					green: 2,
+					blue: 3
+				}
+			),
+			FeedbackCommand::SetLed(SetLedCommand { id: 4, rgb: (1, 2, 3) })
+		);
+	}
+
+	/// Game Mode's pads carry the session's sandbox tag in their HID `phys`, which the sandbox's
+	/// device task and the isolation udev rule match; Desktop Mode's pads stay untagged.
+	/// `MOONSHINE_TEST_DEVICES=1 cargo test -p moonshine-core game_mode_pads -- --ignored --nocapture`
+	#[test]
+	#[ignore = "needs /dev/uhid access: MOONSHINE_TEST_DEVICES=1"]
 	fn game_mode_pads_are_tagged_for_the_sandbox() {
 		use super::super::ownership::FeedbackRoute;
 		use std::sync::Arc;
@@ -1070,65 +1089,63 @@ mod compatibility_tests {
 			"set MOONSHINE_TEST_DEVICES=1"
 		);
 		let tag = format!("moonshine/pyroshine-test-{}/", std::process::id());
-		let runtime = tokio::runtime::Builder::new_current_thread()
-			.enable_all()
-			.build()
-			.unwrap();
-		let local = tokio::task::LocalSet::new();
-		local.block_on(&runtime, async {
-			let create = |index: u8, kind: u8, capabilities: u16, tag: Option<&str>| {
-				let [low, high] = capabilities.to_le_bytes();
-				let info = GamepadInfo::from_bytes(&[index, kind, low, high, 0, 0, 0, 0]).unwrap();
-				let route = FeedbackRoute::new(index, true, Arc::new(tokio::sync::Notify::new()));
-				Gamepad::new(&info, route, GamepadEmulation::Auto, tag).expect("device creation")
-			};
-			// Xbox, DualSense, Switch, Steam Deck; and an untagged Xbox pad (Desktop Mode).
-			let pads = [
-				create(0, 1, 0, Some(&tag)),
-				create(1, 2, 0, Some(&tag)),
-				create(2, 3, 0, Some(&tag)),
-				create(3, 4, 0x1000, Some(&tag)),
-				create(4, 1, 0, None),
-			];
-			tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-			let read = |path: std::path::PathBuf| std::fs::read_to_string(path).unwrap_or_default();
-			let names: Vec<String> = std::fs::read_dir("/sys/class/input")
-				.unwrap()
-				.filter_map(Result::ok)
-				.map(|entry| read(entry.path().join("name")).trim().to_string())
-				.filter(|name| !name.is_empty())
-				.collect();
-			// The HID devices themselves: a driver (and so a hidraw node) may bind later.
-			let hid_phys: Vec<String> = std::fs::read_dir("/sys/bus/hid/devices")
-				.unwrap()
-				.filter_map(Result::ok)
-				.filter_map(|entry| {
-					read(entry.path().join("uevent"))
-						.lines()
-						.find_map(|line| line.strip_prefix("HID_PHYS=").map(str::to_string))
-				})
-				.collect();
-			eprintln!("names: {names:?}\nHID phys: {hid_phys:?}");
-			for name in [
-				"Moonshine XOne controller (sandbox)",
-				"Moonshine Switch controller (sandbox)",
-			] {
-				assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
-			}
-			for index in [1, 3] {
-				let phys = format!("{tag}{index}");
-				assert!(hid_phys.contains(&phys), "{phys} in {hid_phys:?}");
-			}
-			assert!(
-				names.iter().any(|n| n == "Moonshine XOne controller"),
-				"the untagged pad keeps its name: {names:?}"
-			);
-			drop(pads);
-		});
+		let create = |index: u8, kind: u8, capabilities: u16, tag: Option<&str>| {
+			let [low, high] = capabilities.to_le_bytes();
+			let info = GamepadInfo::from_bytes(&[index, kind, low, high, 0, 0, 0, 0]).unwrap();
+			let route = FeedbackRoute::new(index, true, Arc::new(tokio::sync::Notify::new()));
+			let identity = info.virtual_identity(&GamepadConfig::default());
+			Gamepad::new(&info, route, identity, tag).expect("device creation")
+		};
+		// Xbox, DualSense, Switch, Steam Deck, Elite, Edge; and an untagged Xbox pad (Desktop Mode).
+		let pads = [
+			create(0, 1, 0, Some(&tag)),
+			create(1, 2, 0, Some(&tag)),
+			create(2, 3, 0, Some(&tag)),
+			create(3, 4, 0x1000, Some(&tag)),
+			create(4, 1, 0x2400, Some(&tag)),
+			create(5, 2, 0x200, Some(&tag)),
+			create(6, 1, 0, None),
+		];
+		std::thread::sleep(std::time::Duration::from_millis(1000));
+		let read = |path: std::path::PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+		let names: Vec<String> = std::fs::read_dir("/sys/class/input")
+			.unwrap()
+			.filter_map(Result::ok)
+			.map(|entry| read(entry.path().join("name")).trim().to_string())
+			.filter(|name| !name.is_empty())
+			.collect();
+		let hid_phys: Vec<String> = std::fs::read_dir("/sys/bus/hid/devices")
+			.unwrap()
+			.filter_map(Result::ok)
+			.filter_map(|entry| {
+				read(entry.path().join("uevent"))
+					.lines()
+					.find_map(|line| line.strip_prefix("HID_PHYS=").map(str::to_string))
+			})
+			.collect();
+		eprintln!("names: {names:?}\nHID phys: {hid_phys:?}");
+		for index in 0..6 {
+			let phys = format!("{tag}{index}");
+			assert!(hid_phys.contains(&phys), "{phys} in {hid_phys:?}");
+		}
+		assert!(
+			names.iter().any(|n| n == "Moonshine XOne controller (sandbox)"),
+			"tagged pads carry the suffix: {names:?}"
+		);
+		assert!(
+			names.iter().any(|n| n == "Moonshine XOne controller"),
+			"the untagged pad keeps its name: {names:?}"
+		);
+		drop(pads);
 	}
 
+	/// Review 2026-10-05 STAB-005 through the production wrapper on real devices: sixteen
+	/// DualSense slots plus Xbox, Switch and Steam Deck pads receive input while their threads
+	/// run, then are destroyed. Each pad's thread is joined, so each destruction is prompt and the
+	/// process returns to its thread count.
+	/// `MOONSHINE_TEST_DEVICES=1 cargo test -p moonshine-core native_devices_join -- --ignored --nocapture`
 	#[test]
-	#[ignore = "needs /dev/uhid and /dev/uinput access: MOONSHINE_TEST_DEVICES=1"]
+	#[ignore = "needs /dev/uhid access: MOONSHINE_TEST_DEVICES=1"]
 	fn native_devices_join_their_threads_on_destruction() {
 		use super::super::ownership::FeedbackRoute;
 		use std::sync::Arc;
@@ -1141,13 +1158,17 @@ mod compatibility_tests {
 		let baseline = threads();
 		for round in 0..3 {
 			let mut pads = Vec::new();
-			for (index, kind) in (0..16u8).map(|index| (index, 2u8)).chain([(0, 1), (1, 3)]) {
-				let info = GamepadInfo::from_bytes(&[index, kind, 0xff, 0, 0, 0, 0, 0]).unwrap();
+			for (index, kind, caps) in
+				(0..16u8)
+					.map(|index| (index, 2u8, 0xffu16))
+					.chain([(0, 1, 0), (1, 3, 0), (2, 4, 0x1000)])
+			{
+				let [low, high] = caps.to_le_bytes();
+				let info = GamepadInfo::from_bytes(&[index, kind, low, high, 0, 0, 0, 0]).unwrap();
 				let route = FeedbackRoute::new(index, true, Arc::new(tokio::sync::Notify::new()));
-				pads.push(Gamepad::new(&info, route, GamepadEmulation::Auto, None).expect("device creation"));
+				let identity = info.virtual_identity(&GamepadConfig::default());
+				pads.push(Gamepad::new(&info, route, identity, None).expect("device creation"));
 			}
-			// The gamepad thread is the only Rust caller; native report and event
-			// threads run concurrently with it.
 			for buttons in 0..200u32 {
 				for pad in &pads {
 					pad.set_pressed(buttons & 0xffff);
@@ -1156,17 +1177,13 @@ mod compatibility_tests {
 			let started = Instant::now();
 			drop(pads);
 			let elapsed = started.elapsed();
-			eprintln!("round {round}: destroyed 18 devices in {elapsed:?}");
-			assert!(elapsed < Duration::from_secs(2), "destruction waited on native threads");
+			eprintln!("round {round}: destroyed 19 devices in {elapsed:?}");
+			assert!(elapsed < Duration::from_secs(2), "destruction waited on pad threads");
 			let deadline = Instant::now() + Duration::from_millis(500);
 			while threads() != baseline && Instant::now() < deadline {
 				std::thread::sleep(Duration::from_millis(5));
 			}
-			assert_eq!(
-				threads(),
-				baseline,
-				"round {round}: native threads outlived their devices"
-			);
+			assert_eq!(threads(), baseline, "round {round}: pad threads outlived their devices");
 		}
 	}
 }

@@ -2,8 +2,9 @@
 
 Set `[stream.control.gamepad] emulation = "auto"` to preserve supported native
 controller models reported by Pyrolight. Install matching Pyrolight and
-moonlight-common-c changes with the host. The host needs its existing uinput,
-UHID and hidraw permissions; see [installation](INSTALLATION.md).
+moonlight-common-c changes with the host. Every virtual controller is a uhid
+device that a kernel HID driver binds, so the host needs `/dev/uhid` and hidraw
+access; see [installation](INSTALLATION.md).
 
 Native Steam recognition and physical USB/Bluetooth behavior require acceptance
 on a real host. Automated report tests establish mapping and lifetime contracts,
@@ -13,26 +14,32 @@ not Steam's recognition. Valve exposes a subset of firmware features, as below.
 
 | Physical model / client detection | Wire family / subtype | Host virtual identity | Extra controls | Motion | Touch | Feedback / limits |
 | --- | --- | --- | --- | --- | --- | --- |
-| Generic Xbox / SDL Xbox family | Xbox / none | uinput `045e:02dd` | None | No | No | Rumble; trigger rumble has no host backend |
-| Elite Series 1 / Microsoft `02e3` | Xbox / Elite | uinput `045e:02e3` | Four grip keys | No | No | Rumble; depends on SDL firmware/profile exposing paddles |
-| Elite Series 2 / Microsoft `0b00`, `0b05`, `0b22` | Xbox / Elite + Series 2 | uinput `045e:0b00` | Four grip keys | No | No | Rumble; Steam Elite recognition unverified |
-| Classic Steam Controller / Valve `1101`, `1102`, `1105`, `1106`, `1142` | Steam / classic | USB UHID `28de:1102` | Two rear grips | Gyro/accel when SDL exposes them | No physical contact API in audited SDL builds | Classic SDL rumble is unsupported; pulse haptics unsupported |
-| Steam Deck built-in / Valve `1205` | Steam / Deck | USB UHID `28de:1205` | Four rear buttons; QAM | Gyro/accel when SDL exposes them | Two pads with audited SDL3 + sdl2-compat; none with native SDL2 | Native simple rumble forwarded; pulse waveforms unsupported; no controller battery report |
-| DualSense / SDL PlayStation family | PS / none | Bluetooth UHID `054c:0ce6` | Existing ordinary controls | Existing backend | Existing backend | Existing rumble, LED, adaptive triggers, battery |
-| DualSense Edge / Sony `054c:0df2` | PS / Edge | Bluetooth UHID `054c:0df2` | Four native Edge controls | Existing backend | Existing backend | Existing rumble, LED, adaptive triggers, battery |
-| Nintendo / SDL Nintendo family | Nintendo / none | uinput `057e:2009` | Existing ordinary controls | No host motion backend | No | Existing rumble |
+| Generic Xbox / SDL Xbox family | Xbox / none | Bluetooth uhid `045e:0b20` (`hid-microsoft`) | None | No | No | Rumble and trigger rumble |
+| Elite Series 1 / Microsoft `02e3` | Xbox / Elite | Bluetooth uhid `045e:0b22`, Elite Series 2 | Four paddles | No | No | Rumble and trigger rumble; paddles depend on SDL firmware/profile exposing them |
+| Elite Series 2 / Microsoft `0b00`, `0b05`, `0b22` | Xbox / Elite + Series 2 | Bluetooth uhid `045e:0b22` | Four paddles | No | No | Rumble and trigger rumble; Steam Elite recognition unverified |
+| Classic Steam Controller / Valve `1101`, `1102`, `1105`, `1106`, `1142` | Steam / classic | USB uhid `28de:1102` (`hid-steam`) | Two rear grips | Gyro/accel when SDL exposes them | No physical contact API in audited SDL builds | Classic SDL rumble is unsupported; pulse haptics unsupported |
+| Steam Deck built-in / Valve `1205` | Steam / Deck | USB uhid `28de:1205` (`hid-steam`) | Four rear buttons; QAM | Gyro/accel when SDL exposes them | Two pads with audited SDL3 + sdl2-compat; none with native SDL2 | Native simple rumble forwarded; pulse waveforms unsupported; no controller battery report |
+| Steam family without a model (upstream Moonlight's Deck) | Steam / none or both | USB uhid `28de:1302`, the 2026 Steam Controller (hidraw only) | Four rear buttons | Gyro/accel | Two trackpads | Rumble |
+| DualSense / SDL PlayStation family | PS / none | Bluetooth uhid `054c:0ce6` (`hid-playstation`) | None | Yes | Yes | Rumble, LED, adaptive triggers, battery |
+| DualSense Edge / Sony `054c:0df2` | PS / Edge | Bluetooth uhid `054c:0df2` | Four native Edge controls | Yes | Yes | Rumble, LED, adaptive triggers, battery |
+| Nintendo / SDL Nintendo family | Nintendo / none | USB uhid `057e:2009` (`hid-nintendo`) | None | Yes | No | Rumble |
+| Unknown family with motion | none | The `motion_profile` pad (DualSense by default) | None | Yes | Per pad | Per pad |
 
 All rows still require physical regression checks. SDL sensors, battery,
 rumble and touch capabilities are queried per opened device, never assumed from
 its model. A mapping lacking paddles cannot be repaired by host identity metadata.
 Elite onboard profiles can suppress independent paddle events in SDL; use an
-unmapped hardware profile when testing. Series 1 has no Bluetooth transport.
-The GIP keyboard PID `0b02` is deliberately excluded.
+unmapped hardware profile when testing. Both Elite generations become an Elite
+Series 2 over Bluetooth LE: Linux has no uhid-compatible Series 1 transport, and
+SDL reads the paddles from the Series 2 Bluetooth report. The GIP keyboard PID
+`0b02` is deliberately excluded.
 
 Explicit `xbox` always selects generic Xbox, including for Elite/Valve/Edge.
-Explicit `nintendo` selects Switch. Explicit `playstation` retains existing
-DualSense behavior, including Edge when the incoming PS model explicitly says
-Edge. Changing the emulation setting requires restarting the host.
+Explicit `nintendo` selects Switch. Explicit `playstation` selects DualSense,
+including Edge when the incoming PS model explicitly says Edge. In `auto`, a pad
+of unknown family that reports motion becomes the `motion_profile` pad (`off`
+keeps it an Xbox pad). Changing the emulation setting requires restarting the
+host.
 
 ## Client and protocol
 
@@ -60,8 +67,9 @@ Controller touchpad index is at payload byte 3, after reserved byte 2.
 New client → old host: unknown subtype bits are ignored; ordinary controls use
 that host's existing family policy (usually Xbox for Valve). Old client → new
 host: no subtype means generic family behavior, including Xbox for Valve. The
-host never guesses Elite, Edge or Deck from supported buttons. Contradictory
-Valve subtype bits select the compatibility device. Unknown future bits do not
+host never guesses Elite, Edge or Deck from supported buttons. A Steam pad with
+no or contradictory Valve subtype bits becomes the 2026 Steam Controller, which
+has every control of both. Unknown future bits do not
 change recognized models. This is an optional fork extension; upstream clients
 remain supported without gaining model preservation they do not advertise.
 
@@ -80,40 +88,49 @@ wireless-battery device. No voltage or charging data is synthesized.
 
 ## Host identities, mapping and lifetime
 
-`VirtualIdentity` models Xbox, both Elite generations, DualSense, Edge, Switch,
-classic Steam and Deck. It drives both creation and slot comparison. Different
-models destroy the previous device before reusing the slot; identical models
-reuse it. Supported-button/capability changes unrelated to hardware identity
-update arrival metadata without unplugging it.
+`VirtualIdentity` (`ProfileKind` in `control/input/virtual_pad/`) models
+generic Xbox, Elite, DualSense, Edge, DualShock 4, Switch Pro, the 2026 Steam
+Controller, classic Steam and Deck. It drives both creation and slot
+comparison. Different models destroy the previous device before reusing the
+slot; identical models reuse it. Supported-button/capability changes unrelated
+to hardware identity update arrival metadata without unplugging it.
 
-| SDL / Moonlight | Xbox Elite evdev | Classic Valve report | Deck Valve report |
+| SDL / Moonlight | Xbox Elite report | Classic Valve report | Deck Valve report |
 | --- | --- | --- | --- |
-| PADDLE1 | BTN_GRIPR, upper right | Right grip, byte 10 bit 0 | R4, byte 13 bit 2 |
-| PADDLE2 | BTN_GRIPL, upper left | Left grip, byte 9 bit 7 | L4, byte 13 bit 1 |
-| PADDLE3 | BTN_GRIPR2, lower right | Unused | R5, byte 10 bit 0 |
-| PADDLE4 | BTN_GRIPL2, lower left | Unused | L5, byte 9 bit 7 |
+| PADDLE1 | Byte 19 bit 0, upper right | Right grip, byte 10 bit 0 | R4, byte 13 bit 2 |
+| PADDLE2 | Byte 19 bit 1, upper left | Left grip, byte 9 bit 7 | L4, byte 13 bit 1 |
+| PADDLE3 | Byte 19 bit 2, lower right | Unused | R5, byte 10 bit 0 |
+| PADDLE4 | Byte 19 bit 3, lower left | Unused | L5, byte 9 bit 7 |
 
-Elite's Inputtino uinput extension reproduces the Linux xpad evdev identity and
-capabilities. It retains standard axes, analog triggers, Guide and force
-feedback. It creates no Xbox HID/GIP device. Steam's proprietary recognition
-must be evaluated separately; a passing evdev test is not proof of Elite
-recognition. See [local patch maintenance](../vendor/inputtino/LOCAL_CHANGES.md).
+Each pad is a `VirtualPad`: a uhid device with the model's HID descriptor and
+reports, written by one `virtual-pad` thread that also answers the kernel's
+feature, output and set-report requests. Pad state is kept in Moonlight units
+(m/s², deg/s, SDL axes) and each profile converts it to its native report.
 
-The shared Valve backend lives in `gamepad/valve.rs` in the host adapter,
-outside Inputtino's unchanged public Rust API. It creates a vendor HID application
-collection with native Valve USB input and feature reports. Classic uses state
-message 1, Deck state message 9. This is actual report generation, not an Xbox
-backend with Valve VID/PID substituted. It supplies a stable per-slot serial,
+The Elite pad is the generic Xbox Bluetooth descriptor with the Series 2 report
+(20 bytes, the profile at byte 17 left at 0, paddles at byte 19). Its first
+button field declares 16 buttons, so SDL 3.4 uses its raw Elite parser, which
+reads the paddles, rather than the descriptor-based one, which does not.
+`hid-microsoft` binds `0b22` with force feedback. Steam's own recognition must
+be evaluated separately; a passing evdev test is not proof of Elite
+recognition.
+
+The Valve pads (`steam_native.rs`) create a vendor HID application collection
+with native Valve USB input and feature reports. Classic uses state message 1,
+Deck state message 9. This is actual report generation, not an Xbox backend
+with Valve VID/PID substituted. It supplies a stable per-slot serial,
 model/update-period attributes, settings read/write and native simple-rumble
 command handling. Unsupported calibration, firmware, pulse or waveform requests
-return an error; no physical calibration or quaternion is invented.
+return an error; no physical calibration or quaternion is invented. Their names
+are Valve's own (`Steam Controller`, `Steam Deck`) without the sandbox suffix;
+the sandbox still recognizes them by their HID `phys` tag.
 
-Input writes are nonblocking and stack-only. Feature requests and regular
-reports (4 ms for Deck, 10 ms for classic, matching advertised reader intervals)
-run in one local Tokio task on the existing gamepad runtime, without
-native threads. The task aborts on teardown and UHID_DESTROY is sent synchronously
-before slot reuse. Feedback uses the owner-switchable route; after revocation,
-feedback cannot be sent to another peer until that peer claims the device.
+Reports go out every 4 ms for Deck and 10 ms for classic, matching the
+advertised reader intervals, and immediately on a state change. The pad's
+destructor stops and joins its thread, then sends `UHID_DESTROY`, before slot
+reuse. Feedback uses the owner-switchable route and never blocks the pad's
+thread; after revocation, feedback cannot be sent to another peer until that
+peer claims the device.
 
 Classic left axes multiplex stick and normalized D-pad state in native reports.
 D-pad directions reconstruct directional pad positions, not physical trackpad
@@ -140,16 +157,15 @@ destroys all devices. Home shortcuts preserve extended bits through timers.
 
 The report and event contracts are grounded in authoritative implementations:
 
-- [Linux xpad](https://github.com/torvalds/linux/blob/master/drivers/input/joystick/xpad.c): Elite identities, native grip capabilities and paddle order.
+- [Linux hid-microsoft](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-microsoft.c): Xbox Bluetooth identities and force feedback.
+- [Linux hid-playstation](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-playstation.c), [hid-nintendo](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-nintendo.c): DualSense/Edge/DualShock 4 and Switch Pro reports.
 - [Linux hid-steam](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-steam.c): controller interface selection, state layouts, feature/serial commands and rumble.
 - [SDL2 USB IDs](https://github.com/libsdl-org/SDL/blob/SDL2/src/joystick/usb_ids.h) and [controller list](https://github.com/libsdl-org/SDL/blob/SDL2/src/joystick/controller_list.h): transport identities.
 - [SDL2 normalized mappings](https://github.com/libsdl-org/SDL/blob/SDL2/src/joystick/SDL_gamecontroller.c), [Xbox HIDAPI](https://github.com/libsdl-org/SDL/blob/SDL2/src/joystick/hidapi/SDL_hidapi_xboxone.c), [classic Steam HIDAPI](https://github.com/libsdl-org/SDL/blob/SDL2/src/joystick/hidapi/SDL_hidapi_steam.c), [Deck HIDAPI](https://github.com/libsdl-org/SDL/blob/SDL2/src/joystick/hidapi/SDL_hidapi_steamdeck.c): input availability and profile limits.
-- [Pinned SDL3 Deck driver](https://github.com/libsdl-org/SDL/blob/release-3.4.18/src/joystick/hidapi/SDL_hidapi_steamdeck.c) and [classic driver](https://github.com/libsdl-org/SDL/blob/release-3.4.18/src/joystick/hidapi/SDL_hidapi_steam.c): runtime-specific touch/feedback support.
-- [Inputtino pinned source](https://github.com/games-on-whales/inputtino/tree/d28ec79eb63324e68d73a7de22bcb5ff0a6f6bf8): uinput/PS5 architecture; upstream HEAD still matches this pin when inspected.
+- [Pinned SDL3 Deck driver](https://github.com/libsdl-org/SDL/blob/release-3.4.18/src/joystick/hidapi/SDL_hidapi_steamdeck.c), [classic driver](https://github.com/libsdl-org/SDL/blob/release-3.4.18/src/joystick/hidapi/SDL_hidapi_steam.c) and [Xbox driver](https://github.com/libsdl-org/SDL/blob/release-3.4.18/src/joystick/hidapi/SDL_hidapi_xboxone.c): runtime-specific touch, paddle and feedback support.
 
-Compare local Inputtino changes with upstream before updating; preserve the
-workspace's patch of only inputtino-sys and the existing Nix source inclusion.
-The Valve adapter has no new dependency or packaging permission requirement.
+The virtual pads need no library or packaging beyond the `uhid` module and the
+device rules.
 
 ## Validation
 
@@ -158,18 +174,25 @@ The Valve adapter has no new dependency or packaging permission requirement.
 Run the workspace checks in [CONTRIBUTING](../CONTRIBUTING.md#validation), including
 locked build/test/clippy and fmt. Input tests include model/fallback policies,
 wire decoding, same-slot replacement, owner transfer, active-mask removal,
-reconnect, neutralization and Edge regressions. Native Valve tests check report
-mapping, both touchpads, motion units, feature replies and teardown through a
-Unix socket fixture using the same production event handler.
+reconnect, neutralization and Edge regressions. Each profile's tests check its
+identity, report mapping (Edge and Elite paddles, the Elite descriptor's size
+against its report, Valve touchpads and motion units), feature replies and
+output-report feedback.
 
 ```sh
 cargo test --locked -p moonshine-core session::stream::control::input
-cmake -S vendor/inputtino -B /tmp/native-inputtino-tests \
-  -DBUILD_TESTING=OFF -DINPUTTINO_EDGE_TESTS=ON -DINPUTTINO_ELITE_TESTS=ON
-cmake --build /tmp/native-inputtino-tests
-ctest --test-dir /tmp/native-inputtino-tests --output-on-failure
 python3 scripts/check-controller-protocol.py /path/to/moonlight-common-c/src/Limelight.h
 ```
+
+With `/dev/uhid` access, the device tests create real pads and check their
+sandbox tags and that every pad's thread is joined on destruction:
+
+```sh
+MOONSHINE_TEST_DEVICES=1 cargo test -p moonshine-core gamepad::compatibility_tests -- --ignored --test-threads 1 --nocapture
+```
+
+`moonshine-pad-test --kind <kind>` creates one pad of any model and drives it
+for `evtest`, SDL or Steam checks without a client.
 
 Client tests use SDL virtual devices for two/four paddle combinations, release
 and ordinary-button isolation. Common-c tests verify capability values, arrival,
@@ -188,11 +211,12 @@ Steam Deck client where available.
    arrival logs. Confirm exact VID/PID, family/subtype, supported paddle mask,
    sensor and touch capabilities. No per-input INFO logging is needed.
 2. Inspect `/proc/bus/input/devices`, `udevadm info --attribute-walk
-   --name=/dev/input/eventN`, and `evtest /dev/input/eventN`. Confirm Elite
-   `045e:02e3` or `045e:0b00` and all four BTN_GRIP codes independently.
-   Inspect Valve UHID under `/sys/bus/hid/devices/*:28DE:1102.*` or
-   `*:28DE:1205.*`, its driver binding and hidraw permissions. UHID is not
-   listed by `lsusb`. Confirm no stale or duplicate devices.
+   --name=/dev/input/eventN`, and `evtest /dev/input/eventN`. Confirm the
+   Elite under `/sys/bus/hid/devices/*:045E:0B22.*` bound to `hid-microsoft`
+   and all four paddles independently in an SDL test utility. Inspect Valve
+   uhid under `/sys/bus/hid/devices/*:28DE:1102.*` or `*:28DE:1205.*`, its
+   driver binding and hidraw permissions. uhid devices are not listed by
+   `lsusb`. Confirm no stale or duplicate devices.
 3. Open Steam's controller settings. Require the intended native Elite/classic
    Steam/Deck identity and independent controls in its layout editor. Bind every
    rear control to a different action; press individually, together and release.
@@ -200,7 +224,8 @@ Steam Deck client where available.
    Steam Input enabled and disabled where meaningful. Evdev success alone is
    insufficient; record failures separately from backend mapping tests.
 4. For Elite, verify all four rear buttons with an unmapped physical profile.
-   Test main-motor rumble, USB and Series 2 Bluetooth/BLE where available.
+   Test main-motor and trigger rumble with both physical generations, over USB
+   and Bluetooth where available.
    Check low/full analog trigger values and ordinary-button isolation.
 5. For classic Steam, check both rear grips, pad-derived D-pad/right axes,
    stick and sensors. Full physical touch contacts and SDL rumble are unavailable
@@ -218,7 +243,7 @@ Steam Deck client where available.
    retaining a session, stopping it and switching between single/multiple
    controllers at indices 0 and 15. Feedback must go only to the current owner.
 9. Repeat in explicit Xbox/PlayStation/Nintendo modes. Xbox must show generic
-   `045e:02dd`; no native subtype may override this selection. Repeat baseline
+   `045e:0b20`; no native subtype may override this selection. Repeat baseline
    standard Xbox, DualSense, Edge and Nintendo checks, including Edge motion,
    touch, all four controls, adaptive triggers, LED, rumble and battery as in
    [Edge acceptance](DUALSENSE_EDGE.md#physical-and-steam-acceptance-procedure).

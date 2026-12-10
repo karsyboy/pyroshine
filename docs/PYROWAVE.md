@@ -14,7 +14,7 @@ in `moonshine-core/src/session/stream/video/{format,pyrowave,packetizer,fec}.rs`
 
 ## Pinned dependency
 
-PyroWave is vendored like Pixelforge and Inputtino ([vendor guide](../vendor/README.md)):
+PyroWave is vendored like Pixelforge ([vendor guide](../vendor/README.md)):
 `vendor/pyrowave/` is generated from an upstream commit plus the numbered patch
 series in `vendor/pyrowave-patches/`, and is never edited by hand.
 

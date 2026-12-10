@@ -24,8 +24,8 @@ Native dependencies cross explicit boundaries: Smithay (compositor), Pixelforge
 (Vulkan Video encoding, vendored at its upstream release plus the patches in
 `vendor/pixelforge-patches/`), the optional PyroWave shared library, libva and
 the NVIDIA driver's CUDA and NVENC libraries (all loaded at runtime only when
-used), the vendored Inputtino native backend (virtual input devices), and
-systemd/logind over D-Bus. Internal crate names, paths, environment variables
+used), the kernel's uhid interface (virtual controllers), and systemd/logind
+over D-Bus. Internal crate names, paths, environment variables
 and protocol identifiers keep the upstream `moonshine` spelling.
 
 Core paths below are relative to `moonshine-core/src/`.
@@ -117,7 +117,8 @@ runs on dedicated threads that communicate through bounded channels:
 | Microphone receive task | Receives, decrypts and decodes the client's microphone datagrams into the playout feed; failures cost only the microphone |
 | `audio-encode` thread and audio packet task | Opus encoding, audio FEC/encryption and UDP send |
 | Control task | ENet service loop, message decoding, input routing, feedback |
-| `gamepad-input` thread | Inputtino virtual controller state and native feedback callbacks |
+| `gamepad-input` thread | Virtual controller state updates |
+| `virtual-pad` thread, one per controller | The pad's uhid device: input reports, kernel requests (feature reports, rumble, LEDs) and feedback |
 | Manager-owned tasks | Session transitions and teardown |
 | `library` thread | Application discovery, change detection and catalog publication, at nice 10 and idle I/O priority |
 
@@ -401,7 +402,7 @@ peer authorization it decrypts AES-GCM control messages and dispatches:
 | Message class | Destination |
 | --- | --- |
 | Keyboard, text, mouse, scroll, touch, pen | Compositor input channel, injected into the Smithay seat with the compositor's focus |
-| Controller arrival, state, touchpad, motion, battery | `control/input/gamepad.rs` → Inputtino or native Valve UHID devices on the `gamepad-input` thread |
+| Controller arrival, state, touchpad, motion, battery | `control/input/gamepad.rs` → uhid virtual pads (`control/input/virtual_pad/`) through the `gamepad-input` thread |
 | `StartB`, IDR requests, reference-frame invalidation, FEC status | Stream start latches and the video stream handle |
 | Ping | Active-peer liveness (`[stream].timeout`) |
 
@@ -517,7 +518,7 @@ Changes must preserve these properties unless a task explicitly redesigns them:
 - Hot paths (capture, conversion, encoding, packetization, pacing, input) avoid
   extra copies, blocking I/O, unbounded queues and per-frame logging. Existing
   GPU completion waits are ownership requirements.
-- Native boundaries (Vulkan, DMA-BUF descriptors, PyroWave, Inputtino) keep
+- Native boundaries (Vulkan, DMA-BUF descriptors, PyroWave, uhid) keep
   narrow `unsafe` scopes, explicit ownership and child-before-parent cleanup.
 - The management interface observes and calls the owning components; it never
   holds session, pairing or trust state of its own, and nothing on a media path

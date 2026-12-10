@@ -7,8 +7,8 @@ third-party PlayStation controllers can have extra buttons too. Explicit identit
 avoids relabeling those controllers as Sony Edge.
 
 Pyroshine's `auto` and `playstation` emulation preserve this subtype. The virtual
-controller uses inputtino's existing PS5 UHID backend with Sony `054c:0df2` and
-native Edge report bits. A standard PS arrival uses `054c:0ce6`. Explicit `xbox`
+controller is the uhid DualSense pad (`control/input/virtual_pad/dualsense.rs`)
+with Sony `054c:0df2` and native Edge report bits. A standard PS arrival uses `054c:0ce6`. Explicit `xbox`
 or `nintendo` emulation still selects that configured family.
 
 Old clients retain their previous behavior. Old hosts ignore the new capability
@@ -31,8 +31,8 @@ SDL2's paddle names are not left-to-right numbering. Keep its canonical mapping:
 
 These bits share the standard DualSense common report layout. The existing
 Bluetooth framing and CRC are retained, along with touch, motion, battery,
-rumble, LED and adaptive-trigger handling. See the precise local dependency
-changes and authoritative sources in [inputtino notes](../vendor/inputtino/LOCAL_CHANGES.md).
+rumble, LED and adaptive-trigger handling. The kernel's `hid-playstation`
+driver binds the device and creates its input, motion and touchpad nodes.
 
 ## Client and dependency boundary
 
@@ -42,10 +42,9 @@ slot is unavailable. Verify the actual SDL version and USB/Bluetooth report
 handling in the client build. Host tests cannot establish Windows/macOS client
 support.
 
-Pyroshine retains the pinned upstream Rust Inputtino API and patches only its
-native `inputtino-sys` backend. See [local patch maintenance](../vendor/inputtino/LOCAL_CHANGES.md)
-before changing identity/report layouts. Client normalization, wire flags, host
-routing, virtual HID identity and Steam Input must agree end to end.
+Client normalization, wire flags, host routing, virtual HID identity and Steam
+Input must agree end to end; change the identity or report layout only with all
+of them in view.
 
 ## Validation
 
@@ -82,21 +81,19 @@ cargo build --locked --workspace
 cargo test --locked -p moonshine-core session::stream::control::input
 cargo clippy --locked -p moonshine-core -- -D warnings
 cargo fmt --all -- --check
-cmake -S vendor/inputtino -B /tmp/edge-inputtino-tests \
-  -DBUILD_TESTING=OFF -DINPUTTINO_EDGE_TESTS=ON
-cmake --build /tmp/edge-inputtino-tests
-ctest --test-dir /tmp/edge-inputtino-tests --output-on-failure
 ```
 
-The native report test covers all 16 Edge-button combinations, releases, standard
-DualSense suppression, ordinary-button isolation, common report size and offsets.
-Rust tests cover standard/Edge/unknown metadata, emulation policy and high-bit
-packet decoding, and preservation/release of Edge bits through hold-to-Home timers. Native sources are rebuilt when the local patch changes.
+The report tests cover each Edge button's bit, their release, standard DualSense
+suppression and the report offsets. Gamepad tests cover standard/Edge/unknown
+metadata, emulation policy, high-bit packet decoding and preservation/release of
+Edge bits through hold-to-Home timers. With `/dev/uhid` access,
+`moonshine-pad-test --kind dualsense-edge` creates the device for `evtest` and
+Steam checks.
 
 ### Physical and Steam acceptance procedure
 
 1. Install the new client and host with the protocol header update. Keep the
-   host's existing uinput/UHID/hidraw permissions and modules configured. Set
+   host's uhid/hidraw permissions and modules configured. Set
    `[stream.control.gamepad] emulation = "auto"`. Ensure Steam can open the virtual
    hidraw node; the shipped `60-pyroshine.rules` covers UHID devices.
 2. Connect the physical Edge over USB, preferably using its default hardware
@@ -151,5 +148,5 @@ packet decoding, and preservation/release of Edge bits through hold-to-Home time
 
 Automated tests/builds cannot establish physical USB/Bluetooth delivery, Steam's
 identification, feedback or reconnect behavior. Perform the acceptance checks on
-a host with uinput/UHID/hidraw access and Steam. Build Nix packaging separately
+a host with uhid/hidraw access and Steam. Build Nix packaging separately
 in a Nix environment. Record revisions, platforms and checks not performed.
