@@ -14,6 +14,8 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+## [v0.23.0] - 2026-12-10
+
 ### Added
 
 - **Motion controls for a pad of unknown type, and more virtual pads.** The new `[stream.control.gamepad] motion_profile` option picks the virtual pad for a pad whose type the client does not know but which has a gyroscope: `dualsense` (the default), `dualshock4`, `switch_pro`, `steam_controller` or `off` (an Xbox pad without motion). DualShock 4 pads are new, and Switch Pro pads now have motion sensors. A client with two touchpads, such as a Steam Deck with Moonlight 6.2 or later, gives a Steam Controller its left and right trackpads and a PlayStation pad the two halves of its touchpad. See [Configuration](CONFIGURATION.md). Ported from Moonshine f803a21.
@@ -22,7 +24,7 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Changed
 
-- **Virtual controllers are created with Pyroshine's own uhid code, without Inputtino.** Every model is now a uhid device that the kernel's own driver binds: Xbox pads are Xbox Wireless (Bluetooth) controllers `045e:0b20`, DualSense and DualSense Edge stay `054c:0ce6`/`054c:0df2`, Switch Pro is `057e:2009`, and the classic Steam Controller and Steam Deck keep Pyroshine's native Valve reports (`28de:1102`/`28de:1205`), now on the same code as the other pads. Both Xbox Elite generations now show as an **Elite Series 2 over Bluetooth** (`045e:0b22`) with their four paddles, which SDL reads from that controller's report; they were a Series 1 or wired Series 2 `xpad` device. Feedback still follows the stream's current owner and never blocks input. A pad of unknown type that has a gyroscope now shows as a DualSense by default; set `motion_profile = "off"` to keep the Xbox pad. Ported from Moonshine f803a21 and extended to the fork's DualSense Edge, Elite and Valve models.
+- **Virtual controllers are created with Pyroshine's own uhid code, without Inputtino.** Every model is now a uhid device that the kernel's own driver binds: Xbox pads are Xbox Wireless (Bluetooth) controllers `045e:0b20`, DualSense and DualSense Edge stay `054c:0ce6`/`054c:0df2`, Switch Pro is `057e:2009`, and the classic Steam Controller and Steam Deck keep Pyroshine's native Valve reports (`28de:1102`/`28de:1205`), now on the same code as the other pads. Both Xbox Elite generations now show as an **Elite Series 2 over Bluetooth** (`045e:0b22`) with their four paddles, which SDL reads from that controller's report; they were a Series 1 or wired Series 2 `xpad` device. Feedback still follows the stream's current owner and never blocks input. A pad of unknown type that has a gyroscope now shows as a DualSense by default; set `motion_profile = "off"` to keep the Xbox pad. Ported from Moonshine f803a21 and extended to the fork's DualSense Edge, Elite and Valve models. Checked with the report tests and with real uhid devices on Linux 7.3, where every model's kernel driver bound and every pad was removed cleanly; streaming with a real Pyrolight client, Steam's recognition of each model and the Elite's paddles in SDL have not been tried yet.
 
 ### Removed
 
