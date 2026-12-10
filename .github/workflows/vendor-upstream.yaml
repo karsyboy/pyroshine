@@ -36,11 +36,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Inputtino has no releases; the base follows the default branch.
-          - dependency: inputtino
-            name: Inputtino
-            upstream: https://github.com/games-on-whales/inputtino
-            track: branch
           # Pixelforge is pinned to a release tag (check-vendor-pins.py).
           - dependency: pixelforge
             name: Pixelforge
@@ -146,9 +141,7 @@ jobs:
             # Move the Cargo pins and the recorded base to the new revision;
             # check-vendor-pins.py (run by --check) verifies the result.
             sed -i "s/${PINNED_COMMIT}/${commit}/g" "vendor/${DEPENDENCY}/LOCAL_CHANGES.md"
-            if [[ "${DEPENDENCY}" == inputtino ]]; then
-              sed -i "s/rev = \"${PINNED_COMMIT}\"/rev = \"${commit}\"/" moonshine-core/Cargo.toml
-            elif [[ "${DEPENDENCY}" == pyrowave ]]; then
+            if [[ "${DEPENDENCY}" == pyrowave ]]; then
               # Rust provenance, Nix and the documented base name the commit.
               sed -i "s/${PINNED_COMMIT}/${commit}/g" \
                 moonshine-core/src/session/stream/video/pyrowave.rs nix/pyrowave.nix docs/PYROWAVE.md

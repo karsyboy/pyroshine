@@ -204,8 +204,8 @@ def probe(args):
     input_grant = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "moonshine/desktop-input-restore-token"
     found["desktop-takeover"] = (os.environ.get("MOONSHINE_TEST_TAKEOVER") == "1" and input_grant.is_file(),
                                  "explicit takeover opt-in with saved input grant" if os.environ.get("MOONSHINE_TEST_TAKEOVER") == "1" else "set MOONSHINE_TEST_TAKEOVER=1 to allow physical display takeover")
-    devices = writable("/dev/uinput") and writable("/dev/uhid")
-    found["input-devices"] = (devices, "/dev/uinput and /dev/uhid writable" if devices else "/dev/uinput or /dev/uhid not writable")
+    devices = writable("/dev/uhid")
+    found["input-devices"] = (devices, "/dev/uhid writable" if devices else "/dev/uhid not writable")
     nvidia = os.environ.get("MOONSHINE_TEST_NVML") or next(
         (pci_address(node) for node in nodes if drm_driver(node) == "nvidia"), None
     )

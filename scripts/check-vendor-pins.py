@@ -32,9 +32,9 @@ def check(dependency):
     core = tomllib.loads((ROOT / "moonshine-core/Cargo.toml").read_text())["dependencies"][dependency]
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]
-    repository = f"https://github.com/{'hgaiser' if dependency == 'pixelforge' else 'games-on-whales'}/{dependency}"
-    package = "inputtino-sys" if dependency == "inputtino" else dependency
-    path = "vendor/inputtino/bindings/rust/inputtino-sys" if dependency == "inputtino" else "vendor/pixelforge"
+    repository = f"https://github.com/hgaiser/{dependency}"
+    package = dependency
+    path = "vendor/pixelforge"
     if core["git"] != repository or workspace["patch"][repository][package]["path"] != path:
         raise ValueError(f"{dependency}: unexpected Cargo source or patch path")
     local = next(p for p in lock if p["name"] == package)
@@ -43,12 +43,7 @@ def check(dependency):
     manifest = tomllib.loads((ROOT / path / "Cargo.toml").read_text())["package"]
     if local["version"] != manifest["version"]:
         raise ValueError(f"{package}: manifest and lockfile versions differ")
-    if dependency == "inputtino":
-        public = next(p for p in lock if p["name"] == "inputtino")
-        expected = f"git+{repository}?rev={base['commit']}#{base['commit']}"
-        if core.get("rev") != base["commit"] or public.get("source") != expected:
-            raise ValueError("inputtino: public Rust crate and native base must pin the same revision")
-    elif base["describe"] != f"v{manifest['version']}" or (
+    if base["describe"] != f"v{manifest['version']}" or (
         # A release tag, or the commit of a release published without one.
         core.get("tag") != base["describe"] and core.get("rev") != base["commit"]
     ):

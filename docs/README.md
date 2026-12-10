@@ -58,7 +58,7 @@ guide for the area you change. Each guide ends with its validation steps.
 | Feature status and how each is tested | [Capability inventory](CAPABILITIES.md) |
 | Repeatable pipeline measurements | [Benchmarking](BENCHMARKING.md) |
 | Runtime stalls, resource bounds and long runs | [Streaming diagnostics](LONG_SESSION_PERFORMANCE.md) |
-| Inputtino, Pixelforge and PyroWave patch maintenance | [Vendored dependencies](../vendor/README.md) |
+| Pixelforge and PyroWave patch maintenance | [Vendored dependencies](../vendor/README.md) |
 | Upstream Moonshine release history and attribution | [Upstream changelog](UPSTREAM_CHANGELOG.md) |
 
 Guides describe the current design and how to validate it. Dated

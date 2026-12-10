@@ -147,7 +147,7 @@ python3 scripts/record_baseline.py --out ~/pyroshine-baselines/$(git rev-parse -
 
 `manifest.json` (`pyroshine-baseline/1`) identifies the commit (refusing an
 uncommitted tree unless `--allow-dirty`, which also saves `checkout.diff`),
-Cargo.lock hash, Git-pinned crates, PyroWave, Inputtino and Pixelforge pins,
+Cargo.lock hash, Git-pinned crates, PyroWave and Pixelforge pins,
 toolchain, kernel, CPU, memory, governor, GPU/driver (Vulkan driver name and
 version) and the PyroWave library found. The script rebuilds `moonshine-bench`
 immediately before measuring and records its hash, so a stale binary is never

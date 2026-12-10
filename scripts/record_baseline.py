@@ -155,7 +155,7 @@ def checkout():
     vendor_bases = {
         name: dict(line.split(" ", 1) for line in
                    (ROOT / f"vendor/{name}-patches/UPSTREAM").read_text().splitlines())["commit"]
-        for name in ("inputtino", "pixelforge")
+        for name in ("pixelforge",)
     }
     return {
         "sha": output(["git", "-C", str(ROOT), "rev-parse", "HEAD"]),
@@ -180,7 +180,6 @@ def checkout():
         "pyrowave_patches": sorted(
             f"{path.name}:{sha256(path)[:16]}" for path in (ROOT / "nix" / "patches").glob("*.patch")
         ),
-        "inputtino_base": vendor_bases["inputtino"],
         "pixelforge_base": vendor_bases["pixelforge"],
         "vendor_patches": {
             name: sorted(f"{path.name}:{sha256(path)}" for path in

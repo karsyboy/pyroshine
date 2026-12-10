@@ -89,7 +89,7 @@ cancels pending Home/Guide timers and revokes the feedback route before the
 cleanup is acknowledged.
 
 Virtual controllers stay plugged in across ownership changes, so a retained game
-does not observe an unplug. Native Inputtino callbacks hold an owner-switchable
+does not observe an unplug. The virtual pads' threads hold an owner-switchable
 route (`control/input/ownership.rs`), never a peer's channel; feedback produced
 while unowned is dropped. The next peer's first input for a slot claims it and
 replays LED and trigger-effect state (never rumble). A different controller
@@ -103,10 +103,9 @@ blocking producer could stall input, reconnect and shutdown. When the channel is
 full, the route coalesces per kind (the latest rumble supersedes an undelivered
 one, so a stop is never lost; LED, trigger and motion-enable state is re-sent
 from current state) and the gamepad timer task retries until the owner accepts
-it or is revoked. Native controller threads (report, UHID event, force-feedback
-listener) are owned and joined by the device's destructor, which therefore
-returns only after no callback can run and the kernel device is gone; see
-`vendor/inputtino/LOCAL_CHANGES.md`.
+it or is revoked. Each pad's thread (input reports and uhid requests) is owned
+and joined by the pad's destructor, which therefore returns only after no
+feedback callback can run and the kernel device is gone.
 
 ## Browser clients
 

@@ -92,7 +92,8 @@
             "rumble_duration_ms": 50,
             "rumble_intensity": 0.5,
             "suppress_home": false
-          }
+          },
+          "motion_profile": "dualsense"
         },
         "port": 47999
       },
@@ -827,6 +828,46 @@
         },
         "label": "Controller type",
         "path": "stream.control.gamepad.emulation",
+        "required": false,
+        "section": "input"
+      },
+      {
+        "advanced": false,
+        "caution": null,
+        "help": "With the automatic controller type, a controller of unknown type that has a gyroscope shows as this controller, so games get its motion. Xbox, PlayStation, Nintendo and Steam controllers keep their own type.",
+        "kind": {
+          "options": [
+            {
+              "description": "An Xbox controller without motion.",
+              "label": "Off",
+              "value": "off"
+            },
+            {
+              "description": "A DualSense (PS5) controller.",
+              "label": "DualSense",
+              "value": "dualsense"
+            },
+            {
+              "description": "A DualShock 4 (PS4) controller.",
+              "label": "DualShock 4",
+              "value": "dualshock4"
+            },
+            {
+              "description": "A Nintendo Switch Pro Controller.",
+              "label": "Switch Pro Controller",
+              "value": "switch_pro"
+            },
+            {
+              "description": "A Steam Controller (2026 model); only Steam and SDL see it.",
+              "label": "Steam Controller",
+              "value": "steam_controller"
+            }
+          ],
+          "type": "choice",
+          "unset_label": null
+        },
+        "label": "Motion controls",
+        "path": "stream.control.gamepad.motion_profile",
         "required": false,
         "section": "input"
       },

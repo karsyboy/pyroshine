@@ -213,7 +213,7 @@ and restores. Display changes can temporarily pause or replace EIS devices;
 input is suppressed until the authorized devices and the virtual display's
 region are ready again, for at most three seconds. Repeated partial updates do
 not extend that deadline, and held keys/buttons are not replayed on replacement
-devices. Controllers retain the existing Inputtino path.
+devices. Controllers use the same uhid virtual pads as Game Mode.
 
 KDE's EIS region physical scale also identifies the virtual output after a UI
 scale change: its logical size, multiplied by that factor, must describe the

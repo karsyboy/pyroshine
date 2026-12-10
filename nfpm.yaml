@@ -112,7 +112,6 @@ overrides:
       - libpipewire-0.3-0
       - libpulse0
       - libopus0
-      - libevdev2
       - libxkbcommon0
       - libgbm1
       - libstdc++6
@@ -138,7 +137,6 @@ overrides:
       - pipewire-libs
       - pulseaudio-libs
       - opus
-      - libevdev
       - libxkbcommon
       - mesa-libgbm
       - libstdc++
@@ -160,7 +158,6 @@ overrides:
       - gcc-libs
       - hicolor-icon-theme
       - libdrm
-      - libevdev
       - libffi
       - libxkbcommon
       - mesa

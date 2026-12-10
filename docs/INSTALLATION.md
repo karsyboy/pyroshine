@@ -181,7 +181,7 @@ launch. The `opt` method registers its `/etc` files for SteamOS atomic
 updates when `/etc/atomic-update.conf.d` exists. Compatibility with every
 future SteamOS update is not guaranteed.
 
-The portable release relies on the host for Opus, libevdev, libxkbcommon,
+The portable release relies on the host for Opus, libxkbcommon,
 GBM/EGL, Wayland, Vulkan and the GPU driver, the C++ runtime, Xwayland and
 bubblewrap. Install missing ones with your system's package mechanism; see
 [missing libraries](TIPS.md#missing-libraries-or-an-older-system).

@@ -14,7 +14,7 @@ use crate::session::application::SessionMode;
 use crate::session::compositor::{CaptureMode, VirtualConnectorStrategy, VrrCapture};
 use crate::session::frame_limit::{FrameLimitMethod, FrameLimitMode};
 use crate::session::stream::audio::AudioQuality;
-use crate::session::stream::control::input::gamepad::{GamepadEmulation, HomeTrigger};
+use crate::session::stream::control::input::gamepad::{GamepadEmulation, HomeTrigger, MotionProfile};
 use crate::session::stream::video::{
 	ConversionQueueMode, EncoderPreference, FecMode, PyroWavePacing, PyroWaveQueueMode,
 };
@@ -186,6 +186,19 @@ fn emulation(mode: GamepadEmulation) -> (&'static str, &'static str) {
 			"Always emulate PlayStation controllers (motion and touchpad).",
 		),
 		GamepadEmulation::Nintendo => ("Nintendo", "Always emulate Nintendo controllers."),
+	}
+}
+
+fn motion_profile(profile: MotionProfile) -> (&'static str, &'static str) {
+	match profile {
+		MotionProfile::Off => ("Off", "An Xbox controller without motion."),
+		MotionProfile::Dualsense => ("DualSense", "A DualSense (PS5) controller."),
+		MotionProfile::Dualshock4 => ("DualShock 4", "A DualShock 4 (PS4) controller."),
+		MotionProfile::SwitchPro => ("Switch Pro Controller", "A Nintendo Switch Pro Controller."),
+		MotionProfile::SteamController => (
+			"Steam Controller",
+			"A Steam Controller (2026 model); only Steam and SDL see it.",
+		),
 	}
 }
 
@@ -1088,6 +1101,13 @@ pub(crate) fn config_schema() -> ConfigSchema {
 				],
 				emulation,
 			),
+		),
+		Field::new(
+			"stream.control.gamepad.motion_profile",
+			"input",
+			"Motion controls",
+			"With the automatic controller type, a controller of unknown type that has a gyroscope shows as this controller, so games get its motion. Xbox, PlayStation, Nintendo and Steam controllers keep their own type.",
+			choices(&MotionProfile::ALL, motion_profile),
 		),
 		Field::new(
 			"stream.control.gamepad.home_button.trigger",

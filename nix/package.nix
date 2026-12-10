@@ -5,7 +5,6 @@
   cmake,
   pkg-config,
   libdrm,
-  libevdev,
   libpulseaudio,
   pipewire,
   libxkbcommon,
@@ -53,19 +52,13 @@ rustPlatform.buildRustPackage {
     allowBuiltinFetchGit = true;
   };
 
-  # The local inputtino-sys patch includes its native C++ source tree.
-  postPatch = ''
-    substituteInPlace vendor/inputtino/bindings/rust/inputtino-sys/build.rs \
-      --replace-fail 'println!("cargo:rustc-link-lib=c++");' ""
-  '';
-
   cargoBuildFlags = [ "--workspace" ];
 
   nativeBuildInputs = [
     addDriverRunpath # see postFixup
-    cmake # inputtino-sys and aws-lc-sys build their C/C++ via cmake
+    cmake # aws-lc-sys builds its C via cmake
     pkg-config
-    rustPlatform.bindgenHook # inputtino-sys generates its bindings at build time
+    rustPlatform.bindgenHook # pipewire-sys and libspa-sys generate their bindings at build time
   ];
   # cmake above is only for vendored crates' build scripts; the workspace
   # itself is plain cargo, so don't let cmake's setup hook take over
@@ -74,7 +67,6 @@ rustPlatform.buildRustPackage {
 
   buildInputs = [
     libdrm
-    libevdev
     libpulseaudio
     pipewire
     libxkbcommon

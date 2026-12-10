@@ -2,7 +2,7 @@
 //!
 //! The control stream decodes Moonlight input into [`CaptureInputEvent`]s and
 //! sends them over a calloop channel to the backend serving the session.
-//! Controllers are not part of this: they are Inputtino devices owned by the
+//! Controllers are not part of this: they are uhid virtual pads owned by the
 //! control stream for every backend.
 
 /// Input events the control stream sends to the capture backend.

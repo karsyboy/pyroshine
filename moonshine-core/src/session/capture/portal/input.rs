@@ -8,9 +8,9 @@
 //!   session. Events are framed per device, as libei requires.
 //!
 //! No virtual kernel input device is created for keyboard or pointer: that
-//! would bypass the compositor's authorization. Controllers stay Inputtino
-//! devices of the control stream, as in Game Mode; they are owned by the
-//! service, not authorized by the portal, and need `/dev/uinput` access.
+//! would bypass the compositor's authorization. Controllers stay uhid virtual
+//! pads of the control stream, as in Game Mode; they are owned by the
+//! service, not authorized by the portal, and need `/dev/uhid` access.
 //!
 //! Every pressed key and button is tracked and released when the client
 //! disconnects (`Reset`), when the session stops, and before the devices go

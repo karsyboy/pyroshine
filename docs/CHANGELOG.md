@@ -14,6 +14,25 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Added
+
+- **Motion controls for a pad of unknown type, and more virtual pads.** The new `[stream.control.gamepad] motion_profile` option picks the virtual pad for a pad whose type the client does not know but which has a gyroscope: `dualsense` (the default), `dualshock4`, `switch_pro`, `steam_controller` or `off` (an Xbox pad without motion). DualShock 4 pads are new, and Switch Pro pads now have motion sensors. A client with two touchpads, such as a Steam Deck with Moonlight 6.2 or later, gives a Steam Controller its left and right trackpads and a PlayStation pad the two halves of its touchpad. See [Configuration](CONFIGURATION.md). Ported from Moonshine f803a21.
+- **A Steam pad without a model becomes a Steam Controller (2026).** A pad that the client reports as a Steam pad but without Pyrolight's classic or Deck model, as upstream Moonlight 6.2 sends for a Steam Deck, now shows as the 2026 Steam Controller with its gyro, back buttons and trackpads, instead of an Xbox pad. Steam and SDL see it; it has no kernel driver, so programs that read evdev do not. Pyrolight's classic Steam Controller and Steam Deck models are unchanged. Ported from Moonshine f803a21.
+- **Xbox pads forward trigger rumble** to the client. Ported from Moonshine f803a21.
+
+### Changed
+
+- **Virtual controllers are created with Pyroshine's own uhid code, without Inputtino.** Every model is now a uhid device that the kernel's own driver binds: Xbox pads are Xbox Wireless (Bluetooth) controllers `045e:0b20`, DualSense and DualSense Edge stay `054c:0ce6`/`054c:0df2`, Switch Pro is `057e:2009`, and the classic Steam Controller and Steam Deck keep Pyroshine's native Valve reports (`28de:1102`/`28de:1205`), now on the same code as the other pads. Both Xbox Elite generations now show as an **Elite Series 2 over Bluetooth** (`045e:0b22`) with their four paddles, which SDL reads from that controller's report; they were a Series 1 or wired Series 2 `xpad` device. Feedback still follows the stream's current owner and never blocks input. A pad of unknown type that has a gyroscope now shows as a DualSense by default; set `motion_profile = "off"` to keep the Xbox pad. Ported from Moonshine f803a21 and extended to the fork's DualSense Edge, Elite and Valve models.
+
+### Removed
+
+- **Inputtino, libevdev and libc++.** The vendored Inputtino tree, its patch series, `scripts/vendor-inputtino.sh` and its sanitizer checks are gone, and packages no longer depend on libevdev. Pyroshine's virtual pads need `/dev/uhid`; `/dev/uinput` stays for the sandbox's uinput proxy. Ported from Moonshine f803a21.
+
+### Fixed
+
+- **DualSense accelerometer units.** The virtual DualSense reported acceleration in the wrong scale. Ported from Moonshine f803a21.
+- **Light touches on a controller touchpad are no longer lost.** Touchpads now follow the client's touch-down and touch-up events. Ported from Moonshine f803a21.
+
 ## [v0.22.1] - 2026-12-07
 
 ### Security
