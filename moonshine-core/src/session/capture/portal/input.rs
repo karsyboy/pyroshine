@@ -624,10 +624,7 @@ impl DesktopInput {
 	/// Forward one client input event to the desktop.
 	pub(crate) fn handle(&mut self, event: CaptureInputEvent) {
 		// Sandbox input is only routed to the isolated Game Mode compositor.
-		if matches!(
-			event,
-			CaptureInputEvent::SandboxInput { .. } | CaptureInputEvent::SandboxInputRemoved { .. }
-		) {
+		if matches!(event, CaptureInputEvent::SandboxInputReady(_)) {
 			return;
 		}
 		if self.transport == InputTransport::None {
@@ -651,7 +648,7 @@ impl DesktopInput {
 			return;
 		}
 		match event {
-			CaptureInputEvent::SandboxInput { .. } | CaptureInputEvent::SandboxInputRemoved { .. } => {},
+			CaptureInputEvent::SandboxInputReady(_) => {},
 			CaptureInputEvent::Reset { keys, buttons, ready } => {
 				// The control stream reports what the client held; release
 				// those and anything else still pressed here.
@@ -904,18 +901,22 @@ mod tests {
 
 	#[test]
 	fn desktop_never_forwards_sandbox_input() {
-		use crate::session::capture::input::SandboxInputEvent;
+		use crate::session::capture::input::{SandboxInputEvent, SandboxInputMessage, SandboxInputQueue};
 		let mut mock = MockEis::new();
-		mock.input.handle(CaptureInputEvent::SandboxInput {
+		let queue = SandboxInputQueue::default();
+		queue.push(SandboxInputMessage::Frame {
 			device: 1,
 			events: vec![SandboxInputEvent::Key {
 				code: 17,
 				pressed: true,
 			}],
 		});
+		mock.input.handle(CaptureInputEvent::SandboxInputReady(queue.clone()));
 		assert!(mock.input.pressed.keys.is_empty());
+		queue.take();
 		mock.input.handle(CaptureInputEvent::KeyDown { keycode: 30 });
-		mock.input.handle(CaptureInputEvent::SandboxInputRemoved { device: 1 });
+		queue.push(SandboxInputMessage::Removed { device: 1 });
+		mock.input.handle(CaptureInputEvent::SandboxInputReady(queue));
 		assert!(mock.input.pressed.keys.contains(&30));
 	}
 

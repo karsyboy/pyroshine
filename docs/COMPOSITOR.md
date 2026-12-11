@@ -402,7 +402,23 @@ remote control stream and each relayed device. A press enters the seat once,
 and the last owner to release it produces the release. Destroying a uinput
 device, closing its proxy handle or stopping the proxy releases that device's
 held inputs; resetting the remote control stream does not release another
-source's inputs. The Game Mode input endpoint is not passed to Desktop Mode.
+source's inputs. Synthetic text from Moonlight and Steam's on-screen keyboard
+uses separate Smithay keyboard sources, so a synthetic key tap cannot release
+a key or modifier held by the remote client or a sandbox device. Held modifiers
+may still affect text entry; the relay does not change the text input method.
+The Game Mode input endpoint is not passed to Desktop Mode.
+
+The proxy has a bounded mailbox with a coalesced wake on the input channel.
+The compositor drains it once at the end of a dispatch, after other ready
+sources have had a chance to run. Ordering within the sandbox is preserved;
+remote and sandbox producers are independent. The mailbox counts both
+messages and individual events (1024 units per pending batch),
+including device removals. When overloaded, it discards pending sandbox input
+and replaces it with a barrier that releases all sandbox-owned keys and buttons.
+It discards further sandbox messages until the compositor takes that barrier;
+remote input is unaffected. Subsequent complete frames can be delivered again.
+The proxy never waits for the compositor to consume a frame, and the original
+kernel writes are not affected by relay overload.
 
 The relay is for standard virtual keyboards and relative/absolute mice using
 the proxy's native input-event ABI, not a general libinput replacement: touch,

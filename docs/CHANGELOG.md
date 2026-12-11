@@ -16,7 +16,7 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Fixed
 
-- **Keyboard and mouse remapping inside Game Mode.** Applications that create virtual keyboards and mice through the session's uinput proxy can now send their input to the isolated compositor, including key/button presses, relative and absolute pointer motion and scrolling. Virtual gamepads keep their existing device path. Removing an emulated device releases its own held keys and buttons without releasing those still held by another source. No changes to game or remapper configuration are required.
+- **Keyboard and mouse remapping inside Game Mode.** Applications that create virtual keyboards and mice through the session's uinput proxy can now send their input to the isolated compositor, including key/button presses, relative and absolute pointer motion and scrolling. Virtual gamepads keep their existing device path. Removing an emulated device releases its own held keys and buttons without releasing those still held by another source. Synthetic text entry keeps held inputs from other sources, and the relay drops overloaded queues safely without leaving sandbox-owned keys or buttons pressed. No changes to game or remapper configuration are required.
 
 ## [v0.23.0] - 2026-12-10
 

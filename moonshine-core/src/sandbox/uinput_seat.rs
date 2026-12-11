@@ -7,9 +7,29 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::session::capture::input::{CaptureInputEvent, SandboxInputEvent};
+use crate::session::capture::input::{CaptureInputEvent, SandboxInputEvent, SandboxInputMessage, SandboxInputQueue};
 
 pub(crate) type InputSender = calloop::channel::Sender<CaptureInputEvent>;
+
+pub(super) struct SeatInputSender {
+	tx: InputSender,
+	queue: SandboxInputQueue,
+}
+
+impl SeatInputSender {
+	pub(super) fn new(tx: InputSender) -> Self {
+		Self {
+			tx,
+			queue: SandboxInputQueue::default(),
+		}
+	}
+
+	fn send(&self, message: SandboxInputMessage) {
+		if self.queue.push(message) {
+			let _ = self.tx.send(CaptureInputEvent::SandboxInputReady(self.queue.clone()));
+		}
+	}
+}
 
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
@@ -166,14 +186,14 @@ impl SeatDevice {
 		true
 	}
 
-	pub(super) fn remove(&mut self, tx: &InputSender) {
+	pub(super) fn remove(&mut self, tx: &SeatInputSender) {
 		if let Some(device) = self.id.take() {
-			let _ = tx.send(CaptureInputEvent::SandboxInputRemoved { device });
+			tx.send(SandboxInputMessage::Removed { device });
 		}
 	}
 
 	/// Called only after a successful kernel write, including partial writes.
-	pub(super) fn write(&mut self, data: &[u8], tx: &InputSender) {
+	pub(super) fn write(&mut self, data: &[u8], tx: &SeatInputSender) {
 		let Some(device) = self.id else {
 			self.legacy_setup(data);
 			return;
@@ -190,12 +210,12 @@ impl SeatDevice {
 				self.flush_wheel();
 				if self.overflow {
 					// Malformed/unbounded frame: release only this device's held inputs.
-					let _ = tx.send(CaptureInputEvent::SandboxInputRemoved { device });
+					tx.send(SandboxInputMessage::Removed { device });
 					self.pending.clear();
 					self.overflow = false;
 				} else if !self.pending.is_empty() {
 					let events = std::mem::take(&mut self.pending);
-					let _ = tx.send(CaptureInputEvent::SandboxInput { device, events });
+					tx.send(SandboxInputMessage::Frame { device, events });
 				}
 			} else if kind == EV_SYN && code == SYN_DROPPED {
 				self.overflow = true;
@@ -305,6 +325,37 @@ fn narrow(value: i32) -> i16 {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::cell::RefCell;
+	use std::collections::VecDeque;
+
+	struct TestReceiver {
+		rx: calloop::channel::Channel<CaptureInputEvent>,
+		messages: RefCell<VecDeque<SandboxInputMessage>>,
+	}
+
+	impl TestReceiver {
+		fn try_recv(&self) -> Option<SandboxInputMessage> {
+			let mut messages = self.messages.borrow_mut();
+			if messages.is_empty() {
+				match self.rx.try_recv().ok()? {
+					CaptureInputEvent::SandboxInputReady(queue) => messages.extend(queue.take()),
+					other => panic!("expected a sandbox input wake, got {other:?}"),
+				}
+			}
+			messages.pop_front()
+		}
+	}
+
+	fn test_channel() -> (SeatInputSender, TestReceiver) {
+		let (tx, rx) = calloop::channel::channel();
+		(
+			SeatInputSender::new(tx),
+			TestReceiver {
+				rx,
+				messages: RefCell::default(),
+			},
+		)
+	}
 
 	fn native_event(kind: u16, code: u16, value: i32) -> Vec<u8> {
 		let mut data = vec![0; EVENT_SIZE - 8];
@@ -314,7 +365,7 @@ mod tests {
 		data
 	}
 
-	fn write(device: &mut SeatDevice, tx: &InputSender, events: &[(u16, u16, i32)]) {
+	fn write(device: &mut SeatDevice, tx: &SeatInputSender, events: &[(u16, u16, i32)]) {
 		let data: Vec<u8> = events
 			.iter()
 			.flat_map(|&(kind, code, value)| native_event(kind, code, value))
@@ -322,9 +373,9 @@ mod tests {
 		device.write(&data, tx);
 	}
 
-	fn frame(rx: &calloop::channel::Channel<CaptureInputEvent>) -> (u64, Vec<SandboxInputEvent>) {
+	fn frame(rx: &TestReceiver) -> (u64, Vec<SandboxInputEvent>) {
 		match rx.try_recv().unwrap() {
-			CaptureInputEvent::SandboxInput { device, events } => (device, events),
+			SandboxInputMessage::Frame { device, events } => (device, events),
 			other => panic!("expected a sandbox input frame, got {other:?}"),
 		}
 	}
@@ -339,10 +390,10 @@ mod tests {
 
 	#[test]
 	fn keyboard_waits_for_syn_and_ignores_repeat_and_unconfigured_keys() {
-		let (tx, rx) = calloop::channel::channel();
+		let (tx, rx) = test_channel();
 		let mut device = keyboard();
 		write(&mut device, &tx, &[(EV_KEY, 17, 1), (EV_KEY, 17, 2), (EV_KEY, 30, 1)]);
-		assert!(rx.try_recv().is_err());
+		assert!(rx.try_recv().is_none());
 		write(&mut device, &tx, &[(EV_SYN, SYN_REPORT, 0)]);
 		let (id, events) = frame(&rx);
 		assert_eq!(
@@ -363,12 +414,12 @@ mod tests {
 				}]
 			)
 		);
-		assert!(rx.try_recv().is_err());
+		assert!(rx.try_recv().is_none());
 	}
 
 	#[test]
 	fn mouse_combines_axes_preserves_button_order_and_deduplicates_wheel() {
-		let (tx, rx) = calloop::channel::channel();
+		let (tx, rx) = test_channel();
 		let mut device = SeatDevice::default();
 		device.set_bit(100, u64::from(EV_KEY));
 		device.set_bit(100, u64::from(EV_REL));
@@ -424,7 +475,7 @@ mod tests {
 
 	#[test]
 	fn legacy_absolute_mouse_normalizes_both_axes() {
-		let (tx, rx) = calloop::channel::channel();
+		let (tx, rx) = test_channel();
 		let mut device = absolute_mouse();
 		// Spring-mode mice may advertise BTN_TOUCH in addition to mouse buttons.
 		device.set_bit(101, u64::from(BTN_TOUCH));
@@ -451,7 +502,7 @@ mod tests {
 
 	#[test]
 	fn modern_absolute_setup_and_clamping() {
-		let (tx, rx) = calloop::channel::channel();
+		let (tx, rx) = test_channel();
 		let mut device = absolute_mouse();
 		for code in [ABS_X, ABS_Y] {
 			let mut data = vec![0u8; 28];
@@ -470,7 +521,7 @@ mod tests {
 
 	#[test]
 	fn gamepad_and_tablet_do_not_reach_seat_even_with_keyboard_or_mouse_bits() {
-		let (tx, rx) = calloop::channel::channel();
+		let (tx, rx) = test_channel();
 		for button in [0x130, 0x220, 0x2c0, 0x14a] {
 			let mut device = absolute_mouse();
 			device.set_bit(101, button);
@@ -482,7 +533,7 @@ mod tests {
 				&[(EV_KEY, 17, 1), (EV_ABS, ABS_X, 123), (EV_SYN, SYN_REPORT, 0)],
 			);
 			device.remove(&tx);
-			assert!(rx.try_recv().is_err());
+			assert!(rx.try_recv().is_none());
 		}
 	}
 
@@ -502,15 +553,15 @@ mod tests {
 
 	#[test]
 	fn removal_discards_partial_frames_and_ids_are_not_reused() {
-		let (tx, rx) = calloop::channel::channel();
+		let (tx, rx) = test_channel();
 		let mut first = keyboard();
 		write(&mut first, &tx, &[(EV_KEY, 17, 1), (EV_SYN, SYN_REPORT, 0)]);
 		let id = frame(&rx).0;
 		write(&mut first, &tx, &[(EV_KEY, 17, 0)]);
 		first.remove(&tx);
-		assert!(matches!(rx.try_recv().unwrap(), CaptureInputEvent::SandboxInputRemoved { device } if device == id));
+		assert!(matches!(rx.try_recv().unwrap(), SandboxInputMessage::Removed { device } if device == id));
 		first.remove(&tx);
-		assert!(rx.try_recv().is_err());
+		assert!(rx.try_recv().is_none());
 		let mut second = keyboard();
 		write(&mut second, &tx, &[(EV_KEY, 17, 1), (EV_SYN, SYN_REPORT, 0)]);
 		assert_ne!(frame(&rx).0, id);
@@ -518,20 +569,20 @@ mod tests {
 
 	#[test]
 	fn oversized_or_dropped_frame_releases_device_without_replaying_partial_input() {
-		let (tx, rx) = calloop::channel::channel();
+		let (tx, rx) = test_channel();
 		let mut device = keyboard();
 		let id = device.id.unwrap();
 		for i in 0..=MAX_FRAME_EVENTS {
 			write(&mut device, &tx, &[(EV_KEY, 17, (i % 2) as i32)]);
 		}
 		write(&mut device, &tx, &[(EV_SYN, SYN_REPORT, 0)]);
-		assert!(matches!(rx.try_recv().unwrap(), CaptureInputEvent::SandboxInputRemoved { device } if device == id));
+		assert!(matches!(rx.try_recv().unwrap(), SandboxInputMessage::Removed { device } if device == id));
 		write(
 			&mut device,
 			&tx,
 			&[(EV_KEY, 17, 1), (EV_SYN, SYN_DROPPED, 0), (EV_SYN, SYN_REPORT, 0)],
 		);
-		assert!(matches!(rx.try_recv().unwrap(), CaptureInputEvent::SandboxInputRemoved { device } if device == id));
+		assert!(matches!(rx.try_recv().unwrap(), SandboxInputMessage::Removed { device } if device == id));
 		write(&mut device, &tx, &[(EV_KEY, 17, 1), (EV_SYN, SYN_REPORT, 0)]);
 		assert_eq!(
 			frame(&rx),
@@ -543,5 +594,52 @@ mod tests {
 				}]
 			)
 		);
+	}
+
+	#[test]
+	fn proxy_coalesces_wakes_and_preserves_frame_and_removal_order() {
+		let (tx, rx) = calloop::channel::channel();
+		let sender = SeatInputSender::new(tx.clone());
+		let mut device = keyboard();
+		let id = device.id.unwrap();
+		write(&mut device, &sender, &[(EV_KEY, 17, 1), (EV_SYN, SYN_REPORT, 0)]);
+		write(&mut device, &sender, &[(EV_KEY, 17, 0), (EV_SYN, SYN_REPORT, 0)]);
+		device.remove(&sender);
+		tx.send(CaptureInputEvent::KeyDown { keycode: 30 }).unwrap();
+		let CaptureInputEvent::SandboxInputReady(queue) = rx.try_recv().unwrap() else {
+			panic!("expected one sandbox wake");
+		};
+		assert!(matches!(
+			rx.try_recv().unwrap(),
+			CaptureInputEvent::KeyDown { keycode: 30 }
+		));
+		assert!(rx.try_recv().is_err());
+		assert_eq!(
+			queue.take(),
+			vec![
+				SandboxInputMessage::Frame {
+					device: id,
+					events: vec![SandboxInputEvent::Key {
+						code: 17,
+						pressed: true
+					}],
+				},
+				SandboxInputMessage::Frame {
+					device: id,
+					events: vec![SandboxInputEvent::Key {
+						code: 17,
+						pressed: false
+					}],
+				},
+				SandboxInputMessage::Removed { device: id },
+			]
+		);
+		let mut replacement = keyboard();
+		write(&mut replacement, &sender, &[(EV_KEY, 17, 1), (EV_SYN, SYN_REPORT, 0)]);
+		let CaptureInputEvent::SandboxInputReady(queue) = rx.try_recv().unwrap() else {
+			panic!("expected a fresh sandbox wake");
+		};
+		assert_eq!(queue.take().len(), 1);
+		assert!(rx.try_recv().is_err());
 	}
 }

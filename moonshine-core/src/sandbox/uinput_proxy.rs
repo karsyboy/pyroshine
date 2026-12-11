@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::hostdev::PROXY_PREFIX;
-use super::uinput_seat::{InputSender, SeatDevice};
+use super::uinput_seat::{InputSender, SeatDevice, SeatInputSender};
 
 /// How long to wait for the kernel and udevd to make the device node.
 const NODE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -116,7 +116,7 @@ impl UinputProxy {
 			phys_prefix: format!("{tag}uinput"),
 			created: 0,
 			files: HashMap::new(),
-			seat_input,
+			seat_input: seat_input.map(SeatInputSender::new),
 			seat_devices: HashMap::new(),
 			waiters: HashMap::new(),
 			next_token: 0,
@@ -288,7 +288,7 @@ struct Server {
 	created: u32,
 	/// The real `/dev/uinput` files, by their handle.
 	files: HashMap<u64, OwnedFd>,
-	seat_input: Option<InputSender>,
+	seat_input: Option<SeatInputSender>,
 	seat_devices: HashMap<u64, SeatDevice>,
 	/// The waiters in the epoll set, by token.
 	waiters: HashMap<u64, Waiter>,
