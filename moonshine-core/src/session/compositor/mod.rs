@@ -707,7 +707,7 @@ fn run_compositor(
 	// it dispatches the loop to terminate XWayland.
 	let mut session_sources = Vec::new();
 
-	// Register the input channel from the control stream.
+	// Register the input channel from the control stream and the session uinput proxy.
 	let token = event_loop
 		.handle()
 		.insert_source(input_rx, |event, _, state: &mut MoonshineCompositor| {

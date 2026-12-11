@@ -31,6 +31,7 @@ mod init;
 mod launcher;
 pub mod profiles;
 mod uinput_proxy;
+mod uinput_seat;
 mod user_manager;
 
 pub(crate) use devices::announce as announce_nodes;
@@ -186,6 +187,7 @@ pub async fn run_test_sandbox(
 		steam_integration,
 		launch_timeout: std::time::Duration::from_millis(200),
 		profile_home: None,
+		seat_input: None,
 	})
 	.await
 	.map_err(|e| tracing::error!("The sandbox did not start: {e:?}"))?;

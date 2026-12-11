@@ -156,6 +156,8 @@ pub(crate) struct ApplicationContext {
 	pub session_name: String,
 	/// The `[sandbox]` settings.
 	pub sandbox: SandboxConfig,
+	/// The isolated compositor input endpoint for sandbox-created input devices.
+	pub seat_input: Option<calloop::channel::Sender<crate::session::capture::input::CaptureInputEvent>>,
 	/// Path to the PulseAudio socket created by the audio stream.
 	pub pulse_socket_path: PathBuf,
 	/// X11 display number reported by XWayland (e.g. `0` → `":0"`).
@@ -275,6 +277,7 @@ impl Application {
 			steam_integration: crate::session::steam_instance::launches_steam(&config.command),
 			launch_timeout: Duration::from_secs(config.launch_timeout_secs),
 			profile_home,
+			seat_input: context.seat_input,
 		})
 		.await
 		.map_err(|error| launch_failure(&config, error, launched_at))?;
@@ -855,6 +858,7 @@ mod tests {
 			unit_name: "test.service".into(),
 			session_name: "test".into(),
 			sandbox: Default::default(),
+			seat_input: None,
 			pulse_socket_path: "/tmp/audio/socket".into(),
 			xdisplay: 5,
 			wayland_display: "wayland-pyroshine-test".into(),
@@ -953,6 +957,7 @@ mod tests {
 				unit_name: format!("{session_name}.service"),
 				session_name,
 				sandbox: Default::default(),
+				seat_input: None,
 				pulse_socket_path: "/tmp/pyroshine-test-audio/native".into(),
 				xdisplay: 99,
 				wayland_display: "wayland-pyroshine-test".into(),

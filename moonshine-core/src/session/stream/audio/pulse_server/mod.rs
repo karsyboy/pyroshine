@@ -2141,6 +2141,7 @@ mod receive_tests {
 		);
 
 		let context = crate::session::application::ApplicationContext {
+			seat_input: None,
 			unit_name: "test.service".into(),
 			pulse_socket_path: server.path.clone(),
 			xdisplay: 0,

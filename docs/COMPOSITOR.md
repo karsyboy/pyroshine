@@ -378,6 +378,54 @@ client as `MappingNotify`, and Wine rebuilds its keyboard tables on it, which
 made the game hitch on every key. The global is offered at version 2, so
 Steam does not send version 3's pointer requests.
 
+### Session-local virtual keyboards and mice
+
+The headless compositor has no host libinput seat. The sandbox's uinput proxy
+already creates session-tagged kernel devices, which applications can open;
+the package's udev rule prevents the desktop compositor from using them.
+That alone does not deliver keyboard or pointer input to the isolated seat.
+
+In Game Mode, `sandbox/uinput_seat.rs` mirrors supported input from successful
+proxy writes to the compositor's existing input channel. Capabilities are
+recorded from successful uinput setup calls (including legacy absolute-axis
+setup); only devices with keyboard or pointer capabilities are eligible.
+The relay aggregates relative axes and wheel events until `SYN_REPORT`,
+normalizes absolute mouse axes to the output, and prefers high-resolution
+wheel events over the matching legacy wheel events in the same frame. The
+real kernel device still receives its original writes. The relay does not open
+host evdev devices, bypass the sandbox, or change virtual-gamepad feedback.
+Gamepad and tablet capabilities exclude a device from the relay; virtual
+controllers remain available through their normal kernel device nodes.
+
+`compositor/input.rs` tracks key and mouse-button ownership separately for the
+remote control stream and each relayed device. A press enters the seat once,
+and the last owner to release it produces the release. Destroying a uinput
+device, closing its proxy handle or stopping the proxy releases that device's
+held inputs; resetting the remote control stream does not release another
+source's inputs. Synthetic text from Moonlight and Steam's on-screen keyboard
+uses separate Smithay keyboard sources, so a synthetic key tap cannot release
+a key or modifier held by the remote client or a sandbox device. Held modifiers
+may still affect text entry; the relay does not change the text input method.
+The Game Mode input endpoint is not passed to Desktop Mode.
+
+The proxy has a bounded mailbox with a coalesced wake on the input channel.
+The compositor drains it once at the end of a dispatch, after other ready
+sources have had a chance to run. Ordering within the sandbox is preserved;
+remote and sandbox producers are independent. The mailbox counts both
+messages and individual events (1024 units per pending batch),
+including device removals. When overloaded, it discards pending sandbox input
+and replaces it with a barrier that releases all sandbox-owned keys and buttons.
+It discards further sandbox messages until the compositor takes that barrier;
+remote input is unaffected. Subsequent complete frames can be delivered again.
+The proxy never waits for the compositor to consume a frame, and the original
+kernel writes are not affected by relay overload.
+
+The relay is for standard virtual keyboards and relative/absolute mice using
+the proxy's native input-event ABI, not a general libinput replacement: touch,
+pen, controller axes, kernel repeat events and force feedback are not injected
+into the seat. It mirrors writes rather than reading back the kernel's evdev
+queue, so kernel-specific axis filtering and repeat behavior are not emulated.
+
 Controller Guide shortcuts are described in
 [configuration](CONFIGURATION.md#streamcontrolgamepadhome_button). Prefer physical
 Guide or the explicit Back+Start policy so games receive real Select holds.

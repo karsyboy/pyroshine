@@ -1,14 +1,17 @@
 //! Input event processing for the compositor.
 //!
-//! Input events from the Moonlight control stream are sent to the compositor
+//! Input events from the Moonlight control stream and the session uinput proxy are sent to the compositor
 //! via a `calloop::channel`. The compositor injects them directly into the
 //! Smithay `Seat` — no libei or EIS socket needed.
+
+use std::collections::{BTreeSet, HashMap};
 
 use smithay::backend::input::{
 	Axis, ButtonState, InputTime, KeyState, TabletToolCapabilities, TabletToolDescriptor, TabletToolType, TouchSlot,
 };
 use smithay::desktop::WindowSurfaceType;
-use smithay::input::keyboard::{FilterResult, KeyboardHandle, Keycode};
+use smithay::input::SeatHandler;
+use smithay::input::keyboard::{FilterResult, KeyboardHandle, KeyboardSource, Keycode};
 use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent};
 use smithay::input::tablet::TabletSeatTrait;
 use smithay::input::tablet::tool::{
@@ -20,21 +23,182 @@ use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint};
 use smithay::wayland::seat::WaylandFocus;
 
-use crate::session::capture::input::CaptureInputEvent;
+use crate::session::capture::input::{CaptureInputEvent, SandboxInputEvent, SandboxInputMessage};
 use crate::session::compositor::state::MoonshineCompositor;
 
-/// Process an input event received from the Moonlight control stream.
-///
-/// Called on the compositor's calloop thread when the channel source fires.
-/// Events are injected directly into the Smithay Seat — no libei needed
-/// since we *are* the compositor.
+/// The seat combines multiple input sources. A key/button is released only
+/// after its last owner releases it, including on device removal or client reset.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum HeldInput {
+	Key(u32),
+	Button(u32),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum InputSource {
+	Remote,
+	Sandbox(u64),
+}
+
+#[derive(Default)]
+pub(super) struct InputSources {
+	held: HashMap<HeldInput, BTreeSet<InputSource>>,
+}
+
+impl InputSources {
+	/// Returns true only for the first press and the last release.
+	fn update(&mut self, source: InputSource, input: HeldInput, pressed: bool) -> bool {
+		if pressed {
+			let owners = self.held.entry(input).or_default();
+			let first = owners.is_empty();
+			owners.insert(source);
+			first
+		} else {
+			let Some(owners) = self.held.get_mut(&input) else {
+				return false;
+			};
+			if !owners.remove(&source) || !owners.is_empty() {
+				return false;
+			}
+			self.held.remove(&input);
+			true
+		}
+	}
+
+	fn release(&mut self, source: InputSource) -> Vec<HeldInput> {
+		self.release_matching(|owner| owner == source)
+	}
+
+	fn release_sandbox(&mut self) -> Vec<HeldInput> {
+		self.release_matching(|owner| matches!(owner, InputSource::Sandbox(_)))
+	}
+
+	fn release_matching(&mut self, matches: impl Fn(InputSource) -> bool) -> Vec<HeldInput> {
+		let mut released = Vec::new();
+		self.held.retain(|input, owners| {
+			owners.retain(|owner| !matches(*owner));
+			if owners.is_empty() {
+				released.push(*input);
+				false
+			} else {
+				true
+			}
+		});
+		released.sort_unstable();
+		released
+	}
+}
+
+fn held_event(input: HeldInput, pressed: bool) -> CaptureInputEvent {
+	match (input, pressed) {
+		(HeldInput::Key(keycode), true) => CaptureInputEvent::KeyDown { keycode },
+		(HeldInput::Key(keycode), false) => CaptureInputEvent::KeyUp { keycode },
+		(HeldInput::Button(button), true) => CaptureInputEvent::MouseButtonDown { button },
+		(HeldInput::Button(button), false) => CaptureInputEvent::MouseButtonUp { button },
+	}
+}
+
+fn update_held(state: &mut MoonshineCompositor, source: InputSource, input: HeldInput, pressed: bool) {
+	if state.input_sources.update(source, input, pressed) {
+		inject_input(held_event(input, pressed), state);
+	}
+}
+
+fn release_source(state: &mut MoonshineCompositor, source: InputSource) {
+	for input in state.input_sources.release(source) {
+		inject_input(held_event(input, false), state);
+	}
+}
+
+/// Route input from the control stream or the session's uinput proxy into the
+/// same Smithay seat, preserving independent key/button ownership.
 pub(crate) fn process_input(event: CaptureInputEvent, state: &mut MoonshineCompositor) {
+	use CaptureInputEvent as Event;
+	match event {
+		Event::KeyDown { keycode } => update_held(state, InputSource::Remote, HeldInput::Key(keycode), true),
+		Event::KeyUp { keycode } => update_held(state, InputSource::Remote, HeldInput::Key(keycode), false),
+		Event::MouseButtonDown { button } => update_held(state, InputSource::Remote, HeldInput::Button(button), true),
+		Event::MouseButtonUp { button } => update_held(state, InputSource::Remote, HeldInput::Button(button), false),
+		Event::Reset { ready, .. } => {
+			// The compositor's actual remote-owned state is authoritative. Do not
+			// release a key still held by a session-local input device.
+			release_source(state, InputSource::Remote);
+			inject_input(
+				Event::Reset {
+					keys: Vec::new(),
+					buttons: Vec::new(),
+					ready,
+				},
+				state,
+			);
+		},
+		Event::SandboxInputReady(queue) => {
+			// Keep the mailbox pending until the end of this dispatch. A busy
+			// proxy cannot refill it and post another wake while calloop drains
+			// the input channel, or monopolize the loop with repeated batches.
+			state.handle.insert_idle(move |state| {
+				for message in queue.take() {
+					process_sandbox_input(message, state);
+				}
+				let _ = state.display_handle.flush_clients();
+			});
+		},
+		_ => inject_input(event, state),
+	}
+}
+
+fn process_sandbox_input(message: SandboxInputMessage, state: &mut MoonshineCompositor) {
+	use CaptureInputEvent as Event;
+	match message {
+		SandboxInputMessage::Removed { device } => release_source(state, InputSource::Sandbox(device)),
+		SandboxInputMessage::ResetAll => {
+			for input in state.input_sources.release_sandbox() {
+				inject_input(held_event(input, false), state);
+			}
+		},
+		SandboxInputMessage::Frame { device, events } => {
+			let source = InputSource::Sandbox(device);
+			for event in events {
+				match event {
+					SandboxInputEvent::Key { code, pressed } => {
+						update_held(state, source, HeldInput::Key(code), pressed)
+					},
+					SandboxInputEvent::Button { code, pressed } => {
+						update_held(state, source, HeldInput::Button(code), pressed)
+					},
+					SandboxInputEvent::Relative { dx, dy } => inject_input(Event::MouseMoveRelative { dx, dy }, state),
+					SandboxInputEvent::Absolute { x, y } => inject_input(
+						Event::MouseMoveAbsolute {
+							x,
+							y,
+							screen_width: i16::MAX,
+							screen_height: i16::MAX,
+						},
+						state,
+					),
+					SandboxInputEvent::Scroll { horizontal, amount } => inject_input(
+						if horizontal {
+							Event::ScrollHorizontal { amount }
+						} else {
+							Event::ScrollVertical { amount }
+						},
+						state,
+					),
+				}
+			}
+		},
+	}
+}
+
+/// Inject already-routed input on the compositor's calloop thread.
+fn inject_input(event: CaptureInputEvent, state: &mut MoonshineCompositor) {
 	let serial = SERIAL_COUNTER.next_serial();
 	let time = InputTime::from_millis(state.clock.now().as_millis());
 
 	// Pointer use activates the fallback cursor; it never overrides an app hide.
 	match event {
-		CaptureInputEvent::Reset { .. }
+		CaptureInputEvent::SandboxInputReady(_)
+		| CaptureInputEvent::Reset { .. }
 		| CaptureInputEvent::KeyDown { .. }
 		| CaptureInputEvent::KeyUp { .. }
 		| CaptureInputEvent::TypeText { .. }
@@ -49,15 +213,12 @@ pub(crate) fn process_input(event: CaptureInputEvent, state: &mut MoonshineCompo
 	}
 
 	match event {
-		CaptureInputEvent::Reset { keys, buttons, ready } => {
+		CaptureInputEvent::SandboxInputReady(_) => {
+			unreachable!("input must be routed first")
+		},
+		CaptureInputEvent::Reset { ready, .. } => {
 			state.pending_text.clear();
-			for keycode in keys {
-				process_input(CaptureInputEvent::KeyUp { keycode }, state);
-			}
-			for button in buttons {
-				process_input(CaptureInputEvent::MouseButtonUp { button }, state);
-			}
-			process_input(CaptureInputEvent::TouchCancelAll, state);
+			inject_input(CaptureInputEvent::TouchCancelAll, state);
 			release_pen(state, time);
 			let _ = ready.send(());
 		},
@@ -224,7 +385,7 @@ pub(crate) fn process_input(event: CaptureInputEvent, state: &mut MoonshineCompo
 				state,
 				AxisFrame::new(time)
 					.value(Axis::Vertical, -(amount as f64) / 120.0 * 15.0)
-					.v120(Axis::Vertical, -amount as i32),
+					.v120(Axis::Vertical, -i32::from(amount)),
 			);
 			pointer.frame(state);
 		},
@@ -372,32 +533,64 @@ fn type_text(state: &mut MoonshineCompositor, text: &str, time: InputTime) {
 		return;
 	};
 
+	// The normal remote/uinput owners enter Smithay through MAIN. A
+	// synthetic modifier or key tap must never release one of those owners.
+	let source = KeyboardSource::new_auxiliary();
 	for codepoint in text.chars() {
-		type_codepoint(state, &keyboard, codepoint, time);
+		type_codepoint(state, &keyboard, source, codepoint, time);
 	}
 }
 
 /// Type a single code point via Ctrl+Shift+U.
-fn type_codepoint(
-	state: &mut MoonshineCompositor,
-	keyboard: &KeyboardHandle<MoonshineCompositor>,
+fn type_codepoint<D: SeatHandler>(
+	state: &mut D,
+	keyboard: &KeyboardHandle<D>,
+	source: KeyboardSource,
 	codepoint: char,
 	time: InputTime,
 ) {
 	// Ctrl+Shift+U opens the Unicode input method. The modifiers are released
-	// before the hex digits, which are typed unmodified.
-	inject_key(state, keyboard, Keycode::new(KEY_LEFTCTRL), KeyState::Pressed, time);
-	inject_key(state, keyboard, Keycode::new(KEY_LEFTSHIFT), KeyState::Pressed, time);
-	tap_key(state, keyboard, Keycode::new(KEY_U), time);
-	inject_key(state, keyboard, Keycode::new(KEY_LEFTSHIFT), KeyState::Released, time);
-	inject_key(state, keyboard, Keycode::new(KEY_LEFTCTRL), KeyState::Released, time);
+	// before the hex digits. Other sources retain their held modifiers.
+	inject_key(
+		state,
+		keyboard,
+		source,
+		Keycode::new(KEY_LEFTCTRL),
+		KeyState::Pressed,
+		time,
+	);
+	inject_key(
+		state,
+		keyboard,
+		source,
+		Keycode::new(KEY_LEFTSHIFT),
+		KeyState::Pressed,
+		time,
+	);
+	tap_key(state, keyboard, source, Keycode::new(KEY_U), time);
+	inject_key(
+		state,
+		keyboard,
+		source,
+		Keycode::new(KEY_LEFTSHIFT),
+		KeyState::Released,
+		time,
+	);
+	inject_key(
+		state,
+		keyboard,
+		source,
+		Keycode::new(KEY_LEFTCTRL),
+		KeyState::Released,
+		time,
+	);
 
 	for digit in format!("{:X}", codepoint as u32).chars() {
-		tap_key(state, keyboard, hex_keycode(digit), time);
+		tap_key(state, keyboard, source, hex_keycode(digit), time);
 	}
 
 	// Enter commits the code point.
-	tap_key(state, keyboard, Keycode::new(KEY_ENTER), time);
+	tap_key(state, keyboard, source, Keycode::new(KEY_ENTER), time);
 }
 
 /// Map an uppercase hex digit to the xkb keycode of its standard key.
@@ -424,24 +617,27 @@ fn hex_keycode(digit: char) -> Keycode {
 	Keycode::new(evdev + 8)
 }
 
-fn tap_key(
-	state: &mut MoonshineCompositor,
-	keyboard: &KeyboardHandle<MoonshineCompositor>,
+fn tap_key<D: SeatHandler>(
+	state: &mut D,
+	keyboard: &KeyboardHandle<D>,
+	source: KeyboardSource,
 	keycode: Keycode,
 	time: InputTime,
 ) {
-	inject_key(state, keyboard, keycode, KeyState::Pressed, time);
-	inject_key(state, keyboard, keycode, KeyState::Released, time);
+	inject_key(state, keyboard, source, keycode, KeyState::Pressed, time);
+	inject_key(state, keyboard, source, keycode, KeyState::Released, time);
 }
 
-fn inject_key(
-	state: &mut MoonshineCompositor,
-	keyboard: &KeyboardHandle<MoonshineCompositor>,
+pub(super) fn inject_key<D: SeatHandler>(
+	state: &mut D,
+	keyboard: &KeyboardHandle<D>,
+	source: KeyboardSource,
 	keycode: Keycode,
 	key_state: KeyState,
 	time: InputTime,
 ) {
-	keyboard.input::<(), _>(
+	keyboard.input_from_source::<(), _>(
+		source,
 		state,
 		keycode,
 		key_state,
@@ -766,4 +962,130 @@ fn find_surface_at(
 		}
 	}
 	None
+}
+
+#[cfg(test)]
+mod source_tests {
+	use super::*;
+
+	#[test]
+	fn first_press_and_last_release_across_remote_and_local_sources() {
+		let mut state = InputSources::default();
+		let key = HeldInput::Key(17);
+		let local = InputSource::Sandbox(1);
+		assert!(state.update(InputSource::Remote, key, true));
+		assert!(!state.update(local, key, true));
+		assert!(!state.update(local, key, true));
+		assert!(!state.update(InputSource::Sandbox(2), key, false));
+		assert!(!state.update(InputSource::Remote, key, false));
+		assert!(state.update(local, key, false));
+		assert!(!state.update(local, key, false));
+		assert!(state.held.is_empty());
+	}
+
+	#[test]
+	fn reset_and_unplug_release_only_their_own_keys_and_buttons() {
+		let mut state = InputSources::default();
+		let key = HeldInput::Key(17);
+		let button = HeldInput::Button(0x110);
+		let remote_key = HeldInput::Key(30);
+		let first = InputSource::Sandbox(1);
+		let second = InputSource::Sandbox(2);
+		assert!(state.update(InputSource::Remote, key, true));
+		assert!(state.update(InputSource::Remote, remote_key, true));
+		assert!(!state.update(first, key, true));
+		assert!(state.update(first, button, true));
+		assert!(!state.update(second, button, true));
+		assert_eq!(state.release(InputSource::Remote), vec![remote_key]);
+		assert_eq!(state.release(first), vec![key]);
+		assert_eq!(state.release(second), vec![button]);
+		assert!(state.release(first).is_empty());
+		assert!(state.held.is_empty());
+	}
+
+	#[test]
+	fn sandbox_overload_releases_only_sandbox_owners() {
+		let mut state = InputSources::default();
+		let shared_key = HeldInput::Key(17);
+		let sandbox_key = HeldInput::Key(30);
+		let sandbox_button = HeldInput::Button(0x110);
+		let remote_button = HeldInput::Button(0x111);
+		let local = InputSource::Sandbox(1);
+		assert!(state.update(InputSource::Remote, shared_key, true));
+		assert!(!state.update(local, shared_key, true));
+		assert!(state.update(local, sandbox_key, true));
+		assert!(state.update(InputSource::Sandbox(2), sandbox_button, true));
+		assert!(state.update(InputSource::Remote, remote_button, true));
+		assert_eq!(state.release_sandbox(), vec![sandbox_key, sandbox_button]);
+		assert!(state.release_sandbox().is_empty());
+		assert!(state.release(local).is_empty());
+		assert!(state.update(local, sandbox_key, true));
+		assert!(state.update(local, sandbox_key, false));
+		assert_eq!(state.release(InputSource::Remote), vec![shared_key, remote_button]);
+		assert!(state.held.is_empty());
+	}
+
+	// No GPU or Wayland client is needed to exercise Smithay's real seat state.
+	struct KeyboardTestState {
+		seats: smithay::input::SeatState<Self>,
+	}
+
+	use smithay::reexports::wayland_server::{Client, protocol::wl_surface::WlSurface};
+	use smithay::wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState};
+	use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
+
+	impl SeatHandler for KeyboardTestState {
+		type KeyboardFocus = WlSurface;
+		type PointerFocus = WlSurface;
+		type TouchFocus = WlSurface;
+
+		fn seat_state(&mut self) -> &mut smithay::input::SeatState<Self> {
+			&mut self.seats
+		}
+	}
+
+	impl CompositorHandler for KeyboardTestState {
+		fn compositor_state(&mut self) -> &mut CompositorState {
+			unreachable!("no Wayland surfaces in this test")
+		}
+
+		fn client_compositor_state<'a>(&self, _: &'a Client) -> &'a CompositorClientState {
+			unreachable!("no Wayland clients in this test")
+		}
+
+		fn commit(&mut self, _: &WlSurface) {}
+	}
+
+	impl PointerConstraintsHandler for KeyboardTestState {}
+
+	#[test]
+	fn synthetic_text_and_action_taps_do_not_release_main_keys() {
+		let mut state = KeyboardTestState {
+			seats: smithay::input::SeatState::new(),
+		};
+		let mut seat = state.seats.new_seat("input-test");
+		let keyboard = seat
+			.add_keyboard(smithay::input::keyboard::XkbConfig::default(), 200, 25)
+			.unwrap();
+		let time = InputTime::now();
+		let main = KeyboardSource::MAIN;
+		let ctrl = Keycode::new(KEY_LEFTCTRL);
+		let shift = Keycode::new(KEY_LEFTSHIFT);
+		let enter = Keycode::new(KEY_ENTER);
+		for key in [ctrl, shift, enter] {
+			inject_key(&mut state, &keyboard, main, key, KeyState::Pressed, time);
+		}
+		let held = keyboard.pressed_keys();
+		assert_eq!(held.len(), 3);
+		// Run the actual Moonlight Unicode sequence, including the shared modifiers.
+		type_codepoint(&mut state, &keyboard, KeyboardSource::new_auxiliary(), 'é', time);
+		assert_eq!(keyboard.pressed_keys(), held);
+		// The Steam input method uses the same source-aware injector for its taps.
+		tap_key(&mut state, &keyboard, KeyboardSource::new_auxiliary(), enter, time);
+		assert_eq!(keyboard.pressed_keys(), held);
+		for key in [ctrl, shift, enter] {
+			inject_key(&mut state, &keyboard, main, key, KeyState::Released, time);
+		}
+		assert!(keyboard.pressed_keys().is_empty());
+	}
 }

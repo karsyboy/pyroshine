@@ -399,6 +399,7 @@ fn stream_setup_failure(stream: &str, port: u16) -> SessionFailure {
 
 /// Initialized session state — components created, capture and app not yet started.
 pub(crate) struct InitializedSession {
+	seat_input: Option<calloop::channel::Sender<capture::input::CaptureInputEvent>>,
 	context: SessionContext,
 	capture: CaptureSource,
 	audio_stream: AudioStream,
@@ -470,10 +471,12 @@ impl InitializedSession {
 			.mode
 			.is_game()
 			.then(|| crate::sandbox::device_tag(pulse_runtime_subdir()));
+		let seat_input = context.application.mode.is_game().then(|| endpoints.input.clone());
 		let control_stream = ControlStream::new(control_config, address, endpoints.input, device_tag, stop.clone())
 			.map_err(|()| stream_setup_failure("control", control_port))?;
 
 		Ok(Self {
+			seat_input,
 			context,
 			capture,
 			audio_stream: audio,
@@ -495,6 +498,7 @@ impl InitializedSession {
 		sandbox: &crate::sandbox::SandboxConfig,
 	) -> Result<LaunchedSession, SessionFailure> {
 		let Self {
+			seat_input,
 			context,
 			capture,
 			audio_stream: mut audio,
@@ -543,6 +547,7 @@ impl InitializedSession {
 		let application = Application::spawn(
 			context.application.clone(),
 			ApplicationContext {
+				seat_input,
 				unit_name: application_unit_name().to_string(),
 				session_name: pulse_runtime_subdir().to_string(),
 				sandbox: sandbox.clone(),
