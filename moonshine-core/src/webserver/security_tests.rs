@@ -32,6 +32,7 @@ fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 		probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
 		name: "SecurityTest".into(),
 		rtsp_port: 48010,
+		encryption_policy: Default::default(),
 		webserver_config: WebserverConfig {
 			port: HTTP_PORT,
 			enable_pairing,
@@ -768,6 +769,154 @@ fn launch_params(overrides: &[(&str, Option<&str>)]) -> HashMap<String, String> 
 		};
 	}
 	params
+}
+
+#[tokio::test]
+async fn rtsp_encryption_policy_matches_corever_at_http_boundary() {
+	use crate::session::stream::encryption::EncryptionPolicy;
+
+	let mut fixture = fixture(true, WebLimits::default());
+	let server = &mut fixture.server;
+	let lan: SocketAddr = REMOTE.parse().unwrap();
+	let wan: SocketAddr = "203.0.113.10:50000".parse().unwrap();
+	let mapped_wan: SocketAddr = "[::ffff:203.0.113.10]:50000".parse().unwrap();
+	for (mode, peer, corever, expected) in [
+		(1, wan, None, Ok(false)),
+		(1, wan, Some("0"), Ok(false)),
+		(1, wan, Some("1"), Ok(true)),
+		(2, wan, None, Err(403)),
+		(2, wan, Some("0"), Err(403)),
+		(2, wan, Some("1"), Ok(true)),
+		(2, mapped_wan, Some("0"), Err(403)),
+		(2, wan, Some("2"), Ok(true)),
+		(2, lan, None, Ok(false)),
+		(2, lan, Some("1"), Ok(true)),
+		(2, lan, Some("-1"), Err(400)),
+		(1, wan, Some("yes"), Err(400)),
+		(2, wan, Some("4294967296"), Err(400)),
+	] {
+		server.encryption_policy = EncryptionPolicy::new(0, mode);
+		let params = launch_params(&[("corever", corever)]);
+		assert_eq!(
+			server.rtsp_encryption(&params, peer).map_err(|(code, _)| code),
+			expected
+		);
+	}
+	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
+}
+
+/// The HTTP policy and fresh-key checks must run before replacing a live
+/// application, changing the client address or publishing a new key generation.
+#[tokio::test]
+async fn rejected_encryption_requests_preserve_the_live_session() {
+	use crate::app_scanner::{Library, legacy_id};
+	use crate::session::application::ApplicationConfig;
+	use crate::session::stream::encryption::EncryptionPolicy;
+
+	let mut fixture = fixture(true, WebLimits::default());
+	fixture.server.encryption_policy = EncryptionPolicy::new(0, 2);
+	fixture.server.library = Library::fixed(&[
+		ApplicationConfig {
+			title: "First".into(),
+			command: vec!["/usr/bin/true".into()],
+			..Default::default()
+		},
+		ApplicationConfig {
+			title: "Second".into(),
+			command: vec!["/usr/bin/true".into()],
+			..Default::default()
+		},
+	]);
+	let server = &fixture.server;
+	let entry = server.library.catalog().find(legacy_id("First")).unwrap().clone();
+	let next = legacy_id("Second").to_string();
+	let lan: SocketAddr = REMOTE.parse().unwrap();
+	let wan: SocketAddr = "203.0.113.10:50000".parse().unwrap();
+	let key_hex = "07070707070707070707070707070707";
+	let keys = SessionKeyData::from_params(key_hex, "1").unwrap();
+	let _foreground = server
+		.session_manager
+		.reporting_session_for_test(SessionContext {
+			application: entry.application,
+			application_id: entry.id,
+			resolution: (1920, 1080),
+			refresh_rate: 60,
+			hdr: false,
+			hdr_mode: None,
+			audio_channels: AudioChannels::Stereo,
+			audio_channel_mask: 3,
+			client_ip: lan.ip(),
+			client_identity: None,
+			vrr_requested: false,
+			browser: None,
+			keys: SessionKeys::Keys(keys.clone()),
+		})
+		.await;
+	server
+		.session_manager
+		.authorize_encrypted_rtsp_for_test(lan.ip(), keys)
+		.await;
+	let (grant, active_keys) = server.session_manager.authorize_rtsp(lan.ip()).await.unwrap();
+	let active_keys = active_keys.unwrap();
+	let original = server.session_manager.session_view().await.unwrap();
+	for (corever, code) in [(None, 403), (Some("0"), 403), (Some("bad"), 400)] {
+		let params = launch_params(&[("appid", Some(&next)), ("corever", corever)]);
+		let launch = body_text(server.launch(params.clone(), None, wan, Some("client".into())).await).await;
+		let resume = body_text(server.resume(params, None, wan, Some("client".into())).await).await;
+		let status = format!("status_code=\"{code}\"");
+		assert!(launch.contains(&status), "{corever:?}: {launch}");
+		assert!(resume.contains(&status), "{corever:?}: {resume}");
+	}
+
+	// A key ID change does not make an already admitted AES key fresh.
+	let params = launch_params(&[
+		("appid", Some(&next)),
+		("corever", Some("1")),
+		("rikey", Some(key_hex)),
+		("rikeyid", Some("2")),
+	]);
+	let resume = body_text(server.resume(params.clone(), None, wan, Some("client".into())).await).await;
+	assert!(
+		resume.contains("status_code=\"400\"") && resume.contains("fresh session key"),
+		"{resume}"
+	);
+	// An initial replacement prompt changes no session state; a confirmed
+	// launch using the old key is rejected before the existing app is stopped.
+	let prompt = body_text(server.launch(params.clone(), None, wan, Some("client".into())).await).await;
+	assert!(prompt.contains("status_code=\"410\""), "{prompt}");
+	let launch = body_text(server.launch(params, None, wan, Some("client".into())).await).await;
+	assert!(
+		launch.contains("status_code=\"400\"") && launch.contains("fresh session key"),
+		"{launch}"
+	);
+	assert!(!resume.contains(key_hex) && !launch.contains(key_hex));
+
+	// A fresh key is not consumed by the first replacement confirmation prompt.
+	let fresh = "08080808080808080808080808080808";
+	let params = launch_params(&[("appid", Some(&next)), ("corever", Some("1")), ("rikey", Some(fresh))]);
+	let prompt = body_text(server.launch(params, None, wan, Some("other-client".into())).await).await;
+	assert!(prompt.contains("status_code=\"410\""), "{prompt}");
+	let fresh = SessionKeyData::from_params(fresh, "3")
+		.unwrap()
+		.with_rtsp_encryption(true);
+	assert!(server.reserve_rtsp_key(&fresh).await.is_ok());
+
+	let (current, current_keys) = server.session_manager.authorize_rtsp(lan.ip()).await.unwrap();
+	let current_keys = current_keys.unwrap();
+	assert_eq!(current, grant);
+	assert_eq!(
+		current_keys.material().generation(),
+		active_keys.material().generation()
+	);
+	assert_eq!(current_keys.key_id(), active_keys.key_id());
+	assert!(server.session_manager.authorize_rtsp(wan.ip()).await.is_none());
+	let view = server.session_manager.session_view().await.unwrap();
+	assert_eq!(
+		(view.epoch, view.application_id, view.client_ip),
+		(original.epoch, original.application_id, lan.ip())
+	);
+	server.session_manager.stop_session().await.unwrap();
+	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
 }
 
 #[tokio::test]
