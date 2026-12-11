@@ -946,12 +946,26 @@ pub(crate) fn config_schema() -> ConfigSchema {
 			FieldKind::Bool,
 		),
 		Field::new(
+			"stream.lan_encryption_mode",
+			"security",
+			"LAN encryption mode",
+			"0: unencrypted video; 1: negotiate encryption; 2: require encrypted RTSP, audio and video. Unset uses 0 (or 1 with the legacy video setting).",
+			optional(integer(0.0, 2.0, None), ""),
+		),
+		Field::new(
+			"stream.wan_encryption_mode",
+			"security",
+			"WAN encryption mode",
+			"0: unencrypted video; 1: negotiate encryption; 2: require encrypted RTSP, audio and video. Unset uses 1.",
+			optional(integer(0.0, 2.0, None), ""),
+		),
+		Field::new(
 			"stream.video.encrypt",
 			"security",
-			"Encrypt video",
-			"Encrypt the video stream with AES-128-GCM when the client supports it.",
+			"Legacy LAN video encryption opt-in",
+			"Used only when LAN encryption mode is unset. Prefer the LAN and WAN policies above.",
 			FieldKind::Bool,
-		),
+		).advanced(),
 		Field::new(
 			"webserver.certificate",
 			"security",
@@ -1395,6 +1409,8 @@ pub(crate) mod tests {
 		config["management"]["allowed_hosts"] = json!(["streambox.lan"]);
 		config["compositor"]["keyboard"]["options"] = json!("caps:escape");
 		config["stream"]["control"]["gamepad"]["home_button"]["trigger"] = json!("back_start");
+		config["stream"]["lan_encryption_mode"] = json!(0);
+		config["stream"]["wan_encryption_mode"] = json!(2);
 		config["sandbox"] = json!({"devices": ["/dev/ttyACM0"]});
 		let launch = json!({
 			"pre_command": [["/usr/bin/true"]],

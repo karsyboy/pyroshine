@@ -839,6 +839,74 @@ async fn concurrent_announce_and_play_are_ordered() {
 	h.assert_released().await;
 }
 
+/// A LAN session can reconnect from a WAN address with encrypted RTSP and
+/// media. The old plaintext epoch cannot commit after authorization rotates;
+/// both media are paused before the encrypted contexts are activated.
+#[tokio::test]
+async fn lan_to_wan_encrypted_resume_replaces_the_plaintext_generation() {
+	let h = Harness::new();
+	let lan = h.active().await;
+	let original = h.core.session_view().await.unwrap();
+	assert!(h.core.authorize_rtsp(h.client).await.unwrap().1.is_none());
+	let (mut video, mut audio) = original.streams.unwrap();
+	assert!(!video.encrypt_video && !audio.encrypt_audio);
+	let wan: IpAddr = "203.0.113.10".parse().unwrap();
+	let keys = keys_with_id(2).with_rtsp_encryption(true);
+	// Concurrent HTTP requests cannot both admit the same key.
+	let (first, second) = tokio::join!(h.core.reserve_rtsp_key(&keys), h.core.reserve_rtsp_key(&keys));
+	assert!(matches!(
+		(first, second),
+		(Ok(()), Err(RtspKeyError::Reused)) | (Err(RtspKeyError::Reused), Ok(()))
+	));
+	h.core
+		.resume_session(keys.clone(), ResumeRequest::default(), wan)
+		.await
+		.unwrap();
+	let (grant, active_keys) = h.core.authorize_rtsp(wan).await.unwrap();
+	let active_keys = active_keys.unwrap();
+	assert!(grant.generation() > lan.generation());
+	assert!(h.core.authorize_rtsp(h.client).await.is_none());
+	assert!(h.announce(&lan).await.is_err());
+	assert!(h.core.start_session(&lan).await.is_err());
+	assert!(h.core.start_session(&grant).await.is_err(), "PLAY needs a new ANNOUNCE");
+	// An internal publication of an already consumed admission is rejected
+	// without rotating the currently valid generation, even without HTTP.
+	assert!(
+		h.core
+			.resume_session(keys, ResumeRequest::default(), h.client)
+			.await
+			.is_err()
+	);
+	let (current, current_keys) = h.core.authorize_rtsp(wan).await.unwrap();
+	assert_eq!(current, grant);
+	assert_eq!(
+		current_keys.unwrap().material().generation(),
+		active_keys.material().generation()
+	);
+	assert_eq!(h.calls(Op::Pause), 0);
+	assert_eq!(h.calls(Op::Resume), 0);
+
+	video.encrypt_video = true;
+	audio.encrypt_audio = true;
+	h.core.set_stream_context(&grant, video, audio, true).await.unwrap();
+	assert_eq!(h.calls(Op::Pause), 1);
+	h.core.start_session(&grant).await.unwrap();
+	assert_eq!(h.calls(Op::Resume), 1);
+	let view = h.core.session_view().await.unwrap();
+	assert_eq!(view.epoch, original.epoch);
+	assert_eq!(view.client_ip, wan);
+	let (video, audio) = view.streams.unwrap();
+	assert!(video.encrypt_video && audio.encrypt_audio);
+	{
+		let plans = h.backend().plans.lock().unwrap();
+		assert_eq!(plans.len(), 1);
+		assert!(plans[0].video_recreated && plans[0].audio.encrypt_audio);
+		assert_eq!((plans[0].generation, plans[0].key_id), (grant.generation(), 2));
+	}
+	h.core.stop_session().await.unwrap();
+	h.assert_released().await;
+}
+
 /// Reporting follows the authenticated generation, even before reconnect PLAY,
 /// while the launch context, application and session lifetime remain retained.
 #[tokio::test]

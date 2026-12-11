@@ -8,6 +8,7 @@ use crate::session::stream::video::VideoStreamConfig;
 pub mod audio;
 pub mod control;
 pub(crate) mod counters;
+pub mod encryption;
 pub(crate) mod qos;
 pub mod video;
 
@@ -19,6 +20,13 @@ pub(crate) mod test_support;
 pub struct StreamConfig {
 	/// Port to bind the RTSP server to.
 	pub port: u16,
+
+	/// Sunshine-compatible LAN video encryption policy (0, 1 or 2).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub lan_encryption_mode: Option<u8>,
+	/// Sunshine-compatible WAN video encryption policy (0, 1 or 2).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub wan_encryption_mode: Option<u8>,
 
 	/// Configuration for the video stream.
 	pub video: VideoStreamConfig,
@@ -39,11 +47,23 @@ impl Default for StreamConfig {
 	fn default() -> Self {
 		Self {
 			port: 48010,
+			lan_encryption_mode: None,
+			wan_encryption_mode: None,
 			video: Default::default(),
 			audio: Default::default(),
 			control: Default::default(),
 			timeout: 60,
 		}
+	}
+}
+
+impl StreamConfig {
+	/// Explicit policies take precedence over the legacy video encryption opt-in.
+	pub fn encryption_policy(&self) -> encryption::EncryptionPolicy {
+		encryption::EncryptionPolicy::new(
+			self.lan_encryption_mode.unwrap_or(u8::from(self.video.encrypt)),
+			self.wan_encryption_mode.unwrap_or(1),
+		)
 	}
 }
 

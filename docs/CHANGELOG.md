@@ -14,6 +14,10 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Added
+
+- Sunshine-compatible LAN/WAN encryption policies and encrypted GameStream RTSP negotiation, including mandatory encryption checks on launch, resume and ANNOUNCE, and single-use encrypted RTSP key admission with bounded replay history.
+
 ## [v0.23.1] - 2026-12-11
 
 ### Added

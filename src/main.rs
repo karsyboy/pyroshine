@@ -430,6 +430,7 @@ impl Moonshine {
 			_rtsp_server: RtspServer::new(
 				config.address.clone(),
 				config.stream.port,
+				config.stream.encryption_policy(),
 				config.stream.video.clone(),
 				config.stream.audio.clone(),
 				config.stream.control.clone(),
@@ -443,6 +444,7 @@ impl Moonshine {
 				config.name.clone(),
 				config.address.clone(),
 				config.stream.port,
+				config.stream.encryption_policy(),
 				config.webserver.clone(),
 				library,
 				supported_codecs,
