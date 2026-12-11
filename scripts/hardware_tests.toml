@@ -122,6 +122,11 @@ requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
+name = "session::compositor::xwayland_tests::sandbox_keyboard_and_pointer_reach_the_focused_window"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
 name = "session::compositor::xwayland_tests::destroyed_client_dmabufs_release_their_memory"
 requires = ["render-node", "xwayland"]
 timeout = 120

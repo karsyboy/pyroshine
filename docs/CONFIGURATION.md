@@ -705,7 +705,9 @@ sees your files (outside a profile) and your session bus. The sandbox:
   run `systemctl --user` (such as `start-cosmic`) work in the stream. This needs
   the packaged service, whose cgroup is delegated;
 - lets applications create input devices, such as Steam Input's controllers,
-  through a uinput proxy (the `cuse` module and the package's udev rule);
+  through a uinput proxy (the `cuse` module and the package's udev rule).
+  Keyboards and mice created that way also reach the game in Game Mode, so
+  remappers such as AntiMicroX work without extra setup;
 - puts Pyroshine's `steamos-session-select` first in `PATH` for Steam, so
   **Switch to Desktop** in Steam's power menu ends the session. Steam runs it
   only with `-steamos3`, which the default Steam commands use.
