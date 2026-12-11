@@ -12,6 +12,7 @@
 //! - Before `UI_DEV_CREATE`, the proxy sets the device's `phys` to the session's tag (see
 //!   [`super::device_tag`]). The device task then adds the new device to the sandbox, and the
 //!   udev rule keeps it from the desktop's user. The application's own `UI_SET_PHYS` is ignored.
+//! - Game Mode also mirrors keyboard/pointer frames to its compositor, which does not read evdev.
 //!
 //! This speaks the kernel's CUSE protocol (the FUSE protocol on `/dev/cuse`) itself, so it needs
 //! no `libfuse`. One thread serves the device: an event loop over `/dev/cuse`, a stop pipe and an
@@ -29,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::hostdev::PROXY_PREFIX;
+use super::uinput_seat::{InputSender, SeatDevice};
 
 /// How long to wait for the kernel and udevd to make the device node.
 const NODE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -59,6 +61,7 @@ const MAX_WRITE: u32 = 64 * 1024;
 const UINPUT_IOCTL_BASE: u32 = b'U' as u32;
 const UI_DEV_CREATE_NR: u32 = 1;
 const UI_DEV_DESTROY_NR: u32 = 2;
+const UI_ABS_SETUP_NR: u32 = 4;
 /// `UI_SET_EVBIT` to `UI_SET_PROPBIT`: `_IOW('U', nr, int)`, but the value is the argument itself.
 const UI_SET_BIT_NRS: std::ops::RangeInclusive<u32> = 100..=110;
 const UI_SET_PHYS_NR: u32 = 108;
@@ -85,7 +88,7 @@ pub(super) struct UinputProxy {
 impl UinputProxy {
 	/// Create the device for the session `session_name`; its devices get `phys` `<tag>uinput<N>`.
 	/// Blocking: it waits until udevd has made the node.
-	pub fn start(session_name: &str, tag: &str) -> Result<Self, String> {
+	pub fn start(session_name: &str, tag: &str, seat_input: Option<InputSender>) -> Result<Self, String> {
 		let name = format!("{PROXY_PREFIX}{session_name}");
 		if !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
 			return Err(format!(
@@ -113,6 +116,8 @@ impl UinputProxy {
 			phys_prefix: format!("{tag}uinput"),
 			created: 0,
 			files: HashMap::new(),
+			seat_input,
+			seat_devices: HashMap::new(),
 			waiters: HashMap::new(),
 			next_token: 0,
 			polled: HashSet::new(),
@@ -283,11 +288,23 @@ struct Server {
 	created: u32,
 	/// The real `/dev/uinput` files, by their handle.
 	files: HashMap<u64, OwnedFd>,
+	seat_input: Option<InputSender>,
+	seat_devices: HashMap<u64, SeatDevice>,
 	/// The waiters in the epoll set, by token.
 	waiters: HashMap<u64, Waiter>,
 	next_token: u64,
 	/// The notification handles of the polls that wait.
 	polled: HashSet<u64>,
+}
+
+impl Drop for Server {
+	fn drop(&mut self) {
+		if let Some(tx) = &self.seat_input {
+			for device in self.seat_devices.values_mut() {
+				device.remove(tx);
+			}
+		}
+	}
 }
 
 impl Server {
@@ -373,6 +390,9 @@ impl Server {
 		};
 		let fh = file.as_raw_fd() as u64;
 		self.files.insert(fh, file);
+		if self.seat_input.is_some() {
+			self.seat_devices.insert(fh, SeatDevice::default());
+		}
 		tracing::debug!(pid, fh, "uinput proxy: open.");
 		let mut body = Vec::new();
 		body.extend_from_slice(&fh.to_ne_bytes());
@@ -403,6 +423,9 @@ impl Server {
 		};
 		match rustix::io::write(file, data) {
 			Ok(n) => {
+				if let (Some(tx), Some(device)) = (&self.seat_input, self.seat_devices.get_mut(&fh)) {
+					device.write(&data[..n], tx);
+				}
 				let mut body = (n as u32).to_ne_bytes().to_vec();
 				body.extend_from_slice(&0u32.to_ne_bytes());
 				reply(&self.cuse, unique, 0, &body)
@@ -427,6 +450,9 @@ impl Server {
 		}
 		// Closing the real file destroys the devices that it created.
 		self.files.remove(&fh);
+		if let (Some(tx), Some(mut device)) = (&self.seat_input, self.seat_devices.remove(&fh)) {
+			device.remove(tx);
+		}
 		tracing::debug!(fh, "uinput proxy: release.");
 		reply(&self.cuse, unique, 0, &[])
 	}
@@ -489,12 +515,15 @@ impl Server {
 		let is_value = (dir == 0 && (nr == UI_DEV_CREATE_NR || nr == UI_DEV_DESTROY_NR))
 			|| (dir == IOC_WRITE && size == 4 && UI_SET_BIT_NRS.contains(&nr));
 		if is_value {
+			let mut tagged = false;
 			if nr == UI_DEV_CREATE_NR && dir == 0 {
 				let phys = CString::new(format!("{}{}", self.phys_prefix, self.created)).unwrap_or_default();
 				self.created += 1;
 				// SAFETY: a valid string for the ioctl.
 				if unsafe { libc::ioctl(fd, UI_SET_PHYS as _, phys.as_ptr()) } < 0 {
 					tracing::warn!("uinput proxy: UI_SET_PHYS failed: {}", io::Error::last_os_error());
+				} else {
+					tagged = true;
 				}
 			}
 			// SAFETY: these ioctls take an integer argument.
@@ -503,6 +532,15 @@ impl Server {
 				return reply(&self.cuse, unique, -errno(), &[]);
 			}
 			if nr == UI_DEV_CREATE_NR {
+				if tagged
+					&& let Some(device) = self.seat_devices.get_mut(&fh)
+					&& device.activate()
+				{
+					tracing::debug!(
+						fh,
+						"uinput proxy: forwarding session keyboard/pointer to the compositor."
+					);
+				}
 				let mut name = [0u8; 64];
 				// SAFETY: a buffer of the size in the ioctl number.
 				unsafe { libc::ioctl(fd, UI_GET_SYSNAME_64 as _, name.as_mut_ptr()) };
@@ -511,6 +549,16 @@ impl Server {
 					device = %String::from_utf8_lossy(&name[..end]),
 					"uinput proxy: an application in the sandbox created an input device."
 				);
+			}
+			if nr == UI_DEV_DESTROY_NR
+				&& let (Some(tx), Some(device)) = (&self.seat_input, self.seat_devices.get_mut(&fh))
+			{
+				device.remove(tx);
+				*device = SeatDevice::default();
+			} else if dir == IOC_WRITE
+				&& let Some(device) = self.seat_devices.get_mut(&fh)
+			{
+				device.set_bit(nr, arg);
 			}
 			return ioctl_reply(&self.cuse, unique, result, &[]);
 		}
@@ -545,6 +593,12 @@ impl Server {
 		let result = unsafe { libc::ioctl(fd, cmd as _, data.as_mut_ptr()) };
 		if result < 0 {
 			return reply(&self.cuse, unique, -errno(), &[]);
+		}
+		if nr == UI_ABS_SETUP_NR
+			&& dir == IOC_WRITE
+			&& let Some(device) = self.seat_devices.get_mut(&fh)
+		{
+			device.abs_setup(&data);
 		}
 		ioctl_reply(&self.cuse, unique, result, if wants_out { &data[..size] } else { &[] })
 	}

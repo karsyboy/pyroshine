@@ -371,6 +371,7 @@ pub(crate) struct MoonshineCompositor {
 
 	// -- Input --
 	pub seat: Seat<Self>,
+	pub(super) input_sources: super::input::InputSources,
 	/// Clipboard text queued by `TypeText` events, typed in bounded batches on
 	/// successive frame ticks. See [`crate::session::compositor::input`].
 	pub pending_text: String,
@@ -1028,6 +1029,7 @@ impl MoonshineCompositor {
 				vrr_capture_pending: false,
 				content_changed_at: None,
 				seat,
+				input_sources: Default::default(),
 				pending_text: String::new(),
 				input_method,
 				cursor_position: initial_cursor_position,

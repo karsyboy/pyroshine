@@ -102,6 +102,8 @@ pub(crate) struct LaunchSpec<'a> {
 	pub launch_timeout: Duration,
 	/// The profile's home folder, mounted over `$HOME`.
 	pub profile_home: Option<PathBuf>,
+	/// The Game Mode compositor input endpoint, absent for standalone sandbox tests.
+	pub seat_input: Option<super::uinput_seat::InputSender>,
 }
 
 /// Why a launch failed. The log has the details.
@@ -329,7 +331,8 @@ impl SandboxedApplication {
 		// The uinput proxy, at /dev/uinput in the sandbox.
 		let uinput_proxy = {
 			let (session_name, tag) = (spec.session_name.to_string(), super::device_tag(spec.session_name));
-			tokio::task::spawn_blocking(move || UinputProxy::start(&session_name, &tag))
+			let seat_input = spec.seat_input.clone();
+			tokio::task::spawn_blocking(move || UinputProxy::start(&session_name, &tag, seat_input))
 				.await
 				.map_err(|e| e.to_string())
 				.and_then(|result| result)

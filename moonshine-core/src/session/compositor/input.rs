@@ -1,8 +1,10 @@
 //! Input event processing for the compositor.
 //!
-//! Input events from the Moonlight control stream are sent to the compositor
+//! Input events from the Moonlight control stream and the session uinput proxy are sent to the compositor
 //! via a `calloop::channel`. The compositor injects them directly into the
 //! Smithay `Seat` — no libei or EIS socket needed.
+
+use std::collections::{BTreeSet, HashMap};
 
 use smithay::backend::input::{
 	Axis, ButtonState, InputTime, KeyState, TabletToolCapabilities, TabletToolDescriptor, TabletToolType, TouchSlot,
@@ -20,21 +22,152 @@ use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint};
 use smithay::wayland::seat::WaylandFocus;
 
-use crate::session::capture::input::CaptureInputEvent;
+use crate::session::capture::input::{CaptureInputEvent, SandboxInputEvent};
 use crate::session::compositor::state::MoonshineCompositor;
 
-/// Process an input event received from the Moonlight control stream.
-///
-/// Called on the compositor's calloop thread when the channel source fires.
-/// Events are injected directly into the Smithay Seat — no libei needed
-/// since we *are* the compositor.
+/// The seat combines multiple input sources. A key/button is released only
+/// after its last owner releases it, including on device removal or client reset.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum HeldInput {
+	Key(u32),
+	Button(u32),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum InputSource {
+	Remote,
+	Sandbox(u64),
+}
+
+#[derive(Default)]
+pub(super) struct InputSources {
+	held: HashMap<HeldInput, BTreeSet<InputSource>>,
+}
+
+impl InputSources {
+	/// Returns true only for the first press and the last release.
+	fn update(&mut self, source: InputSource, input: HeldInput, pressed: bool) -> bool {
+		if pressed {
+			let owners = self.held.entry(input).or_default();
+			let first = owners.is_empty();
+			owners.insert(source);
+			first
+		} else {
+			let Some(owners) = self.held.get_mut(&input) else {
+				return false;
+			};
+			if !owners.remove(&source) || !owners.is_empty() {
+				return false;
+			}
+			self.held.remove(&input);
+			true
+		}
+	}
+
+	fn release(&mut self, source: InputSource) -> Vec<HeldInput> {
+		let mut released = Vec::new();
+		self.held.retain(|input, owners| {
+			if owners.remove(&source) && owners.is_empty() {
+				released.push(*input);
+				false
+			} else {
+				true
+			}
+		});
+		released.sort_unstable();
+		released
+	}
+}
+
+fn held_event(input: HeldInput, pressed: bool) -> CaptureInputEvent {
+	match (input, pressed) {
+		(HeldInput::Key(keycode), true) => CaptureInputEvent::KeyDown { keycode },
+		(HeldInput::Key(keycode), false) => CaptureInputEvent::KeyUp { keycode },
+		(HeldInput::Button(button), true) => CaptureInputEvent::MouseButtonDown { button },
+		(HeldInput::Button(button), false) => CaptureInputEvent::MouseButtonUp { button },
+	}
+}
+
+fn update_held(state: &mut MoonshineCompositor, source: InputSource, input: HeldInput, pressed: bool) {
+	if state.input_sources.update(source, input, pressed) {
+		inject_input(held_event(input, pressed), state);
+	}
+}
+
+fn release_source(state: &mut MoonshineCompositor, source: InputSource) {
+	for input in state.input_sources.release(source) {
+		inject_input(held_event(input, false), state);
+	}
+}
+
+/// Route input from the control stream or the session's uinput proxy into the
+/// same Smithay seat, preserving independent key/button ownership.
 pub(crate) fn process_input(event: CaptureInputEvent, state: &mut MoonshineCompositor) {
+	use CaptureInputEvent as Event;
+	match event {
+		Event::KeyDown { keycode } => update_held(state, InputSource::Remote, HeldInput::Key(keycode), true),
+		Event::KeyUp { keycode } => update_held(state, InputSource::Remote, HeldInput::Key(keycode), false),
+		Event::MouseButtonDown { button } => update_held(state, InputSource::Remote, HeldInput::Button(button), true),
+		Event::MouseButtonUp { button } => update_held(state, InputSource::Remote, HeldInput::Button(button), false),
+		Event::Reset { ready, .. } => {
+			// The compositor's actual remote-owned state is authoritative. Do not
+			// release a key still held by a session-local input device.
+			release_source(state, InputSource::Remote);
+			inject_input(
+				Event::Reset {
+					keys: Vec::new(),
+					buttons: Vec::new(),
+					ready,
+				},
+				state,
+			);
+		},
+		Event::SandboxInputRemoved { device } => release_source(state, InputSource::Sandbox(device)),
+		Event::SandboxInput { device, events } => {
+			let source = InputSource::Sandbox(device);
+			for event in events {
+				match event {
+					SandboxInputEvent::Key { code, pressed } => {
+						update_held(state, source, HeldInput::Key(code), pressed)
+					},
+					SandboxInputEvent::Button { code, pressed } => {
+						update_held(state, source, HeldInput::Button(code), pressed)
+					},
+					SandboxInputEvent::Relative { dx, dy } => inject_input(Event::MouseMoveRelative { dx, dy }, state),
+					SandboxInputEvent::Absolute { x, y } => inject_input(
+						Event::MouseMoveAbsolute {
+							x,
+							y,
+							screen_width: i16::MAX,
+							screen_height: i16::MAX,
+						},
+						state,
+					),
+					SandboxInputEvent::Scroll { horizontal, amount } => inject_input(
+						if horizontal {
+							Event::ScrollHorizontal { amount }
+						} else {
+							Event::ScrollVertical { amount }
+						},
+						state,
+					),
+				}
+			}
+		},
+		_ => inject_input(event, state),
+	}
+}
+
+/// Inject already-routed input on the compositor's calloop thread.
+fn inject_input(event: CaptureInputEvent, state: &mut MoonshineCompositor) {
 	let serial = SERIAL_COUNTER.next_serial();
 	let time = InputTime::from_millis(state.clock.now().as_millis());
 
 	// Pointer use activates the fallback cursor; it never overrides an app hide.
 	match event {
-		CaptureInputEvent::Reset { .. }
+		CaptureInputEvent::SandboxInput { .. }
+		| CaptureInputEvent::SandboxInputRemoved { .. }
+		| CaptureInputEvent::Reset { .. }
 		| CaptureInputEvent::KeyDown { .. }
 		| CaptureInputEvent::KeyUp { .. }
 		| CaptureInputEvent::TypeText { .. }
@@ -49,15 +182,12 @@ pub(crate) fn process_input(event: CaptureInputEvent, state: &mut MoonshineCompo
 	}
 
 	match event {
-		CaptureInputEvent::Reset { keys, buttons, ready } => {
+		CaptureInputEvent::SandboxInput { .. } | CaptureInputEvent::SandboxInputRemoved { .. } => {
+			unreachable!("input must be routed first")
+		},
+		CaptureInputEvent::Reset { ready, .. } => {
 			state.pending_text.clear();
-			for keycode in keys {
-				process_input(CaptureInputEvent::KeyUp { keycode }, state);
-			}
-			for button in buttons {
-				process_input(CaptureInputEvent::MouseButtonUp { button }, state);
-			}
-			process_input(CaptureInputEvent::TouchCancelAll, state);
+			inject_input(CaptureInputEvent::TouchCancelAll, state);
 			release_pen(state, time);
 			let _ = ready.send(());
 		},
@@ -224,7 +354,7 @@ pub(crate) fn process_input(event: CaptureInputEvent, state: &mut MoonshineCompo
 				state,
 				AxisFrame::new(time)
 					.value(Axis::Vertical, -(amount as f64) / 120.0 * 15.0)
-					.v120(Axis::Vertical, -amount as i32),
+					.v120(Axis::Vertical, -i32::from(amount)),
 			);
 			pointer.frame(state);
 		},
@@ -766,4 +896,44 @@ fn find_surface_at(
 		}
 	}
 	None
+}
+
+#[cfg(test)]
+mod source_tests {
+	use super::*;
+
+	#[test]
+	fn first_press_and_last_release_across_remote_and_local_sources() {
+		let mut state = InputSources::default();
+		let key = HeldInput::Key(17);
+		let local = InputSource::Sandbox(1);
+		assert!(state.update(InputSource::Remote, key, true));
+		assert!(!state.update(local, key, true));
+		assert!(!state.update(local, key, true));
+		assert!(!state.update(InputSource::Sandbox(2), key, false));
+		assert!(!state.update(InputSource::Remote, key, false));
+		assert!(state.update(local, key, false));
+		assert!(!state.update(local, key, false));
+		assert!(state.held.is_empty());
+	}
+
+	#[test]
+	fn reset_and_unplug_release_only_their_own_keys_and_buttons() {
+		let mut state = InputSources::default();
+		let key = HeldInput::Key(17);
+		let button = HeldInput::Button(0x110);
+		let remote_key = HeldInput::Key(30);
+		let first = InputSource::Sandbox(1);
+		let second = InputSource::Sandbox(2);
+		assert!(state.update(InputSource::Remote, key, true));
+		assert!(state.update(InputSource::Remote, remote_key, true));
+		assert!(!state.update(first, key, true));
+		assert!(state.update(first, button, true));
+		assert!(!state.update(second, button, true));
+		assert_eq!(state.release(InputSource::Remote), vec![remote_key]);
+		assert_eq!(state.release(first), vec![key]);
+		assert_eq!(state.release(second), vec![button]);
+		assert!(state.release(first).is_empty());
+		assert!(state.held.is_empty());
+	}
 }
