@@ -1,8 +1,8 @@
 //! Input event processing for the compositor.
 //!
-//! Input events from the Moonlight control stream and the session uinput proxy are sent to the compositor
-//! via a `calloop::channel`. The compositor injects them directly into the
-//! Smithay `Seat` — no libei or EIS socket needed.
+//! Input events from the Moonlight control stream and the sandbox's uinput
+//! proxy are sent to the compositor via a `calloop::channel`. The compositor
+//! injects them directly into the Smithay `Seat` — no libei or EIS socket needed.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -105,7 +105,12 @@ fn update_held(state: &mut MoonshineCompositor, source: InputSource, input: Held
 }
 
 fn release_source(state: &mut MoonshineCompositor, source: InputSource) {
-	for input in state.input_sources.release(source) {
+	let released = state.input_sources.release(source);
+	inject_releases(state, released);
+}
+
+fn inject_releases(state: &mut MoonshineCompositor, released: Vec<HeldInput>) {
+	for input in released {
 		inject_input(held_event(input, false), state);
 	}
 }
@@ -119,18 +124,11 @@ pub(crate) fn process_input(event: CaptureInputEvent, state: &mut MoonshineCompo
 		Event::KeyUp { keycode } => update_held(state, InputSource::Remote, HeldInput::Key(keycode), false),
 		Event::MouseButtonDown { button } => update_held(state, InputSource::Remote, HeldInput::Button(button), true),
 		Event::MouseButtonUp { button } => update_held(state, InputSource::Remote, HeldInput::Button(button), false),
-		Event::Reset { ready, .. } => {
-			// The compositor's actual remote-owned state is authoritative. Do not
-			// release a key still held by a session-local input device.
+		Event::Reset { .. } => {
+			// Release what the seat records for the client rather than the
+			// control stream's list: a key also held by a sandbox device stays down.
 			release_source(state, InputSource::Remote);
-			inject_input(
-				Event::Reset {
-					keys: Vec::new(),
-					buttons: Vec::new(),
-					ready,
-				},
-				state,
-			);
+			inject_input(event, state);
 		},
 		Event::SandboxInputReady(queue) => {
 			// Keep the mailbox pending until the end of this dispatch. A busy
@@ -152,9 +150,8 @@ fn process_sandbox_input(message: SandboxInputMessage, state: &mut MoonshineComp
 	match message {
 		SandboxInputMessage::Removed { device } => release_source(state, InputSource::Sandbox(device)),
 		SandboxInputMessage::ResetAll => {
-			for input in state.input_sources.release_sandbox() {
-				inject_input(held_event(input, false), state);
-			}
+			let released = state.input_sources.release_sandbox();
+			inject_releases(state, released);
 		},
 		SandboxInputMessage::Frame { device, events } => {
 			let source = InputSource::Sandbox(device);
@@ -214,8 +211,9 @@ fn inject_input(event: CaptureInputEvent, state: &mut MoonshineCompositor) {
 
 	match event {
 		CaptureInputEvent::SandboxInputReady(_) => {
-			unreachable!("input must be routed first")
+			unreachable!("process_input drains the sandbox mailbox")
 		},
+		// Held keys and buttons were released by `process_input`.
 		CaptureInputEvent::Reset { ready, .. } => {
 			state.pending_text.clear();
 			inject_input(CaptureInputEvent::TouchCancelAll, state);

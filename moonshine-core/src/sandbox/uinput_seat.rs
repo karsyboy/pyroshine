@@ -1,8 +1,10 @@
-//! Relay keyboard and pointer events written through the session's uinput proxy.
+//! Relay keyboard and pointer events written through the session's uinput proxy to the Game Mode
+//! compositor's seat, which reads no evdev devices.
 //!
-//! The real uinput device still receives every write. Only successful writes to
-//! configured keyboard/pointer devices are mirrored, at SYN_REPORT boundaries.
-//! Controllers (including hybrid gamepads) stay on the normal kernel path.
+//! The real uinput device still receives every write. Only successful writes to devices whose
+//! accepted capabilities make them a keyboard or a mouse are relayed, one frame per
+//! `SYN_REPORT`. Controllers (including hybrid gamepads), tablets and touchscreens stay on the
+//! kernel path alone. See `docs/COMPOSITOR.md`.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,6 +49,12 @@ const ABS_X: u16 = 0;
 const ABS_Y: u16 = 1;
 const BTN_TOUCH: u16 = 0x14a;
 const INPUT_PROP_DIRECT: u16 = 1;
+// uinput ioctl numbers (`_IOW('U', nr, int)`) whose accepted bits are recorded.
+const UI_SET_EVBIT: u32 = 100;
+const UI_SET_KEYBIT: u32 = 101;
+const UI_SET_RELBIT: u32 = 102;
+const UI_SET_ABSBIT: u32 = 103;
+const UI_SET_PROPBIT: u32 = 110;
 const ABS_MAX: usize = 0x3f;
 const ABS_COUNT: usize = ABS_MAX + 1;
 const MAX_FRAME_EVENTS: usize = 256;
@@ -80,21 +88,30 @@ impl AbsoluteAxis {
 	}
 }
 
+/// The relay state of one open uinput file: the capabilities of the device being set up, then,
+/// once created and classified, the frame being collected.
 #[derive(Default)]
 pub(super) struct SeatDevice {
 	event_types: BTreeSet<u16>,
 	keys: BTreeSet<u16>,
 	rel: BTreeSet<u16>,
 	abs: BTreeSet<u16>,
+	/// `INPUT_PROP_DIRECT`: a touchscreen or pen display, never a mouse.
 	direct: bool,
+	/// Set up by a 32-bit caller, whose writes use another `input_event` layout.
+	excluded: bool,
+	/// `ABS_X` and `ABS_Y` ranges, needed to normalize an absolute mouse.
 	axes: [Option<AbsoluteAxis>; 2],
+	/// The seat's source ID while the device is relayed; never reused.
 	id: Option<u64>,
 	absolute_pointer: bool,
 	pending: Vec<SandboxInputEvent>,
 	delta: [i32; 2],
+	/// Legacy wheel steps in 1/120 units, used only without a high-resolution value.
 	wheel: [i32; 2],
 	wheel_hi: [Option<i32>; 2],
 	absolute_changed: bool,
+	/// The frame exceeded `MAX_FRAME_EVENTS` or was marked dropped: discard it at `SYN_REPORT`.
 	overflow: bool,
 }
 
@@ -107,17 +124,23 @@ impl SeatDevice {
 		let Ok(code) = u16::try_from(arg) else {
 			return;
 		};
-		match nr {
-			100 => self.event_types.insert(code),
-			101 => self.keys.insert(code),
-			102 => self.rel.insert(code),
-			103 => self.abs.insert(code),
-			110 if code == INPUT_PROP_DIRECT => {
-				self.direct = true;
-				true
+		let bits = match nr {
+			UI_SET_EVBIT => &mut self.event_types,
+			UI_SET_KEYBIT => &mut self.keys,
+			UI_SET_RELBIT => &mut self.rel,
+			UI_SET_ABSBIT => &mut self.abs,
+			UI_SET_PROPBIT => {
+				self.direct |= code == INPUT_PROP_DIRECT;
+				return;
 			},
-			_ => false,
+			_ => return,
 		};
+		bits.insert(code);
+	}
+
+	/// Never relay this device: see [`Self::excluded`].
+	pub(super) fn exclude(&mut self) {
+		self.excluded = true;
 	}
 
 	/// UI_ABS_SETUP: u16 code, padding, then six native-endian i32 fields.
@@ -151,7 +174,7 @@ impl SeatDevice {
 	/// Conservative capability classification, not a match on the application's name.
 	/// Do not turn controller axes, touch/pen devices or joystick buttons into seat input.
 	pub(super) fn activate(&mut self) -> bool {
-		if self.id.is_some() || self.keys.iter().copied().any(gamepad_button) {
+		if self.id.is_some() || self.excluded || self.keys.iter().copied().any(gamepad_button) {
 			return false;
 		}
 		let tablet = self
@@ -382,8 +405,8 @@ mod tests {
 
 	fn keyboard() -> SeatDevice {
 		let mut device = SeatDevice::default();
-		device.set_bit(100, u64::from(EV_KEY));
-		device.set_bit(101, 17); // KEY_W
+		device.set_bit(UI_SET_EVBIT, u64::from(EV_KEY));
+		device.set_bit(UI_SET_KEYBIT, 17); // KEY_W
 		assert!(device.activate());
 		device
 	}
@@ -421,11 +444,11 @@ mod tests {
 	fn mouse_combines_axes_preserves_button_order_and_deduplicates_wheel() {
 		let (tx, rx) = test_channel();
 		let mut device = SeatDevice::default();
-		device.set_bit(100, u64::from(EV_KEY));
-		device.set_bit(100, u64::from(EV_REL));
-		device.set_bit(101, 0x110);
+		device.set_bit(UI_SET_EVBIT, u64::from(EV_KEY));
+		device.set_bit(UI_SET_EVBIT, u64::from(EV_REL));
+		device.set_bit(UI_SET_KEYBIT, 0x110);
 		for code in [REL_X, REL_Y, REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES] {
-			device.set_bit(102, u64::from(code));
+			device.set_bit(UI_SET_RELBIT, u64::from(code));
 		}
 		assert!(device.activate());
 		write(
@@ -464,11 +487,11 @@ mod tests {
 
 	fn absolute_mouse() -> SeatDevice {
 		let mut device = SeatDevice::default();
-		device.set_bit(100, u64::from(EV_KEY));
-		device.set_bit(100, u64::from(EV_ABS));
-		device.set_bit(101, 0x110);
+		device.set_bit(UI_SET_EVBIT, u64::from(EV_KEY));
+		device.set_bit(UI_SET_EVBIT, u64::from(EV_ABS));
+		device.set_bit(UI_SET_KEYBIT, 0x110);
 		for code in [ABS_X, ABS_Y] {
-			device.set_bit(103, u64::from(code));
+			device.set_bit(UI_SET_ABSBIT, u64::from(code));
 		}
 		device
 	}
@@ -478,7 +501,7 @@ mod tests {
 		let (tx, rx) = test_channel();
 		let mut device = absolute_mouse();
 		// Spring-mode mice may advertise BTN_TOUCH in addition to mouse buttons.
-		device.set_bit(101, u64::from(BTN_TOUCH));
+		device.set_bit(UI_SET_KEYBIT, u64::from(BTN_TOUCH));
 		let mut setup = vec![0u8; 92 + 4 * ABS_COUNT * 4];
 		for (i, min, max) in [(0usize, -100i32, 100i32), (1, 0, 1000)] {
 			setup[92 + i * 4..96 + i * 4].copy_from_slice(&max.to_ne_bytes());
@@ -524,8 +547,8 @@ mod tests {
 		let (tx, rx) = test_channel();
 		for button in [0x130, 0x220, 0x2c0, 0x14a] {
 			let mut device = absolute_mouse();
-			device.set_bit(101, button);
-			device.set_bit(101, 17);
+			device.set_bit(UI_SET_KEYBIT, button);
+			device.set_bit(UI_SET_KEYBIT, 17);
 			assert!(!device.activate());
 			write(
 				&mut device,
@@ -538,10 +561,19 @@ mod tests {
 	}
 
 	#[test]
+	fn devices_set_up_by_32_bit_callers_are_not_relayed() {
+		let mut device = SeatDevice::default();
+		device.set_bit(UI_SET_EVBIT, u64::from(EV_KEY));
+		device.set_bit(UI_SET_KEYBIT, 17);
+		device.exclude();
+		assert!(!device.activate());
+	}
+
+	#[test]
 	fn direct_touch_is_not_an_absolute_mouse() {
 		let mut device = absolute_mouse();
-		device.set_bit(101, u64::from(BTN_TOUCH));
-		device.set_bit(110, u64::from(INPUT_PROP_DIRECT));
+		device.set_bit(UI_SET_KEYBIT, u64::from(BTN_TOUCH));
+		device.set_bit(UI_SET_PROPBIT, u64::from(INPUT_PROP_DIRECT));
 		for code in [ABS_X, ABS_Y] {
 			let mut data = vec![0u8; 28];
 			data[..2].copy_from_slice(&code.to_ne_bytes());

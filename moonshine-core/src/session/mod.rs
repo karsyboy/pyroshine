@@ -399,6 +399,7 @@ fn stream_setup_failure(stream: &str, port: u16) -> SessionFailure {
 
 /// Initialized session state — components created, capture and app not yet started.
 pub(crate) struct InitializedSession {
+	/// Game Mode: the compositor's input channel, for the sandbox's uinput relay.
 	seat_input: Option<calloop::channel::Sender<capture::input::CaptureInputEvent>>,
 	context: SessionContext,
 	capture: CaptureSource,

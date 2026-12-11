@@ -2971,6 +2971,107 @@ mod xwayland_tests {
 		drop(conn);
 		shut_down(stop);
 	}
+
+	/// A keyboard/mouse a sandboxed remapper creates through the uinput proxy
+	/// reaches the focused window through the seat. A key the remapper and the
+	/// client both hold stays down until the last of them lets go, and
+	/// removing the device releases what it held.
+	#[test]
+	#[ignore = "needs a GPU render node and Xwayland"]
+	fn sandbox_keyboard_and_pointer_reach_the_focused_window() {
+		use crate::session::capture::input::{
+			CaptureInputEvent, SandboxInputEvent, SandboxInputMessage, SandboxInputQueue,
+		};
+		use x11rb::protocol::Event;
+		use x11rb::protocol::xproto::{AutoRepeatMode, ChangeKeyboardControlAux, ChangeWindowAttributesAux};
+
+		// X keycode of evdev KEY_W (17 + 8).
+		const W: u8 = 25;
+		let (stop, handles, launched) = launch();
+		let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
+		let root = conn.setup().roots[screen_num].root;
+		// The test reads the X key state while W is held: no autorepeat.
+		conn.change_keyboard_control(&ChangeKeyboardControlAux::new().auto_repeat_mode(AutoRepeatMode::OFF))
+			.unwrap();
+		let game = map_fullscreen(&conn, root, &[(b"STEAM_GAME", 219990)]);
+		conn.change_window_attributes(
+			game,
+			&ChangeWindowAttributesAux::new()
+				.event_mask(EventMask::KEY_PRESS | EventMask::BUTTON_PRESS | EventMask::POINTER_MOTION),
+		)
+		.unwrap();
+		conn.flush().unwrap();
+		assert!(wait_until(
+			|| conn.get_input_focus().unwrap().reply().unwrap().focus == game
+		));
+		let w_down = || {
+			let keys = conn.query_keymap().unwrap().reply().unwrap().keys;
+			keys[usize::from(W / 8)] & (1 << (W % 8)) != 0
+		};
+		let queue = SandboxInputQueue::default();
+		let deliver = |message| {
+			if queue.push(message) {
+				handles
+					.input
+					.send(CaptureInputEvent::SandboxInputReady(queue.clone()))
+					.unwrap();
+			}
+		};
+
+		deliver(SandboxInputMessage::Frame {
+			device: 1,
+			events: vec![
+				SandboxInputEvent::Key {
+					code: 17,
+					pressed: true,
+				},
+				SandboxInputEvent::Relative { dx: 40, dy: 20 },
+				SandboxInputEvent::Button {
+					code: 0x110,
+					pressed: true,
+				},
+				SandboxInputEvent::Button {
+					code: 0x110,
+					pressed: false,
+				},
+				SandboxInputEvent::Scroll {
+					horizontal: false,
+					amount: -120,
+				},
+			],
+		});
+		let (mut pressed, mut motion, mut buttons) = (Vec::new(), false, Vec::new());
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+		while std::time::Instant::now() < deadline && !(pressed.contains(&W) && motion && buttons.len() >= 2) {
+			match conn.poll_for_event().unwrap() {
+				Some(Event::KeyPress(press)) => pressed.push(press.detail),
+				Some(Event::MotionNotify(_)) => motion = true,
+				Some(Event::ButtonPress(press)) => buttons.push(press.detail),
+				Some(_) => {},
+				None => std::thread::sleep(std::time::Duration::from_millis(10)),
+			}
+		}
+		assert!(
+			pressed.contains(&W),
+			"the sandbox key press reaches the window: {pressed:?}"
+		);
+		assert!(motion, "relative motion reaches the window");
+		// Left button, then scroll down (X button 5).
+		assert_eq!(buttons, [1, 5], "button and wheel reach the window");
+		assert!(wait_until(w_down));
+
+		// The client presses and releases the same key: the sandbox still holds it.
+		handles.input.send(CaptureInputEvent::KeyDown { keycode: 17 }).unwrap();
+		handles.input.send(CaptureInputEvent::KeyUp { keycode: 17 }).unwrap();
+		std::thread::sleep(std::time::Duration::from_millis(300));
+		assert!(w_down(), "a key still held by the sandbox device stays down");
+
+		// The remapper goes away (killed, device destroyed): its key is released.
+		deliver(SandboxInputMessage::Removed { device: 1 });
+		assert!(wait_until(|| !w_down()), "removing the device releases its key");
+		drop(conn);
+		shut_down(stop);
+	}
 }
 
 #[cfg(test)]

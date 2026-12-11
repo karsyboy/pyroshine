@@ -12,7 +12,8 @@
 //! - Before `UI_DEV_CREATE`, the proxy sets the device's `phys` to the session's tag (see
 //!   [`super::device_tag`]). The device task then adds the new device to the sandbox, and the
 //!   udev rule keeps it from the desktop's user. The application's own `UI_SET_PHYS` is ignored.
-//! - Game Mode also mirrors keyboard/pointer frames to its compositor, which does not read evdev.
+//! - In Game Mode, writes to keyboard and pointer devices are also relayed to the compositor's
+//!   seat, which reads no evdev devices (see [`super::uinput_seat`]).
 //!
 //! This speaks the kernel's CUSE protocol (the FUSE protocol on `/dev/cuse`) itself, so it needs
 //! no `libfuse`. One thread serves the device: an event loop over `/dev/cuse`, a stop pipe and an
@@ -20,7 +21,8 @@
 //!
 //! Limits: 32-bit callers can use the ioctls whose structures have the same layout (all of
 //! uinput's setup ioctls), but not the force feedback uploads, and their writes have a different
-//! `input_event` size. Steam creates its virtual devices from a 64-bit process.
+//! `input_event` size. Steam creates its virtual devices from a 64-bit process. The seat relay
+//! parses the 64-bit layout, so it ignores devices set up through 32-bit ioctls.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -51,6 +53,8 @@ const FUSE_POLL: u32 = 40;
 const FOPEN_DIRECT_IO: u32 = 1 << 0;
 const FOPEN_NONSEEKABLE: u32 = 1 << 2;
 const FUSE_IOCTL_RETRY: u32 = 1 << 2;
+/// Set on ioctls from 32-bit (compat) callers.
+const FUSE_IOCTL_32BIT: u32 = 1 << 3;
 const FUSE_POLL_SCHEDULE_NOTIFY: u32 = 1 << 0;
 const FUSE_NOTIFY_POLL: i32 = 1;
 const IN_HEADER: usize = 40;
@@ -288,7 +292,9 @@ struct Server {
 	created: u32,
 	/// The real `/dev/uinput` files, by their handle.
 	files: HashMap<u64, OwnedFd>,
+	/// The compositor's input channel, in Game Mode only.
 	seat_input: Option<SeatInputSender>,
+	/// The relay state of each open file, by its handle; empty without `seat_input`.
 	seat_devices: HashMap<u64, SeatDevice>,
 	/// The waiters in the epoll set, by token.
 	waiters: HashMap<u64, Waiter>,
@@ -298,6 +304,8 @@ struct Server {
 }
 
 impl Drop for Server {
+	/// Release what the session's devices still hold on the seat: the real devices go with the
+	/// files.
 	fn drop(&mut self) {
 		if let Some(tx) = &self.seat_input {
 			for device in self.seat_devices.values_mut() {
@@ -492,6 +500,7 @@ impl Server {
 
 	fn ioctl(&mut self, unique: u64, body: &[u8]) -> io::Result<()> {
 		let fh = u64_at(body, 0);
+		let flags = u32_at(body, 8);
 		let cmd = u32_at(body, 12);
 		let arg = u64_at(body, 16);
 		let in_size = u32_at(body, 24) as usize;
@@ -504,6 +513,11 @@ impl Server {
 		let (dir, nr, size) = (cmd >> 30, cmd & 0xff, ((cmd >> 16) & 0x3fff) as usize);
 		if (cmd >> 8) & 0xff != UINPUT_IOCTL_BASE {
 			return reply(&self.cuse, unique, -libc::ENOTTY, &[]);
+		}
+		if flags & FUSE_IOCTL_32BIT != 0
+			&& let Some(device) = self.seat_devices.get_mut(&fh)
+		{
+			device.exclude();
 		}
 
 		// The application's phys: keep the session's.
@@ -553,8 +567,8 @@ impl Server {
 			if nr == UI_DEV_DESTROY_NR
 				&& let (Some(tx), Some(device)) = (&self.seat_input, self.seat_devices.get_mut(&fh))
 			{
-				device.remove(tx);
-				*device = SeatDevice::default();
+				// The file can set up and create another device.
+				std::mem::take(device).remove(tx);
 			} else if dir == IOC_WRITE
 				&& let Some(device) = self.seat_devices.get_mut(&fh)
 			{

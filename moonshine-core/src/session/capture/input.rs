@@ -84,8 +84,9 @@ impl SandboxInputQueue {
 			pending.messages.clear();
 			pending.messages.push(SandboxInputMessage::ResetAll);
 			pending.units = 1;
-			if !pending.warned_overflow {
-				pending.warned_overflow = true;
+			let first = !std::mem::replace(&mut pending.warned_overflow, true);
+			drop(pending);
+			if first {
 				tracing::warn!("Sandbox input queue overloaded; releasing sandbox-owned inputs.");
 			}
 		} else {
@@ -112,6 +113,9 @@ impl SandboxInputQueue {
 pub(crate) enum CaptureInputEvent {
 	/// A coalesced wake for the session-local mailbox. Desktop Mode ignores it.
 	SandboxInputReady(SandboxInputQueue),
+	/// Release everything the client holds, then answer on `ready`. `keys` and
+	/// `buttons` are the control stream's record, which Desktop Mode releases;
+	/// the compositor releases its own record of the client's input instead.
 	Reset {
 		keys: Vec<u32>,
 		buttons: Vec<u32>,

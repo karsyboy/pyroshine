@@ -378,54 +378,6 @@ client as `MappingNotify`, and Wine rebuilds its keyboard tables on it, which
 made the game hitch on every key. The global is offered at version 2, so
 Steam does not send version 3's pointer requests.
 
-### Session-local virtual keyboards and mice
-
-The headless compositor has no host libinput seat. The sandbox's uinput proxy
-already creates session-tagged kernel devices, which applications can open;
-the package's udev rule prevents the desktop compositor from using them.
-That alone does not deliver keyboard or pointer input to the isolated seat.
-
-In Game Mode, `sandbox/uinput_seat.rs` mirrors supported input from successful
-proxy writes to the compositor's existing input channel. Capabilities are
-recorded from successful uinput setup calls (including legacy absolute-axis
-setup); only devices with keyboard or pointer capabilities are eligible.
-The relay aggregates relative axes and wheel events until `SYN_REPORT`,
-normalizes absolute mouse axes to the output, and prefers high-resolution
-wheel events over the matching legacy wheel events in the same frame. The
-real kernel device still receives its original writes. The relay does not open
-host evdev devices, bypass the sandbox, or change virtual-gamepad feedback.
-Gamepad and tablet capabilities exclude a device from the relay; virtual
-controllers remain available through their normal kernel device nodes.
-
-`compositor/input.rs` tracks key and mouse-button ownership separately for the
-remote control stream and each relayed device. A press enters the seat once,
-and the last owner to release it produces the release. Destroying a uinput
-device, closing its proxy handle or stopping the proxy releases that device's
-held inputs; resetting the remote control stream does not release another
-source's inputs. Synthetic text from Moonlight and Steam's on-screen keyboard
-uses separate Smithay keyboard sources, so a synthetic key tap cannot release
-a key or modifier held by the remote client or a sandbox device. Held modifiers
-may still affect text entry; the relay does not change the text input method.
-The Game Mode input endpoint is not passed to Desktop Mode.
-
-The proxy has a bounded mailbox with a coalesced wake on the input channel.
-The compositor drains it once at the end of a dispatch, after other ready
-sources have had a chance to run. Ordering within the sandbox is preserved;
-remote and sandbox producers are independent. The mailbox counts both
-messages and individual events (1024 units per pending batch),
-including device removals. When overloaded, it discards pending sandbox input
-and replaces it with a barrier that releases all sandbox-owned keys and buttons.
-It discards further sandbox messages until the compositor takes that barrier;
-remote input is unaffected. Subsequent complete frames can be delivered again.
-The proxy never waits for the compositor to consume a frame, and the original
-kernel writes are not affected by relay overload.
-
-The relay is for standard virtual keyboards and relative/absolute mice using
-the proxy's native input-event ABI, not a general libinput replacement: touch,
-pen, controller axes, kernel repeat events and force feedback are not injected
-into the seat. It mirrors writes rather than reading back the kernel's evdev
-queue, so kernel-specific axis filtering and repeat behavior are not emulated.
-
 Controller Guide shortcuts are described in
 [configuration](CONFIGURATION.md#streamcontrolgamepadhome_button). Prefer physical
 Guide or the explicit Back+Start policy so games receive real Select holds.
@@ -438,6 +390,53 @@ and restores, and capture path transitions (`direct`,
 `composited`); rendering itself does not emit per-frame INFO messages. Window,
 focus and overlay transitions use the `focus` target and need it enabled
 (for example `MOONSHINE_LOG=moonshine_core=debug,focus=debug`).
+
+### Keyboards and mice from the sandbox
+
+The compositor's seat reads no evdev devices, so a keyboard or mouse that an
+application creates through the sandbox's uinput proxy (a remapper such as
+AntiMicroX, for example) would reach nothing: the package's udev rule keeps it
+from the desktop too. In Game Mode the proxy therefore also relays such devices
+to the seat (`sandbox/uinput_seat.rs`). The real device still receives every
+write; the relay opens no host devices.
+
+| Device | Relayed |
+| --- | --- |
+| Keyboard keys, mouse buttons `BTN_LEFT`–`BTN_TASK`, relative X/Y and wheels | Yes |
+| Absolute mouse: mouse buttons and only `ABS_X`/`ABS_Y`, with ranges | Yes, normalized to the output |
+| Any gamepad or joystick button, pen or tablet button, `INPUT_PROP_DIRECT`, contact-only `BTN_TOUCH` | No: kernel path only |
+| Set up by a 32-bit caller (another `input_event` layout) | No |
+
+Capabilities are those the kernel accepted, frozen at `UI_DEV_CREATE`; a
+device that is destroyed and set up again is classified again. Events are
+collected until `SYN_REPORT` and sent as one frame: relative motion is summed,
+a high-resolution wheel value replaces the legacy one in the same frame, and
+key repeats (value 2) are dropped because Wayland clients repeat keys
+themselves. A frame of more than 256 events, or one marked `SYN_DROPPED`, is
+discarded and releases the device's held input instead.
+
+`compositor/input.rs` records who holds each key and mouse button: the client
+or a relayed device. The first press reaches the seat and only the last
+release does, so a key the client and a remapper both hold stays down until
+both let go. Destroying a device, closing its file or stopping the proxy
+releases what that device holds; the client's reset releases only the
+client's input. Text from Moonlight and Steam's on-screen keyboard is typed
+through separate Smithay keyboard sources, so its Shift and Ctrl taps never
+release a key held by the client or a device. A modifier held by either still
+applies to the typed text.
+
+Delivery never blocks the proxy. Each proxy has a mailbox of 1024 units (one
+per message plus one per event) and posts one wake on the input channel while
+it is not empty; the compositor drains it at the end of the dispatch. When the
+mailbox would overflow, its contents are replaced by one barrier that releases
+every key and button held by sandbox devices, and further sandbox messages are
+dropped until the compositor takes it. The client's input does not pass
+through the mailbox and is unaffected. Desktop Mode gets no relay and ignores
+the wake.
+
+The relay mirrors writes rather than reading the kernel's evdev queue, so the
+kernel's axis filtering and key repeat are not reproduced, and touch, pens,
+controller axes and force feedback are not relayed.
 
 ## Color and output changes
 
@@ -500,7 +499,12 @@ cycle (modes 2, 1 and 0, opacity 0), input routing back to the game, role
 cleanup for an overlay destroyed without being hidden or unmapped, the Steam
 focus contract for XWayland and native Wayland games alone and below the
 overlay (modes 1 and 2, repeated cycles), and Steam's base-layer control
-overriding Wayland activation; `cursor` tests
+overriding Wayland activation; `sandbox::uinput_seat` tests cover device
+classification (gamepads, tablets, touchscreens and 32-bit callers excluded),
+frame assembly, wheel deduplication, absolute normalization and oversized
+frames, `sandbox_queue_tests` the mailbox's bound and overload barrier, and
+`compositor::input` tests key and button ownership across the client and
+devices and typed text that leaves held keys down; `cursor` tests
 cover the hide hold (reverted hides never presented, sustained hides presented
 after one frame, no exposure of an inactive or destroyed cursor). They do not
 prove Steam or game behavior on hardware.
@@ -529,7 +533,11 @@ cover it, pointer input to reach its far corner, and a smaller request to restor
 the output size,
 `maximized_window_frame_overhang_keeps_the_stream_size` requires a maximized
 window's frame overhang to leave the window at the output size and the screen
-unchanged, also on a screen grown for a larger game, and
+unchanged, also on a screen grown for a larger game,
+`sandbox_keyboard_and_pointer_reach_the_focused_window` requires a relayed
+device's key, motion, click and scroll to reach the focused window, its key to
+stay down while the client presses and releases the same key, and the
+device's removal to release it, and
 `x11_errors_on_destroyed_focus_windows_are_not_fatal` requires asynchronous X
 errors from vanished windows to leave the process running:
 
@@ -606,3 +614,9 @@ with DEBUG logging (`MOONSHINE_LOG=moonshine_core=debug,focus=debug`).
 8. **Formats.** Repeat with H.264, HEVC, AV1, PyroWave, HDR, YUV 4:4:4, output
    scaling and a static screen. HDR render format and color metadata must stay
    intact, with no CPU capture, extra frame queue or GPU-to-CPU transfer.
+9. **Keyboard and mouse remappers.** In Game Mode, run AntiMicroX (or another
+   uinput remapper) with a profile that maps controller buttons to keys, mouse
+   movement, clicks and the wheel. Each must reach the game. Hold a mapped key,
+   then disconnect and reconnect the client, and kill the remapper with
+   `SIGKILL` while a key is held: the key must be released and must not repeat.
+   Steam Input's own controllers must keep working beside it.

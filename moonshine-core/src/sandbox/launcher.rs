@@ -102,7 +102,8 @@ pub(crate) struct LaunchSpec<'a> {
 	pub launch_timeout: Duration,
 	/// The profile's home folder, mounted over `$HOME`.
 	pub profile_home: Option<PathBuf>,
-	/// The Game Mode compositor input endpoint, absent for standalone sandbox tests.
+	/// Game Mode: the compositor's input channel for the uinput proxy's keyboard and pointer
+	/// relay. `None` keeps devices on the kernel path alone (Desktop Mode, sandbox tests).
 	pub seat_input: Option<super::uinput_seat::InputSender>,
 }
 

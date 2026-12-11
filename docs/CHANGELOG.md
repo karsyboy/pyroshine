@@ -14,9 +14,9 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
-### Fixed
+### Added
 
-- **Keyboard and mouse remapping inside Game Mode.** Applications that create virtual keyboards and mice through the session's uinput proxy can now send their input to the isolated compositor, including key/button presses, relative and absolute pointer motion and scrolling. Virtual gamepads keep their existing device path. Removing an emulated device releases its own held keys and buttons without releasing those still held by another source. Synthetic text entry keeps held inputs from other sources, and the relay drops overloaded queues safely without leaving sandbox-owned keys or buttons pressed. No changes to game or remapper configuration are required.
+- **Keyboard and mouse remappers work in Game Mode.** Keyboards and mice that an application creates through the sandbox's uinput proxy now reach the game: key and button presses, pointer motion (relative and absolute) and scrolling. An example is AntiMicroX turning controller buttons into keys and mouse movement. Before, the devices were created but nothing read them. Controllers created this way, Desktop Mode and the client's own input are unchanged. A key that both the client and such a device hold stays down until both release it, and a device that goes away, including a remapper that is killed, releases what it held. Text typed from Moonlight or Steam's on-screen keyboard no longer releases a modifier the client is holding. Contributed by ste94pz; checked with AntiMicroX and Moonlight for iOS on an NVIDIA host by the contributor, and with a compositor test on an AMD host.
 
 ## [v0.23.0] - 2026-12-10
 

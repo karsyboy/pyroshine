@@ -59,7 +59,7 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | `session/authorization.rs`, `session/keys.rs`, `session/negotiation.rs` | Authorization generations; keys and nonce ownership; shared numeric domains |
 | `session/browser.rs` | The web interface's Play page as a session client |
 | `session/application.rs`, `session/inhibit.rs` | Application launch in its sandbox, environment and exit reports; sleep inhibition |
-| `sandbox/` | Upstream Moonshine's bubblewrap sandbox: launch and registry, init, session pads, uinput proxy, per-sandbox user manager, host pre/post commands, profiles |
+| `sandbox/` | Upstream Moonshine's bubblewrap sandbox: launch and registry, init, session pads, uinput proxy and its Game Mode keyboard/mouse relay (`uinput_seat.rs`), per-sandbox user manager, host pre/post commands, profiles |
 | `session/capture/` | Capture backend seam, start/readiness contract, frame contract (`frame.rs`) and capture admission (`admission.rs`) |
 | `session/compositor/` | Game Mode capture backend: headless Smithay compositor, scene, focus, cursor, Steam classification, input injection, XWayland, color management, DMA-BUF export |
 | `desktop/` | Desktop Mode: the separately supervised output/audio guard, KDE/GNOME adapters, lifecycle RPC, recovery and reconnect grace |

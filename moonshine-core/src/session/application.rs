@@ -156,7 +156,8 @@ pub(crate) struct ApplicationContext {
 	pub session_name: String,
 	/// The `[sandbox]` settings.
 	pub sandbox: SandboxConfig,
-	/// The isolated compositor input endpoint for sandbox-created input devices.
+	/// Game Mode: the compositor's input channel, for the keyboards and mice the
+	/// application creates through the uinput proxy.
 	pub seat_input: Option<calloop::channel::Sender<crate::session::capture::input::CaptureInputEvent>>,
 	/// Path to the PulseAudio socket created by the audio stream.
 	pub pulse_socket_path: PathBuf,
