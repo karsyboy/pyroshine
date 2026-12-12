@@ -44,20 +44,24 @@ pub(crate) fn decrypt(ciphertext: &[u8], key: &[u8], iv: &[u8], tag: &[u8]) -> R
 	cipher.decrypt(nonce, payload.as_ref())
 }
 
-pub(crate) fn encrypt_cbc(data: &[u8], key: &[u8], iv: &[u8]) -> Result<Vec<u8>, String> {
+/// Encrypt the first `len` bytes in place. The buffer needs room for PKCS#7 padding.
+pub(crate) fn encrypt_cbc_in_place(buffer: &mut [u8], len: usize, key: &[u8], iv: &[u8]) -> Result<usize, String> {
 	let key: &Array<u8, _> = key.try_into().map_err(|_| "Invalid CBC key length")?;
 	let iv: &Array<u8, _> = iv.try_into().map_err(|_| "Invalid CBC IV length")?;
-
 	let cipher = cbc::Encryptor::<aes::Aes128>::new(key, iv);
-
-	let pad_len = 16 - (data.len() % 16);
-	let mut buffer = vec![0u8; data.len() + pad_len];
-	buffer[..data.len()].copy_from_slice(data);
-
 	let ct = cipher
-		.encrypt_padded::<Pkcs7>(&mut buffer, data.len())
+		.encrypt_padded::<Pkcs7>(buffer, len)
 		.map_err(|_| "Buffer too small for CBC encryption")?;
-	Ok(ct.to_vec())
+	Ok(ct.len())
+}
+
+#[cfg(test)]
+pub(crate) fn encrypt_cbc(data: &[u8], key: &[u8], iv: &[u8]) -> Result<Vec<u8>, String> {
+	let mut buffer = vec![0; data.len() + 16];
+	buffer[..data.len()].copy_from_slice(data);
+	let len = encrypt_cbc_in_place(&mut buffer, data.len(), key, iv)?;
+	buffer.truncate(len);
+	Ok(buffer)
 }
 
 /// AES-128-CBC decryption with PKCS#7 padding removed.

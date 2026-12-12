@@ -371,7 +371,7 @@ capture, cadence, pipeline, transport, import and process summaries
 
 ```text
 application ─PulseAudio protocol─▶ pulse-server thread ─PCM─▶ audio-encode thread ─▶ audio packet task ─UDP─▶ client
-                                   (sink, resampling)        Opus → RS FEC → AES-CBC
+                                   (sink, resampling)        Opus → optional AES-CBC → RS FEC
 ```
 
 `stream/audio/pulse_server/` is an embedded PulseAudio-compatible server whose
@@ -381,9 +381,11 @@ prefer PipeWire, so the sandbox's `PIPEWIRE_REMOTE` names a socket that never
 exists: they fail to reach the user's PipeWire, whose devices are the host's,
 and fall back to PulseAudio. It mixes and converts
 application streams into the negotiated layout (stereo, 5.1 or 7.1). The
-encoder produces Opus packets of the negotiated duration (5 or 10 ms), adds
-GameStream audio FEC and optional AES-CBC encryption, and the packet task sends
-them over UDP. Opus bitrate is bounded by Moonlight's 1400-byte audio packet
+encoder produces Opus packets of the negotiated duration (5 or 10 ms) and
+encrypts the payload in place when AES-CBC is negotiated. Each RTP packet
+contributes to two parity rows before it goes to the UDP sender. Every fourth
+packet completes the rows, which use Moonlight's fixed audio coefficients.
+Opus bitrate is bounded by Moonlight's 1400-byte audio packet
 limit. Reconnects follow the epoch barrier described under negotiation.
 
 The client chooses the layout; the Opus bitrate comes from an audio quality

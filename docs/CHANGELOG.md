@@ -21,6 +21,7 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 ### Changed
 
 - Video error correction uses less memory and skips building a cache of encoding matrices at stream startup and on reconfiguration. Small blocks stay on the packetization thread.
+- Audio streaming reuses packet buffers for encryption and error correction, reducing allocations at both 5 ms and 10 ms packet durations.
 
 ### Fixed
 
