@@ -771,7 +771,7 @@ pub(crate) struct PyroWaveEncoder {
 /// BT.709 primaries and matrix), as the conventional codecs do; otherwise
 /// PyroWave maps them into HDR10.
 pub(crate) fn encodes_as_hdr(format_hdr: bool, sdr_content_as_sdr: bool, color_space: FrameColorSpace) -> bool {
-	format_hdr && !(sdr_content_as_sdr && !color_space.is_hdr())
+	format_hdr && (!sdr_content_as_sdr || color_space.is_hdr())
 }
 
 impl PyroWaveEncoder {

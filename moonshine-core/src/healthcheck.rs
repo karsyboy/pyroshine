@@ -1998,7 +1998,7 @@ fn check_frame_limit(report: &mut HealthReport, config: &Config) {
 	let mangohud = mangohud_layer_installed();
 	let (supported, message) = support_summary(&config.frame_limit, mangohud);
 	let elapsed = start.elapsed().as_millis() as u64;
-	if supported && !(wants_mangohud && !mangohud) {
+	if supported && (!wants_mangohud || mangohud) {
 		report.add_passed("Frame limiter", message, elapsed);
 	} else if supported {
 		report.add_warn(
