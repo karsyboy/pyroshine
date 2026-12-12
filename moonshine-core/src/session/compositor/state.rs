@@ -267,15 +267,58 @@ impl From<PointerRenderElement<GlesRenderer>> for OutputRenderElements {
 	}
 }
 
-/// A composed element with an output scaling and centering transform applied.
-type ScaledOutputElement = RelocateRenderElement<RescaleRenderElement<OutputRenderElements>>;
-
 /// An output scaling transform: the scale and centering offset, and the
 /// origin (the scaled window's top-left in physical output coordinates).
 type SceneTransform = (
 	super::scaling::OutputScale,
 	smithay::utils::Point<i32, smithay::utils::Physical>,
 );
+
+/// Apply the same physical placement to borrowed elements for HDR visibility
+/// and to owned elements for the draw.
+fn place_element<E: Element>(
+	element: E,
+	transform: Option<SceneTransform>,
+	output_scale: f64,
+) -> RelocateRenderElement<RescaleRenderElement<E>> {
+	let Some((scale, origin)) = transform else {
+		let rescaled = RescaleRenderElement::from_element(element, (0, 0).into(), 1.0);
+		return RelocateRenderElement::from_element(rescaled, (0, 0), Relocate::Relative);
+	};
+	let center = Point::<i32, smithay::utils::Physical>::from((
+		(scale.offset_x * output_scale).round() as i32,
+		(scale.offset_y * output_scale).round() as i32,
+	));
+	let rescaled = RescaleRenderElement::from_element(element, origin, (scale.scale_x, scale.scale_y));
+	RelocateRenderElement::from_element(rescaled, center - origin, Relocate::Relative)
+}
+
+/// A fullscreen opaque foreground hides the primary application's HDR surfaces.
+fn visible_hdr_source(
+	elements: impl Iterator<Item = impl Element>,
+	cm: &super::color_management::ColorManagementState,
+	root: &WlSurface,
+	scale: smithay::utils::Scale<f64>,
+	bounds: smithay::utils::Rectangle<i32, smithay::utils::Physical>,
+) -> Option<WlSurface> {
+	for element in elements {
+		let geometry = element.geometry(scale);
+		if element.alpha() == 0.0 || geometry.is_empty() || !geometry.overlaps(bounds) {
+			continue;
+		}
+		if let Some(surface) = cm.hdr_element_surface(element.id(), root) {
+			return Some(surface);
+		}
+		if element
+			.opaque_regions(scale)
+			.iter()
+			.any(|region| smithay::utils::Rectangle::new(region.loc + geometry.loc, region.size).contains_rect(bounds))
+		{
+			break;
+		}
+	}
+	None
+}
 
 enum SceneRenderList {
 	Unscaled(Vec<OutputRenderElements>),
@@ -467,6 +510,8 @@ pub(crate) struct MoonshineCompositor {
 	/// Per-buffer render count for damage tracking.  `None` means the buffer
 	/// has never been rendered to yet (age = 0 → full redraw).
 	pub buffer_last_rendered_at: [Option<usize>; BUFFER_POOL_SIZE],
+	/// The target transfer function is part of every composited pixel.
+	composition_color_space: FrameColorSpace,
 	/// Monotonically increasing render counter.
 	pub render_count: usize,
 
@@ -1078,6 +1123,7 @@ impl MoonshineCompositor {
 				buffer_pool,
 				retired_buffer_pools: Vec::new(),
 				buffer_last_rendered_at: [None; BUFFER_POOL_SIZE],
+				composition_color_space: FrameColorSpace::Srgb,
 				render_count: 0,
 				screen_dirty: true,
 				last_frame_sent_at: std::time::Instant::now(),
@@ -2598,63 +2644,28 @@ impl MoonshineCompositor {
 			SceneRenderList::Unscaled(elements)
 		};
 
-		// Resolve the composed frame from the real render list, not merely
-		// the shell root: native Vulkan content can live on a subsurface.
-		// Stop at a fullscreen opaque foreground element so a covered HDR
-		// window cannot supply metadata for the visible SDR scene.
-		let bounds: smithay::utils::Rectangle<i32, smithay::utils::Physical> =
-			smithay::utils::Rectangle::from_size((self.width as i32, self.height as i32).into());
-		let hdr_source = if self.hdr {
-			source_surface.as_ref().and_then(|root| {
-				let cm = self.color_management.as_ref()?;
-				let check = |element: &OutputRenderElements| {
-					let geometry = element.geometry(scale);
-					if element.alpha() == 0.0 || !geometry.overlaps(bounds) {
-						return (None, false);
-					}
-					if let Some(surface) = cm.hdr_element_surface(element.id(), root) {
-						return (Some(surface), true);
-					}
-					let opaque = element.opaque_regions(scale).iter().any(|region| {
-						let region = smithay::utils::Rectangle::new(region.loc + geometry.loc, region.size);
-						region.contains_rect(bounds)
-					});
-					(None, opaque)
-				};
-				match &elements {
-					SceneRenderList::Unscaled(list) => {
-						for element in list {
-							let (found, stop) = check(element);
-							if found.is_some() {
-								return found;
-							}
-							if stop {
-								break;
-							}
-						}
-					},
-					SceneRenderList::Scaled(list) => {
-						for (element, _) in list {
-							let (found, stop) = check(element);
-							if found.is_some() {
-								return found;
-							}
-							if stop {
-								break;
-							}
-						}
-					},
-				}
-				None
-			})
-		} else {
-			None
-		};
-		exported_frame.color_space = if self.hdr && hdr_source.is_some() {
+		let hdr_source = source_surface.as_ref().and_then(|root| {
+			let cm = self.color_management.as_ref()?;
+			let bounds = smithay::utils::Rectangle::from_size((self.width as i32, self.height as i32).into());
+			match &elements {
+				SceneRenderList::Unscaled(list) => visible_hdr_source(list.iter(), cm, root, scale, bounds),
+				SceneRenderList::Scaled(list) => {
+					let placed = list.iter().map(|(e, transform)| place_element(e, *transform, scale.x));
+					visible_hdr_source(placed, cm, root, scale, bounds)
+				},
+			}
+		});
+		exported_frame.color_space = if hdr_source.is_some() {
 			FrameColorSpace::Bt2020Pq
 		} else {
 			FrameColorSpace::Srgb
 		};
+		// A focus or stacking change can switch the shaders for untouched
+		// surfaces without a new color declaration or any surface damage.
+		if self.composition_color_space != exported_frame.color_space {
+			self.buffer_last_rendered_at.fill(None);
+			self.composition_color_space = exported_frame.color_space;
+		}
 		exported_frame.hdr_metadata = hdr_source
 			.as_ref()
 			.filter(|_| self.hdr)
@@ -2689,23 +2700,9 @@ impl MoonshineCompositor {
 
 		let render_result = match elements {
 			SceneRenderList::Scaled(elements) => {
-				let output_scale = self.output.current_scale().fractional_scale();
-				let scaled: Vec<ScaledOutputElement> = elements
+				let scaled: Vec<_> = elements
 					.into_iter()
-					.map(|(e, transform)| {
-						let Some((scale, origin)) = transform else {
-							// Unscaled layers (external overlays, or a Steam overlay
-							// that fills the output) keep their own placement.
-							let rescaled = RescaleRenderElement::from_element(e, (0, 0).into(), 1.0);
-							return RelocateRenderElement::from_element(rescaled, (0, 0), Relocate::Relative);
-						};
-						let center = smithay::utils::Point::<i32, smithay::utils::Physical>::from((
-							(scale.offset_x * output_scale).round() as i32,
-							(scale.offset_y * output_scale).round() as i32,
-						));
-						let rescaled = RescaleRenderElement::from_element(e, origin, (scale.scale_x, scale.scale_y));
-						RelocateRenderElement::from_element(rescaled, center - origin, Relocate::Relative)
-					})
+					.map(|(element, transform)| place_element(element, transform, scale.x))
 					.collect();
 				// The relocation wrapper does not offset damage regions, so redraw
 				// the whole output while a scale/offset transform is active.

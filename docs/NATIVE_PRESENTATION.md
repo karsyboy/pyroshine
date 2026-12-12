@@ -98,9 +98,11 @@ primary application produces a BT.2020/PQ composition; scRGB is converted once,
 PQ textures retain their encoding, and SDR overlays are anchored to 203-nit
 reference white. An SDR primary produces an SDR composition and clips HDR
 highlights; this is not a perceptual tone mapper. The primary application's rendered surface tree supplies composition metadata,
-including native Vulkan subsurfaces. A fullscreen opaque foreground prevents a
-covered HDR application from supplying metadata. Other live HDR windows cannot
-describe this composition.
+including native Vulkan subsurfaces. Visibility and opaque coverage use the
+same scaling and positioning as the draw. An opaque foreground that covers
+the output prevents a hidden HDR application from supplying metadata. When
+the target changes between SDR and HDR, each capture buffer is redrawn in
+full before reuse because the color conversion changes even for undamaged pixels.
 
 The current encoder late-overlay APIs describe SDR layers only. An HDR scene
 with a visible cursor/notification therefore uses color-aware compositor
