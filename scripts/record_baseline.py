@@ -17,10 +17,10 @@ run for device and encoder utilization, which the driver does not expose
 through DRM fdinfo. Baselines are evidence, not repository content: write them
 outside the checkout. `scripts/bench_results.py` validates and compares them.
 
-The benchmark binds the default stream ports and creates an application unit
-(`moonshine-bench.service` here, so a live session's unit is never replaced).
-It refuses to run while a live `moonshine-session.service` is active: that
-session would compete for the GPU. `--netns` runs each benchmark in a private
+The benchmark binds the default stream ports and runs its application in a
+sandbox of its own (`moonshine-bench.service` here, so a live session's
+application is never replaced). It refuses to run while an application sandbox
+runs: that session would compete for the GPU. `--netns` runs each benchmark in a private
 network namespace (no port or mDNS collisions with a running service).
 
 On a host without a Rust toolchain or checkout, record the checkout on the
@@ -155,7 +155,7 @@ def checkout():
     vendor_bases = {
         name: dict(line.split(" ", 1) for line in
                    (ROOT / f"vendor/{name}-patches/UPSTREAM").read_text().splitlines())["commit"]
-        for name in ("inputtino", "pixelforge")
+        for name in ("pixelforge",)
     }
     return {
         "sha": output(["git", "-C", str(ROOT), "rev-parse", "HEAD"]),
@@ -180,7 +180,6 @@ def checkout():
         "pyrowave_patches": sorted(
             f"{path.name}:{sha256(path)[:16]}" for path in (ROOT / "nix" / "patches").glob("*.patch")
         ),
-        "inputtino_base": vendor_bases["inputtino"],
         "pixelforge_base": vendor_bases["pixelforge"],
         "vendor_patches": {
             name: sorted(f"{path.name}:{sha256(path)}" for path in
@@ -276,7 +275,15 @@ def build_bench():
 
 
 def session_unit_active():
-    return output(["systemctl", "--user", "is-active", "moonshine-session.service"]) == "active"
+    """Whether an application sandbox runs: its init has `__moonshine-sandbox-init` as argv[1]."""
+    for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            argv = cmdline.read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if len(argv) > 1 and argv[1] == b"__moonshine-sandbox-init":
+            return True
+    return False
 
 
 def isolated(command):
@@ -497,7 +504,7 @@ def main():
         write()
         return 0
     if session_unit_active():
-        sys.exit("moonshine-session.service is active: a live session would be replaced; run when it is idle")
+        sys.exit("an application sandbox is running: a live session would compete for the GPU; run when it is idle")
 
     manifest["bench"] = existing_bench(args.bench_binary) if args.bench_binary else build_bench()
     env = dict(

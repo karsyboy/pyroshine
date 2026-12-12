@@ -217,9 +217,11 @@ struct ServerState {
 
 pub(crate) struct PulseServer {
 	generation: u64,
+	/// Counts underruns for management telemetry.
+	counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 	listener: UnixListener,
 	poll: mio::Poll,
-	clock: mio_timerfd::TimerFd,
+	clock: super::interval_timer::IntervalTimer,
 	clock_rate_hz: u32,
 
 	frame_tx: crossbeam_channel::Sender<AudioFrame>,
@@ -313,6 +315,7 @@ impl PulseServer {
 		reconfigure_rx: crossbeam_channel::Receiver<PulseReconfigure>,
 		generation: u64,
 		microphone: Option<MicrophoneFeed>,
+		counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 	) -> Result<(), Error> {
 		listener.set_nonblocking(true)?;
 		let listener = UnixListener::from_std(listener);
@@ -320,8 +323,8 @@ impl PulseServer {
 
 		let clock_rate_hz = clock_rate_hz(packet_duration_ms)?;
 
-		let mut clock = mio_timerfd::TimerFd::new(mio_timerfd::ClockId::Monotonic)?;
-		clock.set_timeout_interval(&time::Duration::from_nanos(1_000_000_000 / clock_rate_hz as u64))?;
+		let mut clock = super::interval_timer::IntervalTimer::new()?;
+		clock.set_interval(time::Duration::from_nanos(1_000_000_000 / clock_rate_hz as u64))?;
 
 		let sink_name = std::ffi::CString::new(SINK_NAME).unwrap();
 
@@ -392,6 +395,7 @@ impl PulseServer {
 
 		let server = Self {
 			generation,
+			counters,
 			listener,
 			poll,
 			clock,
@@ -601,7 +605,7 @@ impl PulseServer {
 		};
 		let clock_rate_hz = clock_rate_hz(packet_duration_ms)?;
 		self.clock
-			.set_timeout_interval(&time::Duration::from_nanos(1_000_000_000 / u64::from(clock_rate_hz)))?;
+			.set_interval(time::Duration::from_nanos(1_000_000_000 / u64::from(clock_rate_hz)))?;
 		self.clock_rate_hz = clock_rate_hz;
 		let tick_frames = (CAPTURE_SAMPLE_RATE / clock_rate_hz) as usize;
 		if tick_frames != self.server_state.tick_frames {
@@ -899,6 +903,7 @@ impl PulseServer {
 						// Buffer underrun: notify client and (re-)enter prebuffering.
 						if !stream.underrun {
 							tracing::warn!("Buffer underrun for stream {}", id);
+							self.counters.record_audio_underrun();
 							pulse::write_command_message(
 								&mut ClientWriter(&mut client.outgoing),
 								u32::MAX,
@@ -1054,6 +1059,7 @@ mod epoch_tests {
 			command_rx,
 			1,
 			None,
+			Default::default(),
 		)
 		.unwrap();
 		let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
@@ -1146,6 +1152,7 @@ mod receive_tests {
 				command_rx,
 				1,
 				None,
+				Default::default(),
 			)
 			.unwrap();
 			Self {
@@ -1863,6 +1870,7 @@ mod receive_tests {
 				command_rx,
 				1,
 				None,
+				Default::default(),
 			)
 			.unwrap();
 			let pacat = |frames: usize| {
@@ -1992,6 +2000,7 @@ mod receive_tests {
 			command_rx,
 			1,
 			Some(feed.clone()),
+			Default::default(),
 		)
 		.unwrap();
 		// The encoder side keeps the clock's frames flowing.
@@ -2132,6 +2141,7 @@ mod receive_tests {
 		);
 
 		let context = crate::session::application::ApplicationContext {
+			seat_input: None,
 			unit_name: "test.service".into(),
 			pulse_socket_path: server.path.clone(),
 			xdisplay: 0,
@@ -2139,6 +2149,8 @@ mod receive_tests {
 			hdr: false,
 			extra_env: Default::default(),
 			frame_limit: None,
+			sandbox: Default::default(),
+			session_name: "test".into(),
 		};
 		let envs = crate::session::application::make_envs(&context, &[], &Default::default()).unwrap();
 		let unit = openal_info(&envs);

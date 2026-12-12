@@ -7,6 +7,7 @@ pub use crate::app_scanner::lutris::LutrisApplicationScannerConfig;
 pub use crate::app_scanner::steam::SteamApplicationScannerConfig;
 pub use crate::management::history::HistoryConfig;
 pub use crate::management::web::ManagementConfig;
+pub use crate::sandbox::SandboxConfig;
 pub use crate::session::application::{ApplicationConfig, SessionMode};
 pub use crate::session::capture::portal::DesktopConfig;
 use crate::session::compositor::CompositorConfig;
@@ -61,12 +62,17 @@ pub struct Config {
 
 	/// Inhibit system sleep (suspend) while a session is active.
 	///
-	/// Moonshine asks logind to block sleep for the duration of a stream. This
-	/// requires the user to be in the `moonshine` group and the polkit rule
-	/// shipped with Moonshine to be installed (handled by the packages). Set to
-	/// `false` to disable.
+	/// Pyroshine asks logind to block sleep for the duration of a stream. This
+	/// requires the server to run in the `pyroshine` group and the polkit rule
+	/// shipped with Pyroshine to be installed (handled by the packages and the
+	/// NixOS module). Set to `false` to disable.
 	#[serde(default = "default_inhibit_sleep")]
 	pub inhibit_sleep: bool,
+
+	/// The sandbox every Game Mode application runs in: only the session's own gamepads, and
+	/// profiles.
+	#[serde(default)]
+	pub sandbox: SandboxConfig,
 }
 
 fn default_inhibit_sleep() -> bool {
@@ -131,6 +137,15 @@ impl Config {
 			.map_err(|error| format!("address '{}' is not an IP address: {error}", self.address))?;
 		self.management.validate()?;
 		self.history.validate()?;
+
+		for (path, mode) in [
+			("stream.lan_encryption_mode", self.stream.lan_encryption_mode),
+			("stream.wan_encryption_mode", self.stream.wan_encryption_mode),
+		] {
+			if mode.is_some_and(|mode| mode > 2) {
+				return Err(format!("{path} must be 0, 1 or 2"));
+			}
+		}
 		let tcp = [
 			("webserver.port", self.webserver.port),
 			("webserver.port_https", self.webserver.port_https),
@@ -178,11 +193,17 @@ impl Config {
 			let owner = format!("application '{}'", application.title);
 			application.frame_limit.validate(&owner)?;
 			crate::session::application::validate_environment(&application.env, &owner)?;
+			if let Some(profile) = &application.profile {
+				crate::sandbox::profiles::validate_name(profile).map_err(|e| format!("profile of {owner}: {e}"))?;
+			}
 		}
 		for scanner in &self.application_scanners {
 			let owner = format!("the {} scanner", scanner.kind().id());
 			scanner.frame_limit().validate(&owner)?;
 			crate::session::application::validate_environment(scanner.env(), &owner)?;
+			if let Some(profile) = scanner.profile() {
+				crate::sandbox::profiles::validate_name(profile).map_err(|e| format!("profile of {owner}: {e}"))?;
+			}
 		}
 		if !STREAM_TIMEOUT_SECS.contains(&self.stream.timeout) {
 			return Err(format!(
@@ -244,7 +265,11 @@ impl Default for Config {
 			stream: Default::default(),
 			applications: vec![ApplicationConfig {
 				title: "Steam".to_string(),
-				command: vec!["/usr/bin/steam".to_string(), "steam://open/bigpicture".to_string()],
+				command: vec![
+					"/usr/bin/steam".to_string(),
+					"-steamos3".to_string(),
+					"steam://open/bigpicture".to_string(),
+				],
 				boxart: None,
 				..Default::default()
 			}],
@@ -252,6 +277,7 @@ impl Default for Config {
 				library: "$HOME/.local/share/Steam".into(),
 				command: vec![
 					"/usr/bin/steam".to_string(),
+					"-steamos3".to_string(),
 					"-bigpicture".to_string(),
 					"steam://rungameid/{game_id}".to_string(),
 				],
@@ -262,12 +288,14 @@ impl Default for Config {
 				launch_timeout_secs: 2,
 				frame_limit: Default::default(),
 				env: Default::default(),
+				profile: None,
 			})],
 			library: LibraryConfig::default(),
 			compositor: CompositorConfig::default(),
 			desktop: DesktopConfig::default(),
 			frame_limit: FrameLimitConfig::default(),
 			inhibit_sleep: true,
+			sandbox: SandboxConfig::default(),
 		}
 	}
 }
@@ -368,6 +396,8 @@ mod tests {
 		let parse = |toml: &str| toml::from_str::<Config>(toml).unwrap().validate();
 		for (toml, reason) in [
 			("[stream]\ntimeout = 0", "stream.timeout"),
+			("[stream]\nlan_encryption_mode = 3", "stream.lan_encryption_mode"),
+			("[stream]\nwan_encryption_mode = 3", "stream.wan_encryption_mode"),
 			("[stream]\ntimeout = 86401", "stream.timeout"),
 			("[stream]\ntimeout = 9223372036854775807", "stream.timeout"),
 			("[library]\npoll_interval_secs = 0", "library.poll_interval_secs"),

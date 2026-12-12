@@ -82,7 +82,7 @@ export function UpdatesPage() {
     <>
       <PageHeader
         title="Updates"
-        subtitle="New Pyroshine releases. Pyroshine never downloads or installs anything itself."
+        subtitle="Check for new Pyroshine releases. Updates are never installed automatically."
         actions={
           <Button
             variant="outlined"
@@ -123,7 +123,7 @@ export function UpdatesPage() {
                     ))}
                   </Stack>
                   <Typography variant="body2" color="text.secondary">
-                    Restarting the service ends a running stream. Configuration, pairings and history are kept.
+                    Restarting ends any running stream. Settings, pairings and history are kept.
                   </Typography>
                   {!status.dismissed && (
                     <Box>
@@ -156,7 +156,7 @@ export function UpdatesPage() {
                   label="Check for new releases once a day"
                 />
                 <Typography variant="body2" color="text.secondary" sx={{ mt: -1.5 }}>
-                  Asks GitHub for the release list over HTTPS; nothing about this host is sent beyond the request itself.
+                  Checks GitHub for releases. No information about this host is sent.
                 </Typography>
                 <TextField
                   select

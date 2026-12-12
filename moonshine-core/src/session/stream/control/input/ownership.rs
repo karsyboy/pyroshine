@@ -2,30 +2,31 @@
 //!
 //! A retained session keeps its virtual controllers across a Moonlight
 //! reconnect so the running game never sees an unplug. Device lifetime and
-//! input ownership are therefore separate: Inputtino's native callbacks
-//! (rumble, LED, adaptive triggers) are installed once per device and must not
-//! stay bound to the feedback channel of the peer that created it.
+//! input ownership are therefore separate: each virtual pad's thread turns the
+//! game's output reports into feedback (rumble, trigger rumble, LED, adaptive
+//! triggers) for the device's whole life, and must not stay bound to the
+//! feedback channel of the peer that created it.
 //!
-//! [`FeedbackRoute`] is the indirection those callbacks hold. Revocation is
-//! synchronous: after [`FeedbackRoute::revoke`] returns, no callback can obtain
+//! [`FeedbackRoute`] is the indirection those threads hold. Revocation is
+//! synchronous: after [`FeedbackRoute::revoke`] returns, no pad thread can obtain
 //! a sender, so feedback produced while the device is unowned is dropped and can
-//! never reach the next peer. A callback that obtained the previous owner's
+//! never reach the next peer. A pad thread that obtained the previous owner's
 //! sender just before revocation can only deliver into that owner's channel,
 //! which the control stream has already replaced.
 //!
-//! Persistent device state is different from feedback events. Inputtino
-//! deduplicates trigger effects per trigger and a game does not re-send LED or
+//! Persistent device state is different from feedback events. A game does not
+//! re-send LED or
 //! trigger configuration to a device it believes never disconnected, so a
 //! claim replays the device's *current* LED colour and per-trigger effects to
 //! the new owner (and re-requests motion reports for motion-capable devices).
-//! Rumble is transient and is never replayed.
+//! Rumble and trigger rumble are transient and are never replayed.
 //!
 //! Delivery never blocks (review 2026-10-05 STAB-004). The control loop drains
 //! the owner's bounded feedback channel while it may itself be waiting to queue
-//! gamepad commands, so a blocking send from the gamepad thread or a native
-//! callback could form a cycle that also stalls shutdown. When the channel is
-//! full, feedback is coalesced per kind instead: the latest rumble supersedes an
-//! undelivered one (a rumble stop is therefore never lost), and LED, trigger and
+//! gamepad commands, so a blocking send from the gamepad thread or a pad
+//! thread could form a cycle that also stalls shutdown. When the channel is
+//! full, feedback is coalesced per kind instead: the latest rumble (and trigger
+//! rumble) supersedes an undelivered one (a rumble stop is therefore never lost), and LED, trigger and
 //! motion-enable state is re-sent from the current state. The gamepad timer
 //! task retries pending feedback until the owner accepts it or is revoked.
 
@@ -41,6 +42,9 @@ const RIGHT_TRIGGER_EFFECT: u8 = 0x04;
 const LEFT_TRIGGER_EFFECT: u8 = 0x08;
 /// Motion report rate requested from the client, in Hz.
 const MOTION_REPORT_RATE: u16 = 100;
+/// Moonlight's motion types (`LI_MOTION_TYPE_ACCEL`, `LI_MOTION_TYPE_GYRO`).
+const MOTION_ACCELERATION: u8 = 0x01;
+const MOTION_GYROSCOPE: u8 = 0x02;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct TriggerState {
@@ -53,6 +57,8 @@ struct TriggerState {
 struct Pending {
 	/// The latest undelivered rumble.
 	rumble: Option<FeedbackCommand>,
+	/// The latest undelivered trigger rumble.
+	trigger_rumble: Option<FeedbackCommand>,
 	led: bool,
 	triggers: bool,
 	motion: bool,
@@ -60,7 +66,7 @@ struct Pending {
 
 impl Pending {
 	fn any(&self) -> bool {
-		self.rumble.is_some() || self.led || self.triggers || self.motion
+		self.rumble.is_some() || self.trigger_rumble.is_some() || self.led || self.triggers || self.motion
 	}
 }
 
@@ -91,7 +97,8 @@ impl RouteState {
 					});
 				}
 			},
-			FeedbackCommand::Rumble(_) | FeedbackCommand::EnableMotionEvent(_) => {},
+			FeedbackCommand::Rumble(_) | FeedbackCommand::RumbleTriggers(_) | FeedbackCommand::EnableMotionEvent(_) => {
+			},
 		}
 	}
 
@@ -147,10 +154,7 @@ impl RouteState {
 			self.pending.triggers = false;
 		}
 		if self.pending.motion {
-			for motion_type in [
-				inputtino::JoypadMotionType::ACCELERATION as u8,
-				inputtino::JoypadMotionType::GYROSCOPE as u8,
-			] {
+			for motion_type in [MOTION_ACCELERATION, MOTION_GYROSCOPE] {
 				// Re-enabling an enabled motion type is harmless, so a partial
 				// pair is simply sent again.
 				if !send(FeedbackCommand::EnableMotionEvent(EnableMotionEventCommand {
@@ -163,11 +167,13 @@ impl RouteState {
 			}
 			self.pending.motion = false;
 		}
-		if let Some(rumble) = self.pending.rumble.take()
-			&& !send(rumble.clone())
-		{
-			self.pending.rumble = Some(rumble);
-			return false;
+		for slot in [&mut self.pending.rumble, &mut self.pending.trigger_rumble] {
+			if let Some(rumble) = slot.take()
+				&& !send(rumble.clone())
+			{
+				*slot = Some(rumble);
+				return false;
+			}
 		}
 		true
 	}
@@ -200,7 +206,7 @@ impl FeedbackRoute {
 	}
 
 	/// Deliver feedback to the current owner without blocking. Called from
-	/// Inputtino callback threads, the Valve backend and the gamepad thread.
+	/// the virtual pads' threads and the gamepad thread.
 	///
 	/// The lock is held only for non-blocking sends, so it orders deliveries
 	/// against claim and revocation without ever waiting on the channel.
@@ -223,6 +229,7 @@ impl FeedbackRoute {
 		};
 		match command {
 			FeedbackCommand::Rumble(_) => state.pending.rumble = Some(command),
+			FeedbackCommand::RumbleTriggers(_) => state.pending.trigger_rumble = Some(command),
 			FeedbackCommand::SetLed(_) => state.pending.led = true,
 			FeedbackCommand::TriggerEffect(_) => state.pending.triggers = true,
 			FeedbackCommand::EnableMotionEvent(_) => state.pending.motion = true,
@@ -262,6 +269,7 @@ impl FeedbackRoute {
 		state.owner = Some(owner.clone());
 		state.pending = Pending {
 			rumble: None,
+			trigger_rumble: None,
 			led: state.led.is_some(),
 			triggers: state.left_trigger.is_some() || state.right_trigger.is_some(),
 			motion: self.motion,
@@ -277,7 +285,7 @@ impl FeedbackRoute {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::session::stream::control::feedback::RumbleCommand;
+	use crate::session::stream::control::feedback::{RumbleCommand, RumbleTriggersCommand};
 
 	fn rumble(level: u16) -> FeedbackCommand {
 		FeedbackCommand::Rumble(RumbleCommand {
@@ -302,11 +310,11 @@ mod tests {
 		FeedbackRoute::new(index, motion, Arc::new(Notify::new()))
 	}
 
-	fn motion_enable(id: u16, motion_type: inputtino::JoypadMotionType) -> FeedbackCommand {
+	fn motion_enable(id: u16, motion_type: u8) -> FeedbackCommand {
 		FeedbackCommand::EnableMotionEvent(EnableMotionEventCommand {
 			id,
 			report_rate: MOTION_REPORT_RATE,
-			motion_type: motion_type as u8,
+			motion_type,
 		})
 	}
 
@@ -314,7 +322,7 @@ mod tests {
 		std::iter::from_fn(|| rx.try_recv().ok()).collect()
 	}
 
-	/// Native callbacks run on Inputtino threads, never inside the runtime.
+	/// Feedback comes from the virtual pads' threads, never inside the runtime.
 	fn from_native_thread(route: &FeedbackRoute, command: FeedbackCommand) {
 		let route = route.clone();
 		std::thread::spawn(move || route.deliver(command)).join().unwrap();
@@ -391,8 +399,8 @@ mod tests {
 					left: [5; 10],
 					right: [7; 10],
 				}),
-				motion_enable(3, inputtino::JoypadMotionType::ACCELERATION),
-				motion_enable(3, inputtino::JoypadMotionType::GYROSCOPE),
+				motion_enable(3, MOTION_ACCELERATION),
+				motion_enable(3, MOTION_GYROSCOPE),
 			]
 		);
 	}
@@ -431,15 +439,15 @@ mod tests {
 			drain(&mut rx),
 			vec![
 				FeedbackCommand::SetLed(SetLedCommand { id: 3, rgb: (1, 2, 3) }),
-				motion_enable(3, inputtino::JoypadMotionType::ACCELERATION),
+				motion_enable(3, MOTION_ACCELERATION),
 			]
 		);
 		assert!(route.flush_pending());
 		assert_eq!(
 			drain(&mut rx),
 			vec![
-				motion_enable(3, inputtino::JoypadMotionType::ACCELERATION),
-				motion_enable(3, inputtino::JoypadMotionType::GYROSCOPE)
+				motion_enable(3, MOTION_ACCELERATION),
+				motion_enable(3, MOTION_GYROSCOPE)
 			]
 		);
 		assert!(!route.flush_pending());
@@ -453,6 +461,41 @@ mod tests {
 		route.revoke();
 		assert!(!route.flush_pending());
 		assert_eq!(drain(&mut rx), vec![rumble(7), rumble(8)]);
+	}
+
+	#[test]
+	fn trigger_rumble_coalesces_after_rumble_and_is_never_replayed() {
+		let trigger_rumble = |level: u16| {
+			FeedbackCommand::RumbleTriggers(RumbleTriggersCommand {
+				id: 3,
+				left: level,
+				right: level,
+			})
+		};
+		let route = route(3, false);
+		let (owner, mut rx) = mpsc::channel(1);
+		owner.try_send(rumble(100)).unwrap();
+		assert!(route.claim(&owner));
+		for level in 1..=20 {
+			from_native_thread(&route, trigger_rumble(level));
+			from_native_thread(&route, rumble(level));
+		}
+		from_native_thread(&route, trigger_rumble(0));
+		assert_eq!(drain(&mut rx), vec![rumble(100)]);
+		assert!(route.flush_pending());
+		assert_eq!(drain(&mut rx), vec![rumble(20)], "the latest rumble first");
+		assert!(!route.flush_pending());
+		assert_eq!(
+			drain(&mut rx),
+			vec![trigger_rumble(0)],
+			"only the latest trigger rumble, the stop"
+		);
+
+		// Like rumble, trigger rumble is not state a new owner gets again.
+		route.revoke();
+		let (next, mut next_rx) = mpsc::channel(4);
+		assert!(route.claim(&next));
+		assert!(drain(&mut next_rx).is_empty());
 	}
 
 	/// Whether `future` is already ready.

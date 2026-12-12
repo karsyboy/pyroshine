@@ -14,7 +14,10 @@ length prefix, padding, second encoder, or framing inference enters this path.
 
 ## Setup negotiation
 
-PyroWave uses `bitStreamFormat:3`. DESCRIBE adds these attributes:
+PyroWave uses `bitStreamFormat:16`; Pyroshine also accepts the legacy `3`,
+which record clients and older Pyrolight send (see
+[capability bits](PYROWAVE.md#capability-and-negotiation-extension)).
+DESCRIBE adds these attributes:
 
 ```sdp
 a=x-ss-pyrowave.version:1
@@ -23,6 +26,7 @@ a=x-ss-pyrowave.bitstream:186f0393
 a=x-ss-pyrowave.dialects:native-wire-v1 record-framed
 a=x-ss-pyrowave.profiles:420-sdr8 420-hdr10 444-sdr8 444-hdr10
 a=x-ss-pyrowave.fecBlocks:16
+a=x-ss-pyrowave.linkMbps:1
 ```
 
 The profile list contains only modes enabled by startup capability checks. The
@@ -44,6 +48,13 @@ sixteen FEC blocks instead of four (see [FEC policy](PYROWAVE.md#fec-policy));
 Pyrolight does when the host offers it. A client that does not echo it receives
 GameStream's layout. The layout is chosen only from this echo, never inferred
 from packets.
+
+Either dialect may also answer `x-ss-pyrowave.linkMbps:<Mb/s>` with the speed of
+its own wired Ethernet route to the host; Pyrolight does when the host offers
+it and the route is wired, and sends nothing on Wi-Fi. The value bounds the
+bitrate and FEC and enables link pacing (see
+[transport pacing](PYROWAVE.md#transport-pacing-and-diagnostics)). A client that
+sends nothing keeps bitrate pacing; a malformed or repeated value is rejected.
 
 Unknown revisions, native versions other than 1, FEC block layouts other than
 16, duplicate/empty attributes, and contradictory dialect markers are rejected
@@ -70,14 +81,15 @@ No legacy length-prefixed transport is implemented or inferred.
 
 ## Color capability translation
 
-| Profile | Native HTTP requirement | Record HTTP requirement |
+| Profile | Native HTTP requirement | Legacy native / record HTTP requirement |
 | --- | --- | --- |
-| SDR 8-bit 420 | `0x00800000` | `0x00800000` |
-| SDR 8-bit 444 | `0x01000000` | `0x01000000` |
-| HDR10 10-bit 420 | 420 plus `0x02000000` | 420 plus `0x02000000` |
-| HDR10 10-bit 444 | 444 plus `0x02000000` | 444 plus `0x04000000` |
+| SDR 8-bit 420 | `0x10000000` | `0x00800000` |
+| SDR 8-bit 444 | `0x20000000` | `0x01000000` |
+| HDR10 10-bit 420 | 420 plus `0x40000000` | 420 plus `0x02000000` |
+| HDR10 10-bit 444 | 444 plus `0x40000000` | 444 plus `0x02000000` (native) or `0x04000000` (record) |
 
-Pyroshine adds the HDR444 record alias only when native HDR444 is supported.
+Pyroshine advertises both columns. It adds the HDR444 record alias only when
+native HDR444 is supported.
 Internal formats remain typed independent axes. Only 8-bit SDR and 10-bit
 HDR10 are supported by the current scaled encoder, in full or limited range as
 the client asks; contradictory depth or chroma requests are rejected. SDR uses

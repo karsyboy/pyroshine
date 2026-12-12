@@ -107,10 +107,42 @@ pub const CODEC_AV1_HIGH_8444: u32 = 0x00200000;
 pub const CODEC_AV1_HIGH_10444: u32 = 0x00400000;
 /// Private Sunshine/Moonlight wire-v1 extension bits. Chroma and HDR are
 /// orthogonal capabilities; SDR uses the 8-bit intermediate and HDR10 uses 10-bit.
-pub const CODEC_PYROWAVE: u32 = 0x00800000;
-pub const CODEC_PYROWAVE_444: u32 = 0x01000000;
-pub const CODEC_PYROWAVE_HDR: u32 = 0x02000000;
+///
+/// High bits since 2026-11: upstream moonlight-common-c took the former
+/// PyroWave bits for MPEG-2 (0x00800000) and H.263+ (0x02000000). `/serverinfo`
+/// still advertises the [legacy bits](legacy_pyrowave_modes) for older clients.
+pub const CODEC_PYROWAVE: u32 = 0x10000000;
+pub const CODEC_PYROWAVE_444: u32 = 0x20000000;
+pub const CODEC_PYROWAVE_HDR: u32 = 0x40000000;
 pub const CODEC_PYROWAVE_MASK: u32 = CODEC_PYROWAVE | CODEC_PYROWAVE_444 | CODEC_PYROWAVE_HDR;
+
+/// The PyroWave bits before 2026-11, which Nightjar, Nonary-derived clients
+/// and older Pyrolight/PyroDeck read. Clients only take them as PyroWave when
+/// DESCRIBE also carries PyroWave's attributes, so they never offer MPEG-2 or
+/// H.263+ (which also needs an `MPV`/`H263` rtpmap Pyroshine never sends).
+pub const LEGACY_CODEC_PYROWAVE: u32 = 0x00800000;
+pub const LEGACY_CODEC_PYROWAVE_444: u32 = 0x01000000;
+pub const LEGACY_CODEC_PYROWAVE_HDR: u32 = 0x02000000;
+/// Record clients' HDR 4:4:4 alias, advertised with native HDR 4:4:4.
+pub const LEGACY_CODEC_PYROWAVE_RECORD_HDR444: u32 = 0x04000000;
+
+/// The legacy PyroWave bits matching the PyroWave profiles in `capabilities`.
+pub fn legacy_pyrowave_modes(capabilities: u32) -> u32 {
+	let mut legacy = 0;
+	for (current, old) in [
+		(CODEC_PYROWAVE, LEGACY_CODEC_PYROWAVE),
+		(CODEC_PYROWAVE_444, LEGACY_CODEC_PYROWAVE_444),
+		(CODEC_PYROWAVE_HDR, LEGACY_CODEC_PYROWAVE_HDR),
+	] {
+		if capabilities & current != 0 {
+			legacy |= old;
+		}
+	}
+	if capabilities & (CODEC_PYROWAVE_444 | CODEC_PYROWAVE_HDR) == CODEC_PYROWAVE_444 | CODEC_PYROWAVE_HDR {
+		legacy |= LEGACY_CODEC_PYROWAVE_RECORD_HDR444;
+	}
+	legacy
+}
 
 /// Test a negotiated mode against the exact combinations successfully probed
 /// at startup.  This intentionally has no codec-name-only shortcut.
@@ -479,6 +511,7 @@ pub fn recheck_in_server(config: &Config, previous: Option<&HealthReport>, sessi
 	check_uinput(&mut report);
 	check_uhid(&mut report);
 	check_input_group(&mut report);
+	check_sandbox(&mut report);
 	check_dirs(&mut report, config);
 	check_frame_limit(&mut report, config);
 	report.duration = started.elapsed();
@@ -517,6 +550,7 @@ pub fn run_healthcheck(config: Option<&Config>) -> HealthReport {
 	check_uinput(&mut report);
 	check_uhid(&mut report);
 	check_input_group(&mut report);
+	check_sandbox(&mut report);
 
 	if let Some(config) = config {
 		check_dirs(&mut report, config);
@@ -1424,6 +1458,82 @@ fn check_xdg_runtime(report: &mut HealthReport) {
 	}
 }
 
+/// Where the gamepad isolation rule can be installed: by a native package, a portable install
+/// or Nix (`services.udev.packages` links it under /etc).
+const ISOLATION_RULE_PATHS: &[&str] = &[
+	"/usr/lib/udev/rules.d/72-pyroshine-isolation.rules",
+	"/etc/udev/rules.d/72-pyroshine-isolation.rules",
+	"/run/udev/rules.d/72-pyroshine-isolation.rules",
+];
+
+/// The group that the isolation rule gives the stream's gamepads, and the uinput proxy's CUSE
+/// device, to. The service runs with it.
+const SANDBOX_GROUP: &str = "pyroshine";
+
+/// The application sandbox: bubblewrap and a test sandbox (fatal: every Game Mode application
+/// runs in a sandbox), the udev rule that keeps the session's pads from the desktop's user and
+/// the group that rule gives them to, and the CUSE device of the uinput proxy that Steam Input
+/// needs in the sandbox.
+fn check_sandbox(report: &mut HealthReport) {
+	let elapsed = |start: Instant| u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+	let start = Instant::now();
+	match crate::sandbox::check() {
+		Ok(bwrap) => report.add_passed(
+			"Sandbox",
+			format!("bubblewrap works ({})", bwrap.display()),
+			elapsed(start),
+		),
+		Err(e) => {
+			report.add_failed("Sandbox", format!("  {e}"), elapsed(start));
+			return;
+		},
+	}
+
+	let start = Instant::now();
+	let in_group = is_member_of_group(SANDBOX_GROUP);
+	if !ISOLATION_RULE_PATHS.iter().any(|path| Path::new(path).exists()) {
+		report.add_warn(
+			"Gamepad isolation",
+			"  The rule 72-pyroshine-isolation.rules is not installed. Games in the sandbox see only the stream's \
+			 gamepads, but the desktop's user also gets them.\n  Reinstall the Pyroshine package, or install \
+			 dist/72-pyroshine-isolation.rules to /etc/udev/rules.d/ and run `sudo udevadm control --reload`."
+				.into(),
+			elapsed(start),
+		);
+	} else if in_group {
+		report.add_passed(
+			"Gamepad isolation",
+			format!("The rule is installed, and Pyroshine runs in the {SANDBOX_GROUP} group"),
+			elapsed(start),
+		);
+	} else {
+		report.add_warn(
+			"Gamepad isolation",
+			format!(
+				"  The rule gives the stream's gamepads to the {SANDBOX_GROUP} group, but Pyroshine does not run \
+				 in it, so games cannot open them.\n  The pyroshine@USER service runs with the group. When you \
+				 run Pyroshine yourself, add your user to it: `sudo usermod -aG {SANDBOX_GROUP} $USER`."
+			),
+			elapsed(start),
+		);
+	}
+
+	let start = Instant::now();
+	match std::fs::OpenOptions::new().read(true).write(true).open("/dev/cuse") {
+		Ok(_) => report.add_passed("uinput proxy", "/dev/cuse is usable".into(), elapsed(start)),
+		Err(e) => report.add_warn(
+			"uinput proxy",
+			format!(
+				"  Cannot open /dev/cuse ({e}). Applications in the sandbox cannot create input devices, such as \
+				 Steam Input's controllers.\n  Load the cuse module (`sudo modprobe cuse`) and install the package's \
+				 udev rule, which gives /dev/cuse to the {SANDBOX_GROUP} group."
+			),
+			elapsed(start),
+		),
+	}
+}
+
 fn check_inhibit(report: &mut HealthReport) {
 	let start = Instant::now();
 
@@ -1644,7 +1754,7 @@ fn check_uinput(report: &mut HealthReport) {
 				format!(
 					"  Cannot access /dev/uinput: {e}\n  \
 					 The uinput module is loaded, so this is a permissions problem.\n  \
-					 Ensure the udev rules are installed: /usr/lib/udev/rules.d/60-moonshine.rules\n  \
+					 Ensure the udev rules are installed: /usr/lib/udev/rules.d/60-pyroshine.rules\n  \
 					 And that your user is in the 'input' group: `sudo usermod -aG input $USER`\n  \
 					 Then log out and back in (or reboot)."
 				)
@@ -1653,8 +1763,8 @@ fn check_uinput(report: &mut HealthReport) {
 					"  Cannot access /dev/uinput: {e}\n  \
 					 The uinput kernel module is not loaded.\n  \
 					 Load it now: `sudo modprobe uinput`\n  \
-					 Persistent: the moonshine package ships a modules-load.d drop-in\n  \
-					 (moonshine.conf) that loads it at boot."
+					 Persistent: the pyroshine package ships a modules-load.d drop-in\n  \
+					 (pyroshine.conf) that loads it at boot."
 				)
 			};
 			report.add_warn("uinput", msg, start.elapsed().as_millis() as u64);
@@ -1673,7 +1783,7 @@ fn check_uhid(report: &mut HealthReport) {
 				format!(
 					"  Cannot access /dev/uhid: {e}\n  \
 					 The uhid module is loaded, so this is a permissions problem.\n  \
-					 Ensure the udev rules are installed: /usr/lib/udev/rules.d/60-moonshine.rules\n  \
+					 Ensure the udev rules are installed: /usr/lib/udev/rules.d/60-pyroshine.rules\n  \
 					 And that your user is in the 'input' group: `sudo usermod -aG input $USER`\n  \
 					 Then log out and back in (or reboot)."
 				)
@@ -1682,8 +1792,8 @@ fn check_uhid(report: &mut HealthReport) {
 					"  Cannot access /dev/uhid: {e}\n  \
 					 The uhid kernel module is not loaded.\n  \
 					 Load it now: `sudo modprobe uhid`\n  \
-					 Persistent: the moonshine package ships a modules-load.d drop-in\n  \
-					 (moonshine.conf) that loads it at boot."
+					 Persistent: the pyroshine package ships a modules-load.d drop-in\n  \
+					 (pyroshine.conf) that loads it at boot."
 				)
 			};
 			report.add_warn("uhid", msg, start.elapsed().as_millis() as u64);
@@ -1960,10 +2070,36 @@ mod tests {
 	}
 
 	#[test]
+	fn legacy_pyrowave_bits_mirror_the_current_ones() {
+		assert_eq!(legacy_pyrowave_modes(CODEC_H264 | CODEC_AV1_MAIN8), 0);
+		assert_eq!(legacy_pyrowave_modes(CODEC_PYROWAVE), LEGACY_CODEC_PYROWAVE);
+		assert_eq!(
+			legacy_pyrowave_modes(CODEC_PYROWAVE | CODEC_PYROWAVE_HDR),
+			LEGACY_CODEC_PYROWAVE | LEGACY_CODEC_PYROWAVE_HDR
+		);
+		assert_eq!(
+			legacy_pyrowave_modes(CODEC_PYROWAVE_MASK),
+			LEGACY_CODEC_PYROWAVE
+				| LEGACY_CODEC_PYROWAVE_444
+				| LEGACY_CODEC_PYROWAVE_HDR
+				| LEGACY_CODEC_PYROWAVE_RECORD_HDR444
+		);
+		// The current bits overlap no Sunshine codec bit, the legacy ones no
+		// current PyroWave bit.
+		let sunshine = CODEC_PROFILES
+			.iter()
+			.map(|(bit, ..)| *bit)
+			.filter(|bit| bit & CODEC_PYROWAVE_MASK == 0)
+			.fold(0, |all, bit| all | bit);
+		assert_eq!(sunshine & CODEC_PYROWAVE_MASK, 0);
+		assert_eq!(legacy_pyrowave_modes(CODEC_PYROWAVE_MASK) & CODEC_PYROWAVE_MASK, 0);
+	}
+
+	#[test]
 	fn pyrowave_profiles_require_chroma_and_hdr_bits_in_either_range() {
-		assert_eq!(CODEC_PYROWAVE, 0x00800000);
-		assert_eq!(CODEC_PYROWAVE_444, 0x01000000);
-		assert_eq!(CODEC_PYROWAVE_HDR, 0x02000000);
+		assert_eq!(CODEC_PYROWAVE, 0x10000000);
+		assert_eq!(CODEC_PYROWAVE_444, 0x20000000);
+		assert_eq!(CODEC_PYROWAVE_HDR, 0x40000000);
 		let caps = CODEC_PYROWAVE_444 | CODEC_PYROWAVE_HDR;
 		for range in [ColorRange::Full, ColorRange::Limited] {
 			assert!(supports_video_format(

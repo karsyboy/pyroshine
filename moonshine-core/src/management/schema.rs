@@ -14,8 +14,10 @@ use crate::session::application::SessionMode;
 use crate::session::compositor::{CaptureMode, VirtualConnectorStrategy, VrrCapture};
 use crate::session::frame_limit::{FrameLimitMethod, FrameLimitMode};
 use crate::session::stream::audio::AudioQuality;
-use crate::session::stream::control::input::gamepad::{GamepadEmulation, HomeTrigger};
-use crate::session::stream::video::{ConversionQueueMode, EncoderPreference, FecMode, PyroWaveQueueMode};
+use crate::session::stream::control::input::gamepad::{GamepadEmulation, HomeTrigger, MotionProfile};
+use crate::session::stream::video::{
+	ConversionQueueMode, EncoderPreference, FecMode, PyroWavePacing, PyroWaveQueueMode,
+};
 
 /// Paths of the list settings edited as structured entries.
 pub(crate) const APPLICATIONS: &str = "application";
@@ -120,14 +122,28 @@ fn fec_mode(mode: FecMode) -> (&'static str, &'static str) {
 
 fn queue_mode(mode: PyroWaveQueueMode) -> (&'static str, &'static str) {
 	match mode {
-		PyroWaveQueueMode::Auto => (
-			"Automatic",
-			"High-priority compute queue when permitted, otherwise graphics (recommended).",
-		),
+		PyroWaveQueueMode::Auto => ("Automatic", "Graphics queue (recommended)."),
 		PyroWaveQueueMode::Graphics => ("Graphics", "Graphics queue at medium priority."),
 		PyroWaveQueueMode::Compute => (
 			"Compute",
 			"Request a compute queue (high priority when permitted); the library falls back to graphics.",
+		),
+	}
+}
+
+fn pacing_mode(mode: PyroWavePacing) -> (&'static str, &'static str) {
+	match mode {
+		PyroWavePacing::Auto => (
+			"Automatic",
+			"At 80% of the slower link when both ends report wired Ethernet; at the bitrate otherwise (recommended).",
+		),
+		PyroWavePacing::Bitrate => (
+			"Bitrate",
+			"Spread each frame across the time its size represents at the bitrate. Safest for Wi-Fi; most latency.",
+		),
+		PyroWavePacing::Link => (
+			"Link",
+			"At 80% of whichever link is known, also when the client's is not. Can overflow a slower hop downstream.",
 		),
 	}
 }
@@ -170,6 +186,19 @@ fn emulation(mode: GamepadEmulation) -> (&'static str, &'static str) {
 			"Always emulate PlayStation controllers (motion and touchpad).",
 		),
 		GamepadEmulation::Nintendo => ("Nintendo", "Always emulate Nintendo controllers."),
+	}
+}
+
+fn motion_profile(profile: MotionProfile) -> (&'static str, &'static str) {
+	match profile {
+		MotionProfile::Off => ("Off", "An Xbox controller without motion."),
+		MotionProfile::Dualsense => ("DualSense", "A DualSense (PS5) controller."),
+		MotionProfile::Dualshock4 => ("DualShock 4", "A DualShock 4 (PS4) controller."),
+		MotionProfile::SwitchPro => ("Switch Pro Controller", "A Nintendo Switch Pro Controller."),
+		MotionProfile::SteamController => (
+			"Steam Controller",
+			"A Steam Controller (2026 model); only Steam and SDL see it.",
+		),
 	}
 }
 
@@ -292,7 +321,7 @@ fn launch_fields(section: &str, scanner: bool) -> Vec<FieldSpec> {
 			section,
 			"Before launch",
 			&format!(
-				"Commands run in order before launching {of} (systemd ExecStartPre). A failing command can prevent launch."
+				"Commands run in order on the host, outside the sandbox, before launching {of}. A failing command stops the launch."
 			),
 			FieldKind::CommandList,
 		)
@@ -302,7 +331,7 @@ fn launch_fields(section: &str, scanner: bool) -> Vec<FieldSpec> {
 			"post_command",
 			section,
 			"After session",
-			&format!("Commands run after {of} stops (systemd ExecStopPost). Useful for cleanup."),
+			&format!("Commands run in order on the host after {of} stops, also after a failed launch. Useful for cleanup."),
 			FieldKind::CommandList,
 		)
 		.advanced()
@@ -311,7 +340,7 @@ fn launch_fields(section: &str, scanner: bool) -> Vec<FieldSpec> {
 			"stdout",
 			section,
 			"Standard output",
-			"systemd StandardOutput destination. Unset discards output (\"null\").",
+			"Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
 			text(true, Some("null"), OUTPUT_SUGGESTIONS),
 		)
 		.advanced()
@@ -320,7 +349,7 @@ fn launch_fields(section: &str, scanner: bool) -> Vec<FieldSpec> {
 			"stderr",
 			section,
 			"Standard error",
-			"systemd StandardError destination. Use \"journal\" to capture errors.",
+			"Where the error output goes, with the same names as standard output. Use \"journal\" to capture errors.",
 			text(true, Some("null"), OUTPUT_SUGGESTIONS),
 		)
 		.advanced()
@@ -340,7 +369,7 @@ fn launch_fields(section: &str, scanner: bool) -> Vec<FieldSpec> {
 			"launch_timeout_secs",
 			section,
 			"Launch timeout",
-			"Time allowed to reach an active state after launch, separate from the wait for pre-commands. Increase for slow launchers.",
+			"An exit within this many seconds of the launch counts as a failed launch. The wait for the before-launch commands is separate.",
 			integer(0.0, 3600.0, Some("s")),
 		)
 		.advanced()
@@ -378,6 +407,21 @@ fn launch_fields(section: &str, scanner: bool) -> Vec<FieldSpec> {
 				choices(&[FrameLimitMethod::Proton, FrameLimitMethod::Mangohud], frame_limit_method),
 				"Global setting",
 			),
+		)
+		.advanced()
+		.0,
+		Field::new(
+			"profile",
+			section,
+			"Profile",
+			&if scanner {
+				"Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.".to_string()
+			} else {
+				format!(
+					"Run {of} with a home folder of its own (~/.local/share/moonshine/profiles/<name>) and a private /tmp, for example a second Steam account. Letters, digits, _, - and . only."
+				)
+			},
+			text(true, Some("none"), &[]),
 		)
 		.advanced()
 		.0,
@@ -448,6 +492,17 @@ fn application_fields() -> Vec<FieldSpec> {
 		.0,
 	];
 	fields.extend(launch_fields(section, false));
+	fields.push(
+		Field::new(
+			"host_gamepads",
+			section,
+			"Host controllers",
+			"Also give the application the computer's own controllers, besides the stream's gamepads. Off: the sandbox shows it only the stream's gamepads.",
+			FieldKind::Bool,
+		)
+		.advanced()
+		.0,
+	);
 	fields
 }
 
@@ -524,6 +579,38 @@ fn scanner_variants() -> Vec<ScannerVariant> {
 				)
 				.0,
 				scanner_command(&["{app_name}", "{runner}"]),
+			],
+		),
+		variant(
+			"epic",
+			"Epic Games Launcher",
+			"Games installed by the Linux Epic Games Launcher, started through its deep links so it keeps handling sign-in, updates and cloud saves. Add-ons and Fab content are left out.",
+			vec![
+				Field::new(
+					"data_dir",
+					section,
+					"Epic data directory",
+					"The directory holding installations.jsonl. Defaults to the user's data directory (usually ~/.local/share/com.epicgames.eglv2).",
+					path(false, true, true),
+				)
+				.0,
+				Field::new(
+					"cache_dir",
+					section,
+					"Epic cache directory",
+					"The directory whose images folder holds the box art the launcher has shown. Defaults to ~/.cache/com.epicgames.eglv2.",
+					path(true, true, true),
+				)
+				.0,
+				scanner_command(&[
+					"{app_id}",
+					"{namespace}",
+					"{item_id}",
+					"{artifact_id}",
+					"{app_name}",
+					"{install_dir}",
+					"{name}",
+				]),
 			],
 		),
 		variant(
@@ -615,7 +702,7 @@ fn scanner_variants() -> Vec<ScannerVariant> {
 pub(crate) fn config_schema() -> ConfigSchema {
 	let sections = vec![
 		section("general", "General", "Host identity and power management."),
-		section("network", "Network", "Listener address, ports and client timeout."),
+		section("network", "Network", "Address, ports and client timeout."),
 		section(
 			"security",
 			"Pairing & security",
@@ -646,7 +733,7 @@ pub(crate) fn config_schema() -> ConfigSchema {
 		section(
 			"desktop",
 			"Desktop Mode",
-			"Stream the desktop you are logged in to, with its applications, as its own entry.",
+			"Stream your logged-in desktop as its own entry.",
 		),
 		section(
 			"scanners",
@@ -656,7 +743,7 @@ pub(crate) fn config_schema() -> ConfigSchema {
 		section(
 			"web",
 			"Web management",
-			"This management interface: its address, HTTPS and the host names browsers may use.",
+			"Address, HTTPS and allowed host names for this web interface.",
 		),
 		section(
 			"history",
@@ -666,7 +753,12 @@ pub(crate) fn config_schema() -> ConfigSchema {
 		section(
 			"frame_limit",
 			"Frame limiting",
-			"Optional limits that stop launched games rendering frames the stream cannot send.",
+			"Cap the frame rate of launched games so they don't render frames the stream can't send.",
+		),
+		section(
+			"sandbox",
+			"Application sandbox",
+			"Game Mode applications run in a sandbox that only sees the stream's controllers.",
 		),
 		section("diagnostics", "Diagnostics", "Logging for performance investigation."),
 	];
@@ -724,14 +816,14 @@ pub(crate) fn config_schema() -> ConfigSchema {
 			"stream.timeout",
 			"network",
 			"Client timeout",
-			"Seconds a streaming client may go without a ping before it is treated as disconnected. The session and application keep running for a resume.",
+			"Seconds without a ping before a client counts as disconnected. The game keeps running so the client can resume.",
 			integer(1.0, 86_400.0, Some("s")),
 		),
 		Field::new(
 			"management.tray",
 			"general",
 			"Desktop tray icon",
-			"Show the status icon and pairing notifications while you are signed in to a desktop. Headless hosts never show it.",
+			"Show a tray icon and pairing notifications on your desktop.",
 			FieldKind::Bool,
 		),
 		Field::new(
@@ -781,6 +873,14 @@ pub(crate) fn config_schema() -> ConfigSchema {
 			path(true, true, false),
 		)
 		.advanced(),
+		Field::new(
+			"management.browser_streaming",
+			"web",
+			"Stream to the browser",
+			"Let the Play page stream to this browser over WebTransport, on this interface's port over \
+			 UDP. Chrome, Edge and Firefox; the page must be opened as localhost or over HTTPS.",
+			FieldKind::Bool,
+		),
 		Field::new(
 			"management.allowed_hosts",
 			"web",
@@ -846,12 +946,26 @@ pub(crate) fn config_schema() -> ConfigSchema {
 			FieldKind::Bool,
 		),
 		Field::new(
+			"stream.lan_encryption_mode",
+			"security",
+			"LAN encryption mode",
+			"0: unencrypted video; 1: negotiate encryption; 2: require encrypted RTSP, audio and video. Unset uses 0 (or 1 with the legacy video setting).",
+			optional(integer(0.0, 2.0, None), ""),
+		),
+		Field::new(
+			"stream.wan_encryption_mode",
+			"security",
+			"WAN encryption mode",
+			"0: unencrypted video; 1: negotiate encryption; 2: require encrypted RTSP, audio and video. Unset uses 1.",
+			optional(integer(0.0, 2.0, None), ""),
+		),
+		Field::new(
 			"stream.video.encrypt",
 			"security",
-			"Encrypt video",
-			"Encrypt the video stream with AES-128-GCM when the client supports it.",
+			"Legacy LAN video encryption opt-in",
+			"Used only when LAN encryption mode is unset. Prefer the LAN and WAN policies above.",
 			FieldKind::Bool,
-		),
+		).advanced(),
 		Field::new(
 			"webserver.certificate",
 			"security",
@@ -926,7 +1040,7 @@ pub(crate) fn config_schema() -> ConfigSchema {
 			"stream.video.fec_threads",
 			"video",
 			"Error correction threads",
-			"Threads that compute error correction for large frames. 0 uses a quarter of this computer's CPU threads (at least 1, at most 4); a larger value is capped at its thread count. Takes effect on the next stream.",
+			"CPU threads used for error correction on large frames. 0 picks automatically (a quarter of your CPU threads, 1 to 4). Takes effect on the next stream.",
 			integer(0.0, 256.0, Some("threads")),
 		)
 		.advanced(),
@@ -942,6 +1056,17 @@ pub(crate) fn config_schema() -> ConfigSchema {
 					PyroWaveQueueMode::Compute,
 				],
 				queue_mode,
+			),
+		)
+		.advanced(),
+		Field::new(
+			"stream.video.pyrowave_pacing",
+			"video",
+			"PyroWave pacing",
+			"How fast PyroWave frames are sent. A frame can't be shown until all of it arrives, so on a wired link sending it in a quick burst lowers latency. Takes effect on the next stream.",
+			choices(
+				&[PyroWavePacing::Auto, PyroWavePacing::Bitrate, PyroWavePacing::Link],
+				pacing_mode,
 			),
 		)
 		.advanced(),
@@ -990,6 +1115,13 @@ pub(crate) fn config_schema() -> ConfigSchema {
 				],
 				emulation,
 			),
+		),
+		Field::new(
+			"stream.control.gamepad.motion_profile",
+			"input",
+			"Motion controls",
+			"With the automatic controller type, a controller of unknown type that has a gyroscope shows as this controller, so games get its motion. Xbox, PlayStation, Nintendo and Steam controllers keep their own type.",
+			choices(&MotionProfile::ALL, motion_profile),
 		),
 		Field::new(
 			"stream.control.gamepad.home_button.trigger",
@@ -1092,19 +1224,19 @@ pub(crate) fn config_schema() -> ConfigSchema {
 			"desktop.enabled",
 			"desktop",
 			"Offer Desktop Mode",
-			"Offer managed Desktop Mode on KDE Plasma or GNOME Wayland: use a client-sized virtual display, disable physical displays, and restore their configuration afterward. Authorize input on the host before unattended use.",
+			"Offer Desktop Mode on KDE Plasma or GNOME (Wayland). While streaming, a virtual display sized for the client replaces your monitors, which come back when the stream ends.",
 			FieldKind::Bool,
 		),
         Field::new(
             "desktop.disconnect_grace_secs", "desktop", "Reconnect grace",
-            "Seconds to retain the virtual display after client loss. Reconnecting cancels restoration; zero restores immediately. Explicit Stop always restores immediately.",
+            "How long to keep the virtual display after the client disconnects, so it can reconnect. 0 restores your monitors right away. Ending the session always restores them immediately.",
             integer(0.0,86400.0,Some("s")),
         ),
 		Field::new(
 			"desktop.title",
 			"desktop",
 			"Entry title",
-			"Name of the Desktop Mode entry in Moonlight. It also derives the entry's ID.",
+			"Name of the Desktop Mode entry in the client's app list. Changing it also changes the entry's ID.",
 			text(false, Some("Desktop Mode"), &[]),
 		),
 		Field::new(
@@ -1118,14 +1250,22 @@ pub(crate) fn config_schema() -> ConfigSchema {
 			"desktop.audio",
 			"desktop",
 			"Desktop audio",
-			"Route desktop playback to a streaming sink while Desktop Mode runs, then restore its previous routing. Off leaves host audio unchanged.",
+			"Send desktop sound to the client during Desktop Mode, then switch it back afterward. Off leaves host audio alone.",
 			FieldKind::Bool,
 		),
+		Field::new(
+			"sandbox.devices",
+			"sandbox",
+			"Extra devices",
+			"More device nodes or folders to show in the sandbox's /dev, for example /dev/ttyACM0. The GPU, /dev/fuse, /dev/ntsync and sound devices are always there. Takes effect at the next launch.",
+			FieldKind::PathList { expands: false },
+		)
+		.advanced(),
 		Field::new(
 			"frame_limit.mode",
 			"frame_limit",
 			"Frame limit",
-			"Ask launched games to render at most this many frames per second. Capture pacing is unchanged; this saves GPU time games spend on frames the stream drops. Applies only to applications Pyroshine launches, at their next launch. Applications can override it.",
+			"Limit games launched by Pyroshine to this frame rate, saving GPU time on frames the stream would drop. Takes effect the next time a game is launched. Games can override it.",
 			choices(
 				&[FrameLimitMode::Off, FrameLimitMode::Stream, FrameLimitMode::Custom],
 				frame_limit_mode,
@@ -1157,7 +1297,7 @@ pub(crate) fn config_schema() -> ConfigSchema {
 			"compositor.detached_frame_rate",
 			"display",
 			"Frame rate without a client",
-			"Frame rate the game is paced to while no client receives the stream, to save power and GPU time. 0 keeps the stream's frame rate. Games that do not wait for the compositor are unaffected.",
+			"Frame rate while no client is connected, to save power. 0 keeps the stream's frame rate. Games that don't wait for the compositor ignore this.",
 			integer(0.0, 1000.0, Some("FPS")),
 		)
 		.advanced(),
@@ -1165,8 +1305,8 @@ pub(crate) fn config_schema() -> ConfigSchema {
 			"compositor.keyboard.layout",
 			"keyboard",
 			"Layout",
-			"XKB layout, for example us or de.",
-			text(false, Some("us"), &["us", "gb", "de", "fr", "es", "it", "jp"]),
+			"XKB layout, for example us or de; empty uses the host's keyboard layout (localectl).",
+			text(false, Some("host layout"), &["us", "gb", "de", "fr", "es", "it", "jp"]),
 		),
 		Field::new(
 			"compositor.keyboard.variant",
@@ -1269,6 +1409,9 @@ pub(crate) mod tests {
 		config["management"]["allowed_hosts"] = json!(["streambox.lan"]);
 		config["compositor"]["keyboard"]["options"] = json!("caps:escape");
 		config["stream"]["control"]["gamepad"]["home_button"]["trigger"] = json!("back_start");
+		config["stream"]["lan_encryption_mode"] = json!(0);
+		config["stream"]["wan_encryption_mode"] = json!(2);
+		config["sandbox"] = json!({"devices": ["/dev/ttyACM0"]});
 		let launch = json!({
 			"pre_command": [["/usr/bin/true"]],
 			"post_command": [["/usr/bin/true"]],
@@ -1279,6 +1422,7 @@ pub(crate) mod tests {
 			"frame_limit_mode": "custom",
 			"frame_limit_fps": 90,
 			"frame_limit_method": "mangohud",
+			"profile": "alice",
 		});
 		let mut application = json!({
 			"title": "Game",
@@ -1287,6 +1431,7 @@ pub(crate) mod tests {
 			"working_directory": "~/Games/Game",
 			"boxart": "/tmp/art.png",
 			"output_scale": 1.5,
+			"host_gamepads": true,
 		});
 		merge(&mut application, &launch);
 		config["application"] = json!([application]);
@@ -1294,6 +1439,7 @@ pub(crate) mod tests {
 			json!({"type": "steam", "library": "~/.steam", "command": ["steam"]}),
 			json!({"type": "lutris", "pga_db": "/tmp/pga.db", "command": ["lutris"]}),
 			json!({"type": "heroic", "config_dir": "/tmp/heroic", "command": ["heroic"]}),
+			json!({"type": "epic", "data_dir": "/tmp/egl", "cache_dir": "/tmp/egl-cache", "command": ["epic-games-launcher"]}),
 			json!({"type": "bottles", "data_dir": "/tmp/bottles", "command": ["bottles-cli"], "umu_command": ["bottles-cli", "umu"]}),
 			json!({"type": "faugus", "data_dir": "/tmp/faugus-launcher", "command": ["faugus-launcher"], "include_hidden": true}),
 			json!({"type": "desktop", "directories": ["/tmp"], "include_terminal": true, "resolve_icons": false}),

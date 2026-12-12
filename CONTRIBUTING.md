@@ -18,10 +18,10 @@ build dependencies. On Debian/Ubuntu, the CI dependency set is:
 ```sh
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
-  build-essential clang cmake dbus libc++-dev libc++abi-dev libclang-dev \
-  libdrm-dev libevdev-dev libgbm-dev libopus-dev libwayland-dev \
+  build-essential clang cmake dbus libclang-dev \
+  libdrm-dev libgbm-dev libopus-dev libwayland-dev \
   libpipewire-0.3-dev libspa-0.2-dev libpulse-dev \
-  libxkbcommon-dev patchelf pkg-config
+  libxkbcommon-dev pkg-config
 ```
 
 `dbus` provides the `dbus-daemon` the management-interface tests start on a
@@ -69,15 +69,15 @@ remain available.
 
 ## Vendored dependency maintenance
 
-Inputtino and Pixelforge use the same pinned-source and numbered-patch workflow.
-See [vendor maintenance](vendor/README.md) before editing patches or updating
-upstream pins. CI checks both trees and their Cargo declarations for drift.
+Pixelforge and PyroWave use the same pinned-source and numbered-patch
+workflow. See [vendor maintenance](vendor/README.md) before editing patches or
+updating upstream pins. CI checks both trees and their pins for drift.
 
 ## Manual installation and upgrade
 
 These instructions install local build outputs into the same system paths used
 by native packages. Use this layout for a manually maintained installation on a
-writable Linux system. For SteamOS use the [portable installer](docs/INSTALLATION.md#portable-installer-and-steamos).
+writable Linux system. For SteamOS use the [install script](docs/INSTALLATION.md#install-script-and-steamos).
 Avoid mixing this layout with a package-managed or `/opt/pyroshine` installation:
 package upgrades can overwrite local artifacts, and `/etc` units can take precedence over the files installed here. Choose one method
 and remove the old integration with its original package manager or installer
@@ -98,13 +98,19 @@ install the artifacts and integration files:
 ```sh
 sudo install -Dm755 target/release/moonshine /usr/bin/pyroshine
 sudo install -Dm755 dist/start-pyroshine.sh /usr/bin/start-pyroshine.sh
+sudo install -Dm755 dist/pyroshine-gamescope /usr/bin/pyroshine-gamescope
 sudo install -Dm644 dist/pyroshine-desktop-guard.service /usr/lib/systemd/user/pyroshine-desktop-guard.service
 sudo install -Dm755 /tmp/pyrowave-install/lib/libpyrowave-shared.so.1 /usr/lib/libpyrowave-shared.so.1
 sudo install -Dm644 dist/pyroshine@.service /usr/lib/systemd/system/pyroshine@.service
 sudo install -Dm644 dist/60-pyroshine.rules /usr/lib/udev/rules.d/60-pyroshine.rules
+sudo install -Dm644 dist/72-pyroshine-isolation.rules /usr/lib/udev/rules.d/72-pyroshine-isolation.rules
 sudo install -Dm644 dist/pyroshine-modules.conf /usr/lib/modules-load.d/pyroshine.conf
 sudo install -Dm644 dist/pyroshine-sysusers.conf /usr/lib/sysusers.d/pyroshine.conf
 sudo install -Dm644 dist/50-pyroshine-inhibit-sleep.rules /usr/share/polkit-1/rules.d/50-pyroshine-inhibit-sleep.rules
+sudo install -Dm644 dist/pyroshine.desktop /usr/share/applications/pyroshine.desktop
+sudo rm -rf /usr/share/pyroshine/web
+sudo mkdir -p /usr/share/pyroshine
+sudo cp -R web/dist /usr/share/pyroshine/web
 sudo install -Dm644 LICENSE /usr/share/licenses/pyroshine/LICENSE
 sudo ldconfig
 sudo systemd-sysusers
@@ -113,7 +119,16 @@ sudo udevadm control --reload
 sudo udevadm trigger
 sudo modprobe uinput
 sudo modprobe uhid
+sudo modprobe cuse
 sudo systemctl reload-or-restart polkit.service
+```
+
+The web files come from `cd web && npm ci && npm run build`. On Ubuntu 23.10
+and newer, the application sandbox also needs the AppArmor profile:
+
+```sh
+sudo install -Dm644 dist/pyroshine.apparmor /etc/apparmor.d/pyroshine
+sudo apparmor_parser -r -W /etc/apparmor.d/pyroshine
 ```
 
 If `/usr/lib` is outside your loader's search path, install PyroWave in your
@@ -233,30 +248,29 @@ Confirmed findings that are not fixed yet have tests stating the corrected
 contract, ignored with a `known defect: review 2026-10-05 <ID>` reason and
 listed in [`scripts/known_defects.toml`](scripts/known_defects.toml). CI runs
 `python3 scripts/known_defects.py`, which requires each one to fail with its
-recorded message, builds the hardware-independent native controller tests in
-`vendor/inputtino` with AddressSanitizer/UBSan and runs them with CTest. A
-fix removes the test's `#[ignore]` (or the CTest `DISABLED` property) and its
-manifest entry in the same change; the checker reports a known-defect test
-that passes as an error. GPU entries run only with `--gpu` and are otherwise
+recorded message. A fix removes the test's `#[ignore]` and its manifest entry
+in the same change; the checker reports a known-defect test that passes as an
+error. GPU entries run only with `--gpu` and are otherwise
 reported as not run.
 
-With a user systemd session, the application-unit stop cases (slow exit,
-ignored SIGTERM, descendants, failing post hook):
+With bubblewrap installed, the application sandbox cases (exit reports, a
+crash, ignored SIGTERM and descendants on stop, the working directory of the
+application and its hooks):
 
 ```sh
-MOONSHINE_TEST_SYSTEMD=1 cargo test -p moonshine-core \
-  session::application::tests::transient_unit_stop_establishes_termination \
-  -- --ignored --exact --nocapture
+MOONSHINE_TEST_SANDBOX=1 cargo test -p moonshine-core \
+  session::application::tests::sandbox -- --ignored --test-threads 1 --nocapture
 ```
 
-With access to `/dev/uhid` and `/dev/uinput` (the installed udev rules grant
-it to the seat user), native controller thread lifetimes under ThreadSanitizer
-and through the Rust wrapper:
+With access to `/dev/uhid` (the installed udev rules grant it to the seat
+user), the virtual pads' device identities and thread lifetimes:
 
 ```sh
-python3 scripts/known_defects.py --skip-rust --native-devices
-MOONSHINE_TEST_DEVICES=1 cargo test -p moonshine-core native_devices_join -- --ignored --nocapture
+MOONSHINE_TEST_DEVICES=1 cargo test -p moonshine-core gamepad::compatibility_tests -- --ignored --test-threads 1 --nocapture
 ```
+
+`moonshine-pad-test` creates one pad and moves its sticks, buttons and touchpad
+so a game or `evtest` can be checked by hand.
 
 Repeated-session acceptance on real hardware uses the benchmark's
 [lifecycle cycles](docs/BENCHMARKING.md#lifecycle-cycles).
@@ -280,14 +294,14 @@ receive new fork release entries.
 
 The release workflow validates the exact tagged commit before building it:
 formatting, Clippy, rustdoc, the workspace tests, the pinned PyroWave FFI
-check (it must run, not be skipped), `scripts/known_defects.py` with the
-native sanitizer tests, and the web interface checks. It records the commit,
+check (it must run, not be skipped), `scripts/known_defects.py`, and the web
+interface checks. It records the commit,
 `Cargo.lock` hash, Git and native pins, toolchain and every suite's result in
 `release-validation.json`, published with the release and included in
 `SHA256SUMS`. Building and publishing then waits for approval in the GitHub
 `release` environment: configure required reviewers for it, and approve only
-after the hardware acceptance (GPU tests with `MOONSHINE_TEST_GPU=1`,
-`scripts/known_defects.py --native-devices`, benchmark lifecycle and
+after the hardware acceptance (GPU tests with `MOONSHINE_TEST_GPU=1`, the controller device tests with
+`MOONSHINE_TEST_DEVICES=1`, benchmark lifecycle and
 reconnect cycles, and the [reconnect checks](docs/reconnect-validation.md) with
 real clients) passed on that commit. A skipped or unexecuted hardware check is
 not a pass; list it in the release notes instead.

@@ -12,6 +12,7 @@ use self::input::gamepad::GamepadConfig;
 use self::{feedback::FeedbackCommand, input::InputHandler};
 use crate::crypto::{decrypt, encrypt};
 use crate::session::SessionContext;
+use crate::session::browser::{BrowserCommand, BrowserEndpoint, BrowserEvent};
 use crate::session::capture::frame::{Hdr10Metadata, HdrModeState};
 use crate::session::capture::input::CaptureInputEvent;
 use crate::session::keys::ActiveKeys;
@@ -351,9 +352,14 @@ impl ControlStreamContext {
 /// Report active-peer ownership to session status. Only a change publishes;
 /// otherwise this is a few integer comparisons per service pass, and nothing
 /// waits on the receiver.
-fn publish_presence(tx: &watch::Sender<ClientPresence>, peers: &ControlPeers, last: &mut ClientPresence) {
+fn publish_presence(
+	tx: &watch::Sender<ClientPresence>,
+	peers: &ControlPeers,
+	browser: &Option<BrowserControl>,
+	last: &mut ClientPresence,
+) {
 	let generation = peers.generation();
-	let attached = peers.active().is_some();
+	let attached = peers.active().is_some() || browser.is_some();
 	let was_attached = attached || (generation == last.generation && last.was_attached);
 	let next = ClientPresence {
 		generation,
@@ -377,9 +383,15 @@ impl ControlStream {
 		config: ControlStreamConfig,
 		address: String,
 		input_tx: calloop::channel::Sender<CaptureInputEvent>,
+		device_tag: Option<String>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, ()> {
-		let input_handler = InputHandler::new(input_tx, stop_session_manager.clone(), config.gamepad.clone())?;
+		let input_handler = InputHandler::new(
+			input_tx,
+			stop_session_manager.clone(),
+			config.gamepad.clone(),
+			device_tag,
+		)?;
 
 		let socket_address = SocketAddr::new(
 			address
@@ -545,6 +557,7 @@ fn send_hdr_state(host: &mut Host, peer_id: tokio_enet::PeerId, state: &HdrModeS
 async fn adopt_current_generation(
 	host: &mut Host,
 	peers: &mut ControlPeers,
+	browser: &mut Option<BrowserControl>,
 	authorization_rx: &mut AuthorizationReceiver,
 	input: &mut InputHandler,
 	feedback_tx: &mut mpsc::Sender<FeedbackCommand>,
@@ -553,11 +566,23 @@ async fn adopt_current_generation(
 	if !authorization_rx.has_changed().unwrap_or(false) {
 		return Ok(());
 	}
-	let generation = authorization_rx.borrow_and_update().generation();
+	let (generation, endpoint) = {
+		let authorization = authorization_rx.borrow_and_update();
+		(authorization.generation(), authorization.browser().cloned())
+	};
 	if generation == peers.generation() {
 		return Ok(());
 	}
-	let had_owner = peers.active().is_some();
+	let had_owner = peers.active().is_some() || browser.is_some();
+	if let Some(previous) = browser.take() {
+		tracing::info!("Another client took over the session from the browser");
+		previous
+			.endpoint
+			.send_event(BrowserEvent::Ended("Another device took over the stream.".to_string()));
+	}
+	// A browser's generation is owned by the browser from the start: the web interface
+	// authenticated it, and there is no network peer to wait for.
+	*browser = endpoint.and_then(BrowserControl::adopt);
 	let stale_peers = peers.begin_generation(generation);
 	(*feedback_tx, *feedback_rx) = mpsc::channel(10);
 	if had_owner {
@@ -594,6 +619,74 @@ async fn detach_active_peer(
 	video.pause_for_reconfigure().await
 }
 
+/// How long the control loop waits for a browser's command before it polls ENet.
+const BROWSER_ENET_POLL: Duration = Duration::from_millis(5);
+
+/// Browser commands handled before ENet is polled again.
+const BROWSER_COMMAND_BATCH: usize = 64;
+
+/// The browser that owns the current generation (see `session::browser`).
+struct BrowserControl {
+	endpoint: Arc<BrowserEndpoint>,
+	commands: mpsc::Receiver<BrowserCommand>,
+}
+
+impl BrowserControl {
+	/// Take over `endpoint`'s commands; `None` when another control loop took them.
+	fn adopt(endpoint: Arc<BrowserEndpoint>) -> Option<Self> {
+		let commands = endpoint.take_commands()?;
+		tracing::info!("A browser owns the session");
+		Some(Self { endpoint, commands })
+	}
+
+	/// Wait up to [`BROWSER_ENET_POLL`] for a command, then take what else is queued, up to
+	/// [`BROWSER_COMMAND_BATCH`] so that ENet is still polled during an input burst. Also returns
+	/// whether the browser's link closed (after the returned commands).
+	async fn next_commands(&mut self) -> (Vec<BrowserCommand>, bool) {
+		let first = tokio::select! {
+			command = self.commands.recv() => command,
+			() = tokio::time::sleep(BROWSER_ENET_POLL) => return (Vec::new(), false),
+		};
+		let Some(first) = first else {
+			return (Vec::new(), true);
+		};
+		let mut commands = vec![first];
+		while commands.len() < BROWSER_COMMAND_BATCH {
+			match self.commands.try_recv() {
+				Ok(command) => commands.push(command),
+				Err(mpsc::error::TryRecvError::Empty) => break,
+				Err(mpsc::error::TryRecvError::Disconnected) => return (commands, true),
+			}
+		}
+		(commands, false)
+	}
+}
+
+/// Dispatch a browser's command like the active peer's control message.
+async fn handle_browser_command(
+	command: BrowserCommand,
+	input: &mut InputHandler,
+	video: &VideoStreamHandle,
+	audio: &AudioStartHandle,
+	audio_triggered: &mut bool,
+	feedback_tx: &mpsc::Sender<FeedbackCommand>,
+) {
+	match command {
+		BrowserCommand::Start => {
+			video.trigger();
+			if !*audio_triggered {
+				audio.trigger();
+				*audio_triggered = true;
+			}
+		},
+		BrowserCommand::Input(event) => {
+			let _ = input.handle_raw_input(&event, feedback_tx.clone()).await;
+		},
+		BrowserCommand::RequestKeyFrame => video.request_idr_frame(),
+		BrowserCommand::InvalidateReferenceFrames { first, last } => video.invalidate_reference_frames(first, last),
+	}
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_control_loop(
 	stream_timeout: u64,
@@ -622,6 +715,11 @@ async fn run_control_loop(
 		authorization_rx.borrow_and_update().generation(),
 		Duration::from_secs(stream_timeout),
 	);
+	let mut browser = authorization_rx
+		.borrow()
+		.browser()
+		.cloned()
+		.and_then(BrowserControl::adopt);
 	let mut presence = ClientPresence {
 		generation: peers.generation(),
 		..Default::default()
@@ -632,6 +730,7 @@ async fn run_control_loop(
 		if adopt_current_generation(
 			&mut host,
 			&mut peers,
+			&mut browser,
 			&mut authorization_rx,
 			&mut input_handler,
 			&mut feedback_tx,
@@ -644,11 +743,15 @@ async fn run_control_loop(
 		}
 		// Reports the previous pass's outcome; every pass reaches this point,
 		// including those that ended in `continue`.
-		publish_presence(&context.presence, &peers, &mut presence);
+		publish_presence(&context.presence, &peers, &browser, &mut presence);
 
 		// Forward all queued feedback (bounded by the channel), so producers that
 		// coalesce on a full channel catch up within one pass.
 		while let Ok(command) = feedback_rx.try_recv() {
+			if let Some(browser) = &browser {
+				browser.endpoint.send_event(BrowserEvent::Feedback(command.as_packet()));
+				continue;
+			}
 			let Some(peer_id) = peers.active() else {
 				continue;
 			};
@@ -658,8 +761,44 @@ async fn run_control_loop(
 			send_to_peer(&mut host, peer_id, &keys, &payload, "feedback");
 		}
 
+		// A browser's commands must not wait for the ENet poll. While a browser owns the session,
+		// ENet only serves connections to refuse, so it is polled between commands.
+		let service_timeout = if let Some(control) = browser.as_mut() {
+			let (commands, left) = control.next_commands().await;
+			for command in commands {
+				handle_browser_command(
+					command,
+					&mut input_handler,
+					&video_handle,
+					&audio_trigger,
+					&mut audio_triggered,
+					&feedback_tx,
+				)
+				.await;
+			}
+			if left {
+				tracing::info!("The browser left; paused media delivery and released input for resume");
+				browser = None;
+				if detach_active_peer(
+					&mut input_handler,
+					&audio_trigger,
+					&video_handle,
+					&mut feedback_tx,
+					&mut feedback_rx,
+				)
+				.await
+				.is_err()
+				{
+					break;
+				}
+			}
+			Duration::from_millis(1)
+		} else {
+			Duration::from_millis(10)
+		};
+
 		let event = host
-			.service(Duration::from_millis(10))
+			.service(service_timeout)
 			.await
 			.map_err(|e| tracing::error!("Failure in enet host: {e}"));
 		// A launch/resume may have completed while servicing; never attribute an
@@ -667,6 +806,7 @@ async fn run_control_loop(
 		if adopt_current_generation(
 			&mut host,
 			&mut peers,
+			&mut browser,
 			&mut authorization_rx,
 			&mut input_handler,
 			&mut feedback_tx,
@@ -741,9 +881,11 @@ async fn run_control_loop(
 
 				match control_message {
 					ControlMessage::RequestIdrFrame => {
+						video_handle.counters().record_idr_request();
 						video_handle.request_idr_frame();
 					},
 					ControlMessage::InvalidateReferenceFrames { first, last } => {
+						video_handle.counters().record_reference_invalidation();
 						video_handle.invalidate_reference_frames(first, last);
 					},
 					ControlMessage::StartB => {
@@ -756,6 +898,9 @@ async fn run_control_loop(
 					},
 					ControlMessage::Ping => {
 						peers.keep_alive(peer_id, std::time::Instant::now());
+						if let Some(peer) = host.peer(peer_id) {
+							video_handle.counters().record_rtt(peer.round_trip_time());
+						}
 					},
 					ControlMessage::InputData(event) => {
 						let _ = input_handler.handle_raw_input(event, feedback_tx.clone()).await;
@@ -831,6 +976,11 @@ async fn run_control_loop(
 
 	tracing::debug!("Control stream stopped.");
 	context.presence.send_modify(|presence| presence.attached = false);
+	if let Some(browser) = browser {
+		browser
+			.endpoint
+			.send_event(BrowserEvent::Ended("The session ended.".to_string()));
+	}
 
 	// Notify the client of graceful termination before closing the connection.
 	// NVST_DISCONN_SERVER_TERMINATED_CLOSED (0x80030023) is recognized by the
@@ -1245,7 +1395,7 @@ mod tests {
 						}
 					}
 				});
-				let input_handler = InputHandler::new(input_tx, stop.clone(), Default::default()).unwrap();
+				let input_handler = InputHandler::new(input_tx, stop.clone(), Default::default(), None).unwrap();
 				let (video_handle, probe) = VideoStreamHandle::for_test();
 				let video_pauses = Arc::new(AtomicUsize::new(0));
 				let mut packet_rx = probe.packet_rx;
@@ -1496,6 +1646,104 @@ mod tests {
 		/// Session status reports media as flowing only while the peer that
 		/// authenticated the current generation owns the control stream: a
 		/// disconnect leaves a retained session, a resume awaits the new peer.
+		/// A browser's generation (see `session::browser`) is owned by the browser at once: its
+		/// commands drive input and the media, a new generation ends its stream, and a closed link
+		/// detaches it like a disconnected peer.
+		#[tokio::test]
+		async fn a_browser_generation_is_owned_until_replaced_or_closed() {
+			use crate::session::browser::{BrowserCommand, BrowserEndpoint, BrowserEvent};
+			let server = Server::start(60);
+			let (endpoint, mut link) = BrowserEndpoint::new();
+			server.authorization_tx.send_replace(
+				StreamAuthorization::new(2, CLIENT_IP.into())
+					.unwrap()
+					.with_browser(Some(endpoint)),
+			);
+			let mut presence = server.presence.clone();
+			tokio::time::timeout(
+				Duration::from_secs(5),
+				presence.wait_for(|presence| presence.generation == 2 && presence.attached),
+			)
+			.await
+			.expect("the browser owns its generation without a network peer")
+			.unwrap();
+
+			link.commands.send(BrowserCommand::Start).await.unwrap();
+			link.commands
+				.send(BrowserCommand::Input(vec![0x03, 0, 0, 0, 0, 0x41, 0, 0, 0, 0]))
+				.await
+				.unwrap();
+			let deadline = std::time::Instant::now() + Duration::from_secs(5);
+			while server.presses.load(Ordering::SeqCst) == 0 {
+				assert!(std::time::Instant::now() < deadline, "the browser's key press arrived");
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+
+			// A Moonlight /resume replaces the browser's generation and ends its stream.
+			server
+				.authorization_tx
+				.send_replace(StreamAuthorization::new(3, CLIENT_IP.into()).unwrap());
+			let event = tokio::time::timeout(Duration::from_secs(5), link.events.recv())
+				.await
+				.expect("the browser learns that it lost the session");
+			assert!(matches!(event, Some(BrowserEvent::Ended(_))), "{event:?}");
+			tokio::time::timeout(
+				Duration::from_secs(5),
+				presence.wait_for(|presence| presence.generation == 3 && !presence.attached),
+			)
+			.await
+			.expect("the new generation waits for its own client")
+			.unwrap();
+			server
+				.stop
+				.trigger_shutdown(SessionShutdownReason::UserStopped)
+				.unwrap();
+			server.stop.wait_shutdown_complete().await;
+		}
+
+		#[tokio::test]
+		async fn a_closed_browser_link_detaches_the_session_for_resume() {
+			use crate::session::browser::BrowserEndpoint;
+			let server = Server::start(60);
+			let (endpoint, link) = BrowserEndpoint::new();
+			server.authorization_tx.send_replace(
+				StreamAuthorization::new(2, CLIENT_IP.into())
+					.unwrap()
+					.with_browser(Some(endpoint)),
+			);
+			let mut presence = server.presence.clone();
+			tokio::time::timeout(
+				Duration::from_secs(5),
+				presence.wait_for(|presence| presence.generation == 2 && presence.attached),
+			)
+			.await
+			.unwrap()
+			.unwrap();
+			drop(link);
+			tokio::time::timeout(
+				Duration::from_secs(5),
+				presence.wait_for(|presence| presence.generation == 2 && !presence.attached && presence.was_attached),
+			)
+			.await
+			.expect("the session reports that its client left")
+			.unwrap();
+			assert_eq!(
+				server.video_pauses.load(Ordering::SeqCst),
+				1,
+				"video delivery paused for resume"
+			);
+			assert_eq!(
+				server.audio_pauses.load(Ordering::SeqCst),
+				1,
+				"audio delivery paused for resume"
+			);
+			server
+				.stop
+				.trigger_shutdown(SessionShutdownReason::UserStopped)
+				.unwrap();
+			server.stop.wait_shutdown_complete().await;
+		}
+
 		#[tokio::test]
 		async fn presence_reports_active_peer_ownership_per_generation() {
 			let mut server = Server::start(60);

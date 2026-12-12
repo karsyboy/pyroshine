@@ -67,6 +67,24 @@ pub(crate) fn logs_dir(command: &[String], home: &Path) -> PathBuf {
 		.join("logs")
 }
 
+/// [`logs_dir`] for a profile's Steam. In the sandbox the profile's folder is the home folder, so
+/// `~/.steam/root` there names a path in `home`: it is read in `profile_home`.
+fn profile_logs_dir(command: &[String], home: &Path, profile_home: &Path) -> PathBuf {
+	let root = profile_home.join(".steam/root");
+	let installation = std::fs::read_link(&root)
+		.ok()
+		.map(|target| match target.strip_prefix(home) {
+			Ok(relative) => profile_home.join(relative),
+			Err(_) => target,
+		});
+	match installation {
+		Some(installation) if !command.iter().any(|argument| argument == "com.valvesoftware.Steam") => {
+			installation.join("logs")
+		},
+		_ => logs_dir(command, profile_home),
+	}
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Event {
 	/// The states in a `state changed` line.
@@ -239,8 +257,16 @@ pub(crate) fn observe(
 		return None;
 	}
 	let app_id = steam_app_id(&application.command)?;
-	let home = std::env::var_os("HOME")?;
-	let logs = logs_dir(&application.command, Path::new(&home));
+	let home = PathBuf::from(std::env::var_os("HOME")?);
+	let logs = match &application.profile {
+		// A profile's Steam lives in the profile's home folder, which the sandbox mounts over the
+		// user's: its links name paths in the user's home.
+		Some(profile) => {
+			let profile_home = crate::sandbox::profiles::profile_dir(profile).ok()?;
+			profile_logs_dir(&application.command, &home, &profile_home)
+		},
+		None => logs_dir(&application.command, &home),
+	};
 	Some(observe_logs(
 		app_id,
 		application.title.clone(),
@@ -318,6 +344,27 @@ mod tests {
 
 	fn command(arguments: &[&str]) -> Vec<String> {
 		arguments.iter().map(|argument| argument.to_string()).collect()
+	}
+
+	#[test]
+	fn a_profiles_steam_logs_are_in_the_profile() {
+		let dir = tempfile::tempdir().unwrap();
+		let home = dir.path().join("home/alice");
+		let profile = home.join(".local/share/moonshine/profiles/bob");
+		std::fs::create_dir_all(profile.join(".steam")).unwrap();
+		// Written in the sandbox, where the profile is the home folder.
+		std::os::unix::fs::symlink(home.join(".local/share/Steam"), profile.join(".steam/root")).unwrap();
+		let steam = vec!["/usr/bin/steam".to_string(), "-steamos3".to_string()];
+		assert_eq!(
+			super::profile_logs_dir(&steam, &home, &profile),
+			profile.join(".local/share/Steam/logs")
+		);
+		// A new profile has no link yet: its default installation.
+		let fresh = home.join(".local/share/moonshine/profiles/carol");
+		assert_eq!(
+			super::profile_logs_dir(&steam, &home, &fresh),
+			fresh.join(".local/share/Steam/logs")
+		);
 	}
 
 	#[test]

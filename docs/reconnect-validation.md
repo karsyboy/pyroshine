@@ -119,15 +119,15 @@ Teardown is ordered and complete ([session ownership](ARCHITECTURE.md#session-ow
 
 - cancel during application start (including a launch that outlives the HTTP
   timeout), before `StartB`, during a reconnect and while streaming; each must log
-  `Session stopped; ready for a new session.`, leave
-  `systemctl --user status moonshine-session.service` inactive and free the
+  `Session stopped; ready for a new session.`, leave no application sandbox
+  (`pgrep -f __moonshine-sandbox-init` finds nothing) and free the
   video/audio/control UDP ports, and an immediate relaunch must succeed;
-- quit the application while cancelling: one teardown, one unit stop;
+- quit the application while cancelling: one teardown, one sandbox stop;
 - a duplicate or early PLAY is rejected and leaves the retained application running;
 - a reconnect whose reconfiguration fails (for example an HDR mode the
   compositor cannot apply) ends the session, application included, rather than
   continuing with partially changed settings;
-- stop the service during streaming: it exits only after the unit stopped, within
+- stop the service during streaming: it exits only after the application's sandbox stopped, within
   the 25 s teardown deadline.
 
 Unit tests of reconnect decisions and epoch barriers do not prove remote-client

@@ -1,9 +1,10 @@
 //! Application discovery and the managed application catalog.
 //!
-//! Scanners (`steam`, `lutris`, `heroic`, `bottles`, `faugus`, `desktop`) read
+//! Scanners (`steam`, `lutris`, `heroic`, `epic`, `bottles`, `faugus`, `desktop`) read
 //! launcher metadata and report what they found per *unit*: a Steam library
 //! folder, a Heroic library file, a desktop-entry directory, the Lutris database,
-//! the Bottles Library, the Faugus `games.json`. A unit that
+//! the Epic Games Launcher's `installations.jsonl`, the Bottles Library, the
+//! Faugus `games.json`. A unit that
 //! cannot be read reports an error instead of an empty list, so the catalog
 //! keeps its last known-good entries rather than dropping a library that is
 //! briefly unavailable or half-written.
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use bottles::BottlesApplicationScannerConfig;
 use desktop::DesktopApplicationScannerConfig;
+use epic::EpicApplicationScannerConfig;
 use faugus::FaugusApplicationScannerConfig;
 use heroic::HeroicApplicationScannerConfig;
 use lutris::LutrisApplicationScannerConfig;
@@ -29,6 +31,7 @@ pub(crate) mod artwork;
 pub mod bottles;
 pub mod catalog;
 pub mod desktop;
+pub mod epic;
 pub mod faugus;
 pub mod heroic;
 pub(crate) mod icons;
@@ -61,11 +64,29 @@ pub enum ApplicationScannerConfig {
 	/// Scans the Heroic Games Launcher library caches.
 	Heroic(HeroicApplicationScannerConfig),
 
+	/// Scans the games installed by the Epic Games Launcher.
+	Epic(EpicApplicationScannerConfig),
+
 	/// Scans the Bottles Library.
 	Bottles(BottlesApplicationScannerConfig),
 
 	/// Scans the Faugus Launcher library.
 	Faugus(FaugusApplicationScannerConfig),
+}
+
+impl ApplicationScannerConfig {
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`).
+	pub fn profile(&self) -> Option<&str> {
+		match self {
+			Self::Steam(config) => config.profile.as_deref(),
+			Self::Desktop(config) => config.profile.as_deref(),
+			Self::Lutris(config) => config.profile.as_deref(),
+			Self::Heroic(config) => config.profile.as_deref(),
+			Self::Epic(config) => config.profile.as_deref(),
+			Self::Bottles(config) => config.profile.as_deref(),
+			Self::Faugus(config) => config.profile.as_deref(),
+		}
+	}
 }
 
 /// Launcher a scanner reads.
@@ -76,6 +97,7 @@ pub enum ScannerKind {
 	Desktop,
 	Lutris,
 	Heroic,
+	Epic,
 	Bottles,
 	Faugus,
 }
@@ -88,6 +110,7 @@ impl ScannerKind {
 			Self::Desktop => "desktop",
 			Self::Lutris => "lutris",
 			Self::Heroic => "heroic",
+			Self::Epic => "epic",
 			Self::Bottles => "bottles",
 			Self::Faugus => "faugus",
 		}
@@ -99,6 +122,7 @@ impl ScannerKind {
 			Self::Desktop => "Desktop entries",
 			Self::Lutris => "Lutris",
 			Self::Heroic => "Heroic",
+			Self::Epic => "Epic Games Launcher",
 			Self::Bottles => "Bottles",
 			Self::Faugus => "Faugus Launcher",
 		}
@@ -108,6 +132,7 @@ impl ScannerKind {
 	pub fn short_label(self) -> &'static str {
 		match self {
 			Self::Desktop => "Desktop",
+			Self::Epic => "Epic",
 			Self::Faugus => "Faugus",
 			other => other.label(),
 		}
@@ -121,6 +146,7 @@ impl ApplicationScannerConfig {
 			Self::Desktop(_) => ScannerKind::Desktop,
 			Self::Lutris(_) => ScannerKind::Lutris,
 			Self::Heroic(_) => ScannerKind::Heroic,
+			Self::Epic(_) => ScannerKind::Epic,
 			Self::Bottles(_) => ScannerKind::Bottles,
 			Self::Faugus(_) => ScannerKind::Faugus,
 		}
@@ -133,6 +159,7 @@ impl ApplicationScannerConfig {
 			Self::Desktop(config) => &config.frame_limit,
 			Self::Lutris(config) => &config.frame_limit,
 			Self::Heroic(config) => &config.frame_limit,
+			Self::Epic(config) => &config.frame_limit,
 			Self::Bottles(config) => &config.frame_limit,
 			Self::Faugus(config) => &config.frame_limit,
 		}
@@ -145,6 +172,7 @@ impl ApplicationScannerConfig {
 			Self::Desktop(config) => &config.env,
 			Self::Lutris(config) => &config.env,
 			Self::Heroic(config) => &config.env,
+			Self::Epic(config) => &config.env,
 			Self::Bottles(config) => &config.env,
 			Self::Faugus(config) => &config.env,
 		}
@@ -156,6 +184,7 @@ impl ApplicationScannerConfig {
 			Self::Steam(config) => config.library.display().to_string(),
 			Self::Lutris(config) => config.pga_db.display().to_string(),
 			Self::Heroic(config) => config.config_dir.display().to_string(),
+			Self::Epic(config) => config.data_dir.display().to_string(),
 			Self::Bottles(config) => config.data_dir.display().to_string(),
 			Self::Faugus(config) => config.data_dir.display().to_string(),
 			Self::Desktop(config) => config
@@ -174,6 +203,7 @@ impl ApplicationScannerConfig {
 			Self::Desktop(config) => desktop::scan(config, icons),
 			Self::Lutris(config) => lutris::scan(config),
 			Self::Heroic(config) => heroic::scan(config),
+			Self::Epic(config) => epic::scan(config),
 			Self::Bottles(config) => bottles::scan(config),
 			Self::Faugus(config) => faugus::scan(config),
 		}
@@ -186,6 +216,7 @@ impl ApplicationScannerConfig {
 			Self::Desktop(config) => desktop::watch_targets(config),
 			Self::Lutris(config) => lutris::watch_targets(config),
 			Self::Heroic(config) => heroic::watch_targets(config),
+			Self::Epic(config) => epic::watch_targets(config),
 			Self::Bottles(config) => bottles::watch_targets(config),
 			Self::Faugus(config) => faugus::watch_targets(config),
 		}
@@ -205,7 +236,7 @@ impl ApplicationScannerConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Discovered {
 	/// Launcher-native identity, unique per launcher: Steam app ID, Lutris
-	/// slug, Heroic `runner/app_name`, Bottles program ID, Faugus game ID,
+	/// slug, Heroic `runner/app_name`, Epic `namespace:item`, Bottles program ID, Faugus game ID,
 	/// desktop file ID.
 	pub native_id: String,
 	pub application: ApplicationConfig,
@@ -343,13 +374,45 @@ pub(crate) fn expand_path(path: &std::path::Path) -> Option<PathBuf> {
 	Some(PathBuf::from(path.as_ref()))
 }
 
+/// A path that a scanner reads, with `~` and variables expanded. With a profile, a path in the
+/// home folder moves into the profile's folder: the sandbox mounts the profile over the home
+/// folder, so the launcher keeps its files there. A path outside the home folder stays.
+pub(crate) fn expand_path_for(path: &std::path::Path, profile: Option<&str>) -> Option<PathBuf> {
+	let expanded = expand_path(path)?;
+	let Some(profile) = profile else {
+		return Some(expanded);
+	};
+	let profile_home = crate::sandbox::profiles::profile_dir(profile)
+		.map_err(|e| tracing::warn!("{e}"))
+		.ok()?;
+	let home = dirs::home_dir()?;
+	Some(in_profile(expanded, &home, &profile_home))
+}
+
+/// `path` with the home folder replaced by `profile_home`. A path in the profiles folder (the
+/// profile's own folder, typed out) stays.
+fn in_profile(path: PathBuf, home: &std::path::Path, profile_home: &std::path::Path) -> PathBuf {
+	if profile_home.parent().is_some_and(|profiles| path.starts_with(profiles)) {
+		return path;
+	}
+	match path.strip_prefix(home) {
+		Ok(relative) if relative.as_os_str().is_empty() => profile_home.to_path_buf(),
+		Ok(relative) => profile_home.join(relative),
+		Err(_) => path,
+	}
+}
+
 /// Identity a launcher command starts, when it is a shortcut to an
 /// application another scanner owns: `steam://rungameid/<id>`,
 /// `lutris:rungameid/<id>`, `lutris:rungame/<slug>`,
 /// `heroic://launch/<runner>/<app>`, `heroic://launch?appName=..&runner=..`,
-/// `bottles-cli run -b <bottle> -p <program>` or `faugus-launcher --game <id>`.
+/// `bottles-cli run -b <bottle> -p <program>`, `faugus-launcher --game <id>` or
+/// `com.epicgames.launcher://apps/<namespace>:<item>:<app>`.
 pub(crate) fn launcher_target(command: &[String]) -> Option<String> {
-	if let Some(target) = bottles_shortcut_target(command).or_else(|| faugus::shortcut_target(command)) {
+	if let Some(target) = bottles_shortcut_target(command)
+		.or_else(|| faugus::shortcut_target(command))
+		.or_else(|| epic::shortcut_target(command))
+	{
 		return Some(target);
 	}
 	for argument in command {
@@ -416,6 +479,29 @@ fn bottles_shortcut_target(command: &[String]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn paths_in_the_home_folder_move_into_the_profile() {
+		use std::path::{Path, PathBuf};
+		let home = Path::new("/home/alice");
+		let profile = Path::new("/home/alice/.local/share/moonshine/profiles/bob");
+		let moved = |path: &str| super::in_profile(PathBuf::from(path), home, profile);
+		assert_eq!(moved("/home/alice/.config/heroic"), profile.join(".config/heroic"));
+		assert_eq!(moved("/home/alice"), profile);
+		// Outside the home folder, and in the profiles folder: no change.
+		assert_eq!(moved("/mnt/games/Steam"), PathBuf::from("/mnt/games/Steam"));
+		assert_eq!(moved("/home/alice2/x"), PathBuf::from("/home/alice2/x"));
+		assert_eq!(
+			moved("/home/alice/.local/share/moonshine/profiles/bob/.config/heroic"),
+			profile.join(".config/heroic")
+		);
+		// Without a profile, only the expansion.
+		assert_eq!(
+			super::expand_path_for(Path::new("/mnt/x"), None),
+			Some(PathBuf::from("/mnt/x"))
+		);
+		assert_eq!(super::expand_path_for(Path::new("~/x"), Some("../evil")), None);
+	}
+
 	use super::*;
 
 	#[test]

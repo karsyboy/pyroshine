@@ -49,6 +49,20 @@ export interface Filter {
   source: string;
 }
 
+/// A React key for each entry, unique and the same under every filter. The server lists a game
+/// found twice by one launcher (installed in two Steam library folders) twice under one key, the
+/// second as a duplicate; rows sharing a key left a stale row behind when the filter changed.
+export function rowKeys(applications: LibraryApplication[]): Map<LibraryApplication, string> {
+  const seen = new Map<string, number>();
+  return new Map(
+    applications.map((application) => {
+      const count = seen.get(application.key) ?? 0;
+      seen.set(application.key, count + 1);
+      return [application, count === 0 ? application.key : `${application.key}#${count}`];
+    }),
+  );
+}
+
 /// Entries matching the search (title, source, ID or launcher ID), view and source.
 export function filterApplications(applications: LibraryApplication[], filter: Filter): LibraryApplication[] {
   const query = filter.query.trim().toLowerCase();
@@ -112,8 +126,8 @@ function SourceCard({ source, now, onEdit }: { source: LibrarySource; now: numbe
           <Tooltip
             title={
               source.watched
-                ? "Installs and removals are noticed within seconds."
-                : "Changes are noticed by the periodic check (file notifications are unavailable for this location)."
+                ? "New and removed games show up within seconds."
+                : "Checked periodically. This folder doesn't support instant change detection."
             }
           >
             <Chip size="small" variant="outlined" label={source.watched ? "Watching" : "Periodic checks"} />
@@ -129,7 +143,7 @@ function SourceCard({ source, now, onEdit }: { source: LibrarySource; now: numbe
         </Typography>
         <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
           {source.applications} {source.applications === 1 ? "application" : "applications"}
-          {source.stale_applications > 0 && ` (${source.stale_applications} from the last successful scan)`}
+          {source.stale_applications > 0 && ` (${source.stale_applications} from the last good scan)`}
           {source.last_scan_ms != null && ` · scanned ${relative(source.last_scan_ms, now)}`}
           {source.duration_ms != null && ` in ${source.duration_ms} ms`}
         </Typography>
@@ -151,7 +165,7 @@ function SourceCard({ source, now, onEdit }: { source: LibrarySource; now: numbe
 /// Box art as clients see it, scaled down; a placeholder without art.
 function Artwork({ application, version }: { application: LibraryApplication; version: number }) {
   const [failed, setFailed] = useState(false);
-  const label = application.artwork ? artworkLabels[application.artwork] ?? "Box art" : "No box art: clients show a placeholder";
+  const label = application.artwork ? artworkLabels[application.artwork] ?? "Box art" : "No box art";
   const frame = { width: 40, height: 53, borderRadius: 1, flexShrink: 0, bgcolor: "action.hover" } as const;
   if (!application.artwork || failed) {
     return (
@@ -278,13 +292,14 @@ export function LibraryContent({
     () => Array.from(new Map(snapshot.applications.map((a) => [a.source, a.source_label])).entries()),
     [snapshot.applications],
   );
+  const keys = useMemo(() => rowKeys(snapshot.applications), [snapshot.applications]);
   const scanning = snapshot.scanning || rescanning;
   const [scannerMenu, setScannerMenu] = useState<HTMLElement | null>(null);
 
   return (
     <>
       <PageHeader
-        title="Library"
+        title="Applications"
         subtitle={
           <>
             {offered} offered to clients{hidden > 0 && ` · ${hidden} hidden`}
@@ -311,7 +326,7 @@ export function LibraryContent({
       )}
       {!snapshot.auto_refresh && (
         <Alert severity="info" sx={{ mb: 2 }}>
-          Automatic updates are off: after installing or removing games, choose Rescan, or turn them on in Discovery
+          Automatic updates are off. Click Rescan after installing or removing games, or turn them on in Discovery
           options.
         </Alert>
       )}
@@ -348,8 +363,8 @@ export function LibraryContent({
         </Box>
       ) : (
         <Alert severity="info" sx={{ mb: 3 }}>
-          <AlertTitle>No launchers are scanned</AlertTitle>
-          Add Steam, Lutris, Heroic, Bottles, Faugus Launcher or desktop entries with Add launcher to offer installed games automatically.
+          <AlertTitle>No game launchers added</AlertTitle>
+          Use Add launcher to list games from Steam, Lutris, Heroic, the Epic Games Launcher, Bottles, Faugus Launcher or desktop entries automatically.
         </Alert>
       )}
 
@@ -411,7 +426,7 @@ export function LibraryContent({
         ) : (
           <Box role="list" aria-label="Applications">
             {matches.slice(0, limit).map((application, index) => (
-              <Box role="listitem" key={application.key}>
+              <Box role="listitem" key={keys.get(application) ?? application.key}>
                 {index > 0 && <Divider />}
                 <ApplicationRow
                   application={application}
@@ -476,7 +491,7 @@ export function LibraryPage(_props: { navigate: (to: string) => void }) {
     (application: LibraryApplication) => {
       const index = configIndex(application, applications);
       if (index === null) {
-        notify("warning", `${application.title} is no longer in the configuration file; it was changed or removed there.`);
+        notify("warning", `${application.title} was changed or removed in the configuration file.`);
         return;
       }
       open({ what: "application", index, item: structuredClone(applications[index]) });
@@ -488,7 +503,7 @@ export function LibraryPage(_props: { navigate: (to: string) => void }) {
     (source: LibrarySource) => {
       const index = scannerIndex(source, scanners);
       if (index === null) {
-        notify("warning", `The ${source.label} scanner changed in the configuration file; restart Pyroshine to edit it here.`);
+        notify("warning", `The ${source.label} launcher was changed in the configuration file. Restart Pyroshine to edit it here.`);
         return;
       }
       open({ what: "scanner", index, item: structuredClone(scanners[index]) });
@@ -568,7 +583,7 @@ export function LibraryPage(_props: { navigate: (to: string) => void }) {
   if (error) {
     return (
       <>
-        <PageHeader title="Library" />
+        <PageHeader title="Applications" />
         <Alert
           severity={error.kind === "incompatible" ? "info" : "error"}
           action={
@@ -580,7 +595,7 @@ export function LibraryPage(_props: { navigate: (to: string) => void }) {
           }
         >
           {error.kind === "incompatible"
-            ? "This Pyroshine server does not report its game library. Update Pyroshine to manage discovered games here."
+            ? "This version of Pyroshine doesn't support the game library. Update Pyroshine to manage games here."
             : error.message}
         </Alert>
       </>
@@ -589,7 +604,7 @@ export function LibraryPage(_props: { navigate: (to: string) => void }) {
   if (!snapshot) {
     return (
       <>
-        <PageHeader title="Library" />
+        <PageHeader title="Applications" />
         <LinearProgress aria-label="Loading the library" />
       </>
     );
@@ -616,7 +631,7 @@ export function LibraryPage(_props: { navigate: (to: string) => void }) {
           sx={{ mb: 2 }}
           action={<RestartButton variant="text" label="Restart now" />}
         >
-          Saved changes apply when Pyroshine restarts. Restarting ends any active session.
+          Restart Pyroshine to apply saved changes. Restarting ends any active stream.
         </Alert>
       )}
       {config.ready && !config.writable && (
@@ -671,8 +686,8 @@ export function LibraryPage(_props: { navigate: (to: string) => void }) {
         onConfirm={() => editing && void store(editing, null)}
       >
         {editing?.what === "scanner"
-          ? "Its games are no longer offered after Pyroshine restarts."
-          : "It is removed from the configuration file; clients stop seeing it after Pyroshine restarts."}
+          ? "Its games disappear from clients after Pyroshine restarts."
+          : "It disappears from clients after Pyroshine restarts."}
       </ConfirmDialog>
     </>
   );

@@ -136,7 +136,21 @@ visibility, then checks the actual top visible source. Cursor, Steam overlays,
 notifications, external overlays, dropdowns, decorations, scaling, popup trees,
 and independently visible subsurfaces require composition. An opaque fullscreen
 source can cover mapped background windows without making them independently
-visible. Buffer dimensions, lifetime, crop, scale, rotation, position, and the
+visible.
+
+The exported surface is the topmost buffered surface of the top window's tree,
+which need not be the shell surface. Wine's Wayland driver gives each toplevel a
+transparent ARGB placeholder buffer, without an opaque region, and presents the
+game's swapchain, with its color description, on a desynchronized subsurface
+above it. A topmost subsurface whose location, view and buffer fill the output 1:1
+and that is opaque hides everything below, so its buffer is exported, and its
+color description and HDR metadata describe the frame. A surface is opaque when
+an opaque region covers the output or its buffer format has no alpha channel;
+Mesa's Vulkan WSI chooses such formats for opaque swapchains without declaring a
+region. Any other content above the shell surface is reported as `subsurfaces`.
+Frame callbacks and presentation feedback still cover the whole tree, and
+commits on such a subsurface count as the application's commits in the cadence
+diagnostics. Buffer dimensions, lifetime, crop, scale, rotation, position, and the
 existing DMA-BUF checks still apply. Eligibility performs no X11 queries and
 allocates no window list. Current color management passes through pixel data and
 metadata; no new color conversion or SDR intermediate is introduced.
@@ -202,14 +216,54 @@ passive notification. Property and geometry events update this classification.
 There is no second fixed-pixel-width detector. Classified layers paint above the
 game, its decorations, and dropdowns with their cached window opacity.
 
+Every window is drawn where it is in the scene: an X11 window where the X
+server places it (a window's own `ConfigureRequest` position is granted, as a
+desktop window manager would), a native toplevel where it is mapped. Pointer
+hit testing uses the same places, so what is drawn is what is clicked.
+
+The output behaves like a monitor of the stream's resolution. With Steam's
+default `AUTO` scaler, a focus window that fits the output is drawn 1:1, and
+whatever it leaves uncovered is black: Steam's own UI (Big Picture, app 769,
+below its overlays) is neither drawn nor hit by the pointer while a game window
+has focus, as gamescope paints only the focus window and the layers above it.
+Wine centers a windowed game set below the screen's resolution itself; Proton
+letterboxes a fullscreen game set to a mode below the screen's inside its
+output-sized window. A focus window larger than the output is scaled down to
+fit and centered. A smaller one is never scaled up: that also scaled every
+small window the game focused (a 74x36 popup zoomed the scene 52 times) and the
+game behind it. A scaler Steam publishes explicitly (`FIT`, `FILL`, `STRETCH`,
+`INTEGER`) scales up as in gamescope.
+
 Output scaling is per layer, as in gamescope's `paint_window` calls. The focus
 window, its dropdowns, decorations and other scene windows share one transform
-that fits the focus window (grown to include an open dropdown) to the output.
-The Steam overlay and notification are fitted by their own size instead: they
-span the X screen, so sharing a smaller windowed game's transform would enlarge
-them past the output and crop them. External overlays are drawn unscaled.
-Absolute and relative pointer input, and the cursor, use the transform of the
-pointer focus window, so they follow the overlay while it takes input.
+that fits the focus window (grown to include an open dropdown) to the output,
+anchored at the focus window's place in the scene. The Steam overlay and
+notification are fitted by their own size instead: they span the X screen, so
+sharing a windowed game's transform would resize them with it. External
+overlays are drawn unscaled. Absolute and relative pointer input, and the
+cursor, use the transform of the pointer focus window, so they follow the
+overlay while it takes input.
+
+A focused fullscreen game (and Steam Big Picture) is held at the output size, so
+a game below the stream's resolution re-renders at it or is fitted up. A game
+whose window asks for a size wider or taller than the stream by more than a
+window frame (64 pixels; when it maps or in a `ConfigureRequest`) keeps that
+size instead: it would otherwise go on drawing
+at its own resolution into the smaller window, and only the top-left part of
+each frame would reach the stream. While it is the focus window, the output
+scale drops below the configured `output_scale` until the logical output, and so
+XWayland's screen, covers the game; the game is centered in it, and the whole
+scene is rendered down into the unchanged stream resolution. A larger window
+alone is not enough, because Xwayland clamps the pointer to its screen. This
+mirrors gamescope's separate nested and output resolutions. A request back at or
+below the stream size, or focus moving to another window, restores the
+configured scale, and capture reports the game as `scaling` meanwhile. A client
+resuming at a resolution that covers the game drops the recorded size, so the
+game follows the output again from then on. A maximized Wine window overhangs
+the screen by its frame on every side, as on Windows; that overhang is held at
+the output size and stays exportable, and a request that fills a screen already
+grown for the game (Wine maximizing it again) keeps the recorded size, so the
+screen never grows in steps after Wine.
 
 Passive notifications are excluded from primary focus, dropdown selection, and
 pointer hit testing. Mapping, updating, or unmapping one changes the video scene
@@ -250,6 +304,15 @@ honoring that request on later passes kept a native game above Steam's own UI
 when Steam put itself first for its controller settings. Without Steam's
 control (for example a desktop session) activation still chooses the focus.
 Activation state changes are delivered to native toplevels with a configure.
+
+A new native toplevel is proposed the output size without a Maximized state;
+Wine's Wayland driver draws its own window frame for a maximized window. A
+toplevel that has acknowledged every configure but commits at another size is
+proposed the output size again, once for that size and output size, so a
+nested wlroots compositor (whose wayland backend drops the first size) adopts
+it. Wine ignores a size sent without maximized, fullscreen, tiled or resizing
+state, so a windowed Wine app keeps its own size; proposing it on every commit
+looped configure, acknowledge and commit.
 
 Steam closes its overlay by making it transparent; a transparent Steam surface
 holds no role. A window that is unmapped or destroyed (with or without a prior
@@ -328,6 +391,53 @@ and restores, and capture path transitions (`direct`,
 focus and overlay transitions use the `focus` target and need it enabled
 (for example `MOONSHINE_LOG=moonshine_core=debug,focus=debug`).
 
+### Keyboards and mice from the sandbox
+
+The compositor's seat reads no evdev devices, so a keyboard or mouse that an
+application creates through the sandbox's uinput proxy (a remapper such as
+AntiMicroX, for example) would reach nothing: the package's udev rule keeps it
+from the desktop too. In Game Mode the proxy therefore also relays such devices
+to the seat (`sandbox/uinput_seat.rs`). The real device still receives every
+write; the relay opens no host devices.
+
+| Device | Relayed |
+| --- | --- |
+| Keyboard keys, mouse buttons `BTN_LEFT`–`BTN_TASK`, relative X/Y and wheels | Yes |
+| Absolute mouse: mouse buttons and only `ABS_X`/`ABS_Y`, with ranges | Yes, normalized to the output |
+| Any gamepad or joystick button, pen or tablet button, `INPUT_PROP_DIRECT`, contact-only `BTN_TOUCH` | No: kernel path only |
+| Set up by a 32-bit caller (another `input_event` layout) | No |
+
+Capabilities are those the kernel accepted, frozen at `UI_DEV_CREATE`; a
+device that is destroyed and set up again is classified again. Events are
+collected until `SYN_REPORT` and sent as one frame: relative motion is summed,
+a high-resolution wheel value replaces the legacy one in the same frame, and
+key repeats (value 2) are dropped because Wayland clients repeat keys
+themselves. A frame of more than 256 events, or one marked `SYN_DROPPED`, is
+discarded and releases the device's held input instead.
+
+`compositor/input.rs` records who holds each key and mouse button: the client
+or a relayed device. The first press reaches the seat and only the last
+release does, so a key the client and a remapper both hold stays down until
+both let go. Destroying a device, closing its file or stopping the proxy
+releases what that device holds; the client's reset releases only the
+client's input. Text from Moonlight and Steam's on-screen keyboard is typed
+through separate Smithay keyboard sources, so its Shift and Ctrl taps never
+release a key held by the client or a device. A modifier held by either still
+applies to the typed text.
+
+Delivery never blocks the proxy. Each proxy has a mailbox of 1024 units (one
+per message plus one per event) and posts one wake on the input channel while
+it is not empty; the compositor drains it at the end of the dispatch. When the
+mailbox would overflow, its contents are replaced by one barrier that releases
+every key and button held by sandbox devices, and further sandbox messages are
+dropped until the compositor takes it. The client's input does not pass
+through the mailbox and is unaffected. Desktop Mode gets no relay and ignores
+the wake.
+
+The relay mirrors writes rather than reading the kernel's evdev queue, so the
+kernel's axis filtering and key repeat are not reproduced, and touch, pens,
+controller axes and force feedback are not relayed.
+
 ## Color and output changes
 
 Direct export preserves the source format and color metadata. Composition
@@ -371,7 +481,7 @@ focus/lifetime events change its contents.
 
 Foreground tests cover metadata fallbacks, deduplicated publication, missing
 metadata, session lifetime/reconnect isolation, DTO compatibility, private
-D-Bus `GetSession`/`SessionChanged` updates without lifecycle changes, dashboard
+D-Bus `GetSession`/`SessionChanged` updates without lifecycle changes, Home page
 rendering and tray fallback. The ignored
 `foreground_follows_primary_focus_titles_and_window_lifetime` XWayland test
 checks game/launcher transitions, title updates, notification/overlay input
@@ -389,7 +499,12 @@ cycle (modes 2, 1 and 0, opacity 0), input routing back to the game, role
 cleanup for an overlay destroyed without being hidden or unmapped, the Steam
 focus contract for XWayland and native Wayland games alone and below the
 overlay (modes 1 and 2, repeated cycles), and Steam's base-layer control
-overriding Wayland activation; `cursor` tests
+overriding Wayland activation; `sandbox::uinput_seat` tests cover device
+classification (gamepads, tablets, touchscreens and 32-bit callers excluded),
+frame assembly, wheel deduplication, absolute normalization and oversized
+frames, `sandbox_queue_tests` the mailbox's bound and overload barrier, and
+`compositor::input` tests key and button ownership across the client and
+devices and typed text that leaves held keys down; `cursor` tests
 cover the hide hold (reverted hides never presented, sustained hides presented
 after one frame, no exposure of an inactive or destroyed cursor). They do not
 prove Steam or game behavior on hardware.
@@ -404,9 +519,25 @@ focus to a Steam window and to `None` and requires the game to get it back,
 subwindow focused inside Steam's window to keep focus when a game is exited from
 the overlay, `input_focus_window_is_raised_in_the_x_stack` requires the X pointer
 to be over the overlay while it is the input focus and over the game again after
-it closes, `steam_overlay_over_a_smaller_window_keeps_its_own_scale` requires
-pointer input to map 1:1 onto a full-size overlay above a fitted 640x480 game
-and through the game's transform again once it closes, and
+it closes, `steam_overlay_over_a_fitted_game_keeps_its_own_scale` requires
+pointer input to map 1:1 onto a full-size overlay above a 1920x1080 game fitted
+down to the 1280x720 output and through the game's transform again once it
+closes, `windowed_game_is_shown_at_its_size_and_place` requires a windowed game
+to keep the position it asks for, to be captured 1:1 there with black (not
+Steam's window) around it and pointer input mapped 1:1 onto it but not onto
+Steam's window, and a game larger than the output to be fitted down around its
+own place,
+`fullscreen_game_above_the_stream_resolution_is_fitted_not_cropped` requires a
+fullscreen game larger than the stream to keep its size, XWayland's screen to
+cover it, pointer input to reach its far corner, and a smaller request to restore
+the output size,
+`maximized_window_frame_overhang_keeps_the_stream_size` requires a maximized
+window's frame overhang to leave the window at the output size and the screen
+unchanged, also on a screen grown for a larger game,
+`sandbox_keyboard_and_pointer_reach_the_focused_window` requires a relayed
+device's key, motion, click and scroll to reach the focused window, its key to
+stay down while the client presses and releases the same key, and the
+device's removal to release it, and
 `x11_errors_on_destroyed_focus_windows_are_not_fatal` requires asynchronous X
 errors from vanished windows to leave the process running:
 
@@ -416,11 +547,11 @@ cargo test -p moonshine-core --all-features --lib -- --ignored xwayland_tests
 
 ### Hardware acceptance
 
-For foreground reporting, run these checks with the web interface's dashboard open. They
+For foreground reporting, run these checks with the web interface's **Home** page open. They
 require a GPU host, Moonlight, Steam and a game; automated metadata tests do not
 establish real game behavior:
 
-1. Launch the **Steam** Moonlight entry. Confirm the dashboard/tray report Steam
+1. Launch the **Steam** Moonlight entry. Confirm **Home** and the tray report Steam
    and Session details retain its Moonlight name and application ID.
 2. Launch a Proton/XWayland game such as Grim Dawn. Confirm the prominent name
    changes to the game while the Moonlight name/ID remain unchanged. Exit the
@@ -483,3 +614,9 @@ with DEBUG logging (`MOONSHINE_LOG=moonshine_core=debug,focus=debug`).
 8. **Formats.** Repeat with H.264, HEVC, AV1, PyroWave, HDR, YUV 4:4:4, output
    scaling and a static screen. HDR render format and color metadata must stay
    intact, with no CPU capture, extra frame queue or GPU-to-CPU transfer.
+9. **Keyboard and mouse remappers.** In Game Mode, run AntiMicroX (or another
+   uinput remapper) with a profile that maps controller buttons to keys, mouse
+   movement, clicks and the wheel. Each must reach the game. Hold a mapped key,
+   then disconnect and reconnect the client, and kill the remapper with
+   `SIGKILL` while a key is held: the key must be released and must not repeat.
+   Steam Input's own controllers must keep working beside it.

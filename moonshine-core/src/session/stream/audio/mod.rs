@@ -18,6 +18,7 @@ use self::pulse_server::{CAPTURE_SAMPLE_RATE, PulseServer};
 mod buffer;
 mod desktop;
 mod encoder;
+mod interval_timer;
 mod microphone;
 mod pulse_server;
 
@@ -431,9 +432,20 @@ pub(crate) struct AudioStream {
 	microphone: Option<microphone::MicrophoneSocket>,
 	source: AudioSource,
 	stop: ShutdownManager<SessionShutdownReason>,
+	/// Counts audio underruns for management telemetry.
+	counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 }
 
 impl AudioStream {
+	/// Count this stream's audio underruns in `counters`.
+	pub(crate) fn with_counters(
+		mut self,
+		counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
+	) -> Self {
+		self.counters = counters;
+		self
+	}
+
 	pub async fn new(
 		config: AudioStreamConfig,
 		address: String,
@@ -453,11 +465,15 @@ impl AudioStream {
 				microphone,
 				source,
 				stop,
+				counters: Default::default(),
 			});
 		}
 		let pulse_socket_dir = dirs::runtime_dir()
 			.ok_or_else(|| tracing::error!("Failed to get runtime directory for PulseAudio socket"))?
-			.join("moonshine/pulse");
+			// Its own per application unit: a benchmark beside the server must
+			// not replace the server's socket.
+			.join(crate::session::pulse_runtime_subdir())
+			.join("pulse");
 		Self::new_in(config, address, stop, &pulse_socket_dir).await
 	}
 
@@ -499,6 +515,7 @@ impl AudioStream {
 			microphone,
 			source: AudioSource::Pulse,
 			stop,
+			counters: Default::default(),
 		})
 	}
 
@@ -510,9 +527,11 @@ impl AudioStream {
 		authorization_rx: AuthorizationReceiver,
 	) -> Result<AudioStartHandle, ()> {
 		// Apply QoS to UDP socket.
-		if context.qos {
-			let _ = self.udp_socket.set_tos_v4(224);
-		}
+		crate::session::stream::qos::apply(
+			&self.udp_socket,
+			crate::session::stream::qos::MediaClass::Audio,
+			context.qos,
+		);
 
 		// Persistent gate for encoder and packet handler.
 		let start = StartLatch::new();
@@ -557,6 +576,7 @@ impl AudioStream {
 				pulse_reconfigure_rx,
 				generation,
 				microphone_feed,
+				self.counters.clone(),
 			)
 			.map_err(|e| tracing::error!("Failed to create PulseServer: {e}"))?,
 			(AudioSource::Desktop { capture }, _) => desktop::DesktopAudio::spawn(
@@ -678,11 +698,22 @@ fn spawn_handle_audio_packets(
 							active_generation = generation;
 							paused = false;
 							demand.set(true);
-							let _ = socket.set_tos_v4(if qos { 224 } else { 0 });
+							crate::session::stream::qos::apply(&socket, crate::session::stream::qos::MediaClass::Audio, qos);
 							let _ = ready.send(());
 						},
 						Ok(Some(AudioPacketMessage::Packet { generation, data: packet })) => {
-							if let Some((_, client_address)) = client_address.filter(|(discovered, _)| started && !paused && *discovered == generation && generation == active_generation && generation == authorization.borrow().generation())
+							let deliverable = started && !paused && generation == active_generation;
+							let browser = {
+								let current = authorization.borrow();
+								(deliverable && generation == current.generation()).then(|| current.browser().cloned()).flatten()
+							};
+							if let Some(browser) = browser {
+								// A browser gets the Opus data packets of its unencrypted context;
+								// it conceals a lost packet instead of using audio FEC.
+								if let Some(opus) = crate::session::browser::audio_payload(&packet) {
+									browser.send_audio(opus.to_vec());
+								}
+							} else if let Some((_, client_address)) = client_address.filter(|(discovered, _)| started && !paused && *discovered == generation && generation == active_generation && generation == authorization.borrow().generation())
 								&& let Err(e) = stop.wrap_cancel(socket.send_to(packet.as_slice(), client_address)).await.unwrap_or(Ok(0)) {
 									tracing::warn!("Failed to send packet to client: {e}");
 								}

@@ -21,6 +21,8 @@ import { FieldControl, FieldRow } from "../components/fields";
 import { changedFields, getPath, issueField, normalize, setPath } from "../config/draft";
 import { useDaemon } from "../state/daemon";
 import { setPreference, usePreferences } from "../state/preferences";
+import { PIXEL_CORNERS, insetRing } from "../theme";
+import { DesktopModeControls } from "./DesktopMode";
 
 /// Sections edited on another page: static applications, scanners and
 /// discovery options live on the Applications page, beside what they produce.
@@ -29,8 +31,8 @@ const ELSEWHERE = new Set(["applications", "scanners"]);
 function RestartNotice({ saved }: { saved: boolean }) {
   return (
     <Alert severity="info" icon={<RestartAlt />} sx={{ mb: 3 }}>
-      <AlertTitle>{saved ? "Configuration saved. Restart Pyroshine to apply changes." : "Restart Pyroshine to apply the saved configuration."}</AlertTitle>
-      Pyroshine reads its configuration when it starts. Restarting ends any active session.
+      <AlertTitle>{saved ? "Settings saved. Restart Pyroshine to apply them." : "Restart Pyroshine to apply your saved settings."}</AlertTitle>
+      Restarting ends any active stream.
       <Box sx={{ mt: 1.5 }}>
         <RestartButton variant="contained" label="Restart now" />
       </Box>
@@ -48,15 +50,14 @@ function DiagnosticsPreferences() {
         This browser
       </Typography>
       <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
-        Saved in this browser and applied immediately; no restart needed.
+        Saved in this browser. Applies right away.
       </Typography>
       <Card sx={{ px: 3 }}>
         <Stack direction={{ xs: "column", md: "row" }} sx={{ gap: { xs: 1, md: 3 }, py: 2, alignItems: { md: "center" } }}>
           <Box sx={{ flex: 1, minWidth: 0 }}>
             <Typography variant="subtitle2">Informational findings</Typography>
             <Typography variant="body2" color="text.secondary" sx={{ mt: 0.25 }}>
-              Show the dashboard's informational findings, such as a game rendering below the stream rate or composited
-              frames. Warnings are always shown, and Copy diagnostics still includes every finding.
+              Show minor notes on Home, like a game running below the stream's frame rate. Warnings always show.
             </Typography>
           </Box>
           <Switch
@@ -96,21 +97,23 @@ function SectionNav({
     }
   }, [section]);
   return (
-    // Below md the list becomes a horizontally scrolling strip above the
-    // fields, so it does not take half of a phone's width.
+    // Below lg (beside the page rail, the form needs the width) the list becomes a
+    // strip above the fields.
     <Stack
       ref={nav}
       component="nav"
       aria-label="Settings sections"
-      direction={{ xs: "row", md: "column" }}
+      direction={{ xs: "row", lg: "column" }}
       sx={{
-        width: { xs: "100%", md: 220 },
+        width: { xs: "100%", lg: 200 },
         flexShrink: 0,
         gap: 0.5,
-        position: { md: "sticky" },
-        top: 0,
+        position: { lg: "sticky" },
+        top: 16,
         alignSelf: "flex-start",
-        overflowX: { xs: "auto", md: "visible" },
+        // Phones scroll the strip; wider screens wrap it so every section shows.
+        flexWrap: { xs: "nowrap", sm: "wrap", lg: "nowrap" },
+        overflowX: { xs: "auto", sm: "visible" },
         scrollbarWidth: "none",
       }}
     >
@@ -129,18 +132,22 @@ function SectionNav({
               gap: 1,
               whiteSpace: "nowrap",
               justifyContent: "space-between",
-              px: 2,
-              py: 1.25,
-              borderRadius: 7,
-              bgcolor: selected ? "action.selected" : "transparent",
-              "&:hover": { bgcolor: "action.hover" },
+              px: 1.5,
+              py: 1,
+              clipPath: PIXEL_CORNERS,
+              color: selected ? "text.primary" : "text.secondary",
+              bgcolor: selected ? "background.raised" : "transparent",
+              boxShadow: (theme) => (selected ? `inset 2px 0 0 ${theme.vars!.palette.primary.main}` : "none"),
+              transition: "background-color .12s, color .12s",
+              "&:hover": { bgcolor: "background.raised", color: "text.primary" },
+              "&.Mui-focusVisible": { boxShadow: (theme) => insetRing(theme.vars!.palette.primary.main) },
             }}
           >
-            <Typography variant="body2" sx={{ fontWeight: selected ? 700 : 500 }}>
+            <Typography variant="body2" sx={{ fontWeight: 500 }}>
               {candidate.title}
             </Typography>
             {(dirty || invalid) && (
-              <Box sx={{ width: 8, height: 8, borderRadius: "50%", bgcolor: invalid ? "error.main" : "primary.main" }} aria-label={invalid ? "has errors" : "changed"} />
+              <Box sx={{ width: 6, height: 6, bgcolor: invalid ? "error.main" : "primary.main" }} aria-label={invalid ? "has errors" : "changed"} />
             )}
           </ButtonBase>
         );
@@ -149,13 +156,13 @@ function SectionNav({
   );
 }
 
-export function SettingsPage() {
+export function SettingsPage({ initialSection }: { initialSection?: string | null } = {}) {
   const daemon = useDaemon();
   const [document, setDocument] = useState<ConfigDocument | null>(null);
   const [schema, setSchema] = useState<ConfigSchema | null>(null);
   const [draft, setDraft] = useState<ConfigValues | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [section, setSection] = useState("general");
+  const [section, setSection] = useState(initialSection ?? "general");
   const [advanced, setAdvanced] = useState(false);
   const [issues, setIssues] = useState<ConfigIssue[]>([]);
   const [saving, setSaving] = useState(false);
@@ -256,7 +263,7 @@ export function SettingsPage() {
       const outcome = await api.saveConfig(values, document.revision);
       await load();
       setJustSaved(outcome.restart_required);
-      daemon.notify("success", outcome.restart_required ? "Configuration saved. Restart Pyroshine to apply it." : "Configuration saved.");
+      daemon.notify("success", outcome.restart_required ? "Settings saved. Restart Pyroshine to apply them." : "Settings saved.");
     } catch (error) {
       if (errorKind(error) === "conflict") setConflict(true);
       else if (errorKind(error) === "invalid") setIssues([{ path: null, message: errorMessage(error) }]);
@@ -288,14 +295,14 @@ export function SettingsPage() {
       {(justSaved || (document.restart_required && changed.size === 0)) && <RestartNotice saved={justSaved} />}
       {generalIssues.length > 0 && (
         <Alert severity="error" sx={{ mb: 3 }}>
-          <AlertTitle>The configuration was not saved</AlertTitle>
+          <AlertTitle>Settings weren't saved</AlertTitle>
           {generalIssues.map((issue, index) => (
             <div key={index}>{issue.path ? `${issue.path}: ${issue.message}` : issue.message}</div>
           ))}
         </Alert>
       )}
 
-      <Stack direction={{ xs: "column", md: "row" }} sx={{ gap: { xs: 2, md: 3 }, alignItems: "flex-start" }}>
+      <Stack direction={{ xs: "column", lg: "row" }} sx={{ gap: { xs: 2, lg: 3 }, alignItems: { lg: "flex-start" } }}>
         <SectionNav schema={sections} section={current.id} setSection={setSection} changed={changed} issues={issueFields} />
         <Box sx={{ flex: 1, minWidth: 0 }}>
           <Typography variant="h5">{current.title}</Typography>
@@ -327,6 +334,11 @@ export function SettingsPage() {
               Show {hiddenAdvanced} advanced {hiddenAdvanced === 1 ? "setting" : "settings"}
             </Button>
           )}
+          {current.id === "desktop" && (
+            <Box sx={{ mt: 3 }}>
+              <DesktopModeControls />
+            </Box>
+          )}
           {current.id === "diagnostics" && <DiagnosticsPreferences />}
         </Box>
       </Stack>
@@ -338,10 +350,12 @@ export function SettingsPage() {
             position: "fixed",
             bottom: 24,
             left: "50%",
-            transform: "translateX(calc(-50% + 48px))",
-            px: 3,
-            py: 1.5,
-            borderRadius: 7,
+            transform: { xs: "translateX(-50%)", md: "translateX(calc(-50% + 126px))" },
+            maxWidth: "calc(100vw - 32px)",
+            px: 2.5,
+            py: 1.25,
+            border: 1,
+            borderColor: "divider",
             display: "flex",
             alignItems: "center",
             gap: 2,
@@ -372,7 +386,7 @@ export function SettingsPage() {
         }}
         onClose={() => setDiscard(false)}
       >
-        Your edits since the configuration was loaded will be lost.
+        Your unsaved changes will be lost.
       </ConfirmDialog>
       <ConfirmDialog
         open={conflict}
@@ -384,8 +398,8 @@ export function SettingsPage() {
         }}
         onClose={() => setConflict(false)}
       >
-        The configuration file was changed outside this page since it was loaded. Reload it and apply your changes
-        again; nothing was overwritten.
+        The configuration file was changed somewhere else. Reload and make your changes again. Nothing was
+        overwritten.
       </ConfirmDialog>
     </Box>
   );

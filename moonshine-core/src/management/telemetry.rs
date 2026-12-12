@@ -15,7 +15,9 @@
 
 use std::time::{Duration, Instant, SystemTime};
 
-use moonshine_management::dto::{CapturePathStats, CaptureStats, CompositionReason, GpuStats, StageStats, StreamStats};
+use moonshine_management::dto::{
+	CapturePathStats, CaptureStats, CompositionReason, FecStats, GpuStats, NetworkStats, StageStats, StreamStats,
+};
 use tokio::sync::broadcast::{self, error::TryRecvError};
 use tokio::sync::watch;
 
@@ -23,6 +25,7 @@ use super::findings::{self, StreamTarget};
 use crate::gpu_sensors::{self, GpuSampler, ProcessGroup};
 use crate::session::capture::frame::CapturePath;
 use crate::session::compositor::DirectReject;
+use crate::session::stream::counters::{StreamCounters, StreamTotals};
 use crate::session::stream::video::FrameStats;
 
 /// How often buffered samples are read. The channel holds 256 frames, enough
@@ -120,6 +123,14 @@ pub(crate) struct StatsWindow {
 	path_frames: [u64; 3],
 	/// Composited frames per [`DirectReject`].
 	composition_reasons: [u64; DirectReject::COUNT],
+	/// Sum, lowest and highest of the frames' parity percentages, and the
+	/// highest one requested.
+	fec_percent_sum: u64,
+	fec_percent_min: u8,
+	fec_percent_max: u8,
+	fec_requested_max: u8,
+	data_shards: u64,
+	parity_shards: u64,
 }
 
 impl StatsWindow {
@@ -145,6 +156,12 @@ impl StatsWindow {
 			last_interval: None,
 			path_frames: [0; 3],
 			composition_reasons: [0; DirectReject::COUNT],
+			fec_percent_sum: 0,
+			fec_percent_min: u8::MAX,
+			fec_percent_max: 0,
+			fec_requested_max: 0,
+			data_shards: 0,
+			parity_shards: 0,
 		}
 	}
 
@@ -157,6 +174,12 @@ impl StatsWindow {
 		self.failed_packets += stats.failed_packet_count as u64;
 		self.discarded_packets += stats.discarded_packet_count as u64;
 		self.stale_frames_dropped += u64::from(stats.stale_frames_dropped);
+		self.fec_percent_sum += u64::from(stats.fec_percentage);
+		self.fec_percent_min = self.fec_percent_min.min(stats.fec_percentage);
+		self.fec_percent_max = self.fec_percent_max.max(stats.fec_percentage);
+		self.fec_requested_max = self.fec_requested_max.max(stats.requested_fec_percentage);
+		self.data_shards += stats.data_shards as u64;
+		self.parity_shards += stats.parity_shards as u64;
 		for (stage, samples) in STAGES.iter().zip(&mut self.stage_micros) {
 			samples.push((stage.read)(stats).as_secs_f64() * 1e6);
 		}
@@ -283,13 +306,35 @@ impl StatsWindow {
 		now.saturating_duration_since(self.started)
 	}
 
-	/// Summarize the window and start the next one.
+	/// The window's parity and the client's loss reports (`client`, the
+	/// counts of the window); `None` without sampled frames.
+	fn finish_fec(&self, client: &StreamTotals) -> Option<FecStats> {
+		let sampled = self.frames - self.samples_dropped;
+		(sampled > 0).then(|| FecStats {
+			percent_avg: self.fec_percent_sum as f64 / sampled as f64,
+			percent_min: self.fec_percent_min,
+			percent_max: self.fec_percent_max,
+			requested_percent_max: self.fec_requested_max,
+			data_shards: self.data_shards,
+			parity_shards: self.parity_shards,
+			client_reports: client.fec_reports,
+			client_missing_packets: client.fec_missing_data_packets,
+			client_recovered_blocks: client.fec_recovered_blocks,
+			client_unrecoverable_blocks: client.fec_unrecoverable_blocks,
+			client_worst_block_loss_percent: client.fec_worst_block_loss_permille as f64 / 10.0,
+			client_block_data_packets: client.fec_block_data_packets,
+		})
+	}
+
+	/// Summarize the window and start the next one. `counters` holds the
+	/// window's counts of stream events (see [`StreamCounters`]).
 	pub(crate) fn finish(
 		&mut self,
 		now: Instant,
 		epoch: u64,
 		target: &StreamTarget,
 		gpu: Option<GpuStats>,
+		counters: StreamTotals,
 	) -> StreamStats {
 		let window = self.elapsed(now).max(Duration::from_millis(1));
 		let seconds = window.as_secs_f64();
@@ -324,6 +369,8 @@ impl StatsWindow {
 			})
 			.collect();
 		let capture = self.finish_capture();
+		let fec = self.finish_fec(&counters);
+		let network = network(&counters);
 		let mut stats = StreamStats {
 			epoch,
 			at_ms: unix_millis(SystemTime::now()),
@@ -344,6 +391,8 @@ impl StatsWindow {
 			capture,
 			findings: Vec::new(),
 			gpu,
+			fec,
+			network: Some(network),
 		};
 		stats.findings = findings::analyze(&stats, target);
 		let buffers = std::mem::take(&mut self.stage_micros);
@@ -361,6 +410,20 @@ impl StatsWindow {
 	}
 }
 
+/// The window's network counts.
+fn network(counts: &StreamTotals) -> NetworkStats {
+	NetworkStats {
+		rtt_avg_ms: (counts.rtt_samples > 0).then(|| counts.rtt_sum_ms as f64 / counts.rtt_samples as f64),
+		rtt_max_ms: (counts.rtt_samples > 0).then_some(counts.rtt_max_ms as f64),
+		socket_waits: counts.socket_waits,
+		socket_wait_ms: counts.socket_wait_us as f64 / 1000.0,
+		host_queue_drops: counts.host_queue_drops,
+		idr_requests: counts.idr_requests,
+		reference_invalidations: counts.reference_invalidations,
+		audio_underruns: counts.audio_underruns,
+	}
+}
+
 pub(crate) fn unix_millis(time: SystemTime) -> u64 {
 	time.duration_since(SystemTime::UNIX_EPOCH)
 		.map(|elapsed| elapsed.as_millis() as u64)
@@ -368,14 +431,10 @@ pub(crate) fn unix_millis(time: SystemTime) -> u64 {
 }
 
 /// Reads the capture GPU once per window, attributing its time to the
-/// application's unit and to Pyroshine.
+/// application's sandbox and to Pyroshine.
 pub(crate) struct GpuProbe {
 	sampler: GpuSampler,
 	application_label: String,
-	/// The application unit's cgroup, looked up until found.
-	application_cgroup: Option<String>,
-	/// The lookup missed its deadline; it is not retried for this stream.
-	cgroup_abandoned: bool,
 }
 
 impl GpuProbe {
@@ -383,33 +442,36 @@ impl GpuProbe {
 		Self {
 			sampler,
 			application_label,
-			application_cgroup: None,
-			cgroup_abandoned: false,
 		}
 	}
 
 	/// Blocking: reads sysfs, procfs or NVML.
 	fn sample(&mut self) -> GpuStats {
 		let mut groups = Vec::with_capacity(2);
-		if let Some(cgroup) = &self.application_cgroup {
+		// The sandbox's processes run below Pyroshine's own (in its cgroup, or a delegated one
+		// below it), so they are taken out of Pyroshine's group.
+		let application = crate::session::application::application_pids();
+		if !application.is_empty() {
 			groups.push(ProcessGroup {
 				role: "application",
 				label: self.application_label.clone(),
-				pids: gpu_sensors::cgroup_pids(cgroup),
+				pids: application.clone(),
 			});
 		}
+		let mut own = gpu_sensors::own_processes();
+		own.retain(|pid| application.binary_search(pid).is_err());
 		groups.push(ProcessGroup {
 			role: "pyroshine",
 			label: "Pyroshine".into(),
-			pids: gpu_sensors::own_processes(),
+			pids: own,
 		});
 		self.sampler.sample(&groups)
 	}
 }
 
-/// Longest wait for opening the GPU, looking up the application's cgroup or
-/// one GPU reading. Statistics never wait longer: a step that misses it is
-/// abandoned for the rest of the stream, with a warning naming it.
+/// Longest wait for opening the GPU or one GPU reading. Statistics never wait
+/// longer: a step that misses it is abandoned for the rest of the stream, with a
+/// warning naming it.
 pub(crate) const GPU_DEADLINE: Duration = Duration::from_secs(3);
 
 /// One GPU reading on a blocking thread. The probe is dropped (GPU readings
@@ -417,23 +479,6 @@ pub(crate) const GPU_DEADLINE: Duration = Duration::from_secs(3);
 /// a reading still running then finishes in the background.
 async fn sample_gpu(probe: &mut Option<GpuProbe>) -> Option<GpuStats> {
 	let mut taken = probe.take()?;
-	if taken.application_cgroup.is_none() && !taken.cgroup_abandoned {
-		match tokio::time::timeout(GPU_DEADLINE, crate::session::application::application_cgroup()).await {
-			Ok(Some(cgroup)) => {
-				tracing::debug!(cgroup, "Attributing GPU time to the application unit");
-				taken.application_cgroup = Some(cgroup);
-			},
-			Ok(None) => tracing::debug!("The application unit's cgroup is unknown; its GPU time is not attributed yet"),
-			Err(_) => {
-				tracing::warn!(
-					"Looking up the application unit's cgroup did not finish within {} s; its GPU time is not \
-					 attributed for this stream",
-					GPU_DEADLINE.as_secs()
-				);
-				taken.cgroup_abandoned = true;
-			},
-		}
-	}
 	let reading = tokio::task::spawn_blocking(move || {
 		let stats = taken.sample();
 		(taken, stats)
@@ -460,8 +505,10 @@ async fn sample_gpu(probe: &mut Option<GpuProbe>) -> Option<GpuStats> {
 /// Aggregate `receiver` until `active` turns false, publishing summaries to
 /// `latest` and `publish`. Returns when aggregation is no longer wanted or
 /// the channel closed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn aggregate(
 	mut receiver: broadcast::Receiver<FrameStats>,
+	counters: std::sync::Arc<StreamCounters>,
 	epoch: u64,
 	target: StreamTarget,
 	mut gpu: Option<GpuProbe>,
@@ -470,6 +517,7 @@ pub(crate) async fn aggregate(
 	mut publish: impl FnMut(&StreamStats),
 ) {
 	let mut window = StatsWindow::new(Instant::now());
+	let mut previous = counters.take();
 	let mut drain = tokio::time::interval(DRAIN_PERIOD);
 	drain.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 	loop {
@@ -498,7 +546,9 @@ pub(crate) async fn aggregate(
 		let now = Instant::now();
 		if window.elapsed(now) + DRAIN_PERIOD / 2 >= WINDOW {
 			let gpu = sample_gpu(&mut gpu).await;
-			let stats = window.finish(now, epoch, &target, gpu);
+			let reading = counters.take();
+			let stats = window.finish(now, epoch, &target, gpu, reading.since(&previous));
+			previous = reading;
 			publish(&stats);
 			latest.send_replace(Some(stats));
 		}
@@ -567,7 +617,13 @@ mod tests {
 		replay.content_age = Duration::ZERO;
 		window.record(&replay);
 		let capture = window
-			.finish(start + Duration::from_secs(1), 1, &TARGET, None)
+			.finish(
+				start + Duration::from_secs(1),
+				1,
+				&TARGET,
+				None,
+				StreamTotals::default(),
+			)
 			.capture
 			.unwrap();
 		assert_eq!(capture.pacing, "vrr");
@@ -585,7 +641,13 @@ mod tests {
 			window.record(&stats);
 		}
 		let capture = window
-			.finish(start + Duration::from_secs(2), 1, &TARGET, None)
+			.finish(
+				start + Duration::from_secs(2),
+				1,
+				&TARGET,
+				None,
+				StreamTotals::default(),
+			)
 			.capture
 			.unwrap();
 		assert_eq!(capture.pacing, "mixed");
@@ -595,7 +657,13 @@ mod tests {
 
 		assert!(
 			window
-				.finish(start + Duration::from_secs(3), 1, &TARGET, None)
+				.finish(
+					start + Duration::from_secs(3),
+					1,
+					&TARGET,
+					None,
+					StreamTotals::default()
+				)
 				.capture
 				.is_none()
 		);
@@ -608,7 +676,13 @@ mod tests {
 		for index in 0..100u64 {
 			window.record(&frame(10_000, 12_000, 1_000 + index * 10, index == 0));
 		}
-		let stats = window.finish(start + Duration::from_secs(1), 7, &TARGET, None);
+		let stats = window.finish(
+			start + Duration::from_secs(1),
+			7,
+			&TARGET,
+			None,
+			StreamTotals::default(),
+		);
 		assert_eq!(stats.epoch, 7);
 		assert_eq!(stats.frames, 100);
 		assert!((stats.fps - 100.0).abs() < 1e-9);
@@ -629,7 +703,13 @@ mod tests {
 		assert!((encode.max_us - 1_990.0).abs() < 1e-6);
 
 		// The next window starts empty and reuses its buffers.
-		let next = window.finish(start + Duration::from_secs(2), 7, &TARGET, None);
+		let next = window.finish(
+			start + Duration::from_secs(2),
+			7,
+			&TARGET,
+			None,
+			StreamTotals::default(),
+		);
 		assert_eq!(next.frames, 0);
 		assert!(next.stages.is_empty());
 		assert!(next.transport_overhead_percent.is_none());
@@ -643,10 +723,77 @@ mod tests {
 			window.record(&frame(10_000, 10_000, 1_000, false));
 		}
 		window.lagged(50);
-		let stats = window.finish(start + Duration::from_secs(1), 1, &TARGET, None);
+		let stats = window.finish(
+			start + Duration::from_secs(1),
+			1,
+			&TARGET,
+			None,
+			StreamTotals::default(),
+		);
 		assert_eq!(stats.frames, 100);
 		assert_eq!(stats.samples_dropped, 50);
 		assert!((stats.encoded_bitrate_bps - 8_000_000.0).abs() < 1e-3);
+	}
+
+	/// A window reports the parity its frames carried and the client's loss
+	/// reports received during it.
+	#[test]
+	fn fec_parity_and_client_loss_are_reported_per_window() {
+		use crate::session::stream::video::fec::FrameFecStatus;
+		let start = Instant::now();
+		let mut window = StatsWindow::new(start);
+		for percent in [0u8, 10, 20] {
+			let mut stats = frame(10_000, 12_000, 1_000, false);
+			stats.fec_percentage = percent;
+			stats.requested_fec_percentage = 25;
+			stats.data_shards = 100;
+			stats.parity_shards = usize::from(percent);
+			window.record(&stats);
+		}
+		let counters = StreamCounters::default();
+		let before = counters.take();
+		let block = |received_data: u16, received_parity: u16| FrameFecStatus {
+			total_data_packets: 100,
+			received_data_packets: received_data,
+			received_parity_packets: received_parity,
+			..Default::default()
+		};
+		counters.record_fec_status(&block(97, 5)); // recovered
+		counters.record_fec_status(&block(90, 2)); // lost for good
+		counters.record_fec_status(&block(100, 0)); // nothing missing
+		counters.record_rtt(4);
+		counters.record_socket_waits(2, Duration::from_micros(700));
+		let client = counters.take().since(&before);
+		let stats = window.finish(start + Duration::from_secs(1), 1, &TARGET, None, client);
+		let fec = stats.fec.unwrap();
+		let network = stats.network.unwrap();
+		assert_eq!((network.rtt_avg_ms, network.rtt_max_ms), (Some(4.0), Some(4.0)));
+		assert_eq!((network.socket_waits, network.socket_wait_ms), (2, 0.7));
+		assert_eq!(
+			(fec.percent_min, fec.percent_max, fec.requested_percent_max),
+			(0, 20, 25)
+		);
+		assert!((fec.percent_avg - 10.0).abs() < 1e-9);
+		assert_eq!((fec.data_shards, fec.parity_shards), (300, 30));
+		assert_eq!(
+			(
+				fec.client_missing_packets,
+				fec.client_recovered_blocks,
+				fec.client_unrecoverable_blocks
+			),
+			(13, 1, 1)
+		);
+		assert_eq!(fec.client_worst_block_loss_percent, 10.0);
+		assert_eq!(fec.client_block_data_packets, 300);
+		// The next window starts over, and one without frames reports no FEC.
+		let empty = window.finish(
+			start + Duration::from_secs(2),
+			1,
+			&TARGET,
+			None,
+			StreamTotals::default(),
+		);
+		assert!(empty.fec.is_none());
 	}
 
 	/// Windows last one second, not one drain period more. Real time: the
@@ -657,7 +804,7 @@ mod tests {
 		let (_active_tx, active) = watch::channel(true);
 		let (latest, mut latest_rx) = watch::channel(None);
 		tokio::spawn(async move {
-			aggregate(receiver, 1, TARGET, None, active, &latest, |_| {}).await;
+			aggregate(receiver, Default::default(), 1, TARGET, None, active, &latest, |_| {}).await;
 		});
 		for _ in 0..3 {
 			let _ = sender.send(frame(1_000, 1_100, 500, false));
@@ -685,7 +832,7 @@ mod tests {
 		let (active_tx, active) = watch::channel(true);
 		let (latest, mut latest_rx) = watch::channel(None);
 		let task = tokio::spawn(async move {
-			aggregate(receiver, 3, TARGET, None, active, &latest, |_| {}).await;
+			aggregate(receiver, Default::default(), 3, TARGET, None, active, &latest, |_| {}).await;
 		});
 		tokio::time::timeout(Duration::from_secs(5), latest_rx.wait_for(Option::is_some))
 			.await
@@ -726,7 +873,13 @@ mod tests {
 			window.record(&stats);
 		}
 		let path = window
-			.finish(start + Duration::from_secs(1), 1, &TARGET, None)
+			.finish(
+				start + Duration::from_secs(1),
+				1,
+				&TARGET,
+				None,
+				StreamTotals::default(),
+			)
 			.capture
 			.unwrap()
 			.path
@@ -749,7 +902,13 @@ mod tests {
 		stats.capture_origin = origin(CapturePath::Direct, None);
 		window.record(&stats);
 		let path = window
-			.finish(start + Duration::from_secs(2), 1, &TARGET, None)
+			.finish(
+				start + Duration::from_secs(2),
+				1,
+				&TARGET,
+				None,
+				StreamTotals::default(),
+			)
 			.capture
 			.unwrap()
 			.path

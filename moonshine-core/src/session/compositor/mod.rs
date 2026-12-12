@@ -49,25 +49,123 @@ pub(crate) use self::capture::DirectReject;
 use self::state::MoonshineCompositor;
 use crate::session::capture::input::CaptureInputEvent;
 
+/// How long [`KeyboardConfig::resolve`] waits for systemd-localed.
+const LOCALED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The layout when none is configured and the host's cannot be read.
+const FALLBACK_LAYOUT: &str = "us";
+
 /// Keyboard configuration for the compositor's XKB state.
-#[derive(Debug, Serialize, Deserialize, Clone)]
+///
+/// An empty `layout` (the default) uses the host's X11 keymap, as `localectl`
+/// shows it, for each stream.
+#[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct KeyboardConfig {
+	/// XKB layout, for example `us` or `de`; empty for the host's.
 	pub layout: String,
+	/// XKB variant; empty for the host's when `layout` is empty.
 	pub variant: String,
+	/// XKB model; empty for the host's when `layout` is empty.
 	pub model: String,
+	/// XKB options; unset for the host's when `layout` is empty.
 	pub options: Option<String>,
 }
 
-impl Default for KeyboardConfig {
-	fn default() -> Self {
+/// The host's X11 keymap, from `org.freedesktop.locale1`.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct HostKeymap {
+	layout: String,
+	variant: String,
+	model: String,
+	options: String,
+}
+
+impl KeyboardConfig {
+	/// The keymap for a stream.
+	///
+	/// A configured `layout` is used as it is. Without one, the host's X11
+	/// keymap is read from systemd-localed (the service behind `localectl`),
+	/// because a systemd service has no desktop environment to ask. Its
+	/// variant, model and options fill in the fields the configuration leaves
+	/// empty. When it cannot be read, or has no layout, the layout is `us`.
+	pub(crate) fn resolve(&self) -> Self {
+		if !self.layout.is_empty() {
+			return self.clone();
+		}
+		// The compositor thread is synchronous; a stuck bus must not hold the
+		// stream's start beyond the timeout.
+		let (tx, rx) = std::sync::mpsc::channel();
+		let spawned = std::thread::Builder::new()
+			.name("localed-keymap".into())
+			.spawn(move || {
+				let _ = tx.send(host_keymap());
+			});
+		let host = match spawned
+			.map_err(zbus::Error::from)
+			.map(|_| rx.recv_timeout(LOCALED_TIMEOUT))
+		{
+			Ok(Ok(Ok(host))) => Some(host),
+			Ok(Ok(Err(e))) | Err(e) => {
+				tracing::warn!("Failed to read the host's keyboard layout from systemd-localed: {e}");
+				None
+			},
+			Ok(Err(_)) => {
+				tracing::warn!("Timed out reading the host's keyboard layout from systemd-localed.");
+				None
+			},
+		};
+		let resolved = self.with_host_keymap(host.as_ref());
+		tracing::info!(
+			layout = resolved.layout,
+			variant = resolved.variant,
+			model = resolved.model,
+			options = resolved.options.as_deref().unwrap_or_default(),
+			"Using the host's keyboard layout (no layout configured)."
+		);
+		resolved
+	}
+
+	/// This configuration with its empty fields filled in from `host`, or as
+	/// it is when it configures a layout.
+	fn with_host_keymap(&self, host: Option<&HostKeymap>) -> Self {
+		if !self.layout.is_empty() {
+			return self.clone();
+		}
+		let Some(host) = host.filter(|host| !host.layout.is_empty()) else {
+			return Self {
+				layout: FALLBACK_LAYOUT.to_string(),
+				..self.clone()
+			};
+		};
+		let or_host = |configured: &str, host: &str| if configured.is_empty() { host } else { configured }.to_string();
 		Self {
-			layout: "us".to_string(),
-			variant: String::new(),
-			model: String::new(),
-			options: None,
+			layout: host.layout.clone(),
+			variant: or_host(&self.variant, &host.variant),
+			model: or_host(&self.model, &host.model),
+			options: self
+				.options
+				.clone()
+				.or_else(|| (!host.options.is_empty()).then(|| host.options.clone())),
 		}
 	}
+}
+
+/// Read the host's X11 keymap from systemd-localed.
+fn host_keymap() -> zbus::Result<HostKeymap> {
+	let connection = zbus::blocking::Connection::system()?;
+	let proxy = zbus::blocking::Proxy::new(
+		&connection,
+		"org.freedesktop.locale1",
+		"/org/freedesktop/locale1",
+		"org.freedesktop.locale1",
+	)?;
+	Ok(HostKeymap {
+		layout: proxy.get_property("X11Layout")?,
+		variant: proxy.get_property("X11Variant")?,
+		model: proxy.get_property("X11Model")?,
+		options: proxy.get_property("X11Options")?,
+	})
 }
 
 /// How focus is split between windows. Mirrors gamescope's
@@ -581,7 +679,7 @@ fn run_compositor(
 		capabilities,
 		config.steam_mode,
 		config.virtual_connector_strategy,
-		config.keyboard.clone(),
+		config.keyboard.resolve(),
 		config.capture_mode,
 		context.log_stats,
 	)?;
@@ -609,7 +707,7 @@ fn run_compositor(
 	// it dispatches the loop to terminate XWayland.
 	let mut session_sources = Vec::new();
 
-	// Register the input channel from the control stream.
+	// Register the input channel from the control stream and the session uinput proxy.
 	let token = event_loop
 		.handle()
 		.insert_source(input_rx, |event, _, state: &mut MoonshineCompositor| {
@@ -1057,6 +1155,97 @@ mod xwayland_tests {
 		false
 	}
 
+	/// An output point and its color.
+	type PointColor = ((i32, i32), [u8; 3]);
+
+	/// Reads pixels of captured frames back on the CPU, through a renderer of
+	/// its own. Test-only: production frames stay on the GPU.
+	struct FrameReader {
+		renderer: smithay::backend::renderer::gles::GlesRenderer,
+	}
+
+	impl FrameReader {
+		fn new() -> Self {
+			use smithay::backend::egl::{EGLContext, EGLDisplay};
+			let path = super::find_render_node(&None).unwrap();
+			let fd = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+			let device = smithay::backend::allocator::gbm::GbmDevice::new(fd).unwrap();
+			// SAFETY: the EGL display owns its GBM device and outlives the
+			// renderer, which owns a reference to it; the test uses it on one
+			// thread.
+			let display = unsafe { EGLDisplay::new(device) }.unwrap();
+			let context = EGLContext::new(&display).unwrap();
+			// SAFETY: as above.
+			let renderer = unsafe { smithay::backend::renderer::gles::GlesRenderer::new(context) }.unwrap();
+			Self { renderer }
+		}
+
+		/// The RGB of each output point of the next captured frame, waiting
+		/// up to a second for one; `None` without a frame.
+		fn next(
+			&mut self,
+			frames: &crate::session::capture::admission::CaptureReceiver,
+			points: &[(i32, i32)],
+		) -> Option<Vec<[u8; 3]>> {
+			use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
+			use smithay::backend::allocator::{Fourcc, Modifier};
+			use smithay::backend::renderer::{Bind, ExportMem};
+			let frame = frames.recv_timeout(std::time::Duration::from_secs(1)).ok()?;
+			let mut builder = Dmabuf::builder(
+				(frame.width as i32, frame.height as i32),
+				Fourcc::try_from(frame.format).unwrap(),
+				Modifier::from(frame.modifier),
+				DmabufFlags::empty(),
+			);
+			for plane in frame.planes() {
+				builder.add_plane(plane.fd.try_clone_to_owned().unwrap(), plane.offset, plane.stride);
+			}
+			let mut dmabuf = builder.build().unwrap();
+			let colors = {
+				let fb = self.renderer.bind(&mut dmabuf).unwrap();
+				points
+					.iter()
+					.map(|&(x, y)| {
+						let mapping = self
+							.renderer
+							.copy_framebuffer(
+								&fb,
+								smithay::utils::Rectangle::new((x, y).into(), (1, 1).into()),
+								Fourcc::Abgr8888,
+							)
+							.unwrap();
+						let bytes = self.renderer.map_texture(&mapping).unwrap();
+						[bytes[0], bytes[1], bytes[2]]
+					})
+					.collect()
+			};
+			frame.consumed.store(true, std::sync::atomic::Ordering::Release);
+			Some(colors)
+		}
+
+		/// Wait until the captured output shows `expected` at every point.
+		fn shows(
+			&mut self,
+			frames: &crate::session::capture::admission::CaptureReceiver,
+			expected: &[PointColor],
+		) -> Result<(), Vec<PointColor>> {
+			let points: Vec<_> = expected.iter().map(|(point, _)| *point).collect();
+			let mut last = Vec::new();
+			let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+			while std::time::Instant::now() < deadline {
+				let Some(colors) = self.next(frames, &points) else {
+					continue;
+				};
+				let close = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 8);
+				if expected.iter().zip(&colors).all(|((_, want), got)| close(*want, *got)) {
+					return Ok(());
+				}
+				last = points.iter().copied().zip(colors).collect();
+			}
+			Err(last)
+		}
+	}
+
 	fn cardinal(conn: &impl Connection, window: u32, name: &[u8]) -> Option<u32> {
 		let atom = conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
 		let reply = conn
@@ -1096,6 +1285,102 @@ mod xwayland_tests {
 		conn.map_window(window).unwrap();
 		conn.flush().unwrap();
 		window
+	}
+
+	/// The display the sandboxed helper connects to; unset outside that test.
+	const SANDBOXED_DISPLAY: &str = "MOONSHINE_TEST_SANDBOXED_DISPLAY";
+
+	/// A game in the application sandbox: a client in a PID namespace of its
+	/// own (as bwrap gives Steam and its games) whose `_NET_WM_PID` is its PID
+	/// there, below a process launched as Steam launches games. Its window must
+	/// be listed for Steam under that game, with the PID Steam knows it by.
+	/// Steam's window switcher (Battle.net, then World of Warcraft) lists only
+	/// those windows; reading `/proc` at the namespace PID found no game, so
+	/// none were listed.
+	#[test]
+	#[ignore = "needs a GPU render node, Xwayland and unprivileged user namespaces"]
+	fn sandboxed_window_is_focusable_under_its_steam_app() {
+		use std::io::BufRead as _;
+		let (stop, _handles, launched) = launch();
+		let display = format!(":{}", launched.ready().display.xdisplay);
+		// The helper's command line carries Steam's launch marker, like the
+		// reaper above a game; its own PID namespace makes it PID 1 there.
+		let mut helper = std::process::Command::new("unshare")
+			.args(["--user", "--map-current-user", "--pid", "--fork", "--"])
+			.arg(std::env::current_exe().unwrap())
+			// libtest names a test by its path without the crate.
+			.arg(format!(
+				"{}::sandboxed_window_helper",
+				module_path!().split_once("::").unwrap().1
+			))
+			.args(["SteamLaunch", "AppId=4242"])
+			.args(["--exact", "--ignored", "--nocapture", "--test-threads=1"])
+			.env(SANDBOXED_DISPLAY, &display)
+			.stdin(std::process::Stdio::piped())
+			.stdout(std::process::Stdio::piped())
+			.spawn()
+			.expect("unshare");
+		let mut output = std::io::BufReader::new(helper.stdout.take().unwrap())
+			.lines()
+			.map_while(Result::ok);
+		let (window, pid) = output
+			.by_ref()
+			.find_map(|line| {
+				// libtest prints "test <name> ... " on the same line first.
+				let (_, rest) = line.split_once("sandboxed window ")?;
+				let (window, pid) = rest.split_once(" pid ")?;
+				Some((window.parse::<u32>().ok()?, pid.parse::<u32>().ok()?))
+			})
+			.expect("the helper's window");
+		assert_eq!(pid, 1, "the helper runs in a PID namespace of its own");
+
+		let (conn, screen_num) = x11rb::connect(Some(&display)).unwrap();
+		let root = conn.setup().roots[screen_num].root;
+		let atom = conn
+			.intern_atom(false, b"GAMESCOPE_FOCUSABLE_WINDOWS")
+			.unwrap()
+			.reply()
+			.unwrap()
+			.atom;
+		let focusable = || -> Vec<u32> {
+			conn.get_property(false, root, atom, AtomEnum::ANY, 0, 1024)
+				.unwrap()
+				.reply()
+				.ok()
+				.and_then(|reply| reply.value32().map(Iterator::collect))
+				.unwrap_or_default()
+		};
+		let listed = wait_until(|| focusable().chunks(3).any(|entry| entry == [window, 4242, pid]));
+		assert!(listed, "GAMESCOPE_FOCUSABLE_WINDOWS = {:?}", focusable());
+
+		// Read the helper's output to its end: libtest reports there as it exits.
+		drop(helper.stdin.take());
+		output.for_each(drop);
+		assert!(helper.wait().unwrap().success());
+		drop(conn);
+		shut_down(stop);
+	}
+
+	/// Run by `sandboxed_window_is_focusable_under_its_steam_app` inside its PID
+	/// namespace; returns at once anywhere else.
+	#[test]
+	#[ignore = "helper of sandboxed_window_is_focusable_under_its_steam_app"]
+	fn sandboxed_window_helper() {
+		let Ok(display) = std::env::var(SANDBOXED_DISPLAY) else {
+			return;
+		};
+		let (conn, screen_num) = x11rb::connect(Some(&display)).unwrap();
+		let root = conn.setup().roots[screen_num].root;
+		let pid = std::process::id();
+		let window = map_fullscreen(&conn, root, &[(b"_NET_WM_PID", pid)]);
+		// Flushed at once: the test reads it while this keeps running.
+		let mut out = std::io::stdout().lock();
+		std::io::Write::write_all(&mut out, format!("sandboxed window {window} pid {pid}\n").as_bytes()).unwrap();
+		std::io::Write::flush(&mut out).unwrap();
+		drop(out);
+		// Keep the window until the test closes stdin.
+		let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+		drop(conn);
 	}
 
 	/// The Grim Dawn sequence observed on hardware: the Steam overlay takes
@@ -1379,13 +1664,13 @@ mod xwayland_tests {
 		shut_down(stop);
 	}
 
-	/// A windowed game smaller than the output is fitted to it, but the Steam
+	/// A windowed game larger than the output is fitted to it, but the Steam
 	/// overlay spans the X screen and is drawn with its own transform (as in
 	/// gamescope). Pointer input must follow the overlay's transform while it
 	/// has input focus, or clicks miss and the overlay looks cropped.
 	#[test]
 	#[ignore = "needs a GPU render node and Xwayland"]
-	fn steam_overlay_over_a_smaller_window_keeps_its_own_scale() {
+	fn steam_overlay_over_a_fitted_game_keeps_its_own_scale() {
 		const GAME_APP: u32 = 219990;
 		let (stop, handles, launched) = launch();
 		let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
@@ -1407,14 +1692,26 @@ mod xwayland_tests {
 				})
 				.unwrap();
 		};
+		// An absolute move is mapped through the transform in effect when the
+		// compositor processes it, and the pointer is not mapped again when the
+		// transform changes. The transform follows the focus window's committed
+		// buffer, which can land after X input focus moves (the game takes focus
+		// on its first, full-size buffer; its 1920x1080 one comes later), so
+		// the move is resent until it lands. A wrong transform never lands it.
+		let moves_to = |output: (i16, i16), scene: (i16, i16)| {
+			wait_until(|| {
+				move_to(output.0, output.1);
+				pointer() == scene
+			})
+		};
 
-		// 640x480 on 1280x720 is fitted at 1.5x, offset 160 px horizontally.
+		// 1920x1080 on 1280x720 is fitted at 2/3.
 		let game = map_fullscreen(&conn, root, &[(b"STEAM_GAME", GAME_APP)]);
 		conn.configure_window(
 			game,
 			&x11rb::protocol::xproto::ConfigureWindowAux::new()
-				.width(640)
-				.height(480),
+				.width(1920)
+				.height(1080),
 		)
 		.unwrap();
 		conn.flush().unwrap();
@@ -1422,10 +1719,9 @@ mod xwayland_tests {
 			wait_until(|| input_focus(&conn) == game),
 			"the game never received focus"
 		);
-		move_to(1000, 540);
 		assert!(
-			wait_until(|| pointer() == (560, 360)),
-			"output (1000, 540) maps to {:?} in the game's scaled scene, not (560, 360)",
+			moves_to((400, 300), (600, 450)),
+			"output (400, 300) maps to {:?} in the game's scaled scene, not (600, 450)",
 			pointer()
 		);
 
@@ -1438,9 +1734,8 @@ mod xwayland_tests {
 			wait_until(|| input_focus(&conn) == overlay),
 			"the overlay never took focus"
 		);
-		move_to(1200, 700);
 		assert!(
-			wait_until(|| pointer() == (1200, 700)),
+			moves_to((1200, 700), (1200, 700)),
 			"output (1200, 700) maps to {:?} under the full-size overlay, not 1:1",
 			pointer()
 		);
@@ -1451,11 +1746,176 @@ mod xwayland_tests {
 		conn.unmap_window(overlay).unwrap();
 		conn.flush().unwrap();
 		assert!(wait_until(|| input_focus(&conn) == game));
-		move_to(1000, 540);
 		assert!(
-			wait_until(|| pointer() == (560, 360)),
+			moves_to((400, 300), (600, 450)),
 			"the game's transform did not return: {:?}",
 			pointer()
+		);
+
+		drop(conn);
+		shut_down(stop);
+	}
+
+	/// A windowed game is shown like a monitor shows it: at its own size,
+	/// where it placed itself (Wine centers a window set below the screen's
+	/// resolution), with black around it instead of Steam's UI, which takes no
+	/// clicks there. Only a game larger than the output is scaled, down to fit
+	/// around its own place in the scene. The scene was drawn at each window's
+	/// own origin while input used its place, every resize moved the window
+	/// to the screen's corner, and a smaller game was scaled up (so were the
+	/// small popups it focused, cropping the game behind them).
+	#[test]
+	#[ignore = "needs a GPU render node and Xwayland"]
+	fn windowed_game_is_shown_at_its_size_and_place() {
+		const GAME_APP: u32 = 219990;
+		let (stop, handles, launched) = launch();
+		let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
+		let root = conn.setup().roots[screen_num].root;
+		let pointer = || {
+			let reply = conn.query_pointer(root).unwrap().reply().unwrap();
+			(reply.root_x, reply.root_y)
+		};
+		let move_to = |x: i16, y: i16| {
+			handles
+				.input
+				.send(crate::session::capture::input::CaptureInputEvent::MouseMoveAbsolute {
+					x,
+					y,
+					screen_width: WIDTH as i16,
+					screen_height: HEIGHT as i16,
+				})
+				.unwrap();
+		};
+		// The transform follows the game's committed buffer, which can land
+		// after focus moves, so the move is resent until it lands.
+		let moves_to = |output: (i16, i16), scene: (i16, i16)| {
+			wait_until(|| {
+				move_to(output.0, output.1);
+				pointer() == scene
+			})
+		};
+		let position = |window| {
+			let reply = conn.translate_coordinates(window, root, 0, 0).unwrap().reply().unwrap();
+			(reply.dst_x, reply.dst_y)
+		};
+		let configure = |window, aux: &x11rb::protocol::xproto::ConfigureWindowAux| {
+			conn.configure_window(window, aux).unwrap();
+			conn.flush().unwrap();
+		};
+
+		const RED: [u8; 3] = [255, 0, 0];
+		const WHITE: [u8; 3] = [255, 255, 255];
+		const BLACK: [u8; 3] = [0, 0, 0];
+		let mut reader = FrameReader::new();
+
+		// Steam's UI in white.
+		let steam = conn.generate_id().unwrap();
+		conn.create_window(
+			x11rb::COPY_DEPTH_FROM_PARENT,
+			steam,
+			root,
+			0,
+			0,
+			WIDTH,
+			HEIGHT,
+			0,
+			WindowClass::INPUT_OUTPUT,
+			x11rb::COPY_FROM_PARENT,
+			&CreateWindowAux::new().background_pixel(0xffffff),
+		)
+		.unwrap();
+		set_cardinal(&conn, steam, b"STEAM_GAME", 769);
+		conn.map_window(steam).unwrap();
+		conn.flush().unwrap();
+		assert!(wait_until(
+			|| cardinal(&conn, root, b"_NET_ACTIVE_WINDOW") == Some(steam)
+		));
+		// Sample points avoid the cursor, drawn at the output's center.
+		assert_eq!(reader.shows(&handles.frames, &[((600, 330), WHITE)]), Ok(()));
+
+		// A red game, created at the corner, then centered by itself, as
+		// Wine does.
+		let game = conn.generate_id().unwrap();
+		conn.create_window(
+			x11rb::COPY_DEPTH_FROM_PARENT,
+			game,
+			root,
+			0,
+			0,
+			640,
+			360,
+			0,
+			WindowClass::INPUT_OUTPUT,
+			x11rb::COPY_FROM_PARENT,
+			&CreateWindowAux::new().background_pixel(0xff0000),
+		)
+		.unwrap();
+		set_cardinal(&conn, game, b"STEAM_GAME", GAME_APP);
+		conn.map_window(game).unwrap();
+		conn.flush().unwrap();
+		assert!(wait_until(|| cardinal(&conn, root, b"_NET_ACTIVE_WINDOW") == Some(game)));
+		configure(game, &x11rb::protocol::xproto::ConfigureWindowAux::new().x(320).y(180));
+		assert!(
+			wait_until(|| position(game) == (320, 180)),
+			"the game was placed at {:?}, not where it asked",
+			position(game)
+		);
+		// Drawn 1:1 where it is, with black (not Steam) around it.
+		assert_eq!(
+			reader.shows(
+				&handles.frames,
+				&[
+					((330, 190), RED),
+					((600, 330), RED),
+					((950, 530), RED),
+					((310, 170), BLACK),
+					((970, 550), BLACK),
+					((100, 100), BLACK),
+					((1270, 710), BLACK),
+				]
+			),
+			Ok(())
+		);
+
+		// 1:1, not fitted up: output points are the game's own.
+		assert!(
+			moves_to((400, 250), (400, 250)),
+			"output (400, 250) maps to {:?}, not 1:1 onto the game",
+			pointer()
+		);
+		assert!(
+			moves_to((955, 535), (955, 535)),
+			"output (955, 535) maps to {:?}, not 1:1 near the game's corner",
+			pointer()
+		);
+		// Outside the game is black: Steam's window there takes no input.
+		move_to(100, 100);
+		std::thread::sleep(std::time::Duration::from_millis(300));
+		assert_ne!(
+			pointer(),
+			(100, 100),
+			"the pointer reached Steam's window behind the game"
+		);
+
+		// Larger than the output at (100, 50): scaled down by 2/3 around its
+		// place, so its top-left is the output's.
+		configure(
+			game,
+			&x11rb::protocol::xproto::ConfigureWindowAux::new()
+				.width(1920)
+				.height(1080)
+				.x(100)
+				.y(50),
+		);
+		assert!(
+			moves_to((300, 300), (550, 500)),
+			"output (300, 300) maps to {:?}, not the game's (450, 450) at root (550, 500)",
+			pointer()
+		);
+		assert_eq!(position(game), (100, 50));
+		assert_eq!(
+			reader.shows(&handles.frames, &[((2, 2), RED), ((640, 600), RED), ((1277, 717), RED)]),
+			Ok(())
 		);
 
 		drop(conn);
@@ -1529,6 +1989,254 @@ mod xwayland_tests {
 			size(big_picture)
 		);
 		assert_eq!(size(windowed), (640, 480));
+
+		drop(conn);
+		shut_down(stop);
+	}
+
+	/// Ask the window manager to make `window` fullscreen (`_NET_WM_STATE`).
+	fn request_fullscreen(conn: &impl Connection, root: u32, window: u32) {
+		let atom = |name: &[u8]| conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
+		let (state, fullscreen) = (atom(b"_NET_WM_STATE"), atom(b"_NET_WM_STATE_FULLSCREEN"));
+		conn.send_event(
+			false,
+			root,
+			EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+			ClientMessageEvent::new(32, window, state, [1u32, fullscreen, 0, 1, 0]),
+		)
+		.unwrap();
+		conn.flush().unwrap();
+	}
+
+	/// A fullscreen game set to a resolution above the stream's (its settings
+	/// remember another client's) must keep that size and be fitted into the
+	/// stream. Holding its window at the output size showed only the top-left
+	/// part of each frame, so the settings needed to fix it were out of view,
+	/// and every part of the fitted game must stay reachable by the pointer.
+	/// A game set below the stream keeps filling the output.
+	#[test]
+	#[ignore = "needs a GPU render node and Xwayland"]
+	fn fullscreen_game_above_the_stream_resolution_is_fitted_not_cropped() {
+		const GAME_APP: u32 = 219990;
+		let (stop, handles, mut launched) = launch();
+		let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
+		let root = conn.setup().roots[screen_num].root;
+		let size = |window| {
+			let geometry = conn.get_geometry(window).unwrap().reply().unwrap();
+			(geometry.width, geometry.height)
+		};
+		let pointer = || {
+			let reply = conn.query_pointer(root).unwrap().reply().unwrap();
+			(reply.root_x, reply.root_y)
+		};
+		let move_to = |x: i16, y: i16| {
+			handles
+				.input
+				.send(crate::session::capture::input::CaptureInputEvent::MouseMoveAbsolute {
+					x,
+					y,
+					screen_width: WIDTH as i16,
+					screen_height: HEIGHT as i16,
+				})
+				.unwrap();
+		};
+		// An absolute move is mapped through the transform in effect when the
+		// compositor processes it, and that transform follows the game's
+		// committed buffer, which lands after its resize. A move sent in
+		// between is mapped by the previous size and not mapped again, so
+		// moves are resent until they land; a wrong transform never lands.
+		let moves_to = |output: (i16, i16), scene: (i16, i16)| {
+			wait_until(|| {
+				move_to(output.0, output.1);
+				pointer() == scene
+			})
+		};
+		let resize = |window, width: u32, height: u32| {
+			conn.configure_window(
+				window,
+				&x11rb::protocol::xproto::ConfigureWindowAux::new()
+					.width(width)
+					.height(height),
+			)
+			.unwrap();
+			conn.flush().unwrap();
+		};
+
+		let game = map_fullscreen(&conn, root, &[(b"STEAM_GAME", GAME_APP)]);
+		request_fullscreen(&conn, root, game);
+		assert!(wait_until(|| cardinal(&conn, root, b"_NET_ACTIVE_WINDOW") == Some(game)));
+
+		// 2560x1440 on the 1280x720 stream: kept, and fitted at 0.5.
+		resize(game, 2560, 1440);
+		assert!(
+			wait_until(|| size(game) == (2560, 1440)),
+			"the game was held at {:?} instead of its own 2560x1440",
+			size(game)
+		);
+		std::thread::sleep(std::time::Duration::from_millis(200));
+		assert_eq!(size(game), (2560, 1440), "the game was resized after focus settled");
+		assert!(
+			moves_to((640, 360), (1280, 720)),
+			"output (640, 360) maps to {:?}, not the game's center (1280, 720)",
+			pointer()
+		);
+		assert!(
+			moves_to((1270, 710), (2540, 1420)),
+			"output (1270, 710) maps to {:?}, not (2540, 1420) near the game's corner",
+			pointer()
+		);
+
+		assert_eq!(size(root), (2560, 1440), "Xwayland's screen does not cover the game");
+
+		// A wider aspect than the stream's: the screen keeps the stream's
+		// aspect, and the game is centered in it.
+		resize(game, 2560, 1080);
+		assert!(wait_until(|| size(game) == (2560, 1080)));
+		// Root coordinates: Smithay's XWM reparents the window into a frame.
+		let position = || {
+			let reply = conn.translate_coordinates(game, root, 0, 0).unwrap().reply().unwrap();
+			(reply.dst_x, reply.dst_y)
+		};
+		assert!(
+			wait_until(|| position() == (0, 180)),
+			"the game was placed at {:?}",
+			position()
+		);
+		assert_eq!(size(root), (2560, 1440));
+
+		// Settings changed back below the stream: the output size again.
+		resize(game, 640, 480);
+		assert!(
+			wait_until(|| size(game) == (WIDTH, HEIGHT)),
+			"a smaller game was left at {:?}",
+			size(game)
+		);
+		assert!(
+			wait_until(|| size(root) == (WIDTH, HEIGHT)),
+			"Xwayland's screen stayed at {:?}",
+			size(root)
+		);
+		assert!(
+			moves_to((1270, 710), (1270, 710)),
+			"input stayed scaled: {:?}",
+			pointer()
+		);
+		conn.destroy_window(game).unwrap();
+		conn.flush().unwrap();
+
+		// A game whose window is created above the stream size.
+		let game = conn.generate_id().unwrap();
+		conn.create_window(
+			x11rb::COPY_DEPTH_FROM_PARENT,
+			game,
+			root,
+			0,
+			0,
+			1920,
+			1080,
+			0,
+			WindowClass::INPUT_OUTPUT,
+			x11rb::COPY_FROM_PARENT,
+			&CreateWindowAux::new().background_pixel(0),
+		)
+		.unwrap();
+		set_cardinal(&conn, game, b"STEAM_GAME", GAME_APP);
+		conn.map_window(game).unwrap();
+		conn.flush().unwrap();
+		request_fullscreen(&conn, root, game);
+		assert!(wait_until(|| cardinal(&conn, root, b"_NET_ACTIVE_WINDOW") == Some(game)));
+		assert!(
+			wait_until(|| size(root) == (1920, 1080)),
+			"Xwayland's screen is {:?} for a 1920x1080 game",
+			size(root)
+		);
+		assert_eq!(size(game), (1920, 1080));
+
+		// A client resuming at the game's resolution streams it 1:1; the
+		// recorded size is dropped, so the game then follows the output.
+		let reconfigure = |launched: &mut super::LaunchedCompositor, width, height| {
+			tokio::runtime::Builder::new_current_thread()
+				.build()
+				.unwrap()
+				.block_on(launched.reconfigure(super::OutputMode {
+					width,
+					height,
+					refresh_rate: 60,
+					hdr: false,
+					capture_pacing: super::CapturePacing::Fixed,
+				}))
+				.expect("live reconfiguration");
+		};
+		reconfigure(&mut launched, 1920, 1080);
+		assert!(
+			wait_until(|| size(root) == (1920, 1080) && size(game) == (1920, 1080)),
+			"screen {:?} and game {:?} at the game's resolution",
+			size(root),
+			size(game)
+		);
+		assert!(
+			moves_to((1270, 710), (1270, 710)),
+			"input stayed scaled at the game's resolution: {:?}",
+			pointer()
+		);
+		reconfigure(&mut launched, 1280, 720);
+		assert!(
+			wait_until(|| size(root) == (WIDTH, HEIGHT) && size(game) == (WIDTH, HEIGHT)),
+			"screen {:?} and game {:?} did not follow the output",
+			size(root),
+			size(game)
+		);
+
+		drop(conn);
+		shut_down(stop);
+	}
+
+	/// A maximized Wine window overhangs the screen by its frame on every side,
+	/// as on Windows (2886x1926 for World of Warcraft on a 2880x1920 stream).
+	/// That is not a resolution above the stream: the window stays at the
+	/// output size (and exportable) and the screen does not grow. Once a game
+	/// above the stream has grown the screen, Wine maximizing it again to the
+	/// grown screen plus its frame must not grow the screen further.
+	#[test]
+	#[ignore = "needs a GPU render node and Xwayland"]
+	fn maximized_window_frame_overhang_keeps_the_stream_size() {
+		const GAME_APP: u32 = 219990;
+		let (stop, _handles, launched) = launch();
+		let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
+		let root = conn.setup().roots[screen_num].root;
+		let size = |window| {
+			let geometry = conn.get_geometry(window).unwrap().reply().unwrap();
+			(geometry.width, geometry.height)
+		};
+		let resize = |window, width: u32, height: u32| {
+			conn.configure_window(
+				window,
+				&x11rb::protocol::xproto::ConfigureWindowAux::new()
+					.width(width)
+					.height(height),
+			)
+			.unwrap();
+			conn.flush().unwrap();
+		};
+		let settle = || std::thread::sleep(std::time::Duration::from_millis(300));
+
+		let game = map_fullscreen(&conn, root, &[(b"STEAM_GAME", GAME_APP)]);
+		request_fullscreen(&conn, root, game);
+		assert!(wait_until(|| cardinal(&conn, root, b"_NET_ACTIVE_WINDOW") == Some(game)));
+
+		resize(game, u32::from(WIDTH) + 6, u32::from(HEIGHT) + 6);
+		settle();
+		assert_eq!(size(root), (WIDTH, HEIGHT), "a frame overhang grew the screen");
+		assert_eq!(size(game), (WIDTH, HEIGHT), "a frame overhang was kept");
+
+		// A real resolution above the stream grows the screen once...
+		resize(game, 2560, 1440);
+		assert!(wait_until(|| size(root) == (2560, 1440) && size(game) == (2560, 1440)));
+		// ...and maximizing to it plus a frame keeps it there.
+		resize(game, 2566, 1446);
+		settle();
+		assert_eq!(size(root), (2560, 1440), "the screen grew again for a frame overhang");
+		assert_eq!(size(game), (2560, 1440));
 
 		drop(conn);
 		shut_down(stop);
@@ -1708,6 +2416,403 @@ mod xwayland_tests {
 		shut_down(stop);
 	}
 
+	/// Wine's Wayland driver presents a game as a toplevel holding a
+	/// transparent ARGB placeholder (no opaque region) with the swapchain on a
+	/// desynchronized subsurface above it. The swapchain fills the output and
+	/// has no alpha channel, so it is the frame: exported directly rather than
+	/// composited for `transparent`/`subsurfaces`.
+	#[test]
+	#[ignore = "needs a GPU render node and Xwayland"]
+	fn wine_wayland_swapchain_subsurface_is_exported_directly() {
+		use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
+		use smithay::backend::allocator::{Allocator, Buffer, Fourcc, Modifier, dmabuf::AsDmabuf};
+		use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+		use wayland_client::protocol::{
+			wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
+		};
+		use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+			zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
+			zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+		};
+		use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+		#[derive(Default)]
+		struct Client {
+			globals: Vec<(u32, String, u32)>,
+			configure: Option<u32>,
+		}
+		impl wayland_client::Dispatch<wl_registry::WlRegistry, ()> for Client {
+			fn event(
+				state: &mut Self,
+				_: &wl_registry::WlRegistry,
+				event: wl_registry::Event,
+				_: &(),
+				_: &wayland_client::Connection,
+				_: &wayland_client::QueueHandle<Self>,
+			) {
+				if let wl_registry::Event::Global {
+					name,
+					interface,
+					version,
+				} = event
+				{
+					state.globals.push((name, interface, version));
+				}
+			}
+		}
+		impl wayland_client::Dispatch<xdg_wm_base::XdgWmBase, ()> for Client {
+			fn event(
+				_: &mut Self,
+				base: &xdg_wm_base::XdgWmBase,
+				event: xdg_wm_base::Event,
+				_: &(),
+				_: &wayland_client::Connection,
+				_: &wayland_client::QueueHandle<Self>,
+			) {
+				if let xdg_wm_base::Event::Ping { serial } = event {
+					base.pong(serial);
+				}
+			}
+		}
+		impl wayland_client::Dispatch<xdg_surface::XdgSurface, ()> for Client {
+			fn event(
+				state: &mut Self,
+				_: &xdg_surface::XdgSurface,
+				event: xdg_surface::Event,
+				_: &(),
+				_: &wayland_client::Connection,
+				_: &wayland_client::QueueHandle<Self>,
+			) {
+				if let xdg_surface::Event::Configure { serial } = event {
+					state.configure = Some(serial);
+				}
+			}
+		}
+		wayland_client::delegate_noop!(Client: ignore wl_compositor::WlCompositor);
+		wayland_client::delegate_noop!(Client: ignore wl_subcompositor::WlSubcompositor);
+		wayland_client::delegate_noop!(Client: ignore wl_subsurface::WlSubsurface);
+		wayland_client::delegate_noop!(Client: ignore wl_surface::WlSurface);
+		wayland_client::delegate_noop!(Client: ignore wl_shm::WlShm);
+		wayland_client::delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
+		wayland_client::delegate_noop!(Client: ignore wl_buffer::WlBuffer);
+		wayland_client::delegate_noop!(Client: ignore xdg_toplevel::XdgToplevel);
+		wayland_client::delegate_noop!(Client: ignore ZwpLinuxDmabufV1);
+		wayland_client::delegate_noop!(Client: ignore ZwpLinuxBufferParamsV1);
+
+		let stop = async_shutdown::ShutdownManager::new();
+		let (foreground, _) = tokio::sync::watch::channel(None);
+		let (compositor, handles) = Compositor::new(
+			CompositorConfig::default(),
+			CompositorContext {
+				width: WIDTH.into(),
+				height: HEIGHT.into(),
+				refresh_rate: 60,
+				hdr: false,
+				output_scale: 1.0,
+				log_stats: false,
+			},
+			stop.clone(),
+			foreground,
+		);
+		let launched = compositor.launch().expect("compositor launch");
+		let socket = std::path::Path::new(&std::env::var("XDG_RUNTIME_DIR").unwrap())
+			.join(&launched.ready().display.wayland_display);
+		let wayland =
+			wayland_client::Connection::from_socket(std::os::unix::net::UnixStream::connect(socket).unwrap()).unwrap();
+		let mut queue = wayland.new_event_queue();
+		let qh = queue.handle();
+		let registry = wayland.display().get_registry(&qh, ());
+		let mut client = Client::default();
+		queue.roundtrip(&mut client).unwrap();
+		let bind = |interface: &str, max: u32| {
+			let (name, _, version) = client
+				.globals
+				.iter()
+				.find(|(_, name, _)| name == interface)
+				.unwrap_or_else(|| panic!("{interface} is advertised"));
+			(*name, (*version).min(max))
+		};
+		let (name, version) = bind("wl_compositor", 4);
+		let wl_compositor: wl_compositor::WlCompositor = registry.bind(name, version, &qh, ());
+		let (name, version) = bind("wl_subcompositor", 1);
+		let subcompositor: wl_subcompositor::WlSubcompositor = registry.bind(name, version, &qh, ());
+		let (name, version) = bind("wl_shm", 1);
+		let shm: wl_shm::WlShm = registry.bind(name, version, &qh, ());
+		let (name, version) = bind("xdg_wm_base", 1);
+		let wm_base: xdg_wm_base::XdgWmBase = registry.bind(name, version, &qh, ());
+		let (name, version) = bind("zwp_linux_dmabuf_v1", 3);
+		let linux_dmabuf: ZwpLinuxDmabufV1 = registry.bind(name, version, &qh, ());
+
+		let (width, height) = (i32::from(WIDTH), i32::from(HEIGHT));
+		let toplevel_surface = wl_compositor.create_surface(&qh, ());
+		let xdg_surface = wm_base.get_xdg_surface(&toplevel_surface, &qh, ());
+		let toplevel = xdg_surface.get_toplevel(&qh, ());
+		toplevel_surface.commit();
+		while client.configure.is_none() {
+			queue.blocking_dispatch(&mut client).unwrap();
+		}
+		xdg_surface.ack_configure(client.configure.take().unwrap());
+		xdg_surface.set_window_geometry(0, 0, width, height);
+
+		// The placeholder: zero-filled (transparent) ARGB8888 shared memory.
+		let size = width * height * 4;
+		// SAFETY: memfd_create takes a NUL-terminated name and returns a new
+		// descriptor that the OwnedFd takes over.
+		let memfd = unsafe {
+			let fd = libc::memfd_create(c"placeholder".as_ptr(), libc::MFD_CLOEXEC);
+			assert!(fd >= 0);
+			OwnedFd::from_raw_fd(fd)
+		};
+		std::fs::File::from(memfd.try_clone().unwrap())
+			.set_len(size as u64)
+			.unwrap();
+		let pool = shm.create_pool(memfd.as_fd(), size, &qh, ());
+		let placeholder = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, &qh, ());
+		toplevel_surface.attach(Some(&placeholder), 0, 0);
+		toplevel_surface.damage_buffer(0, 0, width, height);
+		toplevel_surface.commit();
+
+		// The swapchain: an opaque-format DMA-BUF on a desynchronized subsurface.
+		let node = super::find_render_node(&None).unwrap();
+		let file = std::fs::OpenOptions::new().read(true).write(true).open(node).unwrap();
+		let mut allocator = GbmAllocator::new(GbmDevice::new(file).unwrap(), GbmBufferFlags::RENDERING);
+		let buffer = allocator
+			.create_buffer(WIDTH.into(), HEIGHT.into(), Fourcc::Xrgb8888, &[Modifier::Linear])
+			.unwrap();
+		let dmabuf = buffer.export().unwrap();
+		let params = linux_dmabuf.create_params(&qh, ());
+		let modifier: u64 = dmabuf.format().modifier.into();
+		for (index, ((handle, offset), stride)) in
+			dmabuf.handles().zip(dmabuf.offsets()).zip(dmabuf.strides()).enumerate()
+		{
+			params.add(
+				handle,
+				index as u32,
+				offset,
+				stride,
+				(modifier >> 32) as u32,
+				modifier as u32,
+			);
+		}
+		let swapchain = params.create_immed(
+			width,
+			height,
+			Fourcc::Xrgb8888 as u32,
+			zwp_linux_buffer_params_v1::Flags::empty(),
+			&qh,
+			(),
+		);
+		let game_surface = wl_compositor.create_surface(&qh, ());
+		let subsurface = subcompositor.get_subsurface(&game_surface, &toplevel_surface, &qh, ());
+		subsurface.set_desync();
+		subsurface.set_position(0, 0);
+		subsurface.place_above(&toplevel_surface);
+		toplevel_surface.commit();
+
+		let mut origins = Vec::new();
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+		while std::time::Instant::now() < deadline {
+			// Fresh swapchain content each round, like a running game.
+			game_surface.attach(Some(&swapchain), 0, 0);
+			game_surface.damage_buffer(0, 0, width, height);
+			game_surface.commit();
+			queue.roundtrip(&mut client).unwrap();
+			if let Ok(frame) = handles.frames.recv_timeout(std::time::Duration::from_millis(100)) {
+				frame.consumed.store(true, std::sync::atomic::Ordering::Release);
+				let origin = frame.origin;
+				drop(frame);
+				origins.push(origin);
+				if origin.path == crate::session::capture::frame::CapturePath::Direct {
+					break;
+				}
+			}
+		}
+		assert_eq!(
+			origins.last().map(|origin| origin.path),
+			Some(crate::session::capture::frame::CapturePath::Direct),
+			"the swapchain subsurface was not exported directly: {origins:?}"
+		);
+
+		drop((toplevel, subsurface, placeholder, pool, swapchain, params));
+		drop(wayland);
+		drop(dmabuf);
+		drop(buffer);
+		drop(allocator);
+		shut_down(stop);
+	}
+
+	/// A native toplevel that keeps its own size (a windowed app under Wine's
+	/// Wayland driver, which ignores a configure size without
+	/// maximized/fullscreen/tiled/resizing state) must not be answered with a
+	/// configure on every commit, while one that ignored only the initial size
+	/// (wlroots' wayland backend) still adopts the output size.
+	#[test]
+	#[ignore = "needs a GPU render node and Xwayland"]
+	fn toplevel_ignoring_the_configure_size_gets_bounded_configures() {
+		use std::os::fd::AsFd;
+		use wayland_client::protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface};
+		use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+		#[derive(Default)]
+		struct Client {
+			compositor: Option<wl_compositor::WlCompositor>,
+			shm: Option<wl_shm::WlShm>,
+			wm_base: Option<xdg_wm_base::XdgWmBase>,
+			configures: usize,
+			proposed: (i32, i32),
+			unacked: Option<u32>,
+		}
+		impl wayland_client::Dispatch<wl_registry::WlRegistry, ()> for Client {
+			fn event(
+				state: &mut Self,
+				registry: &wl_registry::WlRegistry,
+				event: wl_registry::Event,
+				_: &(),
+				_: &wayland_client::Connection,
+				qh: &wayland_client::QueueHandle<Self>,
+			) {
+				if let wl_registry::Event::Global { name, interface, .. } = event {
+					match interface.as_str() {
+						"wl_compositor" => state.compositor = Some(registry.bind(name, 4, qh, ())),
+						"wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
+						"xdg_wm_base" => state.wm_base = Some(registry.bind(name, 1, qh, ())),
+						_ => {},
+					}
+				}
+			}
+		}
+		impl wayland_client::Dispatch<xdg_wm_base::XdgWmBase, ()> for Client {
+			fn event(
+				_: &mut Self,
+				wm_base: &xdg_wm_base::XdgWmBase,
+				event: xdg_wm_base::Event,
+				_: &(),
+				_: &wayland_client::Connection,
+				_: &wayland_client::QueueHandle<Self>,
+			) {
+				if let xdg_wm_base::Event::Ping { serial } = event {
+					wm_base.pong(serial);
+				}
+			}
+		}
+		impl wayland_client::Dispatch<xdg_surface::XdgSurface, ()> for Client {
+			fn event(
+				state: &mut Self,
+				_: &xdg_surface::XdgSurface,
+				event: xdg_surface::Event,
+				_: &(),
+				_: &wayland_client::Connection,
+				_: &wayland_client::QueueHandle<Self>,
+			) {
+				if let xdg_surface::Event::Configure { serial } = event {
+					state.configures += 1;
+					state.unacked = Some(serial);
+				}
+			}
+		}
+		impl wayland_client::Dispatch<xdg_toplevel::XdgToplevel, ()> for Client {
+			fn event(
+				state: &mut Self,
+				_: &xdg_toplevel::XdgToplevel,
+				event: xdg_toplevel::Event,
+				_: &(),
+				_: &wayland_client::Connection,
+				_: &wayland_client::QueueHandle<Self>,
+			) {
+				if let xdg_toplevel::Event::Configure { width, height, .. } = event
+					&& width > 0
+					&& height > 0
+				{
+					state.proposed = (width, height);
+				}
+			}
+		}
+		wayland_client::delegate_noop!(Client: ignore wl_compositor::WlCompositor);
+		wayland_client::delegate_noop!(Client: ignore wl_surface::WlSurface);
+		wayland_client::delegate_noop!(Client: ignore wl_shm::WlShm);
+		wayland_client::delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
+		wayland_client::delegate_noop!(Client: ignore wl_buffer::WlBuffer);
+
+		const OWN: (i32, i32) = (1000, 600);
+		const COMMITS: usize = 100;
+		// Initial configure, the one answer to a mismatch, and a few
+		// focus/activation changes; the old storm sent one per commit.
+		const MAX_CONFIGURES: usize = 6;
+
+		let (stop, _handles, launched) = launch();
+		let socket = std::path::Path::new(&std::env::var("XDG_RUNTIME_DIR").unwrap())
+			.join(&launched.ready().display.wayland_display);
+		// Returns the configures received and the size of the last commit.
+		let run = |adopt_after_first: bool| -> (usize, (i32, i32)) {
+			let wayland =
+				wayland_client::Connection::from_socket(std::os::unix::net::UnixStream::connect(&socket).unwrap())
+					.unwrap();
+			let mut queue = wayland.new_event_queue();
+			let qh = queue.handle();
+			wayland.display().get_registry(&qh, ());
+			let mut client = Client::default();
+			queue.roundtrip(&mut client).unwrap();
+			let surface = client
+				.compositor
+				.as_ref()
+				.expect("wl_compositor")
+				.create_surface(&qh, ());
+			let xdg = client
+				.wm_base
+				.as_ref()
+				.expect("xdg_wm_base")
+				.get_xdg_surface(&surface, &qh, ());
+			let _toplevel = xdg.get_toplevel(&qh, ());
+			surface.commit();
+			queue.roundtrip(&mut client).unwrap();
+
+			let bytes = i32::from(WIDTH).max(OWN.0) * i32::from(HEIGHT).max(OWN.1) * 4;
+			let file = tempfile::tempfile().unwrap();
+			file.set_len(bytes as u64).unwrap();
+			let pool = client
+				.shm
+				.as_ref()
+				.expect("wl_shm")
+				.create_pool(file.as_fd(), bytes, &qh, ());
+			let mut buffer: Option<(wl_buffer::WlBuffer, (i32, i32))> = None;
+			let mut drawn = OWN;
+			for _ in 0..COMMITS {
+				if let Some(serial) = client.unacked.take() {
+					xdg.ack_configure(serial);
+				}
+				drawn = if adopt_after_first && client.configures > 1 {
+					client.proposed
+				} else {
+					OWN
+				};
+				if buffer.as_ref().is_none_or(|(_, size)| *size != drawn) {
+					let next = pool.create_buffer(0, drawn.0, drawn.1, drawn.0 * 4, wl_shm::Format::Argb8888, &qh, ());
+					buffer = Some((next, drawn));
+				}
+				surface.attach(buffer.as_ref().map(|(b, _)| b), 0, 0);
+				surface.damage(0, 0, drawn.0, drawn.1);
+				surface.commit();
+				queue.roundtrip(&mut client).unwrap();
+			}
+			(client.configures, drawn)
+		};
+
+		let (configures, drawn) = run(false);
+		assert_eq!(drawn, OWN);
+		assert!(
+			configures <= MAX_CONFIGURES,
+			"{configures} configures over {COMMITS} commits for a client that keeps its own size"
+		);
+		let (configures, drawn) = run(true);
+		assert_eq!(
+			drawn,
+			(i32::from(WIDTH), i32::from(HEIGHT)),
+			"a client that dropped the initial size adopts the output size"
+		);
+		assert!(configures <= MAX_CONFIGURES, "{configures} configures");
+		shut_down(stop);
+	}
+
 	#[allow(dead_code, unused_imports, non_upper_case_globals, clippy::all)]
 	mod input_method_client {
 		use wayland_client;
@@ -1865,5 +2970,163 @@ mod xwayland_tests {
 		drop(input_method);
 		drop(conn);
 		shut_down(stop);
+	}
+
+	/// A keyboard/mouse a sandboxed remapper creates through the uinput proxy
+	/// reaches the focused window through the seat. A key the remapper and the
+	/// client both hold stays down until the last of them lets go, and
+	/// removing the device releases what it held.
+	#[test]
+	#[ignore = "needs a GPU render node and Xwayland"]
+	fn sandbox_keyboard_and_pointer_reach_the_focused_window() {
+		use crate::session::capture::input::{
+			CaptureInputEvent, SandboxInputEvent, SandboxInputMessage, SandboxInputQueue,
+		};
+		use x11rb::protocol::Event;
+		use x11rb::protocol::xproto::{AutoRepeatMode, ChangeKeyboardControlAux, ChangeWindowAttributesAux};
+
+		// X keycode of evdev KEY_W (17 + 8).
+		const W: u8 = 25;
+		let (stop, handles, launched) = launch();
+		let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
+		let root = conn.setup().roots[screen_num].root;
+		// The test reads the X key state while W is held: no autorepeat.
+		conn.change_keyboard_control(&ChangeKeyboardControlAux::new().auto_repeat_mode(AutoRepeatMode::OFF))
+			.unwrap();
+		let game = map_fullscreen(&conn, root, &[(b"STEAM_GAME", 219990)]);
+		conn.change_window_attributes(
+			game,
+			&ChangeWindowAttributesAux::new()
+				.event_mask(EventMask::KEY_PRESS | EventMask::BUTTON_PRESS | EventMask::POINTER_MOTION),
+		)
+		.unwrap();
+		conn.flush().unwrap();
+		assert!(wait_until(
+			|| conn.get_input_focus().unwrap().reply().unwrap().focus == game
+		));
+		let w_down = || {
+			let keys = conn.query_keymap().unwrap().reply().unwrap().keys;
+			keys[usize::from(W / 8)] & (1 << (W % 8)) != 0
+		};
+		let queue = SandboxInputQueue::default();
+		let deliver = |message| {
+			if queue.push(message) {
+				handles
+					.input
+					.send(CaptureInputEvent::SandboxInputReady(queue.clone()))
+					.unwrap();
+			}
+		};
+
+		deliver(SandboxInputMessage::Frame {
+			device: 1,
+			events: vec![
+				SandboxInputEvent::Key {
+					code: 17,
+					pressed: true,
+				},
+				SandboxInputEvent::Relative { dx: 40, dy: 20 },
+				SandboxInputEvent::Button {
+					code: 0x110,
+					pressed: true,
+				},
+				SandboxInputEvent::Button {
+					code: 0x110,
+					pressed: false,
+				},
+				SandboxInputEvent::Scroll {
+					horizontal: false,
+					amount: -120,
+				},
+			],
+		});
+		let (mut pressed, mut motion, mut buttons) = (Vec::new(), false, Vec::new());
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+		while std::time::Instant::now() < deadline && !(pressed.contains(&W) && motion && buttons.len() >= 2) {
+			match conn.poll_for_event().unwrap() {
+				Some(Event::KeyPress(press)) => pressed.push(press.detail),
+				Some(Event::MotionNotify(_)) => motion = true,
+				Some(Event::ButtonPress(press)) => buttons.push(press.detail),
+				Some(_) => {},
+				None => std::thread::sleep(std::time::Duration::from_millis(10)),
+			}
+		}
+		assert!(
+			pressed.contains(&W),
+			"the sandbox key press reaches the window: {pressed:?}"
+		);
+		assert!(motion, "relative motion reaches the window");
+		// Left button, then scroll down (X button 5).
+		assert_eq!(buttons, [1, 5], "button and wheel reach the window");
+		assert!(wait_until(w_down));
+
+		// The client presses and releases the same key: the sandbox still holds it.
+		handles.input.send(CaptureInputEvent::KeyDown { keycode: 17 }).unwrap();
+		handles.input.send(CaptureInputEvent::KeyUp { keycode: 17 }).unwrap();
+		std::thread::sleep(std::time::Duration::from_millis(300));
+		assert!(w_down(), "a key still held by the sandbox device stays down");
+
+		// The remapper goes away (killed, device destroyed): its key is released.
+		deliver(SandboxInputMessage::Removed { device: 1 });
+		assert!(wait_until(|| !w_down()), "removing the device releases its key");
+		drop(conn);
+		shut_down(stop);
+	}
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+	use super::{HostKeymap, KeyboardConfig};
+
+	fn host() -> HostKeymap {
+		HostKeymap {
+			layout: "de".to_string(),
+			variant: "nodeadkeys".to_string(),
+			model: "pc105".to_string(),
+			options: "caps:escape".to_string(),
+		}
+	}
+
+	#[test]
+	fn a_configured_layout_ignores_the_host() {
+		let config = KeyboardConfig {
+			layout: "fr".to_string(),
+			..KeyboardConfig::default()
+		};
+		assert_eq!(config.with_host_keymap(Some(&host())), config);
+	}
+
+	#[test]
+	fn an_empty_layout_takes_the_host_keymap() {
+		let resolved = KeyboardConfig::default().with_host_keymap(Some(&host()));
+		assert_eq!(
+			resolved,
+			KeyboardConfig {
+				layout: "de".to_string(),
+				variant: "nodeadkeys".to_string(),
+				model: "pc105".to_string(),
+				options: Some("caps:escape".to_string()),
+			}
+		);
+	}
+
+	#[test]
+	fn configured_fields_win_over_the_host() {
+		let config = KeyboardConfig {
+			variant: "neo".to_string(),
+			options: Some(String::new()),
+			..KeyboardConfig::default()
+		};
+		let resolved = config.with_host_keymap(Some(&host()));
+		assert_eq!(resolved.layout, "de");
+		assert_eq!(resolved.variant, "neo");
+		assert_eq!(resolved.options, Some(String::new()));
+	}
+
+	#[test]
+	fn no_host_layout_falls_back_to_us() {
+		assert_eq!(KeyboardConfig::default().with_host_keymap(None).layout, "us");
+		let empty = HostKeymap::default();
+		assert_eq!(KeyboardConfig::default().with_host_keymap(Some(&empty)).layout, "us");
 	}
 }

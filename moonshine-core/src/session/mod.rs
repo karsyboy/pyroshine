@@ -34,6 +34,7 @@ use self::stream::video::VideoStreamConfig;
 
 pub mod application;
 pub mod authorization;
+pub mod browser;
 pub(crate) mod capture;
 pub mod compositor;
 pub mod failure;
@@ -60,20 +61,57 @@ pub(crate) const APP_LAUNCH_HTTP_TIMEOUT_SECS: u64 = 60;
 /// session's teardown has stopped this unit.
 const APPLICATION_UNIT_NAME: &str = "moonshine-session.service";
 
-/// The application unit name: `moonshine-session.service`, or
+/// The unit name a process uses when `MOONSHINE_APPLICATION_UNIT` is unset;
+/// see [`use_default_application_unit`].
+static DEFAULT_UNIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Make `name` this process's application unit when `MOONSHINE_APPLICATION_UNIT`
+/// does not name one. A second session manager on the account (the benchmark)
+/// calls this before its first session: starting a session stops a leftover
+/// unit of the same name and replaces the PulseAudio socket, which would end a
+/// live server's session. Returns false (and changes nothing) for an invalid
+/// name, or once the name is in use.
+pub fn use_default_application_unit(name: &'static str) -> bool {
+	valid_application_unit_name(name) && DEFAULT_UNIT.set(name).is_ok()
+}
+
+/// The application unit name: `moonshine-session.service`, the process's
+/// default (see [`use_default_application_unit`]), or
 /// `MOONSHINE_APPLICATION_UNIT` for a benchmark or test instance that must not
 /// replace a live service's session on the same account. An invalid override
 /// is ignored with a warning.
 pub fn application_unit_name() -> &'static str {
 	static NAME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-	NAME.get_or_init(|| match std::env::var("MOONSHINE_APPLICATION_UNIT") {
-		Ok(name) if valid_application_unit_name(&name) => Box::leak(name.into_boxed_str()),
-		Ok(name) => {
-			tracing::warn!(name, "Ignoring invalid MOONSHINE_APPLICATION_UNIT");
-			APPLICATION_UNIT_NAME
-		},
-		Err(_) => APPLICATION_UNIT_NAME,
+	NAME.get_or_init(|| {
+		let default = *DEFAULT_UNIT.get_or_init(|| APPLICATION_UNIT_NAME);
+		match std::env::var("MOONSHINE_APPLICATION_UNIT") {
+			Ok(name) if valid_application_unit_name(&name) => Box::leak(name.into_boxed_str()),
+			Ok(name) => {
+				tracing::warn!(name, "Ignoring invalid MOONSHINE_APPLICATION_UNIT");
+				default
+			},
+			Err(_) => default,
+		}
 	})
+}
+
+/// Whether this process's application sandbox (see [`application_unit_name`]) still runs.
+pub fn application_running() -> bool {
+	crate::sandbox::is_running(application_unit_name())
+}
+
+/// The `$XDG_RUNTIME_DIR` subdirectory of the sessions' PulseAudio socket:
+/// `moonshine` for the server's unit, else the application unit's stem, so a
+/// benchmark or test instance does not replace the server's socket.
+pub fn pulse_runtime_subdir() -> &'static str {
+	pulse_subdir_for(application_unit_name())
+}
+
+fn pulse_subdir_for(unit: &str) -> &str {
+	if unit == APPLICATION_UNIT_NAME {
+		return "moonshine";
+	}
+	unit.strip_suffix(".service").unwrap_or(unit)
 }
 
 fn valid_application_unit_name(name: &str) -> bool {
@@ -157,6 +195,10 @@ pub struct SessionContext {
 	/// The launching client asked for VRR presentation (`clientVrrRequested`).
 	/// Carried by its authorization generation, like a resume's request.
 	pub vrr_requested: bool,
+
+	/// The browser that launched the session from the web interface, instead of a network
+	/// client (see `session::browser`). Carried by its authorization generation.
+	pub browser: Option<std::sync::Arc<browser::BrowserEndpoint>>,
 }
 
 /// Session-level values carried by the authenticated HTTP `/resume` request.
@@ -172,6 +214,8 @@ pub(crate) struct ResumeRequest {
 	pub audio_channel_mask: Option<u32>,
 	/// `clientVrrRequested`; absent means not requested by this client.
 	pub vrr_requested: bool,
+	/// A browser resumes the session from the web interface.
+	pub browser: Option<std::sync::Arc<browser::BrowserEndpoint>>,
 }
 
 /// Configuration and shared channels used to build production sessions.
@@ -188,11 +232,15 @@ pub(crate) struct SystemSession {
 	pub(crate) stream_timeout: u64,
 	pub(crate) inhibit_sleep: bool,
 	pub(crate) stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
+	/// Totals of the client's FEC reports, for management telemetry.
+	pub(crate) counters: std::sync::Arc<stream::counters::StreamCounters>,
 	pub(crate) presence_tx: std::sync::Arc<watch::Sender<status::ClientPresence>>,
 	/// Shares the video UDP port with bandwidth calibration runs.
 	pub(crate) video_port: crate::calibration::VideoPortArbiter,
 	/// `[frame_limit]`, applied when an application launches.
 	pub(crate) frame_limit: frame_limit::FrameLimitConfig,
+	/// `[sandbox]`, for each application.
+	pub(crate) sandbox: crate::sandbox::SandboxConfig,
 }
 
 impl SessionBackend for SystemSession {
@@ -229,13 +277,14 @@ impl SessionBackend for SystemSession {
 			stop,
 			cause,
 			self.stats_tx.clone(),
+			self.counters.clone(),
 			foreground_tx,
 		)
 		.await
 	}
 
 	async fn launch(&self, session: InitializedSession) -> Result<LaunchedSession, SessionFailure> {
-		session.launch(&self.frame_limit).await
+		session.launch(&self.frame_limit, &self.sandbox).await
 	}
 
 	async fn start(
@@ -350,6 +399,8 @@ fn stream_setup_failure(stream: &str, port: u16) -> SessionFailure {
 
 /// Initialized session state — components created, capture and app not yet started.
 pub(crate) struct InitializedSession {
+	/// Game Mode: the compositor's input channel, for the sandbox's uinput relay.
+	seat_input: Option<calloop::channel::Sender<capture::input::CaptureInputEvent>>,
 	context: SessionContext,
 	capture: CaptureSource,
 	audio_stream: AudioStream,
@@ -372,6 +423,7 @@ impl InitializedSession {
 		stop: ShutdownManager<SessionShutdownReason>,
 		cause: StopCauseSlot,
 		stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
+		counters: std::sync::Arc<stream::counters::StreamCounters>,
 		foreground_tx: watch::Sender<Option<moonshine_management::dto::ForegroundApplication>>,
 	) -> Result<Self, SessionFailure> {
 		// Create HDR metadata watch channel.
@@ -400,7 +452,8 @@ impl InitializedSession {
 		};
 		let audio = AudioStream::new(audio_config, address.clone(), audio_source, stop.clone())
 			.await
-			.map_err(|()| stream_setup_failure("audio", audio_port))?;
+			.map_err(|()| stream_setup_failure("audio", audio_port))?
+			.with_counters(counters.clone());
 		let video_stream = VideoStream::new(
 			video_config.clone(),
 			address.clone(),
@@ -408,14 +461,23 @@ impl InitializedSession {
 			hdr_metadata_tx,
 			stop.clone(),
 			stats_tx,
+			counters,
 			cause.clone(),
 		)
 		.await
 		.map_err(|()| stream_setup_failure("video", video_port))?;
-		let control_stream = ControlStream::new(control_config, address, endpoints.input, stop.clone())
+		// Game Mode's pads go to the application's sandbox; Desktop Mode's to the desktop.
+		let device_tag = context
+			.application
+			.mode
+			.is_game()
+			.then(|| crate::sandbox::device_tag(pulse_runtime_subdir()));
+		let seat_input = context.application.mode.is_game().then(|| endpoints.input.clone());
+		let control_stream = ControlStream::new(control_config, address, endpoints.input, device_tag, stop.clone())
 			.map_err(|()| stream_setup_failure("control", control_port))?;
 
 		Ok(Self {
+			seat_input,
 			context,
 			capture,
 			audio_stream: audio,
@@ -434,8 +496,10 @@ impl InitializedSession {
 	pub(crate) async fn launch(
 		self,
 		frame_limit: &frame_limit::FrameLimitConfig,
+		sandbox: &crate::sandbox::SandboxConfig,
 	) -> Result<LaunchedSession, SessionFailure> {
 		let Self {
+			seat_input,
 			context,
 			capture,
 			audio_stream: mut audio,
@@ -484,7 +548,10 @@ impl InitializedSession {
 		let application = Application::spawn(
 			context.application.clone(),
 			ApplicationContext {
+				seat_input,
 				unit_name: application_unit_name().to_string(),
+				session_name: pulse_runtime_subdir().to_string(),
+				sandbox: sandbox.clone(),
 				pulse_socket_path,
 				xdisplay: display.xdisplay,
 				wayland_display: display.wayland_display.clone(),
@@ -754,5 +821,10 @@ mod unit_name_tests {
 		] {
 			assert!(!super::valid_application_unit_name(name), "{name}");
 		}
+	}
+	#[test]
+	fn other_units_get_their_own_pulse_directory() {
+		assert_eq!(super::pulse_subdir_for("moonshine-session.service"), "moonshine");
+		assert_eq!(super::pulse_subdir_for("moonshine-bench.service"), "moonshine-bench");
 	}
 }

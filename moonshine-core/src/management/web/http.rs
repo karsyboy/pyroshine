@@ -40,6 +40,7 @@ pub(crate) fn body(bytes: impl Into<Bytes>) -> Body {
 /// Host names browsers may use. Checking `Host` defeats DNS rebinding: a
 /// page from an attacker's domain that resolves to this host still sends its
 /// own name, which is not listed.
+#[derive(Clone)]
 pub(crate) struct Hosts {
 	port: u16,
 	/// The machine's own names, accepted when the listener is reachable from
@@ -358,9 +359,11 @@ fn secure(response: &mut Response<Body>, api: bool) {
 	headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
 	headers.insert("cross-origin-opener-policy", HeaderValue::from_static("same-origin"));
 	headers.insert("cross-origin-resource-policy", HeaderValue::from_static("same-origin"));
+	// The Play page may send this browser's microphone to the session; nothing framed or from
+	// another origin may (the page is never framed, see the CSP).
 	headers.insert(
 		"permissions-policy",
-		HeaderValue::from_static("camera=(), microphone=(), geolocation=(), interest-cohort=()"),
+		HeaderValue::from_static("camera=(), microphone=(self), geolocation=(), interest-cohort=()"),
 	);
 	if api && !headers.contains_key(header::CACHE_CONTROL) {
 		headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

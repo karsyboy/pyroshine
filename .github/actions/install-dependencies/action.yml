@@ -11,11 +11,8 @@ runs:
           clang \
           cmake \
           dbus \
-          libc++-dev \
-          libc++abi-dev \
           libclang-dev \
           libdrm-dev \
-          libevdev-dev \
           libgbm-dev \
           libopus-dev \
           libpipewire-0.3-dev \
@@ -23,6 +20,5 @@ runs:
           libpulse-dev \
           libwayland-dev \
           libxkbcommon-dev \
-          patchelf \
           pkg-config
       shell: bash

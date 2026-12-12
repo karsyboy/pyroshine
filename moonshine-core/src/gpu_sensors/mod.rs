@@ -271,7 +271,13 @@ pub(crate) fn process_cgroup(pid: &str) -> Option<String> {
 /// dedicated systemd service (XWayland and helpers included), otherwise the
 /// process itself and its children.
 pub(crate) fn own_processes() -> Vec<u32> {
-	if let Some(cgroup) = process_cgroup("self").filter(|cgroup| cgroup.ends_with(".service")) {
+	// With `Delegate=yes` and `DelegateSubgroup=main`, Pyroshine runs in the service's `main`
+	// subgroup, and the applications' sandboxes get cgroups below it.
+	let service = process_cgroup("self").map(|cgroup| match cgroup.strip_suffix("/main") {
+		Some(parent) if parent.ends_with(".service") => parent.to_string(),
+		_ => cgroup,
+	});
+	if let Some(cgroup) = service.filter(|cgroup| cgroup.ends_with(".service")) {
 		let pids = cgroup_pids(&cgroup);
 		if !pids.is_empty() {
 			return pids;

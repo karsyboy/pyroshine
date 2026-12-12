@@ -1,7 +1,7 @@
 {
   "name": "pyroshine-web",
   "private": true,
-  "version": "0.18.7",
+  "version": "0.23.1",
   "description": "Pyroshine web management interface: pairing, clients, dashboard, settings, history and diagnostics",
   "license": "BSD-2-Clause",
   "type": "module",
@@ -15,7 +15,6 @@
   "dependencies": {
     "@emotion/react": "11.14.0",
     "@emotion/styled": "11.14.1",
-    "@fontsource/roboto": "5.3.0",
     "@mui/icons-material": "9.4.0",
     "@mui/material": "9.4.0",
     "react": "19.3.0",

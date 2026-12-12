@@ -1,8 +1,9 @@
 # Pyroshine web interface
 
 The management interface for a running Pyroshine server: sign-in, pairing,
-paired clients, applications, settings, the stream dashboard, session
-history, diagnostics, updates and maintenance. User documentation is in
+the stream on Home, Play in the browser, paired clients, applications,
+settings (with updates and maintenance) and logs (diagnostics and session
+history). User documentation is in
 [Web interface and tray](../docs/MANAGEMENT.md); the design is described in
 [Architecture](../docs/ARCHITECTURE.md#management).
 
@@ -81,17 +82,17 @@ desktop environment and client used.
 1. **First run (headless).** On a host without a desktop session, start the
    service and run `pyroshine web setup` over SSH. Through `ssh -L
    47990:127.0.0.1:47990`, open the page on another computer, enter the code
-   and a password: the dashboard appears. Without signing in, every page and
+   and a password: **Home** appears. Without signing in, every page and
    `/api/v1/overview` refuse access; another local user's `curl` gets 401.
 2. **Pairing.** Pair a Moonlight client from **Clients**: the request appears
    live, entering its PIN pairs it and it is listed; a wrong PIN fails on both
    sides; **Reject** ends the request; restarting pairing in Moonlight replaces
    the shown request. Revoke the client: it can no longer connect.
-3. **Streaming state.** Start a stream: the dashboard matches the application,
+3. **Streaming state.** Start a stream: **Home** matches the application,
    mode, codec, HDR and audio Moonlight negotiated, with statistics about once
    per second. Disconnect and resume Moonlight: "Client disconnected", then
    streaming again. **End Session** returns to idle through the normal teardown.
-   The session appears in **History** with its reconnect and stop.
+   The session appears in **Logs → Session history** with its reconnect and stop.
 4. **Settings.** Edit a commented `config.toml` and save: only the edited
    settings change, invalid values are refused, an external edit before saving
    reports a conflict, and the restart notice appears. **Restart now** (confirm)
@@ -102,7 +103,7 @@ desktop environment and client used.
    Restart the service: the page shows it is reconnecting and recovers on its
    own, still signed in. Sign out in one tab: the other returns to sign-in.
 6. **Desktop tray (KDE Plasma Wayland).** Log in: exactly one tray icon appears
-   (plain logo). Left-click opens the dashboard in the default browser, focused.
+   (plain logo). Left-click opens **Home** in the default browser, focused.
    A pairing request turns the icon indigo and shows one notification (a
    retrying client updates it); clicking it opens that request. Streaming shows
    the green badge, a disconnected client the amber one; **End Session** works

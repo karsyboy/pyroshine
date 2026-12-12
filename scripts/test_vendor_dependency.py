@@ -105,29 +105,6 @@ class VendorDependencyTests(unittest.TestCase):
         (self.vendor / "shader/file").chmod(0o755)
         self.run_vendor("--check", success=False)
 
-    def test_inputtino_public_and_native_pins_must_agree(self):
-        repository = "https://github.com/games-on-whales/inputtino"
-        native = self.root / "vendor/inputtino/bindings/rust/inputtino-sys"
-        native.mkdir(parents=True)
-        (native / "Cargo.toml").write_text('[package]\nname = "inputtino-sys"\nversion = "0.1.0"\n')
-        patches = self.root / "vendor/inputtino-patches"
-        patches.mkdir()
-        (patches / "UPSTREAM").write_text(f"commit {self.commit}\ndescribe base\n")
-        (self.root / "Cargo.toml").write_text(
-            f'[patch."{repository}"]\ninputtino-sys = {{ path = "vendor/inputtino/bindings/rust/inputtino-sys" }}\n')
-        core = self.root / "moonshine-core/Cargo.toml"
-        core.write_text(f'[dependencies]\ninputtino = {{ git = "{repository}", rev = "{self.commit}" }}\n')
-        (self.root / "Cargo.lock").write_text(
-            f'[[package]]\nname = "inputtino"\nversion = "0.1.0"\n'
-            f'source = "git+{repository}?rev={self.commit}#{self.commit}"\n'
-            '[[package]]\nname = "inputtino-sys"\nversion = "0.1.0"\n')
-        command = ["python3", str(self.root / "scripts/check-vendor-pins.py"), "inputtino"]
-        subprocess.run(command, check=True, capture_output=True)
-        core.write_text(core.read_text().replace(self.commit, "f" * 40))
-        result = subprocess.run(command, capture_output=True, text=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("same revision", result.stderr)
-
     def test_applies_numbered_patches_in_order(self):
         self.add_patch()
         (self.upstream / "src/file").write_text("patched\n")

@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 
+use crate::healthcheck::{CODEC_PYROWAVE, CODEC_PYROWAVE_444};
 use crate::{
 	ShutdownReason,
 	app_scanner::Library,
@@ -30,6 +31,7 @@ use crate::{
 		application::SessionMode,
 		failure::{Problem, SessionFailure},
 		frame_limit::{FrameLimitConfig, FrameLimitMode},
+		keys::RtspKeyError,
 		manager::{LiveBitrateRefusal, SessionManager},
 		negotiation::{self, DisplayMode},
 		stream::video::rate::{RateState, RateUpdate},
@@ -42,7 +44,7 @@ use self::pairing::handle_pair_request;
 use super::session::stream::audio::AudioChannels;
 
 mod bandwidth;
-pub(crate) use bandwidth::routed_link_mbps;
+pub(crate) use bandwidth::{routed_interface, routed_link_mbps};
 #[cfg(test)]
 mod bandwidth_tests;
 mod pairing;
@@ -94,6 +96,7 @@ pub struct Webserver {
 	probe_slots: std::sync::Arc<tokio::sync::Semaphore>,
 	name: String,
 	rtsp_port: u16,
+	encryption_policy: crate::session::stream::encryption::EncryptionPolicy,
 	webserver_config: WebserverConfig,
 	/// The application catalog. Each request reads the snapshot current when
 	/// it starts; a refresh never changes a request (or a session) in flight.
@@ -148,6 +151,7 @@ impl Webserver {
 		name: String,
 		address: String,
 		rtsp_port: u16,
+		encryption_policy: crate::session::stream::encryption::EncryptionPolicy,
 		webserver_config: WebserverConfig,
 		library: Library,
 		supported_codecs: u32,
@@ -164,6 +168,7 @@ impl Webserver {
 			probe_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
 			name,
 			rtsp_port,
+			encryption_policy,
 			webserver_config,
 			library,
 			unique_id,
@@ -403,7 +408,6 @@ impl Webserver {
 			match (request.method(), request.uri().path()) {
 				(&Method::GET, "/serverinfo") => {
 					self.server_info(
-						params,
 						local_address,
 						peer_address,
 						mac_address,
@@ -416,7 +420,7 @@ impl Webserver {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint, peer_address.ip()) {
 						return Ok(resp.map(BodyExt::boxed_unsync));
 					}
-					if self.supported_codecs & 0x01800000 == 0 {
+					if self.supported_codecs & (CODEC_PYROWAVE | CODEC_PYROWAVE_444) == 0 {
 						return Ok(not_found().map(BodyExt::boxed_unsync));
 					}
 					// Explicit calibration is unavailable during a session so a
@@ -451,6 +455,8 @@ impl Webserver {
 						);
 					}
 					let link = crate::calibration::host_link_mbps(local_address, peer_address.ip());
+					let video_encryption = self.encryption_policy.mode_for(peer_address.ip())
+						!= crate::session::stream::encryption::EncryptionMode::Never;
 					match self
 						.session_manager
 						.calibration()
@@ -459,6 +465,7 @@ impl Webserver {
 							peer_cert_fingerprint.as_deref().unwrap_or_default(),
 							peer_address,
 							link,
+							video_encryption,
 						)
 						.await
 					{
@@ -552,7 +559,6 @@ impl Webserver {
 			match (request.method(), request.uri().path()) {
 				(&Method::GET, "/serverinfo") => {
 					self.server_info(
-						params,
 						local_address,
 						peer_address,
 						mac_address,
@@ -664,7 +670,6 @@ impl Webserver {
 
 	async fn server_info(
 		&self,
-		params: HashMap<String, String>,
 		local_address: Option<SocketAddr>,
 		peer_address: SocketAddr,
 		mac_address: Option<String>,
@@ -681,14 +686,6 @@ impl Webserver {
 		};
 
 		// Seems we should only say we paired when using HTTPS.
-		let paired = if https {
-			match params.get("uniqueid") {
-				Some(unique_id) if self.client_manager.is_paired(unique_id.clone()).unwrap_or(false) => "1",
-				Some(_) | None => "0",
-			}
-		} else {
-			"0"
-		};
 
 		let local_ip = local_address.map(|addr| addr.ip().to_string()).unwrap_or_default();
 
@@ -697,28 +694,30 @@ impl Webserver {
 		response += &format!("<hostname>{}</hostname>", escape_xml(&self.name));
 		response += &format!("<appversion>{}</appversion>", SERVERINFO_APP_VERSION);
 		response += &format!("<GfeVersion>{}</GfeVersion>", SERVERINFO_GFE_VERSION);
+		// Only HTTPS carries the client certificate, which is what pairing
+		// registers. The `uniqueid` parameter is not unique: Moonlight clients
+		// all send the same one, so it cannot say whether this client is paired
+		// (upstream Moonshine 060b074).
+		let paired_peer = https
+			&& peer_cert_fingerprint.is_some_and(|fp| {
+				self.verify_paired_client(&Some(fp.clone()), peer_address.ip())
+					.is_none()
+			});
+		let paired = if paired_peer { "1" } else { "0" };
 		response += &format!("<uniqueid>{}</uniqueid>", self.unique_id);
 		response += &format!("<HttpsPort>{}</HttpsPort>", self.webserver_config.port_https);
 		response += &format!("<ExternalPort>{}</ExternalPort>", self.webserver_config.port);
 		response += &format!("<mac>{}</mac>", mac_address.unwrap_or("".to_string()));
 		response += "<MaxLumaPixelsHEVC>1869449984</MaxLumaPixelsHEVC>"; // TODO: Check if HEVC is supported, set this to 0 if it is not.
 		response += &format!("<LocalIP>{}</LocalIP>", escape_xml(local_ip));
-		// HDR444 alias for record clients; native orthogonal HDR bit remains.
-		let server_codec_mode_support = self.supported_codecs
-			| if self.supported_codecs & 0x03000000 == 0x03000000 {
-				0x04000000
-			} else {
-				0
-			};
+		// PyroWave's current bits, plus its legacy bits (and the record HDR444
+		// alias) for clients from before the 2026-11 move.
+		let server_codec_mode_support =
+			self.supported_codecs | crate::healthcheck::legacy_pyrowave_modes(self.supported_codecs);
 		response += &format!(
 			"<ServerCodecModeSupport>{}</ServerCodecModeSupport>",
 			server_codec_mode_support
 		);
-		let paired_peer = https
-			&& peer_cert_fingerprint.is_some_and(|fp| {
-				self.verify_paired_client(&Some(fp.clone()), peer_address.ip())
-					.is_none()
-			});
 		if paired_peer {
 			// UDP calibration works for every codec; clients without it ignore these.
 			response += &format!(
@@ -727,7 +726,7 @@ impl Webserver {
 				crate::calibration::plan::MAX_RATE_KBPS
 			);
 		}
-		if paired_peer && self.supported_codecs & 0x01800000 != 0 {
+		if paired_peer && self.supported_codecs & (CODEC_PYROWAVE | CODEC_PYROWAVE_444) != 0 {
 			let speed = local_address
 				.map(|a| bandwidth::routed_link_mbps(a.ip(), peer_address.ip()))
 				.unwrap_or(0);
@@ -832,6 +831,42 @@ impl Webserver {
 		xml_error(503, &failure.client_message())
 	}
 
+	/// Sunshine uses encrypted RTSP whenever the client advertises corever >= 1,
+	/// independently of the audio/video policy. Mandatory mode rejects legacy
+	/// clients before launching an app, changing keys or replacing a session.
+	fn rtsp_encryption(&self, params: &HashMap<String, String>, peer: SocketAddr) -> Result<bool, (u16, &'static str)> {
+		use crate::session::stream::encryption::EncryptionMode;
+		let corever = params
+			.get("corever")
+			.map(|value| value.parse::<u32>())
+			.transpose()
+			.map_err(|_| (400, "Invalid corever in launch/resume request"))?
+			.unwrap_or(0);
+		let encrypted = corever >= 1;
+		if !encrypted && self.encryption_policy.mode_for(peer.ip()) == EncryptionMode::Mandatory {
+			return Err((
+				403,
+				"Encryption is mandatory for this host but unsupported by the client",
+			));
+		}
+		Ok(encrypted)
+	}
+
+	/// Admission is independent of the media policy: even a LAN mode-0
+	/// client negotiating encrypted RTSP must supply a fresh key.
+	async fn reserve_rtsp_key(&self, keys: &SessionKeyData) -> Result<(), (u16, &'static str)> {
+		self.session_manager
+			.reserve_rtsp_key(keys)
+			.await
+			.map_err(|error| match error {
+				RtspKeyError::Reused => (
+					400,
+					"Encrypted RTSP requires a fresh session key; reconnect with a new key",
+				),
+				RtspKeyError::NotReserved => (500, "Internal encrypted RTSP key admission error"),
+			})
+	}
+
 	async fn launch(
 		&self,
 		mut params: HashMap<String, String>,
@@ -878,8 +913,12 @@ impl Webserver {
 			},
 		};
 
+		let encrypted_rtsp = match self.rtsp_encryption(&params, peer_address) {
+			Ok(encrypted) => encrypted,
+			Err((code, message)) => return xml_error(code, message),
+		};
 		let keys = match request_keys(&mut params, "launch") {
-			Ok(keys) => keys,
+			Ok(keys) => keys.with_rtsp_encryption(encrypted_rtsp),
 			Err(message) => {
 				tracing::warn!("{message}");
 				return xml_error(400, &message);
@@ -929,7 +968,7 @@ impl Webserver {
 		// by repeating the request (Vibepollo's protocol, which Nightjar follows
 		// instead of cancelling first). Other clients cancel first and never
 		// reach this; without confirmation the launch reports the session.
-		if let Some(running) = self.session_manager.session_view().await
+		let replacement = if let Some(running) = self.session_manager.session_view().await
 			&& running.application_id != application_id
 			&& let Some(client) = client_identity.as_deref()
 		{
@@ -947,17 +986,23 @@ impl Webserver {
 				);
 				return xml_error(410, REPLACEMENT_CONFIRMATION);
 			}
+			Some(running.application_id)
+		} else {
+			None
+		};
+
+		// Do not consume a key on the initial replacement prompt. Once the
+		// request is complete, reject stale keys before stopping the old app.
+		if let Err((code, message)) = self.reserve_rtsp_key(&keys).await {
+			return xml_error(code, message);
+		}
+		if let Some(running) = replacement {
 			tracing::info!(
-				running = running.application_id,
+				running,
 				requested = application_id,
 				"Client confirmed replacing the running application"
 			);
-			if self
-				.session_manager
-				.stop_session_if_application(running.application_id)
-				.await
-				.is_err()
-			{
+			if self.session_manager.stop_session_if_application(running).await.is_err() {
 				return xml_error(503, "Failed to stop the running application");
 			}
 		}
@@ -984,6 +1029,7 @@ impl Webserver {
 				client_ip: peer_address.ip(),
 				client_identity,
 				vrr_requested,
+				browser: None,
 			})
 			.await;
 
@@ -1023,8 +1069,9 @@ impl Webserver {
 		let mut response = "<root status_code=\"200\">".to_string();
 		response += "<gamesession>1</gamesession>";
 		if let Some(addr) = local_address {
+			let scheme = if encrypted_rtsp { "rtspenc" } else { "rtsp" };
 			response += &format!(
-				"<sessionUrl0>rtsp://{}:{}</sessionUrl0>",
+				"<sessionUrl0>{scheme}://{}:{}</sessionUrl0>",
 				rtsp_host(addr.ip()),
 				self.rtsp_port
 			);
@@ -1048,8 +1095,12 @@ impl Webserver {
 	) -> Response<Full<Bytes>> {
 		// The whole request is validated before the session manager publishes
 		// keys or rotates authorization, so a malformed resume changes nothing.
+		let encrypted_rtsp = match self.rtsp_encryption(&params, peer_address) {
+			Ok(encrypted) => encrypted,
+			Err((code, message)) => return xml_error(code, message),
+		};
 		let keys = match request_keys(&mut params, "resume") {
-			Ok(keys) => keys,
+			Ok(keys) => keys.with_rtsp_encryption(encrypted_rtsp),
 			Err(message) => {
 				tracing::warn!("{message}");
 				return xml_error(400, &message);
@@ -1091,6 +1142,10 @@ impl Webserver {
 			Err(error) => return xml_error(400, &format!("Invalid clientVrrRequested in resume request: {error}.")),
 		}
 
+		// Complete admission before rotating the current authorization or keys.
+		if let Err((code, message)) = self.reserve_rtsp_key(&keys).await {
+			return xml_error(code, message);
+		}
 		match self
 			.session_manager
 			.resume_session(keys, resume_request, peer_address.ip())
@@ -1106,8 +1161,9 @@ impl Webserver {
 
 		let mut response = "<root status_code=\"200\">".to_string();
 		if let Some(addr) = local_address {
+			let scheme = if encrypted_rtsp { "rtspenc" } else { "rtsp" };
 			response += &format!(
-				"<sessionUrl0>rtsp://{}:{}</sessionUrl0>",
+				"<sessionUrl0>{scheme}://{}:{}</sessionUrl0>",
 				rtsp_host(addr.ip()),
 				self.rtsp_port
 			);

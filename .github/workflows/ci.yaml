@@ -22,7 +22,6 @@ jobs:
         run: python3 -m unittest discover -s scripts -p 'test_vendor_dependency.py'
       - name: Verify pinned sources and patch series
         run: |
-          scripts/vendor-inputtino.sh --check
           scripts/vendor-pixelforge.sh --check
           scripts/vendor-pyrowave.sh --check
       - uses: dtolnay/rust-toolchain@stable
@@ -134,10 +133,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       # Characterizations of open review findings must keep failing for their
-      # recorded reason (scripts/known_defects.toml), and the hardware-independent
-      # native controller tests run under AddressSanitizer/UBSan. GPU entries
-      # are reported as not run here.
-      - name: Known defects and native sanitizer tests
+      # recorded reason (scripts/known_defects.toml). GPU entries are reported
+      # as not run here.
+      - name: Known defects
         if: matrix.name == 'Test Suite'
         run: python3 scripts/known_defects.py --json "$RUNNER_TEMP/known-defects.json"
 

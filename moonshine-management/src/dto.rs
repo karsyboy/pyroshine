@@ -3,6 +3,8 @@
 //! Every type is a sanitized view built from daemon state. Timestamps are Unix
 //! milliseconds; durations carry their unit in the field name.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// Externally visible session lifecycle.
@@ -223,6 +225,29 @@ pub struct VideoDetails {
 	/// Encoder backend and GPU. Absent from older daemons.
 	#[serde(default)]
 	pub encoder: Option<EncoderDetails>,
+	/// Parity policy and transport pacing. Absent from older daemons.
+	#[serde(default)]
+	pub transport: Option<TransportDetails>,
+}
+
+/// How the video stream is protected and paced on the network.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportDetails {
+	/// `off`, `fixed` or `auto` (`[stream.video] fec_mode`).
+	pub fec_mode: String,
+	/// The fixed percentage, or where automatic FEC starts.
+	pub fec_percentage: u8,
+	pub fec_min_percentage: u8,
+	pub fec_max_percentage: u8,
+	/// PyroWave only: `link` when frames are sent at the wired link's burst
+	/// share, `bitrate` when spread across their bitrate window.
+	#[serde(default)]
+	pub pacing: Option<String>,
+	/// Speed of the host's and the client's wired links in Mb/s, when known.
+	#[serde(default)]
+	pub host_link_mbps: Option<u64>,
+	#[serde(default)]
+	pub client_link_mbps: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -517,6 +542,72 @@ pub struct StreamStats {
 	/// exposes no sensors (and from older daemons).
 	#[serde(default)]
 	pub gpu: Option<GpuStats>,
+	/// Parity the window's frames carried and the client's loss reports;
+	/// absent without frames (and from older daemons).
+	#[serde(default)]
+	pub fec: Option<FecStats>,
+	/// Round-trip time, socket waits, host queue drops, client recovery
+	/// requests and audio underruns; absent from older daemons.
+	#[serde(default)]
+	pub network: Option<NetworkStats>,
+}
+
+/// Forward error correction over one statistics window (or a span of them
+/// in the session history's timeline).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FecStats {
+	/// Parity percentage the frames' layouts carried, averaged over frames.
+	pub percent_avg: f64,
+	pub percent_min: u8,
+	pub percent_max: u8,
+	/// Highest percentage configured or chosen by automatic FEC; above
+	/// `percent_max` when a frame's block layout could not carry it.
+	pub requested_percent_max: u8,
+	pub data_shards: u64,
+	pub parity_shards: u64,
+	/// FEC status reports the client sent. Moonlight reports only blocks
+	/// that lost packets, so none means no loss was reported.
+	pub client_reports: u64,
+	/// Data packets the client did not receive.
+	pub client_missing_packets: u64,
+	/// Blocks that lost packets and were repaired from parity.
+	pub client_recovered_blocks: u64,
+	/// Blocks that lost more packets than their parity could repair.
+	pub client_unrecoverable_blocks: u64,
+	/// Largest share of one reported block's data the client did not
+	/// receive, in percent: a burst larger than the parity percentage cannot
+	/// be repaired.
+	#[serde(default)]
+	pub client_worst_block_loss_percent: f64,
+	/// Data packets of the reported blocks; with `client_reports`, their
+	/// average size.
+	#[serde(default)]
+	pub client_block_data_packets: u64,
+}
+
+/// The network around the video stream over one statistics window (or a span
+/// of them, or a whole session in its summary).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NetworkStats {
+	/// Round-trip time to the client, ENet's smoothed estimate on the control
+	/// channel, read at the client's pings. Absent without pings.
+	#[serde(default)]
+	pub rtt_avg_ms: Option<f64>,
+	#[serde(default)]
+	pub rtt_max_ms: Option<f64>,
+	/// Times the video socket's send buffer was full, and the time spent
+	/// waiting for room. Waits pace the stream; they lose nothing.
+	pub socket_waits: u64,
+	pub socket_wait_ms: f64,
+	/// Packets the host's network queue dropped (all traffic on the
+	/// interface, read every few seconds).
+	pub host_queue_drops: u64,
+	/// Keyframes and reference-frame invalidations the client requested
+	/// after losing frames.
+	pub idr_requests: u64,
+	pub reference_invalidations: u64,
+	/// Times an application's audio stream ran dry.
+	pub audio_underruns: u64,
 }
 
 /// Activity of the capture GPU over one statistics window. Every reading is
@@ -745,7 +836,7 @@ pub struct LibrarySnapshot {
 pub struct LibrarySource {
 	/// Position among the configured scanners.
 	pub scanner: u32,
-	/// `steam`, `lutris`, `heroic`, `bottles`, `faugus` or `desktop`.
+	/// `steam`, `lutris`, `heroic`, `epic`, `bottles`, `faugus` or `desktop`.
 	pub kind: String,
 	pub label: String,
 	/// The configured location it reads.
@@ -775,7 +866,7 @@ pub struct LibraryApplication {
 	pub id: i32,
 	/// Title as clients see it.
 	pub title: String,
-	/// `manual`, `steam`, `lutris`, `heroic`, `bottles`, `faugus` or `desktop`.
+	/// `manual`, `steam`, `lutris`, `heroic`, `epic`, `bottles`, `faugus` or `desktop`.
 	pub source: String,
 	pub source_label: String,
 	pub manual: bool,
@@ -951,6 +1042,60 @@ pub struct HistoryEntry {
 	/// Absent when the session never streamed a full statistics window.
 	#[serde(default)]
 	pub performance: Option<PerformanceSummary>,
+	/// Version of Pyroshine that recorded the session. Absent from older
+	/// records.
+	#[serde(default)]
+	pub server_version: Option<String>,
+	/// The session's statistics over time, for its graphs. Stored apart from
+	/// the entry and returned only when one session is requested; absent from
+	/// pages and from sessions recorded before timelines were kept.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub timeline: Option<Vec<TimelinePoint>>,
+}
+
+/// One point of a session's timeline: one or more consecutive statistics
+/// windows. Long sessions merge neighbouring windows so the timeline stays
+/// bounded; `span_ms` says how much streaming a point covers.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TimelinePoint {
+	/// End of the point's last window (Unix milliseconds).
+	pub at_ms: u64,
+	/// Streaming time the point covers.
+	pub span_ms: u64,
+	pub windows: u32,
+	pub frames: u64,
+	pub fps: f64,
+	/// The slowest window in the point.
+	pub fps_min: f64,
+	/// The game's own frame rate, when content was captured.
+	#[serde(default)]
+	pub source_fps: Option<f64>,
+	pub key_frames: u64,
+	pub encoded_bitrate_bps: f64,
+	pub wire_bitrate_bps: f64,
+	/// Average time per pipeline stage in microseconds, by stage id
+	/// (including `total`).
+	pub stage_avg_us: BTreeMap<String, f64>,
+	/// The worst window's 95th percentile and slowest frame of the total
+	/// pipeline time.
+	pub latency_p95_us: f64,
+	pub latency_max_us: f64,
+	pub stale_frames_dropped: u64,
+	pub failed_packets: u64,
+	pub discarded_packets: u64,
+	/// Frames composited instead of exported directly.
+	#[serde(default)]
+	pub composited_frames: u64,
+	#[serde(default)]
+	pub fec: Option<FecStats>,
+	#[serde(default)]
+	pub network: Option<NetworkStats>,
+	#[serde(default)]
+	pub gpu_busy_percent: Option<f64>,
+	#[serde(default)]
+	pub encoder_busy_percent: Option<f64>,
+	#[serde(default)]
+	pub gpu_temperature_c: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -976,6 +1121,13 @@ pub struct HistoryVideo {
 	pub encoder: Option<String>,
 	#[serde(default)]
 	pub gpu: Option<String>,
+	/// Absent from older records.
+	#[serde(default)]
+	pub packet_size: Option<u32>,
+	#[serde(default)]
+	pub encrypted: Option<bool>,
+	#[serde(default)]
+	pub transport: Option<TransportDetails>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1026,6 +1178,55 @@ pub struct PerformanceSummary {
 	pub gpu_temperature_max_c: Option<f64>,
 	/// Findings by how many windows reported them, most frequent first.
 	pub findings: Vec<FindingCount>,
+	/// Absent from older records.
+	#[serde(default)]
+	pub key_frames: Option<u64>,
+	/// The game's own frame rate, averaged over windows that captured
+	/// content.
+	#[serde(default)]
+	pub source_fps_avg: Option<f64>,
+	/// Share of captured frames that were composited instead of exported
+	/// directly.
+	#[serde(default)]
+	pub composited_percent: Option<f64>,
+	/// Frame samples telemetry could not read in time (never the stream's
+	/// frames).
+	#[serde(default)]
+	pub samples_dropped: Option<u64>,
+	/// Parity and the client's loss reports over the session.
+	#[serde(default)]
+	pub fec: Option<FecSummary>,
+	/// Round-trip time (average and highest), and the session's totals of
+	/// socket waits, host queue drops, client recovery requests and audio
+	/// underruns.
+	#[serde(default)]
+	pub network: Option<NetworkStats>,
+}
+
+/// Forward error correction over a whole session.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FecSummary {
+	pub percent_avg: f64,
+	pub percent_max: u8,
+	/// Streaming time with any parity, in milliseconds.
+	pub protected_ms: u64,
+	pub client_reports: u64,
+	pub client_missing_packets: u64,
+	pub client_recovered_blocks: u64,
+	pub client_unrecoverable_blocks: u64,
+	/// Statistics windows in which the client reported loss, and in which a
+	/// block was lost for good.
+	pub windows_with_loss: u32,
+	pub windows_with_unrecoverable_loss: u32,
+	/// Largest share of one block the client lost, in percent.
+	#[serde(default)]
+	pub worst_block_loss_percent: f64,
+	/// Average data packets per reported block.
+	#[serde(default)]
+	pub block_data_packets_avg: Option<f64>,
+	/// Streaming time with parity at the configured maximum.
+	#[serde(default)]
+	pub at_max_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1148,6 +1349,43 @@ mod tests {
 			.remove("foreground_application");
 		let snapshot: SessionSnapshot = serde_json::from_value(legacy).unwrap();
 		assert_eq!(snapshot.session.unwrap().foreground_application, None);
+	}
+
+	/// Statistics windows and history records written before FEC, transport
+	/// and timelines were reported still parse, and a page entry never
+	/// serializes an absent timeline.
+	#[test]
+	fn records_without_fec_transport_or_timeline_still_parse() {
+		let window: StreamStats = serde_json::from_value(serde_json::json!({
+			"epoch": 1, "at_ms": 0, "window_ms": 1000, "frames": 60, "fps": 60.0, "key_frames": 0,
+			"encoded_bitrate_bps": 1.0, "wire_bitrate_bps": 1.0, "transport_overhead_percent": null,
+			"packets": 0, "failed_packets": 0, "discarded_packets": 0, "stale_frames_dropped": 0,
+			"samples_dropped": 0, "stages": []
+		}))
+		.unwrap();
+		assert_eq!(window.fec, None);
+
+		let entry: HistoryEntry = serde_json::from_value(serde_json::json!({
+			"id": 1, "epoch": 1, "application": "Steam", "started_at_ms": 0,
+			"disconnects": 0, "reconnects": 0,
+			"video": {
+				"codec": "pyrowave", "codec_label": "PyroWave", "chroma": "4:4:4", "bit_depth": 8,
+				"hdr": false, "width": 1920, "height": 1080, "fps": 120, "bitrate_bps": 1
+			},
+			"performance": {
+				"windows": 1, "streaming_ms": 1000, "frames": 60, "fps_avg": 60.0, "fps_min": 60.0,
+				"encoded_bitrate_avg_bps": 1.0, "wire_bitrate_avg_bps": 1.0, "stale_frames_dropped": 0,
+				"failed_packets": 0, "discarded_packets": 0, "stages": [], "findings": []
+			}
+		}))
+		.unwrap();
+		assert_eq!(entry.timeline, None);
+		assert_eq!(entry.video.as_ref().unwrap().transport, None);
+		assert_eq!(entry.performance.as_ref().unwrap().fec, None);
+		let json = serde_json::to_value(&entry).unwrap();
+		assert!(json.get("timeline").is_none());
+		let round: HistoryEntry = serde_json::from_value(json).unwrap();
+		assert_eq!(round, entry);
 	}
 
 	/// Audio details from a daemon without audio quality still parse; the

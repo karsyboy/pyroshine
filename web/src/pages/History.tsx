@@ -23,8 +23,10 @@ import Refresh from "@mui/icons-material/Refresh";
 import { api, errorMessage } from "../api/client";
 import type { HistoryEntry, HistoryPage } from "../api/types";
 import { ConfirmDialog, Facts, Hint, PageHeader } from "../components/common";
+import { SessionCharts, timelineWindows } from "../components/LiveCharts";
 import { useDaemon } from "../state/daemon";
 import { bitrate, channels, duration, micros, percent, relative } from "../util/format";
+import { fecPolicy, pacingDescription } from "../util/transport";
 
 const PAGE = 50;
 
@@ -105,6 +107,15 @@ function Comparison({ entry, previous }: { entry: HistoryEntry; previous: Histor
     ["Wire bitrate", bitrate(now.wire_bitrate_avg_bps), bitrate(then.wire_bitrate_avg_bps)],
     ["Encode time (average)", micros(encode(now)), micros(encode(then))],
     ["GPU busy", percent(now.gpu_busy_avg_percent), percent(then.gpu_busy_avg_percent)],
+    ...(now.network?.rtt_avg_ms != null && then.network?.rtt_avg_ms != null
+      ? ([["Round trip (average)", `${now.network.rtt_avg_ms.toFixed(1)} ms`, `${then.network.rtt_avg_ms.toFixed(1)} ms`]] as [string, string, string][])
+      : []),
+    ...(now.fec && then.fec
+      ? ([
+          ["FEC (average)", `${now.fec.percent_avg.toFixed(1)} %`, `${then.fec.percent_avg.toFixed(1)} %`],
+          ["Blocks lost", `${now.fec.client_unrecoverable_blocks}`, `${then.fec.client_unrecoverable_blocks}`],
+        ] as [string, string, string][])
+      : []),
   ];
   return (
     <Box>
@@ -135,9 +146,49 @@ function Comparison({ entry, previous }: { entry: HistoryEntry; previous: Histor
   );
 }
 
+/// Parity and the client's loss reports over the session, as fact rows.
+function fecRows(entry: HistoryEntry): [string, string][] {
+  const fec = entry.performance?.fec;
+  if (!fec) return [];
+  const streamed = entry.performance?.streaming_ms ?? 0;
+  const protectedShare = streamed > 0 ? ` · on for ${duration(fec.protected_ms)} of ${duration(streamed)}` : "";
+  const atMax = fec.at_max_ms ? ` · at its maximum for ${duration(fec.at_max_ms)}` : "";
+  const loss = fec.client_missing_packets
+    ? `${fec.client_missing_packets} missing packets in ${fec.windows_with_loss} s · ${fec.client_recovered_blocks} blocks repaired · ${fec.client_unrecoverable_blocks} lost${fec.client_unrecoverable_blocks ? ` (in ${fec.windows_with_unrecoverable_loss} s)` : ""}`
+    : "None reported";
+  const rows: [string, string][] = [
+    ["FEC", `${fec.percent_avg.toFixed(1)} % average · up to ${fec.percent_max} %${protectedShare}${atMax}`],
+    ["Client loss", loss],
+  ];
+  if (fec.client_missing_packets && fec.worst_block_loss_percent) {
+    const size = fec.block_data_packets_avg ? ` of ${Math.round(fec.block_data_packets_avg)} data packets` : "";
+    rows.push(["Worst burst", `${fec.worst_block_loss_percent.toFixed(0)} % of one block${size}, against up to ${fec.percent_max} % parity`]);
+  }
+  return rows;
+}
+
+/// The network around the stream over the session, as fact rows.
+function networkRows(entry: HistoryEntry): [string, string][] {
+  const network = entry.performance?.network;
+  if (!network) return [];
+  const ms = (value: number) => (value >= 1000 ? `${(value / 1000).toFixed(1)} s` : `${value.toFixed(0)} ms`);
+  return [
+    [
+      "Round trip",
+      network.rtt_avg_ms != null ? `${network.rtt_avg_ms.toFixed(1)} ms average · ${network.rtt_max_ms?.toFixed(0) ?? "—"} ms highest` : "Not measured",
+    ],
+    ["Host network", `${network.host_queue_drops} packets dropped by the host's queue · ${network.socket_waits} socket waits (${ms(network.socket_wait_ms)})`],
+    ["Client requests", `${network.idr_requests} keyframes · ${network.reference_invalidations} reference invalidations`],
+    ["Audio", `${network.audio_underruns} underrun${network.audio_underruns === 1 ? "" : "s"}`],
+  ];
+}
+
 export function SessionDetail({ entry, previous }: { entry: HistoryEntry; previous?: HistoryEntry }) {
   const performance = entry.performance;
   const video = entry.video;
+  const transport = video?.transport;
+  const labels = new Map((performance?.stages ?? []).map((stage) => [stage.id, stage.label]));
+  const timeline = entry.timeline?.length ? timelineWindows(entry.timeline, labels) : null;
   return (
     <Stack sx={{ gap: 3 }}>
       <Facts
@@ -160,8 +211,14 @@ export function SessionDetail({ entry, previous }: { entry: HistoryEntry; previo
               : "Never streamed",
           ],
           ["Encoder", video?.encoder ? `${video.encoder}${video.gpu ? ` on ${video.gpu}` : ""}` : "—"],
+          ...(video?.packet_size != null
+            ? [["Network", `${video.packet_size}-byte packets · ${video.encrypted ? "encrypted" : "not encrypted"}`] as [string, string]]
+            : []),
+          ...(transport ? [["FEC policy", fecPolicy(transport)] as [string, string]] : []),
+          ...(transport && pacingDescription(transport) ? [["Pacing", pacingDescription(transport)!] as [string, string]] : []),
           ["Audio", entry.audio_channels ? channels(entry.audio_channels) : "—"],
           ["Disconnects / resumes", `${entry.disconnects} / ${entry.reconnects}`],
+          ...(entry.server_version ? [["Pyroshine", entry.server_version] as [string, string]] : []),
         ]}
       />
 
@@ -190,7 +247,9 @@ export function SessionDetail({ entry, previous }: { entry: HistoryEntry; previo
                   ? "Client disconnected; the application kept running"
                   : event.kind === "reconnected"
                     ? "Client resumed the session"
-                    : (event.detail ?? "Session ended")}
+                    : event.kind === "video_changed"
+                      ? `Stream changed: ${event.detail ?? ""}`
+                      : (event.detail ?? "Session ended")}
               </Typography>
             ))}
           </Stack>
@@ -199,10 +258,9 @@ export function SessionDetail({ entry, previous }: { entry: HistoryEntry; previo
 
       <Divider />
       <Box>
-        <Typography variant="subtitle2">Performance on this host</Typography>
+        <Typography variant="subtitle2">Performance</Typography>
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
-          Measured by Pyroshine while frames were sent. What the client displayed (its decode time, network loss on
-          the way) is not visible to the host and not included.
+          Measured on the host, plus the client's reports of lost packets. The client's decode time isn't included.
         </Typography>
         {performance ? (
           <Stack sx={{ gap: 2 }}>
@@ -210,11 +268,29 @@ export function SessionDetail({ entry, previous }: { entry: HistoryEntry; previo
               rows={[
                 ["Streamed", `${duration(performance.streaming_ms)} (${performance.windows} one-second windows)`],
                 ["Frame rate", `${performance.fps_avg.toFixed(1)} fps average · ${performance.fps_min.toFixed(0)} fps slowest second`],
+                ...(performance.source_fps_avg != null ? [["Game frame rate", `${performance.source_fps_avg.toFixed(1)} fps average`] as [string, string]] : []),
                 ["Bitrate", `${bitrate(performance.encoded_bitrate_avg_bps)} encoded · ${bitrate(performance.wire_bitrate_avg_bps)} on the wire`],
+                ...fecRows(entry),
+                ...networkRows(entry),
+                ...(performance.key_frames != null ? [["Keyframes", `${performance.key_frames}`] as [string, string]] : []),
                 ["Dropped", `${performance.stale_frames_dropped} stale frames · ${performance.failed_packets} failed and ${performance.discarded_packets} discarded packets`],
+                ...(performance.composited_percent != null
+                  ? [["Capture", `${performance.composited_percent.toFixed(0)} % of frames composited, the rest exported directly`] as [string, string]]
+                  : []),
                 ["GPU", `${percent(performance.gpu_busy_avg_percent)} busy${performance.encoder_busy_avg_percent != null ? `, encoder ${percent(performance.encoder_busy_avg_percent)}` : ""}${performance.gpu_temperature_max_c != null ? `, up to ${performance.gpu_temperature_max_c.toFixed(0)} °C` : ""}`],
+                ...(performance.samples_dropped
+                  ? [["Statistics", `${performance.samples_dropped} frame samples skipped by the statistics (the stream was unaffected)`] as [string, string]]
+                  : []),
               ]}
             />
+            {timeline && (
+              <SessionCharts
+                points={timeline}
+                startMs={entry.started_at_ms}
+                endMs={entry.ended_at_ms ?? timeline[timeline.length - 1].at_ms}
+                targets={{ fps: video?.fps, bitrateBps: video?.bitrate_bps }}
+              />
+            )}
             {performance.stages.length > 0 && (
               <Table size="small" aria-label="Pipeline stages">
                 <TableHead>
@@ -254,7 +330,7 @@ export function SessionDetail({ entry, previous }: { entry: HistoryEntry; previo
           </Stack>
         ) : (
           <Typography variant="body2" color="text.secondary">
-            No statistics were collected: the session never streamed a complete one-second window.
+            No statistics: the session ended before a full second was streamed.
           </Typography>
         )}
       </Box>
@@ -298,23 +374,30 @@ export function HistoryPageView({ selected, navigate }: { selected: number | nul
     );
   }, [lastHistoryEntry]);
 
-  // A linked session that is not on the loaded page is fetched on its own.
+  // The page's copy shows at once; the session itself is fetched for its graphs (pages carry no
+  // timeline), and on its own when it is not on the loaded page.
+  const loaded = selected === null ? undefined : page?.entries.find((entry) => entry.id === selected);
+  const pageReady = page !== null;
   useEffect(() => {
     if (selected === null) {
       setDetail(null);
       return;
     }
-    const loaded = page?.entries.find((entry) => entry.id === selected);
-    if (loaded) {
-      setDetail(loaded);
-      return;
-    }
-    if (!page) return;
-    api.historyEntry(selected).then(setDetail, (e) => {
-      notify("warning", errorMessage(e));
-      navigate("history");
-    });
-  }, [selected, page, notify, navigate]);
+    if (loaded) setDetail(loaded);
+    if (!pageReady) return;
+    let current = true;
+    api.historyEntry(selected).then(
+      (entry) => current && setDetail(entry),
+      (e) => {
+        if (!current || loaded) return;
+        notify("warning", errorMessage(e));
+        navigate("history");
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [selected, loaded, pageReady, notify, navigate]);
 
   const loadOlder = async () => {
     if (!page || page.entries.length === 0) return;
@@ -386,7 +469,7 @@ export function HistoryPageView({ selected, navigate }: { selected: number | nul
     <>
       <PageHeader
         title="Session history"
-        subtitle="Past sessions, how they ended and how they performed on this host."
+        subtitle="Past sessions, how they ended and how they performed."
         actions={
           <>
             <Button variant="outlined" startIcon={loading ? <CircularProgress size={16} /> : <Refresh />} disabled={loading} onClick={() => void load()}>
@@ -407,7 +490,7 @@ export function HistoryPageView({ selected, navigate }: { selected: number | nul
       {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
       {page && !page.available && (
         <Alert severity="info" sx={{ mb: 2 }}>
-          {page.error ?? "Session history is not recorded."} Turn it on in <b>Settings → Session history</b>.
+          {page.error ?? "Session history is off."} Turn it on in <b>Settings → Session history</b>.
         </Alert>
       )}
       {page?.available && page.error && (
@@ -431,7 +514,7 @@ export function HistoryPageView({ selected, navigate }: { selected: number | nul
           {entries.length === 0 ? (
             <CardContent sx={{ p: 3 }}>
               <Typography color="text.secondary">
-                {problemsOnly ? "No session ended unexpectedly." : "No sessions yet. Finished sessions appear here."}
+                {problemsOnly ? "No session ended unexpectedly." : "No sessions yet."}
               </Typography>
             </CardContent>
           ) : (
@@ -460,7 +543,7 @@ export function HistoryPageView({ selected, navigate }: { selected: number | nul
         onConfirm={() => void clear()}
         onClose={() => setConfirmClear(false)}
       >
-        Every recorded session is removed. Streaming and pairing are not affected.
+        All recorded sessions will be deleted. Pairing and settings aren't affected.
       </ConfirmDialog>
     </>
   );

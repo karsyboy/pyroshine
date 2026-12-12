@@ -120,7 +120,7 @@ scaling and other scene content can require GLES composition. Rejection diagnost
 record the first blocking condition with fixed counters, avoiding per-frame strings.
 Each exported frame also carries that condition and its path in a copyable
 `CaptureOrigin` through `FrameStats`, which management telemetry summarizes as the
-dashboard's capture path.
+**Home** page's **Capture path**.
 Direct export also needs a single-plane RGB buffer the encoders sample (8-bit,
 10-bit or FP16, either channel order) with a modifier their Vulkan device imports
 ([capture buffers](COMPOSITOR.md#ownership-and-frame-handoff)); anything else,
@@ -396,6 +396,44 @@ PyroWave 4:4:4 4K120 that was ~19,000 wakeups/s and twice the process's CPU
 time for the same 120 µs packetization. Eight threads matched four (121 µs at
 more CPU time); two took 157–160 µs and one 254 µs.
 
+## Encoder backends and input ownership
+
+Paths in this section are relative to `moonshine-core/src/session/stream/video/`.
+
+The three conventional encoders sit behind `ConventionalEncoder`
+(`pipeline/backend.rs`): the loop asks it for the next input target, converts
+into it and submits; everything after the encoded packet is shared. VA-API
+writes its own SPS/PPS/VPS, slice headers and AV1 OBUs (`vaapi/h264.rs`,
+`hevc.rs`, `av1.rs`) so the VUI, color description and level/tier (frame
+size, rate and bitrate) match the stream, and reads coded buffers on a
+readback thread; NVENC maps the CUDA-imported buffer and recovers from loss
+with reference invalidation. A stream's encoder is the one its profile was
+probed with; it never changes during a stream, and a failure is reported like
+any other encoder failure.
+
+The native encoders share their input with other drivers, so ownership is
+explicit. The NVENC input buffer is released by the converter queue to
+`VK_QUEUE_FAMILY_EXTERNAL` (CUDA belongs to the same driver) before the
+conversion fence. VA surfaces come from another driver and are handed over
+through `VK_QUEUE_FAMILY_FOREIGN_EXT`, so VA-API needs
+`VK_EXT_queue_family_foreign`. Captured DMA-BUFs (game buffers, overlay
+layers) are written by other drivers too and are acquired on first use from
+the foreign queue family where the driver has the extension, else from
+`VK_QUEUE_FAMILY_EXTERNAL`. An input slot is reused only after the
+encoder's work on it completed: a VA submission that failed after the driver
+may have accepted it is synced first, and if completion cannot be established
+the stream ends and the VA objects are left to the driver rather than
+destroyed. A driver-flagged corrupt VA coded buffer fails the frame, which
+forces an IDR. An NVENC color change stays pending until NVENC accepts the
+reconfiguration, so no frame converted for a new color description is encoded
+under the previous one.
+
+PyroWave is a separate codec (`bitStreamFormat` 16, legacy 3); it never impersonates a
+conventional codec and has no CPU or alternate-codec fallback. `pyrowave.rs`
+owns the C API's unsafe boundary: exact ABI checks, handle ownership, and
+destroying child resources before the device and library. See
+[PyroWave](PYROWAVE.md).
+
 ## Live conventional bitrate and reference recovery
 
 Fixed negotiated bitrate remains the default. Conventional encoders accept an
@@ -446,7 +484,34 @@ Continuous codec fixtures also lower, restore and clamp live rates and check tha
 rate changes add no keyframes. Real Moonlight/Pyrolight packet-loss, long-run VBV
 settling and GNOME capture remain separate hardware/client acceptance checks.
 
+## Frame failures
+
+All encoder backends report frame failures through
+`pipeline/failure.rs` with the failed stage, a recovery (`DropFrame`,
+`RequestIdr` or `Terminal`) and whether the source's GPU reads are not
+submitted, completed or unknown. Only the first two release the source for
+reuse. Device or API loss is terminal; a recoverable failure that repeats for
+300 frames and 5 s without success is escalated. A terminal failure ends the
+pipeline, which stops the session.
+
 ## Transport ownership and outcomes
+
+`packetizer.rs` preserves Moonlight's RTP/NV framing and
+sequencing. Each frame's shards live in one contiguous `ShardBatch`
+(`shard_batch.rs`), which also carries network credits and transport outcomes.
+Reed-Solomon FEC (`fec.rs`) covers plaintext shards, then optional AES-GCM
+encryption is applied per shard. `fec_mode = "auto"` adjusts parity from the
+client's FEC status feedback. `gso_socket.rs` sends with UDP GSO and a
+per-datagram fallback; raw `WouldBlock` retries must go through Tokio readiness. PyroWave frames are paced across a
+bitrate-derived window anchored to capture time (`pacing_timer.rs`); a frame
+whose window elapsed during encode is sent before the next capture slot, and
+the schedule rebases after backpressure rather than bursting. No schedule is
+faster than the host's Ethernet link to the client (`link_budget.rs`), which
+also bounds the PyroWave bitrate and its automatic FEC. When the client asks for
+QoS, `session/stream/qos.rs` marks video and audio with DSCP CS5 and CS7 (IPv4
+TOS and IPv6 traffic class) and gives audio the interactive local priority, so
+it leads a priority-banded qdisc; video stays best effort there, as the default
+priomap would otherwise demote it.
 
 Packetization plans every FEC block first and writes into disjoint views of one
 zeroed contiguous frame allocation. Prefix bytes remain outside FEC; encryption

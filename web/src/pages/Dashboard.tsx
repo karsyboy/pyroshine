@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useRef, useState } from "react";
 import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
@@ -15,25 +15,28 @@ import TableRow from "@mui/material/TableRow";
 import Typography from "@mui/material/Typography";
 import StopCircleOutlined from "@mui/icons-material/StopCircleOutlined";
 import AddLink from "@mui/icons-material/AddLink";
+import PlayArrowRounded from "@mui/icons-material/PlayArrowRounded";
 import CheckCircleOutlined from "@mui/icons-material/CheckCircleOutlined";
 import InfoOutlined from "@mui/icons-material/InfoOutlined";
 import WarningAmber from "@mui/icons-material/WarningAmber";
 import { api, errorMessage } from "../api/client";
-import type { DesktopStatus, AudioDetails, CapturePathStats, CaptureStats, Finding, GpuEngineStats, GpuStats, SessionDetails, SessionPhase, SteamGameState, StreamStats } from "../api/types";
-import { ConfirmDialog, Facts, Hint, PageHeader, StatusDot, phaseLabels } from "../components/common";
-import { Sparkline } from "../components/Sparkline";
+import type { AudioDetails, CapturePathStats, CaptureStats, Finding, GpuEngineStats, GpuStats, SessionDetails, SessionPhase, SteamGameState, StreamStats } from "../api/types";
+import { ConfirmDialog, Facts, Hint, PageHeader, StatusDot, phaseColors, phaseLabels } from "../components/common";
+import { LiveCharts, STAGES, stageColor, type ChartTargets } from "../components/LiveCharts";
+import { fecPolicy, pacingDescription } from "../util/transport";
 import { useDaemon, useNow } from "../state/daemon";
 import { usePreferences } from "../state/preferences";
+import { DesktopRecoveryNotice } from "./DesktopMode";
 import { bitrate, bytes, channels, duration, micros, percent } from "../util/format";
 
 const headlines: Record<SessionPhase, string> = {
-  idle: "Pyroshine is ready for connections.",
+  idle: "Ready to stream",
   starting: "Starting the session…",
   streaming: "Streaming",
   client_disconnected: "Session running",
   reconnecting: "Client reconnecting…",
   stopping: "Ending the session…",
-  error: "The session could not be stopped cleanly",
+  error: "The session didn't stop cleanly",
 };
 
 function formatChips(session: SessionDetails, stats: StreamStats | null): string[] {
@@ -118,7 +121,7 @@ function Diagnosis({ findings: all }: { findings: Finding[] }) {
             <Typography variant="body2" color="text.secondary">
               {hidden > 0
                 ? "No warnings."
-                : "Nothing on the host limits the stream right now. Problems on the client or network after the host are not visible here."}
+                : "No problems on the host. Network or client issues don't show up here."}
             </Typography>
           </Stack>
         ) : (
@@ -138,147 +141,166 @@ function Diagnosis({ findings: all }: { findings: Finding[] }) {
   );
 }
 
+/// A row of labelled values, as on Moonshine's Stream panel.
+function FactStrip({ items }: { items: [string, string][] }) {
+  return (
+    <Box
+      component="dl"
+      sx={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: "12px 20px", m: 0 }}
+    >
+      {items.map(([label, value]) => (
+        <Box key={label} sx={{ minWidth: 0 }}>
+          <Typography component="dt" variant="overline" color="text.secondary" sx={{ display: "block", lineHeight: 1.4 }}>
+            {label}
+          </Typography>
+          <Typography component="dd" sx={{ m: 0, fontWeight: 500, fontVariantNumeric: "tabular-nums", overflowWrap: "anywhere" }}>
+            {value}
+          </Typography>
+        </Box>
+      ))}
+    </Box>
+  );
+}
+
 function Hero({ onEnd, navigate }: { onEnd: () => void; navigate: (to: string) => void }) {
   const daemon = useDaemon();
   const now = useNow();
   const phase = daemon.session?.phase ?? "idle";
   const session = daemon.session?.session;
   const canEnd = phase === "streaming" || phase === "starting" || phase === "reconnecting" || phase === "client_disconnected";
-  const mode = session?.video
-    ? `${session.video.width} × ${session.video.height} @ ${session.video.fps} Hz`
+  const busy = phase === "starting" || phase === "reconnecting" || phase === "stopping";
+  const live = phase === "streaming";
+  const video = session?.video;
+  const mode = video
+    ? `${video.width} × ${video.height} @ ${video.fps} Hz`
     : session
       ? `${session.requested.width} × ${session.requested.height} @ ${session.requested.refresh_rate} Hz`
       : null;
+  const title = session ? (session.foreground_application?.title ?? session.application.title) : headlines[phase];
+  const launchedFrom =
+    session && session.foreground_application && session.foreground_application.title !== session.application.title
+      ? `Started from ${session.application.title}`
+      : null;
+  const chips = session ? formatChips(session, daemon.stats).filter((chip) => chip === "Encrypted" || chip === "VRR capture") : [];
 
   return (
     <Card
       sx={{
         mb: 3,
-        borderColor: phase === "streaming" ? "success.main" : phase === "client_disconnected" ? "warning.main" : "divider",
-        borderWidth: phase === "streaming" || phase === "client_disconnected" ? 2 : 1,
+        position: "relative",
+        borderColor: live ? "success.main" : phase === "client_disconnected" ? "warning.main" : "divider",
+        // The phase's color as a thin band down the left edge.
+        "&::before": {
+          content: '""',
+          position: "absolute",
+          inset: "0 auto 0 0",
+          width: 4,
+          bgcolor: session ? phaseColors[phase] : "primary.main",
+        },
       }}
     >
-      {(phase === "starting" || phase === "reconnecting" || phase === "stopping") && <LinearProgress />}
-      <CardContent sx={{ p: { xs: 3, md: 4 } }}>
-        <Stack direction="row" sx={{ alignItems: "center", gap: 1.25, mb: 2 }}>
-          <StatusDot phase={phase} />
-          <Typography variant="overline" sx={{ color: "text.secondary", lineHeight: 1 }}>
-            {phaseLabels[phase]}
-          </Typography>
+      {busy && <LinearProgress sx={{ position: "absolute", top: 0, left: 0, right: 0, height: 3 }} />}
+      <CardContent sx={{ p: { xs: 2.5, md: 3 }, pl: { xs: 3, md: 3.5 }, display: "grid", gap: 2.5 }}>
+        <Stack direction="row" sx={{ gap: 2, justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap" }}>
+          <Box sx={{ minWidth: 0, flex: "1 1 320px" }}>
+            <Stack direction="row" sx={{ alignItems: "center", gap: 1.25, mb: 1 }}>
+              <StatusDot phase={phase} />
+              <Typography variant="overline" sx={{ color: "text.secondary", lineHeight: 1 }}>
+                {phaseLabels[phase]}
+              </Typography>
+              {chips.map((chip) => (
+                <Chip key={chip} label={chip} size="small" color={chip === "VRR capture" ? "success" : "default"} />
+              ))}
+            </Stack>
+            <Typography variant="h5" sx={{ overflowWrap: "anywhere" }}>
+              {title}
+            </Typography>
+            <Typography color="text.secondary" sx={{ mt: 0.5 }}>
+              {session
+                ? [launchedFrom, `Streaming to ${session.client_address}`].filter(Boolean).join(" · ")
+                : daemon.server
+                  ? `Clients on your network can find “${daemon.server.name}” and start streaming.`
+                  : null}
+            </Typography>
+          </Box>
+          <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap" }}>
+            {canEnd && (
+              <Button variant="contained" color="error" startIcon={<StopCircleOutlined />} onClick={onEnd}>
+                End session
+              </Button>
+            )}
+            {!session && (
+              <>
+                <Button variant="contained" startIcon={<PlayArrowRounded />} onClick={() => navigate("play")}>
+                  Play in this browser
+                </Button>
+                <Button variant="outlined" startIcon={<AddLink />} onClick={() => navigate("clients")}>
+                  Pair a client
+                </Button>
+              </>
+            )}
+          </Stack>
         </Stack>
 
-        {!session ? (
-          <Stack sx={{ gap: 2, alignItems: "flex-start" }}>
-            <Typography variant="h4">{headlines[phase]}</Typography>
-            <Typography color="text.secondary">
-              {daemon.server
-                ? `Moonlight clients on your network can find “${daemon.server.name}” and start an application.`
-                : null}
-            </Typography>
-            <Button variant="outlined" startIcon={<AddLink />} onClick={() => navigate("clients")}>
-              Pair a client
-            </Button>
-          </Stack>
-        ) : (
-          <Stack direction={{ xs: "column", md: "row" }} sx={{ gap: 3, justifyContent: "space-between" }}>
-            <Box sx={{ minWidth: 0 }}>
-              <Typography variant="h4" sx={{ mb: 0.5, overflowWrap: "anywhere" }}>
-                {session.foreground_application?.title ?? session.application.title}
-              </Typography>
-              {mode && (
-                <Typography variant="h6" color="text.secondary" sx={{ fontWeight: 400 }}>
-                  {mode}
-                </Typography>
-              )}
-              <Stack direction="row" sx={{ gap: 1, mt: 1.5, flexWrap: "wrap" }}>
-                {formatChips(session, daemon.stats).map((chip) => (
-                  <Chip key={chip} label={chip} size="small" variant="outlined" />
-                ))}
-              </Stack>
-              {phase === "client_disconnected" && (
-                <Alert severity="warning" variant="outlined" sx={{ mt: 2 }}>
-                  Client disconnected. {session.capture?.mode === "desktop" ? "Displays and audio restore after the configured reconnect grace period." : `${session.application.title} keeps running until you end the session or resume from Moonlight.`}
-                </Alert>
-              )}
-              {phase === "reconnecting" && (
-                <Alert severity="info" variant="outlined" sx={{ mt: 2 }}>
-                  The client is resuming the session.
-                </Alert>
-              )}
-            </Box>
-            <Stack sx={{ gap: 2, minWidth: 240, alignItems: { md: "flex-end" } }}>
-              <Facts
-                rows={[
-                  ["Client", session.client_address],
-                  ["Target bitrate", session.video ? bitrate(session.video.bitrate_bps) : "—"],
-                  ["Live bitrate", phase === "streaming" ? bitrate(daemon.stats?.wire_bitrate_bps) : "paused"],
-                  ["Session", duration(now - session.started_at_ms)],
-                ]}
-              />
-              {canEnd && (
-                <Button variant="contained" color="error" startIcon={<StopCircleOutlined />} onClick={onEnd}>
-                  End session
-                </Button>
-              )}
-            </Stack>
-          </Stack>
+        {session && (
+          <FactStrip
+            items={[
+              ["Mode", mode ?? "—"],
+              ["Video", video ? `${video.codec_label} · ${video.dynamic_range === "SDR" ? "SDR" : "HDR"} · ${video.chroma} · ${video.bit_depth}-bit` : "Negotiating…"],
+              ["Target bitrate", video ? bitrate(video.bitrate_bps) : "—"],
+              ["Live bitrate", live ? bitrate(daemon.stats?.wire_bitrate_bps) : "paused"],
+              ["Audio", channels(session.audio?.channels ?? session.requested.audio_channels)],
+              ["Duration", duration(now - session.started_at_ms)],
+            ]}
+          />
+        )}
+        {phase === "client_disconnected" && session && (
+          <Alert severity="warning" variant="outlined">
+            Client disconnected. {session.capture?.mode === "desktop" ? "Displays and audio switch back if it doesn't reconnect in time." : `${session.application.title} keeps running until you end the session or the client reconnects.`}
+          </Alert>
+        )}
+        {phase === "reconnecting" && (
+          <Alert severity="info" variant="outlined">
+            The client is resuming the session.
+          </Alert>
         )}
       </CardContent>
     </Card>
   );
 }
 
-function Tile({ label, value, detail, trend, color }: { label: string; value: string; detail?: string; trend?: number[]; color?: string }) {
+/// One reading: a label, the value, and what it means.
+function Tile({ label, value, detail }: { label: string; value: string; detail?: string }) {
   return (
-    <Card sx={{ flex: "1 1 200px", minWidth: 180 }}>
-      <CardContent>
-        <Typography variant="body2" color="text.secondary">
-          {label}
+    <Box sx={{ flex: "1 1 180px", minWidth: 160, border: 1, borderColor: "divider", borderRadius: "3px", bgcolor: "background.paper", px: 2, py: 1.5 }}>
+      <Typography variant="overline" color="text.secondary" sx={{ display: "block", lineHeight: 1.4 }}>
+        {label}
+      </Typography>
+      <Typography sx={{ fontSize: 20, fontWeight: 600, fontVariantNumeric: "tabular-nums", my: 0.25 }}>{value}</Typography>
+      {detail && (
+        <Typography variant="caption" color="text.secondary" sx={{ display: "block" }}>
+          {detail}
         </Typography>
-        <Typography variant="h5" sx={{ fontVariantNumeric: "tabular-nums", my: 0.5 }}>
-          {value}
-        </Typography>
-        {detail && (
-          <Typography variant="caption" color="text.secondary">
-            {detail}
-          </Typography>
-        )}
-        {trend && <Sparkline values={trend} color={color} />}
-      </CardContent>
-    </Card>
+      )}
+    </Box>
   );
 }
 
-function Performance({ stats, history }: { stats: StreamStats; history: StreamStats[] }) {
-  const total = stats.stages.find((stage) => stage.id === "total");
+function Performance({ stats }: { stats: StreamStats }) {
   const slowest = Math.max(1, ...stats.stages.filter((stage) => stage.id !== "total").map((stage) => stage.p95_us));
+  const known = new Set(STAGES.map((stage) => stage.id));
   return (
     <Box sx={{ mb: 3 }}>
-      <Typography variant="h6" sx={{ mb: 1.5 }}>
+      <Typography variant="h6" component="h2" sx={{ mb: 1.5 }}>
         Performance
       </Typography>
-      <Stack direction="row" sx={{ gap: 2, flexWrap: "wrap", mb: 2 }}>
+      <Stack direction="row" sx={{ gap: 1.5, flexWrap: "wrap", mb: 2 }}>
         <Tile
           label="Frame rate"
           value={`${stats.fps.toFixed(1)} fps`}
-          detail={stats.stale_frames_dropped > 0 ? `${stats.stale_frames_dropped} stale frames skipped` : "frames delivered per second"}
-          trend={history.map((s) => s.fps)}
-          color="success.main"
+          detail={stats.stale_frames_dropped > 0 ? `${stats.stale_frames_dropped} stale frames skipped` : "frames sent per second"}
         />
-        <Tile
-          label="Encoded bitrate"
-          value={bitrate(stats.encoded_bitrate_bps)}
-          detail={`Wire ${bitrate(stats.wire_bitrate_bps)}`}
-          trend={history.map((s) => s.encoded_bitrate_bps)}
-          color="primary.main"
-        />
-        <Tile
-          label="Pipeline latency"
-          value={micros(total?.p50_us)}
-          detail={`p95 ${micros(total?.p95_us)} · max ${micros(total?.max_us)}`}
-          trend={history.map((s) => s.stages.find((stage) => stage.id === "total")?.p50_us ?? 0)}
-          color="info.main"
-        />
+        <Tile label="Encoded bitrate" value={bitrate(stats.encoded_bitrate_bps)} detail={`Wire ${bitrate(stats.wire_bitrate_bps)}`} />
         <Tile
           label="Transport overhead"
           value={stats.transport_overhead_percent == null ? "—" : `${stats.transport_overhead_percent.toFixed(1)} %`}
@@ -296,54 +318,67 @@ function Performance({ stats, history }: { stats: StreamStats; history: StreamSt
               <TableCell align="right">Median</TableCell>
               <TableCell align="right">p95</TableCell>
               <TableCell align="right">Max</TableCell>
-              <TableCell sx={{ width: "30%" }} />
+              <TableCell sx={{ width: "28%" }} />
             </TableRow>
           </TableHead>
           <TableBody>
-            {stats.stages.map((stage) => (
-              <TableRow key={stage.id} sx={stage.id === "total" ? { "& td": { fontWeight: 600 } } : undefined}>
-                <TableCell>{stage.label}</TableCell>
-                <TableCell align="right" sx={{ fontVariantNumeric: "tabular-nums" }}>
-                  {micros(stage.avg_us)}
-                </TableCell>
-                <TableCell align="right" sx={{ fontVariantNumeric: "tabular-nums" }}>
-                  {micros(stage.p50_us)}
-                </TableCell>
-                <TableCell align="right" sx={{ fontVariantNumeric: "tabular-nums" }}>
-                  {micros(stage.p95_us)}
-                </TableCell>
-                <TableCell align="right" sx={{ fontVariantNumeric: "tabular-nums" }}>
-                  {micros(stage.max_us)}
-                </TableCell>
-                <TableCell>
-                  {stage.id !== "total" && (
-                    <LinearProgress
-                      variant="determinate"
-                      value={Math.min(100, (stage.p95_us / slowest) * 100)}
-                      sx={{ height: 6, borderRadius: 3 }}
-                      aria-label={`${stage.label} share`}
-                    />
-                  )}
-                </TableCell>
-              </TableRow>
-            ))}
+            {stats.stages.map((stage) => {
+              const total = stage.id === "total";
+              const color = known.has(stage.id) ? stageColor(stage.id) : "var(--mui-palette-text-secondary)";
+              return (
+                <TableRow key={stage.id} sx={total ? { "& td": { fontWeight: 600 } } : undefined}>
+                  <TableCell>
+                    <Stack direction="row" sx={{ alignItems: "center", gap: 1 }}>
+                      {!total && <Box component="i" sx={{ width: 10, height: 10, borderRadius: "2px", bgcolor: color, flex: "none" }} />}
+                      {stage.label}
+                    </Stack>
+                  </TableCell>
+                  <TableCell align="right" sx={{ fontVariantNumeric: "tabular-nums" }}>
+                    {micros(stage.avg_us)}
+                  </TableCell>
+                  <TableCell align="right" sx={{ fontVariantNumeric: "tabular-nums" }}>
+                    {micros(stage.p50_us)}
+                  </TableCell>
+                  <TableCell align="right" sx={{ fontVariantNumeric: "tabular-nums" }}>
+                    {micros(stage.p95_us)}
+                  </TableCell>
+                  <TableCell align="right" sx={{ fontVariantNumeric: "tabular-nums" }}>
+                    {micros(stage.max_us)}
+                  </TableCell>
+                  <TableCell>
+                    {!total && (
+                      <Box
+                        role="meter"
+                        aria-label={`${stage.label} share`}
+                        aria-valuenow={Math.round((stage.p95_us / slowest) * 100)}
+                        sx={{ height: 6, bgcolor: "background.raised", clipPath: "inset(0)" }}
+                      >
+                        <Box sx={{ height: 1, width: `${Math.min(100, (stage.p95_us / slowest) * 100)}%`, bgcolor: color }} />
+                      </Box>
+                    )}
+                  </TableCell>
+                </TableRow>
+              );
+            })}
           </TableBody>
         </Table>
       </Card>
       <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 1 }}>
-        One-second windows from the video pipeline's own frame timings.
-        {stats.samples_dropped > 0 && ` ${stats.samples_dropped} samples were skipped so the stream is never slowed.`}
+        Frame timings from the video pipeline over the last second; the bars compare each stage's p95.
+        {stats.samples_dropped > 0 && ` ${stats.samples_dropped} samples skipped to avoid slowing the stream.`}
       </Typography>
     </Box>
   );
 }
 
-function FramePacing({ capture, history, streamFps }: { capture: CaptureStats; history: StreamStats[]; streamFps?: number }) {
+function FramePacing({ capture, streamFps }: { capture: CaptureStats; streamFps?: number }) {
   const static_ = capture.source_fps === 0;
   return (
     <Box sx={{ mb: 3 }}>
       <Stack direction="row" sx={{ alignItems: "center", gap: 1.5, mb: 1.5 }}>
-        <Typography variant="h6">Frame pacing</Typography>
+        <Typography variant="h6" component="h2">
+          Frame pacing
+        </Typography>
         <Chip
           label={pacingLabels[capture.pacing]}
           size="small"
@@ -359,27 +394,21 @@ function FramePacing({ capture, history, streamFps }: { capture: CaptureStats; h
           />
         )}
       </Stack>
-      <Stack direction="row" sx={{ gap: 2, flexWrap: "wrap", mb: 1 }}>
+      <Stack direction="row" sx={{ gap: 1.5, flexWrap: "wrap", mb: 1 }}>
         <Tile
           label="Game frame rate"
           value={static_ ? "Static" : `${capture.source_fps.toFixed(1)} fps`}
           detail={streamFps ? `stream limit ${streamFps} fps` : "new frames per second"}
-          trend={history.map((s) => s.capture?.source_fps ?? 0)}
-          color="success.main"
         />
         <Tile
           label="Frame time"
           value={static_ ? "—" : micros(capture.interval_p50_us)}
           detail={static_ ? "no new frames" : `p95 ${micros(capture.interval_p95_us)} · p99 ${micros(capture.interval_p99_us)} · max ${micros(capture.interval_max_us)}`}
-          trend={history.map((s) => s.capture?.interval_p95_us ?? 0)}
-          color="info.main"
         />
         <Tile
           label="Uneven frame times"
           value={static_ ? "—" : `${capture.uneven_percent.toFixed(1)} %`}
           detail={static_ ? "no new frames" : `changes over 2 ms · σ ${micros(capture.interval_stddev_us)}`}
-          trend={history.map((s) => s.capture?.uneven_percent ?? 0)}
-          color="warning.main"
         />
         <Tile
           label="Capture delay"
@@ -390,8 +419,8 @@ function FramePacing({ capture, history, streamFps }: { capture: CaptureStats; h
       </Stack>
       <Typography variant="caption" color="text.secondary" sx={{ display: "block" }}>
         {capture.pacing === "fixed"
-          ? "Frames are captured on the stream's refresh clock. A client with VRR presentation (Pyrolight with VRR enabled) switches the host to VRR capture."
-          : "Frames are captured as the application presents them, up to the stream's frame rate, and sent with their real frame times, which a VRR client paces the display by."}
+          ? "Captured at the stream's fixed refresh rate. Pyrolight with VRR on switches this to VRR capture."
+          : "Captured as the game presents frames, up to the stream's frame rate, so a VRR client can match its timing."}
       </Typography>
     </Box>
   );
@@ -412,15 +441,13 @@ function megahertz(value: number | null): string | undefined {
 }
 
 /// Capture GPU readings: device sensors, then GPU time per process group.
-function GpuSection({ gpu, history }: { gpu: GpuStats; history: StreamStats[] }) {
-  const tiles: { label: string; value: string; detail?: string; trend?: number[]; color?: string }[] = [];
+function GpuSection({ gpu }: { gpu: GpuStats }) {
+  const tiles: { label: string; value: string; detail?: string }[] = [];
   if (gpu.busy_percent != null) {
     tiles.push({
       label: "GPU busy",
       value: percent(gpu.busy_percent),
       detail: megahertz(gpu.core_clock_mhz) ? `core ${megahertz(gpu.core_clock_mhz)}` : "graphics and compute",
-      trend: history.map((s) => s.gpu?.busy_percent ?? 0),
-      color: "warning.main",
     });
   } else if (gpu.core_clock_mhz != null) {
     tiles.push({ label: "Core clock", value: megahertz(gpu.core_clock_mhz)!, detail: "this GPU reports no busy counter" });
@@ -430,8 +457,6 @@ function GpuSection({ gpu, history }: { gpu: GpuStats; history: StreamStats[] })
       label: "Video encoder",
       value: percent(gpu.encoder_busy_percent),
       detail: "encode engine busy",
-      trend: history.map((s) => s.gpu?.encoder_busy_percent ?? 0),
-      color: "info.main",
     });
   }
   if (gpu.temperature_c != null) {
@@ -463,11 +488,13 @@ function GpuSection({ gpu, history }: { gpu: GpuStats; history: StreamStats[] })
   return (
     <Box sx={{ mb: 3 }} aria-label="GPU">
       <Stack direction="row" sx={{ alignItems: "center", gap: 1.5, mb: 1.5 }}>
-        <Typography variant="h6">GPU</Typography>
+        <Typography variant="h6" component="h2">
+          GPU
+        </Typography>
         <Chip label={gpu.driver} size="small" variant="outlined" />
       </Stack>
       {tiles.length > 0 && (
-        <Stack direction="row" sx={{ gap: 2, flexWrap: "wrap", mb: 2 }}>
+        <Stack direction="row" sx={{ gap: 1.5, flexWrap: "wrap", mb: 2 }}>
           {tiles.map((tile) => (
             <Tile key={tile.label} {...tile} />
           ))}
@@ -622,6 +649,8 @@ function StreamDetails({ session }: { session: SessionDetails }) {
                 ["Target bitrate", bitrate(video.bitrate_bps)],
                 ["Packet size", `${video.packet_size} bytes`],
                 ["Minimum FEC", `${video.minimum_fec_packets} packets per frame`],
+                ...(video.transport ? [["FEC", fecPolicy(video.transport)] as [string, string]] : []),
+                ...(video.transport && pacingDescription(video.transport) ? [["Pacing", pacingDescription(video.transport)!] as [string, string]] : []),
                 ["Encryption", video.encrypted ? "AES-128-GCM" : "Off"],
               ]}
             />
@@ -656,47 +685,95 @@ function StreamDetails({ session }: { session: SessionDetails }) {
   );
 }
 
-export function DesktopPanel({ status, busy, onAuthorize, onRestore }: { status: DesktopStatus; busy: boolean; onAuthorize: () => void; onRestore: () => void }) {
-  const now = useNow();
-  if (status.phase === "disabled") return null;
-  const active = ["active", "grace", "preparing", "restoring", "recovery_required"].includes(status.phase);
-  const remaining = status.grace_deadline_ms == null ? null : Math.max(0, Math.ceil((status.grace_deadline_ms - now) / 1000));
-  return <Card sx={{ mb: 3 }}><CardContent>
-    <Typography variant="h6">Desktop Mode</Typography>
-    {status.reason && <Alert severity={status.phase === "recovery_required" ? "error" : "info"} sx={{ my: 1 }}>{status.reason}</Alert>}
-    {status.mode && active && <Typography>{status.mode.width} × {status.mode.height} @ {status.mode.refresh_millihertz / 1000} Hz · SDR virtual display</Typography>}
-    {remaining != null && <Typography>Physical displays restore in {remaining} seconds unless the client reconnects.</Typography>}
-    {status.audio_remote_only && <Typography color="text.secondary">Desktop sound is routed to the client. Local audio routing restores when Desktop Mode ends.</Typography>}
-    {(status.supported || active) && <Stack direction="row" sx={{ gap: 1, mt: 2 }}>
-      <Button disabled={busy || active || !status.supported} onClick={onAuthorize}>Authorize remote input</Button>
-      <Button disabled={busy || !active} onClick={onRestore} variant="outlined">Restore desktop</Button>
-    </Stack>}
-  </CardContent></Card>;
+/// Under the stream while nothing streams, as on Moonshine's Home: the host's health at a glance
+/// (the full report is on Logs) and what this server offers its clients.
+function Overview({ navigate }: { navigate: (to: string) => void }) {
+  const server = useDaemon().server;
+  if (!server) return null;
+  const checks = server.health?.checks ?? [];
+  const count = (outcome: string) => checks.filter((check) => check.outcome === outcome).length;
+  const open = checks.filter((check) => check.outcome !== "passed");
+  const { address, https_port } = server.listeners;
+  return (
+    <Box sx={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))", gap: 3, alignItems: "start" }}>
+      <Card component="section" aria-labelledby="overview-health">
+        <CardContent>
+          <PanelTitle id="overview-health">Host health</PanelTitle>
+          {checks.length === 0 ? (
+            <Typography variant="body2" color="text.secondary">
+              Startup checks haven't finished yet.
+            </Typography>
+          ) : (
+            <>
+              <Stack direction="row" sx={{ gap: 0.75, flexWrap: "wrap", mb: open.length ? 1.5 : 0 }}>
+                <Chip size="small" color="success" label={`${count("passed")} passed`} />
+                {count("warning") > 0 && <Chip size="small" color="warning" label={`${count("warning")} warning${count("warning") === 1 ? "" : "s"}`} />}
+                {count("failed") > 0 && <Chip size="small" color="error" label={`${count("failed")} failed`} />}
+              </Stack>
+              {open.slice(0, 3).map((check) => (
+                <Stack key={check.name} direction="row" sx={{ gap: 1, py: 1, borderTop: 1, borderColor: "divider", alignItems: "flex-start" }}>
+                  <WarningAmber fontSize="small" color={check.outcome === "failed" ? "error" : "warning"} sx={{ mt: 0.125 }} />
+                  <Box sx={{ minWidth: 0 }}>
+                    <Typography variant="body2" sx={{ fontWeight: 500 }}>
+                      {check.name}
+                    </Typography>
+                    <Typography variant="body2" color="text.secondary" sx={{ display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
+                      {check.message}
+                    </Typography>
+                  </Box>
+                </Stack>
+              ))}
+            </>
+          )}
+          <Button size="small" variant="outlined" sx={{ mt: 1.5 }} onClick={() => navigate("logs")}>
+            {open.length ? "See what to change" : "Open logs"}
+          </Button>
+        </CardContent>
+      </Card>
+      <Card component="section" aria-labelledby="overview-server">
+        <CardContent>
+          <PanelTitle id="overview-server">This server</PanelTitle>
+          <Facts
+            dense
+            rows={[
+              ["GPU", server.capabilities.gpu || "—"],
+              [
+                "Codecs",
+                <Stack key="codecs" direction="row" sx={{ gap: 0.5, flexWrap: "wrap" }}>
+                  {server.capabilities.codecs.map((codec) => (
+                    <Chip key={codec.id} size="small" label={codec.label} />
+                  ))}
+                </Stack>,
+              ],
+              ["HDR", server.capabilities.hdr_advertised ? "Offered to clients" : "Not offered"],
+              ["Address", `${address} · HTTPS ${https_port}`],
+              ["Pairing", server.pairing_enabled ? "Open to new devices" : "Closed"],
+            ]}
+          />
+        </CardContent>
+      </Card>
+    </Box>
+  );
+}
+
+function PanelTitle({ id, children }: { id: string; children: string }) {
+  return (
+    <Typography id={id} component="h2" variant="overline" sx={{ display: "block", color: "text.secondary", mb: 1.5, lineHeight: 1.2 }}>
+      {children}
+    </Typography>
+  );
 }
 
 export function DashboardPage({ navigate }: { navigate: (to: string) => void }) {
   const daemon = useDaemon();
   const [confirm, setConfirm] = useState(false);
   const [ending, setEnding] = useState(false);
-  const [desktop, setDesktop] = useState<DesktopStatus | null>(null);
-  const [desktopBusy, setDesktopBusy] = useState(false);
-  useEffect(() => {
-    if (!daemon.connected) return;
-    let active = true;
-    const poll = () => { void api.desktopStatus().then((status) => { if (active) setDesktop(status); }).catch(() => {}); };
-    poll(); const timer = setInterval(poll, 2000);
-    return () => { active = false; clearInterval(timer); };
-  }, [daemon.connected]);
-  const desktopAction = async (restore: boolean) => {
-    setDesktopBusy(true);
-    try {
-      if (restore) { setDesktop(await api.restoreDesktop()); daemon.notify("success", "Desktop configuration restored."); }
-      else { await api.authorizeDesktop(); daemon.notify("success", "Remote input authorized on the host."); }
-    } catch (error) { daemon.notify("error", errorMessage(error)); }
-    finally { setDesktopBusy(false); }
-  };
   const session = daemon.session?.session;
   const lastStop = daemon.session?.last_stop;
+  // The last stream's graphs keep its targets after it ends.
+  const lastTargets = useRef<ChartTargets>({});
+  if (session?.video) lastTargets.current = { fps: session.video.fps, bitrateBps: session.video.bitrate_bps };
+  const targets = lastTargets.current;
 
   const end = async () => {
     setEnding(true);
@@ -713,9 +790,9 @@ export function DashboardPage({ navigate }: { navigate: (to: string) => void }) 
 
   return (
     <>
-      <PageHeader title="Dashboard" subtitle={daemon.server ? `${daemon.server.name} · Pyroshine ${daemon.server.version}` : undefined} />
+      <PageHeader title="Home" />
       <Hero onEnd={() => setConfirm(true)} navigate={navigate} />
-      {desktop && <DesktopPanel status={desktop} busy={desktopBusy} onAuthorize={() => void desktopAction(false)} onRestore={() => void desktopAction(true)} />}
+      <DesktopRecoveryNotice navigate={navigate} />
       {daemon.session?.phase === "idle" && lastStop?.unexpected && (
         <Alert severity="warning" sx={{ mb: 3 }}>
           The last session ended unexpectedly at {new Date(lastStop.at_ms).toLocaleTimeString()}: {lastStop.detail ?? lastStop.message}
@@ -725,14 +802,15 @@ export function DashboardPage({ navigate }: { navigate: (to: string) => void }) 
       {daemon.session?.phase === "streaming" && daemon.stats?.findings && daemon.stats.epoch === session?.epoch && (
         <Diagnosis findings={daemon.stats.findings} />
       )}
+      {daemon.history.length > 0 && <LiveCharts history={daemon.history} live={daemon.session?.phase === "streaming"} targets={targets} />}
       {daemon.session?.phase === "streaming" && daemon.stats && daemon.stats.epoch === session?.epoch && (
-        <Performance stats={daemon.stats} history={daemon.history} />
+        <Performance stats={daemon.stats} />
       )}
       {daemon.session?.phase === "streaming" && daemon.stats?.capture && daemon.stats.epoch === session?.epoch && (
-        <FramePacing capture={daemon.stats.capture} history={daemon.history} streamFps={session?.video?.fps} />
+        <FramePacing capture={daemon.stats.capture} streamFps={session?.video?.fps} />
       )}
       {daemon.session?.phase === "streaming" && daemon.stats?.gpu && daemon.stats.epoch === session?.epoch && (
-        <GpuSection gpu={daemon.stats.gpu} history={daemon.history} />
+        <GpuSection gpu={daemon.stats.gpu} />
       )}
       {daemon.session?.phase === "streaming" && !daemon.stats && (
         <Typography color="text.secondary" sx={{ mb: 3 }}>
@@ -740,6 +818,7 @@ export function DashboardPage({ navigate }: { navigate: (to: string) => void }) 
         </Typography>
       )}
       {session && <StreamDetails session={session} />}
+      {!session && <Overview navigate={navigate} />}
       <ConfirmDialog
         open={confirm}
         title="End the session?"
@@ -749,7 +828,7 @@ export function DashboardPage({ navigate }: { navigate: (to: string) => void }) 
         onConfirm={() => void end()}
         onClose={() => setConfirm(false)}
       >
-        {session?.capture?.mode === "desktop" ? "This ends Desktop Mode and restores displays and audio routing. Your desktop applications remain open." : <>This closes <strong>{session?.application.title ?? "the application"}</strong> and disconnects the client. Unsaved game progress may be lost.</>}
+        {session?.capture?.mode === "desktop" ? "This ends Desktop Mode and switches your displays and audio back. Your apps stay open." : <>This closes <strong>{session?.application.title ?? "the application"}</strong> and disconnects the client. Unsaved progress may be lost.</>}
       </ConfirmDialog>
     </>
   );

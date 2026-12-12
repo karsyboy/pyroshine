@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::watch::{Filter, WatchTarget};
-use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path};
+use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for};
 use crate::session::application::ApplicationConfig;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,6 +55,11 @@ pub struct FaugusApplicationScannerConfig {
 	/// override the variables Pyroshine sets, such as `DISPLAY`.
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`). The scanner
+	/// reads the launcher's data in the profile's home folder: a path in the home folder means
+	/// the same path there.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub profile: Option<String>,
 }
 
 /// The library, inside the data directory.
@@ -162,7 +167,7 @@ impl FaugusGame {
 /// cannot be read or parsed, typically while Faugus rewrites it, is an error of
 /// the unit, so its games are kept until a retry succeeds.
 pub(crate) fn scan(config: &FaugusApplicationScannerConfig) -> SourceScan {
-	let Some(data_dir) = expand_path(&config.data_dir) else {
+	let Some(data_dir) = expand_path_for(&config.data_dir, config.profile.as_deref()) else {
 		return SourceScan::failed(UnitError::Unavailable(format!(
 			"Cannot expand the Faugus data directory {}",
 			config.data_dir.display()
@@ -242,6 +247,8 @@ pub(crate) fn scan(config: &FaugusApplicationScannerConfig) -> SourceScan {
 			launch_timeout_secs: config.launch_timeout_secs,
 			frame_limit: config.frame_limit.clone(),
 			env: config.env.clone(),
+			profile: config.profile.clone(),
+			host_gamepads: false,
 			..Default::default()
 		};
 		// Faugus generates unique ids, but a hand-edited library may repeat one.
@@ -272,7 +279,7 @@ pub(crate) fn scan(config: &FaugusApplicationScannerConfig) -> SourceScan {
 
 /// The library file and the art directories.
 pub(crate) fn watch_targets(config: &FaugusApplicationScannerConfig) -> Vec<WatchTarget> {
-	let Some(data_dir) = expand_path(&config.data_dir) else {
+	let Some(data_dir) = expand_path_for(&config.data_dir, config.profile.as_deref()) else {
 		return Vec::new();
 	};
 	let mut targets = vec![WatchTarget::directory(data_dir.clone(), Filter::Names(&[GAMES_JSON]))];
@@ -368,6 +375,7 @@ mod tests {
 			launch_timeout_secs: 2,
 			frame_limit: Default::default(),
 			env: Default::default(),
+			profile: None,
 		}
 	}
 

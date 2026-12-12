@@ -15,14 +15,14 @@ describe("unreachable server", () => {
     const html = renderToStaticMarkup(<Unavailable title="Dashboard" />);
     expect(html).toContain("Pyroshine can&#x27;t be reached");
     expect(html).toContain("systemctl status");
-    expect(html).toContain("reconnects automatically");
+    expect(html).toContain("will reconnect when the service is back");
     expect(html).toContain("Reconnecting");
   });
 
   it("mentions the tunnel for remote browsers", () => {
     daemon.reconnecting = false;
     const html = renderToStaticMarkup(<Unavailable title="Settings" />);
-    expect(html).toContain("SSH tunnel or VPN");
+    expect(html).toContain("VPN or SSH tunnel");
     expect(html).not.toContain("Reconnecting");
   });
 });

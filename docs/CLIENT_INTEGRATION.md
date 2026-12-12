@@ -32,6 +32,7 @@ Identities are the catalog keys described in the
 | `steam` | Steam app ID or a non-Steam shortcut's 64-bit launch ID (decimal) | `steam:892970`, `steam:17375808096043008000` |
 | `heroic` | store and app name | `heroic:legendary/Fortnite` |
 | `lutris` | game slug | `lutris:quake` |
+| `epic` | catalog namespace and item ID; a second release of the same item adds its app name | `epic:fn:4fe75bbc5a674f4f9b356b5c90567da5` |
 | `bottles` | program ID, or `umu:` and the UMU game for UMU entries | `bottles:3f2c9e1a-6b4d-4f8e-9a1c-2d7e5b8c0f14`, `bottles:umu:umu-1245620` |
 | `faugus` | Faugus game ID | `faugus:hades` |
 | `desktop` | desktop file ID | `desktop:org.prismlauncher.PrismLauncher.desktop` |
@@ -158,6 +159,22 @@ launch. PyroWave has no 10-bit SDR format, so its `dynamicRangeMode=1` stays
 HDR10. A codec the GPU cannot encode in 10-bit SDR is refused, as any
 unverified profile is.
 
+## Audio quality
+
+The stream layout and the bitrate are negotiated separately, independent of the
+video codec. The client chooses the layout: channel count, and for surround the
+GameStream high-quality layout (`x-nv-audio.surround.AudioQuality`), whose
+separate mono streams it must decode. The bitrate of stereo and the normal
+surround layouts comes from an audio quality level (`AudioQuality` in
+`moonshine-core/src/session/stream/audio/mod.rs`). DESCRIBE advertises the highest level as
+`x-moonshine-audio.quality:2`; Pyrolight requests a level (`0` standard, `1`
+high, `2` maximum) with the same attribute in ANNOUNCE. A higher number selects
+the highest level; malformed or duplicated values are rejected with 400. Other
+clients get `[stream.audio] quality`. Opus packets carry their own size, so every
+client decodes every level. The high-quality surround layouts keep their fixed
+bitrates. User-facing levels and bitrates are in
+[`[stream.audio]`](CONFIGURATION.md#streamaudio).
+
 ## Live bitrate
 
 A paired client may change the encoder bitrate of its own stream without
@@ -171,7 +188,9 @@ GET /bitrate?bitrate=20000   (HTTPS, paired client certificate)
 This is the runtime call that Vibepollo and Foundation Sunshine define;
 Nightjar sends it from its stream menu and automatic bitrate. `bitrate` is in kbps, like `x-ml-video.configuredBitrateKbps`, and
 the reply's `<bitrate>` is the rate the encoder accepted: the profile's maximum
-may lower it, and PyroWave's per-frame budget is aligned down to 4 bytes.
+may lower it, PyroWave is bounded by the host's Ethernet link
+([link bound](PYROWAVE.md#bitrate-and-bandwidth)), and PyroWave's per-frame
+budget is aligned down to 4 bytes.
 
 | Status | `<bitrate>` | Cause |
 | --- | --- | --- |
@@ -233,7 +252,7 @@ cargo test -p moonshine-core --lib -- app_scanner::catalog webserver steam_insta
 - `app_scanner::steam::tests` and `app_scanner::service::tests::steam_shortcuts_*`:
   saved shortcut launch IDs, custom art, profile/file watches, catalog refresh,
   rename stability and retention during failed reads.
-- `webserver::security_tests::serverinfo_advertises_the_app_sources_version`.
+- `webserver::security_tests::serverinfo_advertises_integration_versions`.
 - `session::steam_game::tests`: log parsing from real Steam lines, the state
   machine, tailing across partial writes and rotation, read bounds, and the
   observer ending with the session.

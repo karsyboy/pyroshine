@@ -35,7 +35,7 @@ Start parameters:
 | `fps` | 10–480 | Frame rate to emulate. |
 | `shape` | `burst` or `paced` | Conventional (H.264/HEVC/AV1) or PyroWave transmission. |
 | `packetsize` | 256–9000, default 1392 | Moonlight `packetSize`; clamped by `stream.video.max_packet_size` like RTSP. |
-| `encrypted` | 0/1 | The client would request video encryption; honored only when `stream.video.encrypt` is on, as in RTSP. |
+| `encrypted` | 0/1 | The client would request video encryption; honored only when the peer's [encryption policy](CONFIGURATION.md#stream) offers video encryption (mode 1 or 2), as in RTSP. |
 | `qos` | 0/1 | Mark datagrams with the video DSCP class (CS5), as a QoS stream would be. |
 
 Errors use the GameStream convention: HTTP 200 with `status_code` and

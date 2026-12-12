@@ -5,7 +5,6 @@
   cmake,
   pkg-config,
   libdrm,
-  libevdev,
   libpulseaudio,
   pipewire,
   libxkbcommon,
@@ -53,19 +52,13 @@ rustPlatform.buildRustPackage {
     allowBuiltinFetchGit = true;
   };
 
-  # The local inputtino-sys patch includes its native C++ source tree.
-  postPatch = ''
-    substituteInPlace vendor/inputtino/bindings/rust/inputtino-sys/build.rs \
-      --replace-fail 'println!("cargo:rustc-link-lib=c++");' ""
-  '';
-
   cargoBuildFlags = [ "--workspace" ];
 
   nativeBuildInputs = [
     addDriverRunpath # see postFixup
-    cmake # inputtino-sys and aws-lc-sys build their C/C++ via cmake
+    cmake # aws-lc-sys builds its C via cmake
     pkg-config
-    rustPlatform.bindgenHook # inputtino-sys generates its bindings at build time
+    rustPlatform.bindgenHook # pipewire-sys and libspa-sys generate their bindings at build time
   ];
   # cmake above is only for vendored crates' build scripts; the workspace
   # itself is plain cargo, so don't let cmake's setup hook take over
@@ -74,7 +67,6 @@ rustPlatform.buildRustPackage {
 
   buildInputs = [
     libdrm
-    libevdev
     libpulseaudio
     pipewire
     libxkbcommon
@@ -103,15 +95,23 @@ rustPlatform.buildRustPackage {
     substituteInPlace $out/share/applications/pyroshine.desktop \
       --replace-fail 'Exec=pyroshine ' "Exec=$out/bin/moonshine "
 
-    # Input-group access + active-seat ACLs for /dev/uinput and /dev/uhid,
-    # picked up by services.udev.packages.
-    install -Dm644 dist/60-moonshine.rules $out/lib/udev/rules.d/60-moonshine.rules
+    # Runs a game in gamescope at the client's resolution (see
+    # docs/TIPS.md), also under upstream's name. gamescope itself comes from
+    # the user's PATH.
+    install -Dm755 dist/pyroshine-gamescope $out/bin/pyroshine-gamescope
+    ln -s pyroshine-gamescope $out/bin/moonshine-gamescope
 
-    # Polkit rule that lets the 'moonshine' group hold a block-type sleep
-    # inhibitor (used by the suspend-inhibit tip in docs/TIPS.md). The group itself
-    # is declared in the NixOS module; the rule is referenced from there.
-    install -Dm644 dist/50-moonshine-inhibit-sleep.rules \
-      $out/share/polkit-1/rules.d/50-moonshine-inhibit-sleep.rules
+    # Input-group access + active-seat ACLs for /dev/uinput and /dev/uhid,
+    # and /dev/cuse for the sandbox's uinput proxy; picked up by
+    # services.udev.packages. The same files as the native packages.
+    install -Dm644 dist/60-pyroshine.rules $out/lib/udev/rules.d/60-pyroshine.rules
+    # Gives the sandbox's pads to the pyroshine group, not the seat's user.
+    install -Dm644 dist/72-pyroshine-isolation.rules $out/lib/udev/rules.d/72-pyroshine-isolation.rules
+
+    # Polkit rule that lets the 'pyroshine' group hold a block-type sleep
+    # inhibitor. The group itself is declared in the NixOS module.
+    install -Dm644 dist/50-pyroshine-inhibit-sleep.rules \
+      $out/share/polkit-1/rules.d/50-pyroshine-inhibit-sleep.rules
   '';
 
   postFixup = ''

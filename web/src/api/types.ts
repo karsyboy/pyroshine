@@ -79,6 +79,20 @@ export interface VideoDetails {
   pyrowave_dialect: string | null;
   /** Encoder backend and GPU; absent from older daemons. */
   encoder?: EncoderDetails | null;
+  /** Parity policy and transport pacing; absent from older daemons. */
+  transport?: TransportDetails | null;
+}
+
+export interface TransportDetails {
+  fec_mode: "off" | "fixed" | "auto" | string;
+  /** The fixed percentage, or where automatic FEC starts. */
+  fec_percentage: number;
+  fec_min_percentage: number;
+  fec_max_percentage: number;
+  /** PyroWave only: `link` (sent at the wired link's burst share) or `bitrate` (spread over the frame's bitrate window). */
+  pacing?: "link" | "bitrate" | string | null;
+  host_link_mbps?: number | null;
+  client_link_mbps?: number | null;
 }
 
 export interface EncoderDetails {
@@ -234,6 +248,47 @@ export interface StreamStats {
   findings?: Finding[];
   /** Capture GPU activity; absent when the driver exposes no sensors (and from older daemons). */
   gpu?: GpuStats | null;
+  /** Parity the frames carried and the client's loss reports; absent from older daemons. */
+  fec?: FecStats | null;
+  /** Round trip, socket waits, host queue drops, client requests, audio underruns; absent from older daemons. */
+  network?: NetworkStats | null;
+}
+
+/** Forward error correction over one window (or a span of windows in a session timeline). */
+export interface FecStats {
+  percent_avg: number;
+  percent_min: number;
+  percent_max: number;
+  /** Highest percentage configured or chosen by automatic FEC. */
+  requested_percent_max: number;
+  data_shards: number;
+  parity_shards: number;
+  /** Moonlight reports only blocks that lost packets: zero means no loss was reported. */
+  client_reports: number;
+  client_missing_packets: number;
+  client_recovered_blocks: number;
+  client_unrecoverable_blocks: number;
+  /** Largest share of one reported block the client lost, in percent; absent from older daemons. */
+  client_worst_block_loss_percent?: number;
+  /** Data packets of the reported blocks; divided by `client_reports`, their average size. */
+  client_block_data_packets?: number;
+}
+
+/** The network around the video stream over a window (or a span, or a whole session). */
+export interface NetworkStats {
+  /** Round-trip time to the client (ENet's smoothed estimate at the client's pings). */
+  rtt_avg_ms?: number | null;
+  rtt_max_ms?: number | null;
+  /** Times the video socket's send buffer was full and the time spent waiting; waits lose nothing. */
+  socket_waits: number;
+  socket_wait_ms: number;
+  /** Packets the host's network queue dropped (whole interface, read every few seconds). */
+  host_queue_drops: number;
+  /** Keyframes and reference-frame invalidations the client asked for after losing frames. */
+  idr_requests: number;
+  reference_invalidations: number;
+  /** Times an application's audio stream ran dry. */
+  audio_underruns: number;
 }
 
 /** Capture GPU readings over one window. Each value is null when the driver does not report it. */
@@ -470,13 +525,47 @@ export interface HistoryEntry {
     bitrate_bps: number;
     encoder?: string | null;
     gpu?: string | null;
+    packet_size?: number | null;
+    encrypted?: boolean | null;
+    transport?: TransportDetails | null;
   } | null;
   audio_channels?: number | null;
   disconnects: number;
   reconnects: number;
-  events: { at_ms: number; kind: "disconnected" | "reconnected" | "stopped" | string; detail?: string | null }[];
+  events: { at_ms: number; kind: "disconnected" | "reconnected" | "video_changed" | "stopped" | string; detail?: string | null }[];
   stop?: { reason: string; message: string; detail?: string | null; hint?: string | null; unexpected: boolean } | null;
   performance?: PerformanceSummary | null;
+  /** Pyroshine version that recorded the session; absent from older records. */
+  server_version?: string | null;
+  /** Statistics over time; only when one session is requested, and absent from older records. */
+  timeline?: TimelinePoint[] | null;
+}
+
+/** One or more consecutive statistics windows of a session; long sessions merge neighbours. */
+export interface TimelinePoint {
+  at_ms: number;
+  span_ms: number;
+  windows: number;
+  frames: number;
+  fps: number;
+  fps_min: number;
+  source_fps?: number | null;
+  key_frames: number;
+  encoded_bitrate_bps: number;
+  wire_bitrate_bps: number;
+  /** Average microseconds per stage id, including `total`. */
+  stage_avg_us: Record<string, number>;
+  latency_p95_us: number;
+  latency_max_us: number;
+  stale_frames_dropped: number;
+  failed_packets: number;
+  discarded_packets: number;
+  composited_frames?: number;
+  fec?: FecStats | null;
+  network?: NetworkStats | null;
+  gpu_busy_percent?: number | null;
+  encoder_busy_percent?: number | null;
+  gpu_temperature_c?: number | null;
 }
 
 export interface PerformanceSummary {
@@ -495,6 +584,29 @@ export interface PerformanceSummary {
   encoder_busy_avg_percent?: number | null;
   gpu_temperature_max_c?: number | null;
   findings: { id: string; severity: string; title: string; windows: number }[];
+  key_frames?: number | null;
+  source_fps_avg?: number | null;
+  composited_percent?: number | null;
+  samples_dropped?: number | null;
+  fec?: FecSummary | null;
+  network?: NetworkStats | null;
+}
+
+export interface FecSummary {
+  percent_avg: number;
+  percent_max: number;
+  /** Streaming time with any parity. */
+  protected_ms: number;
+  client_reports: number;
+  client_missing_packets: number;
+  client_recovered_blocks: number;
+  client_unrecoverable_blocks: number;
+  windows_with_loss: number;
+  windows_with_unrecoverable_loss: number;
+  worst_block_loss_percent?: number;
+  block_data_packets_avg?: number | null;
+  /** Streaming time with parity at the configured maximum. */
+  at_max_ms?: number;
 }
 
 export interface HistoryPage {
@@ -522,6 +634,15 @@ export interface UpdateStatus {
 }
 
 /// `GetLibrary` / `daemon://library`: the application catalog.
+/** A single-use token for a browser stream (`POST /api/v1/stream/token`). */
+export interface StreamToken {
+  token: string;
+  /** The UDP port; the host is the page's own. */
+  port: number;
+  /** SHA-256 of the stream's self-signed certificate, for `serverCertificateHashes`. */
+  certificate_hash: number[];
+}
+
 export interface LibrarySnapshot {
   generation: number;
   scanning: boolean;

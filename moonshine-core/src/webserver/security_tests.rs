@@ -32,6 +32,7 @@ fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 		probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
 		name: "SecurityTest".into(),
 		rtsp_port: 48010,
+		encryption_policy: Default::default(),
 		webserver_config: WebserverConfig {
 			port: HTTP_PORT,
 			enable_pairing,
@@ -132,6 +133,19 @@ struct PairingClient {
 impl PairingClient {
 	fn new(unique_id: &str, pin: &str) -> Self {
 		let (cert_pem, key_pem) = crate::tls::create_certificate().unwrap();
+		Self::with_identity(unique_id, pin, cert_pem, key_pem)
+	}
+
+	/// A client with an RSA-4096 identity, which Moonlight generates by default since moonlight-qt
+	/// 141ac1a2.
+	fn rsa_4096(unique_id: &str, pin: &str) -> Self {
+		let key = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa4096).unwrap();
+		let key_pem = crate::tls::pkcs8_pem(&key).unwrap();
+		let (cert_pem, key_pem) = crate::tls::self_signed_certificate(key_pem).unwrap();
+		Self::with_identity(unique_id, pin, cert_pem, key_pem)
+	}
+
+	fn with_identity(unique_id: &str, pin: &str, cert_pem: String, key_pem: String) -> Self {
 		Self {
 			unique_id: unique_id.into(),
 			cert_pem,
@@ -354,6 +368,36 @@ async fn pairing_requires_operator_approval_outside_the_gamestream_routes() {
 	assert!(client.complete(&server).await);
 	assert!(client_manager.is_cert_paired(&client.fingerprint()).unwrap());
 	assert!(client_manager.pending_approval(&client.unique_id).is_none());
+}
+
+/// A client with an RSA-4096 identity pairs (its larger signatures pass the pairing secret check)
+/// and authenticates over HTTPS.
+#[tokio::test]
+async fn rsa_4096_client_pairs() {
+	let Fixture {
+		server,
+		client_manager,
+		_directory,
+	} = fixture(true, WebLimits::default());
+	let client = PairingClient::rsa_4096("0123456789ABCDEF", "4321");
+	let server_cert = client.request_server_cert(&server);
+	client.wait_pending(&client_manager).await;
+	let token = shown_token(&client_manager, &client.unique_id);
+	client_manager
+		.register_pin(&client.unique_id, &client.pin, &token)
+		.unwrap();
+	let (status, body) = tokio::time::timeout(Duration::from_secs(5), server_cert)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(status, 200, "{body}");
+
+	assert!(client.complete(&server).await);
+	assert!(client_manager.is_cert_paired(&client.fingerprint()).unwrap());
+
+	// Its certificate then authenticates HTTPS requests.
+	let address = serve_https(&server).await;
+	assert_eq!(credential_request(address, &client, "/applist").await, 200);
 }
 
 /// A wrong operator PIN cannot complete pairing.
@@ -728,6 +772,154 @@ fn launch_params(overrides: &[(&str, Option<&str>)]) -> HashMap<String, String> 
 }
 
 #[tokio::test]
+async fn rtsp_encryption_policy_matches_corever_at_http_boundary() {
+	use crate::session::stream::encryption::EncryptionPolicy;
+
+	let mut fixture = fixture(true, WebLimits::default());
+	let server = &mut fixture.server;
+	let lan: SocketAddr = REMOTE.parse().unwrap();
+	let wan: SocketAddr = "203.0.113.10:50000".parse().unwrap();
+	let mapped_wan: SocketAddr = "[::ffff:203.0.113.10]:50000".parse().unwrap();
+	for (mode, peer, corever, expected) in [
+		(1, wan, None, Ok(false)),
+		(1, wan, Some("0"), Ok(false)),
+		(1, wan, Some("1"), Ok(true)),
+		(2, wan, None, Err(403)),
+		(2, wan, Some("0"), Err(403)),
+		(2, wan, Some("1"), Ok(true)),
+		(2, mapped_wan, Some("0"), Err(403)),
+		(2, wan, Some("2"), Ok(true)),
+		(2, lan, None, Ok(false)),
+		(2, lan, Some("1"), Ok(true)),
+		(2, lan, Some("-1"), Err(400)),
+		(1, wan, Some("yes"), Err(400)),
+		(2, wan, Some("4294967296"), Err(400)),
+	] {
+		server.encryption_policy = EncryptionPolicy::new(0, mode);
+		let params = launch_params(&[("corever", corever)]);
+		assert_eq!(
+			server.rtsp_encryption(&params, peer).map_err(|(code, _)| code),
+			expected
+		);
+	}
+	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
+}
+
+/// The HTTP policy and fresh-key checks must run before replacing a live
+/// application, changing the client address or publishing a new key generation.
+#[tokio::test]
+async fn rejected_encryption_requests_preserve_the_live_session() {
+	use crate::app_scanner::{Library, legacy_id};
+	use crate::session::application::ApplicationConfig;
+	use crate::session::stream::encryption::EncryptionPolicy;
+
+	let mut fixture = fixture(true, WebLimits::default());
+	fixture.server.encryption_policy = EncryptionPolicy::new(0, 2);
+	fixture.server.library = Library::fixed(&[
+		ApplicationConfig {
+			title: "First".into(),
+			command: vec!["/usr/bin/true".into()],
+			..Default::default()
+		},
+		ApplicationConfig {
+			title: "Second".into(),
+			command: vec!["/usr/bin/true".into()],
+			..Default::default()
+		},
+	]);
+	let server = &fixture.server;
+	let entry = server.library.catalog().find(legacy_id("First")).unwrap().clone();
+	let next = legacy_id("Second").to_string();
+	let lan: SocketAddr = REMOTE.parse().unwrap();
+	let wan: SocketAddr = "203.0.113.10:50000".parse().unwrap();
+	let key_hex = "07070707070707070707070707070707";
+	let keys = SessionKeyData::from_params(key_hex, "1").unwrap();
+	let _foreground = server
+		.session_manager
+		.reporting_session_for_test(SessionContext {
+			application: entry.application,
+			application_id: entry.id,
+			resolution: (1920, 1080),
+			refresh_rate: 60,
+			hdr: false,
+			hdr_mode: None,
+			audio_channels: AudioChannels::Stereo,
+			audio_channel_mask: 3,
+			client_ip: lan.ip(),
+			client_identity: None,
+			vrr_requested: false,
+			browser: None,
+			keys: SessionKeys::Keys(keys.clone()),
+		})
+		.await;
+	server
+		.session_manager
+		.authorize_encrypted_rtsp_for_test(lan.ip(), keys)
+		.await;
+	let (grant, active_keys) = server.session_manager.authorize_rtsp(lan.ip()).await.unwrap();
+	let active_keys = active_keys.unwrap();
+	let original = server.session_manager.session_view().await.unwrap();
+	for (corever, code) in [(None, 403), (Some("0"), 403), (Some("bad"), 400)] {
+		let params = launch_params(&[("appid", Some(&next)), ("corever", corever)]);
+		let launch = body_text(server.launch(params.clone(), None, wan, Some("client".into())).await).await;
+		let resume = body_text(server.resume(params, None, wan, Some("client".into())).await).await;
+		let status = format!("status_code=\"{code}\"");
+		assert!(launch.contains(&status), "{corever:?}: {launch}");
+		assert!(resume.contains(&status), "{corever:?}: {resume}");
+	}
+
+	// A key ID change does not make an already admitted AES key fresh.
+	let params = launch_params(&[
+		("appid", Some(&next)),
+		("corever", Some("1")),
+		("rikey", Some(key_hex)),
+		("rikeyid", Some("2")),
+	]);
+	let resume = body_text(server.resume(params.clone(), None, wan, Some("client".into())).await).await;
+	assert!(
+		resume.contains("status_code=\"400\"") && resume.contains("fresh session key"),
+		"{resume}"
+	);
+	// An initial replacement prompt changes no session state; a confirmed
+	// launch using the old key is rejected before the existing app is stopped.
+	let prompt = body_text(server.launch(params.clone(), None, wan, Some("client".into())).await).await;
+	assert!(prompt.contains("status_code=\"410\""), "{prompt}");
+	let launch = body_text(server.launch(params, None, wan, Some("client".into())).await).await;
+	assert!(
+		launch.contains("status_code=\"400\"") && launch.contains("fresh session key"),
+		"{launch}"
+	);
+	assert!(!resume.contains(key_hex) && !launch.contains(key_hex));
+
+	// A fresh key is not consumed by the first replacement confirmation prompt.
+	let fresh = "08080808080808080808080808080808";
+	let params = launch_params(&[("appid", Some(&next)), ("corever", Some("1")), ("rikey", Some(fresh))]);
+	let prompt = body_text(server.launch(params, None, wan, Some("other-client".into())).await).await;
+	assert!(prompt.contains("status_code=\"410\""), "{prompt}");
+	let fresh = SessionKeyData::from_params(fresh, "3")
+		.unwrap()
+		.with_rtsp_encryption(true);
+	assert!(server.reserve_rtsp_key(&fresh).await.is_ok());
+
+	let (current, current_keys) = server.session_manager.authorize_rtsp(lan.ip()).await.unwrap();
+	let current_keys = current_keys.unwrap();
+	assert_eq!(current, grant);
+	assert_eq!(
+		current_keys.material().generation(),
+		active_keys.material().generation()
+	);
+	assert_eq!(current_keys.key_id(), active_keys.key_id());
+	assert!(server.session_manager.authorize_rtsp(wan.ip()).await.is_none());
+	let view = server.session_manager.session_view().await.unwrap();
+	assert_eq!(
+		(view.epoch, view.application_id, view.client_ip),
+		(original.epoch, original.application_id, lan.ip())
+	);
+	server.session_manager.stop_session().await.unwrap();
+	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
+}
+
+#[tokio::test]
 async fn malformed_resume_from_another_client_preserves_reported_address() {
 	use crate::session::stream::audio::AudioChannels;
 
@@ -749,6 +941,7 @@ async fn malformed_resume_from_another_client_preserves_reported_address() {
 			client_ip: client,
 			client_identity: None,
 			vrr_requested: false,
+			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([7; 16]),
 				crate::session::RemoteInputKeyId::new(1),
@@ -1106,6 +1299,7 @@ async fn catalog_refresh_during_an_active_stream_leaves_it_untouched() {
 			client_ip: client,
 			client_identity: None,
 			vrr_requested: false,
+			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([7; 16]),
 				crate::session::RemoteInputKeyId::new(1),
@@ -1147,12 +1341,17 @@ async fn catalog_refresh_during_an_active_stream_leaves_it_untouched() {
 
 	// Clients are still told the game they launched is running.
 	let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
-	let info = body_text(server.server_info(HashMap::new(), None, peer, None, false, None).await).await;
+	let info = body_text(server.server_info(None, peer, None, false, None).await).await;
 	assert!(
 		info.contains(&format!("<currentgame>{}</currentgame>", entry.id)),
 		"{info}"
 	);
 	assert!(info.contains("MOONSHINE_SERVER_BUSY"), "{info}");
+	// Pair status comes from a paired client certificate, never from the
+	// shared `uniqueid` Moonlight clients send.
+	assert!(info.contains("<PairStatus>0</PairStatus>"), "{info}");
+	let https_info = body_text(server.server_info(None, peer, None, true, None).await).await;
+	assert!(https_info.contains("<PairStatus>0</PairStatus>"), "{https_info}");
 
 	server.session_manager.stop_session().await.unwrap();
 }
@@ -1199,6 +1398,7 @@ async fn serverinfo_reports_steam_game_state_with_the_running_game() {
 			client_ip: "127.0.0.1".parse().unwrap(),
 			client_identity: None,
 			vrr_requested: false,
+			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([7; 16]),
 				crate::session::RemoteInputKeyId::new(1),
@@ -1307,6 +1507,7 @@ async fn live_bitrate_requires_a_paired_caller_and_its_own_stream() {
 			client_ip: client.ip(),
 			client_identity: None,
 			vrr_requested: false,
+			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([7; 16]),
 				crate::session::RemoteInputKeyId::new(1),
@@ -1385,6 +1586,7 @@ async fn launch_of_another_application_asks_for_confirmation_first() {
 			client_ip: peer.ip(),
 			client_identity: None,
 			vrr_requested: false,
+			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([7; 16]),
 				crate::session::RemoteInputKeyId::new(1),

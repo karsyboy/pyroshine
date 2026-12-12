@@ -37,7 +37,7 @@ function PasswordCard() {
       setCurrent("");
       setNext("");
       setConfirm("");
-      notify("success", "Password changed. Other browsers were signed out.");
+      notify("success", "Password changed. Other browsers have been signed out.");
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -118,7 +118,7 @@ function SessionsCard() {
           <Box>
             <Typography variant="h6">Signed-in browsers</Typography>
             <Typography variant="body2" color="text.secondary">
-              A browser stays signed in for up to 30 days, or 7 days without use.
+              Browsers stay signed in for 30 days, or 7 days if unused.
             </Typography>
           </Box>
           <Button variant="outlined" startIcon={<Logout />} onClick={() => void auth.logout()}>
@@ -157,7 +157,7 @@ export function MaintenancePage({ navigate }: { navigate: (to: string) => void }
   const { server } = useDaemon();
   return (
     <>
-      <PageHeader title="Maintenance" subtitle="The service, its restart, and who can use this page." />
+      <PageHeader title="Maintenance" subtitle="Restart the service and manage access to this page." />
       <Stack sx={{ gap: 3 }}>
         <Card>
           <CardContent sx={{ p: { xs: 2, sm: 3 } }}>
@@ -175,15 +175,14 @@ export function MaintenancePage({ navigate }: { navigate: (to: string) => void }
               />
             )}
             <Alert severity="info" sx={{ my: 2 }}>
-              Saved settings take effect when the service restarts. Restarting ends a running stream; pairings, settings and
-              history are kept. This page reconnects by itself afterwards.
+              Restart to apply saved settings. This ends any running stream. Pairings, settings and history are kept.
             </Alert>
             <Box sx={{ mb: 2 }}>
               <RestartButton variant="contained" />
             </Box>
             <Stack sx={{ gap: 1, maxWidth: 560 }}>
               <Typography variant="body2" color="text.secondary">
-                Restart from a terminal (on the host or over SSH):
+                Restart from a terminal:
               </Typography>
               <CopyableCommand command='sudo systemctl restart "pyroshine@$USER"' />
               <Typography variant="body2" color="text.secondary">

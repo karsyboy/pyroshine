@@ -13,11 +13,11 @@
 //! at version 2, so Steam Input keeps its existing pointer path.
 
 use smithay::backend::input::KeyState;
-use smithay::input::keyboard::{FilterResult, KeyboardHandle, Keycode, xkb};
+use smithay::input::keyboard::{KeyboardHandle, KeyboardSource, Keycode, xkb};
 use smithay::reexports::wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
-use smithay::utils::SERIAL_COUNTER;
 use std::sync::Mutex;
 
+use super::input::inject_key;
 use super::state::MoonshineCompositor;
 
 #[allow(dead_code, unused_imports, non_upper_case_globals, clippy::all)]
@@ -141,11 +141,12 @@ impl Dispatch<GamescopeInputMethod, InputMethodData> for MoonshineCompositor {
 				let Some(keyboard) = state.seat.get_keyboard() else {
 					return;
 				};
+				let source = KeyboardSource::new_auxiliary();
 				if let Some(text) = text {
-					type_text(state, &keyboard, &text);
+					type_text(state, &keyboard, source, &text);
 				}
 				if let Some(keycode) = action.and_then(action_keycode) {
-					tap(state, &keyboard, Keycode::new(keycode));
+					tap(state, &keyboard, source, Keycode::new(keycode));
 				}
 			},
 			// Pointer requests (version 3) are never sent at version 2.
@@ -187,7 +188,12 @@ fn keysym_for(ch: char) -> xkb::Keysym {
 	xkb::utf32_to_keysym(ch as u32)
 }
 
-fn type_text(state: &mut MoonshineCompositor, keyboard: &KeyboardHandle<MoonshineCompositor>, text: &str) {
+fn type_text(
+	state: &mut MoonshineCompositor,
+	keyboard: &KeyboardHandle<MoonshineCompositor>,
+	source: KeyboardSource,
+	text: &str,
+) {
 	for ch in text.chars() {
 		let keysym = keysym_for(ch);
 		if keysym == xkb::Keysym::NoSymbol {
@@ -197,11 +203,11 @@ fn type_text(state: &mut MoonshineCompositor, keyboard: &KeyboardHandle<Moonshin
 		match key_in_seat_keymap(state, keyboard, keysym) {
 			Some((keycode, shift)) => {
 				if shift {
-					press(state, keyboard, Keycode::new(KEY_LEFTSHIFT), KeyState::Pressed);
+					press(state, keyboard, source, Keycode::new(KEY_LEFTSHIFT), KeyState::Pressed);
 				}
-				tap(state, keyboard, keycode);
+				tap(state, keyboard, source, keycode);
 				if shift {
-					press(state, keyboard, Keycode::new(KEY_LEFTSHIFT), KeyState::Released);
+					press(state, keyboard, source, Keycode::new(KEY_LEFTSHIFT), KeyState::Released);
 				}
 			},
 			// Rare: the layout lacks it. A temporary keymap types it; an X
@@ -246,24 +252,30 @@ fn key_in_seat_keymap(
 	})
 }
 
-fn tap(state: &mut MoonshineCompositor, keyboard: &KeyboardHandle<MoonshineCompositor>, keycode: Keycode) {
-	press(state, keyboard, keycode, KeyState::Pressed);
-	press(state, keyboard, keycode, KeyState::Released);
+fn tap(
+	state: &mut MoonshineCompositor,
+	keyboard: &KeyboardHandle<MoonshineCompositor>,
+	source: KeyboardSource,
+	keycode: Keycode,
+) {
+	press(state, keyboard, source, keycode, KeyState::Pressed);
+	press(state, keyboard, source, keycode, KeyState::Released);
 }
 
 fn press(
 	state: &mut MoonshineCompositor,
 	keyboard: &KeyboardHandle<MoonshineCompositor>,
+	source: KeyboardSource,
 	keycode: Keycode,
 	key_state: KeyState,
 ) {
-	keyboard.input::<(), _>(
+	inject_key(
 		state,
+		keyboard,
+		source,
 		keycode,
 		key_state,
-		SERIAL_COUNTER.next_serial(),
 		smithay::backend::input::InputTime::now(),
-		|_, _, _| FilterResult::Forward,
 	);
 }
 

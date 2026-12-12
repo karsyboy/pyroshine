@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { LibraryApplication, LibrarySnapshot, LibrarySource } from "../api/types";
-import { LibraryContent, LibraryPage, PAGE_SIZE, filterApplications } from "./Library";
+import { LibraryContent, LibraryPage, PAGE_SIZE, filterApplications, rowKeys } from "./Library";
 
 const library = vi.hoisted(() => ({
   state: {
@@ -88,6 +88,17 @@ describe("filtering", () => {
   });
 });
 
+describe("row keys", () => {
+  it("stay unique when the server lists one key twice, and the same under any filter", () => {
+    const first = app({ key: "steam:2694490", title: "Path of Exile 2" });
+    const duplicate = app({ key: "steam:2694490", title: "Path of Exile 2", state: "duplicate", offered: false });
+    const faugus = app({ key: "faugus:battlenet", title: "Battle.net", source: "faugus", source_label: "Faugus Launcher" });
+    const keys = rowKeys([first, duplicate, faugus]);
+    expect([keys.get(first), keys.get(duplicate), keys.get(faugus)]).toEqual(["steam:2694490", "steam:2694490#1", "faugus:battlenet"]);
+    expect(new Set(keys.values()).size).toBe(3);
+  });
+});
+
 describe("library page", () => {
   it("tells manual and discovered applications apart and offers visibility controls for discovered ones", () => {
     const html = render(snapshot());
@@ -121,14 +132,14 @@ describe("library page", () => {
     expect(html).toContain("Partly unavailable");
     expect(html).toContain("Steam library /mnt/games is not accessible");
     expect(html).toContain("Mount the drive or fix its permissions, then rescan.");
-    expect(html).toContain("(2 from the last successful scan)");
+    expect(html).toContain("(2 from the last good scan)");
     expect(html).toContain("Periodic checks");
   });
 
   it("explains disabled automatic updates and missing scanners", () => {
     const html = render(snapshot({ auto_refresh: false, sources: [] }));
     expect(html).toContain("Automatic updates are off");
-    expect(html).toContain("No launchers are scanned");
+    expect(html).toContain("No game launchers added");
   });
 
   it("renders large libraries a page at a time", () => {
@@ -140,7 +151,7 @@ describe("library page", () => {
 
   it("explains a daemon without a library", () => {
     library.state = { ...library.state, snapshot: null, error: { kind: "incompatible", message: "Unknown method" } };
-    expect(renderToStaticMarkup(<LibraryPage navigate={() => {}} />)).toContain("does not report its game library");
+    expect(renderToStaticMarkup(<LibraryPage navigate={() => {}} />)).toContain("support the game library");
     library.state = { ...library.state, snapshot: snapshot(), error: null };
     expect(renderToStaticMarkup(<LibraryPage navigate={() => {}} />)).toContain("offered to clients");
   });
@@ -151,7 +162,7 @@ describe("artwork", () => {
     const html = render(snapshot());
     expect(html).toContain('src="/api/v1/library/artwork?key=steam%3A620&amp;v=3"');
     expect(html).toContain('loading="lazy"');
-    expect(html).toContain("No box art: clients show a placeholder");
+    expect(html).toContain("No box art");
     expect(html).not.toContain("key=desktop%3Aportal.desktop");
   });
 });

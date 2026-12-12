@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
 use std::os::fd::{AsFd, AsRawFd, IntoRawFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -74,7 +74,9 @@ const API_VERSION: (u32, u32, u32) = (1, 1, 0);
 type ResultCode = i32;
 const SUCCESS: ResultCode = 0;
 
-fn wire_v1_frame_budget(bitrate: usize, fps: u32) -> Option<usize> {
+/// The bytes each frame of a `bitrate` stream may take, or `None` outside wire v1's 1 KiB to
+/// 3 MiB frames.
+pub(crate) fn wire_v1_frame_budget(bitrate: usize, fps: u32) -> Option<usize> {
 	let divisor = (fps as usize).checked_mul(8)?;
 	let bytes = bitrate.checked_div(divisor)? & !3;
 	(1024..=PYROWAVE_MAX_FRAME_BYTES - 8).contains(&bytes).then_some(bytes)
@@ -200,10 +202,10 @@ impl PyroWaveQueueMode {
 		}
 	}
 }
-// Compatibility creation starts on graphics unless high global priority is
-// granted (Granite's HIGH global priority only applies to async compute and
-// switches the device to compute). Failure of an optional queue preference
-// leaves graphics usable, including fallback API failure.
+// Compatibility creation starts on graphics, or on compute when HIGH global
+// priority is requested and granted (Granite's HIGH priority only applies to
+// async compute). Failure of an optional queue preference leaves graphics
+// usable, including fallback API failure.
 fn select_queue(
 	mode: PyroWaveQueueMode,
 	mut select: impl FnMut(vk::QueueFlags) -> ResultCode,
@@ -218,16 +220,16 @@ fn select_queue(
 	}
 }
 
-fn select_queue_for_priority(
-	mode: PyroWaveQueueMode,
-	actual_priority: vk::QueueGlobalPriorityKHR,
-	select: impl FnMut(vk::QueueFlags) -> ResultCode,
-) -> (vk::QueueFlags, ResultCode) {
-	let effective = match mode {
-		PyroWaveQueueMode::Auto if actual_priority >= vk::QueueGlobalPriorityKHR::HIGH => PyroWaveQueueMode::Compute,
-		other => other,
-	};
-	select_queue(effective, select)
+/// The global queue priority to request. Granite grants HIGH only to async
+/// compute (creating the device with it selects compute), so only an explicit
+/// compute preference asks for it. Automatic stays on graphics at normal
+/// priority: on AMD a GPU-bound game starved normal-priority compute (36 vs
+/// 54 FPS, 2026-10-14), and HIGH-priority compute has not been measured yet.
+fn requested_global_priority(mode: PyroWaveQueueMode) -> vk::QueueGlobalPriorityKHR {
+	match mode {
+		PyroWaveQueueMode::Compute => vk::QueueGlobalPriorityKHR::HIGH,
+		PyroWaveQueueMode::Auto | PyroWaveQueueMode::Graphics => vk::QueueGlobalPriorityKHR::MEDIUM,
+	}
 }
 type SetQueueType = unsafe extern "C" fn(DeviceHandle, vk::QueueFlags) -> ResultCode;
 type ReportPerformance =
@@ -342,17 +344,47 @@ struct Api {
 	packetize: Packetize,
 }
 
+/// The pinned library's soname.
+const LIBRARY_SONAME: &str = "libpyrowave-shared.so.1";
+
+/// Where [`Api::load`] looks for the library, in order.
+///
+/// An explicit `MOONSHINE_PYROWAVE_LIBRARY` is the only candidate. Otherwise
+/// the copy installed beside the executable (`<prefix>/bin/pyroshine` with
+/// `<prefix>/lib/libpyrowave-shared.so.1`) comes first, so the server finds the
+/// library it was released with however it is started: the portable install's
+/// `/opt/pyroshine/bin/pyroshine` on `PATH` has no `LD_LIBRARY_PATH` from its
+/// start script, and a packaged `/usr/bin/pyroshine` finds its own
+/// `/usr/lib` copy. That directory is as trusted as the executable itself.
+/// The dynamic loader's search follows.
+fn library_candidates(override_path: Option<std::ffi::OsString>, executable: Option<&Path>) -> Vec<PathBuf> {
+	if let Some(path) = override_path {
+		return vec![path.into()];
+	}
+	let mut candidates = Vec::new();
+	let bundled = executable
+		.and_then(Path::parent)
+		.and_then(Path::parent)
+		.map(|prefix| prefix.join("lib").join(LIBRARY_SONAME));
+	// Only an existing file: a missing one would only add noise to the error.
+	if let Some(bundled) = bundled.filter(|path| path.is_file()) {
+		candidates.push(bundled);
+	}
+	candidates.push(LIBRARY_SONAME.into());
+	candidates.push("libpyrowave-shared.so".into());
+	candidates
+}
+
 impl Api {
 	fn load() -> Result<Rc<Self>, String> {
-		let candidates: Vec<PathBuf> = match std::env::var_os("MOONSHINE_PYROWAVE_LIBRARY") {
-			Some(path) => vec![path.into()],
-			None => vec!["libpyrowave-shared.so.1".into(), "libpyrowave-shared.so".into()],
-		};
+		let executable = std::env::current_exe().ok();
+		let candidates = library_candidates(std::env::var_os("MOONSHINE_PYROWAVE_LIBRARY"), executable.as_deref());
 		let mut errors = Vec::new();
 		for candidate in candidates {
-			// SAFETY: loading arbitrary paths is avoided unless the administrator
-			// explicitly sets the override. Every symbol and the ABI version are
-			// checked before the resulting safe wrapper is returned.
+			// SAFETY: only the administrator's explicit override, the library
+			// installed beside this executable and the dynamic loader's search
+			// are loaded. Every symbol and the ABI version are checked before the
+			// resulting safe wrapper is returned.
 			let library = match unsafe { Library::new(&candidate) } {
 				Ok(library) => library,
 				Err(error) => {
@@ -501,11 +533,7 @@ impl Device {
 		}
 		let device_uuid = Uuid { uuid: ids.device_uuid };
 		let driver_uuid = Uuid { uuid: ids.driver_uuid };
-		let requested_priority = if mode == PyroWaveQueueMode::Graphics {
-			vk::QueueGlobalPriorityKHR::MEDIUM
-		} else {
-			vk::QueueGlobalPriorityKHR::HIGH
-		};
+		let requested_priority = requested_global_priority(mode);
 		let mut handle = ptr::null_mut();
 		// SAFETY: all pointers reference initialized values for the call, and the
 		// returned owned handle is destroyed by Drop.
@@ -550,13 +578,9 @@ impl Device {
 		}
 		// SAFETY: `handle` is a valid live PyroWave device.
 		let actual_priority = unsafe { (api.get_global_priority)(handle) };
-		// Requesting HIGH global priority activates async compute in Granite so
-		// PyroWave does not stall behind a full game graphics queue. Only drop back
-		// to graphics in Auto when HIGH priority was not granted or Graphics was
-		// explicitly configured.
-		let (selected, result) = select_queue_for_priority(mode, actual_priority, |flags| unsafe {
-			(api.set_queue_type)(handle, flags)
-		});
+		// A compute preference holds HIGH priority when it was granted (without
+		// CAP_SYS_NICE, RADV refuses it and the device falls back to MEDIUM).
+		let (selected, result) = select_queue(mode, |flags| unsafe { (api.set_queue_type)(handle, flags) });
 		if log_selection {
 			let families = unsafe {
 				context
@@ -1361,6 +1385,55 @@ fn drm_fourcc_to_vk(fourcc: u32) -> Result<vk::Format, String> {
 mod tests {
 	use super::*;
 
+	/// A portable install (`<prefix>/bin/pyroshine`, `<prefix>/lib/...`)
+	/// started without its start script still loads its own library first.
+	#[test]
+	fn library_beside_the_executable_comes_first() {
+		let prefix = tempfile::tempdir().unwrap();
+		std::fs::create_dir_all(prefix.path().join("bin")).unwrap();
+		std::fs::create_dir_all(prefix.path().join("lib")).unwrap();
+		let bundled = prefix.path().join("lib").join(LIBRARY_SONAME);
+		std::fs::write(&bundled, b"").unwrap();
+		let executable = prefix.path().join("bin").join("pyroshine");
+
+		assert_eq!(
+			library_candidates(None, Some(&executable)),
+			vec![
+				bundled,
+				PathBuf::from(LIBRARY_SONAME),
+				PathBuf::from("libpyrowave-shared.so")
+			]
+		);
+	}
+
+	#[test]
+	fn missing_bundled_library_leaves_the_loader_search() {
+		let prefix = tempfile::tempdir().unwrap();
+		let executable = prefix.path().join("bin").join("pyroshine");
+
+		assert_eq!(
+			library_candidates(None, Some(&executable)),
+			vec![PathBuf::from(LIBRARY_SONAME), PathBuf::from("libpyrowave-shared.so")]
+		);
+		assert_eq!(
+			library_candidates(None, None),
+			vec![PathBuf::from(LIBRARY_SONAME), PathBuf::from("libpyrowave-shared.so")]
+		);
+	}
+
+	#[test]
+	fn explicit_library_is_the_only_candidate() {
+		let prefix = tempfile::tempdir().unwrap();
+		std::fs::create_dir_all(prefix.path().join("lib")).unwrap();
+		std::fs::write(prefix.path().join("lib").join(LIBRARY_SONAME), b"").unwrap();
+		let executable = prefix.path().join("bin").join("pyroshine");
+
+		assert_eq!(
+			library_candidates(Some("/custom/libpyrowave.so".into()), Some(&executable)),
+			vec![PathBuf::from("/custom/libpyrowave.so")]
+		);
+	}
+
 	/// Nightjar's HDR10 streams carry SDR frames as 10-bit sRGB SDR; other
 	/// HDR10 streams (Pyrolight) and SDR streams are unchanged.
 	#[test]
@@ -1820,26 +1893,20 @@ mod queue_fallback_tests {
 		assert_eq!(flags, vk::QueueFlags::GRAPHICS);
 	}
 	#[test]
-	fn auto_keeps_compute_when_high_priority_granted_and_falls_back_otherwise() {
-		let (flags, _) =
-			select_queue_for_priority(PyroWaveQueueMode::Auto, vk::QueueGlobalPriorityKHR::HIGH, |flags| {
-				assert_eq!(flags, vk::QueueFlags::COMPUTE);
-				SUCCESS
-			});
-		assert_eq!(flags, vk::QueueFlags::COMPUTE);
-
-		let (flags, _) =
-			select_queue_for_priority(PyroWaveQueueMode::Auto, vk::QueueGlobalPriorityKHR::MEDIUM, |flags| {
-				assert_eq!(flags, vk::QueueFlags::GRAPHICS);
-				SUCCESS
-			});
-		assert_eq!(flags, vk::QueueFlags::GRAPHICS);
-
-		let (flags, _) =
-			select_queue_for_priority(PyroWaveQueueMode::Graphics, vk::QueueGlobalPriorityKHR::HIGH, |flags| {
-				assert_eq!(flags, vk::QueueFlags::GRAPHICS);
-				SUCCESS
-			});
-		assert_eq!(flags, vk::QueueFlags::GRAPHICS);
+	fn only_a_compute_preference_requests_high_priority() {
+		assert_eq!(
+			requested_global_priority(PyroWaveQueueMode::Compute),
+			vk::QueueGlobalPriorityKHR::HIGH
+		);
+		// Requesting HIGH would move the device to compute, so Auto keeps
+		// graphics at normal priority.
+		assert_eq!(
+			requested_global_priority(PyroWaveQueueMode::Auto),
+			vk::QueueGlobalPriorityKHR::MEDIUM
+		);
+		assert_eq!(
+			requested_global_priority(PyroWaveQueueMode::Graphics),
+			vk::QueueGlobalPriorityKHR::MEDIUM
+		);
 	}
 }

@@ -26,10 +26,7 @@
 //! public. Ignored by default: requires a Vulkan Video device. Run with
 //! `cargo test --lib -- --ignored`.
 
-#[allow(dead_code)]
-#[path = "../../tests/common/source.rs"]
-mod source;
-use source::{SrcImage, create_src_image, host_buffer, one_shot};
+use crate::test_source::{SrcImage, create_src_image, host_buffer, one_shot};
 
 use super::{ColorConverter, ColorConverterConfig, ColorRange, ColorSpec, OutputFormat, RgbFormat};
 use crate::encoder::input::SourceOwnership;
@@ -202,26 +199,12 @@ fn encoders(
 }
 
 fn context() -> Result<VideoContext, Box<dyn std::error::Error>> {
-    init_logging();
+    crate::test_logging::init();
     Ok(VideoContextBuilder::new()
         .app_name("pixelforge-color-conversion")
         .require_encode(Codec::H264)
         .enable_validation(std::env::var("PIXELFORGE_VALIDATION").is_ok())
         .build()?)
-}
-
-/// Route the validation layer's messages to the test output, as
-/// `tests/common` does.
-fn init_logging() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_test_writer()
-            .try_init();
-    });
 }
 
 /// Convert `src`, in `GENERAL`, into `target`, and wait for it.
@@ -597,7 +580,7 @@ fn by_hand_and_by_encoder(
 #[test]
 #[ignore = "requires a Vulkan Video device"]
 fn shader_source_matches_converting_by_hand() -> Result<(), Box<dyn std::error::Error>> {
-    init_logging();
+    crate::test_logging::init();
     for codec in [Codec::H264, Codec::H265, Codec::AV1] {
         let Ok(context) = VideoContextBuilder::new()
             .enable_validation(std::env::var("PIXELFORGE_VALIDATION").is_ok())
@@ -620,7 +603,7 @@ fn shader_source_matches_converting_by_hand() -> Result<(), Box<dyn std::error::
 #[test]
 #[ignore = "requires a Vulkan Video device"]
 fn pipelined_shader_frames_do_not_overwrite_each_other() -> Result<(), Box<dyn std::error::Error>> {
-    init_logging();
+    crate::test_logging::init();
     for codec in [Codec::H264, Codec::H265, Codec::AV1] {
         let Ok(context) = VideoContextBuilder::new()
             .enable_validation(std::env::var("PIXELFORGE_VALIDATION").is_ok())
@@ -644,7 +627,7 @@ fn pipelined_shader_frames_do_not_overwrite_each_other() -> Result<(), Box<dyn s
 #[test]
 #[ignore = "requires a Vulkan Video device"]
 fn encode_is_deterministic() -> Result<(), Box<dyn std::error::Error>> {
-    init_logging();
+    crate::test_logging::init();
     for codec in [Codec::H264, Codec::H265, Codec::AV1] {
         let Ok(context) = VideoContextBuilder::new().require_encode(codec).build() else {
             eprintln!("{codec:?}: no encoder on this device");

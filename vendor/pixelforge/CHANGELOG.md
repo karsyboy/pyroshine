@@ -5,6 +5,65 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] - 03-12-2026
+
+### Added
+
+- Add PyroWave behind the `pyrowave` feature: an intra-only wavelet codec on compute shaders, for low delay at a high bitrate. `pixelforge::pyrowave` encodes RGB or YUV sources at 4:2:0 or 4:4:4, in 8 or 16 bits, and decodes, also on GPUs without Vulkan Video.
+- Add `VideoContext::lock_queue` and `lock_all_queues`, to hold the context's queues for calls that the submit and wait methods do not cover, such as `vkQueuePresentKHR` or `vkDeviceWaitIdle`, @trmosala (#68)
+- Add `VideoContextBuilder::with_device_owner`, to keep what owns an adopted device alive until the last clone of the context is gone, @trmosala (#68)
+
+### Changed
+
+- Read the encoded bitstream back from host-cached memory, @porkloin (#67)
+
+### Fixed
+
+- Fix wrong colours in 8-bit 4:4:4 conversions from RGB: Cr was written into the Cb byte, so pictures came out blue and green.
+- Fix decoder races: wait for both fences of a slot before reusing it, @trmosala (#66), keep copied frame images alive as long as their frames, @trmosala (#65), drain the submitted work before the reorder pool is dropped (#65), and order the copy's layout transitions with its semaphores, @trmosala (#63)
+
+## [0.14.1] - 26-11-2026
+
+### Fixed
+
+- Keep the H.264 and H.265 DPB within what the stream's level allows. At large sizes the encoder holds fewer references than `max_reference_frames` asks for (5 at 4K) instead of breaking the level. Apple VideoToolbox stops decoding an H.265 stream whose DPB is too large for its level. A larger DPB raises an H.264 stream to level 5.2 at most.
+- Give H.265 streams the level their size and frame rate need, instead of always level 5.1. 4K at 120 fps gets level 5.2.
+- Make the bitstream buffer size a multiple of `minBitstreamBufferSizeAlignment`. At sizes such as 2736x1260 the encode broke a Vulkan valid usage rule.
+
+## [0.14.0] - 20-11-2026
+
+### Added
+
+- Add `VideoInstance`, `VideoContextBuilder::build_instance` and `VideoContextBuilder::build_on`, to build contexts one after another on one shared Vulkan instance. Each context still gets a device of its own, and dropping it destroys the device with everything it still holds. An application that builds a context per stream should share an instance: when the last instance of a process is destroyed, the Vulkan loader unloads the driver, and NVIDIA's driver fails `vkCreateInstance` after about 26 reloads (`libnvidia-tls.so` uses static TLS, which glibc does not give back).
+
+### Changed
+
+- `VideoContextBuilder::build` creates its instance through `build_instance` and its context through `build_on`. Its behaviour is the same.
+
+## [0.13.0] - 18-11-2026
+
+### Added
+
+- Add `EncodeConfig::with_active_reference_frames`, to predict from fewer references than the device allows while keeping the whole window for invalidation. On RADV, H.264 takes about 75% longer to encode a frame with two references than with one, @porkloin (#62)
+- Add `EncodedPacket::is_recovery_frame`, set on the first frame shown after an invalidation that recovers without a keyframe, so a streaming host can tell the client where to start decoding again, @porkloin (#62)
+- Add `Encoder::set_rate_control`, to change the bitrate of a running encoder without an IDR.
+- Add `Decoder::reset` and `DecodeSink::reset`, to seek without rebuilding the decoder. It keeps the session and the parameter sets, and feeding goes on at a keyframe, @trmosala (#61)
+- Add `Decoder::flush` and `DecodeSink::flush`, to deliver the frames held for reordering and keep the source open, @trmosala (#61)
+- Add `VideoContext::submit`, `submit2` and `wait_queue_idle`, to use a queue of the context under its lock.
+
+### Changed
+
+- **Breaking:** `Encoder::invalidate_reference_frames` returns whether a reference survived (`false`: the next frame is an IDR), @porkloin (#62)
+- **Breaking:** The fields of `DecodedFrame` are private. Read them with accessors, for example `frame.image()`.
+- **Breaking:** Every submission takes a lock for its queue, as a queue is externally synchronized. An application that shares a queue with a context submits through `VideoContext::submit` or `submit2`.
+- Download decoded frames through cached host memory, which is faster for `YuvDownloader`.
+
+### Fixed
+
+- Fix the first picture of a byte-stream `decode` call getting the `pts` of the previous call, or 0 on a new decoder, @trmosala (#61)
+- Wait on the pipeline fences, not on the whole device, when a decoder or a download waits.
+- Fix an adopted device's queues: fetch them with `vkGetDeviceQueue2` and their flags.
+
 ## [0.12.1] - 15-11-2026
 
 ### Fixed

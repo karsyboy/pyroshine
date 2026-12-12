@@ -251,12 +251,14 @@ impl Calibration {
 		fingerprint: &str,
 		peer: SocketAddr,
 		host_link_mbps: u64,
+		video_encryption: bool,
 	) -> Result<StartReply, CalibrationError> {
 		let video = &self.settings.video;
 		// Video shards carry the encryption prefix only when the client asks
-		// for it and the host enables it, as in RTSP negotiation.
+		// for it and the peer's encryption policy offers it
+		// (`video_encryption`), as in RTSP negotiation.
 		let mut params = params.clone();
-		if !video.encrypt {
+		if !video_encryption {
 			params.remove("encrypted");
 		}
 		let request = ProbeRequest::parse(&params, |size, encrypted| video.clamp_packet_size(size, encrypted))

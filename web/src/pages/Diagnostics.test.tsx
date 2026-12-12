@@ -75,6 +75,6 @@ describe("recent problems", () => {
     expect(html.indexOf("Newer problem")).toBeLessThan(html.indexOf("Older problem"));
     expect(html).toContain("Choose H.264.");
     daemon.events = [];
-    expect(renderToStaticMarkup(<DiagnosticsPage />)).toContain("No rejected launches");
+    expect(renderToStaticMarkup(<DiagnosticsPage />)).toContain("No problems since Pyroshine started");
   });
 });

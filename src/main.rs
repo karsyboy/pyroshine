@@ -130,8 +130,19 @@ fn default_config_path() -> PathBuf {
 	}
 }
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> Result<(), ()> {
+fn main() -> Result<(), ()> {
+	// The sandbox's helper processes are this binary too. They must start before any thread does:
+	// the device helper enters the sandbox's namespaces, which needs a single-threaded process.
+	moonshine_core::sandbox::run_helper_if_requested();
+
+	tokio::runtime::Builder::new_multi_thread()
+		.enable_all()
+		.build()
+		.map_err(|e| eprintln!("Failed to start the async runtime: {e}"))?
+		.block_on(run())
+}
+
+async fn run() -> Result<(), ()> {
 	let args = Args::parse();
 
 	init_tracing();
@@ -225,15 +236,16 @@ async fn main() -> Result<(), ()> {
 		app_scanner::service::LibraryPaths::standard(),
 	);
 
-	tracing::debug!("Waiting for D-Bus session bus...");
-	wait_for_dbus().await?;
-	tracing::debug!("D-Bus session bus available.");
-
 	// Run health checks unless the user explicitly disabled them.
 	// If health checks are disabled, we still probe the GPU for supported codecs and HDR support.
 	let (supported_codecs, hdr_supported, dma_buf_supported, gpu_name, encoder_table, health) = if args.no_health_check
 	{
 		tracing::info!("Health checks disabled (--no-health-check); probing GPU capabilities only.");
+		// Every Game Mode application runs in a sandbox, so this check stays.
+		tokio::task::spawn_blocking(moonshine_core::sandbox::check)
+			.await
+			.map_err(|e| tracing::error!("Failed to run the sandbox check: {e}"))?
+			.map_err(|e| tracing::error!("{e}"))?;
 		let capabilities = tokio::task::spawn_blocking({
 			let cfg = config.clone();
 			move || healthcheck::probe_capabilities(Some(&cfg))
@@ -358,37 +370,6 @@ fn init_tracing() {
 		.init();
 }
 
-async fn wait_for_dbus() -> Result<(), ()> {
-	let mut terminate =
-		signal(SignalKind::terminate()).map_err(|e| tracing::error!("Failed to bind to SIGTERM signal: {e}"))?;
-	let mut interrupt =
-		signal(SignalKind::interrupt()).map_err(|e| tracing::error!("Failed to bind to SIGINT signal: {e}"))?;
-
-	loop {
-		tokio::select! {
-			_ = terminate.recv() => {
-				tracing::info!("Received SIGTERM while waiting for D-Bus, exiting.");
-				return Err(());
-			},
-			_ = interrupt.recv() => {
-				tracing::info!("Received SIGINT while waiting for D-Bus, exiting.");
-				return Err(());
-			},
-			res = zbus::Connection::session() => {
-				match res {
-					Ok(_conn) => {
-						return Ok(())
-					},
-					Err(e) => {
-						tracing::warn!("Failed to connect to D-Bus session bus: {e}. Retrying in 20 seconds...");
-						tokio::time::sleep(std::time::Duration::from_secs(20)).await;
-					},
-				}
-			}
-		}
-	}
-}
-
 pub struct Moonshine {
 	// Dropped first: the tray, then management clients see the daemon leave
 	// before listeners close.
@@ -423,6 +404,7 @@ impl Moonshine {
 			config.stream.timeout,
 			config.inhibit_sleep,
 			config.frame_limit.clone(),
+			config.sandbox.clone(),
 			shutdown.clone(),
 		)?;
 		let client_manager = ClientManager::new(cert.clone(), pkey.clone())?;
@@ -448,6 +430,7 @@ impl Moonshine {
 			_rtsp_server: RtspServer::new(
 				config.address.clone(),
 				config.stream.port,
+				config.stream.encryption_policy(),
 				config.stream.video.clone(),
 				config.stream.audio.clone(),
 				config.stream.control.clone(),
@@ -461,6 +444,7 @@ impl Moonshine {
 				config.name.clone(),
 				config.address.clone(),
 				config.stream.port,
+				config.stream.encryption_policy(),
 				config.webserver.clone(),
 				library,
 				supported_codecs,

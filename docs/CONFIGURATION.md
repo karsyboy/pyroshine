@@ -6,6 +6,28 @@ and required fields follow the Rust configuration types in
 Environment variables and client-negotiated stream parameters are separate
 from this file.
 
+## Common settings
+
+| To change | Setting |
+| --- | --- |
+| The host name clients show | [`name`](#top-level-settings) |
+| Whether new clients may pair | [`webserver.enable_pairing`](#webserver) |
+| Streaming ports | [`[webserver]`](#webserver), [`[stream]`](#stream) and its [video](#streamvideo), [audio](#streamaudio) and [control](#streamcontrol) tables |
+| Opening the web interface to other devices | [`[management]` `address` and `tls`](#management) |
+| Which encoder H.264/HEVC/AV1 use | [`stream.video.encoder`](#streamvideo) |
+| PyroWave pacing or queue | [`stream.video.pyrowave_pacing` and `pyrowave_queue`](#streamvideo) |
+| Periodic statistics in the log | [`stream.video.log_stats`](#streamvideo) |
+| Audio bitrate or the client microphone | [`[stream.audio]`](#streamaudio) |
+| Controller type or the Home-button shortcut | [`[stream.control.gamepad]`](#streamcontrolgamepad) |
+| The GPU on a multi-GPU host | [`compositor.gpu`](#compositor) |
+| HDR, VRR capture or the keyboard layout | [`[compositor]`](#compositor), [`[compositor.keyboard]`](#compositorkeyboard) |
+| Applications and launchers | [`[[application]]`](#application), [`[[application_scanner]]`](#application_scanner), [`[library]`](#library) |
+| Streaming the signed-in desktop | [`[desktop]`](#desktop) |
+| Capping game frame rates | [`[frame_limit]`](#frame_limit) |
+| Session history | [`[history]`](#history) |
+| Extra devices in the application sandbox | [`[sandbox]`](#sandbox) |
+| Where the file lives | [File location and loading](#file-location-and-loading) |
+
 ## File location and loading
 
 The CLI reads `$XDG_CONFIG_HOME/moonshine/config.toml` when `XDG_CONFIG_HOME` is
@@ -63,7 +85,7 @@ individual fields, with one exception: if `[webserver]` is present, `port`,
 
 A newly generated file contains a Steam Big Picture entry and a Steam scanner
 using `$HOME/.local/share/Steam` and
-`["/usr/bin/steam", "-bigpicture", "steam://rungameid/{game_id}"]`.
+`["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]`.
 When reading an existing file, omitting `application` supplies the Steam entry,
 but omitting `application_scanner` gives an empty scanner list. Keep or explicitly
 add the Steam scanner if you want discovery in a hand-written file.
@@ -78,7 +100,7 @@ application_scanner = []
 
 [[application]]
 title = "Steam"
-command = ["/usr/bin/steam", "steam://open/bigpicture"]
+command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
 ```
 
 ## Top-level settings
@@ -86,7 +108,7 @@ command = ["/usr/bin/steam", "steam://open/bigpicture"]
 | Setting | Type / default | Effect |
 | --- | --- | --- |
 | `name` | string, `"Pyroshine"` | Host name shown to clients and advertised through discovery. |
-| `address` | string, `"0.0.0.0"` | Bind address for web and stream listeners. `0.0.0.0` is IPv4; `::` enables dual-stack IPv4/IPv6. With a specific non-loopback address, the pairing PIN page is additionally served on `127.0.0.1` at the HTTP port. |
+| `address` | string, `"0.0.0.0"` | Bind address for web and stream listeners. `0.0.0.0` is IPv4; `::` enables dual-stack IPv4/IPv6. With a specific non-loopback address, an extra loopback listener on the HTTP port serves only host-local revocation (`POST /unpair`). |
 | `inhibit_sleep` | boolean, `true` | Ask logind to block suspend while streaming. Requires the shipped polkit rule and `pyroshine` group access; the packaged service grants that group. Failure logs a warning and does not prevent streaming. |
 | `application` | array of tables, Steam entry | Static applications exposed to clients; see below. |
 | `application_scanner` | array of tables, Steam scanner in generated config; `[]` if omitted from an existing file | Discover installed applications and keep them current while Pyroshine runs; see below. |
@@ -95,6 +117,7 @@ command = ["/usr/bin/steam", "steam://open/bigpicture"]
 | `stream` | table | RTSP, timeout, video, audio, and control settings. |
 | `compositor` | table | GPU, capture, HDR, window focus, and keyboard settings. |
 | `frame_limit` | table, off | Optional frame limiting of launched games; see [`[frame_limit]`](#frame_limit). |
+| `sandbox` | table | The sandbox every Game Mode application runs in; see [`[sandbox]`](#sandbox). |
 
 ## `[webserver]`
 
@@ -128,7 +151,7 @@ microphone is on, `stream.audio.microphone_port`) share a port, `[stream].timeou
 address. The web interface's settings editor applies the same checks.
 
 Pair through the [web interface](MANAGEMENT.md#pair-a-client) or
-[from a terminal](INSTALLATION.md#pair-from-a-terminal). See
+[from a terminal](MANAGEMENT.md#pair-from-a-terminal). See
 [Security administration](SECURITY_ADMINISTRATION.md) for request lifetimes,
 identity recovery and revocation.
 
@@ -140,13 +163,14 @@ GameStream ports, with its own administrator sign-in.
 
 | Setting | Type / default | Effect |
 | --- | --- | --- |
-| `enabled` | boolean, `true` | Serve the web interface. Without it, manage Pyroshine with the tray and `pyroshine pair`. |
+| `enabled` | boolean, `true` | Serve the web interface. Without it, pair with `pyroshine pair`; the tray can still end a session and show notifications, but its pages do not open. |
 | `address` | IP string, `"127.0.0.1"` | Listen address. Loopback keeps it on the host; reach it through an SSH tunnel. Any other address (for example `"0.0.0.0"` or `"::"` for all) requires `tls = true`. |
 | `port` | integer, `47990` | TCP port. Must differ from the GameStream TCP ports. |
 | `tls` | boolean, `false` | Serve HTTPS. Required for a non-loopback `address`. |
 | `certificate` | optional path | PEM certificate for HTTPS. Defaults to `[webserver] certificate` (self-signed: browsers warn until you accept it). |
 | `private_key` | optional path | Private key for `certificate`; set both or neither. |
 | `allowed_hosts` | list of strings, `[]` | Further host names browsers may use (`name` or `name:port`), for example `["streambox.lan"]`. IP addresses and `localhost` always work; other names are refused to defeat DNS rebinding. |
+| `browser_streaming` | boolean, `true` | Let the web interface's **Play** page stream to the browser over WebTransport on `port` over UDP (open that UDP port in the firewall for other devices). Chrome, Edge and Firefox; the page must be reached as `localhost`/`127.0.0.1` or over HTTPS. See [streaming in the browser](MANAGEMENT.md#play-in-the-browser). |
 | `web_root` | optional directory | The interface's files. Defaults to `share/pyroshine/web` next to the executable, then `/usr/share/pyroshine/web`. |
 | `tray` | boolean, `true` | Show the [desktop tray](MANAGEMENT.md#desktop-tray) while you are signed in to a desktop. The service starts and stops it with your desktop session; headless hosts never start it. |
 
@@ -187,10 +211,44 @@ is moved aside (`history.sqlite3.corrupt-<time>`) and a new one started.
 | Setting | Type / default | Effect |
 | --- | --- | --- |
 | `port` | integer, `48010` | RTSP negotiation listener port (TCP). |
+| `lan_encryption_mode` | integer 0–2, unset (effective `0`) | LAN encryption policy; `1` when the legacy `video.encrypt` opt-in is true and no explicit LAN policy is set. |
+| `wan_encryption_mode` | integer 0–2, unset (effective `1`) | WAN encryption policy. |
 | `timeout` | integer from 1 to 86400, `60` | Seconds the streaming client may go without a control ping before it is treated as disconnected: its held input is released and media delivery pauses, as for a clean disconnect. The session and application keep running, without a further deadline, until a resume or an explicit quit. |
 | `video` | table | Video transport settings below. |
 | `audio` | table | Audio transport settings below. |
 | `control` | table | Control transport and gamepad settings below. |
+
+The policies follow Sunshine: `0` does not advertise video encryption, `1`
+negotiates it when supported, and `2` requires encrypted RTSP, audio and video.
+Audio remains independently negotiable in modes `0` and `1`. Control and the
+optional microphone retain their existing encrypted transport. Clients advertising
+`corever >= 1` use authenticated AES-128-GCM RTSP in every mode; older clients
+use plaintext RTSP only when policy permits it. The policy is selected from the
+actual peer IP on launch and resume, including IPv4-mapped IPv6. Loopback,
+RFC1918, CGNAT, link-local IPv4, ULA and Sunshine's IPv6 link-local range are
+LAN. Unlike Sunshine, a global IPv6 address on a prefix of `/64` or longer that
+one of the host's interfaces holds is also LAN: home networks hand out such
+prefixes, and a client on the same network would otherwise get WAN encryption
+(Pyrolight then requests video encryption, which costs AES-GCM on every
+PyroWave packet). Other addresses are WAN. A NAT or VPN can make a remote
+client appear local.
+The browser transport is separate and is not changed by these options.
+
+To reject unencrypted WAN sessions, use `wan_encryption_mode = 2`. The old
+`video.encrypt = true` enables opportunistic LAN video encryption when no
+explicit LAN mode exists; the new default for WAN is opportunistic even if an
+old configuration contains `video.encrypt = false`. To preserve disabled video
+encryption everywhere, explicitly set both modes to `0`. A new remote input
+key is required for every encrypted RTSP handshake, including resume. Reusing
+an already admitted AES key is rejected before the session changes, even with
+a different `rikeyid`. Client RTSP counters are checked after authentication;
+host nonce allocation remains monotonic. See [Security](SECURITY_ADMINISTRATION.md#stream-encryption)
+for the bounded key history and the limits of these protections.
+
+Do not expose Pyroshine directly to the public internet. Use a VPN and restrict
+the firewall to trusted networks: encryption does not remove the risks of
+exposing the GameStream listeners, and media/discovery headers are not all
+encrypted or authenticated.
 
 ### `[stream.video]`
 
@@ -200,13 +258,14 @@ is moved aside (`history.sqlite3.corrupt-<time>`) and a new one started.
 | --- | --- | --- |
 | `port` | integer, `47998` | Video listener port (UDP). |
 | `fec_percentage` | integer (0–255), `20` | Parity protection as a percentage of data packets in fixed mode; initial percentage in auto mode. Actual wire protection depends on packet counts and protocol limits. |
-| `fec_mode` | string, `"fixed"` | `off` disables parity, including client-requested minimums; `fixed` uses the configured percentage; `auto` adjusts from client FEC status feedback. Without feedback, auto retains its initial value. |
+| `fec_mode` | string, `"fixed"` | `off` disables parity, including client-requested minimums; `fixed` uses the configured percentage; `auto` raises parity as soon as the client reports a block it could not recover, holds it for a few seconds after loss, and lowers it on a clean link; automatic parity fits inside the stream's bitrate instead of adding to it (see [FEC policy](PYROWAVE.md#fec-policy)). |
 | `fec_min_percentage` | integer (0–255), `0` | Lower bound for auto FEC. |
 | `fec_max_percentage` | integer (0–255), `25` | Upper bound for auto FEC. Use a value at least as large as the minimum; the controller raises a smaller maximum to the minimum. |
-| `pyrowave_queue` | string, `"auto"` | Queue selection and global priority for PyroWave. `"auto"` requests `HIGH` global queue priority (used with `CAP_SYS_NICE` on async compute) and falls back to `"graphics"` at `MEDIUM` priority if not granted; `"graphics"` selects graphics at `MEDIUM` priority; `"compute"` requests `HIGH` priority compute with fallback to graphics. |
+| `pyrowave_queue` | string, `"auto"` | Queue selection and global priority for PyroWave. `"auto"` and `"graphics"` select graphics at normal (`MEDIUM`) priority. `"compute"` requests the async compute queue at `HIGH` global priority, which needs `CAP_SYS_NICE` on AMD; without it, compute runs at normal priority, and the library falls back to graphics when compute is unavailable. |
+| `pyrowave_pacing` | string, `"auto"` | How fast PyroWave frames are sent. A frame shows only once all of it arrived. `"bitrate"` spreads each frame across the time its size represents at the stream bitrate: safe on any path, but up to most of a frame interval of latency below the link's capacity. `"link"` sends it at 80% of the slower known wired link (the host's, and the client's when it reports one), never slower than the bitrate. `"auto"` uses link pacing only when both ends report wired Ethernet, which Pyrolight does; Wi-Fi, VPN and other clients get bitrate pacing. Use `"bitrate"` if a slower hop between two wired ends (a 1 GbE switch uplink, a powerline adapter) drops PyroWave frames. See [PyroWave pacing](PYROWAVE.md#transport-pacing-and-diagnostics). |
 | `encoder` | string, `"auto"` | Encoder implementations for H.264/HEVC/AV1. `"auto"` uses Vulkan Video for every profile it encodes on the capture GPU and VA-API, then NVENC, for the profiles it cannot (for example on Intel GPUs, whose Mesa driver has no Vulkan Video encoder). `"vulkan"`, `"vaapi"` or `"nvenc"` use only that one; profiles it cannot encode are not offered. The startup check decides each profile's encoder, so a change takes effect after a restart. See [GPU compatibility](GPU_COMPATIBILITY.md). |
 | `conversion_queue` | string, `"auto"` | Queue for the H.264/HEVC/AV1 RGB-to-YCbCr conversion. `"auto"` and `"compute"` use the device's dedicated compute family when it has one (otherwise graphics); `"graphics"` uses the graphics family. Normal queue priority in all modes. |
-| `encrypt` | boolean, `false` | Enable AES-128-GCM video encryption when supported by client negotiation. |
+| `encrypt` | boolean, `false` | Legacy LAN encryption opt-in. Prefer the explicit LAN/WAN encryption policies above. |
 | `log_stats` | boolean, `true` | Emit five-second capture, pipeline, transport, DMA-BUF, runtime/CPU/memory/fd summaries. `false` skips diagnostic accumulation and process sampling; benchmark statistics, operational warnings/errors, and separately enabled frame-spike logs remain available. |
 | `log_frame_spikes` | boolean, `false` | Warn when a frame's encoding and packetization exceeds the frame budget. Useful for latency diagnostics. |
 | `max_packet_size` | nonnegative integer, `0` | Cap the client-requested stream packet size in bytes. `0` disables the cap; caps below `200` are ignored with a warning. Smaller client requests are honored. With video encryption the cap also covers the 32-byte encryption prefix, keeping the same on-wire size. |
@@ -278,7 +337,8 @@ to 1,088,000 bits/s.
 
 | Setting | Type / default | Effect |
 | --- | --- | --- |
-| `emulation` | string, `"auto"` | Virtual controller family: `auto`, `xbox`, `playstation`, or `nintendo`. Auto preserves supported native models (Elite, DualSense/Edge, Switch, classic Steam Controller and Steam Deck) and uses Xbox when native model metadata is unavailable. See [native controllers](NATIVE_CONTROLLERS.md). Advanced motion, touch, and feedback features depend on the selected family. |
+| `emulation` | string, `"auto"` | Virtual controller family: `auto`, `xbox`, `playstation`, or `nintendo`. Auto preserves supported native models (Xbox Elite, DualSense/Edge, Switch, classic Steam Controller, Steam Deck and other Steam controllers) and picks the controller for an unknown model by `motion_profile`. See [native controllers](NATIVE_CONTROLLERS.md). Advanced motion, touch, and feedback features depend on the selected family. |
+| `motion_profile` | string, `"dualsense"` | With `auto`, the virtual controller for a controller of unknown type that has a gyroscope or an accelerometer: `dualsense`, `dualshock4`, `switch_pro`, `steam_controller` (seen only by Steam and SDL), or `off` (an Xbox controller without motion). Unknown controllers without motion sensors and every known type keep their own controller. |
 | `home_button` | table | Intentional Home/Guide shortcut below. |
 
 ### `[stream.control.gamepad.home_button]`
@@ -323,6 +383,7 @@ Recommended example:
 ```toml
 [stream.control.gamepad]
 emulation = "auto"
+motion_profile = "dualsense"
 
 [stream.control.gamepad.home_button]
 trigger = "back_start"
@@ -365,10 +426,10 @@ retains the NVIDIA/AMD/other preference and stable node sorting.
 
 | Setting | Type / default | Effect |
 | --- | --- | --- |
-| `layout` | string, `"us"` | XKB layout name, for example `us` or `de`. |
-| `variant` | string, `""` | XKB layout variant; empty uses the layout default. |
-| `model` | string, `""` | XKB keyboard model; empty uses XKB's default. |
-| `options` | optional string, unset | XKB options such as `caps:escape`. Omit to use no explicit options. |
+| `layout` | string, `""` | XKB layout name, for example `us` or `de`. Empty uses the host's X11 keymap from systemd-localed (what `localectl` shows), read for each stream, and `us` when it cannot be read. |
+| `variant` | string, `""` | XKB layout variant; empty uses the layout default, or the host's when `layout` is empty. |
+| `model` | string, `""` | XKB keyboard model; empty uses XKB's default, or the host's when `layout` is empty. |
+| `options` | optional string, unset | XKB options such as `caps:escape`. Omit to use no explicit options, or the host's when `layout` is empty. |
 
 ## `[[application]]`
 
@@ -382,11 +443,13 @@ retains the NVIDIA/AMD/other preference and stable node sorting.
 | `working_directory` | optional path string, unset | Directory the application starts in, for a game that loads its data relative to where it runs. `~` and environment variables are expanded; the result must be an absolute path to an existing directory, or the launch fails. `pre_command` and `post_command` run there too. Unset starts in your home directory. |
 | `boxart` | optional path string, unset | Local cover image (PNG, JPEG, WebP, BMP or ICO). Missing art is resolved from an icon named like the title when possible. |
 | `output_scale` | optional number, effective `1.0` | Wayland output scale for this application. Finite values from `0.25` through `8.0` are accepted; other values fall back to `1.0`. The physical video resolution stays at the client's requested size. |
-| `pre_command` | array of command arrays, `[]` | Run in order before launching the app, via systemd `ExecStartPre`. A failed command can prevent launch. Every entry must name an executable found in `PATH` (or an absolute path); otherwise the launch fails and the log names the entry (for example `pre_command[1]`). |
-| `post_command` | array of command arrays, `[]` | Run after the session's application unit stops, via systemd `ExecStopPost`. Useful for cleanup. Resolved like `pre_command`; an unresolvable entry fails the launch rather than being skipped. Post commands share the unit's 5-second stop allowance. |
-| `stdout` | optional string, effective `"null"` | systemd `StandardOutput` destination, e.g. `journal`, `file:/path`, or `append:/path`. |
-| `stderr` | optional string, effective `"null"` | systemd `StandardError` destination. Set `journal` to capture errors. |
-| `launch_timeout_secs` | nonnegative integer, `2` | Time allowed for the application to reach an active state after launch; separate from the wait for pre-commands. Increase for slow launchers. |
+| `pre_command` | array of command arrays, `[]` | Run in order on the host, outside the sandbox, before the application starts, with its environment and working directory. A failed command, or one still running after 90 seconds, stops the launch. They can see and stop your desktop's processes (for example a desktop Steam). Every entry must name an executable found in `PATH` (or an absolute path); otherwise the launch fails and the log names the entry (for example `pre_command[1]`). |
+| `post_command` | array of command arrays, `[]` | Run in order on the host after the application's sandbox stopped, also after a failed launch. Useful for cleanup. The session does not wait for them; each may take up to 90 seconds. Resolved like `pre_command`; an unresolvable entry fails the launch rather than being skipped. |
+| `stdout` | optional string, effective `"null"` | Where the output goes, with systemd's `StandardOutput` names: `journal` (read it with `journalctl -t '<title>'`), `inherit` (Pyroshine's log), `file:/path`, `append:/path` or `truncate:/path`. The pre and post commands write there too. |
+| `stderr` | optional string, effective `"null"` | Where the error output goes, with the same names. Set `journal` to capture errors; the sandbox's own errors go there too. |
+| `launch_timeout_secs` | nonnegative integer, `2` | An exit within this many seconds of the launch counts as a failed launch, which the client sees. The wait for `pre_command` is separate. |
+| `profile` | optional string, unset | Run the application with a home folder of its own, `~/.local/share/moonshine/profiles/<name>`, and a private `/tmp`, for example [a second Steam account](TIPS.md#use-another-steam-account-in-the-stream). Letters, digits, `_`, `-` and `.`, not starting with `.`. The folder is created at the first launch. |
+| `host_gamepads` | boolean, `false` | Also give the application the computer's own controllers. By default the sandbox shows it only the stream's gamepads. |
 | `env` | table of strings, `{}` | Extra environment variables for the application, for example `env = { COSMIC_BACKEND = "winit" }`. They override the variables Pyroshine sets (such as `DISPLAY` and the frame limiter's). Names use letters, digits and `_` and do not start with a digit. Support bundles keep the names and redact the values. |
 | `frame_limit_mode` | optional `"off"`, `"stream"` or `"custom"`; unset uses [`[frame_limit]`](#frame_limit) | Frame limiting for this application. `"off"` opts out of a global limit. |
 | `frame_limit_fps` | optional integer `10`–`1000` | Frame rate for `"custom"`; unset uses `frame_limit.fps`. |
@@ -398,6 +461,10 @@ variable expansion, pipes, or redirection, explicitly run a shell, for example
 in arbitrary argument strings or boxart paths (`working_directory` does expand them). Empty or unresolvable hook
 commands fail launch, with the entry named in the log. TLS paths and scanner
 source paths explicitly support shell-style path expansion.
+
+Every Game Mode application runs in a sandbox; see [`[sandbox]`](#sandbox).
+It gets the environment of your user's systemd manager (as a user service
+would), then Pyroshine's variables, then `env`.
 
 Applications inherit `MOONSHINE_CLIENT_WIDTH`, `MOONSHINE_CLIENT_HEIGHT`, and
 `MOONSHINE_CLIENT_FRAMERATE`; these are runtime environment variables, not TOML
@@ -448,7 +515,7 @@ disconnect_grace_secs = 30
 A manually configured `[[application]]` may use `mode = "desktop"` and
 `command = []` to name the entry explicitly; only one Desktop Mode entry is
 automatically added. `mode` defaults to `"game"`. Desktop Mode executes no
-commands, hooks or application unit. `output_scale` applies to Game Mode;
+commands, hooks or sandbox, and its gamepads go to your desktop. `output_scale` applies to Game Mode;
 managed Desktop Mode remembers the scale chosen by each paired client, starting
 at 100% for a new client. On KDE, adjust the virtual display's scale in
 **Display Configuration** while streaming; see [Desktop Mode](DESKTOP_MODE.md).
@@ -462,8 +529,8 @@ removed and renamed games reach clients without a restart (see
 a restart. Each entry requires `type`.
 
 All scanner types accept `pre_command`, `post_command`, `stdout`, `stderr`,
-`launch_timeout_secs`, `env` and the `frame_limit_*` overrides, with the same defaults
-and behavior as applications.
+`launch_timeout_secs`, `env`, `profile` and the `frame_limit_*` overrides, with the same
+defaults and behavior as applications.
 Those values are copied to each discovered application. Scanners do not accept
 `output_scale`, `title`, `boxart` or `working_directory` overrides.
 
@@ -472,6 +539,7 @@ Those values are copied to each discovered application. Scanners do not accept
 | `steam` | `library`: required path string | `command`: required array; `{game_id}` is replaced in each argument | Installed Steam games and non-Steam shortcuts added to the host's Steam Library. |
 | `lutris` | `pga_db`: path string, defaults to the user's data directory + `/lutris/pga.db` (usually `~/.local/share/lutris/pga.db`) | `command`: required array; `{slug}` is replaced | Installed entries from the Lutris database. |
 | `heroic` | `config_dir`: path string, defaults to native Heroic config when present, otherwise an existing Flatpak Heroic config, otherwise the native path | `command`: required array; `{app_name}` and `{runner}` are replaced | Installed games across Heroic stores and sideloaded apps; excludes DLC. Native config is usually `~/.config/heroic`; Flatpak config is `~/.var/app/com.heroicgameslauncher.hgl/config/heroic`. |
+| `epic` | `data_dir`: path string, defaults to the user's data directory + `/com.epicgames.eglv2` (usually `~/.local/share/com.epicgames.eglv2`). `cache_dir`: optional path string, defaults to `~/.cache/com.epicgames.eglv2` | `command`: required array; `{app_id}` (the URL-encoded `namespace:item:app` of the launcher's deep link), `{namespace}`, `{item_id}`, `{artifact_id}`, `{app_name}`, `{install_dir}` and `{name}` are replaced | Games installed by the Linux Epic Games Launcher (EGL v2), from its `installations.jsonl`, with titles and release names from its catalog caches. Games start through the launcher's deep link, so it keeps handling sign-in, updates and cloud saves. Unfinished installs, add-ons and Fab content are left out; a game installed twice is listed once, from its newest install. If the catalog has no release name for a game yet, its deep link uses the artifact ID, which may not start it, and a warning is logged; the next scan after the launcher refreshes its catalog fixes the link. |
 | `bottles` | `data_dir`: path string, defaults to the first of `~/.local/share/bottles` and `~/.var/app/com.usebottles.bottles/data/bottles` that holds a `library.yml` | `command`: required array; `{bottle}`, `{program_id}` and `{name}` are replaced. `umu_command`: optional array for UMU entries; `{umu_game}` and `{name}` are replaced | Programs added to the Bottles Library ("Add to Library"), not every program Bottles finds. UMU entries appear once Bottles reports them ready, and only with `umu_command`; entries Bottles starts through Steam are left to the Steam scanner. |
 | `faugus` | `data_dir`: path string, defaults to the first of `~/.local/share/faugus-launcher` and `~/.var/app/io.github.Faugus.faugus-launcher/data/faugus-launcher` that holds a `games.json`, then the same under `~/.config` and the Flatpak `config` directory, where older Faugus releases kept it | `command`: required array; `{game_id}` is replaced. `include_hidden`: boolean, `false` | Games in the [Faugus Launcher](https://github.com/Faugus/faugus-launcher) library. Each starts in the folder holding its executable (its `working_directory`), as from Faugus' own window; `faugus-launcher --game` alone keeps the caller's directory, and some games quit at once elsewhere. Hidden games are skipped unless `include_hidden = true`; games using Faugus' Steam runner are left to the Steam scanner. |
 | `desktop` | `directories`: required array of path strings | No `command` field; uses the desktop entry's `Exec` | Recursively scan `.desktop` files in the supplied directories. |
@@ -494,7 +562,8 @@ Box art comes from local files only, best first: for Steam, art you set in
 Steam (`userdata/*/config/grid`), then the portrait, capsule and header art
 Steam caches in `appcache/librarycache`, then the icon of a Steam desktop
 shortcut; for Lutris, cover art, banners and its shortcut icon; for Heroic, the
-cover art it cached; for Bottles, the grid art it downloaded, then the
+cover art it cached; for the Epic Games Launcher, the box art its own window
+has shown (it caches nothing else); for Bottles, the grid art it downloaded, then the
 program's icon; for Faugus, the game's cover, then its banner and icon; for desktop entries, the entry's icon. If an image cannot
 be read or decoded, the next one is used; clients show a placeholder when none
 works. Nothing is downloaded.
@@ -502,7 +571,7 @@ works. Nothing is downloaded.
 Each discovered game keeps its client-facing ID across rescans, renames,
 reinstalls and restarts (see [Applications](MANAGEMENT.md#applications)). The
 catalog leaves out what clients do not need twice: a desktop shortcut that
-starts a Steam, Lutris, Heroic, Bottles or Faugus game already in the catalog, the same game
+starts a Steam, Lutris, Heroic, Epic, Bottles or Faugus game already in the catalog, the same game
 found by two scanners of one launcher, Steam's Proton and runtime tools, and
 DLC. Games with equal titles from different launchers get the launcher in their
 title, for example `Hades (Steam)` and `Hades (Heroic)`. Individual games can be
@@ -526,7 +595,7 @@ Examples (add only the scanners you want; this list replaces the default scanner
 [[application_scanner]]
 type = "steam"
 library = "$HOME/.local/share/Steam"
-command = ["/usr/bin/steam", "-bigpicture", "steam://rungameid/{game_id}"]
+command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]
 
 [[application_scanner]]
 type = "lutris"
@@ -537,6 +606,10 @@ stderr = "journal"
 [[application_scanner]]
 type = "heroic"
 command = ["/usr/bin/heroic", "heroic://launch?appName={app_name}&runner={runner}"]
+
+[[application_scanner]]
+type = "epic"
+command = ["epic-games-launcher", "com.epicgames.launcher://apps/{app_id}?action=launch&silent=true"]
 
 [[application_scanner]]
 type = "bottles"
@@ -552,6 +625,22 @@ type = "desktop"
 directories = ["$HOME/.local/share/applications", "/usr/share/applications"]
 include_terminal = false
 resolve_icons = true
+```
+
+With `profile`, the scanner reads the launcher's data in the profile's home
+folder: a path in your home folder (with `~`, `$HOME` or written out) means the
+same path there, and the applications it finds start with that profile. Start
+the launcher once with the same profile (an `[[application]]` with that
+`profile`) and install games there; a new profile is empty. The default paths
+come from your own home folder, so set the path if the profile uses another
+installation of the launcher (for example the Flatpak).
+
+```toml
+[[application_scanner]]
+type = "steam"
+library = "~/.local/share/Steam"
+command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]
+profile = "alice"
 ```
 
 For Flatpak Steam, see the [D-Bus wrapper recipe](TIPS.md#run-flatpak-steam-inside-pyroshines-compositor);
@@ -570,7 +659,7 @@ running, and clients see the change in their app list.
 
 | Setting | Type / default | Effect |
 | --- | --- | --- |
-| `auto_refresh` | boolean, `true` | Watch each scanner's launcher metadata (Steam manifests, library folders and non-Steam shortcuts, the Lutris database, Heroic library files, the Bottles Library, the Faugus library and its art, desktop-entry directories) and rescan a launcher a few seconds after it changes. When `false`, the list changes only at startup and with **Rescan** in the web interface. |
+| `auto_refresh` | boolean, `true` | Watch each scanner's launcher metadata (Steam manifests, library folders and non-Steam shortcuts, the Lutris database, Heroic library files, the Epic Games Launcher's installations log, catalog caches and image cache, the Bottles Library, the Faugus library and its art, desktop-entry directories) and rescan a launcher a few seconds after it changes. When `false`, the list changes only at startup and with **Rescan** in the web interface. |
 | `poll_interval_secs` | integer, `300`; `30`–`86400` | Seconds between checks for changes that file notifications cannot report, such as network file systems, a drive that is mounted later or an exhausted inotify watch limit. A check compares file metadata only; a launcher is rescanned only when it changed. |
 
 A launcher location that cannot be read (an unmounted drive holding a Steam
@@ -615,13 +704,14 @@ frame_limit_mode = "off"
 
 - The limit applies only to the application Pyroshine launches and its
   children (including games started by a Steam client Pyroshine launched). It
-  is set on that application's systemd unit: your desktop Steam, Steam's own
+  is set in that application's environment: your desktop Steam, Steam's own
   settings and games you start locally are never affected, and no helper
   process runs.
 - It is fixed when the application starts. A reconnect at another frame rate
   keeps the running game's limit; restart the game to change it.
 - Your own settings win: a `DXVK_FRAME_RATE`, `VKD3D_FRAME_RATE` or MangoHud
-  configuration (`MANGOHUD_CONFIG`, `MANGOHUD_CONFIGFILE`, `DISABLE_MANGOHUD`)
+  configuration (`MANGOHUD_CONFIG`, `MANGOHUD_CONFIGFILE`, `DISABLE_MANGOHUD`,
+  `MANGOHUD_DLSYM`)
   in the user manager's environment is kept, and a game's own launch options
   (Steam's `… %command%`, `env` in the command) apply after Pyroshine's.
 - With `"mangohud"`, MangoHud's own configuration file is not read for these
@@ -630,7 +720,40 @@ frame_limit_mode = "off"
 - Gamescope inside a game's launch options has its own limiter (`-r`); set
   `frame_limit_mode = "off"` for such games, or the two limits may disagree.
 - Settings change at the next launch of a game; `pyroshine healthcheck` and the
-  **Diagnostics** page report what the configured limiter covers on this host.
+  web interface's **Logs → Diagnostics** report what the configured limiter covers on this host.
+
+## `[sandbox]`
+
+[Source](../moonshine-core/src/sandbox/mod.rs). Every Game Mode application
+runs in a [bubblewrap](https://github.com/containers/bubblewrap) sandbox
+(from upstream Moonshine). It is not a security boundary: the application still
+sees your files (outside a profile) and your session bus. The sandbox:
+
+- shows the application only the stream's gamepads (and with `host_gamepads`
+  your own controllers): its `/dev/input` starts empty, and the session's pads
+  are added while it runs. The package's udev rule keeps the stream's pads from
+  your desktop, so desktop games do not take them;
+- runs the application in its own PID namespace, so stopping the session stops
+  every process it started, also ones that went to the background;
+- gives it a systemd user manager and session bus of its own, so programs that
+  run `systemctl --user` (such as `start-cosmic`) work in the stream. This needs
+  the packaged service, whose cgroup is delegated;
+- lets applications create input devices, such as Steam Input's controllers,
+  through a uinput proxy (the `cuse` module and the package's udev rule).
+  Keyboards and mice created that way also reach the game in Game Mode, so
+  remappers such as AntiMicroX work without extra setup;
+- puts Pyroshine's `steamos-session-select` first in `PATH` for Steam, so
+  **Switch to Desktop** in Steam's power menu ends the session. Steam runs it
+  only with `-steamos3`, which the default Steam commands use.
+
+| Setting | Type / default | Effect |
+| --- | --- | --- |
+| `devices` | array of paths, `[]` | More device nodes or folders to show in the sandbox's `/dev`, for example `/dev/ttyACM0`. The GPU, `/dev/fuse`, `/dev/ntsync` and sound devices are always there. |
+
+bubblewrap must be installed and able to nest a sandbox (Steam's games run in
+one). The health check fails without it. On Ubuntu, unprivileged user
+namespaces need the package's AppArmor profile; see
+[the tip](TIPS.md#ubuntu-allow-the-application-sandbox).
 
 ## Diagnostics outside config.toml
 

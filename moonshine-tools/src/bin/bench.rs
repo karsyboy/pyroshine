@@ -27,6 +27,13 @@ use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitEx
 #[derive(Parser, Debug)]
 #[command(name = "moonshine-bench", about = "Benchmark Moonshine's encoding pipeline")]
 struct Args {
+	/// Run the application with this profile (its own home folder in the sandbox).
+	#[arg(long)]
+	profile: Option<String>,
+	/// Create an Xbox pad and a DualSense for the session this many seconds after the launch,
+	/// and remove them 6 seconds later. Tests the sandbox's device task.
+	#[arg(long)]
+	test_pads: Option<u64>,
 	/// Force composition to measure the fallback independently of fullscreen eligibility.
 	#[arg(long)]
 	composited: bool,
@@ -819,8 +826,16 @@ impl StatsAccumulator {
 	}
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+	// The sandbox's helper processes are this binary too (see `moonshine_core::sandbox`).
+	moonshine_core::sandbox::run_helper_if_requested();
+	tokio::runtime::Builder::new_multi_thread()
+		.enable_all()
+		.build()?
+		.block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
 	// Logs go to stderr, so stdout carries only results (`--capabilities` JSON).
 	tracing_subscriber::registry()
 		.with(
@@ -832,6 +847,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 		.init();
 
 	let args = Args::parse();
+	// A unit and PulseAudio socket of its own, so a benchmark does not stop the
+	// session of a server on the same account (MOONSHINE_APPLICATION_UNIT
+	// still overrides it).
+	moonshine_core::session::use_default_application_unit("moonshine-bench.service");
 	if args.rate_change.len() > 64 || args.rate_change.windows(2).any(|pair| pair[0].0 > pair[1].0) {
 		return Err(boxed_error("at most 64 rate changes, ordered by time"));
 	}
@@ -1225,6 +1244,7 @@ async fn run_benchmark(
 		STREAM_TIMEOUT_SECS,
 		false,
 		frame_limit(args)?,
+		Default::default(),
 		shutdown.clone(),
 	)
 	.map_err(|_| boxed_error("Failed to create session manager"))?;
@@ -1239,6 +1259,7 @@ async fn run_benchmark(
 			moonshine_core::config::SessionMode::Game
 		},
 		command: args.command.clone(),
+		profile: args.profile.clone(),
 		..Default::default()
 	};
 
@@ -1260,6 +1281,7 @@ async fn run_benchmark(
 		client_ip: std::net::Ipv4Addr::LOCALHOST.into(),
 		client_identity: None,
 		vrr_requested: args.vrr,
+		browser: None,
 	};
 
 	tracing::info!("Initializing session...");
@@ -1272,6 +1294,27 @@ async fn run_benchmark(
 	if let Err(err) = session_manager.launch_session().await {
 		let _ = session_manager.stop_session().await;
 		return Err(boxed_error(format!("Failed to launch session: {err:?}")));
+	}
+
+	if let Some(delay) = args.test_pads {
+		// The pads live on a thread of their own, which removes them after a while.
+		let session_name = moonshine_core::session::pulse_runtime_subdir().to_string();
+		std::thread::spawn(move || {
+			std::thread::sleep(Duration::from_secs(delay));
+			let pads: Vec<_> = [false, true]
+				.into_iter()
+				.enumerate()
+				.filter_map(|(index, playstation)| {
+					moonshine_core::sandbox::TestGamepad::new(&session_name, index as u8, playstation)
+						.map_err(|e| tracing::warn!("Failed to create a test pad: {e}"))
+						.ok()
+				})
+				.collect();
+			tracing::info!("Created {} test pads.", pads.len());
+			std::thread::sleep(Duration::from_secs(6));
+			drop(pads);
+			tracing::info!("Removed the test pads.");
+		});
 	}
 
 	let video_ctx = VideoStreamContext {
@@ -1297,6 +1340,10 @@ async fn run_benchmark(
 		format: negotiated_format,
 		max_reference_frames: 1,
 		encrypt_video: args.encrypt_video,
+		// The bench sends over loopback, which has no physical link to bound.
+		link_mbps: 0,
+		client_link_mbps: 0,
+		pacing_link_mbps: 0,
 	};
 
 	let audio_ctx = AudioStreamContext {

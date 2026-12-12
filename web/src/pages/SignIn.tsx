@@ -62,11 +62,11 @@ function Setup({ state, reset }: { state: AuthState; reset: boolean }) {
     <Frame title={reset ? "Reset the Pyroshine password" : "Set up Pyroshine"}>
       <Typography color="text.secondary">
         {reset
-          ? "Enter a reset code to choose a new administrator password. Every signed-in browser is signed out."
-          : "Choose the administrator password for this web interface. To prove you control the host, enter a setup code from it."}
+          ? "Enter a reset code to set a new password. All browsers will be signed out."
+          : "Set a password for this web interface. You'll need a setup code from the host."}
       </Typography>
       <Typography variant="body2" color="text.secondary">
-        Run this on the host as the streaming user (or over SSH). The code is valid for 15 minutes:
+        Run this on the host to get a code. It's valid for 15 minutes:
       </Typography>
       <CopyableCommand command={reset ? "pyroshine web setup --reset" : "pyroshine web setup"} />
       <Typography variant="body2" color="text.secondary">
@@ -95,7 +95,7 @@ function Setup({ state, reset }: { state: AuthState; reset: boolean }) {
             autoComplete="new-password"
             value={password}
             onChange={(event) => setPassword(event.target.value)}
-            helperText={`At least ${min} characters. A passphrase is easiest to remember.`}
+            helperText={`At least ${min} characters.`}
           />
           <TextField
             label="Repeat the password"

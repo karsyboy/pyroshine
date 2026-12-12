@@ -24,9 +24,10 @@
 #   openal-info          OpenAL Soft's openal-info (1.23 or newer prefers PipeWire)
 #   pipewire             the user's PipeWire socket ($XDG_RUNTIME_DIR/pipewire-0)
 #   systemd-user         a reachable user systemd manager
+#   sandbox              bubblewrap that can nest a sandbox (the application sandbox)
 #   kde-wayland          a signed-in, unlocked KDE Wayland session
 #   desktop-takeover     explicit MOONSHINE_TEST_TAKEOVER=1 and a saved desktop input grant
-#   input-devices        writable /dev/uinput and /dev/uhid
+#   input-devices        writable /dev/uhid
 #   nvidia-gpu           an NVIDIA GPU (sets MOONSHINE_TEST_NVML to its PCI address)
 #   pyrowave-library     the pinned PyroWave library (--pyrowave-library or MOONSHINE_PYROWAVE_LIBRARY)
 #   unsupported-render-node  MOONSHINE_TEST_UNSUPPORTED_RENDER_NODE naming a GPU without Vulkan Video encode
@@ -50,19 +51,22 @@ name = "gpu_sensors::tests::reads_this_hosts_gpus"
 requires = ["render-node"]
 
 [[test]]
-name = "session::application::tests::launch_failures_and_exits_report_the_exit_status"
-requires = ["systemd-user"]
-env = { MOONSHINE_TEST_SYSTEMD = "1" }
+name = "session::application::tests::sandbox::sandbox_launch_failures_and_exits_report_the_exit_status"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 120
 
 [[test]]
-name = "session::application::tests::transient_unit_stop_establishes_termination"
-requires = ["systemd-user"]
-env = { MOONSHINE_TEST_SYSTEMD = "1" }
+name = "session::application::tests::sandbox::sandbox_stop_establishes_termination"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
 
 [[test]]
-name = "session::application::tests::working_directory_reaches_the_unit_and_its_hooks"
-requires = ["systemd-user"]
-env = { MOONSHINE_TEST_SYSTEMD = "1" }
+name = "session::application::tests::sandbox::sandbox_working_directory_reaches_the_application_and_its_hooks"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
 
 [[test]]
 name = "session::compositor::color_management::tests::invalid_native_color_constructors_disconnect_only_the_offending_client"
@@ -104,7 +108,21 @@ requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
+name = "session::compositor::xwayland_tests::sandboxed_window_helper"
+kind = "helper"
+
+[[test]]
+name = "session::compositor::xwayland_tests::sandboxed_window_is_focusable_under_its_steam_app"
+requires = ["render-node", "xwayland", "sandbox"]
+timeout = 120
+
+[[test]]
 name = "session::compositor::xwayland_tests::steam_input_method_types_without_keymap_changes"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::xwayland_tests::sandbox_keyboard_and_pointer_reach_the_focused_window"
 requires = ["render-node", "xwayland"]
 timeout = 120
 
@@ -119,12 +137,37 @@ requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
+name = "session::compositor::xwayland_tests::fullscreen_game_above_the_stream_resolution_is_fitted_not_cropped"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::xwayland_tests::maximized_window_frame_overhang_keeps_the_stream_size"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::xwayland_tests::wine_wayland_swapchain_subsurface_is_exported_directly"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
 name = "session::compositor::xwayland_tests::steam_browser_subwindow_keeps_focus_when_overlay_closes"
 requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
-name = "session::compositor::xwayland_tests::steam_overlay_over_a_smaller_window_keeps_its_own_scale"
+name = "session::compositor::xwayland_tests::steam_overlay_over_a_fitted_game_keeps_its_own_scale"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::xwayland_tests::windowed_game_is_shown_at_its_size_and_place"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::xwayland_tests::toplevel_ignoring_the_configure_size_gets_bounded_configures"
 requires = ["render-node", "xwayland"]
 timeout = 120
 
@@ -153,6 +196,12 @@ timeout = 60
 name = "session::stream::control::input::gamepad::compatibility_tests::native_devices_join_their_threads_on_destruction"
 requires = ["input-devices"]
 env = { MOONSHINE_TEST_DEVICES = "1" }
+
+[[test]]
+name = "session::stream::control::input::gamepad::compatibility_tests::game_mode_pads_are_tagged_for_the_sandbox"
+requires = ["input-devices"]
+env = { MOONSHINE_TEST_DEVICES = "1" }
+timeout = 60
 
 [[test]]
 name = "session::stream::video::packetizer::tests::transport_packetizer_measurements"

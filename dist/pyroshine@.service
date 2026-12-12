@@ -9,11 +9,11 @@ SupplementaryGroups=pyroshine
 ExecStart=/usr/bin/start-pyroshine.sh /home/%i/.config/moonshine/config.toml
 Environment=MOONSHINE_LOG=moonshine=info
 Restart=always
-DeviceAllow=/dev/uinput rw
-DeviceAllow=/dev/uhid rw
-DeviceAllow=char-drm rw
-DeviceAllow=char-nvidia rw
-DeviceAllow=char-nvidia-uvm rw
+# Game Mode applications run in sandboxes in this service's cgroup (so no DeviceAllow list: it
+# would apply to them). Each sandbox gets a systemd user manager of its own, which must create its
+# own cgroups. Pyroshine itself runs in the `main` subgroup.
+Delegate=yes
+DelegateSubgroup=main
 
 [Install]
 WantedBy=default.target

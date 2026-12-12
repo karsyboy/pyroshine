@@ -477,7 +477,7 @@ export function FieldRow({ spec, changed, children }: { spec: FieldSpec; changed
           {spec.path}
         </Typography>
       </Box>
-      <Box sx={{ width: { xs: "100%", md: inline ? "auto" : wide ? "100%" : 380 }, flexShrink: 0 }}>{children}</Box>
+      <Box sx={{ width: { xs: "100%", md: inline ? "auto" : wide ? "100%" : "clamp(240px, 45%, 380px)" }, flexShrink: 0 }}>{children}</Box>
     </Stack>
   );
 }

@@ -1,5 +1,6 @@
 use crate::session::stream::video::pyrowave_protocol::{
-	BITSTREAM_ID, FEC_BLOCKS_ATTRIBUTE, FecBlockLayout, PyroWaveDialect, record_client_follows_hdr_mode,
+	BITSTREAM_ID, FEC_BLOCKS_ATTRIBUTE, FecBlockLayout, LINK_MBPS_ATTRIBUTE, LINK_MBPS_OFFER, PyroWaveDialect,
+	record_client_follows_hdr_mode,
 };
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
@@ -32,11 +33,14 @@ use crate::session::stream::audio::AudioQuality;
 use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::control::ControlStreamConfig;
+use crate::session::stream::encryption::{EncryptionMode, EncryptionPolicy};
 use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::VideoStreamConfig;
 use crate::session::stream::video::VideoStreamContext;
 use crate::session::stream::video::{BitDepth, ColorRange, NegotiatedVideoFormat, VideoChromaSampling, VideoCodec};
+
+mod secure;
 
 #[repr(u8)]
 enum ServerCapabilities {
@@ -83,6 +87,7 @@ impl Default for RtspLimits {
 pub struct RtspServer {
 	address: String,
 	rtsp_port: u16,
+	encryption_policy: EncryptionPolicy,
 	video_config: VideoStreamConfig,
 	audio_config: AudioStreamConfig,
 	control_config: ControlStreamConfig,
@@ -96,6 +101,7 @@ impl RtspServer {
 	pub fn new(
 		address: String,
 		rtsp_port: u16,
+		encryption_policy: EncryptionPolicy,
 		video_config: VideoStreamConfig,
 		audio_config: AudioStreamConfig,
 		control_config: ControlStreamConfig,
@@ -106,6 +112,7 @@ impl RtspServer {
 		let server = Self {
 			address,
 			rtsp_port,
+			encryption_policy,
 			video_config: video_config.clone(),
 			audio_config: audio_config.clone(),
 			control_config: control_config.clone(),
@@ -150,6 +157,7 @@ impl RtspServer {
 		Self {
 			address: "127.0.0.1".into(),
 			rtsp_port: 0,
+			encryption_policy: Default::default(),
 			video_config: Default::default(),
 			audio_config: Default::default(),
 			control_config: Default::default(),
@@ -182,9 +190,9 @@ impl RtspServer {
 		ServerCapabilities::PenTouchEvents as u8 | ServerCapabilities::ControllerTouchEvents as u8
 	}
 
-	fn encryption_flags_supported(&self) -> u8 {
+	fn encryption_flags_supported(&self, mode: EncryptionMode) -> u8 {
 		let mut flags = EncryptionFlags::ControlV2 as u8 | EncryptionFlags::Audio as u8;
-		if self.video_config.encrypt {
+		if mode != EncryptionMode::Never {
 			flags |= EncryptionFlags::Video as u8;
 		}
 		if self.audio_config.microphone {
@@ -193,8 +201,23 @@ impl RtspServer {
 		flags
 	}
 
-	#[allow(clippy::result_unit_err)]
-	pub fn description(&self) -> String {
+	fn encryption_flags_requested(mode: EncryptionMode) -> u8 {
+		let mut flags = EncryptionFlags::ControlV2 as u8;
+		if mode == EncryptionMode::Mandatory {
+			flags |= EncryptionFlags::Video as u8 | EncryptionFlags::Audio as u8;
+		}
+		flags
+	}
+
+	/// Description for a loopback (LAN policy) peer. Real requests use
+	/// [`Self::description_for`] with the authorized peer.
+	#[cfg(test)]
+	fn description(&self) -> String {
+		self.description_for(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+	}
+
+	fn description_for(&self, peer: IpAddr) -> String {
+		let mode = self.encryption_policy.mode_for(peer);
 		// This is a very simple SDP description, the minimal that Moonlight requires.
 		// TODO: Fill this based on server settings.
 		// TODO: Use:
@@ -208,7 +231,11 @@ impl RtspServer {
 		result.push_str(&format!("a=x-ss-general.featureFlags:{}\r\n", self.capabilities()));
 		result.push_str(&format!(
 			"a=x-ss-general.encryptionSupported:{}\r\n",
-			self.encryption_flags_supported()
+			self.encryption_flags_supported(mode)
+		));
+		result.push_str(&format!(
+			"a=x-ss-general.encryptionRequested:{}\r\n",
+			Self::encryption_flags_requested(mode)
 		));
 		result.push_str("sprop-parameter-sets=AAAAAU\r\n");
 		result.push_str("a=x-nv-video[0].refPicInvalidation:1\r\n");
@@ -221,6 +248,7 @@ impl RtspServer {
 				"a={FEC_BLOCKS_ATTRIBUTE}:{}\r\n",
 				FecBlockLayout::EXTENDED_VALUE
 			));
+			result.push_str(&format!("a={LINK_MBPS_ATTRIBUTE}:{LINK_MBPS_OFFER}\r\n"));
 		}
 
 		// Emit surround-params for each Opus configuration.
@@ -367,8 +395,9 @@ impl RtspServer {
 		&self,
 		request: &rtsp_types::Request<Vec<u8>>,
 		cseq: i32,
+		grant: &StreamAuthorization,
 	) -> rtsp_types::Response<Vec<u8>> {
-		let description = self.description();
+		let description = self.description_for(grant.client_ip());
 		tracing::debug!("SDP session data: \n{}", description.trim());
 		rtsp_types::Response::builder(request.version(), rtsp_types::StatusCode::Ok)
 			.header(headers::CSEQ, cseq.to_string())
@@ -427,12 +456,30 @@ impl RtspServer {
 				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
 			},
 		};
-		// Parse the client's encryption flags from the ANNOUNCE SDP. The packet
-		// size cap depends on whether video carries the encryption prefix.
-		let client_encryption_flags: u8 =
-			get_optional_sdp_attribute(&sdp_session, "x-ss-general.encryptionEnabled").unwrap_or(0);
-		let encrypt_video = self.video_config.encrypt && (client_encryption_flags & EncryptionFlags::Video as u8 != 0);
-		if self.audio_config.microphone && client_encryption_flags & EncryptionFlags::Microphone as u8 != 0 {
+		// The current authorized generation's address selects the policy. Reject
+		// malformed or duplicate encryption attributes instead of silently falling back.
+		let client_encryption_flags: u32 = match unique_sdp_attribute(&sdp_session, "x-ss-general.encryptionEnabled") {
+			Ok(None) => 0,
+			Ok(Some(value)) => match value.parse() {
+				Ok(flags) => flags,
+				Err(_) => return bad_request(cseq, request.version(), "Invalid encryption flags"),
+			},
+			Err(reason) => return bad_request(cseq, request.version(), reason),
+		};
+		let mode = self.encryption_policy.mode_for(grant.client_ip());
+		let encrypt_video =
+			mode != EncryptionMode::Never && client_encryption_flags & EncryptionFlags::Video as u32 != 0;
+		let encrypt_audio = client_encryption_flags & EncryptionFlags::Audio as u32 != 0;
+		if mode == EncryptionMode::Mandatory && !(encrypt_video && encrypt_audio) {
+			self.report_rejection(
+				"encryption_required",
+				"The client did not negotiate mandatory audio and video encryption.",
+				"Use a client that supports Sunshine encryption.",
+			);
+			return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::Forbidden);
+		}
+		tracing::info!(peer = %grant.client_ip(), ?mode, encrypt_video, encrypt_audio, "Negotiated stream encryption");
+		if self.audio_config.microphone && client_encryption_flags & EncryptionFlags::Microphone as u32 != 0 {
 			tracing::info!("The client will send its microphone (encrypted)");
 		}
 		let packet_size = self
@@ -502,6 +549,21 @@ impl RtspServer {
 			},
 		};
 		let pyrowave_sdr_as_sdr = negotiated_pyrowave_sdr_as_sdr(pyrowave_dialect, &sdp_session);
+		let client_link_mbps = match negotiated_client_link_mbps(pyrowave_dialect.is_some(), &sdp_session) {
+			Ok(mbps) => mbps,
+			Err(reason) => {
+				tracing::warn!(reason, "PyroWave ANNOUNCE rejected");
+				self.report_rejection(
+					"pyrowave_negotiation_failed",
+					format!("The client's PyroWave stream request was rejected: {reason}."),
+					"Update Pyrolight and Pyroshine to releases that speak the same PyroWave version.",
+				);
+				return rtsp_types::Response::builder(request.version(), rtsp_types::StatusCode::BadRequest)
+					.header(headers::CSEQ, cseq.to_string())
+					.header(headers::CONTENT_TYPE, "text/plain")
+					.build(format!("PyroWave ANNOUNCE rejected: {reason}").into_bytes());
+			},
+		};
 		let fec_layout = match negotiated_fec_layout(pyrowave_dialect.is_some(), &sdp_session) {
 			Ok(layout) => layout,
 			Err(reason) => {
@@ -533,8 +595,11 @@ impl RtspServer {
 				},
 			};
 
-		let max_reference_frames: u32 =
-			get_optional_sdp_attribute(&sdp_session, "x-nv-video[0].maxNumReferenceFrames").unwrap_or(1);
+		let max_reference_frames = reference_frames(
+			get_optional_sdp_attribute(&sdp_session, "x-nv-video[0].maxNumReferenceFrames").unwrap_or(1),
+			fps,
+		);
+		tracing::info!("Requesting {max_reference_frames} reference frames (the encoder may hold fewer).");
 
 		// Bit 0 selects full-range luma, the remaining bits an SDR colorspace.
 		// Sunshine: `colorspace_from_client_config()`
@@ -633,7 +698,7 @@ impl RtspServer {
 			"Selected video mode"
 		);
 
-		let video_stream_context = VideoStreamContext {
+		let mut video_stream_context = VideoStreamContext {
 			pyrowave_dialect,
 			pyrowave_sdr_as_sdr,
 			fec_layout,
@@ -647,7 +712,45 @@ impl RtspServer {
 			format,
 			max_reference_frames,
 			encrypt_video,
+			link_mbps: 0,
+			client_link_mbps,
+			pacing_link_mbps: 0,
 		};
+		if video_stream_context.format.codec == VideoCodec::PyroWave {
+			use crate::session::stream::video::link_budget;
+			video_stream_context.link_mbps = link_budget::host_link_mbps(grant.client_ip());
+			video_stream_context.pacing_link_mbps = link_budget::pacing_link_mbps(
+				self.video_config.pyrowave_pacing,
+				video_stream_context.link_mbps,
+				client_link_mbps,
+			);
+			tracing::info!(
+				mode = ?self.video_config.pyrowave_pacing,
+				host_link_mbps = video_stream_context.link_mbps,
+				client_link_mbps,
+				burst_bps = link_budget::burst_bps(video_stream_context.pacing_link_mbps),
+				"PyroWave frames are {}",
+				if video_stream_context.pacing_link_mbps == 0 {
+					"spread across their bitrate window"
+				} else {
+					"sent at the wired link's burst share"
+				}
+			);
+			if let Some(link_bitrate) = self.video_config.pyrowave_link_bitrate(&video_stream_context)
+				&& link_bitrate < video_stream_context.bitrate
+			{
+				// The host would otherwise drop its own datagrams in front of
+				// the NIC, which no FEC recovers (see link_budget).
+				tracing::warn!(
+					requested_bitrate_bps = video_stream_context.bitrate,
+					bitrate_bps = link_bitrate,
+					link_mbps = video_stream_context.link_mbps,
+					fec_percentage = self.video_config.least_fec_percentage(),
+					"Lowering the PyroWave bitrate to what the host's network link can send"
+				);
+				video_stream_context.bitrate = link_bitrate;
+			}
+		}
 		// Reject before the session manager pauses or reconfigures anything.
 		if let Err(reason) = video_stream_context.validate() {
 			tracing::warn!(reason, "Rejecting invalid video negotiation");
@@ -728,11 +831,29 @@ impl RtspServer {
 			"Selected audio mode"
 		);
 
+		// Moonlight sends the bitrate the user picked so the host can fit the
+		// stream's FEC and other traffic inside it, as Sunshine does. PyroWave
+		// keeps the requested rate, bounded above only by the host's own link
+		// (see above): the network beyond it is measured by calibration, and
+		// its FEC comes from its own block layout.
+		if video_stream_context.format.codec != VideoCodec::PyroWave {
+			let video_bitrate = crate::session::stream::video::video_bitrate_within(
+				bitrate,
+				self.video_config.worst_case_fec_percentage(),
+				audio_config.stream_config.bitrate as usize,
+			);
+			tracing::info!(
+				"Encoding video at {} kb/s to keep the stream, with FEC, audio and packet overhead, within the client's {bitrate_kbps} kb/s.",
+				video_bitrate / 1_000
+			);
+			video_stream_context.bitrate = video_bitrate;
+		}
+
 		let audio_stream_context = AudioStreamContext {
 			packet_duration_ms: packet_duration,
 			qos: audio_qos_type != "0",
 			audio_config,
-			encrypt_audio: client_encryption_flags & EncryptionFlags::Audio as u8 != 0,
+			encrypt_audio,
 		};
 
 		let client_features: u32 = get_optional_sdp_attribute(&sdp_session, "x-ml-general.featureFlags").unwrap_or(0);
@@ -781,19 +902,25 @@ impl RtspServer {
 	}
 
 	async fn handle_connection(&self, mut connection: TcpStream, address: SocketAddr) -> Result<(), ()> {
-		// Gate RTSP access: only the client that authenticated the current
-		// /launch or /resume generation may negotiate. The grant ties every
-		// ANNOUNCE/PLAY to that generation; a later resume invalidates it.
-		let Some(grant) = self.session_manager.authorize_stream(canonical_ip(address.ip())).await else {
+		// Gate RTSP access and snapshot the matching key generation atomically.
+		let Some((grant, rtsp_keys)) = self.session_manager.authorize_rtsp(canonical_ip(address.ip())).await else {
 			tracing::warn!(
 				"Rejected RTSP connection from {}: no session authorized for this client",
 				address
 			);
 			return Ok(());
 		};
-
-		let request = match tokio::time::timeout(self.limits.request_timeout, read_rtsp_request(&mut connection)).await
-		{
+		if rtsp_keys.is_none() && self.encryption_policy.mode_for(grant.client_ip()) == EncryptionMode::Mandatory {
+			tracing::warn!(%address, "Rejected plaintext RTSP under mandatory encryption policy");
+			return Err(());
+		}
+		let read = async {
+			match &rtsp_keys {
+				Some(keys) => secure::read(&mut connection, keys).await,
+				None => read_rtsp_request(&mut connection).await,
+			}
+		};
+		let request = match tokio::time::timeout(self.limits.request_timeout, read).await {
 			Ok(Ok(request)) => request,
 			Ok(Err(error)) => {
 				tracing::warn!(%address, ?error, "Rejected RTSP request");
@@ -805,7 +932,6 @@ impl RtspServer {
 			},
 		};
 		let request = normalize_request_target(request);
-		tracing::trace!("Request: {}", String::from_utf8_lossy(&request));
 
 		let message = match rtsp_types::Message::parse(&request) {
 			Ok((message, _consumed)) => message,
@@ -828,7 +954,7 @@ impl RtspServer {
 
 				match request.method() {
 					Method::Announce => self.handle_announce_request(request, cseq, &grant).await,
-					Method::Describe => self.handle_describe_request(request, cseq).await,
+					Method::Describe => self.handle_describe_request(request, cseq, &grant).await,
 					Method::Options => self.handle_options_request(request, cseq),
 					Method::Setup => self.handle_setup_request(request, cseq, &grant),
 					Method::Play => self.handle_play_request(request, cseq, &grant).await,
@@ -844,13 +970,17 @@ impl RtspServer {
 			},
 		};
 
-		tracing::debug!("Sending RTSP response");
-		tracing::trace!("{:#?}", response);
+		tracing::debug!(encrypted = rtsp_keys.is_some(), "Sending RTSP response");
 
 		let mut buffer = Vec::new();
 		response
 			.write(&mut buffer)
 			.map_err(|e| tracing::warn!("Failed to serialize RTSP response: {}", e))?;
+
+		if let Some(keys) = &rtsp_keys {
+			buffer =
+				secure::seal(&buffer, keys).map_err(|error| tracing::warn!(?error, "Failed to seal RTSP response"))?;
+		}
 
 		let respond = async {
 			connection.write_all(&buffer).await?;
@@ -884,6 +1014,10 @@ enum RtspRequestError {
 	HeaderTooLarge,
 	BodyTooLarge,
 	InvalidContentLength,
+	InvalidEncryptedFrame,
+	AuthenticationFailed,
+	Replay,
+	NonceExhausted,
 	Io(std::io::ErrorKind),
 }
 
@@ -1082,6 +1216,24 @@ fn negotiated_pyrowave_dialect(
 	.map(Some)
 }
 
+/// The wired link speed a PyroWave client reported for its end (see
+/// [`LINK_MBPS_ATTRIBUTE`]); 0 when it reported none. Only a value DESCRIBE
+/// could have asked for is accepted: a positive Mb/s no faster than
+/// 1 Tb/s, once.
+fn negotiated_client_link_mbps(pyrowave: bool, session: &sdp_types::Session) -> Result<u64, &'static str> {
+	if !pyrowave {
+		return Ok(0);
+	}
+	match unique_sdp_attribute(session, LINK_MBPS_ATTRIBUTE)? {
+		None => Ok(0),
+		Some(value) => value
+			.parse::<u64>()
+			.ok()
+			.filter(|mbps| (1..=1_000_000).contains(mbps))
+			.ok_or("Invalid client link speed"),
+	}
+}
+
 /// The FEC block layout a PyroWave client echoed (see [`FecBlockLayout`]).
 fn negotiated_fec_layout(pyrowave: bool, session: &sdp_types::Session) -> Result<FecBlockLayout, &'static str> {
 	if !pyrowave {
@@ -1204,6 +1356,30 @@ fn bitrate_bps_from_kbps(bitrate_kbps: u64) -> Option<usize> {
 		.and_then(|bitrate| usize::try_from(bitrate).ok())
 }
 
+/// How long ago a lost frame can be and still be recovered by invalidation
+/// when the host chooses the count. It has to cover the round trip, the
+/// client's loss detection and the frames already in flight.
+const INVALIDATION_WINDOW_MS: u32 = 150;
+/// Fewest references held for invalidation, for low frame rates.
+const MIN_INVALIDATION_REFERENCES: u32 = 4;
+/// Most references the codecs can hold (H.264 `max_num_ref_frames`).
+const MAX_REFERENCES: u32 = 16;
+
+/// The reference frames to hold for a client's `maxNumReferenceFrames`.
+///
+/// moonlight-common-c sends 0, "host's choice", when its decoder supports
+/// reference frame invalidation, and 1 otherwise. The encoder predicts from
+/// one; the rest let invalidation reach back to a frame before the loss.
+pub(crate) fn reference_frames(requested: u32, fps: u32) -> u32 {
+	match requested {
+		0 => fps
+			.saturating_mul(INVALIDATION_WINDOW_MS)
+			.div_ceil(1000)
+			.clamp(MIN_INVALIDATION_REFERENCES, MAX_REFERENCES),
+		n => n,
+	}
+}
+
 fn get_sdp_attribute<F: FromStr>(sdp_session: &sdp_types::Session, attribute: &str) -> Result<F, ()> {
 	sdp_session
 		.get_first_attribute_value(attribute)
@@ -1216,7 +1392,15 @@ fn get_sdp_attribute<F: FromStr>(sdp_session: &sdp_types::Session, attribute: &s
 
 #[cfg(test)]
 mod tests {
-	use super::bitrate_bps_from_kbps;
+	use super::{bitrate_bps_from_kbps, reference_frames};
+
+	#[test]
+	fn host_choice_holds_the_invalidation_window() {
+		assert_eq!(reference_frames(0, 60), 9);
+		assert_eq!(reference_frames(0, 120), 16);
+		assert_eq!(reference_frames(0, 10), 4);
+		assert_eq!(reference_frames(3, 60), 3);
+	}
 
 	/// CFG-001: ANNOUNCE rejects values that timing, allocation, transport or
 	/// audio code cannot honor with a 400 before the session manager sees them,
@@ -1263,6 +1447,36 @@ mod tests {
 			)
 		}
 
+		#[tokio::test]
+		async fn mandatory_policy_requires_audio_and_video_on_announce() {
+			let shutdown = ShutdownManager::new();
+			let manager = SessionManager::for_test(shutdown.clone());
+			let grant = manager.authorize_client_for_test("8.8.8.8".parse().unwrap()).await;
+			let mut server = RtspServer::for_test(manager, RtspLimits::default());
+			server.supported_codecs = CODEC_HEVC;
+			server.encryption_policy = EncryptionPolicy::new(0, 2);
+			server.audio_config.microphone = false;
+			let lan = server.description_for("192.168.1.2".parse().unwrap());
+			let wan = server.description_for(grant.client_ip());
+			assert!(lan.contains("a=x-ss-general.encryptionSupported:5\r\n"));
+			assert!(lan.contains("a=x-ss-general.encryptionRequested:1\r\n"));
+			assert!(wan.contains("a=x-ss-general.encryptionSupported:7\r\n"));
+			assert!(wan.contains("a=x-ss-general.encryptionRequested:7\r\n"));
+			for flags in ["0", "1", "3", "5"] {
+				let (status, _) = announce(&server, &grant, sdp(&[("x-ss-general.encryptionEnabled", flags)])).await;
+				assert_eq!(status, 403, "{flags}");
+			}
+			for flags in ["", "not-a-number"] {
+				let (status, _) = announce(&server, &grant, sdp(&[("x-ss-general.encryptionEnabled", flags)])).await;
+				assert_eq!(status, 400, "{flags}");
+			}
+			let duplicate = sdp(&[]) + "a=x-ss-general.encryptionEnabled:7\r\n";
+			assert_eq!(announce(&server, &grant, duplicate).await.0, 400);
+			// Full encryption passes negotiation and reaches the test manager (no live session).
+			assert_eq!(announce(&server, &grant, sdp(&[])).await.0, 500);
+			shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+		}
+
 		/// Nightjar asks for PyroWave in limited range unless its *full range*
 		/// setting is on, and converts with that setting rather than the
 		/// bitstream header, so the host encodes the requested range.
@@ -1296,7 +1510,7 @@ mod tests {
 			let grant = manager.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
 			let mut server = RtspServer::for_test(manager, RtspLimits::default());
 			server.supported_codecs = CODEC_HEVC;
-			server.video_config.encrypt = true;
+			server.encryption_policy = EncryptionPolicy::new(1, 1);
 
 			// Valid requests pass validation and reach the manager, which refuses
 			// them only because no session was launched (500, not 400).
@@ -1396,7 +1610,7 @@ mod tests {
 			let grant = manager.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
 			let mut server = RtspServer::for_test(manager, RtspLimits::default());
 			server.supported_codecs = CODEC_HEVC;
-			server.video_config.encrypt = true;
+			server.encryption_policy = EncryptionPolicy::new(1, 1);
 			let corpus = [
 				sdp(&[]),
 				sdp(&[
@@ -1538,7 +1752,7 @@ mod tests {
 				.find("m=audio 48123 RTP/AVP 96\r\n")
 				.expect("the port is offered");
 			assert!(description[offer..].contains("a=rtpmap:96 opus/48000/1\r\n"));
-			let supported = server.encryption_flags_supported();
+			let supported = server.encryption_flags_supported(EncryptionMode::Never);
 			assert_ne!(supported & EncryptionFlags::Microphone as u8, 0);
 			let response = setup(&server);
 			assert_eq!(response.status(), rtsp_types::StatusCode::Ok);
@@ -1551,7 +1765,7 @@ mod tests {
 			let description = server.description();
 			assert!(!description.contains("m=audio") && !description.contains("opus/48000/1"));
 			assert_eq!(
-				server.encryption_flags_supported() & EncryptionFlags::Microphone as u8,
+				server.encryption_flags_supported(EncryptionMode::Never) & EncryptionFlags::Microphone as u8,
 				0
 			);
 			assert_eq!(setup(&server).status(), rtsp_types::StatusCode::BadRequest);
@@ -2097,6 +2311,45 @@ mod tests {
 			assert!(layout(true, malformed).is_err(), "{malformed}");
 			// Conventional codecs ignore the PyroWave attribute entirely.
 			assert_eq!(layout(false, malformed), Ok(FecBlockLayout::GameStream));
+		}
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
+	/// DESCRIBE offers the client link speed with PyroWave; a PyroWave client
+	/// answers with its wired speed or nothing, and nothing else is accepted.
+	#[tokio::test]
+	async fn client_link_speed_is_offered_and_validated() {
+		use super::*;
+		use crate::healthcheck::{CODEC_HEVC, CODEC_PYROWAVE};
+		let shutdown = ShutdownManager::new();
+		let mut server = RtspServer::for_test(SessionManager::for_test(shutdown.clone()), RtspLimits::default());
+		server.supported_codecs = CODEC_HEVC;
+		assert!(!server.description().contains(LINK_MBPS_ATTRIBUTE));
+		server.supported_codecs = CODEC_PYROWAVE;
+		assert!(server.description().contains("a=x-ss-pyrowave.linkMbps:1\r\n"));
+
+		let base = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\n";
+		let link = |pyrowave: bool, extra: &str| {
+			negotiated_client_link_mbps(
+				pyrowave,
+				&sdp_types::Session::parse(format!("{base}{extra}").as_bytes()).unwrap(),
+			)
+		};
+		let native = include_str!("../tests/protocol/native-announce.sdp");
+		let native = sdp_types::Session::parse(native.as_bytes()).unwrap();
+		assert_eq!(negotiated_client_link_mbps(true, &native), Ok(0));
+		assert_eq!(link(true, "a=x-ss-pyrowave.linkMbps:2500\r\n"), Ok(2_500));
+		assert_eq!(link(true, "a=x-ss-pyrowave.linkMbps:1000000\r\n"), Ok(1_000_000));
+		for malformed in [
+			"a=x-ss-pyrowave.linkMbps:0\r\n",
+			"a=x-ss-pyrowave.linkMbps:-1\r\n",
+			"a=x-ss-pyrowave.linkMbps:1000001\r\n",
+			"a=x-ss-pyrowave.linkMbps:fast\r\n",
+			"a=x-ss-pyrowave.linkMbps\r\n",
+			"a=x-ss-pyrowave.linkMbps:1000\r\na=x-ss-pyrowave.linkMbps:1000\r\n",
+		] {
+			assert!(link(true, malformed).is_err(), "{malformed}");
+			assert_eq!(link(false, malformed), Ok(0));
 		}
 		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 	}

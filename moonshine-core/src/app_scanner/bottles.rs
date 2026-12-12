@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::watch::{Filter, WatchTarget};
-use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path};
+use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for};
 use crate::session::application::ApplicationConfig;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -65,6 +65,11 @@ pub struct BottlesApplicationScannerConfig {
 	/// override the variables Pyroshine sets, such as `DISPLAY`.
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`). The scanner
+	/// reads the launcher's data in the profile's home folder: a path in the home folder means
+	/// the same path there.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub profile: Option<String>,
 }
 
 /// Name of the file Bottles stores its Library in, inside the data directory.
@@ -182,7 +187,7 @@ struct UmuGameConfig {
 /// Bottles rewrites it, is an error of the unit, so its games are kept until a
 /// retry succeeds.
 pub(crate) fn scan(config: &BottlesApplicationScannerConfig) -> SourceScan {
-	let Some(data_dir) = expand_path(&config.data_dir) else {
+	let Some(data_dir) = expand_path_for(&config.data_dir, config.profile.as_deref()) else {
 		return SourceScan::failed(UnitError::Unavailable(format!(
 			"Cannot expand the Bottles data directory path {}",
 			config.data_dir.display()
@@ -499,6 +504,8 @@ fn build_application(config: &BottlesApplicationScannerConfig, title: &str, comm
 		launch_timeout_secs: config.launch_timeout_secs,
 		frame_limit: config.frame_limit.clone(),
 		env: config.env.clone(),
+		profile: config.profile.clone(),
+		host_gamepads: false,
 	}
 }
 
@@ -510,7 +517,7 @@ fn is_safe_path_component(value: &str) -> bool {
 
 /// The Library file, bottle presence and UMU readiness.
 pub(crate) fn watch_targets(config: &BottlesApplicationScannerConfig) -> Vec<WatchTarget> {
-	let Some(data_dir) = expand_path(&config.data_dir) else {
+	let Some(data_dir) = expand_path_for(&config.data_dir, config.profile.as_deref()) else {
 		return Vec::new();
 	};
 	vec![
@@ -564,6 +571,7 @@ mod tests {
 			launch_timeout_secs: 2,
 			frame_limit: Default::default(),
 			env: Default::default(),
+			profile: None,
 		}
 	}
 

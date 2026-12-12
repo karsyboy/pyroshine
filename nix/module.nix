@@ -1,7 +1,7 @@
 # NixOS module for the Pyroshine game streaming server.
 #
-# Runs moonshine as a *system* service on behalf of a regular user (upstream's
-# moonshine@.service template, with start-moonshine.sh's env bootstrapping done
+# Runs moonshine as a *system* service on behalf of a regular user (the
+# pyroshine@.service template, with start-pyroshine.sh's env bootstrapping done
 # declaratively), NOT as a systemd user unit: nixos-rebuild switch only manages
 # the lifecycle of system units — user units merely get a daemon-reload — so as
 # a user unit every change (including a new config store path in ExecStart)
@@ -40,9 +40,9 @@ in
       type = lib.types.str;
       example = "alice";
       description = ''
-        User to run moonshine as. Streamed applications are launched as
-        transient units inside this user's systemd instance, so it should be
-        the user whose Steam library / applications you want to stream.
+        User to run moonshine as. Streamed applications run as this user, in
+        a sandbox, so it should be the user whose Steam library / applications
+        you want to stream.
         Lingering is enabled for this user automatically.
       '';
     };
@@ -70,7 +70,7 @@ in
           application = [
             {
               title = "Steam";
-              command = [ "/run/current-system/sw/bin/steam" "steam://open/bigpicture" ];
+              command = [ "/run/current-system/sw/bin/steam" "-steamos3" "steam://open/bigpicture" ];
             }
           ];
         }
@@ -130,25 +130,39 @@ in
 
     hardware.graphics.enable = true;
 
-    # Grants the `input` group + active-seat ACLs on /dev/uinput and
-    # /dev/uhid, which inputtino uses to create the virtual
-    # gamepad/keyboard/mouse.
+    # Grants the `input` group + active-seat ACLs on /dev/uhid, which Pyroshine
+    # uses to create the virtual gamepads, and on /dev/uinput, which its uinput
+    # proxy uses for the devices that sandboxed applications create.
     services.udev.packages = [ cfg.package ];
 
-    # Group that opt-in users join so the suspend-inhibit polkit rule
-    # (shipped in the package) lets Moonshine hold a block-type sleep
-    # inhibitor. See docs/TIPS.md. The rule itself needs no wiring here: nixpkgs
-    # builds polkit with --datadir=/run/current-system/sw/share and its module
-    # links /share/polkit-1 into the system path, so
-    # share/polkit-1/rules.d/50-moonshine-inhibit-sleep.rules is picked up
-    # from environment.systemPackages above.
+    # Loads uinput and gives /dev/uinput to the `uinput` group. Its rule runs
+    # after the package's, so on NixOS that group (not `input`) owns
+    # /dev/uinput; the active-seat ACL still applies.
+    hardware.uinput.enable = true;
+
+    # Group that the package's udev and polkit rules give the stream's
+    # gamepads, the uinput proxy's /dev/cuse and the block-type sleep
+    # inhibitor to. The service runs with it (SupplementaryGroups below), so
+    # the user does not have to join it: polkit gets the groups of the process
+    # from the D-Bus daemon. See docs/TIPS.md. The polkit rule needs no wiring
+    # here: nixpkgs builds polkit with --datadir=/run/current-system/sw/share
+    # and its module links /share/polkit-1 into the system path, so
+    # share/polkit-1/rules.d/50-pyroshine-inhibit-sleep.rules is picked up
+    # from environment.systemPackages above. Without polkitd, logind refuses
+    # the inhibitor to every process that does not run as root.
+    security.polkit.enable = true;
+    users.groups.pyroshine = { };
+    # Before 0.20 the module used a `moonshine` group, and docs/NIXOS.md told
+    # users to add it to their extraGroups. Keep declaring it so those
+    # configurations still evaluate; nothing grants it any access now.
     users.groups.moonshine = { };
 
-    # Virtual input backends used by inputtino (upstream ships this as a
-    # modules-load.d drop-in).
+    # Pyroshine's virtual gamepads (upstream ships this as a modules-load.d
+    # drop-in). uinput comes from hardware.uinput above.
     boot.kernelModules = [
-      "uinput"
       "uhid"
+      # The uinput proxy for applications in the sandbox (such as Steam Input).
+      "cuse"
     ];
 
     # Keep the user's systemd instance and its session D-Bus alive from boot,
@@ -159,18 +173,22 @@ in
     systemd.services.moonshine = {
       description = "Pyroshine game streaming server (Moonlight protocol)";
       wantedBy = [ "multi-user.target" ];
-      # The user manager owns the runtime dir, session bus, and the transient
-      # units moonshine launches apps as (moonshine-session.service).
+      # The user manager owns the runtime dir and the session bus, and its
+      # environment is the base of the applications' environment.
       requires = [ "user@${toString cfg.uid}.service" ];
       after = [ "user@${toString cfg.uid}.service" ];
       # The compositor spawns Xwayland (X11 games, i.e. most of Steam, run
       # under it) from the unit's PATH.
-      path = [ pkgs.xwayland ];
+      # bubblewrap: every Game Mode application runs in a sandbox.
+      path = [
+        pkgs.xwayland
+        pkgs.bubblewrap
+      ];
       environment = {
         MOONSHINE_LOG = cfg.logFilter;
         # What the user manager would have provided, set by hand as in
-        # upstream's start-moonshine.sh: the Wayland socket goes in the
-        # runtime dir, and apps are launched via the user manager's D-Bus API.
+        # start-pyroshine.sh: the Wayland socket goes in the
+        # runtime dir, and the apps get the session bus.
         XDG_RUNTIME_DIR = runtimeDir;
         DBUS_SESSION_BUS_ADDRESS = "unix:path=${runtimeDir}/bus";
       };
@@ -178,24 +196,32 @@ in
         UMask = "0077";
         User = cfg.user;
         # /dev/dri render nodes are video-group on NixOS. The `input` group is
-        # deliberately NOT granted here: it only helps moonshine's own access
-        # to /dev/uinput, not the streamed games, which moonshine launches via
-        # the user's systemd manager and which get only the user's real groups.
-        # Headless users who want gamepads must add the user to `input`.
+        # deliberately NOT granted here: the games in the sandbox inherit the
+        # service's groups, and `input` would give them every input device.
+        # Headless users who want gamepads must add the user to `uinput` and
+        # `input`.
+        # `pyroshine` gives the service and its games the stream's gamepads and
+        # /dev/cuse (the uinput proxy), and lets it keep the computer awake.
         SupplementaryGroups = [
           "video"
+          "pyroshine"
         ];
         Nice = -10;
         IOSchedulingClass = "best-effort";
         IOSchedulingPriority = 0;
         MemoryLow = "512M";
         # CAP_SYS_NICE allows PyroWave to request high global Vulkan queue priority
-        # so encoding does not stall behind a full game graphics queue.
+        # so encoding does not stall behind a full game graphics queue. No
+        # CapabilityBoundingSet: bubblewrap needs the full bounding set to map
+        # the sandbox's user namespace.
         AmbientCapabilities = [ "CAP_SYS_NICE" ];
-        CapabilityBoundingSet = [ "CAP_SYS_NICE" ];
         ExecStart = "${lib.getExe cfg.package} ${configFile}";
         Restart = "on-failure";
         RestartSec = 5;
+        # Each sandbox gets a systemd user manager of its own, which must create
+        # its own cgroups. Moonshine runs in the `main` subgroup.
+        Delegate = true;
+        DelegateSubgroup = "main";
       };
     };
 

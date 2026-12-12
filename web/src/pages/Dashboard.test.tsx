@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import fixtureJson from "../api/session.fixture.json";
 import type { AudioDetails, CaptureStats, GpuStats, SessionSnapshot, StreamStats } from "../api/types";
 import { setPreference } from "../state/preferences";
-import { DesktopPanel, DashboardPage } from "./Dashboard";
+import { DashboardPage } from "./Dashboard";
 
 const daemon = vi.hoisted(() => ({
   connected: true,
@@ -30,7 +30,7 @@ describe("foreground session display", () => {
 
   it("shows the foreground prominently in a retained session and preserves Moonlight identity", () => {
     const html = render(snapshot);
-    expect(html).toMatch(/<h4[^>]*>Grim Dawn<\/h4>/);
+    expect(html).toMatch(/<h5[^>]*>Grim Dawn<\/h5>/);
     expect(html).toContain("Foreground application");
     expect(html).toContain("Moonlight application");
     expect(html).toContain("Steam");
@@ -42,14 +42,14 @@ describe("foreground session display", () => {
     const session = snapshot.session!;
     for (const title of ["Grim Dawn", "Grim Dawn - Running", "Steam"]) {
       const html = render({ ...snapshot, session: { ...session, foreground_application: { title } } });
-      expect(html).toMatch(new RegExp(`<h4[^>]*>${title}<\\/h4>`));
+      expect(html).toMatch(new RegExp(`<h5[^>]*>${title}<\\/h5>`));
     }
     expect(session.application).toEqual({ id: 42, title: "Steam" });
   });
 
   it.each([null, undefined])("falls back for unavailable metadata or an older daemon (%s)", (foreground) => {
     const html = render({ ...snapshot, session: { ...snapshot.session!, foreground_application: foreground } });
-    expect(html).toMatch(/<h4[^>]*>Steam<\/h4>/);
+    expect(html).toMatch(/<h5[^>]*>Steam<\/h5>/);
   });
 });
 
@@ -356,14 +356,14 @@ describe("diagnosis and capture path", () => {
       const quiet = renderStats(onlyInfo);
       expect(quiet).not.toContain("Frames are composited");
       expect(quiet).toContain("No warnings.");
-      expect(quiet).not.toContain("Nothing on the host limits the stream");
+      expect(quiet).not.toContain("No problems on the host");
     } finally {
       setPreference("infoFindings", true);
     }
   });
 
   it("says when nothing on the host limits the stream, and stays silent for older daemons", () => {
-    expect(renderStats(stats({ findings: [] }))).toContain("Nothing on the host limits the stream");
+    expect(renderStats(stats({ findings: [] }))).toContain("No problems on the host");
     expect(renderStats(stats({}))).not.toContain("Diagnosis");
   });
 
@@ -503,19 +503,61 @@ describe("capture mode display", () => {
   });
 });
 
-
-describe("managed desktop recovery", () => {
-  it("shows exact mode, remote audio and a reconnect deadline", () => {
-    const html = renderToStaticMarkup(<DesktopPanel status={{ supported: true, desktop: "kde", phase: "grace", reason: null, mode: { width: 1920, height: 1080, refresh_millihertz: 60000 }, grace_deadline_ms: 32000, audio_remote_only: true }} busy={false} onAuthorize={() => {}} onRestore={() => {}} />);
-    expect(html).toContain("1920 × 1080 @ 60 Hz");
-    expect(html).toContain("30 seconds");
-    expect(html).toContain("Desktop sound is routed to the client");
-    expect(html).toContain("Restore desktop");
+describe("live graphs", () => {
+  const point = (epoch: number, extra: Partial<StreamStats> = {}): StreamStats => ({
+    epoch,
+    at_ms: 0,
+    window_ms: 1000,
+    frames: 60,
+    fps: 60,
+    key_frames: 1,
+    encoded_bitrate_bps: 20_000_000,
+    wire_bitrate_bps: 24_000_000,
+    transport_overhead_percent: 20,
+    packets: 2_000,
+    failed_packets: 0,
+    discarded_packets: 0,
+    stale_frames_dropped: 0,
+    samples_dropped: 0,
+    stages: [
+      { id: "encode", label: "Encode", avg_us: 2_000, p50_us: 2_000, p95_us: 2_400, max_us: 2_600 },
+      { id: "total", label: "Total pipeline", avg_us: 2_500, p50_us: 2_500, p95_us: 2_900, max_us: 3_100 },
+    ],
+    ...extra,
   });
-  it("keeps recovery available when native support disappears", () => {
-    const html = renderToStaticMarkup(<DesktopPanel status={{ supported: false, desktop: "gnome", phase: "recovery_required", reason: "Reconnect the missing monitor", mode: null, grace_deadline_ms: null, audio_remote_only: false }} busy={false} onAuthorize={() => {}} onRestore={() => {}} />);
-    expect(html).toContain("Reconnect the missing monitor");
-    expect(html).toContain("Restore desktop");
-    expect(html).toMatch(/<button(?![^>]*disabled)[^>]*>Restore desktop<\/button>/);
+
+  function renderHistory(phase: SessionSnapshot["phase"], history: StreamStats[]) {
+    const snapshot: SessionSnapshot = phase === "idle" ? { ...fixture, phase, session: null } : { ...fixture, phase };
+    (daemon as { history: StreamStats[] }).history = history;
+    try {
+      return render(snapshot);
+    } finally {
+      (daemon as { history: StreamStats[] }).history = [];
+    }
+  }
+
+  it("draws the stream's graphs with their latest readings", () => {
+    const epoch = fixture.session!.epoch;
+    const html = renderHistory("streaming", [point(epoch), point(epoch, { fps: 59 })]);
+    expect(html).toContain("Live graphs");
+    expect(html).toContain("Frame latency");
+    expect(html).toContain("2.50 ms");
+    expect(html).toContain("24.0 Mb/s");
+    expect(html).toContain("59 fps");
+    expect(html).toContain("Follow");
+    // Legend entries use the server's stage names, as the stage table does.
+    expect(html).toContain("Encode");
+    // No GPU readings, no GPU graph.
+    expect(html).not.toContain("Video encoder");
+  });
+
+  it("keeps the last stream's graphs once the session ends", () => {
+    const html = renderHistory("idle", [point(1)]);
+    expect(html).toContain("Last stream");
+    expect(html).not.toContain("Follow");
+  });
+
+  it("shows no graphs before any stream", () => {
+    expect(renderHistory("idle", [])).not.toContain("Frame latency");
   });
 });

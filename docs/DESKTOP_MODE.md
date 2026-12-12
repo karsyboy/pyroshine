@@ -37,8 +37,8 @@ pyroshine desktop authorize
 ```
 
 Authorize remote keyboard and pointer access in the host consent dialog. This
-input-only authorization does not change displays. The Dashboard also provides
-**Authorize remote input**. Permission can be requested again when the host
+input-only authorization does not change displays. The web interface's
+**Settings → Desktop Mode** page also provides **Authorize remote input**. Permission can be requested again when the host
 revokes it. `input = false` permits viewing without an input portal session.
 
 Select **Desktop Mode** in the streaming client. Games selected from the library
@@ -99,20 +99,33 @@ The independently supervised guard owns native outputs, audio routing and a
 private recovery journal. It survives termination of the server's service.
 Loss of the server process or its capture-worker ownership connection triggers
 restoration. Guard restart replays a journal only in the same graphical login,
-identified by user, boot, logind session and Wayland socket identity.
+identified by user, boot, logind session and Wayland socket identity. A journal
+from a login that has ended (a previous boot, or a Wayland socket that is gone
+or now belongs to another compositor) is not replayed: its virtual outputs
+ended with that compositor. The guard restores the saved default audio output,
+moves the journal to `desktop-recovery.ended.json` beside it and returns to
+idle. A journal from another login that is still running keeps recovery
+required.
 
-To restore without a running server:
+To restore the desktop by hand:
 
-```sh
-pyroshine desktop restore
-```
+1. In the web interface, open **Settings → Desktop Mode** and select
+   **Restore desktop**. The page also reports incomplete recovery. **Home**
+   links there while Desktop Mode waits for a reconnect or could not restore
+   the displays.
+2. If the server is not running, run this on the host as the streaming user
+   instead (the guard does the work):
 
-The Dashboard provides the same operation and reports incomplete recovery.
+   ```sh
+   pyroshine desktop restore
+   ```
+
+3. If saved monitors are disconnected, the available displays recover and the
+   journal is kept. Reconnect the missing monitors and restore again.
+
 The session cannot become Idle or accept another launch until recovery is
-confirmed. If saved monitors are disconnected, available displays recover and
-the journal remains; reconnect missing monitors and retry Restore. If no
-physical output is available, the guard retains its virtual output while it
-can, rather than intentionally removing the last usable image. Exact window
+confirmed. If no physical output is available, the guard keeps its virtual
+output while it can, rather than removing the last usable image. Exact window
 placement is not journaled.
 
 Inspect the guard independently:
@@ -200,7 +213,7 @@ and restores. Display changes can temporarily pause or replace EIS devices;
 input is suppressed until the authorized devices and the virtual display's
 region are ready again, for at most three seconds. Repeated partial updates do
 not extend that deadline, and held keys/buttons are not replayed on replacement
-devices. Controllers retain the existing Inputtino path.
+devices. Controllers use the same uhid virtual pads as Game Mode.
 
 KDE's EIS region physical scale also identifies the virtual output after a UI
 scale change: its logical size, multiplied by that factor, must describe the

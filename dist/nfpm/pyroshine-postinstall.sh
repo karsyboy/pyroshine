@@ -13,11 +13,20 @@ if [ ! -e /usr/bin/pyroshine-ui ]; then
   rm -f /etc/xdg/autostart/pyroshine-ui.desktop
 fi
 
-udevadm control --reload || true
-udevadm trigger || true
+# The pyroshine group (sysusers) and the kernel modules first, so the udev rules apply to the
+# modules' device nodes.
 systemd-sysusers 2>/dev/null || true
 modprobe uinput || true
 modprobe uhid || true
+modprobe cuse || true
+udevadm control --reload || true
+udevadm trigger || true
+
+# Load the AppArmor profile (.deb only), which lets the application sandbox use user namespaces
+# on Ubuntu.
+if [ -f /etc/apparmor.d/pyroshine ] && [ -d /sys/kernel/security/apparmor ] && command -v apparmor_parser >/dev/null; then
+  apparmor_parser -r -W /etc/apparmor.d/pyroshine || true
+fi
 gtk-update-icon-cache -q -t /usr/share/icons/hicolor 2>/dev/null || true
 update-desktop-database -q /usr/share/applications 2>/dev/null || true
 

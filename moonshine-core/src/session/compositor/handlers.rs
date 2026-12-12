@@ -21,7 +21,7 @@ use smithay::reexports::wayland_server::protocol::wl_buffer;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point, Rectangle, Serial};
+use smithay::utils::{Logical, Point, Rectangle, Serial, Size};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState, is_sync_subsurface};
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
@@ -29,7 +29,9 @@ use smithay::wayland::output::OutputHandler;
 use smithay::wayland::pointer_constraints::{ConstraintRemove, PointerConstraintsHandler, with_pointer_constraint};
 use smithay::wayland::selection::SelectionHandler;
 use smithay::wayland::selection::data_device::{DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler};
-use smithay::wayland::shell::xdg::{PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState};
+use smithay::wayland::shell::xdg::{
+	PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState, XdgToplevelSurfaceData,
+};
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::xdg_activation::{
 	XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
@@ -43,6 +45,63 @@ use smithay::xwayland::XWaylandClientData;
 
 use crate::session::compositor::focus::{KeyboardFocusTarget, WindowFlags, WindowMetadata, get_window_priority_key};
 use crate::session::compositor::state::{ClientState, MoonshineCompositor};
+
+// ---------------------------------------------------------------------------
+// Output-size re-send for native toplevels
+// ---------------------------------------------------------------------------
+
+/// The mismatched size a toplevel was last answered with an output-size
+/// configure for, kept in the surface's data map.
+///
+/// Answering each (client size, output size) pair once lets a client that
+/// dropped the size (wlroots' wayland backend) adopt it, while a client that
+/// keeps its own size (a windowed Wine app) gets a bounded number of
+/// configures instead of one per commit.
+#[derive(Debug, Default)]
+struct OutputSizeNudge {
+	answered: Option<(Size<i32, Logical>, Size<i32, Logical>)>,
+}
+
+impl OutputSizeNudge {
+	/// Whether a commit at `committed` should get a configure proposing
+	/// `output`. `settled` is whether the client acked every configure sent,
+	/// so `committed` is its answer to the latest one rather than a stale size.
+	fn due(&mut self, committed: Size<i32, Logical>, output: Size<i32, Logical>, settled: bool) -> bool {
+		if committed == output {
+			// A later mismatch (after leaving fullscreen, say) gets one answer again.
+			self.answered = None;
+			return false;
+		}
+		if !settled || self.answered == Some((committed, output)) {
+			return false;
+		}
+		self.answered = Some((committed, output));
+		true
+	}
+}
+
+fn output_size_nudge_due(
+	toplevel: &ToplevelSurface,
+	committed: Size<i32, Logical>,
+	output: Size<i32, Logical>,
+) -> bool {
+	smithay::wayland::compositor::with_states(toplevel.wl_surface(), |states| {
+		let settled = states
+			.data_map
+			.get::<XdgToplevelSurfaceData>()
+			.is_some_and(|data| data.lock().unwrap().pending_configures().is_empty());
+		states
+			.data_map
+			.insert_if_missing_threadsafe(std::sync::Mutex::<OutputSizeNudge>::default);
+		states
+			.data_map
+			.get::<std::sync::Mutex<OutputSizeNudge>>()
+			.unwrap()
+			.lock()
+			.unwrap()
+			.due(committed, output, settled)
+	})
+}
 
 // ---------------------------------------------------------------------------
 // Process-tree app_id detection (mirrors gamescope's get_appid_from_pid)
@@ -256,6 +315,28 @@ fn get_appid_from_pid(pid: u32) -> u32 {
 	0
 }
 
+/// The PID a process knows itself by: the last `NSpid` entry of
+/// `/proc/<pid>/status`, its PID in its own namespace. A process in the
+/// application sandbox, and the sandboxed Steam with it, see each other by
+/// these numbers, not by the compositor's. 0 when the process is gone.
+fn pid_in_own_namespace(pid: u32) -> u32 {
+	std::fs::read_to_string(format!("/proc/{pid}/status"))
+		.ok()
+		.and_then(|status| own_namespace_pid(&status))
+		.unwrap_or(0)
+}
+
+/// The last `NSpid` entry of a `/proc/<pid>/status` text.
+fn own_namespace_pid(status: &str) -> Option<u32> {
+	status
+		.lines()
+		.find_map(|line| line.strip_prefix("NSpid:"))?
+		.split_whitespace()
+		.next_back()?
+		.parse()
+		.ok()
+}
+
 /// Scan a null-byte-separated cmdline for Steam app ID.
 /// Detects two patterns:
 ///   - `SteamLaunch AppId=<N>` — classic Steam launch
@@ -456,12 +537,17 @@ impl CompositorHandler for MoonshineCompositor {
 		if !is_sync_subsurface(surface) && surface_tree_buffer_changed(surface) {
 			self.note_content_change(std::time::Instant::now());
 		}
-		if self
-			.focused_window
-			.as_ref()
-			.and_then(|window| window.wl_surface())
-			.is_some_and(|s| &*s == surface)
-		{
+		// The application's frames may arrive on a desynchronized subsurface
+		// (Wine's swapchain) rather than on the shell surface itself.
+		if let Some(focus) = self.focused_window.as_ref().and_then(|window| window.wl_surface())
+			&& (&*focus == surface
+				|| (!is_sync_subsurface(surface) && smithay::wayland::compositor::get_parent(surface).is_some() && {
+					let mut root = surface.clone();
+					while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+						root = parent;
+					}
+					root == *focus
+				})) {
 			self.note_source_commit();
 		}
 
@@ -496,25 +582,37 @@ impl CompositorHandler for MoonshineCompositor {
 		}
 
 		// If the surface is a toplevel, refresh the space.
-		if let Some(window) = self
-			.space
-			.elements()
-			.find(|w| w.toplevel().map(|t| t.wl_surface() == surface).unwrap_or(false))
-			.cloned()
-		{
+		if let Some(window) = self.find_window_by_surface(surface) {
 			window.on_commit();
 
 			// wlroots' wayland backend drops the size from the initial
-			// configure (output not enabled yet); re-send it on each
-			// mismatched commit so nested compositors adopt the session size.
+			// configure (output not enabled yet); re-send it once the client
+			// has settled on another size so nested compositors adopt the
+			// session size. Only once per mismatched size: Wine's Wayland
+			// driver ignores a size without maximized/fullscreen/tiled/resizing
+			// state but acks and commits, so re-sending on every commit loops.
 			let output_size = self.output_rect().size;
 			if let Some(toplevel) = window.toplevel()
-				&& window.geometry().size != output_size
+				&& output_size_nudge_due(toplevel, window.geometry().size, output_size)
 			{
 				toplevel.with_pending_state(|state| {
 					state.size = Some(output_size);
 				});
 				toplevel.send_configure();
+			}
+
+			// A native toplevel cannot place itself, so one that keeps a size
+			// below the output (a windowed Wine game or dialog) is centered,
+			// as Wine centers an X11 one, with black around it. Remapping
+			// raises it, so only a changed place is mapped.
+			let size = window.geometry().size;
+			if !size.is_empty() && window.toplevel().is_some_and(|toplevel| toplevel.parent().is_none()) {
+				let location = centered_location(size, self.output_rect());
+				if self.space.element_location(&window) != Some(location) {
+					self.space.map_element(window.clone(), location, false);
+					self.overlay_dirty = true;
+					self.focus_state.mark_dirty();
+				}
 			}
 
 			// Damage sequence tracking (Task 2.1):
@@ -850,15 +948,17 @@ impl MoonshineCompositor {
 
 	/// Build WindowMetadata from an X11 surface for focus priority decisions.
 	fn x11_surface_metadata(&self, window: &smithay::xwayland::xwm::X11Surface) -> WindowMetadata {
-		// Derive app_id from _NET_WM_PID + process tree lookup.
+		// Derive app_id from the client's PID + process tree lookup.
 		// Gamescope: get_appid_from_pid() walks /proc/<pid>/cmdline
 		// looking for "SteamLaunch AppId=N" in the parent process chain.
 		let pid = self.with_x11_focus(|xf| xf.get_window_pid(window.window_id()));
+		let steam_pid = if pid != 0 { pid_in_own_namespace(pid) } else { 0 };
 		tracing::debug!(
 			target: "focus",
 			window_id = window.window_id(),
 			pid,
-			"x11_surface_metadata: read _NET_WM_PID"
+			steam_pid,
+			"x11_surface_metadata: client PID"
 		);
 		let mut app_id = if pid != 0 { get_appid_from_pid(pid) } else { 0 };
 
@@ -1001,6 +1101,7 @@ impl MoonshineCompositor {
 			outdated_interactive_focus: false,
 			x11_window_id: Some(window.window_id()),
 			pid,
+			steam_pid,
 			transient_for: window.is_transient_for(),
 			skip_taskbar,
 			skip_pager,
@@ -1008,6 +1109,8 @@ impl MoonshineCompositor {
 			maybe_a_dropdown,
 			requested_width,
 			requested_height,
+			// Set by `map_window_request` and `configure_request`.
+			size_above_output: None,
 			hwnd_style,
 			hwnd_style_ex,
 			map_sequence: 0, // assigned by caller
@@ -1985,7 +2088,9 @@ impl MoonshineCompositor {
 		self.override_underlay_window =
 			self.carry_override_underlay(Some(&best), previous_override.as_ref(), previous_underlay.as_ref());
 
-		// Step 5: Hold the focused game window at the output size.
+		// Step 5: Hold the focused game window at the output size, growing the
+		// output first when the game is larger than the stream.
+		self.fit_output_to_game(&best);
 		self.enforce_output_geometry(&best);
 
 		// Step 6: Apply focus (keyboard/pointer target, activation, Smithay seat).
@@ -2001,10 +2106,12 @@ impl MoonshineCompositor {
 	/// own size.
 	///
 	/// Correcting geometry here rather than refusing the client's
-	/// `ConfigureRequest` fixes a wrong-sized window whatever caused it.
+	/// `ConfigureRequest` fixes a wrong-sized window whatever caused it. A game
+	/// that asked for a size above the stream keeps it; see
+	/// [`Self::fit_output_to_game`].
 	///
 	/// Gamescope: `determine_and_apply_focus()`
-	fn enforce_output_geometry(&self, window: &Window) {
+	fn enforce_output_geometry(&mut self, window: &Window) {
 		let Some(meta) = self.window_metadata.get(window) else {
 			return;
 		};
@@ -2015,21 +2122,109 @@ impl MoonshineCompositor {
 		let Some(x11) = window.x11_surface() else {
 			return;
 		};
-		let geo = self.output_rect();
-		if x11.geometry().size == geo.size {
+		let geo = self.fill_output_geometry(window);
+		// `geometry()` follows the X server's ConfigureNotify, so right after
+		// a configure it still reports the previous size; the size last sent
+		// must match too, or a correction issued meanwhile is skipped.
+		if x11.geometry() == geo && x11.last_configure() == geo {
 			return;
 		}
 
 		tracing::debug!(
 			target: "focus",
 			window_id = x11.window_id(),
-			current = ?x11.geometry().size,
-			output = ?geo.size,
+			current = ?x11.geometry(),
+			output = ?self.output_rect().size,
+			target = ?geo,
 			"Resizing game window to output size"
 		);
 		if let Err(e) = x11.configure(geo) {
 			tracing::warn!("Failed to resize game window to output size: {e}");
 		}
+	}
+
+	/// The logical output size at the configured scale: what the stream
+	/// shows 1:1, whatever scale a larger game has put the output at.
+	pub(crate) fn stream_output_size(&self) -> Size<i32, Logical> {
+		Size::<i32, smithay::utils::Physical>::from((self.width as i32, self.height as i32))
+			.to_f64()
+			.to_logical(self.base_output_scale)
+			.to_i32_ceil()
+	}
+
+	/// The size above the stream a window held at the output size asked for.
+	/// A recorded size the stream has since grown to cover is dropped, so
+	/// the window follows the output again.
+	fn game_size_above_stream(&mut self, window: &Window) -> Option<Size<i32, Logical>> {
+		let stream = self.stream_output_size();
+		let meta = self.window_metadata.get_mut(window)?;
+		if !meta.should_fill_output() {
+			return None;
+		}
+		match meta.size_above_output {
+			Some(size) if exceeds(size, stream) => Some(size),
+			Some(_) => {
+				meta.size_above_output = None;
+				None
+			},
+			None => None,
+		}
+	}
+
+	/// The geometry a window held at the output size is given: the output,
+	/// or the larger size the game asked for, centered in the output that
+	/// [`Self::fit_output_to_game`] grew to cover it.
+	fn fill_output_geometry(&mut self, window: &Window) -> Rectangle<i32, Logical> {
+		let output = self.output_rect();
+		match self.game_size_above_stream(window) {
+			Some(size) => {
+				let size = Size::from((size.w.min(output.size.w), size.h.min(output.size.h)));
+				let loc = output.loc + Point::from(((output.size.w - size.w) / 2, (output.size.h - size.h) / 2));
+				Rectangle::new(loc, size)
+			},
+			None => output,
+		}
+	}
+
+	/// Lower the output scale while the focus `window` is a game larger than
+	/// the stream, so the logical output (and XWayland's screen) covers it,
+	/// and restore the configured scale otherwise.
+	///
+	/// A game draws at the resolution its own settings name. Below the
+	/// stream's, holding it at the output size makes it re-render there or be
+	/// scaled up. Above it, the game keeps drawing at its resolution into the
+	/// smaller window, so only the top-left part of each frame reached the
+	/// stream, often hiding the settings needed to fix it. Keeping the window
+	/// at its own size is not enough on its own: Xwayland clamps the pointer
+	/// to its screen, so the part beyond the stream size could not be
+	/// clicked. A larger logical output renders the whole game, downscaled,
+	/// into the unchanged stream resolution, and input reaches all of it.
+	/// Gamescope gets the same from its separate nested (game) and output
+	/// resolutions.
+	fn fit_output_to_game(&mut self, window: &Window) {
+		let base = self.base_output_scale;
+		let target = match self.game_size_above_stream(window) {
+			Some(size) => covering_scale((self.width, self.height), size).min(base),
+			None => base,
+		};
+		let current = self.output.current_scale().fractional_scale();
+		if (current - target).abs() < 1e-9 {
+			return;
+		}
+		self.output
+			.change_current_state(None, None, Some(smithay::output::Scale::Fractional(target)), None);
+		self.damage_tracker = smithay::backend::renderer::damage::OutputDamageTracker::from_output(&self.output);
+		self.screen_dirty = true;
+		tracing::info!(
+			game = ?self.window_metadata.get(window).and_then(|m| m.size_above_output).map(|s| (s.w, s.h)),
+			stream = ?(self.width, self.height),
+			scale = target,
+			"Fitting the output to a game larger than the stream"
+		);
+		// Every other window held at the output size follows the new
+		// logical size; the focus decision in progress resizes `window`.
+		let others: Vec<_> = self.space.elements().filter(|w| *w != window).cloned().collect();
+		self.resize_to_output(&others);
 	}
 
 	/// Re-apply the output size to existing windows after the output mode
@@ -2042,9 +2237,23 @@ impl MoonshineCompositor {
 	/// `new_toplevel`/`commit` rule (every toplevel at the output size); X11
 	/// windows follow `configure_request` (only windows that fill the output).
 	pub(crate) fn resize_windows_to_output(&mut self) {
-		let output = self.output_rect();
+		// Refit the output scale for the new mode before sizing anything, so
+		// no window is sized by the previous mode's fitted scale.
+		if let Some(focus) = self.focused_window.clone() {
+			self.fit_output_to_game(&focus);
+		}
 		let windows: Vec<_> = self.space.elements().cloned().collect();
-		for window in &windows {
+		self.resize_to_output(&windows);
+		// Overlay interactivity and dropdown placement compare against the
+		// output size, so the focus decision itself may change.
+		self.reevaluate_focus();
+	}
+
+	/// Size `windows` by the output-size rules of
+	/// [`Self::resize_windows_to_output`], without a new focus decision.
+	fn resize_to_output(&mut self, windows: &[Window]) {
+		let output = self.output_rect();
+		for window in windows {
 			if let Some(toplevel) = window.toplevel() {
 				if !toplevel.is_initial_configure_sent() {
 					continue;
@@ -2060,10 +2269,44 @@ impl MoonshineCompositor {
 				self.enforce_output_geometry(window);
 			}
 		}
-		// Overlay interactivity and dropdown placement compare against the
-		// output size, so the focus decision itself may change.
-		self.reevaluate_focus();
 	}
+}
+
+/// The place of a native toplevel of `size` in `output`: centered when it is
+/// smaller, at the output's origin otherwise (a larger one is fitted down
+/// around its place).
+fn centered_location(size: Size<i32, Logical>, output: Rectangle<i32, Logical>) -> Point<i32, Logical> {
+	output.loc + Point::from(((output.size.w - size.w).max(0) / 2, (output.size.h - size.h).max(0) / 2))
+}
+
+/// How far a window may extend past the output and still only fill it. A
+/// maximized Wine window overhangs the screen by its frame on every side, as
+/// on Windows (2886x1926 for World of Warcraft on 2880x1920); the smallest
+/// resolution step above a stream (1920x1080 to 1920x1200) is 120 pixels.
+const FRAME_OVERHANG: i32 = 64;
+
+/// Whether `size` is wider or taller than `output` by more than a window
+/// frame: a resolution of its own, cropped if held at the output size.
+fn exceeds(size: Size<i32, Logical>, output: Size<i32, Logical>) -> bool {
+	size.w > output.w + FRAME_OVERHANG || size.h > output.h + FRAME_OVERHANG
+}
+
+/// Whether `size` is the output's, give or take a window frame: a window
+/// asking to fill the output, maximized or fullscreen.
+fn fills(size: Size<i32, Logical>, output: Size<i32, Logical>) -> bool {
+	!exceeds(size, output) && !exceeds(output, size)
+}
+
+/// The output scale at which a `physical` output is at least `size` in
+/// logical units on both axes (the aspect ratio stays the stream's), bounded
+/// at the smallest configurable `output_scale` (an 8K game on a 1080p
+/// stream). A larger request is centered and cropped at that bound rather
+/// than growing XWayland's screen without limit.
+fn covering_scale(physical: (u32, u32), size: Size<i32, Logical>) -> f64 {
+	const MIN_SCALE: f64 = 0.25;
+	let x = physical.0 as f64 / size.w.max(1) as f64;
+	let y = physical.1 as f64 / size.h.max(1) as f64;
+	x.min(y).max(MIN_SCALE)
 }
 
 /// Set a window's activated state and deliver it. Smithay only stages the
@@ -2105,6 +2348,7 @@ impl XdgShellHandler for MoonshineCompositor {
 			.and_then(|client| client.get_credentials(&self.display_handle).ok())
 			.map_or(0, |creds| creds.pid as u32);
 		let app_id = if pid != 0 { get_appid_from_pid(pid) } else { 0 };
+		let steam_pid = if pid != 0 { pid_in_own_namespace(pid) } else { 0 };
 
 		// Read fullscreen state before surface is consumed by new_wayland_window.
 		let fullscreen = surface.with_committed_state(|state| {
@@ -2125,6 +2369,7 @@ impl XdgShellHandler for MoonshineCompositor {
 		let meta = WindowMetadata {
 			app_id,
 			pid,
+			steam_pid,
 			map_sequence: self.map_sequence_counter,
 			geometry: self.output_rect(),
 			fullscreen,
@@ -2690,6 +2935,7 @@ impl XwmHandler for MoonshineCompositor {
 					},
 					smithay::xwayland::xwm::WmWindowProperty::Pid => {
 						meta.pid = new_meta.pid;
+						meta.steam_pid = new_meta.steam_pid;
 						meta.app_id = new_meta.app_id;
 						meta.steam_app_id = new_meta.steam_app_id;
 						meta.steam_legacy_big_picture = new_meta.steam_legacy_big_picture;
@@ -2767,6 +3013,8 @@ impl XwmHandler for MoonshineCompositor {
 
 		// Store metadata for focus priority decisions.
 		let mut meta = self.x11_surface_metadata(&window);
+		let size = window.geometry().size;
+		meta.size_above_output = exceeds(size, self.stream_output_size()).then_some(size);
 
 		// Set map_sequence and damage_sequence for game windows.
 		self.map_sequence_counter += 1;
@@ -2923,28 +3171,54 @@ impl XwmHandler for MoonshineCompositor {
 		&mut self,
 		_xwm: XwmId,
 		window: X11Surface,
-		_x: Option<i32>,
-		_y: Option<i32>,
+		x: Option<i32>,
+		y: Option<i32>,
 		w: Option<u32>,
 		h: Option<u32>,
 		_reorder: Option<Reorder>,
 	) {
-		// Keep primary XWayland windows at the virtual output geometry.
-		// Capture sizing still comes from their actual committed buffers;
-		// lower-resolution content is scaled by the compositor.
+		// Keep primary XWayland windows at the virtual output geometry, or at a
+		// requested size above the stream's (`fit_output_to_game`). Capture
+		// sizing still comes from their actual committed buffers; content that
+		// does not match the output is scaled by the compositor.
 		let elem = self.find_window_by_x11_surface(&window);
-		let is_game = elem
-			.as_ref()
-			.is_some_and(|e| self.window_metadata.get(e).is_some_and(|m| m.should_fill_output()));
-		if is_game {
-			let _ = window.configure(self.output_rect());
+		if let Some(elem) = elem.filter(|e| self.window_metadata.get(e).is_some_and(|m| m.should_fill_output())) {
+			let current = window.geometry().size;
+			let requested = Size::from((w.map_or(current.w, |w| w as i32), h.map_or(current.h, |h| h as i32)));
+			// A request to fill the output as it is (Wine maximizing again to
+			// a screen grown for this game) keeps the recorded size: recording
+			// it would grow the screen once more, and Wine would follow.
+			let fills_output = fills(requested, self.output_rect().size);
+			let above = exceeds(requested, self.stream_output_size()).then_some(requested);
+			let changed = !fills_output
+				&& self
+					.window_metadata
+					.get_mut(&elem)
+					.is_some_and(|meta| std::mem::replace(&mut meta.size_above_output, above) != above);
+			if changed {
+				// Fit the output to (or back from) the new size if this is
+				// the focus window, before answering with its geometry.
+				self.reevaluate_focus();
+			}
+			let geo = self.fill_output_geometry(&elem);
+			let _ = window.configure(geo);
 			return;
 		}
 
-		// Grant geometry changes but ignore position (we control placement).
+		// Grant the request, position included, as a desktop window manager
+		// would: Wine centers a game set to a resolution below the screen's
+		// itself, and the scene is drawn as the X server places each window.
+		// Answering with `geometry()` (relative to the window, so at 0,0)
+		// moved every window that resized itself to the screen's corner.
 		// `enforce_output_geometry` corrects a game window that resizes itself
 		// away from the output.
-		let mut geo = window.geometry();
+		let mut geo = Rectangle::new(window.last_configure().loc, window.geometry().size);
+		if let Some(x) = x {
+			geo.loc.x = x;
+		}
+		if let Some(y) = y {
+			geo.loc.y = y;
+		}
 		if let Some(w) = w {
 			geo.size.w = w as i32;
 		}
@@ -3008,7 +3282,125 @@ impl XwmHandler for MoonshineCompositor {
 
 #[cfg(test)]
 mod tests {
-	use super::scan_cmdline_for_app_id;
+	use super::OutputSizeNudge;
+
+	#[test]
+	fn smaller_native_toplevels_are_centered_and_larger_ones_stay_at_the_origin() {
+		use smithay::utils::{Rectangle, Size};
+		let output = Rectangle::from_size(Size::from((3840, 2160)));
+		let place = |w, h| {
+			let loc = super::centered_location(Size::from((w, h)), output);
+			(loc.x, loc.y)
+		};
+		assert_eq!(place(884, 398), (1478, 881));
+		assert_eq!(place(3840, 2160), (0, 0));
+		assert_eq!(place(1920, 2400), (960, 0));
+		assert_eq!(place(5120, 2880), (0, 0));
+	}
+	use super::{own_namespace_pid, pid_in_own_namespace, scan_cmdline_for_app_id};
+	use smithay::utils::{Logical, Size};
+
+	const OUTPUT: (i32, i32) = (1920, 1080);
+
+	#[test]
+	fn only_sizes_beyond_a_frame_overhang_exceed_the_output() {
+		let exceeds = |size: (i32, i32)| super::exceeds(Size::from(size), Size::from(OUTPUT));
+		assert!(exceeds((3840, 2160)));
+		assert!(exceeds((2560, 1080)));
+		assert!(exceeds((1920, 1200)));
+		assert!(!exceeds(OUTPUT));
+		assert!(!exceeds((1280, 720)));
+		// A maximized window's frame overhang.
+		assert!(!exceeds((1926, 1086)));
+		assert!(!exceeds((1936, 1116)));
+		let fills = |size: (i32, i32)| super::fills(Size::from(size), Size::from(OUTPUT));
+		assert!(fills(OUTPUT));
+		assert!(fills((1926, 1086)));
+		assert!(!fills((2560, 1440)));
+		assert!(!fills((1280, 720)));
+	}
+
+	#[test]
+	fn covering_scale_fits_the_binding_axis_within_bounds() {
+		let scale = |size: (i32, i32)| super::covering_scale((1920, 1080), Size::from(size));
+		assert_eq!(scale((3840, 2160)), 0.5);
+		assert_eq!(scale((3840, 1080)), 0.5);
+		assert_eq!(scale((2560, 1600)), 0.675);
+		assert_eq!(scale((7680, 4320)), 0.25);
+		assert_eq!(scale((16384, 16384)), 0.25);
+	}
+
+	/// Drives the commit → configure → ack + commit loop with a client that
+	/// draws at `draw(configures_seen)`; returns configures sent over `commits`.
+	fn run_client(commits: usize, mut draw: impl FnMut(usize) -> (i32, i32)) -> (usize, Size<i32, Logical>) {
+		let output = Size::from(OUTPUT);
+		let mut nudge = OutputSizeNudge::default();
+		// `new_toplevel` sends the initial configure.
+		let mut configures = 1;
+		let mut size = Size::from(draw(configures));
+		for _ in 0..commits {
+			// The client acked everything before committing again.
+			if nudge.due(size, output, true) {
+				configures += 1;
+			}
+			size = Size::from(draw(configures));
+		}
+		(configures, size)
+	}
+
+	#[test]
+	fn client_that_ignores_the_size_gets_bounded_configures() {
+		// Wine's Wayland driver keeps a windowed app at its own size.
+		let (configures, size) = run_client(10_000, |_| (1706, 938));
+		assert_eq!(configures, 2, "initial configure plus one answer");
+		assert_eq!(size, Size::from((1706, 938)));
+	}
+
+	#[test]
+	fn client_that_dropped_the_initial_size_adopts_the_output() {
+		// wlroots' wayland backend ignores the initial configure's size only.
+		let (configures, size) = run_client(100, |seen| if seen < 2 { (1280, 720) } else { OUTPUT });
+		assert_eq!(configures, 2);
+		assert_eq!(size, Size::from(OUTPUT));
+	}
+
+	#[test]
+	fn unacked_configure_defers_the_answer() {
+		let output = Size::from(OUTPUT);
+		let mut nudge = OutputSizeNudge::default();
+		let stale = Size::from((1280, 720));
+		assert!(!nudge.due(stale, output, false));
+		assert!(nudge.due(stale, output, true));
+		assert!(!nudge.due(stale, output, true));
+	}
+
+	#[test]
+	fn new_mismatch_or_output_size_is_answered_again() {
+		let output = Size::from(OUTPUT);
+		let window = Size::from((1706, 938));
+		let mut nudge = OutputSizeNudge::default();
+		assert!(nudge.due(window, output, true));
+		assert!(!nudge.due(window, output, true));
+		// The client changed size by itself.
+		assert!(nudge.due(Size::from((800, 600)), output, true));
+		// The session resolution changed.
+		assert!(nudge.due(Size::from((800, 600)), Size::from((2560, 1440)), true));
+		// Matching, then leaving fullscreen back to the earlier size.
+		assert!(!nudge.due(output, output, true));
+		assert!(nudge.due(window, output, true));
+	}
+
+	#[test]
+	fn own_namespace_pid_is_the_last_nspid_entry() {
+		let sandboxed = "Name:\tWow.exe\nTgid:\t371234\nPid:\t371234\nNSpid:\t371234\t4912\nPPid:\t1\n";
+		assert_eq!(own_namespace_pid(sandboxed), Some(4912));
+		assert_eq!(own_namespace_pid("Name:\tsh\nNSpid:\t1234\n"), Some(1234));
+		assert_eq!(own_namespace_pid("Name:\tsh\nPid:\t1234\n"), None);
+		assert_eq!(pid_in_own_namespace(std::process::id()), {
+			let status = std::fs::read_to_string("/proc/self/status").unwrap();
+			own_namespace_pid(&status).unwrap()
+		});
+	}
 
 	// ---- cmdline scanning tests (T1) ----
 

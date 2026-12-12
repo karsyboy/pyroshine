@@ -37,6 +37,7 @@ mod library;
 mod ops;
 pub(crate) mod schema;
 pub(crate) mod telemetry;
+mod timeline;
 mod updates;
 pub mod web;
 
@@ -51,7 +52,7 @@ use moonshine_management::dto::{
 	ApplicationSummary, AudioDetails, Capabilities, ClientsSnapshot, CodecCapability, DiagnosticReport, EncoderDetails,
 	HealthCheck, HealthReport, LastStop, Listeners, PairedClient, PairingOutcome, PairingResolution, PairingSnapshot,
 	PendingPairing, RequestedMode, ServerEvent, ServerInfo, SessionDetails, SessionPhase, SessionSnapshot, StreamStats,
-	VideoDetails,
+	TransportDetails, VideoDetails,
 };
 use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::JoinHandle;
@@ -118,6 +119,10 @@ pub(crate) struct Management {
 	/// Recent operator-relevant events, oldest first.
 	events: Mutex<VecDeque<ServerEvent>>,
 	pairing_enabled: bool,
+	/// The codec profiles that passed the startup probes, as GameStream advertises them.
+	supported_codecs: u32,
+	/// Whether HDR is advertised.
+	hdr_advertised: bool,
 	/// How long a session waits for its client before it is reported as
 	/// disconnected (the configured stream timeout).
 	client_patience: Duration,
@@ -201,7 +206,7 @@ impl ManagementService {
 			let management = management.clone();
 			let shutdown = shutdown.clone();
 			async move {
-				let _ = shutdown.wrap_cancel(dbus::serve(management, management_bus())).await;
+				let _ = shutdown.wrap_cancel(dbus::serve(management, management_bus)).await;
 			}
 		}));
 		tasks.push(tokio::spawn({
@@ -273,6 +278,8 @@ impl Management {
 			events: Mutex::new(VecDeque::with_capacity(EVENT_LOG)),
 			config: ConfigStore::open(facts.config_path),
 			pairing_enabled: config.webserver.enable_pairing,
+			supported_codecs: facts.supported_codecs,
+			hdr_advertised: facts.hdr_advertised,
 			client_patience: Duration::from_secs(config.stream.timeout.max(1)),
 			session: watch::channel(SessionSnapshot {
 				phase: SessionPhase::Idle,
@@ -606,6 +613,7 @@ async fn follow_stats(management: &Management) {
 		active_tx.send_replace(streaming.is_some());
 		if let Some(epoch) = streaming {
 			let receiver = management.sessions.frame_stats_receiver();
+			let counters = management.sessions.stream_counters();
 			let (target, application) = {
 				let snapshot = session.borrow();
 				let details = snapshot.session.as_ref();
@@ -644,6 +652,7 @@ async fn follow_stats(management: &Management) {
 			let gpu = sampler.map(|sampler| telemetry::GpuProbe::new(sampler, application));
 			let aggregation = telemetry::aggregate(
 				receiver,
+				counters,
 				epoch,
 				target,
 				gpu,
@@ -879,9 +888,33 @@ fn session_details(view: SessionView, gpu: &str, video_config: &VideoStreamConfi
 					}
 					.into()
 				}),
+				transport: Some(transport_details(&video, video_config)),
 			}
 		}),
 		audio: audio.map(audio_details),
+	}
+}
+
+fn transport_details(
+	video: &crate::session::stream::video::VideoStreamContext,
+	video_config: &VideoStreamConfig,
+) -> TransportDetails {
+	use crate::session::stream::video::fec::FecMode;
+	let known = |mbps: u64| (mbps > 0).then_some(mbps);
+	TransportDetails {
+		fec_mode: match video_config.fec_mode {
+			FecMode::Off => "off",
+			FecMode::Fixed => "fixed",
+			FecMode::Auto => "auto",
+		}
+		.into(),
+		fec_percentage: video_config.fec_percentage,
+		fec_min_percentage: video_config.fec_min_percentage,
+		fec_max_percentage: video_config.fec_max_percentage,
+		pacing: (video.format.codec == VideoCodec::PyroWave)
+			.then(|| if video.pacing_link_mbps > 0 { "link" } else { "bitrate" }.into()),
+		host_link_mbps: known(video.link_mbps),
+		client_link_mbps: known(video.client_link_mbps),
 	}
 }
 

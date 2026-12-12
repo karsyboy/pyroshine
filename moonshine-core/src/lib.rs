@@ -15,6 +15,7 @@ pub mod healthcheck;
 pub(crate) mod ingress;
 pub mod management;
 pub mod rtsp;
+pub mod sandbox;
 pub mod session;
 pub(crate) mod state;
 pub mod support;

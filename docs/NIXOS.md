@@ -10,8 +10,8 @@ ARM system can stream.
 Nix retains the upstream names: executable **`moonshine`**, module
 **`services.moonshine`**, system service **`moonshine.service`**. There is no
 `pyroshine@<user>` unit here. The package includes the web management
-interface and its application-menu entry (add the package to
-`environment.systemPackages` to list it). The service shows the desktop tray
+interface and its application-menu entry; the module adds the package to
+`environment.systemPackages`, which puts `moonshine` on `PATH`. The service shows the desktop tray
 itself while its user is signed in to a desktop, as on other distributions.
 
 ## Install and configure
@@ -45,17 +45,23 @@ itself while its user is signed in to a desktop, as on other distributions.
        settings = {
          application = [ {
            title = "Steam";
-           command = [ "/run/current-system/sw/bin/steam" "steam://open/bigpicture" ];
+           command = [ "/run/current-system/sw/bin/steam" "-steamos3" "steam://open/bigpicture" ];
          } ];
          application_scanner = [ {
            type = "steam";
            library = "$HOME/.local/share/Steam";
-           command = [ "/run/current-system/sw/bin/steam" "-bigpicture" "steam://rungameid/{game_id}" ];
+           command = [ "/run/current-system/sw/bin/steam" "-steamos3" "-bigpicture" "steam://rungameid/{game_id}" ];
          } ];
        };
      };
    }
    ```
+
+   `openFirewall` opens TCP 47984, 47989 and 48010 and UDP 47998–48000 (or
+   the ports set in `settings`). It does not open the client microphone
+   (UDP 48001), discovery (UDP 5353) or the web interface; add them to
+   `networking.firewall` yourself if you use them. See
+   [network and firewall](INSTALLATION.md#network-and-firewall).
 
    This module replaces the nixpkgs `services.moonshine` module (through
    `disabledModules`), so use the options shown here rather than the ones on
@@ -80,12 +86,14 @@ itself while its user is signed in to a desktop, as on other distributions.
    connections.** If startup fails, use the reported error and
    [troubleshooting](TIPS.md#healthcheck-fails). Do not run a standalone healthcheck
    while the service is listening; it will report the service's ports as conflicts.
-4. Install/sign in to Steam as the configured user, install a game, and quit
-   local Steam. Restart `sudo systemctl restart moonshine` to refresh scanning.
-   Run `moonshine web setup` as that user and open <http://127.0.0.1:47990/>
-   (over SSH: [tunnel the port](INSTALLATION.md#manage-a-headless-host)) to
-   pair in the browser, or run `moonshine pair` and follow the terminal
-   prompts. Select Steam to play.
+4. As the configured user, install Steam, sign in and install a game. New
+   games reach clients on their own while the service runs.
+5. As that user, run `moonshine web setup` and open <http://127.0.0.1:47990/>
+   (from another computer, [tunnel the port over SSH](MANAGEMENT.md#sign-in-over-ssh)).
+   Enter the code and choose a password.
+6. [Pair your client](MANAGEMENT.md#pair-a-client) in the browser, or run
+   `moonshine pair` and follow the prompts.
+7. Quit Steam on the host's desktop, then select **Steam** in the client.
 
 The built-in Steam command paths use `/usr/bin/steam`, which is unsuitable on
 NixOS; set both the application and scanner as above. Omit the scanner or use
@@ -97,18 +105,23 @@ Nix path.
 ## Headless input and sleep
 
 Lingering is enabled automatically so the user's systemd manager and D-Bus bus
-remain available without a graphical login. For headless gamepads, add `input`
-to the user's groups. For automatic sleep inhibition, add `moonshine`: the
-module declares this group and installs its policy, but does not grant it to
-the service or user automatically.
+remain available without a graphical login. For headless gamepads, add
+`uinput` (so the service can create virtual devices through `/dev/uinput`, which
+the module's `hardware.uinput` gives to that group) and `input` (for
+`/dev/uhid`, which the DualSense uses, and so games can read the virtual
+gamepads) to the user's groups. The service runs in the `pyroshine` group, which the
+package's udev and polkit rules use for the stream's gamepads, the sandbox's
+uinput proxy and sleep inhibition, and the module enables polkit; the user does
+not need to join it. A `moonshine` entry in `extraGroups` from older versions
+of this guide is harmless and can be removed.
 
 ```nix
-users.users.alice.extraGroups = [ "input" "moonshine" ];
+users.users.alice.extraGroups = [ "uinput" "input" ];
 ```
 
 Rebuild, then log out/in; reboot if the already-running user manager retains its
-old groups. With an active desktop seat, input-device ACLs normally make `input`
-optional. The service grants `video` for GPU access. A monitor and GUI are not
+old groups. With an active desktop seat, input-device ACLs normally make both
+groups optional. The service grants `video` for GPU access. A monitor and GUI are not
 required. See [input troubleshooting](TIPS.md#keyboard-mouse-or-gamepads-do-not-work)
 for module/device checks.
 
@@ -116,8 +129,8 @@ for module/device checks.
 
 Change `services.moonshine.settings` and run `sudo nixos-rebuild switch`; changes
 to the service or generated configuration restart it and end active streams.
-The TOML lives in the read-only Nix store, so the desktop settings editor cannot
-save it. Mutable pairing state stays in the user's data directory
+The TOML lives in the read-only Nix store, so the web interface's **Settings**
+cannot save it. Mutable pairing state stays in the user's data directory
 (`~/.local/share/moonshine` by default), and TLS defaults remain under
 `~/.config/moonshine`. The service uses `UMask=0077`.
 See [Security administration](SECURITY_ADMINISTRATION.md) for private backups,

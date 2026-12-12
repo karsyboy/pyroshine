@@ -112,6 +112,12 @@ struct Harness {
 
 impl Harness {
 	async fn start() -> Self {
+		Self::start_after_bus_failures(0).await
+	}
+
+	/// The service sees no bus for its first `failures` connection attempts, as when the
+	/// user's bus starts after the server.
+	async fn start_after_bus_failures(failures: u32) -> Self {
 		let bus = PrivateBus::start();
 		let directory = tempfile::tempdir().unwrap();
 		let config_path = directory.path().join("config.toml");
@@ -143,7 +149,14 @@ impl Harness {
 			shutdown,
 		));
 		let tray_requests = management.tray_requests.clone();
-		let builder = zbus::connection::Builder::address(bus.address.as_str());
+		let address = bus.address.clone();
+		let attempts = std::sync::atomic::AtomicU32::new(0);
+		let builder = move || {
+			if attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < failures {
+				return Err(zbus::Error::Address("no session bus yet".into()));
+			}
+			zbus::connection::Builder::address(address.as_str())
+		};
 		let server = tokio::spawn(async move {
 			tokio::join!(follow(&management), super::dbus::serve(management.clone(), builder));
 		});
@@ -208,6 +221,13 @@ async fn next<T: serde::de::DeserializeOwned>(stream: &mut (impl futures_util::S
 	serde_json::from_str(&message).unwrap()
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_interface_comes_up_when_the_session_bus_appears_after_the_server() {
+	// `start` waits until the service answers, after one failed attempt and its retry delay.
+	let harness = Harness::start_after_bus_failures(1).await;
+	assert_eq!(harness.proxy.get_server().await.map(|_| ()).ok(), Some(()));
+}
+
 #[tokio::test]
 async fn server_session_and_capabilities_are_reported() {
 	let harness = Harness::start().await;
@@ -270,6 +290,7 @@ async fn foreground_only_changes_emit_session_snapshots_without_lifecycle_change
 			client_ip: "127.0.0.1".parse().unwrap(),
 			client_identity: None,
 			vrr_requested: false,
+			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				RemoteInputKey::from_bytes([7; 16]),
 				RemoteInputKeyId::new(1),
@@ -337,6 +358,7 @@ async fn authorization_changes_emit_current_client_address() {
 			client_ip: "127.0.0.1".parse().unwrap(),
 			client_identity: None,
 			vrr_requested: false,
+			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				RemoteInputKey::from_bytes([7; 16]),
 				RemoteInputKeyId::new(1),

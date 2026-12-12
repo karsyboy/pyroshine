@@ -104,7 +104,7 @@ jobs:
         grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/validation/pyrowave-ffi.log"
         grep -q 'pyrowave-ffi: loaded' "$RUNNER_TEMP/validation/pyrowave-ffi.log"
 
-    - name: Known defects and native sanitizer tests
+    - name: Known defects
       run: python3 scripts/known_defects.py --json "$RUNNER_TEMP/validation/known-defects.json"
 
     - name: Web interface checks
@@ -207,14 +207,9 @@ jobs:
         npm run build
         test "$(python3 -c 'import json; print(json.load(open("dist/pyroshine-web.json"))["version"])')" = "${{ needs.validate.outputs.version }}"
 
-    - name: Strip and fixup
+    - name: Strip
       run: |
         strip ./target/release/moonshine
-        # Remove libunwind — pulled in transitively via libc++ on Ubuntu but
-        # never called at runtime (no C++ exceptions in the code path).
-        # Can be removed if inputtino-sys is changed to link -lc++ statically
-        # or dropped entirely.
-        patchelf --remove-needed libunwind.so.1 ./target/release/moonshine
 
     - name: Bake version into install script
       run: |
@@ -228,11 +223,12 @@ jobs:
         cp ./target/release/moonshine "$STAGE/bin/pyroshine"
         cp -R ./web/dist "$STAGE/share/pyroshine/web"
         cp ./target/release/libpyrowave-shared.so.1 "$STAGE/lib/"
-        cp ./dist/start-pyroshine.sh ./dist/60-pyroshine.rules ./dist/50-pyroshine-inhibit-sleep.rules \
+        cp ./dist/start-pyroshine.sh ./dist/60-pyroshine.rules ./dist/72-pyroshine-isolation.rules \
+           ./dist/pyroshine.apparmor ./dist/50-pyroshine-inhibit-sleep.rules \
            ./dist/pyroshine-modules.conf ./dist/pyroshine-sysusers.conf \
            ./dist/pyroshine@.service ./dist/pyroshine-desktop-guard.service ./dist/pyroshine.desktop \
            ./dist/pyroshine-atomic-update.conf "$STAGE/share/pyroshine/"
-        cp ./dist/pyroshine-install.sh "$STAGE/bin/"
+        cp ./dist/pyroshine-install.sh ./dist/pyroshine-gamescope "$STAGE/bin/"
         cp README.md CONTRIBUTING.md LICENSE "$STAGE/"
         cp -R docs "$STAGE/docs"
         tar --zstd -cf "./pyroshine-${{ needs.validate.outputs.tag }}-linux-amd64.tar.zst" \
@@ -257,16 +253,20 @@ jobs:
           nfpm package --config nfpm.yaml --packager "$fmt" --target .
         done
 
+    # Bare asset names, as they are downloaded: `sha256sum -c --ignore-missing SHA256SUMS` works
+    # in a download folder, and the install script checks each download against this file.
     - name: Generate checksums
       run: |
+        cp ./dist/pyroshine-install.sh .
         sha256sum \
-          ./pyroshine-${{ needs.validate.outputs.tag }}-linux-amd64.tar.zst \
-          ./pyroshine_*.deb \
-          ./pyroshine-*.rpm \
-          ./pyroshine-*.pkg.tar.zst \
-          ./dist/pyroshine-install.sh \
-          ./release-validation.json \
+          pyroshine-${{ needs.validate.outputs.tag }}-linux-amd64.tar.zst \
+          pyroshine_*.deb \
+          pyroshine-*.rpm \
+          pyroshine-*.pkg.tar.zst \
+          pyroshine-install.sh \
+          release-validation.json \
           > SHA256SUMS
+        cat SHA256SUMS
 
     - name: Create GitHub release
       uses: softprops/action-gh-release@v2
@@ -280,7 +280,7 @@ jobs:
           ./pyroshine_*.deb
           ./pyroshine-*.rpm
           ./pyroshine-*.pkg.tar.zst
-          ./dist/pyroshine-install.sh
+          ./pyroshine-install.sh
           ./release-validation.json
           ./SHA256SUMS
 

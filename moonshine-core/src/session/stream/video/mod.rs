@@ -16,11 +16,14 @@ mod diagnostics;
 pub(crate) mod fec;
 mod format;
 mod gso_socket;
+pub(crate) mod link_budget;
 mod pacing_timer;
 mod packetizer;
 mod pipeline;
 pub(crate) mod pyrowave;
+mod qdisc_stats;
 mod rtp_clock;
+pub use link_budget::PyroWavePacing;
 pub use pipeline::ConversionQueueMode;
 pub use pipeline::{EncoderBackend, EncoderPreference, EncoderTable};
 pub(crate) use pipeline::{convert, encode_caps, nvenc, vaapi};
@@ -40,7 +43,7 @@ pub(crate) use pacing_timer::PacingTimer;
 pub(crate) use packetizer::wire_shard_size;
 pub(crate) use pipeline::KcmpProbe;
 use pipeline::VideoPipeline;
-pub(crate) use shard_batch::{ShardBatch, ShardBuf};
+pub(crate) use shard_batch::{NetworkCredit, ShardBatch, ShardBuf};
 
 /// Configuration for the video stream.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -61,7 +64,7 @@ pub struct VideoStreamConfig {
 	/// Upper bound for automatic FEC.
 	pub fec_max_percentage: u8,
 
-	/// Whether to enable video stream encryption (AES-128-GCM).
+	/// Legacy LAN video encryption opt-in, used only without an explicit LAN policy.
 	#[serde(default)]
 	pub encrypt: bool,
 
@@ -76,6 +79,9 @@ pub struct VideoStreamConfig {
 	pub log_stats: bool,
 	/// GPU scheduling preference for cross-process PyroWave encoding; auto prefers graphics.
 	pub pyrowave_queue: pyrowave::PyroWaveQueueMode,
+	/// How fast PyroWave frames are sent: at the stream bitrate, or at a share
+	/// of a known wired link (see [`PyroWavePacing`]).
+	pub pyrowave_pacing: PyroWavePacing,
 	/// Queue for H.264/HEVC/AV1 RGB-to-YCbCr conversion; auto prefers a
 	/// dedicated compute family so a GPU-bound game cannot delay it.
 	pub conversion_queue: pipeline::ConversionQueueMode,
@@ -143,6 +149,52 @@ impl VideoStreamConfig {
 	}
 }
 
+impl VideoStreamConfig {
+	/// The parity percentage a stream may reach: none when FEC is off, the
+	/// configured one when fixed, the upper bound when automatic.
+	pub fn worst_case_fec_percentage(&self) -> u8 {
+		match self.fec_mode {
+			FecMode::Off => 0,
+			FecMode::Fixed => self.fec_percentage,
+			FecMode::Auto => self.fec_max_percentage.max(self.fec_percentage),
+		}
+	}
+
+	/// The parity percentage a stream cannot go below: the configured one when
+	/// fixed, the lower bound when automatic.
+	pub fn least_fec_percentage(&self) -> u8 {
+		match self.fec_mode {
+			FecMode::Off => 0,
+			FecMode::Fixed => self.fec_percentage,
+			FecMode::Auto => self.fec_min_percentage,
+		}
+	}
+
+	/// Highest PyroWave bitrate the host link to the client carries with this
+	/// stream's least FEC (automatic FEC then only uses the headroom left, see
+	/// [`link_budget::fec_ceiling`]). `None` when the link is unknown.
+	pub(crate) fn pyrowave_link_bitrate(&self, ctx: &VideoStreamContext) -> Option<usize> {
+		link_budget::max_video_bitrate(ctx.path_link_mbps(), ctx.packet_size, self.least_fec_percentage())
+			.map(|bps| usize::try_from(bps).unwrap_or(usize::MAX))
+	}
+}
+
+/// The video bitrate that keeps a stream within `configured` bits per second,
+/// as Sunshine computes it from `x-ml-video.configuredBitrateKbps` in
+/// `cmd_announce()` (src/rtsp.cpp): take off the FEC parity (unless over
+/// 80%), then the audio bitrate (at most a fifth of what's left), then
+/// 500 kb/s for packet headers and control traffic (at most a tenth). The caps
+/// stop a low bitrate from leaving almost nothing for video.
+pub fn video_bitrate_within(configured: usize, fec_percentage: u8, audio_bitrate: usize) -> usize {
+	let mut bitrate = configured as u64;
+	if fec_percentage <= 80 {
+		bitrate = bitrate * (100 - u64::from(fec_percentage)) / 100;
+	}
+	bitrate -= (audio_bitrate as u64).min(bitrate / 5);
+	bitrate -= 500_000.min(bitrate / 10);
+	bitrate as usize
+}
+
 impl Default for VideoStreamConfig {
 	fn default() -> Self {
 		Self {
@@ -157,6 +209,7 @@ impl Default for VideoStreamConfig {
 			log_frame_spikes: false,
 			log_stats: true,
 			pyrowave_queue: pyrowave::PyroWaveQueueMode::Auto,
+			pyrowave_pacing: PyroWavePacing::Auto,
 			conversion_queue: pipeline::ConversionQueueMode::Auto,
 			encoder: pipeline::EncoderPreference::Auto,
 			encoder_table: pipeline::EncoderTable::default(),
@@ -291,6 +344,20 @@ pub struct VideoStreamContext {
 
 	/// Whether the client has enabled video encryption.
 	pub encrypt_video: bool,
+
+	/// Physical Ethernet speed in Mb/s of the host interface that routes to the
+	/// client, 0 when unknown (Wi-Fi, bridges, VPNs, browser streams). With
+	/// [`Self::client_link_mbps`] it bounds the PyroWave bitrate, its FEC and
+	/// its pacing; see `link_budget.rs`.
+	pub link_mbps: u64,
+
+	/// Wired Ethernet speed in Mb/s the PyroWave client reported for its end
+	/// (`x-ss-pyrowave.linkMbps`), 0 when it reported none.
+	pub client_link_mbps: u64,
+
+	/// Link whose burst share PyroWave frames are sent at, 0 to pace them at
+	/// the bitrate; resolved from `pyrowave_pacing` and both links at ANNOUNCE.
+	pub pacing_link_mbps: u64,
 }
 
 impl VideoStreamContext {
@@ -300,7 +367,15 @@ impl VideoStreamContext {
 		(self.format.codec == VideoCodec::PyroWave).then(|| FramePacing {
 			bitrate_bps: u64::try_from(self.bitrate).unwrap_or(u64::MAX),
 			frame_interval: std::time::Duration::from_secs(1) / self.fps.max(1),
+			link_bps: link_budget::usable_link_bps(self.path_link_mbps()),
+			burst_bps: link_budget::burst_bps(self.pacing_link_mbps),
 		})
+	}
+
+	/// The slower of the known links between host and client, 0 when neither
+	/// is known.
+	pub(crate) fn path_link_mbps(&self) -> u64 {
+		link_budget::path_link_mbps(self.link_mbps, self.client_link_mbps)
 	}
 
 	/// Check every value that timing, allocation, encoder and transport code
@@ -392,6 +467,9 @@ impl VideoStreamContext {
 		changed!(qos, "QoS");
 		changed!(max_reference_frames, "max reference frames");
 		changed!(encrypt_video, "video encryption");
+		changed!(link_mbps, "host link speed");
+		changed!(client_link_mbps, "client link speed");
+		changed!(pacing_link_mbps, "PyroWave pacing");
 		if self.format.codec != requested.format.codec {
 			changed.push("codec");
 		}
@@ -445,6 +523,8 @@ pub(crate) struct VideoStreamHandle {
 	invalidate_tx: broadcast::Sender<(u32, u32)>,
 	reset_tx: std::sync::mpsc::Sender<pipeline::EpochActivation>,
 	fec_feedback_tx: watch::Sender<FrameFecStatus>,
+	/// Totals of the client's FEC reports, for management telemetry.
+	counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 	packet_tx: mpsc::Sender<VideoPacketMessage>,
 	pause_tx: watch::Sender<u64>,
 	reconfigure_tx: std::sync::mpsc::Sender<VideoReconfigureCommand>,
@@ -470,6 +550,8 @@ pub(super) enum VideoPacketMessage {
 		generation: u64,
 		ready: tokio::sync::oneshot::Sender<()>,
 	},
+	/// An encoded frame for a browser's generation (see `session::browser`).
+	Encoded(crate::session::browser::EncodedFrame),
 	/// A live PyroWave bitrate, ordered before the first batch encoded with
 	/// it: frames are paced over their bytes at the bitrate they were encoded
 	/// for. The next `BeginEpoch` restores the negotiated rate.
@@ -544,6 +626,11 @@ impl VideoStreamHandle {
 		waiting.await.map_err(|_| ())?
 	}
 
+	/// The stream's event counts, for management telemetry.
+	pub(crate) fn counters(&self) -> &crate::session::stream::counters::StreamCounters {
+		&self.counters
+	}
+
 	pub(crate) fn report_fec_status(&self, mut status: FrameFecStatus) {
 		tracing::trace!(
 			frame_index = status.frame_index,
@@ -559,6 +646,7 @@ impl VideoStreamHandle {
 			block_count = status.block_count,
 			"Received Moonlight frame FEC status"
 		);
+		self.counters.record_fec_status(&status);
 		let serial = self.fec_feedback_tx.borrow().serial.wrapping_add(1).max(1);
 		status.serial = serial;
 		self.fec_feedback_tx.send_replace(status);
@@ -591,6 +679,7 @@ impl VideoStreamHandle {
 			invalidate_tx: broadcast::channel(16).0,
 			reset_tx: std::sync::mpsc::channel().0,
 			fec_feedback_tx: watch::channel(FrameFecStatus::default()).0,
+			counters: Default::default(),
 			packet_tx,
 			reconfigure_tx: std::sync::mpsc::channel().0,
 			demand: MediaDemand::new(),
@@ -604,11 +693,13 @@ pub(crate) struct VideoStream {
 	frame_rx: crate::session::capture::admission::CaptureReceiver,
 	hdr_metadata_tx: watch::Sender<HdrModeState>,
 	stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
+	counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 	/// Receives the encoder's failure if it ends the session.
 	stop_cause: crate::session::failure::StopCauseSlot,
 }
 
 impl VideoStream {
+	#[allow(clippy::too_many_arguments)]
 	pub async fn new(
 		config: VideoStreamConfig,
 		address: String,
@@ -616,6 +707,7 @@ impl VideoStream {
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		_stop: ShutdownManager<SessionShutdownReason>,
 		stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
+		counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 		stop_cause: crate::session::failure::StopCauseSlot,
 	) -> Result<Self, ()> {
 		tracing::debug!("Initializing video stream.");
@@ -634,6 +726,7 @@ impl VideoStream {
 			frame_rx,
 			hdr_metadata_tx,
 			stats_tx,
+			counters,
 			stop_cause,
 		})
 	}
@@ -653,13 +746,12 @@ impl VideoStream {
 			frame_rx,
 			hdr_metadata_tx,
 			stats_tx,
+			counters,
 			stop_cause,
 		} = self;
 
 		// Apply QoS to UDP socket.
-		if context.qos {
-			let _ = socket.set_tos_v4(160);
-		}
+		crate::session::stream::qos::apply(&socket, crate::session::stream::qos::MediaClass::Video, context.qos);
 
 		// Persistent gate for pipeline + packet handler.
 		let start = StartLatch::new();
@@ -692,7 +784,7 @@ impl VideoStream {
 			packet_rx,
 			pause_rx,
 			socket,
-			authorization_rx,
+			authorization_rx.clone(),
 			generation,
 			demand.clone(),
 			start.waiter(),
@@ -701,6 +793,7 @@ impl VideoStream {
 			pacing,
 			context.fps,
 			config.log_stats,
+			counters.clone(),
 		);
 
 		// Spawn pipeline thread — registered now, gated behind the start latch.
@@ -723,6 +816,7 @@ impl VideoStream {
 			demand.clone(),
 			stop_cause,
 			rate_rx,
+			authorization_rx,
 		)
 		.map_err(|()| tracing::error!("Failed to create video pipeline"))?;
 
@@ -733,6 +827,7 @@ impl VideoStream {
 			invalidate_tx,
 			reset_tx,
 			fec_feedback_tx,
+			counters,
 			packet_tx,
 			pause_tx,
 			reconfigure_tx,
@@ -765,6 +860,7 @@ fn spawn_handle_video_packets(
 	mut pacing: Option<FramePacing>,
 	mut fps: u32,
 	log_stats: bool,
+	counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 ) {
 	// An activated epoch is not yet deliverable until StartB and the current
 	// client's PING. In particular, do not discard the only recovery frame of
@@ -791,6 +887,7 @@ fn spawn_handle_video_packets(
 		// Rate-limits the GSO-fallback warning.
 		let mut last_send_warn: Option<std::time::Instant> = None;
 		let mut transport_window = diagnostics::TransportWindow::new(log_stats);
+		let mut egress_queue_drops = diagnostics::EgressQueueDrops::new();
 
 		while !stop_session_manager.is_shutdown_triggered() {
 			let mut delivery_changed = false;
@@ -830,9 +927,48 @@ fn spawn_handle_video_packets(
 							active_generation = generation;
 							paused = false;
 							delivery_changed = true;
-							let tos = if context.qos { 160 } else { 0 };
-							let _ = socket.set_tos_v4(tos);
+							crate::session::stream::qos::apply(
+								&socket,
+								crate::session::stream::qos::MediaClass::Video,
+								context.qos,
+							);
 							let _ = ready.send(());
+						},
+						Ok(Some(VideoPacketMessage::Encoded(frame))) => {
+							// The frame's credit is released when it is sent or dropped here.
+							let browser = {
+								let current = authorization.borrow();
+								(started && !paused && current.generation() == active_generation)
+									.then(|| current.browser().cloned())
+									.flatten()
+							};
+							let Some(browser) = browser else {
+								continue;
+							};
+							let result = {
+								let send = stop_session_manager.wrap_cancel(browser.send_video(frame));
+								tokio::pin!(send);
+								loop {
+									tokio::select! {
+										biased;
+										Ok(()) = pause_rx.changed() => {
+											paused = true;
+											client_address = None;
+											break None;
+										},
+										Ok(()) = authorization.changed() => {
+											if authorization.borrow_and_update().generation() != active_generation {
+												break None;
+											}
+										},
+										result = &mut send => break Some(result),
+									}
+								}
+							};
+							if matches!(result, Some(Err(_))) {
+								break;
+							}
+							delivery_changed = true;
 						},
 						Ok(Some(VideoPacketMessage::PacingBitrate(bitrate_bps))) => {
 							if let Some(pacing) = pacing.as_mut() {
@@ -881,6 +1017,10 @@ fn spawn_handle_video_packets(
 								{
 									Ok(send_stats) => {
 										transport_window.record(&send_stats, packet_rx.len());
+										counters.record_socket_waits(send_stats.would_block_events, send_stats.writable_wait);
+										counters.record_host_queue_drops(
+											egress_queue_drops.poll(addr.ip(), pacing.map_or(0, |pacing| pacing.link_bps)),
+										);
 										if (send_stats.fallback_chunks > 0 || send_stats.outcome.failed_datagrams > 0)
 											&& last_send_warn
 												.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1))
@@ -980,14 +1120,16 @@ fn spawn_handle_video_packets(
 				},
 			}
 			if delivery_changed {
+				let current = authorization.borrow();
 				demand.set(
 					deliverable(
 						client_address,
 						started && !paused,
 						active_generation,
-						authorization.borrow().generation(),
+						current.generation(),
 					)
-					.is_some(),
+					.is_some()
+						|| browser_deliverable(started && !paused, active_generation, &current),
 				);
 			}
 		}
@@ -1012,8 +1154,31 @@ fn deliverable(
 		.map(|(_, address)| address)
 }
 
+/// Whether frames go to a browser: once started and not paused, while the active epoch's
+/// generation is current and belongs to a browser that is still connected.
+fn browser_deliverable(
+	enabled: bool,
+	active_generation: u64,
+	current: &crate::session::authorization::StreamAuthorization,
+) -> bool {
+	enabled
+		&& current.generation() == active_generation
+		&& current.browser().is_some_and(|browser| browser.is_connected())
+}
+
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn video_bitrate_leaves_room_for_fec_audio_and_overhead() {
+		// 20 Mb/s with 20% FEC and 512 kb/s audio: 16 Mb/s, then 15.488, then 14.988.
+		assert_eq!(super::video_bitrate_within(20_000_000, 20, 512_000), 14_988_000);
+		// FEC above 80% is not taken off.
+		assert_eq!(super::video_bitrate_within(10_000_000, 90, 0), 9_500_000);
+		// Low bitrates keep most of it: audio at most a fifth, overhead a tenth.
+		assert_eq!(super::video_bitrate_within(1_000_000, 0, 512_000), 720_000);
+		assert_eq!(super::video_bitrate_within(0, 20, 512_000), 0);
+	}
+
 	use super::*;
 	use crate::session::capture::CapturePacing;
 	use crate::session::stream::test_support::SocketId;
@@ -1050,6 +1215,7 @@ mod tests {
 				None,
 				120,
 				false,
+				Default::default(),
 			);
 			handle.trigger();
 			let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1151,6 +1317,7 @@ mod tests {
 			Some(pacing),
 			120,
 			false,
+			Default::default(),
 		);
 		handle.trigger();
 		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1189,6 +1356,8 @@ mod tests {
 		let pacing = FramePacing {
 			bitrate_bps: 100_000_000,
 			frame_interval: Duration::from_millis(12),
+			link_bps: 0,
+			burst_bps: 0,
 		};
 		let window = Duration::from_millis(5);
 		let stop = ShutdownManager::new();
@@ -1287,6 +1456,8 @@ mod tests {
 		let pacing = FramePacing {
 			bitrate_bps: 100_000_000,
 			frame_interval: Duration::from_millis(12),
+			link_bps: 0,
+			burst_bps: 0,
 		};
 		let stop = ShutdownManager::new();
 		let mut socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
@@ -1350,6 +1521,95 @@ mod tests {
 			.unwrap();
 	}
 
+	#[tokio::test]
+	async fn encoded_frames_reach_only_the_current_started_browser_generation() {
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::time::Duration;
+
+		use crate::session::authorization::StreamAuthorization;
+		use crate::session::browser::{BrowserEndpoint, BrowserLink, EncodedFrame};
+
+		let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
+		let stop = ShutdownManager::new();
+		let start = StartLatch::new();
+		let (tx, rx) = mpsc::channel(16);
+		let (_pause_tx, pause_rx) = watch::channel(0u64);
+		let (endpoint, mut link) = BrowserEndpoint::new();
+		let ip = "127.0.0.1".parse().unwrap();
+		let browser = StreamAuthorization::new(1, ip).unwrap().with_browser(Some(endpoint));
+		let (authorization_tx, authorization_rx) = watch::channel(browser);
+		let demand = MediaDemand::new();
+		spawn_handle_video_packets(
+			rx,
+			pause_rx,
+			socket,
+			authorization_rx,
+			1,
+			demand.clone(),
+			start.waiter(),
+			stop.clone(),
+			worker(&stop),
+			None,
+			60,
+			false,
+			Default::default(),
+		);
+		let credits = std::sync::Arc::new(AtomicUsize::new(0));
+		let frame = |number: u32| {
+			credits.fetch_add(1, Ordering::AcqRel);
+			EncodedFrame {
+				data: vec![number as u8],
+				key_frame: true,
+				recovery: false,
+				frame_number: number,
+				captured_at: std::time::Instant::now(),
+				_credit: Some(NetworkCredit::new(credits.clone())),
+			}
+		};
+		let nothing_arrives = |link: &mut BrowserLink| {
+			assert!(link.video.try_recv().is_err(), "a frame was delivered");
+		};
+
+		// Before StartB: dropped, not queued.
+		tx.send(VideoPacketMessage::Encoded(frame(1))).await.unwrap();
+		tokio::time::sleep(Duration::from_millis(20)).await;
+		nothing_arrives(&mut link);
+
+		start.open();
+		// The handler wants frames once it has seen StartB for the browser's generation.
+		let deadline = std::time::Instant::now() + Duration::from_secs(1);
+		while !demand.wanted() {
+			assert!(
+				std::time::Instant::now() < deadline,
+				"a started browser generation wants frames"
+			);
+			tokio::time::sleep(Duration::from_millis(1)).await;
+		}
+		tx.send(VideoPacketMessage::Encoded(frame(2))).await.unwrap();
+		let delivered = tokio::time::timeout(Duration::from_secs(1), link.video.recv())
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(delivered.frame_number, 2);
+		drop(delivered);
+
+		// A Moonlight /resume replaces the browser's generation: nothing more reaches it.
+		authorization_tx.send_replace(StreamAuthorization::new(2, ip).unwrap());
+		tx.send(VideoPacketMessage::Encoded(frame(3))).await.unwrap();
+		tokio::time::sleep(Duration::from_millis(20)).await;
+		nothing_arrives(&mut link);
+		assert!(!demand.wanted(), "a replaced browser generation wants no frames");
+
+		// Every frame's encoder credit came back, delivered or dropped.
+		let deadline = std::time::Instant::now() + Duration::from_secs(1);
+		while credits.load(Ordering::Acquire) != 0 {
+			assert!(std::time::Instant::now() < deadline, "credits were not released");
+			tokio::time::sleep(Duration::from_millis(5)).await;
+		}
+		stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
+		stop.wait_shutdown_complete().await;
+	}
+
 	#[tokio::test(flavor = "current_thread")]
 	async fn queued_pause_notification_cannot_pause_the_following_epoch() {
 		use std::time::Duration;
@@ -1373,6 +1633,7 @@ mod tests {
 			None,
 			60,
 			false,
+			Default::default(),
 		);
 		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		start.open();
@@ -1435,9 +1696,12 @@ mod tests {
 			Some(FramePacing {
 				bitrate_bps: 650_000_000,
 				frame_interval: Duration::from_secs(1) / 120,
+				link_bps: 0,
+				burst_bps: 0,
 			}),
 			120,
 			false,
+			Default::default(),
 		);
 		start.open();
 		let mut buf = [0u8; 64];
@@ -1524,6 +1788,7 @@ mod tests {
 			None,
 			60,
 			false,
+			Default::default(),
 		);
 		(address, id, tx)
 	}
@@ -1609,6 +1874,7 @@ mod tests {
 				ShutdownManager::new(),
 				broadcast::channel(1).0,
 				Default::default(),
+				Default::default(),
 			)
 			.await
 			.is_err()
@@ -1658,6 +1924,7 @@ mod tests {
 					watch::channel(HdrModeState::new(false)).0,
 					stop.clone(),
 					broadcast::channel(1).0,
+					Default::default(),
 					Default::default(),
 				)
 				.await
@@ -1752,6 +2019,7 @@ mod tests {
 			None,
 			60,
 			false,
+			Default::default(),
 		);
 		start.open();
 		let current = authorization_tx.borrow().clone();
@@ -1843,6 +2111,7 @@ mod tests {
 			None,
 			60,
 			false,
+			Default::default(),
 		);
 		start.open();
 		let old = authorization_tx.borrow().clone();
@@ -1929,6 +2198,7 @@ mod tests {
 			None,
 			120,
 			false,
+			Default::default(),
 		);
 		start.open();
 		let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1995,6 +2265,7 @@ mod tests {
 			None,
 			60,
 			false,
+			Default::default(),
 		);
 		start.open();
 		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -2084,6 +2355,7 @@ mod tests {
 			None,
 			60,
 			false,
+			Default::default(),
 		);
 		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		client.send_to(b"PING", server).await.unwrap();
@@ -2099,6 +2371,41 @@ mod tests {
 		tokio::time::timeout(Duration::from_secs(1), stop.wait_shutdown_complete())
 			.await
 			.unwrap();
+	}
+
+	/// The negotiated PyroWave bitrate is bounded by the host's link at the
+	/// least FEC the stream can use; automatic FEC then only has the headroom.
+	#[test]
+	fn pyrowave_link_bitrate_uses_the_least_fec() {
+		let ctx = VideoStreamContext {
+			packet_size: 1392,
+			link_mbps: 2_500,
+			..Default::default()
+		};
+		let at = |fec| link_budget::max_video_bitrate(2_500, 1392, fec).map(|bps| bps as usize);
+		let auto = VideoStreamConfig {
+			fec_mode: FecMode::Auto,
+			fec_percentage: 20,
+			fec_min_percentage: 0,
+			fec_max_percentage: 25,
+			..Default::default()
+		};
+		assert_eq!(auto.pyrowave_link_bitrate(&ctx), at(0));
+		let fixed = VideoStreamConfig {
+			fec_mode: FecMode::Fixed,
+			fec_percentage: 20,
+			..Default::default()
+		};
+		assert_eq!(fixed.pyrowave_link_bitrate(&ctx), at(20));
+		let unknown = VideoStreamContext { link_mbps: 0, ..ctx };
+		assert_eq!(auto.pyrowave_link_bitrate(&unknown), None);
+		assert_eq!(
+			ctx.changed_fields(&VideoStreamContext {
+				link_mbps: 1_000,
+				..ctx.clone()
+			}),
+			vec!["host link speed"]
+		);
 	}
 
 	#[test]
