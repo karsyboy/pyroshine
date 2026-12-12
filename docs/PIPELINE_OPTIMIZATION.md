@@ -320,9 +320,11 @@ the rate: its work (about 0.6 ms at 4K) queues behind the game on the graphics
 queue for 7–15 ms, and the synchronous encode cannot take the next capture
 before it finishes. Overlapping the transport does not change that.
 PyroWave uses a lazily allocated, reusable CLOCK_MONOTONIC timerfd through Tokio
-AsyncFd for precise packet deadlines. A mutable send borrow enforces one wait
-per timer; cancellation and rearming cannot leak a prior frame's expiry. There
-is no spin loop or pacing thread. Timer initialization/wait failure falls back
+AsyncFd for precise packet deadlines. A mutable borrow enforces one waiter.
+Rearming clears the previous expiration count, so the sender skips the read
+and checks the monotonic deadline when Tokio signals readiness. An early
+notification from a previous or cancelled wait is cleared before waiting again.
+There is no spin loop or pacing thread. Timer initialization/wait failure falls back
 to Tokio's ordinary timer without failing startup. Unpaced conventional sends
 do not allocate or use this timer. GSO and per-datagram fallback share the same
 readiness retry and observed `WouldBlock` counters. An observed readiness wait
