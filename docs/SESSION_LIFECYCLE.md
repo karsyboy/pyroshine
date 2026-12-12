@@ -212,8 +212,9 @@ worker exit to the rest of a 25 s end-to-end deadline
 (`SESSION_TEARDOWN_DEADLINE`). Exceeding the deadline, or failing to establish
 that the application terminated, is terminal: the session stays `Stopping`, new
 sessions are refused, and the service shuts down for its supervisor to restart
-it. Service shutdown (SIGTERM/SIGINT) completes
-only after session teardown finishes or fails within the same deadline.
+it. Service shutdown (SIGTERM/SIGINT) waits for session teardown within the same
+deadline. It exits with status 0 once the session manager is idle. Incomplete
+teardown returns a failure status.
 
 ## Validation
 

@@ -346,11 +346,12 @@ async fn run() -> Result<(), ()> {
 	tracing::info!("Pyroshine is ready and waiting for connections.");
 
 	shutdown.wait_shutdown_triggered().await;
+	let session_manager = moonshine.session_manager.clone();
 	drop(moonshine);
 
-	let exit_code = shutdown.wait_shutdown_complete().await;
+	let reason = shutdown.wait_shutdown_complete().await;
 	tracing::debug!("Successfully waited for shutdown to complete.");
-	if exit_code == ShutdownReason::Restart {
+	if reason == ShutdownReason::Restart {
 		match &invocation {
 			Some(invocation) => {
 				tracing::info!("Starting Pyroshine again");
@@ -360,7 +361,14 @@ async fn run() -> Result<(), ()> {
 			None => tracing::error!("Could not start Pyroshine again: its executable is unknown"),
 		}
 	}
-	std::process::exit(exit_code as i32);
+	std::process::exit(shutdown_exit_code(reason, session_manager.is_idle()));
+}
+
+fn shutdown_exit_code(reason: ShutdownReason, session_is_idle: bool) -> i32 {
+	match reason {
+		ShutdownReason::AppQuit if session_is_idle => 0,
+		_ => reason as i32,
+	}
 }
 
 fn init_tracing() {
@@ -376,7 +384,7 @@ pub struct Moonshine {
 	_tray: Option<tray::Launcher>,
 	_management: ManagementService,
 	_rtsp_server: RtspServer,
-	_session_manager: SessionManager,
+	session_manager: SessionManager,
 	_client_manager: ClientManager,
 	_webserver: Webserver,
 	_discovery: MdnsDiscovery,
@@ -438,7 +446,7 @@ impl Moonshine {
 				supported_codecs,
 				shutdown.clone(),
 			),
-			_session_manager: session_manager.clone(),
+			session_manager: session_manager.clone(),
 			_client_manager: client_manager.clone(),
 			_webserver: Webserver::new(
 				config.name.clone(),
@@ -464,6 +472,17 @@ impl Moonshine {
 #[cfg(test)]
 mod cli_tests {
 	use super::*;
+
+	#[test]
+	fn only_a_clean_signal_shutdown_exits_successfully() {
+		assert_eq!(shutdown_exit_code(ShutdownReason::AppQuit, true), 0);
+		assert_eq!(shutdown_exit_code(ShutdownReason::AppQuit, false), 1);
+		assert_eq!(shutdown_exit_code(ShutdownReason::HttpShutdown, true), 2);
+		assert_eq!(shutdown_exit_code(ShutdownReason::HttpsShutdown, true), 3);
+		assert_eq!(shutdown_exit_code(ShutdownReason::RtspShutdown, true), 4);
+		assert_eq!(shutdown_exit_code(ShutdownReason::SessionManagerShutdown, true), 5);
+		assert_eq!(shutdown_exit_code(ShutdownReason::Restart, true), 6);
+	}
 
 	#[test]
 	fn pairing_subcommand_needs_no_config_and_accepts_a_device_name() {
