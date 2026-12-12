@@ -577,11 +577,40 @@ impl ShardBuf {
 			}
 		};
 
-		// Match fec-rs's parallel threshold without waking a worker to do serial work.
-		if rows == 1 || rows * data_shards * self.data_size <= 1_000_000 {
-			parity.chunks_exact_mut(stride).enumerate().for_each(encode);
+		// The common 1408-byte payload is eleven complete 128-byte tiles.
+		// Select once per block and leave short final groups to fec-rs.
+		#[cfg(not(target_arch = "x86_64"))]
+		let group_rows = 1;
+		#[cfg(target_arch = "x86_64")]
+		let group_rows = if rows >= 4
+			&& self.data_size.is_multiple_of(128)
+			&& is_x86_feature_detected!("avx512f")
+			&& is_x86_feature_detected!("avx512bw")
+			&& is_x86_feature_detected!("gfni")
+		{
+			4
 		} else {
-			let mut parallel = || parity.par_chunks_exact_mut(stride).enumerate().for_each(encode);
+			1
+		};
+		let group_size = group_rows * stride;
+		let group = |(index, slots): (usize, &mut [u8])| {
+			let row = index * group_rows;
+			#[cfg(target_arch = "x86_64")]
+			if group_rows == 4 && slots.len() == group_size {
+				// SAFETY: only the feature checks above enable groups of four.
+				unsafe { parity_four(data, slots, stride, prefix, rows, row, inverse) };
+				return;
+			}
+			if group_rows == 1 {
+				encode((row, slots));
+			} else {
+				(row..).zip(slots.chunks_exact_mut(stride)).for_each(encode);
+			}
+		};
+		if rows <= group_rows || rows * data_shards * self.data_size <= 1_000_000 {
+			parity.chunks_mut(group_size).enumerate().for_each(group);
+		} else {
+			let mut parallel = || parity.par_chunks_mut(group_size).enumerate().for_each(group);
 			match pool {
 				Some(pool) => pool.install(parallel),
 				None => parallel(),
@@ -614,6 +643,51 @@ impl ShardBuf {
 			release: None,
 			storage: None,
 			observer: None,
+		}
+	}
+}
+
+/// Four independent Cauchy rows share the same input loads. Accumulate
+/// 128 bytes per row in registers and write each output byte just once.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,gfni")]
+unsafe fn parity_four(
+	data: &[u8],
+	output: &mut [u8],
+	stride: usize,
+	prefix: usize,
+	rows: usize,
+	first_row: usize,
+	inverse: &[u8; 256],
+) {
+	use fec_rs::galois::GFNI_TABLE;
+	use std::arch::x86_64::*;
+
+	for offset in (prefix..stride).step_by(128) {
+		let mut acc = [[_mm512_setzero_si512(); 2]; 4];
+		for (column, shard) in (rows..).zip(data.chunks_exact(stride)) {
+			let chunk = &shard[offset..offset + 128];
+			// SAFETY: the checked slice covers both unaligned 64-byte loads.
+			let (lo, hi) = unsafe {
+				(
+					_mm512_loadu_si512(chunk.as_ptr().cast()),
+					_mm512_loadu_si512(chunk.as_ptr().add(64).cast()),
+				)
+			};
+			for (i, pair) in acc.iter_mut().enumerate() {
+				let coefficient = inverse[column ^ (first_row + i)];
+				let matrix = _mm512_set1_epi64(GFNI_TABLE[coefficient as usize] as i64);
+				pair[0] = _mm512_xor_si512(pair[0], _mm512_gf2p8affine_epi64_epi8::<0>(lo, matrix));
+				pair[1] = _mm512_xor_si512(pair[1], _mm512_gf2p8affine_epi64_epi8::<0>(hi, matrix));
+			}
+		}
+		for (shard, [lo, hi]) in output.chunks_exact_mut(stride).zip(acc) {
+			let chunk = &mut shard[offset..offset + 128];
+			// SAFETY: the two unaligned stores cover this exclusive slice.
+			unsafe {
+				_mm512_storeu_si512(chunk.as_mut_ptr().cast(), lo);
+				_mm512_storeu_si512(chunk.as_mut_ptr().add(64).cast(), hi);
+			}
 		}
 	}
 }
@@ -652,6 +726,12 @@ mod tests {
 		let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
 		for (data, parity, size) in [
 			(1, 1, 33),
+			(1, 4, 128),
+			(5, 5, 256),
+			(23, 6, 128),
+			(175, 35, 1408),
+			(176, 36, 1392),
+			(251, 4, 1408),
 			(2, 3, 65),
 			(1, 254, 31),
 			(254, 1, 32),

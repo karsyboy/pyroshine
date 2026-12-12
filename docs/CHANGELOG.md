@@ -20,6 +20,7 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Changed
 
+- Video error correction uses less CPU on hosts with AVX-512F, AVX-512BW and GFNI when the shard data size is a multiple of 128 bytes, including the common 1,408-byte size.
 - Video error correction uses less memory and skips building a cache of encoding matrices at stream startup and on reconfiguration. Small blocks stay on the packetization thread.
 - Audio streaming reuses packet buffers for encryption and error correction, reducing allocations at both 5 ms and 10 ms packet durations.
 

@@ -392,7 +392,13 @@ The packetizer computes Moonlight's Reed–Solomon parity directly from a shared
 the coefficient is the inverse of `(parity_count + i) XOR j`. The sender only
 needs these rows, so changing block sizes requires no matrix construction.
 
-Blocks with one parity row or at most 1,000,000 bytes of work
+On x86-64 with AVX-512F, AVX-512BW and GFNI, shards whose data size is a
+multiple of 128 bytes use groups of four parity rows. Each group reads the
+input once and accumulates 128 bytes per row in registers. The packetizer
+uses fec-rs for partial groups, other shard sizes and other CPUs. Both paths
+exclude encryption prefixes and use the same field coefficients.
+
+Blocks with a single group or row, or at most 1,000,000 bytes of work
 (`data_count × parity_count × shard_bytes`, excluding encryption prefixes)
 run on the packetization thread. Larger blocks split parity rows over the
 stream's own rayon pool of `video-fec-*` threads
