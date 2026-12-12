@@ -1253,8 +1253,22 @@ async fn global_shutdown_includes_session_teardown() {
 	tokio::time::timeout(Duration::from_secs(5), h.shutdown.wait_shutdown_complete())
 		.await
 		.unwrap();
+	assert_eq!(h.core.subscribe_status().borrow().lifecycle, LifecycleStatus::Idle);
 	h.assert_released().await;
 	assert!(h.initialize().await.is_err(), "no new sessions during service shutdown");
+}
+
+#[tokio::test]
+async fn global_shutdown_publishes_teardown_failure_before_completing() {
+	let h = Harness::new();
+	h.active().await;
+	h.fail(Op::StopApplication);
+	h.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
+	let reason = tokio::time::timeout(Duration::from_secs(5), h.shutdown.wait_shutdown_complete())
+		.await
+		.unwrap();
+	assert_eq!(reason, ShutdownReason::AppQuit);
+	assert_eq!(h.core.subscribe_status().borrow().lifecycle, LifecycleStatus::Failed);
 }
 
 /// STAB-003: a worker that never exits exceeds the documented deadline. The

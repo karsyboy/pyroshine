@@ -1871,6 +1871,11 @@ impl SessionManager {
 		self.core.subscribe_status()
 	}
 
+	/// Whether the session manager has released all session resources.
+	pub fn is_idle(&self) -> bool {
+		matches!(self.core.status.borrow().lifecycle, LifecycleStatus::Idle)
+	}
+
 	/// Follow control-stream ownership of the current generation.
 	pub(crate) fn subscribe_presence(&self) -> watch::Receiver<ClientPresence> {
 		self.presence_tx.subscribe()

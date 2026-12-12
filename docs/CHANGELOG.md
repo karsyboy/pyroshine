@@ -14,6 +14,10 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Fixed
+
+- **A clean service stop exits successfully.** After SIGTERM or Ctrl+C, Pyroshine returns status 0 when session cleanup completes. Incomplete cleanup still returns a failure.
+
 ### Added
 
 - Sunshine-compatible LAN/WAN encryption policies and encrypted GameStream RTSP negotiation, including mandatory encryption checks on launch, resume and ANNOUNCE, and single-use encrypted RTSP key admission with bounded replay history. Global IPv6 clients on the host's own on-link prefix count as LAN, and bandwidth calibration follows the same per-client video encryption policy.
