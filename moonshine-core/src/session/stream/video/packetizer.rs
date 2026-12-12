@@ -206,6 +206,7 @@ enum VideoEncryption {
 
 pub(crate) struct Packetizer {
 	pyrowave_dialect: Option<PyroWaveDialect>,
+	record_starts: Vec<bool>,
 	/// How many FEC blocks a frame may span (see [`FecBlockLayout`]).
 	fec_layout: FecBlockLayout,
 	fec_encoders: HashMap<(usize, usize), ReedSolomon>,
@@ -224,6 +225,7 @@ impl Packetizer {
 	pub fn new(encrypt: bool, keys_rx: SessionKeysReceiver) -> Self {
 		let mut packetizer = Self {
 			pyrowave_dialect: None,
+			record_starts: Vec::new(),
 			fec_layout: FecBlockLayout::GameStream,
 			fec_encoders: HashMap::new(),
 			keys_rx,
@@ -370,13 +372,6 @@ impl Packetizer {
 		let mut header_bytes = [0u8; VIDEO_FRAME_HEADER_SIZE];
 		video_frame_header.serialize(&mut header_bytes);
 		let record_mode = self.pyrowave_dialect == Some(PyroWaveDialect::RecordFramed);
-		let record_starts = if record_mode {
-			let (starts, critical_packets) = record_boundaries(encoded_data, requested_shard_payload_size)?;
-			header_bytes[6..8].copy_from_slice(&critical_packets.to_le_bytes());
-			starts
-		} else {
-			Vec::new()
-		};
 
 		// The total size of a shard (RTP + padding + NvVideoPacket + payload).
 		let requested_shard_size = PAYLOAD_OFFSET + requested_shard_payload_size;
@@ -396,6 +391,12 @@ impl Packetizer {
 			minimum_fec_packets as usize,
 			fec_layout.max_blocks(),
 		)?;
+		if record_mode {
+			self.record_starts.resize(nr_data_shards, false);
+			let critical_packets =
+				record_boundaries(encoded_data, requested_shard_payload_size, &mut self.record_starts)?;
+			header_bytes[6..8].copy_from_slice(&critical_packets.to_le_bytes());
+		}
 		if (layout.fec_percentage < fec_percentage || (layout.disable_fec && minimum_fec_packets > 0))
 			&& self
 				.last_fec_warning
@@ -474,14 +475,6 @@ impl Packetizer {
 					.ok_or_else(|| tracing::error!(nr_data_shards, "Selected video FEC layout became invalid"))?
 			};
 
-			let t_fec_encoder = Instant::now();
-			let encoder = if nr_parity_shards > 0 {
-				Some(self.get_fec_encoder(nr_data_shards, nr_parity_shards)?)
-			} else {
-				None
-			};
-			total_fec_encoder_us += t_fec_encoder.elapsed().as_micros();
-
 			tracing::trace!(
 				"Sending block {block_index} with {nr_data_shards} data shards and {nr_parity_shards} parity shards."
 			);
@@ -527,10 +520,7 @@ impl Packetizer {
 
 				// This exact record-start metadata is included in plaintext FEC
 				// and encryption. Native and conventional shard bytes stay intact.
-				if record_mode
-					&& (payload_start == 0
-						|| payload_start >= 8 && record_starts.binary_search(&(payload_start - 8)).is_ok())
-				{
+				if record_mode && self.record_starts[data_shard_index] {
 					shard[NV_PACKET_OFFSET + 9] |= 0x80;
 				}
 				// Copy payload from [header ++ encoded_data].
@@ -554,7 +544,10 @@ impl Packetizer {
 
 			total_data_write_us += t_data_write.elapsed().as_micros();
 
-			if let Some(encoder) = encoder {
+			if nr_parity_shards > 0 {
+				let t_fec_encoder = Instant::now();
+				let encoder = self.get_fec_encoder(nr_data_shards, nr_parity_shards)?;
+				total_fec_encoder_us += t_fec_encoder.elapsed().as_micros();
 				// Create FEC-compatible slice views into the flat buffer.
 				let mut fec_slices = shard_buf.as_fec_slices();
 
@@ -823,6 +816,31 @@ mod tests {
 					records
 						.packetize(&data, FrameType::Key, 1392, 0, fec, 1, &mut 0, 42, 3)
 						.is_err()
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn record_flags_follow_packet_boundaries_across_frames() {
+		let mut p = packetizer();
+		p.set_pyrowave_dialect(Some(PyroWaveDialect::RecordFramed));
+		// The first record starts after both eight-byte headers. Vary the
+		// record sizes so some span several packets, including across blocks.
+		for words in [4, 13, 8, 5] {
+			let mut frame = 0x80000000u32.to_le_bytes().to_vec();
+			frame.extend_from_slice(&0u32.to_le_bytes());
+			for _ in 0..1100 {
+				frame.extend_from_slice(&((words as u32) << 16).to_le_bytes());
+				frame.resize(frame.len() + words * 4 - 4, 0);
+			}
+			let batch = p.packetize(&frame, FrameType::Key, 32, 0, 0, 1, &mut 0, 0, 0).unwrap();
+			for (i, shard) in batch.as_bytes().chunks_exact(batch.shard_size()).enumerate() {
+				let expected = i == 0 || ((i - 1) * 16).is_multiple_of(words * 4);
+				assert_eq!(
+					shard[NV_PACKET_OFFSET + 9] & 0x80 != 0,
+					expected,
+					"packet {i}, {words} words"
 				);
 			}
 		}

@@ -118,8 +118,12 @@ pub fn record_client_follows_hdr_mode(
 
 /// Nonary accepts unpadded and straddling records. Prefix completeness permits
 /// partial recovery; ordinary GameStream FEC and encryption remain unchanged.
-pub(crate) fn record_boundaries(frame: &[u8], payload: usize) -> Result<(Vec<usize>, u16), ()> {
+pub(crate) fn record_boundaries(frame: &[u8], payload: usize, starts: &mut [bool]) -> Result<u16, ()> {
 	if frame.len() < 8 || payload < 16 {
+		return Err(());
+	}
+	let header = 8;
+	if starts.len() != (header + frame.len()).div_ceil(payload) {
 		return Err(());
 	}
 	let word = |at| u32::from_le_bytes(frame[at..at + 4].try_into().unwrap());
@@ -129,7 +133,11 @@ pub(crate) fn record_boundaries(frame: &[u8], payload: usize) -> Result<(Vec<usi
 	}
 	let blocks = |extent: usize| ((extent.div_ceil(32) * 32).max(128) >> 5).div_ceil(32);
 	let coarse = blocks((a & 0x3fff) as usize + 1) * blocks(((a >> 14) & 0x3fff) as usize + 1) * 12;
-	let mut starts = vec![0];
+	// Only a record aligned with a packet boundary gets a flag. Walk the
+	// boundaries once, accounting for the short header before the codec data.
+	starts.fill(false);
+	starts[0] = true;
+	let mut packet = 1;
 	let mut offset = 8;
 	let mut critical_end = 8;
 	let mut detail_seen = false;
@@ -148,13 +156,15 @@ pub(crate) fn record_boundaries(frame: &[u8], payload: usize) -> Result<(Vec<usi
 		} else {
 			critical_end = offset + bytes;
 		}
-		starts.push(offset);
+		while packet * payload < header + offset {
+			packet += 1;
+		}
+		if packet * payload == header + offset {
+			starts[packet] = true;
+		}
 		offset += bytes;
 	}
-	Ok((
-		starts,
-		u16::try_from((8 + critical_end).div_ceil(payload)).map_err(|_| ())?,
-	))
+	u16::try_from((header + critical_end).div_ceil(payload)).map_err(|_| ())
 }
 #[cfg(test)]
 mod tests {
@@ -226,7 +236,9 @@ mod tests {
 		frame.extend_from_slice(&0u32.to_le_bytes());
 		frame.extend_from_slice(&(2u32 << 16).to_le_bytes());
 		frame.extend_from_slice(&(12u32 << 8).to_le_bytes());
-		assert_eq!(record_boundaries(&frame, 16).unwrap(), (vec![0, 8, 16], 2));
-		assert!(record_boundaries(&frame[..23], 16).is_err());
+		let mut starts = [false; 2];
+		assert_eq!(record_boundaries(&frame, 16, &mut starts).unwrap(), 2);
+		assert_eq!(starts, [true, true]);
+		assert!(record_boundaries(&frame[..23], 16, &mut starts).is_err());
 	}
 }
