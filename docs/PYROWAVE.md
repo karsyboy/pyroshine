@@ -367,8 +367,12 @@ needs no IDR. Re-check this classification when the pin changes.
 
 Capture is receiver-driven: one credit covers encode through socket-send
 completion, while GPU consumption releases the source independently. Epoch
-changes invalidate queued/racing captures. Encoded output storage is reused;
-see [the pipeline contract](PIPELINE_OPTIMIZATION.md). Unused imports expire;
+changes invalidate queued/racing captures. The encoder reuses output buffers
+across small bitrate changes. When a buffer has more than twice the space
+needed for the current frame budget and readback slack, the encoder replaces
+it on reuse. Only the current output range goes to the codec, and only the
+reported packet bytes reach the sender. See
+[the pipeline contract](PIPELINE_OPTIMIZATION.md). Unused imports expire;
 keep identity/layout validation and child-before-parent cleanup intact.
 
 `pyrowave.rs` owns the PyroWave C API unsafe boundary. It loads a narrow handwritten

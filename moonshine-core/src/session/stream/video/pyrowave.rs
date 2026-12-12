@@ -82,6 +82,27 @@ pub(crate) fn wire_v1_frame_budget(bitrate: usize, fps: u32) -> Option<usize> {
 	(1024..=PYROWAVE_MAX_FRAME_BYTES - 8).contains(&bytes).then_some(bytes)
 }
 
+/// The packetizer overwrites the previous frame. Give it exactly the current
+/// budget plus slack, even when the pool still holds a larger allocation.
+fn readback_buffer(data: &mut Vec<u8>, budget: usize) -> &mut [u8] {
+	const SLACK: usize = 4096;
+	let needed = budget + SLACK;
+	if data.capacity() > 2 * needed {
+		// A large bitrate cut should release the old frame storage. There
+		// is no useful prefix to copy when replacing this allocation.
+		*data = vec![0; needed];
+	} else if data.len() < needed {
+		if data.capacity() < needed {
+			// Automatic FEC can increase the budget in small steps. Leave
+			// room for them without doubling a multi-megabyte buffer.
+			let capacity = (data.capacity() + data.capacity() / 4).clamp(needed, PYROWAVE_MAX_FRAME_BYTES + SLACK);
+			*data = Vec::with_capacity(capacity);
+		}
+		data.resize(needed, 0);
+	}
+	&mut data[..needed]
+}
+
 type DeviceHandle = *mut c_void;
 type EncoderHandle = *mut c_void;
 type ImageHandle = *mut c_void;
@@ -1241,10 +1262,7 @@ impl PyroWaveEncoder {
 			));
 		}
 		let mut packet = Packet::default();
-		let output_capacity = self.maximum_frame_bytes + 4096;
-		if data.len() != output_capacity {
-			data.resize(output_capacity, 0);
-		}
+		let output = readback_buffer(&mut data, self.maximum_frame_bytes);
 		let mut written_packets = packet_count;
 		// SAFETY: output arrays are sized as requested by compute_num_packets;
 		// PyroWave validates the bitstream buffer capacity.
@@ -1255,15 +1273,15 @@ impl PyroWaveEncoder {
 					&mut packet,
 					PYROWAVE_MAX_FRAME_BYTES,
 					&mut written_packets,
-					data.as_mut_ptr().cast(),
-					data.len(),
+					output.as_mut_ptr().cast(),
+					output.len(),
 				)
 			},
 			EncodeStage::Readback,
 			SourceAccess::Completed,
 			"reading the PyroWave bitstream",
 		)?;
-		if written_packets != 1 || packet.offset != 0 || packet.size < 8 || packet.size > data.len() {
+		if written_packets != 1 || packet.offset != 0 || packet.size < 8 || packet.size > output.len() {
 			return Err(EncodeFailure::new(
 				EncodeStage::Readback,
 				Recovery::DropFrame,
@@ -1579,6 +1597,29 @@ mod tests {
 		for fourcc in [0x34324241, 0x34325241, 0x30334241, 0x30335241, 0x48344241] {
 			assert!(drm_fourcc_to_vk(fourcc).is_ok());
 		}
+	}
+
+	#[test]
+	fn readback_tracks_rate_changes_without_exposing_or_retaining_oversized_frames() {
+		let mut data = Vec::new();
+		let budget = |bps| wire_v1_frame_budget(bps, 60).unwrap();
+		let initial = budget(348_000_000);
+		let higher = budget(360_000_000);
+		let lower = budget(80_000_000);
+		assert_eq!(readback_buffer(&mut data, initial).len(), initial + 4096);
+		readback_buffer(&mut data, higher).fill(0xa5);
+		assert!(data.capacity() < 2 * initial);
+		let ptr = data.as_ptr();
+		assert_eq!(readback_buffer(&mut data, initial).len(), initial + 4096);
+		assert_eq!(readback_buffer(&mut data, higher).as_ptr(), ptr);
+		assert_eq!(readback_buffer(&mut data, higher).last(), Some(&0xa5));
+		assert_eq!(readback_buffer(&mut data, lower).len(), lower + 4096);
+		assert!(data.capacity() <= 2 * (lower + 4096));
+
+		let max = PYROWAVE_MAX_FRAME_BYTES - 8;
+		assert_eq!(readback_buffer(&mut data, max).len(), max + 4096);
+		assert_eq!(readback_buffer(&mut data, 1024).len(), 1024 + 4096);
+		assert!(data.capacity() <= 2 * (1024 + 4096));
 	}
 
 	#[test]
