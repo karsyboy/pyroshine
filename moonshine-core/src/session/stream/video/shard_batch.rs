@@ -176,8 +176,10 @@ pub(crate) type ShardBufferPool = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
 /// (~50–100 per frame). All shards are packed into a single `Vec<u8>`
 /// and accessed via `chunks_exact(shard_size)`.
 pub(crate) struct ShardBatch {
-	/// Contiguous buffer holding `shard_count * shard_size` bytes.
+	/// Keep the initialized tail for reuse. Only the first `frame_len` bytes
+	/// belong to this batch and may be sent or counted.
 	data: Vec<u8>,
+	frame_len: usize,
 	/// Optional pool to recycle `data` back into on drop.
 	buffer_pool: Option<ShardBufferPool>,
 	/// Size of each shard in bytes.
@@ -210,6 +212,7 @@ impl ShardBatch {
 	pub fn empty() -> Self {
 		Self {
 			data: Vec::new(),
+			frame_len: 0,
 			buffer_pool: None,
 			shard_size: 0,
 			frame_number: 0,
@@ -232,13 +235,13 @@ impl ShardBatch {
 
 	/// Raw contiguous buffer for GSO sends.
 	pub fn as_bytes(&self) -> &[u8] {
-		&self.data
+		&self.data[..self.frame_len]
 	}
 
 	/// Mutable contiguous buffer, for a sender that rewrites shard headers in
 	/// place between sends (the calibration probe reuses one batch per step).
 	pub fn as_bytes_mut(&mut self) -> &mut [u8] {
-		&mut self.data
+		&mut self.data[..self.frame_len]
 	}
 
 	/// Size of each individual shard.
@@ -248,7 +251,7 @@ impl ShardBatch {
 
 	/// Number of shards in this batch.
 	pub fn shard_count(&self) -> usize {
-		self.data.len().checked_div(self.shard_size).unwrap_or(0)
+		self.frame_len.checked_div(self.shard_size).unwrap_or(0)
 	}
 
 	pub fn frame_number(&self) -> u32 {
@@ -318,7 +321,7 @@ impl ShardBatch {
 	}
 
 	pub fn track_queue(&mut self, depth: Arc<QueueDepth>) {
-		let bytes = self.data.len();
+		let bytes = self.frame_len;
 		let frames = depth.frames.fetch_add(1, Ordering::Relaxed) + 1;
 		let total = depth.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
 		depth.high_frames.fetch_max(frames, Ordering::Relaxed);
@@ -339,7 +342,7 @@ impl ShardBatch {
 	}
 
 	pub fn transport_parts(&mut self) -> (&[u8], &mut TransportOutcome) {
-		(&self.data, &mut self.outcome)
+		(&self.data[..self.frame_len], &mut self.outcome)
 	}
 
 	pub fn finish(&mut self, disposition: CompletionDisposition) -> TransportCompletion {
@@ -378,8 +381,7 @@ impl ShardBatch {
 				.shard_count()
 				.saturating_sub(self.outcome.submitted_datagrams + self.outcome.failed_datagrams),
 			discarded_payload_bytes: self
-				.data
-				.len()
+				.frame_len
 				.saturating_sub(self.outcome.submitted_payload_bytes + self.outcome.failed_datagrams * self.shard_size),
 		};
 		self.storage.take();
@@ -430,6 +432,7 @@ impl Drop for ShardBatch {
 /// headers) and is **not** included in FEC encoding.
 pub(crate) struct ShardBuf {
 	data: Vec<u8>,
+	frame_len: usize,
 	block_start: usize,
 	/// Total bytes per shard slot (prefix_size + data_size).
 	stride: usize,
@@ -447,6 +450,7 @@ impl ShardBuf {
 		let stride = prefix_size + data_size;
 		Self {
 			data: vec![0u8; shard_count * stride],
+			frame_len: shard_count * stride,
 			block_start: 0,
 			stride,
 			prefix_size,
@@ -466,6 +470,7 @@ impl ShardBuf {
 		data.resize(needed, 0);
 		Self {
 			data,
+			frame_len: needed,
 			block_start: 0,
 			stride,
 			prefix_size,
@@ -487,14 +492,24 @@ impl ShardBuf {
 	) -> Self {
 		let stride = prefix_size + data_size;
 		let needed = shard_count * stride;
+		// An outlier cannot return to the pool. Leave the reusable buffers
+		// there for the next frame instead of growing and discarding one.
+		if needed > MAX_POOLED_SHARD_BUFFER_BYTES {
+			return Self::new(shard_count, data_size, prefix_size);
+		}
 		let mut data = pool.lock().ok().and_then(|mut guard| guard.pop()).unwrap_or_default();
+		if needed > data.capacity() {
+			// Vec's default doubling can cross the pool limit even when the
+			// frame fits. Allow modest headroom for varying frame sizes.
+			let capacity = (data.capacity() + data.capacity() / 4).clamp(needed, MAX_POOLED_SHARD_BUFFER_BYTES);
+			data.reserve_exact(capacity - data.len());
+		}
 		if data.len() < needed {
 			data.resize(needed, 0);
-		} else {
-			data.truncate(needed);
 		}
 		Self {
 			data,
+			frame_len: needed,
 			block_start: 0,
 			stride,
 			prefix_size,
@@ -505,7 +520,7 @@ impl ShardBuf {
 
 	/// Select one FEC block within the owned frame allocation. No bytes move.
 	pub fn select_block(&mut self, start: usize, count: usize) {
-		assert!((start + count) * self.stride <= self.data.len());
+		assert!((start + count) * self.stride <= self.frame_len);
 		self.block_start = start;
 		self.shard_count = count;
 	}
@@ -581,6 +596,7 @@ impl ShardBuf {
 	pub fn into_batch(self) -> ShardBatch {
 		ShardBatch {
 			data: self.data,
+			frame_len: self.frame_len,
 			buffer_pool: None,
 			shard_size: self.stride,
 			frame_number: 0,
@@ -715,6 +731,44 @@ mod tests {
 		assert!(started.elapsed() < Duration::from_secs(5));
 		assert_eq!(counter.load(Ordering::Relaxed), 1);
 		sender.join().unwrap();
+	}
+
+	#[test]
+	fn smaller_frames_expose_only_current_shards_and_preserve_initialized_storage() {
+		let pool: ShardBufferPool = Arc::default();
+		pool.lock().unwrap().push(vec![0xaa; 1024]);
+		let mut small = ShardBuf::from_pool_unzeroed(3, 96, 32, &pool).into_batch();
+		small.set_buffer_pool(pool.clone());
+		small.as_bytes_mut().fill(0x55);
+		assert_eq!(small.shard_count(), 3);
+		assert_eq!(small.as_bytes(), &[0x55; 384]);
+		assert_eq!(small.transport_parts().0, &[0x55; 384]);
+		let queue = Arc::new(QueueDepth::default());
+		small.track_queue(queue.clone());
+		assert_eq!(queue.bytes.load(Ordering::Relaxed), 384);
+		let completion = small.finish(CompletionDisposition::Discarded);
+		assert_eq!(completion.discarded_datagrams, 3);
+		assert_eq!(completion.discarded_payload_bytes, 384);
+		drop(small);
+
+		// A larger frame can overwrite the tail without first zeroing it.
+		let mut large = ShardBuf::from_pool_unzeroed(8, 96, 32, &pool);
+		assert_eq!(large.shard_mut(7), &[0xaa; 96]);
+	}
+
+	#[test]
+	fn growing_large_frames_and_outliers_do_not_evict_reusable_storage() {
+		let pool: ShardBufferPool = Arc::default();
+		let kib = 1024;
+		pool.lock().unwrap().push(vec![0; 3072 * kib]);
+		let mut grown = ShardBuf::from_pool_unzeroed(3073, kib, 0, &pool).into_batch();
+		grown.set_buffer_pool(pool.clone());
+		let ptr = grown.as_bytes().as_ptr();
+		drop(grown);
+		assert_eq!(pool.lock().unwrap().len(), 1);
+		let outlier = ShardBuf::from_pool_unzeroed(4097, kib, 0, &pool).into_batch();
+		assert_eq!(outlier.shard_count(), 4097);
+		assert_eq!(pool.lock().unwrap()[0].as_ptr(), ptr);
 	}
 
 	#[test]

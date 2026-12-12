@@ -527,6 +527,10 @@ pooled frame buffer. Each parity row overwrites its entire slot on the first
 input shard and accumulates the remaining contributions by XOR. Prefix bytes
 stay outside FEC. Encryption runs in place after parity and metadata. The
 sender holds the buffer through completion before it can return to the pool.
+The pool keeps up to four buffers of at most 4 MiB each. A smaller frame
+uses only its own byte range for transport and queue accounting. The rest
+stays initialized so the next larger frame can overwrite it directly.
+Frames above the size limit bypass the pool.
 
 `TransportCompletion` distinguishes successful kernel submission, failure,
 epoch discard and cancellation, separately from releasing a useful-work credit.
