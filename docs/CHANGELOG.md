@@ -20,6 +20,7 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Fixed
 
+- Cursors and Steam notifications now use color-managed composition when a Wine game declares HDR on a child surface or the cursor uses a different color space. Scaled Steam notifications also keep their intended size and position.
 - HDR selection now follows the actual size and position of scaled windows. Switching between HDR and SDR redraws the whole scene so unchanged areas keep the right colors.
 - Moonlight can resume a session after the video encoder has been idle for more than 60 seconds. The rebuilt encoder now gives the client time to reconnect before it shuts down again, preventing “No video received from host.”
 
