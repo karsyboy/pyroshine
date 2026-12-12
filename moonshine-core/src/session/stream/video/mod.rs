@@ -64,7 +64,7 @@ pub struct VideoStreamConfig {
 	/// Upper bound for automatic FEC.
 	pub fec_max_percentage: u8,
 
-	/// Whether to enable video stream encryption (AES-128-GCM).
+	/// Legacy LAN video encryption opt-in, used only without an explicit LAN policy.
 	#[serde(default)]
 	pub encrypt: bool,
 

@@ -40,7 +40,7 @@ use crate::session::authorization::StreamAuthorization;
 use crate::session::capture::CapturePacing;
 use crate::session::compositor::CompositorConfig;
 use crate::session::failure::{Problem, SessionFailure, StopCauseSlot};
-use crate::session::keys::KeyLedger;
+use crate::session::keys::{KeyLedger, RtspKeyError};
 use crate::session::lifecycle::StartLatch;
 use crate::session::status::{
 	ClientPresence, LifecycleStatus, LiveStatus, ManagerStatus, StopRecord, TeardownFailure, TransitionStatus,
@@ -754,6 +754,30 @@ impl<B: SessionBackend> SessionCore<B> {
 		authorization.admits_peer(peer).then_some(authorization)
 	}
 
+	/// Reserve encrypted RTSP key material before any session mutation. The
+	/// same lock serializes admissions across concurrent HTTPS requests.
+	async fn reserve_rtsp_key(&self, keys: &SessionKeyData) -> Result<(), RtspKeyError> {
+		if !keys.rtsp_encrypted {
+			return Ok(());
+		}
+		self.lock().await.key_ledger.reserve_rtsp_key(keys)
+	}
+
+	/// Snapshot the grant and its keys under the same manager lock. A resume
+	/// cannot pair an old authorization generation with newly published keys.
+	async fn authorize_rtsp(
+		&self,
+		peer: IpAddr,
+	) -> Option<(StreamAuthorization, Option<crate::session::keys::ActiveKeys>)> {
+		let guard = self.lock().await;
+		let authorization = guard.authorization_tx.as_ref()?.borrow().clone();
+		if !authorization.admits_peer(peer) {
+			return None;
+		}
+		let keys = guard.keys_tx.as_ref().map(|tx| tx.borrow().clone());
+		Some((authorization, keys.filter(|keys| keys.rtsp_encrypted)))
+	}
+
 	/// Context of the live session, including one inside a transition.
 	pub(crate) async fn get_session_context(&self) -> Option<SessionContext> {
 		let mut guard = self.lock().await;
@@ -1097,7 +1121,14 @@ impl<B: SessionBackend> SessionCore<B> {
 					));
 				},
 			};
-			let (tx, rx) = watch::channel(guard.key_ledger.publish(session_keys));
+			let published = guard.key_ledger.publish_admitted(session_keys).map_err(|error| {
+				tracing::warn!(?error, "Rejected session key publication");
+				SessionFailure::new(
+					"rtsp_key_admission",
+					"Pyroshine rejected the session keys; reconnect with a fresh key.",
+				)
+			})?;
+			let (tx, rx) = watch::channel(published);
 			context.keys = SessionKeys::Rx(rx);
 
 			let epoch = guard.next_epoch;
@@ -1675,6 +1706,12 @@ impl<B: SessionBackend> SessionCore<B> {
 			tracing::warn!("Active streaming session has no key sender; rejecting resume.");
 			return Err(());
 		}
+		// Consume the encrypted RTSP admission before changing the desktop,
+		// rotating authorization or publishing the key to stream workers.
+		let keys = guard
+			.key_ledger
+			.publish_admitted(keys)
+			.map_err(|error| tracing::warn!(?error, "Rejected resume key publication"))?;
 		if let Some(client) = request.client_identity.clone()
 			&& let Some(lease) = guard.live().and_then(|live| live.record.desktop_lease.clone())
 		{
@@ -1686,9 +1723,8 @@ impl<B: SessionBackend> SessionCore<B> {
 				.map_err(|e| tracing::warn!("Cannot apply the resuming client's desktop scale: {e}"))?;
 		}
 		guard.rotate_authorization(client_ip, request.vrr_requested, request.browser.clone())?;
-		// Keys were validated at the HTTP boundary; the ledger keeps nonce
-		// allocation continuous when the client resumes with the same key.
-		let keys = guard.key_ledger.publish(keys);
+		// The admitted keys and authorization are published under the same lock.
+		// Legacy plaintext RTSP can still reuse keys without resetting host nonces.
 		if let Some(keys_tx) = &guard.keys_tx {
 			keys_tx.send_replace(keys);
 		}
@@ -2116,6 +2152,18 @@ impl SessionManager {
 		self.core.authorize_stream(peer).await
 	}
 
+	/// Admit a fresh encrypted RTSP key at the authenticated HTTP boundary.
+	pub(crate) async fn reserve_rtsp_key(&self, keys: &SessionKeyData) -> Result<(), RtspKeyError> {
+		self.core.reserve_rtsp_key(keys).await
+	}
+
+	pub(crate) async fn authorize_rtsp(
+		&self,
+		peer: IpAddr,
+	) -> Option<(StreamAuthorization, Option<crate::session::keys::ActiveKeys>)> {
+		self.core.authorize_rtsp(peer).await
+	}
+
 	/// Set the video and audio stream contexts after receiving RTSP ANNOUNCE.
 	///
 	/// `session_id_v1` records that the client announced Moonlight's
@@ -2257,6 +2305,15 @@ impl SessionManager {
 	/// authenticated `/launch` would.
 	pub(crate) async fn authorize_client_for_test(&self, client_ip: IpAddr) -> StreamAuthorization {
 		self.core.authorize_client_for_test(client_ip).await
+	}
+
+	pub(crate) async fn authorize_encrypted_rtsp_for_test(&self, client_ip: IpAddr, keys: SessionKeyData) {
+		let mut guard = self.core.lock().await;
+		guard.rotate_authorization(client_ip, false, None).unwrap();
+		let keys = keys.with_rtsp_encryption(true);
+		guard.key_ledger.reserve_rtsp_key(&keys).unwrap();
+		let keys = guard.key_ledger.publish(keys);
+		guard.keys_tx = Some(watch::channel(keys).0);
 	}
 }
 

@@ -480,11 +480,43 @@
       {
         "advanced": false,
         "caution": null,
-        "help": "Encrypt the video stream with AES-128-GCM when the client supports it.",
+        "help": "0: unencrypted video; 1: negotiate encryption; 2: require encrypted RTSP, audio and video. Unset uses 0 (or 1 with the legacy video setting).",
+        "kind": {
+          "max": 2.0,
+          "min": 0.0,
+          "optional": true,
+          "type": "integer",
+          "unit": null
+        },
+        "label": "LAN encryption mode",
+        "path": "stream.lan_encryption_mode",
+        "required": false,
+        "section": "security"
+      },
+      {
+        "advanced": false,
+        "caution": null,
+        "help": "0: unencrypted video; 1: negotiate encryption; 2: require encrypted RTSP, audio and video. Unset uses 1.",
+        "kind": {
+          "max": 2.0,
+          "min": 0.0,
+          "optional": true,
+          "type": "integer",
+          "unit": null
+        },
+        "label": "WAN encryption mode",
+        "path": "stream.wan_encryption_mode",
+        "required": false,
+        "section": "security"
+      },
+      {
+        "advanced": true,
+        "caution": null,
+        "help": "Used only when LAN encryption mode is unset. Prefer the LAN and WAN policies above.",
         "kind": {
           "type": "bool"
         },
-        "label": "Encrypt video",
+        "label": "Legacy LAN video encryption opt-in",
         "path": "stream.video.encrypt",
         "required": false,
         "section": "security"

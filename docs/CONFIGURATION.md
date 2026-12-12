@@ -211,10 +211,39 @@ is moved aside (`history.sqlite3.corrupt-<time>`) and a new one started.
 | Setting | Type / default | Effect |
 | --- | --- | --- |
 | `port` | integer, `48010` | RTSP negotiation listener port (TCP). |
+| `lan_encryption_mode` | integer 0–2, unset (effective `0`) | LAN encryption policy; `1` when the legacy `video.encrypt` opt-in is true and no explicit LAN policy is set. |
+| `wan_encryption_mode` | integer 0–2, unset (effective `1`) | WAN encryption policy. |
 | `timeout` | integer from 1 to 86400, `60` | Seconds the streaming client may go without a control ping before it is treated as disconnected: its held input is released and media delivery pauses, as for a clean disconnect. The session and application keep running, without a further deadline, until a resume or an explicit quit. |
 | `video` | table | Video transport settings below. |
 | `audio` | table | Audio transport settings below. |
 | `control` | table | Control transport and gamepad settings below. |
+
+The policies follow Sunshine: `0` does not advertise video encryption, `1`
+negotiates it when supported, and `2` requires encrypted RTSP, audio and video.
+Audio remains independently negotiable in modes `0` and `1`. Control and the
+optional microphone retain their existing encrypted transport. Clients advertising
+`corever >= 1` use authenticated AES-128-GCM RTSP in every mode; older clients
+use plaintext RTSP only when policy permits it. The policy is selected from the
+actual peer IP on launch and resume, including IPv4-mapped IPv6. Loopback,
+RFC1918, CGNAT, link-local IPv4, ULA and Sunshine's IPv6 link-local range are
+LAN; other addresses are WAN. A NAT or VPN can make a remote client appear local.
+The browser transport is separate and is not changed by these options.
+
+To reject unencrypted WAN sessions, use `wan_encryption_mode = 2`. The old
+`video.encrypt = true` enables opportunistic LAN video encryption when no
+explicit LAN mode exists; the new default for WAN is opportunistic even if an
+old configuration contains `video.encrypt = false`. To preserve disabled video
+encryption everywhere, explicitly set both modes to `0`. A new remote input
+key is required for every encrypted RTSP handshake, including resume. Reusing
+an already admitted AES key is rejected before the session changes, even with
+a different `rikeyid`. Client RTSP counters are checked after authentication;
+host nonce allocation remains monotonic. See [Security](SECURITY_ADMINISTRATION.md#stream-encryption)
+for the bounded key history and the limits of these protections.
+
+Do not expose Pyroshine directly to the public internet. Use a VPN and restrict
+the firewall to trusted networks: encryption does not remove the risks of
+exposing the GameStream listeners, and media/discovery headers are not all
+encrypted or authenticated.
 
 ### `[stream.video]`
 
@@ -231,7 +260,7 @@ is moved aside (`history.sqlite3.corrupt-<time>`) and a new one started.
 | `pyrowave_pacing` | string, `"auto"` | How fast PyroWave frames are sent. A frame shows only once all of it arrived. `"bitrate"` spreads each frame across the time its size represents at the stream bitrate: safe on any path, but up to most of a frame interval of latency below the link's capacity. `"link"` sends it at 80% of the slower known wired link (the host's, and the client's when it reports one), never slower than the bitrate. `"auto"` uses link pacing only when both ends report wired Ethernet, which Pyrolight does; Wi-Fi, VPN and other clients get bitrate pacing. Use `"bitrate"` if a slower hop between two wired ends (a 1 GbE switch uplink, a powerline adapter) drops PyroWave frames. See [PyroWave pacing](PYROWAVE.md#transport-pacing-and-diagnostics). |
 | `encoder` | string, `"auto"` | Encoder implementations for H.264/HEVC/AV1. `"auto"` uses Vulkan Video for every profile it encodes on the capture GPU and VA-API, then NVENC, for the profiles it cannot (for example on Intel GPUs, whose Mesa driver has no Vulkan Video encoder). `"vulkan"`, `"vaapi"` or `"nvenc"` use only that one; profiles it cannot encode are not offered. The startup check decides each profile's encoder, so a change takes effect after a restart. See [GPU compatibility](GPU_COMPATIBILITY.md). |
 | `conversion_queue` | string, `"auto"` | Queue for the H.264/HEVC/AV1 RGB-to-YCbCr conversion. `"auto"` and `"compute"` use the device's dedicated compute family when it has one (otherwise graphics); `"graphics"` uses the graphics family. Normal queue priority in all modes. |
-| `encrypt` | boolean, `false` | Enable AES-128-GCM video encryption when supported by client negotiation. |
+| `encrypt` | boolean, `false` | Legacy LAN encryption opt-in. Prefer the explicit LAN/WAN encryption policies above. |
 | `log_stats` | boolean, `true` | Emit five-second capture, pipeline, transport, DMA-BUF, runtime/CPU/memory/fd summaries. `false` skips diagnostic accumulation and process sampling; benchmark statistics, operational warnings/errors, and separately enabled frame-spike logs remain available. |
 | `log_frame_spikes` | boolean, `false` | Warn when a frame's encoding and packetization exceeds the frame budget. Useful for latency diagnostics. |
 | `max_packet_size` | nonnegative integer, `0` | Cap the client-requested stream packet size in bytes. `0` disables the cap; caps below `200` are ignored with a warning. Smaller client requests are honored. With video encryption the cap also covers the 32-byte encryption prefix, keeping the same on-wire size. |

@@ -137,6 +137,15 @@ impl Config {
 			.map_err(|error| format!("address '{}' is not an IP address: {error}", self.address))?;
 		self.management.validate()?;
 		self.history.validate()?;
+
+		for (path, mode) in [
+			("stream.lan_encryption_mode", self.stream.lan_encryption_mode),
+			("stream.wan_encryption_mode", self.stream.wan_encryption_mode),
+		] {
+			if mode.is_some_and(|mode| mode > 2) {
+				return Err(format!("{path} must be 0, 1 or 2"));
+			}
+		}
 		let tcp = [
 			("webserver.port", self.webserver.port),
 			("webserver.port_https", self.webserver.port_https),
@@ -387,6 +396,8 @@ mod tests {
 		let parse = |toml: &str| toml::from_str::<Config>(toml).unwrap().validate();
 		for (toml, reason) in [
 			("[stream]\ntimeout = 0", "stream.timeout"),
+			("[stream]\nlan_encryption_mode = 3", "stream.lan_encryption_mode"),
+			("[stream]\nwan_encryption_mode = 3", "stream.wan_encryption_mode"),
 			("[stream]\ntimeout = 86401", "stream.timeout"),
 			("[stream]\ntimeout = 9223372036854775807", "stream.timeout"),
 			("[library]\npoll_interval_secs = 0", "library.poll_interval_secs"),

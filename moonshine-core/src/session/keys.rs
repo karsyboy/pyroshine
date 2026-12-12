@@ -12,7 +12,9 @@
 //! or a later launch that reuses a key), so recreating any stream object
 //! cannot restart a counter for a key that already used it. The client-supplied
 //! key ID never participates in change detection: each publication receives a
-//! server-owned [`KeyMaterial::generation`].
+//! server-owned [`KeyMaterial::generation`]. Encrypted RTSP additionally
+//! requires a single-use admission for the client-originated nonce sequence;
+//! its fingerprint survives eviction from the host nonce ledger.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -118,11 +120,22 @@ impl RemoteInputKeyId {
 pub struct SessionKeyData {
 	pub key: RemoteInputKey,
 	pub key_id: RemoteInputKeyId,
+	/// Encrypted RTSP was negotiated at the authenticated HTTP boundary.
+	pub(crate) rtsp_encrypted: bool,
 }
 
 impl SessionKeyData {
 	pub fn new(key: RemoteInputKey, key_id: RemoteInputKeyId) -> Self {
-		Self { key, key_id }
+		Self {
+			key,
+			key_id,
+			rtsp_encrypted: false,
+		}
+	}
+
+	pub(crate) fn with_rtsp_encryption(mut self, enabled: bool) -> Self {
+		self.rtsp_encrypted = enabled;
+		self
 	}
 
 	/// Validate the `rikey`/`rikeyid` pair of a launch/resume request.
@@ -173,6 +186,17 @@ impl NonceSequence {
 	pub fn high_water(&self) -> u64 {
 		self.next.load(Ordering::Acquire)
 	}
+
+	/// Accept a strictly increasing authenticated peer counter without wrap.
+	/// Call only after authenticating the incoming message.
+	pub(crate) fn accept(&self, sequence: u64) -> Result<(), NonceExhausted> {
+		self.next
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |next| {
+				(sequence >= next && sequence < self.end).then(|| sequence + 1)
+			})
+			.map(|_| ())
+			.map_err(|_| NonceExhausted)
+	}
 }
 
 /// Video GCM IVs carry a 64-bit little-endian counter in bytes 0..8 (byte 11 = 'V').
@@ -186,6 +210,8 @@ pub const CONTROL_NONCE_END: u64 = 1 << 32;
 pub struct KeyNonces {
 	pub video: NonceSequence,
 	pub control: NonceSequence,
+	pub(crate) rtsp_host: NonceSequence,
+	pub(crate) rtsp_client: NonceSequence,
 }
 
 impl KeyNonces {
@@ -193,6 +219,11 @@ impl KeyNonces {
 		Self {
 			video: NonceSequence::new(floor.video, VIDEO_NONCE_END),
 			control: NonceSequence::new(floor.control, CONTROL_NONCE_END),
+			// RTSP uses separate HR/CR domains and a 32-bit wire counter.
+			rtsp_host: NonceSequence::new(floor.rtsp_host.max(1), CONTROL_NONCE_END),
+			// Moonlight starts the client sequence at 1 for a fresh handshake.
+			// Admission prevents a second encrypted handshake with an old key.
+			rtsp_client: NonceSequence::new(1, CONTROL_NONCE_END),
 		}
 	}
 
@@ -201,6 +232,7 @@ impl KeyNonces {
 		Arc::new(Self::starting_at(NonceFloor {
 			video: video_start,
 			control: control_start,
+			..NonceFloor::default()
 		}))
 	}
 }
@@ -240,6 +272,7 @@ impl fmt::Debug for KeyMaterial {
 pub struct ActiveKeys {
 	material: Arc<KeyMaterial>,
 	key_id: RemoteInputKeyId,
+	pub(crate) rtsp_encrypted: bool,
 }
 
 impl ActiveKeys {
@@ -277,6 +310,7 @@ impl ActiveKeys {
 				nonces,
 			}),
 			key_id: RemoteInputKeyId::new(key_id),
+			rtsp_encrypted: false,
 		}
 	}
 }
@@ -285,6 +319,7 @@ impl ActiveKeys {
 struct NonceFloor {
 	video: u64,
 	control: u64,
+	rtsp_host: u64,
 }
 
 /// Retained key fingerprints. Each distinct key adds one small entry; past this
@@ -292,11 +327,32 @@ struct NonceFloor {
 /// the floor below.
 const MAX_LEDGER_ENTRIES: usize = 4096;
 
+// Unlike host nonce allocation, the peer's counter starts at 1 for each
+// encrypted RTSP handshake. A global eviction floor would reject fresh keys.
+// Keep an exact, bounded history for the lifetime of the manager instead.
+const MAX_RTSP_KEY_HISTORY: usize = 65_536;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RtspKeyError {
+	Reused,
+	HistoryFull,
+	NotReserved,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RtspKeyAdmission {
+	Reserved,
+	Published,
+}
+
 /// Process-lifetime owner of nonce sequences, keyed by a one-way fingerprint
 /// of the key (key bytes are not retained after a session ends).
 #[derive(Default)]
 pub(crate) struct KeyLedger {
 	sequences: HashMap<[u8; 32], Arc<KeyNonces>>,
+	/// Encrypted RTSP admissions are single-use for the manager's lifetime,
+	/// even after their nonce sequences are evicted. No key bytes are stored.
+	rtsp_history: HashMap<[u8; 32], RtspKeyAdmission>,
 	/// Start for keys not in the ledger: at least the high-water mark of every
 	/// evicted entry, so a key returning after eviction still cannot reuse a
 	/// counter (any start value is valid on the wire).
@@ -305,10 +361,41 @@ pub(crate) struct KeyLedger {
 }
 
 impl KeyLedger {
-	/// Publish validated keys, sharing nonce sequences with every earlier use
-	/// of the same key bytes.
-	pub(crate) fn publish(&mut self, keys: SessionKeyData) -> ActiveKeys {
+	/// Reserve a fresh key at the authenticated HTTP boundary, before any
+	/// session replacement or rekey. This reservation is deliberately not
+	/// rolled back on failure: a new attempt must supply a new key. Legacy
+	/// plaintext RTSP does not use this history or consume its capacity.
+	pub(crate) fn reserve_rtsp_key(&mut self, keys: &SessionKeyData) -> Result<(), RtspKeyError> {
+		if !keys.rtsp_encrypted {
+			return Ok(());
+		}
 		let fingerprint = keys.key.fingerprint();
+		if self.rtsp_history.contains_key(&fingerprint) {
+			return Err(RtspKeyError::Reused);
+		}
+		if self.rtsp_history.len() >= MAX_RTSP_KEY_HISTORY {
+			return Err(RtspKeyError::HistoryFull);
+		}
+		self.rtsp_history.insert(fingerprint, RtspKeyAdmission::Reserved);
+		Ok(())
+	}
+
+	/// Publish validated keys, sharing host nonce sequences with every earlier
+	/// use of the same key bytes. An encrypted RTSP admission is consumed
+	/// exactly once, so even an internal caller cannot reset the peer counter
+	/// by publishing a previously admitted key again.
+	pub(crate) fn publish_admitted(&mut self, keys: SessionKeyData) -> Result<ActiveKeys, RtspKeyError> {
+		let fingerprint = keys.key.fingerprint();
+		if keys.rtsp_encrypted {
+			let admission = self
+				.rtsp_history
+				.get_mut(&fingerprint)
+				.ok_or(RtspKeyError::NotReserved)?;
+			if *admission == RtspKeyAdmission::Published {
+				return Err(RtspKeyError::Reused);
+			}
+			*admission = RtspKeyAdmission::Published;
+		}
 		if !self.sequences.contains_key(&fingerprint) && self.sequences.len() >= MAX_LEDGER_ENTRIES {
 			self.evict_unused();
 		}
@@ -319,14 +406,20 @@ impl KeyLedger {
 			.or_insert_with(|| Arc::new(KeyNonces::starting_at(floor)))
 			.clone();
 		self.next_generation += 1;
-		ActiveKeys {
+		Ok(ActiveKeys {
 			material: Arc::new(KeyMaterial {
 				key: keys.key,
 				generation: self.next_generation,
 				nonces,
 			}),
 			key_id: keys.key_id,
-		}
+			rtsp_encrypted: keys.rtsp_encrypted,
+		})
+	}
+
+	#[cfg(test)]
+	pub(crate) fn publish(&mut self, keys: SessionKeyData) -> ActiveKeys {
+		self.publish_admitted(keys).unwrap()
 	}
 
 	fn evict_unused(&mut self) {
@@ -337,6 +430,7 @@ impl KeyLedger {
 			}
 			floor.video = floor.video.max(nonces.video.high_water());
 			floor.control = floor.control.max(nonces.control.high_water());
+			floor.rtsp_host = floor.rtsp_host.max(nonces.rtsp_host.high_water());
 			false
 		});
 	}
@@ -467,6 +561,7 @@ mod tests {
 		let first = ledger.publish(SessionKeyData::new(reused.clone(), RemoteInputKeyId::new(0)));
 		first.material().nonces().video.reserve(500).unwrap();
 		first.material().nonces().control.reserve(7).unwrap();
+		first.material().nonces().rtsp_host.reserve(9).unwrap();
 		drop(first);
 
 		// A still-published key is never evicted.
@@ -487,10 +582,78 @@ mod tests {
 		let again = ledger.publish(SessionKeyData::new(reused, RemoteInputKeyId::new(0)));
 		assert!(again.material().nonces().video.reserve(1).unwrap() >= 500);
 		assert!(again.material().nonces().control.reserve(1).unwrap() >= 7);
+		assert!(again.material().nonces().rtsp_host.reserve(1).unwrap() >= 10);
 		let live_again = ledger.publish(SessionKeyData::new(
 			RemoteInputKey::from_bytes([0xbb; 16]),
 			RemoteInputKeyId::new(0),
 		));
 		assert!(Arc::ptr_eq(live.material().nonces(), live_again.material().nonces()));
+	}
+
+	#[test]
+	fn encrypted_rtsp_key_history_survives_eviction_without_affecting_fresh_keys() {
+		let mut ledger = KeyLedger::default();
+		let data = SessionKeyData::new(RemoteInputKey::from_bytes([0x42; 16]), RemoteInputKeyId::new(1))
+			.with_rtsp_encryption(true);
+		ledger.reserve_rtsp_key(&data).unwrap();
+		let active = ledger.publish(data.clone());
+		active.material().nonces().rtsp_client.accept(7).unwrap();
+		active.material().nonces().rtsp_host.reserve(9).unwrap();
+		drop(active);
+		// A key ID change does not make the AES key fresh.
+		let mut reused = data.clone();
+		reused.key_id = RemoteInputKeyId::new(2);
+		assert_eq!(ledger.reserve_rtsp_key(&reused), Err(RtspKeyError::Reused));
+		assert!(matches!(
+			ledger.publish_admitted(reused.clone()),
+			Err(RtspKeyError::Reused)
+		));
+		ledger.evict_unused();
+		assert_eq!(ledger.len(), 0);
+		assert_eq!(ledger.reserve_rtsp_key(&reused), Err(RtspKeyError::Reused));
+		// Neither the HTTPS boundary nor an internal publisher can admit a
+		// second encrypted handshake after the counter state was evicted.
+		assert!(matches!(
+			ledger.publish_admitted(reused.clone()),
+			Err(RtspKeyError::Reused)
+		));
+		// Plaintext RTSP remains compatible with existing key reuse; it does
+		// not make a previously admitted encrypted key fresh again.
+		let legacy = ledger.publish(reused.clone().with_rtsp_encryption(false));
+		assert!(legacy.material().nonces().rtsp_host.reserve(1).unwrap() >= 10);
+		assert_eq!(ledger.reserve_rtsp_key(&reused), Err(RtspKeyError::Reused));
+		let fresh = SessionKeyData::new(RemoteInputKey::from_bytes([0x43; 16]), RemoteInputKeyId::new(1))
+			.with_rtsp_encryption(true);
+		assert!(matches!(
+			ledger.publish_admitted(fresh.clone()),
+			Err(RtspKeyError::NotReserved)
+		));
+		ledger.reserve_rtsp_key(&fresh).unwrap();
+		let fresh = ledger.publish(fresh);
+		assert!(fresh.material().nonces().rtsp_client.accept(1).is_ok());
+	}
+
+	#[test]
+	fn encrypted_rtsp_history_fails_closed_at_capacity() {
+		let mut ledger = KeyLedger::default();
+		for index in 0..MAX_RTSP_KEY_HISTORY {
+			let mut bytes = [0; 16];
+			bytes[..8].copy_from_slice(&(index as u64).to_le_bytes());
+			let data = SessionKeyData::new(RemoteInputKey::from_bytes(bytes), RemoteInputKeyId::new(0))
+				.with_rtsp_encryption(true);
+			ledger.reserve_rtsp_key(&data).unwrap();
+		}
+		let fresh = SessionKeyData::new(RemoteInputKey::from_bytes([0xff; 16]), RemoteInputKeyId::new(0));
+		assert_eq!(
+			ledger.reserve_rtsp_key(&fresh.clone().with_rtsp_encryption(true)),
+			Err(RtspKeyError::HistoryFull)
+		);
+		let reused = SessionKeyData::new(RemoteInputKey::from_bytes([0; 16]), RemoteInputKeyId::new(1))
+			.with_rtsp_encryption(true);
+		assert_eq!(ledger.reserve_rtsp_key(&reused), Err(RtspKeyError::Reused));
+		// Legacy sessions remain possible when their configured policy permits it.
+		assert!(ledger.reserve_rtsp_key(&fresh).is_ok());
+		assert!(!ledger.publish(fresh).rtsp_encrypted);
+		assert_eq!(ledger.rtsp_history.len(), MAX_RTSP_KEY_HISTORY);
 	}
 }

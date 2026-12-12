@@ -14,9 +14,9 @@
 //! (`session::browser`). Its endpoint is the browser's WebTransport link, which
 //! the web interface authenticated, so it admits no network peer at all.
 //!
-//! Neither identifier is cryptographic: RTSP is plaintext, so an on-path
-//! observer can learn them. Control messages are additionally authenticated by
-//! AES-GCM with the HTTPS-delivered session key (see the control stream).
+//! Neither identifier is cryptographic: legacy plaintext RTSP exposes them to
+//! an on-path observer. Encrypted RTSP and control messages are authenticated
+//! by AES-GCM with the HTTPS-delivered session key.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;

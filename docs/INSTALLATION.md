@@ -272,8 +272,10 @@ and client settings. The NixOS module's `openFirewall` opens the streaming
 ports on every interface and does not open the microphone port; see
 [NixOS](NIXOS.md#install-and-configure).
 
-The stream is not fully encrypted. Never forward these ports from the
-internet; use a VPN for remote play.
+The default streaming policy permits unencrypted media. The LAN/WAN encryption
+options are documented in [Configuration](CONFIGURATION.md#stream); mode `2`
+requires encrypted RTSP, audio and video for the matching peer addresses.
+Keep the listeners on a trusted network and use a VPN for remote play.
 
 ## Upgrades and configuration
 

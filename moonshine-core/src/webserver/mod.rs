@@ -31,6 +31,7 @@ use crate::{
 		application::SessionMode,
 		failure::{Problem, SessionFailure},
 		frame_limit::{FrameLimitConfig, FrameLimitMode},
+		keys::RtspKeyError,
 		manager::{LiveBitrateRefusal, SessionManager},
 		negotiation::{self, DisplayMode},
 		stream::video::rate::{RateState, RateUpdate},
@@ -95,6 +96,7 @@ pub struct Webserver {
 	probe_slots: std::sync::Arc<tokio::sync::Semaphore>,
 	name: String,
 	rtsp_port: u16,
+	encryption_policy: crate::session::stream::encryption::EncryptionPolicy,
 	webserver_config: WebserverConfig,
 	/// The application catalog. Each request reads the snapshot current when
 	/// it starts; a refresh never changes a request (or a session) in flight.
@@ -149,6 +151,7 @@ impl Webserver {
 		name: String,
 		address: String,
 		rtsp_port: u16,
+		encryption_policy: crate::session::stream::encryption::EncryptionPolicy,
 		webserver_config: WebserverConfig,
 		library: Library,
 		supported_codecs: u32,
@@ -165,6 +168,7 @@ impl Webserver {
 			probe_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
 			name,
 			rtsp_port,
+			encryption_policy,
 			webserver_config,
 			library,
 			unique_id,
@@ -824,6 +828,48 @@ impl Webserver {
 		xml_error(503, &failure.client_message())
 	}
 
+	/// Sunshine uses encrypted RTSP whenever the client advertises corever >= 1,
+	/// independently of the audio/video policy. Mandatory mode rejects legacy
+	/// clients before launching an app, changing keys or replacing a session.
+	fn rtsp_encryption(&self, params: &HashMap<String, String>, peer: SocketAddr) -> Result<bool, (u16, &'static str)> {
+		use crate::session::stream::encryption::EncryptionMode;
+		let corever = params
+			.get("corever")
+			.map(|value| value.parse::<u32>())
+			.transpose()
+			.map_err(|_| (400, "Invalid corever in launch/resume request"))?
+			.unwrap_or(0);
+		let encrypted = corever >= 1;
+		if !encrypted && self.encryption_policy.mode_for(peer.ip()) == EncryptionMode::Mandatory {
+			return Err((
+				403,
+				"Encryption is mandatory for this host but unsupported by the client",
+			));
+		}
+		Ok(encrypted)
+	}
+
+	/// Admission is independent of the media policy: even a LAN mode-0
+	/// client negotiating encrypted RTSP must supply a fresh key.
+	async fn reserve_rtsp_key(&self, keys: &SessionKeyData) -> Result<(), (u16, &'static str)> {
+		self.session_manager
+			.reserve_rtsp_key(keys)
+			.await
+			.map_err(|error| match error {
+				RtspKeyError::Reused => (
+					400,
+					"Encrypted RTSP requires a fresh session key; reconnect with a new key",
+				),
+				RtspKeyError::NotReserved => (500, "Internal encrypted RTSP key admission error"),
+				RtspKeyError::HistoryFull => {
+					tracing::warn!(
+						"Encrypted RTSP key history is full; restart Pyroshine before accepting more encrypted handshakes"
+					);
+					(503, "Encrypted RTSP key history is full; restart the host service")
+				},
+			})
+	}
+
 	async fn launch(
 		&self,
 		mut params: HashMap<String, String>,
@@ -870,8 +916,12 @@ impl Webserver {
 			},
 		};
 
+		let encrypted_rtsp = match self.rtsp_encryption(&params, peer_address) {
+			Ok(encrypted) => encrypted,
+			Err((code, message)) => return xml_error(code, message),
+		};
 		let keys = match request_keys(&mut params, "launch") {
-			Ok(keys) => keys,
+			Ok(keys) => keys.with_rtsp_encryption(encrypted_rtsp),
 			Err(message) => {
 				tracing::warn!("{message}");
 				return xml_error(400, &message);
@@ -921,7 +971,7 @@ impl Webserver {
 		// by repeating the request (Vibepollo's protocol, which Nightjar follows
 		// instead of cancelling first). Other clients cancel first and never
 		// reach this; without confirmation the launch reports the session.
-		if let Some(running) = self.session_manager.session_view().await
+		let replacement = if let Some(running) = self.session_manager.session_view().await
 			&& running.application_id != application_id
 			&& let Some(client) = client_identity.as_deref()
 		{
@@ -939,17 +989,23 @@ impl Webserver {
 				);
 				return xml_error(410, REPLACEMENT_CONFIRMATION);
 			}
+			Some(running.application_id)
+		} else {
+			None
+		};
+
+		// Do not consume a key on the initial replacement prompt. Once the
+		// request is complete, reject stale keys before stopping the old app.
+		if let Err((code, message)) = self.reserve_rtsp_key(&keys).await {
+			return xml_error(code, message);
+		}
+		if let Some(running) = replacement {
 			tracing::info!(
-				running = running.application_id,
+				running,
 				requested = application_id,
 				"Client confirmed replacing the running application"
 			);
-			if self
-				.session_manager
-				.stop_session_if_application(running.application_id)
-				.await
-				.is_err()
-			{
+			if self.session_manager.stop_session_if_application(running).await.is_err() {
 				return xml_error(503, "Failed to stop the running application");
 			}
 		}
@@ -1016,8 +1072,9 @@ impl Webserver {
 		let mut response = "<root status_code=\"200\">".to_string();
 		response += "<gamesession>1</gamesession>";
 		if let Some(addr) = local_address {
+			let scheme = if encrypted_rtsp { "rtspenc" } else { "rtsp" };
 			response += &format!(
-				"<sessionUrl0>rtsp://{}:{}</sessionUrl0>",
+				"<sessionUrl0>{scheme}://{}:{}</sessionUrl0>",
 				rtsp_host(addr.ip()),
 				self.rtsp_port
 			);
@@ -1041,8 +1098,12 @@ impl Webserver {
 	) -> Response<Full<Bytes>> {
 		// The whole request is validated before the session manager publishes
 		// keys or rotates authorization, so a malformed resume changes nothing.
+		let encrypted_rtsp = match self.rtsp_encryption(&params, peer_address) {
+			Ok(encrypted) => encrypted,
+			Err((code, message)) => return xml_error(code, message),
+		};
 		let keys = match request_keys(&mut params, "resume") {
-			Ok(keys) => keys,
+			Ok(keys) => keys.with_rtsp_encryption(encrypted_rtsp),
 			Err(message) => {
 				tracing::warn!("{message}");
 				return xml_error(400, &message);
@@ -1084,6 +1145,10 @@ impl Webserver {
 			Err(error) => return xml_error(400, &format!("Invalid clientVrrRequested in resume request: {error}.")),
 		}
 
+		// Complete admission before rotating the current authorization or keys.
+		if let Err((code, message)) = self.reserve_rtsp_key(&keys).await {
+			return xml_error(code, message);
+		}
 		match self
 			.session_manager
 			.resume_session(keys, resume_request, peer_address.ip())
@@ -1099,8 +1164,9 @@ impl Webserver {
 
 		let mut response = "<root status_code=\"200\">".to_string();
 		if let Some(addr) = local_address {
+			let scheme = if encrypted_rtsp { "rtspenc" } else { "rtsp" };
 			response += &format!(
-				"<sessionUrl0>rtsp://{}:{}</sessionUrl0>",
+				"<sessionUrl0>{scheme}://{}:{}</sessionUrl0>",
 				rtsp_host(addr.ip()),
 				self.rtsp_port
 			);

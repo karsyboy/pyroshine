@@ -113,6 +113,7 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 		probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
 		name: "ProbeTest".into(),
 		rtsp_port: 1,
+		encryption_policy: Default::default(),
 		webserver_config: WebserverConfig {
 			certificate: host_cert.clone(),
 			private_key: host_key.clone(),
@@ -235,6 +236,7 @@ impl Fixture {
 			probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
 			name: "ProbeTest".into(),
 			rtsp_port: 1,
+			encryption_policy: Default::default(),
 			webserver_config: WebserverConfig {
 				certificate: host_cert.clone(),
 				private_key: host_key.clone(),

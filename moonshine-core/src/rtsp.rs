@@ -33,11 +33,14 @@ use crate::session::stream::audio::AudioQuality;
 use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::control::ControlStreamConfig;
+use crate::session::stream::encryption::{EncryptionMode, EncryptionPolicy};
 use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::VideoStreamConfig;
 use crate::session::stream::video::VideoStreamContext;
 use crate::session::stream::video::{BitDepth, ColorRange, NegotiatedVideoFormat, VideoChromaSampling, VideoCodec};
+
+mod secure;
 
 #[repr(u8)]
 enum ServerCapabilities {
@@ -84,6 +87,7 @@ impl Default for RtspLimits {
 pub struct RtspServer {
 	address: String,
 	rtsp_port: u16,
+	encryption_policy: EncryptionPolicy,
 	video_config: VideoStreamConfig,
 	audio_config: AudioStreamConfig,
 	control_config: ControlStreamConfig,
@@ -97,6 +101,7 @@ impl RtspServer {
 	pub fn new(
 		address: String,
 		rtsp_port: u16,
+		encryption_policy: EncryptionPolicy,
 		video_config: VideoStreamConfig,
 		audio_config: AudioStreamConfig,
 		control_config: ControlStreamConfig,
@@ -107,6 +112,7 @@ impl RtspServer {
 		let server = Self {
 			address,
 			rtsp_port,
+			encryption_policy,
 			video_config: video_config.clone(),
 			audio_config: audio_config.clone(),
 			control_config: control_config.clone(),
@@ -151,6 +157,7 @@ impl RtspServer {
 		Self {
 			address: "127.0.0.1".into(),
 			rtsp_port: 0,
+			encryption_policy: Default::default(),
 			video_config: Default::default(),
 			audio_config: Default::default(),
 			control_config: Default::default(),
@@ -183,9 +190,9 @@ impl RtspServer {
 		ServerCapabilities::PenTouchEvents as u8 | ServerCapabilities::ControllerTouchEvents as u8
 	}
 
-	fn encryption_flags_supported(&self) -> u8 {
+	fn encryption_flags_supported(&self, mode: EncryptionMode) -> u8 {
 		let mut flags = EncryptionFlags::ControlV2 as u8 | EncryptionFlags::Audio as u8;
-		if self.video_config.encrypt {
+		if mode != EncryptionMode::Never {
 			flags |= EncryptionFlags::Video as u8;
 		}
 		if self.audio_config.microphone {
@@ -194,8 +201,21 @@ impl RtspServer {
 		flags
 	}
 
-	#[allow(clippy::result_unit_err)]
+	fn encryption_flags_requested(mode: EncryptionMode) -> u8 {
+		let mut flags = EncryptionFlags::ControlV2 as u8;
+		if mode == EncryptionMode::Mandatory {
+			flags |= EncryptionFlags::Video as u8 | EncryptionFlags::Audio as u8;
+		}
+		flags
+	}
+
+	/// Local description, retained for callers that do not have a peer address.
 	pub fn description(&self) -> String {
+		self.description_for(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+	}
+
+	fn description_for(&self, peer: IpAddr) -> String {
+		let mode = self.encryption_policy.mode_for(peer);
 		// This is a very simple SDP description, the minimal that Moonlight requires.
 		// TODO: Fill this based on server settings.
 		// TODO: Use:
@@ -209,7 +229,11 @@ impl RtspServer {
 		result.push_str(&format!("a=x-ss-general.featureFlags:{}\r\n", self.capabilities()));
 		result.push_str(&format!(
 			"a=x-ss-general.encryptionSupported:{}\r\n",
-			self.encryption_flags_supported()
+			self.encryption_flags_supported(mode)
+		));
+		result.push_str(&format!(
+			"a=x-ss-general.encryptionRequested:{}\r\n",
+			Self::encryption_flags_requested(mode)
 		));
 		result.push_str("sprop-parameter-sets=AAAAAU\r\n");
 		result.push_str("a=x-nv-video[0].refPicInvalidation:1\r\n");
@@ -369,8 +393,9 @@ impl RtspServer {
 		&self,
 		request: &rtsp_types::Request<Vec<u8>>,
 		cseq: i32,
+		grant: &StreamAuthorization,
 	) -> rtsp_types::Response<Vec<u8>> {
-		let description = self.description();
+		let description = self.description_for(grant.client_ip());
 		tracing::debug!("SDP session data: \n{}", description.trim());
 		rtsp_types::Response::builder(request.version(), rtsp_types::StatusCode::Ok)
 			.header(headers::CSEQ, cseq.to_string())
@@ -429,12 +454,30 @@ impl RtspServer {
 				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
 			},
 		};
-		// Parse the client's encryption flags from the ANNOUNCE SDP. The packet
-		// size cap depends on whether video carries the encryption prefix.
-		let client_encryption_flags: u8 =
-			get_optional_sdp_attribute(&sdp_session, "x-ss-general.encryptionEnabled").unwrap_or(0);
-		let encrypt_video = self.video_config.encrypt && (client_encryption_flags & EncryptionFlags::Video as u8 != 0);
-		if self.audio_config.microphone && client_encryption_flags & EncryptionFlags::Microphone as u8 != 0 {
+		// The current authorized generation's address selects the policy. Reject
+		// malformed or duplicate encryption attributes instead of silently falling back.
+		let client_encryption_flags: u32 = match unique_sdp_attribute(&sdp_session, "x-ss-general.encryptionEnabled") {
+			Ok(None) => 0,
+			Ok(Some(value)) => match value.parse() {
+				Ok(flags) => flags,
+				Err(_) => return bad_request(cseq, request.version(), "Invalid encryption flags"),
+			},
+			Err(reason) => return bad_request(cseq, request.version(), reason),
+		};
+		let mode = self.encryption_policy.mode_for(grant.client_ip());
+		let encrypt_video =
+			mode != EncryptionMode::Never && client_encryption_flags & EncryptionFlags::Video as u32 != 0;
+		let encrypt_audio = client_encryption_flags & EncryptionFlags::Audio as u32 != 0;
+		if mode == EncryptionMode::Mandatory && !(encrypt_video && encrypt_audio) {
+			self.report_rejection(
+				"encryption_required",
+				"The client did not negotiate mandatory audio and video encryption.",
+				"Use a client that supports Sunshine encryption.",
+			);
+			return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::Forbidden);
+		}
+		tracing::info!(peer = %grant.client_ip(), ?mode, encrypt_video, encrypt_audio, "Negotiated stream encryption");
+		if self.audio_config.microphone && client_encryption_flags & EncryptionFlags::Microphone as u32 != 0 {
 			tracing::info!("The client will send its microphone (encrypted)");
 		}
 		let packet_size = self
@@ -808,7 +851,7 @@ impl RtspServer {
 			packet_duration_ms: packet_duration,
 			qos: audio_qos_type != "0",
 			audio_config,
-			encrypt_audio: client_encryption_flags & EncryptionFlags::Audio as u8 != 0,
+			encrypt_audio,
 		};
 
 		let client_features: u32 = get_optional_sdp_attribute(&sdp_session, "x-ml-general.featureFlags").unwrap_or(0);
@@ -857,19 +900,25 @@ impl RtspServer {
 	}
 
 	async fn handle_connection(&self, mut connection: TcpStream, address: SocketAddr) -> Result<(), ()> {
-		// Gate RTSP access: only the client that authenticated the current
-		// /launch or /resume generation may negotiate. The grant ties every
-		// ANNOUNCE/PLAY to that generation; a later resume invalidates it.
-		let Some(grant) = self.session_manager.authorize_stream(canonical_ip(address.ip())).await else {
+		// Gate RTSP access and snapshot the matching key generation atomically.
+		let Some((grant, rtsp_keys)) = self.session_manager.authorize_rtsp(canonical_ip(address.ip())).await else {
 			tracing::warn!(
 				"Rejected RTSP connection from {}: no session authorized for this client",
 				address
 			);
 			return Ok(());
 		};
-
-		let request = match tokio::time::timeout(self.limits.request_timeout, read_rtsp_request(&mut connection)).await
-		{
+		if rtsp_keys.is_none() && self.encryption_policy.mode_for(grant.client_ip()) == EncryptionMode::Mandatory {
+			tracing::warn!(%address, "Rejected plaintext RTSP under mandatory encryption policy");
+			return Err(());
+		}
+		let read = async {
+			match &rtsp_keys {
+				Some(keys) => secure::read(&mut connection, keys).await,
+				None => read_rtsp_request(&mut connection).await,
+			}
+		};
+		let request = match tokio::time::timeout(self.limits.request_timeout, read).await {
 			Ok(Ok(request)) => request,
 			Ok(Err(error)) => {
 				tracing::warn!(%address, ?error, "Rejected RTSP request");
@@ -881,7 +930,6 @@ impl RtspServer {
 			},
 		};
 		let request = normalize_request_target(request);
-		tracing::trace!("Request: {}", String::from_utf8_lossy(&request));
 
 		let message = match rtsp_types::Message::parse(&request) {
 			Ok((message, _consumed)) => message,
@@ -904,7 +952,7 @@ impl RtspServer {
 
 				match request.method() {
 					Method::Announce => self.handle_announce_request(request, cseq, &grant).await,
-					Method::Describe => self.handle_describe_request(request, cseq).await,
+					Method::Describe => self.handle_describe_request(request, cseq, &grant).await,
 					Method::Options => self.handle_options_request(request, cseq),
 					Method::Setup => self.handle_setup_request(request, cseq, &grant),
 					Method::Play => self.handle_play_request(request, cseq, &grant).await,
@@ -920,13 +968,17 @@ impl RtspServer {
 			},
 		};
 
-		tracing::debug!("Sending RTSP response");
-		tracing::trace!("{:#?}", response);
+		tracing::debug!(encrypted = rtsp_keys.is_some(), "Sending RTSP response");
 
 		let mut buffer = Vec::new();
 		response
 			.write(&mut buffer)
 			.map_err(|e| tracing::warn!("Failed to serialize RTSP response: {}", e))?;
+
+		if let Some(keys) = &rtsp_keys {
+			buffer =
+				secure::seal(&buffer, keys).map_err(|error| tracing::warn!(?error, "Failed to seal RTSP response"))?;
+		}
 
 		let respond = async {
 			connection.write_all(&buffer).await?;
@@ -960,6 +1012,10 @@ enum RtspRequestError {
 	HeaderTooLarge,
 	BodyTooLarge,
 	InvalidContentLength,
+	InvalidEncryptedFrame,
+	AuthenticationFailed,
+	Replay,
+	NonceExhausted,
 	Io(std::io::ErrorKind),
 }
 
@@ -1389,6 +1445,36 @@ mod tests {
 			)
 		}
 
+		#[tokio::test]
+		async fn mandatory_policy_requires_audio_and_video_on_announce() {
+			let shutdown = ShutdownManager::new();
+			let manager = SessionManager::for_test(shutdown.clone());
+			let grant = manager.authorize_client_for_test("8.8.8.8".parse().unwrap()).await;
+			let mut server = RtspServer::for_test(manager, RtspLimits::default());
+			server.supported_codecs = CODEC_HEVC;
+			server.encryption_policy = EncryptionPolicy::new(0, 2);
+			server.audio_config.microphone = false;
+			let lan = server.description_for("192.168.1.2".parse().unwrap());
+			let wan = server.description_for(grant.client_ip());
+			assert!(lan.contains("a=x-ss-general.encryptionSupported:5\r\n"));
+			assert!(lan.contains("a=x-ss-general.encryptionRequested:1\r\n"));
+			assert!(wan.contains("a=x-ss-general.encryptionSupported:7\r\n"));
+			assert!(wan.contains("a=x-ss-general.encryptionRequested:7\r\n"));
+			for flags in ["0", "1", "3", "5"] {
+				let (status, _) = announce(&server, &grant, sdp(&[("x-ss-general.encryptionEnabled", flags)])).await;
+				assert_eq!(status, 403, "{flags}");
+			}
+			for flags in ["", "not-a-number"] {
+				let (status, _) = announce(&server, &grant, sdp(&[("x-ss-general.encryptionEnabled", flags)])).await;
+				assert_eq!(status, 400, "{flags}");
+			}
+			let duplicate = sdp(&[]) + "a=x-ss-general.encryptionEnabled:7\r\n";
+			assert_eq!(announce(&server, &grant, duplicate).await.0, 400);
+			// Full encryption passes negotiation and reaches the test manager (no live session).
+			assert_eq!(announce(&server, &grant, sdp(&[])).await.0, 500);
+			shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+		}
+
 		/// Nightjar asks for PyroWave in limited range unless its *full range*
 		/// setting is on, and converts with that setting rather than the
 		/// bitstream header, so the host encodes the requested range.
@@ -1422,7 +1508,7 @@ mod tests {
 			let grant = manager.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
 			let mut server = RtspServer::for_test(manager, RtspLimits::default());
 			server.supported_codecs = CODEC_HEVC;
-			server.video_config.encrypt = true;
+			server.encryption_policy = EncryptionPolicy::new(1, 1);
 
 			// Valid requests pass validation and reach the manager, which refuses
 			// them only because no session was launched (500, not 400).
@@ -1522,7 +1608,7 @@ mod tests {
 			let grant = manager.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
 			let mut server = RtspServer::for_test(manager, RtspLimits::default());
 			server.supported_codecs = CODEC_HEVC;
-			server.video_config.encrypt = true;
+			server.encryption_policy = EncryptionPolicy::new(1, 1);
 			let corpus = [
 				sdp(&[]),
 				sdp(&[
@@ -1664,7 +1750,7 @@ mod tests {
 				.find("m=audio 48123 RTP/AVP 96\r\n")
 				.expect("the port is offered");
 			assert!(description[offer..].contains("a=rtpmap:96 opus/48000/1\r\n"));
-			let supported = server.encryption_flags_supported();
+			let supported = server.encryption_flags_supported(EncryptionMode::Never);
 			assert_ne!(supported & EncryptionFlags::Microphone as u8, 0);
 			let response = setup(&server);
 			assert_eq!(response.status(), rtsp_types::StatusCode::Ok);
@@ -1677,7 +1763,7 @@ mod tests {
 			let description = server.description();
 			assert!(!description.contains("m=audio") && !description.contains("opus/48000/1"));
 			assert_eq!(
-				server.encryption_flags_supported() & EncryptionFlags::Microphone as u8,
+				server.encryption_flags_supported(EncryptionMode::Never) & EncryptionFlags::Microphone as u8,
 				0
 			);
 			assert_eq!(setup(&server).status(), rtsp_types::StatusCode::BadRequest);

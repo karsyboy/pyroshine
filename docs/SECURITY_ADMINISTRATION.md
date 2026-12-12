@@ -13,6 +13,45 @@ itself. Keep streaming on a trusted LAN/VPN.
 The GameStream listeners offer no approval route: the former host-local
 `/pin` page answers 410, because any local user or process could use it.
 
+## Stream encryption
+
+The [LAN/WAN policies](CONFIGURATION.md#stream) select the media encryption
+requirements from the actual peer IP of each authenticated GameStream
+`/launch` or `/resume`. By default LAN video encryption is not advertised
+(mode `0`), and WAN media encryption is opportunistic (mode `1`). Mode `2`
+requires encrypted RTSP and negotiated encryption of both audio and video.
+Clients that advertise encrypted RTSP use it in every mode, even when video
+is not encrypted. The browser streaming and management transports have their
+own security mechanisms and are not governed by these settings.
+
+Encrypted RTSP authenticates requests and replies using AES-128-GCM and
+separate client and host nonce domains. Incoming authenticated counters must
+increase strictly within a handshake. The HTTPS boundary reserves each
+session key for one encrypted RTSP handshake; publication consumes that
+reservation exactly once. Repeating a launch or resume with an already
+admitted key is rejected, even if the key ID changed. The initial application
+replacement confirmation prompt does not consume a key. After admission, a
+failed or abandoned attempt still requires a fresh key for a retry.
+
+The manager retains a bounded history of 65,536 encrypted RTSP key
+fingerprints (not key bytes), independent of the host nonce ledger's eviction.
+Once full, new encrypted handshakes fail closed until the service is restarted;
+no old fingerprint is discarded to admit a new one. Legacy plaintext RTSP
+requests do not consume this history, but remain subject to the configured
+policy. This history and the nonce counters are in memory, not persisted
+across service restarts. Clients must generate fresh random session keys.
+
+**Do not expose Pyroshine directly to the public internet.** Encryption is an
+additional layer of protection, not an assurance that the network-facing
+service is safe against untrusted peers. Initial discovery and pairing use
+HTTP; the UDP discovery protocol and media headers are not entirely
+cryptographically authenticated, and audio encryption uses CBC rather than
+an authenticated encryption mode. The policy does not eliminate denial of
+service or parser risks. NAT and VPNs may also change how a peer is classified:
+LAN/WAN classification is a policy selector, not a trust or authorization
+check. Use a trusted LAN or VPN and restrict the GameStream listeners by
+firewall. Do not forward the separate management listener to the internet.
+
 ## Web management
 
 The [web interface](MANAGEMENT.md) has its own listener (default
