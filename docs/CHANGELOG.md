@@ -20,6 +20,7 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Fixed
 
+- Fixed steady memory growth during long XWayland gaming sessions caused by registering the same window cleanup callback on every frame.
 - Long video sessions keep streaming when the packet counter wraps on builds with integer overflow checks enabled.
 - Cursors and Steam notifications now use color-managed composition when a Wine game declares HDR on a child surface or the cursor uses a different color space. Scaled Steam notifications also keep their intended size and position.
 - HDR selection now follows the actual size and position of scaled windows. Switching between HDR and SDR redraws the whole scene so unchanged areas keep the right colors.

@@ -36,7 +36,9 @@ use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::xdg_activation::{
 	XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
 };
-use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
+use smithay::wayland::xwayland_shell::{
+	XWAYLAND_SHELL_ROLE, XWaylandShellCachedState, XWaylandShellHandler, XWaylandShellState,
+};
 use smithay::xwayland::xwm::{Reorder, ResizeEdge, XwmId};
 use smithay::xwayland::{X11Surface, X11Wm, XwmHandler};
 
@@ -423,6 +425,28 @@ impl ShmHandler for MoonshineCompositor {
 
 // -- Compositor Handler --
 
+// xwayland_surface_v1.set_serial is a one-time request per wl_surface.
+// Smithay 0ff0098 copies it into current state but also leaves it pending,
+// registering another destruction hook on every subsequent buffer commit.
+// Keep the applied serial for X11Relatable even when a later commit merges
+// an empty pending state. The XWM's lookup for a late X11 message stays intact.
+struct XWaylandSerial(u64);
+
+fn finish_xwayland_serial(
+	cache: &mut smithay::wayland::compositor::CachedState<XWaylandShellCachedState>,
+	data: &smithay::utils::user_data::UserDataMap,
+) {
+	if let Some(serial) = cache.current().serial {
+		data.get_or_insert(|| XWaylandSerial(serial));
+		// A blocked commit can still be waiting for its buffer fence.
+		if cache.pending().serial == Some(serial) {
+			cache.pending().serial = None;
+		}
+	} else if let Some(serial) = data.get::<XWaylandSerial>() {
+		cache.current().serial = Some(serial.0);
+	}
+}
+
 /// Whether this commit applies a new or removed buffer anywhere in the
 /// surface tree (including synchronized subsurfaces applied with their
 /// parent). Must run before `on_commit_buffer_handler` consumes the buffers.
@@ -527,6 +551,15 @@ impl CompositorHandler for MoonshineCompositor {
 	}
 
 	fn commit(&mut self, surface: &WlSurface) {
+		smithay::wayland::compositor::with_states(surface, |states| {
+			if states.role == Some(XWAYLAND_SHELL_ROLE) {
+				finish_xwayland_serial(
+					&mut states.cached_state.get::<XWaylandShellCachedState>(),
+					&states.data_map,
+				);
+			}
+		});
+
 		// Mark the screen as dirty so the next timer tick renders and sends a frame.
 		self.screen_dirty = true;
 		self.commit_generation = self.commit_generation.wrapping_add(1);
@@ -3283,6 +3316,35 @@ impl XwmHandler for MoonshineCompositor {
 #[cfg(test)]
 mod tests {
 	use super::OutputSizeNudge;
+
+	#[test]
+	fn xwayland_serial_is_consumed_once_and_stays_available_for_window_matching() {
+		use smithay::reexports::wayland_server::Display;
+		use smithay::wayland::compositor::{Cacheable, CachedState};
+
+		let display = Display::<()>::new().unwrap();
+		let handle = display.handle();
+		for serial in [1, u64::MAX] {
+			let data = smithay::utils::user_data::UserDataMap::new();
+			let mut cache = CachedState::<super::XWaylandShellCachedState>::default();
+			cache.pending().serial = Some(serial);
+			// An older commit finishes while the one carrying the serial is blocked.
+			super::finish_xwayland_serial(&mut cache, &data);
+			assert_eq!(cache.pending().serial, Some(serial));
+			assert_eq!(cache.current().serial, None);
+			let mut requests = 0;
+			for _ in 0..10_000 {
+				if cache.pending().serial.is_some() {
+					requests += 1;
+				}
+				let committed = cache.pending().commit(&handle);
+				committed.merge_into(cache.current(), &handle);
+				super::finish_xwayland_serial(&mut cache, &data);
+				assert_eq!(cache.current().serial, Some(serial));
+			}
+			assert_eq!(requests, 1);
+		}
+	}
 
 	#[test]
 	fn smaller_native_toplevels_are_centered_and_larger_ones_stay_at_the_origin() {
