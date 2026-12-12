@@ -443,6 +443,13 @@ pub(crate) struct ShardBuf {
 	shard_count: usize,
 }
 
+const PARALLEL_PARITY_BYTES: usize = 1_000_000;
+
+enum RowSchedule<'a> {
+	Serial,
+	Parallel(Option<&'a rayon::ThreadPool>),
+}
+
 impl ShardBuf {
 	/// Allocate a zeroed buffer for `shard_count` shards of `data_size` bytes
 	/// each, with `prefix_size` bytes reserved before each shard.
@@ -540,9 +547,50 @@ impl ShardBuf {
 		&mut self.data[start..start + self.prefix_size]
 	}
 
+	/// All blocks except the last have the same layout. When the blocks
+	/// divide evenly among workers, join the pool just once per frame.
+	/// A minimum parity request can round up differently in the last block,
+	/// so check that it fits the chunk before splitting the frame.
+	pub(super) fn encode_frame_parity(
+		&mut self,
+		blocks: &[super::packetizer::FecBlock],
+		pool: Option<&rayon::ThreadPool>,
+	) {
+		use rayon::prelude::*;
+
+		let first = blocks[0];
+		let stride = self.stride;
+		let prefix = self.prefix_size;
+		let frame = &mut self.data[..self.frame_len];
+		if let Some(pool) = pool
+			&& blocks.len() > 1
+			&& blocks.len().is_multiple_of(pool.current_num_threads())
+			&& first.parity * first.data * self.data_size > PARALLEL_PARITY_BYTES
+			&& blocks[blocks.len() - 1].shard_count() <= first.shard_count()
+		{
+			pool.install(|| {
+				frame
+					.par_chunks_mut(first.shard_count() * stride)
+					.zip_eq(blocks)
+					.for_each(|(bytes, block)| {
+						Self::encode_block(bytes, stride, prefix, block.data, RowSchedule::Serial);
+					});
+			});
+			return;
+		}
+		let mut remaining = frame;
+		for block in blocks {
+			let (bytes, rest) = remaining.split_at_mut(block.shard_count() * stride);
+			if block.parity > 0 {
+				Self::encode_block(bytes, stride, prefix, block.data, RowSchedule::Parallel(pool));
+			}
+			remaining = rest;
+		}
+	}
+
 	/// Compute Moonlight's Cauchy parity rows directly in the selected block.
 	/// Data rows are the identity, so the sender needs no per-layout matrix.
-	pub(super) fn encode_parity(&mut self, data_shards: usize, pool: Option<&rayon::ThreadPool>) {
+	fn encode_block(block: &mut [u8], stride: usize, prefix: usize, data_shards: usize, schedule: RowSchedule<'_>) {
 		use fec_rs::galois;
 		use rayon::prelude::*;
 		use std::sync::LazyLock;
@@ -550,15 +598,13 @@ impl ShardBuf {
 		static INVERSE: LazyLock<[u8; 256]> =
 			LazyLock::new(|| std::array::from_fn(|i| if i == 0 { 0 } else { galois::div(1, i as u8) }));
 
-		debug_assert!(data_shards > 0 && data_shards < self.shard_count);
-		debug_assert!(self.shard_count <= super::packetizer::MAX_SHARDS);
-		let stride = self.stride;
-		let prefix = self.prefix_size;
-		let start = self.block_start * stride;
-		let block = &mut self.data[start..start + self.shard_count * stride];
+		let shard_count = block.len() / stride;
+		debug_assert!(data_shards > 0 && data_shards < shard_count);
+		debug_assert!(shard_count <= super::packetizer::MAX_SHARDS);
+		let data_size = stride - prefix;
 		let (data, parity) = block.split_at_mut(data_shards * stride);
 		let (first, rest) = data.split_at(stride);
-		let rows = self.shard_count - data_shards;
+		let rows = shard_count - data_shards;
 		let inverse = &*INVERSE;
 		let (mul, mul_xor) = galois::detect_mul_slice();
 		let encode = |(row, slot): (usize, &mut [u8])| {
@@ -578,12 +624,12 @@ impl ShardBuf {
 		};
 
 		// The common 1408-byte payload is eleven complete 128-byte tiles.
-		// Select once per block and leave short final groups to fec-rs.
+		// Keep a short final group on the same vector path as the full groups.
 		#[cfg(not(target_arch = "x86_64"))]
 		let group_rows = 1;
 		#[cfg(target_arch = "x86_64")]
 		let group_rows = if rows >= 4
-			&& self.data_size.is_multiple_of(128)
+			&& data_size.is_multiple_of(128)
 			&& is_x86_feature_detected!("avx512f")
 			&& is_x86_feature_detected!("avx512bw")
 			&& is_x86_feature_detected!("gfni")
@@ -596,25 +642,31 @@ impl ShardBuf {
 		let group = |(index, slots): (usize, &mut [u8])| {
 			let row = index * group_rows;
 			#[cfg(target_arch = "x86_64")]
-			if group_rows == 4 && slots.len() == group_size {
-				// SAFETY: only the feature checks above enable groups of four.
-				unsafe { parity_four(data, slots, stride, prefix, rows, row, inverse) };
+			if group_rows == 4 {
+				// SAFETY: the group size above requires all three CPU features.
+				unsafe {
+					match slots.len() / stride {
+						4 => parity_group::<4>(data, slots, stride, prefix, rows, row, inverse),
+						3 => parity_group::<3>(data, slots, stride, prefix, rows, row, inverse),
+						2 => parity_group::<2>(data, slots, stride, prefix, rows, row, inverse),
+						_ => parity_group::<1>(data, slots, stride, prefix, rows, row, inverse),
+					}
+				}
 				return;
 			}
-			if group_rows == 1 {
-				encode((row, slots));
-			} else {
-				(row..).zip(slots.chunks_exact_mut(stride)).for_each(encode);
-			}
+			encode((row, slots));
 		};
-		if rows <= group_rows || rows * data_shards * self.data_size <= 1_000_000 {
-			parity.chunks_mut(group_size).enumerate().for_each(group);
-		} else {
+		if let RowSchedule::Parallel(pool) = schedule
+			&& rows > group_rows
+			&& rows * data_shards * data_size > PARALLEL_PARITY_BYTES
+		{
 			let mut parallel = || parity.par_chunks_mut(group_size).enumerate().for_each(group);
 			match pool {
 				Some(pool) => pool.install(parallel),
 				None => parallel(),
 			}
+		} else {
+			parity.chunks_mut(group_size).enumerate().for_each(group);
 		}
 	}
 
@@ -647,11 +699,11 @@ impl ShardBuf {
 	}
 }
 
-/// Four independent Cauchy rows share the same input loads. Accumulate
+/// Up to four independent Cauchy rows share the same input loads. Accumulate
 /// 128 bytes per row in registers and write each output byte just once.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,gfni")]
-unsafe fn parity_four(
+unsafe fn parity_group<const N: usize>(
 	data: &[u8],
 	output: &mut [u8],
 	stride: usize,
@@ -664,7 +716,7 @@ unsafe fn parity_four(
 	use std::arch::x86_64::*;
 
 	for offset in (prefix..stride).step_by(128) {
-		let mut acc = [[_mm512_setzero_si512(); 2]; 4];
+		let mut acc = [[_mm512_setzero_si512(); 2]; N];
 		for (column, shard) in (rows..).zip(data.chunks_exact(stride)) {
 			let chunk = &shard[offset..offset + 128];
 			// SAFETY: the checked slice covers both unaligned 64-byte loads.
@@ -755,7 +807,14 @@ mod tests {
 				for (index, input) in expected.iter().take(data).enumerate() {
 					buf.shard_mut(index).copy_from_slice(input);
 				}
-				buf.encode_parity(data, Some(&pool));
+				let stride = buf.stride;
+				ShardBuf::encode_block(
+					&mut buf.data[stride..(count + 1) * stride],
+					stride,
+					prefix,
+					data,
+					RowSchedule::Parallel(Some(&pool)),
+				);
 				for (index, shard) in expected.iter().enumerate() {
 					assert_eq!(buf.shard_mut(index), shard);
 					assert!(buf.prefix_mut(index).iter().all(|&b| b == 0xbd));

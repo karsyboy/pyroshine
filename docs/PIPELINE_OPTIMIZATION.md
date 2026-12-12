@@ -392,17 +392,23 @@ The packetizer computes Moonlight's Reed–Solomon parity directly from a shared
 the coefficient is the inverse of `(parity_count + i) XOR j`. The sender only
 needs these rows, so changing block sizes requires no matrix construction.
 
-On x86-64 with AVX-512F, AVX-512BW and GFNI, shards whose data size is a
-multiple of 128 bytes use groups of four parity rows. Each group reads the
-input once and accumulates 128 bytes per row in registers. The packetizer
-uses fec-rs for partial groups, other shard sizes and other CPUs. Both paths
-exclude encryption prefixes and use the same field coefficients.
+On x86-64 with AVX-512F, AVX-512BW and GFNI, the packetizer groups up to
+four parity rows when a block has at least four rows and the shard data size
+is divisible by 128 bytes. Each group reads the input once and accumulates 128 bytes
+per row in registers, including the final one to three rows of an uneven
+block. Other block shapes and CPUs use fec-rs. Both paths exclude encryption
+prefixes and use the same field coefficients.
 
-Blocks with a single group or row, or at most 1,000,000 bytes of work
-(`data_count × parity_count × shard_bytes`, excluding encryption prefixes)
-run on the packetization thread. Larger blocks split parity rows over the
-stream's own rayon pool of `video-fec-*` threads
-([`fec_threads`](CONFIGURATION.md#streamvideo)): by default a quarter of the
+The packetizer writes the data shards for the whole frame before computing
+parity. When multiple large blocks divide evenly among the workers and the
+last block fits the same stride, the pool processes disjoint blocks in one
+pass. Otherwise the packetizer processes each block in order and splits
+large blocks across workers by parity row. A single row group or a block
+with at most 1,000,000 bytes of work (`data_count × parity_count × shard_bytes`,
+excluding encryption prefixes) needs no separate pool dispatch.
+
+The stream's rayon pool of `video-fec-*` threads
+([`fec_threads`](CONFIGURATION.md#streamvideo)) defaults to a quarter of the
 host's hardware threads as `available_parallelism` reports them (CPU affinity
 and cgroup quotas included), at least one and at most four. The threads end
 with the stream. Rayon's global pool would use one thread per CPU, wake all of

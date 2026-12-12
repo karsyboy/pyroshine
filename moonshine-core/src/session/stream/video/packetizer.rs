@@ -36,10 +36,9 @@ pub(crate) fn fec_threads_for(configured: usize, host_threads: usize) -> usize {
 
 /// The FEC thread pool of one video stream.
 ///
-/// The packetizer splits a large block's parity rows over rayon (every protected 4K
-/// PyroWave block). Rayon's global pool has one thread per CPU, and all of them
-/// woke for every block: ~19,000 wakeups/s at 4K120 on a 16-thread CPU,
-/// competing with the game's own threads, and they lived for the whole process.
+/// The packetizer splits parity work across blocks or rows. Rayon's global
+/// pool woke every CPU for each block, about 19,000 wakeups/s at 4K120
+/// on a 16-thread CPU. Those threads competed with the game and lived for the whole process.
 /// A small named pool keeps the parallel speedup without that fan-out, and its
 /// threads end with the stream. `None` (the pool could not start) computes on
 /// the global pool.
@@ -401,15 +400,20 @@ impl Packetizer {
 
 		// Plan all block capacities before allocating; FEC and encryption operate
 		// on disjoint views of this single pooled, sender-owned frame buffer.
+		let mut plans = [FecBlock::default(); FecBlockLayout::Extended.max_blocks()];
+		let blocks = &mut plans[..nr_blocks];
 		let mut frame_shards = 0;
-		for block in 0..nr_blocks {
-			let data = ((block + 1) * nr_data_shards_per_block).min(nr_data_shards) - block * nr_data_shards_per_block;
-			let parity = if disable_fec {
-				0
+		for (index, block) in blocks.iter_mut().enumerate() {
+			let data = (nr_data_shards - index * nr_data_shards_per_block).min(nr_data_shards_per_block);
+			let (percentage, parity) = if disable_fec {
+				(0, 0)
 			} else {
-				block_fec_parameters(data, fec_percentage, minimum_fec_packets as usize)
-					.ok_or(())?
-					.1
+				block_fec_parameters(data, fec_percentage, minimum_fec_packets as usize).ok_or(())?
+			};
+			*block = FecBlock {
+				data,
+				parity,
+				percentage,
 			};
 			frame_shards += data + parity;
 		}
@@ -419,37 +423,14 @@ impl Packetizer {
 		let mut block_start = 0;
 
 		let total_alloc_us = allocated.elapsed().as_micros();
-		let mut total_data_write_us = 0u128;
-		let mut total_fec_compute_us = 0u128;
-		let mut total_fec_headers_us = 0u128;
-		let mut total_parity_shards = 0usize;
-
-		for block_index in 0..nr_blocks {
+		let t_data_write = Instant::now();
+		let first_sequence = *sequence_number;
+		for (block_index, block) in blocks.iter().enumerate() {
 			let start = block_index * nr_data_shards_per_block;
-			let end = ((block_index + 1) * nr_data_shards_per_block).min(nr_data_shards);
-
-			let nr_data_shards = end - start;
-			assert!(nr_data_shards != 0);
-
-			let (fec_percentage, nr_parity_shards) = if disable_fec {
-				(0, 0)
-			} else {
-				block_fec_parameters(nr_data_shards, fec_percentage, minimum_fec_packets as usize)
-					.ok_or_else(|| tracing::error!(nr_data_shards, "Selected video FEC layout became invalid"))?
-			};
-
-			tracing::trace!(
-				"Sending block {block_index} with {nr_data_shards} data shards and {nr_parity_shards} parity shards."
-			);
-
-			// Select this block in the single pooled frame allocation.
-			let total_shards = nr_data_shards + nr_parity_shards;
-			total_parity_shards = total_parity_shards
-				.checked_add(nr_parity_shards)
-				.ok_or_else(|| tracing::error!("Video parity-shard count overflow"))?;
-			shard_buf.select_block(block_start, total_shards);
-
-			let t_data_write = Instant::now();
+			let nr_data_shards = block.data;
+			let end = start + nr_data_shards;
+			let fec_percentage = block.percentage;
+			shard_buf.select_block(block_start, block.shard_count());
 
 			// Write data shards directly into the flat buffer.
 			for (block_shard_index, data_shard_index) in (start..end).enumerate() {
@@ -457,9 +438,10 @@ impl Packetizer {
 				let payload_len = requested_shard_payload_size.min(packet_data_len - payload_start);
 
 				let shard = shard_buf.shard_mut(block_shard_index);
+				let sequence = first_sequence.wrapping_add((block_start + block_shard_index) as u32);
 
 				// Write RTP header.
-				write_rtp_header(shard, *sequence_number as u16, rtp_timestamp);
+				write_rtp_header(shard, sequence as u16, rtp_timestamp);
 
 				// Zero the 4-byte padding between RTP header and NvVideoPacket.
 				shard[RTP_HEADER_SIZE..NV_PACKET_OFFSET].fill(0);
@@ -474,7 +456,7 @@ impl Packetizer {
 				}
 				write_nv_video_packet(
 					&mut shard[NV_PACKET_OFFSET..NV_PACKET_OFFSET + NV_VIDEO_PACKET_SIZE],
-					*sequence_number << 8,
+					sequence << 8,
 					frame_number,
 					flags,
 					fec_layout.encode(block_index, last_block_index),
@@ -497,21 +479,29 @@ impl Packetizer {
 
 				// Zero trailing slack on undersized final data shard.
 				shard[PAYLOAD_OFFSET + payload_len..].fill(0);
-
-				// RTP and the stream packet index use the low 16 and 24 bits.
-				// Encryption uses a separate, non-wrapping nonce reservation.
-				*sequence_number = sequence_number.wrapping_add(1);
 			}
+			block_start += block.shard_count();
+		}
+		// Sequence numbers follow wire positions, including the parity slots.
+		// Encryption uses a separate, non-wrapping nonce reservation.
+		*sequence_number = first_sequence.wrapping_add(frame_shards as u32);
+		let total_data_write_us = t_data_write.elapsed().as_micros();
+		let total_parity_shards = frame_shards - nr_data_shards;
+		let t_fec_compute = Instant::now();
+		if total_parity_shards > 0 {
+			shard_buf.encode_frame_parity(blocks, self.fec_pool.as_deref());
+		}
+		let total_fec_compute_us = t_fec_compute.elapsed().as_micros();
 
-			// Parity shards are overwritten completely by FEC encoding below.
-
-			total_data_write_us += t_data_write.elapsed().as_micros();
-
+		let mut total_fec_headers_us = 0u128;
+		block_start = 0;
+		for (block_index, block) in blocks.iter().enumerate() {
+			let nr_data_shards = block.data;
+			let nr_parity_shards = block.parity;
+			let fec_percentage = block.percentage;
+			let total_shards = block.shard_count();
+			shard_buf.select_block(block_start, total_shards);
 			if nr_parity_shards > 0 {
-				let t_fec_compute = Instant::now();
-				shard_buf.encode_parity(nr_data_shards, self.fec_pool.as_deref());
-				total_fec_compute_us += t_fec_compute.elapsed().as_micros();
-
 				let t_fec_headers = Instant::now();
 
 				// Write headers for parity shards. FEC overwrites the entire shard
@@ -522,7 +512,9 @@ impl Packetizer {
 					// RTP header.
 					shard[0] = 0x90;
 					shard[1] = 0; // packet_type
-					shard[2..4].copy_from_slice(&(*sequence_number as u16).to_be_bytes());
+					let index = block_start + nr_data_shards + block_shard_index;
+					let sequence = first_sequence.wrapping_add(index as u32);
+					shard[2..4].copy_from_slice(&(sequence as u16).to_be_bytes());
 
 					// NvVideoPacket fields that Moonlight needs.
 					let nv = &mut shard[NV_PACKET_OFFSET..NV_PACKET_OFFSET + NV_VIDEO_PACKET_SIZE];
@@ -532,8 +524,6 @@ impl Packetizer {
 						| nr_data_shards << 22
 						| usize::from(fec_percentage) << 4) as u32;
 					nv[12..16].copy_from_slice(&fec_info.to_le_bytes()); // fec_info
-
-					*sequence_number = sequence_number.wrapping_add(1);
 				}
 
 				total_fec_headers_us += t_fec_headers.elapsed().as_micros();
@@ -597,6 +587,19 @@ impl Packetizer {
 		);
 		all_shards.set_fec_percentages(requested_fec_percentage, fec_percentage);
 		Ok(all_shards)
+	}
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct FecBlock {
+	pub(super) data: usize,
+	pub(super) parity: usize,
+	percentage: u8,
+}
+
+impl FecBlock {
+	pub(super) fn shard_count(self) -> usize {
+		self.data + self.parity
 	}
 }
 
