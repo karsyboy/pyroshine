@@ -57,6 +57,13 @@ impl PacingTimer {
 				}
 			}) {
 				Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
+				Ok(Ok(())) => {
+					// Reading the expiration drains this one-shot timer. Only
+					// this mutable borrower can arm it again, so the fd is now
+					// idle. Leaving readiness set costs a stale read on rearm.
+					ready.clear_ready();
+					return Ok(());
+				},
 				Ok(result) => return result,
 				Err(_) => continue, // Readiness was stale; await the next kernel event.
 			}
