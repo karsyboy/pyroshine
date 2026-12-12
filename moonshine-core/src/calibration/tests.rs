@@ -64,7 +64,7 @@ async fn client_socket(ip: &str) -> UdpSocket {
 async fn complete_run(service: &Calibration, request: HashMap<String, String>) -> (client::ClientRun, String) {
 	let socket = client_socket("127.0.0.1").await;
 	let peer = socket.local_addr().unwrap();
-	let reply = service.start(&request, "client", peer, 0).await.unwrap();
+	let reply = service.start(&request, "client", peer, 0, false).await.unwrap();
 	let parsed = StartReply::from_xml(&reply.to_xml()).unwrap();
 	for (parsed, sent) in parsed.plan.steps.iter().zip(&reply.plan.steps) {
 		assert_eq!(
@@ -86,6 +86,28 @@ async fn complete_run(service: &Calibration, request: HashMap<String, String>) -
 		.await
 		.unwrap();
 	(run, xml)
+}
+
+/// Probe shards carry the video encryption prefix only when the peer's
+/// policy offers video encryption, as the stream's RTSP negotiation would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_encryption_prefix_follows_the_peer_policy() {
+	let mut asked = request(20_000, 1, 250, 60, "burst");
+	asked.extend(params(&[("packetsize", "1392".into()), ("encrypted", "1".into())]));
+	let mut shards = Vec::new();
+	for video_encryption in [false, true] {
+		let socket = client_socket("127.0.0.1").await;
+		let reply = service((FecMode::Off, 0))
+			.start(&asked, "client", socket.local_addr().unwrap(), 0, video_encryption)
+			.await
+			.unwrap();
+		assert_eq!(
+			Some(reply.plan.shard_bytes),
+			crate::session::stream::video::wire_shard_size(reply.packet_size, video_encryption)
+		);
+		shards.push(reply.plan.shard_bytes);
+	}
+	assert_ne!(shards[0], shards[1]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -138,6 +160,7 @@ async fn unauthenticated_or_foreign_hellos_never_receive_traffic() {
 			"client",
 			socket.local_addr().unwrap(),
 			0,
+			false,
 		)
 		.await
 		.unwrap();
@@ -179,6 +202,7 @@ async fn sending_stops_when_the_receiver_stops_consenting() {
 			"client",
 			socket.local_addr().unwrap(),
 			0,
+			false,
 		)
 		.await
 		.unwrap();
@@ -216,6 +240,7 @@ async fn client_cancellation_stops_the_run() {
 			"client",
 			socket.local_addr().unwrap(),
 			0,
+			false,
 		)
 		.await
 		.unwrap();
@@ -250,6 +275,7 @@ async fn a_session_start_preempts_the_run_and_gets_the_video_port() {
 			"client",
 			socket.local_addr().unwrap(),
 			0,
+			false,
 		)
 		.await
 		.unwrap();
@@ -264,7 +290,7 @@ async fn a_session_start_preempts_the_run_and_gets_the_video_port() {
 	// Admission: one run at a time, none while a session starts.
 	let other = SocketAddr::from(([127, 0, 0, 1], 9));
 	let busy = service
-		.start(&request(20_000, 1, 250, 60, "burst"), "other", other, 0)
+		.start(&request(20_000, 1, 250, 60, "burst"), "other", other, 0, false)
 		.await;
 	assert_eq!(busy.unwrap_err().status, 429);
 
@@ -274,7 +300,7 @@ async fn a_session_start_preempts_the_run_and_gets_the_video_port() {
 	// The session can bind the video port immediately.
 	std::net::UdpSocket::bind(("127.0.0.1", reply.udp_port)).unwrap();
 	let refused = service
-		.start(&request(20_000, 1, 250, 60, "burst"), "other", other, 0)
+		.start(&request(20_000, 1, 250, 60, "burst"), "other", other, 0, false)
 		.await;
 	assert_eq!(refused.unwrap_err().status, 409);
 	assert_eq!(
@@ -298,7 +324,7 @@ async fn results_belong_to_the_client_that_started_the_run() {
 	let service = service((FecMode::Fixed, 20));
 	let peer = SocketAddr::from(([127, 0, 0, 1], 9));
 	let reply = service
-		.start(&request(20_000, 1, 250, 60, "burst"), "owner", peer, 0)
+		.start(&request(20_000, 1, 250, 60, "burst"), "owner", peer, 0, false)
 		.await
 		.unwrap();
 	let run = params(&[("run", hex::encode(reply.run_id))]);
@@ -325,13 +351,13 @@ fn runs_per_client_are_rate_limited() {
 	}
 	let peer = SocketAddr::from(([127, 0, 0, 1], 9));
 	let error = runtime
-		.block_on(service.start(&request(20_000, 1, 250, 60, "burst"), "busy", peer, 0))
+		.block_on(service.start(&request(20_000, 1, 250, 60, "burst"), "busy", peer, 0, false))
 		.unwrap_err();
 	assert_eq!(error.status, 429);
 	assert!(error.message.contains("minute"));
 	// Validation errors are reported before admission.
 	let error = runtime
-		.block_on(service.start(&request(0, 1, 250, 60, "burst"), "fresh", peer, 0))
+		.block_on(service.start(&request(0, 1, 250, 60, "burst"), "fresh", peer, 0, false))
 		.unwrap_err();
 	assert_eq!(error.status, 400);
 }
@@ -405,7 +431,7 @@ async fn a_simulated_bottleneck_bounds_the_suggestion() {
 	let link = bottleneck(host, client, 60_000, 256 * 1024).await;
 	// The TLS peer is the relay's IP (both loopback); its port is unused.
 	let reply = service
-		.start(&request(120_000, 6, 500, 60, "paced"), "client", link.address, 0)
+		.start(&request(120_000, 6, 500, 60, "paced"), "client", link.address, 0, false)
 		.await
 		.unwrap();
 	let (_cancel_tx, cancel) = watch::channel(false);

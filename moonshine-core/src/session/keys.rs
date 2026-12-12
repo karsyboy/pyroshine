@@ -16,7 +16,7 @@
 //! requires a single-use admission for the client-originated nonce sequence;
 //! its fingerprint survives eviction from the host nonce ledger.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -329,13 +329,18 @@ const MAX_LEDGER_ENTRIES: usize = 4096;
 
 // Unlike host nonce allocation, the peer's counter starts at 1 for each
 // encrypted RTSP handshake. A global eviction floor would reject fresh keys.
-// Keep an exact, bounded history for the lifetime of the manager instead.
+// Keep an exact history of the most recent admissions instead. Past the
+// bound the oldest fingerprint is dropped: refusing new keys instead would
+// let one paired client lock every client out of encrypted RTSP (mandatory
+// WAN sessions included) until a restart. Dropping a fingerprint only
+// matters if a client reuses a random key tens of thousands of handshakes
+// later; if that key is still live, its shared client counter still rejects
+// the replayed sequence numbers.
 const MAX_RTSP_KEY_HISTORY: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RtspKeyError {
 	Reused,
-	HistoryFull,
 	NotReserved,
 }
 
@@ -350,9 +355,12 @@ enum RtspKeyAdmission {
 #[derive(Default)]
 pub(crate) struct KeyLedger {
 	sequences: HashMap<[u8; 32], Arc<KeyNonces>>,
-	/// Encrypted RTSP admissions are single-use for the manager's lifetime,
-	/// even after their nonce sequences are evicted. No key bytes are stored.
+	/// Encrypted RTSP admissions are single-use within the most recent
+	/// [`MAX_RTSP_KEY_HISTORY`] admissions, even after their nonce sequences
+	/// are evicted. No key bytes are stored.
 	rtsp_history: HashMap<[u8; 32], RtspKeyAdmission>,
+	/// Admission order of `rtsp_history`, oldest first.
+	rtsp_order: VecDeque<[u8; 32]>,
 	/// Start for keys not in the ledger: at least the high-water mark of every
 	/// evicted entry, so a key returning after eviction still cannot reuse a
 	/// counter (any start value is valid on the wire).
@@ -373,10 +381,14 @@ impl KeyLedger {
 		if self.rtsp_history.contains_key(&fingerprint) {
 			return Err(RtspKeyError::Reused);
 		}
-		if self.rtsp_history.len() >= MAX_RTSP_KEY_HISTORY {
-			return Err(RtspKeyError::HistoryFull);
+		while self.rtsp_history.len() >= MAX_RTSP_KEY_HISTORY {
+			let Some(oldest) = self.rtsp_order.pop_front() else {
+				break;
+			};
+			self.rtsp_history.remove(&oldest);
 		}
 		self.rtsp_history.insert(fingerprint, RtspKeyAdmission::Reserved);
+		self.rtsp_order.push_back(fingerprint);
 		Ok(())
 	}
 
@@ -634,26 +646,35 @@ mod tests {
 	}
 
 	#[test]
-	fn encrypted_rtsp_history_fails_closed_at_capacity() {
-		let mut ledger = KeyLedger::default();
-		for index in 0..MAX_RTSP_KEY_HISTORY {
+	fn encrypted_rtsp_history_drops_the_oldest_admission_at_capacity() {
+		let key = |index: u64| {
 			let mut bytes = [0; 16];
-			bytes[..8].copy_from_slice(&(index as u64).to_le_bytes());
-			let data = SessionKeyData::new(RemoteInputKey::from_bytes(bytes), RemoteInputKeyId::new(0))
-				.with_rtsp_encryption(true);
-			ledger.reserve_rtsp_key(&data).unwrap();
+			bytes[..8].copy_from_slice(&index.to_le_bytes());
+			SessionKeyData::new(RemoteInputKey::from_bytes(bytes), RemoteInputKeyId::new(0)).with_rtsp_encryption(true)
+		};
+		let mut ledger = KeyLedger::default();
+		// The oldest admission is live: its client counter already advanced.
+		ledger.reserve_rtsp_key(&key(0)).unwrap();
+		let live = ledger.publish(key(0));
+		live.material().nonces().rtsp_client.accept(3).unwrap();
+		for index in 1..MAX_RTSP_KEY_HISTORY as u64 {
+			ledger.reserve_rtsp_key(&key(index)).unwrap();
 		}
-		let fresh = SessionKeyData::new(RemoteInputKey::from_bytes([0xff; 16]), RemoteInputKeyId::new(0));
-		assert_eq!(
-			ledger.reserve_rtsp_key(&fresh.clone().with_rtsp_encryption(true)),
-			Err(RtspKeyError::HistoryFull)
-		);
-		let reused = SessionKeyData::new(RemoteInputKey::from_bytes([0; 16]), RemoteInputKeyId::new(1))
-			.with_rtsp_encryption(true);
-		assert_eq!(ledger.reserve_rtsp_key(&reused), Err(RtspKeyError::Reused));
-		// Legacy sessions remain possible when their configured policy permits it.
-		assert!(ledger.reserve_rtsp_key(&fresh).is_ok());
-		assert!(!ledger.publish(fresh).rtsp_encrypted);
+		// A full history never locks out fresh keys; it forgets the oldest.
+		ledger.reserve_rtsp_key(&key(u64::MAX)).unwrap();
+		assert_eq!(ledger.rtsp_history.len(), MAX_RTSP_KEY_HISTORY);
+		assert_eq!(ledger.rtsp_order.len(), MAX_RTSP_KEY_HISTORY);
+		assert_eq!(ledger.reserve_rtsp_key(&key(1)), Err(RtspKeyError::Reused));
+		// The forgotten live key can be admitted again, but shares the live
+		// nonce sequences, so a replayed handshake from sequence 1 still fails.
+		ledger.reserve_rtsp_key(&key(0)).unwrap();
+		let again = ledger.publish(key(0));
+		assert!(Arc::ptr_eq(live.material().nonces(), again.material().nonces()));
+		assert!(again.material().nonces().rtsp_client.accept(1).is_err());
+		// Legacy sessions never enter the history.
+		let legacy = SessionKeyData::new(RemoteInputKey::from_bytes([0xff; 16]), RemoteInputKeyId::new(0));
+		assert!(ledger.reserve_rtsp_key(&legacy).is_ok());
+		assert!(!ledger.publish(legacy).rtsp_encrypted);
 		assert_eq!(ledger.rtsp_history.len(), MAX_RTSP_KEY_HISTORY);
 	}
 }

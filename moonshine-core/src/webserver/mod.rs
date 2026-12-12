@@ -455,6 +455,8 @@ impl Webserver {
 						);
 					}
 					let link = crate::calibration::host_link_mbps(local_address, peer_address.ip());
+					let video_encryption = self.encryption_policy.mode_for(peer_address.ip())
+						!= crate::session::stream::encryption::EncryptionMode::Never;
 					match self
 						.session_manager
 						.calibration()
@@ -463,6 +465,7 @@ impl Webserver {
 							peer_cert_fingerprint.as_deref().unwrap_or_default(),
 							peer_address,
 							link,
+							video_encryption,
 						)
 						.await
 					{
@@ -861,12 +864,6 @@ impl Webserver {
 					"Encrypted RTSP requires a fresh session key; reconnect with a new key",
 				),
 				RtspKeyError::NotReserved => (500, "Internal encrypted RTSP key admission error"),
-				RtspKeyError::HistoryFull => {
-					tracing::warn!(
-						"Encrypted RTSP key history is full; restart Pyroshine before accepting more encrypted handshakes"
-					);
-					(503, "Encrypted RTSP key history is full; restart the host service")
-				},
 			})
 	}
 

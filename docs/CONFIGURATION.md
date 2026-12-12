@@ -226,7 +226,12 @@ optional microphone retain their existing encrypted transport. Clients advertisi
 use plaintext RTSP only when policy permits it. The policy is selected from the
 actual peer IP on launch and resume, including IPv4-mapped IPv6. Loopback,
 RFC1918, CGNAT, link-local IPv4, ULA and Sunshine's IPv6 link-local range are
-LAN; other addresses are WAN. A NAT or VPN can make a remote client appear local.
+LAN. Unlike Sunshine, a global IPv6 address on a prefix of `/64` or longer that
+one of the host's interfaces holds is also LAN: home networks hand out such
+prefixes, and a client on the same network would otherwise get WAN encryption
+(Pyrolight then requests video encryption, which costs AES-GCM on every
+PyroWave packet). Other addresses are WAN. A NAT or VPN can make a remote
+client appear local.
 The browser transport is separate and is not changed by these options.
 
 To reject unencrypted WAN sessions, use `wan_encryption_mode = 2`. The old

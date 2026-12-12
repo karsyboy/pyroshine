@@ -209,8 +209,10 @@ impl RtspServer {
 		flags
 	}
 
-	/// Local description, retained for callers that do not have a peer address.
-	pub fn description(&self) -> String {
+	/// Description for a loopback (LAN policy) peer. Real requests use
+	/// [`Self::description_for`] with the authorized peer.
+	#[cfg(test)]
+	fn description(&self) -> String {
 		self.description_for(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
 	}
 

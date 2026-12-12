@@ -33,13 +33,15 @@ admitted key is rejected, even if the key ID changed. The initial application
 replacement confirmation prompt does not consume a key. After admission, a
 failed or abandoned attempt still requires a fresh key for a retry.
 
-The manager retains a bounded history of 65,536 encrypted RTSP key
-fingerprints (not key bytes), independent of the host nonce ledger's eviction.
-Once full, new encrypted handshakes fail closed until the service is restarted;
-no old fingerprint is discarded to admit a new one. Legacy plaintext RTSP
-requests do not consume this history, but remain subject to the configured
-policy. This history and the nonce counters are in memory, not persisted
-across service restarts. Clients must generate fresh random session keys.
+The manager retains the fingerprints (not key bytes) of the 65,536 most
+recent encrypted RTSP key admissions, independent of the host nonce ledger's
+eviction. Once full, the oldest fingerprint is dropped for each new admission,
+so no client can lock others out by filling the history. A client would have
+to reuse a random key after tens of thousands of other handshakes for this to
+matter, and a key that is still in use keeps its client counter, which still
+rejects replayed requests. Legacy plaintext RTSP requests do not consume this
+history, but remain subject to the configured policy. This history and the
+nonce counters are in memory, not persisted across service restarts. Clients must generate fresh random session keys.
 
 **Do not expose Pyroshine directly to the public internet.** Encryption is an
 additional layer of protection, not an assurance that the network-facing
