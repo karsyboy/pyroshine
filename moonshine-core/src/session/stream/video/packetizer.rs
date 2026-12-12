@@ -545,7 +545,9 @@ impl Packetizer {
 				// Zero trailing slack on undersized final data shard.
 				shard[PAYLOAD_OFFSET + payload_len..].fill(0);
 
-				*sequence_number += 1;
+				// RTP and the stream packet index use the low 16 and 24 bits.
+				// Encryption uses a separate, non-wrapping nonce reservation.
+				*sequence_number = sequence_number.wrapping_add(1);
 			}
 
 			// Parity shards are overwritten completely by FEC encoding below.
@@ -587,7 +589,7 @@ impl Packetizer {
 						| usize::from(fec_percentage) << 4) as u32;
 					nv[12..16].copy_from_slice(&fec_info.to_le_bytes()); // fec_info
 
-					*sequence_number += 1;
+					*sequence_number = sequence_number.wrapping_add(1);
 				}
 
 				total_fec_headers_us += t_fec_headers.elapsed().as_micros();
@@ -697,13 +699,19 @@ fn block_fec_parameters(
 	requested_percentage: u8,
 	minimum_parity_shards: usize,
 ) -> Option<(u8, usize)> {
-	for percentage in requested_percentage..=u8::MAX {
-		let parity = receiver_parity_shards(nr_data_shards, percentage);
-		if parity >= minimum_parity_shards && nr_data_shards + parity <= MAX_SHARDS {
-			return Some((percentage, parity));
-		}
+	let capacity = MAX_SHARDS.checked_sub(nr_data_shards)?;
+	if minimum_parity_shards > capacity {
+		return None;
 	}
-	None
+	let requested = receiver_parity_shards(nr_data_shards, requested_percentage);
+	if requested >= minimum_parity_shards {
+		return (requested <= capacity).then_some((requested_percentage, requested));
+	}
+	// ceil(data * p / 100) >= minimum exactly when data * p > 100 * (minimum - 1).
+	// Only divide when the client minimum actually raises the percentage.
+	let percentage = u8::try_from(((minimum_parity_shards - 1) * 100).checked_div(nr_data_shards)? + 1).ok()?;
+	let parity = receiver_parity_shards(nr_data_shards, percentage);
+	(parity <= capacity).then_some((percentage, parity))
 }
 
 /// Select a transport layout compatible with the negotiated block limit
@@ -1396,6 +1404,24 @@ mod tests {
 	}
 
 	#[test]
+	fn packet_sequence_wraps_on_both_data_and_parity() {
+		for start in [u32::MAX, u32::MAX - 1] {
+			let mut sequence = start;
+			let batch = packetizer()
+				.packetize(&[0x55; 16], FrameType::Key, 1392, 0, 20, 1, &mut sequence, 0, 0)
+				.unwrap();
+			assert_eq!((batch.data_shards(), batch.parity_shards()), (1, 1));
+			assert_eq!(sequence, start.wrapping_add(2));
+			for (i, shard) in batch.as_bytes().chunks_exact(batch.shard_size()).enumerate() {
+				assert_eq!(
+					u16::from_be_bytes([shard[2], shard[3]]),
+					start.wrapping_add(i as u32) as u16
+				);
+			}
+		}
+	}
+
+	#[test]
 	fn emitted_metadata_reconstructs_the_actual_parity_count() {
 		for percentage in [5, 10, 20, 25] {
 			let mut packetizer = packetizer();
@@ -1506,13 +1532,16 @@ mod tests {
 	#[test]
 	fn client_minimum_uses_a_receiver_representable_percentage() {
 		for data in 1..=255 {
-			for requested in [0, 1, 5, 10, 20, 25] {
-				for minimum in [0, 1, 2] {
-					if let Some((percentage, parity)) = block_fec_parameters(data, requested, minimum) {
-						assert_eq!(receiver_parity_shards(data, percentage), parity);
-						assert!(parity >= minimum);
-						assert!(data + parity <= MAX_SHARDS);
-					}
+			for requested in [0, 1, 5, 10, 20, 25, 100, 254, 255] {
+				for minimum in [0, 1, 2, 3, 10, 100, MAX_SHARDS - data, usize::MAX] {
+					let expected = (requested..=u8::MAX)
+						.map(|p| (p, receiver_parity_shards(data, p)))
+						.find(|&(_, parity)| parity >= minimum && data + parity <= MAX_SHARDS);
+					assert_eq!(
+						block_fec_parameters(data, requested, minimum),
+						expected,
+						"data={data}, requested={requested}, minimum={minimum}"
+					);
 				}
 			}
 		}
