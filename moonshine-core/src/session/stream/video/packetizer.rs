@@ -3,8 +3,6 @@ use aes_gcm::{
 	Aes128Gcm, Key,
 	aead::{AeadInOut, KeyInit, Nonce},
 };
-use fec_rs::ReedSolomon;
-use std::collections::{HashMap, hash_map::Entry};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -38,7 +36,7 @@ pub(crate) fn fec_threads_for(configured: usize, host_threads: usize) -> usize {
 
 /// The FEC thread pool of one video stream.
 ///
-/// fec-rs splits a large block's parity rows over rayon (every protected 4K
+/// The packetizer splits a large block's parity rows over rayon (every protected 4K
 /// PyroWave block). Rayon's global pool has one thread per CPU, and all of them
 /// woke for every block: ~19,000 wakeups/s at 4K120 on a 16-thread CPU,
 /// competing with the game's own threads, and they lived for the whole process.
@@ -209,7 +207,6 @@ pub(crate) struct Packetizer {
 	record_starts: Vec<bool>,
 	/// How many FEC blocks a frame may span (see [`FecBlockLayout`]).
 	fec_layout: FecBlockLayout,
-	fec_encoders: HashMap<(usize, usize), ReedSolomon>,
 	/// Watch channel for encryption keys — read eagerly per `packetize()` call.
 	keys_rx: SessionKeysReceiver,
 	encryption: VideoEncryption,
@@ -227,7 +224,6 @@ impl Packetizer {
 			pyrowave_dialect: None,
 			record_starts: Vec::new(),
 			fec_layout: FecBlockLayout::GameStream,
-			fec_encoders: HashMap::new(),
 			keys_rx,
 			encryption: VideoEncryption::Disabled,
 			last_fec_warning: None,
@@ -280,40 +276,10 @@ impl Packetizer {
 		}
 	}
 
-	/// Pre-create FEC encoders for all possible block sizes to avoid
-	/// expensive ReedSolomon matrix construction during frame processing.
-	///
-	/// Building every encoder takes up to a few hundred milliseconds in an
-	/// optimized build and many seconds in a debug one, and runs on the
-	/// pipeline thread before its loop. `stopped` is checked between
-	/// encoders so a session stopped meanwhile (for example before the client
-	/// ever connected) is not held up by it; encoders not built here are
-	/// built on first use. Returns whether the cache was completed.
-	pub fn warm_up(&mut self, fec_percentage: u8, minimum_fec_packets: u32, stopped: impl Fn() -> bool) -> bool {
-		for nr_data_shards in 1..MAX_SHARDS {
-			if stopped() {
-				tracing::debug!(
-					"FEC encoder warm-up interrupted by session stop after {} entries.",
-					self.fec_encoders.len()
-				);
-				return false;
-			}
-			if let Some((_, nr_parity_shards)) =
-				block_fec_parameters(nr_data_shards, fec_percentage, minimum_fec_packets as usize)
-				&& nr_parity_shards > 0
-			{
-				let _ = self.get_fec_encoder(nr_data_shards, nr_parity_shards);
-			}
-		}
-
-		tracing::debug!("FEC encoder cache warmed with {} entries.", self.fec_encoders.len());
-		true
-	}
-
 	/// Packetize an encoded frame into a batch of network-ready shards.
 	///
 	/// Returns a `ShardBatch` containing all data + parity shards packed
-	/// contiguously in a single zeroed allocation per frame.
+	/// contiguously in a single pooled allocation per frame.
 	#[allow(clippy::too_many_arguments)]
 	pub fn packetize(
 		&mut self,
@@ -327,8 +293,6 @@ impl Packetizer {
 		rtp_timestamp: u32,
 		frame_processing_latency: u16,
 	) -> Result<ShardBatch, ()> {
-		// Held across the FEC encoder's mutable borrow of `self`.
-		let fec_pool = self.fec_pool.clone();
 		let fec_layout = self.fec_layout;
 		// Eagerly read current encryption key and update cipher if rotated.
 		self.maybe_update_cipher();
@@ -436,7 +400,7 @@ impl Packetizer {
 		tracing::trace!("Sending {nr_blocks} blocks of video data.");
 
 		// Plan all block capacities before allocating; FEC and encryption operate
-		// on disjoint views of this single zeroed, sender-owned frame buffer.
+		// on disjoint views of this single pooled, sender-owned frame buffer.
 		let mut frame_shards = 0;
 		for block in 0..nr_blocks {
 			let data = ((block + 1) * nr_data_shards_per_block).min(nr_data_shards) - block * nr_data_shards_per_block;
@@ -456,7 +420,6 @@ impl Packetizer {
 
 		let total_alloc_us = allocated.elapsed().as_micros();
 		let mut total_data_write_us = 0u128;
-		let mut total_fec_encoder_us = 0u128;
 		let mut total_fec_compute_us = 0u128;
 		let mut total_fec_headers_us = 0u128;
 		let mut total_parity_shards = 0usize;
@@ -479,7 +442,7 @@ impl Packetizer {
 				"Sending block {block_index} with {nr_data_shards} data shards and {nr_parity_shards} parity shards."
 			);
 
-			// Select this block in the single zeroed frame allocation.
+			// Select this block in the single pooled frame allocation.
 			let total_shards = nr_data_shards + nr_parity_shards;
 			total_parity_shards = total_parity_shards
 				.checked_add(nr_parity_shards)
@@ -545,20 +508,8 @@ impl Packetizer {
 			total_data_write_us += t_data_write.elapsed().as_micros();
 
 			if nr_parity_shards > 0 {
-				let t_fec_encoder = Instant::now();
-				let encoder = self.get_fec_encoder(nr_data_shards, nr_parity_shards)?;
-				total_fec_encoder_us += t_fec_encoder.elapsed().as_micros();
-				// Create FEC-compatible slice views into the flat buffer.
-				let mut fec_slices = shard_buf.as_fec_slices();
-
 				let t_fec_compute = Instant::now();
-
-				match &fec_pool {
-					Some(pool) => pool.install(|| encoder.encode(&mut fec_slices)),
-					None => encoder.encode(&mut fec_slices),
-				}
-				.map_err(|e| tracing::warn!("Failed to encode packet as FEC shards: {e}"))?;
-
+				shard_buf.encode_parity(nr_data_shards, self.fec_pool.as_deref());
 				total_fec_compute_us += t_fec_compute.elapsed().as_micros();
 
 				let t_fec_headers = Instant::now();
@@ -632,7 +583,7 @@ impl Packetizer {
 		}
 
 		tracing::trace!(
-			"Packetize breakdown: alloc_us={total_alloc_us} data_write_us={total_data_write_us} fec_encoder_us={total_fec_encoder_us} fec_compute_us={total_fec_compute_us} fec_headers_us={total_fec_headers_us}",
+			"Packetize breakdown: alloc_us={total_alloc_us} data_write_us={total_data_write_us} fec_compute_us={total_fec_compute_us} fec_headers_us={total_fec_headers_us}",
 		);
 
 		let mut all_shards = shard_buf.into_batch();
@@ -646,25 +597,6 @@ impl Packetizer {
 		);
 		all_shards.set_fec_percentages(requested_fec_percentage, fec_percentage);
 		Ok(all_shards)
-	}
-
-	fn get_fec_encoder(&mut self, nr_data_shards: usize, nr_parity_shards: usize) -> Result<&mut ReedSolomon, ()> {
-		Ok(match self.fec_encoders.entry((nr_data_shards, nr_parity_shards)) {
-			Entry::Occupied(e) => {
-				tracing::trace!("Found a FEC encoder for this combination of shards.");
-				e.into_mut()
-			},
-			Entry::Vacant(e) => {
-				tracing::trace!("No FEC encoder for this combination of shards, creating a new one.");
-				let encoder = e.insert(
-					ReedSolomon::new(nr_data_shards, nr_parity_shards)
-						.map_err(|e| tracing::warn!("Couldn't create error correction encoder: {e}"))?,
-				);
-				tracing::trace!("Finished preparing FEC encoder.");
-
-				encoder
-			},
-		})
 	}
 }
 
@@ -792,6 +724,7 @@ mod tests {
 
 	use super::*;
 	use crate::session::keys::ActiveKeys;
+	use fec_rs::ReedSolomon;
 
 	#[test]
 	fn native_wire_v1_uses_the_ordinary_packetizer_byte_for_byte() {
@@ -1036,7 +969,6 @@ mod tests {
 					let (_tx, rx) = tokio::sync::watch::channel(ActiveKeys::for_test([0x11; 16], 7));
 					let mut packetizer = Packetizer::new(encrypted, rx).with_fec_pool(pool.clone());
 					packetizer.set_fec_layout(layout);
-					packetizer.warm_up(20, 0, || false);
 					let mut times = Vec::new();
 					let mut last = None;
 					let mut allocations = 0;
@@ -1576,32 +1508,22 @@ mod tests {
 		assert!(after.fec_percentage <= 20);
 	}
 
-	/// A session stopped while the pipeline warms its FEC cache (seconds in a
-	/// debug build) must not wait for the whole cache; what is missing is built
-	/// on first use with identical output.
 	#[test]
-	fn fec_warm_up_stops_with_the_session_and_encoders_fill_on_demand() {
-		let checks = std::cell::Cell::new(0);
-		let mut interrupted = packetizer_with(false);
-		assert!(!interrupted.warm_up(20, 0, || {
-			checks.set(checks.get() + 1);
-			checks.get() > 3
-		}));
-		assert_eq!(checks.get(), 4, "checked before every encoder");
-		assert!(interrupted.fec_encoders.len() <= 3);
-
-		let mut warmed = packetizer_with(false);
-		assert!(warmed.warm_up(20, 0, || false));
-		assert!(warmed.fec_encoders.len() > interrupted.fec_encoders.len());
-
-		let data: Vec<u8> = (0..200_000).map(|i| (i * 7) as u8).collect();
-		let lazy = interrupted
-			.packetize(&data, FrameType::Key, 1392, 0, 20, 1, &mut 0, 9, 1)
+	fn small_protected_frames_reuse_storage_without_allocating() {
+		let mut packetizer = packetizer_with(false).with_fec_pool(fec_thread_pool(2));
+		let data = vec![0x3a; 16_000];
+		drop(
+			packetizer
+				.packetize(&data, FrameType::Key, 1392, 0, 20, 1, &mut 0, 9, 1)
+				.unwrap(),
+		);
+		measurement_allocator::reset();
+		let batch = packetizer
+			.packetize(&data, FrameType::Key, 1392, 0, 20, 2, &mut 0, 9, 1)
 			.unwrap();
-		let eager = warmed
-			.packetize(&data, FrameType::Key, 1392, 0, 20, 1, &mut 0, 9, 1)
-			.unwrap();
-		assert_eq!(lazy.as_bytes(), eager.as_bytes());
+		let allocations = measurement_allocator::counts()[0];
+		assert!(batch.parity_shards() > 0);
+		assert_eq!(allocations, 0);
 	}
 
 	#[test]

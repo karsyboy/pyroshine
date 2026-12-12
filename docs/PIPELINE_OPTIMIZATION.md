@@ -385,8 +385,15 @@ Conventional packetization of frames of 128 KiB or more runs inside
 a 1 MB encrypted 4K frame) does not delay other tasks queued on that runtime
 worker. Frames are still packetized one at a time in order.
 
-Reed–Solomon parity of a large block (every protected 4K PyroWave block) is
-split over the stream's own rayon pool of `video-fec-*` threads
+The packetizer computes Moonlight's Reed–Solomon parity directly from a shared
+256-byte table of GF(256) inverses. For parity row `j` and data column `i`,
+the coefficient is the inverse of `(parity_count + i) XOR j`. The sender only
+needs these rows, so changing block sizes requires no matrix construction.
+
+Blocks with one parity row or at most 1,000,000 bytes of work
+(`data_count × parity_count × shard_bytes`, excluding encryption prefixes)
+run on the packetization thread. Larger blocks split parity rows over the
+stream's own rayon pool of `video-fec-*` threads
 ([`fec_threads`](CONFIGURATION.md#streamvideo)): by default a quarter of the
 host's hardware threads as `available_parallelism` reports them (CPU affinity
 and cgroup quotas included), at least one and at most four. The threads end
@@ -514,9 +521,10 @@ it leads a priority-banded qdisc; video stays best effort there, as the default
 priomap would otherwise demote it.
 
 Packetization plans every FEC block first and writes into disjoint views of one
-zeroed contiguous frame allocation. Prefix bytes remain outside FEC; encryption
-runs in place after parity and metadata. Sending borrows that owned allocation
-through completion. Capacity pooling is deferred pending a measured benefit.
+pooled frame buffer. Each parity row overwrites its entire slot on the first
+input shard and accumulates the remaining contributions by XOR. Prefix bytes
+stay outside FEC. Encryption runs in place after parity and metadata. The
+sender holds the buffer through completion before it can return to the pool.
 
 `TransportCompletion` distinguishes successful kernel submission, failure,
 epoch discard and cancellation, separately from releasing a useful-work credit.

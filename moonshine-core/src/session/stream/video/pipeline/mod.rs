@@ -2183,11 +2183,7 @@ impl VideoPipelineInner {
 		packetizer.set_pyrowave_dialect(ctx.pyrowave_dialect);
 		packetizer.set_fec_layout(ctx.fec_layout);
 		let fec_feedback_rx = self.fec_feedback_rx.clone();
-		packetizer.warm_up(
-			fec_controller.percentage(),
-			fec_controller.minimum_packets(ctx.minimum_fec_packets),
-			|| stop_session_manager.is_shutdown_triggered(),
-		);
+
 		let frame_interval = std::time::Duration::from_secs_f64(1.0 / ctx.fps as f64);
 		let mut last_frame_time = std::time::Instant::now();
 		let mut consecutive_slow_sends = 0u32;
@@ -2569,15 +2565,6 @@ impl VideoPipelineInner {
 		let mut packetizer =
 			Packetizer::new(ctx.encrypt_video, self.keys_rx.clone()).with_fec_pool(self.fec_pool.clone());
 		packetizer.set_pyrowave_dialect(ctx.pyrowave_dialect);
-		packetizer.warm_up(
-			self.config.fec_percentage,
-			if self.config.fec_mode == crate::session::stream::video::FecMode::Off {
-				0
-			} else {
-				ctx.minimum_fec_packets
-			},
-			|| stop_session_manager.is_shutdown_triggered(),
-		);
 
 		// The encoder is asynchronous: each `encode()` returns a future that
 		// resolves with that frame's packet once the GPU finishes. We hand each

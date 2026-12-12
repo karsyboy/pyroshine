@@ -525,26 +525,53 @@ impl ShardBuf {
 		&mut self.data[start..start + self.prefix_size]
 	}
 
-	/// Provide mutable shard slices for FEC encoding.
-	///
-	/// Returns a `Vec` of `ShardSlice` wrappers that implement
-	/// `AsRef<[u8]> + AsMut<[u8]>`, suitable for fec-rs.
-	///
-	/// Only the data portion of each shard is included; the prefix is excluded.
-	pub fn as_fec_slices(&mut self) -> Vec<ShardSlice<'_>> {
-		// This is safe because each ShardSlice references a non-overlapping region.
-		let ptr = self.data.as_mut_ptr();
+	/// Compute Moonlight's Cauchy parity rows directly in the selected block.
+	/// Data rows are the identity, so the sender needs no per-layout matrix.
+	pub(super) fn encode_parity(&mut self, data_shards: usize, pool: Option<&rayon::ThreadPool>) {
+		use fec_rs::galois;
+		use rayon::prelude::*;
+		use std::sync::LazyLock;
+
+		static INVERSE: LazyLock<[u8; 256]> =
+			LazyLock::new(|| std::array::from_fn(|i| if i == 0 { 0 } else { galois::div(1, i as u8) }));
+
+		debug_assert!(data_shards > 0 && data_shards < self.shard_count);
+		debug_assert!(self.shard_count <= super::packetizer::MAX_SHARDS);
 		let stride = self.stride;
-		let prefix_size = self.prefix_size;
-		let data_size = self.data_size;
-		(0..self.shard_count)
-			.map(|i| {
-				let slice = unsafe {
-					std::slice::from_raw_parts_mut(ptr.add((self.block_start + i) * stride + prefix_size), data_size)
-				};
-				ShardSlice(slice)
-			})
-			.collect()
+		let prefix = self.prefix_size;
+		let start = self.block_start * stride;
+		let block = &mut self.data[start..start + self.shard_count * stride];
+		let (data, parity) = block.split_at_mut(data_shards * stride);
+		let (first, rest) = data.split_at(stride);
+		let rows = self.shard_count - data_shards;
+		let inverse = &*INVERSE;
+		let (mul, mul_xor) = galois::detect_mul_slice();
+		let encode = |(row, slot): (usize, &mut [u8])| {
+			let output = &mut slot[prefix..];
+			// fec-rs uses 1 / ((rows + column) XOR row) in GF(256). The
+			// operands are disjoint, so the denominator cannot be zero.
+			// Only the first column can differ from row by just the low bit.
+			let coefficient = inverse[rows ^ row];
+			if coefficient == 1 {
+				output.copy_from_slice(&first[prefix..]);
+			} else {
+				mul(coefficient, &first[prefix..], output);
+			}
+			for (column, input) in (rows + 1..).zip(rest.chunks_exact(stride)) {
+				mul_xor(inverse[column ^ row], &input[prefix..], output);
+			}
+		};
+
+		// Match fec-rs's parallel threshold without waking a worker to do serial work.
+		if rows == 1 || rows * data_shards * self.data_size <= 1_000_000 {
+			parity.chunks_exact_mut(stride).enumerate().for_each(encode);
+		} else {
+			let mut parallel = || parity.par_chunks_exact_mut(stride).enumerate().for_each(encode);
+			match pool {
+				Some(pool) => pool.install(parallel),
+				None => parallel(),
+			}
+		}
 	}
 
 	/// Convert into a ShardBatch for sending over the channel.
@@ -575,24 +602,6 @@ impl ShardBuf {
 	}
 }
 
-/// A mutable reference to one shard within a `ShardBuf`.
-///
-/// Implements `AsRef<[u8]> + AsMut<[u8]>` so it can be used with
-/// fec-rs's `encode()` method.
-pub(crate) struct ShardSlice<'a>(&'a mut [u8]);
-
-impl AsRef<[u8]> for ShardSlice<'_> {
-	fn as_ref(&self) -> &[u8] {
-		self.0
-	}
-}
-
-impl AsMut<[u8]> for ShardSlice<'_> {
-	fn as_mut(&mut self) -> &mut [u8] {
-		self.0
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -619,6 +628,45 @@ mod tests {
 			assert_eq!(queue.high_bytes.load(Ordering::Relaxed), 128);
 			drop(batch);
 			assert_eq!(counter.load(Ordering::Relaxed), 0);
+		}
+	}
+
+	#[test]
+	fn parity_matches_fec_rs_and_preserves_prefixes_and_adjacent_blocks() {
+		let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+		for (data, parity, size) in [
+			(1, 1, 33),
+			(2, 3, 65),
+			(1, 254, 31),
+			(254, 1, 32),
+			(100, 10, 1000),
+			(100, 10, 1001),
+			(176, 36, 1408),
+			(212, 43, 1408),
+		] {
+			let count = data + parity;
+			let mut expected: Vec<Vec<u8>> = (0..count)
+				.map(|i| (0..size).map(|j| (i * 37 + j * 13 + (i ^ j) / 7) as u8).collect())
+				.collect();
+			fec_rs::ReedSolomon::new(data, parity)
+				.unwrap()
+				.encode(&mut expected)
+				.unwrap();
+			for prefix in [0, super::super::packetizer::ENC_PREFIX_SIZE] {
+				let mut buf = ShardBuf::new(count + 2, size, prefix);
+				buf.data.fill(0xbd);
+				buf.select_block(1, count);
+				for (index, input) in expected.iter().take(data).enumerate() {
+					buf.shard_mut(index).copy_from_slice(input);
+				}
+				buf.encode_parity(data, Some(&pool));
+				for (index, shard) in expected.iter().enumerate() {
+					assert_eq!(buf.shard_mut(index), shard);
+					assert!(buf.prefix_mut(index).iter().all(|&b| b == 0xbd));
+				}
+				assert!(buf.data[..buf.stride].iter().all(|&b| b == 0xbd));
+				assert!(buf.data[(count + 1) * buf.stride..].iter().all(|&b| b == 0xbd));
+			}
 		}
 	}
 
