@@ -14,13 +14,19 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
-### Fixed
-
-- **A clean service stop exits successfully.** After SIGTERM or Ctrl+C, Pyroshine returns status 0 when session cleanup completes. Incomplete cleanup still returns a failure.
+## [v0.24.0] - 2026-12-12
 
 ### Added
 
-- Sunshine-compatible LAN/WAN encryption policies and encrypted GameStream RTSP negotiation, including mandatory encryption checks on launch, resume and ANNOUNCE, and single-use encrypted RTSP key admission with bounded replay history. Global IPv6 clients on the host's own on-link prefix count as LAN, and bandwidth calibration follows the same per-client video encryption policy.
+- **Encryption policies for LAN and WAN clients, and encrypted RTSP setup.** The new `[stream] lan_encryption_mode` and `wan_encryption_mode` options work as in Sunshine: `0` never encrypts video, `1` encrypts it when the client asks, and `2` requires encrypted setup, audio and video and refuses clients that cannot do it. Clients that support it, such as Pyrolight and current Moonlight, now always encrypt the RTSP setup, with a new single-use key for every connection and resume. Older clients keep plaintext setup where the policy allows it. Whether a client counts as LAN or WAN is decided from its actual address on every launch and resume. Unlike Sunshine, a global IPv6 client on one of the host's own network prefixes counts as LAN. Bandwidth calibration follows the same per-client policy. See [Configuration](CONFIGURATION.md#stream) and [Security](SECURITY_ADMINISTRATION.md#stream-encryption). Contributed by [@ste94pz](https://github.com/ste94pz) in [#30](https://github.com/karsyboy/pyroshine/pull/30). Checked with Pyrolight 6.2.14 on an isolated test network against an RX 9070 XT: LAN, WAN, same-network IPv6 and routed IPv6 clients, PyroWave and HEVC, launch and resume, and refusal of unencrypted clients and reused keys under `2`. Not checked: Nightjar, PyroDeck, Moonlight for iOS and Android, real Wi-Fi and internet paths, HDR and the microphone.
+
+### Changed
+
+- **Video to WAN clients is encrypted by default** when the client supports it (`wan_encryption_mode` defaults to `1`), even if the configuration has `video.encrypt = false`. LAN clients stay unencrypted unless `video.encrypt = true` or `lan_encryption_mode` is set. To keep video unencrypted everywhere, set both modes to `0`.
+
+### Fixed
+
+- **A clean service stop no longer shows as a failure.** After SIGTERM or Ctrl+C, for example from `systemctl stop` or a restart, Pyroshine exits with status 0 once the session has been cleaned up, so systemd no longer marks `pyroshine@.service` as failed. A cleanup that fails or does not finish still exits with an error. Contributed by [@ste94pz](https://github.com/ste94pz) in [#31](https://github.com/karsyboy/pyroshine/pull/31). Checked by stopping the server while idle and during a live session.
 
 ## [v0.23.1] - 2026-12-11
 
