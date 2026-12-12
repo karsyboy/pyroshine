@@ -7,9 +7,12 @@
 //! inherited descriptors share a client ID and are counted once.
 
 use std::collections::HashMap;
+use std::mem::MaybeUninit;
+use std::path::Path;
 use std::time::Duration;
 
 use moonshine_management::dto::GpuProcessStats;
+use rustix::fs::{RawDir, readlinkat_raw};
 
 use super::{ProcessGroup, process_stats};
 
@@ -125,7 +128,7 @@ impl Tracker {
 		let mut current: HashMap<(&'static str, u64), Client> = HashMap::new();
 		for group in groups {
 			for pid in &group.pids {
-				for entry in drm_entries(*pid) {
+				for entry in drm_entries(Path::new(&format!("/proc/{pid}"))) {
 					if self.pci_address.is_some() && entry.pdev.is_some() && entry.pdev != self.pci_address {
 						continue;
 					}
@@ -188,17 +191,35 @@ fn shares(
 		.collect()
 }
 
-/// The fdinfo of every DRM file `pid` has open. Unreadable processes (exited,
+/// The fdinfo of every DRM file a process has open. Unreadable processes (exited,
 /// or another user's) have none.
-fn drm_entries(pid: u32) -> Vec<Entry> {
-	let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+fn drm_entries(process: &Path) -> Vec<Entry> {
+	let Ok(fds) = std::fs::File::open(process.join("fd")) else {
 		return Vec::new();
 	};
-	fds.filter_map(Result::ok)
-		.filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target.starts_with("/dev/dri/")))
-		.filter_map(|fd| std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{}", fd.file_name().to_str()?)).ok())
-		.filter_map(|text| parse(&text))
-		.collect()
+	// Games can have thousands of open files. Inspect just the device prefix
+	// relative to the directory, without allocating a path or target per fd.
+	const DRM: &[u8] = b"/dev/dri/";
+	let mut prefix = [0u8; DRM.len()];
+	let mut buf = [MaybeUninit::uninit(); 8192];
+	let mut dir = RawDir::new(&fds, &mut buf);
+	let mut entries = Vec::new();
+	while let Some(Ok(fd)) = dir.next() {
+		let name = fd.file_name();
+		if name.to_bytes().starts_with(b".")
+			|| readlinkat_raw(&fds, name, &mut prefix) != Ok(DRM.len())
+			|| prefix != DRM
+		{
+			continue;
+		}
+		if let Ok(number) = name.to_str()
+			&& let Ok(text) = std::fs::read_to_string(process.join("fdinfo").join(number))
+			&& let Some(entry) = parse(&text)
+		{
+			entries.push(entry);
+		}
+	}
+	entries
 }
 
 #[cfg(test)]
@@ -316,6 +337,38 @@ mod tests {
 			first.iter().all(|group| group.engines.is_empty()),
 			"the first sample has no deltas"
 		);
+	}
+
+	#[test]
+	fn descriptor_scan_checks_the_full_device_prefix_and_rescans_reused_fds() {
+		use std::os::unix::fs::symlink;
+		let proc = tempfile::tempdir().unwrap();
+		let fds = proc.path().join("fd");
+		let info = proc.path().join("fdinfo");
+		std::fs::create_dir(&fds).unwrap();
+		std::fs::create_dir(&info).unwrap();
+		for (n, target) in [
+			"pipe:[45]",
+			"/dev/dri/renderD128",
+			"/dev/drivers",
+			"/dev/dri",
+			"/dev/dri/card0",
+		]
+		.into_iter()
+		.enumerate()
+		{
+			symlink(target, fds.join(n.to_string())).unwrap();
+			if n != 4 {
+				std::fs::write(info.join(n.to_string()), AMDGPU).unwrap();
+			}
+		}
+		assert_eq!(drm_entries(proc.path()), [parse(AMDGPU).unwrap()]);
+		std::fs::remove_file(fds.join("1")).unwrap();
+		symlink("socket:[123]", fds.join("1")).unwrap();
+		assert!(drm_entries(proc.path()).is_empty());
+		symlink("/dev/dri/card1", fds.join("5")).unwrap();
+		std::fs::write(info.join("5"), XE).unwrap();
+		assert_eq!(drm_entries(proc.path()), [parse(XE).unwrap()]);
 	}
 
 	#[test]
