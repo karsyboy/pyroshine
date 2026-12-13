@@ -618,6 +618,13 @@ impl ShardBuf {
 		}
 	}
 
+	/// Raw backing slice, per-shard stride, and prefix offset for single-pass
+	/// payload population without per-block index recomputation.
+	#[inline]
+	pub(crate) fn raw_parts_mut(&mut self) -> (&mut [u8], usize, usize) {
+		(&mut self.data[..self.frame_len], self.stride, self.prefix_size)
+	}
+
 	/// Select one FEC block within the owned frame allocation. No bytes move.
 	pub fn select_block(&mut self, start: usize, count: usize) {
 		assert!((start + count) * self.stride <= self.frame_len);
@@ -799,10 +806,11 @@ impl ShardBuf {
 	}
 }
 
-/// Up to four independent Cauchy rows share the same input loads. Accumulate
-/// 128 bytes per row in registers and write each output byte just once, with
-/// AVX-512BW masked loads/stores for any trailing bytes `< 128` (including
-/// encrypted 1,376-byte shards).
+/// Up to four independent Cauchy rows share the same input loads. Precomputes
+/// the GFNI affine matrices once per block, accumulates 256 bytes per row in
+/// registers (16 accumulator ZMMs at `N = 4`, fitting comfortably in 32 AVX-512
+/// registers with zero spills), and finishes any `< 256`-byte remainder with
+/// 128-byte, 64-byte, and AVX-512BW masked loads/stores.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,gfni")]
 unsafe fn parity_group<const N: usize>(
@@ -817,13 +825,61 @@ unsafe fn parity_group<const N: usize>(
 	use fec_rs::galois::GFNI_TABLE;
 	use std::arch::x86_64::*;
 
-	let data_size = stride - prefix;
-	let full_end = prefix + (data_size & !127);
+	let data_shards = data.len() / stride;
+	debug_assert!(rows + data_shards <= 256);
+	let mut matrices = [[0i64; N]; 256];
+	for (d, row_mats) in matrices[..data_shards].iter_mut().enumerate() {
+		let column = rows + d;
+		for (i, slot) in row_mats.iter_mut().enumerate() {
+			let coefficient = inverse[(column ^ (first_row + i)) & 0xff];
+			*slot = GFNI_TABLE[coefficient as usize] as i64;
+		}
+	}
+	let shard_mats = &matrices[..data_shards];
 
-	for offset in (prefix..full_end).step_by(128) {
+	let data_size = stride - prefix;
+	let full_256_end = prefix + (data_size & !255);
+
+	for offset in (prefix..full_256_end).step_by(256) {
+		let mut acc = [[_mm512_setzero_si512(); 4]; N];
+		for (row_mats, shard) in shard_mats.iter().zip(data.chunks_exact(stride)) {
+			let chunk = &shard[offset..offset + 256];
+			// SAFETY: the checked slice covers all four unaligned 64-byte loads.
+			let (v0, v1, v2, v3) = unsafe {
+				let p = chunk.as_ptr();
+				(
+					_mm512_loadu_si512(p.cast()),
+					_mm512_loadu_si512(p.add(64).cast()),
+					_mm512_loadu_si512(p.add(128).cast()),
+					_mm512_loadu_si512(p.add(192).cast()),
+				)
+			};
+			for (i, quad) in acc.iter_mut().enumerate() {
+				let matrix = _mm512_set1_epi64(row_mats[i]);
+				quad[0] = _mm512_xor_si512(quad[0], _mm512_gf2p8affine_epi64_epi8::<0>(v0, matrix));
+				quad[1] = _mm512_xor_si512(quad[1], _mm512_gf2p8affine_epi64_epi8::<0>(v1, matrix));
+				quad[2] = _mm512_xor_si512(quad[2], _mm512_gf2p8affine_epi64_epi8::<0>(v2, matrix));
+				quad[3] = _mm512_xor_si512(quad[3], _mm512_gf2p8affine_epi64_epi8::<0>(v3, matrix));
+			}
+		}
+		for (shard, [v0, v1, v2, v3]) in output.chunks_exact_mut(stride).zip(acc) {
+			let chunk = &mut shard[offset..offset + 256];
+			// SAFETY: the four unaligned stores cover this exclusive slice.
+			unsafe {
+				let p = chunk.as_mut_ptr();
+				_mm512_storeu_si512(p.cast(), v0);
+				_mm512_storeu_si512(p.add(64).cast(), v1);
+				_mm512_storeu_si512(p.add(128).cast(), v2);
+				_mm512_storeu_si512(p.add(192).cast(), v3);
+			}
+		}
+	}
+
+	let mut tail_offset = full_256_end;
+	if stride - tail_offset >= 128 {
 		let mut acc = [[_mm512_setzero_si512(); 2]; N];
-		for (column, shard) in (rows..).zip(data.chunks_exact(stride)) {
-			let chunk = &shard[offset..offset + 128];
+		for (row_mats, shard) in shard_mats.iter().zip(data.chunks_exact(stride)) {
+			let chunk = &shard[tail_offset..tail_offset + 128];
 			// SAFETY: the checked slice covers both unaligned 64-byte loads.
 			let (lo, hi) = unsafe {
 				(
@@ -832,47 +888,46 @@ unsafe fn parity_group<const N: usize>(
 				)
 			};
 			for (i, pair) in acc.iter_mut().enumerate() {
-				let coefficient = inverse[column ^ (first_row + i)];
-				let matrix = _mm512_set1_epi64(GFNI_TABLE[coefficient as usize] as i64);
+				let matrix = _mm512_set1_epi64(row_mats[i]);
 				pair[0] = _mm512_xor_si512(pair[0], _mm512_gf2p8affine_epi64_epi8::<0>(lo, matrix));
 				pair[1] = _mm512_xor_si512(pair[1], _mm512_gf2p8affine_epi64_epi8::<0>(hi, matrix));
 			}
 		}
 		for (shard, [lo, hi]) in output.chunks_exact_mut(stride).zip(acc) {
-			let chunk = &mut shard[offset..offset + 128];
+			let chunk = &mut shard[tail_offset..tail_offset + 128];
 			// SAFETY: the two unaligned stores cover this exclusive slice.
 			unsafe {
 				_mm512_storeu_si512(chunk.as_mut_ptr().cast(), lo);
 				_mm512_storeu_si512(chunk.as_mut_ptr().add(64).cast(), hi);
 			}
 		}
+		tail_offset += 128;
 	}
 
-	let rem = stride - full_end;
+	let rem = stride - tail_offset;
 	if rem >= 64 {
 		let hi_rem = rem - 64;
 		if hi_rem == 0 {
 			let mut acc = [_mm512_setzero_si512(); N];
-			for (column, shard) in (rows..).zip(data.chunks_exact(stride)) {
-				let chunk = &shard[full_end..stride];
+			for (row_mats, shard) in shard_mats.iter().zip(data.chunks_exact(stride)) {
+				let chunk = &shard[tail_offset..stride];
 				// SAFETY: `rem == 64`, so `chunk` covers the full 64-byte load.
 				let lo = unsafe { _mm512_loadu_si512(chunk.as_ptr().cast()) };
 				for (i, dst) in acc.iter_mut().enumerate() {
-					let coefficient = inverse[column ^ (first_row + i)];
-					let matrix = _mm512_set1_epi64(GFNI_TABLE[coefficient as usize] as i64);
+					let matrix = _mm512_set1_epi64(row_mats[i]);
 					*dst = _mm512_xor_si512(*dst, _mm512_gf2p8affine_epi64_epi8::<0>(lo, matrix));
 				}
 			}
 			for (shard, lo) in output.chunks_exact_mut(stride).zip(acc) {
-				let chunk = &mut shard[full_end..stride];
+				let chunk = &mut shard[tail_offset..stride];
 				// SAFETY: `rem == 64`, so `chunk` covers the full 64-byte store.
 				unsafe { _mm512_storeu_si512(chunk.as_mut_ptr().cast(), lo) };
 			}
 		} else {
 			let hi_mask = (1u64 << hi_rem) - 1;
 			let mut acc = [[_mm512_setzero_si512(); 2]; N];
-			for (column, shard) in (rows..).zip(data.chunks_exact(stride)) {
-				let chunk = &shard[full_end..stride];
+			for (row_mats, shard) in shard_mats.iter().zip(data.chunks_exact(stride)) {
+				let chunk = &shard[tail_offset..stride];
 				// SAFETY: `chunk` has `64 + hi_rem` valid bytes; `hi_mask` restricts
 				// the second masked load strictly to the remaining `hi_rem` bytes.
 				let (lo, hi) = unsafe {
@@ -882,14 +937,13 @@ unsafe fn parity_group<const N: usize>(
 					)
 				};
 				for (i, pair) in acc.iter_mut().enumerate() {
-					let coefficient = inverse[column ^ (first_row + i)];
-					let matrix = _mm512_set1_epi64(GFNI_TABLE[coefficient as usize] as i64);
+					let matrix = _mm512_set1_epi64(row_mats[i]);
 					pair[0] = _mm512_xor_si512(pair[0], _mm512_gf2p8affine_epi64_epi8::<0>(lo, matrix));
 					pair[1] = _mm512_xor_si512(pair[1], _mm512_gf2p8affine_epi64_epi8::<0>(hi, matrix));
 				}
 			}
 			for (shard, [lo, hi]) in output.chunks_exact_mut(stride).zip(acc) {
-				let chunk = &mut shard[full_end..stride];
+				let chunk = &mut shard[tail_offset..stride];
 				// SAFETY: `chunk` has `64 + hi_rem` valid bytes; `hi_mask` prevents
 				// any writes beyond `chunk.len()`.
 				unsafe {
@@ -901,18 +955,17 @@ unsafe fn parity_group<const N: usize>(
 	} else if rem > 0 {
 		let mask = (1u64 << rem) - 1;
 		let mut acc = [_mm512_setzero_si512(); N];
-		for (column, shard) in (rows..).zip(data.chunks_exact(stride)) {
-			let chunk = &shard[full_end..stride];
+		for (row_mats, shard) in shard_mats.iter().zip(data.chunks_exact(stride)) {
+			let chunk = &shard[tail_offset..stride];
 			// SAFETY: `mask` enables only the `rem` (`1..64`) valid bytes in `chunk`.
 			let lo = unsafe { _mm512_maskz_loadu_epi8(mask, chunk.as_ptr().cast()) };
 			for (i, dst) in acc.iter_mut().enumerate() {
-				let coefficient = inverse[column ^ (first_row + i)];
-				let matrix = _mm512_set1_epi64(GFNI_TABLE[coefficient as usize] as i64);
+				let matrix = _mm512_set1_epi64(row_mats[i]);
 				*dst = _mm512_xor_si512(*dst, _mm512_gf2p8affine_epi64_epi8::<0>(lo, matrix));
 			}
 		}
 		for (shard, lo) in output.chunks_exact_mut(stride).zip(acc) {
-			let chunk = &mut shard[full_end..stride];
+			let chunk = &mut shard[tail_offset..stride];
 			// SAFETY: `mask` restricts writes strictly to the `rem` valid bytes in `chunk`.
 			unsafe { _mm512_mask_storeu_epi8(chunk.as_mut_ptr().cast(), mask, lo) };
 		}

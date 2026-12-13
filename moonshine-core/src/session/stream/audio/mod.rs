@@ -1,19 +1,183 @@
+use std::collections::VecDeque;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
 use strum_macros::Display;
+#[cfg(test)]
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 use crate::session::authorization::MediaStream;
 use crate::session::lifecycle::{StartLatch, StartWaiter, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
+use crate::session::stream::ReadableUdpSocket;
 use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 
 use self::encoder::AudioEncoder;
-use self::pulse_server::{CAPTURE_SAMPLE_RATE, PulseServer};
+use self::pulse_server::{AudioFrame, CAPTURE_SAMPLE_RATE, PulseServer};
+
+/// Bounded `AudioFrame` queue backed by a plain `Mutex` + `Condvar` (no
+/// `crossbeam_channel` spin-backoff / `sched_yield` loop). At 200 Hz (5 ms
+/// audio ticks), `audio-encode` sleeps directly in futex wait between frames
+/// instead of spinning in `Backoff::snooze` and contending on scheduler locks.
+struct AudioFrameQueueInner {
+	buf: VecDeque<AudioFrame>,
+	capacity: usize,
+	senders: usize,
+	receivers: usize,
+}
+
+pub(crate) struct AudioFrameSender {
+	shared: Arc<(Mutex<AudioFrameQueueInner>, Condvar)>,
+}
+
+pub(crate) struct AudioFrameReceiver {
+	shared: Arc<(Mutex<AudioFrameQueueInner>, Condvar)>,
+}
+
+pub(crate) fn audio_frame_channel(capacity: usize) -> (AudioFrameSender, AudioFrameReceiver) {
+	let shared = Arc::new((
+		Mutex::new(AudioFrameQueueInner {
+			buf: VecDeque::with_capacity(capacity),
+			capacity,
+			senders: 1,
+			receivers: 1,
+		}),
+		Condvar::new(),
+	));
+	(
+		AudioFrameSender {
+			shared: Arc::clone(&shared),
+		},
+		AudioFrameReceiver { shared },
+	)
+}
+
+impl Clone for AudioFrameSender {
+	fn clone(&self) -> Self {
+		self.shared.0.lock().unwrap().senders += 1;
+		Self {
+			shared: Arc::clone(&self.shared),
+		}
+	}
+}
+
+impl Drop for AudioFrameSender {
+	fn drop(&mut self) {
+		let notify = {
+			let mut inner = self.shared.0.lock().unwrap();
+			inner.senders -= 1;
+			inner.senders == 0
+		};
+		if notify {
+			self.shared.1.notify_all();
+		}
+	}
+}
+
+impl Clone for AudioFrameReceiver {
+	fn clone(&self) -> Self {
+		self.shared.0.lock().unwrap().receivers += 1;
+		Self {
+			shared: Arc::clone(&self.shared),
+		}
+	}
+}
+
+impl Drop for AudioFrameReceiver {
+	fn drop(&mut self) {
+		let notify = {
+			let mut inner = self.shared.0.lock().unwrap();
+			inner.receivers -= 1;
+			inner.receivers == 0
+		};
+		if notify {
+			self.shared.1.notify_all();
+		}
+	}
+}
+
+impl AudioFrameSender {
+	pub(crate) fn try_send(&self, frame: AudioFrame) -> Result<(), crossbeam_channel::TrySendError<AudioFrame>> {
+		let mut inner = self.shared.0.lock().unwrap();
+		if inner.receivers == 0 {
+			return Err(crossbeam_channel::TrySendError::Disconnected(frame));
+		}
+		if inner.buf.len() >= inner.capacity {
+			return Err(crossbeam_channel::TrySendError::Full(frame));
+		}
+		inner.buf.push_back(frame);
+		drop(inner);
+		self.shared.1.notify_one();
+		Ok(())
+	}
+
+	#[cfg(test)]
+	pub(crate) fn send(&self, frame: AudioFrame) -> Result<(), crossbeam_channel::SendError<AudioFrame>> {
+		let mut inner = self.shared.0.lock().unwrap();
+		loop {
+			if inner.receivers == 0 {
+				return Err(crossbeam_channel::SendError(frame));
+			}
+			if inner.buf.len() < inner.capacity {
+				inner.buf.push_back(frame);
+				drop(inner);
+				self.shared.1.notify_one();
+				return Ok(());
+			}
+			inner = self.shared.1.wait(inner).unwrap();
+		}
+	}
+}
+
+impl AudioFrameReceiver {
+	pub(crate) fn try_recv(&self) -> Result<AudioFrame, crossbeam_channel::TryRecvError> {
+		let mut inner = self.shared.0.lock().unwrap();
+		if let Some(frame) = inner.buf.pop_front() {
+			drop(inner);
+			self.shared.1.notify_one();
+			return Ok(frame);
+		}
+		if inner.senders == 0 {
+			Err(crossbeam_channel::TryRecvError::Disconnected)
+		} else {
+			Err(crossbeam_channel::TryRecvError::Empty)
+		}
+	}
+
+	pub(crate) fn recv_timeout(&self, timeout: Duration) -> Result<AudioFrame, crossbeam_channel::RecvTimeoutError> {
+		let mut inner = self.shared.0.lock().unwrap();
+		if let Some(frame) = inner.buf.pop_front() {
+			drop(inner);
+			self.shared.1.notify_one();
+			return Ok(frame);
+		}
+		if inner.senders == 0 {
+			return Err(crossbeam_channel::RecvTimeoutError::Disconnected);
+		}
+		let deadline = Instant::now() + timeout;
+		loop {
+			let remaining = deadline.saturating_duration_since(Instant::now());
+			if remaining.is_zero() {
+				return Err(crossbeam_channel::RecvTimeoutError::Timeout);
+			}
+			let (next, _) = self.shared.1.wait_timeout(inner, remaining).unwrap();
+			inner = next;
+			if let Some(frame) = inner.buf.pop_front() {
+				drop(inner);
+				self.shared.1.notify_one();
+				return Ok(frame);
+			}
+			if inner.senders == 0 {
+				return Err(crossbeam_channel::RecvTimeoutError::Disconnected);
+			}
+		}
+	}
+}
 
 mod buffer;
 mod desktop;
@@ -32,6 +196,9 @@ pub struct AudioStreamConfig {
 	/// Audio quality for clients that do not request one.
 	pub quality: AudioQuality,
 
+	/// Opus encoder complexity, from 0 (lowest CPU use) to 10 (highest quality).
+	pub opus_complexity: i32,
+
 	/// Offer clients a microphone stream (Apollo's microphone passthrough)
 	/// and play it to applications as the session's microphone.
 	pub microphone: bool,
@@ -45,6 +212,7 @@ impl Default for AudioStreamConfig {
 		Self {
 			port: 48000,
 			quality: AudioQuality::default(),
+			opus_complexity: 10,
 			microphone: true,
 			microphone_port: 48001,
 		}
@@ -206,6 +374,8 @@ pub struct AudioConfig {
 	pub quality: AudioQuality,
 	/// Whether the client requested `quality`; otherwise it is the host default.
 	pub quality_requested: bool,
+	/// Configured Opus encoder complexity.
+	pub opus_complexity: i32,
 	pub stream_config: OpusStreamConfig,
 }
 
@@ -217,6 +387,7 @@ impl Default for AudioConfig {
 			high_quality: true,
 			quality: AudioQuality::default(),
 			quality_requested: false,
+			opus_complexity: 10,
 			stream_config: OPUS_HIGH_STEREO,
 		}
 	}
@@ -249,6 +420,7 @@ impl AudioConfig {
 			high_quality,
 			quality: AudioQuality::default(),
 			quality_requested: false,
+			opus_complexity: 10,
 			stream_config,
 		}
 	}
@@ -360,8 +532,10 @@ pub(crate) enum DirectSendOutcome {
 }
 
 impl DirectAudioTarget {
-	pub(crate) fn from_tokio(socket: &UdpSocket, authorization: AuthorizationReceiver) -> std::io::Result<Self> {
-		use std::os::fd::AsFd;
+	pub(crate) fn from_tokio(
+		socket: &impl std::os::fd::AsFd,
+		authorization: AuthorizationReceiver,
+	) -> std::io::Result<Self> {
 		let owned = socket.as_fd().try_clone_to_owned()?;
 		let std_socket = std::net::UdpSocket::from(owned);
 		Ok(Self {
@@ -546,7 +720,7 @@ pub(crate) struct AudioStream {
 	pulse_socket: Option<UnixListener>,
 	pub pulse_socket_path: PathBuf,
 	pub(crate) desktop_sink: Option<String>,
-	udp_socket: tokio::net::UdpSocket,
+	udp_socket: ReadableUdpSocket,
 	/// The client's microphone; `None` when `[stream.audio] microphone` is off.
 	microphone: Option<microphone::MicrophoneSocket>,
 	source: AudioSource,
@@ -572,7 +746,7 @@ impl AudioStream {
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, ()> {
 		if let AudioSource::Desktop { .. } = source {
-			let udp_socket = UdpSocket::bind((address.as_str(), config.port))
+			let udp_socket = ReadableUdpSocket::bind((address.as_str(), config.port))
 				.await
 				.map_err(|e| tracing::error!("Failed to bind to UDP socket: {e}"))?;
 			let microphone = bind_microphone(&config, &address).await;
@@ -606,7 +780,7 @@ impl AudioStream {
 	) -> Result<Self, ()> {
 		tracing::debug!("Initializing audio stream.");
 
-		let udp_socket = UdpSocket::bind((address.as_str(), config.port))
+		let udp_socket = ReadableUdpSocket::bind((address.as_str(), config.port))
 			.await
 			.map_err(|e| tracing::error!("Failed to bind to UDP socket: {e}"))?;
 		let microphone = bind_microphone(&config, &address).await;
@@ -683,7 +857,7 @@ impl AudioStream {
 		}
 
 		// Create frame channels for PulseServer and encoder communication.
-		let (frame_tx, frame_rx) = crossbeam_channel::bounded(3);
+		let (frame_tx, frame_rx) = audio_frame_channel(3);
 		let (frame_recycle_tx, frame_recycle_rx) = crossbeam_channel::bounded(3);
 
 		// Spawn the audio source immediately (no gating — no network impact).
@@ -787,7 +961,7 @@ fn spawn_handle_audio_packets(
 ) {
 	spawn_handle_audio_packets_with_direct(
 		packet_rx,
-		socket,
+		ReadableUdpSocket::from_tokio(socket).unwrap(),
 		authorization,
 		initial_generation,
 		demand,
@@ -801,7 +975,7 @@ fn spawn_handle_audio_packets(
 #[allow(clippy::too_many_arguments)]
 fn spawn_handle_audio_packets_with_direct(
 	packet_rx: mpsc::Receiver<AudioPacketMessage>,
-	socket: UdpSocket,
+	socket: ReadableUdpSocket,
 	authorization: AuthorizationReceiver,
 	initial_generation: u64,
 	demand: crate::session::stream::MediaDemand,

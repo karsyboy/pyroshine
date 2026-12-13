@@ -132,3 +132,143 @@ impl MediaDemand {
 			.unwrap_or_else(std::sync::PoisonError::into_inner);
 	}
 }
+
+/// UDP socket registered in Tokio's epoll reactor for `READABLE` interest only.
+///
+/// `tokio::net::UdpSocket` unconditionally registers `EPOLLIN | EPOLLOUT`. When
+/// media threads (`video-tx`, `audio-encode`) submit ~2,000+ datagrams/s, every
+/// kernel TX completion triggers `sock_def_write_space` -> `EPOLLOUT` and wakes
+/// idle Tokio worker threads out of `epoll_wait` even though nothing is awaiting
+/// writability. Keeping only `READABLE` on the persistent registration lets the
+/// kernel filter `EPOLLOUT` in `ep_poll_callback` while rare `WouldBlock` sends
+/// still wait on writability explicitly.
+pub(crate) struct ReadableUdpSocket {
+	inner: tokio::io::unix::AsyncFd<std::net::UdpSocket>,
+}
+
+impl ReadableUdpSocket {
+	pub(crate) async fn bind(addr: impl tokio::net::ToSocketAddrs) -> std::io::Result<Self> {
+		let socket = tokio::net::UdpSocket::bind(addr).await?;
+		Self::from_tokio(socket)
+	}
+
+	pub(crate) fn from_tokio(socket: tokio::net::UdpSocket) -> std::io::Result<Self> {
+		let std_socket = socket.into_std()?;
+		std_socket.set_nonblocking(true)?;
+		let inner = tokio::io::unix::AsyncFd::with_interest(std_socket, tokio::io::Interest::READABLE)?;
+		Ok(Self { inner })
+	}
+
+	pub(crate) fn as_std(&self) -> &std::net::UdpSocket {
+		self.inner.get_ref()
+	}
+
+	pub(crate) fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+		self.inner.get_ref().local_addr()
+	}
+
+	pub(crate) fn try_recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, std::net::SocketAddr)> {
+		self.inner.get_ref().recv_from(buf)
+	}
+
+	pub(crate) async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, std::net::SocketAddr)> {
+		self.inner
+			.async_io(tokio::io::Interest::READABLE, |socket| socket.recv_from(buf))
+			.await
+	}
+
+	/// Non-blocking send with a temporary `WRITABLE` registration only if the
+	/// kernel reports `WouldBlock`.
+	pub(crate) async fn send_to(&self, buf: &[u8], target: std::net::SocketAddr) -> std::io::Result<usize> {
+		match self.inner.get_ref().send_to(buf, target) {
+			Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+				self.async_write_io(|| self.inner.get_ref().send_to(buf, target)).await
+			},
+			result => result,
+		}
+	}
+
+	/// Wait for writability on a temporary duplicated descriptor so `EPOLLOUT`
+	/// is removed as soon as the rare `WouldBlock` stall clears.
+	pub(crate) async fn async_write_io<R>(&self, mut send: impl FnMut() -> std::io::Result<R>) -> std::io::Result<R> {
+		let dup = self.inner.get_ref().try_clone()?;
+		let writable = tokio::io::unix::AsyncFd::with_interest(dup, tokio::io::Interest::WRITABLE)?;
+		writable.async_io(tokio::io::Interest::WRITABLE, |_| send()).await
+	}
+}
+
+impl std::os::fd::AsRawFd for ReadableUdpSocket {
+	fn as_raw_fd(&self) -> std::os::fd::RawFd {
+		self.inner.as_raw_fd()
+	}
+}
+
+impl std::os::fd::AsFd for ReadableUdpSocket {
+	fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+		self.inner.as_fd()
+	}
+}
+
+#[cfg(test)]
+mod readable_udp_tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn readable_udp_socket_sends_and_receives_without_epollout() {
+		let receiver = ReadableUdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let sender = ReadableUdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let dest = receiver.local_addr().unwrap();
+
+		assert_eq!(sender.send_to(b"PING", dest).await.unwrap(), 4);
+		let mut buf = [0u8; 16];
+		let (len, from) = receiver.recv_from(&mut buf).await.unwrap();
+		assert_eq!(&buf[..len], b"PING");
+		assert_eq!(from, sender.local_addr().unwrap());
+
+		#[cfg(target_os = "linux")]
+		{
+			use std::os::fd::AsRawFd;
+			let target_fds = [receiver.as_raw_fd(), sender.as_raw_fd()];
+			let mut matched = 0usize;
+			for entry in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
+				let Ok(link) = std::fs::read_link(entry.path()) else {
+					continue;
+				};
+				if !link.to_string_lossy().contains("eventpoll") {
+					continue;
+				}
+				let fdinfo_path = std::path::PathBuf::from("/proc/self/fdinfo").join(entry.file_name());
+				let Ok(fdinfo) = std::fs::read_to_string(fdinfo_path) else {
+					continue;
+				};
+				for line in fdinfo.lines() {
+					let mut parts = line.split_whitespace();
+					if parts.next() != Some("tfd:") {
+						continue;
+					}
+					let Ok(tfd) = parts.next().unwrap_or_default().parse::<i32>() else {
+						continue;
+					};
+					if !target_fds.contains(&tfd) {
+						continue;
+					}
+					let events_hex = parts
+						.skip_while(|part| *part != "events:")
+						.nth(1)
+						.expect("epoll fdinfo must report events");
+					let events = u32::from_str_radix(events_hex, 16).unwrap();
+					assert_eq!(
+						events & (libc::EPOLLOUT as u32),
+						0,
+						"ReadableUdpSocket tfd {tfd} unexpectedly registered EPOLLOUT (events=0x{events:x})"
+					);
+					matched += 1;
+				}
+			}
+			assert!(
+				matched >= 2,
+				"expected both ReadableUdpSocket fds in /proc/self/fdinfo, found {matched}"
+			);
+		}
+	}
+}

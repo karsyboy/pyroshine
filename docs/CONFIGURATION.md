@@ -302,8 +302,16 @@ Requests whose datagram would exceed one UDP payload (65507 bytes) are rejected.
 | --- | --- | --- |
 | `port` | integer, `48000` | Audio listener port (UDP). |
 | `quality` | string, `"standard"` | Opus bitrate for clients that do not request one: `standard`, `high` or `maximum` (table below). Pyrolight sends its own **Audio quality** setting, which takes precedence. |
+| `opus_complexity` | integer, `10` | Opus encoder complexity from `0` to `10`. Lower values use less host CPU; values outside this range are rejected. |
 | `microphone` | boolean, `true` | Let clients send their microphone (Pyrolight's **Send microphone to the host**, Nightjar's **Send microphone to the PC**). The client turns it on; nothing is received otherwise. Game Mode applications get it as the default input device; in Desktop Mode, choose **Pyroshine client microphone** as the input. |
 | `microphone_port` | integer, `48001` | Microphone listener port (UDP), used while `microphone` is on. |
+
+For example, set complexity to `6` to reduce encoding CPU use:
+
+```toml
+[stream.audio]
+opus_complexity = 6
+```
 
 | Layout | `standard` | `high` | `maximum` |
 | --- | --- | --- | --- |

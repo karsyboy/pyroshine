@@ -586,6 +586,9 @@ impl VideoContextBuilder {
                     || plan.has_pyrowave(),
                 has_video_encode_rgb_conversion: encode_plan.is_some_and(|e| e.rgb_conversion),
                 has_unified_image_layouts: declared_unified_image_layouts,
+                // The caller owns device feature enablement; adoption does
+                // not provide enough information to use host query resets.
+                has_host_query_reset: false,
                 #[cfg(feature = "pyrowave")]
                 pyrowave: plan.pyrowave,
                 external: plan.external(),

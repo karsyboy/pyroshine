@@ -1015,6 +1015,7 @@ struct VideoContextInner {
     has_push_descriptor: bool,
     has_video_encode_rgb_conversion: bool,
     has_unified_image_layouts: bool,
+    has_host_query_reset: bool,
     /// What the device reports for PyroWave, if it was enabled.
     #[cfg(feature = "pyrowave")]
     pyrowave: Option<crate::pyrowave::device::PyroWaveSupport>,
@@ -1171,6 +1172,14 @@ impl VideoContext {
     /// the same device and driver identity.
     pub fn has_queue_family_foreign(&self) -> bool {
         self.inner.external.foreign_queue
+    }
+
+    /// Whether host query-pool resets were enabled for this device.
+    ///
+    /// Adopted devices report false because Pixelforge cannot know which
+    /// Vulkan 1.2 features the caller enabled at device creation.
+    pub fn has_host_query_reset(&self) -> bool {
+        self.inner.has_host_query_reset
     }
 
     /// Wait on the CPU until `point` is reached.
@@ -2000,6 +2009,16 @@ impl VideoContext {
         let mut timeline_features =
             vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
 
+        let mut supported_host_query_reset = vk::PhysicalDeviceHostQueryResetFeatures::default();
+        let mut host_query_reset_query =
+            vk::PhysicalDeviceFeatures2::default().push(&mut supported_host_query_reset);
+        unsafe {
+            instance.get_physical_device_features2(physical_device, &mut host_query_reset_query);
+        }
+        let has_host_query_reset = supported_host_query_reset.host_query_reset != 0;
+        let mut host_query_reset_features =
+            vk::PhysicalDeviceHostQueryResetFeatures::default().host_query_reset(true);
+
         // Enable sampler YCbCr conversion feature (required for YUV image views with SAMPLED flag).
         let mut supported_ycbcr = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default();
         let mut ycbcr_query = vk::PhysicalDeviceFeatures2::default().push(&mut supported_ycbcr);
@@ -2043,6 +2062,10 @@ impl VideoContext {
             .enabled_extension_names(&extension_names)
             .push(&mut sync2_features)
             .push(&mut timeline_features);
+
+        if has_host_query_reset {
+            device_create_info = device_create_info.push(&mut host_query_reset_features);
+        }
 
         #[cfg(feature = "pyrowave")]
         let core_features =
@@ -2133,6 +2156,7 @@ impl VideoContext {
                 has_push_descriptor,
                 has_video_encode_rgb_conversion: has_rgb_conversion,
                 has_unified_image_layouts: has_unified_layouts,
+                has_host_query_reset,
                 #[cfg(feature = "pyrowave")]
                 pyrowave: selected_pyrowave,
                 external,

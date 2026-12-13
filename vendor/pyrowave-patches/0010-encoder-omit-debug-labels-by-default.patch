@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mjc <mjc@mjc.lol>
+Date: Sun, 13 Dec 2026 10:51:47 -0700
+Subject: [PATCH] encoder: omit per-pass Vulkan debug labels unless
+ PYROWAVE_DEBUG_MARKERS is set
+
+Encoder::Impl previously formatted and submitted ~60 snprintf +
+cmd.begin_region / cmd.end_region debug-label pairs per frame (~3,600/s at
+60 fps), showing up in live RADV profiles in vk_common_append_debug_label
+and __printf_buffer.
+
+Gate the RenderDoc debug-label macros behind PYROWAVE_DEBUG_MARKERS while
+leaving GPU timestamp queries (write_timestamp) and bitstream output
+unchanged.
+---
+ pyrowave_encoder.cpp | 66 ++++++++++++++++++++++++--------------------
+ 1 file changed, 36 insertions(+), 30 deletions(-)
+
+diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
+index aefe122..a02bdeb 100644
+--- a/pyrowave_encoder.cpp
++++ b/pyrowave_encoder.cpp
+@@ -9,6 +9,22 @@
+ #include <algorithm>
+ #include <cmath>
+ 
++#ifdef PYROWAVE_DEBUG_MARKERS
++#define PYROWAVE_BEGIN_REGION(cmd, name) (cmd).begin_region(name)
++#define PYROWAVE_BEGIN_REGION_FMT(cmd, fmt, ...) \
++	do \
++	{ \
++		char pyrowave_label_[128]; \
++		snprintf(pyrowave_label_, sizeof(pyrowave_label_), fmt, __VA_ARGS__); \
++		(cmd).begin_region(pyrowave_label_); \
++	} while (0)
++#define PYROWAVE_END_REGION(cmd) (cmd).end_region()
++#else
++#define PYROWAVE_BEGIN_REGION(cmd, name) ((void)0)
++#define PYROWAVE_BEGIN_REGION_FMT(cmd, fmt, ...) ((void)0)
++#define PYROWAVE_END_REGION(cmd) ((void)0)
++#endif
++
+ namespace PyroWave
+ {
+ using namespace Granite;
+@@ -213,7 +229,7 @@ void Encoder::Impl::init_block_meta()
+ 
+ bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
+ {
+-	cmd.begin_region("DWT block packing");
++	PYROWAVE_BEGIN_REGION(cmd, "DWT block packing");
+ 	auto start_packing = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 	cmd.set_program(shaders.block_packing);
+ 	cmd.set_storage_buffer(0, 0, *buffers.bitstream.buffer, buffers.bitstream.offset, buffers.bitstream.size);
+@@ -244,9 +260,7 @@ bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &bu
+ 			if (level == 0 && component != 0 && chroma == ChromaSubsampling::Chroma420)
+ 				continue;
+ 
+-			char label[128];
+-			snprintf(label, sizeof(label), "level %d, component %d", level, component);
+-			cmd.begin_region(label);
++			PYROWAVE_BEGIN_REGION_FMT(cmd, "level %d, component %d", level, component);
+ 
+ 			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
+ 			{
+@@ -272,7 +286,7 @@ bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &bu
+ 				             1);
+ 			}
+ 
+-			cmd.end_region();
++			PYROWAVE_END_REGION(cmd);
+ 		}
+ 	}
+ 
+@@ -282,14 +296,14 @@ bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &bu
+ 	            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
+ 
+ 	device->register_time_interval("GPU", std::move(start_packing), std::move(end_packing), "Packing");
+-	cmd.end_region();
++	PYROWAVE_END_REGION(cmd);
+ 
+ 	return true;
+ }
+ 
+ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
+ {
+-	cmd.begin_region("DWT resolve");
++	PYROWAVE_BEGIN_REGION(cmd, "DWT resolve");
+ 
+ 	auto start_resolve = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 
+@@ -336,7 +350,7 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
+ 
+ 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+ 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+-	cmd.end_region();
++	PYROWAVE_END_REGION(cmd);
+ 
+ 	auto end_resolve = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 	device->register_time_interval("GPU", std::move(start_resolve), std::move(end_resolve), "Resolve");
+@@ -347,7 +361,7 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
+ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
+ {
+ 	auto start_analyze = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+-	cmd.begin_region("DWT analyze");
++	PYROWAVE_BEGIN_REGION(cmd, "DWT analyze");
+ 	cmd.set_program(shaders.analyze_rate_control);
+ 
+ 	if (device->supports_subgroup_size_log2(true, 4, 6))
+@@ -371,9 +385,7 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
+ 
+ 			AnalyzeRateControlPushData push = {};
+ 
+-			char label[128];
+-			snprintf(label, sizeof(label), "level %d, component %d", level, component);
+-			cmd.begin_region(label);
++			PYROWAVE_BEGIN_REGION_FMT(cmd, "level %d, component %d", level, component);
+ 
+ 			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
+ 			{
+@@ -400,7 +412,7 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
+ 				cmd.dispatch((level_width + 31) / 32, (level_height + 31) / 32, 1);
+ 			}
+ 
+-			cmd.end_region();
++			PYROWAVE_END_REGION(cmd);
+ 		}
+ 	}
+ 
+@@ -413,7 +425,7 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
+ 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+ 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+ 
+-	cmd.end_region();
++	PYROWAVE_END_REGION(cmd);
+ 	auto end_analyze = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 	device->register_time_interval("GPU", std::move(start_analyze), std::move(end_analyze), "Analyze");
+ 	return true;
+@@ -422,7 +434,7 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
+ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+ {
+ 	auto start_quant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+-	cmd.begin_region("DWT quantize");
++	PYROWAVE_BEGIN_REGION(cmd, "DWT quantize");
+ 	cmd.set_program(shaders.wavelet_quant);
+ 
+ 	cmd.set_specialization_constant_mask(0);
+@@ -447,9 +459,7 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+ 
+ 			QuantizerPushData push = {};
+ 
+-			char label[128];
+-			snprintf(label, sizeof(label), "DWT quant, level %d, component %d", level, component);
+-			cmd.begin_region(label);
++			PYROWAVE_BEGIN_REGION_FMT(cmd, "DWT quant, level %d, component %d", level, component);
+ 
+ 			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
+ 			{
+@@ -481,11 +491,11 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+ 				cmd.dispatch(blocks_x, blocks_y, 1);
+ 			}
+ 
+-			cmd.end_region();
++			PYROWAVE_END_REGION(cmd);
+ 		}
+ 	}
+ 
+-	cmd.end_region();
++	PYROWAVE_END_REGION(cmd);
+ 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+ 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+ 
+@@ -542,22 +552,20 @@ bool Encoder::Impl::dwt(CommandBuffer &cmd, const ViewBuffers &views)
+ 			{
+ 				for (int c = 0; c < NumComponents; c++)
+ 				{
+-					char label[64];
+-					snprintf(label, sizeof(label), "DWT level 0, component %u", c);
+-					cmd.begin_region(label);
++					PYROWAVE_BEGIN_REGION_FMT(cmd, "DWT level 0, component %u", c);
+ 					cmd.set_texture(0, 0, *views.planes[c], *mirror_repeat_sampler);
+ 					cmd.set_storage_texture(0, 1, *component_layer_views[c][output_level]);
+ 					cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
+-					cmd.end_region();
++					PYROWAVE_END_REGION(cmd);
+ 				}
+ 			}
+ 			else
+ 			{
+ 				cmd.set_texture(0, 0, *views.planes[0], *mirror_repeat_sampler);
+ 				cmd.set_storage_texture(0, 1, *component_layer_views[0][output_level]);
+-				cmd.begin_region("DWT level 0 Y");
++				PYROWAVE_BEGIN_REGION(cmd, "DWT level 0 Y");
+ 				cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
+-				cmd.end_region();
++				PYROWAVE_END_REGION(cmd);
+ 			}
+ 		}
+ 		else
+@@ -583,11 +591,9 @@ bool Encoder::Impl::dwt(CommandBuffer &cmd, const ViewBuffers &views)
+ 
+ 				cmd.set_storage_texture(0, 1, *component_layer_views[c][output_level]);
+ 
+-				char label[64];
+-				snprintf(label, sizeof(label), "DWT level %u, component %u", output_level, c);
+-				cmd.begin_region(label);
++				PYROWAVE_BEGIN_REGION_FMT(cmd, "DWT level %u, component %u", output_level, c);
+ 				cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
+-				cmd.end_region();
++				PYROWAVE_END_REGION(cmd);
+ 			}
+ 		}
+ 
+-- 
+2.56.1
+

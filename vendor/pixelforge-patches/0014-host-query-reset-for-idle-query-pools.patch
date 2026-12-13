@@ -1,0 +1,193 @@
+diff --git a/src/encoder/av1/record.rs b/src/encoder/av1/record.rs
+index b79774e..eade121 100644
+--- a/src/encoder/av1/record.rs
++++ b/src/encoder/av1/record.rs
+@@ -45,7 +45,7 @@ impl Av1 {
+         let qp = rc.qp;
+ 
+         unsafe {
+-            prepare_encode_command_buffer(common.device(), command_buffer, query_pool)?;
++            prepare_encode_command_buffer(&common.context, command_buffer, query_pool)?;
+         }
+         // Only the references this frame predicts from go to the encode. The
+         // rest of the window stays in its DPB slots, untouched.
+diff --git a/src/encoder/codec.rs b/src/encoder/codec.rs
+index 78d2645..0e1b966 100644
+--- a/src/encoder/codec.rs
++++ b/src/encoder/codec.rs
+@@ -370,7 +370,7 @@ impl EncoderCommon {
+         let rc_layers = [self.rate_control_layer(state).push(&mut codec_layer)];
+         let mut rc_info = self.rate_control_info(state, &rc_layers);
+ 
+-        reset_start_timestamp(self.device(), command_buffer, timestamp_query_pool);
++        reset_start_timestamp(&self.context, command_buffer, timestamp_query_pool);
+ 
+         // Ash links pNext chains in place, so each command needs its own
+         // extension structs. The first frame sets rate control with the
+diff --git a/src/encoder/h264/record.rs b/src/encoder/h264/record.rs
+index c2c8507..2673e7b 100644
+--- a/src/encoder/h264/record.rs
++++ b/src/encoder/h264/record.rs
+@@ -79,7 +79,7 @@ impl H264 {
+ 
+         // Prepare command buffer and transition DPB images for encode.
+         unsafe {
+-            prepare_encode_command_buffer(common.device(), command_buffer, query_pool)?;
++            prepare_encode_command_buffer(&common.context, command_buffer, query_pool)?;
+         }
+         // Only the references this frame predicts from go to the encode. The
+         // rest of the window stays in its DPB slots, untouched.
+diff --git a/src/encoder/h265/record.rs b/src/encoder/h265/record.rs
+index a494257..c9dea21 100644
+--- a/src/encoder/h265/record.rs
++++ b/src/encoder/h265/record.rs
+@@ -30,7 +30,7 @@ impl H265 {
+         let input_image_view = common.source_view();
+ 
+         unsafe {
+-            prepare_encode_command_buffer(common.device(), command_buffer, query_pool)?;
++            prepare_encode_command_buffer(&common.context, command_buffer, query_pool)?;
+         }
+         // Only the references this frame predicts from go to the encode. The
+         // rest of the window stays in its DPB slots, untouched.
+diff --git a/src/encoder/resources.rs b/src/encoder/resources.rs
+index eff9267..72dd33b 100644
+--- a/src/encoder/resources.rs
++++ b/src/encoder/resources.rs
+@@ -731,16 +731,22 @@ pub(crate) unsafe fn record_dpb_barriers(
+ ///
+ /// The command buffer must not be in use by the GPU.
+ pub(crate) unsafe fn prepare_encode_command_buffer(
+-    device: &ash::Device,
++    context: &crate::vulkan::VideoContext,
+     command_buffer: vk::CommandBuffer,
+     query_pool: vk::QueryPool,
+ ) -> Result<()> {
++    let device = context.device();
+     unsafe {
+         device
+             .reset_command_buffer(command_buffer, vk::CommandBufferResetFlags::empty())
+             .map_err(PixelForgeError::vk("vkResetCommandBuffer"))?;
+     }
+ 
++    if context.has_host_query_reset() {
++        // The pipeline only returns a slot after its encode fence signals.
++        unsafe { device.reset_query_pool(query_pool, 0, 1) };
++    }
++
+     let begin_info =
+         vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+     unsafe {
+@@ -749,8 +755,8 @@ pub(crate) unsafe fn prepare_encode_command_buffer(
+             .map_err(PixelForgeError::vk("vkBeginCommandBuffer"))?;
+     }
+ 
+-    unsafe {
+-        device.cmd_reset_query_pool(command_buffer, query_pool, 0, 1);
++    if !context.has_host_query_reset() {
++        unsafe { device.cmd_reset_query_pool(command_buffer, query_pool, 0, 1) };
+     }
+ 
+     Ok(())
+@@ -1048,15 +1054,22 @@ pub(crate) fn get_encoded_session_params(
+ /// No-op when `query_pool` is null (i.e. the encode queue family does not
+ /// support timestamp queries).
+ pub(crate) fn reset_start_timestamp(
+-    device: &ash::Device,
++    context: &crate::vulkan::VideoContext,
+     command_buffer: vk::CommandBuffer,
+     query_pool: vk::QueryPool,
+ ) {
+     if query_pool.is_null() {
+         return;
+     }
++    let device = context.device();
++    if context.has_host_query_reset() {
++        // Timestamp pools belong to encode slots, which are reused only after
++        // the completion worker has waited for that slot's encode fence.
++        unsafe { device.reset_query_pool(query_pool, 0, 2) };
++    } else {
++        unsafe { device.cmd_reset_query_pool(command_buffer, query_pool, 0, 2) };
++    }
+     unsafe {
+-        device.cmd_reset_query_pool(command_buffer, query_pool, 0, 2);
+         device.cmd_write_timestamp(
+             command_buffer,
+             vk::PipelineStageFlags::TOP_OF_PIPE,
+diff --git a/src/vulkan.rs b/src/vulkan.rs
+index ca84a67..81972d4 100644
+--- a/src/vulkan.rs
++++ b/src/vulkan.rs
+@@ -1015,6 +1015,7 @@ struct VideoContextInner {
+     has_push_descriptor: bool,
+     has_video_encode_rgb_conversion: bool,
+     has_unified_image_layouts: bool,
++    has_host_query_reset: bool,
+     /// What the device reports for PyroWave, if it was enabled.
+     #[cfg(feature = "pyrowave")]
+     pyrowave: Option<crate::pyrowave::device::PyroWaveSupport>,
+@@ -1173,6 +1174,14 @@ impl VideoContext {
+         self.inner.external.foreign_queue
+     }
+ 
++    /// Whether host query-pool resets were enabled for this device.
++    ///
++    /// Adopted devices report false because Pixelforge cannot know which
++    /// Vulkan 1.2 features the caller enabled at device creation.
++    pub fn has_host_query_reset(&self) -> bool {
++        self.inner.has_host_query_reset
++    }
++
+     /// Wait on the CPU until `point` is reached.
+     pub(crate) fn wait_point(&self, point: crate::sync::TimelinePoint) -> crate::error::Result<()> {
+         let semaphores = [point.semaphore];
+@@ -2000,6 +2009,16 @@ impl VideoContext {
+         let mut timeline_features =
+             vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+ 
++        let mut supported_host_query_reset = vk::PhysicalDeviceHostQueryResetFeatures::default();
++        let mut host_query_reset_query =
++            vk::PhysicalDeviceFeatures2::default().push(&mut supported_host_query_reset);
++        unsafe {
++            instance.get_physical_device_features2(physical_device, &mut host_query_reset_query);
++        }
++        let has_host_query_reset = supported_host_query_reset.host_query_reset != 0;
++        let mut host_query_reset_features =
++            vk::PhysicalDeviceHostQueryResetFeatures::default().host_query_reset(true);
++
+         // Enable sampler YCbCr conversion feature (required for YUV image views with SAMPLED flag).
+         let mut supported_ycbcr = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default();
+         let mut ycbcr_query = vk::PhysicalDeviceFeatures2::default().push(&mut supported_ycbcr);
+@@ -2044,6 +2063,10 @@ impl VideoContext {
+             .push(&mut sync2_features)
+             .push(&mut timeline_features);
+ 
++        if has_host_query_reset {
++            device_create_info = device_create_info.push(&mut host_query_reset_features);
++        }
++
+         #[cfg(feature = "pyrowave")]
+         let core_features =
+             crate::pyrowave::device::EnabledFeatures::core(vk::PhysicalDeviceFeatures::default());
+@@ -2133,6 +2156,7 @@ impl VideoContext {
+                 has_push_descriptor,
+                 has_video_encode_rgb_conversion: has_rgb_conversion,
+                 has_unified_image_layouts: has_unified_layouts,
++                has_host_query_reset,
+                 #[cfg(feature = "pyrowave")]
+                 pyrowave: selected_pyrowave,
+                 external,
+diff --git a/src/vulkan/adopt.rs b/src/vulkan/adopt.rs
+index 3ec84e0..4668408 100644
+--- a/src/vulkan/adopt.rs
++++ b/src/vulkan/adopt.rs
+@@ -586,6 +586,9 @@ impl VideoContextBuilder {
+                     || plan.has_pyrowave(),
+                 has_video_encode_rgb_conversion: encode_plan.is_some_and(|e| e.rgb_conversion),
+                 has_unified_image_layouts: declared_unified_image_layouts,
++                // The caller owns device feature enablement; adoption does
++                // not provide enough information to use host query resets.
++                has_host_query_reset: false,
+                 #[cfg(feature = "pyrowave")]
+                 pyrowave: plan.pyrowave,
+                 external: plan.external(),

@@ -2226,6 +2226,7 @@ dependencies = [
  "libloading 0.9.0",
  "libpulse-binding",
  "mdns-sd",
+ "memchr",
  "mio",
  "moonshine-management",
  "network-interface",

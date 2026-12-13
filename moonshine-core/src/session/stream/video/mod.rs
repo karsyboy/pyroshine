@@ -996,17 +996,20 @@ fn spawn_handle_video_packets(
 								// stops draining cannot block session shutdown. A pause
 								// or a replaced authorization stops the remaining shards.
 								let pause_check = pause_rx.clone();
-								let auth_check = authorization.clone();
-								let stop_check = stop_session_manager.clone();
+								let mut auth_check = authorization.clone();
+								let auth_ok = auth_check.borrow_and_update().generation() == active_generation;
+								let stop_ref = &stop_session_manager;
 								let interrupted = {
 									let send = stop_session_manager.wrap_cancel(socket.send_batch_interruptible(
 										&mut batch,
 										addr,
 										pacing,
 										move || {
-											stop_check.is_shutdown_triggered()
+											!auth_ok
+												|| stop_ref.is_shutdown_triggered()
 												|| pause_check.has_changed().unwrap_or(false)
-												|| auth_check.borrow().generation() != active_generation
+												|| (auth_check.has_changed().unwrap_or(false)
+													&& auth_check.borrow().generation() != active_generation)
 										},
 									));
 									tokio::pin!(send);

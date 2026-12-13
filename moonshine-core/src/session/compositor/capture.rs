@@ -262,6 +262,33 @@ pub(super) struct TreeLayer {
 	pub root: bool,
 }
 
+/// Whether a scaled focus window matches the conventional converter's
+/// centered aspect-fit contract (`capture::frame::fit_viewport` with bilinear
+/// sampling and black letterbox borders), so GLES composition can be bypassed.
+///
+/// PyroWave (`encoder_scaling_fit == false`) stretches to fill the stream
+/// extent and stays composited. Non-fit scalers (`Integer`, `Fill`, `Stretch`),
+/// nearest-neighbour filters, non-unit global scale and non-zero origins are
+/// also excluded.
+pub(super) fn direct_scaling_contract_matches(
+	encoder_scaling_fit: bool,
+	scaler: super::scaling::UpscaleScaler,
+	filter: smithay::backend::renderer::TextureFilter,
+	global_scale: f64,
+	scale: super::scaling::OutputScale,
+	origin: smithay::utils::Point<i32, smithay::utils::Physical>,
+) -> bool {
+	encoder_scaling_fit
+		&& matches!(
+			scaler,
+			super::scaling::UpscaleScaler::Auto | super::scaling::UpscaleScaler::Fit
+		)
+		&& filter == smithay::backend::renderer::TextureFilter::Linear
+		&& (global_scale - 1.0).abs() < f64::EPSILON
+		&& origin == smithay::utils::Point::from((0, 0))
+		&& (scale.scale_x - scale.scale_y).abs() < f64::EPSILON
+}
+
 /// Whether the topmost buffered surface of a window's tree can be exported
 /// as the whole frame.
 ///
@@ -624,6 +651,111 @@ mod tests {
 			assert_eq!(
 				direct_layer_rejection(Some(layer), output),
 				Some(DirectReject::SurfaceTree)
+			);
+		}
+	}
+
+	#[test]
+	fn direct_scaling_contract_matches_conventional_aspect_fit_only() {
+		use super::direct_scaling_contract_matches;
+		use crate::session::capture::frame::fit_viewport;
+		use crate::session::compositor::scaling::{OutputScale, UpscaleScaler};
+		use smithay::backend::renderer::TextureFilter;
+		use smithay::utils::Point;
+
+		let origin = Point::from((0, 0));
+		let downscale = OutputScale::for_source(UpscaleScaler::Auto, 2796.0, 1290.0, 3840.0, 2160.0, 1.0, 1.0);
+		assert!(!downscale.is_identity());
+		assert!(direct_scaling_contract_matches(
+			true,
+			UpscaleScaler::Auto,
+			TextureFilter::Linear,
+			1.0,
+			downscale,
+			origin,
+		));
+		assert!(direct_scaling_contract_matches(
+			true,
+			UpscaleScaler::Fit,
+			TextureFilter::Linear,
+			1.0,
+			OutputScale::for_source(UpscaleScaler::Fit, 2796.0, 1290.0, 1920.0, 1080.0, 1.0, 1.0),
+			origin,
+		));
+
+		// PyroWave (encoder_scaling_fit = false) stretches rather than letterboxing.
+		assert!(!direct_scaling_contract_matches(
+			false,
+			UpscaleScaler::Auto,
+			TextureFilter::Linear,
+			1.0,
+			downscale,
+			origin,
+		));
+		// Nearest/pixel filters, non-fit scalers, non-unit global scale, and non-zero origins stay composited.
+		assert!(!direct_scaling_contract_matches(
+			true,
+			UpscaleScaler::Auto,
+			TextureFilter::Nearest,
+			1.0,
+			downscale,
+			origin,
+		));
+		for rejected in [UpscaleScaler::Integer, UpscaleScaler::Fill, UpscaleScaler::Stretch] {
+			let s = OutputScale::for_source(rejected, 2796.0, 1290.0, 3840.0, 2160.0, 1.0, 1.0);
+			assert!(!direct_scaling_contract_matches(
+				true,
+				rejected,
+				TextureFilter::Linear,
+				1.0,
+				s,
+				origin,
+			));
+		}
+		assert!(!direct_scaling_contract_matches(
+			true,
+			UpscaleScaler::Auto,
+			TextureFilter::Linear,
+			0.95,
+			OutputScale::for_source(UpscaleScaler::Auto, 2796.0, 1290.0, 3840.0, 2160.0, 1.0, 0.95),
+			origin,
+		));
+		assert!(!direct_scaling_contract_matches(
+			true,
+			UpscaleScaler::Auto,
+			TextureFilter::Linear,
+			1.0,
+			downscale,
+			Point::from((10, 0)),
+		));
+
+		// Verify OutputScale and fit_viewport agree within <= 1 px across aspect ratios.
+		for (src, dst) in [
+			((3840u32, 2160u32), (2796u32, 1290u32)),
+			((3840, 2160), (1920, 1080)),
+			((2560, 1440), (1920, 1080)),
+			((3440, 1440), (1920, 1080)),
+			((1920, 1200), (1920, 1080)),
+		] {
+			let s = OutputScale::for_source(
+				UpscaleScaler::Auto,
+				f64::from(dst.0),
+				f64::from(dst.1),
+				f64::from(src.0),
+				f64::from(src.1),
+				1.0,
+				1.0,
+			);
+			let (vx, vy, vw, vh) = fit_viewport(src, dst);
+			assert!((s.offset_x - f64::from(vx)).abs() <= 1.0, "{src:?}->{dst:?}");
+			assert!((s.offset_y - f64::from(vy)).abs() <= 1.0, "{src:?}->{dst:?}");
+			assert!(
+				(f64::from(src.0) * s.scale_x - f64::from(vw)).abs() <= 1.0,
+				"{src:?}->{dst:?}"
+			);
+			assert!(
+				(f64::from(src.1) * s.scale_y - f64::from(vh)).abs() <= 1.0,
+				"{src:?}->{dst:?}"
 			);
 		}
 	}

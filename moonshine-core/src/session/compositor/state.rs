@@ -83,6 +83,11 @@ struct DirectSource {
 	root: WlSurface,
 	surface: WlSurface,
 	color_space: FrameColorSpace,
+	/// Expected DMA-BUF pixel dimensions (equals the output unless converter-side
+	/// scaling fits a larger/smaller single-surface focus window).
+	expected_size: smithay::utils::Size<i32, Logical>,
+	/// True when the encoder's converter must aspect-fit `expected_size` into the output.
+	scaled: bool,
 }
 
 /// Whether throttled frame callbacks are due `elapsed` after the last ones, at
@@ -735,6 +740,9 @@ pub(crate) struct MoonshineCompositor {
 	/// `wl_buffer` (and thus a new buffer index) every frame, so imports are
 	/// only logged when these parameters change rather than per buffer.
 	last_scanout_buffer_desc: Option<(u32, u64, usize, u32, u32)>,
+	/// True when the active encoder aspect-fits scaled sources (`InputConverter`
+	/// for conventional codecs); false for PyroWave, which stretches.
+	pub(super) encoder_scaling_fit: Arc<AtomicBool>,
 }
 
 /// Client state required by Smithay's compositor.
@@ -1196,6 +1204,7 @@ impl MoonshineCompositor {
 				scanout_buffer_map: std::collections::HashMap::new(),
 				scanout_next_index: BUFFER_POOL_SIZE,
 				last_scanout_buffer_desc: None,
+				encoder_scaling_fit: Arc::new(AtomicBool::new(false)),
 			},
 			display,
 		))
@@ -1507,7 +1516,7 @@ impl MoonshineCompositor {
 
 	/// One buffer must reproduce the complete scene, independently of focus.
 	fn direct_scanout_source(&self) -> Result<DirectSource, DirectReject> {
-		self.direct_scene_eligibility(self.cursor_visible(), self.notification_window.is_some())
+		self.direct_scene_eligibility(self.cursor_visible(), self.notification_window.is_some(), true)
 	}
 
 	/// The game window a direct export reads: the topmost visible window,
@@ -1521,8 +1530,32 @@ impl MoonshineCompositor {
 
 	/// Eligibility of everything except (optionally) the cursor and a Steam
 	/// notification. With either `false` the caller must reproduce that
-	/// element itself (late composition).
-	fn direct_scene_eligibility(&self, cursor: bool, notification: bool) -> Result<DirectSource, DirectReject> {
+	/// element itself (late composition). `allow_scaling` permits exporting a
+	/// single scaled focus window directly when the active encoder's scaler
+	/// matches the compositor's centered aspect-fit contract (conventional
+	/// codecs only; never late-overlay frames).
+	fn direct_scene_eligibility(
+		&self,
+		cursor: bool,
+		notification: bool,
+		allow_scaling: bool,
+	) -> Result<DirectSource, DirectReject> {
+		let output_scale = self.compute_output_scale();
+		let scale_mismatch = self.output.current_scale().fractional_scale() != self.base_output_scale;
+		let fractional_scale = self.output.current_scale().fractional_scale() != 1.0;
+		let can_direct_scale = allow_scaling
+			&& !scale_mismatch
+			&& !fractional_scale
+			&& output_scale.is_some_and(|(scale, origin)| {
+				super::capture::direct_scaling_contract_matches(
+					self.encoder_scaling_fit.load(Ordering::Acquire),
+					self.upscale_scaler,
+					self.upscale_filter,
+					self.global_scale,
+					scale,
+					origin,
+				)
+			});
 		let extras = super::capture::SceneExtras {
 			cursor,
 			steam_overlay: self.overlay_window.is_some(),
@@ -1532,9 +1565,8 @@ impl MoonshineCompositor {
 			decoration: !self.decoration_windows.is_empty() || self.override_underlay_window.is_some(),
 			// An output fitted to a game larger than the stream is reported as
 			// scaling (the game's resolution), not as a configured scale.
-			scaling: self.compute_output_scale().is_some()
-				|| self.output.current_scale().fractional_scale() != self.base_output_scale,
-			fractional_scale: self.output.current_scale().fractional_scale() != 1.0,
+			scaling: scale_mismatch || (output_scale.is_some() && !can_direct_scale),
+			fractional_scale,
 		};
 		if let Some(reason) = extras.rejection(self.capture_mode) {
 			return Err(reason);
@@ -1552,6 +1584,21 @@ impl MoonshineCompositor {
 		if self.window_metadata.get(window).is_some_and(|m| m.opacity != 255) {
 			return Err(DirectReject::NotOpaque);
 		}
+		let output = self.output_rect().size;
+		let (expected_size, scaled) = if output_scale.is_some() {
+			if self.focused_window.as_ref() != Some(window)
+				|| surface_origin(&self.space, window) != Point::from((0, 0))
+			{
+				return Err(DirectReject::Scaling);
+			}
+			let Some((sw, sh)) = self.window_source_size(window).filter(|&(w, h)| w > 0 && h > 0) else {
+				return Err(DirectReject::Scaling);
+			};
+			let size = smithay::utils::Size::from((sw, sh));
+			(size, size != output)
+		} else {
+			(output, false)
+		};
 		let Some(root) = window.wl_surface() else {
 			return Err(DirectReject::NoSurface);
 		};
@@ -1561,7 +1608,7 @@ impl MoonshineCompositor {
 		{
 			return Err(DirectReject::SurfaceTree);
 		}
-		let surface = self.direct_source_surface(&root)?;
+		let surface = self.direct_source_surface(&root, expected_size)?;
 		// Composition converts what the stream cannot carry as is: HDR into
 		// an SDR output, and gamma 2.2 into the sRGB every SDR stream signals
 		// (PyroWave's scaler has no gamma 2.2 input, and the conversion is
@@ -1579,13 +1626,19 @@ impl MoonshineCompositor {
 			root: root.into_owned(),
 			surface,
 			color_space,
+			expected_size,
+			scaled,
 		})
 	}
 
-	/// The surface of `root`'s tree whose buffer is the whole output frame
-	/// (see [`super::capture::direct_layer_rejection`]).
-	fn direct_source_surface(&self, root: &WlSurface) -> Result<WlSurface, DirectReject> {
-		let output = self.output_rect().size;
+	/// The surface of `root`'s tree whose buffer is the whole frame
+	/// (`expected_size`, which is the output size unless converter-side scaling
+	/// fits a single focus window; see [`super::capture::direct_layer_rejection`]).
+	fn direct_source_surface(
+		&self,
+		root: &WlSurface,
+		expected_size: smithay::utils::Size<i32, Logical>,
+	) -> Result<WlSurface, DirectReject> {
 		let mut top: Option<(WlSurface, super::capture::TreeLayer)> = None;
 		// Upward traversal visits surfaces in drawing order, so the last
 		// buffered surface is the topmost. Locations accumulate subsurface
@@ -1612,7 +1665,7 @@ impl MoonshineCompositor {
 				};
 				view.offset += *location;
 				// Smithay counts a buffer without alpha as fully opaque.
-				let covered = smithay::utils::Rectangle::new((-view.offset.x, -view.offset.y).into(), output);
+				let covered = smithay::utils::Rectangle::new((-view.offset.x, -view.offset.y).into(), expected_size);
 				let opaque = data
 					.opaque_regions()
 					.is_some_and(|regions| regions.iter().any(|r| r.contains_rect(covered)));
@@ -1629,7 +1682,7 @@ impl MoonshineCompositor {
 			},
 			|_, _, _| true,
 		);
-		match super::capture::direct_layer_rejection(top.as_ref().map(|(_, layer)| *layer), output) {
+		match super::capture::direct_layer_rejection(top.as_ref().map(|(_, layer)| *layer), expected_size) {
 			Some(reason) => Err(reason),
 			None => Ok(top.expect("an accepted layer exists").0),
 		}
@@ -1876,7 +1929,7 @@ impl MoonshineCompositor {
 	/// bottom to top, plus a client buffer to hold. Requires the rest of the
 	/// scene to be directly exportable.
 	fn late_layers(&mut self) -> Result<(DirectSource, super::frame::FrameOverlays, Option<HeldBuffer>), DirectReject> {
-		let source = self.direct_scene_eligibility(false, false)?;
+		let source = self.direct_scene_eligibility(false, false, false)?;
 		if source.color_space != FrameColorSpace::Srgb {
 			return Err(if self.cursor_visible() {
 				DirectReject::Cursor
@@ -2988,6 +3041,8 @@ impl MoonshineCompositor {
 			root,
 			surface,
 			color_space,
+			expected_size,
+			scaled,
 		} = source;
 		// Get the committed buffer and check if it's a DMA-BUF.
 		let scanout_buffer = with_renderer_surface_state(&surface, |state| {
@@ -3018,16 +3073,18 @@ impl MoonshineCompositor {
 			return Err(DirectReject::Format);
 		}
 
-		// The surface buffer must exactly match the output dimensions with
-		// no scaling or offset, otherwise the encoder would receive a
-		// partial or stretched frame.
-		if client_dmabuf.width() != self.width || client_dmabuf.height() != self.height {
+		// The surface buffer must match the expected source extent (the output
+		// dimensions for 1:1 direct export, or the focus window's exact source
+		// size when converter-side aspect-fit scaling is active).
+		let expected_width = expected_size.w as u32;
+		let expected_height = expected_size.h as u32;
+		if client_dmabuf.width() != expected_width || client_dmabuf.height() != expected_height {
 			tracing::trace!(
-				"Direct scanout: size mismatch (client {}x{} vs output {}x{})",
+				"Direct scanout: size mismatch (client {}x{} vs expected {}x{})",
 				client_dmabuf.width(),
 				client_dmabuf.height(),
-				self.width,
-				self.height,
+				expected_width,
+				expected_height,
 			);
 			return Err(DirectReject::Size);
 		}
@@ -3062,6 +3119,7 @@ impl MoonshineCompositor {
 			color_space,
 			hdr_metadata,
 		);
+		exported_frame.scale_to_stream = scaled;
 		exported_frame.origin = super::frame::CaptureOrigin {
 			path: if overlays.iter().any(Option::is_some) {
 				super::frame::CapturePath::DirectLate
