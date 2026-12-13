@@ -540,6 +540,9 @@ pub(super) struct VideoReconfigureCommand {
 	pub applied: tokio::sync::oneshot::Sender<Result<(), ()>>,
 }
 
+// Almost every message on this small bounded channel is `Batch(ShardBatch)`;
+// keep it unboxed so video frames avoid a per-frame heap allocation.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum VideoPacketMessage {
 	Batch(ShardBatch),
 	Pause(tokio::sync::oneshot::Sender<()>),
@@ -866,7 +869,13 @@ fn spawn_handle_video_packets(
 	// client's PING. In particular, do not discard the only recovery frame of
 	// an idle desktop while its endpoint is still being discovered.
 	demand.set(false);
-	tokio::spawn(async move {
+	let handle = tokio::runtime::Handle::current();
+	let use_dedicated_thread = handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread;
+	let mut socket = socket;
+	if use_dedicated_thread {
+		socket.set_direct_pacing(true);
+	}
+	let run = async move {
 		// Declared first so it is released after the socket and channel below.
 		let _worker = worker;
 		let mut socket = socket;
@@ -986,8 +995,20 @@ fn spawn_handle_video_packets(
 								// Sends are wrapped in wrap_cancel so a socket that
 								// stops draining cannot block session shutdown. A pause
 								// or a replaced authorization stops the remaining shards.
+								let pause_check = pause_rx.clone();
+								let auth_check = authorization.clone();
+								let stop_check = stop_session_manager.clone();
 								let interrupted = {
-									let send = stop_session_manager.wrap_cancel(socket.send_batch(&mut batch, addr, pacing));
+									let send = stop_session_manager.wrap_cancel(socket.send_batch_interruptible(
+										&mut batch,
+										addr,
+										pacing,
+										move || {
+											stop_check.is_shutdown_triggered()
+												|| pause_check.has_changed().unwrap_or(false)
+												|| auth_check.borrow().generation() != active_generation
+										},
+									));
 									tokio::pin!(send);
 									loop {
 										tokio::select! {
@@ -1008,10 +1029,32 @@ fn spawn_handle_video_packets(
 										}
 									}
 								};
-								let Some(result) = interrupted else {
-									let completion = batch.finish(shard_batch::CompletionDisposition::Discarded);
-									transport_window.record(&gso_socket::SendStats::released(completion), packet_rx.len());
-									continue;
+								let result = match interrupted {
+									None => {
+										let completion = batch.finish(shard_batch::CompletionDisposition::Discarded);
+										transport_window.record(&gso_socket::SendStats::released(completion), packet_rx.len());
+										continue;
+									},
+									Some(Ok(None)) => {
+										if stop_session_manager.is_shutdown_triggered() {
+											let completion = batch.finish(shard_batch::CompletionDisposition::Cancelled);
+											transport_window.record(&gso_socket::SendStats::released(completion), packet_rx.len());
+											break;
+										}
+										if pause_rx.has_changed().unwrap_or(false) {
+											pause_rx.borrow_and_update();
+											paused = true;
+											demand.set(false);
+											client_address = None;
+										} else if authorization.borrow_and_update().generation() != active_generation {
+											demand.set(false);
+										}
+										let completion = batch.finish(shard_batch::CompletionDisposition::Discarded);
+										transport_window.record(&gso_socket::SendStats::released(completion), packet_rx.len());
+										continue;
+									},
+									Some(Ok(Some(send_stats))) => Ok(send_stats),
+									Some(Err(cancelled)) => Err(cancelled),
 								};
 								match result
 								{
@@ -1135,7 +1178,18 @@ fn spawn_handle_video_packets(
 		}
 
 		tracing::debug!("Video packet stream stopped.");
-	});
+	};
+	if use_dedicated_thread {
+		// Dedicated OS thread with direct `clock_nanosleep` pacing so ~2,000 Hz
+		// GSO pacing never churns Tokio's epoll reactor or worker pool.
+		let runtime = handle.clone();
+		std::thread::Builder::new()
+			.name("video-tx".to_string())
+			.spawn(move || runtime.block_on(run))
+			.expect("failed to start video-tx thread");
+	} else {
+		tokio::spawn(run);
+	}
 }
 
 /// The endpoint a batch may be sent to: only once started and not paused, only

@@ -67,18 +67,6 @@ impl StreamConfig {
 	}
 }
 
-#[derive(Debug)]
-#[repr(C)]
-struct RtpHeader {
-	header: u8,
-	packet_type: u8,
-	sequence_number: u16,
-	timestamp: u32,
-	ssrc: u32,
-}
-
-impl RtpHeader {}
-
 /// Whether a client can currently receive a stream's media (review
 /// 2026-10-05 PERF-001). Each packet handler clears it on every pause (client
 /// detached or reconnecting). Video demand requires an activated epoch, StartB

@@ -42,6 +42,12 @@ tokio = { version = "1.53.2", features = ["test-util"] }
 [patch."https://github.com/hgaiser/pixelforge"]
 pixelforge = { path = "vendor/pixelforge" }
 
-# Building the FEC encoder cache at the start of a stream takes about 30 s without optimizations.
+# Keep the per-shard Galois field operations fast enough for debug streams.
 [profile.dev.package.fec-rs]
 opt-level = 3
+
+# Full LTO + single CGU maximizes cross-crate inlining, devirtualization,
+# and hot-path CPU efficiency across the workspace and all dependencies.
+[profile.release]
+lto = "fat"
+codegen-units = 1

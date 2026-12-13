@@ -658,6 +658,7 @@ async fn follow_stats(management: &Management) {
 				gpu,
 				active.clone(),
 				&management.stats,
+				|| management.hub.is_observed(),
 				|stats| {
 					management.record_stats(stats);
 					management.history.observe_stats(stats);
@@ -976,7 +977,7 @@ pub(crate) fn health_report(report: &healthcheck::HealthReport, rechecked: bool)
 				let rest: Vec<_> = lines.collect();
 				let hint = (check.outcome != CheckOutcome::Passed && !rest.is_empty()).then(|| rest.join("\n"));
 				HealthCheck {
-					name: check.name.into(),
+					name: check.name.to_string(),
 					outcome: match check.outcome {
 						CheckOutcome::Passed => "passed",
 						CheckOutcome::Warning => "warning",
@@ -993,7 +994,7 @@ pub(crate) fn health_report(report: &healthcheck::HealthReport, rechecked: bool)
 							.join("\n")
 					},
 					duration_ms: check.duration_ms,
-					id: Some(check_id(check.name)),
+					id: Some(check_id(check.name.as_ref())),
 					hint,
 					fatal: check.outcome == CheckOutcome::Failed,
 				}
@@ -1109,7 +1110,7 @@ mod health_report_tests {
 
 	fn check(name: &'static str, outcome: CheckOutcome, message: &str) -> CheckResult {
 		CheckResult {
-			name,
+			name: std::borrow::Cow::Borrowed(name),
 			outcome,
 			message: message.into(),
 			duration_ms: 1,
@@ -1166,7 +1167,7 @@ mod health_report_tests {
 		let config = Config::default();
 		let recheck = healthcheck::recheck_in_server(&config, Some(&previous), true);
 		assert_eq!(recheck.supported_codecs, crate::healthcheck::CODEC_H264);
-		let names: Vec<_> = recheck.checks.iter().map(|check| check.name).collect();
+		let names: Vec<_> = recheck.checks.iter().map(|check| check.name.as_ref()).collect();
 		assert_eq!(&names[..2], ["Vulkan", "Codecs"], "GPU results first, others re-run");
 		assert!(recheck.checks[0].message.contains("do not run while a session streams"));
 		let ports = recheck.checks.iter().find(|check| check.name == "Ports").unwrap();

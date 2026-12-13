@@ -13,10 +13,7 @@ pub(super) struct CaptureTick {
 	pub released: usize,
 }
 
-/// Release completed scanout holds and flush client events before the static
-/// screen gate. A client waiting for a reusable image cannot commit damage
-/// until its buffer release arrives, even when no new capture is needed.
-/// Only the encoder's acquire/release consumption flag permits dropping a hold.
+#[cfg(test)]
 pub(super) fn prepare_capture<K: Eq + Hash, B>(
 	held: &mut Vec<(Arc<AtomicBool>, K, B)>,
 	indices: &mut HashMap<K, usize>,
@@ -24,16 +21,40 @@ pub(super) fn prepare_capture<K: Eq + Hash, B>(
 	capture_age: Duration,
 	flush_releases: impl FnOnce(),
 ) -> CaptureTick {
-	let previous = held.len();
-	held.retain(|(consumed, buffer_id, _)| {
-		if consumed.load(Ordering::Acquire) {
-			indices.remove(buffer_id);
-			false
+	let mut unused = Vec::new();
+	prepare_capture_recycling(held, indices, &mut unused, 0, screen_dirty, capture_age, flush_releases)
+}
+
+/// Release completed scanout holds and flush client events before the static
+/// screen gate, recycling released `Arc<AtomicBool>` flags whose encoder
+/// reference has already been dropped so direct scanout avoids per-frame
+/// `Arc` heap allocations.
+pub(super) fn prepare_capture_recycling<K: Eq + Hash, B>(
+	held: &mut Vec<(Arc<AtomicBool>, K, B)>,
+	indices: &mut HashMap<K, usize>,
+	recycle_pool: &mut Vec<Arc<AtomicBool>>,
+	recycle_cap: usize,
+	screen_dirty: bool,
+	capture_age: Duration,
+	flush_releases: impl FnOnce(),
+) -> CaptureTick {
+	let mut released = 0usize;
+	let mut i = 0;
+	while i < held.len() {
+		if held[i].0.load(Ordering::Acquire) {
+			let (consumed, buffer_id, _buffer) = held.swap_remove(i);
+			indices.remove(&buffer_id);
+			// Only recycle when we hold the sole remaining reference (both the
+			// encoder's ExportedFrame and any paired overlay hold are gone).
+			if recycle_pool.len() < recycle_cap && Arc::strong_count(&consumed) == 1 {
+				consumed.store(false, Ordering::Relaxed);
+				recycle_pool.push(consumed);
+			}
+			released += 1;
 		} else {
-			true
+			i += 1;
 		}
-	});
-	let released = previous - held.len();
+	}
 	if released != 0 {
 		flush_releases();
 	}
@@ -334,6 +355,25 @@ mod tests {
 		assert_eq!(held.len(), 1);
 		assert_eq!(indices.len(), 1);
 		assert_eq!(released.get(), 0);
+	}
+
+	#[test]
+	fn prepare_capture_recycles_only_unshared_consumed_flags() {
+		let unique_flag = Arc::new(AtomicBool::new(true));
+		let shared_flag = Arc::new(AtomicBool::new(true));
+		let external_ref = shared_flag.clone();
+		let unique_ptr = Arc::as_ptr(&unique_flag);
+		let mut held = vec![(unique_flag, 0usize, ()), (shared_flag, 1usize, ())];
+		let mut indices = HashMap::from([(0, 0), (1, 1)]);
+		let mut pool = Vec::new();
+		let tick = prepare_capture_recycling(&mut held, &mut indices, &mut pool, 4, false, Duration::ZERO, || {});
+		assert_eq!(tick.released, 2);
+		assert!(held.is_empty());
+		assert_eq!(pool.len(), 1);
+		assert_eq!(Arc::as_ptr(&pool[0]), unique_ptr);
+		assert!(!pool[0].load(Ordering::Relaxed));
+		// Still-referenced flag was not reset or recycled.
+		assert!(external_ref.load(Ordering::Relaxed));
 	}
 
 	#[test]

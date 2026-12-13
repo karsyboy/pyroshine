@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::time;
 
+use bytes::BytesMut;
 use pulseaudio::protocol::{self as pulse, ClientInfoList};
 
 use crate::session::stream::audio::pulse_server::dyn_buffer::DynPlaybackBuffer;
@@ -873,9 +875,14 @@ fn sanitize_prop_str(b: &[u8]) -> Result<&str, Error> {
 	Ok(s.trim_matches('"'))
 }
 
-pub(super) fn handle_stream_write(client: &mut Client, desc: pulse::Descriptor, payload: &[u8]) -> Result<(), Error> {
-	let stream = client
-		.playback_streams
+pub(super) fn handle_stream_write(
+	playback_streams: &mut BTreeMap<u32, PlaybackStream>,
+	outgoing: &mut BytesMut,
+	protocol_version: u16,
+	desc: pulse::Descriptor,
+	payload: &[u8],
+) -> Result<(), Error> {
+	let stream = playback_streams
 		.get_mut(&desc.channel)
 		.ok_or_else(|| -> Error { format!("invalid channel {}", desc.channel).into() })?;
 
@@ -891,10 +898,10 @@ pub(super) fn handle_stream_write(client: &mut Client, desc: pulse::Descriptor, 
 	let remaining = (stream.buffer_attr.max_length as usize).saturating_sub(buffer_len);
 	let payload = if payload.len() > remaining {
 		pulse::write_command_message(
-			&mut ClientWriter(&mut client.outgoing),
+			&mut ClientWriter(outgoing),
 			u32::MAX,
 			&pulse::Command::Overflow(payload.len().saturating_sub(remaining) as u32),
-			client.protocol_version,
+			protocol_version,
 		)?;
 		&payload[..remaining]
 	} else {
@@ -908,10 +915,10 @@ pub(super) fn handle_stream_write(client: &mut Client, desc: pulse::Descriptor, 
 		} else {
 			tracing::debug!("Starting playback for stream {}", desc.channel);
 			pulse::write_command_message(
-				&mut ClientWriter(&mut client.outgoing),
+				&mut ClientWriter(outgoing),
 				u32::MAX,
 				&pulse::Command::Started(desc.channel),
-				client.protocol_version,
+				protocol_version,
 			)?;
 			stream.state = StreamState::Playing;
 		}

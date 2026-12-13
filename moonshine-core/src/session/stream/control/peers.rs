@@ -27,7 +27,9 @@ use std::time::{Duration, Instant};
 
 use tokio_enet::PeerId;
 
-use super::{ControlMessage, ControlParseError, decrypt_control};
+#[cfg(test)]
+use super::decrypt_control;
+use super::{ControlCipher, ControlMessage, ControlParseError};
 use crate::session::authorization::StreamAuthorization;
 
 /// Sequence numbers tracked behind the highest authenticated one. Moonlight
@@ -201,7 +203,50 @@ impl ControlPeers {
 		}
 	}
 
+	/// Authenticate a received packet and decrypt its control message into
+	/// `cipher`'s reusable buffer without allocating or re-expanding the AES key.
+	pub(super) fn authenticate_with<'a>(
+		&mut self,
+		peer: PeerId,
+		packet: &[u8],
+		cipher: &'a mut ControlCipher,
+	) -> Result<&'a [u8], Rejection> {
+		let is_active = self.active() == Some(peer);
+		if !is_active && !self.candidates.contains(&peer) {
+			return Err(Rejection::Unauthorized);
+		}
+		let (sequence_number, tag, ciphertext) = match ControlMessage::from_bytes(packet) {
+			Ok(ControlMessage::Encrypted {
+				sequence_number,
+				tag,
+				ciphertext,
+			}) => (sequence_number, tag, ciphertext),
+			Ok(_) => return Err(Rejection::Plaintext),
+			Err(error) => return Err(Rejection::Malformed(error)),
+		};
+		if !is_active && self.active.is_some() {
+			return Err(Rejection::Superseded);
+		}
+		let plaintext = cipher
+			.decrypt_client(sequence_number, &tag, ciphertext)
+			.map_err(|()| Rejection::Authentication)?;
+		if !self.replay.accept(sequence_number) {
+			return Err(Rejection::Replay);
+		}
+		if !is_active {
+			// Ownership starts the liveness deadline, so a peer that
+			// authenticates once and then falls silent is still retired.
+			self.candidates.retain(|candidate| *candidate != peer);
+			self.active = Some(ActivePeer {
+				id: peer,
+				deadline: liveness_deadline(Instant::now(), self.liveness),
+			});
+		}
+		Ok(plaintext)
+	}
+
 	/// Authenticate a received packet and return its decrypted control message.
+	#[cfg(test)]
 	pub(super) fn authenticate(&mut self, peer: PeerId, packet: &[u8], key: &[u8]) -> Result<Vec<u8>, Rejection> {
 		let is_active = self.active() == Some(peer);
 		if !is_active && !self.candidates.contains(&peer) {

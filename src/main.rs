@@ -89,6 +89,17 @@ enum Command {
 		#[arg(long)]
 		attached: bool,
 	},
+	/// Run startup health/GPU probes in a short-lived child process so probe
+	/// drivers (EGL, Gallium, unused Vulkan ICDs) do not stay mapped in the daemon.
+	#[command(hide = true)]
+	Probe {
+		/// Run only the lightweight GPU capability probe (`--no-health-check`).
+		#[arg(long)]
+		capabilities_only: bool,
+		/// Write the JSON probe payload to this file instead of stdout.
+		#[arg(long)]
+		output: PathBuf,
+	},
 }
 
 #[derive(Subcommand, Debug)]
@@ -135,7 +146,12 @@ fn main() -> Result<(), ()> {
 	// the device helper enters the sandbox's namespaces, which needs a single-threaded process.
 	moonshine_core::sandbox::run_helper_if_requested();
 
+	// Media encoding, compositing, audio and FEC run on dedicated OS threads.
+	// Capping Tokio workers avoids multi-core work-stealing bounce and extra
+	// glibc malloc arenas while keeping concurrency for network, control and UI.
+	let worker_threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 2));
 	tokio::runtime::Builder::new_multi_thread()
+		.worker_threads(worker_threads)
 		.enable_all()
 		.build()
 		.map_err(|e| eprintln!("Failed to start the async runtime: {e}"))?
@@ -211,6 +227,29 @@ async fn run() -> Result<(), ()> {
 			.map_err(|error| eprintln!("{error}"));
 	}
 
+	// Internal isolated startup probe — read the parent's loaded Config snapshot
+	// from stdin, write JSON result to `--output`, and exit.
+	if let Some(Command::Probe {
+		capabilities_only,
+		output,
+	}) = args.command
+	{
+		let config: Config = serde_json::from_reader(std::io::stdin())
+			.map_err(|e| tracing::error!("Failed to read probe configuration snapshot: {e}"))?;
+		let json = tokio::task::spawn_blocking(move || {
+			if capabilities_only {
+				serde_json::to_vec(&healthcheck::probe_capabilities(Some(&config)))
+			} else {
+				serde_json::to_vec(&healthcheck::run_healthcheck(Some(&config)))
+			}
+		})
+		.await
+		.map_err(|e| tracing::error!("Failed to run isolated probe task: {e}"))?
+		.map_err(|e| tracing::error!("Failed to serialize probe result: {e}"))?;
+		std::fs::write(&output, json).map_err(|e| tracing::error!("Failed to write probe output: {e}"))?;
+		return Ok(());
+	}
+
 	let config_path = args.config.unwrap_or_else(default_config_path);
 	let config = Config::load_or_create(&config_path)?;
 	// Before anything can replace the executable (an upgrade).
@@ -236,8 +275,8 @@ async fn run() -> Result<(), ()> {
 		app_scanner::service::LibraryPaths::standard(),
 	);
 
-	// Run health checks unless the user explicitly disabled them.
-	// If health checks are disabled, we still probe the GPU for supported codecs and HDR support.
+	// Run health checks in a short-lived child process so EGL/Gallium and unused
+	// Vulkan ICDs probed at startup are not pinned in the daemon's address space.
 	let (supported_codecs, hdr_supported, dma_buf_supported, gpu_name, encoder_table, health) = if args.no_health_check
 	{
 		tracing::info!("Health checks disabled (--no-health-check); probing GPU capabilities only.");
@@ -246,12 +285,18 @@ async fn run() -> Result<(), ()> {
 			.await
 			.map_err(|e| tracing::error!("Failed to run the sandbox check: {e}"))?
 			.map_err(|e| tracing::error!("{e}"))?;
-		let capabilities = tokio::task::spawn_blocking({
-			let cfg = config.clone();
-			move || healthcheck::probe_capabilities(Some(&cfg))
-		})
-		.await
-		.map_err(|e| tracing::error!("Failed to run health check task: {e}"))?;
+		let capabilities = match run_isolated_probe::<healthcheck::Capabilities>(&config, true).await {
+			Ok(capabilities) => capabilities,
+			Err(error) => {
+				tracing::debug!(%error, "Isolated capability probe unavailable; probing in-process");
+				tokio::task::spawn_blocking({
+					let cfg = config.clone();
+					move || healthcheck::probe_capabilities(Some(&cfg))
+				})
+				.await
+				.map_err(|e| tracing::error!("Failed to run health check task: {e}"))?
+			},
+		};
 
 		(
 			capabilities.supported_codecs,
@@ -263,12 +308,18 @@ async fn run() -> Result<(), ()> {
 		)
 	} else {
 		tracing::debug!("Running health checks...");
-		let report = tokio::task::spawn_blocking({
-			let cfg = config.clone();
-			move || healthcheck::run_healthcheck(Some(&cfg))
-		})
-		.await
-		.map_err(|e| tracing::error!("Failed to run health check task: {e}"))?;
+		let report = match run_isolated_probe::<healthcheck::HealthReport>(&config, false).await {
+			Ok(report) => report,
+			Err(error) => {
+				tracing::debug!(%error, "Isolated health check unavailable; probing in-process");
+				tokio::task::spawn_blocking({
+					let cfg = config.clone();
+					move || healthcheck::run_healthcheck(Some(&cfg))
+				})
+				.await
+				.map_err(|e| tracing::error!("Failed to run health check task: {e}"))?
+			},
+		};
 
 		healthcheck::log_health_report(&report);
 		if !report.all_fatal_passed {
@@ -369,6 +420,81 @@ fn shutdown_exit_code(reason: ShutdownReason, session_is_idle: bool) -> i32 {
 		ShutdownReason::AppQuit if session_is_idle => 0,
 		_ => reason as i32,
 	}
+}
+
+struct TempProbeFile(PathBuf);
+
+impl TempProbeFile {
+	fn create() -> std::io::Result<Self> {
+		use std::os::unix::fs::OpenOptionsExt;
+		let dir = std::env::temp_dir();
+		let pid = std::process::id();
+		for attempt in 0u32..32 {
+			let path = dir.join(format!("moonshine-probe-{pid}-{attempt}.json"));
+			match std::fs::OpenOptions::new()
+				.write(true)
+				.create_new(true)
+				.mode(0o600)
+				.open(&path)
+			{
+				Ok(_) => return Ok(Self(path)),
+				Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+				Err(e) => return Err(e),
+			}
+		}
+		Err(std::io::Error::new(
+			std::io::ErrorKind::AlreadyExists,
+			"could not create unique probe output file",
+		))
+	}
+}
+
+impl Drop for TempProbeFile {
+	fn drop(&mut self) {
+		let _ = std::fs::remove_file(&self.0);
+	}
+}
+
+async fn run_isolated_probe<T: serde::de::DeserializeOwned>(
+	config: &Config,
+	capabilities_only: bool,
+) -> Result<T, String> {
+	use tokio::io::AsyncWriteExt;
+
+	let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+	let output = TempProbeFile::create().map_err(|e| format!("temp probe file failed: {e}"))?;
+	let config_json = serde_json::to_vec(config).map_err(|e| format!("failed to serialize probe config: {e}"))?;
+	let mut cmd = tokio::process::Command::new(exe);
+	cmd.arg("probe")
+		.arg("--output")
+		.arg(&output.0)
+		.stdin(std::process::Stdio::piped())
+		.kill_on_drop(true);
+	if capabilities_only {
+		cmd.arg("--capabilities-only");
+	}
+	let mut child = cmd.spawn().map_err(|e| format!("failed to spawn probe child: {e}"))?;
+	if let Some(mut stdin) = child.stdin.take() {
+		stdin
+			.write_all(&config_json)
+			.await
+			.map_err(|e| format!("failed to write probe config: {e}"))?;
+		stdin
+			.shutdown()
+			.await
+			.map_err(|e| format!("failed to close probe stdin: {e}"))?;
+	}
+	let status = child
+		.wait()
+		.await
+		.map_err(|e| format!("failed to wait on probe child: {e}"))?;
+	if !status.success() {
+		return Err(format!("probe child exited with {status}"));
+	}
+	let bytes = tokio::fs::read(&output.0)
+		.await
+		.map_err(|e| format!("failed to read probe output: {e}"))?;
+	serde_json::from_slice(&bytes).map_err(|e| format!("failed to parse probe output: {e}"))
 }
 
 fn init_tracing() {

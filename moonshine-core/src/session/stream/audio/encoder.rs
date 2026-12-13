@@ -1,27 +1,32 @@
+use std::sync::Arc;
+
 use async_shutdown::ShutdownManager;
-use fec_rs::ReedSolomon;
+use fec_rs::galois;
 use tokio::sync::mpsc;
 
-use crate::crypto::encrypt_cbc;
+use crate::crypto::encrypt_cbc_in_place;
 use crate::session::SessionKeysReceiver;
 use crate::session::keys::RemoteInputKeyId;
 use crate::session::lifecycle::{StartWaiter, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
-use crate::session::stream::RtpHeader;
 
 use crate::session::stream::audio::pulse_server::AudioFrame;
 use crate::session::stream::audio::{
-	AudioEncoderReconfigure, AudioPacketMessage, AudioStreamContext, OpusStreamConfig,
+	AudioEncoderReconfigure, AudioPacketMessage, AudioStreamContext, DirectAudioTarget, DirectSendOutcome,
+	OpusStreamConfig,
 };
 
 const NR_DATA_SHARDS: usize = 4;
 const NR_PARITY_SHARDS: usize = 2;
-const NR_TOTAL_SHARDS: usize = NR_DATA_SHARDS + NR_PARITY_SHARDS;
+// Moonlight's fixed OpenFEC rows from RtpAudioQueue.c, distinct from video FEC.
+// https://github.com/moonlight-stream/moonlight-common-c/blob/5de4a5b85a28d8d639482a1a105c3a06eb67a2fd/src/RtpAudioQueue.c#L57
+const AUDIO_PARITY: [[u8; NR_DATA_SHARDS]; NR_PARITY_SHARDS] = [[0x77, 0x40, 0x38, 0x0e], [0xc7, 0xa7, 0x0d, 0x6c]];
 // Moonlight AudioStream.c receives at most 1400 bytes, including RTP/FEC.
 const MAX_PACKET_SIZE: usize = 1400;
-const MAX_OPUS_PAYLOAD_SIZE: usize =
-	MAX_PACKET_SIZE - std::mem::size_of::<RtpHeader>() - std::mem::size_of::<AudioFecHeader>() - 16;
-const MAX_SHARD_SIZE: usize = MAX_PACKET_SIZE.div_ceil(16) * 16;
+const RTP_HEADER_SIZE: usize = 12;
+const FEC_HEADER_SIZE: usize = 12;
+const MAX_SHARD_SIZE: usize = MAX_PACKET_SIZE - FEC_HEADER_SIZE;
+const MAX_OPUS_PAYLOAD_SIZE: usize = MAX_SHARD_SIZE - RTP_HEADER_SIZE - 16;
 
 /// Moonlight's audio FEC reconstructs timestamps by adding the negotiated
 /// packet duration (in milliseconds) for each successive RTP sequence number.
@@ -53,19 +58,23 @@ impl AudioRtpClock {
 	}
 }
 
-#[derive(Debug)]
-#[repr(C)]
-struct AudioFecHeader {
-	pub shard_index: u8,
-	pub payload_type: u8,
-	pub base_sequence_number: u16,
-	pub base_timestamp: u32,
-	pub ssrc: u32,
+/// Accumulate each data packet before handing it to the sender. The first
+/// packet of a block overwrites both rows, including after a sequence wrap.
+fn update_parity(parity: &mut [[u8; MAX_SHARD_SIZE]; NR_PARITY_SHARDS], column: usize, packet: &[u8]) {
+	for (row, coefficients) in parity.iter_mut().zip(AUDIO_PARITY) {
+		let output = &mut row[..packet.len()];
+		if column == 0 {
+			galois::mul_slice(coefficients[column], packet, output);
+		} else {
+			galois::mul_slice_xor(coefficients[column], packet, output);
+		}
+	}
 }
 
 pub(crate) struct AudioEncoder {}
 
 impl AudioEncoder {
+	#[cfg(test)]
 	#[allow(clippy::too_many_arguments)]
 	pub fn spawn(
 		sample_rate: u32,
@@ -80,6 +89,37 @@ impl AudioEncoder {
 		generation: u64,
 		demand: crate::session::stream::MediaDemand,
 	) -> Result<(), ()> {
+		Self::spawn_with_direct(
+			sample_rate,
+			context,
+			frame_rx,
+			frame_recycle_tx,
+			keys_rx,
+			packet_tx,
+			stop,
+			start,
+			reconfigure_rx,
+			generation,
+			demand,
+			None,
+		)
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	pub fn spawn_with_direct(
+		sample_rate: u32,
+		context: AudioStreamContext,
+		frame_rx: crossbeam_channel::Receiver<AudioFrame>,
+		frame_recycle_tx: crossbeam_channel::Sender<AudioFrame>,
+		keys_rx: SessionKeysReceiver,
+		packet_tx: mpsc::Sender<AudioPacketMessage>,
+		stop: ShutdownManager<SessionShutdownReason>,
+		start: StartWaiter,
+		reconfigure_rx: crossbeam_channel::Receiver<AudioEncoderReconfigure>,
+		generation: u64,
+		demand: crate::session::stream::MediaDemand,
+		direct_target: Option<Arc<DirectAudioTarget>>,
+	) -> Result<(), ()> {
 		let stream_config = &context.audio_config.stream_config;
 		tracing::debug!("Starting audio encoder.");
 		tracing::debug!(
@@ -92,9 +132,6 @@ impl AudioEncoder {
 
 		let encoder = create_encoder(sample_rate, stream_config, context.packet_duration_ms)?;
 
-		let fec_encoder = ReedSolomon::new(NR_DATA_SHARDS, NR_PARITY_SHARDS)
-			.map_err(|e| tracing::warn!("Failed to create FEC encoder: {e}"))?;
-
 		let inner = AudioEncoderInner {};
 		let worker = WorkerGuard::register(&stop, SessionShutdownReason::AudioEncoderStopped)?;
 		std::thread::Builder::new()
@@ -106,7 +143,6 @@ impl AudioEncoder {
 					context.packet_duration_ms,
 					frame_rx,
 					frame_recycle_tx,
-					fec_encoder,
 					encoder,
 					keys_rx,
 					context.encrypt_audio,
@@ -116,6 +152,7 @@ impl AudioEncoder {
 					reconfigure_rx,
 					generation,
 					demand,
+					direct_target,
 				)
 			})
 			.map_err(|e| tracing::error!("Failed to start audio encode thread: {e}"))?;
@@ -175,7 +212,6 @@ impl AudioEncoderInner {
 		packet_duration_ms: u32,
 		frame_rx: crossbeam_channel::Receiver<AudioFrame>,
 		frame_recycle_tx: crossbeam_channel::Sender<AudioFrame>,
-		mut fec_encoder: ReedSolomon,
 		mut encoder: opus::MSEncoder,
 		keys_rx: SessionKeysReceiver,
 		mut encrypt: bool,
@@ -185,11 +221,8 @@ impl AudioEncoderInner {
 		reconfigure_rx: crossbeam_channel::Receiver<AudioEncoderReconfigure>,
 		mut generation: u64,
 		demand: crate::session::stream::MediaDemand,
+		direct_target: Option<Arc<DirectAudioTarget>>,
 	) {
-		let rt = tokio::runtime::Builder::new_current_thread()
-			.enable_all()
-			.build()
-			.expect("Failed to build tokio runtime for audio encoder");
 		// The keys published with the starting generation. Captured now rather
 		// than at `StartB`, which may arrive after a newer resume published other
 		// keys; that resume's PLAY then reconfigures with its own snapshot.
@@ -197,32 +230,35 @@ impl AudioEncoderInner {
 		// Reconfiguration is served before `StartB` (a reconnect may negotiate
 		// with a session whose client never sent it); encoding is not.
 		let mut started = false;
-		let not_started = crossbeam_channel::never::<AudioFrame>();
 		let mut sequence_number = 0u16;
 		let mut rtp_clock = AudioRtpClock::new(packet_duration_ms);
 
-		// For unknown reasons, the RS parity matrix computed by our RS implementation.
-		// doesn't match the one Nvidia uses for audio data. I'm not exactly sure why,
-		// but we can simply replace it with the matrix generated by OpenFEC which
-		// works correctly. This is possible because the data and FEC shard count is
-		// constant and known in advance.
-		// Source: https://github.com/moonlight-stream/moonlight-common-c/blob/5de4a5b85a28d8d639482a1a105c3a06eb67a2fd/src/RtpAudioQueue.c#L57.
-		// TODO: Find a way to fix this, it is very ugly..
-		fec_encoder
-			.set_parity_matrix(&[0x77, 0x40, 0x38, 0x0e, 0xc7, 0xa7, 0x0d, 0x6c])
-			.expect("Moonlight audio parity matrix must match Reed-Solomon shard layout");
-		let mut fec_encoder = fec_rs::ShardByShard::new(&fec_encoder);
-
-		let mut shards = vec![vec![0u8; MAX_SHARD_SIZE]; NR_TOTAL_SHARDS];
-
-		// These values will be used for the parity shards, but they need to be copied from the first data shard.
-		let mut base_sequence_number = 0u16;
+		let mut parity = [[0u8; MAX_SHARD_SIZE]; NR_PARITY_SHARDS];
 		let mut base_timestamp = 0u32;
+		// Opus writes into the RTP payload, leaving a full block for CBC padding.
+		let mut packet = [0u8; MAX_SHARD_SIZE];
+		let mut repair_buf = [0u8; MAX_PACKET_SIZE];
 
-		// A buffer for an audio sample after it has been encoded.
-		// Reserve space for RTP, FEC and worst-case CBC padding. High-quality
-		// surround bitrate is constrained by this budget at the negotiated duration.
-		let mut encoded_audio = vec![0u8; MAX_OPUS_PAYLOAD_SIZE];
+		let send_packet = |generation: u64, bytes: &[u8]| -> bool {
+			if let Some(direct) = &direct_target {
+				match direct.try_send(generation, bytes) {
+					DirectSendOutcome::Sent | DirectSendOutcome::Drop => return true,
+					DirectSendOutcome::FallbackChannel => {
+						direct.note_queued();
+					},
+				}
+			}
+			let sent = packet_tx
+				.blocking_send(AudioPacketMessage::Packet {
+					generation,
+					data: bytes.to_vec(),
+				})
+				.is_ok();
+			if !sent && let Some(direct) = &direct_target {
+				direct.note_drained();
+			}
+			sent
+		};
 
 		while !stop.is_shutdown_triggered() {
 			let frame = loop {
@@ -238,72 +274,94 @@ impl AudioEncoderInner {
 						});
 					}
 				}
-				let frames = if started { &frame_rx } else { &not_started };
-				crossbeam_channel::select! {
-					recv(reconfigure_rx) -> command => {
-						let command = match command {
-							Ok(command) => command,
-							Err(_) => return,
-						};
-						match create_encoder(sample_rate, &command.context.audio_config.stream_config, command.context.packet_duration_ms) {
-							Ok(reconfigured) => encoder = reconfigured,
-							Err(()) => {
-								let _ = command.applied.send(Err(()));
+
+				let pending_reconfigure = if !started {
+					match reconfigure_rx.recv_timeout(std::time::Duration::from_millis(5)) {
+						Ok(command) => Some(command),
+						Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+							if stop.is_shutdown_triggered() {
+								tracing::debug!("Audio encoder stopped before start signal.");
 								return;
-							},
-						}
-						encrypt = command.context.encrypt_audio;
-						generation = command.generation;
-						keys = command.keys;
-						sequence_number = 0;
-						rtp_clock = AudioRtpClock::new(command.context.packet_duration_ms);
-						fec_encoder.reset_force();
-						for shard in &mut shards {
-							shard.fill(0);
-						}
-						while let Ok(stale) = frame_rx.try_recv() {
-							let _ = frame_recycle_tx.try_send(AudioFrame {
-								buf: stale.buf,
-								capture_ts_ms: 0,
-				generation,
-							});
-						}
-						let (ready, waiting) = tokio::sync::oneshot::channel();
-						if packet_tx.blocking_send(AudioPacketMessage::BeginEpoch {
+							}
+							continue;
+						},
+						Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+					}
+				} else {
+					match reconfigure_rx.try_recv() {
+						Ok(command) => Some(command),
+						Err(crossbeam_channel::TryRecvError::Empty) => None,
+						Err(crossbeam_channel::TryRecvError::Disconnected) => return,
+					}
+				};
+
+				if let Some(command) = pending_reconfigure {
+					match create_encoder(
+						sample_rate,
+						&command.context.audio_config.stream_config,
+						command.context.packet_duration_ms,
+					) {
+						Ok(reconfigured) => encoder = reconfigured,
+						Err(()) => {
+							let _ = command.applied.send(Err(()));
+							return;
+						},
+					}
+					encrypt = command.context.encrypt_audio;
+					generation = command.generation;
+					keys = command.keys;
+					sequence_number = 0;
+					rtp_clock = AudioRtpClock::new(command.context.packet_duration_ms);
+					parity.fill([0; MAX_SHARD_SIZE]);
+					while let Ok(stale) = frame_rx.try_recv() {
+						let _ = frame_recycle_tx.try_send(AudioFrame {
+							buf: stale.buf,
+							capture_ts_ms: 0,
+							generation,
+						});
+					}
+					let (ready, waiting) = tokio::sync::oneshot::channel();
+					if packet_tx
+						.blocking_send(AudioPacketMessage::BeginEpoch {
 							generation,
 							qos: command.context.qos,
 							ready,
-						}).is_err() || rt.block_on(waiting).is_err() {
-							let _ = command.applied.send(Err(()));
-							return;
+						})
+						.is_err()
+						|| waiting.blocking_recv().is_err()
+					{
+						let _ = command.applied.send(Err(()));
+						return;
+					}
+					let _ = command.applied.send(Ok(()));
+					continue;
+				}
+
+				// Steady state: wait directly on the single frame channel (no
+				// crossbeam `select!` registration/unregistration every 5 ms).
+				match frame_rx.recv_timeout(std::time::Duration::from_millis(25)) {
+					Ok(frame) => {
+						// While no client receives audio (PERF-001), the PCM is
+						// returned unencoded; Pulse keeps serving the application.
+						if frame.generation == generation && demand.wanted() {
+							break frame;
 						}
-						let _ = command.applied.send(Ok(()));
+						let _ = frame_recycle_tx.try_send(frame);
 					},
-					recv(frames) -> frame => match frame {
-						Ok(frame) => {
-							// While no client receives audio (PERF-001), the PCM is
-							// returned unencoded; Pulse keeps serving the application.
-							if frame.generation == generation && demand.wanted() { break frame; }
-							let _ = frame_recycle_tx.try_send(frame);
-						},
-						Err(_) => {
-							tracing::debug!("PulseServer channel closed.");
-							return;
-						},
-					},
-					// Polls the start latch before `StartB` and the stop afterwards.
-					default(std::time::Duration::from_millis(if started { 100 } else { 5 })) => {
+					Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
 						if stop.is_shutdown_triggered() {
-							if !started {
-								tracing::debug!("Audio encoder stopped before start signal.");
-							}
 							return;
 						}
+					},
+					Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+						tracing::debug!("PulseServer channel closed.");
+						return;
 					},
 				}
 			};
 
-			let encoded_size = match encoder.encode_float(&frame.buf, &mut encoded_audio) {
+			let (rtp, payload) = packet.split_at_mut(RTP_HEADER_SIZE);
+			let encoded_size = match encoder.encode_float(&frame.buf, &mut payload[..MAX_OPUS_PAYLOAD_SIZE]) {
 				Ok(encoded_size) => encoded_size,
 				Err(e) => {
 					tracing::warn!("Failed to encode audio: {e}");
@@ -320,142 +378,71 @@ impl AudioEncoderInner {
 				},
 			};
 
-			// Encrypt the audio data if encryption is enabled.
-			let payload = match encrypt {
-				true => {
-					let iv = audio_iv(keys.key_id(), sequence_number);
-					match encrypt_cbc(&encoded_audio[..encoded_size], keys.key().as_bytes(), &iv) {
-						Ok(payload) => payload,
-						Err(e) => {
-							tracing::warn!("Failed to encrypt audio: {e}");
-							let _ = frame_recycle_tx.try_send(AudioFrame {
-								buf: frame.buf,
-								capture_ts_ms: 0,
-								generation,
-							});
-							continue;
-						},
-					}
-				},
-				false => encoded_audio[..encoded_size].to_vec(),
+			let payload_len = if encrypt {
+				let iv = audio_iv(keys.key_id(), sequence_number);
+				match encrypt_cbc_in_place(payload, encoded_size, keys.key().as_bytes(), &iv) {
+					Ok(size) => size,
+					Err(e) => {
+						tracing::warn!("Failed to encrypt audio: {e}");
+						let _ = frame_recycle_tx.try_send(AudioFrame {
+							buf: frame.buf,
+							capture_ts_ms: 0,
+							generation,
+						});
+						continue;
+					},
+				}
+			} else {
+				encoded_size
 			};
 
-			// Advance only when a packet is ready to transmit, together with the
-			// sequence number: a skipped packet must not shift the FEC block's
-			// inferred base timestamp.
+			// Advance the timestamp and sequence together only for completed packets.
 			let timestamp = rtp_clock.next_timestamp();
-
-			let shard = &mut shards[sequence_number as usize % NR_DATA_SHARDS];
-
-			{
-				// Set the RTP header in the memory of the shard.
-				let rtp_header = unsafe { &mut *(shard.as_mut_ptr() as *mut RtpHeader) };
-				rtp_header.header = 0x80u8.to_be();
-				rtp_header.packet_type = 97u8.to_be();
-				rtp_header.sequence_number = sequence_number.to_be();
-				rtp_header.timestamp = timestamp.to_be();
-				rtp_header.ssrc = 0;
-
-				// For FEC, copy the sequence number and timestamp of the first of the sequence of audio packets.
-				if (sequence_number as usize).is_multiple_of(NR_DATA_SHARDS) {
-					// Copy some values, but note that they are big-endian (as expected by Moonlight).
-					base_sequence_number = rtp_header.sequence_number;
-					base_timestamp = rtp_header.timestamp;
-				}
+			let column = sequence_number as usize % NR_DATA_SHARDS;
+			if column == 0 {
+				base_timestamp = timestamp;
 			}
-
+			rtp[0] = 0x80;
+			rtp[1] = 97;
+			rtp[2..4].copy_from_slice(&sequence_number.to_be_bytes());
+			rtp[4..8].copy_from_slice(&timestamp.to_be_bytes());
+			// SSRC stays zero. Protect exactly the transmitted bytes, including RTP.
+			let data = &packet[..RTP_HEADER_SIZE + payload_len];
+			update_parity(&mut parity, column, data);
 			sequence_number = sequence_number.wrapping_add(1);
 
-			// Copy the payload to the shard.
-			unsafe {
-				std::ptr::copy_nonoverlapping(
-					payload.as_ptr(),
-					shard.as_mut_ptr().add(std::mem::size_of::<RtpHeader>()),
-					payload.len(),
-				);
-			}
-
-			// Crop the shard to the length that we want to send it.
-			let data_shard_size = std::mem::size_of::<RtpHeader>() + payload.len();
-			let data_shard = shard[..data_shard_size].to_vec();
-
-			if packet_tx
-				.blocking_send(AudioPacketMessage::Packet {
-					generation,
-					data: data_shard,
-				})
-				.is_err()
-			{
+			if !send_packet(generation, data) {
 				tracing::debug!("Failed to send packet over channel, channel is likely closed.");
 				break;
 			}
 
-			{
-				// Create a view of just the data itself for encoding.
-				let mut shards: Vec<&mut [u8]> = shards.iter_mut().map(|s| &mut s[..data_shard_size]).collect();
-				if let Err(e) = fec_encoder.encode(&mut shards) {
-					tracing::warn!("Failed to encode data shard in FEC block: {e}");
-				}
-			}
+			if column == NR_DATA_SHARDS - 1 {
+				let base_sequence = sequence_number.wrapping_sub(NR_DATA_SHARDS as u16);
+				let payload_tail_len = data.len() - RTP_HEADER_SIZE;
+				let repair_len = 24 + payload_tail_len;
+				let mut send_failed = false;
+				for (index, row) in parity.iter().enumerate() {
+					// Keep the parity-coded first RTP byte. The remaining fields
+					// describe the repair packet and the block it protects.
+					repair_buf[0] = row[0];
+					repair_buf[1] = 127;
+					repair_buf[2..4].copy_from_slice(&sequence_number.wrapping_add(index as u16).to_be_bytes());
+					repair_buf[4..12].fill(0); // timestamp, SSRC
+					repair_buf[12] = index as u8;
+					repair_buf[13] = 97;
+					repair_buf[14..16].copy_from_slice(&base_sequence.to_be_bytes());
+					repair_buf[16..20].copy_from_slice(&base_timestamp.to_be_bytes());
+					repair_buf[20..24].fill(0); // SSRC
+					repair_buf[24..repair_len].copy_from_slice(&row[RTP_HEADER_SIZE..data.len()]);
 
-			// If the last packet, compute and send parity shards.
-			if (sequence_number as usize).is_multiple_of(NR_DATA_SHARDS) {
-				if fec_encoder.reset().is_err() {
-					tracing::warn!("Parity is not ready, but we were expecting it to be ready.");
-					fec_encoder.reset_force();
-					let _ = frame_recycle_tx.try_send(AudioFrame {
-						buf: frame.buf,
-						capture_ts_ms: 0,
-						generation,
-					});
-					continue;
-				}
-
-				for (shard_index, shard) in shards[NR_DATA_SHARDS..].iter_mut().enumerate() {
-					{
-						let rtp_header = unsafe { &mut *(shard.as_mut_ptr() as *mut RtpHeader) };
-						rtp_header.sequence_number = (sequence_number + shard_index as u16).to_be();
-						rtp_header.packet_type = 127u8.to_be();
-						rtp_header.timestamp = 0u32.to_be();
-						rtp_header.ssrc = 0u32.to_be();
-					}
-
-					// Make room for the AudioFecHeader by moving the payload back.
-					unsafe {
-						std::ptr::copy(
-							shard.as_mut_ptr().add(std::mem::size_of::<RtpHeader>()),
-							shard
-								.as_mut_ptr()
-								.add(std::mem::size_of::<RtpHeader>() + std::mem::size_of::<AudioFecHeader>()),
-							payload.len(),
-						);
-					}
-
-					{
-						let fec_header = unsafe {
-							&mut *(shard.as_mut_ptr().add(std::mem::size_of::<RtpHeader>()) as *mut AudioFecHeader)
-						};
-						fec_header.shard_index = (shard_index as u8).to_be();
-						fec_header.payload_type = 97u8.to_be();
-						fec_header.base_sequence_number = base_sequence_number;
-						fec_header.base_timestamp = base_timestamp;
-						fec_header.ssrc = 0u32;
-					}
-
-					let parity_shard_size =
-						std::mem::size_of::<RtpHeader>() + std::mem::size_of::<AudioFecHeader>() + payload.len();
-					let parity_shard = shard[..parity_shard_size].to_vec();
-
-					if packet_tx
-						.blocking_send(AudioPacketMessage::Packet {
-							generation,
-							data: parity_shard,
-						})
-						.is_err()
-					{
+					if !send_packet(generation, &repair_buf[..repair_len]) {
 						tracing::debug!("Failed to send packet over channel, channel is likely closed.");
+						send_failed = true;
 						break;
 					}
+				}
+				if send_failed {
+					break;
 				}
 			}
 
@@ -474,6 +461,28 @@ impl AudioEncoderInner {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::crypto::encrypt_cbc;
+
+	#[test]
+	fn incremental_audio_parity_matches_moonlight_matrix_across_blocks() {
+		let mut reference = fec_rs::ReedSolomon::new(4, 2).unwrap();
+		reference
+			.set_parity_matrix(&[0x77, 0x40, 0x38, 0x0e, 0xc7, 0xa7, 0x0d, 0x6c])
+			.unwrap();
+		let mut parity = [[0xbd; MAX_SHARD_SIZE]; NR_PARITY_SHARDS];
+		for len in [MAX_SHARD_SIZE, 137, 92, MAX_SHARD_SIZE] {
+			let mut block: Vec<Vec<u8>> = (0..6)
+				.map(|index| (0..len).map(|i| (index * 37 + i * 5 + len) as u8).collect())
+				.collect();
+			for (column, data) in block.iter().take(4).enumerate() {
+				update_parity(&mut parity, column, data);
+			}
+			reference.encode(&mut block).unwrap();
+			for (row, expected) in parity.iter().zip(&block[4..]) {
+				assert_eq!(&row[..len], expected);
+			}
+		}
+	}
 
 	#[test]
 	fn timestamps_match_moonlight_audio_fec_block_layout() {
@@ -805,6 +814,7 @@ mod tests {
 			let mut reference =
 				create_encoder(48_000, &context.audio_config.stream_config, context.packet_duration_ms).unwrap();
 			let mut encoded = vec![0; MAX_SHARD_SIZE];
+			let mut block = Vec::new();
 			for sequence in 0..4u16 {
 				frames
 					.send(AudioFrame {
@@ -837,7 +847,12 @@ mod tests {
 					)
 					.unwrap()
 				);
+				block.push(data);
 			}
+			let mut reference = fec_rs::ReedSolomon::new(4, 2).unwrap();
+			reference.set_parity_matrix(AUDIO_PARITY.as_flattened()).unwrap();
+			block.resize(6, vec![0; block[0].len()]);
+			reference.encode(&mut block).unwrap();
 			for parity in 0..2u8 {
 				let AudioPacketMessage::Packet {
 					generation: actual,
@@ -853,7 +868,12 @@ mod tests {
 				assert!(data.len() <= MAX_PACKET_SIZE);
 				assert_eq!(data[1], 127);
 				assert_eq!(data[12], parity);
-				assert_eq!(&data[14..16], &[0, 0]); // FEC base sequence restarts
+				let row = &block[4 + parity as usize];
+				assert_eq!(data[0], row[0]);
+				assert_eq!(&data[2..12], &[0, 4 + parity, 0, 0, 0, 0, 0, 0, 0, 0]);
+				assert_eq!(data[13], 97);
+				assert_eq!(&data[14..24], &[0; 10]); // base sequence, timestamp and SSRC restart
+				assert_eq!(&data[24..], &row[12..]);
 			}
 		}
 		stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
@@ -944,5 +964,41 @@ mod tests {
 			assert_eq!(iv[..4], expected.to_be_bytes(), "{key_id} + {sequence}");
 			assert_eq!(iv[4..], [0; 12]);
 		}
+	}
+
+	#[tokio::test]
+	async fn direct_udp_target_sends_without_channel_and_respects_pause_and_generation() {
+		use crate::session::authorization::StreamAuthorization;
+		use std::time::Duration;
+
+		let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let client_addr = client.local_addr().unwrap();
+		let auth = StreamAuthorization::new(1, "127.0.0.1".parse().unwrap()).unwrap();
+		let (auth_tx, auth_rx) = tokio::sync::watch::channel(auth);
+		let target = DirectAudioTarget::from_tokio(&server, auth_rx).unwrap();
+
+		// Before publish, datagrams are dropped without waking the channel.
+		assert_eq!(target.try_send(1, b"early"), DirectSendOutcome::Drop);
+
+		// Once published for the active generation, datagrams go straight out over UDP.
+		target.publish(true, false, 1, Some((1, client_addr)));
+		assert_eq!(target.try_send(1, b"direct-audio"), DirectSendOutcome::Sent);
+		let mut buf = [0u8; 32];
+		let (len, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(&buf[..len], b"direct-audio");
+
+		// Pause clears the target immediately.
+		target.publish(true, true, 1, None);
+		assert_eq!(target.try_send(1, b"paused"), DirectSendOutcome::Drop);
+
+		// Re-publishing then rotating authorization generation suppresses stale packets.
+		target.publish(true, false, 1, Some((1, client_addr)));
+		let auth2 = StreamAuthorization::new(2, "127.0.0.1".parse().unwrap()).unwrap();
+		auth_tx.send_replace(auth2);
+		assert_eq!(target.try_send(1, b"stale"), DirectSendOutcome::Drop);
 	}
 }

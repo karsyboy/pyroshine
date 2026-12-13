@@ -82,6 +82,151 @@ pub(crate) fn wire_v1_frame_budget(bitrate: usize, fps: u32) -> Option<usize> {
 	(1024..=PYROWAVE_MAX_FRAME_BYTES - 8).contains(&bytes).then_some(bytes)
 }
 
+/// Matches `PyroWave::BitstreamPacket` in `vendor/pyrowave/pyrowave_bitstream.hpp`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RawBitstreamPacket {
+	pub(crate) offset_u32: u32,
+	pub(crate) num_words: u32,
+}
+
+/// Construct the 8-byte little-endian `BitstreamSequenceHeader` matching
+/// `vendor/pyrowave/pyrowave_encoder.cpp` and `vendor/pyrowave/pyrowave_c.cpp`.
+pub(crate) fn build_sequence_header(
+	width: u32,
+	height: u32,
+	sequence: u32,
+	total_blocks: usize,
+	chroma: ChromaFormat,
+	hdr: bool,
+	narrow_range: bool,
+) -> Result<[u8; 8], &'static str> {
+	if width == 0 || width > (1 << 14) || height == 0 || height > (1 << 14) {
+		return Err("PyroWave dimensions exceed 14-bit sequence header range");
+	}
+	if total_blocks >= (1 << 24) {
+		return Err("PyroWave block count exceeds 24-bit sequence header range");
+	}
+	let word0: u32 = ((width - 1) & 0x3fff) | (((height - 1) & 0x3fff) << 14) | ((sequence & 0x7) << 28) | (1u32 << 31);
+	let hdr_bit = u32::from(hdr);
+	let narrow_bit = u32::from(narrow_range);
+	let chroma_bit = u32::from(chroma == ChromaFormat::Yuv444);
+	// code = BITSTREAM_EXTENDED_CODE_START_OF_FRAME (0), chroma_siting = CHROMA_SITING_CENTER (0).
+	let word1: u32 = (total_blocks as u32 & 0x00ff_ffff)
+		| (chroma_bit << 26)
+		| (hdr_bit << 27)
+		| (hdr_bit << 28)
+		| (hdr_bit << 29)
+		| (narrow_bit << 30);
+	let mut bytes = [0u8; 8];
+	bytes[..4].copy_from_slice(&word0.to_le_bytes());
+	bytes[4..8].copy_from_slice(&word1.to_le_bytes());
+	Ok(bytes)
+}
+
+/// Persistently mapped raw PyroWave encoder output for the most recently
+/// completed frame. Borrows the encoder so no new submission can overwrite the
+/// mapped host readback buffers while shards are copied out.
+pub(crate) struct MappedPyroWaveFrame<'a> {
+	header: [u8; 8],
+	meta: &'a [RawBitstreamPacket],
+	bitstream: &'a [u8],
+	/// Total wire-v1 frame size in bytes (8-byte sequence header + all non-zero blocks).
+	total_bytes: usize,
+	pub(crate) import: Duration,
+	pub(crate) submit: Duration,
+	pub(crate) encode_wait: Duration,
+}
+
+impl<'a> MappedPyroWaveFrame<'a> {
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn from_raw(
+		width: u32,
+		height: u32,
+		chroma: ChromaFormat,
+		hdr: bool,
+		narrow_range: bool,
+		meta: &'a [RawBitstreamPacket],
+		bitstream: &'a [u8],
+		import: Duration,
+		submit: Duration,
+		encode_wait: Duration,
+	) -> Result<Self, &'static str> {
+		let first = meta.first().ok_or("PyroWave mapped metadata is empty")?;
+		let seq_offset = (first.offset_u32 as usize)
+			.checked_mul(4)
+			.ok_or("PyroWave block 0 offset overflow")?;
+		let seq_word = bitstream
+			.get(seq_offset..seq_offset.checked_add(4).ok_or("PyroWave block 0 offset overflow")?)
+			.ok_or("PyroWave block 0 header lies outside mapped bitstream")?;
+		let sequence = (u32::from_le_bytes(seq_word.try_into().unwrap()) >> 28) & 0x7;
+
+		let mut total_bytes: usize = 8;
+		let mut non_zero_blocks: usize = 0;
+		for pkt in meta {
+			if pkt.num_words == 0 {
+				continue;
+			}
+			let byte_offset = (pkt.offset_u32 as usize)
+				.checked_mul(4)
+				.ok_or("PyroWave block offset overflow")?;
+			let byte_len = (pkt.num_words as usize)
+				.checked_mul(4)
+				.ok_or("PyroWave block size overflow")?;
+			if byte_len < 8 {
+				return Err("PyroWave block shorter than 8-byte header");
+			}
+			let byte_end = byte_offset.checked_add(byte_len).ok_or("PyroWave block end overflow")?;
+			if byte_end > bitstream.len() {
+				return Err("PyroWave block lies outside mapped bitstream");
+			}
+			total_bytes = total_bytes
+				.checked_add(byte_len)
+				.ok_or("PyroWave total frame size overflow")?;
+			if total_bytes > PYROWAVE_MAX_FRAME_BYTES {
+				return Err("PyroWave frame exceeds wire-v1 3 MiB limit");
+			}
+			non_zero_blocks += 1;
+		}
+		let header = build_sequence_header(width, height, sequence, non_zero_blocks, chroma, hdr, narrow_range)?;
+		Ok(Self {
+			header,
+			meta,
+			bitstream,
+			total_bytes,
+			import,
+			submit,
+			encode_wait,
+		})
+	}
+
+	pub(crate) fn header(&self) -> &[u8; 8] {
+		&self.header
+	}
+
+	pub(crate) fn total_bytes(&self) -> usize {
+		self.total_bytes
+	}
+
+	pub(crate) fn blocks(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
+		self.meta.iter().filter(|pkt| pkt.num_words != 0).map(|pkt| {
+			let start = pkt.offset_u32 as usize * 4;
+			let len = pkt.num_words as usize * 4;
+			&self.bitstream[start..start + len]
+		})
+	}
+
+	/// Materialize the contiguous wire-v1 frame (for browser WebTransport clients and tests).
+	pub(crate) fn to_vec(&self) -> Vec<u8> {
+		let mut out = Vec::with_capacity(self.total_bytes);
+		out.extend_from_slice(&self.header);
+		for block in self.blocks() {
+			out.extend_from_slice(block);
+		}
+		out
+	}
+}
+
 type DeviceHandle = *mut c_void;
 type EncoderHandle = *mut c_void;
 type ImageHandle = *mut c_void;
@@ -166,13 +311,6 @@ struct OverlayLayer {
 #[repr(C)]
 struct RateControl {
 	maximum_bitstream_size: usize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct Packet {
-	offset: usize,
-	size: usize,
 }
 
 #[repr(C)]
@@ -320,8 +458,8 @@ type EncodeScaledLayers = unsafe extern "C" fn(
 	u32,
 	*const RateControl,
 ) -> ResultCode;
-type ComputeNumPackets = unsafe extern "C" fn(EncoderHandle, usize, *mut usize) -> ResultCode;
-type Packetize = unsafe extern "C" fn(EncoderHandle, *mut Packet, usize, *mut usize, *mut c_void, usize) -> ResultCode;
+type GetMappedRawBitstream =
+	unsafe extern "C" fn(EncoderHandle, *mut *const c_void, *mut usize, *mut *const c_void, *mut usize) -> ResultCode;
 
 struct Api {
 	// Must outlive every copied symbol pointer below.
@@ -340,8 +478,7 @@ struct Api {
 	get_image_view: GetImageView,
 	encode_scaled: EncodeScaled,
 	encode_scaled_layers: EncodeScaledLayers,
-	compute_num_packets: ComputeNumPackets,
-	packetize: Packetize,
+	get_mapped_raw_bitstream: GetMappedRawBitstream,
 }
 
 /// The pinned library's soname.
@@ -433,8 +570,10 @@ impl Api {
 					get_image_view: symbol!("pyrowave_image_get_image_view", GetImageView),
 					encode_scaled: symbol!("pyrowave_encoder_encode_gpu_scaled", EncodeScaled),
 					encode_scaled_layers: symbol!("pyrowave_encoder_encode_gpu_scaled_layers", EncodeScaledLayers),
-					compute_num_packets: symbol!("pyrowave_encoder_compute_num_packets", ComputeNumPackets),
-					packetize: symbol!("pyrowave_encoder_packetize", Packetize),
+					get_mapped_raw_bitstream: symbol!(
+						"pyrowave_encoder_get_mapped_raw_bitstream",
+						GetMappedRawBitstream
+					),
 					_library: library,
 				};
 				return Ok(Rc::new(api));
@@ -741,12 +880,13 @@ impl<T> ImageCache<T> {
 	}
 }
 
-pub(crate) struct EncodedFrame {
-	pub data: Vec<u8>,
-	pub data_size: usize,
-	pub import: std::time::Duration,
-	pub submit: std::time::Duration,
-	pub encode_wait: std::time::Duration,
+#[derive(Clone, Copy)]
+struct LastMappedState {
+	hdr: bool,
+	narrow_range: bool,
+	import: Duration,
+	submit: Duration,
+	encode_wait: Duration,
 }
 
 pub(crate) struct PyroWaveEncoder {
@@ -763,6 +903,13 @@ pub(crate) struct PyroWaveEncoder {
 	transfer_logged: bool,
 	/// See [`PyroWaveEncoder::set_sdr_content_as_sdr`].
 	sdr_content_as_sdr: bool,
+	/// Metadata for replaying the last successfully completed mapped frame.
+	last_mapped: Option<LastMappedState>,
+	/// Largest `maximum_frame_bytes` already allocated in the C encoder's
+	/// readback buffer. When a subsequent submission stays within this budget,
+	/// pre-submit C errors cannot replace or overwrite the mapped output, so
+	/// `last_mapped` remains valid for replay.
+	mapped_buffer_capacity: usize,
 }
 
 /// Whether a frame of `color_space` is encoded as HDR10 in a stream whose
@@ -771,7 +918,7 @@ pub(crate) struct PyroWaveEncoder {
 /// BT.709 primaries and matrix), as the conventional codecs do; otherwise
 /// PyroWave maps them into HDR10.
 pub(crate) fn encodes_as_hdr(format_hdr: bool, sdr_content_as_sdr: bool, color_space: FrameColorSpace) -> bool {
-	format_hdr && !(sdr_content_as_sdr && !color_space.is_hdr())
+	format_hdr && (!sdr_content_as_sdr || color_space.is_hdr())
 }
 
 impl PyroWaveEncoder {
@@ -887,6 +1034,8 @@ impl PyroWaveEncoder {
 			scaling_logged: false,
 			transfer_logged: false,
 			sdr_content_as_sdr: false,
+			last_mapped: None,
+			mapped_buffer_capacity: 0,
 		})
 	}
 
@@ -1044,11 +1193,115 @@ impl PyroWaveEncoder {
 		encodes_as_hdr(self.format.hdr, self.sdr_content_as_sdr, color_space)
 	}
 
-	/// Encode one frame and read back its bitstream.
+	/// Read the encoder's persistently mapped raw bitstream and metadata buffers
+	/// after waiting on the queued frame fence. Takes individual fields so
+	/// `encode_mapped` can update counters and `last_mapped` without re-scanning
+	/// metadata.
+	#[allow(clippy::too_many_arguments)]
+	fn read_mapped_raw<'a>(
+		device: &'a Device,
+		handle: EncoderHandle,
+		visible_width: u32,
+		visible_height: u32,
+		chroma: ChromaFormat,
+		hdr: bool,
+		narrow_range: bool,
+		import: Duration,
+		submit: Duration,
+		encode_wait_start: Option<Instant>,
+		fallback_encode_wait: Duration,
+	) -> Result<MappedPyroWaveFrame<'a>, EncodeFailure> {
+		let mut bitstream_ptr: *const c_void = ptr::null();
+		let mut bitstream_size: usize = 0;
+		let mut meta_ptr: *const c_void = ptr::null();
+		let mut meta_size: usize = 0;
+		// SAFETY: out pointers are valid for the call; PyroWave waits for the
+		// frame's fence before returning pointers to its persistently mapped
+		// readback buffers, which stay untouched while the encoder is borrowed.
+		check_frame(
+			unsafe {
+				(device.api.get_mapped_raw_bitstream)(
+					handle,
+					&mut bitstream_ptr,
+					&mut bitstream_size,
+					&mut meta_ptr,
+					&mut meta_size,
+				)
+			},
+			EncodeStage::Wait,
+			SourceAccess::Completed,
+			"reading PyroWave mapped raw bitstream",
+		)?;
+		let encode_wait = encode_wait_start.map_or(fallback_encode_wait, |submitted| submitted.elapsed());
+		let invalid = |msg: &str| {
+			EncodeFailure::new(
+				EncodeStage::Readback,
+				Recovery::DropFrame,
+				SourceAccess::Completed,
+				msg.to_string(),
+			)
+		};
+		if bitstream_ptr.is_null() || meta_ptr.is_null() || bitstream_size == 0 || meta_size == 0 {
+			return Err(invalid("PyroWave returned null or empty mapped bitstream buffers"));
+		}
+		if !meta_size.is_multiple_of(std::mem::size_of::<RawBitstreamPacket>())
+			|| !(meta_ptr as usize).is_multiple_of(std::mem::align_of::<RawBitstreamPacket>())
+		{
+			return Err(invalid("PyroWave mapped metadata buffer is misaligned or truncated"));
+		}
+		let meta_len = meta_size / std::mem::size_of::<RawBitstreamPacket>();
+		// SAFETY: pointers were checked non-null and aligned; lengths come from
+		// PyroWave's own host-mapped Vulkan buffers, which remain mapped and
+		// immutable until the next encode submission (`&mut self`).
+		let bitstream = unsafe { std::slice::from_raw_parts(bitstream_ptr.cast::<u8>(), bitstream_size) };
+		let meta = unsafe { std::slice::from_raw_parts(meta_ptr.cast::<RawBitstreamPacket>(), meta_len) };
+		MappedPyroWaveFrame::from_raw(
+			visible_width,
+			visible_height,
+			chroma,
+			hdr,
+			narrow_range,
+			meta,
+			bitstream,
+			import,
+			submit,
+			encode_wait,
+		)
+		.map_err(invalid)
+	}
+
+	/// Whether a valid completed frame is still resident in the encoder's
+	/// mapped readback buffers and can be replayed via [`Self::last_mapped`].
+	pub(crate) fn has_last_mapped(&self) -> bool {
+		self.last_mapped.is_some()
+	}
+
+	/// Borrow the last successfully encoded frame directly from PyroWave's
+	/// mapped readback buffers without retaining an extra CPU copy.
+	pub(crate) fn last_mapped(&mut self) -> Option<MappedPyroWaveFrame<'_>> {
+		let state = self.last_mapped?;
+		Self::read_mapped_raw(
+			&self.device,
+			self.handle,
+			self.visible_width,
+			self.visible_height,
+			self.format.chroma,
+			state.hdr,
+			state.narrow_range,
+			state.import,
+			state.submit,
+			None,
+			state.encode_wait,
+		)
+		.ok()
+	}
+
+	/// Encode one frame and borrow its persistently mapped raw bitstream for
+	/// single-copy packetization directly into network shard storage.
 	///
 	/// On every return, including errors, no submitted GPU work still reads the
 	/// frame's source (see [`frame_failure`]); the returned failure states so.
-	pub(crate) fn encode(&mut self, frame: &ExportedFrame, mut data: Vec<u8>) -> Result<EncodedFrame, EncodeFailure> {
+	pub(crate) fn encode_mapped(&mut self, frame: &ExportedFrame) -> Result<MappedPyroWaveFrame<'_>, EncodeFailure> {
 		let started = std::time::Instant::now();
 		if !self.scaling_logged {
 			if frame.width == self.visible_width && frame.height == self.visible_height {
@@ -1099,11 +1352,20 @@ impl PyroWaveEncoder {
 			FrameColorSpace::Bt2020Pq => vk::ColorSpaceKHR::HDR10_ST2084_EXT,
 			FrameColorSpace::ScrgbLinear => vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT,
 		};
-		let output_color_space = if self.encodes_as_hdr(frame.color_space) {
+		let hdr = self.encodes_as_hdr(frame.color_space);
+		let output_color_space = if hdr {
 			vk::ColorSpaceKHR::HDR10_ST2084_EXT
 		} else {
 			vk::ColorSpaceKHR::SRGB_NONLINEAR
 		};
+		let ycbcr_range = match self.format.range {
+			ColorRange::Full => vk::SamplerYcbcrRange::ITU_FULL,
+			ColorRange::Limited => vk::SamplerYcbcrRange::ITU_NARROW,
+		};
+		// Mirror `vendor/pyrowave/pyrowave_c.cpp`: NV12 and P010 skip color conversion.
+		let ycbcr_input = view.view_format == vk::Format::G8_B8R8_2PLANE_420_UNORM
+			|| view.view_format == vk::Format::G16_B16R16_2PLANE_420_UNORM;
+		let narrow_range = ycbcr_range == vk::SamplerYcbcrRange::ITU_NARROW && !ycbcr_input;
 		let scaling = ScaledEncodeInfo {
 			view,
 			input_color_space,
@@ -1125,10 +1387,7 @@ impl PyroWaveEncoder {
 			// sequence header. Pyrolight always asks for full range; Moonlight
 			// clients such as Nightjar default to limited and convert with
 			// their own setting rather than the header, so it must be honored.
-			ycbcr_range: match self.format.range {
-				ColorRange::Full => vk::SamplerYcbcrRange::ITU_FULL,
-				ColorRange::Limited => vk::SamplerYcbcrRange::ITU_NARROW,
-			},
+			ycbcr_range,
 			ycbcr_range_bit_depth: u32::from(self.format.bit_depth.bits()),
 		};
 		let rate = RateControl {
@@ -1196,9 +1455,16 @@ impl PyroWaveEncoder {
 				opaque: false,
 			})
 		});
-		// SAFETY: all referenced objects remain alive until packetize waits for
-		// this submission below. External DMA-BUF images are documented GENERAL.
-		// Overlay pixels are copied by the library during the call.
+		// If the frame budget grew past what the C encoder already allocated,
+		// `pyrowave_encoder_prepare_encode_buffers` may replace the mapped
+		// readback buffer even if a later setup step fails. Otherwise a failed
+		// submission leaves the previous completed mapped output untouched.
+		if self.maximum_frame_bytes > self.mapped_buffer_capacity {
+			self.last_mapped = None;
+		}
+		// SAFETY: all referenced objects remain alive until read_mapped_frame
+		// waits for this submission's fence below. External DMA-BUF images are
+		// documented GENERAL. Overlay pixels are copied during the call.
 		check_frame(
 			unsafe {
 				if layer_count == 0 {
@@ -1219,60 +1485,29 @@ impl PyroWaveEncoder {
 			SourceAccess::NotSubmitted,
 			"submitting the PyroWave GPU encode",
 		)?;
+		// Submission succeeded: the GPU will now overwrite the mapped readback
+		// buffers, so invalidate the prior replay snapshot until readback finishes.
+		self.last_mapped = None;
 		let submitted = std::time::Instant::now();
-
-		let mut packet_count = 0usize;
-		// SAFETY: packet_count is a valid out pointer; this waits for GPU work.
-		check_frame(
-			unsafe { (self.device.api.compute_num_packets)(self.handle, PYROWAVE_MAX_FRAME_BYTES, &mut packet_count) },
-			EncodeStage::Wait,
-			SourceAccess::Completed,
-			"computing PyroWave packet count",
+		let import_dur = imported.duration_since(started);
+		let submit_dur = submitted.duration_since(imported);
+		let mapped = Self::read_mapped_raw(
+			&self.device,
+			self.handle,
+			self.visible_width,
+			self.visible_height,
+			self.format.chroma,
+			hdr,
+			narrow_range,
+			import_dur,
+			submit_dur,
+			Some(submitted),
+			Duration::ZERO,
 		)?;
-		// The checked fence wait above completed every GPU read of the source.
-		if packet_count != 1 {
-			return Err(EncodeFailure::new(
-				EncodeStage::Readback,
-				Recovery::DropFrame,
-				SourceAccess::Completed,
-				format!(
-					"PyroWave frame cannot be represented by wire version 1 (produced {packet_count} codec packets)"
-				),
-			));
-		}
-		let mut packet = Packet::default();
-		let output_capacity = self.maximum_frame_bytes + 4096;
-		if data.len() != output_capacity {
-			data.resize(output_capacity, 0);
-		}
-		let mut written_packets = packet_count;
-		// SAFETY: output arrays are sized as requested by compute_num_packets;
-		// PyroWave validates the bitstream buffer capacity.
-		check_frame(
-			unsafe {
-				(self.device.api.packetize)(
-					self.handle,
-					&mut packet,
-					PYROWAVE_MAX_FRAME_BYTES,
-					&mut written_packets,
-					data.as_mut_ptr().cast(),
-					data.len(),
-				)
-			},
-			EncodeStage::Readback,
-			SourceAccess::Completed,
-			"reading the PyroWave bitstream",
-		)?;
-		if written_packets != 1 || packet.offset != 0 || packet.size < 8 || packet.size > data.len() {
-			return Err(EncodeFailure::new(
-				EncodeStage::Readback,
-				Recovery::DropFrame,
-				SourceAccess::Completed,
-				"PyroWave returned an invalid wire-v1 frame",
-			));
-		}
-		let ready = std::time::Instant::now();
-		if packet.size.saturating_mul(100) >= self.maximum_frame_bytes.saturating_mul(98) {
+		self.mapped_buffer_capacity = self.mapped_buffer_capacity.max(self.maximum_frame_bytes);
+		let total_bytes = mapped.total_bytes();
+		let encode_wait = mapped.encode_wait;
+		if total_bytes.saturating_mul(100) >= self.maximum_frame_bytes.saturating_mul(98) {
 			self.consecutive_near_limit_frames = self.consecutive_near_limit_frames.saturating_add(1);
 			if self.consecutive_near_limit_frames >= 30
 				&& self
@@ -1280,7 +1515,7 @@ impl PyroWaveEncoder {
 					.is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(30))
 			{
 				tracing::warn!(
-					encoded_bytes = packet.size,
+					encoded_bytes = total_bytes,
 					maximum_frame_bytes = self.maximum_frame_bytes,
 					"PyroWave frames repeatedly saturate the configured frame budget; image quality may be rate-limited"
 				);
@@ -1289,13 +1524,14 @@ impl PyroWaveEncoder {
 		} else {
 			self.consecutive_near_limit_frames = 0;
 		}
-		Ok(EncodedFrame {
-			data,
-			data_size: packet.size,
-			import: imported.duration_since(started),
-			submit: submitted.duration_since(imported),
-			encode_wait: ready.duration_since(submitted),
-		})
+		self.last_mapped = Some(LastMappedState {
+			hdr,
+			narrow_range,
+			import: import_dur,
+			submit: submit_dur,
+			encode_wait,
+		});
+		Ok(mapped)
 	}
 
 	/// Call only at a diagnostic boundary, after packetization completed GPU
@@ -1579,6 +1815,92 @@ mod tests {
 		for fourcc in [0x34324241, 0x34325241, 0x30334241, 0x30335241, 0x48344241] {
 			assert!(drm_fourcc_to_vk(fourcc).is_ok());
 		}
+	}
+
+	#[test]
+	fn mapped_frame_builds_exact_sequence_header_and_validates_block_bounds() {
+		// Two non-zero blocks interleaved with an empty block.
+		let mut bitstream = vec![0u8; 64];
+		// Block 0 at word offset 2 (byte 8), 3 words (12 bytes), sequence = 5.
+		let blk0_w0: u32 = 0x1234 | (3u32 << 16) | (5u32 << 28);
+		let blk0_w1: u32 = 0x42;
+		bitstream[8..12].copy_from_slice(&blk0_w0.to_le_bytes());
+		bitstream[12..16].copy_from_slice(&blk0_w1.to_le_bytes());
+		bitstream[16..20].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+		// Block 2 at word offset 7 (byte 28), 2 words (8 bytes).
+		let blk2_w0: u32 = 0x5678 | (2u32 << 16) | (5u32 << 28);
+		let blk2_w1: u32 = 0x11 | (2u32 << 8);
+		bitstream[28..32].copy_from_slice(&blk2_w0.to_le_bytes());
+		bitstream[32..36].copy_from_slice(&blk2_w1.to_le_bytes());
+
+		let meta = [
+			RawBitstreamPacket {
+				offset_u32: 2,
+				num_words: 3,
+			},
+			RawBitstreamPacket {
+				offset_u32: 5,
+				num_words: 0,
+			},
+			RawBitstreamPacket {
+				offset_u32: 7,
+				num_words: 2,
+			},
+		];
+		let mapped = MappedPyroWaveFrame::from_raw(
+			3840,
+			2160,
+			ChromaFormat::Yuv444,
+			true,
+			true,
+			&meta,
+			&bitstream,
+			Duration::ZERO,
+			Duration::ZERO,
+			Duration::ZERO,
+		)
+		.unwrap();
+		assert_eq!(mapped.total_bytes(), 8 + 12 + 8);
+		let w0 = u32::from_le_bytes(mapped.header()[0..4].try_into().unwrap());
+		let w1 = u32::from_le_bytes(mapped.header()[4..8].try_into().unwrap());
+		assert_eq!(w0 & 0x3fff, 3839);
+		assert_eq!((w0 >> 14) & 0x3fff, 2159);
+		assert_eq!((w0 >> 28) & 0x7, 5);
+		assert_eq!(w0 >> 31, 1);
+		assert_eq!(w1 & 0x00ff_ffff, 2);
+		assert_eq!((w1 >> 24) & 0x3, 0);
+		assert_eq!((w1 >> 26) & 1, 1); // 4:4:4
+		assert_eq!((w1 >> 27) & 1, 1); // BT.2020 primaries
+		assert_eq!((w1 >> 28) & 1, 1); // PQ transfer
+		assert_eq!((w1 >> 29) & 1, 1); // BT.2020 matrix
+		assert_eq!((w1 >> 30) & 1, 1); // narrow range
+		assert_eq!((w1 >> 31) & 1, 0); // center siting
+		let flat = mapped.to_vec();
+		assert_eq!(flat.len(), 28);
+		assert_eq!(&flat[..8], mapped.header());
+		assert_eq!(&flat[8..20], &bitstream[8..20]);
+		assert_eq!(&flat[20..28], &bitstream[28..36]);
+
+		// Out-of-bounds block must be rejected.
+		let bad_meta = [RawBitstreamPacket {
+			offset_u32: 15,
+			num_words: 3,
+		}];
+		assert!(
+			MappedPyroWaveFrame::from_raw(
+				3840,
+				2160,
+				ChromaFormat::Yuv420,
+				false,
+				false,
+				&bad_meta,
+				&bitstream,
+				Duration::ZERO,
+				Duration::ZERO,
+				Duration::ZERO,
+			)
+			.is_err()
+		);
 	}
 
 	#[test]

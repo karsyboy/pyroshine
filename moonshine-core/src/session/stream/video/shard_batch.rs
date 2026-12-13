@@ -163,12 +163,100 @@ pub(crate) struct TransportCompletion {
 }
 
 /// Maximum recycled frame shard allocations retained by a stream's packetizer.
-const MAX_POOLED_SHARD_BUFFERS: usize = 4;
+/// At steady state at most two batches overlap (one sending, one packetizing).
+const MAX_POOLED_SHARD_BUFFERS: usize = 2;
 /// Skip retaining extreme outlier allocations across frames.
 const MAX_POOLED_SHARD_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 /// Recycled backing buffers returned when a [`ShardBatch`] finishes or drops.
 pub(crate) type ShardBufferPool = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+/// Inline completion observer carried by [`ShardBatch`] so the video hot path
+/// reports transport completion without boxing a closure on every frame.
+pub(super) enum BatchObserver {
+	PyroWave {
+		stats: super::FrameStats,
+		stats_tx: tokio::sync::broadcast::Sender<super::FrameStats>,
+		completion_tx: std::sync::mpsc::SyncSender<super::pipeline::PyroWaveCompletion>,
+		epoch: u64,
+		frame_number: u32,
+		rate_generation: Option<u64>,
+		packet_count: usize,
+		packetized: Instant,
+		created_at: Instant,
+	},
+	Conventional {
+		stats: super::FrameStats,
+		stats_tx: tokio::sync::broadcast::Sender<super::FrameStats>,
+		idr_tx: tokio::sync::broadcast::Sender<()>,
+		packet_count: usize,
+		packetized: Instant,
+		created_at: Instant,
+	},
+	#[cfg(test)]
+	Callback(Box<dyn FnOnce(TransportCompletion) + Send>),
+}
+
+impl BatchObserver {
+	fn notify(self, completion: TransportCompletion) {
+		match self {
+			Self::PyroWave {
+				mut stats,
+				stats_tx,
+				completion_tx,
+				epoch,
+				frame_number,
+				rate_generation,
+				packet_count,
+				packetized,
+				created_at,
+			} => {
+				let started = completion.send_started_at.unwrap_or(completion.finished_at);
+				stats.enqueue = started.saturating_duration_since(packetized);
+				stats.send = completion.finished_at.saturating_duration_since(started);
+				stats.total = completion.finished_at.saturating_duration_since(created_at);
+				stats.wire_bytes = completion.outcome.submitted_payload_bytes;
+				stats.packet_count = completion.outcome.submitted_datagrams;
+				stats.attempted_packet_count = completion.outcome.attempted_datagrams;
+				stats.failed_packet_count = completion.outcome.failed_datagrams;
+				stats.discarded_packet_count =
+					packet_count.saturating_sub(stats.packet_count + stats.failed_packet_count);
+				let _ = completion_tx.try_send(super::pipeline::PyroWaveCompletion {
+					epoch,
+					frame_number,
+					rate_generation,
+					send: stats.send,
+				});
+				let _ = stats_tx.send(stats);
+			},
+			Self::Conventional {
+				mut stats,
+				stats_tx,
+				idr_tx,
+				packet_count,
+				packetized,
+				created_at,
+			} => {
+				let started = completion.send_started_at.unwrap_or(completion.finished_at);
+				stats.enqueue = started.saturating_duration_since(packetized);
+				stats.send = completion.finished_at.saturating_duration_since(started);
+				stats.total = completion.finished_at.saturating_duration_since(created_at);
+				stats.wire_bytes = completion.outcome.submitted_payload_bytes;
+				stats.packet_count = completion.outcome.submitted_datagrams;
+				stats.attempted_packet_count = completion.outcome.attempted_datagrams;
+				stats.failed_packet_count = completion.outcome.failed_datagrams;
+				stats.discarded_packet_count =
+					packet_count.saturating_sub(stats.packet_count + stats.failed_packet_count);
+				if completion.disposition == CompletionDisposition::Failed {
+					let _ = idr_tx.send(());
+				}
+				let _ = stats_tx.send(stats);
+			},
+			#[cfg(test)]
+			Self::Callback(cb) => cb(completion),
+		}
+	}
+}
 
 /// A batch of equal-sized network shards stored in a single contiguous buffer.
 ///
@@ -176,8 +264,10 @@ pub(crate) type ShardBufferPool = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
 /// (~50–100 per frame). All shards are packed into a single `Vec<u8>`
 /// and accessed via `chunks_exact(shard_size)`.
 pub(crate) struct ShardBatch {
-	/// Contiguous buffer holding `shard_count * shard_size` bytes.
+	/// Keep the initialized tail for reuse. Only the first `frame_len` bytes
+	/// belong to this batch and may be sent or counted.
 	data: Vec<u8>,
+	frame_len: usize,
 	/// Optional pool to recycle `data` back into on drop.
 	buffer_pool: Option<ShardBufferPool>,
 	/// Size of each shard in bytes.
@@ -200,7 +290,7 @@ pub(crate) struct ShardBatch {
 	disposition: CompletionDisposition,
 	release: Option<NetworkCredit>,
 	storage: Option<QueueStorage>,
-	observer: Option<Box<dyn FnOnce(TransportCompletion) + Send>>,
+	observer: Option<BatchObserver>,
 	send_completion: Option<std::sync::mpsc::SyncSender<TransportCompletion>>,
 }
 
@@ -210,6 +300,7 @@ impl ShardBatch {
 	pub fn empty() -> Self {
 		Self {
 			data: Vec::new(),
+			frame_len: 0,
 			buffer_pool: None,
 			shard_size: 0,
 			frame_number: 0,
@@ -232,13 +323,13 @@ impl ShardBatch {
 
 	/// Raw contiguous buffer for GSO sends.
 	pub fn as_bytes(&self) -> &[u8] {
-		&self.data
+		&self.data[..self.frame_len]
 	}
 
 	/// Mutable contiguous buffer, for a sender that rewrites shard headers in
 	/// place between sends (the calibration probe reuses one batch per step).
 	pub fn as_bytes_mut(&mut self) -> &mut [u8] {
-		&mut self.data
+		&mut self.data[..self.frame_len]
 	}
 
 	/// Size of each individual shard.
@@ -248,7 +339,7 @@ impl ShardBatch {
 
 	/// Number of shards in this batch.
 	pub fn shard_count(&self) -> usize {
-		self.data.len().checked_div(self.shard_size).unwrap_or(0)
+		self.frame_len.checked_div(self.shard_size).unwrap_or(0)
 	}
 
 	pub fn frame_number(&self) -> u32 {
@@ -318,7 +409,7 @@ impl ShardBatch {
 	}
 
 	pub fn track_queue(&mut self, depth: Arc<QueueDepth>) {
-		let bytes = self.data.len();
+		let bytes = self.frame_len;
 		let frames = depth.frames.fetch_add(1, Ordering::Relaxed) + 1;
 		let total = depth.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
 		depth.high_frames.fetch_max(frames, Ordering::Relaxed);
@@ -330,8 +421,13 @@ impl ShardBatch {
 		self.release = Some(credit);
 	}
 
+	pub(super) fn set_observer(&mut self, observer: BatchObserver) {
+		self.observer = Some(observer);
+	}
+
+	#[cfg(test)]
 	pub fn observe_completion(&mut self, observer: impl FnOnce(TransportCompletion) + Send + 'static) {
-		self.observer = Some(Box::new(observer));
+		self.observer = Some(BatchObserver::Callback(Box::new(observer)));
 	}
 
 	pub fn mark_send_started(&mut self) {
@@ -339,7 +435,7 @@ impl ShardBatch {
 	}
 
 	pub fn transport_parts(&mut self) -> (&[u8], &mut TransportOutcome) {
-		(&self.data, &mut self.outcome)
+		(&self.data[..self.frame_len], &mut self.outcome)
 	}
 
 	pub fn finish(&mut self, disposition: CompletionDisposition) -> TransportCompletion {
@@ -378,8 +474,7 @@ impl ShardBatch {
 				.shard_count()
 				.saturating_sub(self.outcome.submitted_datagrams + self.outcome.failed_datagrams),
 			discarded_payload_bytes: self
-				.data
-				.len()
+				.frame_len
 				.saturating_sub(self.outcome.submitted_payload_bytes + self.outcome.failed_datagrams * self.shard_size),
 		};
 		self.storage.take();
@@ -388,7 +483,7 @@ impl ShardBatch {
 			let _ = signal.try_send(completion);
 		}
 		if let Some(observer) = self.observer.take() {
-			observer(completion);
+			observer.notify(completion);
 		}
 		completion
 	}
@@ -430,6 +525,7 @@ impl Drop for ShardBatch {
 /// headers) and is **not** included in FEC encoding.
 pub(crate) struct ShardBuf {
 	data: Vec<u8>,
+	frame_len: usize,
 	block_start: usize,
 	/// Total bytes per shard slot (prefix_size + data_size).
 	stride: usize,
@@ -440,6 +536,13 @@ pub(crate) struct ShardBuf {
 	shard_count: usize,
 }
 
+const PARALLEL_PARITY_BYTES: usize = 1_000_000;
+
+enum RowSchedule<'a> {
+	Serial,
+	Parallel(Option<&'a rayon::ThreadPool>),
+}
+
 impl ShardBuf {
 	/// Allocate a zeroed buffer for `shard_count` shards of `data_size` bytes
 	/// each, with `prefix_size` bytes reserved before each shard.
@@ -447,6 +550,7 @@ impl ShardBuf {
 		let stride = prefix_size + data_size;
 		Self {
 			data: vec![0u8; shard_count * stride],
+			frame_len: shard_count * stride,
 			block_start: 0,
 			stride,
 			prefix_size,
@@ -466,6 +570,7 @@ impl ShardBuf {
 		data.resize(needed, 0);
 		Self {
 			data,
+			frame_len: needed,
 			block_start: 0,
 			stride,
 			prefix_size,
@@ -487,14 +592,24 @@ impl ShardBuf {
 	) -> Self {
 		let stride = prefix_size + data_size;
 		let needed = shard_count * stride;
+		// An outlier cannot return to the pool. Leave the reusable buffers
+		// there for the next frame instead of growing and discarding one.
+		if needed > MAX_POOLED_SHARD_BUFFER_BYTES {
+			return Self::new(shard_count, data_size, prefix_size);
+		}
 		let mut data = pool.lock().ok().and_then(|mut guard| guard.pop()).unwrap_or_default();
+		if needed > data.capacity() {
+			// Vec's default doubling can cross the pool limit even when the
+			// frame fits. Allow modest headroom for varying frame sizes.
+			let capacity = (data.capacity() + data.capacity() / 4).clamp(needed, MAX_POOLED_SHARD_BUFFER_BYTES);
+			data.reserve_exact(capacity - data.len());
+		}
 		if data.len() < needed {
 			data.resize(needed, 0);
-		} else {
-			data.truncate(needed);
 		}
 		Self {
 			data,
+			frame_len: needed,
 			block_start: 0,
 			stride,
 			prefix_size,
@@ -505,7 +620,7 @@ impl ShardBuf {
 
 	/// Select one FEC block within the owned frame allocation. No bytes move.
 	pub fn select_block(&mut self, start: usize, count: usize) {
-		assert!((start + count) * self.stride <= self.data.len());
+		assert!((start + count) * self.stride <= self.frame_len);
 		self.block_start = start;
 		self.shard_count = count;
 	}
@@ -525,26 +640,134 @@ impl ShardBuf {
 		&mut self.data[start..start + self.prefix_size]
 	}
 
-	/// Provide mutable shard slices for FEC encoding.
-	///
-	/// Returns a `Vec` of `ShardSlice` wrappers that implement
-	/// `AsRef<[u8]> + AsMut<[u8]>`, suitable for fec-rs.
-	///
-	/// Only the data portion of each shard is included; the prefix is excluded.
-	pub fn as_fec_slices(&mut self) -> Vec<ShardSlice<'_>> {
-		// This is safe because each ShardSlice references a non-overlapping region.
-		let ptr = self.data.as_mut_ptr();
+	/// All blocks except the last have the same layout. When the blocks
+	/// divide evenly among workers, join the pool just once per frame.
+	/// A minimum parity request can round up differently in the last block,
+	/// so check that it fits the chunk before splitting the frame.
+	pub(super) fn encode_frame_parity(
+		&mut self,
+		blocks: &[super::packetizer::FecBlock],
+		pool: Option<&rayon::ThreadPool>,
+	) {
+		use rayon::prelude::*;
+
+		let first = blocks[0];
 		let stride = self.stride;
-		let prefix_size = self.prefix_size;
-		let data_size = self.data_size;
-		(0..self.shard_count)
-			.map(|i| {
-				let slice = unsafe {
-					std::slice::from_raw_parts_mut(ptr.add((self.block_start + i) * stride + prefix_size), data_size)
+		let prefix = self.prefix_size;
+		let frame = &mut self.data[..self.frame_len];
+		if let Some(pool) = pool
+			&& blocks.len() > 1
+			&& blocks.len().is_multiple_of(pool.current_num_threads())
+			&& first.parity * first.data * self.data_size > PARALLEL_PARITY_BYTES
+			&& blocks[blocks.len() - 1].shard_count() <= first.shard_count()
+		{
+			pool.install(|| {
+				frame
+					.par_chunks_mut(first.shard_count() * stride)
+					.zip_eq(blocks)
+					.for_each(|(bytes, block)| {
+						Self::encode_block(bytes, stride, prefix, block.data, RowSchedule::Serial);
+					});
+			});
+			return;
+		}
+		let mut remaining = frame;
+		for block in blocks {
+			let (bytes, rest) = remaining.split_at_mut(block.shard_count() * stride);
+			if block.parity > 0 {
+				Self::encode_block(bytes, stride, prefix, block.data, RowSchedule::Parallel(pool));
+			}
+			remaining = rest;
+		}
+	}
+
+	/// Compute Moonlight's Cauchy parity rows directly in the selected block.
+	/// Data rows are the identity, so the sender needs no per-layout matrix.
+	fn encode_block(block: &mut [u8], stride: usize, prefix: usize, data_shards: usize, schedule: RowSchedule<'_>) {
+		use fec_rs::galois;
+		use rayon::prelude::*;
+		use std::sync::LazyLock;
+
+		static INVERSE: LazyLock<[u8; 256]> =
+			LazyLock::new(|| std::array::from_fn(|i| if i == 0 { 0 } else { galois::div(1, i as u8) }));
+
+		let shard_count = block.len() / stride;
+		debug_assert!(data_shards > 0 && data_shards < shard_count);
+		debug_assert!(shard_count <= super::packetizer::MAX_SHARDS);
+		let data_size = stride - prefix;
+		let (data, parity) = block.split_at_mut(data_shards * stride);
+		let rows = shard_count - data_shards;
+		let inverse = &*INVERSE;
+
+		#[cfg(target_arch = "x86_64")]
+		let use_avx512 = is_x86_feature_detected!("avx512f")
+			&& is_x86_feature_detected!("avx512bw")
+			&& is_x86_feature_detected!("gfni");
+		#[cfg(not(target_arch = "x86_64"))]
+		let use_avx512 = false;
+
+		if use_avx512 {
+			#[cfg(target_arch = "x86_64")]
+			{
+				let group_rows = 4;
+				let group_size = group_rows * stride;
+				let group = |(index, slots): (usize, &mut [u8])| {
+					let row = index * group_rows;
+					// SAFETY: `use_avx512` checked AVX-512F, AVX-512BW, and GFNI above.
+					unsafe {
+						match slots.len() / stride {
+							4 => parity_group::<4>(data, slots, stride, prefix, rows, row, inverse),
+							3 => parity_group::<3>(data, slots, stride, prefix, rows, row, inverse),
+							2 => parity_group::<2>(data, slots, stride, prefix, rows, row, inverse),
+							_ => parity_group::<1>(data, slots, stride, prefix, rows, row, inverse),
+						}
+					}
 				};
-				ShardSlice(slice)
-			})
-			.collect()
+				if let RowSchedule::Parallel(pool) = schedule
+					&& rows > group_rows
+					&& rows * data_shards * data_size > PARALLEL_PARITY_BYTES
+				{
+					let mut parallel = || parity.par_chunks_mut(group_size).enumerate().for_each(group);
+					match pool {
+						Some(pool) => pool.install(parallel),
+						None => parallel(),
+					}
+				} else {
+					parity.chunks_mut(group_size).enumerate().for_each(group);
+				}
+			}
+			return;
+		}
+
+		let (first, rest) = data.split_at(stride);
+		let (mul, mul_xor) = galois::detect_mul_slice();
+		let encode = |(row, slot): (usize, &mut [u8])| {
+			let output = &mut slot[prefix..];
+			// fec-rs uses 1 / ((rows + column) XOR row) in GF(256). The
+			// operands are disjoint, so the denominator cannot be zero.
+			// Only the first column can differ from row by just the low bit.
+			let coefficient = inverse[rows ^ row];
+			if coefficient == 1 {
+				output.copy_from_slice(&first[prefix..]);
+			} else {
+				mul(coefficient, &first[prefix..], output);
+			}
+			for (column, input) in (rows + 1..).zip(rest.chunks_exact(stride)) {
+				mul_xor(inverse[column ^ row], &input[prefix..], output);
+			}
+		};
+		if let RowSchedule::Parallel(pool) = schedule
+			&& rows > 1
+			&& rows * data_shards * data_size > PARALLEL_PARITY_BYTES
+		{
+			let mut parallel = || parity.par_chunks_mut(stride).enumerate().for_each(encode);
+			match pool {
+				Some(pool) => pool.install(parallel),
+				None => parallel(),
+			}
+		} else {
+			parity.chunks_mut(stride).enumerate().for_each(encode);
+		}
 	}
 
 	/// Convert into a ShardBatch for sending over the channel.
@@ -554,6 +777,7 @@ impl ShardBuf {
 	pub fn into_batch(self) -> ShardBatch {
 		ShardBatch {
 			data: self.data,
+			frame_len: self.frame_len,
 			buffer_pool: None,
 			shard_size: self.stride,
 			frame_number: 0,
@@ -575,21 +799,123 @@ impl ShardBuf {
 	}
 }
 
-/// A mutable reference to one shard within a `ShardBuf`.
-///
-/// Implements `AsRef<[u8]> + AsMut<[u8]>` so it can be used with
-/// fec-rs's `encode()` method.
-pub(crate) struct ShardSlice<'a>(&'a mut [u8]);
+/// Up to four independent Cauchy rows share the same input loads. Accumulate
+/// 128 bytes per row in registers and write each output byte just once, with
+/// AVX-512BW masked loads/stores for any trailing bytes `< 128` (including
+/// encrypted 1,376-byte shards).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,gfni")]
+unsafe fn parity_group<const N: usize>(
+	data: &[u8],
+	output: &mut [u8],
+	stride: usize,
+	prefix: usize,
+	rows: usize,
+	first_row: usize,
+	inverse: &[u8; 256],
+) {
+	use fec_rs::galois::GFNI_TABLE;
+	use std::arch::x86_64::*;
 
-impl AsRef<[u8]> for ShardSlice<'_> {
-	fn as_ref(&self) -> &[u8] {
-		self.0
+	let data_size = stride - prefix;
+	let full_end = prefix + (data_size & !127);
+
+	for offset in (prefix..full_end).step_by(128) {
+		let mut acc = [[_mm512_setzero_si512(); 2]; N];
+		for (column, shard) in (rows..).zip(data.chunks_exact(stride)) {
+			let chunk = &shard[offset..offset + 128];
+			// SAFETY: the checked slice covers both unaligned 64-byte loads.
+			let (lo, hi) = unsafe {
+				(
+					_mm512_loadu_si512(chunk.as_ptr().cast()),
+					_mm512_loadu_si512(chunk.as_ptr().add(64).cast()),
+				)
+			};
+			for (i, pair) in acc.iter_mut().enumerate() {
+				let coefficient = inverse[column ^ (first_row + i)];
+				let matrix = _mm512_set1_epi64(GFNI_TABLE[coefficient as usize] as i64);
+				pair[0] = _mm512_xor_si512(pair[0], _mm512_gf2p8affine_epi64_epi8::<0>(lo, matrix));
+				pair[1] = _mm512_xor_si512(pair[1], _mm512_gf2p8affine_epi64_epi8::<0>(hi, matrix));
+			}
+		}
+		for (shard, [lo, hi]) in output.chunks_exact_mut(stride).zip(acc) {
+			let chunk = &mut shard[offset..offset + 128];
+			// SAFETY: the two unaligned stores cover this exclusive slice.
+			unsafe {
+				_mm512_storeu_si512(chunk.as_mut_ptr().cast(), lo);
+				_mm512_storeu_si512(chunk.as_mut_ptr().add(64).cast(), hi);
+			}
+		}
 	}
-}
 
-impl AsMut<[u8]> for ShardSlice<'_> {
-	fn as_mut(&mut self) -> &mut [u8] {
-		self.0
+	let rem = stride - full_end;
+	if rem >= 64 {
+		let hi_rem = rem - 64;
+		if hi_rem == 0 {
+			let mut acc = [_mm512_setzero_si512(); N];
+			for (column, shard) in (rows..).zip(data.chunks_exact(stride)) {
+				let chunk = &shard[full_end..stride];
+				// SAFETY: `rem == 64`, so `chunk` covers the full 64-byte load.
+				let lo = unsafe { _mm512_loadu_si512(chunk.as_ptr().cast()) };
+				for (i, dst) in acc.iter_mut().enumerate() {
+					let coefficient = inverse[column ^ (first_row + i)];
+					let matrix = _mm512_set1_epi64(GFNI_TABLE[coefficient as usize] as i64);
+					*dst = _mm512_xor_si512(*dst, _mm512_gf2p8affine_epi64_epi8::<0>(lo, matrix));
+				}
+			}
+			for (shard, lo) in output.chunks_exact_mut(stride).zip(acc) {
+				let chunk = &mut shard[full_end..stride];
+				// SAFETY: `rem == 64`, so `chunk` covers the full 64-byte store.
+				unsafe { _mm512_storeu_si512(chunk.as_mut_ptr().cast(), lo) };
+			}
+		} else {
+			let hi_mask = (1u64 << hi_rem) - 1;
+			let mut acc = [[_mm512_setzero_si512(); 2]; N];
+			for (column, shard) in (rows..).zip(data.chunks_exact(stride)) {
+				let chunk = &shard[full_end..stride];
+				// SAFETY: `chunk` has `64 + hi_rem` valid bytes; `hi_mask` restricts
+				// the second masked load strictly to the remaining `hi_rem` bytes.
+				let (lo, hi) = unsafe {
+					(
+						_mm512_loadu_si512(chunk.as_ptr().cast()),
+						_mm512_maskz_loadu_epi8(hi_mask, chunk.as_ptr().add(64).cast()),
+					)
+				};
+				for (i, pair) in acc.iter_mut().enumerate() {
+					let coefficient = inverse[column ^ (first_row + i)];
+					let matrix = _mm512_set1_epi64(GFNI_TABLE[coefficient as usize] as i64);
+					pair[0] = _mm512_xor_si512(pair[0], _mm512_gf2p8affine_epi64_epi8::<0>(lo, matrix));
+					pair[1] = _mm512_xor_si512(pair[1], _mm512_gf2p8affine_epi64_epi8::<0>(hi, matrix));
+				}
+			}
+			for (shard, [lo, hi]) in output.chunks_exact_mut(stride).zip(acc) {
+				let chunk = &mut shard[full_end..stride];
+				// SAFETY: `chunk` has `64 + hi_rem` valid bytes; `hi_mask` prevents
+				// any writes beyond `chunk.len()`.
+				unsafe {
+					_mm512_storeu_si512(chunk.as_mut_ptr().cast(), lo);
+					_mm512_mask_storeu_epi8(chunk.as_mut_ptr().add(64).cast(), hi_mask, hi);
+				}
+			}
+		}
+	} else if rem > 0 {
+		let mask = (1u64 << rem) - 1;
+		let mut acc = [_mm512_setzero_si512(); N];
+		for (column, shard) in (rows..).zip(data.chunks_exact(stride)) {
+			let chunk = &shard[full_end..stride];
+			// SAFETY: `mask` enables only the `rem` (`1..64`) valid bytes in `chunk`.
+			let lo = unsafe { _mm512_maskz_loadu_epi8(mask, chunk.as_ptr().cast()) };
+			for (i, dst) in acc.iter_mut().enumerate() {
+				let coefficient = inverse[column ^ (first_row + i)];
+				let matrix = _mm512_set1_epi64(GFNI_TABLE[coefficient as usize] as i64);
+				*dst = _mm512_xor_si512(*dst, _mm512_gf2p8affine_epi64_epi8::<0>(lo, matrix));
+			}
+		}
+		for (shard, lo) in output.chunks_exact_mut(stride).zip(acc) {
+			let chunk = &mut shard[full_end..stride];
+			// SAFETY: `mask` restricts writes strictly to the `rem` valid bytes in `chunk`.
+			unsafe { _mm512_mask_storeu_epi8(chunk.as_mut_ptr().cast(), mask, lo) };
+		}
 	}
 }
 
@@ -619,6 +945,65 @@ mod tests {
 			assert_eq!(queue.high_bytes.load(Ordering::Relaxed), 128);
 			drop(batch);
 			assert_eq!(counter.load(Ordering::Relaxed), 0);
+		}
+	}
+
+	#[test]
+	fn parity_matches_fec_rs_and_preserves_prefixes_and_adjacent_blocks() {
+		let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+		for (data, parity, size) in [
+			(1, 1, 33),
+			(1, 4, 128),
+			(5, 2, 1),
+			(5, 2, 64),
+			(5, 2, 96),
+			(5, 2, 127),
+			(5, 5, 256),
+			(23, 6, 128),
+			(175, 35, 1408),
+			(176, 2, 1376),
+			(176, 2, 1408),
+			(176, 3, 1376),
+			(176, 36, 1392),
+			(251, 4, 1408),
+			(2, 3, 65),
+			(1, 254, 31),
+			(254, 1, 32),
+			(100, 10, 1000),
+			(100, 10, 1001),
+			(176, 36, 1408),
+			(212, 43, 1408),
+		] {
+			let count = data + parity;
+			let mut expected: Vec<Vec<u8>> = (0..count)
+				.map(|i| (0..size).map(|j| (i * 37 + j * 13 + (i ^ j) / 7) as u8).collect())
+				.collect();
+			fec_rs::ReedSolomon::new(data, parity)
+				.unwrap()
+				.encode(&mut expected)
+				.unwrap();
+			for prefix in [0, super::super::packetizer::ENC_PREFIX_SIZE] {
+				let mut buf = ShardBuf::new(count + 2, size, prefix);
+				buf.data.fill(0xbd);
+				buf.select_block(1, count);
+				for (index, input) in expected.iter().take(data).enumerate() {
+					buf.shard_mut(index).copy_from_slice(input);
+				}
+				let stride = buf.stride;
+				ShardBuf::encode_block(
+					&mut buf.data[stride..(count + 1) * stride],
+					stride,
+					prefix,
+					data,
+					RowSchedule::Parallel(Some(&pool)),
+				);
+				for (index, shard) in expected.iter().enumerate() {
+					assert_eq!(buf.shard_mut(index), shard);
+					assert!(buf.prefix_mut(index).iter().all(|&b| b == 0xbd));
+				}
+				assert!(buf.data[..buf.stride].iter().all(|&b| b == 0xbd));
+				assert!(buf.data[(count + 1) * buf.stride..].iter().all(|&b| b == 0xbd));
+			}
 		}
 	}
 
@@ -667,6 +1052,44 @@ mod tests {
 		assert!(started.elapsed() < Duration::from_secs(5));
 		assert_eq!(counter.load(Ordering::Relaxed), 1);
 		sender.join().unwrap();
+	}
+
+	#[test]
+	fn smaller_frames_expose_only_current_shards_and_preserve_initialized_storage() {
+		let pool: ShardBufferPool = Arc::default();
+		pool.lock().unwrap().push(vec![0xaa; 1024]);
+		let mut small = ShardBuf::from_pool_unzeroed(3, 96, 32, &pool).into_batch();
+		small.set_buffer_pool(pool.clone());
+		small.as_bytes_mut().fill(0x55);
+		assert_eq!(small.shard_count(), 3);
+		assert_eq!(small.as_bytes(), &[0x55; 384]);
+		assert_eq!(small.transport_parts().0, &[0x55; 384]);
+		let queue = Arc::new(QueueDepth::default());
+		small.track_queue(queue.clone());
+		assert_eq!(queue.bytes.load(Ordering::Relaxed), 384);
+		let completion = small.finish(CompletionDisposition::Discarded);
+		assert_eq!(completion.discarded_datagrams, 3);
+		assert_eq!(completion.discarded_payload_bytes, 384);
+		drop(small);
+
+		// A larger frame can overwrite the tail without first zeroing it.
+		let mut large = ShardBuf::from_pool_unzeroed(8, 96, 32, &pool);
+		assert_eq!(large.shard_mut(7), &[0xaa; 96]);
+	}
+
+	#[test]
+	fn growing_large_frames_and_outliers_do_not_evict_reusable_storage() {
+		let pool: ShardBufferPool = Arc::default();
+		let kib = 1024;
+		pool.lock().unwrap().push(vec![0; 3072 * kib]);
+		let mut grown = ShardBuf::from_pool_unzeroed(3073, kib, 0, &pool).into_batch();
+		grown.set_buffer_pool(pool.clone());
+		let ptr = grown.as_bytes().as_ptr();
+		drop(grown);
+		assert_eq!(pool.lock().unwrap().len(), 1);
+		let outlier = ShardBuf::from_pool_unzeroed(4097, kib, 0, &pool).into_batch();
+		assert_eq!(outlier.shard_count(), 4097);
+		assert_eq!(pool.lock().unwrap()[0].as_ptr(), ptr);
 	}
 
 	#[test]

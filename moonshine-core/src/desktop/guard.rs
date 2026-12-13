@@ -354,12 +354,10 @@ impl Guard {
 				Ok(None)
 			},
 			Request::Restore { lease } => {
-				if self.journal.is_none() {
+				let Some(journal) = &self.journal else {
 					return Ok(None);
-				}
-				if let Some(lease) = lease
-					&& !self.journal.as_ref().is_some_and(|j| j.lease == lease)
-				{
+				};
+				if lease.is_some_and(|lease| journal.lease != lease) {
 					return Err("Stale desktop restore request".into());
 				}
 				self.restore()?;

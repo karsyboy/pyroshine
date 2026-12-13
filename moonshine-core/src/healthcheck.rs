@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 use std::io::IsTerminal;
 use std::io::Write;
@@ -16,22 +17,22 @@ use crate::session::stream::video::{
 	NegotiatedVideoFormat, VideoCodec, convert,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CheckOutcome {
 	Passed,
 	Warning,
 	Failed,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CheckResult {
-	pub name: &'static str,
+	pub name: Cow<'static, str>,
 	pub outcome: CheckOutcome,
 	pub message: String,
 	pub duration_ms: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct HealthReport {
 	pub checks: Vec<CheckResult>,
 	pub all_fatal_passed: bool,
@@ -45,7 +46,7 @@ pub struct HealthReport {
 
 /// The probed capture GPU in detail: what the advertised capabilities were
 /// derived from, and why each profile that is not advertised failed.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct GpuDetails {
 	/// Vulkan driver name and version (`driverName`/`driverInfo`).
 	pub driver: String,
@@ -56,7 +57,7 @@ pub struct GpuDetails {
 }
 
 /// The probe result of one codec profile (a [`CODEC_PROFILES`] bit).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProfileProbe {
 	pub bit: u32,
 	/// Why the profile is not advertised, or `None` when it is.
@@ -84,6 +85,7 @@ impl GpuDetails {
 /// and does not gate startup on the full set of checks, so it can be invoked
 /// even when the full health check is skipped. DMA-BUF support is still
 /// captured because the video pipeline cannot encode without it.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Capabilities {
 	pub supported_codecs: u32,
 	pub hdr_supported: bool,
@@ -248,12 +250,12 @@ impl HealthReport {
 		}
 	}
 
-	fn add(&mut self, name: &'static str, outcome: CheckOutcome, message: String, duration_ms: u64) {
+	fn add(&mut self, name: impl Into<Cow<'static, str>>, outcome: CheckOutcome, message: String, duration_ms: u64) {
 		if outcome == CheckOutcome::Failed {
 			self.all_fatal_passed = false;
 		}
 		self.checks.push(CheckResult {
-			name,
+			name: name.into(),
 			outcome,
 			message,
 			duration_ms,
@@ -325,7 +327,7 @@ pub fn log_health_report(report: &HealthReport) {
 /// Invoke `f` for every check with its outcome, name and message.
 fn iter_checks(report: &HealthReport, mut f: impl FnMut(CheckOutcome, &str, &str)) {
 	for check in &report.checks {
-		f(check.outcome, check.name, &check.message);
+		f(check.outcome, check.name.as_ref(), &check.message);
 	}
 }
 
@@ -398,10 +400,13 @@ pub fn probe_capabilities(config: Option<&Config>) -> Capabilities {
 	// administrator before the generic startup gate.
 	for check in report.checks.iter().filter(|check| {
 		(check.outcome == CheckOutcome::Failed
-			&& matches!(check.name, "GPU config" | "Render access" | "EGL/GLES" | "Vulkan"))
-			|| (check.outcome != CheckOutcome::Passed && check.name == COLOR_CONVERSION)
+			&& matches!(
+				check.name.as_ref(),
+				"GPU config" | "Render access" | "EGL/GLES" | "Vulkan"
+			))
+			|| (check.outcome != CheckOutcome::Passed && check.name.as_ref() == COLOR_CONVERSION)
 	}) {
-		tracing::error!(check = check.name, error = %check.message, "GPU capability probe failed");
+		tracing::error!(check = %check.name, error = %check.message, "GPU capability probe failed");
 	}
 
 	Capabilities {
@@ -483,12 +488,16 @@ pub fn recheck_in_server(config: &Config, previous: Option<&HealthReport>, sessi
 			0,
 		),
 		Some(previous) => {
-			for check in previous.checks.iter().filter(|check| GPU_CHECKS.contains(&check.name)) {
+			for check in previous
+				.checks
+				.iter()
+				.filter(|check| GPU_CHECKS.contains(&check.name.as_ref()))
+			{
 				let message = format!(
 					"{}\n  Result of the previous check: GPU probes do not run while a session streams.",
 					check.message.trim_end()
 				);
-				report.add(check.name, check.outcome, message, check.duration_ms);
+				report.add(check.name.clone(), check.outcome, message, check.duration_ms);
 			}
 			report.supported_codecs = previous.supported_codecs;
 			report.hdr_supported = previous.hdr_supported;
@@ -1998,7 +2007,7 @@ fn check_frame_limit(report: &mut HealthReport, config: &Config) {
 	let mangohud = mangohud_layer_installed();
 	let (supported, message) = support_summary(&config.frame_limit, mangohud);
 	let elapsed = start.elapsed().as_millis() as u64;
-	if supported && !(wants_mangohud && !mangohud) {
+	if supported && (!wants_mangohud || mangohud) {
 		report.add_passed("Frame limiter", message, elapsed);
 	} else if supported {
 		report.add_warn(
@@ -2172,7 +2181,10 @@ mod tests {
 			CODEC_HEVC_MAIN10 | CODEC_HEVC_REXT_8444 | CODEC_PYROWAVE
 		);
 		let check = &report.checks[0];
-		assert_eq!((check.name, check.outcome), (COLOR_CONVERSION, CheckOutcome::Warning));
+		assert_eq!(
+			(check.name.as_ref(), check.outcome),
+			(COLOR_CONVERSION, CheckOutcome::Warning)
+		);
 		assert!(report.all_fatal_passed, "other profiles still stream");
 		let mut lines = check.message.lines().map(str::trim);
 		assert_eq!(

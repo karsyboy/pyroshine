@@ -34,7 +34,7 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::diagnostics::PipelineWindow;
 use crate::session::stream::video::fec::{EncoderBudget, FecController, FrameFecStatus};
 use crate::session::stream::video::gso_socket::duration_micros_u64;
-use crate::session::stream::video::packetizer::{FrameType, Packetizer};
+use crate::session::stream::video::packetizer::{FrameType, Packetizer, PreparedFrame, prepare_pyrowave_mapped};
 use crate::session::stream::video::pyrowave::{
 	PyroWaveEncoder, SOURCE_PATCHES, SOURCE_REVISION, SOURCE_URL, quality_reference_frame_bytes,
 };
@@ -557,53 +557,52 @@ enum ConsumerMessage {
 /// A PyroWave batch's transport completion, reported back to the encode
 /// thread (live-rate application, slow-send warnings). Statistics travel
 /// separately as [`FrameStats`].
-struct PyroWaveCompletion {
-	epoch: u64,
+pub(super) struct PyroWaveCompletion {
+	pub(super) epoch: u64,
+	pub(super) frame_number: u32,
+	pub(super) rate_generation: Option<u64>,
+	pub(super) send: std::time::Duration,
+}
+
+/// Prepared PyroWave data shards handed to the packetization consumer so
+/// Reed-Solomon FEC and AES-GCM encryption overlap with the next frame's GPU
+/// capture and encode without copying through an intermediate `Vec<u8>`.
+struct PyroWavePreparedFrame {
+	prepared: PreparedFrame,
 	frame_number: u32,
-	rate_generation: Option<u64>,
-	send: std::time::Duration,
-}
-
-/// Captured and encoded PyroWave frame handed to the packetization consumer so
-/// Reed-Solomon FEC, encryption, and shard buffer preparation overlap with the
-/// next frame's GPU capture and encode.
-struct PyroWaveFrameContext {
-	encoded: super::pyrowave::EncodedFrame,
+	source_interval: std::time::Duration,
+	encoded_bytes: usize,
+	import: std::time::Duration,
+	submit: std::time::Duration,
+	encode_wait: std::time::Duration,
+	prepare_dur: std::time::Duration,
 	encoded_at: std::time::Instant,
-	created_at: std::time::Instant,
-	source_time: std::time::Instant,
-	pacing_origin: std::time::Instant,
-	buffer_index: usize,
-	channel_wait: std::time::Duration,
-	vrr_capture: bool,
-	capture_origin: CaptureOrigin,
-	credit: InFlightGuard,
-	outstanding: usize,
-	epoch: u64,
-	rate_generation: Option<u64>,
 	credit_waits: u64,
 	credit_wait: std::time::Duration,
-	import_cache_len: usize,
+	target: PyroWavePacketTarget,
 }
 
-/// Replay of the last encoded PyroWave frame held by the packet consumer when
-/// the stream goes idle or a reconnecting client requests an IDR.
-struct PyroWaveReplayContext {
-	created_at: std::time::Instant,
-	credit: InFlightGuard,
-	outstanding: usize,
-	epoch: u64,
-	import_cache_len: usize,
+/// Contiguous PyroWave wire-v1 frame for browser WebTransport clients, which
+/// frame and protect packets themselves over WebTransport.
+struct PyroWaveBrowserFrame {
+	data: Vec<u8>,
+	frame_number: u32,
+	source_interval: std::time::Duration,
+	import: std::time::Duration,
+	submit: std::time::Duration,
+	encode_wait: std::time::Duration,
+	encoded_at: std::time::Instant,
 	credit_waits: u64,
 	credit_wait: std::time::Duration,
+	target: PyroWavePacketTarget,
 }
 
 /// Message from the PyroWave encoding thread to its packet consumer, in
 /// submission order.
 #[allow(clippy::large_enum_variant)]
 enum PyroWaveConsumerMessage {
-	Frame(PyroWaveFrameContext),
-	ReplayLast(PyroWaveReplayContext),
+	Prepared(PyroWavePreparedFrame),
+	BrowserFrame(PyroWaveBrowserFrame),
 	PacingBitrate(u64),
 	ResetCounters(EpochActivation),
 }
@@ -614,10 +613,8 @@ struct PyroWavePacketTarget {
 	pacing_origin: std::time::Instant,
 	buffer_index: usize,
 	channel_wait: std::time::Duration,
-	consumer_queue: std::time::Duration,
 	vrr_capture: bool,
 	capture_origin: CaptureOrigin,
-	new_content: bool,
 	credit: InFlightGuard,
 	outstanding: usize,
 	epoch: u64,
@@ -633,43 +630,11 @@ async fn run_pyrowave_packet_consumer(
 	completion_tx: std::sync::mpsc::SyncSender<PyroWaveCompletion>,
 	credits_in_flight: Arc<super::shard_batch::FrameCredits>,
 	network_queue: Arc<super::shard_batch::QueueDepth>,
-	encoded_pool: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
 	mut packetizer: Packetizer,
 	ctx: VideoStreamContext,
 	config: VideoStreamConfig,
-	mut fec_feedback_rx: watch::Receiver<FrameFecStatus>,
-	parity_level: Arc<std::sync::atomic::AtomicU8>,
-	authorization_rx: crate::session::AuthorizationReceiver,
 ) -> Result<(), String> {
-	let mut frame_number = 0u32;
-	let mut sequence_number = 0u32;
-	let mut rtp_clock = super::rtp_clock::RtpClock::new();
-	let mut fec_controller = FecController::new(
-		config.fec_mode,
-		config.fec_percentage,
-		config.fec_min_percentage,
-		config.fec_max_percentage,
-		true,
-	);
-	let link_fec_ceiling = |bitrate: u64| {
-		super::link_budget::fec_ceiling(
-			ctx.path_link_mbps(),
-			ctx.packet_size,
-			bitrate,
-			config.fec_max_percentage,
-		)
-	};
-	fec_controller.limit_max(link_fec_ceiling(ctx.bitrate as u64));
 	let mut diagnostics = PipelineWindow::new(config.log_stats);
-	let mut last_encoded: Option<super::pyrowave::EncodedFrame> = None;
-	let return_encoded_buf = |buf: Vec<u8>| {
-		if !buf.is_empty()
-			&& let Ok(mut guard) = encoded_pool.lock()
-			&& guard.len() < 4
-		{
-			guard.push(buf);
-		}
-	};
 	let record_credit_waits = |diagnostics: &mut PipelineWindow, waits: u64, waited: std::time::Duration| {
 		for _ in 0..waits.saturating_sub(1) {
 			diagnostics.record_credit_wait(std::time::Duration::ZERO);
@@ -680,15 +645,8 @@ async fn run_pyrowave_packet_consumer(
 	};
 
 	while let Some(msg) = ctx_rx.recv().await {
-		if fec_feedback_rx.has_changed().unwrap_or(false) {
-			fec_controller.observe(*fec_feedback_rx.borrow_and_update());
-		}
-		fec_controller.tick(std::time::Instant::now());
-		// The encoder budgets the next frames for this parity (ParityBudget).
-		parity_level.store(fec_controller.percentage(), std::sync::atomic::Ordering::Relaxed);
-		let (encoded, target, is_replay) = match msg {
+		let msg = match msg {
 			PyroWaveConsumerMessage::PacingBitrate(bitrate) => {
-				fec_controller.limit_max(link_fec_ceiling(bitrate));
 				if packet_tx
 					.send(VideoPacketMessage::PacingBitrate(bitrate))
 					.await
@@ -699,10 +657,6 @@ async fn run_pyrowave_packet_consumer(
 				continue;
 			},
 			PyroWaveConsumerMessage::ResetCounters(EpochActivation { generation, applied }) => {
-				frame_number = 0;
-				fec_controller.restart(std::time::Instant::now());
-				sequence_number = 0;
-				rtp_clock.reset(std::time::Instant::now());
 				let (ready, waiting) = tokio::sync::oneshot::channel();
 				if packet_tx
 					.send(VideoPacketMessage::BeginEpoch {
@@ -724,158 +678,78 @@ async fn run_pyrowave_packet_consumer(
 				}
 				continue;
 			},
-			PyroWaveConsumerMessage::Frame(msg) => {
+			PyroWaveConsumerMessage::BrowserFrame(msg) => {
 				record_credit_waits(&mut diagnostics, msg.credit_waits, msg.credit_wait);
 				let consumer_queue = std::time::Instant::now().saturating_duration_since(msg.encoded_at);
-				let target = PyroWavePacketTarget {
-					created_at: msg.created_at,
-					source_time: msg.source_time,
-					pacing_origin: msg.pacing_origin,
-					buffer_index: msg.buffer_index,
-					channel_wait: msg.channel_wait,
+				let encoded_bytes = msg.data.len();
+				let target = msg.target;
+				let frame = crate::session::browser::EncodedFrame {
+					data: msg.data,
+					key_frame: true,
+					recovery: false,
+					frame_number: msg.frame_number,
+					captured_at: target.created_at,
+					_credit: Some(target.credit),
+				};
+				let handed_over = std::time::Instant::now();
+				let stats = FrameStats {
+					channel_wait: target.channel_wait,
+					import: msg.import,
+					convert: std::time::Duration::ZERO,
+					slot_wait: std::time::Duration::ZERO,
+					outstanding: target.outstanding.min(u8::MAX as usize) as u8,
+					submit: msg.submit,
 					consumer_queue,
-					vrr_capture: msg.vrr_capture,
-					capture_origin: msg.capture_origin,
-					new_content: true,
-					credit: msg.credit,
-					outstanding: msg.outstanding,
-					epoch: msg.epoch,
-					rate_generation: msg.rate_generation,
-					import_cache_len: msg.import_cache_len,
+					encode_wait: msg.encode_wait,
+					packetize: std::time::Duration::ZERO,
+					enqueue: std::time::Duration::ZERO,
+					send: std::time::Duration::ZERO,
+					total: handed_over.saturating_duration_since(target.created_at),
+					encoded_bytes,
+					wire_bytes: encoded_bytes,
+					packet_count: 1,
+					attempted_packet_count: 1,
+					failed_packet_count: 0,
+					discarded_packet_count: 0,
+					data_shards: 0,
+					parity_shards: 0,
+					fec_percentage: 0,
+					requested_fec_percentage: 0,
+					stale_frames_dropped: 0,
+					is_key_frame: true,
+					source_interval: msg.source_interval,
+					content_age: target.created_at.saturating_duration_since(target.source_time),
+					vrr_capture: target.vrr_capture,
+					capture_origin: target.capture_origin,
 				};
-				(msg.encoded, target, false)
+				if packet_tx.send(VideoPacketMessage::Encoded(frame)).await.is_err() {
+					return Err("video packet channel closed".to_string());
+				}
+				// The encode thread applies a staged rate on its first frame's completion.
+				let _ = completion_tx.try_send(PyroWaveCompletion {
+					epoch: target.epoch,
+					frame_number: msg.frame_number,
+					rate_generation: target.rate_generation,
+					send: std::time::Duration::ZERO,
+				});
+				let _ = stats_tx.send(stats);
+				continue;
 			},
-			PyroWaveConsumerMessage::ReplayLast(msg) => {
-				record_credit_waits(&mut diagnostics, msg.credit_waits, msg.credit_wait);
-				let Some(encoded) = last_encoded.take() else {
-					continue;
-				};
-				let target = PyroWavePacketTarget {
-					created_at: msg.created_at,
-					source_time: msg.created_at,
-					pacing_origin: msg.created_at,
-					buffer_index: usize::MAX,
-					channel_wait: std::time::Duration::ZERO,
-					consumer_queue: std::time::Duration::ZERO,
-					vrr_capture: false,
-					capture_origin: CaptureOrigin::default(),
-					new_content: false,
-					credit: msg.credit,
-					outstanding: msg.outstanding,
-					epoch: msg.epoch,
-					rate_generation: None,
-					import_cache_len: msg.import_cache_len,
-				};
-				(encoded, target, true)
-			},
+			PyroWaveConsumerMessage::Prepared(msg) => msg,
 		};
 
-		frame_number = frame_number.wrapping_add(1);
-		let before_packetize = std::time::Instant::now();
-		let latency =
-			(before_packetize.duration_since(target.created_at).as_micros() / 100).min(u16::MAX as u128) as u16;
-		let rtp_timestamp = rtp_clock.timestamp(target.source_time);
-		let source_interval = if target.new_content {
-			rtp_clock.content_interval(target.source_time)
-		} else {
-			std::time::Duration::ZERO
-		};
-		let encoded_bytes = encoded.data_size;
-		let encoded_import = encoded.import;
-		let encoded_submit = encoded.submit;
-		let encoded_wait = encoded.encode_wait;
+		record_credit_waits(&mut diagnostics, msg.credit_waits, msg.credit_wait);
+		let before_finish = std::time::Instant::now();
+		let consumer_queue = before_finish.saturating_duration_since(msg.encoded_at);
+		let frame_number = msg.frame_number;
+		let encoded_bytes = msg.encoded_bytes;
+		let target = msg.target;
 
-		// A browser frames and protects frames itself over an encrypted connection: hand it the
-		// whole wire-v1 frame (start-of-frame header and blocks), which its WebGPU decoder reads.
-		// The packet handler delivers it only while its generation is current, like a batch. The
-		// frame is copied because the encoded buffer stays here for a replay.
-		if authorization_rx.borrow().browser().is_some() {
-			let frame = crate::session::browser::EncodedFrame {
-				data: encoded.data[..encoded.data_size].to_vec(),
-				key_frame: true,
-				recovery: false,
-				frame_number,
-				captured_at: target.created_at,
-				_credit: Some(target.credit),
-			};
-			if is_replay {
-				return_encoded_buf(encoded.data);
-			} else if let Some(prev) = last_encoded.replace(encoded) {
-				return_encoded_buf(prev.data);
-			}
-			let handed_over = std::time::Instant::now();
-			let stats = FrameStats {
-				channel_wait: target.channel_wait,
-				import: encoded_import,
-				convert: std::time::Duration::ZERO,
-				slot_wait: std::time::Duration::ZERO,
-				outstanding: target.outstanding.min(u8::MAX as usize) as u8,
-				submit: encoded_submit,
-				consumer_queue: target.consumer_queue,
-				encode_wait: encoded_wait,
-				packetize: std::time::Duration::ZERO,
-				enqueue: std::time::Duration::ZERO,
-				send: std::time::Duration::ZERO,
-				total: handed_over.saturating_duration_since(target.created_at),
-				encoded_bytes,
-				wire_bytes: encoded_bytes,
-				packet_count: 1,
-				attempted_packet_count: 1,
-				failed_packet_count: 0,
-				discarded_packet_count: 0,
-				data_shards: 0,
-				parity_shards: 0,
-				fec_percentage: 0,
-				requested_fec_percentage: 0,
-				stale_frames_dropped: 0,
-				is_key_frame: true,
-				source_interval,
-				content_age: target.created_at.saturating_duration_since(target.source_time),
-				vrr_capture: target.vrr_capture,
-				capture_origin: target.capture_origin,
-			};
-			if packet_tx.send(VideoPacketMessage::Encoded(frame)).await.is_err() {
-				return Err("video packet channel closed".to_string());
-			}
-			// The encode thread applies a staged rate on its first frame's completion.
-			let _ = completion_tx.try_send(PyroWaveCompletion {
-				epoch: target.epoch,
-				frame_number,
-				rate_generation: target.rate_generation,
-				send: std::time::Duration::ZERO,
-			});
-			let _ = stats_tx.send(stats);
-			continue;
-		}
-
-		let mut packetize = || {
-			packetizer.packetize(
-				&encoded.data[..encoded.data_size],
-				// Every PyroWave frame is intra-coded.
-				FrameType::Key,
-				ctx.packet_size,
-				fec_controller.minimum_packets(ctx.minimum_fec_packets),
-				fec_controller.percentage(),
-				frame_number,
-				&mut sequence_number,
-				rtp_timestamp,
-				latency,
-			)
-		};
-		let offload = encoded.data_size >= PACKETIZE_OFFLOAD_BYTES
-			&& tokio::runtime::Handle::current().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread;
-		let mut shards = if offload {
-			tokio::task::block_in_place(packetize)
-		} else {
-			packetize()
-		}
-		.map_err(|()| "failed to packetize PyroWave frame".to_string())?;
-
-		if is_replay {
-			return_encoded_buf(encoded.data);
-		} else if let Some(prev) = last_encoded.replace(encoded) {
-			return_encoded_buf(prev.data);
-		}
+		// Runs on the dedicated `video-packetize` OS thread (see `ConsumerThread`),
+		// so FEC parity and encryption never block a Tokio worker.
+		let mut shards = packetizer
+			.finish_prepared(msg.prepared)
+			.map_err(|()| "failed to packetize PyroWave frame".to_string())?;
 
 		shards.set_pacing_origin(target.pacing_origin);
 		let packet_count = shards.shard_count();
@@ -884,14 +758,14 @@ async fn run_pyrowave_packet_consumer(
 		shards.track_queue(network_queue.clone());
 		let stats = FrameStats {
 			channel_wait: target.channel_wait,
-			import: encoded_import,
+			import: msg.import,
 			convert: std::time::Duration::ZERO,
 			slot_wait: std::time::Duration::ZERO,
 			outstanding: target.outstanding.min(u8::MAX as usize) as u8,
-			submit: encoded_submit,
-			consumer_queue: target.consumer_queue,
-			encode_wait: encoded_wait,
-			packetize: packetized.duration_since(before_packetize),
+			submit: msg.submit,
+			consumer_queue,
+			encode_wait: msg.encode_wait,
+			packetize: msg.prepare_dur + packetized.duration_since(before_finish),
 			enqueue: std::time::Duration::ZERO,
 			send: std::time::Duration::ZERO,
 			total: std::time::Duration::ZERO,
@@ -907,35 +781,22 @@ async fn run_pyrowave_packet_consumer(
 			requested_fec_percentage: shards.requested_fec_percentage(),
 			stale_frames_dropped: 0,
 			is_key_frame: true,
-			source_interval,
+			source_interval: msg.source_interval,
 			content_age: target.created_at.saturating_duration_since(target.source_time),
 			vrr_capture: target.vrr_capture,
 			capture_origin: target.capture_origin,
 		};
-		let completion_stats = stats.clone();
-		let completion_stats_tx = stats_tx.clone();
-		let completion_tx = completion_tx.clone();
-		let completion_epoch = target.epoch;
-		let rate_generation = target.rate_generation;
 		let created_at = target.created_at;
-		shards.observe_completion(move |completion| {
-			let mut stats = completion_stats;
-			let started = completion.send_started_at.unwrap_or(completion.finished_at);
-			stats.enqueue = started.saturating_duration_since(packetized);
-			stats.send = completion.finished_at.saturating_duration_since(started);
-			stats.total = completion.finished_at.saturating_duration_since(created_at);
-			stats.wire_bytes = completion.outcome.submitted_payload_bytes;
-			stats.packet_count = completion.outcome.submitted_datagrams;
-			stats.attempted_packet_count = completion.outcome.attempted_datagrams;
-			stats.failed_packet_count = completion.outcome.failed_datagrams;
-			stats.discarded_packet_count = packet_count.saturating_sub(stats.packet_count + stats.failed_packet_count);
-			let _ = completion_tx.try_send(PyroWaveCompletion {
-				epoch: completion_epoch,
-				frame_number,
-				rate_generation,
-				send: stats.send,
-			});
-			let _ = completion_stats_tx.send(stats);
+		shards.set_observer(super::shard_batch::BatchObserver::PyroWave {
+			stats: stats.clone(),
+			stats_tx: stats_tx.clone(),
+			completion_tx: completion_tx.clone(),
+			epoch: target.epoch,
+			frame_number,
+			rate_generation: target.rate_generation,
+			packet_count,
+			packetized,
+			created_at,
 		});
 		if packet_tx.send(VideoPacketMessage::Batch(shards)).await.is_err() {
 			return Err("video packet channel closed".to_string());
@@ -946,7 +807,7 @@ async fn run_pyrowave_packet_consumer(
 			buffer_index = target.buffer_index,
 			encoded_bytes,
 			outstanding = target.outstanding,
-			encode_wait_us = duration_micros_u64(encoded_wait),
+			encode_wait_us = duration_micros_u64(msg.encode_wait),
 			packet_channel_wait_us = duration_micros_u64(queued.duration_since(packetized)),
 			"PyroWave frame handed to the sender"
 		);
@@ -971,10 +832,6 @@ pub(crate) struct EpochActivation {
 	pub generation: u64,
 	pub applied: tokio::sync::oneshot::Sender<Result<(), ()>>,
 }
-
-/// Encoded frames at least this large are packetized with
-/// `tokio::task::block_in_place`; see `run_packet_consumer`.
-const PACKETIZE_OFFLOAD_BYTES: usize = 128 * 1024;
 
 /// An owned useful-work credit travels from submission through transport release.
 use super::shard_batch::NetworkCredit as InFlightGuard;
@@ -1190,30 +1047,19 @@ async fn run_packet_consumer(
 			continue;
 		}
 
-		let mut packetize = || {
-			packetizer.packetize(
-				&packet.data,
-				frame_type,
-				ctx.packet_size,
-				fec_controller.minimum_packets(ctx.minimum_fec_packets),
-				fec_controller.percentage(),
-				frame_number,
-				&mut sequence_number,
-				rtp_timestamp,
-				latency_100us,
-			)
-		};
-		// Large frames (FEC and encryption scale with size) can occupy a runtime
-		// worker for about a millisecond; let the runtime move its other tasks
-		// off this worker meanwhile. Ordering is unchanged: this task still
-		// packetizes one frame at a time (review 2026-10-05 PERF-002).
-		let offload = packet.data.len() >= PACKETIZE_OFFLOAD_BYTES
-			&& tokio::runtime::Handle::current().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread;
-		let packetized = if offload {
-			tokio::task::block_in_place(packetize)
-		} else {
-			packetize()
-		};
+		// Runs on the dedicated `video-packetize` OS thread (see `ConsumerThread`),
+		// so packetizing directly never blocks a Tokio worker or triggers `block_in_place`.
+		let packetized = packetizer.packetize(
+			&packet.data,
+			frame_type,
+			ctx.packet_size,
+			fec_controller.minimum_packets(ctx.minimum_fec_packets),
+			fec_controller.percentage(),
+			frame_number,
+			&mut sequence_number,
+			rtp_timestamp,
+			latency_100us,
+		);
 		let mut shards = match packetized {
 			Ok(shards) => shards,
 			// Drop just this frame rather than tearing down the session: the
@@ -1282,25 +1128,13 @@ async fn run_packet_consumer(
 			vrr_capture,
 			capture_origin,
 		};
-		let completion_stats_tx = stats_tx.clone();
-		let completion_idr_tx = idr_tx.clone();
-		shards.observe_completion(move |completion| {
-			let mut stats = completion_stats;
-			let started = completion.send_started_at.unwrap_or(completion.finished_at);
-			stats.enqueue = started.saturating_duration_since(t_packetized);
-			stats.send = completion.finished_at.saturating_duration_since(started);
-			stats.total = completion
-				.finished_at
-				.saturating_duration_since(frame_context.created_at);
-			stats.wire_bytes = completion.outcome.submitted_payload_bytes;
-			stats.packet_count = completion.outcome.submitted_datagrams;
-			stats.attempted_packet_count = completion.outcome.attempted_datagrams;
-			stats.failed_packet_count = completion.outcome.failed_datagrams;
-			stats.discarded_packet_count = packet_count.saturating_sub(stats.packet_count + stats.failed_packet_count);
-			if completion.disposition == super::shard_batch::CompletionDisposition::Failed {
-				let _ = completion_idr_tx.send(());
-			}
-			let _ = completion_stats_tx.send(stats);
+		shards.set_observer(super::shard_batch::BatchObserver::Conventional {
+			stats: completion_stats,
+			stats_tx: stats_tx.clone(),
+			idr_tx: idr_tx.clone(),
+			packet_count,
+			packetized: t_packetized,
+			created_at: frame_context.created_at,
 		});
 		if packet_tx.send(VideoPacketMessage::Batch(shards)).await.is_err() {
 			tracing::debug!("Couldn't send packet batch, video packet channel closed.");
@@ -1569,13 +1403,31 @@ impl DemandTracker {
 		wanted
 	}
 
+	/// Reset the attach/detach baseline when starting or resuming an epoch so
+	/// a reconnecting client gets a fresh [`DETACHED_ENCODER_RELEASE`] window
+	/// to finish attaching (ENet + UDP video ping) instead of inheriting an
+	/// expired `unwanted_since` from an earlier detach.
+	fn reset_attach_grace(&self) {
+		self.reset_attach_grace_at(std::time::Instant::now());
+	}
+
+	fn reset_attach_grace_at(&self, now: std::time::Instant) {
+		let wanted = self.demand.wanted();
+		self.wanted_since.set(wanted.then_some(now));
+		self.unwanted_since.set((!wanted).then_some(now));
+	}
+
 	/// Whether no client has received frames for [`DETACHED_ENCODER_RELEASE`].
 	fn release_due(&self) -> bool {
+		self.release_due_at(std::time::Instant::now(), DETACHED_ENCODER_RELEASE)
+	}
+
+	fn release_due_at(&self, now: std::time::Instant, timeout: std::time::Duration) -> bool {
 		!self.wanted()
 			&& self
 				.unwanted_since
 				.get()
-				.is_some_and(|since| since.elapsed() >= DETACHED_ENCODER_RELEASE)
+				.is_some_and(|since| now.saturating_duration_since(since) >= timeout)
 	}
 
 	/// See [`crate::session::stream::MediaDemand::wakes`].
@@ -1608,6 +1460,38 @@ impl DemandTracker {
 	}
 }
 
+/// After a [`LoopExit::Release`], sleep until a client's epoch arrives (a
+/// reset keeps `context`, a reconfiguration replaces it), refresh `demand`'s
+/// attach grace window, and return the activation for the rebuilt encoder;
+/// `None` when the session stops.
+fn wait_for_epoch_activation(
+	demand: &DemandTracker,
+	context: &mut VideoStreamContext,
+	reset_request_rx: &mut std::sync::mpsc::Receiver<EpochActivation>,
+	reconfigure_rx: &std::sync::mpsc::Receiver<VideoReconfigureCommand>,
+	stop_session_manager: &ShutdownManager<SessionShutdownReason>,
+) -> Option<EpochActivation> {
+	loop {
+		let wakes = demand.wakes();
+		if stop_session_manager.is_shutdown_triggered() {
+			return None;
+		}
+		if let Ok(command) = reconfigure_rx.try_recv() {
+			*context = command.context;
+			demand.reset_attach_grace();
+			return Some(EpochActivation {
+				generation: command.generation,
+				applied: command.applied,
+			});
+		}
+		if let Ok(activation) = reset_request_rx.try_recv() {
+			demand.reset_attach_grace();
+			return Some(activation);
+		}
+		demand.demand.wait_for_wake(wakes, PAUSED_WAKE_BOUND);
+	}
+}
+
 impl VideoPipelineInner {
 	/// After a [`LoopExit::Release`], sleep until a client's epoch arrives (a
 	/// reset keeps the context, a reconfiguration replaces it) and return its
@@ -1618,23 +1502,13 @@ impl VideoPipelineInner {
 		reconfigure_rx: &std::sync::mpsc::Receiver<VideoReconfigureCommand>,
 		stop_session_manager: &ShutdownManager<SessionShutdownReason>,
 	) -> Option<EpochActivation> {
-		loop {
-			let wakes = self.demand.wakes();
-			if stop_session_manager.is_shutdown_triggered() {
-				return None;
-			}
-			if let Ok(command) = reconfigure_rx.try_recv() {
-				self.context = command.context;
-				return Some(EpochActivation {
-					generation: command.generation,
-					applied: command.applied,
-				});
-			}
-			if let Ok(activation) = reset_request_rx.try_recv() {
-				return Some(activation);
-			}
-			self.demand.demand.wait_for_wake(wakes, PAUSED_WAKE_BOUND);
-		}
+		wait_for_epoch_activation(
+			&self.demand,
+			&mut self.context,
+			reset_request_rx,
+			reconfigure_rx,
+			stop_session_manager,
+		)
 	}
 
 	fn activate_reconfigured_epoch(
@@ -1722,6 +1596,7 @@ impl VideoPipelineInner {
 				break;
 			}
 			frame_rx.reset();
+			self.demand.reset_attach_grace();
 			let result = if self.context.format.codec == VideoCodec::PyroWave {
 				self.run_pyrowave_encoding_loop(
 					&frame_rx,
@@ -2071,6 +1946,9 @@ impl VideoPipelineInner {
 		// presents by HDR mode into HDR and straight back at every start.
 		let _ = hdr_metadata_tx.send(HdrModeState::new(encoder.encodes_as_hdr(FrameColorSpace::Srgb)));
 		self.activate_reconfigured_epoch(runtime, &packet_tx, applied)?;
+		// Start the 60s attach window once the encoder is ready and the epoch
+		// is active, so slow encoder setup cannot consume the client's grace.
+		self.demand.reset_attach_grace();
 		let quality_reference_bytes =
 			quality_reference_frame_bytes(ctx.width, ctx.height, ctx.format.chroma, ctx.format.bit_depth);
 		let mut fec_controller = FecController::new(
@@ -2144,12 +2022,21 @@ impl VideoPipelineInner {
 			Packetizer::new(ctx.encrypt_video, self.keys_rx.clone()).with_fec_pool(self.fec_pool.clone());
 		packetizer.set_pyrowave_dialect(ctx.pyrowave_dialect);
 		packetizer.set_fec_layout(ctx.fec_layout);
-		let fec_feedback_rx = self.fec_feedback_rx.clone();
-		packetizer.warm_up(
-			fec_controller.percentage(),
-			fec_controller.minimum_packets(ctx.minimum_fec_packets),
-			|| stop_session_manager.is_shutdown_triggered(),
-		);
+		let shard_pool = packetizer.shard_pool();
+		let mut fec_feedback_rx = self.fec_feedback_rx.clone();
+		let link_fec_ceiling = |bitrate: u64| {
+			super::link_budget::fec_ceiling(
+				ctx.path_link_mbps(),
+				ctx.packet_size,
+				bitrate,
+				self.config.fec_max_percentage,
+			)
+		};
+		let mut frame_number = 0u32;
+		let mut sequence_number = 0u32;
+		let mut rtp_clock = super::rtp_clock::RtpClock::new();
+		let mut last_fec_warning: Option<std::time::Instant> = None;
+
 		let frame_interval = std::time::Duration::from_secs_f64(1.0 / ctx.fps as f64);
 		let mut last_frame_time = std::time::Instant::now();
 		let mut consecutive_slow_sends = 0u32;
@@ -2160,29 +2047,25 @@ impl VideoPipelineInner {
 		// the sender and wake this thread when released.
 		let credits = Arc::new(super::shard_batch::FrameCredits::new(pyrowave_credit_limit()));
 		let network_queue = Arc::new(super::shard_batch::QueueDepth::default());
-		let encoded_pool: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
 		// Each batch reports its completion here once. The credits bound the
 		// number outstanding, so a send never finds the channel full.
 		let (completion_tx, completion_rx) = std::sync::mpsc::sync_channel::<PyroWaveCompletion>(MAX_FRAMES_IN_FLIGHT);
 		let (frame_ctx_tx, frame_ctx_rx) = mpsc::channel::<PyroWaveConsumerMessage>(MAX_FRAMES_IN_FLIGHT + 2);
-		let consumer = ConsumerTask::new(
+		let consumer = ConsumerThread::spawn(
 			runtime,
-			runtime.spawn(run_pyrowave_packet_consumer(
+			"video-packetize",
+			run_pyrowave_packet_consumer(
 				frame_ctx_rx,
 				packet_tx,
 				stats_tx,
 				completion_tx,
 				credits.clone(),
 				network_queue,
-				encoded_pool.clone(),
 				packetizer,
 				ctx.clone(),
 				self.config.clone(),
-				fec_feedback_rx,
-				parity_budget.level(),
-				self.authorization_rx.clone(),
-			)),
-		);
+			),
+		)?;
 		// Counts epochs, so a completion of an older epoch cannot apply a rate
 		// staged in a newer one.
 		let mut epoch = 0u64;
@@ -2194,6 +2077,9 @@ impl VideoPipelineInner {
 		let mut resend_last = false;
 		// Imports were released for the current pause.
 		let mut imports_released = false;
+		// Suspend automatic FEC window decay while no client is attached so an
+		// attaching client does not inherit 0% parity with zero delivery reports.
+		let mut fec_paused = !self.demand.wanted();
 		// A live bitrate installed in the encoder, applied once the first frame
 		// encoded with it has been sent; tracked by rate_generation so a newer
 		// rate never receives an older frame's completion.
@@ -2244,10 +2130,10 @@ impl VideoPipelineInner {
 				match encoder.set_bitrate(requested, ctx.fps) {
 					Ok(accepted) => {
 						parity_budget.set_cap(accepted as u64);
+						fec_controller.limit_max(link_fec_ceiling(accepted as u64));
 						// Ordered ahead of the next batch, which is the first one
 						// encoded with this budget.
-						if frame_ctx_tx
-							.blocking_send(PyroWaveConsumerMessage::PacingBitrate(accepted as u64))
+						if send_blocking(&frame_ctx_tx, PyroWaveConsumerMessage::PacingBitrate(accepted as u64))
 							.is_err()
 						{
 							return Err("video packet channel closed".to_string());
@@ -2271,11 +2157,17 @@ impl VideoPipelineInner {
 			}
 			while let Ok(activation) = reset_request_rx.try_recv() {
 				frame_rx.reset();
+				self.demand.reset_attach_grace();
 				epoch += 1;
+				frame_number = 0;
+				sequence_number = 0;
+				let reset_now = std::time::Instant::now();
+				rtp_clock.reset(reset_now);
+				fec_controller.limit_max(link_fec_ceiling(ctx.bitrate as u64));
+				fec_controller.restart(reset_now);
 				// The consumer orders BeginEpoch behind every batch of the old
 				// epoch so those complete or discard before activating this one.
-				frame_ctx_tx
-					.blocking_send(PyroWaveConsumerMessage::ResetCounters(activation))
+				send_blocking(&frame_ctx_tx, PyroWaveConsumerMessage::ResetCounters(activation))
 					.map_err(|_| "video consumer stopped during resume".to_string())?;
 				pending_rate = None;
 				pending_rate_assigned = false;
@@ -2293,7 +2185,24 @@ impl VideoPipelineInner {
 			// PyroWave has no inter-frame references; loss reports require no
 			// encoder-state invalidation. Drain the channel so it cannot lag.
 			while invalidate_request_rx.try_recv().is_ok() {}
-			if let Some(video) = parity_budget.poll(std::time::Instant::now()) {
+			if fec_feedback_rx.has_changed().unwrap_or(false) {
+				fec_controller.observe(*fec_feedback_rx.borrow_and_update());
+			}
+			let fec_now = std::time::Instant::now();
+			let demand_wanted = self.demand.wanted();
+			if demand_wanted {
+				if fec_paused {
+					fec_controller.restart_window(fec_now);
+					fec_paused = false;
+				}
+				fec_controller.tick(fec_now);
+			} else {
+				fec_paused = true;
+			}
+			parity_budget
+				.level()
+				.store(fec_controller.percentage(), Ordering::Relaxed);
+			if let Some(video) = parity_budget.poll(fec_now) {
 				match encoder.set_bitrate(usize::try_from(video).unwrap_or(usize::MAX), ctx.fps) {
 					Ok(applied) => tracing::debug!(
 						bitrate_bps = parity_budget.cap(),
@@ -2307,7 +2216,7 @@ impl VideoPipelineInner {
 
 			// No captures while no client can receive them (PERF-001), and no
 			// client buffers held for them either.
-			if !self.demand.wanted() {
+			if !demand_wanted {
 				if !imports_released {
 					encoder.release_imports();
 					imports_released = true;
@@ -2366,11 +2275,10 @@ impl VideoPipelineInner {
 				let source_time = frame.source_time;
 				let pacing_origin = frame.pacing_origin();
 				let buffer_index = frame.buffer_index;
-				let reusable = encoded_pool
-					.lock()
-					.ok()
-					.and_then(|mut pool| pool.pop())
-					.unwrap_or_default();
+				let color_space = frame.color_space;
+				let hdr_metadata = frame.hdr_metadata;
+				let vrr_capture = frame.vrr_capture;
+				let capture_origin = frame.origin;
 				// A composited capture is handed over before its render finished.
 				if let Err(error) = frame.wait_ready(RENDER_READY_BOUND) {
 					let failure =
@@ -2378,29 +2286,121 @@ impl VideoPipelineInner {
 					apply_failure(&mut failures, &failure, Some(&frame.consumed))?;
 					continue;
 				}
-				let encoded = match encoder.encode(&frame, reusable) {
-					Ok(encoded) => encoded,
-					Err(failure) => {
-						// PyroWave has no inter-frame references: a dropped frame
-						// needs no IDR, only the source release the failure allows.
-						apply_failure(&mut failures, &failure, Some(&frame.consumed))?;
-						continue;
-					},
+				let import_cache_len;
+				let msg = {
+					let mapped = match encoder.encode_mapped(&frame) {
+						Ok(mapped) => mapped,
+						Err(failure) => {
+							// PyroWave has no inter-frame references: a dropped frame
+							// needs no IDR, only the source release the failure allows.
+							apply_failure(&mut failures, &failure, Some(&frame.consumed))?;
+							continue;
+						},
+					};
+					failures.record_success();
+					// get_mapped_raw_bitstream waited for the GPU fence, so the
+					// compositor buffer is no longer referenced by PyroWave.
+					frame.consumed.store(true, Ordering::Release);
+					let assigned_rate = if let Some((staged_gen, _)) = &pending_rate
+						&& !pending_rate_assigned
+					{
+						pending_rate_assigned = true;
+						Some(*staged_gen)
+					} else {
+						None
+					};
+					let credit_waits = std::mem::take(&mut pending_credit_waits);
+					let credit_wait = std::mem::take(&mut pending_credit_wait);
+					let before_prepare = std::time::Instant::now();
+					frame_number = frame_number.wrapping_add(1);
+					let rtp_timestamp = rtp_clock.timestamp(source_time);
+					let source_interval = rtp_clock.content_interval(source_time);
+					let latency =
+						(before_prepare.duration_since(created_at).as_micros() / 100).min(u16::MAX as u128) as u16;
+					let is_browser = self.authorization_rx.borrow().browser().is_some();
+					let mapped_import = mapped.import;
+					let mapped_submit = mapped.submit;
+					let mapped_wait = mapped.encode_wait;
+					let encoded_bytes = mapped.total_bytes();
+					let prepared_or_browser = if is_browser {
+						Ok(Err(mapped.to_vec()))
+					} else {
+						prepare_pyrowave_mapped(
+							&mapped,
+							&shard_pool,
+							ctx.pyrowave_dialect,
+							ctx.fec_layout,
+							ctx.encrypt_video,
+							// Every PyroWave frame is intra-coded.
+							FrameType::Key,
+							ctx.packet_size,
+							fec_controller.minimum_packets(ctx.minimum_fec_packets),
+							fec_controller.percentage(),
+							frame_number,
+							&mut sequence_number,
+							rtp_timestamp,
+							latency,
+							&mut last_fec_warning,
+						)
+						.map(Ok)
+					};
+					let encoded_at = std::time::Instant::now();
+					let prepare_dur = encoded_at.duration_since(before_prepare);
+					import_cache_len = encoder.import_cache_len();
+					let target = PyroWavePacketTarget {
+						created_at,
+						source_time,
+						pacing_origin,
+						buffer_index,
+						channel_wait: received_at.saturating_duration_since(created_at),
+						vrr_capture,
+						capture_origin,
+						credit,
+						outstanding,
+						epoch,
+						rate_generation: assigned_rate,
+						import_cache_len,
+					};
+					match prepared_or_browser {
+						Ok(Ok(prepared)) => PyroWaveConsumerMessage::Prepared(PyroWavePreparedFrame {
+							prepared,
+							frame_number,
+							source_interval,
+							encoded_bytes,
+							import: mapped_import,
+							submit: mapped_submit,
+							encode_wait: mapped_wait,
+							prepare_dur,
+							encoded_at,
+							credit_waits,
+							credit_wait,
+							target,
+						}),
+						Ok(Err(data)) => PyroWaveConsumerMessage::BrowserFrame(PyroWaveBrowserFrame {
+							data,
+							frame_number,
+							source_interval,
+							import: mapped_import,
+							submit: mapped_submit,
+							encode_wait: mapped_wait,
+							encoded_at,
+							credit_waits,
+							credit_wait,
+							target,
+						}),
+						Err(()) => return Err("failed to packetize PyroWave frame".to_string()),
+					}
 				};
-				failures.record_success();
-				// compute_num_packets/packetize waited for the GPU read, so the
-				// compositor buffer is no longer referenced by PyroWave.
-				frame.consumed.store(true, Ordering::Release);
 				if ctx.format.hdr {
 					// The client is told whether this frame is HDR10 or the
 					// 10-bit sRGB SDR sent to a client that presents by HDR
 					// mode. The mode travels on the control stream, apart
 					// from the frame, so such a client may convert a frame
 					// or two around a switch with the previous mode.
-					let enabled = encoder.encodes_as_hdr(frame.color_space);
+					let enabled = encoder.encodes_as_hdr(color_space);
 					let state = HdrModeState {
 						enabled,
-						metadata: frame.hdr_metadata.filter(|_| enabled),
+						metadata: hdr_metadata.filter(|_| enabled),
 					};
 					let _ = hdr_metadata_tx.send_if_modified(|current| {
 						if *current != state {
@@ -2418,39 +2418,7 @@ impl VideoPipelineInner {
 					});
 				}
 				last_frame_time = std::time::Instant::now();
-				let assigned_rate = if let Some((staged_gen, _)) = &pending_rate
-					&& !pending_rate_assigned
-				{
-					pending_rate_assigned = true;
-					Some(*staged_gen)
-				} else {
-					None
-				};
-				let credit_waits = std::mem::take(&mut pending_credit_waits);
-				let credit_wait = std::mem::take(&mut pending_credit_wait);
-				let vrr_capture = frame.vrr_capture;
-				let capture_origin = frame.origin;
-				if frame_ctx_tx
-					.blocking_send(PyroWaveConsumerMessage::Frame(PyroWaveFrameContext {
-						encoded,
-						encoded_at: last_frame_time,
-						created_at,
-						source_time,
-						pacing_origin,
-						buffer_index,
-						channel_wait: received_at.saturating_duration_since(created_at),
-						vrr_capture,
-						capture_origin,
-						credit,
-						outstanding,
-						epoch,
-						rate_generation: assigned_rate,
-						credit_waits,
-						credit_wait,
-						import_cache_len: encoder.import_cache_len(),
-					}))
-					.is_err()
-				{
+				if send_blocking(&frame_ctx_tx, msg).is_err() {
 					if stop_session_manager.is_shutdown_triggered() {
 						break;
 					}
@@ -2458,22 +2426,93 @@ impl VideoPipelineInner {
 				}
 			} else if resend_last && credits.available() && self.demand.may_replay(2 * frame_interval) {
 				resend_last = false;
+				if !encoder.has_last_mapped() {
+					continue;
+				}
 				let now = std::time::Instant::now();
 				let (credit, outstanding) = credits.take();
 				let credit_waits = std::mem::take(&mut pending_credit_waits);
 				let credit_wait = std::mem::take(&mut pending_credit_wait);
-				if frame_ctx_tx
-					.blocking_send(PyroWaveConsumerMessage::ReplayLast(PyroWaveReplayContext {
-						created_at: now,
-						credit,
-						outstanding,
-						epoch,
-						import_cache_len: encoder.import_cache_len(),
+				let import_cache_len = encoder.import_cache_len();
+				let Some(mapped) = encoder.last_mapped() else {
+					continue;
+				};
+				let before_prepare = std::time::Instant::now();
+				frame_number = frame_number.wrapping_add(1);
+				let rtp_timestamp = rtp_clock.timestamp(now);
+				let latency = (before_prepare.duration_since(now).as_micros() / 100).min(u16::MAX as u128) as u16;
+				let is_browser = self.authorization_rx.borrow().browser().is_some();
+				let mapped_import = mapped.import;
+				let mapped_submit = mapped.submit;
+				let mapped_wait = mapped.encode_wait;
+				let encoded_bytes = mapped.total_bytes();
+				let prepared_or_browser = if is_browser {
+					Ok(Err(mapped.to_vec()))
+				} else {
+					prepare_pyrowave_mapped(
+						&mapped,
+						&shard_pool,
+						ctx.pyrowave_dialect,
+						ctx.fec_layout,
+						ctx.encrypt_video,
+						FrameType::Key,
+						ctx.packet_size,
+						fec_controller.minimum_packets(ctx.minimum_fec_packets),
+						fec_controller.percentage(),
+						frame_number,
+						&mut sequence_number,
+						rtp_timestamp,
+						latency,
+						&mut last_fec_warning,
+					)
+					.map(Ok)
+				};
+				let encoded_at = std::time::Instant::now();
+				let prepare_dur = encoded_at.duration_since(before_prepare);
+				let target = PyroWavePacketTarget {
+					created_at: now,
+					source_time: now,
+					pacing_origin: now,
+					buffer_index: usize::MAX,
+					channel_wait: std::time::Duration::ZERO,
+					vrr_capture: false,
+					capture_origin: CaptureOrigin::default(),
+					credit,
+					outstanding,
+					epoch,
+					rate_generation: None,
+					import_cache_len,
+				};
+				let msg = match prepared_or_browser {
+					Ok(Ok(prepared)) => PyroWaveConsumerMessage::Prepared(PyroWavePreparedFrame {
+						prepared,
+						frame_number,
+						source_interval: std::time::Duration::ZERO,
+						encoded_bytes,
+						import: mapped_import,
+						submit: mapped_submit,
+						encode_wait: mapped_wait,
+						prepare_dur,
+						encoded_at,
 						credit_waits,
 						credit_wait,
-					}))
-					.is_err()
-				{
+						target,
+					}),
+					Ok(Err(data)) => PyroWaveConsumerMessage::BrowserFrame(PyroWaveBrowserFrame {
+						data,
+						frame_number,
+						source_interval: std::time::Duration::ZERO,
+						import: mapped_import,
+						submit: mapped_submit,
+						encode_wait: mapped_wait,
+						encoded_at,
+						credit_waits,
+						credit_wait,
+						target,
+					}),
+					Err(()) => return Err("failed to packetize PyroWave frame".to_string()),
+				};
+				if send_blocking(&frame_ctx_tx, msg).is_err() {
 					if stop_session_manager.is_shutdown_triggered() {
 						break;
 					}
@@ -2526,19 +2565,13 @@ impl VideoPipelineInner {
 		let ctx = &self.context;
 		let _ = hdr_metadata_tx.send(HdrModeState::new(ctx.format.hdr));
 		self.activate_reconfigured_epoch(runtime, &packet_tx, applied)?;
+		// Start the 60s attach window once the encoder is ready and the epoch
+		// is active, so slow encoder setup cannot consume the client's grace.
+		self.demand.reset_attach_grace();
 
 		let mut packetizer =
 			Packetizer::new(ctx.encrypt_video, self.keys_rx.clone()).with_fec_pool(self.fec_pool.clone());
 		packetizer.set_pyrowave_dialect(ctx.pyrowave_dialect);
-		packetizer.warm_up(
-			self.config.fec_percentage,
-			if self.config.fec_mode == crate::session::stream::video::FecMode::Off {
-				0
-			} else {
-				ctx.minimum_fec_packets
-			},
-			|| stop_session_manager.is_shutdown_triggered(),
-		);
 
 		// The encoder is asynchronous: each `encode()` returns a future that
 		// resolves with that frame's packet once the GPU finishes. We hand each
@@ -2568,20 +2601,16 @@ impl VideoPipelineInner {
 		)
 		.percentage();
 		let mut parity_budget = EncoderBudget::new(self.config.fec_mode, initial_parity, ctx.bitrate as u64);
-		let consumer = ConsumerTask::new(runtime, {
+		let consumer = ConsumerThread::spawn(runtime, "video-packetize", {
 			let ctx = self.context.clone();
 			let config = self.config.clone();
 			let parity_level = parity_budget.level();
 			let fec_feedback_rx = self.fec_feedback_rx.clone();
 			let authorization_rx = self.authorization_rx.clone();
 			let in_flight = in_flight.clone();
-			// The packetize/send half is pure async work (await the encode future,
-			// packetize, send) with no blocking GPU calls, so it runs as a task on
-			// moonshine's main runtime — a green thread multiplexed with the rest of
-			// the session — rather than its own OS thread. Only this capture/encode
-			// loop needs a real thread, as it blocks on the frame channel and the
-			// Vulkan submit path.
-			runtime.spawn(run_packet_consumer(
+			// Dedicated OS thread so CPU-bound packetization/FEC never blocks a
+			// Tokio worker or invokes `block_in_place` (which spawns extra workers).
+			run_packet_consumer(
 				frame_ctx_rx,
 				packet_tx,
 				stats_tx,
@@ -2593,8 +2622,8 @@ impl VideoPipelineInner {
 				fec_feedback_rx,
 				authorization_rx,
 				parity_level,
-			))
-		});
+			)
+		})?;
 
 		// Recovery policy and bounded diagnostics for frame failures.
 		let mut failures = FailurePolicy::default();
@@ -2691,10 +2720,10 @@ impl VideoPipelineInner {
 			while let Ok(activation) = reset_request_rx.try_recv() {
 				tracing::info!("Resetting video frame counter for resumed client and forcing IDR.");
 				frame_rx.reset();
+				self.demand.reset_attach_grace();
 				let activation_generation = activation.generation;
 				// The consumer orders activation after every old encoder future/batch.
-				frame_ctx_tx
-					.blocking_send(ConsumerMessage::ResetCounters(activation))
+				send_blocking(&frame_ctx_tx, ConsumerMessage::ResetCounters(activation))
 					.map_err(|_| "video consumer stopped during resume".to_string())?;
 				self.rate_rx.activate(activation_generation);
 				pending_rate = None;
@@ -2883,14 +2912,17 @@ impl VideoPipelineInner {
 									rate.finish(super::rate::RateState::Applied, Some(encoded_order), None);
 								}
 								submitted_count = encoder.next_display_order();
-								let _ = frame_ctx_tx.blocking_send(ConsumerMessage::Frame(
-									FrameContext {
-										outstanding: outstanding.min(u8::MAX as usize) as u8,
-										..frame_context
-									},
-									future,
-									InFlightGuard::with_wake(in_flight.clone(), credit_wake.clone()),
-								));
+								let _ = send_blocking(
+									&frame_ctx_tx,
+									ConsumerMessage::Frame(
+										FrameContext {
+											outstanding: outstanding.min(u8::MAX as usize) as u8,
+											..frame_context
+										},
+										future,
+										InFlightGuard::with_wake(in_flight.clone(), credit_wake.clone()),
+									),
+								);
 							},
 							Err(e) => {
 								if let Some(rate) = pending_rate.take() {
@@ -3318,16 +3350,18 @@ impl VideoPipelineInner {
 							rate.finish(super::rate::RateState::Applied, Some(encoded_order), None);
 						}
 						submitted_count = encoder.next_display_order();
-						if frame_ctx_tx
-							.blocking_send(ConsumerMessage::Frame(
+						if send_blocking(
+							&frame_ctx_tx,
+							ConsumerMessage::Frame(
 								FrameContext {
 									outstanding: outstanding.min(u8::MAX as usize) as u8,
 									..frame_context
 								},
 								future,
 								InFlightGuard::with_wake(in_flight.clone(), credit_wake.clone()),
-							))
-							.is_err()
+							),
+						)
+						.is_err()
 						{
 							tracing::debug!("Packet consumer gone; stopping encoding loop.");
 							break;
@@ -3376,40 +3410,76 @@ impl VideoPipelineInner {
 	}
 }
 
-/// The packet consumer task of one encoder epoch.
+/// The dedicated packet-consumer OS thread of one encoder epoch.
 ///
+/// Running packetization and FEC on its own OS thread avoids occupying Tokio
+/// workers and eliminates per-frame `tokio::task::block_in_place` handoffs.
 /// Normal exits join it so the final packets are delivered and a terminal
 /// failure it stopped on is surfaced. Any other exit (an early terminal error)
-/// aborts it and still waits, so the task never outlives the pipeline thread's
-/// completion guard.
-struct ConsumerTask<'a> {
-	runtime: &'a tokio::runtime::Handle,
-	handle: Option<tokio::task::JoinHandle<Result<(), String>>>,
+/// signals cancellation and still joins, so the thread never outlives the
+/// pipeline thread's completion guard.
+/// Fast-path non-blocking send for bounded `tokio::sync::mpsc` channels from
+/// synchronous worker threads. Avoids `tokio::future::block_on` setup on every
+/// frame when queue capacity is available (the steady-state case, since
+/// in-flight credits bound queued frames below channel capacity).
+fn send_blocking<T>(tx: &mpsc::Sender<T>, msg: T) -> Result<(), mpsc::error::SendError<T>> {
+	match tx.try_send(msg) {
+		Ok(()) => Ok(()),
+		Err(mpsc::error::TrySendError::Full(msg)) => tx.blocking_send(msg),
+		Err(mpsc::error::TrySendError::Closed(msg)) => Err(mpsc::error::SendError(msg)),
+	}
 }
 
-impl<'a> ConsumerTask<'a> {
-	fn new(runtime: &'a tokio::runtime::Handle, handle: tokio::task::JoinHandle<Result<(), String>>) -> Self {
-		Self {
-			runtime,
+struct ConsumerThread {
+	cancel: Option<tokio::sync::oneshot::Sender<()>>,
+	handle: Option<std::thread::JoinHandle<Result<(), String>>>,
+}
+
+impl ConsumerThread {
+	fn spawn<F>(runtime: &tokio::runtime::Handle, name: &str, future: F) -> Result<Self, String>
+	where
+		F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+	{
+		let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+		let runtime = runtime.clone();
+		let handle = std::thread::Builder::new()
+			.name(name.to_string())
+			.spawn(move || {
+				runtime.block_on(async move {
+					tokio::select! {
+						biased;
+						_ = cancel_rx => Ok(()),
+						result = future => result,
+					}
+				})
+			})
+			.map_err(|e| format!("failed to start {name} thread: {e}"))?;
+		Ok(Self {
+			cancel: Some(cancel_tx),
 			handle: Some(handle),
-		}
+		})
 	}
 
 	fn join(mut self) -> Result<(), String> {
 		let handle = self.handle.take().expect("consumer joined once");
-		match self.runtime.block_on(handle) {
+		// Keep `self.cancel` alive until after `join` so the consumer drains
+		// all queued messages until its sender closes.
+		let result = match handle.join() {
 			Ok(result) => result,
-			Err(e) => Err(format!("packet consumer task failed: {e}")),
-		}
+			Err(_) => Err("packet consumer thread panicked".to_string()),
+		};
+		let _ = self.cancel.take();
+		result
 	}
 }
 
-impl Drop for ConsumerTask<'_> {
+impl Drop for ConsumerThread {
 	fn drop(&mut self) {
+		if let Some(cancel) = self.cancel.take() {
+			let _ = cancel.send(());
+		}
 		if let Some(handle) = self.handle.take() {
-			// Runs on the pipeline OS thread, never on a runtime worker.
-			handle.abort();
-			let _ = self.runtime.block_on(handle);
+			let _ = handle.join();
 		}
 	}
 }
@@ -3724,6 +3794,115 @@ mod tests {
 		assert!(!tracker.may_replay(grace), "the last frame may predate the pause");
 		std::thread::sleep(grace);
 		assert!(tracker.may_replay(grace));
+	}
+
+	/// Regression: after `LoopExit::Release`, waking `wait_for_epoch_activation`
+	/// (via reconfigure or unchanged reset) while `!demand.wanted()` must reset
+	/// `unwanted_since` so the newly built encoder does not immediately re-exit
+	/// into `LoopExit::Release` before ENet/UDP ping sets `demand.set(true)`.
+	#[test]
+	fn epoch_wake_after_detached_release_resets_attach_grace() {
+		use super::{ShutdownManager, VideoReconfigureCommand, VideoStreamContext};
+		use std::time::Duration;
+
+		let timeout = super::DETACHED_ENCODER_RELEASE;
+		for wake_by_reconfigure in [true, false] {
+			let demand = crate::session::stream::MediaDemand::new();
+			let tracker = super::DemandTracker::new(demand.clone());
+			let stop = ShutdownManager::new();
+			let (_frame_tx, frame_rx) = crate::session::capture::admission::capture_channel();
+			let (reset_tx, mut reset_rx) = std::sync::mpsc::channel();
+			let (reconfig_tx, reconfig_rx) = std::sync::mpsc::channel();
+			let mut context = VideoStreamContext::default();
+
+			// Simulate a client that detached past the release timeout,
+			// triggering LoopExit::Release.
+			let detached_at = std::time::Instant::now();
+			demand.set(false);
+			tracker.reset_attach_grace_at(detached_at);
+			assert!(!tracker.wanted());
+			assert!(
+				!tracker.release_due_at(detached_at + timeout - Duration::from_millis(1), timeout),
+				"must not release before timeout elapses"
+			);
+			assert!(
+				tracker.release_due_at(detached_at + timeout, timeout),
+				"precondition: expired unwanted_since would immediately trigger LoopExit::Release"
+			);
+
+			// Client reconnects (PLAY / Reconfigure or Reset) while !demand.wanted()
+			// (before ENet control + UDP video ping arrive).
+			let (applied_tx, _applied_rx) = tokio::sync::oneshot::channel();
+			if wake_by_reconfigure {
+				let next_ctx = VideoStreamContext {
+					width: 3840,
+					height: 2160,
+					..VideoStreamContext::default()
+				};
+				reconfig_tx
+					.send(VideoReconfigureCommand {
+						context: next_ctx,
+						generation: 2,
+						applied: applied_tx,
+					})
+					.unwrap();
+			} else {
+				reset_tx
+					.send(super::EpochActivation {
+						generation: 2,
+						applied: applied_tx,
+					})
+					.unwrap();
+			}
+			demand.wake();
+
+			let activation =
+				super::wait_for_epoch_activation(&tracker, &mut context, &mut reset_rx, &reconfig_rx, &stop)
+					.expect("epoch activation should wake wait_for_epoch_activation");
+			assert_eq!(activation.generation, 2);
+			if wake_by_reconfigure {
+				assert_eq!((context.width, context.height), (3840, 2160));
+			}
+
+			// Still !demand.wanted(), but the attach grace window was reset so the
+			// new epoch must not immediately release its encoder.
+			assert!(!tracker.wanted());
+			let activated_at = std::time::Instant::now();
+			assert!(
+				!tracker.release_due_at(activated_at, timeout),
+				"new epoch must get a fresh DETACHED_ENCODER_RELEASE grace window"
+			);
+			tracker.reset_attach_grace_at(activated_at);
+			assert!(!tracker.release_due_at(activated_at + timeout - Duration::from_millis(1), timeout));
+			assert!(tracker.release_due_at(activated_at + timeout, timeout));
+
+			// Delayed UDP video ping sets demand.set(true) while the loop is
+			// waiting paused; wait_paused must wake promptly before its 1s poll
+			// fallback and observe demand wanted.
+			let wakes = tracker.wakes();
+			let delayed_demand = demand.clone();
+			let pinger = std::thread::spawn(move || {
+				std::thread::sleep(Duration::from_millis(10));
+				delayed_demand.set(true);
+			});
+			let wait_started = std::time::Instant::now();
+			let _ = tracker.wait_paused(&frame_rx, wakes);
+			assert!(tracker.wanted(), "demand.set(true) must wake wait_paused itself");
+			assert!(
+				wait_started.elapsed() < Duration::from_millis(500),
+				"wait_paused should wake promptly on demand, not at its 1s timeout"
+			);
+			pinger.join().unwrap();
+			assert!(!tracker.release_due_at(std::time::Instant::now() + timeout, timeout));
+
+			// If the client disconnects again and stays gone, a fresh release
+			// timeout still fires.
+			demand.set(false);
+			let redetached_at = std::time::Instant::now();
+			tracker.reset_attach_grace_at(redetached_at);
+			assert!(!tracker.release_due_at(redetached_at + timeout - Duration::from_millis(1), timeout));
+			assert!(tracker.release_due_at(redetached_at + timeout, timeout));
+		}
 	}
 
 	/// A model of the pinned Pixelforge input-slot contract: two slots,

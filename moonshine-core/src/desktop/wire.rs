@@ -268,7 +268,11 @@ mod tests {
 		assert!(!super::executable_replaced(std::process::id() as i32));
 		let directory = tempfile::tempdir().unwrap();
 		let copy = directory.path().join("sleep");
-		std::fs::copy("/usr/bin/sleep", &copy).unwrap();
+		let sleep = {
+			let _env_lock = crate::app_scanner::desktop::tests::ENV_MUTEX.lock().unwrap();
+			which::which("sleep").unwrap()
+		};
+		std::fs::copy(sleep, &copy).unwrap();
 		let mut child = std::process::Command::new(&copy).arg("30").spawn().unwrap();
 		assert!(!super::executable_replaced(child.id() as i32));
 		std::fs::remove_file(&copy).unwrap();

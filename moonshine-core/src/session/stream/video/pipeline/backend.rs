@@ -49,7 +49,7 @@ impl EncoderPreference {
 }
 
 /// A conventional encoder implementation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum EncoderBackend {
 	Vulkan,
 	Vaapi,

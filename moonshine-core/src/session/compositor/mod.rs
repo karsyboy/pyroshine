@@ -2029,14 +2029,14 @@ mod xwayland_tests {
 			let reply = conn.query_pointer(root).unwrap().reply().unwrap();
 			(reply.root_x, reply.root_y)
 		};
-		let move_to = |x: i16, y: i16| {
+		let move_to = |x: i16, y: i16, (screen_width, screen_height)| {
 			handles
 				.input
 				.send(crate::session::capture::input::CaptureInputEvent::MouseMoveAbsolute {
 					x,
 					y,
-					screen_width: WIDTH as i16,
-					screen_height: HEIGHT as i16,
+					screen_width,
+					screen_height,
 				})
 				.unwrap();
 		};
@@ -2045,9 +2045,10 @@ mod xwayland_tests {
 		// committed buffer, which lands after its resize. A move sent in
 		// between is mapped by the previous size and not mapped again, so
 		// moves are resent until they land; a wrong transform never lands.
-		let moves_to = |output: (i16, i16), scene: (i16, i16)| {
+		let stream = (WIDTH as i16, HEIGHT as i16);
+		let moves_to = |screen, output: (i16, i16), scene: (i16, i16)| {
 			wait_until(|| {
-				move_to(output.0, output.1);
+				move_to(output.0, output.1, screen);
 				pointer() == scene
 			})
 		};
@@ -2076,12 +2077,12 @@ mod xwayland_tests {
 		std::thread::sleep(std::time::Duration::from_millis(200));
 		assert_eq!(size(game), (2560, 1440), "the game was resized after focus settled");
 		assert!(
-			moves_to((640, 360), (1280, 720)),
+			moves_to(stream, (640, 360), (1280, 720)),
 			"output (640, 360) maps to {:?}, not the game's center (1280, 720)",
 			pointer()
 		);
 		assert!(
-			moves_to((1270, 710), (2540, 1420)),
+			moves_to(stream, (1270, 710), (2540, 1420)),
 			"output (1270, 710) maps to {:?}, not (2540, 1420) near the game's corner",
 			pointer()
 		);
@@ -2117,7 +2118,7 @@ mod xwayland_tests {
 			size(root)
 		);
 		assert!(
-			moves_to((1270, 710), (1270, 710)),
+			moves_to(stream, (1270, 710), (1270, 710)),
 			"input stayed scaled: {:?}",
 			pointer()
 		);
@@ -2175,10 +2176,12 @@ mod xwayland_tests {
 			size(game)
 		);
 		assert!(
-			moves_to((1270, 710), (1270, 710)),
+			moves_to((1920, 1080), (1270, 710), (1270, 710)),
 			"input stayed scaled at the game's resolution: {:?}",
 			pointer()
 		);
+		// A client still reporting 720p coordinates should be normalized once.
+		assert!(moves_to(stream, (640, 360), (960, 540)));
 		reconfigure(&mut launched, 1280, 720);
 		assert!(
 			wait_until(|| size(root) == (WIDTH, HEIGHT) && size(game) == (WIDTH, HEIGHT)),

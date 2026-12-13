@@ -595,7 +595,7 @@ fn is_executable(path: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use std::fs;
 	#[cfg(unix)]
 	use std::os::unix::fs::PermissionsExt;
@@ -610,7 +610,7 @@ mod tests {
 		fs::write(path, contents).unwrap();
 	}
 
-	static ENV_MUTEX: Mutex<()> = Mutex::new(());
+	pub(crate) static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
 	fn scan_desktop_applications(config: &DesktopApplicationScannerConfig) -> Result<Vec<ApplicationConfig>, ()> {
 		Ok(scan(config, &mut IconIndex::new()).applications())

@@ -1,9 +1,12 @@
 //! Linux high-resolution packet deadlines without spinning or a pacing thread.
 //! Tokio's timer wheel rounds short waits to milliseconds, material at 120 Hz.
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
+use std::task::{Poll, ready};
 use std::time::Instant;
-use tokio::io::unix::AsyncFd;
+
+use rustix::time::{Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, timerfd_create, timerfd_settime};
+use tokio::io::{Interest, unix::AsyncFd};
 
 pub(crate) struct PacingTimer {
 	fd: AsyncFd<OwnedFd>,
@@ -11,56 +14,48 @@ pub(crate) struct PacingTimer {
 
 impl PacingTimer {
 	pub fn new() -> io::Result<Self> {
-		// SAFETY: scalar flags; a successful call returns an exclusively owned fd.
-		let raw = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) };
-		if raw < 0 {
-			return Err(io::Error::last_os_error());
-		}
-		let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-		Ok(Self { fd: AsyncFd::new(fd)? })
+		let fd = timerfd_create(
+			TimerfdClockId::Monotonic,
+			TimerfdFlags::NONBLOCK | TimerfdFlags::CLOEXEC,
+		)?;
+		Ok(Self {
+			fd: AsyncFd::with_interest(fd, Interest::READABLE)?,
+		})
 	}
 
-	/// One outstanding wait per timer, enforced by the mutable borrow. Re-arming
-	/// clears a cancelled wait's pending expiry. Cached reactor readiness is
-	/// cleared by try_io on WouldBlock, so cancellation cannot cause early sends.
-	pub async fn sleep_until(&mut self, deadline: Instant) -> io::Result<()> {
-		let remaining = deadline.saturating_duration_since(Instant::now());
+	/// Only the deadline matters. Rearming a one-shot timer resets the kernel
+	/// expiration count, so there is no need to read it between sends.
+	/// Returns the monotonic `Instant` observed once the deadline is reached so
+	/// callers avoid a redundant `clock_gettime`.
+	pub async fn sleep_until(&mut self, deadline: Instant) -> io::Result<Instant> {
+		let now = Instant::now();
+		let remaining = deadline.saturating_duration_since(now);
 		if remaining.is_zero() {
-			return Ok(());
+			return Ok(now);
 		}
-		let setting = libc::itimerspec {
-			it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
-			it_value: libc::timespec {
-				tv_sec: remaining
-					.as_secs()
-					.try_into()
-					.map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
-				tv_nsec: remaining.subsec_nanos().into(),
-			},
+		let setting = Itimerspec {
+			it_interval: Default::default(),
+			it_value: remaining.try_into().map_err(|_| io::ErrorKind::InvalidInput)?,
 		};
-		// SAFETY: the owned fd and initialized setting remain valid for this call.
-		if unsafe { libc::timerfd_settime(self.fd.get_ref().as_raw_fd(), 0, &setting, std::ptr::null_mut()) } < 0 {
-			return Err(io::Error::last_os_error());
-		}
-		loop {
-			let mut ready = self.fd.readable().await?;
-			match ready.try_io(|fd| {
-				let mut expirations = 0u64;
-				// SAFETY: timerfd reads exactly eight bytes into initialized storage.
-				let count = unsafe { libc::read(fd.get_ref().as_raw_fd(), (&mut expirations as *mut u64).cast(), 8) };
-				if count == 8 {
-					Ok(())
-				} else if count < 0 {
-					Err(io::Error::last_os_error())
-				} else {
-					Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+		timerfd_settime(self.fd.get_ref(), TimerfdTimerFlags::empty(), &setting)?;
+
+		// The mutable borrow guarantees a single waiter, so use Tokio's
+		// dedicated reader slot. Even a cancelled wait may leave a ready event.
+		std::future::poll_fn(|cx| {
+			loop {
+				let mut event = ready!(self.fd.poll_read_ready(cx))?;
+				let now = Instant::now();
+				if now >= deadline {
+					event.retain_ready();
+					return Poll::Ready(Ok(now));
 				}
-			}) {
-				Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
-				Ok(result) => return result,
-				Err(_) => continue, // Readiness was stale; await the next kernel event.
+				// The new relative timer cannot have expired before this monotonic
+				// deadline. Only clear the stale event we observed, then register
+				// again so an expiry racing this check still wakes the task.
+				event.clear_ready();
 			}
-		}
+		})
+		.await
 	}
 }
 
@@ -79,6 +74,28 @@ mod tests {
 			assert!(Instant::now() >= deadline);
 		}
 		timer.sleep_until(Instant::now()).await.unwrap();
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn short_deadlines_survive_cancellation_and_rearming() {
+		let mut timer = PacingTimer::new().unwrap();
+		tokio::time::timeout(Duration::from_secs(5), async {
+			for i in 0..512 {
+				if i % 3 == 0 {
+					let mut cancelled = std::pin::pin!(timer.sleep_until(Instant::now() + Duration::from_millis(50)));
+					std::future::poll_fn(|cx| {
+						let _ = cancelled.as_mut().poll(cx);
+						Poll::Ready(())
+					})
+					.await;
+				}
+				let deadline = Instant::now() + Duration::from_micros(10 + i % 100);
+				timer.sleep_until(deadline).await.unwrap();
+				assert!(Instant::now() >= deadline);
+			}
+		})
+		.await
+		.expect("rearming must not lose a wakeup");
 	}
 
 	#[tokio::test]

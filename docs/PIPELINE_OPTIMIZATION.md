@@ -320,9 +320,11 @@ the rate: its work (about 0.6 ms at 4K) queues behind the game on the graphics
 queue for 7–15 ms, and the synchronous encode cannot take the next capture
 before it finishes. Overlapping the transport does not change that.
 PyroWave uses a lazily allocated, reusable CLOCK_MONOTONIC timerfd through Tokio
-AsyncFd for precise packet deadlines. A mutable send borrow enforces one wait
-per timer; cancellation and rearming cannot leak a prior frame's expiry. There
-is no spin loop or pacing thread. Timer initialization/wait failure falls back
+AsyncFd for precise packet deadlines. A mutable borrow enforces one waiter.
+Rearming clears the previous expiration count, so the sender skips the read
+and checks the monotonic deadline when Tokio signals readiness. An early
+notification from a previous or cancelled wait is cleared before waiting again.
+There is no spin loop or pacing thread. Timer initialization/wait failure falls back
 to Tokio's ordinary timer without failing startup. Unpaced conventional sends
 do not allocate or use this timer. GSO and per-datagram fallback share the same
 readiness retry and observed `WouldBlock` counters. An observed readiness wait
@@ -385,9 +387,28 @@ Conventional packetization of frames of 128 KiB or more runs inside
 a 1 MB encrypted 4K frame) does not delay other tasks queued on that runtime
 worker. Frames are still packetized one at a time in order.
 
-Reed–Solomon parity of a large block (every protected 4K PyroWave block) is
-split over the stream's own rayon pool of `video-fec-*` threads
-([`fec_threads`](CONFIGURATION.md#streamvideo)): by default a quarter of the
+The packetizer computes Moonlight's Reed–Solomon parity directly from a shared
+256-byte table of GF(256) inverses. For parity row `j` and data column `i`,
+the coefficient is the inverse of `(parity_count + i) XOR j`. The sender only
+needs these rows, so changing block sizes requires no matrix construction.
+
+On x86-64 with AVX-512F, AVX-512BW and GFNI, the packetizer groups up to
+four parity rows when a block has at least four rows and the shard data size
+is divisible by 128 bytes. Each group reads the input once and accumulates 128 bytes
+per row in registers, including the final one to three rows of an uneven
+block. Other block shapes and CPUs use fec-rs. Both paths exclude encryption
+prefixes and use the same field coefficients.
+
+The packetizer writes the data shards for the whole frame before computing
+parity. When multiple large blocks divide evenly among the workers and the
+last block fits the same stride, the pool processes disjoint blocks in one
+pass. Otherwise the packetizer processes each block in order and splits
+large blocks across workers by parity row. A single row group or a block
+with at most 1,000,000 bytes of work (`data_count × parity_count × shard_bytes`,
+excluding encryption prefixes) needs no separate pool dispatch.
+
+The stream's rayon pool of `video-fec-*` threads
+([`fec_threads`](CONFIGURATION.md#streamvideo)) defaults to a quarter of the
 host's hardware threads as `available_parallelism` reports them (CPU affinity
 and cgroup quotas included), at least one and at most four. The threads end
 with the stream. Rayon's global pool would use one thread per CPU, wake all of
@@ -514,9 +535,14 @@ it leads a priority-banded qdisc; video stays best effort there, as the default
 priomap would otherwise demote it.
 
 Packetization plans every FEC block first and writes into disjoint views of one
-zeroed contiguous frame allocation. Prefix bytes remain outside FEC; encryption
-runs in place after parity and metadata. Sending borrows that owned allocation
-through completion. Capacity pooling is deferred pending a measured benefit.
+pooled frame buffer. Each parity row overwrites its entire slot on the first
+input shard and accumulates the remaining contributions by XOR. Prefix bytes
+stay outside FEC. Encryption runs in place after parity and metadata. The
+sender holds the buffer through completion before it can return to the pool.
+The pool keeps up to four buffers of at most 4 MiB each. A smaller frame
+uses only its own byte range for transport and queue accounting. The rest
+stays initialized so the next larger frame can overwrite it directly.
+Frames above the size limit bypass the pool.
 
 `TransportCompletion` distinguishes successful kernel submission, failure,
 epoch discard and cancellation, separately from releasing a useful-work credit.

@@ -179,13 +179,16 @@ it composites as a layer.
   place and held with the game buffer until the encoder's reads finished; a
   `wl_shm` buffer is copied like a cursor. X formats ignore the alpha byte.
 
-Late layers currently require an SDR base and SDR layer declarations: the
-encoder overlay APIs do not carry per-layer color descriptions. HDR scenes
-with overlays use color-managed GLES composition; a clean HDR scene remains
-directly exportable.
+Late layers require sRGB on both the exported surface and each overlay.
+For Wine, the swapchain child can declare HDR even when the window root
+has no color declaration. The compositor checks the surface it will export.
+HDR scenes with overlays use color-managed GLES composition because the
+encoder overlay APIs cannot describe each layer's color space. A clean HDR
+scene remains directly exportable.
 
 Every layer must be 1:1: one surface without subsurface content, buffer scale
-1, normal transform, no viewport crop or scale. Anything else (scaled output,
+1, normal transform, no viewport crop or scale. A Steam notification must
+also fit without its own scaling transform. Anything else (scaled output,
 fractional scale, interactive Steam overlays, dropdowns, decorations, cursor
 DMA-BUFs, multi-plane formats)
 keeps GLES composition; counters report `direct_reject_cursor` or

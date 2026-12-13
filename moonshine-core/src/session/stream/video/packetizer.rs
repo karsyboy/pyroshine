@@ -3,8 +3,6 @@ use aes_gcm::{
 	Aes128Gcm, Key,
 	aead::{AeadInOut, KeyInit, Nonce},
 };
-use fec_rs::ReedSolomon;
-use std::collections::{HashMap, hash_map::Entry};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -38,10 +36,9 @@ pub(crate) fn fec_threads_for(configured: usize, host_threads: usize) -> usize {
 
 /// The FEC thread pool of one video stream.
 ///
-/// fec-rs splits a large block's parity rows over rayon (every protected 4K
-/// PyroWave block). Rayon's global pool has one thread per CPU, and all of them
-/// woke for every block: ~19,000 wakeups/s at 4K120 on a 16-thread CPU,
-/// competing with the game's own threads, and they lived for the whole process.
+/// The packetizer splits parity work across blocks or rows. Rayon's global
+/// pool woke every CPU for each block, about 19,000 wakeups/s at 4K120
+/// on a 16-thread CPU. Those threads competed with the game and lived for the whole process.
 /// A small named pool keeps the parallel speedup without that fan-out, and its
 /// threads end with the stream. `None` (the pool could not start) computes on
 /// the global pool.
@@ -206,9 +203,9 @@ enum VideoEncryption {
 
 pub(crate) struct Packetizer {
 	pyrowave_dialect: Option<PyroWaveDialect>,
+	record_starts: Vec<bool>,
 	/// How many FEC blocks a frame may span (see [`FecBlockLayout`]).
 	fec_layout: FecBlockLayout,
-	fec_encoders: HashMap<(usize, usize), ReedSolomon>,
 	/// Watch channel for encryption keys — read eagerly per `packetize()` call.
 	keys_rx: SessionKeysReceiver,
 	encryption: VideoEncryption,
@@ -220,12 +217,349 @@ pub(crate) struct Packetizer {
 	shard_pool: ShardBufferPool,
 }
 
+/// Data shards populated directly from a mapped PyroWave frame, ready for FEC
+/// parity computation and optional AES-GCM encryption via [`Packetizer::finish_prepared`].
+pub(crate) struct PreparedFrame {
+	shard_buf: ShardBuf,
+	blocks: [FecBlock; FecBlockLayout::Extended.max_blocks()],
+	nr_blocks: usize,
+	nr_data_shards: usize,
+	total_parity_shards: usize,
+	frame_number: u32,
+	first_sequence: u32,
+	encoded_bytes: usize,
+	requested_fec_percentage: u8,
+	fec_percentage: u8,
+	fec_layout: FecBlockLayout,
+	encrypt: bool,
+}
+
+/// Streams logical payload bytes (`[VideoFrameHeader ++ SequenceHeader ++ blocks...]`)
+/// directly into the data shard slots of a pooled [`ShardBuf`] in one pass.
+struct ShardPayloadWriter<'a> {
+	shard_buf: &'a mut ShardBuf,
+	blocks: &'a [FecBlock],
+	payload_size: usize,
+	fec_layout: FecBlockLayout,
+	first_sequence: u32,
+	frame_number: u32,
+	rtp_timestamp: u32,
+	block_index: usize,
+	block_start: usize,
+	block_shard_index: usize,
+	offset_in_payload: usize,
+	shard_initialized: bool,
+}
+
+impl<'a> ShardPayloadWriter<'a> {
+	#[allow(clippy::too_many_arguments)]
+	fn new(
+		shard_buf: &'a mut ShardBuf,
+		blocks: &'a [FecBlock],
+		payload_size: usize,
+		fec_layout: FecBlockLayout,
+		first_sequence: u32,
+		frame_number: u32,
+		rtp_timestamp: u32,
+	) -> Self {
+		Self {
+			shard_buf,
+			blocks,
+			payload_size,
+			fec_layout,
+			first_sequence,
+			frame_number,
+			rtp_timestamp,
+			block_index: 0,
+			block_start: 0,
+			block_shard_index: 0,
+			offset_in_payload: 0,
+			shard_initialized: false,
+		}
+	}
+
+	#[inline]
+	fn ensure_shard_initialized(&mut self) {
+		if self.shard_initialized {
+			return;
+		}
+		let block = self.blocks[self.block_index];
+		if self.block_shard_index == 0 {
+			self.shard_buf.select_block(self.block_start, block.shard_count());
+		}
+		let last_block_index = self.blocks.len() - 1;
+		let shard = self.shard_buf.shard_mut(self.block_shard_index);
+		let sequence = self
+			.first_sequence
+			.wrapping_add((self.block_start + self.block_shard_index) as u32);
+		write_rtp_header(shard, sequence as u16, self.rtp_timestamp);
+		shard[RTP_HEADER_SIZE..NV_PACKET_OFFSET].fill(0);
+		let mut flags = RtpFlag::ContainsPicData as u8;
+		if self.block_shard_index == 0 {
+			flags |= RtpFlag::StartOfFrame as u8;
+		}
+		if self.block_shard_index == block.data - 1 {
+			flags |= RtpFlag::EndOfFrame as u8;
+		}
+		write_nv_video_packet(
+			&mut shard[NV_PACKET_OFFSET..NV_PACKET_OFFSET + NV_VIDEO_PACKET_SIZE],
+			sequence << 8,
+			self.frame_number,
+			flags,
+			self.fec_layout.encode(self.block_index, last_block_index),
+			(self.block_shard_index << 12 | block.data << 22 | usize::from(block.percentage) << 4) as u32,
+		);
+		self.shard_initialized = true;
+	}
+
+	#[inline]
+	fn mark_current_shard_record_start(&mut self) {
+		debug_assert_eq!(self.offset_in_payload, 0);
+		self.ensure_shard_initialized();
+		self.shard_buf.shard_mut(self.block_shard_index)[NV_PACKET_OFFSET + 9] |= 0x80;
+	}
+
+	#[inline]
+	fn advance_shard(&mut self) {
+		self.offset_in_payload = 0;
+		self.shard_initialized = false;
+		self.block_shard_index += 1;
+		let block = self.blocks[self.block_index];
+		if self.block_shard_index == block.data {
+			self.block_start += block.shard_count();
+			self.block_index += 1;
+			self.block_shard_index = 0;
+		}
+	}
+
+	#[inline]
+	fn write_slice(&mut self, mut src: &[u8]) {
+		while !src.is_empty() {
+			self.ensure_shard_initialized();
+			let avail = self.payload_size - self.offset_in_payload;
+			let n = src.len().min(avail);
+			let shard = self.shard_buf.shard_mut(self.block_shard_index);
+			let dst_start = PAYLOAD_OFFSET + self.offset_in_payload;
+			shard[dst_start..dst_start + n].copy_from_slice(&src[..n]);
+			self.offset_in_payload += n;
+			src = &src[n..];
+			if self.offset_in_payload == self.payload_size {
+				self.advance_shard();
+			}
+		}
+	}
+
+	fn finish(&mut self) {
+		if self.offset_in_payload != 0 {
+			let shard = self.shard_buf.shard_mut(self.block_shard_index);
+			shard[PAYLOAD_OFFSET + self.offset_in_payload..].fill(0);
+		}
+	}
+}
+
+/// Populate data shards directly from PyroWave's persistently mapped raw
+/// bitstream in a single copy, eliminating the intermediate `Vec<u8>` readback
+/// buffer and second copy.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_pyrowave_mapped(
+	mapped: &super::pyrowave::MappedPyroWaveFrame<'_>,
+	shard_pool: &ShardBufferPool,
+	pyrowave_dialect: Option<PyroWaveDialect>,
+	fec_layout: FecBlockLayout,
+	encrypt: bool,
+	frame_type: FrameType,
+	requested_packet_size: usize,
+	minimum_fec_packets: u32,
+	fec_percentage: u8,
+	frame_number: u32,
+	sequence_number: &mut u32,
+	rtp_timestamp: u32,
+	frame_processing_latency: u16,
+	last_fec_warning: &mut Option<Instant>,
+) -> Result<PreparedFrame, ()> {
+	let requested_shard_payload_size = requested_packet_size.checked_sub(NV_VIDEO_PACKET_SIZE).ok_or_else(|| {
+		tracing::warn!(
+			requested_packet_size,
+			"Video packet size is smaller than the transport header"
+		)
+	})?;
+	if requested_shard_payload_size == 0 {
+		tracing::warn!(requested_packet_size, "Video packet size leaves no room for a payload");
+		return Err(());
+	}
+	let encoded_bytes = mapped.total_bytes();
+	let packet_data_len = VIDEO_FRAME_HEADER_SIZE + encoded_bytes;
+	let last_shard_size = packet_data_len % requested_shard_payload_size;
+	let last_shard_size = if last_shard_size == 0 {
+		requested_shard_payload_size
+	} else {
+		last_shard_size
+	};
+
+	let video_frame_header = VideoFrameHeader {
+		header_type: 0x01,
+		frame_processing_latency,
+		frame_type: frame_type as u8,
+		last_payload_len: last_shard_size as u32,
+	};
+	let mut header_bytes = [0u8; VIDEO_FRAME_HEADER_SIZE];
+	video_frame_header.serialize(&mut header_bytes);
+	let record_mode = pyrowave_dialect == Some(PyroWaveDialect::RecordFramed);
+
+	let coarse = if record_mode {
+		if encoded_bytes < 8 || requested_shard_payload_size < 16 {
+			return Err(());
+		}
+		let seq_a = u32::from_le_bytes(mapped.header()[0..4].try_into().unwrap());
+		let seq_b = u32::from_le_bytes(mapped.header()[4..8].try_into().unwrap());
+		if seq_a >> 31 == 0 || (seq_b >> 24) & 3 != 0 {
+			return Err(());
+		}
+		let blocks_dim = |extent: usize| ((extent.div_ceil(32) * 32).max(128) >> 5).div_ceil(32);
+		blocks_dim((seq_a & 0x3fff) as usize + 1) * blocks_dim(((seq_a >> 14) & 0x3fff) as usize + 1) * 12
+	} else {
+		0
+	};
+
+	let requested_shard_size = PAYLOAD_OFFSET + requested_shard_payload_size;
+	let prefix_size = if encrypt { ENC_PREFIX_SIZE } else { 0 };
+	let nr_data_shards = packet_data_len.div_ceil(requested_shard_payload_size);
+	assert!(nr_data_shards != 0);
+
+	let layout = packet_layout(
+		nr_data_shards,
+		fec_percentage,
+		minimum_fec_packets as usize,
+		fec_layout.max_blocks(),
+	)?;
+	if (layout.fec_percentage < fec_percentage || (layout.disable_fec && minimum_fec_packets > 0))
+		&& last_fec_warning.is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(5))
+	{
+		if layout.disable_fec {
+			tracing::warn!(
+				nr_data_shards,
+				requested_fec_percentage = fec_percentage,
+				minimum_fec_packets,
+				"No protected video FEC layout is representable; sending this frame without parity"
+			);
+		} else {
+			tracing::warn!(
+				nr_data_shards,
+				requested_fec_percentage = fec_percentage,
+				effective_fec_percentage = layout.fec_percentage,
+				blocks = layout.blocks,
+				max_blocks = fec_layout.max_blocks(),
+				"Reduced video FEC to fit the negotiated FEC block limit"
+			);
+		}
+		*last_fec_warning = Some(Instant::now());
+	}
+
+	let nr_blocks = layout.blocks;
+	let nr_data_shards_per_block = layout.data_shards_per_block;
+	let requested_fec_percentage = fec_percentage;
+	let fec_percentage = layout.fec_percentage;
+	let disable_fec = layout.disable_fec;
+
+	let mut plans = [FecBlock::default(); FecBlockLayout::Extended.max_blocks()];
+	let blocks = &mut plans[..nr_blocks];
+	let mut frame_shards = 0;
+	for (index, block) in blocks.iter_mut().enumerate() {
+		let data = (nr_data_shards - index * nr_data_shards_per_block).min(nr_data_shards_per_block);
+		let (percentage, parity) = if disable_fec {
+			(0, 0)
+		} else {
+			block_fec_parameters(data, fec_percentage, minimum_fec_packets as usize).ok_or(())?
+		};
+		*block = FecBlock {
+			data,
+			parity,
+			percentage,
+		};
+		frame_shards += data + parity;
+	}
+
+	let mut shard_buf = ShardBuf::from_pool_unzeroed(frame_shards, requested_shard_size, prefix_size, shard_pool);
+	let first_sequence = *sequence_number;
+	let mut critical_end = 8usize;
+	let mut detail_seen = false;
+	{
+		let mut writer = ShardPayloadWriter::new(
+			&mut shard_buf,
+			blocks,
+			requested_shard_payload_size,
+			fec_layout,
+			first_sequence,
+			frame_number,
+			rtp_timestamp,
+		);
+		if record_mode {
+			writer.mark_current_shard_record_start();
+		}
+		writer.write_slice(&header_bytes);
+		writer.write_slice(mapped.header());
+
+		let mut frame_offset = 8usize;
+		for block in mapped.blocks() {
+			if record_mode {
+				if block.len() < 8 {
+					return Err(());
+				}
+				let w0 = u32::from_le_bytes(block[0..4].try_into().unwrap());
+				let w1 = u32::from_le_bytes(block[4..8].try_into().unwrap());
+				let rec_bytes = ((w0 >> 16) & 0xfff) as usize * 4;
+				if w0 >> 31 != 0 || rec_bytes < 8 || rec_bytes != block.len() {
+					return Err(());
+				}
+				if (w1 >> 8) as usize >= coarse {
+					detail_seen = true;
+				} else if detail_seen {
+					return Err(());
+				} else {
+					critical_end = frame_offset + rec_bytes;
+				}
+				if (VIDEO_FRAME_HEADER_SIZE + frame_offset).is_multiple_of(requested_shard_payload_size) {
+					writer.mark_current_shard_record_start();
+				}
+				frame_offset += block.len();
+			}
+			writer.write_slice(block);
+		}
+		writer.finish();
+	}
+
+	if record_mode {
+		let critical_packets =
+			u16::try_from((VIDEO_FRAME_HEADER_SIZE + critical_end).div_ceil(requested_shard_payload_size))
+				.map_err(|_| ())?;
+		shard_buf.select_block(0, blocks[0].shard_count());
+		shard_buf.shard_mut(0)[PAYLOAD_OFFSET + 6..PAYLOAD_OFFSET + 8].copy_from_slice(&critical_packets.to_le_bytes());
+	}
+
+	*sequence_number = first_sequence.wrapping_add(frame_shards as u32);
+	let total_parity_shards = frame_shards - nr_data_shards;
+	Ok(PreparedFrame {
+		shard_buf,
+		blocks: plans,
+		nr_blocks,
+		nr_data_shards,
+		total_parity_shards,
+		frame_number,
+		first_sequence,
+		encoded_bytes,
+		requested_fec_percentage,
+		fec_percentage,
+		fec_layout,
+		encrypt,
+	})
+}
+
 impl Packetizer {
 	pub fn new(encrypt: bool, keys_rx: SessionKeysReceiver) -> Self {
 		let mut packetizer = Self {
 			pyrowave_dialect: None,
+			record_starts: Vec::new(),
 			fec_layout: FecBlockLayout::GameStream,
-			fec_encoders: HashMap::new(),
 			keys_rx,
 			encryption: VideoEncryption::Disabled,
 			last_fec_warning: None,
@@ -254,318 +588,67 @@ impl Packetizer {
 		self.fec_layout = layout;
 	}
 
-	fn current_encryption(&self) -> VideoEncryption {
-		let keys = self.keys_rx.borrow();
-		let material = keys.material();
-		// Key bytes were validated at the HTTP boundary; the type guarantees a
-		// 16-byte AES-128 key, so cipher construction cannot fail here.
-		VideoEncryption::Enabled {
-			cipher: Box::new(Aes128Gcm::new(&Key::<Aes128Gcm>::from(*material.key().as_bytes()))),
-			generation: material.generation(),
-			nonces: material.nonces().clone(),
-		}
+	/// Shared backing buffer pool for preparing shards directly on the encoder thread.
+	pub(crate) fn shard_pool(&self) -> ShardBufferPool {
+		self.shard_pool.clone()
 	}
 
-	/// Switch to a newly published key. Called eagerly by every `packetize()`.
-	fn maybe_update_cipher(&mut self) {
-		let current = match &self.encryption {
-			VideoEncryption::Disabled => return,
-			VideoEncryption::Enabled { generation, .. } | VideoEncryption::Unavailable { generation } => *generation,
-		};
-		if self.keys_rx.borrow().material().generation() != current {
-			self.encryption = self.current_encryption();
-			tracing::debug!("Video encryption key updated");
-		}
-	}
-
-	/// Pre-create FEC encoders for all possible block sizes to avoid
-	/// expensive ReedSolomon matrix construction during frame processing.
-	///
-	/// Building every encoder takes up to a few hundred milliseconds in an
-	/// optimized build and many seconds in a debug one, and runs on the
-	/// pipeline thread before its loop. `stopped` is checked between
-	/// encoders so a session stopped meanwhile (for example before the client
-	/// ever connected) is not held up by it; encoders not built here are
-	/// built on first use. Returns whether the cache was completed.
-	pub fn warm_up(&mut self, fec_percentage: u8, minimum_fec_packets: u32, stopped: impl Fn() -> bool) -> bool {
-		for nr_data_shards in 1..MAX_SHARDS {
-			if stopped() {
-				tracing::debug!(
-					"FEC encoder warm-up interrupted by session stop after {} entries.",
-					self.fec_encoders.len()
-				);
-				return false;
-			}
-			if let Some((_, nr_parity_shards)) =
-				block_fec_parameters(nr_data_shards, fec_percentage, minimum_fec_packets as usize)
-				&& nr_parity_shards > 0
-			{
-				let _ = self.get_fec_encoder(nr_data_shards, nr_parity_shards);
-			}
-		}
-
-		tracing::debug!("FEC encoder cache warmed with {} entries.", self.fec_encoders.len());
-		true
-	}
-
-	/// Packetize an encoded frame into a batch of network-ready shards.
-	///
-	/// Returns a `ShardBatch` containing all data + parity shards packed
-	/// contiguously in a single zeroed allocation per frame.
-	#[allow(clippy::too_many_arguments)]
-	pub fn packetize(
-		&mut self,
-		encoded_data: &[u8],
-		frame_type: FrameType,
-		requested_packet_size: usize,
-		minimum_fec_packets: u32,
-		fec_percentage: u8,
-		frame_number: u32,
-		sequence_number: &mut u32,
-		rtp_timestamp: u32,
-		frame_processing_latency: u16,
-	) -> Result<ShardBatch, ()> {
-		// Held across the FEC encoder's mutable borrow of `self`.
-		let fec_pool = self.fec_pool.clone();
-		let fec_layout = self.fec_layout;
-		// Eagerly read current encryption key and update cipher if rotated.
+	/// Complete FEC parity calculation, parity headers, and optional AES-GCM
+	/// encryption on a frame prepared by [`prepare_pyrowave_mapped`].
+	pub(crate) fn finish_prepared(&mut self, prepared: PreparedFrame) -> Result<ShardBatch, ()> {
 		self.maybe_update_cipher();
 		if let VideoEncryption::Unavailable { .. } = self.encryption {
 			return Err(());
 		}
-
-		tracing::trace!(
-			"Packetizing frame {}, size={}, type={:?}",
-			frame_number,
-			encoded_data.len(),
-			frame_type
-		);
-
-		let requested_shard_payload_size =
-			requested_packet_size.checked_sub(NV_VIDEO_PACKET_SIZE).ok_or_else(|| {
-				tracing::warn!(
-					requested_packet_size,
-					"Video packet size is smaller than the transport header"
-				)
-			})?;
-		if requested_shard_payload_size == 0 {
-			tracing::warn!(requested_packet_size, "Video packet size leaves no room for a payload");
+		let expected_encrypt = !matches!(self.encryption, VideoEncryption::Disabled);
+		if prepared.encrypt != expected_encrypt {
 			return Err(());
 		}
-		let packet_data_len = VIDEO_FRAME_HEADER_SIZE + encoded_data.len();
-		let last_shard_size = packet_data_len % requested_shard_payload_size;
-		let last_shard_size = if last_shard_size == 0 {
-			requested_shard_payload_size
-		} else {
-			last_shard_size
-		};
+		self.finish_shard_buf(
+			prepared.shard_buf,
+			&prepared.blocks[..prepared.nr_blocks],
+			prepared.nr_data_shards,
+			prepared.total_parity_shards,
+			prepared.frame_number,
+			prepared.first_sequence,
+			prepared.encoded_bytes,
+			prepared.requested_fec_percentage,
+			prepared.fec_percentage,
+			prepared.fec_layout,
+		)
+	}
 
-		let video_frame_header = VideoFrameHeader {
-			header_type: 0x01,
-			frame_processing_latency,
-			frame_type: frame_type as u8,
-			last_payload_len: last_shard_size as u32,
-		};
-
-		let mut header_bytes = [0u8; VIDEO_FRAME_HEADER_SIZE];
-		video_frame_header.serialize(&mut header_bytes);
-		let record_mode = self.pyrowave_dialect == Some(PyroWaveDialect::RecordFramed);
-		let record_starts = if record_mode {
-			let (starts, critical_packets) = record_boundaries(encoded_data, requested_shard_payload_size)?;
-			header_bytes[6..8].copy_from_slice(&critical_packets.to_le_bytes());
-			starts
-		} else {
-			Vec::new()
-		};
-
-		// The total size of a shard (RTP + padding + NvVideoPacket + payload).
-		let requested_shard_size = PAYLOAD_OFFSET + requested_shard_payload_size;
-
-		// When encryption is enabled, reserve space for the per-shard prefix.
-		let prefix_size = match self.encryption {
-			VideoEncryption::Disabled => 0,
-			_ => ENC_PREFIX_SIZE,
-		};
-
-		let nr_data_shards = packet_data_len.div_ceil(requested_shard_payload_size);
-		assert!(nr_data_shards != 0);
-
-		let layout = packet_layout(
-			nr_data_shards,
-			fec_percentage,
-			minimum_fec_packets as usize,
-			fec_layout.max_blocks(),
-		)?;
-		if (layout.fec_percentage < fec_percentage || (layout.disable_fec && minimum_fec_packets > 0))
-			&& self
-				.last_fec_warning
-				.is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(5))
-		{
-			if layout.disable_fec {
-				tracing::warn!(
-					nr_data_shards,
-					requested_fec_percentage = fec_percentage,
-					minimum_fec_packets,
-					"No protected video FEC layout is representable; sending this frame without parity"
-				);
-			} else {
-				tracing::warn!(
-					nr_data_shards,
-					requested_fec_percentage = fec_percentage,
-					effective_fec_percentage = layout.fec_percentage,
-					blocks = layout.blocks,
-					max_blocks = fec_layout.max_blocks(),
-					"Reduced video FEC to fit the negotiated FEC block limit"
-				);
-			}
-			self.last_fec_warning = Some(Instant::now());
-		}
-		let nr_blocks = layout.blocks;
-		let nr_data_shards_per_block = layout.data_shards_per_block;
-		let requested_fec_percentage = fec_percentage;
-		let fec_percentage = layout.fec_percentage;
-		let disable_fec = layout.disable_fec;
+	#[allow(clippy::too_many_arguments)]
+	fn finish_shard_buf(
+		&mut self,
+		mut shard_buf: ShardBuf,
+		blocks: &[FecBlock],
+		nr_data_shards: usize,
+		total_parity_shards: usize,
+		frame_number: u32,
+		first_sequence: u32,
+		encoded_bytes: usize,
+		requested_fec_percentage: u8,
+		fec_percentage: u8,
+		fec_layout: FecBlockLayout,
+	) -> Result<ShardBatch, ()> {
+		let nr_blocks = blocks.len();
 		let last_block_index = nr_blocks - 1;
-
-		tracing::trace!(
-			nr_data_shards_per_block,
-			fec_percentage,
-			"Selected video FEC block layout"
-		);
-		tracing::trace!("Sending {nr_blocks} blocks of video data.");
-
-		// Plan all block capacities before allocating; FEC and encryption operate
-		// on disjoint views of this single zeroed, sender-owned frame buffer.
-		let mut frame_shards = 0;
-		for block in 0..nr_blocks {
-			let data = ((block + 1) * nr_data_shards_per_block).min(nr_data_shards) - block * nr_data_shards_per_block;
-			let parity = if disable_fec {
-				0
-			} else {
-				block_fec_parameters(data, fec_percentage, minimum_fec_packets as usize)
-					.ok_or(())?
-					.1
-			};
-			frame_shards += data + parity;
+		let t_fec_compute = Instant::now();
+		if total_parity_shards > 0 {
+			shard_buf.encode_frame_parity(blocks, self.fec_pool.as_deref());
 		}
-		let allocated = Instant::now();
-		let mut shard_buf =
-			ShardBuf::from_pool_unzeroed(frame_shards, requested_shard_size, prefix_size, &self.shard_pool);
-		let mut block_start = 0;
+		let total_fec_compute_us = t_fec_compute.elapsed().as_micros();
 
-		let total_alloc_us = allocated.elapsed().as_micros();
-		let mut total_data_write_us = 0u128;
-		let mut total_fec_encoder_us = 0u128;
-		let mut total_fec_compute_us = 0u128;
 		let mut total_fec_headers_us = 0u128;
-		let mut total_parity_shards = 0usize;
-
-		for block_index in 0..nr_blocks {
-			let start = block_index * nr_data_shards_per_block;
-			let end = ((block_index + 1) * nr_data_shards_per_block).min(nr_data_shards);
-
-			let nr_data_shards = end - start;
-			assert!(nr_data_shards != 0);
-
-			let (fec_percentage, nr_parity_shards) = if disable_fec {
-				(0, 0)
-			} else {
-				block_fec_parameters(nr_data_shards, fec_percentage, minimum_fec_packets as usize)
-					.ok_or_else(|| tracing::error!(nr_data_shards, "Selected video FEC layout became invalid"))?
-			};
-
-			let t_fec_encoder = Instant::now();
-			let encoder = if nr_parity_shards > 0 {
-				Some(self.get_fec_encoder(nr_data_shards, nr_parity_shards)?)
-			} else {
-				None
-			};
-			total_fec_encoder_us += t_fec_encoder.elapsed().as_micros();
-
-			tracing::trace!(
-				"Sending block {block_index} with {nr_data_shards} data shards and {nr_parity_shards} parity shards."
-			);
-
-			// Select this block in the single zeroed frame allocation.
-			let total_shards = nr_data_shards + nr_parity_shards;
-			total_parity_shards = total_parity_shards
-				.checked_add(nr_parity_shards)
-				.ok_or_else(|| tracing::error!("Video parity-shard count overflow"))?;
+		let mut block_start = 0;
+		for (block_index, block) in blocks.iter().enumerate() {
+			let nr_data_shards = block.data;
+			let nr_parity_shards = block.parity;
+			let fec_percentage = block.percentage;
+			let total_shards = block.shard_count();
 			shard_buf.select_block(block_start, total_shards);
-
-			let t_data_write = Instant::now();
-
-			// Write data shards directly into the flat buffer.
-			for (block_shard_index, data_shard_index) in (start..end).enumerate() {
-				let payload_start = data_shard_index * requested_shard_payload_size;
-				let payload_len = requested_shard_payload_size.min(packet_data_len - payload_start);
-
-				let shard = shard_buf.shard_mut(block_shard_index);
-
-				// Write RTP header.
-				write_rtp_header(shard, *sequence_number as u16, rtp_timestamp);
-
-				// Zero the 4-byte padding between RTP header and NvVideoPacket.
-				shard[RTP_HEADER_SIZE..NV_PACKET_OFFSET].fill(0);
-
-				// Write NvVideoPacket header.
-				let mut flags = RtpFlag::ContainsPicData as u8;
-				if block_shard_index == 0 {
-					flags |= RtpFlag::StartOfFrame as u8;
-				}
-				if block_shard_index == nr_data_shards - 1 {
-					flags |= RtpFlag::EndOfFrame as u8;
-				}
-				write_nv_video_packet(
-					&mut shard[NV_PACKET_OFFSET..NV_PACKET_OFFSET + NV_VIDEO_PACKET_SIZE],
-					*sequence_number << 8,
-					frame_number,
-					flags,
-					fec_layout.encode(block_index, last_block_index),
-					(block_shard_index << 12 | nr_data_shards << 22 | usize::from(fec_percentage) << 4) as u32,
-				);
-
-				// This exact record-start metadata is included in plaintext FEC
-				// and encryption. Native and conventional shard bytes stay intact.
-				if record_mode
-					&& (payload_start == 0
-						|| payload_start >= 8 && record_starts.binary_search(&(payload_start - 8)).is_ok())
-				{
-					shard[NV_PACKET_OFFSET + 9] |= 0x80;
-				}
-				// Copy payload from [header ++ encoded_data].
-				copy_header_and_data(
-					&mut shard[PAYLOAD_OFFSET..],
-					&header_bytes,
-					encoded_data,
-					payload_start,
-					payload_len,
-				);
-
-				// Zero trailing slack on undersized final data shard.
-				shard[PAYLOAD_OFFSET + payload_len..].fill(0);
-
-				*sequence_number += 1;
-			}
-
-			// Parity shards are overwritten completely by FEC encoding below.
-
-			total_data_write_us += t_data_write.elapsed().as_micros();
-
-			if let Some(encoder) = encoder {
-				// Create FEC-compatible slice views into the flat buffer.
-				let mut fec_slices = shard_buf.as_fec_slices();
-
-				let t_fec_compute = Instant::now();
-
-				match &fec_pool {
-					Some(pool) => pool.install(|| encoder.encode(&mut fec_slices)),
-					None => encoder.encode(&mut fec_slices),
-				}
-				.map_err(|e| tracing::warn!("Failed to encode packet as FEC shards: {e}"))?;
-
-				total_fec_compute_us += t_fec_compute.elapsed().as_micros();
-
+			if nr_parity_shards > 0 {
 				let t_fec_headers = Instant::now();
 
 				// Write headers for parity shards. FEC overwrites the entire shard
@@ -576,7 +659,9 @@ impl Packetizer {
 					// RTP header.
 					shard[0] = 0x90;
 					shard[1] = 0; // packet_type
-					shard[2..4].copy_from_slice(&(*sequence_number as u16).to_be_bytes());
+					let index = block_start + nr_data_shards + block_shard_index;
+					let sequence = first_sequence.wrapping_add(index as u32);
+					shard[2..4].copy_from_slice(&(sequence as u16).to_be_bytes());
 
 					// NvVideoPacket fields that Moonlight needs.
 					let nv = &mut shard[NV_PACKET_OFFSET..NV_PACKET_OFFSET + NV_VIDEO_PACKET_SIZE];
@@ -586,8 +671,6 @@ impl Packetizer {
 						| nr_data_shards << 22
 						| usize::from(fec_percentage) << 4) as u32;
 					nv[12..16].copy_from_slice(&fec_info.to_le_bytes()); // fec_info
-
-					*sequence_number += 1;
 				}
 
 				total_fec_headers_us += t_fec_headers.elapsed().as_micros();
@@ -637,14 +720,14 @@ impl Packetizer {
 		}
 
 		tracing::trace!(
-			"Packetize breakdown: alloc_us={total_alloc_us} data_write_us={total_data_write_us} fec_encoder_us={total_fec_encoder_us} fec_compute_us={total_fec_compute_us} fec_headers_us={total_fec_headers_us}",
+			"Packetize finish breakdown: fec_compute_us={total_fec_compute_us} fec_headers_us={total_fec_headers_us}",
 		);
 
 		let mut all_shards = shard_buf.into_batch();
 		all_shards.set_buffer_pool(self.shard_pool.clone());
 		all_shards.set_frame_metadata(
 			frame_number,
-			encoded_data.len(),
+			encoded_bytes,
 			nr_data_shards,
 			total_parity_shards,
 			nr_blocks,
@@ -653,23 +736,268 @@ impl Packetizer {
 		Ok(all_shards)
 	}
 
-	fn get_fec_encoder(&mut self, nr_data_shards: usize, nr_parity_shards: usize) -> Result<&mut ReedSolomon, ()> {
-		Ok(match self.fec_encoders.entry((nr_data_shards, nr_parity_shards)) {
-			Entry::Occupied(e) => {
-				tracing::trace!("Found a FEC encoder for this combination of shards.");
-				e.into_mut()
-			},
-			Entry::Vacant(e) => {
-				tracing::trace!("No FEC encoder for this combination of shards, creating a new one.");
-				let encoder = e.insert(
-					ReedSolomon::new(nr_data_shards, nr_parity_shards)
-						.map_err(|e| tracing::warn!("Couldn't create error correction encoder: {e}"))?,
-				);
-				tracing::trace!("Finished preparing FEC encoder.");
+	fn current_encryption(&self) -> VideoEncryption {
+		let keys = self.keys_rx.borrow();
+		let material = keys.material();
+		// Key bytes were validated at the HTTP boundary; the type guarantees a
+		// 16-byte AES-128 key, so cipher construction cannot fail here.
+		VideoEncryption::Enabled {
+			cipher: Box::new(Aes128Gcm::new(&Key::<Aes128Gcm>::from(*material.key().as_bytes()))),
+			generation: material.generation(),
+			nonces: material.nonces().clone(),
+		}
+	}
 
-				encoder
-			},
-		})
+	/// Switch to a newly published key. Called eagerly by every `packetize()`.
+	fn maybe_update_cipher(&mut self) {
+		let current = match &self.encryption {
+			VideoEncryption::Disabled => return,
+			VideoEncryption::Enabled { generation, .. } | VideoEncryption::Unavailable { generation } => *generation,
+		};
+		if self.keys_rx.borrow().material().generation() != current {
+			self.encryption = self.current_encryption();
+			tracing::debug!("Video encryption key updated");
+		}
+	}
+
+	/// Packetize an encoded frame into a batch of network-ready shards.
+	///
+	/// Returns a `ShardBatch` containing all data + parity shards packed
+	/// contiguously in a single pooled allocation per frame.
+	#[allow(clippy::too_many_arguments)]
+	pub fn packetize(
+		&mut self,
+		encoded_data: &[u8],
+		frame_type: FrameType,
+		requested_packet_size: usize,
+		minimum_fec_packets: u32,
+		fec_percentage: u8,
+		frame_number: u32,
+		sequence_number: &mut u32,
+		rtp_timestamp: u32,
+		frame_processing_latency: u16,
+	) -> Result<ShardBatch, ()> {
+		let fec_layout = self.fec_layout;
+		// Eagerly read current encryption key and update cipher if rotated.
+		self.maybe_update_cipher();
+		if let VideoEncryption::Unavailable { .. } = self.encryption {
+			return Err(());
+		}
+
+		tracing::trace!(
+			"Packetizing frame {}, size={}, type={:?}",
+			frame_number,
+			encoded_data.len(),
+			frame_type
+		);
+
+		let requested_shard_payload_size =
+			requested_packet_size.checked_sub(NV_VIDEO_PACKET_SIZE).ok_or_else(|| {
+				tracing::warn!(
+					requested_packet_size,
+					"Video packet size is smaller than the transport header"
+				)
+			})?;
+		if requested_shard_payload_size == 0 {
+			tracing::warn!(requested_packet_size, "Video packet size leaves no room for a payload");
+			return Err(());
+		}
+		let packet_data_len = VIDEO_FRAME_HEADER_SIZE + encoded_data.len();
+		let last_shard_size = packet_data_len % requested_shard_payload_size;
+		let last_shard_size = if last_shard_size == 0 {
+			requested_shard_payload_size
+		} else {
+			last_shard_size
+		};
+
+		let video_frame_header = VideoFrameHeader {
+			header_type: 0x01,
+			frame_processing_latency,
+			frame_type: frame_type as u8,
+			last_payload_len: last_shard_size as u32,
+		};
+
+		let mut header_bytes = [0u8; VIDEO_FRAME_HEADER_SIZE];
+		video_frame_header.serialize(&mut header_bytes);
+		let record_mode = self.pyrowave_dialect == Some(PyroWaveDialect::RecordFramed);
+
+		// The total size of a shard (RTP + padding + NvVideoPacket + payload).
+		let requested_shard_size = PAYLOAD_OFFSET + requested_shard_payload_size;
+
+		// When encryption is enabled, reserve space for the per-shard prefix.
+		let prefix_size = match self.encryption {
+			VideoEncryption::Disabled => 0,
+			_ => ENC_PREFIX_SIZE,
+		};
+
+		let nr_data_shards = packet_data_len.div_ceil(requested_shard_payload_size);
+		assert!(nr_data_shards != 0);
+
+		let layout = packet_layout(
+			nr_data_shards,
+			fec_percentage,
+			minimum_fec_packets as usize,
+			fec_layout.max_blocks(),
+		)?;
+		if record_mode {
+			self.record_starts.resize(nr_data_shards, false);
+			let critical_packets =
+				record_boundaries(encoded_data, requested_shard_payload_size, &mut self.record_starts)?;
+			header_bytes[6..8].copy_from_slice(&critical_packets.to_le_bytes());
+		}
+		if (layout.fec_percentage < fec_percentage || (layout.disable_fec && minimum_fec_packets > 0))
+			&& self
+				.last_fec_warning
+				.is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(5))
+		{
+			if layout.disable_fec {
+				tracing::warn!(
+					nr_data_shards,
+					requested_fec_percentage = fec_percentage,
+					minimum_fec_packets,
+					"No protected video FEC layout is representable; sending this frame without parity"
+				);
+			} else {
+				tracing::warn!(
+					nr_data_shards,
+					requested_fec_percentage = fec_percentage,
+					effective_fec_percentage = layout.fec_percentage,
+					blocks = layout.blocks,
+					max_blocks = fec_layout.max_blocks(),
+					"Reduced video FEC to fit the negotiated FEC block limit"
+				);
+			}
+			self.last_fec_warning = Some(Instant::now());
+		}
+		let nr_blocks = layout.blocks;
+		let nr_data_shards_per_block = layout.data_shards_per_block;
+		let requested_fec_percentage = fec_percentage;
+		let fec_percentage = layout.fec_percentage;
+		let disable_fec = layout.disable_fec;
+		let last_block_index = nr_blocks - 1;
+
+		tracing::trace!(
+			nr_data_shards_per_block,
+			fec_percentage,
+			"Selected video FEC block layout"
+		);
+		tracing::trace!("Sending {nr_blocks} blocks of video data.");
+
+		// Plan all block capacities before allocating; FEC and encryption operate
+		// on disjoint views of this single pooled, sender-owned frame buffer.
+		let mut plans = [FecBlock::default(); FecBlockLayout::Extended.max_blocks()];
+		let blocks = &mut plans[..nr_blocks];
+		let mut frame_shards = 0;
+		for (index, block) in blocks.iter_mut().enumerate() {
+			let data = (nr_data_shards - index * nr_data_shards_per_block).min(nr_data_shards_per_block);
+			let (percentage, parity) = if disable_fec {
+				(0, 0)
+			} else {
+				block_fec_parameters(data, fec_percentage, minimum_fec_packets as usize).ok_or(())?
+			};
+			*block = FecBlock {
+				data,
+				parity,
+				percentage,
+			};
+			frame_shards += data + parity;
+		}
+		let allocated = Instant::now();
+		let mut shard_buf =
+			ShardBuf::from_pool_unzeroed(frame_shards, requested_shard_size, prefix_size, &self.shard_pool);
+		let mut block_start = 0;
+
+		let total_alloc_us = allocated.elapsed().as_micros();
+		let t_data_write = Instant::now();
+		let first_sequence = *sequence_number;
+		for (block_index, block) in blocks.iter().enumerate() {
+			let start = block_index * nr_data_shards_per_block;
+			let nr_data_shards = block.data;
+			let end = start + nr_data_shards;
+			let fec_percentage = block.percentage;
+			shard_buf.select_block(block_start, block.shard_count());
+
+			// Write data shards directly into the flat buffer.
+			for (block_shard_index, data_shard_index) in (start..end).enumerate() {
+				let payload_start = data_shard_index * requested_shard_payload_size;
+				let payload_len = requested_shard_payload_size.min(packet_data_len - payload_start);
+
+				let shard = shard_buf.shard_mut(block_shard_index);
+				let sequence = first_sequence.wrapping_add((block_start + block_shard_index) as u32);
+
+				// Write RTP header.
+				write_rtp_header(shard, sequence as u16, rtp_timestamp);
+
+				// Zero the 4-byte padding between RTP header and NvVideoPacket.
+				shard[RTP_HEADER_SIZE..NV_PACKET_OFFSET].fill(0);
+
+				// Write NvVideoPacket header.
+				let mut flags = RtpFlag::ContainsPicData as u8;
+				if block_shard_index == 0 {
+					flags |= RtpFlag::StartOfFrame as u8;
+				}
+				if block_shard_index == nr_data_shards - 1 {
+					flags |= RtpFlag::EndOfFrame as u8;
+				}
+				write_nv_video_packet(
+					&mut shard[NV_PACKET_OFFSET..NV_PACKET_OFFSET + NV_VIDEO_PACKET_SIZE],
+					sequence << 8,
+					frame_number,
+					flags,
+					fec_layout.encode(block_index, last_block_index),
+					(block_shard_index << 12 | nr_data_shards << 22 | usize::from(fec_percentage) << 4) as u32,
+				);
+
+				// This exact record-start metadata is included in plaintext FEC
+				// and encryption. Native and conventional shard bytes stay intact.
+				if record_mode && self.record_starts[data_shard_index] {
+					shard[NV_PACKET_OFFSET + 9] |= 0x80;
+				}
+				// Copy payload from [header ++ encoded_data].
+				copy_header_and_data(
+					&mut shard[PAYLOAD_OFFSET..],
+					&header_bytes,
+					encoded_data,
+					payload_start,
+					payload_len,
+				);
+
+				// Zero trailing slack on undersized final data shard.
+				shard[PAYLOAD_OFFSET + payload_len..].fill(0);
+			}
+			block_start += block.shard_count();
+		}
+		// Sequence numbers follow wire positions, including the parity slots.
+		// Encryption uses a separate, non-wrapping nonce reservation.
+		*sequence_number = first_sequence.wrapping_add(frame_shards as u32);
+		let total_data_write_us = t_data_write.elapsed().as_micros();
+		let total_parity_shards = frame_shards - nr_data_shards;
+		tracing::trace!("Packetize prepare breakdown: alloc_us={total_alloc_us} data_write_us={total_data_write_us}",);
+		self.finish_shard_buf(
+			shard_buf,
+			blocks,
+			nr_data_shards,
+			total_parity_shards,
+			frame_number,
+			first_sequence,
+			encoded_data.len(),
+			requested_fec_percentage,
+			fec_percentage,
+			fec_layout,
+		)
+	}
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct FecBlock {
+	pub(super) data: usize,
+	pub(super) parity: usize,
+	percentage: u8,
+}
+
+impl FecBlock {
+	pub(super) fn shard_count(self) -> usize {
+		self.data + self.parity
 	}
 }
 
@@ -697,13 +1025,19 @@ fn block_fec_parameters(
 	requested_percentage: u8,
 	minimum_parity_shards: usize,
 ) -> Option<(u8, usize)> {
-	for percentage in requested_percentage..=u8::MAX {
-		let parity = receiver_parity_shards(nr_data_shards, percentage);
-		if parity >= minimum_parity_shards && nr_data_shards + parity <= MAX_SHARDS {
-			return Some((percentage, parity));
-		}
+	let capacity = MAX_SHARDS.checked_sub(nr_data_shards)?;
+	if minimum_parity_shards > capacity {
+		return None;
 	}
-	None
+	let requested = receiver_parity_shards(nr_data_shards, requested_percentage);
+	if requested >= minimum_parity_shards {
+		return (requested <= capacity).then_some((requested_percentage, requested));
+	}
+	// ceil(data * p / 100) >= minimum exactly when data * p > 100 * (minimum - 1).
+	// Only divide when the client minimum actually raises the percentage.
+	let percentage = u8::try_from(((minimum_parity_shards - 1) * 100).checked_div(nr_data_shards)? + 1).ok()?;
+	let parity = receiver_parity_shards(nr_data_shards, percentage);
+	(parity <= capacity).then_some((percentage, parity))
 }
 
 /// Select a transport layout compatible with the negotiated block limit
@@ -791,6 +1125,7 @@ mod tests {
 
 	use super::*;
 	use crate::session::keys::ActiveKeys;
+	use fec_rs::ReedSolomon;
 
 	#[test]
 	fn native_wire_v1_uses_the_ordinary_packetizer_byte_for_byte() {
@@ -815,6 +1150,31 @@ mod tests {
 					records
 						.packetize(&data, FrameType::Key, 1392, 0, fec, 1, &mut 0, 42, 3)
 						.is_err()
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn record_flags_follow_packet_boundaries_across_frames() {
+		let mut p = packetizer();
+		p.set_pyrowave_dialect(Some(PyroWaveDialect::RecordFramed));
+		// The first record starts after both eight-byte headers. Vary the
+		// record sizes so some span several packets, including across blocks.
+		for words in [4, 13, 8, 5] {
+			let mut frame = 0x80000000u32.to_le_bytes().to_vec();
+			frame.extend_from_slice(&0u32.to_le_bytes());
+			for _ in 0..1100 {
+				frame.extend_from_slice(&((words as u32) << 16).to_le_bytes());
+				frame.resize(frame.len() + words * 4 - 4, 0);
+			}
+			let batch = p.packetize(&frame, FrameType::Key, 32, 0, 0, 1, &mut 0, 0, 0).unwrap();
+			for (i, shard) in batch.as_bytes().chunks_exact(batch.shard_size()).enumerate() {
+				let expected = i == 0 || ((i - 1) * 16).is_multiple_of(words * 4);
+				assert_eq!(
+					shard[NV_PACKET_OFFSET + 9] & 0x80 != 0,
+					expected,
+					"packet {i}, {words} words"
 				);
 			}
 		}
@@ -1010,7 +1370,6 @@ mod tests {
 					let (_tx, rx) = tokio::sync::watch::channel(ActiveKeys::for_test([0x11; 16], 7));
 					let mut packetizer = Packetizer::new(encrypted, rx).with_fec_pool(pool.clone());
 					packetizer.set_fec_layout(layout);
-					packetizer.warm_up(20, 0, || false);
 					let mut times = Vec::new();
 					let mut last = None;
 					let mut allocations = 0;
@@ -1396,6 +1755,24 @@ mod tests {
 	}
 
 	#[test]
+	fn packet_sequence_wraps_on_both_data_and_parity() {
+		for start in [u32::MAX, u32::MAX - 1] {
+			let mut sequence = start;
+			let batch = packetizer()
+				.packetize(&[0x55; 16], FrameType::Key, 1392, 0, 20, 1, &mut sequence, 0, 0)
+				.unwrap();
+			assert_eq!((batch.data_shards(), batch.parity_shards()), (1, 1));
+			assert_eq!(sequence, start.wrapping_add(2));
+			for (i, shard) in batch.as_bytes().chunks_exact(batch.shard_size()).enumerate() {
+				assert_eq!(
+					u16::from_be_bytes([shard[2], shard[3]]),
+					start.wrapping_add(i as u32) as u16
+				);
+			}
+		}
+	}
+
+	#[test]
 	fn emitted_metadata_reconstructs_the_actual_parity_count() {
 		for percentage in [5, 10, 20, 25] {
 			let mut packetizer = packetizer();
@@ -1506,13 +1883,16 @@ mod tests {
 	#[test]
 	fn client_minimum_uses_a_receiver_representable_percentage() {
 		for data in 1..=255 {
-			for requested in [0, 1, 5, 10, 20, 25] {
-				for minimum in [0, 1, 2] {
-					if let Some((percentage, parity)) = block_fec_parameters(data, requested, minimum) {
-						assert_eq!(receiver_parity_shards(data, percentage), parity);
-						assert!(parity >= minimum);
-						assert!(data + parity <= MAX_SHARDS);
-					}
+			for requested in [0, 1, 5, 10, 20, 25, 100, 254, 255] {
+				for minimum in [0, 1, 2, 3, 10, 100, MAX_SHARDS - data, usize::MAX] {
+					let expected = (requested..=u8::MAX)
+						.map(|p| (p, receiver_parity_shards(data, p)))
+						.find(|&(_, parity)| parity >= minimum && data + parity <= MAX_SHARDS);
+					assert_eq!(
+						block_fec_parameters(data, requested, minimum),
+						expected,
+						"data={data}, requested={requested}, minimum={minimum}"
+					);
 				}
 			}
 		}
@@ -1529,32 +1909,22 @@ mod tests {
 		assert!(after.fec_percentage <= 20);
 	}
 
-	/// A session stopped while the pipeline warms its FEC cache (seconds in a
-	/// debug build) must not wait for the whole cache; what is missing is built
-	/// on first use with identical output.
 	#[test]
-	fn fec_warm_up_stops_with_the_session_and_encoders_fill_on_demand() {
-		let checks = std::cell::Cell::new(0);
-		let mut interrupted = packetizer_with(false);
-		assert!(!interrupted.warm_up(20, 0, || {
-			checks.set(checks.get() + 1);
-			checks.get() > 3
-		}));
-		assert_eq!(checks.get(), 4, "checked before every encoder");
-		assert!(interrupted.fec_encoders.len() <= 3);
-
-		let mut warmed = packetizer_with(false);
-		assert!(warmed.warm_up(20, 0, || false));
-		assert!(warmed.fec_encoders.len() > interrupted.fec_encoders.len());
-
-		let data: Vec<u8> = (0..200_000).map(|i| (i * 7) as u8).collect();
-		let lazy = interrupted
-			.packetize(&data, FrameType::Key, 1392, 0, 20, 1, &mut 0, 9, 1)
+	fn small_protected_frames_reuse_storage_without_allocating() {
+		let mut packetizer = packetizer_with(false).with_fec_pool(fec_thread_pool(2));
+		let data = vec![0x3a; 16_000];
+		drop(
+			packetizer
+				.packetize(&data, FrameType::Key, 1392, 0, 20, 1, &mut 0, 9, 1)
+				.unwrap(),
+		);
+		measurement_allocator::reset();
+		let batch = packetizer
+			.packetize(&data, FrameType::Key, 1392, 0, 20, 2, &mut 0, 9, 1)
 			.unwrap();
-		let eager = warmed
-			.packetize(&data, FrameType::Key, 1392, 0, 20, 1, &mut 0, 9, 1)
-			.unwrap();
-		assert_eq!(lazy.as_bytes(), eager.as_bytes());
+		let allocations = measurement_allocator::counts()[0];
+		assert!(batch.parity_shards() > 0);
+		assert_eq!(allocations, 0);
 	}
 
 	#[test]
@@ -1655,6 +2025,181 @@ mod tests {
 					assert_eq!(actual.as_bytes(), expected.as_bytes());
 				}
 			}
+		}
+	}
+
+	#[test]
+	fn prepare_pyrowave_mapped_matches_packetize_byte_for_byte() {
+		use super::super::format::ChromaFormat;
+		use super::super::pyrowave::{MappedPyroWaveFrame, RawBitstreamPacket};
+		use std::time::Duration;
+
+		// Build a realistic scattered raw bitstream with varying block sizes and empty holes.
+		let mut bitstream = Vec::new();
+		let mut meta = Vec::new();
+		let mut word_cursor = 4u32; // non-zero starting offset
+		bitstream.resize(word_cursor as usize * 4, 0xaa);
+		let block_word_counts = [
+			0u32, 4, 17, 0, 9, 64, 3, 250, 0, 12, 81, 45, 0, 33, 199, 7, 16, 400, 2, 111,
+		];
+		for (i, &words) in block_word_counts.iter().enumerate() {
+			if words == 0 {
+				meta.push(RawBitstreamPacket {
+					offset_u32: word_cursor,
+					num_words: 0,
+				});
+				continue;
+			}
+			// Add a gap between blocks in the mapped buffer to ensure non-contiguous reads work.
+			let gap_words = (i as u32 % 5) + 1;
+			word_cursor += gap_words;
+			bitstream.resize(word_cursor as usize * 4, 0x55);
+			let offset_u32 = word_cursor;
+			let w0: u32 = ((i as u32 * 0x1337) & 0xffff) | ((words & 0xfff) << 16) | (3u32 << 28);
+			let w1: u32 = ((i as u32) & 0xff) | ((i as u32) << 8);
+			bitstream.extend_from_slice(&w0.to_le_bytes());
+			bitstream.extend_from_slice(&w1.to_le_bytes());
+			for w in 2..words {
+				let val = (i as u32).wrapping_mul(2654435761).wrapping_add(w);
+				bitstream.extend_from_slice(&val.to_le_bytes());
+			}
+			word_cursor += words;
+			meta.push(RawBitstreamPacket {
+				offset_u32,
+				num_words: words,
+			});
+		}
+
+		let mapped = MappedPyroWaveFrame::from_raw(
+			3840,
+			2160,
+			ChromaFormat::Yuv420,
+			true,
+			false,
+			&meta,
+			&bitstream,
+			Duration::ZERO,
+			Duration::ZERO,
+			Duration::ZERO,
+		)
+		.unwrap();
+		let flat = mapped.to_vec();
+
+		for dialect in [
+			None,
+			Some(PyroWaveDialect::NativeWireV1),
+			Some(PyroWaveDialect::RecordFramed),
+		] {
+			for encrypt in [false, true] {
+				for (packet_size, fec, layout) in [
+					(32, 0, FecBlockLayout::GameStream),
+					(80, 20, FecBlockLayout::GameStream),
+					(1392, 1, FecBlockLayout::GameStream),
+					(1392, 20, FecBlockLayout::Extended),
+				] {
+					let mut ref_p = packetizer_with(encrypt);
+					ref_p.set_pyrowave_dialect(dialect);
+					ref_p.set_fec_layout(layout);
+					let mut ref_seq = u32::MAX - 5;
+					let expected = ref_p
+						.packetize(&flat, FrameType::Key, packet_size, 0, fec, 77, &mut ref_seq, 9000, 12)
+						.unwrap();
+
+					let mut mapped_p = packetizer_with(encrypt);
+					mapped_p.set_pyrowave_dialect(dialect);
+					mapped_p.set_fec_layout(layout);
+					let pool = mapped_p.shard_pool();
+					let mut mapped_seq = u32::MAX - 5;
+					let mut warn = None;
+					let prepared = prepare_pyrowave_mapped(
+						&mapped,
+						&pool,
+						dialect,
+						layout,
+						encrypt,
+						FrameType::Key,
+						packet_size,
+						0,
+						fec,
+						77,
+						&mut mapped_seq,
+						9000,
+						12,
+						&mut warn,
+					)
+					.unwrap();
+					let actual = mapped_p.finish_prepared(prepared).unwrap();
+
+					assert_eq!(
+						mapped_seq, ref_seq,
+						"{dialect:?} encrypt={encrypt} pkt={packet_size} fec={fec}"
+					);
+					assert_eq!(
+						actual.as_bytes(),
+						expected.as_bytes(),
+						"{dialect:?} encrypt={encrypt} pkt={packet_size} fec={fec}"
+					);
+					assert_eq!(actual.shard_size(), expected.shard_size());
+					assert_eq!(actual.data_shards(), expected.data_shards());
+					assert_eq!(actual.parity_shards(), expected.parity_shards());
+					assert_eq!(actual.fec_blocks(), expected.fec_blocks());
+					assert_eq!(actual.fec_percentage(), expected.fec_percentage());
+				}
+			}
+		}
+
+		// Also verify a blank frame (0 non-zero blocks) and an exact-multiple payload boundary.
+		let blank_meta = [RawBitstreamPacket {
+			offset_u32: 0,
+			num_words: 0,
+		}];
+		let blank_mapped = MappedPyroWaveFrame::from_raw(
+			1920,
+			1080,
+			ChromaFormat::Yuv420,
+			false,
+			false,
+			&blank_meta,
+			&[0u8; 8],
+			Duration::ZERO,
+			Duration::ZERO,
+			Duration::ZERO,
+		)
+		.unwrap();
+		let blank_flat = blank_mapped.to_vec();
+		for dialect in [Some(PyroWaveDialect::NativeWireV1), Some(PyroWaveDialect::RecordFramed)] {
+			let mut ref_p = packetizer_with(false);
+			ref_p.set_pyrowave_dialect(dialect);
+			let mut ref_seq = 0;
+			let expected = ref_p
+				.packetize(&blank_flat, FrameType::Key, 32, 0, 20, 1, &mut ref_seq, 0, 0)
+				.unwrap();
+
+			let mut mapped_p = packetizer_with(false);
+			mapped_p.set_pyrowave_dialect(dialect);
+			let pool = mapped_p.shard_pool();
+			let mut mapped_seq = 0;
+			let mut warn = None;
+			let prepared = prepare_pyrowave_mapped(
+				&blank_mapped,
+				&pool,
+				dialect,
+				FecBlockLayout::GameStream,
+				false,
+				FrameType::Key,
+				32,
+				0,
+				20,
+				1,
+				&mut mapped_seq,
+				0,
+				0,
+				&mut warn,
+			)
+			.unwrap();
+			let actual = mapped_p.finish_prepared(prepared).unwrap();
+			assert_eq!(mapped_seq, ref_seq);
+			assert_eq!(actual.as_bytes(), expected.as_bytes());
 		}
 	}
 }
