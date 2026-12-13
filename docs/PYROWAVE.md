@@ -345,17 +345,22 @@ only when their generation changes; DMA-BUF layers are imported through the same
 identity-checked cache as frame sources and read in place. Both are blended 1:1
 with their opacity before color conversion.
 
-There is no CPU framebuffer readback or CPU RGB/YUV conversion. Pyroshine must
-copy the compressed bitstream to host memory to send it over UDP. Imported
+There is no CPU framebuffer readback or CPU RGB/YUV conversion. The encoder
+reads the compressed bitstream back into a persistently mapped host buffer,
+and the packetizer copies it once from there into the pooled network shards
+(`pyrowave_encoder_get_mapped_raw_bitstream`). Pyroshine writes the sequence
+header and block packets itself, in the layout `pyrowave_encoder_packetize`
+produces. Imported
 images are cached by DMA-BUF open-file description plus dimensions, modifier,
 format, offsets, and strides. File descriptors are duplicated because the C API
 takes ownership. The compositor buffer is released only after PyroWave's
 packetization call has waited for the GPU encode.
 
 Failures keep the same rule ([encoder failure contract](ARCHITECTURE.md#video-path)).
-The vendored library documents a completion contract in `pyrowave.h`: a failed
-scaled encode flushes and waits for any scaler pass it already queued, and the
-readback calls (`compute_num_packets`, `packetize`) check their fence wait
+The vendored library documents a completion contract in `pyrowave.h`: a
+scaled encode records the scaler and the wavelet encode in one command buffer
+and submits it once, so a failed encode has queued no reads of the source, and
+the readback calls (`compute_num_packets`, `packetize`) check their fence wait
 instead of trusting Granite's unchecked `wait()`. Every failed frame can
 therefore release its source, except `ERROR_GENERIC` from the encode or the
 packet-count wait, which means completion of queued reads could not be
@@ -367,11 +372,11 @@ needs no IDR. Re-check this classification when the pin changes.
 
 Capture is receiver-driven: one credit covers encode through socket-send
 completion, while GPU consumption releases the source independently. Epoch
-changes invalidate queued/racing captures. The encoder reuses output buffers
-across small bitrate changes. When a buffer has more than twice the space
-needed for the current frame budget and readback slack, the encoder replaces
-it on reuse. Only the current output range goes to the codec, and only the
-reported packet bytes reach the sender. See
+changes invalidate queued/racing captures. The mapped readback buffer belongs
+to the C encoder and is reused until the frame budget outgrows it. A replay
+(static-scene resend after demand returns) packetizes the last completed frame
+from that buffer again; any later submission, or a budget increase that may
+reallocate the buffer, invalidates it. See
 [the pipeline contract](PIPELINE_OPTIMIZATION.md). Unused imports expire;
 keep identity/layout validation and child-before-parent cleanup intact.
 

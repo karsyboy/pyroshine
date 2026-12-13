@@ -14,6 +14,18 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Changed
+
+- **Streaming uses less CPU and memory on the host.** Video is packetized and paced on its own threads instead of the shared async workers, and audio packets are sent straight from the encoder thread. Video error correction is computed in place, with AVX-512 and GFNI on CPUs that have them, and no longer builds a table of encoding matrices when a stream starts or changes. PyroWave packets are built straight from the encoder's output buffer, and a scaled PyroWave frame is submitted to the GPU once instead of twice. The startup health checks run in a short-lived child process, so the GPU drivers they load do not stay in the server's memory. GPU readings for the web interface are polled less often while nobody has it open. Contributed by [@mjc](https://github.com/mjc). Not checked yet: the GPU, controller, reconnect and benchmark hardware suites and real clients.
+- **Box art supports PNG, JPEG, WebP, GIF, BMP, ICO and TIFF images.** Rarely used formats such as OpenEXR, Radiance HDR, PNM, TGA, DDS, QOI and Farbfeld are no longer decoded. Release builds are now optimized across all crates (full link-time optimization). Contributed by [@mjc](https://github.com/mjc).
+
+### Fixed
+
+- **Memory no longer grows steadily during long XWayland game sessions.** The same window cleanup callback was registered again on every frame. Contributed by [@mjc](https://github.com/mjc).
+- **Moonlight can resume a session after the video encoder was idle for more than 60 seconds.** The rebuilt encoder now waits for the client to reconnect before it shuts down again, so the client no longer reports "No video received from host." Contributed by [@mjc](https://github.com/mjc).
+- **HDR games show cursors and Steam notifications with the right colors.** When a Wine game declares HDR on a child surface, or the cursor uses another color space, they are now composed with color management. Scaled Steam notifications keep their size and position, and HDR detection follows the actual size and position of scaled windows. Switching between HDR and SDR redraws the whole picture, so unchanged areas keep the right colors. Contributed by [@mjc](https://github.com/mjc).
+- **Long video sessions keep streaming when the packet counter wraps** in builds with integer overflow checks enabled. Contributed by [@mjc](https://github.com/mjc).
+
 ## [v0.24.1] - 2026-12-13
 
 ### Fixed
@@ -33,24 +45,6 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 ### Fixed
 
 - **A clean service stop no longer shows as a failure.** After SIGTERM or Ctrl+C, for example from `systemctl stop` or a restart, Pyroshine exits with status 0 once the session has been cleaned up, so systemd no longer marks `pyroshine@.service` as failed. A cleanup that fails or does not finish still exits with an error. Contributed by [@ste94pz](https://github.com/ste94pz) in [#31](https://github.com/karsyboy/pyroshine/pull/31). Checked by stopping the server while idle and during a live session.
-
-### Changed
-
-- PyroWave now packetizes directly from the encoder's persistently mapped raw bitstream into pooled network shard buffers in a single copy, eliminating the intermediate frame readback buffer and stored replay copy, and records scaled encode and wavelet encode into a single Vulkan command buffer submission per frame.
-- Release builds enable full LTO (`lto = "fat"`, `codegen-units = 1`) across all crates. Box-art decoding supports PNG, JPEG, WebP, GIF, BMP, ICO and TIFF (dropping unused `image` defaults such as OpenEXR, HDR, PNM, TGA, DDS, QOI, Farbfeld and the `rav1e` AVIF encoder).
-- Reduced server CPU, per-frame allocations, and memory overhead during streaming: startup hardware probes run in a short-lived child process, Game Mode recycles direct-scanout completion flags, Tokio workers are capped at two, packetization and paced video transmission run on dedicated threads (`clock_nanosleep` pacing instead of per-chunk reactor timers, inline batch completion observers without per-frame boxing, non-blocking `try_send` fast-path on the video pipeline queue), audio UDP packets transmit directly from the encoder thread with zero-allocation PulseAudio client flushing and scratch-buffered socket reads (avoiding per-read zero-fills and `BytesMut` reallocations), and GPU `fdinfo` descriptors are cached with slower telemetry polling when no management client is connected.
-- Video error correction schedules evenly divided blocks together to reduce CPU use. Hosts with AVX-512F, AVX-512BW and GFNI compute groups of up to four parity rows together for all parity counts (including 1–3% adaptive FEC) and all shard sizes (including encrypted 1,376-byte shards).
-- PulseAudio passthrough mixing processes contiguous sample slices directly for `Float32Le` and `S16Le` streams, and the ENet control loop caches its AES-128-GCM cipher with reusable scratch buffers and 16 peer slots instead of 128.
-- Video error correction uses less memory and skips building a cache of encoding matrices at stream startup and on reconfiguration. Small blocks stay on the packetization thread.
-- Audio streaming reuses packet buffers for encryption and error correction, reducing allocations at both 5 ms and 10 ms packet durations.
-
-### Fixed
-
-- Fixed steady memory growth during long XWayland gaming sessions caused by registering the same window cleanup callback on every frame.
-- Long video sessions keep streaming when the packet counter wraps on builds with integer overflow checks enabled.
-- Cursors and Steam notifications now use color-managed composition when a Wine game declares HDR on a child surface or the cursor uses a different color space. Scaled Steam notifications also keep their intended size and position.
-- HDR selection now follows the actual size and position of scaled windows. Switching between HDR and SDR redraws the whole scene so unchanged areas keep the right colors.
-- Moonlight can resume a session after the video encoder has been idle for more than 60 seconds. The rebuilt encoder now gives the client time to reconnect before it shuts down again, preventing “No video received from host.”
 
 ## [v0.23.1] - 2026-12-11
 

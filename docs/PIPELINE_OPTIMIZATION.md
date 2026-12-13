@@ -382,21 +382,21 @@ callbacks then render less: at 10 FPS on a 120 Hz stream vkcube's GPU time
 fell from about 13 to 1.5 ms per second. Buffer releases, input and the refresh
 grid continue, so the first tick after a client returns sends callbacks again.
 
-Conventional packetization of frames of 128 KiB or more runs inside
-`tokio::task::block_in_place`, so its FEC and encryption work (about 1 ms for
-a 1 MB encrypted 4K frame) does not delay other tasks queued on that runtime
-worker. Frames are still packetized one at a time in order.
+Each encoder epoch packetizes on its own `video-packetize` thread, so FEC and
+encryption (about 1 ms for a 1 MB encrypted 4K frame) never occupy a Tokio
+worker. Frames are still packetized one at a time in order. On the
+multi-threaded runtime the paced sender has its own `video-tx` thread, which
+sleeps with `clock_nanosleep` until each chunk's deadline.
 
 The packetizer computes Moonlight's Reed–Solomon parity directly from a shared
 256-byte table of GF(256) inverses. For parity row `j` and data column `i`,
 the coefficient is the inverse of `(parity_count + i) XOR j`. The sender only
 needs these rows, so changing block sizes requires no matrix construction.
 
-On x86-64 with AVX-512F, AVX-512BW and GFNI, the packetizer groups up to
-four parity rows when a block has at least four rows and the shard data size
-is divisible by 128 bytes. Each group reads the input once and accumulates 128 bytes
-per row in registers, including the final one to three rows of an uneven
-block. Other block shapes and CPUs use fec-rs. Both paths exclude encryption
+On x86-64 with AVX-512F, AVX-512BW and GFNI, the packetizer computes up to
+four parity rows per pass over the input, 128 bytes per row at a time in
+registers, for any parity count and shard size. Other CPUs use fec-rs's
+GF(256) slice multiplication row by row. Both paths exclude encryption
 prefixes and use the same field coefficients.
 
 The packetizer writes the data shards for the whole frame before computing
@@ -539,7 +539,7 @@ pooled frame buffer. Each parity row overwrites its entire slot on the first
 input shard and accumulates the remaining contributions by XOR. Prefix bytes
 stay outside FEC. Encryption runs in place after parity and metadata. The
 sender holds the buffer through completion before it can return to the pool.
-The pool keeps up to four buffers of at most 4 MiB each. A smaller frame
+The pool keeps up to two buffers of at most 4 MiB each, one sending and one being packetized. A smaller frame
 uses only its own byte range for transport and queue accounting. The rest
 stays initialized so the next larger frame can overwrite it directly.
 Frames above the size limit bypass the pool.
