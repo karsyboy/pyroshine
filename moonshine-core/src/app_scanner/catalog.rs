@@ -20,13 +20,16 @@
 //!    by it: the manual entry is the user's override (command, box art).
 //! 5. Remaining entries get stable IDs (`IdentityStore::assign`); the
 //!    user's visibility choice hides some of them.
-//! 6. Equal titles from different launchers are told apart by a suffix
+//! 6. Persistent overrides apply to the canonical discovered entries, without
+//!    affecting discovery, assigned IDs, visibility or title shadowing.
+//! 7. Equal titles from different launchers are told apart by a suffix
 //!    (`Hades (Steam)`, `Hades (Heroic)`), since Moonlight shows only titles.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use super::identity::{IdentityStore, derived_id, legacy_id, title_key};
+use super::overrides::{ApplicationOverride, ClearField};
 use super::{ArtworkOrigin, Discovered, ScannerKind};
 use crate::session::application::ApplicationConfig;
 
@@ -128,7 +131,7 @@ impl CatalogSnapshot {
 	/// A catalog of manual entries only.
 	pub fn from_applications(applications: &[ApplicationConfig]) -> Self {
 		let mut identity = IdentityStore::in_memory();
-		Self::new(0, reconcile(applications, &[], &mut identity, &|_| None, 0))
+		Self::new(0, reconcile(applications, &[], &[], &mut identity, &|_| None, 0))
 	}
 
 	/// Every entry, including those not offered (for the management view).
@@ -200,6 +203,7 @@ pub(crate) struct SourceInput<'a> {
 pub(crate) fn reconcile(
 	manual: &[ApplicationConfig],
 	sources: &[SourceInput<'_>],
+	overrides: &[ApplicationOverride],
 	identity: &mut IdentityStore,
 	title_icon: &dyn Fn(&str) -> Option<PathBuf>,
 	now_ms: u64,
@@ -338,7 +342,7 @@ pub(crate) fn reconcile(
 		match ids.get(&entry.key) {
 			Some(id) => {
 				entry.id = *id;
-				if identity.is_hidden(&entry.key) {
+				if entry.state.offered() && identity.is_hidden(&entry.key) {
 					entry.state = EntryState::Hidden;
 				}
 			},
@@ -346,7 +350,29 @@ pub(crate) fn reconcile(
 		}
 	}
 
-	// Tell equal titles apart (offered discovered entries only).
+	// Identity assignment and title shadowing use the original discovery
+	// metadata. Apply sparse overrides only to the canonical entries, after
+	// deduplication and visibility, before generating the displayed titles.
+	let overrides: HashMap<_, _> = overrides.iter().map(|item| (item.key.as_str(), item)).collect();
+	for (entry, _) in &mut discovered {
+		if matches!(entry.state, EntryState::Duplicate { .. }) {
+			continue;
+		}
+		if let Some(settings) = overrides.get(entry.key.as_str()) {
+			settings.apply(&mut entry.application);
+			if settings.clear.contains(&ClearField::Boxart) {
+				entry.artwork.clear();
+				entry.artwork_origin = None;
+			} else if let Some(path) = &settings.boxart {
+				entry.artwork = vec![path.clone()];
+				entry.artwork_origin = Some(ArtworkOrigin::Override);
+			}
+		}
+	}
+
+	// Tell equal titles apart (offered discovered entries only). An explicit
+	// rename to a manual title does not shadow the discovered identity.
+
 	let mut by_title: HashMap<String, Vec<usize>> = HashMap::new();
 	for (index, (entry, _)) in discovered.iter().enumerate() {
 		if entry.state.offered() {
@@ -356,7 +382,10 @@ pub(crate) fn reconcile(
 				.push(index);
 		}
 	}
-	for indices in by_title.into_values().filter(|indices| indices.len() > 1) {
+	for (title, indices) in by_title {
+		if indices.len() == 1 && !manual_titles.contains_key(&title) {
+			continue;
+		}
 		let kinds: Vec<ScannerKind> = indices
 			.iter()
 			.map(|&index| match &discovered[index].0.origin {
@@ -414,7 +443,182 @@ mod tests {
 				}],
 			})
 			.collect();
-		CatalogSnapshot::new(1, reconcile(manual, &inputs, identity, &|_| None, 1))
+		CatalogSnapshot::new(1, reconcile(manual, &inputs, &[], identity, &|_| None, 1))
+	}
+
+	#[test]
+	fn persistent_overrides_follow_discovered_keys_without_changing_identity_or_cache() {
+		let mut identity = IdentityStore::in_memory();
+		let mut game = found("game", "Original");
+		game.application.boxart = Some("/original.png".into());
+		game.artwork_origin = Some(ArtworkOrigin::Launcher);
+		game.application.profile = Some("scanner".into());
+		let entries = vec![game];
+		let input = || SourceInput {
+			scanner: 0,
+			kind: ScannerKind::Lutris,
+			units: vec![UnitInput {
+				key: "unit",
+				entries: &entries,
+				stale_since: None,
+			}],
+		};
+		let original = reconcile(&[], &[input()], &[], &mut identity, &|_| None, 1);
+		let id = original[0].id;
+		let settings = ApplicationOverride {
+			key: "lutris:game".into(),
+			title: Some("Renamed".into()),
+			command: Some(vec!["custom".into()]),
+			boxart: Some("/custom.png".into()),
+			clear: vec![ClearField::Profile],
+			..Default::default()
+		};
+		let overrides = [settings];
+		let resolved = reconcile(&[], &[input()], &overrides, &mut identity, &|_| None, 2);
+		assert_eq!(resolved[0].id, id);
+		assert_eq!(resolved[0].key, "lutris:game");
+		assert_eq!(resolved[0].application.title, "Renamed");
+		assert_eq!(resolved[0].application.command, ["custom"]);
+		assert_eq!(resolved[0].artwork, vec![PathBuf::from("/custom.png")]);
+		assert_eq!(resolved[0].artwork_origin, Some(ArtworkOrigin::Override));
+		assert_eq!(resolved[0].application.profile, None);
+		assert_eq!(entries[0].application.title, "Original");
+		assert_eq!(entries[0].application.profile.as_deref(), Some("scanner"));
+		assert_eq!(identity.record("lutris:game").unwrap().title, "Original");
+		assert!(reconcile(&[], &[], &overrides, &mut identity, &|_| None, 3).is_empty());
+		let restored = reconcile(&[], &[input()], &overrides, &mut identity, &|_| None, 4);
+		assert_eq!(restored, resolved);
+		assert!(identity.set_hidden("lutris:game", true));
+		let hidden = reconcile(&[], &[input()], &overrides, &mut identity, &|_| None, 5);
+		assert_eq!(hidden[0].id, id);
+		assert_eq!(hidden[0].state, EntryState::Hidden);
+		assert_eq!(hidden[0].application.title, "Renamed");
+		let reset = reconcile(&[], &[input()], &[], &mut identity, &|_| None, 6);
+		assert_eq!(reset[0].id, id);
+		assert_eq!(reset[0].state, EntryState::Hidden);
+		assert_eq!(reset[0].application, original[0].application);
+		assert_eq!(reset[0].artwork_origin, Some(ArtworkOrigin::Launcher));
+	}
+
+	#[test]
+	fn all_scanner_kinds_resolve_overrides_even_for_stale_entries() {
+		let kinds = [
+			ScannerKind::Steam,
+			ScannerKind::Lutris,
+			ScannerKind::Heroic,
+			ScannerKind::Epic,
+			ScannerKind::Bottles,
+			ScannerKind::Faugus,
+			ScannerKind::Desktop,
+		];
+		let entries = vec![found("game", "Original")];
+		let inputs: Vec<_> = kinds
+			.iter()
+			.enumerate()
+			.map(|(scanner, &kind)| SourceInput {
+				scanner,
+				kind,
+				units: vec![UnitInput {
+					key: "unit",
+					entries: &entries,
+					stale_since: Some(1),
+				}],
+			})
+			.collect();
+		let overrides: Vec<_> = kinds
+			.iter()
+			.map(|kind| ApplicationOverride {
+				key: format!("{}:game", kind.id()),
+				title: Some(format!("Custom {}", kind.id())),
+				command: Some(vec![format!("custom-{}", kind.id())]),
+				..Default::default()
+			})
+			.collect();
+		let mut identity = IdentityStore::in_memory();
+		let baseline = reconcile(&[], &inputs, &[], &mut identity, &|_| None, 2);
+		let changed = reconcile(&[], &inputs, &overrides, &mut identity, &|_| None, 3);
+		assert_eq!(changed.len(), kinds.len());
+		for (entry, original) in changed.iter().zip(&baseline) {
+			let Origin::Discovered { kind, .. } = &entry.origin else {
+				panic!("discovered entry");
+			};
+			assert_eq!(entry.key, original.key);
+			assert_eq!(entry.id, original.id);
+			assert_eq!(entry.state, EntryState::Stale { since_ms: 1 });
+			assert_eq!(entry.application.title, format!("Custom {}", kind.id()));
+			assert_eq!(entry.application.command, [format!("custom-{}", kind.id())]);
+		}
+	}
+
+	#[test]
+	fn override_rename_does_not_change_shadowing_duplicates_or_shortcut_targets() {
+		let mut identity = IdentityStore::in_memory();
+		let games = vec![found("620", "Portal"), found("shadowed", "Manual")];
+		let duplicates = vec![found("620", "Portal copy")];
+		let mut shortcut = found("shortcut", "Shortcut");
+		shortcut.launches = Some("steam:620".into());
+		let shortcuts = vec![shortcut];
+		fn input(scanner: usize, kind: ScannerKind, entries: &[Discovered]) -> SourceInput<'_> {
+			SourceInput {
+				scanner,
+				kind,
+				units: vec![UnitInput {
+					key: "unit",
+					entries,
+					stale_since: None,
+				}],
+			}
+		}
+		let manual = [app("Manual", "manual")];
+		let overrides = [
+			ApplicationOverride {
+				key: "steam:620".into(),
+				title: Some("Manual".into()),
+				..Default::default()
+			},
+			ApplicationOverride {
+				key: "steam:shadowed".into(),
+				title: Some("Unshadowed?".into()),
+				..Default::default()
+			},
+			ApplicationOverride {
+				key: "desktop:shortcut".into(),
+				command: Some(vec!["override".into()]),
+				..Default::default()
+			},
+		];
+		let snapshot = CatalogSnapshot::new(
+			1,
+			reconcile(
+				&manual,
+				&[
+					input(0, ScannerKind::Steam, &games),
+					input(1, ScannerKind::Steam, &duplicates),
+					input(2, ScannerKind::Desktop, &shortcuts),
+				],
+				&overrides,
+				&mut identity,
+				&|_| None,
+				1,
+			),
+		);
+		let entry = snapshot.find_key("steam:620").unwrap();
+		assert!(entry.state.offered());
+		assert_eq!(entry.application.title, "Manual (Steam)");
+		assert!(matches!(
+			snapshot.find_key("steam:shadowed").unwrap().state,
+			EntryState::Shadowed { .. }
+		));
+		let duplicate = snapshot
+			.entries()
+			.iter()
+			.find(|entry| matches!(entry.state, EntryState::Duplicate { .. }) && entry.key == "steam:620")
+			.unwrap();
+		assert_eq!(duplicate.application.title, "Portal copy");
+		let shortcut = snapshot.find_key("desktop:shortcut").unwrap();
+		assert!(matches!(shortcut.state, EntryState::Duplicate { .. }));
+		assert_ne!(shortcut.application.command, ["override"]);
+		assert_eq!(snapshot.launcher_identities()["steam:620"], ["steam:620"]);
 	}
 
 	#[test]
@@ -627,7 +831,7 @@ mod tests {
 			}],
 		}];
 		let icon = |title: &str| (title == "Portal 2").then(|| PathBuf::from("/icons/portal-2.png"));
-		let snapshot = CatalogSnapshot::new(1, reconcile(&[], &inputs, &mut identity, &icon, 1));
+		let snapshot = CatalogSnapshot::new(1, reconcile(&[], &inputs, &[], &mut identity, &icon, 1));
 		let entry = snapshot.offered().next().unwrap();
 		assert_eq!(entry.state, EntryState::Stale { since_ms: 5 });
 		assert_eq!(entry.application.boxart, Some(PathBuf::from("/icons/portal-2.png")));

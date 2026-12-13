@@ -606,7 +606,8 @@ All scanner types accept `pre_command`, `post_command`, `prep_command`, `stdout`
 `launch_timeout_secs`, `env`, `profile` and the `frame_limit_*` overrides, with the same
 defaults and behavior as applications.
 Those values are copied to each discovered application. Scanners do not accept
-`output_scale`, `title`, `boxart` or `working_directory` overrides.
+`output_scale`, `title`, `boxart` or `working_directory` overrides directly; use
+[`[[application_override]]`](#application_override) for individual discovered games.
 
 | `type` | Source setting | Launch setting | Discovery |
 | --- | --- | --- | --- |
@@ -723,6 +724,71 @@ A bare `bottles-cli` only works for a natively installed Bottles. Bottles starts
 programs that live outside the bottle (for example on a separate game drive)
 through `wine start`, which exits at once, so the session ends shortly after
 launch; games installed inside the bottle are unaffected.
+
+## `[[application_override]]`
+
+[Source](../moonshine-core/src/app_scanner/overrides.rs). Customize a single
+application found by any scanner without replacing it with a manual entry.
+`key` is the exact catalog key shown in **Applications**, for example
+`lutris:petit-planet`, `steam:620`, or `desktop:example.desktop`. Keys must be
+unique. Unknown keys from a supported scanner are retained so games can be
+uninstalled and reinstalled without losing their settings. A shortcut alias
+is not an alternate override key: use the canonical catalog entry.
+
+Every setting of `[[application]]` can be overridden. An omitted setting
+inherits the discovered value (including the scanner's defaults). Set a
+scalar explicitly even when it is `false`, `0` or `"off"`; `command` replaces
+the entire argv, with literal arguments (scanner placeholders have already
+been expanded during discovery). `mode = "desktop"` retains Desktop Mode's
+existing behavior: no application or host hooks are launched.
+
+`clear` is a list of optional fields to remove from the discovered configuration:
+`working_directory`, `boxart`, `output_scale`, `stdout`, `stderr`, `profile`,
+`frame_limit_mode`, `frame_limit_fps`, `frame_limit_method`. For example clearing
+`profile` uses the ordinary home for launch, without changing where the scanner
+looks for games; clearing a frame limit setting uses the global frame limit.
+Clearing `boxart` removes all art candidates; setting `boxart` uses only the
+specified path. A field cannot be set and cleared together.
+
+Each of `pre_command`, `post_command` and `prep_command` has a corresponding
+`*_mode` setting:
+
+| Mode | Behavior |
+| --- | --- |
+| `inherit` (default) | Keep the scanner's list. A nonempty local list is invalid in this mode. |
+| `append` | Scanner pre/Do commands precede application pre/Do commands. Application post commands precede scanner post commands; Undo runs in reverse order of completed Do commands. |
+| `replace` | Only the application's list is used. Omit the list or set it to `[]` to disable the inherited hooks. |
+
+The `env` table merges by name, with application values winning. `env_remove`
+removes names from the inherited application configuration's `env` table;
+it does not unset variables from the host or generated launch environment.
+Setting and removing the same variable is invalid. All hooks and the application
+receive the resulting launch environment, not a new environment on resume.
+
+```toml
+[[application_override]]
+key = "lutris:petit-planet"
+pre_command_mode = "append"
+pre_command = [["/home/user/scripts/print-environment.sh", "start"]]
+post_command_mode = "replace" # disables inherited post commands
+prep_command_mode = "append"
+host_gamepads = false
+launch_timeout_secs = 0
+clear = ["profile"]
+env_remove = ["OLD_OPTION"]
+env = { EXAMPLE = "enabled" }
+
+[[application_override.prep_command]]
+do = ["/home/user/scripts/print-environment.sh", "start"]
+undo = ["/home/user/scripts/print-environment.sh", "stop"]
+```
+
+Changes apply after restarting Pyroshine. Title, command and profile overrides
+do not change catalog identity, visibility, scanner discovery or the retained
+scan cache. Shadowing by a manual entry and duplicate shortcut reconciliation
+are decided using the original discovery metadata. Resetting an override means
+removing its table; it does not remove or hide the game. The **Applications**
+page can edit overrides and reset them, including those for missing games.
 
 ## `[library]`
 

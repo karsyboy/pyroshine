@@ -523,6 +523,28 @@ env = { API_TOKEN = "secret" }
 		assert_eq!(scanner["env"]["API_TOKEN"].as_str(), Some("<redacted>"));
 	}
 
+	#[test]
+	fn application_override_environment_is_redacted_but_hooks_are_structured() {
+		let value: toml::Table = toml::from_str(&redactor().config(
+			r#"
+[[application_override]]
+key = "lutris:game"
+prep_command_mode = "append"
+prep_command = [{ do = ["/home/alice/bin/prepare"], undo = ["/bin/true"] }]
+clear = ["profile"]
+env = { API_TOKEN = "secret" }
+env_remove = ["OLD"]
+"#,
+		))
+		.unwrap();
+		let entry = &value["application_override"][0];
+		assert_eq!(entry["env"]["API_TOKEN"].as_str(), Some("<redacted>"));
+		assert_eq!(entry["prep_command"][0]["do"][0].as_str(), Some("~/bin/prepare"));
+		assert_eq!(entry["prep_command"][0]["undo"][0].as_str(), Some("/bin/true"));
+		assert_eq!(entry["clear"][0].as_str(), Some("profile"));
+		assert_eq!(entry["env_remove"][0].as_str(), Some("OLD"));
+	}
+
 	/// Every string the default configuration (with every optional setting
 	/// present) serializes is a known setting, so nothing a user can set is
 	/// blanked as unknown.
@@ -537,6 +559,13 @@ env = { API_TOKEN = "secret" }
 				assert!(item.as_table_mut().unwrap().remove("env").is_some(), "{list} has env");
 			}
 		}
+		assert!(
+			redacted["application_override"][0]
+				.as_table_mut()
+				.unwrap()
+				.remove("env")
+				.is_some()
+		);
 		fn strings(value: &toml::Value, out: &mut Vec<String>) {
 			match value {
 				toml::Value::String(text) => out.push(text.clone()),

@@ -244,6 +244,17 @@ interrupted, even when its game is removed or hidden.
 - **Rescan** reads every launcher again, for example after changing files the
   watchers cannot see.
 
+Choose **Edit** beside a discovered application to customize its settings
+without changing its identity or visibility. Scalar controls distinguish
+**Inherit**, **Set** and (for optional fields) **Clear inherited value**.
+Hook lists have **Inherit**, **Append** and **Replace** policies, and environment
+values can be set or removed from the inherited application configuration.
+**Reset overrides** removes only the per-application settings, not the game.
+Overrides for currently absent games remain editable below the library.
+As with manual applications and scanner settings, saved changes require a
+restart; hiding/showing remains immediate. See
+[application overrides](CONFIGURATION.md#application_override).
+
 Under **Game launchers**, each scanner has a card: how many games it
 provides, when it last scanned and how long that took, and whether changes are
 seen at once (**Watching**) or by the periodic check. If a library cannot be

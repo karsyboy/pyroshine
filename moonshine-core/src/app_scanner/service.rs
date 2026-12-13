@@ -38,6 +38,7 @@ use super::artwork::ArtworkCache;
 use super::catalog::{CatalogSnapshot, SourceInput, UnitInput, reconcile};
 use super::icons::IconIndex;
 use super::identity::IdentityStore;
+use super::overrides::ApplicationOverride;
 use super::watch::{Wake, WatchTarget, Watcher, fingerprint, wait_readable};
 use super::{ApplicationScannerConfig, Discovered, ScannerKind, UnitError};
 use crate::session::application::ApplicationConfig;
@@ -269,12 +270,24 @@ impl Library {
 		options: LibraryConfig,
 		paths: LibraryPaths,
 	) -> Self {
-		Self::start_with(manual, scanners, options, paths, Timing::default())
+		Self::start_with_overrides(manual, scanners, Vec::new(), options, paths)
+	}
+
+	/// Start with persistent per-application overrides from config.toml.
+	pub fn start_with_overrides(
+		manual: Vec<ApplicationConfig>,
+		scanners: Vec<ApplicationScannerConfig>,
+		overrides: Vec<ApplicationOverride>,
+		options: LibraryConfig,
+		paths: LibraryPaths,
+	) -> Self {
+		Self::start_with(manual, scanners, overrides, options, paths, Timing::default())
 	}
 
 	pub(crate) fn start_with(
 		manual: Vec<ApplicationConfig>,
 		scanners: Vec<ApplicationScannerConfig>,
+		overrides: Vec<ApplicationOverride>,
 		options: LibraryConfig,
 		paths: LibraryPaths,
 		timing: Timing,
@@ -301,6 +314,7 @@ impl Library {
 		let worker = Worker::new(
 			manual,
 			scanners,
+			overrides,
 			options,
 			paths,
 			publish,
@@ -517,6 +531,7 @@ struct RetainedSource {
 
 struct Worker {
 	manual: Vec<ApplicationConfig>,
+	overrides: Vec<ApplicationOverride>,
 	options: LibraryConfig,
 	sources: Vec<Source>,
 	identity: IdentityStore,
@@ -540,6 +555,7 @@ impl Worker {
 	fn new(
 		manual: Vec<ApplicationConfig>,
 		scanners: Vec<ApplicationScannerConfig>,
+		overrides: Vec<ApplicationOverride>,
 		options: LibraryConfig,
 		paths: LibraryPaths,
 		publish: watch::Sender<Arc<LibraryView>>,
@@ -586,6 +602,7 @@ impl Worker {
 		let watcher = if options.auto_refresh { Watcher::new() } else { None };
 		Self {
 			manual,
+			overrides,
 			options,
 			sources,
 			identity,
@@ -929,6 +946,7 @@ impl Worker {
 		let entries = reconcile(
 			&self.manual,
 			&inputs,
+			&self.overrides,
 			&mut self.identity,
 			&|title| icons.get(&title.to_ascii_lowercase()),
 			now_ms,

@@ -37,6 +37,7 @@ pub mod heroic;
 pub(crate) mod icons;
 pub(crate) mod identity;
 pub mod lutris;
+pub mod overrides;
 pub mod service;
 pub mod steam;
 pub(crate) mod watch;

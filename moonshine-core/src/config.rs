@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 pub use crate::app_scanner::ApplicationScannerConfig;
 pub use crate::app_scanner::LibraryConfig;
 pub use crate::app_scanner::lutris::LutrisApplicationScannerConfig;
+pub use crate::app_scanner::overrides::ApplicationOverride;
 pub use crate::app_scanner::steam::SteamApplicationScannerConfig;
 pub use crate::management::history::HistoryConfig;
 pub use crate::management::web::ManagementConfig;
@@ -47,6 +48,10 @@ pub struct Config {
 	#[serde(rename = "application_scanner")]
 	#[serde(skip_serializing_if = "Vec::is_empty", default)]
 	pub application_scanners: Vec<ApplicationScannerConfig>,
+
+	/// Persistent overrides of discovered applications by catalog key.
+	#[serde(rename = "application_override", default)]
+	pub application_overrides: Vec<ApplicationOverride>,
 
 	/// How the application catalog follows launcher changes.
 	pub library: LibraryConfig,
@@ -207,6 +212,13 @@ impl Config {
 				crate::sandbox::profiles::validate_name(profile).map_err(|e| format!("profile of {owner}: {e}"))?;
 			}
 		}
+		let mut override_keys = std::collections::HashSet::new();
+		for entry in &self.application_overrides {
+			entry.validate()?;
+			if !override_keys.insert(&entry.key) {
+				return Err(format!("duplicate application_override key: {}", entry.key));
+			}
+		}
 		if !STREAM_TIMEOUT_SECS.contains(&self.stream.timeout) {
 			return Err(format!(
 				"stream.timeout must be between {} and {} seconds, not {}",
@@ -293,6 +305,7 @@ impl Default for Config {
 				env: Default::default(),
 				profile: None,
 			})],
+			application_overrides: Vec::new(),
 			library: LibraryConfig::default(),
 			compositor: CompositorConfig::default(),
 			desktop: DesktopConfig::default(),

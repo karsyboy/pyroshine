@@ -229,9 +229,10 @@ async fn run() -> Result<(), ()> {
 
 	// The library scans on its own thread while the host checks run, and
 	// keeps the catalog current afterwards (see `app_scanner::service`).
-	let library = app_scanner::Library::start(
+	let library = app_scanner::Library::start_with_overrides(
 		config.offered_applications(),
 		config.application_scanners.clone(),
+		config.application_overrides.clone(),
 		config.library.clone(),
 		app_scanner::service::LibraryPaths::standard(),
 	);

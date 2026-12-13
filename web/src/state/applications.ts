@@ -17,6 +17,8 @@ export interface LibraryConfig {
   /// Settings of one static application.
   applicationFields: FieldSpec[];
   applications: Item[];
+  overrideFields: FieldSpec[];
+  overrides: Item[];
   scannerVariants: ScannerVariant[];
   scanners: Item[];
   /// Discovery options beside the scanners (automatic updates).
@@ -30,6 +32,7 @@ export interface LibraryConfig {
   error: string | null;
   /// Static applications.
   saveApplications: (items: Item[]) => Promise<void>;
+  saveOverrides: (items: Item[]) => Promise<void>;
   saveScanners: (items: Item[]) => Promise<void>;
   /// Set settings by path and save the file. Rejects with the reason.
   save: (changes: Record<string, unknown>) => Promise<void>;
@@ -72,7 +75,8 @@ export function useLibraryConfig(): LibraryConfig {
   }, [daemon.connected, startedAt, daemon.configRevision, load]);
 
   const fields = loaded?.schema.fields ?? [];
-  const applicationsField = fields.find((field) => field.kind.type === "applications");
+  const applicationsField = fields.find((field) => field.path === "application" && field.kind.type === "applications");
+  const overridesField = fields.find((field) => field.path === "application_override" && field.kind.type === "applications");
   const scannersField = fields.find((field) => field.kind.type === "scanners");
   const values = loaded?.document.values;
   const list = (field: FieldSpec | undefined) => ((field && values ? getPath(values, field.path) : undefined) as Item[] | undefined) ?? [];
@@ -82,7 +86,8 @@ export function useLibraryConfig(): LibraryConfig {
       if (!loaded) throw new Error("The configuration is not loaded yet.");
       let next = structuredClone(loaded.document.values);
       for (const [path, value] of Object.entries(changes)) next = setPath(next, path, value);
-      next = normalize(next, loaded.schema.fields);
+      // Normalize only the edited lists, not other entries containing intentional empty arguments.
+      next = normalize(next, loaded.schema.fields.filter((field) => Object.hasOwn(changes, field.path)));
       const report = await api.validateConfig(next);
       if (!report.valid) throw new Error(report.issues.map((issue) => issue.message).join(" "));
       try {
@@ -103,6 +108,8 @@ export function useLibraryConfig(): LibraryConfig {
     ready: loaded !== null && applicationsField !== undefined && scannersField !== undefined,
     applicationFields: applicationsField?.kind.type === "applications" ? applicationsField.kind.item : [],
     applications: list(applicationsField),
+    overrideFields: overridesField?.kind.type === "applications" ? overridesField.kind.item : [],
+    overrides: list(overridesField),
     scannerVariants: scannersField?.kind.type === "scanners" ? scannersField.kind.variants : [],
     scanners: list(scannersField),
     discoveryFields: scannersField ? fields.filter((field) => field.section === scannersField.section && field !== scannersField) : [],
@@ -112,6 +119,7 @@ export function useLibraryConfig(): LibraryConfig {
     restartRequired: loaded?.document.restart_required ?? false,
     error,
     saveApplications: (items) => save(applicationsField ? { [applicationsField.path]: items } : {}),
+    saveOverrides: (items) => save(overridesField ? { [overridesField.path]: items } : {}),
     saveScanners: (items) => save(scannersField ? { [scannersField.path]: items } : {}),
     save,
   };

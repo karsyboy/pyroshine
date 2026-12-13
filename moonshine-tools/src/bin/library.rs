@@ -94,9 +94,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 	let rss_before = rss_kib();
 	let started = Instant::now();
-	let library = Library::start(
+	let library = Library::start_with_overrides(
 		config.applications.clone(),
 		config.application_scanners.clone(),
+		config.application_overrides.clone(),
 		config.library.clone(),
 		paths,
 	);

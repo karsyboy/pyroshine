@@ -82,6 +82,16 @@ another scanner provides, or the same identity found twice, is a duplicate;
 hidden entries keep their ID but are not offered; equal titles from different
 launchers get the launcher's name appended.
 
+Persistent `[[application_override]]` settings are applied centrally after
+original title shadowing, alias/shortcut deduplication, ID assignment and
+visibility, but before final title disambiguation. Each scan still stores the
+original application metadata; only the published entry's launch configuration
+is changed. An override therefore cannot change which game owns an ID or make a
+duplicate shortcut launchable. An override title matching a manual title is
+suffixed rather than shadowing the discovered entry a second time. Settings are
+loaded from configuration at startup, and survive a game being absent. See
+[configuration](CONFIGURATION.md#application_override) for the merge rules.
+
 ## Launcher identities
 
 `/applist` reports, per offered entry, the launcher

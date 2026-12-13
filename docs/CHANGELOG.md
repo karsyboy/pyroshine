@@ -20,6 +20,8 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 - Applications and all scanners support paired host preparation (`prep_command`) with Do in order and Undo of completed operations in reverse order, including rollback on failed or cancelled launch. Legacy pre and post commands remain independent. The management editor can add, edit and reorder the pairs.
 
+- Discovered applications from all scanners can be customized with persistent overrides keyed by catalog identity, including independent hook list policies, explicit clearing of optional values and environment merges. The Applications page can edit and reset these settings, including those for missing games, without changing their IDs or visibility. Changes apply after restart.
+
 ### Fixed
 
 - Host post commands are awaited by the application lifecycle instead of being detached from sandbox teardown. Cancelled or failed launches retain their cleanup owner; concurrent stops await the same result and failed cleanup prevents a new session. Host command cancellation terminates the command's process group and reaps its leader. The systemd and Nix services allow the bounded cleanup to complete on shutdown. In-place restart is refused after incomplete teardown.
