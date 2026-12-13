@@ -244,8 +244,9 @@ struct ShardPayloadWriter<'a> {
 	fec_layout: FecBlockLayout,
 	last_block_index: usize,
 	/// Prebuilt 32-byte RTP + padding + NvVideoPacket header template for the
-	/// current FEC block; per-shard writes patch only the 4 dynamic fields.
-	header_template: [u8; PAYLOAD_OFFSET],
+	/// current FEC block stored as four native-endian `u64` words so each shard
+	/// header emits four wide stores instead of nine byte/u16 writes.
+	header_words: [u64; 4],
 	block_fec_base: u32,
 	block_data: usize,
 	block_index: usize,
@@ -256,6 +257,7 @@ struct ShardPayloadWriter<'a> {
 	/// Byte offset in `storage` where the next payload byte is written.
 	pos: usize,
 	/// Byte offset in `storage` at the end of the current shard's payload.
+	/// Invariant: `pos <= end <= storage.len()`.
 	/// When `pos == end`, the previous shard is full and the next write opens
 	/// the next shard lazily (so an exact-fit frame never overruns `blocks`).
 	end: usize,
@@ -274,16 +276,22 @@ impl<'a> ShardPayloadWriter<'a> {
 	) -> Self {
 		let (storage, stride, prefix_size) = shard_buf.raw_parts_mut();
 		let last_block_index = blocks.len() - 1;
-		let mut header_template = [0u8; PAYLOAD_OFFSET];
-		write_rtp_header(&mut header_template, 0, rtp_timestamp);
+		let mut template = [0u8; PAYLOAD_OFFSET];
+		write_rtp_header(&mut template, 0, rtp_timestamp);
 		write_nv_video_packet(
-			&mut header_template[NV_PACKET_OFFSET..NV_PACKET_OFFSET + NV_VIDEO_PACKET_SIZE],
+			&mut template[NV_PACKET_OFFSET..NV_PACKET_OFFSET + NV_VIDEO_PACKET_SIZE],
 			0,
 			frame_number,
 			0,
 			fec_layout.encode(0, last_block_index),
 			0,
 		);
+		let header_words = [
+			u64::from_le_bytes(template[0..8].try_into().unwrap()),
+			u64::from_le_bytes(template[8..16].try_into().unwrap()),
+			u64::from_le_bytes(template[16..24].try_into().unwrap()),
+			u64::from_le_bytes(template[24..32].try_into().unwrap()),
+		];
 		let first_block = blocks[0];
 		let mut writer = Self {
 			storage,
@@ -292,7 +300,7 @@ impl<'a> ShardPayloadWriter<'a> {
 			payload_size,
 			fec_layout,
 			last_block_index,
-			header_template,
+			header_words,
 			block_fec_base: ((first_block.data << 22) | (usize::from(first_block.percentage) << 4)) as u32,
 			block_data: first_block.data,
 			block_index: 0,
@@ -306,9 +314,12 @@ impl<'a> ShardPayloadWriter<'a> {
 		writer
 	}
 
-	#[inline]
+	#[inline(always)]
 	fn init_current_shard(&mut self) {
 		let shard_start = self.shard_start;
+		let pos = shard_start + PAYLOAD_OFFSET;
+		let end = pos + self.payload_size;
+		assert!(end <= self.storage.len(), "shard writer exceeded pooled buffer");
 		let sequence = self.current_sequence;
 		let mut flags = RtpFlag::ContainsPicData as u8;
 		if self.block_shard_index == 0 {
@@ -317,18 +328,22 @@ impl<'a> ShardPayloadWriter<'a> {
 		if self.block_shard_index == self.block_data - 1 {
 			flags |= RtpFlag::EndOfFrame as u8;
 		}
+		let seq_be = u64::from(u16::from_le_bytes((sequence as u16).to_be_bytes()));
+		let w0 = self.header_words[0] | (seq_be << 16);
+		let w1 = self.header_words[1];
+		let w2 = self.header_words[2] | u64::from(sequence << 8);
 		let fec_info = self.block_fec_base | ((self.block_shard_index as u32) << 12);
-		let mut header = self.header_template;
-		header[2..4].copy_from_slice(&(sequence as u16).to_be_bytes());
-		header[NV_PACKET_OFFSET..NV_PACKET_OFFSET + 4].copy_from_slice(&(sequence << 8).to_le_bytes());
-		header[NV_PACKET_OFFSET + 8] = flags;
-		header[NV_PACKET_OFFSET + 12..NV_PACKET_OFFSET + 16].copy_from_slice(&fec_info.to_le_bytes());
-		self.storage[shard_start..shard_start + PAYLOAD_OFFSET].copy_from_slice(&header);
-		self.pos = shard_start + PAYLOAD_OFFSET;
-		self.end = self.pos + self.payload_size;
+		let w3 = self.header_words[3] | u64::from(flags) | (u64::from(fec_info) << 32);
+		let dst = &mut self.storage[shard_start..pos];
+		dst[0..8].copy_from_slice(&w0.to_le_bytes());
+		dst[8..16].copy_from_slice(&w1.to_le_bytes());
+		dst[16..24].copy_from_slice(&w2.to_le_bytes());
+		dst[24..32].copy_from_slice(&w3.to_le_bytes());
+		self.pos = pos;
+		self.end = end;
 	}
 
-	#[inline]
+	#[inline(always)]
 	fn advance_and_init_shard(&mut self) {
 		self.block_shard_index += 1;
 		self.current_sequence = self.current_sequence.wrapping_add(1);
@@ -342,13 +357,13 @@ impl<'a> ShardPayloadWriter<'a> {
 			let next_block = self.blocks[self.block_index];
 			self.block_data = next_block.data;
 			self.block_fec_base = ((next_block.data << 22) | (usize::from(next_block.percentage) << 4)) as u32;
-			self.header_template[NV_PACKET_OFFSET + 11] =
-				self.fec_layout.encode(self.block_index, self.last_block_index);
+			let encoded = u64::from(self.fec_layout.encode(self.block_index, self.last_block_index));
+			self.header_words[3] = (self.header_words[3] & !(0xffu64 << 24)) | (encoded << 24);
 		}
 		self.init_current_shard();
 	}
 
-	#[inline]
+	#[inline(always)]
 	fn mark_current_shard_record_start(&mut self) {
 		if self.pos == self.end {
 			self.advance_and_init_shard();
@@ -357,34 +372,58 @@ impl<'a> ShardPayloadWriter<'a> {
 		self.storage[self.shard_start + NV_PACKET_OFFSET + 9] |= 0x80;
 	}
 
-	#[inline]
-	fn write_slice(&mut self, mut src: &[u8]) {
+	/// Fast path for blocks that fit within the current shard (the common case
+	/// for PyroWave's ~40-100 B blocks). Always inlined so the per-block loop
+	/// avoids an out-of-line function call on every block.
+	#[inline(always)]
+	fn write_slice(&mut self, src: &[u8]) {
 		let avail = self.end - self.pos;
-		if src.len() <= avail {
-			let next = self.pos + src.len();
-			self.storage[self.pos..next].copy_from_slice(src);
-			self.pos = next;
+		let len = src.len();
+		if len <= avail {
+			// SAFETY: `init_current_shard` asserted `self.end <= self.storage.len()`,
+			// so `self.pos + len <= self.end <= self.storage.len()`. `src` borrows
+			// PyroWave's mapped bitstream (or a stack header), disjoint from `self.storage`.
+			unsafe {
+				std::ptr::copy_nonoverlapping(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), len);
+			}
+			self.pos += len;
 			return;
 		}
+		self.write_slice_spanning(src);
+	}
+
+	/// Multi-shard / shard-boundary path kept out-of-line (at full `-O3`, not
+	/// `#[cold]`) so `write_slice` stays tiny and inlines into the block loop.
+	#[inline(never)]
+	fn write_slice_spanning(&mut self, mut src: &[u8]) {
+		let avail = self.end - self.pos;
 		if avail > 0 {
-			let next = self.pos + avail;
-			self.storage[self.pos..next].copy_from_slice(&src[..avail]);
-			self.pos = next;
+			// SAFETY: `self.pos + avail == self.end <= self.storage.len()` and
+			// `src.len() > avail`, disjoint from `self.storage`.
+			unsafe {
+				std::ptr::copy_nonoverlapping(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), avail);
+			}
+			self.pos = self.end;
 			src = &src[avail..];
 		}
 		let payload_size = self.payload_size;
 		while src.len() >= payload_size {
 			self.advance_and_init_shard();
-			let next = self.pos + payload_size;
-			self.storage[self.pos..next].copy_from_slice(&src[..payload_size]);
-			self.pos = next;
+			// SAFETY: `self.pos + payload_size == self.end <= self.storage.len()`.
+			unsafe {
+				std::ptr::copy_nonoverlapping(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), payload_size);
+			}
+			self.pos = self.end;
 			src = &src[payload_size..];
 		}
 		if !src.is_empty() {
 			self.advance_and_init_shard();
-			let next = self.pos + src.len();
-			self.storage[self.pos..next].copy_from_slice(src);
-			self.pos = next;
+			let len = src.len();
+			// SAFETY: `len < payload_size`, so `self.pos + len < self.end <= self.storage.len()`.
+			unsafe {
+				std::ptr::copy_nonoverlapping(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), len);
+			}
+			self.pos += len;
 		}
 	}
 
@@ -538,23 +577,42 @@ pub(crate) fn prepare_pyrowave_mapped(
 		writer.write_slice(mapped.header());
 
 		let bitstream = mapped.bitstream();
-		let mut run_start = 0usize;
-		let mut run_end = 0usize;
+		let meta = mapped.meta();
+		// PyroWave's GPU packer allocates bitstream offsets via `atomicAdd`, so
+		// blocks in `meta` order jump non-sequentially across cold GPU-DMA'd
+		// `CachedHost` memory. Prefetching several blocks ahead overlaps cold
+		// cache-line fetches instead of serializing ~80 ns misses per block.
+		#[cfg(target_arch = "x86_64")]
+		const PREFETCH_DIST: usize = 6;
 		if record_mode {
 			let mut frame_offset = 8usize;
 			let mut shard_off = (VIDEO_FRAME_HEADER_SIZE + frame_offset) % requested_shard_payload_size;
-			for pkt in mapped.meta() {
+			for (_i, pkt) in meta.iter().enumerate() {
+				#[cfg(target_arch = "x86_64")]
+				if let Some(ahead) = meta.get(_i + PREFETCH_DIST)
+					&& ahead.num_words != 0
+				{
+					let ahead_off = ahead.offset_u32 as usize * 4;
+					// SAFETY: `MappedPyroWaveFrame::from_raw` validated every non-zero
+					// entry's `[offset*4 .. (offset+num_words)*4]` lies inside `bitstream`.
+					unsafe {
+						let ptr = bitstream.as_ptr().add(ahead_off);
+						std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.cast());
+						if ahead.num_words > 16 {
+							std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.add(64).cast());
+						}
+					}
+				}
 				if pkt.num_words == 0 {
 					continue;
 				}
 				let start = pkt.offset_u32 as usize * 4;
 				let len = pkt.num_words as usize * 4;
-				if len < 8 {
-					return Err(());
-				}
-				let header = &bitstream[start..start + 8];
-				let w0 = u32::from_le_bytes(header[0..4].try_into().unwrap());
-				let w1 = u32::from_le_bytes(header[4..8].try_into().unwrap());
+				debug_assert!(len >= 8 && start + len <= bitstream.len());
+				let block = &bitstream[start..start + len];
+				let header_u64 = u64::from_le_bytes(block[0..8].try_into().unwrap());
+				let w0 = header_u64 as u32;
+				let w1 = (header_u64 >> 32) as u32;
 				let rec_bytes = ((w0 >> 16) & 0xfff) as usize * 4;
 				if w0 >> 31 != 0 || rec_bytes < 8 || rec_bytes != len {
 					return Err(());
@@ -567,21 +625,9 @@ pub(crate) fn prepare_pyrowave_mapped(
 					critical_end = frame_offset + rec_bytes;
 				}
 				if shard_off == 0 {
-					if run_end > run_start {
-						writer.write_slice(&bitstream[run_start..run_end]);
-					}
 					writer.mark_current_shard_record_start();
-					run_start = start;
-					run_end = start + len;
-				} else if start == run_end && run_end > run_start {
-					run_end += len;
-				} else {
-					if run_end > run_start {
-						writer.write_slice(&bitstream[run_start..run_end]);
-					}
-					run_start = start;
-					run_end = start + len;
 				}
+				writer.write_slice(block);
 				frame_offset += len;
 				shard_off += len;
 				while shard_off >= requested_shard_payload_size {
@@ -589,25 +635,29 @@ pub(crate) fn prepare_pyrowave_mapped(
 				}
 			}
 		} else {
-			for pkt in mapped.meta() {
+			for (_i, pkt) in meta.iter().enumerate() {
+				#[cfg(target_arch = "x86_64")]
+				if let Some(ahead) = meta.get(_i + PREFETCH_DIST)
+					&& ahead.num_words != 0
+				{
+					let ahead_off = ahead.offset_u32 as usize * 4;
+					// SAFETY: `MappedPyroWaveFrame::from_raw` validated every non-zero
+					// entry's byte range lies inside `bitstream`.
+					unsafe {
+						let ptr = bitstream.as_ptr().add(ahead_off);
+						std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.cast());
+						if ahead.num_words > 16 {
+							std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.add(64).cast());
+						}
+					}
+				}
 				if pkt.num_words == 0 {
 					continue;
 				}
 				let start = pkt.offset_u32 as usize * 4;
 				let len = pkt.num_words as usize * 4;
-				if start == run_end && run_end > run_start {
-					run_end += len;
-				} else {
-					if run_end > run_start {
-						writer.write_slice(&bitstream[run_start..run_end]);
-					}
-					run_start = start;
-					run_end = start + len;
-				}
+				writer.write_slice(&bitstream[start..start + len]);
 			}
-		}
-		if run_end > run_start {
-			writer.write_slice(&bitstream[run_start..run_end]);
 		}
 		writer.finish();
 	}
