@@ -171,6 +171,93 @@ const MAX_POOLED_SHARD_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 /// Recycled backing buffers returned when a [`ShardBatch`] finishes or drops.
 pub(crate) type ShardBufferPool = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
 
+/// Inline completion observer carried by [`ShardBatch`] so the video hot path
+/// reports transport completion without boxing a closure on every frame.
+pub(super) enum BatchObserver {
+	PyroWave {
+		stats: super::FrameStats,
+		stats_tx: tokio::sync::broadcast::Sender<super::FrameStats>,
+		completion_tx: std::sync::mpsc::SyncSender<super::pipeline::PyroWaveCompletion>,
+		epoch: u64,
+		frame_number: u32,
+		rate_generation: Option<u64>,
+		packet_count: usize,
+		packetized: Instant,
+		created_at: Instant,
+	},
+	Conventional {
+		stats: super::FrameStats,
+		stats_tx: tokio::sync::broadcast::Sender<super::FrameStats>,
+		idr_tx: tokio::sync::broadcast::Sender<()>,
+		packet_count: usize,
+		packetized: Instant,
+		created_at: Instant,
+	},
+	#[cfg(test)]
+	Callback(Box<dyn FnOnce(TransportCompletion) + Send>),
+}
+
+impl BatchObserver {
+	fn notify(self, completion: TransportCompletion) {
+		match self {
+			Self::PyroWave {
+				mut stats,
+				stats_tx,
+				completion_tx,
+				epoch,
+				frame_number,
+				rate_generation,
+				packet_count,
+				packetized,
+				created_at,
+			} => {
+				let started = completion.send_started_at.unwrap_or(completion.finished_at);
+				stats.enqueue = started.saturating_duration_since(packetized);
+				stats.send = completion.finished_at.saturating_duration_since(started);
+				stats.total = completion.finished_at.saturating_duration_since(created_at);
+				stats.wire_bytes = completion.outcome.submitted_payload_bytes;
+				stats.packet_count = completion.outcome.submitted_datagrams;
+				stats.attempted_packet_count = completion.outcome.attempted_datagrams;
+				stats.failed_packet_count = completion.outcome.failed_datagrams;
+				stats.discarded_packet_count =
+					packet_count.saturating_sub(stats.packet_count + stats.failed_packet_count);
+				let _ = completion_tx.try_send(super::pipeline::PyroWaveCompletion {
+					epoch,
+					frame_number,
+					rate_generation,
+					send: stats.send,
+				});
+				let _ = stats_tx.send(stats);
+			},
+			Self::Conventional {
+				mut stats,
+				stats_tx,
+				idr_tx,
+				packet_count,
+				packetized,
+				created_at,
+			} => {
+				let started = completion.send_started_at.unwrap_or(completion.finished_at);
+				stats.enqueue = started.saturating_duration_since(packetized);
+				stats.send = completion.finished_at.saturating_duration_since(started);
+				stats.total = completion.finished_at.saturating_duration_since(created_at);
+				stats.wire_bytes = completion.outcome.submitted_payload_bytes;
+				stats.packet_count = completion.outcome.submitted_datagrams;
+				stats.attempted_packet_count = completion.outcome.attempted_datagrams;
+				stats.failed_packet_count = completion.outcome.failed_datagrams;
+				stats.discarded_packet_count =
+					packet_count.saturating_sub(stats.packet_count + stats.failed_packet_count);
+				if completion.disposition == CompletionDisposition::Failed {
+					let _ = idr_tx.send(());
+				}
+				let _ = stats_tx.send(stats);
+			},
+			#[cfg(test)]
+			Self::Callback(cb) => cb(completion),
+		}
+	}
+}
+
 /// A batch of equal-sized network shards stored in a single contiguous buffer.
 ///
 /// Replaces `Vec<Vec<u8>>` to avoid one heap allocation per shard
@@ -203,7 +290,7 @@ pub(crate) struct ShardBatch {
 	disposition: CompletionDisposition,
 	release: Option<NetworkCredit>,
 	storage: Option<QueueStorage>,
-	observer: Option<Box<dyn FnOnce(TransportCompletion) + Send>>,
+	observer: Option<BatchObserver>,
 	send_completion: Option<std::sync::mpsc::SyncSender<TransportCompletion>>,
 }
 
@@ -334,8 +421,13 @@ impl ShardBatch {
 		self.release = Some(credit);
 	}
 
+	pub(super) fn set_observer(&mut self, observer: BatchObserver) {
+		self.observer = Some(observer);
+	}
+
+	#[cfg(test)]
 	pub fn observe_completion(&mut self, observer: impl FnOnce(TransportCompletion) + Send + 'static) {
-		self.observer = Some(Box::new(observer));
+		self.observer = Some(BatchObserver::Callback(Box::new(observer)));
 	}
 
 	pub fn mark_send_started(&mut self) {
@@ -391,7 +483,7 @@ impl ShardBatch {
 			let _ = signal.try_send(completion);
 		}
 		if let Some(observer) = self.observer.take() {
-			observer(completion);
+			observer.notify(completion);
 		}
 		completion
 	}

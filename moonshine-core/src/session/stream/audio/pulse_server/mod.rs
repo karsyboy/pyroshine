@@ -227,6 +227,8 @@ pub(crate) struct PulseServer {
 	frame_tx: crossbeam_channel::Sender<AudioFrame>,
 	frame_recycle_rx: crossbeam_channel::Receiver<AudioFrame>,
 	spare_frame: Option<AudioFrame>,
+	/// Reusable scratch list of client tokens flushed each audio clock tick.
+	flush_tokens: Vec<mio::Token>,
 
 	clients: BTreeMap<mio::Token, Client>,
 	server_state: ServerState,
@@ -403,6 +405,7 @@ impl PulseServer {
 			frame_tx,
 			frame_recycle_rx,
 			spare_frame: None,
+			flush_tokens: Vec::new(),
 			clients: BTreeMap::new(),
 			server_state: ServerState {
 				server_info,
@@ -975,11 +978,14 @@ impl PulseServer {
 
 		// Flush pending output for all clients. WouldBlock is handled gracefully
 		// (buffered + WRITABLE interest); a stuck client is dropped, never the
-		// whole server.
-		let tokens: Vec<mio::Token> = self.clients.keys().copied().collect();
-		for token in tokens {
+		// whole server. Reuse the token scratch buffer across ticks.
+		let mut tokens = std::mem::take(&mut self.flush_tokens);
+		tokens.clear();
+		tokens.extend(self.clients.keys().copied());
+		for &token in &tokens {
 			self.flush_client(token);
 		}
+		self.flush_tokens = tokens;
 
 		// Apply sink-level volume.
 		if self.server_state.sink_muted {

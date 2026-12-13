@@ -722,6 +722,8 @@ pub(crate) struct MoonshineCompositor {
 		smithay::reexports::wayland_server::backend::ObjectId,
 		smithay::backend::renderer::utils::Buffer,
 	)>,
+	/// Recycled `Arc<AtomicBool>` completion flags for direct scanout frames.
+	consumed_flag_pool: Vec<Arc<AtomicBool>>,
 	/// Maps wl_buffer ObjectIds to stable buffer indices for pixelforge's
 	/// dmabuf import cache. Keying by ObjectId is robust against protocols
 	/// that re-duplicate fds per commit (e.g. a Wayland client via
@@ -1194,6 +1196,7 @@ impl MoonshineCompositor {
 				window_metadata: HashMap::new(),
 				transient_children: std::collections::HashMap::new(),
 				held_scanout_buffers: Vec::new(),
+				consumed_flag_pool: Vec::new(),
 				scanout_buffer_map: std::collections::HashMap::new(),
 				scanout_next_index: BUFFER_POOL_SIZE,
 				last_scanout_buffer_desc: None,
@@ -2351,9 +2354,11 @@ impl MoonshineCompositor {
 
 		// A static scene can mean the producer is waiting for wl_buffer.release.
 		// Release completed holds and flush them before deciding to skip capture.
-		let tick = super::capture::prepare_capture(
+		let tick = super::capture::prepare_capture_recycling(
 			&mut self.held_scanout_buffers,
 			&mut self.scanout_buffer_map,
+			&mut self.consumed_flag_pool,
+			4,
 			self.screen_dirty,
 			self.last_frame_sent_at.elapsed(),
 			|| {
@@ -3121,7 +3126,10 @@ impl MoonshineCompositor {
 			idx
 		});
 
-		let consumed = Arc::new(AtomicBool::new(false));
+		let consumed = self
+			.consumed_flag_pool
+			.pop()
+			.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
 
 		let hdr_metadata = self
 			.color_management

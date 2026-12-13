@@ -540,6 +540,9 @@ pub(super) struct VideoReconfigureCommand {
 	pub applied: tokio::sync::oneshot::Sender<Result<(), ()>>,
 }
 
+// Almost every message on this small bounded channel is `Batch(ShardBatch)`;
+// keep it unboxed so video frames avoid a per-frame heap allocation.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum VideoPacketMessage {
 	Batch(ShardBatch),
 	Pause(tokio::sync::oneshot::Sender<()>),

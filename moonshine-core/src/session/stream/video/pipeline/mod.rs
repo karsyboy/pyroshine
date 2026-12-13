@@ -557,11 +557,11 @@ enum ConsumerMessage {
 /// A PyroWave batch's transport completion, reported back to the encode
 /// thread (live-rate application, slow-send warnings). Statistics travel
 /// separately as [`FrameStats`].
-struct PyroWaveCompletion {
-	epoch: u64,
-	frame_number: u32,
-	rate_generation: Option<u64>,
-	send: std::time::Duration,
+pub(super) struct PyroWaveCompletion {
+	pub(super) epoch: u64,
+	pub(super) frame_number: u32,
+	pub(super) rate_generation: Option<u64>,
+	pub(super) send: std::time::Duration,
 }
 
 /// Prepared PyroWave data shards handed to the packetization consumer so
@@ -786,30 +786,17 @@ async fn run_pyrowave_packet_consumer(
 			vrr_capture: target.vrr_capture,
 			capture_origin: target.capture_origin,
 		};
-		let completion_stats = stats.clone();
-		let completion_stats_tx = stats_tx.clone();
-		let completion_tx = completion_tx.clone();
-		let completion_epoch = target.epoch;
-		let rate_generation = target.rate_generation;
 		let created_at = target.created_at;
-		shards.observe_completion(move |completion| {
-			let mut stats = completion_stats;
-			let started = completion.send_started_at.unwrap_or(completion.finished_at);
-			stats.enqueue = started.saturating_duration_since(packetized);
-			stats.send = completion.finished_at.saturating_duration_since(started);
-			stats.total = completion.finished_at.saturating_duration_since(created_at);
-			stats.wire_bytes = completion.outcome.submitted_payload_bytes;
-			stats.packet_count = completion.outcome.submitted_datagrams;
-			stats.attempted_packet_count = completion.outcome.attempted_datagrams;
-			stats.failed_packet_count = completion.outcome.failed_datagrams;
-			stats.discarded_packet_count = packet_count.saturating_sub(stats.packet_count + stats.failed_packet_count);
-			let _ = completion_tx.try_send(PyroWaveCompletion {
-				epoch: completion_epoch,
-				frame_number,
-				rate_generation,
-				send: stats.send,
-			});
-			let _ = completion_stats_tx.send(stats);
+		shards.set_observer(super::shard_batch::BatchObserver::PyroWave {
+			stats: stats.clone(),
+			stats_tx: stats_tx.clone(),
+			completion_tx: completion_tx.clone(),
+			epoch: target.epoch,
+			frame_number,
+			rate_generation: target.rate_generation,
+			packet_count,
+			packetized,
+			created_at,
 		});
 		if packet_tx.send(VideoPacketMessage::Batch(shards)).await.is_err() {
 			return Err("video packet channel closed".to_string());
@@ -1141,25 +1128,13 @@ async fn run_packet_consumer(
 			vrr_capture,
 			capture_origin,
 		};
-		let completion_stats_tx = stats_tx.clone();
-		let completion_idr_tx = idr_tx.clone();
-		shards.observe_completion(move |completion| {
-			let mut stats = completion_stats;
-			let started = completion.send_started_at.unwrap_or(completion.finished_at);
-			stats.enqueue = started.saturating_duration_since(t_packetized);
-			stats.send = completion.finished_at.saturating_duration_since(started);
-			stats.total = completion
-				.finished_at
-				.saturating_duration_since(frame_context.created_at);
-			stats.wire_bytes = completion.outcome.submitted_payload_bytes;
-			stats.packet_count = completion.outcome.submitted_datagrams;
-			stats.attempted_packet_count = completion.outcome.attempted_datagrams;
-			stats.failed_packet_count = completion.outcome.failed_datagrams;
-			stats.discarded_packet_count = packet_count.saturating_sub(stats.packet_count + stats.failed_packet_count);
-			if completion.disposition == super::shard_batch::CompletionDisposition::Failed {
-				let _ = completion_idr_tx.send(());
-			}
-			let _ = completion_stats_tx.send(stats);
+		shards.set_observer(super::shard_batch::BatchObserver::Conventional {
+			stats: completion_stats,
+			stats_tx: stats_tx.clone(),
+			idr_tx: idr_tx.clone(),
+			packet_count,
+			packetized: t_packetized,
+			created_at: frame_context.created_at,
 		});
 		if packet_tx.send(VideoPacketMessage::Batch(shards)).await.is_err() {
 			tracing::debug!("Couldn't send packet batch, video packet channel closed.");
