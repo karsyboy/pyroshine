@@ -327,10 +327,6 @@ impl ImportableModifiers {
 		self.0.len()
 	}
 
-	pub(crate) fn iter(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
-		self.0.iter().copied()
-	}
-
 	/// The importable modifiers of `fourcc`, in the driver's order.
 	pub(crate) fn modifiers(&self, fourcc: u32) -> Vec<u64> {
 		self.0
