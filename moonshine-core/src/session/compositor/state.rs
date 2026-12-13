@@ -11,15 +11,17 @@ use smithay::reexports::wayland_server::Resource;
 use smithay::wayland::seat::WaylandFocus;
 
 use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf};
-use smithay::backend::allocator::gbm::GbmAllocator;
-use smithay::backend::allocator::{Allocator, Buffer, Fourcc, Modifier};
+use smithay::backend::allocator::format::FormatSet;
+use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
+use smithay::backend::allocator::{Allocator, Buffer, Format, Fourcc, Modifier};
+use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement, RescaleRenderElement};
 use smithay::backend::renderer::element::{AsRenderElements, Element, Id, RenderElement};
-use smithay::backend::renderer::gles::{GlesError, GlesFrame, GlesRenderer, GlesTexProgram};
+use smithay::backend::renderer::gles::{Capability, GlesError, GlesFrame, GlesRenderer, GlesTexProgram};
 use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions, with_renderer_surface_state};
-use smithay::backend::renderer::{Bind, BufferType, ImportDma, Renderer};
+use smithay::backend::renderer::{Bind, BufferType, Renderer};
 use smithay::desktop::space::SpaceRenderElements;
 use smithay::desktop::utils::{OutputPresentationFeedback, take_presentation_feedback_surface_tree};
 use std::collections::HashMap;
@@ -349,6 +351,14 @@ impl SceneRenderList {
 	}
 }
 
+/// Lazily initialized GBM/EGL/GLES resources for composited fallback frames.
+/// Direct-scanout sessions never allocate or load Mesa's Gallium/EGL stack.
+pub(super) struct CompositorGl {
+	pub(super) allocator: GbmAllocator<std::fs::File>,
+	pub(super) renderer: GlesRenderer,
+	pub(super) color_shaders: super::color_render::ColorShaders,
+}
+
 /// Central compositor state for Moonshine's headless compositor.
 ///
 /// Runs on a dedicated calloop thread. All Smithay delegate_*! macros
@@ -373,9 +383,8 @@ pub(crate) struct MoonshineCompositor {
 	// -- Rendering --
 	pub output: Output,
 	pub damage_tracker: OutputDamageTracker,
-	pub allocator: GbmAllocator<std::fs::File>,
-	pub renderer: GlesRenderer,
-	color_shaders: super::color_render::ColorShaders,
+	render_fd: std::fs::File,
+	pub(super) gl: Option<CompositorGl>,
 
 	// -- DMA-BUF --
 	pub dmabuf_state: DmabufState,
@@ -506,7 +515,7 @@ pub(crate) struct MoonshineCompositor {
 	sdr_render_format: (Fourcc, Vec<Modifier>),
 	hdr_render_format: Option<(Fourcc, Vec<Modifier>)>,
 	/// Client DMA-BUFs the encoders can read in place (direct export, layers).
-	importable: crate::gpu::ImportableModifiers,
+	pub(super) importable: crate::gpu::ImportableModifiers,
 
 	// -- Buffer pool --
 	/// Capture slots at fixed indices (damage tracking keys on the index);
@@ -843,16 +852,22 @@ impl MoonshineCompositor {
 			self.sdr_render_format.clone()
 		};
 		if self.width != width || self.height != height || self.render_fourcc != desired_fourcc {
-			// One slot proves the new mode is importable before it is applied;
-			// composition allocates the others when it needs them.
-			let first = allocate_capture_slot(
-				&mut self.allocator,
-				&self.importable,
-				(width, height),
-				desired_fourcc,
-				&desired_modifiers,
-			)?;
-			let retired = std::mem::replace(&mut self.buffer_pool, [Some(first), None, None]);
+			// If GBM/GLES is already initialized, allocate one slot to prove the
+			// new mode is importable before switching; otherwise stay lazy until
+			// composition is actually needed.
+			let new_pool = if let Some(gl) = self.gl.as_mut() {
+				let first = allocate_capture_slot(
+					&mut gl.allocator,
+					&self.importable,
+					(width, height),
+					desired_fourcc,
+					&desired_modifiers,
+				)?;
+				[Some(first), None, None]
+			} else {
+				[None, None, None]
+			};
+			let retired = std::mem::replace(&mut self.buffer_pool, new_pool);
 			let retired: Vec<_> = retired.into_iter().flatten().collect();
 			if !retired.is_empty() {
 				self.retired_buffer_pools.push(retired);
@@ -894,9 +909,7 @@ impl MoonshineCompositor {
 		handle: LoopHandle<'static, Self>,
 		output: Output,
 		damage_tracker: OutputDamageTracker,
-		mut allocator: GbmAllocator<std::fs::File>,
-		renderer: GlesRenderer,
-		color_shaders: super::color_render::ColorShaders,
+		render_fd: std::fs::File,
 		frame_tx: super::admission::CaptureSender,
 		foreground_tx: tokio::sync::watch::Sender<Option<moonshine_management::dto::ForegroundApplication>>,
 		width: u32,
@@ -1004,11 +1017,17 @@ impl MoonshineCompositor {
 		let initial_cursor_position =
 			Point::from((logical_output_size.w as f64 / 2.0, logical_output_size.h as f64 / 2.0));
 
-		// Advertise wp_linux_dmabuf_v1 (version 6 with device feedback) so
-		// Vulkan WSI and other GPU clients can create DMA-BUF-backed
-		// wl_buffer objects. NVIDIA's Vulkan WSI requires the feedback
-		// protocol to know which device to allocate on.
-		let dmabuf_formats = renderer.dmabuf_formats();
+		// Advertise wp_linux_dmabuf_v1 (version 6 with device feedback) from
+		// Vulkan-importable modifiers without opening EGL/Gallium up front.
+		let dmabuf_formats: FormatSet = importable
+			.iter()
+			.filter_map(|(fourcc, modifier)| {
+				Fourcc::try_from(fourcc).ok().map(|code| Format {
+					code,
+					modifier: Modifier::from(modifier),
+				})
+			})
+			.collect();
 
 		let render_node_dev = std::fs::metadata(render_node)
 			.map(|m| {
@@ -1030,17 +1049,9 @@ impl MoonshineCompositor {
 
 		let initial_refresh_interval = refresh_interval_for(output.current_mode());
 
-		// One capture slot proves at startup that the encoders import what GLES
-		// renders; composition allocates the rest on demand.
-		let first_slot = allocate_capture_slot(
-			&mut allocator,
-			&importable,
-			(width, height),
-			render_fourcc,
-			&render_modifiers,
-		)?;
-		let buffer_pool = [Some(first_slot), None, None];
-		tracing::debug!("Allocated the first GBM capture buffer.");
+		// Capture buffers and GBM/EGL/GLES are allocated lazily on the first
+		// composited frame; direct-scanout gaming uses zero GBM slots.
+		let buffer_pool = [None, None, None];
 
 		// Native color descriptions remain available for SDR sessions too.
 		let color_management = Some(super::color_management::ColorManagementState::new(&display_handle, hdr));
@@ -1059,9 +1070,8 @@ impl MoonshineCompositor {
 				single_pixel_buffer_state,
 				output,
 				damage_tracker,
-				allocator,
-				renderer,
-				color_shaders,
+				render_fd,
+				gl: None,
 				dmabuf_state,
 				dmabuf_global,
 				frame_tx,
@@ -2146,10 +2156,91 @@ impl MoonshineCompositor {
 		true
 	}
 
+	/// Initialize GBM, EGL, GLES and color shaders on demand for the first
+	/// composited frame, narrowing render modifiers to EGL-renderable ones.
+	fn ensure_gl(&mut self) -> Result<(), String> {
+		if self.gl.is_some() {
+			return Ok(());
+		}
+		let render_fd_alloc = self
+			.render_fd
+			.try_clone()
+			.map_err(|e| format!("Failed to clone render node handle for GBM: {e}"))?;
+		let render_fd_egl = self
+			.render_fd
+			.try_clone()
+			.map_err(|e| format!("Failed to clone render node handle for EGL: {e}"))?;
+		let gbm_device_alloc =
+			GbmDevice::new(render_fd_alloc).map_err(|e| format!("Failed to create GBM device for allocator: {e}"))?;
+		let allocator = GbmAllocator::new(gbm_device_alloc, GbmBufferFlags::RENDERING);
+		let gbm_device_egl =
+			GbmDevice::new(render_fd_egl).map_err(|e| format!("Failed to create GBM device for EGL: {e}"))?;
+		// SAFETY: `egl_display` takes ownership of `gbm_device_egl` and lives as
+		// long as the `GlesRenderer` created from it.
+		let egl_display =
+			unsafe { EGLDisplay::new(gbm_device_egl) }.map_err(|e| format!("Failed to create EGL display: {e}"))?;
+		let egl_context = EGLContext::new(&egl_display).map_err(|e| format!("Failed to create EGL context: {e}"))?;
+		// SAFETY: single non-shared EGL context on the compositor thread.
+		let capabilities = unsafe { GlesRenderer::supported_capabilities(&egl_context) }
+			.map_err(|e| format!("Failed to query renderer capabilities: {e}"))?;
+		let capabilities = capabilities.into_iter().filter(|c| *c != Capability::Fencing);
+		let mut renderer = unsafe { GlesRenderer::with_capabilities(egl_context, capabilities) }
+			.map_err(|e| format!("Failed to create GLES renderer: {e}"))?;
+		let render_formats = renderer.egl_context().dmabuf_render_formats();
+		let select_format = |preferred_fourccs: &[Fourcc]| {
+			preferred_fourccs.iter().find_map(|&fourcc| {
+				let modifiers: Vec<Modifier> = render_formats
+					.iter()
+					.filter(|f| f.code == fourcc && self.importable.contains(fourcc as u32, u64::from(f.modifier)))
+					.map(|f| f.modifier)
+					.collect();
+				if modifiers.is_empty() {
+					None
+				} else {
+					Some((fourcc, modifiers))
+				}
+			})
+		};
+		if let Some(sdr) = select_format(&[Fourcc::Abgr8888, Fourcc::Xbgr8888, Fourcc::Argb8888, Fourcc::Xrgb8888]) {
+			self.sdr_render_format = sdr;
+		}
+		if self.hdr_render_format.is_some() {
+			self.hdr_render_format = select_format(&[Fourcc::Abgr16161616f, Fourcc::Abgr2101010]);
+		}
+		let (fourcc, modifiers) = if self.hdr {
+			self.hdr_render_format
+				.clone()
+				.unwrap_or_else(|| self.sdr_render_format.clone())
+		} else {
+			self.sdr_render_format.clone()
+		};
+		self.render_fourcc = fourcc;
+		self.render_modifiers = modifiers;
+		let color_shaders = super::color_render::ColorShaders::new(&mut renderer)
+			.map_err(|e| format!("Failed to compile scene color shaders: {e}"))?;
+		tracing::debug!(
+			fourcc = ?self.render_fourcc,
+			modifiers = self.render_modifiers.len(),
+			"Initialized lazy GLES/GBM renderer for composited capture"
+		);
+		self.gl = Some(CompositorGl {
+			allocator,
+			renderer,
+			color_shaders,
+		});
+		Ok(())
+	}
+
 	/// The lowest free capture slot, allocating one if every allocated slot is
 	/// still read by the encoder. Reusing the lowest slot keeps damage-tracked
 	/// redraws small and lets the others fall idle and be released.
 	fn acquire_capture_slot(&mut self) -> Option<usize> {
+		if let Err(error) = self.ensure_gl() {
+			if !std::mem::replace(&mut self.capture_slot_failed, true) {
+				tracing::warn!(%error, "Skipping composited captures until GLES/GBM initializes");
+			}
+			return None;
+		}
 		if let Some(idx) = self
 			.buffer_pool
 			.iter()
@@ -2161,8 +2252,9 @@ impl MoonshineCompositor {
 			tracing::trace!("Every capture buffer is still in use by the encoder, skipping frame");
 			return None;
 		};
+		let gl = self.gl.as_mut().expect("GL initialized by ensure_gl");
 		match allocate_capture_slot(
-			&mut self.allocator,
+			&mut gl.allocator,
 			&self.importable,
 			(self.width, self.height),
 			self.render_fourcc,
@@ -2205,15 +2297,19 @@ impl MoonshineCompositor {
 		// The previous composited frame's callbacks precede this capture's.
 		self.finish_deferred_presentation();
 		let send_callbacks = self.callbacks_due(send_callbacks);
-		if self.log_stats && self.gpu_timer.has_pending() {
-			self.gpu_timer.poll(&mut self.renderer);
-		}
-		// Runs on the tick after the destroy request, once Smithay has dropped
-		// the buffer's `Dmabuf`; only entries whose `Dmabuf` is gone are freed.
-		if std::mem::take(&mut self.gles_cache_stale)
-			&& let Err(error) = self.renderer.cleanup_texture_cache()
-		{
-			tracing::warn!(%error, "Failed to release destroyed client buffers from the GLES import cache");
+		if let Some(gl) = self.gl.as_mut() {
+			if self.log_stats && self.gpu_timer.has_pending() {
+				self.gpu_timer.poll(&mut gl.renderer);
+			}
+			// Runs on the tick after the destroy request, once Smithay has dropped
+			// the buffer's `Dmabuf`; only entries whose `Dmabuf` is gone are freed.
+			if std::mem::take(&mut self.gles_cache_stale)
+				&& let Err(error) = gl.renderer.cleanup_texture_cache()
+			{
+				tracing::warn!(%error, "Failed to release destroyed client buffers from the GLES import cache");
+			}
+		} else {
+			self.gles_cache_stale = false;
 		}
 		self.retired_buffer_pools
 			.retain(|pool| !pool.iter().all(|slot| slot.consumed.load(Ordering::Acquire)));
@@ -2549,10 +2645,11 @@ impl MoonshineCompositor {
 
 		// Select the sampler filter for this frame (linear by default).
 		let filter = self.upscale_filter;
-		if let Err(e) = self.renderer.upscale_filter(filter) {
+		let gl = self.gl.as_mut().expect("GL initialized by acquire_capture_slot");
+		if let Err(e) = gl.renderer.upscale_filter(filter) {
 			tracing::debug!("Failed to set upscale filter: {e}");
 		}
-		if let Err(e) = self.renderer.downscale_filter(filter) {
+		if let Err(e) = gl.renderer.downscale_filter(filter) {
 			tracing::debug!("Failed to set downscale filter: {e}");
 		}
 
@@ -2564,16 +2661,16 @@ impl MoonshineCompositor {
 			.unwrap_or(CursorImageStatus::Hidden);
 
 		if self.log_stats {
-			self.gpu_timer.begin(&mut self.renderer);
+			self.gpu_timer.begin(&mut gl.renderer);
 		}
 		// Bind the pre-allocated Dmabuf as a render target.
-		let mut framebuffer = match self
+		let mut framebuffer = match gl
 			.renderer
 			.bind(&mut self.buffer_pool[idx].as_mut().expect("acquired capture slot").dmabuf)
 		{
 			Ok(fb) => fb,
 			Err(e) => {
-				self.gpu_timer.end(&mut self.renderer);
+				self.gpu_timer.end(&mut gl.renderer);
 				tracing::error!("Failed to bind Dmabuf for rendering: {e}");
 				consumed.store(true, Ordering::Release);
 				return;
@@ -2598,7 +2695,7 @@ impl MoonshineCompositor {
 		let scale = smithay::utils::Scale::from(self.output.current_scale().fractional_scale());
 		let cursor_pos = self.cursor_position;
 		let cursor_elements: Vec<OutputRenderElements> = self.pointer_element.render_elements(
-			&mut self.renderer,
+			&mut gl.renderer,
 			(cursor_pos - cursor_hotspot.to_f64()).to_physical(scale).to_i32_round(),
 			scale,
 			1.0,
@@ -2632,7 +2729,7 @@ impl MoonshineCompositor {
 			let mut elements: Vec<(OutputRenderElements, Option<SceneTransform>)> =
 				cursor_elements.into_iter().map(|e| (e, cursor_transform)).collect();
 			Self::scene_render_elements(
-				&mut self.renderer,
+				&mut gl.renderer,
 				&self.space,
 				&self.output,
 				layers,
@@ -2649,7 +2746,7 @@ impl MoonshineCompositor {
 		} else {
 			let mut elements: Vec<OutputRenderElements> = cursor_elements;
 			Self::scene_render_elements(
-				&mut self.renderer,
+				&mut gl.renderer,
 				&self.space,
 				&self.output,
 				layers,
@@ -2692,7 +2789,7 @@ impl MoonshineCompositor {
 				.as_ref()
 				.map(|cm| cm.element_encoding(element.id()))
 				.unwrap_or(0);
-			let program = self.color_shaders.program(source, exported_frame.color_space);
+			let program = gl.color_shaders.program(source, exported_frame.color_space);
 			match element {
 				OutputRenderElements::Space(_, p) | OutputRenderElements::Pointer(_, p) => *p = program,
 			}
@@ -2723,7 +2820,7 @@ impl MoonshineCompositor {
 				// The relocation wrapper does not offset damage regions, so redraw
 				// the whole output while a scale/offset transform is active.
 				self.damage_tracker.render_output(
-					&mut self.renderer,
+					&mut gl.renderer,
 					&mut framebuffer,
 					0,
 					&scaled,
@@ -2732,7 +2829,7 @@ impl MoonshineCompositor {
 			},
 			SceneRenderList::Unscaled(elements) => {
 				self.damage_tracker.render_output(
-					&mut self.renderer,
+					&mut gl.renderer,
 					&mut framebuffer,
 					buffer_age,
 					&elements,
@@ -2752,7 +2849,7 @@ impl MoonshineCompositor {
 			},
 			Err(e) => {
 				drop(framebuffer);
-				self.gpu_timer.end(&mut self.renderer);
+				self.gpu_timer.end(&mut gl.renderer);
 				tracing::error!("Failed to render output: {e}; stopping capture");
 				// A partial submission may still write this buffer.
 				self.capture_failed = true;
@@ -2762,7 +2859,7 @@ impl MoonshineCompositor {
 
 		// Drop framebuffer before sending, to release the mutable borrow on dmabuf.
 		drop(framebuffer);
-		self.gpu_timer.end(&mut self.renderer);
+		self.gpu_timer.end(&mut gl.renderer);
 
 		// The encoder must not read the buffer before the render completed
 		// (`finish()` only flushes the GL commands). Hand it the render's
@@ -3412,7 +3509,9 @@ impl MoonshineCompositor {
 	/// source dispatches into it until it observes the WM connection close in
 	/// [`Self::terminate_xwayland`].
 	pub fn shutdown_session_processes(&mut self) {
-		self.gpu_timer.destroy(&mut self.renderer);
+		if let Some(gl) = self.gl.as_mut() {
+			self.gpu_timer.destroy(&mut gl.renderer);
+		}
 		if let Some(token) = self.wayland_socket_token.take() {
 			self.handle.remove(token);
 			tracing::debug!(wayland_display = %self.wayland_display, "Removed Wayland listening socket source");

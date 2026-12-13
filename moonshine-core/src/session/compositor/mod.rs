@@ -28,11 +28,8 @@ use std::sync::mpsc;
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
-use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::{Fourcc, Modifier};
-use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::renderer::damage::OutputDamageTracker;
-use smithay::backend::renderer::gles::{Capability, GlesRenderer};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::calloop::EventLoop;
 use smithay::utils::Transform;
@@ -499,58 +496,17 @@ fn run_compositor(
 	let importable = crate::gpu::ImportableModifiers::query(&capture_context);
 	frame_tx.set_context(capture_context);
 
-	// Clone the file handle for the EGL display's GBM device.
-	// GbmDevice takes ownership of the file, so we need a separate handle.
-	let render_fd_egl = render_fd_alloc
-		.try_clone()
-		.map_err(|e| format!("Failed to clone render node handle: {e}"))?;
-
-	// Initialize GBM.
-	let gbm_device_alloc =
-		GbmDevice::new(render_fd_alloc).map_err(|e| format!("Failed to create GBM device for allocator: {e}"))?;
-	let gbm_allocator = GbmAllocator::new(gbm_device_alloc, GbmBufferFlags::RENDERING);
-
-	// Initialize EGL + GLES renderer.
-	let gbm_device_egl =
-		GbmDevice::new(render_fd_egl).map_err(|e| format!("Failed to create GBM device for EGL: {e}"))?;
-	let egl_display =
-		unsafe { EGLDisplay::new(gbm_device_egl) }.map_err(|e| format!("Failed to create EGL display: {e}"))?;
-	let egl_context = EGLContext::new(&egl_display).map_err(|e| format!("Failed to create EGL context: {e}"))?;
-
-	// Use all supported capabilities except per-texture Fencing.
-	// Moonshine renders with a single non-shared EGL context and the
-	// frame-level EGLFence (ExportFence) already ensures all GPU work is
-	// complete before the DMA-BUF is handed to Vulkan.  Per-texture read
-	// fences are redundant here and DMA-BUF implicit sync protects client
-	// buffer reuse.  Removing them saves ~3% compositor-thread CPU
-	// (TextureSync::update_read overhead).
-	let capabilities = unsafe { GlesRenderer::supported_capabilities(&egl_context) }
-		.map_err(|e| format!("Failed to query renderer capabilities: {e}"))?;
-	let capabilities = capabilities.into_iter().filter(|c| *c != Capability::Fencing);
-	let mut renderer = unsafe { GlesRenderer::with_capabilities(egl_context, capabilities) }
-		.map_err(|e| format!("Failed to create GLES renderer: {e}"))?;
-
-	// Query the EGL display for formats that can be used as render targets.
-	let render_formats = renderer.egl_context().dmabuf_render_formats();
-	tracing::debug!("Supported DMA-BUF render formats: {}", render_formats.iter().count());
-
-	// Select preferred render format based on HDR mode.
-	// HDR: prefer FP16 > 10-bit > 8-bit ABGR. FP16 is required for scRGB
-	// (EXTENDED_SRGB_LINEAR) content whose HDR highlights carry values > 1.0 that a
-	// 10-bit UNORM render buffer would clamp at composite time; it also holds
-	// BT.2020+PQ content (values in [0,1]) losslessly for the passthrough path.
-	// SDR: prefer 8-bit ABGR/XBGR to match Vulkan WSI and avoid GL R↔B channel swaps.
-	// Vulkan WSI on Wayland defaults to XBGR/ABGR formats, so using ARGB causes
-	// GL to incorrectly swap red/blue channels during blit operations.
-	// Capture buffers are rendered by GLES and read by the encoders' Vulkan
-	// device, so only modifiers both support are usable (see
-	// `gpu::ImportableModifiers`).
+	// Select preferred render format from Vulkan-importable modifiers without
+	// opening GBM/EGL/GLES up front. Direct-scanout sessions never composite
+	// and avoid mapping Mesa Gallium/EGL and its background threads; if a frame
+	// later falls back to composition, `MoonshineCompositor::ensure_gl` opens
+	// GBM/EGL lazily and intersects these modifiers with EGL render formats.
 	let select_format = |preferred_fourccs: &[Fourcc]| {
 		preferred_fourccs.iter().find_map(|&fourcc| {
-			let modifiers: Vec<Modifier> = render_formats
-				.iter()
-				.filter(|f| f.code == fourcc && importable.contains(fourcc as u32, u64::from(f.modifier)))
-				.map(|f| f.modifier)
+			let modifiers: Vec<Modifier> = importable
+				.modifiers(fourcc as u32)
+				.into_iter()
+				.map(Modifier::from)
 				.collect();
 			if modifiers.is_empty() {
 				None
@@ -562,9 +518,7 @@ fn run_compositor(
 	let sdr_render_format = select_format(&[Fourcc::Abgr8888, Fourcc::Xbgr8888, Fourcc::Argb8888, Fourcc::Xrgb8888])
 		.ok_or_else(|| {
 			format!(
-				"No 8-bit RGB DMA-BUF format is both renderable by EGL and importable by Vulkan \
-				 ({} EGL render formats, {} Vulkan-importable format modifiers)",
-				render_formats.iter().count(),
+				"No 8-bit RGB DMA-BUF format is importable by Vulkan ({} Vulkan-importable format modifiers)",
 				importable.len()
 			)
 		})?;
@@ -650,20 +604,15 @@ fn run_compositor(
 	// Create the damage tracker for this output.
 	let damage_tracker = OutputDamageTracker::from_output(&output);
 
-	// Compile scene color transforms once; direct export never invokes them.
-	let color_shaders = color_render::ColorShaders::new(&mut renderer)
-		.map_err(|e| format!("Failed to compile scene color shaders: {e}"))?;
-
-	// Build the compositor state.
+	// Build the compositor state. GBM/EGL/GLES and color shaders are created
+	// lazily on the first composited frame so direct scanout stays off Gallium.
 	let (mut state, display) = MoonshineCompositor::new(
 		display,
 		display_handle.clone(),
 		event_loop.handle(),
 		output,
 		damage_tracker,
-		gbm_allocator,
-		renderer,
-		color_shaders,
+		render_fd_alloc,
 		frame_tx,
 		foreground_tx,
 		context.width,

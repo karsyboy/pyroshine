@@ -2672,7 +2672,12 @@ impl DmabufHandler for MoonshineCompositor {
 			render_fourcc = format!("0x{:08X} ({:?})", self.render_fourcc as u32, self.render_fourcc),
 			"Client DMA-BUF import"
 		);
-		if self.renderer.import_dmabuf(&dmabuf, None).is_ok() {
+		let imported = if let Some(gl) = self.gl.as_mut() {
+			gl.renderer.import_dmabuf(&dmabuf, None).is_ok()
+		} else {
+			dmabuf.num_planes() > 0 && self.importable.contains(format.code as u32, u64::from(format.modifier))
+		};
+		if imported {
 			tracing::debug!("DMA-BUF import successful");
 			let _ = notifier.successful::<MoonshineCompositor>();
 		} else {
