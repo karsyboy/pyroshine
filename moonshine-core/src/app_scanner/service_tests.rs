@@ -298,6 +298,7 @@ async fn half_written_heroic_libraries_keep_their_games() {
 		],
 		pre_command: vec![],
 		post_command: vec![],
+		prep_command: vec![],
 		stdout: None,
 		stderr: None,
 		launch_timeout_secs: 2,

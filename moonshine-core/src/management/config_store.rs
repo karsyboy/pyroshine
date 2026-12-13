@@ -576,10 +576,28 @@ fn merge_list(
 				.unwrap_or_default()
 		});
 		// Keep the list where it was in the file, in its new order.
-		table.set_position(first_position.map(|position| position + index as isize));
+		set_entry_position(&mut table, first_position.map(|position| position + index as isize));
 		tables.push(table);
 	}
 	document.insert(key, Item::ArrayOfTables(tables));
+}
+
+/// Keep a list entry and its nested tables together when reordering it.
+/// In particular, a prep_command array of tables belongs to the preceding
+/// application/scanner, and must not retain an old independent document position.
+fn set_entry_position(table: &mut Table, position: Option<isize>) {
+	table.set_position(position);
+	for (_, item) in table.iter_mut() {
+		match item {
+			Item::Table(child) => set_entry_position(child, position),
+			Item::ArrayOfTables(children) => {
+				for child in children.iter_mut() {
+					set_entry_position(child, position);
+				}
+			},
+			_ => {},
+		}
+	}
 }
 
 /// Whether the daemon can replace the file, and why not.
@@ -774,6 +792,39 @@ pre_command = [["/usr/bin/true", "--flag with space"]]
 		let reread = config_json(&parse(text).unwrap());
 		assert_eq!(reread[APPLICATIONS][2]["command"][2], "echo \"quoted\" && exit 0");
 		assert_eq!(reread[APPLICATIONS][0]["output_scale"], 1.5);
+	}
+
+	#[test]
+	fn prep_commands_survive_config_edits_and_reordering() {
+		let prepared = edit(COMMENTED, |values| {
+			values[APPLICATIONS][0]["prep_command"] = json!([{"do": ["/bin/true"], "undo": []}]);
+			values[APPLICATIONS][1]["prep_command"] = json!([{"do": [], "undo": ["/bin/true", ""]}]);
+			values[APPLICATIONS][1]["env"] = json!({"TEST": "Plasma"});
+			values[SCANNERS] = json!([{
+				"type": "lutris", "command": ["/usr/bin/lutris", "lutris:rungame/{slug}"],
+				"prep_command": [{"do": ["/bin/true"], "undo": ["/bin/false"]}]
+			}]);
+		})
+		.unwrap();
+		let reordered = edit(&prepared.text, |values| {
+			values[APPLICATIONS].as_array_mut().unwrap().swap(0, 1);
+			values[APPLICATIONS][0]["launch_timeout_secs"] = json!(5);
+		})
+		.unwrap();
+		let values = config_json(&parse(&reordered.text).unwrap());
+		assert_eq!(
+			values[APPLICATIONS][0]["prep_command"],
+			json!([{"do": [], "undo": ["/bin/true", ""]}])
+		);
+		assert_eq!(
+			values[APPLICATIONS][1]["prep_command"],
+			json!([{"do": ["/bin/true"], "undo": []}])
+		);
+		assert_eq!(values[APPLICATIONS][0]["env"]["TEST"], "Plasma");
+		assert_eq!(
+			values[SCANNERS][0]["prep_command"],
+			json!([{"do": ["/bin/true"], "undo": ["/bin/false"]}])
+		);
 	}
 
 	#[test]

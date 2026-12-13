@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::watch::{Filter, WatchTarget};
 use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for};
-use crate::session::application::ApplicationConfig;
+use crate::session::application::{ApplicationConfig, PrepCommand};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BottlesApplicationScannerConfig {
@@ -44,6 +44,10 @@ pub struct BottlesApplicationScannerConfig {
 	/// Commands to run after each scanned application's session ends.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub post_command: Vec<Vec<String>>,
+
+	/// Paired host preparation and rollback for each discovered application.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub prep_command: Vec<PrepCommand>,
 
 	/// systemd StandardOutput value for launched applications.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -495,6 +499,7 @@ fn build_application(config: &BottlesApplicationScannerConfig, title: &str, comm
 		mode: crate::session::application::SessionMode::Game,
 		pre_command: config.pre_command.clone(),
 		post_command: config.post_command.clone(),
+		prep_command: config.prep_command.clone(),
 		command,
 		output_scale: None,
 		working_directory: None,
@@ -566,6 +571,7 @@ mod tests {
 			],
 			pre_command: vec![],
 			post_command: vec![],
+			prep_command: vec![],
 			stdout: None,
 			stderr: None,
 			launch_timeout_secs: 2,

@@ -337,6 +337,15 @@ fn launch_fields(section: &str, scanner: bool) -> Vec<FieldSpec> {
 		.advanced()
 		.0,
 		Field::new(
+			"prep_command",
+			section,
+			"Preparation (Do / Undo)",
+			"Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+			FieldKind::PrepCommandList,
+		)
+		.advanced()
+		.0,
+		Field::new(
 			"stdout",
 			section,
 			"Standard output",
@@ -1415,6 +1424,7 @@ pub(crate) mod tests {
 		let launch = json!({
 			"pre_command": [["/usr/bin/true"]],
 			"post_command": [["/usr/bin/true"]],
+			"prep_command": [{"do": ["/usr/bin/true"], "undo": []}],
 			"stdout": "journal",
 			"stderr": "journal",
 			"launch_timeout_secs": 5,

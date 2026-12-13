@@ -440,14 +440,15 @@ retains the NVIDIA/AMD/other preference and stable node sorting.
 | --- | --- | --- |
 | `title` | string, required | Application name shown to clients. Also used to derive its ID, so keep titles distinct and stable. A discovered game with the same title (ignoring case) is replaced by this entry, which lets you override its command or box art. |
 | `command` | array of strings, required for Game Mode | Executable followed by arguments. Use a nonempty array and an absolute executable path. |
-| `working_directory` | optional path string, unset | Directory the application starts in, for a game that loads its data relative to where it runs. `~` and environment variables are expanded; the result must be an absolute path to an existing directory, or the launch fails. `pre_command` and `post_command` run there too. Unset starts in your home directory. |
+| `working_directory` | optional path string, unset | Directory the application starts in, for a game that loads its data relative to where it runs. `~` and environment variables are expanded; the result must be an absolute path to an existing directory, or the launch fails. `pre_command`, `prep_command` and `post_command` run there too. Unset starts in your home directory. |
 | `boxart` | optional path string, unset | Local cover image (PNG, JPEG, WebP, BMP or ICO). Missing art is resolved from an icon named like the title when possible. |
 | `output_scale` | optional number, effective `1.0` | Wayland output scale for this application. Finite values from `0.25` through `8.0` are accepted; other values fall back to `1.0`. The physical video resolution stays at the client's requested size. |
 | `pre_command` | array of command arrays, `[]` | Run in order on the host, outside the sandbox, before the application starts, with its environment and working directory. A failed command, or one still running after 90 seconds, stops the launch. They can see and stop your desktop's processes (for example a desktop Steam). Every entry must name an executable found in `PATH` (or an absolute path); otherwise the launch fails and the log names the entry (for example `pre_command[1]`). |
 | `post_command` | array of command arrays, `[]` | Run in order on the host after the application's sandbox stopped, also after a failed launch. Useful for cleanup. The session waits for them before accepting another application or completing shutdown. Each has up to 90 seconds, within a shared 180-second cleanup budget (including termination and reaping). A failure is reported as incomplete teardown; remaining commands run within the budget unless the current command cannot be confirmed terminated. Resolved like `pre_command`; an unresolvable entry fails the launch rather than being skipped. |
-| `stdout` | optional string, effective `"null"` | Where the output goes, with systemd's `StandardOutput` names: `journal` (read it with `journalctl -t '<title>'`), `inherit` (Pyroshine's log), `file:/path`, `append:/path` or `truncate:/path`. The pre and post commands write there too. |
+| `prep_command` | array of `{ do = [...], undo = [...] }` tables, `[]` | Host preparation and paired rollback. Do runs after all legacy pre commands, in order; Undo of completed Do operations runs in reverse order before the legacy post commands. Either side may be omitted or empty. Both are validated before launch. The same per-command timeout applies, and Undo/post share the cleanup budget. |
+| `stdout` | optional string, effective `"null"` | Where the output goes, with systemd's `StandardOutput` names: `journal` (read it with `journalctl -t '<title>'`), `inherit` (Pyroshine's log), `file:/path`, `append:/path` or `truncate:/path`. The host preparation and cleanup commands write there too. |
 | `stderr` | optional string, effective `"null"` | Where the error output goes, with the same names. Set `journal` to capture errors; the sandbox's own errors go there too. |
-| `launch_timeout_secs` | nonnegative integer, `2` | An exit within this many seconds of the launch counts as a failed launch, which the client sees. The wait for `pre_command` is separate; HTTP/browser launch has a total 60-second wait, including preparation. |
+| `launch_timeout_secs` | nonnegative integer, `2` | An exit within this many seconds of the launch counts as a failed launch, which the client sees. The wait for host preparation is separate; HTTP/browser launch has a total 60-second wait, including preparation. |
 | `profile` | optional string, unset | Run the application with a home folder of its own, `~/.local/share/moonshine/profiles/<name>`, and a private `/tmp`, for example [a second Steam account](TIPS.md#use-another-steam-account-in-the-stream). Letters, digits, `_`, `-` and `.`, not starting with `.`. The folder is created at the first launch. |
 | `host_gamepads` | boolean, `false` | Also give the application the computer's own controllers. By default the sandbox shows it only the stream's gamepads. |
 | `env` | table of strings, `{}` | Extra environment variables for the application, for example `env = { COSMIC_BACKEND = "winit" }`. They override the variables Pyroshine sets (such as `DISPLAY` and the frame limiter's). Names use letters, digits and `_` and do not start with a digit. Support bundles keep the names and redact the values. |
@@ -477,7 +478,34 @@ Cleanup is not guaranteed after SIGKILL, a host crash or power loss. A
 nonzero pre still aborts launch; legacy post commands still run on failed launches
 that reached preparation, unless stopping the application or pre is unconfirmed.
 
-Applications and their host pre/post commands receive a snapshot of the original
+`prep_command` adds paired preparation without changing legacy pre/post behavior.
+The order is **pre → Do → application → Undo (reverse order) → post**. A failed
+Do aborts launch; only earlier successful Do operations are undone. An empty Do
+counts as completed once reached, so an Undo-only pair is valid. An empty Undo
+is a no-op. A failed Do is responsible for rolling back its own partial changes.
+Undo and post continue after ordinary failures within their shared 180-second
+budget, but not after unconfirmed termination of a command. An incomplete
+cleanup prevents a new session and is reported as a teardown failure. Both
+halves run as the service user, without an implicit shell or elevation option.
+The existing check for Steam already running on the host still uses the legacy
+`pre_command` exception; keep a pre command if you use it to close desktop Steam.
+
+For example, add this to an existing `[[application]]` (or use
+`[[application_scanner.prep_command]]` under a scanner). Both forms use the
+same argv vectors; the example script prints only supported variables:
+
+```toml
+[[application.prep_command]]
+do = ["/home/user/pyroshine/examples/application-hooks/print-environment.sh", "start"]
+undo = ["/home/user/pyroshine/examples/application-hooks/print-environment.sh", "stop"]
+```
+
+The Web UI's application and scanner editors expose **Preparation (Do / Undo)**
+under advanced launch settings, including pair ordering. As with other launch
+settings, saved changes require a service restart. Desktop Mode does not run
+these commands.
+
+Applications and their host pre/post and Do/Undo commands receive a snapshot of the original
 launch. These are runtime environment variables, not TOML fields:
 
 | Variable | Value |
@@ -574,7 +602,7 @@ removed and renamed games reach clients without a restart (see
 [`[library]`](#library)). Adding, removing or editing a scanner still requires
 a restart. Each entry requires `type`.
 
-All scanner types accept `pre_command`, `post_command`, `stdout`, `stderr`,
+All scanner types accept `pre_command`, `post_command`, `prep_command`, `stdout`, `stderr`,
 `launch_timeout_secs`, `env`, `profile` and the `frame_limit_*` overrides, with the same
 defaults and behavior as applications.
 Those values are copied to each discovered application. Scanners do not accept
@@ -591,7 +619,7 @@ Those values are copied to each discovered application. Scanners do not accept
 | `desktop` | `directories`: required array of path strings | No `command` field; uses the desktop entry's `Exec` | Recursively scan `.desktop` files in the supplied directories. |
 
 Scanner source paths support `~` and environment-variable expansion. Placeholder
-substitution applies to scanner `command` arguments, not pre/post-command hooks.
+substitution applies to scanner `command` arguments, not pre/post or Do/Undo hooks.
 Scanner launchers must be installed separately.
 
 The Steam scanner also reads `userdata/*/config/shortcuts.vdf` in the configured

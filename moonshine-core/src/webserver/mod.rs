@@ -1085,7 +1085,7 @@ impl Webserver {
 					),
 				)
 				.with_hint(
-					"A pre_command may be waiting for something; check the application's hooks and the service log.",
+					"A pre_command or prep_command may be waiting for something; check the application's hooks and the service log.",
 				);
 				return self.launch_failed(&application.title, &failure);
 			},

@@ -165,6 +165,19 @@ impl ApplicationScannerConfig {
 		}
 	}
 
+	/// Paired preparation commands applied to every discovered application.
+	pub fn prep_commands(&self) -> &[crate::session::application::PrepCommand] {
+		match self {
+			Self::Steam(config) => &config.prep_command,
+			Self::Desktop(config) => &config.prep_command,
+			Self::Lutris(config) => &config.prep_command,
+			Self::Heroic(config) => &config.prep_command,
+			Self::Epic(config) => &config.prep_command,
+			Self::Bottles(config) => &config.prep_command,
+			Self::Faugus(config) => &config.prep_command,
+		}
+	}
+
 	/// Extra environment variables applied to every discovered application.
 	pub fn env(&self) -> &std::collections::BTreeMap<String, String> {
 		match self {

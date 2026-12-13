@@ -193,6 +193,7 @@ impl Config {
 			let owner = format!("application '{}'", application.title);
 			application.frame_limit.validate(&owner)?;
 			crate::session::application::validate_environment(&application.env, &owner)?;
+			crate::session::application::validate_prep_commands(&application.prep_command, &owner)?;
 			if let Some(profile) = &application.profile {
 				crate::sandbox::profiles::validate_name(profile).map_err(|e| format!("profile of {owner}: {e}"))?;
 			}
@@ -201,6 +202,7 @@ impl Config {
 			let owner = format!("the {} scanner", scanner.kind().id());
 			scanner.frame_limit().validate(&owner)?;
 			crate::session::application::validate_environment(scanner.env(), &owner)?;
+			crate::session::application::validate_prep_commands(scanner.prep_commands(), &owner)?;
 			if let Some(profile) = scanner.profile() {
 				crate::sandbox::profiles::validate_name(profile).map_err(|e| format!("profile of {owner}: {e}"))?;
 			}
@@ -283,6 +285,7 @@ impl Default for Config {
 				],
 				pre_command: Vec::new(),
 				post_command: Vec::new(),
+				prep_command: Vec::new(),
 				stdout: None,
 				stderr: None,
 				launch_timeout_secs: 2,

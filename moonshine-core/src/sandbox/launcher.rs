@@ -16,8 +16,8 @@
 //!
 //! Each running sandbox is registered by name. The session's teardown stops it with
 //! [`stop_named`]: SIGTERM to the init, which stops every process in the sandbox; SIGKILL after
-//! [`STOP_WAIT`]. Then the device helper, the uinput proxy and the cgroup go, and the post
-//! commands run and are awaited. Dropping a [`SandboxedApplication`] only releases the handle.
+//! [`STOP_WAIT`]. Then the device helper, the uinput proxy and the cgroup go, and host cleanup
+//! commands (Undo, then legacy post) run and are awaited. Dropping a [`SandboxedApplication`] only releases the handle.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -39,6 +39,7 @@ use super::init::{GO_FD, InitSpec, READY_FD, STOP_TIMEOUT};
 use super::uinput_proxy::UinputProxy;
 use super::user_manager::{self, SandboxCgroup, UserManagerSpec};
 use super::{DEVICES_ARG, INIT_ARG, SandboxConfig};
+use crate::session::application::PrepCommand;
 
 /// Where the init (Pyroshine's own binary) is mounted in the sandbox.
 const INIT_PATH: &str = "/run/.moonshine-init";
@@ -93,6 +94,7 @@ pub(crate) struct LaunchSpec {
 	pub working_directory: Option<String>,
 	pub pre_commands: Vec<Vec<String>>,
 	pub post_commands: Vec<Vec<String>>,
+	pub prep_commands: Vec<PrepCommand>,
 	pub stdout: Option<String>,
 	pub stderr: Option<String>,
 	/// Whether the application also gets the computer's own controllers.
@@ -116,6 +118,10 @@ pub(crate) enum LaunchError {
 	PreCommand,
 	/// The pre command could not be confirmed terminated.
 	PreCommandUnterminated,
+	/// A Do command failed or timed out.
+	PrepCommand,
+	/// Termination of a Do command could not be established.
+	PrepCommandUnterminated,
 	/// Stop was requested before launch completed.
 	Cancelled,
 	/// The application exited within the launch timeout.
@@ -373,6 +379,7 @@ async fn run_lifecycle(
 		stderr: spec.stderr.clone(),
 	};
 	let mut process = SandboxProcess::default();
+	let mut completed = 0;
 	let result = async {
 		host.run_pre(&spec.pre_commands, &mut stop)
 			.await
@@ -380,6 +387,13 @@ async fn run_lifecycle(
 				CommandError::Unterminated => LaunchError::PreCommandUnterminated,
 				CommandError::Failed if *stop.borrow() => LaunchError::Cancelled,
 				CommandError::Failed => LaunchError::PreCommand,
+			})?;
+		host.run_prep(&spec.prep_commands, &mut completed, &mut stop)
+			.await
+			.map_err(|error| match error {
+				CommandError::Unterminated => LaunchError::PrepCommandUnterminated,
+				CommandError::Failed if *stop.borrow() => LaunchError::Cancelled,
+				CommandError::Failed => LaunchError::PrepCommand,
 			})?;
 		check_stop(&stop)?;
 		start_sandbox(&spec, &bwrap, &home, &owner, &stop, &mut process).await?;
@@ -429,11 +443,22 @@ async fn run_lifecycle(
 		},
 		Err(error) => launch_error = Some(error),
 	}
-	let result = if matches!(&launch_error, Some(LaunchError::PreCommandUnterminated)) {
-		tracing::error!("Pre command termination is unconfirmed; skipping host cleanup.");
+	let result = if matches!(
+		&launch_error,
+		Some(LaunchError::PreCommandUnterminated | LaunchError::PrepCommandUnterminated)
+	) {
+		tracing::error!("Preparation command termination is unconfirmed; skipping host cleanup.");
 		Err(StopError::CleanupFailed)
 	} else {
-		finish_lifecycle(process, &owner, &host, &spec.post_commands, exit_report).await
+		finish_lifecycle(
+			process,
+			&owner,
+			&host,
+			&spec.prep_commands[..completed],
+			&spec.post_commands,
+			exit_report,
+		)
+		.await
 	};
 	if result.is_ok() {
 		unregister(&spec.registry_name, &owner);
@@ -455,6 +480,7 @@ async fn finish_lifecycle(
 	mut process: SandboxProcess,
 	owner: &Running,
 	host: &HostCommands,
+	completed: &[PrepCommand],
 	post: &[Vec<String>],
 	exit_report: Option<tokio::sync::watch::Sender<Option<ExitOutcome>>>,
 ) -> Result<(), StopError> {
@@ -503,7 +529,7 @@ async fn finish_lifecycle(
 		);
 		return Err(error);
 	}
-	let commands = host.run_post(post).await;
+	let commands = host.run_cleanup(completed, post).await;
 	// A natural exit was published immediately. On an explicit stop, keep the compositor and
 	// audio alive during post commands by delaying the exit notification until cleanup finishes.
 	if let (Some(report), Some(status)) = (exit_report, explicit_exit) {
@@ -1301,6 +1327,7 @@ mod tests {
 			working_directory: Some(dir.to_string_lossy().into_owned()),
 			pre_commands: Vec::new(),
 			post_commands: Vec::new(),
+			prep_commands: Vec::new(),
 			stdout: None,
 			stderr: None,
 			host_gamepads: false,
@@ -1401,6 +1428,149 @@ mod tests {
 		assert_eq!(second.await, Ok(()));
 		assert!(!is_running(&name));
 		assert_eq!(std::fs::read_to_string(dir.path().join("log")).unwrap(), "done\n");
+	}
+
+	#[tokio::test]
+	async fn failed_do_rolls_back_before_launch_returns() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut spec = hook_spec(dir.path());
+		let name = spec.registry_name.clone();
+		spec.pre_commands = vec![hook("echo pre >> log")];
+		spec.prep_commands = vec![
+			PrepCommand {
+				do_command: hook("echo do1 >> log"),
+				undo: hook("echo undo1 >> log"),
+			},
+			PrepCommand {
+				do_command: hook("exit 3"),
+				undo: hook("echo unexpected >> log"),
+			},
+		];
+		spec.post_commands = vec![hook("echo post >> log")];
+		assert!(matches!(
+			SandboxedApplication::spawn_owned(spec, "/unused-bwrap".into(), dir.path().into()).await,
+			Err(LaunchError::PrepCommand)
+		));
+		assert_eq!(
+			std::fs::read_to_string(dir.path().join("log")).unwrap(),
+			"pre\ndo1\nundo1\npost\n"
+		);
+		assert!(!is_running(&name));
+		assert_eq!(stop_named(&name).await, Ok(()));
+	}
+
+	#[tokio::test]
+	async fn failed_do_with_descendant_only_rolls_back_after_confirmed_termination() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut spec = hook_spec(dir.path());
+		let name = spec.registry_name.clone();
+		spec.prep_commands = vec![
+			PrepCommand {
+				do_command: hook("echo do1 >> log"),
+				undo: hook("echo undo1 >> log"),
+			},
+			PrepCommand {
+				do_command: hook(
+					"(touch ready; exec sleep 300) & echo $! > pid; \
+					 while [ ! -f ready ]; do sleep 0.01; done; exit 7",
+				),
+				undo: hook("echo unexpected >> log"),
+			},
+		];
+		spec.post_commands = vec![hook("echo post >> log")];
+		let result = SandboxedApplication::spawn_owned(spec, "/unused-bwrap".into(), dir.path().into()).await;
+		let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+		let path = format!("/proc/{}/stat", pid.trim());
+		assert!(
+			std::fs::read_to_string(path)
+				.map(|stat| stat.rsplit(") ").next().is_some_and(|rest| rest.starts_with('Z')))
+				.unwrap_or(true),
+			"the failed Do left a running descendant"
+		);
+		let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+		match result {
+			Err(LaunchError::PrepCommand) => {
+				assert_eq!(log, "do1\nundo1\npost\n");
+				assert!(!is_running(&name));
+			},
+			Err(LaunchError::PrepCommandUnterminated) => {
+				// Some containers do not reap orphan zombies. Fail closed even then.
+				assert_eq!(log, "do1\n");
+				assert_eq!(stop_named(&name).await, Err(StopError::CleanupFailed));
+				registry().as_mut().unwrap().remove(&name);
+			},
+			_ => panic!("the failed Do must abort the launch"),
+		}
+	}
+
+	#[tokio::test]
+	async fn launch_wait_timeout_then_cancelled_do_rolls_back_before_idle() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut spec = hook_spec(dir.path());
+		let name = spec.registry_name.clone();
+		spec.prep_commands = vec![
+			PrepCommand {
+				do_command: hook("echo do1 >> log"),
+				undo: hook("echo undo1 >> log"),
+			},
+			PrepCommand {
+				do_command: hook(": > started; exec sleep 300"),
+				undo: hook("echo unexpected >> log"),
+			},
+		];
+		spec.post_commands = vec![hook("echo post >> log")];
+		let mut launch = tokio::spawn(SandboxedApplication::spawn_owned(
+			spec,
+			"/unused-bwrap".into(),
+			dir.path().into(),
+		));
+		wait_for_file(&dir.path().join("started")).await;
+		// The HTTP timeout abandons its wait; the manager then cancels the launch
+		// and awaits the same registered owner. Use a short test deadline here.
+		assert!(
+			tokio::time::timeout(Duration::from_millis(10), &mut launch)
+				.await
+				.is_err()
+		);
+		assert!(is_running(&name));
+		launch.abort();
+		assert!(matches!(launch.await, Err(error) if error.is_cancelled()));
+		assert_eq!(stop_named(&name).await, Ok(()));
+		assert_eq!(
+			std::fs::read_to_string(dir.path().join("log")).unwrap(),
+			"do1\nundo1\npost\n"
+		);
+		assert!(!is_running(&name));
+	}
+
+	#[tokio::test]
+	async fn cancelled_do_keeps_only_completed_pairs_and_failed_undo_is_sticky() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut spec = hook_spec(dir.path());
+		let name = spec.registry_name.clone();
+		spec.prep_commands = vec![
+			PrepCommand {
+				do_command: vec![],
+				undo: hook("echo undo >> log; exit 4"),
+			},
+			PrepCommand {
+				do_command: hook(": > started; exec sleep 300"),
+				undo: hook("echo unexpected >> log"),
+			},
+		];
+		spec.post_commands = vec![hook("echo post >> log")];
+		let launch = tokio::spawn(SandboxedApplication::spawn_owned(
+			spec,
+			"/unused-bwrap".into(),
+			dir.path().into(),
+		));
+		wait_for_file(&dir.path().join("started")).await;
+		launch.abort();
+		assert!(matches!(launch.await, Err(error) if error.is_cancelled()));
+		assert_eq!(stop_named(&name).await, Err(StopError::CleanupFailed));
+		assert_eq!(stop_named(&name).await, Err(StopError::CleanupFailed));
+		assert_eq!(std::fs::read_to_string(dir.path().join("log")).unwrap(), "undo\npost\n");
+		registry().as_mut().unwrap().remove(&name);
 	}
 
 	#[tokio::test]

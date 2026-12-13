@@ -71,6 +71,12 @@ function cleanItem(item: Record<string, unknown>, fields: FieldSpec[]): Record<s
     if (!Array.isArray(value)) continue;
     if (field.kind.type === "command") next[field.path] = cleanCommand(value);
     if (field.kind.type === "path_list") next[field.path] = value.filter((path) => String(path).trim() !== "");
+    if (field.kind.type === "prep_command_list") {
+      // A blank editor is an intentional no-op, not a missing pair. Keep empty
+      // arguments after the executable: argv is passed verbatim by the daemon.
+      const cleanSide = (argv: unknown) => Array.isArray(argv) && argv.length === 1 && argv[0] === "" ? [] : argv ?? [];
+      next[field.path] = value.map((pair) => ({ ...pair, do: cleanSide(pair.do), undo: cleanSide(pair.undo) }));
+    }
     if (field.kind.type === "command_list") {
       next[field.path] = value.map(cleanCommand).filter((command) => Array.isArray(command) && command.length > 0);
     }

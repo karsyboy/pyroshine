@@ -1492,6 +1492,18 @@
             {
               "advanced": true,
               "caution": null,
+              "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+              "kind": {
+                "type": "prep_command_list"
+              },
+              "label": "Preparation (Do / Undo)",
+              "path": "prep_command",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "caution": null,
               "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
               "kind": {
                 "optional": true,
@@ -1732,6 +1744,18 @@
                 {
                   "advanced": true,
                   "caution": null,
+                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "kind": {
+                    "type": "prep_command_list"
+                  },
+                  "label": "Preparation (Do / Undo)",
+                  "path": "prep_command",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
                   "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
                   "kind": {
                     "optional": true,
@@ -1943,6 +1967,18 @@
                   },
                   "label": "After session",
                   "path": "post_command",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
+                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "kind": {
+                    "type": "prep_command_list"
+                  },
+                  "label": "Preparation (Do / Undo)",
+                  "path": "prep_command",
                   "required": false,
                   "section": "scanners"
                 },
@@ -2161,6 +2197,18 @@
                   },
                   "label": "After session",
                   "path": "post_command",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
+                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "kind": {
+                    "type": "prep_command_list"
+                  },
+                  "label": "Preparation (Do / Undo)",
+                  "path": "prep_command",
                   "required": false,
                   "section": "scanners"
                 },
@@ -2405,6 +2453,18 @@
                 {
                   "advanced": true,
                   "caution": null,
+                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "kind": {
+                    "type": "prep_command_list"
+                  },
+                  "label": "Preparation (Do / Undo)",
+                  "path": "prep_command",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
                   "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
                   "kind": {
                     "optional": true,
@@ -2640,6 +2700,18 @@
                 {
                   "advanced": true,
                   "caution": null,
+                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "kind": {
+                    "type": "prep_command_list"
+                  },
+                  "label": "Preparation (Do / Undo)",
+                  "path": "prep_command",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
                   "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
                   "kind": {
                     "optional": true,
@@ -2869,6 +2941,18 @@
                 {
                   "advanced": true,
                   "caution": null,
+                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "kind": {
+                    "type": "prep_command_list"
+                  },
+                  "label": "Preparation (Do / Undo)",
+                  "path": "prep_command",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
                   "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
                   "kind": {
                     "optional": true,
@@ -3087,6 +3171,18 @@
                   },
                   "label": "After session",
                   "path": "post_command",
+                  "required": false,
+                  "section": "scanners"
+                },
+                {
+                  "advanced": true,
+                  "caution": null,
+                  "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+                  "kind": {
+                    "type": "prep_command_list"
+                  },
+                  "label": "Preparation (Do / Undo)",
+                  "path": "prep_command",
                   "required": false,
                   "section": "scanners"
                 },

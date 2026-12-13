@@ -207,8 +207,8 @@ of that owner, which retains partial setup resources until teardown.
 `Idle` requires established application termination **and** successful host
 cleanup. One application lifecycle task is registered by name before running
 pre commands. It owns the environment, partial sandbox setup, bwrap and its
-pidfd, device resources and post commands. Cancelling the launch waiter requests
-stop; concurrent stop requests await the same completion result. The registry
+pidfd, device resources, the completed Do prefix and post commands. Cancelling
+the launch waiter requests stop; concurrent stop requests await the same completion result. The registry
 entry is retained during preparation and cleanup and remains on failure, so a
 replacement cannot overlap old host commands. A natural exit records its
 cause immediately but the exit monitor waits for host cleanup before signalling
@@ -223,11 +223,14 @@ It then reaps bwrap and releases the device helper, uinput proxy and cgroup on a
 blocking worker. The helper is stopped before joining the device thread; each
 host worker and helper has a 2 s termination bound. An empty cgroup that cannot
 be removed is a warning; a populated or unverifiable cgroup is a teardown failure.
-Post commands run in their configured order only after termination and resource
-release are established. They also run after a failed pre or setup, once the
-pre command and any started application have been stopped. Failed post commands
-are logged and subsequent commands are attempted unless the aggregate deadline
-or unconfirmed command termination makes that unsafe. On ordinary stop,
+Undo commands for the completed Do prefix run in reverse order, then legacy
+post commands in their configured order, only after termination and resource
+release are established. The owner records each successfully completed Do
+(including empty Do). A failed or cancelled Do is not recorded; it must undo
+its own partial changes. A failed pre, Do or sandbox setup enters the same
+cleanup path unless termination or resource release cannot be established.
+Failed Undo/post commands are logged and subsequent commands are attempted
+unless the shared aggregate deadline or unconfirmed termination makes that unsafe. On ordinary stop,
 natural exit, and manager-cancelled Game Mode launch, the session's worker
 shutdown is deferred until cleanup. A worker that already failed (or a failed
 capture) cannot be kept available; other transition cancellation paths may
@@ -239,8 +242,8 @@ that escapes the command's group is outside this guarantee.
 **Deadlines.** Each host command retains its 90 s execution limit, with up to
 2 s for reaping and verifying its process group. The HTTP/browser launch wait
 is independently limited to 60 s in total (including capture, preparation and
-startup); a timeout requests teardown and waits for cleanup. The total host cleanup budget
-is 180 s including that reaping. Application lifecycle stop has a 240 s ceiling
+startup); a timeout requests teardown and waits for cleanup. The total host
+cleanup budget for Undo and post together is 180 s including that reaping. Application lifecycle stop has a 240 s ceiling
 (`APPLICATION_STOP_DEADLINE`) including cancellation during partial sandbox
 setup; the complete Game Mode teardown is bounded by 250 s
 (`SESSION_TEARDOWN_DEADLINE`). Desktop Mode keeps its separate 30 s bound. The

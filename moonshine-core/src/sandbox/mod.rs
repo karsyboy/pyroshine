@@ -200,6 +200,7 @@ pub async fn run_test_sandbox(
 		working_directory: None,
 		pre_commands: pre_commands.to_vec(),
 		post_commands: post_commands.to_vec(),
+		prep_commands: Vec::new(),
 		stdout: inherit.clone(),
 		stderr: inherit,
 		host_gamepads,

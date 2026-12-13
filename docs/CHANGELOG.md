@@ -18,6 +18,8 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 - Applications and host pre/post commands receive additional launch environment variables for catalog identity, requested FPS, HDR, audio and VRR, the paired client's assigned name, gamepad mask, host-audio and game-settings optimization requests, a per-launch UUID, and all twelve Sunshine launch variable aliases. The environment is fixed for the application lifetime; for Moonlight and browser launches, HDR describes the client request, not the capture capability or negotiated format. Exporting host-audio and optimization requests does not implement those features.
 
+- Applications and all scanners support paired host preparation (`prep_command`) with Do in order and Undo of completed operations in reverse order, including rollback on failed or cancelled launch. Legacy pre and post commands remain independent. The management editor can add, edit and reorder the pairs.
+
 ### Fixed
 
 - Host post commands are awaited by the application lifecycle instead of being detached from sandbox teardown. Cancelled or failed launches retain their cleanup owner; concurrent stops await the same result and failed cleanup prevents a new session. Host command cancellation terminates the command's process group and reaps its leader. The systemd and Nix services allow the bounded cleanup to complete on shutdown. In-place restart is refused after incomplete teardown.

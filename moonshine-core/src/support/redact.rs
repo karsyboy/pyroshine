@@ -18,7 +18,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::LazyLock;
 
-use moonshine_management::dto::FieldKind;
+use moonshine_management::dto::{FieldKind, FieldSpec};
 use regex::{Captures, Regex};
 
 /// Names too generic to identify anyone; replacing them would mangle ordinary
@@ -250,8 +250,9 @@ impl Redactor {
 
 	fn config_value(&mut self, value: &mut toml::Value, path: &str, known: &BTreeSet<String>) {
 		match value {
-			// The only table-valued settings are `env` tables: variable names
-			// are kept, values are blanked because they can hold tokens.
+			// Known table-valued leaf settings (such as `env`) keep their keys
+			// but blank their values, which can hold tokens. Structured list
+			// entries are represented by their child paths, not their parent.
 			toml::Value::Table(table) if known.contains(path) => {
 				for (_, value) in table.iter_mut() {
 					*value = toml::Value::String("<redacted>".into());
@@ -284,27 +285,41 @@ fn known_settings() -> BTreeSet<String> {
 	let schema = crate::management::schema::config_schema();
 	let mut known = BTreeSet::new();
 	for field in schema.fields {
-		match field.kind {
-			FieldKind::Applications { item } => {
-				known.extend(item.into_iter().map(|item| format!("{}.{}", field.path, item.path)));
-			},
-			FieldKind::Scanners { variants } => {
-				known.insert(format!("{}.type", field.path));
-				for variant in variants {
-					known.extend(
-						variant
-							.fields
-							.into_iter()
-							.map(|item| format!("{}.{}", field.path, item.path)),
-					);
-				}
-			},
-			_ => {
-				known.insert(field.path);
-			},
-		}
+		collect_known_setting(field, "", &mut known);
 	}
 	known
+}
+
+fn collect_known_setting(field: FieldSpec, prefix: &str, known: &mut BTreeSet<String>) {
+	let path = if prefix.is_empty() {
+		field.path
+	} else {
+		format!("{prefix}.{}", field.path)
+	};
+	match field.kind {
+		FieldKind::Applications { item } => {
+			for item in item {
+				collect_known_setting(item, &path, known);
+			}
+		},
+		FieldKind::Scanners { variants } => {
+			known.insert(format!("{path}.type"));
+			for variant in variants {
+				for item in variant.fields {
+					collect_known_setting(item, &path, known);
+				}
+			}
+		},
+		FieldKind::PrepCommandList => {
+			// Only the argv leaves are known settings. Marking the parent as
+			// known would treat each pair as an environment-like table.
+			known.insert(format!("{path}.do"));
+			known.insert(format!("{path}.undo"));
+		},
+		_ => {
+			known.insert(path);
+		},
+	}
 }
 
 /// Four-part version numbers look like IPv4 addresses (`conformanceVersion =
@@ -472,6 +487,40 @@ command = ["steam"]
 				.config("name = [")
 				.starts_with("# The configuration could not be parsed")
 		);
+	}
+
+	#[test]
+	fn preparation_commands_are_redacted_by_argument() {
+		let mut redactor = redactor();
+		let config = r#"
+[[application]]
+title = "Game"
+prep_command = [
+    { do = ["/home/alice/bin/prepare", "192.168.1.5"], undo = ["/home/alice/bin/restore"], unknown = "secret" },
+    { do = [], undo = ["/usr/bin/true"] },
+]
+env = { API_TOKEN = "secret" }
+
+[[application_scanner]]
+type = "lutris"
+prep_command = [{ do = ["/home/alice/bin/prepare"], undo = [] }]
+env = { API_TOKEN = "secret" }
+"#;
+		let value: toml::Table = toml::from_str(&redactor.config(config)).unwrap();
+		let application = &value["application"][0];
+		let pairs = application["prep_command"].as_array().unwrap();
+		assert_eq!(pairs.len(), 2);
+		assert_eq!(pairs[0]["do"][0].as_str(), Some("~/bin/prepare"));
+		assert_eq!(pairs[0]["do"][1].as_str(), Some("<lan-ip-1>"));
+		assert_eq!(pairs[0]["undo"][0].as_str(), Some("~/bin/restore"));
+		assert_eq!(pairs[0]["unknown"].as_str(), Some("<redacted>"));
+		assert!(pairs[1]["do"].as_array().unwrap().is_empty());
+		assert_eq!(pairs[1]["undo"][0].as_str(), Some("/usr/bin/true"));
+		assert_eq!(application["env"]["API_TOKEN"].as_str(), Some("<redacted>"));
+		let scanner = &value["application_scanner"][0];
+		assert_eq!(scanner["prep_command"][0]["do"][0].as_str(), Some("~/bin/prepare"));
+		assert!(scanner["prep_command"][0]["undo"].as_array().unwrap().is_empty());
+		assert_eq!(scanner["env"]["API_TOKEN"].as_str(), Some("<redacted>"));
 	}
 
 	/// Every string the default configuration (with every optional setting

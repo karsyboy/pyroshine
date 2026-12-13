@@ -37,6 +37,17 @@ impl SessionMode {
 	}
 }
 
+/// One host preparation operation and its optional rollback, as argument vectors.
+/// Empty vectors are no-ops; an empty Do still registers its Undo.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrepCommand {
+	#[serde(default, rename = "do")]
+	pub do_command: Vec<String>,
+	#[serde(default)]
+	pub undo: Vec<String>,
+}
+
 /// Configuration for a single application that can be launched in a session.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ApplicationConfig {
@@ -73,6 +84,11 @@ pub struct ApplicationConfig {
 	/// Commands to run after the streaming session ends.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub post_command: Vec<Vec<String>>,
+
+	/// Paired preparation and rollback commands. Do follows the legacy pre list;
+	/// Undo of completed pairs precedes the legacy post list, in reverse order.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub prep_command: Vec<PrepCommand>,
 
 	/// Where the application's output goes, with systemd's `StandardOutput` names: `null` (the
 	/// default), `journal`, `inherit` (Pyroshine's own output), `file:<path>`, `append:<path>`
@@ -121,6 +137,7 @@ impl Default for ApplicationConfig {
 			output_scale: None,
 			pre_command: Vec::new(),
 			post_command: Vec::new(),
+			prep_command: Vec::new(),
 			stdout: None,
 			stderr: None,
 			launch_timeout_secs: default_launch_timeout(),
@@ -273,6 +290,7 @@ impl Application {
 			working_directory,
 			pre_commands: config.pre_command.clone(),
 			post_commands: config.post_command.clone(),
+			prep_commands: config.prep_command.clone(),
 			stdout: config.stdout.clone(),
 			stderr: config.stderr.clone(),
 			host_gamepads: config.host_gamepads,
@@ -342,6 +360,37 @@ fn check_hooks(stage: &str, commands: &[Vec<String>], path: Option<&str>) -> Res
 	Ok(())
 }
 
+/// Validate paired hook syntax without requiring a particular host PATH at config-save time.
+pub(crate) fn validate_prep_commands(commands: &[PrepCommand], owner: &str) -> Result<(), String> {
+	for (index, pair) in commands.iter().enumerate() {
+		for (phase, argv) in [("do", &pair.do_command), ("undo", &pair.undo)] {
+			if argv.first().is_some_and(|program| program.trim().is_empty()) {
+				return Err(format!(
+					"{owner}: prep_command[{index}].{phase} needs an executable or an empty array"
+				));
+			}
+			if argv.iter().any(|arg| arg.contains('\0')) {
+				return Err(format!("{owner}: prep_command[{index}].{phase} contains a NUL"));
+			}
+		}
+	}
+	Ok(())
+}
+
+fn check_prep_commands(commands: &[PrepCommand], path: Option<&str>) -> Result<(), String> {
+	validate_prep_commands(commands, "application")?;
+	for (index, pair) in commands.iter().enumerate() {
+		for (phase, argv) in [("do", &pair.do_command), ("undo", &pair.undo)] {
+			if let Some(program) = argv.first() {
+				resolve_program(program, path).map_err(|error| {
+					format!("prep_command[{index}].{phase}: executable '{program}' cannot be resolved: {error}")
+				})?;
+			}
+		}
+	}
+	Ok(())
+}
+
 /// Check the application's commands before the launch: the hooks run on the host, and the
 /// application's program must exist. With a profile, the home folder differs in the sandbox, so
 /// the program is left to the sandbox, which reports a missing one with exit status 127.
@@ -356,6 +405,11 @@ fn check_commands(config: &ApplicationConfig, path: Option<&str>) -> Result<(), 
 				.with_hint("Fix the application's pre_command/post_command in the Pyroshine configuration.")
 		})?;
 	}
+	check_prep_commands(&config.prep_command, path).map_err(|error| {
+		tracing::error!(%error, "Application prep command cannot run; not launching");
+		SessionFailure::new("application_hook_invalid", format!("Application hook {error}."))
+			.with_hint("Fix the application's prep_command in the Pyroshine configuration.")
+	})?;
 	let Some(program) = config.command.first() else {
 		return Ok(());
 	};
@@ -395,6 +449,11 @@ fn launch_failure(config: &ApplicationConfig, error: LaunchError, launched_at: I
 		LaunchError::PreCommand | LaunchError::PreCommandUnterminated => SessionFailure::new(
 			"application_pre_command_failed",
 			format!("A pre command of \"{}\" failed.", config.title),
+		)
+		.with_hint(output),
+		LaunchError::PrepCommand | LaunchError::PrepCommandUnterminated => SessionFailure::new(
+			"application_prep_command_failed",
+			format!("A preparation (Do) command of \"{}\" failed.", config.title),
 		)
 		.with_hint(output),
 		LaunchError::EarlyExit(outcome) => {
@@ -916,6 +975,43 @@ mod tests {
 	}
 
 	#[test]
+	fn prep_commands_round_trip_and_validate_both_phases() {
+		let config: ApplicationConfig = toml::from_str(
+			r#"
+			title = "Game"
+			command = ["sh"]
+			[[prep_command]]
+			undo = ["sh", "-c", "true", ""]
+			[[prep_command]]
+			do = ["sh"]
+		"#,
+		)
+		.unwrap();
+		assert_eq!(config.prep_command.len(), 2);
+		assert!(config.prep_command[0].do_command.is_empty());
+		assert!(config.prep_command[1].undo.is_empty());
+		assert_eq!(config.prep_command[0].undo[3], "");
+		assert_eq!(
+			super::check_prep_commands(&config.prep_command, Some("/usr/bin:/bin")),
+			Ok(())
+		);
+		assert_eq!(
+			toml::from_str::<ApplicationConfig>(&toml::to_string(&config).unwrap()).unwrap(),
+			config
+		);
+		let mut invalid = config.prep_command;
+		invalid[1].undo = vec!["missing-pyroshine-test-program".into(), "secret-argument".into()];
+		let error = super::check_prep_commands(&invalid, Some("/usr/bin:/bin")).unwrap_err();
+		assert!(error.starts_with("prep_command[1].undo:"));
+		assert!(!error.contains("secret-argument"));
+		invalid[1].undo = vec![" ".into()];
+		assert!(super::validate_prep_commands(&invalid, "test").is_err());
+		invalid[1].undo = vec!["sh".into(), "bad\0arg".into()];
+		assert!(super::validate_prep_commands(&invalid, "test").is_err());
+		assert!(toml::from_str::<super::PrepCommand>("elevated = true").is_err());
+	}
+
+	#[test]
 	fn a_missing_program_fails_before_the_launch_unless_a_profile_has_it() {
 		let mut config: ApplicationConfig =
 			toml::from_str("title = \"Game\"\ncommand = [\"pyroshine-no-such-program\"]").unwrap();
@@ -1110,21 +1206,26 @@ mod tests {
 			stop_application_unit(&unit).await.unwrap();
 		}
 
-		/// A natural exit keeps the session alive until the host post command is complete.
+		/// A natural exit keeps the session alive until Undo and legacy post have completed.
 		#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 		#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
 		async fn natural_exit_waits_for_host_cleanup_before_session_shutdown() {
 			require_sandbox();
 			let directory = tempfile::tempdir().unwrap();
-			let mut config = shell("Cleanup barrier", "sleep 1", 0);
+			let mut config = shell("Cleanup barrier", "while [ ! -f game-exit ]; do sleep 0.02; done", 0);
 			config.working_directory = Some(directory.path().to_path_buf());
-			config.post_command = vec![vec![
-				"sh".into(),
-				"-c".into(),
-				"touch entered; while [ ! -f release ]; do sleep 0.02; done".into(),
-			]];
+			config.prep_command = vec![super::super::PrepCommand {
+				do_command: vec![],
+				undo: vec![
+					"sh".into(),
+					"-c".into(),
+					"touch entered; while [ ! -f release ]; do sleep 0.02; done".into(),
+				],
+			}];
+			config.post_command = vec![vec!["sh".into(), "-c".into(), "touch post".into()]];
 			let (launched, unit, stop, _) = launch("natural-cleanup", config).await;
 			let application = launched.unwrap();
+			std::fs::write(directory.path().join("game-exit"), "").unwrap();
 			let entered = tokio::time::timeout(Duration::from_secs(10), async {
 				while !directory.path().join("entered").exists() {
 					tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1144,6 +1245,7 @@ mod tests {
 					.unwrap(),
 				SessionShutdownReason::ApplicationStopped
 			);
+			assert!(directory.path().join("post").exists());
 			drop(application);
 			stop_application_unit(&unit).await.unwrap();
 		}
@@ -1201,6 +1303,10 @@ mod tests {
 			let hook = |file: &str| vec!["sh".to_string(), "-c".to_string(), format!("pwd > {file}")];
 			config.pre_command = vec![hook("pre.txt")];
 			config.post_command = vec![hook("post.txt")];
+			config.prep_command = vec![super::super::PrepCommand {
+				do_command: hook("do.txt"),
+				undo: hook("undo.txt"),
+			}];
 			let (launched, unit, _, _) = launch("working-directory", config).await;
 			let application = launched.unwrap();
 			let wait_for = |file: &str| {
@@ -1225,7 +1331,15 @@ mod tests {
 					"pre.txt",
 					std::fs::read_to_string(directory.path().join("pre.txt")).unwrap(),
 				),
+				(
+					"do.txt",
+					std::fs::read_to_string(directory.path().join("do.txt")).unwrap(),
+				),
 				("main.txt", main),
+				(
+					"undo.txt",
+					std::fs::read_to_string(directory.path().join("undo.txt")).unwrap(),
+				),
 				("post.txt", post),
 			] {
 				assert_eq!(written.trim(), resolved, "{file}");

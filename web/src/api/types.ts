@@ -425,6 +425,7 @@ export type FieldKind =
   | { type: "choice"; options: ChoiceOption[]; unset_label: string | null }
   | { type: "command"; placeholders: string[] }
   | { type: "command_list" }
+  | { type: "prep_command_list" }
   | { type: "path_list"; expands: boolean }
   | { type: "text_list"; placeholder: string | null }
   | { type: "environment" }

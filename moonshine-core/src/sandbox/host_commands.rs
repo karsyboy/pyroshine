@@ -1,5 +1,5 @@
 //! Application commands run on the host with the launch's environment and working directory.
-//! The lifecycle owner awaits them; a cancelled launch stops the current pre command before cleanup.
+//! The lifecycle owner awaits them; a cancelled launch stops the current pre or Do command before cleanup.
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -9,6 +9,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::launcher::{Priority, standard_io};
+use crate::session::application::PrepCommand;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(90);
 const REAP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -42,7 +43,7 @@ impl HostCommands {
 	fn command(&self, argv: &[String]) -> Result<std::process::Command, ()> {
 		let (program, args) = argv
 			.split_first()
-			.ok_or_else(|| tracing::error!("A pre or post command is empty."))?;
+			.ok_or_else(|| tracing::error!("A host command is empty."))?;
 		let mut command = std::process::Command::new(program);
 		command.args(args).env_clear().current_dir(&self.working_directory);
 		// Isolate each command for cancellation without signalling Pyroshine or other applications.
@@ -79,20 +80,62 @@ impl HostCommands {
 		Ok(())
 	}
 
-	/// Continue after ordinary failures, but do not overlap an unconfirmed command. A single
-	/// absolute deadline bounds the entire list, even if the configuration contains many entries.
-	pub async fn run_post(&self, commands: &[Vec<String>]) -> Result<(), ()> {
-		self.run_post_until(commands, Instant::now() + CLEANUP_TIMEOUT).await
+	/// Execute Do in order, recording each completed operation (including empty Do).
+	/// The caller owns the completed prefix until cleanup, including on failure or cancellation.
+	pub async fn run_prep(
+		&self,
+		commands: &[PrepCommand],
+		completed: &mut usize,
+		stop: &mut StopRequest,
+	) -> Result<(), CommandError> {
+		for pair in commands {
+			if *stop.borrow() {
+				return Err(CommandError::Failed);
+			}
+			if !pair.do_command.is_empty() {
+				tracing::info!(command = ?pair.do_command, "Running a Do command.");
+				self.run_command(
+					&pair.do_command,
+					Some(&mut *stop),
+					Instant::now() + COMMAND_TIMEOUT + REAP_TIMEOUT,
+				)
+				.await?;
+			}
+			*completed += 1;
+		}
+		Ok(())
 	}
 
-	async fn run_post_until(&self, commands: &[Vec<String>], deadline: Instant) -> Result<(), ()> {
+	/// Undo only completed Do operations, in reverse order, then run legacy post commands.
+	/// Both stages share the same absolute deadline; continue after ordinary failures but
+	/// never overlap a command whose termination is unconfirmed.
+	pub async fn run_cleanup(&self, completed: &[PrepCommand], post: &[Vec<String>]) -> Result<(), ()> {
+		self.run_cleanup_until(completed, post, Instant::now() + CLEANUP_TIMEOUT)
+			.await
+	}
+
+	async fn run_cleanup_until(
+		&self,
+		completed: &[PrepCommand],
+		post: &[Vec<String>],
+		deadline: Instant,
+	) -> Result<(), ()> {
 		let mut result = Ok(());
-		for argv in commands {
+		let undo = completed
+			.iter()
+			.rev()
+			.filter(|pair| !pair.undo.is_empty())
+			.map(|pair| (true, &pair.undo));
+		for (is_undo, argv) in undo.chain(post.iter().map(|argv| (false, argv))) {
 			if Instant::now() + REAP_TIMEOUT >= deadline {
-				tracing::error!("Host cleanup deadline exceeded; remaining post commands skipped.");
+				tracing::error!("Host cleanup deadline exceeded; remaining Undo/post commands skipped.");
 				return Err(());
 			}
-			tracing::info!(command = ?argv, "Running a post command.");
+			if is_undo {
+				tracing::info!(command = ?argv, "Running an Undo command.");
+			} else {
+				tracing::info!(command = ?argv, "Running a post command.");
+			}
 			match self.run_command(argv, None, deadline).await {
 				Ok(()) => {},
 				Err(CommandError::Failed) => result = Err(()),
@@ -286,7 +329,7 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let host = commands(dir.path());
 		assert!(
-			host.run_post(&[sh("echo a >> log"), sh("exit 3"), sh("echo b >> log")])
+			host.run_cleanup(&[], &[sh("echo a >> log"), sh("exit 3"), sh("echo b >> log")])
 				.await
 				.is_err()
 		);
@@ -294,11 +337,91 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn prep_rolls_back_completed_pairs_in_reverse_order() {
+		let dir = tempfile::tempdir().unwrap();
+		let host = commands(dir.path());
+		let (_stop, mut request) = watch::channel(false);
+		let pairs = [
+			PrepCommand {
+				do_command: sh("echo do1 >> log"),
+				undo: sh("echo undo1 >> log"),
+			},
+			PrepCommand {
+				do_command: vec![],
+				undo: sh("echo undo2 >> log"),
+			},
+			PrepCommand {
+				do_command: sh("echo do3 >> log"),
+				undo: vec![],
+			},
+			PrepCommand {
+				do_command: sh("echo do4 >> log; exit 3"),
+				undo: sh("echo unexpected >> log"),
+			},
+			PrepCommand {
+				do_command: sh("echo unexpected >> log"),
+				undo: sh("echo unexpected >> log"),
+			},
+		];
+		let mut completed = 0;
+		assert_eq!(host.run_pre(&[sh("echo pre >> log")], &mut request).await, Ok(()));
+		assert_eq!(
+			host.run_prep(&pairs, &mut completed, &mut request).await,
+			Err(CommandError::Failed)
+		);
+		assert_eq!(completed, 3);
+		assert_eq!(
+			host.run_cleanup(&pairs[..completed], &[sh("echo post >> log")]).await,
+			Ok(())
+		);
+		assert_eq!(
+			std::fs::read_to_string(dir.path().join("log")).unwrap(),
+			"pre\ndo1\ndo3\ndo4\nundo2\nundo1\npost\n"
+		);
+	}
+
+	#[tokio::test]
+	async fn undo_failure_does_not_skip_other_cleanup() {
+		let dir = tempfile::tempdir().unwrap();
+		let host = commands(dir.path());
+		let (_stop, mut request) = watch::channel(false);
+		let pairs = [
+			PrepCommand {
+				do_command: vec![],
+				undo: sh("echo undo1 >> log"),
+			},
+			PrepCommand {
+				do_command: sh("true"),
+				undo: sh("echo undo2 >> log; exit 4"),
+			},
+		];
+		let mut completed = 0;
+		assert_eq!(host.run_prep(&pairs, &mut completed, &mut request).await, Ok(()));
+		assert_eq!(completed, 2);
+		assert!(
+			host.run_cleanup(&pairs[..completed], &[sh("echo post >> log")])
+				.await
+				.is_err()
+		);
+		assert_eq!(
+			std::fs::read_to_string(dir.path().join("log")).unwrap(),
+			"undo2\nundo1\npost\n"
+		);
+	}
+
+	#[tokio::test]
 	async fn expired_cleanup_budget_does_not_start_commands() {
 		let dir = tempfile::tempdir().unwrap();
 		assert!(
 			commands(dir.path())
-				.run_post_until(&[sh("touch unexpected")], Instant::now())
+				.run_cleanup_until(
+					&[PrepCommand {
+						do_command: vec![],
+						undo: sh("touch unexpected")
+					}],
+					&[sh("touch unexpected")],
+					Instant::now(),
+				)
 				.await
 				.is_err()
 		);
