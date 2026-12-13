@@ -30,7 +30,7 @@ impl H265 {
         let input_image_view = common.source_view();
 
         unsafe {
-            prepare_encode_command_buffer(common.device(), command_buffer, query_pool)?;
+            prepare_encode_command_buffer(&common.context, command_buffer, query_pool)?;
         }
         // Only the references this frame predicts from go to the encode. The
         // rest of the window stays in its DPB slots, untouched.

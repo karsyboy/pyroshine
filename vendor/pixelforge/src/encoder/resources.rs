@@ -731,14 +731,20 @@ pub(crate) unsafe fn record_dpb_barriers(
 ///
 /// The command buffer must not be in use by the GPU.
 pub(crate) unsafe fn prepare_encode_command_buffer(
-    device: &ash::Device,
+    context: &crate::vulkan::VideoContext,
     command_buffer: vk::CommandBuffer,
     query_pool: vk::QueryPool,
 ) -> Result<()> {
+    let device = context.device();
     unsafe {
         device
             .reset_command_buffer(command_buffer, vk::CommandBufferResetFlags::empty())
             .map_err(PixelForgeError::vk("vkResetCommandBuffer"))?;
+    }
+
+    if context.has_host_query_reset() {
+        // The pipeline only returns a slot after its encode fence signals.
+        unsafe { device.reset_query_pool(query_pool, 0, 1) };
     }
 
     let begin_info =
@@ -749,8 +755,8 @@ pub(crate) unsafe fn prepare_encode_command_buffer(
             .map_err(PixelForgeError::vk("vkBeginCommandBuffer"))?;
     }
 
-    unsafe {
-        device.cmd_reset_query_pool(command_buffer, query_pool, 0, 1);
+    if !context.has_host_query_reset() {
+        unsafe { device.cmd_reset_query_pool(command_buffer, query_pool, 0, 1) };
     }
 
     Ok(())
@@ -1048,15 +1054,22 @@ pub(crate) fn get_encoded_session_params(
 /// No-op when `query_pool` is null (i.e. the encode queue family does not
 /// support timestamp queries).
 pub(crate) fn reset_start_timestamp(
-    device: &ash::Device,
+    context: &crate::vulkan::VideoContext,
     command_buffer: vk::CommandBuffer,
     query_pool: vk::QueryPool,
 ) {
     if query_pool.is_null() {
         return;
     }
+    let device = context.device();
+    if context.has_host_query_reset() {
+        // Timestamp pools belong to encode slots, which are reused only after
+        // the completion worker has waited for that slot's encode fence.
+        unsafe { device.reset_query_pool(query_pool, 0, 2) };
+    } else {
+        unsafe { device.cmd_reset_query_pool(command_buffer, query_pool, 0, 2) };
+    }
     unsafe {
-        device.cmd_reset_query_pool(command_buffer, query_pool, 0, 2);
         device.cmd_write_timestamp(
             command_buffer,
             vk::PipelineStageFlags::TOP_OF_PIPE,

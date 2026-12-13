@@ -1805,12 +1805,19 @@ impl InputConverter {
 			device.update_descriptor_sets(&writes, &[]);
 
 			device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+			if self.query_pool != vk::QueryPool::null() && self.context.has_host_query_reset() {
+				// This converter has one query pool and waits its fence before
+				// returning from every dispatch, so no prior GPU use is in flight.
+				device.reset_query_pool(self.query_pool, 0, 2);
+			}
 			device.begin_command_buffer(
 				cmd,
 				&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
 			)?;
 			if self.query_pool != vk::QueryPool::null() {
-				device.cmd_reset_query_pool(cmd, self.query_pool, 0, 2);
+				if !self.context.has_host_query_reset() {
+					device.cmd_reset_query_pool(cmd, self.query_pool, 0, 2);
+				}
 				device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, self.query_pool, 0);
 			}
 

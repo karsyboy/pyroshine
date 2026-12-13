@@ -370,7 +370,7 @@ impl EncoderCommon {
         let rc_layers = [self.rate_control_layer(state).push(&mut codec_layer)];
         let mut rc_info = self.rate_control_info(state, &rc_layers);
 
-        reset_start_timestamp(self.device(), command_buffer, timestamp_query_pool);
+        reset_start_timestamp(&self.context, command_buffer, timestamp_query_pool);
 
         // Ash links pNext chains in place, so each command needs its own
         // extension structs. The first frame sets rate control with the
