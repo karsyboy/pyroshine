@@ -3887,10 +3887,7 @@ mod tests {
 			});
 			let wait_started = std::time::Instant::now();
 			let _ = tracker.wait_paused(&frame_rx, wakes);
-			assert!(
-				tracker.wanted(),
-				"demand.set(true) must wake wait_paused itself"
-			);
+			assert!(tracker.wanted(), "demand.set(true) must wake wait_paused itself");
 			assert!(
 				wait_started.elapsed() < Duration::from_millis(500),
 				"wait_paused should wake promptly on demand, not at its 1s timeout"
