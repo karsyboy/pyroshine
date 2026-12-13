@@ -343,6 +343,10 @@ pub(crate) struct DirectAudioTarget {
 	authorization: AuthorizationReceiver,
 	endpoint: std::sync::Mutex<Option<(u64, std::net::SocketAddr)>>,
 	active_generation: std::sync::atomic::AtomicU64,
+	/// Packets queued onto the async fallback channel (e.g. after `WouldBlock`)
+	/// that have not yet been drained by the packet handler. While non-zero,
+	/// subsequent packets also route through the channel to preserve send order.
+	queued_backlog: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,7 +369,21 @@ impl DirectAudioTarget {
 			authorization,
 			endpoint: std::sync::Mutex::new(None),
 			active_generation: std::sync::atomic::AtomicU64::new(0),
+			queued_backlog: std::sync::atomic::AtomicUsize::new(0),
 		})
+	}
+
+	pub(crate) fn note_queued(&self) {
+		self.queued_backlog
+			.fetch_add(1, std::sync::atomic::Ordering::Release);
+	}
+
+	pub(crate) fn note_drained(&self) {
+		let _ = self.queued_backlog.fetch_update(
+			std::sync::atomic::Ordering::AcqRel,
+			std::sync::atomic::Ordering::Acquire,
+			|n| Some(n.saturating_sub(1)),
+		);
 	}
 
 	pub(crate) fn publish(
@@ -402,13 +420,25 @@ impl DirectAudioTarget {
 		if self.active_generation.load(std::sync::atomic::Ordering::Acquire) != generation {
 			return DirectSendOutcome::Drop;
 		}
-		let addr = match *self.endpoint.lock().unwrap() {
-			Some((endpoint_gen, addr)) if endpoint_gen == generation => addr,
-			_ => return DirectSendOutcome::Drop,
+		if self.queued_backlog.load(std::sync::atomic::Ordering::Acquire) > 0 {
+			return DirectSendOutcome::FallbackChannel;
+		}
+		// Hold the endpoint lock across the non-blocking `send_to` so
+		// `publish(..., paused = true, ...)` cannot acknowledge Pause until any
+		// in-flight direct send to the old endpoint has completed.
+		let endpoint = self.endpoint.lock().unwrap();
+		let Some((endpoint_gen, addr)) = *endpoint else {
+			return DirectSendOutcome::Drop;
 		};
+		if endpoint_gen != generation {
+			return DirectSendOutcome::Drop;
+		}
 		match self.socket.send_to(data, addr) {
 			Ok(_) => DirectSendOutcome::Sent,
-			Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => DirectSendOutcome::FallbackChannel,
+			Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+				drop(endpoint);
+				DirectSendOutcome::FallbackChannel
+			},
 			Err(e) => {
 				tracing::warn!("Failed to send packet to client: {e}");
 				DirectSendOutcome::Sent
@@ -775,9 +805,11 @@ fn spawn_handle_audio_packets_with_direct(
 	direct_target: Option<std::sync::Arc<DirectAudioTarget>>,
 ) {
 	tokio::spawn(async move {
-		// Declared first so it is released after the socket and channel below.
+		// Declared first so it is released after the socket, cloned direct-target
+		// socket, and channel below.
 		let _worker = worker;
 		let socket = socket;
+		let direct_target = direct_target;
 		let mut packet_rx = packet_rx;
 		if stop.is_shutdown_triggered() {
 			tracing::debug!("Audio packet handler stopped before start signal.");
@@ -840,6 +872,9 @@ fn spawn_handle_audio_packets_with_direct(
 								&& let Err(e) = stop.wrap_cancel(socket.send_to(packet.as_slice(), client_address)).await.unwrap_or(Ok(0)) {
 									tracing::warn!("Failed to send packet to client: {e}");
 								}
+							if let Some(target) = &direct_target {
+								target.note_drained();
+							}
 						},
 						_ => {
 							tracing::debug!("Audio packet channel closed.");

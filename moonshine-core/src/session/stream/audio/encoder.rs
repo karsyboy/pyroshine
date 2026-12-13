@@ -243,15 +243,21 @@ impl AudioEncoderInner {
 			if let Some(direct) = &direct_target {
 				match direct.try_send(generation, bytes) {
 					DirectSendOutcome::Sent | DirectSendOutcome::Drop => return true,
-					DirectSendOutcome::FallbackChannel => {},
+					DirectSendOutcome::FallbackChannel => {
+						direct.note_queued();
+					},
 				}
 			}
-			packet_tx
+			let sent = packet_tx
 				.blocking_send(AudioPacketMessage::Packet {
 					generation,
 					data: bytes.to_vec(),
 				})
-				.is_ok()
+				.is_ok();
+			if !sent && let Some(direct) = &direct_target {
+				direct.note_drained();
+			}
+			sent
 		};
 
 		while !stop.is_shutdown_triggered() {
