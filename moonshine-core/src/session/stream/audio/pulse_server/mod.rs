@@ -148,6 +148,8 @@ struct Client {
 	props: Option<pulse::Props>,
 	incoming: BytesMut,
 	outgoing: BytesMut,
+	/// Reusable serialization scratch buffer for `commands::write_reply`.
+	reply_scratch: Vec<u8>,
 	writable_registered: bool,
 	playback_streams: BTreeMap<u32, PlaybackStream>,
 	record_streams: BTreeMap<u32, record::RecordStream>,
@@ -230,6 +232,10 @@ pub(crate) struct PulseServer {
 	frame_tx: super::AudioFrameSender,
 	frame_recycle_rx: crossbeam_channel::Receiver<AudioFrame>,
 	spare_frame: Option<AudioFrame>,
+	/// Reusable scratch buffer used to drain playback streams while no client
+	/// wants encoded audio (`!demand.wanted()`), avoiding waking `audio-encode`.
+	discard_buf: Vec<f32>,
+	demand: crate::session::stream::MediaDemand,
 	/// Reusable scratch list of client tokens flushed each audio clock tick.
 	flush_tokens: Vec<mio::Token>,
 	/// Reusable socket read scratch buffer shared across clients on this thread.
@@ -349,6 +355,7 @@ impl PulseServer {
 		stop: ShutdownManager<SessionShutdownReason>,
 		reconfigure_rx: crossbeam_channel::Receiver<PulseReconfigure>,
 		generation: u64,
+		demand: crate::session::stream::MediaDemand,
 		microphone: Option<MicrophoneFeed>,
 		counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 	) -> Result<(), Error> {
@@ -438,6 +445,8 @@ impl PulseServer {
 			frame_tx,
 			frame_recycle_rx,
 			spare_frame: None,
+			discard_buf: Vec::new(),
+			demand,
 			flush_tokens: Vec::new(),
 			read_scratch: vec![0u8; READ_SCRATCH_SIZE].into_boxed_slice(),
 			clients: BTreeMap::new(),
@@ -577,6 +586,7 @@ impl PulseServer {
 								props: None,
 								incoming: BytesMut::new(),
 								outgoing: BytesMut::new(),
+								reply_scratch: Vec::new(),
 								writable_registered: false,
 								playback_streams: BTreeMap::new(),
 								record_streams: BTreeMap::new(),
@@ -901,30 +911,44 @@ impl PulseServer {
 		let capture_ts = self.epoch.elapsed().as_millis() as u64;
 		let channels = self.server_state.capture_channels as u32;
 		let num_frames = CAPTURE_SAMPLE_RATE / self.clock_rate_hz;
-		let encode_len = num_frames * channels;
+		let encode_len = (num_frames * channels) as usize;
+		let demand_wanted = self.demand.wanted();
 
-		let mut frame = match self.frame_recycle_rx.try_recv() {
-			Ok(mut frame) => {
-				frame.buf.resize(encode_len as usize, 0.0);
-				frame.buf.fill(0.0);
-				frame
-			},
-			Err(crossbeam_channel::TryRecvError::Empty) => {
-				if let Some(mut frame) = self.spare_frame.take() {
-					frame.buf.resize(encode_len as usize, 0.0);
+		let mut frame = if demand_wanted {
+			let frame = match self.frame_recycle_rx.try_recv() {
+				Ok(mut frame) => {
+					frame.buf.resize(encode_len, 0.0);
 					frame.buf.fill(0.0);
 					frame
-				} else {
-					// Recycle pool temporarily exhausted; allocate a fresh frame to avoid
-					// deadlocking the encoder which is blocked on frame_rx.recv().
-					AudioFrame {
-						buf: vec![0.0; encode_len as usize],
-						generation: self.generation,
-						capture_ts_ms: 0,
+				},
+				Err(crossbeam_channel::TryRecvError::Empty) => {
+					if let Some(mut frame) = self.spare_frame.take() {
+						frame.buf.resize(encode_len, 0.0);
+						frame.buf.fill(0.0);
+						frame
+					} else {
+						// Recycle pool temporarily exhausted; allocate a fresh frame to avoid
+						// deadlocking the encoder which is blocked on frame_rx.recv().
+						AudioFrame {
+							buf: vec![0.0; encode_len],
+							generation: self.generation,
+							capture_ts_ms: 0,
+						}
 					}
-				}
-			},
-			Err(crossbeam_channel::TryRecvError::Disconnected) => return Ok(()),
+				},
+				Err(crossbeam_channel::TryRecvError::Disconnected) => return Ok(()),
+			};
+			Some(frame)
+		} else {
+			if self.discard_buf.len() != encode_len {
+				self.discard_buf.resize(encode_len, 0.0);
+			}
+			self.discard_buf.fill(0.0);
+			None
+		};
+		let mix_buf: &mut [f32] = match frame.as_mut() {
+			Some(frame) => &mut frame.buf,
+			None => &mut self.discard_buf,
 		};
 
 		for client in self.clients.values_mut() {
@@ -943,7 +967,7 @@ impl PulseServer {
 					let draining = !stream.drains.is_empty();
 					let drained = stream
 						.buffer
-						.drain_and_mix(num_frames as usize, &mut frame.buf, volume, draining);
+						.drain_and_mix(num_frames as usize, mix_buf, volume, draining);
 
 					if !drained {
 						// Buffer underrun: notify client and (re-)enter prebuffering.
@@ -1022,25 +1046,27 @@ impl PulseServer {
 		}
 		self.flush_tokens = tokens;
 
-		// Apply sink-level volume.
-		if self.server_state.sink_muted {
-			frame.buf.fill(0.0);
-		} else if self.server_state.sink_volume.iter().any(|&v| v != 1.0) {
-			let vol = &self.server_state.sink_volume;
-			for (i, sample) in frame.buf.iter_mut().enumerate() {
-				*sample *= vol[i % vol.len()];
+		if let Some(mut frame) = frame {
+			// Apply sink-level volume.
+			if self.server_state.sink_muted {
+				frame.buf.fill(0.0);
+			} else if self.server_state.sink_volume.iter().any(|&v| v != 1.0) {
+				let vol = &self.server_state.sink_volume;
+				for (i, sample) in frame.buf.iter_mut().enumerate() {
+					*sample *= vol[i % vol.len()];
+				}
 			}
-		}
 
-		frame.capture_ts_ms = capture_ts;
-		frame.generation = self.generation;
-		match self.frame_tx.try_send(frame) {
-			Ok(()) => {},
-			Err(crossbeam_channel::TrySendError::Full(frame)) => {
-				// Encoder is behind; stash the frame so we don't lose the allocation.
-				self.spare_frame = Some(frame);
-			},
-			Err(crossbeam_channel::TrySendError::Disconnected(_)) => return Ok(()),
+			frame.capture_ts_ms = capture_ts;
+			frame.generation = self.generation;
+			match self.frame_tx.try_send(frame) {
+				Ok(()) => {},
+				Err(crossbeam_channel::TrySendError::Full(frame)) => {
+					// Encoder is behind; stash the frame so we don't lose the allocation.
+					self.spare_frame = Some(frame);
+				},
+				Err(crossbeam_channel::TrySendError::Disconnected(_)) => return Ok(()),
+			}
 		}
 
 		Ok(())
@@ -1099,6 +1125,7 @@ mod epoch_tests {
 			stop.clone(),
 			command_rx,
 			1,
+			crate::session::stream::MediaDemand::new(),
 			None,
 			Default::default(),
 		)
@@ -1152,6 +1179,49 @@ mod epoch_tests {
 		stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
 		stop.wait_shutdown_complete().await;
 	}
+
+	#[tokio::test]
+	async fn pulse_skips_encoder_frames_when_media_demand_is_off() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("native");
+		let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+		let (frame_tx, frame_rx) = super::super::audio_frame_channel(3);
+		let (_recycle_tx, recycle_rx) = crossbeam_channel::bounded(3);
+		let (_commands, command_rx) = crossbeam_channel::unbounded();
+		let stop = ShutdownManager::new();
+		let demand = crate::session::stream::MediaDemand::new();
+		demand.set(false);
+		PulseServer::spawn(
+			listener,
+			path,
+			2,
+			5,
+			frame_tx,
+			recycle_rx,
+			stop.clone(),
+			command_rx,
+			1,
+			demand.clone(),
+			None,
+			Default::default(),
+		)
+		.unwrap();
+		// Several 5 ms ticks pass with demand off: nothing should be pushed to the encoder.
+		let rx = frame_rx.clone();
+		let skipped = tokio::task::spawn_blocking(move || rx.recv_timeout(time::Duration::from_millis(35)))
+			.await
+			.unwrap();
+		assert!(matches!(skipped, Err(crossbeam_channel::RecvTimeoutError::Timeout)));
+		// Turning demand back on immediately resumes encoder frame delivery.
+		demand.set(true);
+		let frame = tokio::task::spawn_blocking(move || frame_rx.recv_timeout(time::Duration::from_secs(1)))
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(frame.buf.len(), 48 * 5 * 2);
+		stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
+		stop.wait_shutdown_complete().await;
+	}
 }
 
 /// Review 2026-10-05 STAB-006: a client's end of stream and a client that never
@@ -1192,6 +1262,7 @@ mod receive_tests {
 				stop.clone(),
 				command_rx,
 				1,
+				crate::session::stream::MediaDemand::new(),
 				None,
 				Default::default(),
 			)
@@ -1910,6 +1981,7 @@ mod receive_tests {
 				stop.clone(),
 				command_rx,
 				1,
+				crate::session::stream::MediaDemand::new(),
 				None,
 				Default::default(),
 			)
@@ -2040,6 +2112,7 @@ mod receive_tests {
 			stop.clone(),
 			command_rx,
 			1,
+			crate::session::stream::MediaDemand::new(),
 			Some(feed.clone()),
 			Default::default(),
 		)

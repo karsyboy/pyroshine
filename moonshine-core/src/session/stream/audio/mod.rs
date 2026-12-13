@@ -29,6 +29,8 @@ struct AudioFrameQueueInner {
 	capacity: usize,
 	senders: usize,
 	receivers: usize,
+	recv_waiters: usize,
+	send_waiters: usize,
 }
 
 pub(crate) struct AudioFrameSender {
@@ -46,6 +48,8 @@ pub(crate) fn audio_frame_channel(capacity: usize) -> (AudioFrameSender, AudioFr
 			capacity,
 			senders: 1,
 			receivers: 1,
+			recv_waiters: 0,
+			send_waiters: 0,
 		}),
 		Condvar::new(),
 	));
@@ -111,8 +115,11 @@ impl AudioFrameSender {
 			return Err(crossbeam_channel::TrySendError::Full(frame));
 		}
 		inner.buf.push_back(frame);
+		let wake = inner.recv_waiters > 0;
 		drop(inner);
-		self.shared.1.notify_one();
+		if wake {
+			self.shared.1.notify_one();
+		}
 		Ok(())
 	}
 
@@ -125,11 +132,16 @@ impl AudioFrameSender {
 			}
 			if inner.buf.len() < inner.capacity {
 				inner.buf.push_back(frame);
+				let wake = inner.recv_waiters > 0;
 				drop(inner);
-				self.shared.1.notify_one();
+				if wake {
+					self.shared.1.notify_one();
+				}
 				return Ok(());
 			}
+			inner.send_waiters += 1;
 			inner = self.shared.1.wait(inner).unwrap();
+			inner.send_waiters -= 1;
 		}
 	}
 }
@@ -138,8 +150,11 @@ impl AudioFrameReceiver {
 	pub(crate) fn try_recv(&self) -> Result<AudioFrame, crossbeam_channel::TryRecvError> {
 		let mut inner = self.shared.0.lock().unwrap();
 		if let Some(frame) = inner.buf.pop_front() {
+			let wake = inner.send_waiters > 0;
 			drop(inner);
-			self.shared.1.notify_one();
+			if wake {
+				self.shared.1.notify_one();
+			}
 			return Ok(frame);
 		}
 		if inner.senders == 0 {
@@ -152,8 +167,11 @@ impl AudioFrameReceiver {
 	pub(crate) fn recv_timeout(&self, timeout: Duration) -> Result<AudioFrame, crossbeam_channel::RecvTimeoutError> {
 		let mut inner = self.shared.0.lock().unwrap();
 		if let Some(frame) = inner.buf.pop_front() {
+			let wake = inner.send_waiters > 0;
 			drop(inner);
-			self.shared.1.notify_one();
+			if wake {
+				self.shared.1.notify_one();
+			}
 			return Ok(frame);
 		}
 		if inner.senders == 0 {
@@ -165,11 +183,16 @@ impl AudioFrameReceiver {
 			if remaining.is_zero() {
 				return Err(crossbeam_channel::RecvTimeoutError::Timeout);
 			}
-			let (next, _) = self.shared.1.wait_timeout(inner, remaining).unwrap();
+			inner.recv_waiters += 1;
+			let (mut next, _) = self.shared.1.wait_timeout(inner, remaining).unwrap();
+			next.recv_waiters -= 1;
 			inner = next;
 			if let Some(frame) = inner.buf.pop_front() {
+				let wake = inner.send_waiters > 0;
 				drop(inner);
-				self.shared.1.notify_one();
+				if wake {
+					self.shared.1.notify_one();
+				}
 				return Ok(frame);
 			}
 			if inner.senders == 0 {
@@ -873,6 +896,7 @@ impl AudioStream {
 				self.stop.clone(),
 				pulse_reconfigure_rx,
 				generation,
+				demand.clone(),
 				microphone_feed,
 				self.counters.clone(),
 			)

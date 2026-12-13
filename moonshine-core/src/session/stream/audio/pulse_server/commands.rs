@@ -1034,7 +1034,15 @@ fn write_reply<T: pulse::CommandReply + std::fmt::Debug>(
 	version: u16,
 ) -> Result<(), Error> {
 	tracing::trace!("sending reply [{}] ({}): {:#?}", seq, version, reply);
-	pulse::write_reply_message(&mut ClientWriter(&mut client.outgoing), seq, reply, version)?;
+	// Reuse a per-client scratch buffer instead of `write_reply_message`'s
+	// temporary `Vec::new()`, avoiding malloc/realloc churn on periodic
+	// `GetPlaybackLatency` queries.
+	client.reply_scratch.clear();
+	let len = pulse::encode_reply_message(&mut client.reply_scratch, seq, reply, version)?;
+	client.outgoing.extend_from_slice(&client.reply_scratch[..len]);
+	if client.reply_scratch.capacity() > 4096 {
+		client.reply_scratch.shrink_to(4096);
+	}
 	Ok(())
 }
 
