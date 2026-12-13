@@ -244,8 +244,9 @@ state never means idle.
   it last; media flows only after the client's `StartB`.
 - Teardown has one owner. It stops the application's sandbox first, then the
   session's workers, and reports `Idle` only once the sandbox's init has
-  exited and every worker has joined: within 11 s for the application and 25 s
-  end to end. Missing a deadline is terminal: the service shuts down for its
+  exited, host cleanup has completed and every worker has joined: within 240 s
+  for the application lifecycle and 250 s end to end (Game Mode). Missing a
+  deadline or failing host cleanup is terminal: the service shuts down for its
   supervisor to restart it.
 
 See [Session lifecycle](SESSION_LIFECYCLE.md#session-ownership-and-shutdown)

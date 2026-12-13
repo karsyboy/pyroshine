@@ -53,7 +53,8 @@ pub mod stream;
 ///
 /// The launch itself is owned by the session manager, not the HTTP request:
 /// when this expires the handler stops the session, which cancels the launch
-/// and stops any transient unit systemd already created for it.
+/// and awaits its registered sandbox lifecycle. This is the aggregate launch
+/// wait for HTTP/browser, not the per-command or early-exit timeout.
 pub(crate) const APP_LAUNCH_HTTP_TIMEOUT_SECS: u64 = 60;
 
 /// Fixed name of the application's transient user-systemd unit. Only one
@@ -95,7 +96,8 @@ pub fn application_unit_name() -> &'static str {
 	})
 }
 
-/// Whether this process's application sandbox (see [`application_unit_name`]) still runs.
+/// Whether this process's application lifecycle (see [`application_unit_name`]) is still owned,
+/// including preparation, teardown and failed cleanup.
 pub fn application_running() -> bool {
 	crate::sandbox::is_running(application_unit_name())
 }
@@ -328,8 +330,12 @@ impl SessionBackend for SystemSession {
 		.await
 	}
 
-	async fn launch(&self, session: InitializedSession) -> Result<LaunchedSession, SessionFailure> {
-		session.launch(&self.frame_limit, &self.sandbox).await
+	async fn launch(
+		&self,
+		session: InitializedSession,
+		launch_stop: ShutdownManager<SessionShutdownReason>,
+	) -> Result<LaunchedSession, SessionFailure> {
+		session.launch(&self.frame_limit, &self.sandbox, launch_stop).await
 	}
 
 	async fn start(
@@ -399,7 +405,7 @@ impl SessionBackend for SystemSession {
 		Ok(())
 	}
 
-	async fn stop_application(&self, unit_name: &str) -> Result<(), ()> {
+	async fn stop_application(&self, unit_name: &str) -> Result<(), crate::sandbox::StopError> {
 		application::stop_application_unit(unit_name).await
 	}
 
@@ -542,6 +548,7 @@ impl InitializedSession {
 		self,
 		frame_limit: &frame_limit::FrameLimitConfig,
 		sandbox: &crate::sandbox::SandboxConfig,
+		launch_stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<LaunchedSession, SessionFailure> {
 		let Self {
 			seat_input,
@@ -591,28 +598,46 @@ impl InitializedSession {
 		let pulse_socket_path = audio.pulse_socket_path.clone();
 		let extra_env = application_environment::snapshot(&context, capabilities.hdr());
 
-		let application = Application::spawn(
-			context.application.clone(),
-			ApplicationContext {
-				seat_input,
-				unit_name: application_unit_name().to_string(),
-				session_name: pulse_runtime_subdir().to_string(),
-				sandbox: sandbox.clone(),
-				pulse_socket_path,
-				xdisplay: display.xdisplay,
-				wayland_display: display.wayland_display.clone(),
-				// Keep HDR-capable application paths enabled so a later reconnect can
-				// switch SDR/HDR without relaunching the application.
-				hdr: capabilities.hdr(),
-				// Fixed for the application's lifetime: a resume at another frame
-				// rate keeps the limit the launching stream set.
-				frame_limit: frame_limit::resolve(frame_limit, &context.application.frame_limit, context.refresh_rate),
-				extra_env,
+		if launch_stop.is_shutdown_triggered() {
+			return Err(SessionFailure::cancelled());
+		}
+		let application = launch_stop
+			.wrap_cancel(Application::spawn(
+				context.application.clone(),
+				ApplicationContext {
+					seat_input,
+					unit_name: application_unit_name().to_string(),
+					session_name: pulse_runtime_subdir().to_string(),
+					sandbox: sandbox.clone(),
+					pulse_socket_path,
+					xdisplay: display.xdisplay,
+					wayland_display: display.wayland_display.clone(),
+					// Keep HDR-capable application paths enabled so a later reconnect can
+					// switch SDR/HDR without relaunching the application.
+					hdr: capabilities.hdr(),
+					// Fixed for the application's lifetime: a resume at another frame
+					// rate keeps the limit the launching stream set.
+					frame_limit: frame_limit::resolve(
+						frame_limit,
+						&context.application.frame_limit,
+						context.refresh_rate,
+					),
+					extra_env,
+				},
+				stop,
+				cause,
+			))
+			.await;
+		let application = match application {
+			Ok(result) => result?,
+			Err(_) => {
+				// Dropping Application::spawn requests cancellation of its registered owner.
+				// Await it *here*, while capture, audio and control are still owned by this
+				// future. The manager joins the sticky result again before allowing Idle.
+				let _ = application::stop_application_unit(application_unit_name()).await;
+				return Err(SessionFailure::cancelled());
 			},
-			stop,
-			cause,
-		)
-		.await?;
+		};
 
 		Ok(LaunchedSession {
 			context,

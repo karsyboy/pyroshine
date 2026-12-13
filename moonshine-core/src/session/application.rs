@@ -222,14 +222,15 @@ impl Application {
 		// The previous session's application must be gone: two sandboxes would share the
 		// session's sockets and pads.
 		if crate::sandbox::is_running(&context.unit_name) {
-			crate::sandbox::stop_named(&context.unit_name).await.map_err(|()| {
+			crate::sandbox::stop_named(&context.unit_name).await.map_err(|error| {
 				tracing::error!(
 					name = context.unit_name,
-					"The previous application is still running; refusing to launch over it"
+					?error,
+					"The previous application lifecycle is incomplete; refusing to launch over it"
 				);
 				SessionFailure::new(
 					"previous_application_running",
-					"The previous session's application is still running.",
+					"The previous session's application lifecycle is incomplete.",
 				)
 				.with_hint("Restart Pyroshine to stop it.")
 			})?;
@@ -263,17 +264,17 @@ impl Application {
 
 		let launched_at = Instant::now();
 		let sandbox = SandboxedApplication::spawn(LaunchSpec {
-			sandbox: &context.sandbox,
-			registry_name: &context.unit_name,
-			name: &config.title,
-			session_name: &context.session_name,
-			command: &config.command,
+			sandbox: context.sandbox,
+			registry_name: context.unit_name.clone(),
+			name: config.title.clone(),
+			session_name: context.session_name,
+			command: config.command.clone(),
 			envs,
 			working_directory,
-			pre_commands: &config.pre_command,
-			post_commands: &config.post_command,
-			stdout: &config.stdout,
-			stderr: &config.stderr,
+			pre_commands: config.pre_command.clone(),
+			post_commands: config.post_command.clone(),
+			stdout: config.stdout.clone(),
+			stderr: config.stderr.clone(),
 			host_gamepads: config.host_gamepads,
 			steam_integration: crate::session::steam_instance::launches_steam(&config.command),
 			launch_timeout: Duration::from_secs(config.launch_timeout_secs),
@@ -290,6 +291,7 @@ impl Application {
 				launched_at,
 			},
 			sandbox,
+			context.unit_name,
 			stop,
 			cause,
 		);
@@ -389,7 +391,8 @@ fn launch_failure(config: &ApplicationConfig, error: LaunchError, launched_at: I
 				 installed and unprivileged user namespaces allowed.",
 			)
 		},
-		LaunchError::PreCommand => SessionFailure::new(
+		LaunchError::Cancelled => SessionFailure::cancelled(),
+		LaunchError::PreCommand | LaunchError::PreCommandUnterminated => SessionFailure::new(
 			"application_pre_command_failed",
 			format!("A pre command of \"{}\" failed.", config.title),
 		)
@@ -438,11 +441,8 @@ fn output_hint(title: &str, stdout: &Option<String>, stderr: &Option<String>) ->
 	)
 }
 
-/// Stop the session's application sandbox and establish that it terminated.
-///
-/// `Ok` means no sandbox runs under `unit_name` any more. `Err` means termination could not be
-/// established. Idempotent; bounded by [`APPLICATION_STOP_DEADLINE`].
-pub(crate) async fn stop_application_unit(unit_name: &str) -> Result<(), ()> {
+/// Stop the application and await its owned host cleanup. Idempotent on success.
+pub(crate) async fn stop_application_unit(unit_name: &str) -> Result<(), crate::sandbox::StopError> {
 	tracing::info!(name = unit_name, "Stopping the application's sandbox.");
 	crate::sandbox::stop_named(unit_name).await
 }
@@ -794,23 +794,31 @@ impl ExitReport {
 fn spawn_exit_monitor(
 	report: ExitReport,
 	sandbox: SandboxedApplication,
+	unit_name: String,
 	stop: ShutdownManager<SessionShutdownReason>,
 	cause: StopCauseSlot,
 ) -> JoinHandle<()> {
 	let mut exited = sandbox.exited();
 	tokio::spawn(async move {
 		tokio::select! {
-			outcome = exited.wait_for(Option::is_some) => {
+			outcome = async {
+				// Return an owned status, not a watch read guard, before awaiting cleanup.
+				exited.wait_for(Option::is_some).await.map(|outcome| {
+					(*outcome).clone().expect("waited for an exit status")
+				})
+			} => {
 				let Ok(outcome) = outcome else {
 					tracing::warn!("Application exit monitor stopped unexpectedly.");
 					return;
 				};
-				let outcome = outcome.clone().expect("waited for an exit status");
 				let exit = ExitStatus::from(&outcome);
 				let exit_cause = report.cause(&exit);
 				tracing::info!(status = outcome.describe(), "{} Stopping session.", exit_cause.detail);
 				// Recorded before the stop so teardown reports it.
 				cause.record(exit_cause);
+				// A natural exit is published before host cleanup. Do not stop workers
+				// until that cleanup finishes; the manager will also join any sticky failure.
+				let _ = crate::sandbox::stop_named(&unit_name).await;
 				let _ = stop.trigger_shutdown(SessionShutdownReason::ApplicationStopped);
 			},
 			_ = stop.wait_shutdown_triggered() => {},
@@ -1102,6 +1110,44 @@ mod tests {
 			stop_application_unit(&unit).await.unwrap();
 		}
 
+		/// A natural exit keeps the session alive until the host post command is complete.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+		#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
+		async fn natural_exit_waits_for_host_cleanup_before_session_shutdown() {
+			require_sandbox();
+			let directory = tempfile::tempdir().unwrap();
+			let mut config = shell("Cleanup barrier", "sleep 1", 0);
+			config.working_directory = Some(directory.path().to_path_buf());
+			config.post_command = vec![vec![
+				"sh".into(),
+				"-c".into(),
+				"touch entered; while [ ! -f release ]; do sleep 0.02; done".into(),
+			]];
+			let (launched, unit, stop, _) = launch("natural-cleanup", config).await;
+			let application = launched.unwrap();
+			let entered = tokio::time::timeout(Duration::from_secs(10), async {
+				while !directory.path().join("entered").exists() {
+					tokio::time::sleep(Duration::from_millis(10)).await;
+				}
+			})
+			.await;
+			let stopped_early = tokio::time::timeout(Duration::from_millis(100), stop.wait_shutdown_triggered())
+				.await
+				.is_ok();
+			// Release before assertions, even when the regression reproduces.
+			std::fs::write(directory.path().join("release"), "").unwrap();
+			entered.unwrap();
+			assert!(!stopped_early);
+			assert_eq!(
+				tokio::time::timeout(Duration::from_secs(10), stop.wait_shutdown_triggered())
+					.await
+					.unwrap(),
+				SessionShutdownReason::ApplicationStopped
+			);
+			drop(application);
+			stop_application_unit(&unit).await.unwrap();
+		}
+
 		/// Stopping the sandbox ends every process in it, also ones that ignore SIGTERM and ones
 		/// that went to the background, within the stop deadline.
 		#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1172,7 +1218,8 @@ mod tests {
 			let main = wait_for("main.txt").await;
 			drop(application);
 			stop_application_unit(&unit).await.unwrap();
-			let post = wait_for("post.txt").await;
+			let post = std::fs::read_to_string(directory.path().join("post.txt"))
+				.expect("successful stop includes the post command");
 			for (file, written) in [
 				(
 					"pre.txt",

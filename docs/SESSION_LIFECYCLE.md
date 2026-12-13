@@ -191,38 +191,74 @@ device must outlive the thread, not only the compositor loop.
 **Teardown** has a single owner per session, started by user cancel, a worker or
 application exit (through a per-session watchdog that only hands over), a failed
 transition, or service shutdown. In order, it stops the application's sandbox
-while the compositor and audio still serve it (if a transition is in flight,
-that is cancelled first and the sandbox is stopped after it hands back), triggers the
-session stop, drops the owned state, waits for every worker and transition,
+while the compositor and audio still serve it. An in-flight Game Mode launch
+has its own cancellation boundary: it stops the application owner while retaining
+capture/audio handles, then hands back to teardown. Other in-flight transitions
+retain their worker cancellation boundary. Teardown triggers the session stop,
+drops the owned state, waits for every worker and transition,
 drops state handed back by transitions, then reports `Idle` and returns freed
 heap memory to the system (`malloc_trim` on a blocking thread: each session's
 threads get their own glibc arenas, which otherwise keep it). The
-sandbox name is recorded before a launch starts, and the sandbox registers under
-it as soon as bwrap reports its init, so a launch cancelled after that is still
-stopped; a launch cancelled earlier kills bwrap (`kill_on_drop`), and the init
-dies with it. `Application` drop never blocks; stopping the sandbox is an
-awaited, bounded task on a blocking thread.
+sandbox name is recorded before a launch starts, and the lifecycle registers
+before any host preparation runs. Cancelling the launch waiter requests stop
+of that owner, which retains partial setup resources until teardown.
+`Application` drop never blocks; termination and resource release are awaited.
 
-`Idle` requires established application termination: the sandbox's init (PID 1
-of its namespace) must have exited, which ends every process left in the
-namespace. The stop sends the init SIGTERM; it forwards SIGTERM to every
-process and SIGKILLs what is left after 5 s; Pyroshine waits 8 s on the init's
-pidfd, then SIGKILLs it and waits 2 s more (`sandbox::launcher`). Then the
-device helper, the uinput proxy and the sandbox's cgroup go, and the post
-commands start on their own thread (the session does not wait for them). If
-termination cannot be established, the session follows the terminal teardown
-policy below instead of becoming idle. A launch first stops a sandbox still
-registered under the same name and refuses to start if it does not stop.
+`Idle` requires established application termination **and** successful host
+cleanup. One application lifecycle task is registered by name before running
+pre commands. It owns the environment, partial sandbox setup, bwrap and its
+pidfd, device resources and post commands. Cancelling the launch waiter requests
+stop; concurrent stop requests await the same completion result. The registry
+entry is retained during preparation and cleanup and remains on failure, so a
+replacement cannot overlap old host commands. A natural exit records its
+cause immediately but the exit monitor waits for host cleanup before signalling
+worker shutdown. Disconnect and resume do not
+run commands again.
 
-**Deadlines.** Application stop is bounded to 11 s (`APPLICATION_STOP_DEADLINE`:
-the 8 s SIGTERM wait, 2 s after SIGKILL, and 1 s of slack) and
-worker exit to the rest of a 25 s end-to-end deadline
-(`SESSION_TEARDOWN_DEADLINE`). Exceeding the deadline, or failing to establish
-that the application terminated, is terminal: the session stays `Stopping`, new
-sessions are refused, and the service shuts down for its supervisor to restart
-it. Service shutdown (SIGTERM/SIGINT) waits for session teardown within the same
-deadline. It exits with status 0 once the session manager is idle. Incomplete
-teardown returns a failure status.
+The sandbox's init (PID 1 of its namespace) must have exited, which ends every
+process left in the namespace. The stop sends the init SIGTERM; it forwards
+SIGTERM to every process and SIGKILLs what is left after 5 s; Pyroshine waits 8 s
+on the init's pidfd, then SIGKILLs it and waits 2 s more (`sandbox::launcher`).
+It then reaps bwrap and releases the device helper, uinput proxy and cgroup on a
+blocking worker. The helper is stopped before joining the device thread; each
+host worker and helper has a 2 s termination bound. An empty cgroup that cannot
+be removed is a warning; a populated or unverifiable cgroup is a teardown failure.
+Post commands run in their configured order only after termination and resource
+release are established. They also run after a failed pre or setup, once the
+pre command and any started application have been stopped. Failed post commands
+are logged and subsequent commands are attempted unless the aggregate deadline
+or unconfirmed command termination makes that unsafe. On ordinary stop,
+natural exit, and manager-cancelled Game Mode launch, the session's worker
+shutdown is deferred until cleanup. A worker that already failed (or a failed
+capture) cannot be kept available; other transition cancellation paths may
+also shut workers down first. A failed, cancelled or timed-out host command
+has its process group terminated before its leader is reaped. Commands that
+successfully start a background service retain their legacy behavior; a process
+that escapes the command's group is outside this guarantee.
+
+**Deadlines.** Each host command retains its 90 s execution limit, with up to
+2 s for reaping and verifying its process group. The HTTP/browser launch wait
+is independently limited to 60 s in total (including capture, preparation and
+startup); a timeout requests teardown and waits for cleanup. The total host cleanup budget
+is 180 s including that reaping. Application lifecycle stop has a 240 s ceiling
+(`APPLICATION_STOP_DEADLINE`) including cancellation during partial sandbox
+setup; the complete Game Mode teardown is bounded by 250 s
+(`SESSION_TEARDOWN_DEADLINE`). Desktop Mode keeps its separate 30 s bound. The
+packaged and Nix systemd services use `KillMode=mixed` and `TimeoutStopSec=270`
+so the initial SIGTERM reaches the server rather than killing its cleanup
+children. Existing custom units must allow the same stop budget.
+
+A deadline breach, unconfirmed termination or failed host cleanup is terminal:
+new sessions are refused and the service shuts down for its supervisor to
+restart it. A failed cleanup is distinguished from an unconfirmed application
+exit. Service shutdown (SIGTERM/SIGINT) waits for the same teardown; it exits
+with status 0 only when the session manager is idle. A requested in-place
+restart does not exec a new process after incomplete teardown. The failed owner
+is retained only in the current process: the existing systemd restart policy may
+start a fresh process, and Pyroshine does not keep a persistent rollback journal.
+Neither SIGKILL nor a host crash can guarantee completion; scripts should support
+recovery from an interrupted operation. A host worker that cannot be joined is
+reported as a failure, not as successful resource release.
 
 ## Validation
 

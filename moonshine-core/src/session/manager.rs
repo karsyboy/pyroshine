@@ -27,6 +27,7 @@ use async_shutdown::{DelayShutdownToken, ShutdownManager};
 use tokio::sync::{Mutex, MutexGuard, broadcast, watch};
 
 use crate::ShutdownReason;
+use crate::sandbox::StopError;
 use crate::session::AuthorizationReceiver;
 use crate::session::FrameStats;
 use crate::session::ResumeRequest;
@@ -51,9 +52,7 @@ use crate::session::stream::control::ControlStreamConfig;
 use crate::session::stream::video::VideoStreamConfig;
 use crate::session::stream::video::VideoStreamContext;
 
-/// Bound for stopping the application unit: the systemd stop policy (SIGTERM
-/// allowance, post hooks, SIGKILL) plus the termination check, as derived in
-/// `application.rs`.
+/// Bound for stopping the application lifecycle, including host cleanup.
 const APPLICATION_STOP_TIMEOUT: Duration = crate::session::application::APPLICATION_STOP_DEADLINE;
 /// Bound for every session worker to exit and release its resources.
 const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -209,8 +208,12 @@ pub(crate) trait SessionBackend: Send + Sync + 'static {
 		foreground_tx: watch::Sender<Option<moonshine_management::dto::ForegroundApplication>>,
 	) -> impl Future<Output = Result<Self::Initialized, SessionFailure>> + Send;
 
-	fn launch(&self, session: Self::Initialized)
-	-> impl Future<Output = Result<Self::Launched, SessionFailure>> + Send;
+	/// Game Mode cancellation stops preparation and awaits its cleanup while capture is alive.
+	fn launch(
+		&self,
+		session: Self::Initialized,
+		launch_stop: ShutdownManager<SessionShutdownReason>,
+	) -> impl Future<Output = Result<Self::Launched, SessionFailure>> + Send;
 
 	fn start(
 		&self,
@@ -229,10 +232,9 @@ pub(crate) trait SessionBackend: Send + Sync + 'static {
 
 	fn resume(&self, session: &mut Self::Active, plan: ResumePlan) -> impl Future<Output = Result<(), ()>> + Send;
 
-	/// Stop the application unit and establish that it terminated. Must be
-	/// idempotent; `Ok` for an absent unit. `Err` keeps the session from being
-	/// reported idle.
-	fn stop_application(&self, unit_name: &str) -> impl Future<Output = Result<(), ()>> + Send;
+	/// Stop the application and complete host cleanup. Must be idempotent; `Ok` for an
+	/// absent owner. `Err` keeps the session from being reported idle.
+	fn stop_application(&self, unit_name: &str) -> impl Future<Output = Result<(), StopError>> + Send;
 
 	fn desktop_lease(_launched: &Self::Launched) -> Option<String> {
 		None
@@ -300,6 +302,8 @@ struct SessionRecord {
 	epoch: u64,
 	/// Cancellation and completion boundary of this session.
 	stop: ShutdownManager<SessionShutdownReason>,
+	/// Separate Game Mode launch cancellation; does not shut down the compositor or audio.
+	launch_stop: ShutdownManager<SessionShutdownReason>,
 	/// Authoritative context reported to HTTP/RTSP.
 	context: SessionContext,
 	/// Compositor state belongs to this session lifetime, not a client generation.
@@ -366,6 +370,8 @@ struct TransitionTicket {
 	id: u64,
 	stop: ShutdownManager<SessionShutdownReason>,
 	_completion: DelayShutdownToken<SessionShutdownReason>,
+	launch_stop: ShutdownManager<SessionShutdownReason>,
+	_launch_completion: Option<DelayShutdownToken<SessionShutdownReason>>,
 }
 
 struct PendingStreams {
@@ -549,12 +555,19 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 			return Err(());
 		}
 		let completion = live.record.stop.delay_shutdown_token().map_err(|_| ())?;
+		let launch_completion = if kind == TransitionKind::Launch {
+			Some(live.record.launch_stop.delay_shutdown_token().map_err(|_| ())?)
+		} else {
+			None
+		};
 		live.transition = Some(Transition { id, kind });
 		let ticket = TransitionTicket {
 			epoch: live.record.epoch,
 			id,
 			stop: live.record.stop.clone(),
 			_completion: completion,
+			launch_stop: live.record.launch_stop.clone(),
+			_launch_completion: launch_completion,
 		};
 		self.next_transition += 1;
 		Ok(ticket)
@@ -881,14 +894,23 @@ impl<B: SessionBackend> SessionCore<B> {
 		let deadline = tokio::time::Instant::now() + allowance;
 		let result = tokio::time::timeout_at(deadline, async {
 			let mut application = record.application_unit;
-			let mut application_stopped = true;
-			// Stop the application while the compositor and audio server still
-			// serve it, so it can exit cleanly. A transition in flight is cancelled
-			// first instead; its application is stopped after it handed back.
-			if transition.is_none()
+			let mut application_result = Ok(());
+			// Cancel an in-flight Game Mode launch separately from worker shutdown.
+			// Its backend stops the owner before dropping the partially launched state.
+			// Wait for handback so a late registration cannot escape stop_application.
+			let cancelling_launch =
+				!desktop_session && transition.is_some_and(|transition| transition.kind == TransitionKind::Launch);
+			if cancelling_launch {
+				let _ = record.launch_stop.trigger_shutdown(reason);
+				record.launch_stop.wait_shutdown_complete().await;
+			}
+			// In ordinary stop (or after launch handback), keep session services alive
+			// until the owner has finished. Other in-flight transitions retain their
+			// existing worker cancellation boundary.
+			if (transition.is_none() || cancelling_launch)
 				&& let Some(unit) = application.take()
 			{
-				application_stopped = self.stop_application(unit).await;
+				application_result = self.stop_application(unit).await;
 			}
 			let _ = record.stop.trigger_shutdown(reason);
 			drop(state);
@@ -905,17 +927,20 @@ impl<B: SessionBackend> SessionCore<B> {
 			};
 			drop(orphans);
 			if let Some(unit) = application {
-				application_stopped = self.stop_application(unit).await;
+				application_result = self.stop_application(unit).await;
 			}
-			// Workers are released either way; only an established application
-			// termination lets the session become idle.
-			application_stopped
+			// Workers are released either way; both termination and successful cleanup
+			// are required before the session can become idle.
+			application_result
 		})
 		.await;
+		// If the deadline expired before reaching worker shutdown, still request it.
+		let _ = record.stop.trigger_shutdown(reason);
 
 		let mut failure = match result {
-			Ok(true) => None,
-			Ok(false) => Some(TeardownFailure::ApplicationNotStopped),
+			Ok(Ok(())) => None,
+			Ok(Err(StopError::ApplicationNotStopped)) => Some(TeardownFailure::ApplicationNotStopped),
+			Ok(Err(StopError::CleanupFailed)) => Some(TeardownFailure::ApplicationCleanupFailed),
 			Err(_) => Some(TeardownFailure::DeadlineExceeded),
 		};
 		if desktop_session
@@ -939,6 +964,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			Some(TeardownFailure::ApplicationNotStopped) => {
 				Err("the application unit's termination could not be established")
 			},
+			Some(TeardownFailure::ApplicationCleanupFailed) => Err("host application cleanup failed"),
 			Some(TeardownFailure::DeadlineExceeded) => Err("teardown exceeded its deadline"),
 			Some(TeardownFailure::DesktopNotRestored) => Err("desktop restoration is incomplete"),
 		};
@@ -970,21 +996,17 @@ impl<B: SessionBackend> SessionCore<B> {
 		}
 	}
 
-	/// Whether the application unit's termination was established.
-	async fn stop_application(&self, unit: &'static str) -> bool {
+	/// Whether the entire application lifecycle stopped successfully.
+	async fn stop_application(&self, unit: &'static str) -> Result<(), StopError> {
 		match tokio::time::timeout(APPLICATION_STOP_TIMEOUT, self.backend.stop_application(unit)).await {
-			Ok(Ok(())) => true,
-			Ok(Err(())) => {
-				tracing::error!(unit, "Failed to stop the application unit");
-				false
-			},
+			Ok(result) => result,
 			Err(_) => {
 				tracing::error!(
 					unit,
 					timeout_secs = APPLICATION_STOP_TIMEOUT.as_secs(),
-					"Timed out stopping the application unit"
+					"Timed out stopping the application lifecycle"
 				);
-				false
+				Err(StopError::ApplicationNotStopped)
 			},
 		}
 	}
@@ -1140,6 +1162,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				record: SessionRecord {
 					epoch,
 					stop: stop.clone(),
+					launch_stop: ShutdownManager::new(),
 					context: context.clone(),
 					foreground,
 					steam_game: None,
@@ -1226,7 +1249,7 @@ impl<B: SessionBackend> SessionCore<B> {
 	/// The launch is owned by the manager: if the caller stops waiting (e.g.
 	/// an HTTP timeout), it still commits or is cancelled by a session stop.
 	pub(crate) async fn launch_session(&self) -> Result<(), SessionFailure> {
-		let (ticket, session, cause) = {
+		let (ticket, session, cause, game_mode) = {
 			let mut guard = self.lock().await;
 			let Some(live) = guard.live() else {
 				tracing::warn!("LaunchSession rejected: no active session");
@@ -1256,13 +1279,25 @@ impl<B: SessionBackend> SessionCore<B> {
 			let Some(SessionState::Initialized(session)) = live.state.take() else {
 				unreachable!("checked above");
 			};
-			(ticket, session, live.record.cause.clone())
+			(
+				ticket,
+				session,
+				live.record.cause.clone(),
+				live.record.context.application.mode.is_game(),
+			)
 		};
 
 		tracing::info!("Launching session (starting compositor and app).");
 		let core = self.clone();
 		let task = tokio::spawn(async move {
-			let result = ticket.stop.wrap_cancel(core.backend.launch(session)).await;
+			let launch = core.backend.launch(session, ticket.launch_stop.clone());
+			let result = if game_mode {
+				// The backend owns cancellation through host cleanup; do not drop its
+				// capture/audio handles by racing the worker shutdown against it.
+				Ok(launch.await)
+			} else {
+				ticket.stop.wrap_cancel(launch).await
+			};
 			let mut guard = core.lock().await;
 			let outcome = match result {
 				Ok(Ok(launched)) => {
@@ -2279,6 +2314,7 @@ impl SessionManager {
 			record: SessionRecord {
 				epoch: 1,
 				stop: ShutdownManager::new(),
+				launch_stop: ShutdownManager::new(),
 				context,
 				foreground,
 				steam_game: None,

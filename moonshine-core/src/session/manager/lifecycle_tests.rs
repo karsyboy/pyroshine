@@ -99,6 +99,7 @@ struct FakeBackend {
 	/// Stopping the application records its exit as a cause, as the exit
 	/// monitor does when teardown stops the unit.
 	exit_on_stop: AtomicBool,
+	cleanup_fails: AtomicBool,
 	foreground_tx: std::sync::Mutex<Option<watch::Sender<Option<moonshine_management::dto::ForegroundApplication>>>>,
 	/// Every reconnect plan the backend ran.
 	plans: std::sync::Mutex<Vec<PlanRecord>>,
@@ -130,6 +131,7 @@ impl FakeBackend {
 			session_stop: std::sync::Mutex::new(None),
 			session_cause: std::sync::Mutex::new(None),
 			exit_on_stop: AtomicBool::new(false),
+			cleanup_fails: AtomicBool::new(false),
 			foreground_tx: std::sync::Mutex::new(None),
 			plans: std::sync::Mutex::new(Vec::new()),
 			start_pacing: std::sync::Mutex::new(Vec::new()),
@@ -217,11 +219,19 @@ impl SessionBackend for FakeBackend {
 		Ok(session)
 	}
 
-	async fn launch(&self, session: FakeSession) -> Result<FakeSession, SessionFailure> {
+	async fn launch(
+		&self,
+		session: FakeSession,
+		launch_stop: ShutdownManager<SessionShutdownReason>,
+	) -> Result<FakeSession, SessionFailure> {
 		// systemd accepted the transient unit; the start job is still running.
 		self.counters.unit_created.store(true, Ordering::SeqCst);
 		self.counters.unit_creates.fetch_add(1, Ordering::SeqCst);
-		self.gate(Op::Launch).await.map_err(|()| injected())?;
+		launch_stop
+			.wrap_cancel(self.gate(Op::Launch))
+			.await
+			.map_err(|_| SessionFailure::cancelled())?
+			.map_err(|()| injected())?;
 		if self.stop_on_launch_return.load(Ordering::SeqCst) {
 			let _ = session.stop.trigger_shutdown(SessionShutdownReason::ApplicationStopped);
 		}
@@ -279,7 +289,7 @@ impl SessionBackend for FakeBackend {
 		self.gate(Op::Resume).await
 	}
 
-	async fn stop_application(&self, _unit_name: &str) -> Result<(), ()> {
+	async fn stop_application(&self, _unit_name: &str) -> Result<(), StopError> {
 		if self.exit_on_stop.load(Ordering::SeqCst)
 			&& let Some(cause) = self.session_cause.lock().unwrap().as_ref()
 		{
@@ -291,10 +301,16 @@ impl SessionBackend for FakeBackend {
 				reported: false,
 			});
 		}
-		self.gate(Op::StopApplication).await?;
+		self.gate(Op::StopApplication)
+			.await
+			.map_err(|()| StopError::ApplicationNotStopped)?;
 		self.counters.unit_created.store(false, Ordering::SeqCst);
 		self.counters.unit_stops.fetch_add(1, Ordering::SeqCst);
-		Ok(())
+		if self.cleanup_fails.load(Ordering::SeqCst) {
+			Err(StopError::CleanupFailed)
+		} else {
+			Ok(())
+		}
 	}
 }
 
@@ -816,6 +832,25 @@ async fn timeout_after_transient_unit_creation_stops_the_unit() {
 	assert_eq!(h.counters().unit_stops.load(Ordering::SeqCst), 1);
 }
 
+/// The HTTP timeout/explicit stop cancels the launch before stopping its workers.
+/// Keep a cleanup barrier open and verify the session's worker shutdown is not signalled.
+#[tokio::test]
+async fn cancelled_launch_awaits_cleanup_before_worker_shutdown() {
+	let h = Harness::new();
+	let launch = hold_at(&h, Op::Launch).await;
+	h.hold(Op::StopApplication);
+	let core = h.core.clone();
+	let stopping = tokio::spawn(async move { core.stop_session().await });
+	h.entered(Op::StopApplication, 1).await;
+	assert!(!h.session_stop().is_shutdown_triggered());
+	assert!(h.counters().resources.load(Ordering::SeqCst) > 0);
+	assert_eq!(h.phase().await, "stopping");
+	assert!(launch.await.unwrap().is_err());
+	h.release(Op::StopApplication);
+	stopping.await.unwrap().unwrap();
+	h.assert_released().await;
+}
+
 /// STAB-002: an abandoned caller does not abandon the launch; it commits.
 #[tokio::test]
 async fn abandoned_launch_caller_still_commits() {
@@ -1325,6 +1360,26 @@ async fn global_shutdown_publishes_teardown_failure_before_completing() {
 		.unwrap();
 	assert_eq!(reason, ShutdownReason::AppQuit);
 	assert_eq!(h.core.subscribe_status().borrow().lifecycle, LifecycleStatus::Failed);
+}
+
+#[tokio::test]
+async fn global_shutdown_distinguishes_cleanup_failure_from_unconfirmed_app_exit() {
+	let h = Harness::new();
+	h.active().await;
+	h.backend().cleanup_fails.store(true, Ordering::SeqCst);
+	h.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
+	let reason = tokio::time::timeout(Duration::from_secs(5), h.shutdown.wait_shutdown_complete())
+		.await
+		.unwrap();
+	assert_eq!(reason, ShutdownReason::AppQuit);
+	let status = h.core.subscribe_status().borrow().clone();
+	assert_eq!(status.lifecycle, LifecycleStatus::Failed);
+	assert_eq!(
+		status.last_stop.unwrap().failure,
+		Some(TeardownFailure::ApplicationCleanupFailed)
+	);
+	assert!(!h.counters().unit_created.load(Ordering::SeqCst));
+	assert!(h.initialize().await.is_err());
 }
 
 /// STAB-003: a worker that never exits exceeds the documented deadline. The

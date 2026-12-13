@@ -351,7 +351,10 @@ async fn run() -> Result<(), ()> {
 
 	let reason = shutdown.wait_shutdown_complete().await;
 	tracing::debug!("Successfully waited for shutdown to complete.");
-	if reason == ShutdownReason::Restart {
+	let session_is_idle = session_manager.is_idle();
+	if reason == ShutdownReason::Restart && !session_is_idle {
+		tracing::error!("Cannot restart in place: application or session cleanup is incomplete.");
+	} else if reason == ShutdownReason::Restart {
 		match &invocation {
 			Some(invocation) => {
 				tracing::info!("Starting Pyroshine again");
@@ -361,7 +364,7 @@ async fn run() -> Result<(), ()> {
 			None => tracing::error!("Could not start Pyroshine again: its executable is unknown"),
 		}
 	}
-	std::process::exit(shutdown_exit_code(reason, session_manager.is_idle()));
+	std::process::exit(shutdown_exit_code(reason, session_is_idle));
 }
 
 fn shutdown_exit_code(reason: ShutdownReason, session_is_idle: bool) -> i32 {
