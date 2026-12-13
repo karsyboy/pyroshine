@@ -624,6 +624,8 @@ pub(crate) struct MoonshineCompositor {
 	/// The last focus-window size mismatch logged as output scaling
 	/// (source, window geometry, output), so each change is logged once.
 	scaling_report: std::cell::Cell<Option<[(i32, i32); 3]>>,
+	/// Last logged `DirectReject::SurfaceTree` geometry (once per change when `log_stats`).
+	surface_tree_report: std::cell::Cell<Option<(bool, (i32, i32), (i32, i32), Option<(i32, i32)>, (i32, i32), bool)>>,
 
 	/// Currently active override window (dropdown, menu, tooltip).
 	/// Override windows are visually raised and may receive keyboard input
@@ -1176,6 +1178,7 @@ impl MoonshineCompositor {
 				global_scale: 1.0,
 				base_output_scale,
 				scaling_report: std::cell::Cell::new(None),
+				surface_tree_report: std::cell::Cell::new(None),
 				override_window: None,
 				override_underlay_window: None,
 				decoration_windows: Vec::new(),
@@ -1582,7 +1585,17 @@ impl MoonshineCompositor {
 			return Err(DirectReject::NotOpaque);
 		}
 		let output = self.output_rect().size;
-		let (expected_size, scaled) = if output_scale.is_some() {
+		let allow_viewport_scale = allow_scaling
+			&& !scale_mismatch
+			&& !fractional_scale
+			&& self.encoder_scaling_fit.load(Ordering::Acquire)
+			&& self.upscale_filter == smithay::backend::renderer::TextureFilter::Linear
+			&& (self.global_scale - 1.0).abs() < f64::EPSILON
+			&& matches!(
+				self.upscale_scaler,
+				super::scaling::UpscaleScaler::Auto | super::scaling::UpscaleScaler::Fit
+			);
+		let expected_size = if output_scale.is_some() {
 			if self.focused_window.as_ref() != Some(window)
 				|| surface_origin(&self.space, window) != Point::from((0, 0))
 			{
@@ -1591,10 +1604,9 @@ impl MoonshineCompositor {
 			let Some((sw, sh)) = self.window_source_size(window).filter(|&(w, h)| w > 0 && h > 0) else {
 				return Err(DirectReject::Scaling);
 			};
-			let size = smithay::utils::Size::from((sw, sh));
-			(size, size != output)
+			smithay::utils::Size::from((sw, sh))
 		} else {
-			(output, false)
+			output
 		};
 		let Some(root) = window.wl_surface() else {
 			return Err(DirectReject::NoSurface);
@@ -1605,7 +1617,8 @@ impl MoonshineCompositor {
 		{
 			return Err(DirectReject::SurfaceTree);
 		}
-		let surface = self.direct_source_surface(&root, expected_size)?;
+		let (surface, buffer_size) = self.direct_source_surface(&root, expected_size, output, allow_viewport_scale)?;
+		let scaled = buffer_size != output;
 		// Composition converts what the stream cannot carry as is: HDR into
 		// an SDR output, and gamma 2.2 into the sRGB every SDR stream signals
 		// (PyroWave's scaler has no gamma 2.2 input, and the conversion is
@@ -1623,20 +1636,27 @@ impl MoonshineCompositor {
 			root: root.into_owned(),
 			surface,
 			color_space,
-			expected_size,
+			expected_size: buffer_size,
 			scaled,
 		})
 	}
 
-	/// The surface of `root`'s tree whose buffer is the whole frame
-	/// (`expected_size`, which is the output size unless converter-side scaling
-	/// fits a single focus window; see [`super::capture::direct_layer_rejection`]).
+	/// The surface of `root`'s tree whose buffer is the whole frame and its
+	/// expected pixel extent (`expected_size` for 1:1 or output-scaled surfaces,
+	/// or `buffer_size` when an uncropped `wp_viewport` preserves the exact
+	/// `fit_viewport` rectangle; see [`super::capture::direct_layer_rejection`]).
 	fn direct_source_surface(
 		&self,
 		root: &WlSurface,
 		expected_size: smithay::utils::Size<i32, Logical>,
-	) -> Result<WlSurface, DirectReject> {
-		let mut top: Option<(WlSurface, super::capture::TreeLayer)> = None;
+		output: smithay::utils::Size<i32, Logical>,
+		allow_viewport_scale: bool,
+	) -> Result<(WlSurface, smithay::utils::Size<i32, Logical>), DirectReject> {
+		let mut top: Option<(
+			WlSurface,
+			super::capture::TreeLayer,
+			Option<smithay::utils::Size<i32, Logical>>,
+		)> = None;
 		// Upward traversal visits surfaces in drawing order, so the last
 		// buffered surface is the topmost. Locations accumulate subsurface
 		// positions like Smithay's own render-element traversal.
@@ -1675,13 +1695,59 @@ impl MoonshineCompositor {
 						opaque,
 						root: surface == root,
 					},
+					data.buffer_size().map(|s| smithay::utils::Size::from((s.w, s.h))),
 				));
 			},
 			|_, _, _| true,
 		);
-		match super::capture::direct_layer_rejection(top.as_ref().map(|(_, layer)| *layer), expected_size) {
-			Some(reason) => Err(reason),
-			None => Ok(top.expect("an accepted layer exists").0),
+		match super::capture::direct_layer_rejection(top.as_ref().map(|(_, layer, _)| *layer), expected_size) {
+			None => {
+				self.surface_tree_report.set(None);
+				Ok((top.expect("an accepted layer exists").0, expected_size))
+			},
+			Some(reason) => {
+				if allow_viewport_scale
+					&& let Some((surface, layer, buffer_size)) = &top
+					&& layer.opaque
+					&& let Some(buf) = super::capture::viewport_scaled_buffer_size(
+						layer.view,
+						layer.buffer_scale,
+						layer.transform,
+						*buffer_size,
+						expected_size,
+						output,
+					) {
+					self.surface_tree_report.set(None);
+					return Ok((surface.clone(), buf));
+				}
+				if reason == DirectReject::SurfaceTree
+					&& self.log_stats
+					&& let Some((_, layer, buffer_size)) = &top
+				{
+					let report = (
+						layer.root,
+						(layer.view.offset.x, layer.view.offset.y),
+						(layer.view.dst.w, layer.view.dst.h),
+						buffer_size.map(|s| (s.w, s.h)),
+						(expected_size.w, expected_size.h),
+						layer.opaque,
+					);
+					if self.surface_tree_report.replace(Some(report)) != Some(report) {
+						tracing::info!(
+							root = layer.root,
+							offset = ?(layer.view.offset.x, layer.view.offset.y),
+							src = ?(layer.view.src.loc.x, layer.view.src.loc.y, layer.view.src.size.w, layer.view.src.size.h),
+							dst = ?(layer.view.dst.w, layer.view.dst.h),
+							buffer = ?buffer_size.map(|s| (s.w, s.h)),
+							expected = ?(expected_size.w, expected_size.h),
+							buffer_scale = layer.buffer_scale,
+							opaque = layer.opaque,
+							"Surface tree rejected for direct export"
+						);
+					}
+				}
+				Err(reason)
+			},
 		}
 	}
 

@@ -1065,6 +1065,9 @@ pub(crate) struct InputConverter {
 	output_valid: bool,
 	/// Upload textures for CPU-texel layers, one per layer slot.
 	layer_textures: [OverlayTexture; MAX_OVERLAYS],
+	/// Last `(image_view, image_layout)` written to descriptor bindings 2 and 3,
+	/// so unchanged placeholder/overlay bindings are not rewritten every frame.
+	bound_layers: [Option<(vk::ImageView, vk::ImageLayout)>; MAX_OVERLAYS],
 	/// Views of this conversion's source and imported layers. Every import
 	/// lives for one conversion (see `DmaBufImporter`), so its views are
 	/// destroyed once the conversion's fence has signaled.
@@ -1209,6 +1212,7 @@ impl InputConverter {
 			readback: std::ptr::null(),
 			output_valid: false,
 			layer_textures: [OverlayTexture::EMPTY; MAX_OVERLAYS],
+			bound_layers: [None; MAX_OVERLAYS],
 			transient_views: Vec::new(),
 			command_pool: vk::CommandPool::null(),
 			command_buffer: vk::CommandBuffer::null(),
@@ -1557,6 +1561,7 @@ impl InputConverter {
 	}
 
 	fn destroy_overlay(&mut self, slot: usize) {
+		self.bound_layers[slot] = None;
 		let device = self.context.device();
 		// SAFETY: callers only reach this after the last submission completed.
 		unsafe {
@@ -1613,6 +1618,11 @@ impl InputConverter {
 		}
 		let device = self.context.device();
 		for view in self.transient_views.drain(..) {
+			for bound in &mut self.bound_layers {
+				if bound.is_some_and(|(bound_view, _)| bound_view == view) {
+					*bound = None;
+				}
+			}
 			// SAFETY: the conversion that used the view completed or was never
 			// submitted, so no pending GPU work references it.
 			unsafe { device.destroy_image_view(view, None) };
@@ -1795,14 +1805,26 @@ impl InputConverter {
 				image_info(layer_views[0], layer_layout(0)),
 				image_info(layer_views[1], layer_layout(1)),
 			];
-			let writes = [(0u32, 0usize), (2, 1), (3, 2)].map(|(binding, info)| {
-				vk::WriteDescriptorSet::default()
-					.dst_set(self.descriptor_set)
-					.dst_binding(binding)
-					.descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-					.image_info(std::slice::from_ref(&image_infos[info]))
-			});
-			device.update_descriptor_sets(&writes, &[]);
+			let mut writes = [vk::WriteDescriptorSet::default(); 1 + MAX_OVERLAYS];
+			writes[0] = vk::WriteDescriptorSet::default()
+				.dst_set(self.descriptor_set)
+				.dst_binding(0)
+				.descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+				.image_info(std::slice::from_ref(&image_infos[0]));
+			let mut write_count = 1;
+			for slot in 0..MAX_OVERLAYS {
+				let desired = (layer_views[slot], layer_layout(slot));
+				if self.bound_layers[slot] != Some(desired) {
+					writes[write_count] = vk::WriteDescriptorSet::default()
+						.dst_set(self.descriptor_set)
+						.dst_binding(2 + slot as u32)
+						.descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+						.image_info(std::slice::from_ref(&image_infos[1 + slot]));
+					write_count += 1;
+					self.bound_layers[slot] = Some(desired);
+				}
+			}
+			device.update_descriptor_sets(&writes[..write_count], &[]);
 
 			device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
 			if self.query_pool != vk::QueryPool::null() && self.context.has_host_query_reset() {
