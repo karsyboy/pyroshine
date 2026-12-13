@@ -128,6 +128,9 @@ impl Config {
 	/// Startup and the management interface both apply this check, so a setting
 	/// is rejected with the same reason wherever it is entered.
 	pub fn validate(&self) -> Result<(), String> {
+		if !(0..=10).contains(&self.stream.audio.opus_complexity) {
+			return Err("stream.audio.opus_complexity must be between 0 and 10".into());
+		}
 		if self.desktop.disconnect_grace_secs > 86400 {
 			return Err("desktop.disconnect_grace_secs must be between 0 and 86400".into());
 		}
@@ -395,6 +398,9 @@ mod tests {
 	fn unsafe_file_values_fail_with_the_setting_name() {
 		let parse = |toml: &str| toml::from_str::<Config>(toml).unwrap().validate();
 		for (toml, reason) in [
+			("[stream.audio]\nopus_complexity = -1", "stream.audio.opus_complexity"),
+			("[stream.audio]\nopus_complexity = 11", "stream.audio.opus_complexity"),
+			("[stream.audio]\nopus_complexity = 255", "stream.audio.opus_complexity"),
 			("[stream]\ntimeout = 0", "stream.timeout"),
 			("[stream]\nlan_encryption_mode = 3", "stream.lan_encryption_mode"),
 			("[stream]\nwan_encryption_mode = 3", "stream.wan_encryption_mode"),
@@ -417,6 +423,16 @@ mod tests {
 		}
 		for timeout in [1, 60, 86_400] {
 			assert_eq!(parse(&format!("[stream]\ntimeout = {timeout}")), Ok(()), "{timeout}");
+		}
+	}
+
+	#[test]
+	fn opus_complexity_defaults_parses_and_validates() {
+		assert_eq!(Config::default().stream.audio.opus_complexity, 10);
+		for value in [0, 6, 10] {
+			let config: Config = toml::from_str(&format!("[stream.audio]\nopus_complexity = {value}")).unwrap();
+			assert_eq!(config.stream.audio.opus_complexity, value);
+			assert_eq!(config.validate(), Ok(()));
 		}
 	}
 

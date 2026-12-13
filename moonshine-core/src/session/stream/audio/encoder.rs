@@ -123,14 +123,20 @@ impl AudioEncoder {
 		let stream_config = &context.audio_config.stream_config;
 		tracing::debug!("Starting audio encoder.");
 		tracing::debug!(
-			"Creating audio encoder with sample rate {}, {} channels ({} streams, {} coupled).",
+			"Creating audio encoder with sample rate {}, {} channels ({} streams, {} coupled), Opus complexity {}.",
 			sample_rate,
 			stream_config.channels,
 			stream_config.streams,
 			stream_config.coupled_streams,
+			context.audio_config.opus_complexity,
 		);
 
-		let encoder = create_encoder(sample_rate, stream_config, context.packet_duration_ms)?;
+		let encoder = create_encoder(
+			sample_rate,
+			stream_config,
+			context.packet_duration_ms,
+			context.audio_config.opus_complexity,
+		)?;
 
 		let inner = AudioEncoderInner {};
 		let worker = WorkerGuard::register(&stop, SessionShutdownReason::AudioEncoderStopped)?;
@@ -173,6 +179,7 @@ fn create_encoder(
 	sample_rate: u32,
 	stream_config: &OpusStreamConfig,
 	packet_duration_ms: u32,
+	opus_complexity: i32,
 ) -> Result<opus::MSEncoder, ()> {
 	let mut encoder = opus::MSEncoder::new(
 		sample_rate,
@@ -182,6 +189,12 @@ fn create_encoder(
 		opus::Application::LowDelay,
 	)
 	.map_err(|e| tracing::warn!("Failed to create audio encoder: {e}"))?;
+	encoder.set_complexity(opus_complexity).map_err(|e| {
+		tracing::warn!(
+			complexity = opus_complexity,
+			"Failed to set Opus encoder complexity: {e}"
+		)
+	})?;
 	encoder
 		.set_vbr(false)
 		.map_err(|e| tracing::warn!("Failed to disable variable bitrate: {e}"))?;
@@ -300,6 +313,7 @@ impl AudioEncoderInner {
 						sample_rate,
 						&command.context.audio_config.stream_config,
 						command.context.packet_duration_ms,
+						command.context.audio_config.opus_complexity,
 					) {
 						Ok(reconfigured) => encoder = reconfigured,
 						Err(()) => {
@@ -462,6 +476,18 @@ impl AudioEncoderInner {
 mod tests {
 	use super::*;
 	use crate::crypto::encrypt_cbc;
+
+	#[test]
+	fn configured_opus_complexities_encode_audio_frames() {
+		for complexity in [0, 6, 10] {
+			let stream = &super::super::OPUS_HIGH_STEREO;
+			let mut encoder = create_encoder(48_000, stream, 10, complexity).unwrap();
+			assert_eq!(encoder.get_complexity().unwrap(), complexity);
+			let pcm = vec![0.0f32; 480];
+			let mut encoded = [0u8; MAX_OPUS_PAYLOAD_SIZE];
+			assert!(encoder.encode_float(&pcm, &mut encoded).unwrap() > 0);
+		}
+	}
 
 	#[test]
 	fn incremental_audio_parity_matches_moonlight_matrix_across_blocks() {
@@ -739,8 +765,13 @@ mod tests {
 		else {
 			panic!("expected old-epoch packet");
 		};
-		let mut reference =
-			create_encoder(48_000, &context.audio_config.stream_config, context.packet_duration_ms).unwrap();
+		let mut reference = create_encoder(
+			48_000,
+			&context.audio_config.stream_config,
+			context.packet_duration_ms,
+			context.audio_config.opus_complexity,
+		)
+		.unwrap();
 		let mut encoded = vec![0; MAX_SHARD_SIZE];
 		reference.encode_float(&vec![0.8; 480], &mut encoded).unwrap();
 		let size = reference.encode_float(&vec![0.8; 480], &mut encoded).unwrap();
@@ -811,8 +842,13 @@ mod tests {
 				})
 				.unwrap();
 			let samples = vec![0.0; 48 * duration as usize * channels as usize];
-			let mut reference =
-				create_encoder(48_000, &context.audio_config.stream_config, context.packet_duration_ms).unwrap();
+			let mut reference = create_encoder(
+				48_000,
+				&context.audio_config.stream_config,
+				context.packet_duration_ms,
+				context.audio_config.opus_complexity,
+			)
+			.unwrap();
 			let mut encoded = vec![0; MAX_SHARD_SIZE];
 			let mut block = Vec::new();
 			for sequence in 0..4u16 {
@@ -922,7 +958,7 @@ mod tests {
 						if !(high_quality && channels != AudioChannels::Stereo) {
 							assert!(stream.bitrate <= cap, "{channels:?} {quality:?} {duration} ms");
 						}
-						let mut encoder = create_encoder(48_000, stream, duration).unwrap();
+						let mut encoder = create_encoder(48_000, stream, duration, 10).unwrap();
 						let samples = 48 * duration as usize * channels as usize;
 						let mut seed = 0x2545_f491u32;
 						let noise: Vec<f32> = (0..samples)

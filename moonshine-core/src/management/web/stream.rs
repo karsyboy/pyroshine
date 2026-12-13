@@ -549,12 +549,14 @@ fn negotiate(
 		AudioChannels::Surround51 => 0x3f,
 		AudioChannels::Surround71 => 0x63f,
 	};
+	let mut audio_config = AudioConfig::from_channels(channels, channel_mask, channels == AudioChannels::Stereo);
+	audio_config.opus_complexity = config.stream.audio.opus_complexity;
 	let audio = AudioStreamContext {
 		packet_duration_ms: 10,
 		qos: false,
 		// High-quality surround packets do not fit one datagram on every path (Tailscale's MTU is
 		// 1280), so surround uses the normal quality.
-		audio_config: AudioConfig::from_channels(channels, channel_mask, channels == AudioChannels::Stereo),
+		audio_config,
 		encrypt_audio: false,
 	};
 

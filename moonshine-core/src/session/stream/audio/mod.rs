@@ -196,6 +196,9 @@ pub struct AudioStreamConfig {
 	/// Audio quality for clients that do not request one.
 	pub quality: AudioQuality,
 
+	/// Opus encoder complexity, from 0 (lowest CPU use) to 10 (highest quality).
+	pub opus_complexity: i32,
+
 	/// Offer clients a microphone stream (Apollo's microphone passthrough)
 	/// and play it to applications as the session's microphone.
 	pub microphone: bool,
@@ -209,6 +212,7 @@ impl Default for AudioStreamConfig {
 		Self {
 			port: 48000,
 			quality: AudioQuality::default(),
+			opus_complexity: 10,
 			microphone: true,
 			microphone_port: 48001,
 		}
@@ -370,6 +374,8 @@ pub struct AudioConfig {
 	pub quality: AudioQuality,
 	/// Whether the client requested `quality`; otherwise it is the host default.
 	pub quality_requested: bool,
+	/// Configured Opus encoder complexity.
+	pub opus_complexity: i32,
 	pub stream_config: OpusStreamConfig,
 }
 
@@ -381,6 +387,7 @@ impl Default for AudioConfig {
 			high_quality: true,
 			quality: AudioQuality::default(),
 			quality_requested: false,
+			opus_complexity: 10,
 			stream_config: OPUS_HIGH_STEREO,
 		}
 	}
@@ -413,6 +420,7 @@ impl AudioConfig {
 			high_quality,
 			quality: AudioQuality::default(),
 			quality_requested: false,
+			opus_complexity: 10,
 			stream_config,
 		}
 	}

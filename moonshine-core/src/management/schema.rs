@@ -1002,6 +1002,13 @@ pub(crate) fn config_schema() -> ConfigSchema {
 			),
 		),
 		Field::new(
+			"stream.audio.opus_complexity",
+			"audio",
+			"Opus complexity",
+			"Opus encoder CPU and quality tradeoff. Lower values reduce host CPU use; 10 is the default.",
+			integer(0.0, 10.0, None),
+		),
+		Field::new(
 			"stream.video.fec_mode",
 			"video",
 			"Error correction",

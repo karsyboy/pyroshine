@@ -81,6 +81,7 @@
       "audio": {
         "microphone": true,
         "microphone_port": 48001,
+        "opus_complexity": 10,
         "port": 48000,
         "quality": "standard"
       },
@@ -590,6 +591,22 @@
         },
         "label": "Quality",
         "path": "stream.audio.quality",
+        "required": false,
+        "section": "audio"
+      },
+      {
+        "advanced": false,
+        "caution": null,
+        "help": "Opus encoder CPU and quality tradeoff. Lower values reduce host CPU use; 10 is the default.",
+        "kind": {
+          "max": 10.0,
+          "min": 0.0,
+          "optional": false,
+          "type": "integer",
+          "unit": null
+        },
+        "label": "Opus complexity",
+        "path": "stream.audio.opus_complexity",
         "required": false,
         "section": "audio"
       },

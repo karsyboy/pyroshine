@@ -818,6 +818,7 @@ impl RtspServer {
 		};
 		let mut audio_config = AudioConfig::from_channels(channels, channel_mask, high_quality)
 			.with_quality(requested_quality.unwrap_or(self.audio_config.quality));
+		audio_config.opus_complexity = self.audio_config.opus_complexity;
 		audio_config.quality_requested = requested_quality.is_some();
 
 		tracing::info!(
@@ -826,6 +827,7 @@ impl RtspServer {
 			high_quality = audio_config.high_quality,
 			quality = ?audio_config.quality,
 			quality_requested = audio_config.quality_requested,
+			opus_complexity = audio_config.opus_complexity,
 			bitrate = audio_config.stream_config.bitrate,
 			packet_duration_ms = packet_duration,
 			"Selected audio mode"
