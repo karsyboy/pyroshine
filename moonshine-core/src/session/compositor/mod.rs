@@ -322,6 +322,9 @@ pub(crate) struct Compositor {
 pub(crate) struct LaunchedCompositor {
 	ready: CompositorReady,
 	reconfigure_tx: calloop::channel::Sender<CompositorReconfigure>,
+	/// Whether the active encoder aspect-fits scaled sources (`InputConverter`),
+	/// rather than stretching them (PyroWave).
+	scaling_fit: std::sync::Arc<std::sync::atomic::AtomicBool>,
 	/// The applied output mode, with the effective (not requested) HDR state.
 	mode: OutputMode,
 }
@@ -406,6 +409,8 @@ impl Compositor {
 		// `start_capture_thread`. Session completion then also implies the
 		// compositor state (buffer pools, client buffers, Xwayland) is gone.
 		let capture_context = frame_tx.context_hold();
+		let scaling_fit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let thread_scaling_fit = scaling_fit.clone();
 		let thread_stop = stop.clone();
 		let ready = crate::session::capture::start_capture_thread(
 			"compositor",
@@ -419,8 +424,16 @@ impl Compositor {
 					ready_tx,
 					foreground_tx,
 				};
-				run_compositor(config, context, outputs, input_rx, reconfigure_rx, thread_stop)
-					.inspect_err(|e| tracing::error!("Compositor failed: {e}"))
+				run_compositor(
+					config,
+					context,
+					outputs,
+					input_rx,
+					reconfigure_rx,
+					thread_scaling_fit,
+					thread_stop,
+				)
+				.inspect_err(|e| tracing::error!("Compositor failed: {e}"))
 			},
 		)?;
 
@@ -432,6 +445,7 @@ impl Compositor {
 		Ok(LaunchedCompositor {
 			ready,
 			reconfigure_tx,
+			scaling_fit,
 			mode,
 		})
 	}
@@ -440,6 +454,10 @@ impl Compositor {
 impl LaunchedCompositor {
 	pub fn ready(&self) -> &CompositorReady {
 		&self.ready
+	}
+
+	pub(crate) fn set_scaling_fit(&self, fit: bool) {
+		self.scaling_fit.store(fit, std::sync::atomic::Ordering::Release);
 	}
 	/// Apply `mode` to the live output and return the effective HDR state.
 	///
@@ -471,6 +489,7 @@ fn run_compositor(
 	outputs: CompositorOutputs,
 	input_rx: calloop::channel::Channel<CaptureInputEvent>,
 	reconfigure_rx: calloop::channel::Channel<CompositorReconfigure>,
+	scaling_fit: std::sync::Arc<std::sync::atomic::AtomicBool>,
 	stop: ShutdownManager<SessionShutdownReason>,
 ) -> Result<(), String> {
 	let CompositorOutputs {
@@ -684,6 +703,7 @@ fn run_compositor(
 		context.log_stats,
 	)?;
 	state.detached_frame_rate = config.detached_frame_rate;
+	state.encoder_scaling_fit = scaling_fit;
 
 	// Insert the Wayland display as a calloop event source so client
 	// messages (including XWayland's protocol handshake) are dispatched
@@ -985,6 +1005,7 @@ mod reconfigure_tests {
 				},
 			},
 			reconfigure_tx,
+			scaling_fit: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			mode,
 		};
 		// A codec/bitrate/chroma-only reconnect keeps the output untouched.

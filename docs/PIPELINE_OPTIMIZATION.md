@@ -148,9 +148,16 @@ Commits are latched only once their DMA-BUF finished rendering
 ([buffer readiness](COMPOSITOR.md#buffer-readiness)), so direct export never
 hands the encoder a frame still queued behind a game's GPU work.
 
-Do not relax direct eligibility just because PyroWave has a scaler: compositor
-transforms include aspect fitting, offset, borders and sampling filters. Direct
-scaling needs an explicit transform contract and pixel comparisons.
+Direct export may bypass GLES composition for a scaled single-surface focus
+window only when the active encoder uses the conventional converter's centered
+aspect-fit path (`CaptureBackend::set_scaling_fit(true)` -> `InputConverter`
+`fit_viewport` with 2x2-supersampled bilinear sampling and black borders) and
+the scene matches that exact contract: `UpscaleScaler::Auto` (downscale) or
+`Fit`, `TextureFilter::Linear`, `global_scale == 1.0`, unit output scale, zero
+window/surface origin, uncropped buffer-sized surface view, and no visible
+cursor or overlays. PyroWave (which stretches to fill the negotiated extent),
+non-fit scalers (`Integer`, `Fill`, `Stretch`), nearest-neighbour filters and
+any layered or cropped scene stay composited.
 
 ## Encoding, caches and queue selection
 
