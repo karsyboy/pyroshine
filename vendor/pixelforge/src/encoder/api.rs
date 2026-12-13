@@ -32,6 +32,7 @@ pub(crate) fn next_encoder_id() -> u64 {
 pub(crate) trait EncoderApi: Send {
     fn common(&self) -> &EncoderCommon;
     fn input_image(&self) -> vk::Image;
+    fn input_slot_handles(&self) -> (vk::Image, Option<[vk::ImageView; 2]>);
     fn encode_frame(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture>;
     fn encode_frame_now(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture>;
     fn flush(&mut self) -> Result<()>;
@@ -47,6 +48,9 @@ impl<C: VideoCodec> EncoderApi for CodecEncoder<C> {
     }
     fn input_image(&self) -> vk::Image {
         CodecEncoder::input_image(self)
+    }
+    fn input_slot_handles(&self) -> (vk::Image, Option<[vk::ImageView; 2]>) {
+        CodecEncoder::input_slot_handles(self)
     }
     fn encode_frame(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture> {
         CodecEncoder::encode_frame(self, input, sync)
@@ -258,8 +262,10 @@ impl Encoder {
                     .to_string(),
             ));
         }
+        let (image, storage_views) = self.inner.input_slot_handles();
         Ok(InputSlot {
-            image: self.inner.input_image(),
+            image,
+            storage_views,
             encoder: self.id,
             ticket: self.ticket,
         })

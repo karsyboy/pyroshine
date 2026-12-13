@@ -45,7 +45,7 @@ use futures_channel::oneshot;
 use crate::encoder::resources::{
     ClearImageParams, allocate_command_buffers, clear_input_image, create_bitstream_buffer,
     create_encode_feedback_query_pool, create_encode_timestamp_query_pool, create_fence,
-    create_image, map_bitstream_buffer, query_timestamp_diff, submit_encode_only,
+    create_input_image, map_bitstream_buffer, query_timestamp_diff, submit_encode_only,
     wait_and_read_bitstream,
 };
 use crate::encoder::{BitDepth, ChromaFormat, EncodedPacket, FrameType};
@@ -254,6 +254,9 @@ pub(crate) struct EncodeSlot {
     pub input_image: vk::Image,
     pub input_image_memory: vk::DeviceMemory,
     pub input_image_view: vk::ImageView,
+    /// Optional per-plane (`PLANE_0`, `PLANE_1`) storage views for direct
+    /// compute writes into `input_image`.
+    pub input_storage_views: Option<[vk::ImageView; 2]>,
     /// Tracked layout of `input_image` (to avoid UB when transitioning).
     pub input_image_layout: vk::ImageLayout,
 
@@ -351,14 +354,18 @@ impl EncodePipeline {
 
         let mut slots = Vec::with_capacity(slot_count);
         for &encode_command_buffer in &command_buffers {
-            let (input_image, input_image_memory, input_image_view) = create_image(
+            let input = create_input_image(
                 context,
                 config.input_width,
                 config.aligned_height,
                 config.picture_format,
-                false,
+                config.rgb_input,
                 config.profile_info,
             )?;
+            let input_image = input.image;
+            let input_image_memory = input.memory;
+            let input_image_view = input.view;
+            let input_storage_views = input.storage_views;
 
             let (bitstream_buffer, bitstream_buffer_memory) = create_bitstream_buffer(
                 context,
@@ -406,6 +413,7 @@ impl EncodePipeline {
                 input_image,
                 input_image_memory,
                 input_image_view,
+                input_storage_views,
                 input_image_layout: vk::ImageLayout::VIDEO_ENCODE_SRC_KHR,
                 bitstream_buffer,
                 bitstream_buffer_memory,
@@ -474,6 +482,13 @@ impl EncodePipeline {
     /// semaphores are free.
     pub(crate) fn next_index(&self) -> usize {
         self.free_slots.wait_front()
+    }
+
+    /// The input image and optional per-plane storage views of the slot the
+    /// next submitted frame takes, see [`Self::next_index`].
+    pub(crate) fn input_slot_handles(&self) -> (vk::Image, Option<[vk::ImageView; 2]>) {
+        let slot = &self.slots[self.next_index()];
+        (slot.input_image, slot.input_storage_views)
     }
 
     /// The input image of the slot the next submitted frame takes, see
@@ -706,6 +721,11 @@ impl EncodePipeline {
                 device.destroy_fence(slot.encode_fence, None);
                 device.destroy_buffer(slot.bitstream_buffer, None);
                 device.free_memory(slot.bitstream_buffer_memory, None);
+                if let Some(views) = slot.input_storage_views.take() {
+                    for view in views {
+                        device.destroy_image_view(view, None);
+                    }
+                }
                 device.destroy_image_view(slot.input_image_view, None);
                 device.destroy_image(slot.input_image, None);
                 device.free_memory(slot.input_image_memory, None);

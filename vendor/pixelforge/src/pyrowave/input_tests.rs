@@ -435,6 +435,7 @@ fn frames_from_input_slots_are_refused() -> TestResult {
     )?;
     let slot = crate::encoder::frame::InputSlot {
         image: vk::Image::null(),
+        storage_views: None,
         encoder: 0,
         ticket: 0,
     };

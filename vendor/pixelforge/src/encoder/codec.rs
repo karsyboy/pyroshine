@@ -812,6 +812,12 @@ impl<C: VideoCodec> CodecEncoder<C> {
         self.common.pipeline.input_image()
     }
 
+    /// The input image and optional per-plane storage views of the slot the
+    /// next frame takes.
+    pub fn input_slot_handles(&self) -> (vk::Image, Option<[vk::ImageView; 2]>) {
+        self.common.pipeline.input_slot_handles()
+    }
+
     /// Take one frame from `input`, returning a future for the next packet
     /// of the stream. See [`crate::Encoder::submit`].
     ///

@@ -1,0 +1,3 @@
+#version 450
+#define CONVERT_10BIT 1
+#include "convert_image.glsl"

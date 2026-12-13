@@ -44,44 +44,137 @@ pub(crate) fn create_dpb_images(
     create_dpb_images_shared(context, &dpb_params, profile_info, count, use_layered)
 }
 
-/// Create an image for video encoding (input or DPB).
+/// An encoder input image and its views.
+pub(crate) struct InputImage {
+    pub image: vk::Image,
+    pub memory: vk::DeviceMemory,
+    pub view: vk::ImageView,
+    /// Optional per-plane (`PLANE_0`, `PLANE_1`) integer `STORAGE` views for
+    /// direct compute conversion into the input image without an intermediate
+    /// buffer copy.
+    pub storage_views: Option<[vk::ImageView; 2]>,
+}
+
+fn create_plane_storage_view(
+    context: &VideoContext,
+    image: vk::Image,
+    format: vk::Format,
+    aspect: vk::ImageAspectFlags,
+) -> Result<vk::ImageView> {
+    let mut view_usage =
+        vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::STORAGE);
+    let view_info = vk::ImageViewCreateInfo::default()
+        .push(&mut view_usage)
+        .image(image)
+        .view_type(vk::ImageViewType::TYPE_2D)
+        .format(format)
+        .components(vk::ComponentMapping::default())
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: aspect,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        });
+    unsafe { context.device().create_image_view(&view_info, None) }
+        .map_err(PixelForgeError::vk("vkCreateImageView"))
+}
+
+/// Create an encoder input image.
 ///
-/// Thin encoder-specific wrapper over [`crate::video::create_video_image`]:
-/// picks the encode usage flags and the queue families that may touch an
-/// encode input image (encode + transfer + compute).
-pub(crate) fn create_image(
+/// Shares the image across encode, transfer, compute and graphics families.
+/// For 2-plane YCbCr formats, queries whether the driver supports direct
+/// per-plane compute storage writes (`STORAGE | TRANSFER_SRC` with
+/// `MUTABLE_FORMAT | EXTENDED_USAGE`) and, when it does, allocates per-plane
+/// integer `STORAGE` views alongside the video encode view.
+pub(crate) fn create_input_image(
     context: &VideoContext,
     width: u32,
     height: u32,
     format: vk::Format,
-    is_dpb: bool,
+    rgb_input: bool,
     profile_info: &vk::VideoProfileInfoKHR,
-) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
-    let (usage, families) = if is_dpb {
-        (vk::ImageUsageFlags::VIDEO_ENCODE_DPB_KHR, Vec::new())
+) -> Result<InputImage> {
+    let mut families = Vec::new();
+    if let Some(encode_family) = context.video_encode_queue_family() {
+        families.push(encode_family);
+        families.push(context.transfer_queue_family());
+        families.push(context.compute_queue_family());
+        families.push(context.graphics_queue_family());
+    }
+    let direct_planes = (!rgb_input)
+        .then(|| crate::video::query_direct_storage_input(context, profile_info, format))
+        .flatten();
+    let (usage, flags, view_formats) = if let Some(planes) = direct_planes {
+        (
+            vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::STORAGE,
+            vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE,
+            vec![format, planes[0], planes[1]],
+        )
     } else {
-        let mut families = Vec::new();
-        if let Some(encode_family) = context.video_encode_queue_family() {
-            families.push(encode_family);
-            families.push(context.transfer_queue_family());
-            families.push(context.compute_queue_family());
-            families.push(context.graphics_queue_family());
-        }
         (
             vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR | vk::ImageUsageFlags::TRANSFER_DST,
-            families,
+            vk::ImageCreateFlags::empty(),
+            Vec::new(),
         )
     };
-    let dpb_params = VideoImageParams {
+    let params = VideoImageParams {
         width,
         height,
         format,
         usage,
         sharing_families: &families,
-        flags: vk::ImageCreateFlags::empty(),
-        view_formats: &[],
+        flags,
+        view_formats: &view_formats,
     };
-    create_video_image(context, &dpb_params, profile_info)
+    let (image, memory, view) = create_video_image(context, &params, profile_info)?;
+    let storage_views = if let Some([plane0_fmt, plane1_fmt]) = direct_planes {
+        let v0 = match create_plane_storage_view(
+            context,
+            image,
+            plane0_fmt,
+            vk::ImageAspectFlags::PLANE_0,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe {
+                    context.device().destroy_image_view(view, None);
+                    context.device().destroy_image(image, None);
+                    context.device().free_memory(memory, None);
+                }
+                return Err(e);
+            }
+        };
+        let v1 = match create_plane_storage_view(
+            context,
+            image,
+            plane1_fmt,
+            vk::ImageAspectFlags::PLANE_1,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe {
+                    context.device().destroy_image_view(v0, None);
+                    context.device().destroy_image_view(view, None);
+                    context.device().destroy_image(image, None);
+                    context.device().free_memory(memory, None);
+                }
+                return Err(e);
+            }
+        };
+        Some([v0, v1])
+    } else {
+        None
+    };
+    Ok(InputImage {
+        image,
+        memory,
+        view,
+        storage_views,
+    })
 }
 
 /// Minimum bitstream buffer size.

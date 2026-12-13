@@ -121,7 +121,7 @@ vec3 bt709_to_bt2020(vec3 rgb709) {
 vec3 blend_layer0(vec3 dst, ivec2 coord) {
     ivec4 rect = params.layer_rect[0];
     ivec2 rel = coord - rect.xy;
-    if (rect.z == 0 || any(lessThan(rel, ivec2(0))) || any(greaterThanEqual(rel, rect.zw)))
+    if (any(lessThan(rel, ivec2(0))) || any(greaterThanEqual(rel, rect.zw)))
         return dst;
     vec4 o = texelFetch(layerImage0, rel, 0);
     if (params.layer_opaque.x != 0u)
@@ -133,7 +133,7 @@ vec3 blend_layer0(vec3 dst, ivec2 coord) {
 vec3 blend_layer1(vec3 dst, ivec2 coord) {
     ivec4 rect = params.layer_rect[1];
     ivec2 rel = coord - rect.xy;
-    if (rect.z == 0 || any(lessThan(rel, ivec2(0))) || any(greaterThanEqual(rel, rect.zw)))
+    if (any(lessThan(rel, ivec2(0))) || any(greaterThanEqual(rel, rect.zw)))
         return dst;
     vec4 o = texelFetch(layerImage1, rel, 0);
     if (params.layer_opaque.y != 0u)
@@ -142,9 +142,17 @@ vec3 blend_layer1(vec3 dst, ivec2 coord) {
     return o.rgb + dst * (1.0 - o.a);
 }
 
+bool layer_hits_block(ivec4 rect, int min_x, int max_x, int min_y, int max_y) {
+    return rect.z > 0
+        && max_x >= rect.x
+        && min_x < rect.x + rect.z
+        && max_y >= rect.y
+        && min_y < rect.y + rect.w;
+}
+
 // Composited RGB of frame pixel `coord` (inside the logical frame), in the
 // encoder's signal encoding.
-vec3 read_rgb(ivec2 coord) {
+vec3 read_rgb(ivec2 coord, bool hit0, bool hit1) {
     vec3 rgb = vec3(0.0);
     if (params.scaled != 0u) {
         ivec2 rel = coord - ivec2(params.viewport.xy);
@@ -166,8 +174,8 @@ vec3 read_rgb(ivec2 coord) {
     }
     // Late composition happens in the source's encoding, exactly where the
     // GLES compositor blends these elements into its output buffer.
-    rgb = blend_layer0(rgb, coord);
-    rgb = blend_layer1(rgb, coord);
+    if (hit0) rgb = blend_layer0(rgb, coord);
+    if (hit1) rgb = blend_layer1(rgb, coord);
     if (params.color_space == 2u) {
         vec3 linear_2020 = bt709_to_bt2020(srgb_to_linear(rgb));
         return linear_to_pq(linear_2020 * (params.sdr_white_nits / 10000.0));
@@ -195,9 +203,9 @@ vec3 rgb_to_yuv(vec3 rgb) {
 }
 
 // YCbCr of output pixel (x, y); coordinates past the frame edge replicate it.
-vec3 pixel(uint x, uint y) {
+vec3 pixel(uint x, uint y, bool hit0, bool hit1) {
     ivec2 coord = ivec2(min(x, params.width - 1u), min(y, params.height - 1u));
-    return rgb_to_yuv(read_rgb(coord));
+    return rgb_to_yuv(read_rgb(coord, hit0, hit1));
 }
 
 // Rec. ITU-R BT.709 / BT.2100 quantization (round to nearest), clamped to
@@ -267,16 +275,25 @@ void main() {
     if (bx >= params.blocks_x || by >= params.blocks_y) return;
     uint x0 = bx * 4u;
     uint y0 = by * 2u;
+    uint xl = ((params.output_format == 0u || params.output_format == 3u) && params.chroma_siting != 0u && x0 > 0u)
+        ? (x0 - 1u)
+        : x0;
+    int min_x = int(min(xl, params.width - 1u));
+    int max_x = int(min(x0 + 3u, params.width - 1u));
+    int min_y = int(min(y0, params.height - 1u));
+    int max_y = int(min(y0 + 1u, params.height - 1u));
+    bool hit0 = layer_hits_block(params.layer_rect[0], min_x, max_x, min_y, max_y);
+    bool hit1 = layer_hits_block(params.layer_rect[1], min_x, max_x, min_y, max_y);
 
     // Row a is y0, row b is y0 + 1.
-    vec3 a0 = pixel(x0, y0);
-    vec3 a1 = pixel(x0 + 1u, y0);
-    vec3 a2 = pixel(x0 + 2u, y0);
-    vec3 a3 = pixel(x0 + 3u, y0);
-    vec3 b0 = pixel(x0, y0 + 1u);
-    vec3 b1 = pixel(x0 + 1u, y0 + 1u);
-    vec3 b2 = pixel(x0 + 2u, y0 + 1u);
-    vec3 b3 = pixel(x0 + 3u, y0 + 1u);
+    vec3 a0 = pixel(x0, y0, hit0, hit1);
+    vec3 a1 = pixel(x0 + 1u, y0, hit0, hit1);
+    vec3 a2 = pixel(x0 + 2u, y0, hit0, hit1);
+    vec3 a3 = pixel(x0 + 3u, y0, hit0, hit1);
+    vec3 b0 = pixel(x0, y0 + 1u, hit0, hit1);
+    vec3 b1 = pixel(x0 + 1u, y0 + 1u, hit0, hit1);
+    vec3 b2 = pixel(x0 + 2u, y0 + 1u, hit0, hit1);
+    vec3 b3 = pixel(x0 + 3u, y0 + 1u, hit0, hit1);
 
     uint row_a = y0 * params.luma_pitch;
     uint row_b = row_a + params.luma_pitch;
@@ -291,9 +308,8 @@ void main() {
             c0 = chroma_420(a0, a1, b0, b1);
             c1 = chroma_420(a2, a3, b2, b3);
         } else {
-            uint xl = x0 == 0u ? 0u : x0 - 1u;
-            vec3 al = pixel(xl, y0);
-            vec3 bl = pixel(xl, y0 + 1u);
+            vec3 al = pixel(xl, y0, hit0, hit1);
+            vec3 bl = pixel(xl, y0 + 1u, hit0, hit1);
             c0 = chroma_420_left(al, a0, a1, bl, b0, b1);
             c1 = chroma_420_left(a1, a2, a3, b1, b2, b3);
         }

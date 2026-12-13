@@ -1470,21 +1470,64 @@ mod gpu {
 		}
 	}
 
-	/// A planar image with the usage of an encoder input plus readback.
-	struct PlanarImage(vk::Image, vk::DeviceMemory, VideoContext);
+	/// A planar image with the usage of an encoder input plus readback, and
+	/// optional per-plane `STORAGE` views for direct compute conversion.
+	struct PlanarImage {
+		image: vk::Image,
+		memory: vk::DeviceMemory,
+		storage_views: Option<[vk::ImageView; 2]>,
+		context: VideoContext,
+	}
 	impl Drop for PlanarImage {
 		fn drop(&mut self) {
 			// SAFETY: every submission using it completed.
 			unsafe {
-				self.2.device().destroy_image(self.0, None);
-				self.2.device().free_memory(self.1, None);
+				if let Some(views) = self.storage_views.take() {
+					for view in views {
+						self.context.device().destroy_image_view(view, None);
+					}
+				}
+				self.context.device().destroy_image(self.image, None);
+				self.context.device().free_memory(self.memory, None);
 			}
 		}
 	}
 
-	fn planar_image(context: &VideoContext, (w, h): (u32, u32), format: vk::Format) -> Option<PlanarImage> {
+	fn planar_image(
+		context: &VideoContext,
+		(w, h): (u32, u32),
+		format: vk::Format,
+		with_storage: bool,
+	) -> Option<PlanarImage> {
+		use ash::vk::TaggedStructure;
 		let device = context.device();
-		let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+		let plane_formats = match format {
+			vk::Format::G8_B8R8_2PLANE_420_UNORM | vk::Format::G8_B8R8_2PLANE_444_UNORM => {
+				[vk::Format::R8_UINT, vk::Format::R8G8_UINT]
+			},
+			vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+			| vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16 => [vk::Format::R16_UINT, vk::Format::R16G16_UINT],
+			_ => return None,
+		};
+		let mut usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+		let mut flags = vk::ImageCreateFlags::empty();
+		if with_storage {
+			for fmt in plane_formats {
+				let props = unsafe {
+					context
+						.instance()
+						.get_physical_device_format_properties(context.physical_device(), fmt)
+				};
+				if !props
+					.optimal_tiling_features
+					.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
+				{
+					return None;
+				}
+			}
+			usage |= vk::ImageUsageFlags::STORAGE;
+			flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
+		}
 		// SAFETY: plain physical-device query; creating an unsupported format
 		// is invalid usage (and crashes some drivers).
 		let _ = unsafe {
@@ -1494,31 +1537,33 @@ mod gpu {
 				vk::ImageType::TYPE_2D,
 				vk::ImageTiling::OPTIMAL,
 				usage,
-				vk::ImageCreateFlags::empty(),
+				flags,
 			)
 		}
 		.ok()?;
+		let view_formats = [format, plane_formats[0], plane_formats[1]];
+		let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
 		// SAFETY: test-owned objects.
 		unsafe {
-			let image = device
-				.create_image(
-					&vk::ImageCreateInfo::default()
-						.image_type(vk::ImageType::TYPE_2D)
-						.format(format)
-						.extent(vk::Extent3D {
-							width: w,
-							height: h,
-							depth: 1,
-						})
-						.mip_levels(1)
-						.array_layers(1)
-						.samples(vk::SampleCountFlags::TYPE_1)
-						.tiling(vk::ImageTiling::OPTIMAL)
-						.usage(usage)
-						.initial_layout(vk::ImageLayout::UNDEFINED),
-					None,
-				)
-				.ok()?;
+			let mut create_info = vk::ImageCreateInfo::default()
+				.flags(flags)
+				.image_type(vk::ImageType::TYPE_2D)
+				.format(format)
+				.extent(vk::Extent3D {
+					width: w,
+					height: h,
+					depth: 1,
+				})
+				.mip_levels(1)
+				.array_layers(1)
+				.samples(vk::SampleCountFlags::TYPE_1)
+				.tiling(vk::ImageTiling::OPTIMAL)
+				.usage(usage)
+				.initial_layout(vk::ImageLayout::UNDEFINED);
+			if with_storage {
+				create_info = create_info.push(&mut format_list);
+			}
+			let image = device.create_image(&create_info, None).ok()?;
 			let req = device.get_image_memory_requirements(image);
 			let ty = find_memory_type(context, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok()?;
 			let memory = device
@@ -1530,156 +1575,199 @@ mod gpu {
 				)
 				.ok()?;
 			device.bind_image_memory(image, memory, 0).ok()?;
-			Some(PlanarImage(image, memory, context.clone()))
+			let mut planar = PlanarImage {
+				image,
+				memory,
+				storage_views: None,
+				context: context.clone(),
+			};
+			if with_storage {
+				let make_view = |fmt, aspect| {
+					let mut u = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::STORAGE);
+					device.create_image_view(
+						&vk::ImageViewCreateInfo::default()
+							.push(&mut u)
+							.image(image)
+							.view_type(vk::ImageViewType::TYPE_2D)
+							.format(fmt)
+							.subresource_range(vk::ImageSubresourceRange {
+								aspect_mask: aspect,
+								base_mip_level: 0,
+								level_count: 1,
+								base_array_layer: 0,
+								layer_count: 1,
+							}),
+						None,
+					)
+				};
+				let v0 = make_view(plane_formats[0], vk::ImageAspectFlags::PLANE_0).ok()?;
+				let v1 = match make_view(plane_formats[1], vk::ImageAspectFlags::PLANE_1) {
+					Ok(v) => v,
+					Err(_) => {
+						device.destroy_image_view(v0, None);
+						return None;
+					},
+				};
+				planar.storage_views = Some([v0, v1]);
+			}
+			Some(planar)
 		}
 	}
 
-	/// The production copy regions write exactly the conversion extent of a
-	/// (larger, coded-size) planar image: read both planes back and compare
-	/// them with the reference, and the untouched padding with its sentinel.
+	/// The production copy regions and direct-storage writes touch exactly the
+	/// conversion extent of a (larger, coded-size) planar image: read both
+	/// planes back and compare them with the reference, and the untouched
+	/// padding with its sentinel.
 	fn copy_into_planar_images(context: &VideoContext, rng: &mut Rng, failures: &mut Vec<String>) {
-		for (format, frame, image_extent) in [
-			(ConvertFormat::Nv12, (1366, 768), (1376, 768)),
-			(ConvertFormat::Nv12, (1920, 1080), (1920, 1088)),
-			(ConvertFormat::P010, (1365, 767), (1408, 768)),
-			(ConvertFormat::P010, (3, 5), (64, 64)),
-			(ConvertFormat::Yuv444, (1365, 767), (1376, 768)),
-			(ConvertFormat::Yuv444P10, (5, 7), (16, 16)),
-		] {
-			let label = format!(
-				"{format:?} {}x{} copied into {}x{}",
-				frame.0, frame.1, image_extent.0, image_extent.1
-			);
-			let Some(target) = planar_image(context, image_extent, vulkan_format(format)) else {
-				eprintln!("{label}: skipped, {:?} images unsupported", vulkan_format(format));
-				continue;
-			};
-			let source_bytes = pattern(rng, vk::Format::R8G8B8A8_UNORM, frame);
-			let source = source_image(context, frame, vk::Format::R8G8B8A8_UNORM, &source_bytes);
-			let extent = tight_extent(format, frame);
-			let image_layout = Layout::new(format, image_extent).unwrap();
-			// Fill the whole image with a sentinel through the layout's own
-			// regions over the image extent.
-			let sentinel = host_buffer(context, image_layout.size, vk::BufferUsageFlags::TRANSFER_SRC);
-			// SAFETY: host-coherent mapping of `size` bytes.
-			unsafe { std::ptr::write_bytes(sentinel.2, 0x5a, image_layout.size as usize) };
-			submit(context, |cmd| unsafe {
-				let all = vk::ImageAspectFlags::COLOR;
-				barrier(
-					context,
-					cmd,
-					&[image_barrier(
-						target.0,
-						vk::ImageLayout::UNDEFINED,
+		for with_storage in [false, true] {
+			let mode = if with_storage { "direct-storage" } else { "copied" };
+			for (format, frame, image_extent) in [
+				(ConvertFormat::Nv12, (1366, 768), (1376, 768)),
+				(ConvertFormat::Nv12, (1920, 1080), (1920, 1088)),
+				(ConvertFormat::P010, (1365, 767), (1408, 768)),
+				(ConvertFormat::P010, (3, 5), (64, 64)),
+				(ConvertFormat::Yuv444, (1365, 767), (1376, 768)),
+				(ConvertFormat::Yuv444P10, (5, 7), (16, 16)),
+			] {
+				let label = format!(
+					"{format:?} {}x{} {mode} into {}x{}",
+					frame.0, frame.1, image_extent.0, image_extent.1
+				);
+				let Some(target) = planar_image(context, image_extent, vulkan_format(format), with_storage) else {
+					eprintln!("{label}: skipped, {:?} images unsupported", vulkan_format(format));
+					continue;
+				};
+				let source_bytes = pattern(rng, vk::Format::R8G8B8A8_UNORM, frame);
+				let source = source_image(context, frame, vk::Format::R8G8B8A8_UNORM, &source_bytes);
+				let extent = tight_extent(format, frame);
+				let image_layout = Layout::new(format, image_extent).unwrap();
+				// Fill the whole image with a sentinel through the layout's own
+				// regions over the image extent.
+				let sentinel = host_buffer(context, image_layout.size, vk::BufferUsageFlags::TRANSFER_SRC);
+				// SAFETY: host-coherent mapping of `size` bytes.
+				unsafe { std::ptr::write_bytes(sentinel.2, 0x5a, image_layout.size as usize) };
+				submit(context, |cmd| unsafe {
+					let all = vk::ImageAspectFlags::COLOR;
+					barrier(
+						context,
+						cmd,
+						&[image_barrier(
+							target.image,
+							vk::ImageLayout::UNDEFINED,
+							vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+							all,
+						)],
+					);
+					context.device().cmd_copy_buffer_to_image(
+						cmd,
+						sentinel.0,
+						target.image,
 						vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-						all,
-					)],
-				);
-				context.device().cmd_copy_buffer_to_image(
-					cmd,
-					sentinel.0,
-					target.0,
-					vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-					&image_layout.copy_regions(),
-				);
-				barrier(
-					context,
-					cmd,
-					&[image_barrier(
-						target.0,
-						vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-						vk::ImageLayout::GENERAL,
-						all,
-					)],
-				);
-			});
-			free_buffer(context, sentinel);
+						&image_layout.copy_regions(),
+					);
+					barrier(
+						context,
+						cmd,
+						&[image_barrier(
+							target.image,
+							vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+							vk::ImageLayout::GENERAL,
+							all,
+						)],
+					);
+				});
+				free_buffer(context, sentinel);
 
-			let mut converter = InputConverter::new(
-				context.clone(),
-				ConversionQueueMode::Auto,
-				frame,
-				extent,
-				format,
-				4,
-				ColorSpace::Bt709,
-				false,
-			)
-			.unwrap();
-			converter
-				.convert(
-					&source,
-					vk::Format::R8G8B8A8_UNORM,
+				let mut converter = InputConverter::new(
+					context.clone(),
+					ConversionQueueMode::Auto,
+					frame,
+					extent,
+					format,
+					4,
+					ColorSpace::Bt709,
 					false,
-					false,
-					&[None, None],
-					Target::Image {
-						image: target.0,
-						layout: vk::ImageLayout::GENERAL,
-					},
 				)
 				.unwrap();
-			// Read the whole image back with the image-extent layout.
-			let readback = host_buffer(context, image_layout.size, vk::BufferUsageFlags::TRANSFER_DST);
-			submit(context, |cmd| unsafe {
-				let regions = image_layout.copy_regions();
-				context.device().cmd_copy_image_to_buffer(
-					cmd,
-					target.0,
-					vk::ImageLayout::GENERAL,
-					readback.0,
-					&regions,
-				);
-			});
-			// SAFETY: the copy completed; the mapping holds `size` bytes.
-			let bytes = unsafe { std::slice::from_raw_parts(readback.2, image_layout.size as usize) }.to_vec();
-			free_buffer(context, readback);
-			// `read_planes` rejects the 10-bit sentinel's low bits, so decode the
-			// image-extent planes without that check: compare raw samples.
-			let actual = decode_lenient(&image_layout, &bytes);
-			let rgb = |x: u32, y: u32| {
-				let offset = (y as usize * frame.0 as usize + x as usize) * 4;
-				decode_texel(vk::Format::R8G8B8A8_UNORM, &source_bytes[offset..offset + 4])
-			};
-			let expected = reference::convert(format, BT709_LIMITED, frame, extent, &rgb, &|_| true);
-			let sentinel_sample: u16 = if image_layout.info.luma_bytes == 2 {
-				0x5a5a
-			} else {
-				0x5a
-			};
-			let mut mismatches = 0u64;
-			let mut sentinel_overwritten = 0u64;
-			let (cw, ch) = image_layout.chroma_extent();
-			let (ecw, ech) = expected.chroma_extent;
-			for y in 0..image_extent.1 {
-				for x in 0..image_extent.0 {
-					let got = actual.luma[(y * image_extent.0 + x) as usize];
-					if x < extent.0 && y < extent.1 {
-						let want = expected.luma[(y * extent.0 + x) as usize];
-						mismatches += u64::from(want.abs_diff(got >> if sentinel_sample > 0xff { 6 } else { 0 }) > 1);
-					} else {
-						sentinel_overwritten += u64::from(got != sentinel_sample);
+				converter
+					.convert(
+						&source,
+						vk::Format::R8G8B8A8_UNORM,
+						false,
+						false,
+						&[None, None],
+						Target::Image {
+							image: target.image,
+							layout: vk::ImageLayout::GENERAL,
+							storage_views: target.storage_views,
+						},
+					)
+					.unwrap();
+				// Read the whole image back with the image-extent layout.
+				let readback = host_buffer(context, image_layout.size, vk::BufferUsageFlags::TRANSFER_DST);
+				submit(context, |cmd| unsafe {
+					let regions = image_layout.copy_regions();
+					context.device().cmd_copy_image_to_buffer(
+						cmd,
+						target.image,
+						vk::ImageLayout::GENERAL,
+						readback.0,
+						&regions,
+					);
+				});
+				// SAFETY: the copy completed; the mapping holds `size` bytes.
+				let bytes = unsafe { std::slice::from_raw_parts(readback.2, image_layout.size as usize) }.to_vec();
+				free_buffer(context, readback);
+				// `read_planes` rejects the 10-bit sentinel's low bits, so decode the
+				// image-extent planes without that check: compare raw samples.
+				let actual = decode_lenient(&image_layout, &bytes);
+				let rgb = |x: u32, y: u32| {
+					let offset = (y as usize * frame.0 as usize + x as usize) * 4;
+					decode_texel(vk::Format::R8G8B8A8_UNORM, &source_bytes[offset..offset + 4])
+				};
+				let expected = reference::convert(format, BT709_LIMITED, frame, extent, &rgb, &|_| true);
+				let sentinel_sample: u16 = if image_layout.info.luma_bytes == 2 {
+					0x5a5a
+				} else {
+					0x5a
+				};
+				let mut mismatches = 0u64;
+				let mut sentinel_overwritten = 0u64;
+				let (cw, ch) = image_layout.chroma_extent();
+				let (ecw, ech) = expected.chroma_extent;
+				let shift = if sentinel_sample > 0xff { 6 } else { 0 };
+				for y in 0..image_extent.1 {
+					for x in 0..image_extent.0 {
+						let got = actual.luma[(y * image_extent.0 + x) as usize];
+						if x < extent.0 && y < extent.1 {
+							let want = expected.luma[(y * extent.0 + x) as usize];
+							mismatches += u64::from(want.abs_diff(got >> shift) > 1 || (shift != 0 && got & 0x3f != 0));
+						} else {
+							sentinel_overwritten += u64::from(got != sentinel_sample);
+						}
 					}
 				}
-			}
-			for y in 0..ch {
-				for x in 0..cw {
-					let got = actual.chroma[(y * cw + x) as usize];
-					if x < ecw && y < ech {
-						let want = expected.chroma[(y * ecw + x) as usize];
-						let shift = if sentinel_sample > 0xff { 6 } else { 0 };
-						mismatches +=
-							u64::from(want[0].abs_diff(got[0] >> shift) > 1 || want[1].abs_diff(got[1] >> shift) > 1);
-					} else {
-						sentinel_overwritten += u64::from(got != [sentinel_sample; 2]);
+				for y in 0..ch {
+					for x in 0..cw {
+						let got = actual.chroma[(y * cw + x) as usize];
+						if x < ecw && y < ech {
+							let want = expected.chroma[(y * ecw + x) as usize];
+							mismatches += u64::from(
+								want[0].abs_diff(got[0] >> shift) > 1
+									|| want[1].abs_diff(got[1] >> shift) > 1
+									|| (shift != 0 && ((got[0] | got[1]) & 0x3f != 0)),
+							);
+						} else {
+							sentinel_overwritten += u64::from(got != [sentinel_sample; 2]);
+						}
 					}
 				}
-			}
-			eprintln!("{label}: {mismatches} wrong samples, {sentinel_overwritten} padding samples overwritten");
-			if mismatches != 0 || sentinel_overwritten != 0 {
-				failures.push(format!(
-					"{label}: {mismatches} wrong samples, {sentinel_overwritten} padding samples overwritten"
-				));
+				eprintln!("{label}: {mismatches} wrong samples, {sentinel_overwritten} padding samples overwritten");
+				if mismatches != 0 || sentinel_overwritten != 0 {
+					failures.push(format!(
+						"{label}: {mismatches} wrong samples, {sentinel_overwritten} padding samples overwritten"
+					));
+				}
 			}
 		}
 	}
@@ -2722,7 +2810,7 @@ mod gpu {
 				let extent = conversion_extent(codec, frame.0, frame.1).unwrap();
 				// Conversions only: the slot is never submitted.
 				let slot = encoder.input_slot().unwrap();
-				let target = Target::encoder_input(slot.image());
+				let target = Target::encoder_input_slot(&slot);
 				for mode in [ConversionQueueMode::Graphics, ConversionQueueMode::Auto] {
 					let mut converter = InputConverter::new(
 						context.clone(),

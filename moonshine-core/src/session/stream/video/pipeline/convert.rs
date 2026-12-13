@@ -44,10 +44,16 @@ use crate::session::capture::frame::{MAX_OVERLAYS, OverlayFormat, OverlayImage};
 
 /// Precompiled from `shaders/convert.comp` by `scripts/build-shaders.sh`.
 const CONVERT_SPIRV: &[u8] = include_bytes!("shaders/convert.spv");
+/// Precompiled from `shaders/convert_image_8.comp` by `scripts/build-shaders.sh`.
+const CONVERT_IMAGE_8_SPIRV: &[u8] = include_bytes!("shaders/convert_image_8.spv");
+/// Precompiled from `shaders/convert_image_10.comp` by `scripts/build-shaders.sh`.
+const CONVERT_IMAGE_10_SPIRV: &[u8] = include_bytes!("shaders/convert_image_10.spv");
 
-/// Pixels per shader invocation (one 4x2 block).
+/// Pixels per shader invocation in the buffer shader (one 4x2 block).
 const BLOCK_WIDTH: u32 = 4;
 const BLOCK_HEIGHT: u32 = 2;
+/// Pixels per shader invocation in the direct-image shader (one 2x2 block).
+const DIRECT_BLOCK_SIZE: u32 = 2;
 /// Invocations per workgroup in each dimension (`local_size_x/y`).
 const GROUP_SIZE: u32 = 8;
 
@@ -132,7 +138,16 @@ pub(crate) type Layers<'a> = [Option<Layer<'a>>; MAX_OVERLAYS];
 pub(crate) enum Target {
 	/// A multi-planar image addressed by plane aspects, and the layout it is
 	/// in before the conversion and must be left in afterwards.
-	Image { image: vk::Image, layout: vk::ImageLayout },
+	///
+	/// When `storage_views` is `Some([plane0, plane1])`, the image supports
+	/// direct compute `STORAGE` writes into its per-plane views and
+	/// `TRANSFER_SRC` for static-scene slot replication, bypassing the
+	/// intermediate staging buffer copy.
+	Image {
+		image: vk::Image,
+		layout: vk::ImageLayout,
+		storage_views: Option<[vk::ImageView; 2]>,
+	},
 	/// One single-plane image per output plane, imported from memory another
 	/// driver owns (the DMA-BUF layers of a VA-API surface). Their content is
 	/// replaced: each is acquired from `QUEUE_FAMILY_FOREIGN_EXT` without
@@ -152,13 +167,13 @@ pub(crate) enum Target {
 }
 
 impl Target {
-	/// A Pixelforge encoder input slot. Pixelforge clears each slot at
-	/// creation and leaves it in `VIDEO_ENCODE_SRC_KHR`, and every conversion
-	/// returns it there.
-	pub(crate) fn encoder_input(image: vk::Image) -> Self {
+	/// A Pixelforge encoder input slot, using its per-plane `STORAGE` views
+	/// for direct conversion when the driver supports them.
+	pub(crate) fn encoder_input_slot(slot: &pixelforge::InputSlot) -> Self {
 		Self::Image {
-			image,
+			image: slot.image(),
 			layout: vk::ImageLayout::VIDEO_ENCODE_SRC_KHR,
+			storage_views: slot.storage_views(),
 		}
 	}
 }
@@ -1022,6 +1037,31 @@ enum BufferWriter {
 	Completed,
 }
 
+/// Where the latest completed conversion lives, for static-scene recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LastOutput {
+	/// No completed conversion yet (or a conversion is in progress / failed).
+	None,
+	/// Held in `InputConverter::output_buffer`.
+	Buffer,
+	/// Held directly in this encoder input image (which carries `TRANSFER_SRC`).
+	DirectImage { image: vk::Image, layout: vk::ImageLayout },
+}
+
+/// Direct-to-image compute pipeline (`convert_image_{8,10}.comp`), bypassing
+/// `output_buffer` and `vkCmdCopyBufferToImage` when the target provides
+/// per-plane `STORAGE` views.
+struct DirectPipeline {
+	set_layout: vk::DescriptorSetLayout,
+	pipeline_layout: vk::PipelineLayout,
+	pipeline: vk::Pipeline,
+	descriptor_pool: vk::DescriptorPool,
+	descriptor_set: vk::DescriptorSet,
+	bound_layers: [Option<(vk::ImageView, vk::ImageLayout)>; MAX_OVERLAYS],
+	bound_targets: Option<[vk::ImageView; 2]>,
+	blocks: (u32, u32),
+}
+
 /// The sampled source of one conversion.
 struct SourceBinding {
 	image: vk::Image,
@@ -1060,9 +1100,11 @@ pub(crate) struct InputConverter {
 	output_memory: vk::DeviceMemory,
 	/// Host mapping of `output_memory` for self-check converters, else null.
 	readback: *const u8,
-	/// Whether `output_buffer` holds a completed conversion (false from the
-	/// start of a conversion until it succeeds).
-	output_valid: bool,
+	/// Where the last completed conversion is stored for static-scene recovery.
+	last_output: LastOutput,
+	/// Optional direct-to-image compute pipeline for 2-plane targets that
+	/// expose per-plane `STORAGE` views.
+	direct: Option<DirectPipeline>,
 	/// Upload textures for CPU-texel layers, one per layer slot.
 	layer_textures: [OverlayTexture; MAX_OVERLAYS],
 	/// Last `(image_view, image_layout)` written to descriptor bindings 2 and 3,
@@ -1210,7 +1252,8 @@ impl InputConverter {
 			output_buffer: vk::Buffer::null(),
 			output_memory: vk::DeviceMemory::null(),
 			readback: std::ptr::null(),
-			output_valid: false,
+			last_output: LastOutput::None,
+			direct: None,
 			layer_textures: [OverlayTexture::EMPTY; MAX_OVERLAYS],
 			bound_layers: [None; MAX_OVERLAYS],
 			transient_views: Vec::new(),
@@ -1334,6 +1377,62 @@ impl InputConverter {
 				)
 				.map_err(err("descriptor set"))?[0];
 
+			if readback {
+				self.ensure_output_buffer(true)?;
+			}
+
+			if !self.layout.info.packed() && !readback {
+				self.direct = self.create_direct_pipeline()?;
+			}
+
+			self.command_pool = device
+				.create_command_pool(
+					&vk::CommandPoolCreateInfo::default()
+						.flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+						.queue_family_index(self.queue_family),
+					None,
+				)
+				.map_err(err("command pool"))?;
+			self.command_buffer = device
+				.allocate_command_buffers(
+					&vk::CommandBufferAllocateInfo::default()
+						.command_pool(self.command_pool)
+						.level(vk::CommandBufferLevel::PRIMARY)
+						.command_buffer_count(1),
+				)
+				.map_err(err("command buffer"))?[0];
+			self.fence = device
+				.create_fence(&vk::FenceCreateInfo::default(), None)
+				.map_err(err("fence"))?;
+			if timestamps {
+				self.query_pool = device
+					.create_query_pool(
+						&vk::QueryPoolCreateInfo::default()
+							.query_type(vk::QueryType::TIMESTAMP)
+							.query_count(2),
+						None,
+					)
+					.map_err(err("timestamp query pool"))?;
+			}
+		}
+		Ok(())
+	}
+
+	/// Lazily allocate the staging output buffer for buffer-based conversions
+	/// (self-check readback, VA-API/NVENC targets, or Vulkan Video drivers
+	/// without direct per-plane `STORAGE` input views).
+	fn ensure_output_buffer(&mut self, readback: bool) -> Result<(), String> {
+		if self.output_buffer != vk::Buffer::null() {
+			return Ok(());
+		}
+		let device = self.context.device().clone();
+		let err = |what: &str| {
+			let what = what.to_string();
+			move |e: vk::Result| format!("{what}: {e}")
+		};
+		// SAFETY: handles are created on this converter's device and stored
+		// immediately so Drop destroys them on any later error.
+		unsafe {
 			self.output_buffer = device
 				.create_buffer(
 					&vk::BufferCreateInfo::default()
@@ -1390,38 +1489,172 @@ impl InputConverter {
 					.buffer_info(std::slice::from_ref(&buffer_info))],
 				&[],
 			);
-
-			self.command_pool = device
-				.create_command_pool(
-					&vk::CommandPoolCreateInfo::default()
-						.flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
-						.queue_family_index(self.queue_family),
-					None,
-				)
-				.map_err(err("command pool"))?;
-			self.command_buffer = device
-				.allocate_command_buffers(
-					&vk::CommandBufferAllocateInfo::default()
-						.command_pool(self.command_pool)
-						.level(vk::CommandBufferLevel::PRIMARY)
-						.command_buffer_count(1),
-				)
-				.map_err(err("command buffer"))?[0];
-			self.fence = device
-				.create_fence(&vk::FenceCreateInfo::default(), None)
-				.map_err(err("fence"))?;
-			if timestamps {
-				self.query_pool = device
-					.create_query_pool(
-						&vk::QueryPoolCreateInfo::default()
-							.query_type(vk::QueryType::TIMESTAMP)
-							.query_count(2),
-						None,
-					)
-					.map_err(err("timestamp query pool"))?;
-			}
 		}
 		Ok(())
+	}
+
+	/// Build the direct-to-image compute pipeline for 2-plane targets that
+	/// expose per-plane integer `STORAGE` views (`R8_UINT`/`R8G8_UINT` or
+	/// `R16_UINT`/`R16G16_UINT`). Returns `Ok(None)` if the 2x2 block grid
+	/// exceeds the device's compute dispatch limits.
+	fn create_direct_pipeline(&self) -> Result<Option<DirectPipeline>, String> {
+		let blocks = (
+			self.layout.extent.0.div_ceil(DIRECT_BLOCK_SIZE),
+			self.layout.extent.1.div_ceil(DIRECT_BLOCK_SIZE),
+		);
+		let groups = (blocks.0.div_ceil(GROUP_SIZE), blocks.1.div_ceil(GROUP_SIZE));
+		let limits = self.context.device_properties().limits;
+		if groups.0 > limits.max_compute_work_group_count[0] || groups.1 > limits.max_compute_work_group_count[1] {
+			return Ok(None);
+		}
+
+		let device = self.context.device().clone();
+		let err = |what: &str| {
+			let what = what.to_string();
+			move |e: vk::Result| format!("direct converter {what}: {e}")
+		};
+		let bindings = [
+			vk::DescriptorSetLayoutBinding::default()
+				.binding(0)
+				.descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+				.descriptor_count(1)
+				.stage_flags(vk::ShaderStageFlags::COMPUTE),
+			vk::DescriptorSetLayoutBinding::default()
+				.binding(1)
+				.descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+				.descriptor_count(1)
+				.stage_flags(vk::ShaderStageFlags::COMPUTE),
+			vk::DescriptorSetLayoutBinding::default()
+				.binding(2)
+				.descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+				.descriptor_count(1)
+				.stage_flags(vk::ShaderStageFlags::COMPUTE),
+			vk::DescriptorSetLayoutBinding::default()
+				.binding(3)
+				.descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+				.descriptor_count(1)
+				.stage_flags(vk::ShaderStageFlags::COMPUTE),
+			vk::DescriptorSetLayoutBinding::default()
+				.binding(4)
+				.descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+				.descriptor_count(1)
+				.stage_flags(vk::ShaderStageFlags::COMPUTE),
+		];
+		let push_range = vk::PushConstantRange::default()
+			.stage_flags(vk::ShaderStageFlags::COMPUTE)
+			.size(std::mem::size_of::<PushConstants>() as u32);
+		let pool_sizes = [
+			vk::DescriptorPoolSize::default()
+				.ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+				.descriptor_count(1 + MAX_OVERLAYS as u32),
+			vk::DescriptorPoolSize::default()
+				.ty(vk::DescriptorType::STORAGE_IMAGE)
+				.descriptor_count(2),
+		];
+		let spirv = if self.layout.info.luma_bytes == 2 {
+			CONVERT_IMAGE_10_SPIRV
+		} else {
+			CONVERT_IMAGE_8_SPIRV
+		};
+		let code = ash::util::read_spv(&mut std::io::Cursor::new(spirv))
+			.map_err(|e| format!("invalid direct converter SPIR-V: {e}"))?;
+		let subsampled: u32 = u32::from(self.layout.info.subsampled);
+		let spec_entry = vk::SpecializationMapEntry {
+			constant_id: 0,
+			offset: 0,
+			size: std::mem::size_of::<u32>(),
+		};
+		let spec_bytes = subsampled.to_ne_bytes();
+		let spec_info = vk::SpecializationInfo::default()
+			.map_entries(std::slice::from_ref(&spec_entry))
+			.data(&spec_bytes);
+
+		let mut set_layout = vk::DescriptorSetLayout::null();
+		let mut pipeline_layout = vk::PipelineLayout::null();
+		let mut pipeline = vk::Pipeline::null();
+		let mut descriptor_pool = vk::DescriptorPool::null();
+
+		// SAFETY: every handle below is created on this device and destroyed
+		// on any error path before returning.
+		let result: Result<DirectPipeline, String> = unsafe {
+			(|| {
+				set_layout = device
+					.create_descriptor_set_layout(
+						&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+						None,
+					)
+					.map_err(err("descriptor set layout"))?;
+				let set_layouts = [set_layout];
+				pipeline_layout = device
+					.create_pipeline_layout(
+						&vk::PipelineLayoutCreateInfo::default()
+							.set_layouts(&set_layouts)
+							.push_constant_ranges(std::slice::from_ref(&push_range)),
+						None,
+					)
+					.map_err(err("pipeline layout"))?;
+				let module = device
+					.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
+					.map_err(err("shader module"))?;
+				let stage = vk::PipelineShaderStageCreateInfo::default()
+					.stage(vk::ShaderStageFlags::COMPUTE)
+					.module(module)
+					.name(c"main")
+					.specialization_info(&spec_info);
+				let created = device.create_compute_pipelines(
+					vk::PipelineCache::null(),
+					&[vk::ComputePipelineCreateInfo::default()
+						.stage(stage)
+						.layout(pipeline_layout)],
+					None,
+				);
+				device.destroy_shader_module(module, None);
+				pipeline = created.map_err(|(_, e)| format!("direct compute pipeline: {e}"))?[0];
+				descriptor_pool = device
+					.create_descriptor_pool(
+						&vk::DescriptorPoolCreateInfo::default()
+							.max_sets(1)
+							.pool_sizes(&pool_sizes),
+						None,
+					)
+					.map_err(err("descriptor pool"))?;
+				let descriptor_set = device
+					.allocate_descriptor_sets(
+						&vk::DescriptorSetAllocateInfo::default()
+							.descriptor_pool(descriptor_pool)
+							.set_layouts(&set_layouts),
+					)
+					.map_err(err("descriptor set"))?[0];
+				Ok(DirectPipeline {
+					set_layout,
+					pipeline_layout,
+					pipeline,
+					descriptor_pool,
+					descriptor_set,
+					bound_layers: [None; MAX_OVERLAYS],
+					bound_targets: None,
+					blocks,
+				})
+			})()
+		};
+		if result.is_err() {
+			// SAFETY: handles were created above and never submitted.
+			unsafe {
+				if descriptor_pool != vk::DescriptorPool::null() {
+					device.destroy_descriptor_pool(descriptor_pool, None);
+				}
+				if pipeline != vk::Pipeline::null() {
+					device.destroy_pipeline(pipeline, None);
+				}
+				if pipeline_layout != vk::PipelineLayout::null() {
+					device.destroy_pipeline_layout(pipeline_layout, None);
+				}
+				if set_layout != vk::DescriptorSetLayout::null() {
+					device.destroy_descriptor_set_layout(set_layout, None);
+				}
+			}
+		}
+		result.map(Some)
 	}
 
 	/// The conversion buffer's plane layout.
@@ -1562,6 +1795,9 @@ impl InputConverter {
 
 	fn destroy_overlay(&mut self, slot: usize) {
 		self.bound_layers[slot] = None;
+		if let Some(direct) = &mut self.direct {
+			direct.bound_layers[slot] = None;
+		}
 		let device = self.context.device();
 		// SAFETY: callers only reach this after the last submission completed.
 		unsafe {
@@ -1623,6 +1859,13 @@ impl InputConverter {
 					*bound = None;
 				}
 			}
+			if let Some(direct) = &mut self.direct {
+				for bound in &mut direct.bound_layers {
+					if bound.is_some_and(|(bound_view, _)| bound_view == view) {
+						*bound = None;
+					}
+				}
+			}
 			// SAFETY: the conversion that used the view completed or was never
 			// submitted, so no pending GPU work references it.
 			unsafe { device.destroy_image_view(view, None) };
@@ -1671,7 +1914,7 @@ impl InputConverter {
 		layers: &Layers<'_>,
 		target: Target,
 	) -> Result<ConvertOutcome, vk::Result> {
-		self.output_valid = false;
+		self.last_output = LastOutput::None;
 		let view = match self.source_view(source, source_format) {
 			Ok(view) => view,
 			Err(_) => return Err(vk::Result::ERROR_INITIALIZATION_FAILED),
@@ -1684,9 +1927,448 @@ impl InputConverter {
 			scaled: scaled && source.extent() != (self.width, self.height),
 			first_use,
 		};
+		if let Target::Image {
+			image,
+			layout,
+			storage_views: Some(views),
+		} = target
+			&& self.direct.is_some()
+		{
+			let outcome = self.dispatch_direct(&binding, layers, image, layout, views)?;
+			self.last_output = LastOutput::DirectImage { image, layout };
+			return Ok(outcome);
+		}
+		if self.ensure_output_buffer(false).is_err() {
+			self.release_transient_views();
+			return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+		}
 		let outcome = self.dispatch(&binding, layers, Some(target))?;
-		self.output_valid = true;
+		self.last_output = LastOutput::Buffer;
 		Ok(outcome)
+	}
+
+	/// Record, submit and wait for one direct-to-image conversion into
+	/// `target_image`'s per-plane `STORAGE` views.
+	fn dispatch_direct(
+		&mut self,
+		source: &SourceBinding,
+		layers: &Layers<'_>,
+		target_image: vk::Image,
+		target_layout: vk::ImageLayout,
+		target_views: [vk::ImageView; 2],
+	) -> Result<ConvertOutcome, vk::Result> {
+		let outcome = self.record_and_wait_direct(source, layers, target_image, target_layout, target_views);
+		self.release_transient_views();
+		outcome
+	}
+
+	fn record_and_wait_direct(
+		&mut self,
+		source: &SourceBinding,
+		layers: &Layers<'_>,
+		target_image: vk::Image,
+		target_layout: vk::ImageLayout,
+		target_views: [vk::ImageView; 2],
+	) -> Result<ConvertOutcome, vk::Result> {
+		if self.stalled.get() {
+			return Err(vk::Result::TIMEOUT);
+		}
+		let direct_blocks = self.direct.as_ref().expect("direct pipeline present").blocks;
+		let mut push = PushConstants {
+			width: self.width,
+			height: self.height,
+			source_max_x: source.extent.0.min(self.width).max(1) - 1,
+			source_max_y: source.extent.1.min(self.height).max(1) - 1,
+			// Direct shader interprets `output_format` as `extent_x` and `luma_pitch` as `extent_y`.
+			output_format: self.layout.extent.0,
+			color_space: color_space_code(self.color_space),
+			full_range: u32::from(self.full_range),
+			sdr_white_nits: self.sdr_white_nits,
+			luma_pitch: self.layout.extent.1,
+			chroma_offset: 0,
+			chroma_pitch: 0,
+			blocks_x: direct_blocks.0,
+			blocks_y: direct_blocks.1,
+			scaled: u32::from(source.scaled),
+			chroma_siting: self.chroma_siting.code(),
+			_padding: 0,
+			layer_rect: [[0; 4]; MAX_OVERLAYS],
+			layer_opacity: [0.0; MAX_OVERLAYS],
+			layer_opaque: [0; MAX_OVERLAYS],
+			viewport: {
+				let (x, y, w, h) =
+					crate::session::capture::frame::fit_viewport(source.extent, (self.width, self.height));
+				[x, y, w, h]
+			},
+		};
+		let mut layer_views = [vk::ImageView::null(); MAX_OVERLAYS];
+		let mut uploads = [false; MAX_OVERLAYS];
+		let mut imported: [Option<(vk::Image, bool)>; MAX_OVERLAYS] = [None; MAX_OVERLAYS];
+		for (slot, layer) in layers.iter().enumerate() {
+			let Some(layer) = layer else {
+				layer_views[slot] = self.layer_textures[slot].views[0];
+				continue;
+			};
+			let (Ok(width), Ok(height)) = (i32::try_from(layer.width), i32::try_from(layer.height)) else {
+				return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+			};
+			push.layer_rect[slot] = [layer.x, layer.y, width, height];
+			push.layer_opacity[slot] = layer.opacity;
+			match &layer.input {
+				LayerInput::Pixels(image) => {
+					let (view, upload) = self
+						.prepare_pixels(slot, image)
+						.map_err(|_| vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+					layer_views[slot] = view;
+					uploads[slot] = upload;
+				},
+				LayerInput::Imported {
+					import,
+					format,
+					first_use,
+					opaque,
+				} => {
+					layer_views[slot] = self
+						.source_view(import, *format)
+						.map_err(|_| vk::Result::ERROR_INITIALIZATION_FAILED)?;
+					imported[slot] = Some((import.image(), *first_use));
+					push.layer_opaque[slot] = u32::from(*opaque);
+				},
+			}
+		}
+
+		let device = self.context.device().clone();
+		let cmd = self.command_buffer;
+		let source_image = source.image;
+		let sampler = self.sampler;
+		let direct = self.direct.as_mut().expect("direct pipeline present");
+		let direct_set = direct.descriptor_set;
+		let direct_pipeline = direct.pipeline;
+		let direct_pipeline_layout = direct.pipeline_layout;
+
+		// SAFETY: all handles belong to this device; the command buffer is not
+		// pending (previous submission was waited for); descriptor updates
+		// happen while no submission uses the set.
+		unsafe {
+			let sampled_info = |view, layout| {
+				vk::DescriptorImageInfo::default()
+					.sampler(sampler)
+					.image_view(view)
+					.image_layout(layout)
+			};
+			let storage_info = |view| {
+				vk::DescriptorImageInfo::default()
+					.image_view(view)
+					.image_layout(vk::ImageLayout::GENERAL)
+			};
+			let layer_layout = |slot: usize| {
+				if imported[slot].is_some() {
+					vk::ImageLayout::GENERAL
+				} else {
+					vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+				}
+			};
+			let image_infos = [
+				sampled_info(source.view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+				sampled_info(layer_views[0], layer_layout(0)),
+				sampled_info(layer_views[1], layer_layout(1)),
+				storage_info(target_views[0]),
+				storage_info(target_views[1]),
+			];
+			let mut writes = [vk::WriteDescriptorSet::default(); 3 + MAX_OVERLAYS];
+			writes[0] = vk::WriteDescriptorSet::default()
+				.dst_set(direct_set)
+				.dst_binding(0)
+				.descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+				.image_info(std::slice::from_ref(&image_infos[0]));
+			let mut write_count = 1;
+			if direct.bound_targets != Some(target_views) {
+				writes[write_count] = vk::WriteDescriptorSet::default()
+					.dst_set(direct_set)
+					.dst_binding(1)
+					.descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+					.image_info(std::slice::from_ref(&image_infos[3]));
+				write_count += 1;
+				writes[write_count] = vk::WriteDescriptorSet::default()
+					.dst_set(direct_set)
+					.dst_binding(4)
+					.descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+					.image_info(std::slice::from_ref(&image_infos[4]));
+				write_count += 1;
+				direct.bound_targets = Some(target_views);
+			}
+			for slot in 0..MAX_OVERLAYS {
+				let desired = (layer_views[slot], layer_layout(slot));
+				if direct.bound_layers[slot] != Some(desired) {
+					writes[write_count] = vk::WriteDescriptorSet::default()
+						.dst_set(direct_set)
+						.dst_binding(2 + slot as u32)
+						.descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+						.image_info(std::slice::from_ref(&image_infos[1 + slot]));
+					write_count += 1;
+					direct.bound_layers[slot] = Some(desired);
+				}
+			}
+			device.update_descriptor_sets(&writes[..write_count], &[]);
+
+			device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+			if self.query_pool != vk::QueryPool::null() && self.context.has_host_query_reset() {
+				device.reset_query_pool(self.query_pool, 0, 2);
+			}
+			device.begin_command_buffer(
+				cmd,
+				&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+			)?;
+			if self.query_pool != vk::QueryPool::null() {
+				if !self.context.has_host_query_reset() {
+					device.cmd_reset_query_pool(cmd, self.query_pool, 0, 2);
+				}
+				device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, self.query_pool, 0);
+			}
+
+			let acquire = |image: vk::Image, first_use: bool| {
+				vk::ImageMemoryBarrier::default()
+					.old_layout(if first_use {
+						vk::ImageLayout::UNDEFINED
+					} else {
+						vk::ImageLayout::GENERAL
+					})
+					.new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+					.src_queue_family_index(if first_use {
+						self.producer_family
+					} else {
+						vk::QUEUE_FAMILY_IGNORED
+					})
+					.dst_queue_family_index(if first_use {
+						self.queue_family
+					} else {
+						vk::QUEUE_FAMILY_IGNORED
+					})
+					.image(image)
+					.subresource_range(color_range())
+					.src_access_mask(if first_use {
+						vk::AccessFlags::empty()
+					} else {
+						vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE
+					})
+					.dst_access_mask(vk::AccessFlags::SHADER_READ)
+			};
+			let layer_barrier = |image: vk::Image, layer_first_use: bool| {
+				let barrier = acquire(image, layer_first_use).new_layout(vk::ImageLayout::GENERAL);
+				if layer_first_use {
+					barrier
+				} else {
+					barrier.old_layout(vk::ImageLayout::GENERAL)
+				}
+			};
+			// Preserve untouched coded-extent padding past `conversion_extent`
+			// by transitioning from `target_layout` rather than `UNDEFINED`.
+			let target_acquire = vk::ImageMemoryBarrier::default()
+				.old_layout(target_layout)
+				.new_layout(vk::ImageLayout::GENERAL)
+				.src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+				.dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+				.image(target_image)
+				.subresource_range(color_range())
+				.src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+				.dst_access_mask(vk::AccessFlags::SHADER_WRITE);
+			let mut acquires = [acquire(source_image, source.first_use); 2 + MAX_OVERLAYS];
+			acquires[1] = target_acquire;
+			let mut acquire_count = 2;
+			for (image, layer_first_use) in imported.iter().flatten() {
+				acquires[acquire_count] = layer_barrier(*image, *layer_first_use);
+				acquire_count += 1;
+			}
+			device.cmd_pipeline_barrier(
+				cmd,
+				vk::PipelineStageFlags::ALL_COMMANDS,
+				vk::PipelineStageFlags::COMPUTE_SHADER,
+				vk::DependencyFlags::empty(),
+				&[],
+				&[],
+				&acquires[..acquire_count],
+			);
+
+			self.record_overlay_uploads(&device, cmd, &uploads);
+
+			device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, direct_pipeline);
+			device.cmd_bind_descriptor_sets(
+				cmd,
+				vk::PipelineBindPoint::COMPUTE,
+				direct_pipeline_layout,
+				0,
+				&[direct_set],
+				&[],
+			);
+			device.cmd_push_constants(
+				cmd,
+				direct_pipeline_layout,
+				vk::ShaderStageFlags::COMPUTE,
+				0,
+				std::slice::from_raw_parts(
+					(&push as *const PushConstants).cast::<u8>(),
+					std::mem::size_of::<PushConstants>(),
+				),
+			);
+			device.cmd_dispatch(
+				cmd,
+				direct_blocks.0.div_ceil(GROUP_SIZE),
+				direct_blocks.1.div_ceil(GROUP_SIZE),
+				1,
+			);
+
+			let releases = [
+				vk::ImageMemoryBarrier::default()
+					.old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+					.new_layout(vk::ImageLayout::GENERAL)
+					.src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+					.dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+					.image(source_image)
+					.subresource_range(color_range())
+					.src_access_mask(vk::AccessFlags::SHADER_READ)
+					.dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE),
+				vk::ImageMemoryBarrier::default()
+					.old_layout(vk::ImageLayout::GENERAL)
+					.new_layout(target_layout)
+					.src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+					.dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+					.image(target_image)
+					.subresource_range(color_range())
+					.src_access_mask(vk::AccessFlags::SHADER_WRITE)
+					.dst_access_mask(vk::AccessFlags::empty()),
+			];
+			device.cmd_pipeline_barrier(
+				cmd,
+				vk::PipelineStageFlags::COMPUTE_SHADER,
+				vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+				vk::DependencyFlags::empty(),
+				&[],
+				&[],
+				&releases,
+			);
+			if self.query_pool != vk::QueryPool::null() {
+				device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.query_pool, 1);
+			}
+			device.end_command_buffer(cmd)?;
+			self.submit_and_wait(cmd)?;
+		}
+
+		let gpu_ns = (self.query_pool != vk::QueryPool::null())
+			.then(|| {
+				let mut stamps = [0u64; 2];
+				// SAFETY: both queries were written by the completed submission.
+				unsafe { device.get_query_pool_results(self.query_pool, 0, &mut stamps, vk::QueryResultFlags::TYPE_64) }
+					.ok()
+					.map(|()| (stamps[1].saturating_sub(stamps[0]) as f64 * self.timestamp_period_ns) as u64)
+			})
+			.flatten();
+		Ok(ConvertOutcome { gpu_ns })
+	}
+
+	/// Record uploads / initial layout transitions for CPU-backed overlay textures.
+	///
+	/// # Safety
+	///
+	/// `cmd` is recording on this converter's queue family.
+	unsafe fn record_overlay_uploads(
+		&mut self,
+		device: &ash::Device,
+		cmd: vk::CommandBuffer,
+		uploads: &[bool; MAX_OVERLAYS],
+	) {
+		for (slot, &upload) in uploads.iter().enumerate() {
+			let texture = &self.layer_textures[slot];
+			let texture_barrier = |old, new, src, dst| {
+				vk::ImageMemoryBarrier::default()
+					.old_layout(old)
+					.new_layout(new)
+					.src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+					.dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+					.image(texture.image)
+					.subresource_range(color_range())
+					.src_access_mask(src)
+					.dst_access_mask(dst)
+			};
+			// SAFETY: guaranteed by caller.
+			unsafe {
+				if upload {
+					let old = if texture.needs_init {
+						vk::ImageLayout::UNDEFINED
+					} else {
+						vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+					};
+					device.cmd_pipeline_barrier(
+						cmd,
+						vk::PipelineStageFlags::COMPUTE_SHADER,
+						vk::PipelineStageFlags::TRANSFER,
+						vk::DependencyFlags::empty(),
+						&[],
+						&[],
+						&[texture_barrier(
+							old,
+							vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+							vk::AccessFlags::SHADER_READ,
+							vk::AccessFlags::TRANSFER_WRITE,
+						)],
+					);
+					let region = vk::BufferImageCopy {
+						buffer_offset: 0,
+						buffer_row_length: texture.width,
+						buffer_image_height: 0,
+						image_subresource: vk::ImageSubresourceLayers {
+							aspect_mask: vk::ImageAspectFlags::COLOR,
+							mip_level: 0,
+							base_array_layer: 0,
+							layer_count: 1,
+						},
+						image_offset: vk::Offset3D::default(),
+						image_extent: vk::Extent3D {
+							width: texture.width,
+							height: texture.height,
+							depth: 1,
+						},
+					};
+					device.cmd_copy_buffer_to_image(
+						cmd,
+						texture.staging,
+						texture.image,
+						vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+						&[region],
+					);
+					device.cmd_pipeline_barrier(
+						cmd,
+						vk::PipelineStageFlags::TRANSFER,
+						vk::PipelineStageFlags::COMPUTE_SHADER,
+						vk::DependencyFlags::empty(),
+						&[],
+						&[],
+						&[texture_barrier(
+							vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+							vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+							vk::AccessFlags::TRANSFER_WRITE,
+							vk::AccessFlags::SHADER_READ,
+						)],
+					);
+				} else if texture.needs_init {
+					// Placeholder contents are irrelevant; only the layout matters.
+					device.cmd_pipeline_barrier(
+						cmd,
+						vk::PipelineStageFlags::TOP_OF_PIPE,
+						vk::PipelineStageFlags::COMPUTE_SHADER,
+						vk::DependencyFlags::empty(),
+						&[],
+						&[],
+						&[texture_barrier(
+							vk::ImageLayout::UNDEFINED,
+							vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+							vk::AccessFlags::empty(),
+							vk::AccessFlags::SHADER_READ,
+						)],
+					);
+				}
+			}
+			self.layer_textures[slot].needs_init = false;
+		}
 	}
 
 	/// Record, submit and wait for one conversion; copy the result into
@@ -1902,96 +2584,7 @@ impl InputConverter {
 				&[],
 				&acquires[..acquire_count],
 			);
-			for (slot, &upload) in uploads.iter().enumerate() {
-				let texture = &self.layer_textures[slot];
-				let texture_barrier = |old, new, src, dst| {
-					vk::ImageMemoryBarrier::default()
-						.old_layout(old)
-						.new_layout(new)
-						.src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-						.dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-						.image(texture.image)
-						.subresource_range(color_range())
-						.src_access_mask(src)
-						.dst_access_mask(dst)
-				};
-				if upload {
-					let old = if texture.needs_init {
-						vk::ImageLayout::UNDEFINED
-					} else {
-						vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-					};
-					device.cmd_pipeline_barrier(
-						cmd,
-						vk::PipelineStageFlags::COMPUTE_SHADER,
-						vk::PipelineStageFlags::TRANSFER,
-						vk::DependencyFlags::empty(),
-						&[],
-						&[],
-						&[texture_barrier(
-							old,
-							vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-							vk::AccessFlags::SHADER_READ,
-							vk::AccessFlags::TRANSFER_WRITE,
-						)],
-					);
-					let region = vk::BufferImageCopy {
-						buffer_offset: 0,
-						buffer_row_length: texture.width,
-						buffer_image_height: 0,
-						image_subresource: vk::ImageSubresourceLayers {
-							aspect_mask: vk::ImageAspectFlags::COLOR,
-							mip_level: 0,
-							base_array_layer: 0,
-							layer_count: 1,
-						},
-						image_offset: vk::Offset3D::default(),
-						image_extent: vk::Extent3D {
-							width: texture.width,
-							height: texture.height,
-							depth: 1,
-						},
-					};
-					device.cmd_copy_buffer_to_image(
-						cmd,
-						texture.staging,
-						texture.image,
-						vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-						&[region],
-					);
-					device.cmd_pipeline_barrier(
-						cmd,
-						vk::PipelineStageFlags::TRANSFER,
-						vk::PipelineStageFlags::COMPUTE_SHADER,
-						vk::DependencyFlags::empty(),
-						&[],
-						&[],
-						&[texture_barrier(
-							vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-							vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-							vk::AccessFlags::TRANSFER_WRITE,
-							vk::AccessFlags::SHADER_READ,
-						)],
-					);
-				} else if texture.needs_init {
-					// Placeholder contents are irrelevant; only the layout matters.
-					device.cmd_pipeline_barrier(
-						cmd,
-						vk::PipelineStageFlags::TOP_OF_PIPE,
-						vk::PipelineStageFlags::COMPUTE_SHADER,
-						vk::DependencyFlags::empty(),
-						&[],
-						&[],
-						&[texture_barrier(
-							vk::ImageLayout::UNDEFINED,
-							vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-							vk::AccessFlags::empty(),
-							vk::AccessFlags::SHADER_READ,
-						)],
-					);
-				}
-				self.layer_textures[slot].needs_init = false;
-			}
+			self.record_overlay_uploads(&device, cmd, &uploads);
 
 			device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
 			device.cmd_bind_descriptor_sets(
@@ -2125,7 +2718,7 @@ impl InputConverter {
 		// SAFETY: guaranteed by the caller.
 		unsafe {
 			match target {
-				Target::Image { image, layout } => {
+				Target::Image { image, layout, .. } => {
 					device.cmd_pipeline_barrier(
 						cmd,
 						src_stage,
@@ -2306,32 +2899,171 @@ impl InputConverter {
 		if self.stalled.get() {
 			return Err(vk::Result::TIMEOUT);
 		}
-		if !self.output_valid {
-			return Ok(false);
-		}
-		let device = self.context.device();
-		let cmd = self.command_buffer;
-		// SAFETY: the command buffer is not pending (every submission is waited
-		// for); the buffer's writes completed under the conversion's fence.
-		unsafe {
-			device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
-			device.begin_command_buffer(
-				cmd,
-				&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-			)?;
-			self.record_copy(cmd, BufferWriter::Completed, target);
-			device.end_command_buffer(cmd)?;
-			if let Err(e) = self.submit_and_wait(cmd) {
-				// A failed wait leaves the submission state unknown; idle the
-				// queue before the command buffer is reused. A stalled GPU would
-				// never go idle, and stops the stream instead.
-				if e != vk::Result::TIMEOUT {
-					let _ = self.context.wait_queue_idle(self.queue);
+		match (self.last_output, target) {
+			(LastOutput::None, _) => Ok(false),
+			(
+				LastOutput::DirectImage {
+					image: src,
+					layout: src_layout,
+				},
+				Target::Image {
+					image: dst,
+					layout: dst_layout,
+					..
+				},
+			) => {
+				if src == dst {
+					return Ok(true);
 				}
-				return Err(e);
-			}
+				// Ensure any in-flight encode reading `src` in `VIDEO_ENCODE_SRC_KHR`
+				// has finished before transitioning `src` to `TRANSFER_SRC_OPTIMAL`.
+				{
+					let _queues = self.context.lock_all_queues();
+					// SAFETY: all queues are locked against concurrent submission.
+					let _ = unsafe { self.context.device().device_wait_idle() };
+				}
+				let device = self.context.device();
+				let cmd = self.command_buffer;
+				let (w, h) = self.layout.extent;
+				let (cw, ch) = self.layout.chroma_extent();
+				let copy_region = |aspect, width, height| vk::ImageCopy {
+					src_subresource: vk::ImageSubresourceLayers {
+						aspect_mask: aspect,
+						mip_level: 0,
+						base_array_layer: 0,
+						layer_count: 1,
+					},
+					src_offset: vk::Offset3D::default(),
+					dst_subresource: vk::ImageSubresourceLayers {
+						aspect_mask: aspect,
+						mip_level: 0,
+						base_array_layer: 0,
+						layer_count: 1,
+					},
+					dst_offset: vk::Offset3D::default(),
+					extent: vk::Extent3D {
+						width,
+						height,
+						depth: 1,
+					},
+				};
+				let regions = [
+					copy_region(vk::ImageAspectFlags::PLANE_0, w, h),
+					copy_region(vk::ImageAspectFlags::PLANE_1, cw, ch),
+				];
+				let barrier = |image, old, new, src_access, dst_access| {
+					vk::ImageMemoryBarrier::default()
+						.old_layout(old)
+						.new_layout(new)
+						.src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+						.dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+						.image(image)
+						.subresource_range(color_range())
+						.src_access_mask(src_access)
+						.dst_access_mask(dst_access)
+				};
+				// SAFETY: `src` and `dst` are encoder input slots on this device;
+				// `src` holds the last completed conversion (`TRANSFER_SRC`) and
+				// `dst` is idle (`TRANSFER_DST`).
+				unsafe {
+					device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+					device.begin_command_buffer(
+						cmd,
+						&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+					)?;
+					device.cmd_pipeline_barrier(
+						cmd,
+						vk::PipelineStageFlags::ALL_COMMANDS,
+						vk::PipelineStageFlags::TRANSFER,
+						vk::DependencyFlags::empty(),
+						&[],
+						&[],
+						&[
+							barrier(
+								src,
+								src_layout,
+								vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+								vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+								vk::AccessFlags::TRANSFER_READ,
+							),
+							barrier(
+								dst,
+								dst_layout,
+								vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+								vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+								vk::AccessFlags::TRANSFER_WRITE,
+							),
+						],
+					);
+					device.cmd_copy_image(
+						cmd,
+						src,
+						vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+						dst,
+						vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+						&regions[..self.layout.plane_count()],
+					);
+					device.cmd_pipeline_barrier(
+						cmd,
+						vk::PipelineStageFlags::TRANSFER,
+						vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+						vk::DependencyFlags::empty(),
+						&[],
+						&[],
+						&[
+							barrier(
+								src,
+								vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+								src_layout,
+								vk::AccessFlags::TRANSFER_READ,
+								vk::AccessFlags::empty(),
+							),
+							barrier(
+								dst,
+								vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+								dst_layout,
+								vk::AccessFlags::TRANSFER_WRITE,
+								vk::AccessFlags::empty(),
+							),
+						],
+					);
+					device.end_command_buffer(cmd)?;
+					if let Err(e) = self.submit_and_wait(cmd) {
+						if e != vk::Result::TIMEOUT {
+							let _ = self.context.wait_queue_idle(self.queue);
+						}
+						return Err(e);
+					}
+				}
+				Ok(true)
+			},
+			(LastOutput::DirectImage { .. }, _) => Ok(false),
+			(LastOutput::Buffer, target) => {
+				let device = self.context.device();
+				let cmd = self.command_buffer;
+				// SAFETY: the command buffer is not pending (every submission is waited
+				// for); the buffer's writes completed under the conversion's fence.
+				unsafe {
+					device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+					device.begin_command_buffer(
+						cmd,
+						&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+					)?;
+					self.record_copy(cmd, BufferWriter::Completed, target);
+					device.end_command_buffer(cmd)?;
+					if let Err(e) = self.submit_and_wait(cmd) {
+						// A failed wait leaves the submission state unknown; idle the
+						// queue before the command buffer is reused. A stalled GPU would
+						// never go idle, and stops the stream instead.
+						if e != vk::Result::TIMEOUT {
+							let _ = self.context.wait_queue_idle(self.queue);
+						}
+						return Err(e);
+					}
+				}
+				Ok(true)
+			},
 		}
-		Ok(true)
 	}
 
 	/// Host view of the last conversion of a self-check converter.
@@ -2736,6 +3468,20 @@ impl Drop for InputConverter {
 			}
 			for slot in 0..MAX_OVERLAYS {
 				self.destroy_overlay(slot);
+			}
+			if let Some(direct) = self.direct.take() {
+				if direct.descriptor_pool != vk::DescriptorPool::null() {
+					device.destroy_descriptor_pool(direct.descriptor_pool, None);
+				}
+				if direct.pipeline != vk::Pipeline::null() {
+					device.destroy_pipeline(direct.pipeline, None);
+				}
+				if direct.pipeline_layout != vk::PipelineLayout::null() {
+					device.destroy_pipeline_layout(direct.pipeline_layout, None);
+				}
+				if direct.set_layout != vk::DescriptorSetLayout::null() {
+					device.destroy_descriptor_set_layout(direct.set_layout, None);
+				}
 			}
 			if self.query_pool != vk::QueryPool::null() {
 				device.destroy_query_pool(self.query_pool, None);
