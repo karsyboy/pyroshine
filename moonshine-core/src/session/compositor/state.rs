@@ -78,11 +78,25 @@ struct SceneLayers<'a> {
 
 /// Selected once per capture. The root receives presentation feedback, but
 /// Wine may present the pixels and their color description on a child.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SurfaceTreeReport {
+	root: bool,
+	offset: (i32, i32),
+	dst: (i32, i32),
+	buffer: Option<(i32, i32)>,
+	expected: (i32, i32),
+	opaque: bool,
+}
+
 struct DirectSource {
 	window: smithay::desktop::Window,
 	root: WlSurface,
-	surface: WlSurface,
+	/// Committed DMA-BUF `wl_buffer` captured under the surface-tree lock in
+	/// `direct_source_surface`, avoiding a second `with_renderer_surface_state`
+	/// lock in `try_direct_scanout`.
+	dmabuf_buffer: Option<smithay::backend::renderer::utils::Buffer>,
 	color_space: FrameColorSpace,
+	hdr_metadata: Option<super::frame::HdrMetadata>,
 	/// Expected DMA-BUF pixel dimensions (equals the output unless converter-side
 	/// scaling fits a larger/smaller single-surface focus window).
 	expected_size: smithay::utils::Size<i32, Logical>,
@@ -625,7 +639,7 @@ pub(crate) struct MoonshineCompositor {
 	/// (source, window geometry, output), so each change is logged once.
 	scaling_report: std::cell::Cell<Option<[(i32, i32); 3]>>,
 	/// Last logged `DirectReject::SurfaceTree` geometry (once per change when `log_stats`).
-	surface_tree_report: std::cell::Cell<Option<(bool, (i32, i32), (i32, i32), Option<(i32, i32)>, (i32, i32), bool)>>,
+	surface_tree_report: std::cell::Cell<Option<SurfaceTreeReport>>,
 
 	/// Currently active override window (dropdown, menu, tooltip).
 	/// Override windows are visually raised and may receive keyboard input
@@ -1617,25 +1631,30 @@ impl MoonshineCompositor {
 		{
 			return Err(DirectReject::SurfaceTree);
 		}
-		let (surface, buffer_size) = self.direct_source_surface(&root, expected_size, output, allow_viewport_scale)?;
+		let (dmabuf_buffer, color_description, buffer_size) =
+			self.direct_source_surface(&root, expected_size, output, allow_viewport_scale)?;
 		let scaled = buffer_size != output;
 		// Composition converts what the stream cannot carry as is: HDR into
 		// an SDR output, and gamma 2.2 into the sRGB every SDR stream signals
 		// (PyroWave's scaler has no gamma 2.2 input, and the conversion is
 		// the compositor's shader either way). The exported surface's own
 		// description counts: Wine declares it on the swapchain subsurface.
-		let color_space = self
-			.color_management
-			.as_ref()
-			.map_or(FrameColorSpace::Srgb, |cm| cm.surface_color_space(&surface));
+		let color_space = color_description.map_or(
+			FrameColorSpace::Srgb,
+			super::color_management::ImageDescription::to_frame_color_space,
+		);
 		if color_space == FrameColorSpace::Gamma22 || (!self.hdr && color_space.is_hdr()) {
 			return Err(DirectReject::ForcedComposition);
 		}
+		let hdr_metadata = color_description
+			.filter(|_| color_space.is_hdr())
+			.and_then(super::color_management::ColorManagementState::description_hdr_metadata);
 		Ok(DirectSource {
 			window: window.clone(),
 			root: root.into_owned(),
-			surface,
+			dmabuf_buffer,
 			color_space,
+			hdr_metadata,
 			expected_size: buffer_size,
 			scaled,
 		})
@@ -1645,15 +1664,25 @@ impl MoonshineCompositor {
 	/// expected pixel extent (`expected_size` for 1:1 or output-scaled surfaces,
 	/// or `buffer_size` when an uncropped `wp_viewport` preserves the exact
 	/// `fit_viewport` rectangle; see [`super::capture::direct_layer_rejection`]).
+	#[allow(clippy::type_complexity)]
 	fn direct_source_surface(
 		&self,
 		root: &WlSurface,
 		expected_size: smithay::utils::Size<i32, Logical>,
 		output: smithay::utils::Size<i32, Logical>,
 		allow_viewport_scale: bool,
-	) -> Result<(WlSurface, smithay::utils::Size<i32, Logical>), DirectReject> {
+	) -> Result<
+		(
+			Option<smithay::backend::renderer::utils::Buffer>,
+			Option<super::color_management::ImageDescription>,
+			smithay::utils::Size<i32, Logical>,
+		),
+		DirectReject,
+	> {
+		let read_color = self.color_management.is_some();
 		let mut top: Option<(
-			WlSurface,
+			Option<smithay::backend::renderer::utils::Buffer>,
+			Option<super::color_management::ImageDescription>,
 			super::capture::TreeLayer,
 			Option<smithay::utils::Size<i32, Logical>>,
 		)> = None;
@@ -1669,7 +1698,9 @@ impl MoonshineCompositor {
 			},
 			|surface, states, location| {
 				// Tree callbacks already hold the surface-state lock. Read
-				// renderer data directly instead of re-entering with_states.
+				// renderer data and color description directly instead of
+				// re-entering `with_states` later in `direct_scene_eligibility`
+				// and `try_direct_scanout`.
 				let Some(data) = states
 					.data_map
 					.get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>()
@@ -1677,37 +1708,42 @@ impl MoonshineCompositor {
 					return;
 				};
 				let data = data.lock().unwrap();
-				let (Some(_), Some(mut view)) = (data.buffer(), data.view()) else {
+				let (Some(buffer), Some(mut view)) = (data.buffer(), data.view()) else {
 					return;
 				};
+				let dmabuf_buffer = matches!(smithay::backend::renderer::buffer_type(buffer), Some(BufferType::Dma))
+					.then(|| buffer.clone());
 				view.offset += *location;
 				// Smithay counts a buffer without alpha as fully opaque.
 				let covered = smithay::utils::Rectangle::new((-view.offset.x, -view.offset.y).into(), expected_size);
 				let opaque = data
 					.opaque_regions()
 					.is_some_and(|regions| regions.iter().any(|r| r.contains_rect(covered)));
-				top = Some((
-					surface.clone(),
-					super::capture::TreeLayer {
-						view,
-						buffer_scale: data.buffer_scale(),
-						transform: data.buffer_transform(),
-						opaque,
-						root: surface == root,
-					},
-					data.buffer_size().map(|s| smithay::utils::Size::from((s.w, s.h))),
-				));
+				let layer = super::capture::TreeLayer {
+					view,
+					buffer_scale: data.buffer_scale(),
+					transform: data.buffer_transform(),
+					opaque,
+					root: surface == root,
+				};
+				let buffer_size = data.buffer_size().map(|s| smithay::utils::Size::from((s.w, s.h)));
+				drop(data);
+				let color_description = read_color
+					.then(|| super::color_management::ColorManagementState::committed_description(states))
+					.flatten();
+				top = Some((dmabuf_buffer, color_description, layer, buffer_size));
 			},
 			|_, _, _| true,
 		);
-		match super::capture::direct_layer_rejection(top.as_ref().map(|(_, layer, _)| *layer), expected_size) {
+		match super::capture::direct_layer_rejection(top.as_ref().map(|(_, _, layer, _)| *layer), expected_size) {
 			None => {
 				self.surface_tree_report.set(None);
-				Ok((top.expect("an accepted layer exists").0, expected_size))
+				let (dmabuf_buffer, color_description, _, _) = top.expect("an accepted layer exists");
+				Ok((dmabuf_buffer, color_description, expected_size))
 			},
 			Some(reason) => {
 				if allow_viewport_scale
-					&& let Some((surface, layer, buffer_size)) = &top
+					&& let Some((dmabuf_buffer, color_description, layer, buffer_size)) = &top
 					&& layer.opaque
 					&& let Some(buf) = super::capture::viewport_scaled_buffer_size(
 						layer.view,
@@ -1718,20 +1754,20 @@ impl MoonshineCompositor {
 						output,
 					) {
 					self.surface_tree_report.set(None);
-					return Ok((surface.clone(), buf));
+					return Ok((dmabuf_buffer.clone(), *color_description, buf));
 				}
 				if reason == DirectReject::SurfaceTree
 					&& self.log_stats
-					&& let Some((_, layer, buffer_size)) = &top
+					&& let Some((_, _, layer, buffer_size)) = &top
 				{
-					let report = (
-						layer.root,
-						(layer.view.offset.x, layer.view.offset.y),
-						(layer.view.dst.w, layer.view.dst.h),
-						buffer_size.map(|s| (s.w, s.h)),
-						(expected_size.w, expected_size.h),
-						layer.opaque,
-					);
+					let report = SurfaceTreeReport {
+						root: layer.root,
+						offset: (layer.view.offset.x, layer.view.offset.y),
+						dst: (layer.view.dst.w, layer.view.dst.h),
+						buffer: buffer_size.map(|s| (s.w, s.h)),
+						expected: (expected_size.w, expected_size.h),
+						opaque: layer.opaque,
+					};
 					if self.surface_tree_report.replace(Some(report)) != Some(report) {
 						tracing::info!(
 							root = layer.root,
@@ -3109,22 +3145,14 @@ impl MoonshineCompositor {
 		let DirectSource {
 			window,
 			root,
-			surface,
+			dmabuf_buffer,
 			color_space,
+			hdr_metadata,
 			expected_size,
 			scaled,
 		} = source;
-		// Get the committed buffer and check if it's a DMA-BUF.
-		let scanout_buffer = with_renderer_surface_state(&surface, |state| {
-			let buffer = state.buffer()?;
-			if !matches!(smithay::backend::renderer::buffer_type(buffer), Some(BufferType::Dma)) {
-				return None;
-			}
-			Some(buffer.clone())
-		});
-
-		let Some(Some(buffer)) = scanout_buffer else {
-			tracing::trace!("Direct scanout: no committed buffer");
+		let Some(buffer) = dmabuf_buffer else {
+			tracing::trace!("Direct scanout: no committed DMA-BUF buffer");
 			return Err(DirectReject::NotDmabuf);
 		};
 		let Ok(client_dmabuf) = dmabuf::get_dmabuf(&buffer) else {
@@ -3173,12 +3201,6 @@ impl MoonshineCompositor {
 			.consumed_flag_pool
 			.pop()
 			.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-
-		let hdr_metadata = self
-			.color_management
-			.as_ref()
-			.filter(|_| color_space.is_hdr())
-			.and_then(|cm| cm.surface_hdr_metadata(&surface));
 
 		// The frame takes its own reference to the client's DMA-BUF; the held
 		// wl_buffer below only defers the client's content reuse.

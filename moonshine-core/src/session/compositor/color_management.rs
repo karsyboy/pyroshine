@@ -217,6 +217,10 @@ pub(crate) struct ColorManagementState {
 	/// held in Smithay's transaction cache, atomically with its buffer.
 	declared: HashMap<smithay::backend::renderer::element::Id, WlSurface>,
 	observed: HashMap<smithay::backend::renderer::element::Id, Option<ImageDescription>>,
+	/// Surfaces with an unlatched `set_pending`/`unset_pending` change and the
+	/// expected committed description once their transaction latches. Empty in
+	/// steady state so `refresh_color_state()` skips `with_states` locks.
+	pending: HashMap<smithay::backend::renderer::element::Id, Option<ImageDescription>>,
 	surfaces: HashMap<WlSurface, wp_color_management_surface_v1::WpColorManagementSurfaceV1>,
 	outputs: Vec<wp_color_management_output_v1::WpColorManagementOutputV1>,
 	feedback: Vec<wp_color_management_surface_feedback_v1::WpColorManagementSurfaceFeedbackV1>,
@@ -239,6 +243,7 @@ impl ColorManagementState {
 		Self {
 			declared: HashMap::new(),
 			observed: HashMap::new(),
+			pending: HashMap::new(),
 			surfaces: HashMap::new(),
 			outputs: Vec::new(),
 			feedback: Vec::new(),
@@ -278,10 +283,9 @@ impl ColorManagementState {
 			color_space = ?desc.to_frame_color_space(),
 			"set_pending"
 		);
-		self.declared.insert(
-			smithay::backend::renderer::element::Id::from_wayland_resource(surface),
-			surface.clone(),
-		);
+		let id = smithay::backend::renderer::element::Id::from_wayland_resource(surface);
+		self.declared.insert(id.clone(), surface.clone());
+		self.pending.insert(id, Some(desc));
 		smithay::wayland::compositor::with_states(surface, |states| {
 			states.cached_state.get::<SurfaceColor>().pending().description = Some(desc);
 		});
@@ -289,6 +293,10 @@ impl ColorManagementState {
 
 	/// Reset on the next surface transaction, including synchronized children.
 	pub fn unset_pending(&mut self, surface: &WlSurface) {
+		let id = smithay::backend::renderer::element::Id::from_wayland_resource(surface);
+		if self.declared.contains_key(&id) || self.observed.contains_key(&id) {
+			self.pending.insert(id, None);
+		}
 		smithay::wayland::compositor::with_states(surface, |states| {
 			states.cached_state.get::<SurfaceColor>().pending().description = None;
 		});
@@ -297,16 +305,38 @@ impl ColorManagementState {
 	/// Detect color changes after native buffer transactions have latched.
 	/// A transfer-function change needs redraw even without pixel damage.
 	pub fn refresh_color_state(&mut self) -> bool {
+		if self.pending.is_empty() {
+			return false;
+		}
 		let mut changed = false;
-		for (id, surface) in &self.declared {
-			let description = self.surface_description(surface);
-			if self.observed.get(id).copied().flatten() != description {
-				self.observed.insert(id.clone(), description);
+		let declared = &self.declared;
+		let observed = &mut self.observed;
+		self.pending.retain(|id, expected| {
+			let Some(surface) = declared.get(id) else {
+				return false;
+			};
+			let description = if surface.is_alive() {
+				smithay::wayland::compositor::with_states(surface, Self::committed_description)
+			} else {
+				None
+			};
+			if observed.get(id).copied().flatten() != description {
+				observed.insert(id.clone(), description);
 				tracing::debug!(surface_id = ?surface.id(), ?description, "Native Wayland color state committed");
 				changed = true;
 			}
-		}
+			// Keep watching synchronized subsurfaces until their parent latches the update.
+			surface.is_alive() && description != *expected
+		});
 		changed
+	}
+
+	/// Read a surface's committed description while the caller already holds its
+	/// `SurfaceData` lock (for example inside `with_surface_tree_upward`).
+	pub(crate) fn committed_description(
+		states: &smithay::wayland::compositor::SurfaceData,
+	) -> Option<ImageDescription> {
+		states.cached_state.get::<SurfaceColor>().current().description
 	}
 
 	/// Resolve only the surface whose pixels are being exported. Other live
@@ -321,9 +351,7 @@ impl ColorManagementState {
 		if !surface.is_alive() {
 			return None;
 		}
-		smithay::wayland::compositor::with_states(surface, |states| {
-			states.cached_state.get::<SurfaceColor>().current().description
-		})
+		smithay::wayland::compositor::with_states(surface, Self::committed_description)
 	}
 
 	pub fn surface_hdr_metadata(&self, surface: &WlSurface) -> Option<HdrMetadata> {
@@ -338,7 +366,7 @@ impl ColorManagementState {
 	/// white describe the encoding, not a mastering display. Declared
 	/// luminance without primaries uses the description's own primaries and
 	/// D65, as the protocol defines.
-	fn description_hdr_metadata(desc: ImageDescription) -> Option<HdrMetadata> {
+	pub(crate) fn description_hdr_metadata(desc: ImageDescription) -> Option<HdrMetadata> {
 		if !desc.to_frame_color_space().is_hdr()
 			|| (desc.max_cll.is_none()
 				&& desc.max_fall.is_none()
@@ -415,11 +443,11 @@ impl ColorManagementState {
 
 	/// Clean up tracking for a destroyed surface.
 	pub fn surface_destroyed(&mut self, surface: &WlSurface) {
-		self.declared
-			.remove(&smithay::backend::renderer::element::Id::from_wayland_resource(surface));
+		let id = smithay::backend::renderer::element::Id::from_wayland_resource(surface);
+		self.declared.remove(&id);
 		self.surfaces.remove(surface);
-		self.observed
-			.remove(&smithay::backend::renderer::element::Id::from_wayland_resource(surface));
+		self.observed.remove(&id);
+		self.pending.remove(&id);
 	}
 }
 
@@ -1443,6 +1471,7 @@ mod tests {
 		ColorManagementState {
 			declared: HashMap::new(),
 			observed: HashMap::new(),
+			pending: HashMap::new(),
 			surfaces: HashMap::new(),
 			outputs: Vec::new(),
 			feedback: Vec::new(),
@@ -1525,6 +1554,39 @@ mod tests {
 		assert_eq!(cm.surface_color_space(&child), FrameColorSpace::ScrgbLinear);
 		h.commit(0);
 		assert_eq!(cm.surface_color_space(&child), FrameColorSpace::Srgb);
+	}
+
+	#[test]
+	fn refresh_color_state_tracks_direct_and_synchronized_commits_then_goes_idle() {
+		let mut h = Harness::new();
+		let child = h.server.surfaces[1].clone();
+		let _subsurface = h.subcompositor.get_subsurface(&h.b, &h.a, &h.qh, ());
+		h.dispatch();
+		let mut cm = colors();
+		assert!(!cm.refresh_color_state());
+		assert!(cm.pending.is_empty());
+
+		cm.set_pending(&child, ImageDescription::bt2020_pq());
+		// Child commits while synchronized: not latched yet, so stay pending.
+		h.commit(1);
+		assert!(!cm.refresh_color_state());
+		assert!(!cm.pending.is_empty());
+
+		// Parent commits: child color latches, reported once, then pending drains.
+		h.commit(0);
+		assert!(cm.refresh_color_state());
+		assert!(cm.pending.is_empty());
+		assert!(!cm.refresh_color_state());
+
+		// Unset follows the same synchronized lifecycle.
+		cm.unset_pending(&child);
+		h.commit(1);
+		assert!(!cm.refresh_color_state());
+		assert!(!cm.pending.is_empty());
+		h.commit(0);
+		assert!(cm.refresh_color_state());
+		assert!(cm.pending.is_empty());
+		assert!(!cm.refresh_color_state());
 	}
 
 	#[test]
