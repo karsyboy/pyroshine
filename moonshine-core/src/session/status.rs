@@ -103,7 +103,8 @@ pub(crate) enum TeardownFailure {
 	/// Stopping the application unit failed or did not answer in time, so its
 	/// termination is not established.
 	ApplicationNotStopped,
-	/// The application stopped, but its host cleanup failed or could not be completed safely.
+	/// The application stopped, but a host command or sandbox helper could not be confirmed
+	/// terminated. A hook that only exits non-zero is logged, not a teardown failure.
 	ApplicationCleanupFailed,
 	/// Workers did not release their resources within the teardown deadline.
 	DeadlineExceeded,
@@ -115,7 +116,9 @@ impl TeardownFailure {
 		match self {
 			Self::DesktopNotRestored => "Desktop restoration is incomplete. Use Restore Desktop to retry.",
 			Self::ApplicationNotStopped => "The application could not be confirmed stopped; Pyroshine is restarting.",
-			Self::ApplicationCleanupFailed => "Application cleanup failed; Pyroshine is restarting. See the log.",
+			Self::ApplicationCleanupFailed => {
+				"An application cleanup command could not be confirmed stopped; Pyroshine is restarting. See the log."
+			},
 			Self::DeadlineExceeded => "The session did not stop within its deadline; Pyroshine is restarting.",
 		}
 	}

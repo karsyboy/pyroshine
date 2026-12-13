@@ -563,10 +563,13 @@ impl InitializedSession {
 		} = self;
 
 		// Waiting for capture readiness blocks; keep it off the runtime workers.
-		// A cancelled launch drops the result, and the capture thread exits on
-		// the session stop that cancelled it.
-		let capture = tokio::task::spawn_blocking(move || capture.launch())
+		// No application or host command is owned yet, so a cancelled launch can
+		// stop waiting here: it drops the result, and the capture thread exits on
+		// the session stop that follows the launch handback.
+		let capture = launch_stop
+			.wrap_cancel(tokio::task::spawn_blocking(move || capture.launch()))
 			.await
+			.map_err(|_| SessionFailure::cancelled())?
 			.map_err(|e| {
 				tracing::error!("Capture launch task failed: {e}");
 				SessionFailure::see_log("capture_start_failed", "The capture backend failed to start.")

@@ -204,13 +204,14 @@ before any host preparation runs. Cancelling the launch waiter requests stop
 of that owner, which retains partial setup resources until teardown.
 `Application` drop never blocks; termination and resource release are awaited.
 
-`Idle` requires established application termination **and** successful host
-cleanup. One application lifecycle task is registered by name before running
+`Idle` requires established application termination **and** completed host
+cleanup: every Undo/post command ran, or was skipped at the deadline, and none
+is still running. One application lifecycle task is registered by name before running
 pre commands. It owns the environment, partial sandbox setup, bwrap and its
 pidfd, device resources, the completed Do prefix and post commands. Cancelling
 the launch waiter requests stop; concurrent stop requests await the same completion result. The registry
-entry is retained during preparation and cleanup and remains on failure, so a
-replacement cannot overlap old host commands. A natural exit records its
+entry is retained during preparation and cleanup, and remains when a command or
+helper cannot be confirmed stopped, so a replacement cannot overlap it. A natural exit records its
 cause immediately but the exit monitor waits for host cleanup before signalling
 worker shutdown. Disconnect and resume do not
 run commands again.
@@ -229,8 +230,10 @@ release are established. The owner records each successfully completed Do
 (including empty Do). A failed or cancelled Do is not recorded; it must undo
 its own partial changes. A failed pre, Do or sandbox setup enters the same
 cleanup path unless termination or resource release cannot be established.
-Failed Undo/post commands are logged and subsequent commands are attempted
-unless the shared aggregate deadline or unconfirmed termination makes that unsafe. On ordinary stop,
+Failed Undo/post commands (a non-zero exit, or a timeout whose group was
+confirmed gone) are logged as warnings and the next command runs; they do not
+fail the teardown. Commands not started before the shared deadline are skipped
+with an error. Only unconfirmed termination stops cleanup and fails the teardown. On ordinary stop,
 natural exit, and manager-cancelled Game Mode launch, the session's worker
 shutdown is deferred until cleanup. A worker that already failed (or a failed
 capture) cannot be kept available; other transition cancellation paths may
@@ -251,10 +254,10 @@ packaged and Nix systemd services use `KillMode=mixed` and `TimeoutStopSec=270`
 so the initial SIGTERM reaches the server rather than killing its cleanup
 children. Existing custom units must allow the same stop budget.
 
-A deadline breach, unconfirmed termination or failed host cleanup is terminal:
-new sessions are refused and the service shuts down for its supervisor to
-restart it. A failed cleanup is distinguished from an unconfirmed application
-exit. Service shutdown (SIGTERM/SIGINT) waits for the same teardown; it exits
+A deadline breach, an unconfirmed application exit, or a host command or
+helper whose termination is unconfirmed is terminal: new sessions are refused
+and the service shuts down for its supervisor to restart it. The last two are
+reported separately. A hook that merely fails is not terminal. Service shutdown (SIGTERM/SIGINT) waits for the same teardown; it exits
 with status 0 only when the session manager is idle. A requested in-place
 restart does not exec a new process after incomplete teardown. The failed owner
 is retained only in the current process: the existing systemd restart policy may

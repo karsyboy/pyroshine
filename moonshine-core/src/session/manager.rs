@@ -964,7 +964,9 @@ impl<B: SessionBackend> SessionCore<B> {
 			Some(TeardownFailure::ApplicationNotStopped) => {
 				Err("the application unit's termination could not be established")
 			},
-			Some(TeardownFailure::ApplicationCleanupFailed) => Err("host application cleanup failed"),
+			Some(TeardownFailure::ApplicationCleanupFailed) => {
+				Err("a host cleanup command or sandbox helper could not be confirmed stopped")
+			},
 			Some(TeardownFailure::DeadlineExceeded) => Err("teardown exceeded its deadline"),
 			Some(TeardownFailure::DesktopNotRestored) => Err("desktop restoration is incomplete"),
 		};

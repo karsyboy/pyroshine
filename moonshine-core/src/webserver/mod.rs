@@ -943,10 +943,7 @@ impl Webserver {
 
 		// These are launch metadata only; they do not enable host audio, game
 		// optimization or any new input/audio behavior.
-		let mut launch_metadata = match launch_client_metadata(&mut params) {
-			Ok(metadata) => metadata,
-			Err(reason) => return xml_error(400, &format!("Invalid launch request: {reason}.")),
-		};
+		let mut launch_metadata = launch_client_metadata(&mut params);
 
 		// Default: stereo (0x30002).
 		let (audio_channels, audio_channel_mask) = match params.remove("surroundAudioInfo") {
@@ -1496,41 +1493,66 @@ fn unmap_v4_mapped(addr: SocketAddr) -> SocketAddr {
 	}
 }
 
-/// Read the optional Sunshine launch metadata before any session state changes.
-/// Missing fields retain Sunshine's defaults, including host audio disabled
-/// for clients which omit localAudioPlayMode (Pyroshine has always allowed it).
-fn launch_client_metadata(params: &mut HashMap<String, String>) -> Result<LaunchMetadata, &'static str> {
-	fn flag(params: &mut HashMap<String, String>, name: &str) -> Result<bool, std::num::ParseIntError> {
-		params
-			.remove(name)
-			.map_or(Ok(false), |value| value.parse::<u32>().map(|value| value != 0))
+/// Longest `surroundParams` accepted: channel count, stream count, coupled
+/// stream count and a mapping of at most 8 channels (11 digits), with margin.
+const SURROUND_PARAMS_MAX_LEN: usize = 16;
+
+/// Read the optional Sunshine launch metadata. Missing fields retain Sunshine's
+/// defaults, including host audio disabled for clients which omit
+/// localAudioPlayMode (Pyroshine has always allowed it).
+///
+/// These values only describe the launch to the application and its hooks, so
+/// like Sunshine an unreadable value falls back to its default instead of
+/// refusing the launch. `surroundParams` is kept only in its documented form
+/// (ASCII digits): it reaches host commands that run outside the sandbox.
+fn launch_client_metadata(params: &mut HashMap<String, String>) -> LaunchMetadata {
+	fn ignored(name: &str, value: &str) {
+		tracing::warn!(
+			name,
+			length = value.len(),
+			"Ignoring an unreadable launch parameter; using its default."
+		);
+	}
+	fn flag(params: &mut HashMap<String, String>, name: &str) -> bool {
+		let Some(value) = params.remove(name) else {
+			return false;
+		};
+		value.parse::<u32>().map(|value| value != 0).unwrap_or_else(|_| {
+			ignored(name, &value);
+			false
+		})
 	}
 
-	let gcmap = params
-		.remove("gcmap")
-		.map_or(Ok(0), |value| {
-			// A signed int on Sunshine, but also accept an unsigned spelling of
-			// the same 32-bit mask (as clients may format it either way).
-			value
-				.parse::<i32>()
-				.or_else(|_| value.parse::<u32>().map(|mask| mask as i32))
+	let gcmap = params.remove("gcmap").map_or(0, |value| {
+		// A signed int on Sunshine, but also accept an unsigned spelling of
+		// the same 32-bit mask (as clients may format it either way).
+		value
+			.parse::<i32>()
+			.or_else(|_| value.parse::<u32>().map(|mask| mask as i32))
+			.unwrap_or_else(|_| {
+				ignored("gcmap", &value);
+				0
+			})
+	});
+	let host_audio = flag(params, "localAudioPlayMode");
+	let enable_sops = flag(params, "sops");
+	let surround_params = params
+		.remove("surroundParams")
+		.filter(|value| {
+			let valid = value.len() <= SURROUND_PARAMS_MAX_LEN && value.bytes().all(|b| b.is_ascii_digit());
+			if !valid {
+				ignored("surroundParams", value);
+			}
+			valid
 		})
-		.map_err(|_| "invalid gcmap")?;
-	let host_audio = flag(params, "localAudioPlayMode").map_err(|_| "invalid localAudioPlayMode")?;
-	let enable_sops = flag(params, "sops").map_err(|_| "invalid sops")?;
-	let surround_params = params.remove("surroundParams").unwrap_or_default();
-	// Opaque protocol value, bounded by the existing HTTP request limits.
-	// NUL cannot be represented in a Unix environment variable.
-	if surround_params.contains('\0') {
-		return Err("invalid surroundParams");
-	}
-	Ok(LaunchMetadata {
+		.unwrap_or_default();
+	LaunchMetadata {
 		gcmap,
 		host_audio,
 		enable_sops,
 		surround_params,
 		..Default::default()
-	})
+	}
 }
 
 /// `clientVrrRequested` launch/resume parameter: the client presents video

@@ -444,7 +444,7 @@ retains the NVIDIA/AMD/other preference and stable node sorting.
 | `boxart` | optional path string, unset | Local cover image (PNG, JPEG, WebP, BMP or ICO). Missing art is resolved from an icon named like the title when possible. |
 | `output_scale` | optional number, effective `1.0` | Wayland output scale for this application. Finite values from `0.25` through `8.0` are accepted; other values fall back to `1.0`. The physical video resolution stays at the client's requested size. |
 | `pre_command` | array of command arrays, `[]` | Run in order on the host, outside the sandbox, before the application starts, with its environment and working directory. A failed command, or one still running after 90 seconds, stops the launch. They can see and stop your desktop's processes (for example a desktop Steam). Every entry must name an executable found in `PATH` (or an absolute path); otherwise the launch fails and the log names the entry (for example `pre_command[1]`). |
-| `post_command` | array of command arrays, `[]` | Run in order on the host after the application's sandbox stopped, also after a failed launch. Useful for cleanup. The session waits for them before accepting another application or completing shutdown. Each has up to 90 seconds, within a shared 180-second cleanup budget (including termination and reaping). A failure is reported as incomplete teardown; remaining commands run within the budget unless the current command cannot be confirmed terminated. Resolved like `pre_command`; an unresolvable entry fails the launch rather than being skipped. |
+| `post_command` | array of command arrays, `[]` | Run in order on the host after the application's sandbox stopped, also after a failed launch. Useful for cleanup. The session waits for them before accepting another application or completing shutdown. Each has up to 90 seconds, within a shared 180-second cleanup budget (including termination and reaping). A command that exits non-zero or times out is logged as a warning and the remaining commands still run; only a command that cannot be confirmed stopped ends cleanup and restarts Pyroshine. Resolved like `pre_command`; an unresolvable entry fails the launch rather than being skipped. |
 | `prep_command` | array of `{ do = [...], undo = [...] }` tables, `[]` | Host preparation and paired rollback. Do runs after all legacy pre commands, in order; Undo of completed Do operations runs in reverse order before the legacy post commands. Either side may be omitted or empty. Both are validated before launch. The same per-command timeout applies, and Undo/post share the cleanup budget. |
 | `stdout` | optional string, effective `"null"` | Where the output goes, with systemd's `StandardOutput` names: `journal` (read it with `journalctl -t '<title>'`), `inherit` (Pyroshine's log), `file:/path`, `append:/path` or `truncate:/path`. The host preparation and cleanup commands write there too. |
 | `stderr` | optional string, effective `"null"` | Where the error output goes, with the same names. Set `journal` to capture errors; the sandbox's own errors go there too. |
@@ -483,9 +483,12 @@ The order is **pre → Do → application → Undo (reverse order) → post**. A
 Do aborts launch; only earlier successful Do operations are undone. An empty Do
 counts as completed once reached, so an Undo-only pair is valid. An empty Undo
 is a no-op. A failed Do is responsible for rolling back its own partial changes.
-Undo and post continue after ordinary failures within their shared 180-second
-budget, but not after unconfirmed termination of a command. An incomplete
-cleanup prevents a new session and is reported as a teardown failure. Both
+Undo and post continue after a failed command within their shared 180-second
+budget: a non-zero exit (for example `pkill` finding nothing) or a timeout is
+logged as a warning and does not affect the next session. Commands left when
+the budget runs out are skipped with an error in the log. Only a command whose
+termination cannot be confirmed stops cleanup; that is a teardown failure, and
+Pyroshine restarts so that no new launch overlaps it. Both
 halves run as the service user, without an implicit shell or elevation option.
 The existing check for Steam already running on the host still uses the legacy
 `pre_command` exception; keep a pre command if you use it to close desktop Steam.
@@ -520,7 +523,7 @@ launch. These are runtime environment variables, not TOML fields:
 | `MOONSHINE_CLIENT_GCMAP` | Requested gamepad mask as a signed decimal 32-bit integer (`0` if absent). |
 | `MOONSHINE_CLIENT_HOST_AUDIO`, `MOONSHINE_CLIENT_ENABLE_SOPS` | `true` or `false` (default): client requests for host audio and game-settings optimization, not capabilities or enabled functionality. |
 | `MOONSHINE_CLIENT_AUDIO_CONFIGURATION` | `2.0`, `5.1` or `7.1`. |
-| `MOONSHINE_CLIENT_AUDIO_SURROUND_PARAMS` | The client's opaque `surroundParams` string, empty if absent. |
+| `MOONSHINE_CLIENT_AUDIO_SURROUND_PARAMS` | The client's `surroundParams` digits (such as `21101`), empty if absent or not in that form. |
 | `MOONSHINE_CLIENT_AUDIO_CHANNELS`, `MOONSHINE_CLIENT_AUDIO_CHANNEL_MASK` | Requested channel count and channel mask, in decimal. |
 | `MOONSHINE_CLIENT_VRR` | `true` or `false`: the client's original VRR request. |
 | `MOONSHINE_SESSION_ID` | Random UUID identifying this application launch; not a credential. |
@@ -537,10 +540,11 @@ application's environment or rerun its pre commands. `DXVK_HDR` remains a
 separate capability-based setting; requested HDR is not negotiated HDR, including
 for browser launches. Browser and local tool launches use the default gamepad,
 host-audio, SOPS and surround-parameter values. Moonlight's optional numeric
-metadata fields must be valid 32-bit integers (unsigned for flags); nonzero
-flags mean true. `surroundParams` is passed as data, not interpreted, and must
-not contain NUL. Invalid launch metadata is rejected before session changes.
-Treat client-supplied metadata as data in scripts, not as shell code.
+metadata fields are read as 32-bit integers (unsigned for flags); nonzero flags
+mean true. As with Sunshine, a value that cannot be read uses its default and
+is logged; it never refuses the launch. `surroundParams` is kept only when it is
+at most 16 ASCII digits, its documented form, and is not interpreted. Treat
+client-supplied metadata as data in scripts, not as shell code.
 See [tips](TIPS.md) for Gamescope and hooks and the
 [environment example](../examples/application-hooks/README.md).
 

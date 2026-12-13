@@ -156,7 +156,11 @@ pub(crate) struct SandboxedApplication {
 /// Failure is sticky: subsequent stops must not report success or permit replacement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopError {
+	/// The sandbox's termination could not be established.
 	ApplicationNotStopped,
+	/// The sandbox stopped, but a host command or a sandbox helper could not be confirmed
+	/// terminated, so the next launch could overlap it. A hook that merely exits non-zero is
+	/// not a cleanup failure.
 	CleanupFailed,
 }
 
@@ -1544,7 +1548,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn cancelled_do_keeps_only_completed_pairs_and_failed_undo_is_sticky() {
+	async fn cancelled_do_keeps_only_completed_pairs_and_failed_undo_is_not_fatal() {
 		let dir = tempfile::tempdir().unwrap();
 		let mut spec = hook_spec(dir.path());
 		let name = spec.registry_name.clone();
@@ -1567,14 +1571,13 @@ mod tests {
 		wait_for_file(&dir.path().join("started")).await;
 		launch.abort();
 		assert!(matches!(launch.await, Err(error) if error.is_cancelled()));
-		assert_eq!(stop_named(&name).await, Err(StopError::CleanupFailed));
-		assert_eq!(stop_named(&name).await, Err(StopError::CleanupFailed));
+		assert_eq!(stop_named(&name).await, Ok(()));
 		assert_eq!(std::fs::read_to_string(dir.path().join("log")).unwrap(), "undo\npost\n");
-		registry().as_mut().unwrap().remove(&name);
+		assert!(!is_running(&name));
 	}
 
 	#[tokio::test]
-	async fn failed_post_is_sticky_and_later_post_still_runs() {
+	async fn failed_post_is_logged_and_later_post_still_runs() {
 		let dir = tempfile::tempdir().unwrap();
 		let mut spec = hook_spec(dir.path());
 		let name = spec.registry_name.clone();
@@ -1585,11 +1588,9 @@ mod tests {
 			Err(LaunchError::PreCommand)
 		));
 		assert_eq!(std::fs::read_to_string(dir.path().join("log")).unwrap(), "done\n");
-		assert!(is_running(&name));
-		assert_eq!(stop_named(&name).await, Err(StopError::CleanupFailed));
-		assert_eq!(stop_named(&name).await, Err(StopError::CleanupFailed));
-		// Only the test can remove its failed owner (production recovery restarts the service).
-		registry().as_mut().unwrap().remove(&name);
+		// A non-zero post command does not keep the owner registered: the next launch may run.
+		assert!(!is_running(&name));
+		assert_eq!(stop_named(&name).await, Ok(()));
 	}
 
 	fn args(plan: &MountPlan) -> Vec<String> {

@@ -107,8 +107,13 @@ impl HostCommands {
 	}
 
 	/// Undo only completed Do operations, in reverse order, then run legacy post commands.
-	/// Both stages share the same absolute deadline; continue after ordinary failures but
-	/// never overlap a command whose termination is unconfirmed.
+	/// Both stages share the same absolute deadline.
+	///
+	/// A command that exits non-zero, or that is killed at the deadline and confirmed gone, is
+	/// logged and cleanup continues: like systemd's `ExecStopPost`, a failing hook does not make
+	/// the service unusable, and restarting Pyroshine would not restore what the hook left behind.
+	/// `Err` means only that a command's termination is unconfirmed: it may still run, so no
+	/// further command starts and the lifecycle owner stays registered (see [`CommandError`]).
 	pub async fn run_cleanup(&self, completed: &[PrepCommand], post: &[Vec<String>]) -> Result<(), ()> {
 		self.run_cleanup_until(completed, post, Instant::now() + CLEANUP_TIMEOUT)
 			.await
@@ -120,7 +125,6 @@ impl HostCommands {
 		post: &[Vec<String>],
 		deadline: Instant,
 	) -> Result<(), ()> {
-		let mut result = Ok(());
 		let undo = completed
 			.iter()
 			.rev()
@@ -128,9 +132,13 @@ impl HostCommands {
 			.map(|pair| (true, &pair.undo));
 		for (is_undo, argv) in undo.chain(post.iter().map(|argv| (false, argv))) {
 			if Instant::now() + REAP_TIMEOUT >= deadline {
-				tracing::error!("Host cleanup deadline exceeded; remaining Undo/post commands skipped.");
-				return Err(());
+				tracing::error!(
+					"Host cleanup did not finish in {} seconds; the remaining Undo/post commands are skipped.",
+					CLEANUP_TIMEOUT.as_secs()
+				);
+				return Ok(());
 			}
+			let stage = if is_undo { "Undo" } else { "post" };
 			if is_undo {
 				tracing::info!(command = ?argv, "Running an Undo command.");
 			} else {
@@ -138,11 +146,13 @@ impl HostCommands {
 			}
 			match self.run_command(argv, None, deadline).await {
 				Ok(()) => {},
-				Err(CommandError::Failed) => result = Err(()),
+				Err(CommandError::Failed) => {
+					tracing::warn!(command = ?argv, "The {stage} command failed; continuing with cleanup.");
+				},
 				Err(CommandError::Unterminated) => return Err(()),
 			}
 		}
-		result
+		Ok(())
 	}
 
 	async fn run_command(
@@ -219,7 +229,9 @@ impl HostCommands {
 		let status = tokio::time::timeout_at(reap_deadline, child.wait()).await;
 		if let Ok(Ok(status)) = status {
 			if failed {
-				tracing::error!("Host command {argv:?} failed ({status}).");
+				// The caller decides what a failure means: it fails a launch for pre/Do,
+				// and is only a warning for Undo/post.
+				tracing::warn!("Host command {argv:?} failed ({status}).");
 			}
 			if group_gone(pid, reap_deadline).await {
 				return Err(CommandError::Failed);
@@ -328,10 +340,11 @@ mod tests {
 	async fn post_commands_are_awaited_and_continue_after_failure() {
 		let dir = tempfile::tempdir().unwrap();
 		let host = commands(dir.path());
-		assert!(
+		// A failing post command is logged; it neither stops cleanup nor fails it.
+		assert_eq!(
 			host.run_cleanup(&[], &[sh("echo a >> log"), sh("exit 3"), sh("echo b >> log")])
-				.await
-				.is_err()
+				.await,
+			Ok(())
 		);
 		assert_eq!(std::fs::read_to_string(dir.path().join("log")).unwrap(), "a\nb\n");
 	}
@@ -398,10 +411,9 @@ mod tests {
 		let mut completed = 0;
 		assert_eq!(host.run_prep(&pairs, &mut completed, &mut request).await, Ok(()));
 		assert_eq!(completed, 2);
-		assert!(
-			host.run_cleanup(&pairs[..completed], &[sh("echo post >> log")])
-				.await
-				.is_err()
+		assert_eq!(
+			host.run_cleanup(&pairs[..completed], &[sh("echo post >> log")]).await,
+			Ok(())
 		);
 		assert_eq!(
 			std::fs::read_to_string(dir.path().join("log")).unwrap(),
@@ -410,7 +422,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn expired_cleanup_budget_does_not_start_commands() {
+	async fn expired_cleanup_budget_skips_commands_without_failing() {
 		let dir = tempfile::tempdir().unwrap();
 		assert!(
 			commands(dir.path())
@@ -423,7 +435,7 @@ mod tests {
 					Instant::now(),
 				)
 				.await
-				.is_err()
+				.is_ok()
 		);
 		assert!(!dir.path().join("unexpected").exists());
 	}

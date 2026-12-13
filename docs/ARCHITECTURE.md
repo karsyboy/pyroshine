@@ -246,8 +246,9 @@ state never means idle.
   session's workers, and reports `Idle` only once the sandbox's init has
   exited, host cleanup has completed and every worker has joined: within 240 s
   for the application lifecycle and 250 s end to end (Game Mode). Missing a
-  deadline or failing host cleanup is terminal: the service shuts down for its
-  supervisor to restart it.
+  deadline, or a host command that cannot be confirmed stopped, is terminal:
+  the service shuts down for its supervisor to restart it. A hook that exits
+  non-zero is only logged.
 
 See [Session lifecycle](SESSION_LIFECYCLE.md#session-ownership-and-shutdown)
 for the states, XWayland and compositor-thread ownership, the teardown order
