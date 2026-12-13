@@ -208,6 +208,14 @@ impl<'a> MappedPyroWaveFrame<'a> {
 		self.total_bytes
 	}
 
+	pub(crate) fn meta(&self) -> &'a [RawBitstreamPacket] {
+		self.meta
+	}
+
+	pub(crate) fn bitstream(&self) -> &'a [u8] {
+		self.bitstream
+	}
+
 	pub(crate) fn blocks(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
 		self.meta.iter().filter(|pkt| pkt.num_words != 0).map(|pkt| {
 			let start = pkt.offset_u32 as usize * 4;

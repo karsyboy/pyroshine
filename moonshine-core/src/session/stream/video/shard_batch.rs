@@ -618,6 +618,13 @@ impl ShardBuf {
 		}
 	}
 
+	/// Raw backing slice, per-shard stride, and prefix offset for single-pass
+	/// payload population without per-block index recomputation.
+	#[inline]
+	pub(crate) fn raw_parts_mut(&mut self) -> (&mut [u8], usize, usize) {
+		(&mut self.data[..self.frame_len], self.stride, self.prefix_size)
+	}
+
 	/// Select one FEC block within the owned frame allocation. No bytes move.
 	pub fn select_block(&mut self, start: usize, count: usize) {
 		assert!((start + count) * self.stride <= self.frame_len);
