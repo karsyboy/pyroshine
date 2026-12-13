@@ -1895,6 +1895,7 @@ impl SessionManager {
 
 		let BrowserStart {
 			application,
+			launch_metadata,
 			peer,
 			video,
 			audio,
@@ -1912,6 +1913,7 @@ impl SessionManager {
 					.initialize_session(SessionContext {
 						application,
 						application_id,
+						launch_metadata,
 						resolution: (video.width, video.height),
 						refresh_rate: video.fps,
 						keys: crate::session::SessionKeys::Keys(keys),

@@ -27,7 +27,7 @@ use crate::{
 	clients::{ClientManager, RevokeError},
 	ingress::{ActivityIo, ConnectionActivity, Ingress},
 	session::{
-		APP_LAUNCH_HTTP_TIMEOUT_SECS, SessionContext, SessionKeyData, SessionKeys,
+		APP_LAUNCH_HTTP_TIMEOUT_SECS, LaunchMetadata, SessionContext, SessionKeyData, SessionKeys,
 		application::SessionMode,
 		failure::{Problem, SessionFailure},
 		frame_limit::{FrameLimitConfig, FrameLimitMode},
@@ -867,6 +867,22 @@ impl Webserver {
 			})
 	}
 
+	/// Use only the operator's label attached to the authenticated certificate.
+	/// Unlabelled clients and local callers have no name; never export their
+	/// fingerprint, caller-supplied uniqueid or a guessed hostname.
+	fn launch_client_name(&self, fingerprint: Option<&str>) -> String {
+		let Some(fingerprint) = fingerprint else {
+			return String::new();
+		};
+		self.client_manager
+			.persistent_state()
+			.paired_client_label(fingerprint)
+			.ok()
+			.flatten()
+			.and_then(|label| crate::clients::normalize_client_label(&label).ok().flatten())
+			.unwrap_or_default()
+	}
+
 	async fn launch(
 		&self,
 		mut params: HashMap<String, String>,
@@ -925,8 +941,12 @@ impl Webserver {
 			},
 		};
 
-		// TODO: localAudioPlayMode (host_audio) is not yet supported with the
-		// per-session PulseServer approach.
+		// These are launch metadata only; they do not enable host audio, game
+		// optimization or any new input/audio behavior.
+		let mut launch_metadata = match launch_client_metadata(&mut params) {
+			Ok(metadata) => metadata,
+			Err(reason) => return xml_error(400, &format!("Invalid launch request: {reason}.")),
+		};
 
 		// Default: stereo (0x30002).
 		let (audio_channels, audio_channel_mask) = match params.remove("surroundAudioInfo") {
@@ -955,14 +975,18 @@ impl Webserver {
 		// The session takes its own copy of the entry: later catalog refreshes
 		// cannot change or stop what this launch starts.
 		let catalog = self.library.catalog();
-		let application = match catalog.find(application_id) {
-			Some(entry) => &entry.application,
+		let entry = match catalog.find(application_id) {
+			Some(entry) => entry,
 			None => {
 				let message = format!("Couldn't find application with ID {application_id}.");
 				tracing::warn!("{message}");
 				return xml_error(400, &message);
 			},
 		};
+
+		let application = &entry.application;
+		launch_metadata.set_application(entry);
+		launch_metadata.client_name = self.launch_client_name(client_identity.as_deref());
 
 		// Another application runs: replace it only once this client confirms
 		// by repeating the request (Vibepollo's protocol, which Nightjar follows
@@ -1019,6 +1043,7 @@ impl Webserver {
 			.initialize_session(SessionContext {
 				application: application.clone(),
 				application_id,
+				launch_metadata,
 				resolution: (width, height),
 				refresh_rate,
 				keys: SessionKeys::Keys(keys),
@@ -1469,6 +1494,43 @@ fn unmap_v4_mapped(addr: SocketAddr) -> SocketAddr {
 		},
 		IpAddr::V4(_) => addr,
 	}
+}
+
+/// Read the optional Sunshine launch metadata before any session state changes.
+/// Missing fields retain Sunshine's defaults, including host audio disabled
+/// for clients which omit localAudioPlayMode (Pyroshine has always allowed it).
+fn launch_client_metadata(params: &mut HashMap<String, String>) -> Result<LaunchMetadata, &'static str> {
+	fn flag(params: &mut HashMap<String, String>, name: &str) -> Result<bool, std::num::ParseIntError> {
+		params
+			.remove(name)
+			.map_or(Ok(false), |value| value.parse::<u32>().map(|value| value != 0))
+	}
+
+	let gcmap = params
+		.remove("gcmap")
+		.map_or(Ok(0), |value| {
+			// A signed int on Sunshine, but also accept an unsigned spelling of
+			// the same 32-bit mask (as clients may format it either way).
+			value
+				.parse::<i32>()
+				.or_else(|_| value.parse::<u32>().map(|mask| mask as i32))
+		})
+		.map_err(|_| "invalid gcmap")?;
+	let host_audio = flag(params, "localAudioPlayMode").map_err(|_| "invalid localAudioPlayMode")?;
+	let enable_sops = flag(params, "sops").map_err(|_| "invalid sops")?;
+	let surround_params = params.remove("surroundParams").unwrap_or_default();
+	// Opaque protocol value, bounded by the existing HTTP request limits.
+	// NUL cannot be represented in a Unix environment variable.
+	if surround_params.contains('\0') {
+		return Err("invalid surroundParams");
+	}
+	Ok(LaunchMetadata {
+		gcmap,
+		host_audio,
+		enable_sops,
+		surround_params,
+		..Default::default()
+	})
 }
 
 /// `clientVrrRequested` launch/resume parameter: the client presents video

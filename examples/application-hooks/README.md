@@ -15,8 +15,9 @@ stdout = "journal"
 stderr = "journal"
 ```
 
-Launch and stop the application. The same application ID, session UUID,
-requested mode and HDR request should appear in both phases. Disconnect and
+Launch and stop the application. The same application ID, catalog identity,
+session UUID, requested mode, client metadata and HDR request should appear
+in both phases. Disconnect and
 resume without stopping the application should not produce new launch output.
 The current legacy post commands still run asynchronously; this example does
 not change their completion or failure semantics.

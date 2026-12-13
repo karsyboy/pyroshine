@@ -472,24 +472,36 @@ launch. These are runtime environment variables, not TOML fields:
 | Variable | Value |
 | --- | --- |
 | `MOONSHINE_APP_ID`, `MOONSHINE_APP_NAME` | Application ID and title. |
+| `MOONSHINE_APP_KEY` | Catalog key, such as `lutris:game#123` or `manual:0`; empty for a local launch without a catalog. Manual keys are configuration indices, not persistent discovered identities. |
+| `MOONSHINE_APP_SOURCE`, `MOONSHINE_APP_NATIVE_ID` | Catalog source (`manual` or scanner type) and launcher-native ID (empty for manual entries). Both empty for local tools without a catalog. |
+| `MOONSHINE_CLIENT_NAME` | Operator-assigned name of the authenticated paired client, or an empty string (including browser and local tool launches). Never a fingerprint or a caller-supplied ID. |
 | `MOONSHINE_CLIENT_WIDTH`, `MOONSHINE_CLIENT_HEIGHT` | Requested width and height in pixels. |
 | `MOONSHINE_CLIENT_FRAMERATE`, `MOONSHINE_CLIENT_FPS` | Requested refresh rate in Hz (equivalent). |
 | `MOONSHINE_CLIENT_HDR` | `true` or `false`: the client's original HDR request, even if capture cannot support it. |
+| `MOONSHINE_CLIENT_GCMAP` | Requested gamepad mask as a signed decimal 32-bit integer (`0` if absent). |
+| `MOONSHINE_CLIENT_HOST_AUDIO`, `MOONSHINE_CLIENT_ENABLE_SOPS` | `true` or `false` (default): client requests for host audio and game-settings optimization, not capabilities or enabled functionality. |
 | `MOONSHINE_CLIENT_AUDIO_CONFIGURATION` | `2.0`, `5.1` or `7.1`. |
+| `MOONSHINE_CLIENT_AUDIO_SURROUND_PARAMS` | The client's opaque `surroundParams` string, empty if absent. |
 | `MOONSHINE_CLIENT_AUDIO_CHANNELS`, `MOONSHINE_CLIENT_AUDIO_CHANNEL_MASK` | Requested channel count and channel mask, in decimal. |
 | `MOONSHINE_CLIENT_VRR` | `true` or `false`: the client's original VRR request. |
 | `MOONSHINE_SESSION_ID` | Random UUID identifying this application launch; not a credential. |
 
 Sunshine-compatible aliases are `SUNSHINE_APP_ID`, `SUNSHINE_APP_NAME`,
-`SUNSHINE_CLIENT_WIDTH`, `SUNSHINE_CLIENT_HEIGHT`, `SUNSHINE_CLIENT_FPS`,
-`SUNSHINE_CLIENT_HDR` and `SUNSHINE_CLIENT_AUDIO_CONFIGURATION`. They are generated
+`SUNSHINE_CLIENT_NAME`, `SUNSHINE_CLIENT_WIDTH`, `SUNSHINE_CLIENT_HEIGHT`,
+`SUNSHINE_CLIENT_FPS`, `SUNSHINE_CLIENT_HDR`, `SUNSHINE_CLIENT_GCMAP`,
+`SUNSHINE_CLIENT_HOST_AUDIO`, `SUNSHINE_CLIENT_ENABLE_SOPS`,
+`SUNSHINE_CLIENT_AUDIO_CONFIGURATION` and `SUNSHINE_CLIENT_AUDIO_SURROUND_PARAMS`. They are generated
 from the same values. As with other environment variables, the application's
 `env` table takes precedence by exact name; overriding one spelling explicitly
 can therefore make it differ from its aliases. A resume does not update the
 application's environment or rerun its pre commands. `DXVK_HDR` remains a
-separate capability-based setting; requested HDR is not negotiated HDR for a Moonlight launch. For browser launches,
-the current session context carries the selected initial format rather than
-the original browser HDR preference.
+separate capability-based setting; requested HDR is not negotiated HDR, including
+for browser launches. Browser and local tool launches use the default gamepad,
+host-audio, SOPS and surround-parameter values. Moonlight's optional numeric
+metadata fields must be valid 32-bit integers (unsigned for flags); nonzero
+flags mean true. `surroundParams` is passed as data, not interpreted, and must
+not contain NUL. Invalid launch metadata is rejected before session changes.
+Treat client-supplied metadata as data in scripts, not as shell code.
 See [tips](TIPS.md) for Gamescope and hooks and the
 [environment example](../examples/application-hooks/README.md).
 

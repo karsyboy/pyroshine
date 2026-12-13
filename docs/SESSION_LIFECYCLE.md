@@ -158,6 +158,14 @@ and the session is not stopping. A failed transition never leaves half-applied
 state: it starts a full teardown. Duplicate, premature or stale requests are
 rejected without touching the retained application or streams.
 
+The application's launch environment is created once from its initial context,
+including the catalog identity and authenticated client metadata. A browser's
+original HDR preference is kept separately from its selected initial format.
+The manager continues to publish negotiated mode changes after PLAY, but these
+and subsequent resume requests do not rewrite the running application's
+launch environment or rerun its pre commands. See
+[Configuration](CONFIGURATION.md) for the environment contract.
+
 **Workers** (compositor, video pipeline thread and packet task, audio encoder
 and packet task, PulseAudio server, control stream, gamepad thread) register a
 `lifecycle::WorkerGuard` before they are spawned and drop it last, after their

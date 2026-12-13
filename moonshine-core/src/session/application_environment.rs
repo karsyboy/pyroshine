@@ -9,12 +9,15 @@ use super::SessionContext;
 use super::stream::audio::AudioChannels;
 
 pub(super) fn snapshot(context: &SessionContext, hdr_supported: bool) -> HashMap<String, String> {
-	// hdrMode is the original client request (including an absent SDR flag).
-	// Do not substitute capture capability or the subsequently negotiated HDR
+	// Moonlight's hdrMode and the browser's pre-negotiation preference are
+	// requests, not capture capability or the subsequently negotiated HDR
 	// state. DXVK_HDR continues to be managed separately by the launcher.
-	let hdr = context.hdr_mode.unwrap_or(context.hdr);
+	let metadata = &context.launch_metadata;
+	let hdr = metadata.requested_hdr.or(context.hdr_mode).unwrap_or(context.hdr);
 	if hdr && !hdr_supported {
 		tracing::warn!("The launching client requested HDR, but the capture backend does not support HDR");
+	} else if hdr && metadata.requested_hdr == Some(true) && !context.hdr {
+		tracing::warn!("The browser requested HDR, but the initial stream format is SDR");
 	}
 
 	let audio_configuration = match context.audio_channels {
@@ -28,15 +31,23 @@ pub(super) fn snapshot(context: &SessionContext, hdr_supported: bool) -> HashMap
 	for (suffix, value) in [
 		("APP_ID", context.application_id.to_string()),
 		("APP_NAME", context.application.title.clone()),
+		("CLIENT_NAME", metadata.client_name.clone()),
 		("CLIENT_WIDTH", context.resolution.0.to_string()),
 		("CLIENT_HEIGHT", context.resolution.1.to_string()),
 		("CLIENT_FPS", context.refresh_rate.to_string()),
 		("CLIENT_HDR", hdr.to_string()),
+		("CLIENT_GCMAP", metadata.gcmap.to_string()),
+		("CLIENT_HOST_AUDIO", metadata.host_audio.to_string()),
+		("CLIENT_ENABLE_SOPS", metadata.enable_sops.to_string()),
 		("CLIENT_AUDIO_CONFIGURATION", audio_configuration.to_string()),
+		("CLIENT_AUDIO_SURROUND_PARAMS", metadata.surround_params.clone()),
 	] {
 		env.insert(format!("MOONSHINE_{suffix}"), value.clone());
 		env.insert(format!("SUNSHINE_{suffix}"), value);
 	}
+	env.insert("MOONSHINE_APP_KEY".into(), metadata.application_key.clone());
+	env.insert("MOONSHINE_APP_SOURCE".into(), metadata.application_source.clone());
+	env.insert("MOONSHINE_APP_NATIVE_ID".into(), metadata.application_native_id.clone());
 	env.insert("MOONSHINE_CLIENT_FRAMERATE".into(), context.refresh_rate.to_string());
 	env.insert(
 		"MOONSHINE_CLIENT_AUDIO_CHANNELS".into(),
@@ -66,6 +77,7 @@ mod tests {
 				..ApplicationConfig::default()
 			},
 			application_id: 123,
+			launch_metadata: Default::default(),
 			resolution: (2796, 1290),
 			refresh_rate: 120,
 			keys: SessionKeys::Keys(SessionKeyData::new(
@@ -112,19 +124,27 @@ mod tests {
 		for (suffix, value) in [
 			("APP_ID", "123"),
 			("APP_NAME", "Example game"),
+			("CLIENT_NAME", ""),
 			("CLIENT_WIDTH", "2796"),
 			("CLIENT_HEIGHT", "1290"),
 			("CLIENT_FPS", "120"),
 			("CLIENT_HDR", "false"),
+			("CLIENT_GCMAP", "0"),
+			("CLIENT_HOST_AUDIO", "false"),
+			("CLIENT_ENABLE_SOPS", "false"),
 			("CLIENT_AUDIO_CONFIGURATION", "2.0"),
+			("CLIENT_AUDIO_SURROUND_PARAMS", ""),
 		] {
 			assert_eq!(env[&format!("MOONSHINE_{suffix}")], value);
 			assert_eq!(env[&format!("SUNSHINE_{suffix}")], value);
 		}
 		assert_eq!(env["MOONSHINE_CLIENT_FRAMERATE"], "120");
 		assert_eq!(env["MOONSHINE_CLIENT_VRR"], "true");
+		for name in ["MOONSHINE_APP_KEY", "MOONSHINE_APP_SOURCE", "MOONSHINE_APP_NATIVE_ID"] {
+			assert_eq!(env[name], "");
+		}
 		// Only explicitly supported launch metadata is exported by this builder.
-		assert_eq!(env.len(), 19);
+		assert_eq!(env.len(), 32);
 		assert!(!env.values().any(|value| value == "not-an-environment-value"));
 	}
 
@@ -144,6 +164,72 @@ mod tests {
 			assert_eq!(env["MOONSHINE_CLIENT_AUDIO_CONFIGURATION"], configuration);
 			assert_eq!(env["SUNSHINE_CLIENT_AUDIO_CONFIGURATION"], configuration);
 		}
+	}
+
+	#[test]
+	fn browser_hdr_preference_survives_sdr_fallback() {
+		let mut context = context();
+		context.browser = Some(crate::session::browser::BrowserEndpoint::new().0);
+		context.hdr = false;
+		context.hdr_mode = Some(false);
+		context.launch_metadata.requested_hdr = Some(true);
+		for supported in [false, true] {
+			let env = snapshot(&context, supported);
+			assert_eq!(env["MOONSHINE_CLIENT_HDR"], "true");
+			assert_eq!(env["SUNSHINE_CLIENT_HDR"], "true");
+		}
+	}
+
+	#[test]
+	fn discovered_identity_and_client_metadata_are_exported_without_secrets() {
+		use crate::app_scanner::{CatalogEntry, EntryState, Origin, ScannerKind};
+
+		let mut context = context();
+		let mut entry = CatalogEntry {
+			key: "lutris:game#123".into(),
+			id: context.application_id,
+			origin: Origin::Discovered {
+				scanner: 0,
+				kind: ScannerKind::Lutris,
+				native_id: "game#123".into(),
+				unit: "not-an-environment-value".into(),
+			},
+			application: context.application.clone(),
+			artwork: Vec::new(),
+			artwork_origin: None,
+			state: EntryState::Available,
+		};
+		context.launch_metadata.set_application(&entry);
+		context.launch_metadata.client_name = "Living room".into();
+		context.launch_metadata.gcmap = 3;
+		context.launch_metadata.host_audio = true;
+		context.launch_metadata.enable_sops = true;
+		context.launch_metadata.surround_params = "opaque=parameter".into();
+		// The copied catalog identity is independent of later entry changes.
+		entry.application.title = "Renamed game".into();
+		entry.key = "lutris:another".into();
+		let env = snapshot(&context, true);
+		assert_eq!(env["MOONSHINE_APP_KEY"], "lutris:game#123");
+		assert_eq!(env["MOONSHINE_APP_SOURCE"], "lutris");
+		assert_eq!(env["MOONSHINE_APP_NATIVE_ID"], "game#123");
+		for (suffix, value) in [
+			("CLIENT_NAME", "Living room"),
+			("CLIENT_GCMAP", "3"),
+			("CLIENT_HOST_AUDIO", "true"),
+			("CLIENT_ENABLE_SOPS", "true"),
+			("CLIENT_AUDIO_SURROUND_PARAMS", "opaque=parameter"),
+		] {
+			assert_eq!(env[&format!("MOONSHINE_{suffix}")], value);
+			assert_eq!(env[&format!("SUNSHINE_{suffix}")], value);
+		}
+		assert!(!env.values().any(|value| value == "not-an-environment-value"));
+		entry.key = "manual:0".into();
+		entry.origin = Origin::Manual { index: 0 };
+		context.launch_metadata.set_application(&entry);
+		let env = snapshot(&context, true);
+		assert_eq!(env["MOONSHINE_APP_KEY"], "manual:0");
+		assert_eq!(env["MOONSHINE_APP_SOURCE"], "manual");
+		assert_eq!(env["MOONSHINE_APP_NATIVE_ID"], "");
 	}
 
 	#[test]

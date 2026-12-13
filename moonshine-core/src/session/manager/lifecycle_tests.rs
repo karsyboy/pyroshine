@@ -458,6 +458,7 @@ fn context() -> SessionContext {
 	SessionContext {
 		application: Default::default(),
 		application_id: 1,
+		launch_metadata: Default::default(),
 		resolution: (1920, 1080),
 		refresh_rate: 60,
 		keys: SessionKeys::Keys(keys()),
@@ -500,6 +501,61 @@ async fn requested_hdr_mode_follows_the_launch_then_each_resume() {
 		h.core.resume_session(keys(), request, h.client).await.unwrap();
 		assert_eq!(h.core.requested_hdr_mode().await, expected, "{requested:?}");
 	}
+}
+
+#[tokio::test]
+async fn launch_metadata_survives_resume_and_negotiated_mode_changes() {
+	let h = Harness::new();
+	let mut launch = context();
+	launch.launch_metadata = crate::session::LaunchMetadata {
+		application_key: "lutris:game".into(),
+		application_source: "lutris".into(),
+		application_native_id: "game".into(),
+		client_name: "Original client".into(),
+		gcmap: 3,
+		host_audio: true,
+		enable_sops: true,
+		surround_params: "original".into(),
+		requested_hdr: None,
+	};
+	launch.hdr_mode = Some(true);
+	launch.hdr = true;
+	let expected = launch.launch_metadata.clone();
+	h.core.initialize_session(launch).await.unwrap();
+	h.core.launch_session().await.unwrap();
+	let grant = h.grant().await;
+	h.announce(&grant).await.unwrap();
+	h.core.start_session(&grant).await.unwrap();
+	assert_eq!(h.core.get_session_context().await.unwrap().launch_metadata, expected);
+
+	let request = ResumeRequest {
+		client_identity: Some("different-client".into()),
+		resolution: Some((2560, 1440)),
+		refresh_rate: Some(120),
+		hdr: Some(false),
+		..Default::default()
+	};
+	h.core.resume_session(keys(), request, h.client).await.unwrap();
+	let grant = h.grant().await;
+	let negotiated = VideoStreamContext {
+		width: 2560,
+		height: 1440,
+		fps: 120,
+		..video()
+	};
+	h.core
+		.set_stream_context(&grant, negotiated, audio(), false)
+		.await
+		.unwrap();
+	h.core.start_session(&grant).await.unwrap();
+	let context = h.core.get_session_context().await.unwrap();
+	assert_eq!(context.resolution, (2560, 1440));
+	assert_eq!(context.refresh_rate, 120);
+	assert_eq!(context.hdr_mode, Some(true));
+	assert_eq!(context.launch_metadata, expected);
+	assert_eq!(h.counters().unit_creates.load(Ordering::SeqCst), 1);
+	h.core.stop_session().await.unwrap();
+	h.assert_released().await;
 }
 
 #[tokio::test]

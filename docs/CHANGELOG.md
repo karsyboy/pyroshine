@@ -16,7 +16,7 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Added
 
-- Applications and host pre/post commands receive additional launch environment variables for application identity, requested FPS, HDR, audio and VRR, a per-launch UUID, and Sunshine-compatible aliases for equivalent values. The environment is fixed for the application lifetime; for Moonlight, HDR describes the client request, not the capture capability or negotiated format.
+- Applications and host pre/post commands receive additional launch environment variables for catalog identity, requested FPS, HDR, audio and VRR, the paired client's assigned name, gamepad mask, host-audio and game-settings optimization requests, a per-launch UUID, and all twelve Sunshine launch variable aliases. The environment is fixed for the application lifetime; for Moonlight and browser launches, HDR describes the client request, not the capture capability or negotiated format. Exporting host-audio and optimization requests does not implement those features.
 
 ## [v0.24.1] - 2026-12-13
 

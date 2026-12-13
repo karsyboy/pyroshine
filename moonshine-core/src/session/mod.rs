@@ -147,6 +147,48 @@ impl SessionKeys {
 	}
 }
 
+/// Additional metadata from the original application launch, used only for
+/// the application environment. It never participates in stream negotiation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchMetadata {
+	/// Catalog key, empty for an application launched without a catalog.
+	pub application_key: String,
+	/// Catalog source (`manual` or the scanner kind); empty for local tools.
+	pub application_source: String,
+	/// Launcher-native ID, empty for manual applications and local tools.
+	pub application_native_id: String,
+	/// Operator-assigned name of the authenticated client, if available.
+	pub client_name: String,
+	/// Requested gamepad mask, in Sunshine's signed 32-bit representation.
+	pub gcmap: i32,
+	/// Client requests only: these do not enable host audio or game optimization.
+	pub host_audio: bool,
+	pub enable_sops: bool,
+	/// Original opaque surround parameters, not used to configure audio.
+	pub surround_params: String,
+	/// Original browser HDR preference before capability-based negotiation.
+	/// Other launch paths use `SessionContext::hdr_mode` (or `hdr`).
+	pub requested_hdr: Option<bool>,
+}
+
+impl LaunchMetadata {
+	/// Copy identity from the same immutable catalog entry as the application.
+	pub(crate) fn set_application(&mut self, entry: &crate::app_scanner::CatalogEntry) {
+		use crate::app_scanner::Origin;
+		self.application_key.clone_from(&entry.key);
+		match &entry.origin {
+			Origin::Manual { .. } => {
+				self.application_source = "manual".into();
+				self.application_native_id.clear();
+			},
+			Origin::Discovered { kind, native_id, .. } => {
+				self.application_source = kind.id().into();
+				self.application_native_id.clone_from(native_id);
+			},
+		}
+	}
+}
+
 /// Context for a session.
 ///
 /// This is created at launch time and contains all the information about the session
@@ -159,6 +201,9 @@ pub struct SessionContext {
 
 	/// ID of the application as reported to the client.
 	pub application_id: i32,
+
+	/// Application and client metadata captured at the original launch.
+	pub launch_metadata: LaunchMetadata,
 
 	/// Resolution of the video stream (width, height).
 	pub resolution: (u32, u32),

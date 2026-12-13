@@ -281,6 +281,7 @@ async fn foreground_only_changes_emit_session_snapshots_without_lifecycle_change
 				..Default::default()
 			},
 			application_id: 42,
+			launch_metadata: Default::default(),
 			resolution: (1920, 1080),
 			refresh_rate: 60,
 			hdr: false,
@@ -349,6 +350,7 @@ async fn authorization_changes_emit_current_client_address() {
 		.reporting_session_for_test(SessionContext {
 			application: Default::default(),
 			application_id: 42,
+			launch_metadata: Default::default(),
 			resolution: (1920, 1080),
 			refresh_rate: 60,
 			hdr: false,
