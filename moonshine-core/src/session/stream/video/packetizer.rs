@@ -239,16 +239,18 @@ pub(crate) struct PreparedFrame {
 struct ShardPayloadWriter<'a> {
 	storage: &'a mut [u8],
 	stride: usize,
-	prefix_size: usize,
 	blocks: &'a [FecBlock],
 	payload_size: usize,
 	fec_layout: FecBlockLayout,
-	first_sequence: u32,
-	frame_number: u32,
-	rtp_timestamp: u32,
+	last_block_index: usize,
+	/// Prebuilt 32-byte RTP + padding + NvVideoPacket header template for the
+	/// current FEC block; per-shard writes patch only the 4 dynamic fields.
+	header_template: [u8; PAYLOAD_OFFSET],
+	block_fec_base: u32,
+	block_data: usize,
 	block_index: usize,
-	block_start: usize,
 	block_shard_index: usize,
+	current_sequence: u32,
 	/// Byte offset in `storage` of the current shard's start (after prefix).
 	shard_start: usize,
 	/// Byte offset in `storage` where the next payload byte is written.
@@ -271,20 +273,32 @@ impl<'a> ShardPayloadWriter<'a> {
 		rtp_timestamp: u32,
 	) -> Self {
 		let (storage, stride, prefix_size) = shard_buf.raw_parts_mut();
+		let last_block_index = blocks.len() - 1;
+		let mut header_template = [0u8; PAYLOAD_OFFSET];
+		write_rtp_header(&mut header_template, 0, rtp_timestamp);
+		write_nv_video_packet(
+			&mut header_template[NV_PACKET_OFFSET..NV_PACKET_OFFSET + NV_VIDEO_PACKET_SIZE],
+			0,
+			frame_number,
+			0,
+			fec_layout.encode(0, last_block_index),
+			0,
+		);
+		let first_block = blocks[0];
 		let mut writer = Self {
 			storage,
 			stride,
-			prefix_size,
 			blocks,
 			payload_size,
 			fec_layout,
-			first_sequence,
-			frame_number,
-			rtp_timestamp,
+			last_block_index,
+			header_template,
+			block_fec_base: ((first_block.data << 22) | (usize::from(first_block.percentage) << 4)) as u32,
+			block_data: first_block.data,
 			block_index: 0,
-			block_start: 0,
 			block_shard_index: 0,
-			shard_start: 0,
+			current_sequence: first_sequence,
+			shard_start: prefix_size,
 			pos: 0,
 			end: 0,
 		};
@@ -292,44 +306,44 @@ impl<'a> ShardPayloadWriter<'a> {
 		writer
 	}
 
-	#[cold]
+	#[inline]
 	fn init_current_shard(&mut self) {
-		let block = self.blocks[self.block_index];
-		let last_block_index = self.blocks.len() - 1;
-		let global_shard = self.block_start + self.block_shard_index;
-		let shard_start = global_shard * self.stride + self.prefix_size;
-		let shard = &mut self.storage[shard_start..shard_start + PAYLOAD_OFFSET + self.payload_size];
-		let sequence = self.first_sequence.wrapping_add(global_shard as u32);
-		write_rtp_header(shard, sequence as u16, self.rtp_timestamp);
-		shard[RTP_HEADER_SIZE..NV_PACKET_OFFSET].fill(0);
+		let shard_start = self.shard_start;
+		let sequence = self.current_sequence;
 		let mut flags = RtpFlag::ContainsPicData as u8;
 		if self.block_shard_index == 0 {
 			flags |= RtpFlag::StartOfFrame as u8;
 		}
-		if self.block_shard_index == block.data - 1 {
+		if self.block_shard_index == self.block_data - 1 {
 			flags |= RtpFlag::EndOfFrame as u8;
 		}
-		write_nv_video_packet(
-			&mut shard[NV_PACKET_OFFSET..NV_PACKET_OFFSET + NV_VIDEO_PACKET_SIZE],
-			sequence << 8,
-			self.frame_number,
-			flags,
-			self.fec_layout.encode(self.block_index, last_block_index),
-			(self.block_shard_index << 12 | block.data << 22 | usize::from(block.percentage) << 4) as u32,
-		);
-		self.shard_start = shard_start;
+		let fec_info = self.block_fec_base | ((self.block_shard_index as u32) << 12);
+		let mut header = self.header_template;
+		header[2..4].copy_from_slice(&(sequence as u16).to_be_bytes());
+		header[NV_PACKET_OFFSET..NV_PACKET_OFFSET + 4].copy_from_slice(&(sequence << 8).to_le_bytes());
+		header[NV_PACKET_OFFSET + 8] = flags;
+		header[NV_PACKET_OFFSET + 12..NV_PACKET_OFFSET + 16].copy_from_slice(&fec_info.to_le_bytes());
+		self.storage[shard_start..shard_start + PAYLOAD_OFFSET].copy_from_slice(&header);
 		self.pos = shard_start + PAYLOAD_OFFSET;
 		self.end = self.pos + self.payload_size;
 	}
 
-	#[cold]
+	#[inline]
 	fn advance_and_init_shard(&mut self) {
 		self.block_shard_index += 1;
-		let block = self.blocks[self.block_index];
-		if self.block_shard_index == block.data {
-			self.block_start += block.shard_count();
+		self.current_sequence = self.current_sequence.wrapping_add(1);
+		self.shard_start += self.stride;
+		if self.block_shard_index == self.block_data {
+			let prev_parity = self.blocks[self.block_index].parity;
+			self.current_sequence = self.current_sequence.wrapping_add(prev_parity as u32);
+			self.shard_start += prev_parity * self.stride;
 			self.block_index += 1;
 			self.block_shard_index = 0;
+			let next_block = self.blocks[self.block_index];
+			self.block_data = next_block.data;
+			self.block_fec_base = ((next_block.data << 22) | (usize::from(next_block.percentage) << 4)) as u32;
+			self.header_template[NV_PACKET_OFFSET + 11] =
+				self.fec_layout.encode(self.block_index, self.last_block_index);
 		}
 		self.init_current_shard();
 	}
@@ -344,28 +358,33 @@ impl<'a> ShardPayloadWriter<'a> {
 	}
 
 	#[inline]
-	fn write_slice(&mut self, src: &[u8]) {
+	fn write_slice(&mut self, mut src: &[u8]) {
 		let avail = self.end - self.pos;
-		if src.len() < avail {
+		if src.len() <= avail {
 			let next = self.pos + src.len();
 			self.storage[self.pos..next].copy_from_slice(src);
 			self.pos = next;
 			return;
 		}
-		self.write_slice_slow(src);
-	}
-
-	#[cold]
-	fn write_slice_slow(&mut self, mut src: &[u8]) {
-		while !src.is_empty() {
-			if self.pos == self.end {
-				self.advance_and_init_shard();
-			}
-			let n = src.len().min(self.end - self.pos);
-			let next = self.pos + n;
-			self.storage[self.pos..next].copy_from_slice(&src[..n]);
+		if avail > 0 {
+			let next = self.pos + avail;
+			self.storage[self.pos..next].copy_from_slice(&src[..avail]);
 			self.pos = next;
-			src = &src[n..];
+			src = &src[avail..];
+		}
+		let payload_size = self.payload_size;
+		while src.len() >= payload_size {
+			self.advance_and_init_shard();
+			let next = self.pos + payload_size;
+			self.storage[self.pos..next].copy_from_slice(&src[..payload_size]);
+			self.pos = next;
+			src = &src[payload_size..];
+		}
+		if !src.is_empty() {
+			self.advance_and_init_shard();
+			let next = self.pos + src.len();
+			self.storage[self.pos..next].copy_from_slice(src);
+			self.pos = next;
 		}
 	}
 
@@ -519,17 +538,17 @@ pub(crate) fn prepare_pyrowave_mapped(
 		writer.write_slice(mapped.header());
 
 		let bitstream = mapped.bitstream();
-		let mut frame_offset = 8usize;
-		let mut shard_off = (VIDEO_FRAME_HEADER_SIZE + frame_offset) % requested_shard_payload_size;
 		let mut run_start = 0usize;
 		let mut run_end = 0usize;
-		for pkt in mapped.meta() {
-			if pkt.num_words == 0 {
-				continue;
-			}
-			let start = pkt.offset_u32 as usize * 4;
-			let len = pkt.num_words as usize * 4;
-			if record_mode {
+		if record_mode {
+			let mut frame_offset = 8usize;
+			let mut shard_off = (VIDEO_FRAME_HEADER_SIZE + frame_offset) % requested_shard_payload_size;
+			for pkt in mapped.meta() {
+				if pkt.num_words == 0 {
+					continue;
+				}
+				let start = pkt.offset_u32 as usize * 4;
+				let len = pkt.num_words as usize * 4;
 				if len < 8 {
 					return Err(());
 				}
@@ -565,17 +584,26 @@ pub(crate) fn prepare_pyrowave_mapped(
 				}
 				frame_offset += len;
 				shard_off += len;
-				if shard_off >= requested_shard_payload_size {
-					shard_off %= requested_shard_payload_size;
+				while shard_off >= requested_shard_payload_size {
+					shard_off -= requested_shard_payload_size;
 				}
-			} else if start == run_end && run_end > run_start {
-				run_end += len;
-			} else {
-				if run_end > run_start {
-					writer.write_slice(&bitstream[run_start..run_end]);
+			}
+		} else {
+			for pkt in mapped.meta() {
+				if pkt.num_words == 0 {
+					continue;
 				}
-				run_start = start;
-				run_end = start + len;
+				let start = pkt.offset_u32 as usize * 4;
+				let len = pkt.num_words as usize * 4;
+				if start == run_end && run_end > run_start {
+					run_end += len;
+				} else {
+					if run_end > run_start {
+						writer.write_slice(&bitstream[run_start..run_end]);
+					}
+					run_start = start;
+					run_end = start + len;
+				}
 			}
 		}
 		if run_end > run_start {

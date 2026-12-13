@@ -161,32 +161,34 @@ impl<'a> MappedPyroWaveFrame<'a> {
 			.ok_or("PyroWave block 0 header lies outside mapped bitstream")?;
 		let sequence = (u32::from_le_bytes(seq_word.try_into().unwrap()) >> 28) & 0x7;
 
-		let mut total_bytes: usize = 8;
+		let max_bitstream_words = (bitstream.len() / 4) as u64;
+		let mut total_words: u64 = 0;
 		let mut non_zero_blocks: usize = 0;
+		let mut max_end_words: u64 = 0;
+		let mut min_nonzero_words: u32 = u32::MAX;
 		for pkt in meta {
-			if pkt.num_words == 0 {
-				continue;
+			let nw = pkt.num_words;
+			if nw != 0 {
+				let end_words = u64::from(pkt.offset_u32) + u64::from(nw);
+				max_end_words = max_end_words.max(end_words);
+				min_nonzero_words = min_nonzero_words.min(nw);
+				total_words = total_words.saturating_add(u64::from(nw));
+				non_zero_blocks += 1;
 			}
-			let byte_offset = (pkt.offset_u32 as usize)
-				.checked_mul(4)
-				.ok_or("PyroWave block offset overflow")?;
-			let byte_len = (pkt.num_words as usize)
-				.checked_mul(4)
-				.ok_or("PyroWave block size overflow")?;
-			if byte_len < 8 {
-				return Err("PyroWave block shorter than 8-byte header");
-			}
-			let byte_end = byte_offset.checked_add(byte_len).ok_or("PyroWave block end overflow")?;
-			if byte_end > bitstream.len() {
-				return Err("PyroWave block lies outside mapped bitstream");
-			}
-			total_bytes = total_bytes
-				.checked_add(byte_len)
-				.ok_or("PyroWave total frame size overflow")?;
-			if total_bytes > PYROWAVE_MAX_FRAME_BYTES {
-				return Err("PyroWave frame exceeds wire-v1 3 MiB limit");
-			}
-			non_zero_blocks += 1;
+		}
+		if min_nonzero_words < 2 {
+			return Err("PyroWave block shorter than 8-byte header");
+		}
+		if max_end_words > max_bitstream_words {
+			return Err("PyroWave block lies outside mapped bitstream");
+		}
+		let total_bytes = total_words
+			.checked_mul(4)
+			.and_then(|bytes| bytes.checked_add(8))
+			.and_then(|bytes| usize::try_from(bytes).ok())
+			.ok_or("PyroWave total frame size overflow")?;
+		if total_bytes > PYROWAVE_MAX_FRAME_BYTES {
+			return Err("PyroWave frame exceeds wire-v1 3 MiB limit");
 		}
 		let header = build_sequence_header(width, height, sequence, non_zero_blocks, chroma, hdr, narrow_range)?;
 		Ok(Self {
