@@ -400,7 +400,10 @@ pub fn probe_capabilities(config: Option<&Config>) -> Capabilities {
 	// administrator before the generic startup gate.
 	for check in report.checks.iter().filter(|check| {
 		(check.outcome == CheckOutcome::Failed
-			&& matches!(check.name.as_ref(), "GPU config" | "Render access" | "EGL/GLES" | "Vulkan"))
+			&& matches!(
+				check.name.as_ref(),
+				"GPU config" | "Render access" | "EGL/GLES" | "Vulkan"
+			))
 			|| (check.outcome != CheckOutcome::Passed && check.name.as_ref() == COLOR_CONVERSION)
 	}) {
 		tracing::error!(check = %check.name, error = %check.message, "GPU capability probe failed");

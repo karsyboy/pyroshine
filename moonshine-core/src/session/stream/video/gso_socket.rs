@@ -493,7 +493,6 @@ impl UdpGsoSocket {
 
 	/// `pacing` is set for the intra-only PyroWave path. Conventional
 	/// inter-frame codecs retain their established immediate-send behavior.
-	#[cfg(test)]
 	pub async fn send_batch(
 		&mut self,
 		batch: &mut ShardBatch,
@@ -597,11 +596,7 @@ impl UdpGsoSocket {
 			}
 			if !pacer.segment_duration.is_zero() {
 				let deadline = pacer.deadline_for(preceding_wire_bytes);
-				let now = if preceding_wire_bytes == 0 {
-					started
-				} else {
-					last_now
-				};
+				let now = if preceding_wire_bytes == 0 { started } else { last_now };
 				let woken = if now < deadline {
 					if self.direct_pacing {
 						sleep_until_direct(deadline, now, &mut should_stop)?
@@ -627,9 +622,7 @@ impl UdpGsoSocket {
 					now
 				};
 				// Include timer wakeup overshoot, not only arrival after a deadline.
-				stats.max_pacing_lateness = stats
-					.max_pacing_lateness
-					.max(woken.saturating_duration_since(deadline));
+				stats.max_pacing_lateness = stats.max_pacing_lateness.max(woken.saturating_duration_since(deadline));
 			}
 
 			#[cfg(test)]

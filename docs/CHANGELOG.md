@@ -20,7 +20,9 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Changed
 
-- PyroWave releases oversized encoded-frame buffers after large bitrate reductions and reuses them across small rate adjustments.
+- PyroWave now packetizes directly from the encoder's persistently mapped raw bitstream into pooled network shard buffers in a single copy, eliminating the intermediate frame readback buffer and stored replay copy.
+- Release builds enable ThinLTO with size optimization for non-media dependencies while keeping full optimization on video, audio, FEC, crypto and compositor crates, and drop unused image codecs (AVIF/EXR/TIFF/HDR/PNM) from box-art decoding.
+- Reduced server CPU and memory overhead during streaming: startup hardware probes run in a short-lived child process, Game Mode defers GBM/GLES initialization until a frame requires composition, Tokio workers are capped at two, packetization and paced video transmission run on dedicated threads (`clock_nanosleep` pacing instead of per-chunk reactor timers), audio UDP packets transmit directly from the encoder thread, and GPU `fdinfo` descriptors are cached with slower telemetry polling when no management client is connected.
 - Video error correction schedules evenly divided blocks together to reduce CPU use. Hosts with AVX-512F, AVX-512BW and GFNI also compute groups of up to four parity rows together for shard sizes divisible by 128 bytes, including the common 1,408-byte size.
 - Video error correction uses less memory and skips building a cache of encoding matrices at stream startup and on reconfiguration. Small blocks stay on the packetization thread.
 - Audio streaming reuses packet buffers for encryption and error correction, reducing allocations at both 5 ms and 10 ms packet durations.

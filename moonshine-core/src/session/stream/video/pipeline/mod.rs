@@ -2355,7 +2355,6 @@ impl VideoPipelineInner {
 					};
 					let encoded_at = std::time::Instant::now();
 					let prepare_dur = encoded_at.duration_since(before_prepare);
-					drop(mapped);
 					import_cache_len = encoder.import_cache_len();
 					let target = PyroWavePacketTarget {
 						created_at,
@@ -2479,7 +2478,6 @@ impl VideoPipelineInner {
 				};
 				let encoded_at = std::time::Instant::now();
 				let prepare_dur = encoded_at.duration_since(before_prepare);
-				drop(mapped);
 				let target = PyroWavePacketTarget {
 					created_at: now,
 					source_time: now,

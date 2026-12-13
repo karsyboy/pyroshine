@@ -2745,14 +2745,9 @@ impl MoonshineCompositor {
 			SceneRenderList::Scaled(elements)
 		} else {
 			let mut elements: Vec<OutputRenderElements> = cursor_elements;
-			Self::scene_render_elements(
-				&mut gl.renderer,
-				&self.space,
-				&self.output,
-				layers,
-				opacity,
-				|e, _| elements.push(OutputRenderElements::Space(e, None)),
-			);
+			Self::scene_render_elements(&mut gl.renderer, &self.space, &self.output, layers, opacity, |e, _| {
+				elements.push(OutputRenderElements::Space(e, None))
+			});
 			SceneRenderList::Unscaled(elements)
 		};
 

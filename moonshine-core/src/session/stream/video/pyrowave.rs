@@ -1809,7 +1809,7 @@ mod tests {
 		let mut bitstream = vec![0u8; 64];
 		// Block 0 at word offset 2 (byte 8), 3 words (12 bytes), sequence = 5.
 		let blk0_w0: u32 = 0x1234 | (3u32 << 16) | (5u32 << 28);
-		let blk0_w1: u32 = 0x42 | (0u32 << 8);
+		let blk0_w1: u32 = 0x42;
 		bitstream[8..12].copy_from_slice(&blk0_w0.to_le_bytes());
 		bitstream[12..16].copy_from_slice(&blk0_w1.to_le_bytes());
 		bitstream[16..20].copy_from_slice(&0xdead_beefu32.to_le_bytes());
