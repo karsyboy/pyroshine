@@ -2670,7 +2670,10 @@ impl MoonshineCompositor {
 			SceneRenderList::Unscaled(elements)
 		};
 
-		let hdr_source = source_surface.as_ref().and_then(|root| {
+		// Only an HDR stream composes into PQ. An SDR stream converts a game's
+		// HDR declaration back to sRGB here; direct export refuses that case
+		// (`ForcedComposition`) because composition is the conversion.
+		let hdr_source = source_surface.as_ref().filter(|_| self.hdr).and_then(|root| {
 			let cm = self.color_management.as_ref()?;
 			let hdr_surface = |id: &Id| cm.hdr_element_surface(id, root);
 			let bounds = smithay::utils::Rectangle::from_size((self.width as i32, self.height as i32).into());
@@ -2695,7 +2698,6 @@ impl MoonshineCompositor {
 		}
 		exported_frame.hdr_metadata = hdr_source
 			.as_ref()
-			.filter(|_| self.hdr)
 			.and_then(|s| self.color_management.as_ref()?.surface_hdr_metadata(s));
 		elements.for_each_element_mut(|element| {
 			let source = self
