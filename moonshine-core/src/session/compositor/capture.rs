@@ -289,6 +289,37 @@ pub(super) fn direct_scaling_contract_matches(
 		&& (scale.scale_x - scale.scale_y).abs() < f64::EPSILON
 }
 
+/// When a surface uses `wp_viewport` to scale its entire uncropped buffer
+/// (`view.src == (0, 0, buffer_size)`) onto `expected_size`, return that
+/// `buffer_size` if `fit_viewport(buffer_size, output)` lands on the exact same
+/// output rectangle as `fit_viewport(expected_size, output)`.
+///
+/// This lets conventional `InputConverter` scale the source buffer directly in
+/// one pass without changing output geometry or introducing aspect distortion.
+pub(super) fn viewport_scaled_buffer_size(
+	view: smithay::backend::renderer::utils::SurfaceView,
+	buffer_scale: i32,
+	transform: smithay::utils::Transform,
+	buffer_size: Option<smithay::utils::Size<i32, smithay::utils::Logical>>,
+	expected_size: smithay::utils::Size<i32, smithay::utils::Logical>,
+	output: smithay::utils::Size<i32, smithay::utils::Logical>,
+) -> Option<smithay::utils::Size<i32, smithay::utils::Logical>> {
+	let buffer_size = buffer_size.filter(|s| s.w > 0 && s.h > 0)?;
+	if transform != smithay::utils::Transform::Normal
+		|| buffer_scale != 1
+		|| view.offset != (0, 0).into()
+		|| view.src.loc != (0.0, 0.0).into()
+		|| view.dst != expected_size
+		|| view.src.size != buffer_size.to_f64()
+	{
+		return None;
+	}
+	let out = (output.w as u32, output.h as u32);
+	let buf_vp = crate::session::capture::frame::fit_viewport((buffer_size.w as u32, buffer_size.h as u32), out);
+	let dst_vp = crate::session::capture::frame::fit_viewport((expected_size.w as u32, expected_size.h as u32), out);
+	(buf_vp == dst_vp).then_some(buffer_size)
+}
+
 /// Whether the topmost buffered surface of a window's tree can be exported
 /// as the whole frame.
 ///
@@ -758,6 +789,55 @@ mod tests {
 				"{src:?}->{dst:?}"
 			);
 		}
+	}
+
+	#[test]
+	fn viewport_scaled_buffer_size_accepts_uncropped_aspect_preserving_viewports_only() {
+		use super::viewport_scaled_buffer_size;
+		use smithay::backend::renderer::utils::SurfaceView;
+		use smithay::utils::{Rectangle, Size, Transform};
+
+		let output: Size<i32, smithay::utils::Logical> = (2400, 1080).into();
+		let expected: Size<i32, smithay::utils::Logical> = (3200, 1800).into();
+		let buf: Size<i32, smithay::utils::Logical> = (3840, 2160).into();
+		let view = SurfaceView {
+			src: Rectangle::from_size(buf.to_f64()),
+			dst: expected,
+			offset: (0, 0).into(),
+		};
+		// Exact same 16:9 aspect-fit viewport in 2400x1080 -> accepted with buffer_size.
+		assert_eq!(
+			viewport_scaled_buffer_size(view, 1, Transform::Normal, Some(buf), expected, output),
+			Some(buf)
+		);
+		// Mismatched aspect (3244x1808 vs 3840x2160 produces different fit_viewport width) -> rejected.
+		let drifted: Size<i32, smithay::utils::Logical> = (3244, 1808).into();
+		assert_eq!(
+			viewport_scaled_buffer_size(
+				SurfaceView { dst: drifted, ..view },
+				1,
+				Transform::Normal,
+				Some(buf),
+				drifted,
+				output
+			),
+			None
+		);
+		// Cropped viewport (non-zero src.loc or smaller src.size) -> rejected.
+		assert_eq!(
+			viewport_scaled_buffer_size(
+				SurfaceView {
+					src: Rectangle::new((1.0, 0.0).into(), (3839.0, 2160.0).into()),
+					..view
+				},
+				1,
+				Transform::Normal,
+				Some(buf),
+				expected,
+				output
+			),
+			None
+		);
 	}
 }
 

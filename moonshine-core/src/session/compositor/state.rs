@@ -78,11 +78,25 @@ struct SceneLayers<'a> {
 
 /// Selected once per capture. The root receives presentation feedback, but
 /// Wine may present the pixels and their color description on a child.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SurfaceTreeReport {
+	root: bool,
+	offset: (i32, i32),
+	dst: (i32, i32),
+	buffer: Option<(i32, i32)>,
+	expected: (i32, i32),
+	opaque: bool,
+}
+
 struct DirectSource {
 	window: smithay::desktop::Window,
 	root: WlSurface,
-	surface: WlSurface,
+	/// Committed DMA-BUF `wl_buffer` captured under the surface-tree lock in
+	/// `direct_source_surface`, avoiding a second `with_renderer_surface_state`
+	/// lock in `try_direct_scanout`.
+	dmabuf_buffer: Option<smithay::backend::renderer::utils::Buffer>,
 	color_space: FrameColorSpace,
+	hdr_metadata: Option<super::frame::HdrMetadata>,
 	/// Expected DMA-BUF pixel dimensions (equals the output unless converter-side
 	/// scaling fits a larger/smaller single-surface focus window).
 	expected_size: smithay::utils::Size<i32, Logical>,
@@ -489,6 +503,8 @@ pub(crate) struct MoonshineCompositor {
 	capture_slot_failed: bool,
 	direct_rejections: [u64; DirectReject::COUNT],
 	gpu_timer: super::gpu_timing::GpuTimer,
+	/// Last GLES texture filter applied to `renderer`, to skip redundant per-frame calls.
+	applied_upscale_filter: Option<smithay::backend::renderer::TextureFilter>,
 	pub pen_tablet_descriptor: TabletDescriptor,
 	pub active_pen_tool_kind: Option<u8>,
 	pub pen_buttons: u8,
@@ -622,6 +638,8 @@ pub(crate) struct MoonshineCompositor {
 	/// The last focus-window size mismatch logged as output scaling
 	/// (source, window geometry, output), so each change is logged once.
 	scaling_report: std::cell::Cell<Option<[(i32, i32); 3]>>,
+	/// Last logged `DirectReject::SurfaceTree` geometry (once per change when `log_stats`).
+	surface_tree_report: std::cell::Cell<Option<SurfaceTreeReport>>,
 
 	/// Currently active override window (dropdown, menu, tooltip).
 	/// Override windows are visually raised and may receive keyboard input
@@ -1129,6 +1147,7 @@ impl MoonshineCompositor {
 				capture_slot_failed: false,
 				direct_rejections: [0; DirectReject::COUNT],
 				gpu_timer: super::gpu_timing::GpuTimer::default(),
+				applied_upscale_filter: None,
 				pen_tablet_descriptor,
 				active_pen_tool_kind: None,
 				pen_buttons: 0,
@@ -1178,6 +1197,7 @@ impl MoonshineCompositor {
 				global_scale: 1.0,
 				base_output_scale,
 				scaling_report: std::cell::Cell::new(None),
+				surface_tree_report: std::cell::Cell::new(None),
 				override_window: None,
 				override_underlay_window: None,
 				decoration_windows: Vec::new(),
@@ -1585,7 +1605,17 @@ impl MoonshineCompositor {
 			return Err(DirectReject::NotOpaque);
 		}
 		let output = self.output_rect().size;
-		let (expected_size, scaled) = if output_scale.is_some() {
+		let allow_viewport_scale = allow_scaling
+			&& !scale_mismatch
+			&& !fractional_scale
+			&& self.encoder_scaling_fit.load(Ordering::Acquire)
+			&& self.upscale_filter == smithay::backend::renderer::TextureFilter::Linear
+			&& (self.global_scale - 1.0).abs() < f64::EPSILON
+			&& matches!(
+				self.upscale_scaler,
+				super::scaling::UpscaleScaler::Auto | super::scaling::UpscaleScaler::Fit
+			);
+		let expected_size = if output_scale.is_some() {
 			if self.focused_window.as_ref() != Some(window)
 				|| surface_origin(&self.space, window) != Point::from((0, 0))
 			{
@@ -1594,10 +1624,9 @@ impl MoonshineCompositor {
 			let Some((sw, sh)) = self.window_source_size(window).filter(|&(w, h)| w > 0 && h > 0) else {
 				return Err(DirectReject::Scaling);
 			};
-			let size = smithay::utils::Size::from((sw, sh));
-			(size, size != output)
+			smithay::utils::Size::from((sw, sh))
 		} else {
-			(output, false)
+			output
 		};
 		let Some(root) = window.wl_surface() else {
 			return Err(DirectReject::NoSurface);
@@ -1608,38 +1637,61 @@ impl MoonshineCompositor {
 		{
 			return Err(DirectReject::SurfaceTree);
 		}
-		let surface = self.direct_source_surface(&root, expected_size)?;
+		let (dmabuf_buffer, color_description, buffer_size) =
+			self.direct_source_surface(&root, expected_size, output, allow_viewport_scale)?;
+		let scaled = buffer_size != output;
 		// Composition converts what the stream cannot carry as is: HDR into
 		// an SDR output, and gamma 2.2 into the sRGB every SDR stream signals
 		// (PyroWave's scaler has no gamma 2.2 input, and the conversion is
 		// the compositor's shader either way). The exported surface's own
 		// description counts: Wine declares it on the swapchain subsurface.
-		let color_space = self
-			.color_management
-			.as_ref()
-			.map_or(FrameColorSpace::Srgb, |cm| cm.surface_color_space(&surface));
+		let color_space = color_description.map_or(
+			FrameColorSpace::Srgb,
+			super::color_management::ImageDescription::to_frame_color_space,
+		);
 		if color_space == FrameColorSpace::Gamma22 || (!self.hdr && color_space.is_hdr()) {
 			return Err(DirectReject::ForcedComposition);
 		}
+		let hdr_metadata = color_description
+			.filter(|_| color_space.is_hdr())
+			.and_then(super::color_management::ColorManagementState::description_hdr_metadata);
 		Ok(DirectSource {
 			window: window.clone(),
 			root: root.into_owned(),
-			surface,
+			dmabuf_buffer,
 			color_space,
-			expected_size,
+			hdr_metadata,
+			expected_size: buffer_size,
 			scaled,
 		})
 	}
 
-	/// The surface of `root`'s tree whose buffer is the whole frame
-	/// (`expected_size`, which is the output size unless converter-side scaling
-	/// fits a single focus window; see [`super::capture::direct_layer_rejection`]).
+	/// The surface of `root`'s tree whose buffer is the whole frame and its
+	/// expected pixel extent (`expected_size` for 1:1 or output-scaled surfaces,
+	/// or `buffer_size` when an uncropped `wp_viewport` preserves the exact
+	/// `fit_viewport` rectangle; see [`super::capture::direct_layer_rejection`]).
+	#[allow(clippy::type_complexity)]
 	fn direct_source_surface(
 		&self,
 		root: &WlSurface,
 		expected_size: smithay::utils::Size<i32, Logical>,
-	) -> Result<WlSurface, DirectReject> {
-		let mut top: Option<(WlSurface, super::capture::TreeLayer)> = None;
+		output: smithay::utils::Size<i32, Logical>,
+		allow_viewport_scale: bool,
+	) -> Result<
+		(
+			Option<smithay::backend::renderer::utils::Buffer>,
+			Option<super::color_management::ImageDescription>,
+			smithay::utils::Size<i32, Logical>,
+		),
+		DirectReject,
+	> {
+		let read_color = self.color_management.is_some();
+		let mut top: Option<(
+			Option<smithay::backend::renderer::utils::Buffer>,
+			Option<super::color_management::ImageDescription>,
+			super::capture::TreeLayer,
+			Option<smithay::utils::Size<i32, Logical>>,
+		)> = None;
 		// Upward traversal visits surfaces in drawing order, so the last
 		// buffered surface is the topmost. Locations accumulate subsurface
 		// positions like Smithay's own render-element traversal.
@@ -1652,7 +1704,9 @@ impl MoonshineCompositor {
 			},
 			|surface, states, location| {
 				// Tree callbacks already hold the surface-state lock. Read
-				// renderer data directly instead of re-entering with_states.
+				// renderer data and color description directly instead of
+				// re-entering `with_states` later in `direct_scene_eligibility`
+				// and `try_direct_scanout`.
 				let Some(data) = states
 					.data_map
 					.get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>()
@@ -1660,31 +1714,82 @@ impl MoonshineCompositor {
 					return;
 				};
 				let data = data.lock().unwrap();
-				let (Some(_), Some(mut view)) = (data.buffer(), data.view()) else {
+				let (Some(buffer), Some(mut view)) = (data.buffer(), data.view()) else {
 					return;
 				};
+				let dmabuf_buffer = matches!(smithay::backend::renderer::buffer_type(buffer), Some(BufferType::Dma))
+					.then(|| buffer.clone());
 				view.offset += *location;
 				// Smithay counts a buffer without alpha as fully opaque.
 				let covered = smithay::utils::Rectangle::new((-view.offset.x, -view.offset.y).into(), expected_size);
 				let opaque = data
 					.opaque_regions()
 					.is_some_and(|regions| regions.iter().any(|r| r.contains_rect(covered)));
-				top = Some((
-					surface.clone(),
-					super::capture::TreeLayer {
-						view,
-						buffer_scale: data.buffer_scale(),
-						transform: data.buffer_transform(),
-						opaque,
-						root: surface == root,
-					},
-				));
+				let layer = super::capture::TreeLayer {
+					view,
+					buffer_scale: data.buffer_scale(),
+					transform: data.buffer_transform(),
+					opaque,
+					root: surface == root,
+				};
+				let buffer_size = data.buffer_size().map(|s| smithay::utils::Size::from((s.w, s.h)));
+				drop(data);
+				let color_description = read_color
+					.then(|| super::color_management::ColorManagementState::committed_description(states))
+					.flatten();
+				top = Some((dmabuf_buffer, color_description, layer, buffer_size));
 			},
 			|_, _, _| true,
 		);
-		match super::capture::direct_layer_rejection(top.as_ref().map(|(_, layer)| *layer), expected_size) {
-			Some(reason) => Err(reason),
-			None => Ok(top.expect("an accepted layer exists").0),
+		match super::capture::direct_layer_rejection(top.as_ref().map(|(_, _, layer, _)| *layer), expected_size) {
+			None => {
+				self.surface_tree_report.set(None);
+				let (dmabuf_buffer, color_description, _, _) = top.expect("an accepted layer exists");
+				Ok((dmabuf_buffer, color_description, expected_size))
+			},
+			Some(reason) => {
+				if allow_viewport_scale
+					&& let Some((dmabuf_buffer, color_description, layer, buffer_size)) = &top
+					&& layer.opaque
+					&& let Some(buf) = super::capture::viewport_scaled_buffer_size(
+						layer.view,
+						layer.buffer_scale,
+						layer.transform,
+						*buffer_size,
+						expected_size,
+						output,
+					) {
+					self.surface_tree_report.set(None);
+					return Ok((dmabuf_buffer.clone(), *color_description, buf));
+				}
+				if reason == DirectReject::SurfaceTree
+					&& self.log_stats
+					&& let Some((_, _, layer, buffer_size)) = &top
+				{
+					let report = SurfaceTreeReport {
+						root: layer.root,
+						offset: (layer.view.offset.x, layer.view.offset.y),
+						dst: (layer.view.dst.w, layer.view.dst.h),
+						buffer: buffer_size.map(|s| (s.w, s.h)),
+						expected: (expected_size.w, expected_size.h),
+						opaque: layer.opaque,
+					};
+					if self.surface_tree_report.replace(Some(report)) != Some(report) {
+						tracing::info!(
+							root = layer.root,
+							offset = ?(layer.view.offset.x, layer.view.offset.y),
+							src = ?(layer.view.src.loc.x, layer.view.src.loc.y, layer.view.src.size.w, layer.view.src.size.h),
+							dst = ?(layer.view.dst.w, layer.view.dst.h),
+							buffer = ?buffer_size.map(|s| (s.w, s.h)),
+							expected = ?(expected_size.w, expected_size.h),
+							buffer_scale = layer.buffer_scale,
+							opaque = layer.opaque,
+							"Surface tree rejected for direct export"
+						);
+					}
+				}
+				Err(reason)
+			},
 		}
 	}
 
@@ -2346,13 +2451,15 @@ impl MoonshineCompositor {
 				.iter()
 				.filter(|(consumed, _, _)| !consumed.load(Ordering::Acquire))
 				.count();
+			let estimated_gpu_ms = self.gpu_timer.estimated_total_ms(self.composited_frames);
+			let elapsed_secs = self.last_resource_summary.elapsed().as_secs_f64();
 			tracing::info!(
 				capture_path = ?self.capture_path, busy_pool_buffers, allocated_pool_buffers, busy_scanout_buffers,
 				compositor_gpu_timer_supported = self.gpu_timer.supported(),
 				compositor_gpu_samples = self.gpu_timer.samples, compositor_gpu_disjoint_events = self.gpu_timer.disjoint,
-				compositor_gpu_ms_per_composited_capture = (self.gpu_timer.samples != 0).then(|| self.gpu_timer.nanoseconds as f64 / self.gpu_timer.samples as f64 / 1e6),
-				compositor_gpu_ms_per_captured_frame = (self.captured_frames != 0 && (self.composited_frames == 0 || self.gpu_timer.samples != 0)).then(|| self.gpu_timer.nanoseconds as f64 / self.captured_frames as f64 / 1e6),
-				compositor_gpu_ms_per_second = (self.captured_frames != 0 && (self.composited_frames == 0 || self.gpu_timer.samples != 0)).then(|| self.gpu_timer.nanoseconds as f64 / self.last_resource_summary.elapsed().as_secs_f64() / 1e6),
+				compositor_gpu_ms_per_composited_capture = self.gpu_timer.mean_ms_per_composited_capture(),
+				compositor_gpu_ms_per_captured_frame = (self.captured_frames != 0).then(|| estimated_gpu_ms.map(|ms| ms / self.captured_frames as f64)).flatten(),
+				compositor_gpu_ms_per_second = (self.captured_frames != 0).then(|| estimated_gpu_ms.map(|ms| ms / elapsed_secs)).flatten(),
 				captured_frames = self.captured_frames, pre_render_rejected = self.pre_render_rejected,
 				stale_after_render = self.stale_after_render, direct_export_frames = self.direct_frames,
 				late_cursor_frames = self.late_cursor_frames,
@@ -2611,13 +2718,21 @@ impl MoonshineCompositor {
 			|| cursor_transform.is_some()
 			|| layer_transforms.iter().any(|(_, transform)| transform.is_some());
 
-		// Select the sampler filter for this frame (linear by default).
+		// Select the sampler filter only when it changes (linear by default).
 		let filter = self.upscale_filter;
-		if let Err(e) = self.renderer.upscale_filter(filter) {
-			tracing::debug!("Failed to set upscale filter: {e}");
-		}
-		if let Err(e) = self.renderer.downscale_filter(filter) {
-			tracing::debug!("Failed to set downscale filter: {e}");
+		if self.applied_upscale_filter != Some(filter) {
+			let mut applied = true;
+			if let Err(e) = self.renderer.upscale_filter(filter) {
+				tracing::debug!("Failed to set upscale filter: {e}");
+				applied = false;
+			}
+			if let Err(e) = self.renderer.downscale_filter(filter) {
+				tracing::debug!("Failed to set downscale filter: {e}");
+				applied = false;
+			}
+			if applied {
+				self.applied_upscale_filter = Some(filter);
+			}
 		}
 
 		// Cursor lifetime is handled before scanout/static-screen decisions.
@@ -2811,10 +2926,10 @@ impl MoonshineCompositor {
 		self.buffer_last_rendered_at[idx] = Some(self.render_count);
 		self.render_count += 1;
 
-		let sync = match &render_result {
-			Ok(r) => r.sync.clone(),
+		let (sync, no_mode) = match &render_result {
+			Ok(r) => (r.sync.clone(), false),
 			Err(smithay::backend::renderer::damage::Error::OutputNoMode(_)) => {
-				smithay::backend::renderer::sync::SyncPoint::signaled()
+				(smithay::backend::renderer::sync::SyncPoint::signaled(), true)
 			},
 			Err(e) => {
 				drop(framebuffer);
@@ -2832,13 +2947,12 @@ impl MoonshineCompositor {
 
 		// The encoder must not read the buffer before the render completed
 		// (`finish()` only flushes the GL commands). Hand it the render's
-		// completion fence instead of waiting here: behind a GPU-bound game the
-		// wait took most of a frame, and this thread also dispatches input and
-		// sends frame callbacks. The slot stays owned (`consumed` false) until
-		// the encoder has waited and read it. Only a fence that cannot be
-		// exported is still waited for here.
-		let ready = if sync.is_reached() { None } else { sync.export() };
-		if ready.is_none() {
+		// completion fence directly instead of polling `is_reached()` first
+		// (a freshly flushed GPU frame is almost never signaled yet, so polling
+		// burns an `eglClientWaitSync` syscall on every frame). Only a fence
+		// that cannot be exported is still waited for here.
+		let ready = if no_mode { None } else { sync.export() };
+		if !no_mode && ready.is_none() {
 			let wait_started = std::time::Instant::now();
 			let waited = sync.wait();
 			if self.log_stats {
@@ -2852,7 +2966,7 @@ impl MoonshineCompositor {
 				self.capture_failed = true;
 				return;
 			}
-		} else if self.log_stats {
+		} else if ready.is_some() && self.log_stats {
 			self.render_fence_handoffs += 1;
 		}
 
@@ -3039,22 +3153,14 @@ impl MoonshineCompositor {
 		let DirectSource {
 			window,
 			root,
-			surface,
+			dmabuf_buffer,
 			color_space,
+			hdr_metadata,
 			expected_size,
 			scaled,
 		} = source;
-		// Get the committed buffer and check if it's a DMA-BUF.
-		let scanout_buffer = with_renderer_surface_state(&surface, |state| {
-			let buffer = state.buffer()?;
-			if !matches!(smithay::backend::renderer::buffer_type(buffer), Some(BufferType::Dma)) {
-				return None;
-			}
-			Some(buffer.clone())
-		});
-
-		let Some(Some(buffer)) = scanout_buffer else {
-			tracing::trace!("Direct scanout: no committed buffer");
+		let Some(buffer) = dmabuf_buffer else {
+			tracing::trace!("Direct scanout: no committed DMA-BUF buffer");
 			return Err(DirectReject::NotDmabuf);
 		};
 		let Ok(client_dmabuf) = dmabuf::get_dmabuf(&buffer) else {
@@ -3103,12 +3209,6 @@ impl MoonshineCompositor {
 			.consumed_flag_pool
 			.pop()
 			.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-
-		let hdr_metadata = self
-			.color_management
-			.as_ref()
-			.filter(|_| color_space.is_hdr())
-			.and_then(|cm| cm.surface_hdr_metadata(&surface));
 
 		// The frame takes its own reference to the client's DMA-BUF; the held
 		// wl_buffer below only defers the client's content reuse.

@@ -826,17 +826,18 @@ async fn run_control_loop(
 	let mut cipher = ControlCipher::from_keys(&context.keys_rx.borrow());
 
 	while !stop_session_manager.is_shutdown_triggered() {
-		if adopt_current_generation(
-			&mut host,
-			&mut peers,
-			&mut browser,
-			&mut authorization_rx,
-			&mut input_handler,
-			&mut feedback_tx,
-			&mut feedback_rx,
-		)
-		.await
-		.is_err()
+		if authorization_rx.has_changed().unwrap_or(false)
+			&& adopt_current_generation(
+				&mut host,
+				&mut peers,
+				&mut browser,
+				&mut authorization_rx,
+				&mut input_handler,
+				&mut feedback_tx,
+				&mut feedback_rx,
+			)
+			.await
+			.is_err()
 		{
 			break;
 		}
@@ -892,8 +893,12 @@ async fn run_control_loop(
 				}
 			}
 			Duration::from_millis(1)
-		} else {
+		} else if peers.active().is_some() {
 			Duration::from_millis(10)
+		} else {
+			// No active peer to send feedback/HDR updates to; incoming UDP
+			// connections still wake `recv_from` immediately.
+			Duration::from_millis(50)
 		};
 
 		let event = host
@@ -902,17 +907,18 @@ async fn run_control_loop(
 			.map_err(|e| tracing::error!("Failure in enet host: {e}"));
 		// A launch/resume may have completed while servicing; never attribute an
 		// event from a replaced generation's peer to the new one.
-		if adopt_current_generation(
-			&mut host,
-			&mut peers,
-			&mut browser,
-			&mut authorization_rx,
-			&mut input_handler,
-			&mut feedback_tx,
-			&mut feedback_rx,
-		)
-		.await
-		.is_err()
+		if authorization_rx.has_changed().unwrap_or(false)
+			&& adopt_current_generation(
+				&mut host,
+				&mut peers,
+				&mut browser,
+				&mut authorization_rx,
+				&mut input_handler,
+				&mut feedback_tx,
+				&mut feedback_rx,
+			)
+			.await
+			.is_err()
 		{
 			break;
 		}
