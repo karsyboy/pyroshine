@@ -440,14 +440,15 @@ retains the NVIDIA/AMD/other preference and stable node sorting.
 | --- | --- | --- |
 | `title` | string, required | Application name shown to clients. Also used to derive its ID, so keep titles distinct and stable. A discovered game with the same title (ignoring case) is replaced by this entry, which lets you override its command or box art. |
 | `command` | array of strings, required for Game Mode | Executable followed by arguments. Use a nonempty array and an absolute executable path. |
-| `working_directory` | optional path string, unset | Directory the application starts in, for a game that loads its data relative to where it runs. `~` and environment variables are expanded; the result must be an absolute path to an existing directory, or the launch fails. `pre_command` and `post_command` run there too. Unset starts in your home directory. |
+| `working_directory` | optional path string, unset | Directory the application starts in, for a game that loads its data relative to where it runs. `~` and environment variables are expanded; the result must be an absolute path to an existing directory, or the launch fails. `pre_command`, `prep_command` and `post_command` run there too. Unset starts in your home directory. |
 | `boxart` | optional path string, unset | Local cover image (PNG, JPEG, WebP, BMP or ICO). Missing art is resolved from an icon named like the title when possible. |
 | `output_scale` | optional number, effective `1.0` | Wayland output scale for this application. Finite values from `0.25` through `8.0` are accepted; other values fall back to `1.0`. The physical video resolution stays at the client's requested size. |
 | `pre_command` | array of command arrays, `[]` | Run in order on the host, outside the sandbox, before the application starts, with its environment and working directory. A failed command, or one still running after 90 seconds, stops the launch. They can see and stop your desktop's processes (for example a desktop Steam). Every entry must name an executable found in `PATH` (or an absolute path); otherwise the launch fails and the log names the entry (for example `pre_command[1]`). |
-| `post_command` | array of command arrays, `[]` | Run in order on the host after the application's sandbox stopped, also after a failed launch. Useful for cleanup. The session does not wait for them; each may take up to 90 seconds. Resolved like `pre_command`; an unresolvable entry fails the launch rather than being skipped. |
-| `stdout` | optional string, effective `"null"` | Where the output goes, with systemd's `StandardOutput` names: `journal` (read it with `journalctl -t '<title>'`), `inherit` (Pyroshine's log), `file:/path`, `append:/path` or `truncate:/path`. The pre and post commands write there too. |
+| `post_command` | array of command arrays, `[]` | Run in order on the host after the application's sandbox stopped, also after a failed launch. Useful for cleanup. The session waits for them before accepting another application or completing shutdown. Each has up to 90 seconds, within a shared 180-second cleanup budget (including termination and reaping). A command that exits non-zero or times out is logged as a warning and the remaining commands still run; only a command that cannot be confirmed stopped ends cleanup and restarts Pyroshine. Resolved like `pre_command`; an unresolvable entry fails the launch rather than being skipped. |
+| `prep_command` | array of `{ do = [...], undo = [...] }` tables, `[]` | Host preparation and paired rollback. Do runs after all legacy pre commands, in order; Undo of completed Do operations runs in reverse order before the legacy post commands. Either side may be omitted or empty. Both are validated before launch. The same per-command timeout applies, and Undo/post share the cleanup budget. |
+| `stdout` | optional string, effective `"null"` | Where the output goes, with systemd's `StandardOutput` names: `journal` (read it with `journalctl -t '<title>'`), `inherit` (Pyroshine's log), `file:/path`, `append:/path` or `truncate:/path`. The host preparation and cleanup commands write there too. |
 | `stderr` | optional string, effective `"null"` | Where the error output goes, with the same names. Set `journal` to capture errors; the sandbox's own errors go there too. |
-| `launch_timeout_secs` | nonnegative integer, `2` | An exit within this many seconds of the launch counts as a failed launch, which the client sees. The wait for `pre_command` is separate. |
+| `launch_timeout_secs` | nonnegative integer, `2` | An exit within this many seconds of the launch counts as a failed launch, which the client sees. The wait for host preparation is separate; HTTP/browser launch has a total 60-second wait, including preparation. |
 | `profile` | optional string, unset | Run the application with a home folder of its own, `~/.local/share/moonshine/profiles/<name>`, and a private `/tmp`, for example [a second Steam account](TIPS.md#use-another-steam-account-in-the-stream). Letters, digits, `_`, `-` and `.`, not starting with `.`. The folder is created at the first launch. |
 | `host_gamepads` | boolean, `false` | Also give the application the computer's own controllers. By default the sandbox shows it only the stream's gamepads. |
 | `env` | table of strings, `{}` | Extra environment variables for the application, for example `env = { COSMIC_BACKEND = "winit" }`. They override the variables Pyroshine sets (such as `DISPLAY` and the frame limiter's). Names use letters, digits and `_` and do not start with a digit. Support bundles keep the names and redact the values. |
@@ -466,9 +467,86 @@ Every Game Mode application runs in a sandbox; see [`[sandbox]`](#sandbox).
 It gets the environment of your user's systemd manager (as a user service
 would), then Pyroshine's variables, then `env`.
 
-Applications inherit `MOONSHINE_CLIENT_WIDTH`, `MOONSHINE_CLIENT_HEIGHT`, and
-`MOONSHINE_CLIENT_FRAMERATE`; these are runtime environment variables, not TOML
-fields. See [tips](TIPS.md) for Gamescope and hooks.
+Host commands are run as argv arrays, without an implicit shell. Each command has a
+private process group. On cancellation or timeout, Pyroshine kills that group and
+waits for its leader to be reaped and the group to disappear; a group that does
+not disappear prevents potentially overlapping cleanup. Commands must wait for
+any helpers that modify application state, including on failure. Processes that
+escape the group (for example through `setsid`, external services or privilege
+changes) cannot be reliably owned; do not rely on Pyroshine to stop them.
+Cleanup is not guaranteed after SIGKILL, a host crash or power loss. A
+nonzero pre still aborts launch; legacy post commands still run on failed launches
+that reached preparation, unless stopping the application or pre is unconfirmed.
+
+`prep_command` adds paired preparation without changing legacy pre/post behavior.
+The order is **pre → Do → application → Undo (reverse order) → post**. A failed
+Do aborts launch; only earlier successful Do operations are undone. An empty Do
+counts as completed once reached, so an Undo-only pair is valid. An empty Undo
+is a no-op. A failed Do is responsible for rolling back its own partial changes.
+Undo and post continue after a failed command within their shared 180-second
+budget: a non-zero exit (for example `pkill` finding nothing) or a timeout is
+logged as a warning and does not affect the next session. Commands left when
+the budget runs out are skipped with an error in the log. Only a command whose
+termination cannot be confirmed stops cleanup; that is a teardown failure, and
+Pyroshine restarts so that no new launch overlaps it. Both
+halves run as the service user, without an implicit shell or elevation option.
+The existing check for Steam already running on the host still uses the legacy
+`pre_command` exception; keep a pre command if you use it to close desktop Steam.
+
+For example, add this to an existing `[[application]]` (or use
+`[[application_scanner.prep_command]]` under a scanner). Both forms use the
+same argv vectors; the example script prints only supported variables:
+
+```toml
+[[application.prep_command]]
+do = ["/home/user/pyroshine/examples/application-hooks/print-environment.sh", "start"]
+undo = ["/home/user/pyroshine/examples/application-hooks/print-environment.sh", "stop"]
+```
+
+The Web UI's application and scanner editors expose **Preparation (Do / Undo)**
+under advanced launch settings, including pair ordering. As with other launch
+settings, saved changes require a service restart. Desktop Mode does not run
+these commands.
+
+Applications and their host pre/post and Do/Undo commands receive a snapshot of the original
+launch. These are runtime environment variables, not TOML fields:
+
+| Variable | Value |
+| --- | --- |
+| `MOONSHINE_APP_ID`, `MOONSHINE_APP_NAME` | Application ID and title. |
+| `MOONSHINE_APP_KEY` | Catalog key, such as `lutris:game#123` or `manual:0`; empty for a local launch without a catalog. Manual keys are configuration indices, not persistent discovered identities. |
+| `MOONSHINE_APP_SOURCE`, `MOONSHINE_APP_NATIVE_ID` | Catalog source (`manual` or scanner type) and launcher-native ID (empty for manual entries). Both empty for local tools without a catalog. |
+| `MOONSHINE_CLIENT_NAME` | Operator-assigned name of the authenticated paired client, or an empty string (including browser and local tool launches). Never a fingerprint or a caller-supplied ID. |
+| `MOONSHINE_CLIENT_WIDTH`, `MOONSHINE_CLIENT_HEIGHT` | Requested width and height in pixels. |
+| `MOONSHINE_CLIENT_FRAMERATE`, `MOONSHINE_CLIENT_FPS` | Requested refresh rate in Hz (equivalent). |
+| `MOONSHINE_CLIENT_HDR` | `true` or `false`: the client's original HDR request, even if capture cannot support it. |
+| `MOONSHINE_CLIENT_GCMAP` | Requested gamepad mask as a signed decimal 32-bit integer (`0` if absent). |
+| `MOONSHINE_CLIENT_HOST_AUDIO`, `MOONSHINE_CLIENT_ENABLE_SOPS` | `true` or `false` (default): client requests for host audio and game-settings optimization, not capabilities or enabled functionality. |
+| `MOONSHINE_CLIENT_AUDIO_CONFIGURATION` | `2.0`, `5.1` or `7.1`. |
+| `MOONSHINE_CLIENT_AUDIO_SURROUND_PARAMS` | The client's `surroundParams` digits (such as `21101`), empty if absent or not in that form. |
+| `MOONSHINE_CLIENT_AUDIO_CHANNELS`, `MOONSHINE_CLIENT_AUDIO_CHANNEL_MASK` | Requested channel count and channel mask, in decimal. |
+| `MOONSHINE_CLIENT_VRR` | `true` or `false`: the client's original VRR request. |
+| `MOONSHINE_SESSION_ID` | Random UUID identifying this application launch; not a credential. |
+
+Sunshine-compatible aliases are `SUNSHINE_APP_ID`, `SUNSHINE_APP_NAME`,
+`SUNSHINE_CLIENT_NAME`, `SUNSHINE_CLIENT_WIDTH`, `SUNSHINE_CLIENT_HEIGHT`,
+`SUNSHINE_CLIENT_FPS`, `SUNSHINE_CLIENT_HDR`, `SUNSHINE_CLIENT_GCMAP`,
+`SUNSHINE_CLIENT_HOST_AUDIO`, `SUNSHINE_CLIENT_ENABLE_SOPS`,
+`SUNSHINE_CLIENT_AUDIO_CONFIGURATION` and `SUNSHINE_CLIENT_AUDIO_SURROUND_PARAMS`. They are generated
+from the same values. As with other environment variables, the application's
+`env` table takes precedence by exact name; overriding one spelling explicitly
+can therefore make it differ from its aliases. A resume does not update the
+application's environment or rerun its pre commands. `DXVK_HDR` remains a
+separate capability-based setting; requested HDR is not negotiated HDR, including
+for browser launches. Browser and local tool launches use the default gamepad,
+host-audio, SOPS and surround-parameter values. Moonlight's optional numeric
+metadata fields are read as 32-bit integers (unsigned for flags); nonzero flags
+mean true. As with Sunshine, a value that cannot be read uses its default and
+is logged; it never refuses the launch. `surroundParams` is kept only when it is
+at most 16 ASCII digits, its documented form, and is not interpreted. Treat
+client-supplied metadata as data in scripts, not as shell code.
+See [tips](TIPS.md) for Gamescope and hooks and the
+[environment example](../examples/application-hooks/README.md).
 
 In Game Mode an application's sound goes only to the stream. PulseAudio clients
 reach Pyroshine's audio server through `PULSE_SERVER`; `PIPEWIRE_REMOTE` keeps
@@ -528,11 +606,12 @@ removed and renamed games reach clients without a restart (see
 [`[library]`](#library)). Adding, removing or editing a scanner still requires
 a restart. Each entry requires `type`.
 
-All scanner types accept `pre_command`, `post_command`, `stdout`, `stderr`,
+All scanner types accept `pre_command`, `post_command`, `prep_command`, `stdout`, `stderr`,
 `launch_timeout_secs`, `env`, `profile` and the `frame_limit_*` overrides, with the same
 defaults and behavior as applications.
 Those values are copied to each discovered application. Scanners do not accept
-`output_scale`, `title`, `boxart` or `working_directory` overrides.
+`output_scale`, `title`, `boxart` or `working_directory` overrides directly; use
+[`[[application_override]]`](#application_override) for individual discovered games.
 
 | `type` | Source setting | Launch setting | Discovery |
 | --- | --- | --- | --- |
@@ -545,7 +624,7 @@ Those values are copied to each discovered application. Scanners do not accept
 | `desktop` | `directories`: required array of path strings | No `command` field; uses the desktop entry's `Exec` | Recursively scan `.desktop` files in the supplied directories. |
 
 Scanner source paths support `~` and environment-variable expansion. Placeholder
-substitution applies to scanner `command` arguments, not pre/post-command hooks.
+substitution applies to scanner `command` arguments, not pre/post or Do/Undo hooks.
 Scanner launchers must be installed separately.
 
 The Steam scanner also reads `userdata/*/config/shortcuts.vdf` in the configured
@@ -649,6 +728,71 @@ A bare `bottles-cli` only works for a natively installed Bottles. Bottles starts
 programs that live outside the bottle (for example on a separate game drive)
 through `wine start`, which exits at once, so the session ends shortly after
 launch; games installed inside the bottle are unaffected.
+
+## `[[application_override]]`
+
+[Source](../moonshine-core/src/app_scanner/overrides.rs). Customize a single
+application found by any scanner without replacing it with a manual entry.
+`key` is the exact catalog key shown in **Applications**, for example
+`lutris:petit-planet`, `steam:620`, or `desktop:example.desktop`. Keys must be
+unique. Unknown keys from a supported scanner are retained so games can be
+uninstalled and reinstalled without losing their settings. A shortcut alias
+is not an alternate override key: use the canonical catalog entry.
+
+Every setting of `[[application]]` can be overridden. An omitted setting
+inherits the discovered value (including the scanner's defaults). Set a
+scalar explicitly even when it is `false`, `0` or `"off"`; `command` replaces
+the entire argv, with literal arguments (scanner placeholders have already
+been expanded during discovery). `mode = "desktop"` retains Desktop Mode's
+existing behavior: no application or host hooks are launched.
+
+`clear` is a list of optional fields to remove from the discovered configuration:
+`working_directory`, `boxart`, `output_scale`, `stdout`, `stderr`, `profile`,
+`frame_limit_mode`, `frame_limit_fps`, `frame_limit_method`. For example clearing
+`profile` uses the ordinary home for launch, without changing where the scanner
+looks for games; clearing a frame limit setting uses the global frame limit.
+Clearing `boxart` removes all art candidates; setting `boxart` uses only the
+specified path. A field cannot be set and cleared together.
+
+Each of `pre_command`, `post_command` and `prep_command` has a corresponding
+`*_mode` setting:
+
+| Mode | Behavior |
+| --- | --- |
+| `inherit` (default) | Keep the scanner's list. A nonempty local list is invalid in this mode. |
+| `append` | Scanner pre/Do commands precede application pre/Do commands. Application post commands precede scanner post commands; Undo runs in reverse order of completed Do commands. |
+| `replace` | Only the application's list is used. Omit the list or set it to `[]` to disable the inherited hooks. |
+
+The `env` table merges by name, with application values winning. `env_remove`
+removes names from the inherited application configuration's `env` table;
+it does not unset variables from the host or generated launch environment.
+Setting and removing the same variable is invalid. All hooks and the application
+receive the resulting launch environment, not a new environment on resume.
+
+```toml
+[[application_override]]
+key = "lutris:petit-planet"
+pre_command_mode = "append"
+pre_command = [["/home/user/scripts/print-environment.sh", "start"]]
+post_command_mode = "replace" # disables inherited post commands
+prep_command_mode = "append"
+host_gamepads = false
+launch_timeout_secs = 0
+clear = ["profile"]
+env_remove = ["OLD_OPTION"]
+env = { EXAMPLE = "enabled" }
+
+[[application_override.prep_command]]
+do = ["/home/user/scripts/print-environment.sh", "start"]
+undo = ["/home/user/scripts/print-environment.sh", "stop"]
+```
+
+Changes apply after restarting Pyroshine. Title, command and profile overrides
+do not change catalog identity, visibility, scanner discovery or the retained
+scan cache. Shadowing by a manual entry and duplicate shortcut reconciliation
+are decided using the original discovery metadata. Resetting an override means
+removing its table; it does not remove or hide the game. The **Applications**
+page can edit overrides and reset them, including those for missing games.
 
 ## `[library]`
 

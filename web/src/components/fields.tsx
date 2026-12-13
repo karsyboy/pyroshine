@@ -162,6 +162,50 @@ function CommandListEditor({ value, onChange, disabled }: { value: string[][]; o
   );
 }
 
+type PrepCommand = { do: string[]; undo: string[] };
+
+function PrepCommandListEditor({ value, onChange, disabled }: { value: PrepCommand[]; onChange: (value: PrepCommand[]) => void; disabled?: boolean }) {
+  const set = (index: number, phase: keyof PrepCommand, command: string[]) =>
+    onChange(value.map((pair, i) => i === index ? { ...pair, [phase]: command } : pair));
+  const reorder = (index: number, offset: number) => {
+    const next = [...value];
+    [next[index], next[index + offset]] = [next[index + offset], next[index]];
+    onChange(next);
+  };
+  return (
+    <Stack sx={{ gap: 1.5 }}>
+      {value.map((pair, index) => (
+        <Box key={index} sx={{ border: 1, borderColor: "divider", borderRadius: 2, p: 1.5 }}>
+          <Stack direction="row" sx={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", mb: 1 }}>
+            <Typography variant="caption" color="text.secondary">Preparation {index + 1}</Typography>
+            <Stack direction="row">
+              <Button size="small" disabled={disabled || index === 0} onClick={() => reorder(index, -1)}>Move up</Button>
+              <Button size="small" disabled={disabled || index === value.length - 1} onClick={() => reorder(index, 1)}>Move down</Button>
+              <IconButton size="small" aria-label={`Remove preparation ${index + 1}`} disabled={disabled} onClick={() => onChange(value.filter((_, i) => i !== index))}>
+                <Close fontSize="small" />
+              </IconButton>
+            </Stack>
+          </Stack>
+          <Stack sx={{ gap: 2 }}>
+            {(["do", "undo"] as const).map((phase) => (
+              <Box key={phase}>
+                <Stack direction="row" sx={{ alignItems: "center", justifyContent: "space-between" }}>
+                  <Typography variant="body2">{phase === "do" ? "Do" : "Undo"}</Typography>
+                  <Button size="small" disabled={disabled || !(pair[phase]?.length)} onClick={() => set(index, phase, [])}>Clear</Button>
+                </Stack>
+                <CommandEditor value={pair[phase] ?? []} disabled={disabled} label={`Preparation ${index + 1}: ${phase}`} onChange={(command) => set(index, phase, command)} />
+              </Box>
+            ))}
+          </Stack>
+        </Box>
+      ))}
+      <Box>
+        <Button size="small" startIcon={<Add />} disabled={disabled} onClick={() => onChange([...value, { do: [], undo: [] }])}>Add Do / Undo pair</Button>
+      </Box>
+    </Stack>
+  );
+}
+
 function PathListEditor({
   value,
   onChange,
@@ -423,6 +467,13 @@ export function FieldControl(props: ControlProps) {
       );
     case "command_list":
       return <CommandListEditor value={(value as string[][]) ?? []} disabled={disabled} onChange={onChange} />;
+    case "prep_command_list":
+      return (
+        <>
+          <PrepCommandListEditor value={(value as PrepCommand[]) ?? []} disabled={disabled} onChange={onChange} />
+          {error && <FormHelperText error>{error}</FormHelperText>}
+        </>
+      );
     case "path_list":
       return (
         <>
@@ -452,7 +503,7 @@ export function FieldControl(props: ControlProps) {
 /// Label, help and markers for one field, with its control.
 export function FieldRow({ spec, changed, children }: { spec: FieldSpec; changed?: boolean; children: ReactNode }) {
   const inline = spec.kind.type === "bool";
-  const wide = ["command", "command_list", "path_list", "text_list", "environment"].includes(spec.kind.type);
+  const wide = ["command", "command_list", "prep_command_list", "path_list", "text_list", "environment"].includes(spec.kind.type);
   return (
     <Stack
       direction={{ xs: "column", md: inline ? "row" : wide ? "column" : "row" }}

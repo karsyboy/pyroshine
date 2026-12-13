@@ -38,6 +38,8 @@ pub enum ArtworkOrigin {
 	DesktopIcon,
 	/// The `boxart` of a manual `[[application]]` entry.
 	Manual,
+	/// Art explicitly configured for a discovered application.
+	Override,
 	/// A theme icon named like the application (fallback).
 	IconTheme,
 }
@@ -50,6 +52,7 @@ impl ArtworkOrigin {
 			Self::Launcher => "launcher",
 			Self::DesktopIcon => "desktop_icon",
 			Self::Manual => "manual",
+			Self::Override => "override",
 			Self::IconTheme => "icon_theme",
 		}
 	}

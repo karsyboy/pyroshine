@@ -36,8 +36,27 @@ mod user_manager;
 
 pub(crate) use devices::announce as announce_nodes;
 pub(crate) use launcher::{
-	ExitOutcome, LaunchError, LaunchSpec, STOP_DEADLINE, SandboxedApplication, init_pid, is_running, stop_named,
+	ExitOutcome, LaunchError, LaunchSpec, STOP_DEADLINE, SandboxedApplication, StopError, init_pid, is_running,
+	stop_named,
 };
+
+/// Join a stopped host worker without waiting indefinitely on an unresponsive kernel or helper.
+/// Failure is sticky at the lifecycle owner; a timed-out thread may still exist until process exit.
+fn join_host_worker(thread: std::thread::JoinHandle<()>, name: &str) -> bool {
+	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+	while !thread.is_finished() {
+		if std::time::Instant::now() >= deadline {
+			tracing::error!(name, "Sandbox host worker did not stop in time");
+			return false;
+		}
+		std::thread::sleep(std::time::Duration::from_millis(10));
+	}
+	if thread.join().is_err() {
+		tracing::error!(name, "Sandbox host worker panicked");
+		return false;
+	}
+	true
+}
 
 /// The name suffix of the sandbox's pads. The udev rule (`72-pyroshine-isolation.rules`) matches
 /// the input nodes by this name or by the HID device's `phys`: the HID drivers leave `phys` empty
@@ -171,32 +190,37 @@ pub async fn run_test_sandbox(
 	let config = SandboxConfig::default();
 	let inherit = Some("inherit".to_string());
 	let registry_name = format!("test-{session_name}");
-	let application = SandboxedApplication::spawn(LaunchSpec {
-		sandbox: &config,
-		registry_name: &registry_name,
-		name: session_name,
-		session_name,
-		command,
+	let spec = LaunchSpec {
+		sandbox: config,
+		registry_name: registry_name.clone(),
+		name: session_name.to_string(),
+		session_name: session_name.to_string(),
+		command: command.to_vec(),
 		envs: std::env::vars().map(|(key, value)| format!("{key}={value}")).collect(),
 		working_directory: None,
-		pre_commands,
-		post_commands,
-		stdout: &inherit,
-		stderr: &inherit,
+		pre_commands: pre_commands.to_vec(),
+		post_commands: post_commands.to_vec(),
+		prep_commands: Vec::new(),
+		stdout: inherit.clone(),
+		stderr: inherit,
 		host_gamepads,
 		steam_integration,
 		launch_timeout: std::time::Duration::from_millis(200),
 		profile_home: None,
 		seat_input: None,
-	})
-	.await
-	.map_err(|e| tracing::error!("The sandbox did not start: {e:?}"))?;
+	};
+	let application = tokio::select! {
+		result = SandboxedApplication::spawn(spec) => result.map_err(|e| tracing::error!("The sandbox did not start: {e:?}"))?,
+		_ = stop.wait_shutdown_triggered() => return launcher::stop_named(&registry_name).await.map_err(|error| tracing::error!(?error, "Sandbox teardown failed")),
+	};
 	let mut exited = application.exited();
 	tokio::select! {
 		_ = exited.wait_for(Option::is_some) => {},
 		_ = stop.wait_shutdown_triggered() => {},
 	}
-	launcher::stop_named(&registry_name).await
+	launcher::stop_named(&registry_name)
+		.await
+		.map_err(|error| tracing::error!(?error, "Sandbox teardown failed"))
 }
 
 /// The kind of a [`TestGamepad`].

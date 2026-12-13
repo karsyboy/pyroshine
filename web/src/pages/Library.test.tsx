@@ -113,6 +113,16 @@ describe("library page", () => {
     expect(html).toContain("Rescan");
   });
 
+  it("offers discovered override editing without replacing visibility controls", () => {
+    const html = renderToStaticMarkup(<LibraryContent snapshot={snapshot()} onRescan={() => {}} onToggle={() => {}}
+      onOverride={() => {}} overrideKeys={new Set(["steam:620"])} />);
+    expect(html).toContain("Overrides");
+    expect(html).toContain('aria-label="Offer Portal 2 to clients"');
+    expect(html).toContain('aria-label="Offer Portal to clients"');
+    const duplicate = html.split('data-key="desktop:portal.desktop"')[1];
+    expect(duplicate).not.toContain('>Edit<');
+  });
+
   it("shows scan progress and actionable source errors", () => {
     const html = render(
       snapshot({

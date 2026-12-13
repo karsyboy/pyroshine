@@ -2003,7 +2003,11 @@ fn check_frame_limit(report: &mut HealthReport, config: &Config) {
 		|| config
 			.application_scanners
 			.iter()
-			.any(|s| s.frame_limit().frame_limit_method == Some(FrameLimitMethod::Mangohud));
+			.any(|s| s.frame_limit().frame_limit_method == Some(FrameLimitMethod::Mangohud))
+		|| config
+			.application_overrides
+			.iter()
+			.any(|a| a.frame_limit_method == Some(FrameLimitMethod::Mangohud));
 	let mangohud = mangohud_layer_installed();
 	let (supported, message) = support_summary(&config.frame_limit, mangohud);
 	let elapsed = start.elapsed().as_millis() as u64;
@@ -2013,7 +2017,7 @@ fn check_frame_limit(report: &mut HealthReport, config: &Config) {
 		report.add_warn(
 			"Frame limiter",
 			format!(
-				"  {message}\n  An application or scanner selects the MangoHud limiter, which is not installed; \
+				"  {message}\n  An application, override or scanner selects the MangoHud limiter, which is not installed; \
 				 those launches use the Proton limiters."
 			),
 			elapsed,

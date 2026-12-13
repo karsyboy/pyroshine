@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -33,6 +32,7 @@ use self::stream::control::ControlStreamConfig;
 use self::stream::video::VideoStreamConfig;
 
 pub mod application;
+mod application_environment;
 pub mod authorization;
 pub mod browser;
 pub(crate) mod capture;
@@ -53,7 +53,8 @@ pub mod stream;
 ///
 /// The launch itself is owned by the session manager, not the HTTP request:
 /// when this expires the handler stops the session, which cancels the launch
-/// and stops any transient unit systemd already created for it.
+/// and awaits its registered sandbox lifecycle. This is the aggregate launch
+/// wait for HTTP/browser, not the per-command or early-exit timeout.
 pub(crate) const APP_LAUNCH_HTTP_TIMEOUT_SECS: u64 = 60;
 
 /// Fixed name of the application's transient user-systemd unit. Only one
@@ -95,7 +96,8 @@ pub fn application_unit_name() -> &'static str {
 	})
 }
 
-/// Whether this process's application sandbox (see [`application_unit_name`]) still runs.
+/// Whether this process's application lifecycle (see [`application_unit_name`]) is still owned,
+/// including preparation, teardown and failed cleanup.
 pub fn application_running() -> bool {
 	crate::sandbox::is_running(application_unit_name())
 }
@@ -147,6 +149,48 @@ impl SessionKeys {
 	}
 }
 
+/// Additional metadata from the original application launch, used only for
+/// the application environment. It never participates in stream negotiation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchMetadata {
+	/// Catalog key, empty for an application launched without a catalog.
+	pub application_key: String,
+	/// Catalog source (`manual` or the scanner kind); empty for local tools.
+	pub application_source: String,
+	/// Launcher-native ID, empty for manual applications and local tools.
+	pub application_native_id: String,
+	/// Operator-assigned name of the authenticated client, if available.
+	pub client_name: String,
+	/// Requested gamepad mask, in Sunshine's signed 32-bit representation.
+	pub gcmap: i32,
+	/// Client requests only: these do not enable host audio or game optimization.
+	pub host_audio: bool,
+	pub enable_sops: bool,
+	/// Original opaque surround parameters, not used to configure audio.
+	pub surround_params: String,
+	/// Original browser HDR preference before capability-based negotiation.
+	/// Other launch paths use `SessionContext::hdr_mode` (or `hdr`).
+	pub requested_hdr: Option<bool>,
+}
+
+impl LaunchMetadata {
+	/// Copy identity from the same immutable catalog entry as the application.
+	pub(crate) fn set_application(&mut self, entry: &crate::app_scanner::CatalogEntry) {
+		use crate::app_scanner::Origin;
+		self.application_key.clone_from(&entry.key);
+		match &entry.origin {
+			Origin::Manual { .. } => {
+				self.application_source = "manual".into();
+				self.application_native_id.clear();
+			},
+			Origin::Discovered { kind, native_id, .. } => {
+				self.application_source = kind.id().into();
+				self.application_native_id.clone_from(native_id);
+			},
+		}
+	}
+}
+
 /// Context for a session.
 ///
 /// This is created at launch time and contains all the information about the session
@@ -159,6 +203,9 @@ pub struct SessionContext {
 
 	/// ID of the application as reported to the client.
 	pub application_id: i32,
+
+	/// Application and client metadata captured at the original launch.
+	pub launch_metadata: LaunchMetadata,
 
 	/// Resolution of the video stream (width, height).
 	pub resolution: (u32, u32),
@@ -283,8 +330,12 @@ impl SessionBackend for SystemSession {
 		.await
 	}
 
-	async fn launch(&self, session: InitializedSession) -> Result<LaunchedSession, SessionFailure> {
-		session.launch(&self.frame_limit, &self.sandbox).await
+	async fn launch(
+		&self,
+		session: InitializedSession,
+		launch_stop: ShutdownManager<SessionShutdownReason>,
+	) -> Result<LaunchedSession, SessionFailure> {
+		session.launch(&self.frame_limit, &self.sandbox, launch_stop).await
 	}
 
 	async fn start(
@@ -354,7 +405,7 @@ impl SessionBackend for SystemSession {
 		Ok(())
 	}
 
-	async fn stop_application(&self, unit_name: &str) -> Result<(), ()> {
+	async fn stop_application(&self, unit_name: &str) -> Result<(), crate::sandbox::StopError> {
 		application::stop_application_unit(unit_name).await
 	}
 
@@ -497,6 +548,7 @@ impl InitializedSession {
 		self,
 		frame_limit: &frame_limit::FrameLimitConfig,
 		sandbox: &crate::sandbox::SandboxConfig,
+		launch_stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<LaunchedSession, SessionFailure> {
 		let Self {
 			seat_input,
@@ -511,10 +563,13 @@ impl InitializedSession {
 		} = self;
 
 		// Waiting for capture readiness blocks; keep it off the runtime workers.
-		// A cancelled launch drops the result, and the capture thread exits on
-		// the session stop that cancelled it.
-		let capture = tokio::task::spawn_blocking(move || capture.launch())
+		// No application or host command is owned yet, so a cancelled launch can
+		// stop waiting here: it drops the result, and the capture thread exits on
+		// the session stop that follows the launch handback.
+		let capture = launch_stop
+			.wrap_cancel(tokio::task::spawn_blocking(move || capture.launch()))
 			.await
+			.map_err(|_| SessionFailure::cancelled())?
 			.map_err(|e| {
 				tracing::error!("Capture launch task failed: {e}");
 				SessionFailure::see_log("capture_start_failed", "The capture backend failed to start.")
@@ -544,37 +599,48 @@ impl InitializedSession {
 			});
 		};
 		let pulse_socket_path = audio.pulse_socket_path.clone();
+		let extra_env = application_environment::snapshot(&context, capabilities.hdr());
 
-		let application = Application::spawn(
-			context.application.clone(),
-			ApplicationContext {
-				seat_input,
-				unit_name: application_unit_name().to_string(),
-				session_name: pulse_runtime_subdir().to_string(),
-				sandbox: sandbox.clone(),
-				pulse_socket_path,
-				xdisplay: display.xdisplay,
-				wayland_display: display.wayland_display.clone(),
-				// Keep HDR-capable application paths enabled so a later reconnect can
-				// switch SDR/HDR without relaunching the application.
-				hdr: capabilities.hdr(),
-				// Fixed for the application's lifetime: a resume at another frame
-				// rate keeps the limit the launching stream set.
-				frame_limit: frame_limit::resolve(frame_limit, &context.application.frame_limit, context.refresh_rate),
-				// Populate extra_env with width, height and refreshrate values of the client for e.g. scripting
-				extra_env: HashMap::from([
-					("MOONSHINE_CLIENT_WIDTH".to_string(), context.resolution.0.to_string()),
-					("MOONSHINE_CLIENT_HEIGHT".to_string(), context.resolution.1.to_string()),
-					(
-						"MOONSHINE_CLIENT_FRAMERATE".to_string(),
-						context.refresh_rate.to_string(),
+		if launch_stop.is_shutdown_triggered() {
+			return Err(SessionFailure::cancelled());
+		}
+		let application = launch_stop
+			.wrap_cancel(Application::spawn(
+				context.application.clone(),
+				ApplicationContext {
+					seat_input,
+					unit_name: application_unit_name().to_string(),
+					session_name: pulse_runtime_subdir().to_string(),
+					sandbox: sandbox.clone(),
+					pulse_socket_path,
+					xdisplay: display.xdisplay,
+					wayland_display: display.wayland_display.clone(),
+					// Keep HDR-capable application paths enabled so a later reconnect can
+					// switch SDR/HDR without relaunching the application.
+					hdr: capabilities.hdr(),
+					// Fixed for the application's lifetime: a resume at another frame
+					// rate keeps the limit the launching stream set.
+					frame_limit: frame_limit::resolve(
+						frame_limit,
+						&context.application.frame_limit,
+						context.refresh_rate,
 					),
-				]),
+					extra_env,
+				},
+				stop,
+				cause,
+			))
+			.await;
+		let application = match application {
+			Ok(result) => result?,
+			Err(_) => {
+				// Dropping Application::spawn requests cancellation of its registered owner.
+				// Await it *here*, while capture, audio and control are still owned by this
+				// future. The manager joins the sticky result again before allowing Idle.
+				let _ = application::stop_application_unit(application_unit_name()).await;
+				return Err(SessionFailure::cancelled());
 			},
-			stop,
-			cause,
-		)
-		.await?;
+		};
 
 		Ok(LaunchedSession {
 			context,

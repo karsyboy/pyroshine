@@ -962,6 +962,8 @@ pub enum FieldKind {
 	},
 	/// A list of argument vectors (pre/post hooks).
 	CommandList,
+	/// Ordered pairs of Do and Undo argument vectors.
+	PrepCommandList,
 	/// A list of paths.
 	PathList {
 		expands: bool,

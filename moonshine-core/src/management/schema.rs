@@ -10,6 +10,7 @@
 use moonshine_management::dto::{ChoiceOption, ConfigSchema, FieldKind, FieldSpec, ScannerVariant, SchemaSection};
 use serde::Serialize;
 
+use crate::app_scanner::overrides::HookMode;
 use crate::session::application::SessionMode;
 use crate::session::compositor::{CaptureMode, VirtualConnectorStrategy, VrrCapture};
 use crate::session::frame_limit::{FrameLimitMethod, FrameLimitMode};
@@ -22,6 +23,7 @@ use crate::session::stream::video::{
 /// Paths of the list settings edited as structured entries.
 pub(crate) const APPLICATIONS: &str = "application";
 pub(crate) const SCANNERS: &str = "application_scanner";
+pub(crate) const OVERRIDES: &str = "application_override";
 
 fn section(id: &str, title: &str, description: &str) -> SchemaSection {
 	SchemaSection {
@@ -337,6 +339,15 @@ fn launch_fields(section: &str, scanner: bool) -> Vec<FieldSpec> {
 		.advanced()
 		.0,
 		Field::new(
+			"prep_command",
+			section,
+			"Preparation (Do / Undo)",
+			"Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
+			FieldKind::PrepCommandList,
+		)
+		.advanced()
+		.0,
+		Field::new(
 			"stdout",
 			section,
 			"Standard output",
@@ -499,6 +510,98 @@ fn application_fields() -> Vec<FieldSpec> {
 			"Host controllers",
 			"Also give the application the computer's own controllers, besides the stream's gamepads. Off: the sandbox shows it only the stream's gamepads.",
 			FieldKind::Bool,
+		)
+		.advanced()
+		.0,
+	);
+	fields
+}
+
+fn hook_mode(mode: HookMode) -> (&'static str, &'static str) {
+	match mode {
+		HookMode::Inherit => ("Inherit", "Use the scanner's hooks."),
+		HookMode::Append => ("Append", "Combine scanner and application hooks in lifecycle order."),
+		HookMode::Replace => ("Replace", "Use only application hooks; an empty list disables them."),
+	}
+}
+
+fn override_fields() -> Vec<FieldSpec> {
+	let section = "applications";
+	let mut fields = vec![
+		Field::new(
+			"key",
+			section,
+			"Catalog key",
+			"Exact discovered catalog key, not the displayed title or a shortcut alias.",
+			text(false, Some("lutris:petit-planet"), &[]),
+		)
+		.required()
+		.0,
+	];
+	for mut field in application_fields() {
+		field.required = false;
+		field.kind = match field.kind {
+			FieldKind::Text {
+				placeholder,
+				suggestions,
+				..
+			} => FieldKind::Text {
+				optional: true,
+				placeholder,
+				suggestions,
+			},
+			kind => optional(kind, "Inherit"),
+		};
+		if field.path == "title" {
+			field.help = "Override the displayed name without changing the catalog key or Moonlight ID.".into();
+		}
+		if field.path == "profile" {
+			field.help =
+				"Override the launch profile without changing discovery. Clear it to use the normal home.".into();
+		}
+		let mode = match field.path.as_str() {
+			"pre_command" => Some(("pre_command_mode", "Before launch policy")),
+			"post_command" => Some(("post_command_mode", "After session policy")),
+			"prep_command" => Some(("prep_command_mode", "Preparation policy")),
+			_ => None,
+		};
+		if let Some((path, label)) = mode {
+			fields.push(
+				Field::new(
+					path,
+					section,
+					label,
+					"How these hooks combine with inherited hooks.",
+					choices(&[HookMode::Inherit, HookMode::Append, HookMode::Replace], hook_mode),
+				)
+				.advanced()
+				.0,
+			);
+		}
+		fields.push(field);
+	}
+	fields.push(
+		Field::new(
+			"clear",
+			section,
+			"Clear optional settings",
+			"Explicitly remove inherited optional values. A field cannot be set and cleared together.",
+			FieldKind::TextList {
+				placeholder: Some("profile".into()),
+			},
+		)
+		.advanced()
+		.0,
+	);
+	fields.push(
+		Field::new(
+			"env_remove",
+			section,
+			"Remove inherited environment variables",
+			"Names to remove from the inherited application env table, not from the host or generated environment.",
+			FieldKind::TextList {
+				placeholder: Some("VARIABLE".into()),
+			},
 		)
 		.advanced()
 		.0,
@@ -1339,6 +1442,13 @@ pub(crate) fn config_schema() -> ConfigSchema {
 			},
 		),
 		Field::new(
+			OVERRIDES,
+			"applications",
+			"Discovered application overrides",
+			"Sparse overrides by catalog key. Omitted values inherit; changes take effect after restart.",
+			FieldKind::Applications { item: override_fields() },
+		),
+		Field::new(
 			SCANNERS,
 			"scanners",
 			"Scanners",
@@ -1415,6 +1525,7 @@ pub(crate) mod tests {
 		let launch = json!({
 			"pre_command": [["/usr/bin/true"]],
 			"post_command": [["/usr/bin/true"]],
+			"prep_command": [{"do": ["/usr/bin/true"], "undo": []}],
 			"stdout": "journal",
 			"stderr": "journal",
 			"launch_timeout_secs": 5,
@@ -1434,6 +1545,13 @@ pub(crate) mod tests {
 			"host_gamepads": true,
 		});
 		merge(&mut application, &launch);
+		let mut application_override = application.clone();
+		application_override["key"] = json!("lutris:game");
+		application_override["pre_command_mode"] = json!("append");
+		application_override["post_command_mode"] = json!("replace");
+		application_override["prep_command_mode"] = json!("append");
+		application_override["env_remove"] = json!(["OLD_SETTING"]);
+		config[OVERRIDES] = json!([application_override, {"key": "steam:620", "clear": ["profile"]}]);
 		config["application"] = json!([application]);
 		let scanners = [
 			json!({"type": "steam", "library": "~/.steam", "command": ["steam"]}),
@@ -1467,7 +1585,7 @@ pub(crate) mod tests {
 
 	fn leaves(value: &Value, prefix: &str, out: &mut BTreeSet<String>) {
 		match value {
-			Value::Object(map) if prefix != APPLICATIONS && prefix != SCANNERS => {
+			Value::Object(map) if prefix != APPLICATIONS && prefix != SCANNERS && prefix != OVERRIDES => {
 				for (key, value) in map {
 					let path = if prefix.is_empty() {
 						key.clone()
@@ -1505,6 +1623,12 @@ pub(crate) mod tests {
 			panic!("applications are structured");
 		};
 		assert_eq!(paths(item), keys(&config[APPLICATIONS][0]), "application settings");
+
+		let FieldKind::Applications { item } = &field(OVERRIDES).kind else {
+			panic!("overrides are structured");
+		};
+		let override_settings: BTreeSet<_> = config[OVERRIDES].as_array().unwrap().iter().flat_map(keys).collect();
+		assert_eq!(paths(item), override_settings, "application override settings");
 
 		let FieldKind::Scanners { variants } = &field(SCANNERS).kind else {
 			panic!("scanners are structured");

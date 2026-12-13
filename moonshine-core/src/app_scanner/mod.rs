@@ -37,6 +37,7 @@ pub mod heroic;
 pub(crate) mod icons;
 pub(crate) mod identity;
 pub mod lutris;
+pub mod overrides;
 pub mod service;
 pub mod steam;
 pub(crate) mod watch;
@@ -162,6 +163,19 @@ impl ApplicationScannerConfig {
 			Self::Epic(config) => &config.frame_limit,
 			Self::Bottles(config) => &config.frame_limit,
 			Self::Faugus(config) => &config.frame_limit,
+		}
+	}
+
+	/// Paired preparation commands applied to every discovered application.
+	pub fn prep_commands(&self) -> &[crate::session::application::PrepCommand] {
+		match self {
+			Self::Steam(config) => &config.prep_command,
+			Self::Desktop(config) => &config.prep_command,
+			Self::Lutris(config) => &config.prep_command,
+			Self::Heroic(config) => &config.prep_command,
+			Self::Epic(config) => &config.prep_command,
+			Self::Bottles(config) => &config.prep_command,
+			Self::Faugus(config) => &config.prep_command,
 		}
 	}
 

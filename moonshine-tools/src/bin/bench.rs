@@ -1266,6 +1266,7 @@ async fn run_benchmark(
 	let session_ctx = SessionContext {
 		application: app_config,
 		application_id: 1,
+		launch_metadata: Default::default(),
 		resolution: (width, height),
 		refresh_rate: target_fps,
 		keys: SessionKeys::Keys(SessionKeyData::new(
