@@ -79,7 +79,7 @@ impl AudioEncoder {
 	pub fn spawn(
 		sample_rate: u32,
 		context: AudioStreamContext,
-		frame_rx: crossbeam_channel::Receiver<AudioFrame>,
+		frame_rx: super::AudioFrameReceiver,
 		frame_recycle_tx: crossbeam_channel::Sender<AudioFrame>,
 		keys_rx: SessionKeysReceiver,
 		packet_tx: mpsc::Sender<AudioPacketMessage>,
@@ -109,7 +109,7 @@ impl AudioEncoder {
 	pub fn spawn_with_direct(
 		sample_rate: u32,
 		context: AudioStreamContext,
-		frame_rx: crossbeam_channel::Receiver<AudioFrame>,
+		frame_rx: super::AudioFrameReceiver,
 		frame_recycle_tx: crossbeam_channel::Sender<AudioFrame>,
 		keys_rx: SessionKeysReceiver,
 		packet_tx: mpsc::Sender<AudioPacketMessage>,
@@ -210,7 +210,7 @@ impl AudioEncoderInner {
 		self,
 		sample_rate: u32,
 		packet_duration_ms: u32,
-		frame_rx: crossbeam_channel::Receiver<AudioFrame>,
+		frame_rx: super::AudioFrameReceiver,
 		frame_recycle_tx: crossbeam_channel::Sender<AudioFrame>,
 		mut encoder: opus::MSEncoder,
 		keys_rx: SessionKeysReceiver,
@@ -529,7 +529,7 @@ mod tests {
 			RemoteInputKeyId::new(1),
 		));
 		let (_keys_tx, keys_rx) = tokio::sync::watch::channel(keys);
-		let (frames, frame_rx) = crossbeam_channel::bounded(16);
+		let (frames, frame_rx) = super::super::audio_frame_channel(16);
 		let (recycle, recycled) = crossbeam_channel::bounded(16);
 		let (packets, mut packet_rx) = mpsc::channel(32);
 		let (_commands, command_rx) = crossbeam_channel::unbounded();
@@ -599,7 +599,7 @@ mod tests {
 			RemoteInputKeyId::new(1),
 		));
 		let (_keys_tx, keys_rx) = tokio::sync::watch::channel(initial);
-		let (frames, frame_rx) = crossbeam_channel::bounded(16);
+		let (frames, frame_rx) = super::super::audio_frame_channel(16);
 		let (recycle, _recycle_rx) = crossbeam_channel::bounded(16);
 		let (packets, mut packet_rx) = mpsc::channel(32);
 		let (commands, command_rx) = crossbeam_channel::unbounded();
@@ -683,7 +683,7 @@ mod tests {
 			RemoteInputKeyId::new(1),
 		));
 		let (keys_tx, keys_rx) = tokio::sync::watch::channel(initial.clone());
-		let (frames, frame_rx) = crossbeam_channel::bounded(16);
+		let (frames, frame_rx) = super::super::audio_frame_channel(16);
 		let (recycle, _recycle_rx) = crossbeam_channel::bounded(16);
 		let (packets, mut packet_rx) = mpsc::channel(32);
 		let (commands, command_rx) = crossbeam_channel::unbounded();

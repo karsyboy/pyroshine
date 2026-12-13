@@ -227,7 +227,7 @@ pub(crate) struct PulseServer {
 	clock: super::interval_timer::IntervalTimer,
 	clock_rate_hz: u32,
 
-	frame_tx: crossbeam_channel::Sender<AudioFrame>,
+	frame_tx: super::AudioFrameSender,
 	frame_recycle_rx: crossbeam_channel::Receiver<AudioFrame>,
 	spare_frame: Option<AudioFrame>,
 	/// Reusable scratch list of client tokens flushed each audio clock tick.
@@ -244,6 +244,34 @@ pub(crate) struct PulseServer {
 	microphone_tick: Vec<f32>,
 
 	epoch: time::Instant,
+}
+
+/// Serialize a PulseAudio `Command::Request` directly into `outgoing` via a
+/// stack buffer instead of `pulse::write_command_message`'s `Cursor<Vec<u8>>`,
+/// eliminating per-tick `malloc`/`realloc`/`free` churn at 200 Hz.
+fn write_request_message(
+	outgoing: &mut BytesMut,
+	channel: u32,
+	length: u32,
+	protocol_version: u16,
+) -> Result<(), pulse::ProtocolError> {
+	let mut payload = [0u8; 64];
+	let mut cursor = Cursor::new(&mut payload[..]);
+	pulse::Command::Request(pulse::Request { channel, length }).write_tag_prefixed(
+		u32::MAX,
+		&mut cursor,
+		protocol_version,
+	)?;
+	let payload_len = cursor.position() as usize;
+	let desc = pulse::Descriptor {
+		length: payload_len as u32,
+		channel: u32::MAX,
+		offset: 0,
+		flags: pulse::DescriptorFlags::empty(),
+	};
+	pulse::write_descriptor(&mut ClientWriter(outgoing), &desc)?;
+	outgoing.extend_from_slice(&payload[..payload_len]);
+	Ok(())
 }
 
 /// Mirrors `pa_memblockq_pop_missing`.
@@ -316,7 +344,7 @@ impl PulseServer {
 		_socket_path: PathBuf,
 		channels: u8,
 		packet_duration_ms: u32,
-		frame_tx: crossbeam_channel::Sender<AudioFrame>,
+		frame_tx: super::AudioFrameSender,
 		frame_recycle_rx: crossbeam_channel::Receiver<AudioFrame>,
 		stop: ShutdownManager<SessionShutdownReason>,
 		reconfigure_rx: crossbeam_channel::Receiver<PulseReconfigure>,
@@ -975,15 +1003,7 @@ impl PulseServer {
 					let in_prebuf = matches!(stream.state, StreamState::Prebuffering(_));
 					let req = pop_missing(&mut stream.missing, &mut stream.requested, min_req, in_prebuf);
 					if req > 0 {
-						pulse::write_command_message(
-							&mut ClientWriter(&mut client.outgoing),
-							u32::MAX,
-							&pulse::Command::Request(pulse::Request {
-								channel: *id,
-								length: req as u32,
-							}),
-							client.protocol_version,
-						)?;
+						write_request_message(&mut client.outgoing, *id, req as u32, client.protocol_version)?;
 					}
 				}
 			}
@@ -1065,7 +1085,7 @@ mod epoch_tests {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("native");
 		let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-		let (frame_tx, frame_rx) = crossbeam_channel::bounded(3);
+		let (frame_tx, frame_rx) = super::super::audio_frame_channel(3);
 		let (_recycle_tx, recycle_rx) = crossbeam_channel::bounded(3);
 		let (commands, command_rx) = crossbeam_channel::unbounded();
 		let stop = ShutdownManager::new();
@@ -1146,7 +1166,7 @@ mod receive_tests {
 	struct Server {
 		_dir: tempfile::TempDir,
 		path: PathBuf,
-		frames: crossbeam_channel::Receiver<AudioFrame>,
+		frames: super::super::AudioFrameReceiver,
 		_recycle: crossbeam_channel::Sender<AudioFrame>,
 		commands: crossbeam_channel::Sender<PulseReconfigure>,
 		stop: ShutdownManager<SessionShutdownReason>,
@@ -1158,7 +1178,7 @@ mod receive_tests {
 			let dir = tempfile::tempdir().unwrap();
 			let path = dir.path().join("native");
 			let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-			let (frame_tx, frames) = crossbeam_channel::bounded(3);
+			let (frame_tx, frames) = super::super::audio_frame_channel(3);
 			let (recycle, recycle_rx) = crossbeam_channel::bounded(3);
 			let (commands, command_rx) = crossbeam_channel::unbounded();
 			let stop = ShutdownManager::new();
@@ -1535,7 +1555,7 @@ mod receive_tests {
 			}
 		});
 
-		let audible = |generation: u64, frames: crossbeam_channel::Receiver<AudioFrame>| {
+		let audible = |generation: u64, frames: super::super::AudioFrameReceiver| {
 			let deadline = time::Instant::now() + time::Duration::from_secs(1);
 			while let Some(left) = deadline.checked_duration_since(time::Instant::now()) {
 				match frames.recv_timeout(left) {
@@ -1876,7 +1896,7 @@ mod receive_tests {
 			let dir = tempfile::tempdir().unwrap();
 			let path = dir.path().join("native");
 			let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-			let (frame_tx, frames) = crossbeam_channel::bounded(3);
+			let (frame_tx, frames) = super::super::audio_frame_channel(3);
 			let (_recycle, recycle_rx) = crossbeam_channel::bounded(3);
 			let (_commands, command_rx) = crossbeam_channel::unbounded();
 			let stop = ShutdownManager::new();
@@ -2005,7 +2025,7 @@ mod receive_tests {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("native");
 		let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-		let (frame_tx, frames) = crossbeam_channel::bounded(3);
+		let (frame_tx, frames) = super::super::audio_frame_channel(3);
 		let (_recycle, recycle_rx) = crossbeam_channel::bounded(3);
 		let (_commands, command_rx) = crossbeam_channel::unbounded();
 		let stop = ShutdownManager::new();
@@ -2187,5 +2207,24 @@ mod receive_tests {
 
 		assert!(server.stop().await, "stop after the clients");
 		drain.join().unwrap();
+	}
+
+	#[test]
+	fn write_request_message_matches_reference() {
+		for version in [16u16, 26, 30, pulse::MAX_VERSION] {
+			for (channel, length) in [(0u32, 1920u32), (1, 3840), (7, 65536)] {
+				let mut expected = BytesMut::new();
+				pulse::write_command_message(
+					&mut ClientWriter(&mut expected),
+					u32::MAX,
+					&pulse::Command::Request(pulse::Request { channel, length }),
+					version,
+				)
+				.unwrap();
+				let mut actual = BytesMut::new();
+				write_request_message(&mut actual, channel, length, version).unwrap();
+				assert_eq!(actual, expected, "version={version} channel={channel} length={length}");
+			}
+		}
 	}
 }

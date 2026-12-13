@@ -1,5 +1,8 @@
+use std::collections::VecDeque;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
@@ -13,7 +16,166 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 
 use self::encoder::AudioEncoder;
-use self::pulse_server::{CAPTURE_SAMPLE_RATE, PulseServer};
+use self::pulse_server::{AudioFrame, CAPTURE_SAMPLE_RATE, PulseServer};
+
+/// Bounded `AudioFrame` queue backed by a plain `Mutex` + `Condvar` (no
+/// `crossbeam_channel` spin-backoff / `sched_yield` loop). At 200 Hz (5 ms
+/// audio ticks), `audio-encode` sleeps directly in futex wait between frames
+/// instead of spinning in `Backoff::snooze` and contending on scheduler locks.
+struct AudioFrameQueueInner {
+	buf: VecDeque<AudioFrame>,
+	capacity: usize,
+	senders: usize,
+	receivers: usize,
+}
+
+pub(crate) struct AudioFrameSender {
+	shared: Arc<(Mutex<AudioFrameQueueInner>, Condvar)>,
+}
+
+pub(crate) struct AudioFrameReceiver {
+	shared: Arc<(Mutex<AudioFrameQueueInner>, Condvar)>,
+}
+
+pub(crate) fn audio_frame_channel(capacity: usize) -> (AudioFrameSender, AudioFrameReceiver) {
+	let shared = Arc::new((
+		Mutex::new(AudioFrameQueueInner {
+			buf: VecDeque::with_capacity(capacity),
+			capacity,
+			senders: 1,
+			receivers: 1,
+		}),
+		Condvar::new(),
+	));
+	(
+		AudioFrameSender {
+			shared: Arc::clone(&shared),
+		},
+		AudioFrameReceiver { shared },
+	)
+}
+
+impl Clone for AudioFrameSender {
+	fn clone(&self) -> Self {
+		self.shared.0.lock().unwrap().senders += 1;
+		Self {
+			shared: Arc::clone(&self.shared),
+		}
+	}
+}
+
+impl Drop for AudioFrameSender {
+	fn drop(&mut self) {
+		let notify = {
+			let mut inner = self.shared.0.lock().unwrap();
+			inner.senders -= 1;
+			inner.senders == 0
+		};
+		if notify {
+			self.shared.1.notify_all();
+		}
+	}
+}
+
+impl Clone for AudioFrameReceiver {
+	fn clone(&self) -> Self {
+		self.shared.0.lock().unwrap().receivers += 1;
+		Self {
+			shared: Arc::clone(&self.shared),
+		}
+	}
+}
+
+impl Drop for AudioFrameReceiver {
+	fn drop(&mut self) {
+		let notify = {
+			let mut inner = self.shared.0.lock().unwrap();
+			inner.receivers -= 1;
+			inner.receivers == 0
+		};
+		if notify {
+			self.shared.1.notify_all();
+		}
+	}
+}
+
+impl AudioFrameSender {
+	pub(crate) fn try_send(&self, frame: AudioFrame) -> Result<(), crossbeam_channel::TrySendError<AudioFrame>> {
+		let mut inner = self.shared.0.lock().unwrap();
+		if inner.receivers == 0 {
+			return Err(crossbeam_channel::TrySendError::Disconnected(frame));
+		}
+		if inner.buf.len() >= inner.capacity {
+			return Err(crossbeam_channel::TrySendError::Full(frame));
+		}
+		inner.buf.push_back(frame);
+		drop(inner);
+		self.shared.1.notify_one();
+		Ok(())
+	}
+
+	#[cfg(test)]
+	pub(crate) fn send(&self, frame: AudioFrame) -> Result<(), crossbeam_channel::SendError<AudioFrame>> {
+		let mut inner = self.shared.0.lock().unwrap();
+		loop {
+			if inner.receivers == 0 {
+				return Err(crossbeam_channel::SendError(frame));
+			}
+			if inner.buf.len() < inner.capacity {
+				inner.buf.push_back(frame);
+				drop(inner);
+				self.shared.1.notify_one();
+				return Ok(());
+			}
+			inner = self.shared.1.wait(inner).unwrap();
+		}
+	}
+}
+
+impl AudioFrameReceiver {
+	pub(crate) fn try_recv(&self) -> Result<AudioFrame, crossbeam_channel::TryRecvError> {
+		let mut inner = self.shared.0.lock().unwrap();
+		if let Some(frame) = inner.buf.pop_front() {
+			drop(inner);
+			self.shared.1.notify_one();
+			return Ok(frame);
+		}
+		if inner.senders == 0 {
+			Err(crossbeam_channel::TryRecvError::Disconnected)
+		} else {
+			Err(crossbeam_channel::TryRecvError::Empty)
+		}
+	}
+
+	pub(crate) fn recv_timeout(&self, timeout: Duration) -> Result<AudioFrame, crossbeam_channel::RecvTimeoutError> {
+		let mut inner = self.shared.0.lock().unwrap();
+		if let Some(frame) = inner.buf.pop_front() {
+			drop(inner);
+			self.shared.1.notify_one();
+			return Ok(frame);
+		}
+		if inner.senders == 0 {
+			return Err(crossbeam_channel::RecvTimeoutError::Disconnected);
+		}
+		let deadline = Instant::now() + timeout;
+		loop {
+			let remaining = deadline.saturating_duration_since(Instant::now());
+			if remaining.is_zero() {
+				return Err(crossbeam_channel::RecvTimeoutError::Timeout);
+			}
+			let (next, _) = self.shared.1.wait_timeout(inner, remaining).unwrap();
+			inner = next;
+			if let Some(frame) = inner.buf.pop_front() {
+				drop(inner);
+				self.shared.1.notify_one();
+				return Ok(frame);
+			}
+			if inner.senders == 0 {
+				return Err(crossbeam_channel::RecvTimeoutError::Disconnected);
+			}
+		}
+	}
+}
 
 mod buffer;
 mod desktop;
@@ -683,7 +845,7 @@ impl AudioStream {
 		}
 
 		// Create frame channels for PulseServer and encoder communication.
-		let (frame_tx, frame_rx) = crossbeam_channel::bounded(3);
+		let (frame_tx, frame_rx) = audio_frame_channel(3);
 		let (frame_recycle_tx, frame_recycle_rx) = crossbeam_channel::bounded(3);
 
 		// Spawn the audio source immediately (no gating — no network impact).
