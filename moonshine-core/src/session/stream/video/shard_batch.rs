@@ -696,9 +696,50 @@ impl ShardBuf {
 		debug_assert!(shard_count <= super::packetizer::MAX_SHARDS);
 		let data_size = stride - prefix;
 		let (data, parity) = block.split_at_mut(data_shards * stride);
-		let (first, rest) = data.split_at(stride);
 		let rows = shard_count - data_shards;
 		let inverse = &*INVERSE;
+
+		#[cfg(target_arch = "x86_64")]
+		let use_avx512 = is_x86_feature_detected!("avx512f")
+			&& is_x86_feature_detected!("avx512bw")
+			&& is_x86_feature_detected!("gfni");
+		#[cfg(not(target_arch = "x86_64"))]
+		let use_avx512 = false;
+
+		if use_avx512 {
+			#[cfg(target_arch = "x86_64")]
+			{
+				let group_rows = 4;
+				let group_size = group_rows * stride;
+				let group = |(index, slots): (usize, &mut [u8])| {
+					let row = index * group_rows;
+					// SAFETY: `use_avx512` checked AVX-512F, AVX-512BW, and GFNI above.
+					unsafe {
+						match slots.len() / stride {
+							4 => parity_group::<4>(data, slots, stride, prefix, rows, row, inverse),
+							3 => parity_group::<3>(data, slots, stride, prefix, rows, row, inverse),
+							2 => parity_group::<2>(data, slots, stride, prefix, rows, row, inverse),
+							_ => parity_group::<1>(data, slots, stride, prefix, rows, row, inverse),
+						}
+					}
+				};
+				if let RowSchedule::Parallel(pool) = schedule
+					&& rows > group_rows
+					&& rows * data_shards * data_size > PARALLEL_PARITY_BYTES
+				{
+					let mut parallel = || parity.par_chunks_mut(group_size).enumerate().for_each(group);
+					match pool {
+						Some(pool) => pool.install(parallel),
+						None => parallel(),
+					}
+				} else {
+					parity.chunks_mut(group_size).enumerate().for_each(group);
+				}
+			}
+			return;
+		}
+
+		let (first, rest) = data.split_at(stride);
 		let (mul, mul_xor) = galois::detect_mul_slice();
 		let encode = |(row, slot): (usize, &mut [u8])| {
 			let output = &mut slot[prefix..];
@@ -715,51 +756,17 @@ impl ShardBuf {
 				mul_xor(inverse[column ^ row], &input[prefix..], output);
 			}
 		};
-
-		// The common 1408-byte payload is eleven complete 128-byte tiles.
-		// Keep a short final group on the same vector path as the full groups.
-		#[cfg(not(target_arch = "x86_64"))]
-		let group_rows = 1;
-		#[cfg(target_arch = "x86_64")]
-		let group_rows = if rows >= 4
-			&& data_size.is_multiple_of(128)
-			&& is_x86_feature_detected!("avx512f")
-			&& is_x86_feature_detected!("avx512bw")
-			&& is_x86_feature_detected!("gfni")
-		{
-			4
-		} else {
-			1
-		};
-		let group_size = group_rows * stride;
-		let group = |(index, slots): (usize, &mut [u8])| {
-			let row = index * group_rows;
-			#[cfg(target_arch = "x86_64")]
-			if group_rows == 4 {
-				// SAFETY: the group size above requires all three CPU features.
-				unsafe {
-					match slots.len() / stride {
-						4 => parity_group::<4>(data, slots, stride, prefix, rows, row, inverse),
-						3 => parity_group::<3>(data, slots, stride, prefix, rows, row, inverse),
-						2 => parity_group::<2>(data, slots, stride, prefix, rows, row, inverse),
-						_ => parity_group::<1>(data, slots, stride, prefix, rows, row, inverse),
-					}
-				}
-				return;
-			}
-			encode((row, slots));
-		};
 		if let RowSchedule::Parallel(pool) = schedule
-			&& rows > group_rows
+			&& rows > 1
 			&& rows * data_shards * data_size > PARALLEL_PARITY_BYTES
 		{
-			let mut parallel = || parity.par_chunks_mut(group_size).enumerate().for_each(group);
+			let mut parallel = || parity.par_chunks_mut(stride).enumerate().for_each(encode);
 			match pool {
 				Some(pool) => pool.install(parallel),
 				None => parallel(),
 			}
 		} else {
-			parity.chunks_mut(group_size).enumerate().for_each(group);
+			parity.chunks_mut(stride).enumerate().for_each(encode);
 		}
 	}
 
@@ -793,7 +800,9 @@ impl ShardBuf {
 }
 
 /// Up to four independent Cauchy rows share the same input loads. Accumulate
-/// 128 bytes per row in registers and write each output byte just once.
+/// 128 bytes per row in registers and write each output byte just once, with
+/// AVX-512BW masked loads/stores for any trailing bytes `< 128` (including
+/// encrypted 1,376-byte shards).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,gfni")]
 unsafe fn parity_group<const N: usize>(
@@ -808,7 +817,10 @@ unsafe fn parity_group<const N: usize>(
 	use fec_rs::galois::GFNI_TABLE;
 	use std::arch::x86_64::*;
 
-	for offset in (prefix..stride).step_by(128) {
+	let data_size = stride - prefix;
+	let full_end = prefix + (data_size & !127);
+
+	for offset in (prefix..full_end).step_by(128) {
 		let mut acc = [[_mm512_setzero_si512(); 2]; N];
 		for (column, shard) in (rows..).zip(data.chunks_exact(stride)) {
 			let chunk = &shard[offset..offset + 128];
@@ -833,6 +845,76 @@ unsafe fn parity_group<const N: usize>(
 				_mm512_storeu_si512(chunk.as_mut_ptr().cast(), lo);
 				_mm512_storeu_si512(chunk.as_mut_ptr().add(64).cast(), hi);
 			}
+		}
+	}
+
+	let rem = stride - full_end;
+	if rem >= 64 {
+		let hi_rem = rem - 64;
+		if hi_rem == 0 {
+			let mut acc = [_mm512_setzero_si512(); N];
+			for (column, shard) in (rows..).zip(data.chunks_exact(stride)) {
+				let chunk = &shard[full_end..stride];
+				// SAFETY: `rem == 64`, so `chunk` covers the full 64-byte load.
+				let lo = unsafe { _mm512_loadu_si512(chunk.as_ptr().cast()) };
+				for (i, dst) in acc.iter_mut().enumerate() {
+					let coefficient = inverse[column ^ (first_row + i)];
+					let matrix = _mm512_set1_epi64(GFNI_TABLE[coefficient as usize] as i64);
+					*dst = _mm512_xor_si512(*dst, _mm512_gf2p8affine_epi64_epi8::<0>(lo, matrix));
+				}
+			}
+			for (shard, lo) in output.chunks_exact_mut(stride).zip(acc) {
+				let chunk = &mut shard[full_end..stride];
+				// SAFETY: `rem == 64`, so `chunk` covers the full 64-byte store.
+				unsafe { _mm512_storeu_si512(chunk.as_mut_ptr().cast(), lo) };
+			}
+		} else {
+			let hi_mask = (1u64 << hi_rem) - 1;
+			let mut acc = [[_mm512_setzero_si512(); 2]; N];
+			for (column, shard) in (rows..).zip(data.chunks_exact(stride)) {
+				let chunk = &shard[full_end..stride];
+				// SAFETY: `chunk` has `64 + hi_rem` valid bytes; `hi_mask` restricts
+				// the second masked load strictly to the remaining `hi_rem` bytes.
+				let (lo, hi) = unsafe {
+					(
+						_mm512_loadu_si512(chunk.as_ptr().cast()),
+						_mm512_maskz_loadu_epi8(hi_mask, chunk.as_ptr().add(64).cast()),
+					)
+				};
+				for (i, pair) in acc.iter_mut().enumerate() {
+					let coefficient = inverse[column ^ (first_row + i)];
+					let matrix = _mm512_set1_epi64(GFNI_TABLE[coefficient as usize] as i64);
+					pair[0] = _mm512_xor_si512(pair[0], _mm512_gf2p8affine_epi64_epi8::<0>(lo, matrix));
+					pair[1] = _mm512_xor_si512(pair[1], _mm512_gf2p8affine_epi64_epi8::<0>(hi, matrix));
+				}
+			}
+			for (shard, [lo, hi]) in output.chunks_exact_mut(stride).zip(acc) {
+				let chunk = &mut shard[full_end..stride];
+				// SAFETY: `chunk` has `64 + hi_rem` valid bytes; `hi_mask` prevents
+				// any writes beyond `chunk.len()`.
+				unsafe {
+					_mm512_storeu_si512(chunk.as_mut_ptr().cast(), lo);
+					_mm512_mask_storeu_epi8(chunk.as_mut_ptr().add(64).cast(), hi_mask, hi);
+				}
+			}
+		}
+	} else if rem > 0 {
+		let mask = (1u64 << rem) - 1;
+		let mut acc = [_mm512_setzero_si512(); N];
+		for (column, shard) in (rows..).zip(data.chunks_exact(stride)) {
+			let chunk = &shard[full_end..stride];
+			// SAFETY: `mask` enables only the `rem` (`1..64`) valid bytes in `chunk`.
+			let lo = unsafe { _mm512_maskz_loadu_epi8(mask, chunk.as_ptr().cast()) };
+			for (i, dst) in acc.iter_mut().enumerate() {
+				let coefficient = inverse[column ^ (first_row + i)];
+				let matrix = _mm512_set1_epi64(GFNI_TABLE[coefficient as usize] as i64);
+				*dst = _mm512_xor_si512(*dst, _mm512_gf2p8affine_epi64_epi8::<0>(lo, matrix));
+			}
+		}
+		for (shard, lo) in output.chunks_exact_mut(stride).zip(acc) {
+			let chunk = &mut shard[full_end..stride];
+			// SAFETY: `mask` restricts writes strictly to the `rem` valid bytes in `chunk`.
+			unsafe { _mm512_mask_storeu_epi8(chunk.as_mut_ptr().cast(), mask, lo) };
 		}
 	}
 }
@@ -872,9 +954,16 @@ mod tests {
 		for (data, parity, size) in [
 			(1, 1, 33),
 			(1, 4, 128),
+			(5, 2, 1),
+			(5, 2, 64),
+			(5, 2, 96),
+			(5, 2, 127),
 			(5, 5, 256),
 			(23, 6, 128),
 			(175, 35, 1408),
+			(176, 2, 1376),
+			(176, 2, 1408),
+			(176, 3, 1376),
 			(176, 36, 1392),
 			(251, 4, 1408),
 			(2, 3, 65),
