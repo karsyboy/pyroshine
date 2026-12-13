@@ -889,7 +889,24 @@ impl MoonshineCompositor {
 		}
 		tracing::debug!(target: "focus", desired, actual, "Keyboard focus taken by another window; reclaiming");
 		x11_focus.set_input_focus_revert(desired, 0);
-		x11_focus.set_net_active_window(desired);
+		x11_focus.set_net_active_window(self.published_active_window.unwrap_or(desired));
+		x11_focus.flush();
+	}
+
+	/// Put the compositor's `_NET_ACTIVE_WINDOW` back after another client
+	/// changed it. Smithay's XWM publishes every window that receives
+	/// `FocusIn`, including the Steam overlay while it holds the keyboard over
+	/// a game that must stay active (see `focus::published_active_window`).
+	pub(super) fn restore_active_window(&mut self) {
+		let (Some(want), Some(x11_focus)) = (self.published_active_window, self.x11_focus.as_ref()) else {
+			return;
+		};
+		let actual = x11_focus.net_active_window();
+		if actual == want {
+			return;
+		}
+		tracing::debug!(target: "focus", want, actual, "_NET_ACTIVE_WINDOW changed by another client; restoring");
+		x11_focus.set_net_active_window(want);
 		x11_focus.flush();
 	}
 
@@ -1789,8 +1806,9 @@ impl MoonshineCompositor {
 		// XSetInputFocus, so the game never receives FocusIn → WM_ACTIVATE.
 		//
 		// `_NET_ACTIVE_WINDOW` tracks the real keyboard focus (wine >= 10 treats
-		// it as the foreground window), and a window regaining focus is pulled
-		// back to the normal WM state.
+		// it as the foreground window), except that an X11 game stays active
+		// while the Steam overlay holds the keyboard over it; a window
+		// regaining focus is pulled back to the normal WM state.
 		let keyboard_focus_id = keyboard_target
 			.as_ref()
 			.and_then(|w| w.x11_surface())
@@ -1824,7 +1842,6 @@ impl MoonshineCompositor {
 					x11_focus.set_input_focus_revert(kid, 0);
 				}
 				self.keyboard_subwindow = subwindow.map(|subwindow| (kid, subwindow));
-				x11_focus.set_net_active_window(kid);
 				self.current_keyboard_focus_window = Some(kid);
 				// A window that minimized itself when it lost keyboard focus
 				// (Wine deactivating a fullscreen game while the Steam overlay
@@ -1836,8 +1853,19 @@ impl MoonshineCompositor {
 					x11_focus.set_wm_state_normal(kid);
 				}
 			}
+			// Checked on every pass: the result also depends on the focus
+			// window, which can change while the overlay keeps the keyboard.
+			let focus_app = self.window_metadata.get(best).map_or(0, |m| m.app_id);
+			let active =
+				super::focus::published_active_window(kid, best.x11_surface().map(|x| x.window_id()), focus_app);
+			if self.published_active_window != Some(active) {
+				tracing::debug!(target: "focus", active, keyboard = kid, "Publishing _NET_ACTIVE_WINDOW");
+				x11_focus.set_net_active_window(active);
+				self.published_active_window = Some(active);
+			}
 		} else if keyboard_focus_id.is_none() {
 			self.current_keyboard_focus_window = None;
+			self.published_active_window = None;
 		}
 		self.input_focus_mode = input_focus_mode;
 		// A window becoming the focus is taken out of an acknowledged iconic

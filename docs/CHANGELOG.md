@@ -14,6 +14,10 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Fixed
+
+- **Steam's on-screen keyboard no longer reopens after every submit in X11 games.** Path of Exile 2 and other games that ask for Steam's keyboard whenever they become active with a text field selected were deactivated each time the keyboard opened, so they asked again as soon as it closed, and the keyboard could not be dismissed without restarting the game. The game now stays the active window (`_NET_ACTIVE_WINDOW`) while Steam's keyboard or overlay holds the keyboard over it, as it does under gamescope's SteamOS session. Native Wayland games are not affected by this change; Path of Exile 2 under `PROTON_ENABLE_WAYLAND=1` behaves correctly when Steam Input is enabled for it. Also enable Steam Input if pressing **Submit** with A opens the keyboard once more: without it, the game reads the controller directly and sees the same A press. Checked with Path of Exile 2 on Proton-CachyOS 11 in a real Game Mode stream, with and without Steam Input.
+
 ## [v0.24.0] - 2026-12-12
 
 ### Added

@@ -86,6 +86,9 @@ pub(crate) struct X11Events {
 	/// The watched keyboard focus window received `FocusOut`: focus moved
 	/// away from it or from a window inside it.
 	pub keyboard_focus_lost: bool,
+	/// `_NET_ACTIVE_WINDOW` changed on the root window. Smithay's XWM rewrites
+	/// it on every `FocusIn`, so the compositor's choice is restored after.
+	pub active_window_changed: bool,
 }
 
 /// `XPropertyEvent` from `X11/Xlib.h`.
@@ -706,6 +709,9 @@ impl X11Focus {
 								);
 								events.focus_control_changed = true;
 							}
+							if property.window == self.root && property.atom == self.atoms.net_active_window {
+								events.active_window_changed = true;
+							}
 						},
 						FOCUS_OUT => {
 							let focus = &*(event.as_ptr() as *const XFocusChangeEvent);
@@ -784,6 +790,12 @@ impl X11Focus {
 	/// avoid repeated `XInternAtom` calls.
 	/// Returns the u32 value if the property is set, or `default_val` otherwise.
 	fn read_cardinal_prop_by_atom(&self, window_id: Window, atom: Atom, default_val: u32) -> u32 {
+		self.read_prop32_by_atom(window_id, atom, XA_CARDINAL, default_val)
+	}
+
+	/// Read a single format-32 property of type `req_type` (see
+	/// [`Self::read_cardinal_prop_by_atom`]).
+	fn read_prop32_by_atom(&self, window_id: Window, atom: Atom, req_type: Atom, default_val: u32) -> u32 {
 		if self.dpy.is_null() {
 			return default_val;
 		}
@@ -805,7 +817,7 @@ impl X11Focus {
 					0,
 					1,
 					0,
-					XA_CARDINAL,
+					req_type,
 					&mut actual_type,
 					&mut actual_format,
 					&mut nitems,
@@ -943,7 +955,7 @@ impl X11Focus {
 	}
 
 	/// Publish `_NET_ACTIVE_WINDOW` on the root window. Wine >= 10 treats it as
-	/// the foreground window, so it must track real keyboard focus.
+	/// the foreground window (see `focus::published_active_window`).
 	pub fn set_net_active_window(&self, window_id: u32) {
 		self.write_atom_prop(
 			self.root,
@@ -951,6 +963,11 @@ impl X11Focus {
 			XA_WINDOW,
 			&[window_id as libc_c_long],
 		);
+	}
+
+	/// The root window's `_NET_ACTIVE_WINDOW`, `0` when unset or `None`.
+	pub fn net_active_window(&self) -> u32 {
+		self.read_prop32_by_atom(self.root, self.atoms.net_active_window, XA_WINDOW, 0)
 	}
 
 	/// Set `WM_STATE` to `ICCCM_NORMAL_STATE` (1). Gamescope: `set_wm_state()`.

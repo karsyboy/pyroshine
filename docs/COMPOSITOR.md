@@ -340,6 +340,18 @@ windows otherwise take focus right after the overlay closes, and because
 Smithay's XWM publishes every focused window as `_NET_ACTIVE_WINDOW`, Wine would
 deactivate the game again.
 
+While a Steam overlay holds the keyboard over an X11 game
+(`STEAM_INPUT_FOCUS=1`), the game, not the overlay, stays published as
+`_NET_ACTIVE_WINDOW`. Wine 10 and later take their foreground window from that
+property, so the game is not deactivated and reactivated around every overlay
+use. Gamescope's SteamOS session gets the same result by running games on their
+own Xwayland server (`--xwayland-count 2`), where the overlay never changes the
+active window. Games that open Steam's keyboard whenever they are activated with
+a text field selected, such as Path of Exile 2, otherwise ask for the keyboard
+again after every submit. The compositor restores its value whenever another
+client rewrites the property, including Smithay's XWM on `FocusIn`. Below the
+Steam UI itself and for native Wayland games, the keyboard window is published.
+
 Such a subwindow is also remembered and restored (with `RevertToParent`)
 whenever the compositor focuses its toplevel again, like gamescope's
 `currentKeyboardFocusWindow`, instead of retargeting the toplevel. Big Picture is

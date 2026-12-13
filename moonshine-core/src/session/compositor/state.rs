@@ -604,6 +604,11 @@ pub(crate) struct MoonshineCompositor {
 	/// `currentKeyboardFocusWindow`).
 	pub current_keyboard_focus_window: Option<u32>,
 
+	/// X11 window the compositor publishes as `_NET_ACTIVE_WINDOW` (see
+	/// `focus::published_active_window`), restored whenever another client
+	/// rewrites it. `None` while the keyboard is on a Wayland surface.
+	pub published_active_window: Option<u32>,
+
 	/// A subwindow the client focused inside `current_keyboard_focus_window`,
 	/// as `(toplevel, subwindow)`, such as Chromium's browser window inside
 	/// Steam's Big Picture toplevel. Restored when the compositor focuses that
@@ -1118,6 +1123,7 @@ impl MoonshineCompositor {
 				pointer_focus_window: None,
 				input_focus_window: None,
 				current_keyboard_focus_window: None,
+				published_active_window: None,
 				keyboard_subwindow: None,
 				iconic_windows: Default::default(),
 				input_focus_mode: 0,
@@ -3398,6 +3404,9 @@ impl MoonshineCompositor {
 			}
 			if events.keyboard_focus_lost {
 				state.reclaim_keyboard_focus();
+			}
+			if events.active_window_changed {
+				state.restore_active_window();
 			}
 			Ok(calloop::PostAction::Continue)
 		}) {

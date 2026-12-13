@@ -628,6 +628,24 @@ pub(crate) fn route_input<W: Clone>(focus: &W, focus_mode: u32, overlay: Option<
 	}
 }
 
+/// The window published as `_NET_ACTIVE_WINDOW` for an X11 keyboard target.
+///
+/// Normally the keyboard window: Wine >= 10 treats `_NET_ACTIVE_WINDOW` as
+/// its foreground window. While a Steam overlay holds the keyboard over an
+/// X11 game (`STEAM_INPUT_FOCUS=1`), the game stays published instead. Under
+/// gamescope's SteamOS session the game runs on its own Xwayland server
+/// (`--xwayland-count 2`), so the overlay taking keyboard focus never changes
+/// the game server's active window; on this compositor's single server the
+/// change would deactivate the game, and a game that opens Steam's keyboard
+/// whenever it is activated with a text field selected (Path of Exile 2)
+/// asks for the keyboard again after every submit.
+pub(crate) fn published_active_window(keyboard: u32, focus: Option<u32>, focus_app: u32) -> u32 {
+	match focus {
+		Some(game) if game != keyboard && focus_app != super::x11_focus::STEAM_BIG_PICTURE_APPID => game,
+		_ => keyboard,
+	}
+}
+
 /// Display a focus target belongs to, published by name in Steam's
 /// `GAMESCOPE_*FOCUS_DISPLAY` properties. Gamescope: `get_win_display_name()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -985,6 +1003,26 @@ mod tests {
 		notification.opacity = 0;
 		let picked = pick_special_windows([(&GAME, &game), (&3, &notification)]);
 		assert_eq!(picked.notification, None, "a hidden notification is not painted");
+	}
+
+	#[test]
+	fn overlay_keyboard_keeps_the_x11_game_active() {
+		const OVERLAY: u32 = 0x1c00035;
+		const GAME_WINDOW: u32 = 0x2000003;
+		// The Steam overlay holds the keyboard over a game: the game stays active.
+		assert_eq!(
+			published_active_window(OVERLAY, Some(GAME_WINDOW), 2694490),
+			GAME_WINDOW
+		);
+		// The game holds the keyboard itself.
+		assert_eq!(
+			published_active_window(GAME_WINDOW, Some(GAME_WINDOW), 2694490),
+			GAME_WINDOW
+		);
+		// A native Wayland game has no X11 window to keep active.
+		assert_eq!(published_active_window(OVERLAY, None, 2694490), OVERLAY);
+		// Below the Steam UI itself, the keyboard window is published.
+		assert_eq!(published_active_window(OVERLAY, Some(GAME_WINDOW), 769), OVERLAY);
 	}
 
 	#[test]
