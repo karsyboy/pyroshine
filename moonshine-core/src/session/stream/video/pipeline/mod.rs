@@ -2124,9 +2124,11 @@ impl VideoPipelineInner {
 						fec_controller.limit_max(link_fec_ceiling(accepted as u64));
 						// Ordered ahead of the next batch, which is the first one
 						// encoded with this budget.
-						if frame_ctx_tx
-							.blocking_send(PyroWaveConsumerMessage::PacingBitrate(accepted as u64))
-							.is_err()
+						if send_blocking(
+							&frame_ctx_tx,
+							PyroWaveConsumerMessage::PacingBitrate(accepted as u64),
+						)
+						.is_err()
 						{
 							return Err("video packet channel closed".to_string());
 						}
@@ -2159,8 +2161,7 @@ impl VideoPipelineInner {
 				fec_controller.limit_max(link_fec_ceiling(ctx.bitrate as u64));
 				// The consumer orders BeginEpoch behind every batch of the old
 				// epoch so those complete or discard before activating this one.
-				frame_ctx_tx
-					.blocking_send(PyroWaveConsumerMessage::ResetCounters(activation))
+				send_blocking(&frame_ctx_tx, PyroWaveConsumerMessage::ResetCounters(activation))
 					.map_err(|_| "video consumer stopped during resume".to_string())?;
 				pending_rate = None;
 				pending_rate_assigned = false;
@@ -2402,7 +2403,7 @@ impl VideoPipelineInner {
 					});
 				}
 				last_frame_time = std::time::Instant::now();
-				if frame_ctx_tx.blocking_send(msg).is_err() {
+				if send_blocking(&frame_ctx_tx, msg).is_err() {
 					if stop_session_manager.is_shutdown_triggered() {
 						break;
 					}
@@ -2496,7 +2497,7 @@ impl VideoPipelineInner {
 					}),
 					Err(()) => return Err("failed to packetize PyroWave frame".to_string()),
 				};
-				if frame_ctx_tx.blocking_send(msg).is_err() {
+				if send_blocking(&frame_ctx_tx, msg).is_err() {
 					if stop_session_manager.is_shutdown_triggered() {
 						break;
 					}
@@ -2704,8 +2705,7 @@ impl VideoPipelineInner {
 				self.demand.reset_attach_grace();
 				let activation_generation = activation.generation;
 				// The consumer orders activation after every old encoder future/batch.
-				frame_ctx_tx
-					.blocking_send(ConsumerMessage::ResetCounters(activation))
+				send_blocking(&frame_ctx_tx, ConsumerMessage::ResetCounters(activation))
 					.map_err(|_| "video consumer stopped during resume".to_string())?;
 				self.rate_rx.activate(activation_generation);
 				pending_rate = None;
@@ -2894,14 +2894,17 @@ impl VideoPipelineInner {
 									rate.finish(super::rate::RateState::Applied, Some(encoded_order), None);
 								}
 								submitted_count = encoder.next_display_order();
-								let _ = frame_ctx_tx.blocking_send(ConsumerMessage::Frame(
-									FrameContext {
-										outstanding: outstanding.min(u8::MAX as usize) as u8,
-										..frame_context
-									},
-									future,
-									InFlightGuard::with_wake(in_flight.clone(), credit_wake.clone()),
-								));
+								let _ = send_blocking(
+									&frame_ctx_tx,
+									ConsumerMessage::Frame(
+										FrameContext {
+											outstanding: outstanding.min(u8::MAX as usize) as u8,
+											..frame_context
+										},
+										future,
+										InFlightGuard::with_wake(in_flight.clone(), credit_wake.clone()),
+									),
+								);
 							},
 							Err(e) => {
 								if let Some(rate) = pending_rate.take() {
@@ -3329,16 +3332,18 @@ impl VideoPipelineInner {
 							rate.finish(super::rate::RateState::Applied, Some(encoded_order), None);
 						}
 						submitted_count = encoder.next_display_order();
-						if frame_ctx_tx
-							.blocking_send(ConsumerMessage::Frame(
+						if send_blocking(
+							&frame_ctx_tx,
+							ConsumerMessage::Frame(
 								FrameContext {
 									outstanding: outstanding.min(u8::MAX as usize) as u8,
 									..frame_context
 								},
 								future,
 								InFlightGuard::with_wake(in_flight.clone(), credit_wake.clone()),
-							))
-							.is_err()
+							),
+						)
+						.is_err()
 						{
 							tracing::debug!("Packet consumer gone; stopping encoding loop.");
 							break;
@@ -3395,6 +3400,18 @@ impl VideoPipelineInner {
 /// failure it stopped on is surfaced. Any other exit (an early terminal error)
 /// signals cancellation and still joins, so the thread never outlives the
 /// pipeline thread's completion guard.
+/// Fast-path non-blocking send for bounded `tokio::sync::mpsc` channels from
+/// synchronous worker threads. Avoids `tokio::future::block_on` setup on every
+/// frame when queue capacity is available (the steady-state case, since
+/// in-flight credits bound queued frames below channel capacity).
+fn send_blocking<T>(tx: &mpsc::Sender<T>, msg: T) -> Result<(), mpsc::error::SendError<T>> {
+	match tx.try_send(msg) {
+		Ok(()) => Ok(()),
+		Err(mpsc::error::TrySendError::Full(msg)) => tx.blocking_send(msg),
+		Err(mpsc::error::TrySendError::Closed(msg)) => Err(mpsc::error::SendError(msg)),
+	}
+}
+
 struct ConsumerThread {
 	cancel: Option<tokio::sync::oneshot::Sender<()>>,
 	handle: Option<std::thread::JoinHandle<Result<(), String>>>,
