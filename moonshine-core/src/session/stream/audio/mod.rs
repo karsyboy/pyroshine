@@ -374,16 +374,22 @@ impl DirectAudioTarget {
 	}
 
 	pub(crate) fn note_queued(&self) {
-		self.queued_backlog
-			.fetch_add(1, std::sync::atomic::Ordering::Release);
+		self.queued_backlog.fetch_add(1, std::sync::atomic::Ordering::Release);
 	}
 
 	pub(crate) fn note_drained(&self) {
-		let _ = self.queued_backlog.fetch_update(
-			std::sync::atomic::Ordering::AcqRel,
-			std::sync::atomic::Ordering::Acquire,
-			|n| Some(n.saturating_sub(1)),
-		);
+		let mut current = self.queued_backlog.load(std::sync::atomic::Ordering::Acquire);
+		while current > 0 {
+			match self.queued_backlog.compare_exchange_weak(
+				current,
+				current - 1,
+				std::sync::atomic::Ordering::AcqRel,
+				std::sync::atomic::Ordering::Acquire,
+			) {
+				Ok(_) => break,
+				Err(observed) => current = observed,
+			}
+		}
 	}
 
 	pub(crate) fn publish(

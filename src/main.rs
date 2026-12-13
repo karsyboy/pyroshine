@@ -227,26 +227,15 @@ async fn run() -> Result<(), ()> {
 			.map_err(|error| eprintln!("{error}"));
 	}
 
-	let config_path = args.config.unwrap_or_else(default_config_path);
-	let config = Config::load_or_create(&config_path)?;
-	// Before anything can replace the executable (an upgrade).
-	let invocation = restart::Invocation::current();
-
-	// Standalone healthcheck subcommand — run checks and exit.
-	if let Some(Command::Healthcheck) = args.command {
-		let report = tokio::task::spawn_blocking(move || healthcheck::run_healthcheck(Some(&config)))
-			.await
-			.map_err(|e| tracing::error!("Failed to run health check task: {e}"))?;
-		healthcheck::print_health_report(&report);
-		std::process::exit(if report.all_fatal_passed { 0 } else { 1 });
-	}
-
-	// Internal isolated startup probe — write JSON result to `--output` and exit.
+	// Internal isolated startup probe — read the parent's loaded Config snapshot
+	// from stdin, write JSON result to `--output`, and exit.
 	if let Some(Command::Probe {
 		capabilities_only,
 		output,
 	}) = args.command
 	{
+		let config: Config = serde_json::from_reader(std::io::stdin())
+			.map_err(|e| tracing::error!("Failed to read probe configuration snapshot: {e}"))?;
 		let json = tokio::task::spawn_blocking(move || {
 			if capabilities_only {
 				serde_json::to_vec(&healthcheck::probe_capabilities(Some(&config)))
@@ -259,6 +248,20 @@ async fn run() -> Result<(), ()> {
 		.map_err(|e| tracing::error!("Failed to serialize probe result: {e}"))?;
 		std::fs::write(&output, json).map_err(|e| tracing::error!("Failed to write probe output: {e}"))?;
 		return Ok(());
+	}
+
+	let config_path = args.config.unwrap_or_else(default_config_path);
+	let config = Config::load_or_create(&config_path)?;
+	// Before anything can replace the executable (an upgrade).
+	let invocation = restart::Invocation::current();
+
+	// Standalone healthcheck subcommand — run checks and exit.
+	if let Some(Command::Healthcheck) = args.command {
+		let report = tokio::task::spawn_blocking(move || healthcheck::run_healthcheck(Some(&config)))
+			.await
+			.map_err(|e| tracing::error!("Failed to run health check task: {e}"))?;
+		healthcheck::print_health_report(&report);
+		std::process::exit(if report.all_fatal_passed { 0 } else { 1 });
 	}
 
 	tracing::debug!("Using configuration:\n{:#?}", config);
@@ -282,7 +285,7 @@ async fn run() -> Result<(), ()> {
 			.await
 			.map_err(|e| tracing::error!("Failed to run the sandbox check: {e}"))?
 			.map_err(|e| tracing::error!("{e}"))?;
-		let capabilities = match run_isolated_probe::<healthcheck::Capabilities>(&config_path, true).await {
+		let capabilities = match run_isolated_probe::<healthcheck::Capabilities>(&config, true).await {
 			Ok(capabilities) => capabilities,
 			Err(error) => {
 				tracing::debug!(%error, "Isolated capability probe unavailable; probing in-process");
@@ -305,7 +308,7 @@ async fn run() -> Result<(), ()> {
 		)
 	} else {
 		tracing::debug!("Running health checks...");
-		let report = match run_isolated_probe::<healthcheck::HealthReport>(&config_path, false).await {
+		let report = match run_isolated_probe::<healthcheck::HealthReport>(&config, false).await {
 			Ok(report) => report,
 			Err(error) => {
 				tracing::debug!(%error, "Isolated health check unavailable; probing in-process");
@@ -445,24 +448,38 @@ impl Drop for TempProbeFile {
 }
 
 async fn run_isolated_probe<T: serde::de::DeserializeOwned>(
-	config_path: &std::path::Path,
+	config: &Config,
 	capabilities_only: bool,
 ) -> Result<T, String> {
+	use tokio::io::AsyncWriteExt;
+
 	let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
 	let output = TempProbeFile::create().map_err(|e| format!("temp probe file failed: {e}"))?;
+	let config_json = serde_json::to_vec(config).map_err(|e| format!("failed to serialize probe config: {e}"))?;
 	let mut cmd = tokio::process::Command::new(exe);
-	cmd.arg(config_path)
-		.arg("probe")
+	cmd.arg("probe")
 		.arg("--output")
 		.arg(&output.0)
-		.stdin(std::process::Stdio::null());
+		.stdin(std::process::Stdio::piped())
+		.kill_on_drop(true);
 	if capabilities_only {
 		cmd.arg("--capabilities-only");
 	}
-	let status = cmd
-		.status()
+	let mut child = cmd.spawn().map_err(|e| format!("failed to spawn probe child: {e}"))?;
+	if let Some(mut stdin) = child.stdin.take() {
+		stdin
+			.write_all(&config_json)
+			.await
+			.map_err(|e| format!("failed to write probe config: {e}"))?;
+		stdin
+			.shutdown()
+			.await
+			.map_err(|e| format!("failed to close probe stdin: {e}"))?;
+	}
+	let status = child
+		.wait()
 		.await
-		.map_err(|e| format!("failed to spawn probe child: {e}"))?;
+		.map_err(|e| format!("failed to wait on probe child: {e}"))?;
 	if !status.success() {
 		return Err(format!("probe child exited with {status}"));
 	}
