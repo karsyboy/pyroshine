@@ -32,6 +32,9 @@ const MAX_OUTGOING_BUFFER: usize = 64 * 1024 * 1024;
 /// and lifecycle commands get a turn. The client is rescheduled explicitly
 /// because its edge-triggered readiness does not fire again for unread data.
 const READ_BUDGET: usize = 256 * 1024;
+/// Reusable socket read buffer size. Avoids zero-filling `client.incoming` on
+/// every `read()` (including trailing `WouldBlock` polls).
+const READ_SCRATCH_SIZE: usize = 16 * 1024;
 
 /// Whether a read error means the client went away rather than misbehaved.
 fn ends_stream(error: &std::io::Error) -> bool {
@@ -229,6 +232,8 @@ pub(crate) struct PulseServer {
 	spare_frame: Option<AudioFrame>,
 	/// Reusable scratch list of client tokens flushed each audio clock tick.
 	flush_tokens: Vec<mio::Token>,
+	/// Reusable socket read scratch buffer shared across clients on this thread.
+	read_scratch: Box<[u8]>,
 
 	clients: BTreeMap<mio::Token, Client>,
 	server_state: ServerState,
@@ -406,6 +411,7 @@ impl PulseServer {
 			frame_recycle_rx,
 			spare_frame: None,
 			flush_tokens: Vec::new(),
+			read_scratch: vec![0u8; READ_SCRATCH_SIZE].into_boxed_slice(),
 			clients: BTreeMap::new(),
 			server_state: ServerState {
 				server_info,
@@ -689,6 +695,7 @@ impl PulseServer {
 	fn recv(&mut self, client_token: mio::Token) -> Result<Received, Error> {
 		let result = (|| -> Result<Received, Error> {
 			let client = self.clients.get_mut(&client_token).unwrap();
+			let read_scratch = &mut *self.read_scratch;
 
 			let mut read_size;
 			let mut budget = READ_BUDGET;
@@ -697,7 +704,7 @@ impl PulseServer {
 				// Handle every complete request already buffered.
 				loop {
 					if client.incoming.len() < pulse::DESCRIPTOR_SIZE {
-						read_size = 8192;
+						read_size = read_scratch.len();
 						break;
 					}
 
@@ -709,29 +716,34 @@ impl PulseServer {
 						return Err(format!("payload too large: {} bytes", desc.length).into());
 					}
 
-					if client.incoming.len() < (desc.length as usize + pulse::DESCRIPTOR_SIZE) {
-						read_size = desc.length as usize + pulse::DESCRIPTOR_SIZE - client.incoming.len();
+					let frame_len = pulse::DESCRIPTOR_SIZE + desc.length as usize;
+					if client.incoming.len() < frame_len {
+						read_size = frame_len - client.incoming.len();
 						break;
 					}
 
-					let _desc_bytes = client.incoming.split_to(pulse::DESCRIPTOR_SIZE);
-					let payload = client.incoming.split_to(desc.length as usize).freeze();
-
+					// Borrow the framed payload in place and `advance()` instead of
+					// `split_to().freeze()` so `client.incoming` stays uniquely owned
+					// and reuses its backing allocation without reallocating.
 					if desc.channel == u32::MAX {
-						let (seq, cmd) =
-							match pulse::Command::read_tag_prefixed(&mut Cursor::new(payload), client.protocol_version)
-							{
-								Err(pulse::ProtocolError::Unimplemented(seq, cmd)) => {
-									tracing::warn!("Unimplemented PA command: {:?}", cmd);
-									pulse::write_error(
-										&mut ClientWriter(&mut client.outgoing),
-										seq,
-										&pulse::PulseError::NotImplemented,
-									)?;
-									continue;
-								},
-								v => v.map_err(|e| -> Error { format!("decoding command: {e}").into() })?,
-							};
+						let parsed = pulse::Command::read_tag_prefixed(
+							&mut Cursor::new(&client.incoming[pulse::DESCRIPTOR_SIZE..frame_len]),
+							client.protocol_version,
+						);
+						client.incoming.advance(frame_len);
+
+						let (seq, cmd) = match parsed {
+							Err(pulse::ProtocolError::Unimplemented(seq, cmd)) => {
+								tracing::warn!("Unimplemented PA command: {:?}", cmd);
+								pulse::write_error(
+									&mut ClientWriter(&mut client.outgoing),
+									seq,
+									&pulse::PulseError::NotImplemented,
+								)?;
+								continue;
+							},
+							v => v.map_err(|e| -> Error { format!("decoding command: {e}").into() })?,
+						};
 
 						match commands::handle_command(client, &mut self.server_state, seq, cmd) {
 							Ok(()) => (),
@@ -745,7 +757,15 @@ impl PulseServer {
 							},
 						}
 					} else {
-						commands::handle_stream_write(client, desc, &payload)?;
+						let write_result = commands::handle_stream_write(
+							&mut client.playback_streams,
+							&mut client.outgoing,
+							client.protocol_version,
+							desc,
+							&client.incoming[pulse::DESCRIPTOR_SIZE..frame_len],
+						);
+						client.incoming.advance(frame_len);
+						write_result?;
 					}
 
 					// Replies a client does not read are bounded while it is being
@@ -762,27 +782,21 @@ impl PulseServer {
 				if budget == 0 {
 					return Ok(Received::Budget);
 				}
-				let size = read_size.min(budget);
-				let off = client.incoming.len();
-				client.incoming.resize(off + size, 0);
-				let n = match client.socket.read(&mut client.incoming[off..]) {
+				let size = read_size.min(budget).min(read_scratch.len());
+				let n = match client.socket.read(&mut read_scratch[..size]) {
 					Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-						client.incoming.truncate(off);
 						return Ok(Received::Drained);
 					},
 					Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-						client.incoming.truncate(off);
 						continue;
 					},
 					// The peer closed with unread replies queued: an ordinary
 					// disconnect, ended like EOF rather than reported as an error.
 					Err(e) if ends_stream(&e) => {
-						client.incoming.truncate(off);
 						return Ok(Received::Closed);
 					},
 					v => v.map_err(|e| -> Error { format!("recv error: {e}").into() })?,
 				};
-				client.incoming.truncate(off + n);
 				if n == 0 {
 					if !client.incoming.is_empty() {
 						tracing::debug!(
@@ -792,6 +806,7 @@ impl PulseServer {
 					}
 					return Ok(Received::Closed);
 				}
+				client.incoming.extend_from_slice(&read_scratch[..n]);
 				budget -= n;
 			}
 		})();
