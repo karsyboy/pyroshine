@@ -3401,27 +3401,16 @@ impl VideoPipelineInner {
 			tracing::warn!("Failed to flush encoder: {e}");
 		}
 		drop(frame_ctx_tx);
-		// Wait for the consumer task to drain and send the remaining packets. This
-		// runs on a plain OS thread outside the runtime, so block on the task handle.
-		// A consumer that stopped on a terminal failure ends the stream.
+		// Wait for the consumer to drain and send the remaining packets. A
+		// consumer that stopped on a terminal failure ends the stream.
 		consumer.join()?;
 
 		Ok(LoopExit::Stop)
 	}
 }
 
-/// The dedicated packet-consumer OS thread of one encoder epoch.
-///
-/// Running packetization and FEC on its own OS thread avoids occupying Tokio
-/// workers and eliminates per-frame `tokio::task::block_in_place` handoffs.
-/// Normal exits join it so the final packets are delivered and a terminal
-/// failure it stopped on is surfaced. Any other exit (an early terminal error)
-/// signals cancellation and still joins, so the thread never outlives the
-/// pipeline thread's completion guard.
-/// Fast-path non-blocking send for bounded `tokio::sync::mpsc` channels from
-/// synchronous worker threads. Avoids `tokio::future::block_on` setup on every
-/// frame when queue capacity is available (the steady-state case, since
-/// in-flight credits bound queued frames below channel capacity).
+/// Send from a synchronous thread. Credits bound the queued frames below the
+/// channel's capacity, so the non-blocking path is the steady state.
 fn send_blocking<T>(tx: &mpsc::Sender<T>, msg: T) -> Result<(), mpsc::error::SendError<T>> {
 	match tx.try_send(msg) {
 		Ok(()) => Ok(()),
@@ -3430,6 +3419,13 @@ fn send_blocking<T>(tx: &mpsc::Sender<T>, msg: T) -> Result<(), mpsc::error::Sen
 	}
 }
 
+/// The packet-consumer thread of one encoder epoch: packetization and FEC
+/// without occupying a Tokio worker.
+///
+/// Normal exits join it so the final packets are delivered and a terminal
+/// failure it stopped on is surfaced. Any other exit (an early terminal error)
+/// signals cancellation and still joins, so the thread never outlives the
+/// pipeline thread's completion guard.
 struct ConsumerThread {
 	cancel: Option<tokio::sync::oneshot::Sender<()>>,
 	handle: Option<std::thread::JoinHandle<Result<(), String>>>,

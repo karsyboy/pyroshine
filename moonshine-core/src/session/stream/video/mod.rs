@@ -1180,13 +1180,17 @@ fn spawn_handle_video_packets(
 		tracing::debug!("Video packet stream stopped.");
 	};
 	if use_dedicated_thread {
-		// Dedicated OS thread with direct `clock_nanosleep` pacing so ~2,000 Hz
-		// GSO pacing never churns Tokio's epoll reactor or worker pool.
+		// A dedicated thread paces with `clock_nanosleep`, so ~2,000 Hz GSO
+		// pacing never churns Tokio's reactor or occupies a worker. Its worker
+		// guard tracks its lifetime; if the thread cannot start, dropping the
+		// guard stops the session.
 		let runtime = handle.clone();
-		std::thread::Builder::new()
+		if let Err(e) = std::thread::Builder::new()
 			.name("video-tx".to_string())
 			.spawn(move || runtime.block_on(run))
-			.expect("failed to start video-tx thread");
+		{
+			tracing::error!("Failed to start the video-tx thread: {e}");
+		}
 	} else {
 		tokio::spawn(run);
 	}

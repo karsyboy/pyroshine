@@ -357,9 +357,8 @@ impl<'a> ShardPayloadWriter<'a> {
 	}
 }
 
-/// Populate data shards directly from PyroWave's persistently mapped raw
-/// bitstream in a single copy, eliminating the intermediate `Vec<u8>` readback
-/// buffer and second copy.
+/// Populate data shards from PyroWave's persistently mapped raw bitstream,
+/// copying each byte once.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_pyrowave_mapped(
 	mapped: &super::pyrowave::MappedPyroWaveFrame<'_>,

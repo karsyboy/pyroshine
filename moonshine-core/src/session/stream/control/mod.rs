@@ -274,9 +274,9 @@ fn control_nonce(sequence_number: u32, origin: u8) -> [u8; 12] {
 	nonce
 }
 
-/// Cached AES-128-GCM cipher and scratch buffers for one control stream loop,
-/// avoiding per-packet key-schedule expansion and heap allocations on hot input
-/// and feedback paths.
+/// The AES-128-GCM cipher and scratch buffers of one control stream loop, so
+/// input and feedback packets neither expand the key nor allocate.
+/// Re-keyed when the authorization generation changes.
 pub(super) struct ControlCipher {
 	generation: u64,
 	cipher: Box<Aes128Gcm>,
@@ -480,9 +480,9 @@ impl ControlStream {
 			config.port,
 		);
 
-		// Only one active client owns a session at a time; 16 peer slots leave
-		// ample headroom for reconnect overlap and rejected peers while cutting
-		// ENet's per-tick peer table scans 8x compared to 128 slots.
+		// One client owns a session at a time, and refused peers are dropped at
+		// once (`disconnect_now`), so 16 slots cover reconnect overlap. ENet
+		// scans every slot on each service call.
 		let host_config = HostConfig {
 			address: Some(socket_address),
 			peer_count: 16,

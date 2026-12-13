@@ -227,8 +227,8 @@ async fn run() -> Result<(), ()> {
 			.map_err(|error| eprintln!("{error}"));
 	}
 
-	// Internal isolated startup probe — read the parent's loaded Config snapshot
-	// from stdin, write JSON result to `--output`, and exit.
+	// The isolated startup probe: the parent's loaded configuration arrives on
+	// stdin and the result goes to `--output`, since logging uses stdout.
 	if let Some(Command::Probe {
 		capabilities_only,
 		output,
@@ -275,8 +275,8 @@ async fn run() -> Result<(), ()> {
 		app_scanner::service::LibraryPaths::standard(),
 	);
 
-	// Run health checks in a short-lived child process so EGL/Gallium and unused
-	// Vulkan ICDs probed at startup are not pinned in the daemon's address space.
+	// Health checks run in a short-lived child process, so the EGL, Gallium and
+	// unused Vulkan drivers they load do not stay mapped in the daemon.
 	let (supported_codecs, hdr_supported, dma_buf_supported, gpu_name, encoder_table, health) = if args.no_health_check
 	{
 		tracing::info!("Health checks disabled (--no-health-check); probing GPU capabilities only.");
@@ -288,7 +288,7 @@ async fn run() -> Result<(), ()> {
 		let capabilities = match run_isolated_probe::<healthcheck::Capabilities>(&config, true).await {
 			Ok(capabilities) => capabilities,
 			Err(error) => {
-				tracing::debug!(%error, "Isolated capability probe unavailable; probing in-process");
+				tracing::warn!(%error, "Isolated capability probe failed; probing in-process");
 				tokio::task::spawn_blocking({
 					let cfg = config.clone();
 					move || healthcheck::probe_capabilities(Some(&cfg))
@@ -311,7 +311,7 @@ async fn run() -> Result<(), ()> {
 		let report = match run_isolated_probe::<healthcheck::HealthReport>(&config, false).await {
 			Ok(report) => report,
 			Err(error) => {
-				tracing::debug!(%error, "Isolated health check unavailable; probing in-process");
+				tracing::warn!(%error, "Isolated health check failed; probing in-process");
 				tokio::task::spawn_blocking({
 					let cfg = config.clone();
 					move || healthcheck::run_healthcheck(Some(&cfg))
@@ -422,6 +422,7 @@ fn shutdown_exit_code(reason: ShutdownReason, session_is_idle: bool) -> i32 {
 	}
 }
 
+/// A new private (0600) file for the probe child's result, removed on drop.
 struct TempProbeFile(PathBuf);
 
 impl TempProbeFile {
