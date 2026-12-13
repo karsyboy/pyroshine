@@ -17,7 +17,7 @@ pinned Pyroshine commit.
 
 The series replaces the former `karsyboy/pyrowave` fork, whose own commits on
 top of upstream it reproduces (patches 0001 to 0005), plus the Granite patch
-Pyroshine applied on top of the fork (0006) and two fixes (0007, 0008).
+Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 to 0009).
 
 ## Changes from upstream
 
@@ -31,6 +31,7 @@ Pyroshine applied on top of the fork (0006) and two fixes (0007, 0008).
 | `0006-granite-bt2408-reference-white.patch` | Add `granite-sdr-reference-white-203.patch`, applied last: SDR white is 203 nits when converting between SDR and PQ. | BT.2408 reference white, which Pyroshine's compositor and conventional converter use; upstream Granite uses 200. Host code only, so `slangmosh_scaler.hpp` is unchanged. |
 | `0007-c-api-p010-range-metadata.patch` | The scaled path writes the limited-range bit only for RGB input, now excluding P010 as well as NV12. | Both are scaled without color conversion and keep their own range; P010 arrived upstream after patch 0004. |
 | `0008-granite-rerunnable-patching-in-nested-work-trees.patch` | `checkout_granite.sh` restores Granite's pinned files, then applies each Granite patch inside Granite's checkout (`git apply -p2`). | A re-run failed (the 203-nit patch edits lines the normalization patch adds, so a patched tree neither takes nor reverses it), and inside another work tree (`deps/PyroWave` in Pyrolight, Pyroshine's `target/`) `git apply` resolved the paths against that tree and skipped them, leaving Granite unpatched. |
+| `0009-c-api-single-submit-scaled-encode.patch` | Record `pyrowave_encoder_encode_gpu_scaled_inner` scaler work and `pyrowave_encoder_encode_gpu_inner` wavelet encode + readback into a single command buffer and defer `pyrowave_device_wait_semaphore` until submit. | Halves per-frame `vkQueueSubmit` / `amdgpu_cs_ioctl` calls on the scaled encode path and removes the failure-path drain fence because error exits discard the unsubmitted command buffer without queuing GPU reads or leaking pending wait semaphores. |
 
 Candidates for upstream: 0001, 0002 and the checked-completion part of 0004 fix
 upstream defects with no API change. The color-metadata setter fills fields the

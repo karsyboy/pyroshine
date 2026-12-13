@@ -1043,22 +1043,18 @@ static void pyrowave_device_signal_semaphore(Device *device, CommandBuffer::Type
 }
 
 static pyrowave_result
-pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
-                                  const pyrowave_gpu_sync_operation *acquire,
-                                  const pyrowave_gpu_sync_operation *release,
-                                  const ViewBuffers &views,
-                                  const pyrowave_rate_control *rate_control)
+pyrowave_encoder_prepare_encode_buffers(pyrowave_encoder encoder,
+                                        const pyrowave_rate_control *rate_control,
+                                        Encoder::BitstreamBuffers &bitstream_buffers)
 {
-	auto *device = encoder->device;
+	auto target_bitstream_size = rate_control->maximum_bitstream_size & ~VkDeviceSize(3u);
 
-	if (encoder->pyro_device->cmd && (acquire || release))
+	// Check for bogus sizes.
+	if (target_bitstream_size > UINT32_MAX || target_bitstream_size == 0)
 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
 
+	auto *device = encoder->device;
 	auto &context = encoder->contexts[encoder->context];
-
-	Util::register_thread_index(0);
-
-	Util::set_thread_logging_interface(&null_logger);
 
 	BufferCreateInfo bufinfo = {};
 	bufinfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -1080,12 +1076,6 @@ pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
 	if (!context.queued_meta_gpu)
 		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
 
-	auto target_bitstream_size = rate_control->maximum_bitstream_size & ~VkDeviceSize(3u);
-
-	// Check for bogus sizes.
-	if (target_bitstream_size > UINT32_MAX || target_bitstream_size == 0)
-		return PYROWAVE_ERROR_INVALID_ARGUMENT;
-
 	bufinfo.size = target_bitstream_size + encoder->encoder.get_meta_required_size();
 	bufinfo.domain = BufferDomain::CachedHost;
 	if (!context.queued_bitstream || context.queued_bitstream->get_create_info().size < bufinfo.size)
@@ -1101,28 +1091,46 @@ pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
 	if (!context.queued_bitstream_gpu)
 		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
 
-	Encoder::BitstreamBuffers bitstream_buffers = {};
-
+	bitstream_buffers = {};
 	bitstream_buffers.meta.buffer = context.queued_meta_gpu.get();
 	bitstream_buffers.meta.size = context.queued_meta_gpu->get_create_info().size;
 	bitstream_buffers.bitstream.buffer = context.queued_bitstream_gpu.get();
 	bitstream_buffers.bitstream.size = context.queued_bitstream_gpu->get_create_info().size;
 	bitstream_buffers.target_size = target_bitstream_size;
+	return PYROWAVE_SUCCESS;
+}
 
-	auto cmd =
-			encoder->pyro_device->cmd
-				? device->request_borrowed_command_buffer(encoder->pyro_device->cmd)
-				: device->request_command_buffer(encoder->pyro_device->queue_type);
+static pyrowave_result
+pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
+                                  const pyrowave_gpu_sync_operation *acquire,
+                                  const pyrowave_gpu_sync_operation *release,
+                                  const ViewBuffers &views,
+                                  const Encoder::BitstreamBuffers &bitstream_buffers,
+                                  CommandBufferHandle cmd = {})
+{
+	auto *device = encoder->device;
+	auto &context = encoder->contexts[encoder->context];
 
-	if (acquire)
+	Util::register_thread_index(0);
+
+	Util::set_thread_logging_interface(&null_logger);
+
+	if (!cmd)
 	{
-		for (size_t i = 0; i < acquire->num_images; i++)
+		cmd = encoder->pyro_device->cmd
+			? device->request_borrowed_command_buffer(encoder->pyro_device->cmd)
+			: device->request_command_buffer(encoder->pyro_device->queue_type);
+
+		if (acquire)
 		{
-			cmd->acquire_image_barrier(*acquire->images[i].image->img,
-			                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
-			                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-			                           VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-			                           acquire->images[i].queue_family_index);
+			for (size_t i = 0; i < acquire->num_images; i++)
+			{
+				cmd->acquire_image_barrier(*acquire->images[i].image->img,
+				                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+				                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				                           VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+				                           acquire->images[i].queue_family_index);
+			}
 		}
 	}
 
@@ -1161,6 +1169,8 @@ pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
 	context.queued_fence.reset();
 	context.color = encoder->color;
 
+	pyrowave_device_wait_semaphore(device, encoder->pyro_device->queue_type, acquire, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
 	if (encoder->pyro_device->cmd)
 	{
 		device->submit_discard(cmd);
@@ -1191,14 +1201,20 @@ pyrowave_encoder_encode_gpu(pyrowave_encoder encoder,
                             const pyrowave_gpu_buffers *buffers,
                             const pyrowave_rate_control *rate_control)
 {
+	if (encoder->pyro_device->cmd && (acquire || release))
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
 	auto *device = encoder->device;
 	WrappedViewBuffers views = {};
 	if (!views.wrap(device, buffers, VK_IMAGE_USAGE_SAMPLED_BIT))
 		return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
 	views.range_scale = encoder->ycbcr_scaling_factor;
 	device->next_frame_context();
-	pyrowave_device_wait_semaphore(device, encoder->pyro_device->queue_type, acquire, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-	return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, views, rate_control);
+	Encoder::BitstreamBuffers bitstream_buffers = {};
+	auto prep = pyrowave_encoder_prepare_encode_buffers(encoder, rate_control, bitstream_buffers);
+	if (prep != PYROWAVE_SUCCESS)
+		return prep;
+	return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, views, bitstream_buffers);
 }
 
 static pyrowave_result
@@ -1211,6 +1227,9 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
                                          const pyrowave_rate_control *rate_control)
 {
 	Util::set_thread_logging_interface(&null_logger);
+
+	if (encoder->pyro_device->cmd && (acquire || release))
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
 
 	if (scaling_info->intermediate_plane_format != VK_FORMAT_R8_UNORM &&
 		scaling_info->intermediate_plane_format != VK_FORMAT_R16_UNORM)
@@ -1326,7 +1345,14 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
 		if (!plane)
 			return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
 
-	pyrowave_device_wait_semaphore(device, encoder->pyro_device->queue_type, acquire, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	// Validate rate control and allocate bitstream buffers before recording
+	// scaler passes into `cmd`. `VideoScaler::rescale` writes timestamp queries
+	// into the frame's QueryPool, so discarding `cmd` after recording it would
+	// leave unwritten timestamps in the pool.
+	Encoder::BitstreamBuffers bitstream_buffers = {};
+	auto prep = pyrowave_encoder_prepare_encode_buffers(encoder, rate_control, bitstream_buffers);
+	if (prep != PYROWAVE_SUCCESS)
+		return prep;
 
 	auto cmd =
 			encoder->pyro_device->cmd
@@ -1459,35 +1485,13 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
 						   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 	}
 
-	if (encoder->pyro_device->cmd)
-	{
-		device->submit_discard(cmd);
-		device->submit_external(encoder->pyro_device->queue_type);
-	}
-	else
-	{
-		device->submit(cmd);
-	}
-
+	// Continue recording wavelet encode and readback into the same command
+	// buffer so the whole frame submits once.
 	ViewBuffers buffers = {};
 	for (int i = 0; i < 3; i++)
 		buffers.planes[i] = &encoder->scaler_planes[i]->get_view();
 	buffers.range_scale = encoder->ycbcr_scaling_factor;
-	auto ret = pyrowave_encoder_encode_gpu_inner(encoder, nullptr, release, buffers, rate_control);
-
-	// The scaler work above reads the caller's source and is already queued.
-	// On success the encode's fence covers it; on failure nothing does, and the
-	// caller may reuse the source as soon as this returns. Flush the queue and
-	// wait for it, so an error means no source read is outstanding, except
-	// PYROWAVE_ERROR_GENERIC: completion of the queued reads is unknown.
-	if (ret != PYROWAVE_SUCCESS && !encoder->pyro_device->cmd)
-	{
-		Fence drained;
-		device->submit_empty(encoder->pyro_device->queue_type, &drained, nullptr);
-		if (!drained || !wait_fence_checked(drained))
-			return PYROWAVE_ERROR_GENERIC;
-	}
-	return ret;
+	return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, buffers, bitstream_buffers, std::move(cmd));
 }
 
 static bool pyrowave_cpu_buffer_format_subsampled(pyrowave_cpu_buffer_format format)
