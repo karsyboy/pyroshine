@@ -305,9 +305,11 @@ can include contention/preemption during a stage, and are not a measurement of
 active shader cycles. The reports lag by Granite's bounded timestamp contexts.
 
 Capture summaries include direct/composited captures, pre-render rejection
-attempts, stale-after-render drops, demand/busy state and optional GLES query
-measurements. `compositor_gpu_ms_per_captured_frame` divides measured composition
-GPU time by all accepted captures, including the zero-render direct path.
+attempts, stale-after-render drops, demand/busy state and sampled optional GLES
+timer queries (1 in 16 composited captures, so timing avoids issuing a second
+per-frame `glFlush()`). `compositor_gpu_ms_per_captured_frame` scales the
+sampled composited mean across composited frames and divides by all accepted
+captures, including the zero-render direct path.
 Composited timer samples may cross a five-second reporting boundary; compare
 multiple windows. Unsupported or disjoint timer measurements are omitted.
 

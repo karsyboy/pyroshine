@@ -489,6 +489,8 @@ pub(crate) struct MoonshineCompositor {
 	capture_slot_failed: bool,
 	direct_rejections: [u64; DirectReject::COUNT],
 	gpu_timer: super::gpu_timing::GpuTimer,
+	/// Last GLES texture filter applied to `renderer`, to skip redundant per-frame calls.
+	applied_upscale_filter: Option<smithay::backend::renderer::TextureFilter>,
 	pub pen_tablet_descriptor: TabletDescriptor,
 	pub active_pen_tool_kind: Option<u8>,
 	pub pen_buttons: u8,
@@ -1124,6 +1126,7 @@ impl MoonshineCompositor {
 				capture_slot_failed: false,
 				direct_rejections: [0; DirectReject::COUNT],
 				gpu_timer: super::gpu_timing::GpuTimer::default(),
+				applied_upscale_filter: None,
 				pen_tablet_descriptor,
 				active_pen_tool_kind: None,
 				pen_buttons: 0,
@@ -2340,13 +2343,15 @@ impl MoonshineCompositor {
 				.iter()
 				.filter(|(consumed, _, _)| !consumed.load(Ordering::Acquire))
 				.count();
+			let estimated_gpu_ms = self.gpu_timer.estimated_total_ms(self.composited_frames);
+			let elapsed_secs = self.last_resource_summary.elapsed().as_secs_f64();
 			tracing::info!(
 				capture_path = ?self.capture_path, busy_pool_buffers, allocated_pool_buffers, busy_scanout_buffers,
 				compositor_gpu_timer_supported = self.gpu_timer.supported(),
 				compositor_gpu_samples = self.gpu_timer.samples, compositor_gpu_disjoint_events = self.gpu_timer.disjoint,
-				compositor_gpu_ms_per_composited_capture = (self.gpu_timer.samples != 0).then(|| self.gpu_timer.nanoseconds as f64 / self.gpu_timer.samples as f64 / 1e6),
-				compositor_gpu_ms_per_captured_frame = (self.captured_frames != 0 && (self.composited_frames == 0 || self.gpu_timer.samples != 0)).then(|| self.gpu_timer.nanoseconds as f64 / self.captured_frames as f64 / 1e6),
-				compositor_gpu_ms_per_second = (self.captured_frames != 0 && (self.composited_frames == 0 || self.gpu_timer.samples != 0)).then(|| self.gpu_timer.nanoseconds as f64 / self.last_resource_summary.elapsed().as_secs_f64() / 1e6),
+				compositor_gpu_ms_per_composited_capture = self.gpu_timer.mean_ms_per_composited_capture(),
+				compositor_gpu_ms_per_captured_frame = (self.captured_frames != 0).then(|| estimated_gpu_ms.map(|ms| ms / self.captured_frames as f64)).flatten(),
+				compositor_gpu_ms_per_second = (self.captured_frames != 0).then(|| estimated_gpu_ms.map(|ms| ms / elapsed_secs)).flatten(),
 				captured_frames = self.captured_frames, pre_render_rejected = self.pre_render_rejected,
 				stale_after_render = self.stale_after_render, direct_export_frames = self.direct_frames,
 				late_cursor_frames = self.late_cursor_frames,
@@ -2605,13 +2610,21 @@ impl MoonshineCompositor {
 			|| cursor_transform.is_some()
 			|| layer_transforms.iter().any(|(_, transform)| transform.is_some());
 
-		// Select the sampler filter for this frame (linear by default).
+		// Select the sampler filter only when it changes (linear by default).
 		let filter = self.upscale_filter;
-		if let Err(e) = self.renderer.upscale_filter(filter) {
-			tracing::debug!("Failed to set upscale filter: {e}");
-		}
-		if let Err(e) = self.renderer.downscale_filter(filter) {
-			tracing::debug!("Failed to set downscale filter: {e}");
+		if self.applied_upscale_filter != Some(filter) {
+			let mut applied = true;
+			if let Err(e) = self.renderer.upscale_filter(filter) {
+				tracing::debug!("Failed to set upscale filter: {e}");
+				applied = false;
+			}
+			if let Err(e) = self.renderer.downscale_filter(filter) {
+				tracing::debug!("Failed to set downscale filter: {e}");
+				applied = false;
+			}
+			if applied {
+				self.applied_upscale_filter = Some(filter);
+			}
 		}
 
 		// Cursor lifetime is handled before scanout/static-screen decisions.
@@ -2803,10 +2816,10 @@ impl MoonshineCompositor {
 		self.buffer_last_rendered_at[idx] = Some(self.render_count);
 		self.render_count += 1;
 
-		let sync = match &render_result {
-			Ok(r) => r.sync.clone(),
+		let (sync, no_mode) = match &render_result {
+			Ok(r) => (r.sync.clone(), false),
 			Err(smithay::backend::renderer::damage::Error::OutputNoMode(_)) => {
-				smithay::backend::renderer::sync::SyncPoint::signaled()
+				(smithay::backend::renderer::sync::SyncPoint::signaled(), true)
 			},
 			Err(e) => {
 				drop(framebuffer);
@@ -2824,13 +2837,12 @@ impl MoonshineCompositor {
 
 		// The encoder must not read the buffer before the render completed
 		// (`finish()` only flushes the GL commands). Hand it the render's
-		// completion fence instead of waiting here: behind a GPU-bound game the
-		// wait took most of a frame, and this thread also dispatches input and
-		// sends frame callbacks. The slot stays owned (`consumed` false) until
-		// the encoder has waited and read it. Only a fence that cannot be
-		// exported is still waited for here.
-		let ready = if sync.is_reached() { None } else { sync.export() };
-		if ready.is_none() {
+		// completion fence directly instead of polling `is_reached()` first
+		// (a freshly flushed GPU frame is almost never signaled yet, so polling
+		// burns an `eglClientWaitSync` syscall on every frame). Only a fence
+		// that cannot be exported is still waited for here.
+		let ready = if no_mode { None } else { sync.export() };
+		if !no_mode && ready.is_none() {
 			let wait_started = std::time::Instant::now();
 			let waited = sync.wait();
 			if self.log_stats {
@@ -2844,7 +2856,7 @@ impl MoonshineCompositor {
 				self.capture_failed = true;
 				return;
 			}
-		} else if self.log_stats {
+		} else if ready.is_some() && self.log_stats {
 			self.render_fence_handoffs += 1;
 		}
 
