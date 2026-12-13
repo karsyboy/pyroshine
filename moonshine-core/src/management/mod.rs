@@ -658,6 +658,7 @@ async fn follow_stats(management: &Management) {
 				gpu,
 				active.clone(),
 				&management.stats,
+				|| management.hub.is_observed(),
 				|stats| {
 					management.record_stats(stats);
 					management.history.observe_stats(stats);

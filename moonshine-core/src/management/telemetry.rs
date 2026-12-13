@@ -33,6 +33,9 @@ use crate::session::stream::video::FrameStats;
 pub(crate) const DRAIN_PERIOD: Duration = Duration::from_millis(250);
 /// Length of one published summary.
 pub(crate) const WINDOW: Duration = Duration::from_secs(1);
+/// Sample the capture GPU every N windows when no UI or D-Bus subscriber is
+/// watching live telemetry. Observed streams sample every window (1 s).
+pub(crate) const IDLE_GPU_SAMPLE_STRIDE: u32 = 5;
 /// A frame time differing from the previous one by more than this is uneven.
 const UNEVEN_STEP_US: f64 = 2_000.0;
 
@@ -514,12 +517,14 @@ pub(crate) async fn aggregate(
 	mut gpu: Option<GpuProbe>,
 	mut active: watch::Receiver<bool>,
 	latest: &watch::Sender<Option<StreamStats>>,
+	observed: impl Fn() -> bool,
 	mut publish: impl FnMut(&StreamStats),
 ) {
 	let mut window = StatsWindow::new(Instant::now());
 	let mut previous = counters.take();
 	let mut drain = tokio::time::interval(DRAIN_PERIOD);
 	drain.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+	let mut idle_windows = 0u32;
 	loop {
 		tokio::select! {
 			_ = drain.tick() => {},
@@ -545,7 +550,15 @@ pub(crate) async fn aggregate(
 		// (which would make most windows 1.25 s).
 		let now = Instant::now();
 		if window.elapsed(now) + DRAIN_PERIOD / 2 >= WINDOW {
-			let gpu = sample_gpu(&mut gpu).await;
+			let sample_now = if observed() {
+				idle_windows = 0;
+				true
+			} else {
+				let due = idle_windows == 0;
+				idle_windows = (idle_windows + 1) % IDLE_GPU_SAMPLE_STRIDE;
+				due
+			};
+			let gpu = if sample_now { sample_gpu(&mut gpu).await } else { None };
 			let reading = counters.take();
 			let stats = window.finish(now, epoch, &target, gpu, reading.since(&previous));
 			previous = reading;
@@ -804,7 +817,18 @@ mod tests {
 		let (_active_tx, active) = watch::channel(true);
 		let (latest, mut latest_rx) = watch::channel(None);
 		tokio::spawn(async move {
-			aggregate(receiver, Default::default(), 1, TARGET, None, active, &latest, |_| {}).await;
+			aggregate(
+				receiver,
+				Default::default(),
+				1,
+				TARGET,
+				None,
+				active,
+				&latest,
+				|| true,
+				|_| {},
+			)
+			.await;
 		});
 		for _ in 0..3 {
 			let _ = sender.send(frame(1_000, 1_100, 500, false));
@@ -832,7 +856,18 @@ mod tests {
 		let (active_tx, active) = watch::channel(true);
 		let (latest, mut latest_rx) = watch::channel(None);
 		let task = tokio::spawn(async move {
-			aggregate(receiver, Default::default(), 3, TARGET, None, active, &latest, |_| {}).await;
+			aggregate(
+				receiver,
+				Default::default(),
+				3,
+				TARGET,
+				None,
+				active,
+				&latest,
+				|| true,
+				|_| {},
+			)
+			.await;
 		});
 		tokio::time::timeout(Duration::from_secs(5), latest_rx.wait_for(Option::is_some))
 			.await
