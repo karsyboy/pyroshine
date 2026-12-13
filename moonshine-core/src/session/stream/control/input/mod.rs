@@ -223,7 +223,7 @@ impl InputHandler {
 		})
 	}
 
-	async fn handle_input(&mut self, event: InputEvent, feedback: mpsc::Sender<FeedbackCommand>) -> Result<(), ()> {
+	async fn handle_input(&mut self, event: InputEvent, feedback: &mpsc::Sender<FeedbackCommand>) -> Result<(), ()> {
 		match event {
 			InputEvent::KeyDown(key) => {
 				if let Some(keycode) = key.to_linux_keycode() {
@@ -326,7 +326,7 @@ impl InputHandler {
 			// Gamepad events: forward to gamepad handler thread.
 			gamepad_event => {
 				self.gamepad_tx
-					.send(GamepadCommand::Input(gamepad_event, feedback))
+					.send(GamepadCommand::Input(gamepad_event, feedback.clone()))
 					.await
 					.map_err(|e| tracing::warn!("Failed to send gamepad event: {e}"))?;
 			},
@@ -356,7 +356,7 @@ impl InputHandler {
 		waiting.await.map_err(|_| ())
 	}
 
-	pub async fn handle_raw_input(&mut self, event: &[u8], feedback: mpsc::Sender<FeedbackCommand>) -> Result<(), ()> {
+	pub async fn handle_raw_input(&mut self, event: &[u8], feedback: &mpsc::Sender<FeedbackCommand>) -> Result<(), ()> {
 		let event = InputEvent::from_bytes(event)?;
 		self.handle_input(event, feedback).await
 	}
@@ -446,12 +446,16 @@ impl<D: VirtualGamepad> GamepadSlot<D> {
 
 	/// Apply button flags through the remap layer. Returns any transition.
 	fn apply_buttons(&mut self, flags: u32, now: Instant) -> HoldTransition {
+		let had_deadline = self.next_deadline().is_some();
 		let (remapped, transition) = self.remap.apply(flags, now);
 		self.device.set_pressed(remapped);
 		self.check_rumble(now);
-		// Wake the timer task so it can pick up any new deadline.
-		self.timer_wake.notify_one();
-		self.maybe_fire_rumble(transition, now)
+		let transition = self.maybe_fire_rumble(transition, now);
+		// Only wake the timer task when a deadline was armed, updated, or cleared.
+		if had_deadline || self.next_deadline().is_some() {
+			self.timer_wake.notify_one();
+		}
+		transition
 	}
 
 	/// Advance the remap state machine using internally tracked button state.
@@ -832,7 +836,7 @@ mod tests {
 				tilt: 0,
 			}),
 		] {
-			handler.handle_input(event, feedback.clone()).await.unwrap();
+			handler.handle_input(event, &feedback).await.unwrap();
 		}
 		let reset = tokio::spawn(async move {
 			handler.reset().await.unwrap();
@@ -851,7 +855,7 @@ mod tests {
 		let mut handler = reset.await.unwrap();
 		assert!(handler.keys.is_empty() && handler.buttons.is_empty());
 		handler
-			.handle_input(InputEvent::KeyDown(keyboard::Key::B), feedback)
+			.handle_input(InputEvent::KeyDown(keyboard::Key::B), &feedback)
 			.await
 			.unwrap();
 		assert_eq!(handler.keys.iter().copied().collect::<Vec<_>>(), vec![48]);
@@ -976,7 +980,7 @@ mod tests {
 			}
 
 			async fn send(&mut self, event: InputEvent, owner: &mpsc::Sender<FeedbackCommand>) {
-				self.handler.handle_input(event, owner.clone()).await.unwrap();
+				self.handler.handle_input(event, owner).await.unwrap();
 			}
 
 			/// Wait until the gamepad thread has logged `count` events.

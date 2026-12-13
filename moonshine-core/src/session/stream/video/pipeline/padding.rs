@@ -86,22 +86,23 @@ fn annex_b_units(data: &mut Vec<u8>, keep: impl Fn(u8) -> bool) {
 	}
 }
 
-/// Find the next Annex B start code using SIMD byte search.
+/// Find the next Annex B start code using SIMD 3-byte substring search.
+///
+/// Using `memmem` on `[0, 0, 1]` instead of `memchr(1)` avoids ~700 false
+/// loop exits per 4K compressed frame on random `0x01` payload bytes.
 fn start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
-	let mut search = from.max(2);
-	while let Some(one) = memchr::memchr(1, data.get(search..)?).map(|offset| search + offset) {
-		if data[one - 1] == 0 && data[one - 2] == 0 {
-			let begin = if one >= 3 && data[one - 3] == 0 {
-				one - 3
-			} else {
-				one - 2
-			};
-			return Some((begin, one + 1));
-		}
-		// `data[one] == 1 != 0`, so the next `00 00 01` cannot end before `one + 3`.
-		search = one + 3;
-	}
-	None
+	static FINDER: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+		std::sync::LazyLock::new(|| memchr::memmem::Finder::new(&[0, 0, 1]));
+	let search_start = from.saturating_sub(2);
+	let slice = data.get(search_start..)?;
+	let rel = FINDER.find(slice)?;
+	let zero_start = search_start + rel;
+	let begin = if zero_start > 0 && data[zero_start - 1] == 0 {
+		zero_start - 1
+	} else {
+		zero_start
+	};
+	Some((begin, zero_start + 3))
 }
 
 /// Remove AV1 OBU_PADDING and the zero bytes after the last tile of each

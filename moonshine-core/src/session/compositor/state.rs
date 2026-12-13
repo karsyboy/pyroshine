@@ -520,6 +520,9 @@ pub(crate) struct MoonshineCompositor {
 	// -- Frame dimensions --
 	pub width: u32,
 	pub height: u32,
+	/// Cached logical output rectangle (`space.output_geometry(&output)`),
+	/// refreshed whenever the output mode or scale changes.
+	pub(super) cached_output_rect: smithay::utils::Rectangle<i32, Logical>,
 
 	// -- Render format --
 	pub render_fourcc: Fourcc,
@@ -901,6 +904,7 @@ impl MoonshineCompositor {
 		};
 		self.output.change_current_state(Some(mode), None, None, None);
 		self.output.set_preferred(mode);
+		self.refresh_output_rect();
 		// The previous limiter phase belongs to the old rate.
 		self.flip_limiter.set_interval(self.refresh_interval());
 		if let Some(color_management) = self.color_management.as_mut() {
@@ -1025,10 +1029,10 @@ impl MoonshineCompositor {
 		// knows the output geometry and can associate mapped windows
 		// with it. Without this, no render elements are produced.
 		space.map_output(&output, (0, 0));
-		let logical_output_size = space
+		let cached_output_rect = space
 			.output_geometry(&output)
-			.map(|geometry| geometry.size)
-			.unwrap_or_else(|| (width as i32, height as i32).into());
+			.unwrap_or_else(|| smithay::utils::Rectangle::new((0, 0).into(), (width as i32, height as i32).into()));
+		let logical_output_size = cached_output_rect.size;
 		let initial_cursor_position =
 			Point::from((logical_output_size.w as f64 / 2.0, logical_output_size.h as f64 / 2.0));
 
@@ -1152,6 +1156,7 @@ impl MoonshineCompositor {
 				handle,
 				width,
 				height,
+				cached_output_rect,
 				render_fourcc,
 				render_modifiers,
 				sdr_render_format,
@@ -1352,17 +1357,25 @@ impl MoonshineCompositor {
 			return None;
 		}
 		let out = self.output_rect();
-		let geo = window.geometry();
-		let origin = surface_origin(&self.space, window);
-
+		let mut geo_cache = None;
 		// The scaling source is the committed buffer size when available rather
 		// than the window geometry: a window can present a swapchain larger than
-		// itself (e.g. borderless fullscreen at another resolution).
-		let (mut source_w, mut source_h) = self.window_source_size(window).unwrap_or((geo.size.w, geo.size.h));
+		// itself (e.g. borderless fullscreen at another resolution). Avoid
+		// computing `window.geometry()` (`X11Surface::bbox` + surface lock) and
+		// `surface_origin()` on the common unscaled 1:1 path.
+		let (mut source_w, mut source_h) = match self.window_source_size(window) {
+			Some(size) => size,
+			None => {
+				let geo = *geo_cache.insert(window.geometry());
+				(geo.size.w, geo.size.h)
+			},
+		};
 
+		let mut origin_cache = None;
 		// Grow the source to include the override/dropdown window, so it stays
 		// on-screen without pushing the scale below 1.
 		if let Some(fit_geo) = fit.and_then(|fit| self.space.element_geometry(fit)) {
+			let origin = *origin_cache.insert(surface_origin(&self.space, window));
 			let fit_right = fit_geo.loc.x - origin.x + fit_geo.size.w;
 			let fit_bottom = fit_geo.loc.y - origin.y + fit_geo.size.h;
 			source_w = source_w.max(fit_right.clamp(0, out.size.w));
@@ -1385,6 +1398,8 @@ impl MoonshineCompositor {
 			}
 			return None;
 		}
+		let geo = geo_cache.unwrap_or_else(|| window.geometry());
+		let origin = origin_cache.unwrap_or_else(|| surface_origin(&self.space, window));
 		// A scaled focus window keeps every frame composited (`scaling`);
 		// record the sizes behind it once per change, without debug logging.
 		let report = [(source_w, source_h), (geo.size.w, geo.size.h), (out.size.w, out.size.h)];

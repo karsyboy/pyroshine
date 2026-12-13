@@ -778,7 +778,7 @@ async fn handle_browser_command(
 			}
 		},
 		BrowserCommand::Input(event) => {
-			let _ = input.handle_raw_input(&event, feedback_tx.clone()).await;
+			let _ = input.handle_raw_input(&event, feedback_tx).await;
 		},
 		BrowserCommand::RequestKeyFrame => video.request_idr_frame(),
 		BrowserCommand::InvalidateReferenceFrames { first, last } => video.invalidate_reference_frames(first, last),
@@ -1009,7 +1009,7 @@ async fn run_control_loop(
 						}
 					},
 					ControlMessage::InputData(event) => {
-						let _ = input_handler.handle_raw_input(event, feedback_tx.clone()).await;
+						let _ = input_handler.handle_raw_input(event, &feedback_tx).await;
 					},
 					ControlMessage::HdrMode => {
 						tracing::info!("Received HdrMode toggle from client");
