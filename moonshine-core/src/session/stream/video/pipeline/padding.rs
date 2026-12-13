@@ -53,16 +53,17 @@ fn trim_trailing_zeros(data: &mut Vec<u8>) {
 /// Split an Annex B stream at its start codes and keep the NAL units whose
 /// first header byte `keep` accepts. Kept bytes are compacted only after the
 /// first removed unit is followed by kept data.
-fn annex_b_units(data: &mut Vec<u8>, keep: impl Fn(u8) -> bool) -> bool {
+fn annex_b_units(data: &mut Vec<u8>, keep: impl Fn(u8) -> bool) {
 	let Some((first_begin, first_header)) = start_code(data, 2) else {
-		return false;
+		return;
 	};
 	let mut write = first_begin;
 	let mut begin = first_begin;
 	let mut header = first_header;
 	let mut removed = false;
 	loop {
-		let next = start_code(data, header.saturating_add(1));
+		// `data[header - 1] == 1`, so the next `00 00 01` cannot end before `header + 2`.
+		let next = start_code(data, header.saturating_add(2));
 		let end = next.map_or(data.len(), |(next_begin, _)| next_begin);
 		if data.get(header).is_none_or(|&byte| header >= end || keep(byte)) {
 			if removed {
@@ -78,7 +79,7 @@ fn annex_b_units(data: &mut Vec<u8>, keep: impl Fn(u8) -> bool) -> bool {
 			if removed {
 				data.truncate(write);
 			}
-			return removed;
+			return;
 		};
 		begin = next_begin;
 		header = next_header;
@@ -97,7 +98,8 @@ fn start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
 			};
 			return Some((begin, one + 1));
 		}
-		search = one + 1;
+		// `data[one] == 1 != 0`, so the next `00 00 01` cannot end before `one + 3`.
+		search = one + 3;
 	}
 	None
 }
@@ -263,6 +265,20 @@ mod tests {
 		// An empty unit between adjacent start codes is malformed and retained.
 		let malformed = [0, 0, 1, 0x65, 0xAA, 0, 0, 1, 0, 0, 1];
 		assert_eq!(stripped(malformed.to_vec(), VideoFormat::H264), (malformed.to_vec(), 0));
+
+		// Single-byte filler NAL immediately followed by the next start code.
+		let tiny_filler = [0, 0, 1, 0x0C, 0, 0, 1, 0x65, 0xAA];
+		assert_eq!(
+			stripped(tiny_filler.to_vec(), VideoFormat::H264),
+			(vec![0, 0, 1, 0x65, 0xAA], 4)
+		);
+
+		// A payload 0x01 byte immediately before a start code must still find the start code.
+		let one_before_start = [0, 0, 1, 0x01, 0, 0, 1, 0x0C, 0xFF];
+		assert_eq!(
+			stripped(one_before_start.to_vec(), VideoFormat::H264),
+			(vec![0, 0, 1, 0x01], 5)
+		);
 	}
 
 	#[test]
