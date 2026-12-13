@@ -905,6 +905,11 @@ pub(crate) struct PyroWaveEncoder {
 	sdr_content_as_sdr: bool,
 	/// Metadata for replaying the last successfully completed mapped frame.
 	last_mapped: Option<LastMappedState>,
+	/// Largest `maximum_frame_bytes` already allocated in the C encoder's
+	/// readback buffer. When a subsequent submission stays within this budget,
+	/// pre-submit C errors cannot replace or overwrite the mapped output, so
+	/// `last_mapped` remains valid for replay.
+	mapped_buffer_capacity: usize,
 }
 
 /// Whether a frame of `color_space` is encoded as HDR10 in a stream whose
@@ -1030,6 +1035,7 @@ impl PyroWaveEncoder {
 			transfer_logged: false,
 			sdr_content_as_sdr: false,
 			last_mapped: None,
+			mapped_buffer_capacity: 0,
 		})
 	}
 
@@ -1449,9 +1455,13 @@ impl PyroWaveEncoder {
 				opaque: false,
 			})
 		});
-		// Any encode submission may overwrite the encoder's readback buffers,
-		// so invalidate the replay snapshot until this frame completes cleanly.
-		self.last_mapped = None;
+		// If the frame budget grew past what the C encoder already allocated,
+		// `pyrowave_encoder_prepare_encode_buffers` may replace the mapped
+		// readback buffer even if a later setup step fails. Otherwise a failed
+		// submission leaves the previous completed mapped output untouched.
+		if self.maximum_frame_bytes > self.mapped_buffer_capacity {
+			self.last_mapped = None;
+		}
 		// SAFETY: all referenced objects remain alive until read_mapped_frame
 		// waits for this submission's fence below. External DMA-BUF images are
 		// documented GENERAL. Overlay pixels are copied during the call.
@@ -1475,6 +1485,9 @@ impl PyroWaveEncoder {
 			SourceAccess::NotSubmitted,
 			"submitting the PyroWave GPU encode",
 		)?;
+		// Submission succeeded: the GPU will now overwrite the mapped readback
+		// buffers, so invalidate the prior replay snapshot until readback finishes.
+		self.last_mapped = None;
 		let submitted = std::time::Instant::now();
 		let import_dur = imported.duration_since(started);
 		let submit_dur = submitted.duration_since(imported);
@@ -1491,6 +1504,7 @@ impl PyroWaveEncoder {
 			Some(submitted),
 			Duration::ZERO,
 		)?;
+		self.mapped_buffer_capacity = self.mapped_buffer_capacity.max(self.maximum_frame_bytes);
 		let total_bytes = mapped.total_bytes();
 		let encode_wait = mapped.encode_wait;
 		if total_bytes.saturating_mul(100) >= self.maximum_frame_bytes.saturating_mul(98) {

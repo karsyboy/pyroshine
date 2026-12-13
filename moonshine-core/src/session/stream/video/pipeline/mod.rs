@@ -1408,7 +1408,10 @@ impl DemandTracker {
 	/// to finish attaching (ENet + UDP video ping) instead of inheriting an
 	/// expired `unwanted_since` from an earlier detach.
 	fn reset_attach_grace(&self) {
-		let now = std::time::Instant::now();
+		self.reset_attach_grace_at(std::time::Instant::now());
+	}
+
+	fn reset_attach_grace_at(&self, now: std::time::Instant) {
 		let wanted = self.demand.wanted();
 		self.wanted_since.set(wanted.then_some(now));
 		self.unwanted_since.set((!wanted).then_some(now));
@@ -1416,15 +1419,15 @@ impl DemandTracker {
 
 	/// Whether no client has received frames for [`DETACHED_ENCODER_RELEASE`].
 	fn release_due(&self) -> bool {
-		self.release_due_after(DETACHED_ENCODER_RELEASE)
+		self.release_due_at(std::time::Instant::now(), DETACHED_ENCODER_RELEASE)
 	}
 
-	fn release_due_after(&self, timeout: std::time::Duration) -> bool {
+	fn release_due_at(&self, now: std::time::Instant, timeout: std::time::Duration) -> bool {
 		!self.wanted()
 			&& self
 				.unwanted_since
 				.get()
-				.is_some_and(|since| since.elapsed() >= timeout)
+				.is_some_and(|since| now.saturating_duration_since(since) >= timeout)
 	}
 
 	/// See [`crate::session::stream::MediaDemand::wakes`].
@@ -1943,6 +1946,9 @@ impl VideoPipelineInner {
 		// presents by HDR mode into HDR and straight back at every start.
 		let _ = hdr_metadata_tx.send(HdrModeState::new(encoder.encodes_as_hdr(FrameColorSpace::Srgb)));
 		self.activate_reconfigured_epoch(runtime, &packet_tx, applied)?;
+		// Start the 60s attach window once the encoder is ready and the epoch
+		// is active, so slow encoder setup cannot consume the client's grace.
+		self.demand.reset_attach_grace();
 		let quality_reference_bytes =
 			quality_reference_frame_bytes(ctx.width, ctx.height, ctx.format.chroma, ctx.format.bit_depth);
 		let mut fec_controller = FecController::new(
@@ -2071,6 +2077,9 @@ impl VideoPipelineInner {
 		let mut resend_last = false;
 		// Imports were released for the current pause.
 		let mut imports_released = false;
+		// Suspend automatic FEC window decay while no client is attached so an
+		// attaching client does not inherit 0% parity with zero delivery reports.
+		let mut fec_paused = !self.demand.wanted();
 		// A live bitrate installed in the encoder, applied once the first frame
 		// encoded with it has been sent; tracked by rate_generation so a newer
 		// rate never receives an older frame's completion.
@@ -2154,8 +2163,8 @@ impl VideoPipelineInner {
 				sequence_number = 0;
 				let reset_now = std::time::Instant::now();
 				rtp_clock.reset(reset_now);
-				fec_controller.restart(reset_now);
 				fec_controller.limit_max(link_fec_ceiling(ctx.bitrate as u64));
+				fec_controller.restart(reset_now);
 				// The consumer orders BeginEpoch behind every batch of the old
 				// epoch so those complete or discard before activating this one.
 				send_blocking(&frame_ctx_tx, PyroWaveConsumerMessage::ResetCounters(activation))
@@ -2180,7 +2189,16 @@ impl VideoPipelineInner {
 				fec_controller.observe(*fec_feedback_rx.borrow_and_update());
 			}
 			let fec_now = std::time::Instant::now();
-			fec_controller.tick(fec_now);
+			let demand_wanted = self.demand.wanted();
+			if demand_wanted {
+				if fec_paused {
+					fec_controller.restart_window(fec_now);
+					fec_paused = false;
+				}
+				fec_controller.tick(fec_now);
+			} else {
+				fec_paused = true;
+			}
 			parity_budget
 				.level()
 				.store(fec_controller.percentage(), Ordering::Relaxed);
@@ -2198,7 +2216,7 @@ impl VideoPipelineInner {
 
 			// No captures while no client can receive them (PERF-001), and no
 			// client buffers held for them either.
-			if !self.demand.wanted() {
+			if !demand_wanted {
 				if !imports_released {
 					encoder.release_imports();
 					imports_released = true;
@@ -2547,6 +2565,9 @@ impl VideoPipelineInner {
 		let ctx = &self.context;
 		let _ = hdr_metadata_tx.send(HdrModeState::new(ctx.format.hdr));
 		self.activate_reconfigured_epoch(runtime, &packet_tx, applied)?;
+		// Start the 60s attach window once the encoder is ready and the epoch
+		// is active, so slow encoder setup cannot consume the client's grace.
+		self.demand.reset_attach_grace();
 
 		let mut packetizer =
 			Packetizer::new(ctx.encrypt_video, self.keys_rx.clone()).with_fec_pool(self.fec_pool.clone());
@@ -3784,7 +3805,7 @@ mod tests {
 		use super::{ShutdownManager, VideoReconfigureCommand, VideoStreamContext};
 		use std::time::Duration;
 
-		let short_timeout = Duration::from_millis(25);
+		let timeout = super::DETACHED_ENCODER_RELEASE;
 		for wake_by_reconfigure in [true, false] {
 			let demand = crate::session::stream::MediaDemand::new();
 			let tracker = super::DemandTracker::new(demand.clone());
@@ -3796,11 +3817,16 @@ mod tests {
 
 			// Simulate a client that detached past the release timeout,
 			// triggering LoopExit::Release.
+			let detached_at = std::time::Instant::now();
 			demand.set(false);
+			tracker.reset_attach_grace_at(detached_at);
 			assert!(!tracker.wanted());
-			std::thread::sleep(short_timeout + Duration::from_millis(5));
 			assert!(
-				tracker.release_due_after(short_timeout),
+				!tracker.release_due_at(detached_at + timeout - Duration::from_millis(1), timeout),
+				"must not release before timeout elapses"
+			);
+			assert!(
+				tracker.release_due_at(detached_at + timeout, timeout),
 				"precondition: expired unwanted_since would immediately trigger LoopExit::Release"
 			);
 
@@ -3841,30 +3867,44 @@ mod tests {
 			// Still !demand.wanted(), but the attach grace window was reset so the
 			// new epoch must not immediately release its encoder.
 			assert!(!tracker.wanted());
+			let activated_at = std::time::Instant::now();
 			assert!(
-				!tracker.release_due_after(short_timeout) && !tracker.release_due(),
+				!tracker.release_due_at(activated_at, timeout),
 				"new epoch must get a fresh DETACHED_ENCODER_RELEASE grace window"
 			);
+			tracker.reset_attach_grace_at(activated_at);
+			assert!(!tracker.release_due_at(activated_at + timeout - Duration::from_millis(1), timeout));
+			assert!(tracker.release_due_at(activated_at + timeout, timeout));
 
 			// Delayed UDP video ping sets demand.set(true) while the loop is
-			// waiting paused; wait_paused must wake and stay attached.
+			// waiting paused; wait_paused must wake promptly before its 1s poll
+			// fallback and observe demand wanted.
 			let wakes = tracker.wakes();
 			let delayed_demand = demand.clone();
 			let pinger = std::thread::spawn(move || {
 				std::thread::sleep(Duration::from_millis(10));
 				delayed_demand.set(true);
 			});
+			let wait_started = std::time::Instant::now();
 			let _ = tracker.wait_paused(&frame_rx, wakes);
+			assert!(
+				tracker.wanted(),
+				"demand.set(true) must wake wait_paused itself"
+			);
+			assert!(
+				wait_started.elapsed() < Duration::from_millis(500),
+				"wait_paused should wake promptly on demand, not at its 1s timeout"
+			);
 			pinger.join().unwrap();
-			assert!(tracker.wanted());
-			assert!(!tracker.release_due_after(short_timeout));
+			assert!(!tracker.release_due_at(std::time::Instant::now() + timeout, timeout));
 
 			// If the client disconnects again and stays gone, a fresh release
 			// timeout still fires.
 			demand.set(false);
-			assert!(!tracker.release_due_after(short_timeout));
-			std::thread::sleep(short_timeout + Duration::from_millis(5));
-			assert!(tracker.release_due_after(short_timeout));
+			let redetached_at = std::time::Instant::now();
+			tracker.reset_attach_grace_at(redetached_at);
+			assert!(!tracker.release_due_at(redetached_at + timeout - Duration::from_millis(1), timeout));
+			assert!(tracker.release_due_at(redetached_at + timeout, timeout));
 		}
 	}
 
