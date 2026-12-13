@@ -665,7 +665,7 @@ async fn run_pyrowave_packet_consumer(
 	let return_encoded_buf = |buf: Vec<u8>| {
 		if !buf.is_empty()
 			&& let Ok(mut guard) = encoded_pool.lock()
-			&& guard.len() < 4
+			&& guard.len() < 2
 		{
 			guard.push(buf);
 		}
@@ -848,8 +848,10 @@ async fn run_pyrowave_packet_consumer(
 			continue;
 		}
 
-		let mut packetize = || {
-			packetizer.packetize(
+		// Runs on the dedicated `video-packetize` OS thread (see `ConsumerThread`),
+		// so packetizing directly never blocks a Tokio worker or triggers `block_in_place`.
+		let mut shards = packetizer
+			.packetize(
 				&encoded.data[..encoded.data_size],
 				// Every PyroWave frame is intra-coded.
 				FrameType::Key,
@@ -861,15 +863,7 @@ async fn run_pyrowave_packet_consumer(
 				rtp_timestamp,
 				latency,
 			)
-		};
-		let offload = encoded.data_size >= PACKETIZE_OFFLOAD_BYTES
-			&& tokio::runtime::Handle::current().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread;
-		let mut shards = if offload {
-			tokio::task::block_in_place(packetize)
-		} else {
-			packetize()
-		}
-		.map_err(|()| "failed to packetize PyroWave frame".to_string())?;
+			.map_err(|()| "failed to packetize PyroWave frame".to_string())?;
 
 		if is_replay {
 			return_encoded_buf(encoded.data);
@@ -971,10 +965,6 @@ pub(crate) struct EpochActivation {
 	pub generation: u64,
 	pub applied: tokio::sync::oneshot::Sender<Result<(), ()>>,
 }
-
-/// Encoded frames at least this large are packetized with
-/// `tokio::task::block_in_place`; see `run_packet_consumer`.
-const PACKETIZE_OFFLOAD_BYTES: usize = 128 * 1024;
 
 /// An owned useful-work credit travels from submission through transport release.
 use super::shard_batch::NetworkCredit as InFlightGuard;
@@ -1190,30 +1180,19 @@ async fn run_packet_consumer(
 			continue;
 		}
 
-		let mut packetize = || {
-			packetizer.packetize(
-				&packet.data,
-				frame_type,
-				ctx.packet_size,
-				fec_controller.minimum_packets(ctx.minimum_fec_packets),
-				fec_controller.percentage(),
-				frame_number,
-				&mut sequence_number,
-				rtp_timestamp,
-				latency_100us,
-			)
-		};
-		// Large frames (FEC and encryption scale with size) can occupy a runtime
-		// worker for about a millisecond; let the runtime move its other tasks
-		// off this worker meanwhile. Ordering is unchanged: this task still
-		// packetizes one frame at a time (review 2026-10-05 PERF-002).
-		let offload = packet.data.len() >= PACKETIZE_OFFLOAD_BYTES
-			&& tokio::runtime::Handle::current().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread;
-		let packetized = if offload {
-			tokio::task::block_in_place(packetize)
-		} else {
-			packetize()
-		};
+		// Runs on the dedicated `video-packetize` OS thread (see `ConsumerThread`),
+		// so packetizing directly never blocks a Tokio worker or triggers `block_in_place`.
+		let packetized = packetizer.packetize(
+			&packet.data,
+			frame_type,
+			ctx.packet_size,
+			fec_controller.minimum_packets(ctx.minimum_fec_packets),
+			fec_controller.percentage(),
+			frame_number,
+			&mut sequence_number,
+			rtp_timestamp,
+			latency_100us,
+		);
 		let mut shards = match packetized {
 			Ok(shards) => shards,
 			// Drop just this frame rather than tearing down the session: the
@@ -2199,9 +2178,10 @@ impl VideoPipelineInner {
 		// number outstanding, so a send never finds the channel full.
 		let (completion_tx, completion_rx) = std::sync::mpsc::sync_channel::<PyroWaveCompletion>(MAX_FRAMES_IN_FLIGHT);
 		let (frame_ctx_tx, frame_ctx_rx) = mpsc::channel::<PyroWaveConsumerMessage>(MAX_FRAMES_IN_FLIGHT + 2);
-		let consumer = ConsumerTask::new(
+		let consumer = ConsumerThread::spawn(
 			runtime,
-			runtime.spawn(run_pyrowave_packet_consumer(
+			"video-packetize",
+			run_pyrowave_packet_consumer(
 				frame_ctx_rx,
 				packet_tx,
 				stats_tx,
@@ -2215,8 +2195,8 @@ impl VideoPipelineInner {
 				fec_feedback_rx,
 				parity_budget.level(),
 				self.authorization_rx.clone(),
-			)),
-		);
+			),
+		)?;
 		// Counts epochs, so a completion of an older epoch cannot apply a rate
 		// staged in a newer one.
 		let mut epoch = 0u64;
@@ -2594,20 +2574,16 @@ impl VideoPipelineInner {
 		)
 		.percentage();
 		let mut parity_budget = EncoderBudget::new(self.config.fec_mode, initial_parity, ctx.bitrate as u64);
-		let consumer = ConsumerTask::new(runtime, {
+		let consumer = ConsumerThread::spawn(runtime, "video-packetize", {
 			let ctx = self.context.clone();
 			let config = self.config.clone();
 			let parity_level = parity_budget.level();
 			let fec_feedback_rx = self.fec_feedback_rx.clone();
 			let authorization_rx = self.authorization_rx.clone();
 			let in_flight = in_flight.clone();
-			// The packetize/send half is pure async work (await the encode future,
-			// packetize, send) with no blocking GPU calls, so it runs as a task on
-			// moonshine's main runtime — a green thread multiplexed with the rest of
-			// the session — rather than its own OS thread. Only this capture/encode
-			// loop needs a real thread, as it blocks on the frame channel and the
-			// Vulkan submit path.
-			runtime.spawn(run_packet_consumer(
+			// Dedicated OS thread so CPU-bound packetization/FEC never blocks a
+			// Tokio worker or invokes `block_in_place` (which spawns extra workers).
+			run_packet_consumer(
 				frame_ctx_rx,
 				packet_tx,
 				stats_tx,
@@ -2619,8 +2595,8 @@ impl VideoPipelineInner {
 				fec_feedback_rx,
 				authorization_rx,
 				parity_level,
-			))
-		});
+			)
+		})?;
 
 		// Recovery policy and bounded diagnostics for frame failures.
 		let mut failures = FailurePolicy::default();
@@ -3403,40 +3379,64 @@ impl VideoPipelineInner {
 	}
 }
 
-/// The packet consumer task of one encoder epoch.
+/// The dedicated packet-consumer OS thread of one encoder epoch.
 ///
+/// Running packetization and FEC on its own OS thread avoids occupying Tokio
+/// workers and eliminates per-frame `tokio::task::block_in_place` handoffs.
 /// Normal exits join it so the final packets are delivered and a terminal
 /// failure it stopped on is surfaced. Any other exit (an early terminal error)
-/// aborts it and still waits, so the task never outlives the pipeline thread's
-/// completion guard.
-struct ConsumerTask<'a> {
-	runtime: &'a tokio::runtime::Handle,
-	handle: Option<tokio::task::JoinHandle<Result<(), String>>>,
+/// signals cancellation and still joins, so the thread never outlives the
+/// pipeline thread's completion guard.
+struct ConsumerThread {
+	cancel: Option<tokio::sync::oneshot::Sender<()>>,
+	handle: Option<std::thread::JoinHandle<Result<(), String>>>,
 }
 
-impl<'a> ConsumerTask<'a> {
-	fn new(runtime: &'a tokio::runtime::Handle, handle: tokio::task::JoinHandle<Result<(), String>>) -> Self {
-		Self {
-			runtime,
+impl ConsumerThread {
+	fn spawn<F>(runtime: &tokio::runtime::Handle, name: &str, future: F) -> Result<Self, String>
+	where
+		F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+	{
+		let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+		let runtime = runtime.clone();
+		let handle = std::thread::Builder::new()
+			.name(name.to_string())
+			.spawn(move || {
+				runtime.block_on(async move {
+					tokio::select! {
+						biased;
+						_ = cancel_rx => Ok(()),
+						result = future => result,
+					}
+				})
+			})
+			.map_err(|e| format!("failed to start {name} thread: {e}"))?;
+		Ok(Self {
+			cancel: Some(cancel_tx),
 			handle: Some(handle),
-		}
+		})
 	}
 
 	fn join(mut self) -> Result<(), String> {
 		let handle = self.handle.take().expect("consumer joined once");
-		match self.runtime.block_on(handle) {
+		// Keep `self.cancel` alive until after `join` so the consumer drains
+		// all queued messages until its sender closes.
+		let result = match handle.join() {
 			Ok(result) => result,
-			Err(e) => Err(format!("packet consumer task failed: {e}")),
-		}
+			Err(_) => Err("packet consumer thread panicked".to_string()),
+		};
+		let _ = self.cancel.take();
+		result
 	}
 }
 
-impl Drop for ConsumerTask<'_> {
+impl Drop for ConsumerThread {
 	fn drop(&mut self) {
+		if let Some(cancel) = self.cancel.take() {
+			let _ = cancel.send(());
+		}
 		if let Some(handle) = self.handle.take() {
-			// Runs on the pipeline OS thread, never on a runtime worker.
-			handle.abort();
-			let _ = self.runtime.block_on(handle);
+			let _ = handle.join();
 		}
 	}
 }

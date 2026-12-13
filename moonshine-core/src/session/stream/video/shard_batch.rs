@@ -163,7 +163,8 @@ pub(crate) struct TransportCompletion {
 }
 
 /// Maximum recycled frame shard allocations retained by a stream's packetizer.
-const MAX_POOLED_SHARD_BUFFERS: usize = 4;
+/// At steady state at most two batches overlap (one sending, one packetizing).
+const MAX_POOLED_SHARD_BUFFERS: usize = 2;
 /// Skip retaining extreme outlier allocations across frames.
 const MAX_POOLED_SHARD_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 

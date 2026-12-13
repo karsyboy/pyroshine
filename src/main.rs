@@ -135,7 +135,12 @@ fn main() -> Result<(), ()> {
 	// the device helper enters the sandbox's namespaces, which needs a single-threaded process.
 	moonshine_core::sandbox::run_helper_if_requested();
 
+	// Media encoding, compositing, audio and FEC run on dedicated OS threads.
+	// Capping Tokio workers avoids multi-core work-stealing bounce and extra
+	// glibc malloc arenas while keeping concurrency for network, control and UI.
+	let worker_threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 2));
 	tokio::runtime::Builder::new_multi_thread()
+		.worker_threads(worker_threads)
 		.enable_all()
 		.build()
 		.map_err(|e| eprintln!("Failed to start the async runtime: {e}"))?
