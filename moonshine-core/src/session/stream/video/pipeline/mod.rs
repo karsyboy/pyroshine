@@ -48,7 +48,7 @@ pub use backend::{EncoderBackend, EncoderPreference, EncoderTable};
 pub use convert::ConversionQueueMode;
 use convert::{ChromaSiting, ColorSpace, ConvertFormat, InputConverter, Target};
 pub(crate) use dmabuf::KcmpProbe;
-use dmabuf::{DmaBufImport, DmaBufImporter, DmaBufPlane};
+use dmabuf::{DmaBufImport, DmaBufImporter, DmaBufPlane, MAX_PLANES};
 use failure::{EncodeFailure, EncodeStage, FailurePolicy, Recovery, SourceAccess};
 
 use pixelforge::{
@@ -2997,9 +2997,9 @@ impl VideoPipelineInner {
 					offset: 0,
 					stride: 0,
 					modifier: 0,
-				}; 4];
-				let plane_count = frame.planes().len().min(4);
-				for (i, p) in frame.planes().take(4).enumerate() {
+				}; MAX_PLANES];
+				let plane_count = frame.planes().len().min(MAX_PLANES);
+				for (i, p) in frame.planes().take(MAX_PLANES).enumerate() {
 					planes_buf[i] = DmaBufPlane {
 						fd: p.fd.as_raw_fd(),
 						offset: p.offset,
