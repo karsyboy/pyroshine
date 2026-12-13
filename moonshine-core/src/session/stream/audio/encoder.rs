@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use async_shutdown::ShutdownManager;
 use fec_rs::galois;
 use tokio::sync::mpsc;
@@ -10,7 +12,8 @@ use crate::session::manager::SessionShutdownReason;
 
 use crate::session::stream::audio::pulse_server::AudioFrame;
 use crate::session::stream::audio::{
-	AudioEncoderReconfigure, AudioPacketMessage, AudioStreamContext, OpusStreamConfig,
+	AudioEncoderReconfigure, AudioPacketMessage, AudioStreamContext, DirectAudioTarget, DirectSendOutcome,
+	OpusStreamConfig,
 };
 
 const NR_DATA_SHARDS: usize = 4;
@@ -71,6 +74,7 @@ fn update_parity(parity: &mut [[u8; MAX_SHARD_SIZE]; NR_PARITY_SHARDS], column: 
 pub(crate) struct AudioEncoder {}
 
 impl AudioEncoder {
+	#[cfg(test)]
 	#[allow(clippy::too_many_arguments)]
 	pub fn spawn(
 		sample_rate: u32,
@@ -84,6 +88,37 @@ impl AudioEncoder {
 		reconfigure_rx: crossbeam_channel::Receiver<AudioEncoderReconfigure>,
 		generation: u64,
 		demand: crate::session::stream::MediaDemand,
+	) -> Result<(), ()> {
+		Self::spawn_with_direct(
+			sample_rate,
+			context,
+			frame_rx,
+			frame_recycle_tx,
+			keys_rx,
+			packet_tx,
+			stop,
+			start,
+			reconfigure_rx,
+			generation,
+			demand,
+			None,
+		)
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	pub fn spawn_with_direct(
+		sample_rate: u32,
+		context: AudioStreamContext,
+		frame_rx: crossbeam_channel::Receiver<AudioFrame>,
+		frame_recycle_tx: crossbeam_channel::Sender<AudioFrame>,
+		keys_rx: SessionKeysReceiver,
+		packet_tx: mpsc::Sender<AudioPacketMessage>,
+		stop: ShutdownManager<SessionShutdownReason>,
+		start: StartWaiter,
+		reconfigure_rx: crossbeam_channel::Receiver<AudioEncoderReconfigure>,
+		generation: u64,
+		demand: crate::session::stream::MediaDemand,
+		direct_target: Option<Arc<DirectAudioTarget>>,
 	) -> Result<(), ()> {
 		let stream_config = &context.audio_config.stream_config;
 		tracing::debug!("Starting audio encoder.");
@@ -117,6 +152,7 @@ impl AudioEncoder {
 					reconfigure_rx,
 					generation,
 					demand,
+					direct_target,
 				)
 			})
 			.map_err(|e| tracing::error!("Failed to start audio encode thread: {e}"))?;
@@ -185,11 +221,8 @@ impl AudioEncoderInner {
 		reconfigure_rx: crossbeam_channel::Receiver<AudioEncoderReconfigure>,
 		mut generation: u64,
 		demand: crate::session::stream::MediaDemand,
+		direct_target: Option<Arc<DirectAudioTarget>>,
 	) {
-		let rt = tokio::runtime::Builder::new_current_thread()
-			.enable_all()
-			.build()
-			.expect("Failed to build tokio runtime for audio encoder");
 		// The keys published with the starting generation. Captured now rather
 		// than at `StartB`, which may arrive after a newer resume published other
 		// keys; that resume's PLAY then reconfigures with its own snapshot.
@@ -197,7 +230,6 @@ impl AudioEncoderInner {
 		// Reconfiguration is served before `StartB` (a reconnect may negotiate
 		// with a session whose client never sent it); encoding is not.
 		let mut started = false;
-		let not_started = crossbeam_channel::never::<AudioFrame>();
 		let mut sequence_number = 0u16;
 		let mut rtp_clock = AudioRtpClock::new(packet_duration_ms);
 
@@ -205,6 +237,22 @@ impl AudioEncoderInner {
 		let mut base_timestamp = 0u32;
 		// Opus writes into the RTP payload, leaving a full block for CBC padding.
 		let mut packet = [0u8; MAX_SHARD_SIZE];
+		let mut repair_buf = [0u8; MAX_PACKET_SIZE];
+
+		let send_packet = |generation: u64, bytes: &[u8]| -> bool {
+			if let Some(direct) = &direct_target {
+				match direct.try_send(generation, bytes) {
+					DirectSendOutcome::Sent | DirectSendOutcome::Drop => return true,
+					DirectSendOutcome::FallbackChannel => {},
+				}
+			}
+			packet_tx
+				.blocking_send(AudioPacketMessage::Packet {
+					generation,
+					data: bytes.to_vec(),
+				})
+				.is_ok()
+		};
 
 		while !stop.is_shutdown_triggered() {
 			let frame = loop {
@@ -220,64 +268,88 @@ impl AudioEncoderInner {
 						});
 					}
 				}
-				let frames = if started { &frame_rx } else { &not_started };
-				crossbeam_channel::select! {
-					recv(reconfigure_rx) -> command => {
-						let command = match command {
-							Ok(command) => command,
-							Err(_) => return,
-						};
-						match create_encoder(sample_rate, &command.context.audio_config.stream_config, command.context.packet_duration_ms) {
-							Ok(reconfigured) => encoder = reconfigured,
-							Err(()) => {
-								let _ = command.applied.send(Err(()));
+
+				let pending_reconfigure = if !started {
+					match reconfigure_rx.recv_timeout(std::time::Duration::from_millis(5)) {
+						Ok(command) => Some(command),
+						Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+							if stop.is_shutdown_triggered() {
+								tracing::debug!("Audio encoder stopped before start signal.");
 								return;
-							},
-						}
-						encrypt = command.context.encrypt_audio;
-						generation = command.generation;
-						keys = command.keys;
-						sequence_number = 0;
-						rtp_clock = AudioRtpClock::new(command.context.packet_duration_ms);
-						parity.fill([0; MAX_SHARD_SIZE]);
-						while let Ok(stale) = frame_rx.try_recv() {
-							let _ = frame_recycle_tx.try_send(AudioFrame {
-								buf: stale.buf,
-								capture_ts_ms: 0,
-				generation,
-							});
-						}
-						let (ready, waiting) = tokio::sync::oneshot::channel();
-						if packet_tx.blocking_send(AudioPacketMessage::BeginEpoch {
+							}
+							continue;
+						},
+						Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+					}
+				} else {
+					match reconfigure_rx.try_recv() {
+						Ok(command) => Some(command),
+						Err(crossbeam_channel::TryRecvError::Empty) => None,
+						Err(crossbeam_channel::TryRecvError::Disconnected) => return,
+					}
+				};
+
+				if let Some(command) = pending_reconfigure {
+					match create_encoder(
+						sample_rate,
+						&command.context.audio_config.stream_config,
+						command.context.packet_duration_ms,
+					) {
+						Ok(reconfigured) => encoder = reconfigured,
+						Err(()) => {
+							let _ = command.applied.send(Err(()));
+							return;
+						},
+					}
+					encrypt = command.context.encrypt_audio;
+					generation = command.generation;
+					keys = command.keys;
+					sequence_number = 0;
+					rtp_clock = AudioRtpClock::new(command.context.packet_duration_ms);
+					parity.fill([0; MAX_SHARD_SIZE]);
+					while let Ok(stale) = frame_rx.try_recv() {
+						let _ = frame_recycle_tx.try_send(AudioFrame {
+							buf: stale.buf,
+							capture_ts_ms: 0,
+							generation,
+						});
+					}
+					let (ready, waiting) = tokio::sync::oneshot::channel();
+					if packet_tx
+						.blocking_send(AudioPacketMessage::BeginEpoch {
 							generation,
 							qos: command.context.qos,
 							ready,
-						}).is_err() || rt.block_on(waiting).is_err() {
-							let _ = command.applied.send(Err(()));
-							return;
+						})
+						.is_err()
+						|| waiting.blocking_recv().is_err()
+					{
+						let _ = command.applied.send(Err(()));
+						return;
+					}
+					let _ = command.applied.send(Ok(()));
+					continue;
+				}
+
+				// Steady state: wait directly on the single frame channel (no
+				// crossbeam `select!` registration/unregistration every 5 ms).
+				match frame_rx.recv_timeout(std::time::Duration::from_millis(25)) {
+					Ok(frame) => {
+						// While no client receives audio (PERF-001), the PCM is
+						// returned unencoded; Pulse keeps serving the application.
+						if frame.generation == generation && demand.wanted() {
+							break frame;
 						}
-						let _ = command.applied.send(Ok(()));
+						let _ = frame_recycle_tx.try_send(frame);
 					},
-					recv(frames) -> frame => match frame {
-						Ok(frame) => {
-							// While no client receives audio (PERF-001), the PCM is
-							// returned unencoded; Pulse keeps serving the application.
-							if frame.generation == generation && demand.wanted() { break frame; }
-							let _ = frame_recycle_tx.try_send(frame);
-						},
-						Err(_) => {
-							tracing::debug!("PulseServer channel closed.");
-							return;
-						},
-					},
-					// Polls the start latch before `StartB` and the stop afterwards.
-					default(std::time::Duration::from_millis(if started { 100 } else { 5 })) => {
+					Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
 						if stop.is_shutdown_triggered() {
-							if !started {
-								tracing::debug!("Audio encoder stopped before start signal.");
-							}
 							return;
 						}
+					},
+					Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+						tracing::debug!("PulseServer channel closed.");
+						return;
 					},
 				}
 			};
@@ -333,42 +405,38 @@ impl AudioEncoderInner {
 			update_parity(&mut parity, column, data);
 			sequence_number = sequence_number.wrapping_add(1);
 
-			if packet_tx
-				.blocking_send(AudioPacketMessage::Packet {
-					generation,
-					data: data.to_vec(),
-				})
-				.is_err()
-			{
+			if !send_packet(generation, data) {
 				tracing::debug!("Failed to send packet over channel, channel is likely closed.");
 				break;
 			}
 
 			if column == NR_DATA_SHARDS - 1 {
 				let base_sequence = sequence_number.wrapping_sub(NR_DATA_SHARDS as u16);
+				let payload_tail_len = data.len() - RTP_HEADER_SIZE;
+				let repair_len = 24 + payload_tail_len;
+				let mut send_failed = false;
 				for (index, row) in parity.iter().enumerate() {
 					// Keep the parity-coded first RTP byte. The remaining fields
 					// describe the repair packet and the block it protects.
-					let mut repair = Vec::with_capacity(data.len() + FEC_HEADER_SIZE);
-					repair.extend_from_slice(&[row[0], 127]);
-					repair.extend_from_slice(&sequence_number.wrapping_add(index as u16).to_be_bytes());
-					repair.extend_from_slice(&[0; 8]); // timestamp, SSRC
-					repair.extend_from_slice(&[index as u8, 97]);
-					repair.extend_from_slice(&base_sequence.to_be_bytes());
-					repair.extend_from_slice(&base_timestamp.to_be_bytes());
-					repair.extend_from_slice(&[0; 4]); // SSRC
-					repair.extend_from_slice(&row[RTP_HEADER_SIZE..data.len()]);
+					repair_buf[0] = row[0];
+					repair_buf[1] = 127;
+					repair_buf[2..4].copy_from_slice(&sequence_number.wrapping_add(index as u16).to_be_bytes());
+					repair_buf[4..12].fill(0); // timestamp, SSRC
+					repair_buf[12] = index as u8;
+					repair_buf[13] = 97;
+					repair_buf[14..16].copy_from_slice(&base_sequence.to_be_bytes());
+					repair_buf[16..20].copy_from_slice(&base_timestamp.to_be_bytes());
+					repair_buf[20..24].fill(0); // SSRC
+					repair_buf[24..repair_len].copy_from_slice(&row[RTP_HEADER_SIZE..data.len()]);
 
-					if packet_tx
-						.blocking_send(AudioPacketMessage::Packet {
-							generation,
-							data: repair,
-						})
-						.is_err()
-					{
+					if !send_packet(generation, &repair_buf[..repair_len]) {
 						tracing::debug!("Failed to send packet over channel, channel is likely closed.");
+						send_failed = true;
 						break;
 					}
+				}
+				if send_failed {
+					break;
 				}
 			}
 
@@ -890,5 +958,41 @@ mod tests {
 			assert_eq!(iv[..4], expected.to_be_bytes(), "{key_id} + {sequence}");
 			assert_eq!(iv[4..], [0; 12]);
 		}
+	}
+
+	#[tokio::test]
+	async fn direct_udp_target_sends_without_channel_and_respects_pause_and_generation() {
+		use crate::session::authorization::StreamAuthorization;
+		use std::time::Duration;
+
+		let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let client_addr = client.local_addr().unwrap();
+		let auth = StreamAuthorization::new(1, "127.0.0.1".parse().unwrap()).unwrap();
+		let (auth_tx, auth_rx) = tokio::sync::watch::channel(auth);
+		let target = DirectAudioTarget::from_tokio(&server, auth_rx).unwrap();
+
+		// Before publish, datagrams are dropped without waking the channel.
+		assert_eq!(target.try_send(1, b"early"), DirectSendOutcome::Drop);
+
+		// Once published for the active generation, datagrams go straight out over UDP.
+		target.publish(true, false, 1, Some((1, client_addr)));
+		assert_eq!(target.try_send(1, b"direct-audio"), DirectSendOutcome::Sent);
+		let mut buf = [0u8; 32];
+		let (len, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(&buf[..len], b"direct-audio");
+
+		// Pause clears the target immediately.
+		target.publish(true, true, 1, None);
+		assert_eq!(target.try_send(1, b"paused"), DirectSendOutcome::Drop);
+
+		// Re-publishing then rotating authorization generation suppresses stale packets.
+		target.publish(true, false, 1, Some((1, client_addr)));
+		let auth2 = StreamAuthorization::new(2, "127.0.0.1".parse().unwrap()).unwrap();
+		auth_tx.send_replace(auth2);
+		assert_eq!(target.try_send(1, b"stale"), DirectSendOutcome::Drop);
 	}
 }
