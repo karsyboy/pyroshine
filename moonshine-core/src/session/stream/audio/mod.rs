@@ -7,12 +7,14 @@ use std::time::{Duration, Instant};
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
 use strum_macros::Display;
+#[cfg(test)]
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 use crate::session::authorization::MediaStream;
 use crate::session::lifecycle::{StartLatch, StartWaiter, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
+use crate::session::stream::ReadableUdpSocket;
 use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 
 use self::encoder::AudioEncoder;
@@ -522,8 +524,10 @@ pub(crate) enum DirectSendOutcome {
 }
 
 impl DirectAudioTarget {
-	pub(crate) fn from_tokio(socket: &UdpSocket, authorization: AuthorizationReceiver) -> std::io::Result<Self> {
-		use std::os::fd::AsFd;
+	pub(crate) fn from_tokio(
+		socket: &impl std::os::fd::AsFd,
+		authorization: AuthorizationReceiver,
+	) -> std::io::Result<Self> {
 		let owned = socket.as_fd().try_clone_to_owned()?;
 		let std_socket = std::net::UdpSocket::from(owned);
 		Ok(Self {
@@ -708,7 +712,7 @@ pub(crate) struct AudioStream {
 	pulse_socket: Option<UnixListener>,
 	pub pulse_socket_path: PathBuf,
 	pub(crate) desktop_sink: Option<String>,
-	udp_socket: tokio::net::UdpSocket,
+	udp_socket: ReadableUdpSocket,
 	/// The client's microphone; `None` when `[stream.audio] microphone` is off.
 	microphone: Option<microphone::MicrophoneSocket>,
 	source: AudioSource,
@@ -734,7 +738,7 @@ impl AudioStream {
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, ()> {
 		if let AudioSource::Desktop { .. } = source {
-			let udp_socket = UdpSocket::bind((address.as_str(), config.port))
+			let udp_socket = ReadableUdpSocket::bind((address.as_str(), config.port))
 				.await
 				.map_err(|e| tracing::error!("Failed to bind to UDP socket: {e}"))?;
 			let microphone = bind_microphone(&config, &address).await;
@@ -768,7 +772,7 @@ impl AudioStream {
 	) -> Result<Self, ()> {
 		tracing::debug!("Initializing audio stream.");
 
-		let udp_socket = UdpSocket::bind((address.as_str(), config.port))
+		let udp_socket = ReadableUdpSocket::bind((address.as_str(), config.port))
 			.await
 			.map_err(|e| tracing::error!("Failed to bind to UDP socket: {e}"))?;
 		let microphone = bind_microphone(&config, &address).await;
@@ -949,7 +953,7 @@ fn spawn_handle_audio_packets(
 ) {
 	spawn_handle_audio_packets_with_direct(
 		packet_rx,
-		socket,
+		ReadableUdpSocket::from_tokio(socket).unwrap(),
 		authorization,
 		initial_generation,
 		demand,
@@ -963,7 +967,7 @@ fn spawn_handle_audio_packets(
 #[allow(clippy::too_many_arguments)]
 fn spawn_handle_audio_packets_with_direct(
 	packet_rx: mpsc::Receiver<AudioPacketMessage>,
-	socket: UdpSocket,
+	socket: ReadableUdpSocket,
 	authorization: AuthorizationReceiver,
 	initial_generation: u64,
 	demand: crate::session::stream::MediaDemand,
