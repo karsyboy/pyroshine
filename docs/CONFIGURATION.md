@@ -466,9 +466,32 @@ Every Game Mode application runs in a sandbox; see [`[sandbox]`](#sandbox).
 It gets the environment of your user's systemd manager (as a user service
 would), then Pyroshine's variables, then `env`.
 
-Applications inherit `MOONSHINE_CLIENT_WIDTH`, `MOONSHINE_CLIENT_HEIGHT`, and
-`MOONSHINE_CLIENT_FRAMERATE`; these are runtime environment variables, not TOML
-fields. See [tips](TIPS.md) for Gamescope and hooks.
+Applications and their host pre/post commands receive a snapshot of the original
+launch. These are runtime environment variables, not TOML fields:
+
+| Variable | Value |
+| --- | --- |
+| `MOONSHINE_APP_ID`, `MOONSHINE_APP_NAME` | Application ID and title. |
+| `MOONSHINE_CLIENT_WIDTH`, `MOONSHINE_CLIENT_HEIGHT` | Requested width and height in pixels. |
+| `MOONSHINE_CLIENT_FRAMERATE`, `MOONSHINE_CLIENT_FPS` | Requested refresh rate in Hz (equivalent). |
+| `MOONSHINE_CLIENT_HDR` | `true` or `false`: the client's original HDR request, even if capture cannot support it. |
+| `MOONSHINE_CLIENT_AUDIO_CONFIGURATION` | `2.0`, `5.1` or `7.1`. |
+| `MOONSHINE_CLIENT_AUDIO_CHANNELS`, `MOONSHINE_CLIENT_AUDIO_CHANNEL_MASK` | Requested channel count and channel mask, in decimal. |
+| `MOONSHINE_CLIENT_VRR` | `true` or `false`: the client's original VRR request. |
+| `MOONSHINE_SESSION_ID` | Random UUID identifying this application launch; not a credential. |
+
+Sunshine-compatible aliases are `SUNSHINE_APP_ID`, `SUNSHINE_APP_NAME`,
+`SUNSHINE_CLIENT_WIDTH`, `SUNSHINE_CLIENT_HEIGHT`, `SUNSHINE_CLIENT_FPS`,
+`SUNSHINE_CLIENT_HDR` and `SUNSHINE_CLIENT_AUDIO_CONFIGURATION`. They are generated
+from the same values. As with other environment variables, the application's
+`env` table takes precedence by exact name; overriding one spelling explicitly
+can therefore make it differ from its aliases. A resume does not update the
+application's environment or rerun its pre commands. `DXVK_HDR` remains a
+separate capability-based setting; requested HDR is not negotiated HDR for a Moonlight launch. For browser launches,
+the current session context carries the selected initial format rather than
+the original browser HDR preference.
+See [tips](TIPS.md) for Gamescope and hooks and the
+[environment example](../examples/application-hooks/README.md).
 
 In Game Mode an application's sound goes only to the stream. PulseAudio clients
 reach Pyroshine's audio server through `PULSE_SERVER`; `PIPEWIRE_REMOTE` keeps

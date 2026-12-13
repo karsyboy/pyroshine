@@ -1311,6 +1311,24 @@ mod tests {
 	}
 
 	#[test]
+	fn configured_launch_variables_keep_exact_name_precedence() {
+		let mut context = test_context();
+		context.extra_env.extend([
+			("MOONSHINE_CLIENT_FRAMERATE".into(), "120".into()),
+			("MOONSHINE_CLIENT_FPS".into(), "120".into()),
+			("SUNSHINE_CLIENT_FPS".into(), "120".into()),
+		]);
+		let configured =
+			std::collections::BTreeMap::from([("MOONSHINE_CLIENT_FRAMERATE".to_string(), "60".to_string())]);
+		let env = super::make_envs(&context, &[], &configured).unwrap();
+		let effective: std::collections::BTreeMap<_, _> =
+			env.iter().filter_map(|entry| entry.split_once('=')).collect();
+		assert_eq!(effective["MOONSHINE_CLIENT_FRAMERATE"], "60");
+		assert_eq!(effective["MOONSHINE_CLIENT_FPS"], "120");
+		assert_eq!(effective["SUNSHINE_CLIENT_FPS"], "120");
+	}
+
+	#[test]
 	fn working_directory_is_optional() {
 		let unset: ApplicationConfig = toml::from_str("title = \"Game\"\ncommand = [\"g\"]").unwrap();
 		assert_eq!(unset.working_directory, None);

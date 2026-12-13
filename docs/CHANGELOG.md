@@ -14,6 +14,10 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Added
+
+- Applications and host pre/post commands receive additional launch environment variables for application identity, requested FPS, HDR, audio and VRR, a per-launch UUID, and Sunshine-compatible aliases for equivalent values. The environment is fixed for the application lifetime; for Moonlight, HDR describes the client request, not the capture capability or negotiated format.
+
 ## [v0.24.1] - 2026-12-13
 
 ### Fixed

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -33,6 +32,7 @@ use self::stream::control::ControlStreamConfig;
 use self::stream::video::VideoStreamConfig;
 
 pub mod application;
+mod application_environment;
 pub mod authorization;
 pub mod browser;
 pub(crate) mod capture;
@@ -544,6 +544,7 @@ impl InitializedSession {
 			});
 		};
 		let pulse_socket_path = audio.pulse_socket_path.clone();
+		let extra_env = application_environment::snapshot(&context, capabilities.hdr());
 
 		let application = Application::spawn(
 			context.application.clone(),
@@ -561,15 +562,7 @@ impl InitializedSession {
 				// Fixed for the application's lifetime: a resume at another frame
 				// rate keeps the limit the launching stream set.
 				frame_limit: frame_limit::resolve(frame_limit, &context.application.frame_limit, context.refresh_rate),
-				// Populate extra_env with width, height and refreshrate values of the client for e.g. scripting
-				extra_env: HashMap::from([
-					("MOONSHINE_CLIENT_WIDTH".to_string(), context.resolution.0.to_string()),
-					("MOONSHINE_CLIENT_HEIGHT".to_string(), context.resolution.1.to_string()),
-					(
-						"MOONSHINE_CLIENT_FRAMERATE".to_string(),
-						context.refresh_rate.to_string(),
-					),
-				]),
+				extra_env,
 			},
 			stop,
 			cause,
