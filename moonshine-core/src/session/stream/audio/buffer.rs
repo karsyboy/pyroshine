@@ -126,12 +126,7 @@ where
 				if buffer.len_frames() < mix {
 					return false;
 				}
-				for out_frame in output.chunks_exact_mut(F::CHANNELS).take(mix) {
-					let frame = buffer.read_frame().unwrap_or(F::EQUILIBRIUM);
-					for (ch, (out, sample)) in out_frame.iter_mut().zip(frame.channels()).enumerate() {
-						*out += sample * vol[ch % vol.len()];
-					}
-				}
+				buffer.drain_and_mix(mix, output, vol);
 				true
 			},
 			PlaybackBuffer::Resampling(resampling) => resampling.drain_and_mix(num_frames, mix, output, vol, tail),
@@ -263,6 +258,93 @@ where
 	fn len_frames(&self) -> usize {
 		let input_channels = self.sample_spec.channels as usize;
 		self.inner.len() / (input_channels * self.bpp)
+	}
+
+	fn drain_and_mix(&mut self, mix: usize, output: &mut [f32], vol: &[f32]) {
+		let mix = mix.min(output.len() / F::CHANNELS);
+		if mix == 0 {
+			return;
+		}
+		if self.mixer.gains.is_none()
+			&& F::CHANNELS <= 8
+			&& !vol.is_empty()
+			&& matches!(
+				self.sample_spec.format,
+				pulse::SampleFormat::Float32Le | pulse::SampleFormat::S16Le
+			) {
+			let mut ch_vol = [0.0f32; 8];
+			for (ch, slot) in ch_vol.iter_mut().take(F::CHANNELS).enumerate() {
+				*slot = vol[ch % vol.len()];
+			}
+			let frame_bytes = F::CHANNELS * self.bpp;
+			let format = self.sample_spec.format;
+			let mut remaining = mix;
+			let mut out_offset = 0;
+			while remaining > 0 {
+				let (first, _) = self.inner.as_slices();
+				let whole_frames = (first.len() / frame_bytes).min(remaining);
+				if whole_frames > 0 {
+					let byte_len = whole_frames * frame_bytes;
+					let out_slice = &mut output[out_offset..out_offset + whole_frames * F::CHANNELS];
+					match format {
+						pulse::SampleFormat::Float32Le => {
+							for (src_frame, out_frame) in first[..byte_len]
+								.chunks_exact(frame_bytes)
+								.zip(out_slice.chunks_exact_mut(F::CHANNELS))
+							{
+								for (ch, (src, out)) in src_frame
+									.as_chunks::<4>()
+									.0
+									.iter()
+									.zip(out_frame.iter_mut())
+									.enumerate()
+								{
+									let sample = f32::from_le_bytes(*src);
+									*out += sample * ch_vol[ch];
+								}
+							}
+						},
+						pulse::SampleFormat::S16Le => {
+							use dasp::Sample;
+							for (src_frame, out_frame) in first[..byte_len]
+								.chunks_exact(frame_bytes)
+								.zip(out_slice.chunks_exact_mut(F::CHANNELS))
+							{
+								for (ch, (src, out)) in src_frame
+									.as_chunks::<2>()
+									.0
+									.iter()
+									.zip(out_frame.iter_mut())
+									.enumerate()
+								{
+									let sample = f32::from_sample(i16::from_le_bytes(*src));
+									*out += sample * ch_vol[ch];
+								}
+							}
+						},
+						_ => unreachable!(),
+					}
+					self.inner.drain(..byte_len);
+					remaining -= whole_frames;
+					out_offset += whole_frames * F::CHANNELS;
+				} else {
+					let frame = self.read_frame().unwrap_or(F::EQUILIBRIUM);
+					let out_frame = &mut output[out_offset..out_offset + F::CHANNELS];
+					for (ch, (out, sample)) in out_frame.iter_mut().zip(frame.channels()).enumerate() {
+						*out += sample * ch_vol[ch];
+					}
+					remaining -= 1;
+					out_offset += F::CHANNELS;
+				}
+			}
+			return;
+		}
+		for out_frame in output.chunks_exact_mut(F::CHANNELS).take(mix) {
+			let frame = self.read_frame().unwrap_or(F::EQUILIBRIUM);
+			for (ch, (out, sample)) in out_frame.iter_mut().zip(frame.channels()).enumerate() {
+				*out += sample * vol[ch % vol.len()];
+			}
+		}
 	}
 
 	fn read_frame(&mut self) -> Option<F> {
@@ -667,5 +749,56 @@ mod channel_map_tests {
 		assert_eq!(out, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
 		let out: [f32; 2] = route(&aux[..4]);
 		assert_eq!(out, [1.0, 2.0]);
+	}
+
+	#[test]
+	fn bulk_passthrough_matches_read_frame_across_ring_wraparound() {
+		for format in [pulse::SampleFormat::Float32Le, pulse::SampleFormat::S16Le] {
+			let spec = pulse::SampleSpec {
+				format,
+				channels: 2,
+				sample_rate: 48_000,
+			};
+			let mut fast = Buffer::<[f32; 2]>::new(spec, pulse::ChannelMap::stereo());
+			let mut slow = Buffer::<[f32; 2]>::new(spec, pulse::ChannelMap::stereo());
+			let frames = 240usize;
+			let mut payload = Vec::new();
+			for i in 0..frames * 2 {
+				match format {
+					pulse::SampleFormat::Float32Le => {
+						let v = ((i as f32) * 0.013 - 1.5).sin();
+						payload.extend_from_slice(&v.to_le_bytes());
+					},
+					pulse::SampleFormat::S16Le => {
+						let v = ((i as i32 * 317) % 65535 - 32768) as i16;
+						payload.extend_from_slice(&v.to_le_bytes());
+					},
+					_ => unreachable!(),
+				}
+			}
+			// Pre-size and leave a non-frame-aligned tail before appending the
+			// rest so VecDeque genuinely wraps across its internal ring buffer.
+			fast.inner.reserve(payload.len() + 64);
+			let cap = fast.inner.capacity();
+			let pad = cap.saturating_sub(35);
+			fast.inner.extend(std::iter::repeat_n(0u8, pad));
+			let _ = io::Write::write_all(&mut fast.inner, &payload[..35]);
+			fast.inner.drain(..pad);
+			let _ = io::Write::write_all(&mut fast.inner, &payload[35..]);
+			let _ = io::Write::write_all(&mut slow.inner, &payload);
+			assert!(!fast.inner.as_slices().1.is_empty(), "test must exercise wraparound");
+
+			let vol = [0.75f32, 0.5];
+			let mut out_fast = vec![0.125f32; frames * 2];
+			let mut out_slow = vec![0.125f32; frames * 2];
+			fast.drain_and_mix(frames, &mut out_fast, &vol);
+			for out_frame in out_slow.as_chunks_mut::<2>().0 {
+				let frame = slow.read_frame().unwrap();
+				out_frame[0] += frame[0] * vol[0];
+				out_frame[1] += frame[1] * vol[1];
+			}
+			assert_eq!(out_fast, out_slow, "format={format:?}");
+			assert_eq!(fast.len_bytes(), 0);
+		}
 	}
 }
