@@ -366,6 +366,32 @@ pub(super) struct SendFaults {
 	pub stall_duration: Option<Duration>,
 }
 
+/// Direct `clock_nanosleep` for the dedicated `video-tx` OS thread: avoids
+/// `timerfd_settime`, `epoll_wait`, and Tokio worker wakeups (~2,000/s at 4K60)
+/// while bounding each sleep slice so mid-frame pause/reauth checks remain
+/// sub-millisecond. Returns `None` if `should_stop` fires before `deadline`.
+fn sleep_until_direct(deadline: Instant, now: Instant, mut should_stop: impl FnMut() -> bool) -> Option<Instant> {
+	const MAX_SLICE: Duration = Duration::from_millis(1);
+	let mut current = now;
+	while current < deadline {
+		if should_stop() {
+			return None;
+		}
+		let remaining = deadline.saturating_duration_since(current).min(MAX_SLICE);
+		let req = libc::timespec {
+			tv_sec: remaining.as_secs() as libc::time_t,
+			tv_nsec: remaining.subsec_nanos() as libc::c_long,
+		};
+		// SAFETY: `req` is a valid relative duration for `CLOCK_MONOTONIC` and
+		// passing a null remainder pointer is explicitly allowed by POSIX/Linux.
+		unsafe {
+			libc::clock_nanosleep(libc::CLOCK_MONOTONIC, 0, &req, std::ptr::null_mut());
+		}
+		current = Instant::now();
+	}
+	if should_stop() { None } else { Some(current) }
+}
+
 /// UDP socket for video with GSO and frame-aware super-packet pacing.
 ///
 /// A complete intra frame arrives here at once. Submitting all GSO packets
@@ -380,6 +406,7 @@ pub(crate) struct UdpGsoSocket {
 	socket: UdpSocket,
 	udp_state: UdpSocketState,
 	disable_gso: bool,
+	direct_pacing: bool,
 	pacing_timer: Option<PacingTimer>,
 	pacing_timer_initialized: bool,
 }
@@ -422,9 +449,16 @@ impl UdpGsoSocket {
 			socket,
 			udp_state,
 			disable_gso,
+			direct_pacing: false,
 			pacing_timer: None,
 			pacing_timer_initialized: false,
 		})
+	}
+
+	/// Enable direct `clock_nanosleep` pacing when this socket is driven by a
+	/// dedicated OS thread (`video-tx`) rather than a shared Tokio worker.
+	pub(crate) fn set_direct_pacing(&mut self, enabled: bool) {
+		self.direct_pacing = enabled;
 	}
 
 	#[cfg(test)]
@@ -459,12 +493,27 @@ impl UdpGsoSocket {
 
 	/// `pacing` is set for the intra-only PyroWave path. Conventional
 	/// inter-frame codecs retain their established immediate-send behavior.
+	#[cfg(test)]
 	pub async fn send_batch(
 		&mut self,
 		batch: &mut ShardBatch,
 		addr: SocketAddr,
 		pacing: Option<FramePacing>,
 	) -> SendStats {
+		self.send_batch_interruptible(batch, addr, pacing, || false)
+			.await
+			.expect("uninterruptible send_batch cannot be interrupted")
+	}
+
+	/// Like [`Self::send_batch`], returning `None` if `should_stop` triggers
+	/// mid-frame while pacing on the dedicated `video-tx` thread.
+	pub async fn send_batch_interruptible(
+		&mut self,
+		batch: &mut ShardBatch,
+		addr: SocketAddr,
+		pacing: Option<FramePacing>,
+		mut should_stop: impl FnMut() -> bool,
+	) -> Option<SendStats> {
 		let started = Instant::now();
 		*batch.transport_parts().1 = TransportOutcome::default();
 		let shard_size = batch.shard_size();
@@ -474,7 +523,7 @@ impl UdpGsoSocket {
 			..Default::default()
 		};
 		if shard_size == 0 || shard_count == 0 {
-			return stats;
+			return Some(stats);
 		}
 
 		let gso_available = !self.disable_gso && self.udp_state.max_gso_segments() > 1;
@@ -485,7 +534,7 @@ impl UdpGsoSocket {
 		let pacing_duration = pacing
 			.map(|pacing| frame_pacing_duration(batch.encoded_size(), pacing.bitrate_bps))
 			.unwrap_or_default();
-		if !pacing_duration.is_zero() && !self.pacing_timer_initialized {
+		if !self.direct_pacing && !pacing_duration.is_zero() && !self.pacing_timer_initialized {
 			self.pacing_timer_initialized = true;
 			match PacingTimer::new() {
 				Ok(timer) => self.pacing_timer = Some(timer),
@@ -541,30 +590,46 @@ impl UdpGsoSocket {
 		let mut preceding_wire_bytes = 0u64;
 
 		let (bytes, outcome) = batch.transport_parts();
+		let mut last_now = started;
 		for chunk in bytes.chunks(chunk_bytes) {
+			if should_stop() {
+				return None;
+			}
 			if !pacer.segment_duration.is_zero() {
 				let deadline = pacer.deadline_for(preceding_wire_bytes);
-				let now = Instant::now();
-				if now < deadline {
-					if let Some(timer) = &mut self.pacing_timer {
-						if let Err(error) = timer.sleep_until(deadline).await {
-							tracing::warn!(%error, "High-resolution video pacing failed; using Tokio timer");
-							self.pacing_timer = None;
-							tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+				let now = if preceding_wire_bytes == 0 {
+					started
+				} else {
+					last_now
+				};
+				let woken = if now < deadline {
+					if self.direct_pacing {
+						sleep_until_direct(deadline, now, &mut should_stop)?
+					} else if let Some(timer) = &mut self.pacing_timer {
+						match timer.sleep_until(deadline).await {
+							Ok(woken) => woken,
+							Err(error) => {
+								tracing::warn!(%error, "High-resolution video pacing failed; using Tokio timer");
+								self.pacing_timer = None;
+								tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+								Instant::now()
+							},
 						}
 					} else {
 						tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+						Instant::now()
 					}
 				} else {
 					let lateness = now.saturating_duration_since(deadline);
 					if preceding_wire_bytes == 0 && !stats.pacing_rebased {
 						stats.initial_pacing_lateness = lateness;
 					}
-				}
+					now
+				};
 				// Include timer wakeup overshoot, not only arrival after a deadline.
 				stats.max_pacing_lateness = stats
 					.max_pacing_lateness
-					.max(Instant::now().saturating_duration_since(deadline));
+					.max(woken.saturating_duration_since(deadline));
 			}
 
 			#[cfg(test)]
@@ -638,13 +703,14 @@ impl UdpGsoSocket {
 					.unwrap_or(u64::MAX)
 					.saturating_mul(header_size),
 			);
+			last_now = Instant::now();
 			// Socket backpressure or full-window stalls rebase remaining chunks at
 			// 1x; minor wakeup jitter inside the frame window is absorbed evenly
 			// across remaining chunks so frames stay within their capture slot.
 			if pacer.on_chunk_sent(
 				preceding_wire_bytes,
 				chunk_wire_bytes,
-				Instant::now(),
+				last_now,
 				chunk_would_block || stats.would_block_events > before_would_block,
 			) {
 				stats.backpressure_rebases = stats.backpressure_rebases.saturating_add(1);
@@ -653,8 +719,8 @@ impl UdpGsoSocket {
 		}
 		stats.outcome = *outcome;
 		stats.wire_bytes = wire_bytes(outcome.submitted_payload_bytes, outcome.submitted_datagrams, addr);
-		stats.elapsed = started.elapsed();
-		stats
+		stats.elapsed = last_now.saturating_duration_since(started);
+		Some(stats)
 	}
 
 	async fn send_shards(
@@ -733,6 +799,7 @@ mod tests {
 				socket: raw_socket,
 				udp_state,
 				disable_gso,
+				direct_pacing: false,
 				pacing_timer: None,
 				pacing_timer_initialized: false,
 			},
@@ -1376,5 +1443,31 @@ mod tests {
 		assert_eq!(sched_origin, now);
 		assert_eq!(sched_duration, Duration::from_millis(9));
 		assert!(!rebased);
+	}
+
+	#[tokio::test]
+	async fn direct_pacing_spreads_chunks_and_stops_on_interrupt() {
+		let (mut sender, _receiver, destination) = loopback_socket(false).await;
+		sender.set_direct_pacing(true);
+		let mut batch = test_batch(48, 1200, 48 * 1200);
+		let pacing = test_pacing(30_000_000); // ~15 ms window
+		let stats = sender
+			.send_batch_interruptible(&mut batch, destination, Some(pacing), || false)
+			.await
+			.expect("uninterrupted direct-paced batch must complete");
+		assert_eq!(stats.outcome.submitted_datagrams, 48);
+		assert!(stats.elapsed >= Duration::from_millis(5), "elapsed={:?}", stats.elapsed);
+
+		// Interrupting after the first chunk stops remaining chunks promptly.
+		let mut interrupted_batch = test_batch(64, 1200, 64 * 1200);
+		let mut checks = 0usize;
+		let result = sender
+			.send_batch_interruptible(&mut interrupted_batch, destination, Some(pacing), || {
+				checks += 1;
+				checks > 2
+			})
+			.await;
+		assert!(result.is_none(), "interrupt signal must stop direct-paced batch");
+		assert!(interrupted_batch.transport_parts().1.submitted_datagrams < 64);
 	}
 }

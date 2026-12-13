@@ -25,10 +25,13 @@ impl PacingTimer {
 
 	/// Only the deadline matters. Rearming a one-shot timer resets the kernel
 	/// expiration count, so there is no need to read it between sends.
-	pub async fn sleep_until(&mut self, deadline: Instant) -> io::Result<()> {
-		let remaining = deadline.saturating_duration_since(Instant::now());
+	/// Returns the monotonic `Instant` observed once the deadline is reached so
+	/// callers avoid a redundant `clock_gettime`.
+	pub async fn sleep_until(&mut self, deadline: Instant) -> io::Result<Instant> {
+		let now = Instant::now();
+		let remaining = deadline.saturating_duration_since(now);
 		if remaining.is_zero() {
-			return Ok(());
+			return Ok(now);
 		}
 		let setting = Itimerspec {
 			it_interval: Default::default(),
@@ -41,9 +44,10 @@ impl PacingTimer {
 		std::future::poll_fn(|cx| {
 			loop {
 				let mut event = ready!(self.fd.poll_read_ready(cx))?;
-				if Instant::now() >= deadline {
+				let now = Instant::now();
+				if now >= deadline {
 					event.retain_ready();
-					return Poll::Ready(Ok(()));
+					return Poll::Ready(Ok(now));
 				}
 				// The new relative timer cannot have expired before this monotonic
 				// deadline. Only clear the stale event we observed, then register
