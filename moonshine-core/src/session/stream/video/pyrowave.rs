@@ -161,6 +161,9 @@ impl<'a> MappedPyroWaveFrame<'a> {
 			.ok_or("PyroWave block 0 header lies outside mapped bitstream")?;
 		let sequence = (u32::from_le_bytes(seq_word.try_into().unwrap()) >> 28) & 0x7;
 
+		if meta.len() > (1 << 30) {
+			return Err("PyroWave mapped metadata exceeds frame block limit");
+		}
 		let max_bitstream_words = (bitstream.len() / 4) as u64;
 		let mut total_words: u64 = 0;
 		let mut non_zero_blocks: usize = 0;
@@ -168,13 +171,16 @@ impl<'a> MappedPyroWaveFrame<'a> {
 		let mut min_nonzero_words: u32 = u32::MAX;
 		for pkt in meta {
 			let nw = pkt.num_words;
-			if nw != 0 {
-				let end_words = u64::from(pkt.offset_u32) + u64::from(nw);
-				max_end_words = max_end_words.max(end_words);
-				min_nonzero_words = min_nonzero_words.min(nw);
-				total_words = total_words.saturating_add(u64::from(nw));
-				non_zero_blocks += 1;
-			}
+			let is_nz = nw != 0;
+			let end_words = if is_nz {
+				u64::from(pkt.offset_u32) + u64::from(nw)
+			} else {
+				0
+			};
+			max_end_words = max_end_words.max(end_words);
+			min_nonzero_words = min_nonzero_words.min(if is_nz { nw } else { u32::MAX });
+			total_words += u64::from(nw);
+			non_zero_blocks += usize::from(is_nz);
 		}
 		if min_nonzero_words < 2 {
 			return Err("PyroWave block shorter than 8-byte header");

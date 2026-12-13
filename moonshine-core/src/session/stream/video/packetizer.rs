@@ -373,8 +373,9 @@ impl<'a> ShardPayloadWriter<'a> {
 	}
 
 	/// Fast path for blocks that fit within the current shard (the common case
-	/// for PyroWave's ~40-100 B blocks). Always inlined so the per-block loop
-	/// avoids an out-of-line function call on every block.
+	/// for PyroWave's ~16-96 B blocks). Always inlined so the per-block loop
+	/// avoids an out-of-line call on every block, and copies blocks `<= 64`
+	/// bytes via overlapping fixed-size moves instead of calling glibc `memcpy@PLT`.
 	#[inline(always)]
 	fn write_slice(&mut self, src: &[u8]) {
 		let avail = self.end - self.pos;
@@ -384,7 +385,24 @@ impl<'a> ShardPayloadWriter<'a> {
 			// so `self.pos + len <= self.end <= self.storage.len()`. `src` borrows
 			// PyroWave's mapped bitstream (or a stack header), disjoint from `self.storage`.
 			unsafe {
-				std::ptr::copy_nonoverlapping(src.as_ptr(), self.storage.as_mut_ptr().add(self.pos), len);
+				let s = src.as_ptr();
+				let d = self.storage.as_mut_ptr().add(self.pos);
+				if len <= 16 {
+					if len >= 8 {
+						std::ptr::copy_nonoverlapping(s, d, 8);
+						std::ptr::copy_nonoverlapping(s.add(len - 8), d.add(len - 8), 8);
+					} else {
+						std::ptr::copy_nonoverlapping(s, d, len);
+					}
+				} else if len <= 32 {
+					std::ptr::copy_nonoverlapping(s, d, 16);
+					std::ptr::copy_nonoverlapping(s.add(len - 16), d.add(len - 16), 16);
+				} else if len <= 64 {
+					std::ptr::copy_nonoverlapping(s, d, 32);
+					std::ptr::copy_nonoverlapping(s.add(len - 32), d.add(len - 32), 32);
+				} else {
+					std::ptr::copy_nonoverlapping(s, d, len);
+				}
 			}
 			self.pos += len;
 			return;
@@ -588,6 +606,9 @@ pub(crate) fn prepare_pyrowave_mapped(
 			let mut frame_offset = 8usize;
 			let mut shard_off = (VIDEO_FRAME_HEADER_SIZE + frame_offset) % requested_shard_payload_size;
 			for (_i, pkt) in meta.iter().enumerate() {
+				if pkt.num_words == 0 {
+					continue;
+				}
 				#[cfg(target_arch = "x86_64")]
 				if let Some(ahead) = meta.get(_i + PREFETCH_DIST)
 					&& ahead.num_words != 0
@@ -602,9 +623,6 @@ pub(crate) fn prepare_pyrowave_mapped(
 							std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.add(64).cast());
 						}
 					}
-				}
-				if pkt.num_words == 0 {
-					continue;
 				}
 				let start = pkt.offset_u32 as usize * 4;
 				let len = pkt.num_words as usize * 4;
@@ -636,6 +654,9 @@ pub(crate) fn prepare_pyrowave_mapped(
 			}
 		} else {
 			for (_i, pkt) in meta.iter().enumerate() {
+				if pkt.num_words == 0 {
+					continue;
+				}
 				#[cfg(target_arch = "x86_64")]
 				if let Some(ahead) = meta.get(_i + PREFETCH_DIST)
 					&& ahead.num_words != 0
@@ -650,9 +671,6 @@ pub(crate) fn prepare_pyrowave_mapped(
 							std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.add(64).cast());
 						}
 					}
-				}
-				if pkt.num_words == 0 {
-					continue;
 				}
 				let start = pkt.offset_u32 as usize * 4;
 				let len = pkt.num_words as usize * 4;
