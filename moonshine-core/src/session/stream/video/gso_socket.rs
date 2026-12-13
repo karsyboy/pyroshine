@@ -370,9 +370,9 @@ pub(super) struct SendFaults {
 /// `timerfd_settime`, `epoll_wait`, and Tokio worker wakeups (~2,000/s at 4K60)
 /// while bounding each sleep slice so mid-frame pause/reauth checks remain
 /// sub-millisecond. Returns `None` if `should_stop` fires before `deadline`.
-fn sleep_until_direct(deadline: Instant, now: Instant, mut should_stop: impl FnMut() -> bool) -> Option<Instant> {
+fn sleep_until_direct(deadline: Instant, mut should_stop: impl FnMut() -> bool) -> Option<Instant> {
 	const MAX_SLICE: Duration = Duration::from_millis(1);
-	let mut current = now;
+	let mut current = Instant::now();
 	while current < deadline {
 		if should_stop() {
 			return None;
@@ -599,7 +599,7 @@ impl UdpGsoSocket {
 				let now = if preceding_wire_bytes == 0 { started } else { last_now };
 				let woken = if now < deadline {
 					if self.direct_pacing {
-						sleep_until_direct(deadline, now, &mut should_stop)?
+						sleep_until_direct(deadline, &mut should_stop)?
 					} else if let Some(timer) = &mut self.pacing_timer {
 						match timer.sleep_until(deadline).await {
 							Ok(woken) => woken,
@@ -1442,17 +1442,25 @@ mod tests {
 	async fn direct_pacing_spreads_chunks_and_stops_on_interrupt() {
 		let (mut sender, _receiver, destination) = loopback_socket(false).await;
 		sender.set_direct_pacing(true);
-		let mut batch = test_batch(48, 1200, 48 * 1200);
-		let pacing = test_pacing(30_000_000); // ~15 ms window
+		// Size the batch from the socket's actual chunk capacity so it always
+		// spans multiple paced chunks even on hosts without UDP GSO.
+		let chunk_shards = sender.segments_per_send(1200).max(1);
+		let total_shards = chunk_shards * 3;
+		let wire_bytes = total_shards * 1200;
+		// Target ~15 ms pacing window regardless of chunk count.
+		let bitrate_bps = ((wire_bytes as u64 * 8) * 1_000 / 15).max(1_000_000);
+		let mut batch = test_batch(total_shards, 1200, wire_bytes);
+		let pacing = test_pacing(bitrate_bps);
 		let stats = sender
 			.send_batch_interruptible(&mut batch, destination, Some(pacing), || false)
 			.await
 			.expect("uninterrupted direct-paced batch must complete");
-		assert_eq!(stats.outcome.submitted_datagrams, 48);
+		assert_eq!(stats.outcome.submitted_datagrams, total_shards);
 		assert!(stats.elapsed >= Duration::from_millis(5), "elapsed={:?}", stats.elapsed);
 
 		// Interrupting after the first chunk stops remaining chunks promptly.
-		let mut interrupted_batch = test_batch(64, 1200, 64 * 1200);
+		let interrupted_shards = chunk_shards * 4;
+		let mut interrupted_batch = test_batch(interrupted_shards, 1200, interrupted_shards * 1200);
 		let mut checks = 0usize;
 		let result = sender
 			.send_batch_interruptible(&mut interrupted_batch, destination, Some(pacing), || {
@@ -1461,6 +1469,6 @@ mod tests {
 			})
 			.await;
 		assert!(result.is_none(), "interrupt signal must stop direct-paced batch");
-		assert!(interrupted_batch.transport_parts().1.submitted_datagrams < 64);
+		assert!(interrupted_batch.transport_parts().1.submitted_datagrams < interrupted_shards);
 	}
 }

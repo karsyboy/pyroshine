@@ -878,6 +878,7 @@ fn spawn_handle_video_packets(
 	let run = async move {
 		// Declared first so it is released after the socket and channel below.
 		let _worker = worker;
+		let mut socket = socket;
 		let mut packet_rx = packet_rx;
 		if stop_session_manager.is_shutdown_triggered() {
 			tracing::debug!("Video packet handler stopped before start signal.");
