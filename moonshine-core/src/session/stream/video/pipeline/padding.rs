@@ -25,25 +25,19 @@ pub(super) fn strip(data: &mut Vec<u8>, format: VideoFormat) -> usize {
 	if matches!(format, VideoFormat::H264 | VideoFormat::Hevc) {
 		trim_trailing_zeros(data);
 	}
-	let keep = match format {
-		VideoFormat::H264 => annex_b_units(data, |header| header & 0x1F != H264_FILLER_DATA),
-		VideoFormat::Hevc => annex_b_units(data, |header| (header >> 1) & 0x3F != HEVC_FD_NUT),
+	match format {
+		VideoFormat::H264 => {
+			annex_b_units(data, |header| header & 0x1F != H264_FILLER_DATA);
+		},
+		VideoFormat::Hevc => {
+			annex_b_units(data, |header| (header >> 1) & 0x3F != HEVC_FD_NUT);
+		},
 		VideoFormat::Av1 => {
 			strip_av1(data);
-			None
 		},
-		VideoFormat::PyroWave => None,
+		VideoFormat::PyroWave => {},
 	};
-	let Some(keep) = keep else {
-		return before - data.len();
-	};
-	let mut write = 0;
-	for range in keep {
-		data.copy_within(range.clone(), write);
-		write += range.len();
-	}
-	data.truncate(write);
-	before - write
+	before - data.len()
 }
 
 /// Drop the zero bytes after the last NAL unit. A NAL unit never ends in a
@@ -56,44 +50,56 @@ fn trim_trailing_zeros(data: &mut Vec<u8>) {
 	}
 }
 
-/// Byte ranges to keep, or `None` when there is nothing to remove.
-type Keep = Option<Vec<std::ops::Range<usize>>>;
-
 /// Split an Annex B stream at its start codes and keep the NAL units whose
-/// first header byte `keep` accepts. A unit spans its start code (with the
-/// `zero_byte` of a 4-byte start code) up to the next unit.
-fn annex_b_units(data: &[u8], keep: impl Fn(u8) -> bool) -> Keep {
-	// Positions of the `00 00 01` start-code prefixes. Emulation prevention
-	// guarantees the pattern never occurs inside a NAL unit.
-	let mut starts = Vec::new();
-	let mut i = 2;
-	while let Some(offset) = data.get(i..).and_then(|rest| rest.iter().position(|&b| b == 1)) {
-		let one = i + offset;
+/// first header byte `keep` accepts. Kept bytes are compacted only after the
+/// first removed unit is followed by kept data.
+fn annex_b_units(data: &mut Vec<u8>, keep: impl Fn(u8) -> bool) -> bool {
+	let Some((first_begin, first_header)) = start_code(data, 2) else {
+		return false;
+	};
+	let mut write = first_begin;
+	let mut begin = first_begin;
+	let mut header = first_header;
+	let mut removed = false;
+	loop {
+		let next = start_code(data, header.saturating_add(1));
+		let end = next.map_or(data.len(), |(next_begin, _)| next_begin);
+		if data.get(header).is_none_or(|&byte| header >= end || keep(byte)) {
+			if removed {
+				data.copy_within(begin..end, write);
+				write += end - begin;
+			} else {
+				write = end;
+			}
+		} else {
+			removed = true;
+		}
+		let Some((next_begin, next_header)) = next else {
+			if removed {
+				data.truncate(write);
+			}
+			return removed;
+		};
+		begin = next_begin;
+		header = next_header;
+	}
+}
+
+/// Find the next Annex B start code using SIMD byte search.
+fn start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+	let mut search = from.max(2);
+	while let Some(one) = memchr::memchr(1, data.get(search..)?).map(|offset| search + offset) {
 		if data[one - 1] == 0 && data[one - 2] == 0 {
 			let begin = if one >= 3 && data[one - 3] == 0 {
 				one - 3
 			} else {
 				one - 2
 			};
-			starts.push((begin, one + 1));
+			return Some((begin, one + 1));
 		}
-		i = one + 3;
+		search = one + 1;
 	}
-	let mut removed = false;
-	let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(starts.len() + 1);
-	// Bytes before the first start code are never removed.
-	let first = starts.first().map_or(data.len(), |&(begin, _)| begin);
-	if first > 0 {
-		ranges.push(0..first);
-	}
-	for (index, &(begin, header)) in starts.iter().enumerate() {
-		let end = starts.get(index + 1).map_or(data.len(), |&(next, _)| next);
-		match data.get(header) {
-			Some(&byte) if header < end && !keep(byte) => removed = true,
-			_ => push(&mut ranges, begin..end),
-		}
-	}
-	removed.then_some(ranges)
+	None
 }
 
 /// Remove AV1 OBU_PADDING and the zero bytes after the last tile of each
@@ -153,14 +159,6 @@ fn write_leb128(field: &mut [u8], mut value: u64) {
 	for (index, byte) in field.iter_mut().enumerate() {
 		*byte = (value & 0x7F) as u8 | if index < last { 0x80 } else { 0 };
 		value >>= 7;
-	}
-}
-
-/// Append a range, merging it with an adjacent previous one.
-fn push(ranges: &mut Vec<std::ops::Range<usize>>, range: std::ops::Range<usize>) {
-	match ranges.last_mut() {
-		Some(last) if last.end == range.start => last.end = range.end,
-		_ => ranges.push(range),
 	}
 }
 
@@ -241,6 +239,62 @@ mod tests {
 		// Not Annex B at all.
 		assert_eq!(stripped(vec![0x0C, 0xFF, 1], VideoFormat::H264).1, 0);
 		assert_eq!(stripped(stream.clone(), VideoFormat::PyroWave), (stream, 0));
+	}
+
+	#[test]
+	fn annex_b_boundary_cases_preserve_non_filler_bytes() {
+		let three_byte = [0, 0, 1, 0x65, 0xAA];
+		let four_byte = [0, 0, 0, 1, 0x67, 0xBB];
+		let filler = [0, 0, 1, 0x0C, 0xFF];
+		let stream = [&three_byte[..], &filler, &four_byte].concat();
+		assert_eq!(
+			stripped(stream, VideoFormat::H264).0,
+			[&three_byte[..], &four_byte].concat()
+		);
+
+		// Prefix bytes before the first start code remain byte-for-byte intact.
+		let leading = [0x99, 0x88, 0, 0, 1, 0x65, 0xAA];
+		assert_eq!(stripped(leading.to_vec(), VideoFormat::H264).0, leading);
+
+		// 00 00 03 01 is an escaped payload sequence, not a start code.
+		let escaped = [0, 0, 1, 0x65, 0x11, 0, 0, 3, 1, 0x22];
+		assert_eq!(stripped(escaped.to_vec(), VideoFormat::H264), (escaped.to_vec(), 0));
+
+		// An empty unit between adjacent start codes is malformed and retained.
+		let malformed = [0, 0, 1, 0x65, 0xAA, 0, 0, 1, 0, 0, 1];
+		assert_eq!(stripped(malformed.to_vec(), VideoFormat::H264), (malformed.to_vec(), 0));
+	}
+
+	#[test]
+	fn annex_b_trailing_and_middle_fillers_compact_correctly() {
+		let slice_a = [0, 0, 1, 0x65, 0xAA, 0xBB];
+		let slice_b = [0, 0, 0, 1, 0x41, 0xCC];
+		let filler_a = [0, 0, 1, 0x0C, 0xFF];
+		let filler_b = [0, 0, 0, 1, 0x0C, 0xFE];
+		let trailing = [&slice_a[..], &filler_a, &filler_b].concat();
+		assert_eq!(
+			stripped(trailing, VideoFormat::H264),
+			(slice_a.to_vec(), filler_a.len() + filler_b.len())
+		);
+
+		let middle_and_trailing = [&slice_a[..], &filler_a, &slice_b, &filler_b].concat();
+		assert_eq!(
+			stripped(middle_and_trailing, VideoFormat::H264),
+			([&slice_a[..], &slice_b].concat(), filler_a.len() + filler_b.len())
+		);
+	}
+
+	#[test]
+	fn annex_b_short_and_large_buffers_are_safe() {
+		for data in [vec![], vec![1], vec![0, 0], vec![0, 0, 1]] {
+			let expected = data.clone();
+			assert_eq!(stripped(data, VideoFormat::H264), (expected, 0));
+		}
+
+		let mut large = vec![0, 0, 1, 0x65];
+		large.resize(64 * 1024, 0x55);
+		let expected = large.clone();
+		assert_eq!(stripped(large, VideoFormat::H264), (expected, 0));
 	}
 
 	#[test]

@@ -31,6 +31,7 @@ inout = "0.2.2"
 libc = "0.2.190"
 libloading = "0.9.0"
 mdns-sd = "0.21.5"
+memchr = "2.7.4"
 mio = { version = "1.2.4", features = ["net", "os-ext", "os-poll"] }
 moonshine-management = { path = "../moonshine-management" }
 network-interface = "2.0.5"
