@@ -2124,11 +2124,8 @@ impl VideoPipelineInner {
 						fec_controller.limit_max(link_fec_ceiling(accepted as u64));
 						// Ordered ahead of the next batch, which is the first one
 						// encoded with this budget.
-						if send_blocking(
-							&frame_ctx_tx,
-							PyroWaveConsumerMessage::PacingBitrate(accepted as u64),
-						)
-						.is_err()
+						if send_blocking(&frame_ctx_tx, PyroWaveConsumerMessage::PacingBitrate(accepted as u64))
+							.is_err()
 						{
 							return Err("video packet channel closed".to_string());
 						}
