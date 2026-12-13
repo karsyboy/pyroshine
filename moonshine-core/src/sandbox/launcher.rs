@@ -16,8 +16,8 @@
 //!
 //! Each running sandbox is registered by name. The session's teardown stops it with
 //! [`stop_named`]: SIGTERM to the init, which stops every process in the sandbox; SIGKILL after
-//! [`STOP_WAIT`]. Then the device helper, the uinput proxy and the cgroup go, and the post
-//! commands run. Dropping a [`SandboxedApplication`] never blocks: it only releases the handle.
+//! [`STOP_WAIT`]. Then the device helper, the uinput proxy and the cgroup go, and host cleanup
+//! commands (Undo, then legacy post) run and are awaited. Dropping a [`SandboxedApplication`] only releases the handle.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -27,18 +27,19 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::device_helper::{HOSTDEV, READY, SOCKET_FD};
 use super::devices::DeviceTask;
-use super::host_commands::HostCommands;
+use super::host_commands::{CommandError, HostCommands, StopRequest, stop_requested};
 use super::hostdev::Entry;
 use super::init::{GO_FD, InitSpec, READY_FD, STOP_TIMEOUT};
 use super::uinput_proxy::UinputProxy;
 use super::user_manager::{self, SandboxCgroup, UserManagerSpec};
 use super::{DEVICES_ARG, INIT_ARG, SandboxConfig};
+use crate::session::application::PrepCommand;
 
 /// Where the init (Pyroshine's own binary) is mounted in the sandbox.
 const INIT_PATH: &str = "/run/.moonshine-init";
@@ -50,8 +51,8 @@ const STOP_WAIT: Duration = Duration::from_secs(8);
 /// How long the sandbox gets to go after SIGKILL.
 const KILL_WAIT: Duration = Duration::from_secs(2);
 
-/// Upper bound of [`stop_named`].
-pub(crate) const STOP_DEADLINE: Duration = Duration::from_secs(STOP_WAIT.as_secs() + KILL_WAIT.as_secs() + 1);
+/// Budget for stopping even during setup, including the host cleanup budget and slack.
+pub(crate) const STOP_DEADLINE: Duration = Duration::from_secs(240);
 
 /// How long to wait for bwrap and the device helper to be ready.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -78,23 +79,24 @@ const STEAM_HELPERS: &str = "/run/moonshine/bin";
 const STEAMOS_SESSION_SELECT: &str = include_str!("../../../dist/steamos-session-select");
 
 /// What to start in the sandbox.
-pub(crate) struct LaunchSpec<'a> {
-	pub sandbox: &'a SandboxConfig,
+pub(crate) struct LaunchSpec {
+	pub sandbox: SandboxConfig,
 	/// Registers the sandbox for [`stop_named`]; one sandbox per name runs at a time.
-	pub registry_name: &'a str,
+	pub registry_name: String,
 	/// The application's name, for its lines in the journal.
-	pub name: &'a str,
+	pub name: String,
 	/// Tags the session's pads (see [`super::device_tag`]).
-	pub session_name: &'a str,
-	pub command: &'a [String],
+	pub session_name: String,
+	pub command: Vec<String>,
 	/// `KEY=value` entries; the whole environment of the application.
 	pub envs: Vec<String>,
 	/// The expanded, absolute working directory.
 	pub working_directory: Option<String>,
-	pub pre_commands: &'a [Vec<String>],
-	pub post_commands: &'a [Vec<String>],
-	pub stdout: &'a Option<String>,
-	pub stderr: &'a Option<String>,
+	pub pre_commands: Vec<Vec<String>>,
+	pub post_commands: Vec<Vec<String>>,
+	pub prep_commands: Vec<PrepCommand>,
+	pub stdout: Option<String>,
+	pub stderr: Option<String>,
 	/// Whether the application also gets the computer's own controllers.
 	pub host_gamepads: bool,
 	/// Whether Steam gets Pyroshine's `steamos-session-select`, first in `PATH`.
@@ -114,6 +116,14 @@ pub(crate) enum LaunchError {
 	Setup(String),
 	/// A pre command failed or took too long.
 	PreCommand,
+	/// The pre command could not be confirmed terminated.
+	PreCommandUnterminated,
+	/// A Do command failed or timed out.
+	PrepCommand,
+	/// Termination of a Do command could not be established.
+	PrepCommandUnterminated,
+	/// Stop was requested before launch completed.
+	Cancelled,
 	/// The application exited within the launch timeout.
 	EarlyExit(ExitOutcome),
 }
@@ -143,57 +153,119 @@ pub(crate) struct SandboxedApplication {
 	exited: tokio::sync::watch::Receiver<Option<ExitOutcome>>,
 }
 
-/// A running sandbox in the registry.
+/// Failure is sticky: subsequent stops must not report success or permit replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopError {
+	/// The sandbox's termination could not be established.
+	ApplicationNotStopped,
+	/// The sandbox stopped, but a host command or a sandbox helper could not be confirmed
+	/// terminated, so the next launch could overlap it. A hook that merely exits non-zero is
+	/// not a cleanup failure.
+	CleanupFailed,
+}
+
+/// One owner is registered before any host command runs. It is not replaced until cleanup succeeds.
 struct Running {
-	/// The init's PID, as Pyroshine sees it.
-	init_pid: u32,
-	/// A pidfd of the init. It becomes readable when the init (and so the sandbox) exits.
-	init: OwnedFd,
-	/// Set when Pyroshine stops the sandbox, so its exit is not an application exit.
-	stopping: Arc<AtomicBool>,
-	resources: Mutex<Option<Resources>>,
+	init_pid: AtomicU32,
+	stop: tokio::sync::watch::Sender<bool>,
+	done: tokio::sync::watch::Receiver<Option<Result<(), StopError>>>,
 }
 
 /// What the sandbox holds on the host, released after it stopped.
+#[derive(Default)]
 struct Resources {
 	devices: Option<DeviceTask>,
 	helper: Option<std::process::Child>,
 	uinput_proxy: Option<UinputProxy>,
-	/// The sandbox's cgroup, when it has a user manager. Removed after the sandbox stopped.
 	cgroup: Option<SandboxCgroup>,
-	_post_commands: PostCommands,
+}
+
+impl Resources {
+	/// Release on the lifecycle's blocking worker. Attempt every release even after a failure.
+	fn release(mut self) -> Result<(), StopError> {
+		let stopped = self.stop_workers();
+		let cgroup_empty = self.cgroup.take().is_none_or(SandboxCgroup::remove);
+		if !cgroup_empty {
+			Err(StopError::ApplicationNotStopped)
+		} else if !stopped {
+			Err(StopError::CleanupFailed)
+		} else {
+			Ok(())
+		}
+	}
+
+	fn stop_workers(&mut self) -> bool {
+		// Kill the helper first: the device thread may be blocked waiting for its reply.
+		let helper_stopped = self
+			.helper
+			.take()
+			.is_none_or(|mut helper| terminate_helper(&mut helper));
+		let devices_stopped = self.devices.take().is_none_or(DeviceTask::stop);
+		let proxy_stopped = self.uinput_proxy.take().is_none_or(UinputProxy::stop);
+		helper_stopped && devices_stopped && proxy_stopped
+	}
 }
 
 impl Drop for Resources {
 	fn drop(&mut self) {
-		// Closing the device helper's socket (in the device task) makes the device helper exit.
-		self.devices.take();
-		if let Some(mut helper) = self.helper.take() {
-			let _ = helper.kill();
-			let _ = helper.wait();
-		}
-		self.uinput_proxy.take();
+		// Fallback for unwinding, not the normal ownership path.
+		let _ = self.stop_workers();
 		self.cgroup.take();
-		// The post commands run last (fields drop after `drop`).
 	}
 }
 
-/// The running sandboxes, by registry name.
+fn terminate_helper(helper: &mut std::process::Child) -> bool {
+	// Child owns the PID until try_wait reaps it. Do not kill an already reaped PID.
+	match helper.try_wait() {
+		Ok(Some(_)) => return true,
+		Ok(None) => {},
+		Err(e) => {
+			tracing::error!("Cannot establish sandbox device helper status: {e}");
+			return false;
+		},
+	}
+	let _ = helper.kill();
+	wait_for_helper_exit(helper, std::time::Instant::now() + KILL_WAIT)
+}
+
+fn wait_for_helper_exit(helper: &mut std::process::Child, deadline: std::time::Instant) -> bool {
+	loop {
+		match helper.try_wait() {
+			Ok(Some(_)) => return true,
+			Ok(None) if std::time::Instant::now() < deadline => {
+				std::thread::sleep(Duration::from_millis(10));
+			},
+			result => {
+				tracing::error!(?result, "Sandbox device helper termination could not be established");
+				return false;
+			},
+		}
+	}
+}
+
+/// Partial setup and running state are owned by the same task. Even a failed setup retains
+/// bwrap and its pidfd until termination has been checked.
+#[derive(Default)]
+struct SandboxProcess {
+	child: Option<tokio::process::Child>,
+	init: Option<OwnedFd>,
+	resources: Resources,
+}
+
 static RUNNING: Mutex<Option<HashMap<String, Arc<Running>>>> = Mutex::new(None);
 
 fn registry() -> std::sync::MutexGuard<'static, Option<HashMap<String, Arc<Running>>>> {
 	RUNNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The PID of the init of the sandbox registered under `name`, as Pyroshine sees it.
 pub(crate) fn init_pid(name: &str) -> Option<u32> {
 	registry()
 		.as_ref()
 		.and_then(|running| running.get(name))
-		.map(|running| running.init_pid)
+		.map(|running| running.init_pid.load(Ordering::Acquire))
+		.filter(|pid| *pid != 0)
 }
 
-/// Remove `running` from the registry, if it is still the sandbox registered under `name`.
 fn unregister(name: &str, running: &Arc<Running>) {
 	let mut registry = registry();
 	if let Some(map) = registry.as_mut()
@@ -203,66 +275,49 @@ fn unregister(name: &str, running: &Arc<Running>) {
 	}
 }
 
-/// Whether a sandbox runs under `name`.
+/// Includes preparation, cleanup and failed owners, not just live init processes.
 pub(crate) fn is_running(name: &str) -> bool {
 	registry().as_ref().is_some_and(|running| running.contains_key(name))
 }
 
-/// Stop the sandbox registered under `name`, if one runs, and release what it holds on the host.
-/// `Ok` means that no sandbox runs under the name any more. Bounded by [`STOP_DEADLINE`]; never
-/// blocks a runtime worker.
-pub(crate) async fn stop_named(name: &str) -> Result<(), ()> {
-	let Some(running) = registry().as_mut().and_then(|running| running.remove(name)) else {
+/// Join the same completion result from any number of callers. Dropping a waiter cannot cancel
+/// cleanup. A failed owner stays registered so another stop cannot report false success.
+pub(crate) async fn stop_named(name: &str) -> Result<(), StopError> {
+	let running = registry().as_ref().and_then(|running| running.get(name)).cloned();
+	let Some(running) = running else {
 		return Ok(());
 	};
-	tokio::task::spawn_blocking(move || stop_running(&running))
+	running.stop.send_replace(true);
+	let mut done = running.done.clone();
+	let result = tokio::time::timeout(STOP_DEADLINE, done.wait_for(Option::is_some))
 		.await
-		.map_err(|e| tracing::error!("The sandbox stop task failed: {e}"))?
+		.map_err(|_| StopError::ApplicationNotStopped)?
+		.map_err(|_| StopError::ApplicationNotStopped)?;
+	(*result).expect("waited for completion")
 }
 
-fn stop_running(running: &Running) -> Result<(), ()> {
-	running.stopping.store(true, Ordering::SeqCst);
-	let mut stopped = wait_for_exit(&running.init, Duration::ZERO);
-	if !stopped {
-		let _ = rustix::process::pidfd_send_signal(&running.init, rustix::process::Signal::TERM);
-		stopped = wait_for_exit(&running.init, STOP_WAIT);
-	}
-	if !stopped {
-		tracing::warn!("The sandbox did not stop in time; killing it.");
-		let _ = rustix::process::pidfd_send_signal(&running.init, rustix::process::Signal::KILL);
-		stopped = wait_for_exit(&running.init, KILL_WAIT);
-	}
-	running
-		.resources
-		.lock()
-		.unwrap_or_else(std::sync::PoisonError::into_inner)
-		.take();
-	if stopped {
-		tracing::info!("Sandbox stopped.");
-		Ok(())
-	} else {
-		tracing::error!("The sandbox's init did not exit after SIGKILL.");
-		Err(())
-	}
-}
+/// A cancelled launch waiter requests stop but never runs cleanup from Drop.
+struct LaunchWaiter(Option<Arc<Running>>);
 
-/// Runs the post commands when it drops.
-struct PostCommands {
-	host: HostCommands,
-	commands: Vec<Vec<String>>,
-}
-
-impl Drop for PostCommands {
+impl Drop for LaunchWaiter {
 	fn drop(&mut self) {
-		self.host.spawn_post(std::mem::take(&mut self.commands));
+		if let Some(owner) = self.0.take() {
+			owner.stop.send_replace(true);
+		}
+	}
+}
+
+fn check_stop(stop: &StopRequest) -> Result<(), LaunchError> {
+	if *stop.borrow() {
+		Err(LaunchError::Cancelled)
+	} else {
+		Ok(())
 	}
 }
 
 impl SandboxedApplication {
-	/// Start the application. Must be called from async code on a runtime thread: bwrap gets
-	/// `--die-with-parent`, which uses `PR_SET_PDEATHSIG`, and that follows the parent *thread*.
-	/// A `spawn_blocking` thread exits when it is idle, and the sandbox would die with it.
-	pub async fn spawn(spec: LaunchSpec<'_>) -> Result<Self, LaunchError> {
+	/// The task owns the launch through teardown, even if the manager cancels its launch future.
+	pub async fn spawn(spec: LaunchSpec) -> Result<Self, LaunchError> {
 		let bwrap = which::which("bwrap").map_err(|_| {
 			tracing::error!("The sandbox is on, but bubblewrap (bwrap) is not installed.");
 		})?;
@@ -271,267 +326,89 @@ impl SandboxedApplication {
 			std::fs::create_dir_all(profile)
 				.map_err(|e| tracing::error!("Cannot create the profile folder {}: {e}", profile.display()))?;
 		}
+		Self::spawn_owned(spec, bwrap, home).await
+	}
 
-		// The pre commands, on the host. The post commands run when this guard drops: after the
-		// sandbox stopped, or when the launch failed.
-		let host_commands = HostCommands {
-			name: spec.name.to_string(),
-			envs: spec.envs.clone(),
-			working_directory: spec
-				.working_directory
-				.as_ref()
-				.map(PathBuf::from)
-				.unwrap_or_else(|| home.clone()),
-			stdout: spec.stdout.clone(),
-			stderr: spec.stderr.clone(),
-		};
-		let post_commands = PostCommands {
-			host: host_commands.clone(),
-			commands: spec.post_commands.to_vec(),
-		};
-		host_commands
-			.run_pre(spec.pre_commands)
-			.await
-			.map_err(|()| LaunchError::PreCommand)?;
-
-		let exe = open_own_executable()?;
-		let (info_read, info_write) = pipe()?;
-		let (go_read, go_write) = pipe()?;
-		let (ready_read, ready_write) = pipe()?;
-		let (manager_read, manager_write) = pipe()?;
-		write_all(&manager_write, CONTAINER_MANAGER.as_bytes())?;
-		drop(manager_write);
-		let session_select = match spec.steam_integration {
-			true => {
-				let (read, write) = pipe()?;
-				write_all(&write, STEAMOS_SESSION_SELECT.as_bytes())?;
-				Some(read)
-			},
-			false => None,
-		};
-
-		let user_manager = prepare_user_manager(&spec);
-		let init_spec = InitSpec {
-			command: spec.command.to_vec(),
-			user_manager: user_manager.as_ref().map(|(_, manager)| manager.clone()),
-		};
-		let init_arg =
-			serde_json::to_string(&init_spec).map_err(|e| tracing::error!("Failed to encode the init's spec: {e}"))?;
-
-		let devices = sandbox_devices(spec.sandbox, spec.host_gamepads);
-		// The nodes directly in /dev, so the device task can remove them when they go away.
-		let bound_nodes: Vec<String> = devices
-			.iter()
-			.filter_map(|entry| match entry {
-				Entry::Bind(path) if path.parent() == Some(Path::new("/dev")) && !path.is_dir() => {
-					path.to_str().map(str::to_string)
-				},
-				_ => None,
-			})
-			.collect();
-		// The uinput proxy, at /dev/uinput in the sandbox.
-		let uinput_proxy = {
-			let (session_name, tag) = (spec.session_name.to_string(), super::device_tag(spec.session_name));
-			let seat_input = spec.seat_input.clone();
-			tokio::task::spawn_blocking(move || UinputProxy::start(&session_name, &tag, seat_input))
-				.await
-				.map_err(|e| e.to_string())
-				.and_then(|result| result)
-				.map_err(|e| {
-					tracing::warn!(
-						"Applications in the sandbox cannot create input devices (such as Steam Input's controllers): the uinput proxy failed: {e}."
-					)
-				})
-				.ok()
-		};
-		let plan = MountPlan {
-			devices,
-			uinput: uinput_proxy.as_ref().map(|proxy| proxy.node().to_path_buf()),
-			run_entries: run_entries(),
-			home: home.clone(),
-			profile_home: spec.profile_home.clone(),
-			working_directory: spec.working_directory.clone(),
-			steam_helpers: spec.steam_integration,
-			private_runtime: user_manager
-				.as_ref()
-				.map(|(_, manager)| private_runtime(manager, &spec)),
-			x11_sockets: x11_sockets(),
-			x11_locks: x11_locks(),
-		};
-		let mut args = bwrap_args(&plan);
-		args.extend(["--".into(), INIT_PATH.into(), INIT_ARG.into(), init_arg.into()]);
-
-		let mut command = tokio::process::Command::new(&bwrap);
-		command.args(&args).env_clear();
-		// bwrap sets NO_NEW_PRIVS, so fusermount (setuid) cannot mount an AppImage. With this, the
-		// AppImage runtime extracts the image instead. The application's environment can override it.
-		command.env("APPIMAGE_EXTRACT_AND_RUN", "1");
-		for entry in &spec.envs {
-			if let Some((key, value)) = entry.split_once('=') {
-				command.env(key, value);
-			}
-		}
-		if spec.steam_integration {
-			command.env("PATH", steam_path(&spec.envs));
-		}
-		if let Some((_, manager)) = &user_manager {
-			// The bus of the sandbox's own manager, in the private runtime folder. These win over
-			// `spec.envs`: those have Pyroshine's own environment, with the desktop's bus. The init
-			// gives the application the desktop's bus when the manager does not get ready.
-			command.env("XDG_RUNTIME_DIR", &manager.runtime_dir);
-			command.env(
-				"DBUS_SESSION_BUS_ADDRESS",
-				format!("unix:path={}/bus", manager.runtime_dir),
-			);
-		}
-		command
-			.stdin(Stdio::null())
-			.stdout(standard_io(spec.stdout, spec.name, Priority::Info)?)
-			.stderr(standard_io(spec.stderr, spec.name, Priority::Error)?);
-
-		// Give bwrap its fds at fixed numbers.
-		let mut fds = vec![
-			(info_write.as_raw_fd(), INFO_FD),
-			(go_read.as_raw_fd(), GO_FD),
-			(ready_write.as_raw_fd(), READY_FD),
-			(exe.as_raw_fd(), EXE_FD),
-			(manager_read.as_raw_fd(), MANAGER_FD),
-		];
-		if let Some(read) = &session_select {
-			fds.push((read.as_raw_fd(), SESSION_SELECT_FD));
-		}
-		let cgroup_procs = user_manager.as_ref().map(|(cgroup, _)| cgroup.procs_fd());
-		// SAFETY: only async-signal-safe calls (write, dup2) between fork and exec.
-		unsafe {
-			command.pre_exec(move || {
-				// Into the sandbox's cgroup, before the fds move: the fixed numbers could replace
-				// this one. On a failure, the init sees that it is not in the cgroup, and starts the
-				// application without the user manager.
-				if let Some(fd) = cgroup_procs {
-					libc::write(fd, c"0".as_ptr().cast(), 1);
-				}
-				// Pyroshine's service keeps its own files private (`UMask=0077`); applications
-				// get the usual mask, as a user service would.
-				libc::umask(APPLICATION_UMASK);
-				dup_to_fixed(&fds)
-			});
-		}
-
-		tracing::info!(
-			command = ?spec.command,
-			profile = ?spec.profile_home,
-			user_manager = user_manager.is_some(),
-			"Launching application in a sandbox."
-		);
-		tracing::debug!(?args, "bwrap arguments");
-		// A launch that is cancelled before the exit monitor owns bwrap kills it; with
-		// `--die-with-parent`, the init and the application go with it.
-		let mut child = command
-			.kill_on_drop(true)
-			.spawn()
-			.map_err(|e| LaunchError::Setup(format!("Failed to start bwrap: {e}")))?;
-		// The child has its copies now.
-		drop((info_write, go_read, ready_write, exe, manager_read, session_select));
-
-		// 2. The init's host PID.
-		let init_pid = match tokio::time::timeout(SETUP_TIMEOUT, read_child_pid(info_read)).await {
-			Ok(Ok(pid)) => pid,
-			Ok(Err(())) | Err(_) => {
-				let _ = child.kill().await;
-				return Err(LaunchError::Setup(
-					"bwrap did not start the sandbox. Check that unprivileged user namespaces are allowed.".into(),
-				));
-			},
-		};
-		let init = rustix::process::pidfd_open(
-			rustix::process::Pid::from_raw(init_pid)
-				.ok_or_else(|| tracing::error!("bwrap reported PID {init_pid}."))?,
-			rustix::process::PidfdFlags::empty(),
-		)
-		.map_err(|e| tracing::error!("Failed to open a pidfd for the sandbox: {e}"))?;
-
-		// 3. The init runs, so bwrap's setup is done.
-		if !matches!(
-			tokio::time::timeout(SETUP_TIMEOUT, read_ready(ready_read)).await,
-			Ok(true)
-		) {
-			let _ = child.kill().await;
-			return Err(LaunchError::Setup("The sandbox's init did not start.".into()));
-		}
-
-		// 4. The device helper.
-		let (helper, helper_socket) = match start_device_helper(init_pid).await {
-			Ok(helper) => helper,
-			Err(()) => {
-				let _ = child.kill().await;
-				return Err(LaunchError::Setup(
-					"The sandbox-devices helper failed; see the log.".into(),
-				));
-			},
-		};
-
-		// 5. Release the init.
-		write_all(&go_write, b"1")?;
-		drop(go_write);
-
-		// 6. The device task.
-		let devices = DeviceTask::start(
-			super::device_tag(spec.session_name),
-			helper_socket,
-			spec.host_gamepads,
-			bound_nodes,
-		)
-		.ok();
-
-		// Register before anything can fail, so the session's teardown finds the sandbox.
-		let stopping = Arc::new(AtomicBool::new(false));
-		let running = Arc::new(Running {
-			init_pid: init_pid as u32,
-			init,
-			stopping: stopping.clone(),
-			resources: Mutex::new(Some(Resources {
-				devices,
-				helper: Some(helper),
-				uinput_proxy,
-				cgroup: user_manager.map(|(cgroup, _)| cgroup),
-				_post_commands: post_commands,
-			})),
+	async fn spawn_owned(spec: LaunchSpec, bwrap: PathBuf, home: PathBuf) -> Result<Self, LaunchError> {
+		let (stop, stop_rx) = tokio::sync::watch::channel(false);
+		let (done_tx, done) = tokio::sync::watch::channel(None);
+		let owner = Arc::new(Running {
+			init_pid: AtomicU32::new(0),
+			stop,
+			done,
 		});
-		if let Some(previous) = registry()
-			.get_or_insert_with(HashMap::new)
-			.insert(spec.registry_name.to_string(), running.clone())
 		{
-			tracing::warn!(
-				name = spec.registry_name,
-				"A sandbox was still registered under this name; stopping it."
-			);
-			std::thread::spawn(move || {
-				let _ = stop_running(&previous);
-			});
-		}
-
-		// Exit monitor. The owner decides what an exit means (see `SandboxedApplication::exited`).
-		let (exited_tx, exited) = tokio::sync::watch::channel(None);
-		tokio::spawn(async move {
-			let status = child.wait().await;
-			let outcome = match status {
-				Ok(status) => ExitOutcome::Status(status),
-				Err(e) => ExitOutcome::Unknown(e.to_string()),
-			};
-			if !stopping.load(Ordering::SeqCst) {
-				tracing::info!(status = outcome.describe(), "Application exited.");
+			let mut registry = registry();
+			let map = registry.get_or_insert_with(HashMap::new);
+			if map.contains_key(&spec.registry_name) {
+				return Err(LaunchError::Setup(
+					"An application lifecycle is already registered under this name.".into(),
+				));
 			}
-			let _ = exited_tx.send(Some(outcome));
-		});
+			map.insert(spec.registry_name.clone(), owner.clone());
+		}
+		let (ready_tx, ready) = tokio::sync::oneshot::channel();
+		let mut waiter = LaunchWaiter(Some(owner.clone()));
+		tokio::spawn(run_lifecycle(spec, bwrap, home, owner, stop_rx, done_tx, ready_tx));
+		let result = ready
+			.await
+			.map_err(|_| LaunchError::Setup("Application lifecycle task failed.".into()))?;
+		let _ = waiter.0.take();
+		result
+	}
 
-		// Like the systemd launcher: an application that exits right away failed to launch.
-		let mut early = exited.clone();
-		let early_exit = match tokio::time::timeout(spec.launch_timeout, early.wait_for(Option::is_some)).await {
-			Ok(Ok(outcome)) => outcome.clone(),
-			_ => None,
+	pub fn exited(&self) -> tokio::sync::watch::Receiver<Option<ExitOutcome>> {
+		self.exited.clone()
+	}
+}
+
+async fn run_lifecycle(
+	spec: LaunchSpec,
+	bwrap: PathBuf,
+	home: PathBuf,
+	owner: Arc<Running>,
+	mut stop: StopRequest,
+	done: tokio::sync::watch::Sender<Option<Result<(), StopError>>>,
+	ready: tokio::sync::oneshot::Sender<Result<SandboxedApplication, LaunchError>>,
+) {
+	let host = HostCommands {
+		name: spec.name.clone(),
+		envs: spec.envs.clone(),
+		working_directory: spec
+			.working_directory
+			.as_ref()
+			.map(PathBuf::from)
+			.unwrap_or_else(|| home.clone()),
+		stdout: spec.stdout.clone(),
+		stderr: spec.stderr.clone(),
+	};
+	let mut process = SandboxProcess::default();
+	let mut completed = 0;
+	let result = async {
+		host.run_pre(&spec.pre_commands, &mut stop)
+			.await
+			.map_err(|error| match error {
+				CommandError::Unterminated => LaunchError::PreCommandUnterminated,
+				CommandError::Failed if *stop.borrow() => LaunchError::Cancelled,
+				CommandError::Failed => LaunchError::PreCommand,
+			})?;
+		host.run_prep(&spec.prep_commands, &mut completed, &mut stop)
+			.await
+			.map_err(|error| match error {
+				CommandError::Unterminated => LaunchError::PrepCommandUnterminated,
+				CommandError::Failed if *stop.borrow() => LaunchError::Cancelled,
+				CommandError::Failed => LaunchError::PrepCommand,
+			})?;
+		check_stop(&stop)?;
+		start_sandbox(&spec, &bwrap, &home, &owner, &stop, &mut process).await?;
+		let child = process.child.as_mut().expect("setup started bwrap");
+		let early = tokio::select! {
+			biased;
+			_ = stop_requested(&mut stop) => return Err(LaunchError::Cancelled),
+			status = child.wait() => Some(exit_outcome(status)),
+			_ = tokio::time::sleep(spec.launch_timeout) => None,
 		};
-		if let Some(outcome) = early_exit {
-			// bwrap's and the init's own errors go to the application's stderr too.
+		if let Some(outcome) = early {
 			let hint = match spec.stderr.as_deref() {
 				None | Some("null") => " Set `stderr = \"journal\"` for the application to see its output.",
 				Some(_) => " See the application's stderr output for the reason.",
@@ -541,19 +418,362 @@ impl SandboxedApplication {
 				spec.launch_timeout.as_secs_f32(),
 				outcome.describe()
 			);
-			unregister(spec.registry_name, &running);
-			let _ = tokio::task::spawn_blocking(move || stop_running(&running)).await;
 			return Err(LaunchError::EarlyExit(outcome));
 		}
-		tracing::info!("Application launched in a sandbox.");
-		Ok(Self { exited })
+		Ok(())
+	}
+	.await;
+	let mut launch_error = None;
+	let mut pending_ready = Some(ready);
+	let mut exit_report = None;
+	match result {
+		Ok(()) => {
+			let (exited_tx, exited) = tokio::sync::watch::channel(None);
+			let ready = pending_ready.take().expect("launch result not sent");
+			if ready.send(Ok(SandboxedApplication { exited })).is_ok() {
+				tracing::info!("Application launched in a sandbox.");
+				let child = process.child.as_mut().expect("setup started bwrap");
+				tokio::select! {
+					biased;
+					_ = stop_requested(&mut stop) => {},
+					status = child.wait() => {
+						let outcome = exit_outcome(status);
+						tracing::info!(status = outcome.describe(), "Application exited.");
+						exited_tx.send_replace(Some(outcome));
+					},
+				}
+				exit_report = Some(exited_tx);
+			}
+		},
+		Err(error) => launch_error = Some(error),
+	}
+	let result = if matches!(
+		&launch_error,
+		Some(LaunchError::PreCommandUnterminated | LaunchError::PrepCommandUnterminated)
+	) {
+		tracing::error!("Preparation command termination is unconfirmed; skipping host cleanup.");
+		Err(StopError::CleanupFailed)
+	} else {
+		finish_lifecycle(
+			process,
+			&owner,
+			&host,
+			&spec.prep_commands[..completed],
+			&spec.post_commands,
+			exit_report,
+		)
+		.await
+	};
+	if result.is_ok() {
+		unregister(&spec.registry_name, &owner);
+	}
+	done.send_replace(Some(result));
+	if let Some(ready) = pending_ready {
+		let _ = ready.send(Err(launch_error.expect("failed launch")));
+	}
+}
+
+fn exit_outcome(status: std::io::Result<std::process::ExitStatus>) -> ExitOutcome {
+	match status {
+		Ok(status) => ExitOutcome::Status(status),
+		Err(e) => ExitOutcome::Unknown(e.to_string()),
+	}
+}
+
+async fn finish_lifecycle(
+	mut process: SandboxProcess,
+	owner: &Running,
+	host: &HostCommands,
+	completed: &[PrepCommand],
+	post: &[Vec<String>],
+	exit_report: Option<tokio::sync::watch::Sender<Option<ExitOutcome>>>,
+) -> Result<(), StopError> {
+	let stopped = if let Some(init) = process.init.take() {
+		tokio::task::spawn_blocking(move || stop_init(&init))
+			.await
+			.unwrap_or(false)
+	} else {
+		// No pidfd means the init was never released to start the application.
+		true
+	};
+	if stopped {
+		owner.init_pid.store(0, Ordering::Release);
+	}
+	let mut explicit_exit = None;
+	let reaped = if let Some(mut child) = process.child.take() {
+		// After the namespace is gone bwrap must exit. During partial setup it may still be alive.
+		let status = match tokio::time::timeout(KILL_WAIT, child.wait()).await {
+			Ok(Ok(status)) => Some(status),
+			_ => {
+				let _ = child.start_kill();
+				match tokio::time::timeout(KILL_WAIT, child.wait()).await {
+					Ok(Ok(status)) => Some(status),
+					_ => None,
+				}
+			},
+		};
+		explicit_exit = status;
+		status.is_some()
+	} else {
+		true
+	};
+	if !stopped || !reaped {
+		tracing::error!("Cannot establish sandbox termination; skipping host cleanup.");
+		// The resources are released on a blocking worker, but no host command is run.
+		let _ = tokio::task::spawn_blocking(move || process.resources.release()).await;
+		return Err(StopError::ApplicationNotStopped);
+	}
+	let resources = tokio::task::spawn_blocking(move || process.resources.release())
+		.await
+		.unwrap_or(Err(StopError::CleanupFailed));
+	if let Err(error) = resources {
+		tracing::error!(
+			?error,
+			"Sandbox resource release is unconfirmed; skipping host cleanup."
+		);
+		return Err(error);
+	}
+	let commands = host.run_cleanup(completed, post).await;
+	// A natural exit was published immediately. On an explicit stop, keep the compositor and
+	// audio alive during post commands by delaying the exit notification until cleanup finishes.
+	if let (Some(report), Some(status)) = (exit_report, explicit_exit) {
+		report.send_if_modified(|outcome| {
+			if outcome.is_none() {
+				*outcome = Some(ExitOutcome::Status(status));
+				true
+			} else {
+				false
+			}
+		});
+	}
+	if commands.is_err() {
+		Err(StopError::CleanupFailed)
+	} else {
+		Ok(())
+	}
+}
+
+fn stop_init(init: &OwnedFd) -> bool {
+	let mut stopped = wait_for_exit(init, Duration::ZERO);
+	if !stopped {
+		let _ = rustix::process::pidfd_send_signal(init, rustix::process::Signal::TERM);
+		stopped = wait_for_exit(init, STOP_WAIT);
+	}
+	if !stopped {
+		tracing::warn!("The sandbox did not stop in time; killing it.");
+		let _ = rustix::process::pidfd_send_signal(init, rustix::process::Signal::KILL);
+		stopped = wait_for_exit(init, KILL_WAIT);
+	}
+	stopped
+}
+
+async fn start_sandbox(
+	spec: &LaunchSpec,
+	bwrap: &Path,
+	home: &Path,
+	owner: &Running,
+	stop: &StopRequest,
+	process: &mut SandboxProcess,
+) -> Result<(), LaunchError> {
+	let exe = open_own_executable()?;
+	let (info_read, info_write) = pipe()?;
+	let (go_read, go_write) = pipe()?;
+	let (ready_read, ready_write) = pipe()?;
+	let (manager_read, manager_write) = pipe()?;
+	write_all(&manager_write, CONTAINER_MANAGER.as_bytes())?;
+	drop(manager_write);
+	let session_select = match spec.steam_integration {
+		true => {
+			let (read, write) = pipe()?;
+			write_all(&write, STEAMOS_SESSION_SELECT.as_bytes())?;
+			Some(read)
+		},
+		false => None,
+	};
+
+	let user_manager = prepare_user_manager(spec).map(|(cgroup, manager)| {
+		process.resources.cgroup = Some(cgroup);
+		manager
+	});
+	let init_spec = InitSpec {
+		command: spec.command.to_vec(),
+		user_manager: user_manager.clone(),
+	};
+	let init_arg =
+		serde_json::to_string(&init_spec).map_err(|e| tracing::error!("Failed to encode the init's spec: {e}"))?;
+
+	let devices = sandbox_devices(&spec.sandbox, spec.host_gamepads);
+	// The nodes directly in /dev, so the device task can remove them when they go away.
+	let bound_nodes: Vec<String> = devices
+		.iter()
+		.filter_map(|entry| match entry {
+			Entry::Bind(path) if path.parent() == Some(Path::new("/dev")) && !path.is_dir() => {
+				path.to_str().map(str::to_string)
+			},
+			_ => None,
+		})
+		.collect();
+	// The uinput proxy, at /dev/uinput in the sandbox.
+	process.resources.uinput_proxy = {
+		let (session_name, tag) = (spec.session_name.to_string(), super::device_tag(&spec.session_name));
+		let seat_input = spec.seat_input.clone();
+		tokio::task::spawn_blocking(move || UinputProxy::start(&session_name, &tag, seat_input))
+			.await
+			.map_err(|e| e.to_string())
+			.and_then(|result| result)
+			.map_err(|e| {
+				tracing::warn!(
+					"Applications in the sandbox cannot create input devices (such as Steam Input's controllers): the uinput proxy failed: {e}."
+				)
+			})
+			.ok()
+	};
+	let plan = MountPlan {
+		devices,
+		uinput: process
+			.resources
+			.uinput_proxy
+			.as_ref()
+			.map(|proxy| proxy.node().to_path_buf()),
+		run_entries: run_entries(),
+		home: home.to_path_buf(),
+		profile_home: spec.profile_home.clone(),
+		working_directory: spec.working_directory.clone(),
+		steam_helpers: spec.steam_integration,
+		private_runtime: user_manager.as_ref().map(|manager| private_runtime(manager, spec)),
+		x11_sockets: x11_sockets(),
+		x11_locks: x11_locks(),
+	};
+	let mut args = bwrap_args(&plan);
+	args.extend(["--".into(), INIT_PATH.into(), INIT_ARG.into(), init_arg.into()]);
+
+	check_stop(stop)?;
+	let mut command = tokio::process::Command::new(bwrap);
+	command.args(&args).env_clear();
+	// bwrap sets NO_NEW_PRIVS, so fusermount (setuid) cannot mount an AppImage. With this, the
+	// AppImage runtime extracts the image instead. The application's environment can override it.
+	command.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+	for entry in &spec.envs {
+		if let Some((key, value)) = entry.split_once('=') {
+			command.env(key, value);
+		}
+	}
+	if spec.steam_integration {
+		command.env("PATH", steam_path(&spec.envs));
+	}
+	if let Some(manager) = &user_manager {
+		// The bus of the sandbox's own manager, in the private runtime folder. These win over
+		// `spec.envs`: those have Pyroshine's own environment, with the desktop's bus. The init
+		// gives the application the desktop's bus when the manager does not get ready.
+		command.env("XDG_RUNTIME_DIR", &manager.runtime_dir);
+		command.env(
+			"DBUS_SESSION_BUS_ADDRESS",
+			format!("unix:path={}/bus", manager.runtime_dir),
+		);
+	}
+	command
+		.stdin(Stdio::null())
+		.stdout(standard_io(&spec.stdout, &spec.name, Priority::Info)?)
+		.stderr(standard_io(&spec.stderr, &spec.name, Priority::Error)?);
+
+	// Give bwrap its fds at fixed numbers.
+	let mut fds = vec![
+		(info_write.as_raw_fd(), INFO_FD),
+		(go_read.as_raw_fd(), GO_FD),
+		(ready_write.as_raw_fd(), READY_FD),
+		(exe.as_raw_fd(), EXE_FD),
+		(manager_read.as_raw_fd(), MANAGER_FD),
+	];
+	if let Some(read) = &session_select {
+		fds.push((read.as_raw_fd(), SESSION_SELECT_FD));
+	}
+	let cgroup_procs = process.resources.cgroup.as_ref().map(SandboxCgroup::procs_fd);
+	// SAFETY: only async-signal-safe calls (write, dup2) between fork and exec.
+	unsafe {
+		command.pre_exec(move || {
+			// Into the sandbox's cgroup, before the fds move: the fixed numbers could replace
+			// this one. On a failure, the init sees that it is not in the cgroup, and starts the
+			// application without the user manager.
+			if let Some(fd) = cgroup_procs {
+				libc::write(fd, c"0".as_ptr().cast(), 1);
+			}
+			// Pyroshine's service keeps its own files private (`UMask=0077`); applications
+			// get the usual mask, as a user service would.
+			libc::umask(APPLICATION_UMASK);
+			dup_to_fixed(&fds)
+		});
 	}
 
-	/// The sandbox's exit status, once it exited. It also changes when Pyroshine stops the
-	/// sandbox: check [`Self::stopping`].
-	pub fn exited(&self) -> tokio::sync::watch::Receiver<Option<ExitOutcome>> {
-		self.exited.clone()
+	tracing::info!(
+		command = ?spec.command,
+		profile = ?spec.profile_home,
+		user_manager = process.resources.cgroup.is_some(),
+		"Launching application in a sandbox."
+	);
+	tracing::debug!(?args, "bwrap arguments");
+	// Store bwrap immediately: partial setup is also stopped and reaped by the owner.
+	process.child = Some(
+		command
+			.kill_on_drop(true)
+			.spawn()
+			.map_err(|e| LaunchError::Setup(format!("Failed to start bwrap: {e}")))?,
+	);
+	// The child has its copies now.
+	drop((info_write, go_read, ready_write, exe, manager_read, session_select));
+
+	// 2. The init's host PID.
+	let init_pid = match tokio::time::timeout(SETUP_TIMEOUT, read_child_pid(info_read)).await {
+		Ok(Ok(pid)) => pid,
+		Ok(Err(())) | Err(_) => {
+			return Err(LaunchError::Setup(
+				"bwrap did not start the sandbox. Check that unprivileged user namespaces are allowed.".into(),
+			));
+		},
+	};
+	process.init = Some(
+		rustix::process::pidfd_open(
+			rustix::process::Pid::from_raw(init_pid)
+				.ok_or_else(|| tracing::error!("bwrap reported PID {init_pid}."))?,
+			rustix::process::PidfdFlags::empty(),
+		)
+		.map_err(|e| tracing::error!("Failed to open a pidfd for the sandbox: {e}"))?,
+	);
+	owner.init_pid.store(init_pid as u32, Ordering::Release);
+
+	// 3. The init runs, so bwrap's setup is done.
+	if !matches!(
+		tokio::time::timeout(SETUP_TIMEOUT, read_ready(ready_read)).await,
+		Ok(true)
+	) {
+		return Err(LaunchError::Setup("The sandbox's init did not start.".into()));
 	}
+
+	check_stop(stop)?;
+	// 4. The device helper.
+	let helper_socket = match start_device_helper(init_pid, &mut process.resources.helper).await {
+		Ok(helper) => helper,
+		Err(()) => {
+			return Err(LaunchError::Setup(
+				"The sandbox-devices helper failed; see the log.".into(),
+			));
+		},
+	};
+
+	check_stop(stop)?;
+	// 5. Release the init.
+	write_all(&go_write, b"1")?;
+	drop(go_write);
+
+	// 6. The device task.
+	process.resources.devices = DeviceTask::start(
+		super::device_tag(&spec.session_name),
+		helper_socket,
+		spec.host_gamepads,
+		bound_nodes,
+	)
+	.ok();
+
+	Ok(())
 }
 
 impl From<()> for LaunchError {
@@ -575,7 +795,7 @@ fn wait_for_exit(pidfd: &OwnedFd, timeout: Duration) -> bool {
 		// SAFETY: valid array.
 		let result = unsafe { libc::poll(fds.as_mut_ptr(), 1, remaining.as_millis() as libc::c_int) };
 		if result > 0 {
-			return true;
+			return fds[0].revents & libc::POLLIN != 0;
 		}
 		if result == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
 			return false;
@@ -729,7 +949,7 @@ fn env_value<'a>(envs: &'a [String], key: &str) -> Option<&'a str> {
 
 /// A cgroup and the init's spec for the sandbox's own user manager, when systemd is installed and
 /// Pyroshine's cgroup is delegated.
-fn prepare_user_manager(spec: &LaunchSpec<'_>) -> Option<(SandboxCgroup, UserManagerSpec)> {
+fn prepare_user_manager(spec: &LaunchSpec) -> Option<(SandboxCgroup, UserManagerSpec)> {
 	let Some(systemd) = user_manager::find_systemd() else {
 		tracing::debug!("systemd is not installed; the sandbox gets no user manager of its own.");
 		return None;
@@ -742,7 +962,7 @@ fn prepare_user_manager(spec: &LaunchSpec<'_>) -> Option<(SandboxCgroup, UserMan
 		user_manager::warn_unavailable("XDG_RUNTIME_DIR is not set", false);
 		return None;
 	};
-	let cgroup = SandboxCgroup::create(spec.session_name)
+	let cgroup = SandboxCgroup::create(&spec.session_name)
 		.map_err(|e| user_manager::warn_unavailable(&e.message, e.denied))
 		.ok()?;
 	let fallback_bus = runtime_dir
@@ -761,9 +981,9 @@ fn prepare_user_manager(spec: &LaunchSpec<'_>) -> Option<(SandboxCgroup, UserMan
 /// The private runtime folder: the session's PulseAudio folder and the compositor's Wayland
 /// socket stay. The desktop's sockets (its bus, PipeWire, the user manager) do not, except the bus
 /// at [`user_manager::HOST_BUS`], for when the manager does not get ready.
-fn private_runtime(manager: &UserManagerSpec, spec: &LaunchSpec<'_>) -> PrivateRuntime {
+fn private_runtime(manager: &UserManagerSpec, spec: &LaunchSpec) -> PrivateRuntime {
 	let dir = Path::new(&manager.runtime_dir);
-	let mut binds = vec![dir.join(spec.session_name)];
+	let mut binds = vec![dir.join(&spec.session_name)];
 	if let Some(display) = env_value(&spec.envs, "WAYLAND_DISPLAY") {
 		let socket = dir.join(display);
 		binds.push(PathBuf::from(format!("{}.lock", socket.display())));
@@ -1030,7 +1250,7 @@ pub(super) fn parse_child_pid(info: &str) -> Option<i32> {
 }
 
 /// Start the device helper for the sandbox whose init has `init_pid`, and wait for its `ready`.
-async fn start_device_helper(init_pid: i32) -> Result<(std::process::Child, OwnedFd), ()> {
+async fn start_device_helper(init_pid: i32, helper: &mut Option<std::process::Child>) -> Result<OwnedFd, ()> {
 	let (ours, theirs) = rustix::net::socketpair(
 		rustix::net::AddressFamily::UNIX,
 		rustix::net::SocketType::SEQPACKET,
@@ -1046,10 +1266,13 @@ async fn start_device_helper(init_pid: i32) -> Result<(std::process::Child, Owne
 	unsafe {
 		command.pre_exec(move || dup_to_fixed(&fds));
 	}
-	let helper = command
-		.stdin(Stdio::null())
-		.spawn()
-		.map_err(|e| tracing::error!("Failed to start the sandbox-devices helper: {e}"))?;
+	// Keep partial setup under the same owner, including a failed readiness handshake.
+	*helper = Some(
+		command
+			.stdin(Stdio::null())
+			.spawn()
+			.map_err(|e| tracing::error!("Failed to start the sandbox-devices helper: {e}"))?,
+	);
 	drop(theirs);
 
 	let ours = tokio::task::spawn_blocking(move || -> Result<OwnedFd, String> {
@@ -1067,13 +1290,12 @@ async fn start_device_helper(init_pid: i32) -> Result<(std::process::Child, Owne
 			Err(reply.trim_start_matches("error ").to_string())
 		}
 	})
-	.await
-	.map_err(|_| ())?;
+	.await;
 
 	match ours {
-		Ok(socket) => Ok((helper, socket)),
-		Err(e) => {
-			tracing::error!("The sandbox-devices helper failed: {e}");
+		Ok(Ok(socket)) => Ok(socket),
+		failure => {
+			tracing::error!(?failure, "The sandbox-devices helper failed");
 			Err(())
 		},
 	}
@@ -1084,6 +1306,292 @@ const _: () = assert!(STOP_TIMEOUT.as_secs() < STOP_WAIT.as_secs());
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn helper_wait_is_bounded_and_only_success_after_reaping() {
+		let mut helper = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+		assert!(!wait_for_helper_exit(&mut helper, std::time::Instant::now()));
+		assert!(terminate_helper(&mut helper));
+		assert!(helper.try_wait().unwrap().is_some());
+	}
+
+	fn hook(script: &str) -> Vec<String> {
+		vec!["sh".into(), "-c".into(), script.into()]
+	}
+
+	fn hook_spec(dir: &Path) -> LaunchSpec {
+		let name = format!("lifecycle-test-{}", uuid::Uuid::new_v4());
+		LaunchSpec {
+			sandbox: SandboxConfig::default(),
+			registry_name: name.clone(),
+			name: name.clone(),
+			session_name: name,
+			command: hook("exit 0"),
+			envs: vec!["PATH=/usr/bin:/bin".into()],
+			working_directory: Some(dir.to_string_lossy().into_owned()),
+			pre_commands: Vec::new(),
+			post_commands: Vec::new(),
+			prep_commands: Vec::new(),
+			stdout: None,
+			stderr: None,
+			host_gamepads: false,
+			steam_integration: false,
+			launch_timeout: Duration::ZERO,
+			profile_home: None,
+			seat_input: None,
+		}
+	}
+
+	async fn wait_for_file(path: &Path) {
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while !path.exists() {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.unwrap();
+	}
+
+	// These tests deliberately fail or cancel before bwrap is called. They exercise the real
+	// host-command owner and registry without requiring a GPU, namespaces or a device helper.
+	#[tokio::test]
+	async fn cancelled_launch_waiter_keeps_cleanup_owned_and_serializes_stops() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut spec = hook_spec(dir.path());
+		let name = spec.registry_name.clone();
+		spec.pre_commands = vec![hook(": > pre; exec sleep 300")];
+		// A FIFO makes cleanup observably in flight, without a timing-dependent sleep.
+		let fifo = dir.path().join("release");
+		assert!(
+			std::process::Command::new("mkfifo")
+				.arg(&fifo)
+				.status()
+				.unwrap()
+				.success()
+		);
+		spec.post_commands = vec![hook(": > post; read -r line < release; echo done >> log")];
+		let launch = tokio::spawn(SandboxedApplication::spawn_owned(
+			spec,
+			"/unused-bwrap".into(),
+			dir.path().into(),
+		));
+		wait_for_file(&dir.path().join("pre")).await;
+		launch.abort();
+		assert!(matches!(launch.await, Err(error) if error.is_cancelled()));
+		wait_for_file(&dir.path().join("post")).await;
+		assert!(is_running(&name));
+		let mut replacement = hook_spec(dir.path());
+		replacement.registry_name = name.clone();
+		assert!(
+			SandboxedApplication::spawn_owned(replacement, "/unused-bwrap".into(), dir.path().into())
+				.await
+				.is_err()
+		);
+		let first = stop_named(&name);
+		let second = stop_named(&name);
+		tokio::pin!(first, second);
+		std::future::poll_fn(|cx| {
+			use std::future::Future;
+			assert!(first.as_mut().poll(cx).is_pending());
+			assert!(second.as_mut().poll(cx).is_pending());
+			std::task::Poll::Ready(())
+		})
+		.await;
+		// Dropping a third stop waiter must not cancel the shared cleanup.
+		{
+			let abandoned = stop_named(&name);
+			tokio::pin!(abandoned);
+			std::future::poll_fn(|cx| {
+				use std::future::Future;
+				assert!(abandoned.as_mut().poll(cx).is_pending());
+				std::task::Poll::Ready(())
+			})
+			.await;
+		}
+		// Wait for the FIFO reader without an unbounded blocking open on a test failure.
+		use std::os::unix::fs::OpenOptionsExt;
+		tokio::time::timeout(Duration::from_secs(5), async {
+			loop {
+				match std::fs::OpenOptions::new()
+					.write(true)
+					.custom_flags(libc::O_NONBLOCK)
+					.open(&fifo)
+				{
+					Ok(mut writer) => {
+						writer.write_all(b"go\n").unwrap();
+						break;
+					},
+					Err(e) if e.raw_os_error() == Some(libc::ENXIO) => tokio::task::yield_now().await,
+					Err(e) => panic!("FIFO open failed: {e}"),
+				}
+			}
+		})
+		.await
+		.unwrap();
+		assert_eq!(first.await, Ok(()));
+		assert_eq!(second.await, Ok(()));
+		assert!(!is_running(&name));
+		assert_eq!(std::fs::read_to_string(dir.path().join("log")).unwrap(), "done\n");
+	}
+
+	#[tokio::test]
+	async fn failed_do_rolls_back_before_launch_returns() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut spec = hook_spec(dir.path());
+		let name = spec.registry_name.clone();
+		spec.pre_commands = vec![hook("echo pre >> log")];
+		spec.prep_commands = vec![
+			PrepCommand {
+				do_command: hook("echo do1 >> log"),
+				undo: hook("echo undo1 >> log"),
+			},
+			PrepCommand {
+				do_command: hook("exit 3"),
+				undo: hook("echo unexpected >> log"),
+			},
+		];
+		spec.post_commands = vec![hook("echo post >> log")];
+		assert!(matches!(
+			SandboxedApplication::spawn_owned(spec, "/unused-bwrap".into(), dir.path().into()).await,
+			Err(LaunchError::PrepCommand)
+		));
+		assert_eq!(
+			std::fs::read_to_string(dir.path().join("log")).unwrap(),
+			"pre\ndo1\nundo1\npost\n"
+		);
+		assert!(!is_running(&name));
+		assert_eq!(stop_named(&name).await, Ok(()));
+	}
+
+	#[tokio::test]
+	async fn failed_do_with_descendant_only_rolls_back_after_confirmed_termination() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut spec = hook_spec(dir.path());
+		let name = spec.registry_name.clone();
+		spec.prep_commands = vec![
+			PrepCommand {
+				do_command: hook("echo do1 >> log"),
+				undo: hook("echo undo1 >> log"),
+			},
+			PrepCommand {
+				do_command: hook(
+					"(touch ready; exec sleep 300) & echo $! > pid; \
+					 while [ ! -f ready ]; do sleep 0.01; done; exit 7",
+				),
+				undo: hook("echo unexpected >> log"),
+			},
+		];
+		spec.post_commands = vec![hook("echo post >> log")];
+		let result = SandboxedApplication::spawn_owned(spec, "/unused-bwrap".into(), dir.path().into()).await;
+		let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+		let path = format!("/proc/{}/stat", pid.trim());
+		assert!(
+			std::fs::read_to_string(path)
+				.map(|stat| stat.rsplit(") ").next().is_some_and(|rest| rest.starts_with('Z')))
+				.unwrap_or(true),
+			"the failed Do left a running descendant"
+		);
+		let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+		match result {
+			Err(LaunchError::PrepCommand) => {
+				assert_eq!(log, "do1\nundo1\npost\n");
+				assert!(!is_running(&name));
+			},
+			Err(LaunchError::PrepCommandUnterminated) => {
+				// Some containers do not reap orphan zombies. Fail closed even then.
+				assert_eq!(log, "do1\n");
+				assert_eq!(stop_named(&name).await, Err(StopError::CleanupFailed));
+				registry().as_mut().unwrap().remove(&name);
+			},
+			_ => panic!("the failed Do must abort the launch"),
+		}
+	}
+
+	#[tokio::test]
+	async fn launch_wait_timeout_then_cancelled_do_rolls_back_before_idle() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut spec = hook_spec(dir.path());
+		let name = spec.registry_name.clone();
+		spec.prep_commands = vec![
+			PrepCommand {
+				do_command: hook("echo do1 >> log"),
+				undo: hook("echo undo1 >> log"),
+			},
+			PrepCommand {
+				do_command: hook(": > started; exec sleep 300"),
+				undo: hook("echo unexpected >> log"),
+			},
+		];
+		spec.post_commands = vec![hook("echo post >> log")];
+		let mut launch = tokio::spawn(SandboxedApplication::spawn_owned(
+			spec,
+			"/unused-bwrap".into(),
+			dir.path().into(),
+		));
+		wait_for_file(&dir.path().join("started")).await;
+		// The HTTP timeout abandons its wait; the manager then cancels the launch
+		// and awaits the same registered owner. Use a short test deadline here.
+		assert!(
+			tokio::time::timeout(Duration::from_millis(10), &mut launch)
+				.await
+				.is_err()
+		);
+		assert!(is_running(&name));
+		launch.abort();
+		assert!(matches!(launch.await, Err(error) if error.is_cancelled()));
+		assert_eq!(stop_named(&name).await, Ok(()));
+		assert_eq!(
+			std::fs::read_to_string(dir.path().join("log")).unwrap(),
+			"do1\nundo1\npost\n"
+		);
+		assert!(!is_running(&name));
+	}
+
+	#[tokio::test]
+	async fn cancelled_do_keeps_only_completed_pairs_and_failed_undo_is_not_fatal() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut spec = hook_spec(dir.path());
+		let name = spec.registry_name.clone();
+		spec.prep_commands = vec![
+			PrepCommand {
+				do_command: vec![],
+				undo: hook("echo undo >> log; exit 4"),
+			},
+			PrepCommand {
+				do_command: hook(": > started; exec sleep 300"),
+				undo: hook("echo unexpected >> log"),
+			},
+		];
+		spec.post_commands = vec![hook("echo post >> log")];
+		let launch = tokio::spawn(SandboxedApplication::spawn_owned(
+			spec,
+			"/unused-bwrap".into(),
+			dir.path().into(),
+		));
+		wait_for_file(&dir.path().join("started")).await;
+		launch.abort();
+		assert!(matches!(launch.await, Err(error) if error.is_cancelled()));
+		assert_eq!(stop_named(&name).await, Ok(()));
+		assert_eq!(std::fs::read_to_string(dir.path().join("log")).unwrap(), "undo\npost\n");
+		assert!(!is_running(&name));
+	}
+
+	#[tokio::test]
+	async fn failed_post_is_logged_and_later_post_still_runs() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut spec = hook_spec(dir.path());
+		let name = spec.registry_name.clone();
+		spec.pre_commands = vec![hook("exit 3")];
+		spec.post_commands = vec![hook("exit 4"), hook("echo done > log")];
+		assert!(matches!(
+			SandboxedApplication::spawn_owned(spec, "/unused-bwrap".into(), dir.path().into()).await,
+			Err(LaunchError::PreCommand)
+		));
+		assert_eq!(std::fs::read_to_string(dir.path().join("log")).unwrap(), "done\n");
+		// A non-zero post command does not keep the owner registered: the next launch may run.
+		assert!(!is_running(&name));
+		assert_eq!(stop_named(&name).await, Ok(()));
+	}
 
 	fn args(plan: &MountPlan) -> Vec<String> {
 		bwrap_args(plan)

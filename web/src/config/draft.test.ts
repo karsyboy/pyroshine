@@ -69,6 +69,17 @@ describe("schema contract", () => {
 });
 
 describe("normalize", () => {
+  it("preserves Do / Undo pairs, ordering, and intentional empty arguments", async () => {
+    const { normalize } = await import("./draft");
+    const pairs = [{ do: [""], undo: ["/bin/true", ""] }, { do: ["/bin/true"], undo: [] }];
+    const values = setPath(setPath(defaults, "application", [{ title: "Game", command: ["/bin/true"], prep_command: pairs }]),
+      "application_scanner", [{ type: "lutris", command: ["lutris"], prep_command: pairs }]);
+    const clean = normalize(values, schema.fields);
+    const expected = [{ do: [], undo: ["/bin/true", ""] }, { do: ["/bin/true"], undo: [] }];
+    expect(getPath(clean, "application.0.prep_command")).toEqual(expected);
+    expect(getPath(clean, "application_scanner.0.prep_command")).toEqual(expected);
+  });
+
   it("drops empty arguments, directories and hooks from list entries", async () => {
     const { normalize } = await import("./draft");
     const values = setPath(

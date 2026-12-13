@@ -136,6 +136,12 @@ impl SandboxCgroup {
 		}
 	}
 
+	/// Remove the cgroup on the lifecycle's blocking worker instead of a detached thread.
+	pub(super) fn remove(mut self) -> bool {
+		let path = std::mem::take(&mut self.path);
+		remove_when_empty(&path)
+	}
+
 	/// The v2 path, for [`UserManagerSpec::cgroup`].
 	pub fn cgroup(&self) -> &str {
 		&self.cgroup
@@ -164,6 +170,9 @@ impl CgroupError {
 
 impl Drop for SandboxCgroup {
 	fn drop(&mut self) {
+		if self.path.as_os_str().is_empty() {
+			return;
+		}
 		// The sandbox's processes are gone or going: the kernel kills them when the init exits. A
 		// cgroup can only be removed when it is empty, so try for a short time, on a thread of its
 		// own: this can drop on a tokio thread.
@@ -175,17 +184,33 @@ impl Drop for SandboxCgroup {
 	}
 }
 
-fn remove_when_empty(path: &Path) {
+fn remove_when_empty(path: &Path) -> bool {
 	let deadline = Instant::now() + Duration::from_secs(2);
 	loop {
 		match remove_tree(path) {
-			Ok(()) => return,
+			Ok(()) => return true,
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound && matches!(path.try_exists(), Ok(false)) => {
+				return true;
+			},
 			Err(e) if Instant::now() >= deadline => {
 				tracing::warn!("Failed to remove the sandbox's cgroup {}: {e}", path.display());
-				return;
+				// cgroup.events includes descendants. A leftover empty directory is
+				// harmless, but an unreadable or populated cgroup is not safe to ignore.
+				return cgroup_empty(path);
 			},
 			Err(_) => std::thread::sleep(Duration::from_millis(50)),
 		}
+	}
+}
+
+fn cgroup_empty(path: &Path) -> bool {
+	match std::fs::read_to_string(path.join("cgroup.events")) {
+		Ok(events) => events.lines().any(|line| line == "populated 0"),
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound && matches!(path.try_exists(), Ok(false)) => true,
+		Err(e) => {
+			tracing::error!("Cannot verify sandbox cgroup {}: {e}", path.display());
+			false
+		},
 	}
 }
 
@@ -330,6 +355,18 @@ fn write_units(runtime_dir: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn cgroup_population_must_be_verified() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path();
+		assert!(!cgroup_empty(path));
+		std::fs::write(path.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+		assert!(!cgroup_empty(path));
+		std::fs::write(path.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+		assert!(cgroup_empty(path));
+		assert!(cgroup_empty(&path.join("absent")));
+	}
+
 	use super::*;
 
 	#[test]

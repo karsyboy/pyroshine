@@ -38,7 +38,7 @@ fn manual() -> Vec<ApplicationConfig> {
 }
 
 fn start(directory: &Path, scanners: Vec<ApplicationScannerConfig>, options: LibraryConfig) -> Library {
-	Library::start_with(manual(), scanners, options, paths(directory), fast())
+	Library::start_with(manual(), scanners, Vec::new(), options, paths(directory), fast())
 }
 
 fn steam(root: &Path) -> ApplicationScannerConfig {
@@ -298,6 +298,7 @@ async fn half_written_heroic_libraries_keep_their_games() {
 		],
 		pre_command: vec![],
 		post_command: vec![],
+		prep_command: vec![],
 		stdout: None,
 		stderr: None,
 		launch_timeout_secs: 2,
@@ -418,6 +419,7 @@ async fn unrelated_activity_is_ignored_and_bursts_are_debounced() {
 	let library = Library::start_with(
 		manual(),
 		vec![steam(&root)],
+		Vec::new(),
 		LibraryConfig::default(),
 		paths(directory.path()),
 		timing,

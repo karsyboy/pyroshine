@@ -99,6 +99,7 @@ struct FakeBackend {
 	/// Stopping the application records its exit as a cause, as the exit
 	/// monitor does when teardown stops the unit.
 	exit_on_stop: AtomicBool,
+	cleanup_fails: AtomicBool,
 	foreground_tx: std::sync::Mutex<Option<watch::Sender<Option<moonshine_management::dto::ForegroundApplication>>>>,
 	/// Every reconnect plan the backend ran.
 	plans: std::sync::Mutex<Vec<PlanRecord>>,
@@ -130,6 +131,7 @@ impl FakeBackend {
 			session_stop: std::sync::Mutex::new(None),
 			session_cause: std::sync::Mutex::new(None),
 			exit_on_stop: AtomicBool::new(false),
+			cleanup_fails: AtomicBool::new(false),
 			foreground_tx: std::sync::Mutex::new(None),
 			plans: std::sync::Mutex::new(Vec::new()),
 			start_pacing: std::sync::Mutex::new(Vec::new()),
@@ -217,11 +219,19 @@ impl SessionBackend for FakeBackend {
 		Ok(session)
 	}
 
-	async fn launch(&self, session: FakeSession) -> Result<FakeSession, SessionFailure> {
+	async fn launch(
+		&self,
+		session: FakeSession,
+		launch_stop: ShutdownManager<SessionShutdownReason>,
+	) -> Result<FakeSession, SessionFailure> {
 		// systemd accepted the transient unit; the start job is still running.
 		self.counters.unit_created.store(true, Ordering::SeqCst);
 		self.counters.unit_creates.fetch_add(1, Ordering::SeqCst);
-		self.gate(Op::Launch).await.map_err(|()| injected())?;
+		launch_stop
+			.wrap_cancel(self.gate(Op::Launch))
+			.await
+			.map_err(|_| SessionFailure::cancelled())?
+			.map_err(|()| injected())?;
 		if self.stop_on_launch_return.load(Ordering::SeqCst) {
 			let _ = session.stop.trigger_shutdown(SessionShutdownReason::ApplicationStopped);
 		}
@@ -279,7 +289,7 @@ impl SessionBackend for FakeBackend {
 		self.gate(Op::Resume).await
 	}
 
-	async fn stop_application(&self, _unit_name: &str) -> Result<(), ()> {
+	async fn stop_application(&self, _unit_name: &str) -> Result<(), StopError> {
 		if self.exit_on_stop.load(Ordering::SeqCst)
 			&& let Some(cause) = self.session_cause.lock().unwrap().as_ref()
 		{
@@ -291,10 +301,16 @@ impl SessionBackend for FakeBackend {
 				reported: false,
 			});
 		}
-		self.gate(Op::StopApplication).await?;
+		self.gate(Op::StopApplication)
+			.await
+			.map_err(|()| StopError::ApplicationNotStopped)?;
 		self.counters.unit_created.store(false, Ordering::SeqCst);
 		self.counters.unit_stops.fetch_add(1, Ordering::SeqCst);
-		Ok(())
+		if self.cleanup_fails.load(Ordering::SeqCst) {
+			Err(StopError::CleanupFailed)
+		} else {
+			Ok(())
+		}
 	}
 }
 
@@ -458,6 +474,7 @@ fn context() -> SessionContext {
 	SessionContext {
 		application: Default::default(),
 		application_id: 1,
+		launch_metadata: Default::default(),
 		resolution: (1920, 1080),
 		refresh_rate: 60,
 		keys: SessionKeys::Keys(keys()),
@@ -500,6 +517,61 @@ async fn requested_hdr_mode_follows_the_launch_then_each_resume() {
 		h.core.resume_session(keys(), request, h.client).await.unwrap();
 		assert_eq!(h.core.requested_hdr_mode().await, expected, "{requested:?}");
 	}
+}
+
+#[tokio::test]
+async fn launch_metadata_survives_resume_and_negotiated_mode_changes() {
+	let h = Harness::new();
+	let mut launch = context();
+	launch.launch_metadata = crate::session::LaunchMetadata {
+		application_key: "lutris:game".into(),
+		application_source: "lutris".into(),
+		application_native_id: "game".into(),
+		client_name: "Original client".into(),
+		gcmap: 3,
+		host_audio: true,
+		enable_sops: true,
+		surround_params: "original".into(),
+		requested_hdr: None,
+	};
+	launch.hdr_mode = Some(true);
+	launch.hdr = true;
+	let expected = launch.launch_metadata.clone();
+	h.core.initialize_session(launch).await.unwrap();
+	h.core.launch_session().await.unwrap();
+	let grant = h.grant().await;
+	h.announce(&grant).await.unwrap();
+	h.core.start_session(&grant).await.unwrap();
+	assert_eq!(h.core.get_session_context().await.unwrap().launch_metadata, expected);
+
+	let request = ResumeRequest {
+		client_identity: Some("different-client".into()),
+		resolution: Some((2560, 1440)),
+		refresh_rate: Some(120),
+		hdr: Some(false),
+		..Default::default()
+	};
+	h.core.resume_session(keys(), request, h.client).await.unwrap();
+	let grant = h.grant().await;
+	let negotiated = VideoStreamContext {
+		width: 2560,
+		height: 1440,
+		fps: 120,
+		..video()
+	};
+	h.core
+		.set_stream_context(&grant, negotiated, audio(), false)
+		.await
+		.unwrap();
+	h.core.start_session(&grant).await.unwrap();
+	let context = h.core.get_session_context().await.unwrap();
+	assert_eq!(context.resolution, (2560, 1440));
+	assert_eq!(context.refresh_rate, 120);
+	assert_eq!(context.hdr_mode, Some(true));
+	assert_eq!(context.launch_metadata, expected);
+	assert_eq!(h.counters().unit_creates.load(Ordering::SeqCst), 1);
+	h.core.stop_session().await.unwrap();
+	h.assert_released().await;
 }
 
 #[tokio::test]
@@ -758,6 +830,25 @@ async fn timeout_after_transient_unit_creation_stops_the_unit() {
 	h.core.stop_session().await.unwrap();
 	h.assert_released().await;
 	assert_eq!(h.counters().unit_stops.load(Ordering::SeqCst), 1);
+}
+
+/// The HTTP timeout/explicit stop cancels the launch before stopping its workers.
+/// Keep a cleanup barrier open and verify the session's worker shutdown is not signalled.
+#[tokio::test]
+async fn cancelled_launch_awaits_cleanup_before_worker_shutdown() {
+	let h = Harness::new();
+	let launch = hold_at(&h, Op::Launch).await;
+	h.hold(Op::StopApplication);
+	let core = h.core.clone();
+	let stopping = tokio::spawn(async move { core.stop_session().await });
+	h.entered(Op::StopApplication, 1).await;
+	assert!(!h.session_stop().is_shutdown_triggered());
+	assert!(h.counters().resources.load(Ordering::SeqCst) > 0);
+	assert_eq!(h.phase().await, "stopping");
+	assert!(launch.await.unwrap().is_err());
+	h.release(Op::StopApplication);
+	stopping.await.unwrap().unwrap();
+	h.assert_released().await;
 }
 
 /// STAB-002: an abandoned caller does not abandon the launch; it commits.
@@ -1269,6 +1360,26 @@ async fn global_shutdown_publishes_teardown_failure_before_completing() {
 		.unwrap();
 	assert_eq!(reason, ShutdownReason::AppQuit);
 	assert_eq!(h.core.subscribe_status().borrow().lifecycle, LifecycleStatus::Failed);
+}
+
+#[tokio::test]
+async fn global_shutdown_distinguishes_cleanup_failure_from_unconfirmed_app_exit() {
+	let h = Harness::new();
+	h.active().await;
+	h.backend().cleanup_fails.store(true, Ordering::SeqCst);
+	h.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
+	let reason = tokio::time::timeout(Duration::from_secs(5), h.shutdown.wait_shutdown_complete())
+		.await
+		.unwrap();
+	assert_eq!(reason, ShutdownReason::AppQuit);
+	let status = h.core.subscribe_status().borrow().clone();
+	assert_eq!(status.lifecycle, LifecycleStatus::Failed);
+	assert_eq!(
+		status.last_stop.unwrap().failure,
+		Some(TeardownFailure::ApplicationCleanupFailed)
+	);
+	assert!(!h.counters().unit_created.load(Ordering::SeqCst));
+	assert!(h.initialize().await.is_err());
 }
 
 /// STAB-003: a worker that never exits exceeds the documented deadline. The

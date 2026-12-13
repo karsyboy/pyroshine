@@ -111,17 +111,27 @@ impl DeviceTask {
 	}
 }
 
-impl Drop for DeviceTask {
-	fn drop(&mut self) {
+impl DeviceTask {
+	pub(super) fn stop(mut self) -> bool {
+		self.stop_worker()
+	}
+
+	fn stop_worker(&mut self) -> bool {
 		REGISTRY
 			.lock()
 			.unwrap_or_else(|e| e.into_inner())
 			.retain(|(_, a)| !Arc::ptr_eq(a, &self.announcements));
 		// Closing the write end makes the read end readable (end of file).
 		self.stop.take();
-		if let Some(thread) = self.thread.take() {
-			let _ = thread.join();
-		}
+		self.thread
+			.take()
+			.is_none_or(|thread| super::join_host_worker(thread, "sandbox-devices"))
+	}
+}
+
+impl Drop for DeviceTask {
+	fn drop(&mut self) {
+		let _ = self.stop_worker();
 	}
 }
 

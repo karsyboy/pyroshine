@@ -11,7 +11,7 @@ use walkdir::WalkDir;
 use super::icons::IconIndex;
 use super::watch::{Filter, WatchTarget};
 use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path, expand_path_for, launcher_target};
-use crate::session::application::ApplicationConfig;
+use crate::session::application::{ApplicationConfig, PrepCommand};
 
 fn default_true() -> bool {
 	true
@@ -41,6 +41,10 @@ pub struct DesktopApplicationScannerConfig {
 	/// Commands to run after each scanned application's session ends.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub post_command: Vec<Vec<String>>,
+
+	/// Paired host preparation and rollback for each discovered application.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub prep_command: Vec<PrepCommand>,
 
 	/// systemd StandardOutput value for launched applications.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -282,6 +286,7 @@ fn parse_desktop_application(
 			working_directory: None,
 			pre_command: config.pre_command.clone(),
 			post_command: config.post_command.clone(),
+			prep_command: config.prep_command.clone(),
 			stdout: config.stdout.clone(),
 			stderr: config.stderr.clone(),
 			launch_timeout_secs: config.launch_timeout_secs,
@@ -683,6 +688,7 @@ mod tests {
 			resolve_icons: true,
 			pre_command: vec![],
 			post_command: vec![],
+			prep_command: vec![],
 			stdout: None,
 			stderr: None,
 			launch_timeout_secs: 10,

@@ -218,6 +218,9 @@ in
         ExecStart = "${lib.getExe cfg.package} ${configFile}";
         Restart = "on-failure";
         RestartSec = 5;
+        # Host commands must finish before systemd kills the service cgroup.
+        KillMode = "mixed";
+        TimeoutStopSec = 270;
         # Each sandbox gets a systemd user manager of its own, which must create
         # its own cgroups. Moonshine runs in the `main` subgroup.
         Delegate = true;

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::watch::{Filter, WatchTarget};
 use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for};
-use crate::session::application::ApplicationConfig;
+use crate::session::application::{ApplicationConfig, PrepCommand};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LutrisApplicationScannerConfig {
@@ -24,6 +24,10 @@ pub struct LutrisApplicationScannerConfig {
 	/// Commands to run after each scanned application's session ends.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub post_command: Vec<Vec<String>>,
+
+	/// Paired host preparation and rollback for each discovered application.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub prep_command: Vec<PrepCommand>,
 
 	/// systemd StandardOutput value for launched applications.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,6 +133,7 @@ pub(crate) fn scan(config: &LutrisApplicationScannerConfig) -> SourceScan {
 			mode: crate::session::application::SessionMode::Game,
 			pre_command: config.pre_command.clone(),
 			post_command: config.post_command.clone(),
+			prep_command: config.prep_command.clone(),
 			command: config.command.iter().map(|cmd| cmd.replace("{slug}", &slug)).collect(),
 			output_scale: None,
 			working_directory: None,
@@ -268,6 +273,7 @@ mod tests {
 			command: vec!["lutris".into(), "lutris:rungame/{slug}".into()],
 			pre_command: vec![],
 			post_command: vec![],
+			prep_command: vec![],
 			stdout: None,
 			stderr: None,
 			launch_timeout_secs: 2,
@@ -293,8 +299,14 @@ mod tests {
 		let cover = directory.path().join("coverart/quake.jpg");
 		std::fs::write(&cover, "jpg").unwrap();
 
-		let result = scan(&config(db));
+		let mut config = config(db);
+		config.prep_command = vec![PrepCommand {
+			do_command: vec!["prepare".into(), "{slug}".into()],
+			undo: vec!["restore".into()],
+		}];
+		let result = scan(&config);
 		let entries = result.units[0].result.as_ref().unwrap();
+		assert_eq!(entries[0].application.prep_command, config.prep_command);
 		assert_eq!(entries.len(), 1);
 		assert_eq!(entries[0].native_id, "quake");
 		assert_eq!(entries[0].aliases, vec!["lutris:id:1".to_string()]);

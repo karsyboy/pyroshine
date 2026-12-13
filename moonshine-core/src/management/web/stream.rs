@@ -499,12 +499,17 @@ fn negotiate(
 	peer: IpAddr,
 ) -> Result<(BrowserStart, StreamParams), String> {
 	let config = &management.running_config;
+	let mut launch_metadata = crate::session::LaunchMetadata {
+		requested_hdr: Some(request.hdr),
+		..Default::default()
+	};
 	let application = match request.application_id {
 		Some(id) => {
 			let catalog = management.library.catalog();
 			let entry = catalog
 				.find(id)
 				.ok_or_else(|| "The application is not in the library.".to_string())?;
+			launch_metadata.set_application(entry);
 			Some((entry.application.clone(), id))
 		},
 		None => None,
@@ -608,6 +613,7 @@ fn negotiate(
 	Ok((
 		BrowserStart {
 			application,
+			launch_metadata,
 			peer,
 			video,
 			audio,
@@ -1096,6 +1102,71 @@ mod tests {
 			}
 		}
 		assert_eq!(rebuilt, frame);
+	}
+
+	#[tokio::test]
+	async fn browser_launch_metadata_preserves_catalog_and_requested_hdr() {
+		use crate::app_scanner::{Library, legacy_id};
+		use crate::clients::ClientManager;
+		use crate::config::Config;
+		use crate::management::{ServerFacts, auth::Auth};
+		use crate::session::{application::ApplicationConfig, manager::SessionManager};
+
+		let directory = tempfile::tempdir().unwrap();
+		let config_path = directory.path().join("config.toml");
+		std::fs::write(&config_path, "name = \"Test host\"\n").unwrap();
+		let config = Config {
+			applications: vec![ApplicationConfig {
+				title: "Example game".into(),
+				command: vec!["/usr/bin/true".into()],
+				..Default::default()
+			}],
+			..Default::default()
+		};
+		let shutdown = async_shutdown::ShutdownManager::new();
+		let management = Management::new(
+			ServerFacts {
+				version: "test".into(),
+				config_path,
+				supported_codecs: crate::healthcheck::CODEC_H264,
+				hdr_advertised: false,
+				dma_buf: true,
+				gpu_name: "Test GPU".into(),
+				health: None,
+			},
+			&config,
+			Library::fixed(&config.applications),
+			SessionManager::for_test(shutdown.clone()),
+			ClientManager::isolated(directory.path().join("state.toml")),
+			Arc::new(Auth::open(directory.path().join("management.json"))),
+			None,
+			shutdown.clone(),
+		);
+		let mut request = StreamRequest {
+			application_id: Some(legacy_id("Example game")),
+			width: 1920,
+			height: 1080,
+			fps: 60,
+			bitrate_kbps: 20_000,
+			codecs: vec![BrowserCodec::H264],
+			codecs_10bit: vec![BrowserCodec::Hevc],
+			hdr: true,
+			yuv444: false,
+			audio_channels: 2,
+		};
+		let peer = "127.0.0.1".parse().unwrap();
+		for requested in [true, false] {
+			request.hdr = requested;
+			let (start, params) = negotiate(&management, &request, peer).unwrap();
+			assert_eq!(start.launch_metadata.requested_hdr, Some(requested));
+			assert_eq!(start.launch_metadata.application_key, "manual:0");
+			assert_eq!(start.launch_metadata.application_source, "manual");
+			assert!(start.launch_metadata.application_native_id.is_empty());
+			assert!(start.launch_metadata.client_name.is_empty());
+			assert!(!start.video.format.hdr);
+			assert!(!params.hdr);
+		}
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 	}
 
 	#[test]

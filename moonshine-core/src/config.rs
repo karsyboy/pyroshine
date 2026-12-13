@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 pub use crate::app_scanner::ApplicationScannerConfig;
 pub use crate::app_scanner::LibraryConfig;
 pub use crate::app_scanner::lutris::LutrisApplicationScannerConfig;
+pub use crate::app_scanner::overrides::ApplicationOverride;
 pub use crate::app_scanner::steam::SteamApplicationScannerConfig;
 pub use crate::management::history::HistoryConfig;
 pub use crate::management::web::ManagementConfig;
@@ -47,6 +48,10 @@ pub struct Config {
 	#[serde(rename = "application_scanner")]
 	#[serde(skip_serializing_if = "Vec::is_empty", default)]
 	pub application_scanners: Vec<ApplicationScannerConfig>,
+
+	/// Persistent overrides of discovered applications by catalog key.
+	#[serde(rename = "application_override", default)]
+	pub application_overrides: Vec<ApplicationOverride>,
 
 	/// How the application catalog follows launcher changes.
 	pub library: LibraryConfig,
@@ -193,6 +198,7 @@ impl Config {
 			let owner = format!("application '{}'", application.title);
 			application.frame_limit.validate(&owner)?;
 			crate::session::application::validate_environment(&application.env, &owner)?;
+			crate::session::application::validate_prep_commands(&application.prep_command, &owner)?;
 			if let Some(profile) = &application.profile {
 				crate::sandbox::profiles::validate_name(profile).map_err(|e| format!("profile of {owner}: {e}"))?;
 			}
@@ -201,8 +207,16 @@ impl Config {
 			let owner = format!("the {} scanner", scanner.kind().id());
 			scanner.frame_limit().validate(&owner)?;
 			crate::session::application::validate_environment(scanner.env(), &owner)?;
+			crate::session::application::validate_prep_commands(scanner.prep_commands(), &owner)?;
 			if let Some(profile) = scanner.profile() {
 				crate::sandbox::profiles::validate_name(profile).map_err(|e| format!("profile of {owner}: {e}"))?;
+			}
+		}
+		let mut override_keys = std::collections::HashSet::new();
+		for entry in &self.application_overrides {
+			entry.validate()?;
+			if !override_keys.insert(&entry.key) {
+				return Err(format!("duplicate application_override key: {}", entry.key));
 			}
 		}
 		if !STREAM_TIMEOUT_SECS.contains(&self.stream.timeout) {
@@ -283,6 +297,7 @@ impl Default for Config {
 				],
 				pre_command: Vec::new(),
 				post_command: Vec::new(),
+				prep_command: Vec::new(),
 				stdout: None,
 				stderr: None,
 				launch_timeout_secs: 2,
@@ -290,6 +305,7 @@ impl Default for Config {
 				env: Default::default(),
 				profile: None,
 			})],
+			application_overrides: Vec::new(),
 			library: LibraryConfig::default(),
 			compositor: CompositorConfig::default(),
 			desktop: DesktopConfig::default(),

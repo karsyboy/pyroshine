@@ -197,6 +197,8 @@ impl BrowserEndpoint {
 pub(crate) struct BrowserStart {
 	/// The application to launch, with its ID, or `None` to resume the running session only.
 	pub application: Option<(crate::session::application::ApplicationConfig, i32)>,
+	/// Launch-only metadata, including HDR preference before capability selection.
+	pub launch_metadata: crate::session::LaunchMetadata,
 	/// The browser's address, for logs and status.
 	pub peer: std::net::IpAddr,
 	pub video: crate::session::stream::video::VideoStreamContext,

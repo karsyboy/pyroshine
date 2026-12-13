@@ -229,9 +229,10 @@ async fn run() -> Result<(), ()> {
 
 	// The library scans on its own thread while the host checks run, and
 	// keeps the catalog current afterwards (see `app_scanner::service`).
-	let library = app_scanner::Library::start(
+	let library = app_scanner::Library::start_with_overrides(
 		config.offered_applications(),
 		config.application_scanners.clone(),
+		config.application_overrides.clone(),
 		config.library.clone(),
 		app_scanner::service::LibraryPaths::standard(),
 	);
@@ -351,7 +352,10 @@ async fn run() -> Result<(), ()> {
 
 	let reason = shutdown.wait_shutdown_complete().await;
 	tracing::debug!("Successfully waited for shutdown to complete.");
-	if reason == ShutdownReason::Restart {
+	let session_is_idle = session_manager.is_idle();
+	if reason == ShutdownReason::Restart && !session_is_idle {
+		tracing::error!("Cannot restart in place: application or session cleanup is incomplete.");
+	} else if reason == ShutdownReason::Restart {
 		match &invocation {
 			Some(invocation) => {
 				tracing::info!("Starting Pyroshine again");
@@ -361,7 +365,7 @@ async fn run() -> Result<(), ()> {
 			None => tracing::error!("Could not start Pyroshine again: its executable is unknown"),
 		}
 	}
-	std::process::exit(shutdown_exit_code(reason, session_manager.is_idle()));
+	std::process::exit(shutdown_exit_code(reason, session_is_idle));
 }
 
 fn shutdown_exit_code(reason: ShutdownReason, session_is_idle: bool) -> i32 {

@@ -492,6 +492,7 @@ fn context(args: &Args, settings: Settings, cycle: u32) -> SessionContext {
 			..Default::default()
 		},
 		application_id: 1,
+		launch_metadata: Default::default(),
 		resolution: settings.resolution(),
 		refresh_rate: settings.fps(),
 		keys: SessionKeys::Keys(keys(cycle)),

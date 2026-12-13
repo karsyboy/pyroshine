@@ -28,8 +28,10 @@ import RestartAlt from "@mui/icons-material/RestartAlt";
 import Tune from "@mui/icons-material/Tune";
 import { api, artworkUrl, errorMessage } from "../api/client";
 import type { LibraryApplication, LibrarySnapshot, LibrarySource, ScannerVariant, SourceStatus } from "../api/types";
+import { equal } from "../config/draft";
 import { ConfirmDialog, PageHeader } from "../components/common";
 import { ItemDialog, newScanner } from "../components/lists";
+import { ApplicationOverrideDialog } from "../components/ApplicationOverrideDialog";
 import { RestartButton } from "../components/Restart";
 import { configIndex, scannerIndex, useLibraryConfig, type Item } from "../state/applications";
 import { useDaemon, useNow } from "../state/daemon";
@@ -110,6 +112,7 @@ const artworkLabels: Record<string, string> = {
   launcher: "Launcher cover art",
   desktop_icon: "Desktop entry icon",
   manual: "Configured box art",
+  override: "Application override",
   icon_theme: "Matching icon",
 };
 
@@ -196,12 +199,16 @@ const ApplicationRow = memo(function ApplicationRow({
   busy,
   onToggle,
   onEdit,
+  onOverride,
+  overridden,
 }: {
   application: LibraryApplication;
   version: number;
   busy: boolean;
   onToggle: (application: LibraryApplication) => void;
   onEdit?: (application: LibraryApplication) => void;
+  onOverride?: (application: LibraryApplication) => void;
+  overridden: boolean;
 }) {
   const state = stateLabels[application.state];
   return (
@@ -223,7 +230,11 @@ const ApplicationRow = memo(function ApplicationRow({
         </Typography>
       </Box>
       {application.manual && <Chip size="small" label="Manual" color="primary" variant="outlined" />}
+      {overridden && !application.manual && application.state !== "duplicate" && <Chip size="small" label="Overrides" variant="outlined" />}
       {state && <Chip size="small" label={state[0]} color={state[1]} variant="outlined" />}
+      {!application.manual && application.state !== "duplicate" && onOverride && (
+        <Button size="small" startIcon={<EditOutlined />} onClick={() => onOverride(application)}>Edit</Button>
+      )}
       {application.manual ? (
         <Button size="small" startIcon={<EditOutlined />} disabled={!onEdit} onClick={() => onEdit?.(application)}>
           Edit
@@ -249,6 +260,8 @@ export function LibraryContent({
   onToggle,
   onAdd,
   onEdit,
+  onOverride,
+  overrideKeys = new Set<string>(),
   onEditSource,
   scannerVariants = [],
   onAddScanner,
@@ -264,6 +277,8 @@ export function LibraryContent({
   /// Add a static application; absent while the configuration cannot be edited.
   onAdd?: () => void;
   onEdit?: (application: LibraryApplication) => void;
+  onOverride?: (application: LibraryApplication) => void;
+  overrideKeys?: Set<string>;
   /// Edit a launcher's scanner; absent while the configuration cannot be edited.
   onEditSource?: (source: LibrarySource) => void;
   scannerVariants?: ScannerVariant[];
@@ -434,6 +449,8 @@ export function LibraryContent({
                   busy={busyKeys.has(application.key)}
                   onToggle={onToggle}
                   onEdit={onEdit}
+                  onOverride={onOverride}
+                  overridden={overrideKeys.has(application.key)}
                 />
               </Box>
             ))}
@@ -463,7 +480,8 @@ const NEW_APPLICATION: Item = { title: "", command: [""], launch_timeout_secs: 2
 /// What the dialog edits: a static application, a launcher's scanner or the
 /// discovery options; `index` is null for a new entry.
 interface Editing {
-  what: "application" | "scanner" | "options";
+  what: "application" | "scanner" | "options" | "override";
+  title?: string;
   index: number | null;
   item: Item;
 }
@@ -485,7 +503,13 @@ export function LibraryPage(_props: { navigate: (to: string) => void }) {
     setSaveError(null);
     setEditing(next);
   }, []);
-  const { applications, scanners, discoveryFields, value } = config;
+  const { applications, scanners, overrides, overrideFields, discoveryFields, value } = config;
+  const overrideKeys = useMemo(() => new Set(overrides.map((item) => String(item.key))), [overrides]);
+  const openOverride = useCallback((key: string, title: string) => {
+    const index = overrides.findIndex((item) => item.key === key);
+    open({ what: "override", title, index: index < 0 ? null : index, item: index < 0 ? { key } : structuredClone(overrides[index]) });
+  }, [open, overrides]);
+  const onOverride = useCallback((application: LibraryApplication) => openOverride(application.key, application.title), [openOverride]);
   const onAdd = useCallback(() => open({ what: "application", index: null, item: structuredClone(NEW_APPLICATION) }), [open]);
   const onEdit = useCallback(
     (application: LibraryApplication) => {
@@ -525,13 +549,13 @@ export function LibraryPage(_props: { navigate: (to: string) => void }) {
       ? config.applicationFields
       : target.what === "scanner"
         ? variant(target.item)?.fields ?? []
-        : discoveryFields;
+        : target.what === "override" ? overrideFields : discoveryFields;
   const name = (target: Editing) =>
     target.what === "application"
       ? String(target.item.title || "application")
       : target.what === "scanner"
         ? `${variant(target.item)?.label ?? String(target.item.type)} launcher`
-        : "discovery options";
+        : target.what === "override" ? target.title ?? String(target.item.key) : "discovery options";
 
   const replace = (items: Item[], index: number | null, item: Item | null) =>
     index === null
@@ -550,6 +574,16 @@ export function LibraryPage(_props: { navigate: (to: string) => void }) {
       if (target.what === "application") await config.saveApplications(replace(applications, target.index, item));
       else if (target.what === "scanner")
         await config.saveScanners(replace(scanners, target.index, item && { ...item, type: target.item.type }));
+      else if (target.what === "override") {
+        const found = overrides.findIndex((entry) => entry.key === target.item.key);
+        // The configuration may have reloaded while the dialog was open.
+        // Never replace a different or concurrently modified key by position.
+        if ((target.index === null && found >= 0) ||
+            (target.index !== null && (found < 0 || !equal(overrides[found], target.item)))) {
+          throw new Error("This override changed in the configuration file. Close the editor and reopen it.");
+        }
+        await config.saveOverrides(replace(overrides, found < 0 ? null : found, item));
+      }
       else await config.save(Object.fromEntries(discoveryFields.map((field) => [field.path, item?.[field.path]])));
       setEditing(null);
       setRemoving(false);
@@ -610,6 +644,8 @@ export function LibraryPage(_props: { navigate: (to: string) => void }) {
     );
   }
 
+  const catalogKeys = new Set(snapshot.applications.filter((app) => app.state !== "duplicate").map((app) => app.key));
+  const dormantOverrides = overrides.filter((item) => !catalogKeys.has(String(item.key)));
   const rescan = async () => {
     setRescanning(true);
     try {
@@ -651,6 +687,8 @@ export function LibraryPage(_props: { navigate: (to: string) => void }) {
         onToggle={onToggle}
         onAdd={editable ? onAdd : undefined}
         onEdit={editable ? onEdit : undefined}
+        onOverride={editable && overrideFields.length > 0 ? onOverride : undefined}
+        overrideKeys={overrideKeys}
         onEditSource={editable ? onEditSource : undefined}
         scannerVariants={config.scannerVariants}
         onAddScanner={editable ? onAddScanner : undefined}
@@ -659,7 +697,25 @@ export function LibraryPage(_props: { navigate: (to: string) => void }) {
         busyKeys={busyKeys}
         rescanning={rescanning}
       />
-      {editing && (
+      {dormantOverrides.length > 0 && (
+        <Card sx={{ mt: 2, p: 2 }}>
+          <Typography variant="subtitle1">Saved overrides without a discovered application</Typography>
+          <Typography variant="body2" color="text.secondary">Kept until the application returns to the catalog or you reset them.</Typography>
+          {dormantOverrides.map((item) => (
+            <Stack key={String(item.key)} direction="row" sx={{ alignItems: "center", gap: 1, mt: 1 }}>
+              <Typography sx={{ flex: 1, overflowWrap: "anywhere", fontFamily: "monospace" }}>{String(item.key)}</Typography>
+              <Button size="small" disabled={!editable} onClick={() => openOverride(String(item.key), String(item.key))}>Edit</Button>
+            </Stack>
+          ))}
+        </Card>
+      )}
+      {editing?.what === "override" && (
+        <ApplicationOverrideDialog title={name(editing)} fields={overrideFields} initial={editing.item}
+          busy={saving} error={saveError} onClose={() => setEditing(null)}
+          onSave={(item) => void store(editing, item)}
+          onReset={editing.index === null ? undefined : () => setRemoving(true)} />
+      )}
+      {editing && editing.what !== "override" && (
         <ItemDialog
           title={
             editing.what === "options"
@@ -678,8 +734,8 @@ export function LibraryPage(_props: { navigate: (to: string) => void }) {
       )}
       <ConfirmDialog
         open={removing && editing !== null}
-        title={editing ? `Remove ${name(editing)}?` : "Remove?"}
-        confirm="Remove"
+        title={editing?.what === "override" ? `Reset overrides for ${name(editing)}?` : editing ? `Remove ${name(editing)}?` : "Remove?"}
+        confirm={editing?.what === "override" ? "Reset" : "Remove"}
         destructive
         busy={saving}
         onClose={() => setRemoving(false)}
@@ -687,6 +743,7 @@ export function LibraryPage(_props: { navigate: (to: string) => void }) {
       >
         {editing?.what === "scanner"
           ? "Its games disappear from clients after Pyroshine restarts."
+          : editing?.what === "override" ? "The application keeps its identity and visibility. It inherits the scanner settings again after restart."
           : "It disappears from clients after Pyroshine restarts."}
       </ConfirmDialog>
     </>

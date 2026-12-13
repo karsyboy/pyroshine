@@ -143,12 +143,22 @@ impl UinputProxy {
 	}
 }
 
+impl UinputProxy {
+	pub(super) fn stop(mut self) -> bool {
+		self.stop_worker()
+	}
+
+	fn stop_worker(&mut self) -> bool {
+		self.stop.take();
+		self.thread
+			.take()
+			.is_none_or(|thread| super::join_host_worker(thread, "uinput-proxy"))
+	}
+}
+
 impl Drop for UinputProxy {
 	fn drop(&mut self) {
-		self.stop.take();
-		if let Some(thread) = self.thread.take() {
-			let _ = thread.join();
-		}
+		let _ = self.stop_worker();
 	}
 }
 

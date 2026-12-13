@@ -227,6 +227,21 @@ impl PersistentState {
 		Ok(data.paired_certs.contains(&fingerprint))
 	}
 
+	/// The operator-assigned name of a still-trusted certificate, if any.
+	pub(crate) fn paired_client_label(&self, fingerprint: &str) -> Result<Option<String>, ()> {
+		let data = self.data.read().map_err(|_| ())?;
+		if !self.available.load(Ordering::Acquire) {
+			return Err(());
+		}
+		if !data.paired_certs.contains(fingerprint) {
+			return Ok(None);
+		}
+		Ok(data
+			.client_metadata
+			.get(fingerprint)
+			.and_then(|metadata| metadata.label.clone()))
+	}
+
 	#[cfg(test)]
 	pub(crate) fn pair(&self, id: String, fingerprint: String) -> Result<bool, ()> {
 		self.pair_with_label(id, fingerprint, None)

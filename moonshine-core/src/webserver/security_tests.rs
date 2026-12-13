@@ -839,6 +839,7 @@ async fn rejected_encryption_requests_preserve_the_live_session() {
 		.reporting_session_for_test(SessionContext {
 			application: entry.application,
 			application_id: entry.id,
+			launch_metadata: Default::default(),
 			resolution: (1920, 1080),
 			refresh_rate: 60,
 			hdr: false,
@@ -932,6 +933,7 @@ async fn malformed_resume_from_another_client_preserves_reported_address() {
 		.reporting_session_for_test(SessionContext {
 			application: Default::default(),
 			application_id: 1,
+			launch_metadata: Default::default(),
 			resolution: (1920, 1080),
 			refresh_rate: 60,
 			hdr: false,
@@ -984,6 +986,110 @@ fn client_vrr_request_is_read_per_request() {
 	}
 	let mut params = launch_params(&[("clientVrrRequested", Some("true"))]);
 	assert!(super::client_vrr_requested(&mut params).is_err());
+}
+
+#[test]
+fn launch_metadata_parses_sunshine_values_and_defaults() {
+	let mut params = launch_params(&[]);
+	assert_eq!(launch_client_metadata(&mut params), LaunchMetadata::default());
+
+	for (mask, expected) in [("3", 3), ("-1", -1), ("4294967295", -1), ("2147483648", i32::MIN)] {
+		let mut params = launch_params(&[
+			("gcmap", Some(mask)),
+			("localAudioPlayMode", Some("1")),
+			("sops", Some("2")),
+			("surroundParams", Some("21101")),
+			("uniqueid", Some("untrusted-name")),
+		]);
+		let metadata = launch_client_metadata(&mut params);
+		assert_eq!(metadata.gcmap, expected);
+		assert!(metadata.host_audio);
+		assert!(metadata.enable_sops);
+		assert_eq!(metadata.surround_params, "21101");
+		assert!(metadata.client_name.is_empty());
+		assert_eq!(params["uniqueid"], "untrusted-name");
+		for name in ["gcmap", "localAudioPlayMode", "sops", "surroundParams"] {
+			assert!(!params.contains_key(name), "{name}");
+		}
+	}
+	let mut params = launch_params(&[("localAudioPlayMode", Some("0")), ("sops", Some("0"))]);
+	assert_eq!(launch_client_metadata(&mut params), LaunchMetadata::default());
+}
+
+/// Like Sunshine, an unreadable launch-only value falls back to its default
+/// instead of refusing the launch. `surroundParams` reaches host commands, so
+/// anything but its documented digit form is dropped.
+#[test]
+fn malformed_launch_metadata_falls_back_to_defaults() {
+	for (name, value) in [
+		("gcmap", "4294967296"),
+		("gcmap", "-2147483649"),
+		("gcmap", "invalid"),
+		("localAudioPlayMode", "true"),
+		("localAudioPlayMode", "-1"),
+		("sops", "invalid"),
+		("sops", "4294967296"),
+		("surroundParams", "bad\0value"),
+		("surroundParams", "$(touch /tmp/x)"),
+		("surroundParams", "21101 extra"),
+		("surroundParams", "12345678901234567"),
+	] {
+		let mut params = launch_params(&[(name, Some(value))]);
+		assert_eq!(
+			launch_client_metadata(&mut params),
+			LaunchMetadata::default(),
+			"{name}={value:?}"
+		);
+		assert!(!params.contains_key(name), "{name}");
+	}
+	let mut params = launch_params(&[("surroundParams", Some("8800123456"))]);
+	assert_eq!(launch_client_metadata(&mut params).surround_params, "8800123456");
+}
+
+/// A launch with unreadable launch-only metadata goes ahead like any other:
+/// it is refused only for the reasons it was refused before (here: no such
+/// application), never because of these values.
+#[tokio::test]
+async fn malformed_launch_metadata_does_not_refuse_the_launch() {
+	let fixture = fixture(true, WebLimits::default());
+	let server = &fixture.server;
+	let peer: SocketAddr = REMOTE.parse().unwrap();
+	server.session_manager.authorize_client_for_test(peer.ip()).await;
+	let params = launch_params(&[
+		("gcmap", Some("invalid")),
+		("localAudioPlayMode", Some("true")),
+		("sops", Some("invalid")),
+		("surroundParams", Some("bad\0value")),
+		("appid", Some("987654")),
+		("corever", Some("1")),
+	]);
+	let launch = body_text(server.launch(params, None, peer, None).await).await;
+	assert!(!launch.contains("Invalid launch request"), "{launch}");
+	assert!(launch.contains("find application"), "{launch}");
+}
+
+#[tokio::test]
+async fn launch_client_name_is_bound_to_the_authenticated_certificate() {
+	let fixture = fixture(true, WebLimits::default());
+	let state = fixture.client_manager.persistent_state();
+	// Two clients may share a legacy ID; the certificate, not that ID,
+	// determines which operator label may be exported.
+	state
+		.pair_with_label("same-id".into(), "cert-A".into(), Some("Living room".into()))
+		.unwrap();
+	state
+		.pair_with_label("same-id".into(), "cert-B".into(), Some("Phone".into()))
+		.unwrap();
+	state.pair("same-id".into(), "cert-C".into()).unwrap();
+	let server = &fixture.server;
+	assert_eq!(server.launch_client_name(Some("cert-A")), "Living room");
+	assert_eq!(server.launch_client_name(Some("cert-B")), "Phone");
+	assert_eq!(server.launch_client_name(Some("cert-C")), "");
+	assert_eq!(server.launch_client_name(Some("same-id")), "");
+	assert_eq!(server.launch_client_name(None), "");
+	state.revoke(None, Some("cert-A")).unwrap();
+	assert_eq!(server.launch_client_name(Some("cert-A")), "");
+	assert_eq!(server.launch_client_name(Some("cert-B")), "Phone");
 }
 
 /// CFG-001/SEC-004: launch and resume reject malformed keys and numeric
@@ -1290,6 +1396,7 @@ async fn catalog_refresh_during_an_active_stream_leaves_it_untouched() {
 		.reporting_session_for_test(SessionContext {
 			application: entry.application.clone(),
 			application_id: entry.id,
+			launch_metadata: Default::default(),
 			resolution: (1920, 1080),
 			refresh_rate: 60,
 			hdr: false,
@@ -1389,6 +1496,7 @@ async fn serverinfo_reports_steam_game_state_with_the_running_game() {
 				..Default::default()
 			},
 			application_id: 77,
+			launch_metadata: Default::default(),
 			resolution: (1280, 800),
 			refresh_rate: 60,
 			hdr: false,
@@ -1498,6 +1606,7 @@ async fn live_bitrate_requires_a_paired_caller_and_its_own_stream() {
 		.reporting_session_for_test(SessionContext {
 			application: Default::default(),
 			application_id: 1,
+			launch_metadata: Default::default(),
 			resolution: (1920, 1080),
 			refresh_rate: 60,
 			hdr: false,
@@ -1577,6 +1686,7 @@ async fn launch_of_another_application_asks_for_confirmation_first() {
 		.reporting_session_for_test(SessionContext {
 			application: entry.application.clone(),
 			application_id: entry.id,
+			launch_metadata: Default::default(),
 			resolution: (1920, 1080),
 			refresh_rate: 60,
 			hdr: false,

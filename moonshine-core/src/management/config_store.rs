@@ -28,7 +28,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike};
 
-use super::schema::{APPLICATIONS, SCANNERS, config_schema};
+use super::schema::{APPLICATIONS, OVERRIDES, SCANNERS, config_schema};
 use crate::config::Config;
 
 /// Tables whose struct has no field defaults: when a save has to create one,
@@ -243,7 +243,9 @@ fn read_snapshot(path: &Path) -> Result<Snapshot, String> {
 fn changed_paths(old: &Value, new: &Value) -> Vec<String> {
 	fn walk(old: &Value, new: &Value, prefix: &str, out: &mut Vec<String>) {
 		match (old, new) {
-			(Value::Object(a), Value::Object(b)) if prefix != APPLICATIONS && prefix != SCANNERS => {
+			(Value::Object(a), Value::Object(b))
+				if prefix != APPLICATIONS && prefix != SCANNERS && prefix != OVERRIDES =>
+			{
 				let mut keys: Vec<_> = a.keys().chain(b.keys()).collect();
 				keys.sort();
 				keys.dedup();
@@ -261,7 +263,9 @@ fn changed_paths(old: &Value, new: &Value) -> Vec<String> {
 					);
 				}
 			},
-			(Value::Array(a), Value::Array(b)) if prefix == APPLICATIONS || prefix == SCANNERS => {
+			(Value::Array(a), Value::Array(b))
+				if prefix == APPLICATIONS || prefix == SCANNERS || prefix == OVERRIDES =>
+			{
 				for index in 0..a.len().max(b.len()) {
 					if a.get(index) != b.get(index) {
 						out.push(format!("{prefix}[{index}]"));
@@ -421,7 +425,7 @@ fn render(original: &str, old: &Value, config: &Config, new: &Value) -> Result<S
 	let original_document = document.clone();
 
 	merge_table(document.as_table_mut(), false, serialized.as_item(), old, new, "")?;
-	for key in [APPLICATIONS, SCANNERS] {
+	for key in [APPLICATIONS, SCANNERS, OVERRIDES] {
 		merge_list(
 			&mut document,
 			&original_document,
@@ -451,7 +455,7 @@ fn merge_table(
 	keys.sort();
 	keys.dedup();
 	for key in keys {
-		if prefix.is_empty() && (key == APPLICATIONS || key == SCANNERS) {
+		if prefix.is_empty() && (key == APPLICATIONS || key == SCANNERS || key == OVERRIDES) {
 			continue;
 		}
 		let old_value = old_map.get(&key).unwrap_or(&Value::Null);
@@ -576,10 +580,28 @@ fn merge_list(
 				.unwrap_or_default()
 		});
 		// Keep the list where it was in the file, in its new order.
-		table.set_position(first_position.map(|position| position + index as isize));
+		set_entry_position(&mut table, first_position.map(|position| position + index as isize));
 		tables.push(table);
 	}
 	document.insert(key, Item::ArrayOfTables(tables));
+}
+
+/// Keep a list entry and its nested tables together when reordering it.
+/// In particular, a prep_command array of tables belongs to the preceding
+/// application/scanner, and must not retain an old independent document position.
+fn set_entry_position(table: &mut Table, position: Option<isize>) {
+	table.set_position(position);
+	for (_, item) in table.iter_mut() {
+		match item {
+			Item::Table(child) => set_entry_position(child, position),
+			Item::ArrayOfTables(children) => {
+				for child in children.iter_mut() {
+					set_entry_position(child, position);
+				}
+			},
+			_ => {},
+		}
+	}
 }
 
 /// Whether the daemon can replace the file, and why not.
@@ -774,6 +796,66 @@ pre_command = [["/usr/bin/true", "--flag with space"]]
 		let reread = config_json(&parse(text).unwrap());
 		assert_eq!(reread[APPLICATIONS][2]["command"][2], "echo \"quoted\" && exit 0");
 		assert_eq!(reread[APPLICATIONS][0]["output_scale"], 1.5);
+	}
+
+	#[test]
+	fn prep_commands_survive_config_edits_and_reordering() {
+		let prepared = edit(COMMENTED, |values| {
+			values[APPLICATIONS][0]["prep_command"] = json!([{"do": ["/bin/true"], "undo": []}]);
+			values[APPLICATIONS][1]["prep_command"] = json!([{"do": [], "undo": ["/bin/true", ""]}]);
+			values[APPLICATIONS][1]["env"] = json!({"TEST": "Plasma"});
+			values[SCANNERS] = json!([{
+				"type": "lutris", "command": ["/usr/bin/lutris", "lutris:rungame/{slug}"],
+				"prep_command": [{"do": ["/bin/true"], "undo": ["/bin/false"]}]
+			}]);
+		})
+		.unwrap();
+		let reordered = edit(&prepared.text, |values| {
+			values[APPLICATIONS].as_array_mut().unwrap().swap(0, 1);
+			values[APPLICATIONS][0]["launch_timeout_secs"] = json!(5);
+		})
+		.unwrap();
+		let values = config_json(&parse(&reordered.text).unwrap());
+		assert_eq!(
+			values[APPLICATIONS][0]["prep_command"],
+			json!([{"do": [], "undo": ["/bin/true", ""]}])
+		);
+		assert_eq!(
+			values[APPLICATIONS][1]["prep_command"],
+			json!([{"do": ["/bin/true"], "undo": []}])
+		);
+		assert_eq!(values[APPLICATIONS][0]["env"]["TEST"], "Plasma");
+		assert_eq!(
+			values[SCANNERS][0]["prep_command"],
+			json!([{"do": ["/bin/true"], "undo": ["/bin/false"]}])
+		);
+	}
+
+	#[test]
+	fn application_overrides_survive_unrelated_edits_reordering_and_reset() {
+		let prepared = edit(COMMENTED, |values| {
+			values[OVERRIDES] = json!([
+				{"key": "lutris:absent", "pre_command_mode": "replace", "host_gamepads": false,
+				 "launch_timeout_secs": 0, "clear": ["profile"], "env": {"TEST": "private"},
+				 "prep_command_mode": "append", "prep_command": [{"do": ["/bin/true", ""], "undo": []}]},
+				{"key": "steam:620", "post_command_mode": "replace", "env_remove": ["OLD"]},
+			]);
+		})
+		.unwrap();
+		let unrelated = edit(&prepared.text, |values| values["name"] = json!("Another name")).unwrap();
+		assert_eq!(unrelated.values[OVERRIDES], prepared.values[OVERRIDES]);
+		let reordered = edit(&unrelated.text, |values| {
+			values[OVERRIDES].as_array_mut().unwrap().swap(0, 1);
+			values[OVERRIDES][0]["title"] = json!("Renamed");
+		})
+		.unwrap();
+		assert_eq!(reordered.values[OVERRIDES][1], prepared.values[OVERRIDES][0]);
+		assert_eq!(reordered.values[OVERRIDES][0]["key"], "steam:620");
+		let reset = edit(&reordered.text, |values| values[OVERRIDES] = json!([])).unwrap();
+		assert_eq!(reset.values[OVERRIDES], json!([]));
+		assert!(!reset.text.contains("[[application_override]]"));
+		assert_eq!(reset.values[APPLICATIONS], prepared.values[APPLICATIONS]);
+		assert_eq!(reset.values[SCANNERS], prepared.values[SCANNERS]);
 	}
 
 	#[test]
