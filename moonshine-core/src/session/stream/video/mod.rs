@@ -361,15 +361,41 @@ pub struct VideoStreamContext {
 }
 
 impl VideoStreamContext {
-	/// Transmit pacing for the intra-only PyroWave path; conventional
-	/// inter-frame codecs send immediately.
+	/// Transmit pacing for video frames.
+	///
+	/// PyroWave paces against capture timestamps across its bitrate window or
+	/// negotiated wired link burst share. Conventional inter-frame codecs
+	/// (H.264, HEVC, AV1) use bounded burst pacing starting at send time so
+	/// single-chunk frames go out immediately, normal P-frames finish in a few
+	/// milliseconds, and large P-frames / unprotected IDR frames do not
+	/// overflow the OS default `SO_SNDBUF` (~208 KiB) or burst at host NIC
+	/// line rate into slower downstream hops.
 	fn frame_pacing(&self) -> Option<FramePacing> {
-		(self.format.codec == VideoCodec::PyroWave).then(|| FramePacing {
-			bitrate_bps: u64::try_from(self.bitrate).unwrap_or(u64::MAX),
-			frame_interval: std::time::Duration::from_secs(1) / self.fps.max(1),
-			link_bps: link_budget::usable_link_bps(self.path_link_mbps()),
-			burst_bps: link_budget::burst_bps(self.pacing_link_mbps),
-		})
+		let bitrate_bps = u64::try_from(self.bitrate).unwrap_or(u64::MAX);
+		if bitrate_bps == 0 {
+			return None;
+		}
+		let path_link = self.path_link_mbps();
+		let link_bps = link_budget::usable_link_bps(path_link);
+		if self.format.codec == VideoCodec::PyroWave {
+			Some(FramePacing {
+				bitrate_bps,
+				frame_interval: std::time::Duration::from_secs(1) / self.fps.max(1),
+				link_bps,
+				burst_bps: link_budget::burst_bps(self.pacing_link_mbps),
+			})
+		} else {
+			Some(FramePacing {
+				bitrate_bps,
+				// Conventional VBR frames vary from 1-chunk P-frames to
+				// multi-megabyte IDRs and start pacing at send time; leaving
+				// `frame_interval` zero keeps `pacing_schedule` from compressing
+				// a large unprotected IDR back into a line-rate burst.
+				frame_interval: std::time::Duration::ZERO,
+				link_bps,
+				burst_bps: link_budget::conventional_burst_bps(bitrate_bps, path_link),
+			})
+		}
 	}
 
 	/// The slower of the known links between host and client, 0 when neither
@@ -555,10 +581,14 @@ pub(super) enum VideoPacketMessage {
 	},
 	/// An encoded frame for a browser's generation (see `session::browser`).
 	Encoded(crate::session::browser::EncodedFrame),
-	/// A live PyroWave bitrate, ordered before the first batch encoded with
-	/// it: frames are paced over their bytes at the bitrate they were encoded
-	/// for. The next `BeginEpoch` restores the negotiated rate.
-	PacingBitrate(u64),
+	/// A live bitrate update, ordered before the first batch encoded with it:
+	/// frames are paced over their bytes at the bitrate (and conventional burst
+	/// ceiling) they were encoded for. The next `BeginEpoch` restores the
+	/// negotiated rate.
+	PacingBitrate {
+		bitrate_bps: u64,
+		burst_bps: Option<u64>,
+	},
 }
 
 impl VideoStreamHandle {
@@ -979,9 +1009,12 @@ fn spawn_handle_video_packets(
 							}
 							delivery_changed = true;
 						},
-						Ok(Some(VideoPacketMessage::PacingBitrate(bitrate_bps))) => {
+						Ok(Some(VideoPacketMessage::PacingBitrate { bitrate_bps, burst_bps })) => {
 							if let Some(pacing) = pacing.as_mut() {
 								pacing.bitrate_bps = bitrate_bps;
+								if let Some(burst_bps) = burst_bps {
+									pacing.burst_bps = burst_bps;
+								}
 							}
 						},
 						Ok(Some(VideoPacketMessage::Batch(mut batch))) => {
@@ -2740,5 +2773,36 @@ mod tests {
 	#[test]
 	fn undersized_cap_is_ignored() {
 		assert_eq!(config(50).clamp_packet_size(1392, false), 1392);
+	}
+
+	#[test]
+	fn conventional_frame_pacing_bounds_burst_rate_without_slot_compression() {
+		let mut hevc = valid_context();
+		hevc.format =
+			NegotiatedVideoFormat::sdr(VideoCodec::Hevc, ChromaFormat::Yuv420, BitDepth::Ten, ColorRange::Full);
+		hevc.bitrate = 111_904_000;
+		hevc.fps = 60;
+		hevc.link_mbps = 2_500;
+		let pacing = hevc.frame_pacing().expect("HEVC must be burst-paced");
+		assert_eq!(pacing.bitrate_bps, 111_904_000);
+		assert_eq!(pacing.frame_interval, std::time::Duration::ZERO);
+		assert_eq!(pacing.burst_bps, 111_904_000 * 4);
+		assert_eq!(pacing.link_bps, link_budget::usable_link_bps(2_500));
+
+		// On a 1 GbE link, high-bitrate conventional streams stay within the 80% burst share.
+		let mut high_1g = hevc.clone();
+		high_1g.bitrate = 250_000_000;
+		high_1g.link_mbps = 1_000;
+		let pacing_1g = high_1g.frame_pacing().unwrap();
+		assert_eq!(pacing_1g.burst_bps, 800_000_000);
+		assert_eq!(pacing_1g.link_bps, link_budget::usable_link_bps(1_000));
+
+		// PyroWave keeps its frame-interval and link/bitrate pacing contract.
+		let mut pw = hevc;
+		pw.format.codec = VideoCodec::PyroWave;
+		pw.pacing_link_mbps = 0;
+		let pw_pacing = pw.frame_pacing().unwrap();
+		assert_eq!(pw_pacing.frame_interval, std::time::Duration::from_secs(1) / 60);
+		assert_eq!(pw_pacing.burst_bps, 0);
 	}
 }

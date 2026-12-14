@@ -125,7 +125,14 @@ fn wire_bytes(payload_bytes: usize, shard_count: usize, addr: SocketAddr) -> u64
 	payload.saturating_add(headers)
 }
 
-/// Transmit pacing of the intra-only PyroWave stream.
+/// Transmit pacing for video frames.
+///
+/// PyroWave frames are paced across their bitrate window or negotiated wired
+/// link burst share, anchored to capture time. Conventional inter-frame codecs
+/// (H.264, HEVC, AV1) use bounded burst pacing starting at send time
+/// (`frame_interval == Duration::ZERO`, `burst_bps > 0`) so single-chunk frames
+/// go out immediately while large P-frames and unprotected IDRs do not overflow
+/// `SO_SNDBUF` or burst at NIC line rate into slower downstream hops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FramePacing {
 	/// Negotiated encoder bitrate. A frame is spread across the time its
@@ -550,8 +557,7 @@ impl UdpGsoSocket {
 		self.socket.try_recv_from(buf)
 	}
 
-	/// `pacing` is set for the intra-only PyroWave path. Conventional
-	/// inter-frame codecs retain their established immediate-send behavior.
+	/// Send a packetized video frame, pacing GSO chunks when `pacing` is set.
 	pub async fn send_batch(
 		&mut self,
 		batch: &mut ShardBatch,
@@ -1590,5 +1596,31 @@ mod tests {
 			.await;
 		assert!(result.is_none(), "interrupt signal must stop direct-paced batch");
 		assert!(interrupted_batch.transport_parts().1.submitted_datagrams < interrupted_shards);
+	}
+
+	#[test]
+	fn conventional_burst_pacing_preserves_rate_on_oversized_idr_frames() {
+		// Simulate a 4K60 112 Mb/s HEVC stream on a 2.5 GbE host with a 2,235-shard
+		// (~3.14 MB) unprotected IDR frame: burst_bps = 447.6 Mb/s (~57 ms). With
+		// frame_interval = Duration::ZERO, pacing_schedule must keep the full
+		// burst window instead of compressing it to 0.9 * 16.67 ms (15 ms, ~1.7 Gb/s).
+		let bitrate_bps = 111_904_000u64;
+		let burst_bps = super::super::link_budget::conventional_burst_bps(bitrate_bps, 2_500);
+		let link_bps = super::super::link_budget::usable_link_bps(2_500);
+		let shards = 2_235u64;
+		let encoded_bytes = 3_075_000usize;
+		let wire = shards * (1408 + 28);
+		let bitrate_dur = frame_pacing_duration(encoded_bytes, bitrate_bps);
+		let burst_dur = super::super::link_budget::serialization_floor(burst_bps, wire, shards);
+		let pacing_duration = bitrate_dur.min(burst_dur);
+		let link_floor = super::super::link_budget::serialization_floor(link_bps, wire, shards);
+		let now = Instant::now();
+		let (origin, scheduled, rebased, lateness) =
+			pacing_schedule(now, pacing_duration, Duration::ZERO, link_floor, now);
+		assert_eq!(origin, now);
+		assert_eq!(scheduled, burst_dur);
+		assert!(scheduled >= Duration::from_millis(55), "scheduled={scheduled:?}");
+		assert!(!rebased);
+		assert_eq!(lateness, Duration::ZERO);
 	}
 }

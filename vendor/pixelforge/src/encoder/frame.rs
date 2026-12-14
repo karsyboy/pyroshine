@@ -27,6 +27,7 @@ pub(crate) enum FrameSource<'a> {
 #[must_use]
 pub struct InputSlot {
     pub(crate) image: vk::Image,
+    pub(crate) storage_views: Option<[vk::ImageView; 2]>,
     pub(crate) encoder: u64,
     pub(crate) ticket: u64,
 }
@@ -36,6 +37,15 @@ impl InputSlot {
     /// layout, and must be in that layout when the slot is submitted.
     pub fn image(&self) -> vk::Image {
         self.image
+    }
+
+    /// Per-plane (`PLANE_0`, `PLANE_1`) integer `STORAGE` views of
+    /// [`Self::image`], when the driver supports direct compute storage writes
+    /// and image-to-image copies (`TRANSFER_SRC`) on the encoder's input
+    /// format. Callers that write through these views must still transition
+    /// [`Self::image`] back to `VIDEO_ENCODE_SRC_KHR` before submitting.
+    pub fn storage_views(&self) -> Option<[vk::ImageView; 2]> {
+        self.storage_views
     }
 }
 

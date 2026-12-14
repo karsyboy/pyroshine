@@ -722,9 +722,15 @@ impl MoonshineCompositor {
 
 	/// The output rectangle, which every fullscreen window is held at.
 	pub(crate) fn output_rect(&self) -> Rectangle<i32, Logical> {
-		self.space
+		self.cached_output_rect
+	}
+
+	/// Recompute [`Self::cached_output_rect`] after changing output mode or scale.
+	pub(super) fn refresh_output_rect(&mut self) {
+		self.cached_output_rect = self
+			.space
 			.output_geometry(&self.output)
-			.unwrap_or_else(|| Rectangle::new((0, 0).into(), (self.width as i32, self.height as i32).into()))
+			.unwrap_or_else(|| Rectangle::new((0, 0).into(), (self.width as i32, self.height as i32).into()));
 	}
 
 	/// Helper to read an X11 window property via `X11Focus`, returning a
@@ -2274,6 +2280,7 @@ impl MoonshineCompositor {
 		}
 		self.output
 			.change_current_state(None, None, Some(smithay::output::Scale::Fractional(target)), None);
+		self.refresh_output_rect();
 		self.damage_tracker = smithay::backend::renderer::damage::OutputDamageTracker::from_output(&self.output);
 		self.screen_dirty = true;
 		tracing::info!(

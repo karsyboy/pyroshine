@@ -148,11 +148,12 @@ fn create_video_image_raw(
 /// resource.
 ///
 /// `image_usage` is the usage the image was created with. The view narrows it
-/// to everything except `SAMPLED`, which matters when the image *is*
-/// sampleable: a view of a multi-planar YCbCr format that includes `SAMPLED`
-/// must carry a `VkSamplerYcbcrConversion`, and a video picture resource must
-/// not have one. Declaring the narrower usage says what this view is actually
-/// for and keeps both requirements satisfiable at once.
+/// to everything except `SAMPLED` and `STORAGE`, which matters when the image
+/// carries either usage: a view of a multi-planar YCbCr format that includes
+/// `SAMPLED` must carry a `VkSamplerYcbcrConversion` (forbidden on video
+/// picture resources), and `STORAGE` is only valid on single-plane views of
+/// multi-planar images. Declaring the narrower usage says what this view is
+/// actually for and keeps every requirement satisfiable at once.
 pub(crate) fn create_video_image_view(
     context: &VideoContext,
     image: vk::Image,
@@ -160,8 +161,8 @@ pub(crate) fn create_video_image_view(
     layer: u32,
     image_usage: vk::ImageUsageFlags,
 ) -> Result<vk::ImageView> {
-    let mut view_usage =
-        vk::ImageViewUsageCreateInfo::default().usage(image_usage & !vk::ImageUsageFlags::SAMPLED);
+    let mut view_usage = vk::ImageViewUsageCreateInfo::default()
+        .usage(image_usage & !(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE));
     let view_create_info = vk::ImageViewCreateInfo::default()
         .push(&mut view_usage)
         .image(image)
@@ -198,6 +199,107 @@ pub(crate) fn plane_view_formats(picture_format: vk::Format) -> Vec<vk::Format> 
         ],
         _ => Vec::new(),
     }
+}
+
+/// Single-plane integer storage-image view formats compatible with each plane
+/// of a 2-plane YCbCr video format. Using integer views (`R8_UINT`/`R8G8_UINT`
+/// or `R16_UINT`/`R16G16_UINT`) lets a compute shader write exact quantized
+/// code values directly into the encoder's input image, preserving P010's zero
+/// low bits without float-to-UNORM rounding drift.
+pub(crate) fn plane_storage_formats(picture_format: vk::Format) -> Option<[vk::Format; 2]> {
+    match picture_format {
+        vk::Format::G8_B8R8_2PLANE_420_UNORM | vk::Format::G8_B8R8_2PLANE_444_UNORM => {
+            Some([vk::Format::R8_UINT, vk::Format::R8G8_UINT])
+        }
+        vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+        | vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16 => {
+            Some([vk::Format::R16_UINT, vk::Format::R16G16_UINT])
+        }
+        _ => None,
+    }
+}
+
+/// Check whether `picture_format` can be allocated as an optimal-tiling encode
+/// input image that supports direct per-plane compute storage writes and
+/// image-to-image copies (`TRANSFER_SRC` for static-scene slot replication).
+///
+/// Returns the two per-plane integer storage view formats when the driver
+/// advertises `MUTABLE_FORMAT | EXTENDED_USAGE` and all required usages for
+/// this video profile, plus optimal `STORAGE_IMAGE` support on both plane view
+/// formats. Returns `None` otherwise so callers fall back to `TRANSFER_DST`.
+pub(crate) fn query_direct_storage_input(
+    context: &VideoContext,
+    profile_info: &vk::VideoProfileInfoKHR,
+    picture_format: vk::Format,
+) -> Option<[vk::Format; 2]> {
+    let plane_formats = plane_storage_formats(picture_format)?;
+    let instance = context.instance();
+    let physical_device = context.physical_device();
+    for fmt in plane_formats {
+        let props =
+            unsafe { instance.get_physical_device_format_properties(physical_device, fmt) };
+        if !props
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
+        {
+            return None;
+        }
+    }
+
+    let required_usage = vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR
+        | vk::ImageUsageFlags::TRANSFER_DST
+        | vk::ImageUsageFlags::TRANSFER_SRC
+        | vk::ImageUsageFlags::STORAGE;
+    let required_flags =
+        vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
+
+    let video_queue_fn = ash::khr::video_queue::Instance::load(context.entry(), instance);
+    let profiles = [*profile_info];
+    let mut profile_list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
+    let format_info = vk::PhysicalDeviceVideoFormatInfoKHR::default()
+        .image_usage(required_usage)
+        .push(&mut profile_list);
+
+    let mut count = 0u32;
+    let result = unsafe {
+        (video_queue_fn
+            .fp()
+            .get_physical_device_video_format_properties_khr)(
+            physical_device,
+            &format_info,
+            &mut count,
+            ptr::null_mut(),
+        )
+    };
+    if result != vk::Result::SUCCESS || count == 0 {
+        return None;
+    }
+
+    let mut props = vec![vk::VideoFormatPropertiesKHR::default(); count as usize];
+    let result = unsafe {
+        (video_queue_fn
+            .fp()
+            .get_physical_device_video_format_properties_khr)(
+            physical_device,
+            &format_info,
+            &mut count,
+            props.as_mut_ptr(),
+        )
+    };
+    if result != vk::Result::SUCCESS {
+        return None;
+    }
+    props.truncate(count as usize);
+
+    props
+        .iter()
+        .any(|p| {
+            p.format == picture_format
+                && p.image_tiling == vk::ImageTiling::OPTIMAL
+                && p.image_create_flags.contains(required_flags)
+                && p.image_usage_flags.contains(required_usage)
+        })
+        .then_some(plane_formats)
 }
 
 /// What a driver will accept for one picture format under a given profile and
@@ -743,5 +845,31 @@ impl SlotSync {
     pub(crate) fn set_free(&self, index: usize) {
         self.busy.lock().unwrap()[index] = false;
         self.cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plane_storage_formats_cover_two_plane_ycbcr_and_reject_rgb() {
+        assert_eq!(
+            plane_storage_formats(vk::Format::G8_B8R8_2PLANE_420_UNORM),
+            Some([vk::Format::R8_UINT, vk::Format::R8G8_UINT])
+        );
+        assert_eq!(
+            plane_storage_formats(vk::Format::G8_B8R8_2PLANE_444_UNORM),
+            Some([vk::Format::R8_UINT, vk::Format::R8G8_UINT])
+        );
+        assert_eq!(
+            plane_storage_formats(vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16),
+            Some([vk::Format::R16_UINT, vk::Format::R16G16_UINT])
+        );
+        assert_eq!(
+            plane_storage_formats(vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16),
+            Some([vk::Format::R16_UINT, vk::Format::R16G16_UINT])
+        );
+        assert_eq!(plane_storage_formats(vk::Format::B8G8R8A8_UNORM), None);
     }
 }

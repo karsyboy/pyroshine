@@ -228,7 +228,7 @@ impl VulkanEncoder {
 			Some(slot) => slot,
 			slot @ None => slot.insert(self.encoder.input_slot().map_err(EncodeError::Vulkan)?),
 		};
-		Ok(Target::encoder_input(slot.image()))
+		Ok(Target::encoder_input_slot(slot))
 	}
 
 	/// Encode the slot `target` names, which the caller converted into.

@@ -1,0 +1,503 @@
+diff --git a/src/encoder/api.rs b/src/encoder/api.rs
+index f514e8d..bc03ad0 100644
+--- a/src/encoder/api.rs
++++ b/src/encoder/api.rs
+@@ -32,6 +32,7 @@ pub(crate) fn next_encoder_id() -> u64 {
+ pub(crate) trait EncoderApi: Send {
+     fn common(&self) -> &EncoderCommon;
+     fn input_image(&self) -> vk::Image;
++    fn input_slot_handles(&self) -> (vk::Image, Option<[vk::ImageView; 2]>);
+     fn encode_frame(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture>;
+     fn encode_frame_now(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture>;
+     fn flush(&mut self) -> Result<()>;
+@@ -48,6 +49,9 @@ impl<C: VideoCodec> EncoderApi for CodecEncoder<C> {
+     fn input_image(&self) -> vk::Image {
+         CodecEncoder::input_image(self)
+     }
++    fn input_slot_handles(&self) -> (vk::Image, Option<[vk::ImageView; 2]>) {
++        CodecEncoder::input_slot_handles(self)
++    }
+     fn encode_frame(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture> {
+         CodecEncoder::encode_frame(self, input, sync)
+     }
+@@ -258,8 +262,10 @@ impl Encoder {
+                     .to_string(),
+             ));
+         }
++        let (image, storage_views) = self.inner.input_slot_handles();
+         Ok(InputSlot {
+-            image: self.inner.input_image(),
++            image,
++            storage_views,
+             encoder: self.id,
+             ticket: self.ticket,
+         })
+diff --git a/src/encoder/codec.rs b/src/encoder/codec.rs
+index 0e1b966..ea6b460 100644
+--- a/src/encoder/codec.rs
++++ b/src/encoder/codec.rs
+@@ -812,6 +812,12 @@ impl<C: VideoCodec> CodecEncoder<C> {
+         self.common.pipeline.input_image()
+     }
+ 
++    /// The input image and optional per-plane storage views of the slot the
++    /// next frame takes.
++    pub fn input_slot_handles(&self) -> (vk::Image, Option<[vk::ImageView; 2]>) {
++        self.common.pipeline.input_slot_handles()
++    }
++
+     /// Take one frame from `input`, returning a future for the next packet
+     /// of the stream. See [`crate::Encoder::submit`].
+     ///
+diff --git a/src/encoder/frame.rs b/src/encoder/frame.rs
+index 3d74ba8..026dacd 100644
+--- a/src/encoder/frame.rs
++++ b/src/encoder/frame.rs
+@@ -27,6 +27,7 @@ pub(crate) enum FrameSource<'a> {
+ #[must_use]
+ pub struct InputSlot {
+     pub(crate) image: vk::Image,
++    pub(crate) storage_views: Option<[vk::ImageView; 2]>,
+     pub(crate) encoder: u64,
+     pub(crate) ticket: u64,
+ }
+@@ -37,6 +38,15 @@ impl InputSlot {
+     pub fn image(&self) -> vk::Image {
+         self.image
+     }
++
++    /// Per-plane (`PLANE_0`, `PLANE_1`) integer `STORAGE` views of
++    /// [`Self::image`], when the driver supports direct compute storage writes
++    /// and image-to-image copies (`TRANSFER_SRC`) on the encoder's input
++    /// format. Callers that write through these views must still transition
++    /// [`Self::image`] back to `VIDEO_ENCODE_SRC_KHR` before submitting.
++    pub fn storage_views(&self) -> Option<[vk::ImageView; 2]> {
++        self.storage_views
++    }
+ }
+ 
+ /// One frame to encode: its source, and what has to happen on the GPU before
+diff --git a/src/encoder/pipeline.rs b/src/encoder/pipeline.rs
+index 45f0a41..0123d6a 100644
+--- a/src/encoder/pipeline.rs
++++ b/src/encoder/pipeline.rs
+@@ -45,7 +45,7 @@ use futures_channel::oneshot;
+ use crate::encoder::resources::{
+     ClearImageParams, allocate_command_buffers, clear_input_image, create_bitstream_buffer,
+     create_encode_feedback_query_pool, create_encode_timestamp_query_pool, create_fence,
+-    create_image, map_bitstream_buffer, query_timestamp_diff, submit_encode_only,
++    create_input_image, map_bitstream_buffer, query_timestamp_diff, submit_encode_only,
+     wait_and_read_bitstream,
+ };
+ use crate::encoder::{BitDepth, ChromaFormat, EncodedPacket, FrameType};
+@@ -254,6 +254,9 @@ pub(crate) struct EncodeSlot {
+     pub input_image: vk::Image,
+     pub input_image_memory: vk::DeviceMemory,
+     pub input_image_view: vk::ImageView,
++    /// Optional per-plane (`PLANE_0`, `PLANE_1`) storage views for direct
++    /// compute writes into `input_image`.
++    pub input_storage_views: Option<[vk::ImageView; 2]>,
+     /// Tracked layout of `input_image` (to avoid UB when transitioning).
+     pub input_image_layout: vk::ImageLayout,
+ 
+@@ -351,14 +354,18 @@ impl EncodePipeline {
+ 
+         let mut slots = Vec::with_capacity(slot_count);
+         for &encode_command_buffer in &command_buffers {
+-            let (input_image, input_image_memory, input_image_view) = create_image(
++            let input = create_input_image(
+                 context,
+                 config.input_width,
+                 config.aligned_height,
+                 config.picture_format,
+-                false,
++                config.rgb_input,
+                 config.profile_info,
+             )?;
++            let input_image = input.image;
++            let input_image_memory = input.memory;
++            let input_image_view = input.view;
++            let input_storage_views = input.storage_views;
+ 
+             let (bitstream_buffer, bitstream_buffer_memory) = create_bitstream_buffer(
+                 context,
+@@ -406,6 +413,7 @@ impl EncodePipeline {
+                 input_image,
+                 input_image_memory,
+                 input_image_view,
++                input_storage_views,
+                 input_image_layout: vk::ImageLayout::VIDEO_ENCODE_SRC_KHR,
+                 bitstream_buffer,
+                 bitstream_buffer_memory,
+@@ -476,6 +484,13 @@ impl EncodePipeline {
+         self.free_slots.wait_front()
+     }
+ 
++    /// The input image and optional per-plane storage views of the slot the
++    /// next submitted frame takes, see [`Self::next_index`].
++    pub(crate) fn input_slot_handles(&self) -> (vk::Image, Option<[vk::ImageView; 2]>) {
++        let slot = &self.slots[self.next_index()];
++        (slot.input_image, slot.input_storage_views)
++    }
++
+     /// The input image of the slot the next submitted frame takes, see
+     /// [`Self::next_index`].
+     pub(crate) fn input_image(&self) -> vk::Image {
+@@ -706,6 +721,11 @@ impl EncodePipeline {
+                 device.destroy_fence(slot.encode_fence, None);
+                 device.destroy_buffer(slot.bitstream_buffer, None);
+                 device.free_memory(slot.bitstream_buffer_memory, None);
++                if let Some(views) = slot.input_storage_views.take() {
++                    for view in views {
++                        device.destroy_image_view(view, None);
++                    }
++                }
+                 device.destroy_image_view(slot.input_image_view, None);
+                 device.destroy_image(slot.input_image, None);
+                 device.free_memory(slot.input_image_memory, None);
+diff --git a/src/encoder/resources.rs b/src/encoder/resources.rs
+index 72dd33b..5d650b9 100644
+--- a/src/encoder/resources.rs
++++ b/src/encoder/resources.rs
+@@ -44,44 +44,137 @@ pub(crate) fn create_dpb_images(
+     create_dpb_images_shared(context, &dpb_params, profile_info, count, use_layered)
+ }
+ 
+-/// Create an image for video encoding (input or DPB).
++/// An encoder input image and its views.
++pub(crate) struct InputImage {
++    pub image: vk::Image,
++    pub memory: vk::DeviceMemory,
++    pub view: vk::ImageView,
++    /// Optional per-plane (`PLANE_0`, `PLANE_1`) integer `STORAGE` views for
++    /// direct compute conversion into the input image without an intermediate
++    /// buffer copy.
++    pub storage_views: Option<[vk::ImageView; 2]>,
++}
++
++fn create_plane_storage_view(
++    context: &VideoContext,
++    image: vk::Image,
++    format: vk::Format,
++    aspect: vk::ImageAspectFlags,
++) -> Result<vk::ImageView> {
++    let mut view_usage =
++        vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::STORAGE);
++    let view_info = vk::ImageViewCreateInfo::default()
++        .push(&mut view_usage)
++        .image(image)
++        .view_type(vk::ImageViewType::TYPE_2D)
++        .format(format)
++        .components(vk::ComponentMapping::default())
++        .subresource_range(vk::ImageSubresourceRange {
++            aspect_mask: aspect,
++            base_mip_level: 0,
++            level_count: 1,
++            base_array_layer: 0,
++            layer_count: 1,
++        });
++    unsafe { context.device().create_image_view(&view_info, None) }
++        .map_err(PixelForgeError::vk("vkCreateImageView"))
++}
++
++/// Create an encoder input image.
+ ///
+-/// Thin encoder-specific wrapper over [`crate::video::create_video_image`]:
+-/// picks the encode usage flags and the queue families that may touch an
+-/// encode input image (encode + transfer + compute).
+-pub(crate) fn create_image(
++/// Shares the image across encode, transfer, compute and graphics families.
++/// For 2-plane YCbCr formats, queries whether the driver supports direct
++/// per-plane compute storage writes (`STORAGE | TRANSFER_SRC` with
++/// `MUTABLE_FORMAT | EXTENDED_USAGE`) and, when it does, allocates per-plane
++/// integer `STORAGE` views alongside the video encode view.
++pub(crate) fn create_input_image(
+     context: &VideoContext,
+     width: u32,
+     height: u32,
+     format: vk::Format,
+-    is_dpb: bool,
++    rgb_input: bool,
+     profile_info: &vk::VideoProfileInfoKHR,
+-) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
+-    let (usage, families) = if is_dpb {
+-        (vk::ImageUsageFlags::VIDEO_ENCODE_DPB_KHR, Vec::new())
++) -> Result<InputImage> {
++    let mut families = Vec::new();
++    if let Some(encode_family) = context.video_encode_queue_family() {
++        families.push(encode_family);
++        families.push(context.transfer_queue_family());
++        families.push(context.compute_queue_family());
++        families.push(context.graphics_queue_family());
++    }
++    let direct_planes = (!rgb_input)
++        .then(|| crate::video::query_direct_storage_input(context, profile_info, format))
++        .flatten();
++    let (usage, flags, view_formats) = if let Some(planes) = direct_planes {
++        (
++            vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR
++                | vk::ImageUsageFlags::TRANSFER_DST
++                | vk::ImageUsageFlags::TRANSFER_SRC
++                | vk::ImageUsageFlags::STORAGE,
++            vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE,
++            vec![format, planes[0], planes[1]],
++        )
+     } else {
+-        let mut families = Vec::new();
+-        if let Some(encode_family) = context.video_encode_queue_family() {
+-            families.push(encode_family);
+-            families.push(context.transfer_queue_family());
+-            families.push(context.compute_queue_family());
+-            families.push(context.graphics_queue_family());
+-        }
+         (
+             vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR | vk::ImageUsageFlags::TRANSFER_DST,
+-            families,
++            vk::ImageCreateFlags::empty(),
++            Vec::new(),
+         )
+     };
+-    let dpb_params = VideoImageParams {
++    let params = VideoImageParams {
+         width,
+         height,
+         format,
+         usage,
+         sharing_families: &families,
+-        flags: vk::ImageCreateFlags::empty(),
+-        view_formats: &[],
++        flags,
++        view_formats: &view_formats,
++    };
++    let (image, memory, view) = create_video_image(context, &params, profile_info)?;
++    let storage_views = if let Some([plane0_fmt, plane1_fmt]) = direct_planes {
++        let v0 = match create_plane_storage_view(
++            context,
++            image,
++            plane0_fmt,
++            vk::ImageAspectFlags::PLANE_0,
++        ) {
++            Ok(v) => v,
++            Err(e) => {
++                unsafe {
++                    context.device().destroy_image_view(view, None);
++                    context.device().destroy_image(image, None);
++                    context.device().free_memory(memory, None);
++                }
++                return Err(e);
++            }
++        };
++        let v1 = match create_plane_storage_view(
++            context,
++            image,
++            plane1_fmt,
++            vk::ImageAspectFlags::PLANE_1,
++        ) {
++            Ok(v) => v,
++            Err(e) => {
++                unsafe {
++                    context.device().destroy_image_view(v0, None);
++                    context.device().destroy_image_view(view, None);
++                    context.device().destroy_image(image, None);
++                    context.device().free_memory(memory, None);
++                }
++                return Err(e);
++            }
++        };
++        Some([v0, v1])
++    } else {
++        None
+     };
+-    create_video_image(context, &dpb_params, profile_info)
++    Ok(InputImage {
++        image,
++        memory,
++        view,
++        storage_views,
++    })
+ }
+ 
+ /// Minimum bitstream buffer size.
+diff --git a/src/pyrowave/input_tests.rs b/src/pyrowave/input_tests.rs
+index a24285f..6478df5 100644
+--- a/src/pyrowave/input_tests.rs
++++ b/src/pyrowave/input_tests.rs
+@@ -435,6 +435,7 @@ fn frames_from_input_slots_are_refused() -> TestResult {
+     )?;
+     let slot = crate::encoder::frame::InputSlot {
+         image: vk::Image::null(),
++        storage_views: None,
+         encoder: 0,
+         ticket: 0,
+     };
+diff --git a/src/video.rs b/src/video.rs
+index 4b9e42c..d597279 100644
+--- a/src/video.rs
++++ b/src/video.rs
+@@ -148,11 +148,12 @@ fn create_video_image_raw(
+ /// resource.
+ ///
+ /// `image_usage` is the usage the image was created with. The view narrows it
+-/// to everything except `SAMPLED`, which matters when the image *is*
+-/// sampleable: a view of a multi-planar YCbCr format that includes `SAMPLED`
+-/// must carry a `VkSamplerYcbcrConversion`, and a video picture resource must
+-/// not have one. Declaring the narrower usage says what this view is actually
+-/// for and keeps both requirements satisfiable at once.
++/// to everything except `SAMPLED` and `STORAGE`, which matters when the image
++/// carries either usage: a view of a multi-planar YCbCr format that includes
++/// `SAMPLED` must carry a `VkSamplerYcbcrConversion` (forbidden on video
++/// picture resources), and `STORAGE` is only valid on single-plane views of
++/// multi-planar images. Declaring the narrower usage says what this view is
++/// actually for and keeps every requirement satisfiable at once.
+ pub(crate) fn create_video_image_view(
+     context: &VideoContext,
+     image: vk::Image,
+@@ -160,8 +161,8 @@ pub(crate) fn create_video_image_view(
+     layer: u32,
+     image_usage: vk::ImageUsageFlags,
+ ) -> Result<vk::ImageView> {
+-    let mut view_usage =
+-        vk::ImageViewUsageCreateInfo::default().usage(image_usage & !vk::ImageUsageFlags::SAMPLED);
++    let mut view_usage = vk::ImageViewUsageCreateInfo::default()
++        .usage(image_usage & !(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE));
+     let view_create_info = vk::ImageViewCreateInfo::default()
+         .push(&mut view_usage)
+         .image(image)
+@@ -200,6 +201,107 @@ pub(crate) fn plane_view_formats(picture_format: vk::Format) -> Vec<vk::Format>
+     }
+ }
+ 
++/// Single-plane integer storage-image view formats compatible with each plane
++/// of a 2-plane YCbCr video format. Using integer views (`R8_UINT`/`R8G8_UINT`
++/// or `R16_UINT`/`R16G16_UINT`) lets a compute shader write exact quantized
++/// code values directly into the encoder's input image, preserving P010's zero
++/// low bits without float-to-UNORM rounding drift.
++pub(crate) fn plane_storage_formats(picture_format: vk::Format) -> Option<[vk::Format; 2]> {
++    match picture_format {
++        vk::Format::G8_B8R8_2PLANE_420_UNORM | vk::Format::G8_B8R8_2PLANE_444_UNORM => {
++            Some([vk::Format::R8_UINT, vk::Format::R8G8_UINT])
++        }
++        vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
++        | vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16 => {
++            Some([vk::Format::R16_UINT, vk::Format::R16G16_UINT])
++        }
++        _ => None,
++    }
++}
++
++/// Check whether `picture_format` can be allocated as an optimal-tiling encode
++/// input image that supports direct per-plane compute storage writes and
++/// image-to-image copies (`TRANSFER_SRC` for static-scene slot replication).
++///
++/// Returns the two per-plane integer storage view formats when the driver
++/// advertises `MUTABLE_FORMAT | EXTENDED_USAGE` and all required usages for
++/// this video profile, plus optimal `STORAGE_IMAGE` support on both plane view
++/// formats. Returns `None` otherwise so callers fall back to `TRANSFER_DST`.
++pub(crate) fn query_direct_storage_input(
++    context: &VideoContext,
++    profile_info: &vk::VideoProfileInfoKHR,
++    picture_format: vk::Format,
++) -> Option<[vk::Format; 2]> {
++    let plane_formats = plane_storage_formats(picture_format)?;
++    let instance = context.instance();
++    let physical_device = context.physical_device();
++    for fmt in plane_formats {
++        let props =
++            unsafe { instance.get_physical_device_format_properties(physical_device, fmt) };
++        if !props
++            .optimal_tiling_features
++            .contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
++        {
++            return None;
++        }
++    }
++
++    let required_usage = vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR
++        | vk::ImageUsageFlags::TRANSFER_DST
++        | vk::ImageUsageFlags::TRANSFER_SRC
++        | vk::ImageUsageFlags::STORAGE;
++    let required_flags =
++        vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
++
++    let video_queue_fn = ash::khr::video_queue::Instance::load(context.entry(), instance);
++    let profiles = [*profile_info];
++    let mut profile_list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
++    let format_info = vk::PhysicalDeviceVideoFormatInfoKHR::default()
++        .image_usage(required_usage)
++        .push(&mut profile_list);
++
++    let mut count = 0u32;
++    let result = unsafe {
++        (video_queue_fn
++            .fp()
++            .get_physical_device_video_format_properties_khr)(
++            physical_device,
++            &format_info,
++            &mut count,
++            ptr::null_mut(),
++        )
++    };
++    if result != vk::Result::SUCCESS || count == 0 {
++        return None;
++    }
++
++    let mut props = vec![vk::VideoFormatPropertiesKHR::default(); count as usize];
++    let result = unsafe {
++        (video_queue_fn
++            .fp()
++            .get_physical_device_video_format_properties_khr)(
++            physical_device,
++            &format_info,
++            &mut count,
++            props.as_mut_ptr(),
++        )
++    };
++    if result != vk::Result::SUCCESS {
++        return None;
++    }
++    props.truncate(count as usize);
++
++    props
++        .iter()
++        .any(|p| {
++            p.format == picture_format
++                && p.image_tiling == vk::ImageTiling::OPTIMAL
++                && p.image_create_flags.contains(required_flags)
++                && p.image_usage_flags.contains(required_usage)
++        })
++        .then_some(plane_formats)
++}
++
+ /// What a driver will accept for one picture format under a given profile and
+ /// usage.
+ #[derive(Debug, Clone, Copy)]
+@@ -745,3 +847,29 @@ impl SlotSync {
+         self.cv.notify_all();
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn plane_storage_formats_cover_two_plane_ycbcr_and_reject_rgb() {
++        assert_eq!(
++            plane_storage_formats(vk::Format::G8_B8R8_2PLANE_420_UNORM),
++            Some([vk::Format::R8_UINT, vk::Format::R8G8_UINT])
++        );
++        assert_eq!(
++            plane_storage_formats(vk::Format::G8_B8R8_2PLANE_444_UNORM),
++            Some([vk::Format::R8_UINT, vk::Format::R8G8_UINT])
++        );
++        assert_eq!(
++            plane_storage_formats(vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16),
++            Some([vk::Format::R16_UINT, vk::Format::R16G16_UINT])
++        );
++        assert_eq!(
++            plane_storage_formats(vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16),
++            Some([vk::Format::R16_UINT, vk::Format::R16G16_UINT])
++        );
++        assert_eq!(plane_storage_formats(vk::Format::B8G8R8A8_UNORM), None);
++    }
++}
