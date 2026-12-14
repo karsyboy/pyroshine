@@ -395,4 +395,23 @@ mod tests {
 		let error = ArtworkCache::new(None).render(&[huge]).unwrap_err();
 		assert!(error.contains("larger than"), "{error}");
 	}
+
+	#[test]
+	fn decodes_pnm_and_qoi_boxart_sources() {
+		let directory = tempfile::tempdir().unwrap();
+		let cache = ArtworkCache::new(None);
+		let sample = image::RgbImage::from_pixel(32, 32, image::Rgb([30, 140, 220]));
+
+		let ppm = directory.path().join("cover.ppm");
+		sample.save_with_format(&ppm, ImageFormat::Pnm).unwrap();
+		let rendered_ppm = cache.render(&[ppm]).unwrap();
+		let tile_ppm = image::load_from_memory(&rendered_ppm.into_bytes()).unwrap();
+		assert_eq!((tile_ppm.width(), tile_ppm.height()), (BOXART_WIDTH, BOXART_HEIGHT));
+
+		let qoi = directory.path().join("cover.qoi");
+		sample.save_with_format(&qoi, ImageFormat::Qoi).unwrap();
+		let rendered_qoi = cache.render(&[qoi]).unwrap();
+		let tile_qoi = image::load_from_memory(&rendered_qoi.into_bytes()).unwrap();
+		assert_eq!((tile_qoi.width(), tile_qoi.height()), (BOXART_WIDTH, BOXART_HEIGHT));
+	}
 }

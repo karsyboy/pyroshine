@@ -896,6 +896,14 @@ impl<T> ImageCache<T> {
 	}
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MappedBufferIdentity {
+	bitstream_ptr: usize,
+	bitstream_size: usize,
+	meta_ptr: usize,
+	meta_size: usize,
+}
+
 #[derive(Clone, Copy)]
 struct LastMappedState {
 	hdr: bool,
@@ -903,6 +911,28 @@ struct LastMappedState {
 	import: Duration,
 	submit: Duration,
 	encode_wait: Duration,
+	buffers: MappedBufferIdentity,
+}
+
+/// Keep or discard the replay snapshot after a failed C encode call.
+///
+/// PyroWave's C encoder never submits GPU work or resets `queued_fence` on an
+/// error return; the only pre-submit mutation that can invalidate the previous
+/// completed readback is `pyrowave_encoder_prepare_encode_buffers` replacing
+/// `queued_bitstream` (or `queued_meta`) when the frame budget grows, which
+/// either leaves the handle null (`probe` returns `None`) or allocates a
+/// strictly larger buffer (changing [`MappedBufferIdentity`]). Earlier failures
+/// such as overlay image allocation leave the mapped buffers untouched, so
+/// frame replay stays valid.
+fn reconcile_last_mapped_after_submit_error(
+	last_mapped: &mut Option<LastMappedState>,
+	probe: impl FnOnce() -> Option<MappedBufferIdentity>,
+) {
+	if let Some(prev) = *last_mapped
+		&& probe() != Some(prev.buffers)
+	{
+		*last_mapped = None;
+	}
 }
 
 pub(crate) struct PyroWaveEncoder {
@@ -919,13 +949,8 @@ pub(crate) struct PyroWaveEncoder {
 	transfer_logged: bool,
 	/// See [`PyroWaveEncoder::set_sdr_content_as_sdr`].
 	sdr_content_as_sdr: bool,
-	/// Metadata for replaying the last successfully completed mapped frame.
+	/// Metadata and buffer identity for replaying the last completed mapped frame.
 	last_mapped: Option<LastMappedState>,
-	/// Largest `maximum_frame_bytes` already allocated in the C encoder's
-	/// readback buffer. When a subsequent submission stays within this budget,
-	/// pre-submit C errors cannot replace or overwrite the mapped output, so
-	/// `last_mapped` remains valid for replay.
-	mapped_buffer_capacity: usize,
 }
 
 /// Whether a frame of `color_space` is encoded as HDR10 in a stream whose
@@ -1051,7 +1076,6 @@ impl PyroWaveEncoder {
 			transfer_logged: false,
 			sdr_content_as_sdr: false,
 			last_mapped: None,
-			mapped_buffer_capacity: 0,
 		})
 	}
 
@@ -1209,6 +1233,36 @@ impl PyroWaveEncoder {
 		encodes_as_hdr(self.format.hdr, self.sdr_content_as_sdr, color_space)
 	}
 
+	/// Inspect the currently mapped readback buffer pointers and sizes without
+	/// decoding frame metadata. Callers only invoke this when a prior frame has
+	/// already completed and no new submission is in flight, so `queued_fence`
+	/// is already signaled and C returns without blocking.
+	fn probe_mapped_buffers(device: &Device, handle: EncoderHandle) -> Option<MappedBufferIdentity> {
+		let mut bitstream_ptr: *const c_void = ptr::null();
+		let mut bitstream_size: usize = 0;
+		let mut meta_ptr: *const c_void = ptr::null();
+		let mut meta_size: usize = 0;
+		// SAFETY: out pointers are valid for the call; no GPU encode is in flight.
+		let result = unsafe {
+			(device.api.get_mapped_raw_bitstream)(
+				handle,
+				&mut bitstream_ptr,
+				&mut bitstream_size,
+				&mut meta_ptr,
+				&mut meta_size,
+			)
+		};
+		if result != SUCCESS || bitstream_ptr.is_null() || meta_ptr.is_null() || bitstream_size == 0 || meta_size == 0 {
+			return None;
+		}
+		Some(MappedBufferIdentity {
+			bitstream_ptr: bitstream_ptr as usize,
+			bitstream_size,
+			meta_ptr: meta_ptr as usize,
+			meta_size,
+		})
+	}
+
 	/// Read the encoder's persistently mapped raw bitstream and metadata buffers
 	/// after waiting on the queued frame fence. Takes individual fields so
 	/// `encode_mapped` can update counters and `last_mapped` without re-scanning
@@ -1226,7 +1280,7 @@ impl PyroWaveEncoder {
 		submit: Duration,
 		encode_wait_start: Option<Instant>,
 		fallback_encode_wait: Duration,
-	) -> Result<MappedPyroWaveFrame<'a>, EncodeFailure> {
+	) -> Result<(MappedPyroWaveFrame<'a>, MappedBufferIdentity), EncodeFailure> {
 		let mut bitstream_ptr: *const c_void = ptr::null();
 		let mut bitstream_size: usize = 0;
 		let mut meta_ptr: *const c_void = ptr::null();
@@ -1265,13 +1319,19 @@ impl PyroWaveEncoder {
 		{
 			return Err(invalid("PyroWave mapped metadata buffer is misaligned or truncated"));
 		}
+		let identity = MappedBufferIdentity {
+			bitstream_ptr: bitstream_ptr as usize,
+			bitstream_size,
+			meta_ptr: meta_ptr as usize,
+			meta_size,
+		};
 		let meta_len = meta_size / std::mem::size_of::<RawBitstreamPacket>();
 		// SAFETY: pointers were checked non-null and aligned; lengths come from
 		// PyroWave's own host-mapped Vulkan buffers, which remain mapped and
 		// immutable until the next encode submission (`&mut self`).
 		let bitstream = unsafe { std::slice::from_raw_parts(bitstream_ptr.cast::<u8>(), bitstream_size) };
 		let meta = unsafe { std::slice::from_raw_parts(meta_ptr.cast::<RawBitstreamPacket>(), meta_len) };
-		MappedPyroWaveFrame::from_raw(
+		let frame = MappedPyroWaveFrame::from_raw(
 			visible_width,
 			visible_height,
 			chroma,
@@ -1283,7 +1343,8 @@ impl PyroWaveEncoder {
 			submit,
 			encode_wait,
 		)
-		.map_err(invalid)
+		.map_err(invalid)?;
+		Ok((frame, identity))
 	}
 
 	/// Whether a valid completed frame is still resident in the encoder's
@@ -1296,7 +1357,7 @@ impl PyroWaveEncoder {
 	/// mapped readback buffers without retaining an extra CPU copy.
 	pub(crate) fn last_mapped(&mut self) -> Option<MappedPyroWaveFrame<'_>> {
 		let state = self.last_mapped?;
-		Self::read_mapped_raw(
+		let Ok((mapped, buffers)) = Self::read_mapped_raw(
 			&self.device,
 			self.handle,
 			self.visible_width,
@@ -1308,8 +1369,15 @@ impl PyroWaveEncoder {
 			state.submit,
 			None,
 			state.encode_wait,
-		)
-		.ok()
+		) else {
+			self.last_mapped = None;
+			return None;
+		};
+		if buffers != state.buffers {
+			self.last_mapped = None;
+			return None;
+		}
+		Some(mapped)
 	}
 
 	/// Encode one frame and borrow its persistently mapped raw bitstream for
@@ -1471,17 +1539,10 @@ impl PyroWaveEncoder {
 				opaque: false,
 			})
 		});
-		// If the frame budget grew past what the C encoder already allocated,
-		// `pyrowave_encoder_prepare_encode_buffers` may replace the mapped
-		// readback buffer even if a later setup step fails. Otherwise a failed
-		// submission leaves the previous completed mapped output untouched.
-		if self.maximum_frame_bytes > self.mapped_buffer_capacity {
-			self.last_mapped = None;
-		}
-		// SAFETY: all referenced objects remain alive until read_mapped_frame
+		// SAFETY: all referenced objects remain alive until read_mapped_raw
 		// waits for this submission's fence below. External DMA-BUF images are
 		// documented GENERAL. Overlay pixels are copied during the call.
-		check_frame(
+		let submit_result = check_frame(
 			unsafe {
 				if layer_count == 0 {
 					(self.device.api.encode_scaled)(self.handle, ptr::null(), ptr::null(), &scaling, &rate)
@@ -1500,14 +1561,20 @@ impl PyroWaveEncoder {
 			EncodeStage::Submit,
 			SourceAccess::NotSubmitted,
 			"submitting the PyroWave GPU encode",
-		)?;
+		);
+		if let Err(err) = submit_result {
+			reconcile_last_mapped_after_submit_error(&mut self.last_mapped, || {
+				Self::probe_mapped_buffers(&self.device, self.handle)
+			});
+			return Err(err);
+		}
 		// Submission succeeded: the GPU will now overwrite the mapped readback
 		// buffers, so invalidate the prior replay snapshot until readback finishes.
 		self.last_mapped = None;
 		let submitted = std::time::Instant::now();
 		let import_dur = imported.duration_since(started);
 		let submit_dur = submitted.duration_since(imported);
-		let mapped = Self::read_mapped_raw(
+		let (mapped, buffers) = Self::read_mapped_raw(
 			&self.device,
 			self.handle,
 			self.visible_width,
@@ -1520,7 +1587,6 @@ impl PyroWaveEncoder {
 			Some(submitted),
 			Duration::ZERO,
 		)?;
-		self.mapped_buffer_capacity = self.mapped_buffer_capacity.max(self.maximum_frame_bytes);
 		let total_bytes = mapped.total_bytes();
 		let encode_wait = mapped.encode_wait;
 		if total_bytes.saturating_mul(100) >= self.maximum_frame_bytes.saturating_mul(98) {
@@ -1546,6 +1612,7 @@ impl PyroWaveEncoder {
 			import: import_dur,
 			submit: submit_dur,
 			encode_wait,
+			buffers,
 		});
 		Ok(mapped)
 	}
@@ -2246,5 +2313,44 @@ mod queue_fallback_tests {
 			requested_global_priority(PyroWaveQueueMode::Graphics),
 			vk::QueueGlobalPriorityKHR::MEDIUM
 		);
+	}
+
+	#[test]
+	fn replay_state_preserved_on_early_submit_error_and_cleared_on_buffer_replacement() {
+		let original_buffers = MappedBufferIdentity {
+			bitstream_ptr: 0x1000,
+			bitstream_size: 512 * 1024,
+			meta_ptr: 0x2000,
+			meta_size: 4096,
+		};
+		let initial_state = LastMappedState {
+			hdr: true,
+			narrow_range: false,
+			import: Duration::from_micros(50),
+			submit: Duration::from_micros(100),
+			encode_wait: Duration::from_micros(900),
+			buffers: original_buffers,
+		};
+
+		// Early failure (e.g. overlay allocation before prepare_encode_buffers):
+		// mapped readback buffers keep the exact same identity, so replay survives.
+		let mut state = Some(initial_state);
+		reconcile_last_mapped_after_submit_error(&mut state, || Some(original_buffers));
+		assert!(state.is_some());
+
+		// Budget growth replaced the mapped bitstream buffer with a larger one
+		// before a later setup step failed: replay must be invalidated.
+		let grown_buffers = MappedBufferIdentity {
+			bitstream_size: 768 * 1024,
+			..original_buffers
+		};
+		reconcile_last_mapped_after_submit_error(&mut state, || Some(grown_buffers));
+		assert!(state.is_none());
+
+		// Allocation failure left a null mapped buffer handle: probe returns
+		// None and replay must be invalidated.
+		let mut state = Some(initial_state);
+		reconcile_last_mapped_after_submit_error(&mut state, || None);
+		assert!(state.is_none());
 	}
 }
