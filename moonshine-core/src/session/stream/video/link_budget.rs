@@ -45,6 +45,15 @@ pub enum PyroWavePacing {
 /// ports it crosses for other traffic, not only for this host's own.
 pub(crate) const BURST_SHARE_PERCENT: u64 = 80;
 
+/// Multiple of the negotiated stream bitrate used as the burst ceiling for
+/// conventional inter-frame codecs (H.264, HEVC, AV1). Matches the pacer's
+/// late-frame catch-up bound (`LATE_FRAME_MAX_SPEEDUP`): normal P-frames finish
+/// in a few milliseconds (single-chunk frames send immediately), while large
+/// P-frames and unprotected IDR/scene-change frames do not overflow the OS
+/// default `SO_SNDBUF` (~208 KiB) or burst at host NIC line rate into slower
+/// downstream hops.
+pub(crate) const CONVENTIONAL_BURST_MULTIPLIER: u64 = 4;
+
 /// The slower of the known physical links in Mb/s; 0 when neither is known.
 pub(crate) fn path_link_mbps(host_mbps: u64, client_mbps: u64) -> u64 {
 	match (host_mbps, client_mbps) {
@@ -70,6 +79,18 @@ pub(crate) fn burst_bps(pacing_link_mbps: u64) -> u64 {
 		.saturating_mul(1_000_000)
 		.saturating_mul(BURST_SHARE_PERCENT)
 		/ 100
+}
+
+/// Burst transmit rate in bits per second for conventional inter-frame codecs
+/// (H.264, HEVC, AV1).
+///
+/// Scales with the negotiated stream bitrate (`CONVENTIONAL_BURST_MULTIPLIER`x)
+/// and, when a physical Ethernet speed is known, never exceeds its safe burst
+/// share (`BURST_SHARE_PERCENT`, 80%).
+pub(crate) fn conventional_burst_bps(bitrate_bps: u64, path_link_mbps: u64) -> u64 {
+	let target = bitrate_bps.saturating_mul(CONVENTIONAL_BURST_MULTIPLIER);
+	let link_cap = burst_bps(path_link_mbps);
+	if link_cap > 0 { target.min(link_cap) } else { target }
 }
 
 /// Share of the link a PyroWave stream may fill. The rest is left for audio,
@@ -219,5 +240,18 @@ mod tests {
 		// 1000 datagrams of 1420 IP bytes on 2.5 Gb/s: 1458 * 8 * 1000 bits.
 		let floor = serialization_floor(2_500_000_000, 1_420_000, 1_000);
 		assert_eq!(floor, Duration::from_nanos(4_665_600));
+	}
+
+	#[test]
+	fn conventional_burst_scales_with_bitrate_and_respects_link_cap() {
+		// Unknown link: 4x bitrate.
+		assert_eq!(conventional_burst_bps(111_904_000, 0), 447_616_000);
+		assert_eq!(conventional_burst_bps(20_000_000, 0), 80_000_000);
+		// 2.5 GbE link (2 Gb/s burst share) leaves 112 Mb/s at 4x (448 Mb/s).
+		assert_eq!(conventional_burst_bps(111_904_000, 2_500), 447_616_000);
+		// 1 GbE link (800 Mb/s burst share) caps a 250 Mb/s stream below line rate.
+		assert_eq!(conventional_burst_bps(250_000_000, 1_000), 800_000_000);
+		// Zero bitrate stays zero.
+		assert_eq!(conventional_burst_bps(0, 2_500), 0);
 	}
 }

@@ -716,39 +716,41 @@ impl RtspServer {
 			client_link_mbps,
 			pacing_link_mbps: 0,
 		};
-		if video_stream_context.format.codec == VideoCodec::PyroWave {
+		{
 			use crate::session::stream::video::link_budget;
 			video_stream_context.link_mbps = link_budget::host_link_mbps(grant.client_ip());
-			video_stream_context.pacing_link_mbps = link_budget::pacing_link_mbps(
-				self.video_config.pyrowave_pacing,
-				video_stream_context.link_mbps,
-				client_link_mbps,
-			);
-			tracing::info!(
-				mode = ?self.video_config.pyrowave_pacing,
-				host_link_mbps = video_stream_context.link_mbps,
-				client_link_mbps,
-				burst_bps = link_budget::burst_bps(video_stream_context.pacing_link_mbps),
-				"PyroWave frames are {}",
-				if video_stream_context.pacing_link_mbps == 0 {
-					"spread across their bitrate window"
-				} else {
-					"sent at the wired link's burst share"
-				}
-			);
-			if let Some(link_bitrate) = self.video_config.pyrowave_link_bitrate(&video_stream_context)
-				&& link_bitrate < video_stream_context.bitrate
-			{
-				// The host would otherwise drop its own datagrams in front of
-				// the NIC, which no FEC recovers (see link_budget).
-				tracing::warn!(
-					requested_bitrate_bps = video_stream_context.bitrate,
-					bitrate_bps = link_bitrate,
-					link_mbps = video_stream_context.link_mbps,
-					fec_percentage = self.video_config.least_fec_percentage(),
-					"Lowering the PyroWave bitrate to what the host's network link can send"
+			if video_stream_context.format.codec == VideoCodec::PyroWave {
+				video_stream_context.pacing_link_mbps = link_budget::pacing_link_mbps(
+					self.video_config.pyrowave_pacing,
+					video_stream_context.link_mbps,
+					client_link_mbps,
 				);
-				video_stream_context.bitrate = link_bitrate;
+				tracing::info!(
+					mode = ?self.video_config.pyrowave_pacing,
+					host_link_mbps = video_stream_context.link_mbps,
+					client_link_mbps,
+					burst_bps = link_budget::burst_bps(video_stream_context.pacing_link_mbps),
+					"PyroWave frames are {}",
+					if video_stream_context.pacing_link_mbps == 0 {
+						"spread across their bitrate window"
+					} else {
+						"sent at the wired link's burst share"
+					}
+				);
+				if let Some(link_bitrate) = self.video_config.pyrowave_link_bitrate(&video_stream_context)
+					&& link_bitrate < video_stream_context.bitrate
+				{
+					// The host would otherwise drop its own datagrams in front of
+					// the NIC, which no FEC recovers (see link_budget).
+					tracing::warn!(
+						requested_bitrate_bps = video_stream_context.bitrate,
+						bitrate_bps = link_bitrate,
+						link_mbps = video_stream_context.link_mbps,
+						fec_percentage = self.video_config.least_fec_percentage(),
+						"Lowering the PyroWave bitrate to what the host's network link can send"
+					);
+					video_stream_context.bitrate = link_bitrate;
+				}
 			}
 		}
 		// Reject before the session manager pauses or reconfigures anything.

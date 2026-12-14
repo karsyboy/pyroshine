@@ -552,6 +552,9 @@ enum ConsumerMessage {
 	/// packets restart from frame 1. Ordered with `Frame` messages so it takes
 	/// effect before any frame submitted after the reset.
 	ResetCounters(EpochActivation),
+	/// Update transmit pacing for a live bitrate change, ordered ahead of the
+	/// first frame encoded under the new rate.
+	PacingBitrate(u64),
 }
 
 /// A PyroWave batch's transport completion, reported back to the encode
@@ -648,7 +651,10 @@ async fn run_pyrowave_packet_consumer(
 		let msg = match msg {
 			PyroWaveConsumerMessage::PacingBitrate(bitrate) => {
 				if packet_tx
-					.send(VideoPacketMessage::PacingBitrate(bitrate))
+					.send(VideoPacketMessage::PacingBitrate {
+						bitrate_bps: bitrate,
+						burst_bps: None,
+					})
 					.await
 					.is_err()
 				{
@@ -884,20 +890,33 @@ async fn run_packet_consumer(
 		config.fec_max_percentage,
 		false,
 	);
+	// Ignore any FEC report carried over from a previous pipeline or epoch.
+	fec_feedback_rx.borrow_and_update();
 
 	// Driven by the message channel: one `Frame` per submitted frame. When the
 	// encoding thread drops its sender, this loop ends after the last frame.
 	while let Some(msg) = ctx_rx.recv().await {
-		if fec_feedback_rx.has_changed().unwrap_or(false) {
-			fec_controller.observe(*fec_feedback_rx.borrow_and_update());
-		}
-		fec_controller.tick(std::time::Instant::now());
-		// The encoder budgets the next frames for this parity (EncoderBudget).
-		parity_level.store(fec_controller.percentage(), std::sync::atomic::Ordering::Relaxed);
 		let (frame_context, future, credit) = match msg {
+			ConsumerMessage::PacingBitrate(bitrate_bps) => {
+				let burst_bps = Some(super::link_budget::conventional_burst_bps(
+					bitrate_bps,
+					ctx.path_link_mbps(),
+				));
+				if packet_tx
+					.send(VideoPacketMessage::PacingBitrate { bitrate_bps, burst_bps })
+					.await
+					.is_err()
+				{
+					tracing::debug!("Couldn't send pacing bitrate update, video packet channel closed.");
+					break;
+				}
+				continue;
+			},
 			ConsumerMessage::ResetCounters(EpochActivation { generation, applied }) => {
 				frame_number = 0;
+				fec_feedback_rx.borrow_and_update();
 				fec_controller.restart(std::time::Instant::now());
+				parity_level.store(fec_controller.percentage(), std::sync::atomic::Ordering::Relaxed);
 				sequence_number = 0;
 				rtp_clock.reset(std::time::Instant::now());
 				let (ready, waiting) = tokio::sync::oneshot::channel();
@@ -923,6 +942,13 @@ async fn run_packet_consumer(
 			},
 			ConsumerMessage::Frame(frame_context, future, credit) => (frame_context, future, credit),
 		};
+
+		if fec_feedback_rx.has_changed().unwrap_or(false) {
+			fec_controller.observe(*fec_feedback_rx.borrow_and_update());
+		}
+		fec_controller.tick(std::time::Instant::now());
+		// The encoder budgets the next frames for this parity (EncoderBudget).
+		parity_level.store(fec_controller.percentage(), std::sync::atomic::Ordering::Relaxed);
 
 		// Keep the submission credit on early errors; successful packetization
 		// transfers it to the network batch.
@@ -2024,6 +2050,8 @@ impl VideoPipelineInner {
 		packetizer.set_fec_layout(ctx.fec_layout);
 		let shard_pool = packetizer.shard_pool();
 		let mut fec_feedback_rx = self.fec_feedback_rx.clone();
+		// Ignore any FEC report carried over from a previous pipeline or epoch.
+		fec_feedback_rx.borrow_and_update();
 		let link_fec_ceiling = |bitrate: u64| {
 			super::link_budget::fec_ceiling(
 				ctx.path_link_mbps(),
@@ -2163,6 +2191,7 @@ impl VideoPipelineInner {
 				sequence_number = 0;
 				let reset_now = std::time::Instant::now();
 				rtp_clock.reset(reset_now);
+				fec_feedback_rx.borrow_and_update();
 				fec_controller.limit_max(link_fec_ceiling(ctx.bitrate as u64));
 				fec_controller.restart(reset_now);
 				// The consumer orders BeginEpoch behind every batch of the old
@@ -2748,6 +2777,9 @@ impl VideoPipelineInner {
 						rate.stage(accepted);
 						pending_rate = Some(rate);
 						parity_budget.set_cap(u64::from(accepted));
+						if send_blocking(&frame_ctx_tx, ConsumerMessage::PacingBitrate(u64::from(accepted))).is_err() {
+							return Err("video packet channel closed".to_string());
+						}
 					},
 					Err(error) => rate.finish(super::rate::RateState::Failed, None, Some(error.to_string())),
 				}
@@ -3567,6 +3599,98 @@ mod tests {
 			drop(consumer_tx);
 			consumer.await.unwrap().unwrap();
 		}
+	}
+
+	#[tokio::test]
+	async fn stale_fec_feedback_is_ignored_on_consumer_start_and_reset() {
+		use super::*;
+		let (_keys, keys_rx) = watch::channel(crate::session::keys::ActiveKeys::for_test([0; 16], 0));
+		let (consumer_tx, consumer_rx) = mpsc::channel(4);
+		let (packet_tx, mut packet_rx) = mpsc::channel(4);
+		let (stats_tx, _) = broadcast::channel(1);
+		let (idr_tx, _) = broadcast::channel(1);
+		// Pre-seed a severe prior-epoch unrecoverable-block report before the
+		// consumer even starts (matching a recreated pipeline on reconnect).
+		let (fec_tx, fec_rx) = watch::channel(FrameFecStatus {
+			serial: 1,
+			received_data_packets: 126,
+			received_parity_packets: 0,
+			total_data_packets: 156,
+			fec_percentage: 3,
+			..Default::default()
+		});
+		let parity_level = Arc::new(std::sync::atomic::AtomicU8::new(5));
+		let config = VideoStreamConfig::default();
+		let expected_initial = FecController::new(
+			config.fec_mode,
+			config.fec_percentage,
+			config.fec_min_percentage,
+			config.fec_max_percentage,
+			false,
+		)
+		.percentage();
+		let context = VideoStreamContext {
+			fps: 60,
+			..Default::default()
+		};
+		let consumer = tokio::spawn(run_packet_consumer(
+			consumer_rx,
+			packet_tx,
+			stats_tx,
+			Arc::new(AtomicUsize::new(0)),
+			idr_tx,
+			Packetizer::new(false, keys_rx),
+			context.clone(),
+			config,
+			fec_rx,
+			watch::channel(
+				crate::session::authorization::StreamAuthorization::new(1, std::net::Ipv4Addr::LOCALHOST.into())
+					.unwrap(),
+			)
+			.1,
+			parity_level.clone(),
+		));
+		// Also publish a second stale loss report right before ResetCounters.
+		fec_tx.send_replace(FrameFecStatus {
+			serial: 2,
+			received_data_packets: 100,
+			received_parity_packets: 0,
+			total_data_packets: 160,
+			fec_percentage: 5,
+			..Default::default()
+		});
+		let (applied, waiting) = tokio::sync::oneshot::channel();
+		consumer_tx
+			.send(ConsumerMessage::ResetCounters(EpochActivation {
+				generation: 2,
+				applied,
+			}))
+			.await
+			.unwrap();
+		let Some(VideoPacketMessage::BeginEpoch { ready, .. }) = packet_rx.recv().await else {
+			panic!("expected BeginEpoch");
+		};
+		ready.send(()).unwrap();
+		assert_eq!(waiting.await.unwrap(), Ok(()));
+		// Neither the pre-existing nor the pre-reset stale FEC report may escalate parity.
+		assert_eq!(
+			parity_level.load(std::sync::atomic::Ordering::Relaxed),
+			expected_initial
+		);
+
+		// Live bitrate updates forward both bitrate_bps and conventional burst_bps.
+		consumer_tx
+			.send(ConsumerMessage::PacingBitrate(80_000_000))
+			.await
+			.unwrap();
+		let Some(VideoPacketMessage::PacingBitrate { bitrate_bps, burst_bps }) = packet_rx.recv().await else {
+			panic!("expected PacingBitrate");
+		};
+		assert_eq!(bitrate_bps, 80_000_000);
+		assert_eq!(burst_bps, Some(320_000_000));
+
+		drop(consumer_tx);
+		consumer.await.unwrap().unwrap();
 	}
 
 	// DRM fourccs — kept in the test module to document the byte ordering

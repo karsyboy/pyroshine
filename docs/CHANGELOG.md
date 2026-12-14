@@ -31,6 +31,8 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Fixed
 
+- Conventional inter-frame streams (H.264, HEVC and AV1) now pace multi-chunk GSO sends at a bounded burst rate (4x stream bitrate, capped at 80% of the host's physical Ethernet link when known) instead of sending unpaced at NIC line rate, preventing per-frame `SO_SNDBUF` `WouldBlock` stalls, downstream microburst packet loss on large P-frames and unprotected IDR frames, and automatic FEC escalation storms; single-chunk frames still send immediately.
+- Reconnecting or switching codecs no longer applies stale video FEC feedback left over from the previous epoch to the newly started stream.
 - Fixed steady memory growth during long XWayland gaming sessions caused by registering the same window cleanup callback on every frame.
 - Long video sessions keep streaming when the packet counter wraps on builds with integer overflow checks enabled.
 - Cursors and Steam notifications now use color-managed composition when a Wine game declares HDR on a child surface or the cursor uses a different color space. Scaled Steam notifications also keep their intended size and position.
