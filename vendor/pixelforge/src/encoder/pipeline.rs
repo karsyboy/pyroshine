@@ -34,7 +34,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{Receiver, Sender};
 use std::task::{Context, Poll};
 use std::thread::JoinHandle;
@@ -53,6 +53,48 @@ use crate::error::{PixelForgeError, Result};
 use crate::sync::TimelinePoint;
 use crate::video::TimelineChain;
 use crate::vulkan::VideoContext;
+
+/// Maximum number of recycled readback buffers kept per encoder.
+const MAX_POOLED_BUFFERS: usize = 4;
+/// Largest buffer capacity retained in the pool so an outlier IDR frame does
+/// not pin excess memory across the rest of the session.
+const MAX_POOLED_CAPACITY: usize = 4 * 1024 * 1024;
+
+/// Bounded, thread-safe pool of recycled [`EncodedPacket::data`] buffers.
+///
+/// The encoder's readback thread pops a warm buffer for each frame instead of
+/// allocating fresh pages above the system allocator's mmap threshold on every
+/// frame, and callers return consumed buffers once packetization finishes.
+#[derive(Clone, Debug, Default)]
+pub struct PacketBufferPool {
+    buffers: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl PacketBufferPool {
+    /// Take a cleared buffer from the pool, or an empty `Vec` if none is ready.
+    pub(crate) fn take(&self) -> Vec<u8> {
+        let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pop().unwrap_or_default()
+    }
+
+    /// Return a consumed packet buffer for reuse by the readback thread.
+    pub fn recycle(&self, mut buf: Vec<u8>) {
+        let cap = buf.capacity();
+        if cap == 0 || cap > MAX_POOLED_CAPACITY {
+            return;
+        }
+        buf.clear();
+        let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < MAX_POOLED_BUFFERS {
+            guard.push(buf);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
 
 /// A handle to one packet of the stream.
 ///
@@ -315,6 +357,8 @@ pub(crate) struct EncodePipeline {
 
     /// The free slots, shared with the completion thread.
     free_slots: Arc<FreeSlots>,
+    /// Recycled readback buffers shared between the completion thread and callers.
+    buffer_pool: PacketBufferPool,
     /// The senders of the futures no packet was assigned to yet, oldest first.
     senders: VecDeque<oneshot::Sender<Result<EncodedPacket>>>,
     /// Sends submitted work to the completion thread. Dropped on shutdown to end
@@ -430,6 +474,7 @@ impl EncodePipeline {
         }
 
         let free_slots = Arc::new(FreeSlots::new(slots.len()));
+        let buffer_pool = PacketBufferPool::default();
         let (work_tx, work_rx) = std::sync::mpsc::channel::<WorkItem>();
 
         // The completion thread only needs a handle to the device; the Vulkan
@@ -437,10 +482,11 @@ impl EncodePipeline {
         // for fence waits, query reads and host-coherent buffer reads.
         let thread_device = device.clone();
         let thread_free = free_slots.clone();
+        let thread_pool = buffer_pool.clone();
         let completion_thread = std::thread::Builder::new()
             .name("pixelforge-encode-readback".to_string())
             .spawn(move || {
-                run_completion_thread(thread_device, work_rx, thread_free);
+                run_completion_thread(thread_device, work_rx, thread_free, thread_pool);
             })
             .map_err(|source| PixelForgeError::Io {
                 what: "spawning the readback thread",
@@ -452,10 +498,16 @@ impl EncodePipeline {
             current_slot: 0,
             timeline: TimelineChain::new(context)?,
             free_slots,
+            buffer_pool,
             senders: VecDeque::new(),
             work_tx: Some(work_tx),
             completion_thread: Some(completion_thread),
         })
+    }
+
+    /// Shared handle to this pipeline's recycled readback buffer pool.
+    pub(crate) fn buffer_pool(&self) -> PacketBufferPool {
+        self.buffer_pool.clone()
     }
 
     /// The slot of the frame being encoded, see [`Self::begin_encode`].
@@ -740,6 +792,7 @@ fn run_completion_thread(
     device: ash::Device,
     work_rx: Receiver<WorkItem>,
     free_slots: Arc<FreeSlots>,
+    buffer_pool: PacketBufferPool,
 ) {
     // The bitstream of the encodes that go in front of the next packet.
     let mut carried: Option<Result<Vec<u8>>> = None;
@@ -753,7 +806,10 @@ fn run_completion_thread(
         };
         // Start the packet from any codec header, then read the encoded bitstream
         // straight onto it — a single copy out of the mapped buffer.
-        let mut data = work.metadata.header.unwrap_or_default();
+        let mut data = buffer_pool.take();
+        if let Some(header) = work.metadata.header {
+            data.extend_from_slice(&header);
+        }
         let mut result = Ok(());
         if matches!(deliver, Deliver::Packet(_)) {
             match carried.take() {
@@ -822,5 +878,34 @@ fn run_completion_thread(
         // receiver (future cancelled) makes the send a no-op, which is fine.
         let _ = result_tx.send(packet);
         free_slots.put_back(work.slot_index);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_buffer_pool_reuses_and_bounds_buffers() {
+        let pool = PacketBufferPool::default();
+        assert!(pool.take().is_empty());
+
+        let mut buf = Vec::with_capacity(256 * 1024);
+        buf.extend_from_slice(&[1, 2, 3, 4]);
+        pool.recycle(buf);
+        assert_eq!(pool.len(), 1);
+
+        let reused = pool.take();
+        assert!(reused.is_empty());
+        assert!(reused.capacity() >= 256 * 1024);
+        assert_eq!(pool.len(), 0);
+
+        // Oversized and zero-capacity buffers are ignored; count is bounded.
+        pool.recycle(Vec::new());
+        pool.recycle(Vec::with_capacity(MAX_POOLED_CAPACITY + 1));
+        for _ in 0..MAX_POOLED_BUFFERS + 3 {
+            pool.recycle(Vec::with_capacity(1024));
+        }
+        assert_eq!(pool.len(), MAX_POOLED_BUFFERS);
     }
 }

@@ -868,6 +868,7 @@ async fn run_packet_consumer(
 	mut fec_feedback_rx: watch::Receiver<FrameFecStatus>,
 	authorization_rx: crate::session::AuthorizationReceiver,
 	parity_level: Arc<std::sync::atomic::AtomicU8>,
+	packet_buffer_pool: Option<pixelforge::PacketBufferPool>,
 ) -> Result<(), String> {
 	let mut failures = FailurePolicy::default();
 	let mut logged_padding = false;
@@ -1086,6 +1087,9 @@ async fn run_packet_consumer(
 			rtp_timestamp,
 			latency_100us,
 		);
+		if let Some(pool) = &packet_buffer_pool {
+			pool.recycle(packet.data);
+		}
 		let mut shards = match packetized {
 			Ok(shards) => shards,
 			// Drop just this frame rather than tearing down the session: the
@@ -2637,6 +2641,7 @@ impl VideoPipelineInner {
 			let fec_feedback_rx = self.fec_feedback_rx.clone();
 			let authorization_rx = self.authorization_rx.clone();
 			let in_flight = in_flight.clone();
+			let packet_buffer_pool = encoder.packet_buffer_pool();
 			// Dedicated OS thread so CPU-bound packetization/FEC never blocks a
 			// Tokio worker or invokes `block_in_place` (which spawns extra workers).
 			run_packet_consumer(
@@ -2651,6 +2656,7 @@ impl VideoPipelineInner {
 				fec_feedback_rx,
 				authorization_rx,
 				parity_level,
+				packet_buffer_pool,
 			)
 		})?;
 
@@ -3219,27 +3225,127 @@ impl VideoPipelineInner {
 					},
 				};
 				let slot_wait = t_slot.elapsed();
-				let converted = input_converter
-					.convert(
+
+				// Forward HDR mode state changes to the control stream before
+				// submitting the encode, so a metadata-triggered IDR request
+				// takes effect on this frame even when encode chains directly
+				// onto the converter's GPU timeline semaphore.
+				let mut metadata_key_frame = false;
+				let hdr_metadata_snapshot = if ctx.format.hdr {
+					let hdr_enabled = encoder_color_desc.is_some_and(|desc| desc.is_hdr());
+					let new_state = HdrModeState {
+						enabled: hdr_enabled,
+						metadata: frame.hdr_metadata,
+					};
+					// Metadata-only changes keep the PQ color description, so
+					// nothing else makes the next frame a key frame carrying it.
+					if hdr_enabled {
+						let changed = last_hdr_state.enabled && new_state.metadata != last_hdr_state.metadata;
+						if metadata_refresh.due(changed, t2_imported) {
+							tracing::debug!("HDR metadata changed; encoding a key frame to carry it");
+							encoder.request_idr();
+							pending_idr = true;
+							metadata_key_frame = true;
+						}
+					} else {
+						metadata_refresh.cancel();
+					}
+					if new_state != last_hdr_state {
+						if new_state.enabled {
+							match new_state.metadata {
+								Some(m) => tracing::info!(
+									max_cll = ?m.max_cll,
+									max_fall = ?m.max_fall,
+									mastering_peak_nits = ?m.mastering.map(|d| d.max_luminance / 10_000),
+									"Content switched to HDR (BT.2020/PQ)"
+								),
+								None => tracing::info!("Content switched to HDR (BT.2020/PQ)"),
+							}
+						} else {
+							tracing::info!("Content switched to SDR (sRGB)");
+						}
+						last_hdr_state = new_state.clone();
+						let _ = hdr_metadata_tx.send(new_state);
+					}
+					last_hdr_state.metadata
+				} else {
+					last_hdr_state.metadata
+				};
+
+				// Chain Vulkan Video encode directly onto the converter's
+				// timeline semaphore so VCN starts as soon as compute finishes
+				// on the GPU, then wait for conversion's fence immediately to
+				// release the source DMA-BUF and drop its import without extra
+				// buffer hold time or implicit-sync stalls.
+				let encoded_order = encoder.next_display_order();
+				let (converted, encode_result, convert_dur, submit_dur, t_submitted) = if encoder.supports_gpu_chain() {
+					let t_conv_start = std::time::Instant::now();
+					match input_converter.submit_convert(
 						&source_import,
 						import_vk_format,
 						true,
 						frame.scale_to_stream,
 						&layers,
 						target,
+					) {
+						Ok(convert_done) => {
+							let t_sub_start = std::time::Instant::now();
+							let encode_result = encoder.encode_after(target, &[convert_done]);
+							let t_sub_end = std::time::Instant::now();
+							// Always wait on the converter's fence before touching
+							// `source_import`, `layer_imports`, or `frame.consumed`.
+							let finished = input_converter
+								.finish_convert()
+								.map(|outcome| {
+									convert_window.record(outcome.gpu_ns, frame.has_overlays());
+								})
+								.map_err(conversion_error);
+							let t_conv_end = std::time::Instant::now();
+							let submit_dur = t_sub_end.duration_since(t_sub_start);
+							let convert_dur = t_conv_end.duration_since(t_conv_start).saturating_sub(submit_dur);
+							(finished, Some(encode_result), convert_dur, submit_dur, t_conv_end)
+						},
+						Err(e) => (
+							Err(conversion_error(e)),
+							None,
+							t_conv_start.elapsed(),
+							std::time::Duration::ZERO,
+							std::time::Instant::now(),
+						),
+					}
+				} else {
+					let t_conv_start = std::time::Instant::now();
+					let converted = input_converter
+						.convert(
+							&source_import,
+							import_vk_format,
+							true,
+							frame.scale_to_stream,
+							&layers,
+							target,
+						)
+						.map(|outcome| {
+							convert_window.record(outcome.gpu_ns, frame.has_overlays());
+						})
+						.map_err(conversion_error);
+					let t_conv_end = std::time::Instant::now();
+					(
+						converted,
+						None,
+						t_conv_end.duration_since(t_conv_start),
+						std::time::Duration::ZERO,
+						t_conv_end,
 					)
-					.map(|outcome| {
-						convert_window.record(outcome.gpu_ns, frame.has_overlays());
-					})
-					.map_err(conversion_error);
+				};
 
 				if converted.is_err() {
 					last_output = false;
 				}
 				if let Err(e) = converted {
-					// The converter submits the conversion and waits for its fence; an
-					// error may follow a submission whose reads are still pending.
-					// Establish completion before the compositor may reuse the source.
+					// If an encode was chained onto a failed/stalled conversion,
+					// drop its future here and establish GPU completion before
+					// releasing the source buffer.
+					drop(encode_result);
 					let failure = if e.device_lost() {
 						EncodeFailure::new(
 							EncodeStage::Convert,
@@ -3293,57 +3399,16 @@ impl VideoPipelineInner {
 				drop(layer_imports);
 				drop(source_import);
 
-				// Forward HDR mode state changes to the control stream.
-				// In HDR sessions, `enabled` reflects whether the current
-				// frame is encoded as BT.2020+PQ (true) or sRGB (false).
-				let mut metadata_key_frame = false;
-				if ctx.format.hdr {
-					let hdr_enabled = encoder_color_desc.is_some_and(|desc| desc.is_hdr());
-					let new_state = HdrModeState {
-						enabled: hdr_enabled,
-						metadata: frame.hdr_metadata,
-					};
-					// Metadata-only changes keep the PQ color description, so
-					// nothing else makes the next frame a key frame carrying it.
-					if hdr_enabled {
-						let changed = last_hdr_state.enabled && new_state.metadata != last_hdr_state.metadata;
-						if metadata_refresh.due(changed, t2_imported) {
-							tracing::debug!("HDR metadata changed; encoding a key frame to carry it");
-							encoder.request_idr();
-							pending_idr = true;
-							metadata_key_frame = true;
-						}
-					} else {
-						metadata_refresh.cancel();
-					}
-					if new_state != last_hdr_state {
-						if new_state.enabled {
-							match new_state.metadata {
-								Some(m) => tracing::info!(
-									max_cll = ?m.max_cll,
-									max_fall = ?m.max_fall,
-									mastering_peak_nits = ?m.mastering.map(|d| d.max_luminance / 10_000),
-									"Content switched to HDR (BT.2020/PQ)"
-								),
-								None => tracing::info!("Content switched to HDR (BT.2020/PQ)"),
-							}
-						} else {
-							tracing::info!("Content switched to SDR (sRGB)");
-						}
-						last_hdr_state = new_state.clone();
-						let _ = hdr_metadata_tx.send(new_state);
-					}
-				}
-
-				let t3_converted = std::time::Instant::now();
-
-				// Encode the converted image. This is asynchronous: it submits the
-				// frame without blocking; the encoded packet is produced by the
-				// readback thread and handled by the consumer thread.
-				let encoded_order = encoder.next_display_order();
-				let encode_result = encoder.encode(target);
-
-				let t4_encoded = std::time::Instant::now();
+				// On non-chained backends (VA-API, NVENC), submit now after conversion completed.
+				let (encode_result, submit_dur, t4_encoded) = match encode_result {
+					Some(result) => (result, submit_dur, t_submitted),
+					None => {
+						let t_sub_start = std::time::Instant::now();
+						let result = encoder.encode(target);
+						let t_sub_end = std::time::Instant::now();
+						(result, t_sub_end.duration_since(t_sub_start), t_sub_end)
+					},
+				};
 
 				match encode_result {
 					Ok(future) => {
@@ -3365,14 +3430,14 @@ impl VideoPipelineInner {
 							capture_origin: frame.origin,
 							channel_wait: t1_received.duration_since(frame.created_at),
 							import: t2_imported.duration_since(t1_received),
-							convert: t3_converted.duration_since(t2_imported),
+							convert: convert_dur,
 							slot_wait,
 							outstanding: 0,
-							submit: t4_encoded.duration_since(t3_converted),
+							submit: submit_dur,
 							submitted_at: t4_encoded,
 							inject_hdr,
 							recovers_invalidation,
-							hdr_metadata: last_hdr_state.metadata,
+							hdr_metadata: hdr_metadata_snapshot,
 							buffer_index: frame.buffer_index,
 						};
 						// Count this frame in flight; the consumer decrements when done.
@@ -3568,6 +3633,7 @@ mod tests {
 				)
 				.1,
 				Default::default(),
+				None,
 			));
 			let (applied, mut waiting) = tokio::sync::oneshot::channel();
 			consumer_tx
@@ -3649,6 +3715,7 @@ mod tests {
 			)
 			.1,
 			parity_level.clone(),
+			None,
 		));
 		// Also publish a second stale loss report right before ResetCounters.
 		fec_tx.send_replace(FrameFecStatus {

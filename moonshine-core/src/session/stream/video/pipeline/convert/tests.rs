@@ -2726,12 +2726,14 @@ mod gpu {
 			for &level in &LEVELS[..preceding] {
 				let pixels: Vec<u8> = (0..w * h).flat_map(|_| [level, level, level, 255]).collect();
 				let source = source_image(&context, (w, h), vk::Format::R8G8B8A8_UNORM, &pixels);
-				// The conventional loop's per-frame step.
+				// The conventional loop's per-frame step (timeline-chained GPU handoff).
 				let target = encoder.input_target().unwrap();
-				converter
-					.convert(&source, vk::Format::R8G8B8A8_UNORM, false, false, &[None, None], target)
+				let done = converter
+					.submit_convert(&source, vk::Format::R8G8B8A8_UNORM, false, false, &[None, None], target)
 					.unwrap();
-				stream.extend(block_on(encoder.encode(target).unwrap()).unwrap().data);
+				let future = encoder.encode_after(target, &[done]).unwrap();
+				converter.finish_convert().unwrap();
+				stream.extend(block_on(future).unwrap().data);
 			}
 			// Static scene: two recovery keyframes in a row, no new conversion.
 			for _ in 0..2 {

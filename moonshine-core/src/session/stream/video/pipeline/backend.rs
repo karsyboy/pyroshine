@@ -231,8 +231,13 @@ impl VulkanEncoder {
 		Ok(Target::encoder_input_slot(slot))
 	}
 
-	/// Encode the slot `target` names, which the caller converted into.
-	fn encode(&mut self, target: Target) -> Result<PacketFuture, EncodeError> {
+	/// Encode the slot `target` names, waiting on `waits` on the GPU before
+	/// VCN reads the slot.
+	fn encode_after(
+		&mut self,
+		target: Target,
+		waits: &[pixelforge::TimelinePoint],
+	) -> Result<PacketFuture, EncodeError> {
 		let Target::Image { image, .. } = target else {
 			return Err(EncodeError::native("Vulkan Video encodes from its own input images"));
 		};
@@ -243,12 +248,19 @@ impl VulkanEncoder {
 		if slot.image() != image {
 			return Err(EncodeError::native("the frame was converted into another input slot"));
 		}
-		// The conversion completed on the CPU before this call, so the encode
-		// waits for nothing on the GPU.
+		let mut frame = Frame::input(slot);
+		if !waits.is_empty() {
+			frame = frame.wait(waits);
+		}
 		self.encoder
-			.submit(Frame::input(slot))
+			.submit(frame)
 			.map(PacketFuture::Vulkan)
 			.map_err(EncodeError::Vulkan)
+	}
+
+	/// Encode the slot `target` names, which the caller converted into.
+	fn encode(&mut self, target: Target) -> Result<PacketFuture, EncodeError> {
+		self.encode_after(target, &[])
 	}
 }
 
@@ -331,6 +343,35 @@ impl ConventionalEncoder {
 				.map_err(EncodeError::Vulkan),
 			Self::Vaapi(encoder) => encoder.set_color_description(description),
 			Self::Nvenc(encoder) => encoder.set_color_description(description),
+		}
+	}
+
+	/// Whether this backend can chain an encode directly onto the converter's
+	/// Vulkan timeline semaphore without a CPU fence round-trip in between.
+	pub(crate) fn supports_gpu_chain(&self) -> bool {
+		matches!(self, Self::Vulkan(_))
+	}
+
+	/// Shared readback buffer pool when backed by Pixelforge, so the packet
+	/// consumer can return consumed `Vec<u8>` buffers for reuse.
+	pub(crate) fn packet_buffer_pool(&self) -> Option<pixelforge::PacketBufferPool> {
+		match self {
+			Self::Vulkan(encoder) => Some(encoder.packet_buffer_pool()),
+			Self::Vaapi(_) | Self::Nvenc(_) => None,
+		}
+	}
+
+	/// Submit `target` waiting on `waits` on the GPU (Vulkan Video), or fall
+	/// back to immediate submission on native backends.
+	pub(crate) fn encode_after(
+		&mut self,
+		target: Target,
+		waits: &[pixelforge::TimelinePoint],
+	) -> Result<PacketFuture, EncodeError> {
+		match self {
+			Self::Vulkan(encoder) => encoder.encode_after(target, waits),
+			Self::Vaapi(encoder) => encoder.encode(target),
+			Self::Nvenc(encoder) => encoder.encode(target),
 		}
 	}
 
