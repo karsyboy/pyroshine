@@ -54,6 +54,13 @@ pub(crate) const BURST_SHARE_PERCENT: u64 = 80;
 /// downstream hops.
 pub(crate) const CONVENTIONAL_BURST_MULTIPLIER: u64 = 4;
 
+/// Lowest burst rate for conventional codecs before the link cap. At low
+/// bitrates 4x the bitrate would spread a keyframe over several frame
+/// intervals (a 300 KB IDR at 10 Mb/s takes 60 ms at 40 Mb/s) and queue later
+/// frames behind it; 100 Mb/s sends it in about 24 ms while still bounding the
+/// burst far below NIC line rate.
+pub(crate) const CONVENTIONAL_BURST_FLOOR_BPS: u64 = 100_000_000;
+
 /// The slower of the known physical links in Mb/s; 0 when neither is known.
 pub(crate) fn path_link_mbps(host_mbps: u64, client_mbps: u64) -> u64 {
 	match (host_mbps, client_mbps) {
@@ -84,11 +91,16 @@ pub(crate) fn burst_bps(pacing_link_mbps: u64) -> u64 {
 /// Burst transmit rate in bits per second for conventional inter-frame codecs
 /// (H.264, HEVC, AV1).
 ///
-/// Scales with the negotiated stream bitrate (`CONVENTIONAL_BURST_MULTIPLIER`x)
-/// and, when a physical Ethernet speed is known, never exceeds its safe burst
+/// Scales with the negotiated stream bitrate (`CONVENTIONAL_BURST_MULTIPLIER`x,
+/// at least `CONVENTIONAL_BURST_FLOOR_BPS`) and, when a physical Ethernet speed is known, never exceeds its safe burst
 /// share (`BURST_SHARE_PERCENT`, 80%).
 pub(crate) fn conventional_burst_bps(bitrate_bps: u64, path_link_mbps: u64) -> u64 {
-	let target = bitrate_bps.saturating_mul(CONVENTIONAL_BURST_MULTIPLIER);
+	if bitrate_bps == 0 {
+		return 0;
+	}
+	let target = bitrate_bps
+		.saturating_mul(CONVENTIONAL_BURST_MULTIPLIER)
+		.max(CONVENTIONAL_BURST_FLOOR_BPS);
 	let link_cap = burst_bps(path_link_mbps);
 	if link_cap > 0 { target.min(link_cap) } else { target }
 }
@@ -246,7 +258,11 @@ mod tests {
 	fn conventional_burst_scales_with_bitrate_and_respects_link_cap() {
 		// Unknown link: 4x bitrate.
 		assert_eq!(conventional_burst_bps(111_904_000, 0), 447_616_000);
-		assert_eq!(conventional_burst_bps(20_000_000, 0), 80_000_000);
+		assert_eq!(conventional_burst_bps(30_000_000, 0), 120_000_000);
+		// Low bitrates keep the floor so a keyframe is not spread over many frames.
+		assert_eq!(conventional_burst_bps(10_000_000, 0), 100_000_000);
+		// The link cap still wins over the floor on a slow link.
+		assert_eq!(conventional_burst_bps(10_000_000, 100), 80_000_000);
 		// 2.5 GbE link (2 Gb/s burst share) leaves 112 Mb/s at 4x (448 Mb/s).
 		assert_eq!(conventional_burst_bps(111_904_000, 2_500), 447_616_000);
 		// 1 GbE link (800 Mb/s burst share) caps a 250 Mb/s stream below line rate.
