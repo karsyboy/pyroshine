@@ -14,6 +14,8 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+## [v0.25.0] - 2026-12-14
+
 ### Added
 
 - **Opus encoder complexity is configurable.** `[stream.audio] opus_complexity` (0 to 10, default 10) trades audio encoding CPU for quality; lower values use less host CPU. See [Configuration](CONFIGURATION.md). Contributed by [@mjc](https://github.com/mjc).
