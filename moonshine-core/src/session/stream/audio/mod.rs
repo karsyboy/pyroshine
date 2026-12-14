@@ -542,7 +542,13 @@ pub(crate) struct DirectAudioTarget {
 	/// that have not yet been drained by the packet handler. While non-zero,
 	/// subsequent packets also route through the channel to preserve send order.
 	queued_backlog: std::sync::atomic::AtomicUsize,
+	/// When a send error was last logged. A dead route fails every packet
+	/// (about 250 a second with FEC), so failures are logged at most every
+	/// [`SEND_ERROR_LOG_INTERVAL`].
+	last_send_error: std::sync::Mutex<Option<Instant>>,
 }
+
+const SEND_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DirectSendOutcome {
@@ -567,6 +573,7 @@ impl DirectAudioTarget {
 			endpoint: std::sync::Mutex::new(None),
 			active_generation: std::sync::atomic::AtomicU64::new(0),
 			queued_backlog: std::sync::atomic::AtomicUsize::new(0),
+			last_send_error: std::sync::Mutex::new(None),
 		})
 	}
 
@@ -643,7 +650,12 @@ impl DirectAudioTarget {
 				DirectSendOutcome::FallbackChannel
 			},
 			Err(e) => {
-				tracing::warn!("Failed to send packet to client: {e}");
+				drop(endpoint);
+				let mut last = self.last_send_error.lock().unwrap();
+				if last.is_none_or(|last| last.elapsed() >= SEND_ERROR_LOG_INTERVAL) {
+					*last = Some(Instant::now());
+					tracing::warn!("Failed to send packet to client: {e}");
+				}
 				DirectSendOutcome::Sent
 			},
 		}

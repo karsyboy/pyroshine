@@ -109,9 +109,9 @@ fn memory(value: &str) -> Option<u64> {
 	Some(amount.saturating_mul(unit))
 }
 
-/// Full `/proc/<pid>/fd` scans run on first sight of a PID, whenever a cached
-/// descriptor disappears or stops reporting DRM fdinfo, and every
-/// `FD_RESCAN_INTERVAL` samples so a long-lived process opening a new DRM
+/// Full `/proc/<pid>/fd` scans run on first sight of a PID, while it has no
+/// DRM descriptors, whenever a cached descriptor disappears or stops reporting
+/// DRM fdinfo, and every `FD_RESCAN_INTERVAL` samples so a long-lived process opening a new DRM
 /// device later is still discovered without scanning thousands of non-DRM FDs
 /// on every sample.
 const FD_RESCAN_INTERVAL: u8 = 10;
@@ -179,13 +179,13 @@ impl Tracker {
 	}
 
 	fn read_pid_entries(&mut self, proc_root: &str, pid: u32) -> Vec<Entry> {
+		// A process without DRM files is scanned again on every sample: a game
+		// often opens its device only after its PID is first seen.
 		if let Some(cached) = self.pid_fds.get_mut(&pid)
 			&& cached.age < FD_RESCAN_INTERVAL
+			&& !cached.fds.is_empty()
 		{
 			cached.age = cached.age.saturating_add(1);
-			if cached.fds.is_empty() {
-				return Vec::new();
-			}
 			let mut entries = Vec::with_capacity(cached.fds.len());
 			let mut valid = true;
 			for &fd in &cached.fds {
@@ -505,6 +505,20 @@ mod tests {
 		let rescanned = tracker.sample_from(root.path(), &groups, Some(Duration::from_secs(1)));
 		assert_eq!(rescanned.len(), 1);
 		assert_eq!(tracker.pid_fds[&42].fds, vec![9]);
+
+		// A process that opens its first DRM device later is found on the next sample.
+		let late = root.path().join("43");
+		std::fs::create_dir_all(late.join("fd")).unwrap();
+		std::fs::create_dir_all(late.join("fdinfo")).unwrap();
+		let late_groups = [ProcessGroup {
+			role: "application",
+			label: "Late".into(),
+			pids: vec![43],
+		}];
+		assert!(tracker.sample_from(root.path(), &late_groups, None).is_empty());
+		symlink("/dev/dri/renderD128", late.join("fd/3")).unwrap();
+		std::fs::write(late.join("fdinfo/3"), AMDGPU).unwrap();
+		assert_eq!(tracker.sample_from(root.path(), &late_groups, None).len(), 1);
 
 		// Exited PID is pruned from the descriptor cache.
 		let empty = tracker.sample_from(root.path(), &[], Some(Duration::from_secs(1)));

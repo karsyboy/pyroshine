@@ -34,7 +34,8 @@ pub(crate) const DRAIN_PERIOD: Duration = Duration::from_millis(250);
 /// Length of one published summary.
 pub(crate) const WINDOW: Duration = Duration::from_secs(1);
 /// Sample the capture GPU every N windows when no UI or D-Bus subscriber is
-/// watching live telemetry. Observed streams sample every window (1 s).
+/// watching live telemetry; the windows in between repeat the last reading.
+/// Observed streams sample every window (1 s).
 pub(crate) const IDLE_GPU_SAMPLE_STRIDE: u32 = 5;
 /// A frame time differing from the previous one by more than this is uneven.
 const UNEVEN_STEP_US: f64 = 2_000.0;
@@ -525,6 +526,7 @@ pub(crate) async fn aggregate(
 	let mut drain = tokio::time::interval(DRAIN_PERIOD);
 	drain.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 	let mut idle_windows = 0u32;
+	let mut last_gpu = None;
 	loop {
 		tokio::select! {
 			_ = drain.tick() => {},
@@ -558,7 +560,14 @@ pub(crate) async fn aggregate(
 				idle_windows = (idle_windows + 1) % IDLE_GPU_SAMPLE_STRIDE;
 				due
 			};
-			let gpu = if sample_now { sample_gpu(&mut gpu).await } else { None };
+			// Between idle samples the last reading stands in, so published
+			// stats (GetStats, diagnostics, history) keep their GPU fields.
+			let gpu = if sample_now {
+				last_gpu = sample_gpu(&mut gpu).await;
+				last_gpu.clone()
+			} else {
+				last_gpu.clone()
+			};
 			let reading = counters.take();
 			let stats = window.finish(now, epoch, &target, gpu, reading.since(&previous));
 			previous = reading;
