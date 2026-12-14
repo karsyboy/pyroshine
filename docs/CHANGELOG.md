@@ -14,6 +14,10 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Changed
+
+- **PyroWave uses the protocol values upstream Moonlight reserved for it.** `/serverinfo` advertises PyroWave with upstream moonlight-common-c's `ServerCodecModeSupport` bits (`0x08000000` 4:2:0, `0x10000000` 4:4:4, `0x20000000` HDR10 4:2:0, `0x40000000` HDR10 4:4:4), and DESCRIBE asks clients for `bitStreamFormat` 100 (`x-ss-pyrowave.announceFormat`). Pyrolight 6.2.15 and earlier, Nightjar and Nonary-derived clients keep working: the legacy bits are still advertised, ANNOUNCE still accepts 16 and 3, and upstream's bits are sent only when older Pyrolight reads them correctly (every PyroWave profile available, or 4:2:0 alone); otherwise only the legacy bits are sent. See [PyroWave capability bits](PYROWAVE.md#capability-and-negotiation-extension).
+
 ## [v0.24.2] - 2026-12-13
 
 ### Added

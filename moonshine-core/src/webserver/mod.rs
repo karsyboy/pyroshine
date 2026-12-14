@@ -710,10 +710,10 @@ impl Webserver {
 		response += &format!("<mac>{}</mac>", mac_address.unwrap_or("".to_string()));
 		response += "<MaxLumaPixelsHEVC>1869449984</MaxLumaPixelsHEVC>"; // TODO: Check if HEVC is supported, set this to 0 if it is not.
 		response += &format!("<LocalIP>{}</LocalIP>", escape_xml(local_ip));
-		// PyroWave's current bits, plus its legacy bits (and the record HDR444
-		// alias) for clients from before the 2026-11 move.
-		let server_codec_mode_support =
-			self.supported_codecs | crate::healthcheck::legacy_pyrowave_modes(self.supported_codecs);
+		// PyroWave's bits as upstream moonlight-common-c reserves them, where
+		// older Pyrolight reads them correctly, plus the legacy bits (and the
+		// record HDR444 alias); see `advertised_pyrowave_modes`.
+		let server_codec_mode_support = crate::healthcheck::server_codec_mode_support(self.supported_codecs);
 		response += &format!(
 			"<ServerCodecModeSupport>{}</ServerCodecModeSupport>",
 			server_codec_mode_support

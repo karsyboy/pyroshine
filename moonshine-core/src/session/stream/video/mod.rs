@@ -34,8 +34,8 @@ mod shard_batch;
 pub use fec::FecMode;
 use fec::FrameFecStatus;
 pub use format::{
-	BitDepth, ChromaFormat, ColorPrimaries, ColorRange, MatrixCoefficients, NegotiatedVideoFormat, TransferFunction,
-	VideoChromaSampling, VideoCodec, VideoDynamicRange, VideoFormat,
+	BitDepth, ChromaFormat, ColorPrimaries, ColorRange, MatrixCoefficients, NegotiatedVideoFormat,
+	PYROWAVE_BITSTREAM_FORMAT, TransferFunction, VideoChromaSampling, VideoCodec, VideoDynamicRange, VideoFormat,
 };
 use gso_socket::duration_micros_u64;
 pub(crate) use gso_socket::{FramePacing, UdpGsoSocket};

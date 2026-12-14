@@ -1,6 +1,6 @@
 use crate::session::stream::video::pyrowave_protocol::{
-	BITSTREAM_ID, FEC_BLOCKS_ATTRIBUTE, FecBlockLayout, LINK_MBPS_ATTRIBUTE, LINK_MBPS_OFFER, PyroWaveDialect,
-	record_client_follows_hdr_mode,
+	ANNOUNCE_FORMAT_ATTRIBUTE, BITSTREAM_ID, FEC_BLOCKS_ATTRIBUTE, FecBlockLayout, LINK_MBPS_ATTRIBUTE,
+	LINK_MBPS_OFFER, PyroWaveDialect, record_client_follows_hdr_mode,
 };
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
@@ -38,7 +38,9 @@ use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::VideoStreamConfig;
 use crate::session::stream::video::VideoStreamContext;
-use crate::session::stream::video::{BitDepth, ColorRange, NegotiatedVideoFormat, VideoChromaSampling, VideoCodec};
+use crate::session::stream::video::{
+	BitDepth, ColorRange, NegotiatedVideoFormat, PYROWAVE_BITSTREAM_FORMAT, VideoChromaSampling, VideoCodec,
+};
 
 mod secure;
 
@@ -244,6 +246,9 @@ impl RtspServer {
 		if self.supported_codecs & CODEC_PYROWAVE_MASK != 0 {
 			result.push_str("a=x-ss-pyrowave.version:1\r\na=rtpmap:99 PYROWAVE/90000\r\n");
 			result.push_str(&format!("a=x-ss-pyrowave.bitstream:{BITSTREAM_ID}\r\na=x-ss-pyrowave.dialects:native-wire-v1 record-framed\r\na=x-ss-pyrowave.profiles:{}\r\n", pyrowave_profiles(self.supported_codecs)));
+			result.push_str(&format!(
+				"a={ANNOUNCE_FORMAT_ATTRIBUTE}:{PYROWAVE_BITSTREAM_FORMAT}\r\n"
+			));
 			result.push_str(&format!(
 				"a={FEC_BLOCKS_ATTRIBUTE}:{}\r\n",
 				FecBlockLayout::EXTENDED_VALUE
@@ -526,6 +531,9 @@ impl RtspServer {
 				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
 			},
 		};
+		// Which PyroWave value arrived (100, 16 or 3) shows which clients still
+		// need the older ones.
+		let bit_stream_format = video_format;
 		let video_format = match VideoFormat::try_from(video_format) {
 			Ok(video_format) => video_format,
 			Err(()) => {
@@ -694,6 +702,7 @@ impl RtspServer {
 			pyrowave_sdr_as_sdr,
 			fec_max_blocks = fec_layout.max_blocks(),
 			pyrowave_bitstream = BITSTREAM_ID,
+			bit_stream_format,
 			packet_size,
 			"Selected video mode"
 		);
@@ -1171,7 +1180,7 @@ fn rtsp_response(
 		.build(Vec::new())
 }
 
-fn pyrowave_profiles(capabilities: u32) -> String {
+pub(crate) fn pyrowave_profiles(capabilities: u32) -> String {
 	let mut profiles = Vec::new();
 	for (bit, sdr, hdr) in [
 		(CODEC_PYROWAVE, "420-sdr8", "420-hdr10"),
@@ -1499,6 +1508,50 @@ mod tests {
 				overrides.push(("x-nv-video[0].encoderCscMode", csc));
 				let (status, body) = announce(&server, &grant, sdp(&overrides)).await;
 				assert_eq!(status, 500, "encoderCscMode {csc}: {body}");
+			}
+			shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+		}
+
+		/// DESCRIBE asks PyroWave clients for upstream's `bitStreamFormat`
+		/// 100; ANNOUNCE also takes older Pyrolight's 16 and the legacy 3, in
+		/// either dialect, with chroma and HDR from their own attributes.
+		#[tokio::test]
+		async fn pyrowave_announce_accepts_upstream_fork_and_legacy_formats() {
+			use crate::healthcheck::{CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR};
+			let shutdown = ShutdownManager::new();
+			let manager = SessionManager::for_test(shutdown.clone());
+			let grant = manager.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
+			let mut server = RtspServer::for_test(manager, RtspLimits::default());
+			assert_eq!(server.description().matches(ANNOUNCE_FORMAT_ATTRIBUTE).count(), 0);
+			server.supported_codecs = CODEC_PYROWAVE | CODEC_PYROWAVE_444 | CODEC_PYROWAVE_HDR;
+			let description = server.description();
+			assert_eq!(description.matches(ANNOUNCE_FORMAT_ATTRIBUTE).count(), 1);
+			assert!(description.contains("a=x-ss-pyrowave.announceFormat:100\r\n"));
+
+			for fixture in [
+				include_str!("../tests/protocol/native-announce.sdp"),
+				include_str!("../tests/protocol/nonary-announce.sdp"),
+				include_str!("../tests/protocol/nightjar-announce.sdp"),
+			] {
+				let attributes: Vec<(&str, &str)> = fixture
+					.lines()
+					.filter_map(|line| line.strip_prefix("a=")?.split_once(':'))
+					.collect();
+				for format in ["100", "16", "3"] {
+					for (chroma, range) in [("0", "0"), ("1", "0"), ("0", "1"), ("1", "1")] {
+						let mut overrides = attributes.clone();
+						overrides.push(("x-nv-vqos[0].bitStreamFormat", format));
+						overrides.push(("x-ss-video[0].chromaSamplingType", chroma));
+						overrides.push(("x-nv-video[0].dynamicRangeMode", range));
+						// 500: negotiation passed and reached the test manager.
+						let (status, body) = announce(&server, &grant, sdp(&overrides)).await;
+						assert_eq!(status, 500, "{format} {chroma} {range}: {body}\n{fixture}");
+					}
+				}
+				// Values upstream keeps for itself are no PyroWave.
+				let mut overrides = attributes.clone();
+				overrides.push(("x-nv-vqos[0].bitStreamFormat", "5"));
+				assert_eq!(announce(&server, &grant, sdp(&overrides)).await.0, 400);
 			}
 			shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 		}

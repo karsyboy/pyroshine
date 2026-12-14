@@ -41,6 +41,12 @@ impl PyroWaveDialect {
 		Err("Unsupported PyroWave protocol dialect; native requires version 1, records require feature bit 1")
 	}
 }
+/// DESCRIBE attribute naming the `x-nv-vqos[0].bitStreamFormat` value a
+/// client should send for PyroWave: upstream's reservation,
+/// [`PYROWAVE_BITSTREAM_FORMAT`](super::format::PYROWAVE_BITSTREAM_FORMAT).
+/// Clients that do not know it send 16 or 3, which ANNOUNCE still accepts.
+/// The name avoids the `bitstream` prefix, which other parsers match loosely.
+pub const ANNOUNCE_FORMAT_ATTRIBUTE: &str = "x-ss-pyrowave.announceFormat";
 /// SDP attribute of the extended FEC block layout. The host advertises the
 /// layout it supports in DESCRIBE; a client that implements it echoes the
 /// same value in ANNOUNCE, and only then does the host use it.
