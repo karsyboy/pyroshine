@@ -3345,7 +3345,15 @@ impl VideoPipelineInner {
 					// If an encode was chained onto a failed/stalled conversion,
 					// drop its future here and establish GPU completion before
 					// releasing the source buffer.
+					let chained_encode = matches!(encode_result, Some(Ok(_)));
 					drop(encode_result);
+					// The chained encode still runs and becomes the encoder's
+					// reference picture, but its packet is discarded: the next
+					// frames would predict from a picture the client never got.
+					if chained_encode {
+						encoder.request_idr();
+						pending_idr = true;
+					}
 					let failure = if e.device_lost() {
 						EncodeFailure::new(
 							EncodeStage::Convert,
