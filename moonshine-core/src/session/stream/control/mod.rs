@@ -661,9 +661,6 @@ async fn adopt_current_generation(
 	feedback_tx: &mut mpsc::Sender<FeedbackCommand>,
 	feedback_rx: &mut mpsc::Receiver<FeedbackCommand>,
 ) -> Result<(), ()> {
-	if !authorization_rx.has_changed().unwrap_or(false) {
-		return Ok(());
-	}
 	let (generation, endpoint) = {
 		let authorization = authorization_rx.borrow_and_update();
 		(authorization.generation(), authorization.browser().cloned())
@@ -686,11 +683,16 @@ async fn adopt_current_generation(
 	if had_owner {
 		input.reset().await?;
 	}
+	let mut disconnected = false;
 	for peer_id in stale_peers {
 		tracing::info!(%peer_id, "Disconnecting control peer of a replaced launch/resume generation");
 		if let Some(peer) = host.peer_mut(peer_id) {
 			peer.disconnect(0);
+			disconnected = true;
 		}
+	}
+	if disconnected {
+		let _ = host.flush().await;
 	}
 	Ok(())
 }
@@ -847,6 +849,7 @@ async fn run_control_loop(
 
 		// Forward all queued feedback (bounded by the channel), so producers that
 		// coalesce on a full channel catch up within one pass.
+		let mut sent_outgoing = false;
 		while let Ok(command) = feedback_rx.try_recv() {
 			if let Some(browser) = &browser {
 				browser.endpoint.send_event(BrowserEvent::Feedback(command.as_packet()));
@@ -859,6 +862,10 @@ async fn run_control_loop(
 			let payload = command.as_packet();
 			let keys = context.keys_rx.borrow().clone();
 			send_to_peer(&mut host, peer_id, &keys, &mut cipher, &payload, "feedback");
+			sent_outgoing = true;
+		}
+		if sent_outgoing {
+			let _ = host.flush().await;
 		}
 
 		// A browser's commands must not wait for the ENet poll. While a browser owns the session,
@@ -894,17 +901,70 @@ async fn run_control_loop(
 			}
 			Duration::from_millis(1)
 		} else if peers.active().is_some() {
-			Duration::from_millis(10)
+			// Feedback, authorization, HDR metadata and shutdown all wake the
+			// `select!` below immediately, so ENet only needs periodic service
+			// for keepalive pings (500 ms) and reliable retransmits.
+			Duration::from_millis(100)
 		} else {
 			// No active peer to send feedback/HDR updates to; incoming UDP
 			// connections still wake `recv_from` immediately.
-			Duration::from_millis(50)
+			Duration::from_millis(250)
 		};
 
-		let event = host
-			.service(service_timeout)
-			.await
-			.map_err(|e| tracing::error!("Failure in enet host: {e}"));
+		let event = if browser.is_some() {
+			host.service(service_timeout)
+				.await
+				.map_err(|e| tracing::error!("Failure in enet host: {e}"))
+		} else {
+			tokio::select! {
+				biased;
+				_ = stop_session_manager.wait_shutdown_triggered() => break,
+				Ok(()) = authorization_rx.changed() => {
+					if adopt_current_generation(
+						&mut host,
+						&mut peers,
+						&mut browser,
+						&mut authorization_rx,
+						&mut input_handler,
+						&mut feedback_tx,
+						&mut feedback_rx,
+					)
+					.await
+					.is_err()
+					{
+						break;
+					}
+					continue;
+				},
+				Some(command) = feedback_rx.recv() => {
+					if let Some(peer_id) = peers.active() {
+						let keys = context.keys_rx.borrow().clone();
+						tracing::debug!("Sending control feedback command: {command:?}");
+						let payload = command.as_packet();
+						send_to_peer(&mut host, peer_id, &keys, &mut cipher, &payload, "feedback");
+						while let Ok(more) = feedback_rx.try_recv() {
+							tracing::debug!("Sending control feedback command: {more:?}");
+							let payload = more.as_packet();
+							send_to_peer(&mut host, peer_id, &keys, &mut cipher, &payload, "feedback");
+						}
+						let _ = host.flush().await;
+					}
+					continue;
+				},
+				Ok(()) = hdr_metadata_rx.changed(), if peers.active().is_some() => {
+					if let Some(peer_id) = peers.active() {
+						let state = hdr_metadata_rx.borrow_and_update().clone();
+						let keys = context.keys_rx.borrow().clone();
+						send_hdr_state(&mut host, peer_id, &state, &keys, &mut cipher, "metadata update");
+						let _ = host.flush().await;
+					}
+					continue;
+				},
+				res = host.service(service_timeout) => {
+					res.map_err(|e| tracing::error!("Failure in enet host: {e}"))
+				}
+			}
+		};
 		// A launch/resume may have completed while servicing; never attribute an
 		// event from a replaced generation's peer to the new one.
 		if authorization_rx.has_changed().unwrap_or(false)
@@ -1060,6 +1120,7 @@ async fn run_control_loop(
 		}
 
 		// Send HDR mode notification after the host.service() match to avoid double mutable borrow.
+		let mut sent_hdr = false;
 		if send_hdr_mode {
 			send_hdr_mode = false;
 			if let Some(peer_id) = peers.active() {
@@ -1067,6 +1128,7 @@ async fn run_control_loop(
 				let keys = context.keys_rx.borrow().clone();
 				tracing::info!("Informing client: HDR session");
 				send_hdr_state(&mut host, peer_id, &state, &keys, &mut cipher, "initial");
+				sent_hdr = true;
 			}
 		}
 
@@ -1077,6 +1139,10 @@ async fn run_control_loop(
 			let state = hdr_metadata_rx.borrow_and_update().clone();
 			let keys = context.keys_rx.borrow().clone();
 			send_hdr_state(&mut host, peer_id, &state, &keys, &mut cipher, "metadata update");
+			sent_hdr = true;
+		}
+		if sent_hdr {
+			let _ = host.flush().await;
 		}
 	}
 
