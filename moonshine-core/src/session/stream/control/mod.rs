@@ -916,53 +916,63 @@ async fn run_control_loop(
 				.await
 				.map_err(|e| tracing::error!("Failure in enet host: {e}"))
 		} else {
-			tokio::select! {
-				biased;
-				_ = stop_session_manager.wait_shutdown_triggered() => break,
-				Ok(()) = authorization_rx.changed() => {
-					if adopt_current_generation(
-						&mut host,
-						&mut peers,
-						&mut browser,
-						&mut authorization_rx,
-						&mut input_handler,
-						&mut feedback_tx,
-						&mut feedback_rx,
-					)
-					.await
-					.is_err()
-					{
-						break;
-					}
-					continue;
-				},
-				Some(command) = feedback_rx.recv() => {
-					if let Some(peer_id) = peers.active() {
-						let keys = context.keys_rx.borrow().clone();
-						tracing::debug!("Sending control feedback command: {command:?}");
-						let payload = command.as_packet();
-						send_to_peer(&mut host, peer_id, &keys, &mut cipher, &payload, "feedback");
-						while let Ok(more) = feedback_rx.try_recv() {
-							tracing::debug!("Sending control feedback command: {more:?}");
-							let payload = more.as_packet();
-							send_to_peer(&mut host, peer_id, &keys, &mut cipher, &payload, "feedback");
+			// `Host::service` takes commands off the peer's queue and numbers the reliable ones
+			// before it awaits the socket send; dropping it there (another `select!` arm winning
+			// while the send is blocked) would lose a numbered command and stall the client's
+			// reliable channel. A zero timeout runs ENet's timeouts, pings, retransmits and sends
+			// to completion without reading the socket, so the raced call starts in the
+			// cancel-safe `recv_from` and later sends only what a received datagram adds
+			// (acknowledgements, and retransmits, which ENet spaces at least 5 s apart).
+			match host.service(Duration::ZERO).await {
+				Ok(None) => tokio::select! {
+					biased;
+					_ = stop_session_manager.wait_shutdown_triggered() => break,
+					Ok(()) = authorization_rx.changed() => {
+						if adopt_current_generation(
+							&mut host,
+							&mut peers,
+							&mut browser,
+							&mut authorization_rx,
+							&mut input_handler,
+							&mut feedback_tx,
+							&mut feedback_rx,
+						)
+						.await
+						.is_err()
+						{
+							break;
 						}
-						let _ = host.flush().await;
+						continue;
+					},
+					Some(command) = feedback_rx.recv() => {
+						if let Some(peer_id) = peers.active() {
+							let keys = context.keys_rx.borrow().clone();
+							tracing::debug!("Sending control feedback command: {command:?}");
+							let payload = command.as_packet();
+							send_to_peer(&mut host, peer_id, &keys, &mut cipher, &payload, "feedback");
+							while let Ok(more) = feedback_rx.try_recv() {
+								tracing::debug!("Sending control feedback command: {more:?}");
+								let payload = more.as_packet();
+								send_to_peer(&mut host, peer_id, &keys, &mut cipher, &payload, "feedback");
+							}
+							let _ = host.flush().await;
+						}
+						continue;
+					},
+					Ok(()) = hdr_metadata_rx.changed(), if peers.active().is_some() => {
+						if let Some(peer_id) = peers.active() {
+							let state = hdr_metadata_rx.borrow_and_update().clone();
+							let keys = context.keys_rx.borrow().clone();
+							send_hdr_state(&mut host, peer_id, &state, &keys, &mut cipher, "metadata update");
+							let _ = host.flush().await;
+						}
+						continue;
+					},
+					res = host.service(service_timeout) => {
+						res.map_err(|e| tracing::error!("Failure in enet host: {e}"))
 					}
-					continue;
 				},
-				Ok(()) = hdr_metadata_rx.changed(), if peers.active().is_some() => {
-					if let Some(peer_id) = peers.active() {
-						let state = hdr_metadata_rx.borrow_and_update().clone();
-						let keys = context.keys_rx.borrow().clone();
-						send_hdr_state(&mut host, peer_id, &state, &keys, &mut cipher, "metadata update");
-						let _ = host.flush().await;
-					}
-					continue;
-				},
-				res = host.service(service_timeout) => {
-					res.map_err(|e| tracing::error!("Failure in enet host: {e}"))
-				}
+				ready => ready.map_err(|e| tracing::error!("Failure in enet host: {e}")),
 			}
 		};
 		// A launch/resume may have completed while servicing; never attribute an
