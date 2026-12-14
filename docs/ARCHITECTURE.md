@@ -352,8 +352,8 @@ transfer, primaries, matrix, range and HDR as independent negotiated properties.
 
 Conventional encoders sit behind `ConventionalEncoder` (`pipeline/backend.rs`)
 and share everything after the encoded packet. Each profile keeps the encoder
-it was probed with for the server's lifetime. PyroWave (`bitStreamFormat` 16,
-legacy 3) is a separate codec with no CPU or alternate-codec fallback. Input
+it was probed with for the server's lifetime. PyroWave (`bitStreamFormat` 100,
+older 16 and 3) is a separate codec with no CPU or alternate-codec fallback. Input
 ownership between drivers and frame-failure recovery are in
 [Capture pipeline](PIPELINE_OPTIMIZATION.md#encoder-backends-and-input-ownership).
 

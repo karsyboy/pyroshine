@@ -60,24 +60,40 @@ rejected.
 
 ## Capability and negotiation extension
 
-The normal `ServerCodecModeSupport` bits retain their existing meanings. The
-PyroWave-aware wire-v1 extension uses orthogonal chroma and HDR bits:
+The normal `ServerCodecModeSupport` bits retain their existing meanings.
+PyroWave uses the four discrete bits upstream moonlight-common-c reserves for
+it, plus the legacy bits older clients read:
 
 | Bit | Legacy bit | Mode |
 | ---: | ---: | --- |
-| `0x10000000` | `0x00800000` | PyroWave 4:2:0 |
-| `0x20000000` | `0x01000000` | PyroWave 4:4:4 |
-| `0x40000000` | `0x02000000` | PyroWave HDR10 (with either advertised chroma mode) |
+| `0x08000000` | `0x00800000` | PyroWave 4:2:0 SDR |
+| `0x10000000` | `0x01000000` | PyroWave 4:4:4 SDR |
+| `0x20000000` | `0x02000000` | PyroWave HDR10 4:2:0 (legacy: HDR10 with either advertised chroma mode) |
+| `0x40000000` | `0x04000000` (record alias) | PyroWave HDR10 4:4:4 |
 
-PyroWave moved to the high bits in 2026-11, when upstream moonlight-common-c
-gave `0x00800000` to MPEG-2 and `0x02000000` to H.263+ (and `bitStreamFormat`
-`3` to MPEG-2). Pyroshine also advertises the legacy bits, plus the record
-HDR 4:4:4 alias `0x04000000`, for Nightjar, Nonary-derived clients and older
-Pyrolight/PyroDeck releases. A client takes legacy bits as PyroWave only when
-DESCRIBE also carries the `x-ss-pyrowave.*` attributes and `PYROWAVE/90000`
-rtpmap; MPEG-2 and H.263+ need an `MPV`/`H263` rtpmap, which Pyroshine never
-sends. Current Pyrolight announces `bitStreamFormat` `16` to a host that
-advertises the high bits and `3` to one that advertises only the legacy bits.
+The legacy bits are the ones PyroWave used before upstream gave `0x00800000`
+to MPEG-2 and `0x02000000` to H.263+ (and `bitStreamFormat` `3` to MPEG-2).
+Nightjar, Nonary-derived clients and Pyrolight before 6.2.16 read them. A
+client takes legacy bits as PyroWave only when DESCRIBE also carries the
+`x-ss-pyrowave.*` attributes and `PYROWAVE/90000` rtpmap; MPEG-2 and H.263+
+need an `MPV`/`H263` rtpmap, which Pyroshine never sends.
+
+Pyrolight 6.2.x up to 6.2.15 reads bits 28–30 differently: `0x10000000` as
+4:2:0, `0x20000000` as 4:4:4 and `0x40000000` as HDR for either chroma mode.
+Pyroshine therefore sends upstream's bits only where such a client reads them
+correctly: with every profile available (`0x78000000`, which it reads as
+4:2:0, 4:4:4 and HDR) or with 4:2:0 SDR alone (`0x08000000`, which it ignores
+and falls back to the legacy bits). For any other set it sends only the legacy
+bits, which every PyroWave client accepts with Pyroshine's DESCRIBE
+(`healthcheck::advertised_pyrowave_modes`). A host with every profile
+advertises `0x7F800000` plus its conventional codec bits. Never set bit 31:
+clients parse the value into a signed `int`.
+
+Current Pyrolight tells the layouts apart by bit 27: Pyroshine up to 0.24 sets
+`0x10000000`–`0x40000000` without it, and every upstream-layout
+host with 4:2:0 SDR sets it. It announces the `bitStreamFormat` DESCRIBE names
+in `x-ss-pyrowave.announceFormat` (`100`), else `100`, `16` or `3` for the
+upstream, older Pyroshine or legacy layout.
 
 The server advertises a chroma bit only after loading API 1.1.0, matching
 PyroWave to the capture-verified Vulkan adapter, confirming external-memory
@@ -91,8 +107,9 @@ are rejected explicitly, and the selected GPU is logged when the encoder starts;
 there is no CPU encoder or fallback to a conventional codec.
 
 The DESCRIBE response advertises native version 1, the verified `186f0393`
-block-format family, the `native-wire-v1 record-framed` dialect list, and only
-profiles that passed startup probes. Native ANNOUNCE echoes version 1.
+block-format family, the `native-wire-v1 record-framed` dialect list, only
+profiles that passed startup probes, and `x-ss-pyrowave.announceFormat:100`,
+the `bitStreamFormat` clients should send. Native ANNOUNCE echoes version 1.
 Nonary-compatible record ANNOUNCE instead declares record feature bit 1 or its
 adaptive-FEC capability attribute. Missing, contradictory, duplicate, and unknown
 markers are rejected. See [compatibility and calibration](PYROWAVE_COMPATIBILITY.md).
@@ -101,7 +118,7 @@ A compatible client selects the following ANNOUNCE SDP attributes:
 
 | Attribute | Values |
 | --- | --- |
-| `x-nv-vqos[0].bitStreamFormat` | `0` H.264, `1` HEVC, `2` AV1, `16` PyroWave (`3` from clients before 2026-11, still accepted) |
+| `x-nv-vqos[0].bitStreamFormat` | `0` H.264, `1` HEVC, `2` AV1, `100` PyroWave (also accepted: `16` from Pyrolight up to 6.2.15, `3` from Nightjar, Nonary-derived clients and clients before 2026-11) |
 | `x-ss-video[0].chromaSamplingType` | `0` 4:2:0, `1` 4:4:4 |
 | `x-nv-video[0].dynamicRangeMode` | `0` SDR, `1` HDR10 (also after `hdrMode=0`: PyroWave has no 10-bit SDR) |
 | `x-nv-video[0].encoderCscMode` bit 0 | `0` limited, `1` full range |

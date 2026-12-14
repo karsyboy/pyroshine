@@ -14,8 +14,10 @@ length prefix, padding, second encoder, or framing inference enters this path.
 
 ## Setup negotiation
 
-PyroWave uses `bitStreamFormat:16`; Pyroshine also accepts the legacy `3`,
-which record clients and older Pyrolight send (see
+PyroWave uses `bitStreamFormat:100`, upstream moonlight-common-c's
+reservation, which DESCRIBE names in `x-ss-pyrowave.announceFormat`.
+Pyroshine also accepts `16` from Pyrolight up to 6.2.15 and the legacy `3`,
+which record clients send (see
 [capability bits](PYROWAVE.md#capability-and-negotiation-extension)).
 DESCRIBE adds these attributes:
 
@@ -27,6 +29,7 @@ a=x-ss-pyrowave.dialects:native-wire-v1 record-framed
 a=x-ss-pyrowave.profiles:420-sdr8 420-hdr10 444-sdr8 444-hdr10
 a=x-ss-pyrowave.fecBlocks:16
 a=x-ss-pyrowave.linkMbps:1
+a=x-ss-pyrowave.announceFormat:100
 ```
 
 The profile list contains only modes enabled by startup capability checks. The
@@ -81,15 +84,18 @@ No legacy length-prefixed transport is implemented or inferred.
 
 ## Color capability translation
 
-| Profile | Native HTTP requirement | Legacy native / record HTTP requirement |
-| --- | --- | --- |
-| SDR 8-bit 420 | `0x10000000` | `0x00800000` |
-| SDR 8-bit 444 | `0x20000000` | `0x01000000` |
-| HDR10 10-bit 420 | 420 plus `0x40000000` | 420 plus `0x02000000` |
-| HDR10 10-bit 444 | 444 plus `0x40000000` | 444 plus `0x02000000` (native) or `0x04000000` (record) |
+| Profile | Upstream HTTP bit | Pyrolight up to 6.2.15 | Legacy native / record HTTP requirement |
+| --- | --- | --- | --- |
+| SDR 8-bit 420 | `0x08000000` | `0x10000000` | `0x00800000` |
+| SDR 8-bit 444 | `0x10000000` | `0x20000000` | `0x01000000` |
+| HDR10 10-bit 420 | `0x20000000` | 420 plus `0x40000000` | 420 plus `0x02000000` |
+| HDR10 10-bit 444 | `0x40000000` | 444 plus `0x40000000` | 444 plus `0x02000000` (native) or `0x04000000` (record) |
 
-Pyroshine advertises both columns. It adds the HDR444 record alias only when
-native HDR444 is supported.
+Pyroshine always advertises the legacy column. It adds upstream's bits only
+when Pyrolight up to 6.2.15, reading them by its own column, sees either
+exactly the probed profiles or nothing (see
+[capability bits](PYROWAVE.md#capability-and-negotiation-extension)). It adds
+the HDR444 record alias only when native HDR444 is supported.
 Internal formats remain typed independent axes. Only 8-bit SDR and 10-bit
 HDR10 are supported by the current scaled encoder, in full or limited range as
 the client asks; contradictory depth or chroma requests are rejected. SDR uses
