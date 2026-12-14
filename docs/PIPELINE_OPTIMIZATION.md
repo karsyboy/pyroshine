@@ -229,16 +229,20 @@ The conversion submits to the dedicated compute family by default
 queue alongside a GPU-bound game; `graphics` remains available for A/B
 comparison. Pixelforge shares the input image concurrently with that family.
 The conversion writes into the encoder's current input slot
-(`Encoder::input_slot`) and ends with a CPU fence wait before the slot is
-submitted (`Encoder::submit(Frame::input(slot))`), and releases the source only
-after that wait. The wait is bounded at 5 s: a GPU that stops without reporting
-device loss stops the stream like device loss instead of hanging the encode
-thread, and the converter refuses further work because its submission is still
-pending. Pixelforge accepts timeline wait points on a submitted frame
-(`Frame::wait`), so the conversion could be chained to the encode on the GPU,
-but that needs the converter to signal a timeline semaphore and separate
-tracking of the source's release, for at most the fence round trip: about
-50 µs at 4K (`converter_timing`: 98 µs GPU, 151 µs wall).
+(`Encoder::input_slot`) and signals a Vulkan 1.2 timeline semaphore
+(`InputConverter::submit_convert`). On Vulkan Video, the encode submission
+chains directly onto that timeline point (`Frame::input(slot).wait(&[point])`)
+so VCN starts as soon as compute finishes on the GPU without a CPU fence
+round-trip in between; `InputConverter::finish_convert` then waits on the
+conversion's own fence (bounded at 5 s) and releases the source DMA-BUF and
+transient imports immediately, keeping source buffer hold time unchanged. A GPU
+that stops without reporting device loss stops the stream like device loss
+instead of hanging the encode thread, and the converter refuses further work
+because its submission is still pending. VA-API and NVENC continue to wait for
+conversion completion before submitting. Pixelforge's readback thread recycles
+caller-returned `Vec<u8>` packet buffers through a bounded `PacketBufferPool`
+(`Encoder::packet_buffer_pool`) to avoid per-frame `mmap`/page-fault overhead
+on large compressed frames.
 
 Conventional encoding uses Pixelforge's asynchronous pipeline with two owned
 completion credits spanning submission, readback, packetization, queue residence

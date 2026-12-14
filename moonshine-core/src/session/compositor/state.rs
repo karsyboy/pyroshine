@@ -1536,12 +1536,6 @@ impl MoonshineCompositor {
 		refresh_interval_for(self.output.current_mode())
 	}
 
-	/// Whether a cursor is presented in the captured scene now (see
-	/// [`super::cursor::CursorState`] for the hide hold).
-	fn cursor_visible(&self) -> bool {
-		self.cursor.presented(std::time::Instant::now()).is_some()
-	}
-
 	fn record_capture_path(&mut self, path: &'static str) {
 		if self.capture_path != Some(path) {
 			tracing::debug!(capture_path = path, "Capture path changed");
@@ -1550,8 +1544,8 @@ impl MoonshineCompositor {
 	}
 
 	/// One buffer must reproduce the complete scene, independently of focus.
-	fn direct_scanout_source(&self) -> Result<DirectSource, DirectReject> {
-		self.direct_scene_eligibility(self.cursor_visible(), self.notification_window.is_some(), true)
+	fn direct_scanout_source(&self, cursor_visible: bool) -> Result<DirectSource, DirectReject> {
+		self.direct_scene_eligibility(cursor_visible, self.notification_window.is_some(), true)
 	}
 
 	/// The game window a direct export reads: the topmost visible window,
@@ -1575,6 +1569,23 @@ impl MoonshineCompositor {
 		notification: bool,
 		allow_scaling: bool,
 	) -> Result<DirectSource, DirectReject> {
+		// Reject cheap O(1) scene flags before walking the window's surface
+		// tree in `compute_output_scale()`. Priority matches `SceneExtras::rejection`:
+		// ForcedComposition, Cursor, Overlay, Notification, ExternalOverlay,
+		// Dropdown and Decoration all precede Scaling and FractionalScale.
+		let base_extras = super::capture::SceneExtras {
+			cursor,
+			steam_overlay: self.overlay_window.is_some(),
+			steam_notification: notification && self.notification_window.is_some(),
+			external_overlay: self.external_overlay_window.is_some(),
+			dropdown: self.override_window.is_some(),
+			decoration: !self.decoration_windows.is_empty() || self.override_underlay_window.is_some(),
+			scaling: false,
+			fractional_scale: false,
+		};
+		if let Some(reason) = base_extras.rejection(self.capture_mode) {
+			return Err(reason);
+		}
 		let output_scale = self.compute_output_scale();
 		let scale_mismatch = self.output.current_scale().fractional_scale() != self.base_output_scale;
 		let fractional_scale = self.output.current_scale().fractional_scale() != 1.0;
@@ -1592,16 +1603,11 @@ impl MoonshineCompositor {
 				)
 			});
 		let extras = super::capture::SceneExtras {
-			cursor,
-			steam_overlay: self.overlay_window.is_some(),
-			steam_notification: notification && self.notification_window.is_some(),
-			external_overlay: self.external_overlay_window.is_some(),
-			dropdown: self.override_window.is_some(),
-			decoration: !self.decoration_windows.is_empty() || self.override_underlay_window.is_some(),
 			// An output fitted to a game larger than the stream is reported as
 			// scaling (the game's resolution), not as a configured scale.
 			scaling: scale_mismatch || (output_scale.is_some() && !can_direct_scale),
 			fractional_scale,
+			..base_extras
 		};
 		if let Some(reason) = extras.rejection(self.capture_mode) {
 			return Err(reason);
@@ -1812,31 +1818,25 @@ impl MoonshineCompositor {
 	/// where `render_and_export` would draw it. `None` when GLES composition
 	/// is needed to reproduce it (scaled, transformed, cropped, DMA-BUF or
 	/// multi-surface cursors). Callers have already excluded output scaling.
-	fn cursor_overlay(&mut self) -> Option<super::frame::FrameOverlay> {
+	fn cursor_overlay(&mut self, presented: &CursorImageStatus) -> Option<super::frame::FrameOverlay> {
 		if self.output.current_scale().fractional_scale() != 1.0 {
 			return None;
 		}
-		let (image, hotspot, offset) = match self.cursor.presented(std::time::Instant::now())? {
+		let (image, hotspot, offset) = match presented {
 			CursorImageStatus::Hidden => return None,
 			// The GLES path draws named cursors at the pointer, without a hotspot.
 			CursorImageStatus::Named(_) => (self.default_cursor_overlay.clone(), (0, 0).into(), (0, 0).into()),
 			CursorImageStatus::Surface(surface) => {
-				let surface = surface.clone();
-				if !surface.alive()
-					|| self
-						.color_management
-						.as_ref()
-						.is_some_and(|cm| cm.surface_color_space(&surface) != FrameColorSpace::Srgb)
-				{
+				if !surface.alive() {
 					return None;
 				}
 				let mut extra_content = false;
 				compositor::with_surface_tree_downward(
-					&surface,
+					surface,
 					(),
 					|_, _, &()| smithay::wayland::compositor::TraversalAction::DoChildren(()),
 					|child, states, &()| {
-						if child != &surface
+						if child != surface
 							&& states
 								.data_map
 								.get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>()
@@ -1850,37 +1850,60 @@ impl MoonshineCompositor {
 				if extra_content {
 					return None;
 				}
-				let hotspot = compositor::with_states(&surface, |states| {
-					states
+				let id = surface.id();
+				let read_color = self.color_management.is_some();
+				let cached_hit = self
+					.client_cursor_overlay
+					.as_ref()
+					.filter(|(cached_id, _, _)| *cached_id == id)
+					.map(|(_, cached_commit, _)| *cached_commit);
+				// Read color space, hotspot, and renderer surface state in one
+				// `with_states` lock, cloning the client buffer only on a cache miss.
+				let (commit, hotspot, offset, miss_buffer) = compositor::with_states(surface, |states| {
+					if read_color
+						&& super::color_management::ColorManagementState::committed_description(states)
+							.map(super::color_management::ImageDescription::to_frame_color_space)
+							.unwrap_or(FrameColorSpace::Srgb)
+							!= FrameColorSpace::Srgb
+					{
+						return None;
+					}
+					let hotspot = states
 						.data_map
 						.get::<std::sync::Mutex<CursorImageAttributes>>()
 						.and_then(|m| m.lock().ok())
 						.map(|attrs| attrs.hotspot)
-						.unwrap_or_else(|| (0, 0).into())
-				});
-				let (buffer, commit, offset) = with_renderer_surface_state(&surface, |state| {
-					let view = state.view()?;
-					let buffer = state.buffer()?.clone();
-					let size = state.buffer_size()?;
+						.unwrap_or_else(|| (0, 0).into());
+					let renderer_state = states
+						.data_map
+						.get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>()?
+						.lock()
+						.unwrap();
+					let view = renderer_state.view()?;
+					let buffer = renderer_state.buffer()?;
+					let size = renderer_state.buffer_size()?;
 					// 1:1 texels only: a scaled, transformed or cropped cursor
 					// needs the GLES sampler to match composition.
-					if state.buffer_scale() != 1
-						|| state.buffer_transform() != smithay::utils::Transform::Normal
+					if renderer_state.buffer_scale() != 1
+						|| renderer_state.buffer_transform() != smithay::utils::Transform::Normal
 						|| view.src.loc != (0.0, 0.0).into()
 						|| view.src.size != size.to_f64()
 						|| view.dst != size
 					{
 						return None;
 					}
-					Some((buffer, state.current_commit(), view.offset))
-				})
-				.flatten()?;
-				let id = surface.id();
-				let image = match &self.client_cursor_overlay {
-					Some((cached_id, cached_commit, image)) if *cached_id == id && *cached_commit == commit => {
-						image.clone()
-					},
-					_ => {
+					let commit = renderer_state.current_commit();
+					let miss_buffer = (cached_hit != Some(commit)).then(|| buffer.clone());
+					Some((commit, hotspot, view.offset, miss_buffer))
+				})?;
+				let image = match miss_buffer {
+					None => self
+						.client_cursor_overlay
+						.as_ref()
+						.expect("cached_hit matched commit")
+						.2
+						.clone(),
+					Some(buffer) => {
 						let (width, height, pixels) =
 							smithay::wayland::shm::with_buffer_contents(&buffer, |ptr, len, data| {
 								cursor::shm_overlay_pixels(ptr, len, &data)
@@ -2048,10 +2071,13 @@ impl MoonshineCompositor {
 	/// Layers the encoder must composite so the frame equals full composition,
 	/// bottom to top, plus a client buffer to hold. Requires the rest of the
 	/// scene to be directly exportable.
-	fn late_layers(&mut self) -> Result<(DirectSource, super::frame::FrameOverlays, Option<HeldBuffer>), DirectReject> {
+	fn late_layers(
+		&mut self,
+		cursor_presented: Option<&CursorImageStatus>,
+	) -> Result<(DirectSource, super::frame::FrameOverlays, Option<HeldBuffer>), DirectReject> {
 		let source = self.direct_scene_eligibility(false, false, false)?;
 		if source.color_space != FrameColorSpace::Srgb {
-			return Err(if self.cursor_visible() {
+			return Err(if cursor_presented.is_some() {
 				DirectReject::Cursor
 			} else {
 				DirectReject::Notification
@@ -2063,8 +2089,8 @@ impl MoonshineCompositor {
 			layers[0] = Some(layer);
 			hold = held;
 		}
-		if self.cursor_visible() {
-			layers[1] = Some(self.cursor_overlay().ok_or(DirectReject::Cursor)?);
+		if let Some(presented) = cursor_presented {
+			layers[1] = Some(self.cursor_overlay(presented).ok_or(DirectReject::Cursor)?);
 		}
 		Ok((source, layers, hold))
 	}
@@ -2617,24 +2643,26 @@ impl MoonshineCompositor {
 		// representable 1:1; otherwise GLES draws it as before.
 		// The same holds for a Steam notification (a small window above the
 		// game), composited as the layer below the cursor.
-		let direct = match self.direct_scanout_source() {
+		let cursor_presented = self.cursor.presented(std::time::Instant::now()).cloned();
+		let direct = match self.direct_scanout_source(cursor_presented.is_some()) {
 			Ok(source) => Ok((source, Default::default(), None)),
 			Err(DirectReject::Cursor | DirectReject::Notification)
 				if self.frame_tx.overlay_caps() != super::admission::OverlayCaps::NONE =>
 			{
 				let caps = self.frame_tx.overlay_caps();
-				self.late_layers().and_then(|(source, layers, hold)| {
-					if caps.draws(&layers) {
-						Ok((source, layers, hold))
-					} else if layers[0]
-						.as_ref()
-						.is_some_and(|l| !caps.draws(&[Some(l.clone()), None]))
-					{
-						Err(DirectReject::Notification)
-					} else {
-						Err(DirectReject::Cursor)
-					}
-				})
+				self.late_layers(cursor_presented.as_ref())
+					.and_then(|(source, layers, hold)| {
+						if caps.draws(&layers) {
+							Ok((source, layers, hold))
+						} else if layers[0]
+							.as_ref()
+							.is_some_and(|l| !caps.draws(&[Some(l.clone()), None]))
+						{
+							Err(DirectReject::Notification)
+						} else {
+							Err(DirectReject::Cursor)
+						}
+					})
 			},
 			Err(reason) => Err(reason),
 		};

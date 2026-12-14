@@ -36,7 +36,7 @@
 //! miscompiles the shader fails the stream setup with a precise error instead
 //! of streaming corrupted colors.
 
-use ash::vk;
+use ash::vk::{self, TaggedStructure};
 use pixelforge::{Codec, VideoContext};
 
 use super::dmabuf::DmaBufImport;
@@ -1117,6 +1117,14 @@ pub(crate) struct InputConverter {
 	command_pool: vk::CommandPool,
 	command_buffer: vk::CommandBuffer,
 	fence: vk::Fence,
+	/// Timeline semaphore signaled when each conversion finishes on the GPU,
+	/// letting Vulkan Video encodes chain directly onto conversion without a
+	/// CPU fence round-trip in between.
+	timeline: vk::Semaphore,
+	/// Last signaled value on `timeline` (0 before the first submission).
+	timeline_value: u64,
+	/// Target output location for the currently submitted (not yet waited) conversion.
+	pending_last_output: LastOutput,
 	/// A wait ran out [`GPU_WAIT_TIMEOUT`]: the fence and command buffer are
 	/// still pending, so every later submission fails without touching them.
 	stalled: std::cell::Cell<bool>,
@@ -1260,6 +1268,9 @@ impl InputConverter {
 			command_pool: vk::CommandPool::null(),
 			command_buffer: vk::CommandBuffer::null(),
 			fence: vk::Fence::null(),
+			timeline: vk::Semaphore::null(),
+			timeline_value: 0,
+			pending_last_output: LastOutput::None,
 			stalled: std::cell::Cell::new(false),
 			query_pool: vk::QueryPool::null(),
 			timestamp_period_ns: f64::from(limits.timestamp_period),
@@ -1404,6 +1415,12 @@ impl InputConverter {
 			self.fence = device
 				.create_fence(&vk::FenceCreateInfo::default(), None)
 				.map_err(err("fence"))?;
+			let mut timeline_type = vk::SemaphoreTypeCreateInfo::default()
+				.semaphore_type(vk::SemaphoreType::TIMELINE)
+				.initial_value(0);
+			self.timeline = device
+				.create_semaphore(&vk::SemaphoreCreateInfo::default().push(&mut timeline_type), None)
+				.map_err(err("timeline semaphore"))?;
 			if timestamps {
 				self.query_pool = device
 					.create_query_pool(
@@ -1914,7 +1931,28 @@ impl InputConverter {
 		layers: &Layers<'_>,
 		target: Target,
 	) -> Result<ConvertOutcome, vk::Result> {
+		let _ = self.submit_convert(source, source_format, first_use, scaled, layers, target)?;
+		self.finish_convert()
+	}
+
+	/// Record and submit one conversion into `target` without waiting for GPU
+	/// completion, returning the timeline point signaled once `target` is ready
+	/// for encoding.
+	///
+	/// Callers **must** follow every `Ok` return with [`Self::finish_convert`]
+	/// before dropping `source`, dropping any imported layer, releasing the
+	/// source frame, or submitting another conversion.
+	pub(crate) fn submit_convert(
+		&mut self,
+		source: &DmaBufImport,
+		source_format: vk::Format,
+		first_use: bool,
+		scaled: bool,
+		layers: &Layers<'_>,
+		target: Target,
+	) -> Result<pixelforge::TimelinePoint, vk::Result> {
 		self.last_output = LastOutput::None;
+		self.pending_last_output = LastOutput::None;
 		let view = match self.source_view(source, source_format) {
 			Ok(view) => view,
 			Err(_) => return Err(vk::Result::ERROR_INITIALIZATION_FAILED),
@@ -1934,42 +1972,61 @@ impl InputConverter {
 		} = target
 			&& self.direct.is_some()
 		{
-			let outcome = self.dispatch_direct(&binding, layers, image, layout, views)?;
-			self.last_output = LastOutput::DirectImage { image, layout };
-			return Ok(outcome);
+			match self.record_and_submit_direct(&binding, layers, image, layout, views) {
+				Ok(point) => {
+					self.pending_last_output = LastOutput::DirectImage { image, layout };
+					return Ok(point);
+				},
+				Err(e) => {
+					self.release_transient_views();
+					return Err(e);
+				},
+			}
 		}
 		if self.ensure_output_buffer(false).is_err() {
 			self.release_transient_views();
 			return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
 		}
-		let outcome = self.dispatch(&binding, layers, Some(target))?;
-		self.last_output = LastOutput::Buffer;
-		Ok(outcome)
+		match self.record_and_submit(&binding, layers, Some(target)) {
+			Ok(point) => {
+				self.pending_last_output = LastOutput::Buffer;
+				Ok(point)
+			},
+			Err(e) => {
+				self.release_transient_views();
+				Err(e)
+			},
+		}
 	}
 
-	/// Record, submit and wait for one direct-to-image conversion into
-	/// `target_image`'s per-plane `STORAGE` views.
-	fn dispatch_direct(
-		&mut self,
-		source: &SourceBinding,
-		layers: &Layers<'_>,
-		target_image: vk::Image,
-		target_layout: vk::ImageLayout,
-		target_views: [vk::ImageView; 2],
-	) -> Result<ConvertOutcome, vk::Result> {
-		let outcome = self.record_and_wait_direct(source, layers, target_image, target_layout, target_views);
+	/// Wait for the submission started by [`Self::submit_convert`], read its
+	/// GPU timestamps, and destroy its transient source/layer views.
+	pub(crate) fn finish_convert(&mut self) -> Result<ConvertOutcome, vk::Result> {
+		// SAFETY: `submit_convert` submitted `self.command_buffer` with `self.fence`.
+		let outcome = unsafe { self.wait_and_read_timestamps() };
 		self.release_transient_views();
-		outcome
+		match outcome {
+			Ok(outcome) => {
+				self.last_output = self.pending_last_output;
+				self.pending_last_output = LastOutput::None;
+				Ok(outcome)
+			},
+			Err(e) => {
+				self.last_output = LastOutput::None;
+				self.pending_last_output = LastOutput::None;
+				Err(e)
+			},
+		}
 	}
 
-	fn record_and_wait_direct(
+	fn record_and_submit_direct(
 		&mut self,
 		source: &SourceBinding,
 		layers: &Layers<'_>,
 		target_image: vk::Image,
 		target_layout: vk::ImageLayout,
 		target_views: [vk::ImageView; 2],
-	) -> Result<ConvertOutcome, vk::Result> {
+	) -> Result<pixelforge::TimelinePoint, vk::Result> {
 		if self.stalled.get() {
 			return Err(vk::Result::TIMEOUT);
 		}
@@ -2250,19 +2307,8 @@ impl InputConverter {
 				device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.query_pool, 1);
 			}
 			device.end_command_buffer(cmd)?;
-			self.submit_and_wait(cmd)?;
+			self.submit_with_timeline(cmd)
 		}
-
-		let gpu_ns = (self.query_pool != vk::QueryPool::null())
-			.then(|| {
-				let mut stamps = [0u64; 2];
-				// SAFETY: both queries were written by the completed submission.
-				unsafe { device.get_query_pool_results(self.query_pool, 0, &mut stamps, vk::QueryResultFlags::TYPE_64) }
-					.ok()
-					.map(|()| (stamps[1].saturating_sub(stamps[0]) as f64 * self.timestamp_period_ns) as u64)
-			})
-			.flatten();
-		Ok(ConvertOutcome { gpu_ns })
 	}
 
 	/// Record uploads / initial layout transitions for CPU-backed overlay textures.
@@ -2379,17 +2425,23 @@ impl InputConverter {
 		layers: &Layers<'_>,
 		target: Option<Target>,
 	) -> Result<ConvertOutcome, vk::Result> {
-		let outcome = self.record_and_wait(source, layers, target);
+		let outcome = match self.record_and_submit(source, layers, target) {
+			Ok(_) => {
+				// SAFETY: `record_and_submit` submitted `self.command_buffer` with `self.fence`.
+				unsafe { self.wait_and_read_timestamps() }
+			},
+			Err(e) => Err(e),
+		};
 		self.release_transient_views();
 		outcome
 	}
 
-	fn record_and_wait(
+	fn record_and_submit(
 		&mut self,
 		source: &SourceBinding,
 		layers: &Layers<'_>,
 		target: Option<Target>,
-	) -> Result<ConvertOutcome, vk::Result> {
+	) -> Result<pixelforge::TimelinePoint, vk::Result> {
 		if self.stalled.get() {
 			return Err(vk::Result::TIMEOUT);
 		}
@@ -2660,21 +2712,8 @@ impl InputConverter {
 				device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.query_pool, 1);
 			}
 			device.end_command_buffer(cmd)?;
-			// Encode submission needs the converted input; Pixelforge's encode
-			// API takes no wait semaphore, so completion is established here.
-			self.submit_and_wait(cmd)?;
+			self.submit_with_timeline(cmd)
 		}
-
-		let gpu_ns = (self.query_pool != vk::QueryPool::null())
-			.then(|| {
-				let mut stamps = [0u64; 2];
-				// SAFETY: both queries were written by the completed submission.
-				unsafe { device.get_query_pool_results(self.query_pool, 0, &mut stamps, vk::QueryResultFlags::TYPE_64) }
-					.ok()
-					.map(|()| (stamps[1].saturating_sub(stamps[0]) as f64 * self.timestamp_period_ns) as u64)
-			})
-			.flatten();
-		Ok(ConvertOutcome { gpu_ns })
 	}
 
 	/// Record the copy of the output buffer into `target` after `writer`
@@ -2849,6 +2888,69 @@ impl InputConverter {
 				},
 			}
 		}
+	}
+
+	/// Submit `cmd` signaling both `self.fence` (for CPU release of source
+	/// imports) and `self.timeline` (so Vulkan Video encodes can wait on the
+	/// GPU without waiting for the CPU fence round-trip).
+	///
+	/// # Safety
+	///
+	/// `cmd` was recorded from this converter's pool, is executable, and
+	/// `self.fence` is unsignaled.
+	unsafe fn submit_with_timeline(&mut self, cmd: vk::CommandBuffer) -> Result<pixelforge::TimelinePoint, vk::Result> {
+		if self.stalled.get() {
+			return Err(vk::Result::TIMEOUT);
+		}
+		let next_value = self.timeline_value.wrapping_add(1);
+		let command_buffers = [cmd];
+		let signal_semaphores = [self.timeline];
+		let signal_values = [next_value];
+		let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signal_values);
+		let submit_info = vk::SubmitInfo::default()
+			.command_buffers(&command_buffers)
+			.signal_semaphores(&signal_semaphores)
+			.push(&mut timeline_info);
+		// SAFETY: guaranteed by the caller; `self.timeline` is a valid timeline
+		// semaphore owned by this device and `next_value > self.timeline_value`.
+		unsafe {
+			self.context.submit(self.queue, &[submit_info], self.fence)?;
+		}
+		self.timeline_value = next_value;
+		Ok(pixelforge::TimelinePoint::new(self.timeline, next_value))
+	}
+
+	/// Wait for `self.fence` after a submission, reset it, and read timestamp
+	/// query results when supported.
+	///
+	/// # Safety
+	///
+	/// `self.fence` was submitted on `self.queue` and has not been waited on yet.
+	unsafe fn wait_and_read_timestamps(&self) -> Result<ConvertOutcome, vk::Result> {
+		let device = self.context.device();
+		// SAFETY: guaranteed by the caller.
+		unsafe {
+			match device.wait_for_fences(&[self.fence], true, GPU_WAIT_TIMEOUT.as_nanos() as u64) {
+				Err(vk::Result::TIMEOUT) => {
+					self.stalled.set(true);
+					return Err(vk::Result::TIMEOUT);
+				},
+				waited => {
+					device.reset_fences(&[self.fence])?;
+					waited?;
+				},
+			}
+		}
+		let gpu_ns = (self.query_pool != vk::QueryPool::null())
+			.then(|| {
+				let mut stamps = [0u64; 2];
+				// SAFETY: both queries were written by the completed submission.
+				unsafe { device.get_query_pool_results(self.query_pool, 0, &mut stamps, vk::QueryResultFlags::TYPE_64) }
+					.ok()
+					.map(|()| (stamps[1].saturating_sub(stamps[0]) as f64 * self.timestamp_period_ns) as u64)
+			})
+			.flatten();
+		Ok(ConvertOutcome { gpu_ns })
 	}
 
 	/// Submit `cmd` to this converter's queue and wait for it, at most
@@ -3462,7 +3564,14 @@ impl Drop for InputConverter {
 		// references these objects can still be pending. A failed wait leaves
 		// the queue in an unknown state; idle the queue before destroying.
 		unsafe {
-			let _ = self.context.wait_queue_idle(self.queue);
+			if self.timeline_value > 0 {
+				// A Vulkan Video encode on the encode queue may still wait on
+				// `self.timeline`; idle every queue before destroying it.
+				let _queues = self.context.lock_all_queues();
+				let _ = device.device_wait_idle();
+			} else {
+				let _ = self.context.wait_queue_idle(self.queue);
+			}
 			for view in self.transient_views.drain(..) {
 				device.destroy_image_view(view, None);
 			}
@@ -3485,6 +3594,9 @@ impl Drop for InputConverter {
 			}
 			if self.query_pool != vk::QueryPool::null() {
 				device.destroy_query_pool(self.query_pool, None);
+			}
+			if self.timeline != vk::Semaphore::null() {
+				device.destroy_semaphore(self.timeline, None);
 			}
 			if self.fence != vk::Fence::null() {
 				device.destroy_fence(self.fence, None);

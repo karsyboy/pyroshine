@@ -564,7 +564,7 @@ pub use encoder::{
     BFrameReferences, BFrameSupport, BitDepth, ChromaFormat, ChromaLocation, Codec,
     ColorDescription, Dimensions, EncodeConfig, EncodeContentHint, EncodeFuture, EncodeUsageHint,
     EncodedPacket, Encoder, EncoderCapabilities, EncoderTuningMode, Frame, FrameRate, FrameType,
-    MAX_B_FRAMES, RateControl, codec_block_size,
+    MAX_B_FRAMES, PacketBufferPool, RateControl, codec_block_size,
 };
 pub use encoder::{
     Conversion, ConversionPreference, Handoff, InputSlot, RgbSource, Source, SourceImage,

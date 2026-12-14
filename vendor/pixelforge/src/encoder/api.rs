@@ -8,7 +8,7 @@ use super::frame::{Frame, FrameSource, InputSlot};
 use super::input::{FrameInput, FrameSync, SourceOwnership};
 use super::source::{Conversion, Source, plan};
 use super::source_image::SourceImage;
-use super::{Codec, EncodeConfig, EncodeFuture, RateControl, StreamColor};
+use super::{Codec, EncodeConfig, EncodeFuture, PacketBufferPool, RateControl, StreamColor};
 use crate::converter::ColorConverter;
 use crate::error::{PixelForgeError, Result};
 use crate::sync::TimelinePoint;
@@ -163,6 +163,14 @@ impl Encoder {
     /// Actual extent of every internal input slot, including NVIDIA width padding.
     pub fn input_image_extent(&self) -> vk::Extent2D {
         self.inner.common().input_image_extent
+    }
+
+    /// Shared pool of recycled `Vec<u8>` readback buffers used by this
+    /// encoder's completion thread. Returning consumed [`super::EncodedPacket::data`]
+    /// buffers via [`PacketBufferPool::recycle`] avoids per-frame heap
+    /// allocations and page faults on large compressed frames.
+    pub fn packet_buffer_pool(&self) -> PacketBufferPool {
+        self.inner.common().pipeline.buffer_pool()
     }
 
     /// The conversion this encoder picked for its source.

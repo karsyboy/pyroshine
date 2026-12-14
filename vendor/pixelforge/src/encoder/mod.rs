@@ -765,7 +765,7 @@ impl EncodeConfig {
 pub use api::Encoder;
 pub use bframes::{BFrameReferences, BFrameSupport, MAX_B_FRAMES};
 pub use frame::{Frame, InputSlot};
-pub use pipeline::EncodeFuture;
+pub use pipeline::{EncodeFuture, PacketBufferPool};
 pub use source::{Conversion, ConversionPreference, RgbSource, Source};
 
 pub use source_image::{Handoff, SourceImage};
