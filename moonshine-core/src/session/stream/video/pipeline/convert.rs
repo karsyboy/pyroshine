@@ -1726,7 +1726,7 @@ impl InputConverter {
 		let err = |what: &'static str| move |e: vk::Result| format!("overlay {what}: {e}");
 		// SAFETY: objects are created on this device, recorded in `self.layer_textures`
 		// immediately, and only destroyed after the GPU finished with them
-		// (every conversion waits for its fence before returning).
+		// (every conversion waits for its completion (timeline or fence) before returning).
 		unsafe {
 			self.layer_textures[slot].image = device
 				.create_image(
@@ -2024,7 +2024,7 @@ impl InputConverter {
 	/// Wait for the submission started by [`Self::submit_convert`], read its
 	/// GPU timestamps, and destroy its transient source/layer views.
 	pub(crate) fn finish_convert(&mut self) -> Result<ConvertOutcome, vk::Result> {
-		// SAFETY: `submit_convert` submitted `self.command_buffer` with `self.fence`.
+		// SAFETY: `submit_convert` submitted `self.command_buffer` signaling `self.timeline` at `self.timeline_value`.
 		let outcome = unsafe { self.wait_and_read_timestamps() };
 		self.release_transient_views();
 		match outcome {
@@ -2454,7 +2454,7 @@ impl InputConverter {
 	) -> Result<ConvertOutcome, vk::Result> {
 		let outcome = match self.record_and_submit(source, layers, target) {
 			Ok(_) => {
-				// SAFETY: `record_and_submit` submitted `self.command_buffer` with `self.fence`.
+				// SAFETY: `record_and_submit` submitted `self.command_buffer` signaling `self.timeline` at `self.timeline_value`.
 				unsafe { self.wait_and_read_timestamps() }
 			},
 			Err(e) => Err(e),
@@ -2690,7 +2690,7 @@ impl InputConverter {
 				),
 			);
 			// The previous conversion's copy (TRANSFER_READ of this buffer)
-			// completed before its fence; no barrier is needed before these
+			// completed before the CPU waited on it; no barrier is needed before these
 			// writes.
 			device.cmd_dispatch(
 				cmd,
@@ -3594,7 +3594,7 @@ impl Drop for InputConverter {
 			return;
 		}
 		let device = self.context.device().clone();
-		// SAFETY: every conversion waits for its fence, so no submission that
+		// SAFETY: every conversion waits for its completion (timeline or fence), so no submission that
 		// references these objects can still be pending. A failed wait leaves
 		// the queue in an unknown state; idle the queue before destroying.
 		unsafe {
