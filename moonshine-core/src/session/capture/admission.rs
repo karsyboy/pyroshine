@@ -54,6 +54,10 @@ impl OverlayCaps {
 	pub(crate) const PIXELS: Self = Self(1);
 	/// Client DMA-BUFs (`OverlayContent::Dmabuf`).
 	pub(crate) const DMABUF: Self = Self(2);
+	/// Layers over a BT.2020/PQ source, encoded into PQ at the SDR reference
+	/// white as GLES composition draws them. Without it such a frame is
+	/// composited.
+	pub(crate) const PQ_SOURCE: Self = Self(4);
 	pub(crate) const fn union(self, other: Self) -> Self {
 		Self(self.0 | other.0)
 	}

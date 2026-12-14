@@ -314,6 +314,28 @@ fn reference_matches_published_code_values() {
 	assert_eq!((cb, cr), (512, 512));
 }
 
+/// Over a PQ source an sRGB cursor lands where GLES composition puts it:
+/// white at the SDR reference white (about 58% PQ), not at the 10,000 cd/m2
+/// that blending its sRGB code values unchanged would mean. Translucent texels
+/// stay premultiplied; SDR sources keep the layer as is.
+#[test]
+fn late_layers_over_pq_sources_are_encoded_at_reference_white() {
+	let hdr = Color {
+		space: ColorSpace::Bt2020,
+		..BT709_LIMITED
+	};
+	let white = reference::layer_signal([1.0, 1.0, 1.0, 1.0], hdr);
+	assert!((0.57..0.59).contains(&white[0]), "PQ white {white:?}");
+	assert_eq!(white[3], 1.0);
+	let half = reference::layer_signal([0.5, 0.5, 0.5, 0.5], hdr);
+	assert!((half[0] - white[0] / 2.0).abs() < 1e-12, "{half:?}");
+	assert_eq!(reference::layer_signal([0.0; 4], hdr), [0.0; 4]);
+	assert_eq!(
+		reference::layer_signal([0.25, 0.5, 0.75, 1.0], BT709_LIMITED),
+		[0.25, 0.5, 0.75, 1.0]
+	);
+}
+
 /// A gamma 2.2 source is re-encoded with the sRGB transfer the stream
 /// signals: mid-grey and near-black land where the compositor's gamma 2.2
 /// decode puts them, not where a pass-through would.
@@ -1002,7 +1024,7 @@ mod gpu {
 	}
 
 	/// Late composition in the source encoding, as GLES blends it.
-	fn composite(rgb: [f32; 3], (x, y): (u32, u32), layers: &[TestLayer]) -> [f32; 3] {
+	fn composite(rgb: [f32; 3], (x, y): (u32, u32), layers: &[TestLayer], color: Color) -> [f32; 3] {
 		let mut dst = rgb.map(f64::from);
 		for layer in layers {
 			let (rx, ry) = (x as i32 - layer.x, y as i32 - layer.y);
@@ -1013,7 +1035,7 @@ mod gpu {
 			if layer.opaque {
 				o[3] = 1.0;
 			}
-			let o = o.map(|c| c * f64::from(layer.opacity));
+			let o = reference::layer_signal(o, color).map(|c| c * f64::from(layer.opacity));
 			for c in 0..3 {
 				dst[c] = o[c] + dst[c] * (1.0 - o[3]);
 			}
@@ -1098,6 +1120,7 @@ mod gpu {
 				decode_texel(case.source_format, &bytes[offset..offset + texel_size]),
 				(x, y),
 				layers.1,
+				case.color,
 			)
 		};
 		let row = rows(case.extent);
@@ -1453,20 +1476,27 @@ mod gpu {
 				opacity: 1.0,
 			}),
 		];
+		let pq = Color {
+			space: ColorSpace::Bt2020,
+			full_range: true,
+			..BT709_LIMITED
+		};
 		for format in FORMATS {
-			let case = Case {
-				format,
-				frame,
-				extent: conversion_extent(Codec::H264, frame.0, frame.1).unwrap(),
-				color: BT709_LIMITED,
-				source_format: vk::Format::R8G8B8A8_UNORM,
-				source_extent: frame,
-			};
-			assert_agreement(
-				&format!("{format:?} notification + cursor at the edges of 1365x767"),
-				check(context, &case, &image, &source, (&layers, &reference_layers)),
-				failures,
-			);
+			for (color, label) in [(BT709_LIMITED, "SDR"), (pq, "PQ")] {
+				let case = Case {
+					format,
+					frame,
+					extent: conversion_extent(Codec::H264, frame.0, frame.1).unwrap(),
+					color,
+					source_format: vk::Format::R8G8B8A8_UNORM,
+					source_extent: frame,
+				};
+				assert_agreement(
+					&format!("{format:?} notification + cursor at the edges of 1365x767 over {label}"),
+					check(context, &case, &image, &source, (&layers, &reference_layers)),
+					failures,
+				);
+			}
 		}
 	}
 
@@ -1621,17 +1651,23 @@ mod gpu {
 	fn copy_into_planar_images(context: &VideoContext, rng: &mut Rng, failures: &mut Vec<String>) {
 		for with_storage in [false, true] {
 			let mode = if with_storage { "direct-storage" } else { "copied" };
-			for (format, frame, image_extent) in [
-				(ConvertFormat::Nv12, (1366, 768), (1376, 768)),
-				(ConvertFormat::Nv12, (1920, 1080), (1920, 1088)),
-				(ConvertFormat::P010, (1365, 767), (1408, 768)),
-				(ConvertFormat::P010, (3, 5), (64, 64)),
-				(ConvertFormat::Yuv444, (1365, 767), (1376, 768)),
-				(ConvertFormat::Yuv444P10, (5, 7), (16, 16)),
+			// `true`: a cursor over a PQ source, the HDR game case.
+			for (format, frame, image_extent, pq_cursor) in [
+				(ConvertFormat::Nv12, (1366, 768), (1376, 768), false),
+				(ConvertFormat::Nv12, (1920, 1080), (1920, 1088), false),
+				(ConvertFormat::P010, (1365, 767), (1408, 768), false),
+				(ConvertFormat::P010, (1365, 767), (1408, 768), true),
+				(ConvertFormat::P010, (3, 5), (64, 64), false),
+				(ConvertFormat::Yuv444, (1365, 767), (1376, 768), false),
+				(ConvertFormat::Yuv444P10, (5, 7), (16, 16), false),
 			] {
 				let label = format!(
-					"{format:?} {}x{} {mode} into {}x{}",
-					frame.0, frame.1, image_extent.0, image_extent.1
+					"{format:?} {}x{} {mode} into {}x{}{}",
+					frame.0,
+					frame.1,
+					image_extent.0,
+					image_extent.1,
+					if pq_cursor { " with a cursor over PQ" } else { "" }
 				);
 				let Some(target) = planar_image(context, image_extent, vulkan_format(format), with_storage) else {
 					eprintln!("{label}: skipped, {:?} images unsupported", vulkan_format(format));
@@ -1678,6 +1714,15 @@ mod gpu {
 				});
 				free_buffer(context, sentinel);
 
+				let color = if pq_cursor {
+					Color {
+						space: ColorSpace::Bt2020,
+						full_range: true,
+						..BT709_LIMITED
+					}
+				} else {
+					BT709_LIMITED
+				};
 				let mut converter = InputConverter::new(
 					context.clone(),
 					ConversionQueueMode::Auto,
@@ -1685,17 +1730,65 @@ mod gpu {
 					extent,
 					format,
 					4,
-					ColorSpace::Bt709,
-					false,
+					color.space,
+					color.full_range,
 				)
 				.unwrap();
+				converter.set_color(color.space, color.full_range, color.sdr_white_nits);
+				// A 32x24 cursor with every alpha, straddling the right edge.
+				let (cw, ch, cx, cy) = (32u32, 24u32, frame.0 as i32 - 20, 40i32);
+				let cursor: Vec<u8> = (0..cw * ch)
+					.flat_map(|i| {
+						let a = ((i * 11) % 256) as u8;
+						let c = (rng.next() % (u32::from(a) + 1)) as u8;
+						[c, a / 2, a, a]
+					})
+					.collect();
+				let cursor_image = OverlayImage {
+					generation: 1,
+					width: cw,
+					height: ch,
+					format: OverlayFormat::Rgba8,
+					pixels: cursor.clone().into_boxed_slice(),
+				};
+				let layers: Layers<'_> = if pq_cursor {
+					[
+						None,
+						Some(Layer {
+							input: LayerInput::Pixels(&cursor_image),
+							x: cx,
+							y: cy,
+							width: cw,
+							height: ch,
+							opacity: 1.0,
+						}),
+					]
+				} else {
+					[None, None]
+				};
+				let reference_layers: Vec<TestLayer> = if pq_cursor {
+					vec![TestLayer {
+						x: cx,
+						y: cy,
+						width: cw,
+						height: ch,
+						opacity: 1.0,
+						opaque: false,
+						texel: Box::new(move |x, y| {
+							let t = &cursor[((y * cw + x) * 4) as usize..][..4];
+							[t[0], t[1], t[2], t[3]].map(|c| f32::from(c) / 255.0)
+						}),
+					}]
+				} else {
+					Vec::new()
+				};
 				converter
 					.convert(
 						&source,
 						vk::Format::R8G8B8A8_UNORM,
 						false,
 						false,
-						&[None, None],
+						&layers,
 						Target::Image {
 							image: target.image,
 							layout: vk::ImageLayout::GENERAL,
@@ -1723,9 +1816,14 @@ mod gpu {
 				let actual = decode_lenient(&image_layout, &bytes);
 				let rgb = |x: u32, y: u32| {
 					let offset = (y as usize * frame.0 as usize + x as usize) * 4;
-					decode_texel(vk::Format::R8G8B8A8_UNORM, &source_bytes[offset..offset + 4])
+					composite(
+						decode_texel(vk::Format::R8G8B8A8_UNORM, &source_bytes[offset..offset + 4]),
+						(x, y),
+						&reference_layers,
+						color,
+					)
 				};
-				let expected = reference::convert(format, BT709_LIMITED, frame, extent, &rgb, &|_| true);
+				let expected = reference::convert(format, color, frame, extent, &rgb, &|_| true);
 				let sentinel_sample: u16 = if image_layout.info.luma_bytes == 2 {
 					0x5a5a
 				} else {

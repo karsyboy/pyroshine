@@ -289,6 +289,23 @@ pub(super) fn direct_scaling_contract_matches(
 		&& (scale.scale_x - scale.scale_y).abs() < f64::EPSILON
 }
 
+/// Whether a consumer with `caps` can draw sRGB late layers (cursor,
+/// notification) over a directly exported source in `color_space` exactly as
+/// GLES composition would. Over sRGB they blend as they are; over a PQ game
+/// (HDR streams only) a consumer with `PQ_SOURCE` encodes them into PQ first.
+/// Any other source needs GLES composition.
+pub(super) fn late_layers_blend_over(
+	color_space: crate::session::capture::frame::FrameColorSpace,
+	caps: crate::session::capture::admission::OverlayCaps,
+) -> bool {
+	use crate::session::capture::{admission::OverlayCaps, frame::FrameColorSpace};
+	match color_space {
+		FrameColorSpace::Srgb => true,
+		FrameColorSpace::Bt2020Pq => caps.contains(OverlayCaps::PQ_SOURCE),
+		_ => false,
+	}
+}
+
 /// When a surface uses `wp_viewport` to scale its entire uncropped buffer
 /// (`view.src == (0, 0, buffer_size)`) onto `expected_size`, return that
 /// `buffer_size` if `fit_viewport(buffer_size, output)` lands on the exact same
@@ -684,6 +701,28 @@ mod tests {
 				Some(DirectReject::SurfaceTree)
 			);
 		}
+	}
+
+	/// An HDR game with a visible cursor stays direct when the encoder's
+	/// converter can encode the cursor into PQ; PyroWave, which cannot, and
+	/// sources no converter reproduces keep GLES composition.
+	#[test]
+	fn late_layers_blend_over_pq_only_with_a_pq_capable_consumer() {
+		use crate::session::capture::{admission::OverlayCaps, frame::FrameColorSpace};
+		let pyrowave = OverlayCaps::PIXELS.union(OverlayCaps::DMABUF);
+		let converter = pyrowave.union(OverlayCaps::PQ_SOURCE);
+		for caps in [pyrowave, converter] {
+			assert!(super::late_layers_blend_over(FrameColorSpace::Srgb, caps));
+			for other in [
+				FrameColorSpace::ScrgbLinear,
+				FrameColorSpace::Gamma22,
+				FrameColorSpace::Bt1886,
+			] {
+				assert!(!super::late_layers_blend_over(other, caps), "{other:?}");
+			}
+		}
+		assert!(!super::late_layers_blend_over(FrameColorSpace::Bt2020Pq, pyrowave));
+		assert!(super::late_layers_blend_over(FrameColorSpace::Bt2020Pq, converter));
 	}
 
 	#[test]

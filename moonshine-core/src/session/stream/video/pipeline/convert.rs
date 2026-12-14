@@ -714,6 +714,20 @@ pub(crate) mod reference {
 		]
 	}
 
+	/// A premultiplied sRGB late layer texel in the source's signal encoding.
+	/// Over a BT.2020/PQ source it is blended in PQ, as GLES composition
+	/// draws an sRGB element into a PQ frame: unpremultiplied, converted at
+	/// the SDR reference white and premultiplied again.
+	#[cfg(test)]
+	pub(crate) fn layer_signal([r, g, b, a]: [f64; 4], color: Color) -> [f64; 4] {
+		if !matches!(color.space, ColorSpace::Bt2020) || a <= 0.0 {
+			return [r, g, b, a];
+		}
+		let scale = f64::from(color.sdr_white_nits) / 10_000.0;
+		let [r, g, b] = bt709_to_bt2020([r / a, g / a, b / a].map(srgb_to_linear)).map(|c| pq(c * scale) * a);
+		[r, g, b, a]
+	}
+
 	fn round_clamped(value: f64, bits: u32) -> u16 {
 		(value + 0.5).floor().clamp(0.0, f64::from((1u32 << bits) - 1)) as u16
 	}

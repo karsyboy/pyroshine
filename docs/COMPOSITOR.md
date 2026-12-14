@@ -179,12 +179,16 @@ it composites as a layer.
   place and held with the game buffer until the encoder's reads finished; a
   `wl_shm` buffer is copied like a cursor. X formats ignore the alpha byte.
 
-Late layers require sRGB on both the exported surface and each overlay.
-For Wine, the swapchain child can declare HDR even when the window root
-has no color declaration. The compositor checks the surface it will export.
-HDR scenes with overlays use color-managed GLES composition because the
-encoder overlay APIs cannot describe each layer's color space. A clean HDR
-scene remains directly exportable.
+Each overlay must be sRGB. The exported surface must be sRGB too, or, in an
+HDR stream, BT.2020/PQ when the consumer declares `OverlayCaps::PQ_SOURCE`.
+For Wine, the swapchain child can declare HDR even when the window root has no
+color declaration, so the compositor checks the surface it will export. Over a
+PQ source the H.264, HEVC and AV1 converter encodes each layer into PQ before
+the blend, as `color.frag` draws an sRGB element into a PQ frame:
+unpremultiplied, converted at the 203 cd/m² SDR reference white, premultiplied
+again, then blended in PQ. PyroWave's scaler does not declare `PQ_SOURCE`, so
+an HDR scene with overlays is composed with color management there, as is any
+other source encoding. A clean HDR scene remains directly exportable.
 
 Every layer must be 1:1: one surface without subsurface content, buffer scale
 1, normal transform, no viewport crop or scale. A Steam notification must

@@ -2074,9 +2074,10 @@ impl MoonshineCompositor {
 	fn late_layers(
 		&mut self,
 		cursor_presented: Option<&CursorImageStatus>,
+		caps: super::admission::OverlayCaps,
 	) -> Result<(DirectSource, super::frame::FrameOverlays, Option<HeldBuffer>), DirectReject> {
 		let source = self.direct_scene_eligibility(false, false, false)?;
-		if source.color_space != FrameColorSpace::Srgb {
+		if !super::capture::late_layers_blend_over(source.color_space, caps) {
 			return Err(if cursor_presented.is_some() {
 				DirectReject::Cursor
 			} else {
@@ -2650,7 +2651,7 @@ impl MoonshineCompositor {
 				if self.frame_tx.overlay_caps() != super::admission::OverlayCaps::NONE =>
 			{
 				let caps = self.frame_tx.overlay_caps();
-				self.late_layers(cursor_presented.as_ref())
+				self.late_layers(cursor_presented.as_ref(), caps)
 					.and_then(|(source, layers, hold)| {
 						if caps.draws(&layers) {
 							Ok((source, layers, hold))

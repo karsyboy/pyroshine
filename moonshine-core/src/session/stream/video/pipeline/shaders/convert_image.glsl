@@ -107,6 +107,17 @@ vec3 bt709_to_bt2020(vec3 rgb709) {
     );
 }
 
+// Late layers are premultiplied sRGB. Over a BT.2020/PQ source they are
+// blended in PQ, as GLES composition does (`compositor/color.frag`): the
+// layer is unpremultiplied, converted to PQ at the SDR reference white, and
+// premultiplied again before the blend.
+vec4 layer_signal(vec4 o) {
+    if (params.color_space != 1u || o.a <= 0.0)
+        return o;
+    vec3 nits = bt709_to_bt2020(srgb_to_linear(o.rgb / o.a)) * (params.sdr_white_nits / 10000.0);
+    return vec4(linear_to_pq(nits) * o.a, o.a);
+}
+
 vec3 blend_layer0(vec3 dst, ivec2 coord) {
     ivec4 rect = params.layer_rect[0];
     ivec2 rel = coord - rect.xy;
@@ -115,7 +126,7 @@ vec3 blend_layer0(vec3 dst, ivec2 coord) {
     vec4 o = texelFetch(layerImage0, rel, 0);
     if (params.layer_opaque.x != 0u)
         o.a = 1.0;
-    o *= params.layer_opacity.x;
+    o = layer_signal(o) * params.layer_opacity.x;
     return o.rgb + dst * (1.0 - o.a);
 }
 
@@ -127,7 +138,7 @@ vec3 blend_layer1(vec3 dst, ivec2 coord) {
     vec4 o = texelFetch(layerImage1, rel, 0);
     if (params.layer_opaque.y != 0u)
         o.a = 1.0;
-    o *= params.layer_opacity.y;
+    o = layer_signal(o) * params.layer_opacity.y;
     return o.rgb + dst * (1.0 - o.a);
 }
 

@@ -2666,7 +2666,14 @@ impl VideoPipelineInner {
 		// Rate-limits the drop-to-catch-up warning.
 		let mut last_drop_warn: Option<std::time::Instant> = None;
 
-		let _overlay_support = OverlaySupport::declare(frame_rx, OverlayCaps::PIXELS.union(OverlayCaps::DMABUF));
+		// The converter encodes layers into PQ over an HDR game
+		// (`layer_signal` in its shaders); PyroWave's scaler does not.
+		let _overlay_support = OverlaySupport::declare(
+			frame_rx,
+			OverlayCaps::PIXELS
+				.union(OverlayCaps::DMABUF)
+				.union(OverlayCaps::PQ_SOURCE),
+		);
 		let mut convert_window = convert::ConvertWindow::default();
 
 		// Encoding loop - receives frames from compositor.
