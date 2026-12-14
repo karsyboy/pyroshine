@@ -14,6 +14,8 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+## [v0.24.2] - 2026-12-13
+
 ### Added
 
 - **Sunshine-compatible launch environment.** Applications and their host commands get the twelve `SUNSHINE_*` launch variables and matching `MOONSHINE_*` names: the catalog identity, the requested size, FPS, HDR, audio layout and VRR, the name you gave the paired client, the gamepad mask, the host-audio and game-optimization requests (recorded only, not implemented) and a random UUID for each launch. The values are fixed when the application starts, so a reconnect does not change them; HDR is what the client asked for, not what was negotiated. Like Sunshine, an unreadable value falls back to its default instead of refusing the launch, and `surroundParams` is passed on only in its digit form. See [Configuration](CONFIGURATION.md). Contributed by [@ste94pz](https://github.com/ste94pz) in [#32](https://github.com/karsyboy/pyroshine/pull/32).
@@ -24,7 +26,7 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Changed
 
-- **Post commands are now awaited.** The session waits for Undo and post commands before it accepts another launch or finishes stopping the service, so they can no longer race the next session. Each still has 90 s, within a shared 180 s cleanup budget, and each hook runs in its own process group, which is killed with everything the hook started when it is cancelled, times out or fails. A hook that exits non-zero is logged as a warning, as before; only a hook that cannot be confirmed stopped makes Pyroshine restart. The packaged and Nix services now use `KillMode=mixed` and `TimeoutStopSec=270`, so stopping or restarting the service can take up to 4.5 minutes while a hook is still running; custom units need the same settings. In-place restart from the Web UI is refused after an incomplete teardown. Contributed by [@ste94pz](https://github.com/ste94pz) in [#32](https://github.com/karsyboy/pyroshine/pull/32).
+- **Post commands are now awaited.** The session waits for Undo and post commands before it accepts another launch or finishes stopping the service, so they can no longer race the next session. Each still has 90 s, within a shared 180 s cleanup budget, and each hook runs in its own process group, which is killed with everything the hook started when it is cancelled, times out or fails. A hook that exits non-zero is logged as a warning, as before; only a hook that cannot be confirmed stopped makes Pyroshine restart. The packaged and Nix services now use `KillMode=mixed` and `TimeoutStopSec=270`, so stopping or restarting the service can take up to 4.5 minutes while a hook is still running; custom units need the same settings. In-place restart from the Web UI is refused after an incomplete teardown. Contributed by [@ste94pz](https://github.com/ste94pz) in [#32](https://github.com/karsyboy/pyroshine/pull/32). Checked with the workspace tests and end-to-end Pyrolight streams on an AMD host with pre, Do/Undo and post commands (including failing ones), a desktop-scanner override and the launch variables. Not checked: real Moonlight or Nightjar clients and networks, NVIDIA hosts, HDR, the Web UI override dialog, Steam and Lutris scanners with real launchers, a hook that cannot be stopped, and the GPU, controller and reconnect hardware suites.
 
 ## [v0.24.1] - 2026-12-13
 
