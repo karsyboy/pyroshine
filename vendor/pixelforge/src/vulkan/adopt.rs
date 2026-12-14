@@ -595,6 +595,7 @@ impl VideoContextBuilder {
                 owns_device: false,
                 _device_owner: self.device_owner,
                 retired_semaphores: Default::default(),
+                retired_timelines: Default::default(),
                 // The caller owns the instance; reporting is theirs to set up.
                 _instance: None,
             }),

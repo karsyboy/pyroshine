@@ -1032,6 +1032,10 @@ struct VideoContextInner {
     /// waiting on, destroyed with the context. See
     /// [`VideoContext::retire_semaphore`].
     retired_semaphores: std::sync::Mutex<Vec<vk::Semaphore>>,
+    /// Timeline semaphores whose owners are gone, with the last value each
+    /// owner committed, kept for the next [`crate::video::TimelineChain`].
+    /// See [`VideoContext::retire_timeline`].
+    retired_timelines: std::sync::Mutex<Vec<(vk::Semaphore, u64)>>,
     /// The instance the device was created on, when pixelforge created it.
     /// Dropped after the device: `Drop` destroys the device, and the fields are
     /// dropped after `Drop` runs. `None` for an adopted device, whose instance
@@ -1047,7 +1051,15 @@ impl Drop for VideoContextInner {
                 .get_mut()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
-        for semaphore in retired {
+        let timelines = std::mem::take(
+            self.retired_timelines
+                .get_mut()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for semaphore in retired
+            .into_iter()
+            .chain(timelines.into_iter().map(|(semaphore, _)| semaphore))
+        {
             unsafe { self.device.destroy_semaphore(semaphore, None) };
         }
         // Only tear down the device/instance we created ourselves. An adopted
@@ -1207,6 +1219,47 @@ impl VideoContext {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(semaphore);
+    }
+
+    /// Hand over a timeline semaphore whose owner is being dropped, for a
+    /// later [`crate::video::TimelineChain`] to reuse.
+    ///
+    /// Like [`Self::retire_semaphore`], it cannot be destroyed now: a caller may
+    /// still wait on a point its owner handed out, on the GPU or the CPU. It is
+    /// not kept idle until the context goes either, since every encoder,
+    /// converter and PyroWave command stream of a long-lived context would
+    /// leave its semaphores behind; NVIDIA backs each timeline semaphore with
+    /// a device file descriptor. `last` is the last value the owner committed.
+    pub(crate) fn retire_timeline(&self, semaphore: vk::Semaphore, last: u64) {
+        self.inner
+            .retired_timelines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((semaphore, last));
+    }
+
+    /// A retired timeline semaphore that no pending submission signals any
+    /// more, with its current value.
+    ///
+    /// Its counter has reached the last value its old owner committed, so
+    /// every signal of that owner has executed. The new owner signals values
+    /// above the current one: a point the old owner handed out stays
+    /// satisfied, and a pending wait on it may stay in flight, since waits on
+    /// a timeline value are allowed while later values are signalled.
+    pub(crate) fn reuse_timeline(&self) -> Option<(vk::Semaphore, u64)> {
+        let mut retired = self
+            .inner
+            .retired_timelines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let index = retired.iter().position(|&(semaphore, last)| {
+            // A failed query (a lost device) keeps it for the context's drop.
+            unsafe { self.inner.timeline.get_semaphore_counter_value(semaphore) }
+                .is_ok_and(|value| value >= last)
+        })?;
+        let (semaphore, _) = retired.swap_remove(index);
+        let value = unsafe { self.inner.timeline.get_semaphore_counter_value(semaphore) }.ok()?;
+        Some((semaphore, value))
     }
 
     pub(crate) fn video_encode_queue_family(&self) -> Option<u32> {
@@ -2163,6 +2216,7 @@ impl VideoContext {
                 owns_device: true,
                 _device_owner: None,
                 retired_semaphores: Default::default(),
+                retired_timelines: Default::default(),
                 _instance: Some(owner.clone()),
             }),
         })
@@ -2514,5 +2568,58 @@ mod selection_tests {
                 .position(|&(drm, encodes)| selector.matches(drm, None) && encodes),
             Some(1)
         );
+    }
+}
+
+#[cfg(test)]
+mod retired_timeline_tests {
+    use super::*;
+    use crate::video::TimelineChain;
+
+    /// A retired timeline is reused once its last committed value has been
+    /// signalled, and not before; the reusing chain continues above it.
+    #[test]
+    fn retired_timelines_are_reused_after_their_last_signal() {
+        let context = match VideoContextBuilder::new()
+            .app_name("pixelforge-test")
+            .allow_without_encode(true)
+            .build()
+        {
+            Ok(context) => context,
+            Err(error) => {
+                assert!(
+                    std::env::var("PIXELFORGE_REQUIRE_VULKAN").is_err(),
+                    "PIXELFORGE_REQUIRE_VULKAN is set but no device is usable: {error}"
+                );
+                eprintln!("skipping: no usable Vulkan device ({error})");
+                return;
+            }
+        };
+        let signal = |semaphore: vk::Semaphore, value: u64| {
+            let info = vk::SemaphoreSignalInfo::default()
+                .semaphore(semaphore)
+                .value(value);
+            unsafe { context.inner.timeline.signal_semaphore(&info) }.expect("host signal");
+        };
+
+        let mut first = TimelineChain::new(&context).expect("first chain");
+        for _ in 0..3 {
+            first.commit();
+        }
+        let retired = first.semaphore();
+        first.retire(&context);
+
+        // Value 3 is still pending: a new chain must not take it over.
+        let busy = TimelineChain::new(&context).expect("chain while busy");
+        assert_ne!(busy.semaphore(), retired);
+
+        signal(retired, 3);
+        let reused = TimelineChain::new(&context).expect("reusing chain");
+        assert_eq!(reused.semaphore(), retired);
+        assert_eq!(reused.pending_signal(), (retired, 4));
+        assert_eq!(reused.wait(), None);
+
+        busy.retire(&context);
+        reused.retire(&context);
     }
 }

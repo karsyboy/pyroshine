@@ -1101,12 +1101,8 @@ impl<C: VideoCodec> Drop for CodecEncoder<C> {
 
             common.pipeline.destroy(device);
             // A caller may still wait on points these handed out.
-            common
-                .context
-                .retire_semaphore(common.pipeline.timeline_semaphore());
-            common
-                .context
-                .retire_semaphore(common.upload_timeline.semaphore());
+            common.pipeline.timeline().retire(&common.context);
+            common.upload_timeline.retire(&common.context);
 
             destroy_encoder_resources(
                 device,

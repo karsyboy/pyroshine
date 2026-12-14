@@ -937,7 +937,7 @@ impl Drop for Commands {
             device.destroy_fence(self.fence, None);
             device.destroy_command_pool(self.pool, None);
             // Not destroyed here: a caller may still wait on a point handed out.
-            self.context.retire_semaphore(self.timeline.semaphore());
+            self.timeline.retire(&self.context);
         }
     }
 }

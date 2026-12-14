@@ -1,0 +1,294 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: karsyboy <karsyboy@k-ops.cloud>
+Date: Mon, 14 Dec 2026 18:09:39 -0500
+Subject: [PATCH] video: reuse retired timeline semaphores
+
+Encoders, colour converters and PyroWave command streams hand their
+timeline semaphores to the context when they are dropped, because a
+caller may still wait on a point they handed out. The context destroyed
+them only with itself. A context that outlives many encoders, such as a
+streaming session that rebuilds its encoder on every reconfiguration,
+kept every one of them; NVIDIA backs each timeline semaphore with a
+/dev/nvidia0 file descriptor, so a session grew by two descriptors per
+encoder rebuild (RTX 3080, driver 615.78).
+
+Keep retired timelines with the last value their owner committed, and
+give one to the next TimelineChain once its counter has reached that
+value, continuing above its current value. Points the old owner handed
+out stay satisfied, and the number of semaphores is bounded by how many
+chains are alive at once.
+---
+ src/converter/mod.rs    |   2 +-
+ src/encoder/codec.rs    |   8 +--
+ src/encoder/pipeline.rs |   6 +--
+ src/pyrowave/gpu.rs     |   2 +-
+ src/video.rs            |  17 +++++++
+ src/vulkan.rs           | 109 +++++++++++++++++++++++++++++++++++++++-
+ src/vulkan/adopt.rs     |   1 +
+ 7 files changed, 133 insertions(+), 12 deletions(-)
+
+diff --git a/src/converter/mod.rs b/src/converter/mod.rs
+index aec49d0..b402b5c 100644
+--- a/src/converter/mod.rs
++++ b/src/converter/mod.rs
+@@ -1089,7 +1089,7 @@ impl Drop for ColorConverter {
+             // Not destroyed here: an encode may still be waiting on a point
+             // this converter handed out, and that wait outlives the
+             // conversion it is waiting for.
+-            self.context.retire_semaphore(self.timeline.semaphore());
++            self.timeline.retire(&self.context);
+ 
+             // Destroy sampler.
+             device.destroy_sampler(self.sampler, None);
+diff --git a/src/encoder/codec.rs b/src/encoder/codec.rs
+index ea6b460..2573fe6 100644
+--- a/src/encoder/codec.rs
++++ b/src/encoder/codec.rs
+@@ -1101,12 +1101,8 @@ impl<C: VideoCodec> Drop for CodecEncoder<C> {
+ 
+             common.pipeline.destroy(device);
+             // A caller may still wait on points these handed out.
+-            common
+-                .context
+-                .retire_semaphore(common.pipeline.timeline_semaphore());
+-            common
+-                .context
+-                .retire_semaphore(common.upload_timeline.semaphore());
++            common.pipeline.timeline().retire(&common.context);
++            common.upload_timeline.retire(&common.context);
+ 
+             destroy_encoder_resources(
+                 device,
+diff --git a/src/encoder/pipeline.rs b/src/encoder/pipeline.rs
+index ebb22d7..9d132a2 100644
+--- a/src/encoder/pipeline.rs
++++ b/src/encoder/pipeline.rs
+@@ -721,8 +721,8 @@ impl EncodePipeline {
+ 
+     /// The timeline the encodes signal. Retired to the context rather than
+     /// destroyed, since a caller may still wait on a point it handed out.
+-    pub(crate) fn timeline_semaphore(&self) -> vk::Semaphore {
+-        self.timeline.semaphore()
++    pub(crate) fn timeline(&self) -> &TimelineChain {
++        &self.timeline
+     }
+ 
+     /// Barrier: wait for every in-flight frame to be read back.
+@@ -747,7 +747,7 @@ impl EncodePipeline {
+     }
+ 
+     /// Destroy all slot resources. The timeline semaphore is left for the
+-    /// caller to retire, see [`Self::timeline_semaphore`].
++    /// caller to retire, see [`Self::timeline`].
+     ///
+     /// # Safety
+     ///
+diff --git a/src/pyrowave/gpu.rs b/src/pyrowave/gpu.rs
+index bd31e4f..b52a0d6 100644
+--- a/src/pyrowave/gpu.rs
++++ b/src/pyrowave/gpu.rs
+@@ -937,7 +937,7 @@ impl Drop for Commands {
+             device.destroy_fence(self.fence, None);
+             device.destroy_command_pool(self.pool, None);
+             // Not destroyed here: a caller may still wait on a point handed out.
+-            self.context.retire_semaphore(self.timeline.semaphore());
++            self.timeline.retire(&self.context);
+         }
+     }
+ }
+diff --git a/src/video.rs b/src/video.rs
+index d597279..379c3e5 100644
+--- a/src/video.rs
++++ b/src/video.rs
+@@ -756,7 +756,17 @@ pub(crate) struct TimelineChain {
+ }
+ 
+ impl TimelineChain {
++    /// A chain on a retired semaphore of the context when one is free, so a
++    /// context that outlives many encoders keeps a bounded set of them, or on
++    /// a new one. A reused semaphore continues from its current value.
+     pub(crate) fn new(context: &VideoContext) -> Result<Self> {
++        if let Some((semaphore, value)) = context.reuse_timeline() {
++            return Ok(Self {
++                semaphore,
++                next: value + 1,
++                last: 0,
++            });
++        }
+         Ok(Self {
+             semaphore: create_timeline_semaphore(context)?,
+             next: 1,
+@@ -764,6 +774,13 @@ impl TimelineChain {
+         })
+     }
+ 
++    /// Give the semaphore to `context` for a later chain, for an owner that
++    /// is being dropped while a point it handed out may still be waited on.
++    /// See [`VideoContext::retire_timeline`].
++    pub(crate) fn retire(&self, context: &VideoContext) {
++        context.retire_timeline(self.semaphore, self.last);
++    }
++
+     /// What a new submission must wait on to run after the previous one, or
+     /// `None` when nothing has been submitted yet.
+     pub(crate) fn wait(&self) -> Option<(vk::Semaphore, u64)> {
+diff --git a/src/vulkan.rs b/src/vulkan.rs
+index 09ee6b7..edb7cbf 100644
+--- a/src/vulkan.rs
++++ b/src/vulkan.rs
+@@ -1032,6 +1032,10 @@ struct VideoContextInner {
+     /// waiting on, destroyed with the context. See
+     /// [`VideoContext::retire_semaphore`].
+     retired_semaphores: std::sync::Mutex<Vec<vk::Semaphore>>,
++    /// Timeline semaphores whose owners are gone, with the last value each
++    /// owner committed, kept for the next [`crate::video::TimelineChain`].
++    /// See [`VideoContext::retire_timeline`].
++    retired_timelines: std::sync::Mutex<Vec<(vk::Semaphore, u64)>>,
+     /// The instance the device was created on, when pixelforge created it.
+     /// Dropped after the device: `Drop` destroys the device, and the fields are
+     /// dropped after `Drop` runs. `None` for an adopted device, whose instance
+@@ -1047,7 +1051,15 @@ impl Drop for VideoContextInner {
+                 .get_mut()
+                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
+         );
+-        for semaphore in retired {
++        let timelines = std::mem::take(
++            self.retired_timelines
++                .get_mut()
++                .unwrap_or_else(|poisoned| poisoned.into_inner()),
++        );
++        for semaphore in retired
++            .into_iter()
++            .chain(timelines.into_iter().map(|(semaphore, _)| semaphore))
++        {
+             unsafe { self.device.destroy_semaphore(semaphore, None) };
+         }
+         // Only tear down the device/instance we created ourselves. An adopted
+@@ -1209,6 +1221,47 @@ impl VideoContext {
+             .push(semaphore);
+     }
+ 
++    /// Hand over a timeline semaphore whose owner is being dropped, for a
++    /// later [`crate::video::TimelineChain`] to reuse.
++    ///
++    /// Like [`Self::retire_semaphore`], it cannot be destroyed now: a caller may
++    /// still wait on a point its owner handed out, on the GPU or the CPU. It is
++    /// not kept idle until the context goes either, since every encoder,
++    /// converter and PyroWave command stream of a long-lived context would
++    /// leave its semaphores behind; NVIDIA backs each timeline semaphore with
++    /// a device file descriptor. `last` is the last value the owner committed.
++    pub(crate) fn retire_timeline(&self, semaphore: vk::Semaphore, last: u64) {
++        self.inner
++            .retired_timelines
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner())
++            .push((semaphore, last));
++    }
++
++    /// A retired timeline semaphore that no pending submission signals any
++    /// more, with its current value.
++    ///
++    /// Its counter has reached the last value its old owner committed, so
++    /// every signal of that owner has executed. The new owner signals values
++    /// above the current one: a point the old owner handed out stays
++    /// satisfied, and a pending wait on it may stay in flight, since waits on
++    /// a timeline value are allowed while later values are signalled.
++    pub(crate) fn reuse_timeline(&self) -> Option<(vk::Semaphore, u64)> {
++        let mut retired = self
++            .inner
++            .retired_timelines
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner());
++        let index = retired.iter().position(|&(semaphore, last)| {
++            // A failed query (a lost device) keeps it for the context's drop.
++            unsafe { self.inner.timeline.get_semaphore_counter_value(semaphore) }
++                .is_ok_and(|value| value >= last)
++        })?;
++        let (semaphore, _) = retired.swap_remove(index);
++        let value = unsafe { self.inner.timeline.get_semaphore_counter_value(semaphore) }.ok()?;
++        Some((semaphore, value))
++    }
++
+     pub(crate) fn video_encode_queue_family(&self) -> Option<u32> {
+         self.inner.video_encode_queue_family
+     }
+@@ -2163,6 +2216,7 @@ impl VideoContext {
+                 owns_device: true,
+                 _device_owner: None,
+                 retired_semaphores: Default::default(),
++                retired_timelines: Default::default(),
+                 _instance: Some(owner.clone()),
+             }),
+         })
+@@ -2516,3 +2570,56 @@ mod selection_tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod retired_timeline_tests {
++    use super::*;
++    use crate::video::TimelineChain;
++
++    /// A retired timeline is reused once its last committed value has been
++    /// signalled, and not before; the reusing chain continues above it.
++    #[test]
++    fn retired_timelines_are_reused_after_their_last_signal() {
++        let context = match VideoContextBuilder::new()
++            .app_name("pixelforge-test")
++            .allow_without_encode(true)
++            .build()
++        {
++            Ok(context) => context,
++            Err(error) => {
++                assert!(
++                    std::env::var("PIXELFORGE_REQUIRE_VULKAN").is_err(),
++                    "PIXELFORGE_REQUIRE_VULKAN is set but no device is usable: {error}"
++                );
++                eprintln!("skipping: no usable Vulkan device ({error})");
++                return;
++            }
++        };
++        let signal = |semaphore: vk::Semaphore, value: u64| {
++            let info = vk::SemaphoreSignalInfo::default()
++                .semaphore(semaphore)
++                .value(value);
++            unsafe { context.inner.timeline.signal_semaphore(&info) }.expect("host signal");
++        };
++
++        let mut first = TimelineChain::new(&context).expect("first chain");
++        for _ in 0..3 {
++            first.commit();
++        }
++        let retired = first.semaphore();
++        first.retire(&context);
++
++        // Value 3 is still pending: a new chain must not take it over.
++        let busy = TimelineChain::new(&context).expect("chain while busy");
++        assert_ne!(busy.semaphore(), retired);
++
++        signal(retired, 3);
++        let reused = TimelineChain::new(&context).expect("reusing chain");
++        assert_eq!(reused.semaphore(), retired);
++        assert_eq!(reused.pending_signal(), (retired, 4));
++        assert_eq!(reused.wait(), None);
++
++        busy.retire(&context);
++        reused.retire(&context);
++    }
++}
+diff --git a/src/vulkan/adopt.rs b/src/vulkan/adopt.rs
+index 4668408..c44bfcf 100644
+--- a/src/vulkan/adopt.rs
++++ b/src/vulkan/adopt.rs
+@@ -595,6 +595,7 @@ impl VideoContextBuilder {
+                 owns_device: false,
+                 _device_owner: self.device_owner,
+                 retired_semaphores: Default::default(),
++                retired_timelines: Default::default(),
+                 // The caller owns the instance; reporting is theirs to set up.
+                 _instance: None,
+             }),
+-- 
+2.56.1
+

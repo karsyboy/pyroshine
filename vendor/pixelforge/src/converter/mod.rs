@@ -1089,7 +1089,7 @@ impl Drop for ColorConverter {
             // Not destroyed here: an encode may still be waiting on a point
             // this converter handed out, and that wait outlives the
             // conversion it is waiting for.
-            self.context.retire_semaphore(self.timeline.semaphore());
+            self.timeline.retire(&self.context);
 
             // Destroy sampler.
             device.destroy_sampler(self.sampler, None);

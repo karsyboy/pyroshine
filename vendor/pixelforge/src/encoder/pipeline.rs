@@ -721,8 +721,8 @@ impl EncodePipeline {
 
     /// The timeline the encodes signal. Retired to the context rather than
     /// destroyed, since a caller may still wait on a point it handed out.
-    pub(crate) fn timeline_semaphore(&self) -> vk::Semaphore {
-        self.timeline.semaphore()
+    pub(crate) fn timeline(&self) -> &TimelineChain {
+        &self.timeline
     }
 
     /// Barrier: wait for every in-flight frame to be read back.
@@ -747,7 +747,7 @@ impl EncodePipeline {
     }
 
     /// Destroy all slot resources. The timeline semaphore is left for the
-    /// caller to retire, see [`Self::timeline_semaphore`].
+    /// caller to retire, see [`Self::timeline`].
     ///
     /// # Safety
     ///

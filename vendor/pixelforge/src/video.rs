@@ -756,12 +756,29 @@ pub(crate) struct TimelineChain {
 }
 
 impl TimelineChain {
+    /// A chain on a retired semaphore of the context when one is free, so a
+    /// context that outlives many encoders keeps a bounded set of them, or on
+    /// a new one. A reused semaphore continues from its current value.
     pub(crate) fn new(context: &VideoContext) -> Result<Self> {
+        if let Some((semaphore, value)) = context.reuse_timeline() {
+            return Ok(Self {
+                semaphore,
+                next: value + 1,
+                last: 0,
+            });
+        }
         Ok(Self {
             semaphore: create_timeline_semaphore(context)?,
             next: 1,
             last: 0,
         })
+    }
+
+    /// Give the semaphore to `context` for a later chain, for an owner that
+    /// is being dropped while a point it handed out may still be waited on.
+    /// See [`VideoContext::retire_timeline`].
+    pub(crate) fn retire(&self, context: &VideoContext) {
+        context.retire_timeline(self.semaphore, self.last);
     }
 
     /// What a new submission must wait on to run after the previous one, or
