@@ -3,7 +3,7 @@ mod dyn_buffer;
 mod record;
 
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::time;
@@ -238,8 +238,6 @@ pub(crate) struct PulseServer {
 	demand: crate::session::stream::MediaDemand,
 	/// Reusable scratch list of client tokens flushed each audio clock tick.
 	flush_tokens: Vec<mio::Token>,
-	/// Reusable socket read scratch buffer shared across clients on this thread.
-	read_scratch: Box<[u8]>,
 
 	clients: BTreeMap<mio::Token, Client>,
 	server_state: ServerState,
@@ -448,7 +446,6 @@ impl PulseServer {
 			discard_buf: Vec::new(),
 			demand,
 			flush_tokens: Vec::new(),
-			read_scratch: vec![0u8; READ_SCRATCH_SIZE].into_boxed_slice(),
 			clients: BTreeMap::new(),
 			server_state: ServerState {
 				server_info,
@@ -733,7 +730,6 @@ impl PulseServer {
 	fn recv(&mut self, client_token: mio::Token) -> Result<Received, Error> {
 		let result = (|| -> Result<Received, Error> {
 			let client = self.clients.get_mut(&client_token).unwrap();
-			let read_scratch = &mut *self.read_scratch;
 
 			let mut read_size;
 			let mut budget = READ_BUDGET;
@@ -742,7 +738,7 @@ impl PulseServer {
 				// Handle every complete request already buffered.
 				loop {
 					if client.incoming.len() < pulse::DESCRIPTOR_SIZE {
-						read_size = read_scratch.len();
+						read_size = READ_SCRATCH_SIZE;
 						break;
 					}
 
@@ -820,20 +816,32 @@ impl PulseServer {
 				if budget == 0 {
 					return Ok(Received::Budget);
 				}
-				let size = read_size.min(budget).min(read_scratch.len());
-				let n = match client.socket.read(&mut read_scratch[..size]) {
-					Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-						return Ok(Received::Drained);
+				let size = read_size.min(budget).min(READ_SCRATCH_SIZE);
+				if client.incoming.is_empty() {
+					// Reclaim any leading advanced prefix before reserving so
+					// the backing buffer is reused without shifting or growing.
+					client.incoming.clear();
+				}
+				client.incoming.reserve(size);
+				let old_len = client.incoming.len();
+				let spare = &mut client.incoming.spare_capacity_mut()[..size];
+				let n = match rustix::io::read(&client.socket, spare) {
+					Ok((init, _)) => init.len(),
+					Err(errno) => {
+						let e = std::io::Error::from(errno);
+						if e.kind() == std::io::ErrorKind::WouldBlock {
+							return Ok(Received::Drained);
+						}
+						if e.kind() == std::io::ErrorKind::Interrupted {
+							continue;
+						}
+						// The peer closed with unread replies queued: an ordinary
+						// disconnect, ended like EOF rather than reported as an error.
+						if ends_stream(&e) {
+							return Ok(Received::Closed);
+						}
+						return Err(format!("recv error: {e}").into());
 					},
-					Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-						continue;
-					},
-					// The peer closed with unread replies queued: an ordinary
-					// disconnect, ended like EOF rather than reported as an error.
-					Err(e) if ends_stream(&e) => {
-						return Ok(Received::Closed);
-					},
-					v => v.map_err(|e| -> Error { format!("recv error: {e}").into() })?,
 				};
 				if n == 0 {
 					if !client.incoming.is_empty() {
@@ -844,7 +852,9 @@ impl PulseServer {
 					}
 					return Ok(Received::Closed);
 				}
-				client.incoming.extend_from_slice(&read_scratch[..n]);
+				// SAFETY: `rustix::io::read` initialized the first `n` bytes of
+				// `spare` (`n <= size <= spare_capacity_mut().len()`).
+				unsafe { client.incoming.set_len(old_len + n) };
 				budget -= n;
 			}
 		})();
@@ -1035,12 +1045,17 @@ impl PulseServer {
 
 		self.record_tick(num_frames as usize)?;
 
-		// Flush pending output for all clients. WouldBlock is handled gracefully
-		// (buffered + WRITABLE interest); a stuck client is dropped, never the
-		// whole server. Reuse the token scratch buffer across ticks.
+		// Flush pending output only for clients that actually queued replies.
+		// WouldBlock is handled gracefully (buffered + WRITABLE interest); a
+		// stuck client is dropped, never the whole server.
 		let mut tokens = std::mem::take(&mut self.flush_tokens);
 		tokens.clear();
-		tokens.extend(self.clients.keys().copied());
+		tokens.extend(
+			self.clients
+				.iter()
+				.filter(|(_, client)| !client.outgoing.is_empty())
+				.map(|(&token, _)| token),
+		);
 		for &token in &tokens {
 			self.flush_client(token);
 		}

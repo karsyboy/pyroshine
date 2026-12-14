@@ -233,8 +233,10 @@ The conversion writes into the encoder's current input slot
 (`InputConverter::submit_convert`). On Vulkan Video, the encode submission
 chains directly onto that timeline point (`Frame::input(slot).wait(&[point])`)
 so VCN starts as soon as compute finishes on the GPU without a CPU fence
-round-trip in between; `InputConverter::finish_convert` then waits on the
-conversion's own fence (bounded at 5 s) and releases the source DMA-BUF and
+round-trip in between; `InputConverter::finish_convert` then waits directly on
+that timeline semaphore value (bounded at 5 s, avoiding per-frame binary fence
+resets), samples GPU conversion timestamps 1-in-16, and releases the source
+DMA-BUF and
 transient imports immediately, keeping source buffer hold time unchanged. A GPU
 that stops without reporting device loss stops the stream like device loss
 instead of hanging the encode thread, and the converter refuses further work

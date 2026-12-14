@@ -1130,6 +1130,12 @@ pub(crate) struct InputConverter {
 	stalled: std::cell::Cell<bool>,
 	query_pool: vk::QueryPool,
 	timestamp_period_ns: f64,
+	/// Frame counter for 1-in-16 GPU timestamp sampling so steady-state
+	/// submissions skip per-frame query resets, EOP timestamp flushes, and
+	/// query readbacks while still keeping 5-second averages representative.
+	timestamp_frame_index: u64,
+	/// Whether the currently pending conversion wrote timestamps into `query_pool`.
+	pending_timestamp: bool,
 }
 
 impl InputConverter {
@@ -1274,6 +1280,8 @@ impl InputConverter {
 			stalled: std::cell::Cell::new(false),
 			query_pool: vk::QueryPool::null(),
 			timestamp_period_ns: f64::from(limits.timestamp_period),
+			timestamp_frame_index: 0,
+			pending_timestamp: false,
 			context,
 		};
 		// Partially created objects are released by Drop on error.
@@ -2168,15 +2176,20 @@ impl InputConverter {
 			}
 			device.update_descriptor_sets(&writes[..write_count], &[]);
 
+			let sample_timestamps =
+				self.query_pool != vk::QueryPool::null() && self.timestamp_frame_index.is_multiple_of(16);
+			self.timestamp_frame_index = self.timestamp_frame_index.wrapping_add(1);
+			self.pending_timestamp = sample_timestamps;
+
 			device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
-			if self.query_pool != vk::QueryPool::null() && self.context.has_host_query_reset() {
+			if sample_timestamps && self.context.has_host_query_reset() {
 				device.reset_query_pool(self.query_pool, 0, 2);
 			}
 			device.begin_command_buffer(
 				cmd,
 				&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
 			)?;
-			if self.query_pool != vk::QueryPool::null() {
+			if sample_timestamps {
 				if !self.context.has_host_query_reset() {
 					device.cmd_reset_query_pool(cmd, self.query_pool, 0, 2);
 				}
@@ -2303,7 +2316,7 @@ impl InputConverter {
 				&[],
 				&releases,
 			);
-			if self.query_pool != vk::QueryPool::null() {
+			if sample_timestamps {
 				device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.query_pool, 1);
 			}
 			device.end_command_buffer(cmd)?;
@@ -2560,9 +2573,14 @@ impl InputConverter {
 			}
 			device.update_descriptor_sets(&writes[..write_count], &[]);
 
+			let sample_timestamps =
+				self.query_pool != vk::QueryPool::null() && self.timestamp_frame_index.is_multiple_of(16);
+			self.timestamp_frame_index = self.timestamp_frame_index.wrapping_add(1);
+			self.pending_timestamp = sample_timestamps;
+
 			device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
-			if self.query_pool != vk::QueryPool::null() && self.context.has_host_query_reset() {
-				// This converter has one query pool and waits its fence before
+			if sample_timestamps && self.context.has_host_query_reset() {
+				// This converter has one query pool and waits its timeline before
 				// returning from every dispatch, so no prior GPU use is in flight.
 				device.reset_query_pool(self.query_pool, 0, 2);
 			}
@@ -2570,7 +2588,7 @@ impl InputConverter {
 				cmd,
 				&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
 			)?;
-			if self.query_pool != vk::QueryPool::null() {
+			if sample_timestamps {
 				if !self.context.has_host_query_reset() {
 					device.cmd_reset_query_pool(cmd, self.query_pool, 0, 2);
 				}
@@ -2708,7 +2726,7 @@ impl InputConverter {
 				&[],
 				&release,
 			);
-			if self.query_pool != vk::QueryPool::null() {
+			if sample_timestamps {
 				device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.query_pool, 1);
 			}
 			device.end_command_buffer(cmd)?;
@@ -2890,14 +2908,14 @@ impl InputConverter {
 		}
 	}
 
-	/// Submit `cmd` signaling both `self.fence` (for CPU release of source
-	/// imports) and `self.timeline` (so Vulkan Video encodes can wait on the
-	/// GPU without waiting for the CPU fence round-trip).
+	/// Submit `cmd` signaling `self.timeline` so Vulkan Video encodes can wait
+	/// on the GPU without a CPU round-trip and [`Self::wait_and_read_timestamps`]
+	/// can wait directly on the timeline semaphore without signaling/resetting a
+	/// separate binary fence.
 	///
 	/// # Safety
 	///
-	/// `cmd` was recorded from this converter's pool, is executable, and
-	/// `self.fence` is unsignaled.
+	/// `cmd` was recorded from this converter's pool and is executable.
 	unsafe fn submit_with_timeline(&mut self, cmd: vk::CommandBuffer) -> Result<pixelforge::TimelinePoint, vk::Result> {
 		if self.stalled.get() {
 			return Err(vk::Result::TIMEOUT);
@@ -2914,34 +2932,36 @@ impl InputConverter {
 		// SAFETY: guaranteed by the caller; `self.timeline` is a valid timeline
 		// semaphore owned by this device and `next_value > self.timeline_value`.
 		unsafe {
-			self.context.submit(self.queue, &[submit_info], self.fence)?;
+			self.context.submit(self.queue, &[submit_info], vk::Fence::null())?;
 		}
 		self.timeline_value = next_value;
 		Ok(pixelforge::TimelinePoint::new(self.timeline, next_value))
 	}
 
-	/// Wait for `self.fence` after a submission, reset it, and read timestamp
-	/// query results when supported.
+	/// Wait for `self.timeline` to reach `self.timeline_value`, and read
+	/// timestamp query results when this submission sampled them.
 	///
 	/// # Safety
 	///
-	/// `self.fence` was submitted on `self.queue` and has not been waited on yet.
-	unsafe fn wait_and_read_timestamps(&self) -> Result<ConvertOutcome, vk::Result> {
+	/// `submit_with_timeline` submitted `self.command_buffer` signaling
+	/// `self.timeline` at `self.timeline_value`.
+	unsafe fn wait_and_read_timestamps(&mut self) -> Result<ConvertOutcome, vk::Result> {
 		let device = self.context.device();
+		let semaphores = [self.timeline];
+		let values = [self.timeline_value];
+		let wait_info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
 		// SAFETY: guaranteed by the caller.
-		unsafe {
-			match device.wait_for_fences(&[self.fence], true, GPU_WAIT_TIMEOUT.as_nanos() as u64) {
-				Err(vk::Result::TIMEOUT) => {
-					self.stalled.set(true);
-					return Err(vk::Result::TIMEOUT);
-				},
-				waited => {
-					device.reset_fences(&[self.fence])?;
-					waited?;
-				},
-			}
+		let waited = unsafe { device.wait_semaphores(&wait_info, GPU_WAIT_TIMEOUT.as_nanos() as u64) };
+		let sampled = self.pending_timestamp;
+		self.pending_timestamp = false;
+		match waited {
+			Err(vk::Result::TIMEOUT) => {
+				self.stalled.set(true);
+				return Err(vk::Result::TIMEOUT);
+			},
+			other => other?,
 		}
-		let gpu_ns = (self.query_pool != vk::QueryPool::null())
+		let gpu_ns = sampled
 			.then(|| {
 				let mut stamps = [0u64; 2];
 				// SAFETY: both queries were written by the completed submission.

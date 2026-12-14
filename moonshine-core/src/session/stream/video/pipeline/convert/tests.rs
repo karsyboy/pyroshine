@@ -2831,16 +2831,24 @@ mod gpu {
 							.unwrap();
 					}
 					const N: u32 = 300;
-					let (mut wall_ns, mut gpu_ns) = (0u128, 0u64);
+					let (mut wall_ns, mut gpu_ns, mut gpu_samples) = (0u128, 0u64, 0u32);
 					for _ in 0..N {
 						let t = std::time::Instant::now();
-						gpu_ns += converter
+						if let Some(ns) = converter
 							.convert(&source, vk::Format::R8G8B8A8_UNORM, false, false, &[None, None], target)
 							.unwrap()
 							.gpu_ns
-							.unwrap_or(0);
+						{
+							gpu_ns += ns;
+							gpu_samples += 1;
+						}
 						wall_ns += t.elapsed().as_nanos();
 					}
+					let gpu_us = if gpu_samples > 0 {
+						gpu_ns as f64 / f64::from(gpu_samples) / 1e3
+					} else {
+						0.0
+					};
 					eprintln!(
 						"TIMING {} {format:?} {}x{} (conversion {}x{}) {mode:?} async={}: {:.1} us GPU, {:.1} us wall",
 						device_name(&context),
@@ -2849,7 +2857,7 @@ mod gpu {
 						extent.0,
 						extent.1,
 						converter.async_compute,
-						gpu_ns as f64 / f64::from(N) / 1e3,
+						gpu_us,
 						wall_ns as f64 / f64::from(N) / 1e3
 					);
 				}
