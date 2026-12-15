@@ -38,7 +38,7 @@ only the streaming user can get.
    ```
 
    It prints the address and a code that is valid for 15 minutes. Portable
-   installs run `/opt/pyroshine/start-pyroshine.sh web setup`; NixOS runs
+   installs run `/opt/pyroshine/bin/pyroshine web setup`; NixOS runs
    `moonshine web setup`.
 2. Open the address, enter the code and choose a password (at least 8
    characters). You are signed in and see **Home**.
@@ -77,7 +77,7 @@ an SSH tunnel. This is the usual way to manage a headless host.
 | Connection refused | The service runs (`systemctl status "pyroshine@$USER"`), its log shows **Web management interface available**, and the tunnel is still open. |
 | **Open Pyroshine through its own address** | The browser used another host name. Use `127.0.0.1`, or add the name to [`allowed_hosts`](CONFIGURATION.md#management). |
 | Sign-in refused or **Too many failed attempts** | Wait for the delay shown, or reset the password with `pyroshine web setup --reset`. |
-| `pyroshine web setup` cannot reach Pyroshine | Run it as the streaming user, without sudo. A headless host needs [lingering](INSTALLATION.md#headless-setup). |
+| `pyroshine web setup` cannot reach Pyroshine | Run it as the streaming user, without sudo. Headless management uses the service runtime. |
 
 ## Access from another device
 
@@ -127,7 +127,7 @@ Use this when you cannot reach the web interface, or prefer a terminal.
    ```
 
    Over SSH, sign in as that user, or run `ssh -t user@host 'pyroshine pair'`.
-   Portable installs run `/opt/pyroshine/start-pyroshine.sh pair`; NixOS runs
+   Portable installs run `/opt/pyroshine/bin/pyroshine pair`; NixOS runs
    `moonshine pair`.
 2. Start pairing in Moonlight or Pyrolight. The command waits up to five
    minutes for a request.
@@ -137,8 +137,9 @@ Use this when you cannot reach the web interface, or prefer a terminal.
 
 Pairing worked when the command prints **Device paired** and the client shows
 the host's applications. `pyroshine pair --name "Living room"` names the
-device. The command needs the server's session bus; a wrong PIN, an expired or
-replaced request, or a server restart needs a new attempt.
+device. Run the command as the streaming user; it discovers the server's private
+management bus without a desktop login. A wrong PIN, an expired or replaced
+request, or a server restart needs a new attempt.
 
 ## Manage clients
 
@@ -437,7 +438,8 @@ The tray is a separate process and holds no streaming resources: hiding it, or
 a crash, leaves the server, the web interface and any stream running. After a
 crash the service starts it again. Every management task opens in the
 browser, where you sign in as usual; the tray never passes a password or
-token to the page.
+token to the page. Its management connection uses the daemon’s private bus;
+the icon, notifications and launcher activation remain on the desktop bus.
 
 | Tray icon | Meaning |
 | --- | --- |

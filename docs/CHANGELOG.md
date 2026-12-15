@@ -14,6 +14,16 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Fixed
+
+- **Wayland application environment and tray connection.** Game Mode identifies its isolated Wayland session even with XWayland available, allowing input remappers to select their native backend. The desktop tray connects to the private management bus directly, waits for its name at startup and retries after a transport failure. Desktop icons, notifications and launcher activation stay on the desktop bus.
+
+- **Headless application compatibility and Desktop Mode recovery.** Preserve service and user executable search paths, including conventional home bin directories without a login. Confirm ended graphical logins with logind even when Wayland reuses an inode; retire their recovery journal only after audio cleanup. A failed desktop restoration no longer blocks isolated Game Mode after streaming teardown. Close uncommitted virtual captures before restoring displays when a saved physical output remains enabled, and avoid reapplying an unchanged layout. Resolve the capture node's PipeWire serial before linking it. Explicitly shut down the tray worker and reduce repeated management-bus absence logs. Checked on Ubuntu 26.04.1 with an RTX 3090 Ti and Intel P630, GNOME and system-wide PipeWire: capture-node resolution, recovery after compositor failure, audio cleanup and subsequent Game Mode. Full Desktop Mode streaming and normal restoration on this multi-GPU host, KDE and other distributions are not yet validated.
+
+### Changed
+
+- **Autonomous headless runtime.** The system service owns its runtime and local management bus, without requiring login or lingering. Game Mode keeps its runtime isolated even when the sandbox user manager is unavailable; a standalone private bus replaces the old host-bus fallback. Desktop integration uses the actual desktop runtime and reconnects when the bus or optional desktop services change. The executable performs startup setup directly; the old wrapper remains a compatibility alias. Native packages grant the service DRM render-group access and use `multi-user.target`. The installer migrates enabled units when boot enablement is requested, and package upgrades print migration guidance. Health checks report a missing `dbus-daemon` without blocking streaming. Checked on Ubuntu 26.04.1 with an RTX 3090 Ti: native DEB upgrade, headless startup and CLI, Steam, Lutris/Proton, AntiMicroX automatic uinput selection, GNOME login/logout and tray, pairing notifications and service restart. Cross-distribution packaging and the full no-user-manager sandbox path still need hardware validation.
+
 ## [v0.24.2] - 2026-12-13
 
 ### Added

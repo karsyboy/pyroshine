@@ -1,8 +1,7 @@
 # Pyroshine on NixOS
 
 Use this module instead of the prebuilt `.deb`/`.rpm`/portable installer.
-It builds against your NixOS dependency set, installs device integration, enables
-user lingering, and starts the server declaratively. GPU/driver and client
+It builds against your NixOS dependency set, installs device integration, and starts the server declaratively. GPU/driver and client
 [requirements](../README.md#requirements) still apply. The flake defines
 `x86_64-linux` and `aarch64-linux` packages; that does not establish that every
 ARM system can stream.
@@ -104,8 +103,8 @@ Nix path.
 
 ## Headless input and sleep
 
-Lingering is enabled automatically so the user's systemd manager and D-Bus bus
-remain available without a graphical login. For headless gamepads, add
+The system service creates its own runtime and local management bus. It does
+not require lingering or a graphical login. For headless gamepads, add
 `uinput` (so the service can create virtual devices through `/dev/uinput`, which
 the module's `hardware.uinput` gives to that group) and `input` (for
 `/dev/uhid`, which the DualSense uses, and so games can read the virtual
@@ -150,8 +149,8 @@ nix build github:karsyboy/pyroshine
 ./result/bin/moonshine --help
 ```
 
-Building the package alone does not activate the service, device rules,
-lingering or firewall; use the module for a complete installation. To develop:
+Building the package alone does not activate the service, device rules
+or firewall; use the module for a complete installation. To develop:
 
 ```sh
 nix develop

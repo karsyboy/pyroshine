@@ -18,9 +18,8 @@ A `.deb` or `.rpm` installing is not proof that an older Debian, Ubuntu,
 Fedora or RHEL release works. On an older system, upgrade the distribution or
 [build from source](../CONTRIBUTING.md#manually-building-the-app); do not
 replace its glibc by hand. Pyroshine also needs systemd, Linux 5.3 or newer,
-and the streaming user's systemd user manager and session bus (a desktop
-login or [lingering](#headless-setup) provides them). A monitor or desktop
-session is optional.
+and `dbus-daemon`. Game Mode and local management do not need a login,
+lingering or the host user manager. A monitor or desktop session is optional.
 
 **GPU.** One GPU must do both capture and encoding: EGL/GBM capture and Vulkan
 DMA-BUF import on the **same** device. The health check tests the real driver
@@ -128,8 +127,7 @@ and, if you have never set one, set a password with `passwd` so sudo works.
    ```
 
    It asks which user to install for, whether to start Pyroshine at boot,
-   whether to keep it running while you are logged out (lingering), and
-   whether to add the user to the `input` group for headless gamepads. It
+   and whether to add the user to the `input` group for headless gamepads. It
    shows every command before running it with sudo, and checks each download
    against the release's `SHA256SUMS`.
 
@@ -148,9 +146,9 @@ and, if you have never set one, set a password with `passwd` so sudo works.
 
    - **opt (SteamOS and other distributions):** start the service the same
      way. A new login shell puts `/opt/pyroshine/bin` on your `PATH`; until
-     you open one, use `/opt/pyroshine/start-pyroshine.sh` wherever other
+     you open one, use `/opt/pyroshine/bin/pyroshine` wherever other
      guides say `pyroshine`, for example
-     `/opt/pyroshine/start-pyroshine.sh web setup`.
+     `/opt/pyroshine/bin/pyroshine web setup`.
 
      ```sh
      sudo systemctl enable --now "pyroshine@$USER"
@@ -194,7 +192,7 @@ bubblewrap. Install missing ones with your system's package mechanism; see
 | `--dry-run` | Show the method and every command; change nothing. |
 | `--user USER` | Install for this user (default: the current user). |
 | `--enable` / `--no-enable` | Start at boot, or not (default: ask). |
-| `--linger` / `--no-linger` | Keep running while logged out, or not (default: ask). |
+| `--linger` / `--no-linger` | Explicitly enable lingering, or leave it unchanged (not required). |
 | `--input-group` / `--no-input-group` | Add the user to `input`, or not (default: ask). |
 | `--start` / `--no-start` | Start after installing, or not (default: ask). |
 | `--healthcheck` / `--no-healthcheck` | Run the health check, or not (default: ask). |
@@ -205,7 +203,7 @@ An existing installation keeps its method. The script refuses to touch a
 host can install without questions:
 
 ```sh
-bash pyroshine-install.sh --user "$USER" --enable --linger --input-group --no-start
+bash pyroshine-install.sh --user "$USER" --enable --input-group --no-start
 ```
 
 To upgrade, download and run the latest script again. To remove Pyroshine,
@@ -220,23 +218,30 @@ For binaries you built yourself, see
 Do this on a host where nobody stays signed in to a desktop. Run the commands
 as the streaming user (or replace `$USER` with that account):
 
-1. Keep the user's systemd manager and session bus running while logged out:
+Game Mode starts independently of the desktop. The packaged service creates
+`/run/pyroshine-<user>` (mode 0700) and starts at `multi-user.target`.
+The local management bus and Game Mode sockets stay in that runtime, not in
+`/run/user/<uid>`. Running the executable outside systemd uses a private,
+locked `/tmp/pyroshine-<uid>` directory instead.
 
-   ```sh
-   sudo loginctl enable-linger "$USER"
-   ```
+For virtual gamepads without an active desktop seat:
 
-2. Allow the virtual gamepads without an active desktop seat:
+```sh
+sudo usermod -aG input "$USER"
+```
 
-   ```sh
-   sudo usermod -aG input "$USER"
-   ```
+Restart the service after changing group membership. The native service
+also grants the `render` group for DRM render nodes; NixOS grants `video`.
+On hosts with different device ownership, follow the GPU healthcheck guidance.
+The installer does not enable lingering unless `--linger` is explicitly used,
+and never disables lingering that other services may need.
 
-3. Log out and back in. If the user manager keeps the old groups, reboot.
-
-On a desktop that you stay signed in to, the seat already grants device
-access and neither step is needed. The install script can do both steps for
-you. NixOS enables lingering itself; see [NixOS](NIXOS.md#headless-input-and-sleep).
+Existing installations enabled against `default.target` should run
+`sudo systemctl reenable "pyroshine@$USER"` after upgrading through a package
+manager. The installer does this when enabling the service on boot. Do not
+reenable an intentionally disabled instance. Check custom
+drop-ins for dependencies on `graphical.target`, `user@UID.service`, or
+`/run/user/UID`. The old startup script remains as a compatibility alias only.
 
 To manage a headless host from another computer, open the web interface
 [through an SSH tunnel](MANAGEMENT.md#sign-in-over-ssh) or
