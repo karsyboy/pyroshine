@@ -796,9 +796,9 @@ bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float
 	{
 		vec4 gamma_space_transform[3];
 		vec4 primary_transform[3];
-		vec4 quant_resolution[3];
-		vec4 rdo_distortion_scale[3];
-		ivec4 block_offset[3];
+		vec4 quant_resolution;
+		vec4 rdo_distortion_scale;
+		ivec4 block_offset;
 		ivec4 overlay_rect[2];
 		ivec2 resolution;
 		ivec2 aligned_resolution;
@@ -881,14 +881,11 @@ bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float
 		overlay_opaque[i] = rgb.overlays[i].opaque ? 1u : 0u;
 	}
 
-	const bool fuse_chroma_444 = chroma == ChromaSubsampling::Chroma444;
-
 	auto start_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
-	// Level 0: fused 1:1 RGB -> YCbCr -> DWT L0 -> Quant HL0/LH0/HH0 + LL0.
-	// In 4:2:0 this processes Y and writes half-res Cb/Cr planes; in 4:4:4 it
-	// fuses Y, Cb, and Cr Level 0 DWT+Quant directly into component_ll_views[0..2][0].
-	cmd.set_program(shaders.dwt_quant_rgb[Configuration::get().get_precision()][fuse_chroma_444 ? 1 : 0]);
+	// Level 0: fused 1:1 RGB -> YCbCr -> DWT L0 -> Quant HL0/LH0/HH0 + LL0 for Y.
+	// Cb/Cr are written to planes: half resolution in 4:2:0, full resolution in 4:4:4.
+	cmd.set_program(shaders.dwt_quant_rgb[Configuration::get().get_precision()]);
 	cmd.set_subgroup_size_log2(true, 3, 7);
 	cmd.set_specialization_constant_mask(0xf);
 	cmd.set_specialization_constant(0, flags);
@@ -901,16 +898,8 @@ bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float
 	cmd.set_storage_buffer(0, 2, *meta_buffer);
 	cmd.set_storage_buffer(0, 3, *block_stat_buffer);
 	cmd.set_storage_buffer(0, 4, *payload_data);
-	if (fuse_chroma_444)
-	{
-		cmd.set_storage_texture(0, 5, *component_ll_views[1][0]);
-		cmd.set_storage_texture(0, 6, *component_ll_views[2][0]);
-	}
-	else
-	{
-		cmd.set_unorm_storage_texture(0, 5, *rgb.chroma_views[0]);
-		cmd.set_unorm_storage_texture(0, 6, *rgb.chroma_views[1]);
-	}
+	cmd.set_unorm_storage_texture(0, 5, *rgb.chroma_views[0]);
+	cmd.set_unorm_storage_texture(0, 6, *rgb.chroma_views[1]);
 	cmd.set_texture(0, 7, rgb.overlays[0].view ? *rgb.overlays[0].view : *rgb.input);
 	cmd.set_texture(0, 8, rgb.overlays[1].view ? *rgb.overlays[1].view : *rgb.input);
 
@@ -996,32 +985,25 @@ bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float
 	ubo->range_scale = rgb.range_scale;
 	ubo->block_count_8x8 = uint32_t(block_count_8x8);
 
-	const int fused_components = fuse_chroma_444 ? NumComponents : 1;
-	for (int c = 0; c < fused_components; c++)
+	for (int band = 1; band < 4; band++)
 	{
-		for (int band = 1; band < 4; band++)
-		{
-			float quant_res = quant_scale < 0.0f ? get_quant_resolution(0, c, band) : quant_scale;
-			ubo->quant_resolution[c][band] = 1.0f / decode_quant(encode_quant(1.0f / quant_res));
-			ubo->rdo_distortion_scale[c][band] = get_quant_rdo_distortion_scale(0, c, band) * (1.0f / 256.0f);
-			ubo->block_offset[c][band] = block_meta[c][0][band].block_offset_8x8;
-		}
+		float quant_res = quant_scale < 0.0f ? get_quant_resolution(0, 0, band) : quant_scale;
+		ubo->quant_resolution[band] = 1.0f / decode_quant(encode_quant(1.0f / quant_res));
+		ubo->rdo_distortion_scale[band] = get_quant_rdo_distortion_scale(0, 0, band) * (1.0f / 256.0f);
+		ubo->block_offset[band] = block_meta[0][0][band].block_offset_8x8;
 	}
 
-	PYROWAVE_BEGIN_REGION(cmd, fuse_chroma_444 ? "DWT+Quant level 0 YCbCr (RGB fused)" : "DWT+Quant level 0 Y (RGB fused)");
+	PYROWAVE_BEGIN_REGION(cmd, "DWT+Quant level 0 Y (RGB fused)");
 	cmd.dispatch((aligned_width + 31) / 32, (aligned_height + 31) / 32, 1);
 	PYROWAVE_END_REGION(cmd);
 
-	// Transition written 4:2:0 chroma planes for sampling and synchronize LL0.
-	if (!fuse_chroma_444)
+	// Transition written chroma planes for sampling and synchronize LL0.
+	for (int i = 0; i < 2; i++)
 	{
-		for (int i = 0; i < 2; i++)
-		{
-			cmd.image_barrier(*rgb.chroma_images[i],
-			                  VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
-			                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-			                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-		}
+		cmd.image_barrier(*rgb.chroma_images[i],
+		                  VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
+		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 	}
 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
@@ -1034,6 +1016,45 @@ bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float
 	cmd.set_storage_buffer(0, 4, *payload_data);
 	cmd.set_specialization_constant_mask(0xf);
 	cmd.set_specialization_constant(3, false);
+
+	// For 4:4:4, Cb and Cr also need Level 0 DWT+Quant from chroma_views[0..1].
+	// Separate passes are faster than fusing them into the RGB pass on every GPU
+	// measured (RX 9070 XT, RTX 3080, UHD 730): the fused shader needed three
+	// times the shared memory and more registers.
+	if (chroma == ChromaSubsampling::Chroma444)
+	{
+		cmd.set_specialization_constant(2, false);
+		for (int c = 1; c < NumComponents; c++)
+		{
+			DWTQuantPushData push = {};
+			push.level_resolution = ivec2(int(l0_width), int(l0_height));
+			push.resolution_8x8_blocks = ivec2(int((l0_width + 7) / 8), int((l0_height + 7) / 8));
+			push.block_stride = block_meta[c][0][1].block_stride_8x8;
+			push.block_count_8x8 = uint32_t(block_count_8x8);
+			for (int band = 1; band < 4; band++)
+			{
+				float quant_res = quant_scale < 0.0f ? get_quant_resolution(0, c, band) : quant_scale;
+				push.quant_resolution[band] = 1.0f / decode_quant(encode_quant(1.0f / quant_res));
+				push.rdo_distortion_scale[band] = get_quant_rdo_distortion_scale(0, c, band) * (1.0f / 256.0f);
+				push.block_offset[band] = block_meta[c][0][band].block_offset_8x8;
+			}
+			push.resolution = ivec2(int(rgb.chroma_views[c - 1]->get_view_width()),
+			                        int(rgb.chroma_views[c - 1]->get_view_height()));
+			push.aligned_resolution = ivec2(aligned_width, aligned_height);
+			push.inv_resolution = vec2(1.0f / float(push.resolution.x), 1.0f / float(push.resolution.y));
+			cmd.set_texture(0, 0, *rgb.chroma_views[c - 1], *mirror_repeat_sampler);
+			cmd.set_specialization_constant(0, true);
+			cmd.set_specialization_constant(1, rgb.range_scale);
+			cmd.push_constants(&push, 0, sizeof(push));
+			cmd.set_storage_texture(0, 1, *component_ll_views[c][0]);
+
+			PYROWAVE_BEGIN_REGION_FMT(cmd, "DWT+Quant level 0, component %u", c);
+			cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
+			PYROWAVE_END_REGION(cmd);
+		}
+		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+	}
 
 	// Levels 1..DecompositionLevels-1.
 	for (int output_level = 1; output_level < DecompositionLevels; output_level++)
@@ -1789,14 +1810,11 @@ bool Encoder::Impl::encode_rgb(CommandBuffer &cmd, const RGBInput &rgb, const Bi
 		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 	}
 
-	if (chroma == ChromaSubsampling::Chroma420)
+	for (int i = 0; i < 2; i++)
 	{
-		for (int i = 0; i < 2; i++)
-		{
-			cmd.image_barrier(*rgb.chroma_images[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-			                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-			                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-		}
+		cmd.image_barrier(*rgb.chroma_images[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 	}
 
 	clear_encode_buffers(cmd);

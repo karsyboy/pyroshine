@@ -82,9 +82,9 @@ layout(set = 0, binding = 9) uniform UBO
 {
     layout(row_major) mat4x3 gamma_space_transform;
     mat3 primary_transform;
-    vec4 quant_resolution[3];
-    vec4 rdo_distortion_scale[3];
-    ivec4 block_offset[3];
+    vec4 quant_resolution;
+    vec4 rdo_distortion_scale;
+    ivec4 block_offset;
     ivec4 overlay_rect[2];
     ivec2 resolution;
     ivec2 aligned_resolution;
@@ -102,29 +102,6 @@ layout(set = 0, binding = 9) uniform UBO
 uint local_index;
 
 #include "dwt_common.h"
-
-#if FUSE_CHROMA_444
-shared SHARED_VEC2 shared_chroma[2][(BLOCK_SIZE + 2 * APRON) / 2][(BLOCK_SIZE + 2 * APRON) + 1];
-#if !FP16 && PRECISION == 1
-void store_chroma(uint c, uint y, uint x, VEC2 v) { shared_chroma[c][y][x] = packHalf2x16(v); }
-VEC2 load_input_shared(int src_comp, uint y, uint x)
-{
-    if (src_comp == 0)
-        return unpackHalf2x16(shared_block[y][x]);
-    return unpackHalf2x16(shared_chroma[src_comp - 1][y][x]);
-}
-#else
-void store_chroma(uint c, uint y, uint x, VEC2 v) { shared_chroma[c][y][x] = SHARED_VEC2(v); }
-VEC2 load_input_shared(int src_comp, uint y, uint x)
-{
-    if (src_comp == 0)
-        return VEC2(shared_block[y][x]);
-    return VEC2(shared_chroma[src_comp - 1][y][x]);
-}
-#endif
-#else
-VEC2 load_input_shared(int src_comp, uint y, uint x) { return load_shared(y, x); }
-#endif
 
 #define D(x) ((x) - 0.5)
 const mediump float dither[16] = float[](
@@ -274,22 +251,6 @@ void load_interior_quad(ivec2 quad_xy, bool wg_has_overlay)
     vec3 rgb01 = fetch_converted_rgb(mc01, wg_has_overlay);
     vec3 rgb11 = fetch_converted_rgb(mc11, wg_has_overlay);
 
-#if FUSE_CHROMA_444
-    vec3 c00 = f16vec3(ubo.gamma_space_transform * vec4(rgb00, 1.0));
-    vec3 c10 = f16vec3(ubo.gamma_space_transform * vec4(rgb10, 1.0));
-    vec3 c01 = f16vec3(ubo.gamma_space_transform * vec4(rgb01, 1.0));
-    vec3 c11 = f16vec3(ubo.gamma_space_transform * vec4(rgb11, 1.0));
-
-    uint sy = uint(local_xy.y >> 1);
-    uint sx0 = uint(local_xy.x + 0);
-    uint sx1 = uint(local_xy.x + 1);
-    store_shared(sy, sx0, VEC2(finalize_sample(c00.g, mc00), finalize_sample(c01.g, mc01)));
-    store_shared(sy, sx1, VEC2(finalize_sample(c10.g, mc10), finalize_sample(c11.g, mc11)));
-    store_chroma(0u, sy, sx0, VEC2(finalize_sample(c00.b, mc00), finalize_sample(c01.b, mc01)));
-    store_chroma(0u, sy, sx1, VEC2(finalize_sample(c10.b, mc10), finalize_sample(c11.b, mc11)));
-    store_chroma(1u, sy, sx0, VEC2(finalize_sample(c00.r, mc00), finalize_sample(c01.r, mc01)));
-    store_chroma(1u, sy, sx1, VEC2(finalize_sample(c10.r, mc10), finalize_sample(c11.r, mc11)));
-#else
     if (CHROMA_SUBSAMPLE)
     {
         // Only compute Y per pixel; average RGB across the 2x2 quad before Cb/Cr matrix multiply.
@@ -361,39 +322,8 @@ void load_interior_quad(ivec2 quad_xy, bool wg_has_overlay)
             }
         }
     }
-#endif
 }
 
-#if FUSE_CHROMA_444
-void load_apron_quad(ivec2 base_coord, ivec2 local_xy, bool wg_has_overlay)
-{
-    ivec2 raw_xy = base_coord + local_xy;
-    ivec2 mc00 = mirror_coord(raw_xy + ivec2(0, 0));
-    ivec2 mc10 = mirror_coord(raw_xy + ivec2(1, 0));
-    ivec2 mc01 = mirror_coord(raw_xy + ivec2(0, 1));
-    ivec2 mc11 = mirror_coord(raw_xy + ivec2(1, 1));
-
-    vec3 rgb00 = fetch_converted_rgb(mc00, wg_has_overlay);
-    vec3 rgb10 = fetch_converted_rgb(mc10, wg_has_overlay);
-    vec3 rgb01 = fetch_converted_rgb(mc01, wg_has_overlay);
-    vec3 rgb11 = fetch_converted_rgb(mc11, wg_has_overlay);
-
-    vec3 c00 = f16vec3(ubo.gamma_space_transform * vec4(rgb00, 1.0));
-    vec3 c10 = f16vec3(ubo.gamma_space_transform * vec4(rgb10, 1.0));
-    vec3 c01 = f16vec3(ubo.gamma_space_transform * vec4(rgb01, 1.0));
-    vec3 c11 = f16vec3(ubo.gamma_space_transform * vec4(rgb11, 1.0));
-
-    uint sy = uint(local_xy.y >> 1);
-    uint sx0 = uint(local_xy.x + 0);
-    uint sx1 = uint(local_xy.x + 1);
-    store_shared(sy, sx0, VEC2(finalize_sample(c00.g, mc00), finalize_sample(c01.g, mc01)));
-    store_shared(sy, sx1, VEC2(finalize_sample(c10.g, mc10), finalize_sample(c11.g, mc11)));
-    store_chroma(0u, sy, sx0, VEC2(finalize_sample(c00.b, mc00), finalize_sample(c01.b, mc01)));
-    store_chroma(0u, sy, sx1, VEC2(finalize_sample(c10.b, mc10), finalize_sample(c11.b, mc11)));
-    store_chroma(1u, sy, sx0, VEC2(finalize_sample(c00.r, mc00), finalize_sample(c01.r, mc01)));
-    store_chroma(1u, sy, sx1, VEC2(finalize_sample(c10.r, mc10), finalize_sample(c11.r, mc11)));
-}
-#else
 FLOAT sample_apron_luma(ivec2 raw_coord, bool wg_has_overlay)
 {
     ivec2 mc = mirror_coord(raw_coord);
@@ -413,7 +343,6 @@ void load_apron_quad(ivec2 base_coord, ivec2 local_xy, bool wg_has_overlay)
     store_shared(uint(local_xy.y >> 1), uint(local_xy.x + 0), VEC2(y00, y01));
     store_shared(uint(local_xy.y >> 1), uint(local_xy.x + 1), VEC2(y10, y11));
 }
-#endif
 
 void load_rgb_with_apron()
 {
@@ -470,7 +399,7 @@ void load_rgb_with_apron()
     }
 }
 
-void forward_transform8x2(int src_comp)
+void forward_transform8x2()
 {
     const int SIZE = 8;
     const int PADDED_SIZE = SIZE + 2 * APRON;
@@ -480,7 +409,7 @@ void forward_transform8x2(int src_comp)
     ivec2 local_coord = ivec2(8 * (local_index % 4u), local_index / 4u);
 
     for (int i = 0; i < PADDED_SIZE; i++)
-        values[i] = load_input_shared(src_comp, local_coord.y, local_coord.x + i);
+        values[i] = load_shared(local_coord.y, local_coord.x + i);
 
     for (int i = 1; i < PADDED_SIZE - 1; i += 2)
         values[i] += ALPHA * (values[i - 1] + values[i + 1]);
@@ -510,7 +439,7 @@ void forward_transform8x2(int src_comp)
     }
 }
 
-void forward_transform4x2(int src_comp, bool active_lane, int y_offset)
+void forward_transform4x2(bool active_lane, int y_offset)
 {
     const int SIZE = 4;
     const int PADDED_SIZE = SIZE + 2 * APRON;
@@ -522,7 +451,7 @@ void forward_transform4x2(int src_comp, bool active_lane, int y_offset)
     if (active_lane)
     {
         for (int i = 0; i < PADDED_SIZE; i++)
-            values[i] = load_input_shared(src_comp, local_coord.y, local_coord.x + i);
+            values[i] = load_shared(local_coord.y, local_coord.x + i);
 
         for (int i = 1; i < PADDED_SIZE - 1; i += 2)
             values[i] += ALPHA * (values[i - 1] + values[i + 1]);
@@ -594,12 +523,6 @@ float load_band_sample(int band, int sy, int sx, int gy, int gx)
     return float((band & 2) != 0 ? v.y : v.x);
 }
 
-#if PRECISION == 2
-#define HH_STASH_VEC4 vec4
-#else
-#define HH_STASH_VEC4 f16vec4
-#endif
-
 void load_band_block(int band, ivec2 s_coord, ivec2 g_coord, out vec4 texels0, out vec4 texels1)
 {
     texels0 = vec4(
@@ -614,11 +537,11 @@ void load_band_block(int band, ivec2 s_coord, ivec2 g_coord, out vec4 texels0, o
         load_band_sample(band, s_coord.y + 1, s_coord.x + 3, g_coord.y + 1, g_coord.x + 3));
 }
 
-void quantize_band_loaded(bool in_bounds, int comp, int band, ivec2 block_index_8x8, vec4 texels0, vec4 texels1)
+void quantize_band_loaded(bool in_bounds, int band, ivec2 block_index_8x8, vec4 texels0, vec4 texels1)
 {
-    float quant_res = ubo.quant_resolution[comp][band];
-    float rdo_scale = ubo.rdo_distortion_scale[comp][band];
-    int blk_offset = ubo.block_offset[comp][band];
+    float quant_res = ubo.quant_resolution[band];
+    float rdo_scale = ubo.rdo_distortion_scale[band];
+    int blk_offset = ubo.block_offset[band];
 
     precise vec4 scaled_texels0 = texels0 * quant_res;
     precise vec4 scaled_texels1 = texels1 * quant_res;
@@ -797,21 +720,16 @@ void quantize_band_loaded(bool in_bounds, int comp, int band, ivec2 block_index_
     }
 }
 
-#if FUSE_CHROMA_444
-void process_component(int comp, ivec2 block_index, ivec2 s_coord, ivec2 g_coord, uint half_id, inout HH_STASH_VEC4 y_hh0, inout HH_STASH_VEC4 y_hh1)
-#else
-void process_component(int comp, ivec2 block_index, ivec2 s_coord, ivec2 g_coord, uint half_id)
-#endif
+void process_component(ivec2 block_index, ivec2 s_coord, ivec2 g_coord, uint half_id)
 {
-    // Horizontal transform reads Y from shared_block or Cb/Cr directly from shared_chroma,
-    // then synchronizes before writing transposed results into shared_block.
-    forward_transform8x2(comp);
-    forward_transform4x2(comp, local_index < 32, BLOCK_SIZE_HALF);
+    // Horizontal transform.
+    forward_transform8x2();
+    forward_transform4x2(local_index < 32, BLOCK_SIZE_HALF);
 
     barrier();
 
-    // Vertical transform always operates on shared_block.
-    forward_transform8x2(0);
+    // Vertical transform.
+    forward_transform8x2();
 
     barrier();
 
@@ -824,16 +742,7 @@ void process_component(int comp, ivec2 block_index, ivec2 s_coord, ivec2 g_coord
             {
                 VEC2 v0 = load_shared(uint(y), uint(x));
                 ivec2 base_image_coord = ivec2(gl_WorkGroupID.xy) * (BLOCK_SIZE / 2) + ivec2(x >> 1, y);
-#if FUSE_CHROMA_444
-                if (comp == 0)
-                    imageStore(uOutputLL, base_image_coord, v0.xxxx);
-                else if (comp == 1)
-                    imageStore(uChromaCb, base_image_coord, v0.xxxx);
-                else
-                    imageStore(uChromaCr, base_image_coord, v0.xxxx);
-#else
                 imageStore(uOutputLL, base_image_coord, v0.xxxx);
-#endif
             }
         }
     }
@@ -844,49 +753,8 @@ void process_component(int comp, ivec2 block_index, ivec2 s_coord, ivec2 g_coord
     vec4 t0 = vec4(0.0), t1 = vec4(0.0);
     if (in_bounds)
         load_band_block(pass_a_band, s_coord, g_coord, t0, t1);
-    quantize_band_loaded(in_bounds, comp, pass_a_band, block_index, t0, t1);
+    quantize_band_loaded(in_bounds, pass_a_band, block_index, t0, t1);
 
-#if FUSE_CHROMA_444
-    // Defer Y's HH0 to pair with Cb's HH0 on wave 1 (threads 32..63) so wave 1
-    // never stalls at the next component's barrier waiting on wave 0's Pass B.
-    if (comp == 0)
-    {
-        if (half_id != 0u && in_bounds)
-        {
-            vec4 hh0, hh1;
-            load_band_block(3, s_coord, g_coord, hh0, hh1);
-            y_hh0 = HH_STASH_VEC4(hh0);
-            y_hh1 = HH_STASH_VEC4(hh1);
-        }
-    }
-    else if (comp == 1)
-    {
-        vec4 hh0 = vec4(0.0), hh1 = vec4(0.0);
-        if (in_bounds)
-        {
-            if (half_id == 0u)
-                load_band_block(3, s_coord, g_coord, hh0, hh1);
-            else
-            {
-                hh0 = vec4(y_hh0);
-                hh1 = vec4(y_hh1);
-            }
-        }
-        quantize_band_loaded(in_bounds, half_id == 0u ? 1 : 0, 3, block_index, hh0, hh1);
-    }
-    else
-    {
-        bool pass_b_active = (half_id == 0u);
-        if (gl_SubgroupSize > 32u || pass_b_active)
-        {
-            bool pb_bounds = pass_b_active && in_bounds;
-            vec4 hh0 = vec4(0.0), hh1 = vec4(0.0);
-            if (pb_bounds)
-                load_band_block(3, s_coord, g_coord, hh0, hh1);
-            quantize_band_loaded(pb_bounds, 2, 3, block_index, hh0, hh1);
-        }
-    }
-#else
     bool pass_b_active = (half_id == 0u);
     if (gl_SubgroupSize > 32u || pass_b_active)
     {
@@ -894,9 +762,8 @@ void process_component(int comp, ivec2 block_index, ivec2 s_coord, ivec2 g_coord
         vec4 hh0 = vec4(0.0), hh1 = vec4(0.0);
         if (pb_bounds)
             load_band_block(3, s_coord, g_coord, hh0, hh1);
-        quantize_band_loaded(pb_bounds, comp, 3, block_index, hh0, hh1);
+        quantize_band_loaded(pb_bounds, 3, block_index, hh0, hh1);
     }
-#endif
 }
 
 void main()
@@ -918,14 +785,5 @@ void main()
     ivec2 g_coord = ivec2(gl_WorkGroupID.xy) * 16 + s_coord;
     ivec2 block_index = ivec2(gl_WorkGroupID.xy) * 2 + ivec2(int(bx), int(by));
 
-#if FUSE_CHROMA_444
-    HH_STASH_VEC4 y_hh0 = HH_STASH_VEC4(0.0), y_hh1 = HH_STASH_VEC4(0.0);
-    [[dont_unroll]]
-    for (int comp = 0; comp < 3; comp++)
-    {
-        process_component(comp, block_index, s_coord, g_coord, half_id, y_hh0, y_hh1);
-    }
-#else
-    process_component(0, block_index, s_coord, g_coord, half_id);
-#endif
+    process_component(block_index, s_coord, g_coord, half_id);
 }

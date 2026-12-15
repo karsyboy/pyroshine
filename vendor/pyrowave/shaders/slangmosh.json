@@ -24,7 +24,6 @@
 			"path": "dwt_quant_rgb.comp",
 			"variants": [
 				{ "define": "PRECISION", "count": 3, "resolve": false },
-				{ "define": "FUSE_CHROMA_444", "count": 2, "resolve": false },
 				{ "define": "FP16", "count": 2, "resolve": true }
 			]
 		},
