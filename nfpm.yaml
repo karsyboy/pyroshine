@@ -104,6 +104,12 @@ scripts:
   postinstall: ./dist/nfpm/pyroshine-postinstall.sh
   postremove: ./dist/nfpm/pyroshine-postremove.sh
 
+# pacman runs post_upgrade, not post_install, on upgrades (deb and rpm run postinstall for
+# both). The script is safe to repeat and migrates enabled services to the new boot target.
+archlinux:
+  scripts:
+    postupgrade: ./dist/nfpm/pyroshine-postinstall.sh
+
 # Dependency names differ per distro.
 overrides:
   deb:

@@ -236,12 +236,14 @@ On hosts with different device ownership, follow the GPU healthcheck guidance.
 The installer does not enable lingering unless `--linger` is explicitly used,
 and never disables lingering that other services may need.
 
-Existing installations enabled against `default.target` should run
-`sudo systemctl reenable "pyroshine@$USER"` after upgrading through a package
-manager. The installer does this when enabling the service on boot. Do not
-reenable an intentionally disabled instance. Check custom
-drop-ins for dependencies on `graphical.target`, `user@UID.service`, or
-`/run/user/UID`. The old startup script remains as a compatibility alias only.
+Upgrading from an older version needs no extra step: the packages and the
+install script move an enabled service from `default.target` to
+`multi-user.target` themselves, leave a disabled one disabled, and keep
+lingering as it was (it can be turned off with `sudo loginctl disable-linger
+"$USER"`). Restart the service to run the new version, as after any upgrade.
+Check custom drop-ins for dependencies on `graphical.target`,
+`user@UID.service`, or `/run/user/UID`. The old startup script remains as a
+compatibility alias only.
 
 To manage a headless host from another computer, open the web interface
 [through an SSH tunnel](MANAGEMENT.md#sign-in-over-ssh) or
