@@ -10,9 +10,8 @@
 //! 5. Send the init its go. It runs the application.
 //! 6. Start the device task, which adds the session's pads through the device helper.
 //!
-//! When systemd is installed and Pyroshine's cgroup is delegated, bwrap starts in a cgroup of its
-//! own, with a private `$XDG_RUNTIME_DIR`, and the init starts a user manager there (see
-//! `user_manager.rs`).
+//! Each sandbox has a private `$XDG_RUNTIME_DIR`. When systemd is installed and Pyroshine's
+//! cgroup is delegated, the init starts its own user manager there (see `user_manager.rs`).
 //!
 //! Each running sandbox is registered by name. The session's teardown stops it with
 //! [`stop_named`]: SIGTERM to the init, which stops every process in the sandbox; SIGKILL after
@@ -591,7 +590,12 @@ async fn start_sandbox(
 		false => None,
 	};
 
-	let user_manager = prepare_user_manager(spec).map(|(cgroup, manager)| {
+	// The compositor's sockets live in the service runtime, not in a runtime
+	// named by the application's configuration. Always isolate that directory.
+	let runtime_dir = dirs::runtime_dir()
+		.filter(|dir| dir.is_absolute() && dir.is_dir())
+		.ok_or_else(|| LaunchError::Setup("No usable service runtime directory".into()))?;
+	let user_manager = prepare_user_manager(spec, &runtime_dir).map(|(cgroup, manager)| {
 		process.resources.cgroup = Some(cgroup);
 		manager
 	});
@@ -640,7 +644,7 @@ async fn start_sandbox(
 		profile_home: spec.profile_home.clone(),
 		working_directory: spec.working_directory.clone(),
 		steam_helpers: spec.steam_integration,
-		private_runtime: user_manager.as_ref().map(|manager| private_runtime(manager, spec)),
+		private_runtime: Some(private_runtime(&runtime_dir, spec)),
 		x11_sockets: x11_sockets(),
 		x11_locks: x11_locks(),
 	};
@@ -661,16 +665,17 @@ async fn start_sandbox(
 	if spec.steam_integration {
 		command.env("PATH", steam_path(&spec.envs));
 	}
-	if let Some(manager) = &user_manager {
-		// The bus of the sandbox's own manager, in the private runtime folder. These win over
-		// `spec.envs`: those have Pyroshine's own environment, with the desktop's bus. The init
-		// gives the application the desktop's bus when the manager does not get ready.
-		command.env("XDG_RUNTIME_DIR", &manager.runtime_dir);
-		command.env(
-			"DBUS_SESSION_BUS_ADDRESS",
-			format!("unix:path={}/bus", manager.runtime_dir),
-		);
-	}
+	// Always use the isolated runtime, even without a delegated cgroup. The
+	// init can provide a standalone session bus in that same namespace.
+	command.env("XDG_RUNTIME_DIR", &runtime_dir);
+	command.env(
+		"DBUS_SESSION_BUS_ADDRESS",
+		crate::runtime::unix_address(&runtime_dir.join("bus")),
+	);
+	command.env_remove("DBUS_SESSION_BUS_PID");
+	command.env_remove("DBUS_SESSION_BUS_WINDOWID");
+	command.env_remove("MOONSHINE_MANAGEMENT_BUS");
+	command.env_remove("PYROSHINE_MANAGEMENT_BUS");
 	command
 		.stdin(Stdio::null())
 		.stdout(standard_io(&spec.stdout, &spec.name, Priority::Info)?)
@@ -817,7 +822,7 @@ pub(super) struct MountPlan {
 	pub working_directory: Option<String>,
 	/// Whether to add Pyroshine's `steamos-session-select` in [`STEAM_HELPERS`].
 	pub steam_helpers: bool,
-	/// A private `$XDG_RUNTIME_DIR`, for the sandbox's own user manager.
+	/// A private `$XDG_RUNTIME_DIR`, independent of the sandbox's user manager.
 	pub private_runtime: Option<PrivateRuntime>,
 	/// The host's X11 sockets (the compositor's Xwayland among them), bound in the sandbox's own
 	/// `/tmp/.X11-unix`.
@@ -833,8 +838,6 @@ pub(super) struct PrivateRuntime {
 	pub dir: PathBuf,
 	/// The host's entries to keep: the compositor's Wayland socket and the PulseAudio folder.
 	pub binds: Vec<PathBuf>,
-	/// The desktop's session bus, kept at [`user_manager::HOST_BUS`].
-	pub host_bus: Option<PathBuf>,
 }
 
 /// The bwrap arguments, without the command.
@@ -881,18 +884,27 @@ pub(super) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 	// /run without udev's database: SDL then lists only the devices it can see.
 	push(&[&"--tmpfs", &"/run"]);
 	for (entry, link) in &plan.run_entries {
+		// With a private runtime the desktop's /run/user tree is not needed.
+		// Keeping it would reintroduce the host bus through hard-coded paths.
+		if plan.private_runtime.is_some() && entry == Path::new("/run/user") {
+			continue;
+		}
 		match link {
 			Some(target) => push(&[&"--symlink", target, entry]),
 			None => push(&[&"--bind", entry, entry]),
 		}
 	}
 	if let Some(runtime) = &plan.private_runtime {
+		push(&[&"--dir", &"/run/user"]);
 		push(&[&"--perms", &"0700", &"--tmpfs", &runtime.dir]);
 		for path in &runtime.binds {
 			push(&[&"--bind", path, path]);
 		}
-		if let Some(bus) = &runtime.host_bus {
-			push(&[&"--bind", bus, &runtime.dir.join(user_manager::HOST_BUS)]);
+		// Some applications assume the conventional runtime path. In this
+		// namespace only, point it at the private runtime, never the host's.
+		let conventional = crate::runtime::logind_runtime_dir();
+		if !runtime.dir.starts_with(&conventional) {
+			push(&[&"--symlink", &runtime.dir, &conventional]);
 		}
 	}
 	if plan.steam_helpers {
@@ -949,40 +961,25 @@ fn env_value<'a>(envs: &'a [String], key: &str) -> Option<&'a str> {
 
 /// A cgroup and the init's spec for the sandbox's own user manager, when systemd is installed and
 /// Pyroshine's cgroup is delegated.
-fn prepare_user_manager(spec: &LaunchSpec) -> Option<(SandboxCgroup, UserManagerSpec)> {
+fn prepare_user_manager(spec: &LaunchSpec, runtime_dir: &Path) -> Option<(SandboxCgroup, UserManagerSpec)> {
 	let Some(systemd) = user_manager::find_systemd() else {
 		tracing::debug!("systemd is not installed; the sandbox gets no user manager of its own.");
-		return None;
-	};
-	let runtime_dir = env_value(&spec.envs, "XDG_RUNTIME_DIR")
-		.map(PathBuf::from)
-		.or_else(dirs::runtime_dir)
-		.filter(|dir| dir.is_absolute());
-	let Some(runtime_dir) = runtime_dir else {
-		user_manager::warn_unavailable("XDG_RUNTIME_DIR is not set", false);
 		return None;
 	};
 	let cgroup = SandboxCgroup::create(&spec.session_name)
 		.map_err(|e| user_manager::warn_unavailable(&e.message, e.denied))
 		.ok()?;
-	let fallback_bus = runtime_dir
-		.join("bus")
-		.exists()
-		.then(|| format!("unix:path={}", runtime_dir.join(user_manager::HOST_BUS).display()));
 	let manager = UserManagerSpec {
 		systemd: systemd.to_string_lossy().into_owned(),
 		runtime_dir: runtime_dir.to_string_lossy().into_owned(),
 		cgroup: cgroup.cgroup().to_owned(),
-		fallback_bus,
 	};
 	Some((cgroup, manager))
 }
 
-/// The private runtime folder: the session's PulseAudio folder and the compositor's Wayland
-/// socket stay. The desktop's sockets (its bus, PipeWire, the user manager) do not, except the bus
-/// at [`user_manager::HOST_BUS`], for when the manager does not get ready.
-fn private_runtime(manager: &UserManagerSpec, spec: &LaunchSpec) -> PrivateRuntime {
-	let dir = Path::new(&manager.runtime_dir);
+/// The private runtime retains only the session's PulseAudio folder and the
+/// compositor's Wayland socket. It never mounts a host session bus.
+fn private_runtime(dir: &Path, spec: &LaunchSpec) -> PrivateRuntime {
 	let mut binds = vec![dir.join(&spec.session_name)];
 	if let Some(display) = env_value(&spec.envs, "WAYLAND_DISPLAY") {
 		let socket = dir.join(display);
@@ -994,7 +991,6 @@ fn private_runtime(manager: &UserManagerSpec, spec: &LaunchSpec) -> PrivateRunti
 	PrivateRuntime {
 		dir: dir.to_path_buf(),
 		binds,
-		host_bus: manager.fallback_bus.as_ref().map(|_| dir.join("bus")),
 	}
 }
 
@@ -1636,14 +1632,13 @@ mod tests {
 	}
 
 	#[test]
-	fn a_user_manager_gets_a_private_runtime_folder() {
+	fn a_sandbox_gets_a_private_runtime_folder_without_the_host_bus() {
 		let plan = MountPlan {
 			home: "/home/alice".into(),
 			run_entries: vec![("/run/user".into(), None)],
 			private_runtime: Some(PrivateRuntime {
 				dir: "/run/user/1000".into(),
 				binds: vec!["/run/user/1000/moonshine".into(), "/run/user/1000/wayland-1".into()],
-				host_bus: Some("/run/user/1000/bus".into()),
 			}),
 			..Default::default()
 		};
@@ -1657,14 +1652,34 @@ mod tests {
 			&a,
 			&["--bind", "/run/user/1000/wayland-1", "/run/user/1000/wayland-1"]
 		));
-		assert!(has(
-			&a,
-			&["--bind", "/run/user/1000/bus", "/run/user/1000/.moonshine-host-bus"]
-		));
-		// Over the host's /run/user, and the session's sockets over the tmpfs.
+		assert!(!a.iter().any(|arg| arg.ends_with("/bus")));
+		assert!(!has(&a, &["--bind", "/run/user", "/run/user"]));
+		// Under the private /run/user, and the session's sockets over the tmpfs.
 		let pos = |x: &str| a.iter().position(|y| y == x).unwrap();
 		assert!(pos("/run/user") < pos("/run/user/1000"));
 		assert!(pos("/run/user/1000") < pos("/run/user/1000/wayland-1"));
+	}
+
+	#[test]
+	fn independent_runtime_hides_host_user_runtime_and_provides_conventional_alias() {
+		let runtime = PathBuf::from("/run/pyroshine-test");
+		let conventional = crate::runtime::logind_runtime_dir();
+		let plan = MountPlan {
+			home: "/home/alice".into(),
+			run_entries: vec![("/run/user".into(), None)],
+			private_runtime: Some(PrivateRuntime {
+				dir: runtime.clone(),
+				binds: vec![runtime.join("wayland-1")],
+			}),
+			..Default::default()
+		};
+		let a = args(&plan);
+		assert!(!has(&a, &["--bind", "/run/user", "/run/user"]));
+		assert!(has(&a, &["--perms", "0700", "--tmpfs", "/run/pyroshine-test"]));
+		assert!(has(
+			&a,
+			&["--symlink", "/run/pyroshine-test", conventional.to_str().unwrap()]
+		));
 	}
 
 	#[test]

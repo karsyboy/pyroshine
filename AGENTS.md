@@ -117,7 +117,9 @@ Other areas:
 - Desktop Mode display and audio control belong to the separately supervised
   user guard in `desktop/`. Frames travel through PipeWire and capture
   admission; never route media through its administrative RPC. A desktop
-  teardown is not Idle until restoration is verified.
+  teardown must release all streaming resources before returning to Idle;
+  incomplete desktop restoration retains its journal and blocks Desktop Mode,
+  not isolated Game Mode.
 - Keep session orchestration, compositor scene decisions, encoding, packet
   transport, input and packaging in their owning layers. Extend existing
   interfaces instead of coupling layers or adding parallel systems.

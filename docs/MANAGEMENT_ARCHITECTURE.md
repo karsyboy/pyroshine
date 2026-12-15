@@ -16,7 +16,7 @@ browser (any device)                     pyroshine (service)
   web/ (React)  ──────── HTTP/SSE ──▶ web/   ─┐
                                                ├─ ops ── SessionManager, ClientManager,
 pyroshine tray/pair/web/diag/open              │         config store, Library, history,
-  ── session bus: methods, signals ──▶ dbus.rs┘         updates, telemetry
+  ── local bus: methods, signals ────▶ dbus.rs┘         updates, telemetry
                                          hub ◀── follow_* tasks (state changes)
 ```
 
@@ -84,13 +84,17 @@ a reset code replaces it. Sensitive actions are logged under `pyroshine::audit`.
 ## D-Bus transport
 
 `dbus.rs` exports `io.github.karsyboy.Pyroshine` (interface
-`…Pyroshine.Management1`) on the service user's session bus (or
-`MOONSHINE_MANAGEMENT_BUS` for a test instance). The bus admits only that user
-and every method also checks the caller's Unix user. zbus serves methods on its
+`…Pyroshine.Management1`) on a private, same-UID bus started by
+`local_bus.rs`, at `management-bus` in the daemon's private runtime directory.
+It is independent of the desktop and is supervised and reaped by the daemon.
+A bridge exports the same operations on the desktop session bus when available;
+`MOONSHINE_MANAGEMENT_BUS` instead selects an explicit test-instance transport
+without claiming the desktop name. Every method checks the caller's Unix user. zbus serves methods on its
 own executor; work that needs Tokio is handed to the server runtime. The
 interface is optional: without a bus name the server and its web interface run
-unchanged. The `pyroshine pair`, `web` and `diag` commands follow
-`MOONSHINE_MANAGEMENT_BUS` too when it is set. `pyroshine pair` pins the
+unchanged. The `pyroshine pair`, `web` and `diag` commands discover the private
+socket, with `MOONSHINE_MANAGEMENT_BUS` taking precedence and the desktop bus
+as a legacy fallback when no private socket is found. `pyroshine pair` pins the
 current unique bus owner and matches completion by client ID and request
 token; PIN submission alone never reports success. The tray's bus name (`io.github.karsyboy.PyroshineUi`) marks it
 present, which hands pairing notifications to it.
@@ -315,9 +319,10 @@ downloaded or installed.
 ## Notifications
 
 While the tray owns `io.github.karsyboy.PyroshineUi` it
-follows pairing snapshots and notifies the operator; the daemon's own
-notify-rust notification (coalesced to one per 30 s) is the fallback when no
-tray runs. The bus releases the tray's name when it exits or crashes. Neither
+follows pairing snapshots and notifies the operator; when no tray runs, the
+daemon uses `org.freedesktop.Notifications` directly on the desktop bus if
+that service is available (coalesced to one per 30 s). No desktop bus or
+notification server is required for pairing. The bus releases the tray's name when it exits or crashes. Neither
 notification carries a link that approves anything.
 
 ## Web frontend
@@ -348,6 +353,10 @@ The child exits when its standard-input pipe from the server closes; the
 service cgroup also ends it. Headless hosts never start it, and
 `[management] tray = false` disables it.
 
+The tray waits for the private management name and uses that bus for state,
+commands and pairing events. Its own bus name, StatusNotifierItem, notifications
+and browser activation remain on the desktop bus. Loss of either transport
+ends an attached tray so the launcher can reconnect it.
 The tray shows the server's state as a StatusNotifierItem (`ksni` on
 async-io, matching the server's zbus executor) and owns no streaming
 resources. Process isolation keeps a tray fault away from streaming. It follows the server's bus

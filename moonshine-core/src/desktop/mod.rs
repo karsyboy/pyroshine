@@ -113,7 +113,7 @@ fn matches(observed: &Output, expected: &Output) -> bool {
 /// over displays. Capture selection and its old restore token are not reused.
 pub async fn authorize() -> Result<()> {
 	use crate::session::capture::portal::{dbus, token};
-	let connection = zbus::Connection::session().await.map_err(|e| e.to_string())?;
+	let connection = crate::runtime::desktop_bus().await.map_err(|e| e.to_string())?;
 	dbus::register(&connection, "pyroshine").await;
 	let session = tokio::time::timeout(
 		std::time::Duration::from_secs(45),

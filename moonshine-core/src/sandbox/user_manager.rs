@@ -15,8 +15,7 @@
 //!
 //! The init (PID 1 of the sandbox) starts the manager before the application, and waits until it
 //! is ready. When the application exits, the init stops it with every other process. When the
-//! manager does not get ready, the application gets the desktop's session bus, as before: it is in
-//! the private runtime folder at [`HOST_BUS`].
+//! manager does not get ready, the init tries a standalone session bus in the private runtime.
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixDatagram;
@@ -63,9 +62,6 @@ const READY_TIMEOUT: Duration = Duration::from_secs(5);
 /// The init's socket for the manager's `READY=1`, in the private runtime folder.
 const NOTIFY_SOCKET: &str = ".moonshine-notify";
 
-/// The desktop's session bus, in the private runtime folder.
-pub(super) const HOST_BUS: &str = ".moonshine-host-bus";
-
 /// What the init needs to start the manager.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct UserManagerSpec {
@@ -76,9 +72,6 @@ pub(super) struct UserManagerSpec {
 	/// The cgroup (v2 path) that bwrap moves into. When the init is not in it, the move failed,
 	/// and the manager does not start.
 	pub cgroup: String,
-	/// The desktop's session bus, for the application when the manager does not get ready.
-	#[serde(default)]
-	pub fallback_bus: Option<String>,
 }
 
 /// systemd's binary, if it is installed. Symlinks are resolved: on NixOS, the sandbox gets the
@@ -302,13 +295,47 @@ pub(super) fn start(
 	ready
 }
 
-/// The application's extra environment: the desktop's session bus when the manager is not ready.
-/// Otherwise it keeps the manager's bus, which Pyroshine already set.
-pub(super) fn app_envs(spec: &UserManagerSpec, ready: bool) -> Vec<(&'static str, String)> {
-	match (&spec.fallback_bus, ready) {
-		(Some(bus), false) => vec![("DBUS_SESSION_BUS_ADDRESS", bus.clone())],
-		_ => Vec::new(),
+/// Try a standalone session bus without exposing the host's session bus. The init
+/// owns this process like every other child and stops/reaps it at sandbox teardown.
+/// Use a distinct socket so a partially started manager cannot replace this bus.
+pub(super) fn standalone_bus(
+	spawn: impl FnOnce(&[String], &[(&str, String)]) -> Option<i32>,
+	stop_requested: impl Fn() -> bool,
+) -> Vec<(&'static str, String)> {
+	let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
+		return Vec::new();
+	};
+	standalone_bus_at(&runtime, spawn, stop_requested)
+}
+
+fn standalone_bus_at(
+	runtime: &Path,
+	spawn: impl FnOnce(&[String], &[(&str, String)]) -> Option<i32>,
+	stop_requested: impl Fn() -> bool,
+) -> Vec<(&'static str, String)> {
+	let socket = runtime.join(".moonshine-fallback-bus");
+	let address = crate::runtime::unix_address(&socket);
+	let command = [
+		"dbus-daemon".into(),
+		"--session".into(),
+		"--nofork".into(),
+		"--nopidfile".into(),
+		format!("--address={address}"),
+	];
+	if !stop_requested() && spawn(&command, &[]).is_some() {
+		let deadline = Instant::now() + Duration::from_secs(2);
+		while Instant::now() < deadline && !stop_requested() {
+			if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+				return vec![("DBUS_SESSION_BUS_ADDRESS", address)];
+			}
+			std::thread::sleep(Duration::from_millis(25));
+		}
 	}
+	if !stop_requested() {
+		eprintln!("moonshine sandbox init: no private session bus; applications requiring D-Bus may not work");
+	}
+	// Never trigger D-Bus autolaunch or connect to a late host/manager socket.
+	vec![("DBUS_SESSION_BUS_ADDRESS", address)]
 }
 
 /// Wait for `READY=1` from the manager. Stops early when it exits, or when Pyroshine asks the
@@ -369,6 +396,44 @@ mod tests {
 
 	use super::*;
 
+	#[tokio::test]
+	async fn fallback_bus_works_without_a_user_manager() {
+		let runtime = tempfile::tempdir().unwrap();
+		let mut child = None;
+		let envs = standalone_bus_at(
+			runtime.path(),
+			|command, envs| {
+				let mut process = tokio::process::Command::new(&command[0]);
+				process
+					.args(&command[1..])
+					.envs(envs.iter().map(|(key, value)| (*key, value)));
+				process.kill_on_drop(true);
+				let bus = process.spawn().unwrap();
+				let pid = bus.id().unwrap();
+				child = Some(bus);
+				Some(pid as i32)
+			},
+			|| false,
+		);
+		let address = crate::runtime::unix_address(&runtime.path().join(".moonshine-fallback-bus"));
+		assert_eq!(envs, vec![("DBUS_SESSION_BUS_ADDRESS", address.clone())]);
+		let connection = tokio::time::timeout(
+			Duration::from_secs(3),
+			zbus::connection::Builder::address(address.as_str()).unwrap().build(),
+		)
+		.await
+		.unwrap()
+		.unwrap();
+		let proxy = zbus::fdo::DBusProxy::new(&connection).await.unwrap();
+		assert!(
+			tokio::time::timeout(Duration::from_secs(3), proxy.list_names())
+				.await
+				.unwrap()
+				.is_ok()
+		);
+		child.unwrap().kill().await.unwrap();
+	}
+
 	#[test]
 	fn own_cgroup_is_the_v2_line() {
 		let contents = "1:name=systemd:/old\n0::/system.slice/moonshine@me.service/main\n";
@@ -382,26 +447,6 @@ mod tests {
 		assert!(is_ready(b"READY=1"));
 		assert!(!is_ready(b"STATUS=READY=1"));
 		assert!(!is_ready(b"RELOADING=1"));
-	}
-
-	#[test]
-	fn the_application_gets_the_desktops_bus_only_without_a_ready_manager() {
-		let mut spec = UserManagerSpec {
-			systemd: "/usr/lib/systemd/systemd".into(),
-			runtime_dir: "/run/user/1000".into(),
-			cgroup: "/moonshine/sandbox".into(),
-			fallback_bus: Some("unix:path=/run/user/1000/.moonshine-host-bus".into()),
-		};
-		assert!(app_envs(&spec, true).is_empty());
-		assert_eq!(
-			app_envs(&spec, false),
-			[(
-				"DBUS_SESSION_BUS_ADDRESS",
-				"unix:path=/run/user/1000/.moonshine-host-bus".to_string()
-			)]
-		);
-		spec.fallback_bus = None;
-		assert!(app_envs(&spec, false).is_empty());
 	}
 
 	#[test]

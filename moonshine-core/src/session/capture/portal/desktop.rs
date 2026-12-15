@@ -180,8 +180,8 @@ pub(crate) async fn discover(connection: &zbus::Connection) -> Result<DesktopSes
 			.collect();
 		session_variables(own.iter().map(String::as_str))
 	});
-	let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-	let mut desktop = resolve(variables, runtime_dir.as_deref(), |socket| {
+	let runtime_dir = crate::runtime::desktop_runtime_dir();
+	let mut desktop = resolve(variables, Some(&runtime_dir), |socket| {
 		std::os::unix::net::UnixStream::connect(socket).is_ok()
 	})?;
 	let sessions = tokio::time::timeout(std::time::Duration::from_secs(3), wayland_logins())

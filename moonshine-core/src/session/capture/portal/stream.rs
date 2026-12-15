@@ -994,8 +994,10 @@ impl CaptureStream {
 		});
 		let mut props = pw::properties::properties! {
 			*pw::keys::MEDIA_TYPE => "Video", *pw::keys::MEDIA_CATEGORY => "Capture", *pw::keys::MEDIA_ROLE => "Screen",
-			"target.object" => target.serial.map(|s| s.to_string()).unwrap_or_else(|| target.node_id.to_string()),
 		};
+		if let Some(serial) = target.serial {
+			props.insert("target.object", serial.to_string());
+		}
 		if request_driven {
 			props.insert("node.supports-lazy", "2");
 		}
@@ -1119,7 +1121,9 @@ impl CaptureStream {
 		stream
 			.connect(
 				spa::utils::Direction::Input,
-				Some(target.node_id),
+				// A serial targets a specific object even when global IDs are reused.
+				// Direct hardware-test callers without a serial retain the legacy ID API.
+				target.serial.is_none().then_some(target.node_id),
 				pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::DONT_RECONNECT | driver,
 				&mut params,
 			)

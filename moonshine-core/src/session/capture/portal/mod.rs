@@ -347,7 +347,7 @@ async fn setup(
 	config: &PortalCaptureConfig,
 	desktop_kind: &OnceLock<DesktopKind>,
 ) -> Result<PortalSetup, SessionFailure> {
-	let connection = zbus::Connection::session().await.map_err(|error| {
+	let connection = crate::runtime::desktop_bus().await.map_err(|error| {
 		SessionFailure::new(
 			"desktop_session_unavailable",
 			format!("Pyroshine cannot reach the desktop's session bus: {error}."),
@@ -849,7 +849,10 @@ fn capture(
 		.map_err(|e| capture_failure("desktop_capture_failed", format!("Cannot start PipeWire: {e}.")))?;
 	let context = pw::context::ContextRc::new(&mainloop, None)
 		.map_err(|e| capture_failure("desktop_capture_failed", format!("Cannot start PipeWire: {e}.")))?;
-	let core = context.connect_rc(None).map_err(|e| {
+	let remote = crate::runtime::desktop_pipewire_remote();
+	tracing::debug!(?remote, "Connecting desktop capture to PipeWire");
+	let remote = remote.map(|remote| pw::properties::properties! { "remote.name" => remote });
+	let core = context.connect_rc(remote).map_err(|e| {
 		capture_failure(
 			"desktop_capture_failed",
 			format!("Cannot connect to the desktop's PipeWire: {e}."),
@@ -1197,6 +1200,68 @@ fn pipewire_roundtrip(
 	Ok(())
 }
 
+/// Resolve the node ID in this connection's registry. `target.object` takes
+/// object.serial (or node.name), not the registry's numeric global ID.
+/// Do not start a stream that the session manager might link to another node.
+fn resolve_capture_target(
+	core: &pw::core::CoreRc,
+	mainloop: &pw::main_loop::MainLoopRc,
+	target: &crate::desktop::Target,
+	stop: &ShutdownManager<SessionShutdownReason>,
+) -> Result<crate::desktop::Target, String> {
+	use std::{cell::RefCell, rc::Rc};
+	let registry = core.get_registry_rc().map_err(|e| e.to_string())?;
+	let found = Rc::new(RefCell::new(None));
+	let id = target.node_id;
+	let _listener = registry
+		.add_listener_local()
+		.global({
+			let found = found.clone();
+			move |global| {
+				if global.id == id && global.type_ == pw::types::ObjectType::Node {
+					let serial = global
+						.props
+						.and_then(|props| props.get("object.serial"))
+						.and_then(|value| value.parse::<u64>().ok());
+					let name = global.props.and_then(|props| props.get("node.name")).map(str::to_owned);
+					*found.borrow_mut() = Some((serial, name));
+				}
+			}
+		})
+		.global_remove({
+			let found = found.clone();
+			move |removed| {
+				if removed == id {
+					*found.borrow_mut() = None;
+				}
+			}
+		})
+		.register();
+	let deadline = Instant::now() + FORMAT_TIMEOUT;
+	loop {
+		if stop.is_shutdown_triggered() {
+			return Err("Desktop setup was cancelled".into());
+		}
+		if let Some((Some(serial), name)) = found.borrow().as_ref() {
+			if target.serial.is_some_and(|expected| expected != *serial) {
+				return Err(format!("PipeWire node {id} changed identity before capture"));
+			}
+			let mut resolved = target.clone();
+			resolved.serial = Some(*serial);
+			tracing::debug!(node_id = id, object_serial = *serial, node_name = ?name, "Resolved desktop PipeWire capture target");
+			return Ok(resolved);
+		}
+		if Instant::now() >= deadline {
+			return Err(format!(
+				"PipeWire node {id} with an object.serial is not visible on the desktop capture connection"
+			));
+		}
+		mainloop
+			.loop_()
+			.iterate(pw::loop_::Timeout::Finite(Duration::from_millis(10)));
+	}
+}
+
 fn open_stream(
 	core: &pw::core::CoreRc,
 	target: &crate::desktop::Target,
@@ -1205,6 +1270,8 @@ fn open_stream(
 	options: StreamOptions,
 	stop: ShutdownManager<SessionShutdownReason>,
 ) -> Result<(CaptureStream, StreamFormat), String> {
+	let resolved = resolve_capture_target(core, &options.mainloop, target, &stop)?;
+	let target = &resolved;
 	let request_driven = pacer::probe(core, &options.mainloop, target.node_id, &stop);
 	let candidate = CaptureStream::connect(
 		core,
@@ -1222,9 +1289,10 @@ fn open_stream(
 			tracing::warn!(%error, "Reopening capture with implicit synchronization before desktop commit");
 			let sender = candidate.replacement_sender();
 			drop(candidate);
+			let resolved = resolve_capture_target(core, &options.mainloop, target, &stop)?;
 			let stream = CaptureStream::connect(
 				core,
-				target,
+				&resolved,
 				offered,
 				sender,
 				options.readiness,

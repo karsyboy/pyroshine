@@ -978,6 +978,20 @@ impl<B: SessionBackend> SessionCore<B> {
 				done.send_replace(TeardownStatus::Completed);
 				release_freed_memory();
 			},
+			Err(detail) if failure == Some(TeardownFailure::DesktopNotRestored) => {
+				// The application and all streaming workers are already gone.
+				// Desktop Guard owns its durable journal independently; only a
+				// later Desktop Mode launch must wait for that recovery.
+				guard.lifecycle = Lifecycle::Idle;
+				drop(guard);
+				tracing::warn!(
+					epoch,
+					detail,
+					"Desktop recovery remains pending; Game Mode is available"
+				);
+				done.send_replace(TeardownStatus::Completed);
+				release_freed_memory();
+			},
 			Err(detail) => {
 				// Workers may still own ports, the Pulse socket or GPU objects, or the
 				// application may still run: never report idle. Restarting the service
@@ -990,9 +1004,7 @@ impl<B: SessionBackend> SessionCore<B> {
 					deadline_secs = allowance.as_secs(),
 					"Session teardown failed; refusing new sessions until recovery"
 				);
-				if failure != Some(TeardownFailure::DesktopNotRestored) {
-					let _ = self.shutdown.trigger_shutdown(ShutdownReason::SessionManagerShutdown);
-				}
+				let _ = self.shutdown.trigger_shutdown(ShutdownReason::SessionManagerShutdown);
 				done.send_replace(TeardownStatus::Failed);
 			},
 		}
@@ -1066,6 +1078,23 @@ impl<B: SessionBackend> SessionCore<B> {
 			waiter.wait().await?;
 		}
 		Ok(true)
+	}
+
+	/// An asynchronous desktop restore must not stop a replacement Game Mode.
+	pub(crate) async fn stop_desktop_if_epoch(&self, epoch: u64) -> Result<(), ()> {
+		let waiter = {
+			let mut guard = self.lock().await;
+			if !matches!(&guard.lifecycle, Lifecycle::Live(live)
+				if live.record.epoch == epoch && live.record.context.application.mode == crate::session::application::SessionMode::Desktop)
+			{
+				return Ok(());
+			}
+			self.begin_teardown(&mut guard, Some(epoch), SessionShutdownReason::UserStopped)
+		};
+		if let Some(waiter) = waiter {
+			waiter.wait().await?;
+		}
+		Ok(())
 	}
 
 	/// End a failed transition: the session cannot be left half-changed, so it
@@ -1872,17 +1901,10 @@ impl SessionManager {
 
 	pub(crate) async fn finish_desktop_recovery(&self) {
 		let mut guard = self.core.lock().await;
-		if guard
-			.last_stop
-			.as_ref()
-			.is_some_and(|s| s.failure == Some(TeardownFailure::DesktopNotRestored))
-			&& matches!(guard.lifecycle, Lifecycle::Stopping(_))
+		if let Some(stop) = &mut guard.last_stop
+			&& stop.failure == Some(TeardownFailure::DesktopNotRestored)
 		{
-			guard.lifecycle = Lifecycle::Idle;
-			guard.teardown_failed = false;
-			if let Some(stop) = &mut guard.last_stop {
-				stop.failure = None;
-			}
+			stop.failure = None;
 		}
 	}
 
@@ -2269,6 +2291,10 @@ impl SessionManager {
 
 	pub(crate) async fn stop_session_if_application(&self, expected_id: i32) -> Result<bool, ()> {
 		self.core.stop_session_if_application(expected_id).await
+	}
+
+	pub(crate) async fn stop_desktop_if_epoch(&self, epoch: u64) -> Result<(), ()> {
+		self.core.stop_desktop_if_epoch(epoch).await
 	}
 
 	/// Update keys and retain authenticated session-level resume parameters.

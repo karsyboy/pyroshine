@@ -200,12 +200,13 @@ unshare --user --map-root-user --net sh -c \
 `MOONSHINE_APPLICATION_UNIT` must be a plain `*.service` name; an invalid value
 is ignored with a warning, keeping the default.
 
-A server test instance beside a live service also cannot own the management
-name on the shared session bus. `MOONSHINE_MANAGEMENT_BUS` (a D-Bus address,
-for example of a private `dbus-daemon`) serves its management interface there
-instead; applications still start through the session bus's systemd. Set the
-same variable for `pyroshine pair`, `web` and `diag` aimed at the test
-instance: without it they reach the live service on the session bus.
+A server test instance beside a live service needs a distinct private runtime
+(`RUNTIME_DIRECTORY`, mode 0700, owned by the streaming user) as well as distinct
+ports and other instance resources. `MOONSHINE_MANAGEMENT_BUS` (a D-Bus address,
+for example of a private `dbus-daemon`) selects an explicit management transport
+without claiming the live desktop's name. Applications still start in their
+own sandbox runtime. Set the same variable for `pyroshine pair`, `web` and `diag`
+aimed at the test instance; without it discovery prefers the packaged service.
 
 ### Output
 

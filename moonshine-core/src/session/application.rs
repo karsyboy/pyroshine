@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
-use zbus::{Connection, Proxy};
 
 use crate::sandbox::{ExitOutcome, LaunchError, LaunchSpec, SandboxConfig, SandboxedApplication};
 
@@ -152,16 +151,9 @@ impl Default for ApplicationConfig {
 use crate::session::failure::{SessionFailure, StopCause, StopCauseSlot};
 use crate::session::manager::SessionShutdownReason;
 
-const SYSTEMD_BUS: &str = "org.freedesktop.systemd1";
-const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
-const SYSTEMD_MANAGER: &str = "org.freedesktop.systemd1.Manager";
-
 /// Upper bound of [`stop_application_unit`]. The session manager's teardown allows exactly this
 /// long.
 pub(crate) const APPLICATION_STOP_DEADLINE: Duration = crate::sandbox::STOP_DEADLINE;
-
-/// How long reading the user manager's environment may take.
-const MANAGER_ENVIRONMENT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Runtime context required to launch an application.
 pub(crate) struct ApplicationContext {
@@ -261,7 +253,7 @@ impl Application {
 			return Err(failure);
 		}
 
-		// The base of the environment: the user manager's, as a user service would get it.
+		// The service supplies the runtime; optional user settings may supplement it.
 		let base = base_environment().await;
 		let limit_env = match context.frame_limit {
 			Some(limit) => frame_limit_environment(&base, &config.title, limit).await,
@@ -543,24 +535,126 @@ fn sandbox_pids(name: &str) -> Vec<u32> {
 	pids
 }
 
-/// The environment of the systemd user manager, the base for applications: it has `PATH`,
-/// `LANG` and the variables the desktop imported, as a user service gets them. Without a user
-/// manager, Pyroshine's own environment.
+/// Preserve the user's exported configuration where available, without letting a
+/// desktop's runtime or activation environment replace the service's. The service
+/// environment is sufficient on its own and explicitly configured values win.
 async fn base_environment() -> Vec<String> {
 	let from_manager = async {
-		let conn = Connection::session().await.ok()?;
-		let proxy = Proxy::new(&conn, SYSTEMD_BUS, SYSTEMD_PATH, SYSTEMD_MANAGER)
-			.await
-			.ok()?;
+		let conn = crate::runtime::desktop_bus().await.ok()?;
+		let proxy = zbus::Proxy::new(
+			&conn,
+			"org.freedesktop.systemd1",
+			"/org/freedesktop/systemd1",
+			"org.freedesktop.systemd1.Manager",
+		)
+		.await
+		.ok()?;
 		proxy.get_property::<Vec<String>>("Environment").await.ok()
 	};
-	match tokio::time::timeout(MANAGER_ENVIRONMENT_TIMEOUT, from_manager).await {
-		Ok(Some(environment)) if !environment.is_empty() => environment,
-		_ => {
-			tracing::debug!("No systemd user manager; the sandbox gets Pyroshine's own environment.");
-			std::env::vars().map(|(key, value)| format!("{key}={value}")).collect()
-		},
+	let mut environment = BTreeMap::new();
+	if let Ok(Some(entries)) = tokio::time::timeout(Duration::from_secs(2), from_manager).await {
+		for entry in entries {
+			if let Some((key, value)) = entry.split_once('=') {
+				environment.insert(key.to_string(), value.to_string());
+			}
+		}
 	}
+	environment.remove("XDG_RUNTIME_DIR");
+	let user_path = environment.remove("PATH");
+	environment.extend(std::env::vars());
+	let path = application_path(
+		environment.get("PATH").map(String::as_str),
+		user_path.as_deref(),
+		dirs::home_dir().as_deref(),
+	);
+	environment.insert("PATH".into(), path);
+	application_environment(environment)
+}
+
+/// The service's explicit search order wins, followed by the user's exported
+/// paths and conventional home bin directories. Never add implicit cwd entries
+/// from empty or relative paths to an unattended service's search path.
+fn application_path(service: Option<&str>, user: Option<&str>, home: Option<&Path>) -> String {
+	let mut seen = HashSet::new();
+	let mut paths = Vec::new();
+	let mut add = |path: PathBuf| {
+		if path.is_absolute() && std::env::join_paths([&path]).is_ok() && seen.insert(path.clone()) {
+			paths.push(path);
+		}
+	};
+	for path in std::env::split_paths(service.unwrap_or("/usr/local/bin:/usr/bin:/bin")) {
+		add(path);
+	}
+	if let Some(user) = user {
+		for path in std::env::split_paths(user) {
+			add(path);
+		}
+	}
+	if let Some(home) = home.filter(|home| home.is_absolute()) {
+		for path in [home.join(".local/bin"), home.join("bin")] {
+			if path.is_dir() {
+				add(path);
+			}
+		}
+	}
+	// These paths are used by packaged games on Debian-derived distributions.
+	for path in ["/usr/local/games", "/usr/games"] {
+		if Path::new(path).is_dir() {
+			add(PathBuf::from(path));
+		}
+	}
+	if paths.is_empty() {
+		return "/usr/local/bin:/usr/bin:/bin".into();
+	}
+	std::env::join_paths(paths)
+		.unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into())
+		.to_string_lossy()
+		.into_owned()
+}
+
+/// Keep the service's configuration environment, but not inherited desktop identity,
+/// service activation descriptors or management credentials. The compositor and sandbox
+/// supply their own session endpoints. Application-specific `env` overrides still apply.
+fn application_environment(entries: impl IntoIterator<Item = (String, String)>) -> Vec<String> {
+	entries
+		.into_iter()
+		.filter(|(key, _)| {
+			!matches!(
+				key.as_str(),
+				"DBUS_SESSION_BUS_ADDRESS"
+					| "DBUS_SESSION_BUS_PID"
+					| "DBUS_SESSION_BUS_WINDOWID"
+					| "DISPLAY"
+					| "WAYLAND_DISPLAY"
+					| "WAYLAND_SOCKET"
+					| "XAUTHORITY"
+					| "SESSION_MANAGER"
+					| "XDG_SESSION_ID"
+					| "XDG_SESSION_TYPE"
+					| "XDG_SESSION_DESKTOP"
+					| "XDG_CURRENT_DESKTOP"
+					| "XDG_ACTIVATION_TOKEN"
+					| "DESKTOP_SESSION"
+					| "DESKTOP_STARTUP_ID"
+					| "PULSE_SERVER"
+					| "PULSE_RUNTIME_PATH"
+					| "PIPEWIRE_REMOTE"
+					| "PIPEWIRE_RUNTIME_DIR"
+					| "NOTIFY_SOCKET"
+					| "LISTEN_PID"
+					| "LISTEN_FDS"
+					| "LISTEN_FDNAMES"
+					| "INVOCATION_ID"
+					| "JOURNAL_STREAM"
+					| "RUNTIME_DIRECTORY"
+					| "MOONSHINE_DESKTOP_RUNTIME_DIR"
+					| "MOONSHINE_DESKTOP_BUS"
+					| "MOONSHINE_MANAGEMENT_BUS"
+					| "PYROSHINE_MANAGEMENT_BUS"
+			)
+		})
+		.map(|(key, value)| format!("{key}={value}"))
+		.collect()
 }
 
 /// Environment that applies `limit` to the application (see `session::frame_limit`). Only runs
@@ -571,8 +665,7 @@ async fn frame_limit_environment(
 	limit: crate::session::frame_limit::FrameLimit,
 ) -> Vec<(String, String)> {
 	use crate::session::frame_limit;
-	// The application gets the user manager's environment; a limit the user set there is
-	// theirs to keep.
+	// A limit configured in the inherited environment is the user's to keep.
 	let inherited: HashSet<String> = base
 		.iter()
 		.filter_map(|entry| entry.split_once('=').map(|(key, _)| key.to_string()))
@@ -596,6 +689,64 @@ async fn frame_limit_environment(
 		None => tracing::info!(application = title, "Frame limit left to the user environment"),
 	}
 	applied.variables
+}
+
+#[cfg(test)]
+#[test]
+fn application_environment_keeps_configuration_but_not_host_session_endpoints() {
+	let entries = [
+		("PATH", "/custom/bin:/usr/bin"),
+		("LANG", "it_IT.UTF-8"),
+		("DXVK_FRAME_RATE", "60"),
+		("XDG_RUNTIME_DIR", "/run/pyroshine-user"),
+		("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+		("WAYLAND_DISPLAY", "wayland-0"),
+		("DESKTOP_SESSION", "ubuntu"),
+		("XDG_SESSION_TYPE", "x11"),
+		("PIPEWIRE_RUNTIME_DIR", "/run/user/1000"),
+		("MOONSHINE_MANAGEMENT_BUS", "unix:path=/private/bus"),
+		("NOTIFY_SOCKET", "/run/systemd/notify"),
+	];
+	let filtered = application_environment(entries.map(|(key, value)| (key.into(), value.into())));
+	assert_eq!(
+		filtered,
+		[
+			"PATH=/custom/bin:/usr/bin",
+			"LANG=it_IT.UTF-8",
+			"DXVK_FRAME_RATE=60",
+			"XDG_RUNTIME_DIR=/run/pyroshine-user",
+		]
+	);
+}
+
+#[cfg(test)]
+#[test]
+fn application_path_keeps_service_order_and_supports_headless_user_tools() {
+	let home = tempfile::tempdir().unwrap();
+	let local = home.path().join(".local/bin");
+	let bin = home.path().join("bin");
+	std::fs::create_dir_all(&local).unwrap();
+	std::fs::create_dir_all(&bin).unwrap();
+	let path = application_path(
+		Some("/opt/service:/usr/bin::relative"),
+		Some("/opt/user:/usr/bin"),
+		Some(home.path()),
+	);
+	let paths: Vec<_> = std::env::split_paths(&path).collect();
+	assert_eq!(
+		&paths[..5],
+		&[
+			PathBuf::from("/opt/service"),
+			PathBuf::from("/usr/bin"),
+			PathBuf::from("/opt/user"),
+			local.clone(),
+			bin.clone(),
+		]
+	);
+	assert!(paths.iter().all(|path| path.is_absolute()));
+	let path = application_path(Some("/usr/bin"), None, Some(home.path()));
+	let paths: Vec<_> = std::env::split_paths(&path).collect();
+	assert_eq!(&paths[..3], &[PathBuf::from("/usr/bin"), local, bin]);
 }
 
 /// File name, in the session's audio directory, that `PIPEWIRE_REMOTE` names.
@@ -629,6 +780,9 @@ pub(crate) fn make_envs(
 		),
 		format!("DISPLAY=:{}", context.xdisplay),
 		format!("WAYLAND_DISPLAY={}", context.wayland_display),
+		// The isolated compositor is Wayland, even when XWayland is available.
+		// Applications such as input remappers use this to select their backend.
+		"XDG_SESSION_TYPE=wayland".to_string(),
 		// Force Proton to use winepulse.drv instead of winepipewire.drv,
 		// so it respects PULSE_SERVER and routes audio through Moonshine.
 		"PROTON_USE_PIPEWIRE=0".to_string(),
@@ -1436,6 +1590,7 @@ mod tests {
 		assert_eq!(limited.last().unwrap(), "DXVK_FRAME_RATE=60");
 		assert!(env.contains(&"DISPLAY=:5".into()));
 		assert!(env.contains(&"WAYLAND_DISPLAY=wayland-pyroshine-test".into()));
+		assert!(env.contains(&"XDG_SESSION_TYPE=wayland".into()));
 		// Audio reaches only the stream's server: PulseAudio clients by
 		// PULSE_SERVER, native PipeWire clients by a remote that never exists
 		// (they fall back to PulseAudio) instead of the user's PipeWire.

@@ -26,9 +26,10 @@ sudo apt-get install -y --no-install-recommends \
 
 `dbus` provides the `dbus-daemon` the management-interface tests start on a
 private bus. Other distributions need the corresponding development packages. At runtime,
-the host also needs systemd with a user D-Bus session, Xwayland, and working
-Vulkan/GPU drivers. Nix users can use `nix develop` for the build environment;
-see the [NixOS guide](docs/NIXOS.md).
+the host also needs bubblewrap, dbus-daemon, Xwayland, and working Vulkan/GPU
+drivers. Systemd provides the packaged service and delegated sandbox user
+manager; a host user login or session bus is not required. Nix users can use
+`nix develop` for the build environment; see the [NixOS guide](docs/NIXOS.md).
 
 Build the pinned PyroWave library and Rust workspace:
 
@@ -135,10 +136,9 @@ If `/usr/lib` is outside your loader's search path, install PyroWave in your
 distribution's library directory and run `ldconfig`, or set
 `MOONSHINE_PYROWAVE_LIBRARY` to the installed library path in the service environment.
 
-For headless use, enable lingering and gamepad access:
+For headless gamepad access:
 
 ```sh
-sudo loginctl enable-linger "$USER"
 sudo usermod -aG input "$USER"
 ```
 
@@ -252,6 +252,11 @@ recorded message. A fix removes the test's `#[ignore]` and its manifest entry
 in the same change; the checker reports a known-defect test that passes as an
 error. GPU entries run only with `--gpu` and are otherwise
 reported as not run.
+
+The ordinary workspace tests also start real private D-Bus processes in
+temporary directories to check management socket cleanup and restart, and
+the standalone sandbox bus when no user manager is started. The full
+namespace and application lifecycle still need the sandbox tests below.
 
 With bubblewrap installed, the application sandbox cases (exit reports, a
 crash, ignored SIGTERM and descendants on stop, the working directory of the

@@ -1,4 +1,5 @@
-//! Connection to the server's management interface on the session bus.
+//! Connection to the server's private management interface; desktop services
+//! use a separate session-bus connection.
 //!
 //! The server may start before or after the tray and may restart while it
 //! runs. Instead of polling, the tray follows ownership of the server's bus
@@ -75,7 +76,7 @@ impl From<zbus::Error> for UiError {
 pub struct Service {
 	/// The session bus: notifications and the browser portal.
 	connection: zbus::Connection,
-	/// Where the server's management interface is (normally the session bus).
+	/// The daemon's management bus (the session bus only for legacy servers).
 	management: zbus::Connection,
 	proxy: RwLock<Option<ManagementProxy<'static>>>,
 	/// The web interface's address from the server (`GetWebUrl`), kept so a
@@ -141,7 +142,7 @@ impl Service {
 		self.generation.load(Ordering::Acquire) == generation
 	}
 
-	/// Follow the server's bus name until the session bus goes away.
+	/// Follow the server's bus name until its management bus goes away.
 	async fn follow(self: Arc<Self>, sinks: Sinks) {
 		let dbus = match zbus::fdo::DBusProxy::new(&self.management).await {
 			Ok(dbus) => dbus,

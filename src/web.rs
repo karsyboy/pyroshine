@@ -42,7 +42,9 @@ async fn connect(bus: Option<String>) -> Result<(zbus::Connection, ManagementPro
 }
 
 fn bus_error(error: &zbus::Error) -> String {
-	format!("Cannot reach your session bus: {error}. Run as the streaming user; headless use requires lingering.")
+	format!(
+		"Cannot reach Pyroshine management: {error}. Run as the streaming user and check that Pyroshine is running."
+	)
 }
 
 fn call_error(error: zbus::Error) -> String {

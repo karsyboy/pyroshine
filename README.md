@@ -112,7 +112,7 @@ start with `sudo`.
 
    After a portable install (SteamOS and other `/opt` installs), `pyroshine`
    is on your `PATH` once you open a new login shell. Until then, use
-   `/opt/pyroshine/start-pyroshine.sh` wherever this guide says `pyroshine`.
+   `/opt/pyroshine/bin/pyroshine` wherever this guide says `pyroshine`.
 
    Success ends with **Health checks passed**. **WARN** lines for **Gamepad
    isolation**, **uinput proxy** or **Sleep inhibit** are expected here: they

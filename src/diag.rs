@@ -18,7 +18,7 @@ const BUNDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Write a bundle. `bus` is the address of the bus serving the management
 /// interface (`MOONSHINE_MANAGEMENT_BUS` for a test instance), or `None` for
-/// the session bus.
+/// the legacy session-bus fallback.
 pub async fn run(
 	config: PathBuf,
 	output: Option<PathBuf>,
@@ -93,10 +93,10 @@ async fn from_server(bus: Option<String>) -> Result<Vec<u8>, String> {
 	};
 	let connection = builder
 		.map(|builder| builder.method_timeout(BUNDLE_TIMEOUT))
-		.map_err(|error| format!("Cannot reach your session bus: {error}."))?
+		.map_err(|error| format!("Cannot reach Pyroshine management: {error}."))?
 		.build()
 		.await
-		.map_err(|error| format!("Cannot reach your session bus: {error}."))?;
+		.map_err(|error| format!("Cannot reach Pyroshine management: {error}."))?;
 	let proxy = ManagementProxy::builder(&connection)
 		.destination(BUS_NAME)
 		.map_err(|error| error.to_string())?
@@ -111,7 +111,7 @@ async fn from_server(bus: Option<String>) -> Result<Vec<u8>, String> {
 		let error = ManagementError::from(error);
 		match error.kind() {
 			"unavailable" => format!(
-				"Pyroshine is not reachable on this user's session bus ({}). Run this command as the streaming \
+				"Pyroshine management is not reachable ({}). Run this command as the streaming \
 				 user, without sudo, while the server runs.",
 				error.message()
 			),

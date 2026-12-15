@@ -121,6 +121,7 @@ overrides:
       - xwayland
       # Every Game Mode application runs in a bubblewrap sandbox.
       - bubblewrap
+      - dbus-daemon
     # The tray opens the browser through the desktop portal or xdg-open;
     # libva is loaded at runtime for VA-API encoding (Intel GPUs).
     recommends:
@@ -146,6 +147,7 @@ overrides:
       - xorg-x11-server-Xwayland
       # Every Game Mode application runs in a bubblewrap sandbox.
       - bubblewrap
+      - dbus-daemon
     recommends:
       - xdg-desktop-portal
       - xdg-utils
@@ -169,3 +171,4 @@ overrides:
       - xorg-xwayland
       # Every Game Mode application runs in a bubblewrap sandbox.
       - bubblewrap
+      - dbus

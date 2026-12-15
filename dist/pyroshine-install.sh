@@ -100,7 +100,7 @@ Options:
   --uninstall       Remove Pyroshine completely
   --enable          Enable the service on boot (default: prompt)
   --no-enable       Do not enable on boot
-  --linger          Enable lingering for headless use (default: prompt)
+  --linger          Explicitly enable lingering (not required by Pyroshine)
   --no-linger       Do not enable lingering
   --input-group     Add the user to the input group, for gamepads when headless (default: prompt)
   --no-input-group  Do not change the user's groups
@@ -333,13 +333,13 @@ install_opt() {
     # The install script itself, for upgrades and uninstalling
     "install -m755 '${S}/bin/pyroshine-install.sh' '${PYROSHINE_HOME}/bin/pyroshine-install.sh'"
 
-    # The start script, with its paths patched
-    "sed -e 's|/usr/bin/pyroshine|${PYROSHINE_HOME}/bin/pyroshine|g' -e '/set -e/a export LD_LIBRARY_PATH=\"${PYROSHINE_HOME}/lib:\${LD_LIBRARY_PATH:-}\"' '${S}/share/pyroshine/start-pyroshine.sh' > '${PYROSHINE_HOME}/start-pyroshine.sh'"
+    # Compatibility alias for existing scripts and customized units.
+    "sed 's|/usr/bin/pyroshine|${PYROSHINE_HOME}/bin/pyroshine|g' '${S}/share/pyroshine/start-pyroshine.sh' > '${PYROSHINE_HOME}/start-pyroshine.sh'"
     "chmod 755 '${PYROSHINE_HOME}/start-pyroshine.sh'"
 
     # The service, and the user-session Desktop Mode guard (outside the server's cgroup)
-    "sed 's|/usr/bin/start-pyroshine.sh|${PYROSHINE_HOME}/start-pyroshine.sh|' '${S}/share/pyroshine/pyroshine@.service' > /etc/systemd/system/pyroshine@.service"
-    "sed 's|/usr/bin/pyroshine|${PYROSHINE_HOME}/start-pyroshine.sh|' '${S}/share/pyroshine/pyroshine-desktop-guard.service' > /etc/systemd/user/pyroshine-desktop-guard.service"
+    "sed 's|/usr/bin/pyroshine|${PYROSHINE_HOME}/bin/pyroshine|' '${S}/share/pyroshine/pyroshine@.service' > /etc/systemd/system/pyroshine@.service"
+    "sed 's|/usr/bin/pyroshine|${PYROSHINE_HOME}/bin/pyroshine|' '${S}/share/pyroshine/pyroshine-desktop-guard.service' > /etc/systemd/user/pyroshine-desktop-guard.service"
 
     # udev rules, modules-load config, sysusers config and the polkit sleep-inhibit rule
     "cp '${S}/share/pyroshine/60-pyroshine.rules' /etc/udev/rules.d/60-pyroshine.rules"
@@ -593,9 +593,6 @@ main() {
   if [[ -z "$ENABLE_ON_BOOT" ]]; then
     prompt "Enable on boot?" ENABLE_ON_BOOT Y
   fi
-  if $linger_needed && [[ -z "$LINGER" ]]; then
-    prompt "Run while logged out?" LINGER Y
-  fi
   if $input_needed && [[ -z "$INPUT_GROUP" ]]; then
     prompt "Allow virtual gamepads when streaming headless (adds ${user} to the input group)?" INPUT_GROUP Y
   fi
@@ -613,8 +610,8 @@ main() {
 
   # --- install ---
 
-  local start_script="/usr/bin/start-pyroshine.sh"
-  [[ "$METHOD" == "opt" ]] && start_script="${PYROSHINE_HOME}/start-pyroshine.sh"
+  local start_script="/usr/bin/pyroshine"
+  [[ "$METHOD" == "opt" ]] && start_script="${PYROSHINE_HOME}/bin/pyroshine"
 
   # Root commands outside the user's temporary directory need read access to it.
   chmod 755 "$WORKDIR"
@@ -638,14 +635,15 @@ main() {
   if [[ "$HEALTHCHECK" == "true" ]]; then
     CMDS+=("echo ''")
     CMDS+=("echo ':: Running health check'")
-    CMDS+=("systemd-run --quiet --wait --pipe -p 'User=${user}' -p 'SupplementaryGroups=pyroshine' '${start_script}' healthcheck || true")
+    CMDS+=("systemd-run --quiet --wait --pipe -p 'User=${user}' -p 'SupplementaryGroups=pyroshine render' '${start_script}' healthcheck || true")
   fi
 
+  # Reenable also migrates old default.target.wants links to multi-user.target.
   if ! $reboot_needed; then
     if [[ "$ENABLE_ON_BOOT" == "true" && "$START_NOW" == "true" ]]; then
-      CMDS+=("systemctl enable --now 'pyroshine@${user}'")
+      CMDS+=("systemctl reenable --now 'pyroshine@${user}'")
     elif [[ "$ENABLE_ON_BOOT" == "true" ]]; then
-      CMDS+=("systemctl enable 'pyroshine@${user}'")
+      CMDS+=("systemctl reenable 'pyroshine@${user}'")
     elif [[ "$START_NOW" == "true" ]]; then
       CMDS+=("systemctl start 'pyroshine@${user}'")
     fi
@@ -671,7 +669,7 @@ main() {
     step "Reboot to activate the new deployment. Then check the host, and start the service once it passes:"
     echo -e "    ${BOLD}pyroshine healthcheck${RESET}"
     if [[ "$ENABLE_ON_BOOT" == "true" ]]; then
-      echo -e "    ${BOLD}sudo systemctl enable --now pyroshine@${user}${RESET}"
+      echo -e "    ${BOLD}sudo systemctl reenable --now pyroshine@${user}${RESET}"
     else
       echo -e "    ${BOLD}sudo systemctl start pyroshine@${user}${RESET}"
     fi

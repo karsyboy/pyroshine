@@ -68,13 +68,17 @@ pub(super) fn run(args: &[String]) -> i32 {
 	};
 
 	// 1. The user manager.
-	let mut envs = Vec::new();
-	if let Some(manager) = &spec.user_manager {
-		let ready = user_manager::start(manager, spawn, || init.signals.pending());
-		envs = user_manager::app_envs(manager, ready);
-		if init.signals.pending() {
-			init.stopping = true;
-		}
+	let manager_ready = spec
+		.user_manager
+		.as_ref()
+		.is_some_and(|manager| user_manager::start(manager, spawn, || init.signals.pending()));
+	let envs = if manager_ready {
+		Vec::new()
+	} else {
+		user_manager::standalone_bus(spawn, || init.signals.pending())
+	};
+	if init.signals.pending() {
+		init.stopping = true;
 	}
 	// 2. and 3. The application.
 	let status = init.run_main(&spec.command, &envs);
@@ -274,7 +278,6 @@ mod tests {
 				systemd: "/usr/lib/systemd/systemd".into(),
 				runtime_dir: "/run/user/1000".into(),
 				cgroup: "/system.slice/moonshine@me.service/sandbox-moonshine-1-0".into(),
-				fallback_bus: Some("unix:path=/run/user/1000/.moonshine-host-bus".into()),
 			}),
 		};
 		let json = serde_json::to_string(&spec).unwrap();

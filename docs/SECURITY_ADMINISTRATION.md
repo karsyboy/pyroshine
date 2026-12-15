@@ -85,12 +85,14 @@ writes; they cannot include other files.
 ## Local management interface
 
 The tray and the `pyroshine pair`/`web`/`diag` commands use the service's
-management interface on the D-Bus session bus of the user running Pyroshine.
-Only that user can reach the bus, and the service also rejects calls from any
-other Unix user. It is available to every process of that user (including
-streamed applications): approving a request still requires the PIN shown by the
-client, and the interface never exposes session keys, pairing secrets or private
-keys. It is not reachable over the network.
+management interface on the daemon's private D-Bus bus. The same operations
+are exposed by an optional desktop bridge. The private socket is restricted to
+the service user, and every method on either transport rejects other Unix users.
+The application sandbox does not bind the private management socket into its
+application runtime, but it is not a security boundary: do not treat same-user
+processes as untrusted tenants. Approving a request still requires the PIN
+shown by the client, and the interface never exposes session keys, pairing
+secrets or private keys. It is not reachable over the network.
 
 ## Pending transactions
 

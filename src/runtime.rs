@@ -1,0 +1,94 @@
+//! Single-threaded bootstrap for daemon and healthcheck invocations.
+use std::fs::{File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use moonshine_core::runtime::{logind_runtime_dir, standalone_runtime_dir, uid, unix_address};
+
+/// Keep the lock for the daemon's lifetime. Systemd owns the packaged runtime;
+/// the standalone directory may remain on disk, but cannot be used concurrently.
+pub struct Runtime {
+	_lock: Option<File>,
+}
+
+fn private_directory(path: &Path) -> Result<(), String> {
+	if !path.is_absolute() {
+		return Err("The runtime directory must be absolute".into());
+	}
+	match std::fs::DirBuilder::new().mode(0o700).create(path) {
+		Ok(()) => {},
+		Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
+		Err(error) => return Err(format!("Cannot create runtime {}: {error}", path.display())),
+	}
+	let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+	if !metadata.is_dir() || metadata.uid() != uid() || metadata.mode() & 0o777 != 0o700 {
+		return Err(format!(
+			"Runtime {} must be a non-symlink directory owned by this user with mode 0700",
+			path.display()
+		));
+	}
+	Ok(())
+}
+
+/// Only called before any threads are created. No desktop/client/helper command
+/// changes its inherited environment. The daemon keeps desktop endpoints separate.
+pub fn prepare(daemon: bool) -> Result<Runtime, String> {
+	let desktop = std::env::var_os("MOONSHINE_DESKTOP_RUNTIME_DIR")
+		.map(PathBuf::from)
+		.or_else(|| {
+			if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some() {
+				std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+			} else {
+				None
+			}
+		})
+		.unwrap_or_else(logind_runtime_dir);
+	let desktop_bus = std::env::var("MOONSHINE_DESKTOP_BUS")
+		.ok()
+		.or_else(|| {
+			(std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).as_ref() == Some(&desktop))
+				.then(|| std::env::var("DBUS_SESSION_BUS_ADDRESS").ok())
+				.flatten()
+		})
+		.filter(|value| !value.is_empty())
+		.unwrap_or_else(|| unix_address(&desktop.join("bus")));
+	let runtime = std::env::var_os("RUNTIME_DIRECTORY")
+		.filter(|value| !value.is_empty())
+		.map(PathBuf::from)
+		.unwrap_or_else(standalone_runtime_dir);
+	if runtime.starts_with(&desktop) || desktop.starts_with(&runtime) {
+		return Err("The service runtime must be independent of the desktop runtime".into());
+	}
+	private_directory(&runtime)?;
+	let lock = if daemon {
+		let file = OpenOptions::new()
+			.create(true)
+			.truncate(false)
+			.read(true)
+			.write(true)
+			.mode(0o600)
+			.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+			.open(runtime.join(".daemon-lock"))
+			.map_err(|error| format!("Cannot open runtime lock: {error}"))?;
+		if !file.metadata().is_ok_and(|meta| meta.is_file() && meta.uid() == uid()) {
+			return Err("Invalid runtime lock".into());
+		}
+		// SAFETY: the file descriptor remains owned by `file`.
+		if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+			return Err("Another Pyroshine process owns this runtime".into());
+		}
+		Some(file)
+	} else {
+		None
+	};
+	// SAFETY: main calls this after helper dispatch/CLI parsing and before
+	// starting Tokio or any other thread. Never mutate the environment later.
+	unsafe {
+		std::env::set_var("MOONSHINE_DESKTOP_RUNTIME_DIR", desktop);
+		std::env::set_var("MOONSHINE_DESKTOP_BUS", desktop_bus);
+		std::env::set_var("XDG_RUNTIME_DIR", runtime);
+		std::env::remove_var("DBUS_SESSION_BUS_ADDRESS");
+	}
+	Ok(Runtime { _lock: lock })
+}

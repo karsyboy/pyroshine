@@ -1,8 +1,7 @@
 # NixOS module for the Pyroshine game streaming server.
 #
 # Runs moonshine as a *system* service on behalf of a regular user (the
-# pyroshine@.service template, with start-pyroshine.sh's env bootstrapping done
-# declaratively), NOT as a systemd user unit: nixos-rebuild switch only manages
+# pyroshine@.service template), NOT as a systemd user unit: nixos-rebuild switch only manages
 # the lifecycle of system units — user units merely get a daemon-reload — so as
 # a user unit every change (including a new config store path in ExecStart)
 # would need a manual `systemctl --user restart moonshine`. As a system unit
@@ -27,8 +26,6 @@ let
   # ($HOME et al. are expanded by moonshine at runtime via shellexpand).
   configFile = settingsFormat.generate "moonshine-config.toml" cfg.settings;
 
-  runtimeDir = "/run/user/${toString cfg.uid}";
-
 in
 {
   options.services.moonshine = {
@@ -43,7 +40,6 @@ in
         User to run moonshine as. Streamed applications run as this user, in
         a sandbox, so it should be the user whose Steam library / applications
         you want to stream.
-        Lingering is enabled for this user automatically.
       '';
     };
 
@@ -53,11 +49,7 @@ in
       defaultText = lib.literalExpression "config.users.users.<user>.uid";
       example = 1000;
       description = ''
-        Numeric uid of {option}`services.moonshine.user`, used to locate the
-        user's runtime dir (`/run/user/<uid>`) and session D-Bus socket, and
-        to order the service after `user@<uid>.service`. Only needs to be set
-        explicitly when the user's uid is allocated rather than declared
-        (check with `id -u <user>`).
+        Deprecated compatibility option. The service now discovers its UID at runtime.
       '';
     };
 
@@ -112,17 +104,6 @@ in
   disabledModules = [ "services/networking/moonshine.nix" ];
 
   config = lib.mkIf cfg.enable {
-    assertions = [
-      {
-        assertion = cfg.uid != null;
-        message = ''
-          services.moonshine.uid could not be derived: users.users.${cfg.user}.uid
-          is not declared. Set services.moonshine.uid to `id -u ${cfg.user}`
-          (or declare a fixed uid for the user).
-        '';
-      }
-    ];
-
     # Puts `moonshine` on PATH for the healthcheck and pairing subcommands, and
     # is how the polkit rule below gets picked up.
     environment.systemPackages = [ cfg.package ];
@@ -165,35 +146,24 @@ in
       "cuse"
     ];
 
-    # Keep the user's systemd instance and its session D-Bus alive from boot,
-    # independent of any graphical login — moonshine needs both. This is what
-    # upstream's `loginctl enable-linger` install step does.
-    users.users.${cfg.user}.linger = true;
-
     systemd.services.moonshine = {
       description = "Pyroshine game streaming server (Moonlight protocol)";
       wantedBy = [ "multi-user.target" ];
-      # The user manager owns the runtime dir and the session bus, and its
-      # environment is the base of the applications' environment.
-      requires = [ "user@${toString cfg.uid}.service" ];
-      after = [ "user@${toString cfg.uid}.service" ];
       # The compositor spawns Xwayland (X11 games, i.e. most of Steam, run
       # under it) from the unit's PATH.
       # bubblewrap: every Game Mode application runs in a sandbox.
       path = [
         pkgs.xwayland
         pkgs.bubblewrap
+        pkgs.dbus
       ];
       environment = {
         MOONSHINE_LOG = cfg.logFilter;
-        # What the user manager would have provided, set by hand as in
-        # start-pyroshine.sh: the Wayland socket goes in the
-        # runtime dir, and the apps get the session bus.
-        XDG_RUNTIME_DIR = runtimeDir;
-        DBUS_SESSION_BUS_ADDRESS = "unix:path=${runtimeDir}/bus";
       };
       serviceConfig = {
         UMask = "0077";
+        RuntimeDirectory = "pyroshine-${cfg.user}";
+        RuntimeDirectoryMode = "0700";
         User = cfg.user;
         # /dev/dri render nodes are video-group on NixOS. The `input` group is
         # deliberately NOT granted here: the games in the sandbox inherit the

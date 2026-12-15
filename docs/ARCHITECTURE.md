@@ -88,7 +88,7 @@ flowchart LR
 | `session/stream/video/` | Import, convert and encode captured frames; packetize, protect, encrypt, pace and send | Scene composition |
 | `session/stream/audio/` | PulseAudio-compatible capture server, Opus encoding, FEC, encryption and UDP; the client microphone (`microphone.rs`: receive, decrypt, Opus decode, bounded playout feed) played as a Pulse source or a Desktop Mode PipeWire source | — |
 | `session/stream/control/` | ENet control channel, peer authorization, input decoding and routing, virtual controllers, client feedback | Wayland focus |
-| `management/` | Management operations behind the web interface and the session bus: status, pairing, clients, configuration store, telemetry, history | Session, pairing or trust decisions (it calls the owners) |
+| `management/` | Management operations behind the web interface and the local D-Bus transports: status, pairing, clients, configuration store, telemetry, history | Session, pairing or trust decisions (it calls the owners) |
 | `gpu_sensors/` | Capture GPU sensors and per-process GPU time for telemetry and support bundles | Anything on a media path (it runs on blocking threads, once per second) |
 | `support/` | Redacted support bundles: collection, redaction, archive | Changing server state (it only reads) |
 | `session/status.rs` | Public session phase from manager status and control-stream ownership | Lifecycle transitions |
@@ -143,13 +143,16 @@ created and the color converter's self-check passed. See
 
 The server then constructs, in order, TLS identity, `SessionManager`,
 `ClientManager`, the management service, the RTSP server, the webserver and
-mDNS discovery, and waits for a shutdown signal. The session bus is optional
-for streaming: the management service connects to it in the background,
-retrying from 1 s up to every 30 s while it is missing (a user manager that
-starts after the service), and gives up only when another process owns its
-name; the tray launcher keeps looking for it every 10 s. Applications take
-their base environment from the user manager when it answers within a timeout,
-otherwise from the server's.
+mDNS discovery, and waits for a shutdown signal. The daemon owns a private
+runtime independent of the host user's login. Local management uses a dedicated
+same-user D-Bus daemon, without service activation, and the same API is also
+registered on the real desktop bus when available, for existing clients and
+the tray. Both transports reconnect without affecting streams. The tray
+supervisor discovers the actual desktop and its optional notification/panel
+services independently of the service runtime. Application environments retain
+non-session settings from the user manager when available, with service settings
+and per-application overrides taking precedence. A sandbox always has a private
+runtime and never falls back to the host session bus. See [runtime setup](INSTALLATION.md#headless-setup).
 
 ## Client lifecycle
 
@@ -487,7 +490,7 @@ browser (any device)                     pyroshine (service)
   web/ (React)  ──────── HTTP/SSE ──▶ web/   ─┐
                                                ├─ ops ── SessionManager, ClientManager,
 pyroshine tray/pair/web/diag/open              │         config store, Library, history,
-  ── session bus: methods, signals ──▶ dbus.rs┘         updates, telemetry
+  ── local bus: methods, signals ────▶ dbus.rs┘         updates, telemetry
                                          hub ◀── follow_* tasks (state changes)
 ```
 
@@ -495,7 +498,8 @@ pyroshine tray/pair/web/diag/open              │         config store, Library
   `127.0.0.1:47990`), never on the GameStream ports, and requires an
   administrator session plus same-origin and CSRF checks.
 - The D-Bus transport (`io.github.karsyboy.Pyroshine`) admits only the
-  service's Unix user. It is optional: the server streams without it.
+  service's Unix user, on a private daemon-owned bus with an optional desktop
+  bridge. It is optional: the server streams without it.
 - The tray is a separate child process (`src/tray/`) that opens web pages and
   shows notifications; it owns no streaming resources.
 - Telemetry, findings, session history and support bundles read published
@@ -528,7 +532,7 @@ Changes must preserve these properties unless a task explicitly redesigns them:
   holds session, pairing or trust state of its own, and nothing on a media path
   waits for it (history writes included). The server streams unchanged without
   a browser, the tray, the D-Bus name or the web listener.
-- Management access is authenticated per transport: the session bus by Unix
+- Management access is authenticated per transport: D-Bus by Unix
   user, the web interface by administrator session plus same-origin and CSRF
   checks. A loopback address or a paired client certificate never grants it.
 - Catalog refreshes never reach a session: launches copy their entry, request

@@ -100,9 +100,11 @@ private recovery journal. It survives termination of the server's service.
 Loss of the server process or its capture-worker ownership connection triggers
 restoration. Guard restart replays a journal only in the same graphical login,
 identified by user, boot, logind session and Wayland socket identity. A journal
-from a login that has ended (a previous boot, or a Wayland socket that is gone
-or now belongs to another compositor) is not replayed: its virtual outputs
-ended with that compositor. The guard restores the saved default audio output,
+from a login that has ended (a previous boot or a session confirmed absent
+by logind) is not replayed. A socket's path and inode may be reused by a new
+login; a logind communication failure is not proof of logout. Old journals
+without a session ID still use the socket identity check. The ended login's
+virtual outputs died with that compositor. The guard restores the saved default audio output,
 moves the journal to `desktop-recovery.ended.json` beside it and returns to
 idle. A journal from another login that is still running keeps recovery
 required.
@@ -123,8 +125,10 @@ To restore the desktop by hand:
 3. If saved monitors are disconnected, the available displays recover and the
    journal is kept. Reconnect the missing monitors and restore again.
 
-The session cannot become Idle or accept another launch until recovery is
-confirmed. If no physical output is available, the guard keeps its virtual
+Desktop Mode cannot start again until recovery is confirmed. Once all streaming
+workers and resources are released, Game Mode can start independently even if
+the desktop journal still needs recovery. The recovery status remains visible
+in Desktop Mode settings. If no physical output is available, the guard keeps its virtual
 output while it can, rather than removing the last usable image. Exact window
 placement is not journaled.
 
@@ -268,9 +272,9 @@ physical KDE and GNOME hosts with a real streaming client:
 | Input consent, denied consent, revoked consent and lock | Readiness only with requested input available; denial/revocation/lock rolls back |
 | Audio already playing, new playback, removed audio device | Remote-only audio, then restored destinations/default or a working fallback |
 | Same-mode and changed-size/rate reconnect | Grace cancelled only by authenticated control; replacement validated before switch; no old frames/resources survive |
-| Disconnect, zero grace, grace expiry, explicit Stop | Correct deadline; Stop restores immediately; Idle follows verified cleanup |
+| Disconnect, zero grace, grace expiry, explicit Stop | Correct deadline; Stop restores immediately; Streaming Idle follows verified resource cleanup; unresolved desktop recovery stays recorded |
 | Server SIGTERM, server SIGKILL, capture-worker failure, guard SIGKILL | Independent recovery; restart replays only the matching graphical login |
-| Monitor unplug/replug during takeover and restoration | No false Idle; recover available monitors, retain recovery record until complete |
+| Monitor unplug/replug during takeover and restoration | No false resource cleanup; recover available monitors, retain recovery record until complete |
 | Unsupported compositor/API, several Wayland logins, GPU mismatch | Clear refusal before destructive takeover; games still use their existing path |
 | Repeated takeover/reconnect/restore cycles | No accumulated PipeWire streams, native outputs, sinks, modules, FDs or child units |
 

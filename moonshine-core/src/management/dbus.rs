@@ -2,7 +2,7 @@
 //! desktop tray and `pyroshine pair`/`pyroshine diag`.
 //!
 //! Every method checks that the caller runs as the same user as the daemon.
-//! The session bus already only admits that user; the check keeps a
+//! The private bus already only admits that user; the check keeps a
 //! misconfigured bus from widening access to pairing, revocation and the
 //! configuration file. Methods call the shared operations in `ops`; signals
 //! are the hub's events (see `hub`).
@@ -399,21 +399,25 @@ impl ManagementInterface {
 /// The first wait before connecting again to a bus that is not there yet, and the longest.
 const RECONNECT_DELAY: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
 
-/// Serve the interface on the bus that `bus` connects to and forward hub events as signals until
-/// the connection fails. The server never waits for the session bus: it streams without one,
-/// and this connects in the background, trying again while the bus is missing (a user manager
-/// that starts after the service). If another process owns the name, D-Bus management stays
-/// off; the web interface is unaffected either way.
+/// Serve the same management interface on a bus, reconnecting after it is
+/// replaced. Desktop presence belongs only to the desktop transport.
 pub(super) async fn serve(
 	management: Arc<Management>,
 	bus: impl Fn() -> zbus::Result<zbus::connection::Builder<'static>>,
 ) {
-	// Subscribe before the name is visible, so no event published after a
-	// client's first read can be missed.
-	let events = management.hub.subscribe();
+	serve_transport(management, bus, true).await;
+}
+
+pub(super) async fn serve_transport(
+	management: Arc<Management>,
+	bus: impl Fn() -> zbus::Result<zbus::connection::Builder<'static>>,
+	desktop: bool,
+) {
 	let mut delay = RECONNECT_DELAY.0;
-	let mut attempts = 0u32;
-	let connection = loop {
+	let mut unavailable_reported = false;
+	loop {
+		// Subscribe before the name is visible to clients.
+		let events = management.hub.subscribe();
 		let connection = match bus().and_then(|builder| builder.name(BUS_NAME)).and_then(|builder| {
 			builder.serve_at(
 				OBJECT_PATH,
@@ -426,41 +430,53 @@ pub(super) async fn serve(
 			Err(error) => Err(error),
 		};
 		match connection {
-			Ok(connection) => break connection,
+			Ok(connection) => {
+				delay = RECONNECT_DELAY.0;
+				unavailable_reported = false;
+				tracing::info!(desktop, "Local management interface available");
+				if let Ok(emitter) = SignalEmitter::new(&connection, OBJECT_PATH) {
+					let emitter = emitter.into_owned();
+					let disconnected = async {
+						let mut stream = zbus::MessageStream::from(&connection);
+						while let Some(Ok(_)) = stream.next().await {}
+					};
+					let presence = async {
+						if desktop {
+							follow_desktop(&connection, &management).await;
+						} else {
+							std::future::pending::<()>().await;
+						}
+					};
+					tokio::select! {
+						() = disconnected => {},
+						() = presence => {},
+						() = forward(events, &emitter) => {},
+					}
+				}
+				if desktop {
+					management.clients.set_operator_ui_present(false);
+					management.hub.set_desktop_present(false);
+				}
+				tracing::debug!(desktop, "Management bus disconnected; reconnecting");
+			},
 			Err(error @ zbus::Error::NameTaken) => {
-				tracing::warn!(
-					"Desktop management interface unavailable ({error}): another process owns {BUS_NAME}. \
-					 Pyroshine continues without it; the web management interface is unaffected."
-				);
+				tracing::warn!(desktop, %error, "Another process owns the management name");
 				return;
 			},
 			Err(error) => {
-				attempts += 1;
-				if attempts == 1 {
-					tracing::warn!(
-						"Desktop management interface unavailable ({error}); Pyroshine streams without it and \
-						 keeps trying to reach the session bus. The web management interface is unaffected."
-					);
-				} else {
-					tracing::debug!("Session bus still unavailable ({error}); trying again in {delay:?}");
+				if !unavailable_reported {
+					if desktop {
+						tracing::debug!(%error, "Desktop session bus is not available");
+					} else {
+						tracing::debug!(%error, "Waiting for the local management bus");
+					}
+					unavailable_reported = true;
 				}
-				tokio::time::sleep(delay).await;
-				delay = (delay * 2).min(RECONNECT_DELAY.1);
 			},
 		}
-	};
-	tracing::info!(
-		name = BUS_NAME,
-		"Desktop management interface available on the session bus"
-	);
-	let emitter = match SignalEmitter::new(&connection, OBJECT_PATH) {
-		Ok(emitter) => emitter.into_owned(),
-		Err(error) => {
-			tracing::warn!("Cannot emit management signals: {error}");
-			return;
-		},
-	};
-	tokio::join!(follow_desktop(&connection, &management), forward(events, &emitter),);
+		tokio::time::sleep(delay).await;
+		delay = (delay * 2).min(RECONNECT_DELAY.1);
+	}
 }
 
 /// Emit every hub event as its signal. History and update events have no
@@ -476,7 +492,7 @@ async fn forward(mut events: broadcast::Receiver<super::hub::Event>, emitter: &S
 			Err(broadcast::error::RecvError::Closed) => return,
 		};
 		let json = &*event.json;
-		let _ = match event.kind {
+		let result = match event.kind {
 			EventKind::Session => ManagementInterface::session_changed(emitter, json).await,
 			EventKind::Pairing => ManagementInterface::pairing_changed(emitter, json).await,
 			EventKind::PairingRequested => ManagementInterface::pairing_requested(emitter, json).await,
@@ -489,6 +505,9 @@ async fn forward(mut events: broadcast::Receiver<super::hub::Event>, emitter: &S
 			EventKind::Library => ManagementInterface::library_changed(emitter, json).await,
 			EventKind::History | EventKind::Update => Ok(()),
 		};
+		if result.is_err() {
+			return;
+		}
 	}
 }
 
@@ -499,14 +518,14 @@ async fn follow_desktop(connection: &zbus::Connection, management: &Management) 
 	let proxy = match zbus::fdo::DBusProxy::new(connection).await {
 		Ok(proxy) => proxy,
 		Err(error) => {
-			tracing::warn!("Cannot follow the desktop tray's presence: {error}");
+			tracing::debug!("Cannot follow the desktop tray's presence: {error}");
 			return;
 		},
 	};
 	let mut changes = match proxy.receive_name_owner_changed_with_args(&[(0, UI_BUS_NAME)]).await {
 		Ok(changes) => changes,
 		Err(error) => {
-			tracing::warn!("Cannot follow the desktop tray's presence: {error}");
+			tracing::debug!("Cannot follow the desktop tray's presence: {error}");
 			return;
 		},
 	};

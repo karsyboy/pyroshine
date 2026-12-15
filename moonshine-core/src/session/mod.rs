@@ -302,12 +302,12 @@ impl SessionBackend for SystemSession {
 		cause: StopCauseSlot,
 		foreground_tx: watch::Sender<Option<moonshine_management::dto::ForegroundApplication>>,
 	) -> Result<InitializedSession, SessionFailure> {
-		if crate::desktop::recovery_pending() {
+		if context.application.mode == SessionMode::Desktop && crate::desktop::recovery_pending() {
 			let result = tokio::task::spawn_blocking(crate::desktop::status).await;
 			if !matches!(result,Ok(Ok(ref status)) if status.phase == "idle") {
 				return Err(SessionFailure::new(
 					"desktop_recovery_required",
-					"Restore the previous desktop configuration before starting another session.",
+					"Restore the previous desktop configuration before starting Desktop Mode.",
 				)
 				.with_hint("Use Restore Desktop in the dashboard or run pyroshine desktop restore."));
 			}

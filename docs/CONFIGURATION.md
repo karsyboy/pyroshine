@@ -864,7 +864,7 @@ frame_limit_mode = "off"
 - Your own settings win: a `DXVK_FRAME_RATE`, `VKD3D_FRAME_RATE` or MangoHud
   configuration (`MANGOHUD_CONFIG`, `MANGOHUD_CONFIGFILE`, `DISABLE_MANGOHUD`,
   `MANGOHUD_DLSYM`)
-  in the user manager's environment is kept, and a game's own launch options
+  in the service or inherited user manager environment is kept, and a game's own launch options
   (Steam's `… %command%`, `env` in the command) apply after Pyroshine's.
 - With `"mangohud"`, MangoHud's own configuration file is not read for these
   games, so its overlay stays hidden even with `mangohud %command%`. Use
@@ -879,7 +879,7 @@ frame_limit_mode = "off"
 [Source](../moonshine-core/src/sandbox/mod.rs). Every Game Mode application
 runs in a [bubblewrap](https://github.com/containers/bubblewrap) sandbox
 (from upstream Moonshine). It is not a security boundary: the application still
-sees your files (outside a profile) and your session bus. The sandbox:
+sees your files (outside a profile) and other host resources. Its runtime and session bus are private. The sandbox:
 
 - shows the application only the stream's gamepads (and with `host_gamepads`
   your own controllers): its `/dev/input` starts empty, and the session's pads
@@ -889,7 +889,13 @@ sees your files (outside a profile) and your session bus. The sandbox:
   every process it started, also ones that went to the background;
 - gives it a systemd user manager and session bus of its own, so programs that
   run `systemctl --user` (such as `start-cosmic`) work in the stream. This needs
-  the packaged service, whose cgroup is delegated;
+  the packaged service, whose cgroup is delegated. Without delegation, it
+  attempts a standalone private `dbus-daemon`; it never uses the host session bus;
+- takes configuration variables from the service environment and, when available,
+  the user manager, but not the host desktop's session identity or activation
+  endpoints. Service values and application overrides take precedence. Configure
+  essential custom PATH, Wine, Proton, Vulkan and locale settings in the service
+  or application so they are available before login too;
 - lets applications create input devices, such as Steam Input's controllers,
   through a uinput proxy (the `cuse` module and the package's udev rule).
   Keyboards and mice created that way also reach the game in Game Mode, so

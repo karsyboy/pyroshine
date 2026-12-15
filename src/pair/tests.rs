@@ -355,7 +355,7 @@ async fn an_unreachable_test_instance_bus_does_not_fall_back() {
 	let directory = tempfile::tempdir().unwrap();
 	let address = format!("unix:path={}", directory.path().join("missing").display());
 	let error = open(Some(&address)).await.err().unwrap();
-	assert!(error.starts_with("Cannot reach your session bus"));
+	assert!(error.starts_with("Cannot reach Pyroshine management"));
 }
 
 #[tokio::test]

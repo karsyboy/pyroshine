@@ -5,7 +5,7 @@ Find your symptom in the table, or browse the groups below. The
 
 Commands assume a native or portable installation running as the current
 user. On a portable install, open a new login shell so `pyroshine` is on your
-`PATH`, or run `/opt/pyroshine/start-pyroshine.sh` in its place. [NixOS](NIXOS.md) runs `moonshine` and
+`PATH`, or run `/opt/pyroshine/bin/pyroshine` in its place. [NixOS](NIXOS.md) runs `moonshine` and
 `moonshine.service`. If you are not allowed to read the journal, put `sudo`
 before `journalctl`.
 
@@ -48,7 +48,7 @@ Do not expose ports on a public router to fix discovery; use a VPN.
   Retry and use the newest PIN.
 - Approve in **Clients**, or run `pyroshine pair` as the server's user,
   without sudo. If the command cannot connect, check that the service runs and
-  that the user has a session bus (a desktop login or lingering). A PIN
+  that its local management socket is available to the same user. A PIN
   belongs to one request; after the client sends a new request, enter its new
   PIN.
 - If new pairings are off, turn on **Settings → Pairing & security → Allow
@@ -90,7 +90,7 @@ it does not test a client, a game or a stream.
 | Color conversion warning or failure | The GPU converted the test pattern with wrong colors, so those profiles are not offered. This is a Pyroshine or driver bug, not a setting: report it with the check output or **Copy diagnostics**. Meanwhile use the profiles still listed, or PyroWave. |
 | Codecs: only PyroWave can stream from this GPU | No H.264/HEVC/AV1 encoder works: the driver has no Vulkan Video encoder (Intel GPUs with Mesa; the **Vulkan** line says why) and VA-API or NVENC is missing (each profile's reason says which). On Intel, install libva and `intel-media-driver` ([table](INSTALLATION.md#platform-compatibility)) and restart. Otherwise stream PyroWave with Pyrolight. See [GPU compatibility](GPU_COMPATIBILITY.md). |
 | Capture/Vulkan device mismatch | Capture and encoding must use the same GPU. Select it with [`compositor.gpu`](CONFIGURATION.md#compositor), using the identities in the error. There is no cross-GPU fallback. |
-| Runtime dir or no session bus | Sign in to a desktop or enable [lingering](INSTALLATION.md#headless-setup); the packaged wrapper sets the runtime and bus paths. Streaming works without the session bus, but the tray, `pyroshine pair`, `pyroshine diag` and Desktop Mode need it. Never run the server as root. |
+| Runtime dir or no session bus | Check the service runtime and `dbus-daemon`. Game Mode and local management do not require a login; the tray and Desktop Mode use the real desktop bus. Never run the server as root. |
 | bubblewrap cannot create a sandbox | Install `bubblewrap`. On Ubuntu, [load the AppArmor profile](#ubuntu-allow-the-application-sandbox). |
 | kcmp(2) blocked or unavailable | A warning only: a seccomp filter blocks it or the kernel lacks `CONFIG_CHECKPOINT_RESTORE`. Pyroshine compares DMA-BUF inode numbers instead (Linux 5.3 or newer) and streams. Allow `kcmp` in the seccomp profile if you can; a local process cannot fool it. |
 | PyroWave unavailable | Optional when a standard codec passes. See [PyroWave is not offered](#pyrowave-is-not-offered). |
@@ -105,8 +105,7 @@ it as unavailable:
 1. Use matching server and client releases; PyroWave needs Pyrolight, not
    Moonlight.
 2. Keep the PyroWave library that came with your package or portable install.
-   Pyroshine 0.20.0 and older find a portable install's library only through
-   `/opt/pyroshine/start-pyroshine.sh`, so run the check with that wrapper.
+   On current portable installs, run `/opt/pyroshine/bin/pyroshine` directly; older releases may require their startup wrapper.
 3. Check that the GPU passes as hardware Vulkan; software Vulkan is refused.
    See [PyroWave](PYROWAVE.md).
 

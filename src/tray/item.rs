@@ -23,6 +23,7 @@ use super::service::Service;
 #[derive(Clone, Debug)]
 struct View {
 	connected: bool,
+	connecting: bool,
 	phase: SessionPhase,
 	session: Option<SessionDetails>,
 	/// Pending pairing requests, newest last (token).
@@ -33,6 +34,7 @@ impl Default for View {
 	fn default() -> Self {
 		Self {
 			connected: false,
+			connecting: true,
 			phase: SessionPhase::Idle,
 			session: None,
 			requests: Vec::new(),
@@ -43,7 +45,11 @@ impl Default for View {
 impl View {
 	fn badge(&self) -> Badge {
 		if !self.connected {
-			return Badge::Unavailable;
+			return if self.connecting {
+				Badge::Busy
+			} else {
+				Badge::Unavailable
+			};
 		}
 		match self.phase {
 			SessionPhase::Idle => Badge::None,
@@ -57,7 +63,11 @@ impl View {
 
 	fn status_line(&self) -> String {
 		if !self.connected {
-			return "Pyroshine is not running".into();
+			return if self.connecting {
+				"Connecting to Pyroshine…".into()
+			} else {
+				"Pyroshine is not reachable".into()
+			};
 		}
 		match self.phase {
 			SessionPhase::Idle => "Ready for connections",
@@ -317,6 +327,16 @@ fn pairing_label(count: usize) -> String {
 pub struct TrayHandle(Option<ksni::Handle<PyroTray>>);
 
 impl TrayHandle {
+	/// Stop the SNI worker explicitly before its final sender is dropped.
+	pub async fn shutdown(&self) {
+		if let Some(handle) = &self.0 {
+			let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+				handle.shutdown().await;
+			})
+			.await;
+		}
+	}
+
 	async fn change(&self, change: impl FnOnce(&mut View) + Send) {
 		if let Some(handle) = &self.0 {
 			handle.update(|tray| change(&mut tray.view)).await;
@@ -327,6 +347,7 @@ impl TrayHandle {
 		let (session, requests) = (session.clone(), requests(pairing));
 		self.change(move |view| {
 			view.connected = true;
+			view.connecting = false;
 			view.phase = session.phase;
 			view.session = session.session;
 			view.requests = requests;
@@ -349,7 +370,13 @@ impl TrayHandle {
 	}
 
 	pub async fn disconnected(&self) {
-		self.change(|view| *view = View::default()).await;
+		self.change(|view| {
+			*view = View {
+				connecting: false,
+				..Default::default()
+			};
+		})
+		.await;
 	}
 
 	pub async fn style(&self, style: Style) {
@@ -398,7 +425,7 @@ pub async fn spawn(service: Arc<Service>, notifier: Notifier, hide: Arc<Notify>)
 	match tray.assume_sni_available(true).spawn().await {
 		Ok(handle) => TrayHandle(Some(handle)),
 		Err(error) => {
-			tracing::warn!("System tray unavailable: {error}");
+			tracing::debug!("System tray unavailable: {error}");
 			TrayHandle(None)
 		},
 	}
@@ -407,6 +434,16 @@ pub async fn spawn(service: Arc<Service>, notifier: Notifier, hide: Arc<Notify>)
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn initial_attachment_is_not_reported_as_offline() {
+		let mut view = View::default();
+		assert_eq!(view.badge(), Badge::Busy);
+		assert_eq!(view.status_line(), "Connecting to Pyroshine…");
+		view.connecting = false;
+		assert_eq!(view.badge(), Badge::Unavailable);
+		assert_eq!(view.status_line(), "Pyroshine is not reachable");
+	}
 
 	#[test]
 	fn retained_session_lines_prefer_foreground_and_fall_back_to_launch_entry() {

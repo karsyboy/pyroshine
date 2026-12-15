@@ -52,20 +52,44 @@ pub async fn session_bus() -> zbus::Result<zbus::Connection> {
 		.await
 }
 
-/// The bus the server's management interface is on: the session bus, or
-/// `PYROSHINE_MANAGEMENT_BUS` (a D-Bus address) to follow a test instance
-/// that serves on its own bus (`MOONSHINE_MANAGEMENT_BUS`) beside a live one.
+/// Prefer the daemon's private management bus. An explicit tray address also
+/// supports attached and test instances whose socket may not yet exist.
+/// Older installations without a private socket can use the session bus.
 /// The icon, notifications and the browser portal stay on the session bus.
 pub async fn management_bus(session: &zbus::Connection) -> zbus::Result<zbus::Connection> {
-	match std::env::var("PYROSHINE_MANAGEMENT_BUS") {
-		Ok(address) => {
+	match std::env::var("PYROSHINE_MANAGEMENT_BUS")
+		.ok()
+		.or_else(moonshine_core::runtime::management_address)
+	{
+		Some(address) => {
 			zbus::connection::Builder::address(address.as_str())?
 				.method_timeout(Duration::from_secs(30))
 				.build()
 				.await
 		},
-		Err(_) => Ok(session.clone()),
+		None => Ok(session.clone()),
 	}
+}
+
+/// An attached tray can start before the private daemon has acquired its name.
+/// Bound the wait, so a failed bus is retried by the launcher instead of
+/// displaying a false offline icon or falling back to the desktop bridge.
+pub async fn ready_management_bus(session: &zbus::Connection) -> Result<zbus::Connection, String> {
+	tokio::time::timeout(Duration::from_secs(5), async {
+		loop {
+			if let Ok(connection) = management_bus(session).await
+				&& let Ok(proxy) = zbus::fdo::DBusProxy::new(&connection).await
+			{
+				let name = zbus::names::BusName::try_from(moonshine_management::BUS_NAME).expect("valid bus name");
+				if proxy.name_has_owner(name).await.unwrap_or(false) {
+					return connection;
+				}
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	})
+	.await
+	.map_err(|_| "The management bus did not become ready".to_string())
 }
 
 /// Become the session's tray, or report that one runs.
