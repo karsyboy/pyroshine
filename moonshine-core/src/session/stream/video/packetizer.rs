@@ -388,6 +388,11 @@ impl<'a> ShardPayloadWriter<'a> {
 	}
 
 	#[inline(always)]
+	fn at_shard_boundary(&self) -> bool {
+		self.pos == self.end
+	}
+
+	#[inline(always)]
 	fn mark_current_shard_record_start(&mut self) {
 		if self.pos == self.end {
 			self.advance_and_init_shard();
@@ -397,8 +402,8 @@ impl<'a> ShardPayloadWriter<'a> {
 	}
 
 	/// Fast path for blocks that fit within the current shard (the common case
-	/// for PyroWave's ~16-96 B blocks). Always inlined so the per-block loop
-	/// avoids an out-of-line call on every block, and copies blocks `<= 64`
+	/// for PyroWave's ~16-128 B blocks). Always inlined so the per-block loop
+	/// avoids an out-of-line call on every block, and copies blocks `<= 128`
 	/// bytes via overlapping fixed-size moves instead of calling glibc `memcpy@PLT`.
 	#[inline(always)]
 	fn write_slice(&mut self, src: &[u8]) {
@@ -424,6 +429,9 @@ impl<'a> ShardPayloadWriter<'a> {
 				} else if len <= 64 {
 					std::ptr::copy_nonoverlapping(s, d, 32);
 					std::ptr::copy_nonoverlapping(s.add(len - 32), d.add(len - 32), 32);
+				} else if len <= 128 {
+					std::ptr::copy_nonoverlapping(s, d, 64);
+					std::ptr::copy_nonoverlapping(s.add(len - 64), d.add(len - 64), 64);
 				} else {
 					std::ptr::copy_nonoverlapping(s, d, len);
 				}
@@ -622,32 +630,50 @@ pub(crate) fn prepare_pyrowave_mapped(
 		let meta = mapped.meta();
 		// PyroWave's GPU packer allocates bitstream offsets via `atomicAdd`, so
 		// blocks in `meta` order jump non-sequentially across cold GPU-DMA'd
-		// `CachedHost` memory. Prefetching several blocks ahead overlaps cold
-		// cache-line fetches instead of serializing ~80 ns misses per block.
+		// `CachedHost` memory, and ~70% of 4K `meta` entries have `num_words == 0`.
+		// Keep a sliding cursor `PREFETCH_ACTIVE` non-zero blocks ahead so every
+		// active block overlaps its cold cache-line fetches instead of probing a
+		// fixed sparse offset that usually lands on an empty entry.
 		#[cfg(target_arch = "x86_64")]
-		const PREFETCH_DIST: usize = 6;
-		if record_mode {
-			let mut frame_offset = 8usize;
-			let mut shard_off = (VIDEO_FRAME_HEADER_SIZE + frame_offset) % requested_shard_payload_size;
-			for (_i, pkt) in meta.iter().enumerate() {
-				if pkt.num_words == 0 {
-					continue;
-				}
-				#[cfg(target_arch = "x86_64")]
-				if let Some(ahead) = meta.get(_i + PREFETCH_DIST)
-					&& ahead.num_words != 0
-				{
+		const PREFETCH_ACTIVE: usize = 16;
+		#[cfg(target_arch = "x86_64")]
+		#[inline(always)]
+		fn prefetch_next_active(meta: &[super::pyrowave::RawBitstreamPacket], bitstream: &[u8], pf_idx: &mut usize) {
+			while *pf_idx < meta.len() {
+				let ahead = meta[*pf_idx];
+				*pf_idx += 1;
+				if ahead.num_words != 0 {
 					let ahead_off = ahead.offset_u32 as usize * 4;
-					// SAFETY: `MappedPyroWaveFrame::from_raw` validated every non-zero
-					// entry's `[offset*4 .. (offset+num_words)*4]` lies inside `bitstream`.
+					// SAFETY: `MappedPyroWaveFrame` validated every non-zero entry's
+					// `[offset*4 .. (offset+num_words)*4]` lies inside `bitstream`.
 					unsafe {
 						let ptr = bitstream.as_ptr().add(ahead_off);
 						std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.cast());
 						if ahead.num_words > 16 {
 							std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.add(64).cast());
 						}
+						if ahead.num_words > 32 {
+							std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.add(128).cast());
+						}
 					}
+					break;
 				}
+			}
+		}
+		if record_mode {
+			let mut frame_offset = 8usize;
+			#[cfg(target_arch = "x86_64")]
+			let mut pf_idx = 0usize;
+			#[cfg(target_arch = "x86_64")]
+			for _ in 0..PREFETCH_ACTIVE {
+				prefetch_next_active(meta, bitstream, &mut pf_idx);
+			}
+			for pkt in meta {
+				if pkt.num_words == 0 {
+					continue;
+				}
+				#[cfg(target_arch = "x86_64")]
+				prefetch_next_active(meta, bitstream, &mut pf_idx);
 				let start = pkt.offset_u32 as usize * 4;
 				let len = pkt.num_words as usize * 4;
 				debug_assert!(len >= 8 && start + len <= bitstream.len());
@@ -666,15 +692,11 @@ pub(crate) fn prepare_pyrowave_mapped(
 				} else {
 					critical_end = frame_offset + rec_bytes;
 				}
-				if shard_off == 0 {
+				if writer.at_shard_boundary() {
 					writer.mark_current_shard_record_start();
 				}
 				writer.write_slice(block);
 				frame_offset += len;
-				shard_off += len;
-				while shard_off >= requested_shard_payload_size {
-					shard_off -= requested_shard_payload_size;
-				}
 			}
 		} else if pyrowave_dialect == Some(PyroWaveDialect::NativeWireV1)
 			&& let Some(contiguous) = mapped.contiguous_payload()
@@ -688,25 +710,18 @@ pub(crate) fn prepare_pyrowave_mapped(
 			// random gathers across cold `CachedHost` memory.
 			writer.write_slice(contiguous);
 		} else {
-			for (_i, pkt) in meta.iter().enumerate() {
+			#[cfg(target_arch = "x86_64")]
+			let mut pf_idx = 0usize;
+			#[cfg(target_arch = "x86_64")]
+			for _ in 0..PREFETCH_ACTIVE {
+				prefetch_next_active(meta, bitstream, &mut pf_idx);
+			}
+			for pkt in meta {
 				if pkt.num_words == 0 {
 					continue;
 				}
 				#[cfg(target_arch = "x86_64")]
-				if let Some(ahead) = meta.get(_i + PREFETCH_DIST)
-					&& ahead.num_words != 0
-				{
-					let ahead_off = ahead.offset_u32 as usize * 4;
-					// SAFETY: `MappedPyroWaveFrame::from_raw` validated every non-zero
-					// entry's byte range lies inside `bitstream`.
-					unsafe {
-						let ptr = bitstream.as_ptr().add(ahead_off);
-						std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.cast());
-						if ahead.num_words > 16 {
-							std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.add(64).cast());
-						}
-					}
-				}
+				prefetch_next_active(meta, bitstream, &mut pf_idx);
 				let start = pkt.offset_u32 as usize * 4;
 				let len = pkt.num_words as usize * 4;
 				writer.write_slice(&bitstream[start..start + len]);
