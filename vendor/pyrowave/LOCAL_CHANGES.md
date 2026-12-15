@@ -17,7 +17,7 @@ pinned Pyroshine commit.
 
 The series replaces the former `karsyboy/pyrowave` fork, whose own commits on
 top of upstream it reproduces (patches 0001 to 0005), plus the Granite patch
-Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 to 0023).
+Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 to 0024).
 
 ## Changes from upstream
 
@@ -46,6 +46,7 @@ Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 t
 | `0021-encoder-batch-analyze-packing-dispatches-and-pad-chroma-lds.patch` | Precompute per-band workgroup ranges and metadata strides into static device UBOs (`analyze_band_ubo`, `packing_band_ubo`) so `analyze_rdo` and `block_packing` each run in one batched dispatch (with a transient UBO fallback for explicit `quant_scale`), and pad `shared_chroma` in `dwt_quant_rgb.comp` from 40 to 41 columns. | Replaces 84 (4:2:0) or 96 (4:4:4) per-frame Vulkan dispatches and push-constant updates with 2 dispatches, removes 8-way LDS bank conflicts on 4:4:4 vertical chroma loads, and preserves bit-identical decoded output. |
 | `0022-encoder-remove-redundant-apron-barrier-and-fix-stage-timings.patch` | Remove the redundant shared-memory barrier inside `forward_transform4x2` in `shaders/dwt_quant.comp` and `shaders/dwt_quant_rgb.comp` (merging the adjacent `active_lane` blocks), factor duplicate `pow(y, vec3(m1))` in `dwt_quant_rgb.comp`'s PQ OETF, and report `time_per_accumulation` in `pyrowave_device_report_performance_stats`. | Cuts 4K DWT GPU time by ~0.10–0.27 ms on Radeon 760M with bit-identical decoded output and prevents per-frame `pyrowave_image_destroy()` frame-context pumps from halving reported GPU stage timings. |
 | `0023-encoder-soa-block-stats-meta-planes-and-paired-444-hh.patch` | Pack `num_planes` into bits 24..31 of `BlockMeta.code_word`, lay out `block_stats` as a plane-major structure of arrays (`15 * block_count_8x8` `QuantStats`) so zero blocks skip `block_stats` writes/reads and active blocks read/write coalesced planes, skip `block_stats` reads for zeroed blocks and dead `sign_plane` reads in `block_packing.comp`, and pair 4:4:4 `Y HH0` (wave 1) with `Cb HH0` (wave 0) in `dwt_quant_rgb.comp`. | Cuts 4K wall-clock encode time on Radeon 760M by ~0.65–0.74 ms at 4:2:0 (`Packing` −59–62%, `Analyze` −32–36%) and ~1.25–1.32 ms at 4:4:4 (`Packing` −73–75%, `Analyze` −37–48%, `DWT` −10%) with bit-identical decoded output on Radeon 760M and RX 5700 XT. |
+| `0024-encoder-remove-block-packing-subgroup-early-exit.patch` | Remove the `sg_total_words == 0` early return that 0020 added to `shaders/block_packing.comp`, so every subgroup reaches both `subgroupBarrier()` calls. | Lanes of a subgroup with no payload have zero plane and sign bytes, so the exit saved no meaningful work, while the encoder produced corrupted pictures with it on lavapipe (16-wide subgroups). The bitstream is byte-identical with and without it on RADV with 32- and 64-wide subgroups. |
 
 Candidates for upstream: 0001, 0002 and the checked-completion part of 0004 fix
 upstream defects with no API change. The color-metadata setter fills fields the
@@ -68,10 +69,13 @@ scripts/vendor-pyrowave.sh --test
 ```
 
 A patch that changes a Granite shader must regenerate `shaders/slangmosh_scaler.hpp`
-with `slangmosh` (see `slangmosh.sh`) in the same patch. Upstream regenerates
-`shaders/slangmosh.hpp` itself; take its copy. When the base moves, check that
-upstream did not change the C API 1.0 functions the patches build on, and that
-Pyrolight's pinned decoder still accepts the bitstream.
+with `slangmosh` (see `slangmosh.sh`) in the same patch, and a patch that changes
+a shader in `shaders/` regenerates `shaders/slangmosh.hpp` the same way. Build
+`slangmosh` from the pinned Granite revision: it then reproduces the committed
+header byte for byte from unchanged shaders. When the base moves, start from
+upstream's regenerated copy, check that upstream did not change the C API 1.0
+functions the patches build on, and check that Pyrolight's pinned decoder still
+accepts the bitstream.
 
 ## Validation
 

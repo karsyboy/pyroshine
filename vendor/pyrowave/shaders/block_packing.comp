@@ -337,9 +337,6 @@ void main()
         bitstream_meta.packets[block_index] = BitstreamPacket(global_payload_offset, payload_total_words);
     }
 
-    if (sg_total_words == 0u)
-        return;
-
     uint total_subblocks = bitCount(local_ballot);
 
     uint total_sign_bits = inclusive_add_clustered16(required_sign_bits);
