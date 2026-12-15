@@ -12,6 +12,7 @@
 #extension GL_EXT_shader_8bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
 
 #include "dwt_quant_scale.h"
 #include "constants.h"
@@ -86,9 +87,9 @@ layout(set = 0, binding = 9) uniform UBO
 {
     layout(row_major) mat4x3 gamma_space_transform;
     mat3 primary_transform;
-    vec4 quant_resolution;
-    vec4 rdo_distortion_scale;
-    ivec4 block_offset;
+    vec4 quant_resolution[3];
+    vec4 rdo_distortion_scale[3];
+    ivec4 block_offset[3];
     ivec4 overlay_rect[2];
     ivec2 resolution;
     ivec2 aligned_resolution;
@@ -106,6 +107,29 @@ layout(set = 0, binding = 9) uniform UBO
 uint local_index;
 
 #include "dwt_common.h"
+
+#if FUSE_CHROMA_444
+shared SHARED_VEC2 shared_chroma[2][(BLOCK_SIZE + 2 * APRON) / 2][BLOCK_SIZE + 2 * APRON];
+#if !FP16 && PRECISION == 1
+void store_chroma(uint c, uint y, uint x, VEC2 v) { shared_chroma[c][y][x] = packHalf2x16(v); }
+VEC2 load_input_shared(int src_comp, uint y, uint x)
+{
+    if (src_comp == 0)
+        return unpackHalf2x16(shared_block[y][x]);
+    return unpackHalf2x16(shared_chroma[src_comp - 1][y][x]);
+}
+#else
+void store_chroma(uint c, uint y, uint x, VEC2 v) { shared_chroma[c][y][x] = SHARED_VEC2(v); }
+VEC2 load_input_shared(int src_comp, uint y, uint x)
+{
+    if (src_comp == 0)
+        return VEC2(shared_block[y][x]);
+    return VEC2(shared_chroma[src_comp - 1][y][x]);
+}
+#endif
+#else
+VEC2 load_input_shared(int src_comp, uint y, uint x) { return load_shared(y, x); }
+#endif
 
 #define D(x) ((x) - 0.5)
 const mediump float dither[16] = float[](
@@ -219,16 +243,16 @@ vec3 fetch_converted_rgb(ivec2 mc, bool wg_has_overlay)
     return clamp(vec3(v.rgb), vec3(0.0), vec3(1.0));
 }
 
-FLOAT finalize_luma(float y, ivec2 mc)
+FLOAT finalize_sample(float v, ivec2 mc)
 {
     if (DITHER)
-        y += dither[(mc.y & 3) * 4 + (mc.x & 3)] * ubo.dither_strength;
-    y = clamp(y, 0.0, 1.0);
+        v += dither[(mc.y & 3) * 4 + (mc.x & 3)] * ubo.dither_strength;
+    v = clamp(v, 0.0, 1.0);
     if (QUANTIZE_8BIT)
-        y = round(y * 255.0) * (1.0 / 255.0);
+        v = round(v * 255.0) * (1.0 / 255.0);
     if (ubo.range_scale != 1.0)
-        y *= ubo.range_scale;
-    return FLOAT(y - 0.5);
+        v *= ubo.range_scale;
+    return FLOAT(v - 0.5);
 }
 
 ivec2 mirror_coord(ivec2 c)
@@ -254,15 +278,31 @@ void load_interior_quad(ivec2 quad_xy, bool wg_has_overlay)
     vec3 rgb01 = fetch_converted_rgb(mc01, wg_has_overlay);
     vec3 rgb11 = fetch_converted_rgb(mc11, wg_has_overlay);
 
+#if FUSE_CHROMA_444
+    vec3 c00 = f16vec3(ubo.gamma_space_transform * vec4(rgb00, 1.0));
+    vec3 c10 = f16vec3(ubo.gamma_space_transform * vec4(rgb10, 1.0));
+    vec3 c01 = f16vec3(ubo.gamma_space_transform * vec4(rgb01, 1.0));
+    vec3 c11 = f16vec3(ubo.gamma_space_transform * vec4(rgb11, 1.0));
+
+    uint sy = uint(local_xy.y >> 1);
+    uint sx0 = uint(local_xy.x + 0);
+    uint sx1 = uint(local_xy.x + 1);
+    store_shared(sy, sx0, VEC2(finalize_sample(c00.g, mc00), finalize_sample(c01.g, mc01)));
+    store_shared(sy, sx1, VEC2(finalize_sample(c10.g, mc10), finalize_sample(c11.g, mc11)));
+    store_chroma(0u, sy, sx0, VEC2(finalize_sample(c00.b, mc00), finalize_sample(c01.b, mc01)));
+    store_chroma(0u, sy, sx1, VEC2(finalize_sample(c10.b, mc10), finalize_sample(c11.b, mc11)));
+    store_chroma(1u, sy, sx0, VEC2(finalize_sample(c00.r, mc00), finalize_sample(c01.r, mc01)));
+    store_chroma(1u, sy, sx1, VEC2(finalize_sample(c10.r, mc10), finalize_sample(c11.r, mc11)));
+#else
     if (CHROMA_SUBSAMPLE)
     {
         // Only compute Y per pixel; average RGB across the 2x2 quad before Cb/Cr matrix multiply.
         vec4 rowY = vec4(ubo.gamma_space_transform[0].y, ubo.gamma_space_transform[1].y,
                          ubo.gamma_space_transform[2].y, ubo.gamma_space_transform[3].y);
-        FLOAT y00 = finalize_luma(float(float16_t(dot(vec4(rgb00, 1.0), rowY))), mc00);
-        FLOAT y10 = finalize_luma(float(float16_t(dot(vec4(rgb10, 1.0), rowY))), mc10);
-        FLOAT y01 = finalize_luma(float(float16_t(dot(vec4(rgb01, 1.0), rowY))), mc01);
-        FLOAT y11 = finalize_luma(float(float16_t(dot(vec4(rgb11, 1.0), rowY))), mc11);
+        FLOAT y00 = finalize_sample(float(float16_t(dot(vec4(rgb00, 1.0), rowY))), mc00);
+        FLOAT y10 = finalize_sample(float(float16_t(dot(vec4(rgb10, 1.0), rowY))), mc10);
+        FLOAT y01 = finalize_sample(float(float16_t(dot(vec4(rgb01, 1.0), rowY))), mc01);
+        FLOAT y11 = finalize_sample(float(float16_t(dot(vec4(rgb11, 1.0), rowY))), mc11);
 
         store_shared(uint(local_xy.y >> 1), uint(local_xy.x + 0), VEC2(y00, y01));
         store_shared(uint(local_xy.y >> 1), uint(local_xy.x + 1), VEC2(y10, y11));
@@ -286,10 +326,10 @@ void load_interior_quad(ivec2 quad_xy, bool wg_has_overlay)
     vec3 ycbcr01 = f16vec3(ubo.gamma_space_transform * vec4(rgb01, 1.0));
     vec3 ycbcr11 = f16vec3(ubo.gamma_space_transform * vec4(rgb11, 1.0));
 
-    FLOAT y00 = finalize_luma(ycbcr00.g, mc00);
-    FLOAT y10 = finalize_luma(ycbcr10.g, mc10);
-    FLOAT y01 = finalize_luma(ycbcr01.g, mc01);
-    FLOAT y11 = finalize_luma(ycbcr11.g, mc11);
+    FLOAT y00 = finalize_sample(ycbcr00.g, mc00);
+    FLOAT y10 = finalize_sample(ycbcr10.g, mc10);
+    FLOAT y01 = finalize_sample(ycbcr01.g, mc01);
+    FLOAT y11 = finalize_sample(ycbcr11.g, mc11);
 
     store_shared(uint(local_xy.y >> 1), uint(local_xy.x + 0), VEC2(y00, y01));
     store_shared(uint(local_xy.y >> 1), uint(local_xy.x + 1), VEC2(y10, y11));
@@ -325,15 +365,46 @@ void load_interior_quad(ivec2 quad_xy, bool wg_has_overlay)
             }
         }
     }
+#endif
 }
 
+#if FUSE_CHROMA_444
+void load_apron_quad(ivec2 base_coord, ivec2 local_xy, bool wg_has_overlay)
+{
+    ivec2 raw_xy = base_coord + local_xy;
+    ivec2 mc00 = mirror_coord(raw_xy + ivec2(0, 0));
+    ivec2 mc10 = mirror_coord(raw_xy + ivec2(1, 0));
+    ivec2 mc01 = mirror_coord(raw_xy + ivec2(0, 1));
+    ivec2 mc11 = mirror_coord(raw_xy + ivec2(1, 1));
+
+    vec3 rgb00 = fetch_converted_rgb(mc00, wg_has_overlay);
+    vec3 rgb10 = fetch_converted_rgb(mc10, wg_has_overlay);
+    vec3 rgb01 = fetch_converted_rgb(mc01, wg_has_overlay);
+    vec3 rgb11 = fetch_converted_rgb(mc11, wg_has_overlay);
+
+    vec3 c00 = f16vec3(ubo.gamma_space_transform * vec4(rgb00, 1.0));
+    vec3 c10 = f16vec3(ubo.gamma_space_transform * vec4(rgb10, 1.0));
+    vec3 c01 = f16vec3(ubo.gamma_space_transform * vec4(rgb01, 1.0));
+    vec3 c11 = f16vec3(ubo.gamma_space_transform * vec4(rgb11, 1.0));
+
+    uint sy = uint(local_xy.y >> 1);
+    uint sx0 = uint(local_xy.x + 0);
+    uint sx1 = uint(local_xy.x + 1);
+    store_shared(sy, sx0, VEC2(finalize_sample(c00.g, mc00), finalize_sample(c01.g, mc01)));
+    store_shared(sy, sx1, VEC2(finalize_sample(c10.g, mc10), finalize_sample(c11.g, mc11)));
+    store_chroma(0u, sy, sx0, VEC2(finalize_sample(c00.b, mc00), finalize_sample(c01.b, mc01)));
+    store_chroma(0u, sy, sx1, VEC2(finalize_sample(c10.b, mc10), finalize_sample(c11.b, mc11)));
+    store_chroma(1u, sy, sx0, VEC2(finalize_sample(c00.r, mc00), finalize_sample(c01.r, mc01)));
+    store_chroma(1u, sy, sx1, VEC2(finalize_sample(c10.r, mc10), finalize_sample(c11.r, mc11)));
+}
+#else
 FLOAT sample_apron_luma(ivec2 raw_coord, bool wg_has_overlay)
 {
     ivec2 mc = mirror_coord(raw_coord);
     vec4 rowY = vec4(ubo.gamma_space_transform[0].y, ubo.gamma_space_transform[1].y,
                      ubo.gamma_space_transform[2].y, ubo.gamma_space_transform[3].y);
     float y = float(float16_t(dot(vec4(fetch_converted_rgb(mc, wg_has_overlay), 1.0), rowY)));
-    return finalize_luma(y, mc);
+    return finalize_sample(y, mc);
 }
 
 void load_apron_quad(ivec2 base_coord, ivec2 local_xy, bool wg_has_overlay)
@@ -346,6 +417,7 @@ void load_apron_quad(ivec2 base_coord, ivec2 local_xy, bool wg_has_overlay)
     store_shared(uint(local_xy.y >> 1), uint(local_xy.x + 0), VEC2(y00, y01));
     store_shared(uint(local_xy.y >> 1), uint(local_xy.x + 1), VEC2(y10, y11));
 }
+#endif
 
 void load_rgb_with_apron()
 {
@@ -402,7 +474,7 @@ void load_rgb_with_apron()
     }
 }
 
-void forward_transform8x2()
+void forward_transform8x2(int src_comp)
 {
     const int SIZE = 8;
     const int PADDED_SIZE = SIZE + 2 * APRON;
@@ -412,7 +484,7 @@ void forward_transform8x2()
     ivec2 local_coord = ivec2(8 * (local_index % 4u), local_index / 4u);
 
     for (int i = 0; i < PADDED_SIZE; i++)
-        values[i] = load_shared(local_coord.y, local_coord.x + i);
+        values[i] = load_input_shared(src_comp, local_coord.y, local_coord.x + i);
 
     for (int i = 1; i < PADDED_SIZE - 1; i += 2)
         values[i] += ALPHA * (values[i - 1] + values[i + 1]);
@@ -442,7 +514,7 @@ void forward_transform8x2()
     }
 }
 
-void forward_transform4x2(bool active_lane, int y_offset)
+void forward_transform4x2(int src_comp, bool active_lane, int y_offset)
 {
     const int SIZE = 4;
     const int PADDED_SIZE = SIZE + 2 * APRON;
@@ -454,7 +526,7 @@ void forward_transform4x2(bool active_lane, int y_offset)
     if (active_lane)
     {
         for (int i = 0; i < PADDED_SIZE; i++)
-            values[i] = load_shared(local_coord.y, local_coord.x + i);
+            values[i] = load_input_shared(src_comp, local_coord.y, local_coord.x + i);
 
         for (int i = 1; i < PADDED_SIZE - 1; i += 2)
             values[i] += ALPHA * (values[i - 1] + values[i + 1]);
@@ -584,13 +656,13 @@ float load_band_sample(int band, int sy, int sx, int gy, int gx)
     return float((band & 2) != 0 ? v.y : v.x);
 }
 
-void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_coord, ivec2 g_coord)
+void quantize_band(bool active_band, int comp, int band, ivec2 block_index_8x8, ivec2 s_coord, ivec2 g_coord)
 {
     bool in_bounds = active_band && all(lessThan(block_index_8x8, ubo.resolution_8x8_blocks));
 
-    float quant_res = ubo.quant_resolution[band];
-    float rdo_scale = ubo.rdo_distortion_scale[band];
-    int blk_offset = ubo.block_offset[band];
+    float quant_res = ubo.quant_resolution[comp][band];
+    float rdo_scale = ubo.rdo_distortion_scale[comp][band];
+    int blk_offset = ubo.block_offset[comp][band];
 
     vec4 texels0 = vec4(0.0);
     vec4 texels1 = vec4(0.0);
@@ -743,26 +815,21 @@ void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_co
     }
 }
 
-void main()
+void process_component(int comp, ivec2 block_index, ivec2 s_coord, ivec2 g_coord, uint half_id)
 {
-    local_index = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
-
-    load_rgb_with_apron();
-
-    barrier();
-
-    // Horizontal transform.
-    forward_transform8x2();
-    forward_transform4x2(local_index < 32, BLOCK_SIZE_HALF);
+    // Horizontal transform reads Y from shared_block or Cb/Cr directly from shared_chroma,
+    // then synchronizes before writing transposed results into shared_block.
+    forward_transform8x2(comp);
+    forward_transform4x2(comp, local_index < 32, BLOCK_SIZE_HALF);
 
     barrier();
 
-    // Vertical transform.
-    forward_transform8x2();
+    // Vertical transform always operates on shared_block.
+    forward_transform8x2(0);
 
     barrier();
 
-    // Store LL0 Y for level 1.
+    // Store LL0 for level 1.
     {
         ivec2 local_coord = unswizzle8x8(local_index);
         for (int y = local_coord.y; y < BLOCK_SIZE_HALF; y += 8)
@@ -771,10 +838,36 @@ void main()
             {
                 VEC2 v0 = load_shared(uint(y), uint(x));
                 ivec2 base_image_coord = ivec2(gl_WorkGroupID.xy) * (BLOCK_SIZE / 2) + ivec2(x >> 1, y);
+#if FUSE_CHROMA_444
+                if (comp == 0)
+                    imageStore(uOutputLL, base_image_coord, v0.xxxx);
+                else if (comp == 1)
+                    imageStore(uChromaCb, base_image_coord, v0.xxxx);
+                else
+                    imageStore(uChromaCr, base_image_coord, v0.xxxx);
+#else
                 imageStore(uOutputLL, base_image_coord, v0.xxxx);
+#endif
             }
         }
     }
+
+    // Pass A: band 1 (HL0) on threads 0..31, band 2 (LH0) on threads 32..63.
+    quantize_band(true, comp, half_id == 0u ? 1 : 2, block_index, s_coord, g_coord);
+
+    // Pass B: band 3 (HH0) on threads 0..31.
+    bool pass_b_active = (half_id == 0u);
+    if (gl_SubgroupSize > 32u || pass_b_active)
+        quantize_band(pass_b_active, comp, 3, block_index, s_coord, g_coord);
+}
+
+void main()
+{
+    local_index = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+
+    load_rgb_with_apron();
+
+    barrier();
 
     uint half_id = local_index >> 5u;
     uint lane = local_index & 31u;
@@ -787,12 +880,13 @@ void main()
     ivec2 g_coord = ivec2(gl_WorkGroupID.xy) * 16 + s_coord;
     ivec2 block_index = ivec2(gl_WorkGroupID.xy) * 2 + ivec2(int(bx), int(by));
 
-    // Pass A: band 1 (HL0) on threads 0..31, band 2 (LH0) on threads 32..63.
-    quantize_band(true, half_id == 0u ? 1 : 2, block_index, s_coord, g_coord);
-
-    // Pass B: band 3 (HH0) on threads 0..31.
-    bool pass_b_active = (half_id == 0u);
-    if (gl_SubgroupSize <= 32u && !pass_b_active)
-        return;
-    quantize_band(pass_b_active, 3, block_index, s_coord, g_coord);
+#if FUSE_CHROMA_444
+    [[dont_unroll]]
+    for (int comp = 0; comp < 3; comp++)
+    {
+        process_component(comp, block_index, s_coord, g_coord, half_id);
+    }
+#else
+    process_component(0, block_index, s_coord, g_coord, half_id);
+#endif
 }

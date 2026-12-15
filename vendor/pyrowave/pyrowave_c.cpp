@@ -1383,7 +1383,8 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
 		crop_in_bounds &&
 		chroma_dim_ok;
 
-	if (!encoder->scaler_planes[1])
+	const bool need_chroma_planes = !can_fuse_rgb || encoder->chroma == ChromaSubsampling::Chroma420;
+	if (need_chroma_planes && !encoder->scaler_planes[1])
 	{
 		auto info = ImageCreateInfo::immutable_2d_image(
 			encoder->width, encoder->height, scaling_info->intermediate_plane_format);
@@ -1409,7 +1410,8 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
 		encoder->scaler_planes[0] = encoder->device->create_image(info);
 	}
 
-	if (!encoder->scaler_planes[1] || !encoder->scaler_planes[2] || (!can_fuse_rgb && !encoder->scaler_planes[0]))
+	if ((need_chroma_planes && (!encoder->scaler_planes[1] || !encoder->scaler_planes[2])) ||
+	    (!can_fuse_rgb && !encoder->scaler_planes[0]))
 		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
 
 	// Validate rate control and allocate bitstream buffers before recording
@@ -1454,10 +1456,13 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
 
 		Encoder::RGBInput rgb = {};
 		rgb.input = wrapped_view.get();
-		rgb.chroma_images[0] = encoder->scaler_planes[1].get();
-		rgb.chroma_images[1] = encoder->scaler_planes[2].get();
-		rgb.chroma_views[0] = &encoder->scaler_planes[1]->get_view();
-		rgb.chroma_views[1] = &encoder->scaler_planes[2]->get_view();
+		if (encoder->chroma == ChromaSubsampling::Chroma420)
+		{
+			rgb.chroma_images[0] = encoder->scaler_planes[1].get();
+			rgb.chroma_images[1] = encoder->scaler_planes[2].get();
+			rgb.chroma_views[0] = &encoder->scaler_planes[1]->get_view();
+			rgb.chroma_views[1] = &encoder->scaler_planes[2]->get_view();
+		}
 		rgb.input_color_space = scaling_info->input_color_space;
 		rgb.output_color_space = scaling_info->output_color_space;
 		rgb.ycbcr_range = scaling_info->ycbcr_range;
