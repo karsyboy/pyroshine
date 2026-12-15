@@ -34,6 +34,7 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 ### Fixed
 
 - Conventional inter-frame streams (H.264, HEVC and AV1) now pace multi-chunk GSO sends at a bounded burst rate (4x stream bitrate, capped at 80% of the host's physical Ethernet link when known) instead of sending unpaced at NIC line rate, preventing per-frame `SO_SNDBUF` `WouldBlock` stalls, downstream microburst packet loss on large P-frames and unprotected IDR frames, and automatic FEC escalation storms; single-chunk frames still send immediately.
+- PyroWave now imports each frame's source and DMA-BUF overlay layers per encode and destroys them once the encode fence signals (matching the conventional `DmaBufImporter`), eliminating 10–14 ms cross-buffer implicit-sync stalls caused by keeping idle swapchain DMA-BUFs alive in RADV's device-wide BO list while a GPU-bound game renders into them.
 - Reconnecting or switching codecs no longer applies stale video FEC feedback left over from the previous epoch to the newly started stream.
 - Fixed steady memory growth during long XWayland gaming sessions caused by registering the same window cleanup callback on every frame.
 - Long video sessions keep streaming when the packet counter wraps on builds with integer overflow checks enabled.

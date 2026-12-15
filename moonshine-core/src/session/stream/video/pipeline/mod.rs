@@ -2117,8 +2117,6 @@ impl VideoPipelineInner {
 		let mut failures = FailurePolicy::default();
 		// A requested replay of the last frame, kept until a frame is sent.
 		let mut resend_last = false;
-		// Imports were released for the current pause.
-		let mut imports_released = false;
 		// Suspend automatic FEC window decay while no client is attached so an
 		// attaching client does not inherit 0% parity with zero delivery reports.
 		let mut fec_paused = !self.demand.wanted();
@@ -2260,18 +2258,12 @@ impl VideoPipelineInner {
 			// No captures while no client can receive them (PERF-001), and no
 			// client buffers held for them either.
 			if !demand_wanted {
-				if !imports_released {
-					encoder.release_imports();
-					imports_released = true;
-				}
 				// Release only once every encode and send has completed.
 				if self.demand.release_due() && credits.outstanding() == 0 {
 					drop(frame_ctx_tx);
 					consumer.join()?;
 					return Ok(LoopExit::Release);
 				}
-			} else {
-				imports_released = false;
 			}
 			// While every credit is held, sleep until the sender releases one
 			// rather than for a whole interval, so demand is raised as soon as

@@ -334,24 +334,23 @@ queue for 7–15 ms, and the synchronous encode cannot take the next capture
 before it finishes. Overlapping the transport does not change that.
 PyroWave uses direct `clock_nanosleep` pacing on the dedicated `video-tx` OS thread (falling back to a lazily allocated, reusable `CLOCK_MONOTONIC` `timerfd` through Tokio `AsyncFd` or Tokio's ordinary timer when driven on an async worker). Conventional inter-frame codecs (H.264, HEVC, AV1) also pace GSO chunks on the same path, using bounded burst pacing anchored to send time at up to four times the negotiated stream bitrate (capped at 80% of the host's known physical Ethernet link). Single-chunk conventional frames still send immediately with zero delay, while large P-frames and unprotected multi-megabyte IDR/scene-change frames stay below the OS default `SO_SNDBUF` (~208 KiB) and do not burst at host NIC line rate into slower downstream hops. GSO and per-datagram fallback share the same readiness retry and observed `WouldBlock` counters. An observed readiness wait or a chunk overrun moves the remaining pacing schedule forward; no overdue later chunks are released together. The maximum within-chunk burst is the payload-capped GSO cadence (also used without GSO).
 
-The PyroWave import cache checks DMA-BUF open-file identity and the full
-layout on every hit; a recycled numeric fd or reused compositor index is
-insufficient identity. Unused PyroWave imports expire. See
-[resource bounds](LONG_SESSION_PERFORMANCE.md#resource-lifetimes).
-
-The conventional pipeline caches nothing: it imports each frame's source and
-overlay layers for one conversion (about 15 µs), creates their views for that
-conversion, and destroys views and imports once its fence has signaled. A buffer that
-stays imported makes the device's later submissions, the video encode among
-them, wait under implicit synchronization for whatever the game is rendering
-into it. With a GPU-bound 4K game on an RX 9070 XT, keeping the game's
-swapchain imported held every HEVC 4K60 frame for the game's next frame:
-frame age 14 ms, against 5.8 ms importing per frame. The price is mapping each
-import into the GPU's address space at submission: about 0.3 ms per frame when
-the GPU has headroom (HEVC 4K60 4.5 → 4.8 ms, H.264 1080p60 2.0 → 2.5 ms); the
-conversion's own GPU time is unchanged.
-PyroWave runs on the graphics queue, where its frames queue behind the game's
-work whether or not imports stay alive, so it keeps its cache.
+Neither the conventional pipeline nor PyroWave caches DMA-BUF imports across
+frames: each imports the frame's source and overlay layers for one submission,
+creates their views for that submission, and destroys views and imports once its
+fence has signaled (see
+[resource bounds](LONG_SESSION_PERFORMANCE.md#resource-lifetimes)). A buffer
+that stays imported stays in the Vulkan device's submission BO list (for example
+RADV's device-wide `global_bo_list` when `bufferDeviceAddress` is enabled),
+making later submissions wait under implicit synchronization for whatever the
+game is rendering into the *other* swapchain buffers — and attaching the
+encoder's fence back onto those buffers. With a GPU-bound 4K game on an RX 9070
+XT, keeping the game's swapchain imported held every HEVC 4K60 frame for the
+game's next frame (frame age 14 ms vs 5.8 ms importing per frame), and on a
+dual-GPU host (RX 5700 XT rendering + Radeon 760M encoding PyroWave) keeping
+all four swapchain buffers imported stalled PyroWave submits for 11–14 ms on
+the rendering GPU's `sdma1` PRIME blit for the next frame while PyroWave itself
+took under 3 ms. The price of per-frame import is small (~15–100 µs CPU plus
+mapping at submission).
 
 `[stream.video] pyrowave_queue = "auto"` requests `VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR` (which Granite activates on async compute when the process holds `CAP_SYS_NICE` or root) and drops back to the normal-priority graphics queue if `HIGH` priority is not granted. Explicit `graphics`/`compute` modes support A/B measurement. Optional selection failure retains a graphics fallback. The logged value records both the requested and achieved priority.
 Measure real-game contention before drawing conclusions from cube benchmarks.
