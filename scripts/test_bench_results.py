@@ -218,6 +218,17 @@ class HardwareTestsTest(unittest.TestCase):
         self.assertIsNone(planned["gpu"])
         self.assertIsNone(planned["timing"])
 
+    def test_nvenc_needs_the_test_node_to_be_nvidia(self):
+        drivers = {"/dev/dri/renderD128": "nvidia", "/dev/dri/renderD129": "i915"}
+        original = hardware_tests.drm_driver
+        hardware_tests.drm_driver = drivers.get
+        try:
+            available, detail = hardware_tests.nvenc_available("/dev/dri/renderD129")
+        finally:
+            hardware_tests.drm_driver = original
+        self.assertFalse(available)
+        self.assertIn("renderD129", detail)
+
 
 if __name__ == "__main__":
     unittest.main()

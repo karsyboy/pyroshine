@@ -53,6 +53,11 @@ REQUIREMENTS = (
 )
 
 
+# Probed environment worth recording beside each result.
+RECORDED_ENVIRONMENT = ("MOONSHINE_TEST_NVML", "MOONSHINE_PYROWAVE_LIBRARY", "MOONSHINE_TEST_RENDER_NODE",
+                        "MOONSHINE_RENDER_NODE")
+
+
 def load_registry(path=REGISTRY):
     entries = tomllib.loads(Path(path).read_text())["test"]
     names = set()
@@ -150,11 +155,12 @@ def vaapi_encode(node):
         os.close(fd)
 
 
-def nvenc_available(nodes):
+def nvenc_available(node):
+    """NVENC tests encode on the test render node, so that node must be NVIDIA's."""
     import ctypes
 
-    if not any(drm_driver(node) == "nvidia" for node in nodes):
-        return False, "no NVIDIA render node"
+    if drm_driver(node) != "nvidia":
+        return False, f"test render node {node} is not an NVIDIA GPU ({drm_driver(node)})"
     try:
         ctypes.CDLL("libcuda.so.1")
         ctypes.CDLL("libnvidia-encode.so.1")
@@ -210,9 +216,13 @@ def probe(args):
         (pci_address(node) for node in nodes if drm_driver(node) == "nvidia"), None
     )
     found["nvidia-gpu"] = (bool(nvidia), f"NVML device {nvidia}" if nvidia else "no NVIDIA render node")
-    test_node = os.environ.get("MOONSHINE_TEST_RENDER_NODE") or (usable[0] if usable else None)
+    # One GPU for every test: the encoder tests open MOONSHINE_TEST_RENDER_NODE
+    # and the server's capture path MOONSHINE_RENDER_NODE, which could
+    # otherwise land on different GPUs of a multi-GPU host.
+    test_node = os.environ.get("MOONSHINE_TEST_RENDER_NODE") or os.environ.get("MOONSHINE_RENDER_NODE") \
+        or (usable[0] if usable else None)
     found["vaapi-encode"] = vaapi_encode(test_node) if test_node else (False, "no accessible render node")
-    found["nvenc"] = nvenc_available(nodes)
+    found["nvenc"] = nvenc_available(test_node) if test_node else (False, "no accessible render node")
     library = args.pyrowave_library or os.environ.get("MOONSHINE_PYROWAVE_LIBRARY")
     found["pyrowave-library"] = (
         bool(library and os.path.exists(library)),
@@ -224,6 +234,9 @@ def probe(args):
         unsupported or "MOONSHINE_TEST_UNSUPPORTED_RENDER_NODE not set",
     )
     environment = {}
+    if test_node:
+        environment["MOONSHINE_TEST_RENDER_NODE"] = os.environ.get("MOONSHINE_TEST_RENDER_NODE", test_node)
+        environment["MOONSHINE_RENDER_NODE"] = os.environ.get("MOONSHINE_RENDER_NODE", test_node)
     if nvidia:
         environment["MOONSHINE_TEST_NVML"] = nvidia
     if library:
@@ -280,7 +293,7 @@ def run_test(entry, environment, args, log_path):
         "exit_code": exit_code,
         "seconds": round((datetime.datetime.now(datetime.UTC) - started).total_seconds(), 1),
         "log": log_path.name,
-        "env": {**entry["env"], **{k: v for k, v in environment.items() if k in ("MOONSHINE_TEST_NVML", "MOONSHINE_PYROWAVE_LIBRARY")}},
+        "env": {**entry["env"], **{k: v for k, v in environment.items() if k in RECORDED_ENVIRONMENT}},
     }
 
 
