@@ -676,6 +676,17 @@ pub(crate) fn prepare_pyrowave_mapped(
 					shard_off -= requested_shard_payload_size;
 				}
 			}
+		} else if pyrowave_dialect == Some(PyroWaveDialect::NativeWireV1)
+			&& let Some(contiguous) = mapped.contiguous_payload()
+		{
+			// PyroWave's GPU packer (`block_packing.comp`) allocates disjoint
+			// word slices from offset 0 via `atomicAdd`. When `max_end == total`,
+			// the bitstream prefix already holds every non-zero block back-to-back
+			// with no gaps. `PyroWave::Decoder::push_packet` indexes blocks by
+			// `BitstreamHeader::block_index` and is order-independent, so
+			// `NativeWireV1` copies sequentially into shards without per-block
+			// random gathers across cold `CachedHost` memory.
+			writer.write_slice(contiguous);
 		} else {
 			for (_i, pkt) in meta.iter().enumerate() {
 				if pkt.num_words == 0 {
@@ -2385,6 +2396,227 @@ mod tests {
 				false,
 				FrameType::Key,
 				32,
+				0,
+				20,
+				1,
+				&mut mapped_seq,
+				0,
+				0,
+				&mut warn,
+			)
+			.unwrap();
+			let actual = mapped_p.finish_prepared(prepared).unwrap();
+			assert_eq!(mapped_seq, ref_seq);
+			assert_eq!(actual.as_bytes(), expected.as_bytes());
+		}
+	}
+
+	#[test]
+	fn prepare_pyrowave_mapped_native_wire_v1_uses_contiguous_gpu_payload() {
+		use super::super::format::ChromaFormat;
+		use super::super::pyrowave::{MappedPyroWaveFrame, RawBitstreamPacket};
+		use std::time::Duration;
+
+		// Lay out non-zero blocks back-to-back from offset 0 in shuffled GPU
+		// allocation order (so `bitstream[..total]` != `mapped.to_vec()`), plus
+		// trailing unused buffer capacity.
+		let block_word_counts = [
+			4u32, 0, 17, 9, 0, 64, 3, 250, 12, 81, 0, 45, 33, 199, 7, 16, 400, 2, 111,
+		];
+		let alloc_order: Vec<usize> = (0..block_word_counts.len())
+			.filter(|&i| block_word_counts[i] != 0)
+			.rev()
+			.collect();
+		let mut offsets = vec![0u32; block_word_counts.len()];
+		let mut bitstream = Vec::new();
+		let mut word_cursor = 0u32;
+		for block_idx in alloc_order {
+			let words = block_word_counts[block_idx];
+			offsets[block_idx] = word_cursor;
+			let w0: u32 = ((block_idx as u32 * 0x1337) & 0xffff) | ((words & 0xfff) << 16) | (4u32 << 28);
+			let w1: u32 = ((block_idx as u32) & 0xff) | ((block_idx as u32) << 8);
+			bitstream.extend_from_slice(&w0.to_le_bytes());
+			bitstream.extend_from_slice(&w1.to_le_bytes());
+			for w in 2..words {
+				let val = (block_idx as u32).wrapping_mul(2654435761).wrapping_add(w);
+				bitstream.extend_from_slice(&val.to_le_bytes());
+			}
+			word_cursor += words;
+		}
+		let payload_bytes = word_cursor as usize * 4;
+		bitstream.resize(payload_bytes + 512, 0xcc);
+
+		let meta: Vec<RawBitstreamPacket> = block_word_counts
+			.iter()
+			.enumerate()
+			.map(|(i, &words)| RawBitstreamPacket {
+				offset_u32: offsets[i],
+				num_words: words,
+			})
+			.collect();
+
+		let mapped = MappedPyroWaveFrame::from_gpu_raw(
+			3840,
+			2160,
+			ChromaFormat::Yuv420,
+			true,
+			false,
+			&meta,
+			&bitstream,
+			Duration::ZERO,
+			Duration::ZERO,
+			Duration::ZERO,
+		)
+		.unwrap();
+		assert_eq!(mapped.contiguous_payload(), Some(&bitstream[..payload_bytes]));
+
+		let mut contiguous_frame = Vec::with_capacity(8 + payload_bytes);
+		contiguous_frame.extend_from_slice(mapped.header());
+		contiguous_frame.extend_from_slice(&bitstream[..payload_bytes]);
+		let meta_ordered_frame = mapped.to_vec();
+		assert_ne!(contiguous_frame, meta_ordered_frame);
+
+		for encrypt in [false, true] {
+			for (packet_size, fec, layout) in [
+				(32, 0, FecBlockLayout::GameStream),
+				(80, 20, FecBlockLayout::GameStream),
+				(1392, 1, FecBlockLayout::GameStream),
+				(1392, 20, FecBlockLayout::Extended),
+			] {
+				// NativeWireV1 copies the contiguous GPU payload directly.
+				let mut ref_native = packetizer_with(encrypt);
+				ref_native.set_pyrowave_dialect(Some(PyroWaveDialect::NativeWireV1));
+				ref_native.set_fec_layout(layout);
+				let mut ref_seq = 100;
+				let expected_native = ref_native
+					.packetize(
+						&contiguous_frame,
+						FrameType::Key,
+						packet_size,
+						0,
+						fec,
+						42,
+						&mut ref_seq,
+						9000,
+						7,
+					)
+					.unwrap();
+
+				let mut mapped_native = packetizer_with(encrypt);
+				mapped_native.set_pyrowave_dialect(Some(PyroWaveDialect::NativeWireV1));
+				mapped_native.set_fec_layout(layout);
+				let pool = mapped_native.shard_pool();
+				let mut mapped_seq = 100;
+				let mut warn = None;
+				let prepared = prepare_pyrowave_mapped(
+					&mapped,
+					&pool,
+					Some(PyroWaveDialect::NativeWireV1),
+					layout,
+					encrypt,
+					FrameType::Key,
+					packet_size,
+					0,
+					fec,
+					42,
+					&mut mapped_seq,
+					9000,
+					7,
+					&mut warn,
+				)
+				.unwrap();
+				let actual_native = mapped_native.finish_prepared(prepared).unwrap();
+				assert_eq!(mapped_seq, ref_seq);
+				assert_eq!(actual_native.as_bytes(), expected_native.as_bytes());
+
+				// RecordFramed keeps meta order and record-start flags even on contiguous GPU frames.
+				let mut ref_record = packetizer_with(encrypt);
+				ref_record.set_pyrowave_dialect(Some(PyroWaveDialect::RecordFramed));
+				ref_record.set_fec_layout(layout);
+				let mut ref_rec_seq = 100;
+				let expected_record = ref_record
+					.packetize(
+						&meta_ordered_frame,
+						FrameType::Key,
+						packet_size,
+						0,
+						fec,
+						42,
+						&mut ref_rec_seq,
+						9000,
+						7,
+					)
+					.unwrap();
+
+				let mut mapped_record = packetizer_with(encrypt);
+				mapped_record.set_pyrowave_dialect(Some(PyroWaveDialect::RecordFramed));
+				mapped_record.set_fec_layout(layout);
+				let rec_pool = mapped_record.shard_pool();
+				let mut mapped_rec_seq = 100;
+				let mut rec_warn = None;
+				let rec_prepared = prepare_pyrowave_mapped(
+					&mapped,
+					&rec_pool,
+					Some(PyroWaveDialect::RecordFramed),
+					layout,
+					encrypt,
+					FrameType::Key,
+					packet_size,
+					0,
+					fec,
+					42,
+					&mut mapped_rec_seq,
+					9000,
+					7,
+					&mut rec_warn,
+				)
+				.unwrap();
+				let actual_record = mapped_record.finish_prepared(rec_prepared).unwrap();
+				assert_eq!(mapped_rec_seq, ref_rec_seq);
+				assert_eq!(actual_record.as_bytes(), expected_record.as_bytes());
+			}
+		}
+
+		// Verify blank GPU frame with exact shard-multiple payload size (16 + 8 = 24 bytes).
+		let blank_meta = [RawBitstreamPacket {
+			offset_u32: 0,
+			num_words: 0,
+		}];
+		let blank_mapped = MappedPyroWaveFrame::from_gpu_raw(
+			1920,
+			1080,
+			ChromaFormat::Yuv420,
+			false,
+			false,
+			&blank_meta,
+			&[0u8; 8],
+			Duration::ZERO,
+			Duration::ZERO,
+			Duration::ZERO,
+		)
+		.unwrap();
+		assert_eq!(blank_mapped.contiguous_payload(), Some(&[][..]));
+		let blank_flat = blank_mapped.to_vec();
+		for packet_size in [32usize, 40, 1392] {
+			let mut ref_p = packetizer_with(false);
+			ref_p.set_pyrowave_dialect(Some(PyroWaveDialect::NativeWireV1));
+			let mut ref_seq = 0;
+			let expected = ref_p
+				.packetize(&blank_flat, FrameType::Key, packet_size, 0, 20, 1, &mut ref_seq, 0, 0)
+				.unwrap();
+			let mut mapped_p = packetizer_with(false);
+			mapped_p.set_pyrowave_dialect(Some(PyroWaveDialect::NativeWireV1));
+			let pool = mapped_p.shard_pool();
+			let mut mapped_seq = 0;
+			let mut warn = None;
+			let prepared = prepare_pyrowave_mapped(
+				&blank_mapped,
+				&pool,
+				Some(PyroWaveDialect::NativeWireV1),
+				FecBlockLayout::GameStream,
+				false,
+				FrameType::Key,
+				packet_size,
 				0,
 				20,
 				1,
