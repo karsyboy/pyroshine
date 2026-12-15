@@ -2207,12 +2207,39 @@ mod receive_tests {
 			.iter()
 			.map(|b| f32::from_le_bytes(*b))
 			.collect();
-		assert!(samples.iter().filter(|s| (**s - 0.5).abs() < 1e-3).count() > samples.len() / 2);
-
-		let quiet = record("s16le", 48000, 1, false);
+		let heard = samples.iter().filter(|s| (**s - 0.5).abs() < 1e-3).count();
 		assert!(
-			!quiet.is_empty() && quiet.iter().all(|&b| b == 0),
-			"silent without a client microphone"
+			heard > samples.len() / 2,
+			"the microphone is heard at 48 kHz float: {heard} of {}",
+			samples.len()
+		);
+
+		// Audio the client already sent still plays out (up to the feed's
+		// bound) after it stops; a recorder that starts before then hears it.
+		let start = time::Instant::now();
+		while feed.queued() > 0 {
+			assert!(
+				start.elapsed() < time::Duration::from_secs(2),
+				"the microphone queue drains"
+			);
+			std::thread::sleep(time::Duration::from_millis(5));
+		}
+		let quiet = record("s16le", 48000, 1, false);
+		let sounding: Vec<usize> = quiet
+			.as_chunks::<2>()
+			.0
+			.iter()
+			.enumerate()
+			.filter(|(_, b)| i16::from_le_bytes(**b) != 0)
+			.map(|(i, _)| i)
+			.collect();
+		assert!(
+			!quiet.is_empty() && sounding.is_empty(),
+			"silent without a client microphone: {} of {} samples sound, the first at {:?} and the last at {:?}",
+			sounding.len(),
+			quiet.len() / 2,
+			sounding.first(),
+			sounding.last()
 		);
 
 		stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
