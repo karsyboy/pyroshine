@@ -234,7 +234,9 @@ void main()
     }
 
     PackingBandInfo band = band_table.bands[lo];
-    uint wg_start = lo == 0u ? 0u : band_table.bands[lo - 1u].wg_and_res32.x;
+    // Keep the index in range even on the side band 0 does not take: with
+    // bands[lo - 1u] Mesa ANV (Intel UHD 730) placed band 0 wrongly.
+    uint wg_start = lo == 0u ? 0u : band_table.bands[max(lo, 1u) - 1u].wg_and_res32.x;
     uint local_wg = wg - wg_start;
     uint wg_x = band.wg_and_res32.y;
     ivec2 wg_xy = ivec2(int(local_wg % wg_x), int(local_wg / wg_x));

@@ -17,7 +17,7 @@ pinned Pyroshine commit.
 
 The series replaces the former `karsyboy/pyrowave` fork, whose own commits on
 top of upstream it reproduces (patches 0001 to 0005), plus the Granite patch
-Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 to 0024).
+Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 to 0025).
 
 ## Changes from upstream
 
@@ -47,6 +47,7 @@ Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 t
 | `0022-encoder-remove-redundant-apron-barrier-and-fix-stage-timings.patch` | Remove the redundant shared-memory barrier inside `forward_transform4x2` in `shaders/dwt_quant.comp` and `shaders/dwt_quant_rgb.comp` (merging the adjacent `active_lane` blocks), factor duplicate `pow(y, vec3(m1))` in `dwt_quant_rgb.comp`'s PQ OETF, and report `time_per_accumulation` in `pyrowave_device_report_performance_stats`. | Cuts 4K DWT GPU time by ~0.10–0.27 ms on Radeon 760M with bit-identical decoded output and prevents per-frame `pyrowave_image_destroy()` frame-context pumps from halving reported GPU stage timings. |
 | `0023-encoder-soa-block-stats-meta-planes-and-paired-444-hh.patch` | Pack `num_planes` into bits 24..31 of `BlockMeta.code_word`, lay out `block_stats` as a plane-major structure of arrays (`15 * block_count_8x8` `QuantStats`) so zero blocks skip `block_stats` writes/reads and active blocks read/write coalesced planes, skip `block_stats` reads for zeroed blocks and dead `sign_plane` reads in `block_packing.comp`, and pair 4:4:4 `Y HH0` (wave 1) with `Cb HH0` (wave 0) in `dwt_quant_rgb.comp`. | Cuts 4K wall-clock encode time on Radeon 760M by ~0.65–0.74 ms at 4:2:0 (`Packing` −59–62%, `Analyze` −32–36%) and ~1.25–1.32 ms at 4:4:4 (`Packing` −73–75%, `Analyze` −37–48%, `DWT` −10%) with bit-identical decoded output on Radeon 760M and RX 5700 XT. |
 | `0024-encoder-remove-block-packing-subgroup-early-exit.patch` | Remove the `sg_total_words == 0` early return that 0020 added to `shaders/block_packing.comp`, so every subgroup reaches both `subgroupBarrier()` calls. | Lanes of a subgroup with no payload have zero plane and sign bytes, so the exit saved no meaningful work, while the encoder produced corrupted pictures with it on lavapipe (16-wide subgroups). The bitstream is byte-identical with and without it on RADV with 32- and 64-wide subgroups. |
+| `0025-encoder-keep-batched-band-lookup-index-in-range.patch` | Clamp the previous-band index in the batched band lookup of `shaders/analyze_rate_control.comp` and `shaders/block_packing.comp` to `max(lo, 1u) - 1u`. | For band 0 the index was 0xffffffff on the side of the select that is not taken; on an Intel UHD 730 (Mesa ANV) the analyze pass then placed band 0 wrongly and frames overshot their byte budget. RADV and NVIDIA were unaffected. |
 
 Candidates for upstream: 0001, 0002 and the checked-completion part of 0004 fix
 upstream defects with no API change. The color-metadata setter fills fields the
