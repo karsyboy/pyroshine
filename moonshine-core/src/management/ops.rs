@@ -322,18 +322,25 @@ impl super::Management {
 		crate::desktop::authorize().await.map_err(ManagementError::Failed)
 	}
 	pub(crate) async fn op_desktop_restore(&self) -> Result<moonshine_management::dto::DesktopStatus, ManagementError> {
-		let desktop_session = self
+		let desktop_epoch = self
 			.op_session()
 			.session
-			.as_ref()
-			.and_then(|s| s.capture.as_ref())
-			.is_some_and(|c| c.mode == "desktop");
+			.filter(|session| {
+				session
+					.capture
+					.as_ref()
+					.is_some_and(|capture| capture.mode == "desktop")
+			})
+			.map(|session| session.epoch);
 		let status = tokio::task::spawn_blocking(crate::desktop::restore)
 			.await
 			.map_err(|e| ManagementError::Failed(e.to_string()))?
 			.map_err(ManagementError::Failed)?;
-		if desktop_session {
-			let _ = self.sessions.stop_session().await;
+		if let Some(epoch) = desktop_epoch {
+			self.sessions
+				.stop_desktop_if_epoch(epoch)
+				.await
+				.map_err(|_| ManagementError::Failed("Desktop streaming teardown failed".into()))?;
 		}
 		self.sessions.finish_desktop_recovery().await;
 		Ok(status)

@@ -94,8 +94,8 @@ impl StopRecord {
 	}
 }
 
-/// Why a session's teardown failed. Either way the service refuses new
-/// sessions and restarts.
+/// Why teardown was incomplete. A pending desktop-only restoration does not
+/// retain streaming resources; other failures prevent new sessions and restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TeardownFailure {
 	/// The guard retains desktop resources until an explicit recovery succeeds.

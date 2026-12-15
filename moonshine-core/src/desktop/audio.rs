@@ -262,6 +262,31 @@ impl Audio {
 		self.pump()?;
 		Ok(self.changed.get())
 	}
+	/// PipeWire's Pulse emulation may not expose owner_module on a sink.
+	/// Match the exact UUID-bearing argument we used at creation instead of
+	/// guessing from the module index or unloading other null sinks.
+	fn owned_sink_module(&mut self, sink: &str) -> Result<u32> {
+		let argument = format!("sink_name={sink}");
+		let modules = Rc::new(RefCell::new(Vec::new()));
+		let found = modules.clone();
+		let operation = self.context.introspect().get_module_info_list(move |item| {
+			if let ListResult::Item(info) = item
+				&& info.name.as_deref() == Some("module-null-sink")
+				&& info
+					.argument
+					.as_deref()
+					.is_some_and(|args| args.split_ascii_whitespace().any(|arg| arg == argument))
+			{
+				found.borrow_mut().push(info.index);
+			}
+		});
+		self.wait(operation)?;
+		match modules.take().as_slice() {
+			[module] => Ok(*module),
+			_ => Err("Cannot uniquely identify the owned streaming sink's module".into()),
+		}
+	}
+
 	pub fn restore(&mut self, snapshot: &AudioSnapshot) -> Result<()> {
 		let sinks = self.sinks()?;
 		let owned = sinks.iter().find(|s| s.name == snapshot.sink);
@@ -285,14 +310,23 @@ impl Audio {
 			if self.playback()?.iter().any(|p| p.sink == owned.index) {
 				return Err("Playback restoration is incomplete".into());
 			}
-			if let Some(module) = owned.module {
-				let result = Rc::new(Cell::new(false));
-				let slot = result.clone();
-				let operation = self.context.introspect().unload_module(module, move |ok| slot.set(ok));
-				self.wait(operation)?;
-				if !result.get() {
-					return Err("Cannot remove the owned streaming sink".into());
+			let module = match owned.module {
+				Some(module) => module,
+				None => self.owned_sink_module(&snapshot.sink)?,
+			};
+			let result = Rc::new(Cell::new(false));
+			let slot = result.clone();
+			let operation = self.context.introspect().unload_module(module, move |ok| slot.set(ok));
+			self.wait(operation)?;
+			if !result.get() {
+				return Err("Cannot remove the owned streaming sink".into());
+			}
+			let deadline = Instant::now() + Duration::from_secs(2);
+			while self.sinks()?.iter().any(|sink| sink.name == snapshot.sink) {
+				if Instant::now() >= deadline {
+					return Err("The owned streaming sink remains after unloading its module".into());
 				}
+				std::thread::sleep(Duration::from_millis(20));
 			}
 		}
 		Ok(())

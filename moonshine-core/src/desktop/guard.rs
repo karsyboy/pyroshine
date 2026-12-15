@@ -41,6 +41,7 @@ struct Journal {
 struct Guard {
 	native: Box<dyn Platform>,
 	identity: Identity,
+	login_exists: fn(&str) -> Option<bool>,
 	path: PathBuf,
 	desktop: String,
 	supported: bool,
@@ -135,16 +136,48 @@ fn connection_closed(stream: &UnixStream) -> bool {
 	// SAFETY: one initialized pollfd. Only EOF/hangup, never media, is observed.
 	unsafe { libc::poll(&mut poll, 1, 0) > 0 && poll.revents & (libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR) != 0 }
 }
-/// Whether the login that wrote a journal can no longer be running: a previous
-/// boot, or (same boot) its Wayland socket is gone or now belongs to another
-/// compositor. A live concurrent login keeps its socket inode, so it is never
-/// treated as ended.
-fn login_ended(recorded: &Identity, current: &Identity) -> bool {
+/// Ask logind for an authoritative list, not just the current graphical
+/// login. A transport/permission error or timeout is not evidence of logout.
+fn logind_login_exists(id: &str) -> Option<bool> {
+	let runtime = tokio::runtime::Builder::new_current_thread()
+		.enable_all()
+		.build()
+		.ok()?;
+	let result = runtime.block_on(async {
+		tokio::time::timeout(Duration::from_secs(2), async {
+			let bus = zbus::Connection::system().await?;
+			let manager = zbus::Proxy::new(
+				&bus,
+				"org.freedesktop.login1",
+				"/org/freedesktop/login1",
+				"org.freedesktop.login1.Manager",
+			)
+			.await?;
+			let sessions: Vec<(String, u32, String, String, zbus::zvariant::OwnedObjectPath)> =
+				manager.call("ListSessions", &()).await?;
+			Ok::<_, zbus::Error>(sessions.iter().any(|(session, ..)| session == id))
+		})
+		.await
+	});
+	match result {
+		Ok(Ok(exists)) => Some(exists),
+		_ => None,
+	}
+}
+
+/// The same socket path/inode can be reused by the next compositor. A known
+/// logind session must be confirmed absent; a live or unknown session cannot
+/// be retired solely on the basis of socket metadata. Older journals without
+/// a session ID retain the original socket check.
+fn login_ended(recorded: &Identity, current: &Identity, login_exists: impl FnOnce(&str) -> Option<bool>) -> bool {
 	if recorded.uid != current.uid {
 		return false;
 	}
 	if recorded.boot != current.boot {
 		return true;
+	}
+	if let Some(session) = &recorded.session {
+		return current.session.as_ref() != Some(session) && login_exists(session) == Some(false);
 	}
 	match std::fs::metadata(&recorded.socket) {
 		Ok(metadata) => metadata.ino() != recorded.inode || metadata.uid() != recorded.uid,
@@ -236,13 +269,13 @@ impl Guard {
 		self.grace_deadline_ms = None;
 		self.grace_deadline = None;
 		if journal.identity != self.identity {
-			if !login_ended(&journal.identity, &self.identity) {
+			if !login_ended(&journal.identity, &self.identity, self.login_exists) {
 				return Err("Recovery belongs to a different graphical login; refusing to replay it".into());
 			}
 			return self.retire_ended_login(&journal);
 		}
 		let started = Instant::now();
-		let current = self.native.snapshot()?;
+		let mut current = self.native.snapshot()?;
 		self.remember_scale(&current);
 		let owned: Vec<_> = journal
 			.targets
@@ -266,9 +299,43 @@ impl Guard {
 				}
 			})
 			.collect();
+		// Before Commit, the guard has not taken over the physical outputs. If
+		// a saved physical output is still enabled, close the prepared producers
+		// first. In particular, do not disable a live GNOME virtual monitor
+		// through DisplayConfig merely to undo a failed capture negotiation.
+		let retire_first = !journal.committed
+			&& current.outputs.iter().any(|output| {
+				output.enabled
+					&& journal
+						.baseline
+						.outputs
+						.iter()
+						.any(|saved| saved.enabled && saved.key == output.key)
+			});
+		if retire_first {
+			for target in &journal.targets {
+				self.native.retire(&target.id)?;
+			}
+			// Native output removal may arrive after Stop returns. Never send
+			// ApplyMonitorsConfig to disable that still-live virtual output.
+			let deadline = Instant::now() + Duration::from_secs(2);
+			loop {
+				self.native.pump()?;
+				current = self.native.snapshot()?;
+				if !current.outputs.iter().any(|output| owned.contains(&output.key)) {
+					break;
+				}
+				if Instant::now() >= deadline {
+					return Err("Prepared virtual output is still present after closing its capture".into());
+				}
+				std::thread::sleep(Duration::from_millis(20));
+			}
+		}
 		let (mut desired, partial) = restore_configuration(&current, &journal.baseline, &owned)?;
-		self.native.apply(&desired)?;
-		verify(&self.native.snapshot()?, &desired)?;
+		if verify(&current, &desired).is_err() {
+			self.native.apply(&desired)?;
+			verify(&self.native.snapshot()?, &desired)?;
+		}
 		if let Some(snapshot) = &journal.audio {
 			if self.audio.is_none() {
 				self.audio = Some(Audio::connect()?);
@@ -281,8 +348,10 @@ impl Guard {
 		if started.elapsed() >= Duration::from_secs(15) {
 			return Err("Desktop restoration exceeded 15 seconds".into());
 		}
-		for target in &journal.targets {
-			self.native.retire(&target.id)?;
+		if !retire_first {
+			for target in &journal.targets {
+				self.native.retire(&target.id)?;
+			}
 		}
 		desired.outputs.retain(|o| !owned.contains(&o.key));
 		let restored = self.native.snapshot()?;
@@ -732,6 +801,7 @@ pub fn run_guard() -> Result<()> {
 	let mut guard = Guard {
 		native: Box::new(native),
 		identity,
+		login_exists: logind_login_exists,
 		path,
 		desktop: desktop.kind.as_str().into(),
 		supported: unsupported.is_none(),
@@ -985,6 +1055,7 @@ mod tests {
 				inode: metadata.ino(),
 				session: Some("login".into()),
 			},
+			login_exists: |_| Some(true),
 			path,
 			desktop: "test".into(),
 			supported: true,
@@ -1634,6 +1705,7 @@ mod tests {
 		let mut restarted = Guard {
 			native: Box::new(Fake(state.clone())),
 			identity: first.identity.clone(),
+			login_exists: first.login_exists,
 			path: first.path.clone(),
 			desktop: "test".into(),
 			supported: true,
@@ -1690,11 +1762,61 @@ mod tests {
 		commit(&mut guard, &target);
 		std::fs::remove_file(&guard.identity.socket).unwrap();
 		guard.identity.session = Some("next-login".into());
+		guard.login_exists = |_| Some(false);
 		guard.recover();
 		assert_eq!(guard.phase, "idle");
 		assert!(!guard.path.exists());
 		assert!(state.borrow().retired.is_empty());
 	}
+	#[test]
+	fn reused_socket_inode_does_not_prevent_retiring_a_confirmed_ended_login() {
+		let (_directory, mut guard, state) = fixture();
+		let baseline = state.borrow().current.clone();
+		let target = prepare(&mut guard);
+		commit(&mut guard, &target);
+		let recorded = guard.identity.clone();
+		guard.identity.session = Some("new-login".into());
+		assert_eq!(guard.identity.inode, recorded.inode);
+		assert!(!login_ended(&recorded, &guard.identity, |_| None));
+		assert!(!login_ended(&recorded, &guard.identity, |_| Some(true)));
+		assert!(login_ended(&recorded, &guard.identity, |_| Some(false)));
+		guard.login_exists = |_| Some(false);
+		state.borrow_mut().current = baseline.clone();
+		guard.recover();
+		assert_eq!(guard.phase, "idle");
+		assert!(!guard.path.exists());
+		assert!(state.borrow().retired.is_empty());
+		assert_eq!(state.borrow().current, baseline);
+	}
+
+	#[test]
+	fn logind_failure_or_live_session_preserves_journal_even_if_socket_is_gone() {
+		let (_directory, mut guard, _) = fixture();
+		prepare(&mut guard);
+		std::fs::remove_file(&guard.identity.socket).unwrap();
+		guard.identity.session = Some("next-login".into());
+		guard.login_exists = |_| None;
+		guard.recover();
+		assert_eq!(guard.phase, "recovery_required");
+		assert!(guard.path.exists());
+		guard.login_exists = |_| Some(true);
+		guard.recover();
+		assert!(guard.path.exists());
+	}
+
+	#[test]
+	fn uncommitted_capture_is_retired_without_reapplying_an_unchanged_layout() {
+		let (_directory, mut guard, state) = fixture();
+		let baseline = state.borrow().current.clone();
+		let target = prepare(&mut guard);
+		// Applying any configuration would fail; it must not be needed.
+		state.borrow_mut().fail_restore = true;
+		guard.restore().unwrap();
+		assert_eq!(state.borrow().current, baseline);
+		assert_eq!(state.borrow().retired, [target.id]);
+		assert!(!guard.path.exists());
+	}
+
 	#[test]
 	fn owner_process_death_restores_without_server_cooperation() {
 		let (_directory, mut guard, _) = fixture();

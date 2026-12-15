@@ -50,9 +50,7 @@ pub(super) struct Reply {
 	pub error: Option<String>,
 }
 pub(super) fn socket_path() -> Result<PathBuf> {
-	Ok(dirs::runtime_dir()
-		.ok_or("XDG_RUNTIME_DIR is not set")?
-		.join("moonshine/desktop-guard.sock"))
+	Ok(crate::runtime::desktop_runtime_dir().join("moonshine/desktop-guard.sock"))
 }
 pub(super) fn read_message<T: serde::de::DeserializeOwned>(stream: &mut UnixStream) -> Result<T> {
 	let mut line = String::new();
@@ -102,6 +100,10 @@ fn executable_replaced(pid: i32) -> bool {
 }
 fn wait_command(mut command: std::process::Command) -> Result<()> {
 	command
+		.env("XDG_RUNTIME_DIR", crate::runtime::desktop_runtime_dir())
+		.env("DBUS_SESSION_BUS_ADDRESS", crate::runtime::desktop_bus_address())
+		.env_remove("MOONSHINE_DESKTOP_RUNTIME_DIR")
+		.env_remove("MOONSHINE_DESKTOP_BUS")
 		.stdin(std::process::Stdio::null())
 		.stdout(std::process::Stdio::null())
 		.stderr(std::process::Stdio::null());

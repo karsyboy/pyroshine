@@ -377,8 +377,10 @@ fn run(
 		pw::init();
 		let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(|e| e.to_string())?;
 		let context = pw::context::ContextRc::new(&mainloop, None).map_err(|e| e.to_string())?;
+		let remote = crate::runtime::desktop_pipewire_remote()
+			.map(|remote| pw::properties::properties! { "remote.name" => remote });
 		let core = context
-			.connect_rc(None)
+			.connect_rc(remote)
 			.map_err(|e| format!("cannot reach the desktop's PipeWire: {e}"))?;
 		Ok((mainloop, context, core))
 	});

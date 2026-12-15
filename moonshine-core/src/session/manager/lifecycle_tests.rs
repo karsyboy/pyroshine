@@ -2254,24 +2254,33 @@ mod desktop_mode {
 	}
 
 	#[tokio::test]
-	async fn desktop_restore_failure_blocks_idle_and_launch_without_killing_daemon() {
+	async fn desktop_restore_failure_releases_streaming_resources_for_game_mode() {
 		let h = Harness::new();
 		h.core.initialize_session(desktop_context()).await.unwrap();
 		h.core.launch_session().await.unwrap();
+		let epoch = match &h.core.subscribe_status().borrow().lifecycle {
+			LifecycleStatus::Live(live) => live.epoch,
+			_ => panic!("expected a live desktop session"),
+		};
 		h.backend()
 			.counters
 			.desktop_cleanup_failed
 			.store(true, Ordering::SeqCst);
-		assert!(h.core.stop_session().await.is_err());
+		h.core.stop_session().await.unwrap();
 		let status = h.core.subscribe_status();
 		assert_eq!(
 			status.borrow().last_stop.as_ref().unwrap().failure,
 			Some(TeardownFailure::DesktopNotRestored)
 		);
 		assert!(!h.core.shutdown.is_shutdown_triggered());
-		assert!(h.core.initialize_session(context()).await.is_err());
+		assert_eq!(status.borrow().lifecycle, LifecycleStatus::Idle);
 		assert_eq!(h.backend().counters.resources.load(Ordering::SeqCst), 0);
 		assert_eq!(h.backend().counters.unit_stops.load(Ordering::SeqCst), 0);
+		h.core.initialize_session(context()).await.unwrap();
+		h.core.launch_session().await.unwrap();
+		h.core.stop_desktop_if_epoch(epoch).await.unwrap();
+		assert!(matches!(status.borrow().lifecycle, LifecycleStatus::Live(_)));
+		h.core.stop_session().await.unwrap();
 	}
 
 	#[tokio::test]
