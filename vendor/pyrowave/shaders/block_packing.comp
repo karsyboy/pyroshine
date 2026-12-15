@@ -178,46 +178,40 @@ uint inclusive_add_clustered16(uint v)
 }
 
 shared uint shared_sign_bank[4][1024 / 32];
-uint pending_sign_write = 0;
-uint pending_sign_mask = 0;
+uint pending_sign_write = 0u;
 
 void append_sign_plane(uint bank, inout uint local_sign_offset, uint sign_mask, uint significant_mask)
 {
-    // Clock out one bit a time. This seems kinda slow.
-    while (significant_mask != 0)
+    uint packed = 0u;
+    uint nbits = 0u;
+    while (significant_mask != 0u)
     {
         int bit = findLSB(significant_mask);
-        significant_mask &= significant_mask - 1;
-        int out_bit = int(local_sign_offset & 31u);
-        pending_sign_write = bitfieldInsert(pending_sign_write, bitfieldExtract(sign_mask, bit, 1), out_bit, 1);
-        pending_sign_mask = bitfieldInsert(pending_sign_mask, 1, out_bit, 1);
-
-        if (out_bit == 31)
-        {
-            if (pending_sign_mask == ~0u)
-            {
-                shared_sign_bank[bank][local_sign_offset / 32] = pending_sign_write;
-            }
-            else
-            {
-                atomicAnd(shared_sign_bank[bank][local_sign_offset / 32], ~pending_sign_mask);
-                atomicOr(shared_sign_bank[bank][local_sign_offset / 32], pending_sign_write & pending_sign_mask);
-            }
-
-            pending_sign_mask = 0;
-        }
-
-        local_sign_offset++;
+        significant_mask &= significant_mask - 1u;
+        packed |= ((sign_mask >> uint(bit)) & 1u) << nbits;
+        nbits++;
     }
+    if (nbits == 0u)
+        return;
+
+    uint out_bit = local_sign_offset & 31u;
+    pending_sign_write |= packed << out_bit;
+    if (out_bit + nbits >= 32u)
+    {
+        if (pending_sign_write != 0u)
+            atomicOr(shared_sign_bank[bank][local_sign_offset >> 5u], pending_sign_write);
+        uint spilled = out_bit + nbits - 32u;
+        pending_sign_write = spilled != 0u ? (packed >> (32u - out_bit)) : 0u;
+    }
+    local_sign_offset += nbits;
 }
 
 void flush_sign_plane(uint bank, uint local_sign_offset)
 {
-    if (pending_sign_mask != 0)
+    if (pending_sign_write != 0u)
     {
-        atomicAnd(shared_sign_bank[bank][local_sign_offset / 32], ~pending_sign_mask);
-        atomicOr(shared_sign_bank[bank][local_sign_offset / 32], pending_sign_write & pending_sign_mask);
-        pending_sign_mask = 0;
+        atomicOr(shared_sign_bank[bank][local_sign_offset >> 5u], pending_sign_write);
+        pending_sign_write = 0u;
     }
 }
 
@@ -287,10 +281,14 @@ void main()
     if (payload_total_words != 0)
         payload_total_words += HeaderSize;
 
-    uint global_payload_offset = 0;
-    if (writes_header && payload_total_words != 0)
-        global_payload_offset = atomicAdd(payload_data.bitstream_payload_counter, payload_total_words);
-    global_payload_offset = subgroupShuffle(global_payload_offset, gl_SubgroupInvocationID | 15u);
+    uint hdr_words = writes_header ? payload_total_words : 0u;
+    uint sg_total_words = subgroupAdd(hdr_words);
+    uint sg_word_offset = subgroupExclusiveAdd(hdr_words);
+    uint sg_base_word = 0u;
+    if (sg_total_words != 0u && subgroupElect())
+        sg_base_word = atomicAdd(payload_data.bitstream_payload_counter, sg_total_words);
+    sg_base_word = subgroupBroadcastFirst(sg_base_word);
+    uint global_payload_offset = subgroupShuffle(sg_base_word + sg_word_offset, gl_SubgroupInvocationID | 15u);
 
     if (writes_header)
     {
@@ -317,7 +315,14 @@ void main()
     uint global_sign_offset = global_planes_offset + subgroupClusteredAdd(required_plane_bytes, 16);
     global_planes_offset += local_planes_offset;
 
-    uint total_sign_bytes = (subgroupShuffle(total_sign_bits, gl_SubgroupInvocationID | 15u) + 7) / 8;
+    uint total_sign_bytes = (subgroupShuffle(total_sign_bits, gl_SubgroupInvocationID | 15u) + 7u) >> 3u;
+    if (sg_total_words == 0u)
+        return;
+
+    uint sign_words = (total_sign_bytes + 3u) >> 2u;
+    for (uint i = index & 15u; i < sign_words; i += 16u)
+        shared_sign_bank[linear_block_32x32_index][i] = 0u;
+    subgroupBarrier();
 
     // Followed by N code words which map to the local ballot of active 16x16 regions.
     if (active_code_word)

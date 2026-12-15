@@ -93,6 +93,7 @@ struct AnalyzeRateControlPushData
 	uint32_t total_wg_count;
 	uint32_t num_blocks_aligned;
 	uint32_t block_index_shamt;
+	uint32_t frame_tag;
 };
 
 struct RDOperation
@@ -141,6 +142,9 @@ struct Encoder::Impl final : public WaveletBuffers
 	void compute_block_active_words(int bands, uint32_t *words, size_t word_count, const void *mapped_meta) const;
 
 	uint32_t sequence_count = 0;
+	uint32_t rdo_epoch = 0;
+	bool bucket_buffer_cleared = false;
+	void clear_encode_buffers(CommandBuffer &cmd);
 };
 
 float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, int band) const
@@ -244,6 +248,7 @@ void Encoder::Impl::init_block_meta()
 	             BlockSpaceSubdivision * sizeof(RDOperation);
 	bucket_buffer = device->create_buffer(info);
 	device->set_name(*bucket_buffer, "bucket-buffer");
+	bucket_buffer_cleared = false;
 }
 
 bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
@@ -358,10 +363,12 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
 	{
 		uint32_t target_payload_size;
 		uint32_t num_blocks_per_subdivision;
+		uint32_t frame_tag;
 	} push = {};
 
 	push.target_payload_size = target_payload_size / sizeof(uint32_t);
 	push.num_blocks_per_subdivision = compute_block_count_per_subdivision(block_count_32x32);
+	push.frame_tag = rdo_epoch << 8u;
 	cmd.push_constants(&push, 0, sizeof(push));
 	cmd.set_storage_buffer(0, 0, *bucket_buffer);
 	cmd.set_storage_buffer(0, 1, *quant_buffer);
@@ -382,6 +389,8 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
 	auto start_analyze = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	PYROWAVE_BEGIN_REGION(cmd, "DWT analyze");
 	cmd.set_program(shaders.analyze_rate_control);
+	cmd.set_storage_buffer(0, 0, *bucket_buffer);
+	cmd.set_storage_buffer(0, 1, *block_stat_buffer);
 
 	if (device->supports_subgroup_size_log2(true, 4, 6))
 	{
@@ -422,12 +431,9 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
 				push.total_wg_count = block_count_32x32;
 				push.num_blocks_aligned = compute_block_count_per_subdivision(block_count_32x32) * BlockSpaceSubdivision;
 				push.block_index_shamt = Util::floor_log2(compute_block_count_per_subdivision(block_count_32x32));
+				push.frame_tag = rdo_epoch << 8u;
 
 				cmd.push_constants(&push, 0, sizeof(push));
-
-				cmd.set_storage_buffer(0, 0, *bucket_buffer);
-				cmd.set_storage_buffer(0, 1, *block_stat_buffer);
-
 				cmd.dispatch((level_width + 31) / 32, (level_height + 31) / 32, 1);
 			}
 
@@ -741,7 +747,8 @@ bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float
 		RGB_CONTROL_PRIMARY_CONVERSION_BIT = 1 << 1,
 		RGB_CONTROL_DITHER_BIT = 1 << 2,
 		RGB_CONTROL_OVERLAY_BIT = 1 << 3,
-		RGB_CONTROL_QUANTIZE_8BIT_BIT = 1 << 4
+		RGB_CONTROL_QUANTIZE_8BIT_BIT = 1 << 4,
+		RGB_CONTROL_RANGE_SCALE_BIT = 1 << 5
 	};
 
 	enum
@@ -811,6 +818,8 @@ bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float
 		flags |= RGB_CONTROL_PRIMARY_CONVERSION_BIT;
 	if (chroma == ChromaSubsampling::Chroma420)
 		flags |= RGB_CONTROL_CHROMA_SUBSAMPLE_BIT;
+	if (rgb.range_scale != 1.0f)
+		flags |= RGB_CONTROL_RANGE_SCALE_BIT;
 
 	float dither_strength = 0.0f;
 	if (rgb.intermediate_plane_format == VK_FORMAT_R8_UNORM)
@@ -1642,12 +1651,33 @@ bool Encoder::Impl::encode_quant_and_coding(
 	return true;
 }
 
+void Encoder::Impl::clear_encode_buffers(CommandBuffer &cmd)
+{
+	rdo_epoch = (rdo_epoch + 1u) & 0x00ffffffu;
+	if (rdo_epoch == 0u)
+	{
+		rdo_epoch = 1u;
+		bucket_buffer_cleared = false;
+	}
+
+	cmd.fill_buffer(*payload_data, 0, 0, 2 * sizeof(uint32_t));
+	if (!bucket_buffer_cleared)
+	{
+		cmd.fill_buffer(*bucket_buffer, 0);
+		bucket_buffer_cleared = true;
+	}
+	else
+	{
+		cmd.fill_buffer(*bucket_buffer, 0, 0,
+		                RDOBucketOffset + NumRDOBuckets * BlockSpaceSubdivision * sizeof(uint32_t));
+	}
+	cmd.fill_buffer(*quant_buffer, 0);
+}
+
 bool Encoder::Impl::encode_pre_transformed(
 		Vulkan::CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
 {
-	cmd.fill_buffer(*payload_data, 0, 0, 2 * sizeof(uint32_t));
-	cmd.fill_buffer(*bucket_buffer, 0);
-	cmd.fill_buffer(*quant_buffer, 0);
+	clear_encode_buffers(cmd);
 
 	// Don't need to read the payload offset counter until quantizer.
 	cmd.barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -1672,9 +1702,7 @@ bool Encoder::Impl::encode(CommandBuffer &cmd, const ViewBuffers &views, const B
 		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 	}
 
-	cmd.fill_buffer(*payload_data, 0, 0, 2 * sizeof(uint32_t));
-	cmd.fill_buffer(*bucket_buffer, 0);
-	cmd.fill_buffer(*quant_buffer, 0);
+	clear_encode_buffers(cmd);
 
 	// Fused DWT+Quant atomically allocates from payload_data.counter.
 	cmd.barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -1735,9 +1763,7 @@ bool Encoder::Impl::encode_rgb(CommandBuffer &cmd, const RGBInput &rgb, const Bi
 		}
 	}
 
-	cmd.fill_buffer(*payload_data, 0, 0, 2 * sizeof(uint32_t));
-	cmd.fill_buffer(*bucket_buffer, 0);
-	cmd.fill_buffer(*quant_buffer, 0);
+	clear_encode_buffers(cmd);
 
 	cmd.barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,

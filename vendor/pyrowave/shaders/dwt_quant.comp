@@ -272,59 +272,6 @@ void compute_quant_scale(float max_wave_texels, out uint quant_code, out float q
     }
 }
 
-float compute_square_error(mat2x4 v, int q, float rdo_scale, out uint num_significant_values)
-{
-    v = mat2x4(abs(v[0]), abs(v[1]));
-    mat2x4 iv = mat2x4(floor(ldexp(v[0], ivec4(-q))), trunc(ldexp(v[1], ivec4(-q))));
-    num_significant_values = 0;
-    for (int j = 0; j < 2; j++)
-        for (int i = 0; i < 4; i++)
-            if (iv[j][i] != 0.0)
-                num_significant_values++;
-    iv[0] += mix(vec4(0.0), vec4(0.5), notEqual(iv[0], vec4(0.0)));
-    iv[1] += mix(vec4(0.0), vec4(0.5), notEqual(iv[1], vec4(0.0)));
-    iv = mat2x4(trunc(ldexp(iv[0], ivec4(q))), trunc(ldexp(iv[1], ivec4(q))));
-    mat2x4 err = v - iv;
-    num_significant_values = subgroupClusteredAdd(num_significant_values, 8);
-    return (dot(err[0], err[0]) + dot(err[1], err[1])) * rdo_scale;
-}
-
-struct QuantResult
-{
-    float square_error;
-    int encode_cost_early;
-    int block4x2_shifted;
-    int encode_cost_late_bits;
-    int quality_planes;
-};
-
-QuantResult compute_quant_stats(mat2x4 v, int q, int msb, int block4x2_max, float inv_quant_squared, float rdo_scale)
-{
-    block4x2_max >>= q;
-
-    uint wave8_num_significants;
-    QuantResult result;
-
-    result.square_error = compute_square_error(v, q, rdo_scale, wave8_num_significants) * inv_quant_squared;
-    result.block4x2_shifted = block4x2_max;
-
-    result.encode_cost_early = block4x2_max > 0 ? 1 : 0;
-    msb -= q;
-
-    result.quality_planes = 0;
-
-    if (msb >= 3)
-    {
-        result.quality_planes = msb - 2;
-        result.encode_cost_early = result.quality_planes + 1;
-        result.block4x2_shifted >>= result.quality_planes;
-    }
-
-    result.encode_cost_early += findMSB(result.block4x2_shifted) + 1;
-    result.encode_cost_late_bits = 8 * subgroupClusteredAdd(max(result.encode_cost_early - 1, 0), 8) + int(wave8_num_significants);
-    return result;
-}
-
 float load_band_sample(int band, int sy, int sx, int gy, int gx)
 {
     if (gx >= registers.level_resolution.x || gy >= registers.level_resolution.y)
@@ -359,29 +306,30 @@ void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_co
 
     precise vec4 scaled_texels0 = texels0 * quant_res;
     precise vec4 scaled_texels1 = texels1 * quant_res;
-    mat2x4 texels = mat2x4(scaled_texels0, scaled_texels1);
+    uvec4 sign_bits0 = uvec4(lessThan(scaled_texels0, vec4(0.0))) << uvec4(0, 1, 2, 3);
+    uvec4 sign_bits1 = uvec4(lessThan(scaled_texels1, vec4(0.0))) << uvec4(4, 5, 6, 7);
+    uint sign_byte = sign_bits0.x | sign_bits0.y | sign_bits0.z | sign_bits0.w |
+                     sign_bits1.x | sign_bits1.y | sign_bits1.z | sign_bits1.w;
 
-    precise float max_subblock_texel = max(max4(abs(texels[0])), max4(abs(texels[1])));
+    vec4 abs_v0 = abs(scaled_texels0);
+    vec4 abs_v1 = abs(scaled_texels1);
+    precise float max_subblock_texel = max(max4(abs_v0), max4(abs_v1));
     precise float max_wave_texels = subgroupClusteredMax(max_subblock_texel, 8);
-    float quant_scale;
-    uint quant_code;
-    compute_quant_scale(max_wave_texels, quant_code, quant_scale);
-    texels *= quant_scale;
-    max_wave_texels *= quant_scale;
-    max_subblock_texel *= quant_scale;
 
-    float overall_quant_scale = quant_res * quant_scale;
-    float inv_quant = 1.0 / overall_quant_scale;
-    float inv_quant_squared = inv_quant * inv_quant;
-    ivec4 abs_quant_texels0 = abs(ivec4(texels[0]));
-    ivec4 abs_quant_texels1 = abs(ivec4(texels[1]));
-    int max_absolute_value = int(max_wave_texels);
-    int block4x2_max = int(max_subblock_texel);
+    float quant_scale = 1.0;
+    uint quant_code = ENCODE_QUANT_IDENTITY;
+    int max_absolute_value = 0;
+    int block4x2_max = 0;
+    if (in_bounds && max_wave_texels >= 1.0)
+    {
+        compute_quant_scale(max_wave_texels, quant_code, quant_scale);
+        max_wave_texels *= quant_scale;
+        max_absolute_value = int(max_wave_texels);
+    }
 
     uint block_index = uint(blk_offset + block_index_8x8.y * registers.block_stride + block_index_8x8.x);
-
     bool has_payload = in_bounds && (max_absolute_value != 0);
-    if (in_bounds && max_absolute_value == 0)
+    if (in_bounds && !has_payload)
     {
         if ((gl_SubgroupInvocationID & 7u) == 0u)
         {
@@ -392,19 +340,41 @@ void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_co
     }
 
     int msb = 0;
-    QuantResult result;
-    result.square_error = 0.0;
-    result.encode_cost_early = 0;
-    result.block4x2_shifted = 0;
-    result.encode_cost_late_bits = 0;
-    result.quality_planes = 0;
+    int quality_planes = 0;
+    int block4x2_shifted = 0;
+    int encode_cost_early = 0;
+    int encode_cost_late_bits0 = 0;
     int scan = 0;
+    uvec4 uabs0 = uvec4(0u);
+    uvec4 uabs1 = uvec4(0u);
 
     if (has_payload)
     {
+        abs_v0 *= quant_scale;
+        abs_v1 *= quant_scale;
+        max_subblock_texel *= quant_scale;
+        block4x2_max = int(max_subblock_texel);
+        uabs0 = uvec4(abs_v0);
+        uabs1 = uvec4(abs_v1);
+
         msb = findMSB(max_absolute_value);
-        result = compute_quant_stats(texels, 0, msb, block4x2_max, inv_quant_squared, rdo_scale);
-        scan = scan_clustered8(result.encode_cost_early);
+        bvec4 nz0 = notEqual(uabs0, uvec4(0u));
+        bvec4 nz1 = notEqual(uabs1, uvec4(0u));
+        uint sig0 = uint(nz0.x) + uint(nz0.y) + uint(nz0.z) + uint(nz0.w) +
+                    uint(nz1.x) + uint(nz1.y) + uint(nz1.z) + uint(nz1.w);
+        block4x2_shifted = block4x2_max;
+        encode_cost_early = block4x2_max > 0 ? 1 : 0;
+        if (msb >= 3)
+        {
+            quality_planes = msb - 2;
+            encode_cost_early = quality_planes + 1;
+            block4x2_shifted >>= quality_planes;
+        }
+        encode_cost_early += findMSB(block4x2_shifted) + 1;
+        uint packed_cost0 = (uint(max(encode_cost_early - 1, 0)) << 10u) | sig0;
+        uint packed_sum0 = subgroupClusteredAdd(packed_cost0, 8);
+        encode_cost_late_bits0 = int((packed_sum0 >> 10u) * 8u + (packed_sum0 & 1023u));
+        scan = scan_clustered8(encode_cost_early);
     }
 
     // Aggregate payload counter allocation across the entire subgroup.
@@ -420,12 +390,11 @@ void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_co
     if (!has_payload)
         return;
 
-    scan -= result.encode_cost_early;
+    scan -= encode_cost_early;
 
-    int quality_planes = result.quality_planes;
     uint code_word = uint(quality_planes) << Q_PLANES_OFFSET;
     code_word = bitfieldInsert(code_word, quant_code, QUANT_SCALE_OFFSET, QUANT_SCALE_BITS);
-    uint plane_code = uint(findMSB(result.block4x2_shifted) + 1);
+    uint plane_code = uint(findMSB(block4x2_shifted) + 1);
 
     uint merged_plane_code = plane_code << ((gl_SubgroupInvocationID & 7u) * 2u);
     merged_plane_code |= subgroupShuffleXor(merged_plane_code, 1u);
@@ -439,51 +408,73 @@ void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_co
         block_stats.stats[block_index].num_planes = uint(msb + 1);
         block_stats.stats[block_index].errors[0] = QuantStats(
             float16_t(0.0),
-            uint16_t(result.encode_cost_late_bits));
+            uint16_t(encode_cost_late_bits0));
     }
+
+    float overall_quant_scale = quant_res * quant_scale;
+    float inv_quant = 1.0 / overall_quant_scale;
+    float rdo_inv_q2 = rdo_scale * inv_quant * inv_quant;
 
     for (int q = 1; q <= msb; q++)
     {
-        QuantResult quant_result = compute_quant_stats(texels, q, msb, block4x2_max, inv_quant_squared, rdo_scale);
-        float square_error = subgroupClusteredAdd(quant_result.square_error, 8);
+        uint uq = uint(q);
+        uvec4 s0 = uabs0 >> uq;
+        uvec4 s1 = uabs1 >> uq;
+        bvec4 nz0 = notEqual(s0, uvec4(0u));
+        bvec4 nz1 = notEqual(s1, uvec4(0u));
+        uint sig = uint(nz0.x) + uint(nz0.y) + uint(nz0.z) + uint(nz0.w) +
+                   uint(nz1.x) + uint(nz1.y) + uint(nz1.z) + uint(nz1.w);
+        uint half_step = 1u << (uq - 1u);
+        uvec4 q0 = (s0 << uq) + mix(uvec4(0u), uvec4(half_step), nz0);
+        uvec4 q1 = (s1 << uq) + mix(uvec4(0u), uvec4(half_step), nz1);
+        vec4 e0 = abs_v0 - vec4(q0);
+        vec4 e1 = abs_v1 - vec4(q1);
+        float square_error = subgroupClusteredAdd(dot(e0, e0) + dot(e1, e1), 8);
+
+        int bmax_q = block4x2_max >> q;
+        int msb_q = msb - q;
+        int qp = max(msb_q - 2, 0);
+        int shifted_q = bmax_q >> qp;
+        int early_q = (qp > 0 ? qp + 1 : (bmax_q > 0 ? 1 : 0)) + findMSB(shifted_q) + 1;
+        uint packed_cost = (uint(max(early_q - 1, 0)) << 10u) | sig;
+        uint packed_sum = subgroupClusteredAdd(packed_cost, 8);
+        int late_bits = int((packed_sum >> 10u) * 8u + (packed_sum & 1023u));
 
         if ((gl_SubgroupInvocationID & 7u) == 0u)
         {
             block_stats.stats[block_index].errors[q] = QuantStats(
-                float16_t(min(square_error, 60000.0)),
-                uint16_t(quant_result.encode_cost_late_bits));
+                float16_t(min(square_error * rdo_inv_q2, 60000.0)),
+                uint16_t(late_bits));
         }
     }
 
-    float square_error = subgroupClusteredAdd(
-        (dot(texels[0], texels[0]) + dot(texels[1], texels[1])) * rdo_scale * inv_quant_squared, 8);
+    float square_error = subgroupClusteredAdd(dot(abs_v0, abs_v0) + dot(abs_v1, abs_v1), 8);
     if ((gl_SubgroupInvocationID & 7u) == 0u)
-        block_stats.stats[block_index].errors[msb + 1] = QuantStats(float16_t(min(60000.0, square_error)), uint16_t(0));
+        block_stats.stats[block_index].errors[msb + 1] = QuantStats(float16_t(min(60000.0, square_error * rdo_inv_q2)), uint16_t(0));
 
     uint byte_offset = uint(scan) + global_offset;
-    bool need_sign = result.block4x2_shifted != 0 || quality_planes != 0;
+    bool need_sign = block4x2_shifted != 0 || quality_planes != 0;
 
     if (need_sign)
     {
-        uvec4 s0 = uvec4(lessThan(texels[0], vec4(0.0))) << uvec4(0, 1, 2, 3);
-        uvec4 s1 = uvec4(lessThan(texels[1], vec4(0.0))) << uvec4(4, 5, 6, 7);
-        uint s = s0.x | s0.y | s0.z | s0.w | s1.x | s1.y | s1.z | s1.w;
-        payload_data.data[byte_offset++] = uint8_t(s);
+        payload_data.data[byte_offset++] = uint8_t(sign_byte);
+        uvec4 s0, s1;
+        uint s;
 
         int plane_iterations = quality_planes + int(plane_code);
         int q = plane_iterations - 1;
         do
         {
             s0 = uvec4(
-                bitfieldExtract(uint(abs_quant_texels0.x), q, 1),
-                bitfieldExtract(uint(abs_quant_texels0.y), q, 1),
-                bitfieldExtract(uint(abs_quant_texels0.z), q, 1),
-                bitfieldExtract(uint(abs_quant_texels0.w), q, 1));
+                bitfieldExtract(uabs0.x, q, 1),
+                bitfieldExtract(uabs0.y, q, 1),
+                bitfieldExtract(uabs0.z, q, 1),
+                bitfieldExtract(uabs0.w, q, 1));
             s1 = uvec4(
-                bitfieldExtract(uint(abs_quant_texels1.x), q, 1),
-                bitfieldExtract(uint(abs_quant_texels1.y), q, 1),
-                bitfieldExtract(uint(abs_quant_texels1.z), q, 1),
-                bitfieldExtract(uint(abs_quant_texels1.w), q, 1));
+                bitfieldExtract(uabs1.x, q, 1),
+                bitfieldExtract(uabs1.y, q, 1),
+                bitfieldExtract(uabs1.z, q, 1),
+                bitfieldExtract(uabs1.w, q, 1));
             s0 <<= uvec4(0, 1, 2, 3);
             s1 <<= uvec4(4, 5, 6, 7);
             s = s0.x | s0.y | s0.z | s0.w | s1.x | s1.y | s1.z | s1.w;

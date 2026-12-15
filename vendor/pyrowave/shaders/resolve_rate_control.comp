@@ -33,6 +33,7 @@ layout(push_constant) uniform Registers
 {
     uint target_payload_size;
     uint num_blocks_per_subdivision;
+    uint frame_tag;
 } registers;
 
 void main()
@@ -64,7 +65,11 @@ void main()
     {
         RDOperation op = RDOperation(0, 0);
         if (i + gl_SubgroupInvocationID < registers.num_blocks_per_subdivision)
-            op = buckets.rdo_operations[gl_WorkGroupID.x * registers.num_blocks_per_subdivision + i + gl_SubgroupInvocationID];
+        {
+            RDOperation candidate = buckets.rdo_operations[gl_WorkGroupID.x * registers.num_blocks_per_subdivision + i + gl_SubgroupInvocationID];
+            if ((uint(candidate.quant) & ~0xffu) == registers.frame_tag)
+                op = RDOperation(int(uint(candidate.quant) & 0xffu), candidate.block_offset_saving);
+        }
 
         uint saving = bitfieldExtract(op.block_offset_saving, 16, 16);
         uint block_offset = bitfieldExtract(op.block_offset_saving, 0, 16);

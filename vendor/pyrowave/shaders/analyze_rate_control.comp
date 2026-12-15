@@ -63,6 +63,7 @@ layout(push_constant) uniform Registers
     uint total_wg_count;
     uint num_blocks_aligned;
     uint block_index_shamt;
+    uint frame_tag;
 } registers;
 
 shared uint shared_rate_cost[16];
@@ -98,12 +99,12 @@ uint inclusive_max_clustered16(uint v)
     return v;
 }
 
-void emit_rdo_operations()
+void emit_rdo_operations(uint max_planes)
 {
     float distortion;
     float cost;
 
-    if (gl_SubgroupInvocationID < 16)
+    if (gl_SubgroupInvocationID <= max_planes)
     {
         cost = float(shared_rate_cost[gl_SubgroupInvocationID]);
         distortion = shared_distortion[gl_SubgroupInvocationID];
@@ -129,7 +130,7 @@ void emit_rdo_operations()
         uint unquantized_cost = shared_rate_cost[0];
         atomicAdd(buckets.consumed_payload, unquantized_cost);
     }
-    else if (gl_SubgroupInvocationID < 16)
+    else if (gl_SubgroupInvocationID <= max_planes)
     {
         uint saving = shared_rate_cost[gl_SubgroupInvocationID - 1] - shared_rate_cost[gl_SubgroupInvocationID];
 
@@ -141,20 +142,20 @@ void emit_rdo_operations()
             uint subdivision = block_index >> registers.block_index_shamt;
             atomicAdd(buckets.total_savings_per_bucket[inclusive_bucket_index * BLOCK_SPACE_SUBDIVISION + subdivision], saving);
             buckets.rdo_operations[block_index + inclusive_bucket_index * registers.num_blocks_aligned] =
-                RDOperation(int(gl_SubgroupInvocationID), block_index | (saving << 16));
+                RDOperation(int(gl_SubgroupInvocationID | registers.frame_tag), block_index | (saving << 16));
         }
     }
 }
 
 void main()
 {
-    // Each workgroup processes a 64x64 block and computes all possible rate wins for every potential quant rate.
+    // Each workgroup processes a 32x32 block (16 8x8 blocks) and computes all possible rate wins.
     uint index = gl_SubgroupInvocationID + gl_SubgroupSize * gl_SubgroupID;
     ivec2 block32x32_index = ivec2(gl_WorkGroupID.xy);
     ivec2 local_block_index = ivec2(bitfieldExtract(index, 0, 2), bitfieldExtract(index, 2, 2));
     ivec2 block8x8_index = 4 * block32x32_index + local_block_index;
 
-    uint num_active_planes;
+    uint num_active_planes = 0u;
 
     bool block8x8_in_range = all(lessThan(block8x8_index, registers.resolution_8x8_blocks));
     int block_index_8x8 = registers.block_offset_8x8 +
@@ -164,14 +165,19 @@ void main()
     if (block8x8_in_range)
         num_active_planes = block_stats.stats[block_index_8x8].num_planes;
 
+    // Every subgroup of size >= 16 covers all 16 8x8 blocks, so subgroupMax is uniform across the WG.
+    uint max_planes = min(subgroupMax(num_active_planes), 14u);
+    if (max_planes == 0u)
+        return;
+
     uint bit_index = index >> 4;
 
-    for (uint i = bit_index; i < 16; i += 4)
+    for (uint i = bit_index; i <= max_planes; i += 4u)
     {
         float dist = 0.0;
-        uint cost = 0;
+        uint cost = 0u;
 
-        if (block8x8_in_range)
+        if (num_active_planes != 0u)
         {
             QuantStats stats = block_stats.stats[block_index_8x8].errors[min(i, num_active_planes)];
             dist = float(stats.square_error);
@@ -180,8 +186,8 @@ void main()
 
         // 16 bits to encode the control codes, 8 bits to encode Q bits + quant scale.
         // Cost is encoded in terms of bits. 8x8 blocks are decoded in isolation.
-        if (cost != 0)
-            cost += 24;
+        if (cost != 0u)
+            cost += 24u;
 
         if (gl_SubgroupSize == 16)
         {
@@ -205,11 +211,11 @@ void main()
         {
             // Need to encode a header.
             // We can eliminate 32x32 blocks if everything decodes to 0.
-            if (cost != 0)
-                cost += 64;
+            if (cost != 0u)
+                cost += 64u;
 
             // Each packet is aligned to 4 bytes for practical reasons.
-            shared_rate_cost[i] = (cost + 31) >> 5;
+            shared_rate_cost[i] = (cost + 31u) >> 5u;
             shared_distortion[i] = dist;
         }
     }
@@ -217,5 +223,5 @@ void main()
     barrier();
 
     if (gl_SubgroupID == 0)
-        emit_rdo_operations();
+        emit_rdo_operations(max_planes);
 }
