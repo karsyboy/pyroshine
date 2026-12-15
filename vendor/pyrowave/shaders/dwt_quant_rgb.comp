@@ -213,8 +213,9 @@ f16vec4 apply_oetf(f16vec4 v)
         const float c3 = 18.6875;
         const float m1 = 0.1593017578125;
         const float m2 = 78.84375;
-        vec3 num = c1 + c2 * pow(y, vec3(m1));
-        vec3 den = 1.0 + c3 * pow(y, vec3(m1));
+        vec3 y_m1 = pow(y, vec3(m1));
+        vec3 num = c1 + c2 * y_m1;
+        vec3 den = 1.0 + c3 * y_m1;
         vec3 n = pow(num / den, vec3(m2));
         v.rgb = f16vec3(n);
     }
@@ -538,12 +539,7 @@ void forward_transform4x2(int src_comp, bool active_lane, int y_offset)
             values[i] += GAMMA * (values[i - 1] + values[i + 1]);
         for (int i = 4; i < PADDED_SIZE - 4; i += 2)
             values[i] += DELTA * (values[i - 1] + values[i + 1]);
-    }
 
-    barrier();
-
-    if (active_lane)
-    {
         for (int i = APRON_HALF; i < PADDED_SIZE_HALF - APRON_HALF; i++)
         {
             VEC2 a = values[2 * i + 0];

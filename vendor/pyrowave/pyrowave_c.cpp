@@ -299,7 +299,7 @@ void pyrowave_device_report_performance_stats(pyrowave_device device, pyrowave_m
 	device->device.timestamp_log([=](const std::string &tag, const TimestampIntervalReport &report)
 	{
 		char msg[256];
-		snprintf(msg, sizeof(msg), "%s: %.3f ms per frame", tag.c_str(), report.time_per_frame_context * 1e3);
+		snprintf(msg, sizeof(msg), "%s: %.3f ms per frame", tag.c_str(), report.time_per_accumulation * 1e3);
 		cb(userdata, msg);
 	});
 

@@ -213,12 +213,7 @@ void forward_transform4x2(bool active_lane, int y_offset)
             values[i] += GAMMA * (values[i - 1] + values[i + 1]);
         for (int i = 4; i < PADDED_SIZE - 4; i += 2)
             values[i] += DELTA * (values[i - 1] + values[i + 1]);
-    }
 
-    barrier();
-
-    if (active_lane)
-    {
         for (int i = APRON_HALF; i < PADDED_SIZE_HALF - APRON_HALF; i++)
         {
             VEC2 a = values[2 * i + 0];
