@@ -47,6 +47,9 @@ EXPORTS
 	pyrowave_decoder_decode_is_ready
 	pyrowave_decoder_decode_is_ready_with_sideband
 	pyrowave_decoder_decode_gpu_buffer
+	pyrowave_decode_target_create
+	pyrowave_decode_target_destroy
+	pyrowave_decoder_decode_target
 	pyrowave_decoder_decode_cpu_buffer_synchronous
 	pyrowave_decoder_decode_cpu_buffer_async
 	pyrowave_decoder_decode_cpu_buffer_complete

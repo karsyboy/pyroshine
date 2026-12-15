@@ -6,31 +6,62 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #endif
 
+#ifndef PACKED_INPUT
+#define PACKED_INPUT 0
+#endif
+
+#ifndef PACKED_OUTPUT
+#define PACKED_OUTPUT 0
+#endif
+
+#if PACKED_INPUT
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_samplerless_texture_functions : require
+#endif
+
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const bool DCShift = false;
 layout(constant_id = 1) const float RangeScale = 1.0;
+#if PACKED_INPUT
+layout(constant_id = 2) const bool StaticLLOnly = false;
+layout(constant_id = 3) const bool MaskCheck = true;
+layout(constant_id = 4) const bool SubgroupBallotMask = true;
+layout(constant_id = 5) const bool DynamicLLOnly = false;
+#endif
 
 uint local_index;
 
 #include "dwt_common.h"
 
-layout(set = 0, binding = 0) uniform mediump sampler2DArray uTexture;
-layout(set = 0, binding = 1) writeonly mediump uniform image2D uOutput;
+#if PRECISION == 0
+#define IMG_PRECISION mediump
+#else
+#define IMG_PRECISION highp
+#endif
+
+#if PACKED_INPUT
+layout(set = 0, binding = 0) uniform IMG_PRECISION texture2DArray uTexture;
+layout(set = 0, binding = 1) writeonly IMG_PRECISION uniform image2D uOutput;
+layout(set = 0, binding = 2) readonly buffer PayloadOffsets
+{
+    uint data[];
+} payload_offsets;
+#else
+layout(set = 0, binding = 0) uniform IMG_PRECISION sampler2DArray uTexture;
+layout(set = 0, binding = 1) writeonly IMG_PRECISION uniform image2D uOutput;
+#endif
 
 layout(push_constant) uniform Registers
 {
     ivec2 resolution;
     vec2 inv_resolution;
+#if PACKED_INPUT
+    int block_offset_32x32;
+    int block_stride_32x32;
+    int band_stride_32x32;
+#endif
 };
-
-vec2 generate_mirror_uv(ivec2 coord, bool even_x, bool even_y)
-{
-    coord -= ivec2(band(bvec2(even_x, even_y), lessThan(coord, ivec2(0))));
-    coord += 1;
-    coord += ivec2(band(bvec2(!even_x, !even_y), greaterThanEqual(coord, resolution)));
-    vec2 uv = vec2(coord) * inv_resolution;
-    return uv.yx; // Transpose on load.
-}
 
 void write_shared_4x4(ivec2 coord, VEC4 texels0, VEC4 texels1, VEC4 texels2, VEC4 texels3)
 {
@@ -44,7 +75,258 @@ void write_shared_4x4(ivec2 coord, VEC4 texels0, VEC4 texels1, VEC4 texels2, VEC
     store_shared(coord.y + 1, 2 * coord.x + 3, VEC2(texels1.w, texels3.w));
 }
 
-void load_image_with_apron()
+#if PACKED_INPUT
+void write_shared_4x4_ll(ivec2 coord, VEC4 texels0)
+{
+    store_shared(coord.y + 0, 2 * coord.x + 0, VEC2(texels0.x, FLOAT(0.0)));
+    store_shared(coord.y + 0, 2 * coord.x + 2, VEC2(texels0.y, FLOAT(0.0)));
+    store_shared(coord.y + 1, 2 * coord.x + 0, VEC2(texels0.z, FLOAT(0.0)));
+    store_shared(coord.y + 1, 2 * coord.x + 2, VEC2(texels0.w, FLOAT(0.0)));
+}
+
+uint compute_band_mask_scalar(int layer, int bx0, int bx1, int by0, int by1)
+{
+    int base = block_offset_32x32 + (layer - 1) * band_stride_32x32;
+    int r0 = base + by0 * block_stride_32x32;
+    int r1 = base + by1 * block_stride_32x32;
+    uint m = 0u;
+    m |= uint(payload_offsets.data[r0 + bx0] != ~0u);
+    m |= uint(payload_offsets.data[r0 + bx1] != ~0u) << 1;
+    m |= uint(payload_offsets.data[r1 + bx0] != ~0u) << 2;
+    m |= uint(payload_offsets.data[r1 + bx1] != ~0u) << 3;
+    return m;
+}
+
+int mirror_1d(int c, bool is_even, int N)
+{
+    if (c < 0)
+        c = is_even ? -c : (-c - 1);
+    else if (c >= N)
+        c = is_even ? (2 * N - 1 - c) : (2 * N - 2 - c);
+    return clamp(c, 0, N - 1);
+}
+
+FLOAT fetch_pixel_edge(int ox, int oy, int layer, uint mask)
+{
+    if (MaskCheck && layer > 0 && mask != 0xfu)
+    {
+        int idx = block_offset_32x32 + (layer - 1) * band_stride_32x32 +
+                  (oy >> 5) * block_stride_32x32 + (ox >> 5);
+        if (payload_offsets.data[idx] == ~0u)
+            return FLOAT(0.0);
+    }
+    vec4 q = texelFetch(uTexture, ivec3(ox >> 1, oy >> 1, layer), 0);
+    vec2 row = ((oy & 1) == 0) ? q.xy : q.zw;
+    return FLOAT(((ox & 1) == 0) ? row.x : row.y);
+}
+
+VEC4 fetch_quad_edge_oob(ivec2 c, bool even_x, bool even_y, int layer, uint mask)
+{
+    if (MaskCheck && layer > 0 && mask == 0u)
+        return VEC4(0.0);
+    int oy0 = mirror_1d(c.x + 0, even_x, resolution.x);
+    int oy1 = mirror_1d(c.x + 1, even_x, resolution.x);
+    int ox0 = mirror_1d(c.y + 0, even_y, resolution.y);
+    int ox1 = mirror_1d(c.y + 1, even_y, resolution.y);
+    ivec2 q = ivec2(ox0, oy0) >> 1;
+    if (all(equal(q, ivec2(ox1, oy1) >> 1)))
+    {
+        if (MaskCheck && layer > 0 && mask != 0xfu)
+        {
+            int idx = block_offset_32x32 + (layer - 1) * band_stride_32x32 +
+                      (oy0 >> 5) * block_stride_32x32 + (ox0 >> 5);
+            if (payload_offsets.data[idx] == ~0u)
+                return VEC4(0.0);
+        }
+        vec4 texels = texelFetch(uTexture, ivec3(q, layer), 0);
+        int x0 = ox0 & 1, x1 = ox1 & 1;
+        int y0 = (oy0 & 1) * 2, y1 = (oy1 & 1) * 2;
+        return VEC4(texels[x0 + y0], texels[x0 + y1], texels[x1 + y0], texels[x1 + y1]);
+    }
+    return VEC4(
+        fetch_pixel_edge(ox0, oy0, layer, mask),
+        fetch_pixel_edge(ox0, oy1, layer, mask),
+        fetch_pixel_edge(ox1, oy0, layer, mask),
+        fetch_pixel_edge(ox1, oy1, layer, mask));
+}
+
+void load_tile_all(ivec2 base_coord, ivec2 lc)
+{
+    ivec2 c = base_coord + lc;
+    ivec2 q = ivec2(c.y >> 1, c.x >> 1);
+    VEC4 t0 = VEC4(texelFetch(uTexture, ivec3(q, 0), 0).xzyw);
+    VEC4 t1 = VEC4(texelFetch(uTexture, ivec3(q, 2), 0).xzyw);
+    VEC4 t2 = VEC4(texelFetch(uTexture, ivec3(q, 1), 0).xzyw);
+    VEC4 t3 = VEC4(texelFetch(uTexture, ivec3(q, 3), 0).xzyw);
+    write_shared_4x4(lc, t0, t1, t2, t3);
+}
+
+void load_tile_mixed(ivec2 base_coord, ivec2 lc, uint mask1, uint mask2, uint mask3, int bx0, int by0)
+{
+    ivec2 c = base_coord + lc;
+    ivec2 q = ivec2(c.y >> 1, c.x >> 1);
+    uint bit_mask = 1u << (uint((q.x >> 4) != bx0) | (uint((q.y >> 4) != by0) << 1));
+    VEC4 t0 = VEC4(texelFetch(uTexture, ivec3(q, 0), 0).xzyw);
+    VEC4 t1 = ((mask2 & bit_mask) != 0u) ? VEC4(texelFetch(uTexture, ivec3(q, 2), 0).xzyw) : VEC4(0.0);
+    VEC4 t2 = ((mask1 & bit_mask) != 0u) ? VEC4(texelFetch(uTexture, ivec3(q, 1), 0).xzyw) : VEC4(0.0);
+    VEC4 t3 = ((mask3 & bit_mask) != 0u) ? VEC4(texelFetch(uTexture, ivec3(q, 3), 0).xzyw) : VEC4(0.0);
+    write_shared_4x4(lc, t0, t1, t2, t3);
+}
+
+ivec2 load_apron_coord()
+{
+    if (local_index < 20u)
+        return ivec2(BLOCK_SIZE_HALF + 2 * int(local_index & 1u), 2 * int(local_index >> 1));
+    uint vi = local_index - 32u;
+    return ivec2(2 * int(vi >> 1), BLOCK_SIZE_HALF + 2 * int(vi & 1u));
+}
+
+bool load_image_with_apron()
+{
+    ivec2 base_coord = ivec2(gl_WorkGroupID.xy) * ivec2(BLOCK_SIZE_HALF) - APRON_HALF;
+
+    int bx0 = 0, by0 = 0;
+    uint mask1 = 0xfu, mask2 = 0xfu, mask3 = 0xfu;
+    if (!StaticLLOnly && MaskCheck)
+    {
+        int oy_min = max(base_coord.x, 0);
+        int oy_max = min(base_coord.x + 19, resolution.x - 1);
+        int ox_min = max(base_coord.y, 0);
+        int ox_max = min(base_coord.y + 19, resolution.y - 1);
+        bx0 = ox_min >> 5;
+        int bx1 = ox_max >> 5;
+        by0 = oy_min >> 5;
+        int by1 = oy_max >> 5;
+
+        if (SubgroupBallotMask || gl_SubgroupSize >= 12u)
+        {
+            uint lid = gl_SubgroupInvocationID;
+            bool active_blk = false;
+            if (lid < 12u)
+            {
+                int band = int(lid >> 2);
+                int corner = int(lid & 3u);
+                int cx = ((corner & 1) == 0) ? bx0 : bx1;
+                int cy = ((corner & 2) == 0) ? by0 : by1;
+                active_blk = payload_offsets.data[block_offset_32x32 + band * band_stride_32x32 + cy * block_stride_32x32 + cx] != ~0u;
+            }
+            uint all_masks = subgroupBallot(active_blk).x;
+            mask1 = all_masks & 0xfu;
+            mask2 = (all_masks >> 4) & 0xfu;
+            mask3 = (all_masks >> 8) & 0xfu;
+        }
+        else
+        {
+            mask1 = compute_band_mask_scalar(1, bx0, bx1, by0, by1);
+            mask2 = compute_band_mask_scalar(2, bx0, bx1, by0, by1);
+            mask3 = compute_band_mask_scalar(3, bx0, bx1, by0, by1);
+        }
+    }
+
+    bool wg_ll_only = StaticLLOnly || (DynamicLLOnly && MaskCheck && (mask1 | mask2 | mask3) == 0u);
+    bool wg_interior = base_coord.x >= 0 && base_coord.x + 19 < resolution.x &&
+                       base_coord.y >= 0 && base_coord.y + 19 < resolution.y;
+    ivec2 local_coord0 = 2 * unswizzle8x8(local_index);
+    bool has_apron = (local_index < 20u) || ((local_index - 32u) < 16u);
+
+    if (wg_interior)
+    {
+        if (wg_ll_only || (MaskCheck && (mask1 | mask2 | mask3) == 0u))
+        {
+            ivec2 c0 = base_coord + local_coord0;
+            VEC4 t0 = VEC4(texelFetch(uTexture, ivec3(c0.y >> 1, c0.x >> 1, 0), 0).xzyw);
+            ivec2 ac = ivec2(0);
+            VEC4 ta = VEC4(0.0);
+            if (has_apron)
+            {
+                ac = load_apron_coord();
+                ivec2 ca = base_coord + ac;
+                ta = VEC4(texelFetch(uTexture, ivec3(ca.y >> 1, ca.x >> 1, 0), 0).xzyw);
+            }
+            if (wg_ll_only)
+            {
+                write_shared_4x4_ll(local_coord0, t0);
+                if (has_apron)
+                    write_shared_4x4_ll(ac, ta);
+            }
+            else
+            {
+                write_shared_4x4(local_coord0, t0, VEC4(0.0), VEC4(0.0), VEC4(0.0));
+                if (has_apron)
+                    write_shared_4x4(ac, ta, VEC4(0.0), VEC4(0.0), VEC4(0.0));
+            }
+        }
+        else if (!MaskCheck || (mask1 & mask2 & mask3) == 0xfu)
+        {
+            load_tile_all(base_coord, local_coord0);
+            if (has_apron)
+                load_tile_all(base_coord, load_apron_coord());
+        }
+        else
+        {
+            load_tile_mixed(base_coord, local_coord0, mask1, mask2, mask3, bx0, by0);
+            if (has_apron)
+                load_tile_mixed(base_coord, load_apron_coord(), mask1, mask2, mask3, bx0, by0);
+        }
+    }
+    else
+    {
+        [[dont_unroll]]
+        for (int pass = 0; pass < 2; pass++)
+        {
+            if (pass == 1 && !has_apron)
+                continue;
+            ivec2 lc = (pass == 0) ? local_coord0 : load_apron_coord();
+            ivec2 c = base_coord + lc;
+            if (wg_ll_only)
+            {
+                VEC4 t0;
+                if (c.x >= 0 && c.x <= resolution.x - 2 && c.y >= 0 && c.y <= resolution.y - 2)
+                {
+                    ivec2 q = ivec2(c.y >> 1, c.x >> 1);
+                    t0 = VEC4(texelFetch(uTexture, ivec3(q, 0), 0).xzyw);
+                }
+                else
+                {
+                    t0 = fetch_quad_edge_oob(c, true, true, 0, 0xfu);
+                }
+                write_shared_4x4_ll(lc, t0);
+            }
+            else
+            {
+                if (c.x >= 0 && c.x <= resolution.x - 2 && c.y >= 0 && c.y <= resolution.y - 2)
+                {
+                    if (!MaskCheck)
+                        load_tile_all(base_coord, lc);
+                    else
+                        load_tile_mixed(base_coord, lc, mask1, mask2, mask3, bx0, by0);
+                }
+                else
+                {
+                    VEC4 t0 = fetch_quad_edge_oob(c, true,  true,  0, 0xfu);
+                    VEC4 t1 = fetch_quad_edge_oob(c, false, true,  2, mask2);
+                    VEC4 t2 = fetch_quad_edge_oob(c, true,  false, 1, mask1);
+                    VEC4 t3 = fetch_quad_edge_oob(c, false, false, 3, mask3);
+                    write_shared_4x4(lc, t0, t1, t2, t3);
+                }
+            }
+        }
+    }
+
+    barrier();
+    return wg_ll_only;
+}
+#else
+vec2 generate_mirror_uv(ivec2 coord, bool even_x, bool even_y)
+{
+    coord -= ivec2(band(bvec2(even_x, even_y), lessThan(coord, ivec2(0))));
+    coord += 1;
+    coord += ivec2(band(bvec2(!even_x, !even_y), greaterThanEqual(coord, resolution)));
+    vec2 uv = vec2(coord) * inv_resolution;
+    return uv.yx; // Transpose on load.
+}
+
+bool load_image_with_apron()
 {
     ivec2 base_coord = ivec2(gl_WorkGroupID.xy) * ivec2(BLOCK_SIZE_HALF) - APRON_HALF;
     ivec2 local_coord0 = 2 * unswizzle8x8(local_index);
@@ -78,7 +360,9 @@ void load_image_with_apron()
     }
 
     barrier();
+    return false;
 }
+#endif
 
 void inverse_transform8x2()
 {
@@ -156,13 +440,9 @@ void inverse_transform4x2(bool active_lane, int y_offset)
             values[i] -= BETA * (values[i - 1] + values[i + 1]);
         for (int i = 5; i < PADDED_SIZE - 4; i += 2)
             values[i] -= ALPHA * (values[i - 1] + values[i + 1]);
-    }
 
-    // Avoid WAR hazard.
-    barrier();
-
-    if (active_lane)
-    {
+        // Apron source rows and transposed destination rows are disjoint. The
+        // main transform's barrier already finished reads of these columns.
         for (int i = APRON_HALF; i < PADDED_SIZE_HALF - APRON_HALF; i++)
         {
             VEC2 a = values[2 * i + 0];
@@ -180,27 +460,142 @@ void inverse_transform4x2(bool active_lane, int y_offset)
     }
 }
 
+#if PACKED_INPUT
+void inverse_transform8x2_ll()
+{
+    FLOAT ev[7]; // even indices 2, 4, 6, 8, 10, 12, 14
+    FLOAT od[6]; // odd indices  3, 5, 7, 9, 11, 13
+
+    ivec2 local_coord = ivec2(8 * (local_index % 4u), local_index / 4u);
+
+    for (int k = 0; k < 7; k++)
+        ev[k] = load_shared(local_coord.y, local_coord.x + 2 * k + 2).x * K;
+
+    // Step 1 (DELTA) is a no-op because all HF samples are zero.
+    for (int k = 0; k < 6; k++)
+        od[k] = -GAMMA * (ev[k] + ev[k + 1]);
+    for (int k = 0; k < 5; k++)
+        ev[k + 1] -= BETA * (od[k] + od[k + 1]);
+    for (int k = 0; k < 4; k++)
+        od[k + 1] -= ALPHA * (ev[k + 1] + ev[k + 2]);
+
+    barrier();
+
+    for (int k = 0; k < 4; k++)
+    {
+        int y_coord = (local_coord.x >> 1) + k;
+        store_shared(y_coord, 2 * local_coord.y + 0, VEC2(ev[k + 1], od[k + 1]));
+    }
+}
+
+void inverse_transform4x2_ll(bool active_lane, int y_offset)
+{
+    FLOAT ev[5]; // even indices 2, 4, 6, 8, 10
+    FLOAT od[4]; // odd indices  3, 5, 7, 9
+
+    ivec2 local_coord = ivec2(4 * (local_index % 8u), local_index / 8u + y_offset);
+
+    if (active_lane)
+    {
+        for (int k = 0; k < 5; k++)
+            ev[k] = load_shared(local_coord.y, local_coord.x + 2 * k + 2).x * K;
+
+        for (int k = 0; k < 4; k++)
+            od[k] = -GAMMA * (ev[k] + ev[k + 1]);
+        for (int k = 0; k < 3; k++)
+            ev[k + 1] -= BETA * (od[k] + od[k + 1]);
+        for (int k = 0; k < 2; k++)
+            od[k + 1] -= ALPHA * (ev[k + 1] + ev[k + 2]);
+
+        for (int k = 0; k < 2; k++)
+        {
+            int y_coord = (local_coord.x >> 1) + k;
+            store_shared(y_coord, 2 * local_coord.y + 0, VEC2(ev[k + 1], od[k + 1]));
+        }
+    }
+}
+
+void inverse_transform8x2_vert_ll()
+{
+    VEC2 ev[7]; // even indices 2, 4, 6, 8, 10, 12, 14
+    VEC2 od[6]; // odd indices  3, 5, 7, 9, 11, 13
+
+    ivec2 local_coord = ivec2(8 * (local_index % 4u), local_index / 4u);
+
+    for (int k = 0; k < 7; k++)
+        ev[k] = load_shared(local_coord.y, local_coord.x + 2 * k + 2) * K;
+
+    for (int k = 0; k < 6; k++)
+        od[k] = -GAMMA * (ev[k] + ev[k + 1]);
+    for (int k = 0; k < 5; k++)
+        ev[k + 1] -= BETA * (od[k] + od[k + 1]);
+    for (int k = 0; k < 4; k++)
+        od[k + 1] -= ALPHA * (ev[k + 1] + ev[k + 2]);
+
+    barrier();
+
+    for (int k = 0; k < 4; k++)
+    {
+        VEC2 a = ev[k + 1];
+        VEC2 b = od[k + 1];
+
+        VEC2 t0 = VEC2(a.x, b.x);
+        VEC2 t1 = VEC2(a.y, b.y);
+
+        int y_coord = (local_coord.x >> 1) + k;
+        store_shared(y_coord, 2 * local_coord.y + 0, t0);
+        store_shared(y_coord, 2 * local_coord.y + 1, t1);
+    }
+}
+#endif
+
 void main()
 {
     local_index = gl_LocalInvocationIndex;
 
-    load_image_with_apron();
+    bool wg_ll_only = load_image_with_apron();
 
-    // Horizontal transform.
-    inverse_transform8x2();
+#if PACKED_INPUT
+    if (wg_ll_only)
+    {
+        inverse_transform8x2_ll();
+        inverse_transform4x2_ll(local_index < 32, BLOCK_SIZE_HALF);
+    }
+    else
+#endif
+    {
+        // Horizontal transform.
+        inverse_transform8x2();
 
-    // Also need to transform the apron.
-    inverse_transform4x2(local_index < 32, BLOCK_SIZE_HALF);
+        // Also need to transform the apron.
+        inverse_transform4x2(local_index < 32, BLOCK_SIZE_HALF);
+    }
 
     barrier();
 
     // Vertical transform.
-    inverse_transform8x2();
+#if PACKED_INPUT
+    if (wg_ll_only)
+        inverse_transform8x2_vert_ll();
+    else
+#endif
+        inverse_transform8x2();
 
     barrier();
 
     ivec2 local_coord = unswizzle8x8(local_index);
 
+#if PACKED_OUTPUT
+    for (int qy = local_coord.y; qy < BLOCK_SIZE_HALF; qy += 8)
+    {
+        for (int qx = local_coord.x; qx < BLOCK_SIZE_HALF; qx += 8)
+        {
+            VEC2 row0 = load_shared(qx, 2 * qy + 0);
+            VEC2 row1 = load_shared(qx, 2 * qy + 1);
+            imageStore(uOutput, ivec2(qx, qy) + BLOCK_SIZE_HALF * ivec2(gl_WorkGroupID.yx), vec4(row0, row1));
+        }
+    }
+#else
     for (int y = local_coord.y; y < BLOCK_SIZE_HALF; y += 8)
     {
         for (int x = local_coord.x; x < BLOCK_SIZE; x += 8)
@@ -214,4 +609,5 @@ void main()
             imageStore(uOutput, ivec2(2 * y + 1, x) + BLOCK_SIZE * ivec2(gl_WorkGroupID.yx), v.yyyy);
         }
     }
+#endif
 }

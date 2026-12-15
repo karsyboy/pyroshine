@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mika Cohen <mjc@kernel.org>
+Date: Sun, 22 Nov 2026 22:08:05 -0700
+Subject: [PATCH] Allow reusing Vulkan decode target views
+
+Add pyrowave_decode_target, pyrowave_decode_target_create, pyrowave_decode_target_destroy, and pyrowave_decoder_decode_target so callers recording into an external Vulkan command buffer can wrap an output plane set once and reuse its image views across frames.
+
+Exports the new symbols in pyrowave-shared.def and updates pyrowave_c_interop_test.cpp to exercise reused targets across two frames.
+---
+ pyrowave-shared.def         |  3 ++
+ pyrowave.h                  | 13 ++++++
+ pyrowave_c.cpp              | 79 +++++++++++++++++++++++++++++++++----
+ pyrowave_c_interop_test.cpp | 32 +++++++++++----
+ 4 files changed, 112 insertions(+), 15 deletions(-)
+
+diff --git a/pyrowave-shared.def b/pyrowave-shared.def
+index 47a6fd7..b8ae6a1 100644
+--- a/pyrowave-shared.def
++++ b/pyrowave-shared.def
+@@ -47,6 +47,9 @@ EXPORTS
+ 	pyrowave_decoder_decode_is_ready
+ 	pyrowave_decoder_decode_is_ready_with_sideband
+ 	pyrowave_decoder_decode_gpu_buffer
++	pyrowave_decode_target_create
++	pyrowave_decode_target_destroy
++	pyrowave_decoder_decode_target
+ 	pyrowave_decoder_decode_cpu_buffer_synchronous
+ 	pyrowave_decoder_decode_cpu_buffer_async
+ 	pyrowave_decoder_decode_cpu_buffer_complete
+diff --git a/pyrowave.h b/pyrowave.h
+index 8b0e779..7708e36 100644
+--- a/pyrowave.h
++++ b/pyrowave.h
+@@ -68,6 +68,7 @@ typedef struct pyrowave_decoder_opaque *pyrowave_decoder;
+ typedef struct pyrowave_device_opaque *pyrowave_device;
+ typedef struct pyrowave_sync_object_opaque *pyrowave_sync_object;
+ typedef struct pyrowave_image_opaque *pyrowave_image;
++typedef struct pyrowave_decode_target_opaque *pyrowave_decode_target;
+ 
+ // Used to dynamically detect any API/ABI incompatibility.
+ // This entry point is stable.
+@@ -744,6 +745,18 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
+                                    const pyrowave_gpu_sync_operation *release,
+                                    const pyrowave_gpu_buffers *buffers);
+ 
++// Wrap an output plane set once so its Vulkan image views can be reused across frames.
++// A command buffer must be set on pyrowave_device when calling pyrowave_decoder_decode_target(),
++// with the same external synchronization requirements as pyrowave_decoder_decode_gpu_buffer().
++// The underlying images must remain alive until the target is destroyed and GPU work has completed.
++// Use the target only with the decoder that created it, and destroy it before the decoder and device.
++PYROWAVE_PUBLIC_API pyrowave_result
++pyrowave_decode_target_create(pyrowave_decoder decoder, const pyrowave_gpu_buffers *buffers,
++                              pyrowave_decode_target *target);
++PYROWAVE_PUBLIC_API void pyrowave_decode_target_destroy(pyrowave_decode_target target);
++PYROWAVE_PUBLIC_API pyrowave_result
++pyrowave_decoder_decode_target(pyrowave_decoder decoder, pyrowave_decode_target target);
++
+ // A command buffer must not be set on pyrowave_device.
+ PYROWAVE_PUBLIC_API pyrowave_result
+ pyrowave_decoder_decode_cpu_buffer_synchronous(pyrowave_decoder decoder, const pyrowave_cpu_buffer *buffers);
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+index 79afa2e..1e94df3 100644
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -2031,11 +2031,58 @@ bool pyrowave_decoder_decode_is_ready_with_sideband(pyrowave_decoder decoder, bo
+ 	                                        active_block_mask, word_count);
+ }
+ 
++struct pyrowave_decode_target_opaque
++{
++	Device *device = nullptr;
++	pyrowave_decoder decoder = nullptr;
++	WrappedViewBuffers views;
++};
++
++static VkImageUsageFlags decode_target_usage(pyrowave_decoder decoder)
++{
++	return decoder->fragment_path ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_STORAGE_BIT;
++}
++
+ pyrowave_result
+-pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
+-                                   const pyrowave_gpu_sync_operation *acquire,
+-                                   const pyrowave_gpu_sync_operation *release,
+-                                   const pyrowave_gpu_buffers *buffers)
++pyrowave_decode_target_create(pyrowave_decoder decoder, const pyrowave_gpu_buffers *buffers,
++                              pyrowave_decode_target *target)
++{
++	Util::set_thread_logging_interface(&null_logger);
++	if (!decoder || !buffers || !target)
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++
++	*target = nullptr;
++	auto *prepared = new pyrowave_decode_target_opaque();
++	prepared->device = decoder->device;
++	prepared->decoder = decoder;
++	if (!prepared->views.wrap(decoder->device, buffers, decode_target_usage(decoder)))
++	{
++		delete prepared;
++		return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
++	}
++
++	*target = prepared;
++	return PYROWAVE_SUCCESS;
++}
++
++void pyrowave_decode_target_destroy(pyrowave_decode_target target)
++{
++	if (!target)
++		return;
++
++	auto *device = target->device;
++	Util::set_thread_logging_interface(&null_logger);
++	delete target;
++
++	// Pump frame contexts through so deferred image views are retired promptly.
++	device->next_frame_context();
++}
++
++static pyrowave_result decode_gpu_views(pyrowave_decoder decoder,
++                                       const pyrowave_gpu_sync_operation *acquire,
++                                       const pyrowave_gpu_sync_operation *release,
++                                       const pyrowave_gpu_buffers *buffers,
++                                       WrappedViewBuffers &views)
+ {
+ 	if (decoder->pyro_device->cmd && (acquire || release))
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+@@ -2044,13 +2091,11 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
+ 		return PYROWAVE_ERROR_NOT_IMPLEMENTED;
+ 
+ 	Util::register_thread_index(0);
+-
+ 	Util::set_thread_logging_interface(&null_logger);
+ 	auto *device = decoder->device;
+ 	device->next_frame_context();
+ 
+-	WrappedViewBuffers views = {};
+-	if (!views.wrap(device, buffers, decoder->fragment_path ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_STORAGE_BIT))
++	if (buffers && !views.wrap(device, buffers, decode_target_usage(decoder)))
+ 		return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+ 	views.range_scale = decoder->ycbcr_scaling_factor;
+ 
+@@ -2122,6 +2167,26 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
+ 	return PYROWAVE_SUCCESS;
+ }
+ 
++pyrowave_result
++pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
++                                   const pyrowave_gpu_sync_operation *acquire,
++                                   const pyrowave_gpu_sync_operation *release,
++                                   const pyrowave_gpu_buffers *buffers)
++{
++	if (!decoder || !buffers)
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++	WrappedViewBuffers views = {};
++	return decode_gpu_views(decoder, acquire, release, buffers, views);
++}
++
++pyrowave_result
++pyrowave_decoder_decode_target(pyrowave_decoder decoder, pyrowave_decode_target target)
++{
++	if (!decoder || !target || target->decoder != decoder || !decoder->pyro_device->cmd)
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++	return decode_gpu_views(decoder, nullptr, nullptr, nullptr, target->views);
++}
++
+ pyrowave_result
+ pyrowave_decoder_decode_cpu_buffer_async(pyrowave_decoder decoder, const pyrowave_cpu_buffer *buffers, int context_index)
+ {
+diff --git a/pyrowave_c_interop_test.cpp b/pyrowave_c_interop_test.cpp
+index 3f2dd2c..c952694 100644
+--- a/pyrowave_c_interop_test.cpp
++++ b/pyrowave_c_interop_test.cpp
+@@ -640,20 +640,35 @@ static void test_direct_interop()
+ 	CHECKED(pyrowave_encoder_packetize(encoder, &packet, rate_control.maximum_bitstream_size, &num_packets,
+ 		bitstream.get(), rate_control.maximum_bitstream_size));
+ 
+-	CHECKED(pyrowave_decoder_push_packet(decoder, bitstream.get() + packet.offset, packet.size));
+-	ASSERT_THAT(pyrowave_decoder_decode_is_ready(decoder, false));
+-
+ 	for (auto &plane : gpu_buffers.planes)
+ 	{
+ 		plane.image = output_image->get_image();
+ 		plane.layout = VK_IMAGE_LAYOUT_GENERAL;
+ 	}
++	pyrowave_decode_target target = nullptr;
++	CHECKED(pyrowave_decode_target_create(decoder, &gpu_buffers, &target));
++	ASSERT_THAT(pyrowave_decoder_decode_target(decoder, target) == PYROWAVE_ERROR_INVALID_ARGUMENT);
+ 
+-	cmd = device.request_command_buffer();
+-	// Redirect commands here.
+-	pyrowave_device_set_command_buffer(pyro_device, cmd->get_command_buffer());
+-	CHECKED(pyrowave_decoder_decode_gpu_buffer(decoder, nullptr, nullptr, &gpu_buffers));
+-	pyrowave_device_set_command_buffer(pyro_device, VK_NULL_HANDLE);
++	for (int frame = 0; frame < 2; frame++)
++	{
++		pyrowave_decoder_clear(decoder);
++		CHECKED(pyrowave_decoder_push_packet(decoder, bitstream.get() + packet.offset, packet.size));
++		ASSERT_THAT(pyrowave_decoder_decode_is_ready(decoder, false));
++
++		cmd = device.request_command_buffer();
++		if (frame != 0)
++			cmd->barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++			             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++		pyrowave_device_set_command_buffer(pyro_device, cmd->get_command_buffer());
++		CHECKED(pyrowave_decoder_decode_target(decoder, target));
++		pyrowave_device_set_command_buffer(pyro_device, VK_NULL_HANDLE);
++		if (frame == 0)
++		{
++			fence.reset();
++			device.submit(cmd, &fence);
++			fence->wait();
++		}
++	}
+ 
+ 	cmd->image_barrier(*output_image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+ 	                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+@@ -688,6 +703,7 @@ static void test_direct_interop()
+ 		}
+ 	}
+ 
++	pyrowave_decode_target_destroy(target);
+ 	pyrowave_encoder_destroy(encoder);
+ 	pyrowave_decoder_destroy(decoder);
+ 	pyrowave_device_destroy(pyro_device);
+-- 
+2.56.1
+
