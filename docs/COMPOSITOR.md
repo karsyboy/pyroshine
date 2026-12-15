@@ -174,9 +174,9 @@ it composites as a layer.
   cursors at pointer minus hotspot plus surface offset); the default xcursor or
   a client `wl_shm` ARGB/XRGB8888 surface. Texels are copied only when the image
   changes (surface + commit counter).
-* Notification: drawn at the window's position; a single-plane 8-bit
-  ARGB/ABGR/XRGB/XBGR DMA-BUF (XWayland normally delivers these) is read in
-  place and held with the game buffer until the encoder's reads finished; a
+* Notification: drawn at the window's position; an 8-bit
+  ARGB/ABGR/XRGB/XBGR DMA-BUF (XWayland normally delivers these) whose planes
+  share one buffer is read in place and held with the game buffer until the encoder's reads finished; a
   `wl_shm` buffer is copied like a cursor. X formats ignore the alpha byte.
 
 Each overlay must be sRGB. The exported surface must be sRGB too, or, in an

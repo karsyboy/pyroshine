@@ -14,6 +14,17 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Changed
+
+- **PyroWave encoding uses less GPU time and memory.** The encoder now does its wavelet transform and quantization in one pass, and at native resolution converts RGB to YCbCr in the same pass, including the cursor and overlay layers and 4:4:4 chroma. Scaled streams still convert in a separate pass. Rate control and packing each run as one GPU dispatch instead of dozens, skip empty blocks, and no longer clear a 16 to 32 MiB table on every frame. The bitstream format does not change. On a Radeon 760M, mjc measured 4.51 ms to 3.24 ms per frame and about 61 MiB less video memory for 4K 4:2:0 HDR from the combined passes, and 7.99 ms to 5.60 ms for 4K 4:4:4 HDR from the rate control, packing and shader work after that. The PyroWave library also gains a faster decoder for client builds and calls to reuse decode targets; the server does not use them. Contributed by [@mjc](https://github.com/mjc). Not checked on this branch: building the library, GPU tests, live streams, NVIDIA and Intel GPUs, and Pyrolight's pinned decoder.
+- **Streaming uses less CPU for encrypted video and PyroWave packets.** Video encryption uses AWS-LC and spreads large frames over the error correction threads. PyroWave frames for clients on the native protocol are copied from the encoder's buffer in one piece, so their blocks can arrive in a different order inside a frame. Contributed by [@mjc](https://github.com/mjc). Not checked on this branch: encrypted streams and Pyrolight.
+- **More AMD games skip composition.** Compressed (DCC) game buffers and overlays that keep several memory planes in one buffer now go straight to the encoder. Contributed by [@mjc](https://github.com/mjc). Not checked on this branch: AMD and NVIDIA hosts.
+- **Game Mode composition, color conversion and Vulkan Video encoding ask the GPU for high priority**, so a game that keeps the GPU busy delays them less. Drivers that refuse it, for example because the service lacks `CAP_SYS_NICE`, keep the normal priority. Contributed by [@mjc](https://github.com/mjc). Not checked on this branch: the effect on game frame rates.
+
+### Fixed
+
+- **PyroWave no longer waits for the game's other frames on AMD hosts.** Game buffers stayed imported between frames, so an encode could wait for whatever the game was drawing next; mjc measured 11 to 14 ms per frame on a host that renders on a Radeon RX 5700 XT and encodes on a Radeon 760M. Each buffer is now imported for one encode only. Contributed by [@mjc](https://github.com/mjc). Not checked on this branch: GPU tests and live streams.
+
 ## [v0.25.0-prerelease.1] - 2026-12-14
 
 ### Added

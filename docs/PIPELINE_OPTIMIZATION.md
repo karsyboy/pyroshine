@@ -121,8 +121,10 @@ record the first blocking condition with fixed counters, avoiding per-frame stri
 Each exported frame also carries that condition and its path in a copyable
 `CaptureOrigin` through `FrameStats`, which management telemetry summarizes as the
 **Home** page's **Capture path**.
-Direct export also needs a single-plane RGB buffer the encoders sample (8-bit,
-10-bit or FP16, either channel order) with a modifier their Vulkan device imports
+Direct export also needs an RGB buffer the encoders sample (8-bit, 10-bit or
+FP16, either channel order) with a modifier their Vulkan device imports; a
+modifier with several memory planes, such as AMD DCC, needs all of them in one
+buffer
 ([capture buffers](COMPOSITOR.md#ownership-and-frame-handoff)); anything else,
 such as a video player's NV12 surface, is composited (`direct_reject_format`).
 
