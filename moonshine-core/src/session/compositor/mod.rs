@@ -2603,12 +2603,22 @@ mod xwayland_tests {
 		toplevel_surface.damage_buffer(0, 0, width, height);
 		toplevel_surface.commit();
 
-		// The swapchain: an opaque-format DMA-BUF on a desynchronized subsurface.
+		// The swapchain: an opaque-format DMA-BUF on a desynchronized subsurface,
+		// with a modifier the encoders import, as a client following the
+		// compositor's DMA-BUF feedback picks. A LINEAR buffer is not one on
+		// every GPU: on an RTX 3080 it was composited for its format.
 		let node = super::find_render_node(&None).unwrap();
 		let file = std::fs::OpenOptions::new().read(true).write(true).open(node).unwrap();
+		let importable = crate::gpu::ImportableModifiers::query(&crate::gpu::capture_context(&file).unwrap());
+		let modifiers: Vec<Modifier> = importable
+			.modifiers(Fourcc::Xrgb8888 as u32)
+			.into_iter()
+			.map(Modifier::from)
+			.collect();
+		assert!(!modifiers.is_empty(), "the encoders import no XRGB8888 modifier");
 		let mut allocator = GbmAllocator::new(GbmDevice::new(file).unwrap(), GbmBufferFlags::RENDERING);
 		let buffer = allocator
-			.create_buffer(WIDTH.into(), HEIGHT.into(), Fourcc::Xrgb8888, &[Modifier::Linear])
+			.create_buffer(WIDTH.into(), HEIGHT.into(), Fourcc::Xrgb8888, &modifiers)
 			.unwrap();
 		let dmabuf = buffer.export().unwrap();
 		let params = linux_dmabuf.create_params(&qh, ());
@@ -2661,7 +2671,8 @@ mod xwayland_tests {
 		assert_eq!(
 			origins.last().map(|origin| origin.path),
 			Some(crate::session::capture::frame::CapturePath::Direct),
-			"the swapchain subsurface was not exported directly: {origins:?}"
+			"the swapchain subsurface ({:?}) was not exported directly: {origins:?}",
+			dmabuf.format()
 		);
 
 		drop((toplevel, subsurface, placeholder, pool, swapchain, params));
