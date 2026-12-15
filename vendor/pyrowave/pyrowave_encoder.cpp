@@ -5,6 +5,9 @@
 #include "buffer.hpp"
 #include "image.hpp"
 #include "math.hpp"
+#include "muglm/muglm_impl.hpp"
+#include "muglm/matrix_helper.hpp"
+#include "transforms.hpp"
 #include "pyrowave_common.hpp"
 #include <algorithm>
 #include <cmath>
@@ -53,6 +56,19 @@ struct QuantizerPushData
 	float rdo_distortion_scale;
 };
 
+struct DWTQuantPushData
+{
+	vec4 quant_resolution;
+	vec4 rdo_distortion_scale;
+	ivec4 block_offset;
+	ivec2 resolution;
+	vec2 inv_resolution;
+	ivec2 aligned_resolution;
+	ivec2 level_resolution;
+	ivec2 resolution_8x8_blocks;
+	int32_t block_stride;
+};
+
 struct BlockPackingPushData
 {
 	ivec2 resolution;
@@ -91,10 +107,13 @@ struct Encoder::Impl final : public WaveletBuffers
 	BufferHandle bucket_buffer, meta_buffer, block_stat_buffer, payload_data, quant_buffer;
 
 	bool encode(CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers);
+	bool encode_rgb(CommandBuffer &cmd, const RGBInput &rgb, const BitstreamBuffers &buffers);
 	bool encode_pre_transformed(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
 	bool encode_quant_and_coding(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
 
 	bool dwt(CommandBuffer &cmd, const ViewBuffers &views);
+	bool dwt_quant(CommandBuffer &cmd, const ViewBuffers &views, float quant_scale);
+	bool dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float quant_scale);
 	bool quant(CommandBuffer &cmd, float quant_scale);
 	bool analyze_rdo(CommandBuffer &cmd);
 	bool resolve_rdo(CommandBuffer &cmd, size_t target_payload_size);
@@ -602,6 +621,458 @@ bool Encoder::Impl::dwt(CommandBuffer &cmd, const ViewBuffers &views)
 
 		cmd.set_specialization_constant(0, false);
 		cmd.set_specialization_constant(1, 1.0f);
+	}
+
+	auto end_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	device->register_time_interval("GPU", std::move(start_dwt), std::move(end_dwt), "DWT");
+	cmd.set_specialization_constant_mask(0);
+	return true;
+}
+bool Encoder::Impl::dwt_quant(CommandBuffer &cmd, const ViewBuffers &views, float quant_scale)
+{
+	if (!device->supports_subgroup_size_log2(true, 3, 7))
+	{
+		LOGI("No compatible subgroup size config.\n");
+		return false;
+	}
+
+	cmd.set_program(shaders.dwt_quant[Configuration::get().get_precision()]);
+	cmd.set_subgroup_size_log2(true, 3, 7);
+	cmd.set_storage_buffer(0, 2, *meta_buffer);
+	cmd.set_storage_buffer(0, 3, *block_stat_buffer);
+	cmd.set_storage_buffer(0, 4, *payload_data);
+	cmd.set_specialization_constant_mask(0xf);
+	cmd.set_specialization_constant(0, false);
+	cmd.set_specialization_constant(1, 1.0f);
+	cmd.set_specialization_constant(2, false);
+	cmd.set_specialization_constant(3, false);
+
+	auto start_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+	for (int output_level = 0; output_level < DecompositionLevels; output_level++)
+	{
+		const bool is_coarsest = output_level == DecompositionLevels - 1;
+		const uint32_t level_width = get_level_width(output_level);
+		const uint32_t level_height = get_level_height(output_level);
+		cmd.set_specialization_constant(2, is_coarsest);
+
+		for (int c = 0; c < NumComponents; c++)
+		{
+			if (output_level == 0 && chroma == ChromaSubsampling::Chroma420 && c != 0)
+				continue;
+
+			DWTQuantPushData push = {};
+			push.level_resolution = ivec2(int(level_width), int(level_height));
+			push.resolution_8x8_blocks = ivec2(int((level_width + 7) / 8), int((level_height + 7) / 8));
+			push.block_stride = block_meta[c][output_level][1].block_stride_8x8;
+
+			for (int band = (is_coarsest ? 0 : 1); band < 4; band++)
+			{
+				float quant_res = quant_scale < 0.0f ? get_quant_resolution(output_level, c, band) : quant_scale;
+				push.quant_resolution[band] = 1.0f / decode_quant(encode_quant(1.0f / quant_res));
+				push.rdo_distortion_scale[band] = get_quant_rdo_distortion_scale(output_level, c, band) * (1.0f / 256.0f);
+				push.block_offset[band] = block_meta[c][output_level][band].block_offset_8x8;
+			}
+
+			const bool is_plane_input =
+				(output_level == 0) ||
+				(output_level == 1 && chroma == ChromaSubsampling::Chroma420 && c != 0);
+
+			if (is_plane_input)
+			{
+				push.resolution = ivec2(int(views.planes[c]->get_view_width()),
+				                        int(views.planes[c]->get_view_height()));
+				push.aligned_resolution = ivec2(aligned_width >> output_level,
+				                                aligned_height >> output_level);
+				cmd.set_texture(0, 0, *views.planes[c], *mirror_repeat_sampler);
+				cmd.set_specialization_constant(0, true);
+				cmd.set_specialization_constant(1, views.range_scale);
+			}
+			else
+			{
+				push.resolution = ivec2(int(component_ll_views[c][output_level - 1]->get_view_width()),
+				                        int(component_ll_views[c][output_level - 1]->get_view_height()));
+				push.aligned_resolution = push.resolution;
+				cmd.set_texture(0, 0, *component_ll_views[c][output_level - 1], *mirror_repeat_sampler);
+				cmd.set_specialization_constant(0, false);
+				cmd.set_specialization_constant(1, 1.0f);
+			}
+
+			push.inv_resolution.x = 1.0f / float(push.resolution.x);
+			push.inv_resolution.y = 1.0f / float(push.resolution.y);
+			cmd.push_constants(&push, 0, sizeof(push));
+
+			cmd.set_storage_texture(0, 1, *component_ll_views[c][output_level]);
+
+			PYROWAVE_BEGIN_REGION_FMT(cmd, "DWT+Quant level %u, component %u", output_level, c);
+			cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
+			PYROWAVE_END_REGION(cmd);
+		}
+
+		if (!is_coarsest)
+		{
+			cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+			            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+		}
+		else
+		{
+			cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+			            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+		}
+	}
+
+	auto end_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	device->register_time_interval("GPU", std::move(start_dwt), std::move(end_dwt), "DWT");
+	cmd.set_specialization_constant_mask(0);
+	return true;
+}
+
+bool Encoder::Impl::dwt_quant_rgb(CommandBuffer &cmd, const RGBInput &rgb, float quant_scale)
+{
+	if (!device->supports_subgroup_size_log2(true, 3, 7))
+	{
+		LOGI("No compatible subgroup size config.\n");
+		return false;
+	}
+
+	enum
+	{
+		RGB_CONTROL_CHROMA_SUBSAMPLE_BIT = 1 << 0,
+		RGB_CONTROL_PRIMARY_CONVERSION_BIT = 1 << 1,
+		RGB_CONTROL_DITHER_BIT = 1 << 2,
+		RGB_CONTROL_OVERLAY_BIT = 1 << 3,
+		RGB_CONTROL_QUANTIZE_8BIT_BIT = 1 << 4
+	};
+
+	enum
+	{
+		RGB_TRANSFER_IDENTITY = 0,
+		RGB_TRANSFER_SRGB = 1,
+		RGB_TRANSFER_PQ = 2
+	};
+
+	struct DWTQuantRGBUBO
+	{
+		vec4 gamma_space_transform[3];
+		vec4 primary_transform[3];
+		vec4 quant_resolution;
+		vec4 rdo_distortion_scale;
+		ivec4 block_offset;
+		ivec4 overlay_rect[2];
+		ivec2 resolution;
+		ivec2 aligned_resolution;
+		ivec2 level_resolution;
+		ivec2 resolution_8x8_blocks;
+		ivec2 crop_offset;
+		vec2 overlay_opacity;
+		uvec2 overlay_opaque;
+		int32_t block_stride;
+		float dither_strength;
+		float range_scale;
+		int32_t pad;
+	};
+
+	uint32_t flags = 0;
+	uint32_t eotf = RGB_TRANSFER_IDENTITY;
+	uint32_t oetf = RGB_TRANSFER_IDENTITY;
+
+	switch (rgb.input_color_space)
+	{
+	case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR:
+		if (!format_is_srgb(rgb.input->get_format()))
+			eotf = RGB_TRANSFER_SRGB;
+		break;
+	case VK_COLOR_SPACE_HDR10_ST2084_EXT:
+		eotf = RGB_TRANSFER_PQ;
+		break;
+	default:
+		break;
+	}
+
+	switch (rgb.output_color_space)
+	{
+	case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR:
+		oetf = RGB_TRANSFER_SRGB;
+		break;
+	case VK_COLOR_SPACE_HDR10_ST2084_EXT:
+		oetf = RGB_TRANSFER_PQ;
+		break;
+	default:
+		break;
+	}
+
+	if (oetf == eotf)
+	{
+		eotf = RGB_TRANSFER_IDENTITY;
+		oetf = RGB_TRANSFER_IDENTITY;
+	}
+
+	if (rgb.input_color_space != rgb.output_color_space)
+		flags |= RGB_CONTROL_PRIMARY_CONVERSION_BIT;
+	if (chroma == ChromaSubsampling::Chroma420)
+		flags |= RGB_CONTROL_CHROMA_SUBSAMPLE_BIT;
+
+	float dither_strength = 0.0f;
+	if (rgb.intermediate_plane_format == VK_FORMAT_R8_UNORM)
+	{
+		flags |= RGB_CONTROL_QUANTIZE_8BIT_BIT;
+		if (!rgb.skip_dither)
+		{
+			flags |= RGB_CONTROL_DITHER_BIT;
+			dither_strength = 1.0f / 255.0f;
+		}
+	}
+
+	ivec4 overlay_rect[2] = {};
+	vec2 overlay_opacity = vec2(0.0f);
+	uvec2 overlay_opaque = uvec2(0u);
+	for (unsigned i = 0; i < 2; i++)
+	{
+		if (!rgb.overlays[i].view)
+			continue;
+		flags |= RGB_CONTROL_OVERLAY_BIT;
+		overlay_rect[i] = ivec4(rgb.overlays[i].offset.x, rgb.overlays[i].offset.y,
+		                        int(rgb.overlays[i].view->get_view_width()),
+		                        int(rgb.overlays[i].view->get_view_height()));
+		overlay_opacity[i] = rgb.overlays[i].opacity;
+		overlay_opaque[i] = rgb.overlays[i].opaque ? 1u : 0u;
+	}
+
+	auto start_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+	// Level 0 Y: fused 1:1 RGB -> YCbCr -> DWT L0 Y -> Quant HL0/LH0/HH0 + LL0 + Cb/Cr.
+	cmd.set_program(shaders.dwt_quant_rgb[Configuration::get().get_precision()]);
+	cmd.set_subgroup_size_log2(true, 3, 7);
+	cmd.set_specialization_constant_mask(0xf);
+	cmd.set_specialization_constant(0, flags);
+	cmd.set_specialization_constant(1, eotf);
+	cmd.set_specialization_constant(2, oetf);
+	cmd.set_specialization_constant(3, false);
+
+	cmd.set_texture(0, 0, *rgb.input);
+	cmd.set_storage_texture(0, 1, *component_ll_views[0][0]);
+	cmd.set_storage_buffer(0, 2, *meta_buffer);
+	cmd.set_storage_buffer(0, 3, *block_stat_buffer);
+	cmd.set_storage_buffer(0, 4, *payload_data);
+	cmd.set_unorm_storage_texture(0, 5, *rgb.chroma_views[0]);
+	cmd.set_unorm_storage_texture(0, 6, *rgb.chroma_views[1]);
+	cmd.set_texture(0, 7, rgb.overlays[0].view ? *rgb.overlays[0].view : *rgb.input);
+	cmd.set_texture(0, 8, rgb.overlays[1].view ? *rgb.overlays[1].view : *rgb.input);
+
+	auto *ubo = cmd.allocate_typed_constant_data<DWTQuantRGBUBO>(0, 9, 1);
+	*ubo = {};
+
+	vec3 cr_row, y_row, cb_row;
+	if (rgb.output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT)
+	{
+		cr_row = vec3(0.5f, -0.459786f, -0.0402143f);
+		y_row = vec3(0.2627f, 0.678f, 0.0593f);
+		cb_row = vec3(-0.13963f, -0.36037f, 0.5f);
+	}
+	else
+	{
+		cr_row = vec3(0.5f, -0.454153f, -0.0458471f);
+		y_row = vec3(0.2126f, 0.7152f, 0.0722f);
+		cb_row = vec3(-0.114572f, -0.385428f, 0.5f);
+	}
+
+	float luma_scale = 1.0f, luma_offset = 0.0f, chroma_scale = 1.0f;
+	if (rgb.ycbcr_range == VK_SAMPLER_YCBCR_RANGE_ITU_NARROW)
+	{
+		float code_unit = float(1u << (rgb.ycbcr_range_bit_depth - 8u)) /
+		                  float((1u << rgb.ycbcr_range_bit_depth) - 1u);
+		luma_scale = 219.0f * code_unit;
+		luma_offset = 16.0f * code_unit;
+		chroma_scale = 224.0f * code_unit;
+	}
+
+	ubo->gamma_space_transform[0] = vec4(cr_row * chroma_scale, rgb.ycbcr_chroma_midpoint);
+	ubo->gamma_space_transform[1] = vec4(y_row * luma_scale, luma_offset);
+	ubo->gamma_space_transform[2] = vec4(cb_row * chroma_scale, rgb.ycbcr_chroma_midpoint);
+
+	if (rgb.input_color_space != rgb.output_color_space)
+	{
+		const Primaries bt709 = {
+			{ 0.640f, 0.330f },
+			{ 0.300f, 0.600f },
+			{ 0.150f, 0.060f },
+			{ 0.3127f, 0.3290f },
+		};
+		const Primaries bt2020 = {
+			{ 0.708f, 0.292f },
+			{ 0.170f, 0.797f },
+			{ 0.131f, 0.046f },
+			{ 0.3127f, 0.3290f },
+		};
+
+		auto &output_primaries = rgb.output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? bt2020 : bt709;
+		auto &input_primaries = rgb.input_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? bt2020 : bt709;
+		mat3 conv = inverse(compute_xyz_matrix(output_primaries)) * compute_xyz_matrix(input_primaries);
+
+		float sdr_scale = 1.0f;
+		if (rgb.input_color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+			sdr_scale = 203.0f;
+		else if (rgb.input_color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT)
+			sdr_scale = 80.0f;
+
+		if (rgb.output_color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT)
+			sdr_scale /= 80.0f;
+		else if (rgb.output_color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+			sdr_scale /= 203.0f;
+
+		ubo->primary_transform[0] = vec4(sdr_scale * conv[0], 0.0f);
+		ubo->primary_transform[1] = vec4(sdr_scale * conv[1], 0.0f);
+		ubo->primary_transform[2] = vec4(sdr_scale * conv[2], 0.0f);
+	}
+
+	const uint32_t l0_width = get_level_width(0);
+	const uint32_t l0_height = get_level_height(0);
+	ubo->resolution = ivec2(width, height);
+	ubo->aligned_resolution = ivec2(aligned_width, aligned_height);
+	ubo->level_resolution = ivec2(int(l0_width), int(l0_height));
+	ubo->resolution_8x8_blocks = ivec2(int((l0_width + 7) / 8), int((l0_height + 7) / 8));
+	ubo->crop_offset = ivec2(rgb.crop_offset.x, rgb.crop_offset.y);
+	ubo->overlay_rect[0] = overlay_rect[0];
+	ubo->overlay_rect[1] = overlay_rect[1];
+	ubo->overlay_opacity = overlay_opacity;
+	ubo->overlay_opaque = overlay_opaque;
+	ubo->block_stride = block_meta[0][0][1].block_stride_8x8;
+	ubo->dither_strength = dither_strength;
+	ubo->range_scale = rgb.range_scale;
+
+	for (int band = 1; band < 4; band++)
+	{
+		float quant_res = quant_scale < 0.0f ? get_quant_resolution(0, 0, band) : quant_scale;
+		ubo->quant_resolution[band] = 1.0f / decode_quant(encode_quant(1.0f / quant_res));
+		ubo->rdo_distortion_scale[band] = get_quant_rdo_distortion_scale(0, 0, band) * (1.0f / 256.0f);
+		ubo->block_offset[band] = block_meta[0][0][band].block_offset_8x8;
+	}
+
+	PYROWAVE_BEGIN_REGION(cmd, "DWT+Quant level 0 Y (RGB fused)");
+	cmd.dispatch((aligned_width + 31) / 32, (aligned_height + 31) / 32, 1);
+	PYROWAVE_END_REGION(cmd);
+
+	// Transition written chroma planes for sampling and synchronize LL0.
+	for (int i = 0; i < 2; i++)
+	{
+		cmd.image_barrier(*rgb.chroma_images[i],
+		                  VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
+		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+	}
+	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+	// Remaining passes use standard dwt_quant.
+	cmd.set_program(shaders.dwt_quant[Configuration::get().get_precision()]);
+	cmd.set_subgroup_size_log2(true, 3, 7);
+	cmd.set_storage_buffer(0, 2, *meta_buffer);
+	cmd.set_storage_buffer(0, 3, *block_stat_buffer);
+	cmd.set_storage_buffer(0, 4, *payload_data);
+	cmd.set_specialization_constant_mask(0xf);
+	cmd.set_specialization_constant(3, false);
+
+	// For 4:4:4, Cb and Cr also need Level 0 DWT+Quant from chroma_views[0..1].
+	if (chroma == ChromaSubsampling::Chroma444)
+	{
+		cmd.set_specialization_constant(2, false);
+		for (int c = 1; c < NumComponents; c++)
+		{
+			DWTQuantPushData push = {};
+			push.level_resolution = ivec2(int(l0_width), int(l0_height));
+			push.resolution_8x8_blocks = ivec2(int((l0_width + 7) / 8), int((l0_height + 7) / 8));
+			push.block_stride = block_meta[c][0][1].block_stride_8x8;
+			for (int band = 1; band < 4; band++)
+			{
+				float quant_res = quant_scale < 0.0f ? get_quant_resolution(0, c, band) : quant_scale;
+				push.quant_resolution[band] = 1.0f / decode_quant(encode_quant(1.0f / quant_res));
+				push.rdo_distortion_scale[band] = get_quant_rdo_distortion_scale(0, c, band) * (1.0f / 256.0f);
+				push.block_offset[band] = block_meta[c][0][band].block_offset_8x8;
+			}
+			push.resolution = ivec2(int(rgb.chroma_views[c - 1]->get_view_width()),
+			                        int(rgb.chroma_views[c - 1]->get_view_height()));
+			push.aligned_resolution = ivec2(aligned_width, aligned_height);
+			push.inv_resolution = vec2(1.0f / float(push.resolution.x), 1.0f / float(push.resolution.y));
+			cmd.set_texture(0, 0, *rgb.chroma_views[c - 1], *mirror_repeat_sampler);
+			cmd.set_specialization_constant(0, true);
+			cmd.set_specialization_constant(1, rgb.range_scale);
+			cmd.push_constants(&push, 0, sizeof(push));
+			cmd.set_storage_texture(0, 1, *component_ll_views[c][0]);
+
+			PYROWAVE_BEGIN_REGION_FMT(cmd, "DWT+Quant level 0, component %u", c);
+			cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
+			PYROWAVE_END_REGION(cmd);
+		}
+		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+	}
+
+	// Levels 1..DecompositionLevels-1.
+	for (int output_level = 1; output_level < DecompositionLevels; output_level++)
+	{
+		const bool is_coarsest = output_level == DecompositionLevels - 1;
+		const uint32_t level_width = get_level_width(output_level);
+		const uint32_t level_height = get_level_height(output_level);
+		cmd.set_specialization_constant(2, is_coarsest);
+
+		for (int c = 0; c < NumComponents; c++)
+		{
+			DWTQuantPushData push = {};
+			push.level_resolution = ivec2(int(level_width), int(level_height));
+			push.resolution_8x8_blocks = ivec2(int((level_width + 7) / 8), int((level_height + 7) / 8));
+			push.block_stride = block_meta[c][output_level][1].block_stride_8x8;
+
+			for (int band = (is_coarsest ? 0 : 1); band < 4; band++)
+			{
+				float quant_res = quant_scale < 0.0f ? get_quant_resolution(output_level, c, band) : quant_scale;
+				push.quant_resolution[band] = 1.0f / decode_quant(encode_quant(1.0f / quant_res));
+				push.rdo_distortion_scale[band] = get_quant_rdo_distortion_scale(output_level, c, band) * (1.0f / 256.0f);
+				push.block_offset[band] = block_meta[c][output_level][band].block_offset_8x8;
+			}
+
+			const bool is_chroma_plane_input =
+				(output_level == 1 && chroma == ChromaSubsampling::Chroma420 && c != 0);
+
+			if (is_chroma_plane_input)
+			{
+				push.resolution = ivec2(int(rgb.chroma_views[c - 1]->get_view_width()),
+				                        int(rgb.chroma_views[c - 1]->get_view_height()));
+				push.aligned_resolution = ivec2(aligned_width >> output_level,
+				                                aligned_height >> output_level);
+				cmd.set_texture(0, 0, *rgb.chroma_views[c - 1], *mirror_repeat_sampler);
+				cmd.set_specialization_constant(0, true);
+				cmd.set_specialization_constant(1, rgb.range_scale);
+			}
+			else
+			{
+				push.resolution = ivec2(int(component_ll_views[c][output_level - 1]->get_view_width()),
+				                        int(component_ll_views[c][output_level - 1]->get_view_height()));
+				push.aligned_resolution = push.resolution;
+				cmd.set_texture(0, 0, *component_ll_views[c][output_level - 1], *mirror_repeat_sampler);
+				cmd.set_specialization_constant(0, false);
+				cmd.set_specialization_constant(1, 1.0f);
+			}
+
+			push.inv_resolution.x = 1.0f / float(push.resolution.x);
+			push.inv_resolution.y = 1.0f / float(push.resolution.y);
+			cmd.push_constants(&push, 0, sizeof(push));
+			cmd.set_storage_texture(0, 1, *component_ll_views[c][output_level]);
+
+			PYROWAVE_BEGIN_REGION_FMT(cmd, "DWT+Quant level %u, component %u", output_level, c);
+			cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
+			PYROWAVE_END_REGION(cmd);
+		}
+
+		if (!is_coarsest)
+		{
+			cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+			            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+		}
+		else
+		{
+			cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+			            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+		}
 	}
 
 	auto end_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -1221,17 +1692,97 @@ bool Encoder::Impl::encode(CommandBuffer &cmd, const ViewBuffers &views, const B
 	cmd.fill_buffer(*bucket_buffer, 0);
 	cmd.fill_buffer(*quant_buffer, 0);
 
-	cmd.enable_subgroup_size_control(true);
-	if (!dwt(cmd, views))
-		return false;
-	cmd.enable_subgroup_size_control(false);
-
-	// Don't need to read the payload offset counter until quantizer.
+	// Fused DWT+Quant atomically allocates from payload_data.counter.
 	cmd.barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
-	return encode_quant_and_coding(cmd, buffers, -1.0f);
+	cmd.enable_subgroup_size_control(true);
+	if (!dwt_quant(cmd, views, -1.0f))
+	{
+		cmd.enable_subgroup_size_control(false);
+		return false;
+	}
+
+	if (!analyze_rdo(cmd))
+	{
+		cmd.enable_subgroup_size_control(false);
+		return false;
+	}
+
+	if (!resolve_rdo(cmd, buffers.target_size))
+	{
+		cmd.enable_subgroup_size_control(false);
+		return false;
+	}
+
+	if (!block_packing(cmd, buffers, -1.0f))
+	{
+		cmd.enable_subgroup_size_control(false);
+		return false;
+	}
+
+	cmd.enable_subgroup_size_control(false);
+	return true;
+}
+
+bool Encoder::Impl::encode_rgb(CommandBuffer &cmd, const RGBInput &rgb, const BitstreamBuffers &buffers)
+{
+	sequence_count = (sequence_count + 1) & SequenceCountMask;
+
+	cmd.image_barrier(*wavelet_img_high_res, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+	                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+	                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+	if (wavelet_img_low_res)
+	{
+		cmd.image_barrier(*wavelet_img_low_res, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+	}
+
+	for (int i = 0; i < 2; i++)
+	{
+		cmd.image_barrier(*rgb.chroma_images[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+	}
+
+	cmd.fill_buffer(*payload_data, 0, 0, 2 * sizeof(uint32_t));
+	cmd.fill_buffer(*bucket_buffer, 0);
+	cmd.fill_buffer(*quant_buffer, 0);
+
+	cmd.barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+	cmd.enable_subgroup_size_control(true);
+	if (!dwt_quant_rgb(cmd, rgb, -1.0f))
+	{
+		cmd.enable_subgroup_size_control(false);
+		return false;
+	}
+
+	if (!analyze_rdo(cmd))
+	{
+		cmd.enable_subgroup_size_control(false);
+		return false;
+	}
+
+	if (!resolve_rdo(cmd, buffers.target_size))
+	{
+		cmd.enable_subgroup_size_control(false);
+		return false;
+	}
+
+	if (!block_packing(cmd, buffers, -1.0f))
+	{
+		cmd.enable_subgroup_size_control(false);
+		return false;
+	}
+
+	cmd.enable_subgroup_size_control(false);
+	return true;
 }
 
 Encoder::Encoder()
@@ -1239,7 +1790,7 @@ Encoder::Encoder()
 	impl.reset(new Impl);
 }
 
-bool Encoder::init(Device *device, int width_, int height_, ChromaSubsampling chroma_)
+bool Encoder::init(Device *device, int width_, int height_, ChromaSubsampling chroma_, bool ll_only)
 {
 	auto ops = device->get_device_features().vk11_props.subgroupSupportedOperations;
 	constexpr VkSubgroupFeatureFlags required_features =
@@ -1269,12 +1820,17 @@ bool Encoder::init(Device *device, int width_, int height_, ChromaSubsampling ch
 	    !device->supports_subgroup_size_log2(true, 6, 6))
 		return false;
 
-	return impl->init(device, width_, height_, chroma_, false);
+	return impl->init(device, width_, height_, chroma_, false, false, ll_only);
 }
 
 bool Encoder::encode(CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers)
 {
 	return impl->encode(cmd, views, buffers);
+}
+
+bool Encoder::encode_rgb(CommandBuffer &cmd, const RGBInput &rgb, const BitstreamBuffers &buffers)
+{
+	return impl->encode_rgb(cmd, rgb, buffers);
 }
 
 const Vulkan::ImageView &Encoder::get_wavelet_band(int component, int level)

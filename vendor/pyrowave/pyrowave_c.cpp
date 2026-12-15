@@ -965,7 +965,7 @@ pyrowave_encoder_create(const pyrowave_encoder_create_info *info, pyrowave_encod
 	enc->width = info->width;
 	enc->height = info->height;
 
-	if (!enc->encoder.init(&info->device->device, info->width, info->height, enc->chroma))
+	if (!enc->encoder.init(&info->device->device, info->width, info->height, enc->chroma, true))
 	{
 		delete enc;
 		return PYROWAVE_ERROR_GENERIC;
@@ -1135,7 +1135,8 @@ static pyrowave_result
 pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
                                   const pyrowave_gpu_sync_operation *acquire,
                                   const pyrowave_gpu_sync_operation *release,
-                                  const ViewBuffers &views,
+                                  const ViewBuffers *views,
+                                  const Encoder::RGBInput *rgb,
                                   const Encoder::BitstreamBuffers &bitstream_buffers,
                                   CommandBufferHandle cmd = {})
 {
@@ -1165,7 +1166,8 @@ pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
 		}
 	}
 
-	auto ret = encoder->encoder.encode(*cmd, views, bitstream_buffers);
+	bool ret = rgb ? encoder->encoder.encode_rgb(*cmd, *rgb, bitstream_buffers)
+	               : encoder->encoder.encode(*cmd, *views, bitstream_buffers);
 	if (!ret)
 	{
 		device->submit_discard(cmd);
@@ -1245,7 +1247,7 @@ pyrowave_encoder_encode_gpu(pyrowave_encoder encoder,
 	auto prep = pyrowave_encoder_prepare_encode_buffers(encoder, rate_control, bitstream_buffers);
 	if (prep != PYROWAVE_SUCCESS)
 		return prep;
-	return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, views, bitstream_buffers);
+	return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, &views, nullptr, bitstream_buffers);
 }
 
 static pyrowave_result
@@ -1353,14 +1355,40 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
 	}
 	device->next_frame_context();
 
-	if (!encoder->scaler_planes[0])
+	auto recognized_cs = [](VkColorSpaceKHR cs) {
+		return cs == VK_COLOR_SPACE_HDR10_ST2084_EXT ||
+		       cs == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
+		       cs == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+	};
+	const bool single_plane_rgb = format_ycbcr_num_planes(scaling_info->view.view_format) == 1 &&
+	                              scaling_info->view.view_format != VK_FORMAT_G8_B8R8_2PLANE_420_UNORM &&
+	                              scaling_info->view.view_format != VK_FORMAT_G16_B16R16_2PLANE_420_UNORM;
+	const VkOffset2D crop_offset = scaling_info->crop_rect ? scaling_info->crop_rect->offset : VkOffset2D{ 0, 0 };
+	const uint32_t crop_w = scaling_info->crop_rect ? scaling_info->crop_rect->extent.width : scaling_info->view.width;
+	const uint32_t crop_h = scaling_info->crop_rect ? scaling_info->crop_rect->extent.height : scaling_info->view.height;
+	const bool crop_in_bounds =
+		crop_offset.x >= 0 && crop_offset.y >= 0 &&
+		uint32_t(crop_offset.x) + crop_w <= scaling_info->view.width &&
+		uint32_t(crop_offset.y) + crop_h <= scaling_info->view.height;
+	const bool chroma_dim_ok =
+		encoder->chroma == ChromaSubsampling::Chroma444 ||
+		((encoder->width & 1) == 0 && (encoder->height & 1) == 0);
+	const bool can_fuse_rgb =
+		single_plane_rgb &&
+		recognized_cs(scaling_info->input_color_space) &&
+		recognized_cs(scaling_info->output_color_space) &&
+		scaling_info->output_color_space != VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT &&
+		crop_w == uint32_t(encoder->width) &&
+		crop_h == uint32_t(encoder->height) &&
+		crop_in_bounds &&
+		chroma_dim_ok;
+
+	if (!encoder->scaler_planes[1])
 	{
 		auto info = ImageCreateInfo::immutable_2d_image(
 			encoder->width, encoder->height, scaling_info->intermediate_plane_format);
 		info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-
-		encoder->scaler_planes[0] = encoder->device->create_image(info);
 
 		if (encoder->chroma == ChromaSubsampling::Chroma420)
 		{
@@ -1372,9 +1400,17 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
 		encoder->scaler_planes[2] = encoder->device->create_image(info);
 	}
 
-	for (auto &plane : encoder->scaler_planes)
-		if (!plane)
-			return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+	if (!can_fuse_rgb && !encoder->scaler_planes[0])
+	{
+		auto info = ImageCreateInfo::immutable_2d_image(
+			encoder->width, encoder->height, scaling_info->intermediate_plane_format);
+		info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+		encoder->scaler_planes[0] = encoder->device->create_image(info);
+	}
+
+	if (!encoder->scaler_planes[1] || !encoder->scaler_planes[2] || (!can_fuse_rgb && !encoder->scaler_planes[0]))
+		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
 
 	// Validate rate control and allocate bitstream buffers before recording
 	// scaler passes into `cmd`. `VideoScaler::rescale` writes timestamp queries
@@ -1400,6 +1436,45 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
 									   VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
 									   acquire->images[i].queue_family_index);
 		}
+	}
+
+	if (can_fuse_rgb)
+	{
+		ImageHandle wrapped_image;
+		ImageViewHandle wrapped_view;
+		if (!wrap_view(device, scaling_info->view, wrapped_image, wrapped_view, VK_IMAGE_USAGE_SAMPLED_BIT))
+		{
+			device->submit_discard(cmd);
+			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+		}
+
+		const uint32_t hdr = scaling_info->output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? 1u : 0u;
+		const uint32_t narrow = scaling_info->ycbcr_range == VK_SAMPLER_YCBCR_RANGE_ITU_NARROW ? 1u : 0u;
+		encoder->color = { hdr, hdr, hdr, narrow, 0 };
+
+		Encoder::RGBInput rgb = {};
+		rgb.input = wrapped_view.get();
+		rgb.chroma_images[0] = encoder->scaler_planes[1].get();
+		rgb.chroma_images[1] = encoder->scaler_planes[2].get();
+		rgb.chroma_views[0] = &encoder->scaler_planes[1]->get_view();
+		rgb.chroma_views[1] = &encoder->scaler_planes[2]->get_view();
+		rgb.input_color_space = scaling_info->input_color_space;
+		rgb.output_color_space = scaling_info->output_color_space;
+		rgb.ycbcr_range = scaling_info->ycbcr_range;
+		rgb.ycbcr_range_bit_depth = ycbcr_range_bit_depth;
+		rgb.ycbcr_chroma_midpoint = scaling_info->ycbcr_chroma_midpoint;
+		rgb.range_scale = encoder->ycbcr_scaling_factor;
+		rgb.intermediate_plane_format = scaling_info->intermediate_plane_format;
+		rgb.crop_offset = crop_offset;
+		rgb.skip_dither = scaling_info->skip_dither;
+		for (uint32_t i = 0; i < layer_count; i++)
+		{
+			rgb.overlays[i].view = layer_views[i];
+			rgb.overlays[i].offset = { layers[i].x, layers[i].y };
+			rgb.overlays[i].opacity = layers[i].opacity;
+			rgb.overlays[i].opaque = layers[i].opaque;
+		}
+		return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, nullptr, &rgb, bitstream_buffers, std::move(cmd));
 	}
 
 	for (int i = 0; i < 3; i++)
@@ -1522,7 +1597,7 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
 	for (int i = 0; i < 3; i++)
 		buffers.planes[i] = &encoder->scaler_planes[i]->get_view();
 	buffers.range_scale = encoder->ycbcr_scaling_factor;
-	return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, buffers, bitstream_buffers, std::move(cmd));
+	return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, &buffers, nullptr, bitstream_buffers, std::move(cmd));
 }
 
 static bool pyrowave_cpu_buffer_format_subsampled(pyrowave_cpu_buffer_format format)

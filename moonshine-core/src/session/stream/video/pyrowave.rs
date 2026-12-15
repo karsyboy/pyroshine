@@ -423,7 +423,13 @@ impl GpuTimings {
 		}
 	}
 	fn total(&self) -> Option<f64> {
-		self.stages.iter().copied().sum()
+		// DWT, Analyze, Resolve, and Packing are always emitted; Quant and
+		// scale are optional because fused encoder paths fold them into DWT.
+		let base: f64 = [self.stages[0], self.stages[2], self.stages[3], self.stages[4]]
+			.into_iter()
+			.sum::<Option<f64>>()?;
+		let optional: f64 = [self.stages[1], self.stages[5]].into_iter().flatten().sum();
+		Some(base + optional)
 	}
 }
 unsafe extern "C" fn performance_callback(userdata: *mut c_void, message: *const std::ffi::c_char) {
@@ -2259,7 +2265,14 @@ mod tests {
 			timings.record(msg);
 		}
 		assert!(timings.total().is_none());
-		for tag in ["DWT", "Quant", "Analyze", "Resolve", "Packing", "scale"] {
+		for tag in ["DWT", "Analyze", "Resolve", "Packing"] {
+			timings.record(&format!("{tag}: 0.100 ms per frame"));
+		}
+		assert!(
+			(timings.total().unwrap() - 0.4).abs() < 1e-9,
+			"fused encoder omits separate Quant and scale stages"
+		);
+		for tag in ["Quant", "scale"] {
 			timings.record(&format!("{tag}: 0.100 ms per frame"));
 		}
 		assert!((timings.total().unwrap() - 0.6).abs() < 1e-9);

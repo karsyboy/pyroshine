@@ -1,0 +1,798 @@
+#version 450
+// Copyright (c) 2025-2026 Hans-Kristian Arntzen
+// SPDX-License-Identifier: MIT
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+#include "dwt_quant_scale.h"
+#include "constants.h"
+
+layout(local_size_x = 64) in;
+
+const int CONTROL_CHROMA_SUBSAMPLE_BIT = 1 << 0;
+const int CONTROL_PRIMARY_CONVERSION_BIT = 1 << 1;
+const int CONTROL_DITHER_BIT = 1 << 2;
+const int CONTROL_OVERLAY_BIT = 1 << 3;
+const int CONTROL_QUANTIZE_8BIT_BIT = 1 << 4;
+
+layout(constant_id = 0) const int CONTROL = 0;
+layout(constant_id = 1) const int EOTF = 0;
+layout(constant_id = 2) const int OETF = 0;
+layout(constant_id = 3) const bool SkipQuantScale = false;
+
+const bool CHROMA_SUBSAMPLE = (CONTROL & CONTROL_CHROMA_SUBSAMPLE_BIT) != 0;
+const bool PRIMARY_CONVERSION = (CONTROL & CONTROL_PRIMARY_CONVERSION_BIT) != 0;
+const bool DITHER = (CONTROL & CONTROL_DITHER_BIT) != 0;
+const bool OVERLAY = (CONTROL & CONTROL_OVERLAY_BIT) != 0;
+const bool QUANTIZE_8BIT = (CONTROL & CONTROL_QUANTIZE_8BIT_BIT) != 0;
+
+const int TRANSFER_IDENTITY = 0;
+const int TRANSFER_SRGB = 1;
+const int TRANSFER_PQ = 2;
+
+layout(set = 0, binding = 0) uniform mediump texture2D uTexture;
+layout(set = 0, binding = 1) writeonly uniform mediump image2D uOutputLL;
+
+struct QuantStats
+{
+    float16_t square_error;
+    uint16_t payload_cost;
+};
+
+struct BlockMeta
+{
+    uint code_word;
+    uint offset;
+};
+
+// Fit into 64 bytes.
+struct BlockStats
+{
+    uint num_planes;
+    QuantStats errors[15];
+};
+
+layout(set = 0, binding = 2) writeonly buffer SSBOMeta
+{
+    BlockMeta meta[];
+} block_meta;
+
+layout(set = 0, binding = 3) writeonly buffer SSBOBlockStats
+{
+    BlockStats stats[];
+} block_stats;
+
+layout(set = 0, binding = 4) buffer Payloads
+{
+    layout(offset = 0) uint counter;
+    layout(offset = 8) uint8_t data[];
+} payload_data;
+
+layout(set = 0, binding = 5) writeonly uniform mediump image2D uChromaCb;
+layout(set = 0, binding = 6) writeonly uniform mediump image2D uChromaCr;
+layout(set = 0, binding = 7) uniform mediump texture2D uOverlay0;
+layout(set = 0, binding = 8) uniform mediump texture2D uOverlay1;
+
+layout(set = 0, binding = 9) uniform UBO
+{
+    layout(row_major) mat4x3 gamma_space_transform;
+    mat3 primary_transform;
+    vec4 quant_resolution;
+    vec4 rdo_distortion_scale;
+    ivec4 block_offset;
+    ivec4 overlay_rect[2];
+    ivec2 resolution;
+    ivec2 aligned_resolution;
+    ivec2 level_resolution;
+    ivec2 resolution_8x8_blocks;
+    ivec2 crop_offset;
+    vec2 overlay_opacity;
+    uvec2 overlay_opaque;
+    int block_stride;
+    float dither_strength;
+    float range_scale;
+    int _pad;
+} ubo;
+
+uint local_index;
+
+#include "dwt_common.h"
+
+#define D(x) ((x) - 0.5)
+const mediump float dither[16] = float[](
+    D(0.0625), D(0.5625), D(0.1875), D(0.6875),
+    D(0.8125), D(0.3125), D(0.9375), D(0.4375),
+    D(0.25),   D(0.75),   D(0.125),  D(0.625),
+    D(1.00),   D(0.5),    D(0.875),  D(0.375));
+#undef D
+
+mediump vec3 decode_srgb(mediump vec3 c)
+{
+    bvec3 small = lessThanEqual(c, vec3(0.0404482362771082));
+    mediump vec3 small_side = c / 12.92;
+    mediump vec3 pow_side = pow(((c + 0.055) / 1.055), vec3(2.4));
+    return clamp(mix(pow_side, small_side, small), vec3(0.0), vec3(1.0));
+}
+
+mediump vec3 encode_srgb(mediump vec3 c)
+{
+    bvec3 small = lessThanEqual(c, vec3(0.0031308));
+    mediump vec3 small_side = c * 12.92;
+    mediump vec3 pow_side = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+    return clamp(mix(pow_side, small_side, small), vec3(0.0), vec3(1.0));
+}
+
+f16vec4 blend_overlay(f16vec4 v, ivec2 input_coord, int i)
+{
+    ivec4 rect = ubo.overlay_rect[i];
+    ivec2 rel = input_coord - rect.xy;
+    if (any(lessThan(rel, ivec2(0))) || any(greaterThanEqual(rel, rect.zw)))
+        return v;
+    f16vec4 o = f16vec4(i == 0 ? texelFetch(uOverlay0, rel, 0) : texelFetch(uOverlay1, rel, 0));
+    if (ubo.overlay_opaque[i] != 0u)
+        o.a = float16_t(1.0);
+    o *= float16_t(ubo.overlay_opacity[i]);
+    v.rgb = o.rgb + v.rgb * (float16_t(1.0) - o.a);
+    return v;
+}
+
+f16vec4 apply_eotf(f16vec4 v)
+{
+    if (EOTF == TRANSFER_SRGB)
+    {
+        v.rgb = f16vec3(decode_srgb(v.rgb));
+    }
+    else if (EOTF == TRANSFER_PQ)
+    {
+        const float m1 = 0.1593017578125;
+        const float m2 = 78.84375;
+        const float c2 = 18.8515625;
+        const float c3 = 18.6875;
+        const float c1 = c3 - c2 + 1.0;
+        vec3 e_pow = pow(vec3(v.rgb), vec3(1.0 / m2));
+        vec3 num = max(e_pow - c1, vec3(0.0));
+        vec3 den = c2 - c3 * e_pow;
+        v.rgb = f16vec3(pow(num / den, vec3(1.0 / m1)) * 10000.0);
+    }
+    return v;
+}
+
+f16vec4 apply_primary_transform(f16vec4 v)
+{
+    if (PRIMARY_CONVERSION)
+        v = f16vec4(ubo.primary_transform * vec3(v.rgb), v.a);
+    return v;
+}
+
+f16vec4 apply_oetf(f16vec4 v)
+{
+    if (OETF == TRANSFER_SRGB)
+    {
+        v.rgb = f16vec3(encode_srgb(max(vec3(v.rgb), vec3(0.0))));
+    }
+    else if (OETF == TRANSFER_PQ)
+    {
+        vec3 y = clamp(vec3(v.rgb) / 10000.0, vec3(0.0), vec3(1.0));
+        const float c1 = 0.8359375;
+        const float c2 = 18.8515625;
+        const float c3 = 18.6875;
+        const float m1 = 0.1593017578125;
+        const float m2 = 78.84375;
+        vec3 num = c1 + c2 * pow(y, vec3(m1));
+        vec3 den = 1.0 + c3 * pow(y, vec3(m1));
+        vec3 n = pow(num / den, vec3(m2));
+        v.rgb = f16vec3(n);
+    }
+    return v;
+}
+
+bool tile_overlaps_rect(ivec2 tile_min, ivec2 tile_max, ivec4 rect)
+{
+    if (rect.z <= 0 || rect.w <= 0)
+        return false;
+    ivec2 r_min = rect.xy;
+    ivec2 r_max = rect.xy + rect.zw;
+    return all(lessThan(tile_min, r_max)) && all(greaterThan(tile_max, r_min));
+}
+
+vec3 fetch_converted_rgb(ivec2 mc, bool wg_has_overlay)
+{
+    ivec2 input_coord = mc + ubo.crop_offset;
+    f16vec4 v = f16vec4(texelFetch(uTexture, input_coord, 0));
+    if (OVERLAY && wg_has_overlay)
+    {
+        v = blend_overlay(v, input_coord, 0);
+        v = blend_overlay(v, input_coord, 1);
+    }
+    v = apply_eotf(v);
+    v = apply_primary_transform(v);
+    v = apply_oetf(v);
+    return clamp(vec3(v.rgb), vec3(0.0), vec3(1.0));
+}
+
+FLOAT finalize_luma(float y, ivec2 mc)
+{
+    if (DITHER)
+        y += dither[(mc.y & 3) * 4 + (mc.x & 3)] * ubo.dither_strength;
+    y = clamp(y, 0.0, 1.0);
+    if (QUANTIZE_8BIT)
+        y = round(y * 255.0) * (1.0 / 255.0);
+    if (ubo.range_scale != 1.0)
+        y *= ubo.range_scale;
+    return FLOAT(y - 0.5);
+}
+
+ivec2 mirror_coord(ivec2 c)
+{
+    c = abs(c);
+    c = mix(c, 2 * (ubo.aligned_resolution - 1) - c, greaterThanEqual(c, ubo.aligned_resolution));
+    return min(c, ubo.resolution - 1);
+}
+
+void load_interior_quad(ivec2 quad_xy, bool wg_has_overlay)
+{
+    ivec2 local_xy = ivec2(APRON) + 2 * quad_xy;
+    ivec2 img_xy = ivec2(gl_WorkGroupID.xy) * BLOCK_SIZE + 2 * quad_xy;
+    ivec2 max_c = ubo.resolution - 1;
+
+    ivec2 mc00 = min(img_xy + ivec2(0, 0), max_c);
+    ivec2 mc10 = min(img_xy + ivec2(1, 0), max_c);
+    ivec2 mc01 = min(img_xy + ivec2(0, 1), max_c);
+    ivec2 mc11 = min(img_xy + ivec2(1, 1), max_c);
+
+    vec3 rgb00 = fetch_converted_rgb(mc00, wg_has_overlay);
+    vec3 rgb10 = fetch_converted_rgb(mc10, wg_has_overlay);
+    vec3 rgb01 = fetch_converted_rgb(mc01, wg_has_overlay);
+    vec3 rgb11 = fetch_converted_rgb(mc11, wg_has_overlay);
+
+    if (CHROMA_SUBSAMPLE)
+    {
+        // Only compute Y per pixel; average RGB across the 2x2 quad before Cb/Cr matrix multiply.
+        vec4 rowY = vec4(ubo.gamma_space_transform[0].y, ubo.gamma_space_transform[1].y,
+                         ubo.gamma_space_transform[2].y, ubo.gamma_space_transform[3].y);
+        FLOAT y00 = finalize_luma(float(float16_t(dot(vec4(rgb00, 1.0), rowY))), mc00);
+        FLOAT y10 = finalize_luma(float(float16_t(dot(vec4(rgb10, 1.0), rowY))), mc10);
+        FLOAT y01 = finalize_luma(float(float16_t(dot(vec4(rgb01, 1.0), rowY))), mc01);
+        FLOAT y11 = finalize_luma(float(float16_t(dot(vec4(rgb11, 1.0), rowY))), mc11);
+
+        store_shared(uint(local_xy.y >> 1), uint(local_xy.x + 0), VEC2(y00, y01));
+        store_shared(uint(local_xy.y >> 1), uint(local_xy.x + 1), VEC2(y10, y11));
+
+        if (all(lessThan(img_xy, ubo.resolution)))
+        {
+            ivec2 chroma_coord = img_xy >> 1;
+            vec3 avg_rgb = 0.25 * (rgb00 + rgb10 + rgb01 + rgb11);
+            vec3 ycbcr = f16vec3(ubo.gamma_space_transform * vec4(avg_rgb, 1.0));
+            vec2 cbcr = ycbcr.br;
+            if (DITHER)
+                cbcr += dither[(chroma_coord.y & 3) * 4 + (chroma_coord.x & 3)] * ubo.dither_strength;
+            imageStore(uChromaCb, chroma_coord, cbcr.xxxx);
+            imageStore(uChromaCr, chroma_coord, cbcr.yyyy);
+        }
+        return;
+    }
+
+    vec3 ycbcr00 = f16vec3(ubo.gamma_space_transform * vec4(rgb00, 1.0));
+    vec3 ycbcr10 = f16vec3(ubo.gamma_space_transform * vec4(rgb10, 1.0));
+    vec3 ycbcr01 = f16vec3(ubo.gamma_space_transform * vec4(rgb01, 1.0));
+    vec3 ycbcr11 = f16vec3(ubo.gamma_space_transform * vec4(rgb11, 1.0));
+
+    FLOAT y00 = finalize_luma(ycbcr00.g, mc00);
+    FLOAT y10 = finalize_luma(ycbcr10.g, mc10);
+    FLOAT y01 = finalize_luma(ycbcr01.g, mc01);
+    FLOAT y11 = finalize_luma(ycbcr11.g, mc11);
+
+    store_shared(uint(local_xy.y >> 1), uint(local_xy.x + 0), VEC2(y00, y01));
+    store_shared(uint(local_xy.y >> 1), uint(local_xy.x + 1), VEC2(y10, y11));
+
+    if (all(lessThan(img_xy, ubo.resolution)))
+    {
+        vec2 c00 = ycbcr00.br;
+        vec2 c10 = ycbcr10.br;
+        vec2 c01 = ycbcr01.br;
+        vec2 c11 = ycbcr11.br;
+        if (DITHER)
+        {
+            c00 += dither[((img_xy.y + 0) & 3) * 4 + ((img_xy.x + 0) & 3)] * ubo.dither_strength;
+            c10 += dither[((img_xy.y + 0) & 3) * 4 + ((img_xy.x + 1) & 3)] * ubo.dither_strength;
+            c01 += dither[((img_xy.y + 1) & 3) * 4 + ((img_xy.x + 0) & 3)] * ubo.dither_strength;
+            c11 += dither[((img_xy.y + 1) & 3) * 4 + ((img_xy.x + 1) & 3)] * ubo.dither_strength;
+        }
+        imageStore(uChromaCb, img_xy + ivec2(0, 0), c00.xxxx);
+        imageStore(uChromaCr, img_xy + ivec2(0, 0), c00.yyyy);
+        if (img_xy.x + 1 < ubo.resolution.x)
+        {
+            imageStore(uChromaCb, img_xy + ivec2(1, 0), c10.xxxx);
+            imageStore(uChromaCr, img_xy + ivec2(1, 0), c10.yyyy);
+        }
+        if (img_xy.y + 1 < ubo.resolution.y)
+        {
+            imageStore(uChromaCb, img_xy + ivec2(0, 1), c01.xxxx);
+            imageStore(uChromaCr, img_xy + ivec2(0, 1), c01.yyyy);
+            if (img_xy.x + 1 < ubo.resolution.x)
+            {
+                imageStore(uChromaCb, img_xy + ivec2(1, 1), c11.xxxx);
+                imageStore(uChromaCr, img_xy + ivec2(1, 1), c11.yyyy);
+            }
+        }
+    }
+}
+
+FLOAT sample_apron_luma(ivec2 raw_coord, bool wg_has_overlay)
+{
+    ivec2 mc = mirror_coord(raw_coord);
+    vec4 rowY = vec4(ubo.gamma_space_transform[0].y, ubo.gamma_space_transform[1].y,
+                     ubo.gamma_space_transform[2].y, ubo.gamma_space_transform[3].y);
+    float y = float(float16_t(dot(vec4(fetch_converted_rgb(mc, wg_has_overlay), 1.0), rowY)));
+    return finalize_luma(y, mc);
+}
+
+void load_apron_quad(ivec2 base_coord, ivec2 local_xy, bool wg_has_overlay)
+{
+    ivec2 raw_xy = base_coord + local_xy;
+    FLOAT y00 = sample_apron_luma(raw_xy + ivec2(0, 0), wg_has_overlay);
+    FLOAT y10 = sample_apron_luma(raw_xy + ivec2(1, 0), wg_has_overlay);
+    FLOAT y01 = sample_apron_luma(raw_xy + ivec2(0, 1), wg_has_overlay);
+    FLOAT y11 = sample_apron_luma(raw_xy + ivec2(1, 1), wg_has_overlay);
+    store_shared(uint(local_xy.y >> 1), uint(local_xy.x + 0), VEC2(y00, y01));
+    store_shared(uint(local_xy.y >> 1), uint(local_xy.x + 1), VEC2(y10, y11));
+}
+
+void load_rgb_with_apron()
+{
+    ivec2 base_coord = ivec2(gl_WorkGroupID.xy) * ivec2(BLOCK_SIZE, BLOCK_SIZE) - APRON;
+    ivec2 q0 = unswizzle8x8(local_index);
+
+    bool wg_has_overlay = false;
+    if (OVERLAY)
+    {
+        ivec2 tile_min = max(base_coord, ivec2(0)) + ubo.crop_offset;
+        ivec2 tile_max = min(base_coord + ivec2(BLOCK_SIZE + 2 * APRON), ubo.resolution) + ubo.crop_offset;
+        if (base_coord.x < 0) tile_max.x = max(tile_max.x, APRON + 1 + ubo.crop_offset.x);
+        if (base_coord.y < 0) tile_max.y = max(tile_max.y, APRON + 1 + ubo.crop_offset.y);
+        if (base_coord.x + BLOCK_SIZE + 2 * APRON > ubo.resolution.x)
+            tile_min.x = min(tile_min.x, max(ubo.resolution.x - 1 - APRON, 0) + ubo.crop_offset.x);
+        if (base_coord.y + BLOCK_SIZE + 2 * APRON > ubo.resolution.y)
+            tile_min.y = min(tile_min.y, max(ubo.resolution.y - 1 - APRON, 0) + ubo.crop_offset.y);
+        wg_has_overlay = tile_overlaps_rect(tile_min, tile_max, ubo.overlay_rect[0]) ||
+                         tile_overlaps_rect(tile_min, tile_max, ubo.overlay_rect[1]);
+    }
+
+    // 256 interior 2x2 quads (4 per thread): compute Y into shared_block and write Cb/Cr.
+    for (int qi = 0; qi < 4; qi++)
+    {
+        ivec2 qoff = ivec2((qi & 1) * 8, (qi >> 1) * 8);
+        load_interior_quad(q0 + qoff, wg_has_overlay);
+    }
+
+    // Top and bottom aprons: 64 quads (threads 0..31 top, 32..63 bottom).
+    {
+        uint row_idx = local_index >> 4u;
+        int lx = APRON + 2 * int(local_index & 15u);
+        int ly = row_idx < 2u ? int(row_idx * 2u) : (APRON + BLOCK_SIZE + int((row_idx - 2u) * 2u));
+        load_apron_quad(base_coord, ivec2(lx, ly), wg_has_overlay);
+    }
+
+    // Left and right aprons: 64 quads (threads 0..31 left, 32..63 right for coalescing).
+    {
+        uint side = local_index >> 5u;
+        uint lane32 = local_index & 31u;
+        int lx = (side == 0u ? 0 : (APRON + BLOCK_SIZE)) + 2 * int(lane32 & 1u);
+        int ly = APRON + 2 * int(lane32 >> 1u);
+        load_apron_quad(base_coord, ivec2(lx, ly), wg_has_overlay);
+    }
+
+    // 4 corner aprons: 16 quads (threads 0..15).
+    if (local_index < 16u)
+    {
+        uint cx = local_index & 3u;
+        uint cy = local_index >> 2u;
+        int lx = cx < 2u ? int(cx * 2u) : (APRON + BLOCK_SIZE + int((cx - 2u) * 2u));
+        int ly = cy < 2u ? int(cy * 2u) : (APRON + BLOCK_SIZE + int((cy - 2u) * 2u));
+        load_apron_quad(base_coord, ivec2(lx, ly), wg_has_overlay);
+    }
+}
+
+void forward_transform8x2()
+{
+    const int SIZE = 8;
+    const int PADDED_SIZE = SIZE + 2 * APRON;
+    const int PADDED_SIZE_HALF = PADDED_SIZE / 2;
+    VEC2 values[PADDED_SIZE];
+
+    ivec2 local_coord = ivec2(8 * (local_index % 4u), local_index / 4u);
+
+    for (int i = 0; i < PADDED_SIZE; i++)
+        values[i] = load_shared(local_coord.y, local_coord.x + i);
+
+    for (int i = 1; i < PADDED_SIZE - 1; i += 2)
+        values[i] += ALPHA * (values[i - 1] + values[i + 1]);
+    for (int i = 2; i < PADDED_SIZE - 2; i += 2)
+        values[i] += BETA * (values[i - 1] + values[i + 1]);
+    for (int i = 3; i < PADDED_SIZE - 3; i += 2)
+        values[i] += GAMMA * (values[i - 1] + values[i + 1]);
+    for (int i = 4; i < PADDED_SIZE - 4; i += 2)
+        values[i] += DELTA * (values[i - 1] + values[i + 1]);
+
+    barrier();
+
+    for (int i = APRON_HALF; i < PADDED_SIZE_HALF - APRON_HALF; i++)
+    {
+        VEC2 a = values[2 * i + 0];
+        VEC2 b = values[2 * i + 1];
+
+        a *= inv_K;
+        b *= K;
+
+        VEC2 t0 = VEC2(a.x, b.x);
+        VEC2 t1 = VEC2(a.y, b.y);
+
+        int y_coord = (local_coord.x >> 1) + (i - APRON_HALF);
+        store_shared(y_coord, 2 * local_coord.y + 0, t0);
+        store_shared(y_coord, 2 * local_coord.y + 1, t1);
+    }
+}
+
+void forward_transform4x2(bool active_lane, int y_offset)
+{
+    const int SIZE = 4;
+    const int PADDED_SIZE = SIZE + 2 * APRON;
+    const int PADDED_SIZE_HALF = PADDED_SIZE / 2;
+    VEC2 values[PADDED_SIZE];
+
+    ivec2 local_coord = ivec2(4 * (local_index % 8u), local_index / 8u + y_offset);
+
+    if (active_lane)
+    {
+        for (int i = 0; i < PADDED_SIZE; i++)
+            values[i] = load_shared(local_coord.y, local_coord.x + i);
+
+        for (int i = 1; i < PADDED_SIZE - 1; i += 2)
+            values[i] += ALPHA * (values[i - 1] + values[i + 1]);
+        for (int i = 2; i < PADDED_SIZE - 2; i += 2)
+            values[i] += BETA * (values[i - 1] + values[i + 1]);
+        for (int i = 3; i < PADDED_SIZE - 3; i += 2)
+            values[i] += GAMMA * (values[i - 1] + values[i + 1]);
+        for (int i = 4; i < PADDED_SIZE - 4; i += 2)
+            values[i] += DELTA * (values[i - 1] + values[i + 1]);
+    }
+
+    barrier();
+
+    if (active_lane)
+    {
+        for (int i = APRON_HALF; i < PADDED_SIZE_HALF - APRON_HALF; i++)
+        {
+            VEC2 a = values[2 * i + 0];
+            VEC2 b = values[2 * i + 1];
+
+            a *= inv_K;
+            b *= K;
+
+            VEC2 t0 = VEC2(a.x, b.x);
+            VEC2 t1 = VEC2(a.y, b.y);
+
+            int y_coord = (local_coord.x >> 1) + (i - APRON_HALF);
+            store_shared(y_coord, 2 * local_coord.y + 0, t0);
+            store_shared(y_coord, 2 * local_coord.y + 1, t1);
+        }
+    }
+}
+
+float max4(vec4 v)
+{
+    vec2 v2 = max(v.xy, v.zw);
+    return max(v2.x, v2.y);
+}
+
+int scan_clustered8(int v)
+{
+    for (uint i = 1; i < 8; i *= 2)
+    {
+        int up = subgroupShuffleUp(v, i);
+        v += (gl_SubgroupInvocationID & 7u) >= i ? up : 0;
+    }
+
+    return v;
+}
+
+void compute_quant_scale(float max_wave_texels, out uint quant_code, out float quant_scale)
+{
+    if (SkipQuantScale || max_wave_texels < 1.0)
+    {
+        quant_code = ENCODE_QUANT_IDENTITY;
+        quant_scale = 1.0;
+    }
+    else
+    {
+        int e;
+        frexp(max_wave_texels - 0.25, e);
+        float target_max = float(1 << e) - 0.25;
+        float inv_scale = max_wave_texels / target_max;
+        quant_code = encode_quant_scale(inv_scale);
+        quant_scale = 1.0 / decode_quant_scale(quant_code);
+    }
+}
+
+float compute_square_error(mat2x4 v, int q, float rdo_scale, out uint num_significant_values)
+{
+    v = mat2x4(abs(v[0]), abs(v[1]));
+    mat2x4 iv = mat2x4(floor(ldexp(v[0], ivec4(-q))), trunc(ldexp(v[1], ivec4(-q))));
+    num_significant_values = 0;
+    for (int j = 0; j < 2; j++)
+        for (int i = 0; i < 4; i++)
+            if (iv[j][i] != 0.0)
+                num_significant_values++;
+    iv[0] += mix(vec4(0.0), vec4(0.5), notEqual(iv[0], vec4(0.0)));
+    iv[1] += mix(vec4(0.0), vec4(0.5), notEqual(iv[1], vec4(0.0)));
+    iv = mat2x4(trunc(ldexp(iv[0], ivec4(q))), trunc(ldexp(iv[1], ivec4(q))));
+    mat2x4 err = v - iv;
+    num_significant_values = subgroupClusteredAdd(num_significant_values, 8);
+    return (dot(err[0], err[0]) + dot(err[1], err[1])) * rdo_scale;
+}
+
+struct QuantResult
+{
+    float square_error;
+    int encode_cost_early;
+    int block4x2_shifted;
+    int encode_cost_late_bits;
+    int quality_planes;
+};
+
+QuantResult compute_quant_stats(mat2x4 v, int q, int msb, int block4x2_max, float inv_quant_squared, float rdo_scale)
+{
+    block4x2_max >>= q;
+
+    uint wave8_num_significants;
+    QuantResult result;
+
+    result.square_error = compute_square_error(v, q, rdo_scale, wave8_num_significants) * inv_quant_squared;
+    result.block4x2_shifted = block4x2_max;
+
+    result.encode_cost_early = block4x2_max > 0 ? 1 : 0;
+    msb -= q;
+
+    result.quality_planes = 0;
+
+    if (msb >= 3)
+    {
+        result.quality_planes = msb - 2;
+        result.encode_cost_early = result.quality_planes + 1;
+        result.block4x2_shifted >>= result.quality_planes;
+    }
+
+    result.encode_cost_early += findMSB(result.block4x2_shifted) + 1;
+    result.encode_cost_late_bits = 8 * subgroupClusteredAdd(max(result.encode_cost_early - 1, 0), 8) + int(wave8_num_significants);
+    return result;
+}
+
+float load_band_sample(int band, int sy, int sx, int gy, int gx)
+{
+    if (gx >= ubo.level_resolution.x || gy >= ubo.level_resolution.y)
+        return 0.0;
+    VEC2 v = load_shared(uint(sy), uint((sx << 1) + (band & 1)));
+    return float((band & 2) != 0 ? v.y : v.x);
+}
+
+void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_coord, ivec2 g_coord)
+{
+    bool in_bounds = active_band && all(lessThan(block_index_8x8, ubo.resolution_8x8_blocks));
+
+    float quant_res = ubo.quant_resolution[band];
+    float rdo_scale = ubo.rdo_distortion_scale[band];
+    int blk_offset = ubo.block_offset[band];
+
+    vec4 texels0 = vec4(0.0);
+    vec4 texels1 = vec4(0.0);
+    if (in_bounds)
+    {
+        texels0 = vec4(
+            load_band_sample(band, s_coord.y + 0, s_coord.x + 0, g_coord.y + 0, g_coord.x + 0),
+            load_band_sample(band, s_coord.y + 1, s_coord.x + 0, g_coord.y + 1, g_coord.x + 0),
+            load_band_sample(band, s_coord.y + 0, s_coord.x + 1, g_coord.y + 0, g_coord.x + 1),
+            load_band_sample(band, s_coord.y + 1, s_coord.x + 1, g_coord.y + 1, g_coord.x + 1));
+        texels1 = vec4(
+            load_band_sample(band, s_coord.y + 0, s_coord.x + 2, g_coord.y + 0, g_coord.x + 2),
+            load_band_sample(band, s_coord.y + 1, s_coord.x + 2, g_coord.y + 1, g_coord.x + 2),
+            load_band_sample(band, s_coord.y + 0, s_coord.x + 3, g_coord.y + 0, g_coord.x + 3),
+            load_band_sample(band, s_coord.y + 1, s_coord.x + 3, g_coord.y + 1, g_coord.x + 3));
+    }
+
+    precise vec4 scaled_texels0 = texels0 * quant_res;
+    precise vec4 scaled_texels1 = texels1 * quant_res;
+    mat2x4 texels = mat2x4(scaled_texels0, scaled_texels1);
+
+    precise float max_subblock_texel = max(max4(abs(texels[0])), max4(abs(texels[1])));
+    precise float max_wave_texels = subgroupClusteredMax(max_subblock_texel, 8);
+    float quant_scale;
+    uint quant_code;
+    compute_quant_scale(max_wave_texels, quant_code, quant_scale);
+    texels *= quant_scale;
+    max_wave_texels *= quant_scale;
+    max_subblock_texel *= quant_scale;
+
+    float overall_quant_scale = quant_res * quant_scale;
+    float inv_quant = 1.0 / overall_quant_scale;
+    float inv_quant_squared = inv_quant * inv_quant;
+    ivec4 abs_quant_texels0 = abs(ivec4(texels[0]));
+    ivec4 abs_quant_texels1 = abs(ivec4(texels[1]));
+    int max_absolute_value = int(max_wave_texels);
+    int block4x2_max = int(max_subblock_texel);
+
+    uint block_index = uint(blk_offset + block_index_8x8.y * ubo.block_stride + block_index_8x8.x);
+
+    bool has_payload = in_bounds && (max_absolute_value != 0);
+    if (in_bounds && max_absolute_value == 0)
+    {
+        if ((gl_SubgroupInvocationID & 7u) == 0u)
+        {
+            block_meta.meta[block_index] = BlockMeta(0u, 0u);
+            block_stats.stats[block_index].num_planes = 0u;
+            block_stats.stats[block_index].errors[0] = QuantStats(float16_t(0.0), uint16_t(0));
+        }
+    }
+
+    int msb = 0;
+    QuantResult result;
+    result.square_error = 0.0;
+    result.encode_cost_early = 0;
+    result.block4x2_shifted = 0;
+    result.encode_cost_late_bits = 0;
+    result.quality_planes = 0;
+    int scan = 0;
+
+    if (has_payload)
+    {
+        msb = findMSB(max_absolute_value);
+        result = compute_quant_stats(texels, 0, msb, block4x2_max, inv_quant_squared, rdo_scale);
+        scan = scan_clustered8(result.encode_cost_early);
+    }
+
+    uint block_bytes = (has_payload && (gl_SubgroupInvocationID & 7u) == 7u) ? uint(scan) : 0u;
+    uint sg_total = subgroupAdd(block_bytes);
+    uint sg_offset = subgroupExclusiveAdd(block_bytes);
+    uint sg_base = 0u;
+    if (sg_total != 0u && subgroupElect())
+        sg_base = atomicAdd(payload_data.counter, sg_total);
+    sg_base = subgroupBroadcastFirst(sg_base);
+    uint global_offset = subgroupShuffle(sg_base + sg_offset, gl_SubgroupInvocationID | 7u);
+
+    if (!has_payload)
+        return;
+
+    scan -= result.encode_cost_early;
+
+    int quality_planes = result.quality_planes;
+    uint code_word = uint(quality_planes) << Q_PLANES_OFFSET;
+    code_word = bitfieldInsert(code_word, quant_code, QUANT_SCALE_OFFSET, QUANT_SCALE_BITS);
+    uint plane_code = uint(findMSB(result.block4x2_shifted) + 1);
+
+    uint merged_plane_code = plane_code << ((gl_SubgroupInvocationID & 7u) * 2u);
+    merged_plane_code |= subgroupShuffleXor(merged_plane_code, 1u);
+    merged_plane_code |= subgroupShuffleXor(merged_plane_code, 2u);
+    merged_plane_code |= subgroupShuffleXor(merged_plane_code, 4u);
+    code_word |= merged_plane_code;
+
+    if ((gl_SubgroupInvocationID & 7u) == 0u)
+    {
+        block_meta.meta[block_index] = BlockMeta(code_word, global_offset);
+        block_stats.stats[block_index].num_planes = uint(msb + 1);
+        block_stats.stats[block_index].errors[0] = QuantStats(
+            float16_t(0.0),
+            uint16_t(result.encode_cost_late_bits));
+    }
+
+    for (int q = 1; q <= msb; q++)
+    {
+        QuantResult quant_result = compute_quant_stats(texels, q, msb, block4x2_max, inv_quant_squared, rdo_scale);
+        float square_error = subgroupClusteredAdd(quant_result.square_error, 8);
+
+        if ((gl_SubgroupInvocationID & 7u) == 0u)
+        {
+            block_stats.stats[block_index].errors[q] = QuantStats(
+                float16_t(min(square_error, 60000.0)),
+                uint16_t(quant_result.encode_cost_late_bits));
+        }
+    }
+
+    float square_error = subgroupClusteredAdd(
+        (dot(texels[0], texels[0]) + dot(texels[1], texels[1])) * rdo_scale * inv_quant_squared, 8);
+    if ((gl_SubgroupInvocationID & 7u) == 0u)
+        block_stats.stats[block_index].errors[msb + 1] = QuantStats(float16_t(min(60000.0, square_error)), uint16_t(0));
+
+    uint byte_offset = uint(scan) + global_offset;
+    bool need_sign = result.block4x2_shifted != 0 || quality_planes != 0;
+
+    if (need_sign)
+    {
+        uvec4 s0 = uvec4(lessThan(texels[0], vec4(0.0))) << uvec4(0, 1, 2, 3);
+        uvec4 s1 = uvec4(lessThan(texels[1], vec4(0.0))) << uvec4(4, 5, 6, 7);
+        uint s = s0.x | s0.y | s0.z | s0.w | s1.x | s1.y | s1.z | s1.w;
+        payload_data.data[byte_offset++] = uint8_t(s);
+
+        int plane_iterations = quality_planes + int(plane_code);
+        int q = plane_iterations - 1;
+        do
+        {
+            s0 = uvec4(
+                bitfieldExtract(uint(abs_quant_texels0.x), q, 1),
+                bitfieldExtract(uint(abs_quant_texels0.y), q, 1),
+                bitfieldExtract(uint(abs_quant_texels0.z), q, 1),
+                bitfieldExtract(uint(abs_quant_texels0.w), q, 1));
+            s1 = uvec4(
+                bitfieldExtract(uint(abs_quant_texels1.x), q, 1),
+                bitfieldExtract(uint(abs_quant_texels1.y), q, 1),
+                bitfieldExtract(uint(abs_quant_texels1.z), q, 1),
+                bitfieldExtract(uint(abs_quant_texels1.w), q, 1));
+            s0 <<= uvec4(0, 1, 2, 3);
+            s1 <<= uvec4(4, 5, 6, 7);
+            s = s0.x | s0.y | s0.z | s0.w | s1.x | s1.y | s1.z | s1.w;
+            payload_data.data[byte_offset++] = uint8_t(s);
+            q--;
+        } while (q >= 0);
+    }
+}
+
+void main()
+{
+    local_index = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+
+    load_rgb_with_apron();
+
+    barrier();
+
+    // Horizontal transform.
+    forward_transform8x2();
+    forward_transform4x2(local_index < 32, BLOCK_SIZE_HALF);
+
+    barrier();
+
+    // Vertical transform.
+    forward_transform8x2();
+
+    barrier();
+
+    // Store LL0 Y for level 1.
+    {
+        ivec2 local_coord = unswizzle8x8(local_index);
+        for (int y = local_coord.y; y < BLOCK_SIZE_HALF; y += 8)
+        {
+            for (int x = local_coord.x * 2; x < BLOCK_SIZE; x += 16)
+            {
+                VEC2 v0 = load_shared(uint(y), uint(x));
+                ivec2 base_image_coord = ivec2(gl_WorkGroupID.xy) * (BLOCK_SIZE / 2) + ivec2(x >> 1, y);
+                imageStore(uOutputLL, base_image_coord, v0.xxxx);
+            }
+        }
+    }
+
+    uint half_id = local_index >> 5u;
+    uint lane = local_index & 31u;
+    uint block_local_index = lane & 7u;
+    uint bx = (lane >> 3u) & 1u;
+    uint by = (lane >> 4u) & 1u;
+
+    ivec2 local_coord = unswizzle8x8(block_local_index << 3u);
+    ivec2 s_coord = ivec2(int(bx) * 8, int(by) * 8) + local_coord;
+    ivec2 g_coord = ivec2(gl_WorkGroupID.xy) * 16 + s_coord;
+    ivec2 block_index = ivec2(gl_WorkGroupID.xy) * 2 + ivec2(int(bx), int(by));
+
+    // Pass A: band 1 (HL0) on threads 0..31, band 2 (LH0) on threads 32..63.
+    quantize_band(true, half_id == 0u ? 1 : 2, block_index, s_coord, g_coord);
+
+    // Pass B: band 3 (HH0) on threads 0..31.
+    bool pass_b_active = (half_id == 0u);
+    if (gl_SubgroupSize <= 32u && !pass_b_active)
+        return;
+    quantize_band(pass_b_active, 3, block_index, s_coord, g_coord);
+}

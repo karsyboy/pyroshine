@@ -10,6 +10,24 @@
 			]
 		},
 		{
+			"name": "dwt_quant",
+			"compute": true,
+			"path": "dwt_quant.comp",
+			"variants": [
+				{ "define": "PRECISION", "count": 3, "resolve": false },
+				{ "define": "FP16", "count": 2, "resolve": true }
+			]
+		},
+		{
+			"name": "dwt_quant_rgb",
+			"compute": true,
+			"path": "dwt_quant_rgb.comp",
+			"variants": [
+				{ "define": "PRECISION", "count": 3, "resolve": false },
+				{ "define": "FP16", "count": 2, "resolve": true }
+			]
+		},
+		{
 			"name": "block_packing",
 			"compute": true,
 			"path": "block_packing.comp"
