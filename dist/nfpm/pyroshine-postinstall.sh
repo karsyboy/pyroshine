@@ -31,7 +31,9 @@ gtk-update-icon-cache -q -t /usr/share/icons/hicolor 2>/dev/null || true
 update-desktop-database -q /usr/share/applications 2>/dev/null || true
 
 echo "pyroshine: enable for your user with:"
-echo "  sudo loginctl enable-linger <user>   # optional, for headless use"
 echo "  sudo systemctl enable --now pyroshine@<user>"
+echo "If already enabled before upgrading, migrate the boot target with:"
+echo "  sudo systemctl reenable pyroshine@<user>"
+echo "Leave disabled instances disabled; review custom login-dependent drop-ins."
 echo "Then run 'pyroshine web setup' as that user and open http://127.0.0.1:47990/"
 echo "(application menu: Pyroshine). In a desktop session the tray icon appears on its own."
