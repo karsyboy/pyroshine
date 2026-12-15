@@ -35,16 +35,21 @@ struct QuantStats
     uint16_t payload_cost;
 };
 
-struct BlockStats
+struct BlockMeta
 {
-    uint num_planes;
-    QuantStats errors[15];
+    uint code_word;
+    uint offset;
 };
 
 layout(set = 0, binding = 1) readonly buffer SSBOBlockStats
 {
-    BlockStats stats[];
+    QuantStats errors[];
 } block_stats;
+
+layout(set = 0, binding = 3) readonly buffer SSBOMeta
+{
+    BlockMeta meta[];
+} block_meta;
 
 struct AnalyzeBandInfo
 {
@@ -65,6 +70,7 @@ layout(push_constant) uniform Registers
     uint num_blocks_aligned;
     uint block_index_shamt;
     uint frame_tag;
+    uint block_count_8x8;
 } registers;
 
 shared uint shared_rate_cost[16];
@@ -177,7 +183,7 @@ void main()
         block8x8_index.x;
 
     if (block8x8_in_range)
-        num_active_planes = block_stats.stats[block_index_8x8].num_planes;
+        num_active_planes = block_meta.meta[block_index_8x8].code_word >> 24u;
 
     // Every subgroup of size >= 16 covers all 16 8x8 blocks, so subgroupMax is uniform across the WG.
     uint max_planes = min(subgroupMax(num_active_planes), 14u);
@@ -193,7 +199,7 @@ void main()
 
         if (num_active_planes != 0u)
         {
-            QuantStats stats = block_stats.stats[block_index_8x8].errors[min(i, num_active_planes)];
+            QuantStats stats = block_stats.errors[min(i, num_active_planes) * registers.block_count_8x8 + uint(block_index_8x8)];
             dist = float(stats.square_error);
             cost = uint(stats.payload_cost);
         }

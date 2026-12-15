@@ -32,13 +32,6 @@ struct BlockMeta
     uint offset;
 };
 
-// Fit into 64 bytes.
-struct BlockStats
-{
-    uint num_planes;
-    QuantStats errors[15];
-};
-
 layout(set = 0, binding = 2) writeonly buffer SSBOMeta
 {
     BlockMeta meta[];
@@ -46,7 +39,7 @@ layout(set = 0, binding = 2) writeonly buffer SSBOMeta
 
 layout(set = 0, binding = 3) writeonly buffer SSBOBlockStats
 {
-    BlockStats stats[];
+    QuantStats errors[];
 } block_stats;
 
 layout(set = 0, binding = 4) buffer Payloads
@@ -71,6 +64,7 @@ layout(push_constant) uniform Registers
     ivec2 level_resolution;
     ivec2 resolution_8x8_blocks;
     int block_stride;
+    uint block_count_8x8;
 } registers;
 
 uint local_index;
@@ -329,8 +323,6 @@ void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_co
         if ((gl_SubgroupInvocationID & 7u) == 0u)
         {
             block_meta.meta[block_index] = BlockMeta(0u, 0u);
-            block_stats.stats[block_index].num_planes = 0u;
-            block_stats.stats[block_index].errors[0] = QuantStats(float16_t(0.0), uint16_t(0));
         }
     }
 
@@ -395,13 +387,12 @@ void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_co
     merged_plane_code |= subgroupShuffleXor(merged_plane_code, 1u);
     merged_plane_code |= subgroupShuffleXor(merged_plane_code, 2u);
     merged_plane_code |= subgroupShuffleXor(merged_plane_code, 4u);
-    code_word |= merged_plane_code;
+    code_word |= merged_plane_code | (uint(msb + 1) << 24u);
 
     if ((gl_SubgroupInvocationID & 7u) == 0u)
     {
         block_meta.meta[block_index] = BlockMeta(code_word, global_offset);
-        block_stats.stats[block_index].num_planes = uint(msb + 1);
-        block_stats.stats[block_index].errors[0] = QuantStats(
+        block_stats.errors[block_index] = QuantStats(
             float16_t(0.0),
             uint16_t(encode_cost_late_bits0));
     }
@@ -437,7 +428,7 @@ void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_co
 
         if ((gl_SubgroupInvocationID & 7u) == 0u)
         {
-            block_stats.stats[block_index].errors[q] = QuantStats(
+            block_stats.errors[uint(q) * registers.block_count_8x8 + block_index] = QuantStats(
                 float16_t(min(square_error * rdo_inv_q2, 60000.0)),
                 uint16_t(late_bits));
         }
@@ -445,7 +436,7 @@ void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_co
 
     float square_error = subgroupClusteredAdd(dot(abs_v0, abs_v0) + dot(abs_v1, abs_v1), 8);
     if ((gl_SubgroupInvocationID & 7u) == 0u)
-        block_stats.stats[block_index].errors[msb + 1] = QuantStats(float16_t(min(60000.0, square_error * rdo_inv_q2)), uint16_t(0));
+        block_stats.errors[uint(msb + 1) * registers.block_count_8x8 + block_index] = QuantStats(float16_t(min(60000.0, square_error * rdo_inv_q2)), uint16_t(0));
 
     uint byte_offset = uint(scan) + global_offset;
     bool need_sign = block4x2_shifted != 0 || quality_planes != 0;

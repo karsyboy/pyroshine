@@ -65,15 +65,9 @@ struct QuantStats
     uint16_t payload_cost;
 };
 
-struct BlockStats
-{
-    uint num_planes;
-    QuantStats errors[15];
-};
-
 layout(set = 0, binding = 4) readonly buffer SSBOBlockStats
 {
-    BlockStats stats[];
+    QuantStats errors[];
 } block_stats;
 
 layout(set = 0, binding = 5) readonly buffer RateControlQuant
@@ -99,6 +93,7 @@ layout(push_constant) uniform Registers
     uint total_wgs;
     uint dispatch_x;
     uint sequence_code;
+    uint block_count_8x8;
 } registers;
 
 uint compute_required_8x8_size(uint control_word)
@@ -278,14 +273,13 @@ void main()
         quant = 0;
     }
 
+    int block_index_8x8 = 0;
     if (in_range_8x8)
     {
-        int block_index = block_offset_8x8 +
+        block_index_8x8 = block_offset_8x8 +
             block_stride_8x8 * block8x8_index.y +
             block8x8_index.x;
-        meta = block_meta.meta[block_index];
-        uint num_planes = block_stats.stats[block_index].num_planes;
-        num_bits_for_q = uint(block_stats.stats[block_index].errors[min(num_planes, quant)].payload_cost);
+        meta = block_meta.meta[block_index_8x8];
     }
     else
     {
@@ -294,6 +288,10 @@ void main()
 
     uint code_word = quantize_code_word(meta.code_word, quant);
     bool active_code_word = (code_word & 0xffffu) != 0;
+    if (active_code_word)
+    {
+        num_bits_for_q = uint(block_stats.errors[min(uint(quant), 14u) * registers.block_count_8x8 + uint(block_index_8x8)].payload_cost);
+    }
 
     uvec4 code_word_ballot = subgroupBallot(active_code_word);
     uint local_ballot = gl_SubgroupSize >= 64 && linear_block_32x32_index >= 2 ? code_word_ballot.y : code_word_ballot.x;
@@ -375,10 +373,9 @@ void main()
             if (in_planes != 0)
                 in_planes++;
 
-            uint sign_plane = uint(payload_data.data[input_offset]);
-
             if (out_planes != 0)
             {
+                uint sign_plane = uint(payload_data.data[input_offset]);
                 uint significant_mask = copy_bytes(output_offset, input_offset + 1, out_planes);
                 append_sign_plane(linear_block_32x32_index, local_sign_offset, sign_plane, significant_mask);
             }
