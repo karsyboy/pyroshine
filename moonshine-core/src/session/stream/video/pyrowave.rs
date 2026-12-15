@@ -165,24 +165,8 @@ impl<'a> MappedPyroWaveFrame<'a> {
 			return Err("PyroWave mapped metadata exceeds frame block limit");
 		}
 		let max_bitstream_words = (bitstream.len() / 4) as u64;
-		let mut total_words: u64 = 0;
-		let mut non_zero_blocks: usize = 0;
-		let mut max_end_words: u64 = 0;
-		let mut min_nonzero_words: u32 = u32::MAX;
-		for pkt in meta {
-			let nw = pkt.num_words;
-			let is_nz = nw != 0;
-			let end_words = if is_nz {
-				u64::from(pkt.offset_u32) + u64::from(nw)
-			} else {
-				0
-			};
-			max_end_words = max_end_words.max(end_words);
-			min_nonzero_words = min_nonzero_words.min(if is_nz { nw } else { u32::MAX });
-			total_words += u64::from(nw);
-			non_zero_blocks += usize::from(is_nz);
-		}
-		if min_nonzero_words < 2 {
+		let (total_words, non_zero_blocks, max_end_words, has_too_short) = scan_meta_packets(meta);
+		if has_too_short {
 			return Err("PyroWave block shorter than 8-byte header");
 		}
 		if max_end_words > max_bitstream_words {
@@ -241,6 +225,90 @@ impl<'a> MappedPyroWaveFrame<'a> {
 		}
 		out
 	}
+}
+
+/// Branchless reduction over PyroWave's mapped `RawBitstreamPacket` table:
+/// returns `(total_words, non_zero_blocks, max_end_words, has_too_short)`
+/// where `has_too_short` is true iff any block has `num_words == 1`.
+fn scan_meta_packets(meta: &[RawBitstreamPacket]) -> (u64, usize, u64, bool) {
+	#[cfg(target_arch = "x86_64")]
+	if meta.len() >= 4 && is_x86_feature_detected!("avx2") {
+		// SAFETY: runtime AVX2 detection succeeded above.
+		return unsafe { scan_meta_packets_avx2(meta) };
+	}
+	scan_meta_packets_scalar(meta)
+}
+
+fn scan_meta_packets_scalar(meta: &[RawBitstreamPacket]) -> (u64, usize, u64, bool) {
+	let mut total_words: u64 = 0;
+	let mut non_zero_blocks: usize = 0;
+	let mut max_end_words: u64 = 0;
+	let mut has_too_short = false;
+	for pkt in meta {
+		let nw = u64::from(pkt.num_words);
+		let nz = u64::from(nw != 0);
+		let nz_mask = 0u64.wrapping_sub(nz);
+		let end_words = (u64::from(pkt.offset_u32) + nw) & nz_mask;
+		max_end_words = max_end_words.max(end_words);
+		has_too_short |= nw == 1;
+		total_words += nw;
+		non_zero_blocks += nz as usize;
+	}
+	(total_words, non_zero_blocks, max_end_words, has_too_short)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_meta_packets_avx2(meta: &[RawBitstreamPacket]) -> (u64, usize, u64, bool) {
+	use std::arch::x86_64::*;
+
+	let zero = _mm256_setzero_si256();
+	let low32_mask = _mm256_set1_epi64x(0xffff_ffff);
+	let ones_64 = _mm256_set1_epi64x(1);
+
+	let mut total_acc = zero;
+	let mut nz_acc = zero;
+	let mut max_end_acc = zero;
+	let mut has_one_acc = zero;
+
+	let (chunks, remainder) = meta.as_chunks::<4>();
+	for chunk in chunks {
+		// SAFETY: `[RawBitstreamPacket; 4]` is 32 contiguous bytes (`#[repr(C)]`,
+		// two `u32` fields per packet) and `_mm256_loadu_si256` permits any alignment.
+		let v = unsafe { _mm256_loadu_si256(chunk.as_ptr().cast::<__m256i>()) };
+		let offs = _mm256_and_si256(v, low32_mask);
+		let nws = _mm256_srli_epi64::<32>(v);
+
+		let is_zero = _mm256_cmpeq_epi64(nws, zero);
+		let is_one = _mm256_cmpeq_epi64(nws, ones_64);
+		has_one_acc = _mm256_or_si256(has_one_acc, is_one);
+
+		total_acc = _mm256_add_epi64(total_acc, nws);
+		nz_acc = _mm256_add_epi64(nz_acc, _mm256_andnot_si256(is_zero, ones_64));
+
+		// `offs + nws <= 2 * u32::MAX < i64::MAX`, so signed `cmpgt_epi64` is
+		// exact for unsigned maximum comparison.
+		let end = _mm256_andnot_si256(is_zero, _mm256_add_epi64(offs, nws));
+		let gt = _mm256_cmpgt_epi64(end, max_end_acc);
+		max_end_acc = _mm256_blendv_epi8(max_end_acc, end, gt);
+	}
+
+	let mut totals = [0u64; 4];
+	let mut nzs = [0u64; 4];
+	let mut ends = [0u64; 4];
+	// SAFETY: stack arrays are 32 bytes each and unaligned stores require no alignment.
+	unsafe {
+		_mm256_storeu_si256(totals.as_mut_ptr().cast::<__m256i>(), total_acc);
+		_mm256_storeu_si256(nzs.as_mut_ptr().cast::<__m256i>(), nz_acc);
+		_mm256_storeu_si256(ends.as_mut_ptr().cast::<__m256i>(), max_end_acc);
+	}
+
+	let (tail_words, tail_nz, tail_max_end, tail_too_short) = scan_meta_packets_scalar(remainder);
+	let total_words = totals.iter().sum::<u64>() + tail_words;
+	let non_zero_blocks = nzs.iter().sum::<u64>() as usize + tail_nz;
+	let max_end_words = ends.into_iter().fold(tail_max_end, u64::max);
+	let has_too_short = (_mm256_movemask_epi8(has_one_acc) != 0) || tail_too_short;
+	(total_words, non_zero_blocks, max_end_words, has_too_short)
 }
 
 type DeviceHandle = *mut c_void;
@@ -2365,5 +2433,69 @@ mod queue_fallback_tests {
 		let mut state = Some(initial_state);
 		reconcile_last_mapped_after_submit_error(&mut state, || None);
 		assert!(state.is_none());
+	}
+
+	#[test]
+	fn scan_meta_packets_matches_scalar_across_lengths_and_edges() {
+		let patterns: Vec<Vec<RawBitstreamPacket>> = vec![
+			vec![],
+			vec![RawBitstreamPacket {
+				offset_u32: 0,
+				num_words: 0,
+			}],
+			vec![RawBitstreamPacket {
+				offset_u32: 10,
+				num_words: 1,
+			}],
+			vec![RawBitstreamPacket {
+				offset_u32: u32::MAX,
+				num_words: u32::MAX,
+			}],
+			(0..19u32)
+				.map(|i| RawBitstreamPacket {
+					offset_u32: i * 100,
+					num_words: if i % 3 == 0 { 0 } else { 2 + (i % 7) },
+				})
+				.collect(),
+			(0..37u32)
+				.map(|i| RawBitstreamPacket {
+					offset_u32: if i == 17 { u32::MAX - 5 } else { i * 17 },
+					num_words: if i == 23 {
+						1
+					} else if i % 2 == 0 {
+						0
+					} else {
+						8
+					},
+				})
+				.collect(),
+		];
+		for meta in &patterns {
+			assert_eq!(scan_meta_packets(meta), scan_meta_packets_scalar(meta));
+		}
+		// Ensure zero-length entries with huge offsets never poison max_end_words.
+		let zero_with_huge_offset = [
+			RawBitstreamPacket {
+				offset_u32: u32::MAX,
+				num_words: 0,
+			},
+			RawBitstreamPacket {
+				offset_u32: 4,
+				num_words: 6,
+			},
+			RawBitstreamPacket {
+				offset_u32: u32::MAX,
+				num_words: 0,
+			},
+			RawBitstreamPacket {
+				offset_u32: 12,
+				num_words: 8,
+			},
+			RawBitstreamPacket {
+				offset_u32: u32::MAX,
+				num_words: 0,
+			},
+		];
+		assert_eq!(scan_meta_packets(&zero_with_huge_offset), (14, 2, 20, false));
 	}
 }

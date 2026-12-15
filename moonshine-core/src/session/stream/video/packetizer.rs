@@ -1,8 +1,6 @@
 use super::pyrowave_protocol::{FecBlockLayout, PyroWaveDialect, record_boundaries};
-use aes_gcm::{
-	Aes128Gcm, Key,
-	aead::{AeadInOut, KeyInit, Nonce},
-};
+use aws_lc_rs::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce as AwsNonce, UnboundKey};
+use rayon::prelude::*;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -179,6 +177,13 @@ fn copy_header_and_data(
 	}
 }
 
+/// Minimum shards in a frame to parallelize AES-128-GCM across `fec_pool`.
+/// Below this (~88 KiB), serial AWS-LC VAES/AES-NI finishes faster than a
+/// thread-pool wakeup.
+const PARALLEL_ENCRYPT_MIN_SHARDS: usize = 64;
+/// Shards per Rayon encryption task (~44 KiB at 1392-byte packets).
+const PARALLEL_ENCRYPT_CHUNK_SHARDS: usize = 32;
+
 /// Video encryption for one packetizer epoch.
 ///
 /// `Disabled` is only ever the negotiated plaintext mode. An epoch that
@@ -187,8 +192,8 @@ fn copy_header_and_data(
 enum VideoEncryption {
 	Disabled,
 	Enabled {
-		/// Boxed: the expanded AES key schedule dwarfs the other variants.
-		cipher: Box<Aes128Gcm>,
+		/// Boxed: the expanded AES-GCM key schedule dwarfs the other variants.
+		cipher: Box<LessSafeKey>,
 		/// Server-owned generation of the published key (not the client key ID).
 		generation: u64,
 		/// Nonces belong to the key, not to this packetizer: a recreated or
@@ -199,6 +204,30 @@ enum VideoEncryption {
 	Unavailable {
 		generation: u64,
 	},
+}
+
+#[inline]
+fn encrypt_shard_slot(
+	cipher: &LessSafeKey,
+	counter: u64,
+	frame_number_le: [u8; 4],
+	slot: &mut [u8],
+) -> Result<(), ()> {
+	// Build the 12-byte IV: bytes 0..8 = counter (LE), byte 11 = 'V'.
+	let mut iv = [0u8; 12];
+	iv[..8].copy_from_slice(&counter.to_le_bytes());
+	iv[11] = b'V';
+
+	let (prefix, shard_data) = slot.split_at_mut(ENC_PREFIX_SIZE);
+	let tag = cipher
+		.seal_in_place_separate_tag(AwsNonce::assume_unique_for_key(iv), Aad::empty(), shard_data)
+		.map_err(|e| tracing::warn!("Failed to encrypt video shard: {e}"))?;
+
+	// Fill the encryption prefix: iv(12) + frameNumber(4) + tag(16).
+	prefix[..12].copy_from_slice(&iv);
+	prefix[12..16].copy_from_slice(&frame_number_le);
+	prefix[16..32].copy_from_slice(tag.as_ref());
+	Ok(())
 }
 
 pub(crate) struct Packetizer {
@@ -786,11 +815,12 @@ impl Packetizer {
 	) -> Result<ShardBatch, ()> {
 		let nr_blocks = blocks.len();
 		let last_block_index = nr_blocks - 1;
-		let t_fec_compute = Instant::now();
+		let trace_timing = tracing::enabled!(tracing::Level::TRACE);
+		let t_fec_compute = trace_timing.then(Instant::now);
 		if total_parity_shards > 0 {
 			shard_buf.encode_frame_parity(blocks, self.fec_pool.as_deref());
 		}
-		let total_fec_compute_us = t_fec_compute.elapsed().as_micros();
+		let total_fec_compute_us = t_fec_compute.map_or(0, |t| t.elapsed().as_micros());
 
 		let mut total_fec_headers_us = 0u128;
 		let mut block_start = 0;
@@ -799,9 +829,9 @@ impl Packetizer {
 			let nr_parity_shards = block.parity;
 			let fec_percentage = block.percentage;
 			let total_shards = block.shard_count();
-			shard_buf.select_block(block_start, total_shards);
 			if nr_parity_shards > 0 {
-				let t_fec_headers = Instant::now();
+				shard_buf.select_block(block_start, total_shards);
+				let t_fec_headers = trace_timing.then(Instant::now);
 
 				// Write headers for parity shards. FEC overwrites the entire shard
 				// content, so we patch the fields Moonlight needs afterward.
@@ -825,55 +855,64 @@ impl Packetizer {
 					nv[12..16].copy_from_slice(&fec_info.to_le_bytes()); // fec_info
 				}
 
-				total_fec_headers_us += t_fec_headers.elapsed().as_micros();
-			}
-
-			// Encrypt each shard if video encryption is enabled.
-			if let VideoEncryption::Enabled {
-				cipher,
-				nonces,
-				generation,
-			} = &self.encryption
-			{
-				// One reservation per block. Exhaustion is detected before any IV
-				// could repeat; the partial frame is discarded and the key retired.
-				let Ok(first_counter) = nonces.video.reserve(total_shards as u64) else {
-					tracing::error!("Video encryption nonce space exhausted; refusing to send further video");
-					self.encryption = VideoEncryption::Unavailable {
-						generation: *generation,
-					};
-					return Err(());
-				};
-				for shard_index in 0..total_shards {
-					// Build the 12-byte IV: bytes 0..8 = counter (LE), byte 11 = 'V'.
-					let mut iv = [0u8; 12];
-					iv[..8].copy_from_slice(&(first_counter + shard_index as u64).to_le_bytes());
-					iv[11] = b'V';
-
-					let nonce = Nonce::<Aes128Gcm>::from(iv);
-
-					// Encrypt the shard data in-place, returning a detached 16-byte tag.
-					let shard_data = shard_buf.shard_mut(shard_index);
-					let tag = cipher
-						.encrypt_inout_detached(&nonce, b"", shard_data.into())
-						.map_err(|e| tracing::warn!("Failed to encrypt video shard: {e}"))?;
-
-					// Fill the encryption prefix: iv(12) + frameNumber(4) + tag(16).
-					let prefix = shard_buf.prefix_mut(shard_index);
-					prefix[..12].copy_from_slice(&iv);
-					prefix[12..16].copy_from_slice(&frame_number.to_le_bytes());
-					prefix[16..32].copy_from_slice(&tag);
+				if let Some(t) = t_fec_headers {
+					total_fec_headers_us += t.elapsed().as_micros();
 				}
 			}
 
 			block_start += total_shards;
-
-			tracing::trace!("Finished sending frame {frame_number}.");
 		}
 
-		tracing::trace!(
-			"Packetize finish breakdown: fec_compute_us={total_fec_compute_us} fec_headers_us={total_fec_headers_us}",
-		);
+		// Encrypt every shard in the frame if video encryption is enabled.
+		if let VideoEncryption::Enabled {
+			cipher,
+			nonces,
+			generation,
+		} = &self.encryption
+		{
+			let frame_shards = block_start;
+			// Reserve counters for the whole frame up front so exhaustion is
+			// detected before any IV could repeat or partial work is done.
+			let Ok(first_counter) = nonces.video.reserve(frame_shards as u64) else {
+				tracing::error!("Video encryption nonce space exhausted; refusing to send further video");
+				self.encryption = VideoEncryption::Unavailable {
+					generation: *generation,
+				};
+				return Err(());
+			};
+			let frame_number_le = frame_number.to_le_bytes();
+			let (storage, stride, prefix_size) = shard_buf.raw_parts_mut();
+			debug_assert_eq!(prefix_size, ENC_PREFIX_SIZE);
+			debug_assert_eq!(storage.len(), frame_shards * stride);
+			if frame_shards >= PARALLEL_ENCRYPT_MIN_SHARDS
+				&& let Some(pool) = self.fec_pool.as_deref()
+				&& pool.current_num_threads() > 1
+			{
+				let chunk_bytes = PARALLEL_ENCRYPT_CHUNK_SHARDS * stride;
+				pool.install(|| {
+					storage
+						.par_chunks_mut(chunk_bytes)
+						.enumerate()
+						.try_for_each(|(chunk_idx, chunk)| {
+							let base_counter = first_counter + (chunk_idx * PARALLEL_ENCRYPT_CHUNK_SHARDS) as u64;
+							for (i, slot) in chunk.chunks_exact_mut(stride).enumerate() {
+								encrypt_shard_slot(cipher, base_counter + i as u64, frame_number_le, slot)?;
+							}
+							Ok::<(), ()>(())
+						})
+				})?;
+			} else {
+				for (i, slot) in storage.chunks_exact_mut(stride).enumerate() {
+					encrypt_shard_slot(cipher, first_counter + i as u64, frame_number_le, slot)?;
+				}
+			}
+		}
+
+		if trace_timing {
+			tracing::trace!(
+				"Finished sending frame {frame_number}. Packetize finish breakdown: fec_compute_us={total_fec_compute_us} fec_headers_us={total_fec_headers_us}",
+			);
+		}
 
 		let mut all_shards = shard_buf.into_batch();
 		all_shards.set_buffer_pool(self.shard_pool.clone());
@@ -893,8 +932,9 @@ impl Packetizer {
 		let material = keys.material();
 		// Key bytes were validated at the HTTP boundary; the type guarantees a
 		// 16-byte AES-128 key, so cipher construction cannot fail here.
+		let unbound = UnboundKey::new(&AES_128_GCM, material.key().as_bytes()).expect("16-byte AES-128 key");
 		VideoEncryption::Enabled {
-			cipher: Box::new(Aes128Gcm::new(&Key::<Aes128Gcm>::from(*material.key().as_bytes()))),
+			cipher: Box::new(LessSafeKey::new(unbound)),
 			generation: material.generation(),
 			nonces: material.nonces().clone(),
 		}
@@ -1054,13 +1094,14 @@ impl Packetizer {
 			};
 			frame_shards += data + parity;
 		}
-		let allocated = Instant::now();
+		let trace_timing = tracing::enabled!(tracing::Level::TRACE);
+		let allocated = trace_timing.then(Instant::now);
 		let mut shard_buf =
 			ShardBuf::from_pool_unzeroed(frame_shards, requested_shard_size, prefix_size, &self.shard_pool);
 		let mut block_start = 0;
 
-		let total_alloc_us = allocated.elapsed().as_micros();
-		let t_data_write = Instant::now();
+		let total_alloc_us = allocated.map_or(0, |t| t.elapsed().as_micros());
+		let t_data_write = trace_timing.then(Instant::now);
 		let first_sequence = *sequence_number;
 		for (block_index, block) in blocks.iter().enumerate() {
 			let start = block_index * nr_data_shards_per_block;
@@ -1122,9 +1163,13 @@ impl Packetizer {
 		// Sequence numbers follow wire positions, including the parity slots.
 		// Encryption uses a separate, non-wrapping nonce reservation.
 		*sequence_number = first_sequence.wrapping_add(frame_shards as u32);
-		let total_data_write_us = t_data_write.elapsed().as_micros();
 		let total_parity_shards = frame_shards - nr_data_shards;
-		tracing::trace!("Packetize prepare breakdown: alloc_us={total_alloc_us} data_write_us={total_data_write_us}",);
+		if let Some(t) = t_data_write {
+			let total_data_write_us = t.elapsed().as_micros();
+			tracing::trace!(
+				"Packetize prepare breakdown: alloc_us={total_alloc_us} data_write_us={total_data_write_us}",
+			);
+		}
 		self.finish_shard_buf(
 			shard_buf,
 			blocks,
@@ -1259,6 +1304,11 @@ fn packet_layout(
 
 #[cfg(test)]
 mod tests {
+	use aes_gcm::{
+		Aes128Gcm, Key,
+		aead::{AeadInOut, KeyInit, Nonce},
+	};
+
 	#[test]
 	fn fec_threads_scale_with_the_host_and_respect_an_explicit_count() {
 		use super::fec_threads_for;
