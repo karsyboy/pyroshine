@@ -111,7 +111,7 @@ uint local_index;
 #include "dwt_common.h"
 
 #if FUSE_CHROMA_444
-shared SHARED_VEC2 shared_chroma[2][(BLOCK_SIZE + 2 * APRON) / 2][BLOCK_SIZE + 2 * APRON];
+shared SHARED_VEC2 shared_chroma[2][(BLOCK_SIZE + 2 * APRON) / 2][(BLOCK_SIZE + 2 * APRON) + 1];
 #if !FP16 && PRECISION == 1
 void store_chroma(uint c, uint y, uint x, VEC2 v) { shared_chroma[c][y][x] = packHalf2x16(v); }
 VEC2 load_input_shared(int src_comp, uint y, uint x)

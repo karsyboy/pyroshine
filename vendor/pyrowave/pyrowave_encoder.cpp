@@ -69,28 +69,35 @@ struct DWTQuantPushData
 	int32_t block_stride;
 };
 
+static constexpr uint32_t MaxDispatchBands = 48;
+static constexpr uint32_t MaxDispatchX = 65535;
+
+struct AnalyzeBandInfo
+{
+	uvec4 wg_and_res8;
+	ivec4 offsets;
+};
+
+struct PackingBandInfo
+{
+	uvec4 wg_and_res32;
+	uvec4 res8_and_q;
+	ivec4 offsets;
+};
+
 struct BlockPackingPushData
 {
-	ivec2 resolution;
-	ivec2 resolution_32x32_blocks;
-	ivec2 resolution_8x8_blocks;
-	uint32_t quant_resolution_code;
+	uint32_t num_bands;
+	uint32_t total_wgs;
+	uint32_t dispatch_x;
 	uint32_t sequence_count;
-	uint32_t block_offset_32x32;
-	uint32_t block_stride_32x32;
-	uint32_t block_offset_8x8;
-	uint32_t block_stride_8x8;
 };
 
 struct AnalyzeRateControlPushData
 {
-	ivec2 resolution;
-	ivec2 resolution_8x8_blocks;
-	int32_t block_offset_8x8;
-	int32_t block_stride_8x8;
-	int32_t block_offset_32x32;
-	int32_t block_stride_32x32;
-	uint32_t total_wg_count;
+	uint32_t num_bands;
+	uint32_t total_wgs;
+	uint32_t dispatch_x;
 	uint32_t num_blocks_aligned;
 	uint32_t block_index_shamt;
 	uint32_t frame_tag;
@@ -106,6 +113,11 @@ struct RDOperation
 struct Encoder::Impl final : public WaveletBuffers
 {
 	BufferHandle bucket_buffer, meta_buffer, block_stat_buffer, payload_data, quant_buffer;
+	BufferHandle analyze_band_ubo, packing_band_ubo;
+	uint32_t num_dispatch_bands = 0;
+	uint32_t total_analyze_wgs = 0;
+	uint32_t total_packing_wgs = 0;
+	PackingBandInfo packing_bands_template[MaxDispatchBands] = {};
 
 	bool encode(CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers);
 	bool encode_rgb(CommandBuffer &cmd, const RGBInput &rgb, const BitstreamBuffers &buffers);
@@ -249,6 +261,61 @@ void Encoder::Impl::init_block_meta()
 	bucket_buffer = device->create_buffer(info);
 	device->set_name(*bucket_buffer, "bucket-buffer");
 	bucket_buffer_cleared = false;
+
+	AnalyzeBandInfo analyze_bands[MaxDispatchBands] = {};
+	num_dispatch_bands = 0;
+	total_analyze_wgs = 0;
+	total_packing_wgs = 0;
+
+	for (int level = 0; level < DecompositionLevels; level++)
+	{
+		auto level_width = wavelet_img_high_res->get_width(level);
+		auto level_height = wavelet_img_high_res->get_height(level);
+		uint32_t res_32x = (level_width + 31) / 32;
+		uint32_t res_32y = (level_height + 31) / 32;
+		uint32_t res_8x = (level_width + 7) / 8;
+		uint32_t res_8y = (level_height + 7) / 8;
+		uint32_t pack_wg_x = (res_32x + 1) / 2;
+		uint32_t pack_wg_y = (res_32y + 1) / 2;
+
+		for (int component = 0; component < NumComponents; component++)
+		{
+			if (level == 0 && component != 0 && chroma == ChromaSubsampling::Chroma420)
+				continue;
+
+			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
+			{
+				assert(num_dispatch_bands < MaxDispatchBands);
+				auto &meta = block_meta[component][level][band];
+				total_analyze_wgs += res_32x * res_32y;
+				analyze_bands[num_dispatch_bands].wg_and_res8 = uvec4(total_analyze_wgs, res_32x, res_8x, res_8y);
+				analyze_bands[num_dispatch_bands].offsets = ivec4(
+					meta.block_offset_8x8, meta.block_stride_8x8,
+					meta.block_offset_32x32, meta.block_stride_32x32);
+
+				total_packing_wgs += pack_wg_x * pack_wg_y;
+				float quant_res = get_quant_resolution(level, component, band);
+				packing_bands_template[num_dispatch_bands].wg_and_res32 = uvec4(total_packing_wgs, pack_wg_x, res_32x, res_32y);
+				packing_bands_template[num_dispatch_bands].res8_and_q = uvec4(res_8x, res_8y, encode_quant(1.0f / quant_res), 0u);
+				packing_bands_template[num_dispatch_bands].offsets = ivec4(
+					meta.block_offset_32x32, meta.block_stride_32x32,
+					meta.block_offset_8x8, meta.block_stride_8x8);
+
+				num_dispatch_bands++;
+			}
+		}
+	}
+
+	BufferCreateInfo ubo_info = {};
+	ubo_info.domain = BufferDomain::Device;
+	ubo_info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+	ubo_info.size = sizeof(analyze_bands);
+	analyze_band_ubo = device->create_buffer(ubo_info, analyze_bands);
+	device->set_name(*analyze_band_ubo, "analyze-band-ubo");
+
+	ubo_info.size = sizeof(packing_bands_template);
+	packing_band_ubo = device->create_buffer(ubo_info, packing_bands_template);
+	device->set_name(*packing_band_ubo, "packing-band-ubo");
 }
 
 bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
@@ -273,46 +340,30 @@ bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &bu
 		return false;
 	}
 
-	for (int level = 0; level < DecompositionLevels; level++)
+	if (quant_scale < 0.0f)
 	{
-		auto level_width = wavelet_img_high_res->get_width(level);
-		auto level_height = wavelet_img_high_res->get_height(level);
-
-		for (int component = 0; component < NumComponents; component++)
+		cmd.set_uniform_buffer(0, 6, *packing_band_ubo);
+	}
+	else
+	{
+		auto *override_bands = cmd.allocate_typed_constant_data<PackingBandInfo>(0, 6, MaxDispatchBands);
+		uint32_t q_code = encode_quant(1.0f / quant_scale);
+		for (uint32_t i = 0; i < num_dispatch_bands; i++)
 		{
-			// Ignore top-level CbCr when doing 420 subsampling.
-			if (level == 0 && component != 0 && chroma == ChromaSubsampling::Chroma420)
-				continue;
-
-			PYROWAVE_BEGIN_REGION_FMT(cmd, "level %d, component %d", level, component);
-
-			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
-			{
-				BlockPackingPushData packing_push = {};
-				packing_push.resolution = ivec2(level_width, level_height);
-				packing_push.resolution_32x32_blocks = ivec2((level_width + 31) / 32, (level_height + 31) / 32);
-				packing_push.resolution_8x8_blocks = ivec2((level_width + 7) / 8, (level_height + 7) / 8);
-
-				auto quant_res = quant_scale < 0.0f ? get_quant_resolution(level, component, band) : quant_scale;
-				packing_push.quant_resolution_code = encode_quant(1.0f / quant_res);
-				packing_push.sequence_count = sequence_count;
-
-				auto &meta = block_meta[component][level][band];
-
-				packing_push.block_offset_32x32 = meta.block_offset_32x32;
-				packing_push.block_stride_32x32 = meta.block_stride_32x32;
-				packing_push.block_offset_8x8 = meta.block_offset_8x8;
-				packing_push.block_stride_8x8 = meta.block_stride_8x8;
-				cmd.push_constants(&packing_push, 0, sizeof(packing_push));
-
-				cmd.dispatch((packing_push.resolution_32x32_blocks.x + 1) / 2,
-				             (packing_push.resolution_32x32_blocks.y + 1) / 2,
-				             1);
-			}
-
-			PYROWAVE_END_REGION(cmd);
+			override_bands[i] = packing_bands_template[i];
+			override_bands[i].res8_and_q.z = q_code;
 		}
 	}
+
+	uint32_t dispatch_x = std::min(total_packing_wgs, MaxDispatchX);
+	uint32_t dispatch_y = (total_packing_wgs + dispatch_x - 1u) / dispatch_x;
+	BlockPackingPushData packing_push = {};
+	packing_push.num_bands = num_dispatch_bands;
+	packing_push.total_wgs = total_packing_wgs;
+	packing_push.dispatch_x = dispatch_x;
+	packing_push.sequence_count = sequence_count;
+	cmd.push_constants(&packing_push, 0, sizeof(packing_push));
+	cmd.dispatch(dispatch_x, dispatch_y, 1);
 
 	auto end_packing = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -402,44 +453,18 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
 		return false;
 	}
 
-	// Quantize
-	for (int level = 0; level < DecompositionLevels; level++)
-	{
-		for (int component = 0; component < NumComponents; component++)
-		{
-			// Ignore top-level CbCr when doing 420 subsampling.
-			if (level == 0 && component != 0 && chroma == ChromaSubsampling::Chroma420)
-				continue;
-
-			AnalyzeRateControlPushData push = {};
-
-			PYROWAVE_BEGIN_REGION_FMT(cmd, "level %d, component %d", level, component);
-
-			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
-			{
-				auto level_width = wavelet_img_high_res->get_width(level);
-				auto level_height  = wavelet_img_high_res->get_height(level);
-
-				push.resolution.x = level_width;
-				push.resolution.y = level_height;
-				push.resolution_8x8_blocks.x = (level_width + 7) / 8;
-				push.resolution_8x8_blocks.y = (level_height + 7) / 8;
-				push.block_offset_8x8 = block_meta[component][level][band].block_offset_8x8;
-				push.block_stride_8x8 = block_meta[component][level][band].block_stride_8x8;
-				push.block_offset_32x32 = block_meta[component][level][band].block_offset_32x32;
-				push.block_stride_32x32 = block_meta[component][level][band].block_stride_32x32;
-				push.total_wg_count = block_count_32x32;
-				push.num_blocks_aligned = compute_block_count_per_subdivision(block_count_32x32) * BlockSpaceSubdivision;
-				push.block_index_shamt = Util::floor_log2(compute_block_count_per_subdivision(block_count_32x32));
-				push.frame_tag = rdo_epoch << 8u;
-
-				cmd.push_constants(&push, 0, sizeof(push));
-				cmd.dispatch((level_width + 31) / 32, (level_height + 31) / 32, 1);
-			}
-
-			PYROWAVE_END_REGION(cmd);
-		}
-	}
+	cmd.set_uniform_buffer(0, 2, *analyze_band_ubo);
+	uint32_t dispatch_x = std::min(total_analyze_wgs, MaxDispatchX);
+	uint32_t dispatch_y = (total_analyze_wgs + dispatch_x - 1u) / dispatch_x;
+	AnalyzeRateControlPushData push = {};
+	push.num_bands = num_dispatch_bands;
+	push.total_wgs = total_analyze_wgs;
+	push.dispatch_x = dispatch_x;
+	push.num_blocks_aligned = compute_block_count_per_subdivision(block_count_32x32) * BlockSpaceSubdivision;
+	push.block_index_shamt = Util::floor_log2(compute_block_count_per_subdivision(block_count_32x32));
+	push.frame_tag = rdo_epoch << 8u;
+	cmd.push_constants(&push, 0, sizeof(push));
+	cmd.dispatch(dispatch_x, dispatch_y, 1);
 
 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);

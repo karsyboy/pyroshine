@@ -17,7 +17,7 @@ pinned Pyroshine commit.
 
 The series replaces the former `karsyboy/pyrowave` fork, whose own commits on
 top of upstream it reproduces (patches 0001 to 0005), plus the Granite patch
-Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 to 0020).
+Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 to 0021).
 
 ## Changes from upstream
 
@@ -43,6 +43,7 @@ Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 t
 | `0018-encoder-fuse-1to1-rgb-into-dwt-level0.patch` | Add `shaders/dwt_quant_rgb.comp` and `Encoder::encode_rgb` to fuse 1:1 RGB-to-YCbCr conversion (including color transforms, dithering, narrow range, and 0–2 late overlays) directly into DWT Level 0 Y while writing only Cb/Cr planes and lazily allocating `scaler_planes[0]` for the `VideoScaler` fallback. | Eliminates the `VideoScaler::rescale` pass and the 33.2 MB/frame 4K Y intermediate plane round-trip (plus ~16.6 MiB VRAM) on native-resolution RGB streams while preserving Pyrolight bitstream compatibility across all 288 cross-codec matrix cases. |
 | `0019-encoder-fuse-444-chroma-into-dwt-level0.patch` | Add a `FUSE_CHROMA_444` variant to `shaders/dwt_quant_rgb.comp` using `shared_chroma[2][20][40]` and a non-unrolled `comp = 0..2` loop so 1:1 4:4:4 RGB streams run Level-0 Y, Cb, and Cr DWT+Quant directly from shared memory, writing only `component_ll_views[0..2][0]`, and lazily allocate `scaler_planes[1..2]` for 4:4:4 only on the `VideoScaler` fallback. | Eliminates the remaining 66.4 MB/frame 4K full-res Cb/Cr round-trip, two 4K dispatches, a barrier, and ~33.2 MiB device VRAM on 1:1 4:4:4 RGB streams while leaving the 4:2:0 variant's LDS footprint and output unchanged. |
 | `0020-encoder-frame-tagged-rdo-and-shader-opts.patch` | Version-tag `RDOperation` entries in `bucket_buffer` with a 24-bit monotonic frame epoch so per-frame clears zero only the 8 KiB header and bucket totals instead of the full 16–32 MiB RDO table, and optimize `dwt_quant.comp`, `dwt_quant_rgb.comp`, `analyze_rate_control.comp`, and `block_packing.comp` (integer shift error evaluation, zero-block early outs, VGPR reduction, packed clustered reductions, subgroup-aggregated packing atomics, and register-packed sign-plane writes). | Eliminates 16 MiB (4:2:0) or 32 MiB (4:4:4) per-frame `vkCmdFillBuffer` traffic and cuts encoder wall-clock GPU time by ~0.51 ms at 4K 4:2:0 HDR and ~1.02 ms at 4K 4:4:4 HDR on Radeon 760M with bit-identical decoded output. |
+| `0021-encoder-batch-analyze-packing-dispatches-and-pad-chroma-lds.patch` | Precompute per-band workgroup ranges and metadata strides into static device UBOs (`analyze_band_ubo`, `packing_band_ubo`) so `analyze_rdo` and `block_packing` each run in one batched dispatch (with a transient UBO fallback for explicit `quant_scale`), and pad `shared_chroma` in `dwt_quant_rgb.comp` from 40 to 41 columns. | Replaces 84 (4:2:0) or 96 (4:4:4) per-frame Vulkan dispatches and push-constant updates with 2 dispatches, removes 8-way LDS bank conflicts on 4:4:4 vertical chroma loads, and preserves bit-identical decoded output. |
 
 Candidates for upstream: 0001, 0002 and the checked-completion part of 0004 fix
 upstream defects with no API change. The color-metadata setter fills fields the
