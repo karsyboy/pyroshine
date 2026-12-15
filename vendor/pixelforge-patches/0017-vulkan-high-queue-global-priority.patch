@@ -1,0 +1,141 @@
+From ca8db25da5c69a492c01cad61429531accd5030c Mon Sep 17 00:00:00 2001
+From: Pyroshine <pyroshine@local>
+Date: Mon, 14 Dec 2026 22:00:17 -0700
+Subject: [PATCH] vulkan: request VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR on compute
+ and encode queues
+
+When VK_KHR_global_priority or VK_EXT_global_priority is supported,
+request HIGH global priority on Pixelforge's compute and video-encode
+queues so color conversion and hardware video encoding are not starved
+behind GPU-bound game workloads. Fall back transparently to MEDIUM when
+the process lacks CAP_SYS_NICE (VK_ERROR_NOT_PERMITTED_KHR) or queue
+creation rejects HIGH, and log the granted priority.
+---
+ src/vulkan.rs | 82 ++++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 78 insertions(+), 4 deletions(-)
+
+diff --git a/src/vulkan.rs b/src/vulkan.rs
+index 09ee6b7..d8367cf 100644
+--- a/src/vulkan.rs
++++ b/src/vulkan.rs
+@@ -1858,7 +1858,25 @@ impl VideoContext {
+             unique_families.push(graphics_queue_family);
+         }
+ 
+-        let queue_create_infos: Vec<vk::DeviceQueueCreateInfo> = unique_families
++        let has_global_priority_khr = selected_device_exts
++            .as_ref()
++            .is_some_and(|exts| has_extension(exts, ash::khr::global_priority::NAME));
++        let has_global_priority_ext = !has_global_priority_khr
++            && selected_device_exts
++                .as_ref()
++                .is_some_and(|exts| has_extension(exts, ash::ext::global_priority::NAME));
++        let has_global_priority = has_global_priority_khr || has_global_priority_ext;
++
++        let mut high_priority_infos: Vec<vk::DeviceQueueGlobalPriorityCreateInfoKHR> =
++            unique_families
++                .iter()
++                .map(|_| {
++                    vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
++                        .global_priority(vk::QueueGlobalPriorityKHR::HIGH)
++                })
++                .collect();
++
++        let medium_queue_create_infos: Vec<vk::DeviceQueueCreateInfo> = unique_families
+             .iter()
+             .map(|&family| {
+                 vk::DeviceQueueCreateInfo::default()
+@@ -1867,6 +1885,24 @@ impl VideoContext {
+             })
+             .collect();
+ 
++        let high_queue_create_infos: Vec<vk::DeviceQueueCreateInfo> = unique_families
++            .iter()
++            .zip(high_priority_infos.iter_mut())
++            .map(|(&family, priority_info)| {
++                let info = vk::DeviceQueueCreateInfo::default()
++                    .queue_family_index(family)
++                    .queue_priorities(&queue_priorities);
++                if has_global_priority
++                    && (family == compute_queue_family
++                        || video_encode_queue_family == Some(family))
++                {
++                    info.push(priority_info)
++                } else {
++                    info
++                }
++            })
++            .collect();
++
+         // Required device extensions; the video queue extension only with a
+         // video queue (a compute-only context must not require it).
+         let mut extension_names = vec![
+@@ -2043,6 +2079,11 @@ impl VideoContext {
+             // Add the 2-plane 444 formats extension.
+             push_ext(ash::ext::ycbcr_2plane_444_formats::NAME.as_ptr());
+         }
++        if has_global_priority_khr {
++            push_ext(ash::khr::global_priority::NAME.as_ptr());
++        } else if has_global_priority_ext {
++            push_ext(ash::ext::global_priority::NAME.as_ptr());
++        }
+ 
+         // Enable AV1 video encode feature only if AV1 is supported.
+         // Only include AV1 features in the pNext chain when AV1 is actually supported,
+@@ -2057,8 +2098,13 @@ impl VideoContext {
+             debug!("  - {}", ext_name.to_string_lossy());
+         }
+ 
++        let initial_queues = if has_global_priority {
++            &high_queue_create_infos
++        } else {
++            &medium_queue_create_infos
++        };
+         let mut device_create_info = vk::DeviceCreateInfo::default()
+-            .queue_create_infos(&queue_create_infos)
++            .queue_create_infos(initial_queues)
+             .enabled_extension_names(&extension_names)
+             .push(&mut sync2_features)
+             .push(&mut timeline_features);
+@@ -2099,8 +2145,36 @@ impl VideoContext {
+             device_create_info = device_create_info.push(&mut ycbcr_2plane_444_features);
+         }
+ 
+-        let device = unsafe { instance.create_device(physical_device, &device_create_info, None) }
+-            .map_err(PixelForgeError::vk("vkCreateDevice"))?;
++        let (device, granted_priority) = match unsafe {
++            instance.create_device(physical_device, &device_create_info, None)
++        } {
++            Ok(device) => (
++                device,
++                if has_global_priority {
++                    vk::QueueGlobalPriorityKHR::HIGH
++                } else {
++                    vk::QueueGlobalPriorityKHR::MEDIUM
++                },
++            ),
++            Err(err) if has_global_priority => {
++                debug!(
++                    ?err,
++                    "VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR unavailable on compute/encode queues; falling back to MEDIUM"
++                );
++                let fallback_info = device_create_info.queue_create_infos(&medium_queue_create_infos);
++                let device = unsafe {
++                    instance.create_device(physical_device, &fallback_info, None)
++                }
++                .map_err(PixelForgeError::vk("vkCreateDevice"))?;
++                (device, vk::QueueGlobalPriorityKHR::MEDIUM)
++            }
++            Err(err) => return Err(PixelForgeError::vk("vkCreateDevice")(err)),
++        };
++        info!(
++            global_priority = ?granted_priority,
++            global_priority_supported = has_global_priority,
++            "Created Vulkan device queues"
++        );
+ 
+         // Get queues.
+         let video_encode_queue =
+-- 
+2.56.1
+

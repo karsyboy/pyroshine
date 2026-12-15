@@ -30,6 +30,7 @@ use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::{Fourcc, Modifier};
+use smithay::backend::egl::context::ContextPriority;
 use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::{Capability, GlesRenderer};
@@ -534,7 +535,13 @@ fn run_compositor(
 		GbmDevice::new(render_fd_egl).map_err(|e| format!("Failed to create GBM device for EGL: {e}"))?;
 	let egl_display =
 		unsafe { EGLDisplay::new(gbm_device_egl) }.map_err(|e| format!("Failed to create EGL display: {e}"))?;
-	let egl_context = EGLContext::new(&egl_display).map_err(|e| format!("Failed to create EGL context: {e}"))?;
+	let egl_context = match EGLContext::new_with_priority(&egl_display, ContextPriority::High) {
+		Ok(context) => context,
+		Err(err) => {
+			tracing::debug!("High-priority EGL context unavailable ({err}); falling back to default priority");
+			EGLContext::new(&egl_display).map_err(|e| format!("Failed to create EGL context: {e}"))?
+		},
+	};
 
 	// Use all supported capabilities except per-texture Fencing.
 	// Moonshine renders with a single non-shared EGL context and the

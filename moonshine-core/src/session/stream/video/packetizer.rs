@@ -207,12 +207,7 @@ enum VideoEncryption {
 }
 
 #[inline]
-fn encrypt_shard_slot(
-	cipher: &LessSafeKey,
-	counter: u64,
-	frame_number_le: [u8; 4],
-	slot: &mut [u8],
-) -> Result<(), ()> {
+fn encrypt_shard_slot(cipher: &LessSafeKey, counter: u64, frame_number_le: [u8; 4], slot: &mut [u8]) -> Result<(), ()> {
 	// Build the 12-byte IV: bytes 0..8 = counter (LE), byte 11 = 'V'.
 	let mut iv = [0u8; 12];
 	iv[..8].copy_from_slice(&counter.to_le_bytes());

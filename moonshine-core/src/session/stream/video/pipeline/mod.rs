@@ -5,7 +5,7 @@
 
 pub(crate) mod backend;
 pub(crate) mod convert;
-pub(super) mod dmabuf;
+pub(crate) mod dmabuf;
 pub(crate) mod encode_caps;
 pub(super) mod failure;
 mod hdr_sei;
@@ -154,7 +154,7 @@ impl Drop for OverlaySupport<'_> {
 	}
 }
 
-/// Import a single-plane client DMA-BUF layer through the frame importer.
+/// Import a single-BO client DMA-BUF layer through the frame importer.
 fn import_overlay(
 	importer: &DmaBufImporter,
 	dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf,
@@ -162,22 +162,32 @@ fn import_overlay(
 	use smithay::backend::allocator::Buffer;
 	use std::os::fd::AsFd;
 	let modifier: u64 = dmabuf.format().modifier.into();
-	let plane = dmabuf
-		.handles()
-		.zip(dmabuf.offsets())
-		.zip(dmabuf.strides())
-		.map(|((fd, offset), stride)| DmaBufPlane {
+	let mut planes = [DmaBufPlane {
+		fd: -1,
+		offset: 0,
+		stride: 0,
+		modifier,
+	}; dmabuf::MAX_PLANES];
+	let mut count = 0;
+	for ((fd, offset), stride) in dmabuf.handles().zip(dmabuf.offsets()).zip(dmabuf.strides()) {
+		if count == dmabuf::MAX_PLANES {
+			return Err(format!("layer DMA-BUF exceeds {} planes", dmabuf::MAX_PLANES));
+		}
+		planes[count] = DmaBufPlane {
 			fd: fd.as_fd().as_raw_fd(),
 			offset,
 			stride,
 			modifier,
-		})
-		.next()
-		.ok_or("layer DMA-BUF has no planes")?;
+		};
+		count += 1;
+	}
+	if count == 0 {
+		return Err("layer DMA-BUF has no planes".to_string());
+	}
 	let format = drm_fourcc_to_vk(dmabuf.format().code as u32)?;
-	// The frame owns a strong reference to `dmabuf`, so the descriptor stays
-	// open for this call; Vulkan receives a duplicate.
-	importer.import(dmabuf.width(), dmabuf.height(), format, &[plane])
+	// The frame owns a strong reference to `dmabuf`, so the descriptors stay
+	// open for this call; Vulkan receives a duplicate of plane 0's BO.
+	importer.import(dmabuf.width(), dmabuf.height(), format, &planes[..count])
 }
 
 fn conventional_can_admit(in_flight: &AtomicUsize, limit: usize) -> bool {

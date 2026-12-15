@@ -641,6 +641,7 @@ impl ShardBuf {
 	}
 
 	/// Returns a mutable reference to the prefix portion of the shard.
+	#[cfg(test)]
 	pub fn prefix_mut(&mut self, index: usize) -> &mut [u8] {
 		debug_assert!(index < self.shard_count);
 		let start = (self.block_start + index) * self.stride;

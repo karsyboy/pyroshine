@@ -309,6 +309,16 @@ impl DmaBufImporter {
 		planes: &[DmaBufPlane],
 	) -> Result<(vk::Image, vk::DeviceMemory), String> {
 		let (plane_layouts, plane_layout_count) = subresource_layouts(planes)?;
+		if planes.len() > 1 {
+			// SAFETY: caller guarantees every `DmaBufPlane::fd` stays open for the duration of `import`.
+			let first = unsafe { BorrowedFd::borrow_raw(planes[0].fd) };
+			if planes[1..]
+				.iter()
+				.any(|p| !same_buffer(first, unsafe { BorrowedFd::borrow_raw(p.fd) }))
+			{
+				return Err("Multi-plane DMA-BUF planes belong to distinct memory objects".to_string());
+			}
+		}
 
 		let device = self.context.device();
 

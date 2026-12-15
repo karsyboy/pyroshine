@@ -824,12 +824,35 @@ fn directly_exportable(
 		.collect()
 }
 
+/// Whether `dmabuf` matches an importable `(fourcc, modifier, plane_count)`
+/// entry and (for multi-plane modifiers such as AMD DCC) backs every plane
+/// with the same underlying DMA-BUF memory object.
+fn dmabuf_is_importable(importable: &crate::gpu::ImportableModifiers, dmabuf: &Dmabuf) -> bool {
+	let format = dmabuf.format();
+	let Some(expected_planes) = importable.plane_count(format.code as u32, format.modifier.into()) else {
+		return false;
+	};
+	if dmabuf.num_planes() != expected_planes as usize {
+		return false;
+	}
+	if expected_planes > 1 {
+		let mut handles = dmabuf.handles();
+		let Some(first) = handles.next() else {
+			return false;
+		};
+		if handles.any(|fd| !crate::session::stream::video::dmabuf::same_buffer(first, fd)) {
+			return false;
+		}
+	}
+	true
+}
+
 /// GBM may substitute a modifier it was not asked for (NVIDIA's GBM answers a
 /// linear-only request with an implicit-modifier buffer). The encoders cannot
 /// import such a capture buffer, so reject setup before publishing any frames.
 fn require_importable(importable: &crate::gpu::ImportableModifiers, dmabuf: &Dmabuf) -> Result<(), String> {
 	let format = dmabuf.format();
-	if dmabuf.num_planes() != 1 || !importable.contains(format.code as u32, format.modifier.into()) {
+	if !dmabuf_is_importable(importable, dmabuf) {
 		return Err(format!(
 			"GBM allocated a capture buffer ({format:?}, {} planes) that the encoders' Vulkan device cannot import",
 			dmabuf.num_planes()
@@ -2014,11 +2037,7 @@ impl MoonshineCompositor {
 				Fourcc::Xrgb8888 | Fourcc::Xbgr8888 => true,
 				_ => return Err(()),
 			};
-			if dmabuf.num_planes() != 1
-				|| !self
-					.importable
-					.contains(dmabuf.format().code as u32, dmabuf.format().modifier.into())
-			{
+			if !dmabuf_is_importable(&self.importable, dmabuf) {
 				return Err(());
 			}
 			let layer = super::frame::FrameOverlay {
@@ -3203,14 +3222,15 @@ impl MoonshineCompositor {
 			return Err(DirectReject::NotDmabuf);
 		};
 		let client_dmabuf = client_dmabuf.clone();
-		// The encoders read single-plane RGB buffers whose modifier their
-		// Vulkan device imports; GLES composition converts anything else.
-		if client_dmabuf.num_planes() != 1
-			|| !self.importable.contains(
-				client_dmabuf.format().code as u32,
-				client_dmabuf.format().modifier.into(),
-			) {
-			tracing::trace!("Direct scanout: unsupported format {:?}", client_dmabuf.format());
+		// The encoders read single-BO RGB buffers (including multi-plane AMD DCC
+		// modifiers backed by one BO) whose modifier their Vulkan device imports;
+		// GLES composition converts anything else.
+		if !dmabuf_is_importable(&self.importable, &client_dmabuf) {
+			tracing::trace!(
+				"Direct scanout: unsupported format {:?} ({} planes)",
+				client_dmabuf.format(),
+				client_dmabuf.num_planes(),
+			);
 			return Err(DirectReject::Format);
 		}
 
@@ -3914,6 +3934,59 @@ mod tests {
 		let substituted = require_importable(&importable, &buffer(Modifier::Invalid, 1)).unwrap_err();
 		assert!(substituted.contains("cannot import"), "{substituted}");
 		assert!(require_importable(&importable, &buffer(Modifier::Linear, 2)).is_err());
+	}
+
+	#[test]
+	fn multi_plane_modifier_accepts_single_bo_and_rejects_multi_bo_or_wrong_count() {
+		use crate::gpu::ImportableModifiers;
+		use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
+		use smithay::backend::allocator::{Fourcc, Modifier};
+		const AMD_DCC_MOD: u64 = 0x0200_0000_0000_1803;
+		let importable = ImportableModifiers::from_entries(vec![
+			(Fourcc::Xrgb8888 as u32, u64::from(Modifier::Linear), 1),
+			(Fourcc::Xrgb8888 as u32, AMD_DCC_MOD, 2),
+		]);
+		// Desktop Mode PipeWire queries keep single-plane modifiers only.
+		assert_eq!(importable.modifiers(Fourcc::Xrgb8888 as u32), vec![0]);
+		assert_eq!(importable.plane_count(Fourcc::Xrgb8888 as u32, AMD_DCC_MOD), Some(2));
+
+		// Two planes backed by the same BO (duped fd) are accepted.
+		let shared = tempfile::tempfile().unwrap();
+		let duped: std::os::fd::OwnedFd = shared.try_clone().unwrap().into();
+		let shared: std::os::fd::OwnedFd = shared.into();
+		let mut single_bo = Dmabuf::builder(
+			(64, 64),
+			Fourcc::Xrgb8888,
+			Modifier::from(AMD_DCC_MOD),
+			DmabufFlags::empty(),
+		);
+		assert!(single_bo.add_plane(shared, 0, 256));
+		assert!(single_bo.add_plane(duped, 16384, 64));
+		assert!(require_importable(&importable, &single_bo.build().unwrap()).is_ok());
+
+		// Two planes backed by distinct BOs are rejected.
+		let fd_a: std::os::fd::OwnedFd = tempfile::tempfile().unwrap().into();
+		let fd_b: std::os::fd::OwnedFd = tempfile::tempfile().unwrap().into();
+		let mut multi_bo = Dmabuf::builder(
+			(64, 64),
+			Fourcc::Xrgb8888,
+			Modifier::from(AMD_DCC_MOD),
+			DmabufFlags::empty(),
+		);
+		assert!(multi_bo.add_plane(fd_a, 0, 256));
+		assert!(multi_bo.add_plane(fd_b, 16384, 64));
+		assert!(require_importable(&importable, &multi_bo.build().unwrap()).is_err());
+
+		// Wrong plane count for the modifier (1 instead of 2) is rejected.
+		let fd_c: std::os::fd::OwnedFd = tempfile::tempfile().unwrap().into();
+		let mut too_few = Dmabuf::builder(
+			(64, 64),
+			Fourcc::Xrgb8888,
+			Modifier::from(AMD_DCC_MOD),
+			DmabufFlags::empty(),
+		);
+		assert!(too_few.add_plane(fd_c, 0, 256));
+		assert!(require_importable(&importable, &too_few.build().unwrap()).is_err());
 	}
 
 	#[test]
