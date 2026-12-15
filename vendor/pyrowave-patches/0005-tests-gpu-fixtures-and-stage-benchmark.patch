@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: karsyboy <karsyboy@k-ops.cloud>
 Date: Tue, 27 Oct 2026 11:32:21 -0400
-Subject: [PATCH 5/7] tests: packet validation, overlay, color pipeline and
+Subject: [PATCH] tests: packet validation, overlay, color pipeline and
  cross-codec checks
 
 - packet-validation (CTest, CPU only): malformed coefficient packets.
@@ -14,10 +14,18 @@ Subject: [PATCH 5/7] tests: packet validation, overlay, color pipeline and
 - pyrowave-stage-bench: per-stage GPU timings and decoded-output hashes
   for shader work.
 
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+The color pipeline test creates one Vulkan instance and device for all
+its cases; each case creates and destroys its own PyroWave device,
+encoder and decoder and waits for the device to go idle. An instance per
+case reloads the driver each time, and NVIDIA's libnvidia-tls takes
+static TLS that glibc does not reclaim on unload: on an RTX 3080 (driver
+620.85.02) the 27th instance failed with "cannot allocate memory in
+static TLS block".
+
+Co-authored-by: Pyroshine <pyroshine@local>
 ---
  CMakeLists.txt                        |  33 ++
- pyrowave_color_pipeline_test.cpp      | 311 +++++++++++++++
+ pyrowave_color_pipeline_test.cpp      | 318 ++++++++++++++++
  pyrowave_cross_codec_test.cpp         | 312 +++++++++++++++
  pyrowave_overlay_test.cpp             | 525 ++++++++++++++++++++++++++
  pyrowave_packet_validation_test.cpp   |  22 ++
@@ -32,7 +40,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  tests/fixtures/nonary-self/hdr444.bin | Bin 0 -> 23308 bytes
  tests/fixtures/nonary-self/sdr420.bin | Bin 0 -> 26572 bytes
  tests/fixtures/nonary-self/sdr444.bin | Bin 0 -> 43500 bytes
- 16 files changed, 1626 insertions(+)
+ 16 files changed, 1633 insertions(+)
  create mode 100644 pyrowave_color_pipeline_test.cpp
  create mode 100644 pyrowave_cross_codec_test.cpp
  create mode 100644 pyrowave_overlay_test.cpp
@@ -92,10 +100,10 @@ index d8e89c5..d35fe45 100644
 +endif()
 diff --git a/pyrowave_color_pipeline_test.cpp b/pyrowave_color_pipeline_test.cpp
 new file mode 100644
-index 0000000..cf2d9c4
+index 0000000..cc13ce5
 --- /dev/null
 +++ b/pyrowave_color_pipeline_test.cpp
-@@ -0,0 +1,311 @@
+@@ -0,0 +1,318 @@
 +// Copyright (c) 2026 Hans-Kristian Arntzen
 +// SPDX-License-Identifier: MIT
 +
@@ -131,25 +139,15 @@ index 0000000..cf2d9c4
 +	if (_res != PYROWAVE_SUCCESS) { fprintf(stderr, "Got pyrowave result %d while executing %s at line %d.\n", _res, #x, __LINE__); std::terminate(); } \
 +} while(false)
 +
-+static void test_color_pipeline(bool hdr, bool ten, bool c444, int width, int height, int source_space = -1)
++// Every case shares one Vulkan instance and device. Creating an instance per
++// case makes the loader reload the driver each time, and NVIDIA's driver
++// takes static TLS that glibc does not reclaim on unload: after about 26
++// reloads vkCreateInstance finds no driver. Each case still creates and
++// destroys its own PyroWave device, encoder and decoder.
++static void test_color_pipeline(Context &ctx, Device &device,
++                                bool hdr, bool ten, bool c444, int width, int height, int source_space = -1)
 +{
 +    if (source_space < 0) source_space = hdr ? 1 : 0;
-+	ASSERT_THAT(Context::init_loader(nullptr));
-+
-+	Context ctx;
-+	ctx.set_num_thread_indices(1);
-+	ctx.set_system_handles({});
-+
-+	VkApplicationInfo app_info = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
-+	app_info.apiVersion = VK_API_VERSION_1_3;
-+	app_info.pApplicationName = "pyrowave-c-test";
-+	app_info.pEngineName = "Granite";
-+	ctx.set_application_info(&app_info);
-+
-+	ASSERT_THAT(ctx.init_instance_and_device(nullptr, 0, nullptr, 0));
-+
-+	Device device;
-+	device.set_context(ctx);
 +
 +	// Fill in a proxy instance create info.
 +	VkInstanceCreateInfo instance_create_info = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
@@ -390,22 +388,39 @@ index 0000000..cf2d9c4
 +	pyrowave_encoder_destroy(encoder);
 +	pyrowave_decoder_destroy(decoder);
 +	pyrowave_device_destroy(pyro_device);
-+
++	device.wait_idle();
 +}
 +
 +
 +int main() {
++	ASSERT_THAT(Context::init_loader(nullptr));
++
++	Context ctx;
++	ctx.set_num_thread_indices(1);
++	ctx.set_system_handles({});
++
++	VkApplicationInfo app_info = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
++	app_info.apiVersion = VK_API_VERSION_1_3;
++	app_info.pApplicationName = "pyrowave-c-test";
++	app_info.pEngineName = "Granite";
++	ctx.set_application_info(&app_info);
++
++	ASSERT_THAT(ctx.init_instance_and_device(nullptr, 0, nullptr, 0));
++
++	Device device;
++	device.set_context(ctx);
++
 +    for (auto extent : {std::pair<int,int>{130,134}, {1920,1080}, {2560,1440}, {3440,1440}, {3840,2160}})
 +        for (bool c444 : {false,true}) for (int mode=0;mode<3;mode++)
-+            test_color_pipeline(mode==2,mode!=0,c444,extent.first,extent.second);
++            test_color_pipeline(ctx, device, mode==2,mode!=0,c444,extent.first,extent.second);
 +    for (bool c444 : {false,true}) {
-+        test_color_pipeline(true,true,c444,130,134,0); // SDR -> PQ/2020
-+        test_color_pipeline(true,true,c444,130,134,2); // scRGB -> PQ/2020
-+        test_color_pipeline(false,false,c444,130,134,1); // PQ -> SDR
-+        test_color_pipeline(false,false,c444,130,134,2); // scRGB -> SDR
++        test_color_pipeline(ctx, device, true,true,c444,130,134,0); // SDR -> PQ/2020
++        test_color_pipeline(ctx, device, true,true,c444,130,134,2); // scRGB -> PQ/2020
++        test_color_pipeline(ctx, device, false,false,c444,130,134,1); // PQ -> SDR
++        test_color_pipeline(ctx, device, false,false,c444,130,134,2); // scRGB -> SDR
 +    }
-+    test_color_pipeline(false,false,true,131,133);
-+    test_color_pipeline(true,true,true,131,133);
++    test_color_pipeline(ctx, device, false,false,true,131,133);
++    test_color_pipeline(ctx, device, true,true,true,131,133);
 +}
 diff --git a/pyrowave_cross_codec_test.cpp b/pyrowave_cross_codec_test.cpp
 new file mode 100644
@@ -3980,4 +3995,7 @@ wR(d$*Ku$Q&5R2*v`@D`_LYRSpMJ|X*gh7>&ffZUsu`>4NoCs66eYlGW09s^N#sB~S
 
 literal 0
 HcmV?d00001
+
+-- 
+2.56.1
 

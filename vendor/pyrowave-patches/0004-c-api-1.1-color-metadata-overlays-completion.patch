@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: karsyboy <karsyboy@k-ops.cloud>
 Date: Tue, 27 Oct 2026 11:32:14 -0400
-Subject: [PATCH 4/7] c-api: 1.1 additions for color metadata, overlay layers
- and completion
+Subject: [PATCH] c-api: 1.1 additions for color metadata, overlay layers and
+ completion
 
 Upstream froze the C API/ABI at 1.0; these are additions on top of it,
 so the library reports 1.1.0.
@@ -11,7 +11,9 @@ so the library reports 1.1.0.
   fields (primaries, transfer, matrix, range, siting) were always zero.
   They are now written at packetize time from the metadata current when
   the frame was encoded; the scaled path derives them from its color
-  spaces and range.
+  spaces and range. It writes the limited-range bit only for RGB input:
+  NV12 and P010 are scaled without color conversion and keep their own
+  range.
 - pyrowave_encoder_encode_gpu_scaled_overlay/_layers: composite up to
   two layers (CPU texels or an imported RGBA image, with opacity) over a
   single-plane RGB input, through the patched Granite scaler.
@@ -23,16 +25,14 @@ so the library reports 1.1.0.
 - packetize validates its arguments and that the encoded blocks fit the
   output before writing.
 - The readback copy is reported as its own GPU stage.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  CMakeLists.txt              |   2 +-
  pyrowave-shared.def         |   4 +-
  pyrowave.h                  |  90 ++++++++++++-
- pyrowave_c.cpp              | 245 +++++++++++++++++++++++++++++++++---
+ pyrowave_c.cpp              | 246 +++++++++++++++++++++++++++++++++---
  pyrowave_c_interop_test.cpp |  43 ++++---
  pyrowave_c_test.cpp         |  15 ++-
- 6 files changed, 355 insertions(+), 44 deletions(-)
+ 6 files changed, 356 insertions(+), 44 deletions(-)
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index 8a470c5..d8e89c5 100644
@@ -204,7 +204,7 @@ index 9be06ca..8b0e779 100644
  pyrowave_encoder_compute_num_packets(pyrowave_encoder encoder, size_t packet_boundary, size_t *num_packets);
  PYROWAVE_PUBLIC_API pyrowave_result
 diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
-index 1654a18..f07d736 100644
+index 1654a18..266f370 100644
 --- a/pyrowave_c.cpp
 +++ b/pyrowave_c.cpp
 @@ -8,6 +8,7 @@
@@ -388,14 +388,15 @@ index 1654a18..f07d736 100644
  	device->next_frame_context();
  
  	if (!encoder->scaler_planes[0])
-@@ -1250,9 +1356,21 @@ pyrowave_encoder_encode_gpu_scaled(pyrowave_encoder encoder,
+@@ -1250,9 +1356,22 @@ pyrowave_encoder_encode_gpu_scaled(pyrowave_encoder encoder,
  	VideoScaler::RescaleInfo info = {};
  	info.input_color_space = scaling_info->input_color_space;
  	info.output_color_space = scaling_info->output_color_space;
 +	const uint32_t hdr = info.output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? 1u : 0u;
-+	// NV12 input skips color conversion, so ycbcr_range only applies to RGB input.
-+	const uint32_t narrow = scaling_info->ycbcr_range == VK_SAMPLER_YCBCR_RANGE_ITU_NARROW &&
-+	                        scaling_info->view.view_format != VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ? 1u : 0u;
++	// NV12 and P010 input skip color conversion, so ycbcr_range only applies to RGB input.
++	const bool ycbcr_input = scaling_info->view.view_format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
++	                         scaling_info->view.view_format == VK_FORMAT_G16_B16R16_2PLANE_420_UNORM;
++	const uint32_t narrow = scaling_info->ycbcr_range == VK_SAMPLER_YCBCR_RANGE_ITU_NARROW && !ycbcr_input ? 1u : 0u;
 +	encoder->color = { hdr, hdr, hdr, narrow, 0 };
  	info.crop_rect = scaling_info->crop_rect;
  	info.skip_dither = scaling_info->skip_dither;
@@ -410,7 +411,7 @@ index 1654a18..f07d736 100644
  	encoder->scaler.set_ycbcr_chroma_midpoint(scaling_info->ycbcr_chroma_midpoint);
  	encoder->scaler.set_ycbcr_range(scaling_info->ycbcr_range, ycbcr_range_bit_depth);
  
-@@ -1354,7 +1472,21 @@ pyrowave_encoder_encode_gpu_scaled(pyrowave_encoder encoder,
+@@ -1354,7 +1473,21 @@ pyrowave_encoder_encode_gpu_scaled(pyrowave_encoder encoder,
  	for (int i = 0; i < 3; i++)
  		buffers.planes[i] = &encoder->scaler_planes[i]->get_view();
  	buffers.range_scale = encoder->ycbcr_scaling_factor;
@@ -433,7 +434,7 @@ index 1654a18..f07d736 100644
  }
  
  static bool pyrowave_cpu_buffer_format_subsampled(pyrowave_cpu_buffer_format format)
-@@ -1377,6 +1509,47 @@ static bool pyrowave_cpu_buffer_format_16bit(pyrowave_cpu_buffer_format format)
+@@ -1377,6 +1510,47 @@ static bool pyrowave_cpu_buffer_format_16bit(pyrowave_cpu_buffer_format format)
  	return format > PYROWAVE_CPU_BUFFER_FORMAT_YUV444P;
  }
  
@@ -481,7 +482,7 @@ index 1654a18..f07d736 100644
  pyrowave_result
  pyrowave_encoder_set_frame_context(pyrowave_encoder encoder, int context)
  {
-@@ -1556,8 +1729,8 @@ pyrowave_encoder_compute_num_packets_with_padding(
+@@ -1556,8 +1730,8 @@ pyrowave_encoder_compute_num_packets_with_padding(
  	Util::set_thread_logging_interface(&null_logger);
  
  	auto &context = encoder->contexts[encoder->context];
@@ -492,7 +493,7 @@ index 1654a18..f07d736 100644
  
  	if (!context.queued_meta)
  		return PYROWAVE_ERROR_GENERIC;
-@@ -1586,8 +1759,8 @@ pyrowave_encoder_compute_num_critical_packets(
+@@ -1586,8 +1760,8 @@ pyrowave_encoder_compute_num_critical_packets(
  	if (bands < 0 || bands > 4)
  		return PYROWAVE_ERROR_INVALID_ARGUMENT;
  
@@ -503,7 +504,7 @@ index 1654a18..f07d736 100644
  
  	if (!context.queued_meta)
  		return PYROWAVE_ERROR_GENERIC;
-@@ -1598,27 +1771,62 @@ pyrowave_encoder_compute_num_critical_packets(
+@@ -1598,27 +1772,62 @@ pyrowave_encoder_compute_num_critical_packets(
  	return PYROWAVE_SUCCESS;
  }
  
@@ -568,7 +569,7 @@ index 1654a18..f07d736 100644
  
  	return PYROWAVE_SUCCESS;
  }
-@@ -1632,8 +1840,8 @@ pyrowave_encoder_get_mapped_raw_bitstream(
+@@ -1632,8 +1841,8 @@ pyrowave_encoder_get_mapped_raw_bitstream(
  
  	auto &context = encoder->contexts[encoder->context];
  
@@ -579,7 +580,7 @@ index 1654a18..f07d736 100644
  
  	if (!context.queued_meta || !context.queued_bitstream)
  		return PYROWAVE_ERROR_GENERIC;
-@@ -1667,8 +1875,8 @@ pyrowave_encoder_compute_block_active_words(pyrowave_encoder encoder,
+@@ -1667,8 +1876,8 @@ pyrowave_encoder_compute_block_active_words(pyrowave_encoder encoder,
  
  	auto &context = encoder->contexts[encoder->context];
  
@@ -590,7 +591,7 @@ index 1654a18..f07d736 100644
  
  	if (!context.queued_meta)
  		return PYROWAVE_ERROR_GENERIC;
-@@ -2082,7 +2290,8 @@ pyrowave_decoder_decode_cpu_buffer_complete(pyrowave_decoder decoder, const pyro
+@@ -2082,7 +2291,8 @@ pyrowave_decoder_decode_cpu_buffer_complete(pyrowave_decoder decoder, const pyro
  		return PYROWAVE_ERROR_INVALID_ARGUMENT;
  
  	auto *device = decoder->device;
@@ -756,3 +757,6 @@ index 740677d..6f0890b 100644
  	}
  
  	test_extended_cpu_formats(false);
+-- 
+2.56.1
+

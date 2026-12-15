@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: karsyboy <karsyboy@k-ops.cloud>
 Date: Tue, 27 Oct 2026 11:32:14 -0400
-Subject: [PATCH 1/7] decoder: validate coefficient packets before upload
+Subject: [PATCH] decoder: validate coefficient packets before upload
 
 A packet's header announces how many payload words follow, but the GPU
 unpacker trusts the plane counts and significance bits inside them. A
@@ -357,3 +357,6 @@ index 0000000..bef133a
 +	return ((offset + (significant + 7) / 8 + 3) & ~size_t(3)) == size;
 +}
 +}
+-- 
+2.56.1
+

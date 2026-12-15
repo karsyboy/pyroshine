@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: karsyboy <karsyboy@k-ops.cloud>
 Date: Tue, 27 Oct 2026 11:32:14 -0400
-Subject: [PATCH 2/7] encoder: size the 4:4:4 payload buffer for
- full-resolution chroma
+Subject: [PATCH] encoder: size the 4:4:4 payload buffer for full-resolution
+ chroma
 
 The temporary payload buffer is written before rate control trims the
 frame, so its size must cover the worst case. It was sized for 4:2:0
@@ -32,3 +32,6 @@ index 571ec72..aefe122 100644
  	payload_data = device->create_buffer(info);
  	device->set_name(*payload_data, "payload-data");
  
+-- 
+2.56.1
+

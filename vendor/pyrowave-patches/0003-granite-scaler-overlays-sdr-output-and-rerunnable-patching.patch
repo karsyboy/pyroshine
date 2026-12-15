@@ -1,10 +1,9 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: karsyboy <karsyboy@k-ops.cloud>
 Date: Tue, 27 Oct 2026 11:32:14 -0400
-Subject: [PATCH 3/7] granite: maintained scaler patches for overlays and SDR
- output
+Subject: [PATCH] granite: scaler overlays, SDR output and re-runnable patching
 
-checkout_granite.sh applies two Granite changes on top of the pinned
+checkout_granite.sh applies three Granite changes on top of the pinned
 commit, in order:
 
 - granite-sdr-normalization.patch: PQ input converted for SDR output is
@@ -12,39 +11,55 @@ commit, in order:
 - granite-scaler-overlay.patch: up to two premultiplied RGBA layers are
   composited 1:1 over the input before any transfer function, for late
   cursor and notification composition.
+- granite-sdr-reference-white-203.patch: SDR white is 203 nits (BT.2408)
+  when converting between SDR and PQ, as Pyroshine's compositor and its
+  H.264/HEVC/AV1 converter use; with Granite's 200, PyroWave HDR10
+  streams showed SDR content slightly dimmer than the other codecs. It
+  touches only scaler.cpp.
 
 shaders/slangmosh_scaler.hpp is regenerated from the patched scaler.
 
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+The script restores Granite's pinned files first, then applies every
+patch inside Granite's own checkout with -p2. Applying them with git
+apply from the PyroWave directory broke once the tree is vendored: a
+re-run failed (the 203-nit patch edits lines the normalization patch
+adds, so on a patched tree it neither applies nor reverses), and inside
+another Git work tree (deps/PyroWave in a client checkout, a build
+directory in the host repository) git apply resolved the paths against
+that tree's root and skipped the files.
 ---
- checkout_granite.sh                     |   13 +
- patches/granite-scaler-overlay.patch    |  164 ++++
- patches/granite-sdr-normalization.patch |   14 +
- shaders/slangmosh_scaler.hpp            | 1092 ++++++++++++-----------
- 4 files changed, 776 insertions(+), 507 deletions(-)
+ checkout_granite.sh                           |   15 +
+ patches/granite-scaler-overlay.patch          |  164 +++
+ patches/granite-sdr-normalization.patch       |   14 +
+ patches/granite-sdr-reference-white-203.patch |   24 +
+ shaders/slangmosh_scaler.hpp                  | 1092 +++++++++--------
+ 5 files changed, 802 insertions(+), 507 deletions(-)
  create mode 100644 patches/granite-scaler-overlay.patch
  create mode 100644 patches/granite-sdr-normalization.patch
+ create mode 100644 patches/granite-sdr-reference-white-203.patch
 
 diff --git a/checkout_granite.sh b/checkout_granite.sh
-index 568ee12..e3da299 100755
+index 568ee12..37bbed8 100755
 --- a/checkout_granite.sh
 +++ b/checkout_granite.sh
-@@ -24,3 +24,16 @@ update() {
+@@ -24,3 +24,18 @@ update() {
  cd Granite
  update third_party/volk
  update third_party/khronos/vulkan-headers
 +
 +# Maintained Granite changes, applied in order (later patches build on
-+# earlier ones): HDR-to-SDR normalization, then 1:1 scaler overlays.
-+# shaders/slangmosh_scaler.hpp is generated from the patched scaler.
-+cd ..
-+for name in granite-sdr-normalization.patch granite-scaler-overlay.patch; do
-+	patch_file="$PWD/patches/$name"
-+	if git apply --check "$patch_file"; then
-+		git apply "$patch_file"
-+	else
-+		git apply --reverse --check "$patch_file" || exit 1
-+	fi
++# earlier ones): HDR-to-SDR normalization, 1:1 scaler overlays, then the
++# BT.2408 reference white. shaders/slangmosh_scaler.hpp is generated from the
++# patched scaler; the last patch changes only host code.
++#
++# Every run starts from the pinned files: a later patch edits lines an earlier
++# one added, so an already patched tree can neither take nor reverse them.
++# The patches are applied inside Granite's own checkout (-p2 strips
++# a/Granite/): run from this directory, git apply would resolve their paths
++# against any work tree this directory is nested in and skip the files.
++git checkout -- .
++for name in granite-sdr-normalization.patch granite-scaler-overlay.patch granite-sdr-reference-white-203.patch; do
++	git apply -p2 "../patches/$name" || exit 1
 +done
 diff --git a/patches/granite-scaler-overlay.patch b/patches/granite-scaler-overlay.patch
 new file mode 100644
@@ -233,6 +248,36 @@ index 0000000..07da3cf
 ++		else if (info.output_color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
 ++			// PQ is in nits; SDR linear RGB is relative to 200-nit white.
 ++			sdr_scale /= 200.0f;
++ 
++ 		ubo->primary_transform[0] = vec4(sdr_scale * conv[0], 0.0f);
++ 		ubo->primary_transform[1] = vec4(sdr_scale * conv[1], 0.0f);
+diff --git a/patches/granite-sdr-reference-white-203.patch b/patches/granite-sdr-reference-white-203.patch
+new file mode 100644
+index 0000000..fa145b8
+--- /dev/null
++++ b/patches/granite-sdr-reference-white-203.patch
+@@ -0,0 +1,24 @@
++diff --git a/Granite/video/scaler.cpp b/Granite/video/scaler.cpp
++index eb581d9c..335b4259 100644
++--- a/Granite/video/scaler.cpp
+++++ b/Granite/video/scaler.cpp
++@@ -430,15 +430,16 @@ void VideoScaler::rescale(CommandBuffer &cmd, const RescaleInfo &info)
++ 
++ 		float sdr_scale = 1.0f;
++ 		if (info.input_color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
++-			sdr_scale = 200.0f;
+++			// BT.2408 reference white, as Pyroshine's compositor and converter use.
+++			sdr_scale = 203.0f;
++ 		else if (info.input_color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT)
++ 			sdr_scale = 80.0f;
++ 
++ 		if (info.output_color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT)
++ 			sdr_scale /= 80.0f;
++ 		else if (info.output_color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
++-			// PQ is in nits; SDR linear RGB is relative to 200-nit white.
++-			sdr_scale /= 200.0f;
+++			// PQ is in nits; SDR linear RGB is relative to 203-nit white.
+++			sdr_scale /= 203.0f;
 + 
 + 		ubo->primary_transform[0] = vec4(sdr_scale * conv[0], 0.0f);
 + 		ubo->primary_transform[1] = vec4(sdr_scale * conv[1], 0.0f);
@@ -1361,3 +1406,6 @@ index 4a039bb..cdfb439 100644
  }
  }
  #endif
+-- 
+2.56.1
+
