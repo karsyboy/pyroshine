@@ -638,10 +638,12 @@ main() {
     CMDS+=("systemd-run --quiet --wait --pipe -p 'User=${user}' -p 'SupplementaryGroups=pyroshine render' '${start_script}' healthcheck || true")
   fi
 
-  # Reenable also migrates old default.target.wants links to multi-user.target.
+  # Reenable also migrates old default.target.wants links to multi-user.target. Its --now only
+  # try-restarts (a stopped service stays stopped), so restart explicitly: that also starts it.
   if ! $reboot_needed; then
     if [[ "$ENABLE_ON_BOOT" == "true" && "$START_NOW" == "true" ]]; then
-      CMDS+=("systemctl reenable --now 'pyroshine@${user}'")
+      CMDS+=("systemctl reenable 'pyroshine@${user}'")
+      CMDS+=("systemctl restart 'pyroshine@${user}'")
     elif [[ "$ENABLE_ON_BOOT" == "true" ]]; then
       CMDS+=("systemctl reenable 'pyroshine@${user}'")
     elif [[ "$START_NOW" == "true" ]]; then
@@ -669,7 +671,8 @@ main() {
     step "Reboot to activate the new deployment. Then check the host, and start the service once it passes:"
     echo -e "    ${BOLD}pyroshine healthcheck${RESET}"
     if [[ "$ENABLE_ON_BOOT" == "true" ]]; then
-      echo -e "    ${BOLD}sudo systemctl reenable --now pyroshine@${user}${RESET}"
+      echo -e "    ${BOLD}sudo systemctl reenable pyroshine@${user}${RESET}"
+      echo -e "    ${BOLD}sudo systemctl start pyroshine@${user}${RESET}"
     else
       echo -e "    ${BOLD}sudo systemctl start pyroshine@${user}${RESET}"
     fi

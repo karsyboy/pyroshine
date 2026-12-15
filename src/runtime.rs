@@ -31,32 +31,45 @@ fn private_directory(path: &Path) -> Result<(), String> {
 	Ok(())
 }
 
+/// The host desktop's runtime: an explicit `MOONSHINE_DESKTOP_RUNTIME_DIR`, else an inherited
+/// `XDG_RUNTIME_DIR` owned by this user (a login, `systemd-run --user`, or a test instance's own
+/// runtime, which keeps it away from the real desktop), else logind's `/run/user/<uid>`. A system
+/// service inherits no `XDG_RUNTIME_DIR`, so it takes logind's.
+fn desktop_runtime(explicit: Option<PathBuf>, inherited: Option<PathBuf>, runtime: &Path) -> PathBuf {
+	explicit
+		.or_else(|| {
+			inherited.filter(|dir| {
+				dir.is_absolute()
+					&& !dir.starts_with(runtime)
+					&& !runtime.starts_with(dir)
+					&& std::fs::metadata(dir).is_ok_and(|meta| meta.is_dir() && meta.uid() == uid())
+			})
+		})
+		.unwrap_or_else(logind_runtime_dir)
+}
+
 /// Only called before any threads are created. No desktop/client/helper command
 /// changes its inherited environment. The daemon keeps desktop endpoints separate.
 pub fn prepare(daemon: bool) -> Result<Runtime, String> {
-	let desktop = std::env::var_os("MOONSHINE_DESKTOP_RUNTIME_DIR")
+	let runtime = std::env::var_os("RUNTIME_DIRECTORY")
+		.filter(|value| !value.is_empty())
 		.map(PathBuf::from)
-		.or_else(|| {
-			if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some() {
-				std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
-			} else {
-				None
-			}
-		})
-		.unwrap_or_else(logind_runtime_dir);
+		.unwrap_or_else(standalone_runtime_dir);
+	let inherited = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+	let desktop = desktop_runtime(
+		std::env::var_os("MOONSHINE_DESKTOP_RUNTIME_DIR").map(PathBuf::from),
+		inherited.clone(),
+		&runtime,
+	);
 	let desktop_bus = std::env::var("MOONSHINE_DESKTOP_BUS")
 		.ok()
 		.or_else(|| {
-			(std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).as_ref() == Some(&desktop))
+			(inherited.as_ref() == Some(&desktop))
 				.then(|| std::env::var("DBUS_SESSION_BUS_ADDRESS").ok())
 				.flatten()
 		})
 		.filter(|value| !value.is_empty())
 		.unwrap_or_else(|| unix_address(&desktop.join("bus")));
-	let runtime = std::env::var_os("RUNTIME_DIRECTORY")
-		.filter(|value| !value.is_empty())
-		.map(PathBuf::from)
-		.unwrap_or_else(standalone_runtime_dir);
 	if runtime.starts_with(&desktop) || desktop.starts_with(&runtime) {
 		return Err("The service runtime must be independent of the desktop runtime".into());
 	}
@@ -91,4 +104,40 @@ pub fn prepare(daemon: bool) -> Result<Runtime, String> {
 		std::env::remove_var("DBUS_SESSION_BUS_ADDRESS");
 	}
 	Ok(Runtime { _lock: lock })
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn an_inherited_runtime_is_the_desktop_unless_it_is_unusable() {
+		let service = tempfile::tempdir().unwrap();
+		let inherited = tempfile::tempdir().unwrap();
+		let explicit = PathBuf::from("/explicit/desktop");
+		// An explicit desktop runtime wins.
+		assert_eq!(
+			desktop_runtime(Some(explicit.clone()), Some(inherited.path().into()), service.path()),
+			explicit
+		);
+		// A test instance's own runtime (no display variables) stays its desktop.
+		assert_eq!(
+			desktop_runtime(None, Some(inherited.path().into()), service.path()),
+			inherited.path()
+		);
+		// Missing, relative, or overlapping the service runtime: logind's.
+		assert_eq!(desktop_runtime(None, None, service.path()), logind_runtime_dir());
+		assert_eq!(
+			desktop_runtime(None, Some("relative".into()), service.path()),
+			logind_runtime_dir()
+		);
+		assert_eq!(
+			desktop_runtime(None, Some(service.path().into()), service.path()),
+			logind_runtime_dir()
+		);
+		assert_eq!(
+			desktop_runtime(None, Some(inherited.path().join("missing")), service.path()),
+			logind_runtime_dir()
+		);
+	}
 }

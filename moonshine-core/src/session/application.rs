@@ -541,14 +541,18 @@ fn sandbox_pids(name: &str) -> Vec<u32> {
 async fn base_environment() -> Vec<String> {
 	let from_manager = async {
 		let conn = crate::runtime::desktop_bus().await.ok()?;
-		let proxy = zbus::Proxy::new(
-			&conn,
-			"org.freedesktop.systemd1",
-			"/org/freedesktop/systemd1",
-			"org.freedesktop.systemd1.Manager",
-		)
-		.await
-		.ok()?;
+		// One read: no property cache, which would log a warning on buses without systemd.
+		let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(&conn)
+			.destination("org.freedesktop.systemd1")
+			.ok()?
+			.path("/org/freedesktop/systemd1")
+			.ok()?
+			.interface("org.freedesktop.systemd1.Manager")
+			.ok()?
+			.cache_properties(zbus::proxy::CacheProperties::No)
+			.build()
+			.await
+			.ok()?;
 		proxy.get_property::<Vec<String>>("Environment").await.ok()
 	};
 	let mut environment = BTreeMap::new();

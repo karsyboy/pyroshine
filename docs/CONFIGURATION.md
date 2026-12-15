@@ -62,10 +62,10 @@ an override (replace the path with the streaming user's file):
 ```ini
 [Service]
 ExecStart=
-ExecStart=/usr/bin/start-pyroshine.sh /absolute/path/config.toml
+ExecStart=/usr/bin/pyroshine /absolute/path/config.toml
 ```
 
-For the portable install use `/opt/pyroshine/start-pyroshine.sh` instead.
+For the portable install use `/opt/pyroshine/bin/pyroshine` instead.
 Then restart the service. Changing the config location does not automatically
 move certificates or pairing state. Certificate defaults still use
 `$HOME/.config/moonshine`; pairing state uses the data directory under

@@ -202,7 +202,13 @@ is ignored with a warning, keeping the default.
 
 A server test instance beside a live service needs a distinct private runtime
 (`RUNTIME_DIRECTORY`, mode 0700, owned by the streaming user) as well as distinct
-ports and other instance resources. `MOONSHINE_MANAGEMENT_BUS` (a D-Bus address,
+ports and other instance resources. The instance treats its inherited
+`XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` as the desktop it belongs to,
+so point them at a scratch directory and a private `dbus-daemon` to keep it away
+from the live desktop's bus, user manager and notifications
+(`MOONSHINE_DESKTOP_RUNTIME_DIR` and `MOONSHINE_DESKTOP_BUS` override both).
+Without an `XDG_RUNTIME_DIR` it uses the logged-in user's `/run/user/<uid>`.
+`MOONSHINE_MANAGEMENT_BUS` (a D-Bus address,
 for example of a private `dbus-daemon`) selects an explicit management transport
 without claiming the live desktop's name. Applications still start in their
 own sandbox runtime. Set the same variable for `pyroshine pair`, `web` and `diag`

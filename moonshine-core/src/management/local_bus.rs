@@ -40,6 +40,9 @@ fn remove_stale_socket(socket: &Path) -> std::io::Result<()> {
 	}
 }
 
+/// The first wait before starting the bus again, and the longest.
+const RETRY_DELAY: (Duration, Duration) = (Duration::from_secs(3), Duration::from_secs(60));
+
 pub(super) fn spawn(management: Arc<Management>, shutdown: ShutdownManager<ShutdownReason>) {
 	let Ok(delay) = shutdown.delay_shutdown_token() else {
 		return;
@@ -49,15 +52,34 @@ pub(super) fn spawn(management: Arc<Management>, shutdown: ShutdownManager<Shutd
 		let Some(dir) = dirs::runtime_dir() else { return };
 		let socket = runtime::management_socket(&dir);
 		let address = runtime::unix_address(&socket);
+		// A bus that ran for a while restarts promptly and is reported again. Quick repeated
+		// failures (no dbus-daemon installed) are reported once and retried less and less often.
+		let mut delay = RETRY_DELAY.0;
+		let mut reported = false;
 		loop {
+			let started = std::time::Instant::now();
 			let result = serve(&management, &shutdown, &dir, &socket, &address).await;
+			if started.elapsed() >= RETRY_DELAY.1 {
+				delay = RETRY_DELAY.0;
+				reported = false;
+			}
 			if let Err(error) = result {
-				tracing::warn!(%error, "Local management bus unavailable; retrying");
+				if reported {
+					tracing::debug!(%error, "Local management bus still unavailable; retrying in {delay:?}");
+				} else {
+					tracing::warn!(
+						%error,
+						"Local management bus unavailable; `pyroshine` commands and the tray cannot reach the \
+						 server until it starts. Retrying."
+					);
+					reported = true;
+				}
 			}
 			tokio::select! {
 				_ = shutdown.wait_shutdown_triggered() => return,
-				() = tokio::time::sleep(Duration::from_secs(3)) => {},
+				() = tokio::time::sleep(delay) => {},
 			}
+			delay = (delay * 2).min(RETRY_DELAY.1);
 		}
 	});
 }
