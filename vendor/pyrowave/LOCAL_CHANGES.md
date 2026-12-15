@@ -17,7 +17,7 @@ pinned Pyroshine commit.
 
 The series replaces the former `karsyboy/pyrowave` fork, whose own commits on
 top of upstream it reproduces (patches 0001 to 0005), plus the Granite patch
-Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 to 0025).
+Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 to 0026).
 
 ## Changes from upstream
 
@@ -48,6 +48,7 @@ Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 t
 | `0023-encoder-soa-block-stats-meta-planes-and-paired-444-hh.patch` | Pack `num_planes` into bits 24..31 of `BlockMeta.code_word`, lay out `block_stats` as a plane-major structure of arrays (`15 * block_count_8x8` `QuantStats`) so zero blocks skip `block_stats` writes/reads and active blocks read/write coalesced planes, skip `block_stats` reads for zeroed blocks and dead `sign_plane` reads in `block_packing.comp`, and pair 4:4:4 `Y HH0` (wave 1) with `Cb HH0` (wave 0) in `dwt_quant_rgb.comp`. | Cuts 4K wall-clock encode time on Radeon 760M by ~0.65–0.74 ms at 4:2:0 (`Packing` −59–62%, `Analyze` −32–36%) and ~1.25–1.32 ms at 4:4:4 (`Packing` −73–75%, `Analyze` −37–48%, `DWT` −10%) with bit-identical decoded output on Radeon 760M and RX 5700 XT. |
 | `0024-encoder-remove-block-packing-subgroup-early-exit.patch` | Remove the `sg_total_words == 0` early return that 0020 added to `shaders/block_packing.comp`, so every subgroup reaches both `subgroupBarrier()` calls. | Lanes of a subgroup with no payload have zero plane and sign bytes, so the exit saved no meaningful work, while the encoder produced corrupted pictures with it on lavapipe (16-wide subgroups). The bitstream is byte-identical with and without it on RADV with 32- and 64-wide subgroups. |
 | `0025-encoder-keep-batched-band-lookup-index-in-range.patch` | Clamp the previous-band index in the batched band lookup of `shaders/analyze_rate_control.comp` and `shaders/block_packing.comp` to `max(lo, 1u) - 1u`. | For band 0 the index was 0xffffffff on the side of the select that is not taken; on an Intel UHD 730 (Mesa ANV) the analyze pass then placed band 0 wrongly and frames overshot their byte budget. RADV and NVIDIA were unaffected. |
+| `0026-decoder-run-packed-idwt-with-16-lane-subgroups.patch` | Run the packed iDWT with full subgroups of 16 to 128 lanes where subgroup size control allows, and use its ballot block masks only when 12 or more lanes are guaranteed (scalar masks otherwise, without consulting `gl_SubgroupSize`). | The iDWT ran without size control, and on an Intel UHD 730 (Mesa ANV) the driver's chosen width broke the masks of patch 0016: up to 22% error on HDR streams and 29% on small 4:4:4 frames. It now decodes v0.25 streams bit-exactly. |
 
 Candidates for upstream: 0001, 0002 and the checked-completion part of 0004 fix
 upstream defects with no API change. The color-metadata setter fills fields the

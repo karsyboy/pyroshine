@@ -198,7 +198,7 @@ bool load_image_with_apron()
         by0 = oy_min >> 5;
         int by1 = oy_max >> 5;
 
-        if (SubgroupBallotMask || gl_SubgroupSize >= 12u)
+        if (SubgroupBallotMask)
         {
             uint lid = gl_SubgroupInvocationID;
             bool active_blk = false;

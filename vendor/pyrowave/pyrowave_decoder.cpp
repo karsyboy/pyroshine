@@ -680,12 +680,17 @@ void Decoder::Impl::init_block_meta()
 	device->set_name(*dequant_offset_buffer, "meta-buffer");
 
 	const auto &feats = device->get_device_features();
+	// The packed iDWT builds its block masks with a ballot over lanes 0..11.
+	// idwt() requests full subgroups of 16 or more lanes where size control
+	// allows; otherwise only a fixed width of 12 or more is safe (ANV runs
+	// shaders without size control 8 lanes wide).
 	subgroup_ballot_mask =
-		feats.vk11_props.subgroupSize >= 12 &&
-		(!feats.vk13_features.subgroupSizeControl ||
-		 feats.vk13_props.minSubgroupSize >= 12 ||
-		 feats.driver_id == VK_DRIVER_ID_MOLTENVK ||
-		 device->get_gpu_properties().vendorID == VendorIDApple);
+		device->supports_subgroup_size_log2(true, 4, 7) ||
+		(feats.vk11_props.subgroupSize >= 12 &&
+		 (!feats.vk13_features.subgroupSizeControl ||
+		  feats.vk13_props.minSubgroupSize >= 12 ||
+		  feats.driver_id == VK_DRIVER_ID_MOLTENVK ||
+		  device->get_gpu_properties().vendorID == VendorIDApple));
 
 	if (packed_2x2_wavelets)
 	{
@@ -1245,7 +1250,11 @@ bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
 	if (packed_2x2_wavelets && !dequant_offset_buffer)
 		return false;
 
-	cmd.enable_subgroup_size_control(false);
+	// See subgroup_ballot_mask: keep every subgroup at least 16 lanes wide.
+	bool size_control = device->supports_subgroup_size_log2(true, 4, 7);
+	cmd.enable_subgroup_size_control(size_control);
+	if (size_control)
+		cmd.set_subgroup_size_log2(true, 4, 7);
 
 	auto start_idwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
@@ -1361,6 +1370,7 @@ bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
 		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 	}
 
+	cmd.enable_subgroup_size_control(false);
 	auto end_idwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	device->register_time_interval("GPU", std::move(start_idwt), std::move(end_idwt), "iDWT");
 	return true;
