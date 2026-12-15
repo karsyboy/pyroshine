@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mika Cohen <mjc@kernel.org>
+Date: Sat, 21 Nov 2026 20:15:51 -0700
+Subject: [PATCH] Remove redundant iDWT apron barrier
+
+In inverse_transform4x2(), apron source rows and transposed destination rows are disjoint, and inverse_transform8x2()'s barrier already finished reading those columns. Drop the redundant barrier() and merge the two consecutive active_lane blocks.
+---
+ shaders/idwt.comp | 8 ++------
+ 1 file changed, 2 insertions(+), 6 deletions(-)
+
+diff --git a/shaders/idwt.comp b/shaders/idwt.comp
+index 1d55adb..a6529b5 100644
+--- a/shaders/idwt.comp
++++ b/shaders/idwt.comp
+@@ -156,13 +156,9 @@ void inverse_transform4x2(bool active_lane, int y_offset)
+             values[i] -= BETA * (values[i - 1] + values[i + 1]);
+         for (int i = 5; i < PADDED_SIZE - 4; i += 2)
+             values[i] -= ALPHA * (values[i - 1] + values[i + 1]);
+-    }
+-
+-    // Avoid WAR hazard.
+-    barrier();
+ 
+-    if (active_lane)
+-    {
++        // Apron source rows and transposed destination rows are disjoint. The
++        // main transform's barrier already finished reads of these columns.
+         for (int i = APRON_HALF; i < PADDED_SIZE_HALF - APRON_HALF; i++)
+         {
+             VEC2 a = values[2 * i + 0];
+-- 
+2.56.1
+

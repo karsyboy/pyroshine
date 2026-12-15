@@ -251,8 +251,13 @@ const SAMPLED_FOURCCS: [u32; 10] = [
 const IMPORT_USAGE: vk::ImageUsageFlags =
 	vk::ImageUsageFlags::from_raw(vk::ImageUsageFlags::SAMPLED.as_raw() | vk::ImageUsageFlags::TRANSFER_SRC.as_raw());
 
-/// Single-plane (fourcc, DRM modifier) pairs the capture device imports as a
-/// DMA-BUF image with the encoders' usage.
+/// Maximum number of DRM format modifier planes supported by the Vulkan
+/// DMA-BUF import paths (single-BO multi-plane modifiers such as AMD DCC use
+/// 2 or 3 planes; keep in sync with `pipeline::dmabuf::MAX_PLANES`).
+const MAX_IMPORTABLE_PLANES: u32 = 4;
+
+/// `(fourcc, DRM modifier, expected plane count)` entries the capture device
+/// imports as a DMA-BUF image with the encoders' usage.
 ///
 /// A GL renderer can render to modifiers the same GPU's Vulkan driver cannot
 /// import: NVIDIA's EGL also offers its compressed block-linear kinds
@@ -260,16 +265,17 @@ const IMPORT_USAGE: vk::ImageUsageFlags =
 /// `vkGetPhysicalDeviceImageFormatProperties2` rejects. PyroWave checks that
 /// before importing and fails on every frame; creating the image anyway (as
 /// NVIDIA tolerates) is invalid usage. Capture buffers, direct exports and
-/// DMA-BUF overlay layers therefore use only pairs listed here.
+/// DMA-BUF overlay layers therefore use only entries listed here, and
+/// multi-plane modifiers are admitted only when every plane shares one BO.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ImportableModifiers(Vec<(u32, u64)>);
+pub(crate) struct ImportableModifiers(Vec<(u32, u64, u32)>);
 
 impl ImportableModifiers {
 	/// Query every sampled format's modifiers on `context`'s physical device.
 	pub(crate) fn query(context: &VideoContext) -> Self {
 		let instance = context.instance();
 		let gpu = context.physical_device();
-		let mut pairs = Vec::new();
+		let mut entries = Vec::new();
 		for fourcc in SAMPLED_FOURCCS {
 			let Some(format) = sampled_vk_format(fourcc) else {
 				continue;
@@ -287,7 +293,8 @@ impl ImportableModifiers {
 			unsafe { instance.get_physical_device_format_properties2(gpu, format, &mut properties) };
 			let required = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_SRC;
 			for modifier in modifiers.iter().filter(|m| {
-				m.drm_format_modifier_plane_count == 1 && m.drm_format_modifier_tiling_features.contains(required)
+				(1..=MAX_IMPORTABLE_PLANES).contains(&m.drm_format_modifier_plane_count)
+					&& m.drm_format_modifier_tiling_features.contains(required)
 			}) {
 				let mut modifier_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
 					.drm_format_modifier(modifier.drm_format_modifier)
@@ -312,33 +319,53 @@ impl ImportableModifiers {
 						.external_memory_features
 						.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
 				{
-					pairs.push((fourcc, modifier.drm_format_modifier));
+					entries.push((
+						fourcc,
+						modifier.drm_format_modifier,
+						modifier.drm_format_modifier_plane_count,
+					));
 				}
 			}
 		}
-		Self(pairs)
+		Self(entries)
 	}
 
 	pub(crate) fn contains(&self, fourcc: u32, modifier: u64) -> bool {
-		self.0.contains(&(fourcc, modifier))
+		self.plane_count(fourcc, modifier).is_some()
+	}
+
+	/// Expected DRM modifier plane count if `(fourcc, modifier)` is importable.
+	pub(crate) fn plane_count(&self, fourcc: u32, modifier: u64) -> Option<u32> {
+		self.0
+			.iter()
+			.find(|&&(c, m, _)| c == fourcc && m == modifier)
+			.map(|&(_, _, planes)| planes)
 	}
 
 	pub(crate) fn len(&self) -> usize {
 		self.0.len()
 	}
 
-	/// The importable modifiers of `fourcc`, in the driver's order.
+	/// The single-plane importable modifiers of `fourcc`, in the driver's order.
+	///
+	/// Desktop Mode's PipeWire stream (`portal::stream`) negotiates single-plane
+	/// DMA-BUFs only, so multi-plane modifiers are excluded here.
 	pub(crate) fn modifiers(&self, fourcc: u32) -> Vec<u64> {
 		self.0
 			.iter()
-			.filter(|(candidate, _)| *candidate == fourcc)
-			.map(|(_, modifier)| *modifier)
+			.filter(|&&(candidate, _, planes)| candidate == fourcc && planes == 1)
+			.map(|&(_, modifier, _)| modifier)
 			.collect()
 	}
 
 	#[cfg(test)]
 	pub(crate) fn from_pairs(pairs: Vec<(u32, u64)>) -> Self {
-		Self(pairs)
+		Self(pairs.into_iter().map(|(c, m)| (c, m, 1)).collect())
+	}
+
+	#[cfg(test)]
+	pub(crate) fn from_entries(entries: Vec<(u32, u64, u32)>) -> Self {
+		Self(entries)
 	}
 }
 

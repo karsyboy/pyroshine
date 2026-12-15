@@ -7,6 +7,7 @@
 #endif
 
 constexpr int WaveletFP16Levels = 2;
+constexpr uint32_t VendorIDApple = 0x106bu;
 
 namespace PyroWave
 {
@@ -132,28 +133,50 @@ void WaveletBuffers::allocate_images_fragment()
 
 void WaveletBuffers::allocate_images()
 {
+	int prec = Configuration::get().get_precision();
+	int total_levels = packed_2x2_wavelets ? DecompositionLevels - 1 : DecompositionLevels;
+	int dim_shift = packed_2x2_wavelets ? 2 : 1;
+	VkFormat fp16_fmt = packed_2x2_wavelets ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R16_SFLOAT;
+	VkFormat fp32_fmt = packed_2x2_wavelets ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R32_SFLOAT;
+
+	// When packed_2x2_wavelets is enabled, levels 0..DecompositionLevels-2 are
+	// guaranteed even in both dimensions (aligned_width/height are multiples of 32),
+	// so we pack 2x2 spatial quads into RGBA texels. The coarsest level may have
+	// odd dimensions and stays scalar in wavelet_img_coarsest.
 	auto info = ImageCreateInfo::immutable_2d_image(
-			aligned_width / 2, aligned_height / 2,
-			Configuration::get().get_precision() == 2 ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R16_SFLOAT);
+			aligned_width >> dim_shift, aligned_height >> dim_shift,
+			prec == 2 ? fp32_fmt : fp16_fmt);
 	info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
 	             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 	info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-	info.layers = NumFrequencyBandsPerLevel * NumComponents;
+	info.layers = ll_only_wavelets ? NumComponents : (NumFrequencyBandsPerLevel * NumComponents);
 	info.layout = ImageLayout::General;
-	info.levels = Configuration::get().get_precision() != 1 ? DecompositionLevels : WaveletFP16Levels;
+	info.levels = prec != 1 ? total_levels : WaveletFP16Levels;
 
 	wavelet_img_high_res = device->create_image(info);
-	device->set_name(*wavelet_img_high_res, "wavelet-buffer-high-res");
+	device->set_name(*wavelet_img_high_res,
+	                 packed_2x2_wavelets ? "wavelet-buffer-high-res-2x2" : "wavelet-buffer-high-res");
 
-	if (Configuration::get().get_precision() == 1)
+	if (prec == 1)
 	{
 		// For the lowest level bands, we want to maintain precision as much as possible and bandwidth here is trivial.
-		info.levels = DecompositionLevels - info.levels;
-		info.format = VK_FORMAT_R32_SFLOAT;
+		info.levels = total_levels - WaveletFP16Levels;
+		info.format = fp32_fmt;
 		info.width >>= WaveletFP16Levels;
 		info.height >>= WaveletFP16Levels;
 		wavelet_img_low_res = device->create_image(info);
-		device->set_name(*wavelet_img_low_res, "wavelet-buffer-low-res");
+		device->set_name(*wavelet_img_low_res,
+		                 packed_2x2_wavelets ? "wavelet-buffer-low-res-2x2" : "wavelet-buffer-low-res");
+	}
+
+	if (packed_2x2_wavelets)
+	{
+		info.width = aligned_width >> DecompositionLevels;
+		info.height = aligned_height >> DecompositionLevels;
+		info.format = prec == 0 ? VK_FORMAT_R16_SFLOAT : VK_FORMAT_R32_SFLOAT;
+		info.levels = 1;
+		wavelet_img_coarsest = device->create_image(info);
+		device->set_name(*wavelet_img_coarsest, "wavelet-buffer-coarsest");
 	}
 
 	for (int level = 0; level < DecompositionLevels; level++)
@@ -162,7 +185,12 @@ void WaveletBuffers::allocate_images()
 		view_info.levels = 1;
 		view_info.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
 
-		if (Configuration::get().get_precision() != 1 || level < WaveletFP16Levels)
+		if (wavelet_img_coarsest && level == DecompositionLevels - 1)
+		{
+			view_info.base_level = 0;
+			view_info.image = wavelet_img_coarsest.get();
+		}
+		else if (prec != 1 || level < WaveletFP16Levels)
 		{
 			view_info.base_level = level;
 			view_info.image = wavelet_img_high_res.get();
@@ -175,15 +203,25 @@ void WaveletBuffers::allocate_images()
 
 		for (int component = 0; component < NumComponents; component++)
 		{
-			view_info.base_layer = 4 * component;
+			if (ll_only_wavelets)
+			{
+				view_info.base_layer = component;
+				view_info.view_type = VK_IMAGE_VIEW_TYPE_2D;
+				view_info.layers = 1;
+				component_ll_views[component][level] = device->create_image_view(view_info);
+			}
+			else
+			{
+				view_info.base_layer = 4 * component;
 
-			view_info.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-			view_info.layers = 4;
-			component_layer_views[component][level] = device->create_image_view(view_info);
+				view_info.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+				view_info.layers = 4;
+				component_layer_views[component][level] = device->create_image_view(view_info);
 
-			view_info.view_type = VK_IMAGE_VIEW_TYPE_2D;
-			view_info.layers = 1;
-			component_ll_views[component][level] = device->create_image_view(view_info);
+				view_info.view_type = VK_IMAGE_VIEW_TYPE_2D;
+				view_info.layers = 1;
+				component_ll_views[component][level] = device->create_image_view(view_info);
+			}
 		}
 	}
 }
@@ -222,8 +260,8 @@ void WaveletBuffers::init_block_meta()
 
 			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
 			{
-				uint32_t level_width = wavelet_img_high_res->get_width(level);
-				uint32_t level_height = wavelet_img_high_res->get_height(level);
+				uint32_t level_width = get_level_width(level);
+				uint32_t level_height = get_level_height(level);
 
 				int blocks_x_8x8 = (level_width + 7) / 8;
 				int blocks_y_8x8 = (level_height + 7) / 8;
@@ -242,13 +280,27 @@ void WaveletBuffers::init_block_meta()
 	}
 }
 
-bool WaveletBuffers::init(Device *device_, int width_, int height_, ChromaSubsampling chroma_, bool fragment_path_)
+static bool device_prefers_ssbo_payload(const Device &device)
+{
+	auto vendor_id = device.get_gpu_properties().vendorID;
+	auto driver_id = device.get_device_features().driver_id;
+	return vendor_id == VENDOR_ID_AMD ||
+	       vendor_id == VENDOR_ID_INTEL ||
+	       vendor_id == VENDOR_ID_NVIDIA ||
+	       vendor_id == VendorIDApple ||
+	       driver_id == VK_DRIVER_ID_MOLTENVK;
+}
+
+bool WaveletBuffers::init(Device *device_, int width_, int height_, ChromaSubsampling chroma_, bool fragment_path_,
+                          bool packed_2x2_wavelets_, bool ll_only_wavelets_)
 {
 	device = device_;
 	width = width_;
 	height = height_;
 	chroma = chroma_;
 	fragment_path = fragment_path_;
+	packed_2x2_wavelets = packed_2x2_wavelets_ && !fragment_path_;
+	ll_only_wavelets = ll_only_wavelets_ && !fragment_path_ && !packed_2x2_wavelets;
 
 	aligned_width = align(width, Alignment);
 	aligned_height = align(height, Alignment);
@@ -264,19 +316,27 @@ bool WaveletBuffers::init(Device *device_, int width_, int height_, ChromaSubsam
 
 	Vulkan::ResourceLayout layout;
 
-	// If the GPU is sufficiently competent with texel buffers, we can use that as a fallback to 8-bit storage.
-	if (device->get_gpu_properties().limits.maxTexelBufferElements >= 16 * 1024 * 1024)
+	bool has_8bit_ssbo = device->get_device_features().vk12_features.storageBuffer8BitAccess;
+	bool has_large_texel = device->get_gpu_properties().limits.maxTexelBufferElements >= 16 * 1024 * 1024;
+	bool is_samsung = device->get_device_features().driver_id == VK_DRIVER_ID_SAMSUNG_PROPRIETARY;
+
+	if (device_prefers_ssbo_payload(*device))
 	{
-		auto vendor_id = device->get_gpu_properties().vendorID;
-		if (!device->get_device_features().vk12_features.storageBuffer8BitAccess ||
-		    (vendor_id != VENDOR_ID_AMD && vendor_id != VENDOR_ID_INTEL && vendor_id != VENDOR_ID_NVIDIA &&
-		     device->get_device_features().driver_id != VK_DRIVER_ID_SAMSUNG_PROPRIETARY))
-		{
-			use_readonly_texel_buffer = true;
-		}
+		use_ssbo32_payload = !has_8bit_ssbo;
+	}
+	else if (has_8bit_ssbo && is_samsung)
+	{
+		// Samsung Xclipse supports 8-bit SSBO directly.
+	}
+	else if (has_large_texel)
+	{
+		// If the GPU is sufficiently competent with texel buffers, we can use that as a fallback to 8-bit storage.
+		use_readonly_texel_buffer = true;
 	}
 
-	if (use_readonly_texel_buffer)
+	if (use_ssbo32_payload)
+		LOGI("Using 32-bit SSBO instead of 8-bit SSBO.\n");
+	else if (use_readonly_texel_buffer)
 		LOGI("Using texel buffers instead of SSBO.\n");
 
 	shaders = Shaders<>(*device, layout, [this](const char *, const char *env) {

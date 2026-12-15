@@ -65,15 +65,9 @@ struct QuantStats
     uint16_t payload_cost;
 };
 
-struct BlockStats
-{
-    uint num_planes;
-    QuantStats errors[15];
-};
-
 layout(set = 0, binding = 4) readonly buffer SSBOBlockStats
 {
-    BlockStats stats[];
+    QuantStats errors[];
 } block_stats;
 
 layout(set = 0, binding = 5) readonly buffer RateControlQuant
@@ -81,17 +75,25 @@ layout(set = 0, binding = 5) readonly buffer RateControlQuant
     int data[];
 } quant_data;
 
+struct PackingBandInfo
+{
+    uvec4 wg_and_res32;  // x = wg_end, y = wg_x, z = res_32x32.x, w = res_32x32.y
+    uvec4 res8_and_q;    // x = res_8x8.x, y = res_8x8.y, z = quant_resolution_code, w = 0
+    ivec4 offsets;       // x = block_offset_32x32, y = block_stride_32x32, z = block_offset_8x8, w = block_stride_8x8
+};
+
+layout(set = 0, binding = 6) readonly uniform PackingBandsUBO
+{
+    PackingBandInfo bands[48];
+} band_table;
+
 layout(push_constant) uniform Registers
 {
-    ivec2 resolution;
-    ivec2 resolution_32x32_blocks;
-    ivec2 resolution_8x8_blocks;
-    uint quant_resolution_code;
+    uint num_bands;
+    uint total_wgs;
+    uint dispatch_x;
     uint sequence_code;
-    int block_offset_32x32;
-    int block_stride_32x32;
-    int block_offset_8x8;
-    int block_stride_8x8;
+    uint block_count_8x8;
 } registers;
 
 uint compute_required_8x8_size(uint control_word)
@@ -148,7 +150,6 @@ uint copy_bytes(inout uint output_offset, uint input_offset, uint count)
     do
     {
         uint in_data = uint(payload_data.data[input_offset]);
-        // If we observe any 1 in the non-sign planes, it's not deadzone quantized.
         significant_mask |= in_data;
         bitstream_data_8b.data[output_offset++] = uint8_t(in_data);
         count--;
@@ -178,54 +179,76 @@ uint inclusive_add_clustered16(uint v)
 }
 
 shared uint shared_sign_bank[4][1024 / 32];
-uint pending_sign_write = 0;
-uint pending_sign_mask = 0;
+uint pending_sign_write = 0u;
 
 void append_sign_plane(uint bank, inout uint local_sign_offset, uint sign_mask, uint significant_mask)
 {
-    // Clock out one bit a time. This seems kinda slow.
-    while (significant_mask != 0)
+    uint packed = 0u;
+    uint nbits = 0u;
+    while (significant_mask != 0u)
     {
         int bit = findLSB(significant_mask);
-        significant_mask &= significant_mask - 1;
-        int out_bit = int(local_sign_offset & 31u);
-        pending_sign_write = bitfieldInsert(pending_sign_write, bitfieldExtract(sign_mask, bit, 1), out_bit, 1);
-        pending_sign_mask = bitfieldInsert(pending_sign_mask, 1, out_bit, 1);
-
-        if (out_bit == 31)
-        {
-            if (pending_sign_mask == ~0u)
-            {
-                shared_sign_bank[bank][local_sign_offset / 32] = pending_sign_write;
-            }
-            else
-            {
-                atomicAnd(shared_sign_bank[bank][local_sign_offset / 32], ~pending_sign_mask);
-                atomicOr(shared_sign_bank[bank][local_sign_offset / 32], pending_sign_write & pending_sign_mask);
-            }
-
-            pending_sign_mask = 0;
-        }
-
-        local_sign_offset++;
+        significant_mask &= significant_mask - 1u;
+        packed |= ((sign_mask >> uint(bit)) & 1u) << nbits;
+        nbits++;
     }
+    if (nbits == 0u)
+        return;
+
+    uint out_bit = local_sign_offset & 31u;
+    pending_sign_write |= packed << out_bit;
+    if (out_bit + nbits >= 32u)
+    {
+        if (pending_sign_write != 0u)
+            atomicOr(shared_sign_bank[bank][local_sign_offset >> 5u], pending_sign_write);
+        uint spilled = out_bit + nbits - 32u;
+        pending_sign_write = spilled != 0u ? (packed >> (32u - out_bit)) : 0u;
+    }
+    local_sign_offset += nbits;
 }
 
 void flush_sign_plane(uint bank, uint local_sign_offset)
 {
-    if (pending_sign_mask != 0)
+    if (pending_sign_write != 0u)
     {
-        atomicAnd(shared_sign_bank[bank][local_sign_offset / 32], ~pending_sign_mask);
-        atomicOr(shared_sign_bank[bank][local_sign_offset / 32], pending_sign_write & pending_sign_mask);
-        pending_sign_mask = 0;
+        atomicOr(shared_sign_bank[bank][local_sign_offset >> 5u], pending_sign_write);
+        pending_sign_write = 0u;
     }
 }
 
 void main()
 {
+    uint wg = gl_WorkGroupID.y * registers.dispatch_x + gl_WorkGroupID.x;
+    if (wg >= registers.total_wgs)
+        return;
+
+    uint lo = 0u;
+    uint hi = registers.num_bands - 1u;
+    while (lo < hi)
+    {
+        uint mid = (lo + hi) >> 1u;
+        if (wg < band_table.bands[mid].wg_and_res32.x)
+            hi = mid;
+        else
+            lo = mid + 1u;
+    }
+
+    PackingBandInfo band = band_table.bands[lo];
+    uint wg_start = lo == 0u ? 0u : band_table.bands[lo - 1u].wg_and_res32.x;
+    uint local_wg = wg - wg_start;
+    uint wg_x = band.wg_and_res32.y;
+    ivec2 wg_xy = ivec2(int(local_wg % wg_x), int(local_wg / wg_x));
+    ivec2 resolution_32x32_blocks = ivec2(band.wg_and_res32.zw);
+    ivec2 resolution_8x8_blocks = ivec2(band.res8_and_q.xy);
+    uint quant_resolution_code = band.res8_and_q.z;
+    int block_offset_32x32 = band.offsets.x;
+    int block_stride_32x32 = band.offsets.y;
+    int block_offset_8x8 = band.offsets.z;
+    int block_stride_8x8 = band.offsets.w;
+
     uint index = gl_SubgroupInvocationID + gl_SubgroupSize * gl_SubgroupID;
     uint linear_block_32x32_index = index >> 4;
-    ivec2 block32x32_index = 2 * ivec2(gl_WorkGroupID.xy);
+    ivec2 block32x32_index = 2 * wg_xy;
     block32x32_index.x += int(bitfieldExtract(index, 4, 1));
     block32x32_index.y += int(bitfieldExtract(index, 5, 1));
     ivec2 local_block_index = ivec2(bitfieldExtract(index, 0, 2), bitfieldExtract(index, 2, 2));
@@ -234,14 +257,14 @@ void main()
     BlockMeta meta;
     int quant;
 
-    bool in_range_8x8 = all(lessThan(block8x8_index, registers.resolution_8x8_blocks));
-    bool in_range_32x32 = all(lessThan(block32x32_index, registers.resolution_32x32_blocks));
+    bool in_range_8x8 = all(lessThan(block8x8_index, resolution_8x8_blocks));
+    bool in_range_32x32 = all(lessThan(block32x32_index, resolution_32x32_blocks));
     uint num_bits_for_q = 0;
 
     if (in_range_32x32)
     {
-        int block_index = registers.block_offset_32x32 +
-            registers.block_stride_32x32 * block32x32_index.y +
+        int block_index = block_offset_32x32 +
+            block_stride_32x32 * block32x32_index.y +
             block32x32_index.x;
         quant = quant_data.data[block_index];
     }
@@ -250,14 +273,13 @@ void main()
         quant = 0;
     }
 
+    int block_index_8x8 = 0;
     if (in_range_8x8)
     {
-        int block_index = registers.block_offset_8x8 +
-            registers.block_stride_8x8 * block8x8_index.y +
+        block_index_8x8 = block_offset_8x8 +
+            block_stride_8x8 * block8x8_index.y +
             block8x8_index.x;
-        meta = block_meta.meta[block_index];
-        uint num_planes = block_stats.stats[block_index].num_planes;
-        num_bits_for_q = uint(block_stats.stats[block_index].errors[min(num_planes, quant)].payload_cost);
+        meta = block_meta.meta[block_index_8x8];
     }
     else
     {
@@ -266,6 +288,10 @@ void main()
 
     uint code_word = quantize_code_word(meta.code_word, quant);
     bool active_code_word = (code_word & 0xffffu) != 0;
+    if (active_code_word)
+    {
+        num_bits_for_q = uint(block_stats.errors[min(uint(quant), 14u) * registers.block_count_8x8 + uint(block_index_8x8)].payload_cost);
+    }
 
     uvec4 code_word_ballot = subgroupBallot(active_code_word);
     uint local_ballot = gl_SubgroupSize >= 64 && linear_block_32x32_index >= 2 ? code_word_ballot.y : code_word_ballot.x;
@@ -279,34 +305,40 @@ void main()
         required_bits_with_meta += 24;
 
     const uint HeaderSize = 2;
-    bool writes_header =
-        all(lessThan(block32x32_index, registers.resolution_32x32_blocks)) && (index & 15u) == 15u;
+    bool writes_header = in_range_32x32 && (index & 15u) == 15u;
 
     uint payload_total_bits = subgroupClusteredAdd(required_bits_with_meta, 16);
     uint payload_total_words = (payload_total_bits + 31) / 32;
     if (payload_total_words != 0)
         payload_total_words += HeaderSize;
 
-    uint global_payload_offset = 0;
-    if (writes_header && payload_total_words != 0)
-        global_payload_offset = atomicAdd(payload_data.bitstream_payload_counter, payload_total_words);
-    global_payload_offset = subgroupShuffle(global_payload_offset, gl_SubgroupInvocationID | 15u);
+    uint hdr_words = writes_header ? payload_total_words : 0u;
+    uint sg_total_words = subgroupAdd(hdr_words);
+    uint sg_word_offset = subgroupExclusiveAdd(hdr_words);
+    uint sg_base_word = 0u;
+    if (sg_total_words != 0u && subgroupElect())
+        sg_base_word = atomicAdd(payload_data.bitstream_payload_counter, sg_total_words);
+    sg_base_word = subgroupBroadcastFirst(sg_base_word);
+    uint global_payload_offset = subgroupShuffle(sg_base_word + sg_word_offset, gl_SubgroupInvocationID | 15u);
 
     if (writes_header)
     {
-        uint block_index = registers.block_offset_32x32 +
-            block32x32_index.y * registers.block_stride_32x32 + block32x32_index.x;
+        uint block_index = uint(block_offset_32x32 +
+            block32x32_index.y * block_stride_32x32 + block32x32_index.x);
 
         if (payload_total_words != 0)
         {
             bitstream_data.data[global_payload_offset + 0] =
                 local_ballot | (payload_total_words << 16) | (registers.sequence_code << 28);
             bitstream_data.data[global_payload_offset + 1] =
-                modify_quant_code(registers.quant_resolution_code, quant) | (block_index << 8);
+                modify_quant_code(quant_resolution_code, quant) | (block_index << 8);
         }
 
         bitstream_meta.packets[block_index] = BitstreamPacket(global_payload_offset, payload_total_words);
     }
+
+    if (sg_total_words == 0u)
+        return;
 
     uint total_subblocks = bitCount(local_ballot);
 
@@ -317,9 +349,13 @@ void main()
     uint global_sign_offset = global_planes_offset + subgroupClusteredAdd(required_plane_bytes, 16);
     global_planes_offset += local_planes_offset;
 
-    uint total_sign_bytes = (subgroupShuffle(total_sign_bits, gl_SubgroupInvocationID | 15u) + 7) / 8;
+    uint total_sign_bytes = (subgroupShuffle(total_sign_bits, gl_SubgroupInvocationID | 15u) + 7u) >> 3u;
 
-    // Followed by N code words which map to the local ballot of active 16x16 regions.
+    uint sign_words = (total_sign_bytes + 3u) >> 2u;
+    for (uint i = index & 15u; i < sign_words; i += 16u)
+        shared_sign_bank[linear_block_32x32_index][i] = 0u;
+    subgroupBarrier();
+
     if (active_code_word)
     {
         uint block_header_offset = bitCount(bitfieldExtract(
@@ -337,10 +373,9 @@ void main()
             if (in_planes != 0)
                 in_planes++;
 
-            uint sign_plane = uint(payload_data.data[input_offset]);
-
             if (out_planes != 0)
             {
+                uint sign_plane = uint(payload_data.data[input_offset]);
                 uint significant_mask = copy_bytes(output_offset, input_offset + 1, out_planes);
                 append_sign_plane(linear_block_32x32_index, local_sign_offset, sign_plane, significant_mask);
             }
@@ -358,7 +393,6 @@ void main()
 
     subgroupBarrier();
 
-    // Copy out all sign planes for any given group.
     for (uint i = index & 15u; i < total_sign_bytes / 4; i += 16)
     {
         uint sign_word = shared_sign_bank[linear_block_32x32_index][i];
@@ -369,7 +403,6 @@ void main()
         bitstream_data_8b.data[offset_8b + 3] = uint8_t(sign_word >> 24);
     }
 
-    // Copy out any stragglers.
     for (uint i = (total_sign_bytes & ~3u) + (index & 15u); i < total_sign_bytes; i += 16)
     {
         uint sign_word = shared_sign_bank[linear_block_32x32_index][i / 4];

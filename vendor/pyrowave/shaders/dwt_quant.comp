@@ -1,0 +1,529 @@
+#version 450
+// Copyright (c) 2025-2026 Hans-Kristian Arntzen
+// SPDX-License-Identifier: MIT
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+#include "dwt_quant_scale.h"
+#include "constants.h"
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform mediump sampler2D uTexture;
+layout(set = 0, binding = 1) writeonly uniform mediump image2D uOutputLL;
+
+struct QuantStats
+{
+    float16_t square_error;
+    uint16_t payload_cost;
+};
+
+struct BlockMeta
+{
+    uint code_word;
+    uint offset;
+};
+
+layout(set = 0, binding = 2) writeonly buffer SSBOMeta
+{
+    BlockMeta meta[];
+} block_meta;
+
+layout(set = 0, binding = 3) writeonly buffer SSBOBlockStats
+{
+    QuantStats errors[];
+} block_stats;
+
+layout(set = 0, binding = 4) buffer Payloads
+{
+    layout(offset = 0) uint counter;
+    layout(offset = 8) uint8_t data[];
+} payload_data;
+
+layout(constant_id = 0) const bool DCShift = false;
+layout(constant_id = 1) const float RangeScale = 1.0;
+layout(constant_id = 2) const bool IsCoarsest = false;
+layout(constant_id = 3) const bool SkipQuantScale = false;
+
+layout(push_constant) uniform Registers
+{
+    vec4 quant_resolution;
+    vec4 rdo_distortion_scale;
+    ivec4 block_offset;
+    ivec2 resolution;
+    vec2 inv_resolution;
+    ivec2 aligned_resolution;
+    ivec2 level_resolution;
+    ivec2 resolution_8x8_blocks;
+    int block_stride;
+    uint block_count_8x8;
+} registers;
+
+uint local_index;
+
+#include "dwt_common.h"
+
+vec2 generate_mirror_uv(ivec2 coord)
+{
+    coord -= ivec2(lessThan(coord, ivec2(0)));
+    coord += 1;
+    ivec2 end_mirrored_clamp = (2 * registers.aligned_resolution) - registers.resolution;
+    ivec2 past_wrapped_coord = coord + 2 * (registers.resolution - registers.aligned_resolution) + 1;
+    coord = mix(min(coord, registers.resolution), past_wrapped_coord, greaterThanEqual(coord, end_mirrored_clamp));
+
+    return vec2(coord) * registers.inv_resolution;
+}
+
+void load_image_with_apron()
+{
+    ivec2 base_coord = ivec2(gl_WorkGroupID.xy) * ivec2(BLOCK_SIZE, BLOCK_SIZE) - APRON;
+    ivec2 local_coord0 = 2 * unswizzle8x8(local_index);
+    ivec2 coord0 = base_coord + local_coord0;
+
+    VEC4 texels0 = VEC4(textureGather(uTexture, generate_mirror_uv(coord0))).wzxy;
+    VEC4 texels1 = VEC4(textureGather(uTexture, generate_mirror_uv(coord0 + ivec2(16, 0)))).wzxy;
+    VEC4 texels2 = VEC4(textureGather(uTexture, generate_mirror_uv(coord0 + ivec2(0, 16)))).wzxy;
+    VEC4 texels3 = VEC4(textureGather(uTexture, generate_mirror_uv(coord0 + ivec2(16, 16)))).wzxy;
+
+    if (RangeScale != 1.0) { texels0 *= FLOAT(RangeScale); texels1 *= FLOAT(RangeScale); texels2 *= FLOAT(RangeScale); texels3 *= FLOAT(RangeScale); }
+    if (DCShift) { texels0 -= FLOAT(0.5); texels1 -= FLOAT(0.5); texels2 -= FLOAT(0.5); texels3 -= FLOAT(0.5); }
+
+    int local_coord0_y_half = local_coord0.y >> 1;
+
+    store_shared(local_coord0_y_half + 0, local_coord0.x + 0, texels0.xz);
+    store_shared(local_coord0_y_half + 0, local_coord0.x + 1, texels0.yw);
+    store_shared(local_coord0_y_half + 0, local_coord0.x + 16, texels1.xz);
+    store_shared(local_coord0_y_half + 0, local_coord0.x + 17, texels1.yw);
+    store_shared(local_coord0_y_half + 8, local_coord0.x + 0, texels2.xz);
+    store_shared(local_coord0_y_half + 8, local_coord0.x + 1, texels2.yw);
+    store_shared(local_coord0_y_half + 8, local_coord0.x + 16, texels3.xz);
+    store_shared(local_coord0_y_half + 8, local_coord0.x + 17, texels3.yw);
+
+    // Load the top-right apron
+    {
+        ivec2 local_coord = ivec2(BLOCK_SIZE + 2 * (local_index % 4u), 2 * (local_index / 4u));
+        VEC4 texels = VEC4(textureGather(uTexture, generate_mirror_uv(base_coord + local_coord))).wzxy;
+        if (RangeScale != 1.0) { texels *= FLOAT(RangeScale); }
+        if (DCShift) { texels -= FLOAT(0.5); }
+        store_shared(local_coord.y >> 1, local_coord.x + 0, texels.xz);
+        store_shared(local_coord.y >> 1, local_coord.x + 1, texels.yw);
+    }
+
+    // Load the bottom-left apron
+    {
+        ivec2 local_coord = ivec2(2 * (local_index % 16u), BLOCK_SIZE + 2 * (local_index / 16u));
+        VEC4 texels = VEC4(textureGather(uTexture, generate_mirror_uv(base_coord + local_coord))).wzxy;
+        if (RangeScale != 1.0) { texels *= FLOAT(RangeScale); }
+        if (DCShift) { texels -= FLOAT(0.5); }
+        store_shared(local_coord.y >> 1, local_coord.x + 0, texels.xz);
+        store_shared(local_coord.y >> 1, local_coord.x + 1, texels.yw);
+    }
+
+    if (local_index < 16)
+    {
+        // Load the bottom-right apron
+        ivec2 local_coord = ivec2(BLOCK_SIZE + 2 * (local_index % 4u), BLOCK_SIZE + 2 * (local_index / 4u));
+        VEC4 texels = VEC4(textureGather(uTexture, generate_mirror_uv(base_coord + local_coord))).wzxy;
+        if (RangeScale != 1.0) { texels *= FLOAT(RangeScale); }
+        if (DCShift) { texels -= FLOAT(0.5); }
+        store_shared(local_coord.y >> 1, local_coord.x + 0, texels.xz);
+        store_shared(local_coord.y >> 1, local_coord.x + 1, texels.yw);
+    }
+}
+
+void forward_transform8x2()
+{
+    const int SIZE = 8;
+    const int PADDED_SIZE = SIZE + 2 * APRON;
+    const int PADDED_SIZE_HALF = PADDED_SIZE / 2;
+    VEC2 values[PADDED_SIZE];
+
+    ivec2 local_coord = ivec2(8 * (local_index % 4u), local_index / 4u);
+
+    for (int i = 0; i < PADDED_SIZE; i++)
+    {
+        VEC2 v = load_shared(local_coord.y, local_coord.x + i);
+        values[i] = v;
+    }
+
+    for (int i = 1; i < PADDED_SIZE - 1; i += 2)
+        values[i] += ALPHA * (values[i - 1] + values[i + 1]);
+    for (int i = 2; i < PADDED_SIZE - 2; i += 2)
+        values[i] += BETA * (values[i - 1] + values[i + 1]);
+    for (int i = 3; i < PADDED_SIZE - 3; i += 2)
+        values[i] += GAMMA * (values[i - 1] + values[i + 1]);
+    for (int i = 4; i < PADDED_SIZE - 4; i += 2)
+        values[i] += DELTA * (values[i - 1] + values[i + 1]);
+
+    barrier();
+
+    for (int i = APRON_HALF; i < PADDED_SIZE_HALF - APRON_HALF; i++)
+    {
+        VEC2 a = values[2 * i + 0];
+        VEC2 b = values[2 * i + 1];
+
+        a *= inv_K;
+        b *= K;
+
+        VEC2 t0 = VEC2(a.x, b.x);
+        VEC2 t1 = VEC2(a.y, b.y);
+
+        int y_coord = (local_coord.x >> 1) + (i - APRON_HALF);
+        store_shared(y_coord, 2 * local_coord.y + 0, t0);
+        store_shared(y_coord, 2 * local_coord.y + 1, t1);
+    }
+}
+
+void forward_transform4x2(bool active_lane, int y_offset)
+{
+    const int SIZE = 4;
+    const int PADDED_SIZE = SIZE + 2 * APRON;
+    const int PADDED_SIZE_HALF = PADDED_SIZE / 2;
+    VEC2 values[PADDED_SIZE];
+
+    ivec2 local_coord = ivec2(4 * (local_index % 8u), local_index / 8u + y_offset);
+
+    if (active_lane)
+    {
+        for (int i = 0; i < PADDED_SIZE; i++)
+        {
+            VEC2 v = load_shared(local_coord.y, local_coord.x + i);
+            values[i] = v;
+        }
+
+        for (int i = 1; i < PADDED_SIZE - 1; i += 2)
+            values[i] += ALPHA * (values[i - 1] + values[i + 1]);
+        for (int i = 2; i < PADDED_SIZE - 2; i += 2)
+            values[i] += BETA * (values[i - 1] + values[i + 1]);
+        for (int i = 3; i < PADDED_SIZE - 3; i += 2)
+            values[i] += GAMMA * (values[i - 1] + values[i + 1]);
+        for (int i = 4; i < PADDED_SIZE - 4; i += 2)
+            values[i] += DELTA * (values[i - 1] + values[i + 1]);
+
+        for (int i = APRON_HALF; i < PADDED_SIZE_HALF - APRON_HALF; i++)
+        {
+            VEC2 a = values[2 * i + 0];
+            VEC2 b = values[2 * i + 1];
+
+            a *= inv_K;
+            b *= K;
+
+            VEC2 t0 = VEC2(a.x, b.x);
+            VEC2 t1 = VEC2(a.y, b.y);
+
+            int y_coord = (local_coord.x >> 1) + (i - APRON_HALF);
+            store_shared(y_coord, 2 * local_coord.y + 0, t0);
+            store_shared(y_coord, 2 * local_coord.y + 1, t1);
+        }
+    }
+}
+
+float max4(vec4 v)
+{
+    vec2 v2 = max(v.xy, v.zw);
+    return max(v2.x, v2.y);
+}
+
+int scan_clustered8(int v)
+{
+    for (uint i = 1; i < 8; i *= 2)
+    {
+        int up = subgroupShuffleUp(v, i);
+        v += (gl_SubgroupInvocationID & 7u) >= i ? up : 0;
+    }
+
+    return v;
+}
+
+void compute_quant_scale(float max_wave_texels, out uint quant_code, out float quant_scale)
+{
+    if (SkipQuantScale || max_wave_texels < 1.0)
+    {
+        quant_code = ENCODE_QUANT_IDENTITY;
+        quant_scale = 1.0;
+    }
+    else
+    {
+        int e;
+        frexp(max_wave_texels - 0.25, e);
+        float target_max = float(1 << e) - 0.25;
+        float inv_scale = max_wave_texels / target_max;
+        quant_code = encode_quant_scale(inv_scale);
+        quant_scale = 1.0 / decode_quant_scale(quant_code);
+    }
+}
+
+float load_band_sample(int band, int sy, int sx, int gy, int gx)
+{
+    if (gx >= registers.level_resolution.x || gy >= registers.level_resolution.y)
+        return 0.0;
+    VEC2 v = load_shared(uint(sy), uint((sx << 1) + (band & 1)));
+    return float((band & 2) != 0 ? v.y : v.x);
+}
+
+void quantize_band(bool active_band, int band, ivec2 block_index_8x8, ivec2 s_coord, ivec2 g_coord)
+{
+    bool in_bounds = active_band && all(lessThan(block_index_8x8, registers.resolution_8x8_blocks));
+
+    float quant_res = registers.quant_resolution[band];
+    float rdo_scale = registers.rdo_distortion_scale[band];
+    int blk_offset = registers.block_offset[band];
+
+    vec4 texels0 = vec4(0.0);
+    vec4 texels1 = vec4(0.0);
+    if (in_bounds)
+    {
+        texels0 = vec4(
+            load_band_sample(band, s_coord.y + 0, s_coord.x + 0, g_coord.y + 0, g_coord.x + 0),
+            load_band_sample(band, s_coord.y + 1, s_coord.x + 0, g_coord.y + 1, g_coord.x + 0),
+            load_band_sample(band, s_coord.y + 0, s_coord.x + 1, g_coord.y + 0, g_coord.x + 1),
+            load_band_sample(band, s_coord.y + 1, s_coord.x + 1, g_coord.y + 1, g_coord.x + 1));
+        texels1 = vec4(
+            load_band_sample(band, s_coord.y + 0, s_coord.x + 2, g_coord.y + 0, g_coord.x + 2),
+            load_band_sample(band, s_coord.y + 1, s_coord.x + 2, g_coord.y + 1, g_coord.x + 2),
+            load_band_sample(band, s_coord.y + 0, s_coord.x + 3, g_coord.y + 0, g_coord.x + 3),
+            load_band_sample(band, s_coord.y + 1, s_coord.x + 3, g_coord.y + 1, g_coord.x + 3));
+    }
+
+    precise vec4 scaled_texels0 = texels0 * quant_res;
+    precise vec4 scaled_texels1 = texels1 * quant_res;
+    uvec4 sign_bits0 = uvec4(lessThan(scaled_texels0, vec4(0.0))) << uvec4(0, 1, 2, 3);
+    uvec4 sign_bits1 = uvec4(lessThan(scaled_texels1, vec4(0.0))) << uvec4(4, 5, 6, 7);
+    uint sign_byte = sign_bits0.x | sign_bits0.y | sign_bits0.z | sign_bits0.w |
+                     sign_bits1.x | sign_bits1.y | sign_bits1.z | sign_bits1.w;
+
+    vec4 abs_v0 = abs(scaled_texels0);
+    vec4 abs_v1 = abs(scaled_texels1);
+    precise float max_subblock_texel = max(max4(abs_v0), max4(abs_v1));
+    precise float max_wave_texels = subgroupClusteredMax(max_subblock_texel, 8);
+
+    float quant_scale = 1.0;
+    uint quant_code = ENCODE_QUANT_IDENTITY;
+    int max_absolute_value = 0;
+    int block4x2_max = 0;
+    if (in_bounds && max_wave_texels >= 1.0)
+    {
+        compute_quant_scale(max_wave_texels, quant_code, quant_scale);
+        max_wave_texels *= quant_scale;
+        max_absolute_value = int(max_wave_texels);
+    }
+
+    uint block_index = uint(blk_offset + block_index_8x8.y * registers.block_stride + block_index_8x8.x);
+    bool has_payload = in_bounds && (max_absolute_value != 0);
+    if (in_bounds && !has_payload)
+    {
+        if ((gl_SubgroupInvocationID & 7u) == 0u)
+        {
+            block_meta.meta[block_index] = BlockMeta(0u, 0u);
+        }
+    }
+
+    int msb = 0;
+    int quality_planes = 0;
+    int block4x2_shifted = 0;
+    int encode_cost_early = 0;
+    int encode_cost_late_bits0 = 0;
+    int scan = 0;
+    uvec4 uabs0 = uvec4(0u);
+    uvec4 uabs1 = uvec4(0u);
+
+    if (has_payload)
+    {
+        abs_v0 *= quant_scale;
+        abs_v1 *= quant_scale;
+        max_subblock_texel *= quant_scale;
+        block4x2_max = int(max_subblock_texel);
+        uabs0 = uvec4(abs_v0);
+        uabs1 = uvec4(abs_v1);
+
+        msb = findMSB(max_absolute_value);
+        bvec4 nz0 = notEqual(uabs0, uvec4(0u));
+        bvec4 nz1 = notEqual(uabs1, uvec4(0u));
+        uint sig0 = uint(nz0.x) + uint(nz0.y) + uint(nz0.z) + uint(nz0.w) +
+                    uint(nz1.x) + uint(nz1.y) + uint(nz1.z) + uint(nz1.w);
+        block4x2_shifted = block4x2_max;
+        encode_cost_early = block4x2_max > 0 ? 1 : 0;
+        if (msb >= 3)
+        {
+            quality_planes = msb - 2;
+            encode_cost_early = quality_planes + 1;
+            block4x2_shifted >>= quality_planes;
+        }
+        encode_cost_early += findMSB(block4x2_shifted) + 1;
+        uint packed_cost0 = (uint(max(encode_cost_early - 1, 0)) << 10u) | sig0;
+        uint packed_sum0 = subgroupClusteredAdd(packed_cost0, 8);
+        encode_cost_late_bits0 = int((packed_sum0 >> 10u) * 8u + (packed_sum0 & 1023u));
+        scan = scan_clustered8(encode_cost_early);
+    }
+
+    // Aggregate payload counter allocation across the entire subgroup.
+    uint block_bytes = (has_payload && (gl_SubgroupInvocationID & 7u) == 7u) ? uint(scan) : 0u;
+    uint sg_total = subgroupAdd(block_bytes);
+    uint sg_offset = subgroupExclusiveAdd(block_bytes);
+    uint sg_base = 0u;
+    if (sg_total != 0u && subgroupElect())
+        sg_base = atomicAdd(payload_data.counter, sg_total);
+    sg_base = subgroupBroadcastFirst(sg_base);
+    uint global_offset = subgroupShuffle(sg_base + sg_offset, gl_SubgroupInvocationID | 7u);
+
+    if (!has_payload)
+        return;
+
+    scan -= encode_cost_early;
+
+    uint code_word = uint(quality_planes) << Q_PLANES_OFFSET;
+    code_word = bitfieldInsert(code_word, quant_code, QUANT_SCALE_OFFSET, QUANT_SCALE_BITS);
+    uint plane_code = uint(findMSB(block4x2_shifted) + 1);
+
+    uint merged_plane_code = plane_code << ((gl_SubgroupInvocationID & 7u) * 2u);
+    merged_plane_code |= subgroupShuffleXor(merged_plane_code, 1u);
+    merged_plane_code |= subgroupShuffleXor(merged_plane_code, 2u);
+    merged_plane_code |= subgroupShuffleXor(merged_plane_code, 4u);
+    code_word |= merged_plane_code | (uint(msb + 1) << 24u);
+
+    if ((gl_SubgroupInvocationID & 7u) == 0u)
+    {
+        block_meta.meta[block_index] = BlockMeta(code_word, global_offset);
+        block_stats.errors[block_index] = QuantStats(
+            float16_t(0.0),
+            uint16_t(encode_cost_late_bits0));
+    }
+
+    float overall_quant_scale = quant_res * quant_scale;
+    float inv_quant = 1.0 / overall_quant_scale;
+    float rdo_inv_q2 = rdo_scale * inv_quant * inv_quant;
+
+    for (int q = 1; q <= msb; q++)
+    {
+        uint uq = uint(q);
+        uvec4 s0 = uabs0 >> uq;
+        uvec4 s1 = uabs1 >> uq;
+        bvec4 nz0 = notEqual(s0, uvec4(0u));
+        bvec4 nz1 = notEqual(s1, uvec4(0u));
+        uint sig = uint(nz0.x) + uint(nz0.y) + uint(nz0.z) + uint(nz0.w) +
+                   uint(nz1.x) + uint(nz1.y) + uint(nz1.z) + uint(nz1.w);
+        uint half_step = 1u << (uq - 1u);
+        uvec4 q0 = (s0 << uq) + mix(uvec4(0u), uvec4(half_step), nz0);
+        uvec4 q1 = (s1 << uq) + mix(uvec4(0u), uvec4(half_step), nz1);
+        vec4 e0 = abs_v0 - vec4(q0);
+        vec4 e1 = abs_v1 - vec4(q1);
+        float square_error = subgroupClusteredAdd(dot(e0, e0) + dot(e1, e1), 8);
+
+        int bmax_q = block4x2_max >> q;
+        int msb_q = msb - q;
+        int qp = max(msb_q - 2, 0);
+        int shifted_q = bmax_q >> qp;
+        int early_q = (qp > 0 ? qp + 1 : (bmax_q > 0 ? 1 : 0)) + findMSB(shifted_q) + 1;
+        uint packed_cost = (uint(max(early_q - 1, 0)) << 10u) | sig;
+        uint packed_sum = subgroupClusteredAdd(packed_cost, 8);
+        int late_bits = int((packed_sum >> 10u) * 8u + (packed_sum & 1023u));
+
+        if ((gl_SubgroupInvocationID & 7u) == 0u)
+        {
+            block_stats.errors[uint(q) * registers.block_count_8x8 + block_index] = QuantStats(
+                float16_t(min(square_error * rdo_inv_q2, 60000.0)),
+                uint16_t(late_bits));
+        }
+    }
+
+    float square_error = subgroupClusteredAdd(dot(abs_v0, abs_v0) + dot(abs_v1, abs_v1), 8);
+    if ((gl_SubgroupInvocationID & 7u) == 0u)
+        block_stats.errors[uint(msb + 1) * registers.block_count_8x8 + block_index] = QuantStats(float16_t(min(60000.0, square_error * rdo_inv_q2)), uint16_t(0));
+
+    uint byte_offset = uint(scan) + global_offset;
+    bool need_sign = block4x2_shifted != 0 || quality_planes != 0;
+
+    if (need_sign)
+    {
+        payload_data.data[byte_offset++] = uint8_t(sign_byte);
+        uvec4 s0, s1;
+        uint s;
+
+        int plane_iterations = quality_planes + int(plane_code);
+        int q = plane_iterations - 1;
+        do
+        {
+            s0 = uvec4(
+                bitfieldExtract(uabs0.x, q, 1),
+                bitfieldExtract(uabs0.y, q, 1),
+                bitfieldExtract(uabs0.z, q, 1),
+                bitfieldExtract(uabs0.w, q, 1));
+            s1 = uvec4(
+                bitfieldExtract(uabs1.x, q, 1),
+                bitfieldExtract(uabs1.y, q, 1),
+                bitfieldExtract(uabs1.z, q, 1),
+                bitfieldExtract(uabs1.w, q, 1));
+            s0 <<= uvec4(0, 1, 2, 3);
+            s1 <<= uvec4(4, 5, 6, 7);
+            s = s0.x | s0.y | s0.z | s0.w | s1.x | s1.y | s1.z | s1.w;
+            payload_data.data[byte_offset++] = uint8_t(s);
+            q--;
+        } while (q >= 0);
+    }
+}
+
+void main()
+{
+    local_index = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+
+    load_image_with_apron();
+
+    barrier();
+
+    // Horizontal transform.
+    forward_transform8x2();
+    forward_transform4x2(local_index < 32, BLOCK_SIZE_HALF);
+
+    barrier();
+
+    // Vertical transform.
+    forward_transform8x2();
+
+    barrier();
+
+    // Store LL for the next decomposition level (not needed on coarsest level).
+    if (!IsCoarsest)
+    {
+        ivec2 local_coord = unswizzle8x8(local_index);
+        for (int y = local_coord.y; y < BLOCK_SIZE_HALF; y += 8)
+        {
+            for (int x = local_coord.x * 2; x < BLOCK_SIZE; x += 16)
+            {
+                VEC2 v0 = load_shared(uint(y), uint(x));
+                ivec2 base_image_coord = ivec2(gl_WorkGroupID.xy) * (BLOCK_SIZE / 2) + ivec2(x >> 1, y);
+                imageStore(uOutputLL, base_image_coord, v0.xxxx);
+            }
+        }
+    }
+
+    // Quantize high-frequency subbands directly from shared memory.
+    // Threads 0..31 cover the four 8x8 blocks of one 16x16 band;
+    // threads 32..63 cover a second 16x16 band in parallel.
+    uint half_id = local_index >> 5u;
+    uint lane = local_index & 31u;
+    uint block_local_index = lane & 7u;
+    uint bx = (lane >> 3u) & 1u;
+    uint by = (lane >> 4u) & 1u;
+
+    ivec2 local_coord = unswizzle8x8(block_local_index << 3u);
+    ivec2 s_coord = ivec2(int(bx) * 8, int(by) * 8) + local_coord;
+    ivec2 g_coord = ivec2(gl_WorkGroupID.xy) * 16 + s_coord;
+    ivec2 block_index = ivec2(gl_WorkGroupID.xy) * 2 + ivec2(int(bx), int(by));
+
+    // Pass A: band 1 (HL) on threads 0..31, band 2 (LH) on threads 32..63.
+    quantize_band(true, half_id == 0u ? 1 : 2, block_index, s_coord, g_coord);
+
+    // Pass B: band 3 (HH) on threads 0..31, and band 0 (LL) on threads 32..63 at coarsest level.
+    bool pass_b_active = (half_id == 0u) || IsCoarsest;
+    if (gl_SubgroupSize <= 32u && !pass_b_active)
+        return;
+    quantize_band(pass_b_active, half_id == 0u ? 3 : 0, block_index, s_coord, g_coord);
+}

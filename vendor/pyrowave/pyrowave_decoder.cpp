@@ -15,6 +15,8 @@ namespace PyroWave
 using namespace Granite;
 using namespace Vulkan;
 
+static constexpr uint32_t VendorIDApple = 0x106bu;
+
 struct DequantizerPushData
 {
 	ivec2 resolution;
@@ -23,9 +25,49 @@ struct DequantizerPushData
 	int32_t block_stride_32x32;
 };
 
+static bool supports_cached_uma_upload(const Device &dev)
+{
+	if (dev.get_gpu_properties().deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+		return false;
+
+	auto &mem_props = dev.get_memory_properties();
+	VkMemoryPropertyFlags cached_host =
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+		VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+	for (uint32_t i = 0; i < mem_props.memoryTypeCount; i++)
+		if ((mem_props.memoryTypes[i].propertyFlags & cached_host) == cached_host)
+			return true;
+
+	return false;
+}
+
 struct Decoder::Impl final : public WaveletBuffers
 {
-	BufferHandle dequant_offset_buffer, payload_data;
+	struct UMASlot
+	{
+		BufferHandle dequant_offset;
+		BufferHandle payload_data;
+		uint64_t submitted_epoch = 0;
+	};
+
+	struct UMAUpload
+	{
+		bool enabled = false;
+		bool submitted = false;
+		bool offset_synced_to_cpu = false;
+		uint32_t last_frame_ctx = UINT32_MAX;
+		uint64_t frame_epoch = 0;
+		int active_slot = -1;
+		std::vector<UMASlot> slots;
+		VkDeviceSize submitted_bytes = 0;
+		VkDeviceSize payload_initial_bytes = 0;
+		uint32_t *payload_ptr = nullptr;
+		uint32_t *offset_ptr = nullptr;
+		size_t payload_written_words = 0;
+		size_t payload_cap_words = 0;
+	} uma;
+
+	BufferHandle dequant_offset_buffer, payload_data, active_blocks_buffer;
 	BufferViewHandle payload_u32_view, payload_u16_view, payload_u8_view;
 
 	// Turbo-hacky path.
@@ -35,6 +77,22 @@ struct Decoder::Impl final : public WaveletBuffers
 
 	std::vector<uint32_t> dequant_offset_buffer_cpu;
 	std::vector<uint32_t> payload_data_cpu;
+	// Per-block lookup packed as (level << 4) | (component << 2) | band for O(1) active tracking.
+	std::vector<uint8_t> block_to_comp_level_band;
+	// Per-block packed (bx | (by << 12) | (band << 24)) for packed 1D active-block dequant dispatch.
+	std::vector<uint32_t> block_dequant_coord;
+	struct ActiveBlockEntry
+	{
+		uint32_t coord;
+		uint32_t offset;
+	};
+	std::vector<ActiveBlockEntry> active_block_list[NumComponents][DecompositionLevels];
+	uint32_t active_block_offset[NumComponents][DecompositionLevels] = {};
+	uint32_t active_hf_blocks[NumComponents][DecompositionLevels] = {};
+	bool subgroup_ballot_mask = false;
+	bool prewarmed_idwt_intermediate = false;
+	bool prewarmed_idwt_final = false;
+	float prewarmed_range_scale = 0.0f;
 	int decoded_blocks = 0;
 	int total_blocks_in_sequence = 0;
 	uint32_t last_seq = UINT32_MAX;
@@ -56,6 +114,17 @@ struct Decoder::Impl final : public WaveletBuffers
 	void clear();
 
 	void upload_payload(CommandBuffer &cmd);
+	bool upload_payload_uma(CommandBuffer &cmd);
+	void init_uma_upload();
+	void advance_uma_frame_epoch();
+	uint32_t *uma_offset_table();
+	BufferHandle create_uma_buffer(VkDeviceSize size, VkBufferUsageFlags usage, const char *name);
+	BufferHandle create_uma_payload_buffer(VkDeviceSize size);
+	void begin_uma_write();
+	void discard_uma_write();
+	uint32_t count_active_hf_blocks() const;
+	void pack_active_blocks(ActiveBlockEntry *dst);
+	void prewarm_packed_idwt_pipelines(CommandBuffer &cmd, int prec, float range_scale);
 
 	void check_linear_texture_support();
 };
@@ -67,6 +136,8 @@ Decoder::Decoder()
 
 Decoder::~Decoder()
 {
+	if (impl)
+		impl->discard_uma_write();
 }
 
 void Decoder::Impl::upload_payload(CommandBuffer &cmd)
@@ -128,21 +199,319 @@ void Decoder::Impl::upload_payload(CommandBuffer &cmd)
 		memcpy(cmd.update_buffer(*payload_data, 0, required_size), payload_data_cpu.data(), required_size);
 }
 
+void Decoder::Impl::advance_uma_frame_epoch()
+{
+	uint32_t cur_ctx = device->get_current_frame_context();
+	if (cur_ctx != uma.last_frame_ctx)
+	{
+		uma.last_frame_ctx = cur_ctx;
+		uma.frame_epoch++;
+	}
+}
+
+uint32_t Decoder::Impl::count_active_hf_blocks() const
+{
+	uint32_t total_entries = 0;
+	for (int l = 0; l < DecompositionLevels - 1; l++)
+		for (int c = 0; c < NumComponents; c++)
+			total_entries += active_hf_blocks[c][l];
+	return total_entries;
+}
+
+void Decoder::Impl::pack_active_blocks(ActiveBlockEntry *dst)
+{
+	uint32_t entry_offset = 0;
+	for (int l = 0; l < DecompositionLevels - 1; l++)
+	{
+		for (int c = 0; c < NumComponents; c++)
+		{
+			active_block_offset[c][l] = entry_offset;
+			uint32_t count = active_hf_blocks[c][l];
+			if (count > 0)
+			{
+				memcpy(dst + entry_offset, active_block_list[c][l].data(), count * sizeof(ActiveBlockEntry));
+				entry_offset += count;
+			}
+		}
+	}
+}
+void Decoder::Impl::init_uma_upload()
+{
+	discard_uma_write();
+	uma = {};
+
+	uma.enabled = !use_readonly_texel_buffer && !payload_r8_image && supports_cached_uma_upload(*device);
+	if (!uma.enabled)
+		return;
+
+	uma.payload_initial_bytes = std::max<VkDeviceSize>(
+		256 * 1024, VkDeviceSize(aligned_width) * VkDeviceSize(aligned_height) / 2);
+	uma.slots.resize(std::max(1u, device->get_num_frame_contexts()) + 1);
+	dequant_offset_buffer.reset();
+	payload_data.reset();
+	LOGI("Using CPU-cached UMA zero-copy uploads.\n");
+}
+
+BufferHandle Decoder::Impl::create_uma_buffer(VkDeviceSize size, VkBufferUsageFlags usage, const char *name)
+{
+	BufferCreateInfo bufinfo;
+	bufinfo.size = size;
+	bufinfo.usage = usage;
+	bufinfo.domain = BufferDomain::UMACachedCoherentPreferDevice;
+	auto buf = device->create_buffer(bufinfo);
+	if (buf)
+		device->set_name(*buf, name);
+	return buf;
+}
+
+BufferHandle Decoder::Impl::create_uma_payload_buffer(VkDeviceSize size)
+{
+	return create_uma_buffer(
+		size,
+		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+		"payload-data-uma");
+}
+
+void Decoder::Impl::discard_uma_write()
+{
+	if (uma.payload_ptr && payload_data)
+	{
+		device->unmap_host_buffer(*payload_data, MEMORY_ACCESS_WRITE_BIT);
+		uma.payload_ptr = nullptr;
+	}
+	if (uma.offset_ptr && dequant_offset_buffer)
+	{
+		device->unmap_host_buffer(*dequant_offset_buffer, MEMORY_ACCESS_WRITE_BIT);
+		uma.offset_ptr = nullptr;
+	}
+	uma.payload_written_words = 0;
+	uma.payload_cap_words = 0;
+}
+
+void Decoder::Impl::begin_uma_write()
+{
+	if (!uma.enabled)
+		return;
+
+	advance_uma_frame_epoch();
+
+	if (uma.submitted)
+	{
+		dequant_offset_buffer.reset();
+		payload_data.reset();
+		uma.active_slot = -1;
+		uma.submitted = false;
+		uma.submitted_bytes = 0;
+
+		uint64_t num_ctx = std::max(1u, device->get_num_frame_contexts());
+		for (size_t i = 0; i < uma.slots.size(); i++)
+		{
+			if (uma.slots[i].submitted_epoch == 0 ||
+			    uma.frame_epoch >= uma.slots[i].submitted_epoch + num_ctx)
+			{
+				uma.active_slot = int(i);
+				dequant_offset_buffer = uma.slots[i].dequant_offset;
+				payload_data = uma.slots[i].payload_data;
+				break;
+			}
+		}
+	}
+	else if (uma.active_slot < 0 && !dequant_offset_buffer && !payload_data && !uma.slots.empty())
+	{
+		uma.active_slot = 0;
+		dequant_offset_buffer = uma.slots[0].dequant_offset;
+		payload_data = uma.slots[0].payload_data;
+	}
+
+	uma.payload_written_words = 0;
+	uma.payload_cap_words = 0;
+
+	if (!dequant_offset_buffer)
+	{
+		dequant_offset_buffer = create_uma_buffer(
+			VkDeviceSize(block_count_32x32) * sizeof(uint32_t),
+			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, "meta-buffer-uma");
+		if (uma.active_slot >= 0)
+			uma.slots[uma.active_slot].dequant_offset = dequant_offset_buffer;
+	}
+	if (!uma.offset_ptr && dequant_offset_buffer)
+	{
+		uma.offset_ptr = static_cast<uint32_t *>(device->map_host_buffer(
+			*dequant_offset_buffer, MEMORY_ACCESS_READ_BIT | MEMORY_ACCESS_WRITE_BIT));
+	}
+
+	if (!payload_data)
+	{
+		payload_data = create_uma_payload_buffer(uma.payload_initial_bytes);
+		if (uma.active_slot >= 0)
+			uma.slots[uma.active_slot].payload_data = payload_data;
+	}
+	if (!uma.payload_ptr && payload_data)
+	{
+		uma.payload_ptr = static_cast<uint32_t *>(device->map_host_buffer(
+			*payload_data, MEMORY_ACCESS_WRITE_BIT));
+	}
+	if (uma.payload_ptr && payload_data)
+		uma.payload_cap_words = size_t(payload_data->get_create_info().size / sizeof(uint32_t));
+}
+
+uint32_t *Decoder::Impl::uma_offset_table()
+{
+	if (uma.offset_ptr)
+		return uma.offset_ptr;
+
+	if (uma.enabled && uma.submitted && !uma.offset_synced_to_cpu && dequant_offset_buffer)
+	{
+		auto *prev = static_cast<const uint32_t *>(device->map_host_buffer(
+			*dequant_offset_buffer, MEMORY_ACCESS_READ_BIT));
+		if (prev)
+		{
+			memcpy(dequant_offset_buffer_cpu.data(), prev, size_t(block_count_32x32) * sizeof(uint32_t));
+			device->unmap_host_buffer(*dequant_offset_buffer, MEMORY_ACCESS_READ_BIT);
+		}
+		uma.offset_synced_to_cpu = true;
+	}
+
+	return dequant_offset_buffer_cpu.data();
+}
+
+bool Decoder::Impl::upload_payload_uma(CommandBuffer &cmd)
+{
+	advance_uma_frame_epoch();
+
+	VkDeviceSize tail_size = payload_data_cpu.size() * sizeof(uint32_t);
+	VkDeviceSize offset_size = VkDeviceSize(block_count_32x32) * sizeof(uint32_t);
+
+	if (uma.submitted)
+	{
+		// Late packets arrived for an already-submitted sequence.
+		VkDeviceSize prev_bytes = uma.submitted_bytes;
+		VkDeviceSize total_size = prev_bytes + tail_size;
+		VkDeviceSize total_padded = total_size + 16;
+
+		if (tail_size == 0 && payload_data && dequant_offset_buffer)
+		{
+			if (uma.active_slot >= 0)
+				uma.slots[uma.active_slot].submitted_epoch = uma.frame_epoch;
+			return true;
+		}
+
+		uma.active_slot = -1;
+		auto dst_buf = create_uma_payload_buffer(std::max<VkDeviceSize>(64 * 1024, total_padded * 2));
+		if (!dst_buf)
+			return false;
+
+		if (prev_bytes > 0 && payload_data)
+			cmd.copy_buffer(*dst_buf, 0, *payload_data, 0, prev_bytes);
+		if (tail_size > 0)
+			memcpy(cmd.update_buffer(*dst_buf, prev_bytes, tail_size), payload_data_cpu.data(), tail_size);
+		memset(cmd.update_buffer(*dst_buf, total_size, 16), 0, 16);
+		cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+		            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+
+		payload_data = std::move(dst_buf);
+		uma.submitted_bytes = total_size;
+		uma.payload_written_words = size_t(total_size / sizeof(uint32_t));
+		payload_data_cpu.clear();
+
+		auto next_offset = create_uma_buffer(offset_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, "meta-buffer-uma");
+		if (!next_offset)
+			return false;
+		if (offset_size > 0)
+		{
+			auto *dst = static_cast<uint8_t *>(device->map_host_buffer(*next_offset, MEMORY_ACCESS_WRITE_BIT));
+			if (!dst)
+				return false;
+			memcpy(dst, dequant_offset_buffer_cpu.data(), offset_size);
+			device->unmap_host_buffer(*next_offset, MEMORY_ACCESS_WRITE_BIT, 0, offset_size);
+		}
+		dequant_offset_buffer = std::move(next_offset);
+		return true;
+	}
+
+	VkDeviceSize direct_size = uma.payload_written_words * sizeof(uint32_t);
+	VkDeviceSize required_size = direct_size + tail_size;
+	VkDeviceSize required_size_padded = required_size + 16;
+
+	if (!payload_data || required_size_padded > payload_data->get_create_info().size)
+	{
+		auto new_buf = create_uma_payload_buffer(std::max<VkDeviceSize>(64 * 1024, required_size_padded * 2));
+		if (!new_buf)
+			return false;
+
+		auto *dst = static_cast<uint8_t *>(device->map_host_buffer(*new_buf, MEMORY_ACCESS_WRITE_BIT));
+		if (!dst)
+			return false;
+
+		if (direct_size > 0 && uma.payload_ptr)
+			memcpy(dst, uma.payload_ptr, direct_size);
+		if (tail_size > 0)
+			memcpy(dst + direct_size, payload_data_cpu.data(), tail_size);
+		memset(dst + required_size, 0, 16);
+		device->unmap_host_buffer(*new_buf, MEMORY_ACCESS_WRITE_BIT, 0, required_size_padded);
+
+		if (uma.payload_ptr && payload_data)
+		{
+			device->unmap_host_buffer(*payload_data, 0);
+			uma.payload_ptr = nullptr;
+		}
+		payload_data = std::move(new_buf);
+		if (uma.active_slot >= 0)
+			uma.slots[uma.active_slot].payload_data = payload_data;
+	}
+	else
+	{
+		auto *dst = uma.payload_ptr
+			            ? reinterpret_cast<uint8_t *>(uma.payload_ptr)
+			            : static_cast<uint8_t *>(device->map_host_buffer(*payload_data, MEMORY_ACCESS_WRITE_BIT));
+		if (!dst)
+			return false;
+		if (tail_size > 0)
+			memcpy(dst + direct_size, payload_data_cpu.data(), tail_size);
+		memset(dst + required_size, 0, 16);
+		device->unmap_host_buffer(*payload_data, MEMORY_ACCESS_WRITE_BIT, 0, required_size_padded);
+		uma.payload_ptr = nullptr;
+	}
+
+	uma.submitted = true;
+	uma.submitted_bytes = required_size;
+	uma.payload_written_words = size_t(required_size / sizeof(uint32_t));
+	uma.payload_cap_words = 0;
+	payload_data_cpu.clear();
+	if (uma.active_slot >= 0)
+		uma.slots[uma.active_slot].submitted_epoch = uma.frame_epoch;
+
+	if (!dequant_offset_buffer)
+		return false;
+
+	if (offset_size > 0)
+	{
+		if (uma.offset_ptr)
+		{
+			device->unmap_host_buffer(*dequant_offset_buffer, MEMORY_ACCESS_WRITE_BIT, 0, offset_size);
+			uma.offset_ptr = nullptr;
+		}
+		else
+		{
+			auto *dst = static_cast<uint8_t *>(device->map_host_buffer(*dequant_offset_buffer, MEMORY_ACCESS_WRITE_BIT));
+			if (!dst)
+				return false;
+			memcpy(dst, dequant_offset_buffer_cpu.data(), offset_size);
+			device->unmap_host_buffer(*dequant_offset_buffer, MEMORY_ACCESS_WRITE_BIT, 0, offset_size);
+		}
+	}
+
+	return true;
+}
+
 bool Decoder::Impl::decode_packet(const BitstreamHeader *header, const uint8_t *data)
 {
 	if (!validate_coefficient_packet(data, header->payload_words * 4))
 		return false;
-	auto &offset = dequant_offset_buffer_cpu[header->block_index];
-	if (offset == UINT32_MAX)
-	{
-		decoded_blocks++;
-		offset = payload_data_cpu.size();
-	}
-	else
-	{
+	uint32_t *offset_table = uma_offset_table();
+	auto &offset = offset_table[header->block_index];
+	if (offset != UINT32_MAX)
 		return true;
-	}
-
 
 	if (sizeof(*header) / sizeof(uint32_t) > header->payload_words)
 	{
@@ -150,9 +519,34 @@ bool Decoder::Impl::decode_packet(const BitstreamHeader *header, const uint8_t *
 		return false;
 	}
 
-	size_t previous_size = payload_data_cpu.size();
-	payload_data_cpu.resize(previous_size + header->payload_words);
-	memcpy(payload_data_cpu.data() + previous_size, data, header->payload_words * 4);
+	decoded_blocks++;
+	offset = uint32_t(uma.payload_written_words + payload_data_cpu.size());
+	uint8_t clb = block_to_comp_level_band[header->block_index];
+	uint8_t comp = (clb >> 2) & 3u;
+	uint8_t lvl = clb >> 4;
+	uint8_t bnd = clb & 3u;
+	if (bnd != 0)
+	{
+		uint32_t idx = active_hf_blocks[comp][lvl]++;
+		if (packed_2x2_wavelets && lvl < DecompositionLevels - 1)
+			active_block_list[comp][lvl][idx] = { block_dequant_coord[header->block_index], offset };
+	}
+
+	if (uma.payload_ptr &&
+	    !uma.submitted &&
+	    payload_data_cpu.empty() &&
+	    uma.payload_written_words + header->payload_words + 4 <= uma.payload_cap_words)
+	{
+		memcpy(uma.payload_ptr + uma.payload_written_words, data,
+		       header->payload_words * sizeof(uint32_t));
+		uma.payload_written_words += header->payload_words;
+	}
+	else
+	{
+		size_t previous_size = payload_data_cpu.size();
+		payload_data_cpu.resize(previous_size + header->payload_words);
+		memcpy(payload_data_cpu.data() + previous_size, data, header->payload_words * sizeof(uint32_t));
+	}
 	return true;
 }
 
@@ -284,7 +678,58 @@ void Decoder::Impl::init_block_meta()
 	info.size = block_count_32x32 * sizeof(uint32_t);
 	dequant_offset_buffer = device->create_buffer(info);
 	device->set_name(*dequant_offset_buffer, "meta-buffer");
+
+	const auto &feats = device->get_device_features();
+	subgroup_ballot_mask =
+		feats.vk11_props.subgroupSize >= 12 &&
+		(!feats.vk13_features.subgroupSizeControl ||
+		 feats.vk13_props.minSubgroupSize >= 12 ||
+		 feats.driver_id == VK_DRIVER_ID_MOLTENVK ||
+		 device->get_gpu_properties().vendorID == VendorIDApple);
+
+	if (packed_2x2_wavelets)
+	{
+		BufferCreateInfo ab_info;
+		ab_info.size = std::max<VkDeviceSize>(64, VkDeviceSize(block_count_32x32) * sizeof(ActiveBlockEntry));
+		ab_info.domain = BufferDomain::Device;
+		ab_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		active_blocks_buffer = device->create_buffer(ab_info);
+		if (active_blocks_buffer)
+			device->set_name(*active_blocks_buffer, "active-blocks");
+	}
+
 	dequant_offset_buffer_cpu.resize(block_count_32x32);
+	block_to_comp_level_band.assign(block_count_32x32, 0);
+	block_dequant_coord.assign(block_count_32x32, 0);
+	for (int level = 0; level < DecompositionLevels; level++)
+	{
+		for (int component = 0; component < NumComponents; component++)
+		{
+			if (level == 0 && component != 0 && chroma == ChromaSubsampling::Chroma420)
+				continue;
+
+			int first_band = level == DecompositionLevels - 1 ? 0 : 1;
+			size_t total_level_blocks = 0;
+			for (int band = first_band; band < 4; band++)
+			{
+				auto &m = block_meta[component][level][band];
+				total_level_blocks += size_t(m.block_count_32x32);
+				uint8_t clb = uint8_t((level << 4) | (component << 2) | band);
+				int stride = std::max(1, m.block_stride_32x32);
+				for (int i = 0; i < m.block_count_32x32; i++)
+				{
+					block_to_comp_level_band[m.block_offset_32x32 + i] = clb;
+					uint32_t bx = uint32_t(i % stride);
+					uint32_t by = uint32_t(i / stride);
+					block_dequant_coord[m.block_offset_32x32 + i] =
+						(bx & 0xfffu) | ((by & 0xfffu) << 12) | (uint32_t(band) << 24);
+				}
+			}
+
+			if (packed_2x2_wavelets && level < DecompositionLevels - 1)
+				active_block_list[component][level].resize(total_level_blocks);
+		}
+	}
 
 	payload_data_cpu.reserve(1024 * 1024);
 }
@@ -310,12 +755,15 @@ bool Decoder::Impl::dequant(CommandBuffer &cmd)
 		return false;
 	}
 
+	int storage_mode;
 	if (payload_r8_image && payload_r16_image && payload_r32_image)
-		cmd.set_program(shaders.wavelet_dequant[2]);
+		storage_mode = 2;
 	else if (use_readonly_texel_buffer)
-		cmd.set_program(shaders.wavelet_dequant[1]);
+		storage_mode = 1;
+	else if (use_ssbo32_payload)
+		storage_mode = 3;
 	else
-		cmd.set_program(shaders.wavelet_dequant[0]);
+		storage_mode = 0;
 
 	cmd.begin_region("DWT dequant");
 	auto start_dequant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -333,47 +781,83 @@ bool Decoder::Impl::dequant(CommandBuffer &cmd)
 		                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 	}
 
+	if (wavelet_img_coarsest)
+	{
+		cmd.image_barrier(*wavelet_img_coarsest, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+	}
+
+	const auto bind_payload = [&]() {
+		if (payload_r8_image && payload_r16_image && payload_r32_image)
+		{
+			cmd.set_texture(0, 2, payload_r32_image->get_view());
+			cmd.set_texture(0, 3, payload_r16_image->get_view());
+			cmd.set_texture(0, 4, payload_r8_image->get_view());
+		}
+		else if (use_readonly_texel_buffer)
+		{
+			cmd.set_buffer_view(0, 2, *payload_u32_view);
+			cmd.set_buffer_view(0, 3, *payload_u16_view);
+			cmd.set_buffer_view(0, 4, *payload_u8_view);
+		}
+		else
+			cmd.set_storage_buffer(0, 2, *payload_data);
+	};
+
 	// De-quantize
 	for (int level = 0; level < DecompositionLevels; level++)
 	{
+		bool is_packed = level_is_packed_2x2(level);
+		cmd.set_program(shaders.wavelet_dequant[storage_mode][is_packed ? 1 : 0]);
 		for (int component = 0; component < NumComponents; component++)
 		{
 			// Ignore top-level CbCr when doing 420 subsampling.
 			if (level == 0 && component != 0 && chroma == ChromaSubsampling::Chroma420)
 				continue;
 
+			// Packed levels skip zeroing empty blocks in dequant (iDWT masks them via payload_offsets).
+			uint32_t act_hf = active_hf_blocks[component][level];
+			if (is_packed && act_hf == 0)
+				continue;
+
 			char label[128];
 			snprintf(label, sizeof(label), "level %d - component %d", level, component);
 			cmd.begin_region(label);
 
-			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
+			if (is_packed)
 			{
-				push.resolution.x = wavelet_img_high_res->get_width(level);
-				push.resolution.y = wavelet_img_high_res->get_height(level);
-				push.output_layer = band;
-				push.block_offset_32x32 = block_meta[component][level][band].block_offset_32x32;
-				push.block_stride_32x32 = block_meta[component][level][band].block_stride_32x32;
+				if (!active_blocks_buffer)
+					return false;
+				push.resolution.x = int32_t(get_level_width(level));
+				push.resolution.y = int32_t(get_level_height(level));
+				push.output_layer = 1;
+				push.block_offset_32x32 = int32_t(active_block_offset[component][level]);
+				push.block_stride_32x32 = block_meta[component][level][1].block_stride_32x32;
 				cmd.push_constants(&push, 0, sizeof(push));
 
 				cmd.set_storage_texture(0, 0, *component_layer_views[component][level]);
-				cmd.set_storage_buffer(0, 1, *dequant_offset_buffer);
-
-				if (payload_r8_image && payload_r16_image && payload_r32_image)
+				cmd.set_storage_buffer(0, 1, *active_blocks_buffer);
+				bind_payload();
+				cmd.dispatch(act_hf, 1, 1);
+			}
+			else
+			{
+				for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
 				{
-					cmd.set_texture(0, 2, payload_r32_image->get_view());
-					cmd.set_texture(0, 3, payload_r16_image->get_view());
-					cmd.set_texture(0, 4, payload_r8_image->get_view());
-				}
-				else if (use_readonly_texel_buffer)
-				{
-					cmd.set_buffer_view(0, 2, *payload_u32_view);
-					cmd.set_buffer_view(0, 3, *payload_u16_view);
-					cmd.set_buffer_view(0, 4, *payload_u8_view);
-				}
-				else
-					cmd.set_storage_buffer(0, 2, *payload_data);
+					push.resolution.x = int32_t(get_level_width(level));
+					push.resolution.y = int32_t(get_level_height(level));
+					push.output_layer = band;
+					push.block_offset_32x32 = block_meta[component][level][band].block_offset_32x32;
+					push.block_stride_32x32 = block_meta[component][level][band].block_stride_32x32;
+					cmd.push_constants(&push, 0, sizeof(push));
 
-				cmd.dispatch((push.resolution.x + 31) / 32, (push.resolution.y + 31) / 32, 1);
+					cmd.set_storage_texture(0, 0, *component_layer_views[component][level]);
+					cmd.set_storage_buffer(0, 1, *dequant_offset_buffer);
+					bind_payload();
+					cmd.dispatch((push.resolution.x + 31) / 32, (push.resolution.y + 31) / 32, 1);
+				}
 			}
 
 			cmd.end_region();
@@ -708,9 +1192,59 @@ bool Decoder::Impl::idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views)
 	return true;
 }
 
+void Decoder::Impl::prewarm_packed_idwt_pipelines(CommandBuffer &cmd, int prec, float range_scale)
+{
+	// Precompile the fixed set of packed iDWT pipelines once so scene sparsity changes never
+	// stall the decode thread mid-stream.
+	const auto prewarm_stage = [&](bool final_output) {
+		Program *prog = shaders.idwt[prec][1][final_output ? 0 : 1];
+		if (!prog)
+			return;
+
+		cmd.set_program(prog);
+		uint32_t spec_mask = (final_output ? 0x3u : 0x0u) | 0x3cu;
+		cmd.set_specialization_constant_mask(spec_mask);
+		if (final_output)
+		{
+			cmd.set_specialization_constant(0, true);
+			cmd.set_specialization_constant(1, range_scale);
+		}
+		cmd.set_specialization_constant(4, subgroup_ballot_mask);
+
+		for (int variant = 0; variant < 4; variant++)
+		{
+			cmd.set_specialization_constant(2, variant == 0);
+			cmd.set_specialization_constant(3, variant >= 2);
+			cmd.set_specialization_constant(5, variant == 3);
+			DeferredPipelineCompile compile = {};
+			cmd.extract_pipeline_state(compile);
+			if (!prog->get_pipeline(compile.hash).pipeline)
+				CommandBuffer::build_compute_pipeline(device, compile, CommandBuffer::CompileMode::Sync);
+		}
+	};
+
+	if (!prewarmed_idwt_intermediate)
+	{
+		prewarm_stage(false);
+		prewarmed_idwt_intermediate = true;
+	}
+
+	if (!prewarmed_idwt_final || prewarmed_range_scale != range_scale)
+	{
+		prewarm_stage(true);
+		prewarmed_idwt_final = true;
+		prewarmed_range_scale = range_scale;
+	}
+
+	cmd.set_specialization_constant_mask(0);
+}
+
 bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
 {
-	cmd.set_program(shaders.idwt[Configuration::get().get_precision()]);
+	int prec = Configuration::get().get_precision();
+	if (packed_2x2_wavelets && !dequant_offset_buffer)
+		return false;
+
 	cmd.enable_subgroup_size_control(false);
 
 	auto start_idwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -719,24 +1253,76 @@ bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
 	{
 		ivec2 resolution;
 		vec2 inv_resolution;
+		int32_t block_offset_32x32;
+		int32_t block_stride_32x32;
+		int32_t band_stride_32x32;
 	} push = {};
+
+	if (packed_2x2_wavelets)
+		prewarm_packed_idwt_pipelines(cmd, prec, views.range_scale);
 
 	for (int input_level = DecompositionLevels - 1; input_level >= 0; input_level--)
 	{
+		bool packed_in = level_is_packed_2x2(input_level);
 		// Transposed.
-		push.resolution.x = component_layer_views[0][input_level]->get_view_height();
-		push.resolution.y = component_layer_views[0][input_level]->get_view_width();
+		push.resolution.x = int32_t(get_level_height(input_level));
+		push.resolution.y = int32_t(get_level_width(input_level));
 		push.inv_resolution.x = 1.0f / float(push.resolution.x);
 		push.inv_resolution.y = 1.0f / float(push.resolution.y);
-		cmd.push_constants(&push, 0, sizeof(push));
-		cmd.set_specialization_constant_mask(3);
-		cmd.set_specialization_constant(0, false);
-		cmd.set_specialization_constant(1, 1.0f);
+
+		uint32_t nx = uint32_t((push.resolution.x + 15) / 16);
+		uint32_t ny = uint32_t((push.resolution.y + 15) / 16);
+
+		const auto dispatch_component = [&](int c, bool final_output, const ImageView &dst_view) {
+			bool packed_out = !final_output && level_is_packed_2x2(input_level - 1);
+			cmd.set_program(shaders.idwt[prec][packed_in ? 1 : 0][packed_out ? 1 : 0]);
+			cmd.set_storage_texture(0, 1, dst_view);
+
+			if (packed_in)
+			{
+				auto &meta = block_meta[c][input_level][1];
+				push.block_offset_32x32 = meta.block_offset_32x32;
+				push.block_stride_32x32 = meta.block_stride_32x32;
+				push.band_stride_32x32 = meta.block_count_32x32;
+				cmd.push_constants(&push, 0, sizeof(push));
+				cmd.set_texture(0, 0, *component_layer_views[c][input_level]);
+				cmd.set_storage_buffer(0, 2, *dequant_offset_buffer);
+
+				uint32_t spec_mask = (final_output ? 0x3u : 0x0u) | 0x3cu;
+				cmd.set_specialization_constant_mask(spec_mask);
+				if (final_output)
+				{
+					cmd.set_specialization_constant(0, true);
+					cmd.set_specialization_constant(1, views.range_scale);
+				}
+
+				uint32_t act_hf = active_hf_blocks[c][input_level];
+				uint32_t total_hf = 3u * uint32_t(meta.block_count_32x32);
+				bool ll_only = act_hf == 0;
+				bool mask_check = act_hf > 0 && act_hf < total_hf;
+				bool dynamic_ll = mask_check && (act_hf * 3u < total_hf);
+				cmd.set_specialization_constant(2, ll_only);
+				cmd.set_specialization_constant(3, mask_check);
+				cmd.set_specialization_constant(4, subgroup_ballot_mask);
+				cmd.set_specialization_constant(5, dynamic_ll);
+			}
+			else
+			{
+				cmd.set_specialization_constant_mask(final_output ? 3 : 0);
+				if (final_output)
+				{
+					cmd.set_specialization_constant(0, true);
+					cmd.set_specialization_constant(1, views.range_scale);
+				}
+				cmd.push_constants(&push, 0, 16);
+				cmd.set_texture(0, 0, *component_layer_views[c][input_level], *mirror_repeat_sampler);
+			}
+
+			cmd.dispatch(nx, ny, 1);
+		};
 
 		if (input_level == 0)
 		{
-			cmd.set_specialization_constant(0, true);
-			cmd.set_specialization_constant(1, views.range_scale);
 			if (chroma == ChromaSubsampling::Chroma444)
 			{
 				for (int c = 0; c < NumComponents; c++)
@@ -744,18 +1330,14 @@ bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
 					char label[64];
 					snprintf(label, sizeof(label), "iDWT final, component %u", c);
 					cmd.begin_region(label);
-					cmd.set_storage_texture(0, 1, *views.planes[c]);
-					cmd.set_texture(0, 0, *component_layer_views[c][input_level], *mirror_repeat_sampler);
-					cmd.dispatch((push.resolution.x + 15) / 16, (push.resolution.y + 15) / 16, 1);
+					dispatch_component(c, true, *views.planes[c]);
 					cmd.end_region();
 				}
 			}
 			else
 			{
-				cmd.set_storage_texture(0, 1, *views.planes[0]);
 				cmd.begin_region("iDWT final");
-				cmd.set_texture(0, 0, *component_layer_views[0][input_level], *mirror_repeat_sampler);
-				cmd.dispatch((push.resolution.x + 15) / 16, (push.resolution.y + 15) / 16, 1);
+				dispatch_component(0, true, *views.planes[0]);
 				cmd.end_region();
 			}
 		}
@@ -763,21 +1345,13 @@ bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
 		{
 			for (int c = 0; c < NumComponents; c++)
 			{
-				cmd.set_texture(0, 0, *component_layer_views[c][input_level], *mirror_repeat_sampler);
-
-				if (chroma == ChromaSubsampling::Chroma420 && c != 0 && input_level == 1)
-				{
-					cmd.set_storage_texture(0, 1, *views.planes[c]);
-					cmd.set_specialization_constant(0, true);
-					cmd.set_specialization_constant(1, views.range_scale);
-				}
-				else
-					cmd.set_storage_texture(0, 1, *component_ll_views[c][input_level - 1]);
+				bool is_final_chroma = chroma == ChromaSubsampling::Chroma420 && c != 0 && input_level == 1;
+				const ImageView &dst = is_final_chroma ? *views.planes[c] : *component_ll_views[c][input_level - 1];
 
 				char label[64];
 				snprintf(label, sizeof(label), "iDWT level %u, component %u", input_level - 1, c);
 				cmd.begin_region(label);
-				cmd.dispatch((push.resolution.x + 15) / 16, (push.resolution.y + 15) / 16, 1);
+				dispatch_component(c, is_final_chroma, dst);
 				cmd.end_region();
 			}
 		}
@@ -804,9 +1378,10 @@ bool Decoder::Impl::has_pristine_bands(int bands, const uint32_t *active_block_m
 	// TODO: It's possible to improve this by sending the "active block mask"
 	// as sideband data from encoder if need be.
 
+	const uint32_t *offset_table = uma.offset_ptr ? uma.offset_ptr : dequant_offset_buffer_cpu.data();
 	const auto block_is_missing = [&](uint32_t block_index)
 	{
-		if (dequant_offset_buffer_cpu[block_index] != UINT32_MAX)
+		if (offset_table[block_index] != UINT32_MAX)
 			return false;
 
 		uint32_t word_index = block_index / 32;
@@ -878,24 +1453,57 @@ bool Decoder::Impl::decode_is_ready(bool allow_partial_frame) const
 
 bool Decoder::Impl::decode(CommandBuffer &cmd, const ViewBuffers &views)
 {
-	cmd.begin_region("Decode uploads");
+	if (uma.enabled)
 	{
-		upload_payload(cmd);
+		if (!upload_payload_uma(cmd))
+			return false;
+		if (packed_2x2_wavelets && active_blocks_buffer)
+		{
+			uint32_t total_entries = count_active_hf_blocks();
+			if (total_entries > 0)
+			{
+				auto *dst = static_cast<ActiveBlockEntry *>(cmd.update_buffer(*active_blocks_buffer, 0,
+				                                                              VkDeviceSize(total_entries) * sizeof(ActiveBlockEntry)));
+				pack_active_blocks(dst);
+				cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+				            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+			}
+		}
+	}
+	else
+	{
+		cmd.begin_region("Decode uploads");
+		{
+			upload_payload(cmd);
 
-		memcpy(cmd.update_buffer(*dequant_offset_buffer, 0,
-		                         dequant_offset_buffer_cpu.size() * sizeof(dequant_offset_buffer_cpu.front())),
-		       dequant_offset_buffer_cpu.data(), dequant_offset_buffer_cpu.size() * sizeof(dequant_offset_buffer_cpu.front()));
+			memcpy(cmd.update_buffer(*dequant_offset_buffer, 0,
+			                         dequant_offset_buffer_cpu.size() * sizeof(dequant_offset_buffer_cpu.front())),
+			       dequant_offset_buffer_cpu.data(), dequant_offset_buffer_cpu.size() * sizeof(dequant_offset_buffer_cpu.front()));
+
+		if (packed_2x2_wavelets && active_blocks_buffer)
+		{
+			uint32_t total_entries = count_active_hf_blocks();
+			if (total_entries > 0)
+			{
+				auto *dst = static_cast<ActiveBlockEntry *>(cmd.update_buffer(*active_blocks_buffer, 0,
+				                                                              VkDeviceSize(total_entries) * sizeof(ActiveBlockEntry)));
+				pack_active_blocks(dst);
+			}
+		}
 
 		cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
 		            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-		            use_readonly_texel_buffer ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+		            VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+		            (use_readonly_texel_buffer ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : 0));
+		}
+		cmd.end_region();
 	}
-	cmd.end_region();
 
 	if (!dequant(cmd))
 		return false;
 
-	cmd.barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+	if (!uma.enabled || (packed_2x2_wavelets && active_blocks_buffer))
+		cmd.barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 
 	if (fragment_path)
 	{
@@ -914,7 +1522,14 @@ bool Decoder::Impl::decode(CommandBuffer &cmd, const ViewBuffers &views)
 
 void Decoder::Impl::clear()
 {
-	std::fill(dequant_offset_buffer_cpu.begin(), dequant_offset_buffer_cpu.end(), UINT32_MAX);
+	begin_uma_write();
+	uma.offset_synced_to_cpu = false;
+	if (uma.offset_ptr)
+		std::fill_n(uma.offset_ptr, size_t(block_count_32x32), UINT32_MAX);
+	else
+		std::fill(dequant_offset_buffer_cpu.begin(), dequant_offset_buffer_cpu.end(), UINT32_MAX);
+	memset(active_hf_blocks, 0, sizeof(active_hf_blocks));
+	memset(active_block_offset, 0, sizeof(active_block_offset));
 	decoded_blocks = 0;
 	last_seq = UINT32_MAX;
 	decoded_frame_for_current_sequence = false;
@@ -1028,20 +1643,22 @@ bool Decoder::init(Vulkan::Device *device, int width, int height, ChromaSubsampl
 		return false;
 	}
 
-	if (!impl->init(device, width, height, chroma_, fragment_path_))
+	if (!impl->init(device, width, height, chroma_, fragment_path_, !fragment_path_))
 	{
 		LOGE("Failed to initialize.\n");
 		return false;
 	}
 
 	if (!device->get_device_features().vk12_features.storageBuffer8BitAccess &&
-	    !impl->use_readonly_texel_buffer)
+	    !impl->use_readonly_texel_buffer &&
+	    !impl->use_ssbo32_payload)
 	{
 		LOGE("Device doesn't support 8-bit storage or large texel buffers.\n");
 		return false;
 	}
 
 	impl->check_linear_texture_support();
+	impl->init_uma_upload();
 
 	clear();
 	return true;

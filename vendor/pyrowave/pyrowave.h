@@ -68,6 +68,7 @@ typedef struct pyrowave_decoder_opaque *pyrowave_decoder;
 typedef struct pyrowave_device_opaque *pyrowave_device;
 typedef struct pyrowave_sync_object_opaque *pyrowave_sync_object;
 typedef struct pyrowave_image_opaque *pyrowave_image;
+typedef struct pyrowave_decode_target_opaque *pyrowave_decode_target;
 
 // Used to dynamically detect any API/ABI incompatibility.
 // This entry point is stable.
@@ -743,6 +744,18 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
                                    const pyrowave_gpu_sync_operation *acquire,
                                    const pyrowave_gpu_sync_operation *release,
                                    const pyrowave_gpu_buffers *buffers);
+
+// Wrap an output plane set once so its Vulkan image views can be reused across frames.
+// A command buffer must be set on pyrowave_device when calling pyrowave_decoder_decode_target(),
+// with the same external synchronization requirements as pyrowave_decoder_decode_gpu_buffer().
+// The underlying images must remain alive until the target is destroyed and GPU work has completed.
+// Use the target only with the decoder that created it, and destroy it before the decoder and device.
+PYROWAVE_PUBLIC_API pyrowave_result
+pyrowave_decode_target_create(pyrowave_decoder decoder, const pyrowave_gpu_buffers *buffers,
+                              pyrowave_decode_target *target);
+PYROWAVE_PUBLIC_API void pyrowave_decode_target_destroy(pyrowave_decode_target target);
+PYROWAVE_PUBLIC_API pyrowave_result
+pyrowave_decoder_decode_target(pyrowave_decoder decoder, pyrowave_decode_target target);
 
 // A command buffer must not be set on pyrowave_device.
 PYROWAVE_PUBLIC_API pyrowave_result

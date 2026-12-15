@@ -26,7 +26,7 @@ mod rtp_clock;
 pub use link_budget::PyroWavePacing;
 pub use pipeline::ConversionQueueMode;
 pub use pipeline::{EncoderBackend, EncoderPreference, EncoderTable};
-pub(crate) use pipeline::{convert, encode_caps, nvenc, vaapi};
+pub(crate) use pipeline::{convert, dmabuf, encode_caps, nvenc, vaapi};
 pub use pyrowave::PyroWaveQueueMode;
 mod shard_batch;
 // The UDP bandwidth calibration probe (`crate::calibration`) reuses the

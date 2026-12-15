@@ -58,6 +58,9 @@ struct pyrowave_device_opaque
 	Device device;
 	VkCommandBuffer cmd = VK_NULL_HANDLE;
 	CommandBuffer::Type queue_type = CommandBuffer::Type::Generic;
+#ifdef __ANDROID__
+	uint64_t pipeline_cache_generation = 0;
+#endif
 };
 
 void pyrowave_device_set_command_buffer(pyrowave_device device, VkCommandBuffer cmd)
@@ -185,6 +188,12 @@ pyrowave_result pyrowave_create_default_device(pyrowave_device *device)
 
 static std::mutex global_device_lock;
 
+#ifdef __ANDROID__
+// Granite's filesystem cache is disabled in the Android library. Keep the
+// last stream's cache in memory so a reconnect can reuse its compiled pipelines.
+static std::vector<uint8_t> android_pipeline_cache;
+static uint64_t android_pipeline_cache_generation;
+#endif
 pyrowave_result pyrowave_create_device(const pyrowave_device_create_info *info, pyrowave_device *out_device)
 {
 	// TODO: Find a better way to do this.
@@ -263,6 +272,12 @@ pyrowave_result pyrowave_create_device(const pyrowave_device_create_info *info, 
 	context_opts.lean_memory_mode = true;
 	dev->device.set_context(dev->context, context_opts);
 
+#ifdef __ANDROID__
+	if (!dev->device.get_device_features().pipeline_binary_features.pipelineBinaries &&
+	    dev->device.init_pipeline_cache(android_pipeline_cache.data(), android_pipeline_cache.size()))
+		dev->pipeline_cache_generation = ++android_pipeline_cache_generation;
+#endif
+
 	dev->device.set_queue_lock(
 		[cb = info->queue_lock_callback, userdata = info->userdata]() {
 			if (cb)
@@ -284,7 +299,7 @@ void pyrowave_device_report_performance_stats(pyrowave_device device, pyrowave_m
 	device->device.timestamp_log([=](const std::string &tag, const TimestampIntervalReport &report)
 	{
 		char msg[256];
-		snprintf(msg, sizeof(msg), "%s: %.3f ms per frame", tag.c_str(), report.time_per_frame_context * 1e3);
+		snprintf(msg, sizeof(msg), "%s: %.3f ms per frame", tag.c_str(), report.time_per_accumulation * 1e3);
 		cb(userdata, msg);
 	});
 
@@ -457,6 +472,22 @@ void pyrowave_device_destroy(pyrowave_device device)
 {
 	Util::set_thread_logging_interface(&null_logger);
 
+#ifdef __ANDROID__
+	if (device && device->pipeline_cache_generation != 0)
+	{
+		std::lock_guard<std::mutex> holder{global_device_lock};
+		if (device->pipeline_cache_generation == android_pipeline_cache_generation)
+		{
+			const size_t size = device->device.get_pipeline_cache_size();
+			if (size > 0 && size <= 16 * 1024 * 1024)
+			{
+				std::vector<uint8_t> cache(size);
+				if (device->device.get_pipeline_cache_data(cache.data(), cache.size()))
+					android_pipeline_cache.swap(cache);
+			}
+		}
+	}
+#endif
 	delete device;
 }
 
@@ -934,7 +965,7 @@ pyrowave_encoder_create(const pyrowave_encoder_create_info *info, pyrowave_encod
 	enc->width = info->width;
 	enc->height = info->height;
 
-	if (!enc->encoder.init(&info->device->device, info->width, info->height, enc->chroma))
+	if (!enc->encoder.init(&info->device->device, info->width, info->height, enc->chroma, true))
 	{
 		delete enc;
 		return PYROWAVE_ERROR_GENERIC;
@@ -1104,7 +1135,8 @@ static pyrowave_result
 pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
                                   const pyrowave_gpu_sync_operation *acquire,
                                   const pyrowave_gpu_sync_operation *release,
-                                  const ViewBuffers &views,
+                                  const ViewBuffers *views,
+                                  const Encoder::RGBInput *rgb,
                                   const Encoder::BitstreamBuffers &bitstream_buffers,
                                   CommandBufferHandle cmd = {})
 {
@@ -1134,7 +1166,8 @@ pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
 		}
 	}
 
-	auto ret = encoder->encoder.encode(*cmd, views, bitstream_buffers);
+	bool ret = rgb ? encoder->encoder.encode_rgb(*cmd, *rgb, bitstream_buffers)
+	               : encoder->encoder.encode(*cmd, *views, bitstream_buffers);
 	if (!ret)
 	{
 		device->submit_discard(cmd);
@@ -1214,7 +1247,7 @@ pyrowave_encoder_encode_gpu(pyrowave_encoder encoder,
 	auto prep = pyrowave_encoder_prepare_encode_buffers(encoder, rate_control, bitstream_buffers);
 	if (prep != PYROWAVE_SUCCESS)
 		return prep;
-	return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, views, bitstream_buffers);
+	return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, &views, nullptr, bitstream_buffers);
 }
 
 static pyrowave_result
@@ -1322,14 +1355,41 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
 	}
 	device->next_frame_context();
 
-	if (!encoder->scaler_planes[0])
+	auto recognized_cs = [](VkColorSpaceKHR cs) {
+		return cs == VK_COLOR_SPACE_HDR10_ST2084_EXT ||
+		       cs == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
+		       cs == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+	};
+	const bool single_plane_rgb = format_ycbcr_num_planes(scaling_info->view.view_format) == 1 &&
+	                              scaling_info->view.view_format != VK_FORMAT_G8_B8R8_2PLANE_420_UNORM &&
+	                              scaling_info->view.view_format != VK_FORMAT_G16_B16R16_2PLANE_420_UNORM;
+	const VkOffset2D crop_offset = scaling_info->crop_rect ? scaling_info->crop_rect->offset : VkOffset2D{ 0, 0 };
+	const uint32_t crop_w = scaling_info->crop_rect ? scaling_info->crop_rect->extent.width : scaling_info->view.width;
+	const uint32_t crop_h = scaling_info->crop_rect ? scaling_info->crop_rect->extent.height : scaling_info->view.height;
+	const bool crop_in_bounds =
+		crop_offset.x >= 0 && crop_offset.y >= 0 &&
+		uint32_t(crop_offset.x) + crop_w <= scaling_info->view.width &&
+		uint32_t(crop_offset.y) + crop_h <= scaling_info->view.height;
+	const bool chroma_dim_ok =
+		encoder->chroma == ChromaSubsampling::Chroma444 ||
+		((encoder->width & 1) == 0 && (encoder->height & 1) == 0);
+	const bool can_fuse_rgb =
+		single_plane_rgb &&
+		recognized_cs(scaling_info->input_color_space) &&
+		recognized_cs(scaling_info->output_color_space) &&
+		scaling_info->output_color_space != VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT &&
+		crop_w == uint32_t(encoder->width) &&
+		crop_h == uint32_t(encoder->height) &&
+		crop_in_bounds &&
+		chroma_dim_ok;
+
+	const bool need_chroma_planes = !can_fuse_rgb || encoder->chroma == ChromaSubsampling::Chroma420;
+	if (need_chroma_planes && !encoder->scaler_planes[1])
 	{
 		auto info = ImageCreateInfo::immutable_2d_image(
 			encoder->width, encoder->height, scaling_info->intermediate_plane_format);
 		info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-
-		encoder->scaler_planes[0] = encoder->device->create_image(info);
 
 		if (encoder->chroma == ChromaSubsampling::Chroma420)
 		{
@@ -1341,9 +1401,18 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
 		encoder->scaler_planes[2] = encoder->device->create_image(info);
 	}
 
-	for (auto &plane : encoder->scaler_planes)
-		if (!plane)
-			return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+	if (!can_fuse_rgb && !encoder->scaler_planes[0])
+	{
+		auto info = ImageCreateInfo::immutable_2d_image(
+			encoder->width, encoder->height, scaling_info->intermediate_plane_format);
+		info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+		encoder->scaler_planes[0] = encoder->device->create_image(info);
+	}
+
+	if ((need_chroma_planes && (!encoder->scaler_planes[1] || !encoder->scaler_planes[2])) ||
+	    (!can_fuse_rgb && !encoder->scaler_planes[0]))
+		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
 
 	// Validate rate control and allocate bitstream buffers before recording
 	// scaler passes into `cmd`. `VideoScaler::rescale` writes timestamp queries
@@ -1369,6 +1438,48 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
 									   VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
 									   acquire->images[i].queue_family_index);
 		}
+	}
+
+	if (can_fuse_rgb)
+	{
+		ImageHandle wrapped_image;
+		ImageViewHandle wrapped_view;
+		if (!wrap_view(device, scaling_info->view, wrapped_image, wrapped_view, VK_IMAGE_USAGE_SAMPLED_BIT))
+		{
+			device->submit_discard(cmd);
+			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+		}
+
+		const uint32_t hdr = scaling_info->output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT ? 1u : 0u;
+		const uint32_t narrow = scaling_info->ycbcr_range == VK_SAMPLER_YCBCR_RANGE_ITU_NARROW ? 1u : 0u;
+		encoder->color = { hdr, hdr, hdr, narrow, 0 };
+
+		Encoder::RGBInput rgb = {};
+		rgb.input = wrapped_view.get();
+		if (encoder->chroma == ChromaSubsampling::Chroma420)
+		{
+			rgb.chroma_images[0] = encoder->scaler_planes[1].get();
+			rgb.chroma_images[1] = encoder->scaler_planes[2].get();
+			rgb.chroma_views[0] = &encoder->scaler_planes[1]->get_view();
+			rgb.chroma_views[1] = &encoder->scaler_planes[2]->get_view();
+		}
+		rgb.input_color_space = scaling_info->input_color_space;
+		rgb.output_color_space = scaling_info->output_color_space;
+		rgb.ycbcr_range = scaling_info->ycbcr_range;
+		rgb.ycbcr_range_bit_depth = ycbcr_range_bit_depth;
+		rgb.ycbcr_chroma_midpoint = scaling_info->ycbcr_chroma_midpoint;
+		rgb.range_scale = encoder->ycbcr_scaling_factor;
+		rgb.intermediate_plane_format = scaling_info->intermediate_plane_format;
+		rgb.crop_offset = crop_offset;
+		rgb.skip_dither = scaling_info->skip_dither;
+		for (uint32_t i = 0; i < layer_count; i++)
+		{
+			rgb.overlays[i].view = layer_views[i];
+			rgb.overlays[i].offset = { layers[i].x, layers[i].y };
+			rgb.overlays[i].opacity = layers[i].opacity;
+			rgb.overlays[i].opaque = layers[i].opaque;
+		}
+		return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, nullptr, &rgb, bitstream_buffers, std::move(cmd));
 	}
 
 	for (int i = 0; i < 3; i++)
@@ -1491,7 +1602,7 @@ pyrowave_encoder_encode_gpu_scaled_inner(pyrowave_encoder encoder,
 	for (int i = 0; i < 3; i++)
 		buffers.planes[i] = &encoder->scaler_planes[i]->get_view();
 	buffers.range_scale = encoder->ycbcr_scaling_factor;
-	return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, buffers, bitstream_buffers, std::move(cmd));
+	return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, &buffers, nullptr, bitstream_buffers, std::move(cmd));
 }
 
 static bool pyrowave_cpu_buffer_format_subsampled(pyrowave_cpu_buffer_format format)
@@ -2000,11 +2111,58 @@ bool pyrowave_decoder_decode_is_ready_with_sideband(pyrowave_decoder decoder, bo
 	                                        active_block_mask, word_count);
 }
 
+struct pyrowave_decode_target_opaque
+{
+	Device *device = nullptr;
+	pyrowave_decoder decoder = nullptr;
+	WrappedViewBuffers views;
+};
+
+static VkImageUsageFlags decode_target_usage(pyrowave_decoder decoder)
+{
+	return decoder->fragment_path ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_STORAGE_BIT;
+}
+
 pyrowave_result
-pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
-                                   const pyrowave_gpu_sync_operation *acquire,
-                                   const pyrowave_gpu_sync_operation *release,
-                                   const pyrowave_gpu_buffers *buffers)
+pyrowave_decode_target_create(pyrowave_decoder decoder, const pyrowave_gpu_buffers *buffers,
+                              pyrowave_decode_target *target)
+{
+	Util::set_thread_logging_interface(&null_logger);
+	if (!decoder || !buffers || !target)
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
+	*target = nullptr;
+	auto *prepared = new pyrowave_decode_target_opaque();
+	prepared->device = decoder->device;
+	prepared->decoder = decoder;
+	if (!prepared->views.wrap(decoder->device, buffers, decode_target_usage(decoder)))
+	{
+		delete prepared;
+		return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+	}
+
+	*target = prepared;
+	return PYROWAVE_SUCCESS;
+}
+
+void pyrowave_decode_target_destroy(pyrowave_decode_target target)
+{
+	if (!target)
+		return;
+
+	auto *device = target->device;
+	Util::set_thread_logging_interface(&null_logger);
+	delete target;
+
+	// Pump frame contexts through so deferred image views are retired promptly.
+	device->next_frame_context();
+}
+
+static pyrowave_result decode_gpu_views(pyrowave_decoder decoder,
+                                       const pyrowave_gpu_sync_operation *acquire,
+                                       const pyrowave_gpu_sync_operation *release,
+                                       const pyrowave_gpu_buffers *buffers,
+                                       WrappedViewBuffers &views)
 {
 	if (decoder->pyro_device->cmd && (acquire || release))
 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
@@ -2013,13 +2171,11 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
 		return PYROWAVE_ERROR_NOT_IMPLEMENTED;
 
 	Util::register_thread_index(0);
-
 	Util::set_thread_logging_interface(&null_logger);
 	auto *device = decoder->device;
 	device->next_frame_context();
 
-	WrappedViewBuffers views = {};
-	if (!views.wrap(device, buffers, decoder->fragment_path ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_STORAGE_BIT))
+	if (buffers && !views.wrap(device, buffers, decode_target_usage(decoder)))
 		return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
 	views.range_scale = decoder->ycbcr_scaling_factor;
 
@@ -2089,6 +2245,26 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
 	pyrowave_device_signal_semaphore(device, decoder->pyro_device->queue_type, release);
 
 	return PYROWAVE_SUCCESS;
+}
+
+pyrowave_result
+pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
+                                   const pyrowave_gpu_sync_operation *acquire,
+                                   const pyrowave_gpu_sync_operation *release,
+                                   const pyrowave_gpu_buffers *buffers)
+{
+	if (!decoder || !buffers)
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+	WrappedViewBuffers views = {};
+	return decode_gpu_views(decoder, acquire, release, buffers, views);
+}
+
+pyrowave_result
+pyrowave_decoder_decode_target(pyrowave_decoder decoder, pyrowave_decode_target target)
+{
+	if (!decoder || !target || target->decoder != decoder || !decoder->pyro_device->cmd)
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+	return decode_gpu_views(decoder, nullptr, nullptr, nullptr, target->views);
 }
 
 pyrowave_result

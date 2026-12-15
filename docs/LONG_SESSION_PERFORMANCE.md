@@ -33,7 +33,7 @@ Protect pairing credentials and other private data before sharing logs.
 | `Video capture resources` | Capture path/age, dirty state, busy/held buffers, releases, retired pools, admission/rejection and GLES timing counters; `render_fence_handoffs` counts composited captures handed to the encoder with their render fence; `render_fence_wait_us_per_composited_capture` and `render_fence_wait_max_us` are how long the compositor thread (input and presentation included) waited for renders whose fence could not be exported |
 | `Video pipeline summary` | Completed FPS, stage timings, stale drops, in-flight/packet occupancy, requested and effective FEC percentage with frames whose layout carried less, PyroWave frame-credit waits (`credit_waits`, `credit_wait_us`: capture withheld while the sender held every credit) and import-cache size |
 | `Video direct-export rejections` | First blocking reason for direct eligibility, counted per attempt |
-| `PyroWave DMA-BUF import summary` | Import-cache hit/miss/recreate/evict counters |
+| `PyroWave DMA-BUF import summary` | Per-frame import count and any imports retained after an unknown-completion error |
 | `PyroWave GPU timestamps …` | Exclusive GPU-stage costs, separately from wall-clock encode waits |
 | `Video transport summary` | GSO/fallback sends, `would_block_events`, rebases, `late_frames` (sent after their whole pacing window elapsed), send duration, pacing lateness, queue occupancy and throughput |
 
@@ -58,7 +58,7 @@ for GPU timestamp, composition and encoded/UDP/Ethernet measurement boundaries.
 | FPS falls, captures age, encoding timings stay stable | Game frame cadence, demand, scene changes and buffer release/flush progress |
 | Client FPS steady but motion stutters | `Video capture cadence`: interval spread, deferred/superseded slots and captures covering 0 or 2+ commits |
 | Clean scene, completed buffers still held, client stops committing | Release-before-static-gate ordering; a swapchain-starved client cannot dirty the scene |
-| Import/conversion latency or fd/cache counts grow | PyroWave cache identity/layout and eviction; partial allocation cleanup of either importer |
+| Import/conversion latency or fd/retained-import counts grow | Partial allocation cleanup of either importer or `SourceAccess::Unknown` retention |
 | Submit/encode wait grows with in-flight/consumer occupancy | GPU contention, encoder progress, device loss or overflow |
 | Packetization grows | Shard counts and FEC layout/policy |
 | `WouldBlock`, rebases, packet occupancy or send lateness grow | Socket readiness, link/receiver capacity and pacing |
@@ -82,7 +82,7 @@ and counts together before weakening ownership or synchronization.
 | Held scanout buffers | Release completed holds and flush events before static skipping; retain buffers still read by GPU |
 | Retired compositor pools | Drop only after all slots are consumed; output changes can retire pools |
 | Conventional imports | One per conversion, with its views; dropped after the conversion's fence (implicit sync would otherwise tie encodes to the game's rendering) |
-| PyroWave imports | Unused entries expire after synchronous GPU completion; all are released on pause; preserve fd identity/layout checks |
+| PyroWave imports | One per encode submission (source and DMA-BUF overlays), dropped once the encode fence signals so idle swapchain buffers are not kept in the Vulkan device's BO list; retained until teardown only on `SourceAccess::Unknown` |
 | Partial Vulkan imports | Owned fd/image/memory guards clean up failures; transfer fd ownership only on successful import |
 | FEC and diagnostics | Bounded policy/cache keys and windowed samples, not histories indexed by frame number |
 

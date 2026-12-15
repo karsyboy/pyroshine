@@ -32,13 +32,6 @@ struct BlockMeta
     uint offset;
 };
 
-// Fit into 64 bytes.
-struct BlockStats
-{
-    uint num_planes;
-    QuantStats errors[15];
-};
-
 layout(set = 0, binding = 1) writeonly buffer SSBOMeta
 {
     BlockMeta meta[];
@@ -46,7 +39,7 @@ layout(set = 0, binding = 1) writeonly buffer SSBOMeta
 
 layout(set = 0, binding = 2) writeonly buffer SSBOBlockStats
 {
-    BlockStats stats[];
+    QuantStats errors[];
 } block_stats;
 
 layout(set = 0, binding = 3) buffer Payloads
@@ -67,6 +60,7 @@ layout(push_constant) uniform Registers
     int block_offset;
     int block_stride;
     float rdo_distortion_scale;
+    uint block_count_8x8;
 } registers;
 
 float max4(vec4 v)
@@ -196,8 +190,6 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
         if ((gl_SubgroupInvocationID & 7) == 0)
         {
             block_meta.meta[block_index] = BlockMeta(0, 0);
-            block_stats.stats[block_index].num_planes = 0;
-            block_stats.stats[block_index].errors[0] = QuantStats(float16_t(0.0), uint16_t(0));
         }
         return;
     }
@@ -226,13 +218,12 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
     merged_plane_code |= subgroupShuffleXor(merged_plane_code, 1u);
     merged_plane_code |= subgroupShuffleXor(merged_plane_code, 2u);
     merged_plane_code |= subgroupShuffleXor(merged_plane_code, 4u);
-    code_word |= merged_plane_code;
+    code_word |= merged_plane_code | (uint(msb + 1) << 24u);
 
     if ((gl_SubgroupInvocationID & 7u) == 0u)
     {
         block_meta.meta[block_index] = BlockMeta(code_word, global_offset);
-        block_stats.stats[block_index].num_planes = msb + 1;
-        block_stats.stats[block_index].errors[0] = QuantStats(
+        block_stats.errors[block_index] = QuantStats(
             float16_t(0.0), // We don't care about distortion from 0 quant since we've already made that decision.
             uint16_t(result.encode_cost_late_bits));
     }
@@ -244,7 +235,7 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
 
         if ((gl_SubgroupInvocationID & 7u) == 0)
         {
-            block_stats.stats[block_index].errors[q] = QuantStats(
+            block_stats.errors[uint(q) * registers.block_count_8x8 + block_index] = QuantStats(
                 float16_t(min(square_error, 60000.0)),
                 uint16_t(quant_result.encode_cost_late_bits));
         }
@@ -255,7 +246,7 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
     float square_error = subgroupClusteredAdd(
         (dot(texels[0], texels[0]) + dot(texels[1], texels[1])) * registers.rdo_distortion_scale * inv_quant_squared, 8);
     if ((gl_SubgroupInvocationID & 7u) == 0)
-        block_stats.stats[block_index].errors[msb + 1] = QuantStats(float16_t(min(60000.0, square_error)), uint16_t(0));
+        block_stats.errors[uint(msb + 1) * registers.block_count_8x8 + block_index] = QuantStats(float16_t(min(60000.0, square_error)), uint16_t(0));
 
     uint byte_offset = scan + global_offset;
     bool need_sign = result.block4x2_shifted != 0 || quality_planes != 0;

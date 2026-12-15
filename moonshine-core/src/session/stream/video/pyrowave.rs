@@ -6,9 +6,8 @@
 //! Video codecs usable on systems where PyroWave is not installed, while the
 //! package definition still builds and pins the vendored source.
 
-use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
-use std::os::fd::{AsFd, AsRawFd, IntoRawFd, RawFd};
+use std::os::fd::IntoRawFd;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::rc::Rc;
@@ -22,15 +21,6 @@ use super::format::{
 	BitDepth, ChromaFormat, ColorPrimaries, ColorRange, MatrixCoefficients, NegotiatedVideoFormat, TransferFunction,
 };
 use super::pipeline::dmabuf::same_buffer;
-
-/// Import-cache counters, reported only every five seconds.
-#[derive(Default, Debug, Clone, Copy)]
-struct ImportCacheStats {
-	hit: u64,
-	miss: u64,
-	recreate: u64,
-	evict: u64,
-}
 use super::pipeline::failure::{EncodeFailure, EncodeStage, Recovery, SourceAccess};
 use crate::session::capture::frame::{ExportedFrame, FrameColorSpace, MAX_OVERLAYS, OverlayContent, OverlayFormat};
 use serde::{Deserialize, Serialize};
@@ -133,12 +123,16 @@ pub(crate) struct MappedPyroWaveFrame<'a> {
 	bitstream: &'a [u8],
 	/// Total wire-v1 frame size in bytes (8-byte sequence header + all non-zero blocks).
 	total_bytes: usize,
+	/// Byte length of the contiguous block prefix `bitstream[..len]` when the GPU
+	/// packer laid out every non-zero block back-to-back from offset 0 with no gaps.
+	contiguous_bytes: Option<usize>,
 	pub(crate) import: Duration,
 	pub(crate) submit: Duration,
 	pub(crate) encode_wait: Duration,
 }
 
 impl<'a> MappedPyroWaveFrame<'a> {
+	#[cfg(test)]
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn from_raw(
 		width: u32,
@@ -148,6 +142,67 @@ impl<'a> MappedPyroWaveFrame<'a> {
 		narrow_range: bool,
 		meta: &'a [RawBitstreamPacket],
 		bitstream: &'a [u8],
+		import: Duration,
+		submit: Duration,
+		encode_wait: Duration,
+	) -> Result<Self, &'static str> {
+		Self::from_raw_inner(
+			width,
+			height,
+			chroma,
+			hdr,
+			narrow_range,
+			meta,
+			bitstream,
+			false,
+			import,
+			submit,
+			encode_wait,
+		)
+	}
+
+	/// Build a mapped frame from PyroWave's GPU packer (`block_packing.comp`),
+	/// whose `atomicAdd` allocator assigns strictly disjoint word ranges starting
+	/// at offset 0. When `max_end_words == total_words`, `bitstream[..total_words * 4]`
+	/// is a gap-free, overlap-free sequence of all non-zero blocks.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn from_gpu_raw(
+		width: u32,
+		height: u32,
+		chroma: ChromaFormat,
+		hdr: bool,
+		narrow_range: bool,
+		meta: &'a [RawBitstreamPacket],
+		bitstream: &'a [u8],
+		import: Duration,
+		submit: Duration,
+		encode_wait: Duration,
+	) -> Result<Self, &'static str> {
+		Self::from_raw_inner(
+			width,
+			height,
+			chroma,
+			hdr,
+			narrow_range,
+			meta,
+			bitstream,
+			true,
+			import,
+			submit,
+			encode_wait,
+		)
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn from_raw_inner(
+		width: u32,
+		height: u32,
+		chroma: ChromaFormat,
+		hdr: bool,
+		narrow_range: bool,
+		meta: &'a [RawBitstreamPacket],
+		bitstream: &'a [u8],
+		assume_disjoint: bool,
 		import: Duration,
 		submit: Duration,
 		encode_wait: Duration,
@@ -165,24 +220,8 @@ impl<'a> MappedPyroWaveFrame<'a> {
 			return Err("PyroWave mapped metadata exceeds frame block limit");
 		}
 		let max_bitstream_words = (bitstream.len() / 4) as u64;
-		let mut total_words: u64 = 0;
-		let mut non_zero_blocks: usize = 0;
-		let mut max_end_words: u64 = 0;
-		let mut min_nonzero_words: u32 = u32::MAX;
-		for pkt in meta {
-			let nw = pkt.num_words;
-			let is_nz = nw != 0;
-			let end_words = if is_nz {
-				u64::from(pkt.offset_u32) + u64::from(nw)
-			} else {
-				0
-			};
-			max_end_words = max_end_words.max(end_words);
-			min_nonzero_words = min_nonzero_words.min(if is_nz { nw } else { u32::MAX });
-			total_words += u64::from(nw);
-			non_zero_blocks += usize::from(is_nz);
-		}
-		if min_nonzero_words < 2 {
+		let (total_words, non_zero_blocks, max_end_words, has_too_short) = scan_meta_packets(meta);
+		if has_too_short {
 			return Err("PyroWave block shorter than 8-byte header");
 		}
 		if max_end_words > max_bitstream_words {
@@ -197,11 +236,13 @@ impl<'a> MappedPyroWaveFrame<'a> {
 			return Err("PyroWave frame exceeds wire-v1 3 MiB limit");
 		}
 		let header = build_sequence_header(width, height, sequence, non_zero_blocks, chroma, hdr, narrow_range)?;
+		let contiguous_bytes = (assume_disjoint && max_end_words == total_words).then_some(total_bytes - 8);
 		Ok(Self {
 			header,
 			meta,
 			bitstream,
 			total_bytes,
+			contiguous_bytes,
 			import,
 			submit,
 			encode_wait,
@@ -224,6 +265,12 @@ impl<'a> MappedPyroWaveFrame<'a> {
 		self.bitstream
 	}
 
+	/// Contiguous block payload (`bitstream[..len]`) in GPU-allocation order when
+	/// all non-zero blocks are packed back-to-back from offset 0 with no gaps.
+	pub(crate) fn contiguous_payload(&self) -> Option<&'a [u8]> {
+		self.contiguous_bytes.map(|len| &self.bitstream[..len])
+	}
+
 	pub(crate) fn blocks(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
 		self.meta.iter().filter(|pkt| pkt.num_words != 0).map(|pkt| {
 			let start = pkt.offset_u32 as usize * 4;
@@ -241,6 +288,90 @@ impl<'a> MappedPyroWaveFrame<'a> {
 		}
 		out
 	}
+}
+
+/// Branchless reduction over PyroWave's mapped `RawBitstreamPacket` table:
+/// returns `(total_words, non_zero_blocks, max_end_words, has_too_short)`
+/// where `has_too_short` is true iff any block has `num_words == 1`.
+fn scan_meta_packets(meta: &[RawBitstreamPacket]) -> (u64, usize, u64, bool) {
+	#[cfg(target_arch = "x86_64")]
+	if meta.len() >= 4 && is_x86_feature_detected!("avx2") {
+		// SAFETY: runtime AVX2 detection succeeded above.
+		return unsafe { scan_meta_packets_avx2(meta) };
+	}
+	scan_meta_packets_scalar(meta)
+}
+
+fn scan_meta_packets_scalar(meta: &[RawBitstreamPacket]) -> (u64, usize, u64, bool) {
+	let mut total_words: u64 = 0;
+	let mut non_zero_blocks: usize = 0;
+	let mut max_end_words: u64 = 0;
+	let mut has_too_short = false;
+	for pkt in meta {
+		let nw = u64::from(pkt.num_words);
+		let nz = u64::from(nw != 0);
+		let nz_mask = 0u64.wrapping_sub(nz);
+		let end_words = (u64::from(pkt.offset_u32) + nw) & nz_mask;
+		max_end_words = max_end_words.max(end_words);
+		has_too_short |= nw == 1;
+		total_words += nw;
+		non_zero_blocks += nz as usize;
+	}
+	(total_words, non_zero_blocks, max_end_words, has_too_short)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_meta_packets_avx2(meta: &[RawBitstreamPacket]) -> (u64, usize, u64, bool) {
+	use std::arch::x86_64::*;
+
+	let zero = _mm256_setzero_si256();
+	let low32_mask = _mm256_set1_epi64x(0xffff_ffff);
+	let ones_64 = _mm256_set1_epi64x(1);
+
+	let mut total_acc = zero;
+	let mut nz_acc = zero;
+	let mut max_end_acc = zero;
+	let mut has_one_acc = zero;
+
+	let (chunks, remainder) = meta.as_chunks::<4>();
+	for chunk in chunks {
+		// SAFETY: `[RawBitstreamPacket; 4]` is 32 contiguous bytes (`#[repr(C)]`,
+		// two `u32` fields per packet) and `_mm256_loadu_si256` permits any alignment.
+		let v = unsafe { _mm256_loadu_si256(chunk.as_ptr().cast::<__m256i>()) };
+		let offs = _mm256_and_si256(v, low32_mask);
+		let nws = _mm256_srli_epi64::<32>(v);
+
+		let is_zero = _mm256_cmpeq_epi64(nws, zero);
+		let is_one = _mm256_cmpeq_epi64(nws, ones_64);
+		has_one_acc = _mm256_or_si256(has_one_acc, is_one);
+
+		total_acc = _mm256_add_epi64(total_acc, nws);
+		nz_acc = _mm256_add_epi64(nz_acc, _mm256_andnot_si256(is_zero, ones_64));
+
+		// `offs + nws <= 2 * u32::MAX < i64::MAX`, so signed `cmpgt_epi64` is
+		// exact for unsigned maximum comparison.
+		let end = _mm256_andnot_si256(is_zero, _mm256_add_epi64(offs, nws));
+		let gt = _mm256_cmpgt_epi64(end, max_end_acc);
+		max_end_acc = _mm256_blendv_epi8(max_end_acc, end, gt);
+	}
+
+	let mut totals = [0u64; 4];
+	let mut nzs = [0u64; 4];
+	let mut ends = [0u64; 4];
+	// SAFETY: stack arrays are 32 bytes each and unaligned stores require no alignment.
+	unsafe {
+		_mm256_storeu_si256(totals.as_mut_ptr().cast::<__m256i>(), total_acc);
+		_mm256_storeu_si256(nzs.as_mut_ptr().cast::<__m256i>(), nz_acc);
+		_mm256_storeu_si256(ends.as_mut_ptr().cast::<__m256i>(), max_end_acc);
+	}
+
+	let (tail_words, tail_nz, tail_max_end, tail_too_short) = scan_meta_packets_scalar(remainder);
+	let total_words = totals.iter().sum::<u64>() + tail_words;
+	let non_zero_blocks = nzs.iter().sum::<u64>() as usize + tail_nz;
+	let max_end_words = ends.into_iter().fold(tail_max_end, u64::max);
+	let has_too_short = (_mm256_movemask_epi8(has_one_acc) != 0) || tail_too_short;
+	(total_words, non_zero_blocks, max_end_words, has_too_short)
 }
 
 type DeviceHandle = *mut c_void;
@@ -423,7 +554,13 @@ impl GpuTimings {
 		}
 	}
 	fn total(&self) -> Option<f64> {
-		self.stages.iter().copied().sum()
+		// DWT, Analyze, Resolve, and Packing are always emitted; Quant and
+		// scale are optional because fused encoder paths fold them into DWT.
+		let base: f64 = [self.stages[0], self.stages[2], self.stages[3], self.stages[4]]
+			.into_iter()
+			.sum::<Option<f64>>()?;
+		let optional: f64 = [self.stages[1], self.stages[5]].into_iter().flatten().sum();
+		Some(base + optional)
 	}
 }
 unsafe extern "C" fn performance_callback(userdata: *mut c_void, message: *const std::ffi::c_char) {
@@ -764,15 +901,21 @@ impl Drop for Device {
 	}
 }
 
+/// Per-frame imported DMA-BUF image owned for one encode submission.
+///
+/// Imports are deliberately not cached across frames (matching
+/// `pipeline::dmabuf::DmaBufImporter`): Granite enables `bufferDeviceAddress`,
+/// so RADV adds every live imported DMA-BUF BO to its device-wide
+/// `global_bo_list` on every `vkQueueSubmit`. Keeping idle swapchain buffers
+/// imported forces `amdgpu` implicit sync to stall every encode on whatever
+/// the game GPU is rendering into the *other* swapchain buffers (10–14 ms on
+/// dual-GPU hosts) and attaches the encoder's fence back onto those buffers.
+/// Dropping `ImportedImage` right after the encode fence signals queues
+/// destruction and advances Granite's frame context, so the next encode's
+/// `next_frame_context()` frees the prior `VkDeviceMemory` before submitting.
 struct ImportedImage {
 	device: Rc<Device>,
 	handle: ImageHandle,
-	identity_fd: std::os::fd::OwnedFd,
-	width: u32,
-	height: u32,
-	format: vk::Format,
-	modifier: u64,
-	layouts: Vec<(u32, u32)>,
 }
 
 /// A DMA-BUF to import: a frame's source or a late-composition layer. The
@@ -829,70 +972,11 @@ impl<'a> DmabufDesc<'a> {
 	}
 }
 
-impl ImportedImage {
-	fn matches(&self, desc: &DmabufDesc<'_>, format: vk::Format) -> bool {
-		self.width == desc.width
-			&& self.height == desc.height
-			&& self.format == format
-			&& self.modifier == desc.modifier
-			&& self
-				.layouts
-				.iter()
-				.copied()
-				.eq(desc.planes().iter().map(|&(_, offset, stride)| (offset, stride)))
-			&& desc
-				.planes()
-				.first()
-				.is_some_and(|&(fd, _, _)| same_buffer(self.identity_fd.as_fd(), fd))
-	}
-}
-
 impl Drop for ImportedImage {
 	fn drop(&mut self) {
-		// SAFETY: the image handle is owned by this wrapper and the encoder call
-		// which referenced it has completed before cache eviction can occur.
+		// SAFETY: the image handle is owned by this wrapper and is dropped only
+		// when no submitted GPU work still reads it (or during encoder teardown).
 		unsafe { (self.device.api.destroy_image)(self.handle) };
-	}
-}
-
-/// PyroWave waits for each encode before the next import, so expired images
-/// can be released immediately. Keep active swapchain buffers warm, but do not
-/// pin every fd ever seen across buffer churn or swapchain recreation.
-struct ImageCache<T> {
-	entries: HashMap<RawFd, (T, Instant)>,
-	calls_since_sweep: u32,
-	stats: ImportCacheStats,
-}
-
-impl<T> ImageCache<T> {
-	const TTL: Duration = Duration::from_secs(2);
-	const SWEEP_INTERVAL: u32 = 60;
-
-	fn new() -> Self {
-		Self {
-			entries: HashMap::new(),
-			calls_since_sweep: 0,
-			stats: ImportCacheStats::default(),
-		}
-	}
-
-	fn get(&mut self, fd: RawFd, now: Instant) -> Option<&T> {
-		self.calls_since_sweep += 1;
-		if self.calls_since_sweep >= Self::SWEEP_INTERVAL {
-			self.calls_since_sweep = 0;
-			let before = self.entries.len();
-			self.entries
-				.retain(|_, (_, used)| now.saturating_duration_since(*used) <= Self::TTL);
-			self.stats.evict += (before - self.entries.len()) as u64;
-		}
-		self.entries.get_mut(&fd).map(|(image, used)| {
-			*used = now;
-			&*image
-		})
-	}
-
-	fn insert(&mut self, fd: RawFd, image: T, now: Instant) {
-		self.entries.insert(fd, (image, now));
 	}
 }
 
@@ -942,7 +1026,11 @@ pub(crate) struct PyroWaveEncoder {
 	visible_width: u32,
 	visible_height: u32,
 	maximum_frame_bytes: usize,
-	images: ImageCache<ImportedImage>,
+	/// Per-frame DMA-BUF imports performed in the current diagnostic window.
+	imports_this_window: u64,
+	/// Imports held only after a `SourceAccess::Unknown` failure (device loss)
+	/// so they are not destroyed while GPU work might still reference them.
+	retained_on_unknown: Vec<ImportedImage>,
 	consecutive_near_limit_frames: u32,
 	last_limit_warning: Option<std::time::Instant>,
 	scaling_logged: bool,
@@ -1069,7 +1157,8 @@ impl PyroWaveEncoder {
 			visible_width: width,
 			visible_height: height,
 			maximum_frame_bytes,
-			images: ImageCache::new(),
+			imports_this_window: 0,
+			retained_on_unknown: Vec::new(),
 			consecutive_near_limit_frames: 0,
 			last_limit_warning: None,
 			scaling_logged: false,
@@ -1079,9 +1168,9 @@ impl PyroWaveEncoder {
 		})
 	}
 
-	/// Import (or reuse) the frame's source. Nothing reading the source is
-	/// submitted here, so every failure leaves it unreferenced by the GPU.
-	fn import(&mut self, desc: &DmabufDesc<'_>) -> Result<ImageView, EncodeFailure> {
+	/// Import one DMA-BUF for a single encode submission. Nothing reading the
+	/// source is submitted here, so every failure leaves it unreferenced by the GPU.
+	fn import_image(device: &Rc<Device>, desc: &DmabufDesc<'_>) -> Result<(ImportedImage, ImageView), EncodeFailure> {
 		let rejected = |message: String| {
 			EncodeFailure::new(
 				EncodeStage::Import,
@@ -1099,108 +1188,74 @@ impl PyroWaveEncoder {
 				"PyroWave cannot import a DMA-BUF whose planes are in different buffers".to_string(),
 			));
 		}
-		let source_fd = first_fd;
 		let format = drm_fourcc_to_vk(desc.fourcc).map_err(rejected)?;
-		let fd = source_fd.as_raw_fd();
-		let now = Instant::now();
-		let reuse = self
-			.images
-			.get(fd, now)
-			.is_some_and(|image| image.matches(desc, format));
-		if reuse {
-			self.images.stats.hit += 1;
-		} else {
-			self.images.stats.miss += 1;
-			if self.images.entries.remove(&fd).is_some() {
-				self.images.stats.recreate += 1;
-			}
-			let identity_fd = source_fd
-				.try_clone_to_owned()
-				.map_err(|e| rejected(format!("duplicating DMA-BUF identity fd: {e}")))?;
-			let imported_fd = source_fd
-				.try_clone_to_owned()
-				.map_err(|e| rejected(format!("duplicating DMA-BUF import fd: {e}")))?
-				.into_raw_fd();
-			let plane_layouts: Vec<vk::SubresourceLayout> = desc
-				.planes()
-				.iter()
-				.map(|&(_, offset, stride)| {
-					vk::SubresourceLayout::default()
-						.offset(offset as u64)
-						.row_pitch(stride as u64)
-				})
-				.collect();
-			let mut modifier = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
-				.drm_format_modifier(desc.modifier)
-				.plane_layouts(&plane_layouts);
-			let mut vk_info = vk::ImageCreateInfo::default()
-				.image_type(vk::ImageType::TYPE_2D)
-				.format(format)
-				.extent(vk::Extent3D {
-					width: desc.width,
-					height: desc.height,
-					depth: 1,
-				})
-				.mip_levels(1)
-				.array_layers(1)
-				.samples(vk::SampleCountFlags::TYPE_1)
-				.tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-				.usage(vk::ImageUsageFlags::SAMPLED)
-				.sharing_mode(vk::SharingMode::EXCLUSIVE)
-				.initial_layout(vk::ImageLayout::UNDEFINED);
-			// PyroWave adds VkExternalMemoryImageCreateInfo from handle_type;
-			// supplying it here too duplicates an sType in the final chain.
-			vk_info.p_next = (&mut modifier as *mut vk::ImageDrmFormatModifierExplicitCreateInfoEXT<'_>).cast();
-			let info = ImageCreateInfo {
-				device: self.device.handle,
-				external_handle: imported_fd as usize,
-				handle_type: vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
-				// The C call consumes this structure synchronously.
-				image_create_info: (&vk_info as *const vk::ImageCreateInfo<'_>).cast(),
-			};
-			let mut handle = ptr::null_mut();
-			// SAFETY: the entire pNext chain and plane layout slice remain alive for
-			// the call. On success PyroWave owns imported_fd.
-			let result = unsafe { (self.device.api.create_image)(&info, &mut handle) };
-			if result != SUCCESS {
-				// SAFETY: the API only takes handle ownership on successful import.
-				unsafe { libc::close(imported_fd) };
-				check_frame(
-					result,
-					EncodeStage::Import,
-					SourceAccess::NotSubmitted,
-					"importing compositor DMA-BUF into PyroWave",
-				)?;
-			}
-			if handle.is_null() {
-				return Err(rejected("PyroWave returned a null imported image".to_string()));
-			}
-			self.images.insert(
-				fd,
-				ImportedImage {
-					device: Rc::clone(&self.device),
-					handle,
-					identity_fd,
-					width: desc.width,
-					height: desc.height,
-					format,
-					modifier: desc.modifier,
-					layouts: desc
-						.planes()
-						.iter()
-						.map(|&(_, offset, stride)| (offset, stride))
-						.collect(),
-				},
-				now,
-			);
+		let imported_fd = first_fd
+			.try_clone_to_owned()
+			.map_err(|e| rejected(format!("duplicating DMA-BUF import fd: {e}")))?
+			.into_raw_fd();
+		let mut plane_layouts = [vk::SubresourceLayout::default(); 4];
+		for (dst, &(_, offset, stride)) in plane_layouts.iter_mut().zip(desc.planes()) {
+			*dst = vk::SubresourceLayout::default()
+				.offset(offset as u64)
+				.row_pitch(stride as u64);
 		}
-		let (image, _) = self.images.entries.get(&fd).expect("inserted or reused PyroWave image");
+		let plane_layouts = &plane_layouts[..desc.planes().len()];
+		let mut modifier = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+			.drm_format_modifier(desc.modifier)
+			.plane_layouts(plane_layouts);
+		let mut vk_info = vk::ImageCreateInfo::default()
+			.image_type(vk::ImageType::TYPE_2D)
+			.format(format)
+			.extent(vk::Extent3D {
+				width: desc.width,
+				height: desc.height,
+				depth: 1,
+			})
+			.mip_levels(1)
+			.array_layers(1)
+			.samples(vk::SampleCountFlags::TYPE_1)
+			.tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+			.usage(vk::ImageUsageFlags::SAMPLED)
+			.sharing_mode(vk::SharingMode::EXCLUSIVE)
+			.initial_layout(vk::ImageLayout::UNDEFINED);
+		// PyroWave adds VkExternalMemoryImageCreateInfo from handle_type;
+		// supplying it here too duplicates an sType in the final chain.
+		vk_info.p_next = (&mut modifier as *mut vk::ImageDrmFormatModifierExplicitCreateInfoEXT<'_>).cast();
+		let info = ImageCreateInfo {
+			device: device.handle,
+			external_handle: imported_fd as usize,
+			handle_type: vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+			// The C call consumes this structure synchronously.
+			image_create_info: (&vk_info as *const vk::ImageCreateInfo<'_>).cast(),
+		};
+		let mut handle = ptr::null_mut();
+		// SAFETY: the entire pNext chain and plane layout slice remain alive for
+		// the call. On success PyroWave owns imported_fd.
+		let result = unsafe { (device.api.create_image)(&info, &mut handle) };
+		if result != SUCCESS {
+			// SAFETY: the API only takes handle ownership on successful import.
+			unsafe { libc::close(imported_fd) };
+			check_frame(
+				result,
+				EncodeStage::Import,
+				SourceAccess::NotSubmitted,
+				"importing compositor DMA-BUF into PyroWave",
+			)?;
+		}
+		if handle.is_null() {
+			return Err(rejected("PyroWave returned a null imported image".to_string()));
+		}
+		let image = ImportedImage {
+			device: Rc::clone(device),
+			handle,
+		};
 		let mut view = ImageView::default();
-		// SAFETY: the cached image and output pointer are valid. SAMPLED usage
-		// matches the imported VkImageCreateInfo.
+		// SAFETY: `image` owns `handle` and remains alive if this returns Ok, or
+		// destroys `handle` on drop if this returns Err. SAMPLED usage matches
+		// the imported VkImageCreateInfo.
 		check_frame(
 			unsafe {
-				(self.device.api.get_image_view)(
+				(device.api.get_image_view)(
 					image.handle,
 					vk::ImageAspectFlags::COLOR,
 					vk::ImageUsageFlags::SAMPLED,
@@ -1211,7 +1266,7 @@ impl PyroWaveEncoder {
 			SourceAccess::NotSubmitted,
 			"creating the PyroWave DMA-BUF image view",
 		)?;
-		Ok(view)
+		Ok((image, view))
 	}
 
 	/// Encode SDR frames of an HDR10 stream as 10-bit SDR: the sRGB samples
@@ -1331,7 +1386,7 @@ impl PyroWaveEncoder {
 		// immutable until the next encode submission (`&mut self`).
 		let bitstream = unsafe { std::slice::from_raw_parts(bitstream_ptr.cast::<u8>(), bitstream_size) };
 		let meta = unsafe { std::slice::from_raw_parts(meta_ptr.cast::<RawBitstreamPacket>(), meta_len) };
-		let frame = MappedPyroWaveFrame::from_raw(
+		let frame = MappedPyroWaveFrame::from_gpu_raw(
 			visible_width,
 			visible_height,
 			chroma,
@@ -1405,7 +1460,8 @@ impl PyroWaveEncoder {
 			}
 			self.scaling_logged = true;
 		}
-		let view = DmabufDesc::from_frame(frame)
+		let mut imported_images: [Option<ImportedImage>; 1 + MAX_OVERLAYS] = [const { None }; 1 + MAX_OVERLAYS];
+		let (source_image, view) = DmabufDesc::from_frame(frame)
 			.ok_or_else(|| {
 				EncodeFailure::new(
 					EncodeStage::Import,
@@ -1414,7 +1470,10 @@ impl PyroWaveEncoder {
 					"compositor exported a DMA-BUF without planes",
 				)
 			})
-			.and_then(|desc| self.import(&desc))?;
+			.and_then(|desc| Self::import_image(&self.device, &desc))?;
+		imported_images[0] = Some(source_image);
+		self.imports_this_window += 1;
+		let mut imported_count = 1usize;
 		let imported = std::time::Instant::now();
 		let input_color_space = match frame.color_space {
 			FrameColorSpace::Srgb => vk::ColorSpaceKHR::SRGB_NONLINEAR,
@@ -1478,8 +1537,8 @@ impl PyroWaveEncoder {
 			maximum_bitstream_size: self.maximum_frame_bytes,
 		};
 		// Late-composition layers, bottom to top. CPU texels are passed by
-		// pointer (copied during the call); DMA-BUF layers go through the same
-		// identity-checked import cache as frame sources.
+		// pointer (copied during the call); DMA-BUF layers are imported for this
+		// single submission and destroyed once the encode fence signals.
 		let mut pixels = [const { None::<Overlay> }; MAX_OVERLAYS];
 		let mut layers = [const { None::<OverlayLayer> }; MAX_OVERLAYS];
 		let mut layer_count = 0;
@@ -1510,7 +1569,11 @@ impl PyroWaveEncoder {
 							"overlay DMA-BUF has no planes",
 						)
 					})?;
-					(false, self.import(&desc)?, *opaque)
+					let (overlay_image, overlay_view) = Self::import_image(&self.device, &desc)?;
+					imported_images[imported_count] = Some(overlay_image);
+					imported_count += 1;
+					self.imports_this_window += 1;
+					(false, overlay_view, *opaque)
 				},
 			};
 			layers[layer_count] = Some(OverlayLayer {
@@ -1563,6 +1626,9 @@ impl PyroWaveEncoder {
 			"submitting the PyroWave GPU encode",
 		);
 		if let Err(err) = submit_result {
+			if !err.releases_source() {
+				self.retained_on_unknown.extend(imported_images.into_iter().flatten());
+			}
 			reconcile_last_mapped_after_submit_error(&mut self.last_mapped, || {
 				Self::probe_mapped_buffers(&self.device, self.handle)
 			});
@@ -1574,7 +1640,7 @@ impl PyroWaveEncoder {
 		let submitted = std::time::Instant::now();
 		let import_dur = imported.duration_since(started);
 		let submit_dur = submitted.duration_since(imported);
-		let (mapped, buffers) = Self::read_mapped_raw(
+		let (mapped, buffers) = match Self::read_mapped_raw(
 			&self.device,
 			self.handle,
 			self.visible_width,
@@ -1586,7 +1652,19 @@ impl PyroWaveEncoder {
 			submit_dur,
 			Some(submitted),
 			Duration::ZERO,
-		)?;
+		) {
+			Ok(ok) => ok,
+			Err(err) => {
+				if !err.releases_source() {
+					self.retained_on_unknown.extend(imported_images.into_iter().flatten());
+				}
+				return Err(err);
+			},
+		};
+		// The GPU fence has signaled (`read_mapped_raw` succeeded), so release
+		// this frame's imported DMA-BUFs immediately instead of keeping them in
+		// RADV's device-wide BO list across frames.
+		drop(imported_images);
 		let total_bytes = mapped.total_bytes();
 		let encode_wait = mapped.encode_wait;
 		if total_bytes.saturating_mul(100) >= self.maximum_frame_bytes.saturating_mul(98) {
@@ -1630,13 +1708,10 @@ impl PyroWaveEncoder {
 				true,
 			);
 		}
-		let c = std::mem::take(&mut self.images.stats);
+		let imports = std::mem::take(&mut self.imports_this_window);
 		tracing::info!(
-			import_cache_hit = c.hit,
-			import_cache_miss = c.miss,
-			import_cache_recreate = c.recreate,
-			import_cache_evict = c.evict,
-			import_cache = self.images.entries.len(),
+			imports,
+			retained_imports = self.retained_on_unknown.len(),
 			"PyroWave DMA-BUF import summary"
 		);
 		let s = stats.stages;
@@ -1663,20 +1738,8 @@ impl PyroWaveEncoder {
 		Ok(bytes.saturating_mul(8).saturating_mul(fps as usize))
 	}
 
-	/// Drop every cached import, while no client receives frames. Imports
-	/// otherwise expire only on later encodes, so a paused stream would keep the
-	/// client's buffers (including a swapchain it replaced meanwhile) alive.
-	/// Every encode has finished with its source when `encode` returns.
-	pub(crate) fn release_imports(&mut self) {
-		let released = self.images.entries.len();
-		self.images.entries.clear();
-		if released != 0 {
-			tracing::debug!(released, "Released PyroWave DMA-BUF imports while paused");
-		}
-	}
-
 	pub(crate) fn import_cache_len(&self) -> usize {
-		self.images.entries.len()
+		self.retained_on_unknown.len()
 	}
 
 	pub(crate) fn device_name(&self) -> &str {
@@ -1686,9 +1749,10 @@ impl PyroWaveEncoder {
 
 impl Drop for PyroWaveEncoder {
 	fn drop(&mut self) {
-		// Images must be destroyed before their device, and the encoder before
-		// the device. Clear imports first because C Drop order is explicit here.
-		self.images.entries.clear();
+		// Any imports retained after an unknown-completion error must be
+		// destroyed before the device; clear them explicitly before destroying
+		// the encoder.
+		self.retained_on_unknown.clear();
 		// SAFETY: this wrapper owns the encoder and packetization waited for the
 		// last queued frame before returning it.
 		unsafe { (self.device.api.destroy_encoder)(self.handle) };
@@ -1702,6 +1766,8 @@ fn drm_fourcc_to_vk(fourcc: u32) -> Result<vk::Format, String> {
 
 #[cfg(test)]
 mod tests {
+	use std::os::fd::AsRawFd;
+
 	use super::*;
 
 	/// A portable install (`<prefix>/bin/pyroshine`, `<prefix>/lib/...`)
@@ -1766,42 +1832,6 @@ mod tests {
 		assert!(!encodes_as_hdr(true, true, Srgb));
 		assert!(encodes_as_hdr(true, true, Bt2020Pq));
 		assert!(encodes_as_hdr(true, true, ScrgbLinear));
-	}
-
-	#[test]
-	fn import_cache_soak_releases_old_resources_and_preserves_active_buffers() {
-		use std::cell::Cell;
-		struct Resource(Rc<Cell<usize>>, std::os::fd::OwnedFd);
-		impl Drop for Resource {
-			fn drop(&mut self) {
-				self.0.set(self.0.get() - 1);
-			}
-		}
-		let live = Rc::new(Cell::new(0));
-		let resource = || {
-			live.set(live.get() + 1);
-			Resource(Rc::clone(&live), std::fs::File::open("/dev/null").unwrap().into())
-		};
-		let mut cache = ImageCache::new();
-		let started = Instant::now();
-		cache.insert(-1, resource(), started);
-		let active_fd = cache.entries[&-1].0.1.as_raw_fd();
-		// Simulate minutes of 120 FPS buffer churn without any wall-clock wait.
-		for frame in 0..30_000 {
-			let now = started + Duration::from_nanos(frame as u64 * 1_000_000_000 / 120);
-			assert!(cache.get(-1, now).is_some());
-			assert!(cache.get(frame, now).is_none());
-			cache.insert(frame, resource(), now);
-			assert!(cache.entries.len() <= 272, "cache grew with session duration");
-			assert_eq!(live.get(), cache.entries.len());
-			assert_eq!(cache.entries[&-1].0.1.as_raw_fd(), active_fd);
-		}
-		let now = started + Duration::from_secs(300);
-		for _ in 0..ImageCache::<Resource>::SWEEP_INTERVAL {
-			cache.get(-2, now);
-		}
-		assert!(cache.entries.is_empty());
-		assert_eq!(live.get(), 0);
 	}
 
 	/// ARCH-001: classification of the pinned C API's result codes. A source
@@ -1987,6 +2017,115 @@ mod tests {
 	}
 
 	#[test]
+	fn from_gpu_raw_detects_contiguous_and_non_contiguous_bitstreams() {
+		let mut bitstream = vec![0xabu8; 128];
+		// Three blocks allocated in non-monotonic GPU atomicAdd order covering words [0..16) with no gaps.
+		let placements = [(0usize, 12u32, 4u32), (1usize, 0u32, 8u32), (3usize, 8u32, 4u32)];
+		for (block_idx, offset_u32, num_words) in placements {
+			let byte_off = offset_u32 as usize * 4;
+			let w0: u32 = 0x1111 | (num_words << 16) | (2u32 << 28);
+			let w1: u32 = ((block_idx as u32) << 8) | 0x33;
+			bitstream[byte_off..byte_off + 4].copy_from_slice(&w0.to_le_bytes());
+			bitstream[byte_off + 4..byte_off + 8].copy_from_slice(&w1.to_le_bytes());
+		}
+		let meta = [
+			RawBitstreamPacket {
+				offset_u32: 12,
+				num_words: 4,
+			},
+			RawBitstreamPacket {
+				offset_u32: 0,
+				num_words: 8,
+			},
+			RawBitstreamPacket {
+				offset_u32: 8,
+				num_words: 0,
+			},
+			RawBitstreamPacket {
+				offset_u32: 8,
+				num_words: 4,
+			},
+		];
+
+		let gpu = MappedPyroWaveFrame::from_gpu_raw(
+			3840,
+			2160,
+			ChromaFormat::Yuv420,
+			true,
+			false,
+			&meta,
+			&bitstream,
+			Duration::ZERO,
+			Duration::ZERO,
+			Duration::ZERO,
+		)
+		.unwrap();
+		assert_eq!(gpu.total_bytes(), 8 + 16 * 4);
+		assert_eq!(gpu.contiguous_payload(), Some(&bitstream[..16 * 4]));
+
+		let non_gpu = MappedPyroWaveFrame::from_raw(
+			3840,
+			2160,
+			ChromaFormat::Yuv420,
+			true,
+			false,
+			&meta,
+			&bitstream,
+			Duration::ZERO,
+			Duration::ZERO,
+			Duration::ZERO,
+		)
+		.unwrap();
+		assert_eq!(non_gpu.contiguous_payload(), None);
+
+		// A gap between blocks disables the contiguous payload fast path.
+		let gapped_meta = [
+			RawBitstreamPacket {
+				offset_u32: 0,
+				num_words: 4,
+			},
+			RawBitstreamPacket {
+				offset_u32: 6,
+				num_words: 4,
+			},
+		];
+		let gapped = MappedPyroWaveFrame::from_gpu_raw(
+			3840,
+			2160,
+			ChromaFormat::Yuv420,
+			true,
+			false,
+			&gapped_meta,
+			&bitstream,
+			Duration::ZERO,
+			Duration::ZERO,
+			Duration::ZERO,
+		)
+		.unwrap();
+		assert_eq!(gapped.contiguous_payload(), None);
+
+		// A blank GPU frame has a 0-byte contiguous payload.
+		let blank_meta = [RawBitstreamPacket {
+			offset_u32: 0,
+			num_words: 0,
+		}];
+		let blank = MappedPyroWaveFrame::from_gpu_raw(
+			1920,
+			1080,
+			ChromaFormat::Yuv420,
+			false,
+			false,
+			&blank_meta,
+			&bitstream,
+			Duration::ZERO,
+			Duration::ZERO,
+			Duration::ZERO,
+		)
+		.unwrap();
+		assert_eq!(blank.contiguous_payload(), Some(&bitstream[..0]));
+	}
+
+	#[test]
 	fn wire_v1_budget_matches_the_client_protocol() {
 		assert_eq!(wire_v1_frame_budget(200_000_000, 60), Some(416_664));
 		assert_eq!(wire_v1_frame_budget(1_000_000_000, 120), Some(1_041_664));
@@ -2063,7 +2202,7 @@ mod tests {
 		let mut allocator = GbmAllocator::new(GbmDevice::new(file).unwrap(), GbmBufferFlags::RENDERING);
 		let fd_props = ash::khr::external_memory_fd::Device::load(context.instance(), context.device());
 		let conventional = crate::session::stream::video::pipeline::dmabuf::DmaBufImporter::new(context.clone());
-		let mut encoder = PyroWaveEncoder::new(
+		let encoder = PyroWaveEncoder::new(
 			&context,
 			NegotiatedVideoFormat::sdr(
 				VideoCodec::PyroWave,
@@ -2192,7 +2331,7 @@ mod tests {
 				}
 				.unwrap();
 				checked += 1;
-				let result = encoder.import(&desc).map(|_| ());
+				let result = PyroWaveEncoder::import_image(&encoder.device, &desc).map(|_| ());
 				let planes: Vec<_> = frame
 					.planes()
 					.map(|plane| crate::session::stream::video::pipeline::dmabuf::DmaBufPlane {
@@ -2225,8 +2364,6 @@ mod tests {
 				if result.is_err() || conventional_result.is_err() {
 					failures.push(line);
 				}
-				// Release the import before its buffer goes away.
-				encoder.images.entries.clear();
 			}
 		}
 		assert!(checked > 0, "no compositor format could be allocated");
@@ -2259,7 +2396,14 @@ mod tests {
 			timings.record(msg);
 		}
 		assert!(timings.total().is_none());
-		for tag in ["DWT", "Quant", "Analyze", "Resolve", "Packing", "scale"] {
+		for tag in ["DWT", "Analyze", "Resolve", "Packing"] {
+			timings.record(&format!("{tag}: 0.100 ms per frame"));
+		}
+		assert!(
+			(timings.total().unwrap() - 0.4).abs() < 1e-9,
+			"fused encoder omits separate Quant and scale stages"
+		);
+		for tag in ["Quant", "scale"] {
 			timings.record(&format!("{tag}: 0.100 ms per frame"));
 		}
 		assert!((timings.total().unwrap() - 0.6).abs() < 1e-9);
@@ -2352,5 +2496,69 @@ mod queue_fallback_tests {
 		let mut state = Some(initial_state);
 		reconcile_last_mapped_after_submit_error(&mut state, || None);
 		assert!(state.is_none());
+	}
+
+	#[test]
+	fn scan_meta_packets_matches_scalar_across_lengths_and_edges() {
+		let patterns: Vec<Vec<RawBitstreamPacket>> = vec![
+			vec![],
+			vec![RawBitstreamPacket {
+				offset_u32: 0,
+				num_words: 0,
+			}],
+			vec![RawBitstreamPacket {
+				offset_u32: 10,
+				num_words: 1,
+			}],
+			vec![RawBitstreamPacket {
+				offset_u32: u32::MAX,
+				num_words: u32::MAX,
+			}],
+			(0..19u32)
+				.map(|i| RawBitstreamPacket {
+					offset_u32: i * 100,
+					num_words: if i % 3 == 0 { 0 } else { 2 + (i % 7) },
+				})
+				.collect(),
+			(0..37u32)
+				.map(|i| RawBitstreamPacket {
+					offset_u32: if i == 17 { u32::MAX - 5 } else { i * 17 },
+					num_words: if i == 23 {
+						1
+					} else if i % 2 == 0 {
+						0
+					} else {
+						8
+					},
+				})
+				.collect(),
+		];
+		for meta in &patterns {
+			assert_eq!(scan_meta_packets(meta), scan_meta_packets_scalar(meta));
+		}
+		// Ensure zero-length entries with huge offsets never poison max_end_words.
+		let zero_with_huge_offset = [
+			RawBitstreamPacket {
+				offset_u32: u32::MAX,
+				num_words: 0,
+			},
+			RawBitstreamPacket {
+				offset_u32: 4,
+				num_words: 6,
+			},
+			RawBitstreamPacket {
+				offset_u32: u32::MAX,
+				num_words: 0,
+			},
+			RawBitstreamPacket {
+				offset_u32: 12,
+				num_words: 8,
+			},
+			RawBitstreamPacket {
+				offset_u32: u32::MAX,
+				num_words: 0,
+			},
+		];
+		assert_eq!(scan_meta_packets(&zero_with_huge_offset), (14, 2, 20, false));
 	}
 }

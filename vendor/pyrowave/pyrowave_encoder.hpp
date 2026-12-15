@@ -6,11 +6,13 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "pyrowave_config.hpp"
+#include "vulkan_headers.hpp"
 
 namespace Vulkan
 {
 class Device;
 class Buffer;
+class Image;
 class ImageView;
 class CommandBuffer;
 }
@@ -34,8 +36,33 @@ public:
 		size_t target_size;
 	};
 
-	bool init(Vulkan::Device *device, int width, int height, ChromaSubsampling chroma);
+	struct RGBInput
+	{
+		const Vulkan::ImageView *input = nullptr;
+		const Vulkan::Image *chroma_images[2] = {};
+		const Vulkan::ImageView *chroma_views[2] = {};
+		VkColorSpaceKHR input_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+		VkColorSpaceKHR output_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+		VkSamplerYcbcrRange ycbcr_range = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
+		unsigned ycbcr_range_bit_depth = 8;
+		float ycbcr_chroma_midpoint = 0.5f;
+		float range_scale = 1.0f;
+		VkFormat intermediate_plane_format = VK_FORMAT_R8_UNORM;
+		VkOffset2D crop_offset = {};
+		bool skip_dither = false;
+		struct Overlay
+		{
+			const Vulkan::ImageView *view = nullptr;
+			VkOffset2D offset = {};
+			float opacity = 1.0f;
+			bool opaque = false;
+		};
+		Overlay overlays[2];
+	};
+
+	bool init(Vulkan::Device *device, int width, int height, ChromaSubsampling chroma, bool ll_only = false);
 	bool encode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers);
+	bool encode_rgb(Vulkan::CommandBuffer &cmd, const RGBInput &rgb, const BitstreamBuffers &buffers);
 
 	// Debug hackery
 	const Vulkan::ImageView &get_wavelet_band(int component, int level);
