@@ -23,6 +23,7 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Fixed
 
+- **PyroWave converts colours between HDR and SDR more precisely.** When a stream converts a frame's colours (an HDR game on an SDR stream, or SDR or scRGB content on an HDR one), the encoder now reads the frame, the cursor and overlays at full precision and converts them in 32-bit floats. Before, half-precision rounding could shift saturated colours outside the stream's gamut by up to 4 of 255 steps of chroma; an RTX 3080 failed the PyroWave colour test for a PQ to SDR 4:4:4 picture. Encoding takes the same time on an RX 9070 XT, RTX 3080 and UHD 730. Checked with the PyroWave GPU tests on those three GPUs.
 - **PyroWave no longer waits for the game's other frames on AMD hosts.** Game buffers stayed imported between frames, so an encode could wait for whatever the game was drawing next; mjc measured 11 to 14 ms per frame on a host that renders on a Radeon RX 5700 XT and encodes on a Radeon 760M. Each buffer is now imported for one encode only, which costs about 17 µs per frame on an RX 9070 XT. Contributed by [@mjc](https://github.com/mjc). Checked on the RX 9070 XT, an RTX 3080 and a UHD 730 with the PyroWave DMA-BUF import GPU test, PyroWave benchmark cycles (no descriptors left open) and Pyrolight streams. Not checked: a game rendering on one GPU while another encodes, the case mjc measured.
 
 ## [v0.25.0-prerelease.1] - 2026-12-14

@@ -17,7 +17,7 @@ pinned Pyroshine commit.
 
 The series replaces the former `karsyboy/pyrowave` fork, whose own commits on
 top of upstream it reproduces (patches 0001 to 0005), plus the Granite patch
-Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 to 0027).
+Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 to 0029).
 
 ## Changes from upstream
 
@@ -50,6 +50,8 @@ Pyroshine applied on top of the fork (0006) and local fixes/improvements (0007 t
 | `0025-encoder-keep-batched-band-lookup-index-in-range.patch` | Clamp the previous-band index in the batched band lookup of `shaders/analyze_rate_control.comp` and `shaders/block_packing.comp` to `max(lo, 1u) - 1u`. | For band 0 the index was 0xffffffff on the side of the select that is not taken; on an Intel UHD 730 (Mesa ANV) the analyze pass then placed band 0 wrongly and frames overshot their byte budget. RADV and NVIDIA were unaffected. |
 | `0026-decoder-run-packed-idwt-with-16-lane-subgroups.patch` | Run the packed iDWT with full subgroups of 16 to 128 lanes where subgroup size control allows, and use its ballot block masks only when 12 or more lanes are guaranteed (scalar masks otherwise, without consulting `gl_SubgroupSize`). | The iDWT ran without size control, and on an Intel UHD 730 (Mesa ANV) the driver's chosen width broke the masks of patch 0016: up to 22% error on HDR streams and 29% on small 4:4:4 frames. It now decodes v0.25 streams bit-exactly. |
 | `0027-encoder-encode-444-chroma-level-0-in-separate-passes.patch` | Undo 0019: the RGB pass writes full-resolution Cb/Cr planes for 4:4:4 again and `dwt_quant` runs their level 0; the `FUSE_CHROMA_444` variant and its per-component UBO arrays are removed. | The fused shader was slower than separate passes on every GPU measured; 4:4:4 DWT stage 0.378 to 0.297 ms on an RX 9070 XT at 4K, 0.260 to 0.205 ms on an RTX 3080 and 7.36 to 5.30 ms on an Intel UHD 730 at 1080p, where it made 4:4:4 encoding slower than v0.25. 4:2:0 is unchanged. |
+| `0028-tests-share-one-vulkan-instance-across-colour-pipeline-cases.patch` | `pyrowave-color-pipeline-test` creates one Vulkan instance and device for all cases; each case still creates and destroys its own PyroWave device, encoder and decoder. | Creating an instance per case reloads the driver each time, and NVIDIA's `libnvidia-tls` takes static TLS that glibc never reclaims: on an RTX 3080 the 27th instance failed ("cannot allocate memory in static TLS block") and the test aborted before its last cases. |
+| `0029-encoder-convert-rgb-input-in-fp32-in-the-fused-rgb-pass.patch` | `shaders/dwt_quant_rgb.comp` fetches the source and overlay texels at full precision and keeps overlay blending and the transfer and primary conversion in fp32. | Converting BT.2020 to BT.709 primaries can cancel two large terms, and fp16 rounding of the PQ code or the decoded nits then moved 8-bit Cb by up to 4 codes: the PQ to SDR 4:4:4 case failed on an RTX 3080 (0.0145 against 3/255; now 0.0075). Blending overlays in fp32 also makes the overlay variant encode a plain picture bit-identically to the plain shader. DWT time is unchanged on the RX 9070 XT. |
 
 Candidates for upstream: 0001, 0002 and the checked-completion part of 0004 fix
 upstream defects with no API change. The color-metadata setter fills fields the
