@@ -88,6 +88,9 @@ impl Drop for Launcher {
 #[derive(Clone, Debug, PartialEq)]
 struct Desktop {
 	variables: Vec<(String, String)>,
+	// Owner identity also changes when one optional service restarts. Restart
+	// only the frontend, so it reattaches to the current notification/panel host.
+	services: Vec<(String, String)>,
 }
 
 /// The session variables from `entries` (`NAME=value`), when they name a display.
@@ -136,17 +139,18 @@ async fn desktop(connection: &zbus::Connection) -> Option<Desktop> {
 	};
 	super::display_server(
 		variable(&variables, "WAYLAND_DISPLAY").map(Into::into),
-		std::env::var_os("XDG_RUNTIME_DIR"),
+		Some(moonshine_core::runtime::desktop_runtime_dir().into_os_string()),
 		variable(&variables, "DISPLAY").map(Into::into),
 	)?;
 	let dbus = zbus::fdo::DBusProxy::new(connection).await.ok()?;
+	let mut services = Vec::new();
 	for name in DESKTOP_NAMES {
-		let name = zbus::names::BusName::try_from(*name).expect("valid bus name");
-		if dbus.name_has_owner(name).await.unwrap_or(false) {
-			return Some(Desktop { variables });
+		let bus_name = zbus::names::BusName::try_from(*name).expect("valid bus name");
+		if let Ok(owner) = dbus.get_name_owner(bus_name).await {
+			services.push((name.to_string(), owner.to_string()));
 		}
 	}
-	None
+	(!services.is_empty()).then_some(Desktop { variables, services })
 }
 
 fn command(desktop: &Desktop) -> tokio::process::Command {
@@ -155,12 +159,27 @@ fn command(desktop: &Desktop) -> tokio::process::Command {
 		.arg0("pyroshine")
 		.args(["tray", "--attached"])
 		.envs(desktop.variables.iter().map(|(name, value)| (name, value)))
+		.env("XDG_RUNTIME_DIR", moonshine_core::runtime::desktop_runtime_dir())
+		.env(
+			"DBUS_SESSION_BUS_ADDRESS",
+			moonshine_core::runtime::desktop_bus_address(),
+		)
+		.env_remove("MOONSHINE_DESKTOP_RUNTIME_DIR")
+		.env_remove("MOONSHINE_DESKTOP_BUS")
+		.env_remove("RUNTIME_DIRECTORY")
 		// The tray is idle almost always; it needs no thread per core.
 		.env("TOKIO_WORKER_THREADS", "2")
 		.stdin(Stdio::piped());
-	// A test instance serves its management interface on its own bus.
-	if let Some(bus) = std::env::var_os("MOONSHINE_MANAGEMENT_BUS") {
-		command.env("PYROSHINE_MANAGEMENT_BUS", bus);
+	// Pass the daemon's exact endpoint before replacing its runtime with the
+	// desktop's. The socket may not yet exist when the tray is launched.
+	let management = std::env::var("MOONSHINE_MANAGEMENT_BUS").ok().or_else(|| {
+		let runtime = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+		Some(moonshine_core::runtime::unix_address(
+			&moonshine_core::runtime::management_socket(&runtime),
+		))
+	});
+	if let Some(address) = management {
+		command.env("PYROSHINE_MANAGEMENT_BUS", address);
 	}
 	let mut command = tokio::process::Command::from(command);
 	command.kill_on_drop(true);
@@ -182,32 +201,33 @@ async fn wait(requests: &Notify, delay: Duration) -> bool {
 	}
 }
 
+/// No cached connection outlives a logout or bus restart. Bound discovery
+/// separately from the streaming runtime, and treat no desktop as normal.
+async fn find_desktop() -> Option<(zbus::Connection, Desktop)> {
+	tokio::time::timeout(Duration::from_secs(5), async {
+		let connection = moonshine_core::runtime::desktop_bus().await.ok()?;
+		let session = desktop(&connection).await?;
+		Some((connection, session))
+	})
+	.await
+	.ok()
+	.flatten()
+}
+
 async fn supervise(requests: Arc<Notify>) {
-	// The server starts without waiting for the session bus (a user manager can start after
-	// the service), so keep looking for it.
-	let mut logged = false;
-	let connection = loop {
-		match zbus::Connection::session().await {
-			Ok(connection) => break connection,
-			Err(error) => {
-				if !logged {
-					tracing::info!("No session bus yet ({error}); the desktop tray starts once there is one");
-					logged = true;
-				}
-				wait(&requests, POLL).await;
-			},
-		}
-	};
 	// The session the tray was hidden in; it stays hidden until another.
 	let mut hidden: Option<Desktop> = None;
 	let mut failures = 0u32;
 	loop {
-		let Some(session) = desktop(&connection).await else {
+		let Some((connection, session)) = find_desktop().await else {
 			hidden = None;
 			wait(&requests, POLL).await;
 			continue;
 		};
-		if hidden.as_ref() == Some(&session) {
+		if hidden
+			.as_ref()
+			.is_some_and(|hidden| hidden.variables == session.variables)
+		{
 			if wait(&requests, POLL).await {
 				tracing::info!("The tray was asked for; showing it again");
 				hidden = None;
@@ -232,7 +252,9 @@ async fn supervise(requests: Arc<Notify>) {
 			tokio::select! {
 				status = child.wait() => break Some(status),
 				asked = wait(&requests, POLL) => {
-					if !asked && desktop(&connection).await.as_ref() != Some(&session) {
+					// Check the existing connection, not just the address: a restarted
+					// bus at the same path requires a new frontend.
+					if !asked && tokio::time::timeout(Duration::from_secs(5), desktop(&connection)).await.ok().flatten().as_ref() != Some(&session) {
 						break None;
 					}
 				},
@@ -248,8 +270,18 @@ async fn supervise(requests: Arc<Notify>) {
 				failures = 0;
 			},
 			Some(Ok(status)) if status.success() => {
-				tracing::info!("The tray was hidden; it returns with the next desktop session or `pyroshine open`");
-				hidden = Some(session);
+				// A clean exit also occurs when its bus closes. Only a live
+				// desktop on the original connection can have hidden the tray.
+				if tokio::time::timeout(Duration::from_secs(5), desktop(&connection))
+					.await
+					.ok()
+					.flatten()
+					.as_ref()
+					== Some(&session)
+				{
+					tracing::info!("The tray was hidden; it returns with the next desktop session or `pyroshine open`");
+					hidden = Some(session);
+				}
 				failures = 0;
 			},
 			Some(result) => {

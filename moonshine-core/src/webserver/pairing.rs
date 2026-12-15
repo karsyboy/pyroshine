@@ -8,7 +8,6 @@ use hyper::{
 	header::{self, HeaderValue},
 };
 use moonshine_management::dto::PairingOutcome;
-use notify_rust::Notification;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
@@ -54,21 +53,43 @@ fn notify_operator(where_to_approve: String) {
 		return;
 	}
 	*last = Some(Instant::now());
-	if std::thread::Builder::new()
-		.name("pin-notification".into())
-		.spawn(move || {
-			let _ = Notification::new()
-				.appname("Pyroshine")
-				.summary("Received pairing request")
-				.body(&where_to_approve)
-				.timeout(30_000)
-				.show();
-			NOTIFICATION_BUSY.store(false, Ordering::Release);
+	tokio::spawn(async move {
+		let _ = tokio::time::timeout(Duration::from_secs(3), async {
+			let connection = crate::runtime::desktop_bus().await?;
+			let dbus = zbus::fdo::DBusProxy::new(&connection).await?;
+			let name =
+				zbus::names::BusName::try_from("org.freedesktop.Notifications").expect("valid notification bus name");
+			if !dbus.name_has_owner(name).await? {
+				return Ok::<(), zbus::Error>(());
+			}
+			let proxy = zbus::Proxy::new(
+				&connection,
+				"org.freedesktop.Notifications",
+				"/org/freedesktop/Notifications",
+				"org.freedesktop.Notifications",
+			)
+			.await?;
+			let hints = HashMap::<&str, zbus::zvariant::Value<'_>>::new();
+			let _: u32 = proxy
+				.call(
+					"Notify",
+					&(
+						"Pyroshine",
+						0u32,
+						"pyroshine",
+						"Received pairing request",
+						where_to_approve.as_str(),
+						Vec::<&str>::new(),
+						hints,
+						30_000i32,
+					),
+				)
+				.await?;
+			Ok(())
 		})
-		.is_err()
-	{
+		.await;
 		NOTIFICATION_BUSY.store(false, Ordering::Release);
-	}
+	});
 }
 
 /// Extract a required query parameter, or return a 400 bad-request response.

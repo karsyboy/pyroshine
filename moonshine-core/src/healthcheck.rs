@@ -504,6 +504,7 @@ pub fn recheck_in_server(config: &Config, previous: Option<&HealthReport>, sessi
 		),
 	}
 	check_xwayland(&mut report);
+	check_dbus_daemon(&mut report);
 	check_xdg_runtime(&mut report);
 	check_inhibit(&mut report);
 	check_kcmp(&mut report);
@@ -537,6 +538,7 @@ pub fn run_healthcheck(config: Option<&Config>) -> HealthReport {
 	// --- External dependencies ---
 
 	check_xwayland(&mut report);
+	check_dbus_daemon(&mut report);
 	check_xdg_runtime(&mut report);
 	check_inhibit(&mut report);
 	check_kcmp(&mut report);
@@ -1415,6 +1417,22 @@ fn check_xwayland(report: &mut HealthReport) {
 	}
 }
 
+fn check_dbus_daemon(report: &mut HealthReport) {
+	let start = Instant::now();
+	match which::which("dbus-daemon") {
+		Ok(path) => report.add_passed(
+			"D-Bus daemon",
+			path.display().to_string(),
+			start.elapsed().as_millis() as u64,
+		),
+		Err(_) => report.add_warn(
+			"D-Bus daemon",
+			"  dbus-daemon not found in PATH. Local private management and the standalone sandbox bus are unavailable.\n  Ubuntu: `sudo apt install dbus-daemon`\n  Fedora: `sudo dnf install dbus-daemon`\n  Arch: `sudo pacman -S dbus`".into(),
+			start.elapsed().as_millis() as u64,
+		),
+	}
+}
+
 fn check_xdg_runtime(report: &mut HealthReport) {
 	let start = Instant::now();
 	match std::env::var("XDG_RUNTIME_DIR") {
@@ -1424,16 +1442,14 @@ fn check_xdg_runtime(report: &mut HealthReport) {
 				report.add_failed(
 					"Runtime dir",
 					format!(
-						"  XDG_RUNTIME_DIR ({dir}) is not a directory.\n  Ensure XDG_RUNTIME_DIR points to a valid runtime directory:\n  export XDG_RUNTIME_DIR=/run/user/$(id -u)"
+						"  XDG_RUNTIME_DIR ({dir}) is not a directory.\n  Check the service RuntimeDirectory or the standalone runtime directory."
 					),
 					start.elapsed().as_millis() as u64,
 				);
 			} else {
 				// Quick writability test: try to create a temp file.
-				let test = path.join(".moonshine-healthcheck-test");
-				match std::fs::File::create(&test).and_then(|mut f| f.write_all(b"x")) {
+				match tempfile::NamedTempFile::new_in(path).and_then(|mut f| f.write_all(b"x")) {
 					Ok(_) => {
-						let _ = std::fs::remove_file(&test);
 						report.add_passed("Runtime dir", dir, start.elapsed().as_millis() as u64);
 					},
 					Err(e) => {
@@ -1451,7 +1467,7 @@ fn check_xdg_runtime(report: &mut HealthReport) {
 		Err(_) => {
 			report.add_failed(
 				"Runtime dir",
-				"  XDG_RUNTIME_DIR is not set.\n  Set: export XDG_RUNTIME_DIR=/run/user/$(id -u)".into(),
+				"  XDG_RUNTIME_DIR is not set.\n  Use the Pyroshine executable or set a private runtime for development.".into(),
 				start.elapsed().as_millis() as u64,
 			);
 		},

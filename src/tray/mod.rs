@@ -5,7 +5,8 @@
 //! (see [`launcher`]), as a child process of the same executable
 //! (`pyroshine tray --attached`); on a headless host nothing starts. The tray
 //! owns no streaming resources and talks to the server only through its
-//! management interface on the session bus, so hiding it, a crash or a
+//! private management bus (the session bus is only for desktop integration),
+//! so hiding it, a crash or a
 //! desktop logout leaves the server, its web interface and any stream
 //! untouched. Every management task opens in the browser.
 //!
@@ -133,6 +134,13 @@ pub async fn run(attached: bool) -> Result<(), String> {
 	let connection = instance::session_bus()
 		.await
 		.map_err(|error| format!("The session bus is unavailable: {error}"))?;
+	let management = if attached {
+		instance::ready_management_bus(&connection).await?
+	} else {
+		instance::management_bus(&connection)
+			.await
+			.map_err(|error| format!("The management bus is unavailable: {error}"))?
+	};
 	let (connection, mut requests) = match instance::acquire(connection)
 		.await
 		.map_err(|error| format!("Cannot register the tray: {error}"))?
@@ -145,15 +153,12 @@ pub async fn run(attached: bool) -> Result<(), String> {
 	};
 	tracing::info!(session, "Pyroshine tray started");
 
-	let management = instance::management_bus(&connection)
-		.await
-		.map_err(|error| format!("The management bus is unavailable: {error}"))?;
 	let service = Arc::new(service::Service::new(connection.clone(), management));
 	let notifier = notifications::Notifier::new(service.clone()).await;
 	let hide = Arc::new(Notify::new());
 	let tray = item::spawn(service.clone(), notifier.clone(), hide.clone()).await;
 	let appearance = tokio::spawn(appearance::follow(connection.clone(), tray.clone()));
-	let following = service.start(tray, notifier.clone());
+	let mut following = service.start(tray.clone(), notifier.clone());
 
 	let opener = {
 		let service = service.clone();
@@ -186,18 +191,35 @@ pub async fn run(attached: bool) -> Result<(), String> {
 
 	let mut terminate = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
 	let mut hangup = signal(SignalKind::hangup()).map_err(|error| error.to_string())?;
-	tokio::select! {
-		() = hide.notified() => tracing::info!("Tray icon hidden from its menu; Pyroshine keeps running"),
-		() = parent => tracing::info!("The server exited; the tray exits"),
-		_ = tokio::signal::ctrl_c() => {},
-		_ = terminate.recv() => {},
-		_ = hangup.recv() => {},
-		// The session bus closed (logout): this session's tray ends with it.
-		_ = following => tracing::info!("The session bus closed; the tray exits"),
-	}
+	let result = tokio::select! {
+		() = hide.notified() => {
+			tracing::info!("Tray icon hidden from its menu; Pyroshine keeps running");
+			Ok(())
+		},
+		() = parent => {
+			tracing::info!("The server exited; the tray exits");
+			Ok(())
+		},
+		_ = tokio::signal::ctrl_c() => Ok(()),
+		_ = terminate.recv() => Ok(()),
+		_ = hangup.recv() => Ok(()),
+		// A private bus failure with the desktop still alive is not a request
+		// to hide the icon. Return an error so the launcher retries it.
+		_ = &mut following => Err("The management connection closed; the tray needs to reconnect".to_string()),
+		() = async {
+			use futures_util::StreamExt as _;
+			let mut messages = zbus::MessageStream::from(&connection);
+			while let Some(Ok(_)) = messages.next().await {}
+		} => {
+			tracing::info!("The session bus closed; the tray exits");
+			Ok(())
+		},
+	};
 	opener.abort();
 	appearance.abort();
-	Ok(())
+	following.abort();
+	tray.shutdown().await;
+	result
 }
 
 #[cfg(test)]

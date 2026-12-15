@@ -10,8 +10,8 @@
 //!
 //! - `web`: the browser management interface (HTTP API, event stream and the
 //!   frontend's files) with its own administrator authentication (`auth`).
-//! - `dbus`: [`moonshine_management::INTERFACE`] on the user's session bus,
-//!   restricted to the user running Pyroshine, for the tray and the CLI.
+//! - `dbus`: [`moonshine_management::INTERFACE`] on the daemon's private bus
+//!   and optional desktop bridge, restricted to the user running Pyroshine.
 //!
 //! Nothing here is on a media path. Session state arrives through `watch`
 //! channels published on lifecycle and peer-ownership changes; pairing events
@@ -23,7 +23,7 @@
 //! history (`history`) by its own writer thread, and release notifications
 //! (`updates`) are checked only when the operator asks. A slow or crashed
 //! consumer cannot block any of this, and the daemon runs unchanged when the
-//! session bus name or the web listener is unavailable.
+//! management bus name or the web listener is unavailable.
 
 pub(crate) mod auth;
 mod config_store;
@@ -34,6 +34,7 @@ mod findings;
 pub(crate) mod history;
 mod hub;
 mod library;
+mod local_bus;
 mod ops;
 pub(crate) mod schema;
 pub(crate) mod telemetry;
@@ -169,7 +170,7 @@ impl ManagementService {
 		self.tray_requests.clone()
 	}
 
-	/// Start the event tasks, the web interface and the session-bus service.
+	/// Start the event tasks, web interface and local management transports.
 	/// A transport that cannot start is logged; the server keeps running
 	/// without it, and the other transport is unaffected.
 	pub fn spawn(
@@ -202,13 +203,33 @@ impl ManagementService {
 				let _ = shutdown.wrap_cancel(follow(&management)).await;
 			}
 		})];
-		tasks.push(tokio::spawn({
-			let management = management.clone();
-			let shutdown = shutdown.clone();
-			async move {
-				let _ = shutdown.wrap_cancel(dbus::serve(management, management_bus)).await;
-			}
-		}));
+		if std::env::var_os("MOONSHINE_MANAGEMENT_BUS").is_some() {
+			// An explicit test bus must not claim the live desktop's name.
+			tasks.push(tokio::spawn({
+				let management = management.clone();
+				let shutdown = shutdown.clone();
+				async move {
+					let _ = shutdown.wrap_cancel(dbus::serve(management, management_bus)).await;
+				}
+			}));
+		} else {
+			// CLI works on the private bus before login. The desktop bridge
+			// exposes the same operations for older clients and tracks tray presence.
+			// The private bus task owns a shutdown delay token and reaps its
+			// daemon before an in-place restart; do not abort it in Drop.
+			local_bus::spawn(management.clone(), shutdown.clone());
+			tasks.push(tokio::spawn({
+				let management = management.clone();
+				let shutdown = shutdown.clone();
+				async move {
+					let _ = shutdown
+						.wrap_cancel(dbus::serve(management, || {
+							zbus::connection::Builder::address(crate::runtime::desktop_bus_address().as_str())
+						}))
+						.await;
+				}
+			}));
+		}
 		tasks.push(tokio::spawn({
 			let management = management.clone();
 			let shutdown = shutdown.clone();
@@ -233,10 +254,8 @@ impl ManagementService {
 	}
 }
 
-/// The bus the management interface is served on: the session bus, or
-/// `MOONSHINE_MANAGEMENT_BUS` (a D-Bus address) for a test instance that runs
-/// beside a live service on the same account and must not take over its name
-/// (applications still start through the session bus's systemd).
+/// An explicit management transport for a test instance beside the live
+/// service. The default private bus is started by `local_bus` instead.
 fn management_bus() -> zbus::Result<zbus::connection::Builder<'static>> {
 	match std::env::var("MOONSHINE_MANAGEMENT_BUS") {
 		Ok(address) => {

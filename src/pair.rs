@@ -12,7 +12,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Pair interactively. `bus` is the address of the bus serving the management
 /// interface (`MOONSHINE_MANAGEMENT_BUS` for a test instance), or `None` for
-/// the session bus.
+/// the legacy session-bus fallback.
 pub async fn run(name: &str, bus: Option<String>) -> Result<(), String> {
 	let connection = open(bus.as_deref()).await?;
 	let proxy = connect(&connection).await?;
@@ -42,7 +42,9 @@ async fn open(bus: Option<&str>) -> Result<zbus::Connection, String> {
 }
 
 fn bus_error(error: zbus::Error) -> String {
-	format!("Cannot reach your session bus: {error}. Run as the streaming user; headless use requires lingering.")
+	format!(
+		"Cannot reach Pyroshine management: {error}. Run as the streaming user and check that Pyroshine is running."
+	)
 }
 
 fn service_error(error: zbus::Error) -> String {

@@ -1,0 +1,183 @@
+//! The daemon's same-UID local management bus. No desktop service activation,
+//! no TCP listener, and no dependency on the user's logind lifetime.
+use std::io::Write;
+use std::os::unix::fs::FileTypeExt;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_shutdown::ShutdownManager;
+
+use super::Management;
+use crate::{ShutdownReason, runtime};
+
+fn configuration(uid: u32) -> String {
+	format!(
+		"<busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen><auth>EXTERNAL</auth>\
+		 <policy context=\"default\"><deny user=\"*\"/><allow user=\"{uid}\"/>\
+		 <allow send_destination=\"*\"/><allow receive_sender=\"*\"/><allow own=\"*\"/>\
+		 </policy></busconfig>"
+	)
+}
+
+fn remove_stale_socket(socket: &Path) -> std::io::Result<()> {
+	match std::fs::symlink_metadata(socket) {
+		Ok(meta) if meta.file_type().is_socket() => match std::os::unix::net::UnixStream::connect(socket) {
+			Ok(_) => Err(std::io::Error::new(
+				std::io::ErrorKind::AddrInUse,
+				"Management socket is live",
+			)),
+			Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => std::fs::remove_file(socket),
+			Err(error) => Err(error),
+		},
+		Ok(_) => Err(std::io::Error::new(
+			std::io::ErrorKind::AlreadyExists,
+			"Management path is not a socket",
+		)),
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+		Err(error) => Err(error),
+	}
+}
+
+pub(super) fn spawn(management: Arc<Management>, shutdown: ShutdownManager<ShutdownReason>) {
+	let Ok(delay) = shutdown.delay_shutdown_token() else {
+		return;
+	};
+	tokio::spawn(async move {
+		let _delay = delay;
+		let Some(dir) = dirs::runtime_dir() else { return };
+		let socket = runtime::management_socket(&dir);
+		let address = runtime::unix_address(&socket);
+		loop {
+			let result = serve(&management, &shutdown, &dir, &socket, &address).await;
+			if let Err(error) = result {
+				tracing::warn!(%error, "Local management bus unavailable; retrying");
+			}
+			tokio::select! {
+				_ = shutdown.wait_shutdown_triggered() => return,
+				() = tokio::time::sleep(Duration::from_secs(3)) => {},
+			}
+		}
+	});
+}
+
+async fn serve(
+	management: &Arc<Management>,
+	shutdown: &ShutdownManager<ShutdownReason>,
+	dir: &Path,
+	socket: &Path,
+	address: &str,
+) -> std::io::Result<()> {
+	let (_config, mut child) = start_bus(dir, socket, address)?;
+	let result = tokio::select! {
+		_ = shutdown.wait_shutdown_triggered() => Ok(()),
+		status = child.wait() => status.and_then(|status| Err(std::io::Error::other(format!("dbus-daemon exited: {status}")))),
+		() = super::dbus::serve_transport(management.clone(), || {
+			zbus::connection::Builder::address(address)
+		}, false) => Err(std::io::Error::other("Management transport stopped")),
+	};
+	// The delay token remains held until the child is reaped, including restart.
+	stop_bus(&mut child, socket).await?;
+	result
+}
+
+fn start_bus(
+	dir: &Path,
+	socket: &Path,
+	address: &str,
+) -> std::io::Result<(tempfile::NamedTempFile, tokio::process::Child)> {
+	remove_stale_socket(socket)?;
+	let mut config = tempfile::NamedTempFile::new_in(dir)?;
+	config.write_all(configuration(runtime::uid()).as_bytes())?;
+	let mut command = tokio::process::Command::new("dbus-daemon");
+	command
+		.arg("--nofork")
+		.arg("--nopidfile")
+		.arg(format!("--config-file={}", config.path().display()))
+		.arg(format!("--address={address}"))
+		.stdin(Stdio::null())
+		.stdout(Stdio::null())
+		.kill_on_drop(true);
+	// SAFETY: only syscalls between fork and exec. Protect standalone invocations
+	// from an orphaned bus if the server is killed before normal shutdown.
+	let parent = unsafe { libc::getpid() };
+	unsafe {
+		command.pre_exec(move || {
+			if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+				return Err(std::io::Error::last_os_error());
+			}
+			if libc::getppid() != parent {
+				return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Server exited"));
+			}
+			Ok(())
+		});
+	}
+	let child = command.spawn()?;
+	Ok((config, child))
+}
+
+async fn stop_bus(child: &mut tokio::process::Child, socket: &Path) -> std::io::Result<()> {
+	if child.try_wait()?.is_none() {
+		child.kill().await?;
+	}
+	remove_stale_socket(socket)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn private_bus_accepts_clients_and_can_restart() {
+		let dir = tempfile::tempdir().unwrap();
+		let socket = runtime::management_socket(dir.path());
+		let address = runtime::unix_address(&socket);
+		for unexpected_exit in [true, false] {
+			let (_config, mut child) = start_bus(dir.path(), &socket, &address).unwrap();
+			let connection = tokio::time::timeout(Duration::from_secs(5), async {
+				loop {
+					if let Ok(connection) = zbus::connection::Builder::address(address.as_str())
+						.unwrap()
+						.build()
+						.await
+					{
+						break connection;
+					}
+					tokio::time::sleep(Duration::from_millis(25)).await;
+				}
+			})
+			.await
+			.expect("private bus becomes reachable");
+			let proxy = zbus::fdo::DBusProxy::new(&connection).await.unwrap();
+			let names = tokio::time::timeout(Duration::from_secs(3), proxy.list_names())
+				.await
+				.unwrap()
+				.unwrap();
+			assert!(names.iter().any(|name| name.as_str() == "org.freedesktop.DBus"));
+			assert!(remove_stale_socket(&socket).is_err());
+			if unexpected_exit {
+				child.kill().await.unwrap();
+			}
+			stop_bus(&mut child, &socket).await.unwrap();
+			assert!(child.try_wait().unwrap().is_some());
+			assert!(!socket.exists());
+		}
+	}
+
+	#[test]
+	fn live_socket_and_regular_file_are_not_removed() {
+		let dir = tempfile::tempdir().unwrap();
+		let socket = dir.path().join("bus");
+		let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+		assert_eq!(
+			remove_stale_socket(&socket).unwrap_err().kind(),
+			std::io::ErrorKind::AddrInUse
+		);
+		drop(listener);
+		remove_stale_socket(&socket).unwrap();
+		std::fs::write(&socket, b"keep").unwrap();
+		assert!(remove_stale_socket(&socket).is_err());
+		assert_eq!(std::fs::read(&socket).unwrap(), b"keep");
+	}
+}

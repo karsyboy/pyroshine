@@ -13,6 +13,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 mod diag;
 mod pair;
 mod restart;
+mod runtime;
 mod tray;
 mod web;
 
@@ -135,16 +136,22 @@ fn main() -> Result<(), ()> {
 	// the device helper enters the sandbox's namespaces, which needs a single-threaded process.
 	moonshine_core::sandbox::run_helper_if_requested();
 
+	let args = Args::parse();
+	let _runtime = if matches!(&args.command, None | Some(Command::Healthcheck))
+		|| matches!(&args.command, Some(Command::Diag { .. })) && std::env::var_os("XDG_RUNTIME_DIR").is_none()
+	{
+		Some(runtime::prepare(args.command.is_none()).map_err(|error| eprintln!("{error}"))?)
+	} else {
+		None
+	};
 	tokio::runtime::Builder::new_multi_thread()
 		.enable_all()
 		.build()
 		.map_err(|e| eprintln!("Failed to start the async runtime: {e}"))?
-		.block_on(run())
+		.block_on(run(args))
 }
 
-async fn run() -> Result<(), ()> {
-	let args = Args::parse();
-
+async fn run(args: Args) -> Result<(), ()> {
 	init_tracing();
 
 	if let Some(Command::Desktop { action }) = &args.command {
@@ -174,7 +181,7 @@ async fn run() -> Result<(), ()> {
 	// Pairing talks to the running server; it must not load/create a config,
 	// probe the GPU, or acquire the daemon's state lock.
 	if let Some(Command::Pair { name }) = &args.command {
-		let bus = std::env::var("MOONSHINE_MANAGEMENT_BUS").ok();
+		let bus = moonshine_core::runtime::management_address();
 		return pair::run(name.as_deref().unwrap_or(""), bus).await.map_err(|error| {
 			eprintln!("Pairing failed: {error}");
 		});
@@ -186,7 +193,7 @@ async fn run() -> Result<(), ()> {
 			WebCommand::Url => web::Action::Url,
 			WebCommand::Setup { reset } => web::Action::Setup { reset: *reset },
 		};
-		let bus = std::env::var("MOONSHINE_MANAGEMENT_BUS").ok();
+		let bus = moonshine_core::runtime::management_address();
 		return web::run(action, bus).await.map_err(|error| eprintln!("{error}"));
 	}
 
@@ -205,7 +212,7 @@ async fn run() -> Result<(), ()> {
 	}) = args.command
 	{
 		let config_path = args.config.unwrap_or_else(default_config_path);
-		let bus = std::env::var("MOONSHINE_MANAGEMENT_BUS").ok();
+		let bus = moonshine_core::runtime::management_address();
 		return diag::run(config_path, output, offline, !no_health_check, bus)
 			.await
 			.map_err(|error| eprintln!("{error}"));
@@ -420,7 +427,7 @@ impl Moonshine {
 			shutdown.clone(),
 		)?;
 		let client_manager = ClientManager::new(cert.clone(), pkey.clone())?;
-		// Optional: without a session bus name the server runs unchanged.
+		// Optional: without a management bus name the server runs unchanged.
 		let management = ManagementService::spawn(
 			facts,
 			&config,

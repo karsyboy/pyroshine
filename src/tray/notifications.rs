@@ -139,7 +139,7 @@ impl Notifier {
 		let proxy = match NotificationsProxy::new(&connection).await {
 			Ok(proxy) => proxy,
 			Err(error) => {
-				tracing::warn!("Desktop notifications unavailable: {error}");
+				tracing::debug!("Desktop notifications unavailable: {error}");
 				return Self(None);
 			},
 		};
@@ -154,6 +154,12 @@ impl Notifier {
 	}
 
 	async fn notify(inner: &Inner, replaces: Option<u32>, summary: &str, body: &str, urgency: u8) -> Option<u32> {
+		let bus = zbus::fdo::DBusProxy::new(inner.service.connection()).await.ok()?;
+		let name =
+			zbus::names::BusName::try_from("org.freedesktop.Notifications").expect("valid notification bus name");
+		if !bus.name_has_owner(name).await.unwrap_or(false) {
+			return None;
+		}
 		let hints = HashMap::from([
 			("desktop-entry", Variant::from("pyroshine")),
 			("urgency", Variant::from(urgency)),
@@ -174,7 +180,7 @@ impl Notifier {
 		{
 			Ok(id) => Some(id),
 			Err(error) => {
-				tracing::warn!("Cannot show a notification: {error}");
+				tracing::debug!("Cannot show a notification: {error}");
 				None
 			},
 		}
@@ -215,14 +221,14 @@ impl Notifier {
 				newest.requester
 			)
 		};
-		state.latest = Some(newest.request.clone());
-		for request in &fresh {
-			state.notified.insert(request.request.clone());
-		}
 		let replaces = state.pairing;
-		state.pairing = Self::notify(inner, replaces, "Pairing request", &body, 2)
-			.await
-			.or(replaces);
+		if let Some(id) = Self::notify(inner, replaces, "Pairing request", &body, 2).await {
+			state.latest = Some(newest.request.clone());
+			for request in &fresh {
+				state.notified.insert(request.request.clone());
+			}
+			state.pairing = Some(id);
+		}
 	}
 
 	pub async fn clear_pairing(&self) {
