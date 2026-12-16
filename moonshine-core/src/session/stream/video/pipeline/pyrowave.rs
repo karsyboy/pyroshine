@@ -104,7 +104,7 @@ impl FramePreparer<'_> {
 			Duration::ZERO
 		};
 		let latency = (started.duration_since(times.created_at).as_micros() / 100).min(u16::MAX as u128) as u16;
-		let (import, submit, encode_wait) = (mapped.import, mapped.submit, mapped.encode_wait);
+		let encode_times = mapped.times;
 		let encoded_bytes = mapped.total_bytes();
 		let browser = self.authorization.borrow().browser().is_some();
 		let payload = if browser {
@@ -143,9 +143,7 @@ impl FramePreparer<'_> {
 			frame_number,
 			source_interval,
 			encoded_bytes,
-			import,
-			submit,
-			encode_wait,
+			times: encode_times,
 			prepare: encoded_at.duration_since(started),
 			encoded_at,
 			credit_waits: waits.count,

@@ -13,17 +13,39 @@ pub(crate) struct RawBitstreamPacket {
 	pub(crate) num_words: u32,
 }
 
+/// What a frame's sequence header says about its planes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FrameShape {
+	pub(crate) width: u32,
+	pub(crate) height: u32,
+	pub(crate) chroma: ChromaFormat,
+	pub(crate) hdr: bool,
+	pub(crate) narrow_range: bool,
+}
+
+/// Where the host's time for one encode went.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EncodeTimes {
+	pub(crate) import: Duration,
+	pub(crate) submit: Duration,
+	/// From the submission until the GPU finished.
+	pub(crate) wait: Duration,
+}
+
 /// Construct the 8-byte little-endian `BitstreamSequenceHeader` matching
 /// `vendor/pyrowave/pyrowave_encoder.cpp` and `vendor/pyrowave/pyrowave_c.cpp`.
 pub(crate) fn build_sequence_header(
-	width: u32,
-	height: u32,
+	shape: FrameShape,
 	sequence: u32,
 	total_blocks: usize,
-	chroma: ChromaFormat,
-	hdr: bool,
-	narrow_range: bool,
 ) -> Result<[u8; 8], &'static str> {
+	let FrameShape {
+		width,
+		height,
+		chroma,
+		hdr,
+		narrow_range,
+	} = shape;
 	if width == 0 || width > (1 << 14) || height == 0 || height > (1 << 14) {
 		return Err("PyroWave dimensions exceed 14-bit sequence header range");
 	}
@@ -59,86 +81,40 @@ pub(crate) struct MappedPyroWaveFrame<'a> {
 	/// Byte length of the contiguous block prefix `bitstream[..len]` when the GPU
 	/// packer laid out every non-zero block back-to-back from offset 0 with no gaps.
 	contiguous_bytes: Option<usize>,
-	pub(crate) import: Duration,
-	pub(crate) submit: Duration,
-	pub(crate) encode_wait: Duration,
+	pub(crate) times: EncodeTimes,
 }
 
 impl<'a> MappedPyroWaveFrame<'a> {
+	/// A frame whose blocks may overlap or leave gaps.
 	#[cfg(test)]
-	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn from_raw(
-		width: u32,
-		height: u32,
-		chroma: ChromaFormat,
-		hdr: bool,
-		narrow_range: bool,
+		shape: FrameShape,
 		meta: &'a [RawBitstreamPacket],
 		bitstream: &'a [u8],
-		import: Duration,
-		submit: Duration,
-		encode_wait: Duration,
+		times: EncodeTimes,
 	) -> Result<Self, &'static str> {
-		Self::from_raw_inner(
-			width,
-			height,
-			chroma,
-			hdr,
-			narrow_range,
-			meta,
-			bitstream,
-			false,
-			import,
-			submit,
-			encode_wait,
-		)
+		Self::new(shape, meta, bitstream, false, times)
 	}
 
 	/// Build a mapped frame from PyroWave's GPU packer (`block_packing.comp`),
 	/// whose `atomicAdd` allocator assigns strictly disjoint word ranges starting
 	/// at offset 0. When `max_end_words == total_words`, `bitstream[..total_words * 4]`
 	/// is a gap-free, overlap-free sequence of all non-zero blocks.
-	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn from_gpu_raw(
-		width: u32,
-		height: u32,
-		chroma: ChromaFormat,
-		hdr: bool,
-		narrow_range: bool,
+		shape: FrameShape,
 		meta: &'a [RawBitstreamPacket],
 		bitstream: &'a [u8],
-		import: Duration,
-		submit: Duration,
-		encode_wait: Duration,
+		times: EncodeTimes,
 	) -> Result<Self, &'static str> {
-		Self::from_raw_inner(
-			width,
-			height,
-			chroma,
-			hdr,
-			narrow_range,
-			meta,
-			bitstream,
-			true,
-			import,
-			submit,
-			encode_wait,
-		)
+		Self::new(shape, meta, bitstream, true, times)
 	}
 
-	#[allow(clippy::too_many_arguments)]
-	fn from_raw_inner(
-		width: u32,
-		height: u32,
-		chroma: ChromaFormat,
-		hdr: bool,
-		narrow_range: bool,
+	fn new(
+		shape: FrameShape,
 		meta: &'a [RawBitstreamPacket],
 		bitstream: &'a [u8],
 		assume_disjoint: bool,
-		import: Duration,
-		submit: Duration,
-		encode_wait: Duration,
+		times: EncodeTimes,
 	) -> Result<Self, &'static str> {
 		let first = meta.first().ok_or("PyroWave mapped metadata is empty")?;
 		let seq_offset = (first.offset_u32 as usize)
@@ -168,7 +144,7 @@ impl<'a> MappedPyroWaveFrame<'a> {
 		if total_bytes > PYROWAVE_MAX_FRAME_BYTES {
 			return Err("PyroWave frame exceeds wire-v1 3 MiB limit");
 		}
-		let header = build_sequence_header(width, height, sequence, non_zero_blocks, chroma, hdr, narrow_range)?;
+		let header = build_sequence_header(shape, sequence, non_zero_blocks)?;
 		let contiguous_bytes = (assume_disjoint && max_end_words == total_words).then_some(total_bytes - 8);
 		Ok(Self {
 			header,
@@ -176,9 +152,7 @@ impl<'a> MappedPyroWaveFrame<'a> {
 			bitstream,
 			total_bytes,
 			contiguous_bytes,
-			import,
-			submit,
-			encode_wait,
+			times,
 		})
 	}
 
@@ -305,4 +279,268 @@ unsafe fn scan_meta_packets_avx2(meta: &[RawBitstreamPacket]) -> (u64, usize, u6
 	let max_end_words = ends.into_iter().fold(tail_max_end, u64::max);
 	let has_too_short = (_mm256_movemask_epi8(has_one_acc) != 0) || tail_too_short;
 	(total_words, non_zero_blocks, max_end_words, has_too_short)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn mapped_frame_builds_exact_sequence_header_and_validates_block_bounds() {
+		// Two non-zero blocks interleaved with an empty block.
+		let mut bitstream = vec![0u8; 64];
+		// Block 0 at word offset 2 (byte 8), 3 words (12 bytes), sequence = 5.
+		let blk0_w0: u32 = 0x1234 | (3u32 << 16) | (5u32 << 28);
+		let blk0_w1: u32 = 0x42;
+		bitstream[8..12].copy_from_slice(&blk0_w0.to_le_bytes());
+		bitstream[12..16].copy_from_slice(&blk0_w1.to_le_bytes());
+		bitstream[16..20].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+		// Block 2 at word offset 7 (byte 28), 2 words (8 bytes).
+		let blk2_w0: u32 = 0x5678 | (2u32 << 16) | (5u32 << 28);
+		let blk2_w1: u32 = 0x11 | (2u32 << 8);
+		bitstream[28..32].copy_from_slice(&blk2_w0.to_le_bytes());
+		bitstream[32..36].copy_from_slice(&blk2_w1.to_le_bytes());
+
+		let meta = [
+			RawBitstreamPacket {
+				offset_u32: 2,
+				num_words: 3,
+			},
+			RawBitstreamPacket {
+				offset_u32: 5,
+				num_words: 0,
+			},
+			RawBitstreamPacket {
+				offset_u32: 7,
+				num_words: 2,
+			},
+		];
+		let mapped = MappedPyroWaveFrame::from_raw(
+			FrameShape {
+				width: 3840,
+				height: 2160,
+				chroma: ChromaFormat::Yuv444,
+				hdr: true,
+				narrow_range: true,
+			},
+			&meta,
+			&bitstream,
+			EncodeTimes::default(),
+		)
+		.unwrap();
+		assert_eq!(mapped.total_bytes(), 8 + 12 + 8);
+		let w0 = u32::from_le_bytes(mapped.header()[0..4].try_into().unwrap());
+		let w1 = u32::from_le_bytes(mapped.header()[4..8].try_into().unwrap());
+		assert_eq!(w0 & 0x3fff, 3839);
+		assert_eq!((w0 >> 14) & 0x3fff, 2159);
+		assert_eq!((w0 >> 28) & 0x7, 5);
+		assert_eq!(w0 >> 31, 1);
+		assert_eq!(w1 & 0x00ff_ffff, 2);
+		assert_eq!((w1 >> 24) & 0x3, 0);
+		assert_eq!((w1 >> 26) & 1, 1); // 4:4:4
+		assert_eq!((w1 >> 27) & 1, 1); // BT.2020 primaries
+		assert_eq!((w1 >> 28) & 1, 1); // PQ transfer
+		assert_eq!((w1 >> 29) & 1, 1); // BT.2020 matrix
+		assert_eq!((w1 >> 30) & 1, 1); // narrow range
+		assert_eq!((w1 >> 31) & 1, 0); // center siting
+		let flat = mapped.to_vec();
+		assert_eq!(flat.len(), 28);
+		assert_eq!(&flat[..8], mapped.header());
+		assert_eq!(&flat[8..20], &bitstream[8..20]);
+		assert_eq!(&flat[20..28], &bitstream[28..36]);
+
+		// Out-of-bounds block must be rejected.
+		let bad_meta = [RawBitstreamPacket {
+			offset_u32: 15,
+			num_words: 3,
+		}];
+		assert!(
+			MappedPyroWaveFrame::from_raw(
+				FrameShape {
+					width: 3840,
+					height: 2160,
+					chroma: ChromaFormat::Yuv420,
+					hdr: false,
+					narrow_range: false
+				},
+				&bad_meta,
+				&bitstream,
+				EncodeTimes::default()
+			)
+			.is_err()
+		);
+	}
+
+	#[test]
+	fn from_gpu_raw_detects_contiguous_and_non_contiguous_bitstreams() {
+		let mut bitstream = vec![0xabu8; 128];
+		// Three blocks allocated in non-monotonic GPU atomicAdd order covering words [0..16) with no gaps.
+		let placements = [(0usize, 12u32, 4u32), (1usize, 0u32, 8u32), (3usize, 8u32, 4u32)];
+		for (block_idx, offset_u32, num_words) in placements {
+			let byte_off = offset_u32 as usize * 4;
+			let w0: u32 = 0x1111 | (num_words << 16) | (2u32 << 28);
+			let w1: u32 = ((block_idx as u32) << 8) | 0x33;
+			bitstream[byte_off..byte_off + 4].copy_from_slice(&w0.to_le_bytes());
+			bitstream[byte_off + 4..byte_off + 8].copy_from_slice(&w1.to_le_bytes());
+		}
+		let meta = [
+			RawBitstreamPacket {
+				offset_u32: 12,
+				num_words: 4,
+			},
+			RawBitstreamPacket {
+				offset_u32: 0,
+				num_words: 8,
+			},
+			RawBitstreamPacket {
+				offset_u32: 8,
+				num_words: 0,
+			},
+			RawBitstreamPacket {
+				offset_u32: 8,
+				num_words: 4,
+			},
+		];
+
+		let gpu = MappedPyroWaveFrame::from_gpu_raw(
+			FrameShape {
+				width: 3840,
+				height: 2160,
+				chroma: ChromaFormat::Yuv420,
+				hdr: true,
+				narrow_range: false,
+			},
+			&meta,
+			&bitstream,
+			EncodeTimes::default(),
+		)
+		.unwrap();
+		assert_eq!(gpu.total_bytes(), 8 + 16 * 4);
+		assert_eq!(gpu.contiguous_payload(), Some(&bitstream[..16 * 4]));
+
+		let non_gpu = MappedPyroWaveFrame::from_raw(
+			FrameShape {
+				width: 3840,
+				height: 2160,
+				chroma: ChromaFormat::Yuv420,
+				hdr: true,
+				narrow_range: false,
+			},
+			&meta,
+			&bitstream,
+			EncodeTimes::default(),
+		)
+		.unwrap();
+		assert_eq!(non_gpu.contiguous_payload(), None);
+
+		// A gap between blocks disables the contiguous payload fast path.
+		let gapped_meta = [
+			RawBitstreamPacket {
+				offset_u32: 0,
+				num_words: 4,
+			},
+			RawBitstreamPacket {
+				offset_u32: 6,
+				num_words: 4,
+			},
+		];
+		let gapped = MappedPyroWaveFrame::from_gpu_raw(
+			FrameShape {
+				width: 3840,
+				height: 2160,
+				chroma: ChromaFormat::Yuv420,
+				hdr: true,
+				narrow_range: false,
+			},
+			&gapped_meta,
+			&bitstream,
+			EncodeTimes::default(),
+		)
+		.unwrap();
+		assert_eq!(gapped.contiguous_payload(), None);
+
+		// A blank GPU frame has a 0-byte contiguous payload.
+		let blank_meta = [RawBitstreamPacket {
+			offset_u32: 0,
+			num_words: 0,
+		}];
+		let blank = MappedPyroWaveFrame::from_gpu_raw(
+			FrameShape {
+				width: 1920,
+				height: 1080,
+				chroma: ChromaFormat::Yuv420,
+				hdr: false,
+				narrow_range: false,
+			},
+			&blank_meta,
+			&bitstream,
+			EncodeTimes::default(),
+		)
+		.unwrap();
+		assert_eq!(blank.contiguous_payload(), Some(&bitstream[..0]));
+	}
+
+	#[test]
+	fn scan_meta_packets_matches_scalar_across_lengths_and_edges() {
+		let patterns: Vec<Vec<RawBitstreamPacket>> = vec![
+			vec![],
+			vec![RawBitstreamPacket {
+				offset_u32: 0,
+				num_words: 0,
+			}],
+			vec![RawBitstreamPacket {
+				offset_u32: 10,
+				num_words: 1,
+			}],
+			vec![RawBitstreamPacket {
+				offset_u32: u32::MAX,
+				num_words: u32::MAX,
+			}],
+			(0..19u32)
+				.map(|i| RawBitstreamPacket {
+					offset_u32: i * 100,
+					num_words: if i % 3 == 0 { 0 } else { 2 + (i % 7) },
+				})
+				.collect(),
+			(0..37u32)
+				.map(|i| RawBitstreamPacket {
+					offset_u32: if i == 17 { u32::MAX - 5 } else { i * 17 },
+					num_words: if i == 23 {
+						1
+					} else if i % 2 == 0 {
+						0
+					} else {
+						8
+					},
+				})
+				.collect(),
+		];
+		for meta in &patterns {
+			assert_eq!(scan_meta_packets(meta), scan_meta_packets_scalar(meta));
+		}
+		// Ensure zero-length entries with huge offsets never poison max_end_words.
+		let zero_with_huge_offset = [
+			RawBitstreamPacket {
+				offset_u32: u32::MAX,
+				num_words: 0,
+			},
+			RawBitstreamPacket {
+				offset_u32: 4,
+				num_words: 6,
+			},
+			RawBitstreamPacket {
+				offset_u32: u32::MAX,
+				num_words: 0,
+			},
+			RawBitstreamPacket {
+				offset_u32: 12,
+				num_words: 8,
+			},
+			RawBitstreamPacket {
+				offset_u32: u32::MAX,
+				num_words: 0,
+			},
+		];
+		assert_eq!(scan_meta_packets(&zero_with_huge_offset), (14, 2, 20, false));
+	}
 }

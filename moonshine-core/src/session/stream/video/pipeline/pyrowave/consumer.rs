@@ -13,6 +13,7 @@ use crate::session::stream::video::FrameStats;
 use crate::session::stream::video::diagnostics::PipelineWindow;
 use crate::session::stream::video::pipeline::epoch::EpochActivation;
 use crate::session::stream::video::pipeline::io::ConsumerOutputs;
+use crate::session::stream::video::pyrowave::EncodeTimes;
 use crate::session::stream::video::transport::VideoPacketMessage;
 use crate::session::stream::video::transport::gso_socket::duration_micros_u64;
 use crate::session::stream::video::transport::packetizer::{Packetizer, PreparedFrame};
@@ -38,9 +39,7 @@ pub(super) struct PyroWaveFrame {
 	pub(super) frame_number: u32,
 	pub(super) source_interval: Duration,
 	pub(super) encoded_bytes: usize,
-	pub(super) import: Duration,
-	pub(super) submit: Duration,
-	pub(super) encode_wait: Duration,
+	pub(super) times: EncodeTimes,
 	pub(super) prepare: Duration,
 	pub(super) encoded_at: Instant,
 	pub(super) credit_waits: u64,
@@ -132,11 +131,11 @@ impl PacketConsumer {
 		let started = Instant::now();
 		let stats = FrameStats {
 			channel_wait: source.channel_wait,
-			import: frame.import,
+			import: frame.times.import,
 			outstanding: source.outstanding.min(u8::MAX as usize) as u8,
-			submit: frame.submit,
+			submit: frame.times.submit,
 			consumer_queue: started.saturating_duration_since(frame.encoded_at),
-			encode_wait: frame.encode_wait,
+			encode_wait: frame.times.wait,
 			encoded_bytes: frame.encoded_bytes,
 			// Every PyroWave frame is intra-coded.
 			is_key_frame: true,
@@ -190,7 +189,7 @@ impl PacketConsumer {
 			buffer_index = source.buffer_index,
 			encoded_bytes = frame.encoded_bytes,
 			outstanding = source.outstanding,
-			encode_wait_us = duration_micros_u64(frame.encode_wait),
+			encode_wait_us = duration_micros_u64(frame.times.wait),
 			packet_channel_wait_us = duration_micros_u64(queued.duration_since(packetized)),
 			"PyroWave frame handed to the sender"
 		);

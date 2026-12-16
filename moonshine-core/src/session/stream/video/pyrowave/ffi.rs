@@ -5,6 +5,7 @@ use ash::vk;
 use libloading::Library;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::ptr;
 use std::rc::Rc;
 
 pub(super) const API_VERSION: (u32, u32, u32) = (1, 1, 0);
@@ -218,6 +219,34 @@ pub(super) fn library_candidates(override_path: Option<std::ffi::OsString>, exec
 	candidates
 }
 
+impl Default for Overlay {
+	fn default() -> Self {
+		Self {
+			pixels: ptr::null(),
+			width: 0,
+			height: 0,
+			stride: 0,
+			format: vk::Format::UNDEFINED,
+			x: 0,
+			y: 0,
+			generation: 0,
+		}
+	}
+}
+
+impl Default for OverlayLayer {
+	fn default() -> Self {
+		Self {
+			pixels: ptr::null(),
+			view: ImageView::default(),
+			x: 0,
+			y: 0,
+			opacity: 0.0,
+			opaque: false,
+		}
+	}
+}
+
 impl Api {
 	pub(super) fn load() -> Result<Rc<Self>, String> {
 		let executable = std::env::current_exe().ok();
@@ -347,5 +376,130 @@ pub(super) fn check_frame(
 		Ok(())
 	} else {
 		Err(frame_failure(stage, code, source, operation))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A portable install (`<prefix>/bin/pyroshine`, `<prefix>/lib/...`)
+	/// started without its start script still loads its own library first.
+	#[test]
+	fn library_beside_the_executable_comes_first() {
+		let prefix = tempfile::tempdir().unwrap();
+		std::fs::create_dir_all(prefix.path().join("bin")).unwrap();
+		std::fs::create_dir_all(prefix.path().join("lib")).unwrap();
+		let bundled = prefix.path().join("lib").join(LIBRARY_SONAME);
+		std::fs::write(&bundled, b"").unwrap();
+		let executable = prefix.path().join("bin").join("pyroshine");
+
+		assert_eq!(
+			library_candidates(None, Some(&executable)),
+			vec![
+				bundled,
+				PathBuf::from(LIBRARY_SONAME),
+				PathBuf::from("libpyrowave-shared.so")
+			]
+		);
+	}
+
+	#[test]
+	fn missing_bundled_library_leaves_the_loader_search() {
+		let prefix = tempfile::tempdir().unwrap();
+		let executable = prefix.path().join("bin").join("pyroshine");
+
+		assert_eq!(
+			library_candidates(None, Some(&executable)),
+			vec![PathBuf::from(LIBRARY_SONAME), PathBuf::from("libpyrowave-shared.so")]
+		);
+		assert_eq!(
+			library_candidates(None, None),
+			vec![PathBuf::from(LIBRARY_SONAME), PathBuf::from("libpyrowave-shared.so")]
+		);
+	}
+
+	#[test]
+	fn explicit_library_is_the_only_candidate() {
+		let prefix = tempfile::tempdir().unwrap();
+		std::fs::create_dir_all(prefix.path().join("lib")).unwrap();
+		std::fs::write(prefix.path().join("lib").join(LIBRARY_SONAME), b"").unwrap();
+		let executable = prefix.path().join("bin").join("pyroshine");
+
+		assert_eq!(
+			library_candidates(Some("/custom/libpyrowave.so".into()), Some(&executable)),
+			vec![PathBuf::from("/custom/libpyrowave.so")]
+		);
+	}
+
+	/// ARCH-001: classification of the pinned C API's result codes. A source
+	/// is released only when no read of it can be outstanding; device/API loss
+	/// and unestablished completion are terminal, per-frame failures drop the
+	/// frame.
+	#[test]
+	fn frame_failures_follow_the_pinned_completion_contract() {
+		use crate::session::stream::video::pipeline::failure::{EncodeStage, Recovery, SourceAccess};
+		const INVALID_ARGUMENT: ResultCode = -2;
+		const OUT_OF_HOST_MEMORY: ResultCode = -3;
+		const OUT_OF_DEVICE_MEMORY: ResultCode = -4;
+		const UNSUPPORTED_EXTERNAL_HANDLE: ResultCode = -7;
+		const FAILED_EXTERNAL_HANDLE: ResultCode = -8;
+		for code in [
+			INVALID_ARGUMENT,
+			UNSUPPORTED_EXTERNAL_HANDLE,
+			FAILED_EXTERNAL_HANDLE,
+			OUT_OF_DEVICE_MEMORY,
+			ERROR_GENERIC,
+		] {
+			let failure = frame_failure(EncodeStage::Import, code, SourceAccess::NotSubmitted, "import");
+			assert_eq!(failure.recovery, Recovery::DropFrame, "import result {code}");
+			assert!(failure.releases_source());
+		}
+		for stage in [EncodeStage::Import, EncodeStage::Submit, EncodeStage::Wait] {
+			for code in [ERROR_NO_VULKAN, ERROR_NOT_IMPLEMENTED] {
+				assert_eq!(
+					frame_failure(stage, code, SourceAccess::NotSubmitted, "call").recovery,
+					Recovery::Terminal
+				);
+			}
+		}
+		// A scaled encode that fails after queuing its scaler pass waits for it
+		// before returning a per-frame error, so the source is released.
+		for code in [INVALID_ARGUMENT, OUT_OF_HOST_MEMORY, OUT_OF_DEVICE_MEMORY] {
+			let failure = frame_failure(EncodeStage::Submit, code, SourceAccess::NotSubmitted, "encode");
+			assert_eq!(failure.recovery, Recovery::DropFrame, "encode result {code}");
+			assert!(failure.releases_source(), "encode result {code}");
+		}
+		// ERROR_GENERIC from the encode or the first wait: queued reads of the
+		// source may still run.
+		for (stage, source) in [
+			(EncodeStage::Submit, SourceAccess::NotSubmitted),
+			(EncodeStage::Wait, SourceAccess::Completed),
+		] {
+			let failure = frame_failure(stage, ERROR_GENERIC, source, "wait");
+			assert_eq!(failure.recovery, Recovery::Terminal, "{stage:?}");
+			assert_eq!(failure.source, SourceAccess::Unknown, "{stage:?}");
+			assert!(!failure.releases_source(), "{stage:?}");
+		}
+		// Packetize runs after the wait above succeeded.
+		let failure = frame_failure(
+			EncodeStage::Readback,
+			ERROR_GENERIC,
+			SourceAccess::Completed,
+			"packetize",
+		);
+		assert_eq!(failure.recovery, Recovery::Terminal);
+		assert!(failure.releases_source());
+		assert_eq!(
+			frame_failure(
+				EncodeStage::Readback,
+				INVALID_ARGUMENT,
+				SourceAccess::Completed,
+				"packetize"
+			)
+			.recovery,
+			Recovery::DropFrame
+		);
+		assert!(check_frame(SUCCESS, EncodeStage::Submit, SourceAccess::NotSubmitted, "ok").is_ok());
 	}
 }

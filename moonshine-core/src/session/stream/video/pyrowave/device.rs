@@ -11,7 +11,6 @@ use std::os::fd::IntoRawFd;
 use std::ptr;
 use std::rc::Rc;
 
-use super::PyroWaveEncoder;
 use super::ffi::{
 	Api, DeviceHandle, ImageCreateInfo, ImageHandle, ImageView, ResultCode, SUCCESS, Uuid, check, check_frame,
 };
@@ -261,13 +260,10 @@ pub(super) fn drm_fourcc_to_vk(fourcc: u32) -> Result<vk::Format, String> {
 		.ok_or_else(|| format!("unsupported compositor DRM fourcc 0x{fourcc:08x} for PyroWave"))
 }
 
-impl PyroWaveEncoder {
+impl Device {
 	/// Import one DMA-BUF for a single encode submission. Nothing reading the
 	/// source is submitted here, so every failure leaves it unreferenced by the GPU.
-	pub(super) fn import_image(
-		device: &Rc<Device>,
-		desc: &DmabufDesc<'_>,
-	) -> Result<(ImportedImage, ImageView), EncodeFailure> {
+	pub(super) fn import(self: &Rc<Self>, desc: &DmabufDesc<'_>) -> Result<(ImportedImage, ImageView), EncodeFailure> {
 		let rejected = |message: String| {
 			EncodeFailure::new(
 				EncodeStage::Import,
@@ -319,7 +315,7 @@ impl PyroWaveEncoder {
 		// supplying it here too duplicates an sType in the final chain.
 		vk_info.p_next = (&mut modifier as *mut vk::ImageDrmFormatModifierExplicitCreateInfoEXT<'_>).cast();
 		let info = ImageCreateInfo {
-			device: device.handle,
+			device: self.handle,
 			external_handle: imported_fd as usize,
 			handle_type: vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
 			// The C call consumes this structure synchronously.
@@ -328,7 +324,7 @@ impl PyroWaveEncoder {
 		let mut handle = ptr::null_mut();
 		// SAFETY: the entire pNext chain and plane layout slice remain alive for
 		// the call. On success PyroWave owns imported_fd.
-		let result = unsafe { (device.api.create_image)(&info, &mut handle) };
+		let result = unsafe { (self.api.create_image)(&info, &mut handle) };
 		if result != SUCCESS {
 			// SAFETY: the API only takes handle ownership on successful import.
 			unsafe { libc::close(imported_fd) };
@@ -343,7 +339,7 @@ impl PyroWaveEncoder {
 			return Err(rejected("PyroWave returned a null imported image".to_string()));
 		}
 		let image = ImportedImage {
-			device: Rc::clone(device),
+			device: Rc::clone(self),
 			handle,
 		};
 		let mut view = ImageView::default();
@@ -352,7 +348,7 @@ impl PyroWaveEncoder {
 		// the imported VkImageCreateInfo.
 		check_frame(
 			unsafe {
-				(device.api.get_image_view)(
+				(self.api.get_image_view)(
 					image.handle,
 					vk::ImageAspectFlags::COLOR,
 					vk::ImageUsageFlags::SAMPLED,
@@ -364,5 +360,74 @@ impl PyroWaveEncoder {
 			"creating the PyroWave DMA-BUF image view",
 		)?;
 		Ok((image, view))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::session::stream::video::config::VideoStreamConfig;
+
+	#[test]
+	fn known_compositor_formats_map_without_cpu_conversion() {
+		for fourcc in [0x34324241, 0x34325241, 0x30334241, 0x30335241, 0x48344241] {
+			assert!(drm_fourcc_to_vk(fourcc).is_ok());
+		}
+	}
+
+	#[test]
+	fn queue_config_defaults_to_graphics_and_compute_is_explicit() {
+		let default_config = toml::from_str::<VideoStreamConfig>("").unwrap();
+		assert_eq!(default_config.pyrowave_queue.flags(), vk::QueueFlags::GRAPHICS);
+		for (mode, expected) in [
+			("auto", vk::QueueFlags::GRAPHICS),
+			("graphics", vk::QueueFlags::GRAPHICS),
+			("compute", vk::QueueFlags::COMPUTE),
+		] {
+			let config = toml::from_str::<VideoStreamConfig>(&format!("pyrowave_queue = '{mode}'")).unwrap();
+			assert_eq!(config.pyrowave_queue.flags(), expected);
+		}
+		assert!(toml::from_str::<VideoStreamConfig>("pyrowave_queue = 'high'").is_err());
+	}
+
+	#[test]
+	fn compute_selection_failure_uses_safe_graphics_default() {
+		let mut attempts = Vec::new();
+		let (flags, result) = select_queue(PyroWaveQueueMode::Compute, |flags| {
+			attempts.push(flags);
+			if flags == vk::QueueFlags::COMPUTE { -1 } else { SUCCESS }
+		});
+		assert_eq!(flags, vk::QueueFlags::GRAPHICS);
+		assert_eq!(result, -1);
+		assert_eq!(attempts, [vk::QueueFlags::COMPUTE, vk::QueueFlags::GRAPHICS]);
+		let (flags, _) = select_queue(PyroWaveQueueMode::Compute, |_| -1);
+		assert_eq!(flags, vk::QueueFlags::GRAPHICS);
+	}
+
+	#[test]
+	fn auto_never_requests_compute() {
+		let (flags, _) = select_queue(PyroWaveQueueMode::Auto, |flags| {
+			assert_eq!(flags, vk::QueueFlags::GRAPHICS);
+			SUCCESS
+		});
+		assert_eq!(flags, vk::QueueFlags::GRAPHICS);
+	}
+
+	#[test]
+	fn only_a_compute_preference_requests_high_priority() {
+		assert_eq!(
+			requested_global_priority(PyroWaveQueueMode::Compute),
+			vk::QueueGlobalPriorityKHR::HIGH
+		);
+		// Requesting HIGH would move the device to compute, so Auto keeps
+		// graphics at normal priority.
+		assert_eq!(
+			requested_global_priority(PyroWaveQueueMode::Auto),
+			vk::QueueGlobalPriorityKHR::MEDIUM
+		);
+		assert_eq!(
+			requested_global_priority(PyroWaveQueueMode::Graphics),
+			vk::QueueGlobalPriorityKHR::MEDIUM
+		);
 	}
 }

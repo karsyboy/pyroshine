@@ -44,3 +44,40 @@ impl GpuTimings {
 		Some(base + optional)
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn gpu_report_ignores_cpu_and_memory_and_requires_all_stages() {
+		let mut timings = GpuTimings::default();
+		for msg in [
+			"submit: 100.000 ms per frame",
+			"Memory Heap 0 (DEVICE): MaxSize 12.0 MiB",
+			"DWT: NaN ms per frame",
+			"DWT: -1 ms per frame",
+		] {
+			timings.record(msg);
+		}
+		assert!(timings.total().is_none());
+		for tag in ["DWT", "Analyze", "Resolve", "Packing"] {
+			timings.record(&format!("{tag}: 0.100 ms per frame"));
+		}
+		assert!(
+			(timings.total().unwrap() - 0.4).abs() < 1e-9,
+			"fused encoder omits separate Quant and scale stages"
+		);
+		for tag in ["Quant", "scale"] {
+			timings.record(&format!("{tag}: 0.100 ms per frame"));
+		}
+		assert!((timings.total().unwrap() - 0.6).abs() < 1e-9);
+		assert!(timings.readback.is_none(), "older libraries do not time the readback");
+		timings.record("Readback: 0.250 ms per frame");
+		assert_eq!(timings.readback, Some(0.25));
+		assert!(
+			(timings.total().unwrap() - 0.6).abs() < 1e-9,
+			"readback stays out of the shader-stage sum"
+		);
+	}
+}

@@ -1,3 +1,5 @@
+use crate::session::stream::video::pyrowave::EncodeTimes;
+use crate::session::stream::video::pyrowave::FrameShape;
 use aes_gcm::{
 	Aes128Gcm, Key,
 	aead::{AeadInOut, KeyInit, Nonce},
@@ -1011,7 +1013,6 @@ fn unzeroed_pooled_buffers_match_fresh_output_for_records() {
 fn prepare_pyrowave_mapped_matches_packetize_byte_for_byte() {
 	use crate::session::stream::video::format::ChromaFormat;
 	use crate::session::stream::video::pyrowave::{MappedPyroWaveFrame, RawBitstreamPacket};
-	use std::time::Duration;
 
 	// Build a realistic scattered raw bitstream with varying block sizes and empty holes.
 	let mut bitstream = Vec::new();
@@ -1050,16 +1051,16 @@ fn prepare_pyrowave_mapped_matches_packetize_byte_for_byte() {
 	}
 
 	let mapped = MappedPyroWaveFrame::from_raw(
-		3840,
-		2160,
-		ChromaFormat::Yuv420,
-		true,
-		false,
+		FrameShape {
+			width: 3840,
+			height: 2160,
+			chroma: ChromaFormat::Yuv420,
+			hdr: true,
+			narrow_range: false,
+		},
 		&meta,
 		&bitstream,
-		Duration::ZERO,
-		Duration::ZERO,
-		Duration::ZERO,
+		EncodeTimes::default(),
 	)
 	.unwrap();
 	let flat = mapped.to_vec();
@@ -1129,16 +1130,16 @@ fn prepare_pyrowave_mapped_matches_packetize_byte_for_byte() {
 		num_words: 0,
 	}];
 	let blank_mapped = MappedPyroWaveFrame::from_raw(
-		1920,
-		1080,
-		ChromaFormat::Yuv420,
-		false,
-		false,
+		FrameShape {
+			width: 1920,
+			height: 1080,
+			chroma: ChromaFormat::Yuv420,
+			hdr: false,
+			narrow_range: false,
+		},
 		&blank_meta,
 		&[0u8; 8],
-		Duration::ZERO,
-		Duration::ZERO,
-		Duration::ZERO,
+		EncodeTimes::default(),
 	)
 	.unwrap();
 	let blank_flat = blank_mapped.to_vec();
@@ -1178,7 +1179,6 @@ fn prepare_pyrowave_mapped_matches_packetize_byte_for_byte() {
 fn prepare_pyrowave_mapped_native_wire_v1_uses_contiguous_gpu_payload() {
 	use crate::session::stream::video::format::ChromaFormat;
 	use crate::session::stream::video::pyrowave::{MappedPyroWaveFrame, RawBitstreamPacket};
-	use std::time::Duration;
 
 	// Lay out non-zero blocks back-to-back from offset 0 in shuffled GPU
 	// allocation order (so `bitstream[..total]` != `mapped.to_vec()`), plus
@@ -1219,16 +1219,16 @@ fn prepare_pyrowave_mapped_native_wire_v1_uses_contiguous_gpu_payload() {
 		.collect();
 
 	let mapped = MappedPyroWaveFrame::from_gpu_raw(
-		3840,
-		2160,
-		ChromaFormat::Yuv420,
-		true,
-		false,
+		FrameShape {
+			width: 3840,
+			height: 2160,
+			chroma: ChromaFormat::Yuv420,
+			hdr: true,
+			narrow_range: false,
+		},
 		&meta,
 		&bitstream,
-		Duration::ZERO,
-		Duration::ZERO,
-		Duration::ZERO,
+		EncodeTimes::default(),
 	)
 	.unwrap();
 	assert_eq!(mapped.contiguous_payload(), Some(&bitstream[..payload_bytes]));
@@ -1338,16 +1338,16 @@ fn prepare_pyrowave_mapped_native_wire_v1_uses_contiguous_gpu_payload() {
 		num_words: 0,
 	}];
 	let blank_mapped = MappedPyroWaveFrame::from_gpu_raw(
-		1920,
-		1080,
-		ChromaFormat::Yuv420,
-		false,
-		false,
+		FrameShape {
+			width: 1920,
+			height: 1080,
+			chroma: ChromaFormat::Yuv420,
+			hdr: false,
+			narrow_range: false,
+		},
 		&blank_meta,
 		&[0u8; 8],
-		Duration::ZERO,
-		Duration::ZERO,
-		Duration::ZERO,
+		EncodeTimes::default(),
 	)
 	.unwrap();
 	assert_eq!(blank_mapped.contiguous_payload(), Some(&[][..]));
