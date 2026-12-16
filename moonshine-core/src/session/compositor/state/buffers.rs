@@ -2,12 +2,12 @@
 
 use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf};
 use smithay::backend::allocator::gbm::GbmAllocator;
-use smithay::backend::allocator::{Allocator, Buffer, Fourcc, Modifier};
+use smithay::backend::allocator::{Allocator, Buffer, Fourcc};
 use smithay::wayland::dmabuf::{self, DmabufFeedbackBuilder};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::MoonshineCompositor;
+use crate::session::compositor::graphics::{RenderFormat, RenderFormats};
 
 /// Most GBM buffers composited capture uses. Conventional encoders may retain
 /// multiple submitted buffers; PyroWave admits only one capture at a time.
@@ -21,8 +21,8 @@ pub(super) const BUFFER_POOL_SIZE: usize = 3;
 /// How long an unused capture slot keeps its GBM buffer.
 const CAPTURE_SLOT_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// A GBM buffer slot in the compositor's buffer pool.
-pub(crate) struct GbmBufferSlot {
+/// A GBM buffer that composited captures render into.
+pub(super) struct GbmBufferSlot {
 	/// The exported DMA-BUF. Frames exported from this slot hold their own
 	/// references, so retiring or dropping the pool never closes their fds.
 	pub(super) dmabuf: Dmabuf,
@@ -31,29 +31,200 @@ pub(crate) struct GbmBufferSlot {
 	pub(super) consumed: Arc<AtomicBool>,
 	/// Last composition into this slot, for idle release.
 	pub(super) last_used: std::time::Instant,
+	/// The render this buffer last received, for damage tracking; `None` while
+	/// its contents are undefined.
+	pub(super) last_render: Option<usize>,
 }
 
-/// Allocate one capture slot. Every slot is checked: the encoders must import
-/// what GLES renders into.
-pub(super) fn allocate_capture_slot(
-	allocator: &mut GbmAllocator<std::fs::File>,
-	importable: &crate::gpu::ImportableModifiers,
-	(width, height): (u32, u32),
-	fourcc: Fourcc,
-	modifiers: &[Modifier],
-) -> Result<GbmBufferSlot, String> {
-	let buffer = allocator
-		.create_buffer(width, height, fourcc, modifiers)
-		.map_err(|error| format!("failed to allocate a {width}x{height} GBM capture buffer: {error}"))?;
-	let dmabuf = buffer
-		.export()
-		.map_err(|error| format!("failed to export a GBM capture buffer: {error}"))?;
-	require_importable(importable, &dmabuf)?;
-	Ok(GbmBufferSlot {
-		dmabuf,
-		consumed: Arc::new(AtomicBool::new(true)),
-		last_used: std::time::Instant::now(),
-	})
+/// The GBM buffers of composited captures, and the formats they may have.
+pub(super) struct CaptureBuffers {
+	allocator: GbmAllocator<std::fs::File>,
+	formats: RenderFormats,
+	size: (u32, u32),
+	format: RenderFormat,
+	/// Slots at fixed indices, `None` until composition needs the slot.
+	pub(super) slots: [Option<GbmBufferSlot>; BUFFER_POOL_SIZE],
+	/// Slots replaced by a live mode change. They remain alive until the encoder
+	/// releases every exported DMA-BUF from the old stream epoch.
+	retired: Vec<Vec<GbmBufferSlot>>,
+	/// The last allocation failed; logged once per failure run.
+	allocation_failed: bool,
+	/// Renders so far, the clock of [`GbmBufferSlot::last_render`].
+	renders: usize,
+}
+
+impl CaptureBuffers {
+	/// Allocates one slot, which proves that the encoders import the format.
+	pub(super) fn new(
+		allocator: GbmAllocator<std::fs::File>,
+		formats: RenderFormats,
+		size: (u32, u32),
+		hdr: bool,
+	) -> Result<Self, String> {
+		let format = formats.of(hdr)?;
+		tracing::debug!(
+			"Selected render format: {:?} with {} modifier(s)",
+			format.0,
+			format.1.len()
+		);
+		let mut buffers = Self {
+			allocator,
+			formats,
+			size,
+			format,
+			slots: [const { None }; BUFFER_POOL_SIZE],
+			retired: Vec::new(),
+			allocation_failed: false,
+			renders: 0,
+		};
+		buffers.slots[0] = Some(buffers.allocate(size, &buffers.format.clone())?);
+		Ok(buffers)
+	}
+
+	/// Switch to another output mode. Returns whether the buffers changed.
+	///
+	/// One slot proves the new mode is importable before it is applied;
+	/// composition allocates the others when it needs them.
+	pub(super) fn reconfigure(&mut self, size: (u32, u32), hdr: bool) -> Result<bool, String> {
+		let format = self.formats.of(hdr)?;
+		if self.size == size && self.format.0 == format.0 {
+			return Ok(false);
+		}
+		let first = self.allocate(size, &format)?;
+		let retired = std::mem::take(&mut self.slots);
+		let retired: Vec<_> = retired.into_iter().flatten().collect();
+		if !retired.is_empty() {
+			self.retired.push(retired);
+		}
+		self.slots[0] = Some(first);
+		self.size = size;
+		self.format = format;
+		Ok(true)
+	}
+
+	/// Whether the encoders can read the client buffer `dmabuf` in place.
+	pub(super) fn importable(&self, dmabuf: &Dmabuf) -> bool {
+		dmabuf_is_importable(&self.formats.importable, dmabuf)
+	}
+
+	/// Every slot is checked: the encoders must import what GLES renders into.
+	fn allocate(
+		&mut self,
+		(width, height): (u32, u32),
+		(fourcc, modifiers): &RenderFormat,
+	) -> Result<GbmBufferSlot, String> {
+		let buffer = self
+			.allocator
+			.create_buffer(width, height, *fourcc, modifiers)
+			.map_err(|error| format!("failed to allocate a {width}x{height} GBM capture buffer: {error}"))?;
+		let dmabuf = buffer
+			.export()
+			.map_err(|error| format!("failed to export a GBM capture buffer: {error}"))?;
+		require_importable(&self.formats.importable, &dmabuf)?;
+		Ok(GbmBufferSlot {
+			dmabuf,
+			consumed: Arc::new(AtomicBool::new(true)),
+			last_used: std::time::Instant::now(),
+			last_render: None,
+		})
+	}
+
+	/// The lowest free capture slot, allocating one if every allocated slot is
+	/// still read by the encoder. Reusing the lowest slot keeps damage-tracked
+	/// redraws small and lets the others fall idle and be released.
+	///
+	/// The slot is marked in use, until the encoder has read it.
+	pub(super) fn acquire(&mut self) -> Option<usize> {
+		let idx = self
+			.slots
+			.iter()
+			.position(|slot| slot.as_ref().is_some_and(|slot| slot.consumed.load(Ordering::Acquire)))
+			.or_else(|| self.allocate_free_slot())?;
+		let slot = self.slots[idx].as_mut().expect("a free capture slot");
+		slot.consumed.store(false, Ordering::Release);
+		slot.last_used = std::time::Instant::now();
+		Some(idx)
+	}
+
+	fn allocate_free_slot(&mut self) -> Option<usize> {
+		let Some(idx) = self.slots.iter().position(Option::is_none) else {
+			tracing::trace!("Every capture buffer is still in use by the encoder, skipping frame");
+			return None;
+		};
+		match self.allocate(self.size, &self.format.clone()) {
+			Ok(slot) => {
+				tracing::debug!(slot = idx, "Allocated a GBM capture buffer");
+				self.slots[idx] = Some(slot);
+				self.allocation_failed = false;
+				Some(idx)
+			},
+			Err(error) => {
+				if !std::mem::replace(&mut self.allocation_failed, true) {
+					tracing::warn!(%error, "Skipping composited captures until a capture buffer can be allocated");
+				}
+				None
+			},
+		}
+	}
+
+	/// A slot's age for partial damage tracking: the renders since its last one,
+	/// or 0 (a full redraw) while its contents are undefined.
+	pub(super) fn age(&self, idx: usize) -> usize {
+		self.slots[idx]
+			.as_ref()
+			.and_then(|slot| slot.last_render)
+			.map_or(0, |last| self.renders - last)
+	}
+
+	/// Slot `idx` received a render.
+	pub(super) fn rendered(&mut self, idx: usize) {
+		if let Some(slot) = self.slots[idx].as_mut() {
+			slot.last_render = Some(self.renders);
+		}
+		self.renders += 1;
+	}
+
+	/// Redraw every slot completely the next time it is used.
+	pub(super) fn invalidate_contents(&mut self) {
+		for slot in self.slots.iter_mut().flatten() {
+			slot.last_render = None;
+		}
+	}
+
+	/// Drop retired slots the encoder has released, and capture slots unused for
+	/// [`CAPTURE_SLOT_IDLE`]. Frames already exported from a slot hold their own
+	/// reference to its DMA-BUF. Returns whether an idle slot was released.
+	pub(super) fn release_unused(&mut self) -> bool {
+		self.retired
+			.retain(|pool| !pool.iter().all(|slot| slot.consumed.load(Ordering::Acquire)));
+		let now = std::time::Instant::now();
+		let mut released = false;
+		for (idx, entry) in self.slots.iter_mut().enumerate() {
+			if entry.as_ref().is_some_and(|slot| {
+				slot.consumed.load(Ordering::Acquire) && now.duration_since(slot.last_used) >= CAPTURE_SLOT_IDLE
+			}) {
+				*entry = None;
+				released = true;
+				tracing::debug!(slot = idx, "Released an idle GBM capture buffer");
+			}
+		}
+		released
+	}
+
+	/// Allocated slots, and how many of them the encoder still reads.
+	pub(super) fn usage(&self) -> (usize, usize) {
+		let allocated = self.slots.iter().flatten();
+		let busy = allocated.clone().filter(|slot| !slot.consumed.load(Ordering::Acquire));
+		(allocated.count(), busy.count())
+	}
+
+	pub(super) fn format(&self) -> Fourcc {
+		self.format.0
+	}
+
+	pub(super) fn retired_pools(&self) -> usize {
+		self.retired.len()
+	}
 }
 
 /// A client buffer kept until the encoder's GPU reads finished.
@@ -112,7 +283,7 @@ fn directly_exportable(
 /// Whether `dmabuf` matches an importable `(fourcc, modifier, plane_count)`
 /// entry and (for multi-plane modifiers such as AMD DCC) backs every plane
 /// with the same underlying DMA-BUF memory object.
-pub(super) fn dmabuf_is_importable(importable: &crate::gpu::ImportableModifiers, dmabuf: &Dmabuf) -> bool {
+fn dmabuf_is_importable(importable: &crate::gpu::ImportableModifiers, dmabuf: &Dmabuf) -> bool {
 	let format = dmabuf.format();
 	let Some(expected_planes) = importable.plane_count(format.code as u32, format.modifier.into()) else {
 		return false;
@@ -144,62 +315,6 @@ fn require_importable(importable: &crate::gpu::ImportableModifiers, dmabuf: &Dma
 		));
 	}
 	Ok(())
-}
-
-impl MoonshineCompositor {
-	/// The lowest free capture slot, allocating one if every allocated slot is
-	/// still read by the encoder. Reusing the lowest slot keeps damage-tracked
-	/// redraws small and lets the others fall idle and be released.
-	pub(super) fn acquire_capture_slot(&mut self) -> Option<usize> {
-		if let Some(idx) = self
-			.buffer_pool
-			.iter()
-			.position(|slot| slot.as_ref().is_some_and(|slot| slot.consumed.load(Ordering::Acquire)))
-		{
-			return Some(idx);
-		}
-		let Some(idx) = self.buffer_pool.iter().position(Option::is_none) else {
-			tracing::trace!("Every capture buffer is still in use by the encoder, skipping frame");
-			return None;
-		};
-		match allocate_capture_slot(
-			&mut self.allocator,
-			&self.importable,
-			(self.width, self.height),
-			self.render_fourcc,
-			&self.render_modifiers,
-		) {
-			Ok(slot) => {
-				tracing::debug!(slot = idx, "Allocated a GBM capture buffer");
-				self.buffer_pool[idx] = Some(slot);
-				self.buffer_last_rendered_at[idx] = None;
-				self.capture_slot_failed = false;
-				Some(idx)
-			},
-			Err(error) => {
-				if !std::mem::replace(&mut self.capture_slot_failed, true) {
-					tracing::warn!(%error, "Skipping composited captures until a capture buffer can be allocated");
-				}
-				None
-			},
-		}
-	}
-
-	/// Free capture slots unused for [`CAPTURE_SLOT_IDLE`]. Frames already
-	/// exported from a slot hold their own reference to its DMA-BUF.
-	pub(super) fn release_idle_capture_slots(&mut self) {
-		let now = std::time::Instant::now();
-		for (idx, entry) in self.buffer_pool.iter_mut().enumerate() {
-			if entry.as_ref().is_some_and(|slot| {
-				slot.consumed.load(Ordering::Acquire) && now.duration_since(slot.last_used) >= CAPTURE_SLOT_IDLE
-			}) {
-				*entry = None;
-				self.buffer_last_rendered_at[idx] = None;
-				self.gles_cache_stale = true;
-				tracing::debug!(slot = idx, "Released an idle GBM capture buffer");
-			}
-		}
-	}
 }
 
 #[cfg(test)]

@@ -13,11 +13,11 @@ use smithay::desktop::WindowSurfaceType;
 use smithay::input::SeatHandler;
 use smithay::input::keyboard::{FilterResult, KeyboardHandle, KeyboardSource, Keycode};
 use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent};
-use smithay::input::tablet::TabletSeatTrait;
 use smithay::input::tablet::tool::{
 	AxisFrame as TabletAxisFrame, ButtonEvent as TabletButtonEvent, DownEvent as TabletDownEvent,
 	MotionEvent as TabletMotionEvent, ProximityInEvent, ProximityOutEvent, TabletToolHandle, UpEvent as TabletUpEvent,
 };
+use smithay::input::tablet::{TabletDescriptor, TabletSeatTrait};
 use smithay::input::touch::{DownEvent as TouchDownEvent, MotionEvent as TouchMotionEvent, UpEvent as TouchUpEvent};
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint};
@@ -38,6 +38,29 @@ enum HeldInput {
 enum InputSource {
 	Remote,
 	Sandbox(u64),
+}
+
+/// The virtual pen tablet.
+pub(super) struct PenState {
+	pub(super) tablet: TabletDescriptor,
+	/// The tool in proximity, as the client numbers tool kinds.
+	tool: Option<u8>,
+	/// The client's last button mask.
+	buttons: u8,
+}
+
+impl PenState {
+	pub(super) fn new() -> Self {
+		Self {
+			tablet: TabletDescriptor {
+				name: "Moonlight Pen".to_owned(),
+				usb_id: None,
+				syspath: None,
+			},
+			tool: None,
+			buttons: 0,
+		}
+	}
 }
 
 #[derive(Default)]
@@ -697,8 +720,8 @@ fn get_pen_tool(state: &mut MoonshineCompositor, tool_kind: u8) -> TabletToolHan
 }
 
 fn release_pen(state: &mut MoonshineCompositor, time: InputTime) {
-	let Some(tool_kind) = state.active_pen_tool_kind.take() else {
-		state.pen_buttons = 0;
+	let Some(tool_kind) = state.pen.tool.take() else {
+		state.pen.buttons = 0;
 		return;
 	};
 
@@ -712,7 +735,7 @@ fn release_pen(state: &mut MoonshineCompositor, time: InputTime) {
 			},
 		);
 	}
-	state.pen_buttons = 0;
+	state.pen.buttons = 0;
 }
 
 fn sync_pen_buttons(
@@ -763,30 +786,27 @@ fn process_pen_input(
 	}
 
 	if event.event_kind == POINTER_EVENT_BUTTON_ONLY {
-		if let Some(tool_kind) = state.active_pen_tool_kind {
+		if let Some(tool_kind) = state.pen.tool {
 			let tool = get_pen_tool(state, tool_kind);
-			sync_pen_buttons(state, &tool, state.pen_buttons, event.buttons, time);
-			state.pen_buttons = event.buttons;
+			sync_pen_buttons(state, &tool, state.pen.buttons, event.buttons, time);
+			state.pen.buttons = event.buttons;
 		}
 		return;
 	}
 
-	if state
-		.active_pen_tool_kind
-		.is_some_and(|active| active != event.tool_kind)
-	{
+	if state.pen.tool.is_some_and(|active| active != event.tool_kind) {
 		release_pen(state, time);
 	}
 
 	let tool = get_pen_tool(state, event.tool_kind);
-	let Some(tablet) = state.seat.tablet_seat().get_tablet(&state.pen_tablet_descriptor) else {
+	let Some(tablet) = state.seat.tablet_seat().get_tablet(&state.pen.tablet) else {
 		return;
 	};
 	let location = normalized_pointer_location(state, event.x, event.y);
 	let focus = find_surface_at(state, location);
 	state.cursor_position = location;
 
-	if state.active_pen_tool_kind.is_none() {
+	if state.pen.tool.is_none() {
 		if focus.is_none() {
 			return;
 		}
@@ -801,7 +821,7 @@ fn process_pen_input(
 				time,
 			},
 		);
-		state.active_pen_tool_kind = Some(event.tool_kind);
+		state.pen.tool = Some(event.tool_kind);
 	}
 
 	let value = event.pressure_or_distance.clamp(0.0, 1.0) as f64;
@@ -820,8 +840,8 @@ fn process_pen_input(
 	tool.axis(state, axis);
 
 	tool.motion(state, focus, &TabletMotionEvent { location, serial, time });
-	sync_pen_buttons(state, &tool, state.pen_buttons, event.buttons, time);
-	state.pen_buttons = event.buttons;
+	sync_pen_buttons(state, &tool, state.pen.buttons, event.buttons, time);
+	state.pen.buttons = event.buttons;
 
 	match event.event_kind {
 		POINTER_EVENT_DOWN | POINTER_EVENT_MOVE => {
@@ -872,7 +892,7 @@ fn clamp_cursor(state: &mut MoonshineCompositor) {
 
 	// Expand bounds to include the override window's geometry if active.
 	// This allows the cursor to move within the dropdown area.
-	if let Some(ref override_win) = state.override_window
+	if let Some(ref override_win) = state.focus.override_window
 		&& let Some(geo) = state.space.element_geometry(override_win)
 	{
 		let override_min_x = geo.loc.x as f64;
@@ -914,8 +934,8 @@ fn find_surface_at(
 	// Input state is independent of which buffer supplies the video frame.
 	// Interactive Steam focus takes precedence over dropdown routing.
 	for (window, focus_fallback) in [
-		(state.input_focus_window.as_ref(), true),
-		(state.override_window.as_ref(), false),
+		(state.focus.input.as_ref(), true),
+		(state.focus.override_window.as_ref(), false),
 	]
 	.into_iter()
 	.filter_map(|(window, fallback)| window.map(|window| (window, fallback)))

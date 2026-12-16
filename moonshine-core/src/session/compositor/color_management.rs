@@ -188,8 +188,7 @@ pub(crate) struct IccCreatorData;
 
 /// User data for `wp_color_representation_surface_v1`.
 pub(crate) struct ColorRepresentationSurfaceData {
-	#[allow(dead_code)]
-	pub surface: WlSurface,
+	pub _surface: WlSurface,
 }
 
 // ---------------------------------------------------------------------------
@@ -1194,7 +1193,7 @@ impl Dispatch<wp_color_representation_manager_v1::WpColorRepresentationManagerV1
 			wp_color_representation_manager_v1::Request::Destroy => {},
 
 			wp_color_representation_manager_v1::Request::GetSurface { id, surface } => {
-				data_init.init(id, ColorRepresentationSurfaceData { surface });
+				data_init.init(id, ColorRepresentationSurfaceData { _surface: surface });
 			},
 
 			_ => {},

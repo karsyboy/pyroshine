@@ -51,7 +51,7 @@ impl XWaylandShellHandler for MoonshineCompositor {
 		// surface_associated handler.
 		//
 		// Only do this if the surface belongs to the currently focused window.
-		let focused_id = self.focused_x11_window;
+		let focused_id = self.focus.x11_window;
 		if let Some(focused_id) = focused_id {
 			if surface.window_id() != focused_id {
 				return;
@@ -89,7 +89,7 @@ impl XWaylandShellHandler for MoonshineCompositor {
 				// gamescope's sync_x11_focus().  This generates a direct FocusIn
 				// event that Wine translates to WM_ACTIVATE, triggering audio
 				// and cursor initialisation without requiring a click.
-				if let Some(ref x11_focus) = self.x11_focus {
+				if let Some(ref x11_focus) = self.x11.focus {
 					x11_focus.set_input_focus(focused_id);
 				}
 
@@ -129,14 +129,14 @@ impl XWaylandShellHandler for MoonshineCompositor {
 
 impl XwmHandler for MoonshineCompositor {
 	fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
-		self.xwm.as_mut().expect("XWayland WM not initialized")
+		self.x11.wm.as_mut().expect("XWayland WM not initialized")
 	}
 
 	fn disconnected(&mut self, _xwm: XwmId) {
 		// Smithay's X11 event source has seen the WM connection close and is
 		// removing itself; session teardown waits for this before dropping
 		// the WM (see `terminate_xwayland`).
-		self.xwm_disconnected = true;
+		self.x11.wm_disconnected = true;
 		tracing::debug!("X11 window manager connection closed");
 	}
 
@@ -145,13 +145,13 @@ impl XwmHandler for MoonshineCompositor {
 			property,
 			smithay::xwayland::xwm::WmWindowProperty::Title | smithay::xwayland::xwm::WmWindowProperty::Class
 		) {
-			if self.focused_window.as_ref().and_then(Window::x11_surface) == Some(&window) {
+			if self.focus.window.as_ref().and_then(Window::x11_surface) == Some(&window) {
 				self.refresh_foreground_application();
 			}
 			return;
 		}
 		if let smithay::xwayland::xwm::WmWindowProperty::Other(atom) = property
-			&& self.x11_focus.as_ref().is_some_and(|xf| xf.is_app_id_property(atom))
+			&& self.x11.focus.as_ref().is_some_and(|xf| xf.is_app_id_property(atom))
 		{
 			if let Some(elem) = self.find_window_by_x11_surface(&window) {
 				let refreshed = self.x11_surface_metadata(&window);
@@ -171,7 +171,7 @@ impl XwmHandler for MoonshineCompositor {
 		// notifications through either, so both refresh the cached state.
 		let overlay_atom = match property {
 			smithay::xwayland::xwm::WmWindowProperty::Other(atom)
-				if self.x11_focus.as_ref().is_some_and(|xf| xf.is_overlay_property(atom)) =>
+				if self.x11.focus.as_ref().is_some_and(|xf| xf.is_overlay_property(atom)) =>
 			{
 				Some(Some(atom))
 			},
@@ -191,7 +191,8 @@ impl XwmHandler for MoonshineCompositor {
 					)
 				});
 				let external = self
-					.x11_focus
+					.x11
+					.focus
 					.as_ref()
 					.filter(|xf| atom.is_some_and(|atom| xf.is_external_overlay_property(atom)))
 					.map(|xf| xf.is_gamescope_external_overlay(window_id));
@@ -392,7 +393,7 @@ impl XwmHandler for MoonshineCompositor {
 			meta.damage_sequence = self.damage_sequence_counter;
 			// If this is a game window being mapped, check if it should
 			// take focus from the current focused window.
-			if let Some(focused_id) = self.focused_x11_window {
+			if let Some(focused_id) = self.focus.x11_window {
 				// Only trigger focus dirty if this game window has a higher
 				// damage sequence than the focused window, indicating it's
 				// "newer" and should potentially take focus.
@@ -402,7 +403,7 @@ impl XwmHandler for MoonshineCompositor {
 					.find(|m| m.x11_window_id == Some(focused_id))
 					&& meta.damage_sequence > focused_meta.damage_sequence
 				{
-					self.focus_state.mark_dirty();
+					self.focus.state.mark_dirty();
 				}
 			}
 		} else {
@@ -528,7 +529,7 @@ impl XwmHandler for MoonshineCompositor {
 		// and focus ranking. `apply_focus` marks it Normal again when it
 		// becomes the focus or regains keyboard focus, and Wine restores it.
 		tracing::debug!(target: "focus", window_id = window.window_id(), "WM_CHANGE_STATE iconic acknowledged");
-		if let Some(x11_focus) = &self.x11_focus {
+		if let Some(x11_focus) = &self.x11.focus {
 			x11_focus.set_wm_state_iconic(window.window_id());
 			x11_focus.flush();
 			self.iconic_windows.insert(window.window_id());

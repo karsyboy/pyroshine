@@ -484,34 +484,6 @@ pub(crate) fn win_treat_as_per_window(
 	}
 }
 
-/// Reserved bit marking a non-Steam window key. Gamescope:
-/// `k_ulNonSteamWindowBit`.
-const NON_STEAM_WINDOW_BIT: u64 = 1 << 63;
-/// Reserved bit used by the Steam bootstrapper key. Gamescope: `k_ulReservedBit`.
-const RESERVED_BIT: u64 = 1 << 62;
-
-/// The virtual connector key for a window under the given strategy.
-/// Gamescope: `steamcompmgr_win_t::GetVirtualConnectorKey()`.
-pub(crate) fn virtual_connector_key(
-	meta: &WindowMetadata,
-	strategy: crate::session::compositor::VirtualConnectorStrategy,
-) -> u64 {
-	use crate::session::compositor::VirtualConnectorStrategy;
-	match strategy {
-		VirtualConnectorStrategy::SingleApplication | VirtualConnectorStrategy::SteamControlled => 0,
-		VirtualConnectorStrategy::PerAppId => {
-			if meta.steam_legacy_big_picture {
-				1 | RESERVED_BIT
-			} else if meta.app_id != 0 {
-				meta.app_id as u64
-			} else {
-				NON_STEAM_WINDOW_BIT | meta.map_sequence
-			}
-		},
-		VirtualConnectorStrategy::PerWindow => meta.map_sequence,
-	}
-}
-
 /// Returns `true` if two windows belong to the same app (by app id or Steam
 /// game id).
 pub(crate) fn windows_share_app(a: &WindowMetadata, b: &WindowMetadata) -> bool {
@@ -1498,8 +1470,5 @@ mod tests {
 			&m,
 			VirtualConnectorStrategy::SingleApplication
 		));
-		assert_eq!(virtual_connector_key(&m, VirtualConnectorStrategy::PerWindow), 7);
-		assert_eq!(virtual_connector_key(&m, VirtualConnectorStrategy::SteamControlled), 0);
-		assert_eq!(virtual_connector_key(&m, VirtualConnectorStrategy::PerAppId), 12345);
 	}
 }

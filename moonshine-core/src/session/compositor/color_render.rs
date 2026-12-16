@@ -41,7 +41,7 @@ mod tests {
 	#[test]
 	#[ignore = "needs an EGL-capable GPU render node"]
 	fn native_color_draw_preserves_pq_and_scales_linear_light() {
-		let path = super::super::event_loop::find_render_node(&None).unwrap();
+		let path = crate::healthcheck::find_render_node(&None).unwrap();
 		let fd = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
 		let device = smithay::backend::allocator::gbm::GbmDevice::new(fd).unwrap();
 		// SAFETY: the EGL display owns its GBM device and outlives the renderer.

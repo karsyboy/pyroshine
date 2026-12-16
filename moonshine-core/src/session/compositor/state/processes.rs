@@ -1,6 +1,50 @@
 //! Starts and stops XWayland and the processes of the session.
 
+use std::sync::mpsc;
+
+use smithay::reexports::calloop::RegistrationToken;
+use smithay::reexports::wayland_server::Client;
+use smithay::xwayland::X11Wm;
+
 use super::MoonshineCompositor;
+use crate::session::compositor::CompositorReady;
+use crate::session::compositor::x11_focus::X11Focus;
+use crate::session::compositor::xwayland_process::OwnedChild;
+
+/// The session's XWayland server and the compositor's connections to it.
+pub(crate) struct XWaylandSession {
+	pub wm: Option<X11Wm>,
+	/// Set by `XwmHandler::disconnected` once Smithay's X11 event source has
+	/// observed the WM connection close (XWayland exited) and removed itself.
+	pub(in crate::session::compositor) wm_disconnected: bool,
+	/// Process, Wayland client and event source. Full teardown terminates them
+	/// explicitly; see [`MoonshineCompositor::terminate_xwayland`].
+	pub(in crate::session::compositor) process: Option<OwnedChild>,
+	client: Option<Client>,
+	source: Option<RegistrationToken>,
+	/// Tells the session thread the display number once XWayland is ready.
+	ready_tx: Option<mpsc::SyncSender<CompositorReady>>,
+	/// Connection for reading root window properties, used for Steam's focus
+	/// control properties.
+	pub focus: Option<X11Focus>,
+	/// The root-window `PropertyNotify` source that watches those properties.
+	focus_source: Option<RegistrationToken>,
+}
+
+impl XWaylandSession {
+	pub(super) fn new(ready_tx: mpsc::SyncSender<CompositorReady>) -> Self {
+		Self {
+			wm: None,
+			wm_disconnected: false,
+			process: None,
+			client: None,
+			source: None,
+			ready_tx: Some(ready_tx),
+			focus: None,
+			focus_source: None,
+		}
+	}
+}
 
 impl MoonshineCompositor {
 	/// Start the XWayland server so X11 applications can connect.
@@ -53,9 +97,7 @@ impl MoonshineCompositor {
 				return;
 			},
 		};
-		self.xwayland_process = match children_before.and_then(|before| {
-			crate::session::compositor::xwayland_process::OwnedChild::adopt_new_child(&before, "Xwayland")
-		}) {
+		self.x11.process = match children_before.and_then(|before| OwnedChild::adopt_new_child(&before, "Xwayland")) {
 			Ok(process) => Some(process),
 			Err(error) => {
 				// Teardown still closes every connection; it just cannot bound
@@ -64,10 +106,10 @@ impl MoonshineCompositor {
 				None
 			},
 		};
-		self.xwayland_client = Some(client.clone());
+		self.x11.client = Some(client.clone());
 		tracing::debug!(
 			display_number = xwayland.display_number(),
-			pid = self.xwayland_process.as_ref().map(|process| process.pid()),
+			pid = self.x11.process.as_ref().map(|process| process.pid()),
 			"XWayland process spawned, waiting for readiness."
 		);
 
@@ -91,19 +133,18 @@ impl MoonshineCompositor {
 
 					tracing::debug!(display_number, "XWayland ready.");
 
-					data.xwm = Some(wm);
-					data.xdisplay = Some(display_number);
+					data.x11.wm = Some(wm);
 
 					// Open an X11 connection to the XWayland display for
 					// reading root window properties (Steam focus control).
-					if data.x11_focus.is_none() {
-						data.x11_focus = crate::session::compositor::x11_focus::X11Focus::open(display_number);
+					if data.x11.focus.is_none() {
+						data.x11.focus = X11Focus::open(display_number);
 						data.watch_steam_focus_control();
 					}
 
 					// Notify the session thread that XWayland is ready.
-					if let Some(tx) = data.xdisplay_tx.take() {
-						let _ = tx.send(crate::session::compositor::CompositorReady {
+					if let Some(tx) = data.x11.ready_tx.take() {
+						let _ = tx.send(CompositorReady {
 							display: crate::session::capture::ApplicationDisplay {
 								xdisplay: display_number,
 								wayland_display: data.wayland_display.clone(),
@@ -118,7 +159,7 @@ impl MoonshineCompositor {
 			});
 
 		match ret {
-			Ok(token) => self.xwayland_token = Some(token),
+			Ok(token) => self.x11.source = Some(token),
 			Err(e) => tracing::error!("Failed to insert XWayland source into event loop: {e}"),
 		}
 	}
@@ -133,7 +174,7 @@ impl MoonshineCompositor {
 	/// exactly once — while the Steam UI is still legitimately in front — and
 	/// focus never moves to the game.
 	fn watch_steam_focus_control(&mut self) {
-		let Some(x11_focus) = self.x11_focus.as_ref() else {
+		let Some(x11_focus) = self.x11.focus.as_ref() else {
 			return;
 		};
 		if !x11_focus.watch_focus_control() {
@@ -152,7 +193,8 @@ impl MoonshineCompositor {
 		let source = calloop::generic::Generic::new(borrowed, calloop::Interest::READ, calloop::Mode::Level);
 		match self.handle.insert_source(source, |_, _, state: &mut Self| {
 			let events = state
-				.x11_focus
+				.x11
+				.focus
 				.as_ref()
 				.map(|x11_focus| x11_focus.drain_events())
 				.unwrap_or_default();
@@ -168,7 +210,7 @@ impl MoonshineCompositor {
 			Ok(calloop::PostAction::Continue)
 		}) {
 			Ok(token) => {
-				self.x11_focus_token = Some(token);
+				self.x11.focus_source = Some(token);
 				tracing::debug!(target: "focus", fd, "Watching root window for Steam focus control changes");
 			},
 			Err(e) => {
@@ -184,7 +226,7 @@ impl MoonshineCompositor {
 	/// source dispatches into it until it observes the WM connection close in
 	/// [`Self::terminate_xwayland`].
 	pub fn shutdown_session_processes(&mut self) {
-		self.gpu_timer.destroy(&mut self.renderer);
+		self.stats.gpu_timer.destroy(&mut self.renderer);
 		if let Some(token) = self.wayland_socket_token.take() {
 			self.handle.remove(token);
 			tracing::debug!(wayland_display = %self.wayland_display, "Removed Wayland listening socket source");
@@ -193,14 +235,14 @@ impl MoonshineCompositor {
 		// Remove the root-window PropertyNotify source before the connection
 		// goes away: its fd is borrowed from `x11_focus`, so closing the
 		// display first would leave a stale fd registered with the event loop.
-		if let Some(token) = self.x11_focus_token.take() {
+		if let Some(token) = self.x11.focus_source.take() {
 			self.handle.remove(token);
 			tracing::debug!(target: "focus", "Removed X11 focus control source");
 		}
 
 		// Clear the X11 focus control connection so reevaluate_focus
 		// can't read from a dead X11 display during cleanup.
-		if self.x11_focus.take().is_some() {
+		if self.x11.focus.take().is_some() {
 			tracing::debug!("Cleared X11 focus control connection");
 		}
 	}
@@ -230,7 +272,7 @@ impl MoonshineCompositor {
 		const EXIT_AFTER_KILL: std::time::Duration = std::time::Duration::from_secs(1);
 		const XWM_DRAIN: std::time::Duration = std::time::Duration::from_secs(1);
 
-		if let Some(client) = self.xwayland_client.take() {
+		if let Some(client) = self.x11.client.take() {
 			self.display_handle.backend_handle().kill_client(
 				client.id(),
 				smithay::reexports::wayland_server::backend::DisconnectReason::ConnectionClosed,
@@ -240,7 +282,7 @@ impl MoonshineCompositor {
 			close_client(self, client.id());
 		}
 
-		let result = match self.xwayland_process.as_ref() {
+		let result = match self.x11.process.as_ref() {
 			Some(process) => match process.terminate(EXIT_GRACE, EXIT_AFTER_KILL) {
 				Ok(crate::session::compositor::xwayland_process::Termination::Exited) => {
 					tracing::debug!(pid = process.pid(), "XWayland exited");
@@ -262,9 +304,9 @@ impl MoonshineCompositor {
 		// thread exits and its channel source reports `Closed` and removes
 		// itself, breaking its loop-handle cycle. Keep the WM alive until then;
 		// queued X11 events are still dispatched into it.
-		if result.is_ok() && self.xwm.is_some() {
+		if result.is_ok() && self.x11.wm.is_some() {
 			let deadline = std::time::Instant::now() + XWM_DRAIN;
-			while !self.xwm_disconnected {
+			while !self.x11.wm_disconnected {
 				let remaining = deadline.saturating_duration_since(std::time::Instant::now());
 				if remaining.is_zero() {
 					tracing::warn!("X11 window manager connection did not report closure");
@@ -273,16 +315,16 @@ impl MoonshineCompositor {
 				dispatch_loop(self, remaining.min(std::time::Duration::from_millis(50)));
 			}
 		}
-		if self.xwm.take().is_some() {
+		if self.x11.wm.take().is_some() {
 			tracing::debug!("Dropped X11 window manager");
 		}
 		// Drops Smithay's `XWayland`, releasing the X11 display lock file and
 		// listening sockets with it.
-		if let Some(token) = self.xwayland_token.take() {
+		if let Some(token) = self.x11.source.take() {
 			self.handle.remove(token);
 		}
 		if result.is_ok() {
-			self.xwayland_process = None;
+			self.x11.process = None;
 		}
 		result
 	}

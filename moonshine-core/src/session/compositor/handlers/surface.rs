@@ -179,7 +179,7 @@ impl CompositorHandler for MoonshineCompositor {
 
 		// Mark the screen as dirty so the next timer tick renders and sends a frame.
 		self.screen_dirty = true;
-		self.commit_generation = self.commit_generation.wrapping_add(1);
+		self.pacing.commit_generation = self.pacing.commit_generation.wrapping_add(1);
 		// Commits are applied once their buffer is readable (`latch_when_ready`),
 		// so this is the moment new content became presentable. Only a new (or
 		// removed) buffer is new content: frame-callback-only or subsurface
@@ -189,7 +189,7 @@ impl CompositorHandler for MoonshineCompositor {
 		}
 		// The application's frames may arrive on a desynchronized subsurface
 		// (Wine's swapchain) rather than on the shell surface itself.
-		if let Some(focus) = self.focused_window.as_ref().and_then(|window| window.wl_surface())
+		if let Some(focus) = self.focus.window.as_ref().and_then(|window| window.wl_surface())
 			&& (&*focus == surface
 				|| (!is_sync_subsurface(surface) && smithay::wayland::compositor::get_parent(surface).is_some() && {
 					let mut root = surface.clone();
@@ -261,7 +261,7 @@ impl CompositorHandler for MoonshineCompositor {
 				if self.space.element_location(&window) != Some(location) {
 					self.space.map_element(window.clone(), location, false);
 					self.overlay_dirty = true;
-					self.focus_state.mark_dirty();
+					self.focus.state.mark_dirty();
 				}
 			}
 
@@ -279,7 +279,7 @@ impl CompositorHandler for MoonshineCompositor {
 				// the present can switch to it.
 				if meta.outdated_interactive_focus {
 					meta.outdated_interactive_focus = false;
-					self.focus_state.mark_dirty();
+					self.focus.state.mark_dirty();
 				}
 			}
 		}
@@ -329,7 +329,7 @@ impl DmabufHandler for MoonshineCompositor {
 		tracing::debug!(
 			client_fourcc = format!("0x{:08X} ({:?})", format.code as u32, format.code),
 			num_planes = dmabuf.num_planes(),
-			render_fourcc = format!("0x{:08X} ({:?})", self.render_fourcc as u32, self.render_fourcc),
+			render_format = ?self.capture_format(),
 			"Client DMA-BUF import"
 		);
 		if self.renderer.import_dmabuf(&dmabuf, None).is_ok() {

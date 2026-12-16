@@ -4,21 +4,76 @@ use crate::session::capture::frame::{ExportedFrame, FrameColorSpace};
 use crate::session::compositor::capture::DirectReject;
 use smithay::backend::allocator::Buffer;
 use smithay::backend::renderer::BufferType;
+use smithay::backend::renderer::utils::Buffer as ClientBuffer;
 use smithay::desktop::utils::{OutputPresentationFeedback, take_presentation_feedback_surface_tree};
 use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Monotonic, Point};
+use smithay::utils::{Logical, Point, Size};
 use smithay::wayland::compositor;
-use smithay::wayland::dmabuf::{self};
+use smithay::wayland::dmabuf;
 use smithay::wayland::seat::WaylandFocus;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::MoonshineCompositor;
-use super::buffers::{HeldBuffer, dmabuf_is_importable};
+use super::buffers::{BUFFER_POOL_SIZE, HeldBuffer};
 use super::output_scale::{renderer_view, surface_origin};
-use super::pacing::capture_source_time;
-use super::presentation::presentation_refresh;
+use crate::session::compositor::admission::{CaptureCredit, CaptureSendError, OverlayCaps};
+use crate::session::compositor::capture::{SceneExtras, TreeLayer};
+use crate::session::compositor::color_management::{ColorManagementState, ImageDescription};
+use crate::session::compositor::frame::{CaptureOrigin, CapturePath, FrameOverlays, HdrMetadata};
+use crate::session::compositor::scaling::UpscaleScaler;
+use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::input::pointer::CursorImageStatus;
+use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
+use std::time::Instant;
+
+/// Client buffers the encoder reads in place.
+pub(super) struct ScanoutBuffers {
+	/// Client buffers held alive until the encoder signals their flag: the
+	/// `wl_buffer`'s id (for `indices` cleanup) and the cloned Smithay `Buffer`
+	/// that keeps it from being released.
+	pub(super) held: Vec<(Arc<AtomicBool>, ObjectId, ClientBuffer)>,
+	/// Recycled completion flags.
+	pub(super) free_flags: Vec<Arc<AtomicBool>>,
+	/// Stable buffer index per `wl_buffer`. Keying by ObjectId is robust against
+	/// protocols that re-duplicate fds per commit (e.g. a Wayland client via
+	/// vkd3d-proton), for which an fd would name a new buffer every frame.
+	pub(super) indices: HashMap<ObjectId, usize>,
+	/// Next index; starts above those of the capture slots.
+	next_index: usize,
+}
+
+impl Default for ScanoutBuffers {
+	fn default() -> Self {
+		Self {
+			held: Vec::new(),
+			free_flags: Vec::new(),
+			indices: HashMap::new(),
+			next_index: BUFFER_POOL_SIZE,
+		}
+	}
+}
+
+impl ScanoutBuffers {
+	fn index(&mut self, id: &ObjectId) -> usize {
+		if let Some(index) = self.indices.get(id) {
+			return *index;
+		}
+		let index = self.next_index;
+		self.next_index += 1;
+		self.indices.insert(id.clone(), index);
+		index
+	}
+
+	/// Held buffers the encoder still reads.
+	pub(super) fn busy(&self) -> usize {
+		let busy = |(consumed, ..): &&(Arc<AtomicBool>, _, _)| !consumed.load(Ordering::Acquire);
+		self.held.iter().filter(busy).count()
+	}
+}
 
 /// Selected once per capture. The root receives presentation feedback, but
 /// Wine may present the pixels and their color description on a child.
@@ -37,27 +92,37 @@ pub(super) struct DirectSource {
 	root: WlSurface,
 	/// Committed DMA-BUF `wl_buffer` captured under the surface-tree lock in
 	/// `direct_source_surface`, avoiding a second `with_renderer_surface_state`
-	/// lock in `try_direct_scanout`.
-	dmabuf_buffer: Option<smithay::backend::renderer::utils::Buffer>,
+	/// lock in `direct_export`.
+	dmabuf_buffer: Option<ClientBuffer>,
 	pub(super) color_space: FrameColorSpace,
-	hdr_metadata: Option<crate::session::compositor::frame::HdrMetadata>,
+	hdr_metadata: Option<HdrMetadata>,
 	/// Expected DMA-BUF pixel dimensions (equals the output unless converter-side
 	/// scaling fits a larger/smaller single-surface focus window).
-	expected_size: smithay::utils::Size<i32, Logical>,
+	expected_size: Size<i32, Logical>,
 	/// True when the encoder's converter must aspect-fit `expected_size` into the output.
 	scaled: bool,
+}
+
+/// A client buffer ready to be handed to the encoder.
+pub(super) struct DirectExport {
+	source: DirectSource,
+	buffer: ClientBuffer,
+	dmabuf: Dmabuf,
+	overlays: FrameOverlays,
+	/// The client buffer of a DMA-BUF layer in `overlays`.
+	overlay_hold: Option<HeldBuffer>,
 }
 
 impl MoonshineCompositor {
 	/// One buffer must reproduce the complete scene, independently of focus.
 	pub(super) fn direct_scanout_source(&self, cursor_visible: bool) -> Result<DirectSource, DirectReject> {
-		self.direct_scene_eligibility(cursor_visible, self.notification_window.is_some(), true)
+		self.direct_scene_eligibility(cursor_visible, self.focus.notification.is_some(), true)
 	}
 
 	/// The game window a direct export reads: the topmost visible window,
 	/// skipping a Steam notification the encoder composites itself.
 	fn direct_source_window(&self, skip_notification: bool) -> Option<&smithay::desktop::Window> {
-		let skipped = self.notification_window.as_ref().filter(|_| skip_notification);
+		let skipped = self.focus.notification.as_ref().filter(|_| skip_notification);
 		self.space
 			.elements()
 			.rfind(|w| Some(*w) != skipped && self.window_metadata.get(*w).is_none_or(|m| m.opacity != 0))
@@ -79,13 +144,13 @@ impl MoonshineCompositor {
 		// tree in `compute_output_scale()`. Priority matches `SceneExtras::rejection`:
 		// ForcedComposition, Cursor, Overlay, Notification, ExternalOverlay,
 		// Dropdown and Decoration all precede Scaling and FractionalScale.
-		let base_extras = crate::session::compositor::capture::SceneExtras {
+		let base_extras = SceneExtras {
 			cursor,
-			steam_overlay: self.overlay_window.is_some(),
-			steam_notification: notification && self.notification_window.is_some(),
-			external_overlay: self.external_overlay_window.is_some(),
-			dropdown: self.override_window.is_some(),
-			decoration: !self.decoration_windows.is_empty() || self.override_underlay_window.is_some(),
+			steam_overlay: self.focus.overlay.is_some(),
+			steam_notification: notification && self.focus.notification.is_some(),
+			external_overlay: self.focus.external_overlay.is_some(),
+			dropdown: self.focus.override_window.is_some(),
+			decoration: !self.focus.decorations.is_empty() || self.focus.override_underlay.is_some(),
 			scaling: false,
 			fractional_scale: false,
 		};
@@ -108,7 +173,7 @@ impl MoonshineCompositor {
 					origin,
 				)
 			});
-		let extras = crate::session::compositor::capture::SceneExtras {
+		let extras = SceneExtras {
 			// An output fitted to a game larger than the stream is reported as
 			// scaling (the game's resolution), not as a configured scale.
 			scaling: scale_mismatch || (output_scale.is_some() && !can_direct_scale),
@@ -138,21 +203,16 @@ impl MoonshineCompositor {
 			&& self.encoder_scaling_fit.load(Ordering::Acquire)
 			&& self.upscale_filter == smithay::backend::renderer::TextureFilter::Linear
 			&& (self.global_scale - 1.0).abs() < f64::EPSILON
-			&& matches!(
-				self.upscale_scaler,
-				crate::session::compositor::scaling::UpscaleScaler::Auto
-					| crate::session::compositor::scaling::UpscaleScaler::Fit
-			);
+			&& matches!(self.upscale_scaler, UpscaleScaler::Auto | UpscaleScaler::Fit);
 		let expected_size = if output_scale.is_some() {
-			if self.focused_window.as_ref() != Some(window)
-				|| surface_origin(&self.space, window) != Point::from((0, 0))
+			if self.focus.window.as_ref() != Some(window) || surface_origin(&self.space, window) != Point::from((0, 0))
 			{
 				return Err(DirectReject::Scaling);
 			}
 			let Some((sw, sh)) = self.window_source_size(window).filter(|&(w, h)| w > 0 && h > 0) else {
 				return Err(DirectReject::Scaling);
 			};
-			smithay::utils::Size::from((sw, sh))
+			Size::from((sw, sh))
 		} else {
 			output
 		};
@@ -173,16 +233,13 @@ impl MoonshineCompositor {
 		// (PyroWave's scaler has no gamma 2.2 input, and the conversion is
 		// the compositor's shader either way). The exported surface's own
 		// description counts: Wine declares it on the swapchain subsurface.
-		let color_space = color_description.map_or(
-			FrameColorSpace::Srgb,
-			crate::session::compositor::color_management::ImageDescription::to_frame_color_space,
-		);
+		let color_space = color_description.map_or(FrameColorSpace::Srgb, ImageDescription::to_frame_color_space);
 		if color_space == FrameColorSpace::Gamma22 || (!self.hdr && color_space.is_hdr()) {
 			return Err(DirectReject::ForcedComposition);
 		}
 		let hdr_metadata = color_description
 			.filter(|_| color_space.is_hdr())
-			.and_then(crate::session::compositor::color_management::ColorManagementState::description_hdr_metadata);
+			.and_then(ColorManagementState::description_hdr_metadata);
 		Ok(DirectSource {
 			window: window.clone(),
 			root: root.into_owned(),
@@ -202,23 +259,16 @@ impl MoonshineCompositor {
 	fn direct_source_surface(
 		&self,
 		root: &WlSurface,
-		expected_size: smithay::utils::Size<i32, Logical>,
-		output: smithay::utils::Size<i32, Logical>,
+		expected_size: Size<i32, Logical>,
+		output: Size<i32, Logical>,
 		allow_viewport_scale: bool,
-	) -> Result<
-		(
-			Option<smithay::backend::renderer::utils::Buffer>,
-			Option<crate::session::compositor::color_management::ImageDescription>,
-			smithay::utils::Size<i32, Logical>,
-		),
-		DirectReject,
-	> {
+	) -> Result<(Option<ClientBuffer>, Option<ImageDescription>, Size<i32, Logical>), DirectReject> {
 		let read_color = self.color_management.is_some();
 		let mut top: Option<(
-			Option<smithay::backend::renderer::utils::Buffer>,
-			Option<crate::session::compositor::color_management::ImageDescription>,
-			crate::session::compositor::capture::TreeLayer,
-			Option<smithay::utils::Size<i32, Logical>>,
+			Option<ClientBuffer>,
+			Option<ImageDescription>,
+			TreeLayer,
+			Option<Size<i32, Logical>>,
 		)> = None;
 		// Upward traversal visits surfaces in drawing order, so the last
 		// buffered surface is the topmost. Locations accumulate subsurface
@@ -234,7 +284,7 @@ impl MoonshineCompositor {
 				// Tree callbacks already hold the surface-state lock. Read
 				// renderer data and color description directly instead of
 				// re-entering `with_states` later in `direct_scene_eligibility`
-				// and `try_direct_scanout`.
+				// and `direct_export`.
 				let Some(data) = states
 					.data_map
 					.get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>()
@@ -253,21 +303,17 @@ impl MoonshineCompositor {
 				let opaque = data
 					.opaque_regions()
 					.is_some_and(|regions| regions.iter().any(|r| r.contains_rect(covered)));
-				let layer = crate::session::compositor::capture::TreeLayer {
+				let layer = TreeLayer {
 					view,
 					buffer_scale: data.buffer_scale(),
 					transform: data.buffer_transform(),
 					opaque,
 					root: surface == root,
 				};
-				let buffer_size = data.buffer_size().map(|s| smithay::utils::Size::from((s.w, s.h)));
+				let buffer_size = data.buffer_size().map(|s| Size::from((s.w, s.h)));
 				drop(data);
 				let color_description = read_color
-					.then(|| {
-						crate::session::compositor::color_management::ColorManagementState::committed_description(
-							states,
-						)
-					})
+					.then(|| ColorManagementState::committed_description(states))
 					.flatten();
 				top = Some((dmabuf_buffer, color_description, layer, buffer_size));
 			},
@@ -278,7 +324,7 @@ impl MoonshineCompositor {
 			expected_size,
 		) {
 			None => {
-				self.surface_tree_report.set(None);
+				self.stats.reported_tree.set(None);
 				let (dmabuf_buffer, color_description, _, _) = top.expect("an accepted layer exists");
 				Ok((dmabuf_buffer, color_description, expected_size))
 			},
@@ -294,11 +340,11 @@ impl MoonshineCompositor {
 						expected_size,
 						output,
 					) {
-					self.surface_tree_report.set(None);
+					self.stats.reported_tree.set(None);
 					return Ok((dmabuf_buffer.clone(), *color_description, buf));
 				}
 				if reason == DirectReject::SurfaceTree
-					&& self.log_stats
+					&& self.stats.enabled
 					&& let Some((_, _, layer, buffer_size)) = &top
 				{
 					let report = SurfaceTreeReport {
@@ -309,7 +355,7 @@ impl MoonshineCompositor {
 						expected: (expected_size.w, expected_size.h),
 						opaque: layer.opaque,
 					};
-					if self.surface_tree_report.replace(Some(report)) != Some(report) {
+					if self.stats.reported_tree.replace(Some(report)) != Some(report) {
 						tracing::info!(
 							root = layer.root,
 							offset = ?(layer.view.offset.x, layer.view.offset.y),
@@ -328,174 +374,150 @@ impl MoonshineCompositor {
 		}
 	}
 
-	/// Attempt direct DMA-BUF scanout, bypassing compositor rendering.
+	/// What to export when one client buffer, plus the layers the encoder
+	/// composites late, reproduces the whole scene: no GLES blit then competes
+	/// with the game on the graphics queue, and HDR content stays pixel-exact.
+	/// Otherwise the first condition that ruled it out.
 	///
-	/// Returns `Ok` if a frame was successfully exported directly from
-	/// the client's DMA-BUF, skipping the GBM pool and GL compositing, or the
-	/// condition that ruled it out.
-	/// This preserves pixel-exact content (important for HDR/PQ) and
-	/// reduces GPU usage and latency.
-	pub(super) fn try_direct_scanout(
-		&mut self,
-		credit: &mut Option<crate::session::compositor::admission::CaptureCredit>,
-		send_callbacks: bool,
-		source: DirectSource,
-		overlays: crate::session::compositor::frame::FrameOverlays,
-		overlay_hold: Option<HeldBuffer>,
-	) -> Result<(), DirectReject> {
-		let DirectSource {
-			window,
-			root,
-			dmabuf_buffer,
-			color_space,
-			hdr_metadata,
-			expected_size,
-			scaled,
-		} = source;
-		let Some(buffer) = dmabuf_buffer else {
+	/// A visible `cursor` alone does not force composition when the consumer
+	/// composites overlays itself: the scene without it must still be directly
+	/// exportable and its image representable 1:1, or GLES draws it. The same
+	/// holds for a Steam notification, the layer below the cursor.
+	pub(super) fn direct_export(&mut self, cursor: Option<&CursorImageStatus>) -> Result<DirectExport, DirectReject> {
+		let caps = self.frame_tx.overlay_caps();
+		let (source, overlays, overlay_hold) = match self.direct_scanout_source(cursor.is_some()) {
+			Ok(source) => (source, Default::default(), None),
+			Err(DirectReject::Cursor | DirectReject::Notification) if caps != OverlayCaps::NONE => {
+				let late = self.late_layers(cursor, caps)?;
+				let (_, layers, _) = &late;
+				if !caps.draws(layers) {
+					let notification = [layers[0].clone(), None];
+					return Err(if caps.draws(&notification) {
+						DirectReject::Cursor
+					} else {
+						DirectReject::Notification
+					});
+				}
+				late
+			},
+			Err(reason) => return Err(reason),
+		};
+		let Some(buffer) = source.dmabuf_buffer.clone() else {
 			tracing::trace!("Direct scanout: no committed DMA-BUF buffer");
 			return Err(DirectReject::NotDmabuf);
 		};
-		let Ok(client_dmabuf) = dmabuf::get_dmabuf(&buffer) else {
+		let Ok(dmabuf) = dmabuf::get_dmabuf(&buffer).cloned() else {
 			tracing::trace!("Direct scanout: failed to get DMA-BUF from buffer");
 			return Err(DirectReject::NotDmabuf);
 		};
-		let client_dmabuf = client_dmabuf.clone();
 		// The encoders read single-BO RGB buffers (including multi-plane AMD DCC
 		// modifiers backed by one BO) whose modifier their Vulkan device imports;
 		// GLES composition converts anything else.
-		if !dmabuf_is_importable(&self.importable, &client_dmabuf) {
+		if !self.buffers.importable(&dmabuf) {
 			tracing::trace!(
 				"Direct scanout: unsupported format {:?} ({} planes)",
-				client_dmabuf.format(),
-				client_dmabuf.num_planes(),
+				dmabuf.format(),
+				dmabuf.num_planes(),
 			);
 			return Err(DirectReject::Format);
 		}
-
 		// The surface buffer must match the expected source extent (the output
 		// dimensions for 1:1 direct export, or the focus window's exact source
 		// size when converter-side aspect-fit scaling is active).
-		let expected_width = expected_size.w as u32;
-		let expected_height = expected_size.h as u32;
-		if client_dmabuf.width() != expected_width || client_dmabuf.height() != expected_height {
+		let expected = (source.expected_size.w as u32, source.expected_size.h as u32);
+		if (dmabuf.width(), dmabuf.height()) != expected {
 			tracing::trace!(
 				"Direct scanout: size mismatch (client {}x{} vs expected {}x{})",
-				client_dmabuf.width(),
-				client_dmabuf.height(),
-				expected_width,
-				expected_height,
+				dmabuf.width(),
+				dmabuf.height(),
+				expected.0,
+				expected.1,
 			);
 			return Err(DirectReject::Size);
 		}
+		Ok(DirectExport {
+			source,
+			buffer,
+			dmabuf,
+			overlays,
+			overlay_hold,
+		})
+	}
 
-		// Assign a stable buffer index for the encoder's import cache, keyed
-		// by the wl_buffer's ObjectId (stable across re-attaches of the same
-		// buffer regardless of how the protocol handles fd duplication).
-		let buffer_id = buffer.id();
-		let buffer_index = *self.scanout_buffer_map.entry(buffer_id.clone()).or_insert_with(|| {
-			let idx = self.scanout_next_index;
-			self.scanout_next_index += 1;
-			idx
-		});
-
-		let consumed = self
-			.consumed_flag_pool
-			.pop()
-			.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+	/// Hand the client's own buffer to the encoder, and complete the frame for
+	/// its client.
+	pub(super) fn publish_directly(&mut self, export: DirectExport, credit: CaptureCredit, send_callbacks: bool) {
+		let DirectExport {
+			source,
+			buffer,
+			dmabuf,
+			overlays,
+			overlay_hold,
+		} = export;
+		let late_notification = overlays[0].is_some();
+		let late_cursor = overlays[1].is_some();
+		let (path, path_name) = if late_notification || late_cursor {
+			(CapturePath::DirectLate, "direct+late")
+		} else {
+			(CapturePath::Direct, "direct")
+		};
 
 		// The frame takes its own reference to the client's DMA-BUF; the held
 		// wl_buffer below only defers the client's content reuse.
-		let mut exported_frame = ExportedFrame::from_dmabuf(
-			&client_dmabuf,
-			buffer_index,
+		let buffer_id = buffer.id();
+		let index = self.scanout.index(&buffer_id);
+		let consumed = self.scanout.free_flags.pop().unwrap_or_default();
+		let mut frame = ExportedFrame::from_dmabuf(
+			&dmabuf,
+			index,
 			consumed.clone(),
-			color_space,
-			hdr_metadata,
+			source.color_space,
+			source.hdr_metadata,
 		);
-		exported_frame.scale_to_stream = scaled;
-		exported_frame.origin = crate::session::compositor::frame::CaptureOrigin {
-			path: if overlays.iter().any(Option::is_some) {
-				crate::session::compositor::frame::CapturePath::DirectLate
-			} else {
-				crate::session::compositor::frame::CapturePath::Direct
-			},
+		frame.scale_to_stream = source.scaled;
+		frame.origin = CaptureOrigin {
+			path,
 			composition_reason: None,
 		};
-		exported_frame.overlays = overlays;
-		let source_time = capture_source_time(
-			self.capture_pacing,
-			self.capture_deadline,
-			self.content_changed_at,
-			std::time::Instant::now(),
-		);
-		exported_frame.source_time = source_time;
-		exported_frame.vrr_capture = self.capture_pacing == crate::session::capture::CapturePacing::Vrr;
+		frame.overlays = overlays;
+		let source_time = self.pacing.source_time();
+		frame.source_time = source_time;
+		frame.vrr_capture = self.pacing.is_vrr();
 
 		// Hold the client Buffer alive until the encoder finishes reading.
-		self.held_scanout_buffers.push((consumed.clone(), buffer_id, buffer));
+		self.scanout.held.push((consumed.clone(), buffer_id, buffer));
 		// A DMA-BUF notification layer is read by the same GPU work.
 		if let Some((id, buffer)) = overlay_hold {
-			self.held_scanout_buffers.push((consumed.clone(), id, buffer));
+			self.scanout.held.push((consumed.clone(), id, buffer));
 		}
 
-		match self
-			.frame_tx
-			.try_send(exported_frame, credit.take().expect("capture credit"))
-		{
-			Err(crate::session::compositor::admission::CaptureSendError::Disconnected) => {
-				consumed.store(true, Ordering::Release);
-				tracing::debug!("Frame channel disconnected, compositor stopping.");
-			},
-			Err(crate::session::compositor::admission::CaptureSendError::Full) => {
-				consumed.store(true, Ordering::Release);
-			},
+		let published = match self.frame_tx.try_send(frame, credit) {
 			Ok(()) => {
-				if self.log_stats {
-					self.captured_frames += 1;
-					self.direct_frames += 1;
-				}
-				self.capture_published(std::time::Instant::now(), source_time);
+				self.capture_published(Instant::now(), source_time);
+				true
 			},
-		}
+			Err(error) => {
+				if matches!(error, CaptureSendError::Disconnected) {
+					tracing::debug!("Frame channel disconnected, compositor stopping.");
+				}
+				consumed.store(true, Ordering::Release);
+				false
+			},
+		};
 
-		// Send frame callbacks to the client.
 		if send_callbacks {
-			window.send_frame(
-				&self.output,
-				self.clock.now(),
-				Some(std::time::Duration::ZERO),
-				|_, _| Some(self.output.clone()),
-			);
+			self.send_frame_callbacks(&source.window);
 		}
-
-		// Drain and respond to wp_presentation_feedback callbacks.
 		let mut feedback = OutputPresentationFeedback::new(&self.output);
 		take_presentation_feedback_surface_tree(
-			&root,
+			&source.root,
 			&mut feedback,
 			|_, _| Some(self.output.clone()),
-			|_, _| {
-				smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind::empty()
-			},
+			|_, _| wp_presentation_feedback::Kind::empty(),
 		);
-		let frame_period = self
-			.output
-			.preferred_mode()
-			.map(|m| std::time::Duration::from_nanos(1_000_000_000_000u64 / m.refresh.max(1) as u64))
-			.unwrap_or(std::time::Duration::from_millis(11));
-		feedback.presented::<smithay::utils::Time<Monotonic>, Monotonic>(
-			self.clock.now(),
-			presentation_refresh(self.capture_pacing, frame_period),
-			0,
-			smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind::empty(
-			),
-		);
+		self.complete_presentation(feedback);
 
-		if let Err(e) = self.display_handle.flush_clients() {
-			tracing::error!("Failed to flush clients after scanout: {e}");
-		}
-
-		Ok(())
+		self.stats.record_path(path_name);
+		self.stats.exported_directly(published, late_notification, late_cursor);
 	}
 }

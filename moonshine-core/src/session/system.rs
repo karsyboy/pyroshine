@@ -516,7 +516,7 @@ impl LaunchedSession {
 				audio_handle: audio_handle_for_resume,
 				video_context: video_ctx,
 				audio_context: audio_ctx,
-				sleep_inhibitor,
+				_sleep_inhibitor: sleep_inhibitor,
 			},
 			latches,
 		))
@@ -535,8 +535,8 @@ pub(crate) struct ActiveSession {
 	video_context: VideoStreamContext,
 	audio_context: AudioStreamContext,
 	/// Held while the session is active to keep the host awake; dropped on teardown.
-	#[allow(dead_code)]
-	sleep_inhibitor: Option<SleepInhibitor>,
+	/// Held: dropping it lets the host suspend again.
+	_sleep_inhibitor: Option<SleepInhibitor>,
 }
 
 impl ActiveSession {

@@ -141,7 +141,7 @@ impl XdgShellHandler for MoonshineCompositor {
 	}
 
 	fn title_changed(&mut self, surface: ToplevelSurface) {
-		if self.focused_window.as_ref().and_then(Window::toplevel) == Some(&surface) {
+		if self.focus.window.as_ref().and_then(Window::toplevel) == Some(&surface) {
 			self.refresh_foreground_application();
 		}
 	}
@@ -213,7 +213,7 @@ impl XdgActivationHandler for MoonshineCompositor {
 			app_id = ?token_data.app_id,
 			"xdg-activation: activation requested"
 		);
-		self.focus_state.set_requested_focus_surface(surface);
+		self.focus.state.set_requested_focus_surface(surface);
 		self.reevaluate_focus();
 	}
 }

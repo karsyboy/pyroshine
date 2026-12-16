@@ -50,7 +50,8 @@ impl MoonshineCompositor {
 	/// Called on focus selection and metadata events, never from rendering.
 	pub(super) fn refresh_foreground_application(&self) {
 		let application = self
-			.focused_window
+			.focus
+			.window
 			.as_ref()
 			.filter(|window| {
 				self.space.elements().any(|mapped| mapped == *window)

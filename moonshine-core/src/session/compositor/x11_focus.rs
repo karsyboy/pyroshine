@@ -67,7 +67,6 @@ const X_EVENT_LONGS: usize = 24;
 
 /// `XFocusChangeEvent` from `X11/Xlib.h`; only `window` is read.
 #[repr(C)]
-#[allow(dead_code)]
 struct XFocusChangeEvent {
 	type_: c_int,
 	serial: libc_c_ulong,
@@ -96,7 +95,6 @@ pub(crate) struct X11Events {
 /// Only `window` and `atom` are read; the remaining fields exist so `repr(C)`
 /// reproduces the C layout and those two land at the right offsets.
 #[repr(C)]
-#[allow(dead_code)]
 struct XPropertyEvent {
 	type_: c_int,
 	serial: libc_c_ulong,
@@ -210,13 +208,9 @@ type FnXResClientIdsDestroy = unsafe extern "C" fn(
 // Lazy-loaded function pointers
 // ---------------------------------------------------------------------------
 
-/// Opaque library handle — stored as isize so it can be Send+Sync.
-/// Raw pointers are neither, but isize is just an integer.
+/// Functions of `libX11.so.6`, which is never closed: the compositor may be
+/// started again in the same process.
 struct LoadedXlib {
-	/// Library handle from `dlopen(libX11.so.6)`. Stored but not used for
-	/// `dlclose` — the compositor runs for the session lifetime.
-	#[allow(dead_code)]
-	lib: isize,
 	xopendisplay: Option<FnXOpenDisplay>,
 	xclosedisplay: Option<FnXCloseDisplay>,
 	xinternatom: Option<FnXInternAtom>,
@@ -238,12 +232,8 @@ struct LoadedXlib {
 
 static LOADED_XLIB: OnceLock<LoadedXlib> = OnceLock::new();
 
+/// Functions of `libXRes.so.1`, likewise never closed.
 struct LoadedXRes {
-	/// Library handle from `dlopen(libXRes.so.1)`. Stored but not used for
-	/// `dlclose` — the compositor runs for the session lifetime and the
-	/// library should remain loaded.
-	#[allow(dead_code)]
-	lib: isize,
 	xresqueryclientids: Option<FnXResQueryClientIds>,
 	xresgetclientpid: Option<FnXResGetClientPid>,
 	xresclientidsdestroy: Option<FnXResClientIdsDestroy>,
@@ -285,7 +275,6 @@ fn load_xres() {
 				);
 			}
 			return LoadedXRes {
-				lib: 0,
 				xresqueryclientids: None,
 				xresgetclientpid: None,
 				xresclientidsdestroy: None,
@@ -300,7 +289,6 @@ fn load_xres() {
 		let destroy_ptr = dlsym(lib_ptr, c"XResClientIdsDestroy".as_ptr());
 
 		LoadedXRes {
-			lib: lib_ptr as isize,
 			xresqueryclientids: sym!(query_ptr, FnXResQueryClientIds),
 			xresgetclientpid: sym!(pid_ptr, FnXResGetClientPid),
 			xresclientidsdestroy: sym!(destroy_ptr, FnXResClientIdsDestroy),
@@ -330,7 +318,6 @@ extern "C" fn silent_x11_error(_dpy: *mut XDisplay, _err: *mut c_void) -> c_int 
 
 /// `XErrorEvent` from `X11/Xlib.h`.
 #[repr(C)]
-#[allow(dead_code)]
 struct XErrorEvent {
 	type_: c_int,
 	display: *mut XDisplay,
@@ -379,7 +366,6 @@ fn load_xlib() {
 				);
 			}
 			return LoadedXlib {
-				lib: 0,
 				xopendisplay: None,
 				xclosedisplay: None,
 				xinternatom: None,
@@ -435,7 +421,6 @@ fn load_xlib() {
 		let xgetinputfocus_ptr = dlsym(lib_ptr, c"XGetInputFocus".as_ptr());
 
 		LoadedXlib {
-			lib: lib_ptr as isize,
 			xopendisplay: sym!(xopendisplay_ptr, FnXOpenDisplay),
 			xclosedisplay: sym!(xclosedisplay_ptr, FnXCloseDisplay),
 			xinternatom: sym!(xinternatom_ptr, FnXInternAtom),
@@ -1513,18 +1498,7 @@ impl X11Focus {
 	/// Gamescope: `set_focusable_apps()` — tells Steam which app IDs are
 	/// focusable, used for controller routing and gamepad navigation.
 	pub fn set_focusable_apps(&self, app_ids: &[u32]) {
-		if self.atoms.gamescope_focusable_apps == 0 || app_ids.is_empty() {
-			return;
-		}
-		self.write_cardinal_array(self.root, self.atoms.gamescope_focusable_apps, app_ids);
-	}
-
-	/// Clear GAMESCOPE_FOCUSABLE_APPS from the root window.
-	pub fn clear_focusable_apps(&self) {
-		if self.atoms.gamescope_focusable_apps == 0 {
-			return;
-		}
-		self.delete_property(self.root, self.atoms.gamescope_focusable_apps);
+		self.set_root_list(self.atoms.gamescope_focusable_apps, app_ids);
 	}
 
 	/// Write the list of focusable X11 window triplets to GAMESCOPE_FOCUSABLE_WINDOWS on the root window.
@@ -1533,20 +1507,19 @@ impl X11Focus {
 	/// Gamescope: `set_focusable_windows()` — tells Steam which X11 window IDs
 	/// are focusable, used for controller routing.
 	pub fn set_focusable_windows(&self, triplets: &[[u32; 3]]) {
-		if self.atoms.gamescope_focusable_windows == 0 || triplets.is_empty() {
-			return;
-		}
-		// Flatten the triplets into a single array for writing.
-		let flat: Vec<u32> = triplets.iter().flat_map(|t| [t[0], t[1], t[2]]).collect();
-		self.write_cardinal_array(self.root, self.atoms.gamescope_focusable_windows, &flat);
+		self.set_root_list(self.atoms.gamescope_focusable_windows, triplets.as_flattened());
 	}
 
-	/// Clear GAMESCOPE_FOCUSABLE_WINDOWS from the root window.
-	pub fn clear_focusable_windows(&self) {
-		if self.atoms.gamescope_focusable_windows == 0 {
+	/// Write a list property of the root window; an empty list removes it.
+	fn set_root_list(&self, atom: Atom, values: &[u32]) {
+		if atom == 0 {
 			return;
 		}
-		self.delete_property(self.root, self.atoms.gamescope_focusable_windows);
+		if values.is_empty() {
+			self.delete_property(self.root, atom);
+		} else {
+			self.write_cardinal_array(self.root, atom, values);
+		}
 	}
 
 	pub fn get_net_wm_state(&self, window: u32) -> Option<Vec<Atom>> {

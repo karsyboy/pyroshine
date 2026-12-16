@@ -97,13 +97,13 @@ impl MoonshineCompositor {
 		}
 		self.overlay_dirty = false;
 		// Restore the primary scene below all classified compositor overlays.
-		if let Some(window) = &self.focused_window {
+		if let Some(window) = &self.focus.window {
 			self.space.raise_element(window, false);
 		}
 		for window in [
-			self.overlay_window.clone(),
-			self.notification_window.clone(),
-			self.external_overlay_window.clone(),
+			self.focus.overlay.clone(),
+			self.focus.notification.clone(),
+			self.focus.external_overlay.clone(),
 		]
 		.into_iter()
 		.flatten()
@@ -132,8 +132,8 @@ impl MoonshineCompositor {
 	/// when focus changes. This ensures dropdowns don't persist across focus
 	/// changes and don't interfere with the new focus window.
 	pub fn clear_dropdowns(&mut self) {
-		if let Some(override_win) = self.override_window.take() {
-			self.focus_state.mark_dirty();
+		if let Some(override_win) = self.focus.override_window.take() {
+			self.focus.state.mark_dirty();
 			// Unmap the override window from the space so stale menus/tooltips
 			// are no longer rendered or receive input.
 			self.space.unmap_elem(&override_win);
@@ -180,7 +180,7 @@ impl MoonshineCompositor {
 			);
 			return false;
 		}
-		if self.external_overlay_window.as_ref() == Some(&window) {
+		if self.focus.external_overlay.as_ref() == Some(&window) {
 			tracing::debug!(
 				target: "focus",
 				window_id = window.x11_surface().map(|x| x.window_id()),
@@ -189,8 +189,8 @@ impl MoonshineCompositor {
 			return false;
 		}
 
-		self.override_window = Some(window.clone());
-		self.focus_state.mark_dirty();
+		self.focus.override_window = Some(window.clone());
+		self.focus.state.mark_dirty();
 
 		// Send a synthetic pointer motion to establish pointer focus on the
 		// dropdown so that subsequent MouseButtonDown/Up are delivered there
@@ -233,14 +233,15 @@ impl MoonshineCompositor {
 	/// [`hidden_behind_focus`].
 	pub(crate) fn hides_behind_focus(&self, window: &smithay::desktop::Window) -> bool {
 		let game_focus = self
-			.focused_window
+			.focus
+			.window
 			.as_ref()
 			.filter(|focus| self.window_metadata.get(*focus).is_some_and(|m| !m.is_steam()));
 		hidden_behind_focus(
 			window,
 			self.window_metadata.get(window),
 			game_focus,
-			self.input_focus_window.as_ref(),
+			self.focus.input.as_ref(),
 		)
 	}
 }

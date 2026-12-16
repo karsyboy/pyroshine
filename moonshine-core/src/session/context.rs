@@ -70,7 +70,6 @@ impl LaunchMetadata {
 /// This is created at launch time and contains all the information about the session
 /// that is needed to start the compositor, application, and streams.
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct SessionContext {
 	/// Application to launch.
 	pub application: ApplicationConfig,

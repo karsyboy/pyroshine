@@ -196,8 +196,7 @@ impl MoonshineCompositor {
 		self.output
 			.change_current_state(None, None, Some(smithay::output::Scale::Fractional(target)), None);
 		self.refresh_output_rect();
-		self.damage_tracker = smithay::backend::renderer::damage::OutputDamageTracker::from_output(&self.output);
-		self.screen_dirty = true;
+		self.redraw_output();
 		tracing::info!(
 			game = ?self.window_metadata.get(window).and_then(|m| m.size_above_output).map(|s| (s.w, s.h)),
 			stream = ?(self.width, self.height),
@@ -222,7 +221,7 @@ impl MoonshineCompositor {
 	pub(crate) fn resize_windows_to_output(&mut self) {
 		// Refit the output scale for the new mode before sizing anything, so
 		// no window is sized by the previous mode's fitted scale.
-		if let Some(focus) = self.focused_window.clone() {
+		if let Some(focus) = self.focus.window.clone() {
 			self.fit_output_to_game(&focus);
 		}
 		let windows: Vec<_> = self.space.elements().cloned().collect();

@@ -136,7 +136,7 @@ struct FrameReader {
 impl FrameReader {
 	fn new() -> Self {
 		use smithay::backend::egl::{EGLContext, EGLDisplay};
-		let path = super::event_loop::find_render_node(&None).unwrap();
+		let path = crate::healthcheck::find_render_node(&None).unwrap();
 		let fd = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
 		let device = smithay::backend::allocator::gbm::GbmDevice::new(fd).unwrap();
 		// SAFETY: the EGL display owns its GBM device and outlives the
@@ -1339,7 +1339,7 @@ fn destroyed_client_dmabufs_release_their_memory() {
 	// Large enough to stand out from driver noise.
 	const SIZE: u32 = 4096;
 	const BYTES: u64 = SIZE as u64 * SIZE as u64 * 4;
-	let node = super::event_loop::find_render_node(&None).unwrap();
+	let node = crate::healthcheck::find_render_node(&None).unwrap();
 	let file = std::fs::OpenOptions::new().read(true).write(true).open(node).unwrap();
 	let mut allocator = GbmAllocator::new(GbmDevice::new(file).unwrap(), GbmBufferFlags::RENDERING);
 	let buffer = allocator
@@ -1547,7 +1547,7 @@ fn wine_wayland_swapchain_subsurface_is_exported_directly() {
 	// with a modifier the encoders import, as a client following the
 	// compositor's DMA-BUF feedback picks. A LINEAR buffer is not one on
 	// every GPU: on an RTX 3080 it was composited for its format.
-	let node = super::event_loop::find_render_node(&None).unwrap();
+	let node = crate::healthcheck::find_render_node(&None).unwrap();
 	let file = std::fs::OpenOptions::new().read(true).write(true).open(node).unwrap();
 	let importable = crate::gpu::ImportableModifiers::query(&crate::gpu::capture_context(&file).unwrap());
 	let modifiers: Vec<Modifier> = importable

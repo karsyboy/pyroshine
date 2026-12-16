@@ -19,7 +19,7 @@ impl MoonshineCompositor {
 	/// already fits the output (see [`Self::window_output_scale`]).
 	pub(super) fn compute_output_scale(&self) -> Option<SceneTransform> {
 		// The scaling base is the focus window; its dropdown is fitted with it.
-		self.window_output_scale(self.focused_window.as_ref()?, self.override_window.as_ref())
+		self.window_output_scale(self.focus.window.as_ref()?, self.focus.override_window.as_ref())
 	}
 
 	/// The transform a scene window is drawn with.
@@ -31,9 +31,9 @@ impl MoonshineCompositor {
 	/// shares the focus window's transform. Gamescope: the `scaleW` and
 	/// `NoScale` arguments of `paint_window` in `paint_all`.
 	pub(super) fn layer_output_scale(&self, window: &smithay::desktop::Window) -> Option<SceneTransform> {
-		if self.overlay_window.as_ref() == Some(window) || self.notification_window.as_ref() == Some(window) {
+		if self.focus.overlay.as_ref() == Some(window) || self.focus.notification.as_ref() == Some(window) {
 			self.window_output_scale(window, None)
-		} else if self.external_overlay_window.as_ref() == Some(window) {
+		} else if self.focus.external_overlay.as_ref() == Some(window) {
 			None
 		} else {
 			self.compute_output_scale()
@@ -44,7 +44,7 @@ impl MoonshineCompositor {
 	/// relative pointer motion must invert, and which the cursor is drawn with.
 	/// Gamescope: `focusedWindowScaleX/Y` follow the input focus window.
 	pub(super) fn input_output_scale(&self) -> Option<SceneTransform> {
-		match self.pointer_focus_window.as_ref() {
+		match self.focus.pointer.as_ref() {
 			Some(window) => self.layer_output_scale(window),
 			None => self.compute_output_scale(),
 		}
@@ -103,10 +103,10 @@ impl MoonshineCompositor {
 			1.0,
 			self.global_scale,
 		);
-		let is_focus = self.focused_window.as_ref() == Some(window);
+		let is_focus = self.focus.window.as_ref() == Some(window);
 		if scale.is_identity() {
 			if is_focus {
-				self.scaling_report.set(None);
+				self.stats.reported_scaling.set(None);
 			}
 			return None;
 		}
@@ -115,7 +115,7 @@ impl MoonshineCompositor {
 		// A scaled focus window keeps every frame composited (`scaling`);
 		// record the sizes behind it once per change, without debug logging.
 		let report = [(source_w, source_h), (geo.size.w, geo.size.h), (out.size.w, out.size.h)];
-		if is_focus && self.scaling_report.replace(Some(report)) != Some(report) {
+		if is_focus && self.stats.reported_scaling.replace(Some(report)) != Some(report) {
 			tracing::info!(
 				source = ?report[0],
 				geometry = ?report[1],

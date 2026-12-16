@@ -45,7 +45,7 @@ impl MoonshineCompositor {
 	where
 		F: FnOnce(&crate::session::compositor::x11_focus::X11Focus) -> T,
 	{
-		self.x11_focus.as_ref().map(f).unwrap_or_default()
+		self.x11.focus.as_ref().map(f).unwrap_or_default()
 	}
 
 	/// Unregister a window from the compositor's focus tracking state.
@@ -82,32 +82,32 @@ impl MoonshineCompositor {
 		let elem = self.space.elements().find(|w| is_window(w)).cloned();
 		let target = elem.clone().or_else(|| {
 			[
-				&self.overlay_window,
-				&self.notification_window,
-				&self.external_overlay_window,
-				&self.input_focus_window,
-				&self.pointer_focus_window,
-				&self.override_window,
-				&self.override_underlay_window,
-				&self.focused_window,
+				&self.focus.overlay,
+				&self.focus.notification,
+				&self.focus.external_overlay,
+				&self.focus.input,
+				&self.focus.pointer,
+				&self.focus.override_window,
+				&self.focus.override_underlay,
+				&self.focus.window,
 			]
 			.into_iter()
 			.flatten()
-			.chain(&self.decoration_windows)
+			.chain(&self.focus.decorations)
 			.find(|w| is_window(w))
 			.cloned()
 		});
-		let was_focused = Some(window_id) == self.focused_x11_window;
+		let was_focused = Some(window_id) == self.focus.x11_window;
 		let Some(target) = target else {
 			if was_focused {
-				self.focused_x11_window = None;
+				self.focus.x11_window = None;
 				self.reevaluate_focus();
 			}
 			return;
 		};
 
 		// Focus returns to the parent when its focused transient child goes.
-		let focused_is_transient_child = self.focused_x11_window.is_some_and(|fid| {
+		let focused_is_transient_child = self.focus.x11_window.is_some_and(|fid| {
 			self.space
 				.elements()
 				.find(|e| e.x11_surface().is_some_and(|x| x.window_id() == fid))
@@ -127,7 +127,7 @@ impl MoonshineCompositor {
 			)
 		});
 
-		if self.override_window.as_ref() == Some(&target) {
+		if self.focus.override_window.as_ref() == Some(&target) {
 			self.clear_dropdowns();
 		}
 		self.unregister_window(&target);
@@ -138,19 +138,19 @@ impl MoonshineCompositor {
 		let held_role = crate::session::compositor::focus::forget_window(
 			&target,
 			&mut [
-				&mut self.overlay_window,
-				&mut self.notification_window,
-				&mut self.external_overlay_window,
-				&mut self.input_focus_window,
-				&mut self.pointer_focus_window,
-				&mut self.override_window,
-				&mut self.override_underlay_window,
-				&mut self.focused_window,
+				&mut self.focus.overlay,
+				&mut self.focus.notification,
+				&mut self.focus.external_overlay,
+				&mut self.focus.input,
+				&mut self.focus.pointer,
+				&mut self.focus.override_window,
+				&mut self.focus.override_underlay,
+				&mut self.focus.window,
 			],
-			&mut self.decoration_windows,
+			&mut self.focus.decorations,
 		);
 		if held_role {
-			self.steam_overlay_input_active = self.input_focus_window.is_some();
+			self.steam_overlay_input_active = self.focus.input.is_some();
 			self.overlay_dirty = true;
 			self.screen_dirty = true;
 		}
@@ -168,9 +168,9 @@ impl MoonshineCompositor {
 		// Wayland window had focus (so Smithay keyboard focus is re-validated),
 		// or when the window held a special role: pointer focus, input routing
 		// and the GAMESCOPE focusable lists must return to the game.
-		if was_focused || focused_is_transient_child || self.focused_x11_window.is_none() || is_special || held_role {
+		if was_focused || focused_is_transient_child || self.focus.x11_window.is_none() || is_special || held_role {
 			if was_focused || focused_is_transient_child {
-				self.focused_x11_window = None;
+				self.focus.x11_window = None;
 				if let Some(keyboard) = self.seat.get_keyboard() {
 					let serial = smithay::utils::SERIAL_COUNTER.next_serial();
 					keyboard.set_focus(self, None, serial);
@@ -184,7 +184,7 @@ impl MoonshineCompositor {
 	/// the currently focused X11 window. Walks the transient-for chain
 	/// upward to support nested popups (submenus, tooltips inside menus).
 	pub(super) fn is_transient_of_focused(&self, window_id: u32) -> bool {
-		let focused_id = match self.focused_x11_window {
+		let focused_id = match self.focus.x11_window {
 			Some(id) => id,
 			None => return false,
 		};
@@ -436,10 +436,10 @@ impl MoonshineCompositor {
 				.filter_map(|window| self.window_metadata.get(window).map(|meta| (window, meta))),
 		);
 
-		let overlay_changed = self.overlay_window != picked.overlay
-			|| self.notification_window != picked.notification
-			|| self.external_overlay_window != picked.external_overlay;
-		let input_changed = self.input_focus_window != picked.input_focus;
+		let overlay_changed = self.focus.overlay != picked.overlay
+			|| self.focus.notification != picked.notification
+			|| self.focus.external_overlay != picked.external_overlay;
+		let input_changed = self.focus.input != picked.input_focus;
 		if overlay_changed || input_changed {
 			tracing::debug!(
 				target: "focus",
@@ -450,17 +450,17 @@ impl MoonshineCompositor {
 				"Special window classification changed"
 			);
 		}
-		self.overlay_window = picked.overlay;
-		self.notification_window = picked.notification;
-		self.external_overlay_window = picked.external_overlay;
-		self.input_focus_window = picked.input_focus;
-		self.steam_overlay_input_active = self.input_focus_window.is_some();
+		self.focus.overlay = picked.overlay;
+		self.focus.notification = picked.notification;
+		self.focus.external_overlay = picked.external_overlay;
+		self.focus.input = picked.input_focus;
+		self.steam_overlay_input_active = self.focus.input.is_some();
 		if overlay_changed {
 			self.overlay_dirty = true;
 			self.screen_dirty = true;
 		}
 		if input_changed {
-			self.focus_state.mark_dirty();
+			self.focus.state.mark_dirty();
 		}
 	}
 
