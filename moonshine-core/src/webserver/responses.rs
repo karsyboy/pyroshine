@@ -7,6 +7,35 @@ use hyper::{
 	header::{self, HeaderValue},
 };
 
+/// A refused request: the status and message its client is shown.
+#[derive(Debug)]
+pub(super) struct Rejection {
+	pub(super) status: u16,
+	message: String,
+}
+
+impl Rejection {
+	pub(super) fn new(status: u16, message: impl Into<String>) -> Self {
+		Self {
+			status,
+			message: message.into(),
+		}
+	}
+
+	/// A malformed or unusable request (status 400).
+	pub(super) fn invalid(message: impl Into<String>) -> Self {
+		Self::new(400, message)
+	}
+
+	pub(super) fn response(&self) -> Response<Full<Bytes>> {
+		// The client's own confirmation prompt is not a problem to log.
+		if self.status != 410 {
+			tracing::warn!(status = self.status, "{}", self.message);
+		}
+		xml_error(self.status, &self.message)
+	}
+}
+
 pub(super) fn bad_request(message: String) -> Response<Full<Bytes>> {
 	Response::builder()
 		.status(StatusCode::BAD_REQUEST)
@@ -14,11 +43,17 @@ pub(super) fn bad_request(message: String) -> Response<Full<Bytes>> {
 		.unwrap()
 }
 
-pub(super) fn xml_response(xml: String) -> Response<Full<Bytes>> {
+/// An XML document without caching instructions.
+pub(super) fn xml_document(xml: String) -> Response<Full<Bytes>> {
 	let mut response = Response::new(Full::new(Bytes::from(xml)));
 	response
 		.headers_mut()
 		.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+	response
+}
+
+pub(super) fn xml_response(xml: String) -> Response<Full<Bytes>> {
+	let mut response = xml_document(xml);
 	response
 		.headers_mut()
 		.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

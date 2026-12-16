@@ -1,13 +1,11 @@
 //! `/launch`, `/resume`, `/cancel` and `/bitrate`.
 
-use crate::session::stream::audio::AudioChannels;
 use crate::session::{
 	APP_LAUNCH_HTTP_TIMEOUT_SECS, SessionContext, SessionKeyData, SessionKeys,
 	application::SessionMode,
 	failure::{Problem, SessionFailure},
 	keys::RtspKeyError,
 	manager::LiveBitrateRefusal,
-	negotiation::{self, DisplayMode},
 	stream::video::rate::{RateState, RateUpdate},
 };
 use http_body_util::Full;
@@ -22,9 +20,23 @@ use std::{
 };
 
 use super::Webserver;
-use super::parameters::{client_vrr_requested, launch_client_metadata, request_keys};
+use super::parameters::{LaunchRequest, request_keys, resume_parameters};
 use super::replacement::REPLACEMENT_CONFIRMATION;
-use super::responses::{bad_request, escape_xml, xml_error, xml_response};
+use super::responses::{Rejection, bad_request, escape_xml, xml_document, xml_error, xml_response};
+
+/// Why a `/launch` did not start its application.
+enum LaunchError {
+	/// The request itself was refused.
+	Rejected(Rejection),
+	/// The application or its session could not start.
+	Failed { title: String, failure: SessionFailure },
+}
+
+impl From<Rejection> for LaunchError {
+	fn from(rejection: Rejection) -> Self {
+		Self::Rejected(rejection)
+	}
+}
 
 impl Webserver {
 	/// Answer a failed `/launch` with the cause, which Moonlight shows in its
@@ -45,17 +57,17 @@ impl Webserver {
 		&self,
 		params: &HashMap<String, String>,
 		peer: SocketAddr,
-	) -> Result<bool, (u16, &'static str)> {
+	) -> Result<bool, Rejection> {
 		use crate::session::stream::encryption::EncryptionMode;
 		let corever = params
 			.get("corever")
 			.map(|value| value.parse::<u32>())
 			.transpose()
-			.map_err(|_| (400, "Invalid corever in launch/resume request"))?
+			.map_err(|_| Rejection::invalid("Invalid corever in launch/resume request"))?
 			.unwrap_or(0);
 		let encrypted = corever >= 1;
 		if !encrypted && self.encryption_policy.mode_for(peer.ip()) == EncryptionMode::Mandatory {
-			return Err((
+			return Err(Rejection::new(
 				403,
 				"Encryption is mandatory for this host but unsupported by the client",
 			));
@@ -65,16 +77,15 @@ impl Webserver {
 
 	/// Admission is independent of the media policy: even a LAN mode-0
 	/// client negotiating encrypted RTSP must supply a fresh key.
-	pub(super) async fn reserve_rtsp_key(&self, keys: &SessionKeyData) -> Result<(), (u16, &'static str)> {
+	pub(super) async fn reserve_rtsp_key(&self, keys: &SessionKeyData) -> Result<(), Rejection> {
 		self.session_manager
 			.reserve_rtsp_key(keys)
 			.await
 			.map_err(|error| match error {
-				RtspKeyError::Reused => (
-					400,
-					"Encrypted RTSP requires a fresh session key; reconnect with a new key",
-				),
-				RtspKeyError::NotReserved => (500, "Internal encrypted RTSP key admission error"),
+				RtspKeyError::Reused => {
+					Rejection::invalid("Encrypted RTSP requires a fresh session key; reconnect with a new key")
+				},
+				RtspKeyError::NotReserved => Rejection::new(500, "Internal encrypted RTSP key admission error"),
 			})
 	}
 
@@ -94,6 +105,29 @@ impl Webserver {
 			.unwrap_or_default()
 	}
 
+	/// The response to an accepted `/launch` or `/resume`: `element` and where
+	/// the client continues with RTSP.
+	fn session_started(
+		&self,
+		element: &str,
+		local_address: Option<SocketAddr>,
+		encrypted_rtsp: bool,
+	) -> Response<Full<Bytes>> {
+		let session_url = local_address.map_or_else(String::new, |address| {
+			let scheme = if encrypted_rtsp { "rtspenc" } else { "rtsp" };
+			format!(
+				"<sessionUrl0>{scheme}://{}:{}</sessionUrl0>",
+				rtsp_host(address.ip()),
+				self.rtsp_port
+			)
+		});
+		// Keep GameStream's element order.
+		xml_document(match element {
+			"resume" => format!("<root status_code=\"200\">{session_url}<resume>1</resume></root>"),
+			_ => format!("<root status_code=\"200\"><{element}>1</{element}>{session_url}</root>"),
+		})
+	}
+
 	pub(super) async fn launch(
 		&self,
 		mut params: HashMap<String, String>,
@@ -101,144 +135,68 @@ impl Webserver {
 		peer_address: SocketAddr,
 		client_identity: Option<String>,
 	) -> Response<Full<Bytes>> {
-		let application_id = match params.remove("appid") {
-			Some(application_id) => application_id,
-			None => {
-				let message = format!("Expected 'appid' in launch request, got {:?}.", params.keys());
-				tracing::warn!("{message}");
-				return xml_error(400, &message);
-			},
-		};
-		let application_id: i32 = match application_id.parse() {
-			Ok(application_id) => application_id,
-			Err(e) => {
-				let message = format!("Failed to parse application ID: {e}");
-				tracing::warn!("{message}");
-				return xml_error(400, &message);
-			},
-		};
-
 		// Validate every negotiated value before the session is touched.
-		let mode = match params.remove("mode") {
-			Some(mode) => mode,
-			None => {
-				let message = format!("Expected 'mode' in launch request, got {:?}.", params.keys());
-				tracing::warn!("{message}");
-				return xml_error(400, &message);
-			},
+		let request = match self.launch_request(&mut params, peer_address) {
+			Ok(request) => request,
+			Err(rejection) => return rejection.response(),
 		};
-		let DisplayMode {
-			width,
-			height,
-			refresh_rate,
-		} = match DisplayMode::parse(&mode) {
-			Ok(mode) => mode,
-			Err(reason) => {
-				let message = format!("Invalid mode in launch request: {reason}.");
-				tracing::warn!("{message}");
-				return xml_error(400, &message);
-			},
-		};
+		let encrypted_rtsp = request.encrypted_rtsp;
+		match self.start_application(request, peer_address, client_identity).await {
+			Ok(()) => self.session_started("gamesession", local_address, encrypted_rtsp),
+			Err(LaunchError::Rejected(rejection)) => rejection.response(),
+			Err(LaunchError::Failed { title, failure }) => self.launch_failed(&title, &failure),
+		}
+	}
 
-		let encrypted_rtsp = match self.rtsp_encryption(&params, peer_address) {
-			Ok(encrypted) => encrypted,
-			Err((code, message)) => return xml_error(code, message),
-		};
-		let keys = match request_keys(&mut params, "launch") {
-			Ok(keys) => keys.with_rtsp_encryption(encrypted_rtsp),
-			Err(message) => {
-				tracing::warn!("{message}");
-				return xml_error(400, &message);
-			},
-		};
+	fn launch_request(
+		&self,
+		params: &mut HashMap<String, String>,
+		peer_address: SocketAddr,
+	) -> Result<LaunchRequest, Rejection> {
+		let application_id = LaunchRequest::application_id(params)?;
+		let display = LaunchRequest::display(params)?;
+		let encrypted_rtsp = self.rtsp_encryption(params, peer_address)?;
+		LaunchRequest::parse(params, application_id, display, encrypted_rtsp)
+	}
 
-		// These are launch metadata only; they do not enable host audio, game
-		// optimization or any new input/audio behavior.
-		let mut launch_metadata = launch_client_metadata(&mut params);
-
-		// Default: stereo (0x30002).
-		let (audio_channels, audio_channel_mask) = match params.remove("surroundAudioInfo") {
-			None => (AudioChannels::Stereo, 0x3),
-			Some(value) => match negotiation::surround_audio_info(&value) {
-				Ok(audio) => audio,
-				Err(reason) => {
-					let message = format!("Invalid launch request: {reason}.");
-					tracing::warn!("{message}");
-					return xml_error(400, &message);
-				},
-			},
-		};
-
-		let hdr_mode = match params.remove("hdrMode").map(|value| value.parse::<u32>()) {
-			None => None,
-			Some(Ok(value)) => Some(value != 0),
-			Some(Err(error)) => return xml_error(400, &format!("Invalid hdrMode in launch request: {error}.")),
-		};
-		let hdr = hdr_mode == Some(true);
-		let vrr_requested = match client_vrr_requested(&mut params) {
-			Ok(requested) => requested,
-			Err(error) => return xml_error(400, &format!("Invalid clientVrrRequested in launch request: {error}.")),
-		};
-
+	/// Start the requested application, replacing the running one if the client
+	/// confirmed that. Returns once it runs and waits for RTSP.
+	async fn start_application(
+		&self,
+		request: LaunchRequest,
+		peer_address: SocketAddr,
+		client_identity: Option<String>,
+	) -> Result<(), LaunchError> {
+		let application_id = request.application_id;
 		// The session takes its own copy of the entry: later catalog refreshes
 		// cannot change or stop what this launch starts.
 		let catalog = self.library.catalog();
-		let entry = match catalog.find(application_id) {
-			Some(entry) => entry,
-			None => {
-				let message = format!("Couldn't find application with ID {application_id}.");
-				tracing::warn!("{message}");
-				return xml_error(400, &message);
-			},
-		};
-
-		let application = &entry.application;
+		let entry = catalog
+			.find(application_id)
+			.ok_or_else(|| Rejection::invalid(format!("Couldn't find application with ID {application_id}.")))?;
+		let application = entry.application.clone();
+		let mut launch_metadata = request.metadata;
 		launch_metadata.set_application(entry);
 		launch_metadata.client_name = self.launch_client_name(client_identity.as_deref());
 
-		// Another application runs: replace it only once this client confirms
-		// by repeating the request (Vibepollo's protocol, which Nightjar follows
-		// instead of cancelling first). Other clients cancel first and never
-		// reach this; without confirmation the launch reports the session.
-		let replacement = if let Some(running) = self.session_manager.session_view().await
-			&& running.application_id != application_id
-			&& let Some(client) = client_identity.as_deref()
-		{
-			let now = std::time::Instant::now();
-			let confirmed = self
-				.replacements
-				.lock()
-				.unwrap_or_else(|e| e.into_inner())
-				.arm_or_confirm(client, running.epoch, application_id, now);
-			if !confirmed {
-				tracing::info!(
-					running = running.application_id,
-					requested = application_id,
-					"Launch of another application awaits the client's confirmation"
-				);
-				return xml_error(410, REPLACEMENT_CONFIRMATION);
-			}
-			Some(running.application_id)
-		} else {
-			None
-		};
-
+		let replaced = self
+			.confirm_replacement(application_id, client_identity.as_deref())
+			.await?;
 		// Do not consume a key on the initial replacement prompt. Once the
 		// request is complete, reject stale keys before stopping the old app.
-		if let Err((code, message)) = self.reserve_rtsp_key(&keys).await {
-			return xml_error(code, message);
-		}
-		if let Some(running) = replacement {
+		self.reserve_rtsp_key(&request.keys).await?;
+		if let Some(running) = replaced {
 			tracing::info!(
 				running,
 				requested = application_id,
 				"Client confirmed replacing the running application"
 			);
 			if self.session_manager.stop_session_if_application(running).await.is_err() {
-				return xml_error(503, "Failed to stop the running application");
+				return Err(Rejection::new(503, "Failed to stop the running application").into());
 			}
 		}
 
+		let hdr = request.hdr_mode == Some(true);
 		if application.mode == SessionMode::Desktop && hdr {
 			// The client negotiates its codec profile before it launches. The
 			// stream keeps that format and carries the desktop's SDR frames
@@ -246,77 +204,81 @@ impl Webserver {
 			tracing::info!("Desktop Mode streams SDR content; the client's HDR request falls back to SDR");
 		}
 
-		let initialize_result = self
-			.session_manager
+		let title = application.title.clone();
+		let failed = |failure| LaunchError::Failed {
+			title: title.clone(),
+			failure,
+		};
+		self.session_manager
 			.initialize_session(SessionContext {
-				application: application.clone(),
+				application,
 				application_id,
 				launch_metadata,
-				resolution: (width, height),
-				refresh_rate,
-				keys: SessionKeys::Keys(keys),
-				audio_channels,
-				audio_channel_mask,
+				resolution: (request.display.width, request.display.height),
+				refresh_rate: request.display.refresh_rate,
+				keys: SessionKeys::Keys(request.keys),
+				audio_channels: request.audio_channels,
+				audio_channel_mask: request.audio_channel_mask,
 				hdr,
-				hdr_mode,
+				hdr_mode: request.hdr_mode,
 				client_ip: peer_address.ip(),
 				client_identity,
-				vrr_requested,
+				vrr_requested: request.vrr_requested,
 				browser: None,
 			})
-			.await;
+			.await
+			.map_err(failed)?;
 
-		if let Err(failure) = initialize_result {
-			return self.launch_failed(&application.title, &failure);
-		}
-
-		match tokio::time::timeout(
+		let launched = tokio::time::timeout(
 			std::time::Duration::from_secs(APP_LAUNCH_HTTP_TIMEOUT_SECS),
 			self.session_manager.launch_session(),
 		)
 		.await
-		{
-			Ok(Ok(())) => {},
-			Ok(Err(failure)) => {
-				let _ = self.session_manager.stop_session().await;
-				return self.launch_failed(&application.title, &failure);
-			},
-			Err(_) => {
-				tracing::error!("Timed out waiting for application launch result.");
-				// Clean up the partially-initialized session to allow retries.
-				let _ = self.session_manager.stop_session().await;
-				let failure = SessionFailure::new(
-					"launch_timeout",
-					format!(
-						"{} did not finish launching within {APP_LAUNCH_HTTP_TIMEOUT_SECS} seconds.",
-						application.title
-					),
-				)
-				.with_hint(
-					"A pre_command or prep_command may be waiting for something; check the application's hooks and the service log.",
-				);
-				return self.launch_failed(&application.title, &failure);
-			},
+		.unwrap_or_else(|_| {
+			tracing::error!("Timed out waiting for application launch result.");
+			Err(SessionFailure::new(
+				"launch_timeout",
+				format!("{title} did not finish launching within {APP_LAUNCH_HTTP_TIMEOUT_SECS} seconds."),
+			)
+			.with_hint(
+				"A pre_command or prep_command may be waiting for something; check the application's hooks and the service log.",
+			))
+		});
+		if let Err(failure) = launched {
+			// Clean up the partially-initialized session to allow retries.
+			let _ = self.session_manager.stop_session().await;
+			return Err(failed(failure));
 		}
+		Ok(())
+	}
 
-		let mut response = "<root status_code=\"200\">".to_string();
-		response += "<gamesession>1</gamesession>";
-		if let Some(addr) = local_address {
-			let scheme = if encrypted_rtsp { "rtspenc" } else { "rtsp" };
-			response += &format!(
-				"<sessionUrl0>{scheme}://{}:{}</sessionUrl0>",
-				rtsp_host(addr.ip()),
-				self.rtsp_port
-			);
+	/// The running application a launch of `application_id` replaces, if any.
+	///
+	/// Another application is replaced only once this client confirms by
+	/// repeating the request (Vibepollo's protocol, which Nightjar follows
+	/// instead of cancelling first). Other clients cancel first and never reach
+	/// this; without confirmation the launch reports the session.
+	async fn confirm_replacement(&self, application_id: i32, client: Option<&str>) -> Result<Option<i32>, Rejection> {
+		let Some(running) = self.session_manager.session_view().await else {
+			return Ok(None);
+		};
+		let Some(client) = client.filter(|_| running.application_id != application_id) else {
+			return Ok(None);
+		};
+		let confirmed = self
+			.replacements
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.arm_or_confirm(client, running.epoch, application_id, std::time::Instant::now());
+		if confirmed {
+			return Ok(Some(running.application_id));
 		}
-		response += "</root>";
-
-		let mut response = Response::new(Full::new(Bytes::from(response)));
-		response
-			.headers_mut()
-			.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
-
-		response
+		tracing::info!(
+			running = running.application_id,
+			requested = application_id,
+			"Launch of another application awaits the client's confirmation"
+		);
+		Err(Rejection::new(410, REPLACEMENT_CONFIRMATION))
 	}
 
 	pub(super) async fn resume(
@@ -326,87 +288,37 @@ impl Webserver {
 		peer_address: SocketAddr,
 		client_identity: Option<String>,
 	) -> Response<Full<Bytes>> {
+		match self.resume_session(&mut params, peer_address, client_identity).await {
+			Ok(encrypted_rtsp) => self.session_started("resume", local_address, encrypted_rtsp),
+			Err(rejection) => rejection.response(),
+		}
+	}
+
+	/// Give the session to the requesting client; returns whether its RTSP is
+	/// encrypted.
+	async fn resume_session(
+		&self,
+		params: &mut HashMap<String, String>,
+		peer_address: SocketAddr,
+		client_identity: Option<String>,
+	) -> Result<bool, Rejection> {
 		// The whole request is validated before the session manager publishes
 		// keys or rotates authorization, so a malformed resume changes nothing.
-		let encrypted_rtsp = match self.rtsp_encryption(&params, peer_address) {
-			Ok(encrypted) => encrypted,
-			Err((code, message)) => return xml_error(code, message),
-		};
-		let keys = match request_keys(&mut params, "resume") {
-			Ok(keys) => keys.with_rtsp_encryption(encrypted_rtsp),
-			Err(message) => {
-				tracing::warn!("{message}");
-				return xml_error(400, &message);
-			},
-		};
-
-		let mut resume_request = crate::session::ResumeRequest {
-			client_identity,
-			..Default::default()
-		};
-		if let Some(mode) = params.remove("mode") {
-			match DisplayMode::parse(&mode) {
-				Ok(mode) => {
-					resume_request.resolution = Some((mode.width, mode.height));
-					resume_request.refresh_rate = Some(mode.refresh_rate);
-				},
-				Err(reason) => return xml_error(400, &format!("Invalid mode in resume request: {reason}.")),
-			}
-		}
-		if let Some(hdr_mode) = params.remove("hdrMode") {
-			match hdr_mode.parse::<u32>() {
-				Ok(value) => resume_request.hdr = Some(value != 0),
-				Err(error) => return xml_error(400, &format!("Invalid hdrMode in resume request: {error}.")),
-			}
-		}
-		if let Some(surround_audio_info) = params.remove("surroundAudioInfo") {
-			match negotiation::surround_audio_info(&surround_audio_info) {
-				Ok((channels, mask)) => {
-					resume_request.audio_channels = Some(channels);
-					resume_request.audio_channel_mask = Some(mask);
-				},
-				Err(reason) => return xml_error(400, &format!("Invalid resume request: {reason}.")),
-			}
-		}
-		// Per connection: a client that does not ask (any standard Moonlight)
-		// gets fixed pacing even when the previous client asked for VRR.
-		match client_vrr_requested(&mut params) {
-			Ok(requested) => resume_request.vrr_requested = requested,
-			Err(error) => return xml_error(400, &format!("Invalid clientVrrRequested in resume request: {error}.")),
-		}
-
+		let encrypted_rtsp = self.rtsp_encryption(params, peer_address)?;
+		let keys = request_keys(params, "resume")
+			.map_err(Rejection::invalid)?
+			.with_rtsp_encryption(encrypted_rtsp);
+		let request = resume_parameters(params, client_identity)?;
 		// Complete admission before rotating the current authorization or keys.
-		if let Err((code, message)) = self.reserve_rtsp_key(&keys).await {
-			return xml_error(code, message);
-		}
-		if let Err(error) = self
-			.session_manager
-			.resume_session(keys, resume_request, peer_address.ip())
+		self.reserve_rtsp_key(&keys).await?;
+		self.session_manager
+			.resume_session(keys, request, peer_address.ip())
 			.await
-		{
-			let message = "Failed to update session keys";
-			tracing::warn!(%error, "{message}");
-			return xml_error(400, message);
-		}
-
-		let mut response = "<root status_code=\"200\">".to_string();
-		if let Some(addr) = local_address {
-			let scheme = if encrypted_rtsp { "rtspenc" } else { "rtsp" };
-			response += &format!(
-				"<sessionUrl0>{scheme}://{}:{}</sessionUrl0>",
-				rtsp_host(addr.ip()),
-				self.rtsp_port
-			);
-		}
-		response += "<resume>1</resume>";
-		response += "</root>";
-
-		let mut response = Response::new(Full::new(Bytes::from(response)));
-		response
-			.headers_mut()
-			.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
-
-		response
+			.map_err(|error| {
+				tracing::warn!(%error, "Cannot resume the session");
+				Rejection::invalid("Failed to update session keys")
+			})?;
+		Ok(encrypted_rtsp)
 	}
 
 	pub(super) async fn cancel(&self, params: HashMap<String, String>) -> Response<Full<Bytes>> {

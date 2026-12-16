@@ -835,7 +835,7 @@ async fn rtsp_encryption_policy_matches_corever_at_http_boundary() {
 		assert_eq!(
 			server
 				.rtsp_encryption(&params, peer)
-				.map_err(|(code, _)| code),
+				.map_err(|rejection| rejection.status),
 			expected
 		);
 	}

@@ -1,7 +1,121 @@
 //! Query parameters of launch and resume requests.
 
-use crate::session::{LaunchMetadata, SessionKeyData};
+use crate::session::negotiation::{self, DisplayMode};
+use crate::session::stream::audio::AudioChannels;
+use crate::session::{LaunchMetadata, ResumeRequest, SessionKeyData};
 use std::collections::HashMap;
+
+use super::responses::Rejection;
+
+/// A validated `/launch` request.
+pub(super) struct LaunchRequest {
+	pub(super) application_id: i32,
+	pub(super) display: DisplayMode,
+	pub(super) encrypted_rtsp: bool,
+	pub(super) keys: SessionKeyData,
+	pub(super) metadata: LaunchMetadata,
+	pub(super) audio_channels: AudioChannels,
+	pub(super) audio_channel_mask: u32,
+	pub(super) hdr_mode: Option<bool>,
+	pub(super) vrr_requested: bool,
+}
+
+impl LaunchRequest {
+	pub(super) fn application_id(params: &mut HashMap<String, String>) -> Result<i32, Rejection> {
+		required(params, "appid")?
+			.parse()
+			.map_err(|e| Rejection::invalid(format!("Failed to parse application ID: {e}")))
+	}
+
+	pub(super) fn display(params: &mut HashMap<String, String>) -> Result<DisplayMode, Rejection> {
+		DisplayMode::parse(&required(params, "mode")?)
+			.map_err(|reason| Rejection::invalid(format!("Invalid mode in launch request: {reason}.")))
+	}
+
+	pub(super) fn parse(
+		params: &mut HashMap<String, String>,
+		application_id: i32,
+		display: DisplayMode,
+		encrypted_rtsp: bool,
+	) -> Result<Self, Rejection> {
+		let keys = request_keys(params, "launch")
+			.map_err(Rejection::invalid)?
+			.with_rtsp_encryption(encrypted_rtsp);
+		// These are launch metadata only; they do not enable host audio, game
+		// optimization or any new input/audio behavior.
+		let metadata = launch_client_metadata(params);
+		// Default: stereo (0x30002).
+		let (audio_channels, audio_channel_mask) = surround_audio(params)
+			.map_err(|reason| Rejection::invalid(format!("Invalid launch request: {reason}.")))?
+			.unwrap_or((AudioChannels::Stereo, 0x3));
+		let hdr_mode = flag(params, "hdrMode")
+			.map_err(|error| Rejection::invalid(format!("Invalid hdrMode in launch request: {error}.")))?;
+		let vrr_requested = client_vrr_requested(params)
+			.map_err(|error| Rejection::invalid(format!("Invalid clientVrrRequested in launch request: {error}.")))?;
+		Ok(Self {
+			application_id,
+			display,
+			encrypted_rtsp,
+			keys,
+			metadata,
+			audio_channels,
+			audio_channel_mask,
+			hdr_mode,
+			vrr_requested,
+		})
+	}
+}
+
+fn required(params: &mut HashMap<String, String>, name: &str) -> Result<String, Rejection> {
+	params
+		.remove(name)
+		.ok_or_else(|| Rejection::invalid(format!("Expected '{name}' in launch request, got {:?}.", params.keys())))
+}
+
+/// An optional numeric flag; any value but zero sets it.
+fn flag(params: &mut HashMap<String, String>, name: &str) -> Result<Option<bool>, std::num::ParseIntError> {
+	params
+		.remove(name)
+		.map(|value| value.parse::<u32>().map(|value| value != 0))
+		.transpose()
+}
+
+fn surround_audio(params: &mut HashMap<String, String>) -> Result<Option<(AudioChannels, u32)>, String> {
+	params
+		.remove("surroundAudioInfo")
+		.map(|value| negotiation::surround_audio_info(&value))
+		.transpose()
+}
+
+/// The session-level values of a `/resume` request.
+pub(super) fn resume_parameters(
+	params: &mut HashMap<String, String>,
+	client_identity: Option<String>,
+) -> Result<ResumeRequest, Rejection> {
+	let display = params
+		.remove("mode")
+		.map(|mode| DisplayMode::parse(&mode))
+		.transpose()
+		.map_err(|reason| Rejection::invalid(format!("Invalid mode in resume request: {reason}.")))?;
+	let hdr = flag(params, "hdrMode")
+		.map_err(|error| Rejection::invalid(format!("Invalid hdrMode in resume request: {error}.")))?;
+	let audio =
+		surround_audio(params).map_err(|reason| Rejection::invalid(format!("Invalid resume request: {reason}.")))?;
+	// Per connection: a client that does not ask (any standard Moonlight)
+	// gets fixed pacing even when the previous client asked for VRR.
+	let vrr_requested = client_vrr_requested(params)
+		.map_err(|error| Rejection::invalid(format!("Invalid clientVrrRequested in resume request: {error}.")))?;
+	Ok(ResumeRequest {
+		client_identity,
+		resolution: display.as_ref().map(|mode| (mode.width, mode.height)),
+		refresh_rate: display.as_ref().map(|mode| mode.refresh_rate),
+		hdr,
+		audio_channels: audio.map(|(channels, _)| channels),
+		audio_channel_mask: audio.map(|(_, mask)| mask),
+		vrr_requested,
+		browser: None,
+	})
+}
 
 /// Longest `surroundParams` accepted: channel count, stream count, coupled
 /// stream count and a mapping of at most 8 channels (11 digits), with margin.
@@ -70,9 +184,7 @@ pub(super) fn launch_client_metadata(params: &mut HashMap<String, String>) -> La
 /// (Pyrolight, Nonary's Moonlight fork). Hosts that do not know it ignore it;
 /// absent means not requested.
 pub(super) fn client_vrr_requested(params: &mut HashMap<String, String>) -> Result<bool, std::num::ParseIntError> {
-	params
-		.remove("clientVrrRequested")
-		.map_or(Ok(false), |value| value.parse::<u32>().map(|value| value != 0))
+	Ok(flag(params, "clientVrrRequested")?.unwrap_or(false))
 }
 
 /// Validate the `rikey`/`rikeyid` pair of a launch/resume request. The error
