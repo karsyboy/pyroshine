@@ -89,9 +89,9 @@ pub(crate) fn udp_port_open_here(port: u16) -> bool {
 /// Construct a stream on fixed `port`, retrying while only another process
 /// holds the port (see [`udp_port_open_here`]). A socket still open in this
 /// process is a leak and fails at once; a port held elsewhere for 5 s fails too.
-pub(crate) async fn construct_on_fixed_port<T>(
+pub(crate) async fn construct_on_fixed_port<T, E>(
 	port: u16,
-	mut construct: impl AsyncFnMut() -> Result<T, ()>,
+	mut construct: impl AsyncFnMut() -> Result<T, E>,
 ) -> Result<T, String> {
 	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
 	loop {

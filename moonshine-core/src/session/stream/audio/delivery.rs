@@ -1,16 +1,20 @@
 //! Sends audio packets to the client, and discovers its endpoint.
 
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_shutdown::ShutdownManager;
+use tokio::sync::mpsc;
+
 use crate::session::AuthorizationReceiver;
 use crate::session::authorization::MediaStream;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::{StartWaiter, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
-use crate::session::stream::ReadableUdpSocket;
-use async_shutdown::ShutdownManager;
-use std::time::{Duration, Instant};
-#[cfg(test)]
-use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use crate::session::stream::qos::{self, MediaClass};
+use crate::session::stream::{MediaDemand, ReadableUdpSocket};
 
 /// Direct UDP send target shared between the audio packet handler (which owns
 /// PING discovery, pause barriers and QoS) and `audio-encode`, so encoded audio
@@ -19,16 +23,16 @@ use tokio::sync::mpsc;
 pub(crate) struct DirectAudioTarget {
 	socket: std::net::UdpSocket,
 	authorization: AuthorizationReceiver,
-	endpoint: std::sync::Mutex<Option<(AuthorizationGeneration, std::net::SocketAddr)>>,
-	active_generation: std::sync::atomic::AtomicU64,
+	endpoint: Mutex<Option<(AuthorizationGeneration, SocketAddr)>>,
+	active_generation: AtomicU64,
 	/// Packets queued onto the async fallback channel (e.g. after `WouldBlock`)
 	/// that have not yet been drained by the packet handler. While non-zero,
 	/// subsequent packets also route through the channel to preserve send order.
-	queued_backlog: std::sync::atomic::AtomicUsize,
+	queued_backlog: AtomicUsize,
 	/// When a send error was last logged. A dead route fails every packet
 	/// (about 250 a second with FEC), so failures are logged at most every
 	/// [`SEND_ERROR_LOG_INTERVAL`].
-	last_send_error: std::sync::Mutex<Option<Instant>>,
+	last_send_error: Mutex<Option<Instant>>,
 }
 
 const SEND_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -53,26 +57,24 @@ impl DirectAudioTarget {
 		Ok(Self {
 			socket: std_socket,
 			authorization,
-			endpoint: std::sync::Mutex::new(None),
-			active_generation: std::sync::atomic::AtomicU64::new(0),
-			queued_backlog: std::sync::atomic::AtomicUsize::new(0),
-			last_send_error: std::sync::Mutex::new(None),
+			endpoint: Mutex::new(None),
+			active_generation: AtomicU64::new(0),
+			queued_backlog: AtomicUsize::new(0),
+			last_send_error: Mutex::new(None),
 		})
 	}
 
 	pub(crate) fn note_queued(&self) {
-		self.queued_backlog.fetch_add(1, std::sync::atomic::Ordering::Release);
+		self.queued_backlog.fetch_add(1, Ordering::Release);
 	}
 
 	pub(crate) fn note_drained(&self) {
-		let mut current = self.queued_backlog.load(std::sync::atomic::Ordering::Acquire);
+		let mut current = self.queued_backlog.load(Ordering::Acquire);
 		while current > 0 {
-			match self.queued_backlog.compare_exchange_weak(
-				current,
-				current - 1,
-				std::sync::atomic::Ordering::AcqRel,
-				std::sync::atomic::Ordering::Acquire,
-			) {
+			match self
+				.queued_backlog
+				.compare_exchange_weak(current, current - 1, Ordering::AcqRel, Ordering::Acquire)
+			{
 				Ok(_) => break,
 				Err(observed) => current = observed,
 			}
@@ -84,7 +86,7 @@ impl DirectAudioTarget {
 		started: bool,
 		paused: bool,
 		active_generation: AuthorizationGeneration,
-		client_address: Option<(AuthorizationGeneration, std::net::SocketAddr)>,
+		client_address: Option<(AuthorizationGeneration, SocketAddr)>,
 	) {
 		if started
 			&& !paused
@@ -92,10 +94,9 @@ impl DirectAudioTarget {
 			&& discovered == active_generation
 		{
 			*self.endpoint.lock().unwrap() = Some((active_generation, addr));
-			self.active_generation
-				.store(active_generation.get(), std::sync::atomic::Ordering::Release);
+			self.active_generation.store(active_generation.get(), Ordering::Release);
 		} else {
-			self.active_generation.store(0, std::sync::atomic::Ordering::Release);
+			self.active_generation.store(0, Ordering::Release);
 			*self.endpoint.lock().unwrap() = None;
 		}
 	}
@@ -110,10 +111,10 @@ impl DirectAudioTarget {
 				return DirectSendOutcome::FallbackChannel;
 			}
 		}
-		if self.active_generation.load(std::sync::atomic::Ordering::Acquire) != generation.get() {
+		if self.active_generation.load(Ordering::Acquire) != generation.get() {
 			return DirectSendOutcome::Drop;
 		}
-		if self.queued_backlog.load(std::sync::atomic::Ordering::Acquire) > 0 {
+		if self.queued_backlog.load(Ordering::Acquire) > 0 {
 			return DirectSendOutcome::FallbackChannel;
 		}
 		// Hold the endpoint lock across the non-blocking `send_to` so
@@ -158,154 +159,165 @@ pub(crate) enum AudioPacketMessage {
 	},
 }
 
-/// `worker` was registered by the caller before spawning, so a stop before
-/// `StartB` still waits for this task to drop its socket.
+/// Delivers packets, discovers the client's endpoint and orders epochs.
 ///
 /// Lifecycle commands (pause, epoch activation) and endpoint discovery are
 /// served from the start, so a reconnect can negotiate with workers that never
 /// received `StartB`. Packets are sent only after `StartB`, to the endpoint the
 /// active generation discovered, while that generation is still current.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_handle_audio_packets(
-	packet_rx: mpsc::Receiver<AudioPacketMessage>,
-	socket: UdpSocket,
-	authorization: AuthorizationReceiver,
-	initial_generation: AuthorizationGeneration,
-	demand: crate::session::stream::MediaDemand,
-	start: StartWaiter,
-	stop: ShutdownManager<SessionShutdownReason>,
-	worker: WorkerGuard,
-) {
-	spawn_handle_audio_packets_with_direct(
-		packet_rx,
-		ReadableUdpSocket::from_tokio(socket).unwrap(),
-		authorization,
-		initial_generation,
-		demand,
-		start,
-		stop,
-		worker,
-		None,
-	);
+pub(super) struct PacketHandler {
+	pub packets: mpsc::Receiver<AudioPacketMessage>,
+	pub socket: ReadableUdpSocket,
+	pub authorization: AuthorizationReceiver,
+	/// The active generation: packets of any other are dropped.
+	pub generation: AuthorizationGeneration,
+	pub demand: MediaDemand,
+	/// Kept up to date with where the encoder thread may send itself.
+	pub direct: Option<Arc<DirectAudioTarget>>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_handle_audio_packets_with_direct(
-	packet_rx: mpsc::Receiver<AudioPacketMessage>,
-	socket: ReadableUdpSocket,
-	authorization: AuthorizationReceiver,
-	initial_generation: AuthorizationGeneration,
-	demand: crate::session::stream::MediaDemand,
-	start: StartWaiter,
-	stop: ShutdownManager<SessionShutdownReason>,
-	worker: WorkerGuard,
-	direct_target: Option<std::sync::Arc<DirectAudioTarget>>,
-) {
-	tokio::spawn(async move {
-		// Declared first so it is released after the socket, cloned direct-target
-		// socket, and channel below.
-		let _worker = worker;
-		let socket = socket;
-		let direct_target = direct_target;
-		let mut packet_rx = packet_rx;
-		if stop.is_shutdown_triggered() {
-			tracing::debug!("Audio packet handler stopped before start signal.");
-			return;
-		}
+impl PacketHandler {
+	/// `worker` was registered by the caller before spawning, so a stop before
+	/// `StartB` still waits for this task to drop its socket.
+	pub fn spawn(self, start: StartWaiter, stop: ShutdownManager<SessionShutdownReason>, worker: WorkerGuard) {
+		let delivery = Delivery {
+			handler: self,
+			started: false,
+			paused: false,
+			client: None,
+		};
+		tokio::spawn(async move {
+			// Declared first so it is released after the sockets and channel.
+			let _worker = worker;
+			delivery.run(start, stop).await;
+		});
+	}
+}
+
+struct Delivery {
+	handler: PacketHandler,
+	started: bool,
+	paused: bool,
+	/// The endpoint a generation's PING came from.
+	client: Option<(AuthorizationGeneration, SocketAddr)>,
+}
+
+impl Delivery {
+	async fn run(mut self, start: StartWaiter, stop: ShutdownManager<SessionShutdownReason>) {
 		let start = start.wait(&stop);
 		tokio::pin!(start);
-		let mut started = false;
-
 		let mut buf = [0; 1024];
-		let mut client_address = None;
-		let mut paused = false;
-		let mut active_generation = initial_generation;
-		let publish_direct =
-			|started: bool, paused: bool, active_generation: AuthorizationGeneration, client_address| {
-				if let Some(target) = &direct_target {
-					target.publish(started, paused, active_generation, client_address);
-				}
-			};
-
 		while !stop.is_shutdown_triggered() {
 			tokio::select! {
-				result = &mut start, if !started => {
+				result = &mut start, if !self.started => {
 					if result.is_err() {
 						tracing::debug!("Audio packet handler stopped before start signal.");
 						break;
 					}
-					started = true;
-					publish_direct(started, paused, active_generation, client_address);
+					self.started = true;
+					self.publish();
 				},
-				message = stop.wrap_cancel(packet_rx.recv()) => {
-					match message {
-						Ok(Some(AudioPacketMessage::Pause(ready))) => {
-							if !paused { client_address = None; }
-							paused = true;
-							demand.set(false);
-							publish_direct(started, paused, active_generation, client_address);
-							let _ = ready.send(());
-						},
-						Ok(Some(AudioPacketMessage::BeginEpoch { generation, qos, ready })) => {
-							active_generation = generation;
-							paused = false;
-							demand.set(true);
-							crate::session::stream::qos::apply(&socket, crate::session::stream::qos::MediaClass::Audio, qos);
-							publish_direct(started, paused, active_generation, client_address);
-							let _ = ready.send(());
-						},
-						Ok(Some(AudioPacketMessage::Packet { generation, data: packet })) => {
-							let deliverable = started && !paused && generation == active_generation;
-							let browser = {
-								let current = authorization.borrow();
-								(deliverable && generation == current.generation()).then(|| current.browser().cloned()).flatten()
-							};
-							if let Some(browser) = browser {
-								// A browser gets the Opus data packets of its unencrypted context;
-								// it conceals a lost packet instead of using audio FEC.
-								if let Some(opus) = crate::session::browser::audio_payload(&packet) {
-									browser.send_audio(opus.to_vec());
-								}
-							} else if let Some((_, client_address)) = client_address.filter(|(discovered, _)| started && !paused && *discovered == generation && generation == active_generation && generation == authorization.borrow().generation())
-								&& let Err(e) = stop.wrap_cancel(socket.send_to(packet.as_slice(), client_address)).await.unwrap_or(Ok(0)) {
-									tracing::warn!("Failed to send packet to client: {e}");
-								}
-							if let Some(target) = &direct_target {
-								target.note_drained();
-							}
-						},
-						_ => {
-							tracing::debug!("Audio packet channel closed.");
-							break;
-						},
-					}
+				message = stop.wrap_cancel(self.handler.packets.recv()) => match message {
+					Ok(Some(message)) => self.handle(message, &stop).await,
+					_ => {
+						tracing::debug!("Audio packet channel closed.");
+						break;
+					},
 				},
-
-				message = stop.wrap_cancel(socket.recv_from(&mut buf)) => {
-					let (len, address) = match message {
-						Ok(Ok((len, address))) => (len, address),
-						Ok(Err(e)) => {
-							tracing::warn!("Failed to receive message: {e}");
-							break;
-						},
-						Err(_) => break,
-					};
-
-					// Only the current launch/resume generation may (re)discover the
-					// destination; the source port may change (NAT, client sockets).
-					if authorization.borrow().admits_media_ping(MediaStream::Audio, address, &buf[..len]) {
-						tracing::trace!("Received audio stream PING message from {address}.");
-						client_address = Some((authorization.borrow().generation(), address));
-						publish_direct(started, paused, active_generation, client_address);
-					} else {
-						tracing::debug!(%address, len, "Ignoring unauthorized audio endpoint discovery datagram");
-					}
+				received = stop.wrap_cancel(self.handler.socket.recv_from(&mut buf)) => match received {
+					Ok(Ok((len, address))) => self.discover(address, &buf[..len]),
+					Ok(Err(error)) => {
+						tracing::warn!("Failed to receive message: {error}");
+						break;
+					},
+					Err(_) => break,
 				},
 			}
 		}
-
-		publish_direct(false, true, active_generation, None);
+		if let Some(direct) = &self.handler.direct {
+			direct.publish(false, true, self.handler.generation, None);
+		}
 		tracing::debug!("Audio packet stream stopped.");
-	});
+	}
+
+	async fn handle(&mut self, message: AudioPacketMessage, stop: &ShutdownManager<SessionShutdownReason>) {
+		match message {
+			AudioPacketMessage::Pause(ready) => {
+				// A repeated pause keeps what was discovered since the first.
+				if !self.paused {
+					self.client = None;
+				}
+				self.paused = true;
+				self.handler.demand.set(false);
+				self.publish();
+				let _ = ready.send(());
+			},
+			AudioPacketMessage::BeginEpoch { generation, qos, ready } => {
+				self.handler.generation = generation;
+				self.paused = false;
+				self.handler.demand.set(true);
+				qos::apply(&self.handler.socket, MediaClass::Audio, qos);
+				self.publish();
+				let _ = ready.send(());
+			},
+			AudioPacketMessage::Packet { generation, data } => {
+				self.deliver(generation, &data, stop).await;
+				if let Some(direct) = &self.handler.direct {
+					direct.note_drained();
+				}
+			},
+		}
+	}
+
+	async fn deliver(
+		&self,
+		generation: AuthorizationGeneration,
+		packet: &[u8],
+		stop: &ShutdownManager<SessionShutdownReason>,
+	) {
+		if !self.started || self.paused || generation != self.handler.generation {
+			return;
+		}
+		let browser = {
+			let current = self.handler.authorization.borrow();
+			if generation != current.generation() {
+				return;
+			}
+			current.browser().cloned()
+		};
+		if let Some(browser) = browser {
+			// A browser gets the Opus data packets of its unencrypted context;
+			// it conceals a lost packet instead of using audio FEC.
+			if let Some(opus) = crate::session::browser::audio_payload(packet) {
+				browser.send_audio(opus.to_vec());
+			}
+		} else if let Some((discovered, address)) = self.client
+			&& discovered == generation
+			&& let Ok(Err(error)) = stop.wrap_cancel(self.handler.socket.send_to(packet, address)).await
+		{
+			tracing::warn!("Failed to send packet to client: {error}");
+		}
+	}
+
+	/// Only the current launch/resume generation may (re)discover the
+	/// destination; the source port may change (NAT, client sockets).
+	fn discover(&mut self, address: SocketAddr, datagram: &[u8]) {
+		let generation = {
+			let authorization = self.handler.authorization.borrow();
+			if !authorization.admits_media_ping(MediaStream::Audio, address, datagram) {
+				tracing::debug!(%address, len = datagram.len(), "Ignoring unauthorized audio endpoint discovery datagram");
+				return;
+			}
+			authorization.generation()
+		};
+		tracing::trace!("Received audio stream PING message from {address}.");
+		self.client = Some((generation, address));
+		self.publish();
+	}
+
+	fn publish(&self) {
+		if let Some(direct) = &self.handler.direct {
+			direct.publish(self.started, self.paused, self.handler.generation, self.client);
+		}
+	}
 }

@@ -12,6 +12,7 @@ use self::{feedback::FeedbackCommand, input::InputHandler};
 use crate::session::SessionContext;
 use crate::session::capture::frame::HdrModeState;
 use crate::session::capture::input::CaptureInputEvent;
+use crate::session::error::StreamSetupError;
 use crate::session::lifecycle::WorkerGuard;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::status::ClientPresence;
@@ -92,7 +93,7 @@ impl ControlStream {
 		input_tx: calloop::channel::Sender<CaptureInputEvent>,
 		device_tag: Option<String>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
-	) -> Result<Self, ()> {
+	) -> Result<Self, StreamSetupError> {
 		let input_handler = InputHandler::new(
 			input_tx,
 			stop_session_manager.clone(),
@@ -101,9 +102,7 @@ impl ControlStream {
 		)?;
 
 		let socket_address = SocketAddr::new(
-			address
-				.parse()
-				.map_err(|e| tracing::warn!("Failed to parse address ({}): {e}", address))?,
+			address.parse().map_err(|_| StreamSetupError::Address(address))?,
 			config.port,
 		);
 
@@ -117,7 +116,7 @@ impl ControlStream {
 			..Default::default()
 		};
 
-		let host = Host::new(host_config).map_err(|e| tracing::error!("Failed to create enet host: {e}"))?;
+		let host = Host::new(host_config).map_err(StreamSetupError::Control)?;
 
 		tracing::debug!("Listening for control messages on {:?}", socket_address);
 

@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 use async_shutdown::{DelayShutdownToken, ShutdownManager};
 use tokio::net::UdpSocket;
 
-use super::encoder::audio_iv;
+use super::rtp::audio_iv;
 use crate::session::keys::ActiveKeys;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::audio::CAPTURE_SAMPLE_RATE;

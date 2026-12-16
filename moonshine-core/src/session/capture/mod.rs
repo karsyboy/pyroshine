@@ -332,7 +332,7 @@ pub(crate) fn start_capture_thread<R: Send + 'static>(
 	body: impl FnOnce(mpsc::SyncSender<R>) -> Result<(), String> + Send + 'static,
 ) -> Result<R, String> {
 	let worker =
-		WorkerGuard::register(stop, reason).map_err(|()| format!("the session stopped before the {name} started"))?;
+		WorkerGuard::register(stop, reason).map_err(|_| format!("the session stopped before the {name} started"))?;
 	let (ready_tx, ready_rx) = mpsc::sync_channel(1);
 	// Why the thread ended before readiness. The body drops its ready sender
 	// before this is sent, so a disconnected ready channel waits briefly for it.

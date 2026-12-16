@@ -6,6 +6,7 @@
 //! operator-facing counterpart for launching a session.
 
 use super::keys::RtspKeyError;
+use super::lifecycle::SessionStopped;
 
 /// Why the capture backend or a media worker could not follow the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -36,6 +37,33 @@ impl std::fmt::Display for Worker {
 			Self::Video => "video",
 		})
 	}
+}
+
+/// Why a stream's socket or one of its workers could not be set up.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum StreamSetupError {
+	#[error("cannot open the UDP socket: {0}")]
+	Socket(#[source] std::io::Error),
+	#[error("{0} is not an address to listen on")]
+	Address(String),
+	#[error("cannot open the ENet host: {0}")]
+	Control(#[source] tokio_enet::Error),
+	#[error("no runtime directory for the PulseAudio socket")]
+	NoRuntimeDirectory,
+	#[error("cannot open the PulseAudio socket: {0}")]
+	PulseSocket(#[source] std::io::Error),
+	#[error("cannot start the audio source: {0}")]
+	AudioSource(#[source] Box<dyn std::error::Error + Send + Sync>),
+	#[error("cannot {step} the Opus encoder: {source}")]
+	Opus { step: &'static str, source: opus::Error },
+	#[error("no capture to encode: {0}")]
+	Capture(String),
+	#[error("cannot start the {name} thread: {source}")]
+	Thread { name: &'static str, source: std::io::Error },
+	#[error("the packet handler ended")]
+	PacketHandlerEnded,
+	#[error(transparent)]
+	Stopped(#[from] SessionStopped),
 }
 
 /// Why the session manager could not be created.

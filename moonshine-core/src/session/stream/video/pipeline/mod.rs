@@ -47,6 +47,7 @@ use self::error::{EncoderError, encoder_stop_cause};
 use self::io::PipelineIo;
 use crate::session::capture::admission::CaptureReceiver;
 use crate::session::capture::frame::HdrModeState;
+use crate::session::error::StreamSetupError;
 use crate::session::failure::StopCauseSlot;
 use crate::session::lifecycle::{StartWaiter, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
@@ -93,11 +94,9 @@ pub(crate) struct VideoPipeline {
 impl VideoPipeline {
 	/// Start the encoding thread. It ends with the session; a thread that ends
 	/// on its own stops the session.
-	pub fn spawn(self) -> Result<(), ()> {
+	pub fn spawn(self) -> Result<(), StreamSetupError> {
 		tracing::debug!("Initializing video pipeline.");
-		let capture_context = self.frames.context().map_err(|error| {
-			tracing::error!(%error, "Cannot start video pipeline");
-		})?;
+		let capture_context = self.frames.context().map_err(StreamSetupError::Capture)?;
 		let fec_pool = fec_thread_pool(self.config.fec_threads);
 		// Called from within the session runtime, which the encoding thread
 		// spawns its packet consumers on.
@@ -145,7 +144,10 @@ impl VideoPipeline {
 				let _worker = worker;
 				inner.run(io, start);
 			})
-			.map_err(|e| tracing::error!("Failed to start video pipeline thread: {e}"))?;
+			.map_err(|source| StreamSetupError::Thread {
+				name: "video pipeline",
+				source,
+			})?;
 		Ok(())
 	}
 }

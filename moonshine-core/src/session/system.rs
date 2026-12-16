@@ -6,7 +6,7 @@ use super::application::ApplicationContext;
 use super::application::SessionMode;
 use super::capture::frame::HdrModeState;
 use super::capture::{CaptureBackend, CapturePacing, CaptureSettings, CaptureSource, LiveCapture};
-use super::error::{StreamError, Worker};
+use super::error::{StreamError, StreamSetupError, Worker};
 use super::failure::{SessionFailure, StopCauseSlot};
 use super::inhibit::SleepInhibitor;
 use super::lifecycle::StartLatch;
@@ -180,7 +180,8 @@ impl SessionBackend for SystemSession {
 
 /// A stream socket could not be created. The common cause is another process
 /// (often another streaming host such as Sunshine) holding its port.
-fn stream_setup_failure(stream: &str, port: u16) -> SessionFailure {
+fn stream_setup_failure(stream: &str, port: u16, error: &StreamSetupError) -> SessionFailure {
+	tracing::error!(stream, port, %error, "Cannot set up a stream");
 	SessionFailure::new(
 		"stream_setup_failed",
 		format!("Pyroshine could not open the {stream} stream on UDP port {port}."),
@@ -190,6 +191,11 @@ fn stream_setup_failure(stream: &str, port: u16) -> SessionFailure {
 		 or change the port in the configuration. {}",
 		failure::SEE_SERVICE_LOG
 	))
+}
+
+fn start_failure(worker: Worker, error: &StreamSetupError) -> StreamError {
+	tracing::error!(%worker, %error, "Cannot start a stream");
+	StreamError::Start(worker)
 }
 
 /// Initialized session state — components created, capture and app not yet started.
@@ -245,7 +251,7 @@ impl InitializedSession {
 		};
 		let audio = AudioStream::new(config.audio.clone(), config.address.clone(), audio_source, stop.clone())
 			.await
-			.map_err(|()| stream_setup_failure("audio", config.audio.port))?
+			.map_err(|error| stream_setup_failure("audio", config.audio.port, &error))?
 			.with_counters(backend.counters.clone());
 		let video_stream = VideoStream::new(
 			config.video.clone(),
@@ -260,7 +266,7 @@ impl InitializedSession {
 			},
 		)
 		.await
-		.map_err(|()| stream_setup_failure("video", config.video.port))?;
+		.map_err(|error| stream_setup_failure("video", config.video.port, &error))?;
 		// Game Mode's pads go to the application's sandbox; Desktop Mode's to the desktop.
 		let device_tag = context
 			.application
@@ -275,7 +281,7 @@ impl InitializedSession {
 			device_tag,
 			stop.clone(),
 		)
-		.map_err(|()| stream_setup_failure("control", config.control.port))?;
+		.map_err(|error| stream_setup_failure("control", config.control.port, &error))?;
 
 		Ok(Self {
 			seat_input,
@@ -483,12 +489,12 @@ impl LaunchedSession {
 				authorization_rx.clone(),
 				stop.clone(),
 			)
-			.map_err(|()| StreamError::Start(Worker::Video))?;
+			.map_err(|error| start_failure(Worker::Video, &error))?;
 
 		// Start audio stream — gated, returns AudioStartHandle.
 		let audio_trigger = audio
 			.start(audio_ctx.clone(), keys_rx, generation, authorization_rx.clone())
-			.map_err(|()| StreamError::Start(Worker::Audio))?;
+			.map_err(|error| start_failure(Worker::Audio, &error))?;
 
 		// Start latches for external triggering (e.g. bench binary).
 		let latches = vec![video_handle.start_latch(), audio_trigger.start_latch()];

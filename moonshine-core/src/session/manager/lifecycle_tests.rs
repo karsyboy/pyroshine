@@ -164,7 +164,7 @@ impl FakeBackend {
 
 	/// Spawn a worker registered with the session like production workers.
 	fn spawn_worker(&self, stop: &ShutdownManager<SessionShutdownReason>, start: Option<StartLatch>) -> Result<(), ()> {
-		let guard = WorkerGuard::register(stop, SessionShutdownReason::VideoPacketHandlerStopped)?;
+		let guard = WorkerGuard::register(stop, SessionShutdownReason::VideoPacketHandlerStopped).map_err(drop)?;
 		let resource = Resource::new(&self.counters);
 		let counters = self.counters.clone();
 		let stop = stop.clone();

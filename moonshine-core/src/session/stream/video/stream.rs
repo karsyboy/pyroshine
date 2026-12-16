@@ -1,6 +1,7 @@
 //! Creates the video socket and spawns the encoder and the packet sender.
 
 use crate::session::capture::frame::HdrModeState;
+use crate::session::error::StreamSetupError;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::{StartLatch, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
@@ -48,16 +49,16 @@ impl VideoStream {
 		encoder_table: EncoderTable,
 		address: &str,
 		io: VideoStreamIo,
-	) -> Result<Self, ()> {
+	) -> Result<Self, StreamSetupError> {
 		tracing::debug!("Initializing video stream.");
 
-		let socket = UdpGsoSocket::new(address, config.port).await?;
+		let socket = UdpGsoSocket::new(address, config.port)
+			.await
+			.map_err(StreamSetupError::Socket)?;
 
 		tracing::debug!(
 			"Listening for video messages on {}",
-			socket
-				.local_addr()
-				.map_err(|e| tracing::warn!("Failed to get local address associated with video socket: {e}"))?
+			socket.local_addr().map_err(StreamSetupError::Socket)?
 		);
 
 		Ok(Self {
@@ -75,7 +76,7 @@ impl VideoStream {
 		generation: AuthorizationGeneration,
 		authorization_rx: AuthorizationReceiver,
 		stop: ShutdownManager<SessionShutdownReason>,
-	) -> Result<VideoStreamHandle, ()> {
+	) -> Result<VideoStreamHandle, StreamSetupError> {
 		let Self {
 			socket,
 			config,
@@ -160,8 +161,7 @@ impl VideoStream {
 			stop,
 			stop_cause,
 		}
-		.spawn()
-		.map_err(|()| tracing::error!("Failed to create video pipeline"))?;
+		.spawn()?;
 
 		Ok(VideoStreamHandle {
 			rate_control,

@@ -137,8 +137,7 @@ impl PulseServer {
 
 		// The server owns the fixed-name Pulse socket; the next session may bind
 		// it only after this worker has exited.
-		let worker = WorkerGuard::register(&stop, SessionShutdownReason::PulseServerStopped)
-			.map_err(|()| std::io::Error::other("session stopped before the PulseAudio server started"))?;
+		let worker = WorkerGuard::register(&stop, SessionShutdownReason::PulseServerStopped)?;
 		std::thread::Builder::new()
 			.name("pulse-server".to_string())
 			.spawn(move || {

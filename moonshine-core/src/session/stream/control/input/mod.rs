@@ -12,6 +12,7 @@ use self::ownership::FeedbackRoute;
 use self::remap::{HoldToHome, HoldTransition};
 use self::touch::{Pen, PointerEventKind, Touch};
 use crate::session::capture::input::CaptureInputEvent;
+use crate::session::error::StreamSetupError;
 use crate::session::manager::SessionShutdownReason;
 
 use self::{
@@ -166,7 +167,7 @@ impl InputHandler {
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		gamepad_config: GamepadConfig,
 		device_tag: Option<String>,
-	) -> Result<Self, ()> {
+	) -> Result<Self, StreamSetupError> {
 		Self::with_gamepads(
 			input_tx,
 			stop_session_manager,
@@ -182,7 +183,7 @@ impl InputHandler {
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		gamepad_config: GamepadConfig,
 		create_gamepad: F,
-	) -> Result<Self, ()>
+	) -> Result<Self, StreamSetupError>
 	where
 		D: VirtualGamepad + 'static,
 		F: Fn(&GamepadInfo, FeedbackRoute, VirtualIdentity) -> Result<D, ()> + Send + 'static,
@@ -213,7 +214,10 @@ impl InputHandler {
 						.await;
 				});
 			})
-			.map_err(|e| tracing::error!("Failed to spawn gamepad input thread: {e}"))?;
+			.map_err(|source| StreamSetupError::Thread {
+				name: "gamepad input",
+				source,
+			})?;
 
 		Ok(Self {
 			input_tx,

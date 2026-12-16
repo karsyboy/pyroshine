@@ -484,10 +484,8 @@ impl std::os::fd::AsRawFd for UdpGsoSocket {
 }
 
 impl UdpGsoSocket {
-	pub async fn new(address: &str, port: u16) -> Result<Self, ()> {
-		let socket = ReadableUdpSocket::bind((address, port))
-			.await
-			.map_err(|e| tracing::error!("Failed to bind to UDP socket: {e}"))?;
+	pub async fn new(address: &str, port: u16) -> std::io::Result<Self> {
+		let socket = ReadableUdpSocket::bind((address, port)).await?;
 		// Keep the OS default SO_SNDBUF (`net.core.wmem_default`, ~208 KiB); do
 		// not raise it. For UDP it is the only bound on what one socket queues
 		// below it, since sent bytes stay charged until the NIC completes them.
@@ -496,8 +494,7 @@ impl UdpGsoSocket {
 		// target, which drop them after sendmsg already succeeded. At the
 		// default the socket reports WouldBlock first and the rest of the frame
 		// waits in the pacer, where nothing is dropped.
-		let udp_state = UdpSocketState::new(UdpSockRef::from(socket.as_std()))
-			.map_err(|e| tracing::error!("Failed to initialize UDP socket state: {e}"))?;
+		let udp_state = UdpSocketState::new(UdpSockRef::from(socket.as_std()))?;
 		// Diagnostic-only bypass; intentionally not a user-facing tuning knob.
 		let disable_gso = std::env::var_os("MOONSHINE_VIDEO_DISABLE_GSO").is_some();
 		if disable_gso {

@@ -1,40 +1,39 @@
-use crate::session::error::{StreamError, Worker};
-use crate::session::ids::AuthorizationGeneration;
-use crate::session::stream::audio::pulse_server::PulseServerConfig;
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_shutdown::ShutdownManager;
 #[cfg(test)]
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
+use self::desktop::DesktopAudio;
+use self::encoder::{AudioEncoder, PacketLink};
+use self::pulse_server::{CAPTURE_SAMPLE_RATE, PulseServer, PulseServerConfig};
+use crate::session::error::{StreamError, StreamSetupError, Worker};
+use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::{StartLatch, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
-use crate::session::stream::ReadableUdpSocket;
+use crate::session::stream::qos::{self, MediaClass};
+use crate::session::stream::{MediaDemand, ReadableUdpSocket};
 use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 
-use self::encoder::AudioEncoder;
-use self::pulse_server::{CAPTURE_SAMPLE_RATE, PulseServer};
-
 mod buffer;
+mod config;
+mod delivery;
 mod desktop;
 mod encoder;
+mod frame_queue;
 mod interval_timer;
 mod microphone;
 mod pulse_server;
-
-mod config;
-mod delivery;
-mod frame_queue;
+mod rtp;
 
 pub(crate) use self::config::ALL_AUDIO_CONFIGS;
 pub use self::config::{
 	AudioChannels, AudioConfig, AudioQuality, AudioStreamConfig, AudioStreamContext, OpusStreamConfig,
 };
-#[cfg(test)]
-use self::delivery::spawn_handle_audio_packets;
-use self::delivery::spawn_handle_audio_packets_with_direct;
+use self::delivery::PacketHandler;
 pub(crate) use self::delivery::{AudioPacketMessage, DirectAudioTarget, DirectSendOutcome};
 pub(crate) use self::frame_queue::{AudioFrameReceiver, AudioFrameSender, audio_frame_channel};
 
@@ -55,9 +54,9 @@ pub(crate) struct AudioStartHandle {
 impl AudioStartHandle {
 	/// A handle not connected to an encoder, for control-stream tests, and the
 	/// number of pause barriers it has acknowledged.
-	pub(crate) fn for_test() -> (Self, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+	pub(crate) fn for_test() -> (Self, Arc<std::sync::atomic::AtomicUsize>) {
 		let (packet_tx, mut packet_rx) = mpsc::channel(4);
-		let pauses = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let pauses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 		tokio::spawn({
 			let pauses = pauses.clone();
 			async move {
@@ -83,7 +82,7 @@ pub(crate) struct AudioEncoderReconfigure {
 	generation: AuthorizationGeneration,
 	keys: crate::session::keys::ActiveKeys,
 	context: AudioStreamContext,
-	applied: tokio::sync::oneshot::Sender<Result<(), ()>>,
+	applied: tokio::sync::oneshot::Sender<Result<(), StreamSetupError>>,
 }
 
 pub(crate) struct PulseReconfigure {
@@ -158,8 +157,10 @@ impl AudioStartHandle {
 			.map_err(|_| STOPPED)?;
 		match waiting.await {
 			Ok(Ok(())) => Ok(()),
-			// The encoder logged why it refused the new context.
-			Ok(Err(())) => Err(StreamError::Start(Worker::Audio)),
+			Ok(Err(error)) => {
+				tracing::warn!(%error, "The audio encoder cannot use the new settings");
+				Err(StreamError::Start(Worker::Audio))
+			},
 			Err(_) => Err(STOPPED),
 		}
 	}
@@ -187,15 +188,12 @@ pub(crate) struct AudioStream {
 	source: AudioSource,
 	stop: ShutdownManager<SessionShutdownReason>,
 	/// Counts audio underruns for management telemetry.
-	counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
+	counters: Arc<crate::session::stream::counters::StreamCounters>,
 }
 
 impl AudioStream {
 	/// Count this stream's audio underruns in `counters`.
-	pub(crate) fn with_counters(
-		mut self,
-		counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
-	) -> Self {
+	pub(crate) fn with_counters(mut self, counters: Arc<crate::session::stream::counters::StreamCounters>) -> Self {
 		self.counters = counters;
 		self
 	}
@@ -205,25 +203,12 @@ impl AudioStream {
 		address: String,
 		source: AudioSource,
 		stop: ShutdownManager<SessionShutdownReason>,
-	) -> Result<Self, ()> {
+	) -> Result<Self, StreamSetupError> {
 		if let AudioSource::Desktop { .. } = source {
-			let udp_socket = ReadableUdpSocket::bind((address.as_str(), config.port))
-				.await
-				.map_err(|e| tracing::error!("Failed to bind to UDP socket: {e}"))?;
-			let microphone = bind_microphone(&config, &address).await;
-			return Ok(AudioStream {
-				pulse_socket: None,
-				pulse_socket_path: PathBuf::new(),
-				desktop_sink: None,
-				udp_socket,
-				microphone,
-				source,
-				stop,
-				counters: Default::default(),
-			});
+			return Self::open(&config, &address, source, None, stop).await;
 		}
 		let pulse_socket_dir = dirs::runtime_dir()
-			.ok_or_else(|| tracing::error!("Failed to get runtime directory for PulseAudio socket"))?
+			.ok_or(StreamSetupError::NoRuntimeDirectory)?
 			// Its own per application unit: a benchmark beside the server must
 			// not replace the server's socket.
 			.join(crate::session::pulse_runtime_subdir())
@@ -237,40 +222,41 @@ impl AudioStream {
 		config: AudioStreamConfig,
 		address: String,
 		stop: ShutdownManager<SessionShutdownReason>,
-		pulse_socket_dir: &std::path::Path,
-	) -> Result<Self, ()> {
-		tracing::debug!("Initializing audio stream.");
+		pulse_socket_dir: &Path,
+	) -> Result<Self, StreamSetupError> {
+		Self::open(&config, &address, AudioSource::Pulse, Some(pulse_socket_dir), stop).await
+	}
 
-		let udp_socket = ReadableUdpSocket::bind((address.as_str(), config.port))
+	async fn open(
+		config: &AudioStreamConfig,
+		address: &str,
+		source: AudioSource,
+		pulse_socket_dir: Option<&Path>,
+		stop: ShutdownManager<SessionShutdownReason>,
+	) -> Result<Self, StreamSetupError> {
+		let udp_socket = ReadableUdpSocket::bind((address, config.port))
 			.await
-			.map_err(|e| tracing::error!("Failed to bind to UDP socket: {e}"))?;
-		let microphone = bind_microphone(&config, &address).await;
-
-		// Create the socket directory for the PulseAudio server.
-		std::fs::create_dir_all(pulse_socket_dir)
-			.map_err(|e| tracing::error!("Failed to create pulse socket directory: {e}"))?;
-		let pulse_socket_path = pulse_socket_dir.join("native");
-
-		// Remove any stale socket file from a previous session.
-		let _ = std::fs::remove_file(&pulse_socket_path);
-
-		// Bind the PulseAudio socket before launching the application so that
-		// the app can connect as soon as it starts.
-		let pulse_socket = UnixListener::bind(&pulse_socket_path)
-			.map_err(|e| tracing::error!("Failed to bind PulseAudio socket: {e}"))?;
-
-		tracing::debug!("Listening for audio messages on {}", pulse_socket_path.display());
-
-		Ok(AudioStream {
-			pulse_socket: Some(pulse_socket),
-			pulse_socket_path,
+			.map_err(StreamSetupError::Socket)?;
+		let microphone = bind_microphone(config, address).await;
+		let mut stream = AudioStream {
+			pulse_socket: None,
+			pulse_socket_path: PathBuf::new(),
 			desktop_sink: None,
 			udp_socket,
 			microphone,
-			source: AudioSource::Pulse,
+			source,
 			stop,
 			counters: Default::default(),
-		})
+		};
+		if let Some(directory) = pulse_socket_dir {
+			// Bound before the application launches, so that it can connect as
+			// soon as it starts.
+			let (socket, path) = bind_pulse_socket(directory).map_err(StreamSetupError::PulseSocket)?;
+			tracing::debug!("Listening for audio messages on {}", path.display());
+			stream.pulse_socket = Some(socket);
+			stream.pulse_socket_path = path;
+		}
+		Ok(stream)
 	}
 
 	pub fn start(
@@ -279,102 +265,93 @@ impl AudioStream {
 		keys_rx: SessionKeysReceiver,
 		generation: AuthorizationGeneration,
 		authorization_rx: AuthorizationReceiver,
-	) -> Result<AudioStartHandle, ()> {
-		// Apply QoS to UDP socket.
-		crate::session::stream::qos::apply(
-			&self.udp_socket,
-			crate::session::stream::qos::MediaClass::Audio,
-			context.qos,
-		);
+	) -> Result<AudioStartHandle, StreamSetupError> {
+		qos::apply(&self.udp_socket, MediaClass::Audio, context.qos);
 
-		// Persistent gate for encoder and packet handler.
+		// The encoder and packet handler are registered now, and gated behind the latch.
 		let start = StartLatch::new();
-
-		// Create packet channel and spawn handler — registered now, gated behind the latch.
+		let demand = MediaDemand::new();
 		let (packet_tx, packet_rx) = mpsc::channel::<AudioPacketMessage>(16);
-		let demand = crate::session::stream::MediaDemand::new();
-		let direct_target = DirectAudioTarget::from_tokio(&self.udp_socket, authorization_rx.clone())
+		let direct = DirectAudioTarget::from_tokio(&self.udp_socket, authorization_rx.clone())
 			.inspect_err(|e| tracing::warn!("Direct audio UDP clone failed, using channel fallback: {e}"))
 			.ok()
-			.map(std::sync::Arc::new);
+			.map(Arc::new);
 		let worker = WorkerGuard::register(&self.stop, SessionShutdownReason::AudioPacketHandlerStopped)?;
-		spawn_handle_audio_packets_with_direct(
-			packet_rx,
-			self.udp_socket,
-			authorization_rx.clone(),
+		PacketHandler {
+			packets: packet_rx,
+			socket: self.udp_socket,
+			authorization: authorization_rx.clone(),
 			generation,
-			demand.clone(),
-			start.waiter(),
-			self.stop.clone(),
-			worker,
-			direct_target.clone(),
-		);
+			demand: demand.clone(),
+			direct: direct.clone(),
+		}
+		.spawn(start.waiter(), self.stop.clone(), worker);
 
 		// The microphone plays through the audio source below; receiving it
 		// needs no start signal (the client sends only while it streams).
-		let microphone_feed = self.microphone.as_ref().map(microphone::MicrophoneSocket::feed);
-		if let Some(microphone) = self.microphone {
-			let _ = microphone.spawn(keys_rx.clone(), authorization_rx.clone(), self.stop.clone());
+		let microphone = self.microphone.as_ref().map(microphone::MicrophoneSocket::feed);
+		if let Some(socket) = self.microphone {
+			let _ = socket.spawn(keys_rx.clone(), authorization_rx, self.stop.clone());
 		}
 
-		// Create frame channels for PulseServer and encoder communication.
+		// The audio source starts immediately: it has no network impact.
+		let channels = context.audio_config.channels as u8;
+		let packet_duration_ms = context.packet_duration_ms;
 		let (frame_tx, frame_rx) = audio_frame_channel(3);
 		let (frame_recycle_tx, frame_recycle_rx) = crossbeam_channel::bounded(3);
-
-		// Spawn the audio source immediately (no gating — no network impact).
-		let (pulse_reconfigure_tx, pulse_reconfigure_rx) = crossbeam_channel::unbounded();
+		let (pulse_reconfigure_tx, reconfigure_rx) = crossbeam_channel::unbounded();
 		match (self.source, self.pulse_socket) {
-			(AudioSource::Pulse, Some(pulse_socket)) => PulseServer::spawn(
-				pulse_socket,
+			(AudioSource::Pulse, Some(socket)) => PulseServer::spawn(
+				socket,
 				PulseServerConfig {
-					channels: context.audio_config.channels as u8,
-					packet_duration_ms: context.packet_duration_ms,
+					channels,
+					packet_duration_ms,
 					frame_tx,
 					frame_recycle_rx,
-					reconfigure_rx: pulse_reconfigure_rx,
+					reconfigure_rx,
 					generation,
 					demand: demand.clone(),
-					microphone: microphone_feed,
-					counters: self.counters.clone(),
+					microphone,
+					counters: self.counters,
 				},
 				self.stop.clone(),
 			)
-			.map_err(|e| tracing::error!("Failed to create PulseServer: {e}"))?,
-			(AudioSource::Desktop { capture }, _) => desktop::DesktopAudio::spawn(
+			.map_err(StreamSetupError::AudioSource)?,
+			(AudioSource::Desktop { capture }, _) => DesktopAudio {
 				capture,
-				self.desktop_sink,
-				context.audio_config.channels as u8,
-				context.packet_duration_ms,
+				sink: self.desktop_sink,
+				channels,
+				packet_duration_ms,
+				generation,
 				frame_tx,
 				frame_recycle_rx,
-				self.stop.clone(),
-				pulse_reconfigure_rx,
-				generation,
-				microphone_feed,
-			)
-			.map_err(|e| tracing::error!("Failed to start desktop audio: {e}"))?,
+				reconfigure_rx,
+				microphone,
+			}
+			.spawn(self.stop.clone())
+			.map_err(|error| StreamSetupError::AudioSource(error.into()))?,
 			(AudioSource::Pulse, None) => {
-				tracing::error!("The PulseAudio socket is missing");
-				return Err(());
+				return Err(StreamSetupError::AudioSource("its socket is missing".into()));
 			},
 		}
 
-		// Spawn audio encoder — registered now, gated behind the latch.
-		let (encoder_reconfigure_tx, encoder_reconfigure_rx) = crossbeam_channel::unbounded();
-		AudioEncoder::spawn_with_direct(
-			CAPTURE_SAMPLE_RATE,
-			context.clone(),
-			frame_rx,
-			frame_recycle_tx,
-			keys_rx,
-			packet_tx.clone(),
-			self.stop.clone(),
-			start.waiter(),
-			encoder_reconfigure_rx,
+		let (encoder_reconfigure_tx, reconfigure) = crossbeam_channel::unbounded();
+		AudioEncoder {
+			sample_rate: CAPTURE_SAMPLE_RATE,
+			context,
 			generation,
+			keys: keys_rx.borrow().clone(),
+			frames: frame_rx,
+			recycle: frame_recycle_tx,
+			packets: PacketLink {
+				handler: packet_tx.clone(),
+				direct,
+			},
+			reconfigure,
+			start: start.waiter(),
 			demand,
-			direct_target,
-		)?;
+		}
+		.spawn(self.stop)?;
 
 		Ok(AudioStartHandle {
 			start,
@@ -383,6 +360,14 @@ impl AudioStream {
 			pulse_reconfigure_tx,
 		})
 	}
+}
+
+fn bind_pulse_socket(directory: &Path) -> std::io::Result<(UnixListener, PathBuf)> {
+	std::fs::create_dir_all(directory)?;
+	let path = directory.join("native");
+	// Remove any stale socket file from a previous session.
+	let _ = std::fs::remove_file(&path);
+	Ok((UnixListener::bind(&path)?, path))
 }
 
 /// The microphone socket, when the microphone is on. A port that cannot be
@@ -421,6 +406,21 @@ mod tests {
 		}
 	}
 
+	fn handler(
+		packets: mpsc::Receiver<AudioPacketMessage>,
+		socket: UdpSocket,
+		authorization: AuthorizationReceiver,
+	) -> PacketHandler {
+		PacketHandler {
+			packets,
+			socket: ReadableUdpSocket::from_tokio(socket).unwrap(),
+			authorization,
+			generation: AuthorizationGeneration::new(1),
+			demand: MediaDemand::new(),
+			direct: None,
+		}
+	}
+
 	fn worker(stop: &ShutdownManager<SessionShutdownReason>) -> WorkerGuard {
 		WorkerGuard::register(stop, SessionShutdownReason::AudioPacketHandlerStopped).unwrap()
 	}
@@ -435,16 +435,7 @@ mod tests {
 		let mut auth = StreamAuthorization::new(AuthorizationGeneration::new(1), "127.0.0.1".parse().unwrap()).unwrap();
 		auth.require_session_id();
 		let (auth_tx, auth_rx) = watch::channel(auth.clone());
-		spawn_handle_audio_packets(
-			rx,
-			socket,
-			auth_rx,
-			AuthorizationGeneration::new(1),
-			crate::session::stream::MediaDemand::new(),
-			start.waiter(),
-			stop.clone(),
-			worker(&stop),
-		);
+		handler(rx, socket, auth_rx).spawn(start.waiter(), stop.clone(), worker(&stop));
 		start.open();
 		let old = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let new = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -525,16 +516,7 @@ mod tests {
 		let authorization =
 			StreamAuthorization::new(AuthorizationGeneration::new(1), "127.0.0.1".parse().unwrap()).unwrap();
 		let (_authorization_tx, authorization_rx) = watch::channel(authorization.clone());
-		spawn_handle_audio_packets(
-			rx,
-			socket,
-			authorization_rx,
-			AuthorizationGeneration::new(1),
-			crate::session::stream::MediaDemand::new(),
-			handle.start.waiter(),
-			stop.clone(),
-			worker(&stop),
-		);
+		handler(rx, socket, authorization_rx).spawn(handle.start.waiter(), stop.clone(), worker(&stop));
 		let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let mut ping = authorization.ping_payload(MediaStream::Audio).as_bytes().to_vec();
 		ping.extend(1u32.to_be_bytes());
@@ -570,16 +552,7 @@ mod tests {
 			let authorization =
 				StreamAuthorization::new(AuthorizationGeneration::new(1), "127.0.0.1".parse().unwrap()).unwrap();
 			let (_authorization_tx, authorization_rx) = watch::channel(authorization);
-			spawn_handle_audio_packets(
-				rx,
-				socket,
-				authorization_rx,
-				AuthorizationGeneration::new(1),
-				crate::session::stream::MediaDemand::new(),
-				start.waiter(),
-				stop.clone(),
-				worker(&stop),
-			);
+			handler(rx, socket, authorization_rx).spawn(start.waiter(), stop.clone(), worker(&stop));
 			if flavor_yield {
 				tokio::task::yield_now().await;
 			}
@@ -604,16 +577,7 @@ mod tests {
 		let authorization =
 			StreamAuthorization::new(AuthorizationGeneration::new(1), "127.0.0.1".parse().unwrap()).unwrap();
 		let (_authorization_tx, authorization_rx) = watch::channel(authorization.clone());
-		spawn_handle_audio_packets(
-			rx,
-			socket,
-			authorization_rx,
-			AuthorizationGeneration::new(1),
-			crate::session::stream::MediaDemand::new(),
-			start.waiter(),
-			stop.clone(),
-			worker(&stop),
-		);
+		handler(rx, socket, authorization_rx).spawn(start.waiter(), stop.clone(), worker(&stop));
 		start.open();
 		start.open();
 		let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -739,16 +703,7 @@ mod tests {
 		let authorization =
 			StreamAuthorization::new(AuthorizationGeneration::new(1), "127.0.0.1".parse().unwrap()).unwrap();
 		let (_authorization_tx, authorization_rx) = watch::channel(authorization.clone());
-		spawn_handle_audio_packets(
-			rx,
-			socket,
-			authorization_rx,
-			AuthorizationGeneration::new(1),
-			crate::session::stream::MediaDemand::new(),
-			start.waiter(),
-			stop.clone(),
-			worker(&stop),
-		);
+		handler(rx, socket, authorization_rx).spawn(start.waiter(), stop.clone(), worker(&stop));
 		start.open();
 
 		let attacker = UdpSocket::bind("127.0.0.2:0").await.unwrap();
