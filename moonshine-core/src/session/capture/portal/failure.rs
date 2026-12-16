@@ -54,6 +54,11 @@ pub(super) fn capture_failure(code: &'static str, message: impl Into<String>) ->
 	SessionFailure::new(code, message).with_hint(crate::session::failure::SEE_SERVICE_LOG)
 }
 
+/// A failure of the host rather than of the desktop: `what` and the error.
+pub(super) fn failed<E: std::fmt::Display>(what: &'static str) -> impl Fn(E) -> SessionFailure {
+	move |error| capture_failure("desktop_capture_failed", format!("{what}: {error}."))
+}
+
 pub(super) fn insert_error<T>(error: calloop::InsertError<T>) -> SessionFailure {
 	capture_failure(
 		"desktop_capture_failed",

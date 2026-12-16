@@ -46,19 +46,21 @@ use super::convert::{ConvertFormat, Target};
 use crate::session::stream::video::{BitDepth, ChromaFormat, VideoCodec};
 
 mod buffers;
+mod capabilities;
 mod library;
 mod profile;
 mod readback;
 mod surface;
 
 use self::buffers::Buffers;
+use self::capabilities::{Capabilities, create_config};
 use self::library::Display;
 use self::profile::{
 	Kind, Profile, entrypoint_label, entrypoint_order, listed_entrypoints, profile, remember_verified,
 	verified_entrypoint,
 };
 use self::readback::{Job, Shared, Slot, readback};
-use self::surface::{format_label, import_layers};
+use self::surface::import_layers;
 
 /// How long `input_target`/`flush` wait for the readback thread before the
 /// encoder is declared hung.
@@ -116,6 +118,33 @@ enum Codec {
 	H264(h264::H264),
 	Hevc(hevc::Hevc),
 	Av1(av1::Av1),
+}
+
+impl Codec {
+	fn new(setup: &Setup, profile: &Profile, capabilities: &Capabilities, vendor: &str) -> Result<Self, String> {
+		let [first, second, third] = capabilities.tools;
+		Ok(match profile.kind {
+			Kind::H264 => Self::H264(h264::H264::new(setup)),
+			Kind::Hevc => Self::Hevc(hevc::Hevc::new(
+				setup,
+				hevc::Tools::from_attributes(first, second, third),
+			)),
+			Kind::Av1 => {
+				// Mesa codes the frame size rounded up to 8 samples and no
+				// render size, so the client would decode a larger picture
+				// than negotiated (RX 9070 XT, Mesa 26.2).
+				if vendor.starts_with("Mesa") && !(setup.width.is_multiple_of(8) && setup.height.is_multiple_of(8)) {
+					return Err(format!(
+						"{vendor} codes AV1 frames in multiples of 8 samples, not {}x{}",
+						setup.width, setup.height
+					));
+				}
+				let tools = av1::Tools::from_attributes(first, second, third)
+					.ok_or_else(|| format!("{} offers no usable transform mode", profile.label))?;
+				Self::Av1(av1::Av1::new(setup, tools)?)
+			},
+		})
+	}
 }
 
 /// A failed submission. `accepted`: `vaBeginPicture` succeeded, so the driver
@@ -223,178 +252,22 @@ impl VaapiEncoder {
 		node: &Path,
 		entrypoint: VAEntrypoint,
 	) -> Result<Self, String> {
-		let va = display.va;
-		let raw = display.raw;
-
-		let mut attributes = [
-			VAConfigAttrib {
-				type_: VAConfigAttribRTFormat,
-				value: 0,
-			},
-			VAConfigAttrib {
-				type_: VAConfigAttribRateControl,
-				value: 0,
-			},
-			VAConfigAttrib {
-				type_: VAConfigAttribEncPackedHeaders,
-				value: 0,
-			},
-		];
-		// SAFETY: valid display and attribute array.
-		let status = unsafe {
-			(va.get_config_attributes)(
-				raw,
-				profile.profile,
-				entrypoint,
-				attributes.as_mut_ptr(),
-				attributes.len() as c_int,
-			)
-		};
-		display.check(status, "config attributes").map_err(|e| e.to_string())?;
-		let [rt, rc, packed] = attributes.map(|a| a.value);
-		let mut references = VAConfigAttrib {
-			type_: VAConfigAttribEncMaxRefFrames,
-			value: 0,
-		};
-		// SAFETY: a single valid attribute and the already selected profile.
-		let refs_status = unsafe { (va.get_config_attributes)(raw, profile.profile, entrypoint, &mut references, 1) };
-		// EncMaxRefFrames bounds the *active list*, which stays at one.
-		// We allocate the retained reconstructions ourselves. Four short-term
-		// entries fit H.264/HEVC's DPB at every selected level, and both VA
-		// picture parameter arrays; no additional prediction references or
-		// reorder delay are enabled. Unknown capability keeps one entry.
-		let max_references = if refs_status == VA_STATUS_SUCCESS as i32
-			&& references.value != VA_ATTRIB_NOT_SUPPORTED
-			&& references.value & 0xffff >= 1
-			&& profile.kind != Kind::Av1
-		{
-			recovery::MAX_REFS
-		} else {
-			1
-		};
-		// Codec tools: HEVC features, block sizes and prediction directions;
-		// AV1 features and their two extensions.
-		let mut codec_attributes = match profile.kind {
-			Kind::H264 => Vec::new(),
-			Kind::Hevc => vec![
-				VAConfigAttribEncHEVCFeatures,
-				VAConfigAttribEncHEVCBlockSizes,
-				VAConfigAttribPredictionDirection,
-			],
-			Kind::Av1 => vec![VAConfigAttribEncAV1, VAConfigAttribEncAV1Ext1, VAConfigAttribEncAV1Ext2],
-		}
-		.into_iter()
-		.map(|type_| VAConfigAttrib { type_, value: 0 })
-		.collect::<Vec<_>>();
-		if !codec_attributes.is_empty() {
-			// SAFETY: valid display and attribute array.
-			let status = unsafe {
-				(va.get_config_attributes)(
-					raw,
-					profile.profile,
-					entrypoint,
-					codec_attributes.as_mut_ptr(),
-					codec_attributes.len() as c_int,
-				)
-			};
-			display.check(status, "codec attributes").map_err(|e| e.to_string())?;
-		}
-		let tool = |index: usize| codec_attributes.get(index).map_or(VA_ATTRIB_NOT_SUPPORTED, |a| a.value);
-		if rt == VA_ATTRIB_NOT_SUPPORTED || rt & profile.rt_format == 0 {
-			return Err(format!(
-				"{} cannot encode {} surfaces",
-				profile.label,
-				format_label(profile.convert)
-			));
-		}
-		if rc == VA_ATTRIB_NOT_SUPPORTED || rc & VA_RC_CBR == 0 {
-			return Err(format!("{} has no constant-bitrate rate control", profile.label));
-		}
-		let required = VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE;
-		if packed == VA_ATTRIB_NOT_SUPPORTED || packed & required != required {
-			return Err(format!(
-				"{} does not take packed sequence and picture headers",
-				profile.label
-			));
-		}
-		let wanted = if profile.kind == Kind::Av1 {
-			required
-		} else {
-			// Packed slice headers where the driver takes them, as FFmpeg and
-			// GStreamer send them: Mesa codes slices only from packed headers.
-			required | (packed & VA_ENC_PACKED_HEADER_SLICE)
-		};
-
-		let coded_width = format.width.next_multiple_of(16);
-		let coded_height = format.height.next_multiple_of(16);
-		tracing::debug!(
-			reported_refs = references.value,
-			retained_refs = max_references,
-			"VA-API reference retention"
-		);
+		let capabilities = Capabilities::query(&display, profile, entrypoint)?;
+		let packed_headers = capabilities.packed_headers(profile)?;
 		let setup = Setup {
 			width: format.width,
 			height: format.height,
-			coded_width,
-			coded_height,
+			coded_width: format.width.next_multiple_of(16),
+			coded_height: format.height.next_multiple_of(16),
 			fps: format.fps,
 			bitrate: format.bitrate,
-			max_references,
+			max_references: capabilities.max_references,
 			chroma_444: format.chroma == ChromaFormat::Yuv444,
 			bit_depth: u32::from(format.bit_depth.bits()),
 			color: format.color,
 		};
-		let codec = match profile.kind {
-			Kind::H264 => Codec::H264(h264::H264::new(&setup)),
-			Kind::Hevc => Codec::Hevc(hevc::Hevc::new(
-				&setup,
-				hevc::Tools::from_attributes(tool(0), tool(1), tool(2)),
-			)),
-			Kind::Av1 => {
-				// Mesa codes the frame size rounded up to 8 samples and no
-				// render size, so the client would decode a larger picture
-				// than negotiated (RX 9070 XT, Mesa 26.2).
-				if display.vendor.starts_with("Mesa")
-					&& !(format.width.is_multiple_of(8) && format.height.is_multiple_of(8))
-				{
-					return Err(format!(
-						"{} codes AV1 frames in multiples of 8 samples, not {}x{}",
-						display.vendor, format.width, format.height
-					));
-				}
-				let tools = av1::Tools::from_attributes(tool(0), tool(1), tool(2))
-					.ok_or_else(|| format!("{} offers no usable transform mode", profile.label))?;
-				Codec::Av1(av1::Av1::new(&setup, tools)?)
-			},
-		};
-
-		let mut config_attributes = [
-			VAConfigAttrib {
-				type_: VAConfigAttribRTFormat,
-				value: profile.rt_format,
-			},
-			VAConfigAttrib {
-				type_: VAConfigAttribRateControl,
-				value: VA_RC_CBR,
-			},
-			VAConfigAttrib {
-				type_: VAConfigAttribEncPackedHeaders,
-				value: wanted,
-			},
-		];
-		let mut config = VA_INVALID_ID;
-		// SAFETY: valid display, attributes and output.
-		let status = unsafe {
-			(va.create_config)(
-				raw,
-				profile.profile,
-				entrypoint,
-				config_attributes.as_mut_ptr(),
-				config_attributes.len() as c_int,
-				&mut config,
-			)
-		};
-		display.check(status, "create config").map_err(|e| e.to_string())?;
+		let codec = Codec::new(&setup, profile, &capabilities, &display.vendor)?;
+		let config = create_config(&display, profile, entrypoint, packed_headers)?;
 
 		let input_slots = super::credits::conventional_input_slots();
 		let shared = Arc::new(Shared {
@@ -414,10 +287,10 @@ impl VaapiEncoder {
 			context: VA_INVALID_ID,
 			slots: Vec::new(),
 			recon: Vec::new(),
-			dpb: recovery::Dpb::new(max_references),
+			dpb: recovery::Dpb::new(setup.max_references),
 			codec,
 			setup,
-			packed_headers: wanted,
+			packed_headers,
 			convert: profile.convert,
 			input_slots,
 			current: 0,
@@ -432,24 +305,28 @@ impl VaapiEncoder {
 		};
 		// Drop releases whatever was created if a later step fails.
 		encoder.create_resources(profile)?;
-		let (jobs, receiver) = std::sync::mpsc::channel();
-		let shared = encoder.shared.clone();
-		encoder.readback = Some(
-			std::thread::Builder::new()
-				.name("vaapi-readback".into())
-				.spawn(move || readback(shared, receiver))
-				.map_err(|e| format!("cannot start the VA-API readback thread: {e}"))?,
-		);
-		encoder.jobs = Some(jobs);
+		encoder.start_readback()?;
 		tracing::info!(
 			driver = %encoder.shared.display.vendor,
 			profile = profile.label,
 			entrypoint = entrypoint_label(entrypoint),
-			coded_width,
-			coded_height,
+			coded_width = encoder.setup.coded_width,
+			coded_height = encoder.setup.coded_height,
 			"Created VA-API encoder"
 		);
 		Ok(encoder)
+	}
+
+	fn start_readback(&mut self) -> Result<(), String> {
+		let (jobs, receiver) = std::sync::mpsc::channel();
+		let shared = self.shared.clone();
+		let thread = std::thread::Builder::new()
+			.name("vaapi-readback".into())
+			.spawn(move || readback(shared, receiver))
+			.map_err(|e| format!("cannot start the VA-API readback thread: {e}"))?;
+		self.readback = Some(thread);
+		self.jobs = Some(jobs);
+		Ok(())
 	}
 
 	fn create_resources(&mut self, profile: &Profile) -> Result<(), String> {

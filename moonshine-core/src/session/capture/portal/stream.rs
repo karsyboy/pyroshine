@@ -234,6 +234,18 @@ struct Inner {
 	timings: Timings,
 }
 
+/// How a capture stream is run.
+#[derive(Clone)]
+pub(crate) struct StreamOptions {
+	pub readiness: Rc<Readiness>,
+	/// Collect the timings of [`super::metrics`].
+	pub diagnostics: bool,
+	/// Explicit synchronization, where the GPU supports it.
+	pub sync_device: Option<Rc<SyncDevice>>,
+	/// The compositor produces frames only when the consumer asks for them.
+	pub request_driven: bool,
+}
+
 /// A connected screen-cast stream. Lives on the capture thread with its
 /// PipeWire loop; dropping it disconnects the stream and returns every buffer.
 pub(crate) struct CaptureStream {
@@ -977,11 +989,14 @@ impl CaptureStream {
 		target: &crate::desktop::Target,
 		offered: Vec<OfferedFormat>,
 		sender: CaptureSender,
-		readiness: Rc<Readiness>,
-		diagnostics: bool,
-		sync_device: Option<Rc<SyncDevice>>,
-		request_driven: bool,
+		options: StreamOptions,
 	) -> Result<Self, String> {
+		let StreamOptions {
+			readiness,
+			diagnostics,
+			sync_device,
+			request_driven,
+		} = options;
 		let rate = refresh_fraction(target.mode.refresh_millihertz);
 		let size = Some((target.mode.width, target.mode.height));
 		if offered.is_empty() {

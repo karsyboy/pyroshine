@@ -29,16 +29,20 @@ use crate::session::manager::SessionShutdownReason;
 
 mod capture_loop;
 mod config;
+mod connection;
 mod failure;
+mod negotiate;
 mod setup;
 mod watcher;
 
-use self::capture_loop::run;
-#[cfg(test)]
-pub(crate) use self::capture_loop::wait_format;
+use self::capture_loop::{CaptureIo, run};
 pub use self::config::DesktopConfig;
 pub(crate) use self::config::{Consent, DesktopReady, PortalCaptureConfig};
+#[cfg(test)]
+pub(crate) use self::connection::Connection;
 use self::failure::{FailureSlot, capture_failure};
+#[cfg(test)]
+pub(crate) use self::negotiate::wait_format;
 
 /// Readiness deadline of the capture thread: consent, then the stream.
 const READY_TIMEOUT: Duration = Duration::from_secs(55);
@@ -133,17 +137,15 @@ impl PortalCapture {
 			hold,
 			READY_TIMEOUT,
 			move |ready_tx| {
-				run(
-					config,
-					frame_tx,
-					input_rx,
-					ready_tx,
-					thread_live,
-					thread_stop,
+				let io = CaptureIo {
+					frames: frame_tx,
+					input: input_rx,
+					modes: mode_rx,
+					live: thread_live,
+					stop: thread_stop,
 					cause,
-					mode_rx,
-				)
-				.map_err(|failure| {
+				};
+				run(config, io, ready_tx).map_err(|failure| {
 					tracing::error!(code = failure.code, "Desktop capture failed: {}", failure.message);
 					let message = failure.message.clone();
 					let _ = thread_failure.set(failure);
