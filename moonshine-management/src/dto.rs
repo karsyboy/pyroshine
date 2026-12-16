@@ -859,6 +859,10 @@ pub struct LibrarySource {
 /// One catalog entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryApplication {
+	/// Capture mode (`game` or `desktop`), independent of launcher origin.
+	/// Absent when reading a catalog from an older daemon.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub mode: Option<String>,
 	/// Stable identity: `manual:<index>` or `<launcher>:<native id>`
 	/// (`steam:620`). Pass it to `SetApplicationHidden`.
 	pub key: String,

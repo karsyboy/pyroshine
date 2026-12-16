@@ -189,7 +189,13 @@ The server probes the desktop device before preparing its virtual output.
 The Game Mode startup advertisement remains global for stock Moonlight;
 RTSP validates the selected desktop session's actual codec profiles. A client
 that requests an unsupported profile must select another codec or chroma
-format. Game Mode still uses the startup probe.
+format. The browser offers its ordered decoder profiles; the server selects
+from the live desktop GPU's probe after capture launch (or from the retained
+probe on resume). It negotiates SDR because the capture supplies SDR pixels.
+The browser's Play settings do not infer Desktop Mode's optional PyroWave
+support from Game Mode. If an explicitly chosen codec or chroma is unavailable,
+the server refuses it and restores a newly launched desktop; it does not
+silently change that choice. Game Mode still uses the startup probe.
 
 ## Ownership and adapters
 

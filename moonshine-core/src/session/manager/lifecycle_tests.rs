@@ -2339,6 +2339,86 @@ mod desktop_mode {
 	}
 
 	#[tokio::test]
+	async fn browser_desktop_negotiation_is_scoped_to_the_live_probe_and_generation() {
+		use crate::healthcheck::{CODEC_H264, CODEC_HEVC};
+		use crate::session::browser::{BrowserEndpoint, BrowserVideoOffer};
+
+		let h = Harness::new();
+		let (endpoint, _link) = BrowserEndpoint::new();
+		let mut context = desktop_context();
+		context.browser = Some(endpoint.clone());
+		h.core.initialize_session(context).await.unwrap();
+		let grant = h.core.browser_grant(&endpoint).await.unwrap();
+		h.core.launch_session_checked(Some(&grant)).await.unwrap();
+		let offer = BrowserVideoOffer {
+			template: video(),
+			sdr: vec![
+				NegotiatedVideoFormat::sdr(
+					VideoCodec::Hevc,
+					ChromaFormat::Yuv420,
+					BitDepth::Eight,
+					ColorRange::Limited,
+				),
+				video().format,
+			],
+			hdr: vec![],
+			game_codecs: CODEC_HEVC,
+			game_hdr: false,
+		};
+		assert!(h.core.select_browser_video(&grant, &offer).await.is_err());
+		assert_eq!(h.core.codec_mask_for(&grant, CODEC_HEVC).await, None);
+		{
+			let mut guard = h.core.lock().await;
+			guard.live().unwrap().record.desktop_codec_mask = Some(CODEC_H264);
+		}
+		assert_eq!(h.core.codec_mask_for(&grant, CODEC_HEVC).await, Some(CODEC_H264));
+		let selected = h.core.select_browser_video(&grant, &offer).await.unwrap();
+		assert_eq!(selected.format.codec, VideoCodec::H264);
+		h.core
+			.set_stream_context(&grant, selected, audio(), false)
+			.await
+			.unwrap();
+		h.core.start_session(&grant).await.unwrap();
+		h.core
+			.resume_session(keys(), ResumeRequest::default(), h.client)
+			.await
+			.unwrap();
+		let replacement = h.grant().await;
+		assert!(h.core.select_browser_video(&grant, &offer).await.is_err());
+		assert_eq!(h.core.codec_mask_for(&grant, CODEC_HEVC).await, None);
+		assert_eq!(h.core.codec_mask_for(&replacement, CODEC_HEVC).await, Some(CODEC_H264));
+		let presence = watch::channel(ClientPresence::default()).0;
+		assert!(
+			h.core
+				.resume_session_checked(keys(), ResumeRequest::default(), h.client, Some((&grant, &presence)))
+				.await
+				.is_err()
+		);
+		h.core.stop_browser_launch(&grant).await.unwrap();
+		assert_eq!(h.grant().await.generation(), replacement.generation());
+		assert_eq!(h.phase().await, "active");
+		assert!(!h.counters().order.lock().unwrap().contains(&Op::Pause));
+		h.core.stop_session().await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn failed_browser_launch_cleans_up_its_own_desktop() {
+		use crate::session::browser::BrowserEndpoint;
+
+		let h = Harness::new();
+		let (endpoint, _link) = BrowserEndpoint::new();
+		let mut context = desktop_context();
+		context.browser = Some(endpoint.clone());
+		h.core.initialize_session(context).await.unwrap();
+		let grant = h.core.browser_grant(&endpoint).await.unwrap();
+		h.core.launch_session_checked(Some(&grant)).await.unwrap();
+		h.core.stop_browser_launch(&grant).await.unwrap();
+		assert_eq!(h.core.subscribe_status().borrow().lifecycle, LifecycleStatus::Idle);
+		assert_eq!(h.counters().resources.load(Ordering::SeqCst), 0);
+		assert_eq!(h.counters().unit_stops.load(Ordering::SeqCst), 0);
+	}
+
+	#[tokio::test]
 	async fn desktop_restore_failure_releases_streaming_resources_for_game_mode() {
 		let h = Harness::new();
 		h.core.initialize_session(desktop_context()).await.unwrap();

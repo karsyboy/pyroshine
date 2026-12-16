@@ -264,6 +264,24 @@ impl<B: SessionBackend> SessionCore<B> {
 		});
 	}
 
+	/// A failed browser launch may clean up only the generation it owns.
+	pub(super) async fn stop_browser_launch(
+		&self,
+		grant: &crate::session::authorization::StreamAuthorization,
+	) -> Result<(), SessionError> {
+		let waiter = {
+			let mut guard = self.lock().await;
+			if grant.browser().is_none() || !guard.is_current(grant) {
+				return Ok(());
+			}
+			self.begin_teardown(&mut guard, None, SessionShutdownReason::UserStopped)
+		};
+		if let Some(waiter) = waiter {
+			waiter.wait().await?;
+		}
+		Ok(())
+	}
+
 	/// Stop the session (if any) and wait until its teardown has completed.
 	pub(super) async fn stop(&self, reason: SessionShutdownReason) -> Result<(), SessionError> {
 		let waiter = {

@@ -136,10 +136,15 @@ network address: `StreamAuthorization::admits_peer` is false for it, so no
 PING, ENet connection or microphone datagram from the network is ever admitted
 for that generation. `SessionManager::stream_to_browser` takes a Moonlight
 client's steps: `/launch` (initialize with the endpoint, launch) or `/resume`
-for a session whose client left, then ANNOUNCE and PLAY with contexts the web
-interface negotiated (unencrypted, as the WebTransport connection is). A
-session that another client streams is refused. While the generation is
-current:
+for a session whose client left, then ANNOUNCE and PLAY with contexts selected
+from the browser's ordered decoder offers (unencrypted, as the WebTransport
+connection is). Desktop Mode selects against its live GPU's capability mask
+and uses SDR offers; Game Mode uses the startup probe. Resume validates the
+current session's offer before rotating its authorization; the selected format
+is checked again against the resulting grant. SERVER_READY describes the
+committed format. A failed new browser launch restores only the generation it
+owns; a stale browser cannot stop its replacement. A session that another
+client streams is refused. While the generation is current:
 
 | Path | Browser delivery |
 | --- | --- |

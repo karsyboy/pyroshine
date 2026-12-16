@@ -174,8 +174,18 @@ impl<B: SessionBackend> SessionCore<B> {
 	/// The launch is owned by the manager: if the caller stops waiting (e.g.
 	/// an HTTP timeout), it still commits or is cancelled by a session stop.
 	pub(crate) async fn launch_session(&self) -> Result<(), SessionFailure> {
+		self.launch_session_checked(None).await
+	}
+
+	pub(super) async fn launch_session_checked(
+		&self,
+		grant: Option<&crate::session::authorization::StreamAuthorization>,
+	) -> Result<(), SessionFailure> {
 		let (ticket, session, cause, game_mode) = {
 			let mut guard = self.lock().await;
+			if grant.is_some_and(|grant| !guard.is_current(grant)) {
+				return Err(SessionFailure::cancelled());
+			}
 			let Some(live) = guard.live() else {
 				tracing::warn!("LaunchSession rejected: no active session");
 				return Err(SessionFailure::cancelled());

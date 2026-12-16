@@ -20,6 +20,8 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Fixed
 
+- **Browser Desktop Mode codec negotiation.** Select the browser's SDR codec from the actual desktop GPU's session probe, not the Game Mode advertisement. Validate retained capabilities on resume before changing authorization, return the actual selected format in SERVER_READY, and restore newly launched desktops when no offered codec is available. The Play page distinguishes capture mode from launcher origin and defers optional desktop codec support to the session probe.
+
 - **Desktop takeover waits for the selected video profile.** Prepare capture and authorize input before the first PLAY, but defer the sole virtual display and audio routing until its format has been accepted. An unchanged first PLAY commits once; a different initial mode can replace the prepared virtual output without losing its recovery identity. A resume before PLAY only records the new client's scale preference. RTSP refuses stale or unprobed desktop capabilities instead of using the Game Mode mask. An HDR-capable conventional desktop stream initially signals SDR, without changing its negotiated bit depth or codec.
 
 - **Desktop startup and session reporting.** Connect EIS after video capture is prepared and before display takeover, preserving prior consent and rollback. Record capture failure before draining the video consumer; accept a lost guard reply only if recovery is independently confirmed complete. Report the negotiated capture synchronization and use the actual session GPU and its encoder probe for statistics and management.

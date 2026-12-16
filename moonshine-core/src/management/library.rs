@@ -70,6 +70,7 @@ fn application(view: &LibraryView, entry: &CatalogEntry) -> LibraryApplication {
 		),
 	};
 	LibraryApplication {
+		mode: Some(entry.application.mode.as_str().into()),
 		key: entry.key.clone(),
 		id: entry.id,
 		title: entry.application.title.clone(),
@@ -188,5 +189,18 @@ mod tests {
 			("manual:0", "manual", true, false, true)
 		);
 		assert_eq!(steam.id, crate::app_scanner::legacy_id("Steam"));
+		assert_eq!(steam.mode.as_deref(), Some("game"));
+	}
+
+	#[test]
+	fn desktop_entries_report_capture_mode_not_launcher_origin() {
+		let library = Library::fixed(&[ApplicationConfig {
+			title: "Desktop Mode".into(),
+			mode: crate::session::application::SessionMode::Desktop,
+			..Default::default()
+		}]);
+		let snapshot = snapshot(&library.view());
+		assert_eq!(snapshot.applications[0].source, "manual");
+		assert_eq!(snapshot.applications[0].mode.as_deref(), Some("desktop"));
 	}
 }

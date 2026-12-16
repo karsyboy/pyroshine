@@ -66,7 +66,9 @@ use wtransport::{Connection, Endpoint, Identity, RecvStream, SendStream, ServerC
 
 use super::http::Hosts;
 use crate::management::Management;
-use crate::session::browser::{BrowserCommand, BrowserEndpoint, BrowserEvent, BrowserLink, BrowserStart, EncodedFrame};
+use crate::session::browser::{
+	BrowserCommand, BrowserEndpoint, BrowserEvent, BrowserLink, BrowserStart, BrowserVideoOffer, EncodedFrame,
+};
 use crate::session::stream::audio::{AudioChannels, AudioConfig, AudioStreamContext};
 use crate::session::stream::video::{
 	BitDepth, ChromaFormat, ColorRange, NegotiatedVideoFormat, VideoCodec, VideoStreamContext, video_bitrate_within,
@@ -460,13 +462,15 @@ async fn session(
 
 	tracing::info!(target: "pyroshine::audit", %peer, ?request, "A browser starts a stream");
 	let started = match negotiate(&management, &request, peer.ip()) {
-		Ok((start, params)) => {
+		Ok(start) => {
 			let (endpoint, link) = BrowserEndpoint::new();
+			let audio = start.audio.clone();
+			let fec_percent = management.running_config.stream.video.fec_percentage.min(100);
 			management
 				.sessions
 				.stream_to_browser(start, endpoint)
 				.await
-				.map(|()| (params, link))
+				.map(|video| (stream_params(&video, &audio, fec_percent), link))
 		},
 		Err(reason) => Err(reason),
 	};
@@ -491,13 +495,9 @@ async fn session(
 	tracing::info!("The browser stream from {peer} ended.");
 }
 
-/// The stream contexts for `request`, as RTSP would negotiate them for a Moonlight client, and
-/// the parameters the browser decodes with.
-fn negotiate(
-	management: &Management,
-	request: &StreamRequest,
-	peer: IpAddr,
-) -> Result<(BrowserStart, StreamParams), String> {
+/// Prepare the browser's ordered decoder offers and stream parameters. The session manager
+/// selects the video format after it knows the actual capture GPU's capabilities.
+fn negotiate(management: &Management, request: &StreamRequest, peer: IpAddr) -> Result<BrowserStart, String> {
 	let config = &management.running_config;
 	let mut launch_metadata = crate::session::LaunchMetadata {
 		requested_hdr: Some(request.hdr),
@@ -515,34 +515,24 @@ fn negotiate(
 		None => None,
 	};
 
-	let hdr = request.hdr && management.hdr_advertised;
-	let codecs = if hdr { &request.codecs_10bit } else { &request.codecs };
-	let format = codecs
-		.iter()
-		.map(|codec| {
-			let codec = VideoCodec::from(*codec);
-			let chroma = if request.yuv444 && codec == VideoCodec::PyroWave {
-				ChromaFormat::Yuv444
-			} else {
-				ChromaFormat::Yuv420
-			};
-			if hdr {
-				NegotiatedVideoFormat::hdr10(codec, chroma, ColorRange::Limited)
-			} else {
-				NegotiatedVideoFormat::sdr(codec, chroma, BitDepth::Eight, ColorRange::Limited)
-			}
-		})
-		.find(|format| crate::healthcheck::supports_video_format(management.host.supported_codecs, *format))
-		.ok_or_else(|| {
-			format!(
-				"This computer encodes no {}codec that this browser decodes.",
-				if hdr { "10-bit " } else { "" }
-			)
-		})?;
-	let codec = *codecs
-		.iter()
-		.find(|codec| VideoCodec::from(**codec) == format.codec)
-		.expect("the format came from this list");
+	let formats = |codecs: &[BrowserCodec], hdr| {
+		codecs
+			.iter()
+			.map(|codec| {
+				let codec = VideoCodec::from(*codec);
+				let chroma = if request.yuv444 && codec == VideoCodec::PyroWave {
+					ChromaFormat::Yuv444
+				} else {
+					ChromaFormat::Yuv420
+				};
+				if hdr {
+					NegotiatedVideoFormat::hdr10(codec, chroma, ColorRange::Limited)
+				} else {
+					NegotiatedVideoFormat::sdr(codec, chroma, BitDepth::Eight, ColorRange::Limited)
+				}
+			})
+			.collect()
+	};
 
 	let channels = match request.audio_channels {
 		6 => AudioChannels::Surround51,
@@ -578,29 +568,40 @@ fn negotiate(
 		bitrate: video_bitrate_within(requested, fec_percent, audio_bitrate),
 		minimum_fec_packets: 2,
 		qos: false,
-		format,
 		// The browser recovers from a lost frame with reference frame invalidation, as a Moonlight
 		// client that leaves the reference count to the host does.
 		max_reference_frames: crate::rtsp::reference_frames(0, request.fps),
 		encrypt_video: false,
 		..Default::default()
 	};
-	video.validate()?;
-	// A PyroWave frame takes the frame's share of the bitrate, within wire v1's 1 KiB to 3 MiB.
-	if format.codec == VideoCodec::PyroWave
-		&& crate::session::stream::video::pyrowave::wire_v1_frame_budget(video.bitrate, video.fps).is_none()
-	{
-		return Err(format!(
-			"PyroWave needs between 1 KiB and 3 MiB for each frame: {} Mb/s at {} FPS is outside that. Change the bitrate or the frame rate.",
-			video.bitrate / 1_000_000,
-			video.fps
-		));
-	}
+	crate::session::negotiation::validate_display_mode(video.width, video.height, video.fps)?;
+	Ok(BrowserStart {
+		application,
+		launch_metadata,
+		peer,
+		video: BrowserVideoOffer {
+			template: video,
+			sdr: formats(&request.codecs, false),
+			hdr: formats(&request.codecs_10bit, true),
+			game_codecs: management.host.supported_codecs,
+			game_hdr: request.hdr && management.hdr_advertised,
+		},
+		audio,
+	})
+}
 
+/// SERVER_READY describes the selected stream, not the pre-launch decoder offer.
+fn stream_params(video: &VideoStreamContext, audio: &AudioStreamContext, fec_percent: u8) -> StreamParams {
+	let codec = match video.format.codec {
+		VideoCodec::H264 => BrowserCodec::H264,
+		VideoCodec::Hevc => BrowserCodec::Hevc,
+		VideoCodec::Av1 => BrowserCodec::Av1,
+		VideoCodec::PyroWave => BrowserCodec::Pyrowave,
+	};
 	let stream_config = &audio.audio_config.stream_config;
-	let params = StreamParams {
+	StreamParams {
 		codec,
-		hdr,
+		hdr: video.format.hdr,
 		width: video.width,
 		height: video.height,
 		fps: video.fps,
@@ -611,17 +612,7 @@ fn negotiate(
 		audio_coupled_streams: stream_config.coupled_streams,
 		audio_mapping: stream_config.mapping[..stream_config.channels as usize].to_vec(),
 		audio_sample_rate: audio.sample_rate_hz(),
-	};
-	Ok((
-		BrowserStart {
-			application,
-			launch_metadata,
-			peer,
-			video,
-			audio,
-		},
-		params,
-	))
+	}
 }
 
 /// What the browser's control stream carries besides commands for the session.
@@ -1169,16 +1160,72 @@ mod tests {
 		let peer = "127.0.0.1".parse().unwrap();
 		for requested in [true, false] {
 			request.hdr = requested;
-			let (start, params) = negotiate(&management, &request, peer).unwrap();
+			let start = negotiate(&management, &request, peer).unwrap();
+			let video = start.video.select_game().unwrap();
+			let params = stream_params(&video, &start.audio, 20);
 			assert_eq!(start.launch_metadata.requested_hdr, Some(requested));
 			assert_eq!(start.launch_metadata.application_key, "manual:0");
 			assert_eq!(start.launch_metadata.application_source, "manual");
 			assert!(start.launch_metadata.application_native_id.is_empty());
 			assert!(start.launch_metadata.client_name.is_empty());
-			assert!(!start.video.format.hdr);
+			assert!(!video.format.hdr);
 			assert!(!params.hdr);
 		}
 		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
+	#[test]
+	fn desktop_browser_uses_its_own_codec_mask_and_sdr_offer() {
+		use crate::healthcheck::{CODEC_AV1_MAIN8, CODEC_AV1_MAIN10, CODEC_H264, CODEC_HEVC};
+
+		let sdr = |codec| NegotiatedVideoFormat::sdr(codec, ChromaFormat::Yuv420, BitDepth::Eight, ColorRange::Limited);
+		let offer = BrowserVideoOffer {
+			template: VideoStreamContext {
+				width: 1920,
+				height: 1080,
+				fps: 60,
+				packet_size: TAKEOVER_PACKET_SIZE,
+				bitrate: 20_000_000,
+				..Default::default()
+			},
+			sdr: vec![sdr(VideoCodec::Av1), sdr(VideoCodec::Hevc), sdr(VideoCodec::H264)],
+			hdr: vec![NegotiatedVideoFormat::hdr10(
+				VideoCodec::Av1,
+				ChromaFormat::Yuv420,
+				ColorRange::Limited,
+			)],
+			game_codecs: CODEC_AV1_MAIN8 | CODEC_AV1_MAIN10,
+			game_hdr: true,
+		};
+		let game = offer.select_game().unwrap();
+		assert_eq!(game.format.codec, VideoCodec::Av1);
+		assert!(game.format.hdr);
+		let desktop = offer.select_desktop(CODEC_H264 | CODEC_HEVC).unwrap();
+		assert_eq!(desktop.format.codec, VideoCodec::Hevc);
+		assert!(!desktop.format.hdr);
+		assert_eq!(offer.select_desktop(CODEC_H264).unwrap().format.codec, VideoCodec::H264);
+		let params = stream_params(&desktop, &AudioStreamContext::default(), 20);
+		assert_eq!(params.codec, BrowserCodec::Hevc);
+		assert!(!params.hdr);
+		assert!(offer.select_desktop(0).is_err());
+	}
+
+	#[test]
+	fn desktop_browser_rejects_a_forced_unsupported_codec() {
+		let offer = BrowserVideoOffer {
+			template: VideoStreamContext::default(),
+			sdr: vec![NegotiatedVideoFormat::sdr(
+				VideoCodec::Av1,
+				ChromaFormat::Yuv420,
+				BitDepth::Eight,
+				ColorRange::Limited,
+			)],
+			hdr: vec![],
+			game_codecs: crate::healthcheck::CODEC_AV1_MAIN8,
+			game_hdr: false,
+		};
+		let error = offer.select_desktop(crate::healthcheck::CODEC_H264).unwrap_err();
+		assert!(error.contains("no codec"));
 	}
 
 	#[test]

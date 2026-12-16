@@ -1,6 +1,7 @@
 //! The web interface's Play page as a session client.
 
 use crate::session::SessionContext;
+use crate::session::stream::video::VideoStreamContext;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ impl SessionManager {
 		&self,
 		start: crate::session::browser::BrowserStart,
 		endpoint: Arc<crate::session::browser::BrowserEndpoint>,
-	) -> Result<(), String> {
+	) -> Result<VideoStreamContext, String> {
 		use crate::session::browser::BrowserStart;
 		use crate::session::status::LifecycleStatus;
 
@@ -23,16 +24,24 @@ impl SessionManager {
 			application,
 			launch_metadata,
 			peer,
-			video,
+			video: offer,
 			audio,
 		} = start;
 		let keys = crate::session::browser::session_keys()?;
 		let status = self.core.subscribe_status().borrow().clone();
 		let launches = matches!(status.lifecycle, LifecycleStatus::Idle);
-		match status.lifecycle {
+		let replaced = || "Another device took over the session before the browser could stream.".to_string();
+		let grant = match status.lifecycle {
 			LifecycleStatus::Idle => {
 				let Some((application, application_id)) = application else {
 					return Err("No session runs to resume.".to_string());
+				};
+				// Validate the offer before launching. Desktop capability selection is deferred
+				// until its real GPU has been probed; this preliminary check assumes all codecs.
+				let video = if application.mode.is_game() {
+					offer.select_game()?
+				} else {
+					offer.select_desktop(u32::MAX)?
 				};
 				let title = application.title.clone();
 				self.core
@@ -54,43 +63,62 @@ impl SessionManager {
 					})
 					.await
 					.map_err(|failure| failure.message)?;
+				let grant = self.core.browser_grant(&endpoint).await.ok_or_else(replaced)?;
 				let launched = tokio::time::timeout(
 					Duration::from_secs(crate::session::APP_LAUNCH_HTTP_TIMEOUT_SECS),
-					self.core.launch_session(),
+					self.core.launch_session_checked(Some(&grant)),
 				)
 				.await;
 				match launched {
 					Ok(Ok(())) => {},
 					Ok(Err(failure)) => {
-						let _ = self.stop_session().await;
+						let _ = self.core.stop_browser_launch(&grant).await;
 						return Err(failure.message);
 					},
 					Err(_) => {
-						let _ = self.stop_session().await;
+						let _ = self.core.stop_browser_launch(&grant).await;
 						return Err(format!("{title} did not finish launching in time."));
 					},
 				}
+				grant
 			},
 			LifecycleStatus::Live(live) if live.streams_committed && live.transition.is_none() && !live.stopping => {
-				let presence = *self.presence_tx.borrow();
-				if presence.attached && Some(presence.generation) == live.generation {
-					return Err("Another device streams now. Stop that stream first.".to_string());
-				}
-				let running = self
-					.core
-					.get_session_context()
-					.await
-					.map(|context| context.application_id);
-				if let Some((application, application_id)) = &application
-					&& running != Some(*application_id)
-				{
-					return Err(format!(
-						"Another application runs. Resume it, or stop it before you start {}.",
-						application.title
-					));
-				}
+				// Snapshot the current generation and application together, then reject a
+				// replaced generation before rotating authorization or pausing its streams.
+				let previous = {
+					let mut guard = self.core.lock().await;
+					let previous = guard
+						.authorization_tx
+						.as_ref()
+						.map(|tx| tx.borrow().clone())
+						.ok_or_else(replaced)?;
+					if Some(previous.generation()) != live.generation {
+						return Err(replaced());
+					}
+					let current = guard.live().ok_or_else(replaced)?;
+					if current.record.epoch != live.epoch
+						|| current.transition.is_some()
+						|| current.record.stop.is_shutdown_triggered()
+					{
+						return Err(replaced());
+					}
+					let presence = *self.presence_tx.borrow();
+					if presence.attached && presence.generation == previous.generation() {
+						return Err("Another device streams now. Stop that stream first.".to_string());
+					}
+					if let Some((application, application_id)) = &application
+						&& current.record.context.application_id != *application_id
+					{
+						return Err(format!(
+							"Another application runs. Resume it, or stop it before you start {}.",
+							application.title
+						));
+					}
+					previous
+				};
+				let video = self.core.select_browser_video(&previous, &offer).await?;
 				self.core
-					.resume_session(
+					.resume_session_checked(
 						keys,
 						crate::session::ResumeRequest {
 							resolution: Some((video.width, video.height)),
@@ -102,9 +130,11 @@ impl SessionManager {
 							..Default::default()
 						},
 						peer,
+						Some((&previous, self.presence_tx.as_ref())),
 					)
 					.await
 					.map_err(|error| format!("The session could not be resumed: {error}."))?;
+				self.core.browser_grant(&endpoint).await.ok_or_else(replaced)?
 			},
 			LifecycleStatus::Live(_) => {
 				return Err("A device is starting or changing the stream. Try again in a moment.".to_string());
@@ -112,24 +142,24 @@ impl SessionManager {
 			LifecycleStatus::Stopping | LifecycleStatus::Failed => {
 				return Err("The previous session is stopping. Try again in a moment.".to_string());
 			},
-		}
+		};
 
-		let failed = || "The stream failed to start. The log of Pyroshine says why.".to_string();
-		let grant = self
-			.core
-			.browser_grant(&endpoint)
-			.await
-			.ok_or_else(|| "Another device took over the session before the browser could stream.".to_string())?;
-		if self.core.set_stream_context(&grant, video, audio, false).await.is_err()
-			|| self.core.start_session(&grant).await.is_err()
-		{
-			// A session that the browser launched has no other client: stop it. A resumed one
-			// waits for its client, as after any failed resume.
-			if launches {
-				let _ = self.stop_session().await;
-			}
-			return Err(failed());
+		let result = async {
+			let video = self.core.select_browser_video(&grant, &offer).await?;
+			let failed = |error| format!("The stream failed to start: {error}.");
+			self.core
+				.set_stream_context(&grant, video.clone(), audio, false)
+				.await
+				.map_err(failed)?;
+			self.core.start_session(&grant).await.map_err(failed)?;
+			Ok(video)
 		}
-		Ok(())
+		.await;
+		// A failed new browser launch must restore the desktop, but a failed resume
+		// leaves the existing session for its client, and a newer grant is never stopped.
+		if launches && result.is_err() {
+			let _ = self.core.stop_browser_launch(&grant).await;
+		}
+		result
 	}
 }
