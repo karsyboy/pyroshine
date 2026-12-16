@@ -214,8 +214,9 @@ in `session/capture/portal/`:
 
 The guard snapshots
 before mutation and persists each owned resource before native creation. It
-prepares an output while physical displays remain enabled. The capture worker validates native size/rate, importable frames and authorized
-input devices before publishing capture readiness and the session's codec mask.
+prepares an output while physical displays remain enabled. The capture worker
+validates native size/rate, importable frames and authorized input devices
+before publishing capture readiness and the session's codec mask.
 The first valid PLAY (or the equivalent browser start) commits the sole virtual
 display and audio routing. Until then physical outputs remain enabled, frames
 are not delivered and input is suspended. The negotiated mode may replace the

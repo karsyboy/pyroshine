@@ -16,19 +16,19 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Added
 
-- **Independent Desktop Mode GPU and encoder selection.** Select `desktop.gpu` and `desktop.encoder` separately from Game Mode. Probe the actual desktop GPU before preparing its virtual output, retain its codec results for the session, and reject incompatible RTSP profiles without silently changing the requested codec.
+- **Desktop Mode uses the desktop's own GPU and encoder.** On a host with several GPUs, Desktop Mode now captures, converts and encodes on the GPU the desktop runs on, whichever GPU Game Mode uses. It finds that GPU by itself and checks what it can encode each time a desktop stream starts. `[desktop] gpu` names the GPU where that does not work, and `[desktop] encoder` chooses Vulkan Video, VA-API or NVENC for Desktop Mode alone; both are in **Settings** under Desktop Mode. `stream.video.encoder` now applies to Game Mode only. A host with several GPUs whose desktop does not announce its GPU needs `desktop.gpu`. See [Desktop Mode](DESKTOP_MODE.md#gpu-and-codec-selection). Contributed by [@ste94pz](https://github.com/ste94pz).
+
+### Changed
+
+- **Your monitors stay on until a desktop stream really starts.** Desktop Mode prepares its virtual display when the client launches it, and turns the monitors off and moves the sound only once the client's video format is accepted. A client that asks for a codec the desktop's GPU cannot encode is refused before the monitors are turned off. Contributed by [@ste94pz](https://github.com/ste94pz).
 
 ### Fixed
 
-- **Browser Desktop Mode codec negotiation.** Select the browser's SDR codec from the actual desktop GPU's session probe, not the Game Mode advertisement. Validate retained capabilities on resume before changing authorization, return the actual selected format in SERVER_READY, and restore newly launched desktops when no offered codec is available. The Play page distinguishes capture mode from launcher origin and defers optional desktop codec support to the session probe.
-
-- **Desktop takeover waits for the selected video profile.** Prepare capture and authorize input before the first PLAY, but defer the sole virtual display and audio routing until its format has been accepted. An unchanged first PLAY commits once; a different initial mode can replace the prepared virtual output without losing its recovery identity. A resume before PLAY only records the new client's scale preference. RTSP refuses stale or unprobed desktop capabilities instead of using the Game Mode mask. An HDR-capable conventional desktop stream initially signals SDR, without changing its negotiated bit depth or codec.
-
-- **Desktop startup and session reporting.** Connect EIS after video capture is prepared and before display takeover, preserving prior consent and rollback. Record capture failure before draining the video consumer; accept a lost guard reply only if recovery is independently confirmed complete. Report the negotiated capture synchronization and use the actual session GPU and its encoder probe for statistics and management.
-
-- **Desktop capture accepts pictureless PipeWire buffers.** Empty and cursor-only updates may reuse their previous timeline points without replacing the last usable picture. Unused new buffers schedule release against producer completion rather than signalling before rendering completes. Explicit synchronization remains automatically negotiated.
-
-- **GNOME virtual monitor recovery and replacement.** Keep live virtual monitors enabled during a temporary handoff to a physical or replacement output, close the ScreenCast producers, and wait for their removal before applying the final layout. Retain recovery state on failure and refuse DisplayConfig requests that would disable live platform virtual monitors.
+- **The browser gets a codec that the desktop's GPU encodes.** The Play page chose the codec of a Desktop Mode stream from Game Mode's GPU, which failed when the two differ. It now chooses after the desktop's GPU was checked, and a launch that finds no codec restores the desktop. Contributed by [@ste94pz](https://github.com/ste94pz).
+- **GNOME restores the monitors more reliably after Desktop Mode.** The virtual display is now closed before the saved layout is applied, with a monitor already on, because disabling it through GNOME's display settings could crash GNOME Shell. Changing the stream's resolution works the same way. Contributed by [@ste94pz](https://github.com/ste94pz).
+- **Desktop Mode no longer ends when the desktop sends an update without a picture**, such as a moved cursor on GNOME. Contributed by [@ste94pz](https://github.com/ste94pz).
+- **Desktop Mode streams are not announced as HDR.** When a client asked for HDR, the stream was signalled as HDR before its first picture, although the desktop is captured in SDR. Contributed by [@ste94pz](https://github.com/ste94pz).
+- **The dashboard shows the desktop's GPU during a Desktop Mode stream**, with that GPU's encoder and readings, instead of Game Mode's. Contributed by [@ste94pz](https://github.com/ste94pz).
 
 ## [v0.25.0] - 2026-12-16
 

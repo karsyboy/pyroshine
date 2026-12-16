@@ -206,15 +206,19 @@ impl Release {
 		// No consumer will read this picture. Transfer the producer fence to
 		// the release point instead of signalling before rendering completes.
 		// Mutter can use one syncobj for both acquire and release timelines.
-		self.timeline
-			.device
-			.syncobj_timeline_transfer(
-				self.acquire.handle,
-				self.timeline.handle,
-				self.acquire_point,
-				self.point,
-			)
-			.map_err(|e| format!("cannot schedule unused capture buffer release: {e}"))
+		let transferred = self.timeline.device.syncobj_timeline_transfer(
+			self.acquire.handle,
+			self.timeline.handle,
+			self.acquire_point,
+			self.point,
+		);
+		// The kernel refuses a point whose fence the producer has not submitted
+		// yet. That is no capture failure: nothing here reads the buffer, so
+		// hand it back at once.
+		transferred.or_else(|error| {
+			tracing::trace!(%error, "The producer's fence is not submitted; releasing the unused buffer now");
+			self.timeline.signal(self.point)
+		})
 	}
 }
 
@@ -301,5 +305,55 @@ mod tests {
 		assert!(validate(TimelineMeta { flags: 2, ..empty }, None, false).is_err());
 		// A pictureless update with a fresh point still needs release scheduling.
 		assert_eq!(validate(frame, None, false), Ok(true));
+	}
+
+	/// A render node with timeline eventfds, or `None` on an unsupported driver.
+	fn timeline_device() -> Option<Rc<SyncDevice>> {
+		assert_eq!(std::env::var("MOONSHINE_TEST_GPU").as_deref(), Ok("1"));
+		let node = crate::healthcheck::find_render_node(&None).unwrap();
+		let file = std::fs::File::options().read(true).write(true).open(node).unwrap();
+		SyncDevice::probe(file.as_fd())
+	}
+
+	fn timeline(device: &Rc<SyncDevice>) -> Rc<Timeline> {
+		Rc::new(Timeline {
+			handle: device.create_syncobj(false).unwrap(),
+			device: device.clone(),
+		})
+	}
+
+	fn signalled(timeline: &Timeline, point: u64) -> bool {
+		let ready = timeline.completion(point).unwrap();
+		let mut poll = libc::pollfd {
+			fd: std::os::fd::AsRawFd::as_raw_fd(&ready),
+			events: libc::POLLIN,
+			revents: 0,
+		};
+		// SAFETY: one initialized pollfd for a live eventfd.
+		unsafe { libc::poll(&mut poll, 1, 100) == 1 }
+	}
+
+	#[test]
+	#[ignore = "needs a GPU with timeline syncobj eventfds: MOONSHINE_TEST_GPU=1"]
+	fn discarded_buffers_are_released_whether_or_not_the_producer_submitted() {
+		let Some(device) = timeline_device() else {
+			eprintln!("sync: timeline eventfds are unavailable");
+			return;
+		};
+		for (submitted, shared) in [(true, false), (true, true), (false, false), (false, true)] {
+			let acquire = timeline(&device);
+			let release = if shared { acquire.clone() } else { timeline(&device) };
+			if submitted {
+				acquire.signal(1).unwrap();
+			}
+			let discarded = Release {
+				acquire,
+				acquire_point: 1,
+				timeline: release.clone(),
+				point: 2,
+			};
+			assert_eq!(discarded.discard(), Ok(()), "submitted={submitted} shared={shared}");
+			assert!(signalled(&release, 2), "submitted={submitted} shared={shared}");
+		}
 	}
 }

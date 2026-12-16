@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 use moonshine_core::ShutdownReason;
-use moonshine_core::config::{ApplicationConfig, SessionMode};
+use moonshine_core::config::{ApplicationConfig, DesktopConfig, SessionMode};
 use moonshine_core::healthcheck::Capabilities;
 use moonshine_core::session::compositor::{CaptureMode, CompositorConfig};
 use moonshine_core::session::manager::{SessionManager, SessionManagerConfig};
@@ -179,6 +179,11 @@ fn manager_config(args: &Args, capabilities: Option<&Capabilities>) -> Result<Se
 			},
 			bench_pointer: bench_pointer(args),
 			detached_frame_rate: args.detached_frame_rate,
+			..Default::default()
+		},
+		// `--desktop` encodes with the same preference; Desktop Mode has its own setting.
+		desktop: DesktopConfig {
+			encoder: encoder_preference(args),
 			..Default::default()
 		},
 		video: VideoStreamConfig {

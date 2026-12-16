@@ -74,7 +74,9 @@ a library or extension name:
   self-check passes for the input format that encoder takes (NV12, P010,
   YUV444, YUV444P10, or packed XYUV/Y410 for VA-API and NVENC 4:4:4), on the
   configured conversion queue. The chosen encoder of each profile is recorded
-  (`EncoderTable`) and used by every stream of that profile until restart. A GPU that converts with
+  (`EncoderTable`) and used by every stream of that profile until restart.
+  Desktop Mode runs the same probe on the desktop's own GPU at each launch, with
+  `desktop.encoder`, and uses that result for the session. A GPU that converts with
   wrong colors keeps those profiles unadvertised and reports a **Color
   conversion** warning, or a failure when no profile remains. Stream setup runs
   the same self-check and stops the stream with a color-conversion cause

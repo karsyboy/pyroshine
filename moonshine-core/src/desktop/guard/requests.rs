@@ -6,6 +6,7 @@ use super::journal::Journal;
 use super::process::pidfd;
 use super::{Guard, Phase};
 use crate::desktop::audio::Audio;
+use crate::desktop::native::virtual_output;
 use crate::desktop::wire::Request;
 use crate::desktop::{Mode, Result, Snapshot, Target, preferences};
 
@@ -271,11 +272,7 @@ fn check_baseline(baseline: &Snapshot) -> Result<()> {
 	if !baseline.outputs.iter().any(|o| o.enabled) {
 		return Err("No active desktop display configuration can be saved".into());
 	}
-	if baseline
-		.outputs
-		.iter()
-		.any(|o| o.enabled && (o.name.starts_with("Virtual-") || o.key.contains("MetaVendor")))
-	{
+	if baseline.outputs.iter().any(|o| o.enabled && virtual_output(o)) {
 		return Err("Another virtual desktop output is active; stop its owner before Desktop Mode".into());
 	}
 	Ok(())
