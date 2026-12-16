@@ -17,7 +17,7 @@ use crate::ShutdownReason;
 use crate::clients::ClientManager;
 use crate::clients::PendingClient;
 use crate::clients::new_approval_token;
-use crate::webserver::bad_request;
+use crate::webserver::responses::bad_request;
 
 // Notifications never wait for user interaction. One worker and a global
 // cooldown bound D-Bus work even when clients repeatedly replace one ID.

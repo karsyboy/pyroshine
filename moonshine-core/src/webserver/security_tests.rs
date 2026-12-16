@@ -1,12 +1,46 @@
 //! Pairing approval authority and network ingress regressions (SEC-001,
 //! STAB-005), driven through the normal HTTP handlers.
+use super::authorization::authorize_operator_request;
+use super::config::WebserverConfig;
+use super::parameters::launch_client_metadata;
+use super::replacement::REPLACEMENT_CONFIRMATION;
+use super::replacement::REPLACEMENT_CONFIRMATION_WINDOW;
+use super::replacement::ReplacementConfirmations;
+use super::server::MAX_HTTP_CONNECTIONS;
+use super::server::WebLimits;
+use super::server::operator_listen_address;
+use super::server_info::APP_SOURCES_VERSION;
+use super::server_info::CONDITIONAL_CANCEL_VERSION;
 use super::*;
+use crate::ShutdownReason;
+use crate::clients::ClientManager;
 use crate::clients::{aes_decrypt_ecb, aes_encrypt_ecb, create_key, extract_certificate_signature, sign};
+use crate::ingress::Ingress;
 use crate::rtsp::{RtspLimits, RtspServer};
+use crate::session::LaunchMetadata;
+use crate::session::SessionContext;
+use crate::session::SessionKeyData;
+use crate::session::SessionKeys;
+use crate::session::manager::SessionManager;
+use crate::session::stream::audio::AudioChannels;
+use crate::tls::TlsAcceptor;
+use async_shutdown::ShutdownManager;
+use http_body_util::Full;
+use hyper::Response;
+use hyper::body::Bytes;
+use hyper::header;
+use hyper_util::rt::tokio::TokioIo;
 use rustls::pki_types::ServerName;
+use sha2::Digest;
+use sha2::Sha256;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 const HTTP_PORT: u16 = 47989;
 const REMOTE: &str = "192.168.1.50:50000";
@@ -981,11 +1015,15 @@ async fn malformed_resume_from_another_client_preserves_reported_address() {
 fn client_vrr_request_is_read_per_request() {
 	for (value, expected) in [(None, false), (Some("0"), false), (Some("1"), true), (Some("2"), true)] {
 		let mut params = launch_params(&[("clientVrrRequested", value)]);
-		assert_eq!(super::client_vrr_requested(&mut params), Ok(expected), "{value:?}");
+		assert_eq!(
+			super::parameters::client_vrr_requested(&mut params),
+			Ok(expected),
+			"{value:?}"
+		);
 		assert!(!params.contains_key("clientVrrRequested"), "consumed");
 	}
 	let mut params = launch_params(&[("clientVrrRequested", Some("true"))]);
-	assert!(super::client_vrr_requested(&mut params).is_err());
+	assert!(super::parameters::client_vrr_requested(&mut params).is_err());
 }
 
 #[test]
