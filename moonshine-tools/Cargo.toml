@@ -5,7 +5,7 @@ edition = "2024"
 
 [[bin]]
 name = "moonshine-bench"
-path = "src/bin/bench.rs"
+path = "src/bin/bench/main.rs"
 
 [[bin]]
 name = "moonshine-library"

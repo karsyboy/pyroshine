@@ -19,7 +19,7 @@ use moonshine_core::healthcheck::{self, Capabilities};
 use moonshine_core::session::stream::video::NegotiatedVideoFormat;
 use serde_json::{Value, json};
 
-use super::{LatencyDistribution, StatsSummary};
+use super::stats::{LatencyDistribution, StatsSummary};
 
 /// Version of the `--json` document.
 pub(super) const SCHEMA: &str = "pyroshine-bench/1";
@@ -305,7 +305,7 @@ pub(super) struct ProcessSnapshot {
 
 impl ProcessSnapshot {
 	pub(super) fn take() -> Self {
-		let (cpu_s, gpu_ns) = super::process_usage();
+		let (cpu_s, gpu_ns) = super::detach::process_usage();
 		Self {
 			at: Instant::now(),
 			cpu_s,
@@ -423,7 +423,7 @@ impl DeviceBusySampler {
 			.map(|(node, mut values)| {
 				values.sort_unstable();
 				let average = values.iter().sum::<u64>() as f64 / values.len().max(1) as f64;
-				let (_, p95, _) = super::percentiles(&values);
+				let (_, p95, _) = super::stats::percentiles(&values);
 				(
 					node,
 					json!({
