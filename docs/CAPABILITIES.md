@@ -76,9 +76,9 @@ they occur. The verified hardware is listed in [GPU compatibility](GPU_COMPATIBI
 
 | Capability | Status | Code | Automated tests | Hardware check |
 | --- | --- | --- | --- | --- |
-| Direct DMA-BUF export of the application's buffer | Implemented | `compositor/capture.rs` (`DirectReject`), `compositor/state.rs`, `capture/frame.rs` | `compositor::capture::tests`, `frame::tests` | `bench` (`capture.direct`), `hw:gpu_import_after_source_owner_teardown_and_fd_reuse` |
+| Direct DMA-BUF export of the application's buffer | Implemented | `compositor/capture.rs` (`DirectReject`), `compositor/state/direct.rs`, `capture/frame.rs` | `compositor::capture::tests`, `frame::tests` | `bench` (`capture.direct`), `hw:gpu_import_after_source_owner_teardown_and_fd_reuse` |
 | Late composition (cursor, Steam notification drawn by the converter) | Implemented | `compositor/cursor.rs`, `pipeline/convert.rs` | `cursor::*_tests`, `convert/tests.rs` | `bench` (`hevc-1080p60-cursor`, `capture.direct_late`) |
-| Composited GLES fallback | Implemented | `compositor/state.rs`, `compositor/scaling.rs` | `scaling::tests`, `handlers::tests` | `bench` (`*-composited`) |
+| Composited GLES fallback | Implemented | `compositor/state/export.rs`, `compositor/scaling.rs` | `scaling::tests`, `state::output_scale::tests` | `bench` (`*-composited`) |
 | Fixed-rate capture | Implemented | `capture/mod.rs` `CapturePacing::Fixed`, `compositor/capture.rs`, `capture/admission.rs` | `capture::cadence_tests`, `admission::tests` | `bench` (pacing) |
 | VRR-aware (presentation-driven) capture | Implemented; client-side VRR presentation is unverified here | `CapturePacing::Vrr`, `PresentationLimiter` | `cadence_tests`, `lifecycle_tests::capture_pacing_follows_each_generations_vrr_request` | `bench --vrr` (`hevc-1080p120-vrr`), `cycles --vrr` |
 | Bounded capture admission and GPU completion | Implemented | `capture/admission.rs`, `pipeline/credits.rs` | `admission::tests`, `pipeline` | `bench` (frame age, outstanding) |
