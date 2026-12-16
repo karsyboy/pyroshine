@@ -16,9 +16,6 @@ use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::xwayland_shell::{XWAYLAND_SHELL_ROLE, XWaylandShellCachedState};
 use smithay::xwayland::XWaylandClientData;
-// ---------------------------------------------------------------------------
-// Process-tree app_id detection (mirrors gamescope's get_appid_from_pid)
-// ---------------------------------------------------------------------------
 
 use std::sync::OnceLock;
 

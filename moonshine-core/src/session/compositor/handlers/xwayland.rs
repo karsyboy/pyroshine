@@ -1,6 +1,6 @@
 //! X11 windows: surface association and the window manager.
 
-use crate::session::compositor::focus::{KeyboardFocusTarget, WindowFlags};
+use crate::session::compositor::focus::{KeyboardFocusTarget, WindowFlags, WindowMetadata};
 use crate::session::compositor::state::MoonshineCompositor;
 use smithay::backend::input::InputTime;
 use smithay::desktop::Window;
@@ -9,11 +9,8 @@ use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Rectangle, Size};
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
-use smithay::xwayland::xwm::{Reorder, ResizeEdge, XwmId};
+use smithay::xwayland::xwm::{Reorder, ResizeEdge, WmWindowProperty, XwmId};
 use smithay::xwayland::{X11Surface, X11Wm, XwmHandler};
-// ---------------------------------------------------------------------------
-// Process-tree app_id detection (mirrors gamescope's get_appid_from_pid)
-// ---------------------------------------------------------------------------
 
 use super::geometry::{exceeds, fills};
 
@@ -127,6 +124,102 @@ impl XWaylandShellHandler for MoonshineCompositor {
 
 // -- XWM Handler (X11 Window Manager) --
 
+impl MoonshineCompositor {
+	/// Read a mapped window's metadata again, and let `update` take the fields
+	/// the changed property stands for. Sequence numbers stay as they are.
+	fn refresh_x11_metadata(&mut self, window: &X11Surface, update: impl FnOnce(&mut WindowMetadata, WindowMetadata)) {
+		if let Some(elem) = self.find_window_by_x11_surface(window) {
+			let refreshed = self.x11_surface_metadata(window);
+			if let Some(meta) = self.window_metadata.get_mut(&elem) {
+				update(meta, refreshed);
+			}
+		}
+	}
+
+	/// Move a window to its new parent's children.
+	fn transient_parent_changed(&mut self, window: &X11Surface) {
+		let Some(elem) = self.find_window_by_x11_surface(window) else {
+			return;
+		};
+		let mut parents = (None, None);
+		self.refresh_x11_metadata(window, |meta, new| {
+			parents = (meta.transient_for, new.transient_for);
+			meta.transient_for = new.transient_for;
+			meta.skip_taskbar = new.skip_taskbar;
+			meta.skip_pager = new.skip_pager;
+			meta.maybe_a_dropdown = new.maybe_a_dropdown;
+		});
+		let (old_parent, new_parent) = parents;
+		if let Some(old_parent) = old_parent
+			&& let Some(children) = self.transient_children.get_mut(&old_parent)
+		{
+			children.retain(|window| *window != elem);
+			if children.is_empty() {
+				self.transient_children.remove(&old_parent);
+			}
+		}
+		if let Some(new_parent) = new_parent {
+			self.transient_children.entry(new_parent).or_default().push(elem);
+		}
+	}
+
+	/// Steam overlay properties drive classification and z-order: mark them
+	/// dirty so update_overlay_z_order runs this frame instead of polling.
+	///
+	/// Steam sets these after map; refresh just this window so focus doesn't
+	/// have to re-read every window. `atom` is `None` for the opacity.
+	fn overlay_property_changed(&mut self, window: &X11Surface, atom: Option<u32>) {
+		if let Some(elem) = self.find_window_by_x11_surface(window) {
+			let window_id = window.window_id();
+			let (is_overlay, opacity, input_focus_mode) = self.with_x11_focus(|xf| {
+				(
+					xf.get_steam_overlay_value(window_id) != 0,
+					xf.get_window_opacity(window_id),
+					xf.get_input_focus_mode(window_id),
+				)
+			});
+			let external = self
+				.x11
+				.focus
+				.as_ref()
+				.filter(|xf| atom.is_some_and(|atom| xf.is_external_overlay_property(atom)))
+				.map(|xf| xf.is_gamescope_external_overlay(window_id));
+			// External overlays have no app id; one that stops being one gets it back.
+			let app_id = match external {
+				Some(false) => Some(self.x11_surface_metadata(window).app_id),
+				Some(true) => Some(0),
+				None => None,
+			};
+			let output_width = self.output_rect().size.w;
+			if let Some(meta) = self.window_metadata.get_mut(&elem) {
+				meta.is_overlay = is_overlay;
+				meta.geometry = window.geometry();
+				meta.opacity = opacity;
+				meta.input_focus_mode = input_focus_mode;
+				if let (Some(external), Some(app_id)) = (external, app_id) {
+					let old_flags = meta.flags;
+					meta.flags.set(WindowFlags::EXTERNAL_OVERLAY, external);
+					meta.app_id = app_id;
+					if old_flags != meta.flags {
+						tracing::debug!(
+							xid = window_id,
+							geometry = ?meta.geometry,
+							opacity,
+							old_class = ?old_flags,
+							new_class = ?meta.flags,
+							"External overlay classification changed"
+						);
+					}
+				}
+				meta.classify_steam_surface(output_width);
+			}
+		}
+		self.overlay_dirty = true;
+		self.screen_dirty = true;
+		self.reevaluate_focus();
+	}
+}
+
 impl XwmHandler for MoonshineCompositor {
 	fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
 		self.x11.wm.as_mut().expect("XWayland WM not initialized")
@@ -140,181 +233,58 @@ impl XwmHandler for MoonshineCompositor {
 		tracing::debug!("X11 window manager connection closed");
 	}
 
-	fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: smithay::xwayland::xwm::WmWindowProperty) {
-		if matches!(
-			property,
-			smithay::xwayland::xwm::WmWindowProperty::Title | smithay::xwayland::xwm::WmWindowProperty::Class
-		) {
-			if self.focus.window.as_ref().and_then(Window::x11_surface) == Some(&window) {
-				self.refresh_foreground_application();
-			}
-			return;
-		}
-		if let smithay::xwayland::xwm::WmWindowProperty::Other(atom) = property
-			&& self.x11.focus.as_ref().is_some_and(|xf| xf.is_app_id_property(atom))
-		{
-			if let Some(elem) = self.find_window_by_x11_surface(&window) {
-				let refreshed = self.x11_surface_metadata(&window);
-				if let Some(meta) = self.window_metadata.get_mut(&elem) {
-					meta.app_id = refreshed.app_id;
-					meta.steam_app_id = refreshed.steam_app_id;
-					meta.steam_legacy_big_picture = refreshed.steam_legacy_big_picture;
+	fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
+		match property {
+			WmWindowProperty::Title | WmWindowProperty::Class => {
+				if self.focus.window.as_ref().and_then(Window::x11_surface) == Some(&window) {
+					self.refresh_foreground_application();
 				}
-			}
-			self.reevaluate_focus();
-			return;
-		}
-		// Steam overlay properties drive classification and z-order: mark them
-		// dirty so update_overlay_z_order runs this frame instead of polling.
-		// Smithay forwards STEAM_* atoms as `Other` but reports
-		// `_NET_WM_WINDOW_OPACITY` as `Opacity`; Steam hides overlays and
-		// notifications through either, so both refresh the cached state.
-		let overlay_atom = match property {
-			smithay::xwayland::xwm::WmWindowProperty::Other(atom)
-				if self.x11.focus.as_ref().is_some_and(|xf| xf.is_overlay_property(atom)) =>
-			{
-				Some(Some(atom))
 			},
-			smithay::xwayland::xwm::WmWindowProperty::Opacity => Some(None),
-			_ => None,
-		};
-		if let Some(atom) = overlay_atom {
-			// Steam sets these after map; refresh just this window so focus
-			// doesn't have to re-read every window.
-			if let Some(elem) = self.find_window_by_x11_surface(&window) {
-				let window_id = window.window_id();
-				let (is_overlay, opacity, input_focus_mode) = self.with_x11_focus(|xf| {
-					(
-						xf.get_steam_overlay_value(window_id) != 0,
-						xf.get_window_opacity(window_id),
-						xf.get_input_focus_mode(window_id),
-					)
+			WmWindowProperty::Other(atom) => {
+				let Some(focus) = &self.x11.focus else {
+					return;
+				};
+				if focus.is_app_id_property(atom) {
+					self.refresh_x11_metadata(&window, |meta, new| meta.take_app(&new));
+					self.reevaluate_focus();
+				} else if focus.is_overlay_property(atom) {
+					self.overlay_property_changed(&window, Some(atom));
+				}
+			},
+			// Smithay reports `_NET_WM_WINDOW_OPACITY` apart from the STEAM_*
+			// atoms; Steam hides overlays and notifications through either.
+			WmWindowProperty::Opacity => self.overlay_property_changed(&window, None),
+			// Only re-evaluate focus for properties that affect focus ranking, as
+			// gamescope does. Any other Steam property is read by
+			// `reevaluate_focus` itself.
+			WmWindowProperty::Pid => {
+				self.refresh_x11_metadata(&window, |meta, new| {
+					meta.pid = new.pid;
+					meta.steam_pid = new.steam_pid;
+					meta.take_app(&new);
 				});
-				let external = self
-					.x11
-					.focus
-					.as_ref()
-					.filter(|xf| atom.is_some_and(|atom| xf.is_external_overlay_property(atom)))
-					.map(|xf| xf.is_gamescope_external_overlay(window_id));
-				let restored_app_id = external
-					.filter(|enabled| !enabled)
-					.map(|_| self.x11_surface_metadata(&window).app_id);
-				let output_width = self.output_rect().size.w;
-				if let Some(meta) = self.window_metadata.get_mut(&elem) {
-					meta.is_overlay = is_overlay;
-					meta.geometry = window.geometry();
-					meta.opacity = opacity;
-					meta.input_focus_mode = input_focus_mode;
-					if let Some(external) = external {
-						let old_flags = meta.flags;
-						meta.flags.set(WindowFlags::EXTERNAL_OVERLAY, external);
-						meta.app_id = if external {
-							0
-						} else {
-							restored_app_id.unwrap_or(meta.app_id)
-						};
-						if old_flags != meta.flags {
-							tracing::debug!(xid = window_id, geometry = ?meta.geometry, opacity = meta.opacity,
-                                old_class = ?old_flags, new_class = ?meta.flags, "External overlay classification changed");
-						}
-					}
-					meta.classify_steam_surface(output_width);
-				}
-			}
-			self.overlay_dirty = true;
-			self.screen_dirty = true;
-			self.reevaluate_focus();
-			return;
+				self.reevaluate_focus();
+			},
+			WmWindowProperty::Hints => {
+				self.refresh_x11_metadata(&window, |meta, new| {
+					meta.hwnd_style = new.hwnd_style;
+					meta.hwnd_style_ex = new.hwnd_style_ex;
+				});
+				self.reevaluate_focus();
+			},
+			WmWindowProperty::WindowType => {
+				self.refresh_x11_metadata(&window, |meta, new| {
+					meta.is_dialog = new.is_dialog;
+					meta.maybe_a_dropdown = new.maybe_a_dropdown;
+				});
+				self.reevaluate_focus();
+			},
+			WmWindowProperty::TransientFor => {
+				self.transient_parent_changed(&window);
+				self.reevaluate_focus();
+			},
+			_ => {},
 		}
-
-		// Only re-evaluate focus for properties that affect focus ranking.
-		// Gamescope: handles PropertyNotify selectively for focus-relevant
-		// atoms. Smithay forwards any other atom as WmWindowProperty::Other;
-		// we re-read Steam properties in reevaluate_focus() itself.
-		//
-		// Focus-relevant properties:
-		// - Pid: _NET_WM_PID → app_id resolution (critical!)
-		// - Hints: WM hints → input focus
-		// - TransientFor: transient parent → dropdown detection
-		// - WindowType: dialog vs normal window
-		let focus_relevant = matches!(
-			property,
-			smithay::xwayland::xwm::WmWindowProperty::Pid
-				| smithay::xwayland::xwm::WmWindowProperty::Hints
-				| smithay::xwayland::xwm::WmWindowProperty::TransientFor
-				| smithay::xwayland::xwm::WmWindowProperty::WindowType
-		);
-		if !focus_relevant {
-			return;
-		}
-		tracing::debug!(
-			target: "focus",
-			window_id = window.window_id(),
-			?property,
-			"X11 property notify (focus-relevant)"
-		);
-
-		// Re-read metadata fields that are derived from the changed property
-		// and update the cached metadata. PID, hints, and window-type changes
-		// are handled here, so notification events never poll application IDs.
-		let win_elem = self
-			.space
-			.elements()
-			.find(|e| e.x11_surface().is_some_and(|x| x.window_id() == window.window_id()))
-			.cloned();
-		if let Some(elem) = win_elem {
-			let new_meta = self.x11_surface_metadata(&window);
-			if let Some(meta) = self.window_metadata.get_mut(&elem) {
-				// Selectively update only the fields that can change from these
-				// property notifications. Preserve sequence numbers.
-				match property {
-					smithay::xwayland::xwm::WmWindowProperty::Hints => {
-						meta.hwnd_style = new_meta.hwnd_style;
-						meta.hwnd_style_ex = new_meta.hwnd_style_ex;
-					},
-					smithay::xwayland::xwm::WmWindowProperty::TransientFor => {
-						let old_parent = meta.transient_for;
-						let new_parent = new_meta.transient_for;
-						meta.transient_for = new_parent;
-						meta.skip_taskbar = new_meta.skip_taskbar;
-						meta.skip_pager = new_meta.skip_pager;
-						meta.maybe_a_dropdown = new_meta.maybe_a_dropdown;
-
-						// Update transient_children index when transient_for changes.
-						// Remove from old parent's child list.
-						if let Some(old_parent) = old_parent
-							&& let Some(children) = self.transient_children.get_mut(&old_parent)
-						{
-							children.retain(|w| *w != elem);
-							if children.is_empty() {
-								self.transient_children.remove(&old_parent);
-							}
-						}
-						// Add to new parent's child list.
-						if let Some(new_parent) = new_parent {
-							self.transient_children
-								.entry(new_parent)
-								.or_default()
-								.push(elem.clone());
-						}
-					},
-					smithay::xwayland::xwm::WmWindowProperty::WindowType => {
-						meta.is_dialog = new_meta.is_dialog;
-						meta.maybe_a_dropdown = new_meta.maybe_a_dropdown;
-					},
-					smithay::xwayland::xwm::WmWindowProperty::Pid => {
-						meta.pid = new_meta.pid;
-						meta.steam_pid = new_meta.steam_pid;
-						meta.app_id = new_meta.app_id;
-						meta.steam_app_id = new_meta.steam_app_id;
-						meta.steam_legacy_big_picture = new_meta.steam_legacy_big_picture;
-					},
-					_ => {},
-				}
-			}
-		}
-
-		self.reevaluate_focus();
 	}
 
 	fn active_window_request(

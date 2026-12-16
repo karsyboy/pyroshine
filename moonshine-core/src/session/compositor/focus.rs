@@ -236,6 +236,13 @@ pub(crate) struct WindowMetadata {
 }
 
 impl WindowMetadata {
+	/// Take the application a window belongs to from newly read metadata.
+	pub fn take_app(&mut self, new: &Self) {
+		self.app_id = new.app_id;
+		self.steam_app_id = new.steam_app_id;
+		self.steam_legacy_big_picture = new.steam_legacy_big_picture;
+	}
+
 	pub fn accepts_pointer_input(&self) -> bool {
 		self.opacity != 0 && !self.flags.contains(WindowFlags::NOTIFICATION)
 	}

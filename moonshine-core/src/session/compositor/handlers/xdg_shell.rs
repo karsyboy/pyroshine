@@ -13,9 +13,6 @@ use smithay::wayland::shell::xdg::{PopupSurface, PositionerState, ToplevelSurfac
 use smithay::wayland::xdg_activation::{
 	XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
 };
-// ---------------------------------------------------------------------------
-// Process-tree app_id detection (mirrors gamescope's get_appid_from_pid)
-// ---------------------------------------------------------------------------
 
 use super::app_id::{get_appid_from_pid, pid_in_own_namespace};
 

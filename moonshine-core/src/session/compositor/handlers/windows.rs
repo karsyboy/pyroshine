@@ -4,13 +4,54 @@ use crate::session::compositor::focus::{WindowFlags, WindowMetadata};
 use crate::session::compositor::state::MoonshineCompositor;
 use smithay::desktop::Window;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::x11rb::properties::WmSizeHintsSpecification;
 use smithay::wayland::seat::WaylandFocus;
 use smithay::xwayland::X11Surface;
-// ---------------------------------------------------------------------------
-// Process-tree app_id detection (mirrors gamescope's get_appid_from_pid)
-// ---------------------------------------------------------------------------
+use smithay::xwayland::xwm::WmWindowType;
+
+use crate::session::compositor::x11_focus::STEAM_BIG_PICTURE_APPID;
 
 use super::app_id::{get_appid_from_pid, pid_in_own_namespace};
+
+/// See [`MoonshineCompositor::x11_window_app`].
+#[derive(Debug)]
+struct WindowApp {
+	app_id: u32,
+	steam_app_id: u32,
+	legacy_big_picture: bool,
+}
+
+/// What the WM normal hints say about a window.
+#[derive(Default)]
+struct SizeHints {
+	/// The client gave a program-specified position with static gravity at a
+	/// non-negative origin.
+	maybe_a_dropdown: bool,
+	/// The one size a window allows, or 0 x 0.
+	fixed_size: (u32, u32),
+}
+
+impl SizeHints {
+	fn of(window: &X11Surface) -> Self {
+		let Some(hints) = window.size_hints() else {
+			return Self::default();
+		};
+		let positioned = matches!(
+			hints.position,
+			Some((WmSizeHintsSpecification::ProgramSpecified, x, y)) if x >= 0 && y >= 0
+		);
+		let static_gravity = hints.win_gravity.map(u32::from) == Some(10);
+		Self {
+			maybe_a_dropdown: positioned && static_gravity,
+			fixed_size: match hints.min_size {
+				Some((width, height)) if width > 0 && height > 0 && hints.max_size == hints.min_size => {
+					(width as u32, height as u32)
+				},
+				_ => (0, 0),
+			},
+		}
+	}
+}
 
 impl MoonshineCompositor {
 	/// Find a `Window` by its Wayland surface.
@@ -234,147 +275,41 @@ impl MoonshineCompositor {
 	}
 
 	/// Build WindowMetadata from an X11 surface for focus priority decisions.
-	pub(super) fn x11_surface_metadata(&self, window: &smithay::xwayland::xwm::X11Surface) -> WindowMetadata {
-		// Derive app_id from the client's PID + process tree lookup.
-		// Gamescope: get_appid_from_pid() walks /proc/<pid>/cmdline
-		// looking for "SteamLaunch AppId=N" in the parent process chain.
-		let pid = self.with_x11_focus(|xf| xf.get_window_pid(window.window_id()));
+	pub(super) fn x11_surface_metadata(&self, window: &X11Surface) -> WindowMetadata {
+		let window_id = window.window_id();
+		let pid = self.with_x11_focus(|xf| xf.get_window_pid(window_id));
 		let steam_pid = if pid != 0 { pid_in_own_namespace(pid) } else { 0 };
-		tracing::debug!(
-			target: "focus",
-			window_id = window.window_id(),
-			pid,
-			steam_pid,
-			"x11_surface_metadata: client PID"
-		);
-		let mut app_id = if pid != 0 { get_appid_from_pid(pid) } else { 0 };
-
-		// STEAM_GAME / STEAM_BIGPICTURE per-window properties.
-		let steam_app_id = self.with_x11_focus(|xf| xf.get_steam_app_id(window.window_id()));
-		let steam_legacy_big_picture = self.with_x11_focus(|xf| xf.is_steam_big_picture(window.window_id()));
-
-		// Steam mode makes STEAM_GAME authoritative; otherwise every window is
-		// its own app. Legacy Big Picture is Steam's own app id (769).
-		if self.steam_mode {
-			if steam_app_id != 0 {
-				app_id = steam_app_id;
-			}
-		} else {
-			app_id = window.window_id();
-		}
-		if steam_legacy_big_picture {
-			app_id = crate::session::compositor::x11_focus::STEAM_BIG_PICTURE_APPID;
-			tracing::debug!(
-				target: "focus",
-				window_id = window.window_id(),
-				app_id,
-				"x11_surface_metadata: STEAM_BIGPICTURE detected"
-			);
-		}
-		tracing::debug!(
-			target: "focus",
-			window_id = window.window_id(),
-			app_id,
-			"x11_surface_metadata: final app_id"
-		);
-
-		// Read STEAM_INPUT_FOCUS from the window property.
-		// Mode 0 = normal (keyboard and pointer focus on same window).
-		// Mode 2 = separate keyboard/pointer focus — keyboard stays
-		// on the main window while pointer routes to overlay (Steam overlay).
-		// Gamescope: reads steamInputFocusAtom property.
-		let input_focus_mode = self.with_x11_focus(|xf| xf.get_input_focus_mode(window.window_id()));
-
-		// Read STEAM_OVERLAY. Gamescope splits overlay windows into the
-		// interactive overlay (full root-window width or asking for input) and
-		// notifications (everything else) at focus time.
-		let is_overlay = self.with_x11_focus(|xf| xf.get_steam_overlay_value(window.window_id())) != 0;
-		let mut flags = WindowFlags::empty();
-
-		// External overlays, streaming clients, VR targets.
-		let is_external_overlay = self.with_x11_focus(|xf| {
-			let external = xf.is_gamescope_external_overlay(window.window_id());
-			if external {
-				flags.insert(WindowFlags::EXTERNAL_OVERLAY);
-			}
-			if xf.is_steam_streaming_client(window.window_id()) {
-				flags.insert(WindowFlags::STREAMING_CLIENT);
-			}
-			if xf.is_steam_streaming_client_video(window.window_id()) {
-				flags.insert(WindowFlags::STREAMING_CLIENT_VIDEO);
-			}
-			if xf.get_vr_overlay_target(window.window_id()) != 0 {
-				flags.insert(WindowFlags::VR_OVERLAY_TARGET);
-			}
-			external
-		});
-
-		// Overlay windows are not apps: parts of the focus code don't expect an
-		// app id on them.
-		if is_external_overlay {
-			app_id = 0;
-		}
-
-		// System tray icons (_NET_WM_WINDOW_TYPE_DOCK) are excluded from focus.
-		if matches!(window.window_type(), Some(smithay::xwayland::xwm::WmWindowType::Dock)) {
-			flags.insert(WindowFlags::SYS_TRAY_ICON);
-		}
-
-		// Read window opacity for overlay selection (highest opacity wins).
-		// Gamescope: reads _NET_WM_WINDOW_OPACITY property.
-		let opacity = self.with_x11_focus(|xf| xf.get_window_opacity(window.window_id()));
-
-		// Wine window styles: `_WINE_HWND_STYLE` / `_WINE_HWND_EXSTYLE` (0 when
-		// unset). `WS_DISABLED` (0x80000000) in the style bitmask marks a
-		// disabled window.
-		let (hwnd_style, hwnd_style_ex) = self.with_x11_focus(|xf| {
-			(
-				xf.get_window_style(window.window_id()),
-				xf.get_window_style_ex(window.window_id()),
-			)
-		});
-
-		// Detect dialog windows from _NET_WM_WINDOW_TYPE.
-		let is_dialog = matches!(window.window_type(), Some(smithay::xwayland::xwm::WmWindowType::Dialog));
-
-		let has_transient_parent = window.is_transient_for().is_some();
-
-		// `maybe_a_dropdown` comes from the WM normal hints: the client gave a
-		// program-specified position with static gravity at a non-negative
-		// origin. `requested_width/height` come from fixed min==max size hints.
-		let (maybe_a_dropdown, requested_width, requested_height) = match window.size_hints() {
-			Some(hints) => {
-				use smithay::reexports::x11rb::properties::WmSizeHintsSpecification;
-				let positioned = matches!(
-					hints.position,
-					Some((WmSizeHintsSpecification::ProgramSpecified, x, y)) if x >= 0 && y >= 0
-				);
-				let static_gravity = hints.win_gravity.map(u32::from) == Some(10);
-				let (requested_width, requested_height) = match (hints.min_size, hints.max_size) {
-					(Some((min_w, min_h)), Some((max_w, max_h)))
-						if min_w > 0 && min_h > 0 && max_w > 0 && max_h > 0 && max_w == min_w && max_h == min_h =>
-					{
-						(max_w as u32, max_h as u32)
-					},
-					_ => (0, 0),
-				};
-				(positioned && static_gravity, requested_width, requested_height)
-			},
-			None => (false, 0, 0),
-		};
+		let app = self.x11_window_app(window_id, pid);
+		let flags = self.x11_window_flags(window);
+		tracing::debug!(target: "focus", window_id, pid, steam_pid, ?app, ?flags, "X11 window metadata");
 
 		// skipTaskbar/skipPager are read from _NET_WM_STATE in gamescope.
 		// Read both flags in a single X11 roundtrip.
 		// Fall back to heuristic if the property is unavailable.
-		let (skip_taskbar, skip_pager) = self.with_x11_focus(|xf| xf.get_net_wm_state_skip_flags(window.window_id()));
-		let skip_taskbar = skip_taskbar || (window.is_override_redirect() && has_transient_parent);
-		let skip_pager = skip_pager || (window.is_override_redirect() && has_transient_parent);
+		let (skip_taskbar, skip_pager) = self.with_x11_focus(|xf| xf.get_net_wm_state_skip_flags(window_id));
+		let transient_for = window.is_transient_for();
+		let transient_popup = window.is_override_redirect() && transient_for.is_some();
+		// Wine window styles: `_WINE_HWND_STYLE` / `_WINE_HWND_EXSTYLE` (0 when
+		// unset). `WS_DISABLED` (0x80000000) in the style bitmask marks a
+		// disabled window.
+		let (hwnd_style, hwnd_style_ex) =
+			self.with_x11_focus(|xf| (xf.get_window_style(window_id), xf.get_window_style_ex(window_id)));
+		let hints = SizeHints::of(window);
 
 		let mut metadata = WindowMetadata {
-			app_id,
-			steam_app_id,
-			steam_legacy_big_picture,
-			is_overlay,
+			// Overlay windows are not apps: parts of the focus code don't expect an
+			// app id on them.
+			app_id: if flags.contains(WindowFlags::EXTERNAL_OVERLAY) {
+				0
+			} else {
+				app.app_id
+			},
+			steam_app_id: app.steam_app_id,
+			steam_legacy_big_picture: app.legacy_big_picture,
+			// Gamescope splits overlay windows into the interactive overlay (full
+			// root-window width or asking for input) and notifications (everything
+			// else) at focus time.
+			is_overlay: self.with_x11_focus(|xf| xf.get_steam_overlay_value(window_id)) != 0,
 			has_hwnd_style: hwnd_style != 0,
 			has_hwnd_style_ex: hwnd_style_ex != 0,
 			// Smithay's XWM only surfaces InputOutput windows, so every window
@@ -386,16 +321,16 @@ impl MoonshineCompositor {
 			map_state_viewable: true,
 			class_input_output: true,
 			outdated_interactive_focus: false,
-			x11_window_id: Some(window.window_id()),
+			x11_window_id: Some(window_id),
 			pid,
 			steam_pid,
-			transient_for: window.is_transient_for(),
-			skip_taskbar,
-			skip_pager,
-			is_dialog,
-			maybe_a_dropdown,
-			requested_width,
-			requested_height,
+			transient_for,
+			skip_taskbar: skip_taskbar || transient_popup,
+			skip_pager: skip_pager || transient_popup,
+			is_dialog: matches!(window.window_type(), Some(WmWindowType::Dialog)),
+			maybe_a_dropdown: hints.maybe_a_dropdown,
+			requested_width: hints.fixed_size.0,
+			requested_height: hints.fixed_size.1,
 			// Set by `map_window_request` and `configure_request`.
 			size_above_output: None,
 			hwnd_style,
@@ -405,13 +340,68 @@ impl MoonshineCompositor {
 			is_x11: true,
 			geometry: window.geometry(),
 			fullscreen: window.is_fullscreen(),
-			opacity,
-			input_focus_mode,
+			// The overlay with the highest opacity wins (_NET_WM_WINDOW_OPACITY).
+			opacity: self.with_x11_focus(|xf| xf.get_window_opacity(window_id)),
+			// STEAM_INPUT_FOCUS. 0: keyboard and pointer focus on the same window.
+			// 2: the keyboard stays on the main window while the pointer goes to
+			// the Steam overlay.
+			input_focus_mode: self.with_x11_focus(|xf| xf.get_input_focus_mode(window_id)),
 			flags,
 			damage_sequence: 0, // assigned by caller for game windows
 		};
 		metadata.classify_steam_surface(self.output_rect().size.w);
 		metadata
+	}
+
+	/// The application a window belongs to.
+	///
+	/// Steam mode makes `STEAM_GAME` authoritative, with the client's process
+	/// tree as the fallback (gamescope's `get_appid_from_pid` looks for
+	/// "SteamLaunch AppId=N" in the parent chain); otherwise every window is
+	/// its own app. Legacy Big Picture is Steam's own app id (769).
+	fn x11_window_app(&self, window_id: u32, pid: u32) -> WindowApp {
+		let (steam_app_id, legacy_big_picture) =
+			self.with_x11_focus(|xf| (xf.get_steam_app_id(window_id), xf.is_steam_big_picture(window_id)));
+		let app_id = if legacy_big_picture {
+			STEAM_BIG_PICTURE_APPID
+		} else if !self.steam_mode {
+			window_id
+		} else if steam_app_id != 0 {
+			steam_app_id
+		} else if pid != 0 {
+			get_appid_from_pid(pid)
+		} else {
+			0
+		};
+		WindowApp {
+			app_id,
+			steam_app_id,
+			legacy_big_picture,
+		}
+	}
+
+	/// External overlays, streaming clients, VR targets and tray icons.
+	fn x11_window_flags(&self, window: &X11Surface) -> WindowFlags {
+		let window_id = window.window_id();
+		let mut flags = WindowFlags::empty();
+		self.with_x11_focus(|xf| {
+			flags.set(
+				WindowFlags::EXTERNAL_OVERLAY,
+				xf.is_gamescope_external_overlay(window_id),
+			);
+			flags.set(WindowFlags::STREAMING_CLIENT, xf.is_steam_streaming_client(window_id));
+			flags.set(
+				WindowFlags::STREAMING_CLIENT_VIDEO,
+				xf.is_steam_streaming_client_video(window_id),
+			);
+			flags.set(WindowFlags::VR_OVERLAY_TARGET, xf.get_vr_overlay_target(window_id) != 0);
+		});
+		// System tray icons (_NET_WM_WINDOW_TYPE_DOCK) are excluded from focus.
+		flags.set(
+			WindowFlags::SYS_TRAY_ICON,
+			matches!(window.window_type(), Some(WmWindowType::Dock)),
+		);
+		flags
 	}
 
 	/// Classify overlay, notification, external overlay, and input-focus
