@@ -1,9 +1,6 @@
 //! A browser as the control stream's client (see `session::browser`).
 
-use super::{feedback::FeedbackCommand, input::InputHandler};
 use crate::session::browser::{BrowserCommand, BrowserEndpoint};
-use crate::session::stream::audio::AudioStartHandle;
-use crate::session::stream::video::VideoStreamHandle;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -48,30 +45,5 @@ impl BrowserControl {
 			}
 		}
 		(commands, false)
-	}
-}
-
-/// Dispatch a browser's command like the active peer's control message.
-pub(super) async fn handle_browser_command(
-	command: BrowserCommand,
-	input: &mut InputHandler,
-	video: &VideoStreamHandle,
-	audio: &AudioStartHandle,
-	audio_triggered: &mut bool,
-	feedback_tx: &mpsc::Sender<FeedbackCommand>,
-) {
-	match command {
-		BrowserCommand::Start => {
-			video.trigger();
-			if !*audio_triggered {
-				audio.trigger();
-				*audio_triggered = true;
-			}
-		},
-		BrowserCommand::Input(event) => {
-			let _ = input.handle_raw_input(&event, feedback_tx).await;
-		},
-		BrowserCommand::RequestKeyFrame => video.request_idr_frame(),
-		BrowserCommand::InvalidateReferenceFrames { first, last } => video.invalidate_reference_frames(first, last),
 	}
 }
