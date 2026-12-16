@@ -1,6 +1,7 @@
 use super::color::{BT2408_SDR_REFERENCE_NITS, SCRGB_REFERENCE_WHITE_NITS, drm_fourcc_to_vk};
 use super::error::{EncoderError, encoder_stop_cause};
 use super::{VideoCodec, convert};
+use crate::session::ids::AuthorizationGeneration;
 use crate::session::stream::video::pipeline::backend::EncodeError;
 use crate::session::stream::video::pipeline::conventional::ConsumerMessage;
 use crate::session::stream::video::pipeline::conventional::run_packet_consumer;
@@ -30,6 +31,7 @@ fn covered_by_skips_only_repeats_of_the_answered_loss() {
 
 #[tokio::test]
 async fn resume_ack_waits_for_transport_epoch_and_reports_activation_failure() {
+	const RESUMED: AuthorizationGeneration = AuthorizationGeneration::new(7);
 	use super::*;
 	for succeeds in [true, false] {
 		let (_keys, keys_rx) = watch::channel(crate::session::keys::ActiveKeys::for_test([0; 16], 0));
@@ -53,8 +55,11 @@ async fn resume_ack_waits_for_transport_epoch_and_reports_activation_failure() {
 			VideoStreamConfig::default(),
 			fec_rx,
 			watch::channel(
-				crate::session::authorization::StreamAuthorization::new(1, std::net::Ipv4Addr::LOCALHOST.into())
-					.unwrap(),
+				crate::session::authorization::StreamAuthorization::new(
+					AuthorizationGeneration::new(1),
+					std::net::Ipv4Addr::LOCALHOST.into(),
+				)
+				.unwrap(),
 			)
 			.1,
 			Default::default(),
@@ -63,14 +68,14 @@ async fn resume_ack_waits_for_transport_epoch_and_reports_activation_failure() {
 		let (applied, mut waiting) = tokio::sync::oneshot::channel();
 		consumer_tx
 			.send(ConsumerMessage::ResetCounters(EpochActivation {
-				generation: 7,
+				generation: RESUMED,
 				applied,
 			}))
 			.await
 			.unwrap();
 		let Some(VideoPacketMessage::BeginEpoch {
 			context: activated,
-			generation: 7,
+			generation: RESUMED,
 			ready,
 		}) = packet_rx.recv().await
 		else {
@@ -135,7 +140,11 @@ async fn stale_fec_feedback_is_ignored_on_consumer_start_and_reset() {
 		config,
 		fec_rx,
 		watch::channel(
-			crate::session::authorization::StreamAuthorization::new(1, std::net::Ipv4Addr::LOCALHOST.into()).unwrap(),
+			crate::session::authorization::StreamAuthorization::new(
+				AuthorizationGeneration::new(1),
+				std::net::Ipv4Addr::LOCALHOST.into(),
+			)
+			.unwrap(),
 		)
 		.1,
 		parity_level.clone(),
@@ -153,7 +162,7 @@ async fn stale_fec_feedback_is_ignored_on_consumer_start_and_reset() {
 	let (applied, waiting) = tokio::sync::oneshot::channel();
 	consumer_tx
 		.send(ConsumerMessage::ResetCounters(EpochActivation {
-			generation: 2,
+			generation: AuthorizationGeneration::new(2),
 			applied,
 		}))
 		.await
@@ -457,14 +466,14 @@ fn epoch_wake_after_detached_release_resets_attach_grace() {
 			reconfig_tx
 				.send(VideoReconfigureCommand {
 					context: next_ctx,
-					generation: 2,
+					generation: AuthorizationGeneration::new(2),
 					applied: applied_tx,
 				})
 				.unwrap();
 		} else {
 			reset_tx
 				.send(super::EpochActivation {
-					generation: 2,
+					generation: AuthorizationGeneration::new(2),
 					applied: applied_tx,
 				})
 				.unwrap();
@@ -474,7 +483,7 @@ fn epoch_wake_after_detached_release_resets_attach_grace() {
 		let activation =
 			super::epoch::wait_for_epoch_activation(&tracker, &mut context, &mut reset_rx, &reconfig_rx, &stop)
 				.expect("epoch activation should wake wait_for_epoch_activation");
-		assert_eq!(activation.generation, 2);
+		assert_eq!(activation.generation, AuthorizationGeneration::new(2));
 		if wake_by_reconfigure {
 			assert_eq!((context.width, context.height), (3840, 2160));
 		}

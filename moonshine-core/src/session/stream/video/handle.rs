@@ -1,5 +1,6 @@
 //! Commands to a running video stream.
 
+use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::StartLatch;
 use crate::session::stream::MediaDemand;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -38,7 +39,7 @@ pub(crate) struct VideoStreamHandle {
 pub(in crate::session::stream) struct VideoReconfigureCommand {
 	pub context: VideoStreamContext,
 	/// The authorization generation the reconfigured epoch is activated for.
-	pub generation: u64,
+	pub generation: AuthorizationGeneration,
 	pub applied: tokio::sync::oneshot::Sender<Result<(), ()>>,
 }
 
@@ -74,7 +75,7 @@ impl VideoStreamHandle {
 	/// Moonlight session expects frame numbers to start at 1; without a reset it counts
 	/// the jump as massive frame loss and reports a poor connection. This also forces an
 	/// IDR so the resumed client has a decodable starting frame.
-	pub async fn request_reset(&self, generation: u64) -> Result<(), ()> {
+	pub async fn request_reset(&self, generation: AuthorizationGeneration) -> Result<(), ()> {
 		let (applied, waiting) = tokio::sync::oneshot::channel();
 		self.reset_tx
 			.send(pipeline::EpochActivation { generation, applied })
@@ -97,7 +98,11 @@ impl VideoStreamHandle {
 	}
 
 	/// Replace the encoder/packetizer epoch and wait until it is ready.
-	pub async fn reconfigure(&self, context: VideoStreamContext, generation: u64) -> Result<(), ()> {
+	pub async fn reconfigure(
+		&self,
+		context: VideoStreamContext,
+		generation: AuthorizationGeneration,
+	) -> Result<(), ()> {
 		let (applied, waiting) = tokio::sync::oneshot::channel();
 		self.reconfigure_tx
 			.send(VideoReconfigureCommand {
@@ -149,7 +154,7 @@ impl VideoStreamHandle {
 		let (idr_tx, idr_rx) = broadcast::channel(16);
 		let (packet_tx, packet_rx) = mpsc::channel(16);
 		let handle = Self {
-			rate_control: rate::channel(0).0,
+			rate_control: rate::channel(AuthorizationGeneration::new(0)).0,
 			pause_tx: watch::channel(0u64).0,
 			start: StartLatch::new(),
 			idr_tx,

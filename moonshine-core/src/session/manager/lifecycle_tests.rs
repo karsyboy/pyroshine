@@ -10,6 +10,7 @@ use crate::sandbox::StopError;
 use crate::session::SessionKeys;
 use crate::session::capture::CapturePacing;
 use crate::session::failure::StopCauseSlot;
+use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::StartLatch;
 use crate::session::manager::teardown::SESSION_TEARDOWN_DEADLINE;
 use crate::session::manager::transition::TransitionKind;
@@ -118,7 +119,7 @@ struct FakeBackend {
 struct PlanRecord {
 	video_recreated: bool,
 	audio: AudioStreamContext,
-	generation: u64,
+	generation: AuthorizationGeneration,
 	key_id: u32,
 	capture_pacing: CapturePacing,
 }
@@ -2071,10 +2072,11 @@ async fn every_application_unit_is_stopped_exactly_once() {
 
 mod status {
 	use super::*;
+	use crate::session::ids::AuthorizationGeneration;
 	use crate::session::status::{ClientPresence, SessionPhase, derive_phase};
 	use std::time::Instant;
 
-	fn presence(generation: u64, attached: bool, was_attached: bool) -> ClientPresence {
+	fn presence(generation: AuthorizationGeneration, attached: bool, was_attached: bool) -> ClientPresence {
 		ClientPresence {
 			generation,
 			attached,

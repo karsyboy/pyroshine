@@ -5,6 +5,9 @@ use crate::session::SessionContext;
 use crate::session::SessionKeysSender;
 use crate::session::authorization::StreamAuthorization;
 use crate::session::failure::StopCauseSlot;
+use crate::session::ids::AuthorizationGeneration;
+use crate::session::ids::SessionEpoch;
+use crate::session::ids::TransitionId;
 use crate::session::keys::KeyLedger;
 use crate::session::lifecycle::StartLatch;
 use crate::session::status::{LifecycleStatus, LiveStatus, ManagerStatus, StopRecord};
@@ -44,7 +47,7 @@ impl<B: SessionBackend> SessionState<B> {
 /// which state object currently exists.
 pub(super) struct SessionRecord {
 	/// Session lifetime number, distinct from authorization generations.
-	pub(super) epoch: u64,
+	pub(super) epoch: SessionEpoch,
 	/// Cancellation and completion boundary of this session.
 	pub(super) stop: ShutdownManager<SessionShutdownReason>,
 	/// Separate Game Mode launch cancellation; does not shut down the compositor or audio.
@@ -66,7 +69,7 @@ pub(super) struct SessionRecord {
 	pub(super) started_at: SystemTime,
 	/// Authorization generation created by the launch; later generations
 	/// come from `/resume`.
-	pub(super) first_generation: Option<u64>,
+	pub(super) first_generation: Option<AuthorizationGeneration>,
 	/// Why the session ended, recorded by whatever ended it.
 	pub(super) cause: StopCauseSlot,
 	/// The running capture backend, once launched.
@@ -92,13 +95,13 @@ pub(super) struct PendingStreams {
 	pub(super) audio: AudioStreamContext,
 	/// Generation that announced them. PLAY commits them only if no later
 	/// launch/resume replaced that generation.
-	pub(super) generation: u64,
+	pub(super) generation: AuthorizationGeneration,
 }
 
 /// Read-only view of the live session for status reporting. It carries no
 /// key material: session keys stay inside the manager and stream workers.
 pub(crate) struct SessionView {
-	pub epoch: u64,
+	pub epoch: SessionEpoch,
 	pub started_at: SystemTime,
 	pub application_title: String,
 	pub application_id: i32,
@@ -120,10 +123,10 @@ pub(super) struct SessionManagerInner<B: SessionBackend> {
 
 	/// State handed back by transitions that were cancelled or superseded.
 	/// Drained by the teardown of their epoch after all workers completed.
-	pub(super) orphans: Vec<(u64, SessionState<B>)>,
+	pub(super) orphans: Vec<(SessionEpoch, SessionState<B>)>,
 
-	pub(super) next_epoch: u64,
-	pub(super) next_transition: u64,
+	pub(super) next_epoch: SessionEpoch,
+	pub(super) next_transition: TransitionId,
 
 	/// Sender for session keys, used to update keys from the webserver in different subsystems.
 	///
@@ -148,7 +151,7 @@ pub(super) struct SessionManagerInner<B: SessionBackend> {
 
 	/// Next authorization generation. Never reset, so a stale grant from an
 	/// earlier session cannot match a later one.
-	next_generation: u64,
+	next_generation: AuthorizationGeneration,
 
 	/// Last client-driven protocol progress (launch, resume, ANNOUNCE, PLAY);
 	/// status consumers bound how long a session waits for its client.
@@ -166,14 +169,14 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 		Self {
 			lifecycle: Lifecycle::Idle,
 			orphans: Vec::new(),
-			next_epoch: 1,
-			next_transition: 1,
+			next_epoch: SessionEpoch::FIRST,
+			next_transition: TransitionId::FIRST,
 			keys_tx: None,
 			key_ledger: KeyLedger::default(),
 			pending: None,
 			resume_request: None,
 			authorization_tx: None,
-			next_generation: 1,
+			next_generation: AuthorizationGeneration::FIRST,
 			progress_at: Instant::now(),
 			last_stop: None,
 			teardown_failed: false,
@@ -217,7 +220,7 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 		let authorization = StreamAuthorization::new(self.next_generation, client_ip)?
 			.with_vrr_requested(vrr_requested)
 			.with_browser(browser);
-		self.next_generation += 1;
+		self.next_generation.advance();
 		self.progress_at = Instant::now();
 		match &self.authorization_tx {
 			Some(tx) => {

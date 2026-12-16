@@ -1,6 +1,8 @@
 //! Transition tickets: who may change the session, and whether the result may
 //! still be committed.
 
+use crate::session::ids::SessionEpoch;
+use crate::session::ids::TransitionId;
 use crate::session::status::TransitionStatus;
 use async_shutdown::{DelayShutdownToken, ShutdownManager};
 
@@ -32,7 +34,7 @@ impl From<TransitionKind> for TransitionStatus {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Transition {
-	id: u64,
+	id: TransitionId,
 	pub(super) kind: TransitionKind,
 }
 
@@ -40,8 +42,8 @@ pub(super) struct Transition {
 /// open: teardown cannot finish until the transition has handed back (or
 /// dropped) everything it checked out.
 pub(super) struct TransitionTicket {
-	pub(super) epoch: u64,
-	id: u64,
+	pub(super) epoch: SessionEpoch,
+	id: TransitionId,
 	pub(super) stop: ShutdownManager<SessionShutdownReason>,
 	_completion: DelayShutdownToken<SessionShutdownReason>,
 	pub(super) launch_stop: ShutdownManager<SessionShutdownReason>,
@@ -89,7 +91,7 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 			launch_stop: live.record.launch_stop.clone(),
 			_launch_completion: launch_completion,
 		};
-		self.next_transition += 1;
+		self.next_transition.advance();
 		Ok(ticket)
 	}
 
@@ -106,7 +108,7 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 	/// Hand state that can no longer be committed to its epoch's teardown.
 	pub(super) fn orphan(&mut self, ticket: &TransitionTicket, state: SessionState<B>) {
 		tracing::debug!(
-			epoch = ticket.epoch,
+			epoch = %ticket.epoch,
 			state = state.name(),
 			"Transition result superseded; handing it to session teardown"
 		);
@@ -128,7 +130,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			Some(live) => {
 				live.transition = None;
 				live.state = state;
-				tracing::error!(epoch = ticket.epoch, "Session transition failed; stopping the session");
+				tracing::error!(epoch = %ticket.epoch, "Session transition failed; stopping the session");
 				self.begin_teardown(guard, Some(ticket.epoch), SessionShutdownReason::TransitionFailed);
 			},
 			None => {

@@ -10,6 +10,7 @@ pub(crate) mod capture;
 pub mod compositor;
 pub mod failure;
 pub mod frame_limit;
+pub mod ids;
 pub mod inhibit;
 pub mod keys;
 pub(crate) mod lifecycle;

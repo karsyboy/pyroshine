@@ -5,6 +5,7 @@ use crate::session::AuthorizationReceiver;
 use crate::session::SessionContext;
 use crate::session::capture::CapturePacing;
 use crate::session::failure::{SessionFailure, StopCauseSlot};
+use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::StartLatch;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::video::VideoStreamContext;
@@ -24,7 +25,7 @@ pub(crate) struct StartRequest {
 	pub audio: AudioStreamContext,
 	/// Capture pacing requested by the client of `generation`.
 	pub capture_pacing: CapturePacing,
-	pub generation: u64,
+	pub generation: AuthorizationGeneration,
 	pub authorization_rx: AuthorizationReceiver,
 	pub stop: ShutdownManager<SessionShutdownReason>,
 }
@@ -44,7 +45,7 @@ pub(crate) struct ResumePlan {
 	/// Capture pacing requested by the resuming client. Applied on both
 	/// paths: a pacing change alone never recreates the video pipeline.
 	pub capture_pacing: CapturePacing,
-	pub generation: u64,
+	pub generation: AuthorizationGeneration,
 	pub keys: crate::session::keys::ActiveKeys,
 }
 

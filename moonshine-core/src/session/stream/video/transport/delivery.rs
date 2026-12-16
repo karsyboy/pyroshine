@@ -3,6 +3,7 @@
 
 use crate::session::AuthorizationReceiver;
 use crate::session::authorization::MediaStream;
+use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::{StartWaiter, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::MediaDemand;
@@ -28,7 +29,7 @@ pub(in crate::session::stream) enum VideoPacketMessage {
 	/// for `generation`, and only while it is the current authorization.
 	BeginEpoch {
 		context: VideoStreamContext,
-		generation: u64,
+		generation: AuthorizationGeneration,
 		ready: tokio::sync::oneshot::Sender<()>,
 	},
 	/// An encoded frame for a browser's generation (see `session::browser`).
@@ -59,7 +60,7 @@ pub(in crate::session::stream::video) fn spawn_handle_video_packets(
 	mut pause_rx: watch::Receiver<u64>,
 	socket: UdpGsoSocket,
 	mut authorization: AuthorizationReceiver,
-	initial_generation: u64,
+	initial_generation: AuthorizationGeneration,
 	demand: MediaDemand,
 	start: StartWaiter,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
@@ -94,7 +95,7 @@ pub(in crate::session::stream::video) fn spawn_handle_video_packets(
 
 		let mut buf = [0; 1024];
 		// The discovered endpoint and the generation that discovered it.
-		let mut client_address: Option<(u64, std::net::SocketAddr)> = None;
+		let mut client_address: Option<(AuthorizationGeneration, std::net::SocketAddr)> = None;
 		let mut paused = false;
 		let mut active_generation = initial_generation;
 		// Rate-limits the GSO-fallback warning.
@@ -410,10 +411,10 @@ pub(in crate::session::stream::video) fn spawn_handle_video_packets(
 /// to the endpoint the active epoch's generation discovered, and only while
 /// that generation is the current authorization.
 fn deliverable(
-	client_address: Option<(u64, std::net::SocketAddr)>,
+	client_address: Option<(AuthorizationGeneration, std::net::SocketAddr)>,
 	enabled: bool,
-	active_generation: u64,
-	current_generation: u64,
+	active_generation: AuthorizationGeneration,
+	current_generation: AuthorizationGeneration,
 ) -> Option<std::net::SocketAddr> {
 	client_address
 		.filter(|(discovered, _)| {
@@ -426,7 +427,7 @@ fn deliverable(
 /// generation is current and belongs to a browser that is still connected.
 fn browser_deliverable(
 	enabled: bool,
-	active_generation: u64,
+	active_generation: AuthorizationGeneration,
 	current: &crate::session::authorization::StreamAuthorization,
 ) -> bool {
 	enabled

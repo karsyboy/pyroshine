@@ -18,6 +18,7 @@
 //! an on-path observer. Encrypted RTSP and control messages are authenticated
 //! by AES-GCM with the HTTPS-delivered session key.
 
+use crate::session::ids::AuthorizationGeneration;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -49,7 +50,7 @@ pub(crate) enum MediaStream {
 /// Authorization of one launch/resume generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamAuthorization {
-	generation: u64,
+	generation: AuthorizationGeneration,
 	client_ip: IpAddr,
 	audio_ping_payload: [u8; PING_PAYLOAD_LENGTH],
 	video_ping_payload: [u8; PING_PAYLOAD_LENGTH],
@@ -63,7 +64,7 @@ pub struct StreamAuthorization {
 }
 
 impl StreamAuthorization {
-	pub(crate) fn new(generation: u64, client_ip: IpAddr) -> Result<Self, ()> {
+	pub(crate) fn new(generation: AuthorizationGeneration, client_ip: IpAddr) -> Result<Self, ()> {
 		let mut random = [0u8; 2 * PING_PAYLOAD_LENGTH + 4];
 		SystemRandom::new()
 			.fill(&mut random)
@@ -110,7 +111,7 @@ impl StreamAuthorization {
 	}
 
 	/// Monotonic launch/resume generation; never reused within a server process.
-	pub fn generation(&self) -> u64 {
+	pub fn generation(&self) -> AuthorizationGeneration {
 		self.generation
 	}
 
@@ -183,7 +184,11 @@ mod tests {
 	use super::*;
 
 	fn authorization() -> StreamAuthorization {
-		StreamAuthorization::new(7, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))).unwrap()
+		StreamAuthorization::new(
+			AuthorizationGeneration::new(7),
+			IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+		)
+		.unwrap()
 	}
 
 	fn from(ip: &str, port: u16) -> SocketAddr {
@@ -209,7 +214,7 @@ mod tests {
 			auth.ping_payload(MediaStream::Video)
 		);
 		assert_ne!(auth.control_connect_data(), 0);
-		let next = StreamAuthorization::new(8, auth.client_ip()).unwrap();
+		let next = StreamAuthorization::new(AuthorizationGeneration::new(8), auth.client_ip()).unwrap();
 		assert_ne!(
 			next.ping_payload(MediaStream::Video),
 			auth.ping_payload(MediaStream::Video)
@@ -224,7 +229,7 @@ mod tests {
 		assert!(!auth.admits_peer(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 21))));
 		assert!(!auth.admits_peer(IpAddr::V6(Ipv6Addr::LOCALHOST)));
 
-		let v6 = StreamAuthorization::new(1, "fd00::20".parse().unwrap()).unwrap();
+		let v6 = StreamAuthorization::new(AuthorizationGeneration::new(1), "fd00::20".parse().unwrap()).unwrap();
 		assert!(v6.admits_peer("fd00::20".parse().unwrap()));
 		assert!(!v6.admits_peer("fd00::21".parse().unwrap()));
 	}
@@ -294,7 +299,11 @@ mod tests {
 	#[test]
 	fn stale_generation_payload_is_rejected() {
 		let old = authorization();
-		let new = StreamAuthorization::new(old.generation() + 1, old.client_ip()).unwrap();
+		let new = StreamAuthorization::new(
+			AuthorizationGeneration::new(old.generation().get() + 1),
+			old.client_ip(),
+		)
+		.unwrap();
 		let stale = session_ping(old.ping_payload(MediaStream::Video), 99);
 		assert!(!new.admits_media_ping(MediaStream::Video, from("192.168.1.20", 5), &stale));
 	}

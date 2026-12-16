@@ -5,6 +5,7 @@ use crate::session::SessionContext;
 use crate::session::SessionKeyData;
 use crate::session::authorization::StreamAuthorization;
 use crate::session::failure::StopCauseSlot;
+use crate::session::manager::SessionEpoch;
 use async_shutdown::ShutdownManager;
 use std::net::IpAddr;
 use std::time::SystemTime;
@@ -47,7 +48,7 @@ impl SessionManager {
 		assert!(matches!(guard.lifecycle, Lifecycle::Idle));
 		guard.lifecycle = Lifecycle::Live(Box::new(LiveSession {
 			record: SessionRecord {
-				epoch: 1,
+				epoch: SessionEpoch::new(1),
 				stop: ShutdownManager::new(),
 				launch_stop: ShutdownManager::new(),
 				context,

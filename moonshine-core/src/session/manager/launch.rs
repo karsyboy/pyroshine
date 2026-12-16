@@ -77,8 +77,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			let (tx, rx) = watch::channel(published);
 			context.keys = SessionKeys::Rx(rx);
 
-			let epoch = guard.next_epoch;
-			guard.next_epoch += 1;
+			let epoch = guard.next_epoch.advance();
 			let stop = ShutdownManager::new();
 			let cause = StopCauseSlot::default();
 			let (foreground_tx, foreground) = watch::channel(None);
@@ -145,7 +144,7 @@ impl<B: SessionBackend> SessionCore<B> {
 						live.state = Some(state);
 						live.transition = None;
 						tracing::info!(
-							epoch = ticket.epoch,
+							epoch = %ticket.epoch,
 							"Session initialized successfully, waiting to be launched."
 						);
 						Ok(())

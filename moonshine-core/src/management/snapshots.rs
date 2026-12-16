@@ -37,7 +37,7 @@ impl Management {
 			last_stop: manager.last_stop.as_ref().map(|stop| {
 				let (reason, message, unexpected) = status::describe_stop(stop.reason);
 				LastStop {
-					epoch: stop.epoch,
+					epoch: stop.epoch.get(),
 					reason: reason.into(),
 					message: message.into(),
 					unexpected: unexpected || stop.cause.as_ref().is_some_and(|cause| cause.unexpected),
@@ -124,7 +124,7 @@ fn session_details(view: SessionView, gpu: &str, video_config: &VideoStreamConfi
 		None => (None, None),
 	};
 	SessionDetails {
-		epoch: view.epoch,
+		epoch: view.epoch.get(),
 		application: ApplicationSummary {
 			id: view.application_id,
 			title: view.application_title,

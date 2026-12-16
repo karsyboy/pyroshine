@@ -1,6 +1,7 @@
 //! Activation of client media epochs, and how an encoding loop hands over to the
 //! next one.
 
+use crate::session::ids::AuthorizationGeneration;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::VideoStreamContext;
 use crate::session::stream::video::handle::VideoReconfigureCommand;
@@ -15,7 +16,7 @@ use super::demand::{DemandTracker, PAUSED_WAKE_BOUND};
 /// it is for and the acknowledgment the session manager awaits. The packet
 /// handler delivers that epoch only while its generation is current.
 pub(crate) struct EpochActivation {
-	pub generation: u64,
+	pub generation: AuthorizationGeneration,
 	pub applied: tokio::sync::oneshot::Sender<Result<(), ()>>,
 }
 

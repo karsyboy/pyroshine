@@ -2,6 +2,7 @@
 
 use crate::ShutdownReason;
 use crate::sandbox::StopError;
+use crate::session::ids::SessionEpoch;
 use crate::session::status::{StopRecord, TeardownFailure};
 use async_shutdown::ShutdownManager;
 use std::time::{Duration, SystemTime};
@@ -53,7 +54,7 @@ impl<B: SessionBackend> SessionCore<B> {
 	pub(super) fn begin_teardown(
 		&self,
 		guard: &mut SessionManagerInner<B>,
-		epoch: Option<u64>,
+		epoch: Option<SessionEpoch>,
 		reason: SessionShutdownReason,
 	) -> Option<TeardownWaiter> {
 		match &guard.lifecycle {
@@ -95,7 +96,7 @@ impl<B: SessionBackend> SessionCore<B> {
 		let epoch = record.epoch;
 		let cause = record.cause.clone();
 		tracing::info!(
-			epoch,
+			%epoch,
 			?reason,
 			state = state.as_ref().map(SessionState::name),
 			transition = ?transition.map(|t| t.kind),
@@ -190,7 +191,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			Ok(()) => {
 				guard.lifecycle = Lifecycle::Idle;
 				drop(guard);
-				tracing::info!(epoch, "Session stopped; ready for a new session.");
+				tracing::info!(%epoch, "Session stopped; ready for a new session.");
 				done.send_replace(TeardownStatus::Completed);
 				release_freed_memory();
 			},
@@ -201,7 +202,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				guard.lifecycle = Lifecycle::Idle;
 				drop(guard);
 				tracing::warn!(
-					epoch,
+					%epoch,
 					detail,
 					"Desktop recovery remains pending; Game Mode is available"
 				);
@@ -215,7 +216,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				guard.teardown_failed = true;
 				drop(guard);
 				tracing::error!(
-					epoch,
+					%epoch,
 					detail,
 					deadline_secs = allowance.as_secs(),
 					"Session teardown failed; refusing new sessions until recovery"
@@ -242,7 +243,7 @@ impl<B: SessionBackend> SessionCore<B> {
 	}
 
 	/// Watch a session for a stop from any worker and give it to teardown.
-	pub(super) fn spawn_watchdog(&self, epoch: u64, stop: ShutdownManager<SessionShutdownReason>) {
+	pub(super) fn spawn_watchdog(&self, epoch: SessionEpoch, stop: ShutdownManager<SessionShutdownReason>) {
 		let core = self.clone();
 		tokio::spawn(async move {
 			let reason = stop.wait_shutdown_triggered().await;
@@ -297,7 +298,7 @@ impl<B: SessionBackend> SessionCore<B> {
 	}
 
 	/// An asynchronous desktop restore must not stop a replacement Game Mode.
-	pub(crate) async fn stop_desktop_if_epoch(&self, epoch: u64) -> Result<(), ()> {
+	pub(crate) async fn stop_desktop_if_epoch(&self, epoch: SessionEpoch) -> Result<(), ()> {
 		let waiter = {
 			let mut guard = self.lock().await;
 			if !matches!(&guard.lifecycle, Lifecycle::Live(live)

@@ -21,6 +21,7 @@ use crate::session::LaunchMetadata;
 use crate::session::SessionContext;
 use crate::session::SessionKeyData;
 use crate::session::SessionKeys;
+use crate::session::ids::SessionEpoch;
 use crate::session::manager::SessionManager;
 use crate::session::stream::audio::AudioChannels;
 use crate::tls::TlsAcceptor;
@@ -1683,20 +1684,23 @@ async fn live_bitrate_requires_a_paired_caller_and_its_own_stream() {
 fn launch_replacement_needs_a_matching_repeat_within_the_window() {
 	let start = Instant::now();
 	let mut confirmations = ReplacementConfirmations::default();
-	assert!(!confirmations.arm_or_confirm("a", 1, 10, start));
+	assert!(!confirmations.arm_or_confirm("a", SessionEpoch::new(1), 10, start));
 	// Another client, application or session does not confirm it.
-	assert!(!confirmations.arm_or_confirm("b", 1, 10, start));
-	assert!(!confirmations.arm_or_confirm("a", 1, 11, start), "re-armed for 11");
+	assert!(!confirmations.arm_or_confirm("b", SessionEpoch::new(1), 10, start));
 	assert!(
-		!confirmations.arm_or_confirm("a", 2, 11, start),
+		!confirmations.arm_or_confirm("a", SessionEpoch::new(1), 11, start),
+		"re-armed for 11"
+	);
+	assert!(
+		!confirmations.arm_or_confirm("a", SessionEpoch::new(2), 11, start),
 		"re-armed for session 2"
 	);
-	assert!(confirmations.arm_or_confirm("a", 2, 11, start + Duration::from_secs(59)));
+	assert!(confirmations.arm_or_confirm("a", SessionEpoch::new(2), 11, start + Duration::from_secs(59)));
 	// Consumed: a third request prompts again.
-	assert!(!confirmations.arm_or_confirm("a", 2, 11, start + Duration::from_secs(59)));
+	assert!(!confirmations.arm_or_confirm("a", SessionEpoch::new(2), 11, start + Duration::from_secs(59)));
 	// Expired: a repeat at the window's end prompts again.
-	assert!(!confirmations.arm_or_confirm("c", 1, 10, start));
-	assert!(!confirmations.arm_or_confirm("c", 1, 10, start + REPLACEMENT_CONFIRMATION_WINDOW));
+	assert!(!confirmations.arm_or_confirm("c", SessionEpoch::new(1), 10, start));
+	assert!(!confirmations.arm_or_confirm("c", SessionEpoch::new(1), 10, start + REPLACEMENT_CONFIRMATION_WINDOW));
 	assert_eq!(
 		REPLACEMENT_CONFIRMATION,
 		"An app is already running. Launch this app again within 60 seconds to confirm that you want to close it."

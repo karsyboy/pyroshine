@@ -14,6 +14,7 @@
 //! restoring); applications select it like any other microphone. PipeWire
 //! removes the node with the connection, also when the server dies.
 
+use crate::session::ids::AuthorizationGeneration;
 use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::time::{Duration, Instant};
@@ -313,7 +314,7 @@ impl DesktopAudio {
 		frame_recycle_rx: crossbeam_channel::Receiver<AudioFrame>,
 		stop: ShutdownManager<SessionShutdownReason>,
 		reconfigure_rx: crossbeam_channel::Receiver<PulseReconfigure>,
-		generation: u64,
+		generation: AuthorizationGeneration,
 		microphone: Option<MicrophoneFeed>,
 	) -> std::io::Result<()> {
 		crate::session::negotiation::validate_audio_packet_duration(packet_duration_ms)
@@ -356,7 +357,7 @@ fn run(
 	frame_recycle_rx: crossbeam_channel::Receiver<AudioFrame>,
 	stop: ShutdownManager<SessionShutdownReason>,
 	reconfigure_rx: crossbeam_channel::Receiver<PulseReconfigure>,
-	mut generation: u64,
+	mut generation: AuthorizationGeneration,
 	microphone: Option<MicrophoneFeed>,
 ) {
 	let mut clock = match super::interval_timer::IntervalTimer::new() {

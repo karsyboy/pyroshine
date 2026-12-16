@@ -83,7 +83,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			let mut guard = self.lock().await;
 			if !guard.is_current(grant) {
 				tracing::warn!(
-					generation = grant.generation(),
+					generation = %grant.generation(),
 					"Rejecting RTSP ANNOUNCE from a replaced launch/resume generation"
 				);
 				return Err(());
@@ -183,7 +183,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				// a new negotiation can be trusted: hand the session to teardown.
 				Ok(Err(())) => {
 					if committable {
-						tracing::error!(epoch = ticket.epoch, "Reconnect pause failed; stopping the session");
+						tracing::error!(epoch = %ticket.epoch, "Reconnect pause failed; stopping the session");
 						core.begin_teardown(&mut guard, Some(ticket.epoch), SessionShutdownReason::TransitionFailed);
 					}
 					Err(())
@@ -214,7 +214,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			let announced = guard.pending.as_ref().map(|pending| pending.generation);
 			if !guard.is_current(grant) || announced != Some(grant.generation()) {
 				tracing::warn!(
-					generation = grant.generation(),
+					generation = %grant.generation(),
 					pending_generation = ?announced,
 					"Rejecting RTSP PLAY without a pending ANNOUNCE from the current generation"
 				);
@@ -383,7 +383,7 @@ impl<B: SessionBackend> SessionCore<B> {
 									// generation, which the media senders no longer serve;
 									// the new client's ANNOUNCE/PLAY activates its own epoch.
 									tracing::warn!(
-										generation = grant.generation(),
+										generation = %grant.generation(),
 										"Reconnect PLAY was superseded by a newer resume; not activating its epoch"
 									);
 									Err(())

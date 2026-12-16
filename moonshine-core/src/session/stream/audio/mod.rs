@@ -1,3 +1,4 @@
+use crate::session::ids::AuthorizationGeneration;
 use std::collections::VecDeque;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -515,14 +516,14 @@ impl AudioStartHandle {
 }
 
 pub(crate) struct AudioEncoderReconfigure {
-	generation: u64,
+	generation: AuthorizationGeneration,
 	keys: crate::session::keys::ActiveKeys,
 	context: AudioStreamContext,
 	applied: tokio::sync::oneshot::Sender<Result<(), ()>>,
 }
 
 pub(crate) struct PulseReconfigure {
-	generation: u64,
+	generation: AuthorizationGeneration,
 	reconfigure_capture: bool,
 	channels: u8,
 	packet_duration_ms: u32,
@@ -536,7 +537,7 @@ pub(crate) struct PulseReconfigure {
 pub(crate) struct DirectAudioTarget {
 	socket: std::net::UdpSocket,
 	authorization: AuthorizationReceiver,
-	endpoint: std::sync::Mutex<Option<(u64, std::net::SocketAddr)>>,
+	endpoint: std::sync::Mutex<Option<(AuthorizationGeneration, std::net::SocketAddr)>>,
 	active_generation: std::sync::atomic::AtomicU64,
 	/// Packets queued onto the async fallback channel (e.g. after `WouldBlock`)
 	/// that have not yet been drained by the packet handler. While non-zero,
@@ -600,8 +601,8 @@ impl DirectAudioTarget {
 		&self,
 		started: bool,
 		paused: bool,
-		active_generation: u64,
-		client_address: Option<(u64, std::net::SocketAddr)>,
+		active_generation: AuthorizationGeneration,
+		client_address: Option<(AuthorizationGeneration, std::net::SocketAddr)>,
 	) {
 		if started
 			&& !paused
@@ -610,14 +611,14 @@ impl DirectAudioTarget {
 		{
 			*self.endpoint.lock().unwrap() = Some((active_generation, addr));
 			self.active_generation
-				.store(active_generation, std::sync::atomic::Ordering::Release);
+				.store(active_generation.get(), std::sync::atomic::Ordering::Release);
 		} else {
 			self.active_generation.store(0, std::sync::atomic::Ordering::Release);
 			*self.endpoint.lock().unwrap() = None;
 		}
 	}
 
-	pub(crate) fn try_send(&self, generation: u64, data: &[u8]) -> DirectSendOutcome {
+	pub(crate) fn try_send(&self, generation: AuthorizationGeneration, data: &[u8]) -> DirectSendOutcome {
 		{
 			let auth = self.authorization.borrow();
 			if auth.generation() != generation {
@@ -627,7 +628,7 @@ impl DirectAudioTarget {
 				return DirectSendOutcome::FallbackChannel;
 			}
 		}
-		if self.active_generation.load(std::sync::atomic::Ordering::Acquire) != generation {
+		if self.active_generation.load(std::sync::atomic::Ordering::Acquire) != generation.get() {
 			return DirectSendOutcome::Drop;
 		}
 		if self.queued_backlog.load(std::sync::atomic::Ordering::Acquire) > 0 {
@@ -664,12 +665,12 @@ impl DirectAudioTarget {
 
 pub(crate) enum AudioPacketMessage {
 	Packet {
-		generation: u64,
+		generation: AuthorizationGeneration,
 		data: Vec<u8>,
 	},
 	Pause(tokio::sync::oneshot::Sender<()>),
 	BeginEpoch {
-		generation: u64,
+		generation: AuthorizationGeneration,
 		qos: bool,
 		ready: tokio::sync::oneshot::Sender<()>,
 	},
@@ -706,7 +707,7 @@ impl AudioStartHandle {
 		&self,
 		context: AudioStreamContext,
 		reconfigure_capture: bool,
-		generation: u64,
+		generation: AuthorizationGeneration,
 		keys: crate::session::keys::ActiveKeys,
 	) -> Result<(), ()> {
 		{
@@ -851,7 +852,7 @@ impl AudioStream {
 		self,
 		context: AudioStreamContext,
 		keys_rx: SessionKeysReceiver,
-		generation: u64,
+		generation: AuthorizationGeneration,
 		authorization_rx: AuthorizationReceiver,
 	) -> Result<AudioStartHandle, ()> {
 		// Apply QoS to UDP socket.
@@ -989,7 +990,7 @@ fn spawn_handle_audio_packets(
 	packet_rx: mpsc::Receiver<AudioPacketMessage>,
 	socket: UdpSocket,
 	authorization: AuthorizationReceiver,
-	initial_generation: u64,
+	initial_generation: AuthorizationGeneration,
 	demand: crate::session::stream::MediaDemand,
 	start: StartWaiter,
 	stop: ShutdownManager<SessionShutdownReason>,
@@ -1013,7 +1014,7 @@ fn spawn_handle_audio_packets_with_direct(
 	packet_rx: mpsc::Receiver<AudioPacketMessage>,
 	socket: ReadableUdpSocket,
 	authorization: AuthorizationReceiver,
-	initial_generation: u64,
+	initial_generation: AuthorizationGeneration,
 	demand: crate::session::stream::MediaDemand,
 	start: StartWaiter,
 	stop: ShutdownManager<SessionShutdownReason>,
@@ -1039,11 +1040,12 @@ fn spawn_handle_audio_packets_with_direct(
 		let mut client_address = None;
 		let mut paused = false;
 		let mut active_generation = initial_generation;
-		let publish_direct = |started: bool, paused: bool, active_generation: u64, client_address| {
-			if let Some(target) = &direct_target {
-				target.publish(started, paused, active_generation, client_address);
-			}
-		};
+		let publish_direct =
+			|started: bool, paused: bool, active_generation: AuthorizationGeneration, client_address| {
+				if let Some(target) = &direct_target {
+					target.publish(started, paused, active_generation, client_address);
+				}
+			};
 
 		while !stop.is_shutdown_triggered() {
 			tokio::select! {
@@ -1122,7 +1124,7 @@ fn spawn_handle_audio_packets_with_direct(
 			}
 		}
 
-		publish_direct(false, true, 0, None);
+		publish_direct(false, true, active_generation, None);
 		tracing::debug!("Audio packet stream stopped.");
 	});
 }
@@ -1155,14 +1157,14 @@ mod tests {
 		let stop = ShutdownManager::new();
 		let start = StartLatch::new();
 		let (tx, rx) = mpsc::channel(4);
-		let mut auth = StreamAuthorization::new(1, "127.0.0.1".parse().unwrap()).unwrap();
+		let mut auth = StreamAuthorization::new(AuthorizationGeneration::new(1), "127.0.0.1".parse().unwrap()).unwrap();
 		auth.require_session_id();
 		let (auth_tx, auth_rx) = watch::channel(auth.clone());
 		spawn_handle_audio_packets(
 			rx,
 			socket,
 			auth_rx,
-			1,
+			AuthorizationGeneration::new(1),
 			crate::session::stream::MediaDemand::new(),
 			start.waiter(),
 			stop.clone(),
@@ -1179,7 +1181,7 @@ mod tests {
 		old.send_to(&ping(&auth), server).await.unwrap();
 		tokio::time::sleep(Duration::from_millis(20)).await;
 		tx.send(AudioPacketMessage::Packet {
-			generation: 1,
+			generation: AuthorizationGeneration::new(1),
 			data: vec![1],
 		})
 		.await
@@ -1191,14 +1193,14 @@ mod tests {
 			waiting.await.unwrap();
 		};
 		pause().await;
-		let mut next = StreamAuthorization::new(2, "127.0.0.1".parse().unwrap()).unwrap();
+		let mut next = StreamAuthorization::new(AuthorizationGeneration::new(2), "127.0.0.1".parse().unwrap()).unwrap();
 		next.require_session_id();
 		auth_tx.send_replace(next.clone());
 		new.send_to(&ping(&next), server).await.unwrap();
 		tokio::time::sleep(Duration::from_millis(20)).await;
 		pause().await; // duplicate must retain discovery without activating it
 		tx.send(AudioPacketMessage::Packet {
-			generation: 1,
+			generation: AuthorizationGeneration::new(1),
 			data: vec![2],
 		})
 		.await
@@ -1207,7 +1209,7 @@ mod tests {
 		assert!(!receives(&old, &[2]).await);
 		let (ready, waiting) = tokio::sync::oneshot::channel();
 		tx.send(AudioPacketMessage::BeginEpoch {
-			generation: 2,
+			generation: AuthorizationGeneration::new(2),
 			qos: false,
 			ready,
 		})
@@ -1217,13 +1219,13 @@ mod tests {
 		// Delayed old producer work and old PINGs cannot cross activation.
 		old.send_to(&ping(&auth), server).await.unwrap();
 		tx.send(AudioPacketMessage::Packet {
-			generation: 1,
+			generation: AuthorizationGeneration::new(1),
 			data: vec![3],
 		})
 		.await
 		.unwrap();
 		tx.send(AudioPacketMessage::Packet {
-			generation: 2,
+			generation: AuthorizationGeneration::new(2),
 			data: vec![4],
 		})
 		.await
@@ -1245,13 +1247,14 @@ mod tests {
 		let (mut handle, _pauses) = AudioStartHandle::for_test();
 		let (tx, rx) = mpsc::channel(4);
 		handle.packet_tx = tx.clone();
-		let authorization = StreamAuthorization::new(1, "127.0.0.1".parse().unwrap()).unwrap();
+		let authorization =
+			StreamAuthorization::new(AuthorizationGeneration::new(1), "127.0.0.1".parse().unwrap()).unwrap();
 		let (_authorization_tx, authorization_rx) = watch::channel(authorization.clone());
 		spawn_handle_audio_packets(
 			rx,
 			socket,
 			authorization_rx,
-			1,
+			AuthorizationGeneration::new(1),
 			crate::session::stream::MediaDemand::new(),
 			handle.start.waiter(),
 			stop.clone(),
@@ -1268,7 +1271,7 @@ mod tests {
 		);
 		assert!(!handle.start.is_open(), "pausing must not open the media latch");
 		tx.send(AudioPacketMessage::Packet {
-			generation: 1,
+			generation: AuthorizationGeneration::new(1),
 			data: vec![0xab; 8],
 		})
 		.await
@@ -1289,13 +1292,14 @@ mod tests {
 			let stop = ShutdownManager::new();
 			let start = StartLatch::new();
 			let (_tx, rx) = mpsc::channel(4);
-			let authorization = StreamAuthorization::new(1, "127.0.0.1".parse().unwrap()).unwrap();
+			let authorization =
+				StreamAuthorization::new(AuthorizationGeneration::new(1), "127.0.0.1".parse().unwrap()).unwrap();
 			let (_authorization_tx, authorization_rx) = watch::channel(authorization);
 			spawn_handle_audio_packets(
 				rx,
 				socket,
 				authorization_rx,
-				1,
+				AuthorizationGeneration::new(1),
 				crate::session::stream::MediaDemand::new(),
 				start.waiter(),
 				stop.clone(),
@@ -1322,13 +1326,14 @@ mod tests {
 		let stop = ShutdownManager::new();
 		let start = StartLatch::new();
 		let (tx, rx) = mpsc::channel(4);
-		let authorization = StreamAuthorization::new(1, "127.0.0.1".parse().unwrap()).unwrap();
+		let authorization =
+			StreamAuthorization::new(AuthorizationGeneration::new(1), "127.0.0.1".parse().unwrap()).unwrap();
 		let (_authorization_tx, authorization_rx) = watch::channel(authorization.clone());
 		spawn_handle_audio_packets(
 			rx,
 			socket,
 			authorization_rx,
-			1,
+			AuthorizationGeneration::new(1),
 			crate::session::stream::MediaDemand::new(),
 			start.waiter(),
 			stop.clone(),
@@ -1343,7 +1348,7 @@ mod tests {
 		for _ in 0..20 {
 			client.send_to(&ping, server).await.unwrap();
 			tx.send(AudioPacketMessage::Packet {
-				generation: 1,
+				generation: AuthorizationGeneration::new(1),
 				data: vec![0xdd; 32],
 			})
 			.await
@@ -1403,7 +1408,11 @@ mod tests {
 				crate::session::RemoteInputKey::from_bytes([cycle as u8; 16]),
 				crate::session::RemoteInputKeyId::new(cycle),
 			));
-			let authorization = StreamAuthorization::new(u64::from(cycle) + 1, "127.0.0.1".parse().unwrap()).unwrap();
+			let authorization = StreamAuthorization::new(
+				AuthorizationGeneration::new(u64::from(cycle) + 1),
+				"127.0.0.1".parse().unwrap(),
+			)
+			.unwrap();
 			let (_keys_tx, keys_rx) = watch::channel(keys);
 			let (_authorization_tx, authorization_rx) = watch::channel(authorization.clone());
 			let handle = audio
@@ -1452,13 +1461,14 @@ mod tests {
 		let stop = ShutdownManager::new();
 		let start = StartLatch::new();
 		let (tx, rx) = mpsc::channel(4);
-		let authorization = StreamAuthorization::new(1, "127.0.0.1".parse().unwrap()).unwrap();
+		let authorization =
+			StreamAuthorization::new(AuthorizationGeneration::new(1), "127.0.0.1".parse().unwrap()).unwrap();
 		let (_authorization_tx, authorization_rx) = watch::channel(authorization.clone());
 		spawn_handle_audio_packets(
 			rx,
 			socket,
 			authorization_rx,
-			1,
+			AuthorizationGeneration::new(1),
 			crate::session::stream::MediaDemand::new(),
 			start.waiter(),
 			stop.clone(),
@@ -1470,7 +1480,7 @@ mod tests {
 		attacker.send_to(b"PING", server).await.unwrap();
 		tokio::time::sleep(Duration::from_millis(20)).await;
 		tx.send(AudioPacketMessage::Packet {
-			generation: 1,
+			generation: AuthorizationGeneration::new(1),
 			data: vec![0xaa; 32],
 		})
 		.await
@@ -1483,7 +1493,7 @@ mod tests {
 		client.send_to(&ping, server).await.unwrap();
 		tokio::time::sleep(Duration::from_millis(20)).await;
 		tx.send(AudioPacketMessage::Packet {
-			generation: 1,
+			generation: AuthorizationGeneration::new(1),
 			data: vec![0xbb; 32],
 		})
 		.await
@@ -1493,7 +1503,7 @@ mod tests {
 		attacker.send_to(&ping, server).await.unwrap();
 		tokio::time::sleep(Duration::from_millis(20)).await;
 		tx.send(AudioPacketMessage::Packet {
-			generation: 1,
+			generation: AuthorizationGeneration::new(1),
 			data: vec![0xcc; 32],
 		})
 		.await

@@ -1,3 +1,4 @@
+use crate::session::ids::AuthorizationGeneration;
 use std::sync::Arc;
 
 use async_shutdown::ShutdownManager;
@@ -86,7 +87,7 @@ impl AudioEncoder {
 		stop: ShutdownManager<SessionShutdownReason>,
 		start: StartWaiter,
 		reconfigure_rx: crossbeam_channel::Receiver<AudioEncoderReconfigure>,
-		generation: u64,
+		generation: AuthorizationGeneration,
 		demand: crate::session::stream::MediaDemand,
 	) -> Result<(), ()> {
 		Self::spawn_with_direct(
@@ -116,7 +117,7 @@ impl AudioEncoder {
 		stop: ShutdownManager<SessionShutdownReason>,
 		start: StartWaiter,
 		reconfigure_rx: crossbeam_channel::Receiver<AudioEncoderReconfigure>,
-		generation: u64,
+		generation: AuthorizationGeneration,
 		demand: crate::session::stream::MediaDemand,
 		direct_target: Option<Arc<DirectAudioTarget>>,
 	) -> Result<(), ()> {
@@ -232,7 +233,7 @@ impl AudioEncoderInner {
 		stop: ShutdownManager<SessionShutdownReason>,
 		start: StartWaiter,
 		reconfigure_rx: crossbeam_channel::Receiver<AudioEncoderReconfigure>,
-		mut generation: u64,
+		mut generation: AuthorizationGeneration,
 		demand: crate::session::stream::MediaDemand,
 		direct_target: Option<Arc<DirectAudioTarget>>,
 	) {
@@ -252,7 +253,7 @@ impl AudioEncoderInner {
 		let mut packet = [0u8; MAX_SHARD_SIZE];
 		let mut repair_buf = [0u8; MAX_PACKET_SIZE];
 
-		let send_packet = |generation: u64, bytes: &[u8]| -> bool {
+		let send_packet = |generation: AuthorizationGeneration, bytes: &[u8]| -> bool {
 			if let Some(direct) = &direct_target {
 				match direct.try_send(generation, bytes) {
 					DirectSendOutcome::Sent | DirectSendOutcome::Drop => return true,
@@ -574,7 +575,7 @@ mod tests {
 			stop.clone(),
 			start.waiter(),
 			command_rx,
-			1,
+			AuthorizationGeneration::new(1),
 			demand.clone(),
 		)
 		.unwrap();
@@ -582,7 +583,7 @@ mod tests {
 		let frame = || AudioFrame {
 			buf: vec![0.5; 240],
 			capture_ts_ms: 0,
-			generation: 1,
+			generation: AuthorizationGeneration::new(1),
 		};
 		for _ in 0..4 {
 			frames.send(frame()).unwrap();
@@ -602,7 +603,10 @@ mod tests {
 		frames.send(frame()).unwrap();
 		assert!(matches!(
 			tokio::time::timeout(Duration::from_secs(2), packet_rx.recv()).await,
-			Ok(Some(AudioPacketMessage::Packet { generation: 1, .. }))
+			Ok(Some(AudioPacketMessage::Packet {
+				generation: AuthorizationGeneration::FIRST,
+				..
+			}))
 		));
 		stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
 		tokio::time::timeout(Duration::from_secs(5), stop.wait_shutdown_complete())
@@ -615,6 +619,7 @@ mod tests {
 	/// the PLAY's generation, but encodes nothing until `StartB`.
 	#[tokio::test]
 	async fn reconfiguration_is_served_before_start() {
+		const SECOND: AuthorizationGeneration = AuthorizationGeneration::new(2);
 		use crate::session::{RemoteInputKey, RemoteInputKeyId, SessionKeyData};
 		use std::time::Duration;
 		let stop = ShutdownManager::new();
@@ -643,7 +648,7 @@ mod tests {
 			stop.clone(),
 			start.waiter(),
 			command_rx,
-			1,
+			AuthorizationGeneration::new(1),
 			crate::session::stream::MediaDemand::new(),
 		)
 		.unwrap();
@@ -654,14 +659,16 @@ mod tests {
 		let (applied, waiting) = tokio::sync::oneshot::channel();
 		commands
 			.send(AudioEncoderReconfigure {
-				generation: 2,
+				generation: AuthorizationGeneration::new(2),
 				keys: resumed,
 				context: context.clone(),
 				applied,
 			})
 			.unwrap();
 		let Some(AudioPacketMessage::BeginEpoch {
-			generation: 2, ready, ..
+			generation: SECOND,
+			ready,
+			..
 		}) = tokio::time::timeout(Duration::from_secs(5), packet_rx.recv())
 			.await
 			.expect("reconfiguration before StartB must activate its epoch")
@@ -674,7 +681,7 @@ mod tests {
 			.send(AudioFrame {
 				buf: vec![0.5; 240],
 				capture_ts_ms: 0,
-				generation: 2,
+				generation: AuthorizationGeneration::new(2),
 			})
 			.unwrap();
 		assert!(
@@ -684,7 +691,7 @@ mod tests {
 			"no audio is encoded before StartB"
 		);
 		start.open();
-		let Some(AudioPacketMessage::Packet { generation: 2, .. }) =
+		let Some(AudioPacketMessage::Packet { generation: SECOND, .. }) =
 			tokio::time::timeout(Duration::from_secs(5), packet_rx.recv())
 				.await
 				.unwrap()
@@ -728,7 +735,7 @@ mod tests {
 			stop.clone(),
 			start.waiter(),
 			command_rx,
-			1,
+			AuthorizationGeneration::new(1),
 			crate::session::stream::MediaDemand::new(),
 		)
 		.unwrap();
@@ -738,7 +745,7 @@ mod tests {
 			.send(AudioFrame {
 				buf: vec![0.8; 480],
 				capture_ts_ms: 0,
-				generation: 1,
+				generation: AuthorizationGeneration::new(1),
 			})
 			.unwrap();
 		let _ = tokio::time::timeout(std::time::Duration::from_secs(2), packet_rx.recv())
@@ -754,7 +761,7 @@ mod tests {
 			.send(AudioFrame {
 				buf: vec![0.8; 480],
 				capture_ts_ms: 0,
-				generation: 1,
+				generation: AuthorizationGeneration::new(1),
 			})
 			.unwrap();
 		let AudioPacketMessage::Packet { data, .. } =
@@ -810,7 +817,7 @@ mod tests {
 			let (applied, waiting) = tokio::sync::oneshot::channel();
 			commands
 				.send(AudioEncoderReconfigure {
-					generation,
+					generation: AuthorizationGeneration::new(generation),
 					keys: keys.clone(),
 					context: context.clone(),
 					applied,
@@ -827,7 +834,7 @@ mod tests {
 					..
 				} = message
 				{
-					assert_eq!(actual, generation);
+					assert_eq!(actual, AuthorizationGeneration::new(generation));
 					ready.send(()).unwrap();
 					break;
 				}
@@ -838,7 +845,7 @@ mod tests {
 				.send(AudioFrame {
 					buf: vec![0.8; 480],
 					capture_ts_ms: 0,
-					generation: generation - 1,
+					generation: AuthorizationGeneration::new(generation - 1),
 				})
 				.unwrap();
 			let samples = vec![0.0; 48 * duration as usize * channels as usize];
@@ -856,7 +863,7 @@ mod tests {
 					.send(AudioFrame {
 						buf: samples.clone(),
 						capture_ts_ms: 0,
-						generation,
+						generation: AuthorizationGeneration::new(generation),
 					})
 					.unwrap();
 				let AudioPacketMessage::Packet {
@@ -869,7 +876,7 @@ mod tests {
 				else {
 					panic!("expected data");
 				};
-				assert_eq!(actual, generation);
+				assert_eq!(actual, AuthorizationGeneration::new(generation));
 				assert!(data.len() <= MAX_PACKET_SIZE);
 				assert_eq!(data[1], 97);
 				assert_eq!(u16::from_be_bytes(data[2..4].try_into().unwrap()), sequence);
@@ -900,7 +907,7 @@ mod tests {
 				else {
 					panic!("expected parity");
 				};
-				assert_eq!(actual, generation);
+				assert_eq!(actual, AuthorizationGeneration::new(generation));
 				assert!(data.len() <= MAX_PACKET_SIZE);
 				assert_eq!(data[1], 127);
 				assert_eq!(data[12], parity);
@@ -1010,16 +1017,27 @@ mod tests {
 		let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let client_addr = client.local_addr().unwrap();
-		let auth = StreamAuthorization::new(1, "127.0.0.1".parse().unwrap()).unwrap();
+		let auth = StreamAuthorization::new(AuthorizationGeneration::new(1), "127.0.0.1".parse().unwrap()).unwrap();
 		let (auth_tx, auth_rx) = tokio::sync::watch::channel(auth);
 		let target = DirectAudioTarget::from_tokio(&server, auth_rx).unwrap();
 
 		// Before publish, datagrams are dropped without waking the channel.
-		assert_eq!(target.try_send(1, b"early"), DirectSendOutcome::Drop);
+		assert_eq!(
+			target.try_send(AuthorizationGeneration::new(1), b"early"),
+			DirectSendOutcome::Drop
+		);
 
 		// Once published for the active generation, datagrams go straight out over UDP.
-		target.publish(true, false, 1, Some((1, client_addr)));
-		assert_eq!(target.try_send(1, b"direct-audio"), DirectSendOutcome::Sent);
+		target.publish(
+			true,
+			false,
+			AuthorizationGeneration::new(1),
+			Some((AuthorizationGeneration::new(1), client_addr)),
+		);
+		assert_eq!(
+			target.try_send(AuthorizationGeneration::new(1), b"direct-audio"),
+			DirectSendOutcome::Sent
+		);
 		let mut buf = [0u8; 32];
 		let (len, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
 			.await
@@ -1028,13 +1046,24 @@ mod tests {
 		assert_eq!(&buf[..len], b"direct-audio");
 
 		// Pause clears the target immediately.
-		target.publish(true, true, 1, None);
-		assert_eq!(target.try_send(1, b"paused"), DirectSendOutcome::Drop);
+		target.publish(true, true, AuthorizationGeneration::new(1), None);
+		assert_eq!(
+			target.try_send(AuthorizationGeneration::new(1), b"paused"),
+			DirectSendOutcome::Drop
+		);
 
 		// Re-publishing then rotating authorization generation suppresses stale packets.
-		target.publish(true, false, 1, Some((1, client_addr)));
-		let auth2 = StreamAuthorization::new(2, "127.0.0.1".parse().unwrap()).unwrap();
+		target.publish(
+			true,
+			false,
+			AuthorizationGeneration::new(1),
+			Some((AuthorizationGeneration::new(1), client_addr)),
+		);
+		let auth2 = StreamAuthorization::new(AuthorizationGeneration::new(2), "127.0.0.1".parse().unwrap()).unwrap();
 		auth_tx.send_replace(auth2);
-		assert_eq!(target.try_send(1, b"stale"), DirectSendOutcome::Drop);
+		assert_eq!(
+			target.try_send(AuthorizationGeneration::new(1), b"stale"),
+			DirectSendOutcome::Drop
+		);
 	}
 }

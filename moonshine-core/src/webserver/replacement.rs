@@ -1,5 +1,6 @@
 //! Confirmation before a `/launch` replaces the running application.
 
+use crate::session::ids::SessionEpoch;
 use std::collections::HashMap;
 
 /// Vibepollo's prompt for replacing the running application. Clients match
@@ -16,7 +17,7 @@ pub(super) struct ReplacementConfirmations(HashMap<String, PendingReplacement>);
 
 pub(super) struct PendingReplacement {
 	/// Session epoch of the application to be replaced.
-	epoch: u64,
+	epoch: SessionEpoch,
 	requested: i32,
 	expires: std::time::Instant,
 }
@@ -24,7 +25,13 @@ pub(super) struct PendingReplacement {
 impl ReplacementConfirmations {
 	/// True when `client` repeats an unexpired request for `requested` against
 	/// the same session; otherwise (re)arm the confirmation and return false.
-	pub(super) fn arm_or_confirm(&mut self, client: &str, epoch: u64, requested: i32, now: std::time::Instant) -> bool {
+	pub(super) fn arm_or_confirm(
+		&mut self,
+		client: &str,
+		epoch: SessionEpoch,
+		requested: i32,
+		now: std::time::Instant,
+	) -> bool {
 		self.0.retain(|_, pending| pending.expires > now);
 		if self
 			.0

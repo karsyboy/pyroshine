@@ -14,6 +14,7 @@ use super::manager::{ResumePlan, SessionBackend, StartRequest};
 use super::stream::audio::AudioStreamConfig;
 use super::stream::control::ControlStreamConfig;
 use super::stream::video::VideoStreamConfig;
+use crate::session::ids::AuthorizationGeneration;
 use crate::session::stream::audio::AudioSource;
 use crate::session::stream::audio::AudioStream;
 use crate::session::stream::audio::AudioStreamContext;
@@ -563,7 +564,7 @@ impl ActiveSession {
 	}
 
 	/// Reset the video stream's frame counters and force an IDR for a resuming client.
-	pub(crate) async fn reset_video_stream(&self, generation: u64) -> Result<(), ()> {
+	pub(crate) async fn reset_video_stream(&self, generation: AuthorizationGeneration) -> Result<(), ()> {
 		self.video_handle.request_reset(generation).await
 	}
 
@@ -579,7 +580,7 @@ impl ActiveSession {
 		&mut self,
 		context: VideoStreamContext,
 		capture_pacing: CapturePacing,
-		generation: u64,
+		generation: AuthorizationGeneration,
 	) -> Result<(), ()> {
 		self.capture
 			.set_scaling_fit(context.format.codec != VideoCodec::PyroWave);
@@ -600,7 +601,7 @@ impl ActiveSession {
 	pub(crate) async fn reconfigure_audio(
 		&mut self,
 		context: AudioStreamContext,
-		generation: u64,
+		generation: AuthorizationGeneration,
 		keys: keys::ActiveKeys,
 	) -> Result<(), ()> {
 		let reconfigure_capture = self.audio_context.packet_duration_ms != context.packet_duration_ms

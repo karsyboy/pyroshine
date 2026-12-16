@@ -270,6 +270,7 @@ fn arbitrary_bytes_never_panic() {
 }
 
 mod enet {
+	use crate::session::ids::AuthorizationGeneration;
 	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 	use std::sync::atomic::{AtomicUsize, Ordering};
 	use std::sync::{Arc, Mutex};
@@ -444,7 +445,8 @@ mod enet {
 		/// `video_alive: false` drops the video packet worker, so pausing video
 		/// fails as it does when that subsystem has died.
 		fn start_with(stream_timeout: u64, video_alive: bool) -> Self {
-			let mut authorization = StreamAuthorization::new(1, CLIENT_IP.into()).unwrap();
+			let mut authorization =
+				StreamAuthorization::new(AuthorizationGeneration::new(1), CLIENT_IP.into()).unwrap();
 			authorization.require_session_id();
 			let (authorization_tx, authorization_rx) = watch::channel(authorization);
 			let mut ledger = KeyLedger::default();
@@ -558,13 +560,13 @@ mod enet {
 
 		/// An authenticated `/resume`: a new generation and key for the same
 		/// session, published in the session manager's order.
-		fn resume(&mut self, generation: u64, key: [u8; 16]) {
+		fn resume(&mut self, generation: AuthorizationGeneration, key: [u8; 16]) {
 			let mut next = StreamAuthorization::new(generation, CLIENT_IP.into()).unwrap();
 			next.require_session_id();
 			self.authorization_tx.send_replace(next);
 			self.keys_tx.send_replace(self.ledger.publish(SessionKeyData::new(
 				RemoteInputKey::from_bytes(key),
-				RemoteInputKeyId::new(generation as u32),
+				RemoteInputKeyId::new(generation.get() as u32),
 			)));
 		}
 
@@ -673,7 +675,7 @@ mod enet {
 
 		// A resume replaces the generation and key: the previous client is
 		// disconnected and cannot act, without pausing the new epoch.
-		server.resume(2, NEW_KEY);
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
 		legit.pump_until_disconnected(Duration::from_secs(5)).await;
 		assert!(legit.disconnected, "stale generation peer is disconnected");
 		legit.send(&KEY, &request_idr).await;
@@ -721,7 +723,7 @@ mod enet {
 		assert_eq!(server.pauses(), (1, 1), "no repeated detach without a peer");
 		assert_eq!(server.resets().len(), 1);
 
-		server.resume(2, NEW_KEY);
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
 		let mut resumed = server.connect().await;
 		resumed.send(&NEW_KEY, &key_down_a()).await;
 		resumed.send(&NEW_KEY, &request_idr()).await;
@@ -747,14 +749,14 @@ mod enet {
 		let server = Server::start(60);
 		let (endpoint, mut link) = BrowserEndpoint::new();
 		server.authorization_tx.send_replace(
-			StreamAuthorization::new(2, CLIENT_IP.into())
+			StreamAuthorization::new(AuthorizationGeneration::new(2), CLIENT_IP.into())
 				.unwrap()
 				.with_browser(Some(endpoint)),
 		);
 		let mut presence = server.presence.clone();
 		tokio::time::timeout(
 			Duration::from_secs(5),
-			presence.wait_for(|presence| presence.generation == 2 && presence.attached),
+			presence.wait_for(|presence| presence.generation == AuthorizationGeneration::new(2) && presence.attached),
 		)
 		.await
 		.expect("the browser owns its generation without a network peer")
@@ -774,14 +776,14 @@ mod enet {
 		// A Moonlight /resume replaces the browser's generation and ends its stream.
 		server
 			.authorization_tx
-			.send_replace(StreamAuthorization::new(3, CLIENT_IP.into()).unwrap());
+			.send_replace(StreamAuthorization::new(AuthorizationGeneration::new(3), CLIENT_IP.into()).unwrap());
 		let event = tokio::time::timeout(Duration::from_secs(5), link.events.recv())
 			.await
 			.expect("the browser learns that it lost the session");
 		assert!(matches!(event, Some(BrowserEvent::Ended(_))), "{event:?}");
 		tokio::time::timeout(
 			Duration::from_secs(5),
-			presence.wait_for(|presence| presence.generation == 3 && !presence.attached),
+			presence.wait_for(|presence| presence.generation == AuthorizationGeneration::new(3) && !presence.attached),
 		)
 		.await
 		.expect("the new generation waits for its own client")
@@ -799,14 +801,14 @@ mod enet {
 		let server = Server::start(60);
 		let (endpoint, link) = BrowserEndpoint::new();
 		server.authorization_tx.send_replace(
-			StreamAuthorization::new(2, CLIENT_IP.into())
+			StreamAuthorization::new(AuthorizationGeneration::new(2), CLIENT_IP.into())
 				.unwrap()
 				.with_browser(Some(endpoint)),
 		);
 		let mut presence = server.presence.clone();
 		tokio::time::timeout(
 			Duration::from_secs(5),
-			presence.wait_for(|presence| presence.generation == 2 && presence.attached),
+			presence.wait_for(|presence| presence.generation == AuthorizationGeneration::new(2) && presence.attached),
 		)
 		.await
 		.unwrap()
@@ -814,7 +816,9 @@ mod enet {
 		drop(link);
 		tokio::time::timeout(
 			Duration::from_secs(5),
-			presence.wait_for(|presence| presence.generation == 2 && !presence.attached && presence.was_attached),
+			presence.wait_for(|presence| {
+				presence.generation == AuthorizationGeneration::new(2) && !presence.attached && presence.was_attached
+			}),
 		)
 		.await
 		.expect("the session reports that its client left")
@@ -840,14 +844,14 @@ mod enet {
 	async fn presence_reports_active_peer_ownership_per_generation() {
 		let mut server = Server::start(60);
 		let unattached = ClientPresence {
-			generation: 1,
+			generation: AuthorizationGeneration::new(1),
 			attached: false,
 			was_attached: false,
 		};
 		let mut started = server.presence.clone();
 		tokio::time::timeout(
 			Duration::from_secs(5),
-			started.wait_for(|presence| presence.generation == 1),
+			started.wait_for(|presence| presence.generation == AuthorizationGeneration::new(1)),
 		)
 		.await
 		.expect("the control worker reports its generation")
@@ -865,20 +869,20 @@ mod enet {
 		assert_eq!(
 			server.presence(),
 			ClientPresence {
-				generation: 1,
+				generation: AuthorizationGeneration::new(1),
 				attached: false,
 				was_attached: true,
 			},
 			"a disconnect retains a detached session"
 		);
 
-		server.resume(2, NEW_KEY);
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
 		let mut resumed = server.connect().await;
 		resumed.pump(Duration::from_millis(50)).await;
 		assert_eq!(
 			server.presence(),
 			ClientPresence {
-				generation: 2,
+				generation: AuthorizationGeneration::new(2),
 				attached: false,
 				was_attached: false,
 			},
@@ -889,7 +893,7 @@ mod enet {
 		assert_eq!(
 			server.presence(),
 			ClientPresence {
-				generation: 2,
+				generation: AuthorizationGeneration::new(2),
 				attached: true,
 				was_attached: true,
 			}
@@ -936,7 +940,7 @@ mod enet {
 		assert_eq!(server.pauses(), (1, 1), "the timeout does not repeat without a peer");
 		assert_eq!(server.resets().len(), 1);
 
-		server.resume(2, NEW_KEY);
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
 		let mut resumed = server.connect().await;
 		resumed.send(&NEW_KEY, &start_b()).await;
 		resumed.send(&NEW_KEY, &request_idr()).await;
@@ -958,7 +962,7 @@ mod enet {
 
 		// `/resume` before the old peer's deadline. The generation change
 		// releases its key; the resume's ANNOUNCE pauses media, not control.
-		server.resume(2, NEW_KEY);
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
 		let mut new = server.connect().await;
 		new.send(&NEW_KEY, &key_down_a()).await;
 		new.send(&NEW_KEY, &start_b()).await;

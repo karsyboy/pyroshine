@@ -17,6 +17,7 @@
 //! transition id are still current and the session is not stopping. See
 //! `docs/ARCHITECTURE.md` ("Session ownership and shutdown").
 
+use crate::session::ids::SessionEpoch;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -386,7 +387,7 @@ impl SessionManager {
 		self.core.stop_session_if_application(expected_id).await
 	}
 
-	pub(crate) async fn stop_desktop_if_epoch(&self, epoch: u64) -> Result<(), ()> {
+	pub(crate) async fn stop_desktop_if_epoch(&self, epoch: SessionEpoch) -> Result<(), ()> {
 		self.core.stop_desktop_if_epoch(epoch).await
 	}
 

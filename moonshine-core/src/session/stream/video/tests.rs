@@ -20,6 +20,7 @@ use crate::session::AuthorizationReceiver;
 use crate::session::authorization::MediaStream;
 use crate::session::capture::CapturePacing;
 use crate::session::capture::frame::HdrModeState;
+use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::StartLatch;
 use crate::session::lifecycle::WorkerGuard;
 use crate::session::manager::SessionShutdownReason;
@@ -68,7 +69,7 @@ async fn pause_and_stop_interrupt_blocked_network_work_and_release_all_credits()
 			pause_rx,
 			socket,
 			authorization_rx,
-			1,
+			AuthorizationGeneration::new(1),
 			MediaDemand::new(),
 			handle.start.waiter(),
 			stop.clone(),
@@ -105,7 +106,7 @@ async fn pause_and_stop_interrupt_blocked_network_work_and_release_all_credits()
 				.unwrap();
 			let (ready, waiting) = tokio::sync::oneshot::channel();
 			tx.send(VideoPacketMessage::BeginEpoch {
-				generation: 1,
+				generation: AuthorizationGeneration::new(1),
 				context: VideoStreamContext {
 					fps: 120,
 					bitrate: 750_000_000,
@@ -170,7 +171,7 @@ async fn paced_sender(
 		pause_rx,
 		socket,
 		authorization_rx,
-		1,
+		AuthorizationGeneration::new(1),
 		MediaDemand::new(),
 		handle.start.waiter(),
 		stop.clone(),
@@ -394,7 +395,9 @@ async fn encoded_frames_reach_only_the_current_started_browser_generation() {
 	let (_pause_tx, pause_rx) = watch::channel(0u64);
 	let (endpoint, mut link) = BrowserEndpoint::new();
 	let ip = "127.0.0.1".parse().unwrap();
-	let browser = StreamAuthorization::new(1, ip).unwrap().with_browser(Some(endpoint));
+	let browser = StreamAuthorization::new(AuthorizationGeneration::new(1), ip)
+		.unwrap()
+		.with_browser(Some(endpoint));
 	let (authorization_tx, authorization_rx) = watch::channel(browser);
 	let demand = MediaDemand::new();
 	spawn_handle_video_packets(
@@ -402,7 +405,7 @@ async fn encoded_frames_reach_only_the_current_started_browser_generation() {
 		pause_rx,
 		socket,
 		authorization_rx,
-		1,
+		AuthorizationGeneration::new(1),
 		demand.clone(),
 		start.waiter(),
 		stop.clone(),
@@ -452,7 +455,7 @@ async fn encoded_frames_reach_only_the_current_started_browser_generation() {
 	drop(delivered);
 
 	// A Moonlight /resume replaces the browser's generation: nothing more reaches it.
-	authorization_tx.send_replace(StreamAuthorization::new(2, ip).unwrap());
+	authorization_tx.send_replace(StreamAuthorization::new(AuthorizationGeneration::new(2), ip).unwrap());
 	tx.send(VideoPacketMessage::Encoded(frame(3))).await.unwrap();
 	tokio::time::sleep(Duration::from_millis(20)).await;
 	nothing_arrives(&mut link);
@@ -483,7 +486,7 @@ async fn queued_pause_notification_cannot_pause_the_following_epoch() {
 		pause_rx,
 		socket,
 		authorization_rx,
-		1,
+		AuthorizationGeneration::new(1),
 		MediaDemand::new(),
 		start.waiter(),
 		stop.clone(),
@@ -503,7 +506,7 @@ async fn queued_pause_notification_cannot_pause_the_following_epoch() {
 		pause_tx.send_modify(|g| *g += 1);
 		tx.send(VideoPacketMessage::Pause(paused)).await.unwrap();
 		tx.send(VideoPacketMessage::BeginEpoch {
-			generation: 1,
+			generation: AuthorizationGeneration::new(1),
 			context: VideoStreamContext::default(),
 			ready,
 		})
@@ -546,7 +549,7 @@ async fn reconnect_ping_cannot_deliver_old_batches_before_epoch_activation() {
 		pause_rx,
 		socket,
 		authorization_rx,
-		1,
+		AuthorizationGeneration::new(1),
 		MediaDemand::new(),
 		start.waiter(),
 		stop.clone(),
@@ -584,7 +587,7 @@ async fn reconnect_ping_cannot_deliver_old_batches_before_epoch_activation() {
 		tx.send(VideoPacketMessage::Batch(old)).await.unwrap();
 		let (ready, waiting) = tokio::sync::oneshot::channel();
 		tx.send(VideoPacketMessage::BeginEpoch {
-			generation: 1,
+			generation: AuthorizationGeneration::new(1),
 			context: VideoStreamContext {
 				fps: 120,
 				bitrate: 650_000_000,
@@ -638,7 +641,7 @@ async fn spawn_unstarted(
 		watch::channel(0u64).1,
 		socket,
 		authorization_rx,
-		1,
+		AuthorizationGeneration::new(1),
 		MediaDemand::new(),
 		start.waiter(),
 		stop.clone(),
@@ -806,7 +809,7 @@ async fn failed_pipeline_construction_releases_the_started_packet_handler() {
 				..Default::default()
 			},
 			keys.1,
-			1,
+			AuthorizationGeneration::new(1),
 			authorization_rx.clone(),
 			stop.clone(),
 		);
@@ -829,7 +832,13 @@ fn test_authorization(
 	watch::Sender<crate::session::authorization::StreamAuthorization>,
 	AuthorizationReceiver,
 ) {
-	watch::channel(crate::session::authorization::StreamAuthorization::new(1, client.parse().unwrap()).unwrap())
+	watch::channel(
+		crate::session::authorization::StreamAuthorization::new(
+			AuthorizationGeneration::new(1),
+			client.parse().unwrap(),
+		)
+		.unwrap(),
+	)
 }
 
 fn session_ping(authorization: &crate::session::authorization::StreamAuthorization, counter: u32) -> Vec<u8> {
@@ -869,7 +878,7 @@ async fn endpoint_discovery_is_bound_to_the_authorized_generation() {
 		watch::channel(0u64).1,
 		socket,
 		authorization_rx,
-		1,
+		AuthorizationGeneration::new(1),
 		MediaDemand::new(),
 		start.waiter(),
 		stop.clone(),
@@ -918,7 +927,11 @@ async fn endpoint_discovery_is_bound_to_the_authorized_generation() {
 	// nothing reaches either endpoint until the new generation discovers its
 	// endpoint and its epoch is activated (see
 	// `authorization_replacement_stops_old_endpoint_delivery`).
-	let next = crate::session::authorization::StreamAuthorization::new(2, "127.0.0.1".parse().unwrap()).unwrap();
+	let next = crate::session::authorization::StreamAuthorization::new(
+		AuthorizationGeneration::new(2),
+		"127.0.0.1".parse().unwrap(),
+	)
+	.unwrap();
 	authorization_tx.send_replace(next.clone());
 	client.send_to(&session_ping(&current, 5), server).await.unwrap();
 	tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -961,7 +974,7 @@ async fn authorization_replacement_stops_old_endpoint_delivery() {
 		watch::channel(0u64).1,
 		socket,
 		authorization_rx,
-		1,
+		AuthorizationGeneration::new(1),
 		MediaDemand::new(),
 		start.waiter(),
 		stop.clone(),
@@ -982,7 +995,11 @@ async fn authorization_replacement_stops_old_endpoint_delivery() {
 		"fixture: the current generation receives video"
 	);
 
-	let mut next = crate::session::authorization::StreamAuthorization::new(2, "127.0.0.1".parse().unwrap()).unwrap();
+	let mut next = crate::session::authorization::StreamAuthorization::new(
+		AuthorizationGeneration::new(2),
+		"127.0.0.1".parse().unwrap(),
+	)
+	.unwrap();
 	next.require_session_id();
 	authorization_tx.send_replace(next.clone());
 	send_frame(&tx, 0x22).await;
@@ -1047,7 +1064,7 @@ async fn authorization_replacement_interrupts_a_blocked_send() {
 		watch::channel(0u64).1,
 		socket,
 		authorization_rx,
-		1,
+		AuthorizationGeneration::new(1),
 		MediaDemand::new(),
 		start.waiter(),
 		stop.clone(),
@@ -1077,8 +1094,11 @@ async fn authorization_replacement_interrupts_a_blocked_send() {
 		.unwrap()
 		.unwrap();
 	// A client on another address resumes.
-	let resumed_authorization =
-		crate::session::authorization::StreamAuthorization::new(2, "127.0.0.2".parse().unwrap()).unwrap();
+	let resumed_authorization = crate::session::authorization::StreamAuthorization::new(
+		AuthorizationGeneration::new(2),
+		"127.0.0.2".parse().unwrap(),
+	)
+	.unwrap();
 	authorization_tx.send_replace(resumed_authorization);
 	for completion in &completions {
 		let completion = completion.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -1114,7 +1134,7 @@ async fn resumed_media_waits_for_the_current_video_endpoint() {
 		pause_rx,
 		socket,
 		authorization_rx,
-		1,
+		AuthorizationGeneration::new(1),
 		demand.clone(),
 		start.waiter(),
 		stop.clone(),
@@ -1144,7 +1164,7 @@ async fn resumed_media_waits_for_the_current_video_endpoint() {
 		let (ready, activated) = tokio::sync::oneshot::channel();
 		tx.send(VideoPacketMessage::BeginEpoch {
 			context: VideoStreamContext::default(),
-			generation: 1,
+			generation: AuthorizationGeneration::new(1),
 			ready,
 		})
 		.await
@@ -1204,7 +1224,7 @@ async fn pause_is_acknowledged_before_start() {
 		pause_rx,
 		socket,
 		authorization_rx,
-		1,
+		AuthorizationGeneration::new(1),
 		MediaDemand::new(),
 		handle.start.waiter(),
 		stop.clone(),

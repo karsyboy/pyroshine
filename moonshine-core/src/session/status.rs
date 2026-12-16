@@ -12,6 +12,8 @@
 //! [`SessionPhase`]. Neither publication is on a media path: both happen on
 //! lifecycle transitions and peer ownership changes only.
 
+use crate::session::ids::AuthorizationGeneration;
+use crate::session::ids::SessionEpoch;
 use std::time::{Duration, Instant, SystemTime};
 
 pub use moonshine_management::dto::SessionPhase;
@@ -57,7 +59,7 @@ pub(crate) enum LifecycleStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LiveStatus {
-	pub epoch: u64,
+	pub epoch: SessionEpoch,
 	pub transition: Option<TransitionStatus>,
 	/// RTSP PLAY committed stream contexts and the stream workers exist.
 	pub streams_committed: bool,
@@ -67,9 +69,9 @@ pub(crate) struct LiveStatus {
 	/// has not committed yet.
 	pub reconnect_pending: bool,
 	/// Current launch/resume authorization generation.
-	pub generation: Option<u64>,
+	pub generation: Option<AuthorizationGeneration>,
 	/// Generation created by the session's `/launch`.
-	pub first_generation: Option<u64>,
+	pub first_generation: Option<AuthorizationGeneration>,
 	/// Last protocol progress (launch, resume, ANNOUNCE, PLAY). A session
 	/// that waits longer than the client's patience for its client is
 	/// reported as disconnected rather than starting or reconnecting forever.
@@ -78,7 +80,7 @@ pub(crate) struct LiveStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StopRecord {
-	pub epoch: u64,
+	pub epoch: SessionEpoch,
 	pub reason: SessionShutdownReason,
 	/// What ended the session, when the component that ended it said.
 	pub cause: Option<StopCause>,
@@ -128,7 +130,7 @@ impl TeardownFailure {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClientPresence {
 	/// Authorization generation the control stream follows.
-	pub generation: u64,
+	pub generation: AuthorizationGeneration,
 	/// A peer authenticated this generation and owns input and media.
 	pub attached: bool,
 	/// A peer has owned this generation (it may still own it). Together with
@@ -251,13 +253,13 @@ mod tests {
 
 	fn live(f: impl FnOnce(&mut LiveStatus)) -> ManagerStatus {
 		let mut live = LiveStatus {
-			epoch: 1,
+			epoch: SessionEpoch::new(1),
 			transition: None,
 			streams_committed: true,
 			stopping: false,
 			reconnect_pending: false,
-			generation: Some(1),
-			first_generation: Some(1),
+			generation: Some(AuthorizationGeneration::new(1)),
+			first_generation: Some(AuthorizationGeneration::new(1)),
 			awaiting_since: Instant::now(),
 		};
 		f(&mut live);
@@ -267,7 +269,7 @@ mod tests {
 		}
 	}
 
-	fn presence(generation: u64, attached: bool, was_attached: bool) -> ClientPresence {
+	fn presence(generation: AuthorizationGeneration, attached: bool, was_attached: bool) -> ClientPresence {
 		ClientPresence {
 			generation,
 			attached,
@@ -295,7 +297,10 @@ mod tests {
 		assert_eq!(phase(&failed, none), SessionPhase::Error);
 		// A triggered stop is reported before teardown takes the session over.
 		assert_eq!(
-			phase(&live(|l| l.stopping = true), presence(1, true, true)),
+			phase(
+				&live(|l| l.stopping = true),
+				presence(AuthorizationGeneration::new(1), true, true)
+			),
 			SessionPhase::Stopping
 		);
 	}
@@ -317,27 +322,36 @@ mod tests {
 		// control stream has not authenticated yet.
 		let launched = live(|l| l.streams_committed = false);
 		assert_eq!(phase(&launched, ClientPresence::default()), SessionPhase::Starting);
-		assert_eq!(phase(&live(|_| {}), presence(1, false, false)), SessionPhase::Starting);
+		assert_eq!(
+			phase(&live(|_| {}), presence(AuthorizationGeneration::new(1), false, false)),
+			SessionPhase::Starting
+		);
 	}
 
 	#[test]
 	fn only_an_attached_current_peer_is_streaming() {
-		assert_eq!(phase(&live(|_| {}), presence(1, true, true)), SessionPhase::Streaming);
+		assert_eq!(
+			phase(&live(|_| {}), presence(AuthorizationGeneration::new(1), true, true)),
+			SessionPhase::Streaming
+		);
 		// A peer of an older generation never makes a session streaming.
-		let resumed = live(|l| l.generation = Some(2));
-		assert_eq!(phase(&resumed, presence(1, true, true)), SessionPhase::Reconnecting);
+		let resumed = live(|l| l.generation = Some(AuthorizationGeneration::new(2)));
+		assert_eq!(
+			phase(&resumed, presence(AuthorizationGeneration::new(1), true, true)),
+			SessionPhase::Reconnecting
+		);
 	}
 
 	#[test]
 	fn client_loss_retains_a_disconnected_session() {
 		assert_eq!(
-			phase(&live(|_| {}), presence(1, false, true)),
+			phase(&live(|_| {}), presence(AuthorizationGeneration::new(1), false, true)),
 			SessionPhase::ClientDisconnected
 		);
 		// The application keeps running long after the client left.
 		let long_ago = live(|l| l.awaiting_since = Instant::now() - PATIENCE * 10);
 		assert_eq!(
-			phase(&long_ago, presence(1, false, true)),
+			phase(&long_ago, presence(AuthorizationGeneration::new(1), false, true)),
 			SessionPhase::ClientDisconnected
 		);
 	}
@@ -346,21 +360,33 @@ mod tests {
 	fn resume_is_reconnecting_until_the_new_peer_attaches() {
 		// `/resume` rotated the generation; ANNOUNCE/PLAY pending.
 		let resumed = live(|l| {
-			l.generation = Some(2);
+			l.generation = Some(AuthorizationGeneration::new(2));
 			l.reconnect_pending = true;
 		});
-		assert_eq!(phase(&resumed, presence(1, false, true)), SessionPhase::Reconnecting);
+		assert_eq!(
+			phase(&resumed, presence(AuthorizationGeneration::new(1), false, true)),
+			SessionPhase::Reconnecting
+		);
 		for transition in [TransitionStatus::Announce, TransitionStatus::Resume] {
 			let status = live(|l| {
-				l.generation = Some(2);
+				l.generation = Some(AuthorizationGeneration::new(2));
 				l.transition = Some(transition);
 			});
-			assert_eq!(phase(&status, presence(1, false, true)), SessionPhase::Reconnecting);
+			assert_eq!(
+				phase(&status, presence(AuthorizationGeneration::new(1), false, true)),
+				SessionPhase::Reconnecting
+			);
 		}
 		// PLAY committed; the control stream adopted the generation.
-		let committed = live(|l| l.generation = Some(2));
-		assert_eq!(phase(&committed, presence(2, false, false)), SessionPhase::Reconnecting);
-		assert_eq!(phase(&committed, presence(2, true, true)), SessionPhase::Streaming);
+		let committed = live(|l| l.generation = Some(AuthorizationGeneration::new(2)));
+		assert_eq!(
+			phase(&committed, presence(AuthorizationGeneration::new(2), false, false)),
+			SessionPhase::Reconnecting
+		);
+		assert_eq!(
+			phase(&committed, presence(AuthorizationGeneration::new(2), true, true)),
+			SessionPhase::Streaming
+		);
 	}
 
 	#[test]
@@ -375,16 +401,33 @@ mod tests {
 			SessionPhase::ClientDisconnected
 		);
 		let abandoned_resume = live(|l| {
-			l.generation = Some(2);
+			l.generation = Some(AuthorizationGeneration::new(2));
 			l.reconnect_pending = true;
 			l.awaiting_since = stale;
 		});
 		assert_eq!(
-			phase(&abandoned_resume, presence(1, false, true)),
+			phase(
+				&abandoned_resume,
+				presence(AuthorizationGeneration::new(1), false, true)
+			),
 			SessionPhase::ClientDisconnected
 		);
-		assert!(patience_deadline(&abandoned_resume, &presence(1, false, true), PATIENCE).is_some());
-		assert!(patience_deadline(&live(|_| {}), &presence(1, true, true), PATIENCE).is_none());
+		assert!(
+			patience_deadline(
+				&abandoned_resume,
+				&presence(AuthorizationGeneration::new(1), false, true),
+				PATIENCE
+			)
+			.is_some()
+		);
+		assert!(
+			patience_deadline(
+				&live(|_| {}),
+				&presence(AuthorizationGeneration::new(1), true, true),
+				PATIENCE
+			)
+			.is_none()
+		);
 	}
 
 	#[test]

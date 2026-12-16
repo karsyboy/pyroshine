@@ -1,5 +1,6 @@
 //! Bounded, generation-scoped live encoder controls. The empty hot path is
 //! one atomic load; requests and status changes lock only when an update exists.
+use crate::session::ids::AuthorizationGeneration;
 use serde::Serialize;
 use std::sync::{
 	Arc, Mutex,
@@ -20,7 +21,7 @@ pub enum RateState {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RateUpdate {
-	pub generation: u64,
+	pub generation: AuthorizationGeneration,
 	pub requested_bps: u32,
 	pub accepted_bps: Option<u32>,
 	pub state: RateState,
@@ -58,9 +59,9 @@ pub(crate) struct PendingRate {
 	command: Option<Command>,
 }
 
-pub(crate) fn channel(generation: u64) -> (RateControl, RateReceiver) {
+pub(crate) fn channel(generation: AuthorizationGeneration) -> (RateControl, RateReceiver) {
 	let shared = Arc::new(Shared {
-		generation: AtomicU64::new(generation),
+		generation: AtomicU64::new(generation.get()),
 		pending: AtomicBool::new(false),
 		applied_bps: AtomicU64::new(0),
 		state: Mutex::default(),
@@ -69,7 +70,11 @@ pub(crate) fn channel(generation: u64) -> (RateControl, RateReceiver) {
 }
 
 impl RateControl {
-	pub fn request(&self, generation: u64, bitrate: u32) -> Result<oneshot::Receiver<RateUpdate>, String> {
+	pub fn request(
+		&self,
+		generation: AuthorizationGeneration,
+		bitrate: u32,
+	) -> Result<oneshot::Receiver<RateUpdate>, String> {
 		if bitrate == 0 {
 			return Err("live bitrate must be non-zero".into());
 		}
@@ -77,7 +82,7 @@ impl RateControl {
 		if state.closed {
 			return Err("video rate control is closed".into());
 		}
-		if generation != self.0.generation.load(Ordering::Acquire) {
+		if generation.get() != self.0.generation.load(Ordering::Acquire) {
 			return Err("stale video generation".into());
 		}
 		state.next = state.next.checked_add(1).ok_or("rate request sequence exhausted")?;
@@ -122,8 +127,8 @@ impl RateControl {
 }
 
 impl RateReceiver {
-	pub fn activate(&self, generation: u64) {
-		if self.0.generation.swap(generation, Ordering::AcqRel) != generation {
+	pub fn activate(&self, generation: AuthorizationGeneration) {
+		if self.0.generation.swap(generation.get(), Ordering::AcqRel) != generation.get() {
 			// A new generation starts at its own negotiated rate.
 			self.0.applied_bps.store(0, Ordering::Release);
 		}
@@ -154,7 +159,7 @@ impl RateReceiver {
 			shared: self.0.clone(),
 			command: Some(command),
 		};
-		if pending.generation() != self.0.generation.load(Ordering::Acquire) {
+		if pending.generation().get() != self.0.generation.load(Ordering::Acquire) {
 			pending.finish(RateState::Stale, None, None);
 			return None;
 		}
@@ -163,7 +168,7 @@ impl RateReceiver {
 }
 
 impl PendingRate {
-	pub fn generation(&self) -> u64 {
+	pub fn generation(&self) -> AuthorizationGeneration {
 		self.command.as_ref().expect("owned rate request").update.generation
 	}
 	pub fn accepted(&self) -> u32 {
@@ -188,7 +193,7 @@ impl PendingRate {
 	}
 	pub fn finish(mut self, result: RateState, frame: Option<u64>, error: Option<String>) {
 		let mut command = self.command.take().expect("owned rate request");
-		command.update.state = if command.update.generation == self.shared.generation.load(Ordering::Acquire) {
+		command.update.state = if command.update.generation.get() == self.shared.generation.load(Ordering::Acquire) {
 			result
 		} else {
 			RateState::Stale
@@ -210,7 +215,8 @@ impl PendingRate {
 impl Drop for PendingRate {
 	fn drop(&mut self) {
 		if let Some(mut command) = self.command.take() {
-			command.update.state = if command.update.generation == self.shared.generation.load(Ordering::Acquire) {
+			command.update.state = if command.update.generation.get() == self.shared.generation.load(Ordering::Acquire)
+			{
 				RateState::Failed
 			} else {
 				RateState::Stale
@@ -242,9 +248,9 @@ mod tests {
 	use super::*;
 	#[test]
 	fn changes_coalesce_and_apply_only_after_installation() {
-		let (control, receiver) = channel(1);
-		let first = control.request(1, 10_000_000).unwrap();
-		let second = control.request(1, 20_000_000).unwrap();
+		let (control, receiver) = channel(AuthorizationGeneration::new(1));
+		let first = control.request(AuthorizationGeneration::new(1), 10_000_000).unwrap();
+		let second = control.request(AuthorizationGeneration::new(1), 20_000_000).unwrap();
 		assert_eq!(first.blocking_recv().unwrap().state, RateState::Superseded);
 		let mut pending = receiver.take().unwrap();
 		pending.stage(15_000_000);
@@ -262,9 +268,9 @@ mod tests {
 		assert_eq!(applied.state, RateState::Applied);
 		assert!(receiver.take().is_none());
 		assert_eq!(control.applied(), Some(15_000_000));
-		receiver.activate(1);
+		receiver.activate(AuthorizationGeneration::new(1));
 		assert_eq!(control.applied(), Some(15_000_000), "same generation keeps it");
-		receiver.activate(2);
+		receiver.activate(AuthorizationGeneration::new(2));
 		assert_eq!(
 			control.applied(),
 			None,
@@ -273,21 +279,21 @@ mod tests {
 	}
 	#[test]
 	fn epochs_close_and_failed_installation_never_report_applied() {
-		let (control, receiver) = channel(1);
-		assert!(control.request(1, 0).is_err());
-		let old = control.request(1, 10).unwrap();
+		let (control, receiver) = channel(AuthorizationGeneration::new(1));
+		assert!(control.request(AuthorizationGeneration::new(1), 0).is_err());
+		let old = control.request(AuthorizationGeneration::new(1), 10).unwrap();
 		let mut staged = receiver.take().unwrap();
 		staged.stage(10);
-		receiver.activate(2);
+		receiver.activate(AuthorizationGeneration::new(2));
 		staged.finish(RateState::Applied, Some(9), None);
 		assert_eq!(old.blocking_recv().unwrap().state, RateState::Stale);
-		assert!(control.request(1, 10).is_err());
-		let failed = control.request(2, 20).unwrap();
+		assert!(control.request(AuthorizationGeneration::new(1), 10).is_err());
+		let failed = control.request(AuthorizationGeneration::new(2), 20).unwrap();
 		drop(receiver.take());
 		assert_eq!(failed.blocking_recv().unwrap().state, RateState::Failed);
-		let closed = control.request(2, 30).unwrap();
+		let closed = control.request(AuthorizationGeneration::new(2), 30).unwrap();
 		drop(receiver);
 		assert_eq!(closed.blocking_recv().unwrap().state, RateState::Failed);
-		assert!(control.request(2, 10).is_err());
+		assert!(control.request(AuthorizationGeneration::new(2), 10).is_err());
 	}
 }

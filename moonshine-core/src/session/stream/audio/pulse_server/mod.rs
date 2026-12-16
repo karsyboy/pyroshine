@@ -2,6 +2,7 @@ mod commands;
 mod dyn_buffer;
 mod record;
 
+use crate::session::ids::AuthorizationGeneration;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
 use std::os::unix::io::AsRawFd;
@@ -91,7 +92,7 @@ const ZERO_VOL: [f32; 8] = [0.0; 8];
 pub(crate) struct AudioFrame {
 	/// Interleaved f32 samples for the negotiated channel count.
 	pub buf: Vec<f32>,
-	pub generation: u64,
+	pub generation: AuthorizationGeneration,
 
 	/// Capture timestamp in milliseconds since process start.
 	pub capture_ts_ms: u64,
@@ -221,7 +222,7 @@ struct ServerState {
 }
 
 pub(crate) struct PulseServer {
-	generation: u64,
+	generation: AuthorizationGeneration,
 	/// Counts underruns for management telemetry.
 	counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 	listener: UnixListener,
@@ -352,7 +353,7 @@ impl PulseServer {
 		frame_recycle_rx: crossbeam_channel::Receiver<AudioFrame>,
 		stop: ShutdownManager<SessionShutdownReason>,
 		reconfigure_rx: crossbeam_channel::Receiver<PulseReconfigure>,
-		generation: u64,
+		generation: AuthorizationGeneration,
 		demand: crate::session::stream::MediaDemand,
 		microphone: Option<MicrophoneFeed>,
 		counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
@@ -1139,7 +1140,7 @@ mod epoch_tests {
 			recycle_rx,
 			stop.clone(),
 			command_rx,
-			1,
+			AuthorizationGeneration::new(1),
 			crate::session::stream::MediaDemand::new(),
 			None,
 			Default::default(),
@@ -1157,7 +1158,7 @@ mod epoch_tests {
 			let (applied, waiting) = tokio::sync::oneshot::channel();
 			commands
 				.send(PulseReconfigure {
-					generation,
+					generation: AuthorizationGeneration::new(generation),
 					reconfigure_capture: changed,
 					channels,
 					packet_duration_ms: duration,
@@ -1181,7 +1182,7 @@ mod epoch_tests {
 				move || {
 					loop {
 						let f = rx.recv_timeout(time::Duration::from_secs(1)).unwrap();
-						if f.generation == generation {
+						if f.generation == AuthorizationGeneration::new(generation) {
 							break f;
 						}
 					}
@@ -1215,7 +1216,7 @@ mod epoch_tests {
 			recycle_rx,
 			stop.clone(),
 			command_rx,
-			1,
+			AuthorizationGeneration::new(1),
 			demand.clone(),
 			None,
 			Default::default(),
@@ -1255,7 +1256,7 @@ mod receive_tests {
 		_recycle: crossbeam_channel::Sender<AudioFrame>,
 		commands: crossbeam_channel::Sender<PulseReconfigure>,
 		stop: ShutdownManager<SessionShutdownReason>,
-		generation: u64,
+		generation: AuthorizationGeneration,
 	}
 
 	impl Server {
@@ -1276,7 +1277,7 @@ mod receive_tests {
 				recycle_rx,
 				stop.clone(),
 				command_rx,
-				1,
+				AuthorizationGeneration::new(1),
 				crate::session::stream::MediaDemand::new(),
 				None,
 				Default::default(),
@@ -1289,14 +1290,14 @@ mod receive_tests {
 				_recycle: recycle,
 				commands,
 				stop,
-				generation: 1,
+				generation: AuthorizationGeneration::new(1),
 			}
 		}
 
 		/// The event loop still answers a reconfiguration and still produces
 		/// capture frames for it.
 		async fn responsive(&mut self) -> bool {
-			self.generation += 1;
+			self.generation.advance();
 			let generation = self.generation;
 			let (applied, waiting) = tokio::sync::oneshot::channel();
 			self.commands
@@ -1641,7 +1642,7 @@ mod receive_tests {
 			}
 		});
 
-		let audible = |generation: u64, frames: super::super::AudioFrameReceiver| {
+		let audible = |generation: AuthorizationGeneration, frames: super::super::AudioFrameReceiver| {
 			let deadline = time::Instant::now() + time::Duration::from_secs(1);
 			while let Some(left) = deadline.checked_duration_since(time::Instant::now()) {
 				match frames.recv_timeout(left) {
@@ -1655,7 +1656,7 @@ mod receive_tests {
 		assert!(
 			tokio::task::spawn_blocking({
 				let frames = server.frames.clone();
-				move || audible(1, frames)
+				move || audible(AuthorizationGeneration::new(1), frames)
 			})
 			.await
 			.unwrap(),
@@ -1665,7 +1666,7 @@ mod receive_tests {
 		for cycle in 0..60u64 {
 			// Vary the flush's phase against the client's write cycle.
 			tokio::time::sleep(time::Duration::from_millis(cycle * 7 % 23)).await;
-			server.generation += 1;
+			server.generation.advance();
 			let generation = server.generation;
 			let (applied, waiting) = tokio::sync::oneshot::channel();
 			server
@@ -1995,7 +1996,7 @@ mod receive_tests {
 				recycle_rx,
 				stop.clone(),
 				command_rx,
-				1,
+				AuthorizationGeneration::new(1),
 				crate::session::stream::MediaDemand::new(),
 				None,
 				Default::default(),
@@ -2126,7 +2127,7 @@ mod receive_tests {
 			recycle_rx,
 			stop.clone(),
 			command_rx,
-			1,
+			AuthorizationGeneration::new(1),
 			crate::session::stream::MediaDemand::new(),
 			Some(feed.clone()),
 			Default::default(),

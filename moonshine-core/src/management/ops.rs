@@ -9,6 +9,7 @@
 //! Tokio runtime (the D-Bus adapter hands them over; the web server already
 //! runs there).
 
+use crate::session::ids::SessionEpoch;
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
 	ClientsSnapshot, ConfigDocument, ConfigSaved, ConfigSchema, HealthReport, LibrarySnapshot, PairingSnapshot,
@@ -339,7 +340,7 @@ impl super::Management {
 			.map_err(ManagementError::Failed)?;
 		if let Some(epoch) = desktop_epoch {
 			self.sessions
-				.stop_desktop_if_epoch(epoch)
+				.stop_desktop_if_epoch(SessionEpoch::from_document(epoch))
 				.await
 				.map_err(|_| ManagementError::Failed("Desktop streaming teardown failed".into()))?;
 		}

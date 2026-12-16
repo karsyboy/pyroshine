@@ -1,6 +1,7 @@
 //! Creates the video socket and spawns the encoder and the packet sender.
 
 use crate::session::capture::frame::HdrModeState;
+use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::{StartLatch, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::MediaDemand;
@@ -69,7 +70,7 @@ impl VideoStream {
 		config: VideoStreamConfig,
 		context: VideoStreamContext,
 		keys_rx: SessionKeysReceiver,
-		generation: u64,
+		generation: AuthorizationGeneration,
 		authorization_rx: AuthorizationReceiver,
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<VideoStreamHandle, ()> {
