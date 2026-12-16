@@ -16,44 +16,55 @@ use super::report::{HealthReport, ProfileProbe};
 
 pub(super) fn check_codecs(report: &mut HealthReport, context: Option<&VideoContext>, preference: EncoderPreference) {
 	let start = Instant::now();
-	let ctx = match context {
-		Some(c) => c,
-		None => {
-			report.add_failed(
-				"Codecs",
-				"  Skipped (Vulkan check failed).".into(),
-				start.elapsed().as_millis() as u64,
-			);
-			return;
-		},
+	let Some(context) = context else {
+		report.add_failed(
+			"Codecs",
+			"  Skipped (Vulkan check failed).".into(),
+			start.elapsed().as_millis() as u64,
+		);
+		return;
 	};
+	let mut offer = Offer::default();
+	probe_conventional(report, &mut offer, context, preference);
+	probe_pyrowave(report, &mut offer, context, start);
+	report.supported_codecs = offer.profiles;
+	summarize(report, &offer, start);
+}
 
-	let mut supported = 0u32;
-	let mut names = Vec::new();
+/// What the host can offer to clients.
+#[derive(Default)]
+struct Offer {
+	/// `CODEC_*` bits.
+	profiles: u32,
+	names: Vec<String>,
+}
 
+/// Find the first backend that encodes each H.264, HEVC and AV1 profile.
+fn probe_conventional(
+	report: &mut HealthReport,
+	offer: &mut Offer,
+	context: &VideoContext,
+	preference: EncoderPreference,
+) {
+	let several = preference.candidates().len() > 1;
 	for &(codec, chroma, depth, bit, label) in CONVENTIONAL_PROFILES {
 		let mut reasons = Vec::new();
-		let mut chosen = None;
-		for &backend in preference.candidates() {
-			match probe_backend(ctx, backend, codec, chroma, depth) {
-				Ok(()) => {
-					chosen = Some(backend);
-					break;
-				},
-				Err(error) => {
-					tracing::debug!(label, backend = backend.label(), %error, "Video profile is not supported");
-					reasons.push(if preference.candidates().len() > 1 {
-						format!("{}: {error}", backend.label())
-					} else {
-						error
-					});
-				},
+		let backend = preference.candidates().iter().copied().find(|&backend| {
+			let probe = probe_backend(context, backend, codec, chroma, depth);
+			if let Err(error) = &probe {
+				tracing::debug!(label, backend = backend.label(), %error, "Video profile is not supported");
+				reasons.push(if several {
+					format!("{}: {error}", backend.label())
+				} else {
+					error.clone()
+				});
 			}
-		}
-		match chosen {
+			probe.is_ok()
+		});
+		match backend {
 			Some(backend) => {
-				supported |= bit;
-				names.push(if backend == EncoderBackend::Vulkan {
+				offer.profiles |= bit;
+				offer.names.push(if backend == EncoderBackend::Vulkan {
 					label.to_string()
 				} else {
 					format!("{label} ({})", backend.label())
@@ -63,98 +74,64 @@ pub(super) fn check_codecs(report: &mut HealthReport, context: Option<&VideoCont
 			None => report.record_profile(bit, Some(reasons.join("; "))),
 		}
 	}
+}
 
-	// PyroWave is compute-based, not a Vulkan Video profile. Probe its exact
-	// library ABI, same-adapter creation, external-memory interop, and both
-	// chroma encoder configurations independently.
-	let mut pyrowave_errors = Vec::new();
-	let mut pyrowave_420_8 = false;
-	let mut pyrowave_420_10 = false;
-	let mut pyrowave_444_8 = false;
-	let mut pyrowave_444_10 = false;
-	for (chroma, depth, label) in [
-		(ChromaFormat::Yuv420, BitDepth::Eight, "PyroWave 4:2:0 8-bit"),
-		(ChromaFormat::Yuv420, BitDepth::Ten, "PyroWave 4:2:0 10-bit"),
-		(ChromaFormat::Yuv444, BitDepth::Eight, "PyroWave 4:4:4 8-bit"),
-		(ChromaFormat::Yuv444, BitDepth::Ten, "PyroWave 4:4:4 10-bit"),
-	] {
-		match PyroWaveEncoder::is_available(ctx, chroma, depth) {
-			Ok(()) => {
-				match (chroma, depth) {
-					(ChromaFormat::Yuv420, BitDepth::Eight) => pyrowave_420_8 = true,
-					(ChromaFormat::Yuv420, BitDepth::Ten) => pyrowave_420_10 = true,
-					(ChromaFormat::Yuv444, BitDepth::Eight) => pyrowave_444_8 = true,
-					(ChromaFormat::Yuv444, BitDepth::Ten) => pyrowave_444_10 = true,
-				}
-				names.push(label.to_string());
-			},
-			Err(error) => {
+/// PyroWave is compute-based, not a Vulkan Video profile. Probe its exact
+/// library ABI, same-adapter creation, external-memory interop, and both
+/// chroma encoder configurations independently.
+fn probe_pyrowave(report: &mut HealthReport, offer: &mut Offer, context: &VideoContext, start: Instant) {
+	let mut probe = |chroma: ChromaFormat, depth: BitDepth| -> Result<(), String> {
+		PyroWaveEncoder::is_available(context, chroma, depth)
+			.inspect(|()| offer.names.push(format!("PyroWave {chroma} {}-bit", depth.bits())))
+			.map_err(|error| {
 				tracing::debug!(%error, %chroma, bit_depth = depth.bits(), "PyroWave profile is unavailable");
-				pyrowave_errors.push(format!("{chroma} {}-bit: {error}", depth.bits()));
-			},
-		}
-	}
-	let pyrowave_reason = |chroma: ChromaFormat, depth: BitDepth| {
-		pyrowave_errors
-			.iter()
-			.find(|error| error.starts_with(&format!("{chroma} {}-bit: ", depth.bits())))
-			.cloned()
-			.unwrap_or_else(|| "PyroWave is unavailable".into())
+				format!("{chroma} {}-bit: {error}", depth.bits())
+			})
 	};
-	let mut record_pyrowave = |bit: u32, available: bool, reason: String| {
-		if available {
-			supported |= bit;
-		}
-		report.record_profile(bit, (!available).then_some(reason));
-	};
-	record_pyrowave(
-		CODEC_PYROWAVE,
-		pyrowave_420_8,
-		pyrowave_reason(ChromaFormat::Yuv420, BitDepth::Eight),
-	);
-	record_pyrowave(
-		CODEC_PYROWAVE_444,
-		pyrowave_444_8,
-		pyrowave_reason(ChromaFormat::Yuv444, BitDepth::Eight),
-	);
+	let sdr_420 = probe(ChromaFormat::Yuv420, BitDepth::Eight);
+	let hdr_420 = probe(ChromaFormat::Yuv420, BitDepth::Ten);
+	let sdr_444 = probe(ChromaFormat::Yuv444, BitDepth::Eight);
+	let hdr_444 = probe(ChromaFormat::Yuv444, BitDepth::Ten);
+	let errors: Vec<String> = [&sdr_420, &hdr_420, &sdr_444, &hdr_444]
+		.into_iter()
+		.filter_map(|result| result.clone().err())
+		.collect();
 	// The HDR flag is shared by every advertised chroma mode. Only advertise
 	// it when each SDR-capable mode also passed its 10-bit probe.
-	let hdr = (pyrowave_420_8 || pyrowave_444_8)
-		&& (!pyrowave_420_8 || pyrowave_420_10)
-		&& (!pyrowave_444_8 || pyrowave_444_10);
-	record_pyrowave(
-		CODEC_PYROWAVE_HDR,
-		hdr,
-		if pyrowave_420_8 && !pyrowave_420_10 {
-			pyrowave_reason(ChromaFormat::Yuv420, BitDepth::Ten)
-		} else if pyrowave_444_8 && !pyrowave_444_10 {
-			pyrowave_reason(ChromaFormat::Yuv444, BitDepth::Ten)
-		} else {
-			"no SDR PyroWave profile is available".into()
-		},
-	);
-	if pyrowave_errors.is_empty() {
-		report.add_passed(
-			"PyroWave",
-			format!("{SOURCE_URL} @ {SOURCE_REVISION} + {SOURCE_PATCHES}"),
-			start.elapsed().as_millis() as u64,
-		);
+	let hdr = match (&sdr_420, &sdr_444) {
+		(Err(_), Err(_)) => Err("no SDR PyroWave profile is available".into()),
+		(Ok(()), Err(_)) => hdr_420,
+		(Err(_), Ok(())) => hdr_444,
+		(Ok(()), Ok(())) => hdr_420.and(hdr_444),
+	};
+	for (bit, result) in [
+		(CODEC_PYROWAVE, sdr_420),
+		(CODEC_PYROWAVE_444, sdr_444),
+		(CODEC_PYROWAVE_HDR, hdr),
+	] {
+		if result.is_ok() {
+			offer.profiles |= bit;
+		}
+		report.record_profile(bit, result.err());
+	}
+	let source = format!("{SOURCE_URL} @ {SOURCE_REVISION} + {SOURCE_PATCHES}");
+	let elapsed = start.elapsed().as_millis() as u64;
+	if errors.is_empty() {
+		report.add_passed("PyroWave", source, elapsed);
 	} else {
 		report.add_warn(
 			"PyroWave",
-			format!(
-				"  Optional codec unavailable from {SOURCE_URL} @ {SOURCE_REVISION} + {SOURCE_PATCHES}:\n  {}",
-				pyrowave_errors.join("\n  ")
-			),
-			start.elapsed().as_millis() as u64,
+			format!("  Optional codec unavailable from {source}:\n  {}", errors.join("\n  ")),
+			elapsed,
 		);
 	}
+}
 
-	report.supported_codecs = supported;
-
+fn summarize(report: &mut HealthReport, offer: &Offer, start: Instant) {
 	let elapsed = start.elapsed().as_millis() as u64;
 	let not_offered = unavailable_summary(&report.gpu.profiles, CODEC_CONVENTIONAL_MASK);
-	if names.is_empty() {
+	let names = offer.names.join(", ");
+	if offer.names.is_empty() {
 		report.add_failed(
 			"Codecs",
 			format!(
@@ -163,26 +140,21 @@ pub(super) fn check_codecs(report: &mut HealthReport, context: Option<&VideoCont
 			),
 			elapsed,
 		);
-	} else if supported & CODEC_CONVENTIONAL_MASK == 0 {
+	} else if offer.profiles & CODEC_CONVENTIONAL_MASK == 0 {
 		// Startup proceeds: PyroWave clients can stream. Moonlight clients
 		// without PyroWave are told which profiles exist when they connect.
 		report.add_warn(
 			"Codecs",
 			format!(
-				"  Only PyroWave can stream from this GPU: {}\n  No H.264, HEVC or AV1 for Moonlight clients without PyroWave.\n  Vulkan Video encode: {}\n  Not offered:\n{not_offered}",
-				names.join(", "),
+				"  Only PyroWave can stream from this GPU: {names}\n  No H.264, HEVC or AV1 for Moonlight clients without PyroWave.\n  Vulkan Video encode: {}\n  Not offered:\n{not_offered}",
 				report.gpu.vulkan_video_encode
 			),
 			elapsed,
 		);
 	} else if not_offered.is_empty() {
-		report.add_passed("Codecs", names.join(", "), elapsed);
+		report.add_passed("Codecs", names, elapsed);
 	} else {
-		report.add_passed(
-			"Codecs",
-			format!("{}\n  Not offered:\n{not_offered}", names.join(", ")),
-			elapsed,
-		);
+		report.add_passed("Codecs", format!("{names}\n  Not offered:\n{not_offered}"), elapsed);
 	}
 }
 
