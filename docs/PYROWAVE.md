@@ -9,7 +9,7 @@ of those codecs.
 For system/session ownership see [ARCHITECTURE.md](ARCHITECTURE.md); for capture
 admission see [the pipeline guide](PIPELINE_OPTIMIZATION.md). Implementation lives
 in `moonshine-core/src/session/stream/video/{format,pyrowave,packetizer,fec}.rs`,
-`session/stream/video/pipeline/`, `rtsp.rs` and `healthcheck.rs` under
+`session/stream/video/pipeline/`, `rtsp/` and `healthcheck.rs` under
 `moonshine-core/src/`.
 
 ## Pinned dependency

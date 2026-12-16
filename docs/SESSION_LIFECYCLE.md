@@ -7,10 +7,23 @@ shows where these fit. Paths are relative to `moonshine-core/src/`.
 
 ## Transitions and negotiation
 
-`session/manager.rs` owns the single optional session; `session/mod.rs` builds
+`session/manager.rs` owns the single optional session; `session/system.rs` builds
 its `Initialized`, `Launched` and `Active` states. Application and compositor
 lifetime is separate from a client's *stream epoch*: a reconnect can keep the
 application while resetting or replacing encoders and transport state.
+
+The manager's parts are in `session/manager/`:
+
+| File | Contents |
+| --- | --- |
+| `state.rs`, `transition.rs` | Lifecycle state; the tickets that decide who may change it and whether a result may still be committed |
+| `launch.rs`, `reconnect.rs`, `teardown.rs` | The transitions |
+| `backend.rs` | `SessionBackend`, the seam to everything that creates resources; `session/system.rs` is the production one |
+| `session_core.rs` | The lock, status publication and queries |
+| `bitrate.rs`, `browser.rs`, `desktop.rs` | Live bitrate requests, the web interface's Play page, Desktop Mode's deadlines |
+
+A refused request names its reason (`SessionError`) to the caller and changes
+nothing.
 
 | Step | Owner and contract |
 | --- | --- |

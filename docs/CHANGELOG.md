@@ -14,6 +14,17 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Changed
+
+- **Refused streams say why.** When Pyroshine cannot apply or start a client's stream, the dashboard and the log name the reason, for example that another change of the session is in progress or that the host could not apply HDR, instead of only pointing to the log.
+- **Configuration and startup problems are reported with their cause.** A `config.toml` that cannot be read or parsed now names the file and the error; before, the server only printed `Error: ()` unless logging was raised. The same goes for the TLS certificate, the trust state and the web server's address.
+- **The server's code is organized into smaller modules**, with separate stages for configuration, stream negotiation, encoding and packet transport. Settings, files, protocols and the command line are unchanged.
+
+### Fixed
+
+- **A GPU that stopped responding is reported as such.** The reported cause was recognized by the wording of the driver's error, so a lost GPU with VA-API or NVENC, or a color conversion that never finished, was described as a repeatedly failing encoder.
+- **A browser's microphone starts cleanly after another client's.** When a browser took over a session from a client at the same address, its first microphone packets could be dropped as late.
+
 ## [v0.25.0-prerelease.2] - 2026-12-15
 
 ### Changed

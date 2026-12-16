@@ -121,7 +121,7 @@ command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
 
 ## `[webserver]`
 
-[Source](../moonshine-core/src/webserver/mod.rs). Omit the entire table to use
+[Source](../moonshine-core/src/webserver/config.rs). Omit the entire table to use
 all defaults, or provide all four required fields when defining it:
 
 ```toml
@@ -252,7 +252,7 @@ encrypted or authenticated.
 
 ### `[stream.video]`
 
-[Source](../moonshine-core/src/session/stream/video/mod.rs).
+[Source](../moonshine-core/src/session/stream/video/config.rs).
 
 | Setting | Type / default | Effect |
 | --- | --- | --- |
@@ -403,7 +403,7 @@ suppress_home = true
 
 ## `[compositor]`
 
-[Source](../moonshine-core/src/session/compositor/mod.rs).
+[Source](../moonshine-core/src/session/compositor/config.rs).
 
 | Setting | Type / default | Effect |
 | --- | --- | --- |

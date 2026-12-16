@@ -42,8 +42,9 @@ every negotiated axis; stale generations and completed sessions unable to
 affect newer ones; every application sandbox stopped exactly once; bounded
 teardown. Control-stream peer replacement, silent and clean client loss and
 retained controllers are in `session/stream/control/`; media epochs, endpoint
-discovery and pause/stop interruption in `session/stream/video/mod.rs` and
-`session/stream/audio/mod.rs`.
+discovery and pause/stop interruption in `session/stream/video/tests.rs` and
+`session/stream/audio/mod.rs`; what an encoder answers to reported losses in
+`session/stream/video/pipeline/recovery.rs`.
 
 Managed Desktop Mode has a separate [physical KDE/GNOME acceptance matrix](DESKTOP_MODE.md#validation).
 Its injected-platform recovery tests do not establish compositor or audio compatibility.

@@ -14,7 +14,7 @@ User-facing configuration lives in [CONFIGURATION.md](CONFIGURATION.md).
 
 | Crate | Output | Role |
 | --- | --- | --- |
-| Root `moonshine` (`src/main.rs`) | `moonshine` binary, installed as `pyroshine` | CLI, configuration loading, host checks, service wiring, process shutdown; the desktop tray (`src/tray/`, run as a child process) |
+| Root `moonshine` (`src/`) | `moonshine` binary, installed as `pyroshine` | CLI, configuration loading, host checks, service wiring, process shutdown; the desktop tray (`src/tray/`, run as a child process) |
 | `moonshine-core` | Library | Every server subsystem: protocol endpoints, pairing, sessions, compositor, encoders, transport, input |
 | `moonshine-tools` | `moonshine-bench` | Developer benchmark that drives the production session stack without a client |
 | `moonshine-management` | Library | Management contract: JSON documents, D-Bus names, error names and client proxies |
@@ -69,18 +69,18 @@ flowchart LR
 
 | Component | Responsibility | Does not own |
 | --- | --- | --- |
-| `src/main.rs` | Load config, start the application library, run host checks, construct services, handle SIGTERM/SIGINT | Session state |
-| `config.rs` | Deserialize `config.toml` | Runtime reconfiguration |
+| `src/main.rs` with `cli.rs`, `commands.rs`, `daemon.rs`, `probe.rs`, `services.rs`, `shutdown.rs` | Parse the command line, then run one subcommand or the server: load config, start the application library, run the host probes in a child process, construct services, handle SIGTERM/SIGINT and restarts | Session state |
+| `config.rs` | The configuration stages (see [configuration](#configuration-and-persistent-state)) | Runtime reconfiguration |
 | `app_scanner/` | The application catalog: discover Steam, Lutris, Heroic, Epic Games Launcher, Bottles, Faugus Launcher and desktop-entry applications, follow their changes, keep stable IDs and visibility choices, render box art | Sessions (a launch copies its entry) |
 | `healthcheck.rs`, `gpu.rs` | Probe GPU, Vulkan, DMA-BUF and encoder profiles; verify the capture and encode devices are the same GPU | Encoding |
 | `discovery.rs` | Advertise `_nvstream._tcp` over mDNS | — |
 | `tls.rs`, `clients.rs`, `state.rs`, `durable.rs` | Server identity, paired-client trust, durable `state.toml` | Session authorization |
 | `webserver/` | GameStream HTTP/HTTPS API: server info, app list, pairing, launch/resume/cancel, PyroWave bandwidth probe | Stream properties |
 | `calibration/` | UDP bandwidth calibration runs on the idle video port through the production sender; yields the port to sessions | Calibration runs |
-| `rtsp.rs` | RTSP OPTIONS/DESCRIBE/SETUP/ANNOUNCE/PLAY; parse and validate negotiated stream contexts | Encoders or sockets |
+| `rtsp.rs`, `rtsp/` | The RTSP server: bounded framing, SDP, the offered capabilities, and OPTIONS/DESCRIBE/SETUP/ANNOUNCE/PLAY. `rtsp/announce.rs` turns a client's request into validated stream contexts or a refusal | Encoders or sockets |
 | `ingress.rs` | Bounded, cancellable tasks for accepted HTTP, HTTPS and RTSP connections | Protocol semantics |
-| `session/manager.rs` | The single session's lifecycle, transitions, authorization generations, keys and teardown | Resource creation details |
-| `session/mod.rs` (`SystemSession`) | Builds the capture source, application and streams for each transition | Lifecycle decisions |
+| `session/manager.rs`, `session/manager/` | The single session's lifecycle, transitions, authorization generations, keys and teardown | Resource creation details |
+| `session/system.rs` (`SystemSession`) | Builds the capture source, application and streams for each transition | Lifecycle decisions |
 | `session/application.rs` | Launch the application in its sandbox: environment, frame limit, pre-launch checks, exit reports | — |
 | `sandbox/` | The bubblewrap sandbox (from upstream Moonshine): bwrap arguments and launch, the init (PID 1), the device helper and task that add the session's pads, the uinput proxy and its Game Mode keyboard/mouse relay to the compositor's seat, the per-sandbox user manager, pre/post commands on the host, profiles; a registry by name for the teardown | Session lifecycle |
 | `session/capture/` | Capture backend selection, start and readiness contract, capabilities, output mode; the shared frame contract (`frame.rs`) and capture admission (`admission.rs`) | Scene, focus, encoding |
@@ -103,6 +103,39 @@ Boundaries to preserve:
 - Developer tools reuse the production session interfaces through
   `SessionManager`; they do not own a parallel stack.
 
+### Identifiers and errors
+
+`session/ids.rs` gives the session manager's counters distinct types, because
+they change at different times: a `SessionEpoch` lasts as long as the
+application, an `AuthorizationGeneration` changes with every `/launch` and
+`/resume`, and a `TransitionId` names one lifecycle change. Only the manager
+creates generations and transition ids. Session key material has a generation
+of its own (`session/keys.rs`), which is none of these.
+
+Each subsystem has its own error type and converts it at its boundary; there is
+no global one. `StreamError` is what the capture backend and media workers
+report, `SessionError` why the session manager refused or could not finish a
+request, and `SessionFailure` what the operator is told about a launch. The
+component that fails logs the technical cause; the boundary that answers a
+client or the operator reports the outcome. Recovery and reported causes follow
+the error's data, never its wording.
+
+### Layout and upstream
+
+Upstream Moonshine is one crate with its modules in `src/`; here the server is
+`moonshine-core`. Upstream changes are therefore ported by hand and files need
+not match line by line, but these choices keep a port easy to place:
+
+- Modules that also exist upstream keep their names and paths below `src/`
+  (`session/manager.rs`, `rtsp.rs`, `session/stream/video/pipeline/`). Parts
+  split out of one live in the directory of the same name.
+- The sandbox, the launcher scanners and the Smithay handlers stay close to
+  upstream's structure. PyroWave, Desktop Mode, the management interface, the
+  session manager and native controllers are this fork's and are organized for
+  themselves.
+- Names are not changed for style (see
+  [identity and compatibility](../AGENTS.md#identity-and-compatibility)).
+
 ## Process and threading model
 
 The server is a multi-threaded Tokio process. Latency-sensitive or blocking work
@@ -112,7 +145,8 @@ runs on dedicated threads that communicate through bounded channels:
 | --- | --- |
 | `compositor` thread | calloop event loop: Wayland dispatch, XWayland, input injection, refresh timer, scene capture |
 | `video-pipeline` thread | DMA-BUF import, conversion and encoding (Pixelforge or PyroWave) |
-| Video packet task | Packetization, FEC, encryption, pacing and UDP send |
+| `video-packetize` thread, one per encoder epoch | Awaits each encoded packet; packetization, FEC and encryption |
+| `video-tx` thread | Paces and sends packets over UDP; endpoint discovery and epoch activation |
 | `pulse-server` thread | PulseAudio protocol server for the application, including the microphone source's record streams |
 | Microphone receive task | Receives, decrypts and decodes the client's microphone datagrams into the playout feed; failures cost only the microphone |
 | `audio-encode` thread and audio packet task | Opus encoding, audio FEC/encryption and UDP send |
@@ -127,7 +161,7 @@ so session completion means every worker has exited and released what it owns.
 
 ## Startup and capability advertisement
 
-`src/main.rs` loads or creates the configuration, starts the application
+`src/daemon.rs` loads or creates the configuration, starts the application
 library (its initial scan runs on the `library` thread while the host checks
 run), then runs the health check without waiting for the user's D-Bus session.
 Listeners start once the initial catalog is published, or after 30 s with the
@@ -210,7 +244,7 @@ sequenceDiagram
 
 ## Session lifecycle and negotiation
 
-`session/manager.rs` owns the single optional session; `session/mod.rs` builds
+`session/manager.rs` owns the single optional session; `session/system.rs` builds
 its `Initialized`, `Launched` and `Active` states. The application and
 compositor outlive a client's *stream epoch*: a reconnect can keep the
 application while resetting or replacing encoders and transport state.
@@ -350,8 +384,14 @@ transfer, primaries, matrix, range and HDR as independent negotiated properties.
 
 | Backend | Formats | Path |
 | --- | --- | --- |
-| Conventional (`pipeline/mod.rs`, `pipeline/convert.rs`, `pipeline/backend.rs`) | H.264, HEVC, AV1 via Vulkan Video (Pixelforge), VA-API (`pipeline/vaapi/`) or NVENC (`pipeline/nvenc/`) | DMA-BUF import → compute conversion (with optional cursor/notification layers) into the encoder's input (a Vulkan image, an imported VA surface or a CUDA-imported Vulkan buffer) → asynchronous encode with bounded in-flight frames → rate-control padding removed (`pipeline/padding.rs`) → HDR SEI/OBU metadata on keyframes (`pipeline/hdr_sei.rs`) |
-| PyroWave (`pyrowave.rs`, `pyrowave_protocol.rs`) | Intra-only wavelet codec, 4:2:0/4:4:4, SDR/HDR10 | DMA-BUF import into a PyroWave-owned Vulkan device on the same GPU → GPU scale, color transform and encode → one frame at a time through send completion |
+| Conventional (`pipeline/conventional.rs`, `pipeline/convert.rs`, `pipeline/backend.rs`) | H.264, HEVC, AV1 via Vulkan Video (Pixelforge), VA-API (`pipeline/vaapi/`) or NVENC (`pipeline/nvenc/`) | DMA-BUF import → compute conversion (with optional cursor/notification layers) into the encoder's input (a Vulkan image, an imported VA surface or a CUDA-imported Vulkan buffer) → asynchronous encode with bounded in-flight frames → rate-control padding removed (`pipeline/padding.rs`) → HDR SEI/OBU metadata on keyframes (`pipeline/hdr_sei.rs`) |
+| PyroWave (`pipeline/pyrowave.rs`, `pyrowave.rs`, `pyrowave_protocol.rs`) | Intra-only wavelet codec, 4:2:0/4:4:4, SDR/HDR10 | DMA-BUF import into a PyroWave-owned Vulkan device on the same GPU → GPU scale, color transform and encode → one frame at a time through send completion |
+
+`pipeline/mod.rs` owns the encoding thread and the order of encoder *epochs* on
+it; each codec path is one epoch type with a loop that serves commands,
+receives one capture and submits it. What both share has one module: credits,
+client demand, epoch activation, overlays and failure handling. A conventional
+epoch also tracks what it owes the client after a loss (`pipeline/recovery.rs`).
 
 Conventional encoders sit behind `ConventionalEncoder` (`pipeline/backend.rs`)
 and share everything after the encoded packet. Each profile keeps the encoder
@@ -360,7 +400,9 @@ older 16 and 3) is a separate codec with no CPU or alternate-codec fallback. Inp
 ownership between drivers and frame-failure recovery are in
 [Capture pipeline](PIPELINE_OPTIMIZATION.md#encoder-backends-and-input-ownership).
 
-**Transport.** `packetizer.rs` keeps Moonlight's RTP/NV framing, Reed-Solomon
+**Transport** (`stream/video/transport/`). It never touches GPU resources: a
+batch carries the frame credit that its release returns to the pipeline.
+`packetizer.rs` keeps Moonlight's RTP/NV framing, Reed-Solomon
 FEC covers plaintext shards before optional per-shard AES-GCM encryption, and
 `gso_socket.rs` sends with UDP GSO. PyroWave frames are paced across a
 bitrate-derived window and never faster than the host's Ethernet link. See
@@ -432,8 +474,18 @@ Input routing on the host is separate from virtual-device delivery. See
 | Server UUID and paired-client trust | `state.toml` in the data directory (default `~/.local/share/moonshine/`) | `state.rs`, `clients.rs`; atomic replacement through `durable.rs` |
 | Application IDs and visibility choices | `library.toml` beside `state.toml` | `app_scanner/identity.rs`; atomic replacement through `durable.rs` |
 | Last successful scan results, rendered box art | `library-cache.json` and `boxart/` in `$XDG_CACHE_HOME/moonshine/` (regenerable) | `app_scanner/service.rs`, `app_scanner/artwork.rs` |
-| Negotiated stream properties | RTSP ANNOUNCE, per stream epoch | `rtsp.rs`, session manager |
+| Negotiated stream properties | RTSP ANNOUNCE, per stream epoch | `rtsp/announce.rs`, session manager |
 | Diagnostic switches | `MOONSHINE_*` environment variables | Individual subsystems |
+
+Configuration has three stages (`config.rs`), and services are built only from
+the last:
+
+1. `Config` is what the file says: user-editable and not yet checked.
+2. `ValidatedConfig` exists only for settings that passed `Config::validate`,
+   with paths expanded.
+3. `RuntimeConfig` adds `HostCapabilities`, what the startup probes found:
+   codec profiles, HDR, and the encoder backend of each profile. It is never
+   written back.
 
 Configuration is not reloaded at runtime. Each subsystem receives its own typed
 config section when the session manager or server is constructed. The web

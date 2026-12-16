@@ -47,15 +47,16 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 
 | Area | Responsibility |
 | --- | --- |
-| Root `src/main.rs` | CLI, config loading, startup probes, server wiring, shutdown; `pair.rs`, `diag.rs`, `web.rs` and `restart.rs` |
+| Root `src/` | `main.rs` (composition root), `cli.rs`, `daemon.rs` (the server process), `probe.rs` (isolated host probes), `services.rs` (server wiring), `shutdown.rs`, `restart.rs`, `runtime.rs`; subcommands in `commands.rs`, `pair.rs`, `diag.rs` and `web.rs` |
 | Root `src/tray/` | Desktop tray (`ksni`, notifications, browser launcher; no GUI toolkit), run by the server as a child process (`launcher.rs`) |
-| `config.rs`, `healthcheck.rs`, `gpu.rs` | Config loading and defaults; host and codec checks; capture/encode GPU identity |
+| `config.rs`, `healthcheck.rs`, `gpu.rs` | Config stages (`Config`, `ValidatedConfig`, `RuntimeConfig`) and defaults; host and codec checks; capture/encode GPU identity |
 | `app_scanner/` | Application catalog: launcher scanners, change watching, stable IDs and visibility (`library.toml`), reconciliation, box art, worker |
 | `clients.rs`, `state.rs`, `durable.rs`, `tls.rs`, `crypto.rs` | Paired-client trust, durable `state.toml`, atomic private writes, TLS identity, AES helpers |
 | `webserver/` | GameStream HTTP/HTTPS API, operator pairing, PyroWave bandwidth probe |
 | `calibration/` | Authenticated UDP bandwidth calibration and video-port arbitration with sessions |
-| `rtsp.rs`, `ingress.rs`, `discovery.rs` | RTSP negotiation; bounded connection supervision; mDNS |
-| `session/manager.rs`, `session/mod.rs`, `session/lifecycle.rs` | Session states, transitions, teardown ownership, worker guards and start latches |
+| `rtsp.rs`, `rtsp/`, `ingress.rs`, `discovery.rs` | RTSP server and negotiation (`announce.rs`); bounded connection supervision; mDNS |
+| `session/manager.rs`, `session/manager/`, `session/system.rs`, `session/lifecycle.rs` | Session states, transitions, teardown ownership; the production backend that creates resources; worker guards and start latches |
+| `session/ids.rs`, `session/error.rs`, `session/failure.rs` | Distinct epoch, authorization and transition ids; typed session and stream errors; operator-facing failures |
 | `session/authorization.rs`, `session/keys.rs`, `session/negotiation.rs` | Authorization generations; keys and nonce ownership; shared numeric domains |
 | `session/browser.rs` | The web interface's Play page as a session client |
 | `session/application.rs`, `session/inhibit.rs` | Application launch in its sandbox, environment and exit reports; sleep inhibition |
@@ -65,8 +66,9 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | `desktop/` | Desktop Mode: the separately supervised output/audio guard, KDE/GNOME adapters, lifecycle RPC, recovery and reconnect grace |
 | `session/stream/audio/` | Embedded PulseAudio-compatible server, Opus, audio FEC/encryption, UDP, client microphone |
 | `session/stream/control/` | ENet control protocol, peer authorization, input routing, uhid virtual pads (`input/virtual_pad/`), feedback |
-| `session/stream/video/` | Formats, stream epochs, packetization, FEC, GSO and pacing, diagnostics; PyroWave C API (`pyrowave.rs`) and negotiation (`pyrowave_protocol.rs`) |
-| `session/stream/video/pipeline/` | DMA-BUF import, compute conversion, conventional encoders behind `backend.rs` (Pixelforge/Vulkan Video, `vaapi/`, `nvenc/` with generated `sys.rs` bindings), HDR metadata, padding removal, failure classification |
+| `session/stream/video/` | Formats, negotiated context, stream handle, diagnostics; PyroWave C API (`pyrowave.rs`) and negotiation (`pyrowave_protocol.rs`) |
+| `session/stream/video/transport/` | Packetization, FEC, GSO, pacing, link budget and the packet sender |
+| `session/stream/video/pipeline/` | Encoder epochs (`conventional.rs`, `pyrowave.rs`) and their packet consumers, frame credits, loss recovery, DMA-BUF import, compute conversion, conventional encoders behind `backend.rs` (Pixelforge/Vulkan Video, `vaapi/`, `nvenc/` with generated `sys.rs` bindings), HDR metadata, padding removal, failure classification |
 | `session/status.rs` | Public session phase |
 | `management/` | Operations (`ops.rs`), event hub, web interface (`web/`, including WebTransport streams and `auth.rs`), D-Bus adapter, config store, editor schema, telemetry, history, update checks |
 | `gpu_sensors/`, `support/` | GPU readings for telemetry; redacted support bundles |
@@ -123,6 +125,11 @@ Other areas:
 - Keep session orchestration, compositor scene decisions, encoding, packet
   transport, input and packaging in their owning layers. Extend existing
   interfaces instead of coupling layers or adding parallel systems.
+- Use the owning subsystem's error type (`SessionError`, `StreamError`,
+  `ConfigError`, ...) instead of `Result<_, ()>` or a string for a failure a
+  caller acts on or reports. Decide by its data, never by its message, and log
+  it once. Do not pass a session epoch or an authorization generation as a
+  plain integer.
 - Capture, rendering, encoding, packetization, UDP/FEC/pacing, Wayland
   presentation and input routing are latency-sensitive. Do not add needless
   allocations, copies, blocking I/O, locks, synchronous waits, per-frame
