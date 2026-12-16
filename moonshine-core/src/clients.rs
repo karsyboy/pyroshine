@@ -3,6 +3,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::RwLock;
+use std::sync::RwLockWriteGuard;
 use std::time::SystemTime;
 
 use aes::Aes128;
@@ -139,6 +140,36 @@ pub(crate) enum RevokeError {
 	SessionStopFailed,
 }
 
+/// Why a pairing step was refused. The client only learns that it failed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PairingError {
+	#[error("the request is malformed")]
+	Malformed,
+	#[error("too many pairing requests are pending")]
+	Busy,
+	#[error("the PIN is not a short decimal number")]
+	InvalidPin,
+	/// None ever arrived, it expired, or a newer one replaced it.
+	#[error("this pairing request is not pending")]
+	NotPending,
+	#[error("the operator has not entered a PIN yet")]
+	NotApproved,
+	#[error("a PIN was already entered for this pairing request")]
+	AlreadyApproved,
+	#[error("the step was already done, or an earlier one is missing")]
+	OutOfOrder,
+	#[error("{0}")]
+	Crypto(String),
+	#[error(transparent)]
+	State(#[from] StateError),
+}
+
+impl PairingError {
+	fn crypto(what: &str) -> impl Fn(String) -> Self {
+		move |error| Self::Crypto(format!("{what}: {error}"))
+	}
+}
+
 /// Validate an operator-assigned client name. Empty means "no name".
 pub(crate) fn normalize_client_label(label: &str) -> Result<Option<String>, &'static str> {
 	let label = label.trim();
@@ -155,13 +186,19 @@ pub(crate) fn normalize_client_label(label: &str) -> Result<Option<String>, &'st
 }
 
 /// Generate a pending request's approval token.
-pub(crate) fn new_approval_token() -> Result<String, ()> {
-	let mut token = [0u8; 16];
-	SystemRandom::new()
-		.fill(&mut token)
-		.map_err(|_| tracing::warn!("Failed to generate random"))?;
-	Ok(hex::encode(token))
+pub(crate) fn new_approval_token() -> Result<String, PairingError> {
+	random::<16>().map(hex::encode)
 }
+
+fn random<const N: usize>() -> Result<[u8; N], PairingError> {
+	let mut bytes = [0; N];
+	SystemRandom::new()
+		.fill(&mut bytes)
+		.map_err(|_| PairingError::Crypto("no random bytes".into()))?;
+	Ok(bytes)
+}
+
+type PendingClients<'a> = RwLockWriteGuard<'a, BTreeMap<String, PendingClient>>;
 
 /// Manages client pairing state and operations.
 ///
@@ -347,20 +384,17 @@ impl ClientManager {
 		self.state.has_paired_cert(fingerprint.to_string())
 	}
 
-	pub(crate) fn start_pairing(&self, pending_client: PendingClient) -> Result<(), ()> {
-		let mut inner = self.pending_clients.write().map_err(|poison| {
-			tracing::error!("RwLock poisoned: {poison}");
-		})?;
-		self.expire(&mut inner);
+	pub(crate) fn start_pairing(&self, pending_client: PendingClient) -> Result<(), PairingError> {
+		let mut inner = self.current()?;
 		if pending_client.id.is_empty()
 			|| pending_client.id.len() > 256
 			|| pending_client.pem.len() > 16 * 1024
 			|| cert_pem_fingerprint(&pending_client.pem).is_none()
 		{
-			return Err(());
+			return Err(PairingError::Malformed);
 		}
 		if !inner.contains_key(&pending_client.id) && inner.len() >= MAX_PENDING_PAIRINGS {
-			return Err(());
+			return Err(PairingError::Busy);
 		}
 		let requested = PairingEvent::Requested {
 			client_id: pending_client.id.clone(),
@@ -378,8 +412,25 @@ impl ClientManager {
 		Ok(())
 	}
 
-	fn expire(&self, inner: &mut BTreeMap<String, PendingClient>) {
-		Self::expire_pending(inner, &self.events);
+	/// The pending requests, without expired ones.
+	fn current(&self) -> Result<PendingClients<'_>, PairingError> {
+		let mut inner = self.pending_clients.write().map_err(|_| StateError::Poisoned)?;
+		Self::expire_pending(&mut inner, &self.events);
+		Ok(inner)
+	}
+
+	/// The request a protocol step belongs to. `generation` is the approval
+	/// token the step was accepted for: a request that replaced it under the
+	/// same client ID is not affected.
+	fn step<'a>(
+		inner: &'a mut PendingClients<'_>,
+		id: &str,
+		generation: Option<&str>,
+	) -> Result<&'a mut PendingClient, PairingError> {
+		inner
+			.get_mut(id)
+			.filter(|client| generation == Some(client.approval.as_str()))
+			.ok_or(PairingError::NotPending)
 	}
 
 	fn expire_pending(inner: &mut BTreeMap<String, PendingClient>, events: &broadcast::Sender<PairingEvent>) {
@@ -510,7 +561,7 @@ impl ClientManager {
 
 	/// Apply the operator's PIN to the pending request identified by `approval`.
 	#[cfg(test)]
-	pub(crate) fn register_pin(&self, id: &str, pin: &str, approval: &str) -> Result<(), ()> {
+	pub(crate) fn register_pin(&self, id: &str, pin: &str, approval: &str) -> Result<(), PairingError> {
 		self.register_pin_with_label(id, pin, approval, None)
 	}
 
@@ -522,27 +573,20 @@ impl ClientManager {
 		pin: &str,
 		approval: &str,
 		label: Option<String>,
-	) -> Result<(), ()> {
+	) -> Result<(), PairingError> {
 		if pin.is_empty() || pin.len() > 16 || !pin.bytes().all(|b| b.is_ascii_digit()) {
-			tracing::warn!("Rejected PIN that is not a short decimal number");
-			return Err(());
+			return Err(PairingError::InvalidPin);
 		}
-		let mut inner = self.pending_clients.write().map_err(|poison| {
-			tracing::error!("RwLock poisoned: {poison}");
-		})?;
-		self.expire(&mut inner);
-		let client = inner.get_mut(id).ok_or_else(|| {
-			tracing::warn!("No known client with id {id}");
-		})?;
+		let mut inner = self.current()?;
+		let client = inner.get_mut(id).ok_or(PairingError::NotPending)?;
+		// The PIN applies only to the request the operator was shown.
 		if aws_lc_rs::constant_time::verify_slices_are_equal(client.approval.as_bytes(), approval.as_bytes()).is_err() {
-			tracing::warn!("PIN submission does not match the displayed pairing request for {id}");
-			return Err(());
+			return Err(PairingError::NotPending);
 		}
 		if client.key.is_some() {
-			tracing::warn!("A PIN was already registered for this pairing request");
-			return Err(());
+			return Err(PairingError::AlreadyApproved);
 		}
-		let key = create_key(&client.salt, pin).map_err(|e| tracing::warn!("Failed to create client key: {e}"))?;
+		let key = create_key(&client.salt, pin).map_err(PairingError::crypto("cannot derive the client's key"))?;
 		client.key = Some(key);
 		client.label = label;
 		client.pin_notify.notify_one();
@@ -558,65 +602,31 @@ impl ClientManager {
 		id: &str,
 		generation: Option<&str>,
 		challenge: Vec<u8>,
-	) -> Result<Vec<u8>, ()> {
+	) -> Result<Vec<u8>, PairingError> {
 		if challenge.len() != 16 {
-			return Err(());
+			return Err(PairingError::Malformed);
 		}
-		let mut inner = self.pending_clients.write().map_err(|poison| {
-			tracing::error!("RwLock poisoned: {poison}");
-		})?;
-		self.expire(&mut inner);
-		if inner
-			.get(id)
-			.is_none_or(|client| generation != Some(client.approval.as_str()))
-		{
-			return Err(());
-		}
-		let client = inner.get_mut(id).ok_or_else(|| {
-			tracing::warn!("No known client with id {id}");
-		})?;
-
+		let mut inner = self.current()?;
+		let client = Self::step(&mut inner, id, generation)?;
 		if client.server_challenge.is_some() {
-			return Err(());
+			return Err(PairingError::OutOfOrder);
 		}
+		let key = client.key.ok_or(PairingError::NotApproved)?;
 
-		let key = match &client.key {
-			Some(key) => key,
-			None => {
-				tracing::warn!("Client has not provided a pin yet.");
-				return Err(());
-			},
-		};
-
-		let mut server_secret = [0u8; 16];
-		SystemRandom::new()
-			.fill(&mut server_secret)
-			.map_err(|_| tracing::warn!("Failed to generate random"))?;
+		let server_secret = random()?;
 		client.server_secret = Some(server_secret);
-
 		let mut decrypted =
-			aes_decrypt_ecb(&challenge, key).map_err(|e| tracing::warn!("Failed to decrypt client challenge: {e}"))?;
-
-		let signature_bytes = extract_certificate_signature(&self.server_cert_pem)
-			.map_err(|e| tracing::warn!("Failed to extract server cert signature: {e}"))?;
-		decrypted.extend_from_slice(&signature_bytes);
+			aes_decrypt_ecb(&challenge, &key).map_err(PairingError::crypto("cannot decrypt the client's challenge"))?;
+		let signature = extract_certificate_signature(&self.server_cert_pem)
+			.map_err(PairingError::crypto("cannot read the server certificate's signature"))?;
+		decrypted.extend_from_slice(&signature);
 		decrypted.extend_from_slice(&server_secret);
 
-		let mut server_challenge = [0u8; 16];
-		SystemRandom::new()
-			.fill(&mut server_challenge)
-			.map_err(|_| tracing::warn!("Failed to generate random"))?;
+		let server_challenge = random()?;
 		client.server_challenge = Some(server_challenge);
-
-		let mut hasher = Sha256::new();
-		hasher.update(&decrypted);
-		let challenge_response_hash = hasher.finalize();
-
-		let mut challenge_response_decrypted = challenge_response_hash.to_vec();
-		challenge_response_decrypted.extend(server_challenge);
-
-		aes_encrypt_ecb(&challenge_response_decrypted, key)
-			.map_err(|e| tracing::warn!("Failed to encrypt client challenge response: {e}"))
+		let mut response = Sha256::digest(&decrypted).to_vec();
+		response.extend(server_challenge);
+		aes_encrypt_ecb(&response, &key).map_err(PairingError::crypto("cannot encrypt the challenge response"))
 	}
 
 	pub(crate) fn server_challenge_response(
@@ -624,98 +634,63 @@ impl ClientManager {
 		id: &str,
 		generation: Option<&str>,
 		challenge_response: Vec<u8>,
-	) -> Result<Vec<u8>, ()> {
+	) -> Result<Vec<u8>, PairingError> {
 		if challenge_response.len() != 32 {
-			return Err(());
+			return Err(PairingError::Malformed);
 		}
-		let mut inner = self.pending_clients.write().map_err(|poison| {
-			tracing::error!("RwLock poisoned: {poison}");
-		})?;
-		self.expire(&mut inner);
-		if inner
-			.get(id)
-			.is_none_or(|client| generation != Some(client.approval.as_str()))
-		{
-			return Err(());
-		}
-		let client = inner.get_mut(id).ok_or_else(|| {
-			tracing::warn!("No known client with id {id}");
-		})?;
-
+		let mut inner = self.current()?;
+		let client = Self::step(&mut inner, id, generation)?;
 		if client.client_hash.is_some() || client.server_challenge.is_none() {
-			return Err(());
+			return Err(PairingError::OutOfOrder);
 		}
-
-		let key = match &client.key {
-			Some(key) => key,
-			None => {
-				tracing::warn!("Client has not provided a pin yet.");
-				return Err(());
-			},
-		};
-
-		let decrypted = aes_decrypt_ecb(&challenge_response, key)
-			.map_err(|e| tracing::warn!("Failed to decrypt server challenge response: {e}"))?;
+		let key = client.key.ok_or(PairingError::NotApproved)?;
+		let decrypted = aes_decrypt_ecb(&challenge_response, &key)
+			.map_err(PairingError::crypto("cannot decrypt the challenge response"))?;
 		client.client_hash = Some(decrypted);
 
-		let server_secret = client.server_secret.ok_or_else(|| {
-			tracing::warn!("Client does not have a server secret.");
-		})?;
-
-		let mut pairing_secret = server_secret.to_vec();
-		let signed = sign(&server_secret, &self.server_private_key_pem)
-			.map_err(|e| tracing::warn!("Failed to sign server secret: {e}"))?;
-		pairing_secret.extend(signed);
-
-		Ok(pairing_secret)
+		let server_secret = client.server_secret.ok_or(PairingError::OutOfOrder)?;
+		let signature = sign(&server_secret, &self.server_private_key_pem)
+			.map_err(PairingError::crypto("cannot sign the server's secret"))?;
+		Ok([&server_secret[..], &signature].concat())
 	}
 
+	/// The last step: check that the client holds its certificate's key and
+	/// entered the operator's PIN, and record it as paired. The request is over
+	/// either way.
 	pub(crate) fn check_client_pairing_secret(
 		&self,
 		id: &str,
 		generation: Option<&str>,
 		client_secret: Vec<u8>,
-	) -> Result<(), ()> {
-		let mut inner = self.pending_clients.write().map_err(|poison| {
-			tracing::error!("RwLock poisoned: {poison}");
-		})?;
-		self.expire(&mut inner);
-		if inner
-			.get(id)
-			.is_none_or(|client| generation != Some(client.approval.as_str()))
-		{
-			return Err(());
+	) -> Result<(), PairingError> {
+		let mut inner = self.current()?;
+		if Self::step(&mut inner, id, generation)?.key.is_none() {
+			return Err(PairingError::NotApproved);
 		}
-		// Remove on both cryptographic failure and successful durable completion.
-		if inner.get(id).is_none_or(|client| client.key.is_none()) {
-			return Err(());
-		}
-		let mut client = inner.remove(id).ok_or(())?;
-		let (client_id, approval) = (client.id.clone(), client.approval.clone());
-		let resolved = |outcome| PairingEvent::Resolved {
-			client_id: client_id.clone(),
-			approval: approval.clone(),
-			outcome,
-		};
-		let result = verify_pairing_secret(&mut client, client_secret)
-			.map_err(|e| tracing::warn!("Failed to verify client pairing secret: {e}"))
-			.and_then(|()| cert_pem_fingerprint(&client.pem).ok_or(()))
-			.and_then(|fingerprint| {
-				self.state
-					.pair_with_label(id.to_string(), fingerprint, client.label.clone())
-					.map_err(|error| tracing::error!(%error, "Cannot record the paired client"))
-			});
-		match result {
-			Ok(_) => {
-				self.emit(resolved(PairingOutcome::Paired));
-				self.emit(PairingEvent::TrustChanged);
-				Ok(())
+		let mut client = inner.remove(id).ok_or(PairingError::NotPending)?;
+		let result = self.complete(&mut client, client_secret);
+		self.emit(PairingEvent::Resolved {
+			client_id: client.id,
+			approval: client.approval,
+			outcome: if result.is_ok() {
+				PairingOutcome::Paired
+			} else {
+				PairingOutcome::Failed
 			},
-			Err(()) => {
-				self.emit(resolved(PairingOutcome::Failed));
-				Err(())
-			},
+		});
+		if result.is_ok() {
+			self.emit(PairingEvent::TrustChanged);
 		}
+		result
+	}
+
+	fn complete(&self, client: &mut PendingClient, client_secret: Vec<u8>) -> Result<(), PairingError> {
+		verify_pairing_secret(client, client_secret)
+			.map_err(PairingError::crypto("the client's pairing secret is wrong"))?;
+		let fingerprint = cert_pem_fingerprint(&client.pem).ok_or(PairingError::Malformed)?;
+		self.state
+			.pair_with_label(client.id.clone(), fingerprint, client.label.clone())?;
+		Ok(())
 	}
 }
 

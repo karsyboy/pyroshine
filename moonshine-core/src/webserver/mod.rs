@@ -20,7 +20,7 @@ use crate::{
 	tls::TlsAcceptor,
 };
 
-use self::pairing::handle_pair_request;
+use self::pairing::Pairing;
 
 mod bandwidth;
 pub(crate) use bandwidth::{routed_interface, routed_link_mbps};
@@ -207,7 +207,7 @@ impl Webserver {
 
 		let response = match (&method, path.as_str()) {
 			(&Method::GET, "/serverinfo") => self.server_info(&caller).await,
-			(&Method::GET, "/pair") => self.pair(request, params, &caller).await,
+			(&Method::GET, "/pair") => self.pair(params, &caller).await,
 			(&Method::GET, "/pyrowave-bandwidth-probe") if caller.https => {
 				return Ok(self.bandwidth_probe(&caller).await);
 			},
@@ -234,26 +234,20 @@ impl Webserver {
 	}
 
 	/// Pairing needs no trust: it is how a client gets it.
-	async fn pair(
-		&self,
-		request: Request<hyper::body::Incoming>,
-		params: Params,
-		caller: &Caller,
-	) -> Response<Full<Bytes>> {
+	async fn pair(&self, params: Params, caller: &Caller) -> Response<Full<Bytes>> {
 		if !self.webserver_config.enable_pairing {
 			tracing::warn!("Pairing is disabled in configuration.");
 			return bad_request("Pairing is disabled.".to_string());
 		}
-		handle_pair_request(
-			request,
-			params,
-			caller.local_address,
-			caller.address,
-			&self.server_certs,
-			&self.client_manager,
-			self.limits.pairing_approval_timeout,
-			&self.shutdown,
-		)
+		Pairing {
+			local_address: caller.local_address,
+			peer_address: caller.address,
+			server_certificate: &self.server_certs,
+			clients: &self.client_manager,
+			approval_timeout: self.limits.pairing_approval_timeout,
+			shutdown: &self.shutdown,
+		}
+		.handle(params)
 		.await
 	}
 

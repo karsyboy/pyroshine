@@ -135,7 +135,7 @@ impl Management {
 		}
 		self.clients
 			.register_pin_with_label(client_id, pin, request, label)
-			.map_err(|()| ManagementError::Failed("The PIN could not be applied to this request.".into()))?;
+			.map_err(|error| ManagementError::Failed(format!("The PIN could not be applied: {error}.")))?;
 		tracing::info!(actor, requester = %pending.requester, "Pairing PIN entered through the management interface");
 		Ok(())
 	}
