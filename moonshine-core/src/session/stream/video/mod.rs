@@ -1,7 +1,7 @@
 //! The video stream: negotiated format, encoding pipeline and packet transport.
 //!
-//! - [`context`], [`format`] and [`config`] describe what is encoded.
-//! - [`stream`] creates the socket and spawns the workers; [`handle`] commands
+//! - `context`, `format` and `config` describe what is encoded.
+//! - `stream` creates the socket and spawns the workers; `handle` commands
 //!   them.
 //! - `pipeline` turns captured frames into encoded packets.
 //! - `transport` packetizes, protects, paces and sends them. It never touches
