@@ -45,7 +45,7 @@ that encoder's input format; nothing is inferred from the GPU vendor or name.
 
 ## How profiles are probed
 
-The startup probe (`gpu.rs`, `healthcheck.rs` `check_codecs`) decides what
+The startup probe (`gpu.rs`, `healthcheck/encoders.rs` `check_codecs`) decides what
 the host advertises. Paths are relative to `moonshine-core/src/`.
 
 Advertised codecs and HDR come from encoder and profile probes, not from finding

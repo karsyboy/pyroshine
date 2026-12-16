@@ -17,7 +17,7 @@ use super::SessionShutdownReason;
 use super::backend::SessionBackend;
 use super::state::{SessionManagerInner, SessionView};
 
-/// Session manager over a [`SessionBackend`]; [`SessionManager`] is the
+/// Session manager over a [`SessionBackend`]; [`SessionManager`](super::SessionManager) is the
 /// production instance. Generic so lifecycle tests can substitute subsystems.
 pub(crate) struct SessionCore<B: SessionBackend> {
 	pub(super) inner: Arc<Mutex<SessionManagerInner<B>>>,

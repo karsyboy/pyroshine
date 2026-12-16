@@ -26,7 +26,7 @@ pub(super) enum LoopExit {
 	Stop,
 	/// Rebuild the encoder for a reconfigured epoch.
 	Reconfigure(VideoReconfigureCommand),
-	/// No client received frames for [`DETACHED_ENCODER_RELEASE`]: drop the
+	/// No client received frames for [`DETACHED_ENCODER_RELEASE`](super::demand::DETACHED_ENCODER_RELEASE): drop the
 	/// encoder until the next epoch.
 	Release,
 }

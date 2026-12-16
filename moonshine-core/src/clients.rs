@@ -565,8 +565,9 @@ impl ClientManager {
 		self.register_pin_with_label(id, pin, approval, None)
 	}
 
-	/// [`Self::register_pin`], also recording the operator's name for the
-	/// client, which is stored once (and only if) pairing completes.
+	/// Apply the operator's PIN to the pending request identified by `approval`,
+	/// and record the operator's name for the client, which is stored once (and
+	/// only if) pairing completes.
 	pub(crate) fn register_pin_with_label(
 		&self,
 		id: &str,

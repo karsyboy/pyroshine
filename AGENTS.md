@@ -43,7 +43,8 @@ Related repositories:
 ## Repository map
 
 Rows use paths under `moonshine-core/src/` unless marked as root.
-`docs/ARCHITECTURE.md` shows how they fit together.
+`docs/ARCHITECTURE.md` shows how they fit together. The parts of a large
+`foo.rs` live in `foo/`, one concern per file with its tests beside it.
 
 | Area | Responsibility |
 | --- | --- |
@@ -104,7 +105,7 @@ Other areas:
 | Capture backends and the frame contract | `docs/CAPTURE_BACKENDS.md` |
 | Capture, cursor, focus, Steam surfaces and input | `docs/COMPOSITOR.md` |
 | Admission, encoders, completion and transport | `docs/PIPELINE_OPTIMIZATION.md` |
-| GPU and driver support, capability probing | `docs/GPU_COMPATIBILITY.md`, `gpu.rs`, `healthcheck.rs` (`check_codecs`) |
+| GPU and driver support, capability probing | `docs/GPU_COMPATIBILITY.md`, `gpu.rs`, `healthcheck/encoders.rs` (`check_codecs`) |
 | PyroWave, FEC, pacing, calibration | `docs/PYROWAVE.md`, `docs/PYROWAVE_COMPATIBILITY.md`, `docs/BANDWIDTH_CALIBRATION.md` |
 | HDR, color management, Wine/Proton | `docs/NATIVE_PRESENTATION.md` |
 | Desktop Mode | `docs/DESKTOP_MODE.md` |

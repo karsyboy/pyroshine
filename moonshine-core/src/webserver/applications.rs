@@ -77,7 +77,7 @@ impl Webserver {
 ///
 /// Besides Moonlight's fields, each `<App>` carries one `<PyroshineSource>`
 /// per launcher identity it starts (`steam:892970`; see
-/// [`CatalogSnapshot::launcher_identities`]), so an integration such as
+/// [`CatalogSnapshot::launcher_identities`](crate::app_scanner::catalog::CatalogSnapshot::launcher_identities)), so an integration such as
 /// PyroDeck can find a Steam game by its app ID instead of by title.
 /// Moonlight clients ignore unknown elements. The list is only served to
 /// paired clients, like the titles themselves.

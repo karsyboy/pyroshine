@@ -213,7 +213,7 @@ pub(crate) fn conversion_extent(codec: Codec, width: u32, height: u32) -> Result
 /// `VkBufferImageCopy::bufferOffset` (a multiple of each plane's element
 /// size, at most four bytes) on any queue family.
 ///
-/// [`Self::aligned`] pads rows to a byte alignment for a [`Target::Buffer`]
+/// [`Self::aligned`] pads rows to a byte alignment for a [`Target::Buffer`](super::Target::Buffer)
 /// read in place: there every plane shares the luma row pitch in bytes
 /// (4:2:0) and the chroma plane starts right after the last luma row, which is
 /// how NVENC addresses a registered pitched buffer.
@@ -325,13 +325,13 @@ impl Layout {
 		self.blocks.1 * BLOCK_HEIGHT
 	}
 
-	/// Plane regions for a multi-planar target ([`Target::Image`]); only the
+	/// Plane regions for a multi-planar target ([`Target::Image`](super::Target::Image)); only the
 	/// first [`Self::plane_count`] are used.
 	pub(crate) fn copy_regions(&self) -> [vk::BufferImageCopy; 2] {
 		self.plane_regions([vk::ImageAspectFlags::PLANE_0, vk::ImageAspectFlags::PLANE_1])
 	}
 
-	/// The same regions for per-plane images ([`Target::ExternalPlanes`]).
+	/// The same regions for per-plane images ([`Target::ExternalPlanes`](super::Target::ExternalPlanes)).
 	pub(crate) fn plane_image_regions(&self) -> [vk::BufferImageCopy; 2] {
 		self.plane_regions([vk::ImageAspectFlags::COLOR; 2])
 	}

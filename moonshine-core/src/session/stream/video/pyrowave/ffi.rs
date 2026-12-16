@@ -337,7 +337,7 @@ pub(super) const ERROR_NOT_IMPLEMENTED: ResultCode = -6;
 ///
 /// `source` is the caller's view of the source buffer when the call fails
 /// with anything but `ERROR_GENERIC`. It relies on the completion contract of
-/// the vendored library ([`SOURCE_PATCHES`], documented in `pyrowave.h`):
+/// the vendored library ([`SOURCE_PATCHES`](super::SOURCE_PATCHES), documented in `pyrowave.h`):
 /// a failed scaled encode has flushed and waited for any scaler pass it
 /// queued, so no source read is outstanding, and the readback calls check
 /// their fence wait. `ERROR_GENERIC` from the encode or the first wait means

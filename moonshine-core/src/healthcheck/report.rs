@@ -40,11 +40,11 @@ pub struct GpuDetails {
 	pub driver: String,
 	/// Vulkan Video encode support of the capture device (see `gpu::encode_status`).
 	pub vulkan_video_encode: String,
-	/// Every profile in [`CODEC_PROFILES`] order that was probed.
+	/// Every profile in [`CODEC_PROFILES`](super::codecs::CODEC_PROFILES) order that was probed.
 	pub profiles: Vec<ProfileProbe>,
 }
 
-/// The probe result of one codec profile (a [`CODEC_PROFILES`] bit).
+/// The probe result of one codec profile (a [`CODEC_PROFILES`](super::codecs::CODEC_PROFILES) bit).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProfileProbe {
 	pub bit: u32,
@@ -67,9 +67,9 @@ impl GpuDetails {
 	}
 }
 
-/// GPU capability results produced by [`probe_capabilities`].
+/// GPU capability results produced by [`probe_capabilities`](super::probe_capabilities).
 ///
-/// Unlike [`run_healthcheck`], this only runs the GPU/codec/HDR/DMA-BUF probes
+/// Unlike [`run_healthcheck`](super::run_healthcheck), this only runs the GPU/codec/HDR/DMA-BUF probes
 /// and does not gate startup on the full set of checks, so it can be invoked
 /// even when the full health check is skipped. DMA-BUF support is still
 /// captured because the video pipeline cannot encode without it.

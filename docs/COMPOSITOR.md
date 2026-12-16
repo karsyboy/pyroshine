@@ -131,7 +131,7 @@ distinguished from Smithay's fallback callbacks.
 
 ## Scene and input decisions
 
-`can_direct_scanout_scene()` consumes classified special-window state and cursor
+`direct_scanout_source()` consumes classified special-window state and cursor
 visibility, then checks the actual top visible source. Cursor, Steam overlays,
 notifications, external overlays, dropdowns, decorations, scaling, popup trees,
 and independently visible subsurfaces require composition. An opaque fullscreen
@@ -472,9 +472,9 @@ the scene. See [native HDR](NATIVE_PRESENTATION.md), [PyroWave ownership](PYROWA
 
 ## Foreground application reporting
 
-`focused_window` is the primary application selected by
+`FocusWindows::window` is the primary application selected by
 `pick_primary_focus_and_override` and installed by `apply_focus`. Reporting uses
-that window, independently of `input_focus_window`, `pointer_focus_window`,
+that window, independently of the `input` and `pointer` windows and of the
 overlay, notification and dropdown/override roles. The existing classification,
 Steam focus contract, candidate filtering and ranking remain authoritative.
 XDG popups are tracked separately from primary toplevel windows.

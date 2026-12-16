@@ -179,7 +179,7 @@ pub(super) fn library() -> Result<&'static Va, String> {
 ///
 /// VA-API calls on one display are thread-safe in the drivers this backend
 /// supports (iHD, radeonsi); submissions and buffer mapping are additionally
-/// serialized by [`Shared::lock`].
+/// serialized by [`Shared::lock`](super::readback::Shared::lock).
 pub(super) struct Display {
 	pub(super) va: &'static Va,
 	pub(super) raw: VADisplay,

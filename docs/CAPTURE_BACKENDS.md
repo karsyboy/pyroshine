@@ -12,7 +12,7 @@ Wayland desktop. Both meet the contract below and share encoders and transport. 
 | Responsibility | Owner | Where |
 | --- | --- | --- |
 | Session lifecycle, transitions, teardown order, generations | Session manager, backend-independent | `manager/backend.rs` (`SessionBackend`) |
-| Selecting the backend | Session layer, when it initializes a session | `capture/mod.rs` `CaptureBackend`, `mod.rs` `InitializedSession::new` |
+| Selecting the backend | Session layer, when it initializes a session | `capture/mod.rs` `CaptureBackend`, `session/system.rs` `InitializedSession::new` |
 | Starting it, readiness, startup failure | Backend thread run through `start_capture_thread` | `capture/mod.rs` |
 | Frame production and buffer reuse | Backend, through `CaptureSender` | `capture/admission.rs` |
 | Frame contract | Shared | `capture/frame.rs` (`ExportedFrame`) |

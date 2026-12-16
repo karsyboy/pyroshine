@@ -72,7 +72,7 @@ flowchart LR
 | `src/main.rs` with `cli.rs`, `commands.rs`, `daemon.rs`, `probe.rs`, `services.rs`, `shutdown.rs` | Parse the command line, then run one subcommand or the server: load config, start the application library, run the host probes in a child process, construct services, handle SIGTERM/SIGINT and restarts | Session state |
 | `config.rs` | The configuration stages (see [configuration](#configuration-and-persistent-state)) | Runtime reconfiguration |
 | `app_scanner/` | The application catalog: discover Steam, Lutris, Heroic, Epic Games Launcher, Bottles, Faugus Launcher and desktop-entry applications, follow their changes, keep stable IDs and visibility choices, render box art | Sessions (a launch copies its entry) |
-| `healthcheck.rs`, `gpu.rs` | Probe GPU, Vulkan, DMA-BUF and encoder profiles; verify the capture and encode devices are the same GPU | Encoding |
+| `healthcheck.rs`, `healthcheck/`, `gpu.rs` | Probe GPU, Vulkan, DMA-BUF and encoder profiles; verify the capture and encode devices are the same GPU | Encoding |
 | `discovery.rs` | Advertise `_nvstream._tcp` over mDNS | — |
 | `tls.rs`, `clients.rs`, `state.rs`, `durable.rs` | Server identity, paired-client trust, durable `state.toml` | Session authorization |
 | `webserver/` | GameStream HTTP/HTTPS API: server info, app list, pairing, launch/resume/cancel, PyroWave bandwidth probe | Stream properties |
@@ -81,7 +81,7 @@ flowchart LR
 | `ingress.rs` | Bounded, cancellable tasks for accepted HTTP, HTTPS and RTSP connections | Protocol semantics |
 | `session/manager.rs`, `session/manager/` | The single session's lifecycle, transitions, authorization generations, keys and teardown | Resource creation details |
 | `session/system.rs` (`SystemSession`) | Builds the capture source, application and streams for each transition | Lifecycle decisions |
-| `session/application.rs` | Launch the application in its sandbox: environment, frame limit, pre-launch checks, exit reports | — |
+| `session/application.rs`, `session/application/` | Launch the application in its sandbox: environment, frame limit, pre-launch checks, exit reports | — |
 | `sandbox/` | The bubblewrap sandbox (from upstream Moonshine): bwrap arguments and launch, the init (PID 1), the device helper and task that add the session's pads, the uinput proxy and its Game Mode keyboard/mouse relay to the compositor's seat, the per-sandbox user manager, pre/post commands on the host, profiles; a registry by name for the teardown | Session lifecycle |
 | `session/capture/` | Capture backend selection, start and readiness contract, capabilities, output mode; the shared frame contract (`frame.rs`) and capture admission (`admission.rs`) | Scene, focus, encoding |
 | `session/compositor/` | The isolated capture backend: Wayland/XWayland server, scene, focus, cursor, Steam classification, output, capture and frame export | Codec negotiation, transport |
@@ -124,15 +124,14 @@ the error's data, never its wording.
 
 Upstream Moonshine is one crate with its modules in `src/`; here the server is
 `moonshine-core`. Upstream changes are therefore ported by hand and files need
-not match line by line, but these choices keep a port easy to place:
+not match line by line, with these choices:
 
 - Modules that also exist upstream keep their names and paths below `src/`
-  (`session/manager.rs`, `rtsp.rs`, `session/stream/video/pipeline/`). Parts
-  split out of one live in the directory of the same name.
-- The sandbox, the launcher scanners and the Smithay handlers stay close to
-  upstream's structure. PyroWave, Desktop Mode, the management interface, the
-  session manager and native controllers are this fork's and are organized for
-  themselves.
+  (`session/manager.rs`, `rtsp.rs`, `session/stream/video/pipeline/`), so an
+  upstream change leads to the right module.
+- Inside a module, files follow responsibility, not upstream's layout. The
+  parts of `foo.rs` live in `foo/`, each with one concern and its own tests;
+  `foo.rs` keeps the type that ties them together.
 - Names are not changed for style (see
   [identity and compatibility](../AGENTS.md#identity-and-compatibility)).
 
@@ -326,10 +325,14 @@ thread. It owns:
   `x11_focus.rs`), following Gamescope's Steam focus model;
 - cursor state (`cursor.rs`) and output scaling (`scaling.rs`);
 - native `wp_color_management_v1` surface descriptions and scene color draws
-  (`color_management.rs`, `color_render.rs`);
+  (`color_management.rs`, `color_management/`, `color_render.rs`);
 - input injection into the Smithay seat (`input.rs`);
-- capture eligibility, pacing and frame export (`capture.rs`, `state.rs`) into
+- capture eligibility, pacing and frame export (`capture.rs`, `state/`) into
   the shared capture contract (`session/capture/`).
+
+`state.rs` holds the compositor's state, grouped by owner (pacing, capture
+buffers, focus, XWayland, pen); `state/` has the steps of a capture and
+`handlers/` the Wayland and X11 protocol handlers.
 
 Capture pacing is per client epoch. With fixed pacing (every standard client)
 the refresh timer is the only capture clock: each refresh deadline offers at
