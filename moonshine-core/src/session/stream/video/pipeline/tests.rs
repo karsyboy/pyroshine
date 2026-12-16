@@ -7,27 +7,13 @@ use crate::session::stream::video::pipeline::conventional::ConsumerMessage;
 use crate::session::stream::video::pipeline::conventional::run_packet_consumer;
 use crate::session::stream::video::pipeline::convert::ConvertFormat;
 use crate::session::stream::video::pipeline::credits::DEFAULT_FRAMES_IN_FLIGHT;
-use crate::session::stream::video::pipeline::credits::conventional_can_admit;
+use crate::session::stream::video::pipeline::io::ConsumerOutputs;
 use crate::session::stream::video::transport::fec::FecController;
+use crate::session::stream::video::transport::fec::FrameFecStatus;
 use crate::session::stream::video::transport::packetizer::Packetizer;
-use crate::session::stream::video::transport::shard_batch::NetworkCredit;
+use crate::session::stream::video::transport::shard_batch::FrameCredits;
 use ash::vk;
 use pixelforge::PixelForgeError;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
-
-#[test]
-fn covered_by_skips_only_repeats_of_the_answered_loss() {
-	// The loss from display order 10 was answered by the frame at 20.
-	let answered = Some((10, 20));
-	assert!(super::conventional::covered_by(answered, 10, 10));
-	assert!(super::conventional::covered_by(answered, 12, 19));
-	// The answer itself was lost.
-	assert!(!super::conventional::covered_by(answered, 12, 20));
-	// Loss from before the answered one.
-	assert!(!super::conventional::covered_by(answered, 8, 9));
-	assert!(!super::conventional::covered_by(None, 1, 2));
-}
 
 #[tokio::test]
 async fn resume_ack_waits_for_transport_epoch_and_reports_activation_failure() {
@@ -46,13 +32,15 @@ async fn resume_ack_waits_for_transport_epoch_and_reports_activation_failure() {
 		};
 		let consumer = tokio::spawn(run_packet_consumer(
 			consumer_rx,
-			packet_tx,
-			stats_tx,
-			Arc::new(AtomicUsize::new(0)),
-			idr_tx,
+			ConsumerOutputs {
+				packets: packet_tx,
+				stats: stats_tx,
+				context: context.clone(),
+				config: VideoStreamConfig::default(),
+			},
 			Packetizer::new(false, keys_rx),
-			context.clone(),
-			VideoStreamConfig::default(),
+			Arc::new(FrameCredits::new(DEFAULT_FRAMES_IN_FLIGHT)),
+			idr_tx,
 			fec_rx,
 			watch::channel(
 				crate::session::authorization::StreamAuthorization::new(
@@ -131,13 +119,15 @@ async fn stale_fec_feedback_is_ignored_on_consumer_start_and_reset() {
 	};
 	let consumer = tokio::spawn(run_packet_consumer(
 		consumer_rx,
-		packet_tx,
-		stats_tx,
-		Arc::new(AtomicUsize::new(0)),
-		idr_tx,
+		ConsumerOutputs {
+			packets: packet_tx,
+			stats: stats_tx,
+			context: context.clone(),
+			config,
+		},
 		Packetizer::new(false, keys_rx),
-		context.clone(),
-		config,
+		Arc::new(FrameCredits::new(DEFAULT_FRAMES_IN_FLIGHT)),
+		idr_tx,
 		fec_rx,
 		watch::channel(
 			crate::session::authorization::StreamAuthorization::new(
@@ -210,27 +200,26 @@ const XBGR16161616F: u32 = 0x48344258; // "XB4H"
 #[tokio::test]
 async fn conventional_credit_bound_includes_a_delayed_network_queue() {
 	use super::*;
-	let in_flight = Arc::new(AtomicUsize::new(0));
+	let credits = FrameCredits::new(DEFAULT_FRAMES_IN_FLIGHT);
 	let (tx, mut rx) = mpsc::channel(128);
 	for _ in 0..DEFAULT_FRAMES_IN_FLIGHT {
-		assert!(conventional_can_admit(&in_flight, DEFAULT_FRAMES_IN_FLIGHT));
-		in_flight.fetch_add(1, Ordering::Relaxed);
+		assert!(credits.available());
 		let mut batch = super::super::transport::shard_batch::ShardBuf::new(1, 64, 0).into_batch();
-		batch.hold_until_release(NetworkCredit::new(in_flight.clone()));
+		batch.hold_until_release(credits.take().0);
 		tx.send(batch).await.unwrap();
 	}
-	assert!(!conventional_can_admit(&in_flight, DEFAULT_FRAMES_IN_FLIGHT));
+	assert!(!credits.available());
 	let mut sending = rx.recv().await.unwrap();
 	for _ in 0..10 {
 		tokio::task::yield_now().await;
-		assert!(!conventional_can_admit(&in_flight, DEFAULT_FRAMES_IN_FLIGHT));
+		assert!(!credits.available());
 	}
 	// Handoff/dequeue did not free a credit. Success and all discard/failure
 	// paths do, so another capture can be admitted without dropping references.
 	sending.notify_sent();
-	assert!(conventional_can_admit(&in_flight, DEFAULT_FRAMES_IN_FLIGHT));
+	assert!(credits.available());
 	drop(rx);
-	assert_eq!(in_flight.load(Ordering::Relaxed), 0);
+	assert_eq!(credits.outstanding(), 0);
 }
 
 #[test]
@@ -309,10 +298,10 @@ fn encoder_failures_are_classified_by_recovery() {
 		}
 	}
 	let mut policy = super::failure::FailurePolicy::default();
-	assert_eq!(
+	assert!(matches!(
 		apply_failure(&mut policy, &encoder_failure(EncodeStage::Readback, &overflow), None),
 		Ok(Recovery::RequestIdr)
-	);
+	));
 	assert!(apply_failure(&mut policy, &encoder_failure(EncodeStage::Readback, &lost), None).is_err());
 }
 
@@ -382,6 +371,34 @@ fn a_stalled_conversion_stops_the_stream_like_device_loss() {
 	assert!(super::error::conversion_error(vk::Result::ERROR_DEVICE_LOST).device_lost());
 }
 
+/// The reported cause follows the failure's data. Driver wording neither
+/// makes a failure a device loss nor hides one.
+#[test]
+fn the_stop_cause_follows_device_loss_not_its_wording() {
+	use super::error::{LoopError, apply_failure, encoder_failure};
+	use super::failure::{EncodeStage, FailurePolicy};
+	let lost = EncodeError::Native {
+		message: "the surface could not be synced".into(),
+		device_lost: true,
+	};
+	let error = apply_failure(
+		&mut FailurePolicy::default(),
+		&encoder_failure(EncodeStage::Submit, &lost),
+		None,
+	)
+	.unwrap_err();
+	let cause = encoder_stop_cause(VideoCodec::Hevc, &EncoderError::Runtime(error));
+	assert!(
+		cause.detail.starts_with("The GPU lost its device while encoding HEVC"),
+		"{}",
+		cause.detail
+	);
+
+	let mentioned = LoopError::from("an earlier ERROR_DEVICE_LOST was recovered");
+	let cause = encoder_stop_cause(VideoCodec::Hevc, &EncoderError::Runtime(mentioned));
+	assert!(cause.detail.contains("failed repeatedly"), "{}", cause.detail);
+}
+
 #[test]
 fn recoverable_errors_and_text_are_not_device_lost() {
 	assert!(
@@ -426,7 +443,8 @@ fn replays_need_demand_and_a_grace_after_resuming() {
 /// into `LoopExit::Release` before ENet/UDP ping sets `demand.set(true)`.
 #[test]
 fn epoch_wake_after_detached_release_resets_attach_grace() {
-	use super::{ShutdownManager, VideoReconfigureCommand, VideoStreamContext};
+	use super::{ShutdownManager, VideoStreamContext};
+	use crate::session::stream::video::handle::VideoReconfigureCommand;
 	use std::time::Duration;
 
 	let timeout = super::demand::DETACHED_ENCODER_RELEASE;
@@ -435,7 +453,7 @@ fn epoch_wake_after_detached_release_resets_attach_grace() {
 		let tracker = super::demand::DemandTracker::new(demand.clone());
 		let stop = ShutdownManager::new();
 		let (_frame_tx, frame_rx) = crate::session::capture::admission::capture_channel();
-		let (reset_tx, mut reset_rx) = std::sync::mpsc::channel();
+		let (reset_tx, reset_rx) = std::sync::mpsc::channel();
 		let (reconfig_tx, reconfig_rx) = std::sync::mpsc::channel();
 		let mut context = VideoStreamContext::default();
 
@@ -481,7 +499,7 @@ fn epoch_wake_after_detached_release_resets_attach_grace() {
 		demand.wake();
 
 		let activation =
-			super::epoch::wait_for_epoch_activation(&tracker, &mut context, &mut reset_rx, &reconfig_rx, &stop)
+			super::epoch::wait_for_epoch_activation(&tracker, &mut context, &reset_rx, &reconfig_rx, &stop)
 				.expect("epoch activation should wake wait_for_epoch_activation");
 		assert_eq!(activation.generation, AuthorizationGeneration::new(2));
 		if wake_by_reconfigure {

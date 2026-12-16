@@ -1,8 +1,5 @@
 //! Useful-work credits: how many frames may be in the pipeline at once.
 
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
-
 /// Useful-work credits of the conventional pipeline: frames submitted to the
 /// encoder and not yet transport-complete.
 ///
@@ -84,8 +81,4 @@ pub(super) fn credit_limit(variable: &str, default: usize) -> usize {
 			},
 		},
 	}
-}
-
-pub(super) fn conventional_can_admit(in_flight: &AtomicUsize, limit: usize) -> bool {
-	in_flight.load(Ordering::Relaxed) < limit
 }

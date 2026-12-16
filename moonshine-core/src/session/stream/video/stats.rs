@@ -1,12 +1,9 @@
 //! Per-frame statistics of the video pipeline.
 
-// The UDP bandwidth calibration probe (`crate::calibration`) reuses the
-// production sender so its datagrams leave with the stream's GSO cadence and pacing.
-
 /// Per-frame encoding statistics emitted by the video pipeline.
 ///
 /// Sent via `broadcast` channel, receivable through `SessionManager::bench_stats_receiver()`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct FrameStats {
 	/// Time the frame spent waiting in the compositor's output channel.
 	pub channel_wait: std::time::Duration,

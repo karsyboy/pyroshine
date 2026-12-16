@@ -5,6 +5,7 @@ use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::{StartLatch, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::MediaDemand;
+use crate::session::stream::video::pipeline::EncoderCommands;
 use crate::session::stream::video::pipeline::EncoderTable;
 use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 use async_shutdown::ShutdownManager;
@@ -136,28 +137,31 @@ impl VideoStream {
 		);
 
 		// Spawn pipeline thread — registered now, gated behind the start latch.
-		VideoPipeline::new(
-			frame_rx,
+		VideoPipeline {
 			config,
 			encoder_table,
 			context,
-			keys_rx,
-			packet_tx.clone(),
-			idr_tx.clone(),
-			idr_tx.subscribe(),
-			invalidate_tx.subscribe(),
-			reset_rx,
-			stop.clone(),
-			hdr_metadata_tx,
-			start.waiter(),
-			stats_tx,
-			fec_feedback_rx,
-			reconfigure_rx,
-			demand.clone(),
+			keys: keys_rx,
+			authorization: authorization_rx,
+			frames: frame_rx,
+			commands: EncoderCommands {
+				idr: idr_tx.subscribe(),
+				idr_tx: idr_tx.clone(),
+				invalidate: invalidate_tx.subscribe(),
+				reset: reset_rx,
+				reconfigure: reconfigure_rx,
+				rate: rate_rx,
+				fec_feedback: fec_feedback_rx,
+			},
+			start: start.waiter(),
+			demand: demand.clone(),
+			packets: packet_tx.clone(),
+			hdr_metadata: hdr_metadata_tx,
+			stats: stats_tx,
+			stop,
 			stop_cause,
-			rate_rx,
-			authorization_rx,
-		)
+		}
+		.spawn()
 		.map_err(|()| tracing::error!("Failed to create video pipeline"))?;
 
 		Ok(VideoStreamHandle {

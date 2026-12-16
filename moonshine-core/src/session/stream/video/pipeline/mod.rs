@@ -1,279 +1,231 @@
-//! Video encoding and streaming pipeline.
+//! Video encoding pipeline.
 //!
-//! This module handles video encoding with pixelforge
-//! and packetization for network transmission.
+//! One OS thread per stream turns captured frames into encoded packets. This
+//! module owns that thread and the order of encoder *epochs* on it: an epoch
+//! lasts from an encoder's first frame until a client needs a different one,
+//! nobody has watched for a while, or the session ends. What is common to every
+//! codec lives in its own module (`credits`, `demand`, `epoch`, `overlay`,
+//! `failure`, `error`); what an epoch does with a capture is the codec's:
+//! `conventional` for H.264, HEVC and AV1, `pyrowave` for PyroWave. Each has a
+//! `consumer` that packetizes on a second thread, so the next capture and the
+//! previous frame's packets overlap.
 
 pub(crate) mod backend;
-pub(crate) mod convert;
-pub(crate) mod dmabuf;
-pub(crate) mod encode_caps;
-pub(super) mod failure;
-mod hdr_sei;
-pub(crate) mod nvenc;
-mod padding;
-pub(crate) mod vaapi;
-
-use std::sync::Arc;
-
-use async_shutdown::ShutdownManager;
-use tokio::sync::{broadcast, mpsc, watch};
-
-use crate::session::SessionKeysReceiver;
-use crate::session::capture::frame::HdrModeState;
-use crate::session::lifecycle::{StartWaiter, WorkerGuard};
-use crate::session::manager::SessionShutdownReason;
-
-use crate::session::stream::video::handle::VideoReconfigureCommand;
-use crate::session::stream::video::transport::VideoPacketMessage;
-use crate::session::stream::video::transport::fec::FrameFecStatus;
-use crate::session::stream::video::{FrameStats, VideoCodec, VideoStreamConfig, VideoStreamContext};
-
-pub use backend::{EncoderBackend, EncoderPreference, EncoderTable};
-pub use convert::ConversionQueueMode;
-pub(crate) use dmabuf::KcmpProbe;
-
-use pixelforge::VideoContext;
-
 mod color;
 mod conventional;
+pub(crate) mod convert;
 mod credits;
 mod demand;
+pub(crate) mod dmabuf;
+pub(crate) mod encode_caps;
 mod epoch;
 mod error;
+pub(super) mod failure;
+mod hdr_sei;
+mod io;
+pub(crate) mod nvenc;
 mod overlay;
+mod padding;
 mod pyrowave;
+mod recovery;
 mod setup;
+#[cfg(test)]
+mod tests;
+pub(crate) mod vaapi;
 mod worker;
 
-use self::demand::{DETACHED_ENCODER_RELEASE, DemandTracker, PAUSED_WAKE_BOUND};
-pub(crate) use self::epoch::EpochActivation;
-use self::epoch::LoopExit;
-use self::error::{EncoderError, encoder_stop_cause};
+use std::sync::Arc;
+use std::time::Duration;
 
-pub(crate) struct VideoPipeline {}
+use async_shutdown::ShutdownManager;
+use pixelforge::VideoContext;
+use tokio::sync::{broadcast, mpsc, watch};
+
+use self::demand::{DETACHED_ENCODER_RELEASE, DemandTracker, PAUSED_WAKE_BOUND};
+use self::epoch::{LoopExit, wait_for_epoch_activation};
+use self::error::{EncoderError, encoder_stop_cause};
+use self::io::PipelineIo;
+use crate::session::capture::admission::CaptureReceiver;
+use crate::session::capture::frame::HdrModeState;
+use crate::session::failure::StopCauseSlot;
+use crate::session::lifecycle::{StartWaiter, WorkerGuard};
+use crate::session::manager::SessionShutdownReason;
+use crate::session::stream::MediaDemand;
+use crate::session::stream::video::transport::VideoPacketMessage;
+use crate::session::stream::video::transport::packetizer::fec_thread_pool;
+use crate::session::stream::video::{FrameStats, VideoCodec, VideoStreamConfig, VideoStreamContext};
+use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
+
+pub use self::backend::{EncoderBackend, EncoderPreference, EncoderTable};
+pub use self::convert::ConversionQueueMode;
+pub(crate) use self::dmabuf::KcmpProbe;
+pub(crate) use self::epoch::EpochActivation;
+pub(crate) use self::io::EncoderCommands;
+
+/// Longest wait for the compositor's render of a composited capture
+/// (`ExportedFrame::wait_ready`): it bounds a GPU that stopped, like the
+/// converter's own waits.
+const RENDER_READY_BOUND: Duration = Duration::from_secs(5);
+
+/// Everything a stream's encoding thread is started with.
+pub(crate) struct VideoPipeline {
+	pub config: VideoStreamConfig,
+	/// The startup probe's backend for each profile; may be empty.
+	pub encoder_table: EncoderTable,
+	pub context: VideoStreamContext,
+	pub keys: SessionKeysReceiver,
+	/// Frames for a browser's generation are handed over encoded instead of
+	/// packetized (see `session::browser`).
+	pub authorization: AuthorizationReceiver,
+	pub frames: CaptureReceiver,
+	pub commands: EncoderCommands,
+	/// Nothing is encoded before the client's `StartB` opens it.
+	pub start: StartWaiter,
+	pub demand: MediaDemand,
+	pub packets: mpsc::Sender<VideoPacketMessage>,
+	pub hdr_metadata: watch::Sender<HdrModeState>,
+	pub stats: broadcast::Sender<FrameStats>,
+	pub stop: ShutdownManager<SessionShutdownReason>,
+	/// Receives the failure that ends the stream.
+	pub stop_cause: StopCauseSlot,
+}
 
 impl VideoPipeline {
-	#[allow(clippy::too_many_arguments)]
-	pub fn new(
-		frame_rx: crate::session::capture::admission::CaptureReceiver,
-		config: VideoStreamConfig,
-		encoder_table: EncoderTable,
-		context: VideoStreamContext,
-		keys_rx: SessionKeysReceiver,
-		packet_tx: mpsc::Sender<VideoPacketMessage>,
-		idr_tx: broadcast::Sender<()>,
-		idr_frame_request_rx: broadcast::Receiver<()>,
-		invalidate_request_rx: broadcast::Receiver<(u32, u32)>,
-		reset_request_rx: std::sync::mpsc::Receiver<EpochActivation>,
-		stop_session_manager: ShutdownManager<SessionShutdownReason>,
-		hdr_metadata_tx: watch::Sender<HdrModeState>,
-		start: StartWaiter,
-		stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
-		fec_feedback_rx: watch::Receiver<FrameFecStatus>,
-		reconfigure_rx: std::sync::mpsc::Receiver<VideoReconfigureCommand>,
-		demand: crate::session::stream::MediaDemand,
-		stop_cause: crate::session::failure::StopCauseSlot,
-		rate_rx: super::rate::RateReceiver,
-		authorization_rx: crate::session::AuthorizationReceiver,
-	) -> Result<Self, ()> {
+	/// Start the encoding thread. It ends with the session; a thread that ends
+	/// on its own stops the session.
+	pub fn spawn(self) -> Result<(), ()> {
 		tracing::debug!("Initializing video pipeline.");
-
-		let capture_context = frame_rx.context().map_err(|error| {
+		let capture_context = self.frames.context().map_err(|error| {
 			tracing::error!(%error, "Cannot start video pipeline");
 		})?;
-		let fec_pool = super::transport::packetizer::fec_thread_pool(config.fec_threads);
-		let inner = VideoPipelineInner {
-			rate_rx,
-			capture_context,
-			config,
-			encoder_table,
-			context,
-			keys_rx,
-			fec_feedback_rx,
-			demand: DemandTracker::new(demand),
-			fec_pool,
-			stop_cause,
-			authorization_rx,
-		};
-
-		// Capture the main (multi-threaded) runtime handle so the OS-threaded
-		// encoding loop can spawn the async packet consumer as a task on it. `new`
-		// is called from within the session runtime, so `current()` is valid here.
+		let fec_pool = fec_thread_pool(self.config.fec_threads);
+		// Called from within the session runtime, which the encoding thread
+		// spawns its packet consumers on.
 		let runtime = tokio::runtime::Handle::current();
 
 		// Registered before the thread exists: a stop before `StartB`, or a
 		// failed spawn, is still accounted for by the session's completion.
-		let worker = WorkerGuard::register(&stop_session_manager, SessionShutdownReason::VideoEncoderStopped)?;
+		let worker = WorkerGuard::register(&self.stop, SessionShutdownReason::VideoEncoderStopped)?;
 		// The encoder sleeps while no client receives frames; a stop must end
 		// that sleep at once.
 		runtime.spawn({
-			let demand = inner.demand.demand.clone();
-			let stop = stop_session_manager.clone();
+			let demand = self.demand.clone();
+			let stop = self.stop.clone();
 			async move {
 				stop.wait_shutdown_triggered().await;
 				demand.wake();
 			}
 		});
+		let inner = VideoPipelineInner {
+			capture_context,
+			config: self.config,
+			encoder_table: self.encoder_table,
+			context: self.context,
+			keys_rx: self.keys,
+			demand: DemandTracker::new(self.demand),
+			fec_pool,
+			stop_cause: self.stop_cause,
+			authorization_rx: self.authorization,
+		};
+		let io = PipelineIo {
+			runtime,
+			frames: self.frames,
+			commands: self.commands,
+			packets: self.packets,
+			hdr_metadata: self.hdr_metadata,
+			stats: self.stats,
+			stop: self.stop,
+		};
+		let start = self.start;
 		std::thread::Builder::new()
 			.name("video-pipeline".to_string())
 			.spawn(move || {
 				// Dropped after `run` has released the encoder, imports and every
 				// received frame's source lease.
 				let _worker = worker;
-				inner.run(
-					runtime,
-					frame_rx,
-					packet_tx,
-					idr_tx,
-					idr_frame_request_rx,
-					invalidate_request_rx,
-					reset_request_rx,
-					stop_session_manager,
-					hdr_metadata_tx,
-					start,
-					stats_tx,
-					reconfigure_rx,
-				);
+				inner.run(io, start);
 			})
 			.map_err(|e| tracing::error!("Failed to start video pipeline thread: {e}"))?;
-
-		Ok(Self {})
+		Ok(())
 	}
 }
 
 struct VideoPipelineInner {
-	rate_rx: super::rate::RateReceiver,
 	capture_context: VideoContext,
 	config: VideoStreamConfig,
-	/// The startup probe's backend for each profile; may be empty.
 	encoder_table: EncoderTable,
+	/// The stream as the current epoch negotiated it.
 	context: VideoStreamContext,
 	keys_rx: SessionKeysReceiver,
-	fec_feedback_rx: watch::Receiver<FrameFecStatus>,
 	demand: DemandTracker,
 	/// FEC thread pool shared by this stream's encoder epochs; its threads end
 	/// with the stream.
 	fec_pool: Option<Arc<rayon::ThreadPool>>,
-	/// Receives the failure that ends the stream.
-	stop_cause: crate::session::failure::StopCauseSlot,
-	/// The current authorization: frames for a browser's generation are handed over encoded
-	/// instead of packetized (see `session::browser`).
-	authorization_rx: crate::session::AuthorizationReceiver,
+	stop_cause: StopCauseSlot,
+	authorization_rx: AuthorizationReceiver,
 }
 
-/// Longest wait for the compositor's render of a composited capture
-/// (`ExportedFrame::wait_ready`): it bounds a GPU that stopped, like the
-/// converter's own waits.
-const RENDER_READY_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
-
 impl VideoPipelineInner {
-	#[allow(clippy::too_many_arguments)]
-	fn run(
-		mut self,
-		runtime: tokio::runtime::Handle,
-		frame_rx: crate::session::capture::admission::CaptureReceiver,
-		packet_tx: mpsc::Sender<VideoPacketMessage>,
-		idr_tx: broadcast::Sender<()>,
-		mut idr_frame_request_rx: broadcast::Receiver<()>,
-		mut invalidate_request_rx: broadcast::Receiver<(u32, u32)>,
-		mut reset_request_rx: std::sync::mpsc::Receiver<EpochActivation>,
-		stop_session_manager: ShutdownManager<SessionShutdownReason>,
-		hdr_metadata_tx: watch::Sender<HdrModeState>,
-		start: StartWaiter,
-		stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
-		reconfigure_rx: std::sync::mpsc::Receiver<VideoReconfigureCommand>,
-	) {
+	fn run(mut self, mut io: PipelineIo, start: StartWaiter) {
 		tracing::debug!("Starting video pipeline.");
+		if self.wait_for_start(&io, &start) {
+			self.run_epochs(&mut io);
+		}
+		tracing::debug!("Video pipeline stopped.");
+	}
 
-		// Encoding waits for `StartB`, but reconnect commands must not: a client
-		// can complete PLAY and disappear before sending it. Nothing has been
-		// produced yet, so a reset or reconfiguration only records the context
-		// and activates the transport epoch for its generation.
+	/// Wait for `StartB`; false when the stream ends first.
+	///
+	/// Encoding waits for it, but reconnect commands must not: a client can
+	/// complete PLAY and disappear before sending it. Nothing has been produced
+	/// yet, so a reset or reconfiguration only records the context and activates
+	/// the transport epoch for its generation.
+	fn wait_for_start(&mut self, io: &PipelineIo, start: &StartWaiter) -> bool {
 		loop {
 			let wakes = self.demand.wakes();
-			if stop_session_manager.is_shutdown_triggered() {
+			if io.stop.is_shutdown_triggered() {
 				tracing::debug!("Video pipeline stopped before start signal.");
-				return;
+				return false;
 			}
 			if start.is_open() {
-				break;
+				return true;
 			}
 			let mut activations = Vec::new();
-			while let Ok(command) = reconfigure_rx.try_recv() {
+			while let Ok(command) = io.commands.reconfigure.try_recv() {
 				self.context = command.context;
 				activations.push(EpochActivation {
 					generation: command.generation,
 					applied: command.applied,
 				});
 			}
-			activations.extend(std::iter::from_fn(|| reset_request_rx.try_recv().ok()));
+			activations.extend(std::iter::from_fn(|| io.commands.reset.try_recv().ok()));
 			for activation in activations {
-				if let Err(error) = self.activate_reconfigured_epoch(&runtime, &packet_tx, Some(activation)) {
+				if let Err(error) = self.activate_reconfigured_epoch(io, Some(activation)) {
 					tracing::error!(%error, "Video epoch activation before start failed");
-					return;
+					return false;
 				}
 			}
 			// StartB, reconfiguration, reset and stop all wake this.
 			self.demand.demand.wait_for_wake(wakes, PAUSED_WAKE_BOUND);
 		}
+	}
 
-		let mut pending_applied: Option<EpochActivation> = None;
+	/// Run encoder epochs until the session stops or encoding fails.
+	fn run_epochs(&mut self, io: &mut PipelineIo) {
+		let mut pending: Option<EpochActivation> = None;
 		loop {
-			if stop_session_manager.is_shutdown_triggered() {
-				if let Some(activation) = pending_applied.take() {
+			if io.stop.is_shutdown_triggered() {
+				if let Some(activation) = pending.take() {
 					let _ = activation.applied.send(Err(()));
 				}
-				break;
+				return;
 			}
-			frame_rx.reset();
+			io.frames.reset();
 			self.demand.reset_attach_grace();
-			let result = if self.context.format.codec == VideoCodec::PyroWave {
-				self.run_pyrowave_encoding_loop(
-					&frame_rx,
-					packet_tx.clone(),
-					&mut idr_frame_request_rx,
-					&mut invalidate_request_rx,
-					&mut reset_request_rx,
-					&reconfigure_rx,
-					stop_session_manager.clone(),
-					hdr_metadata_tx.clone(),
-					stats_tx.clone(),
-					pending_applied.take(),
-					&runtime,
-				)
-				.map_err(EncoderError::Runtime)
-			} else {
-				match self.create_encoder().map_err(EncoderError::Setup).and_then(|setup| {
-					let converter = self.create_converter(&setup)?;
-					Ok((setup.encoder, converter))
-				}) {
-					Ok((encoder, converter)) => self
-						.run_encoding_loop(
-							&runtime,
-							&frame_rx,
-							self.capture_context.clone(),
-							encoder,
-							converter,
-							packet_tx.clone(),
-							idr_tx.clone(),
-							&mut idr_frame_request_rx,
-							&mut invalidate_request_rx,
-							&mut reset_request_rx,
-							&reconfigure_rx,
-							stop_session_manager.clone(),
-							hdr_metadata_tx.clone(),
-							stats_tx.clone(),
-							pending_applied.take(),
-						)
-						.map_err(EncoderError::Runtime),
-					Err(error) => Err(error),
-				}
-			};
-
-			match result {
+			match self.run_epoch(io, &mut pending) {
 				Ok(LoopExit::Reconfigure(command)) => {
 					self.context = command.context;
-					pending_applied = Some(EpochActivation {
+					pending = Some(EpochActivation {
 						generation: command.generation,
 						applied: command.applied,
 					});
@@ -284,32 +236,46 @@ impl VideoPipelineInner {
 						"Released the video encoder while no client is attached"
 					);
 					// The next epoch (reset or reconfiguration) builds a new one.
-					let Some(activation) =
-						self.wait_for_next_epoch(&mut reset_request_rx, &reconfigure_rx, &stop_session_manager)
-					else {
-						break;
-					};
-					pending_applied = Some(activation);
+					pending = wait_for_epoch_activation(
+						&self.demand,
+						&mut self.context,
+						&io.commands.reset,
+						&io.commands.reconfigure,
+						&io.stop,
+					);
+					if pending.is_none() {
+						return;
+					}
 				},
-				Ok(LoopExit::Stop) => break,
+				Ok(LoopExit::Stop) => return,
 				Err(error) => {
-					if let Some(activation) = pending_applied.take() {
+					if let Some(activation) = pending.take() {
 						let _ = activation.applied.send(Err(()));
 					}
 					tracing::error!(%error, "Video encoding loop failed");
 					// Recorded before this thread's worker guard stops the session.
-					if !stop_session_manager.is_shutdown_triggered() {
+					if !io.stop.is_shutdown_triggered() {
 						self.stop_cause
 							.record(encoder_stop_cause(self.context.format.codec, &error));
 					}
-					break;
+					return;
 				},
 			}
 		}
+	}
 
-		tracing::debug!("Video pipeline stopped.");
+	/// Build the encoder for the current context and run it. `pending` is taken
+	/// once there is an encoder to activate it for, so a failed setup leaves it
+	/// to the caller to refuse.
+	fn run_epoch(&self, io: &mut PipelineIo, pending: &mut Option<EpochActivation>) -> Result<LoopExit, EncoderError> {
+		if self.context.format.codec == VideoCodec::PyroWave {
+			return self
+				.run_pyrowave_encoding_loop(io, pending.take())
+				.map_err(EncoderError::Runtime);
+		}
+		let setup = self.create_encoder().map_err(EncoderError::Setup)?;
+		let converter = self.create_converter(&setup)?;
+		self.run_encoding_loop(io, setup.encoder, converter, pending.take())
+			.map_err(EncoderError::Runtime)
 	}
 }
-
-#[cfg(test)]
-mod tests;

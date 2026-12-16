@@ -1,0 +1,83 @@
+//! What the encoding thread exchanges with the rest of the stream.
+//!
+//! One [`PipelineIo`] lives as long as the encoding thread; every encoder
+//! epoch borrows it.
+
+use async_shutdown::ShutdownManager;
+use tokio::sync::{broadcast, mpsc, watch};
+
+use super::EpochActivation;
+use crate::session::capture::admission::CaptureReceiver;
+use crate::session::capture::frame::HdrModeState;
+use crate::session::manager::SessionShutdownReason;
+use crate::session::stream::video::handle::VideoReconfigureCommand;
+use crate::session::stream::video::rate::RateReceiver;
+use crate::session::stream::video::transport::VideoPacketMessage;
+use crate::session::stream::video::transport::fec::FrameFecStatus;
+use crate::session::stream::video::{FrameStats, VideoStreamConfig, VideoStreamContext};
+
+/// What the client and the session manager ask of the encoder.
+pub(crate) struct EncoderCommands {
+	/// Key frame requests. The packet consumer adds its own when a frame the
+	/// encoder predicts from cannot be sent.
+	pub idr: broadcast::Receiver<()>,
+	pub idr_tx: broadcast::Sender<()>,
+	/// Inclusive client frame ranges that could not be decoded.
+	pub invalidate: broadcast::Receiver<(u32, u32)>,
+	/// Epochs that keep the encoder.
+	pub reset: std::sync::mpsc::Receiver<EpochActivation>,
+	/// Epochs that need a new encoder.
+	pub reconfigure: std::sync::mpsc::Receiver<VideoReconfigureCommand>,
+	pub rate: RateReceiver,
+	pub fec_feedback: watch::Receiver<FrameFecStatus>,
+}
+
+pub(super) struct PipelineIo {
+	pub(super) runtime: tokio::runtime::Handle,
+	pub(super) frames: CaptureReceiver,
+	pub(super) commands: EncoderCommands,
+	pub(super) packets: mpsc::Sender<VideoPacketMessage>,
+	pub(super) hdr_metadata: watch::Sender<HdrModeState>,
+	pub(super) stats: broadcast::Sender<FrameStats>,
+	pub(super) stop: ShutdownManager<SessionShutdownReason>,
+}
+
+/// What a packet consumer needs besides its message channel and packetizer.
+pub(super) struct ConsumerOutputs {
+	pub(super) packets: mpsc::Sender<VideoPacketMessage>,
+	pub(super) stats: broadcast::Sender<FrameStats>,
+	pub(super) context: VideoStreamContext,
+	pub(super) config: VideoStreamConfig,
+}
+
+impl ConsumerOutputs {
+	/// Hand a message to the packet sender; false once it is gone, which means
+	/// the session is ending.
+	pub(super) async fn send(&self, message: VideoPacketMessage) -> bool {
+		self.packets.send(message).await.is_ok()
+	}
+
+	/// Messages waiting for the packet sender.
+	pub(super) fn queued(&self) -> usize {
+		self.packets.max_capacity() - self.packets.capacity()
+	}
+
+	/// Activate the next client epoch behind every batch of the previous one,
+	/// and acknowledge it to the session manager.
+	pub(super) async fn begin_epoch(&self, activation: EpochActivation) -> Result<(), &'static str> {
+		let EpochActivation { generation, applied } = activation;
+		let (ready, waiting) = tokio::sync::oneshot::channel();
+		let begin = VideoPacketMessage::BeginEpoch {
+			context: self.context.clone(),
+			generation,
+			ready,
+		};
+		if !self.send(begin).await {
+			let _ = applied.send(Err(()));
+			return Err("video packet channel closed");
+		}
+		let result = waiting.await.map_err(|_| ());
+		let _ = applied.send(result);
+		result.map_err(|()| "video epoch activation cancelled")
+	}
+}

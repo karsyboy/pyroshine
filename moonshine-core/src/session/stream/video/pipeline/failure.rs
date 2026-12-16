@@ -60,6 +60,9 @@ pub(crate) struct EncodeFailure {
 	pub recovery: Recovery,
 	pub source: SourceAccess,
 	pub message: String,
+	/// The GPU device is gone or stopped making progress, so no encoder on it
+	/// can continue. Kept apart from `message`, whose wording is the driver's.
+	pub device_lost: bool,
 }
 
 impl EncodeFailure {
@@ -74,7 +77,14 @@ impl EncodeFailure {
 			recovery,
 			source,
 			message: message.into(),
+			device_lost: false,
 		}
+	}
+
+	/// Record whether the failure was the loss of the GPU device.
+	pub(crate) fn with_device_lost(mut self, device_lost: bool) -> Self {
+		self.device_lost = device_lost;
+		self
 	}
 
 	/// Whether the compositor may reuse the source buffer's content.

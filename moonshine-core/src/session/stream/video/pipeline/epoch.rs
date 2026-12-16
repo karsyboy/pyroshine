@@ -7,10 +7,10 @@ use crate::session::stream::video::VideoStreamContext;
 use crate::session::stream::video::handle::VideoReconfigureCommand;
 use crate::session::stream::video::transport::VideoPacketMessage;
 use async_shutdown::ShutdownManager;
-use tokio::sync::mpsc;
 
 use super::VideoPipelineInner;
 use super::demand::{DemandTracker, PAUSED_WAKE_BOUND};
+use super::io::PipelineIo;
 
 /// A request to activate the next client epoch: the authorization generation
 /// it is for and the acknowledgment the session manager awaits. The packet
@@ -38,16 +38,16 @@ pub(super) enum LoopExit {
 pub(super) fn wait_for_epoch_activation(
 	demand: &DemandTracker,
 	context: &mut VideoStreamContext,
-	reset_request_rx: &mut std::sync::mpsc::Receiver<EpochActivation>,
-	reconfigure_rx: &std::sync::mpsc::Receiver<VideoReconfigureCommand>,
-	stop_session_manager: &ShutdownManager<SessionShutdownReason>,
+	reset: &std::sync::mpsc::Receiver<EpochActivation>,
+	reconfigure: &std::sync::mpsc::Receiver<VideoReconfigureCommand>,
+	stop: &ShutdownManager<SessionShutdownReason>,
 ) -> Option<EpochActivation> {
 	loop {
 		let wakes = demand.wakes();
-		if stop_session_manager.is_shutdown_triggered() {
+		if stop.is_shutdown_triggered() {
 			return None;
 		}
-		if let Ok(command) = reconfigure_rx.try_recv() {
+		if let Ok(command) = reconfigure.try_recv() {
 			*context = command.context;
 			demand.reset_attach_grace();
 			return Some(EpochActivation {
@@ -55,7 +55,7 @@ pub(super) fn wait_for_epoch_activation(
 				applied: command.applied,
 			});
 		}
-		if let Ok(activation) = reset_request_rx.try_recv() {
+		if let Ok(activation) = reset.try_recv() {
 			demand.reset_attach_grace();
 			return Some(activation);
 		}
@@ -64,43 +64,26 @@ pub(super) fn wait_for_epoch_activation(
 }
 
 impl VideoPipelineInner {
-	/// After a [`LoopExit::Release`], sleep until a client's epoch arrives (a
-	/// reset keeps the context, a reconfiguration replaces it) and return its
-	/// activation for the rebuilt encoder; `None` when the session stops.
-	pub(super) fn wait_for_next_epoch(
-		&mut self,
-		reset_request_rx: &mut std::sync::mpsc::Receiver<EpochActivation>,
-		reconfigure_rx: &std::sync::mpsc::Receiver<VideoReconfigureCommand>,
-		stop_session_manager: &ShutdownManager<SessionShutdownReason>,
-	) -> Option<EpochActivation> {
-		wait_for_epoch_activation(
-			&self.demand,
-			&mut self.context,
-			reset_request_rx,
-			reconfigure_rx,
-			stop_session_manager,
-		)
-	}
-
+	/// Activate the transport epoch of `activation` for the current context,
+	/// and acknowledge it to the session manager.
 	pub(super) fn activate_reconfigured_epoch(
 		&self,
-		runtime: &tokio::runtime::Handle,
-		packet_tx: &mpsc::Sender<VideoPacketMessage>,
+		io: &PipelineIo,
 		activation: Option<EpochActivation>,
 	) -> Result<(), String> {
 		let Some(EpochActivation { generation, applied }) = activation else {
 			return Ok(());
 		};
-		self.rate_rx.activate(generation);
+		io.commands.rate.activate(generation);
 		let (ready, waiting) = tokio::sync::oneshot::channel();
-		packet_tx
+		io.packets
 			.blocking_send(VideoPacketMessage::BeginEpoch {
 				context: self.context.clone(),
 				generation,
 				ready,
 			})
 			.map_err(|_| "video packet channel closed during reconfiguration".to_string())?;
-		if runtime.block_on(waiting).is_err() {
+		if io.runtime.block_on(waiting).is_err() {
 			let _ = applied.send(Err(()));
 			return Err("video packet handler stopped during reconfiguration".to_string());
 		}

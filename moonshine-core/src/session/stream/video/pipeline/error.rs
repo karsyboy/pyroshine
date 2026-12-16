@@ -38,6 +38,7 @@ pub(super) fn encoder_failure(stage: EncodeStage, error: &EncodeError) -> Encode
 	};
 	// The source was released after its (synchronous) conversion completed.
 	EncodeFailure::new(stage, recovery, SourceAccess::Completed, error.to_string())
+		.with_device_lost(error.device_lost())
 }
 
 /// Apply a frame failure: release the source only if no GPU work can still
@@ -46,15 +47,55 @@ pub(super) fn apply_failure(
 	policy: &mut FailurePolicy,
 	failure: &EncodeFailure,
 	consumed: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<Recovery, String> {
+) -> Result<Recovery, LoopError> {
 	if failure.releases_source()
 		&& let Some(consumed) = consumed
 	{
 		consumed.store(true, Ordering::Release);
 	}
 	match policy.record(failure, std::time::Instant::now()) {
-		Recovery::Terminal => Err(failure.to_string()),
+		Recovery::Terminal => Err(LoopError {
+			message: failure.to_string(),
+			device_lost: failure.device_lost,
+		}),
 		recovery => Ok(recovery),
+	}
+}
+
+/// A failure that ends an encoding loop, and with it the stream.
+#[derive(Debug)]
+pub(super) struct LoopError {
+	pub(super) message: String,
+	pub(super) device_lost: bool,
+}
+
+impl From<String> for LoopError {
+	fn from(message: String) -> Self {
+		Self {
+			message,
+			device_lost: false,
+		}
+	}
+}
+
+impl From<&str> for LoopError {
+	fn from(message: &str) -> Self {
+		message.to_string().into()
+	}
+}
+
+impl From<EncodeError> for LoopError {
+	fn from(error: EncodeError) -> Self {
+		Self {
+			message: error.to_string(),
+			device_lost: error.device_lost(),
+		}
+	}
+}
+
+impl std::fmt::Display for LoopError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.message)
 	}
 }
 
@@ -67,7 +108,7 @@ pub(super) enum EncoderError {
 	/// stream would show corrupted colors.
 	ColorConversion(convert::SelfCheckFailure),
 	/// Encoding failed permanently (device loss or a futile failure streak).
-	Runtime(String),
+	Runtime(LoopError),
 }
 
 impl std::fmt::Display for EncoderError {
@@ -75,7 +116,7 @@ impl std::fmt::Display for EncoderError {
 		match self {
 			Self::Setup(error) => write!(f, "encoder setup failed: {error}"),
 			Self::ColorConversion(failure) => failure.fmt(f),
-			Self::Runtime(error) => f.write_str(error),
+			Self::Runtime(error) => error.fmt(f),
 		}
 	}
 }
@@ -104,7 +145,7 @@ pub(super) fn encoder_stop_cause(codec: VideoCodec, error: &EncoderError) -> cra
 			 the codec profiles this GPU passed at startup."
 				.to_string(),
 		),
-		EncoderError::Runtime(error) if error.contains("ERROR_DEVICE_LOST") || error.contains("device lost") => (
+		EncoderError::Runtime(error) if error.device_lost => (
 			format!("The GPU lost its device while encoding {codec}: {error}."),
 			"The GPU driver reset or hung. Check the kernel log (journalctl -k -e) for GPU errors; \
 			 a driver update or lower load (resolution, frame rate) can help."

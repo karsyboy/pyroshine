@@ -1,27 +1,46 @@
 //! Periodic latency summary of the conventional pipeline.
 
-/// A single frame's latency breakdown for periodic summary reporting.
-pub(super) struct LatencySample {
-	pub(super) channel_wait: std::time::Duration,
-	pub(super) import: std::time::Duration,
-	pub(super) convert: std::time::Duration,
-	pub(super) submit: std::time::Duration,
-	pub(super) consumer_queue: std::time::Duration,
-	pub(super) encode_wait: std::time::Duration,
-	pub(super) packetize: std::time::Duration,
-	pub(super) send: std::time::Duration,
-	pub(super) total: std::time::Duration,
-	pub(super) encoded_bytes: usize,
-	pub(super) wire_bytes: usize,
-	pub(super) packet_count: usize,
-	pub(super) is_key_frame: bool,
+use std::time::{Duration, Instant};
+
+use crate::session::stream::video::FrameStats;
+
+const SUMMARY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Collects frames for a summary every [`SUMMARY_INTERVAL`] (`log_stats` only).
+pub(super) struct LatencySummary {
+	enabled: bool,
+	frames: Vec<FrameStats>,
+	since: Instant,
+}
+
+impl LatencySummary {
+	pub(super) fn new(enabled: bool) -> Self {
+		Self {
+			enabled,
+			frames: Vec::with_capacity(if enabled { 512 } else { 0 }),
+			since: Instant::now(),
+		}
+	}
+
+	pub(super) fn record(&mut self, stats: &FrameStats) {
+		if !self.enabled {
+			return;
+		}
+		self.frames.push(stats.clone());
+		let elapsed = self.since.elapsed();
+		if elapsed >= SUMMARY_INTERVAL {
+			log_latency_summary(&self.frames, elapsed);
+			self.frames.clear();
+			self.since = Instant::now();
+		}
+	}
 }
 
 /// Log a summary of latency statistics over a batch of samples.
 ///
 /// `elapsed` is the wall-clock time the batch was collected over, used to
 /// derive throughput (fps, bitrate).
-pub(super) fn log_latency_summary(samples: &[LatencySample], elapsed: std::time::Duration) {
+fn log_latency_summary(samples: &[FrameStats], elapsed: Duration) {
 	let n = samples.len();
 	if n == 0 {
 		return;
