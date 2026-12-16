@@ -37,7 +37,7 @@ mod watcher;
 
 use self::capture_loop::{CaptureIo, run};
 pub use self::config::DesktopConfig;
-pub(crate) use self::config::{Consent, DesktopReady, PortalCaptureConfig};
+pub(crate) use self::config::{Consent, DesktopReady, DesktopVideoCapabilities, PortalCaptureConfig};
 #[cfg(test)]
 pub(crate) use self::connection::Connection;
 use self::failure::{FailureSlot, capture_failure};
@@ -54,9 +54,22 @@ struct Live {
 	size: Mutex<(u32, u32)>,
 	/// How the stream presents the output, for input mapping.
 	view: Arc<input::StreamView>,
-	mode: Mutex<crate::desktop::Mode>,
+	takeover: Mutex<Takeover>,
 	changes: calloop::channel::Sender<ModeChange>,
 	diagnostics: Mutex<Option<metrics::CaptureReport>>,
+}
+
+/// A matching output mode is not a no-op until the guard has committed it.
+#[derive(Debug, Clone, Copy)]
+struct Takeover {
+	mode: crate::desktop::Mode,
+	committed: bool,
+}
+
+impl Takeover {
+	fn needs_apply(self, mode: crate::desktop::Mode) -> bool {
+		!self.committed || self.mode != mode
+	}
 }
 
 #[derive(Debug)]
@@ -118,10 +131,13 @@ impl PortalCapture {
 		let live = Arc::new(Live {
 			size: Mutex::new((0, 0)),
 			view: Arc::default(),
-			mode: Mutex::new(crate::desktop::Mode {
-				width: config.resolution.0,
-				height: config.resolution.1,
-				refresh_millihertz: config.refresh_rate.saturating_mul(1000),
+			takeover: Mutex::new(Takeover {
+				mode: crate::desktop::Mode {
+					width: config.resolution.0,
+					height: config.resolution.1,
+					refresh_millihertz: config.refresh_rate.saturating_mul(1000),
+				},
+				committed: false,
 			}),
 			changes,
 			diagnostics: Mutex::new(None),
@@ -189,7 +205,15 @@ impl LaunchedPortal {
 			height: mode.height,
 			refresh_millihertz: mode.refresh_rate.saturating_mul(1000),
 		};
-		if *self.live.mode.lock().unwrap_or_else(|e| e.into_inner()) == mode {
+		// Set the negotiated input mapping even for a same-mode PLAY.
+		self.live.view.set(mode.width, mode.height, self.fit);
+		if !self
+			.live
+			.takeover
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.needs_apply(mode)
+		{
 			return Ok(false);
 		}
 		let (done, waiting) = tokio::sync::oneshot::channel();
@@ -232,7 +256,8 @@ mod takeover_tests {
 					audio: false,
 					..Default::default()
 				},
-				gpu: None,
+				conversion_queue: None,
+				defer_takeover: true,
 				client_identity: None,
 				restore_token: Some(path),
 				resolution: (2880, 1920),
@@ -246,6 +271,26 @@ mod takeover_tests {
 		let mut launched = capture.launch();
 		let result = match &mut launched {
 			Ok(launched) => (|| -> Result<(), String> {
+				let status = crate::desktop::status()?;
+				if status.phase != "preparing" {
+					return Err(format!(
+						"Expected prepared output before first PLAY, got {}",
+						status.phase
+					));
+				}
+				// Even an unchanged initial mode must commit the prepared output.
+				runtime
+					.block_on(launched.reconfigure(OutputMode {
+						width: 2880,
+						height: 1920,
+						refresh_rate: 60,
+						hdr: false,
+						capture_pacing: super::super::CapturePacing::Fixed,
+					}))
+					.map_err(|_| "First PLAY did not commit the prepared desktop")?;
+				if crate::desktop::status()?.phase != "active" {
+					return Err("First PLAY did not activate the guard".into());
+				}
 				let start = Instant::now();
 				let mut frames = 0;
 				while start.elapsed() < Duration::from_secs(5) && !stop.is_shutdown_triggered() {

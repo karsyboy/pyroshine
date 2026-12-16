@@ -7,6 +7,7 @@ use crate::clients::PairingEvent;
 use crate::gpu_sensors::GpuSampler;
 use crate::session::status;
 use moonshine_management::dto::{PairingOutcome, PairingResolution, ServerEvent, SessionPhase};
+use std::path::PathBuf;
 use std::time::Instant;
 use tokio::sync::{broadcast, watch};
 
@@ -204,9 +205,9 @@ async fn follow_stats(management: &Management) {
 		if let Some(epoch) = streaming {
 			let receiver = management.sessions.frame_stats_receiver();
 			let counters = management.sessions.stream_counters();
-			let (target, application) = {
+			let (target, application, capture) = {
 				let snapshot = session.borrow();
-				let details = snapshot.session.as_ref();
+				let details = snapshot.session.as_ref().filter(|session| session.epoch == epoch);
 				let video = details.and_then(|session| session.video.as_ref());
 				(
 					findings::StreamTarget {
@@ -214,9 +215,11 @@ async fn follow_stats(management: &Management) {
 						bitrate_bps: video.map_or(0, |video| video.bitrate_bps),
 					},
 					details.map_or_else(String::new, |session| session.application.title.clone()),
+					details
+						.and_then(|session| session.capture.as_ref())
+						.map(|capture| PathBuf::from(&capture.render_node)),
 				)
 			};
-			let capture = management.capture_node();
 			// Opening may load NVML; keep it off the async workers, and never
 			// let it hold up the statistics.
 			let opening = tokio::task::spawn_blocking(move || capture.as_deref().and_then(GpuSampler::open));

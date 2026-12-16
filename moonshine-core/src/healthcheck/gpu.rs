@@ -343,6 +343,11 @@ pub(crate) fn find_render_node(gpu_config: &Option<String>) -> Result<PathBuf, S
 		return Ok(PathBuf::from(node));
 	}
 
+	find_render_node_without_override(gpu_config)
+}
+
+/// Desktop selection must never inherit the Game Mode environment override.
+pub(crate) fn find_render_node_without_override(gpu_config: &Option<String>) -> Result<PathBuf, String> {
 	let dri_path = Path::new("/dev/dri");
 	if !dri_path.exists() {
 		return Err("No /dev/dri directory found".to_string());

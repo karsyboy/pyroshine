@@ -143,46 +143,78 @@ impl Drop for Timeline {
 pub(super) struct SyncBuffer {
 	pub acquire: Rc<Timeline>,
 	pub release: Rc<Timeline>,
-	last_release: Option<u64>,
+	last_points: Option<(u64, u64)>,
 }
 impl SyncBuffer {
 	pub fn new(device: &Rc<SyncDevice>, acquire: BorrowedFd<'_>, release: BorrowedFd<'_>) -> Result<Self, String> {
 		Ok(Self {
 			acquire: device.import(acquire)?,
 			release: device.import(release)?,
-			last_release: None,
+			last_points: None,
 		})
 	}
-	pub fn claim(&mut self, meta: TimelineMeta) -> Result<Release, String> {
-		validate(meta, self.last_release)?;
-		self.last_release = Some(meta.release_point);
-		Ok(Release {
+	pub fn claim(&mut self, meta: TimelineMeta, has_picture: bool) -> Result<Option<Release>, String> {
+		if !validate(meta, self.last_points, has_picture)? {
+			return Ok(None);
+		}
+		self.last_points = Some((meta.acquire_point, meta.release_point));
+		Ok(Some(Release {
+			acquire: self.acquire.clone(),
+			acquire_point: meta.acquire_point,
 			timeline: self.release.clone(),
 			point: meta.release_point,
-		})
+		}))
 	}
 }
 
-fn validate(meta: TimelineMeta, last_release: Option<u64>) -> Result<(), String> {
-	if meta.flags & !UNSCHEDULED_RELEASE != 0
-		|| meta.padding != 0
-		|| meta.release_point == 0
-		|| last_release.is_some_and(|last| meta.release_point <= last)
-	{
-		return Err("malformed or stale PipeWire timeline metadata".into());
+/// Returns false only for an explicitly pictureless buffer with no new
+/// timeline work. A real picture must always carry a fresh release point.
+fn validate(meta: TimelineMeta, last_points: Option<(u64, u64)>, has_picture: bool) -> Result<bool, String> {
+	let points = (meta.acquire_point, meta.release_point);
+	let last_release = last_points.map(|(_, release)| release);
+	if meta.flags & !UNSCHEDULED_RELEASE == 0 && meta.padding == 0 {
+		// Mutter can queue an empty or cursor-only buffer without rendering.
+		// The producer's initial (0, 0) or already released pair is unchanged.
+		if !has_picture && (last_points == Some(points) || last_points.is_none() && points == (0, 0)) {
+			return Ok(false);
+		}
+		if meta.release_point != 0 && last_release.is_none_or(|last| meta.release_point > last) {
+			return Ok(true);
+		}
 	}
-	Ok(())
+	Err(format!(
+		"malformed or stale PipeWire timeline metadata (flags={:#x}, padding={}, acquire={}, release={}, previous={last_points:?}, has_picture={has_picture})",
+		meta.flags, meta.padding, meta.acquire_point, meta.release_point
+	))
 }
 
-/// Exactly one loop-owned release action per dequeued buffer, including
-/// discarded/no-credit frames. Kept after removal until the final GPU read.
+/// Exactly one loop-owned release action per new timeline point. Kept after
+/// removal until the final GPU read, or scheduled against producer completion
+/// if no reader was submitted.
 pub(super) struct Release {
+	acquire: Rc<Timeline>,
+	acquire_point: u64,
 	timeline: Rc<Timeline>,
 	point: u64,
 }
 impl Release {
 	pub fn signal(self) -> Result<(), String> {
 		self.timeline.signal(self.point)
+	}
+
+	pub fn discard(self) -> Result<(), String> {
+		// No consumer will read this picture. Transfer the producer fence to
+		// the release point instead of signalling before rendering completes.
+		// Mutter can use one syncobj for both acquire and release timelines.
+		self.timeline
+			.device
+			.syncobj_timeline_transfer(
+				self.acquire.handle,
+				self.timeline.handle,
+				self.acquire_point,
+				self.point,
+			)
+			.map_err(|e| format!("cannot schedule unused capture buffer release: {e}"))
 	}
 }
 
@@ -226,20 +258,48 @@ mod tests {
 			release_point: 3,
 		};
 		// Independent timelines do not need equal/ordered acquire and release points.
-		assert!(validate(meta, Some(2)).is_ok());
-		assert!(validate(meta, Some(3)).is_err());
-		assert!(validate(meta, Some(4)).is_err());
+		assert_eq!(validate(meta, Some((1, 2)), true), Ok(true));
+		assert!(validate(meta, Some((90, 3)), true).is_err());
+		assert!(validate(meta, Some((91, 4)), true).is_err());
 		assert!(
 			validate(
 				TimelineMeta {
 					release_point: 0,
 					..meta
 				},
-				None
+				None,
+				true
 			)
 			.is_err()
 		);
-		assert!(validate(TimelineMeta { flags: 2, ..meta }, None).is_err());
-		assert!(validate(TimelineMeta { padding: 1, ..meta }, None).is_err());
+		assert!(validate(TimelineMeta { flags: 2, ..meta }, None, true).is_err());
+		assert!(validate(TimelineMeta { padding: 1, ..meta }, None, true).is_err());
+	}
+
+	#[test]
+	fn pictureless_buffers_can_keep_their_initial_or_previous_timeline_points() {
+		let empty = TimelineMeta {
+			flags: UNSCHEDULED_RELEASE,
+			padding: 0,
+			acquire_point: 0,
+			release_point: 0,
+		};
+		let frame = TimelineMeta {
+			acquire_point: 1,
+			release_point: 2,
+			..empty
+		};
+		assert_eq!(validate(empty, None, false), Ok(false));
+		assert!(validate(empty, None, true).is_err());
+		assert_eq!(validate(frame, None, true), Ok(true));
+		assert_eq!(validate(frame, Some((1, 2)), false), Ok(false));
+		assert!(validate(frame, Some((1, 2)), true).is_err());
+		assert!(validate(empty, Some((1, 2)), false).is_err());
+		assert!(validate(frame, Some((0, 2)), false).is_err());
+		assert!(validate(frame, Some((3, 4)), false).is_err());
+		assert!(validate(TimelineMeta { padding: 1, ..empty }, None, false).is_err());
+		assert!(validate(TimelineMeta { flags: 2, ..empty }, None, false).is_err());
+		// A pictureless update with a fresh point still needs release scheduling.
+		assert_eq!(validate(frame, None, false), Ok(true));
 	}
 }

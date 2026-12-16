@@ -40,6 +40,7 @@ use crate::session::capture::frame::{
 	OverlayContent,
 };
 use crate::session::manager::SessionShutdownReason;
+use crate::session::stream::video::NegotiatedVideoFormat;
 use crate::session::stream::video::rate::{PendingRate, RateState};
 use crate::session::stream::video::transport::fec::{EncoderBudget, FecController};
 use crate::session::stream::video::transport::packetizer::Packetizer;
@@ -168,13 +169,34 @@ impl VideoPipelineInner {
 		converter: InputConverter,
 		applied: Option<EpochActivation>,
 	) -> Result<LoopExit, LoopError> {
-		let _ = io.hdr_metadata.send(HdrModeState::new(self.context.format.hdr));
+		let _ = io.hdr_metadata.send(initial_conventional_hdr_state(
+			self.context.format,
+			self.capture_sdr_only,
+		));
 		self.activate_reconfigured_epoch(io, applied)?;
 		// Start the 60s attach window once the encoder is ready and the epoch
 		// is active, so slow encoder setup cannot consume the client's grace.
 		self.demand.reset_attach_grace();
 		ConventionalEpoch::start(self, io, encoder, converter)?.run()
 	}
+}
+
+/// A desktop output remains SDR when the client selects an HDR-capable profile.
+fn initial_conventional_hdr_state(format: NegotiatedVideoFormat, capture_sdr_only: bool) -> HdrModeState {
+	HdrModeState::new(format.hdr && !capture_sdr_only)
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_main10_does_not_announce_hdr_before_sdr_pixels() {
+	use crate::session::stream::video::{ChromaFormat, VideoCodec};
+	let format = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited);
+	assert_eq!(initial_conventional_hdr_state(format, true), HdrModeState::new(false));
+	assert_eq!(initial_conventional_hdr_state(format, false), HdrModeState::new(true));
+	assert_eq!(
+		initial_conventional_hdr_state(NegotiatedVideoFormat::default(), true),
+		HdrModeState::new(false)
+	);
 }
 
 impl<'a> ConventionalEpoch<'a> {
@@ -264,10 +286,7 @@ impl<'a> ConventionalEpoch<'a> {
 			last_vrr_capture: false,
 			last_capture_origin: CaptureOrigin::default(),
 			signaled: Some(color_description_for(ctx.format)?),
-			hdr_state: HdrModeState {
-				enabled: ctx.format.hdr,
-				metadata: None,
-			},
+			hdr_state: initial_conventional_hdr_state(ctx.format, pipeline.capture_sdr_only),
 			metadata_refresh: hdr_sei::MetadataRefresh::default(),
 			last_frame_time: Instant::now(),
 			last_drop_warning: None,

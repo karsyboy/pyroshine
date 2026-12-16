@@ -40,6 +40,7 @@ pub(crate) struct VideoStream {
 	socket: UdpGsoSocket,
 	config: VideoStreamConfig,
 	encoder_table: EncoderTable,
+	capture_sdr_only: bool,
 	io: VideoStreamIo,
 }
 
@@ -65,8 +66,21 @@ impl VideoStream {
 			socket,
 			config,
 			encoder_table,
+			capture_sdr_only: false,
 			io,
 		})
+	}
+
+	pub(crate) fn with_desktop_video(
+		mut self,
+		video: Option<&crate::session::capture::portal::DesktopVideoCapabilities>,
+	) -> Self {
+		if let Some(video) = video {
+			self.config.encoder = video.encoder;
+			self.encoder_table = video.encoder_table.clone();
+			self.capture_sdr_only = true;
+		}
+		self
 	}
 
 	pub fn start(
@@ -81,6 +95,7 @@ impl VideoStream {
 			socket,
 			config,
 			encoder_table,
+			capture_sdr_only,
 			io:
 				VideoStreamIo {
 					frames: frame_rx,
@@ -140,6 +155,7 @@ impl VideoStream {
 		VideoPipeline {
 			config,
 			encoder_table,
+			capture_sdr_only,
 			context,
 			keys: keys_rx,
 			authorization: authorization_rx,

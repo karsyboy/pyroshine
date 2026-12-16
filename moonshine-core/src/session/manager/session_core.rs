@@ -7,6 +7,7 @@ use crate::session::authorization::StreamAuthorization;
 use crate::session::error::SessionManagerError;
 use crate::session::keys::RtspKeyError;
 use crate::session::status::ManagerStatus;
+use crate::session::stream::video::VideoStreamContext;
 use async_shutdown::ShutdownManager;
 use std::net::IpAddr;
 use std::ops::{Deref, DerefMut};
@@ -109,6 +110,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				client_ip: client_ip.unwrap_or(context.client_ip),
 				streams: live.record.streams.clone(),
 				capture: live.record.capture.clone(),
+				desktop_video: live.record.desktop_video.clone(),
 			}
 		})
 	}
@@ -183,6 +185,45 @@ impl<B: SessionBackend> SessionCore<B> {
 		let mut guard = self.lock().await;
 		let resumed = guard.resume_request.as_ref().and_then(|request| request.hdr);
 		resumed.or_else(|| guard.live().and_then(|live| live.record.context.hdr_mode))
+	}
+
+	/// The global startup advertisement belongs to Game Mode only. A stale
+	/// grant or a desktop whose probe has not completed has no codec mask.
+	pub(super) async fn codec_mask_for(&self, grant: &StreamAuthorization, game_codecs: u32) -> Option<u32> {
+		let mut guard = self.lock().await;
+		if !guard.is_current(grant) {
+			return None;
+		}
+		match guard.live() {
+			Some(live) if !live.record.context.application.mode.is_game() => live.record.desktop_codec_mask,
+			// A current grant without a live record cannot start streams. The
+			// RTSP protocol tests exercise this path with a bare authorization.
+			_ => Some(game_codecs),
+		}
+	}
+
+	/// Resolve an offer against the current session, not a startup advertisement or stale grant.
+	pub(super) async fn select_browser_video(
+		&self,
+		grant: &StreamAuthorization,
+		offer: &crate::session::browser::BrowserVideoOffer,
+	) -> Result<VideoStreamContext, String> {
+		let mut guard = self.lock().await;
+		if !guard.is_current(grant) {
+			return Err("Another device took over the session before negotiation.".to_string());
+		}
+		let live = guard
+			.live()
+			.ok_or_else(|| "No session runs to negotiate.".to_string())?;
+		if live.record.context.application.mode.is_game() {
+			offer.select_game()
+		} else {
+			let mask = live
+				.record
+				.desktop_codec_mask
+				.ok_or_else(|| "Desktop video capabilities are not ready.".to_string())?;
+			offer.select_desktop(mask)
+		}
 	}
 
 	/// Open every stream start latch of the live session (bench/external start).

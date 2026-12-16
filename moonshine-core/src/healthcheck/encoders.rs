@@ -24,6 +24,7 @@ pub(super) fn check_codecs(report: &mut HealthReport, context: Option<&VideoCont
 		);
 		return;
 	};
+	report.gpu.probe_identity = Some((crate::gpu::device_uuid(context), preference));
 	let mut offer = Offer::default();
 	probe_conventional(report, &mut offer, context, preference);
 	probe_pyrowave(report, &mut offer, context, start);

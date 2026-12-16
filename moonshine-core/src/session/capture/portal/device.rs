@@ -3,8 +3,8 @@
 //! Screen-cast DMA-BUFs are allocated on the compositor's main device, which
 //! it advertises in its `zwp_linux_dmabuf_v1` default feedback (version 4).
 //! Pyroshine imports frames only on that device: there is no cross-device
-//! path. A compositor without feedback leaves the choice to `compositor.gpu`
-//! (or the detected render node), which must then be the compositor's GPU.
+//! path. A compositor without feedback leaves the choice to `desktop.gpu`
+//! (or an unambiguous single render node), which must then be the compositor's GPU.
 
 use std::path::{Path, PathBuf};
 

@@ -271,7 +271,12 @@ impl RtspServer {
 			output.fps,
 		);
 		tracing::info!("Requesting {max_reference_frames} reference frames (the encoder may hold fewer).");
-		let format = self.supported_format(codec, axes, requested_range(sdp))?;
+		let supported_codecs = self
+			.session_manager
+			.codec_mask_for(grant, self.supported_codecs)
+			.await
+			.ok_or_else(Refusal::malformed)?;
+		let format = Self::supported_format(supported_codecs, codec, axes, requested_range(sdp))?;
 
 		tracing::info!(
 			codec = %format.codec,
@@ -329,7 +334,7 @@ impl RtspServer {
 	/// The requested format, if it is consistent and this GPU encodes it.
 	/// Pyroshine never substitutes another one.
 	fn supported_format(
-		&self,
+		supported_codecs: u32,
 		codec: VideoCodec,
 		(dynamic_range, chroma, bit_depth): (VideoDynamicRange, VideoChromaSampling, BitDepth),
 		range: ColorRange,
@@ -351,7 +356,7 @@ impl RtspServer {
 				"Check the client's HDR, 4:4:4 and codec settings.",
 			));
 		}
-		if supports_video_format(self.supported_codecs, format) {
+		if supports_video_format(supported_codecs, format) {
 			return Ok(format);
 		}
 		tracing::warn!(
@@ -362,9 +367,9 @@ impl RtspServer {
 			range = ?format.range,
 			"Requested video combination was not detected on this GPU/encoder; refusing silent fallback"
 		);
-		let verified = codec_profile_labels(self.supported_codecs);
+		let verified = codec_profile_labels(supported_codecs);
 		let hint = if verified.is_empty() {
-			"No codec profile passed the startup checks; see the Diagnostics page.".to_string()
+			"No codec profile passed the checks for this session; see the Diagnostics page.".to_string()
 		} else {
 			format!(
 				"Choose a verified profile in the client: {}. Pyroshine never falls back silently.",
@@ -374,7 +379,7 @@ impl RtspServer {
 		Err(Refusal::status(StatusCode::UnsupportedMediaType).with_problem(
 			"codec_unsupported",
 			format!(
-				"The client requested {}, which this GPU did not pass at startup.",
+				"The client requested {}, which the selected GPU did not pass during its capability probe.",
 				requested_profile(format)
 			),
 			hint,

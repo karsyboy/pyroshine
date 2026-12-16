@@ -497,25 +497,30 @@ impl Inner {
 			if self.timings.enabled {
 				self.timings.hold.record(held.published.elapsed());
 			}
-			self.requeue(stream, held.id);
+			self.finish_requeue(stream, held.id, true);
 		}
 	}
 
-	fn signal_release(&mut self, id: BufferId) -> bool {
+	fn finish_release(&mut self, id: BufferId, consumed: bool) -> bool {
 		self.acquire_points.remove(&id);
 		if let Some(release) = self.releases.remove(&id)
-			&& let Err(error) = release.signal()
+			&& let Err(error) = if consumed { release.signal() } else { release.discard() }
 		{
-			self.status.failure = Some(error);
+			tracing::warn!(%error, "Failed to release desktop capture buffer");
+			self.status.failure.get_or_insert(error);
 			return false;
 		}
 		true
 	}
 
 	fn requeue(&mut self, stream: &pw::stream::Stream, id: BufferId) {
-		if self.signal_release(id) && self.ledger.release(id) {
+		self.finish_requeue(stream, id, false);
+	}
+
+	fn finish_requeue(&mut self, stream: &pw::stream::Stream, id: BufferId, consumed: bool) {
+		if self.finish_release(id, consumed) && self.ledger.release(id) {
 			// SAFETY: release accepted this dequeued, still-announced buffer,
-			// and explicit GPU consumption has been signalled when negotiated.
+			// and the explicit release has been signalled or scheduled when negotiated.
 			unsafe { stream.queue_raw_buffer(id.address as *mut pw::sys::pw_buffer) };
 		}
 	}
@@ -531,7 +536,7 @@ impl Inner {
 
 	/// Claim exactly the release point delivered with this announcement. Never
 	/// read metadata again after publication: the producer can remove its pool.
-	fn claim_sync(&mut self, id: BufferId) -> Result<(), String> {
+	fn claim_sync(&mut self, id: BufferId, has_picture: bool) -> Result<(), String> {
 		// SAFETY: the ledger just accepted a dequeued, live buffer.
 		let buffer = unsafe { &*(*(id.address as *mut pw::sys::pw_buffer)).buffer };
 		if buffer.n_metas > 0 && buffer.metas.is_null() {
@@ -567,11 +572,17 @@ impl Inner {
 		// SAFETY: the metadata size and pointer were checked above; the
 		// producer may supply an address without Rust alignment guarantees.
 		let value = unsafe { meta.read_unaligned() };
-		let release = self
+		self.explicit_seen = true;
+		let Some(release) = self
 			.sync_buffers
 			.get_mut(&id)
 			.expect("imported timelines")
-			.claim(value)?;
+			.claim(value, has_picture)?
+		else {
+			// No new point and no pixels: return without signalling or
+			// modifying the producer's timeline metadata.
+			return Ok(());
+		};
 		self.releases.insert(id, release);
 		self.acquire_points.insert(id, value.acquire_point);
 		// SAFETY: owned dequeued metadata, validated size; promising a release
@@ -582,7 +593,6 @@ impl Inner {
 				..value
 			})
 		};
-		self.explicit_seen = true;
 		Ok(())
 	}
 
@@ -610,8 +620,11 @@ impl Inner {
 			return Err("the producer supplied no DMA-BUF chunk".into());
 		}
 		let chunk = unsafe { &*data.chunk };
-		if chunk.flags & spa_sys::SPA_CHUNK_FLAG_CORRUPTED as i32 != 0 {
+		if chunk.flags & (spa_sys::SPA_CHUNK_FLAG_CORRUPTED | spa_sys::SPA_CHUNK_FLAG_EMPTY) as i32 != 0 {
 			return Ok(None);
+		}
+		if spa_buffer.n_metas > 0 && spa_buffer.metas.is_null() {
+			return Err("missing buffer metadata array".into());
 		}
 		let mut pts = None;
 		for index in 0..spa_buffer.n_metas as usize {
@@ -632,7 +645,7 @@ impl Inner {
 				spa_sys::SPA_META_VideoCrop if meta.size as usize >= size_of::<spa_sys::spa_meta_region>() => {
 					// SAFETY: size checked.
 					let crop = unsafe { &*(meta.data as *const spa_sys::spa_meta_region) };
-					let format = self.status.format.expect("buffers follow a format");
+					let format = self.status.format.ok_or("no negotiated format")?;
 					let region = crop.region;
 					let full = region.size.width == 0
 						|| (region.position.x == 0
@@ -888,6 +901,12 @@ impl Inner {
 		}
 		let mut newest = None;
 		loop {
+			if self.status.failure.is_some() {
+				if let Some((older, _)) = newest {
+					self.requeue(stream, older);
+				}
+				return;
+			}
 			// SAFETY: plain dequeue; the buffer is owned until queued back.
 			let buffer = unsafe { stream.dequeue_raw_buffer() };
 			if buffer.is_null() {
@@ -898,25 +917,45 @@ impl Inner {
 				Err(error) => {
 					// Do not queue the resent pointer: an encoder may still read it.
 					self.status.failure = Some(error.into());
-					if let Some(older) = newest {
+					if let Some((older, _)) = newest {
 						self.requeue(stream, older);
 					}
 					return;
 				},
 			};
-			if let Err(error) = self.claim_sync(id) {
+			let inspection = self.inspect(buffer);
+			if let Err(error) = self.claim_sync(id, !matches!(&inspection, Ok(None))) {
+				tracing::warn!(%error, "Rejected desktop capture buffer synchronization metadata");
 				self.status.failure = Some(error);
-				if let Some(older) = newest {
+				if let Some((older, _)) = newest {
 					self.requeue(stream, older);
 				}
 				return;
 			}
 			self.status.received += 1;
-			if let Some(older) = newest.replace(id) {
+			let pts = match inspection {
+				Ok(Some(pts)) => pts,
+				Ok(None) => {
+					// A cursor-only or empty update cannot replace the last
+					// usable picture or consume its capture credit.
+					self.requeue(stream, id);
+					continue;
+				},
+				Err(error) => {
+					self.status.skipped += 1;
+					self.status.failure = Some(error);
+					self.requeue(stream, id);
+					if let Some((older, _)) = newest {
+						self.requeue(stream, older);
+					}
+					return;
+				},
+			};
+			if let Some((older, _)) = newest.replace((id, pts)) {
 				self.requeue(stream, older);
 			}
 		}
-		let Some(id) = newest else { return };
+		let Some((id, pts)) = newest else { return };
 		let buffer = id.address as *mut pw::sys::pw_buffer;
 		// Transfer claimed demand to the newer pixels. Dropping it here would
 		// leave a receiver still waiting with idle (unrequested) admission,
@@ -938,9 +977,6 @@ impl Inner {
 			None
 		}; // Pre-commit first-frame validation, never publication.
 		let arrival = (|| {
-			let Some(pts) = self.inspect(buffer)? else {
-				return Ok(None);
-			};
 			let (_, dmabuf) = self.dmabuf(buffer)?;
 			let plane = dmabuf.handles().next().ok_or("DMA-BUF without planes")?;
 			let fence = match self.sync_buffers.get(&id) {
@@ -956,22 +992,21 @@ impl Inner {
 				None => producer_fence(plane)?,
 			};
 			let completion = self.readiness.watch(fence)?;
-			Ok::<_, String>(Some(Pending {
+			Ok::<_, String>(Pending {
 				id,
 				pts,
 				dmabuf,
 				completion: Some(completion),
 				arrived: Instant::now(),
 				credit,
-			}))
+			})
 		})();
 		match arrival {
-			Ok(Some(pending)) => {
+			Ok(pending) => {
 				self.status.last_frame = Some(pending.arrived);
 				assert!(self.ledger.pending(id));
 				self.pending = Some(pending);
 			},
-			Ok(None) => self.requeue(stream, id),
 			Err(error) => {
 				self.status.skipped += 1;
 				self.status.failure = Some(error);
@@ -1095,7 +1130,7 @@ impl CaptureStream {
 				// leases own the descriptors; their old pointers are never queued.
 				if inner.pending.as_ref().is_some_and(|p| Some(p.id) == removed) {
 					let id = inner.pending.take().expect("pending removed buffer").id;
-					inner.signal_release(id);
+					inner.finish_release(id, false);
 				}
 			})
 			.process(move |stream, _| {

@@ -59,6 +59,8 @@ impl SessionManager {
 				cause: StopCauseSlot::default(),
 				capture: None,
 				desktop_lease: None,
+				desktop_codec_mask: None,
+				desktop_video: None,
 			},
 			state: None,
 			transition: None,

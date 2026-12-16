@@ -284,6 +284,12 @@ impl<B: SessionBackend> SessionCore<B> {
 				return Err(SessionError::Busy);
 			}
 			let (video, audio) = (&pending.video, &pending.audio);
+			if let Some(mask) = live.record.desktop_codec_mask
+				&& !crate::healthcheck::supports_video_format(mask, video.format)
+			{
+				tracing::warn!(format = ?video.format, "Rejecting a profile not supported by the desktop GPU");
+				return Err(SessionError::Stream(StreamError::UnsupportedVideoFormat));
+			}
 			let pause = match &live.state {
 				Some(SessionState::Launched(_)) => {
 					tracing::debug!("Stream contexts received via RTSP ANNOUNCE.");
@@ -449,7 +455,33 @@ impl<B: SessionBackend> SessionCore<B> {
 		request: ResumeRequest,
 		client_ip: IpAddr,
 	) -> Result<(), SessionError> {
+		self.resume_session_checked(keys, request, client_ip, None).await
+	}
+
+	pub(super) async fn resume_session_checked(
+		&self,
+		keys: SessionKeyData,
+		request: ResumeRequest,
+		client_ip: IpAddr,
+		expected: Option<(
+			&StreamAuthorization,
+			&watch::Sender<crate::session::status::ClientPresence>,
+		)>,
+	) -> Result<(), SessionError> {
 		let mut guard = self.lock().await;
+		if let Some((grant, presence)) = expected {
+			if !guard.is_current(grant) {
+				return Err(SessionError::Replaced);
+			}
+			let live = guard.live().ok_or(SessionError::NoSession)?;
+			let presence = *presence.borrow();
+			if live.transition.is_some()
+				|| live.record.streams.is_none()
+				|| (presence.attached && presence.generation == grant.generation())
+			{
+				return Err(SessionError::Busy);
+			}
+		}
 		let resumable = match guard.live() {
 			Some(live) if live.record.stop.is_shutdown_triggered() => {
 				tracing::warn!("Session is shutting down; rejecting resume key update.");

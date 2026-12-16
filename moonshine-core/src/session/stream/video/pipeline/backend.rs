@@ -87,20 +87,52 @@ impl EncoderBackend {
 /// The backend chosen at startup for each conventional profile bit
 /// (`healthcheck::CODEC_PROFILES`); empty when no probe ran.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EncoderTable(Vec<(u32, EncoderBackend)>);
+pub struct EncoderTable {
+	profiles: Vec<(u32, EncoderBackend)>,
+	identity: Option<([u8; 16], EncoderPreference)>,
+}
 
 impl EncoderTable {
 	pub fn insert(&mut self, bit: u32, backend: EncoderBackend) {
-		self.0.retain(|(b, _)| *b != bit);
-		self.0.push((bit, backend));
+		self.profiles.retain(|(b, _)| *b != bit);
+		self.profiles.push((bit, backend));
 	}
 
 	pub fn get(&self, bit: u32) -> Option<EncoderBackend> {
-		self.0.iter().find(|(b, _)| *b == bit).map(|(_, backend)| *backend)
+		self.profiles
+			.iter()
+			.find(|(b, _)| *b == bit)
+			.map(|(_, backend)| *backend)
 	}
 
 	pub fn is_empty(&self) -> bool {
-		self.0.is_empty()
+		self.profiles.is_empty()
+	}
+
+	pub(crate) fn bind(&mut self, uuid: [u8; 16], preference: EncoderPreference) {
+		self.identity = Some((uuid, preference));
+	}
+
+	/// A completed probe is authoritative, including profiles it withdrew.
+	/// Only an unprobed configuration may use the live backend fallback.
+	pub(crate) fn resolve(
+		&self,
+		uuid: [u8; 16],
+		preference: EncoderPreference,
+		bit: u32,
+	) -> Result<Option<EncoderBackend>, String> {
+		match self.identity {
+			Some(identity) if identity != (uuid, preference) => {
+				Err("Encoder probe belongs to a different GPU or encoder preference".into())
+			},
+			Some(_) => self
+				.get(bit)
+				.filter(|backend| preference.candidates().contains(backend))
+				.map(Some)
+				.ok_or_else(|| "The negotiated profile did not pass the encoder probe".into()),
+			None if self.is_empty() => Ok(None),
+			None => Err("Encoder table has no verified GPU identity".into()),
+		}
 	}
 }
 
@@ -453,6 +485,38 @@ mod tests {
 			Ok(ConvertFormat::Xyuv)
 		);
 		assert!(EncoderBackend::Nvenc.convert_format(Yuv444, Ten).is_err());
+	}
+
+	#[test]
+	fn probed_tables_are_scoped_to_gpu_and_preference() {
+		let game = [1; 16];
+		let desktop = [2; 16];
+		let mut game_table = EncoderTable::default();
+		game_table.bind(game, EncoderPreference::Nvenc);
+		game_table.insert(1, EncoderBackend::Nvenc);
+		let mut desktop_table = EncoderTable::default();
+		desktop_table.bind(desktop, EncoderPreference::Auto);
+		desktop_table.insert(1, EncoderBackend::Vaapi);
+		assert_eq!(
+			game_table.resolve(game, EncoderPreference::Nvenc, 1),
+			Ok(Some(EncoderBackend::Nvenc))
+		);
+		assert_eq!(
+			desktop_table.resolve(desktop, EncoderPreference::Auto, 1),
+			Ok(Some(EncoderBackend::Vaapi))
+		);
+		assert!(game_table.resolve(desktop, EncoderPreference::Nvenc, 1).is_err());
+		assert!(desktop_table.resolve(desktop, EncoderPreference::Nvenc, 1).is_err());
+		assert!(desktop_table.resolve(desktop, EncoderPreference::Auto, 2).is_err());
+	}
+
+	#[test]
+	fn an_empty_completed_probe_does_not_allow_unprobed_fallback() {
+		let gpu = [1; 16];
+		let mut table = EncoderTable::default();
+		assert_eq!(table.resolve(gpu, EncoderPreference::Auto, 1), Ok(None));
+		table.bind(gpu, EncoderPreference::Auto);
+		assert!(table.resolve(gpu, EncoderPreference::Auto, 1).is_err());
 	}
 
 	#[test]

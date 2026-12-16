@@ -181,6 +181,8 @@ fn session_details(
 	video_config: &VideoStreamConfig,
 	encoder_table: &EncoderTable,
 ) -> SessionDetails {
+	let desktop = view.capture.as_ref().is_some_and(|capture| capture.desktop.is_some());
+	let desktop_video = view.desktop_video.as_ref();
 	let (video, audio) = match view.streams {
 		Some((video, audio)) => (Some(video), Some(audio)),
 		None => (None, None),
@@ -250,26 +252,13 @@ fn session_details(
 				encrypted: video.encrypt_video,
 				minimum_fec_packets: video.minimum_fec_packets,
 				max_reference_frames: video.max_reference_frames,
-				encoder: Some(match format.codec {
-					VideoCodec::PyroWave => EncoderDetails {
-						backend: "pyrowave".into(),
-						backend_label: "PyroWave (Vulkan compute)".into(),
-						gpu: gpu.into(),
-					},
-					_ => {
-						let backend = conventional_backend(encoder_table, video_config.encoder, format);
-						EncoderDetails {
-							backend: match backend {
-								EncoderBackend::Vulkan => "vulkan_video",
-								EncoderBackend::Vaapi => "vaapi",
-								EncoderBackend::Nvenc => "nvenc",
-							}
-							.into(),
-							backend_label: backend.label().into(),
-							gpu: gpu.into(),
-						}
-					},
-				}),
+				encoder: session_encoder_details(
+					(encoder_table, video_config.encoder),
+					format,
+					gpu,
+					desktop,
+					desktop_video,
+				),
 				pyrowave_dialect: video.pyrowave_dialect.map(|dialect| {
 					match dialect {
 						crate::session::stream::video::pyrowave_protocol::PyroWaveDialect::NativeWireV1 => {
@@ -309,6 +298,41 @@ fn transport_details(
 		host_link_mbps: known(video.link_mbps),
 		client_link_mbps: known(video.client_link_mbps),
 	}
+}
+
+/// Session reporting must never borrow the Game Mode probe for Desktop Mode.
+/// If a desktop profile is absent from its completed probe, leave the
+/// encoder unknown rather than guessing another GPU or backend.
+fn session_encoder_details(
+	game: (&EncoderTable, EncoderPreference),
+	format: NegotiatedVideoFormat,
+	gpu: &str,
+	desktop: bool,
+	desktop_video: Option<&crate::session::capture::portal::DesktopVideoCapabilities>,
+) -> Option<EncoderDetails> {
+	let gpu = if desktop { desktop_video?.gpu_name.as_str() } else { gpu };
+	if format.codec == VideoCodec::PyroWave {
+		return Some(EncoderDetails {
+			backend: "pyrowave".into(),
+			backend_label: "PyroWave (Vulkan compute)".into(),
+			gpu: gpu.into(),
+		});
+	}
+	let backend = if desktop {
+		desktop_video?.encoder_table.get(healthcheck::profile_bit(format)?)?
+	} else {
+		conventional_backend(game.0, game.1, format)
+	};
+	Some(EncoderDetails {
+		backend: match backend {
+			EncoderBackend::Vulkan => "vulkan_video",
+			EncoderBackend::Vaapi => "vaapi",
+			EncoderBackend::Nvenc => "nvenc",
+		}
+		.into(),
+		backend_label: backend.label().into(),
+		gpu: gpu.into(),
+	})
 }
 
 /// The backend the pipeline encodes a conventional format with: the startup
@@ -392,6 +416,30 @@ mod audio_details_tests {
 mod encoder_backend_tests {
 	use super::*;
 	use crate::session::stream::video::EncoderPreference;
+
+	#[test]
+	fn desktop_encoder_reporting_uses_only_the_desktop_probe() {
+		let h264 = NegotiatedVideoFormat::default();
+		let bit = healthcheck::profile_bit(h264).unwrap();
+		let mut table = EncoderTable::default();
+		table.insert(bit, EncoderBackend::Nvenc);
+		let game = (&table, EncoderPreference::Nvenc);
+		let mut desktop = crate::session::capture::portal::DesktopVideoCapabilities {
+			supported_codecs: bit,
+			gpu_name: "Intel P630".into(),
+			encoder: EncoderPreference::Auto,
+			encoder_table: Default::default(),
+		};
+		assert!(session_encoder_details(game, h264, "NVIDIA", true, None).is_none());
+		assert!(session_encoder_details(game, h264, "NVIDIA", true, Some(&desktop)).is_none());
+		desktop.encoder_table.insert(bit, EncoderBackend::Vaapi);
+		let result = session_encoder_details(game, h264, "NVIDIA", true, Some(&desktop)).unwrap();
+		assert_eq!(result.gpu, "Intel P630");
+		assert_eq!(result.backend, "vaapi");
+		let game = session_encoder_details(game, h264, "NVIDIA", false, None).unwrap();
+		assert_eq!(game.gpu, "NVIDIA");
+		assert_eq!(game.backend, "nvenc");
+	}
 
 	#[test]
 	fn reports_the_startup_backend_of_the_profile() {

@@ -52,6 +52,11 @@ describe("offered codecs", () => {
     expect(offeredCodecs(["hevc", "pyrowave"], ["hevc"])).toEqual(["hevc"]);
     expect(offeredCodecs(["hevc"], ["hevc", "pyrowave"])).toEqual(["hevc"]);
   });
+
+  it("defers Desktop Mode PyroWave support to the desktop GPU probe", () => {
+    expect(offeredCodecs(["hevc", "pyrowave", "av1"], ["h264"], true)).toEqual(["hevc", "pyrowave"]);
+    expect(offeredCodecs(["hevc"], ["pyrowave"], true)).toEqual(["hevc"]);
+  });
 });
 
 describe("PyroWave bitrate", () => {

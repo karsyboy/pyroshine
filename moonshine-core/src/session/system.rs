@@ -153,6 +153,14 @@ impl SessionBackend for SystemSession {
 		application::stop_application_unit(unit_name).await
 	}
 
+	fn desktop_codec_mask(launched: &LaunchedSession) -> Option<u32> {
+		launched.capture.desktop_video().map(|video| video.supported_codecs)
+	}
+
+	fn desktop_video(launched: &LaunchedSession) -> Option<capture::portal::DesktopVideoCapabilities> {
+		launched.capture.desktop_video().cloned()
+	}
+
 	fn desktop_lease(launched: &LaunchedSession) -> Option<String> {
 		launched.capture.desktop_lease()
 	}
@@ -217,8 +225,9 @@ impl InitializedSession {
 		foreground_tx: watch::Sender<Option<crate::session::status::ForegroundApplication>>,
 	) -> Result<Self, SessionFailure> {
 		let config = &backend.config;
-		// Create HDR metadata watch channel.
-		let (hdr_metadata_tx, hdr_metadata_rx) = watch::channel(HdrModeState::new(context.hdr));
+		// Desktop Mode's virtual output is SDR even when the client requests Main10 HDR.
+		let (hdr_metadata_tx, hdr_metadata_rx) =
+			watch::channel(HdrModeState::new(context.hdr && context.application.mode.is_game()));
 
 		// Create the capture source, audio stream, video stream, and control stream.
 		// The entry's mode selects the backend: Game Mode is the default.
@@ -229,6 +238,7 @@ impl InitializedSession {
 		let (capture, endpoints) = CaptureSource::new(
 			capture_backend,
 			CaptureSettings {
+				conversion_queue: config.video.conversion_queue,
 				compositor: config.compositor.clone(),
 				desktop: config.desktop.clone(),
 			},
@@ -425,6 +435,7 @@ impl LaunchedSession {
 		video: &VideoStreamContext,
 		capture_pacing: CapturePacing,
 	) -> Result<(), StreamError> {
+		self.capture.validate_video(video.format)?;
 		self.capture.set_scaling_fit(video.format.codec != VideoCodec::PyroWave);
 		let effective_hdr = self.capture.reconfigure(video.output_mode(capture_pacing)).await?;
 		if !hdr_state_acceptable(video.format.hdr, effective_hdr, self.capture.capabilities().hdr()) {
@@ -476,6 +487,7 @@ impl LaunchedSession {
 		})?;
 
 		// Start video stream — gated, returns VideoStreamHandle.
+		let video_stream = video_stream.with_desktop_video(capture.desktop_video());
 		let video_handle = video_stream
 			.start(
 				video_ctx.clone(),
@@ -564,6 +576,7 @@ impl ActiveSession {
 		capture_pacing: CapturePacing,
 		generation: AuthorizationGeneration,
 	) -> Result<(), StreamError> {
+		self.capture.validate_video(context.format)?;
 		self.capture
 			.set_scaling_fit(context.format.codec != VideoCodec::PyroWave);
 		let effective_hdr = self.capture.reconfigure(context.output_mode(capture_pacing)).await?;

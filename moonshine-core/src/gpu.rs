@@ -8,6 +8,19 @@ use std::fs::File;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::sync::{Mutex, PoisonError};
 
+/// Stable identity of the verified Vulkan device, independent of render-node numbering.
+pub(crate) fn device_uuid(context: &VideoContext) -> [u8; 16] {
+	let mut ids = vk::PhysicalDeviceIDProperties::default();
+	let mut props = vk::PhysicalDeviceProperties2::default().push(&mut ids);
+	// SAFETY: core Vulkan 1.1 query on the live physical device.
+	unsafe {
+		context
+			.instance()
+			.get_physical_device_properties2(context.physical_device(), &mut props);
+	}
+	ids.device_uuid
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CaptureIdentity {
 	render: (i64, i64),

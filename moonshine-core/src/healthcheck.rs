@@ -1,3 +1,4 @@
+use pixelforge::VideoContext;
 use std::ffi::CStr;
 use std::time::Instant;
 
@@ -22,8 +23,8 @@ pub use self::codecs::{
 };
 pub(crate) use self::encoders::probe_vulkan_capabilities;
 use self::encoders::{COLOR_CONVERSION, check_codecs, check_color_conversion};
-pub(crate) use self::gpu::find_render_node;
 use self::gpu::{check_dmabuf, check_egl, check_render_node_open, check_render_nodes, check_vulkan};
+pub(crate) use self::gpu::{find_render_node, find_render_node_without_override};
 use self::host::{
 	check_dbus_daemon, check_dirs, check_frame_limit, check_inhibit, check_input_group, check_kcmp, check_sandbox,
 	check_uhid, check_uinput, check_xdg_runtime, check_xwayland,
@@ -67,6 +68,34 @@ pub fn probe_capabilities(config: Option<&Config>) -> Capabilities {
 		gpu_name: report.gpu_name,
 		gpu: report.gpu,
 	}
+}
+
+/// Probe the actual desktop capture context, not the Game Mode selection.
+/// Desktop capture is SDR and does not create an EGL compositor.
+pub(crate) fn probe_desktop_video(
+	context: &VideoContext,
+	queue: ConversionQueueMode,
+	preference: EncoderPreference,
+) -> Result<HealthReport, String> {
+	let mut report = HealthReport::empty();
+	let props = context.device_properties();
+	// SAFETY: Vulkan device_name is a NUL-terminated property string.
+	report.gpu_name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
+		.to_string_lossy()
+		.to_string();
+	check_codecs(&mut report, Some(context), preference);
+	check_color_conversion(&mut report, Some(context), queue);
+	report.dma_buf_supported = check_dmabuf(&mut report, Some(context));
+	if !report.dma_buf_supported || report.supported_codecs == 0 {
+		return Err(report
+			.checks
+			.iter()
+			.filter(|check| check.outcome != CheckOutcome::Passed)
+			.map(|check| format!("{}: {}", check.name, check.message))
+			.collect::<Vec<_>>()
+			.join("; "));
+	}
+	Ok(report)
 }
 
 fn encoder_preference(config: Option<&Config>) -> EncoderPreference {

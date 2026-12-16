@@ -97,6 +97,8 @@ impl<B: SessionBackend> SessionCore<B> {
 					cause: cause.clone(),
 					capture: None,
 					desktop_lease: None,
+					desktop_codec_mask: None,
+					desktop_video: None,
 				},
 				state: None,
 				transition: None,
@@ -172,8 +174,18 @@ impl<B: SessionBackend> SessionCore<B> {
 	/// The launch is owned by the manager: if the caller stops waiting (e.g.
 	/// an HTTP timeout), it still commits or is cancelled by a session stop.
 	pub(crate) async fn launch_session(&self) -> Result<(), SessionFailure> {
+		self.launch_session_checked(None).await
+	}
+
+	pub(super) async fn launch_session_checked(
+		&self,
+		grant: Option<&crate::session::authorization::StreamAuthorization>,
+	) -> Result<(), SessionFailure> {
 		let (ticket, session, cause, game_mode) = {
 			let mut guard = self.lock().await;
+			if grant.is_some_and(|grant| !guard.is_current(grant)) {
+				return Err(SessionFailure::cancelled());
+			}
 			let Some(live) = guard.live() else {
 				tracing::warn!("LaunchSession rejected: no active session");
 				return Err(SessionFailure::cancelled());
@@ -226,11 +238,15 @@ impl<B: SessionBackend> SessionCore<B> {
 				Ok(Ok(launched)) => {
 					let capture = B::capture_details(&launched);
 					let desktop_lease = B::desktop_lease(&launched);
+					let desktop_codec_mask = B::desktop_codec_mask(&launched);
+					let desktop_video = B::desktop_video(&launched);
 					let state = SessionState::Launched(launched);
 					match guard.committable(&ticket) {
 						Some(live) => {
 							live.record.capture = capture;
 							live.record.desktop_lease = desktop_lease;
+							live.record.desktop_codec_mask = desktop_codec_mask;
+							live.record.desktop_video = desktop_video;
 							live.state = Some(state);
 							live.transition = None;
 							guard.progress_at = Instant::now();

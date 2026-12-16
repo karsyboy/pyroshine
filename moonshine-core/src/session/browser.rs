@@ -26,6 +26,7 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 
 use crate::session::stream::video::transport::NetworkCredit;
+use crate::session::stream::video::{NegotiatedVideoFormat, VideoCodec, VideoStreamContext};
 
 /// An encoded video frame for the browser, which does its own framing.
 pub struct EncodedFrame {
@@ -193,7 +194,59 @@ impl BrowserEndpoint {
 	}
 }
 
-/// What a browser asks to stream, as stream contexts the web interface negotiated.
+/// The browser's ordered decoder offers and its codec-independent stream parameters.
+/// Game Mode's probe is known at startup; Desktop Mode's is known only after capture is launched.
+pub(crate) struct BrowserVideoOffer {
+	pub template: VideoStreamContext,
+	pub sdr: Vec<NegotiatedVideoFormat>,
+	pub hdr: Vec<NegotiatedVideoFormat>,
+	pub game_codecs: u32,
+	pub game_hdr: bool,
+}
+
+impl BrowserVideoOffer {
+	pub(crate) fn select_game(&self) -> Result<VideoStreamContext, String> {
+		self.select(self.game_codecs, self.game_hdr)
+	}
+
+	/// The desktop capture currently supplies SDR pixels. The browser has separate decoder
+	/// offers for SDR and HDR, so do not select an HDR format from Game Mode's capability.
+	pub(crate) fn select_desktop(&self, mask: u32) -> Result<VideoStreamContext, String> {
+		self.select(mask, false)
+	}
+
+	fn select(&self, mask: u32, hdr: bool) -> Result<VideoStreamContext, String> {
+		let offers = if hdr { &self.hdr } else { &self.sdr };
+		let format = offers
+			.iter()
+			.copied()
+			.find(|format| crate::healthcheck::supports_video_format(mask, *format))
+			.ok_or_else(|| {
+				format!(
+					"This session encodes no {}codec that this browser decodes.",
+					if hdr { "10-bit " } else { "" }
+				)
+			})?;
+		let video = VideoStreamContext {
+			format,
+			..self.template.clone()
+		};
+		video.validate()?;
+		// A PyroWave frame takes the frame's share of the bitrate, within wire v1's bounds.
+		if format.codec == VideoCodec::PyroWave
+			&& crate::session::stream::video::pyrowave::wire_v1_frame_budget(video.bitrate, video.fps).is_none()
+		{
+			return Err(format!(
+				"PyroWave needs between 1 KiB and 3 MiB for each frame: {} Mb/s at {} FPS is outside that. Change the bitrate or the frame rate.",
+				video.bitrate / 1_000_000,
+				video.fps
+			));
+		}
+		Ok(video)
+	}
+}
+
+/// What a browser asks to stream, before selecting the session's video profile.
 pub(crate) struct BrowserStart {
 	/// The application to launch, with its ID, or `None` to resume the running session only.
 	pub application: Option<(crate::session::application::ApplicationConfig, i32)>,
@@ -201,7 +254,7 @@ pub(crate) struct BrowserStart {
 	pub launch_metadata: crate::session::LaunchMetadata,
 	/// The browser's address, for logs and status.
 	pub peer: std::net::IpAddr,
-	pub video: crate::session::stream::video::VideoStreamContext,
+	pub video: BrowserVideoOffer,
 	pub audio: crate::session::stream::audio::AudioStreamContext,
 }
 

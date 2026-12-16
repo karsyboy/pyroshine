@@ -259,6 +259,11 @@ impl Eis {
 		match self.context.read() {
 			Ok(0) => {
 				self.disconnected = true;
+				tracing::debug!(
+					handshake_pending = self.handshake.is_some(),
+					devices = self.devices.len(),
+					"EIS socket closed by the compositor"
+				);
 				return Err("the compositor closed the input connection".into());
 			},
 			Ok(_) => {},

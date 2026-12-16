@@ -33,7 +33,11 @@ impl RtspServer {
 		cseq: i32,
 		grant: &StreamAuthorization,
 	) -> rtsp_types::Response<Vec<u8>> {
-		let description = self.description_for(grant.client_ip());
+		let Some(supported_codecs) = self.session_manager.codec_mask_for(grant, self.supported_codecs).await else {
+			tracing::warn!("Codec capabilities are unavailable for this RTSP generation");
+			return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
+		};
+		let description = self.description_for_codecs(grant.client_ip(), supported_codecs);
 		tracing::debug!("SDP session data: \n{}", description.trim());
 		rtsp_types::Response::builder(request.version(), rtsp_types::StatusCode::Ok)
 			.header(headers::CSEQ, cseq.to_string())

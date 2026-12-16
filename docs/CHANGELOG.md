@@ -14,6 +14,22 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Added
+
+- **Independent Desktop Mode GPU and encoder selection.** Select `desktop.gpu` and `desktop.encoder` separately from Game Mode. Probe the actual desktop GPU before preparing its virtual output, retain its codec results for the session, and reject incompatible RTSP profiles without silently changing the requested codec.
+
+### Fixed
+
+- **Browser Desktop Mode codec negotiation.** Select the browser's SDR codec from the actual desktop GPU's session probe, not the Game Mode advertisement. Validate retained capabilities on resume before changing authorization, return the actual selected format in SERVER_READY, and restore newly launched desktops when no offered codec is available. The Play page distinguishes capture mode from launcher origin and defers optional desktop codec support to the session probe.
+
+- **Desktop takeover waits for the selected video profile.** Prepare capture and authorize input before the first PLAY, but defer the sole virtual display and audio routing until its format has been accepted. An unchanged first PLAY commits once; a different initial mode can replace the prepared virtual output without losing its recovery identity. A resume before PLAY only records the new client's scale preference. RTSP refuses stale or unprobed desktop capabilities instead of using the Game Mode mask. An HDR-capable conventional desktop stream initially signals SDR, without changing its negotiated bit depth or codec.
+
+- **Desktop startup and session reporting.** Connect EIS after video capture is prepared and before display takeover, preserving prior consent and rollback. Record capture failure before draining the video consumer; accept a lost guard reply only if recovery is independently confirmed complete. Report the negotiated capture synchronization and use the actual session GPU and its encoder probe for statistics and management.
+
+- **Desktop capture accepts pictureless PipeWire buffers.** Empty and cursor-only updates may reuse their previous timeline points without replacing the last usable picture. Unused new buffers schedule release against producer completion rather than signalling before rendering completes. Explicit synchronization remains automatically negotiated.
+
+- **GNOME virtual monitor recovery and replacement.** Keep live virtual monitors enabled during a temporary handoff to a physical or replacement output, close the ScreenCast producers, and wait for their removal before applying the final layout. Retain recovery state on failure and refuse DisplayConfig requests that would disable live platform virtual monitors.
+
 ## [v0.25.0] - 2026-12-16
 
 First stable 0.25 release; it collects the changes from v0.25.0-prerelease.1 and v0.25.0-prerelease.2 and adds the reorganized Settings page, clearer failure reasons and the restructured server code.

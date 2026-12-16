@@ -544,6 +544,28 @@ fn desktop() -> Section {
 			FieldKind::Bool,
 		),
 		setting(
+			"desktop.gpu",
+			"Desktop GPU",
+			"Optional render node path, name or PCI address matching the desktop compositor. Automatic uses Wayland DMA-BUF feedback or a unique render node.",
+			text(true, Some("Automatic"), &[]),
+		)
+		.advanced(),
+		setting(
+			"desktop.encoder",
+			"Desktop encoder",
+			"Conventional encoder for Desktop Mode, probed on the desktop GPU at each launch.",
+			choices(
+				&[
+					EncoderPreference::Auto,
+					EncoderPreference::Vulkan,
+					EncoderPreference::Vaapi,
+					EncoderPreference::Nvenc,
+				],
+				encoder_preference,
+			),
+		)
+		.advanced(),
+		setting(
 			"desktop.title",
 			"Entry title",
 			"Name of the Desktop Mode entry in the client's app list. Changing it also changes the entry's ID.",

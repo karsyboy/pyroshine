@@ -227,7 +227,17 @@ impl Gnome {
 		Ok(result)
 	}
 	pub fn apply(&mut self, desired: &Snapshot) -> Result<()> {
-		let (serial, monitors, _, _) = self.current()?;
+		let (serial, monitors, logicals, _) = self.current()?;
+		// Check the actual topology associated with this serial, not an earlier
+		// guard snapshot. Removing a live platform virtual monitor through
+		// DisplayConfig can crash Mutter. Close its producer instead.
+		if logicals
+			.iter()
+			.flat_map(|logical| &logical.5)
+			.any(|spec| spec.1 == "MetaVendor" && !desired.outputs.iter().any(|o| o.enabled && o.key == key(spec)))
+		{
+			return Err("Refusing to disable a live GNOME virtual monitor through DisplayConfig".into());
+		}
 		let mut groups: std::collections::BTreeMap<u32, AppliedLogical<'_>> = Default::default();
 		for output in desired.outputs.iter().filter(|o| o.enabled) {
 			let (spec, modes, props) = monitors
@@ -267,6 +277,11 @@ impl Gnome {
 			properties.insert("layout-mode", Value::from(layout));
 		}
 		let logicals: Vec<_> = groups.into_values().collect();
+		tracing::info!(
+			serial,
+			logical_outputs = logicals.len(),
+			"Applying temporary GNOME display configuration"
+		);
 		self.runtime
 			.block_on(async {
 				let proxy = zbus::Proxy::new(&self.connection, DISPLAY, DISPLAY_PATH, DISPLAY).await?;
@@ -279,6 +294,7 @@ impl Gnome {
 	}
 	pub fn retire(&mut self, id: &str) -> Result<()> {
 		if let Some(output) = self.virtuals.get(id) {
+			tracing::info!("Stopping GNOME virtual monitor ScreenCast producer");
 			self.runtime
 				.block_on(async {
 					zbus::Proxy::new(

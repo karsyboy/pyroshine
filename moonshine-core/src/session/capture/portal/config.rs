@@ -3,6 +3,7 @@
 use super::desktop::DesktopSession;
 use super::input::InputTransport;
 use crate::session::capture::CaptureCapabilities;
+use crate::session::stream::video::{ConversionQueueMode, EncoderPreference, EncoderTable};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -15,6 +16,10 @@ pub(super) const APP_ID: &str = "pyroshine";
 pub struct DesktopConfig {
 	/// Offer Desktop Mode to clients as its own application entry.
 	pub enabled: bool,
+	/// Optional GPU matching the desktop compositor's main DMA-BUF device.
+	pub gpu: Option<String>,
+	/// Conventional encoders for Desktop Mode, independent of Game Mode.
+	pub encoder: EncoderPreference,
 	/// Title of that entry in Moonlight.
 	pub title: String,
 	/// Let the client control the desktop's keyboard and pointer (the desktop
@@ -30,6 +35,8 @@ impl Default for DesktopConfig {
 	fn default() -> Self {
 		Self {
 			enabled: false,
+			gpu: None,
+			encoder: EncoderPreference::Auto,
 			title: "Desktop Mode".to_string(),
 			input: true,
 			audio: true,
@@ -43,9 +50,9 @@ impl Default for DesktopConfig {
 pub(crate) struct PortalCaptureConfig {
 	pub desktop: DesktopConfig,
 	pub client_identity: Option<String>,
-	/// `compositor.gpu`: the GPU to import on when the compositor does not
-	/// advertise its own.
-	pub gpu: Option<String>,
+	/// Production sessions probe encoders before takeover. Capture-only tools
+	/// do not need an encoder.
+	pub conversion_queue: Option<ConversionQueueMode>,
 	/// Where the restore token is kept; `None` disables restoring.
 	pub restore_token: Option<PathBuf>,
 	/// Frame rate asked of the compositor: the launching client's.
@@ -53,6 +60,8 @@ pub(crate) struct PortalCaptureConfig {
 	pub resolution: (u32, u32),
 	pub diagnostics: bool,
 	pub implicit_sync: bool,
+	/// Production sessions defer the sole-output takeover until the first PLAY.
+	pub defer_takeover: bool,
 }
 
 /// The captured output.
@@ -78,10 +87,20 @@ pub(crate) enum Consent {
 	Requested,
 }
 
+/// Codec support belongs to this desktop capture context and launch only.
+#[derive(Clone, Debug)]
+pub(crate) struct DesktopVideoCapabilities {
+	pub supported_codecs: u32,
+	pub gpu_name: String,
+	pub encoder: EncoderPreference,
+	pub encoder_table: EncoderTable,
+}
+
 /// Desktop Mode readiness, reported once.
 #[derive(Clone, Debug)]
 pub(crate) struct DesktopReady {
 	pub capabilities: CaptureCapabilities,
+	pub video: Option<DesktopVideoCapabilities>,
 	pub desktop: DesktopSession,
 	pub output: CapturedOutput,
 	pub input: InputTransport,

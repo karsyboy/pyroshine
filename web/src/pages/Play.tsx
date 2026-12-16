@@ -70,9 +70,10 @@ export type AppSettingsMap = Record<string, AppSettings>;
 /** Codecs the menu offers. Chromium refuses Pixelforge's AV1 key frames ("marked as type key but
  * wasn't a key frame"), though dav1d and Moonlight decode them, so AV1 is not offered until that is
  * understood; Automatic chooses HEVC or H.264 first anyway. PyroWave needs WebGPU here and a host
- * that encodes it (`hostCodecs`, the capability IDs). */
-export function offeredCodecs(decodable: BrowserCodec[], hostCodecs: string[]): BrowserCodec[] {
-  return decodable.filter((codec) => codec !== "av1" && (codec !== "pyrowave" || hostCodecs.includes("pyrowave")));
+ * that encodes it (`hostCodecs`, the capability IDs). Desktop capabilities are probed at
+ * launch, so its PyroWave choice must not depend on Game Mode's startup advertisement. */
+export function offeredCodecs(decodable: BrowserCodec[], hostCodecs: string[], desktop = false): BrowserCodec[] {
+  return decodable.filter((codec) => codec !== "av1" && (codec !== "pyrowave" || desktop || hostCodecs.includes("pyrowave")));
 }
 
 /** The bitrate PyroWave needs for a picture, in Mb/s: about 1 bit per pixel (1.5 with full chroma),
@@ -267,7 +268,8 @@ export function PlayPage() {
 
   const missing = engine?.missingFeatures() ?? null;
   const hostCodecs = useMemo(() => (daemon.server?.capabilities.codecs ?? []).map((codec) => codec.id), [daemon.server]);
-  const codecs = useMemo(() => offeredCodecs(decodable, hostCodecs), [decodable, hostCodecs]);
+  const gameCodecs = useMemo(() => offeredCodecs(decodable, hostCodecs), [decodable, hostCodecs]);
+  const desktopCodecs = useMemo(() => offeredCodecs(decodable, hostCodecs, true), [decodable, hostCodecs]);
   const speakers = engine?.speakerChannels() ?? 2;
   const session = daemon.session?.session ?? null;
   const phase = daemon.session?.phase ?? "idle";
@@ -292,11 +294,13 @@ export function PlayPage() {
     return settingsDifferences(own, base, codecLabel);
   };
   // The codec, HDR and chroma that a stream with `settings` gets on this browser and host.
-  const capabilities = (settings: PlaySettings) => {
+  const capabilities = (settings: PlaySettings, desktop: boolean) => {
+    const codecs = desktop ? desktopCodecs : gameCodecs;
     const pyrowave = settings.codec === "pyrowave" && codecs.includes("pyrowave");
-    const serverHdr = (daemon.server?.capabilities.hdr_advertised ?? false) && (!pyrowave || hostCodecs.includes("pyrowave_hdr"));
+    const serverHdr = !desktop && (daemon.server?.capabilities.hdr_advertised ?? false) && (!pyrowave || hostCodecs.includes("pyrowave_hdr"));
     const hdrProblem = pyrowave ? hdrProblems.pyrowave : hdrProblems.video;
-    return { pyrowave, serverHdr, hdrProblem, yuv444: pyrowave && settings.yuv444 && hostCodecs.includes("pyrowave_444") };
+    const full444 = desktop || hostCodecs.includes("pyrowave_444");
+    return { codecs, serverHdr, hdrProblem, full444, yuv444: pyrowave && settings.yuv444 && full444 };
   };
 
   const play = (application: LibraryApplication | null, title: string) => {
@@ -305,7 +309,10 @@ export function PlayPage() {
     // A resumed session uses its application's settings.
     const key = application?.key ?? applications.find((candidate) => candidate.id === session?.application.id)?.key;
     const settings = effectiveSettings(defaults, appSettings, key);
-    const { serverHdr, hdrProblem, yuv444 } = capabilities(settings);
+    const desktop = application
+      ? application.mode === "desktop"
+      : session?.capture?.mode === "desktop" || applications.find((candidate) => candidate.id === session?.application.id)?.mode === "desktop";
+    const { codecs, serverHdr, hdrProblem, yuv444 } = capabilities(settings, desktop);
     if (application) {
       const next = markPlayed(recent, application.key);
       setRecent(next);
@@ -345,11 +352,13 @@ export function PlayPage() {
     });
   };
 
-  const ready = engine !== null && missing === null && codecs.length > 0;
   const resumable = session !== null && (phase === "client_disconnected" || phase === "reconnecting");
   // While a session runs, the stage shows it: resume it here, or see that another device has it.
   const running = session ? (applications.find((application) => application.id === session.application.id) ?? null) : null;
   const featured = session ? running : selected;
+  const featuredDesktop = session ? session.capture?.mode === "desktop" || featured?.mode === "desktop" : featured?.mode === "desktop";
+  const codecs = featuredDesktop ? desktopCodecs : gameCodecs;
+  const ready = engine !== null && missing === null && codecs.length > 0;
   const featuredTitle = session ? session.application.title : (selected?.title ?? null);
   const canPlay = ready && !streaming && (session ? resumable : selected !== null);
   const stageStatus = streaming
@@ -446,7 +455,8 @@ export function PlayPage() {
   const codecName = featuredSettings.codec !== "auto" && codecs.includes(featuredSettings.codec) ? codecLabel(featuredSettings.codec) : null;
   const featuredOwn = featured ? appSettings[featured.key] !== undefined : false;
   const editedSettings = effectiveSettings(defaults, appSettings, editing);
-  const edited = capabilities(editedSettings);
+  const editedDesktop = editing !== null && drawerApp?.mode === "desktop";
+  const edited = capabilities(editedSettings, editedDesktop);
 
   return (
     <Box>
@@ -500,7 +510,7 @@ export function PlayPage() {
                 onSelect={() => (at === index && !session ? launch() : select(at))}
                 onPlay={() => {
                   select(at);
-                  if (ready && !session) play(application, application.title);
+                  if (engine && !missing && !session && (application.mode === "desktop" ? desktopCodecs : gameCodecs).length > 0) play(application, application.title);
                 }}
                 onSettings={() => {
                   select(at);
@@ -523,9 +533,10 @@ export function PlayPage() {
         editingApplication={editing !== null}
         onScope={(application) => setEditing(application ? drawerApp!.key : null)}
         onUseDefaults={() => editing !== null && useDefaults(editing)}
-        codecs={codecs}
+        codecs={edited.codecs}
         codecNames={engine?.CODEC_NAMES}
-        full444={hostCodecs.includes("pyrowave_444")}
+        full444={edited.full444}
+        desktop={editedDesktop}
         speakers={speakers}
         serverHdr={edited.serverHdr}
         hdrProblem={edited.hdrProblem}
@@ -807,6 +818,7 @@ function SettingsDrawer({
   codecs,
   codecNames,
   full444,
+  desktop,
   speakers,
   serverHdr,
   hdrProblem,
@@ -825,8 +837,9 @@ function SettingsDrawer({
   onUseDefaults: () => void;
   codecs: BrowserCodec[];
   codecNames: Record<string, string> | undefined;
-  /** The host encodes PyroWave 4:4:4. */
+  /** The host encodes PyroWave 4:4:4, or the desktop probe will check it. */
   full444: boolean;
+  desktop: boolean;
   speakers: number;
   serverHdr: boolean;
   hdrProblem: string | null;
@@ -942,9 +955,11 @@ function SettingsDrawer({
           setSettings({ codec, ...(codec === "pyrowave" ? withPyroWaveBitrate(settings.yuv444) : {}) });
         }}
         helperText={
-          codecs.includes("pyrowave")
-            ? "Automatic chooses HEVC or H.264. PyroWave, only when chosen here, is decoded with WebGPU: the least delay, for several times the bitrate."
-            : undefined
+          desktop
+            ? "The desktop GPU is checked when streaming starts. Automatic selects a compatible codec; PyroWave is only used when selected explicitly."
+            : codecs.includes("pyrowave")
+              ? "Automatic chooses HEVC or H.264. PyroWave, only when chosen here, is decoded with WebGPU: the least delay, for several times the bitrate."
+              : undefined
         }
       >
         <MenuItem value="auto">Automatic</MenuItem>
@@ -1000,7 +1015,7 @@ function SettingsDrawer({
                 HDR
               </Typography>
               <Typography variant="caption" color="text.secondary">
-                {!serverHdr ? "HDR isn't available on this host." : hdrProblem ? sentence(hdrProblem) : "10-bit HDR10 when the game renders HDR."}
+                {desktop ? "Desktop Mode captures SDR content." : !serverHdr ? "HDR isn't available on this host." : hdrProblem ? sentence(hdrProblem) : "10-bit HDR10 when the game renders HDR."}
               </Typography>
             </Box>
           }

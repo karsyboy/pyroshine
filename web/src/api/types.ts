@@ -700,6 +700,8 @@ export interface LibrarySource {
 export type ApplicationState = "available" | "stale" | "hidden" | "shadowed" | "duplicate";
 
 export interface LibraryApplication {
+  /** Capture mode, not the launcher origin; absent from older daemons. */
+  mode?: "game" | "desktop" | null;
   key: string;
   id: number;
   title: string;

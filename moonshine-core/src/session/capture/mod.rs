@@ -172,6 +172,7 @@ pub(crate) struct CaptureEndpoints {
 /// Configuration of every backend; the session's backend uses its part.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CaptureSettings {
+	pub conversion_queue: crate::session::stream::video::ConversionQueueMode,
 	pub compositor: CompositorConfig,
 	pub desktop: portal::DesktopConfig,
 }
@@ -207,9 +208,10 @@ impl CaptureSource {
 				let config = portal::PortalCaptureConfig {
 					diagnostics: false,
 					implicit_sync: false,
+					defer_takeover: true,
 					desktop: settings.desktop,
 					client_identity: context.client_identity.clone(),
-					gpu: None,
+					conversion_queue: Some(settings.conversion_queue),
 					restore_token: portal::token::default_path(),
 					refresh_rate: context.refresh_rate,
 					resolution: context.resolution,
@@ -246,6 +248,30 @@ pub(crate) enum LiveCapture {
 }
 
 impl LiveCapture {
+	pub(crate) fn desktop_video(&self) -> Option<&portal::DesktopVideoCapabilities> {
+		match self {
+			Self::Desktop(desktop) => desktop.ready().video.as_ref(),
+			Self::Isolated(_) => None,
+		}
+	}
+
+	/// Game Mode is validated by its startup advertisement; Desktop Mode
+	/// also needs the independent probe of its actual capture device.
+	pub(crate) fn validate_video(
+		&self,
+		format: crate::session::stream::video::NegotiatedVideoFormat,
+	) -> Result<(), StreamError> {
+		if matches!(self, Self::Desktop(_))
+			&& !self
+				.desktop_video()
+				.is_some_and(|video| crate::healthcheck::supports_video_format(video.supported_codecs, format))
+		{
+			tracing::warn!(?format, "The negotiated profile is not supported on the desktop GPU");
+			return Err(StreamError::UnsupportedVideoFormat);
+		}
+		Ok(())
+	}
+
 	pub(crate) fn desktop_lease(&self) -> Option<String> {
 		match self {
 			Self::Desktop(d) => Some(d.ready().lease.clone()),

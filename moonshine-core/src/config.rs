@@ -435,6 +435,23 @@ mod tests {
 	}
 
 	#[test]
+	fn desktop_encoder_and_gpu_defaults_are_independent() {
+		use crate::session::stream::video::EncoderPreference;
+		let legacy: Config = toml::from_str("[stream.video]\nencoder = \"nvenc\"\n[desktop]\nenabled = true").unwrap();
+		assert_eq!(legacy.stream.video.encoder, EncoderPreference::Nvenc);
+		assert_eq!(legacy.desktop.encoder, EncoderPreference::Auto);
+		assert_eq!(legacy.desktop.gpu, None);
+		let explicit: Config = toml::from_str(
+			"[compositor]\ngpu = \"0000:01:00.0\"\n[stream.video]\nencoder = \"nvenc\"\n[desktop]\ngpu = \"0000:00:02.0\"\nencoder = \"vaapi\"",
+		).unwrap();
+		let roundtrip: Config = toml::from_str(&toml::to_string(&explicit).unwrap()).unwrap();
+		assert_eq!(roundtrip.compositor.gpu.as_deref(), Some("0000:01:00.0"));
+		assert_eq!(roundtrip.desktop.gpu.as_deref(), Some("0000:00:02.0"));
+		assert_eq!(roundtrip.stream.video.encoder, EncoderPreference::Nvenc);
+		assert_eq!(roundtrip.desktop.encoder, EncoderPreference::Vaapi);
+	}
+
+	#[test]
 	fn desktop_grace_defaults_round_trips_and_is_bounded() {
 		assert_eq!(Config::default().desktop.disconnect_grace_secs, 30);
 		for seconds in [0, 30, 86400] {

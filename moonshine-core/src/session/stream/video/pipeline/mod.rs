@@ -73,6 +73,7 @@ pub(crate) struct VideoPipeline {
 	pub config: VideoStreamConfig,
 	/// The startup probe's backend for each profile; may be empty.
 	pub encoder_table: EncoderTable,
+	pub capture_sdr_only: bool,
 	pub context: VideoStreamContext,
 	pub keys: SessionKeysReceiver,
 	/// Frames for a browser's generation are handed over encoded instead of
@@ -119,6 +120,7 @@ impl VideoPipeline {
 			capture_context,
 			config: self.config,
 			encoder_table: self.encoder_table,
+			capture_sdr_only: self.capture_sdr_only,
 			context: self.context,
 			keys_rx: self.keys,
 			demand: DemandTracker::new(self.demand),
@@ -156,6 +158,7 @@ struct VideoPipelineInner {
 	capture_context: VideoContext,
 	config: VideoStreamConfig,
 	encoder_table: EncoderTable,
+	capture_sdr_only: bool,
 	/// The stream as the current epoch negotiated it.
 	context: VideoStreamContext,
 	keys_rx: SessionKeysReceiver,

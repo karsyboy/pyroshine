@@ -3,7 +3,6 @@
 use super::dbus::{PortalError, PortalSession, SessionRequest};
 use super::desktop::{DesktopKind, DesktopSession};
 use crate::session::failure::SessionFailure;
-use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -20,7 +19,6 @@ pub(super) const CONSENT_TIMEOUT: Duration = Duration::from_secs(45);
 pub(super) struct PortalSetup {
 	pub(super) desktop: DesktopSession,
 	pub(super) session: Option<PortalSession>,
-	pub(super) eis: Option<OwnedFd>,
 	pub(super) consent: Consent,
 }
 
@@ -62,7 +60,6 @@ pub(super) async fn setup(
 		return Ok(PortalSetup {
 			desktop,
 			session: None,
-			eis: None,
 			consent: Consent::Requested,
 		});
 	}
@@ -81,28 +78,24 @@ pub(super) async fn setup(
 		})?;
 	let required = dbus::DEVICE_KEYBOARD | dbus::DEVICE_POINTER;
 	if session.devices & required != required {
+		let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
 		return Err(capture_failure(
 			"desktop_input_denied",
 			"Desktop Mode requires keyboard and pointer authorization",
 		));
 	}
-	let eis = session
-		.connect_to_eis()
-		.await
-		.map_err(|e| portal_failure(&e, Some(desktop.kind)))?;
 	if let (Some(path), Some(token)) = (&config.restore_token, &session.restore_token) {
 		token::store(path, token);
 	}
 	Ok(PortalSetup {
 		desktop,
 		session: Some(session),
-		eis: Some(eis),
 		consent: if offered { Consent::Restored } else { Consent::Requested },
 	})
 }
 
-/// The render node to import frames on: the compositor's main device, which
-/// `compositor.gpu` must match when set.
+/// The desktop's announced device is authoritative. When feedback is absent,
+/// an explicit desktop GPU or an unambiguous single render node is required.
 pub(super) fn capture_render_node(
 	config: &PortalCaptureConfig,
 	desktop: &DesktopSession,
@@ -113,30 +106,53 @@ pub(super) fn capture_render_node(
 			format!("Cannot identify the desktop's GPU: {error}."),
 		)
 	})?;
-	let compositor_node = main.and_then(device::render_node);
-	match (compositor_node, &config.gpu) {
-		(Some(node), Some(_)) => {
-			let configured = crate::healthcheck::find_render_node(&config.gpu)
-				.map_err(|error| capture_failure("desktop_gpu_mismatch", error))?;
-			if device::device_number(&configured) != device::device_number(&node) {
+	let configured = config
+		.desktop
+		.gpu
+		.as_ref()
+		.map(|_| {
+			crate::healthcheck::find_render_node_without_override(&config.desktop.gpu)
+				.map_err(|error| capture_failure("desktop_gpu_mismatch", error))
+		})
+		.transpose()?;
+	if let Some(main) = main {
+		let node = device::render_node(main).ok_or_else(|| {
+			capture_failure(
+				"desktop_gpu_mismatch",
+				"The desktop's announced DRM device has no render node",
+			)
+		})?;
+		if let Some(configured) = configured {
+			let number = device::device_number(&node);
+			if number.is_none() || number != device::device_number(&configured) {
 				return Err(SessionFailure::new(
 					"desktop_gpu_mismatch",
 					format!(
-						"The desktop renders on {} but compositor.gpu selects {}.",
+						"The desktop renders on {} but desktop.gpu selects {}.",
 						node.display(),
 						configured.display()
 					),
 				)
-				.with_hint(
-					"Desktop Mode encodes on the GPU the desktop renders on; remove compositor.gpu or set it to that GPU.",
-				));
+				.with_hint("Remove desktop.gpu or select the desktop compositor's GPU."));
 			}
-			Ok(node)
-		},
-		(Some(node), None) => Ok(node),
-		(None, gpu) => {
-			tracing::info!("The desktop compositor advertises no main DMA-BUF device; using the configured GPU");
-			crate::healthcheck::find_render_node(gpu).map_err(|error| capture_failure("desktop_capture_failed", error))
-		},
+		}
+		return Ok(node);
+	}
+	if let Some(node) = configured {
+		return Ok(node);
+	}
+	let nodes: Vec<_> = std::fs::read_dir("/dev/dri")
+		.map_err(|e| capture_failure("desktop_capture_failed", format!("Cannot list render nodes: {e}")))?
+		.filter_map(Result::ok)
+		.filter(|entry| entry.file_name().to_string_lossy().starts_with("renderD"))
+		.map(|entry| entry.path())
+		.collect();
+	match nodes.as_slice() {
+		[node] => Ok(node.clone()),
+		_ => Err(SessionFailure::new(
+			"desktop_gpu_mismatch",
+			"The desktop did not announce a DMA-BUF device and no unique render node is available.",
+		)
+		.with_hint("Set desktop.gpu to the GPU used by the desktop compositor.")),
 	}
 }
