@@ -31,7 +31,7 @@ use moonshine_core::ShutdownReason;
 use moonshine_core::config::ApplicationConfig;
 use moonshine_core::healthcheck;
 use moonshine_core::session::compositor::{CaptureMode, CompositorConfig};
-use moonshine_core::session::manager::SessionManager;
+use moonshine_core::session::manager::{SessionManager, SessionManagerConfig};
 use moonshine_core::session::stream::audio::{AudioChannels, AudioConfig, AudioStreamConfig, AudioStreamContext};
 use moonshine_core::session::stream::control::ControlStreamConfig;
 use moonshine_core::session::stream::video::pyrowave_protocol::PyroWaveDialect;
@@ -439,36 +439,37 @@ fn session_manager(
 	shutdown: &ShutdownManager<ShutdownReason>,
 ) -> Result<SessionManager, BoxError> {
 	SessionManager::new(
-		CompositorConfig {
-			capture_mode: if args.composited {
-				CaptureMode::Composited
-			} else {
-				CaptureMode::Auto
+		SessionManagerConfig {
+			compositor: CompositorConfig {
+				capture_mode: if args.composited {
+					CaptureMode::Composited
+				} else {
+					CaptureMode::Auto
+				},
+				bench_pointer: super::bench_pointer(args),
+				detached_frame_rate: args.detached_frame_rate,
+				..Default::default()
 			},
-			bench_pointer: super::bench_pointer(args),
-			detached_frame_rate: args.detached_frame_rate,
-			..Default::default()
-		},
-		Default::default(),
-		VideoStreamConfig {
-			encoder: super::encoder_preference(args),
+			video: VideoStreamConfig {
+				encoder: super::encoder_preference(args),
+				..Default::default()
+			},
+			audio: AudioStreamConfig {
+				port: 0,
+				microphone: false,
+				..Default::default()
+			},
+			control: ControlStreamConfig {
+				port: 0,
+				..Default::default()
+			},
+			address: Ipv4Addr::LOCALHOST.to_string(),
+			stream_timeout: Duration::from_secs(STREAM_TIMEOUT_SECS),
+			inhibit_sleep: false,
+			frame_limit: super::frame_limit(args)?,
 			encoder_table: table.clone(),
 			..Default::default()
 		},
-		AudioStreamConfig {
-			port: 0,
-			microphone: false,
-			..Default::default()
-		},
-		ControlStreamConfig {
-			port: 0,
-			..Default::default()
-		},
-		Ipv4Addr::LOCALHOST.to_string(),
-		STREAM_TIMEOUT_SECS,
-		false,
-		super::frame_limit(args)?,
-		Default::default(),
 		shutdown.clone(),
 	)
 	.map_err(|()| boxed_error("Failed to create session manager"))

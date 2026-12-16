@@ -532,7 +532,7 @@ fn negotiate(
 				NegotiatedVideoFormat::sdr(codec, chroma, BitDepth::Eight, ColorRange::Limited)
 			}
 		})
-		.find(|format| crate::healthcheck::supports_video_format(management.supported_codecs, *format))
+		.find(|format| crate::healthcheck::supports_video_format(management.host.supported_codecs, *format))
 		.ok_or_else(|| {
 			format!(
 				"This computer encodes no {}codec that this browser decodes.",
@@ -979,6 +979,7 @@ async fn write_message(send: &mut SendStream, kind: u8, payload: &[u8]) -> Resul
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::management::HostCapabilities;
 
 	fn webtransport() -> WebTransport {
 		WebTransport {
@@ -1130,10 +1131,13 @@ mod tests {
 			ServerFacts {
 				version: "test".into(),
 				config_path,
-				supported_codecs: crate::healthcheck::CODEC_H264,
+				host: HostCapabilities {
+					supported_codecs: crate::healthcheck::CODEC_H264,
+					dma_buf: true,
+					gpu_name: "Test GPU".into(),
+					..Default::default()
+				},
 				hdr_advertised: false,
-				dma_buf: true,
-				gpu_name: "Test GPU".into(),
 				health: None,
 			},
 			&config,

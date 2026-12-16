@@ -1,6 +1,7 @@
 //! End-to-end tests of the management interface over a private D-Bus
 //! daemon, through the same client proxy the tray and the commands use.
 
+use crate::management::HostCapabilities;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -133,10 +134,13 @@ impl Harness {
 		let facts = ServerFacts {
 			version: "test".into(),
 			config_path: config_path.clone(),
-			supported_codecs: crate::healthcheck::CODEC_H264 | crate::healthcheck::CODEC_PYROWAVE,
+			host: HostCapabilities {
+				supported_codecs: crate::healthcheck::CODEC_H264 | crate::healthcheck::CODEC_PYROWAVE,
+				dma_buf: true,
+				gpu_name: "Test GPU".into(),
+				..Default::default()
+			},
 			hdr_advertised: false,
-			dma_buf: true,
-			gpu_name: "Test GPU".into(),
 			health: None,
 		};
 		let management = Arc::new(Management::new(

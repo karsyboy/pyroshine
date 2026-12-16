@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
@@ -129,7 +130,7 @@ impl ControlStream {
 
 	pub fn start(
 		self,
-		stream_timeout: u64,
+		stream_timeout: Duration,
 		context: ControlStreamContext,
 		video_handle: VideoStreamHandle,
 		audio_trigger: AudioStartHandle,

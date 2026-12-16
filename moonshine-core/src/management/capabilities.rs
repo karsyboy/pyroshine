@@ -29,10 +29,10 @@ pub(super) fn server_info(facts: &ServerFacts, config: &Config) -> ServerInfo {
 		started_at_ms: unix_millis(SystemTime::now()),
 		config_path: facts.config_path.display().to_string(),
 		capabilities: Capabilities {
-			codecs: codec_capabilities(facts.supported_codecs),
+			codecs: codec_capabilities(facts.host.supported_codecs),
 			hdr_advertised: facts.hdr_advertised,
-			dma_buf: facts.dma_buf,
-			gpu: facts.gpu_name.clone(),
+			dma_buf: facts.host.dma_buf,
+			gpu: facts.host.gpu_name.clone(),
 		},
 		health: facts.health.as_ref().map(|report| health_report(report, false)),
 		listeners: Listeners {

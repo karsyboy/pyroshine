@@ -146,7 +146,7 @@ async fn detach_active_peer(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_control_loop(
-	stream_timeout: u64,
+	stream_timeout: Duration,
 	mut host: Host,
 	video_handle: VideoStreamHandle,
 	audio_trigger: AudioStartHandle,
@@ -168,10 +168,7 @@ pub(super) async fn run_control_loop(
 	// Only the peer that authenticated the current generation is dispatched
 	// to and receives feedback.
 	let mut authorization_rx = context.authorization_rx.clone();
-	let mut peers = ControlPeers::new(
-		authorization_rx.borrow_and_update().generation(),
-		Duration::from_secs(stream_timeout),
-	);
+	let mut peers = ControlPeers::new(authorization_rx.borrow_and_update().generation(), stream_timeout);
 	let mut browser = authorization_rx
 		.borrow()
 		.browser()
@@ -460,7 +457,7 @@ pub(super) async fn run_control_loop(
 				if let Some(peer_id) = peers.take_expired(std::time::Instant::now()) {
 					tracing::info!(
 						%peer_id,
-						timeout_secs = stream_timeout,
+						timeout_secs = stream_timeout.as_secs(),
 						"Control peer sent no ping within the stream timeout; detaching it and retaining the session for resume"
 					);
 					// Graceful, so a client that was merely suspended learns the

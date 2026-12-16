@@ -13,6 +13,7 @@ use crate::{
 	ShutdownReason,
 	app_scanner::Library,
 	clients::{ClientManager, RevokeError},
+	config::RuntimeConfig,
 	ingress::Ingress,
 	session::{frame_limit::FrameLimitConfig, manager::SessionManager},
 	tls::TlsAcceptor,
@@ -69,47 +70,46 @@ pub struct Webserver {
 	limits: WebLimits,
 }
 
+/// The identity this host presents to GameStream clients.
+pub struct HostIdentity {
+	pub unique_id: String,
+	/// PEM text of the server certificate, which clients pin when pairing.
+	pub certificate: String,
+}
+
 impl Webserver {
 	#[allow(clippy::result_unit_err)]
-	#[allow(clippy::too_many_arguments)]
 	pub fn new(
-		name: String,
-		address: String,
-		rtsp_port: u16,
-		encryption_policy: crate::session::stream::encryption::EncryptionPolicy,
-		webserver_config: WebserverConfig,
+		runtime: &RuntimeConfig,
+		identity: HostIdentity,
 		library: Library,
-		supported_codecs: u32,
-		hdr_supported: bool,
-		unique_id: String,
-		// Passing certificate content as string.
-		server_certs: String,
 		client_manager: ClientManager,
 		session_manager: SessionManager,
-		frame_limit: FrameLimitConfig,
 		shutdown: ShutdownManager<ShutdownReason>,
 	) -> Result<Self, ()> {
+		let settings = &runtime.settings;
+		let address = &settings.address;
 		let server = Self {
 			probe_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-			name,
-			rtsp_port,
-			encryption_policy,
-			webserver_config,
+			name: settings.name.clone(),
+			rtsp_port: settings.stream.port,
+			encryption_policy: settings.stream.encryption_policy(),
+			webserver_config: settings.webserver.clone(),
 			library,
-			unique_id,
+			unique_id: identity.unique_id,
 			client_manager,
 			session_manager,
-			server_certs,
-			supported_codecs,
-			hdr_supported,
-			frame_limit,
+			server_certs: identity.certificate,
+			supported_codecs: runtime.host.supported_codecs,
+			hdr_supported: runtime.hdr_advertised(),
+			frame_limit: settings.frame_limit.clone(),
 			replacements: Default::default(),
-			shutdown: shutdown.clone(),
+			shutdown,
 			limits: WebLimits::default(),
 		};
 
 		// Run HTTP webserver.
-		let http_address = resolve_listen_address(&address, server.webserver_config.port)?;
+		let http_address = resolve_listen_address(address, server.webserver_config.port)?;
 		server.spawn_listener("http", http_address, None, ShutdownReason::HttpShutdown);
 
 		// Operator revocation (`POST /unpair`) is restricted to loopback peers.
@@ -138,7 +138,7 @@ impl Webserver {
 		}
 
 		// Run HTTPS webserver.
-		let https_address = resolve_listen_address(&address, server.webserver_config.port_https)?;
+		let https_address = resolve_listen_address(address, server.webserver_config.port_https)?;
 		let acceptor = TlsAcceptor::from_config(
 			server.webserver_config.certificate.clone(),
 			server.webserver_config.private_key.clone(),

@@ -9,6 +9,7 @@ use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 
 use crate::ShutdownReason;
+use crate::config::RuntimeConfig;
 use crate::ingress::Ingress;
 use crate::session::authorization::canonical_ip;
 use crate::session::failure::Problem;
@@ -69,27 +70,22 @@ pub struct RtspServer {
 }
 
 impl RtspServer {
-	#[allow(clippy::too_many_arguments)]
+	/// Serve RTSP on the configured address.
 	pub fn new(
-		address: String,
-		rtsp_port: u16,
-		encryption_policy: EncryptionPolicy,
-		video_config: VideoStreamConfig,
-		audio_config: AudioStreamConfig,
-		control_config: ControlStreamConfig,
+		runtime: &RuntimeConfig,
 		session_manager: SessionManager,
-		supported_codecs: u32,
 		shutdown: ShutdownManager<ShutdownReason>,
 	) -> Self {
+		let settings = &runtime.settings;
 		let server = Self {
-			address,
-			rtsp_port,
-			encryption_policy,
-			video_config: video_config.clone(),
-			audio_config: audio_config.clone(),
-			control_config: control_config.clone(),
+			address: settings.address.clone(),
+			rtsp_port: settings.stream.port,
+			encryption_policy: settings.stream.encryption_policy(),
+			video_config: settings.stream.video.clone(),
+			audio_config: settings.stream.audio.clone(),
+			control_config: settings.stream.control.clone(),
 			session_manager,
-			supported_codecs,
+			supported_codecs: runtime.host.supported_codecs,
 			limits: RtspLimits::default(),
 		};
 

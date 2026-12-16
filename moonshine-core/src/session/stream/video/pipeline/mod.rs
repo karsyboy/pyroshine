@@ -57,6 +57,7 @@ impl VideoPipeline {
 	pub fn new(
 		frame_rx: crate::session::capture::admission::CaptureReceiver,
 		config: VideoStreamConfig,
+		encoder_table: EncoderTable,
 		context: VideoStreamContext,
 		keys_rx: SessionKeysReceiver,
 		packet_tx: mpsc::Sender<VideoPacketMessage>,
@@ -85,6 +86,7 @@ impl VideoPipeline {
 			rate_rx,
 			capture_context,
 			config,
+			encoder_table,
 			context,
 			keys_rx,
 			fec_feedback_rx,
@@ -143,6 +145,8 @@ struct VideoPipelineInner {
 	rate_rx: super::rate::RateReceiver,
 	capture_context: VideoContext,
 	config: VideoStreamConfig,
+	/// The startup probe's backend for each profile; may be empty.
+	encoder_table: EncoderTable,
 	context: VideoStreamContext,
 	keys_rx: SessionKeysReceiver,
 	fec_feedback_rx: watch::Receiver<FrameFecStatus>,

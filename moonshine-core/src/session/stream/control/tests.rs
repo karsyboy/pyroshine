@@ -518,7 +518,7 @@ mod enet {
 				host,
 			}
 			.start(
-				stream_timeout,
+				Duration::from_secs(stream_timeout),
 				ControlStreamContext {
 					keys_rx,
 					authorization_rx,

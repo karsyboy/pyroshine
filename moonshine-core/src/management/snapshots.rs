@@ -5,6 +5,8 @@ use crate::healthcheck;
 use crate::session::manager::SessionView;
 use crate::session::status::{self, ClientPresence, ManagerStatus};
 use crate::session::stream::audio::{AudioQuality, AudioStreamContext};
+use crate::session::stream::video::EncoderPreference;
+use crate::session::stream::video::EncoderTable;
 use crate::session::stream::video::{
 	ColorPrimaries, ColorRange, EncoderBackend, MatrixCoefficients, NegotiatedVideoFormat, TransferFunction,
 	VideoCodec, VideoStreamConfig,
@@ -25,10 +27,9 @@ impl Management {
 			SessionPhase::Idle | SessionPhase::Stopping | SessionPhase::Error => None,
 			_ => {
 				let gpu = self.server.lock().unwrap().capabilities.gpu.clone();
-				self.sessions
-					.session_view()
-					.await
-					.map(|view| session_details(view, &gpu, &self.running_config.stream.video))
+				self.sessions.session_view().await.map(|view| {
+					session_details(view, &gpu, &self.running_config.stream.video, &self.host.encoder_table)
+				})
 			},
 		};
 		SessionSnapshot {
@@ -118,7 +119,12 @@ fn pending_pairing(pending: crate::clients::PendingApproval) -> PendingPairing {
 	}
 }
 
-fn session_details(view: SessionView, gpu: &str, video_config: &VideoStreamConfig) -> SessionDetails {
+fn session_details(
+	view: SessionView,
+	gpu: &str,
+	video_config: &VideoStreamConfig,
+	encoder_table: &EncoderTable,
+) -> SessionDetails {
 	let (video, audio) = match view.streams {
 		Some((video, audio)) => (Some(video), Some(audio)),
 		None => (None, None),
@@ -191,7 +197,7 @@ fn session_details(view: SessionView, gpu: &str, video_config: &VideoStreamConfi
 						gpu: gpu.into(),
 					},
 					_ => {
-						let backend = conventional_backend(video_config, format);
+						let backend = conventional_backend(encoder_table, video_config.encoder, format);
 						EncoderDetails {
 							backend: match backend {
 								EncoderBackend::Vulkan => "vulkan_video",
@@ -248,10 +254,14 @@ fn transport_details(
 /// The backend the pipeline encodes a conventional format with: the startup
 /// probe's choice, or for a profile the table lacks (callers that never
 /// probed) the preference's first candidate, which the pipeline tries first.
-fn conventional_backend(video_config: &VideoStreamConfig, format: NegotiatedVideoFormat) -> EncoderBackend {
+fn conventional_backend(
+	encoder_table: &EncoderTable,
+	preference: EncoderPreference,
+	format: NegotiatedVideoFormat,
+) -> EncoderBackend {
 	healthcheck::profile_bit(format)
-		.and_then(|bit| video_config.encoder_table.get(bit))
-		.unwrap_or(video_config.encoder.candidates()[0])
+		.and_then(|bit| encoder_table.get(bit))
+		.unwrap_or(preference.candidates()[0])
 }
 
 fn audio_details(audio: AudioStreamContext) -> AudioDetails {
@@ -326,15 +336,16 @@ mod encoder_backend_tests {
 	#[test]
 	fn reports_the_startup_backend_of_the_profile() {
 		let h264 = NegotiatedVideoFormat::default();
-		let mut config = VideoStreamConfig {
-			encoder: EncoderPreference::Vaapi,
-			..Default::default()
-		};
+		let mut table = EncoderTable::default();
 		// Without a probe the pipeline takes the preference's first backend.
-		assert_eq!(conventional_backend(&config, h264), EncoderBackend::Vaapi);
-		config
-			.encoder_table
-			.insert(healthcheck::profile_bit(h264).unwrap(), EncoderBackend::Nvenc);
-		assert_eq!(conventional_backend(&config, h264), EncoderBackend::Nvenc);
+		assert_eq!(
+			conventional_backend(&table, EncoderPreference::Vaapi, h264),
+			EncoderBackend::Vaapi
+		);
+		table.insert(healthcheck::profile_bit(h264).unwrap(), EncoderBackend::Nvenc);
+		assert_eq!(
+			conventional_backend(&table, EncoderPreference::Vaapi, h264),
+			EncoderBackend::Nvenc
+		);
 	}
 }

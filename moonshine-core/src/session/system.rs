@@ -9,11 +9,7 @@ use super::capture::{CaptureBackend, CapturePacing, CaptureSettings, CaptureSour
 use super::failure::{SessionFailure, StopCauseSlot};
 use super::inhibit::SleepInhibitor;
 use super::lifecycle::StartLatch;
-use super::manager::SessionShutdownReason;
-use super::manager::{ResumePlan, SessionBackend, StartRequest};
-use super::stream::audio::AudioStreamConfig;
-use super::stream::control::ControlStreamConfig;
-use super::stream::video::VideoStreamConfig;
+use super::manager::{ResumePlan, SessionBackend, SessionManagerConfig, SessionShutdownReason, StartRequest};
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::stream::audio::AudioSource;
 use crate::session::stream::audio::AudioStream;
@@ -25,6 +21,7 @@ use crate::session::stream::video::VideoCodec;
 use crate::session::stream::video::VideoStream;
 use crate::session::stream::video::VideoStreamContext;
 use crate::session::stream::video::VideoStreamHandle;
+use crate::session::stream::video::VideoStreamIo;
 use async_shutdown::ShutdownManager;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -39,23 +36,13 @@ use super::{application, application_environment, capture, failure, frame_limit,
 /// resource-creating work for each transition while the manager owns state,
 /// generations, cancellation and teardown ordering.
 pub(crate) struct SystemSession {
-	pub(crate) capture_settings: CaptureSettings,
-	pub(crate) video_config: VideoStreamConfig,
-	pub(crate) audio_config: AudioStreamConfig,
-	pub(crate) control_config: ControlStreamConfig,
-	pub(crate) address: String,
-	pub(crate) stream_timeout: u64,
-	pub(crate) inhibit_sleep: bool,
+	pub(crate) config: SessionManagerConfig,
 	pub(crate) stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
 	/// Totals of the client's FEC reports, for management telemetry.
 	pub(crate) counters: std::sync::Arc<stream::counters::StreamCounters>,
 	pub(crate) presence_tx: std::sync::Arc<watch::Sender<status::ClientPresence>>,
 	/// Shares the video UDP port with bandwidth calibration runs.
 	pub(crate) video_port: crate::calibration::VideoPortArbiter,
-	/// `[frame_limit]`, applied when an application launches.
-	pub(crate) frame_limit: frame_limit::FrameLimitConfig,
-	/// `[sandbox]`, for each application.
-	pub(crate) sandbox: crate::sandbox::SandboxConfig,
 }
 
 impl SessionBackend for SystemSession {
@@ -82,20 +69,7 @@ impl SessionBackend for SystemSession {
 		}
 		// A calibration run may hold the video port; a session always wins.
 		let _claim = self.video_port.release_for_session().await;
-		InitializedSession::new(
-			self.capture_settings.clone(),
-			self.video_config.clone(),
-			self.audio_config.clone(),
-			self.control_config.clone(),
-			self.address.clone(),
-			context,
-			stop,
-			cause,
-			self.stats_tx.clone(),
-			self.counters.clone(),
-			foreground_tx,
-		)
-		.await
+		InitializedSession::new(self, context, stop, cause, foreground_tx).await
 	}
 
 	async fn launch(
@@ -103,7 +77,9 @@ impl SessionBackend for SystemSession {
 		session: InitializedSession,
 		launch_stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<LaunchedSession, SessionFailure> {
-		session.launch(&self.frame_limit, &self.sandbox, launch_stop).await
+		session
+			.launch(&self.config.frame_limit, &self.config.sandbox, launch_stop)
+			.await
 	}
 
 	async fn start(
@@ -118,14 +94,13 @@ impl SessionBackend for SystemSession {
 			.await?;
 		// Acquire before consuming the session: nothing is owned yet if this
 		// await is cancelled.
-		let sleep_inhibitor = if self.inhibit_sleep {
+		let sleep_inhibitor = if self.config.inhibit_sleep {
 			SleepInhibitor::acquire().await
 		} else {
 			None
 		};
 		session.start(
-			self.video_config.clone(),
-			self.stream_timeout,
+			self.config.stream_timeout,
 			request,
 			sleep_inhibitor,
 			self.presence_tx.clone(),
@@ -231,60 +206,60 @@ pub(crate) struct InitializedSession {
 }
 
 impl InitializedSession {
-	#[allow(clippy::too_many_arguments)]
-	pub(crate) async fn new(
-		capture_settings: CaptureSettings,
-		video_config: VideoStreamConfig,
-		audio_config: AudioStreamConfig,
-		control_config: ControlStreamConfig,
-		address: String,
+	/// Bind the stream sockets and prepare the capture backend.
+	async fn new(
+		backend: &SystemSession,
 		context: SessionContext,
 		stop: ShutdownManager<SessionShutdownReason>,
 		cause: StopCauseSlot,
-		stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
-		counters: std::sync::Arc<stream::counters::StreamCounters>,
 		foreground_tx: watch::Sender<Option<moonshine_management::dto::ForegroundApplication>>,
 	) -> Result<Self, SessionFailure> {
+		let config = &backend.config;
 		// Create HDR metadata watch channel.
 		let (hdr_metadata_tx, hdr_metadata_rx) = watch::channel(HdrModeState::new(context.hdr));
 
 		// Create the capture source, audio stream, video stream, and control stream.
 		// The entry's mode selects the backend: Game Mode is the default.
-		let backend = match context.application.mode {
+		let capture_backend = match context.application.mode {
 			SessionMode::Game => CaptureBackend::Isolated,
 			SessionMode::Desktop => CaptureBackend::Desktop,
 		};
-		let desktop_audio = capture_settings.desktop.audio;
 		let (capture, endpoints) = CaptureSource::new(
-			backend,
-			capture_settings,
+			capture_backend,
+			CaptureSettings {
+				compositor: config.compositor.clone(),
+				desktop: config.desktop.clone(),
+			},
 			&context,
-			video_config.log_stats,
+			config.video.log_stats,
 			stop.clone(),
 			cause.clone(),
 			foreground_tx,
 		);
-		let (audio_port, video_port, control_port) = (audio_config.port, video_config.port, control_config.port);
-		let audio_source = match backend {
+		let audio_source = match capture_backend {
 			CaptureBackend::Isolated => AudioSource::Pulse,
-			CaptureBackend::Desktop => AudioSource::Desktop { capture: desktop_audio },
+			CaptureBackend::Desktop => AudioSource::Desktop {
+				capture: config.desktop.audio,
+			},
 		};
-		let audio = AudioStream::new(audio_config, address.clone(), audio_source, stop.clone())
+		let audio = AudioStream::new(config.audio.clone(), config.address.clone(), audio_source, stop.clone())
 			.await
-			.map_err(|()| stream_setup_failure("audio", audio_port))?
-			.with_counters(counters.clone());
+			.map_err(|()| stream_setup_failure("audio", config.audio.port))?
+			.with_counters(backend.counters.clone());
 		let video_stream = VideoStream::new(
-			video_config.clone(),
-			address.clone(),
-			endpoints.frames,
-			hdr_metadata_tx,
-			stop.clone(),
-			stats_tx,
-			counters,
-			cause.clone(),
+			config.video.clone(),
+			config.encoder_table.clone(),
+			&config.address,
+			VideoStreamIo {
+				frames: endpoints.frames,
+				hdr_metadata: hdr_metadata_tx,
+				stats: backend.stats_tx.clone(),
+				counters: backend.counters.clone(),
+				stop_cause: cause.clone(),
+			},
 		)
 		.await
-		.map_err(|()| stream_setup_failure("video", video_port))?;
+		.map_err(|()| stream_setup_failure("video", config.video.port))?;
 		// Game Mode's pads go to the application's sandbox; Desktop Mode's to the desktop.
 		let device_tag = context
 			.application
@@ -292,8 +267,14 @@ impl InitializedSession {
 			.is_game()
 			.then(|| crate::sandbox::device_tag(pulse_runtime_subdir()));
 		let seat_input = context.application.mode.is_game().then(|| endpoints.input.clone());
-		let control_stream = ControlStream::new(control_config, address, endpoints.input, device_tag, stop.clone())
-			.map_err(|()| stream_setup_failure("control", control_port))?;
+		let control_stream = ControlStream::new(
+			config.control.clone(),
+			config.address.clone(),
+			endpoints.input,
+			device_tag,
+			stop.clone(),
+		)
+		.map_err(|()| stream_setup_failure("control", config.control.port))?;
 
 		Ok(Self {
 			seat_input,
@@ -462,8 +443,7 @@ impl LaunchedSession {
 	/// can drop half-started streams.
 	pub(crate) fn start(
 		self,
-		video_config: VideoStreamConfig,
-		stream_timeout: u64,
+		stream_timeout: Duration,
 		request: StartRequest,
 		sleep_inhibitor: Option<SleepInhibitor>,
 		presence_tx: std::sync::Arc<watch::Sender<status::ClientPresence>>,
@@ -495,7 +475,6 @@ impl LaunchedSession {
 		// Start video stream — gated, returns VideoStreamHandle.
 		let video_handle = video_stream
 			.start(
-				video_config,
 				video_ctx.clone(),
 				keys_rx.clone(),
 				generation,

@@ -6,6 +6,7 @@ use crate::session::SessionKeyData;
 use crate::session::authorization::StreamAuthorization;
 use crate::session::failure::StopCauseSlot;
 use crate::session::manager::SessionEpoch;
+use crate::session::manager::SessionManagerConfig;
 use async_shutdown::ShutdownManager;
 use std::net::IpAddr;
 use std::time::SystemTime;
@@ -21,16 +22,12 @@ impl SessionManager {
 	/// Manager with default stream configuration, for RTSP/ingress tests.
 	pub(crate) fn for_test(shutdown: ShutdownManager<ShutdownReason>) -> Self {
 		Self::new(
-			Default::default(),
-			Default::default(),
-			Default::default(),
-			Default::default(),
-			Default::default(),
-			"127.0.0.1".into(),
-			30,
-			false,
-			Default::default(),
-			Default::default(),
+			SessionManagerConfig {
+				address: "127.0.0.1".into(),
+				stream_timeout: std::time::Duration::from_secs(30),
+				inhibit_sleep: false,
+				..Default::default()
+			},
 			shutdown,
 		)
 		.unwrap()

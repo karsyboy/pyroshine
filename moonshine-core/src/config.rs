@@ -15,8 +15,11 @@ use crate::session::compositor::CompositorConfig;
 pub use crate::session::frame_limit::FrameLimitConfig;
 use crate::session::stream::StreamConfig;
 pub use crate::session::stream::control::input::gamepad::GamepadConfig;
+use crate::session::stream::video::EncoderTable;
 use crate::webserver::WebserverConfig;
 
+/// The configuration file: user-editable settings, not yet checked (see
+/// [`ValidatedConfig`] and [`RuntimeConfig`]).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -85,43 +88,41 @@ fn default_inhibit_sleep() -> bool {
 }
 
 impl Config {
-	#[allow(clippy::result_unit_err)]
-	pub fn read_from_file<P: AsRef<Path>>(file: P) -> Result<Config, ()> {
-		let config =
-			std::fs::read_to_string(file).map_err(|e| tracing::warn!("Failed to open configuration file: {e}"))?;
-		let config: Config =
-			toml::from_str(&config).map_err(|e| tracing::warn!("Failed to parse configuration file: {e}"))?;
-
-		Ok(config)
+	pub fn read_from_file<P: AsRef<Path>>(file: P) -> Result<Config, ConfigError> {
+		let path = file.as_ref();
+		let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+			path: path.to_path_buf(),
+			source,
+		})?;
+		toml::from_str(&text).map_err(|source| ConfigError::Parse {
+			path: path.to_path_buf(),
+			source: Box::new(source),
+		})
 	}
 
-	pub fn load_or_create(path: &PathBuf) -> Result<Config, ()> {
-		let mut config = if path.exists() {
-			Self::read_from_file(path)?
-		} else {
-			tracing::info!(
-				"No config file found at {}, creating a default config file.",
-				path.display()
-			);
-			let config = Self::default();
-
-			let serialized =
-				toml::to_string_pretty(&config).map_err(|e| tracing::error!("Failed to serialize config: {e}"))?;
-
-			let dir = path
-				.parent()
-				.ok_or_else(|| tracing::error!("Failed to get parent directory of config file."))?;
-			std::fs::create_dir_all(dir).map_err(|e| tracing::error!("Failed to create config directory: {e}"))?;
-			std::fs::write(path, serialized).map_err(|e| tracing::error!("Failed to save config file: {e}"))?;
-
-			config
+	/// Read the configuration file, writing a default one first if there is
+	/// none, and check it.
+	pub fn load_or_create(path: &Path) -> Result<ValidatedConfig, ConfigError> {
+		if path.exists() {
+			return ValidatedConfig::new(Self::read_from_file(path)?);
+		}
+		tracing::info!(
+			"No config file found at {}, creating a default config file.",
+			path.display()
+		);
+		let config = Self::default();
+		let text = toml::to_string_pretty(&config)?;
+		let write = || {
+			if let Some(directory) = path.parent() {
+				std::fs::create_dir_all(directory)?;
+			}
+			std::fs::write(path, text)
 		};
-
-		config.resolve_paths()?;
-		config
-			.validate()
-			.map_err(|reason| tracing::error!("Invalid configuration: {reason}"))?;
-		Ok(config)
+		write().map_err(|source| ConfigError::Create {
+			path: path.to_path_buf(),
+			source,
+		})?;
+		ValidatedConfig::new(config)
 	}
 
 	/// Reject settings that would otherwise fail only once a client connects:
@@ -248,18 +249,93 @@ impl Config {
 		applications
 	}
 
-	fn resolve_paths(&mut self) -> Result<(), ()> {
-		let cert_path = self.webserver.certificate.to_string_lossy().to_string();
-		let cert_path =
-			shellexpand::full(&cert_path).map_err(|e| tracing::warn!("Failed to expand certificate path: {e}"))?;
-		self.webserver.certificate = cert_path.to_string().into();
+	/// Expand `~` and environment variables in the TLS identity paths.
+	fn resolve_paths(&mut self) -> Result<(), ConfigError> {
+		let expand = |setting: &'static str, path: &mut PathBuf| {
+			*path = shellexpand::full(&path.to_string_lossy())
+				.map_err(|source| ConfigError::Path { setting, source })?
+				.as_ref()
+				.into();
+			Ok(())
+		};
+		expand("webserver.certificate", &mut self.webserver.certificate)?;
+		expand("webserver.private_key", &mut self.webserver.private_key)
+	}
+}
 
-		let private_key_path = self.webserver.private_key.to_string_lossy().to_string();
-		let private_key_path = shellexpand::full(&private_key_path)
-			.map_err(|e| tracing::warn!("Failed to expand private key path: {e}"))?;
-		self.webserver.private_key = private_key_path.to_string().into();
+/// Why the configuration cannot be used.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+	#[error("cannot read the configuration file {}: {source}", path.display())]
+	Read { path: PathBuf, source: std::io::Error },
+	#[error("cannot parse the configuration file {}: {source}", path.display())]
+	Parse {
+		path: PathBuf,
+		source: Box<toml::de::Error>,
+	},
+	#[error("cannot create the configuration file {}: {source}", path.display())]
+	Create { path: PathBuf, source: std::io::Error },
+	#[error("cannot serialize the default configuration: {0}")]
+	Serialize(#[from] toml::ser::Error),
+	#[error("cannot expand {setting}: {source}")]
+	Path {
+		setting: &'static str,
+		source: shellexpand::LookupError<std::env::VarError>,
+	},
+	#[error("invalid configuration: {0}")]
+	Invalid(String),
+}
 
-		Ok(())
+/// Settings that passed [`Config::validate`], with paths expanded.
+///
+/// [`Config`] is what the file says; services are built only from this type,
+/// so none of them can start from unchecked settings.
+#[derive(Clone, Debug)]
+pub struct ValidatedConfig(Config);
+
+impl ValidatedConfig {
+	pub fn new(mut config: Config) -> Result<Self, ConfigError> {
+		config.resolve_paths()?;
+		config.validate().map_err(ConfigError::Invalid)?;
+		Ok(Self(config))
+	}
+}
+
+impl std::ops::Deref for ValidatedConfig {
+	type Target = Config;
+
+	fn deref(&self) -> &Config {
+		&self.0
+	}
+}
+
+/// What the startup probes found this host can do.
+#[derive(Clone, Debug, Default)]
+pub struct HostCapabilities {
+	/// Codec profile bits (`healthcheck::CODEC_*`) that passed their probe.
+	pub supported_codecs: u32,
+	/// The GPU and encoders can stream HDR.
+	pub hdr: bool,
+	/// DMA-BUF import, without which no stream is possible.
+	pub dma_buf: bool,
+	pub gpu_name: String,
+	/// The encoder backend that passed for each conventional profile.
+	pub encoder_table: EncoderTable,
+}
+
+/// The configuration a server runs with: checked settings and what its host
+/// can do. Derived at startup and never written back to the file.
+#[derive(Clone, Debug)]
+pub struct RuntimeConfig {
+	pub settings: ValidatedConfig,
+	pub host: HostCapabilities,
+}
+
+impl RuntimeConfig {
+	/// HDR is advertised only when the host supports it and the operator
+	/// left it enabled.
+	pub fn hdr_advertised(&self) -> bool {
+		self.host.hdr && self.settings.compositor.hdr
 	}
 }
 

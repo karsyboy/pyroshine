@@ -36,6 +36,6 @@ pub use self::pipeline::{ConversionQueueMode, EncoderBackend, EncoderPreference,
 pub(crate) use self::pipeline::{convert, dmabuf, encode_caps, nvenc, vaapi};
 pub use self::pyrowave::PyroWaveQueueMode;
 pub use self::stats::FrameStats;
-pub(crate) use self::stream::VideoStream;
+pub(crate) use self::stream::{VideoStream, VideoStreamIo};
 pub use self::transport::fec::FecMode;
 pub use self::transport::link_budget::PyroWavePacing;

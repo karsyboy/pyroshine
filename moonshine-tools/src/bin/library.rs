@@ -80,7 +80,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 		.with_env_filter(tracing_subscriber::EnvFilter::try_from_env("MOONSHINE_LOG").unwrap_or_else(|_| "warn".into()))
 		.with_writer(std::io::stderr)
 		.init();
-	let config = Config::read_from_file(&args.config).map_err(|()| "cannot read the configuration")?;
+	let config = Config::read_from_file(&args.config)?;
 	let temporary = args.state.is_none();
 	let state = args
 		.state

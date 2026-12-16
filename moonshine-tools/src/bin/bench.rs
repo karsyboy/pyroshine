@@ -10,7 +10,7 @@ use moonshine_core::session::SessionContext;
 use moonshine_core::session::SessionKeyData;
 use moonshine_core::session::SessionKeys;
 use moonshine_core::session::compositor::{BenchPointer, CaptureMode, CompositorConfig};
-use moonshine_core::session::manager::SessionManager;
+use moonshine_core::session::manager::{SessionManager, SessionManagerConfig};
 use moonshine_core::session::stream::audio::AudioChannels;
 use moonshine_core::session::stream::audio::AudioConfig;
 use moonshine_core::session::stream::audio::AudioStreamConfig;
@@ -1195,56 +1195,57 @@ async fn run_benchmark(
 
 	let shutdown = ShutdownManager::<ShutdownReason>::new();
 	let session_manager = SessionManager::new(
-		CompositorConfig {
-			capture_mode: if args.composited {
-				CaptureMode::Composited
-			} else {
-				CaptureMode::Auto
+		SessionManagerConfig {
+			compositor: CompositorConfig {
+				capture_mode: if args.composited {
+					CaptureMode::Composited
+				} else {
+					CaptureMode::Auto
+				},
+				bench_pointer: bench_pointer(args),
+				detached_frame_rate: args.detached_frame_rate,
+				..Default::default()
 			},
-			bench_pointer: bench_pointer(args),
-			detached_frame_rate: args.detached_frame_rate,
-			..Default::default()
-		},
-		Default::default(),
-		VideoStreamConfig {
-			fec_percentage: args.fec_percentage,
-			fec_mode: match args.fec_mode.as_str() {
-				"off" => moonshine_core::session::stream::video::FecMode::Off,
-				"auto" => moonshine_core::session::stream::video::FecMode::Auto,
-				_ => moonshine_core::session::stream::video::FecMode::Fixed,
+			video: VideoStreamConfig {
+				fec_percentage: args.fec_percentage,
+				fec_mode: match args.fec_mode.as_str() {
+					"off" => moonshine_core::session::stream::video::FecMode::Off,
+					"auto" => moonshine_core::session::stream::video::FecMode::Auto,
+					_ => moonshine_core::session::stream::video::FecMode::Fixed,
+				},
+				conversion_queue: match args.conversion_queue.as_str() {
+					"graphics" => ConversionQueueMode::Graphics,
+					"compute" => ConversionQueueMode::Compute,
+					_ => ConversionQueueMode::Auto,
+				},
+				pyrowave_queue: match args.pyrowave_queue.as_str() {
+					"graphics" => PyroWaveQueueMode::Graphics,
+					"compute" => PyroWaveQueueMode::Compute,
+					_ => PyroWaveQueueMode::Auto,
+				},
+				encoder: encoder_preference(args),
+				fec_threads: args.fec_threads,
+				..VideoStreamConfig::default()
 			},
-			conversion_queue: match args.conversion_queue.as_str() {
-				"graphics" => ConversionQueueMode::Graphics,
-				"compute" => ConversionQueueMode::Compute,
-				_ => ConversionQueueMode::Auto,
+			audio: AudioStreamConfig {
+				port: 0,
+				microphone: false,
+				..Default::default()
 			},
-			pyrowave_queue: match args.pyrowave_queue.as_str() {
-				"graphics" => PyroWaveQueueMode::Graphics,
-				"compute" => PyroWaveQueueMode::Compute,
-				_ => PyroWaveQueueMode::Auto,
+			control: ControlStreamConfig {
+				port: 0,
+				..Default::default()
 			},
-			encoder: encoder_preference(args),
+			address: "127.0.0.1".to_string(),
+			stream_timeout: Duration::from_secs(STREAM_TIMEOUT_SECS),
+			inhibit_sleep: false,
+			frame_limit: frame_limit(args)?,
 			// The probed backend per profile, as the server uses it.
 			encoder_table: capabilities
 				.map(|capabilities| capabilities.gpu.encoder_table())
 				.unwrap_or_default(),
-			fec_threads: args.fec_threads,
-			..VideoStreamConfig::default()
-		},
-		AudioStreamConfig {
-			port: 0,
-			microphone: false,
 			..Default::default()
 		},
-		ControlStreamConfig {
-			port: 0,
-			..Default::default()
-		},
-		"127.0.0.1".to_string(),
-		STREAM_TIMEOUT_SECS,
-		false,
-		frame_limit(args)?,
-		Default::default(),
 		shutdown.clone(),
 	)
 	.map_err(|_| boxed_error("Failed to create session manager"))?;

@@ -56,7 +56,7 @@ use self::hub::{EventKind, Hub};
 use crate::ShutdownReason;
 use crate::app_scanner::Library;
 use crate::clients::ClientManager;
-use crate::config::Config;
+use crate::config::{Config, HostCapabilities};
 use crate::healthcheck;
 use crate::session::manager::SessionManager;
 
@@ -75,10 +75,9 @@ pub use self::service::ManagementService;
 pub struct ServerFacts {
 	pub version: String,
 	pub config_path: PathBuf,
-	pub supported_codecs: u32,
+	pub host: HostCapabilities,
+	/// HDR is supported and enabled, so clients are offered it.
 	pub hdr_advertised: bool,
-	pub dma_buf: bool,
-	pub gpu_name: String,
 	/// The startup health check, unless `--no-health-check` skipped it.
 	pub health: Option<healthcheck::HealthReport>,
 }
@@ -115,8 +114,8 @@ pub(crate) struct Management {
 	/// Recent operator-relevant events, oldest first.
 	events: Mutex<VecDeque<ServerEvent>>,
 	pairing_enabled: bool,
-	/// The codec profiles that passed the startup probes, as GameStream advertises them.
-	supported_codecs: u32,
+	/// What the startup probes found; `supported_codecs` is what GameStream advertises.
+	host: HostCapabilities,
 	/// Whether HDR is advertised.
 	hdr_advertised: bool,
 	/// How long a session waits for its client before it is reported as
@@ -168,7 +167,7 @@ impl Management {
 			events: Mutex::new(VecDeque::with_capacity(EVENT_LOG)),
 			config: ConfigStore::open(facts.config_path),
 			pairing_enabled: config.webserver.enable_pairing,
-			supported_codecs: facts.supported_codecs,
+			host: facts.host,
 			hdr_advertised: facts.hdr_advertised,
 			client_patience: Duration::from_secs(config.stream.timeout.max(1)),
 			session: watch::channel(SessionSnapshot {

@@ -26,6 +26,7 @@ use async_shutdown::ShutdownManager;
 use tokio::sync::{broadcast, watch};
 
 use crate::ShutdownReason;
+use crate::config::{Config, DesktopConfig, FrameLimitConfig, RuntimeConfig, SandboxConfig};
 use crate::session::FrameStats;
 use crate::session::ResumeRequest;
 use crate::session::SessionContext;
@@ -39,8 +40,8 @@ use crate::session::status::{ClientPresence, LifecycleStatus, ManagerStatus, Tea
 use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::control::ControlStreamConfig;
-use crate::session::stream::video::VideoStreamConfig;
 use crate::session::stream::video::VideoStreamContext;
+use crate::session::stream::video::{EncoderTable, VideoStreamConfig};
 
 mod backend;
 mod bitrate;
@@ -119,6 +120,59 @@ impl<B: SessionBackend> Clone for SessionCore<B> {
 	}
 }
 
+/// What a [`SessionManager`] builds its sessions from.
+#[derive(Clone, Debug)]
+pub struct SessionManagerConfig {
+	/// Address the stream sockets bind to.
+	pub address: String,
+	pub compositor: CompositorConfig,
+	pub desktop: DesktopConfig,
+	pub video: VideoStreamConfig,
+	pub audio: AudioStreamConfig,
+	pub control: ControlStreamConfig,
+	/// Time the active client may go without a control ping.
+	pub stream_timeout: Duration,
+	pub inhibit_sleep: bool,
+	/// `[frame_limit]`, applied when an application launches.
+	pub frame_limit: FrameLimitConfig,
+	/// `[sandbox]`, for each application.
+	pub sandbox: SandboxConfig,
+	/// The encoder backend the startup probe chose for each profile. Empty
+	/// when nothing was probed: the pipeline then probes at stream start.
+	pub encoder_table: EncoderTable,
+}
+
+impl SessionManagerConfig {
+	fn new(settings: &Config, encoder_table: EncoderTable) -> Self {
+		Self {
+			address: settings.address.clone(),
+			compositor: settings.compositor.clone(),
+			desktop: settings.desktop.clone(),
+			video: settings.stream.video.clone(),
+			audio: settings.stream.audio.clone(),
+			control: settings.stream.control.clone(),
+			stream_timeout: Duration::from_secs(settings.stream.timeout),
+			inhibit_sleep: settings.inhibit_sleep,
+			frame_limit: settings.frame_limit.clone(),
+			sandbox: settings.sandbox.clone(),
+			encoder_table,
+		}
+	}
+}
+
+impl From<&RuntimeConfig> for SessionManagerConfig {
+	fn from(runtime: &RuntimeConfig) -> Self {
+		Self::new(&runtime.settings, runtime.host.encoder_table.clone())
+	}
+}
+
+impl Default for SessionManagerConfig {
+	/// The default settings of an unprobed host, for tools and tests.
+	fn default() -> Self {
+		Self::new(&Config::default(), EncoderTable::default())
+	}
+}
+
 /// The production session manager.
 #[derive(Clone)]
 pub struct SessionManager {
@@ -134,57 +188,29 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
-	#[allow(clippy::too_many_arguments)]
-	pub fn new(
-		compositor_config: CompositorConfig,
-		desktop_config: crate::session::capture::portal::DesktopConfig,
-		video_config: VideoStreamConfig,
-		audio_config: AudioStreamConfig,
-		control_config: ControlStreamConfig,
-		address: String,
-		stream_timeout: u64,
-		inhibit_sleep: bool,
-		frame_limit: crate::session::frame_limit::FrameLimitConfig,
-		sandbox: crate::sandbox::SandboxConfig,
-		shutdown: ShutdownManager<ShutdownReason>,
-	) -> Result<Self, ()> {
+	pub fn new(config: SessionManagerConfig, shutdown: ShutdownManager<ShutdownReason>) -> Result<Self, ()> {
 		let stats_tx = broadcast::channel(256).0;
 		let counters = Arc::new(crate::session::stream::counters::StreamCounters::default());
 		let presence_tx = Arc::new(watch::channel(ClientPresence::default()).0);
 		let video_port = crate::calibration::VideoPortArbiter::default();
 		let calibration = crate::calibration::Calibration::new(
 			crate::calibration::StreamSettings {
-				address: address.clone(),
-				video: video_config.clone(),
+				address: config.address.clone(),
+				video: config.video.clone(),
 			},
 			video_port.clone(),
 		);
-		let grace_secs = desktop_config.disconnect_grace_secs;
+		let attach = config.stream_timeout.max(Duration::from_secs(1));
+		let grace = Duration::from_secs(config.desktop.disconnect_grace_secs);
 		let backend = SystemSession {
-			capture_settings: crate::session::capture::CaptureSettings {
-				compositor: compositor_config,
-				desktop: desktop_config,
-			},
-			video_config,
-			audio_config,
-			control_config,
-			address,
-			stream_timeout,
-			inhibit_sleep,
+			config,
 			stats_tx: stats_tx.clone(),
 			counters: counters.clone(),
 			presence_tx: presence_tx.clone(),
 			video_port,
-			frame_limit,
-			sandbox,
 		};
 		let core = SessionCore::new(backend, shutdown)?;
-		spawn_desktop_deadlines(
-			core.clone(),
-			presence_tx.subscribe(),
-			Duration::from_secs(stream_timeout.max(1)),
-			Duration::from_secs(grace_secs),
-		);
+		spawn_desktop_deadlines(core.clone(), presence_tx.subscribe(), attach, grace);
 		Ok(Self {
 			core,
 			stats_tx,

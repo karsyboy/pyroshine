@@ -54,10 +54,6 @@ pub struct VideoStreamConfig {
 	/// Video wherever it encodes a profile and VA-API or NVENC for the profiles
 	/// it cannot; `vulkan`, `vaapi` or `nvenc` use only that one.
 	pub encoder: pipeline::EncoderPreference,
-	/// The backend the startup probe chose for each advertised profile; set by
-	/// the server, not configurable.
-	#[serde(skip)]
-	pub encoder_table: pipeline::EncoderTable,
 
 	/// Upper bound for the client-requested video packet size, in bytes.
 	///
@@ -161,7 +157,6 @@ impl Default for VideoStreamConfig {
 			pyrowave_pacing: PyroWavePacing::Auto,
 			conversion_queue: pipeline::ConversionQueueMode::Auto,
 			encoder: pipeline::EncoderPreference::Auto,
-			encoder_table: pipeline::EncoderTable::default(),
 			max_packet_size: 0,
 			fec_threads: 0,
 		}

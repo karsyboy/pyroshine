@@ -5,6 +5,7 @@ use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::{StartLatch, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::MediaDemand;
+use crate::session::stream::video::pipeline::EncoderTable;
 use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 use async_shutdown::ShutdownManager;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -21,31 +22,35 @@ use super::stats::FrameStats;
 use super::transport::{VideoPacketMessage, spawn_handle_video_packets};
 use super::{diagnostics, rate};
 
+/// What a video stream reads from and reports to outside its own workers.
+pub(crate) struct VideoStreamIo {
+	pub frames: crate::session::capture::admission::CaptureReceiver,
+	pub hdr_metadata: watch::Sender<HdrModeState>,
+	pub stats: tokio::sync::broadcast::Sender<FrameStats>,
+	/// Totals of the client's FEC reports, for management telemetry.
+	pub counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
+	/// Receives the encoder's failure if it ends the session.
+	pub stop_cause: crate::session::failure::StopCauseSlot,
+}
+
+/// A bound video socket, waiting for the negotiated stream.
 pub(crate) struct VideoStream {
 	socket: UdpGsoSocket,
-	frame_rx: crate::session::capture::admission::CaptureReceiver,
-	hdr_metadata_tx: watch::Sender<HdrModeState>,
-	stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
-	counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
-	/// Receives the encoder's failure if it ends the session.
-	stop_cause: crate::session::failure::StopCauseSlot,
+	config: VideoStreamConfig,
+	encoder_table: EncoderTable,
+	io: VideoStreamIo,
 }
 
 impl VideoStream {
-	#[allow(clippy::too_many_arguments)]
 	pub async fn new(
 		config: VideoStreamConfig,
-		address: String,
-		frame_rx: crate::session::capture::admission::CaptureReceiver,
-		hdr_metadata_tx: watch::Sender<HdrModeState>,
-		_stop: ShutdownManager<SessionShutdownReason>,
-		stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
-		counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
-		stop_cause: crate::session::failure::StopCauseSlot,
+		encoder_table: EncoderTable,
+		address: &str,
+		io: VideoStreamIo,
 	) -> Result<Self, ()> {
 		tracing::debug!("Initializing video stream.");
 
-		let socket = UdpGsoSocket::new(&address, config.port).await?;
+		let socket = UdpGsoSocket::new(address, config.port).await?;
 
 		tracing::debug!(
 			"Listening for video messages on {}",
@@ -56,18 +61,14 @@ impl VideoStream {
 
 		Ok(Self {
 			socket,
-			frame_rx,
-			hdr_metadata_tx,
-			stats_tx,
-			counters,
-			stop_cause,
+			config,
+			encoder_table,
+			io,
 		})
 	}
 
-	#[allow(clippy::too_many_arguments)]
 	pub fn start(
 		self,
-		config: VideoStreamConfig,
 		context: VideoStreamContext,
 		keys_rx: SessionKeysReceiver,
 		generation: AuthorizationGeneration,
@@ -76,11 +77,16 @@ impl VideoStream {
 	) -> Result<VideoStreamHandle, ()> {
 		let Self {
 			socket,
-			frame_rx,
-			hdr_metadata_tx,
-			stats_tx,
-			counters,
-			stop_cause,
+			config,
+			encoder_table,
+			io:
+				VideoStreamIo {
+					frames: frame_rx,
+					hdr_metadata: hdr_metadata_tx,
+					stats: stats_tx,
+					counters,
+					stop_cause,
+				},
 		} = self;
 
 		// Apply QoS to UDP socket.
@@ -133,6 +139,7 @@ impl VideoStream {
 		VideoPipeline::new(
 			frame_rx,
 			config,
+			encoder_table,
 			context,
 			keys_rx,
 			packet_tx.clone(),

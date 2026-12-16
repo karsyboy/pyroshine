@@ -714,6 +714,16 @@ async fn early_and_duplicate_start_signals_start_the_handler() {
 	assert!(!socket.is_open());
 }
 
+fn io_for_test(frames: crate::session::capture::admission::CaptureReceiver) -> VideoStreamIo {
+	VideoStreamIo {
+		frames,
+		hdr_metadata: watch::channel(HdrModeState::new(false)).0,
+		stats: broadcast::channel(1).0,
+		counters: Default::default(),
+		stop_cause: Default::default(),
+	}
+}
+
 /// A port still owned by another session makes stream construction fail
 /// cleanly (the manager then tears the partial session down); it never
 /// starts a stream on a different port.
@@ -727,18 +737,9 @@ async fn busy_udp_port_fails_stream_construction() {
 		..Default::default()
 	};
 	assert!(
-		VideoStream::new(
-			config,
-			"127.0.0.1".into(),
-			capture_rx,
-			watch::channel(HdrModeState::new(false)).0,
-			ShutdownManager::new(),
-			broadcast::channel(1).0,
-			Default::default(),
-			Default::default(),
-		)
-		.await
-		.is_err()
+		VideoStream::new(config, EncoderTable::default(), "127.0.0.1", io_for_test(capture_rx),)
+			.await
+			.is_err()
 	);
 	let audio = crate::session::stream::audio::AudioStreamConfig {
 		port,
@@ -780,13 +781,9 @@ async fn failed_pipeline_construction_releases_the_started_packet_handler() {
 			capture_senders.push(capture_tx);
 			VideoStream::new(
 				config.clone(),
-				"127.0.0.1".into(),
-				capture_rx,
-				watch::channel(HdrModeState::new(false)).0,
-				stop.clone(),
-				broadcast::channel(1).0,
-				Default::default(),
-				Default::default(),
+				EncoderTable::default(),
+				"127.0.0.1",
+				io_for_test(capture_rx),
 			)
 			.await
 		})
@@ -799,7 +796,6 @@ async fn failed_pipeline_construction_releases_the_started_packet_handler() {
 			),
 		));
 		let started = stream.start(
-			config.clone(),
 			VideoStreamContext {
 				width: 1920,
 				height: 1080,

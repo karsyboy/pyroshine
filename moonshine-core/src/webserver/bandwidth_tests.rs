@@ -4,6 +4,7 @@ use super::server::WebLimits;
 use super::*;
 use crate::clients::ClientManager;
 use crate::session::manager::SessionManager;
+use crate::session::manager::SessionManagerConfig;
 use crate::tls::TlsAcceptor;
 use async_shutdown::ShutdownManager;
 use hyper::service::service_fn;
@@ -103,16 +104,11 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 		.with_no_client_auth();
 	let shutdown = ShutdownManager::new();
 	let session_manager = SessionManager::new(
-		Default::default(),
-		Default::default(),
-		Default::default(),
-		Default::default(),
-		Default::default(),
-		"127.0.0.1".into(),
-		30,
-		false,
-		Default::default(),
-		Default::default(),
+		SessionManagerConfig {
+			address: "127.0.0.1".into(),
+			inhibit_sleep: false,
+			..Default::default()
+		},
 		shutdown.clone(),
 	)
 	.unwrap();
@@ -223,19 +219,15 @@ impl Fixture {
 			.with_no_client_auth();
 		let shutdown = ShutdownManager::new();
 		let session_manager = SessionManager::new(
-			Default::default(),
-			Default::default(),
-			crate::session::stream::video::VideoStreamConfig {
-				port: video_port,
+			SessionManagerConfig {
+				address: "127.0.0.1".into(),
+				inhibit_sleep: false,
+				video: crate::session::stream::video::VideoStreamConfig {
+					port: video_port,
+					..Default::default()
+				},
 				..Default::default()
 			},
-			Default::default(),
-			Default::default(),
-			"127.0.0.1".into(),
-			30,
-			false,
-			Default::default(),
-			Default::default(),
 			shutdown.clone(),
 		)
 		.unwrap();
