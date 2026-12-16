@@ -19,18 +19,15 @@
 //! commands (Undo, then legacy post) run and are awaited. Dropping a [`SandboxedApplication`] only releases the handle.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
-use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::device_helper::{HOSTDEV, READY, SOCKET_FD};
+use super::device_helper::{READY, SOCKET_FD};
 use super::devices::DeviceTask;
 use super::host_commands::{CommandError, HostCommands, StopRequest, stop_requested};
 use super::hostdev::Entry;
@@ -40,8 +37,19 @@ use super::user_manager::{self, SandboxCgroup, UserManagerSpec};
 use super::{DEVICES_ARG, INIT_ARG, SandboxConfig};
 use crate::session::application::PrepCommand;
 
-/// Where the init (Pyroshine's own binary) is mounted in the sandbox.
-const INIT_PATH: &str = "/run/.moonshine-init";
+mod mounts;
+mod process_io;
+mod registry;
+
+use self::mounts::{
+	INIT_PATH, STEAMOS_SESSION_SELECT, private_runtime, run_entries, sandbox_devices, steam_path, x11_locks,
+	x11_sockets,
+};
+pub(in crate::sandbox) use self::mounts::{MountPlan, bwrap_args};
+pub(in crate::sandbox) use self::process_io::{Priority, standard_io};
+use self::process_io::{describe_exit, dup_to_fixed, open_own_executable, pipe, read_child_pid, read_ready, write_all};
+use self::registry::{Resources, Running, registry, unregister};
+pub(crate) use self::registry::{init_pid, is_running, stop_named};
 
 /// How long Pyroshine waits for the sandbox to stop before SIGKILL. Longer than the init's own
 /// budget ([`STOP_TIMEOUT`]), shorter than the session's shutdown timeout.
@@ -69,13 +77,6 @@ const INFO_FD: RawFd = 3;
 const EXE_FD: RawFd = 5;
 const MANAGER_FD: RawFd = 6;
 const SESSION_SELECT_FD: RawFd = 8;
-
-/// The folder in the sandbox with Pyroshine's helpers for Steam. It comes first in `PATH`.
-const STEAM_HELPERS: &str = "/run/moonshine/bin";
-
-/// Steam started with `-steamos3` runs `steamos-session-select` for "Switch to Desktop" in its power
-/// menu. Pyroshine's version shuts Steam down, which ends the session.
-const STEAMOS_SESSION_SELECT: &str = include_str!("../../../dist/steamos-session-select");
 
 /// What to start in the sandbox.
 pub(crate) struct LaunchSpec {
@@ -163,85 +164,6 @@ pub(crate) enum StopError {
 	CleanupFailed,
 }
 
-/// One owner is registered before any host command runs. It is not replaced until cleanup succeeds.
-struct Running {
-	init_pid: AtomicU32,
-	stop: tokio::sync::watch::Sender<bool>,
-	done: tokio::sync::watch::Receiver<Option<Result<(), StopError>>>,
-}
-
-/// What the sandbox holds on the host, released after it stopped.
-#[derive(Default)]
-struct Resources {
-	devices: Option<DeviceTask>,
-	helper: Option<std::process::Child>,
-	uinput_proxy: Option<UinputProxy>,
-	cgroup: Option<SandboxCgroup>,
-}
-
-impl Resources {
-	/// Release on the lifecycle's blocking worker. Attempt every release even after a failure.
-	fn release(mut self) -> Result<(), StopError> {
-		let stopped = self.stop_workers();
-		let cgroup_empty = self.cgroup.take().is_none_or(SandboxCgroup::remove);
-		if !cgroup_empty {
-			Err(StopError::ApplicationNotStopped)
-		} else if !stopped {
-			Err(StopError::CleanupFailed)
-		} else {
-			Ok(())
-		}
-	}
-
-	fn stop_workers(&mut self) -> bool {
-		// Kill the helper first: the device thread may be blocked waiting for its reply.
-		let helper_stopped = self
-			.helper
-			.take()
-			.is_none_or(|mut helper| terminate_helper(&mut helper));
-		let devices_stopped = self.devices.take().is_none_or(DeviceTask::stop);
-		let proxy_stopped = self.uinput_proxy.take().is_none_or(UinputProxy::stop);
-		helper_stopped && devices_stopped && proxy_stopped
-	}
-}
-
-impl Drop for Resources {
-	fn drop(&mut self) {
-		// Fallback for unwinding, not the normal ownership path.
-		let _ = self.stop_workers();
-		self.cgroup.take();
-	}
-}
-
-fn terminate_helper(helper: &mut std::process::Child) -> bool {
-	// Child owns the PID until try_wait reaps it. Do not kill an already reaped PID.
-	match helper.try_wait() {
-		Ok(Some(_)) => return true,
-		Ok(None) => {},
-		Err(e) => {
-			tracing::error!("Cannot establish sandbox device helper status: {e}");
-			return false;
-		},
-	}
-	let _ = helper.kill();
-	wait_for_helper_exit(helper, std::time::Instant::now() + KILL_WAIT)
-}
-
-fn wait_for_helper_exit(helper: &mut std::process::Child, deadline: std::time::Instant) -> bool {
-	loop {
-		match helper.try_wait() {
-			Ok(Some(_)) => return true,
-			Ok(None) if std::time::Instant::now() < deadline => {
-				std::thread::sleep(Duration::from_millis(10));
-			},
-			result => {
-				tracing::error!(?result, "Sandbox device helper termination could not be established");
-				return false;
-			},
-		}
-	}
-}
-
 /// Partial setup and running state are owned by the same task. Even a failed setup retains
 /// bwrap and its pidfd until termination has been checked.
 #[derive(Default)]
@@ -249,50 +171,6 @@ struct SandboxProcess {
 	child: Option<tokio::process::Child>,
 	init: Option<OwnedFd>,
 	resources: Resources,
-}
-
-static RUNNING: Mutex<Option<HashMap<String, Arc<Running>>>> = Mutex::new(None);
-
-fn registry() -> std::sync::MutexGuard<'static, Option<HashMap<String, Arc<Running>>>> {
-	RUNNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-pub(crate) fn init_pid(name: &str) -> Option<u32> {
-	registry()
-		.as_ref()
-		.and_then(|running| running.get(name))
-		.map(|running| running.init_pid.load(Ordering::Acquire))
-		.filter(|pid| *pid != 0)
-}
-
-fn unregister(name: &str, running: &Arc<Running>) {
-	let mut registry = registry();
-	if let Some(map) = registry.as_mut()
-		&& map.get(name).is_some_and(|current| Arc::ptr_eq(current, running))
-	{
-		map.remove(name);
-	}
-}
-
-/// Includes preparation, cleanup and failed owners, not just live init processes.
-pub(crate) fn is_running(name: &str) -> bool {
-	registry().as_ref().is_some_and(|running| running.contains_key(name))
-}
-
-/// Join the same completion result from any number of callers. Dropping a waiter cannot cancel
-/// cleanup. A failed owner stays registered so another stop cannot report false success.
-pub(crate) async fn stop_named(name: &str) -> Result<(), StopError> {
-	let running = registry().as_ref().and_then(|running| running.get(name)).cloned();
-	let Some(running) = running else {
-		return Ok(());
-	};
-	running.stop.send_replace(true);
-	let mut done = running.done.clone();
-	let result = tokio::time::timeout(STOP_DEADLINE, done.wait_for(Option::is_some))
-		.await
-		.map_err(|_| StopError::ApplicationNotStopped)?
-		.map_err(|_| StopError::ApplicationNotStopped)?;
-	(*result).expect("waited for completion")
 }
 
 /// A cancelled launch waiter requests stop but never runs cleanup from Drop.
@@ -808,157 +686,6 @@ fn wait_for_exit(pidfd: &OwnedFd, timeout: Duration) -> bool {
 	}
 }
 
-/// What the sandbox mounts, from the host's state.
-#[derive(Debug, Default)]
-pub(super) struct MountPlan {
-	/// The entries of `/dev` (see [`hostdev`](super::hostdev)), and the configured extra devices.
-	pub devices: Vec<Entry>,
-	/// The session's uinput proxy, bound at `/dev/uinput`.
-	pub uinput: Option<PathBuf>,
-	/// The entries of the host's `/run` (without `udev`), and the target of each symbolic link.
-	pub run_entries: Vec<(PathBuf, Option<PathBuf>)>,
-	pub home: PathBuf,
-	pub profile_home: Option<PathBuf>,
-	pub working_directory: Option<String>,
-	/// Whether to add Pyroshine's `steamos-session-select` in [`STEAM_HELPERS`].
-	pub steam_helpers: bool,
-	/// A private `$XDG_RUNTIME_DIR`, independent of the sandbox's user manager.
-	pub private_runtime: Option<PrivateRuntime>,
-	/// The host's X11 sockets (the compositor's Xwayland among them), bound in the sandbox's own
-	/// `/tmp/.X11-unix`.
-	pub x11_sockets: Vec<PathBuf>,
-	/// The host's X11 lock files (`/tmp/.X<n>-lock`), bound over themselves when the sandbox shares
-	/// the host's `/tmp`.
-	pub x11_locks: Vec<PathBuf>,
-}
-
-/// A tmpfs over `$XDG_RUNTIME_DIR`, with only the session's own sockets from the host's.
-#[derive(Debug, Default)]
-pub(super) struct PrivateRuntime {
-	pub dir: PathBuf,
-	/// The host's entries to keep: the compositor's Wayland socket and the PulseAudio folder.
-	pub binds: Vec<PathBuf>,
-}
-
-/// The bwrap arguments, without the command.
-pub(super) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
-	let mut args: Vec<OsString> = Vec::new();
-	let mut push = |items: &[&dyn AsRef<std::ffi::OsStr>]| args.extend(items.iter().map(|i| i.as_ref().to_os_string()));
-
-	push(&[
-		&"--die-with-parent",
-		&"--unshare-user",
-		&"--unshare-pid",
-		&"--as-pid-1",
-		&"--info-fd",
-		&INFO_FD.to_string(),
-		// The host's files, writable as before: a game can still write to a library on another disk.
-		&"--bind",
-		&"/",
-		&"/",
-	]);
-
-	// A profile has its own home folder, `/tmp` and `/dev/shm`, like another user. Without one, the
-	// application shares them with the host as before (a host wineserver needs both).
-	if let Some(profile) = &plan.profile_home {
-		push(&[&"--bind", profile, &plan.home, &"--tmpfs", &"/tmp"]);
-	}
-
-	// A new /dev with the basic nodes, an empty /dev/input and the host's other devices. The pads
-	// come later, through the device helper.
-	push(&[&"--dev", &"/dev", &"--dir", &"/dev/input"]);
-	if plan.profile_home.is_none() {
-		push(&[&"--bind", &"/dev/shm", &"/dev/shm"]);
-	}
-	for device in &plan.devices {
-		match device {
-			Entry::Bind(path) => push(&[&"--dev-bind", path, path]),
-			Entry::Symlink(path, target) => push(&[&"--symlink", target, path]),
-		}
-	}
-	if let Some(proxy) = &plan.uinput {
-		push(&[&"--dev-bind", proxy, &"/dev/uinput"]);
-	}
-	push(&[&"--proc", &"/proc"]);
-
-	// /run without udev's database: SDL then lists only the devices it can see.
-	push(&[&"--tmpfs", &"/run"]);
-	for (entry, link) in &plan.run_entries {
-		// With a private runtime the desktop's /run/user tree is not needed.
-		// Keeping it would reintroduce the host bus through hard-coded paths.
-		if plan.private_runtime.is_some() && entry == Path::new("/run/user") {
-			continue;
-		}
-		match link {
-			Some(target) => push(&[&"--symlink", target, entry]),
-			None => push(&[&"--bind", entry, entry]),
-		}
-	}
-	if let Some(runtime) = &plan.private_runtime {
-		push(&[&"--dir", &"/run/user"]);
-		push(&[&"--perms", &"0700", &"--tmpfs", &runtime.dir]);
-		for path in &runtime.binds {
-			push(&[&"--bind", path, path]);
-		}
-		// Some applications assume the conventional runtime path. In this
-		// namespace only, point it at the private runtime, never the host's.
-		let conventional = crate::runtime::logind_runtime_dir();
-		if !runtime.dir.starts_with(&conventional) {
-			push(&[&"--symlink", &runtime.dir, &conventional]);
-		}
-	}
-	if plan.steam_helpers {
-		push(&[
-			&"--perms",
-			&"0755",
-			&"--ro-bind-data",
-			&SESSION_SELECT_FD.to_string(),
-			&format!("{STEAM_HELPERS}/steamos-session-select"),
-		]);
-	}
-	// A /tmp/.X11-unix of the sandbox's own user, with the host's X11 sockets (the compositor's
-	// Xwayland). The host's folder belongs to root, which the user namespace shows as `nobody`: an
-	// Xwayland started in the sandbox (pyroshine-gamescope's) does not accept such a folder.
-	push(&[&"--perms", &"1777", &"--tmpfs", &X11_SOCKETS]);
-	for socket in &plan.x11_sockets {
-		push(&[&"--bind", socket, socket]);
-	}
-	// An Xwayland in the sandbox cannot see the host's processes, so it takes each lock file of the
-	// host's /tmp for a stale one and removes it, taking the display of a running X server. A mount
-	// point cannot be removed: it skips them.
-	if plan.profile_home.is_none() {
-		for lock in &plan.x11_locks {
-			push(&[&"--ro-bind", lock, lock]);
-		}
-	}
-	push(&[
-		&"--ro-bind-data",
-		&MANAGER_FD.to_string(),
-		&"/run/host/container-manager",
-		&"--ro-bind-fd",
-		&EXE_FD.to_string(),
-		&INIT_PATH,
-		&"--dev-bind",
-		&"/dev",
-		&HOSTDEV,
-	]);
-
-	if let Some(directory) = &plan.working_directory {
-		push(&[&"--chdir", directory]);
-	} else {
-		push(&[&"--chdir", &plan.home]);
-	}
-	args
-}
-
-/// The last value of `key` in `KEY=value` entries. A later entry wins, as in `Command::env`.
-fn env_value<'a>(envs: &'a [String], key: &str) -> Option<&'a str> {
-	envs.iter()
-		.rev()
-		.find_map(|entry| entry.strip_prefix(key)?.strip_prefix('='))
-		.filter(|value| !value.is_empty())
-}
-
 /// A cgroup and the init's spec for the sandbox's own user manager, when systemd is installed and
 /// Pyroshine's cgroup is delegated.
 fn prepare_user_manager(spec: &LaunchSpec, runtime_dir: &Path) -> Option<(SandboxCgroup, UserManagerSpec)> {
@@ -975,274 +702,6 @@ fn prepare_user_manager(spec: &LaunchSpec, runtime_dir: &Path) -> Option<(Sandbo
 		cgroup: cgroup.cgroup().to_owned(),
 	};
 	Some((cgroup, manager))
-}
-
-/// The private runtime retains only the session's PulseAudio folder and the
-/// compositor's Wayland socket. It never mounts a host session bus.
-fn private_runtime(dir: &Path, spec: &LaunchSpec) -> PrivateRuntime {
-	let mut binds = vec![dir.join(&spec.session_name)];
-	if let Some(display) = env_value(&spec.envs, "WAYLAND_DISPLAY") {
-		let socket = dir.join(display);
-		binds.push(PathBuf::from(format!("{}.lock", socket.display())));
-		binds.push(socket);
-	}
-	binds.retain(|path| path.starts_with(dir) && path.exists());
-	binds.sort();
-	PrivateRuntime {
-		dir: dir.to_path_buf(),
-		binds,
-	}
-}
-
-/// The application's `PATH` with [`STEAM_HELPERS`] first. A later entry wins, as in `Command::env`.
-fn steam_path(envs: &[String]) -> String {
-	let path = env_value(envs, "PATH").unwrap_or("/usr/local/bin:/usr/bin:/bin");
-	format!("{STEAM_HELPERS}:{path}")
-}
-
-/// The host's devices for the sandbox, and the configured extra devices that exist.
-fn sandbox_devices(config: &SandboxConfig, host_gamepads: bool) -> Vec<Entry> {
-	let mut devices = super::hostdev::initial_entries(host_gamepads);
-	for extra in &config.devices {
-		if extra.exists() && !devices.contains(&Entry::Bind(extra.clone())) {
-			devices.push(Entry::Bind(extra.clone()));
-		}
-	}
-	devices
-}
-
-/// The folder of the X11 sockets.
-const X11_SOCKETS: &str = "/tmp/.X11-unix";
-
-/// The host's X11 sockets, when the sandbox starts. The compositor's Xwayland is listening by then
-/// (its display is part of the application's launch context).
-fn x11_sockets() -> Vec<PathBuf> {
-	let Ok(entries) = std::fs::read_dir(X11_SOCKETS) else {
-		return Vec::new();
-	};
-	let mut sockets: Vec<PathBuf> = entries
-		.filter_map(Result::ok)
-		.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_socket()))
-		.map(|entry| entry.path())
-		.collect();
-	sockets.sort();
-	sockets
-}
-
-/// The host's X11 lock files.
-fn x11_locks() -> Vec<PathBuf> {
-	let Ok(entries) = std::fs::read_dir("/tmp") else {
-		return Vec::new();
-	};
-	let mut locks: Vec<PathBuf> = entries
-		.filter_map(Result::ok)
-		.filter(|entry| {
-			is_x11_lock(&entry.file_name().to_string_lossy()) && entry.file_type().is_ok_and(|kind| kind.is_file())
-		})
-		.map(|entry| entry.path())
-		.collect();
-	locks.sort();
-	locks
-}
-
-/// `.X<display>-lock`.
-fn is_x11_lock(name: &str) -> bool {
-	name.strip_prefix(".X")
-		.and_then(|rest| rest.strip_suffix("-lock"))
-		.is_some_and(|display| !display.is_empty() && display.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// The entries of the host's `/run`, except udev's database and Pyroshine's own mount points.
-fn run_entries() -> Vec<(PathBuf, Option<PathBuf>)> {
-	let Ok(entries) = std::fs::read_dir("/run") else {
-		return Vec::new();
-	};
-	let mut entries: Vec<(PathBuf, Option<PathBuf>)> = entries
-		.filter_map(Result::ok)
-		.filter(|e| {
-			let name = e.file_name();
-			name != "udev" && name != "host" && !name.to_string_lossy().starts_with(".moonshine")
-		})
-		.map(|e| {
-			let path = e.path();
-			let link = e
-				.file_type()
-				.is_ok_and(|t| t.is_symlink())
-				.then(|| std::fs::read_link(&path).ok())
-				.flatten();
-			(path, link)
-		})
-		.collect();
-	entries.sort();
-	entries
-}
-
-/// journald's socket for output streams (what `systemd-cat` and systemd's own units use).
-const JOURNAL_STREAM_SOCKET: &str = "/run/systemd/journal/stdout";
-
-/// The syslog priority of the lines of an output stream in the journal.
-#[derive(Clone, Copy)]
-pub(super) enum Priority {
-	Error = 3,
-	Info = 6,
-}
-
-/// Map a systemd `StandardOutput`/`StandardError` value to a file for bwrap. The journal values
-/// connect to journald's stream socket, with `identifier` as the lines' `SYSLOG_IDENTIFIER`.
-pub(super) fn standard_io(value: &Option<String>, identifier: &str, priority: Priority) -> Result<Stdio, ()> {
-	let Some(value) = value.as_deref() else {
-		return Ok(Stdio::null());
-	};
-	let open = |path: &str, append: bool, truncate: bool| -> Result<Stdio, ()> {
-		std::fs::OpenOptions::new()
-			.create(true)
-			.write(true)
-			.append(append)
-			.truncate(truncate)
-			.open(path)
-			.map(Stdio::from)
-			.map_err(|e| tracing::error!("Cannot open the output file {path}: {e}"))
-	};
-	if let Some(path) = value.strip_prefix("file:") {
-		return open(path, false, false);
-	}
-	if let Some(path) = value.strip_prefix("append:") {
-		return open(path, true, false);
-	}
-	if let Some(path) = value.strip_prefix("truncate:") {
-		return open(path, false, true);
-	}
-	if value == "null" {
-		return Ok(Stdio::null());
-	}
-	// systemd sends "kmsg" and "syslog" to the journal too.
-	if ["journal", "kmsg", "syslog"]
-		.iter()
-		.any(|prefix| value.starts_with(prefix))
-	{
-		match journal_stream(identifier, priority) {
-			Ok(stream) => return Ok(Stdio::from(OwnedFd::from(stream))),
-			Err(e) => {
-				tracing::debug!("Cannot connect to the journal ({e}); the output goes to Pyroshine's own output.")
-			},
-		}
-	} else if value != "inherit" {
-		tracing::debug!("Output \"{value}\" in the sandbox goes to Pyroshine's own output.");
-	}
-	Ok(Stdio::inherit())
-}
-
-/// The exit status of bwrap (which is the init's, which is the application's), for the log.
-fn describe_exit(status: std::process::ExitStatus) -> String {
-	use std::os::unix::process::ExitStatusExt;
-	match (status.code(), status.signal()) {
-		(Some(code @ 125), _) => format!("exit code {code} (the sandbox's init failed)"),
-		(Some(code @ 127), _) => format!("exit code {code} (the command could not be started)"),
-		(Some(code), _) if code > 128 => format!("exit code {code} (signal {})", code - 128),
-		(Some(code), _) => format!("exit code {code}"),
-		(None, Some(signal)) => format!("signal {signal}"),
-		(None, None) => format!("{status}"),
-	}
-}
-
-/// Open an output stream to journald. The header is the one of journald's stdout protocol: the
-/// identifier, the unit (empty: journald takes it from the cgroup), the priority, and four flags
-/// (level prefix, forward to syslog, kmsg, console).
-fn journal_stream(identifier: &str, priority: Priority) -> std::io::Result<std::os::unix::net::UnixStream> {
-	use std::io::Write;
-	let mut stream = std::os::unix::net::UnixStream::connect(JOURNAL_STREAM_SOCKET)?;
-	stream.shutdown(std::net::Shutdown::Read)?;
-	let identifier: String = identifier.chars().filter(|c| !c.is_control()).collect();
-	write!(stream, "{identifier}\n\n{}\n0\n0\n0\n0\n", priority as u8)?;
-	Ok(stream)
-}
-
-/// Open Pyroshine's own executable as an `O_PATH` fd, for `--ro-bind-fd`.
-fn open_own_executable() -> Result<OwnedFd, ()> {
-	let exe = std::env::current_exe().map_err(|e| tracing::error!("Cannot find Pyroshine's executable: {e}"))?;
-	// After a rebuild, the running binary is deleted and a new one has its path.
-	let exe = match exe.to_str().and_then(|p| p.strip_suffix(" (deleted)")) {
-		Some(path) => PathBuf::from(path),
-		None => exe,
-	};
-	rustix::fs::open(
-		&exe,
-		rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
-		rustix::fs::Mode::empty(),
-	)
-	.map_err(|e| tracing::error!("Cannot open Pyroshine's executable {}: {e}", exe.display()))
-}
-
-fn pipe() -> Result<(OwnedFd, OwnedFd), ()> {
-	rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
-		.map_err(|e| tracing::error!("Failed to create a pipe: {e}"))
-}
-
-fn write_all(fd: &OwnedFd, data: &[u8]) -> Result<(), ()> {
-	let mut file = std::fs::File::from(
-		fd.try_clone()
-			.map_err(|e| tracing::error!("Failed to clone an fd: {e}"))?,
-	);
-	file.write_all(data)
-		.map_err(|e| tracing::error!("Failed to write to bwrap: {e}"))
-}
-
-/// In the child, between fork and exec: put each fd at its fixed number. The sources are moved
-/// above the targets first, so a source that already sits on a target number is not overwritten.
-fn dup_to_fixed(fds: &[(RawFd, RawFd)]) -> std::io::Result<()> {
-	let mut moved = Vec::with_capacity(fds.len());
-	for &(source, target) in fds {
-		// SAFETY: async-signal-safe syscall.
-		let high = unsafe { libc::fcntl(source, libc::F_DUPFD_CLOEXEC, 100) };
-		if high < 0 {
-			return Err(std::io::Error::last_os_error());
-		}
-		moved.push((high, target));
-	}
-	for (high, target) in moved {
-		// SAFETY: async-signal-safe syscall. dup2 clears close-on-exec on the target.
-		if unsafe { libc::dup2(high, target) } < 0 {
-			return Err(std::io::Error::last_os_error());
-		}
-	}
-	Ok(())
-}
-
-/// Wait for the init's byte on the ready pipe. False at end of file (the sandbox failed).
-async fn read_ready(ready: OwnedFd) -> bool {
-	tokio::task::spawn_blocking(move || {
-		let mut byte = [0u8; 1];
-		std::fs::File::from(ready).read(&mut byte).is_ok_and(|n| n == 1)
-	})
-	.await
-	.unwrap_or(false)
-}
-
-/// Read `"child-pid": N` from bwrap's info fd.
-async fn read_child_pid(info: OwnedFd) -> Result<i32, ()> {
-	tokio::task::spawn_blocking(move || {
-		let mut file = std::fs::File::from(info);
-		let mut text = String::new();
-		let mut buffer = [0u8; 256];
-		loop {
-			let n = file.read(&mut buffer).map_err(|_| ())?;
-			if n == 0 {
-				break;
-			}
-			text.push_str(&String::from_utf8_lossy(&buffer[..n]));
-			if text.contains('}') {
-				break;
-			}
-		}
-		parse_child_pid(&text).ok_or(())
-	})
-	.await
-	.map_err(|_| ())?
-}
-
-pub(super) fn parse_child_pid(info: &str) -> Option<i32> {
-	let value: serde_json::Value = serde_json::from_str(info.trim()).ok()?;
-	value.get("child-pid")?.as_i64().map(|pid| pid as i32)
 }
 
 /// Start the device helper for the sandbox whose init has `init_pid`, and wait for its `ready`.
@@ -1302,6 +761,15 @@ const _: () = assert!(STOP_TIMEOUT.as_secs() < STOP_WAIT.as_secs());
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::sandbox::device_helper::HOSTDEV;
+	use crate::sandbox::launcher::mounts::PrivateRuntime;
+	use crate::sandbox::launcher::mounts::STEAM_HELPERS;
+	use crate::sandbox::launcher::mounts::env_value;
+	use crate::sandbox::launcher::mounts::is_x11_lock;
+	use crate::sandbox::launcher::process_io::parse_child_pid;
+	use crate::sandbox::launcher::registry::terminate_helper;
+	use crate::sandbox::launcher::registry::wait_for_helper_exit;
+	use std::io::Write;
 
 	#[test]
 	fn helper_wait_is_bounded_and_only_success_after_reaping() {

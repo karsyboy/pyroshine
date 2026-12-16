@@ -296,7 +296,7 @@ Requests whose datagram would exceed one UDP payload (65507 bytes) are rejected.
 
 ### `[stream.audio]`
 
-[Source](../moonshine-core/src/session/stream/audio/mod.rs).
+[Source](../moonshine-core/src/session/stream/audio/config.rs).
 
 | Setting | Type / default | Effect |
 | --- | --- | --- |
@@ -441,7 +441,7 @@ retains the NVIDIA/AMD/other preference and stable node sorting.
 
 ## `[[application]]`
 
-[Source](../moonshine-core/src/session/application.rs). Each entry needs a
+[Source](../moonshine-core/src/session/application/config.rs). Each entry needs a
 `title` and a `command`; the other fields may be omitted.
 
 | Setting | Type / default | Effect |

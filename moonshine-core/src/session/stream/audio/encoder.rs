@@ -477,11 +477,12 @@ impl AudioEncoderInner {
 mod tests {
 	use super::*;
 	use crate::crypto::encrypt_cbc;
+	use crate::session::stream::audio::config::OPUS_HIGH_STEREO;
 
 	#[test]
 	fn configured_opus_complexities_encode_audio_frames() {
 		for complexity in [0, 6, 10] {
-			let stream = &super::super::OPUS_HIGH_STEREO;
+			let stream = &OPUS_HIGH_STEREO;
 			let mut encoder = create_encoder(48_000, stream, 10, complexity).unwrap();
 			assert_eq!(encoder.get_complexity().unwrap(), complexity);
 			let pcm = vec![0.0f32; 480];

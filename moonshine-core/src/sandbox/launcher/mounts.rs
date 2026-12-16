@@ -1,0 +1,271 @@
+//! What an application sees of the file system: the arguments of bubblewrap.
+
+use crate::sandbox::SandboxConfig;
+use crate::sandbox::device_helper::HOSTDEV;
+use crate::sandbox::hostdev::Entry;
+use std::ffi::OsString;
+use std::os::unix::fs::FileTypeExt;
+use std::path::{Path, PathBuf};
+
+use super::{EXE_FD, INFO_FD, LaunchSpec, MANAGER_FD, SESSION_SELECT_FD};
+
+/// Where the init (Pyroshine's own binary) is mounted in the sandbox.
+pub(super) const INIT_PATH: &str = "/run/.moonshine-init";
+
+/// The folder in the sandbox with Pyroshine's helpers for Steam. It comes first in `PATH`.
+pub(super) const STEAM_HELPERS: &str = "/run/moonshine/bin";
+
+/// Steam started with `-steamos3` runs `steamos-session-select` for "Switch to Desktop" in its power
+/// menu. Pyroshine's version shuts Steam down, which ends the session.
+pub(super) const STEAMOS_SESSION_SELECT: &str = include_str!("../../../../dist/steamos-session-select");
+
+/// What the sandbox mounts, from the host's state.
+#[derive(Debug, Default)]
+pub(in crate::sandbox) struct MountPlan {
+	/// The entries of `/dev` (see [`hostdev`](crate::sandbox::hostdev)), and the configured extra devices.
+	pub devices: Vec<Entry>,
+	/// The session's uinput proxy, bound at `/dev/uinput`.
+	pub uinput: Option<PathBuf>,
+	/// The entries of the host's `/run` (without `udev`), and the target of each symbolic link.
+	pub run_entries: Vec<(PathBuf, Option<PathBuf>)>,
+	pub home: PathBuf,
+	pub profile_home: Option<PathBuf>,
+	pub working_directory: Option<String>,
+	/// Whether to add Pyroshine's `steamos-session-select` in [`STEAM_HELPERS`].
+	pub steam_helpers: bool,
+	/// A private `$XDG_RUNTIME_DIR`, independent of the sandbox's user manager.
+	pub private_runtime: Option<PrivateRuntime>,
+	/// The host's X11 sockets (the compositor's Xwayland among them), bound in the sandbox's own
+	/// `/tmp/.X11-unix`.
+	pub x11_sockets: Vec<PathBuf>,
+	/// The host's X11 lock files (`/tmp/.X<n>-lock`), bound over themselves when the sandbox shares
+	/// the host's `/tmp`.
+	pub x11_locks: Vec<PathBuf>,
+}
+
+/// A tmpfs over `$XDG_RUNTIME_DIR`, with only the session's own sockets from the host's.
+#[derive(Debug, Default)]
+pub(in crate::sandbox) struct PrivateRuntime {
+	pub dir: PathBuf,
+	/// The host's entries to keep: the compositor's Wayland socket and the PulseAudio folder.
+	pub binds: Vec<PathBuf>,
+}
+
+/// The bwrap arguments, without the command.
+pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
+	let mut args: Vec<OsString> = Vec::new();
+	let mut push = |items: &[&dyn AsRef<std::ffi::OsStr>]| args.extend(items.iter().map(|i| i.as_ref().to_os_string()));
+
+	push(&[
+		&"--die-with-parent",
+		&"--unshare-user",
+		&"--unshare-pid",
+		&"--as-pid-1",
+		&"--info-fd",
+		&INFO_FD.to_string(),
+		// The host's files, writable as before: a game can still write to a library on another disk.
+		&"--bind",
+		&"/",
+		&"/",
+	]);
+
+	// A profile has its own home folder, `/tmp` and `/dev/shm`, like another user. Without one, the
+	// application shares them with the host as before (a host wineserver needs both).
+	if let Some(profile) = &plan.profile_home {
+		push(&[&"--bind", profile, &plan.home, &"--tmpfs", &"/tmp"]);
+	}
+
+	// A new /dev with the basic nodes, an empty /dev/input and the host's other devices. The pads
+	// come later, through the device helper.
+	push(&[&"--dev", &"/dev", &"--dir", &"/dev/input"]);
+	if plan.profile_home.is_none() {
+		push(&[&"--bind", &"/dev/shm", &"/dev/shm"]);
+	}
+	for device in &plan.devices {
+		match device {
+			Entry::Bind(path) => push(&[&"--dev-bind", path, path]),
+			Entry::Symlink(path, target) => push(&[&"--symlink", target, path]),
+		}
+	}
+	if let Some(proxy) = &plan.uinput {
+		push(&[&"--dev-bind", proxy, &"/dev/uinput"]);
+	}
+	push(&[&"--proc", &"/proc"]);
+
+	// /run without udev's database: SDL then lists only the devices it can see.
+	push(&[&"--tmpfs", &"/run"]);
+	for (entry, link) in &plan.run_entries {
+		// With a private runtime the desktop's /run/user tree is not needed.
+		// Keeping it would reintroduce the host bus through hard-coded paths.
+		if plan.private_runtime.is_some() && entry == Path::new("/run/user") {
+			continue;
+		}
+		match link {
+			Some(target) => push(&[&"--symlink", target, entry]),
+			None => push(&[&"--bind", entry, entry]),
+		}
+	}
+	if let Some(runtime) = &plan.private_runtime {
+		push(&[&"--dir", &"/run/user"]);
+		push(&[&"--perms", &"0700", &"--tmpfs", &runtime.dir]);
+		for path in &runtime.binds {
+			push(&[&"--bind", path, path]);
+		}
+		// Some applications assume the conventional runtime path. In this
+		// namespace only, point it at the private runtime, never the host's.
+		let conventional = crate::runtime::logind_runtime_dir();
+		if !runtime.dir.starts_with(&conventional) {
+			push(&[&"--symlink", &runtime.dir, &conventional]);
+		}
+	}
+	if plan.steam_helpers {
+		push(&[
+			&"--perms",
+			&"0755",
+			&"--ro-bind-data",
+			&SESSION_SELECT_FD.to_string(),
+			&format!("{STEAM_HELPERS}/steamos-session-select"),
+		]);
+	}
+	// A /tmp/.X11-unix of the sandbox's own user, with the host's X11 sockets (the compositor's
+	// Xwayland). The host's folder belongs to root, which the user namespace shows as `nobody`: an
+	// Xwayland started in the sandbox (pyroshine-gamescope's) does not accept such a folder.
+	push(&[&"--perms", &"1777", &"--tmpfs", &X11_SOCKETS]);
+	for socket in &plan.x11_sockets {
+		push(&[&"--bind", socket, socket]);
+	}
+	// An Xwayland in the sandbox cannot see the host's processes, so it takes each lock file of the
+	// host's /tmp for a stale one and removes it, taking the display of a running X server. A mount
+	// point cannot be removed: it skips them.
+	if plan.profile_home.is_none() {
+		for lock in &plan.x11_locks {
+			push(&[&"--ro-bind", lock, lock]);
+		}
+	}
+	push(&[
+		&"--ro-bind-data",
+		&MANAGER_FD.to_string(),
+		&"/run/host/container-manager",
+		&"--ro-bind-fd",
+		&EXE_FD.to_string(),
+		&INIT_PATH,
+		&"--dev-bind",
+		&"/dev",
+		&HOSTDEV,
+	]);
+
+	if let Some(directory) = &plan.working_directory {
+		push(&[&"--chdir", directory]);
+	} else {
+		push(&[&"--chdir", &plan.home]);
+	}
+	args
+}
+
+/// The last value of `key` in `KEY=value` entries. A later entry wins, as in `Command::env`.
+pub(super) fn env_value<'a>(envs: &'a [String], key: &str) -> Option<&'a str> {
+	envs.iter()
+		.rev()
+		.find_map(|entry| entry.strip_prefix(key)?.strip_prefix('='))
+		.filter(|value| !value.is_empty())
+}
+
+/// The private runtime retains only the session's PulseAudio folder and the
+/// compositor's Wayland socket. It never mounts a host session bus.
+pub(super) fn private_runtime(dir: &Path, spec: &LaunchSpec) -> PrivateRuntime {
+	let mut binds = vec![dir.join(&spec.session_name)];
+	if let Some(display) = env_value(&spec.envs, "WAYLAND_DISPLAY") {
+		let socket = dir.join(display);
+		binds.push(PathBuf::from(format!("{}.lock", socket.display())));
+		binds.push(socket);
+	}
+	binds.retain(|path| path.starts_with(dir) && path.exists());
+	binds.sort();
+	PrivateRuntime {
+		dir: dir.to_path_buf(),
+		binds,
+	}
+}
+
+/// The application's `PATH` with [`STEAM_HELPERS`] first. A later entry wins, as in `Command::env`.
+pub(super) fn steam_path(envs: &[String]) -> String {
+	let path = env_value(envs, "PATH").unwrap_or("/usr/local/bin:/usr/bin:/bin");
+	format!("{STEAM_HELPERS}:{path}")
+}
+
+/// The host's devices for the sandbox, and the configured extra devices that exist.
+pub(super) fn sandbox_devices(config: &SandboxConfig, host_gamepads: bool) -> Vec<Entry> {
+	let mut devices = crate::sandbox::hostdev::initial_entries(host_gamepads);
+	for extra in &config.devices {
+		if extra.exists() && !devices.contains(&Entry::Bind(extra.clone())) {
+			devices.push(Entry::Bind(extra.clone()));
+		}
+	}
+	devices
+}
+
+/// The folder of the X11 sockets.
+const X11_SOCKETS: &str = "/tmp/.X11-unix";
+
+/// The host's X11 sockets, when the sandbox starts. The compositor's Xwayland is listening by then
+/// (its display is part of the application's launch context).
+pub(super) fn x11_sockets() -> Vec<PathBuf> {
+	let Ok(entries) = std::fs::read_dir(X11_SOCKETS) else {
+		return Vec::new();
+	};
+	let mut sockets: Vec<PathBuf> = entries
+		.filter_map(Result::ok)
+		.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_socket()))
+		.map(|entry| entry.path())
+		.collect();
+	sockets.sort();
+	sockets
+}
+
+/// The host's X11 lock files.
+pub(super) fn x11_locks() -> Vec<PathBuf> {
+	let Ok(entries) = std::fs::read_dir("/tmp") else {
+		return Vec::new();
+	};
+	let mut locks: Vec<PathBuf> = entries
+		.filter_map(Result::ok)
+		.filter(|entry| {
+			is_x11_lock(&entry.file_name().to_string_lossy()) && entry.file_type().is_ok_and(|kind| kind.is_file())
+		})
+		.map(|entry| entry.path())
+		.collect();
+	locks.sort();
+	locks
+}
+
+/// `.X<display>-lock`.
+pub(super) fn is_x11_lock(name: &str) -> bool {
+	name.strip_prefix(".X")
+		.and_then(|rest| rest.strip_suffix("-lock"))
+		.is_some_and(|display| !display.is_empty() && display.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The entries of the host's `/run`, except udev's database and Pyroshine's own mount points.
+pub(super) fn run_entries() -> Vec<(PathBuf, Option<PathBuf>)> {
+	let Ok(entries) = std::fs::read_dir("/run") else {
+		return Vec::new();
+	};
+	let mut entries: Vec<(PathBuf, Option<PathBuf>)> = entries
+		.filter_map(Result::ok)
+		.filter(|e| {
+			let name = e.file_name();
+			name != "udev" && name != "host" && !name.to_string_lossy().starts_with(".moonshine")
+		})
+		.map(|e| {
+			let path = e.path();
+			let link = e
+				.file_type()
+				.is_ok_and(|t| t.is_symlink())
+				.then(|| std::fs::read_link(&path).ok())
+				.flatten();
+			(path, link)
+		})
+		.collect();
+	entries.sort();
+	entries
+}
