@@ -104,7 +104,7 @@ function FindingRow({ finding }: { finding: Finding }) {
 }
 
 /// The daemon's reading of the latest window: what limits the stream on the host.
-/// Informational findings can be hidden under Settings → Diagnostics.
+/// Informational findings can be hidden under Settings → History & logs.
 function Diagnosis({ findings: all }: { findings: Finding[] }) {
   const { infoFindings } = usePreferences();
   const findings = infoFindings ? all : all.filter((finding) => finding.severity === "warning");
@@ -133,7 +133,7 @@ function Diagnosis({ findings: all }: { findings: Finding[] }) {
         )}
         {hidden > 0 && (
           <Typography variant="caption" color="text.secondary" component="p" sx={{ mt: 1.5 }}>
-            {hidden} informational {hidden === 1 ? "finding is" : "findings are"} hidden; show them under Settings → Diagnostics.
+            {hidden} informational {hidden === 1 ? "finding is" : "findings are"} hidden; show them under Settings → History & logs.
           </Typography>
         )}
       </CardContent>

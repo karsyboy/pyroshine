@@ -170,7 +170,8 @@ Other areas:
 - A configuration change (field added, removed or renamed, or a default or
   behavior changed) updates, in the same change: the Rust types and defaults,
   examples, `docs/CONFIGURATION.md`, the editor schema in
-  `management/schema.rs` (its tests fail otherwise), the UI fixture
+  `management/schema.rs` and its section in `management/schema/settings.rs`
+  (the schema tests fail otherwise), the UI fixture
   (`MOONSHINE_UPDATE_UI_FIXTURES=1 cargo test -p moonshine-core ui_schema_fixture_is_current`)
   and any affected health check. Undocumented options must be intentionally
   internal.

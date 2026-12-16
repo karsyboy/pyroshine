@@ -9,6 +9,8 @@ const env: FieldSpec = {
   label: "Environment",
   help: "Extra environment variables.",
   kind: { type: "environment" },
+  heading: null,
+  applies_when: [],
   advanced: true,
   caution: null,
   required: false,

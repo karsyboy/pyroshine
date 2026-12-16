@@ -415,6 +415,12 @@ export interface ChoiceOption {
   description: string;
 }
 
+export interface IntegerOption {
+  value: number;
+  label: string;
+  description: string;
+}
+
 export type FieldKind =
   | { type: "text"; optional: boolean; placeholder: string | null; suggestions: string[] }
   | { type: "path"; optional: boolean; expands: boolean; directory: boolean }
@@ -423,6 +429,7 @@ export type FieldKind =
   | { type: "number"; min: number; max: number; step: number; unit: string | null; optional: boolean }
   | { type: "port" }
   | { type: "choice"; options: ChoiceOption[]; unset_label: string | null }
+  | { type: "integer_choice"; options: IntegerOption[]; unset_label: string | null }
   | { type: "command"; placeholders: string[] }
   | { type: "command_list" }
   | { type: "prep_command_list" }
@@ -432,12 +439,22 @@ export type FieldKind =
   | { type: "applications"; item: FieldSpec[] }
   | { type: "scanners"; variants: ScannerVariant[] };
 
+/** `list[].key` in `path` is `key` of any entry; null in `values` is "unset". */
+export interface AppliesWhen {
+  path: string;
+  values: unknown[];
+}
+
 export interface FieldSpec {
   path: string;
   section: string;
   label: string;
   help: string;
   kind: FieldKind;
+  /** Heading within the section, shared by neighbouring settings. */
+  heading: string | null;
+  /** The setting has an effect while any of these holds; always when empty. */
+  applies_when: AppliesWhen[];
   advanced: boolean;
   caution: string | null;
   required: boolean;
@@ -450,8 +467,16 @@ export interface ScannerVariant {
   fields: FieldSpec[];
 }
 
+export interface SchemaSection {
+  id: string;
+  /** Heading of the menu's group that holds the section. */
+  group: string;
+  title: string;
+  description: string;
+}
+
 export interface ConfigSchema {
-  sections: { id: string; title: string; description: string }[];
+  sections: SchemaSection[];
   fields: FieldSpec[];
 }
 

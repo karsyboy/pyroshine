@@ -3,30 +3,33 @@ import Alert from "@mui/material/Alert";
 import AlertTitle from "@mui/material/AlertTitle";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
-import ButtonBase from "@mui/material/ButtonBase";
 import Card from "@mui/material/Card";
 import CircularProgress from "@mui/material/CircularProgress";
 import Divider from "@mui/material/Divider";
 import FormControlLabel from "@mui/material/FormControlLabel";
+import IconButton from "@mui/material/IconButton";
+import InputAdornment from "@mui/material/InputAdornment";
+import Link from "@mui/material/Link";
 import Paper from "@mui/material/Paper";
 import Stack from "@mui/material/Stack";
 import Switch from "@mui/material/Switch";
+import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
+import ArrowBack from "@mui/icons-material/ArrowBack";
+import Close from "@mui/icons-material/Close";
 import RestartAlt from "@mui/icons-material/RestartAlt";
+import Search from "@mui/icons-material/Search";
 import { api, errorKind, errorMessage } from "../api/client";
 import type { ConfigDocument, ConfigIssue, ConfigSchema, ConfigValues, FieldSpec } from "../api/types";
 import { ConfirmDialog, PageHeader } from "../components/common";
 import { RestartButton } from "../components/Restart";
 import { FieldControl, FieldRow } from "../components/fields";
-import { changedFields, getPath, issueField, normalize, setPath } from "../config/draft";
+import { SIDE_TABS, SectionNav } from "../components/SectionNav";
+import { changedFields, equal, getPath, issueField, normalize, setPath } from "../config/draft";
+import { ELSEWHERE, applies, conditionText, findSection, matches, pageSections, runs, searchSettings, valueText } from "../config/sections";
 import { useDaemon } from "../state/daemon";
 import { setPreference, usePreferences } from "../state/preferences";
-import { PIXEL_CORNERS, insetRing } from "../theme";
 import { DesktopModeControls } from "./DesktopMode";
-
-/// Sections edited on another page: static applications, scanners and
-/// discovery options live on the Applications page, beside what they produce.
-const ELSEWHERE = new Set(["applications", "scanners"]);
 
 function RestartNotice({ saved }: { saved: boolean }) {
   return (
@@ -40,13 +43,18 @@ function RestartNotice({ saved }: { saved: boolean }) {
   );
 }
 
-/// Preferences of this browser shown beside the server's diagnostics
-/// settings. They apply at once and are not part of the configuration file.
-function DiagnosticsPreferences() {
+const INFO_FINDINGS = {
+  label: "Informational findings",
+  help: "Show minor notes on Home, like a game running below the stream's frame rate. Warnings always show.",
+};
+
+/// Preferences of this browser shown beside the server's logging settings.
+/// They apply at once and are not part of the configuration file.
+function BrowserPreferences() {
   const { infoFindings } = usePreferences();
   return (
-    <Box sx={{ mt: 3 }}>
-      <Typography variant="subtitle1" sx={{ fontWeight: 600 }}>
+    <Box>
+      <Typography variant="subtitle1" component="h3" sx={{ fontWeight: 600 }}>
         This browser
       </Typography>
       <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
@@ -55,15 +63,15 @@ function DiagnosticsPreferences() {
       <Card sx={{ px: 3 }}>
         <Stack direction={{ xs: "column", md: "row" }} sx={{ gap: { xs: 1, md: 3 }, py: 2, alignItems: { md: "center" } }}>
           <Box sx={{ flex: 1, minWidth: 0 }}>
-            <Typography variant="subtitle2">Informational findings</Typography>
+            <Typography variant="subtitle2">{INFO_FINDINGS.label}</Typography>
             <Typography variant="body2" color="text.secondary" sx={{ mt: 0.25 }}>
-              Show minor notes on Home, like a game running below the stream's frame rate. Warnings always show.
+              {INFO_FINDINGS.help}
             </Typography>
           </Box>
           <Switch
             checked={infoFindings}
             onChange={(event) => setPreference("infoFindings", event.target.checked)}
-            slotProps={{ input: { "aria-label": "Informational findings" } }}
+            slotProps={{ input: { "aria-label": INFO_FINDINGS.label } }}
           />
         </Stack>
       </Card>
@@ -71,99 +79,14 @@ function DiagnosticsPreferences() {
   );
 }
 
-function SectionNav({
-  schema,
-  section,
-  setSection,
-  changed,
-  issues,
-}: {
-  schema: ConfigSchema;
-  section: string;
-  setSection: (id: string) => void;
-  changed: Set<string>;
-  issues: Set<string>;
-}) {
-  const nav = useRef<HTMLElement>(null);
-  // Keep the selected section visible in the phone strip. Only the strip
-  // scrolls: scrollIntoView would also move the page while editing.
-  useEffect(() => {
-    const strip = nav.current;
-    const selected = strip?.querySelector<HTMLElement>("[aria-current=page]");
-    if (!strip || !selected || strip.scrollWidth <= strip.clientWidth) return;
-    const left = selected.offsetLeft - strip.offsetLeft;
-    if (left < strip.scrollLeft || left + selected.offsetWidth > strip.scrollLeft + strip.clientWidth) {
-      strip.scrollLeft = left - (strip.clientWidth - selected.offsetWidth) / 2;
-    }
-  }, [section]);
-  return (
-    // Below lg (beside the page rail, the form needs the width) the list becomes a
-    // strip above the fields.
-    <Stack
-      ref={nav}
-      component="nav"
-      aria-label="Settings sections"
-      direction={{ xs: "row", lg: "column" }}
-      sx={{
-        width: { xs: "100%", lg: 200 },
-        flexShrink: 0,
-        gap: 0.5,
-        position: { lg: "sticky" },
-        top: 16,
-        alignSelf: "flex-start",
-        // Phones scroll the strip; wider screens wrap it so every section shows.
-        flexWrap: { xs: "nowrap", sm: "wrap", lg: "nowrap" },
-        overflowX: { xs: "auto", sm: "visible" },
-        scrollbarWidth: "none",
-      }}
-    >
-      {schema.sections.map((candidate) => {
-        const selected = candidate.id === section;
-        const fields = schema.fields.filter((field) => field.section === candidate.id);
-        const dirty = fields.some((field) => changed.has(field.path));
-        const invalid = fields.some((field) => issues.has(field.path));
-        return (
-          <ButtonBase
-            key={candidate.id}
-            onClick={() => setSection(candidate.id)}
-            aria-current={selected ? "page" : undefined}
-            sx={{
-              flexShrink: 0,
-              gap: 1,
-              whiteSpace: "nowrap",
-              justifyContent: "space-between",
-              px: 1.5,
-              py: 1,
-              clipPath: PIXEL_CORNERS,
-              color: selected ? "text.primary" : "text.secondary",
-              bgcolor: selected ? "background.raised" : "transparent",
-              boxShadow: (theme) => (selected ? `inset 2px 0 0 ${theme.vars!.palette.primary.main}` : "none"),
-              transition: "background-color .12s, color .12s",
-              "&:hover": { bgcolor: "background.raised", color: "text.primary" },
-              "&.Mui-focusVisible": { boxShadow: (theme) => insetRing(theme.vars!.palette.primary.main) },
-            }}
-          >
-            <Typography variant="body2" sx={{ fontWeight: 500 }}>
-              {candidate.title}
-            </Typography>
-            {(dirty || invalid) && (
-              <Box sx={{ width: 6, height: 6, bgcolor: invalid ? "error.main" : "primary.main" }} aria-label={invalid ? "has errors" : "changed"} />
-            )}
-          </ButtonBase>
-        );
-      })}
-    </Stack>
-  );
-}
-
-export function SettingsPage({ initialSection }: { initialSection?: string | null } = {}) {
+export function SettingsPage({ section, navigate }: { section: string | null; navigate: (to: string) => void }) {
   const daemon = useDaemon();
   const [document, setDocument] = useState<ConfigDocument | null>(null);
   const [schema, setSchema] = useState<ConfigSchema | null>(null);
   const [draft, setDraft] = useState<ConfigValues | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [section, setSection] = useState(initialSection ?? "general");
-  const [advanced, setAdvanced] = useState(false);
+  const { showAdvanced } = usePreferences();
+  const [query, setQuery] = useState("");
   const [issues, setIssues] = useState<ConfigIssue[]>([]);
   const [saving, setSaving] = useState(false);
   const [justSaved, setJustSaved] = useState(false);
@@ -233,10 +156,19 @@ export function SettingsPage({ initialSection }: { initialSection?: string | nul
 
   const readOnly = !document.writable;
   const issueFields = new Set(issues.map((issue) => issueField(issue.path)).filter((path): path is string => path !== null));
-  const sections = { ...schema, sections: schema.sections.filter((candidate) => !ELSEWHERE.has(candidate.id)) };
-  const current = sections.sections.find((candidate) => candidate.id === section) ?? sections.sections[0];
-  const fields = schema.fields.filter((field) => field.section === current.id && (advanced || !field.advanced || changed.has(field.path) || issueFields.has(field.path)));
-  const hiddenAdvanced = schema.fields.filter((field) => field.section === current.id && field.advanced).length - fields.filter((field) => field.advanced).length;
+  const sections = pageSections(schema);
+  const current = findSection(sections, section);
+  const openSection = (id: string) => {
+    setQuery("");
+    navigate(`settings?section=${id}`);
+  };
+  const currentFields = schema.fields.filter((field) => field.section === current.id);
+  // A changed or refused setting stays in view whatever else hides it.
+  const pinned = (field: FieldSpec) => changed.has(field.path) || issueFields.has(field.path);
+  const fields = currentFields.filter((field) => pinned(field) || ((showAdvanced || !field.advanced) && applies(field, draft)));
+  const hiddenAdvanced = currentFields.filter((field) => field.advanced && applies(field, draft) && !fields.includes(field)).length;
+  const results = query.trim() ? searchSettings(schema, query.trim()) : null;
+  const browserPreferenceFound = results !== null && matches(query.trim(), `${INFO_FINDINGS.label} ${INFO_FINDINGS.help}`);
   const fieldError = (field: FieldSpec) =>
     issues
       .filter((issue) => issueField(issue.path) === field.path)
@@ -246,6 +178,33 @@ export function SettingsPage({ initialSection }: { initialSection?: string | nul
     setDraft((values) => (values ? setPath(values, path, value) : values));
     setJustSaved(false);
   };
+
+  const rows = (shown: FieldSpec[], searching = false) => (
+    <Card sx={{ px: { xs: 2, md: 3 } }}>
+      {shown.map((field, index) => {
+        const value = getPath(draft, field.path) ?? null;
+        const initial = getPath(document.defaults, field.path) ?? null;
+        return (
+          <Box key={field.path}>
+            {index > 0 && <Divider />}
+            <FieldRow
+              spec={field}
+              changed={changed.has(field.path)}
+              note={searching && !applies(field, draft) ? conditionText(field, schema) : null}
+              reset={
+                equal(value, initial)
+                  ? undefined
+                  : { defaultText: valueText(field, initial), onReset: () => update(field.path, initial), disabled: readOnly }
+              }
+            >
+              <FieldControl spec={field} value={value} onChange={(next) => update(field.path, next)} error={fieldError(field)} disabled={readOnly} />
+            </FieldRow>
+          </Box>
+        );
+      })}
+    </Card>
+  );
+  const parts = runs(fields, (field) => field.heading);
 
   const save = async () => {
     setSaving(true);
@@ -257,7 +216,7 @@ export function SettingsPage({ initialSection }: { initialSection?: string | nul
         setIssues(report.issues);
         const first = report.issues.map((issue) => issueField(issue.path)).find(Boolean);
         const target = schema.fields.find((field) => field.path === first);
-        if (target && !ELSEWHERE.has(target.section)) setSection(target.section);
+        if (target && !ELSEWHERE.has(target.section)) openSection(target.section);
         return;
       }
       const outcome = await api.saveConfig(values, document.revision);
@@ -284,7 +243,12 @@ export function SettingsPage({ initialSection }: { initialSection?: string | nul
       <PageHeader
         title="Settings"
         subtitle={<Box component="span" sx={{ fontFamily: "monospace" }}>{document.path}</Box>}
-        actions={<FormControlLabel control={<Switch checked={advanced} onChange={(event) => setAdvanced(event.target.checked)} />} label="Show advanced" />}
+        actions={
+          <FormControlLabel
+            control={<Switch checked={showAdvanced} onChange={(event) => setPreference("showAdvanced", event.target.checked)} />}
+            label="Show advanced"
+          />
+        }
       />
       {readOnly && (
         <Alert severity="warning" sx={{ mb: 3 }}>
@@ -302,45 +266,94 @@ export function SettingsPage({ initialSection }: { initialSection?: string | nul
         </Alert>
       )}
 
-      <Stack direction={{ xs: "column", lg: "row" }} sx={{ gap: { xs: 2, lg: 3 }, alignItems: { lg: "flex-start" } }}>
-        <SectionNav schema={sections} section={current.id} setSection={setSection} changed={changed} issues={issueFields} />
-        <Box sx={{ flex: 1, minWidth: 0 }}>
-          <Typography variant="h5">{current.title}</Typography>
-          <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-            {current.description}
-          </Typography>
-          {fields.some((field) => field.kind.type !== "applications" && field.kind.type !== "scanners") && (
-            <Card sx={{ px: 3 }}>
-              {fields
-                .filter((field) => field.kind.type !== "applications" && field.kind.type !== "scanners")
-                .map((field, index) => (
-                  <Box key={field.path}>
-                    {index > 0 && <Divider />}
-                    <FieldRow spec={field} changed={changed.has(field.path)}>
-                      <FieldControl
-                        spec={field}
-                        value={getPath(draft, field.path) ?? null}
-                        onChange={(value) => update(field.path, value)}
-                        error={fieldError(field)}
-                        disabled={readOnly}
-                      />
-                    </FieldRow>
-                  </Box>
-                ))}
-            </Card>
-          )}
-          {hiddenAdvanced > 0 && (
-            <Button size="small" sx={{ mt: 1.5 }} onClick={() => setAdvanced(true)}>
-              Show {hiddenAdvanced} advanced {hiddenAdvanced === 1 ? "setting" : "settings"}
+      <TextField
+        value={query}
+        onChange={(event) => setQuery(event.target.value)}
+        onKeyDown={(event) => event.key === "Escape" && setQuery("")}
+        placeholder="Search settings"
+        fullWidth
+        sx={{ mb: 3, maxWidth: 560 }}
+        slotProps={{
+          htmlInput: { "aria-label": "Search settings", spellCheck: false },
+          input: {
+            startAdornment: (
+              <InputAdornment position="start">
+                <Search fontSize="small" />
+              </InputAdornment>
+            ),
+            endAdornment: query && (
+              <InputAdornment position="end">
+                <IconButton size="small" aria-label="Clear search" onClick={() => setQuery("")}>
+                  <Close fontSize="small" />
+                </IconButton>
+              </InputAdornment>
+            ),
+          },
+        }}
+      />
+
+      <Stack sx={{ gap: { xs: 2, lg: 3 }, [SIDE_TABS]: { flexDirection: "row", alignItems: "flex-start" } }}>
+        <SectionNav schema={schema} current={results ? null : current.id} open={results !== null || section !== null} onSelect={openSection} changed={changed} issues={issueFields} />
+        {results ? (
+          <Stack sx={{ flex: 1, minWidth: 0, width: "100%", gap: 3 }}>
+            {results.map(({ section: found, fields: hits }) => (
+              <Box key={found.id}>
+                <Link component="button" type="button" variant="subtitle1" onClick={() => openSection(found.id)} sx={{ mb: 1, fontWeight: 600 }}>
+                  {found.group} → {found.title}
+                </Link>
+                {rows(hits, true)}
+              </Box>
+            ))}
+            {browserPreferenceFound && <BrowserPreferences />}
+            {results.length === 0 && !browserPreferenceFound && (
+              <Typography color="text.secondary" role="status">
+                No setting matches “{query.trim()}”. Applications and game launchers are on the{" "}
+                <Link component="button" type="button" variant="body1" onClick={() => navigate("library")} sx={{ verticalAlign: "baseline" }}>
+                  Applications
+                </Link>{" "}
+                page; release checks and the password are under Updates and Maintenance above.
+              </Typography>
+            )}
+          </Stack>
+        ) : (
+          // A phone shows the list of sections until one is chosen.
+          <Box sx={{ flex: 1, minWidth: 0, width: "100%", display: section === null ? "none" : "block", [SIDE_TABS]: { display: "block" } }}>
+            <Button size="small" startIcon={<ArrowBack />} onClick={() => navigate("settings")} sx={{ mb: 1, [SIDE_TABS]: { display: "none" } }}>
+              All sections
             </Button>
-          )}
-          {current.id === "desktop" && (
-            <Box sx={{ mt: 3 }}>
-              <DesktopModeControls />
-            </Box>
-          )}
-          {current.id === "diagnostics" && <DiagnosticsPreferences />}
-        </Box>
+            <Typography variant="h5">{current.title}</Typography>
+            <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+              {current.description}
+            </Typography>
+            <Stack sx={{ gap: 3 }}>
+              {parts.map((part) => (
+                <Box key={part.key ?? ""}>
+                  {parts.length > 1 && part.key && (
+                    <Typography variant="subtitle1" component="h3" sx={{ mb: 1, fontWeight: 600 }}>
+                      {part.key}
+                    </Typography>
+                  )}
+                  {rows(part.items)}
+                </Box>
+              ))}
+            </Stack>
+            {hiddenAdvanced > 0 && (
+              <Button size="small" sx={{ mt: 1.5 }} onClick={() => setPreference("showAdvanced", true)}>
+                Show {hiddenAdvanced} advanced {hiddenAdvanced === 1 ? "setting" : "settings"}
+              </Button>
+            )}
+            {current.id === "desktop" && (
+              <Box sx={{ mt: 3 }}>
+                <DesktopModeControls />
+              </Box>
+            )}
+            {current.id === "history" && (
+              <Box sx={{ mt: 3 }}>
+                <BrowserPreferences />
+              </Box>
+            )}
+          </Box>
+        )}
       </Stack>
 
       {changed.size > 0 && (

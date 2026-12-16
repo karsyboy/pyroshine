@@ -275,11 +275,35 @@ same checks as **Settings**, and apply after a restart (**Restart now**).
 ## Settings
 
 **Settings** opens on its **Configuration** tab, which edits the server's
-options in sections such as **General**, **Network**, **Pairing & security**,
-**Video**, **Audio**, **Desktop Mode** and **Diagnostics**. This guide names
-them as **Settings → *section***. **Show advanced** reveals less common
-fields. Applications and game launchers are on the
-[Applications](#applications) page instead. Every field is described in the
+options. Its sections are tabs at the side of the page; on a phone they are a
+list that opens each one. This guide names them as **Settings → *section***:
+
+| Group | Section | What you find there |
+| --- | --- | --- |
+| Streaming | **Video** | HDR, GPU, encoder and capture |
+| | **Audio & microphone** | Audio quality and the client's microphone |
+| | **Controllers & keyboard** | Controller type, motion, the Home shortcut and the keyboard layout |
+| | **Connection quality** | Error correction, packet size, pacing and the client timeout |
+| Games & desktop | **Game Mode** | Steam mode, frame limit and sandbox devices |
+| | **Desktop Mode** | Streaming your signed-in desktop |
+| Access | **Pairing & encryption** | New pairings, LAN and WAN encryption, the server's certificate |
+| | **Network & ports** | The address and ports clients connect to |
+| | **Web interface** | Address, HTTPS and browser streaming of this interface |
+| Server | **General** | Host name, sleep and the tray icon |
+| | **History & logs** | Session history, extra logging and this browser's preferences |
+
+- **Search settings** finds a setting in any section by its name, description
+  or `config.toml` key, advanced ones included.
+- **Show advanced** reveals less common settings. Your browser remembers the
+  choice.
+- Settings that have no effect with your current choices are hidden, such as
+  the custom frame rate while the frame limit is off. Search still finds them
+  and says when they apply.
+- A setting that differs from its default shows the default and a **Reset**
+  button. Like any other change, a reset applies after you save and restart.
+
+Applications and game launchers are on the [Applications](#applications) page
+instead. Every setting is described in the
 [configuration reference](CONFIGURATION.md).
 
 Saving checks the whole file and keeps your other settings and comments.
@@ -353,7 +377,7 @@ When a session ends unexpectedly, **Home** names the cause, such as the game's
 exit status or signal and how long after launch it ended.
 
 To list only warnings in **Diagnosis**, turn off **Informational findings** in
-**Settings → Diagnostics**. This preference applies to this
+**Settings → History & logs**. This preference applies to this
 browser at once; **Copy diagnostics** still includes every finding.
 
 ## Diagnostics
@@ -482,7 +506,7 @@ StatusNotifierItem host. Without one, use the application-menu entry
 | **Pyroshine can't be reached** on the page | The service stopped or is restarting; the page reconnects by itself. |
 | **Open Pyroshine through its own address** | Use `127.0.0.1` (or `localhost`), or add the name to `allowed_hosts`. |
 | The page says it is from another version | Reload it after an upgrade. |
-| No pairing request appears | Check the server and network. If **Settings → Pairing & security → Allow new pairings** is off, turn it on, save and restart. [More pairing help](TIPS.md#pairing-does-not-complete). |
+| No pairing request appears | Check the server and network. If **Settings → Pairing & encryption → Allow new pairings** is off, turn it on, save and restart. [More pairing help](TIPS.md#pairing-does-not-complete). |
 | No pairing notification | Open **Clients**, retry pairing, and check the desktop's notification settings. |
 | A launch or stream fails | Read **Logs → Diagnostics → Recent problems**; see [failure causes](TIPS.md#read-why-a-launch-or-stream-failed). |
 | No tray icon | Check the desktop support above and that the service runs as your user. `journalctl -u "pyroshine@$USER" -g tray` shows when it found your desktop session. |

@@ -130,660 +130,43 @@
     "fields": [
       {
         "advanced": false,
+        "applies_when": [],
         "caution": null,
-        "help": "Name shown to clients and advertised on the network.",
-        "kind": {
-          "optional": false,
-          "placeholder": "Pyroshine",
-          "suggestions": [],
-          "type": "text"
-        },
-        "label": "Host name",
-        "path": "name",
-        "required": false,
-        "section": "general"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Ask logind to block suspend during a session. Needs the shipped polkit rule and pyroshine group access.",
+        "heading": "Picture",
+        "help": "Allow HDR when the GPU and client support it. Disabling it stops advertising HDR.",
         "kind": {
           "type": "bool"
         },
-        "label": "Prevent sleep while streaming",
-        "path": "inhibit_sleep",
+        "label": "HDR",
+        "path": "compositor.hdr",
         "required": false,
-        "section": "general"
+        "section": "video"
       },
       {
         "advanced": false,
-        "caution": "Clients must be able to reach this address.",
-        "help": "IP address for the GameStream and stream listeners. 0.0.0.0 is IPv4 only; :: listens on IPv4 and IPv6.",
+        "applies_when": [],
+        "caution": "The capture GPU must be the GPU Vulkan encodes on, or startup fails.",
+        "heading": "Picture",
+        "help": "Render node path (/dev/dri/renderD128), node name, or part of the device's uevent (such as a PCI ID). Unset selects automatically.",
         "kind": {
-          "optional": false,
-          "placeholder": "0.0.0.0",
+          "optional": true,
+          "placeholder": "Automatic",
           "suggestions": [
-            "0.0.0.0",
-            "::"
+            "/dev/dri/renderD128",
+            "/dev/dri/renderD129"
           ],
           "type": "text"
         },
-        "label": "Bind address",
-        "path": "address",
-        "required": false,
-        "section": "network"
-      },
-      {
-        "advanced": false,
-        "caution": "Clients and firewalls expect the default ports unless reconfigured.",
-        "help": "GameStream HTTP API and host-local revocation (TCP).",
-        "kind": {
-          "type": "port"
-        },
-        "label": "HTTP port",
-        "path": "webserver.port",
-        "required": false,
-        "section": "network"
-      },
-      {
-        "advanced": false,
-        "caution": "Clients and firewalls expect the default ports unless reconfigured.",
-        "help": "GameStream HTTPS API (TCP).",
-        "kind": {
-          "type": "port"
-        },
-        "label": "HTTPS port",
-        "path": "webserver.port_https",
-        "required": false,
-        "section": "network"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Stream negotiation (TCP).",
-        "kind": {
-          "type": "port"
-        },
-        "label": "RTSP port",
-        "path": "stream.port",
-        "required": false,
-        "section": "network"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Video stream (UDP).",
-        "kind": {
-          "type": "port"
-        },
-        "label": "Video port",
-        "path": "stream.video.port",
-        "required": false,
-        "section": "network"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Audio stream (UDP).",
-        "kind": {
-          "type": "port"
-        },
-        "label": "Audio port",
-        "path": "stream.audio.port",
-        "required": false,
-        "section": "network"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Input and control stream (UDP).",
-        "kind": {
-          "type": "port"
-        },
-        "label": "Control port",
-        "path": "stream.control.port",
-        "required": false,
-        "section": "network"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Client microphone stream (UDP), used while the microphone is on.",
-        "kind": {
-          "type": "port"
-        },
-        "label": "Microphone port",
-        "path": "stream.audio.microphone_port",
-        "required": false,
-        "section": "network"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Seconds without a ping before a client counts as disconnected. The game keeps running so the client can resume.",
-        "kind": {
-          "max": 86400.0,
-          "min": 1.0,
-          "optional": false,
-          "type": "integer",
-          "unit": "s"
-        },
-        "label": "Client timeout",
-        "path": "stream.timeout",
-        "required": false,
-        "section": "network"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Show a tray icon and pairing notifications on your desktop.",
-        "kind": {
-          "type": "bool"
-        },
-        "label": "Desktop tray icon",
-        "path": "management.tray",
-        "required": false,
-        "section": "general"
-      },
-      {
-        "advanced": false,
-        "caution": "Turning it off closes this page after the restart.",
-        "help": "Serve this interface. Without it, manage Pyroshine with the tray and `pyroshine pair`.",
-        "kind": {
-          "type": "bool"
-        },
-        "label": "Web management interface",
-        "path": "management.enabled",
-        "required": false,
-        "section": "web"
-      },
-      {
-        "advanced": false,
-        "caution": "Another address shows the sign-in page to your network; use a strong password.",
-        "help": "127.0.0.1 keeps it on this computer; reach it from elsewhere through an SSH tunnel or VPN. Any other address requires HTTPS.",
-        "kind": {
-          "optional": false,
-          "placeholder": "127.0.0.1",
-          "suggestions": [
-            "127.0.0.1",
-            "::1",
-            "0.0.0.0",
-            "::"
-          ],
-          "type": "text"
-        },
-        "label": "Listen address",
-        "path": "management.address",
-        "required": false,
-        "section": "web"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "TCP port of this interface (default 47990).",
-        "kind": {
-          "type": "port"
-        },
-        "label": "Port",
-        "path": "management.port",
-        "required": false,
-        "section": "web"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Serve HTTPS. Required when the listen address is not a loopback address.",
-        "kind": {
-          "type": "bool"
-        },
-        "label": "HTTPS",
-        "path": "management.tls",
-        "required": false,
-        "section": "web"
-      },
-      {
-        "advanced": true,
-        "caution": null,
-        "help": "PEM certificate for HTTPS. Empty uses the server's own certificate, which browsers show a warning for until you accept it.",
-        "kind": {
-          "directory": false,
-          "expands": true,
-          "optional": true,
-          "type": "path"
-        },
-        "label": "HTTPS certificate",
-        "path": "management.certificate",
-        "required": false,
-        "section": "web"
-      },
-      {
-        "advanced": true,
-        "caution": null,
-        "help": "Private key of the HTTPS certificate (PEM).",
-        "kind": {
-          "directory": false,
-          "expands": true,
-          "optional": true,
-          "type": "path"
-        },
-        "label": "HTTPS private key",
-        "path": "management.private_key",
-        "required": false,
-        "section": "web"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Let the Play page stream to this browser over WebTransport, on this interface's port over UDP. Chrome, Edge and Firefox; the page must be opened as localhost or over HTTPS.",
-        "kind": {
-          "type": "bool"
-        },
-        "label": "Stream to the browser",
-        "path": "management.browser_streaming",
-        "required": false,
-        "section": "web"
-      },
-      {
-        "advanced": true,
-        "caution": null,
-        "help": "Further names browsers use to reach this interface, such as streambox.lan or a reverse proxy's name (name or name:port). Addresses and localhost always work.",
-        "kind": {
-          "placeholder": "streambox.lan",
-          "type": "text_list"
-        },
-        "label": "Allowed host names",
-        "path": "management.allowed_hosts",
-        "required": false,
-        "section": "web"
-      },
-      {
-        "advanced": true,
-        "caution": null,
-        "help": "Directory holding this interface's files. Empty uses the packaged location.",
-        "kind": {
-          "directory": true,
-          "expands": true,
-          "optional": true,
-          "type": "path"
-        },
-        "label": "Interface files",
-        "path": "management.web_root",
-        "required": false,
-        "section": "web"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Keep a record of each session: application, client, negotiated mode, reconnects, how it ended and a performance summary measured on this host.",
-        "kind": {
-          "type": "bool"
-        },
-        "label": "Record session history",
-        "path": "history.enabled",
-        "required": false,
-        "section": "history"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Sessions older than this are removed.",
-        "kind": {
-          "max": 3650.0,
-          "min": 1.0,
-          "optional": false,
-          "type": "integer",
-          "unit": "days"
-        },
-        "label": "Keep sessions for",
-        "path": "history.retention_days",
-        "required": false,
-        "section": "history"
-      },
-      {
-        "advanced": true,
-        "caution": null,
-        "help": "The oldest sessions are removed beyond this count.",
-        "kind": {
-          "max": 100000.0,
-          "min": 10.0,
-          "optional": false,
-          "type": "integer",
-          "unit": null
-        },
-        "label": "Most sessions kept",
-        "path": "history.max_sessions",
-        "required": false,
-        "section": "history"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Store each session's client IP address and the name you gave that client.",
-        "kind": {
-          "type": "bool"
-        },
-        "label": "Record client addresses",
-        "path": "history.record_client_address",
-        "required": false,
-        "section": "history"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Allow new clients to pair. Disable after pairing your devices.",
-        "kind": {
-          "type": "bool"
-        },
-        "label": "Allow new pairings",
-        "path": "webserver.enable_pairing",
-        "required": false,
-        "section": "security"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "0: unencrypted video; 1: negotiate encryption; 2: require encrypted RTSP, audio and video. Unset uses 0 (or 1 with the legacy video setting).",
-        "kind": {
-          "max": 2.0,
-          "min": 0.0,
-          "optional": true,
-          "type": "integer",
-          "unit": null
-        },
-        "label": "LAN encryption mode",
-        "path": "stream.lan_encryption_mode",
-        "required": false,
-        "section": "security"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "0: unencrypted video; 1: negotiate encryption; 2: require encrypted RTSP, audio and video. Unset uses 1.",
-        "kind": {
-          "max": 2.0,
-          "min": 0.0,
-          "optional": true,
-          "type": "integer",
-          "unit": null
-        },
-        "label": "WAN encryption mode",
-        "path": "stream.wan_encryption_mode",
-        "required": false,
-        "section": "security"
-      },
-      {
-        "advanced": true,
-        "caution": null,
-        "help": "Used only when LAN encryption mode is unset. Prefer the LAN and WAN policies above.",
-        "kind": {
-          "type": "bool"
-        },
-        "label": "Legacy LAN video encryption opt-in",
-        "path": "stream.video.encrypt",
-        "required": false,
-        "section": "security"
-      },
-      {
-        "advanced": true,
-        "caution": "Changing the server identity requires pairing every client again.",
-        "help": "Server certificate, created if missing. ~ and environment variables are expanded.",
-        "kind": {
-          "directory": false,
-          "expands": true,
-          "optional": false,
-          "type": "path"
-        },
-        "label": "TLS certificate",
-        "path": "webserver.certificate",
-        "required": false,
-        "section": "security"
-      },
-      {
-        "advanced": true,
-        "caution": "Changing the server identity requires pairing every client again.",
-        "help": "Private key of the server certificate, created if missing. Keep it private.",
-        "kind": {
-          "directory": false,
-          "expands": true,
-          "optional": false,
-          "type": "path"
-        },
-        "label": "TLS private key",
-        "path": "webserver.private_key",
-        "required": false,
-        "section": "security"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Let clients that offer it (Pyrolight, Nightjar) send their microphone. Applications hear it as the session's microphone; in Desktop Mode, select \"Pyroshine client microphone\" as the input.",
-        "kind": {
-          "type": "bool"
-        },
-        "label": "Client microphone",
-        "path": "stream.audio.microphone",
-        "required": false,
-        "section": "audio"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Opus bitrate for clients that do not request a quality. Pyrolight chooses its own; any client decodes the higher bitrates.",
-        "kind": {
-          "options": [
-            {
-              "description": "GameStream bitrates: 96 kbit/s stereo.",
-              "label": "Standard",
-              "value": "standard"
-            },
-            {
-              "description": "256 kbit/s stereo; about twice the surround bitrate.",
-              "label": "High",
-              "value": "high"
-            },
-            {
-              "description": "512 kbit/s stereo; about three times the surround bitrate.",
-              "label": "Maximum",
-              "value": "maximum"
-            }
-          ],
-          "type": "choice",
-          "unset_label": null
-        },
-        "label": "Quality",
-        "path": "stream.audio.quality",
-        "required": false,
-        "section": "audio"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Opus encoder CPU and quality tradeoff. Lower values reduce host CPU use; 10 is the default.",
-        "kind": {
-          "max": 10.0,
-          "min": 0.0,
-          "optional": false,
-          "type": "integer",
-          "unit": null
-        },
-        "label": "Opus complexity",
-        "path": "stream.audio.opus_complexity",
-        "required": false,
-        "section": "audio"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "How video parity (forward error correction) is chosen.",
-        "kind": {
-          "options": [
-            {
-              "description": "Never send parity, even when the client requests a minimum.",
-              "label": "Off",
-              "value": "off"
-            },
-            {
-              "description": "Always use the configured percentage.",
-              "label": "Fixed",
-              "value": "fixed"
-            },
-            {
-              "description": "Adjust between the minimum and maximum from the client's FEC feedback.",
-              "label": "Automatic",
-              "value": "auto"
-            }
-          ],
-          "type": "choice",
-          "unset_label": null
-        },
-        "label": "Error correction",
-        "path": "stream.video.fec_mode",
-        "required": false,
-        "section": "video"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Parity as a percentage of data packets in fixed mode; the starting value in automatic mode.",
-        "kind": {
-          "max": 255.0,
-          "min": 0.0,
-          "optional": false,
-          "type": "integer",
-          "unit": "%"
-        },
-        "label": "Parity",
-        "path": "stream.video.fec_percentage",
-        "required": false,
-        "section": "video"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Lower bound for automatic error correction.",
-        "kind": {
-          "max": 255.0,
-          "min": 0.0,
-          "optional": false,
-          "type": "integer",
-          "unit": "%"
-        },
-        "label": "Automatic minimum",
-        "path": "stream.video.fec_min_percentage",
-        "required": false,
-        "section": "video"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Upper bound for automatic error correction; keep it at least the minimum.",
-        "kind": {
-          "max": 255.0,
-          "min": 0.0,
-          "optional": false,
-          "type": "integer",
-          "unit": "%"
-        },
-        "label": "Automatic maximum",
-        "path": "stream.video.fec_max_percentage",
-        "required": false,
-        "section": "video"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Upper bound for the client's video packet size in bytes; 0 disables the cap and values below 200 are ignored. Lower it for VPNs and tunnels with a small MTU.",
-        "kind": {
-          "max": 65000.0,
-          "min": 0.0,
-          "optional": false,
-          "type": "integer",
-          "unit": "bytes"
-        },
-        "label": "Packet size cap",
-        "path": "stream.video.max_packet_size",
+        "label": "GPU",
+        "path": "compositor.gpu",
         "required": false,
         "section": "video"
       },
       {
         "advanced": true,
+        "applies_when": [],
         "caution": null,
-        "help": "CPU threads used for error correction on large frames. 0 picks automatically (a quarter of your CPU threads, 1 to 4). Takes effect on the next stream.",
-        "kind": {
-          "max": 256.0,
-          "min": 0.0,
-          "optional": false,
-          "type": "integer",
-          "unit": "threads"
-        },
-        "label": "Error correction threads",
-        "path": "stream.video.fec_threads",
-        "required": false,
-        "section": "video"
-      },
-      {
-        "advanced": true,
-        "caution": null,
-        "help": "GPU queue preference for PyroWave encoding.",
-        "kind": {
-          "options": [
-            {
-              "description": "Graphics queue (recommended).",
-              "label": "Automatic",
-              "value": "auto"
-            },
-            {
-              "description": "Graphics queue at medium priority.",
-              "label": "Graphics",
-              "value": "graphics"
-            },
-            {
-              "description": "Request a compute queue (high priority when permitted); the library falls back to graphics.",
-              "label": "Compute",
-              "value": "compute"
-            }
-          ],
-          "type": "choice",
-          "unset_label": null
-        },
-        "label": "PyroWave GPU queue",
-        "path": "stream.video.pyrowave_queue",
-        "required": false,
-        "section": "video"
-      },
-      {
-        "advanced": true,
-        "caution": null,
-        "help": "How fast PyroWave frames are sent. A frame can't be shown until all of it arrives, so on a wired link sending it in a quick burst lowers latency. Takes effect on the next stream.",
-        "kind": {
-          "options": [
-            {
-              "description": "At 80% of the slower link when both ends report wired Ethernet; at the bitrate otherwise (recommended).",
-              "label": "Automatic",
-              "value": "auto"
-            },
-            {
-              "description": "Spread each frame across the time its size represents at the bitrate. Safest for Wi-Fi; most latency.",
-              "label": "Bitrate",
-              "value": "bitrate"
-            },
-            {
-              "description": "At 80% of whichever link is known, also when the client's is not. Can overflow a slower hop downstream.",
-              "label": "Link",
-              "value": "link"
-            }
-          ],
-          "type": "choice",
-          "unset_label": null
-        },
-        "label": "PyroWave pacing",
-        "path": "stream.video.pyrowave_pacing",
-        "required": false,
-        "section": "video"
-      },
-      {
-        "advanced": true,
-        "caution": null,
+        "heading": "Capture and encoding",
         "help": "Which encoder implementations encode the conventional codecs. Takes effect after a restart: the startup check decides each codec profile's encoder.",
         "kind": {
           "options": [
@@ -818,7 +201,63 @@
       },
       {
         "advanced": true,
+        "applies_when": [],
+        "caution": "Always compositing costs GPU time; use it to diagnose capture problems.",
+        "heading": "Capture and encoding",
+        "help": "How frames are captured.",
+        "kind": {
+          "options": [
+            {
+              "description": "Export the application's buffer directly when it is the whole scene.",
+              "label": "Automatic",
+              "value": "auto"
+            },
+            {
+              "description": "Render every frame through the compositor. For diagnosing capture problems.",
+              "label": "Always composite",
+              "value": "composited"
+            }
+          ],
+          "type": "choice",
+          "unset_label": null
+        },
+        "label": "Capture",
+        "path": "compositor.capture_mode",
+        "required": false,
+        "section": "video"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
         "caution": null,
+        "heading": "Capture and encoding",
+        "help": "Presentation-driven capture for clients that request VRR presentation, such as Pyrolight.",
+        "kind": {
+          "options": [
+            {
+              "description": "Capture each new frame as it is presented when the client requests VRR presentation.",
+              "label": "Automatic",
+              "value": "auto"
+            },
+            {
+              "description": "Always capture on the fixed refresh clock.",
+              "label": "Off",
+              "value": "off"
+            }
+          ],
+          "type": "choice",
+          "unset_label": null
+        },
+        "label": "VRR capture",
+        "path": "compositor.vrr_capture",
+        "required": false,
+        "section": "video"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Capture and encoding",
         "help": "GPU queue for H.264/HEVC/AV1 color conversion.",
         "kind": {
           "options": [
@@ -847,8 +286,106 @@
         "section": "video"
       },
       {
-        "advanced": false,
+        "advanced": true,
+        "applies_when": [],
         "caution": null,
+        "heading": "Capture and encoding",
+        "help": "GPU queue preference for PyroWave encoding.",
+        "kind": {
+          "options": [
+            {
+              "description": "Graphics queue (recommended).",
+              "label": "Automatic",
+              "value": "auto"
+            },
+            {
+              "description": "Graphics queue at medium priority.",
+              "label": "Graphics",
+              "value": "graphics"
+            },
+            {
+              "description": "Request a compute queue (high priority when permitted); the library falls back to graphics.",
+              "label": "Compute",
+              "value": "compute"
+            }
+          ],
+          "type": "choice",
+          "unset_label": null
+        },
+        "label": "PyroWave GPU queue",
+        "path": "stream.video.pyrowave_queue",
+        "required": false,
+        "section": "video"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": null,
+        "help": "Opus bitrate for clients that do not request a quality. Pyrolight chooses its own; any client decodes the higher bitrates.",
+        "kind": {
+          "options": [
+            {
+              "description": "GameStream bitrates: 96 kbit/s stereo.",
+              "label": "Standard",
+              "value": "standard"
+            },
+            {
+              "description": "256 kbit/s stereo; about twice the surround bitrate.",
+              "label": "High",
+              "value": "high"
+            },
+            {
+              "description": "512 kbit/s stereo; about three times the surround bitrate.",
+              "label": "Maximum",
+              "value": "maximum"
+            }
+          ],
+          "type": "choice",
+          "unset_label": null
+        },
+        "label": "Quality",
+        "path": "stream.audio.quality",
+        "required": false,
+        "section": "audio"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": null,
+        "help": "Opus encoder CPU and quality tradeoff. Lower values reduce host CPU use; 10 is the default.",
+        "kind": {
+          "max": 10.0,
+          "min": 0.0,
+          "optional": false,
+          "type": "integer",
+          "unit": null
+        },
+        "label": "Opus complexity",
+        "path": "stream.audio.opus_complexity",
+        "required": false,
+        "section": "audio"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": null,
+        "help": "Let clients that offer it (Pyrolight, Nightjar) send their microphone. Applications hear it as the session's microphone; in Desktop Mode, select \"Pyroshine client microphone\" as the input.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Client microphone",
+        "path": "stream.audio.microphone",
+        "required": false,
+        "section": "audio"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Controllers",
         "help": "Virtual controller family presented to games.",
         "kind": {
           "options": [
@@ -883,7 +420,16 @@
       },
       {
         "advanced": false,
+        "applies_when": [
+          {
+            "path": "stream.control.gamepad.emulation",
+            "values": [
+              "auto"
+            ]
+          }
+        ],
         "caution": null,
+        "heading": "Controllers",
         "help": "With the automatic controller type, a controller of unknown type that has a gyroscope shows as this controller, so games get its motion. Xbox, PlayStation, Nintendo and Steam controllers keep their own type.",
         "kind": {
           "options": [
@@ -923,7 +469,9 @@
       },
       {
         "advanced": false,
+        "applies_when": [],
         "caution": null,
+        "heading": "Home button",
         "help": "Button combination that sends Home/Guide. Unset keeps older configurations working: a nonzero hold time selects Hold Back.",
         "kind": {
           "options": [
@@ -953,7 +501,18 @@
       },
       {
         "advanced": false,
+        "applies_when": [
+          {
+            "path": "stream.control.gamepad.home_button.trigger",
+            "values": [
+              null,
+              "hold_back",
+              "back_start"
+            ]
+          }
+        ],
         "caution": null,
+        "heading": "Home button",
         "help": "How long the shortcut must be held. 0 disables the shortcut for every trigger.",
         "kind": {
           "max": 10000.0,
@@ -969,7 +528,18 @@
       },
       {
         "advanced": false,
+        "applies_when": [
+          {
+            "path": "stream.control.gamepad.home_button.trigger",
+            "values": [
+              null,
+              "hold_back",
+              "back_start"
+            ]
+          }
+        ],
         "caution": null,
+        "heading": "Home button",
         "help": "Length of the rumble pulse when the shortcut fires; 0 disables it.",
         "kind": {
           "max": 5000.0,
@@ -985,7 +555,18 @@
       },
       {
         "advanced": false,
+        "applies_when": [
+          {
+            "path": "stream.control.gamepad.home_button.trigger",
+            "values": [
+              null,
+              "hold_back",
+              "back_start"
+            ]
+          }
+        ],
         "caution": null,
+        "heading": "Home button",
         "help": "Strength of the activation pulse.",
         "kind": {
           "max": 1.0,
@@ -1002,7 +583,9 @@
       },
       {
         "advanced": false,
+        "applies_when": [],
         "caution": null,
+        "heading": "Home button",
         "help": "Drop the client's physical Home/Guide button. The shortcut still works.",
         "kind": {
           "type": "bool"
@@ -1014,37 +597,282 @@
       },
       {
         "advanced": false,
-        "caution": "The capture GPU must be the GPU Vulkan encodes on, or startup fails.",
-        "help": "Render node path (/dev/dri/renderD128), node name, or part of the device's uevent (such as a PCI ID). Unset selects automatically.",
+        "applies_when": [],
+        "caution": null,
+        "heading": "Keyboard layout",
+        "help": "XKB layout, for example us or de; empty uses the host's keyboard layout (localectl).",
         "kind": {
-          "optional": true,
-          "placeholder": "Automatic",
+          "optional": false,
+          "placeholder": "host layout",
           "suggestions": [
-            "/dev/dri/renderD128",
-            "/dev/dri/renderD129"
+            "us",
+            "gb",
+            "de",
+            "fr",
+            "es",
+            "it",
+            "jp"
           ],
           "type": "text"
         },
-        "label": "GPU",
-        "path": "compositor.gpu",
+        "label": "Layout",
+        "path": "compositor.keyboard.layout",
         "required": false,
-        "section": "display"
+        "section": "input"
       },
       {
         "advanced": false,
+        "applies_when": [],
         "caution": null,
-        "help": "Allow HDR when the GPU and client support it. Disabling it stops advertising HDR.",
+        "heading": "Keyboard layout",
+        "help": "XKB layout variant; empty uses the layout's default.",
         "kind": {
-          "type": "bool"
+          "optional": false,
+          "placeholder": null,
+          "suggestions": [],
+          "type": "text"
         },
-        "label": "HDR",
-        "path": "compositor.hdr",
+        "label": "Variant",
+        "path": "compositor.keyboard.variant",
         "required": false,
-        "section": "display"
+        "section": "input"
       },
       {
         "advanced": false,
+        "applies_when": [],
         "caution": null,
+        "heading": "Keyboard layout",
+        "help": "XKB keyboard model; empty uses XKB's default.",
+        "kind": {
+          "optional": false,
+          "placeholder": null,
+          "suggestions": [],
+          "type": "text"
+        },
+        "label": "Model",
+        "path": "compositor.keyboard.model",
+        "required": false,
+        "section": "input"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Keyboard layout",
+        "help": "XKB options such as caps:escape. Unset uses none.",
+        "kind": {
+          "optional": true,
+          "placeholder": null,
+          "suggestions": [
+            "caps:escape",
+            "compose:ralt"
+          ],
+          "type": "text"
+        },
+        "label": "Options",
+        "path": "compositor.keyboard.options",
+        "required": false,
+        "section": "input"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Error correction",
+        "help": "How video parity (forward error correction) is chosen.",
+        "kind": {
+          "options": [
+            {
+              "description": "Never send parity, even when the client requests a minimum.",
+              "label": "Off",
+              "value": "off"
+            },
+            {
+              "description": "Always use the configured percentage.",
+              "label": "Fixed",
+              "value": "fixed"
+            },
+            {
+              "description": "Adjust between the minimum and maximum from the client's FEC feedback.",
+              "label": "Automatic",
+              "value": "auto"
+            }
+          ],
+          "type": "choice",
+          "unset_label": null
+        },
+        "label": "Error correction",
+        "path": "stream.video.fec_mode",
+        "required": false,
+        "section": "connection"
+      },
+      {
+        "advanced": false,
+        "applies_when": [
+          {
+            "path": "stream.video.fec_mode",
+            "values": [
+              "fixed",
+              "auto"
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": "Error correction",
+        "help": "Parity as a percentage of data packets in fixed mode; the starting value in automatic mode.",
+        "kind": {
+          "max": 255.0,
+          "min": 0.0,
+          "optional": false,
+          "type": "integer",
+          "unit": "%"
+        },
+        "label": "Parity",
+        "path": "stream.video.fec_percentage",
+        "required": false,
+        "section": "connection"
+      },
+      {
+        "advanced": false,
+        "applies_when": [
+          {
+            "path": "stream.video.fec_mode",
+            "values": [
+              "auto"
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": "Error correction",
+        "help": "Lower bound for automatic error correction.",
+        "kind": {
+          "max": 255.0,
+          "min": 0.0,
+          "optional": false,
+          "type": "integer",
+          "unit": "%"
+        },
+        "label": "Automatic minimum",
+        "path": "stream.video.fec_min_percentage",
+        "required": false,
+        "section": "connection"
+      },
+      {
+        "advanced": false,
+        "applies_when": [
+          {
+            "path": "stream.video.fec_mode",
+            "values": [
+              "auto"
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": "Error correction",
+        "help": "Upper bound for automatic error correction; keep it at least the minimum.",
+        "kind": {
+          "max": 255.0,
+          "min": 0.0,
+          "optional": false,
+          "type": "integer",
+          "unit": "%"
+        },
+        "label": "Automatic maximum",
+        "path": "stream.video.fec_max_percentage",
+        "required": false,
+        "section": "connection"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Error correction",
+        "help": "CPU threads used for error correction on large frames. 0 picks automatically (a quarter of your CPU threads, 1 to 4). Takes effect on the next stream.",
+        "kind": {
+          "max": 256.0,
+          "min": 0.0,
+          "optional": false,
+          "type": "integer",
+          "unit": "threads"
+        },
+        "label": "Error correction threads",
+        "path": "stream.video.fec_threads",
+        "required": false,
+        "section": "connection"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Sending",
+        "help": "Upper bound for the client's video packet size in bytes; 0 disables the cap and values below 200 are ignored. Lower it for VPNs and tunnels with a small MTU.",
+        "kind": {
+          "max": 65000.0,
+          "min": 0.0,
+          "optional": false,
+          "type": "integer",
+          "unit": "bytes"
+        },
+        "label": "Packet size cap",
+        "path": "stream.video.max_packet_size",
+        "required": false,
+        "section": "connection"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Sending",
+        "help": "How fast PyroWave frames are sent. A frame can't be shown until all of it arrives, so on a wired link sending it in a quick burst lowers latency. Takes effect on the next stream.",
+        "kind": {
+          "options": [
+            {
+              "description": "At 80% of the slower link when both ends report wired Ethernet; at the bitrate otherwise (recommended).",
+              "label": "Automatic",
+              "value": "auto"
+            },
+            {
+              "description": "Spread each frame across the time its size represents at the bitrate. Safest for Wi-Fi; most latency.",
+              "label": "Bitrate",
+              "value": "bitrate"
+            },
+            {
+              "description": "At 80% of whichever link is known, also when the client's is not. Can overflow a slower hop downstream.",
+              "label": "Link",
+              "value": "link"
+            }
+          ],
+          "type": "choice",
+          "unset_label": null
+        },
+        "label": "PyroWave pacing",
+        "path": "stream.video.pyrowave_pacing",
+        "required": false,
+        "section": "connection"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Lost connections",
+        "help": "Seconds without a ping before a client counts as disconnected. The game keeps running so the client can resume.",
+        "kind": {
+          "max": 86400.0,
+          "min": 1.0,
+          "optional": false,
+          "type": "integer",
+          "unit": "s"
+        },
+        "label": "Client timeout",
+        "path": "stream.timeout",
+        "required": false,
+        "section": "connection"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Windows",
         "help": "Steam window filtering and Steam-controlled focus, like Gamescope's -e.",
         "kind": {
           "type": "bool"
@@ -1052,11 +880,20 @@
         "label": "Steam mode",
         "path": "compositor.steam_mode",
         "required": false,
-        "section": "display"
+        "section": "game_mode"
       },
       {
         "advanced": true,
+        "applies_when": [
+          {
+            "path": "compositor.steam_mode",
+            "values": [
+              false
+            ]
+          }
+        ],
         "caution": null,
+        "heading": "Windows",
         "help": "Focus policy when Steam mode is off.",
         "kind": {
           "options": [
@@ -1087,116 +924,13 @@
         "label": "Window focus",
         "path": "compositor.virtual_connector_strategy",
         "required": false,
-        "section": "display"
-      },
-      {
-        "advanced": true,
-        "caution": "Always compositing costs GPU time; use it to diagnose capture problems.",
-        "help": "How frames are captured.",
-        "kind": {
-          "options": [
-            {
-              "description": "Export the application's buffer directly when it is the whole scene.",
-              "label": "Automatic",
-              "value": "auto"
-            },
-            {
-              "description": "Render every frame through the compositor. For diagnosing capture problems.",
-              "label": "Always composite",
-              "value": "composited"
-            }
-          ],
-          "type": "choice",
-          "unset_label": null
-        },
-        "label": "Capture",
-        "path": "compositor.capture_mode",
-        "required": false,
-        "section": "display"
+        "section": "game_mode"
       },
       {
         "advanced": false,
+        "applies_when": [],
         "caution": null,
-        "help": "Offer Desktop Mode on KDE Plasma or GNOME (Wayland). While streaming, a virtual display sized for the client replaces your monitors, which come back when the stream ends.",
-        "kind": {
-          "type": "bool"
-        },
-        "label": "Offer Desktop Mode",
-        "path": "desktop.enabled",
-        "required": false,
-        "section": "desktop"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "How long to keep the virtual display after the client disconnects, so it can reconnect. 0 restores your monitors right away. Ending the session always restores them immediately.",
-        "kind": {
-          "max": 86400.0,
-          "min": 0.0,
-          "optional": false,
-          "type": "integer",
-          "unit": "s"
-        },
-        "label": "Reconnect grace",
-        "path": "desktop.disconnect_grace_secs",
-        "required": false,
-        "section": "desktop"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Name of the Desktop Mode entry in the client's app list. Changing it also changes the entry's ID.",
-        "kind": {
-          "optional": false,
-          "placeholder": "Desktop Mode",
-          "suggestions": [],
-          "type": "text"
-        },
-        "label": "Entry title",
-        "path": "desktop.title",
-        "required": false,
-        "section": "desktop"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Let the client use the desktop's keyboard and pointer. Off streams the desktop view-only.",
-        "kind": {
-          "type": "bool"
-        },
-        "label": "Remote control",
-        "path": "desktop.input",
-        "required": false,
-        "section": "desktop"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Send desktop sound to the client during Desktop Mode, then switch it back afterward. Off leaves host audio alone.",
-        "kind": {
-          "type": "bool"
-        },
-        "label": "Desktop audio",
-        "path": "desktop.audio",
-        "required": false,
-        "section": "desktop"
-      },
-      {
-        "advanced": true,
-        "caution": null,
-        "help": "More device nodes or folders to show in the sandbox's /dev, for example /dev/ttyACM0. The GPU, /dev/fuse, /dev/ntsync and sound devices are always there. Takes effect at the next launch.",
-        "kind": {
-          "expands": false,
-          "type": "path_list"
-        },
-        "label": "Extra devices",
-        "path": "sandbox.devices",
-        "required": false,
-        "section": "sandbox"
-      },
-      {
-        "advanced": false,
-        "caution": null,
+        "heading": "Frame rate",
         "help": "Limit games launched by Pyroshine to this frame rate, saving GPU time on frames the stream would drop. Takes effect the next time a game is launched. Games can override it.",
         "kind": {
           "options": [
@@ -1222,11 +956,38 @@
         "label": "Frame limit",
         "path": "frame_limit.mode",
         "required": false,
-        "section": "frame_limit"
+        "section": "game_mode"
       },
       {
         "advanced": false,
+        "applies_when": [
+          {
+            "path": "frame_limit.mode",
+            "values": [
+              "custom"
+            ]
+          },
+          {
+            "path": "application[].frame_limit_mode",
+            "values": [
+              "custom"
+            ]
+          },
+          {
+            "path": "application_override[].frame_limit_mode",
+            "values": [
+              "custom"
+            ]
+          },
+          {
+            "path": "application_scanner[].frame_limit_mode",
+            "values": [
+              "custom"
+            ]
+          }
+        ],
         "caution": null,
+        "heading": "Frame rate",
         "help": "Frame rate for the custom frame limit.",
         "kind": {
           "max": 1000.0,
@@ -1238,11 +999,42 @@
         "label": "Custom FPS",
         "path": "frame_limit.fps",
         "required": false,
-        "section": "frame_limit"
+        "section": "game_mode"
       },
       {
         "advanced": false,
+        "applies_when": [
+          {
+            "path": "frame_limit.mode",
+            "values": [
+              "stream",
+              "custom"
+            ]
+          },
+          {
+            "path": "application[].frame_limit_mode",
+            "values": [
+              "stream",
+              "custom"
+            ]
+          },
+          {
+            "path": "application_override[].frame_limit_mode",
+            "values": [
+              "stream",
+              "custom"
+            ]
+          },
+          {
+            "path": "application_scanner[].frame_limit_mode",
+            "values": [
+              "stream",
+              "custom"
+            ]
+          }
+        ],
         "caution": null,
+        "heading": "Frame rate",
         "help": "How the limit is enforced. Values set in your user environment (DXVK_FRAME_RATE, VKD3D_FRAME_RATE, MangoHud configuration) and game launch options take precedence. See the health check for what is available.",
         "kind": {
           "options": [
@@ -1263,36 +1055,13 @@
         "label": "Limiter",
         "path": "frame_limit.method",
         "required": false,
-        "section": "frame_limit"
+        "section": "game_mode"
       },
       {
         "advanced": true,
+        "applies_when": [],
         "caution": null,
-        "help": "Presentation-driven capture for clients that request VRR presentation, such as Pyrolight.",
-        "kind": {
-          "options": [
-            {
-              "description": "Capture each new frame as it is presented when the client requests VRR presentation.",
-              "label": "Automatic",
-              "value": "auto"
-            },
-            {
-              "description": "Always capture on the fixed refresh clock.",
-              "label": "Off",
-              "value": "off"
-            }
-          ],
-          "type": "choice",
-          "unset_label": null
-        },
-        "label": "VRR capture",
-        "path": "compositor.vrr_capture",
-        "required": false,
-        "section": "display"
-      },
-      {
-        "advanced": true,
-        "caution": null,
+        "heading": "Frame rate",
         "help": "Frame rate while no client is connected, to save power. 0 keeps the stream's frame rate. Games that don't wait for the compositor ignore this.",
         "kind": {
           "max": 1000.0,
@@ -1304,88 +1073,744 @@
         "label": "Frame rate without a client",
         "path": "compositor.detached_frame_rate",
         "required": false,
-        "section": "display"
+        "section": "game_mode"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Sandbox",
+        "help": "More device nodes or folders to show in the sandbox's /dev, for example /dev/ttyACM0. The GPU, /dev/fuse, /dev/ntsync and sound devices are always there. Takes effect at the next launch.",
+        "kind": {
+          "expands": false,
+          "type": "path_list"
+        },
+        "label": "Extra devices",
+        "path": "sandbox.devices",
+        "required": false,
+        "section": "game_mode"
       },
       {
         "advanced": false,
+        "applies_when": [],
         "caution": null,
-        "help": "XKB layout, for example us or de; empty uses the host's keyboard layout (localectl).",
+        "heading": null,
+        "help": "Offer Desktop Mode on KDE Plasma or GNOME (Wayland). While streaming, a virtual display sized for the client replaces your monitors, which come back when the stream ends.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Offer Desktop Mode",
+        "path": "desktop.enabled",
+        "required": false,
+        "section": "desktop"
+      },
+      {
+        "advanced": false,
+        "applies_when": [
+          {
+            "path": "desktop.enabled",
+            "values": [
+              true
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": null,
+        "help": "Name of the Desktop Mode entry in the client's app list. Changing it also changes the entry's ID.",
         "kind": {
           "optional": false,
-          "placeholder": "host layout",
+          "placeholder": "Desktop Mode",
+          "suggestions": [],
+          "type": "text"
+        },
+        "label": "Entry title",
+        "path": "desktop.title",
+        "required": false,
+        "section": "desktop"
+      },
+      {
+        "advanced": false,
+        "applies_when": [
+          {
+            "path": "desktop.enabled",
+            "values": [
+              true
+            ]
+          },
+          {
+            "path": "application[].mode",
+            "values": [
+              "desktop"
+            ]
+          },
+          {
+            "path": "application_override[].mode",
+            "values": [
+              "desktop"
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": null,
+        "help": "Let the client use the desktop's keyboard and pointer. Off streams the desktop view-only.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Remote control",
+        "path": "desktop.input",
+        "required": false,
+        "section": "desktop"
+      },
+      {
+        "advanced": false,
+        "applies_when": [
+          {
+            "path": "desktop.enabled",
+            "values": [
+              true
+            ]
+          },
+          {
+            "path": "application[].mode",
+            "values": [
+              "desktop"
+            ]
+          },
+          {
+            "path": "application_override[].mode",
+            "values": [
+              "desktop"
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": null,
+        "help": "Send desktop sound to the client during Desktop Mode, then switch it back afterward. Off leaves host audio alone.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Desktop audio",
+        "path": "desktop.audio",
+        "required": false,
+        "section": "desktop"
+      },
+      {
+        "advanced": false,
+        "applies_when": [
+          {
+            "path": "desktop.enabled",
+            "values": [
+              true
+            ]
+          },
+          {
+            "path": "application[].mode",
+            "values": [
+              "desktop"
+            ]
+          },
+          {
+            "path": "application_override[].mode",
+            "values": [
+              "desktop"
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": null,
+        "help": "How long to keep the virtual display after the client disconnects, so it can reconnect. 0 restores your monitors right away. Ending the session always restores them immediately.",
+        "kind": {
+          "max": 86400.0,
+          "min": 0.0,
+          "optional": false,
+          "type": "integer",
+          "unit": "s"
+        },
+        "label": "Reconnect grace",
+        "path": "desktop.disconnect_grace_secs",
+        "required": false,
+        "section": "desktop"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Pairing",
+        "help": "Allow new clients to pair. Disable after pairing your devices.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Allow new pairings",
+        "path": "webserver.enable_pairing",
+        "required": false,
+        "section": "security"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Encryption",
+        "help": "Encryption for clients on your local network. Not set means Off, or When supported with the legacy option.",
+        "kind": {
+          "options": [
+            {
+              "description": "Video is not encrypted.",
+              "label": "Off",
+              "value": 0
+            },
+            {
+              "description": "Encrypt with clients that support it.",
+              "label": "When supported",
+              "value": 1
+            },
+            {
+              "description": "Refuse clients that cannot encrypt the connection, audio and video.",
+              "label": "Required",
+              "value": 2
+            }
+          ],
+          "type": "integer_choice",
+          "unset_label": "Not set"
+        },
+        "label": "LAN encryption",
+        "path": "stream.lan_encryption_mode",
+        "required": false,
+        "section": "security"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Encryption",
+        "help": "Encryption for clients that connect over the internet. Not set means When supported.",
+        "kind": {
+          "options": [
+            {
+              "description": "Video is not encrypted.",
+              "label": "Off",
+              "value": 0
+            },
+            {
+              "description": "Encrypt with clients that support it.",
+              "label": "When supported",
+              "value": 1
+            },
+            {
+              "description": "Refuse clients that cannot encrypt the connection, audio and video.",
+              "label": "Required",
+              "value": 2
+            }
+          ],
+          "type": "integer_choice",
+          "unset_label": "Not set"
+        },
+        "label": "WAN encryption",
+        "path": "stream.wan_encryption_mode",
+        "required": false,
+        "section": "security"
+      },
+      {
+        "advanced": true,
+        "applies_when": [
+          {
+            "path": "stream.lan_encryption_mode",
+            "values": [
+              null
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": "Encryption",
+        "help": "Used only while LAN encryption is not set. Prefer choosing LAN encryption above.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Legacy LAN video encryption",
+        "path": "stream.video.encrypt",
+        "required": false,
+        "section": "security"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": "Changing the server identity requires pairing every client again.",
+        "heading": "Server identity",
+        "help": "Server certificate, created if missing. ~ and environment variables are expanded.",
+        "kind": {
+          "directory": false,
+          "expands": true,
+          "optional": false,
+          "type": "path"
+        },
+        "label": "TLS certificate",
+        "path": "webserver.certificate",
+        "required": false,
+        "section": "security"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": "Changing the server identity requires pairing every client again.",
+        "heading": "Server identity",
+        "help": "Private key of the server certificate, created if missing. Keep it private.",
+        "kind": {
+          "directory": false,
+          "expands": true,
+          "optional": false,
+          "type": "path"
+        },
+        "label": "TLS private key",
+        "path": "webserver.private_key",
+        "required": false,
+        "section": "security"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": "Clients must be able to reach this address.",
+        "heading": "Address",
+        "help": "IP address for the GameStream and stream listeners. 0.0.0.0 is IPv4 only; :: listens on IPv4 and IPv6.",
+        "kind": {
+          "optional": false,
+          "placeholder": "0.0.0.0",
           "suggestions": [
-            "us",
-            "gb",
-            "de",
-            "fr",
-            "es",
-            "it",
-            "jp"
+            "0.0.0.0",
+            "::"
           ],
           "type": "text"
         },
-        "label": "Layout",
-        "path": "compositor.keyboard.layout",
+        "label": "Bind address",
+        "path": "address",
         "required": false,
-        "section": "keyboard"
+        "section": "network"
       },
       {
         "advanced": false,
+        "applies_when": [],
+        "caution": "Clients and firewalls expect the default ports unless reconfigured.",
+        "heading": "Ports",
+        "help": "GameStream HTTP API and host-local revocation (TCP).",
+        "kind": {
+          "type": "port"
+        },
+        "label": "HTTP port",
+        "path": "webserver.port",
+        "required": false,
+        "section": "network"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": "Clients and firewalls expect the default ports unless reconfigured.",
+        "heading": "Ports",
+        "help": "GameStream HTTPS API (TCP).",
+        "kind": {
+          "type": "port"
+        },
+        "label": "HTTPS port",
+        "path": "webserver.port_https",
+        "required": false,
+        "section": "network"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
         "caution": null,
-        "help": "XKB layout variant; empty uses the layout's default.",
+        "heading": "Ports",
+        "help": "Stream negotiation (TCP).",
+        "kind": {
+          "type": "port"
+        },
+        "label": "RTSP port",
+        "path": "stream.port",
+        "required": false,
+        "section": "network"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Ports",
+        "help": "Video stream (UDP).",
+        "kind": {
+          "type": "port"
+        },
+        "label": "Video port",
+        "path": "stream.video.port",
+        "required": false,
+        "section": "network"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Ports",
+        "help": "Audio stream (UDP).",
+        "kind": {
+          "type": "port"
+        },
+        "label": "Audio port",
+        "path": "stream.audio.port",
+        "required": false,
+        "section": "network"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Ports",
+        "help": "Input and control stream (UDP).",
+        "kind": {
+          "type": "port"
+        },
+        "label": "Control port",
+        "path": "stream.control.port",
+        "required": false,
+        "section": "network"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Ports",
+        "help": "Client microphone stream (UDP), used while the microphone is on.",
+        "kind": {
+          "type": "port"
+        },
+        "label": "Microphone port",
+        "path": "stream.audio.microphone_port",
+        "required": false,
+        "section": "network"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": "Turning it off closes this page after the restart.",
+        "heading": "Access",
+        "help": "Serve this interface. Without it, manage Pyroshine with the tray and `pyroshine pair`.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Web management interface",
+        "path": "management.enabled",
+        "required": false,
+        "section": "web"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": "Another address shows the sign-in page to your network; use a strong password.",
+        "heading": "Access",
+        "help": "127.0.0.1 keeps it on this computer; reach it from elsewhere through an SSH tunnel or VPN. Any other address requires HTTPS.",
         "kind": {
           "optional": false,
-          "placeholder": null,
-          "suggestions": [],
+          "placeholder": "127.0.0.1",
+          "suggestions": [
+            "127.0.0.1",
+            "::1",
+            "0.0.0.0",
+            "::"
+          ],
           "type": "text"
         },
-        "label": "Variant",
-        "path": "compositor.keyboard.variant",
+        "label": "Listen address",
+        "path": "management.address",
         "required": false,
-        "section": "keyboard"
+        "section": "web"
       },
       {
         "advanced": false,
+        "applies_when": [],
         "caution": null,
-        "help": "XKB keyboard model; empty uses XKB's default.",
+        "heading": "Access",
+        "help": "TCP port of this interface (default 47990).",
         "kind": {
-          "optional": false,
-          "placeholder": null,
-          "suggestions": [],
-          "type": "text"
+          "type": "port"
         },
-        "label": "Model",
-        "path": "compositor.keyboard.model",
+        "label": "Port",
+        "path": "management.port",
         "required": false,
-        "section": "keyboard"
+        "section": "web"
       },
       {
         "advanced": false,
+        "applies_when": [],
         "caution": null,
-        "help": "XKB options such as caps:escape. Unset uses none.",
+        "heading": "Access",
+        "help": "Serve HTTPS. Required when the listen address is not a loopback address.",
         "kind": {
+          "type": "bool"
+        },
+        "label": "HTTPS",
+        "path": "management.tls",
+        "required": false,
+        "section": "web"
+      },
+      {
+        "advanced": true,
+        "applies_when": [
+          {
+            "path": "management.tls",
+            "values": [
+              true
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": "Access",
+        "help": "PEM certificate for HTTPS. Empty uses the server's own certificate, which browsers show a warning for until you accept it.",
+        "kind": {
+          "directory": false,
+          "expands": true,
           "optional": true,
-          "placeholder": null,
-          "suggestions": [
-            "caps:escape",
-            "compose:ralt"
-          ],
-          "type": "text"
+          "type": "path"
         },
-        "label": "Options",
-        "path": "compositor.keyboard.options",
+        "label": "HTTPS certificate",
+        "path": "management.certificate",
         "required": false,
-        "section": "keyboard"
+        "section": "web"
+      },
+      {
+        "advanced": true,
+        "applies_when": [
+          {
+            "path": "management.tls",
+            "values": [
+              true
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": "Access",
+        "help": "Private key of the HTTPS certificate (PEM).",
+        "kind": {
+          "directory": false,
+          "expands": true,
+          "optional": true,
+          "type": "path"
+        },
+        "label": "HTTPS private key",
+        "path": "management.private_key",
+        "required": false,
+        "section": "web"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Access",
+        "help": "Further names browsers use to reach this interface, such as streambox.lan or a reverse proxy's name (name or name:port). Addresses and localhost always work.",
+        "kind": {
+          "placeholder": "streambox.lan",
+          "type": "text_list"
+        },
+        "label": "Allowed host names",
+        "path": "management.allowed_hosts",
+        "required": false,
+        "section": "web"
       },
       {
         "advanced": false,
+        "applies_when": [],
         "caution": null,
+        "heading": "Interface",
+        "help": "Let the Play page stream to this browser over WebTransport, on this interface's port over UDP. Chrome, Edge and Firefox; the page must be opened as localhost or over HTTPS.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Stream to the browser",
+        "path": "management.browser_streaming",
+        "required": false,
+        "section": "web"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Interface",
+        "help": "Directory holding this interface's files. Empty uses the packaged location.",
+        "kind": {
+          "directory": true,
+          "expands": true,
+          "optional": true,
+          "type": "path"
+        },
+        "label": "Interface files",
+        "path": "management.web_root",
+        "required": false,
+        "section": "web"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": null,
+        "help": "Name shown to clients and advertised on the network.",
+        "kind": {
+          "optional": false,
+          "placeholder": "Pyroshine",
+          "suggestions": [],
+          "type": "text"
+        },
+        "label": "Host name",
+        "path": "name",
+        "required": false,
+        "section": "general"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": null,
+        "help": "Ask logind to block suspend during a session. Needs the shipped polkit rule and pyroshine group access.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Prevent sleep while streaming",
+        "path": "inhibit_sleep",
+        "required": false,
+        "section": "general"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": null,
+        "help": "Show a tray icon and pairing notifications on your desktop.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Desktop tray icon",
+        "path": "management.tray",
+        "required": false,
+        "section": "general"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Session history",
+        "help": "Keep a record of each session: application, client, negotiated mode, reconnects, how it ended and a performance summary measured on this host.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Record session history",
+        "path": "history.enabled",
+        "required": false,
+        "section": "history"
+      },
+      {
+        "advanced": false,
+        "applies_when": [
+          {
+            "path": "history.enabled",
+            "values": [
+              true
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": "Session history",
+        "help": "Sessions older than this are removed.",
+        "kind": {
+          "max": 3650.0,
+          "min": 1.0,
+          "optional": false,
+          "type": "integer",
+          "unit": "days"
+        },
+        "label": "Keep sessions for",
+        "path": "history.retention_days",
+        "required": false,
+        "section": "history"
+      },
+      {
+        "advanced": true,
+        "applies_when": [
+          {
+            "path": "history.enabled",
+            "values": [
+              true
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": "Session history",
+        "help": "The oldest sessions are removed beyond this count.",
+        "kind": {
+          "max": 100000.0,
+          "min": 10.0,
+          "optional": false,
+          "type": "integer",
+          "unit": null
+        },
+        "label": "Most sessions kept",
+        "path": "history.max_sessions",
+        "required": false,
+        "section": "history"
+      },
+      {
+        "advanced": false,
+        "applies_when": [
+          {
+            "path": "history.enabled",
+            "values": [
+              true
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": "Session history",
+        "help": "Store each session's client IP address and the name you gave that client.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Record client addresses",
+        "path": "history.record_client_address",
+        "required": false,
+        "section": "history"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Logging",
+        "help": "Log five-second capture, pipeline, transport and runtime summaries. Disabling also skips their collection.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Periodic statistics",
+        "path": "stream.video.log_stats",
+        "required": false,
+        "section": "history"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Logging",
+        "help": "Warn when one frame's encoding and packetization exceeds the frame budget.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Frame spike warnings",
+        "path": "stream.video.log_frame_spikes",
+        "required": false,
+        "section": "history"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": null,
         "help": "Applications you define. Discovered games are listed with them; a discovered game with the same title as one of these is replaced by it.",
         "kind": {
           "item": [
             {
               "advanced": false,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Name shown to clients. It also derives the application ID, so keep titles distinct and stable.",
               "kind": {
                 "optional": false,
@@ -1400,7 +1825,9 @@
             },
             {
               "advanced": false,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Executable followed by its arguments. Commands are argument lists, not shell scripts; run a shell explicitly for shell syntax.",
               "kind": {
                 "placeholders": [],
@@ -1413,7 +1840,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Directory the application, and its before-launch and after-session commands, start in. Unset uses the home directory. ~ and environment variables are expanded; the directory must exist.",
               "kind": {
                 "directory": true,
@@ -1428,7 +1857,9 @@
             },
             {
               "advanced": false,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Game Mode launches the command in Pyroshine's own isolated display; Desktop Mode streams your running desktop and launches nothing.",
               "kind": {
                 "options": [
@@ -1453,7 +1884,9 @@
             },
             {
               "advanced": false,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Local image shown by clients. Missing art is resolved automatically when possible.",
               "kind": {
                 "directory": false,
@@ -1468,7 +1901,9 @@
             },
             {
               "advanced": false,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Wayland output scale for this application. The stream keeps the client's physical resolution.",
               "kind": {
                 "max": 8.0,
@@ -1485,7 +1920,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Commands run in order on the host, outside the sandbox, before launching the application. A failing command stops the launch.",
               "kind": {
                 "type": "command_list"
@@ -1497,7 +1934,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Commands run in order on the host after the application stops, also after a failed launch. Useful for cleanup.",
               "kind": {
                 "type": "command_list"
@@ -1509,7 +1948,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
               "kind": {
                 "type": "prep_command_list"
@@ -1521,7 +1962,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
               "kind": {
                 "optional": true,
@@ -1542,7 +1985,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Where the error output goes, with the same names as standard output. Use \"journal\" to capture errors.",
               "kind": {
                 "optional": true,
@@ -1563,7 +2008,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Extra environment variables for the application. They override the variables Pyroshine sets, such as DISPLAY. Takes effect at the next launch.",
               "kind": {
                 "type": "environment"
@@ -1575,7 +2022,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "An exit within this many seconds of the launch counts as a failed launch. The wait for the before-launch commands is separate.",
               "kind": {
                 "max": 3600.0,
@@ -1591,7 +2040,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Frame limiting for the application. Unset uses the global frame limit setting. Takes effect at the next launch.",
               "kind": {
                 "options": [
@@ -1621,7 +2072,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Frame rate for a custom frame limit. Unset uses the global value.",
               "kind": {
                 "max": 1000.0,
@@ -1637,7 +2090,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Limiter used for this application. Unset uses the global limiter.",
               "kind": {
                 "options": [
@@ -1662,7 +2117,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Run the application with a home folder of its own (~/.local/share/moonshine/profiles/<name>) and a private /tmp, for example a second Steam account. Letters, digits, _, - and . only.",
               "kind": {
                 "optional": true,
@@ -1677,7 +2134,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Also give the application the computer's own controllers, besides the stream's gamepads. Off: the sandbox shows it only the stream's gamepads.",
               "kind": {
                 "type": "bool"
@@ -1697,13 +2156,17 @@
       },
       {
         "advanced": false,
+        "applies_when": [],
         "caution": null,
+        "heading": null,
         "help": "Sparse overrides by catalog key. Omitted values inherit; changes take effect after restart.",
         "kind": {
           "item": [
             {
               "advanced": false,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Exact discovered catalog key, not the displayed title or a shortcut alias.",
               "kind": {
                 "optional": false,
@@ -1718,7 +2181,9 @@
             },
             {
               "advanced": false,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Override the displayed name without changing the catalog key or Moonlight ID.",
               "kind": {
                 "optional": true,
@@ -1733,7 +2198,9 @@
             },
             {
               "advanced": false,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Executable followed by its arguments. Commands are argument lists, not shell scripts; run a shell explicitly for shell syntax.",
               "kind": {
                 "placeholders": [],
@@ -1746,7 +2213,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Directory the application, and its before-launch and after-session commands, start in. Unset uses the home directory. ~ and environment variables are expanded; the directory must exist.",
               "kind": {
                 "directory": true,
@@ -1761,7 +2230,9 @@
             },
             {
               "advanced": false,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Game Mode launches the command in Pyroshine's own isolated display; Desktop Mode streams your running desktop and launches nothing.",
               "kind": {
                 "options": [
@@ -1786,7 +2257,9 @@
             },
             {
               "advanced": false,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Local image shown by clients. Missing art is resolved automatically when possible.",
               "kind": {
                 "directory": false,
@@ -1801,7 +2274,9 @@
             },
             {
               "advanced": false,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Wayland output scale for this application. The stream keeps the client's physical resolution.",
               "kind": {
                 "max": 8.0,
@@ -1818,7 +2293,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "How these hooks combine with inherited hooks.",
               "kind": {
                 "options": [
@@ -1848,7 +2325,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Commands run in order on the host, outside the sandbox, before launching the application. A failing command stops the launch.",
               "kind": {
                 "type": "command_list"
@@ -1860,7 +2339,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "How these hooks combine with inherited hooks.",
               "kind": {
                 "options": [
@@ -1890,7 +2371,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Commands run in order on the host after the application stops, also after a failed launch. Useful for cleanup.",
               "kind": {
                 "type": "command_list"
@@ -1902,7 +2385,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "How these hooks combine with inherited hooks.",
               "kind": {
                 "options": [
@@ -1932,7 +2417,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
               "kind": {
                 "type": "prep_command_list"
@@ -1944,7 +2431,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
               "kind": {
                 "optional": true,
@@ -1965,7 +2454,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Where the error output goes, with the same names as standard output. Use \"journal\" to capture errors.",
               "kind": {
                 "optional": true,
@@ -1986,7 +2477,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Extra environment variables for the application. They override the variables Pyroshine sets, such as DISPLAY. Takes effect at the next launch.",
               "kind": {
                 "type": "environment"
@@ -1998,7 +2491,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "An exit within this many seconds of the launch counts as a failed launch. The wait for the before-launch commands is separate.",
               "kind": {
                 "max": 3600.0,
@@ -2014,7 +2509,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Frame limiting for the application. Unset uses the global frame limit setting. Takes effect at the next launch.",
               "kind": {
                 "options": [
@@ -2044,7 +2541,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Frame rate for a custom frame limit. Unset uses the global value.",
               "kind": {
                 "max": 1000.0,
@@ -2060,7 +2559,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Limiter used for this application. Unset uses the global limiter.",
               "kind": {
                 "options": [
@@ -2085,7 +2586,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Override the launch profile without changing discovery. Clear it to use the normal home.",
               "kind": {
                 "optional": true,
@@ -2100,7 +2603,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Also give the application the computer's own controllers, besides the stream's gamepads. Off: the sandbox shows it only the stream's gamepads.",
               "kind": {
                 "type": "bool"
@@ -2112,7 +2617,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Explicitly remove inherited optional values. A field cannot be set and cleared together.",
               "kind": {
                 "placeholder": "profile",
@@ -2125,7 +2632,9 @@
             },
             {
               "advanced": true,
+              "applies_when": [],
               "caution": null,
+              "heading": null,
               "help": "Names to remove from the inherited application env table, not from the host or generated environment.",
               "kind": {
                 "placeholder": "VARIABLE",
@@ -2146,7 +2655,9 @@
       },
       {
         "advanced": false,
+        "applies_when": [],
         "caution": null,
+        "heading": null,
         "help": "Launchers whose installed games are offered to clients. Adding or editing a scanner takes effect after a restart; installed and removed games do not need one.",
         "kind": {
           "type": "scanners",
@@ -2156,7 +2667,9 @@
               "fields": [
                 {
                   "advanced": false,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Path to the Steam installation, for example $HOME/.local/share/Steam.",
                   "kind": {
                     "directory": true,
@@ -2171,7 +2684,9 @@
                 },
                 {
                   "advanced": false,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Command used for each discovered application; placeholders are replaced in every argument.",
                   "kind": {
                     "placeholders": [
@@ -2186,7 +2701,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Commands run in order on the host, outside the sandbox, before launching each discovered application. A failing command stops the launch.",
                   "kind": {
                     "type": "command_list"
@@ -2198,7 +2715,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Commands run in order on the host after each discovered application stops, also after a failed launch. Useful for cleanup.",
                   "kind": {
                     "type": "command_list"
@@ -2210,7 +2729,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
@@ -2222,7 +2743,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
                   "kind": {
                     "optional": true,
@@ -2243,7 +2766,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Where the error output goes, with the same names as standard output. Use \"journal\" to capture errors.",
                   "kind": {
                     "optional": true,
@@ -2264,7 +2789,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Extra environment variables for each discovered application. They override the variables Pyroshine sets, such as DISPLAY. Takes effect at the next launch.",
                   "kind": {
                     "type": "environment"
@@ -2276,7 +2803,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "An exit within this many seconds of the launch counts as a failed launch. The wait for the before-launch commands is separate.",
                   "kind": {
                     "max": 3600.0,
@@ -2292,7 +2821,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Frame limiting for each discovered application. Unset uses the global frame limit setting. Takes effect at the next launch.",
                   "kind": {
                     "options": [
@@ -2322,7 +2853,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Frame rate for a custom frame limit. Unset uses the global value.",
                   "kind": {
                     "max": 1000.0,
@@ -2338,7 +2871,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Limiter used for this application. Unset uses the global limiter.",
                   "kind": {
                     "options": [
@@ -2363,7 +2898,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
                   "kind": {
                     "optional": true,
@@ -2385,7 +2922,9 @@
               "fields": [
                 {
                   "advanced": false,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Path to pga.db. Defaults to the user's data directory (usually ~/.local/share/lutris/pga.db).",
                   "kind": {
                     "directory": false,
@@ -2400,7 +2939,9 @@
                 },
                 {
                   "advanced": false,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Command used for each discovered application; placeholders are replaced in every argument.",
                   "kind": {
                     "placeholders": [
@@ -2415,7 +2956,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Commands run in order on the host, outside the sandbox, before launching each discovered application. A failing command stops the launch.",
                   "kind": {
                     "type": "command_list"
@@ -2427,7 +2970,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Commands run in order on the host after each discovered application stops, also after a failed launch. Useful for cleanup.",
                   "kind": {
                     "type": "command_list"
@@ -2439,7 +2984,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
@@ -2451,7 +2998,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
                   "kind": {
                     "optional": true,
@@ -2472,7 +3021,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Where the error output goes, with the same names as standard output. Use \"journal\" to capture errors.",
                   "kind": {
                     "optional": true,
@@ -2493,7 +3044,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Extra environment variables for each discovered application. They override the variables Pyroshine sets, such as DISPLAY. Takes effect at the next launch.",
                   "kind": {
                     "type": "environment"
@@ -2505,7 +3058,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "An exit within this many seconds of the launch counts as a failed launch. The wait for the before-launch commands is separate.",
                   "kind": {
                     "max": 3600.0,
@@ -2521,7 +3076,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Frame limiting for each discovered application. Unset uses the global frame limit setting. Takes effect at the next launch.",
                   "kind": {
                     "options": [
@@ -2551,7 +3108,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Frame rate for a custom frame limit. Unset uses the global value.",
                   "kind": {
                     "max": 1000.0,
@@ -2567,7 +3126,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Limiter used for this application. Unset uses the global limiter.",
                   "kind": {
                     "options": [
@@ -2592,7 +3153,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
                   "kind": {
                     "optional": true,
@@ -2614,7 +3177,9 @@
               "fields": [
                 {
                   "advanced": false,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Heroic's configuration directory. Defaults to the native config when present, otherwise the Flatpak config.",
                   "kind": {
                     "directory": true,
@@ -2629,7 +3194,9 @@
                 },
                 {
                   "advanced": false,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Command used for each discovered application; placeholders are replaced in every argument.",
                   "kind": {
                     "placeholders": [
@@ -2645,7 +3212,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Commands run in order on the host, outside the sandbox, before launching each discovered application. A failing command stops the launch.",
                   "kind": {
                     "type": "command_list"
@@ -2657,7 +3226,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Commands run in order on the host after each discovered application stops, also after a failed launch. Useful for cleanup.",
                   "kind": {
                     "type": "command_list"
@@ -2669,7 +3240,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
@@ -2681,7 +3254,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
                   "kind": {
                     "optional": true,
@@ -2702,7 +3277,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Where the error output goes, with the same names as standard output. Use \"journal\" to capture errors.",
                   "kind": {
                     "optional": true,
@@ -2723,7 +3300,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Extra environment variables for each discovered application. They override the variables Pyroshine sets, such as DISPLAY. Takes effect at the next launch.",
                   "kind": {
                     "type": "environment"
@@ -2735,7 +3314,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "An exit within this many seconds of the launch counts as a failed launch. The wait for the before-launch commands is separate.",
                   "kind": {
                     "max": 3600.0,
@@ -2751,7 +3332,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Frame limiting for each discovered application. Unset uses the global frame limit setting. Takes effect at the next launch.",
                   "kind": {
                     "options": [
@@ -2781,7 +3364,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Frame rate for a custom frame limit. Unset uses the global value.",
                   "kind": {
                     "max": 1000.0,
@@ -2797,7 +3382,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Limiter used for this application. Unset uses the global limiter.",
                   "kind": {
                     "options": [
@@ -2822,7 +3409,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
                   "kind": {
                     "optional": true,
@@ -2844,7 +3433,9 @@
               "fields": [
                 {
                   "advanced": false,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "The directory holding installations.jsonl. Defaults to the user's data directory (usually ~/.local/share/com.epicgames.eglv2).",
                   "kind": {
                     "directory": true,
@@ -2859,7 +3450,9 @@
                 },
                 {
                   "advanced": false,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "The directory whose images folder holds the box art the launcher has shown. Defaults to ~/.cache/com.epicgames.eglv2.",
                   "kind": {
                     "directory": true,
@@ -2874,7 +3467,9 @@
                 },
                 {
                   "advanced": false,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Command used for each discovered application; placeholders are replaced in every argument.",
                   "kind": {
                     "placeholders": [
@@ -2895,7 +3490,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Commands run in order on the host, outside the sandbox, before launching each discovered application. A failing command stops the launch.",
                   "kind": {
                     "type": "command_list"
@@ -2907,7 +3504,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Commands run in order on the host after each discovered application stops, also after a failed launch. Useful for cleanup.",
                   "kind": {
                     "type": "command_list"
@@ -2919,7 +3518,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
@@ -2931,7 +3532,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
                   "kind": {
                     "optional": true,
@@ -2952,7 +3555,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Where the error output goes, with the same names as standard output. Use \"journal\" to capture errors.",
                   "kind": {
                     "optional": true,
@@ -2973,7 +3578,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Extra environment variables for each discovered application. They override the variables Pyroshine sets, such as DISPLAY. Takes effect at the next launch.",
                   "kind": {
                     "type": "environment"
@@ -2985,7 +3592,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "An exit within this many seconds of the launch counts as a failed launch. The wait for the before-launch commands is separate.",
                   "kind": {
                     "max": 3600.0,
@@ -3001,7 +3610,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Frame limiting for each discovered application. Unset uses the global frame limit setting. Takes effect at the next launch.",
                   "kind": {
                     "options": [
@@ -3031,7 +3642,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Frame rate for a custom frame limit. Unset uses the global value.",
                   "kind": {
                     "max": 1000.0,
@@ -3047,7 +3660,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Limiter used for this application. Unset uses the global limiter.",
                   "kind": {
                     "options": [
@@ -3072,7 +3687,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
                   "kind": {
                     "optional": true,
@@ -3094,7 +3711,9 @@
               "fields": [
                 {
                   "advanced": false,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Defaults to the native data directory when it holds a library, otherwise the Flatpak one (~/.var/app/com.usebottles.bottles/data/bottles).",
                   "kind": {
                     "directory": true,
@@ -3109,7 +3728,9 @@
                 },
                 {
                   "advanced": false,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Command used for each discovered application; placeholders are replaced in every argument.",
                   "kind": {
                     "placeholders": [
@@ -3126,7 +3747,9 @@
                 },
                 {
                   "advanced": false,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Command for Library entries managed through Bottles' UMU integration. Without it, those entries are not offered.",
                   "kind": {
                     "placeholders": [
@@ -3142,7 +3765,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Commands run in order on the host, outside the sandbox, before launching each discovered application. A failing command stops the launch.",
                   "kind": {
                     "type": "command_list"
@@ -3154,7 +3779,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Commands run in order on the host after each discovered application stops, also after a failed launch. Useful for cleanup.",
                   "kind": {
                     "type": "command_list"
@@ -3166,7 +3793,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
@@ -3178,7 +3807,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
                   "kind": {
                     "optional": true,
@@ -3199,7 +3830,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Where the error output goes, with the same names as standard output. Use \"journal\" to capture errors.",
                   "kind": {
                     "optional": true,
@@ -3220,7 +3853,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Extra environment variables for each discovered application. They override the variables Pyroshine sets, such as DISPLAY. Takes effect at the next launch.",
                   "kind": {
                     "type": "environment"
@@ -3232,7 +3867,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "An exit within this many seconds of the launch counts as a failed launch. The wait for the before-launch commands is separate.",
                   "kind": {
                     "max": 3600.0,
@@ -3248,7 +3885,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Frame limiting for each discovered application. Unset uses the global frame limit setting. Takes effect at the next launch.",
                   "kind": {
                     "options": [
@@ -3278,7 +3917,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Frame rate for a custom frame limit. Unset uses the global value.",
                   "kind": {
                     "max": 1000.0,
@@ -3294,7 +3935,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Limiter used for this application. Unset uses the global limiter.",
                   "kind": {
                     "options": [
@@ -3319,7 +3962,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
                   "kind": {
                     "optional": true,
@@ -3341,7 +3986,9 @@
               "fields": [
                 {
                   "advanced": false,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "The directory holding games.json. Defaults to the native data directory when it holds a library, otherwise the Flatpak one (~/.var/app/io.github.Faugus.faugus-launcher/data/faugus-launcher), then the configuration directories older releases used.",
                   "kind": {
                     "directory": true,
@@ -3356,7 +4003,9 @@
                 },
                 {
                   "advanced": false,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Command used for each discovered application; placeholders are replaced in every argument.",
                   "kind": {
                     "placeholders": [
@@ -3371,7 +4020,9 @@
                 },
                 {
                   "advanced": false,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Also offer games hidden in the Faugus library.",
                   "kind": {
                     "type": "bool"
@@ -3383,7 +4034,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Commands run in order on the host, outside the sandbox, before launching each discovered application. A failing command stops the launch.",
                   "kind": {
                     "type": "command_list"
@@ -3395,7 +4048,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Commands run in order on the host after each discovered application stops, also after a failed launch. Useful for cleanup.",
                   "kind": {
                     "type": "command_list"
@@ -3407,7 +4062,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
@@ -3419,7 +4076,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
                   "kind": {
                     "optional": true,
@@ -3440,7 +4099,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Where the error output goes, with the same names as standard output. Use \"journal\" to capture errors.",
                   "kind": {
                     "optional": true,
@@ -3461,7 +4122,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Extra environment variables for each discovered application. They override the variables Pyroshine sets, such as DISPLAY. Takes effect at the next launch.",
                   "kind": {
                     "type": "environment"
@@ -3473,7 +4136,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "An exit within this many seconds of the launch counts as a failed launch. The wait for the before-launch commands is separate.",
                   "kind": {
                     "max": 3600.0,
@@ -3489,7 +4154,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Frame limiting for each discovered application. Unset uses the global frame limit setting. Takes effect at the next launch.",
                   "kind": {
                     "options": [
@@ -3519,7 +4186,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Frame rate for a custom frame limit. Unset uses the global value.",
                   "kind": {
                     "max": 1000.0,
@@ -3535,7 +4204,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Limiter used for this application. Unset uses the global limiter.",
                   "kind": {
                     "options": [
@@ -3560,7 +4231,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
                   "kind": {
                     "optional": true,
@@ -3582,7 +4255,9 @@
               "fields": [
                 {
                   "advanced": false,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Directories scanned recursively for .desktop files.",
                   "kind": {
                     "expands": true,
@@ -3595,7 +4270,9 @@
                 },
                 {
                   "advanced": false,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Include entries marked Terminal=true.",
                   "kind": {
                     "type": "bool"
@@ -3607,7 +4284,9 @@
                 },
                 {
                   "advanced": false,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Resolve desktop entry icons into cover images.",
                   "kind": {
                     "type": "bool"
@@ -3619,7 +4298,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Commands run in order on the host, outside the sandbox, before launching each discovered application. A failing command stops the launch.",
                   "kind": {
                     "type": "command_list"
@@ -3631,7 +4312,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Commands run in order on the host after each discovered application stops, also after a failed launch. Useful for cleanup.",
                   "kind": {
                     "type": "command_list"
@@ -3643,7 +4326,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Run Do commands in order after the legacy pre commands. After the application stops, Undo completed pairs in reverse order before the legacy post commands. Either side may be empty.",
                   "kind": {
                     "type": "prep_command_list"
@@ -3655,7 +4340,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Where the output goes, with systemd's StandardOutput names: journal, inherit (Pyroshine's log), file:, append: or truncate:. Unset discards it (\"null\").",
                   "kind": {
                     "optional": true,
@@ -3676,7 +4363,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Where the error output goes, with the same names as standard output. Use \"journal\" to capture errors.",
                   "kind": {
                     "optional": true,
@@ -3697,7 +4386,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Extra environment variables for each discovered application. They override the variables Pyroshine sets, such as DISPLAY. Takes effect at the next launch.",
                   "kind": {
                     "type": "environment"
@@ -3709,7 +4400,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "An exit within this many seconds of the launch counts as a failed launch. The wait for the before-launch commands is separate.",
                   "kind": {
                     "max": 3600.0,
@@ -3725,7 +4418,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Frame limiting for each discovered application. Unset uses the global frame limit setting. Takes effect at the next launch.",
                   "kind": {
                     "options": [
@@ -3755,7 +4450,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Frame rate for a custom frame limit. Unset uses the global value.",
                   "kind": {
                     "max": 1000.0,
@@ -3771,7 +4468,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Limiter used for this application. Unset uses the global limiter.",
                   "kind": {
                     "options": [
@@ -3796,7 +4495,9 @@
                 },
                 {
                   "advanced": true,
+                  "applies_when": [],
                   "caution": null,
+                  "heading": null,
                   "help": "Profile of the discovered applications: they start with its own home folder, and the scanner reads the launcher's data there. Letters, digits, _, - and . only.",
                   "kind": {
                     "optional": true,
@@ -3822,7 +4523,9 @@
       },
       {
         "advanced": false,
+        "applies_when": [],
         "caution": null,
+        "heading": null,
         "help": "Update the application list when games are installed, removed or renamed, without restarting Pyroshine. When off, use Rescan on the Applications page.",
         "kind": {
           "type": "bool"
@@ -3834,7 +4537,9 @@
       },
       {
         "advanced": true,
+        "applies_when": [],
         "caution": null,
+        "heading": null,
         "help": "Seconds between checks for changes that file notifications miss (network drives, libraries that appear later). Only metadata is compared; a launcher is scanned again only if it changed.",
         "kind": {
           "max": 86400.0,
@@ -3847,112 +4552,86 @@
         "path": "library.poll_interval_secs",
         "required": false,
         "section": "scanners"
-      },
-      {
-        "advanced": false,
-        "caution": null,
-        "help": "Log five-second capture, pipeline, transport and runtime summaries. Disabling also skips their collection.",
-        "kind": {
-          "type": "bool"
-        },
-        "label": "Periodic statistics",
-        "path": "stream.video.log_stats",
-        "required": false,
-        "section": "diagnostics"
-      },
-      {
-        "advanced": true,
-        "caution": null,
-        "help": "Warn when one frame's encoding and packetization exceeds the frame budget.",
-        "kind": {
-          "type": "bool"
-        },
-        "label": "Frame spike warnings",
-        "path": "stream.video.log_frame_spikes",
-        "required": false,
-        "section": "diagnostics"
       }
     ],
     "sections": [
       {
-        "description": "Host identity and power management.",
-        "id": "general",
-        "title": "General"
-      },
-      {
-        "description": "Address, ports and client timeout.",
-        "id": "network",
-        "title": "Network"
-      },
-      {
-        "description": "Client pairing, TLS identity and stream encryption.",
-        "id": "security",
-        "title": "Pairing & security"
-      },
-      {
-        "description": "Forward error correction, packet size and GPU queues.",
+        "description": "Picture, GPU and encoding.",
+        "group": "Streaming",
         "id": "video",
         "title": "Video"
       },
       {
-        "description": "Audio quality for clients that do not choose one, and the client microphone.",
+        "description": "Sound sent to the client, and the client's microphone.",
+        "group": "Streaming",
         "id": "audio",
-        "title": "Audio"
+        "title": "Audio & microphone"
       },
       {
-        "description": "Virtual controllers and the Home button shortcut.",
+        "description": "Virtual controllers, the Home button shortcut and the keyboard layout.",
+        "group": "Streaming",
         "id": "input",
-        "title": "Input & controllers"
+        "title": "Controllers & keyboard"
       },
       {
-        "description": "GPU selection, capture, HDR and window focus.",
-        "id": "display",
-        "title": "Compositor & display"
+        "description": "Repairing lost packets, packet size and pacing, and when a client counts as gone.",
+        "group": "Streaming",
+        "id": "connection",
+        "title": "Connection quality"
       },
       {
-        "description": "XKB layout of the streaming session.",
-        "id": "keyboard",
-        "title": "Keyboard"
-      },
-      {
-        "description": "Applications offered to clients.",
-        "id": "applications",
-        "title": "Applications"
+        "description": "How launched games run: Steam windows, frame rate and the sandbox.",
+        "group": "Games & desktop",
+        "id": "game_mode",
+        "title": "Game Mode"
       },
       {
         "description": "Stream your logged-in desktop as its own entry.",
+        "group": "Games & desktop",
         "id": "desktop",
         "title": "Desktop Mode"
       },
       {
+        "description": "Which clients may connect, and how streams are encrypted.",
+        "group": "Access",
+        "id": "security",
+        "title": "Pairing & encryption"
+      },
+      {
+        "description": "Address and ports that clients connect to.",
+        "group": "Access",
+        "id": "network",
+        "title": "Network & ports"
+      },
+      {
+        "description": "Address, HTTPS and browser streaming of this interface.",
+        "group": "Access",
+        "id": "web",
+        "title": "Web interface"
+      },
+      {
+        "description": "Host name, power management and the tray.",
+        "group": "Server",
+        "id": "general",
+        "title": "General"
+      },
+      {
+        "description": "What is kept about finished sessions, and extra logging.",
+        "group": "Server",
+        "id": "history",
+        "title": "History & logs"
+      },
+      {
+        "description": "Applications offered to clients.",
+        "group": "Applications",
+        "id": "applications",
+        "title": "Applications"
+      },
+      {
         "description": "Scanners that find installed games and keep the application list current.",
+        "group": "Applications",
         "id": "scanners",
         "title": "Application discovery"
-      },
-      {
-        "description": "Address, HTTPS and allowed host names for this web interface.",
-        "id": "web",
-        "title": "Web management"
-      },
-      {
-        "description": "How long finished sessions are kept and what is recorded about them.",
-        "id": "history",
-        "title": "Session history"
-      },
-      {
-        "description": "Cap the frame rate of launched games so they don't render frames the stream can't send.",
-        "id": "frame_limit",
-        "title": "Frame limiting"
-      },
-      {
-        "description": "Game Mode applications run in a sandbox that only sees the stream's controllers.",
-        "id": "sandbox",
-        "title": "Application sandbox"
-      },
-      {
-        "description": "Logging for performance investigation.",
-        "id": "diagnostics",
-        "title": "Diagnostics"
       }
     ]
   }

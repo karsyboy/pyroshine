@@ -900,6 +900,8 @@ pub struct ConfigSchema {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaSection {
 	pub id: String,
+	/// Heading of the menu's group that holds the section.
+	pub group: String,
 	pub title: String,
 	pub description: String,
 }
@@ -912,12 +914,25 @@ pub struct FieldSpec {
 	pub label: String,
 	pub help: String,
 	pub kind: FieldKind,
+	/// Heading within the section, shared by neighbouring settings.
+	pub heading: Option<String>,
+	/// The setting has an effect while any of these holds; always when empty.
+	pub applies_when: Vec<AppliesWhen>,
 	/// Rarely needed or diagnostic; shown under "advanced".
 	pub advanced: bool,
 	/// Changing it can break streaming or weaken security if misused.
 	pub caution: Option<String>,
 	/// The setting must be present in an item (list items only).
 	pub required: bool,
+}
+
+/// Another setting that decides whether a setting has an effect.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AppliesWhen {
+	/// Dotted path in `config.toml`; `list[].key` is `key` of any entry.
+	pub path: String,
+	/// Values for which the setting has an effect; null is "unset".
+	pub values: Vec<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -956,6 +971,12 @@ pub enum FieldKind {
 		/// Label for "unset" when the setting is optional.
 		unset_label: Option<String>,
 	},
+	/// A choice saved as a number.
+	IntegerChoice {
+		options: Vec<IntegerOption>,
+		/// Label for "unset" when the setting is optional.
+		unset_label: Option<String>,
+	},
 	/// One argument vector (`["/usr/bin/steam", "-bigpicture"]`).
 	Command {
 		placeholders: Vec<String>,
@@ -987,6 +1008,13 @@ pub enum FieldKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChoiceOption {
 	pub value: String,
+	pub label: String,
+	pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegerOption {
+	pub value: i64,
 	pub label: String,
 	pub description: String,
 }

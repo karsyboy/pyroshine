@@ -18,6 +18,7 @@ runtime. The desktop tray (`../src/tray`) only opens these pages.
 | API contract | `src/api/backend.ts` (typed operations and stream events) |
 | Server client | `src/api/http.ts` (JSON with the session cookie and CSRF token; Server-Sent Events) |
 | Sign-in and live state | `src/state/auth.tsx`, `src/state/daemon.tsx` |
+| Settings page | `src/pages/Settings.tsx`, `src/config/sections.ts` (menu, search and which settings apply), from the server's schema |
 | Routes | `src/state/route.ts` (hash routes the tray and notifications open) |
 
 ## Build
@@ -93,7 +94,8 @@ desktop environment and client used.
    per second. Disconnect and resume Moonlight: "Client disconnected", then
    streaming again. **End Session** returns to idle through the normal teardown.
    The session appears in **Logs → Session history** with its reconnect and stop.
-4. **Settings.** Edit a commented `config.toml` and save: only the edited
+4. **Settings.** Search finds a setting of another section. The side tabs
+   open each section, and on a phone the list of sections does. Edit a commented `config.toml` and save: only the edited
    settings change, invalid values are refused, an external edit before saving
    reports a conflict, and the restart notice appears. **Restart now** (confirm)
    shows the restarting notice, the page reconnects, the notice is gone and the

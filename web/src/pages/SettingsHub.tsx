@@ -20,7 +20,7 @@ export function SettingsHub({ params, navigate }: { params: URLSearchParams; nav
       current={current}
       onChange={(tab) => navigate(tab === "configuration" ? "settings" : `settings?tab=${tab}`)}
     >
-      {current === "updates" ? <UpdatesPage /> : current === "maintenance" ? <MaintenancePage navigate={navigate} /> : <SettingsPage initialSection={params.get("section")} />}
+      {current === "updates" ? <UpdatesPage /> : current === "maintenance" ? <MaintenancePage navigate={navigate} /> : <SettingsPage section={params.get("section")} navigate={navigate} />}
     </TabbedPage>
   );
 }

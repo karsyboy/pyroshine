@@ -274,7 +274,7 @@ export function ClientsPage({ request }: { request: string | null }) {
       </Typography>
       {daemon.pairing && !daemon.pairing.enabled && (
         <Alert severity="info" sx={{ mb: 2 }}>
-          Pairing is turned off. Turn it on in Settings → Pairing &amp; security → Allow new pairings.
+          Pairing is turned off. Turn it on in Settings → Pairing &amp; encryption → Allow new pairings.
         </Alert>
       )}
       {missing && !missingDismissed && (

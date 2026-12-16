@@ -53,7 +53,7 @@ Do not expose ports on a public router to fix discovery; use a VPN.
   PIN.
 - **The PIN could not be applied** is followed by the reason, for example that
   the request is no longer pending. Start pairing again in the client.
-- If new pairings are off, turn on **Settings → Pairing & security → Allow
+- If new pairings are off, turn on **Settings → Pairing & encryption → Allow
   new pairings** (`webserver.enable_pairing`), save and restart.
 - **PIN accepted** does not prove pairing finished. Wait for the client's
   application list; a wrong PIN can still fail the next step.

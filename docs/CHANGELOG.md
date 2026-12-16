@@ -14,8 +14,14 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Added
+
+- **Search in Settings.** It finds settings in every section by name, description or `config.toml` key, including advanced ones.
+- **Reset a setting to its default.** Settings that differ from their default show it, with a **Reset** button.
+
 ### Changed
 
+- **Settings are easier to find.** The web interface has grouped side tabs for them: Streaming, Games & desktop, Access and Server. HDR and the GPU are now under **Video**, the frame limit and sandbox under **Game Mode**, error correction under **Connection quality**, and the keyboard layout beside the controllers. Settings that have no effect with the current choices are hidden, encryption is chosen by name instead of by number, and every section has its own link. `config.toml` is unchanged.
 - **Refused streams say why.** When Pyroshine cannot apply or start a client's stream, the dashboard and the log name the reason, for example that another change of the session is in progress or that the host could not apply HDR, instead of only pointing to the log.
 - **Configuration and startup problems are reported with their cause.** A `config.toml` that cannot be read or parsed now names the file and the error; before, the server only printed `Error: ()` unless logging was raised. The same goes for the TLS certificate, the trust state and the web server's address.
 - **Failures name the step that went wrong.** An application whose sandbox cannot be set up, a pairing PIN that is refused, and a stream whose audio, video or control part cannot start now come with the reason, in the dashboard where one is shown and once in the log.

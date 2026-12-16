@@ -9,6 +9,7 @@ export const renderedKinds: FieldKind["type"][] = [
   "number",
   "port",
   "choice",
+  "integer_choice",
   "command",
   "command_list",
   "prep_command_list",

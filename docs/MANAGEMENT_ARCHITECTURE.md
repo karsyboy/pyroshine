@@ -162,6 +162,14 @@ running configuration. The editor's schema (`management/schema.rs`) is tested
 to cover exactly the settings `Config` serializes, and its choice values are
 serialized from the Rust enums.
 
+`management/schema/settings.rs` decides where the settings page shows each
+setting: its section, the section's group in the menu, and a heading within
+the section. Sections follow what a setting is for, not its TOML table.
+`applies_when` names the settings that decide whether a setting has an effect;
+the page hides it otherwise, so a condition must cover every use, including
+overrides of single applications. A merged section's old ID stays in
+`web/src/config/sections.ts`, so links to it keep working.
+
 ## Telemetry
 
 Both encoders already publish one `FrameStats` per frame on the
