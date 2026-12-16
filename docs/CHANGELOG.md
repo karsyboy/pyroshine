@@ -16,6 +16,8 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Fixed
 
+- **Desktop capture accepts pictureless PipeWire buffers.** Empty and cursor-only updates may reuse their previous timeline points without replacing the last usable picture. Unused new buffers schedule release against producer completion rather than signalling before rendering completes. Explicit synchronization remains automatically negotiated.
+
 - **GNOME virtual monitor recovery and replacement.** Keep live virtual monitors enabled during a temporary handoff to a physical or replacement output, close the ScreenCast producers, and wait for their removal before applying the final layout. Retain recovery state on failure and refuse DisplayConfig requests that would disable live platform virtual monitors.
 
 ## [v0.25.0] - 2026-12-16
