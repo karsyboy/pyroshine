@@ -15,8 +15,9 @@ use moonshine_management::dto::{
 	SaveOutcome, ServerEvent, ServerInfo, SessionSnapshot, StreamStats, ValidationReport,
 };
 
+use super::Management;
 use super::hub::EventKind;
-use super::{Management, json};
+use super::observers::json;
 use crate::ShutdownReason;
 use crate::clients::{RevokeError, normalize_client_label};
 

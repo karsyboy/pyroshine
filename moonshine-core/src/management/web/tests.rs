@@ -76,7 +76,7 @@ async fn start() -> Server {
 	};
 	tokio::spawn({
 		let management = management.clone();
-		async move { crate::management::follow(&management).await }
+		async move { crate::management::observers::follow(&management).await }
 	});
 	tokio::spawn(server.serve(management.clone(), shutdown.clone()));
 	Server {

@@ -6,8 +6,9 @@ use std::time::Duration;
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{LibraryApplication, LibrarySnapshot, LibrarySource};
 
+use super::Management;
 use super::hub::EventKind;
-use super::{Management, json};
+use super::observers::json;
 use crate::app_scanner::service::LibraryError;
 use crate::app_scanner::{CatalogEntry, EntryState, LibraryView, Origin, SourceHealth};
 

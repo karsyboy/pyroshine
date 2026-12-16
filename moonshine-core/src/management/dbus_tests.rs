@@ -15,7 +15,8 @@ use moonshine_management::{ManagementError, ManagementProxy, UI_BUS_NAME};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use super::{Management, ServerFacts, follow};
+use super::observers::follow;
+use super::{Management, ServerFacts};
 use crate::clients::{ClientManager, PendingClient, new_approval_token};
 use crate::config::Config;
 use crate::session::manager::SessionManager;
