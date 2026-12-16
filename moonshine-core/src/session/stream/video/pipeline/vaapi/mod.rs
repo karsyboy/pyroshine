@@ -743,7 +743,7 @@ impl VaapiEncoder {
 		};
 		display.check(status, "create config").map_err(|e| e.to_string())?;
 
-		let input_slots = super::conventional_input_slots();
+		let input_slots = super::credits::conventional_input_slots();
 		let shared = Arc::new(Shared {
 			display,
 			lock: Mutex::new(()),

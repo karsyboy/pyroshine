@@ -581,7 +581,7 @@ impl NvencEncoder {
 			}
 			session
 		};
-		let input_slots = super::conventional_input_slots();
+		let input_slots = super::credits::conventional_input_slots();
 		let shared = Arc::new(Shared {
 			api,
 			session,

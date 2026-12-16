@@ -2847,7 +2847,8 @@ mod gpu {
 					)),
 				};
 				let recovery =
-					block_on(super::super::super::encode_static_recovery(&mut encoder, restore).unwrap()).unwrap();
+					block_on(super::super::super::conventional::encode_static_recovery(&mut encoder, restore).unwrap())
+						.unwrap();
 				assert!(recovery.is_key_frame, "the recovery frame is an IDR");
 				stream.extend(recovery.data);
 			}

@@ -298,7 +298,7 @@ mod fake {
 			lock: Mutex::new(()),
 			busy: Mutex::new(vec![
 				true;
-				crate::session::stream::video::pipeline::conventional_input_slots()
+				crate::session::stream::video::pipeline::credits::conventional_input_slots()
 			]),
 			freed: Condvar::new(),
 			lost: AtomicBool::new(false),
