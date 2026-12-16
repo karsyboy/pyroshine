@@ -3,6 +3,7 @@
 use super::backend::ConventionalEncoder;
 use super::backend::EncoderBackend;
 use super::convert::{ColorSpace, ConvertFormat, InputConverter};
+use crate::session::stream::video::convert::ConverterConfig;
 use crate::session::stream::video::{BitDepth, ChromaFormat, ColorRange, VideoCodec};
 use pixelforge::{Codec, ColorDescription, EncodeConfig, Encoder, EncoderTuningMode, RateControl, Source, StreamColor};
 
@@ -43,17 +44,19 @@ impl VideoPipelineInner {
 		let (extent_width, extent_height) = setup.extent;
 		let converter = InputConverter::new(
 			self.capture_context.clone(),
-			self.config.conversion_queue,
-			(ctx.width, ctx.height),
-			setup.extent,
-			setup.convert,
-			setup.row_alignment,
-			if ctx.format.hdr {
-				ColorSpace::Bt2020
-			} else {
-				ColorSpace::Bt709
+			ConverterConfig {
+				queue: self.config.conversion_queue,
+				frame: (ctx.width, ctx.height),
+				extent: setup.extent,
+				format: setup.convert,
+				row_alignment: setup.row_alignment,
+				color_space: if ctx.format.hdr {
+					ColorSpace::Bt2020
+				} else {
+					ColorSpace::Bt709
+				},
+				full_range: ctx.format.range == ColorRange::Full,
 			},
-			ctx.format.range == ColorRange::Full,
 		)
 		.map(|mut converter| {
 			converter.set_chroma_siting(chroma_siting_for(ctx.format));
