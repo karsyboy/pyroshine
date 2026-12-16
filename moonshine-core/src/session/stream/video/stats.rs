@@ -1,0 +1,89 @@
+//! Per-frame statistics of the video pipeline.
+
+// The UDP bandwidth calibration probe (`crate::calibration`) reuses the
+// production sender so its datagrams leave with the stream's GSO cadence and pacing.
+
+/// Per-frame encoding statistics emitted by the video pipeline.
+///
+/// Sent via `broadcast` channel, receivable through `SessionManager::bench_stats_receiver()`.
+#[derive(Clone, Debug)]
+pub struct FrameStats {
+	/// Time the frame spent waiting in the compositor's output channel.
+	pub channel_wait: std::time::Duration,
+	/// Time spent importing the DMA-BUF into Vulkan.
+	pub import: std::time::Duration,
+	/// Time spent on GPU color conversion.
+	pub convert: std::time::Duration,
+	/// Part of `convert` spent waiting for the encoder's input slot, i.e. for
+	/// the readback of the frame submitted two encodes earlier.
+	pub slot_wait: std::time::Duration,
+	/// Frames admitted but not yet transport-complete when this frame was
+	/// submitted, including itself.
+	pub outstanding: u8,
+	/// Time spent submitting the frame to the asynchronous encoder.
+	pub submit: std::time::Duration,
+	/// Time between submit completion and the packet consumer awaiting the encode future.
+	pub consumer_queue: std::time::Duration,
+	/// Time from submit completion until the asynchronous encode/readback future has resolved.
+	pub encode_wait: std::time::Duration,
+	/// Time spent packetizing the encoded data.
+	pub packetize: std::time::Duration,
+	/// Queue handoff/residence measured separately from actual socket work.
+	pub enqueue: std::time::Duration,
+	/// Actual socket work through final submission or failure.
+	pub send: std::time::Duration,
+	/// Total end-to-end latency for this frame.
+	pub total: std::time::Duration,
+	/// Number of bytes encoded for this frame.
+	pub encoded_bytes: usize,
+	/// Successfully submitted UDP payload bytes including FEC and encryption;
+	/// kernel acceptance does not confirm receiver delivery.
+	pub wire_bytes: usize,
+	/// Number of UDP video shards successfully submitted to the kernel.
+	pub packet_count: usize,
+	/// Logical UDP attempts; readiness retries/fallback duplication are excluded.
+	pub attempted_packet_count: usize,
+	pub failed_packet_count: usize,
+	pub discarded_packet_count: usize,
+	/// Data and parity shards of the frame's FEC layout (planned, not sent).
+	pub data_shards: usize,
+	pub parity_shards: usize,
+	/// Parity percentage the frame's layout carries, and the one configured
+	/// (or chosen by automatic FEC). Lower when the negotiated block limit
+	/// could not fit the configured protection.
+	pub fec_percentage: u8,
+	pub requested_fec_percentage: u8,
+	/// Stale compositor frames discarded before this frame was encoded.
+	pub stale_frames_dropped: u32,
+	/// Whether this frame is a key (IDR) frame.
+	pub is_key_frame: bool,
+	/// Content-time interval since the previous frame with new content (the
+	/// source's frame time as carried in RTP); zero for replays and the first
+	/// frame of an epoch.
+	pub source_interval: std::time::Duration,
+	/// Time from the content becoming current to its capture.
+	pub content_age: std::time::Duration,
+	/// Captured with VRR (presentation-driven) pacing.
+	pub vrr_capture: bool,
+	/// How the source frame was produced (direct export or composition).
+	pub(crate) capture_origin: crate::session::capture::frame::CaptureOrigin,
+}
+
+impl FrameStats {
+	/// How the source frame was captured: `direct`, `direct_late` (direct
+	/// export with late-composited layers) or `composited`.
+	pub fn capture_path(&self) -> &'static str {
+		use crate::session::capture::frame::CapturePath;
+		match self.capture_origin.path {
+			CapturePath::Direct => "direct",
+			CapturePath::DirectLate => "direct_late",
+			CapturePath::Composited => "composited",
+		}
+	}
+
+	/// Stable id of the first condition that ruled out direct export, for a
+	/// composited frame whose compositor recorded one.
+	pub fn composition_reason(&self) -> Option<&'static str> {
+		self.capture_origin.composition_reason.map(|reason| reason.id())
+	}
+}

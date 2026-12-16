@@ -1,0 +1,184 @@
+//! Configuration of the video stream.
+
+use super::link_budget::PyroWavePacing;
+use serde::{Deserialize, Serialize};
+// The UDP bandwidth calibration probe (`crate::calibration`) reuses the
+// production sender so its datagrams leave with the stream's GSO cadence and pacing.
+use super::fec::FecMode;
+
+use super::context::VideoStreamContext;
+use super::{link_budget, packetizer, pipeline, pyrowave};
+
+/// Configuration for the video stream.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoStreamConfig {
+	/// Port to use for streaming video data.
+	pub port: u16,
+
+	/// What percentage of data packets should be parity packets.
+	pub fec_percentage: u8,
+
+	/// Whether FEC is disabled, fixed, or driven by client feedback.
+	pub fec_mode: FecMode,
+
+	/// Lower bound for automatic FEC.
+	pub fec_min_percentage: u8,
+
+	/// Upper bound for automatic FEC.
+	pub fec_max_percentage: u8,
+
+	/// Legacy LAN video encryption opt-in, used only without an explicit LAN policy.
+	#[serde(default)]
+	pub encrypt: bool,
+
+	/// Whether to emit a WARN log when a single frame takes longer to encode and
+	/// packetize than the frame budget.
+	#[serde(default)]
+	pub log_frame_spikes: bool,
+
+	/// Emit periodic capture, pipeline, transport, and runtime statistics.
+	/// Disabling this also skips diagnostic accumulation and process sampling;
+	/// benchmark frame statistics and operational warnings remain available.
+	pub log_stats: bool,
+	/// GPU scheduling preference for cross-process PyroWave encoding; auto prefers graphics.
+	pub pyrowave_queue: pyrowave::PyroWaveQueueMode,
+	/// How fast PyroWave frames are sent: at the stream bitrate, or at a share
+	/// of a known wired link (see [`PyroWavePacing`]).
+	pub pyrowave_pacing: PyroWavePacing,
+	/// Queue for H.264/HEVC/AV1 RGB-to-YCbCr conversion; auto prefers a
+	/// dedicated compute family so a GPU-bound game cannot delay it.
+	pub conversion_queue: pipeline::ConversionQueueMode,
+	/// Which encoder implementations encode H.264/HEVC/AV1: `auto` uses Vulkan
+	/// Video wherever it encodes a profile and VA-API or NVENC for the profiles
+	/// it cannot; `vulkan`, `vaapi` or `nvenc` use only that one.
+	pub encoder: pipeline::EncoderPreference,
+	/// The backend the startup probe chose for each advertised profile; set by
+	/// the server, not configurable.
+	#[serde(skip)]
+	pub encoder_table: pipeline::EncoderTable,
+
+	/// Upper bound for the client-requested video packet size, in bytes.
+	///
+	/// Moonlight's default packet size (1392 bytes) can exceed the path MTU
+	/// over VPNs and tunnels, causing fragmented, dropped video. When non-zero,
+	/// the client's `x-nv-video[0].packetSize` is clamped to this value; a
+	/// smaller client request is honored. `0` disables the cap.
+	///
+	/// This is the stream's packet size, not a raw interface MTU: the on-wire
+	/// UDP payload is `max_packet_size + 16` bytes. For example, to fit a
+	/// 1420-byte WireGuard MTU over IPv4, use 1376 (1420 minus the 20-byte IP
+	/// and 8-byte UDP headers and the 16-byte stream overhead).
+	#[serde(default)]
+	pub max_packet_size: usize,
+
+	/// Threads computing FEC parity for large frames. `0` (default) uses a
+	/// quarter of the host's hardware threads, at least one and at most four;
+	/// a larger value is capped at the host's threads.
+	#[serde(default)]
+	pub fec_threads: usize,
+}
+
+/// Smallest accepted packet size cap. Lower values would leave almost no room
+/// for payload after the 16-byte NV video header, so they are ignored.
+const MIN_PACKET_SIZE: usize = 200;
+
+impl VideoStreamConfig {
+	/// Clamp a client-requested video packet size to `max_packet_size`.
+	///
+	/// A client only asks for what it believes it can receive, so a request
+	/// smaller than the cap is honored; the cap only lowers oversized requests.
+	/// A cap of `0` disables the limit.
+	///
+	/// The cap bounds the on-wire datagram at `max_packet_size + 16` bytes. An
+	/// encrypted stream's packet size excludes its 32-byte per-shard prefix
+	/// (Moonlight subtracts it before announcing), so the cap does as well.
+	pub(crate) fn clamp_packet_size(&self, requested: usize, encrypted: bool) -> usize {
+		if self.max_packet_size == 0 {
+			return requested;
+		}
+		if self.max_packet_size < MIN_PACKET_SIZE {
+			tracing::warn!(
+				"max_packet_size {} is below the minimum of {MIN_PACKET_SIZE}, ignoring the cap.",
+				self.max_packet_size
+			);
+			return requested;
+		}
+		let cap = if encrypted {
+			self.max_packet_size - packetizer::ENC_PREFIX_SIZE
+		} else {
+			self.max_packet_size
+		};
+		requested.min(cap)
+	}
+}
+
+impl VideoStreamConfig {
+	/// The parity percentage a stream may reach: none when FEC is off, the
+	/// configured one when fixed, the upper bound when automatic.
+	pub fn worst_case_fec_percentage(&self) -> u8 {
+		match self.fec_mode {
+			FecMode::Off => 0,
+			FecMode::Fixed => self.fec_percentage,
+			FecMode::Auto => self.fec_max_percentage.max(self.fec_percentage),
+		}
+	}
+
+	/// The parity percentage a stream cannot go below: the configured one when
+	/// fixed, the lower bound when automatic.
+	pub fn least_fec_percentage(&self) -> u8 {
+		match self.fec_mode {
+			FecMode::Off => 0,
+			FecMode::Fixed => self.fec_percentage,
+			FecMode::Auto => self.fec_min_percentage,
+		}
+	}
+
+	/// Highest PyroWave bitrate the host link to the client carries with this
+	/// stream's least FEC (automatic FEC then only uses the headroom left, see
+	/// [`link_budget::fec_ceiling`]). `None` when the link is unknown.
+	pub(crate) fn pyrowave_link_bitrate(&self, ctx: &VideoStreamContext) -> Option<usize> {
+		link_budget::max_video_bitrate(ctx.path_link_mbps(), ctx.packet_size, self.least_fec_percentage())
+			.map(|bps| usize::try_from(bps).unwrap_or(usize::MAX))
+	}
+}
+
+impl Default for VideoStreamConfig {
+	fn default() -> Self {
+		Self {
+			port: 47998,
+			fec_percentage: 20,
+			// Fixed preserves the behavior of configurations written before the
+			// explicit policy fields existed. Users opt into feedback with `auto`.
+			fec_mode: FecMode::Fixed,
+			fec_min_percentage: 0,
+			fec_max_percentage: 25,
+			encrypt: false,
+			log_frame_spikes: false,
+			log_stats: true,
+			pyrowave_queue: pyrowave::PyroWaveQueueMode::Auto,
+			pyrowave_pacing: PyroWavePacing::Auto,
+			conversion_queue: pipeline::ConversionQueueMode::Auto,
+			encoder: pipeline::EncoderPreference::Auto,
+			encoder_table: pipeline::EncoderTable::default(),
+			max_packet_size: 0,
+			fec_threads: 0,
+		}
+	}
+}
+
+/// The video bitrate that keeps a stream within `configured` bits per second,
+/// as Sunshine computes it from `x-ml-video.configuredBitrateKbps` in
+/// `cmd_announce()` (src/rtsp.cpp): take off the FEC parity (unless over
+/// 80%), then the audio bitrate (at most a fifth of what's left), then
+/// 500 kb/s for packet headers and control traffic (at most a tenth). The caps
+/// stop a low bitrate from leaving almost nothing for video.
+pub fn video_bitrate_within(configured: usize, fec_percentage: u8, audio_bitrate: usize) -> usize {
+	let mut bitrate = configured as u64;
+	if fec_percentage <= 80 {
+		bitrate = bitrate * (100 - u64::from(fec_percentage)) / 100;
+	}
+	bitrate -= (audio_bitrate as u64).min(bitrate / 5);
+	bitrate -= 500_000.min(bitrate / 10);
+	bitrate as usize
+}

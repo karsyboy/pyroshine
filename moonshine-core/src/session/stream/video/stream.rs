@@ -1,0 +1,169 @@
+//! Creates the video socket and spawns the encoder and the packet sender.
+
+use crate::session::capture::frame::HdrModeState;
+use crate::session::lifecycle::{StartLatch, WorkerGuard};
+use crate::session::manager::SessionShutdownReason;
+use crate::session::stream::MediaDemand;
+use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
+use async_shutdown::ShutdownManager;
+use tokio::sync::{broadcast, mpsc, watch};
+// The UDP bandwidth calibration probe (`crate::calibration`) reuses the
+// production sender so its datagrams leave with the stream's GSO cadence and pacing.
+use super::fec::FrameFecStatus;
+use super::gso_socket::UdpGsoSocket;
+use super::pipeline::VideoPipeline;
+
+use super::config::VideoStreamConfig;
+use super::context::VideoStreamContext;
+use super::delivery::{VideoPacketMessage, spawn_handle_video_packets};
+use super::handle::VideoStreamHandle;
+use super::stats::FrameStats;
+use super::{diagnostics, rate};
+
+pub(crate) struct VideoStream {
+	socket: UdpGsoSocket,
+	frame_rx: crate::session::capture::admission::CaptureReceiver,
+	hdr_metadata_tx: watch::Sender<HdrModeState>,
+	stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
+	counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
+	/// Receives the encoder's failure if it ends the session.
+	stop_cause: crate::session::failure::StopCauseSlot,
+}
+
+impl VideoStream {
+	#[allow(clippy::too_many_arguments)]
+	pub async fn new(
+		config: VideoStreamConfig,
+		address: String,
+		frame_rx: crate::session::capture::admission::CaptureReceiver,
+		hdr_metadata_tx: watch::Sender<HdrModeState>,
+		_stop: ShutdownManager<SessionShutdownReason>,
+		stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
+		counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
+		stop_cause: crate::session::failure::StopCauseSlot,
+	) -> Result<Self, ()> {
+		tracing::debug!("Initializing video stream.");
+
+		let socket = UdpGsoSocket::new(&address, config.port).await?;
+
+		tracing::debug!(
+			"Listening for video messages on {}",
+			socket
+				.local_addr()
+				.map_err(|e| tracing::warn!("Failed to get local address associated with video socket: {e}"))?
+		);
+
+		Ok(Self {
+			socket,
+			frame_rx,
+			hdr_metadata_tx,
+			stats_tx,
+			counters,
+			stop_cause,
+		})
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	pub fn start(
+		self,
+		config: VideoStreamConfig,
+		context: VideoStreamContext,
+		keys_rx: SessionKeysReceiver,
+		generation: u64,
+		authorization_rx: AuthorizationReceiver,
+		stop: ShutdownManager<SessionShutdownReason>,
+	) -> Result<VideoStreamHandle, ()> {
+		let Self {
+			socket,
+			frame_rx,
+			hdr_metadata_tx,
+			stats_tx,
+			counters,
+			stop_cause,
+		} = self;
+
+		// Apply QoS to UDP socket.
+		crate::session::stream::qos::apply(&socket, crate::session::stream::qos::MediaClass::Video, context.qos);
+
+		// Persistent gate for pipeline + packet handler.
+		let start = StartLatch::new();
+
+		// IDR broadcast channel.
+		let (idr_tx, _idr_rx) = broadcast::channel(1);
+
+		// Reference frame invalidation broadcast channel. Sized for a small burst
+		// of loss reports; the encode loop drains all pending each iteration.
+		let (invalidate_tx, _invalidate_rx) = broadcast::channel(16);
+
+		// Stream-reset broadcast channel (client reconnect/resume).
+		let (reset_tx, reset_rx) = std::sync::mpsc::channel();
+		let (fec_feedback_tx, fec_feedback_rx) = watch::channel(FrameFecStatus::default());
+
+		// Packet channel.
+		let (packet_tx, packet_rx) = mpsc::channel::<VideoPacketMessage>(128);
+		let (pause_tx, pause_rx) = watch::channel(0u64);
+		if config.log_stats {
+			diagnostics::spawn_watchdog(stop.clone(), packet_tx.downgrade());
+		}
+		let (reconfigure_tx, reconfigure_rx) = std::sync::mpsc::channel();
+		let pacing = context.frame_pacing();
+		let (rate_control, rate_rx) = rate::channel(generation);
+
+		// Spawn packet handler — registered now, gated behind the start latch.
+		let demand = MediaDemand::new();
+		let worker = WorkerGuard::register(&stop, SessionShutdownReason::VideoPacketHandlerStopped)?;
+		spawn_handle_video_packets(
+			packet_rx,
+			pause_rx,
+			socket,
+			authorization_rx.clone(),
+			generation,
+			demand.clone(),
+			start.waiter(),
+			stop.clone(),
+			worker,
+			pacing,
+			context.fps,
+			config.log_stats,
+			counters.clone(),
+		);
+
+		// Spawn pipeline thread — registered now, gated behind the start latch.
+		VideoPipeline::new(
+			frame_rx,
+			config,
+			context,
+			keys_rx,
+			packet_tx.clone(),
+			idr_tx.clone(),
+			idr_tx.subscribe(),
+			invalidate_tx.subscribe(),
+			reset_rx,
+			stop.clone(),
+			hdr_metadata_tx,
+			start.waiter(),
+			stats_tx,
+			fec_feedback_rx,
+			reconfigure_rx,
+			demand.clone(),
+			stop_cause,
+			rate_rx,
+			authorization_rx,
+		)
+		.map_err(|()| tracing::error!("Failed to create video pipeline"))?;
+
+		Ok(VideoStreamHandle {
+			rate_control,
+			start,
+			idr_tx,
+			invalidate_tx,
+			reset_tx,
+			fec_feedback_tx,
+			counters,
+			packet_tx,
+			pause_tx,
+			reconfigure_tx,
+			demand,
+		})
+	}
+}
