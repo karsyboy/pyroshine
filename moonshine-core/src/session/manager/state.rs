@@ -55,9 +55,9 @@ pub(super) struct SessionRecord {
 	/// Authoritative context reported to HTTP/RTSP.
 	pub(super) context: SessionContext,
 	/// Compositor state belongs to this session lifetime, not a client generation.
-	pub(super) foreground: watch::Receiver<Option<moonshine_management::dto::ForegroundApplication>>,
+	pub(super) foreground: watch::Receiver<Option<crate::session::status::ForegroundApplication>>,
 	/// Steam's state of the launched game, once a Steam game was launched.
-	pub(super) steam_game: Option<watch::Receiver<Option<moonshine_management::dto::SteamGameDetails>>>,
+	pub(super) steam_game: Option<watch::Receiver<Option<crate::session::steam_game::SteamGame>>>,
 	/// Contexts used by the live encoders, once streaming.
 	pub(super) streams: Option<(VideoStreamContext, AudioStreamContext)>,
 	/// Application unit this session may own. Recorded before the launch is
@@ -73,7 +73,7 @@ pub(super) struct SessionRecord {
 	/// Why the session ended, recorded by whatever ended it.
 	pub(super) cause: StopCauseSlot,
 	/// The running capture backend, once launched.
-	pub(super) capture: Option<moonshine_management::dto::CaptureDetails>,
+	pub(super) capture: Option<crate::session::capture::CaptureDetails>,
 	pub(super) desktop_lease: Option<String>,
 }
 
@@ -105,8 +105,8 @@ pub(crate) struct SessionView {
 	pub started_at: SystemTime,
 	pub application_title: String,
 	pub application_id: i32,
-	pub foreground_application: Option<moonshine_management::dto::ForegroundApplication>,
-	pub steam_game: Option<moonshine_management::dto::SteamGameDetails>,
+	pub foreground_application: Option<crate::session::status::ForegroundApplication>,
+	pub steam_game: Option<crate::session::steam_game::SteamGame>,
 	pub resolution: (u32, u32),
 	pub refresh_rate: u32,
 	pub hdr: bool,
@@ -115,7 +115,7 @@ pub(crate) struct SessionView {
 	/// Current authorized launch/resume client, or the launch client while initializing.
 	pub client_ip: IpAddr,
 	pub streams: Option<(VideoStreamContext, AudioStreamContext)>,
-	pub capture: Option<moonshine_management::dto::CaptureDetails>,
+	pub capture: Option<crate::session::capture::CaptureDetails>,
 }
 
 pub(super) struct SessionManagerInner<B: SessionBackend> {

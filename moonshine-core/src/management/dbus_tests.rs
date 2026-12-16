@@ -267,9 +267,9 @@ async fn show_tray_wakes_the_tray_launcher() {
 #[tokio::test]
 async fn foreground_only_changes_emit_session_snapshots_without_lifecycle_changes() {
 	use crate::session::keys::{RemoteInputKey, RemoteInputKeyId, SessionKeyData};
+	use crate::session::status::ForegroundApplication;
 	use crate::session::stream::audio::AudioChannels;
 	use crate::session::{SessionContext, SessionKeys};
-	use moonshine_management::dto::ForegroundApplication;
 
 	let harness = Harness::start().await;
 	let mut signals = harness

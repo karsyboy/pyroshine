@@ -126,6 +126,13 @@ impl TeardownFailure {
 	}
 }
 
+/// The application in front of the session's compositor. Its title is display
+/// metadata only: compositor app IDs are not Moonlight entry IDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ForegroundApplication {
+	pub title: String,
+}
+
 /// Control-stream ownership of the current generation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClientPresence {

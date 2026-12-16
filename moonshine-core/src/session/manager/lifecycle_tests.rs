@@ -109,7 +109,7 @@ struct FakeBackend {
 	/// monitor does when teardown stops the unit.
 	exit_on_stop: AtomicBool,
 	cleanup_fails: AtomicBool,
-	foreground_tx: std::sync::Mutex<Option<watch::Sender<Option<moonshine_management::dto::ForegroundApplication>>>>,
+	foreground_tx: std::sync::Mutex<Option<watch::Sender<Option<crate::session::status::ForegroundApplication>>>>,
 	/// Every reconnect plan the backend ran.
 	plans: std::sync::Mutex<Vec<PlanRecord>>,
 	/// Capture pacing of every first PLAY.
@@ -213,7 +213,7 @@ impl SessionBackend for FakeBackend {
 		_context: SessionContext,
 		stop: ShutdownManager<SessionShutdownReason>,
 		cause: StopCauseSlot,
-		foreground_tx: watch::Sender<Option<moonshine_management::dto::ForegroundApplication>>,
+		foreground_tx: watch::Sender<Option<crate::session::status::ForegroundApplication>>,
 	) -> Result<FakeSession, SessionFailure> {
 		*self.session_cause.lock().unwrap() = Some(cause);
 		if self.counters.resources.load(Ordering::SeqCst) != 0 || self.counters.unit_created.load(Ordering::SeqCst) {
@@ -625,7 +625,7 @@ async fn capture_pacing_follows_each_generations_vrr_request() {
 
 #[tokio::test]
 async fn foreground_changes_are_session_scoped_and_survive_reconnect() {
-	use moonshine_management::dto::ForegroundApplication;
+	use crate::session::status::ForegroundApplication;
 	let h = Harness::new();
 	let mut context = context();
 	context.application.title = "Steam".into();

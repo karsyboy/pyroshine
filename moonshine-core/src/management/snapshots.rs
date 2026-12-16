@@ -2,8 +2,11 @@
 
 use super::telemetry::unix_millis;
 use crate::healthcheck;
+use crate::session::capture::portal::Consent;
+use crate::session::capture::{CaptureBackend, CaptureDetails};
 use crate::session::manager::SessionView;
 use crate::session::status::{self, ClientPresence, ManagerStatus};
+use crate::session::steam_game::{SteamGame, SteamGameState};
 use crate::session::stream::audio::{AudioQuality, AudioStreamContext};
 use crate::session::stream::video::EncoderPreference;
 use crate::session::stream::video::EncoderTable;
@@ -12,7 +15,7 @@ use crate::session::stream::video::{
 	VideoCodec, VideoStreamConfig,
 };
 use moonshine_management::dto::{
-	ApplicationSummary, AudioDetails, ClientsSnapshot, EncoderDetails, LastStop, PairedClient, PairingSnapshot,
+	self, ApplicationSummary, AudioDetails, ClientsSnapshot, EncoderDetails, LastStop, PairedClient, PairingSnapshot,
 	PendingPairing, RequestedMode, SessionDetails, SessionPhase, SessionSnapshot, TransportDetails, VideoDetails,
 };
 use std::net::IpAddr;
@@ -119,6 +122,58 @@ fn pending_pairing(pending: crate::clients::PendingApproval) -> PendingPairing {
 	}
 }
 
+fn capture_details(capture: CaptureDetails) -> dto::CaptureDetails {
+	let details = dto::CaptureDetails {
+		mode: "game".into(),
+		mode_label: "Game Mode".into(),
+		backend: CaptureBackend::Isolated.as_str().into(),
+		render_node: capture.render_node.display().to_string(),
+		dynamic_range: if capture.hdr { "HDR" } else { "SDR" }.into(),
+		output: None,
+		desktop: None,
+		current_desktop: None,
+		input: None,
+		consent: None,
+	};
+	let Some(ready) = capture.desktop else {
+		return details;
+	};
+	dto::CaptureDetails {
+		mode: "desktop".into(),
+		mode_label: "Desktop Mode".into(),
+		backend: CaptureBackend::Desktop.as_str().into(),
+		output: Some(dto::CapturedOutputDetails {
+			width: ready.output.width,
+			height: ready.output.height,
+			refresh_millihertz: ready.output.refresh_millihertz,
+		}),
+		desktop: Some(ready.desktop.kind.as_str().into()),
+		current_desktop: Some(ready.desktop.current_desktop),
+		input: Some(ready.input.as_str().into()),
+		consent: Some(
+			match ready.consent {
+				Consent::Restored => "restored",
+				Consent::Requested => "requested",
+			}
+			.into(),
+		),
+		..details
+	}
+}
+
+fn steam_game_details(game: SteamGame) -> dto::SteamGameDetails {
+	dto::SteamGameDetails {
+		app_id: game.app_id,
+		state: match game.state {
+			SteamGameState::Launching => dto::SteamGameState::Launching,
+			SteamGameState::Updating => dto::SteamGameState::Updating,
+			SteamGameState::Running => dto::SteamGameState::Running,
+			SteamGameState::Exited => dto::SteamGameState::Exited,
+		},
+		since_ms: unix_millis(game.since),
+	}
+}
+
 fn session_details(
 	view: SessionView,
 	gpu: &str,
@@ -135,9 +190,13 @@ fn session_details(
 			id: view.application_id,
 			title: view.application_title,
 		},
-		foreground_application: view.foreground_application,
-		steam_game: view.steam_game,
-		capture: view.capture,
+		foreground_application: view
+			.foreground_application
+			.map(|application| dto::ForegroundApplication {
+				title: application.title,
+			}),
+		steam_game: view.steam_game.map(steam_game_details),
+		capture: view.capture.map(capture_details),
 		client_address: display_address(view.client_ip),
 		started_at_ms: unix_millis(view.started_at),
 		requested: RequestedMode {

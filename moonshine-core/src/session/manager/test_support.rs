@@ -39,7 +39,7 @@ impl SessionManager {
 	pub(crate) async fn reporting_session_for_test(
 		&self,
 		context: SessionContext,
-	) -> watch::Sender<Option<moonshine_management::dto::ForegroundApplication>> {
+	) -> watch::Sender<Option<crate::session::status::ForegroundApplication>> {
 		let (sender, foreground) = watch::channel(None);
 		let mut guard = self.core.lock().await;
 		assert!(matches!(guard.lifecycle, Lifecycle::Idle));
@@ -70,7 +70,7 @@ impl SessionManager {
 	/// Steam game does.
 	pub(crate) async fn report_steam_game_for_test(
 		&self,
-	) -> watch::Sender<Option<moonshine_management::dto::SteamGameDetails>> {
+	) -> watch::Sender<Option<crate::session::steam_game::SteamGame>> {
 		let (sender, receiver) = watch::channel(None);
 		let mut guard = self.core.lock().await;
 		guard.live().expect("a live test session").record.steam_game = Some(receiver);

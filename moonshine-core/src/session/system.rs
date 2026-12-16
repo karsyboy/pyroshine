@@ -56,7 +56,7 @@ impl SessionBackend for SystemSession {
 		context: SessionContext,
 		stop: ShutdownManager<SessionShutdownReason>,
 		cause: StopCauseSlot,
-		foreground_tx: watch::Sender<Option<moonshine_management::dto::ForegroundApplication>>,
+		foreground_tx: watch::Sender<Option<crate::session::status::ForegroundApplication>>,
 	) -> Result<InitializedSession, SessionFailure> {
 		if context.application.mode == SessionMode::Desktop && crate::desktop::recovery_pending() {
 			let result = tokio::task::spawn_blocking(crate::desktop::status).await;
@@ -173,7 +173,7 @@ impl SessionBackend for SystemSession {
 		}
 	}
 
-	fn capture_details(launched: &LaunchedSession) -> Option<moonshine_management::dto::CaptureDetails> {
+	fn capture_details(launched: &LaunchedSession) -> Option<crate::session::capture::CaptureDetails> {
 		Some(launched.capture.details())
 	}
 }
@@ -213,7 +213,7 @@ impl InitializedSession {
 		context: SessionContext,
 		stop: ShutdownManager<SessionShutdownReason>,
 		cause: StopCauseSlot,
-		foreground_tx: watch::Sender<Option<moonshine_management::dto::ForegroundApplication>>,
+		foreground_tx: watch::Sender<Option<crate::session::status::ForegroundApplication>>,
 	) -> Result<Self, SessionFailure> {
 		let config = &backend.config;
 		// Create HDR metadata watch channel.

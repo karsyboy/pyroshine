@@ -70,7 +70,7 @@ pub(crate) trait SessionBackend: Send + Sync + 'static {
 		context: SessionContext,
 		stop: ShutdownManager<SessionShutdownReason>,
 		cause: StopCauseSlot,
-		foreground_tx: watch::Sender<Option<moonshine_management::dto::ForegroundApplication>>,
+		foreground_tx: watch::Sender<Option<crate::session::status::ForegroundApplication>>,
 	) -> impl Future<Output = Result<Self::Initialized, SessionFailure>> + Send;
 
 	/// Game Mode cancellation stops preparation and awaits its cleanup while capture is alive.
@@ -113,7 +113,7 @@ pub(crate) trait SessionBackend: Send + Sync + 'static {
 	}
 
 	/// What the launched session captures, for status reporting.
-	fn capture_details(_launched: &Self::Launched) -> Option<moonshine_management::dto::CaptureDetails> {
+	fn capture_details(_launched: &Self::Launched) -> Option<crate::session::capture::CaptureDetails> {
 		None
 	}
 }

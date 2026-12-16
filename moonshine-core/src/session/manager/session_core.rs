@@ -74,13 +74,13 @@ impl<B: SessionBackend> SessionCore<B> {
 	/// Subscribe before reading the snapshot so focus-only changes cannot be lost.
 	pub(crate) async fn subscribe_foreground(
 		&self,
-	) -> Option<watch::Receiver<Option<moonshine_management::dto::ForegroundApplication>>> {
+	) -> Option<watch::Receiver<Option<crate::session::status::ForegroundApplication>>> {
 		self.lock().await.live().map(|live| live.record.foreground.clone())
 	}
 
 	pub(crate) async fn subscribe_steam_game(
 		&self,
-	) -> Option<watch::Receiver<Option<moonshine_management::dto::SteamGameDetails>>> {
+	) -> Option<watch::Receiver<Option<crate::session::steam_game::SteamGame>>> {
 		self.lock().await.live().and_then(|live| live.record.steam_game.clone())
 	}
 

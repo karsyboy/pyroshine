@@ -278,19 +278,19 @@ impl SessionManager {
 
 	pub(crate) async fn subscribe_foreground(
 		&self,
-	) -> Option<watch::Receiver<Option<moonshine_management::dto::ForegroundApplication>>> {
+	) -> Option<watch::Receiver<Option<crate::session::status::ForegroundApplication>>> {
 		self.core.subscribe_foreground().await
 	}
 
 	/// Steam's state of the launched game while a Steam game's session is live.
 	pub(crate) async fn subscribe_steam_game(
 		&self,
-	) -> Option<watch::Receiver<Option<moonshine_management::dto::SteamGameDetails>>> {
+	) -> Option<watch::Receiver<Option<crate::session::steam_game::SteamGame>>> {
 		self.core.subscribe_steam_game().await
 	}
 
 	/// Steam's current state of the launched game, if a Steam game's session is live.
-	pub(crate) async fn steam_game(&self) -> Option<moonshine_management::dto::SteamGameDetails> {
+	pub(crate) async fn steam_game(&self) -> Option<crate::session::steam_game::SteamGame> {
 		self.subscribe_steam_game()
 			.await
 			.and_then(|state| state.borrow().clone())

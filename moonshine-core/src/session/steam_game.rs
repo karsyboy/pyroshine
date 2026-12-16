@@ -25,11 +25,42 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use async_shutdown::ShutdownManager;
-use moonshine_management::dto::{SteamGameDetails, SteamGameState};
 use tokio::sync::watch;
 
 use super::application::ApplicationConfig;
 use super::manager::SessionShutdownReason;
+
+/// Steam's own state of the game a session launched, read from Steam's logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SteamGameState {
+	/// Steam is starting or launching the game; nothing reported yet.
+	Launching,
+	/// Steam is downloading or applying an update before launching.
+	Updating,
+	/// The game's processes are running.
+	Running,
+	/// The game ran and exited; Steam itself may still be open.
+	Exited,
+}
+
+impl SteamGameState {
+	pub(crate) fn as_str(self) -> &'static str {
+		match self {
+			Self::Launching => "launching",
+			Self::Updating => "updating",
+			Self::Running => "running",
+			Self::Exited => "exited",
+		}
+	}
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SteamGame {
+	pub app_id: u32,
+	pub state: SteamGameState,
+	/// When the state was entered.
+	pub since: SystemTime,
+}
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Bound of one check per log file; the rest is read on the next check.
@@ -234,13 +265,11 @@ impl LogTail {
 	}
 }
 
-fn details(app_id: u32, state: SteamGameState) -> SteamGameDetails {
-	SteamGameDetails {
+fn details(app_id: u32, state: SteamGameState) -> SteamGame {
+	SteamGame {
 		app_id,
 		state,
-		since_ms: SystemTime::now()
-			.duration_since(SystemTime::UNIX_EPOCH)
-			.map_or(0, |elapsed| elapsed.as_millis() as u64),
+		since: SystemTime::now(),
 	}
 }
 
@@ -252,7 +281,7 @@ fn details(app_id: u32, state: SteamGameState) -> SteamGameDetails {
 pub(crate) fn observe(
 	application: &ApplicationConfig,
 	stop: ShutdownManager<SessionShutdownReason>,
-) -> Option<watch::Receiver<Option<SteamGameDetails>>> {
+) -> Option<watch::Receiver<Option<SteamGame>>> {
 	if !application.mode.is_game() {
 		return None;
 	}
@@ -282,7 +311,7 @@ fn observe_logs(
 	logs: PathBuf,
 	stop: ShutdownManager<SessionShutdownReason>,
 	interval: Duration,
-) -> watch::Receiver<Option<SteamGameDetails>> {
+) -> watch::Receiver<Option<SteamGame>> {
 	let (tx, rx) = watch::channel(Some(details(app_id, SteamGameState::Launching)));
 	tracing::debug!(app_id, logs = %logs.display(), "Following Steam's state of the launched game");
 	let mut tails = [
@@ -542,7 +571,7 @@ mod tests {
 				.unwrap();
 			writeln!(file, "{line}").unwrap();
 		};
-		let next = async |rx: &mut watch::Receiver<Option<SteamGameDetails>>| {
+		let next = async |rx: &mut watch::Receiver<Option<SteamGame>>| {
 			tokio::time::timeout(Duration::from_secs(5), rx.changed())
 				.await
 				.unwrap()

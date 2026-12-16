@@ -1,6 +1,6 @@
 //! Reporting follows primary compositor focus, independently of input targets.
 
-use moonshine_management::dto::ForegroundApplication;
+use crate::session::status::ForegroundApplication;
 use smithay::desktop::Window;
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;

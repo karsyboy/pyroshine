@@ -626,7 +626,7 @@ pub(crate) struct MoonshineCompositor {
 	/// especially for Wayland→Wayland transitions where focused_x11_window
 	/// would be None for both old and new.
 	pub focused_window: Option<smithay::desktop::Window>,
-	pub(super) foreground_tx: tokio::sync::watch::Sender<Option<moonshine_management::dto::ForegroundApplication>>,
+	pub(super) foreground_tx: tokio::sync::watch::Sender<Option<crate::session::status::ForegroundApplication>>,
 	/// Scaling mode used to fit the focused window to the output.
 	pub upscale_scaler: super::scaling::UpscaleScaler,
 	/// Texture filter used when scaling.
@@ -958,7 +958,7 @@ impl MoonshineCompositor {
 		renderer: GlesRenderer,
 		color_shaders: super::color_render::ColorShaders,
 		frame_tx: super::admission::CaptureSender,
-		foreground_tx: tokio::sync::watch::Sender<Option<moonshine_management::dto::ForegroundApplication>>,
+		foreground_tx: tokio::sync::watch::Sender<Option<crate::session::status::ForegroundApplication>>,
 		width: u32,
 		height: u32,
 		render_fourcc: Fourcc,

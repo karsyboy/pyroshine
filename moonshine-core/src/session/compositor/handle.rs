@@ -42,7 +42,7 @@ pub(super) struct CompositorReconfigure {
 pub(super) struct CompositorOutputs {
 	pub(super) frame_tx: CaptureSender,
 	pub(super) ready_tx: mpsc::SyncSender<CompositorReady>,
-	pub(super) foreground_tx: tokio::sync::watch::Sender<Option<moonshine_management::dto::ForegroundApplication>>,
+	pub(super) foreground_tx: tokio::sync::watch::Sender<Option<crate::session::status::ForegroundApplication>>,
 }
 
 /// Unlaunched compositor — holds channel endpoints, can only be launched.
@@ -51,7 +51,7 @@ pub(crate) struct Compositor {
 	context: CompositorContext,
 	stop: ShutdownManager<SessionShutdownReason>,
 	frame_tx: CaptureSender,
-	foreground_tx: tokio::sync::watch::Sender<Option<moonshine_management::dto::ForegroundApplication>>,
+	foreground_tx: tokio::sync::watch::Sender<Option<crate::session::status::ForegroundApplication>>,
 	input_rx: calloop::channel::Channel<CaptureInputEvent>,
 	reconfigure_tx: calloop::channel::Sender<CompositorReconfigure>,
 	reconfigure_rx: calloop::channel::Channel<CompositorReconfigure>,
@@ -100,7 +100,7 @@ impl Compositor {
 		config: CompositorConfig,
 		context: CompositorContext,
 		stop: ShutdownManager<SessionShutdownReason>,
-		foreground_tx: tokio::sync::watch::Sender<Option<moonshine_management::dto::ForegroundApplication>>,
+		foreground_tx: tokio::sync::watch::Sender<Option<crate::session::status::ForegroundApplication>>,
 	) -> (Self, crate::session::capture::CaptureEndpoints) {
 		let (frame_tx, frames) = capture_channel();
 		let (input, input_rx) = calloop::channel::channel();

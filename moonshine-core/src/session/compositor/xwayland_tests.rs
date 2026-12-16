@@ -23,7 +23,7 @@ fn launch_with_foreground() -> (
 	async_shutdown::ShutdownManager<SessionShutdownReason>,
 	crate::session::capture::CaptureEndpoints,
 	super::LaunchedCompositor,
-	tokio::sync::watch::Receiver<Option<moonshine_management::dto::ForegroundApplication>>,
+	tokio::sync::watch::Receiver<Option<crate::session::status::ForegroundApplication>>,
 ) {
 	let stop = async_shutdown::ShutdownManager::new();
 	let (foreground_tx, foreground) = tokio::sync::watch::channel(None);

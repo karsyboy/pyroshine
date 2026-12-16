@@ -833,7 +833,9 @@ async fn rtsp_encryption_policy_matches_corever_at_http_boundary() {
 		server.encryption_policy = EncryptionPolicy::new(0, mode);
 		let params = launch_params(&[("corever", corever)]);
 		assert_eq!(
-			server.rtsp_encryption(&params, peer).map_err(|(code, _)| code),
+			server
+				.rtsp_encryption(&params, peer)
+				.map_err(|(code, _)| code),
 			expected
 		);
 	}
@@ -1521,7 +1523,7 @@ async fn serverinfo_advertises_integration_versions() {
 /// reports about it, and only while a Steam game's session is live.
 #[tokio::test]
 async fn serverinfo_reports_steam_game_state_with_the_running_game() {
-	use moonshine_management::dto::{SteamGameDetails, SteamGameState};
+	use crate::session::steam_game::{SteamGame, SteamGameState};
 	let Fixture { server, .. } = fixture(true, WebLimits::default());
 	let (_, idle) = http(&server, REMOTE, get("/serverinfo", "192.168.1.10")).await;
 	assert!(!idle.contains("PyroshineGameState"), "{idle}");
@@ -1561,10 +1563,10 @@ async fn serverinfo_reports_steam_game_state_with_the_running_game() {
 		(SteamGameState::Updating, "updating"),
 		(SteamGameState::Running, "running"),
 	] {
-		steam.send_replace(Some(SteamGameDetails {
+		steam.send_replace(Some(SteamGame {
 			app_id: 892970,
 			state,
-			since_ms: 1,
+			since: std::time::SystemTime::UNIX_EPOCH,
 		}));
 		let (_, body) = http(&server, REMOTE, get("/serverinfo", "192.168.1.10")).await;
 		assert_eq!(xml_value(&body, "PyroshineGameState"), text);
