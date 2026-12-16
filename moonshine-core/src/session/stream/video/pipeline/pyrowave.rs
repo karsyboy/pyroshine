@@ -34,7 +34,9 @@ use crate::session::stream::video::rate::{PendingRate, RateState};
 use crate::session::stream::video::transport::fec::{EncoderBudget, FecController};
 use crate::session::stream::video::transport::gso_socket::duration_micros_u64;
 use crate::session::stream::video::transport::link_budget::fec_ceiling;
-use crate::session::stream::video::transport::packetizer::{FrameType, Packetizer, prepare_pyrowave_mapped};
+use crate::session::stream::video::transport::packetizer::{
+	FecWarnings, FrameInfo, FrameType, Packetizer, PyroWaveFraming, prepare_pyrowave_mapped,
+};
 use crate::session::stream::video::transport::rtp_clock::RtpClock;
 use crate::session::stream::video::transport::shard_batch::{
 	FrameCredits, PyroWaveCompletion, QueueDepth, ShardBufferPool,
@@ -59,7 +61,7 @@ struct FramePreparer<'a> {
 	frame_number: u32,
 	sequence_number: u32,
 	rtp_clock: RtpClock,
-	last_fec_warning: Option<Instant>,
+	fec_warnings: FecWarnings,
 }
 
 /// When a frame was captured and when its content became current. A replay has
@@ -109,24 +111,30 @@ impl FramePreparer<'_> {
 			PyroWavePayload::Browser(mapped.to_vec())
 		} else {
 			let ctx = self.ctx;
+			let framing = PyroWaveFraming {
+				dialect: ctx.pyrowave_dialect,
+				fec_layout: ctx.fec_layout,
+				encrypt: ctx.encrypt_video,
+			};
+			let frame = FrameInfo {
+				// Every PyroWave frame is intra-coded.
+				frame_type: FrameType::Key,
+				frame_number,
+				rtp_timestamp,
+				processing_latency: latency,
+				packet_size: ctx.packet_size,
+				fec_percentage: fec.percentage(),
+				minimum_fec_packets: fec.minimum_packets(ctx.minimum_fec_packets),
+			};
 			let prepared = prepare_pyrowave_mapped(
 				mapped,
+				framing,
+				frame,
 				&self.shard_pool,
-				ctx.pyrowave_dialect,
-				ctx.fec_layout,
-				ctx.encrypt_video,
-				// Every PyroWave frame is intra-coded.
-				FrameType::Key,
-				ctx.packet_size,
-				fec.minimum_packets(ctx.minimum_fec_packets),
-				fec.percentage(),
-				frame_number,
 				&mut self.sequence_number,
-				rtp_timestamp,
-				latency,
-				&mut self.last_fec_warning,
+				&mut self.fec_warnings,
 			)
-			.map_err(|()| "failed to packetize PyroWave frame")?;
+			.map_err(|error| format!("failed to packetize PyroWave frame: {error}"))?;
 			PyroWavePayload::Packets(prepared)
 		};
 		let encoded_at = Instant::now();
@@ -353,7 +361,6 @@ impl<'a> PyroWaveEpoch<'a> {
 		let overlays = OverlaySupport::declare(&io.frames, OverlayCaps::PIXELS.union(OverlayCaps::DMABUF));
 		let mut packetizer =
 			Packetizer::new(ctx.encrypt_video, pipeline.keys_rx.clone()).with_fec_pool(pipeline.fec_pool.clone());
-		packetizer.set_pyrowave_dialect(ctx.pyrowave_dialect);
 		packetizer.set_fec_layout(ctx.fec_layout);
 		let shard_pool = packetizer.shard_pool();
 		// Ignore any FEC report carried over from a previous pipeline or epoch.
@@ -399,7 +406,7 @@ impl<'a> PyroWaveEpoch<'a> {
 				frame_number: 0,
 				sequence_number: 0,
 				rtp_clock: RtpClock::new(),
-				last_fec_warning: None,
+				fec_warnings: FecWarnings::default(),
 			},
 			credits,
 			waits: CreditWaits::default(),

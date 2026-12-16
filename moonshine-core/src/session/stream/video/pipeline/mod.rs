@@ -52,7 +52,7 @@ use crate::session::lifecycle::{StartWaiter, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::MediaDemand;
 use crate::session::stream::video::transport::VideoPacketMessage;
-use crate::session::stream::video::transport::packetizer::fec_thread_pool;
+use crate::session::stream::video::transport::fec_pool::fec_thread_pool;
 use crate::session::stream::video::{FrameStats, VideoCodec, VideoStreamConfig, VideoStreamContext};
 use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 

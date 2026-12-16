@@ -17,7 +17,7 @@ use crate::session::stream::video::pipeline::{hdr_sei, padding};
 use crate::session::stream::video::transport::VideoPacketMessage;
 use crate::session::stream::video::transport::fec::{FecController, FrameFecStatus};
 use crate::session::stream::video::transport::link_budget::conventional_burst_bps;
-use crate::session::stream::video::transport::packetizer::{FrameType, Packetizer};
+use crate::session::stream::video::transport::packetizer::{FrameInfo, FrameType, Packetizer};
 use crate::session::stream::video::transport::rtp_clock::RtpClock;
 use crate::session::stream::video::transport::shard_batch::{BatchObserver, FrameCredits, NetworkCredit, QueueDepth};
 use std::ops::ControlFlow;
@@ -321,17 +321,18 @@ impl PacketConsumer {
 		let latency_100us = (latency.as_micros() / 100).min(u16::MAX as u128) as u16;
 		// Runs on the dedicated `video-packetize` OS thread (see `ConsumerThread`),
 		// so packetizing directly never blocks a Tokio worker or triggers `block_in_place`.
-		let packetized = self.packetizer.packetize(
-			&packet.data,
+		let frame = FrameInfo {
 			frame_type,
-			self.outputs.context.packet_size,
-			self.fec.minimum_packets(self.outputs.context.minimum_fec_packets),
-			self.fec.percentage(),
-			self.frame_number,
-			&mut self.sequence_number,
+			frame_number: self.frame_number,
 			rtp_timestamp,
-			latency_100us,
-		);
+			processing_latency: latency_100us,
+			packet_size: self.outputs.context.packet_size,
+			fec_percentage: self.fec.percentage(),
+			minimum_fec_packets: self.fec.minimum_packets(self.outputs.context.minimum_fec_packets),
+		};
+		let packetized = self
+			.packetizer
+			.packetize(&packet.data, frame, &mut self.sequence_number);
 		if let Some(pool) = &self.packet_buffers {
 			pool.recycle(packet.data);
 		}
@@ -339,15 +340,18 @@ impl PacketConsumer {
 		// sees a gap (the frame number was already consumed) and requests an IDR,
 		// which recovers the stream. A persistent failure (e.g. exhausted key
 		// nonces) escalates and stops the stream.
-		let Ok(mut shards) = packetized else {
-			self.frame_failed(&EncodeFailure::new(
-				EncodeStage::Packetize,
-				Recovery::DropFrame,
-				SourceAccess::Completed,
-				"failed to packetize encoded frame",
-			))?;
-			let _ = self.idr_tx.send(());
-			return Ok(NEXT);
+		let mut shards = match packetized {
+			Ok(shards) => shards,
+			Err(error) => {
+				self.frame_failed(&EncodeFailure::new(
+					EncodeStage::Packetize,
+					Recovery::DropFrame,
+					SourceAccess::Completed,
+					format!("failed to packetize encoded frame: {error}"),
+				))?;
+				let _ = self.idr_tx.send(());
+				return Ok(NEXT);
+			},
 		};
 		self.failures.record_success();
 		let packetized_at = Instant::now();

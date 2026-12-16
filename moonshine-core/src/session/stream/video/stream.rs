@@ -20,7 +20,7 @@ use super::config::VideoStreamConfig;
 use super::context::VideoStreamContext;
 use super::handle::VideoStreamHandle;
 use super::stats::FrameStats;
-use super::transport::{VideoPacketMessage, spawn_handle_video_packets};
+use super::transport::{PacketSender, VideoPacketMessage};
 use super::{diagnostics, rate};
 
 /// What a video stream reads from and reports to outside its own workers.
@@ -120,21 +120,20 @@ impl VideoStream {
 		// Spawn packet handler — registered now, gated behind the start latch.
 		let demand = MediaDemand::new();
 		let worker = WorkerGuard::register(&stop, SessionShutdownReason::VideoPacketHandlerStopped)?;
-		spawn_handle_video_packets(
-			packet_rx,
-			pause_rx,
+		PacketSender {
+			packets: packet_rx,
+			pauses: pause_rx,
 			socket,
-			authorization_rx.clone(),
+			authorization: authorization_rx.clone(),
 			generation,
-			demand.clone(),
-			start.waiter(),
-			stop.clone(),
-			worker,
+			demand: demand.clone(),
+			stop: stop.clone(),
 			pacing,
-			context.fps,
-			config.log_stats,
-			counters.clone(),
-		);
+			fps: context.fps,
+			log_stats: config.log_stats,
+			counters: counters.clone(),
+		}
+		.spawn(start.waiter(), worker);
 
 		// Spawn pipeline thread — registered now, gated behind the start latch.
 		VideoPipeline {

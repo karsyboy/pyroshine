@@ -8,6 +8,7 @@
 
 mod delivery;
 pub(crate) mod fec;
+pub(in crate::session::stream::video) mod fec_pool;
 pub(in crate::session::stream::video) mod gso_socket;
 pub(crate) mod link_budget;
 mod pacing_timer;
@@ -16,8 +17,8 @@ pub(in crate::session::stream::video) mod qdisc_stats;
 pub(in crate::session::stream::video) mod rtp_clock;
 pub(in crate::session::stream::video) mod shard_batch;
 
+pub(in crate::session::stream::video) use self::delivery::PacketSender;
 pub(in crate::session::stream) use self::delivery::VideoPacketMessage;
-pub(in crate::session::stream::video) use self::delivery::spawn_handle_video_packets;
 // The UDP bandwidth calibration probe (`crate::calibration`) reuses the
 // production sender so its datagrams leave with the stream's GSO cadence and pacing.
 pub(crate) use self::gso_socket::{FramePacing, UdpGsoSocket};

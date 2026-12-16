@@ -13,8 +13,8 @@ use super::config::VideoStreamConfig;
 use super::context::VideoStreamContext;
 use super::handle::VideoStreamHandle;
 use super::stream::VideoStream;
+use super::transport::PacketSender;
 use super::transport::VideoPacketMessage;
-use super::transport::spawn_handle_video_packets;
 use super::*;
 use crate::session::AuthorizationReceiver;
 use crate::session::authorization::MediaStream;
@@ -64,21 +64,20 @@ async fn pause_and_stop_interrupt_blocked_network_work_and_release_all_credits()
 		let (pause_tx, pause_rx) = watch::channel(0u64);
 		handle.pause_tx = pause_tx;
 		let (_authorization, authorization_rx) = test_authorization("127.0.0.1");
-		spawn_handle_video_packets(
-			rx,
-			pause_rx,
+		PacketSender {
+			packets: rx,
+			pauses: pause_rx,
 			socket,
-			authorization_rx,
-			AuthorizationGeneration::new(1),
-			MediaDemand::new(),
-			handle.start.waiter(),
-			stop.clone(),
-			worker(&stop),
-			None,
-			120,
-			false,
-			Default::default(),
-		);
+			authorization: authorization_rx,
+			generation: AuthorizationGeneration::new(1),
+			demand: MediaDemand::new(),
+			stop: stop.clone(),
+			pacing: None,
+			fps: 120,
+			log_stats: false,
+			counters: Default::default(),
+		}
+		.spawn(handle.start.waiter(), worker(&stop));
 		handle.trigger();
 		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		client.send_to(b"PING", server).await.unwrap();
@@ -166,21 +165,20 @@ async fn paced_sender(
 	let (pause_tx, pause_rx) = watch::channel(0u64);
 	handle.pause_tx = pause_tx;
 	let (_authorization, authorization_rx) = test_authorization("127.0.0.1");
-	spawn_handle_video_packets(
-		rx,
-		pause_rx,
+	PacketSender {
+		packets: rx,
+		pauses: pause_rx,
 		socket,
-		authorization_rx,
-		AuthorizationGeneration::new(1),
-		MediaDemand::new(),
-		handle.start.waiter(),
-		stop.clone(),
-		worker(stop),
-		Some(pacing),
-		120,
-		false,
-		Default::default(),
-	);
+		authorization: authorization_rx,
+		generation: AuthorizationGeneration::new(1),
+		demand: MediaDemand::new(),
+		stop: stop.clone(),
+		pacing: Some(pacing),
+		fps: 120,
+		log_stats: false,
+		counters: Default::default(),
+	}
+	.spawn(handle.start.waiter(), worker(stop));
 	handle.trigger();
 	let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 	client.send_to(b"PING", server).await.unwrap();
@@ -400,21 +398,20 @@ async fn encoded_frames_reach_only_the_current_started_browser_generation() {
 		.with_browser(Some(endpoint));
 	let (authorization_tx, authorization_rx) = watch::channel(browser);
 	let demand = MediaDemand::new();
-	spawn_handle_video_packets(
-		rx,
-		pause_rx,
+	PacketSender {
+		packets: rx,
+		pauses: pause_rx,
 		socket,
-		authorization_rx,
-		AuthorizationGeneration::new(1),
-		demand.clone(),
-		start.waiter(),
-		stop.clone(),
-		worker(&stop),
-		None,
-		60,
-		false,
-		Default::default(),
-	);
+		authorization: authorization_rx,
+		generation: AuthorizationGeneration::new(1),
+		demand: demand.clone(),
+		stop: stop.clone(),
+		pacing: None,
+		fps: 60,
+		log_stats: false,
+		counters: Default::default(),
+	}
+	.spawn(start.waiter(), worker(&stop));
 	let credits = std::sync::Arc::new(AtomicUsize::new(0));
 	let frame = |number: u32| {
 		credits.fetch_add(1, Ordering::AcqRel);
@@ -481,21 +478,20 @@ async fn queued_pause_notification_cannot_pause_the_following_epoch() {
 	let (tx, rx) = mpsc::channel(16);
 	let (pause_tx, pause_rx) = watch::channel(0u64);
 	let (_authorization, authorization_rx) = test_authorization("127.0.0.1");
-	spawn_handle_video_packets(
-		rx,
-		pause_rx,
+	PacketSender {
+		packets: rx,
+		pauses: pause_rx,
 		socket,
-		authorization_rx,
-		AuthorizationGeneration::new(1),
-		MediaDemand::new(),
-		start.waiter(),
-		stop.clone(),
-		worker(&stop),
-		None,
-		60,
-		false,
-		Default::default(),
-	);
+		authorization: authorization_rx,
+		generation: AuthorizationGeneration::new(1),
+		demand: MediaDemand::new(),
+		stop: stop.clone(),
+		pacing: None,
+		fps: 60,
+		log_stats: false,
+		counters: Default::default(),
+	}
+	.spawn(start.waiter(), worker(&stop));
 	let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 	start.open();
 	for _ in 0..32 {
@@ -544,26 +540,25 @@ async fn reconnect_ping_cannot_deliver_old_batches_before_epoch_activation() {
 	let (tx, rx) = mpsc::channel(16);
 	let (pause_tx, pause_rx) = watch::channel(0u64);
 	let (_authorization, authorization_rx) = test_authorization("127.0.0.1");
-	spawn_handle_video_packets(
-		rx,
-		pause_rx,
+	PacketSender {
+		packets: rx,
+		pauses: pause_rx,
 		socket,
-		authorization_rx,
-		AuthorizationGeneration::new(1),
-		MediaDemand::new(),
-		start.waiter(),
-		stop.clone(),
-		worker(&stop),
-		Some(FramePacing {
+		authorization: authorization_rx,
+		generation: AuthorizationGeneration::new(1),
+		demand: MediaDemand::new(),
+		stop: stop.clone(),
+		pacing: Some(FramePacing {
 			bitrate_bps: 650_000_000,
 			frame_interval: Duration::from_secs(1) / 120,
 			link_bps: 0,
 			burst_bps: 0,
 		}),
-		120,
-		false,
-		Default::default(),
-	);
+		fps: 120,
+		log_stats: false,
+		counters: Default::default(),
+	}
+	.spawn(start.waiter(), worker(&stop));
 	start.open();
 	let mut buf = [0u8; 64];
 	for codec in [VideoCodec::PyroWave, VideoCodec::Hevc, VideoCodec::PyroWave] {
@@ -636,21 +631,20 @@ async fn spawn_unstarted(
 	let id = SocketId::of(&socket);
 	let (tx, rx) = mpsc::channel(16);
 	let (_authorization, authorization_rx) = test_authorization("127.0.0.1");
-	spawn_handle_video_packets(
-		rx,
-		watch::channel(0u64).1,
+	PacketSender {
+		packets: rx,
+		pauses: watch::channel(0u64).1,
 		socket,
-		authorization_rx,
-		AuthorizationGeneration::new(1),
-		MediaDemand::new(),
-		start.waiter(),
-		stop.clone(),
-		worker(stop),
-		None,
-		60,
-		false,
-		Default::default(),
-	);
+		authorization: authorization_rx,
+		generation: AuthorizationGeneration::new(1),
+		demand: MediaDemand::new(),
+		stop: stop.clone(),
+		pacing: None,
+		fps: 60,
+		log_stats: false,
+		counters: Default::default(),
+	}
+	.spawn(start.waiter(), worker(stop));
 	(address, id, tx)
 }
 
@@ -869,21 +863,20 @@ async fn endpoint_discovery_is_bound_to_the_authorized_generation() {
 	let (tx, rx) = mpsc::channel(16);
 	let (authorization_tx, authorization_rx) = test_authorization("127.0.0.1");
 	authorization_tx.send_modify(crate::session::authorization::StreamAuthorization::require_session_id);
-	spawn_handle_video_packets(
-		rx,
-		watch::channel(0u64).1,
+	PacketSender {
+		packets: rx,
+		pauses: watch::channel(0u64).1,
 		socket,
-		authorization_rx,
-		AuthorizationGeneration::new(1),
-		MediaDemand::new(),
-		start.waiter(),
-		stop.clone(),
-		worker(&stop),
-		None,
-		60,
-		false,
-		Default::default(),
-	);
+		authorization: authorization_rx,
+		generation: AuthorizationGeneration::new(1),
+		demand: MediaDemand::new(),
+		stop: stop.clone(),
+		pacing: None,
+		fps: 60,
+		log_stats: false,
+		counters: Default::default(),
+	}
+	.spawn(start.waiter(), worker(&stop));
 	start.open();
 	let current = authorization_tx.borrow().clone();
 
@@ -965,21 +958,20 @@ async fn authorization_replacement_stops_old_endpoint_delivery() {
 	let (tx, rx) = mpsc::channel(16);
 	let (authorization_tx, authorization_rx) = test_authorization("127.0.0.1");
 	authorization_tx.send_modify(crate::session::authorization::StreamAuthorization::require_session_id);
-	spawn_handle_video_packets(
-		rx,
-		watch::channel(0u64).1,
+	PacketSender {
+		packets: rx,
+		pauses: watch::channel(0u64).1,
 		socket,
-		authorization_rx,
-		AuthorizationGeneration::new(1),
-		MediaDemand::new(),
-		start.waiter(),
-		stop.clone(),
-		worker(&stop),
-		None,
-		60,
-		false,
-		Default::default(),
-	);
+		authorization: authorization_rx,
+		generation: AuthorizationGeneration::new(1),
+		demand: MediaDemand::new(),
+		stop: stop.clone(),
+		pacing: None,
+		fps: 60,
+		log_stats: false,
+		counters: Default::default(),
+	}
+	.spawn(start.waiter(), worker(&stop));
 	start.open();
 	let old = authorization_tx.borrow().clone();
 	let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1055,21 +1047,20 @@ async fn authorization_replacement_interrupts_a_blocked_send() {
 	let start = StartLatch::new();
 	let (tx, rx) = mpsc::channel(16);
 	let (authorization_tx, authorization_rx) = test_authorization("127.0.0.1");
-	spawn_handle_video_packets(
-		rx,
-		watch::channel(0u64).1,
+	PacketSender {
+		packets: rx,
+		pauses: watch::channel(0u64).1,
 		socket,
-		authorization_rx,
-		AuthorizationGeneration::new(1),
-		MediaDemand::new(),
-		start.waiter(),
-		stop.clone(),
-		worker(&stop),
-		None,
-		120,
-		false,
-		Default::default(),
-	);
+		authorization: authorization_rx,
+		generation: AuthorizationGeneration::new(1),
+		demand: MediaDemand::new(),
+		stop: stop.clone(),
+		pacing: None,
+		fps: 120,
+		log_stats: false,
+		counters: Default::default(),
+	}
+	.spawn(start.waiter(), worker(&stop));
 	start.open();
 	let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 	client.send_to(b"PING", server).await.unwrap();
@@ -1125,21 +1116,20 @@ async fn resumed_media_waits_for_the_current_video_endpoint() {
 	let (pause_tx, pause_rx) = watch::channel(0u64);
 	let (_authorization, authorization_rx) = test_authorization("127.0.0.1");
 	let demand = MediaDemand::new();
-	spawn_handle_video_packets(
-		rx,
-		pause_rx,
+	PacketSender {
+		packets: rx,
+		pauses: pause_rx,
 		socket,
-		authorization_rx,
-		AuthorizationGeneration::new(1),
-		demand.clone(),
-		start.waiter(),
-		stop.clone(),
-		worker(&stop),
-		None,
-		60,
-		false,
-		Default::default(),
-	);
+		authorization: authorization_rx,
+		generation: AuthorizationGeneration::new(1),
+		demand: demand.clone(),
+		stop: stop.clone(),
+		pacing: None,
+		fps: 60,
+		log_stats: false,
+		counters: Default::default(),
+	}
+	.spawn(start.waiter(), worker(&stop));
 	start.open();
 	let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 	let wait_for_demand = |wanted| {
@@ -1215,21 +1205,20 @@ async fn pause_is_acknowledged_before_start() {
 	let (pause_tx, pause_rx) = watch::channel(0u64);
 	handle.pause_tx = pause_tx;
 	let (_authorization, authorization_rx) = test_authorization("127.0.0.1");
-	spawn_handle_video_packets(
-		rx,
-		pause_rx,
+	PacketSender {
+		packets: rx,
+		pauses: pause_rx,
 		socket,
-		authorization_rx,
-		AuthorizationGeneration::new(1),
-		MediaDemand::new(),
-		handle.start.waiter(),
-		stop.clone(),
-		worker(&stop),
-		None,
-		60,
-		false,
-		Default::default(),
-	);
+		authorization: authorization_rx,
+		generation: AuthorizationGeneration::new(1),
+		demand: MediaDemand::new(),
+		stop: stop.clone(),
+		pacing: None,
+		fps: 60,
+		log_stats: false,
+		counters: Default::default(),
+	}
+	.spawn(handle.start.waiter(), worker(&stop));
 	let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 	client.send_to(b"PING", server).await.unwrap();
 	let paused = tokio::time::timeout(Duration::from_secs(5), handle.pause_for_reconfigure()).await;

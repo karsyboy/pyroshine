@@ -434,13 +434,12 @@ presentation. CPU-only packetization cost per layout and bitrate:
 cargo test --release -p moonshine-core pyrowave_high_bitrate_packetizer_measurements -- --ignored --nocapture
 ```
 
-## Transport measurement scripts
+## Transport measurements
 
-`scripts/transport_measurements.py` prepares a baseline-revision measurement
-harness for the packetizer and compares whole-batch fingerprints as well as
-per-trial allocations and timing. Run measurements without concurrent
-compilation, keep the governor and diagnostics unchanged, and retain outliers.
-The pipeline benchmark keeps a live UDP drain but does not decode video.
+`transport_packetizer_measurements` (an ignored test, run like the one above)
+prints time, allocations and a whole-batch fingerprint per frame size, FEC and
+encryption setting. Run measurements without concurrent compilation, keep the
+governor and diagnostics unchanged, and retain outliers.
 
 The GPU A/B helper `scripts/transport_gpu_measurements.py` records the exact argv,
 process CPU/RSS and system-wide GPU busy samples alongside each log. It refuses

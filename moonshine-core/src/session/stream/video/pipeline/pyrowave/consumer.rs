@@ -156,7 +156,7 @@ impl PacketConsumer {
 		let mut shards = self
 			.packetizer
 			.finish_prepared(prepared)
-			.map_err(|()| "failed to packetize PyroWave frame".to_string())?;
+			.map_err(|error| format!("failed to packetize PyroWave frame: {error}"))?;
 		shards.set_pacing_origin(source.pacing_origin);
 		let packet_count = shards.shard_count();
 		let packetized = Instant::now();

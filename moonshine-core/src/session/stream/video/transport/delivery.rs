@@ -1,23 +1,27 @@
 //! The packet sender: serves epoch commands, discovers the client's endpoint and
 //! paces each frame to it.
 
+use std::future::Future;
+use std::net::SocketAddr;
+use std::ops::ControlFlow;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_shutdown::ShutdownManager;
+use tokio::sync::{mpsc, watch};
+
+use super::gso_socket::{FramePacing, SendStats, UdpGsoSocket, duration_micros_u64};
+use super::shard_batch::{CompletionDisposition, ShardBatch};
 use crate::session::AuthorizationReceiver;
-use crate::session::authorization::MediaStream;
+use crate::session::authorization::{MediaStream, StreamAuthorization};
+use crate::session::browser::EncodedFrame;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::{StartWaiter, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
-use crate::session::stream::MediaDemand;
-use async_shutdown::ShutdownManager;
-use tokio::sync::{mpsc, watch};
-// The UDP bandwidth calibration probe (`crate::calibration`) reuses the
-// production sender so its datagrams leave with the stream's GSO cadence and pacing.
-use super::gso_socket::duration_micros_u64;
-use super::gso_socket::{FramePacing, UdpGsoSocket};
-use super::shard_batch::ShardBatch;
-
-use super::{gso_socket, shard_batch};
+use crate::session::stream::counters::StreamCounters;
 use crate::session::stream::video::context::VideoStreamContext;
-use crate::session::stream::video::diagnostics;
+use crate::session::stream::video::diagnostics::{EgressQueueDrops, TransportWindow};
+use crate::session::stream::{MediaDemand, qos};
 
 // Almost every message on this small bounded channel is `Batch(ShardBatch)`;
 // keep it unboxed so video frames avoid a per-frame heap allocation.
@@ -33,7 +37,7 @@ pub(in crate::session::stream) enum VideoPacketMessage {
 		ready: tokio::sync::oneshot::Sender<()>,
 	},
 	/// An encoded frame for a browser's generation (see `session::browser`).
-	Encoded(crate::session::browser::EncodedFrame),
+	Encoded(EncodedFrame),
 	/// A live bitrate update, ordered before the first batch encoded with it:
 	/// frames are paced over their bytes at the bitrate (and conventional burst
 	/// ceiling) they were encoded for. The next `BeginEpoch` restores the
@@ -44,8 +48,7 @@ pub(in crate::session::stream) enum VideoPacketMessage {
 	},
 }
 
-/// `worker` was registered by the caller before spawning, so a stop before
-/// `StartB` still waits for this task to drop its socket.
+/// Sends a stream's frames to its client, on a task or thread of its own.
 ///
 /// Delivery is bound to one authorization generation: the epoch the last
 /// `BeginEpoch` (or the initial start) activated. A batch is sent only after
@@ -54,368 +57,407 @@ pub(in crate::session::stream) enum VideoPacketMessage {
 /// client at once, including a paced send in progress; datagrams already
 /// handed to the kernel cannot be recalled. Pause/epoch commands and endpoint
 /// discovery are served before `StartB` so a reconnect never waits on it.
-#[allow(clippy::too_many_arguments)]
-pub(in crate::session::stream::video) fn spawn_handle_video_packets(
-	packet_rx: mpsc::Receiver<VideoPacketMessage>,
-	mut pause_rx: watch::Receiver<u64>,
-	socket: UdpGsoSocket,
-	mut authorization: AuthorizationReceiver,
-	initial_generation: AuthorizationGeneration,
-	demand: MediaDemand,
-	start: StartWaiter,
-	stop_session_manager: ShutdownManager<SessionShutdownReason>,
-	worker: WorkerGuard,
-	mut pacing: Option<FramePacing>,
-	mut fps: u32,
-	log_stats: bool,
-	counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
-) {
-	// An activated epoch is not yet deliverable until StartB and the current
-	// client's PING. In particular, do not discard the only recovery frame of
-	// an idle desktop while its endpoint is still being discovered.
-	demand.set(false);
-	let handle = tokio::runtime::Handle::current();
-	let use_dedicated_thread = handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread;
-	let mut socket = socket;
-	if use_dedicated_thread {
-		socket.set_direct_pacing(true);
-	}
-	let run = async move {
-		// Declared first so it is released after the socket and channel below.
-		let _worker = worker;
-		let mut socket = socket;
-		let mut packet_rx = packet_rx;
-		if stop_session_manager.is_shutdown_triggered() {
-			tracing::debug!("Video packet handler stopped before start signal.");
+pub(in crate::session::stream::video) struct PacketSender {
+	pub(in crate::session::stream::video) packets: mpsc::Receiver<VideoPacketMessage>,
+	/// Urgent pauses, which overtake the packets still queued.
+	pub(in crate::session::stream::video) pauses: watch::Receiver<u64>,
+	pub(in crate::session::stream::video) socket: UdpGsoSocket,
+	pub(in crate::session::stream::video) authorization: AuthorizationReceiver,
+	/// The generation of the active epoch.
+	pub(in crate::session::stream::video) generation: AuthorizationGeneration,
+	/// Whether frames would reach a client.
+	pub(in crate::session::stream::video) demand: MediaDemand,
+	pub(in crate::session::stream::video) stop: ShutdownManager<SessionShutdownReason>,
+	pub(in crate::session::stream::video) pacing: Option<FramePacing>,
+	pub(in crate::session::stream::video) fps: u32,
+	pub(in crate::session::stream::video) log_stats: bool,
+	pub(in crate::session::stream::video) counters: Arc<StreamCounters>,
+}
+
+impl PacketSender {
+	/// `worker` was registered by the caller, so a stop before `StartB` still
+	/// waits for the sender to drop its socket.
+	pub(in crate::session::stream::video) fn spawn(mut self, start: StartWaiter, worker: WorkerGuard) {
+		// An activated epoch is not yet deliverable until StartB and the current
+		// client's PING. In particular, do not discard the only recovery frame of
+		// an idle desktop while its endpoint is still being discovered.
+		self.demand.set(false);
+		let runtime = tokio::runtime::Handle::current();
+		let dedicated_thread = runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread;
+		if dedicated_thread {
+			self.socket.set_direct_pacing(true);
+		}
+		let run = async move {
+			// Released after the sender dropped its socket and channel.
+			let _worker = worker;
+			Delivery::new(self).run(start).await;
+		};
+		if !dedicated_thread {
+			tokio::spawn(run);
 			return;
 		}
-		let start = start.wait(&stop_session_manager);
-		tokio::pin!(start);
-		let mut started = false;
-
-		let mut buf = [0; 1024];
-		// The discovered endpoint and the generation that discovered it.
-		let mut client_address: Option<(AuthorizationGeneration, std::net::SocketAddr)> = None;
-		let mut paused = false;
-		let mut active_generation = initial_generation;
-		// Rate-limits the GSO-fallback warning.
-		let mut last_send_warn: Option<std::time::Instant> = None;
-		let mut transport_window = diagnostics::TransportWindow::new(log_stats);
-		let mut egress_queue_drops = diagnostics::EgressQueueDrops::new();
-
-		while !stop_session_manager.is_shutdown_triggered() {
-			let mut delivery_changed = false;
-			tokio::select! {
-				result = &mut start, if !started => {
-					if result.is_err() {
-						tracing::debug!("Video packet handler stopped before start signal.");
-						break;
-					}
-					started = true;
-					delivery_changed = true;
-				},
-				Ok(()) = pause_rx.changed() => {
-					if !paused { client_address = None; }
-					paused = true;
-					demand.set(false);
-				},
-				message = stop_session_manager.wrap_cancel(packet_rx.recv()) => {
-					match message {
-						Ok(Some(VideoPacketMessage::Pause(ready))) => {
-							// The FIFO barrier can win before changed(). Consume
-							// its urgent notification before acknowledging; otherwise
-							// that old notification could pause the next BeginEpoch.
-							pause_rx.borrow_and_update();
-							if !paused {
-								client_address = None;
-							}
-							// PING may discover the next endpoint, but only an ordered
-							// BeginEpoch from the producer can enable delivery again.
-							paused = true;
-							demand.set(false);
-							let _ = ready.send(());
-						},
-						Ok(Some(VideoPacketMessage::BeginEpoch { context, generation, ready })) => {
-							pacing = context.frame_pacing();
-							fps = context.fps;
-							active_generation = generation;
-							paused = false;
-							delivery_changed = true;
-							crate::session::stream::qos::apply(
-								&socket,
-								crate::session::stream::qos::MediaClass::Video,
-								context.qos,
-							);
-							let _ = ready.send(());
-						},
-						Ok(Some(VideoPacketMessage::Encoded(frame))) => {
-							// The frame's credit is released when it is sent or dropped here.
-							let browser = {
-								let current = authorization.borrow();
-								(started && !paused && current.generation() == active_generation)
-									.then(|| current.browser().cloned())
-									.flatten()
-							};
-							let Some(browser) = browser else {
-								continue;
-							};
-							let result = {
-								let send = stop_session_manager.wrap_cancel(browser.send_video(frame));
-								tokio::pin!(send);
-								loop {
-									tokio::select! {
-										biased;
-										Ok(()) = pause_rx.changed() => {
-											paused = true;
-											client_address = None;
-											break None;
-										},
-										Ok(()) = authorization.changed() => {
-											if authorization.borrow_and_update().generation() != active_generation {
-												break None;
-											}
-										},
-										result = &mut send => break Some(result),
-									}
-								}
-							};
-							if matches!(result, Some(Err(_))) {
-								break;
-							}
-							delivery_changed = true;
-						},
-						Ok(Some(VideoPacketMessage::PacingBitrate { bitrate_bps, burst_bps })) => {
-							if let Some(pacing) = pacing.as_mut() {
-								pacing.bitrate_bps = bitrate_bps;
-								if let Some(burst_bps) = burst_bps {
-									pacing.burst_bps = burst_bps;
-								}
-							}
-						},
-						Ok(Some(VideoPacketMessage::Batch(mut batch))) => {
-							let current = authorization.borrow().generation();
-							if let Some(addr) = deliverable(client_address, started && !paused, active_generation, current) {
-								if batch.shard_count() == 0 {
-									continue;
-								}
-
-								batch.mark_send_started();
-								// Sends are wrapped in wrap_cancel so a socket that
-								// stops draining cannot block session shutdown. A pause
-								// or a replaced authorization stops the remaining shards.
-								let pause_check = pause_rx.clone();
-								let mut auth_check = authorization.clone();
-								let auth_ok = auth_check.borrow_and_update().generation() == active_generation;
-								let stop_ref = &stop_session_manager;
-								let interrupted = {
-									let send = stop_session_manager.wrap_cancel(socket.send_batch_interruptible(
-										&mut batch,
-										addr,
-										pacing,
-										move || {
-											!auth_ok
-												|| stop_ref.is_shutdown_triggered()
-												|| pause_check.has_changed().unwrap_or(false)
-												|| (auth_check.has_changed().unwrap_or(false)
-													&& auth_check.borrow().generation() != active_generation)
-										},
-									));
-									tokio::pin!(send);
-									loop {
-										tokio::select! {
-											biased;
-											Ok(()) = pause_rx.changed() => {
-												paused = true;
-												demand.set(false);
-												client_address = None;
-												break None;
-											},
-											Ok(()) = authorization.changed() => {
-												if authorization.borrow_and_update().generation() != active_generation {
-													demand.set(false);
-													break None;
-												}
-											},
-											result = &mut send => break Some(result),
-										}
-									}
-								};
-								let result = match interrupted {
-									None => {
-										let completion = batch.finish(shard_batch::CompletionDisposition::Discarded);
-										transport_window.record(&gso_socket::SendStats::released(completion), packet_rx.len());
-										continue;
-									},
-									Some(Ok(None)) => {
-										if stop_session_manager.is_shutdown_triggered() {
-											let completion = batch.finish(shard_batch::CompletionDisposition::Cancelled);
-											transport_window.record(&gso_socket::SendStats::released(completion), packet_rx.len());
-											break;
-										}
-										if pause_rx.has_changed().unwrap_or(false) {
-											pause_rx.borrow_and_update();
-											paused = true;
-											demand.set(false);
-											client_address = None;
-										} else if authorization.borrow_and_update().generation() != active_generation {
-											demand.set(false);
-										}
-										let completion = batch.finish(shard_batch::CompletionDisposition::Discarded);
-										transport_window.record(&gso_socket::SendStats::released(completion), packet_rx.len());
-										continue;
-									},
-									Some(Ok(Some(send_stats))) => Ok(send_stats),
-									Some(Err(cancelled)) => Err(cancelled),
-								};
-								match result
-								{
-									Ok(send_stats) => {
-										transport_window.record(&send_stats, packet_rx.len());
-										counters.record_socket_waits(send_stats.would_block_events, send_stats.writable_wait);
-										counters.record_host_queue_drops(
-											egress_queue_drops.poll(addr.ip(), pacing.map_or(0, |pacing| pacing.link_bps)),
-										);
-										if (send_stats.fallback_chunks > 0 || send_stats.outcome.failed_datagrams > 0)
-											&& last_send_warn
-												.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1))
-										{
-											tracing::warn!(
-												last_error = ?send_stats.outcome.last_error,
-												"Video transport: {} fallback chunks, {} failed datagrams",
-												send_stats.fallback_chunks, send_stats.outcome.failed_datagrams
-											);
-											last_send_warn = Some(std::time::Instant::now());
-										}
-										if tracing::enabled!(tracing::Level::TRACE) {
-											let effective_wire_bitrate = if send_stats.elapsed.is_zero() {
-												0
-											} else {
-												(u128::from(send_stats.wire_bytes)
-													.saturating_mul(8)
-													.saturating_mul(1_000_000)
-													/ send_stats.elapsed.as_micros().max(1))
-													.min(u128::from(u64::MAX)) as u64
-											};
-											tracing::trace!(
-												frame_number = batch.frame_number(),
-												fps,
-												shard_size = batch.shard_size(),
-												encoded_bytes = batch.encoded_size(),
-												wire_bytes = send_stats.wire_bytes,
-												data_shards = batch.data_shards(),
-												parity_shards = batch.parity_shards(),
-												total_shards = batch.shard_count(),
-												fec_blocks = batch.fec_blocks(),
-												gso_segments_per_send = send_stats.gso_segments_per_send,
-												gso_sends = send_stats.gso_sends,
-												final_chunk_segments = send_stats.final_chunk_segments,
-												final_chunk_bytes = send_stats.final_chunk_bytes,
-												per_shard_sends = send_stats.per_shard_sends,
-												would_block_events = send_stats.would_block_events,
-												gso_fallback_chunks = send_stats.fallback_chunks,
-												send_us = duration_micros_u64(send_stats.elapsed),
-												pacing_window_us = duration_micros_u64(send_stats.pacing_duration),
-												scheduled_pacing_us = duration_micros_u64(send_stats.scheduled_pacing_duration),
-												initial_pacing_lateness_us = duration_micros_u64(send_stats.initial_pacing_lateness),
-												max_pacing_lateness_us = duration_micros_u64(send_stats.max_pacing_lateness),
-												pacing_rebased = send_stats.pacing_rebased,
-												backpressure_rebases = send_stats.backpressure_rebases,
-												effective_wire_bitrate,
-												"Video frame transport"
-											);
-										}
-									},
-									Err(_) => {
-										let completion = batch.finish(shard_batch::CompletionDisposition::Cancelled);
-										transport_window.record(&gso_socket::SendStats::released(completion), packet_rx.len());
-										break;
-									},
-								}
-							}
-							let current = authorization.borrow().generation();
-							if deliverable(client_address, started && !paused, active_generation, current).is_some() {
-								batch.notify_sent();
-							} else {
-								let completion = batch.finish(shard_batch::CompletionDisposition::Discarded);
-								transport_window.record(&gso_socket::SendStats::released(completion), packet_rx.len());
-							}
-						},
-						Ok(None) => {
-							tracing::debug!("Video packet channel closed.");
-							break;
-						},
-						Err(_) => break,
-					}
-				},
-
-				Ok(()) = authorization.changed() => {
-					authorization.borrow_and_update();
-					delivery_changed = true;
-				},
-				message = stop_session_manager.wrap_cancel(socket.recv_from(&mut buf)) => {
-					let (len, address) = match message {
-						Ok(Ok((len, address))) => (len, address),
-						Ok(Err(e)) => {
-							tracing::warn!("Failed to receive message: {e}");
-							break;
-						},
-						Err(_) => break,
-					};
-
-					// Only the current launch/resume generation may (re)discover the
-					// destination; the source port may change (NAT, client sockets).
-					if authorization.borrow().admits_media_ping(MediaStream::Video, address, &buf[..len]) {
-						tracing::trace!("Received video stream PING message from {address}.");
-						client_address = Some((authorization.borrow().generation(), address));
-						delivery_changed = true;
-					} else {
-						tracing::debug!(%address, len, "Ignoring unauthorized video endpoint discovery datagram");
-					}
-				},
-			}
-			if delivery_changed {
-				let current = authorization.borrow();
-				demand.set(
-					deliverable(
-						client_address,
-						started && !paused,
-						active_generation,
-						current.generation(),
-					)
-					.is_some()
-						|| browser_deliverable(started && !paused, active_generation, &current),
-				);
-			}
-		}
-
-		tracing::debug!("Video packet stream stopped.");
-	};
-	if use_dedicated_thread {
 		// A dedicated thread paces with `clock_nanosleep`, so ~2,000 Hz GSO
 		// pacing never churns Tokio's reactor or occupies a worker. Its worker
 		// guard tracks its lifetime; if the thread cannot start, dropping the
 		// guard stops the session.
-		let runtime = handle.clone();
-		if let Err(e) = std::thread::Builder::new()
+		let spawned = std::thread::Builder::new()
 			.name("video-tx".to_string())
-			.spawn(move || runtime.block_on(run))
-		{
+			.spawn(move || runtime.block_on(run));
+		if let Err(e) = spawned {
 			tracing::error!("Failed to start the video-tx thread: {e}");
 		}
-	} else {
-		tokio::spawn(run);
 	}
+}
+
+/// Why a send ended early.
+enum Interruption {
+	Paused,
+	/// Another client, or another epoch of it, is authorized now.
+	Replaced,
+}
+
+/// Wait for `send` unless delivery is paused or `generation` loses its
+/// authorization first.
+async fn while_authorized<T>(
+	pauses: &mut watch::Receiver<u64>,
+	authorization: &mut AuthorizationReceiver,
+	generation: AuthorizationGeneration,
+	send: impl Future<Output = T>,
+) -> Result<T, Interruption> {
+	tokio::pin!(send);
+	loop {
+		tokio::select! {
+			biased;
+			Ok(()) = pauses.changed() => return Err(Interruption::Paused),
+			Ok(()) = authorization.changed() => {
+				if authorization.borrow_and_update().generation() != generation {
+					return Err(Interruption::Replaced);
+				}
+			},
+			result = &mut send => return Ok(result),
+		}
+	}
+}
+
+/// The sender's loop and what it knows about the client.
+struct Delivery {
+	sender: PacketSender,
+	started: bool,
+	paused: bool,
+	/// The discovered endpoint and the generation that discovered it.
+	endpoint: Option<(AuthorizationGeneration, SocketAddr)>,
+	window: TransportWindow,
+	queue_drops: EgressQueueDrops,
+	/// Rate-limits the GSO-fallback warning.
+	last_send_warning: Option<Instant>,
+}
+
+impl Delivery {
+	fn new(sender: PacketSender) -> Self {
+		Self {
+			started: false,
+			paused: false,
+			endpoint: None,
+			window: TransportWindow::new(sender.log_stats),
+			queue_drops: EgressQueueDrops::new(),
+			last_send_warning: None,
+			sender,
+		}
+	}
+
+	async fn run(mut self, start: StartWaiter) {
+		let stop = self.sender.stop.clone();
+		if stop.is_shutdown_triggered() {
+			tracing::debug!("Video packet handler stopped before start signal.");
+			return;
+		}
+		let start = start.wait(&stop);
+		tokio::pin!(start);
+		let mut ping = [0; 1024];
+		while !stop.is_shutdown_triggered() {
+			let sender = &mut self.sender;
+			let flow = tokio::select! {
+				result = &mut start, if !self.started => {
+					self.started = result.is_ok();
+					if !self.started {
+						tracing::debug!("Video packet handler stopped before start signal.");
+						break;
+					}
+					ControlFlow::Continue(())
+				},
+				Ok(()) = sender.pauses.changed() => {
+					self.pause();
+					ControlFlow::Continue(())
+				},
+				message = stop.wrap_cancel(sender.packets.recv()) => match message {
+					Ok(Some(message)) => self.handle(message).await,
+					Ok(None) => {
+						tracing::debug!("Video packet channel closed.");
+						break;
+					},
+					Err(_) => break,
+				},
+				Ok(()) = sender.authorization.changed() => {
+					sender.authorization.borrow_and_update();
+					ControlFlow::Continue(())
+				},
+				received = stop.wrap_cancel(sender.socket.recv_from(&mut ping)) => match received {
+					Ok(Ok((len, address))) => {
+						self.discover(address, &ping[..len]);
+						ControlFlow::Continue(())
+					},
+					Ok(Err(e)) => {
+						tracing::warn!("Failed to receive message: {e}");
+						break;
+					},
+					Err(_) => break,
+				},
+			};
+			if flow.is_break() {
+				break;
+			}
+			self.update_demand();
+		}
+		tracing::debug!("Video packet stream stopped.");
+	}
+
+	/// A PING names the client's endpoint. Only the current launch/resume
+	/// generation may (re)discover the destination; the source port may change
+	/// (NAT, client sockets).
+	fn discover(&mut self, address: SocketAddr, datagram: &[u8]) {
+		let authorization = self.sender.authorization.borrow();
+		if authorization.admits_media_ping(MediaStream::Video, address, datagram) {
+			tracing::trace!("Received video stream PING message from {address}.");
+			self.endpoint = Some((authorization.generation(), address));
+		} else {
+			tracing::debug!(%address, len = datagram.len(), "Ignoring unauthorized video endpoint discovery datagram");
+		}
+	}
+
+	/// Stop delivery until the next `BeginEpoch`. A PING may discover the next
+	/// endpoint meanwhile, so a repeated pause does not forget it.
+	fn pause(&mut self) {
+		if !self.paused {
+			self.endpoint = None;
+		}
+		self.paused = true;
+		self.sender.demand.set(false);
+	}
+
+	fn enabled(&self) -> bool {
+		self.started && !self.paused
+	}
+
+	/// Where the active epoch's frames may be sent now.
+	fn deliverable(&self) -> Option<SocketAddr> {
+		let current = self.sender.authorization.borrow().generation();
+		deliverable(self.endpoint, self.enabled(), self.sender.generation, current)
+	}
+
+	fn update_demand(&self) {
+		let browser = {
+			let current = self.sender.authorization.borrow();
+			browser_deliverable(self.enabled(), self.sender.generation, &current)
+		};
+		self.sender.demand.set(browser || self.deliverable().is_some());
+	}
+
+	async fn handle(&mut self, message: VideoPacketMessage) -> ControlFlow<()> {
+		match message {
+			VideoPacketMessage::Batch(batch) => return self.send(batch).await,
+			VideoPacketMessage::Encoded(frame) => return self.send_to_browser(frame).await,
+			VideoPacketMessage::Pause(ready) => {
+				// The FIFO barrier can win before changed(). Consume
+				// its urgent notification before acknowledging; otherwise
+				// that old notification could pause the next BeginEpoch.
+				self.sender.pauses.borrow_and_update();
+				self.pause();
+				let _ = ready.send(());
+			},
+			VideoPacketMessage::BeginEpoch {
+				context,
+				generation,
+				ready,
+			} => {
+				self.sender.pacing = context.frame_pacing();
+				self.sender.fps = context.fps;
+				self.sender.generation = generation;
+				self.paused = false;
+				qos::apply(&self.sender.socket, qos::MediaClass::Video, context.qos);
+				let _ = ready.send(());
+			},
+			VideoPacketMessage::PacingBitrate { bitrate_bps, burst_bps } => {
+				if let Some(pacing) = self.sender.pacing.as_mut() {
+					pacing.bitrate_bps = bitrate_bps;
+					pacing.burst_bps = burst_bps.unwrap_or(pacing.burst_bps);
+				}
+			},
+		}
+		ControlFlow::Continue(())
+	}
+
+	/// The frame's credit is released when it is sent or dropped here.
+	async fn send_to_browser(&mut self, frame: EncodedFrame) -> ControlFlow<()> {
+		let enabled = self.enabled();
+		let sender = &mut self.sender;
+		let browser = {
+			let current = sender.authorization.borrow();
+			(enabled && current.generation() == sender.generation)
+				.then(|| current.browser().cloned())
+				.flatten()
+		};
+		let Some(browser) = browser else {
+			return ControlFlow::Continue(());
+		};
+		let send = sender.stop.wrap_cancel(browser.send_video(frame));
+		match while_authorized(&mut sender.pauses, &mut sender.authorization, sender.generation, send).await {
+			Ok(Err(_stopped)) => return ControlFlow::Break(()),
+			Err(Interruption::Paused) => self.pause(),
+			// A browser that has gone is noticed by `update_demand`.
+			Ok(Ok(_)) | Err(Interruption::Replaced) => {},
+		}
+		ControlFlow::Continue(())
+	}
+
+	async fn send(&mut self, mut batch: ShardBatch) -> ControlFlow<()> {
+		if let Some(address) = self.deliverable() {
+			if batch.shard_count() == 0 {
+				return ControlFlow::Continue(());
+			}
+			batch.mark_send_started();
+			let Some(stats) = self.transmit(&mut batch, address).await else {
+				if self.sender.stop.is_shutdown_triggered() {
+					self.release(batch, CompletionDisposition::Cancelled);
+					return ControlFlow::Break(());
+				}
+				self.release(batch, CompletionDisposition::Discarded);
+				return ControlFlow::Continue(());
+			};
+			self.record(&batch, address, &stats);
+		}
+		// A client replaced while its last shards left is not credited with them.
+		if self.deliverable().is_some() {
+			batch.notify_sent();
+		} else {
+			self.release(batch, CompletionDisposition::Discarded);
+		}
+		ControlFlow::Continue(())
+	}
+
+	/// Send a batch, or `None` if a pause, a replaced authorization or the
+	/// session's end stopped its remaining shards. A socket that stops draining
+	/// cannot block any of them.
+	async fn transmit(&mut self, batch: &mut ShardBatch, address: SocketAddr) -> Option<SendStats> {
+		let sender = &mut self.sender;
+		let generation = sender.generation;
+		let stop = &sender.stop;
+		// Checked between paced chunks, where the sender does not await.
+		let pauses = sender.pauses.clone();
+		let mut authorization = sender.authorization.clone();
+		let mut authorized = authorization.borrow_and_update().generation() == generation;
+		let should_stop = move || {
+			if authorization.has_changed().unwrap_or(false) {
+				authorized = authorization.borrow_and_update().generation() == generation;
+			}
+			!authorized || stop.is_shutdown_triggered() || pauses.has_changed().unwrap_or(false)
+		};
+		let send = stop.wrap_cancel(
+			sender
+				.socket
+				.send_batch_interruptible(batch, address, sender.pacing, should_stop),
+		);
+		let sent = while_authorized(&mut sender.pauses, &mut sender.authorization, generation, send).await;
+		match sent {
+			Ok(Ok(Some(stats))) => return Some(stats),
+			Err(Interruption::Paused) => self.pause(),
+			Ok(Ok(None)) if self.sender.pauses.has_changed().unwrap_or(false) => {
+				self.sender.pauses.borrow_and_update();
+				self.pause();
+			},
+			Ok(Ok(None) | Err(_)) | Err(Interruption::Replaced) => {},
+		}
+		None
+	}
+
+	/// Finish a batch that was not (completely) sent.
+	fn release(&mut self, mut batch: ShardBatch, disposition: CompletionDisposition) {
+		let completion = batch.finish(disposition);
+		self.window
+			.record(&SendStats::released(completion), self.sender.packets.len());
+	}
+
+	fn record(&mut self, batch: &ShardBatch, address: SocketAddr, stats: &SendStats) {
+		let sender = &self.sender;
+		self.window.record(stats, sender.packets.len());
+		sender
+			.counters
+			.record_socket_waits(stats.would_block_events, stats.writable_wait);
+		let link_bps = sender.pacing.map_or(0, |pacing| pacing.link_bps);
+		sender
+			.counters
+			.record_host_queue_drops(self.queue_drops.poll(address.ip(), link_bps));
+		let failed = stats.fallback_chunks > 0 || stats.outcome.failed_datagrams > 0;
+		if failed
+			&& self
+				.last_send_warning
+				.is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
+		{
+			tracing::warn!(
+				last_error = ?stats.outcome.last_error,
+				"Video transport: {} fallback chunks, {} failed datagrams",
+				stats.fallback_chunks,
+				stats.outcome.failed_datagrams
+			);
+			self.last_send_warning = Some(Instant::now());
+		}
+		if tracing::enabled!(tracing::Level::TRACE) {
+			trace_frame(batch, stats, sender.fps);
+		}
+	}
+}
+
+fn trace_frame(batch: &ShardBatch, stats: &SendStats, fps: u32) {
+	let effective_wire_bitrate = (u128::from(stats.wire_bytes) * 8_000_000)
+		.checked_div(stats.elapsed.as_micros())
+		.map_or(0, |bps| bps.min(u128::from(u64::MAX)) as u64);
+	tracing::trace!(
+		frame_number = batch.frame_number(),
+		fps,
+		shard_size = batch.shard_size(),
+		encoded_bytes = batch.encoded_size(),
+		wire_bytes = stats.wire_bytes,
+		data_shards = batch.data_shards(),
+		parity_shards = batch.parity_shards(),
+		total_shards = batch.shard_count(),
+		fec_blocks = batch.fec_blocks(),
+		gso_segments_per_send = stats.gso_segments_per_send,
+		gso_sends = stats.gso_sends,
+		final_chunk_segments = stats.final_chunk_segments,
+		final_chunk_bytes = stats.final_chunk_bytes,
+		per_shard_sends = stats.per_shard_sends,
+		would_block_events = stats.would_block_events,
+		gso_fallback_chunks = stats.fallback_chunks,
+		send_us = duration_micros_u64(stats.elapsed),
+		pacing_window_us = duration_micros_u64(stats.pacing_duration),
+		scheduled_pacing_us = duration_micros_u64(stats.scheduled_pacing_duration),
+		initial_pacing_lateness_us = duration_micros_u64(stats.initial_pacing_lateness),
+		max_pacing_lateness_us = duration_micros_u64(stats.max_pacing_lateness),
+		pacing_rebased = stats.pacing_rebased,
+		backpressure_rebases = stats.backpressure_rebases,
+		effective_wire_bitrate,
+		"Video frame transport"
+	);
 }
 
 /// The endpoint a batch may be sent to: only once started and not paused, only
 /// to the endpoint the active epoch's generation discovered, and only while
 /// that generation is the current authorization.
 fn deliverable(
-	client_address: Option<(AuthorizationGeneration, std::net::SocketAddr)>,
+	client_address: Option<(AuthorizationGeneration, SocketAddr)>,
 	enabled: bool,
 	active_generation: AuthorizationGeneration,
 	current_generation: AuthorizationGeneration,
-) -> Option<std::net::SocketAddr> {
+) -> Option<SocketAddr> {
 	client_address
 		.filter(|(discovered, _)| {
 			enabled && *discovered == active_generation && current_generation == active_generation
@@ -428,7 +470,7 @@ fn deliverable(
 fn browser_deliverable(
 	enabled: bool,
 	active_generation: AuthorizationGeneration,
-	current: &crate::session::authorization::StreamAuthorization,
+	current: &StreamAuthorization,
 ) -> bool {
 	enabled
 		&& current.generation() == active_generation

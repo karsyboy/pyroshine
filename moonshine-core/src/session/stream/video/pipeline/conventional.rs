@@ -174,9 +174,8 @@ impl<'a> ConventionalEpoch<'a> {
 	) -> Result<Self, LoopError> {
 		let ctx = &pipeline.context;
 		let config = &pipeline.config;
-		let mut packetizer =
+		let packetizer =
 			Packetizer::new(ctx.encrypt_video, pipeline.keys_rx.clone()).with_fec_pool(pipeline.fec_pool.clone());
-		packetizer.set_pyrowave_dialect(ctx.pyrowave_dialect);
 
 		// The encoder is asynchronous: each `encode()` returns a future that
 		// resolves with that frame's packet once the GPU finishes. We hand each

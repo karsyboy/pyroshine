@@ -122,8 +122,13 @@ pub fn record_client_follows_hdr_mode(
 	dialect.is_none() && adaptive_fec.is_none() && adaptive_bitrate.is_none()
 }
 
+/// Which packets of a flat record frame start at a record, and how many the
+/// coarse bands need: the reference for the packetizer, which finds both while it
+/// copies the mapped bitstream.
+///
 /// Nonary accepts unpadded and straddling records. Prefix completeness permits
 /// partial recovery; ordinary GameStream FEC and encryption remain unchanged.
+#[cfg(test)]
 pub(crate) fn record_boundaries(frame: &[u8], payload: usize, starts: &mut [bool]) -> Result<u16, ()> {
 	if frame.len() < 8 || payload < 16 {
 		return Err(());
