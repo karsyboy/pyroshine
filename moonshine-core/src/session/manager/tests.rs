@@ -1,0 +1,233 @@
+use super::*;
+use crate::session::manager::reconnect::ReconnectDecision;
+use crate::session::manager::reconnect::reconnect_decision;
+use crate::session::manager::state::PendingStreams;
+use crate::session::stream::audio::{AudioChannels, AudioConfig};
+use crate::session::stream::video::{BitDepth, ChromaFormat, ColorRange, NegotiatedVideoFormat, VideoCodec};
+
+fn video(codec: VideoCodec) -> VideoStreamContext {
+	VideoStreamContext {
+		pyrowave_dialect: None,
+		pyrowave_sdr_as_sdr: false,
+		fec_layout: Default::default(),
+		width: 1920,
+		height: 1080,
+		fps: 60,
+		packet_size: 1392,
+		bitrate: 20_000_000,
+		minimum_fec_packets: 2,
+		qos: true,
+		format: NegotiatedVideoFormat::sdr(codec, ChromaFormat::Yuv420, BitDepth::Eight, ColorRange::Limited),
+		max_reference_frames: 1,
+		encrypt_video: false,
+		link_mbps: 0,
+		client_link_mbps: 0,
+		pacing_link_mbps: 0,
+	}
+}
+
+fn audio() -> AudioStreamContext {
+	AudioStreamContext {
+		packet_duration_ms: 5,
+		qos: true,
+		audio_config: AudioConfig::from_channels(AudioChannels::Stereo, 0x3, true),
+		encrypt_audio: false,
+	}
+}
+
+fn assert_video_reconfigure(active: &VideoStreamContext, requested: &VideoStreamContext) {
+	assert!(matches!(
+		reconnect_decision(active, requested, &audio(), &audio()),
+		ReconnectDecision::Reconfigure {
+			audio_changed: false,
+			..
+		}
+	));
+}
+
+#[tokio::test]
+async fn stream_grants_are_bound_to_client_and_generation() {
+	let shutdown = ShutdownManager::new();
+	let manager = SessionManager::for_test(shutdown);
+	let client: IpAddr = "192.168.1.20".parse().unwrap();
+	assert!(manager.authorize_stream(client).await.is_none(), "no launch yet");
+
+	let first = manager.authorize_client_for_test(client).await;
+	let mapped: IpAddr = "::ffff:192.168.1.20".parse().unwrap();
+	assert_eq!(manager.authorize_stream(mapped).await, Some(first.clone()));
+	assert!(
+		manager
+			.authorize_stream("192.168.1.21".parse().unwrap())
+			.await
+			.is_none()
+	);
+
+	// A resume (new generation) invalidates grants handed out earlier, even
+	// for the same client, and its PLAY cannot commit contexts it did not announce.
+	let second = manager.authorize_client_for_test(client).await;
+	assert!(second.generation() > first.generation());
+	{
+		let mut guard = manager.core.inner.lock().await;
+		assert!(!guard.is_current(&first));
+		assert!(guard.is_current(&second));
+		guard.pending = Some(PendingStreams {
+			video: video(VideoCodec::H264),
+			audio: audio(),
+			generation: first.generation(),
+		});
+	}
+	assert!(manager.start_session(&first).await.is_err());
+	assert!(manager.start_session(&second).await.is_err());
+	assert_eq!(
+		manager.core.inner.lock().await.pending.as_ref().map(|p| p.generation),
+		Some(first.generation()),
+		"rejected PLAY must not consume pending contexts"
+	);
+	assert!(
+		manager
+			.set_stream_context(&first, video(VideoCodec::H264), audio(), false)
+			.await
+			.is_err()
+	);
+
+	// Another client resuming takes the session over.
+	let other: IpAddr = "192.168.1.30".parse().unwrap();
+	let third = manager.authorize_client_for_test(other).await;
+	assert!(manager.authorize_stream(client).await.is_none());
+	assert_eq!(manager.authorize_stream(other).await, Some(third));
+}
+
+#[test]
+fn identical_reconnect_uses_fast_resume() {
+	assert_eq!(
+		reconnect_decision(&video(VideoCodec::H264), &video(VideoCodec::H264), &audio(), &audio()),
+		ReconnectDecision::FastResume
+	);
+}
+
+#[test]
+fn resolution_change_reconfigures() {
+	let active = video(VideoCodec::H264);
+	let mut requested = active.clone();
+	requested.width = 3840;
+	requested.height = 2160;
+	assert_video_reconfigure(&active, &requested);
+}
+
+#[test]
+fn fps_change_reconfigures() {
+	let active = video(VideoCodec::H264);
+	let mut requested = active.clone();
+	requested.fps = 120;
+	assert_video_reconfigure(&active, &requested);
+}
+
+#[test]
+fn bitrate_only_change_reconfigures() {
+	let active = video(VideoCodec::H264);
+	let mut requested = active.clone();
+	requested.bitrate *= 2;
+	assert_video_reconfigure(&active, &requested);
+}
+
+#[test]
+fn codec_transitions_reconfigure() {
+	for (from, to) in [
+		(VideoCodec::H264, VideoCodec::Hevc),
+		(VideoCodec::Hevc, VideoCodec::Av1),
+		(VideoCodec::Av1, VideoCodec::PyroWave),
+		(VideoCodec::PyroWave, VideoCodec::H264),
+	] {
+		assert_video_reconfigure(&video(from), &video(to));
+	}
+}
+
+#[test]
+fn dynamic_range_transitions_reconfigure() {
+	let sdr = video(VideoCodec::Hevc);
+	let mut hdr = sdr.clone();
+	hdr.format = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited);
+	assert_video_reconfigure(&sdr, &hdr);
+	assert_video_reconfigure(&hdr, &sdr);
+}
+
+#[test]
+fn chroma_and_bit_depth_changes_reconfigure() {
+	let active = video(VideoCodec::Hevc);
+	let mut chroma = active.clone();
+	chroma.format.chroma = ChromaFormat::Yuv444;
+	assert_video_reconfigure(&active, &chroma);
+	let mut ten_bit = active.clone();
+	ten_bit.format.bit_depth = BitDepth::Ten;
+	assert_video_reconfigure(&active, &ten_bit);
+}
+
+#[test]
+fn packet_size_change_reconfigures() {
+	let active = video(VideoCodec::H264);
+	let mut requested = active.clone();
+	requested.packet_size = 1200;
+	assert_video_reconfigure(&active, &requested);
+}
+
+#[test]
+fn packetizer_transport_reference_and_color_changes_reconfigure() {
+	let active = video(VideoCodec::Hevc);
+	for requested in [
+		{
+			let mut value = active.clone();
+			value.minimum_fec_packets += 1;
+			value
+		},
+		{
+			let mut value = active.clone();
+			value.qos = !value.qos;
+			value
+		},
+		{
+			let mut value = active.clone();
+			value.max_reference_frames += 1;
+			value
+		},
+		{
+			let mut value = active.clone();
+			value.format.range = ColorRange::Full;
+			value
+		},
+	] {
+		assert_video_reconfigure(&active, &requested);
+	}
+}
+
+#[test]
+fn audio_context_change_reconfigures_audio() {
+	let active_audio = audio();
+	let mut requested_audio = active_audio.clone();
+	requested_audio.audio_config = AudioConfig::from_channels(AudioChannels::Surround51, 0x3f, true);
+	assert_eq!(
+		reconnect_decision(
+			&video(VideoCodec::H264),
+			&video(VideoCodec::H264),
+			&active_audio,
+			&requested_audio
+		),
+		ReconnectDecision::Reconfigure {
+			video_changed_fields: Vec::new(),
+			audio_changed: true,
+		}
+	);
+}
+
+#[test]
+fn encryption_mode_change_reconfigures_but_key_refresh_does_not() {
+	let active = video(VideoCodec::H264);
+	let mut encrypted = active.clone();
+	encrypted.encrypt_video = true;
+	assert_video_reconfigure(&active, &encrypted);
+	// Session keys are refreshed through a watch channel and deliberately do
+	// not participate in negotiated-context equality.
+	assert_eq!(
+		reconnect_decision(&active, &active, &audio(), &audio()),
+		ReconnectDecision::FastResume
+	);
+}

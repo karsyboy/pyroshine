@@ -737,6 +737,7 @@ mod tests {
 				}
 			},
 		);
+		use crate::session::capture::portal;
 		let result = (|| -> Result<()> {
 			let target = native.prepare(&id, requested)?;
 			let state = native.snapshot()?;
@@ -763,26 +764,20 @@ mod tests {
 			let offered = crate::session::capture::portal::stream::offered_formats(|f| importable.modifiers(f));
 			let (sender, _receiver) = crate::session::capture::admission::capture_channel();
 			sender.set_context(gpu);
-			pipewire::init();
-			let mainloop = pipewire::main_loop::MainLoopRc::new(None).map_err(|e| e.to_string())?;
-			let context = pipewire::context::ContextRc::new(&mainloop, None).map_err(|e| e.to_string())?;
-			let core = context.connect_rc(None).map_err(|e| e.to_string())?;
-			let stream = crate::session::capture::portal::stream::CaptureStream::connect(
-				&core,
+			let connection = portal::Connection::open()?;
+			let stream = portal::stream::CaptureStream::connect(
+				&connection.core,
 				&target,
 				offered,
 				sender,
-				crate::session::capture::portal::readiness::Readiness::new()?,
-				false,
-				crate::session::capture::portal::sync::SyncDevice::probe(file.as_fd()),
-				false,
+				portal::stream::StreamOptions {
+					readiness: portal::readiness::Readiness::new()?,
+					diagnostics: false,
+					sync_device: portal::sync::SyncDevice::probe(file.as_fd()),
+					request_driven: false,
+				},
 			)?;
-			let format = crate::session::capture::portal::wait_format(
-				&mainloop,
-				&stream,
-				&target,
-				async_shutdown::ShutdownManager::new(),
-			)?;
+			let format = portal::wait_format(&connection, &stream, &target, &async_shutdown::ShutdownManager::new())?;
 			eprintln!(
 				"kde-native-capture: {}x{}, max rate {:?}",
 				format.width, format.height, format.max_framerate
@@ -805,16 +800,10 @@ mod tests {
 				// Dispatch renegotiation without taking over physical monitors.
 				let until = Instant::now() + Duration::from_millis(200);
 				while Instant::now() < until {
-					mainloop
-						.loop_()
-						.iterate(pipewire::loop_::Timeout::Finite(Duration::from_millis(10)));
+					connection.iterate(pipewire::loop_::Timeout::Finite(Duration::from_millis(10)));
 				}
-				let scaled_format = crate::session::capture::portal::wait_format(
-					&mainloop,
-					&stream,
-					&target,
-					async_shutdown::ShutdownManager::new(),
-				)?;
+				let scaled_format =
+					portal::wait_format(&connection, &stream, &target, &async_shutdown::ShutdownManager::new())?;
 				if (scaled_format.width, scaled_format.height) != (requested.width, requested.height) {
 					return Err("UI scale changed the capture pixel resolution".into());
 				}

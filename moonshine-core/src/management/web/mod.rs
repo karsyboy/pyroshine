@@ -194,8 +194,8 @@ impl WebServer {
 			};
 			match TlsAcceptor::for_browsers(expand(certificate), expand(private_key)) {
 				Ok(acceptor) => Some(Arc::new(acceptor)),
-				Err(()) => {
-					tracing::error!("Web management interface not started: its TLS certificate cannot be loaded");
+				Err(error) => {
+					tracing::error!(%error, "Web management interface not started: its TLS certificate cannot be loaded");
 					return None;
 				},
 			}
@@ -322,8 +322,8 @@ async fn serve_connection(
 	match tls {
 		None => serve_http(context, TokioIo::new(connection), peer).await,
 		Some(acceptor) => match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(connection, peer)).await {
-			Ok(Ok(stream)) => serve_http(context, TokioIo::new(stream), peer).await,
-			Ok(Err(())) => {},
+			Ok(Some(stream)) => serve_http(context, TokioIo::new(stream), peer).await,
+			Ok(None) => {},
 			Err(_) => tracing::debug!(%peer, "Web management TLS handshake timed out"),
 		},
 	}

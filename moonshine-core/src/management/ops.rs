@@ -9,14 +9,17 @@
 //! Tokio runtime (the D-Bus adapter hands them over; the web server already
 //! runs there).
 
+use crate::session::ids::SessionEpoch;
+use crate::state::StateError;
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
 	ClientsSnapshot, ConfigDocument, ConfigSaved, ConfigSchema, HealthReport, LibrarySnapshot, PairingSnapshot,
 	SaveOutcome, ServerEvent, ServerInfo, SessionSnapshot, StreamStats, ValidationReport,
 };
 
+use super::Management;
 use super::hub::EventKind;
-use super::{Management, json};
+use super::observers::json;
 use crate::ShutdownReason;
 use crate::clients::{RevokeError, normalize_client_label};
 
@@ -69,7 +72,7 @@ impl Management {
 		self.sessions
 			.stop_session()
 			.await
-			.map_err(|()| ManagementError::Failed("The session did not stop cleanly; see the Pyroshine log.".into()))
+			.map_err(|_| ManagementError::Failed("The session did not stop cleanly; see the Pyroshine log.".into()))
 	}
 
 	/// Restart the server: the normal shutdown (a session ends through its
@@ -132,7 +135,7 @@ impl Management {
 		}
 		self.clients
 			.register_pin_with_label(client_id, pin, request, label)
-			.map_err(|()| ManagementError::Failed("The PIN could not be applied to this request.".into()))?;
+			.map_err(|error| ManagementError::Failed(format!("The PIN could not be applied: {error}.")))?;
 		tracing::info!(actor, requester = %pending.requester, "Pairing PIN entered through the management interface");
 		Ok(())
 	}
@@ -152,7 +155,7 @@ impl Management {
 
 	pub(crate) fn op_clients(&self) -> Result<ClientsSnapshot, ManagementError> {
 		self.clients_snapshot()
-			.map_err(|()| ManagementError::Failed("Pairing state is unavailable; see the Pyroshine log.".into()))
+			.map_err(|error| ManagementError::Failed(format!("Pairing state is unavailable: {error}.")))
 	}
 
 	/// Revoke one certificate through the canonical revocation, which also
@@ -183,7 +186,10 @@ impl Management {
 		self.clients
 			.set_client_label(&fingerprint, label)
 			.map(|_| ())
-			.map_err(|()| ManagementError::NotFound("This client is not paired.".into()))
+			.map_err(|error| match error {
+				StateError::UnknownClient => ManagementError::NotFound("This client is not paired.".into()),
+				error => ManagementError::Failed(format!("The client could not be renamed: {error}.")),
+			})
 	}
 
 	pub(crate) fn op_config(&self) -> Result<ConfigDocument, ManagementError> {
@@ -338,7 +344,7 @@ impl super::Management {
 			.map_err(ManagementError::Failed)?;
 		if let Some(epoch) = desktop_epoch {
 			self.sessions
-				.stop_desktop_if_epoch(epoch)
+				.stop_desktop_if_epoch(SessionEpoch::from_document(epoch))
 				.await
 				.map_err(|_| ManagementError::Failed("Desktop streaming teardown failed".into()))?;
 		}

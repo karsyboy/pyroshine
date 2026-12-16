@@ -1,0 +1,232 @@
+//! The manager lock, status publication and read-only queries of the session.
+
+use crate::ShutdownReason;
+use crate::session::SessionContext;
+use crate::session::SessionKeyData;
+use crate::session::authorization::StreamAuthorization;
+use crate::session::error::SessionManagerError;
+use crate::session::keys::RtspKeyError;
+use crate::session::status::ManagerStatus;
+use async_shutdown::ShutdownManager;
+use std::net::IpAddr;
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
+use tokio::sync::{Mutex, MutexGuard, watch};
+
+use super::SessionShutdownReason;
+use super::backend::SessionBackend;
+use super::state::{SessionManagerInner, SessionView};
+
+/// Session manager over a [`SessionBackend`]; [`SessionManager`](super::SessionManager) is the
+/// production instance. Generic so lifecycle tests can substitute subsystems.
+pub(crate) struct SessionCore<B: SessionBackend> {
+	pub(super) inner: Arc<Mutex<SessionManagerInner<B>>>,
+	pub(super) backend: Arc<B>,
+	/// Shutdown manager for the entire application.
+	pub(super) shutdown: ShutdownManager<ShutdownReason>,
+	/// Latest [`ManagerStatus`], republished whenever the manager lock is
+	/// released after a change.
+	pub(super) status: Arc<watch::Sender<ManagerStatus>>,
+}
+
+impl<B: SessionBackend> SessionCore<B> {
+	pub(crate) fn new(backend: B, shutdown: ShutdownManager<ShutdownReason>) -> Result<Self, SessionManagerError> {
+		let delay = shutdown
+			.delay_shutdown_token()
+			.map_err(|_| SessionManagerError::ShuttingDown)?;
+		let trigger = shutdown.trigger_shutdown_token(ShutdownReason::SessionManagerShutdown);
+		let core = Self {
+			inner: Arc::new(Mutex::new(SessionManagerInner::new())),
+			backend: Arc::new(backend),
+			shutdown,
+			status: Arc::new(watch::channel(ManagerStatus::default()).0),
+		};
+
+		// Global shutdown owner: tear the session down (application included)
+		// before releasing the service's shutdown, within the session deadline.
+		let supervisor = core.clone();
+		let runtime = tokio::runtime::Handle::try_current().map_err(|_| SessionManagerError::NoRuntime)?;
+		runtime.spawn(async move {
+			// If this task ends for any other reason, stop the service.
+			let _trigger = trigger;
+			let _delay = delay;
+			supervisor.shutdown.wait_shutdown_triggered().await;
+			tracing::debug!("Global shutdown triggered, stopping active session.");
+			if supervisor.stop(SessionShutdownReason::ManagerShutdown).await.is_err() {
+				tracing::error!("Session did not stop cleanly during service shutdown");
+			}
+		});
+		Ok(core)
+	}
+
+	pub(super) async fn lock(&self) -> InnerGuard<'_, B> {
+		InnerGuard {
+			guard: self.inner.lock().await,
+			status: &self.status,
+		}
+	}
+
+	/// Follow the manager status (see `session::status`).
+	pub(crate) fn subscribe_status(&self) -> watch::Receiver<ManagerStatus> {
+		self.status.subscribe()
+	}
+
+	/// Subscribe before reading the snapshot so focus-only changes cannot be lost.
+	pub(crate) async fn subscribe_foreground(
+		&self,
+	) -> Option<watch::Receiver<Option<crate::session::status::ForegroundApplication>>> {
+		self.lock().await.live().map(|live| live.record.foreground.clone())
+	}
+
+	pub(crate) async fn subscribe_steam_game(
+		&self,
+	) -> Option<watch::Receiver<Option<crate::session::steam_game::SteamGame>>> {
+		self.lock().await.live().and_then(|live| live.record.steam_game.clone())
+	}
+
+	/// Read-only view of the live session for status reporting.
+	pub(crate) async fn session_view(&self) -> Option<SessionView> {
+		let mut guard = self.lock().await;
+		// Authorization is the source of current client identity; the context
+		// retains the launch address. Read both under the manager lock so a
+		// concurrent resume cannot mix session and authorization generations.
+		let client_ip = guard.authorization_tx.as_ref().map(|tx| tx.borrow().client_ip());
+		guard.live().map(|live| {
+			let context = &live.record.context;
+			SessionView {
+				epoch: live.record.epoch,
+				started_at: live.record.started_at,
+				application_title: context.application.title.clone(),
+				application_id: context.application_id,
+				foreground_application: live.record.foreground.borrow().clone(),
+				steam_game: live.record.steam_game.as_ref().and_then(|state| state.borrow().clone()),
+				resolution: context.resolution,
+				refresh_rate: context.refresh_rate,
+				hdr: context.hdr,
+				audio_channels: context.audio_channels,
+				audio_channel_mask: context.audio_channel_mask,
+				// Initialization publishes the record before creating its first grant.
+				client_ip: client_ip.unwrap_or(context.client_ip),
+				streams: live.record.streams.clone(),
+				capture: live.record.capture.clone(),
+			}
+		})
+	}
+
+	/// Authorize an RTSP peer for the current launch/resume generation.
+	/// The current generation, when it belongs to `endpoint` (see `session::browser`).
+	pub(crate) async fn browser_grant(
+		&self,
+		endpoint: &Arc<crate::session::browser::BrowserEndpoint>,
+	) -> Option<StreamAuthorization> {
+		let guard = self.lock().await;
+		let authorization = guard.authorization_tx.as_ref()?.borrow().clone();
+		(authorization.browser() == Some(endpoint)).then_some(authorization)
+	}
+
+	pub(crate) async fn authorize_stream(&self, peer: IpAddr) -> Option<StreamAuthorization> {
+		let guard = self.lock().await;
+		let authorization = guard.authorization_tx.as_ref()?.borrow().clone();
+		authorization.admits_peer(peer).then_some(authorization)
+	}
+
+	/// Reserve encrypted RTSP key material before any session mutation. The
+	/// same lock serializes admissions across concurrent HTTPS requests.
+	pub(super) async fn reserve_rtsp_key(&self, keys: &SessionKeyData) -> Result<(), RtspKeyError> {
+		if !keys.rtsp_encrypted {
+			return Ok(());
+		}
+		self.lock().await.key_ledger.reserve_rtsp_key(keys)
+	}
+
+	/// Snapshot the grant and its keys under the same manager lock. A resume
+	/// cannot pair an old authorization generation with newly published keys.
+	pub(super) async fn authorize_rtsp(
+		&self,
+		peer: IpAddr,
+	) -> Option<(StreamAuthorization, Option<crate::session::keys::ActiveKeys>)> {
+		let guard = self.lock().await;
+		let authorization = guard.authorization_tx.as_ref()?.borrow().clone();
+		if !authorization.admits_peer(peer) {
+			return None;
+		}
+		let keys = guard.keys_tx.as_ref().map(|tx| tx.borrow().clone());
+		Some((authorization, keys.filter(|keys| keys.rtsp_encrypted)))
+	}
+
+	/// Context of the live session, including one inside a transition.
+	pub(crate) async fn get_session_context(&self) -> Option<SessionContext> {
+		let mut guard = self.lock().await;
+		guard.live().map(|live| live.record.context.clone())
+	}
+
+	/// Audio layout the current launch or resume request asked for over HTTP,
+	/// for an ANNOUNCE that does not state one. A pending `/resume` wins over
+	/// the live context, which holds the previous epoch's negotiated layout.
+	pub(crate) async fn requested_audio_layout(&self) -> Option<(crate::session::stream::audio::AudioChannels, u32)> {
+		let mut guard = self.lock().await;
+		let resumed = guard
+			.resume_request
+			.as_ref()
+			.and_then(|request| request.audio_channels.zip(request.audio_channel_mask));
+		let context = guard.live().map(|live| {
+			(
+				live.record.context.audio_channels,
+				live.record.context.audio_channel_mask,
+			)
+		});
+		resumed.or(context)
+	}
+
+	/// The current launch or resume request's explicit `hdrMode`, if it sent one.
+	pub(crate) async fn requested_hdr_mode(&self) -> Option<bool> {
+		let mut guard = self.lock().await;
+		let resumed = guard.resume_request.as_ref().and_then(|request| request.hdr);
+		resumed.or_else(|| guard.live().and_then(|live| live.record.context.hdr_mode))
+	}
+
+	/// Open every stream start latch of the live session (bench/external start).
+	pub(crate) async fn trigger_streams_start(&self) {
+		let mut guard = self.lock().await;
+		if let Some(live) = guard.live() {
+			for latch in &live.record.start_latches {
+				latch.open();
+			}
+		}
+	}
+}
+
+/// The manager mutex guard. Releasing it publishes the manager status if it
+/// changed, so every state change reaches status consumers without each
+/// transition having to remember to report it.
+pub(super) struct InnerGuard<'a, B: SessionBackend> {
+	guard: MutexGuard<'a, SessionManagerInner<B>>,
+	status: &'a watch::Sender<ManagerStatus>,
+}
+
+impl<B: SessionBackend> Deref for InnerGuard<'_, B> {
+	type Target = SessionManagerInner<B>;
+
+	fn deref(&self) -> &Self::Target {
+		&self.guard
+	}
+}
+
+impl<B: SessionBackend> DerefMut for InnerGuard<'_, B> {
+	fn deref_mut(&mut self) -> &mut Self::Target {
+		&mut self.guard
+	}
+}
+
+impl<B: SessionBackend> Drop for InnerGuard<'_, B> {
+	fn drop(&mut self) {
+		let status = self.guard.status();
+		self.status.send_if_modified(|current| {
+			let changed = *current != status;
+			if changed {
+				*current = status;
+			}
+			changed
+		});
+	}
+}

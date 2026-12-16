@@ -312,11 +312,13 @@ impl Library {
 		let (requests, receiver) = crossbeam_channel::unbounded();
 		let stop = Arc::new(AtomicBool::new(false));
 		let worker = Worker::new(
-			manual,
-			scanners,
-			overrides,
-			options,
-			paths,
+			LibraryInput {
+				manual,
+				scanners,
+				overrides,
+				options,
+				paths,
+			},
 			publish,
 			receiver,
 			wake.clone(),
@@ -550,20 +552,31 @@ struct Worker {
 	last_refresh_ms: Option<u64>,
 }
 
+/// What the catalog is built from.
+struct LibraryInput {
+	manual: Vec<ApplicationConfig>,
+	scanners: Vec<ApplicationScannerConfig>,
+	overrides: Vec<ApplicationOverride>,
+	options: LibraryConfig,
+	paths: LibraryPaths,
+}
+
 impl Worker {
-	#[allow(clippy::too_many_arguments)]
 	fn new(
-		manual: Vec<ApplicationConfig>,
-		scanners: Vec<ApplicationScannerConfig>,
-		overrides: Vec<ApplicationOverride>,
-		options: LibraryConfig,
-		paths: LibraryPaths,
+		input: LibraryInput,
 		publish: watch::Sender<Arc<LibraryView>>,
 		requests: crossbeam_channel::Receiver<Request>,
 		wake: Arc<Wake>,
 		stop: Arc<AtomicBool>,
 		timing: Timing,
 	) -> Self {
+		let LibraryInput {
+			manual,
+			scanners,
+			overrides,
+			options,
+			paths,
+		} = input;
 		let identity = match paths.identity {
 			Some(path) => IdentityStore::load(path),
 			None => IdentityStore::in_memory(),

@@ -162,6 +162,14 @@ running configuration. The editor's schema (`management/schema.rs`) is tested
 to cover exactly the settings `Config` serializes, and its choice values are
 serialized from the Rust enums.
 
+`management/schema/settings.rs` decides where the settings page shows each
+setting: its section, the section's group in the menu, and a heading within
+the section. Sections follow what a setting is for, not its TOML table.
+`applies_when` names the settings that decide whether a setting has an effect;
+the page hides it otherwise, so a condition must cover every use, including
+overrides of single applications. A merged section's old ID stays in
+`web/src/config/sections.ts`, so links to it keep working.
+
 ## Telemetry
 
 Both encoders already publish one `FrameStats` per frame on the
@@ -232,7 +240,9 @@ The launch path returns a typed
 instead of a bare error: an empty or missing command, an invalid hook, working
 directory or profile, a failed pre command or sandbox, an exit during launch
 with its exit status or signal,
-stream sockets, compositor start and manager state. `/launch` answers with it as
+stream sockets, compositor start and manager state. A failed socket names its
+stream and port; `session/system.rs` logs the typed cause (`StreamSetupError`)
+once. `/launch` answers with it as
 `status_message`, which Moonlight shows in its error dialog. A failure that
 ends a created session is also recorded as that session's `StopCause` in its
 `StopCauseSlot`; so are the application's exit (the exit status or signal of

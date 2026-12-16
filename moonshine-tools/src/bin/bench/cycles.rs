@@ -31,7 +31,8 @@ use moonshine_core::ShutdownReason;
 use moonshine_core::config::ApplicationConfig;
 use moonshine_core::healthcheck;
 use moonshine_core::session::compositor::{CaptureMode, CompositorConfig};
-use moonshine_core::session::manager::SessionManager;
+use moonshine_core::session::error::SessionError;
+use moonshine_core::session::manager::{SessionManager, SessionManagerConfig};
 use moonshine_core::session::stream::audio::{AudioChannels, AudioConfig, AudioStreamConfig, AudioStreamContext};
 use moonshine_core::session::stream::control::ControlStreamConfig;
 use moonshine_core::session::stream::video::pyrowave_protocol::PyroWaveDialect;
@@ -351,6 +352,18 @@ fn encoder_label(table: &EncoderTable, video: &VideoStreamContext) -> &'static s
 	}
 }
 
+/// The outcome of one cycle.
+struct Cycle<'a> {
+	kind: &'a str,
+	cycle: u32,
+	step: &'a str,
+	settings: &'a str,
+	window: Option<&'a Window>,
+	resources: Resources,
+	checks: &'a [(&'a str, bool)],
+	elapsed: Duration,
+}
+
 struct CycleLog {
 	file: Option<std::fs::File>,
 	failures: usize,
@@ -364,18 +377,17 @@ impl CycleLog {
 		})
 	}
 
-	#[allow(clippy::too_many_arguments)]
-	fn record(
-		&mut self,
-		kind: &str,
-		cycle: u32,
-		step: &str,
-		settings: &str,
-		window: Option<&Window>,
-		resources: Resources,
-		checks: &[(&str, bool)],
-		elapsed: Duration,
-	) -> Result<(), BoxError> {
+	fn record(&mut self, cycle: Cycle<'_>) -> Result<(), BoxError> {
+		let Cycle {
+			kind,
+			cycle,
+			step,
+			settings,
+			window,
+			resources,
+			checks,
+			elapsed,
+		} = cycle;
 		let passed = checks.iter().all(|(_, ok)| *ok);
 		self.failures += usize::from(!passed);
 		let failed: Vec<&str> = checks.iter().filter(|(_, ok)| !ok).map(|(name, _)| *name).collect();
@@ -439,39 +451,40 @@ fn session_manager(
 	shutdown: &ShutdownManager<ShutdownReason>,
 ) -> Result<SessionManager, BoxError> {
 	SessionManager::new(
-		CompositorConfig {
-			capture_mode: if args.composited {
-				CaptureMode::Composited
-			} else {
-				CaptureMode::Auto
+		SessionManagerConfig {
+			compositor: CompositorConfig {
+				capture_mode: if args.composited {
+					CaptureMode::Composited
+				} else {
+					CaptureMode::Auto
+				},
+				bench_pointer: super::bench_pointer(args),
+				detached_frame_rate: args.detached_frame_rate,
+				..Default::default()
 			},
-			bench_pointer: super::bench_pointer(args),
-			detached_frame_rate: args.detached_frame_rate,
-			..Default::default()
-		},
-		Default::default(),
-		VideoStreamConfig {
-			encoder: super::encoder_preference(args),
+			video: VideoStreamConfig {
+				encoder: super::encoder_preference(args),
+				..Default::default()
+			},
+			audio: AudioStreamConfig {
+				port: 0,
+				microphone: false,
+				..Default::default()
+			},
+			control: ControlStreamConfig {
+				port: 0,
+				..Default::default()
+			},
+			address: Ipv4Addr::LOCALHOST.to_string(),
+			stream_timeout: Duration::from_secs(STREAM_TIMEOUT_SECS),
+			inhibit_sleep: false,
+			frame_limit: super::frame_limit(args)?,
 			encoder_table: table.clone(),
 			..Default::default()
 		},
-		AudioStreamConfig {
-			port: 0,
-			microphone: false,
-			..Default::default()
-		},
-		ControlStreamConfig {
-			port: 0,
-			..Default::default()
-		},
-		Ipv4Addr::LOCALHOST.to_string(),
-		STREAM_TIMEOUT_SECS,
-		false,
-		super::frame_limit(args)?,
-		Default::default(),
 		shutdown.clone(),
 	)
-	.map_err(|()| boxed_error("Failed to create session manager"))
+	.map_err(|error| boxed_error(error.to_string()))
 	.inspect(|_| tracing::info!(command = ?args.command, "Session manager ready for cycles"))
 }
 
@@ -561,8 +574,8 @@ pub(super) async fn run_full_cycles(args: &Args) -> Result<(), BoxError> {
 			manager
 				.set_stream_context(&grant, video.clone(), audio.clone(), false)
 				.await
-				.map_err(|()| "announce")?;
-			manager.start_session(&grant).await.map_err(|()| "play")?;
+				.map_err(|_| "announce")?;
+			manager.start_session(&grant).await.map_err(|_| "play")?;
 			manager.trigger_streams_start().await;
 			Ok(())
 		}
@@ -582,16 +595,16 @@ pub(super) async fn run_full_cycles(args: &Args) -> Result<(), BoxError> {
 		let resources = Resources::sample();
 		checks.push(("no-children", resources.children == 0));
 		checks.push(("dmabufs-released", resources.dmabuf_fds <= baseline.dmabuf_fds));
-		log.record(
-			"full",
+		log.record(Cycle {
+			kind: "full",
 			cycle,
-			STEPS[step],
-			&description,
-			window.as_ref(),
+			step: STEPS[step],
+			settings: &description,
+			window: window.as_ref(),
 			resources,
-			&checks,
-			started.elapsed(),
-		)?;
+			checks: &checks,
+			elapsed: started.elapsed(),
+		})?;
 		if shutdown.is_shutdown_triggered() {
 			return Err(boxed_error("service shutdown requested during cycles"));
 		}
@@ -645,7 +658,10 @@ pub(super) async fn run_reconnect_cycles(args: &Args) -> Result<(), BoxError> {
 				manager
 					.bench_resume(keys(cycle), Ipv4Addr::LOCALHOST.into(), args.vrr)
 					.await?;
-				let grant = manager.authorize_stream(Ipv4Addr::LOCALHOST.into()).await.ok_or(())?;
+				let grant = manager
+					.authorize_stream(Ipv4Addr::LOCALHOST.into())
+					.await
+					.ok_or(SessionError::Replaced)?;
 				manager
 					.set_stream_context(&grant, video.clone(), settings.audio(), false)
 					.await?;
@@ -690,7 +706,7 @@ pub(super) async fn run_reconnect_cycles(args: &Args) -> Result<(), BoxError> {
 			manager
 				.bench_resume(keys(cycle), Ipv4Addr::LOCALHOST.into(), args.vrr && cycle % 2 == 0)
 				.await
-				.map_err(|()| "resume")?;
+				.map_err(|_| "resume")?;
 			let grant = manager
 				.authorize_stream(Ipv4Addr::LOCALHOST.into())
 				.await
@@ -698,8 +714,8 @@ pub(super) async fn run_reconnect_cycles(args: &Args) -> Result<(), BoxError> {
 			manager
 				.set_stream_context(&grant, video.clone(), audio.clone(), false)
 				.await
-				.map_err(|()| "announce")?;
-			manager.start_session(&grant).await.map_err(|()| "play")?;
+				.map_err(|_| "announce")?;
+			manager.start_session(&grant).await.map_err(|_| "play")?;
 			manager.trigger_streams_start().await;
 			Ok(())
 		}
@@ -718,7 +734,7 @@ pub(super) async fn run_reconnect_cycles(args: &Args) -> Result<(), BoxError> {
 			checks.extend(streaming_checks(&measured, &video, args.cycle_seconds));
 			window = Some(measured);
 		}
-		let context = manager.get_session_context().await.ok().flatten();
+		let context = manager.get_session_context().await;
 		checks.push((
 			"context",
 			context.is_some_and(|context| {
@@ -727,16 +743,16 @@ pub(super) async fn run_reconnect_cycles(args: &Args) -> Result<(), BoxError> {
 					&& context.hdr == video.format.hdr
 			}),
 		));
-		log.record(
-			"reconnect",
+		log.record(Cycle {
+			kind: "reconnect",
 			cycle,
-			STEPS[step],
-			&description,
-			window.as_ref(),
-			Resources::sample(),
-			&checks,
-			started.elapsed(),
-		)?;
+			step: STEPS[step],
+			settings: &description,
+			window: window.as_ref(),
+			resources: Resources::sample(),
+			checks: &checks,
+			elapsed: started.elapsed(),
+		})?;
 		if result.is_err() {
 			// A failed reconnect tears the session down by design.
 			break;

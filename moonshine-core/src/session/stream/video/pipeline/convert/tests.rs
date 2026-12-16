@@ -2,7 +2,13 @@
 //! (on a Vulkan Video GPU, `MOONSHINE_TEST_GPU=1`) the shader, copy regions,
 //! late composition and encode/decode round trips against the reference.
 
+use pixelforge::Codec;
+
+use super::layout::format_info;
+use super::output::external_buffer_handoff;
+use super::pipeline::CONVERT_SPIRV;
 use super::reference::{self, Color, Planes};
+use super::self_check::{SELF_CHECK_FRAME, self_check_pixel};
 use super::*;
 use crate::session::stream::video::pipeline::EncoderBackend;
 
@@ -611,12 +617,14 @@ fn converter_timing_on_gpu() {
 }
 
 mod gpu {
+	use crate::session::capture::frame::OverlayFormat;
 	use pixelforge::{
 		BitDepth as EncodeBitDepth, ChromaFormat as PixelFormat, EncodeConfig, Encoder, RateControl, StreamColor,
 	};
 
 	use crate::session::stream::video::pipeline::backend::{ConventionalEncoder, EncoderInput, VulkanEncoder};
 
+	use super::super::gpu::find_memory_type;
 	use super::*;
 	use crate::session::stream::video::pipeline::encode_caps::check_frame;
 	use pixelforge::EncoderCapabilities;
@@ -1083,13 +1091,15 @@ mod gpu {
 	) -> Result<reference::Agreement, String> {
 		let mut converter = InputConverter::create(
 			context.clone(),
-			ConversionQueueMode::Auto,
-			case.frame,
-			case.extent,
-			case.format,
-			4,
-			case.color.space,
-			case.color.full_range,
+			ConverterConfig {
+				queue: ConversionQueueMode::Auto,
+				frame: case.frame,
+				extent: case.extent,
+				format: case.format,
+				row_alignment: 4,
+				color_space: case.color.space,
+				full_range: case.color.full_range,
+			},
 			true,
 		)?;
 		converter.set_color(case.color.space, case.color.full_range, case.color.sdr_white_nits);
@@ -1098,7 +1108,7 @@ mod gpu {
 		unsafe { std::ptr::write_bytes(converter.readback.cast_mut(), 0xa5, converter.layout.size as usize) };
 		let view = converter.source_view(source, case.source_format)?;
 		converter
-			.dispatch(
+			.convert_to_host(
 				&SourceBinding {
 					image: source.image(),
 					view,
@@ -1107,7 +1117,6 @@ mod gpu {
 					first_use: false,
 				},
 				layers.0,
-				None,
 			)
 			.map_err(|e| format!("dispatch: {e}"))?;
 		let actual = converter.layout.read_planes(converter.readback())?;
@@ -1160,13 +1169,15 @@ mod gpu {
 			let started = std::time::Instant::now();
 			let created = InputConverter::create(
 				context.clone(),
-				ConversionQueueMode::Auto,
-				(1365, 767),
-				extent,
-				format,
-				4,
-				ColorSpace::Bt709,
-				false,
+				ConverterConfig {
+					queue: ConversionQueueMode::Auto,
+					frame: (1365, 767),
+					extent,
+					format,
+					row_alignment: 4,
+					color_space: ColorSpace::Bt709,
+					full_range: false,
+				},
 				false,
 			);
 			let create = started.elapsed();
@@ -1183,13 +1194,15 @@ mod gpu {
 			}
 			if let Err(e) = InputConverter::new(
 				context.clone(),
-				ConversionQueueMode::Auto,
-				(1365, 767),
-				extent,
-				format,
-				4,
-				ColorSpace::Bt709,
-				false,
+				ConverterConfig {
+					queue: ConversionQueueMode::Auto,
+					frame: (1365, 767),
+					extent,
+					format,
+					row_alignment: 4,
+					color_space: ColorSpace::Bt709,
+					full_range: false,
+				},
 			) {
 				failures.push(format!("{format:?} self-check: {e}"));
 			}
@@ -1350,18 +1363,20 @@ mod gpu {
 				let result = (|| -> Result<reference::Agreement, String> {
 					let mut converter = InputConverter::create(
 						context.clone(),
-						ConversionQueueMode::Auto,
-						frame,
-						extent,
-						format,
-						4,
-						BT709_LIMITED.space,
-						BT709_LIMITED.full_range,
+						ConverterConfig {
+							queue: ConversionQueueMode::Auto,
+							frame,
+							extent,
+							format,
+							row_alignment: 4,
+							color_space: BT709_LIMITED.space,
+							full_range: BT709_LIMITED.full_range,
+						},
 						true,
 					)?;
 					let view = converter.source_view(&image, source_format)?;
 					converter
-						.dispatch(
+						.convert_to_host(
 							&SourceBinding {
 								image: image.image(),
 								view,
@@ -1370,7 +1385,6 @@ mod gpu {
 								first_use: false,
 							},
 							&[None, None],
-							None,
 						)
 						.map_err(|e| format!("dispatch: {e}"))?;
 					let actual = converter.layout.read_planes(converter.readback())?;
@@ -1725,13 +1739,15 @@ mod gpu {
 				};
 				let mut converter = InputConverter::new(
 					context.clone(),
-					ConversionQueueMode::Auto,
-					frame,
-					extent,
-					format,
-					4,
-					color.space,
-					color.full_range,
+					ConverterConfig {
+						queue: ConversionQueueMode::Auto,
+						frame,
+						extent,
+						format,
+						row_alignment: 4,
+						color_space: color.space,
+						full_range: color.full_range,
+					},
 				)
 				.unwrap();
 				converter.set_color(color.space, color.full_range, color.sdr_white_nits);
@@ -2250,13 +2266,15 @@ mod gpu {
 				let extent = conversion_extent(case.codec, frame.0, frame.1).unwrap();
 				let mut converter = InputConverter::new(
 					context.clone(),
-					ConversionQueueMode::Auto,
-					frame,
-					extent,
-					case.output,
-					4,
-					ColorSpace::Bt709,
-					color.full_range,
+					ConverterConfig {
+						queue: ConversionQueueMode::Auto,
+						frame,
+						extent,
+						format: case.output,
+						row_alignment: 4,
+						color_space: ColorSpace::Bt709,
+						full_range: color.full_range,
+					},
 				)
 				.unwrap();
 				let mut stream = Vec::new();
@@ -2485,13 +2503,15 @@ mod gpu {
 				let source = source_image(&capture_context, frame, vk::Format::R8G8B8A8_UNORM, &bytes);
 				let mut converter = InputConverter::new(
 					capture_context.clone(),
-					ConversionQueueMode::Auto,
-					frame,
-					extent,
-					output,
-					alignment,
-					ColorSpace::Bt709,
-					color.full_range,
+					ConverterConfig {
+						queue: ConversionQueueMode::Auto,
+						frame,
+						extent,
+						format: output,
+						row_alignment: alignment,
+						color_space: ColorSpace::Bt709,
+						full_range: color.full_range,
+					},
 				)
 				.unwrap();
 				let mut stream = Vec::new();
@@ -2811,13 +2831,15 @@ mod gpu {
 			let extent = conversion_extent(case.codec, w, h).unwrap();
 			let mut converter = InputConverter::new(
 				context.clone(),
-				ConversionQueueMode::Auto,
-				(w, h),
-				extent,
-				case.output,
-				4,
-				ColorSpace::Bt709,
-				true,
+				ConverterConfig {
+					queue: ConversionQueueMode::Auto,
+					frame: (w, h),
+					extent,
+					format: case.output,
+					row_alignment: 4,
+					color_space: ColorSpace::Bt709,
+					full_range: true,
+				},
 			)
 			.unwrap();
 			let mut stream = Vec::new();
@@ -2847,7 +2869,8 @@ mod gpu {
 					)),
 				};
 				let recovery =
-					block_on(super::super::super::encode_static_recovery(&mut encoder, restore).unwrap()).unwrap();
+					block_on(super::super::super::conventional::encode_static_recovery(&mut encoder, restore).unwrap())
+						.unwrap();
 				assert!(recovery.is_key_frame, "the recovery frame is an IDR");
 				stream.extend(recovery.data);
 			}
@@ -2914,13 +2937,15 @@ mod gpu {
 				for mode in [ConversionQueueMode::Graphics, ConversionQueueMode::Auto] {
 					let mut converter = InputConverter::new(
 						context.clone(),
-						mode,
-						frame,
-						extent,
-						format,
-						4,
-						ColorSpace::Bt709,
-						false,
+						ConverterConfig {
+							queue: mode,
+							frame,
+							extent,
+							format,
+							row_alignment: 4,
+							color_space: ColorSpace::Bt709,
+							full_range: false,
+						},
 					)
 					.unwrap();
 					for _ in 0..20 {

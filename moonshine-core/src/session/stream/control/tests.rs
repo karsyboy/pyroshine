@@ -1,0 +1,1052 @@
+use super::cipher::ControlCipher;
+use super::cipher::control_nonce;
+use super::cipher::decrypt_control;
+use super::cipher::encode_client_control;
+use super::cipher::encode_control;
+use super::cipher::plaintext_control;
+use super::protocol::CONTROL_HEADER_LENGTH;
+use super::protocol::ControlMessage;
+use super::protocol::ControlMessageType;
+use super::protocol::ControlParseError;
+use super::*;
+use crate::crypto::decrypt;
+use crate::session::capture::frame::HdrModeState;
+use crate::session::capture::input::CaptureInputEvent;
+use crate::session::keys::ActiveKeys;
+use crate::session::manager::SessionShutdownReason;
+use crate::session::status::ClientPresence;
+use crate::session::stream::audio::AudioStartHandle;
+use crate::session::stream::control::input::InputHandler;
+use crate::session::stream::video::VideoStreamHandle;
+use async_shutdown::ShutdownManager;
+use tokio::sync::watch;
+
+const KEY: [u8; 16] = [3; 16];
+
+/// Deterministic xorshift generator for bounded fuzz corpora.
+struct Rng(u64);
+
+impl Rng {
+	fn next(&mut self) -> u64 {
+		self.0 ^= self.0 << 13;
+		self.0 ^= self.0 >> 7;
+		self.0 ^= self.0 << 17;
+		self.0
+	}
+
+	fn bytes(&mut self, len: usize) -> Vec<u8> {
+		(0..len).map(|_| self.next() as u8).collect()
+	}
+}
+
+const KNOWN_TYPES: [u16; 15] = [
+	0x0001, 0x0109, 0x010b, 0x010e, 0x0200, 0x0201, 0x0204, 0x0206, 0x0302, 0x0301, 0x0307, 0x5500, 0x5501, 0x5502,
+	0x5503,
+];
+
+fn input_data(event: &[u8]) -> Vec<u8> {
+	let mut body = (event.len() as u32).to_be_bytes().to_vec();
+	body.extend(event);
+	plaintext_control(0x0206, &body)
+}
+
+/// Valid messages of every type with a fixed body layout.
+fn fixtures() -> Vec<Vec<u8>> {
+	let key_down = [0x03, 0, 0, 0, 0, 0x41, 0, 0, 0, 0];
+	vec![
+		plaintext_control(0x0200, &[]),
+		plaintext_control(0x0302, &[]),
+		plaintext_control(0x0307, &[]),
+		plaintext_control(0x0301, &[0; 24]),
+		plaintext_control(0x5502, &[0; 24]),
+		input_data(&key_down),
+		encode_client_control(&KEY, 9, &input_data(&key_down)),
+	]
+}
+
+/// Astra's reproduction (`06 02 00 00`) previously panicked while slicing.
+#[test]
+fn short_input_data_is_a_structured_error() {
+	assert_eq!(
+		ControlMessage::from_bytes(&[0x06, 0x02, 0, 0]).unwrap_err(),
+		ControlParseError::Truncated { needed: 8, actual: 4 }
+	);
+}
+
+#[test]
+fn every_truncation_is_bounded() {
+	for fixture in fixtures() {
+		assert!(ControlMessage::from_bytes(&fixture).is_ok(), "fixture {fixture:02x?}");
+		for len in 0..fixture.len() {
+			// Raw prefix: the declared length no longer matches.
+			assert!(ControlMessage::from_bytes(&fixture[..len]).is_err(), "prefix {len}");
+			// Consistent header: exercise each type's own minimum layout.
+			if len >= CONTROL_HEADER_LENGTH {
+				let mut consistent = fixture[..len].to_vec();
+				consistent[2..4].copy_from_slice(&((len - CONTROL_HEADER_LENGTH) as u16).to_le_bytes());
+				let _ = ControlMessage::from_bytes(&consistent);
+			}
+		}
+	}
+	// Types whose layout requires a minimum body report truncation.
+	for (message_type, minimum) in [(0x0001, 24), (0x0206, 4), (0x5502, 21)] {
+		for len in 0..minimum {
+			assert!(matches!(
+				ControlMessage::from_bytes(&plaintext_control(message_type, &vec![0; len])),
+				Err(ControlParseError::Truncated { .. })
+			));
+		}
+	}
+	// Malformed invalidation ranges fall back to a full invalidation.
+	assert!(matches!(
+		ControlMessage::from_bytes(&plaintext_control(0x0301, &[1; 4])),
+		Ok(ControlMessage::InvalidateReferenceFrames {
+			first: 0,
+			last: u32::MAX
+		})
+	));
+}
+
+#[test]
+fn mismatched_lengths_are_rejected() {
+	let mut message = plaintext_control(0x0200, &[0; 4]);
+	message[2] = 5;
+	assert_eq!(
+		ControlMessage::from_bytes(&message).unwrap_err(),
+		ControlParseError::LengthMismatch { declared: 5, actual: 4 }
+	);
+	message[2] = 3;
+	assert!(ControlMessage::from_bytes(&message).is_err());
+	// The inner input length must cover the event exactly.
+	let mut input = input_data(&[0x03, 0, 0, 0, 0, 0x41, 0, 0, 0, 0]);
+	input[7] += 1;
+	assert!(matches!(
+		ControlMessage::from_bytes(&input),
+		Err(ControlParseError::LengthMismatch { .. })
+	));
+}
+
+#[test]
+fn unknown_types_are_ignorable() {
+	assert!(matches!(
+		ControlMessage::from_bytes(&plaintext_control(0x7777, &[1, 2, 3])),
+		Ok(ControlMessage::Unknown(0x7777))
+	));
+	assert!(matches!(
+		ControlMessage::from_decrypted(&plaintext_control(0x5504, &[])),
+		Ok(ControlMessage::Unknown(0x5504))
+	));
+}
+
+#[test]
+fn nested_encrypted_envelope_is_rejected() {
+	let inner = encode_client_control(&KEY, 1, &plaintext_control(0x0302, &[]));
+	let outer = encode_client_control(&KEY, 2, &inner);
+	let Ok(ControlMessage::Encrypted {
+		sequence_number,
+		tag,
+		ciphertext,
+	}) = ControlMessage::from_bytes(&outer)
+	else {
+		panic!("expected an envelope");
+	};
+	let decrypted = decrypt_control(&KEY, sequence_number, &tag, ciphertext).unwrap();
+	assert_eq!(
+		ControlMessage::from_decrypted(&decrypted).unwrap_err(),
+		ControlParseError::NestedEncryption
+	);
+	// Host- and client-originated nonces differ, and so do keys.
+	assert!(decrypt_control(&[4; 16], sequence_number, &tag, ciphertext).is_err());
+	assert!(decrypt_control(&KEY[..15], sequence_number, &tag, ciphertext).is_err());
+	let host = encode_control(&KEY, 2, &inner).unwrap();
+	let Ok(ControlMessage::Encrypted { tag, ciphertext, .. }) = ControlMessage::from_bytes(&host) else {
+		panic!("expected an envelope");
+	};
+	assert!(decrypt_control(&KEY, 2, &tag, ciphertext).is_err());
+}
+
+#[test]
+fn cached_control_cipher_matches_reference_reuses_buffers_and_rotates_keys() {
+	use crate::session::keys::{KeyLedger, RemoteInputKey, RemoteInputKeyId, SessionKeyData};
+
+	let mut ledger = KeyLedger::default();
+	let keys1 = ledger.publish(SessionKeyData::new(
+		RemoteInputKey::from_bytes(KEY),
+		RemoteInputKeyId::new(1),
+	));
+	let mut cipher = ControlCipher::from_keys(&keys1);
+	let payload = plaintext_control(0x0302, &[1, 2, 3, 4]);
+
+	let expected_host = encode_control(&KEY, 42, &payload).unwrap();
+	let actual_host = cipher.encrypt_host(42, &payload).unwrap().to_vec();
+	assert_eq!(actual_host, expected_host);
+	let tx_ptr = cipher.tx_buf.as_ptr();
+	let _ = cipher.encrypt_host(43, &payload).unwrap();
+	assert_eq!(
+		cipher.tx_buf.as_ptr(),
+		tx_ptr,
+		"tx_buf should be reused without realloc"
+	);
+
+	let client_pkt = encode_client_control(&KEY, 7, &payload);
+	let Ok(ControlMessage::Encrypted {
+		sequence_number,
+		tag,
+		ciphertext,
+	}) = ControlMessage::from_bytes(&client_pkt)
+	else {
+		panic!("expected encrypted client packet");
+	};
+	assert_eq!(
+		cipher.decrypt_client(sequence_number, &tag, ciphertext).unwrap(),
+		payload
+	);
+	let rx_ptr = cipher.rx_buf.as_ptr();
+	assert_eq!(
+		cipher.decrypt_client(sequence_number, &tag, ciphertext).unwrap(),
+		payload
+	);
+	assert_eq!(
+		cipher.rx_buf.as_ptr(),
+		rx_ptr,
+		"rx_buf should be reused without realloc"
+	);
+
+	// Key rotation updates the cached cipher on generation change.
+	let key2 = [0x99u8; 16];
+	let keys2 = ledger.publish(SessionKeyData::new(
+		RemoteInputKey::from_bytes(key2),
+		RemoteInputKeyId::new(2),
+	));
+	cipher.sync(&keys2);
+	assert!(cipher.decrypt_client(sequence_number, &tag, ciphertext).is_err());
+	let client_pkt2 = encode_client_control(&key2, 8, &payload);
+	let Ok(ControlMessage::Encrypted {
+		sequence_number,
+		tag,
+		ciphertext,
+	}) = ControlMessage::from_bytes(&client_pkt2)
+	else {
+		panic!("expected encrypted client packet");
+	};
+	assert_eq!(
+		cipher.decrypt_client(sequence_number, &tag, ciphertext).unwrap(),
+		payload
+	);
+	assert_eq!(
+		cipher.encrypt_host(9, &payload).unwrap(),
+		encode_control(&key2, 9, &payload).unwrap().as_slice()
+	);
+}
+
+#[test]
+fn arbitrary_bytes_never_panic() {
+	let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+	let fixtures = fixtures();
+	for _ in 0..50_000 {
+		let len = (rng.next() % 64) as usize;
+		let mut buffer = rng.bytes(len);
+		match rng.next() % 4 {
+			// Bias towards known types with a consistent length field.
+			0 | 1 if len >= 4 => {
+				let message_type = KNOWN_TYPES[(rng.next() as usize) % KNOWN_TYPES.len()];
+				buffer[..2].copy_from_slice(&message_type.to_le_bytes());
+				buffer[2..4].copy_from_slice(&((len - 4) as u16).to_le_bytes());
+			},
+			// Mutate a valid fixture.
+			2 => {
+				buffer = fixtures[(rng.next() as usize) % fixtures.len()].clone();
+				let index = (rng.next() as usize) % buffer.len();
+				buffer[index] ^= rng.next() as u8 | 1;
+			},
+			_ => {},
+		}
+		let _ = ControlMessage::from_bytes(&buffer);
+		let _ = ControlMessage::from_decrypted(&buffer);
+		if let Ok(ControlMessage::InputData(event)) = ControlMessage::from_bytes(&buffer) {
+			let _ = input::parse_input_event(event);
+		}
+	}
+}
+
+mod enet {
+	use crate::session::ids::AuthorizationGeneration;
+	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+	use std::sync::atomic::{AtomicUsize, Ordering};
+	use std::sync::{Arc, Mutex};
+	use std::time::{Duration, Instant};
+
+	use tokio_enet::{Event, Host, HostConfig, Packet, PacketMode, PeerId};
+
+	use super::*;
+	use crate::session::authorization::StreamAuthorization;
+	use crate::session::keys::KeyLedger;
+	use crate::session::stream::video::transport::VideoPacketMessage;
+	use crate::session::{RemoteInputKey, RemoteInputKeyId, SessionKeyData};
+
+	const NEW_KEY: [u8; 16] = [5; 16];
+	const CLIENT_IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
+	/// `[stream].timeout` for lifecycle tests, which must outlast it.
+	const SHORT_TIMEOUT: u64 = 1;
+
+	fn timeouts(count: f64) -> Duration {
+		Duration::from_secs_f64(SHORT_TIMEOUT as f64 * count)
+	}
+
+	struct Client {
+		host: Host,
+		peer: PeerId,
+		sequence: u32,
+		connected: bool,
+		disconnected: bool,
+		received: Vec<Vec<u8>>,
+	}
+
+	impl Client {
+		async fn connect(ip: Ipv4Addr, server: SocketAddr, data: u32) -> Self {
+			let mut host = Host::new(HostConfig {
+				address: Some(SocketAddr::new(IpAddr::V4(ip), 0)),
+				peer_count: 1,
+				channel_limit: 0x20,
+				..Default::default()
+			})
+			.unwrap();
+			let peer = host.connect(server, 0x20, data).unwrap();
+			let mut client = Self {
+				host,
+				peer,
+				sequence: 0,
+				connected: false,
+				disconnected: false,
+				received: Vec::new(),
+			};
+			client.pump(Duration::from_millis(150)).await;
+			assert!(client.connected, "ENet transport connects before authorization");
+			client
+		}
+
+		async fn pump(&mut self, duration: Duration) {
+			let deadline = Instant::now() + duration;
+			while Instant::now() < deadline {
+				match self.host.service(Duration::from_millis(5)).await {
+					Ok(Some(Event::Connect { .. })) => self.connected = true,
+					Ok(Some(Event::Disconnect { .. })) => self.disconnected = true,
+					Ok(Some(Event::Receive { packet, .. })) => self.received.push(packet.data().to_vec()),
+					_ => {},
+				}
+			}
+		}
+
+		/// Pump until the server's disconnect arrives, for at most `limit`, so
+		/// a slow runner cannot fail the test while a lost disconnect still does.
+		async fn pump_until_disconnected(&mut self, limit: Duration) {
+			let deadline = Instant::now() + limit;
+			while !self.disconnected && Instant::now() < deadline {
+				self.pump(Duration::from_millis(20)).await;
+			}
+		}
+
+		async fn send_raw(&mut self, bytes: &[u8]) {
+			if let Some(peer) = self.host.peer_mut(self.peer) {
+				let _ = peer.send(0, Packet::new(bytes, PacketMode::ReliableSequenced));
+			}
+			self.pump(Duration::from_millis(60)).await;
+		}
+
+		/// Send an encrypted message, returning the envelope for replay tests.
+		async fn send(&mut self, key: &[u8], message: &[u8]) -> Vec<u8> {
+			let envelope = encode_client_control(key, self.sequence, message);
+			self.sequence += 1;
+			self.send_raw(&envelope).await;
+			envelope
+		}
+
+		/// Ping as a streaming Moonlight client does, for `duration`.
+		async fn keep_alive(&mut self, key: &[u8], duration: Duration) {
+			let deadline = Instant::now() + duration;
+			while Instant::now() < deadline {
+				self.send(key, &ping()).await;
+				self.pump(Duration::from_millis(190)).await;
+			}
+		}
+
+		/// A clean ENet disconnect, as when Moonlight ends the stream.
+		async fn disconnect(&mut self) {
+			if let Some(peer) = self.host.peer_mut(self.peer) {
+				peer.disconnect(0);
+			}
+			self.pump(Duration::from_millis(150)).await;
+		}
+
+		/// Decrypt host-originated control messages received so far.
+		fn feedback(&self, key: &[u8]) -> Vec<Vec<u8>> {
+			self.received
+				.iter()
+				.filter_map(|packet| match ControlMessage::from_bytes(packet) {
+					Ok(ControlMessage::Encrypted {
+						sequence_number,
+						tag,
+						ciphertext,
+					}) => decrypt(ciphertext, key, &control_nonce(sequence_number, b'H'), &tag).ok(),
+					_ => None,
+				})
+				.collect()
+		}
+
+		fn hdr_messages(&self, key: &[u8]) -> usize {
+			self.feedback(key)
+				.iter()
+				.filter(|message| message.starts_with(&0x010e_u16.to_le_bytes()))
+				.count()
+		}
+	}
+
+	fn key_down_a() -> Vec<u8> {
+		input_data(&[0x03, 0, 0, 0, 0, 0x41, 0, 0, 0, 0])
+	}
+
+	fn ping() -> Vec<u8> {
+		plaintext_control(0x0200, &[])
+	}
+
+	fn request_idr() -> Vec<u8> {
+		plaintext_control(0x0302, &[])
+	}
+
+	fn start_b() -> Vec<u8> {
+		plaintext_control(0x0307, &[])
+	}
+
+	/// A control worker started through [`ControlStream::start`], so it is
+	/// supervised by a `WorkerGuard` exactly as in a session: if the loop ever
+	/// exits, `stop` records `ControlStreamStopped` and the session manager's
+	/// watchdog would tear the session (and its application) down.
+	struct Server {
+		addr: SocketAddr,
+		stop: ShutdownManager<SessionShutdownReason>,
+		authorization_tx: watch::Sender<StreamAuthorization>,
+		keys_tx: watch::Sender<ActiveKeys>,
+		ledger: KeyLedger,
+		hdr_tx: watch::Sender<HdrModeState>,
+		presses: Arc<AtomicUsize>,
+		/// Keys released by each input reset.
+		resets: Arc<Mutex<Vec<Vec<u32>>>>,
+		video_pauses: Arc<AtomicUsize>,
+		audio_pauses: Arc<AtomicUsize>,
+		idr: tokio::sync::broadcast::Receiver<()>,
+		presence: watch::Receiver<ClientPresence>,
+	}
+
+	impl Server {
+		fn start(stream_timeout: u64) -> Self {
+			Self::start_with(stream_timeout, true)
+		}
+
+		/// `video_alive: false` drops the video packet worker, so pausing video
+		/// fails as it does when that subsystem has died.
+		fn start_with(stream_timeout: u64, video_alive: bool) -> Self {
+			let mut authorization =
+				StreamAuthorization::new(AuthorizationGeneration::new(1), CLIENT_IP.into()).unwrap();
+			authorization.require_session_id();
+			let (authorization_tx, authorization_rx) = watch::channel(authorization);
+			let mut ledger = KeyLedger::default();
+			let (keys_tx, keys_rx) = watch::channel(ledger.publish(SessionKeyData::new(
+				RemoteInputKey::from_bytes(KEY),
+				RemoteInputKeyId::new(1),
+			)));
+
+			let host = Host::new(HostConfig {
+				address: Some(SocketAddr::new(CLIENT_IP.into(), 0)),
+				peer_count: 16,
+				channel_limit: 0x30,
+				..Default::default()
+			})
+			.unwrap();
+			let addr = host.local_addr().unwrap();
+			let stop = ShutdownManager::new();
+			let (input_tx, input_events) = calloop::channel::channel();
+			let presses = Arc::new(AtomicUsize::new(0));
+			let resets = Arc::new(Mutex::new(Vec::new()));
+			tokio::spawn({
+				let presses = presses.clone();
+				let resets = resets.clone();
+				let stop = stop.clone();
+				async move {
+					while !stop.is_shutdown_triggered() {
+						while let Ok(event) = input_events.try_recv() {
+							match event {
+								CaptureInputEvent::KeyDown { keycode: 30 } => {
+									presses.fetch_add(1, Ordering::SeqCst);
+								},
+								CaptureInputEvent::Reset { keys, ready, .. } => {
+									resets.lock().unwrap().push(keys);
+									ready.send(()).unwrap();
+								},
+								_ => {},
+							}
+						}
+						tokio::time::sleep(Duration::from_millis(1)).await;
+					}
+				}
+			});
+			let input_handler = InputHandler::new(input_tx, stop.clone(), Default::default(), None).unwrap();
+			let (video_handle, probe) = VideoStreamHandle::for_test();
+			let video_pauses = Arc::new(AtomicUsize::new(0));
+			let mut packet_rx = probe.packet_rx;
+			if video_alive {
+				tokio::spawn({
+					let pauses = video_pauses.clone();
+					async move {
+						while let Some(message) = packet_rx.recv().await {
+							if let VideoPacketMessage::Pause(ready) = message {
+								pauses.fetch_add(1, Ordering::SeqCst);
+								let _ = ready.send(());
+							}
+						}
+					}
+				});
+			} else {
+				packet_rx.close();
+			}
+			let (audio_trigger, audio_pauses) = AudioStartHandle::for_test();
+			let (hdr_tx, hdr_rx) = watch::channel(HdrModeState::new(false));
+			let presence_tx = Arc::new(watch::channel(ClientPresence::default()).0);
+			let presence = presence_tx.subscribe();
+			ControlStream {
+				stop: stop.clone(),
+				input_handler,
+				host,
+			}
+			.start(
+				Duration::from_secs(stream_timeout),
+				ControlStreamContext {
+					keys_rx,
+					authorization_rx,
+					presence: presence_tx,
+				},
+				video_handle,
+				audio_trigger,
+				hdr_rx,
+			);
+			Self {
+				addr,
+				stop,
+				authorization_tx,
+				keys_tx,
+				ledger,
+				hdr_tx,
+				presses,
+				resets,
+				video_pauses,
+				audio_pauses,
+				idr: probe.idr_rx,
+				presence,
+			}
+		}
+
+		/// Control ownership as last reported to session status.
+		fn presence(&self) -> ClientPresence {
+			*self.presence.borrow()
+		}
+
+		fn connect_data(&self) -> u32 {
+			self.authorization_tx.borrow().control_connect_data()
+		}
+
+		/// Connect a peer with the current generation's connect data.
+		async fn connect(&self) -> Client {
+			Client::connect(CLIENT_IP, self.addr, self.connect_data()).await
+		}
+
+		/// An authenticated `/resume`: a new generation and key for the same
+		/// session, published in the session manager's order.
+		fn resume(&mut self, generation: AuthorizationGeneration, key: [u8; 16]) {
+			let mut next = StreamAuthorization::new(generation, CLIENT_IP.into()).unwrap();
+			next.require_session_id();
+			self.authorization_tx.send_replace(next);
+			self.keys_tx.send_replace(self.ledger.publish(SessionKeyData::new(
+				RemoteInputKey::from_bytes(key),
+				RemoteInputKeyId::new(generation.get() as u32),
+			)));
+		}
+
+		/// The control worker is running and nothing has stopped the session.
+		fn assert_alive(&self, context: &str) {
+			assert_eq!(self.stop.shutdown_reason(), None, "{context}");
+		}
+
+		/// (video, audio) pause barriers acknowledged so far.
+		fn pauses(&self) -> (usize, usize) {
+			(
+				self.video_pauses.load(Ordering::SeqCst),
+				self.audio_pauses.load(Ordering::SeqCst),
+			)
+		}
+
+		fn resets(&self) -> Vec<Vec<u32>> {
+			self.resets.lock().unwrap().clone()
+		}
+
+		fn presses(&self) -> usize {
+			self.presses.swap(0, Ordering::SeqCst)
+		}
+
+		fn idrs(&mut self) -> usize {
+			std::iter::from_fn(|| self.idr.try_recv().ok()).count()
+		}
+
+		/// The user's `/cancel` (`SessionManager::stop_session`): the worker
+		/// exits, completes and releases its ENet port.
+		async fn cancel(self) {
+			self.stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
+			tokio::time::timeout(Duration::from_secs(5), self.stop.wait_shutdown_complete())
+				.await
+				.expect("control worker completes after an explicit stop");
+			assert_eq!(self.stop.shutdown_reason(), Some(SessionShutdownReason::UserStopped));
+			Host::new(HostConfig {
+				address: Some(self.addr),
+				..Default::default()
+			})
+			.expect("control port released");
+		}
+	}
+
+	/// Two-peer regression for SEC-002/BUG-001 over real loopback ENet:
+	/// unauthorized, plaintext, wrong-key, replayed, malformed and stale peers
+	/// cannot inject input, trigger recovery, take over feedback or end the
+	/// session; the authenticated client keeps working throughout.
+	#[tokio::test]
+	async fn control_is_bound_to_the_authenticated_peer_and_generation() {
+		let mut server = Server::start(60);
+		let connect_data = server.connect_data();
+		let request_idr = request_idr();
+
+		// Another host, or the client's address with wrong connect data.
+		let mut other_host = Client::connect(Ipv4Addr::new(127, 0, 0, 2), server.addr, connect_data).await;
+		let mut wrong_data = Client::connect(CLIENT_IP, server.addr, connect_data ^ 1).await;
+		// Rejected peers are reset server-side: their slot is freed and later
+		// packets are ignored (tokio-enet does not notify the remote).
+		other_host.send(&KEY, &request_idr).await;
+		wrong_data.send(&KEY, &request_idr).await;
+		assert_eq!(server.idrs(), 0);
+
+		// Same-address peers that know the connect data but not the key.
+		let mut legit = server.connect().await;
+		let mut plaintext = server.connect().await;
+		let mut wrong_key = server.connect().await;
+		let mut malformed = server.connect().await;
+		plaintext.send_raw(&key_down_a()).await;
+		plaintext.send_raw(&request_idr).await;
+		wrong_key.send(&[9; 16], &key_down_a()).await;
+		malformed.send_raw(&[0x06, 0x02, 0, 0]).await;
+		legit.pump(Duration::from_millis(50)).await;
+		// A rejected peer stays rejected even once it sends valid messages.
+		plaintext.send(&KEY, &request_idr).await;
+		assert_eq!(server.presses(), 0, "no injected input");
+		assert_eq!(server.idrs(), 0, "no injected recovery");
+
+		// The authenticated client is dispatched.
+		legit.send(&KEY, &key_down_a()).await;
+		let captured = legit.send(&KEY, &request_idr).await;
+		assert_eq!(server.presses(), 1);
+		assert_eq!(server.idrs(), 1);
+
+		// Replays (through the client or another peer) and malformed packets
+		// from the active client are dropped without ending the session.
+		let mut replayer = server.connect().await;
+		replayer.send_raw(&captured).await;
+		legit.send_raw(&captured).await;
+		legit.send_raw(&[0x06, 0x02, 0, 0]).await;
+		legit.send_raw(&[0xff; 3]).await;
+		assert_eq!(server.idrs(), 0, "replayed recovery request");
+		replayer.send(&KEY, &request_idr).await;
+		assert_eq!(server.idrs(), 0, "another peer cannot take over the active client");
+		legit.send(&KEY, &request_idr).await;
+		assert_eq!(server.idrs(), 1, "client still served after its malformed packets");
+		server.assert_alive("rejected packets never stop the control worker");
+
+		// Only the active client receives feedback.
+		legit.send(&KEY, &start_b()).await;
+		legit.pump(Duration::from_millis(50)).await;
+		assert_eq!(legit.hdr_messages(&KEY), 1, "HDR mode feedback after StartB");
+		for peer in [&other_host, &wrong_data, &plaintext, &wrong_key, &malformed, &replayer] {
+			assert!(peer.received.is_empty());
+		}
+
+		// A resume replaces the generation and key: the previous client is
+		// disconnected and cannot act, without pausing the new epoch.
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
+		legit.pump_until_disconnected(Duration::from_secs(5)).await;
+		assert!(legit.disconnected, "stale generation peer is disconnected");
+		legit.send(&KEY, &request_idr).await;
+		let mut stale = Client::connect(CLIENT_IP, server.addr, connect_data).await;
+		stale.send(&KEY, &request_idr).await;
+		stale.send(&NEW_KEY, &request_idr).await;
+		assert_eq!(server.idrs(), 0);
+		assert_eq!(server.pauses(), (0, 0));
+		assert_eq!(server.resets(), vec![vec![30]], "replacement releases the old held key");
+
+		let mut resumed = server.connect().await;
+		resumed.send(&NEW_KEY, &key_down_a()).await;
+		resumed.send(&NEW_KEY, &request_idr).await;
+		assert_eq!(server.idrs(), 1);
+
+		// The active client's disconnect pauses delivery for its resume.
+		resumed.disconnect().await;
+		assert_eq!(server.pauses(), (1, 1));
+		assert_eq!(
+			server.resets(),
+			vec![vec![30], vec![30]],
+			"active disconnect releases the new held key"
+		);
+		server.cancel().await;
+	}
+
+	/// Client loss is not session loss: after a clean disconnect the control
+	/// worker keeps the session detached for several stream timeouts without
+	/// re-detaching, a `/resume` client takes over the same worker, its pings
+	/// keep it beyond the timeout, and only an explicit cancel ends the worker.
+	#[tokio::test]
+	async fn clean_disconnect_detaches_and_outlives_the_stream_timeout() {
+		let mut server = Server::start(SHORT_TIMEOUT);
+		let mut client = server.connect().await;
+		client.send(&KEY, &key_down_a()).await;
+		client.send(&KEY, &request_idr()).await;
+		assert_eq!((server.presses(), server.idrs()), (1, 1));
+
+		client.disconnect().await;
+		assert_eq!(server.resets(), vec![vec![30]], "held key released");
+		assert_eq!(server.pauses(), (1, 1), "media to the old endpoints paused");
+
+		tokio::time::sleep(timeouts(3.5)).await;
+		server.assert_alive("a detached session outlives the stream timeout");
+		assert_eq!(server.pauses(), (1, 1), "no repeated detach without a peer");
+		assert_eq!(server.resets().len(), 1);
+
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
+		let mut resumed = server.connect().await;
+		resumed.send(&NEW_KEY, &key_down_a()).await;
+		resumed.send(&NEW_KEY, &request_idr()).await;
+		assert_eq!((server.presses(), server.idrs()), (1, 1), "resumed client is served");
+		resumed.keep_alive(&NEW_KEY, timeouts(2.5)).await;
+		resumed.send(&NEW_KEY, &request_idr()).await;
+		assert_eq!(server.idrs(), 1, "pings keep the resumed client active");
+		assert_eq!(server.pauses(), (1, 1));
+		assert_eq!(server.resets().len(), 1);
+		server.assert_alive("resumed session");
+		server.cancel().await;
+	}
+
+	/// Session status reports media as flowing only while the peer that
+	/// authenticated the current generation owns the control stream: a
+	/// disconnect leaves a retained session, a resume awaits the new peer.
+	/// A browser's generation (see `session::browser`) is owned by the browser at once: its
+	/// commands drive input and the media, a new generation ends its stream, and a closed link
+	/// detaches it like a disconnected peer.
+	#[tokio::test]
+	async fn a_browser_generation_is_owned_until_replaced_or_closed() {
+		use crate::session::browser::{BrowserCommand, BrowserEndpoint, BrowserEvent};
+		let server = Server::start(60);
+		let (endpoint, mut link) = BrowserEndpoint::new();
+		server.authorization_tx.send_replace(
+			StreamAuthorization::new(AuthorizationGeneration::new(2), CLIENT_IP.into())
+				.unwrap()
+				.with_browser(Some(endpoint)),
+		);
+		let mut presence = server.presence.clone();
+		tokio::time::timeout(
+			Duration::from_secs(5),
+			presence.wait_for(|presence| presence.generation == AuthorizationGeneration::new(2) && presence.attached),
+		)
+		.await
+		.expect("the browser owns its generation without a network peer")
+		.unwrap();
+
+		link.commands.send(BrowserCommand::Start).await.unwrap();
+		link.commands
+			.send(BrowserCommand::Input(vec![0x03, 0, 0, 0, 0, 0x41, 0, 0, 0, 0]))
+			.await
+			.unwrap();
+		let deadline = std::time::Instant::now() + Duration::from_secs(5);
+		while server.presses.load(Ordering::SeqCst) == 0 {
+			assert!(std::time::Instant::now() < deadline, "the browser's key press arrived");
+			tokio::time::sleep(Duration::from_millis(5)).await;
+		}
+
+		// A Moonlight /resume replaces the browser's generation and ends its stream.
+		server
+			.authorization_tx
+			.send_replace(StreamAuthorization::new(AuthorizationGeneration::new(3), CLIENT_IP.into()).unwrap());
+		let event = tokio::time::timeout(Duration::from_secs(5), link.events.recv())
+			.await
+			.expect("the browser learns that it lost the session");
+		assert!(matches!(event, Some(BrowserEvent::Ended(_))), "{event:?}");
+		tokio::time::timeout(
+			Duration::from_secs(5),
+			presence.wait_for(|presence| presence.generation == AuthorizationGeneration::new(3) && !presence.attached),
+		)
+		.await
+		.expect("the new generation waits for its own client")
+		.unwrap();
+		server
+			.stop
+			.trigger_shutdown(SessionShutdownReason::UserStopped)
+			.unwrap();
+		server.stop.wait_shutdown_complete().await;
+	}
+
+	#[tokio::test]
+	async fn a_closed_browser_link_detaches_the_session_for_resume() {
+		use crate::session::browser::BrowserEndpoint;
+		let server = Server::start(60);
+		let (endpoint, link) = BrowserEndpoint::new();
+		server.authorization_tx.send_replace(
+			StreamAuthorization::new(AuthorizationGeneration::new(2), CLIENT_IP.into())
+				.unwrap()
+				.with_browser(Some(endpoint)),
+		);
+		let mut presence = server.presence.clone();
+		tokio::time::timeout(
+			Duration::from_secs(5),
+			presence.wait_for(|presence| presence.generation == AuthorizationGeneration::new(2) && presence.attached),
+		)
+		.await
+		.unwrap()
+		.unwrap();
+		drop(link);
+		tokio::time::timeout(
+			Duration::from_secs(5),
+			presence.wait_for(|presence| {
+				presence.generation == AuthorizationGeneration::new(2) && !presence.attached && presence.was_attached
+			}),
+		)
+		.await
+		.expect("the session reports that its client left")
+		.unwrap();
+		assert_eq!(
+			server.video_pauses.load(Ordering::SeqCst),
+			1,
+			"video delivery paused for resume"
+		);
+		assert_eq!(
+			server.audio_pauses.load(Ordering::SeqCst),
+			1,
+			"audio delivery paused for resume"
+		);
+		server
+			.stop
+			.trigger_shutdown(SessionShutdownReason::UserStopped)
+			.unwrap();
+		server.stop.wait_shutdown_complete().await;
+	}
+
+	#[tokio::test]
+	async fn presence_reports_active_peer_ownership_per_generation() {
+		let mut server = Server::start(60);
+		let unattached = ClientPresence {
+			generation: AuthorizationGeneration::new(1),
+			attached: false,
+			was_attached: false,
+		};
+		let mut started = server.presence.clone();
+		tokio::time::timeout(
+			Duration::from_secs(5),
+			started.wait_for(|presence| presence.generation == AuthorizationGeneration::new(1)),
+		)
+		.await
+		.expect("the control worker reports its generation")
+		.unwrap();
+		assert_eq!(server.presence(), unattached);
+
+		let mut client = server.connect().await;
+		client.pump(Duration::from_millis(50)).await;
+		assert_eq!(server.presence(), unattached, "an ENet connection is not an owner");
+		client.send(&KEY, &ping()).await;
+		assert!(server.presence().attached, "authentication attaches the client");
+
+		client.disconnect().await;
+		client.pump(Duration::from_millis(50)).await;
+		assert_eq!(
+			server.presence(),
+			ClientPresence {
+				generation: AuthorizationGeneration::new(1),
+				attached: false,
+				was_attached: true,
+			},
+			"a disconnect retains a detached session"
+		);
+
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
+		let mut resumed = server.connect().await;
+		resumed.pump(Duration::from_millis(50)).await;
+		assert_eq!(
+			server.presence(),
+			ClientPresence {
+				generation: AuthorizationGeneration::new(2),
+				attached: false,
+				was_attached: false,
+			},
+			"a resumed generation waits for its own client"
+		);
+		resumed.send(&NEW_KEY, &ping()).await;
+		resumed.pump(Duration::from_millis(50)).await;
+		assert_eq!(
+			server.presence(),
+			ClientPresence {
+				generation: AuthorizationGeneration::new(2),
+				attached: true,
+				was_attached: true,
+			}
+		);
+
+		let presence = server.presence.clone();
+		server.cancel().await;
+		assert!(!presence.borrow().attached, "a stopped control stream owns no client");
+	}
+
+	/// A client that vanishes without an ENet disconnect (crash, suspend,
+	/// network loss) is detached once its liveness deadline passes: input is
+	/// released, media paused, feedback retired and the transport closed,
+	/// while the worker and session stay alive and resumable.
+	#[tokio::test]
+	async fn silent_peer_is_detached_without_stopping_the_session() {
+		let mut server = Server::start(SHORT_TIMEOUT);
+		let mut client = server.connect().await;
+		client.send(&KEY, &key_down_a()).await;
+		client.send(&KEY, &start_b()).await;
+		client.keep_alive(&KEY, timeouts(1.5)).await;
+		assert_eq!(client.hdr_messages(&KEY), 1);
+		assert_eq!(server.pauses(), (0, 0), "a pinging peer is not detached");
+		assert!(server.resets().is_empty());
+
+		// The client stops servicing its connection entirely.
+		tokio::time::sleep(timeouts(2.0)).await;
+		assert_eq!(server.resets(), vec![vec![30]], "held key released");
+		assert_eq!(server.pauses(), (1, 1), "media to the old endpoints paused");
+		server.assert_alive("peer timeout is a detach, not a session stop");
+
+		// Feedback no longer reaches it, its transport was closed, and its
+		// late messages neither reattach it nor act.
+		server.hdr_tx.send_replace(HdrModeState::new(true));
+		client.send(&KEY, &ping()).await;
+		client.send(&KEY, &request_idr()).await;
+		client.pump_until_disconnected(Duration::from_secs(5)).await;
+		assert!(client.disconnected, "stale peer is disconnected");
+		assert_eq!(client.hdr_messages(&KEY), 1, "no feedback to the retired peer");
+		assert_eq!(server.idrs(), 0);
+
+		tokio::time::sleep(timeouts(3.0)).await;
+		server.assert_alive("detached session survives several timeouts");
+		assert_eq!(server.pauses(), (1, 1), "the timeout does not repeat without a peer");
+		assert_eq!(server.resets().len(), 1);
+
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
+		let mut resumed = server.connect().await;
+		resumed.send(&NEW_KEY, &start_b()).await;
+		resumed.send(&NEW_KEY, &request_idr()).await;
+		resumed.pump(Duration::from_millis(50)).await;
+		assert_eq!(server.idrs(), 1, "the retained session resumes");
+		assert!(resumed.hdr_messages(&NEW_KEY) >= 1, "feedback reaches the new peer");
+		server.cancel().await;
+	}
+
+	/// A previous peer's resume replacement, original deadline and late
+	/// disconnect cannot reset, pause, detach or take feedback from the peer
+	/// that replaced it; that peer is detached only by its own deadline.
+	#[tokio::test]
+	async fn stale_peer_cannot_detach_its_replacement() {
+		let mut server = Server::start(SHORT_TIMEOUT);
+		let mut old = server.connect().await;
+		old.send(&KEY, &key_down_a()).await;
+		assert_eq!(server.presses(), 1);
+
+		// `/resume` before the old peer's deadline. The generation change
+		// releases its key; the resume's ANNOUNCE pauses media, not control.
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
+		let mut new = server.connect().await;
+		new.send(&NEW_KEY, &key_down_a()).await;
+		new.send(&NEW_KEY, &start_b()).await;
+		assert_eq!(server.presses(), 1);
+		assert_eq!(server.resets(), vec![vec![30]]);
+
+		// The old deadline passes, then the old transport disconnects late.
+		new.keep_alive(&NEW_KEY, timeouts(1.5)).await;
+		// Bounded below `new`'s own liveness deadline, which is not serviced here.
+		old.pump_until_disconnected(timeouts(0.5)).await;
+		assert!(old.disconnected, "replaced peer is disconnected");
+		old.send(&KEY, &ping()).await;
+		new.keep_alive(&NEW_KEY, timeouts(1.5)).await;
+
+		server.assert_alive("stale events never stop the session");
+		assert_eq!(server.pauses(), (0, 0), "stale events never pause the replacement");
+		assert_eq!(
+			server.resets(),
+			vec![vec![30]],
+			"the replacement's held key is untouched"
+		);
+		new.send(&NEW_KEY, &request_idr()).await;
+		assert_eq!(server.idrs(), 1, "the replacement is still the active peer");
+		server.hdr_tx.send_replace(HdrModeState::new(true));
+		new.pump(Duration::from_millis(100)).await;
+		assert_eq!(new.hdr_messages(&NEW_KEY), 2, "the replacement keeps its feedback");
+		assert_eq!(old.hdr_messages(&KEY), 0);
+
+		// The replacement falling silent is detached by its own deadline.
+		tokio::time::sleep(timeouts(2.0)).await;
+		assert_eq!(server.pauses(), (1, 1));
+		assert_eq!(server.resets(), vec![vec![30], vec![30]]);
+		server.assert_alive("replacement timeout is a detach");
+		server.cancel().await;
+	}
+
+	/// Supervision is not weakened: a detach that cannot complete because a
+	/// session subsystem has died ends the worker, which stops the session
+	/// with `ControlStreamStopped` for the manager's watchdog to tear down.
+	#[tokio::test]
+	async fn failed_detach_stops_the_session_as_a_control_failure() {
+		let server = Server::start_with(SHORT_TIMEOUT, false);
+		let mut client = server.connect().await;
+		client.send(&KEY, &request_idr()).await;
+		client.disconnect().await;
+		let reason = tokio::time::timeout(Duration::from_secs(5), server.stop.wait_shutdown_triggered())
+			.await
+			.expect("the control worker exits");
+		assert_eq!(reason, SessionShutdownReason::ControlStreamStopped);
+		tokio::time::timeout(Duration::from_secs(5), server.stop.wait_shutdown_complete())
+			.await
+			.expect("the control worker completes");
+	}
+}
+
+#[test]
+fn parses_sunshine_frame_fec_status_in_network_byte_order() {
+	let mut packet = vec![0u8; 28];
+	packet[0..2].copy_from_slice(&(ControlMessageType::FrameFecStatus as u16).to_le_bytes());
+	packet[2..4].copy_from_slice(&24u16.to_le_bytes());
+	packet[4..8].copy_from_slice(&42u32.to_be_bytes());
+	packet[8..10].copy_from_slice(&500u16.to_be_bytes());
+	packet[10..12].copy_from_slice(&497u16.to_be_bytes());
+	packet[12..14].copy_from_slice(&3u16.to_be_bytes());
+	packet[14..16].copy_from_slice(&100u16.to_be_bytes());
+	packet[16..18].copy_from_slice(&20u16.to_be_bytes());
+	packet[18..20].copy_from_slice(&98u16.to_be_bytes());
+	packet[20..22].copy_from_slice(&18u16.to_be_bytes());
+	packet[22] = 20;
+	packet[23] = 1;
+	packet[24] = 2;
+
+	let ControlMessage::FrameFecStatus(status) = ControlMessage::from_bytes(&packet).unwrap() else {
+		panic!("wrong control message type");
+	};
+	assert_eq!(status.frame_index, 42);
+	assert_eq!(status.highest_received_sequence_number, 500);
+	assert_eq!(status.next_contiguous_sequence_number, 497);
+	assert_eq!(status.missing_packets_before_highest, 3);
+	assert_eq!(status.total_data_packets, 100);
+	assert_eq!(status.total_parity_packets, 20);
+	assert_eq!(status.received_data_packets, 98);
+	assert_eq!(status.received_parity_packets, 18);
+	assert_eq!(status.fec_percentage, 20);
+	assert_eq!(status.block_index, 1);
+	assert_eq!(status.block_count, 2);
+}

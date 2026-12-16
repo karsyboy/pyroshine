@@ -1,6 +1,7 @@
 //! The web management API over a real listener: authentication, browser
 //! protections and the shared operations it exposes.
 
+use crate::management::HostCapabilities;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -40,10 +41,13 @@ async fn start() -> Server {
 	let facts = ServerFacts {
 		version: "test".into(),
 		config_path,
-		supported_codecs: crate::healthcheck::CODEC_H264,
+		host: HostCapabilities {
+			supported_codecs: crate::healthcheck::CODEC_H264,
+			dma_buf: true,
+			gpu_name: "Test GPU".into(),
+			..Default::default()
+		},
 		hdr_advertised: false,
-		dma_buf: true,
-		gpu_name: "Test GPU".into(),
 		health: None,
 	};
 	let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -52,10 +56,12 @@ async fn start() -> Server {
 	let management = Arc::new(Management::new(
 		facts,
 		&config,
-		crate::app_scanner::Library::fixed(&config.applications),
-		sessions,
-		clients.clone(),
-		Arc::new(Auth::open(directory.path().join("management.json"))),
+		crate::management::Services {
+			library: crate::app_scanner::Library::fixed(&config.applications),
+			sessions,
+			clients: clients.clone(),
+			auth: Arc::new(Auth::open(directory.path().join("management.json"))),
+		},
 		Some(format!("http://{address}/")),
 		shutdown.clone(),
 	));
@@ -76,7 +82,7 @@ async fn start() -> Server {
 	};
 	tokio::spawn({
 		let management = management.clone();
-		async move { crate::management::follow(&management).await }
+		async move { crate::management::observers::follow(&management).await }
 	});
 	tokio::spawn(server.serve(management.clone(), shutdown.clone()));
 	Server {

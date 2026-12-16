@@ -29,7 +29,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
-use crate::session::stream::video::{FecMode, UdpGsoSocket, VideoStreamConfig};
+use crate::session::stream::video::transport::UdpGsoSocket;
+use crate::session::stream::video::{FecMode, VideoStreamConfig};
 pub use plan::{ProbePlan, ProbeRequest, Shape};
 pub use recommend::{ClientStep, Confidence, Recommendation, Verdict};
 pub use sender::{HostRun, HostStep, Outcome};
@@ -316,7 +317,8 @@ impl Calibration {
 		.map_err(|error| CalibrationError::new(500, format!("Cannot start the calibration worker: {error}")))?;
 		let chunk_packets = match bound_rx.await {
 			Ok(Ok(chunk_packets)) => chunk_packets,
-			Ok(Err(())) => {
+			Ok(Err(error)) => {
+				tracing::warn!(%error, port = video.port, "Cannot open the video port for the calibration");
 				return Err(CalibrationError::new(
 					503,
 					"The video port is in use; end other streams and try again",
@@ -426,7 +428,7 @@ fn spawn_run(
 	port: u16,
 	context: sender::RunContext,
 	permit: OwnedSemaphorePermit,
-	bound: oneshot::Sender<Result<usize, ()>>,
+	bound: oneshot::Sender<std::io::Result<usize>>,
 	result: watch::Sender<Option<Arc<HostRun>>>,
 ) -> std::io::Result<()> {
 	std::thread::Builder::new()
@@ -435,16 +437,15 @@ fn spawn_run(
 			let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
 				Ok(runtime) => runtime,
 				Err(error) => {
-					tracing::warn!(%error, "Cannot create the calibration runtime");
-					let _ = bound.send(Err(()));
+					let _ = bound.send(Err(error));
 					return;
 				},
 			};
 			runtime.block_on(async move {
 				let socket = match UdpGsoSocket::new(&address, port).await {
 					Ok(socket) => socket,
-					Err(()) => {
-						let _ = bound.send(Err(()));
+					Err(error) => {
+						let _ = bound.send(Err(error));
 						return;
 					},
 				};

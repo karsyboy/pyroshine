@@ -1,0 +1,240 @@
+//! The connected controllers, on their own thread.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_shutdown::ShutdownManager;
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+
+use super::event::InputEvent;
+use super::gamepad::{GamepadConfig, GamepadInfo, GamepadUpdate, VirtualGamepad, VirtualIdentity};
+use super::ownership::FeedbackRoute;
+use super::slot::GamepadSlot;
+use crate::session::manager::SessionShutdownReason;
+use crate::session::stream::control::FeedbackCommand;
+
+/// Controllers a client can have: the active mask has 16 bits.
+const SLOTS: usize = 16;
+
+type Slots<D> = Arc<Mutex<[Option<GamepadSlot<D>>; SLOTS]>>;
+
+pub(super) enum GamepadCommand {
+	/// Input from the active peer, with that peer's feedback channel.
+	Input(InputEvent, mpsc::Sender<FeedbackCommand>),
+	/// The controlling peer lost ownership: neutralize and unbind every
+	/// controller, but keep the devices.
+	RevokeOwner(oneshot::Sender<()>),
+}
+
+struct Gamepads<D: VirtualGamepad, F> {
+	slots: Slots<D>,
+	config: GamepadConfig,
+	/// Wakes the timer task for a changed deadline.
+	timer_wake: Arc<Notify>,
+	create: F,
+}
+
+pub(super) async fn run_gamepad_handler<D, F>(
+	mut commands: mpsc::Receiver<GamepadCommand>,
+	stop: ShutdownManager<SessionShutdownReason>,
+	config: GamepadConfig,
+	create: F,
+) where
+	D: VirtualGamepad + 'static,
+	F: Fn(&GamepadInfo, FeedbackRoute, VirtualIdentity) -> std::io::Result<D>,
+{
+	let gamepads = Gamepads {
+		slots: Arc::new(Mutex::new([const { None }; SLOTS])),
+		config,
+		timer_wake: Arc::new(Notify::new()),
+		create,
+	};
+	// Advances gamepads with pending deadlines.
+	let timer = tokio::task::spawn_local(run_timer_task(gamepads.slots.clone(), gamepads.timer_wake.clone()));
+
+	while let Ok(Some(command)) = stop.wrap_cancel(commands.recv()).await {
+		match command {
+			GamepadCommand::RevokeOwner(done) => {
+				gamepads.revoke_owner().await;
+				let _ = done.send(());
+			},
+			GamepadCommand::Input(_, owner) if owner.is_closed() => {},
+			GamepadCommand::Input(event, owner) => gamepads.apply(event, &owner).await,
+		}
+	}
+
+	// The timer owns an Arc to every slot; explicitly stop it and drop devices
+	// on session shutdown so a later session cannot inherit them.
+	timer.abort();
+	for slot in gamepads.slots.lock().await.iter_mut() {
+		*slot = None;
+	}
+	tracing::debug!("Input handler stopped.");
+}
+
+impl<D, F> Gamepads<D, F>
+where
+	D: VirtualGamepad,
+	F: Fn(&GamepadInfo, FeedbackRoute, VirtualIdentity) -> std::io::Result<D>,
+{
+	/// The timer uses the same mutex, so after this it can never advance a
+	/// previous owner's state, and no native callback can reach the old (or any)
+	/// peer until a new owner claims a slot. Devices stay connected: a
+	/// retained-session reconnect must not look like an unplug to the running game.
+	async fn revoke_owner(&self) {
+		for slot in self.slots.lock().await.iter_mut().flatten() {
+			slot.revoke_owner();
+		}
+		self.timer_wake.notify_one();
+	}
+
+	async fn apply(&self, event: InputEvent, owner: &mpsc::Sender<FeedbackCommand>) {
+		tracing::trace!(?event, "Gamepad event");
+		match event {
+			InputEvent::GamepadInfo(info) => {
+				tracing::debug!("Gamepad info: {info:?}");
+				let mut slots = self.slots.lock().await;
+				let Some(slot) = slots.get_mut(usize::from(info.index)) else {
+					tracing::warn!("Received info for gamepad {}, but there are {SLOTS} slots.", info.index);
+					return;
+				};
+				if let Some(slot) = self.connect(slot, &info) {
+					slot.claim(owner);
+				}
+			},
+			InputEvent::GamepadTouch(touch) => {
+				self.with_slot(touch.index.into(), owner, |slot| slot.device.touch(&touch))
+					.await
+			},
+			InputEvent::GamepadMotion(motion) => {
+				self.with_slot(motion.index.into(), owner, |slot| slot.device.set_motion(&motion))
+					.await
+			},
+			InputEvent::GamepadBattery(battery) => {
+				self.with_slot(battery.index.into(), owner, |slot| slot.device.set_battery(&battery))
+					.await
+			},
+			InputEvent::GamepadUpdate(update) => self.update(&update, owner).await,
+			// Haptics are always on.
+			InputEvent::GamepadEnableHaptics => {},
+			_ => tracing::warn!("Gamepad handler received unexpected non-gamepad event."),
+		}
+	}
+
+	/// Give `owner` the connected gamepad `index`, and change it. Never waits on
+	/// the owner's feedback channel, so a full channel cannot stall gamepad
+	/// commands or shutdown.
+	async fn with_slot(
+		&self,
+		index: usize,
+		owner: &mpsc::Sender<FeedbackCommand>,
+		apply: impl FnOnce(&mut GamepadSlot<D>),
+	) {
+		match self.slots.lock().await.get_mut(index) {
+			Some(Some(slot)) => {
+				slot.claim(owner);
+				apply(slot);
+			},
+			Some(None) => tracing::warn!("Received input for gamepad {index}, which is not connected."),
+			None => tracing::warn!("Received input for gamepad {index}, but there are {SLOTS} slots."),
+		}
+	}
+
+	async fn update(&self, update: &GamepadUpdate, owner: &mpsc::Sender<FeedbackCommand>) {
+		let index = usize::from(update.index);
+		if index >= SLOTS {
+			tracing::warn!("Received input for gamepad {index}, but there are {SLOTS} slots.");
+			return;
+		}
+		let is_active = |index: usize| update.active_gamepad_mask & (1 << index) != 0;
+		let mut slots = self.slots.lock().await;
+		// Some clients (e.g. Moonlight Android OSC) send GamepadUpdate without a
+		// preceding GamepadInfo. Auto-create a default gamepad in that case.
+		if slots[index].is_none() && is_active(index) {
+			tracing::debug!("Received update for gamepad {index} before arrival, auto-creating default gamepad.");
+			self.connect(&mut slots[index], &GamepadInfo::default_for_index(index as u8));
+		}
+		match &mut slots[index] {
+			Some(slot) => {
+				slot.claim(owner);
+				slot.apply_buttons(update.button_flags(), Instant::now());
+				slot.device.apply_update(update);
+			},
+			None => tracing::warn!("Received input for gamepad {index}, which is not connected."),
+		}
+		// The client reports controllers that are no longer present: that is a
+		// real removal, so destroy the device. The remap state is owned by the
+		// slot, so dropping it resets hold-to-Home.
+		for (index, slot) in slots.iter_mut().enumerate() {
+			if slot.is_some() && !is_active(index) {
+				tracing::debug!("Gamepad {index} disconnected.");
+				*slot = None;
+			}
+		}
+	}
+
+	/// Make `slot` hold a device for `info`, reusing a compatible one. `None` if
+	/// a required device could not be created.
+	fn connect<'a>(&self, slot: &'a mut Option<GamepadSlot<D>>, info: &GamepadInfo) -> Option<&'a mut GamepadSlot<D>> {
+		let identity = info.virtual_identity(&self.config);
+		if slot.as_ref().is_some_and(|slot| slot.identity == identity) {
+			// Same native device: keep it plugged in for the running game.
+			let slot = slot.as_mut()?;
+			slot.info = *info;
+			return Some(slot);
+		}
+		// Destroy the old UHID device before reusing its MAC. This also handles
+		// late arrivals after compatibility creation and a changed subtype.
+		*slot = None;
+		match GamepadSlot::new(info, &self.config, self.timer_wake.clone(), &self.create) {
+			Ok(created) => Some(slot.insert(created)),
+			Err(error) => {
+				tracing::warn!(index = info.index, %error, "Failed to create a gamepad");
+				None
+			},
+		}
+	}
+}
+
+/// Retry interval for feedback an owner's full channel could not take.
+const FEEDBACK_RETRY: Duration = Duration::from_millis(5);
+
+async fn run_timer_task<D: VirtualGamepad>(gamepads: Slots<D>, wake: Arc<Notify>) {
+	loop {
+		// Find the soonest deadline across all gamepads, retrying pending
+		// feedback (see `FeedbackRoute::deliver`) until it is accepted.
+		let next_deadline = {
+			let gamepads = gamepads.lock().await;
+			let pending = gamepads
+				.iter()
+				.flatten()
+				.fold(false, |pending, slot| slot.route.flush_pending() | pending);
+			gamepads
+				.iter()
+				.filter_map(|s| s.as_ref().and_then(|s| s.next_deadline()))
+				.chain(pending.then(|| Instant::now() + FEEDBACK_RETRY))
+				.min()
+		};
+
+		let timer = async {
+			match next_deadline {
+				Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+				None => std::future::pending::<()>().await,
+			}
+		};
+
+		tokio::select! {
+			_ = timer => {},
+			_ = wake.notified() => {},
+		}
+
+		// Advance any gamepad whose deadline has passed.
+		let now = Instant::now();
+		let mut gamepads = gamepads.lock().await;
+		for slot in gamepads.iter_mut().flatten() {
+			if slot.next_deadline().is_some_and(|d| now >= d) {
+				slot.advance(now);
+			}
+		}
+	}
+}

@@ -25,7 +25,7 @@ CI (`.github/workflows/ci.yaml`) runs, on every pull request to `main`:
 | Formatting | `cargo fmt --all -- --check` |
 | Lint | `cargo clippy --workspace --all-features --all-targets -- -D warnings` |
 | Unit/integration tests | `cargo test --workspace --all-features` |
-| Session lifecycle and protocol contracts (named step) | `cargo test -p moonshine-core --lib --all-features -- session::manager:: session::lifecycle:: session::authorization:: session::status:: rtsp:: session::stream::control:: session::stream::video::packetizer:: session::stream::video::pyrowave_protocol:: session::stream::video::tests::` |
+| Session lifecycle and protocol contracts (named step) | `cargo test -p moonshine-core --lib --all-features -- session::manager:: session::lifecycle:: session::authorization:: session::status:: rtsp:: session::stream::control:: session::stream::video::transport:: session::stream::video::pyrowave_protocol:: session::stream::video::tests::` |
 | Hardware-test registry and availability report | `python3 scripts/hardware_tests.py check-registry` and `report` |
 | Benchmark and hardware tooling | `python3 -m unittest discover -s scripts -p 'test_bench_results.py'` |
 | Documentation | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features` |
@@ -42,8 +42,9 @@ every negotiated axis; stale generations and completed sessions unable to
 affect newer ones; every application sandbox stopped exactly once; bounded
 teardown. Control-stream peer replacement, silent and clean client loss and
 retained controllers are in `session/stream/control/`; media epochs, endpoint
-discovery and pause/stop interruption in `session/stream/video/mod.rs` and
-`session/stream/audio/mod.rs`.
+discovery and pause/stop interruption in `session/stream/video/tests.rs` and
+`session/stream/audio/mod.rs` and `audio/pulse_server/tests/`; what an encoder answers to reported losses in
+`session/stream/video/pipeline/recovery.rs`.
 
 Managed Desktop Mode has a separate [physical KDE/GNOME acceptance matrix](DESKTOP_MODE.md#validation).
 Its injected-platform recovery tests do not establish compositor or audio compatibility.
@@ -90,8 +91,8 @@ RTX 3080 in release builds, while a debug build's slower teardown passed.
 The sandbox tests (requirement `sandbox`: bubblewrap that can nest) run
 sandboxes named `pyroshine-test-<pid>-*` and never touch the live service's;
 the XWayland tests start private
-compositors. The device test creates virtual controllers through `/dev/uinput`
-and `/dev/uhid`.
+compositors. The device test creates virtual controllers through
+`/dev/uhid`.
 
 ## Lifecycle cycles on real hardware
 

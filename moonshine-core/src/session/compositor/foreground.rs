@@ -1,6 +1,6 @@
 //! Reporting follows primary compositor focus, independently of input targets.
 
-use moonshine_management::dto::ForegroundApplication;
+use crate::session::status::ForegroundApplication;
 use smithay::desktop::Window;
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
@@ -50,7 +50,8 @@ impl MoonshineCompositor {
 	/// Called on focus selection and metadata events, never from rendering.
 	pub(super) fn refresh_foreground_application(&self) {
 		let application = self
-			.focused_window
+			.focus
+			.window
 			.as_ref()
 			.filter(|window| {
 				self.space.elements().any(|mapped| mapped == *window)

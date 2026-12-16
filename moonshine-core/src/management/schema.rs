@@ -7,8 +7,11 @@
 //! new setting cannot be added without deciding how the editor presents it.
 //! Labels and help text follow `docs/CONFIGURATION.md`.
 
-use moonshine_management::dto::{ChoiceOption, ConfigSchema, FieldKind, FieldSpec, ScannerVariant, SchemaSection};
+mod settings;
+
+use moonshine_management::dto::{AppliesWhen, ChoiceOption, ConfigSchema, FieldKind, FieldSpec, ScannerVariant};
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::app_scanner::overrides::HookMode;
 use crate::session::application::SessionMode;
@@ -25,14 +28,6 @@ pub(crate) const APPLICATIONS: &str = "application";
 pub(crate) const SCANNERS: &str = "application_scanner";
 pub(crate) const OVERRIDES: &str = "application_override";
 
-fn section(id: &str, title: &str, description: &str) -> SchemaSection {
-	SchemaSection {
-		id: id.into(),
-		title: title.into(),
-		description: description.into(),
-	}
-}
-
 struct Field(FieldSpec);
 
 impl Field {
@@ -43,6 +38,8 @@ impl Field {
 			label: label.into(),
 			help: help.into(),
 			kind,
+			heading: None,
+			applies_when: Vec::new(),
 			advanced: false,
 			caution: None,
 			required: false,
@@ -56,6 +53,16 @@ impl Field {
 
 	fn caution(mut self, caution: &str) -> Self {
 		self.0.caution = Some(caution.into());
+		self
+	}
+
+	/// The setting has an effect only while the setting at `path` has one of
+	/// `values`. Called more than once, any of the conditions is enough.
+	fn applies_when(mut self, path: &str, values: &[Value]) -> Self {
+		self.0.applies_when.push(AppliesWhen {
+			path: path.into(),
+			values: values.to_vec(),
+		});
 		self
 	}
 
@@ -803,707 +810,15 @@ fn scanner_variants() -> Vec<ScannerVariant> {
 
 /// The complete editor schema.
 pub(crate) fn config_schema() -> ConfigSchema {
-	let sections = vec![
-		section("general", "General", "Host identity and power management."),
-		section("network", "Network", "Address, ports and client timeout."),
-		section(
-			"security",
-			"Pairing & security",
-			"Client pairing, TLS identity and stream encryption.",
-		),
-		section(
-			"video",
-			"Video",
-			"Forward error correction, packet size and GPU queues.",
-		),
-		section(
-			"audio",
-			"Audio",
-			"Audio quality for clients that do not choose one, and the client microphone.",
-		),
-		section(
-			"input",
-			"Input & controllers",
-			"Virtual controllers and the Home button shortcut.",
-		),
-		section(
-			"display",
-			"Compositor & display",
-			"GPU selection, capture, HDR and window focus.",
-		),
-		section("keyboard", "Keyboard", "XKB layout of the streaming session."),
-		section("applications", "Applications", "Applications offered to clients."),
-		section(
-			"desktop",
-			"Desktop Mode",
-			"Stream your logged-in desktop as its own entry.",
-		),
-		section(
-			"scanners",
-			"Application discovery",
-			"Scanners that find installed games and keep the application list current.",
-		),
-		section(
-			"web",
-			"Web management",
-			"Address, HTTPS and allowed host names for this web interface.",
-		),
-		section(
-			"history",
-			"Session history",
-			"How long finished sessions are kept and what is recorded about them.",
-		),
-		section(
-			"frame_limit",
-			"Frame limiting",
-			"Cap the frame rate of launched games so they don't render frames the stream can't send.",
-		),
-		section(
-			"sandbox",
-			"Application sandbox",
-			"Game Mode applications run in a sandbox that only sees the stream's controllers.",
-		),
-		section("diagnostics", "Diagnostics", "Logging for performance investigation."),
-	];
-
-	let port =
-		|path: &str, section: &str, label: &str, help: &str| Field::new(path, section, label, help, FieldKind::Port);
-	let fields = vec![
-		Field::new(
-			"name",
-			"general",
-			"Host name",
-			"Name shown to clients and advertised on the network.",
-			text(false, Some("Pyroshine"), &[]),
-		),
-		Field::new(
-			"inhibit_sleep",
-			"general",
-			"Prevent sleep while streaming",
-			"Ask logind to block suspend during a session. Needs the shipped polkit rule and pyroshine group access.",
-			FieldKind::Bool,
-		),
-		Field::new(
-			"address",
-			"network",
-			"Bind address",
-			"IP address for the GameStream and stream listeners. 0.0.0.0 is IPv4 only; :: listens on IPv4 and IPv6.",
-			text(false, Some("0.0.0.0"), &["0.0.0.0", "::"]),
-		)
-		.caution("Clients must be able to reach this address."),
-		port(
-			"webserver.port",
-			"network",
-			"HTTP port",
-			"GameStream HTTP API and host-local revocation (TCP).",
-		)
-		.caution("Clients and firewalls expect the default ports unless reconfigured."),
-		port(
-			"webserver.port_https",
-			"network",
-			"HTTPS port",
-			"GameStream HTTPS API (TCP).",
-		)
-		.caution("Clients and firewalls expect the default ports unless reconfigured."),
-		port("stream.port", "network", "RTSP port", "Stream negotiation (TCP)."),
-		port("stream.video.port", "network", "Video port", "Video stream (UDP)."),
-		port("stream.audio.port", "network", "Audio port", "Audio stream (UDP)."),
-		port("stream.control.port", "network", "Control port", "Input and control stream (UDP)."),
-		port(
-			"stream.audio.microphone_port",
-			"network",
-			"Microphone port",
-			"Client microphone stream (UDP), used while the microphone is on.",
-		),
-		Field::new(
-			"stream.timeout",
-			"network",
-			"Client timeout",
-			"Seconds without a ping before a client counts as disconnected. The game keeps running so the client can resume.",
-			integer(1.0, 86_400.0, Some("s")),
-		),
-		Field::new(
-			"management.tray",
-			"general",
-			"Desktop tray icon",
-			"Show a tray icon and pairing notifications on your desktop.",
-			FieldKind::Bool,
-		),
-		Field::new(
-			"management.enabled",
-			"web",
-			"Web management interface",
-			"Serve this interface. Without it, manage Pyroshine with the tray and `pyroshine pair`.",
-			FieldKind::Bool,
-		)
-		.caution("Turning it off closes this page after the restart."),
-		Field::new(
-			"management.address",
-			"web",
-			"Listen address",
-			"127.0.0.1 keeps it on this computer; reach it from elsewhere through an SSH tunnel or VPN. \
-			 Any other address requires HTTPS.",
-			text(false, Some("127.0.0.1"), &["127.0.0.1", "::1", "0.0.0.0", "::"]),
-		)
-		.caution("Another address shows the sign-in page to your network; use a strong password."),
-		port(
-			"management.port",
-			"web",
-			"Port",
-			"TCP port of this interface (default 47990).",
-		),
-		Field::new(
-			"management.tls",
-			"web",
-			"HTTPS",
-			"Serve HTTPS. Required when the listen address is not a loopback address.",
-			FieldKind::Bool,
-		),
-		Field::new(
-			"management.certificate",
-			"web",
-			"HTTPS certificate",
-			"PEM certificate for HTTPS. Empty uses the server's own certificate, which browsers show a \
-			 warning for until you accept it.",
-			path(true, true, false),
-		)
-		.advanced(),
-		Field::new(
-			"management.private_key",
-			"web",
-			"HTTPS private key",
-			"Private key of the HTTPS certificate (PEM).",
-			path(true, true, false),
-		)
-		.advanced(),
-		Field::new(
-			"management.browser_streaming",
-			"web",
-			"Stream to the browser",
-			"Let the Play page stream to this browser over WebTransport, on this interface's port over \
-			 UDP. Chrome, Edge and Firefox; the page must be opened as localhost or over HTTPS.",
-			FieldKind::Bool,
-		),
-		Field::new(
-			"management.allowed_hosts",
-			"web",
-			"Allowed host names",
-			"Further names browsers use to reach this interface, such as streambox.lan or a reverse \
-			 proxy's name (name or name:port). Addresses and localhost always work.",
-			FieldKind::TextList {
-				placeholder: Some("streambox.lan".into()),
-			},
-		)
-		.advanced(),
-		Field::new(
-			"management.web_root",
-			"web",
-			"Interface files",
-			"Directory holding this interface's files. Empty uses the packaged location.",
-			path(true, true, true),
-		)
-		.advanced(),
-		Field::new(
-			"history.enabled",
-			"history",
-			"Record session history",
-			"Keep a record of each session: application, client, negotiated mode, reconnects, how it \
-			 ended and a performance summary measured on this host.",
-			FieldKind::Bool,
-		),
-		Field::new(
-			"history.retention_days",
-			"history",
-			"Keep sessions for",
-			"Sessions older than this are removed.",
-			integer(
-				f64::from(*crate::management::history::RETENTION_DAYS.start()),
-				f64::from(*crate::management::history::RETENTION_DAYS.end()),
-				Some("days"),
-			),
-		),
-		Field::new(
-			"history.max_sessions",
-			"history",
-			"Most sessions kept",
-			"The oldest sessions are removed beyond this count.",
-			integer(
-				f64::from(*crate::management::history::MAX_SESSIONS.start()),
-				f64::from(*crate::management::history::MAX_SESSIONS.end()),
-				None,
-			),
-		)
-		.advanced(),
-		Field::new(
-			"history.record_client_address",
-			"history",
-			"Record client addresses",
-			"Store each session's client IP address and the name you gave that client.",
-			FieldKind::Bool,
-		),
-		Field::new(
-			"webserver.enable_pairing",
-			"security",
-			"Allow new pairings",
-			"Allow new clients to pair. Disable after pairing your devices.",
-			FieldKind::Bool,
-		),
-		Field::new(
-			"stream.lan_encryption_mode",
-			"security",
-			"LAN encryption mode",
-			"0: unencrypted video; 1: negotiate encryption; 2: require encrypted RTSP, audio and video. Unset uses 0 (or 1 with the legacy video setting).",
-			optional(integer(0.0, 2.0, None), ""),
-		),
-		Field::new(
-			"stream.wan_encryption_mode",
-			"security",
-			"WAN encryption mode",
-			"0: unencrypted video; 1: negotiate encryption; 2: require encrypted RTSP, audio and video. Unset uses 1.",
-			optional(integer(0.0, 2.0, None), ""),
-		),
-		Field::new(
-			"stream.video.encrypt",
-			"security",
-			"Legacy LAN video encryption opt-in",
-			"Used only when LAN encryption mode is unset. Prefer the LAN and WAN policies above.",
-			FieldKind::Bool,
-		).advanced(),
-		Field::new(
-			"webserver.certificate",
-			"security",
-			"TLS certificate",
-			"Server certificate, created if missing. ~ and environment variables are expanded.",
-			path(false, true, false),
-		)
-		.advanced()
-		.caution("Changing the server identity requires pairing every client again."),
-		Field::new(
-			"webserver.private_key",
-			"security",
-			"TLS private key",
-			"Private key of the server certificate, created if missing. Keep it private.",
-			path(false, true, false),
-		)
-		.advanced()
-		.caution("Changing the server identity requires pairing every client again."),
-		Field::new(
-			"stream.audio.microphone",
-			"audio",
-			"Client microphone",
-			"Let clients that offer it (Pyrolight, Nightjar) send their microphone. Applications hear it as the session's microphone; in Desktop Mode, select \"Pyroshine client microphone\" as the input.",
-			FieldKind::Bool,
-		),
-		Field::new(
-			"stream.audio.quality",
-			"audio",
-			"Quality",
-			"Opus bitrate for clients that do not request a quality. Pyrolight chooses its own; any client decodes the higher bitrates.",
-			choices(
-				&[AudioQuality::Standard, AudioQuality::High, AudioQuality::Maximum],
-				audio_quality,
-			),
-		),
-		Field::new(
-			"stream.audio.opus_complexity",
-			"audio",
-			"Opus complexity",
-			"Opus encoder CPU and quality tradeoff. Lower values reduce host CPU use; 10 is the default.",
-			integer(0.0, 10.0, None),
-		),
-		Field::new(
-			"stream.video.fec_mode",
-			"video",
-			"Error correction",
-			"How video parity (forward error correction) is chosen.",
-			choices(&[FecMode::Off, FecMode::Fixed, FecMode::Auto], fec_mode),
-		),
-		Field::new(
-			"stream.video.fec_percentage",
-			"video",
-			"Parity",
-			"Parity as a percentage of data packets in fixed mode; the starting value in automatic mode.",
-			integer(0.0, 255.0, Some("%")),
-		),
-		Field::new(
-			"stream.video.fec_min_percentage",
-			"video",
-			"Automatic minimum",
-			"Lower bound for automatic error correction.",
-			integer(0.0, 255.0, Some("%")),
-		),
-		Field::new(
-			"stream.video.fec_max_percentage",
-			"video",
-			"Automatic maximum",
-			"Upper bound for automatic error correction; keep it at least the minimum.",
-			integer(0.0, 255.0, Some("%")),
-		),
-		Field::new(
-			"stream.video.max_packet_size",
-			"video",
-			"Packet size cap",
-			"Upper bound for the client's video packet size in bytes; 0 disables the cap and values below 200 are ignored. Lower it for VPNs and tunnels with a small MTU.",
-			integer(0.0, 65_000.0, Some("bytes")),
-		),
-		Field::new(
-			"stream.video.fec_threads",
-			"video",
-			"Error correction threads",
-			"CPU threads used for error correction on large frames. 0 picks automatically (a quarter of your CPU threads, 1 to 4). Takes effect on the next stream.",
-			integer(0.0, 256.0, Some("threads")),
-		)
-		.advanced(),
-		Field::new(
-			"stream.video.pyrowave_queue",
-			"video",
-			"PyroWave GPU queue",
-			"GPU queue preference for PyroWave encoding.",
-			choices(
-				&[
-					PyroWaveQueueMode::Auto,
-					PyroWaveQueueMode::Graphics,
-					PyroWaveQueueMode::Compute,
-				],
-				queue_mode,
-			),
-		)
-		.advanced(),
-		Field::new(
-			"stream.video.pyrowave_pacing",
-			"video",
-			"PyroWave pacing",
-			"How fast PyroWave frames are sent. A frame can't be shown until all of it arrives, so on a wired link sending it in a quick burst lowers latency. Takes effect on the next stream.",
-			choices(
-				&[PyroWavePacing::Auto, PyroWavePacing::Bitrate, PyroWavePacing::Link],
-				pacing_mode,
-			),
-		)
-		.advanced(),
-		Field::new(
-			"stream.video.encoder",
-			"video",
-			"H.264/HEVC/AV1 encoder",
-			"Which encoder implementations encode the conventional codecs. Takes effect after a restart: the startup check decides each codec profile's encoder.",
-			choices(
-				&[
-					EncoderPreference::Auto,
-					EncoderPreference::Vulkan,
-					EncoderPreference::Vaapi,
-					EncoderPreference::Nvenc,
-				],
-				encoder_preference,
-			),
-		)
-		.advanced(),
-		Field::new(
-			"stream.video.conversion_queue",
-			"video",
-			"Color conversion queue",
-			"GPU queue for H.264/HEVC/AV1 color conversion.",
-			choices(
-				&[
-					ConversionQueueMode::Auto,
-					ConversionQueueMode::Graphics,
-					ConversionQueueMode::Compute,
-				],
-				conversion_mode,
-			),
-		)
-		.advanced(),
-		Field::new(
-			"stream.control.gamepad.emulation",
-			"input",
-			"Controller type",
-			"Virtual controller family presented to games.",
-			choices(
-				&[
-					GamepadEmulation::Auto,
-					GamepadEmulation::Xbox,
-					GamepadEmulation::Playstation,
-					GamepadEmulation::Nintendo,
-				],
-				emulation,
-			),
-		),
-		Field::new(
-			"stream.control.gamepad.motion_profile",
-			"input",
-			"Motion controls",
-			"With the automatic controller type, a controller of unknown type that has a gyroscope shows as this controller, so games get its motion. Xbox, PlayStation, Nintendo and Steam controllers keep their own type.",
-			choices(&MotionProfile::ALL, motion_profile),
-		),
-		Field::new(
-			"stream.control.gamepad.home_button.trigger",
-			"input",
-			"Home shortcut",
-			"Button combination that sends Home/Guide. Unset keeps older configurations working: a nonzero hold time selects Hold Back.",
-			match choices(
-				&[HomeTrigger::Disabled, HomeTrigger::HoldBack, HomeTrigger::BackStart],
-				home_trigger,
-			) {
-				FieldKind::Choice { options, .. } => FieldKind::Choice {
-					options,
-					unset_label: Some("Legacy (from hold time)".into()),
-				},
-				kind => kind,
-			},
-		),
-		Field::new(
-			"stream.control.gamepad.home_button.hold_ms",
-			"input",
-			"Hold time",
-			"How long the shortcut must be held. 0 disables the shortcut for every trigger.",
-			integer(0.0, 10_000.0, Some("ms")),
-		),
-		Field::new(
-			"stream.control.gamepad.home_button.rumble_duration_ms",
-			"input",
-			"Activation rumble",
-			"Length of the rumble pulse when the shortcut fires; 0 disables it.",
-			integer(0.0, 5_000.0, Some("ms")),
-		),
-		Field::new(
-			"stream.control.gamepad.home_button.rumble_intensity",
-			"input",
-			"Rumble strength",
-			"Strength of the activation pulse.",
-			FieldKind::Number {
-				min: 0.0,
-				max: 1.0,
-				step: 0.05,
-				unit: None,
-				optional: false,
-			},
-		),
-		Field::new(
-			"stream.control.gamepad.home_button.suppress_home",
-			"input",
-			"Ignore the physical Home button",
-			"Drop the client's physical Home/Guide button. The shortcut still works.",
-			FieldKind::Bool,
-		),
-		Field::new(
-			"compositor.gpu",
-			"display",
-			"GPU",
-			"Render node path (/dev/dri/renderD128), node name, or part of the device's uevent (such as a PCI ID). Unset selects automatically.",
-			text(true, Some("Automatic"), &["/dev/dri/renderD128", "/dev/dri/renderD129"]),
-		)
-		.caution("The capture GPU must be the GPU Vulkan encodes on, or startup fails."),
-		Field::new(
-			"compositor.hdr",
-			"display",
-			"HDR",
-			"Allow HDR when the GPU and client support it. Disabling it stops advertising HDR.",
-			FieldKind::Bool,
-		),
-		Field::new(
-			"compositor.steam_mode",
-			"display",
-			"Steam mode",
-			"Steam window filtering and Steam-controlled focus, like Gamescope's -e.",
-			FieldKind::Bool,
-		),
-		Field::new(
-			"compositor.virtual_connector_strategy",
-			"display",
-			"Window focus",
-			"Focus policy when Steam mode is off.",
-			choices(
-				&[
-					VirtualConnectorStrategy::SingleApplication,
-					VirtualConnectorStrategy::SteamControlled,
-					VirtualConnectorStrategy::PerAppId,
-					VirtualConnectorStrategy::PerWindow,
-				],
-				connector_strategy,
-			),
-		)
-		.advanced(),
-		Field::new(
-			"compositor.capture_mode",
-			"display",
-			"Capture",
-			"How frames are captured.",
-			choices(&[CaptureMode::Auto, CaptureMode::Composited], capture_mode),
-		)
-		.advanced()
-		.caution("Always compositing costs GPU time; use it to diagnose capture problems."),
-		Field::new(
-			"desktop.enabled",
-			"desktop",
-			"Offer Desktop Mode",
-			"Offer Desktop Mode on KDE Plasma or GNOME (Wayland). While streaming, a virtual display sized for the client replaces your monitors, which come back when the stream ends.",
-			FieldKind::Bool,
-		),
-        Field::new(
-            "desktop.disconnect_grace_secs", "desktop", "Reconnect grace",
-            "How long to keep the virtual display after the client disconnects, so it can reconnect. 0 restores your monitors right away. Ending the session always restores them immediately.",
-            integer(0.0,86400.0,Some("s")),
-        ),
-		Field::new(
-			"desktop.title",
-			"desktop",
-			"Entry title",
-			"Name of the Desktop Mode entry in the client's app list. Changing it also changes the entry's ID.",
-			text(false, Some("Desktop Mode"), &[]),
-		),
-		Field::new(
-			"desktop.input",
-			"desktop",
-			"Remote control",
-			"Let the client use the desktop's keyboard and pointer. Off streams the desktop view-only.",
-			FieldKind::Bool,
-		),
-		Field::new(
-			"desktop.audio",
-			"desktop",
-			"Desktop audio",
-			"Send desktop sound to the client during Desktop Mode, then switch it back afterward. Off leaves host audio alone.",
-			FieldKind::Bool,
-		),
-		Field::new(
-			"sandbox.devices",
-			"sandbox",
-			"Extra devices",
-			"More device nodes or folders to show in the sandbox's /dev, for example /dev/ttyACM0. The GPU, /dev/fuse, /dev/ntsync and sound devices are always there. Takes effect at the next launch.",
-			FieldKind::PathList { expands: false },
-		)
-		.advanced(),
-		Field::new(
-			"frame_limit.mode",
-			"frame_limit",
-			"Frame limit",
-			"Limit games launched by Pyroshine to this frame rate, saving GPU time on frames the stream would drop. Takes effect the next time a game is launched. Games can override it.",
-			choices(
-				&[FrameLimitMode::Off, FrameLimitMode::Stream, FrameLimitMode::Custom],
-				frame_limit_mode,
-			),
-		),
-		Field::new(
-			"frame_limit.fps",
-			"frame_limit",
-			"Custom FPS",
-			"Frame rate for the custom frame limit.",
-			integer(10.0, 1000.0, Some("FPS")),
-		),
-		Field::new(
-			"frame_limit.method",
-			"frame_limit",
-			"Limiter",
-			"How the limit is enforced. Values set in your user environment (DXVK_FRAME_RATE, VKD3D_FRAME_RATE, MangoHud configuration) and game launch options take precedence. See the health check for what is available.",
-			choices(&[FrameLimitMethod::Proton, FrameLimitMethod::Mangohud], frame_limit_method),
-		),
-		Field::new(
-			"compositor.vrr_capture",
-			"display",
-			"VRR capture",
-			"Presentation-driven capture for clients that request VRR presentation, such as Pyrolight.",
-			choices(&[VrrCapture::Auto, VrrCapture::Off], vrr_capture),
-		)
-		.advanced(),
-		Field::new(
-			"compositor.detached_frame_rate",
-			"display",
-			"Frame rate without a client",
-			"Frame rate while no client is connected, to save power. 0 keeps the stream's frame rate. Games that don't wait for the compositor ignore this.",
-			integer(0.0, 1000.0, Some("FPS")),
-		)
-		.advanced(),
-		Field::new(
-			"compositor.keyboard.layout",
-			"keyboard",
-			"Layout",
-			"XKB layout, for example us or de; empty uses the host's keyboard layout (localectl).",
-			text(false, Some("host layout"), &["us", "gb", "de", "fr", "es", "it", "jp"]),
-		),
-		Field::new(
-			"compositor.keyboard.variant",
-			"keyboard",
-			"Variant",
-			"XKB layout variant; empty uses the layout's default.",
-			text(false, None, &[]),
-		),
-		Field::new(
-			"compositor.keyboard.model",
-			"keyboard",
-			"Model",
-			"XKB keyboard model; empty uses XKB's default.",
-			text(false, None, &[]),
-		),
-		Field::new(
-			"compositor.keyboard.options",
-			"keyboard",
-			"Options",
-			"XKB options such as caps:escape. Unset uses none.",
-			text(true, None, &["caps:escape", "compose:ralt"]),
-		),
-		Field::new(
-			APPLICATIONS,
-			"applications",
-			"Applications",
-			"Applications you define. Discovered games are listed with them; a discovered game with the same title as one of these is replaced by it.",
-			FieldKind::Applications {
-				item: application_fields(),
-			},
-		),
-		Field::new(
-			OVERRIDES,
-			"applications",
-			"Discovered application overrides",
-			"Sparse overrides by catalog key. Omitted values inherit; changes take effect after restart.",
-			FieldKind::Applications { item: override_fields() },
-		),
-		Field::new(
-			SCANNERS,
-			"scanners",
-			"Scanners",
-			"Launchers whose installed games are offered to clients. Adding or editing a scanner takes effect after a restart; installed and removed games do not need one.",
-			FieldKind::Scanners {
-				variants: scanner_variants(),
-			},
-		),
-		Field::new(
-			"library.auto_refresh",
-			"scanners",
-			"Follow installs automatically",
-			"Update the application list when games are installed, removed or renamed, without restarting Pyroshine. When off, use Rescan on the Applications page.",
-			FieldKind::Bool,
-		),
-		Field::new(
-			"library.poll_interval_secs",
-			"scanners",
-			"Periodic check",
-			"Seconds between checks for changes that file notifications miss (network drives, libraries that appear later). Only metadata is compared; a launcher is scanned again only if it changed.",
-			integer(
-				*crate::app_scanner::service::POLL_INTERVAL_SECS.start() as f64,
-				*crate::app_scanner::service::POLL_INTERVAL_SECS.end() as f64,
-				Some("s"),
-			),
-		)
-		.advanced(),
-		Field::new(
-			"stream.video.log_stats",
-			"diagnostics",
-			"Periodic statistics",
-			"Log five-second capture, pipeline, transport and runtime summaries. Disabling also skips their collection.",
-			FieldKind::Bool,
-		),
-		Field::new(
-			"stream.video.log_frame_spikes",
-			"diagnostics",
-			"Frame spike warnings",
-			"Warn when one frame's encoding and packetization exceeds the frame budget.",
-			FieldKind::Bool,
-		)
-		.advanced(),
-	];
-
-	ConfigSchema {
-		sections,
-		fields: fields.into_iter().map(|field| field.0).collect(),
+	let mut schema = ConfigSchema {
+		sections: Vec::new(),
+		fields: Vec::new(),
+	};
+	for section in settings::sections() {
+		schema.sections.push(section.section);
+		schema.fields.extend(section.fields.into_iter().map(|field| field.0));
 	}
+	schema
 }
 
 #[cfg(test)]
@@ -1686,6 +1001,102 @@ pub(crate) mod tests {
 				}
 				assert_eq!(target, &json!(option.value), "{}", field.path);
 			}
+		}
+	}
+
+	#[test]
+	fn every_encryption_policy_is_a_valid_configuration() {
+		for path in ["lan_encryption_mode", "wan_encryption_mode"] {
+			let schema = config_schema();
+			let field = schema
+				.fields
+				.iter()
+				.find(|field| field.path == format!("stream.{path}"))
+				.unwrap();
+			let FieldKind::IntegerChoice { options, .. } = &field.kind else {
+				panic!("{path} is a numbered choice");
+			};
+			for option in options {
+				let mut config = serde_json::to_value(Config::default()).unwrap();
+				config["stream"][path] = json!(option.value);
+				let typed: Config = serde_json::from_value(config).unwrap();
+				assert_eq!(typed.validate(), Ok(()), "{path} = {}", option.value);
+			}
+		}
+	}
+
+	/// The page hides a setting by these conditions, so a misspelled path or
+	/// value would hide it for good.
+	#[test]
+	fn conditions_name_settings_and_values_that_exist() {
+		let schema = config_schema();
+		for field in &schema.fields {
+			for condition in &field.applies_when {
+				let (list, key) = match condition.path.split_once("[].") {
+					Some((list, key)) => (Some(list), key),
+					None => (None, condition.path.as_str()),
+				};
+				let fields = match list {
+					None => schema.fields.clone(),
+					Some(list) => match &schema.fields.iter().find(|field| field.path == list).unwrap().kind {
+						FieldKind::Applications { item } => item.clone(),
+						FieldKind::Scanners { variants } => variants[0].fields.clone(),
+						_ => panic!("{list} is not a list"),
+					},
+				};
+				let controlling = fields
+					.iter()
+					.find(|field| field.path == key)
+					.unwrap_or_else(|| panic!("{} depends on unknown {}", field.path, condition.path));
+				assert_ne!(controlling.path, field.path);
+				assert!(!condition.values.is_empty());
+				for value in &condition.values {
+					let known = match &controlling.kind {
+						FieldKind::Bool => value.is_boolean(),
+						FieldKind::Choice { options, unset_label } => {
+							options.iter().any(|option| *value == json!(option.value))
+								|| value.is_null() && unset_label.is_some()
+						},
+						FieldKind::IntegerChoice { options, unset_label } => {
+							options.iter().any(|option| *value == json!(option.value))
+								|| value.is_null() && unset_label.is_some()
+						},
+						_ => false,
+					};
+					assert!(known, "{}: {value} is not a value of {}", field.path, condition.path);
+				}
+			}
+		}
+	}
+
+	/// Groups and headings are shown where they change from one entry to the
+	/// next, so their members must be neighbours.
+	#[test]
+	fn groups_and_headings_are_contiguous() {
+		fn assert_contiguous(names: impl IntoIterator<Item = String>) {
+			let mut seen = Vec::new();
+			for name in names {
+				if seen.last() != Some(&name) {
+					assert!(!seen.contains(&name), "{name} appears twice");
+					seen.push(name);
+				}
+			}
+		}
+		let schema = config_schema();
+		assert_contiguous(schema.sections.iter().map(|section| section.group.clone()));
+		for section in &schema.sections {
+			let fields: Vec<_> = schema
+				.fields
+				.iter()
+				.filter(|field| field.section == section.id)
+				.collect();
+			assert!(!fields.is_empty(), "{} has settings", section.id);
+			assert!(
+				fields.iter().any(|field| !field.advanced),
+				"{} is not empty without advanced settings",
+				section.id
+			);
+			assert_contiguous(fields.iter().map(|field| field.heading.clone().unwrap_or_default()));
 		}
 	}
 

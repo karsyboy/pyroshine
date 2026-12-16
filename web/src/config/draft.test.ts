@@ -62,7 +62,7 @@ describe("schema contract", () => {
     for (const field of schema.fields) {
       expect(sections.has(field.section), field.path).toBe(true);
       const optional = "optional" in field.kind && field.kind.optional;
-      const unset = field.kind.type === "choice" && field.kind.unset_label !== null;
+      const unset = (field.kind.type === "choice" || field.kind.type === "integer_choice") && field.kind.unset_label !== null;
       if (!optional && !unset) expect(getPath(defaults, field.path), field.path).not.toBeUndefined();
     }
   });

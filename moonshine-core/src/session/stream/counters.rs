@@ -13,7 +13,7 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
-use super::video::fec::FrameFecStatus;
+use super::video::transport::fec::FrameFecStatus;
 
 #[derive(Debug, Default)]
 pub(crate) struct StreamCounters {

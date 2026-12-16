@@ -43,30 +43,33 @@ Related repositories:
 ## Repository map
 
 Rows use paths under `moonshine-core/src/` unless marked as root.
-`docs/ARCHITECTURE.md` shows how they fit together.
+`docs/ARCHITECTURE.md` shows how they fit together. The parts of a large
+`foo.rs` live in `foo/`, one concern per file with its tests beside it.
 
 | Area | Responsibility |
 | --- | --- |
-| Root `src/main.rs` | CLI, config loading, startup probes, server wiring, shutdown; `pair.rs`, `diag.rs`, `web.rs` and `restart.rs` |
+| Root `src/` | `main.rs` (composition root), `cli.rs`, `daemon.rs` (the server process), `probe.rs` (isolated host probes), `services.rs` (server wiring), `shutdown.rs`, `restart.rs`, `runtime.rs`; subcommands in `commands.rs`, `pair.rs`, `diag.rs` and `web.rs` |
 | Root `src/tray/` | Desktop tray (`ksni`, notifications, browser launcher; no GUI toolkit), run by the server as a child process (`launcher.rs`) |
-| `config.rs`, `healthcheck.rs`, `gpu.rs` | Config loading and defaults; host and codec checks; capture/encode GPU identity |
+| `config.rs`, `healthcheck.rs`, `healthcheck/`, `gpu.rs` | Config stages (`Config`, `ValidatedConfig`, `RuntimeConfig`) and defaults; host checks, encoder probing (`encoders.rs`) and capability bits (`codecs.rs`); capture/encode GPU identity |
 | `app_scanner/` | Application catalog: launcher scanners, change watching, stable IDs and visibility (`library.toml`), reconciliation, box art, worker |
 | `clients.rs`, `state.rs`, `durable.rs`, `tls.rs`, `crypto.rs` | Paired-client trust, durable `state.toml`, atomic private writes, TLS identity, AES helpers |
 | `webserver/` | GameStream HTTP/HTTPS API, operator pairing, PyroWave bandwidth probe |
 | `calibration/` | Authenticated UDP bandwidth calibration and video-port arbitration with sessions |
-| `rtsp.rs`, `ingress.rs`, `discovery.rs` | RTSP negotiation; bounded connection supervision; mDNS |
-| `session/manager.rs`, `session/mod.rs`, `session/lifecycle.rs` | Session states, transitions, teardown ownership, worker guards and start latches |
+| `rtsp.rs`, `rtsp/`, `ingress.rs`, `discovery.rs` | RTSP server and negotiation (`announce.rs`); bounded connection supervision; mDNS |
+| `session/manager.rs`, `session/manager/`, `session/system.rs`, `session/lifecycle.rs` | Session states, transitions, teardown ownership; the production backend that creates resources; worker guards and start latches |
+| `session/ids.rs`, `session/error.rs`, `session/failure.rs` | Distinct epoch, authorization and transition ids; typed session, stream and stream-setup errors; operator-facing failures |
 | `session/authorization.rs`, `session/keys.rs`, `session/negotiation.rs` | Authorization generations; keys and nonce ownership; shared numeric domains |
 | `session/browser.rs` | The web interface's Play page as a session client |
-| `session/application.rs`, `session/inhibit.rs` | Application launch in its sandbox, environment and exit reports; sleep inhibition |
-| `sandbox/` | Upstream Moonshine's bubblewrap sandbox: launch and registry, init, session pads, uinput proxy and its Game Mode keyboard/mouse relay (`uinput_seat.rs`), per-sandbox user manager, host pre/post commands, profiles |
+| `session/application.rs`, `session/application/`, `session/inhibit.rs` | Application launch in its sandbox, its configuration, environment and exit reports; sleep inhibition |
+| `sandbox/` | Upstream Moonshine's bubblewrap sandbox: launch, mounts and registry (`launcher.rs`, `launcher/`), init, session pads, uinput proxy and its Game Mode keyboard/mouse relay (`uinput_seat.rs`), per-sandbox user manager, host pre/post commands, profiles |
 | `session/capture/` | Capture backend seam, start/readiness contract, frame contract (`frame.rs`) and capture admission (`admission.rs`) |
-| `session/compositor/` | Game Mode capture backend: headless Smithay compositor, scene, focus, cursor, Steam classification, input injection, XWayland, color management, DMA-BUF export |
-| `desktop/` | Desktop Mode: the separately supervised output/audio guard, KDE/GNOME adapters, lifecycle RPC, recovery and reconnect grace |
+| `session/compositor/` | Game Mode capture backend: headless Smithay compositor, the capture steps (`state/`: scene, pacing, direct and composited export), protocol handlers (`handlers/`), focus, cursor, Steam classification, input injection, XWayland, color management |
+| `desktop/` | Desktop Mode: the separately supervised output/audio guard (`guard.rs`, `guard/`), KDE/GNOME adapters (`native/`), lifecycle RPC, recovery and reconnect grace |
 | `session/stream/audio/` | Embedded PulseAudio-compatible server, Opus, audio FEC/encryption, UDP, client microphone |
-| `session/stream/control/` | ENet control protocol, peer authorization, input routing, uhid virtual pads (`input/virtual_pad/`), feedback |
-| `session/stream/video/` | Formats, stream epochs, packetization, FEC, GSO and pacing, diagnostics; PyroWave C API (`pyrowave.rs`) and negotiation (`pyrowave_protocol.rs`) |
-| `session/stream/video/pipeline/` | DMA-BUF import, compute conversion, conventional encoders behind `backend.rs` (Pixelforge/Vulkan Video, `vaapi/`, `nvenc/` with generated `sys.rs` bindings), HDR metadata, padding removal, failure classification |
+| `session/stream/control/` | ENet control protocol, peer authorization, input routing (`input/`), connected controllers (`input/gamepads.rs`), uhid virtual pads (`input/virtual_pad/`), feedback |
+| `session/stream/video/` | Formats, negotiated context, stream handle, diagnostics; PyroWave C API (`pyrowave.rs`, `pyrowave/`) and negotiation (`pyrowave_protocol.rs`) |
+| `session/stream/video/transport/` | Packetization, FEC, GSO, pacing, link budget and the packet sender |
+| `session/stream/video/pipeline/` | Encoder epochs (`conventional.rs`, `pyrowave.rs`) and their packet consumers, frame credits, loss recovery, DMA-BUF import, compute conversion, conventional encoders behind `backend.rs` (Pixelforge/Vulkan Video, `vaapi/`, `nvenc/` with generated `sys.rs` bindings), HDR metadata, padding removal, failure classification |
 | `session/status.rs` | Public session phase |
 | `management/` | Operations (`ops.rs`), event hub, web interface (`web/`, including WebTransport streams and `auth.rs`), D-Bus adapter, config store, editor schema, telemetry, history, update checks |
 | `gpu_sensors/`, `support/` | GPU readings for telemetry; redacted support bundles |
@@ -76,8 +79,9 @@ Other areas:
 - `moonshine-management/`: the management contract (D-Bus names, JSON
   documents, errors, proxies). `moonshine-core` and `moonshine-management`
   must never depend on the web interface or the tray.
-- `moonshine-tools/`: `moonshine-bench`, `moonshine-library`,
-  `moonshine-udp-probe` and `moonshine-desktop-probe`.
+- `moonshine-tools/`: `moonshine-bench` (`src/bin/bench/`),
+  `moonshine-library`, `moonshine-udp-probe`, `moonshine-desktop-probe`,
+  `moonshine-pad-test` and `moonshine-sandbox-test`.
 - `web/`: the React/Material UI web interface (npm only), served as static files.
 - `scripts/`: PyroWave build, shader and encoder-binding regeneration,
   changelog tooling, vendor maintenance, measurement harnesses, baselines and
@@ -102,7 +106,7 @@ Other areas:
 | Capture backends and the frame contract | `docs/CAPTURE_BACKENDS.md` |
 | Capture, cursor, focus, Steam surfaces and input | `docs/COMPOSITOR.md` |
 | Admission, encoders, completion and transport | `docs/PIPELINE_OPTIMIZATION.md` |
-| GPU and driver support, capability probing | `docs/GPU_COMPATIBILITY.md`, `gpu.rs`, `healthcheck.rs` (`check_codecs`) |
+| GPU and driver support, capability probing | `docs/GPU_COMPATIBILITY.md`, `gpu.rs`, `healthcheck/encoders.rs` (`check_codecs`) |
 | PyroWave, FEC, pacing, calibration | `docs/PYROWAVE.md`, `docs/PYROWAVE_COMPATIBILITY.md`, `docs/BANDWIDTH_CALIBRATION.md` |
 | HDR, color management, Wine/Proton | `docs/NATIVE_PRESENTATION.md` |
 | Desktop Mode | `docs/DESKTOP_MODE.md` |
@@ -123,6 +127,11 @@ Other areas:
 - Keep session orchestration, compositor scene decisions, encoding, packet
   transport, input and packaging in their owning layers. Extend existing
   interfaces instead of coupling layers or adding parallel systems.
+- Use the owning subsystem's error type (`SessionError`, `StreamError`,
+  `StreamSetupError`, `ConfigError`, ...) instead of `Result<_, ()>` or a
+  string for a failure a caller acts on or reports. Decide by its data, never
+  by its message, and log it once, where it is handled. Do not pass a session epoch or an authorization generation as a
+  plain integer.
 - Capture, rendering, encoding, packetization, UDP/FEC/pacing, Wayland
   presentation and input routing are latency-sensitive. Do not add needless
   allocations, copies, blocking I/O, locks, synchronous waits, per-frame
@@ -161,7 +170,8 @@ Other areas:
 - A configuration change (field added, removed or renamed, or a default or
   behavior changed) updates, in the same change: the Rust types and defaults,
   examples, `docs/CONFIGURATION.md`, the editor schema in
-  `management/schema.rs` (its tests fail otherwise), the UI fixture
+  `management/schema.rs` and its section in `management/schema/settings.rs`
+  (the schema tests fail otherwise), the UI fixture
   (`MOONSHINE_UPDATE_UI_FIXTURES=1 cargo test -p moonshine-core ui_schema_fixture_is_current`)
   and any affected health check. Undocumented options must be intentionally
   internal.

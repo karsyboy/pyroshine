@@ -6,10 +6,12 @@ import { useSyncExternalStore } from "react";
 export interface Preferences {
   /// Show the dashboard's informational findings, not only its warnings.
   infoFindings: boolean;
+  /// Show the settings page's advanced settings.
+  showAdvanced: boolean;
 }
 
 const KEY = "pyroshine.preferences";
-const defaults: Preferences = { infoFindings: true };
+const defaults: Preferences = { infoFindings: true, showAdvanced: false };
 
 const listeners = new Set<() => void>();
 // Through `window`: Node (the tests) has no window, and touching its own
@@ -23,7 +25,11 @@ function load(): Preferences {
     const stored: unknown = JSON.parse(storage()?.getItem(KEY) ?? "null");
     if (stored && typeof stored === "object") {
       const values = stored as Partial<Record<keyof Preferences, unknown>>;
-      return { infoFindings: typeof values.infoFindings === "boolean" ? values.infoFindings : defaults.infoFindings };
+      const read = (key: keyof Preferences) => {
+        const value = values[key];
+        return typeof value === "boolean" ? value : defaults[key];
+      };
+      return { infoFindings: read("infoFindings"), showAdvanced: read("showAdvanced") };
     }
   } catch {
     // Unreadable or corrupt: keep the defaults.

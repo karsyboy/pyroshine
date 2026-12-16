@@ -51,7 +51,9 @@ Do not expose ports on a public router to fix discovery; use a VPN.
   that its local management socket is available to the same user. A PIN
   belongs to one request; after the client sends a new request, enter its new
   PIN.
-- If new pairings are off, turn on **Settings → Pairing & security → Allow
+- **The PIN could not be applied** is followed by the reason, for example that
+  the request is no longer pending. Start pairing again in the client.
+- If new pairings are off, turn on **Settings → Pairing & encryption → Allow
   new pairings** (`webserver.enable_pairing`), save and restart.
 - **PIN accepted** does not prove pairing finished. Wait for the client's
   application list; a wrong PIN can still fail the next step.
@@ -203,6 +205,10 @@ Pyroshine reports failures where you can see them:
 - **Sessions that end unexpectedly** show the cause on **Home**: the
   application's exit status or signal and how long after launch it ended, or
   the encoder failure that stopped the stream.
+- **An audio, video or control stream whose port cannot be opened** is named
+  with its port. The exact cause is in the service log, as **Cannot set up a
+  stream**, or as **Cannot start a stream** when it failed after that:
+  `journalctl -u "pyroshine@$USER" -b --no-pager`.
 
 The tray also notifies about these, and **Logs → Session history** keeps each
 session's stop reason. **Copy diagnostics** copies the host checks, session,

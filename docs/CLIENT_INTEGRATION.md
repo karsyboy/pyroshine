@@ -166,7 +166,7 @@ video codec. The client chooses the layout: channel count, and for surround the
 GameStream high-quality layout (`x-nv-audio.surround.AudioQuality`), whose
 separate mono streams it must decode. The bitrate of stereo and the normal
 surround layouts comes from an audio quality level (`AudioQuality` in
-`moonshine-core/src/session/stream/audio/mod.rs`). DESCRIBE advertises the highest level as
+`moonshine-core/src/session/stream/audio/config.rs`). DESCRIBE advertises the highest level as
 `x-moonshine-audio.quality:2`; Pyrolight requests a level (`0` standard, `1`
 high, `2` maximum) with the same attribute in ANNOUNCE. A higher number selects
 the highest level; malformed or duplicated values are rejected with 400. Other
@@ -248,7 +248,7 @@ cargo test -p moonshine-core --lib -- app_scanner::catalog webserver steam_insta
 
 - `catalog::tests::launcher_identities_*`: own keys, manual overrides, equal
   titles, hidden entries.
-- `webserver::app_list_tests`: the `/applist` document.
+- `webserver::applications::app_list_tests`: the `/applist` document.
 - `app_scanner::steam::tests` and `app_scanner::service::tests::steam_shortcuts_*`:
   saved shortcut launch IDs, custom art, profile/file watches, catalog refresh,
   rename stability and retention during failed reads.

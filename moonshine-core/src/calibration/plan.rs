@@ -155,7 +155,7 @@ impl ProbeRequest {
 
 	/// The schedule for a peer of the given address family.
 	pub fn plan(&self, ipv6: bool) -> ProbePlan {
-		let shard_bytes = crate::session::stream::video::wire_shard_size(self.packet_size, self.encrypted)
+		let shard_bytes = crate::session::stream::video::transport::wire_shard_size(self.packet_size, self.encrypted)
 			.expect("packet size is bounded");
 		debug_assert!(shard_bytes >= PROBE_HEADER_BYTES);
 		let wire_packet_bytes = shard_bytes + ip_udp_header_bytes(ipv6);

@@ -7,10 +7,17 @@ Vulkan Video; PyroWave is a separate codec backend and never impersonates one
 of those codecs.
 
 For system/session ownership see [ARCHITECTURE.md](ARCHITECTURE.md); for capture
-admission see [the pipeline guide](PIPELINE_OPTIMIZATION.md). Implementation lives
-in `moonshine-core/src/session/stream/video/{format,pyrowave,packetizer,fec}.rs`,
-`session/stream/video/pipeline/`, `rtsp.rs` and `healthcheck.rs` under
-`moonshine-core/src/`.
+admission see [the pipeline guide](PIPELINE_OPTIMIZATION.md). The
+implementation is under `moonshine-core/src/`:
+
+| Concern | Code |
+| --- | --- |
+| C API, device and encoder handles, per-frame encode | `session/stream/video/pyrowave.rs`, `pyrowave/` |
+| Encoder epoch and packet consumer | `session/stream/video/pipeline/pyrowave.rs`, `pipeline/pyrowave/consumer.rs` |
+| Formats and wire dialects | `session/stream/video/{format,pyrowave_protocol}.rs` |
+| Packetization, FEC, pacing, link budget | `session/stream/video/transport/` (`packetizer/pyrowave.rs` for the PyroWave layouts) |
+| Negotiation | `rtsp/announce.rs` |
+| Advertised profiles | `healthcheck/{codecs,encoders}.rs` |
 
 ## Pinned dependency
 
@@ -397,8 +404,8 @@ reallocate the buffer, invalidates it. See
 [the pipeline contract](PIPELINE_OPTIMIZATION.md). Unused imports expire;
 keep identity/layout validation and child-before-parent cleanup intact.
 
-`pyrowave.rs` owns the PyroWave C API unsafe boundary. It loads a narrow handwritten
-set of symbols, validates the exact ABI, owns device/encoder/image handles, and
+`pyrowave.rs` and `pyrowave/` own the PyroWave C API unsafe boundary. It loads a
+narrow handwritten set of symbols (`pyrowave/ffi.rs`), validates the exact ABI, owns device/encoder/image handles, and
 destroys child resources before the library/device can unload. Other Vulkan and
 native unsafe boundaries exist elsewhere in Pyroshine.
 

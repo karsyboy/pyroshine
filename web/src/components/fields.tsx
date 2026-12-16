@@ -375,25 +375,30 @@ export function FieldControl(props: ControlProps) {
         />
       );
     case "choice":
+    case "integer_choice": {
+      const options = kind.options.map((option) => ({ ...option, value: String(option.value) }));
+      const current = options.find((option) => option.value === String(value));
       return (
         <TextField
           select
           value={value == null ? "" : String(value)}
           disabled={disabled}
           error={Boolean(error)}
-          helperText={error ?? kind.options.find((option) => option.value === value)?.description ?? " "}
-          onChange={(event) => onChange(event.target.value === "" ? null : event.target.value)}
+          helperText={error ?? current?.description ?? " "}
+          onChange={(event) =>
+            onChange(event.target.value === "" ? null : kind.type === "integer_choice" ? Number(event.target.value) : event.target.value)
+          }
           slotProps={{
             htmlInput: { "aria-label": spec.label },
             select: {
               displayEmpty: true,
               renderValue: (selected) =>
-                selected === "" ? kind.unset_label ?? "" : kind.options.find((option) => option.value === selected)?.label ?? String(selected),
+                selected === "" ? kind.unset_label ?? "" : current?.label ?? String(selected),
             },
           }}
         >
           {kind.unset_label && <MenuItem value="">{kind.unset_label}</MenuItem>}
-          {kind.options.map((option) => (
+          {options.map((option) => (
             <MenuItem key={option.value} value={option.value}>
               <Stack>
                 <span>{option.label}</span>
@@ -405,6 +410,7 @@ export function FieldControl(props: ControlProps) {
           ))}
         </TextField>
       );
+    }
     case "integer":
     case "number":
     case "port":
@@ -500,35 +506,79 @@ export function FieldControl(props: ControlProps) {
   }
 }
 
-/// Label, help and markers for one field, with its control.
-export function FieldRow({ spec, changed, children }: { spec: FieldSpec; changed?: boolean; children: ReactNode }) {
+/// Label, help and markers for one field, with its control. `reset` marks a
+/// value that is not the default and offers to go back to it.
+export function FieldRow({
+  spec,
+  changed,
+  note,
+  reset,
+  children,
+}: {
+  spec: FieldSpec;
+  changed?: boolean;
+  note?: string | null;
+  reset?: { defaultText: string | null; onReset: () => void; disabled?: boolean };
+  children: ReactNode;
+}) {
   const inline = spec.kind.type === "bool";
   const wide = ["command", "command_list", "prep_command_list", "path_list", "text_list", "environment"].includes(spec.kind.type);
   return (
-    <Stack
-      direction={{ xs: "column", md: inline ? "row" : wide ? "column" : "row" }}
-      sx={{ gap: { xs: 1, md: wide ? 1.5 : 3 }, py: 2, alignItems: { md: inline ? "center" : "flex-start" } }}
-    >
-      <Box sx={{ flex: 1, minWidth: 0 }}>
-        <Stack direction="row" sx={{ alignItems: "center", gap: 1, flexWrap: "wrap" }}>
-          <Typography variant="subtitle2">{spec.label}</Typography>
-          {spec.advanced && <Chip label="Advanced" size="small" variant="outlined" sx={{ height: 20, fontSize: 11 }} />}
-          {changed && <Chip label="Changed" size="small" color="primary" sx={{ height: 20, fontSize: 11 }} />}
-        </Stack>
-        <Typography variant="body2" color="text.secondary" sx={{ mt: 0.25 }}>
-          {spec.help}
-        </Typography>
-        {spec.caution && (
-          <Stack direction="row" sx={{ gap: 0.5, mt: 0.5, alignItems: "center", color: "warning.main" }}>
-            <WarningAmber sx={{ fontSize: 16 }} />
-            <Typography variant="caption">{spec.caution}</Typography>
+    // Stacks by the width the row gets, not the window's: menus and dialogs take part of it.
+    <Box sx={{ containerType: "inline-size" }}>
+      <Stack
+        sx={{
+          flexDirection: inline ? "row" : "column",
+          alignItems: inline ? "center" : "stretch",
+          gap: inline ? 2 : wide ? 1.5 : 1,
+          py: 2,
+          ...(!inline && !wide && { "@container (min-width: 560px)": { flexDirection: "row", alignItems: "flex-start", gap: 3 } }),
+        }}
+      >
+        <Box sx={{ flex: 1, minWidth: 0 }}>
+          <Stack direction="row" sx={{ alignItems: "center", gap: 1, flexWrap: "wrap" }}>
+            <Typography variant="subtitle2">{spec.label}</Typography>
+            {spec.advanced && <Chip label="Advanced" size="small" variant="outlined" sx={{ height: 20, fontSize: 11 }} />}
+            {changed && <Chip label="Changed" size="small" color="primary" sx={{ height: 20, fontSize: 11 }} />}
           </Stack>
-        )}
-        <Typography variant="caption" color="text.disabled" sx={{ fontFamily: "monospace" }}>
-          {spec.path}
-        </Typography>
-      </Box>
-      <Box sx={{ width: { xs: "100%", md: inline ? "auto" : wide ? "100%" : "clamp(240px, 45%, 380px)" }, flexShrink: 0 }}>{children}</Box>
-    </Stack>
+          <Typography variant="body2" color="text.secondary" sx={{ mt: 0.25 }}>
+            {spec.help}
+          </Typography>
+          {spec.caution && (
+            <Stack direction="row" sx={{ gap: 0.5, mt: 0.5, alignItems: "center", color: "warning.main" }}>
+              <WarningAmber sx={{ fontSize: 16 }} />
+              <Typography variant="caption">{spec.caution}</Typography>
+            </Stack>
+          )}
+          {note && (
+            <Typography variant="body2" color="info.main" sx={{ mt: 0.5 }}>
+              {note}
+            </Typography>
+          )}
+          <Typography variant="caption" color="text.disabled" component="div" sx={{ fontFamily: "monospace", overflowWrap: "anywhere" }}>
+            {spec.path}
+          </Typography>
+          {reset && (
+            <Stack direction="row" sx={{ alignItems: "center", gap: 0.5, flexWrap: "wrap" }}>
+              <Typography variant="caption" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>
+                {reset.defaultText === null ? "Not the default" : `Default: ${reset.defaultText}`}
+              </Typography>
+              <Button size="small" onClick={reset.onReset} disabled={reset.disabled} aria-label={`Reset ${spec.label} to its default`} sx={{ py: 0, minWidth: 0 }}>
+                Reset
+              </Button>
+            </Stack>
+          )}
+        </Box>
+        <Box
+          sx={{
+            width: inline ? "auto" : "100%",
+            flexShrink: 0,
+            ...(!inline && !wide && { "@container (min-width: 560px)": { width: "clamp(240px, 45%, 380px)" } }),
+          }}
+        >
+          {children}
+        </Box>
+      </Stack>
+    </Box>
   );
 }

@@ -114,7 +114,7 @@ jobs:
         run: |
           cargo test -p moonshine-core --lib --all-features -- \
             session::manager:: session::lifecycle:: session::authorization:: session::status:: \
-            rtsp:: session::stream::control:: session::stream::video::packetizer:: \
+            rtsp:: session::stream::control:: session::stream::video::transport:: \
             session::stream::video::pyrowave_protocol:: session::stream::video::tests::
 
       # Every ignored (hardware) test must be registered with its requirements.

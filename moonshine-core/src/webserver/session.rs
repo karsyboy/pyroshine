@@ -1,0 +1,445 @@
+//! `/launch`, `/resume`, `/cancel` and `/bitrate`.
+
+use crate::session::{
+	APP_LAUNCH_HTTP_TIMEOUT_SECS, SessionContext, SessionKeyData, SessionKeys,
+	application::SessionMode,
+	failure::{Problem, SessionFailure},
+	keys::RtspKeyError,
+	manager::LiveBitrateRefusal,
+	stream::video::rate::{RateState, RateUpdate},
+};
+use http_body_util::Full;
+use hyper::{
+	Response,
+	body::Bytes,
+	header::{self, HeaderValue},
+};
+use std::{
+	collections::HashMap,
+	net::{IpAddr, SocketAddr},
+};
+
+use super::Webserver;
+use super::parameters::{LaunchRequest, request_keys, resume_parameters};
+use super::replacement::REPLACEMENT_CONFIRMATION;
+use super::responses::{Rejection, bad_request, escape_xml, xml_document, xml_error, xml_response};
+
+/// Why a `/launch` did not start its application.
+enum LaunchError {
+	/// The request itself was refused.
+	Rejected(Rejection),
+	/// The application or its session could not start.
+	Failed { title: String, failure: SessionFailure },
+}
+
+impl From<Rejection> for LaunchError {
+	fn from(rejection: Rejection) -> Self {
+		Self::Rejected(rejection)
+	}
+}
+
+impl Webserver {
+	/// Answer a failed `/launch` with the cause, which Moonlight shows in its
+	/// error dialog, and report it to the management interface.
+	fn launch_failed(&self, title: &str, failure: &SessionFailure) -> Response<Full<Bytes>> {
+		if failure.code != SessionFailure::cancelled().code {
+			let mut problem = Problem::from(failure);
+			problem.message = format!("Launching {title} failed: {}", failure.message);
+			self.session_manager.report_problem(problem);
+		}
+		xml_error(503, &failure.client_message())
+	}
+
+	/// Sunshine uses encrypted RTSP whenever the client advertises corever >= 1,
+	/// independently of the audio/video policy. Mandatory mode rejects legacy
+	/// clients before launching an app, changing keys or replacing a session.
+	pub(super) fn rtsp_encryption(
+		&self,
+		params: &HashMap<String, String>,
+		peer: SocketAddr,
+	) -> Result<bool, Rejection> {
+		use crate::session::stream::encryption::EncryptionMode;
+		let corever = params
+			.get("corever")
+			.map(|value| value.parse::<u32>())
+			.transpose()
+			.map_err(|_| Rejection::invalid("Invalid corever in launch/resume request"))?
+			.unwrap_or(0);
+		let encrypted = corever >= 1;
+		if !encrypted && self.encryption_policy.mode_for(peer.ip()) == EncryptionMode::Mandatory {
+			return Err(Rejection::new(
+				403,
+				"Encryption is mandatory for this host but unsupported by the client",
+			));
+		}
+		Ok(encrypted)
+	}
+
+	/// Admission is independent of the media policy: even a LAN mode-0
+	/// client negotiating encrypted RTSP must supply a fresh key.
+	pub(super) async fn reserve_rtsp_key(&self, keys: &SessionKeyData) -> Result<(), Rejection> {
+		self.session_manager
+			.reserve_rtsp_key(keys)
+			.await
+			.map_err(|error| match error {
+				RtspKeyError::Reused => {
+					Rejection::invalid("Encrypted RTSP requires a fresh session key; reconnect with a new key")
+				},
+				RtspKeyError::NotReserved => Rejection::new(500, "Internal encrypted RTSP key admission error"),
+			})
+	}
+
+	/// Use only the operator's label attached to the authenticated certificate.
+	/// Unlabelled clients and local callers have no name; never export their
+	/// fingerprint, caller-supplied uniqueid or a guessed hostname.
+	pub(super) fn launch_client_name(&self, fingerprint: Option<&str>) -> String {
+		let Some(fingerprint) = fingerprint else {
+			return String::new();
+		};
+		self.client_manager
+			.persistent_state()
+			.paired_client_label(fingerprint)
+			.ok()
+			.flatten()
+			.and_then(|label| crate::clients::normalize_client_label(&label).ok().flatten())
+			.unwrap_or_default()
+	}
+
+	/// The response to an accepted `/launch` or `/resume`: `element` and where
+	/// the client continues with RTSP.
+	fn session_started(
+		&self,
+		element: &str,
+		local_address: Option<SocketAddr>,
+		encrypted_rtsp: bool,
+	) -> Response<Full<Bytes>> {
+		let session_url = local_address.map_or_else(String::new, |address| {
+			let scheme = if encrypted_rtsp { "rtspenc" } else { "rtsp" };
+			format!(
+				"<sessionUrl0>{scheme}://{}:{}</sessionUrl0>",
+				rtsp_host(address.ip()),
+				self.rtsp_port
+			)
+		});
+		// Keep GameStream's element order.
+		xml_document(match element {
+			"resume" => format!("<root status_code=\"200\">{session_url}<resume>1</resume></root>"),
+			_ => format!("<root status_code=\"200\"><{element}>1</{element}>{session_url}</root>"),
+		})
+	}
+
+	pub(super) async fn launch(
+		&self,
+		mut params: HashMap<String, String>,
+		local_address: Option<SocketAddr>,
+		peer_address: SocketAddr,
+		client_identity: Option<String>,
+	) -> Response<Full<Bytes>> {
+		// Validate every negotiated value before the session is touched.
+		let request = match self.launch_request(&mut params, peer_address) {
+			Ok(request) => request,
+			Err(rejection) => return rejection.response(),
+		};
+		let encrypted_rtsp = request.encrypted_rtsp;
+		match self.start_application(request, peer_address, client_identity).await {
+			Ok(()) => self.session_started("gamesession", local_address, encrypted_rtsp),
+			Err(LaunchError::Rejected(rejection)) => rejection.response(),
+			Err(LaunchError::Failed { title, failure }) => self.launch_failed(&title, &failure),
+		}
+	}
+
+	fn launch_request(
+		&self,
+		params: &mut HashMap<String, String>,
+		peer_address: SocketAddr,
+	) -> Result<LaunchRequest, Rejection> {
+		let application_id = LaunchRequest::application_id(params)?;
+		let display = LaunchRequest::display(params)?;
+		let encrypted_rtsp = self.rtsp_encryption(params, peer_address)?;
+		LaunchRequest::parse(params, application_id, display, encrypted_rtsp)
+	}
+
+	/// Start the requested application, replacing the running one if the client
+	/// confirmed that. Returns once it runs and waits for RTSP.
+	async fn start_application(
+		&self,
+		request: LaunchRequest,
+		peer_address: SocketAddr,
+		client_identity: Option<String>,
+	) -> Result<(), LaunchError> {
+		let application_id = request.application_id;
+		// The session takes its own copy of the entry: later catalog refreshes
+		// cannot change or stop what this launch starts.
+		let catalog = self.library.catalog();
+		let entry = catalog
+			.find(application_id)
+			.ok_or_else(|| Rejection::invalid(format!("Couldn't find application with ID {application_id}.")))?;
+		let application = entry.application.clone();
+		let mut launch_metadata = request.metadata;
+		launch_metadata.set_application(entry);
+		launch_metadata.client_name = self.launch_client_name(client_identity.as_deref());
+
+		let replaced = self
+			.confirm_replacement(application_id, client_identity.as_deref())
+			.await?;
+		// Do not consume a key on the initial replacement prompt. Once the
+		// request is complete, reject stale keys before stopping the old app.
+		self.reserve_rtsp_key(&request.keys).await?;
+		if let Some(running) = replaced {
+			tracing::info!(
+				running,
+				requested = application_id,
+				"Client confirmed replacing the running application"
+			);
+			if self.session_manager.stop_session_if_application(running).await.is_err() {
+				return Err(Rejection::new(503, "Failed to stop the running application").into());
+			}
+		}
+
+		let hdr = request.hdr_mode == Some(true);
+		if application.mode == SessionMode::Desktop && hdr {
+			// The client negotiates its codec profile before it launches. The
+			// stream keeps that format and carries the desktop's SDR frames
+			// (see `LaunchedSession::apply_output_mode`).
+			tracing::info!("Desktop Mode streams SDR content; the client's HDR request falls back to SDR");
+		}
+
+		let title = application.title.clone();
+		let failed = |failure| LaunchError::Failed {
+			title: title.clone(),
+			failure,
+		};
+		self.session_manager
+			.initialize_session(SessionContext {
+				application,
+				application_id,
+				launch_metadata,
+				resolution: (request.display.width, request.display.height),
+				refresh_rate: request.display.refresh_rate,
+				keys: SessionKeys::Keys(request.keys),
+				audio_channels: request.audio_channels,
+				audio_channel_mask: request.audio_channel_mask,
+				hdr,
+				hdr_mode: request.hdr_mode,
+				client_ip: peer_address.ip(),
+				client_identity,
+				vrr_requested: request.vrr_requested,
+				browser: None,
+			})
+			.await
+			.map_err(failed)?;
+
+		let launched = tokio::time::timeout(
+			std::time::Duration::from_secs(APP_LAUNCH_HTTP_TIMEOUT_SECS),
+			self.session_manager.launch_session(),
+		)
+		.await
+		.unwrap_or_else(|_| {
+			tracing::error!("Timed out waiting for application launch result.");
+			Err(SessionFailure::new(
+				"launch_timeout",
+				format!("{title} did not finish launching within {APP_LAUNCH_HTTP_TIMEOUT_SECS} seconds."),
+			)
+			.with_hint(
+				"A pre_command or prep_command may be waiting for something; check the application's hooks and the service log.",
+			))
+		});
+		if let Err(failure) = launched {
+			// Clean up the partially-initialized session to allow retries.
+			let _ = self.session_manager.stop_session().await;
+			return Err(failed(failure));
+		}
+		Ok(())
+	}
+
+	/// The running application a launch of `application_id` replaces, if any.
+	///
+	/// Another application is replaced only once this client confirms by
+	/// repeating the request (Vibepollo's protocol, which Nightjar follows
+	/// instead of cancelling first). Other clients cancel first and never reach
+	/// this; without confirmation the launch reports the session.
+	async fn confirm_replacement(&self, application_id: i32, client: Option<&str>) -> Result<Option<i32>, Rejection> {
+		let Some(running) = self.session_manager.session_view().await else {
+			return Ok(None);
+		};
+		let Some(client) = client.filter(|_| running.application_id != application_id) else {
+			return Ok(None);
+		};
+		let confirmed = self
+			.replacements
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.arm_or_confirm(client, running.epoch, application_id, std::time::Instant::now());
+		if confirmed {
+			return Ok(Some(running.application_id));
+		}
+		tracing::info!(
+			running = running.application_id,
+			requested = application_id,
+			"Launch of another application awaits the client's confirmation"
+		);
+		Err(Rejection::new(410, REPLACEMENT_CONFIRMATION))
+	}
+
+	pub(super) async fn resume(
+		&self,
+		mut params: HashMap<String, String>,
+		local_address: Option<SocketAddr>,
+		peer_address: SocketAddr,
+		client_identity: Option<String>,
+	) -> Response<Full<Bytes>> {
+		match self.resume_session(&mut params, peer_address, client_identity).await {
+			Ok(encrypted_rtsp) => self.session_started("resume", local_address, encrypted_rtsp),
+			Err(rejection) => rejection.response(),
+		}
+	}
+
+	/// Give the session to the requesting client; returns whether its RTSP is
+	/// encrypted.
+	async fn resume_session(
+		&self,
+		params: &mut HashMap<String, String>,
+		peer_address: SocketAddr,
+		client_identity: Option<String>,
+	) -> Result<bool, Rejection> {
+		// The whole request is validated before the session manager publishes
+		// keys or rotates authorization, so a malformed resume changes nothing.
+		let encrypted_rtsp = self.rtsp_encryption(params, peer_address)?;
+		let keys = request_keys(params, "resume")
+			.map_err(Rejection::invalid)?
+			.with_rtsp_encryption(encrypted_rtsp);
+		let request = resume_parameters(params, client_identity)?;
+		// Complete admission before rotating the current authorization or keys.
+		self.reserve_rtsp_key(&keys).await?;
+		self.session_manager
+			.resume_session(keys, request, peer_address.ip())
+			.await
+			.map_err(|error| {
+				tracing::warn!(%error, "Cannot resume the session");
+				Rejection::invalid("Failed to update session keys")
+			})?;
+		Ok(encrypted_rtsp)
+	}
+
+	pub(super) async fn cancel(&self, params: HashMap<String, String>) -> Response<Full<Bytes>> {
+		let stopped = if let Some(expected) = params.get("expectedAppId") {
+			let Ok(expected) = expected.parse::<i32>() else {
+				return xml_error(400, "Invalid expectedAppId");
+			};
+			if expected <= 0 {
+				return xml_error(400, "Invalid expectedAppId");
+			}
+			match self.session_manager.stop_session_if_application(expected).await {
+				Ok(false) => return xml_error(409, "The running application changed"),
+				Ok(true) => Ok(()),
+				Err(error) => Err(error),
+			}
+		} else {
+			self.session_manager.stop_session().await
+		};
+		if let Err(error) = stopped {
+			let message = "Failed to stop session".to_string();
+			tracing::warn!(%error, "{message}");
+			return bad_request(message);
+		}
+
+		let mut response = "<root status_code=\"200\">".to_string();
+		response += "<cancel>1</cancel>";
+		response += "</root>";
+
+		let mut response = Response::new(Full::new(Bytes::from(response)));
+		response
+			.headers_mut()
+			.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+		response
+	}
+
+	/// `GET /bitrate?bitrate=KBPS`: change the encoder bitrate of the requesting
+	/// client's own stream without reconnecting. This is the runtime call that
+	/// Vibepollo and Foundation Sunshine define and their clients (Nightjar,
+	/// Moonlight V+ and its client-side adaptive bitrate) send; the reply's
+	/// `<bitrate>` is the accepted kbps, which the profile's maximum (or
+	/// PyroWave's word-aligned frame budget) may lower, and `0` with an error
+	/// status otherwise.
+	pub(super) async fn set_live_bitrate(
+		&self,
+		params: HashMap<String, String>,
+		peer_address: SocketAddr,
+	) -> Response<Full<Bytes>> {
+		let Some(kbps) = params
+			.get("bitrate")
+			.and_then(|value| value.parse::<u32>().ok())
+			.filter(|kbps| (1..=MAX_LIVE_BITRATE_KBPS).contains(kbps))
+		else {
+			return bitrate_reply(
+				400,
+				Some(&format!(
+					"Expected bitrate in kbps between 1 and {MAX_LIVE_BITRATE_KBPS}"
+				)),
+				0,
+			);
+		};
+		let update = match self
+			.session_manager
+			.client_set_bitrate(peer_address.ip(), kbps * 1000)
+			.await
+		{
+			Ok(update) => update,
+			Err(refusal @ LiveBitrateRefusal::NoStream) => return bitrate_reply(404, Some(&refusal.to_string()), 0),
+			Err(refusal) => return bitrate_reply(409, Some(&refusal.to_string()), 0),
+		};
+		match tokio::time::timeout(LIVE_BITRATE_REPLY_TIMEOUT, update).await {
+			Ok(Ok(RateUpdate {
+				state: RateState::Applied,
+				accepted_bps: Some(accepted),
+				..
+			})) => {
+				let accepted = accepted.div_ceil(1000);
+				tracing::info!(
+					requested_kbps = kbps,
+					accepted_kbps = accepted,
+					"Client changed the live bitrate"
+				);
+				bitrate_reply(200, None, accepted)
+			},
+			Ok(Ok(update)) => {
+				let message = update
+					.error
+					.unwrap_or_else(|| "The bitrate was replaced by a newer request or a reconnect".into());
+				tracing::info!(requested_kbps = kbps, state = ?update.state, "Live bitrate not applied: {message}");
+				bitrate_reply(409, Some(&message), 0)
+			},
+			Ok(Err(_)) => bitrate_reply(409, Some("The video encoder stopped"), 0),
+			// No picture was encoded in time (a static VRR scene sends none): the
+			// request stays staged for this generation and applies with the next
+			// one, unless a newer request or a reconnect replaces it first.
+			Err(_) => bitrate_reply(200, Some("Applies with the next frame"), kbps),
+		}
+	}
+}
+
+/// Format an IP address for use as the host part of an RTSP URL. IPv6 addresses
+/// must be wrapped in brackets (`rtsp://[::1]:48010`) to be a valid URL.
+fn rtsp_host(ip: IpAddr) -> String {
+	match ip {
+		IpAddr::V4(v4) => v4.to_string(),
+		IpAddr::V6(v6) => format!("[{v6}]"),
+	}
+}
+
+/// Largest live bitrate: the encoder's rate is in bits per second as a `u32`.
+const MAX_LIVE_BITRATE_KBPS: u32 = u32::MAX / 1000;
+
+/// How long `/bitrate` waits for the encoder to apply a rate before answering.
+const LIVE_BITRATE_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A `/bitrate` reply. Errors keep the `<bitrate>0</bitrate>` element the
+/// reference hosts send, which the clients read before the status.
+fn bitrate_reply(status_code: u16, message: Option<&str>, kbps: u32) -> Response<Full<Bytes>> {
+	let message = message
+		.map(|message| format!(" status_message=\"{}\"", escape_xml(message)))
+		.unwrap_or_default();
+	xml_response(format!(
+		"<root status_code=\"{status_code}\"{message}><bitrate>{kbps}</bitrate></root>"
+	))
+}

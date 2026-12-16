@@ -1,0 +1,171 @@
+//! `/serverinfo`: the host's identity, capabilities and session state.
+
+use crate::healthcheck::{CODEC_PYROWAVE, CODEC_PYROWAVE_444};
+use crate::session::frame_limit::{FrameLimitConfig, FrameLimitMode};
+use crate::webserver::Caller;
+use crate::webserver::responses::xml_document;
+use http_body_util::Full;
+use hyper::{Response, body::Bytes};
+use network_interface::NetworkInterfaceConfig;
+use std::net::IpAddr;
+
+use super::responses::escape_xml;
+use super::{Webserver, bandwidth};
+
+// The negative fourth value is to indicate that we are following the protocol introduced with Sunshine.
+const SERVERINFO_APP_VERSION: &str = "7.1.431.-1";
+
+const SERVERINFO_GFE_VERSION: &str = "3.23.0.74";
+
+/// Version of the `<PyroshineSource>` application metadata in `/applist`,
+/// advertised as `<PyroshineAppSources>` in `/serverinfo`. Bump it only for
+/// an incompatible change; adding elements is compatible.
+pub(crate) const APP_SOURCES_VERSION: u32 = 1;
+
+/// The largest HEVC picture NVIDIA's hosts report; Moonlight only tests it for 0.
+const MAX_LUMA_PIXELS_HEVC: u32 = 1_869_449_984;
+
+/// Version of conditional `/cancel?expectedAppId=`, advertised as
+/// `<PyroshineConditionalCancel>` in `/serverinfo`.
+pub(crate) const CONDITIONAL_CANCEL_VERSION: u32 = 1;
+
+impl Webserver {
+	/// `/serverinfo`: what clients read before and after pairing. Fields left
+	/// empty or constant are ones Moonlight expects but does not use.
+	pub(super) async fn server_info(&self, caller: &Caller) -> Response<Full<Bytes>> {
+		let session = self.session_manager.get_session_context().await;
+		// Only HTTPS carries the client certificate, which is what pairing
+		// registers. The `uniqueid` parameter is not unique: Moonlight clients
+		// all send the same one, so it cannot say whether this client is paired.
+		let paired = caller.https
+			&& caller.fingerprint.is_some()
+			&& self
+				.verify_paired_client(&caller.fingerprint, caller.address.ip())
+				.is_none();
+		let local_ip = caller.local_address.map(|address| address.ip().to_string());
+
+		let mut info = Fields::default();
+		info.add("hostname", escape_xml(&self.name));
+		info.add("appversion", SERVERINFO_APP_VERSION);
+		info.add("GfeVersion", SERVERINFO_GFE_VERSION);
+		info.add("uniqueid", &self.unique_id);
+		info.add("HttpsPort", self.webserver_config.port_https);
+		info.add("ExternalPort", self.webserver_config.port);
+		info.add("mac", caller.mac_address.as_deref().unwrap_or_default());
+		info.add("MaxLumaPixelsHEVC", MAX_LUMA_PIXELS_HEVC);
+		info.add("LocalIP", escape_xml(local_ip.unwrap_or_default()));
+		// PyroWave's bits as upstream moonlight-common-c reserves them, where
+		// older Pyrolight reads them correctly, plus the legacy bits (and the
+		// record HDR444 alias); see `advertised_pyrowave_modes`.
+		info.add(
+			"ServerCodecModeSupport",
+			crate::healthcheck::server_codec_mode_support(self.supported_codecs),
+		);
+		if paired {
+			self.add_paired_fields(&mut info, caller).await;
+		}
+		info.0 += &frame_limiter_fields(&self.frame_limit);
+		// Public like the rest of this document: it only tells an integration
+		// whether `/applist` (paired clients only) carries launcher identities.
+		info.add("PyroshineAppSources", APP_SOURCES_VERSION);
+		// `/cancel?expectedAppId=` is checked under the session lifecycle lock.
+		// Earlier builds ignored the parameter and stopped any game, so clients
+		// must see this before relying on the check.
+		info.add("PyroshineConditionalCancel", CONDITIONAL_CANCEL_VERSION);
+		info.add("SupportedDisplayMode", "");
+		info.add("PairStatus", u8::from(paired));
+		info.add("currentgame", session.as_ref().map_or(0, |s| s.application_id));
+		// Public like `currentgame`, which it qualifies: what Steam reports
+		// about the running game (launching, updating, running, exited).
+		if session.is_some()
+			&& let Some(game) = self.session_manager.steam_game().await
+		{
+			info.add("PyroshineGameState", game.state.as_str());
+		}
+		info.add(
+			"state",
+			if session.is_some() {
+				"MOONSHINE_SERVER_BUSY"
+			} else {
+				"MOONSHINE_SERVER_FREE"
+			},
+		);
+		xml_document(format!("<root status_code=\"200\">{}</root>", info.0))
+	}
+
+	/// What only a paired client is told.
+	async fn add_paired_fields(&self, info: &mut Fields, caller: &Caller) {
+		// UDP calibration works for every codec; clients without it ignore these.
+		info.add("PyroshineUdpProbeVersion", crate::calibration::plan::PROTOCOL_VERSION);
+		info.add("PyroshineUdpProbeMaxKbps", crate::calibration::plan::MAX_RATE_KBPS);
+		if self.supported_codecs & (CODEC_PYROWAVE | CODEC_PYROWAVE_444) != 0 {
+			let link = caller
+				.local_address
+				.map_or(0, |local| bandwidth::routed_link_mbps(local.ip(), caller.address.ip()));
+			info.add("PyroWaveHostLinkMbps", link);
+			info.add("PyroWaveBandwidthProbeBytes", bandwidth::PROBE_BYTES);
+		}
+		if let Some((current, negotiated)) = self.session_manager.video_bitrate().await {
+			// Rubylight's names; Nightjar's automatic bitrate starts from the
+			// live encoder rate and treats the negotiated one as its ceiling.
+			info.add("RustHostEncoderBitrateKbps", current.div_ceil(1000));
+			info.add("RustHostInitialEncoderBitrateKbps", negotiated.div_ceil(1000));
+		}
+	}
+}
+
+/// Elements of an XML document, in order.
+#[derive(Default)]
+struct Fields(String);
+
+impl Fields {
+	/// `value` is already safe in XML.
+	fn add(&mut self, name: &str, value: impl std::fmt::Display) {
+		use std::fmt::Write as _;
+		let _ = write!(self.0, "<{name}>{value}</{name}>");
+	}
+}
+
+/// Vibepollo's description of the configured default frame limit. Clients
+/// built for Vibepollo (Nightjar) also read the presence of
+/// `FrameLimiterSupported` as the marker of Vibepollo's stream extensions:
+/// they then send `clientVrrRequested`, decimal refresh rates and the runtime
+/// `/bitrate` call, and `/launch` a different application without `/cancel`,
+/// expecting the host to confirm the replacement. Pyroshine serves all four.
+fn frame_limiter_fields(config: &FrameLimitConfig) -> String {
+	let enabled = config.mode != FrameLimitMode::Off;
+	let stream_rate = config.mode == FrameLimitMode::Stream;
+	let millihertz = match config.mode {
+		FrameLimitMode::Custom => config.fps.saturating_mul(1000),
+		FrameLimitMode::Off | FrameLimitMode::Stream => 0,
+	};
+	format!(
+		"<FrameLimiterSupported>1</FrameLimiterSupported><FrameLimiterEnabled>{}</FrameLimiterEnabled>\
+		 <VirtualDisplayFrameLimiterEnabled>{}</VirtualDisplayFrameLimiterEnabled>\
+		 <FrameLimiterFpsLimitMilliHz>{millihertz}</FrameLimiterFpsLimitMilliHz>",
+		u8::from(enabled),
+		u8::from(stream_rate)
+	)
+}
+
+pub(super) fn get_mac_address(address: IpAddr) -> Option<String> {
+	let interfaces = network_interface::NetworkInterface::show()
+		.inspect_err(|e| tracing::warn!("Failed to retrieve network interfaces: {e}"))
+		.ok()?;
+
+	for interface in interfaces {
+		for interface_address in interface.addr {
+			if interface_address.ip() == address {
+				tracing::debug!(
+					"Found MAC address for address {:?}: {:?}",
+					address,
+					interface.mac_addr.as_ref().unwrap_or(&"None".to_string())
+				);
+				return interface.mac_addr;
+			}
+		}
+	}
+
+	tracing::warn!("No interface found matching address {:?}", address);
+	None
+}

@@ -16,6 +16,11 @@ use tokio::sync::watch;
 
 use crate::session::manager::SessionShutdownReason;
 
+/// The session's shutdown completed before a worker of it could start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the session already stopped")]
+pub(crate) struct SessionStopped;
+
 /// Completion registration for one session worker.
 ///
 /// Acquire this before spawning the worker and move it into the worker so the
@@ -40,10 +45,11 @@ impl WorkerGuard {
 	pub(crate) fn register(
 		stop: &ShutdownManager<SessionShutdownReason>,
 		reason: SessionShutdownReason,
-	) -> Result<Self, ()> {
-		let delay = stop
-			.delay_shutdown_token()
-			.map_err(|_| tracing::debug!(?reason, "Session already stopped; not starting worker"))?;
+	) -> Result<Self, SessionStopped> {
+		let delay = stop.delay_shutdown_token().map_err(|_| {
+			tracing::debug!(?reason, "Session already stopped; not starting worker");
+			SessionStopped
+		})?;
 		Ok(Self {
 			_trigger: stop.trigger_shutdown_token(reason),
 			_delay: delay,
@@ -100,13 +106,13 @@ impl StartWaiter {
 	/// Wait until the latch opens. Returns `Err` when the session stops first
 	/// (including when the stop was requested before this call) or the latch
 	/// owner disappears; the worker must then exit without starting.
-	pub(crate) async fn wait(mut self, stop: &ShutdownManager<SessionShutdownReason>) -> Result<(), ()> {
+	pub(crate) async fn wait(mut self, stop: &ShutdownManager<SessionShutdownReason>) -> Result<(), SessionStopped> {
 		if stop.is_shutdown_triggered() {
-			return Err(());
+			return Err(SessionStopped);
 		}
 		match stop.wrap_cancel(self.0.wait_for(|open| *open)).await {
 			Ok(Ok(_)) if !stop.is_shutdown_triggered() => Ok(()),
-			_ => Err(()),
+			_ => Err(SessionStopped),
 		}
 	}
 }
@@ -121,7 +127,7 @@ mod tests {
 	}
 
 	/// A lost opening must fail the test, not hang it.
-	async fn started(wait: impl std::future::Future<Output = Result<(), ()>>) {
+	async fn started(wait: impl std::future::Future<Output = Result<(), SessionStopped>>) {
 		tokio::time::timeout(Duration::from_secs(1), wait)
 			.await
 			.expect("an opened latch must start its waiter")

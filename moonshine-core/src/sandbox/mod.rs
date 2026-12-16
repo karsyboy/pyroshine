@@ -178,6 +178,7 @@ pub(crate) fn device_tag(session_name: &str) -> String {
 /// environment and output), and wait until it exits or `stop` triggers. For tests and tools such
 /// as `moonshine-sandbox-test`. Call [`run_helper_if_requested`] first in `main`.
 #[doc(hidden)]
+#[allow(clippy::result_unit_err)]
 pub async fn run_test_sandbox(
 	session_name: &str,
 	command: &[String],

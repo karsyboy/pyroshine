@@ -67,7 +67,7 @@ for GPU timestamp, composition and encoded/UDP/Ethernet measurement boundaries.
 Raw quinn-udp sends bypass Tokio. After `WouldBlock`, retries must run through
 Tokio `async_io(WRITABLE, ...)` so repeated failures clear cached readiness;
 awaiting `writable()` alone can spin. Preserve the successful raw fast path and
-the cancellation/fallback behavior in `stream/video/gso_socket.rs`.
+the cancellation/fallback behavior in `stream/video/transport/gso_socket.rs`.
 
 ## Resource lifetimes
 
@@ -81,7 +81,7 @@ and counts together before weakening ownership or synchronization.
 | Packet channel | Bounded, awaited sends; PyroWave waits for actual send completion |
 | Held scanout buffers | Release completed holds and flush events before static skipping; retain buffers still read by GPU |
 | Retired compositor pools | Drop only after all slots are consumed; output changes can retire pools |
-| Conventional imports | One per conversion, with its views; dropped after the conversion's fence (implicit sync would otherwise tie encodes to the game's rendering) |
+| Conventional imports | One per conversion, with its views; dropped once the conversion completed (implicit sync would otherwise tie encodes to the game's rendering) |
 | PyroWave imports | One per encode submission (source and DMA-BUF overlays), dropped once the encode fence signals so idle swapchain buffers are not kept in the Vulkan device's BO list; retained until teardown only on `SourceAccess::Unknown` |
 | Partial Vulkan imports | Owned fd/image/memory guards clean up failures; transfer fd ownership only on successful import |
 | FEC and diagnostics | Bounded policy/cache keys and windowed samples, not histories indexed by frame number |

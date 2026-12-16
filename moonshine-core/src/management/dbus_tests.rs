@@ -1,6 +1,7 @@
 //! End-to-end tests of the management interface over a private D-Bus
 //! daemon, through the same client proxy the tray and the commands use.
 
+use crate::management::HostCapabilities;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -15,7 +16,8 @@ use moonshine_management::{ManagementError, ManagementProxy, UI_BUS_NAME};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use super::{Management, ServerFacts, follow};
+use super::observers::follow;
+use super::{Management, ServerFacts};
 use crate::clients::{ClientManager, PendingClient, new_approval_token};
 use crate::config::Config;
 use crate::session::manager::SessionManager;
@@ -132,19 +134,24 @@ impl Harness {
 		let facts = ServerFacts {
 			version: "test".into(),
 			config_path: config_path.clone(),
-			supported_codecs: crate::healthcheck::CODEC_H264 | crate::healthcheck::CODEC_PYROWAVE,
+			host: HostCapabilities {
+				supported_codecs: crate::healthcheck::CODEC_H264 | crate::healthcheck::CODEC_PYROWAVE,
+				dma_buf: true,
+				gpu_name: "Test GPU".into(),
+				..Default::default()
+			},
 			hdr_advertised: false,
-			dma_buf: true,
-			gpu_name: "Test GPU".into(),
 			health: None,
 		};
 		let management = Arc::new(Management::new(
 			facts,
 			&config,
-			crate::app_scanner::Library::fixed(&config.applications),
-			sessions.clone(),
-			clients.clone(),
-			Arc::new(super::auth::Auth::open(directory.path().join("management.json"))),
+			super::Services {
+				library: crate::app_scanner::Library::fixed(&config.applications),
+				sessions: sessions.clone(),
+				clients: clients.clone(),
+				auth: Arc::new(super::auth::Auth::open(directory.path().join("management.json"))),
+			},
 			None,
 			shutdown,
 		));
@@ -262,9 +269,9 @@ async fn show_tray_wakes_the_tray_launcher() {
 #[tokio::test]
 async fn foreground_only_changes_emit_session_snapshots_without_lifecycle_changes() {
 	use crate::session::keys::{RemoteInputKey, RemoteInputKeyId, SessionKeyData};
+	use crate::session::status::ForegroundApplication;
 	use crate::session::stream::audio::AudioChannels;
 	use crate::session::{SessionContext, SessionKeys};
-	use moonshine_management::dto::ForegroundApplication;
 
 	let harness = Harness::start().await;
 	let mut signals = harness

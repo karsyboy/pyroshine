@@ -198,6 +198,12 @@ pub(crate) struct SourceInput<'a> {
 	pub units: Vec<UnitInput<'a>>,
 }
 
+/// A discovered entry on its way into the catalog, and what it was found as.
+type Candidate<'a> = (CatalogEntry, &'a Discovered);
+
+/// Finds fallback box art by title.
+type TitleIcon<'a> = &'a dyn Fn(&str) -> Option<PathBuf>;
+
 /// Build the catalog entries (see the module documentation for the rules).
 /// `title_icon` finds fallback box art by title for entries without any.
 pub(crate) fn reconcile(
@@ -205,51 +211,72 @@ pub(crate) fn reconcile(
 	sources: &[SourceInput<'_>],
 	overrides: &[ApplicationOverride],
 	identity: &mut IdentityStore,
-	title_icon: &dyn Fn(&str) -> Option<PathBuf>,
+	title_icon: TitleIcon<'_>,
 	now_ms: u64,
 ) -> Vec<CatalogEntry> {
-	let mut entries = Vec::new();
-	let mut reserved = HashSet::new();
+	let mut entries = manual_entries(manual, title_icon);
+	let reserved: HashSet<_> = entries.iter().map(|entry| entry.id).collect();
 	let mut manual_titles: HashMap<String, String> = HashMap::new();
-
-	for (index, application) in manual.iter().enumerate() {
-		let key = format!("manual:{index}");
-		let mut id = legacy_id(&application.title);
-		let mut attempt = 0;
-		while reserved.contains(&id) {
-			// A repeated title used to repeat the ID, which made the second
-			// entry unreachable; it now gets an ID of its own.
-			id = derived_id(&format!("manual:{}:{index}", application.title), attempt);
-			attempt += 1;
-		}
-		reserved.insert(id);
+	for entry in &entries {
 		manual_titles
-			.entry(title_key(&application.title))
-			.or_insert_with(|| key.clone());
-		let (artwork, artwork_origin) = match &application.boxart {
-			Some(boxart) => (vec![boxart.clone()], Some(ArtworkOrigin::Manual)),
-			None => match title_icon(&application.title) {
-				Some(icon) => (vec![icon], Some(ArtworkOrigin::IconTheme)),
-				None => (Vec::new(), None),
-			},
-		};
-		let mut application = application.clone();
-		application.boxart = artwork.first().cloned();
-		entries.push(CatalogEntry {
-			key,
-			id,
-			origin: Origin::Manual { index },
-			application,
-			artwork,
-			artwork_origin,
-			state: EntryState::Available,
-		});
+			.entry(title_key(&entry.application.title))
+			.or_insert_with(|| entry.key.clone());
 	}
 
-	// Discovered entries in source and unit order, sorted within a unit so
-	// the catalog (and who gets a contested ID first) does not depend on
-	// directory order.
-	let mut discovered: Vec<(CatalogEntry, &Discovered)> = Vec::new();
+	let mut discovered = discovered_entries(sources, title_icon);
+	mark_duplicates(&mut discovered, &manual_titles);
+	assign_ids(&mut discovered, identity, &reserved, now_ms);
+	// Identity assignment and title shadowing use the original discovery
+	// metadata. Apply sparse overrides only to the canonical entries, after
+	// deduplication and visibility, before generating the displayed titles.
+	apply_overrides(&mut discovered, overrides);
+	distinguish_titles(&mut discovered, &manual_titles);
+
+	entries.extend(discovered.into_iter().map(|(entry, _)| entry));
+	entries
+}
+
+fn manual_entries(manual: &[ApplicationConfig], title_icon: TitleIcon<'_>) -> Vec<CatalogEntry> {
+	let mut used = HashSet::new();
+	manual
+		.iter()
+		.enumerate()
+		.map(|(index, application)| {
+			let mut id = legacy_id(&application.title);
+			let mut attempt = 0;
+			while !used.insert(id) {
+				// A repeated title used to repeat the ID, which made the second
+				// entry unreachable; it now gets an ID of its own.
+				id = derived_id(&format!("manual:{}:{index}", application.title), attempt);
+				attempt += 1;
+			}
+			let (artwork, artwork_origin) = match &application.boxart {
+				Some(boxart) => (vec![boxart.clone()], Some(ArtworkOrigin::Manual)),
+				None => match title_icon(&application.title) {
+					Some(icon) => (vec![icon], Some(ArtworkOrigin::IconTheme)),
+					None => (Vec::new(), None),
+				},
+			};
+			let mut application = application.clone();
+			application.boxart = artwork.first().cloned();
+			CatalogEntry {
+				key: format!("manual:{index}"),
+				id,
+				origin: Origin::Manual { index },
+				application,
+				artwork,
+				artwork_origin,
+				state: EntryState::Available,
+			}
+		})
+		.collect()
+}
+
+/// Discovered entries in source and unit order, sorted within a unit so
+/// the catalog (and who gets a contested ID first) does not depend on
+/// directory order.
+fn discovered_entries<'a>(sources: &[SourceInput<'a>], title_icon: TitleIcon<'_>) -> Vec<Candidate<'a>> {
+	let mut discovered = Vec::new();
 	for source in sources {
 		for unit in &source.units {
 			let mut items: Vec<&Discovered> = unit.entries.iter().collect();
@@ -258,50 +285,62 @@ pub(crate) fn reconcile(
 					.cmp(&title_key(&b.application.title))
 					.then_with(|| a.native_id.cmp(&b.native_id))
 			});
-			for item in items {
-				let mut artwork: Vec<PathBuf> = item
-					.application
-					.boxart
-					.iter()
-					.chain(item.artwork_fallbacks.iter())
-					.cloned()
-					.collect();
-				let mut artwork_origin = item.artwork_origin;
-				if artwork.is_empty()
-					&& let Some(icon) = title_icon(&item.application.title)
-				{
-					artwork.push(icon);
-					artwork_origin = Some(ArtworkOrigin::IconTheme);
-				}
-				let mut application = item.application.clone();
-				application.boxart = artwork.first().cloned();
-				discovered.push((
-					CatalogEntry {
-						key: format!("{}:{}", source.kind.id(), item.native_id),
-						id: 0,
-						origin: Origin::Discovered {
-							scanner: source.scanner,
-							kind: source.kind,
-							native_id: item.native_id.clone(),
-							unit: unit.key.to_string(),
-						},
-						application,
-						artwork,
-						artwork_origin,
-						state: match unit.stale_since {
-							Some(since_ms) => EntryState::Stale { since_ms },
-							None => EntryState::Available,
-						},
-					},
-					item,
-				));
-			}
+			discovered.extend(
+				items
+					.into_iter()
+					.map(|item| (discovered_entry(source, unit, item, title_icon), item)),
+			);
 		}
 	}
+	discovered
+}
 
-	// Same identity twice: the first one stands.
+/// The entry of a discovered application, without an ID.
+fn discovered_entry(
+	source: &SourceInput<'_>,
+	unit: &UnitInput<'_>,
+	item: &Discovered,
+	title_icon: TitleIcon<'_>,
+) -> CatalogEntry {
+	let mut application = item.application.clone();
+	let mut artwork: Vec<PathBuf> = application
+		.boxart
+		.iter()
+		.chain(&item.artwork_fallbacks)
+		.cloned()
+		.collect();
+	let mut artwork_origin = item.artwork_origin;
+	if artwork.is_empty()
+		&& let Some(icon) = title_icon(&application.title)
+	{
+		artwork.push(icon);
+		artwork_origin = Some(ArtworkOrigin::IconTheme);
+	}
+	application.boxart = artwork.first().cloned();
+	CatalogEntry {
+		key: format!("{}:{}", source.kind.id(), item.native_id),
+		id: 0,
+		origin: Origin::Discovered {
+			scanner: source.scanner,
+			kind: source.kind,
+			native_id: item.native_id.clone(),
+			unit: unit.key.to_string(),
+		},
+		application,
+		artwork,
+		artwork_origin,
+		state: match unit.stale_since {
+			Some(since_ms) => EntryState::Stale { since_ms },
+			None => EntryState::Available,
+		},
+	}
+}
+
+/// Keep one entry per game: the first with an identity stands, an entry that
+/// launches another one gives way to it, and so does one with a manual title.
+fn mark_duplicates(discovered: &mut [Candidate<'_>], manual_titles: &HashMap<String, String>) {
 	let mut owners: HashMap<String, String> = HashMap::new();
-	for (entry, item) in &mut discovered {
+	for (entry, item) in discovered.iter_mut() {
 		if owners.contains_key(&entry.key) {
 			entry.state = EntryState::Duplicate { of: entry.key.clone() };
 			continue;
@@ -317,28 +356,26 @@ pub(crate) fn reconcile(
 			owners.entry(alias).or_insert_with(|| entry.key.clone());
 		}
 	}
-	for (entry, item) in &mut discovered {
-		if !entry.state.offered() {
-			continue;
-		}
+	for (entry, item) in discovered.iter_mut().filter(|(entry, _)| entry.state.offered()) {
 		if let Some(target) = item.launches.as_ref().and_then(|target| owners.get(target))
 			&& *target != entry.key
 		{
 			entry.state = EntryState::Duplicate { of: target.clone() };
-			continue;
-		}
-		if let Some(by) = manual_titles.get(&title_key(&entry.application.title)) {
+		} else if let Some(by) = manual_titles.get(&title_key(&entry.application.title)) {
 			entry.state = EntryState::Shadowed { by: by.clone() };
 		}
 	}
+}
 
+/// Give offered entries their stable IDs, and hide those the user hid.
+fn assign_ids(discovered: &mut [Candidate<'_>], identity: &mut IdentityStore, reserved: &HashSet<i32>, now_ms: u64) {
 	let present: Vec<(String, String)> = discovered
 		.iter()
 		.filter(|(entry, _)| entry.state.offered())
 		.map(|(entry, _)| (entry.key.clone(), entry.application.title.clone()))
 		.collect();
-	let ids = identity.assign(&present, &reserved, now_ms);
-	for (entry, _) in &mut discovered {
+	let ids = identity.assign(&present, reserved, now_ms);
+	for (entry, _) in discovered {
 		match ids.get(&entry.key) {
 			Some(id) => {
 				entry.id = *id;
@@ -349,30 +386,31 @@ pub(crate) fn reconcile(
 			None => entry.id = identity.record(&entry.key).map_or(0, |record| record.id),
 		}
 	}
+}
 
-	// Identity assignment and title shadowing use the original discovery
-	// metadata. Apply sparse overrides only to the canonical entries, after
-	// deduplication and visibility, before generating the displayed titles.
+fn apply_overrides(discovered: &mut [Candidate<'_>], overrides: &[ApplicationOverride]) {
 	let overrides: HashMap<_, _> = overrides.iter().map(|item| (item.key.as_str(), item)).collect();
-	for (entry, _) in &mut discovered {
+	for (entry, _) in discovered {
 		if matches!(entry.state, EntryState::Duplicate { .. }) {
 			continue;
 		}
-		if let Some(settings) = overrides.get(entry.key.as_str()) {
-			settings.apply(&mut entry.application);
-			if settings.clear.contains(&ClearField::Boxart) {
-				entry.artwork.clear();
-				entry.artwork_origin = None;
-			} else if let Some(path) = &settings.boxart {
-				entry.artwork = vec![path.clone()];
-				entry.artwork_origin = Some(ArtworkOrigin::Override);
-			}
+		let Some(settings) = overrides.get(entry.key.as_str()) else {
+			continue;
+		};
+		settings.apply(&mut entry.application);
+		if settings.clear.contains(&ClearField::Boxart) {
+			entry.artwork.clear();
+			entry.artwork_origin = None;
+		} else if let Some(path) = &settings.boxart {
+			entry.artwork = vec![path.clone()];
+			entry.artwork_origin = Some(ArtworkOrigin::Override);
 		}
 	}
+}
 
-	// Tell equal titles apart (offered discovered entries only). An explicit
-	// rename to a manual title does not shadow the discovered identity.
-
+/// Tell equal titles apart (offered discovered entries only). An explicit
+/// rename to a manual title does not shadow the discovered identity.
+fn distinguish_titles(discovered: &mut [Candidate<'_>], manual_titles: &HashMap<String, String>) {
 	let mut by_title: HashMap<String, Vec<usize>> = HashMap::new();
 	for (index, (entry, _)) in discovered.iter().enumerate() {
 		if entry.state.offered() {
@@ -386,27 +424,23 @@ pub(crate) fn reconcile(
 		if indices.len() == 1 && !manual_titles.contains_key(&title) {
 			continue;
 		}
-		let kinds: Vec<ScannerKind> = indices
-			.iter()
-			.map(|&index| match &discovered[index].0.origin {
-				Origin::Discovered { kind, .. } => *kind,
-				Origin::Manual { .. } => unreachable!("only discovered entries"),
-			})
-			.collect();
-		for (position, &index) in indices.iter().enumerate() {
-			let kind = kinds[position];
-			let same_kind = kinds.iter().filter(|other| **other == kind).count() > 1;
+		let origin = |entry: &CatalogEntry| match &entry.origin {
+			Origin::Discovered { kind, native_id, .. } => (*kind, native_id.clone()),
+			Origin::Manual { .. } => unreachable!("only discovered entries"),
+		};
+		let kinds: Vec<ScannerKind> = indices.iter().map(|&index| origin(&discovered[index].0).0).collect();
+		for &index in &indices {
 			let entry = &mut discovered[index].0;
-			let suffix = match (&entry.origin, same_kind) {
-				(Origin::Discovered { native_id, .. }, true) => format!("{} {native_id}", kind.short_label()),
-				_ => kind.short_label().to_string(),
+			let (kind, native_id) = origin(entry);
+			let same_kind = kinds.iter().filter(|other| **other == kind).count() > 1;
+			let suffix = if same_kind {
+				format!("{} {native_id}", kind.short_label())
+			} else {
+				kind.short_label().to_string()
 			};
 			entry.application.title = format!("{} ({suffix})", entry.application.title);
 		}
 	}
-
-	entries.extend(discovered.into_iter().map(|(entry, _)| entry));
-	entries
 }
 
 #[cfg(test)]

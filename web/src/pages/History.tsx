@@ -490,7 +490,7 @@ export function HistoryPageView({ selected, navigate }: { selected: number | nul
       {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
       {page && !page.available && (
         <Alert severity="info" sx={{ mb: 2 }}>
-          {page.error ?? "Session history is off."} Turn it on in <b>Settings → Session history</b>.
+          {page.error ?? "Session history is off."} Turn it on in <b>Settings → History &amp; logs</b>.
         </Alert>
       )}
       {page?.available && page.error && (

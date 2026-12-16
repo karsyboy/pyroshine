@@ -1,0 +1,509 @@
+//! Captures one frame: exports the application's buffer, or composites the
+//! scene when that is not possible.
+
+use std::os::fd::OwnedFd;
+use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use smithay::backend::renderer::damage::Error as DamageError;
+use smithay::backend::renderer::element::{AsRenderElements, Element, Id, RenderElementStates};
+use smithay::backend::renderer::sync::SyncPoint;
+use smithay::backend::renderer::{Bind, Renderer};
+use smithay::desktop::Window;
+use smithay::desktop::utils::OutputPresentationFeedback;
+use smithay::input::pointer::{CursorImageAttributes, CursorImageStatus};
+use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Physical, Rectangle, Scale};
+use smithay::wayland::compositor;
+use smithay::wayland::seat::WaylandFocus;
+
+use super::MoonshineCompositor;
+use super::elements::{OutputRenderElements, SceneRenderList, SceneTransform, place_element, visible_hdr_source};
+use super::scene::{SceneLayers, hidden_behind_focus};
+use crate::session::compositor::admission::{CaptureCredit, CaptureSendError};
+use crate::session::compositor::capture::{DirectReject, prepare_capture_recycling};
+use crate::session::compositor::frame::{CaptureOrigin, CapturePath, ExportedFrame, FrameColorSpace};
+
+const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+/// Completion flags kept for reuse.
+const SPARE_FLAGS: usize = 4;
+
+/// The frame could not be rendered and must not be published.
+struct NotRendered;
+
+impl MoonshineCompositor {
+	/// Capture for a refresh tick (`send_callbacks`) or a deferred slot.
+	pub(super) fn render_and_export(&mut self, send_callbacks: bool) {
+		// The previous composited frame's callbacks precede this capture's.
+		self.finish_deferred_presentation();
+		let send_callbacks = self.callbacks_due(send_callbacks);
+		self.refresh_scene();
+		let wanted = self.recycle_scanout_buffers();
+		self.report_capture_stats();
+
+		// Preserve the one-second keepalive for an actually static screen.
+		let credit = if wanted {
+			self.capture_credit(send_callbacks)
+		} else {
+			None
+		};
+		let Some(credit) = credit else {
+			if send_callbacks {
+				self.service_uncaptured_frame();
+			}
+			return;
+		};
+		// Cursor lifetime is handled before scanout/static-screen decisions.
+		let cursor = self.cursor.presented(Instant::now()).cloned();
+		match self.direct_export(cursor.as_ref()) {
+			Ok(export) => self.publish_directly(export, credit, send_callbacks),
+			Err(reason) => {
+				self.stats.direct_rejection(reason);
+				self.composite(
+					cursor.unwrap_or(CursorImageStatus::Hidden),
+					reason,
+					credit,
+					send_callbacks,
+				);
+			},
+		}
+	}
+
+	/// Bring everything that can change without a surface commit up to date, and
+	/// release GPU resources nothing uses any more.
+	fn refresh_scene(&mut self) {
+		if self.stats.enabled && self.stats.gpu_timer.has_pending() {
+			self.stats.gpu_timer.poll(&mut self.renderer);
+		}
+		// Runs on the tick after the destroy request, once Smithay has dropped
+		// the buffer's `Dmabuf`; only entries whose `Dmabuf` is gone are freed.
+		if std::mem::take(&mut self.gles_cache_stale)
+			&& let Err(error) = self.renderer.cleanup_texture_cache()
+		{
+			tracing::warn!(%error, "Failed to release destroyed client buffers from the GLES import cache");
+		}
+		self.gles_cache_stale |= self.buffers.release_unused();
+		if self
+			.color_management
+			.as_mut()
+			.is_some_and(|cm| cm.refresh_color_state())
+		{
+			self.redraw_output();
+		}
+		// Keep the Steam overlay z-ordered above the game while it is open.
+		// Must run before the static-screen decision so the raise/lower
+		// is detected as soon as the overlay window commits a frame.
+		self.update_overlay_z_order();
+
+		// A held cursor whose hide outlasted the hold disappears now.
+		if self.cursor.settle(Instant::now()) {
+			tracing::debug!("Cursor hidden");
+			self.screen_dirty = true;
+		}
+		if self.cursor.reset_dead_surface() {
+			tracing::debug!(
+				visible = self.cursor.visible(),
+				"Cursor surface destroyed; using active fallback"
+			);
+			self.screen_dirty = true;
+		}
+		// Detect cursor-only movement as a screen change.
+		if self.cursor_position != self.last_cursor_position {
+			self.screen_dirty = true;
+			self.last_cursor_position = self.cursor_position;
+			// Moved since the last capture; this capture shows it now.
+			self.pacing.content_changed_at = Some(Instant::now());
+		}
+	}
+
+	/// Release the client buffers the encoder has read, and decide whether this
+	/// tick captures. A static scene can mean the producer is waiting for
+	/// `wl_buffer.release`, so releases are flushed before capture is skipped.
+	fn recycle_scanout_buffers(&mut self) -> bool {
+		let tick = prepare_capture_recycling(
+			&mut self.scanout.held,
+			&mut self.scanout.indices,
+			&mut self.scanout.free_flags,
+			SPARE_FLAGS,
+			self.screen_dirty,
+			self.last_frame_sent_at.elapsed(),
+			|| {
+				if let Err(e) = self.display_handle.flush_clients() {
+					tracing::error!("Failed to flush scanout buffer releases: {e}");
+				}
+			},
+		);
+		self.stats.released_buffers(tick.released);
+		tick.render
+	}
+
+	/// The consumer's admission of one capture. Without it, a refresh tick leaves
+	/// its slot open for the consumer to complete.
+	fn capture_credit(&mut self, refresh_tick: bool) -> Option<CaptureCredit> {
+		let credit = self.frame_tx.try_acquire();
+		if credit.is_some() || !refresh_tick {
+			return credit;
+		}
+		self.stats.rejected_before_render();
+		self.pacing.defer_capture();
+		None
+	}
+
+	/// Render the scene into a capture buffer and publish it.
+	fn composite(
+		&mut self,
+		cursor: CursorImageStatus,
+		reason: DirectReject,
+		credit: CaptureCredit,
+		send_callbacks: bool,
+	) {
+		let Some(idx) = self.buffers.acquire() else {
+			// Every slot is still read by the encoder (or none could be
+			// allocated): skip the frame rather than overwrite its content.
+			if self.pacing.is_vrr() {
+				self.pacing.flip_pending = true;
+			}
+			if send_callbacks {
+				self.service_uncaptured_frame();
+			}
+			return;
+		};
+		self.stats.record_path("composited");
+		// Composition must consume part of the capture-to-send pacing window, so
+		// this origin is kept although `created_at` is set after the render.
+		let composition_started_at = Instant::now();
+
+		self.apply_upscale_filter();
+		if self.stats.enabled {
+			self.stats.gpu_timer.begin(&mut self.renderer);
+		}
+		let scale = Scale::from(self.output.current_scale().fractional_scale());
+		let mut elements = self.scene_elements(cursor, scale);
+		let hdr_source = self.visible_hdr_surface(&elements, scale);
+		let color_space = if hdr_source.is_some() {
+			FrameColorSpace::Bt2020Pq
+		} else {
+			FrameColorSpace::Srgb
+		};
+		self.convert_colors(&mut elements, color_space);
+		let drawn = self.draw(idx, elements, scale);
+		self.stats.gpu_timer.end(&mut self.renderer);
+		let Ok((sync, states)) = drawn else {
+			return;
+		};
+		let Ok(ready) = self.render_completion(sync) else {
+			return;
+		};
+
+		let slot = self.buffers.slots[idx].as_ref().expect("acquired capture slot");
+		let consumed = slot.consumed.clone();
+		let hdr_metadata = hdr_source
+			.as_ref()
+			.and_then(|s| self.color_management.as_ref()?.surface_hdr_metadata(s));
+		let mut frame = ExportedFrame::from_dmabuf(&slot.dmabuf, idx, consumed.clone(), color_space, hdr_metadata);
+		frame.composition_started_at = Some(composition_started_at);
+		frame.origin = CaptureOrigin {
+			path: CapturePath::Composited,
+			composition_reason: Some(reason),
+		};
+		let presentation_fence = ready.as_ref().and_then(|fence| fence.try_clone().ok());
+		frame.ready = ready;
+		let source_time = self.pacing.source_time();
+		frame.source_time = source_time;
+		frame.vrr_capture = self.pacing.is_vrr();
+
+		let published = match self.frame_tx.try_send(frame, credit) {
+			Ok(()) => {
+				self.stats.composited();
+				Some(Instant::now())
+			},
+			Err(error) => {
+				match error {
+					CaptureSendError::Disconnected => {
+						tracing::debug!("Frame channel disconnected, compositor stopping.")
+					},
+					// Only possible during an epoch reset. A render still pending is
+					// ordered before any later render into the slot on this context.
+					CaptureSendError::Full => self.stats.stale_after_render(),
+				}
+				consumed.store(true, Ordering::Release);
+				None
+			},
+		};
+
+		let feedback = self.composited_feedback(states.as_ref());
+		// Frame callbacks and feedback go out once the render finished, as when
+		// this thread waited for it: sent earlier, they let the client's next
+		// frame reach the GPU ahead of this render and delay the capture.
+		match presentation_fence {
+			Some(fence) => self.defer_presentation(fence, feedback, send_callbacks),
+			None => self.present(feedback, send_callbacks),
+		}
+		if let Some(at) = published {
+			self.capture_published(at, source_time);
+		}
+	}
+
+	/// Select the sampler filter only when it changes (linear by default).
+	fn apply_upscale_filter(&mut self) {
+		let filter = self.upscale_filter;
+		if self.applied_upscale_filter == Some(filter) {
+			return;
+		}
+		let mut applied = true;
+		if let Err(e) = self.renderer.upscale_filter(filter) {
+			tracing::debug!("Failed to set upscale filter: {e}");
+			applied = false;
+		}
+		if let Err(e) = self.renderer.downscale_filter(filter) {
+			tracing::debug!("Failed to set downscale filter: {e}");
+			applied = false;
+		}
+		if applied {
+			self.applied_upscale_filter = Some(filter);
+		}
+	}
+
+	/// The cursor at its pointer position, as drawn by GLES.
+	fn cursor_elements(&mut self, cursor: CursorImageStatus, scale: Scale<f64>) -> Vec<OutputRenderElements> {
+		let hotspot = match &cursor {
+			CursorImageStatus::Surface(surface) => compositor::with_states(surface, |states| {
+				states
+					.data_map
+					.get::<Mutex<CursorImageAttributes>>()
+					.and_then(|m| m.lock().ok())
+					.map_or_else(|| (0, 0).into(), |attrs| attrs.hotspot)
+			}),
+			_ => (0, 0).into(),
+		};
+		self.pointer_element.set_status(cursor);
+		let location = (self.cursor_position - hotspot.to_f64())
+			.to_physical(scale)
+			.to_i32_round();
+		self.pointer_element
+			.render_elements(&mut self.renderer, location, scale, 1.0)
+	}
+
+	/// Everything visible, in front-to-back order: the cursor, then the windows.
+	fn scene_elements(&mut self, cursor: CursorImageStatus, scale: Scale<f64>) -> SceneRenderList {
+		// Steam overlays and external overlays have their own transforms; every
+		// other window shares the focus window's, and the cursor follows the
+		// transform of the window it points into.
+		let base_transform = self.compute_output_scale();
+		let layer_transforms = [
+			self.focus.overlay.as_ref(),
+			self.focus.notification.as_ref(),
+			self.focus.external_overlay.as_ref(),
+		]
+		.map(|window| window.and_then(|w| self.layer_output_scale(w)));
+		let cursor_transform = self.input_output_scale();
+		let has_transforms =
+			base_transform.is_some() || cursor_transform.is_some() || layer_transforms.iter().any(Option::is_some);
+
+		let cursor_elements = self.cursor_elements(cursor, scale);
+		let focus = &self.focus;
+		let layers = SceneLayers {
+			decorations: &focus.decorations,
+			upper: [
+				focus.override_underlay.as_ref(),
+				focus.override_window.as_ref(),
+				focus.overlay.as_ref(),
+				focus.notification.as_ref(),
+				focus.external_overlay.as_ref(),
+			],
+		};
+		let game_focus = focus
+			.window
+			.as_ref()
+			.filter(|focus| self.window_metadata.get(*focus).is_some_and(|m| !m.is_steam()));
+		let opacity = |window: &Window| {
+			let meta = self.window_metadata.get(window);
+			if hidden_behind_focus(window, meta, game_focus, focus.input.as_ref()) {
+				return 0.0;
+			}
+			meta.map_or(1.0, |m| m.opacity as f32 / 255.0)
+		};
+
+		if !has_transforms {
+			let mut elements = cursor_elements;
+			Self::scene_render_elements(
+				&mut self.renderer,
+				&self.space,
+				&self.output,
+				layers,
+				opacity,
+				|e, _| elements.push(OutputRenderElements::Space(e, None)),
+			);
+			return SceneRenderList::Unscaled(elements);
+		}
+		let transform_of = |window: &Window| -> Option<SceneTransform> {
+			let layers = [&focus.overlay, &focus.notification, &focus.external_overlay];
+			match layers.iter().position(|layer| layer.as_ref() == Some(window)) {
+				Some(layer) => layer_transforms[layer],
+				None => base_transform,
+			}
+		};
+		let mut elements: Vec<_> = cursor_elements.into_iter().map(|e| (e, cursor_transform)).collect();
+		Self::scene_render_elements(
+			&mut self.renderer,
+			&self.space,
+			&self.output,
+			layers,
+			opacity,
+			|e, window| elements.push((OutputRenderElements::Space(e, None), transform_of(window))),
+		);
+		SceneRenderList::Scaled(elements)
+	}
+
+	/// The focused application's surface with an HDR description that is visible
+	/// in `elements`, if the stream is HDR.
+	///
+	/// Only an HDR stream composes into PQ. An SDR stream converts a game's
+	/// HDR declaration back to sRGB here; direct export refuses that case
+	/// (`ForcedComposition`) because composition is the conversion.
+	fn visible_hdr_surface(&self, elements: &SceneRenderList, scale: Scale<f64>) -> Option<WlSurface> {
+		if !self.hdr {
+			return None;
+		}
+		let window = self.focus.window.as_ref()?;
+		if !self.space.elements().any(|w| w == window) {
+			return None;
+		}
+		let root = window.wl_surface()?.into_owned();
+		let colors = self.color_management.as_ref()?;
+		let hdr_surface = |id: &Id| colors.hdr_element_surface(id, &root);
+		let bounds: Rectangle<i32, Physical> = Rectangle::from_size((self.width as i32, self.height as i32).into());
+		match elements {
+			SceneRenderList::Unscaled(list) => visible_hdr_source(list.iter(), hdr_surface, scale, bounds),
+			SceneRenderList::Scaled(list) => {
+				let placed = list.iter().map(|(e, transform)| place_element(e, *transform, scale.x));
+				visible_hdr_source(placed, hdr_surface, scale, bounds)
+			},
+		}
+	}
+
+	/// Draw every element with the shader that converts it to `target`.
+	fn convert_colors(&mut self, elements: &mut SceneRenderList, target: FrameColorSpace) {
+		// A focus or stacking change can switch the shaders for untouched
+		// surfaces without a new color declaration or any surface damage.
+		if self.composition_color_space != target {
+			self.buffers.invalidate_contents();
+			self.composition_color_space = target;
+		}
+		elements.for_each_element_mut(|element| {
+			let source = self
+				.color_management
+				.as_ref()
+				.map_or(0, |cm| cm.element_encoding(element.id()));
+			let shader = self.color_shaders.program(source, target);
+			match element {
+				OutputRenderElements::Space(_, program) | OutputRenderElements::Pointer(_, program) => {
+					*program = shader
+				},
+			}
+		});
+	}
+
+	/// Submit the render of `elements` into capture slot `idx`. Returns its sync
+	/// point and which elements were presented (`None` if the output has no mode
+	/// and nothing was drawn).
+	fn draw(
+		&mut self,
+		idx: usize,
+		elements: SceneRenderList,
+		scale: Scale<f64>,
+	) -> Result<(SyncPoint, Option<RenderElementStates>), NotRendered> {
+		tracing::trace!(
+			num_space_elements = self.space.elements().count(),
+			num_render_elements = elements.len(),
+			"Rendering frame"
+		);
+		let age = self.buffers.age(idx);
+		let slot = self.buffers.slots[idx].as_mut().expect("acquired capture slot");
+		let mut framebuffer = match self.renderer.bind(&mut slot.dmabuf) {
+			Ok(framebuffer) => framebuffer,
+			Err(e) => {
+				tracing::error!("Failed to bind Dmabuf for rendering: {e}");
+				slot.consumed.store(true, Ordering::Release);
+				return Err(NotRendered);
+			},
+		};
+		let result = match elements {
+			SceneRenderList::Scaled(elements) => {
+				let placed: Vec<_> = elements
+					.into_iter()
+					.map(|(element, transform)| place_element(element, transform, scale.x))
+					.collect();
+				// The relocation wrapper does not offset damage regions, so redraw
+				// the whole output while a scale/offset transform is active.
+				self.damage_tracker
+					.render_output(&mut self.renderer, &mut framebuffer, 0, &placed, BLACK)
+			},
+			SceneRenderList::Unscaled(elements) => {
+				self.damage_tracker
+					.render_output(&mut self.renderer, &mut framebuffer, age, &elements, BLACK)
+			},
+		};
+		let drawn = match result {
+			Ok(result) => Ok((result.sync, Some(result.states))),
+			Err(DamageError::OutputNoMode(_)) => Ok((SyncPoint::signaled(), None)),
+			Err(e) => {
+				tracing::error!("Failed to render output: {e}; stopping capture");
+				// A partial submission may still write this buffer.
+				self.capture_failed = true;
+				Err(NotRendered)
+			},
+		};
+		drop(framebuffer);
+		self.buffers.rendered(idx);
+		drawn
+	}
+
+	/// The fence after which the encoder may read the render's buffer, or `None`
+	/// if it already may.
+	///
+	/// `finish()` only flushes the GL commands. The completion fence is handed
+	/// over instead of polling `is_reached()` first: a freshly flushed GPU frame
+	/// is almost never signaled yet, so polling burns an `eglClientWaitSync`
+	/// syscall on every frame. Only a fence that cannot be exported is waited
+	/// for here.
+	fn render_completion(&mut self, sync: SyncPoint) -> Result<Option<OwnedFd>, NotRendered> {
+		if !sync.contains_fence() {
+			return Ok(None);
+		}
+		if let Some(fence) = sync.export() {
+			self.stats.handed_over_fence();
+			return Ok(Some(fence));
+		}
+		let started = Instant::now();
+		let waited = sync.wait();
+		self.stats.waited_for_render(started.elapsed());
+		waited.map(|()| None).map_err(|e| {
+			tracing::error!("Failed to wait for render fence: {e}; stopping capture");
+			// Never publish or recycle a buffer whose GPU completion is unknown.
+			self.capture_failed = true;
+			NotRendered
+		})
+	}
+
+	/// The presentation feedback of every surface the render presented.
+	///
+	/// Native Wayland clients can wait for it before submitting again, even when
+	/// their buffers are composited rather than scanned out.
+	fn composited_feedback(&self, states: Option<&RenderElementStates>) -> OutputPresentationFeedback {
+		let mut feedback = OutputPresentationFeedback::new(&self.output);
+		let Some(states) = states else {
+			return feedback;
+		};
+		for window in self.space.elements() {
+			window.take_presentation_feedback(
+				&mut feedback,
+				|surface, _| states.element_was_presented(surface).then(|| self.output.clone()),
+				|_, _| wp_presentation_feedback::Kind::empty(),
+			);
+		}
+		feedback
+	}
+}

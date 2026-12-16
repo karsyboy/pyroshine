@@ -1,0 +1,682 @@
+//! ANNOUNCE: validates a client's stream request and hands the negotiated
+//! contexts to the session manager.
+
+use crate::healthcheck::{codec_profile_labels, supports_video_format};
+use crate::session::authorization::{ML_FF_SESSION_ID_V1, StreamAuthorization};
+use crate::session::failure::{Problem, SEE_SERVICE_LOG};
+use crate::session::negotiation;
+use crate::session::stream::audio::AudioChannels;
+use crate::session::stream::audio::AudioConfig;
+use crate::session::stream::audio::AudioQuality;
+use crate::session::stream::audio::AudioStreamContext;
+use crate::session::stream::encryption::EncryptionMode;
+use crate::session::stream::video::VideoDynamicRange;
+use crate::session::stream::video::VideoFormat;
+use crate::session::stream::video::VideoStreamContext;
+use crate::session::stream::video::pyrowave_protocol::{
+	BITSTREAM_ID, FEC_BLOCKS_ATTRIBUTE, FecBlockLayout, LINK_MBPS_ATTRIBUTE, PyroWaveDialect,
+	record_client_follows_hdr_mode,
+};
+use crate::session::stream::video::transport::link_budget;
+use crate::session::stream::video::{
+	BitDepth, ColorRange, NegotiatedVideoFormat, VideoChromaSampling, VideoCodec, video_bitrate_within,
+};
+use rtsp_types::StatusCode;
+use sdp_types::Session;
+use std::str::FromStr;
+
+use super::RtspServer;
+use super::capabilities::EncryptionFlags;
+use super::responses::{rtsp_response, text_response};
+use super::sdp::{get_optional_sdp_attribute, get_sdp_attribute, parse_sdp, unique_sdp_attribute};
+
+/// Why an ANNOUNCE is refused: what the client is told, and what the operator
+/// is when the client can show no more than the RTSP status.
+struct Refusal {
+	status: StatusCode,
+	/// Response body for clients that log it.
+	body: Option<String>,
+	problem: Option<Problem>,
+}
+
+impl Refusal {
+	fn status(status: StatusCode) -> Self {
+		Self {
+			status,
+			body: None,
+			problem: None,
+		}
+	}
+
+	fn malformed() -> Self {
+		Self::status(StatusCode::BadRequest)
+	}
+
+	fn with_body(mut self, body: impl Into<String>) -> Self {
+		self.body = Some(body.into());
+		self
+	}
+
+	fn with_problem(mut self, code: &'static str, message: impl Into<String>, hint: impl Into<String>) -> Self {
+		self.problem = Some(Problem::new(code, message, Some(hint.into())));
+		self
+	}
+
+	/// The client's PyroWave dialect, link speed or FEC layout is unusable.
+	fn pyrowave(reason: &str) -> Self {
+		tracing::warn!(reason, "PyroWave ANNOUNCE rejected");
+		Self::malformed()
+			.with_body(format!("PyroWave ANNOUNCE rejected: {reason}"))
+			.with_problem(
+				"pyrowave_negotiation_failed",
+				format!("The client's PyroWave stream request was rejected: {reason}."),
+				"Update Pyrolight and Pyroshine to releases that speak the same PyroWave version.",
+			)
+	}
+
+	fn audio(reason: &str, hint: &str) -> Self {
+		tracing::warn!(reason, "Rejecting invalid audio negotiation");
+		Self::malformed().with_body(reason).with_problem(
+			"audio_settings_invalid",
+			format!("The client's audio settings were rejected: {reason}."),
+			hint,
+		)
+	}
+}
+
+/// An attribute every client sends.
+fn required<F: FromStr>(sdp: &Session, name: &str) -> Result<F, Refusal> {
+	get_sdp_attribute(sdp, name).map_err(|reason| {
+		tracing::warn!("The ANNOUNCE attribute {name} {reason}");
+		Refusal::malformed()
+	})
+}
+
+/// The output mode and packet size a client asks for.
+struct OutputRequest {
+	width: u32,
+	height: u32,
+	fps: u32,
+	packet_size: usize,
+}
+
+impl OutputRequest {
+	fn parse(sdp: &Session) -> Result<Self, Refusal> {
+		Ok(Self {
+			width: required(sdp, "x-nv-video[0].clientViewportWd")?,
+			height: required(sdp, "x-nv-video[0].clientViewportHt")?,
+			fps: required(sdp, "x-nv-video[0].maxFPS")?,
+			packet_size: required(sdp, "x-nv-video[0].packetSize")?,
+		})
+	}
+}
+
+struct Encryption {
+	video: bool,
+	audio: bool,
+}
+
+/// What PyroWave clients negotiate beyond the GameStream attributes.
+struct PyroWaveOptions {
+	dialect: Option<PyroWaveDialect>,
+	sdr_as_sdr: bool,
+	client_link_mbps: u64,
+	fec_layout: FecBlockLayout,
+}
+
+impl PyroWaveOptions {
+	fn parse(codec: VideoCodec, sdp: &Session) -> Result<Self, Refusal> {
+		let dialect = negotiated_pyrowave_dialect(codec, sdp).map_err(Refusal::pyrowave)?;
+		Ok(Self {
+			sdr_as_sdr: negotiated_pyrowave_sdr_as_sdr(dialect, sdp),
+			client_link_mbps: negotiated_client_link_mbps(dialect.is_some(), sdp).map_err(Refusal::pyrowave)?,
+			fec_layout: negotiated_fec_layout(dialect.is_some(), sdp).map_err(Refusal::pyrowave)?,
+			dialect,
+		})
+	}
+}
+
+impl RtspServer {
+	pub(super) async fn handle_announce_request(
+		&self,
+		request: &rtsp_types::Request<Vec<u8>>,
+		cseq: i32,
+		grant: &StreamAuthorization,
+	) -> rtsp_types::Response<Vec<u8>> {
+		match self.announce(request.body(), grant).await {
+			Ok(()) => rtsp_response(cseq, request.version(), StatusCode::Ok),
+			Err(Refusal { status, body, problem }) => {
+				if let Some(problem) = problem {
+					self.session_manager.report_problem(problem);
+				}
+				match body {
+					Some(body) => text_response(cseq, request.version(), status, &body),
+					None => rtsp_response(cseq, request.version(), status),
+				}
+			},
+		}
+	}
+
+	/// Negotiate the streams a client announces and hand them to the session
+	/// manager. Nothing in the session changes before every value is accepted.
+	async fn announce(&self, body: &[u8], grant: &StreamAuthorization) -> Result<(), Refusal> {
+		let sdp = parse_sdp(body).map_err(|error| {
+			tracing::warn!("Failed to parse ANNOUNCE request as SDP session: {error}");
+			Refusal::malformed()
+		})?;
+		tracing::trace!("Received SDP session from ANNOUNCE request: {sdp:#?}");
+
+		let output = OutputRequest::parse(&sdp)?;
+		let encryption = self.negotiate_encryption(&sdp, grant)?;
+		let mut video = self.negotiate_video(&sdp, &output, &encryption, grant).await?;
+		let audio = self.negotiate_audio(&sdp, &encryption).await?;
+		self.fit_conventional_bitrate(&mut video, &audio);
+
+		let client_features: u32 = get_optional_sdp_attribute(&sdp, "x-ml-general.featureFlags").unwrap_or(0);
+		let session_id_v1 = client_features & ML_FF_SESSION_ID_V1 != 0;
+		self.session_manager
+			.set_stream_context(grant, video, audio, session_id_v1)
+			.await
+			.map_err(|error| {
+				Refusal::status(StatusCode::InternalServerError).with_problem(
+					"stream_negotiation_failed",
+					format!("Pyroshine could not apply the client's stream settings to the session: {error}."),
+					SEE_SERVICE_LOG,
+				)
+			})
+	}
+
+	/// The current authorized generation's address selects the policy. Malformed
+	/// or duplicate encryption attributes are refused instead of silently
+	/// falling back.
+	fn negotiate_encryption(&self, sdp: &Session, grant: &StreamAuthorization) -> Result<Encryption, Refusal> {
+		let flags: u32 = match unique_sdp_attribute(sdp, "x-ss-general.encryptionEnabled") {
+			Ok(None) => 0,
+			Ok(Some(value)) => value
+				.parse()
+				.map_err(|_| Refusal::malformed().with_body("Invalid encryption flags"))?,
+			Err(reason) => return Err(Refusal::malformed().with_body(reason)),
+		};
+		let requested = |flag: EncryptionFlags| flags & flag as u32 != 0;
+		let mode = self.encryption_policy.mode_for(grant.client_ip());
+		let encryption = Encryption {
+			video: mode != EncryptionMode::Never && requested(EncryptionFlags::Video),
+			audio: requested(EncryptionFlags::Audio),
+		};
+		if mode == EncryptionMode::Mandatory && !(encryption.video && encryption.audio) {
+			return Err(Refusal::status(StatusCode::Forbidden).with_problem(
+				"encryption_required",
+				"The client did not negotiate mandatory audio and video encryption.",
+				"Use a client that supports Sunshine encryption.",
+			));
+		}
+		tracing::info!(
+			peer = %grant.client_ip(),
+			?mode,
+			encrypt_video = encryption.video,
+			encrypt_audio = encryption.audio,
+			"Negotiated stream encryption"
+		);
+		if self.audio_config.microphone && requested(EncryptionFlags::Microphone) {
+			tracing::info!("The client will send its microphone (encrypted)");
+		}
+		Ok(encryption)
+	}
+
+	async fn negotiate_video(
+		&self,
+		sdp: &Session,
+		output: &OutputRequest,
+		encryption: &Encryption,
+		grant: &StreamAuthorization,
+	) -> Result<VideoStreamContext, Refusal> {
+		let packet_size = self
+			.video_config
+			.clamp_packet_size(output.packet_size, encryption.video);
+		if packet_size != output.packet_size {
+			tracing::info!(
+				"Clamping client video packet size from {} to {packet_size} bytes.",
+				output.packet_size
+			);
+		}
+		let bitrate_kbps: u64 = required(sdp, "x-ml-video.configuredBitrateKbps")?;
+		let bitrate = bitrate_bps_from_kbps(bitrate_kbps).ok_or_else(|| {
+			tracing::warn!(
+				bitrate_kbps,
+				"Configured video bitrate is outside the supported numeric range"
+			);
+			Refusal::malformed()
+		})?;
+		let minimum_fec_packets = required(sdp, "x-nv-vqos[0].fec.minRequiredFecPackets")?;
+		let qos_type: String = required(sdp, "x-nv-vqos[0].qosTrafficType")?;
+		// Which PyroWave value arrived (100, 16 or 3) shows which clients still
+		// need the older ones.
+		let bit_stream_format: u32 = required(sdp, "x-nv-vqos[0].bitStreamFormat")?;
+		let codec = VideoFormat::try_from(bit_stream_format).map_err(|()| {
+			tracing::warn!("Invalid video format: {bit_stream_format}");
+			Refusal::malformed()
+		})?;
+		let pyrowave = PyroWaveOptions::parse(codec, sdp)?;
+		let requested_hdr_mode = self.session_manager.requested_hdr_mode().await;
+		let axes = negotiated_video_axes(sdp, codec, requested_hdr_mode).map_err(|()| {
+			tracing::warn!("Client requested malformed or unsupported video profile attributes");
+			Refusal::malformed().with_problem(
+				"video_profile_invalid",
+				"The client requested a malformed or unsupported video profile (dynamic range, chroma or bit depth).",
+				"Reset the client's video settings, or update the client.",
+			)
+		})?;
+		let max_reference_frames = reference_frames(
+			get_optional_sdp_attribute(sdp, "x-nv-video[0].maxNumReferenceFrames").unwrap_or(1),
+			output.fps,
+		);
+		tracing::info!("Requesting {max_reference_frames} reference frames (the encoder may hold fewer).");
+		let format = self.supported_format(codec, axes, requested_range(sdp))?;
+
+		tracing::info!(
+			codec = %format.codec,
+			chroma = %format.chroma,
+			bit_depth = format.bit_depth.bits(),
+			primaries = ?format.primaries,
+			transfer = ?format.transfer,
+			matrix = ?format.matrix,
+			range = ?format.range,
+			hdr = format.hdr,
+			width = output.width,
+			height = output.height,
+			fps = output.fps,
+			pyrowave_dialect = ?pyrowave.dialect,
+			pyrowave_sdr_as_sdr = pyrowave.sdr_as_sdr,
+			fec_max_blocks = pyrowave.fec_layout.max_blocks(),
+			pyrowave_bitstream = BITSTREAM_ID,
+			bit_stream_format,
+			packet_size,
+			"Selected video mode"
+		);
+		let mut video = VideoStreamContext {
+			pyrowave_dialect: pyrowave.dialect,
+			pyrowave_sdr_as_sdr: pyrowave.sdr_as_sdr,
+			fec_layout: pyrowave.fec_layout,
+			width: output.width,
+			height: output.height,
+			fps: output.fps,
+			packet_size,
+			bitrate,
+			minimum_fec_packets,
+			qos: qos_type != "0",
+			format,
+			max_reference_frames,
+			encrypt_video: encryption.video,
+			link_mbps: link_budget::host_link_mbps(grant.client_ip()),
+			client_link_mbps: pyrowave.client_link_mbps,
+			pacing_link_mbps: 0,
+		};
+		if codec == VideoCodec::PyroWave {
+			self.fit_pyrowave_to_link(&mut video);
+		}
+		// Reject before the session manager pauses or reconfigures anything.
+		video.validate().map_err(|reason| {
+			tracing::warn!(reason, "Rejecting invalid video negotiation");
+			Refusal::malformed().with_body(&reason).with_problem(
+				"video_settings_invalid",
+				format!("The client's video settings were rejected: {reason}."),
+				"Change the resolution, frame rate or bitrate in the client.",
+			)
+		})?;
+		Ok(video)
+	}
+
+	/// The requested format, if it is consistent and this GPU encodes it.
+	/// Pyroshine never substitutes another one.
+	fn supported_format(
+		&self,
+		codec: VideoCodec,
+		(dynamic_range, chroma, bit_depth): (VideoDynamicRange, VideoChromaSampling, BitDepth),
+		range: ColorRange,
+	) -> Result<NegotiatedVideoFormat, Refusal> {
+		let format = if dynamic_range == VideoDynamicRange::Hdr {
+			let mut format = NegotiatedVideoFormat::hdr10(codec, chroma, range);
+			// Preserve an explicit client bit-depth choice so validation rejects a
+			// contradictory 8-bit HDR request rather than silently promoting it.
+			format.bit_depth = bit_depth;
+			format
+		} else {
+			NegotiatedVideoFormat::sdr(codec, chroma, bit_depth, range)
+		};
+		if let Err(reason) = format.validate() {
+			tracing::warn!(?format, reason, "Rejecting contradictory video format request");
+			return Err(Refusal::malformed().with_problem(
+				"video_format_invalid",
+				format!("The client requested a contradictory video format: {reason}."),
+				"Check the client's HDR, 4:4:4 and codec settings.",
+			));
+		}
+		if supports_video_format(self.supported_codecs, format) {
+			return Ok(format);
+		}
+		tracing::warn!(
+			codec = %format.codec,
+			chroma = %format.chroma,
+			bit_depth = format.bit_depth.bits(),
+			hdr = format.hdr,
+			range = ?format.range,
+			"Requested video combination was not detected on this GPU/encoder; refusing silent fallback"
+		);
+		let verified = codec_profile_labels(self.supported_codecs);
+		let hint = if verified.is_empty() {
+			"No codec profile passed the startup checks; see the Diagnostics page.".to_string()
+		} else {
+			format!(
+				"Choose a verified profile in the client: {}. Pyroshine never falls back silently.",
+				verified.join(", ")
+			)
+		};
+		Err(Refusal::status(StatusCode::UnsupportedMediaType).with_problem(
+			"codec_unsupported",
+			format!(
+				"The client requested {}, which this GPU did not pass at startup.",
+				requested_profile(format)
+			),
+			hint,
+		))
+	}
+
+	/// Choose how PyroWave frames are paced, and keep the bitrate within what
+	/// the host's own link can send.
+	fn fit_pyrowave_to_link(&self, video: &mut VideoStreamContext) {
+		video.pacing_link_mbps = link_budget::pacing_link_mbps(
+			self.video_config.pyrowave_pacing,
+			video.link_mbps,
+			video.client_link_mbps,
+		);
+		tracing::info!(
+			mode = ?self.video_config.pyrowave_pacing,
+			host_link_mbps = video.link_mbps,
+			client_link_mbps = video.client_link_mbps,
+			burst_bps = link_budget::burst_bps(video.pacing_link_mbps),
+			"PyroWave frames are {}",
+			if video.pacing_link_mbps == 0 {
+				"spread across their bitrate window"
+			} else {
+				"sent at the wired link's burst share"
+			}
+		);
+		if let Some(link_bitrate) = self.video_config.pyrowave_link_bitrate(video)
+			&& link_bitrate < video.bitrate
+		{
+			// The host would otherwise drop its own datagrams in front of the NIC,
+			// which no FEC recovers (see link_budget).
+			tracing::warn!(
+				requested_bitrate_bps = video.bitrate,
+				bitrate_bps = link_bitrate,
+				link_mbps = video.link_mbps,
+				fec_percentage = self.video_config.least_fec_percentage(),
+				"Lowering the PyroWave bitrate to what the host's network link can send"
+			);
+			video.bitrate = link_bitrate;
+		}
+	}
+
+	async fn negotiate_audio(&self, sdp: &Session, encryption: &Encryption) -> Result<AudioStreamContext, Refusal> {
+		let packet_duration_ms: u32 = required(sdp, "x-nv-aqos.packetDuration")?;
+		// Unsupported durations used to fall back to 5 ms silently.
+		negotiation::validate_audio_packet_duration(packet_duration_ms)
+			.map_err(|reason| Refusal::audio(&reason, "Reset the client's audio settings, or update the client."))?;
+		let qos_type: String = required(sdp, "x-nv-aqos.qosTrafficType")?;
+		let quality_flag: u8 = get_optional_sdp_attribute(sdp, "x-nv-audio.surround.AudioQuality").unwrap_or(1);
+		let requested_layout = self.session_manager.requested_audio_layout().await;
+		let (channels, channel_mask) = negotiated_audio_layout(sdp, requested_layout)
+			.map_err(|reason| Refusal::audio(&reason, "Choose stereo, 5.1 or 7.1 audio in the client."))?;
+		// Pyrolight requests a bitrate level; other clients get the configured default.
+		let requested_quality = negotiated_audio_quality(sdp).map_err(|reason| {
+			Refusal::audio(
+				reason,
+				"Reset the client's audio quality setting, or update the client.",
+			)
+		})?;
+		let mut audio_config = AudioConfig::from_channels(channels, channel_mask, quality_flag != 0)
+			.with_quality(requested_quality.unwrap_or(self.audio_config.quality));
+		audio_config.opus_complexity = self.audio_config.opus_complexity;
+		audio_config.quality_requested = requested_quality.is_some();
+		tracing::info!(
+			channels = %audio_config.channels,
+			channel_mask = format_args!("{:#x}", audio_config.channel_mask),
+			high_quality = audio_config.high_quality,
+			quality = ?audio_config.quality,
+			quality_requested = audio_config.quality_requested,
+			opus_complexity = audio_config.opus_complexity,
+			bitrate = audio_config.stream_config.bitrate,
+			packet_duration_ms,
+			"Selected audio mode"
+		);
+		Ok(AudioStreamContext {
+			packet_duration_ms,
+			qos: qos_type != "0",
+			audio_config,
+			encrypt_audio: encryption.audio,
+		})
+	}
+
+	/// Moonlight sends the bitrate the user picked so the host can fit the
+	/// stream's FEC and other traffic inside it, as Sunshine does. PyroWave
+	/// keeps the requested rate, bounded above only by the host's own link (see
+	/// [`Self::fit_pyrowave_to_link`]): the network beyond it is measured by
+	/// calibration, and its FEC comes from its own block layout.
+	fn fit_conventional_bitrate(&self, video: &mut VideoStreamContext, audio: &AudioStreamContext) {
+		if video.format.codec == VideoCodec::PyroWave {
+			return;
+		}
+		let requested = video.bitrate;
+		video.bitrate = video_bitrate_within(
+			requested,
+			self.video_config.worst_case_fec_percentage(),
+			audio.audio_config.stream_config.bitrate as usize,
+		);
+		tracing::info!(
+			"Encoding video at {} kb/s to keep the stream, with FEC, audio and packet overhead, within the client's {} kb/s.",
+			video.bitrate / 1_000,
+			requested / 1_000
+		);
+	}
+}
+
+/// The sample range of `encoderCscMode`: bit 0 selects full-range luma, the
+/// remaining bits an SDR colorspace (Sunshine's `colorspace_from_client_config()`).
+fn requested_range(sdp: &Session) -> ColorRange {
+	const CSC_COLORSPACE_REC601: u32 = 0;
+	const CSC_COLORSPACE_REC709: u32 = 1;
+	let mode: Option<u32> = get_optional_sdp_attribute(sdp, "x-nv-video[0].encoderCscMode");
+
+	// Only Rec.709 is encoded. Rec.601 doubles as the protocol default for
+	// clients that never chose a colorspace, so it stays quiet; higher
+	// values are explicit requests worth a warning.
+	match mode.map(|mode| mode >> 1) {
+		Some(CSC_COLORSPACE_REC601) => {
+			tracing::debug!("Client sent SDR colorspace Rec.601 (the protocol default), encoding Rec.709.");
+		},
+		Some(colorspace) if colorspace != CSC_COLORSPACE_REC709 => {
+			tracing::warn!(
+				"Client requested SDR colorspace {colorspace} via encoderCscMode, encoding Rec.709 instead."
+			);
+		},
+		_ => {},
+	}
+	let range = if mode.unwrap_or_default() & 0x1 != 0 {
+		ColorRange::Full
+	} else {
+		ColorRange::Limited
+	};
+	tracing::debug!(?range, "Client requested video range");
+	range
+}
+
+/// A requested format for the operator, for example "HEVC 4:4:4 10-bit HDR".
+fn requested_profile(format: crate::session::stream::video::NegotiatedVideoFormat) -> String {
+	format!(
+		"{} {} {}-bit{}",
+		format.codec,
+		format.chroma,
+		format.bit_depth.bits(),
+		if format.hdr { " HDR" } else { "" }
+	)
+}
+
+pub(super) fn negotiated_pyrowave_dialect(
+	codec: VideoCodec,
+	session: &sdp_types::Session,
+) -> Result<Option<PyroWaveDialect>, &'static str> {
+	if codec != VideoCodec::PyroWave {
+		return Ok(None);
+	}
+	PyroWaveDialect::negotiate(
+		unique_sdp_attribute(session, "x-ss-pyrowave.version")?,
+		unique_sdp_attribute(session, "x-ss-pyrowave.dialect")?,
+		unique_sdp_attribute(session, "x-ss-pyrowave.bitstream")?,
+		unique_sdp_attribute(session, "x-ss-video[0].pyrowaveFeatures")?,
+		unique_sdp_attribute(session, "x-ss-video[0].pyrowaveAdaptiveFec")?,
+	)
+	.map(Some)
+}
+
+/// The wired link speed a PyroWave client reported for its end (see
+/// [`LINK_MBPS_ATTRIBUTE`]); 0 when it reported none. Only a value DESCRIBE
+/// could have asked for is accepted: a positive Mb/s no faster than
+/// 1 Tb/s, once.
+pub(super) fn negotiated_client_link_mbps(pyrowave: bool, session: &sdp_types::Session) -> Result<u64, &'static str> {
+	if !pyrowave {
+		return Ok(0);
+	}
+	match unique_sdp_attribute(session, LINK_MBPS_ATTRIBUTE)? {
+		None => Ok(0),
+		Some(value) => value
+			.parse::<u64>()
+			.ok()
+			.filter(|mbps| (1..=1_000_000).contains(mbps))
+			.ok_or("Invalid client link speed"),
+	}
+}
+
+/// The FEC block layout a PyroWave client echoed (see [`FecBlockLayout`]).
+pub(super) fn negotiated_fec_layout(
+	pyrowave: bool,
+	session: &sdp_types::Session,
+) -> Result<FecBlockLayout, &'static str> {
+	if !pyrowave {
+		return Ok(FecBlockLayout::GameStream);
+	}
+	FecBlockLayout::negotiate(true, unique_sdp_attribute(session, FEC_BLOCKS_ATTRIBUTE)?)
+}
+
+/// Whether a record-framed PyroWave client presents by the control stream's
+/// HDR mode (see [`record_client_follows_hdr_mode`]). A repeated attribute
+/// counts as present, which keeps the conservative HDR10 behavior.
+pub(super) fn negotiated_pyrowave_sdr_as_sdr(dialect: Option<PyroWaveDialect>, session: &sdp_types::Session) -> bool {
+	let attribute = |name| unique_sdp_attribute(session, name).unwrap_or(Some(""));
+	dialect == Some(PyroWaveDialect::RecordFramed)
+		&& record_client_follows_hdr_mode(
+			attribute("x-ss-pyrowave.dialect"),
+			attribute("x-ss-video[0].pyrowaveAdaptiveFec"),
+			attribute("x-ss-video[0].pyrowaveAdaptiveBitrate"),
+		)
+}
+
+/// The channel layout an ANNOUNCE asks for.
+///
+/// Moonlight states its layout in `x-nv-audio.surround.numChannels` and
+/// `channelMask` on every ANNOUNCE (with `enable=0` for stereo). Only a client
+/// that states no channel count falls back to `requested`, the layout of the
+/// current HTTP launch/resume: the live session's context holds the previous
+/// epoch's layout, and reusing it on a reconnect that switched from surround
+/// to stereo kept encoding surround for a stereo decoder.
+pub(super) fn negotiated_audio_layout(
+	session: &sdp_types::Session,
+	requested: Option<(AudioChannels, u32)>,
+) -> Result<(AudioChannels, u32), String> {
+	let mask = get_optional_sdp_attribute(session, "x-nv-audio.surround.channelMask").unwrap_or(0x3);
+	match get_optional_sdp_attribute::<u32>(session, "x-nv-audio.surround.numChannels") {
+		Some(count) => Ok((negotiation::audio_channels(count)?, mask)),
+		None if get_optional_sdp_attribute::<u8>(session, "x-nv-audio.surround.enable").unwrap_or(0) != 0 => {
+			Ok((AudioChannels::Stereo, mask))
+		},
+		None => Ok(requested.unwrap_or((AudioChannels::Stereo, 0x3))),
+	}
+}
+
+/// The audio quality level a Pyrolight client requested, if any.
+pub(super) fn negotiated_audio_quality(session: &sdp_types::Session) -> Result<Option<AudioQuality>, &'static str> {
+	unique_sdp_attribute(session, "x-moonshine-audio.quality")?
+		.map(|value| {
+			value
+				.parse::<u32>()
+				.map(AudioQuality::from_level)
+				.map_err(|_| "invalid x-moonshine-audio.quality")
+		})
+		.transpose()
+}
+
+/// Dynamic range, chroma and bit depth of an ANNOUNCE. Missing legacy
+/// attributes have defaults; malformed or unknown values do not.
+///
+/// `dynamicRangeMode=1` asks for HDR10 unless the launch or resume said
+/// `hdrMode=0` outright: Sunshine reads the mode as 10-bit encoding and HDR as
+/// a separate launch choice, and Nightjar asks for 10-bit SDR that way. Only
+/// the conventional codecs encode 10-bit SDR; PyroWave's 10-bit format is HDR10.
+/// An explicit `x-moonshine-video[0].bitDepth` keeps its own meaning.
+pub(super) fn negotiated_video_axes(
+	session: &sdp_types::Session,
+	codec: VideoCodec,
+	requested_hdr_mode: Option<bool>,
+) -> Result<(VideoDynamicRange, VideoChromaSampling, BitDepth), ()> {
+	fn optional_u32(session: &sdp_types::Session, name: &str) -> Result<Option<u32>, ()> {
+		unique_sdp_attribute(session, name)
+			.map_err(|_| ())?
+			.map(|value| value.parse().map_err(|_| ()))
+			.transpose()
+	}
+	let dynamic = VideoDynamicRange::try_from(optional_u32(session, "x-nv-video[0].dynamicRangeMode")?.unwrap_or(0))?;
+	let chroma =
+		VideoChromaSampling::try_from(optional_u32(session, "x-ss-video[0].chromaSamplingType")?.unwrap_or(0))?;
+	let depth = match optional_u32(session, "x-moonshine-video[0].bitDepth")? {
+		Some(value) => BitDepth::try_from(value)?,
+		None if dynamic == VideoDynamicRange::Hdr => {
+			if requested_hdr_mode == Some(false) && codec != VideoCodec::PyroWave {
+				return Ok((VideoDynamicRange::Sdr, chroma, BitDepth::Ten));
+			}
+			BitDepth::Ten
+		},
+		None => BitDepth::Eight,
+	};
+	Ok((dynamic, chroma, depth))
+}
+
+pub(super) fn bitrate_bps_from_kbps(bitrate_kbps: u64) -> Option<usize> {
+	bitrate_kbps
+		.checked_mul(1000)
+		.and_then(|bitrate| usize::try_from(bitrate).ok())
+}
+
+/// How long ago a lost frame can be and still be recovered by invalidation
+/// when the host chooses the count. It has to cover the round trip, the
+/// client's loss detection and the frames already in flight.
+const INVALIDATION_WINDOW_MS: u32 = 150;
+
+/// Fewest references held for invalidation, for low frame rates.
+const MIN_INVALIDATION_REFERENCES: u32 = 4;
+
+/// Most references the codecs can hold (H.264 `max_num_ref_frames`).
+const MAX_REFERENCES: u32 = 16;
+
+/// The reference frames to hold for a client's `maxNumReferenceFrames`.
+///
+/// moonlight-common-c sends 0, "host's choice", when its decoder supports
+/// reference frame invalidation, and 1 otherwise. The encoder predicts from
+/// one; the rest let invalidation reach back to a frame before the loss.
+pub(crate) fn reference_frames(requested: u32, fps: u32) -> u32 {
+	match requested {
+		0 => fps
+			.saturating_mul(INVALIDATION_WINDOW_MS)
+			.div_ceil(1000)
+			.clamp(MIN_INVALIDATION_REFERENCES, MAX_REFERENCES),
+		n => n,
+	}
+}

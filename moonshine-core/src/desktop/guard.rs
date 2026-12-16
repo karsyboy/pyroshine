@@ -1,43 +1,69 @@
 //! Independently supervised owner of the desktop transaction and recovery journal.
-use super::audio::{Audio, AudioSnapshot};
-use super::native::{Native, Platform, restore_configuration, verify};
-use super::preferences;
-use super::wire::{self, Reply, Request};
-use super::{DesktopStatus, Result, Snapshot, Target};
-use crate::session::capture::portal::desktop;
-use serde::{Deserialize, Serialize};
-use std::fs::{File, OpenOptions};
-use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Identity {
-	uid: u32,
-	boot: String,
-	socket: PathBuf,
-	inode: u64,
-	session: Option<String>,
+use super::audio::Audio;
+use super::native::{Platform, restore_configuration, verify};
+use super::wire::{self, Reply, Request};
+use super::{DesktopStatus, Result, Snapshot, preferences};
+
+mod journal;
+mod process;
+mod requests;
+mod server;
+
+use self::journal::{Identity, Journal, journal_path, login_ended, save};
+pub(super) use self::process::peer;
+use self::process::{connection_closed, dead};
+pub use self::server::run_guard;
+
+/// What the guard is doing. Clients see it as a string in [`DesktopStatus`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+	/// This desktop cannot be taken over.
+	Unsupported,
+	Idle,
+	Preparing,
+	Committing,
+	Active,
+	/// Streaming, with no client connected until the grace ends.
+	Grace,
+	Restoring,
+	/// A restoration failed. The journal stays, and only another restoration is accepted.
+	RecoveryRequired,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct Journal {
-	version: u32,
-	identity: Identity,
-	lease: String,
-	baseline: Snapshot,
-	targets: Vec<Target>,
-	audio: Option<AudioSnapshot>,
-	committed: bool,
-	active_target: Option<String>,
-	#[serde(default)]
-	client: Option<String>,
-	/// Save only a scale belonging to a fully committed client/output pair.
-	#[serde(default)]
-	scale_ready: bool,
+
+impl Phase {
+	/// The phase of a committed desktop.
+	fn streaming(grace_deadline_ms: Option<u64>) -> Self {
+		if grace_deadline_ms.is_some() {
+			Self::Grace
+		} else {
+			Self::Active
+		}
+	}
+
+	fn is_streaming(self) -> bool {
+		matches!(self, Self::Active | Self::Grace)
+	}
+
+	fn as_str(self) -> &'static str {
+		match self {
+			Self::Unsupported => "unsupported",
+			Self::Idle => "idle",
+			Self::Preparing => "preparing",
+			Self::Committing => "committing",
+			Self::Active => "active",
+			Self::Grace => "grace",
+			Self::Restoring => "restoring",
+			Self::RecoveryRequired => "recovery_required",
+		}
+	}
 }
+
 struct Guard {
 	native: Box<dyn Platform>,
 	identity: Identity,
@@ -50,7 +76,7 @@ struct Guard {
 	owner_connection: Option<UnixStream>,
 	owner_pid: i32,
 	audio: Option<Audio>,
-	phase: String,
+	phase: Phase,
 	error: Option<String>,
 	grace_deadline_ms: Option<u64>,
 	grace_deadline: Option<Instant>,
@@ -58,145 +84,12 @@ struct Guard {
 	last_check: Instant,
 	last_topology: Option<Snapshot>,
 }
-fn journal_path() -> Result<PathBuf> {
-	Ok(dirs::state_dir()
-		.ok_or("No user state directory")?
-		.join("moonshine/desktop-recovery.json"))
-}
-fn save(path: &std::path::Path, journal: &Journal) -> Result<()> {
-	{
-		let bytes = serde_json::to_vec(journal).map_err(|e| e.to_string())?;
-		if bytes.len() as u64 > wire::MAX_MESSAGE {
-			return Err("Desktop recovery journal is too large".into());
-		}
-		crate::durable::replace(path, &bytes)
-	}
-	.map_err(|e| e.to_string())
-}
-fn load(path: &std::path::Path) -> Result<Option<Journal>> {
-	let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) {
-		Ok(file) => file,
-		Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-		Err(e) => return Err(e.to_string()),
-	};
-	let mut bytes = Vec::new();
-	file.take(wire::MAX_MESSAGE + 1)
-		.read_to_end(&mut bytes)
-		.map_err(|e| e.to_string())?;
-	if bytes.len() as u64 > wire::MAX_MESSAGE {
-		return Err("Desktop journal exceeds its size limit".into());
-	}
-	let journal: Journal =
-		serde_json::from_slice(&bytes).map_err(|e| format!("Invalid desktop recovery journal: {e}"))?;
-	if journal.version != 1 {
-		return Err("Unsupported desktop recovery journal version".into());
-	}
-	Ok(Some(journal))
-}
-pub(super) fn peer(stream: &UnixStream) -> Result<libc::ucred> {
-	let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
-	let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-	// SAFETY: pointers and length describe the initialized ucred output buffer.
-	if unsafe {
-		libc::getsockopt(
-			stream.as_raw_fd(),
-			libc::SOL_SOCKET,
-			libc::SO_PEERCRED,
-			(&mut cred as *mut libc::ucred).cast(),
-			&mut length,
-		)
-	} != 0
-	{
-		return Err(std::io::Error::last_os_error().to_string());
-	}
-	// SAFETY: geteuid has no preconditions.
-	if cred.uid != unsafe { libc::geteuid() } {
-		return Err("Desktop guard accepts only its own user".into());
-	}
-	Ok(cred)
-}
-fn pidfd(pid: i32) -> Result<OwnedFd> {
-	// SAFETY: pidfd_open has no pointer arguments; zero flags requests an owned fd.
-	let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-	if fd < 0 {
-		return Err(format!(
-			"Cannot watch the desktop owner: {}",
-			std::io::Error::last_os_error()
-		));
-	}
-	// SAFETY: the successful syscall returned a fresh owned descriptor.
-	Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
-}
-fn connection_closed(stream: &UnixStream) -> bool {
-	let mut poll = libc::pollfd {
-		fd: stream.as_raw_fd(),
-		events: libc::POLLRDHUP,
-		revents: 0,
-	};
-	// SAFETY: one initialized pollfd. Only EOF/hangup, never media, is observed.
-	unsafe { libc::poll(&mut poll, 1, 0) > 0 && poll.revents & (libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR) != 0 }
-}
-/// Ask logind for an authoritative list, not just the current graphical
-/// login. A transport/permission error or timeout is not evidence of logout.
-fn logind_login_exists(id: &str) -> Option<bool> {
-	let runtime = tokio::runtime::Builder::new_current_thread()
-		.enable_all()
-		.build()
-		.ok()?;
-	let result = runtime.block_on(async {
-		tokio::time::timeout(Duration::from_secs(2), async {
-			let bus = zbus::Connection::system().await?;
-			let manager = zbus::Proxy::new(
-				&bus,
-				"org.freedesktop.login1",
-				"/org/freedesktop/login1",
-				"org.freedesktop.login1.Manager",
-			)
-			.await?;
-			let sessions: Vec<(String, u32, String, String, zbus::zvariant::OwnedObjectPath)> =
-				manager.call("ListSessions", &()).await?;
-			Ok::<_, zbus::Error>(sessions.iter().any(|(session, ..)| session == id))
-		})
-		.await
-	});
-	match result {
-		Ok(Ok(exists)) => Some(exists),
-		_ => None,
-	}
-}
 
-/// The same socket path/inode can be reused by the next compositor. A known
-/// logind session must be confirmed absent; a live or unknown session cannot
-/// be retired solely on the basis of socket metadata. Older journals without
-/// a session ID retain the original socket check.
-fn login_ended(recorded: &Identity, current: &Identity, login_exists: impl FnOnce(&str) -> Option<bool>) -> bool {
-	if recorded.uid != current.uid {
-		return false;
-	}
-	if recorded.boot != current.boot {
-		return true;
-	}
-	if let Some(session) = &recorded.session {
-		return current.session.as_ref() != Some(session) && login_exists(session) == Some(false);
-	}
-	match std::fs::metadata(&recorded.socket) {
-		Ok(metadata) => metadata.ino() != recorded.inode || metadata.uid() != recorded.uid,
-		Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-	}
-}
-fn dead(fd: &OwnedFd) -> bool {
-	let mut poll = libc::pollfd {
-		fd: fd.as_raw_fd(),
-		events: libc::POLLIN,
-		revents: 0,
-	};
-	// SAFETY: one initialized pollfd, nonblocking observation only.
-	unsafe { libc::poll(&mut poll, 1, 0) > 0 }
-}
 impl Guard {
 	fn preferences_path(&self) -> PathBuf {
 		self.path.with_file_name("desktop-preferences.json")
 	}
+
 	fn saved_scale(&self, client: Option<&str>) -> f64 {
 		client
 			.and_then(|client| match preferences::scale(&self.preferences_path(), client) {
@@ -208,6 +101,7 @@ impl Guard {
 			})
 			.unwrap_or(1.0)
 	}
+
 	fn remember_scale(&self, current: &Snapshot) {
 		let Some(journal) = self.journal.as_ref().filter(|j| j.scale_ready) else {
 			return;
@@ -215,11 +109,7 @@ impl Guard {
 		let Some(client) = &journal.client else {
 			return;
 		};
-		let Some(target) = journal
-			.targets
-			.iter()
-			.find(|t| Some(&t.id) == journal.active_target.as_ref())
-		else {
+		let Some(target) = journal.active_target() else {
 			return;
 		};
 		let Some(output) = current.outputs.iter().find(|o| o.key == target.output && o.enabled) else {
@@ -230,42 +120,45 @@ impl Guard {
 			tracing::warn!(%error, "Cannot save Desktop Mode scale preference");
 		}
 	}
+
 	fn persist(&self) -> Result<()> {
 		if let Some(journal) = &self.journal {
 			save(&self.path, journal)?;
 		}
 		Ok(())
 	}
+
 	fn status(&self) -> DesktopStatus {
 		DesktopStatus {
 			supported: self.supported,
 			desktop: self.desktop.clone(),
-			phase: self.phase.clone(),
+			phase: self.phase.as_str().into(),
 			reason: self.error.clone(),
-			mode: self.journal.as_ref().and_then(|j| {
-				j.targets
-					.iter()
-					.find(|t| Some(&t.id) == j.active_target.as_ref())
-					.or_else(|| j.targets.last())
-					.map(|t| t.mode.into())
-			}),
+			mode: self
+				.journal
+				.as_ref()
+				.and_then(|j| j.active_target().or_else(|| j.targets.last()).map(|t| t.mode.into())),
 			grace_deadline_ms: self.grace_deadline_ms,
-			audio_remote_only: matches!(self.phase.as_str(), "active" | "grace" | "preparing" | "committing")
-				&& self.journal.as_ref().is_some_and(|j| j.audio.is_some() && j.committed),
+			audio_remote_only: matches!(
+				self.phase,
+				Phase::Active | Phase::Grace | Phase::Preparing | Phase::Committing
+			) && self.journal.as_ref().is_some_and(|j| j.audio.is_some() && j.committed),
 		}
 	}
+
 	fn check(&self, lease: &str) -> Result<()> {
-		if self.journal.as_ref().is_some_and(|j| j.lease == lease) && self.phase != "recovery_required" {
+		if self.journal.as_ref().is_some_and(|j| j.lease == lease) && self.phase != Phase::RecoveryRequired {
 			Ok(())
 		} else {
 			Err("Desktop lease is stale or requires recovery".into())
 		}
 	}
+
 	fn restore(&mut self) -> Result<()> {
 		let Some(journal) = self.journal.clone() else {
 			return Ok(());
 		};
-		self.phase = "restoring".into();
+		self.phase = Phase::Restoring;
 		self.grace_deadline_ms = None;
 		self.grace_deadline = None;
 		if journal.identity != self.identity {
@@ -277,28 +170,7 @@ impl Guard {
 		let started = Instant::now();
 		let mut current = self.native.snapshot()?;
 		self.remember_scale(&current);
-		let owned: Vec<_> = journal
-			.targets
-			.iter()
-			.filter_map(|t| {
-				if !t.output.is_empty() {
-					Some(t.output.clone())
-				} else {
-					self.native
-						.resolve_target(t)
-						.ok()
-						.map(|t| t.output)
-						.filter(|key| !key.is_empty())
-						.or_else(|| {
-							current
-								.outputs
-								.iter()
-								.find(|o| o.key == t.id || o.name == format!("Virtual-Pyroshine-{}", t.id))
-								.map(|o| o.key.clone())
-						})
-				}
-			})
-			.collect();
+		let owned = self.owned_outputs(&journal, &current);
 		// Before Commit, the guard has not taken over the physical outputs. If
 		// a saved physical output is still enabled, close the prepared producers
 		// first. In particular, do not disable a live GNOME virtual monitor
@@ -313,45 +185,20 @@ impl Guard {
 						.any(|saved| saved.enabled && saved.key == output.key)
 			});
 		if retire_first {
-			for target in &journal.targets {
-				self.native.retire(&target.id)?;
-			}
-			// Native output removal may arrive after Stop returns. Never send
-			// ApplyMonitorsConfig to disable that still-live virtual output.
-			let deadline = Instant::now() + Duration::from_secs(2);
-			loop {
-				self.native.pump()?;
-				current = self.native.snapshot()?;
-				if !current.outputs.iter().any(|output| owned.contains(&output.key)) {
-					break;
-				}
-				if Instant::now() >= deadline {
-					return Err("Prepared virtual output is still present after closing its capture".into());
-				}
-				std::thread::sleep(Duration::from_millis(20));
-			}
+			self.retire_all(&journal)?;
+			current = self.wait_until_gone(&owned)?;
 		}
 		let (mut desired, partial) = restore_configuration(&current, &journal.baseline, &owned)?;
 		if verify(&current, &desired).is_err() {
 			self.native.apply(&desired)?;
 			verify(&self.native.snapshot()?, &desired)?;
 		}
-		if let Some(snapshot) = &journal.audio {
-			if self.audio.is_none() {
-				self.audio = Some(Audio::connect()?);
-			}
-			self.audio
-				.as_mut()
-				.ok_or("Audio recovery is unavailable")?
-				.restore(snapshot)?;
-		}
+		self.restore_audio(&journal)?;
 		if started.elapsed() >= Duration::from_secs(15) {
 			return Err("Desktop restoration exceeded 15 seconds".into());
 		}
 		if !retire_first {
-			for target in &journal.targets {
-				self.native.retire(&target.id)?;
-			}
+			self.retire_all(&journal)?;
 		}
 		desired.outputs.retain(|o| !owned.contains(&o.key));
 		let restored = self.native.snapshot()?;
@@ -367,29 +214,89 @@ impl Guard {
 		}
 		std::fs::remove_file(&self.path).map_err(|e| e.to_string())?;
 		crate::durable::sync_parent(&self.path).map_err(|e| e.to_string())?;
+		self.finish();
+		Ok(())
+	}
+
+	/// The virtual outputs this transaction created, as far as they exist.
+	fn owned_outputs(&mut self, journal: &Journal, current: &Snapshot) -> Vec<String> {
+		journal
+			.targets
+			.iter()
+			.filter_map(|target| {
+				if !target.output.is_empty() {
+					return Some(target.output.clone());
+				}
+				self.native
+					.resolve_target(target)
+					.ok()
+					.map(|target| target.output)
+					.filter(|key| !key.is_empty())
+					.or_else(|| {
+						current
+							.outputs
+							.iter()
+							.find(|o| o.key == target.id || o.name == format!("Virtual-Pyroshine-{}", target.id))
+							.map(|o| o.key.clone())
+					})
+			})
+			.collect()
+	}
+
+	fn retire_all(&mut self, journal: &Journal) -> Result<()> {
+		for target in &journal.targets {
+			self.native.retire(&target.id)?;
+		}
+		Ok(())
+	}
+
+	/// Native output removal may arrive after Stop returns. Never send
+	/// ApplyMonitorsConfig to disable that still-live virtual output.
+	fn wait_until_gone(&mut self, owned: &[String]) -> Result<Snapshot> {
+		let deadline = Instant::now() + Duration::from_secs(2);
+		loop {
+			self.native.pump()?;
+			let current = self.native.snapshot()?;
+			if !current.outputs.iter().any(|output| owned.contains(&output.key)) {
+				return Ok(current);
+			}
+			if Instant::now() >= deadline {
+				return Err("Prepared virtual output is still present after closing its capture".into());
+			}
+			std::thread::sleep(Duration::from_millis(20));
+		}
+	}
+
+	fn restore_audio(&mut self, journal: &Journal) -> Result<()> {
+		let Some(snapshot) = &journal.audio else {
+			return Ok(());
+		};
+		if self.audio.is_none() {
+			self.audio = Some(Audio::connect()?);
+		}
+		self.audio
+			.as_mut()
+			.ok_or("Audio recovery is unavailable")?
+			.restore(snapshot)
+	}
+
+	/// The transaction is over and its journal gone from disk.
+	fn finish(&mut self) {
 		self.journal = None;
 		self.owner = None;
 		self.owner_connection = None;
 		self.audio = None;
-		self.phase = "idle".into();
+		self.phase = Phase::Idle;
 		self.error = None;
-		Ok(())
 	}
+
 	/// A journal from a login whose compositor is gone cannot be replayed: its
 	/// virtual outputs died with that compositor, and the compositor's own saved
 	/// layout for the physical displays applies again. Return the audio default
 	/// (the sound server can outlive a login), then archive the journal so it no
 	/// longer blocks Desktop Mode.
 	fn retire_ended_login(&mut self, journal: &Journal) -> Result<()> {
-		if let Some(snapshot) = &journal.audio {
-			if self.audio.is_none() {
-				self.audio = Some(Audio::connect()?);
-			}
-			self.audio
-				.as_mut()
-				.ok_or("Audio recovery is unavailable")?
-				.restore(snapshot)?;
-		}
+		self.restore_audio(journal)?;
 		let archive = self.path.with_file_name("desktop-recovery.ended.json");
 		std::fs::rename(&self.path, &archive).map_err(|e| e.to_string())?;
 		crate::durable::sync_parent(&self.path).map_err(|e| e.to_string())?;
@@ -397,261 +304,18 @@ impl Guard {
 			archive = %archive.display(),
 			"Desktop recovery journal belongs to a login that has ended; archived it without replaying displays"
 		);
-		self.journal = None;
-		self.owner = None;
-		self.owner_connection = None;
-		self.audio = None;
-		self.phase = "idle".into();
-		self.error = None;
+		self.finish();
 		Ok(())
 	}
+
 	fn recover(&mut self) {
 		if let Err(error) = self.restore() {
-			self.phase = "recovery_required".into();
+			self.phase = Phase::RecoveryRequired;
 			self.error = Some(error.clone());
 			tracing::error!(%error,"Desktop recovery incomplete; journal and ownership retained");
 		}
 	}
-	fn handle(&mut self, request: Request, pid: i32) -> Result<Option<Target>> {
-		match request {
-			Request::Status => Ok(None),
-			Request::Watch { lease } => {
-				self.check(&lease)?;
-				if self.owner_pid != pid {
-					return Err("Only the original desktop owner can watch its lease".into());
-				}
-				Ok(None)
-			},
-			Request::Restore { lease } => {
-				let Some(journal) = &self.journal else {
-					return Ok(None);
-				};
-				if lease.is_some_and(|lease| journal.lease != lease) {
-					return Err("Stale desktop restore request".into());
-				}
-				self.restore()?;
-				Ok(None)
-			},
-			Request::Prepare {
-				lease,
-				mode,
-				audio,
-				client,
-			} => {
-				let mode = mode.validate()?;
-				let client = client.as_deref().map(preferences::client_key).transpose()?;
-				if let Some(lease) = lease {
-					self.check(&lease)?;
-				} else {
-					if self.journal.is_some() {
-						return Err("Another Desktop Mode session owns the desktop or requires recovery".into());
-					}
-					let baseline = self.native.snapshot()?;
-					if !baseline.outputs.iter().any(|o| o.enabled) {
-						return Err("No active desktop display configuration can be saved".into());
-					}
-					if baseline
-						.outputs
-						.iter()
-						.any(|o| o.enabled && (o.name.starts_with("Virtual-") || o.key.contains("MetaVendor")))
-					{
-						return Err(
-							"Another virtual desktop output is active; stop its owner before Desktop Mode".into(),
-						);
-					}
-					let owner = pidfd(pid)?;
-					let lease = uuid::Uuid::new_v4().to_string();
-					let audio_snapshot = if audio {
-						let mut control = Audio::connect()?;
-						let snapshot = control.snapshot(&lease)?;
-						self.audio = Some(control);
-						Some(snapshot)
-					} else {
-						None
-					};
-					self.journal = Some(Journal {
-						version: 1,
-						identity: self.identity.clone(),
-						lease,
-						baseline,
-						targets: Vec::new(),
-						audio: audio_snapshot,
-						committed: false,
-						active_target: None,
-						client,
-						scale_ready: false,
-					});
-					self.grace_revision = 0;
-					self.owner = Some(owner);
-					self.owner_pid = pid;
-					self.phase = "preparing".into();
-					self.error = None;
-					self.persist()?;
-					if let (Some(control), Some(snapshot)) =
-						(&mut self.audio, self.journal.as_ref().and_then(|j| j.audio.as_ref()))
-					{
-						control.create(snapshot)?;
-					}
-				}
-				self.phase = "preparing".into();
-				let id = uuid::Uuid::new_v4().to_string();
-				self.journal
-					.as_mut()
-					.ok_or("Desktop lease disappeared")?
-					.targets
-					.push(Target {
-						id: id.clone(),
-						node_id: 0,
-						serial: None,
-						observed_mode: None,
-						output: String::new(),
-						mode,
-					});
-				self.persist()?;
-				let target = self.native.prepare(&id, mode)?;
-				*self
-					.journal
-					.as_mut()
-					.ok_or("Desktop lease disappeared")?
-					.targets
-					.last_mut()
-					.ok_or("Desktop target disappeared")? = target.clone();
-				self.persist()?;
-				Ok(Some(target))
-			},
-			Request::Commit { lease, target } => {
-				self.check(&lease)?;
-				let current = self.native.snapshot()?;
-				self.remember_scale(&current);
-				let scale = self
-					.journal
-					.as_ref()
-					.and_then(|j| {
-						j.targets
-							.iter()
-							.find(|t| Some(&t.id) == j.active_target.as_ref())
-							.and_then(|t| current.outputs.iter().find(|o| o.key == t.output && o.enabled))
-							.map(|o| o.scale)
-					})
-					.unwrap_or_else(|| self.saved_scale(self.journal.as_ref().and_then(|j| j.client.as_deref())));
-				let target = self
-					.journal
-					.as_ref()
-					.and_then(|j| j.targets.iter().find(|t| t.id == target))
-					.cloned()
-					.ok_or("Unknown desktop capture target")?;
-				let target = self.native.resolve_target(&target)?;
-				let journal = self.journal.as_mut().ok_or("Desktop lease disappeared")?;
-				*journal
-					.targets
-					.iter_mut()
-					.find(|t| t.id == target.id)
-					.ok_or("Unknown desktop target")? = target.clone();
-				journal.committed = true;
-				journal.active_target = Some(target.id.clone());
-				journal.scale_ready = false;
-				self.phase = "committing".into();
-				if let (Some(control), Some(snapshot)) = (&mut self.audio, &mut journal.audio) {
-					control.update_snapshot(snapshot)?;
-				}
-				self.persist()?;
-				if let (Some(control), Some(snapshot)) =
-					(&mut self.audio, self.journal.as_ref().and_then(|j| j.audio.as_ref()))
-				{
-					control.route(snapshot)?;
-				}
-				self.native.commit(&target, Some(scale))?;
-				self.journal.as_mut().ok_or("Desktop lease disappeared")?.scale_ready = true;
-				self.persist()?;
-				self.phase = if self.grace_deadline_ms.is_some() {
-					"grace"
-				} else {
-					"active"
-				}
-				.into();
-				Ok(Some(target))
-			},
-			Request::SelectClient { lease, client } => {
-				self.check(&lease)?;
-				let client = preferences::client_key(&client)?;
-				if self
-					.journal
-					.as_ref()
-					.is_some_and(|j| j.client.as_ref() == Some(&client))
-				{
-					return Ok(None);
-				}
-				if !matches!(self.phase.as_str(), "active" | "grace") {
-					return Err("A desktop output transition is in progress; retry resume".into());
-				}
-				let current = self.native.snapshot()?;
-				self.remember_scale(&current);
-				let scale = self.saved_scale(Some(&client));
-				let journal = self.journal.as_mut().ok_or("Desktop lease disappeared")?;
-				let target = journal
-					.targets
-					.iter()
-					.find(|t| Some(&t.id) == journal.active_target.as_ref())
-					.cloned()
-					.ok_or("No active Desktop Mode output")?;
-				journal.client = Some(client);
-				journal.scale_ready = false;
-				self.phase = "committing".into();
-				self.persist()?;
-				self.native.commit(&target, Some(scale))?;
-				self.journal.as_mut().ok_or("Desktop lease disappeared")?.scale_ready = true;
-				self.persist()?;
-				self.phase = if self.grace_deadline_ms.is_some() {
-					"grace"
-				} else {
-					"active"
-				}
-				.into();
-				Ok(None)
-			},
-			Request::Retire { lease, target } => {
-				self.check(&lease)?;
-				let journal = self.journal.as_ref().ok_or("Desktop lease disappeared")?;
-				if !journal.targets.iter().any(|t| t.id == target)
-					|| journal.active_target.as_ref().is_some_and(|id| *id == target)
-				{
-					return Err("Cannot retire the active or an unowned desktop output".into());
-				}
-				self.native.retire(&target)?;
-				self.journal
-					.as_mut()
-					.ok_or("Desktop lease disappeared")?
-					.targets
-					.retain(|t| t.id != target);
-				self.persist()?;
-				Ok(None)
-			},
-			Request::Grace {
-				lease,
-				deadline_ms,
-				revision,
-			} => {
-				self.check(&lease)?;
-				if revision > self.grace_revision {
-					self.grace_revision = revision;
-					self.grace_deadline_ms = deadline_ms;
-					let now_ms = std::time::SystemTime::now()
-						.duration_since(std::time::UNIX_EPOCH)
-						.unwrap_or_default()
-						.as_millis()
-						.min(u64::MAX as u128) as u64;
-					// Convert the display timestamp once. Later wall-clock changes
-					// must not extend or shorten the actual reconnect grace.
-					self.grace_deadline = deadline_ms
-						.map(|d| Instant::now() + Duration::from_millis(d.saturating_sub(now_ms).min(86_400_000)));
-					if self.phase != "preparing" {
-						self.phase = if deadline_ms.is_some() { "grace" } else { "active" }.into();
-					}
-				}
-				Ok(None)
-			},
-		}
-	}
+
 	fn deliver_reply(&mut self, stream: &mut UnixStream, reply: &Reply, owns_transaction: bool) {
 		if wire::write_message(stream, reply).is_err() && owns_transaction {
 			// A requester can disappear while Mutter is creating/announcing
@@ -661,75 +325,84 @@ impl Guard {
 		}
 	}
 
+	/// Follow the desktop: hotplug, sound changes, the owner's death and the end of the grace.
 	fn tick(&mut self) {
-		let result = (|| -> Result<()> {
-			self.native.pump()?;
-			if self.grace_deadline.is_some_and(|d| Instant::now() >= d) {
-				self.restore()?;
-			}
-			if self.last_check.elapsed() >= Duration::from_millis(500) && self.journal.is_some() {
-				self.last_check = Instant::now();
-				let current = self.native.snapshot()?;
-				let changed = self.last_topology.as_ref().is_none_or(|last| last != &current);
-				if changed {
-					self.remember_scale(&current);
-				}
-				self.last_topology = Some(current);
-				if self.phase == "recovery_required"
-					&& (changed
-						|| self
-							.audio
-							.as_mut()
-							.map(|a| a.take_changed())
-							.transpose()?
-							.unwrap_or(false))
-				{
-					self.restore()?;
-				} else if changed
-					&& matches!(self.phase.as_str(), "active" | "grace")
-					&& let Some(target) = self
-						.journal
-						.as_ref()
-						.and_then(|j| j.targets.iter().find(|t| Some(&t.id) == j.active_target.as_ref()))
-						.cloned()
-				{
-					self.native.commit(&target, None)?;
-				}
-			}
-
-			if (self.owner.as_ref().is_some_and(dead) || self.owner_connection.as_ref().is_some_and(connection_closed))
-				&& self.phase != "recovery_required"
-			{
-				self.restore()?;
-			}
-			if self.journal.as_ref().is_some_and(|j| j.committed)
-				&& matches!(self.phase.as_str(), "active" | "grace")
-				&& self.audio.as_mut().map(|a| a.changed()).transpose()?.unwrap_or(false)
-			{
-				if let (Some(control), Some(snapshot)) =
-					(&mut self.audio, self.journal.as_mut().and_then(|j| j.audio.as_mut()))
-				{
-					control.update_snapshot(snapshot)?;
-				}
-				self.persist()?;
-				if let (Some(control), Some(snapshot)) =
-					(&mut self.audio, self.journal.as_ref().and_then(|j| j.audio.as_ref()))
-				{
-					control.route(snapshot)?;
-				}
-			}
-			Ok(())
-		})();
-		if let Err(error) = result {
+		if let Err(error) = self.follow_desktop() {
 			if self.journal.is_none() {
 				self.supported = false;
-				self.phase = "unsupported".into();
+				self.phase = Phase::Unsupported;
 				self.error = Some(error);
-			} else if self.phase != "recovery_required" {
+			} else if self.phase != Phase::RecoveryRequired {
 				self.error = Some(error);
 				self.recover();
 			}
 		}
+	}
+
+	fn follow_desktop(&mut self) -> Result<()> {
+		self.native.pump()?;
+		if self.grace_deadline.is_some_and(|d| Instant::now() >= d) {
+			self.restore()?;
+		}
+		if self.last_check.elapsed() >= Duration::from_millis(500) && self.journal.is_some() {
+			self.last_check = Instant::now();
+			self.follow_outputs()?;
+		}
+		let owner_gone =
+			self.owner.as_ref().is_some_and(dead) || self.owner_connection.as_ref().is_some_and(connection_closed);
+		if owner_gone && self.phase != Phase::RecoveryRequired {
+			self.restore()?;
+		}
+		if self.journal.as_ref().is_some_and(|j| j.committed)
+			&& self.phase.is_streaming()
+			&& self.audio.as_mut().map(|a| a.changed()).transpose()?.unwrap_or(false)
+		{
+			self.route_audio()?;
+		}
+		Ok(())
+	}
+
+	/// Displays came or went: retry an incomplete restoration, or move a running stream's
+	/// desktop back to its output.
+	fn follow_outputs(&mut self) -> Result<()> {
+		let current = self.native.snapshot()?;
+		let changed = self.last_topology.as_ref().is_none_or(|last| last != &current);
+		if changed {
+			self.remember_scale(&current);
+		}
+		self.last_topology = Some(current);
+		if self.phase == Phase::RecoveryRequired {
+			if changed
+				|| self
+					.audio
+					.as_mut()
+					.map(|a| a.take_changed())
+					.transpose()?
+					.unwrap_or(false)
+			{
+				self.restore()?;
+			}
+		} else if changed
+			&& self.phase.is_streaming()
+			&& let Some(target) = self.journal.as_ref().and_then(|j| j.active_target()).cloned()
+		{
+			self.native.commit(&target, None)?;
+		}
+		Ok(())
+	}
+
+	/// Move the desktop's sound to the stream, after recording what it was.
+	fn route_audio(&mut self) -> Result<()> {
+		if let (Some(control), Some(snapshot)) = (&mut self.audio, self.journal.as_mut().and_then(|j| j.audio.as_mut()))
+		{
+			control.update_snapshot(snapshot)?;
+		}
+		self.persist()?;
+		if let (Some(control), Some(snapshot)) = (&mut self.audio, self.journal.as_ref().and_then(|j| j.audio.as_ref()))
+		{
+			control.route(snapshot)?;
+		}
+		Ok(())
 	}
 }
 
@@ -737,169 +410,22 @@ pub fn status() -> Result<DesktopStatus> {
 	wire::ensure()?;
 	wire::request(&Request::Status).map(|r| r.status)
 }
+
 /// Query an already-running guard without starting a service or replaying recovery.
 pub fn status_read_only() -> Result<DesktopStatus> {
 	wire::request(&Request::Status).map(|r| r.status)
 }
+
 pub fn restore() -> Result<DesktopStatus> {
 	wire::ensure()?;
 	wire::request(&Request::Restore { lease: None }).map(|r| r.status)
-}
-
-/// Run only as `pyroshine desktop guard`, in the user's independently supervised unit.
-pub fn run_guard() -> Result<()> {
-	let runtime = tokio::runtime::Builder::new_current_thread()
-		.enable_all()
-		.build()
-		.map_err(|e| e.to_string())?;
-	let desktop = runtime.block_on(async {
-		let bus = zbus::Connection::session().await.map_err(|e| e.to_string())?;
-		desktop::discover(&bus).await.map_err(|e| e.to_string())
-	})?;
-	let metadata = std::fs::metadata(&desktop.wayland_socket).map_err(|e| e.to_string())?;
-	let identity = Identity {
-		uid: metadata.uid(),
-		boot: std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|e| e.to_string())?,
-		socket: desktop.wayland_socket.clone(),
-		inode: metadata.ino(),
-		session: desktop.session_id.clone(),
-	};
-	let socket = wire::socket_path()?;
-	let directory = socket.parent().ok_or("Invalid guard socket path")?;
-	crate::durable::create_directories(directory).map_err(|e| e.to_string())?;
-	std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
-	let lock: File = OpenOptions::new()
-		.create(true)
-		.truncate(false)
-		.read(true)
-		.write(true)
-		.mode(0o600)
-		.custom_flags(libc::O_NOFOLLOW)
-		.open(directory.join("desktop-guard.lock"))
-		.map_err(|e| e.to_string())?;
-	// SAFETY: flock operates on a live descriptor; lock is held for this process lifetime.
-	if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-		return Err("Desktop guard is already running".into());
-	}
-	if let Ok(metadata) = std::fs::symlink_metadata(&socket) {
-		if !metadata.file_type().is_socket() || metadata.uid() != identity.uid {
-			return Err("Refusing to replace an unowned desktop socket".into());
-		}
-		std::fs::remove_file(&socket).map_err(|e| e.to_string())?;
-	}
-	let listener = UnixListener::bind(&socket).map_err(|e| e.to_string())?;
-	std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
-	listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-	let (native, unsupported) = match Native::connect(&desktop) {
-		Ok(native) => (native, None),
-		Err(reason) => (Native::Unavailable(reason.clone()), Some(reason)),
-	};
-	let path = journal_path()?;
-	let journal = load(&path)?;
-	let mut guard = Guard {
-		native: Box::new(native),
-		identity,
-		login_exists: logind_login_exists,
-		path,
-		desktop: desktop.kind.as_str().into(),
-		supported: unsupported.is_none(),
-		journal,
-		owner: None,
-		owner_connection: None,
-		owner_pid: 0,
-		audio: None,
-		phase: if unsupported.is_some() { "unsupported" } else { "idle" }.into(),
-		error: unsupported,
-		grace_deadline_ms: None,
-		grace_deadline: None,
-		grace_revision: 0,
-		last_check: Instant::now(),
-		last_topology: None,
-	};
-	if guard.journal.is_some() {
-		guard.recover();
-	}
-	// Signal handlers only set an atomic; restoration remains on the owner thread.
-	static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-	extern "C" fn stop(_: libc::c_int) {
-		STOP.store(true, std::sync::atomic::Ordering::Relaxed);
-	}
-	// SAFETY: the handler has the required ABI and performs only a lock-free store.
-	unsafe {
-		libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
-		libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
-	}
-	tracing::info!(socket=%socket.display(),"Desktop guard ready");
-	loop {
-		if STOP.load(std::sync::atomic::Ordering::Relaxed) {
-			guard.recover();
-			let _ = std::fs::remove_file(&socket);
-			return if guard.journal.is_none() {
-				Ok(())
-			} else {
-				Err(guard
-					.error
-					.unwrap_or_else(|| "Desktop recovery incomplete at shutdown".into()))
-			};
-		}
-		match listener.accept() {
-			Ok((mut stream, _)) => {
-				stream
-					.set_read_timeout(Some(Duration::from_millis(200)))
-					.map_err(|e| e.to_string())?;
-				stream
-					.set_write_timeout(Some(Duration::from_secs(1)))
-					.map_err(|e| e.to_string())?;
-				let mut mutation = false;
-				let mut owns_transaction = false;
-				let result = peer(&stream).and_then(|peer| {
-					let request: Request = wire::read_message(&mut stream)?;
-					mutation = matches!(
-						request,
-						Request::Prepare { .. } | Request::Commit { .. } | Request::Restore { .. }
-					) || (matches!(request, Request::SelectClient { .. })
-						&& matches!(guard.phase.as_str(), "active" | "grace"));
-					let watch = matches!(request, Request::Watch { .. });
-					let transaction = matches!(request, Request::Prepare { .. } | Request::Commit { .. });
-					let result = guard.handle(request, peer.pid)?;
-					owns_transaction = transaction && guard.owner_pid == peer.pid;
-					if watch {
-						guard.owner_connection = Some(stream.try_clone().map_err(|e| e.to_string())?);
-					}
-					Ok(result)
-				});
-				let (target, error) = match result {
-					Ok(target) => (target, None),
-					Err(error) => {
-						if mutation
-							&& guard.journal.is_some()
-							&& !matches!(guard.phase.as_str(), "active" | "grace" | "recovery_required")
-						{
-							guard.recover();
-						}
-						(None, Some(error))
-					},
-				};
-				let reply = Reply {
-					status: guard.status(),
-					lease: guard.journal.as_ref().map(|j| j.lease.clone()),
-					target,
-					error,
-				};
-				guard.deliver_reply(&mut stream, &reply, owns_transaction);
-			},
-			Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {},
-			Err(e) => return Err(e.to_string()),
-		}
-		guard.tick();
-		std::thread::sleep(Duration::from_millis(20));
-	}
 }
 
 pub(crate) fn cleanup_complete() -> Result<()> {
 	if !journal_path()?.exists() {
 		return Ok(());
 	}
+
 	let status = wire::request(&Request::Status)?.status;
 	if status.phase == "idle" && !journal_path()?.exists() {
 		Ok(())
@@ -914,7 +440,11 @@ pub(crate) fn recovery_pending() -> bool {
 
 #[cfg(test)]
 mod tests {
+	use std::os::unix::fs::MetadataExt;
+
+	use super::journal::load;
 	use super::*;
+	use crate::desktop::Target;
 	use crate::desktop::{Mode, Output};
 	use std::cell::RefCell;
 	use std::rc::Rc;
@@ -1062,7 +592,7 @@ mod tests {
 			owner_connection: None,
 			owner_pid: 0,
 			audio: None,
-			phase: "idle".into(),
+			phase: Phase::Idle,
 			error: None,
 			grace_deadline_ms: None,
 			grace_deadline: None,
@@ -1121,7 +651,7 @@ mod tests {
 			.can_disable = false;
 		guard.restore().unwrap();
 		assert_eq!(state.borrow().current, baseline);
-		assert_eq!(guard.phase, "idle");
+		assert_eq!(guard.phase, Phase::Idle);
 		assert_eq!(state.borrow().retired, [target.id]);
 	}
 
@@ -1177,7 +707,7 @@ mod tests {
 			let (requester, mut responder) = UnixStream::pair().unwrap();
 			drop(requester);
 			guard.deliver_reply(&mut responder, &reply, true);
-			assert_eq!(guard.phase, "idle");
+			assert_eq!(guard.phase, Phase::Idle);
 			assert!(guard.journal.is_none());
 			assert_eq!(state.borrow().current, baseline);
 		}
@@ -1197,7 +727,7 @@ mod tests {
 		let (requester, mut responder) = UnixStream::pair().unwrap();
 		drop(requester);
 		guard.deliver_reply(&mut responder, &reply, false);
-		assert_eq!(guard.phase, "active");
+		assert_eq!(guard.phase, Phase::Active);
 		assert!(guard.journal.is_some());
 	}
 
@@ -1213,7 +743,7 @@ mod tests {
 		assert!(guard.journal.is_some());
 		drop(owner);
 		guard.tick();
-		assert_eq!(guard.phase, "idle");
+		assert_eq!(guard.phase, Phase::Idle);
 		assert_eq!(state.borrow().current, baseline);
 	}
 
@@ -1237,7 +767,7 @@ mod tests {
 		assert_eq!(state.borrow().current, baseline);
 		assert_eq!(state.borrow().retired, vec![target.id]);
 		assert!(!guard.path.exists());
-		assert_eq!(guard.phase, "idle");
+		assert_eq!(guard.phase, Phase::Idle);
 		guard.restore().unwrap();
 	}
 	#[test]
@@ -1268,7 +798,7 @@ mod tests {
 			}
 			guard.last_check = Instant::now() - Duration::from_secs(1);
 			guard.tick();
-			assert_eq!(guard.phase, "active");
+			assert_eq!(guard.phase, Phase::Active);
 			let observed = state.borrow().current.clone();
 			let selected = observed.outputs.iter().find(|o| o.key == target.output).unwrap();
 			assert_eq!(selected.scale, scale);
@@ -1461,7 +991,7 @@ mod tests {
 		);
 		assert_eq!(preferences::scale(&guard.preferences_path(), &laptop), Ok(Some(1.5)));
 		assert_eq!(guard.journal.as_ref().unwrap().targets.len(), 1);
-		guard.phase = "preparing".into();
+		guard.phase = Phase::Preparing;
 		assert!(
 			guard
 				.handle(
@@ -1513,7 +1043,7 @@ mod tests {
 			.unwrap()
 			.scale = 3.0;
 		guard.recover();
-		assert_eq!(guard.phase, "idle");
+		assert_eq!(guard.phase, Phase::Idle);
 		assert_eq!(preferences::scale(&guard.preferences_path(), &client), Ok(Some(1.75)));
 		state.borrow_mut().fail_commit = false;
 		let target = prepare_client(&mut guard, Some(client.clone()));
@@ -1553,7 +1083,7 @@ mod tests {
 				.is_err()
 		);
 		guard.recover();
-		assert_eq!(guard.phase, "idle");
+		assert_eq!(guard.phase, Phase::Idle);
 		assert_eq!(state.borrow().retired.len(), 1);
 	}
 	#[test]
@@ -1575,12 +1105,12 @@ mod tests {
 		);
 		state.borrow_mut().fail_restore = true;
 		guard.recover();
-		assert_eq!(guard.phase, "recovery_required");
+		assert_eq!(guard.phase, Phase::RecoveryRequired);
 		assert!(guard.path.exists());
 		assert!(state.borrow().retired.is_empty());
 		state.borrow_mut().fail_restore = false;
 		guard.restore().unwrap();
-		assert_eq!(guard.phase, "idle");
+		assert_eq!(guard.phase, Phase::Idle);
 	}
 	#[test]
 	fn replacement_keeps_original_snapshot_and_stale_requests_cannot_change_it() {
@@ -1626,7 +1156,7 @@ mod tests {
 				)
 				.is_err()
 		);
-		assert_eq!(guard.phase, "active");
+		assert_eq!(guard.phase, Phase::Active);
 		guard.restore().unwrap();
 		assert_eq!(state.borrow().current, baseline);
 	}
@@ -1657,7 +1187,7 @@ mod tests {
 			)
 			.unwrap();
 		guard.tick();
-		assert_eq!(guard.phase, "active");
+		assert_eq!(guard.phase, Phase::Active);
 		assert!(guard.journal.is_some());
 	}
 	#[test]
@@ -1677,7 +1207,7 @@ mod tests {
 			)
 			.unwrap();
 		guard.tick();
-		assert_eq!(guard.phase, "idle");
+		assert_eq!(guard.phase, Phase::Idle);
 	}
 	#[test]
 	fn missing_monitor_retains_virtual_output_and_recovers_after_hotplug() {
@@ -1687,11 +1217,11 @@ mod tests {
 		commit(&mut guard, &target);
 		state.borrow_mut().current.outputs.retain(|o| o.key != physical.key);
 		guard.recover();
-		assert_eq!(guard.phase, "recovery_required");
+		assert_eq!(guard.phase, Phase::RecoveryRequired);
 		assert!(state.borrow().retired.is_empty());
 		state.borrow_mut().current.outputs.push(physical);
 		guard.restore().unwrap();
-		assert_eq!(guard.phase, "idle");
+		assert_eq!(guard.phase, Phase::Idle);
 	}
 	#[test]
 	fn guard_restart_recovers_durable_transaction_without_adopting_owner() {
@@ -1712,7 +1242,7 @@ mod tests {
 			owner_connection: None,
 			owner_pid: 0,
 			audio: None,
-			phase: "idle".into(),
+			phase: Phase::Idle,
 			error: None,
 			grace_deadline_ms: None,
 			grace_deadline: None,
@@ -1721,7 +1251,7 @@ mod tests {
 			last_topology: None,
 		};
 		restarted.recover();
-		assert_eq!(restarted.phase, "idle");
+		assert_eq!(restarted.phase, Phase::Idle);
 		assert!(!restarted.path.exists());
 	}
 	#[test]
@@ -1731,7 +1261,7 @@ mod tests {
 		commit(&mut guard, &target);
 		guard.identity.session = Some("another-login".into());
 		guard.recover();
-		assert_eq!(guard.phase, "recovery_required");
+		assert_eq!(guard.phase, Phase::RecoveryRequired);
 		assert!(state.borrow().retired.is_empty());
 	}
 	#[test]
@@ -1744,7 +1274,7 @@ mod tests {
 		state.borrow_mut().current = physical.clone();
 		guard.identity.boot = "next-boot".into();
 		guard.recover();
-		assert_eq!(guard.phase, "idle");
+		assert_eq!(guard.phase, Phase::Idle);
 		assert!(guard.journal.is_none());
 		assert!(!guard.path.exists());
 		assert!(guard.path.with_file_name("desktop-recovery.ended.json").exists());
@@ -1762,7 +1292,7 @@ mod tests {
 		guard.identity.session = Some("next-login".into());
 		guard.login_exists = |_| Some(false);
 		guard.recover();
-		assert_eq!(guard.phase, "idle");
+		assert_eq!(guard.phase, Phase::Idle);
 		assert!(!guard.path.exists());
 		assert!(state.borrow().retired.is_empty());
 	}
@@ -1781,7 +1311,7 @@ mod tests {
 		guard.login_exists = |_| Some(false);
 		state.borrow_mut().current = baseline.clone();
 		guard.recover();
-		assert_eq!(guard.phase, "idle");
+		assert_eq!(guard.phase, Phase::Idle);
 		assert!(!guard.path.exists());
 		assert!(state.borrow().retired.is_empty());
 		assert_eq!(state.borrow().current, baseline);
@@ -1795,7 +1325,7 @@ mod tests {
 		guard.identity.session = Some("next-login".into());
 		guard.login_exists = |_| None;
 		guard.recover();
-		assert_eq!(guard.phase, "recovery_required");
+		assert_eq!(guard.phase, Phase::RecoveryRequired);
 		assert!(guard.path.exists());
 		guard.login_exists = |_| Some(true);
 		guard.recover();
@@ -1839,7 +1369,7 @@ mod tests {
 		child.kill().unwrap();
 		child.wait().unwrap();
 		guard.tick();
-		assert_eq!(guard.phase, "idle");
+		assert_eq!(guard.phase, Phase::Idle);
 	}
 	#[test]
 	fn unknown_or_corrupt_journal_never_starts_a_new_transaction() {

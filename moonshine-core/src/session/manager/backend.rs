@@ -1,0 +1,120 @@
+//! The resource-owning seam behind the manager's transitions.
+
+use crate::sandbox::StopError;
+use crate::session::AuthorizationReceiver;
+use crate::session::SessionContext;
+use crate::session::capture::CapturePacing;
+use crate::session::error::StreamError;
+use crate::session::failure::{SessionFailure, StopCauseSlot};
+use crate::session::ids::AuthorizationGeneration;
+use crate::session::lifecycle::StartLatch;
+use crate::session::stream::audio::AudioStreamContext;
+use crate::session::stream::video::VideoStreamContext;
+use async_shutdown::ShutdownManager;
+use std::future::Future;
+use tokio::sync::watch;
+
+use super::SessionShutdownReason;
+
+/// Inputs for spawning the stream workers of a launched session.
+///
+/// `generation` is the authorization the PLAY was accepted under. Workers
+/// activate their first media epoch for exactly this generation; delivery
+/// stops as soon as a later `/resume` replaces it.
+pub(crate) struct StartRequest {
+	pub video: VideoStreamContext,
+	pub audio: AudioStreamContext,
+	/// Capture pacing requested by the client of `generation`.
+	pub capture_pacing: CapturePacing,
+	pub generation: AuthorizationGeneration,
+	pub authorization_rx: AuthorizationReceiver,
+	pub stop: ShutdownManager<SessionShutdownReason>,
+}
+
+/// Every reconnect resets both media epochs. `video: None` retains the costly
+/// pipeline and resets counters + IDR; audio always commits its negotiated context.
+///
+/// The plan is an immutable snapshot taken under the manager lock when PLAY is
+/// accepted: the authorization generation and the keys published for it. A
+/// newer `/resume` during the reconfiguration cannot mix its keys or
+/// generation into this epoch, and the epoch it activates cannot deliver
+/// media once that generation is no longer current.
+#[derive(Debug)]
+pub(crate) struct ResumePlan {
+	pub video: Option<VideoStreamContext>,
+	pub audio: AudioStreamContext,
+	/// Capture pacing requested by the resuming client. Applied on both
+	/// paths: a pacing change alone never recreates the video pipeline.
+	pub capture_pacing: CapturePacing,
+	pub generation: AuthorizationGeneration,
+	pub keys: crate::session::keys::ActiveKeys,
+}
+
+/// The resource-owning work behind each manager transition.
+///
+/// The manager decides *whether* and *when* a transition may run and owns its
+/// result; implementations only create, change or release resources. Each
+/// future may be cancelled at any await by a session stop: implementations
+/// must leave anything they created either inside a returned value or owned by
+/// a registered session worker. The application unit is the exception: the
+/// manager records it before `launch` and always stops it during teardown.
+pub(crate) trait SessionBackend: Send + Sync + 'static {
+	type Initialized: Send + 'static;
+	type Launched: Send + 'static;
+	type Active: Send + 'static;
+
+	/// `cause` is the session's [`StopCauseSlot`]: workers that end the
+	/// session record why there.
+	fn initialize(
+		&self,
+		context: SessionContext,
+		stop: ShutdownManager<SessionShutdownReason>,
+		cause: StopCauseSlot,
+		foreground_tx: watch::Sender<Option<crate::session::status::ForegroundApplication>>,
+	) -> impl Future<Output = Result<Self::Initialized, SessionFailure>> + Send;
+
+	/// Game Mode cancellation stops preparation and awaits its cleanup while capture is alive.
+	fn launch(
+		&self,
+		session: Self::Initialized,
+		launch_stop: ShutdownManager<SessionShutdownReason>,
+	) -> impl Future<Output = Result<Self::Launched, SessionFailure>> + Send;
+
+	fn start(
+		&self,
+		session: Self::Launched,
+		request: StartRequest,
+	) -> impl Future<Output = Result<(Self::Active, Vec<StartLatch>), StreamError>> + Send;
+
+	/// Barrier for a reconnect: stop delivering the current epoch. The future
+	/// must not borrow the session so the manager can await it unlocked.
+	fn pause(
+		&self,
+		session: &Self::Active,
+		video: bool,
+		audio: bool,
+	) -> impl Future<Output = Result<(), StreamError>> + Send + 'static;
+
+	fn resume(
+		&self,
+		session: &mut Self::Active,
+		plan: ResumePlan,
+	) -> impl Future<Output = Result<(), StreamError>> + Send;
+
+	/// Stop the application and complete host cleanup. Must be idempotent; `Ok` for an
+	/// absent owner. `Err` keeps the session from being reported idle.
+	fn stop_application(&self, unit_name: &str) -> impl Future<Output = Result<(), StopError>> + Send;
+
+	fn desktop_lease(_launched: &Self::Launched) -> Option<String> {
+		None
+	}
+	/// Wait until the desktop guard restored the displays and the sound.
+	fn desktop_restored(&self) -> impl Future<Output = bool> + Send {
+		async { true }
+	}
+
+	/// What the launched session captures, for status reporting.
+	fn capture_details(_launched: &Self::Launched) -> Option<crate::session::capture::CaptureDetails> {
+		None
+	}
+}

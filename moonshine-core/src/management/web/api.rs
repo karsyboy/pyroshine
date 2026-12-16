@@ -28,6 +28,7 @@ use std::net::SocketAddr;
 use hyper::body::Incoming;
 use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
+use moonshine_management::ManagementError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -36,7 +37,8 @@ use super::http::{
 	Body, MAX_BODY, auth_error, authenticate, changes_state, clear_cookie, error, json, json_bytes, management_error,
 	no_content, read_json, same_origin, session_cookie,
 };
-use crate::management::auth::{AuthStatus, MAX_LIFETIME};
+use crate::management::Management;
+use crate::management::auth::{Auth, AuthError, AuthStatus, MAX_LIFETIME, NewSession, Session};
 
 /// Body limit of everything but configuration saves.
 const SMALL_BODY: usize = 16 * 1024;
@@ -126,14 +128,14 @@ fn agent(request: &Request<Incoming>) -> String {
 		.to_string()
 }
 
-fn status_json(status: AuthStatus, authenticated: Option<(&str, &crate::management::auth::Session)>) -> Value {
+fn status_json(status: AuthStatus, authenticated: Option<(&str, &Session)>) -> Value {
 	json!({
 		"configured": status.configured,
 		"setup_pending": status.setup_pending,
 		"locked": status.locked,
 		"min_password_length": status.min_password_length,
 		"authenticated": authenticated.is_some(),
-		"csrf_token": authenticated.map(|(token, _)| crate::management::auth::Auth::csrf_token(token)),
+		"csrf_token": authenticated.map(|(token, _)| Auth::csrf_token(token)),
 		"session": authenticated.map(|(_, session)| json!({
 			"id": session.id,
 			"expires_at_ms": session.expires_at_ms,
@@ -143,7 +145,7 @@ fn status_json(status: AuthStatus, authenticated: Option<(&str, &crate::manageme
 }
 
 /// Sign-in succeeded: the session cookie plus the new sign-in state.
-fn signed_in(context: &Context, created: crate::management::auth::NewSession) -> Response<Body> {
+fn signed_in(context: &Context, created: NewSession) -> Response<Body> {
 	let mut response = json(&status_json(
 		context.management.auth.status(),
 		Some((&created.token, &created.session)),
@@ -155,118 +157,263 @@ fn signed_in(context: &Context, created: crate::management::auth::NewSession) ->
 	response
 }
 
+/// A request that was not carried out: the error response for it.
+struct Refusal(Box<Response<Body>>);
+
+impl From<Response<Body>> for Refusal {
+	fn from(response: Response<Body>) -> Self {
+		Self(Box::new(response))
+	}
+}
+
+impl From<ManagementError> for Refusal {
+	fn from(failure: ManagementError) -> Self {
+		Self(Box::new(management_error(&failure)))
+	}
+}
+
+impl From<AuthError> for Refusal {
+	fn from(failure: AuthError) -> Self {
+		Self(Box::new(auth_error(&failure)))
+	}
+}
+
+type Answer = Result<Response<Body>, Refusal>;
+
 pub(crate) async fn handle(context: &Context, request: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
+	route(context, request, peer)
+		.await
+		.unwrap_or_else(|Refusal(response)| *response)
+}
+
+async fn route(context: &Context, request: Request<Incoming>, peer: SocketAddr) -> Answer {
 	let method = request.method().clone();
 	let path = request.uri().path().to_string();
 	let Some(route) = path.strip_prefix("/api/v1/") else {
-		return error(StatusCode::NOT_FOUND, "not_found", "Unknown API version.");
+		return Err(error(StatusCode::NOT_FOUND, "not_found", "Unknown API version.").into());
 	};
 	let mutating = changes_state(&method);
 	if let Err(reason) = same_origin(request.headers(), context.https, mutating) {
 		tracing::warn!(target: "pyroshine::audit", %peer, reason, route, "Rejected a cross-origin web management request");
-		return error(
+		return Err(error(
 			StatusCode::FORBIDDEN,
 			"cross_origin",
 			"This request did not come from the Pyroshine page.",
-		);
+		)
+		.into());
 	}
-	let management = &context.management;
-	let auth = &management.auth;
 
 	// Routes available without a session.
 	match (&method, route) {
-		(&Method::GET, "auth") => {
-			let token = super::http::session_token(request.headers(), context.https);
-			let session = token
-				.as_deref()
-				.and_then(|token| auth.authenticate(token).ok().map(|session| (token, session)));
-			let mut response = json(&status_json(
-				auth.status(),
-				session.as_ref().map(|(token, session)| (*token, session)),
-			));
-			if token.is_some() && session.is_none() {
-				response
-					.headers_mut()
-					.insert(header::SET_COOKIE, clear_cookie(context.https));
-			}
-			return response;
-		},
-		(&Method::POST, "auth/setup") => {
-			let agent = agent(&request);
-			let setup: SetupRequest = match read_json(request, SMALL_BODY).await {
-				Ok(setup) => setup,
-				Err(response) => return response,
-			};
-			return match auth.setup(&setup.code, &setup.password, peer.ip(), &agent).await {
-				Ok(created) => signed_in(context, created),
-				Err(failure) => auth_error(&failure),
-			};
-		},
-		(&Method::POST, "auth/login") => {
-			let agent = agent(&request);
-			let login: LoginRequest = match read_json(request, SMALL_BODY).await {
-				Ok(login) => login,
-				Err(response) => return response,
-			};
-			return match auth.login(&login.password, peer.ip(), &agent).await {
-				Ok(created) => signed_in(context, created),
-				Err(failure) => auth_error(&failure),
-			};
-		},
+		(&Method::GET, "auth") => return Ok(sign_in_state(context, &request)),
+		(&Method::POST, "auth/setup") => return set_up(context, request, peer).await,
+		(&Method::POST, "auth/login") => return log_in(context, request, peer).await,
 		_ => {},
 	}
 
-	let (session, _token) = match authenticate(context, request.headers(), mutating) {
-		Ok(authenticated) => authenticated,
-		Err(response) => return response,
-	};
-	let actor = format!("web:{}", session.id);
-	macro_rules! body {
-		($ty:ty) => {
-			body!($ty, SMALL_BODY)
-		};
-		($ty:ty, $limit:expr) => {
-			match read_json::<$ty>(request, $limit).await {
-				Ok(value) => value,
-				Err(response) => return response,
-			}
-		};
+	let (session, _token) = authenticate(context, request.headers(), mutating)?;
+	SignedIn {
+		context,
+		management: &context.management,
+		actor: format!("web:{}", session.id),
+		session,
+		peer,
 	}
-	macro_rules! audit {
-		($action:literal $(, $($field:tt)*)?) => {
-			tracing::info!(target: "pyroshine::audit", %peer, session = session.id, action = $action $(, $($field)*)?, "Web management action")
-		};
+	.route(&method, route, request)
+	.await
+}
+
+/// `GET auth`: what the sign-in page shows. An expired session's cookie is cleared.
+fn sign_in_state(context: &Context, request: &Request<Incoming>) -> Response<Body> {
+	let auth = &context.management.auth;
+	let token = super::http::session_token(request.headers(), context.https);
+	let session = token
+		.as_deref()
+		.and_then(|token| auth.authenticate(token).ok().map(|session| (token, session)));
+	let mut response = json(&status_json(
+		auth.status(),
+		session.as_ref().map(|(token, session)| (*token, session)),
+	));
+	if token.is_some() && session.is_none() {
+		response
+			.headers_mut()
+			.insert(header::SET_COOKIE, clear_cookie(context.https));
 	}
-	let respond = |result: Result<Response<Body>, moonshine_management::ManagementError>| {
-		result.unwrap_or_else(|failure| management_error(&failure))
+	response
+}
+
+/// `POST auth/setup`: the first password, proven by the setup code.
+async fn set_up(context: &Context, request: Request<Incoming>, peer: SocketAddr) -> Answer {
+	let agent = agent(&request);
+	let setup: SetupRequest = read_json(request, SMALL_BODY).await?;
+	let auth = &context.management.auth;
+	let created = auth.setup(&setup.code, &setup.password, peer.ip(), &agent).await?;
+	Ok(signed_in(context, created))
+}
+
+async fn log_in(context: &Context, request: Request<Incoming>, peer: SocketAddr) -> Answer {
+	let agent = agent(&request);
+	let login: LoginRequest = read_json(request, SMALL_BODY).await?;
+	let auth = &context.management.auth;
+	let created = auth.login(&login.password, peer.ip(), &agent).await?;
+	Ok(signed_in(context, created))
+}
+
+/// A request of a signed-in browser, whose CSRF token was checked if it changes anything.
+struct SignedIn<'a> {
+	context: &'a Context,
+	management: &'a Management,
+	session: Session,
+	/// Names the session in the audit log and to the operations that record who asked.
+	actor: String,
+	peer: SocketAddr,
+}
+
+macro_rules! audit {
+	($caller:expr, $action:literal $(, $($field:tt)*)?) => {
+		tracing::info!(target: "pyroshine::audit", peer = %$caller.peer, session = $caller.session.id, action = $action $(, $($field)*)?, "Web management action")
 	};
+}
 
-	match (&method, route) {
-		(&Method::POST, "auth/logout") => {
-			auth.logout(&session);
-			let mut response = no_content();
-			response
-				.headers_mut()
-				.insert(header::SET_COOKIE, clear_cookie(context.https));
-			response
-		},
-		(&Method::POST, "auth/password") => {
-			let change = body!(PasswordRequest);
-			match auth
-				.change_password(&session, &change.current, &change.new, peer.ip())
-				.await
-			{
-				Ok(()) => no_content(),
-				Err(failure) => auth_error(&failure),
-			}
-		},
-		(&Method::GET, "auth/sessions") => json(&auth.sessions(&session)),
-		(&Method::DELETE, route) if route.starts_with("auth/sessions/") => {
-			let id = &route["auth/sessions/".len()..];
-			respond(auth.revoke(id, &session).map(|()| no_content()))
-		},
+impl SignedIn<'_> {
+	async fn route(self, method: &Method, route: &str, request: Request<Incoming>) -> Answer {
+		let management = self.management;
+		match (method, route) {
+			(&Method::POST, "auth/logout") => Ok(self.log_out()),
+			(&Method::POST, "auth/password") => self.change_password(request).await,
+			(&Method::GET, "auth/sessions") => Ok(json(&management.auth.sessions(&self.session))),
+			(&Method::DELETE, route) if route.starts_with("auth/sessions/") => {
+				management
+					.auth
+					.revoke(&route["auth/sessions/".len()..], &self.session)?;
+				Ok(no_content())
+			},
 
-		(&Method::GET, "overview") => json(&json!({
+			(&Method::GET, "overview") => Ok(self.overview()),
+			(&Method::GET, "server") => Ok(json(&management.op_server())),
+			(&Method::POST, "server/restart") => {
+				audit!(self, "restart");
+				management.op_restart(&self.actor)?;
+				Ok(no_content())
+			},
+			(&Method::GET, "desktop") => Ok(json(&management.op_desktop_status().await)),
+			(&Method::POST, "desktop/authorize") => {
+				audit!(self, "authorize_desktop_input");
+				management.op_desktop_authorize().await?;
+				Ok(no_content())
+			},
+			(&Method::POST, "desktop/restore") => {
+				audit!(self, "restore_desktop");
+				Ok(json(&management.op_desktop_restore().await?))
+			},
+			(&Method::GET, "session") => Ok(json(&management.op_session())),
+			(&Method::POST, "session/end") => {
+				audit!(self, "end_session");
+				management.op_end_session(&self.actor).await?;
+				Ok(no_content())
+			},
+			(&Method::POST, "stream/token") => self.stream_token(),
+
+			(&Method::GET, "pairing") => Ok(json(&management.op_pairing())),
+			(&Method::POST, "pairing/approve") => self.approve_pairing(request).await,
+			(&Method::POST, "pairing/reject") => self.reject_pairing(request).await,
+			(&Method::GET, "clients") => Ok(json(&management.op_clients()?)),
+			(&Method::POST, "clients/rename") => self.rename_client(request).await,
+			(&Method::POST, "clients/revoke") => self.revoke_client(request).await,
+
+			(&Method::GET, "config") => Ok(json(&json!({
+				"document": management.op_config()?,
+				"schema": management.op_config_schema(),
+			}))),
+			(&Method::POST, "config/validate") => {
+				let validate: ValuesRequest = read_json(request, MAX_BODY).await?;
+				Ok(json(&management.op_validate_config(&validate.values.to_string())?))
+			},
+			(&Method::PUT, "config") => self.save_config(request).await,
+
+			(&Method::GET, "library") => Ok(json(&management.op_library())),
+			(&Method::GET, "library/artwork") => self.artwork(request.uri().query()).await,
+			(&Method::POST, "library/rescan") => {
+				audit!(self, "rescan_library");
+				management.op_rescan_library()?;
+				Ok(no_content())
+			},
+			(&Method::POST, "library/hidden") => self.hide_application(request).await,
+
+			(&Method::GET, "events/recent") => Ok(json(&management.op_events())),
+			(&Method::POST, "health/run") => {
+				audit!(self, "run_health_check");
+				Ok(json(&management.op_run_health_check().await))
+			},
+			(&Method::GET, "diagnostics/report") => Ok(json_bytes(management.op_diagnostic_report().await)),
+			// POST: collecting is expensive and the archive holds logs, so it
+			// needs the CSRF token like a change.
+			(&Method::POST, "diagnostics/bundle") => self.support_bundle().await,
+
+			(&Method::GET, "history") => {
+				let (limit, before) = page_query(request.uri().query());
+				Ok(json(&management.history.page(limit, before).await))
+			},
+			(&Method::DELETE, "history") => {
+				audit!(self, "clear_history");
+				management.history.clear().await?;
+				Ok(no_content())
+			},
+			(&Method::GET, route) if route.starts_with("history/") => {
+				let id = route["history/".len()..]
+					.parse::<i64>()
+					.map_err(|_| error(StatusCode::NOT_FOUND, "not_found", "Unknown session."))?;
+				Ok(json(&management.history.entry(id).await?))
+			},
+
+			(&Method::GET, "updates") => Ok(json(&management.updates.status())),
+			(&Method::POST, "updates/check") => {
+				audit!(self, "check_updates");
+				Ok(json(&management.updates.check().await))
+			},
+			(&Method::PUT, "updates/settings") => {
+				let settings: UpdateSettings = read_json(request, SMALL_BODY).await?;
+				audit!(self, "update_settings", automatic = settings.automatic);
+				Ok(json(&management.updates.set(settings.automatic, &settings.channel)?))
+			},
+			(&Method::POST, "updates/dismiss") => {
+				let dismiss: DismissRequest = read_json(request, SMALL_BODY).await?;
+				Ok(json(&management.updates.dismiss(&dismiss.version)?))
+			},
+
+			(&Method::GET, "stream") => Ok(super::events::stream(self.context, self.session).await),
+
+			(_, route) if is_known(route) => Err(error(
+				StatusCode::METHOD_NOT_ALLOWED,
+				"invalid",
+				"This method is not supported here.",
+			)
+			.into()),
+			_ => Err(error(StatusCode::NOT_FOUND, "not_found", "Unknown management API route.").into()),
+		}
+	}
+
+	fn log_out(&self) -> Response<Body> {
+		self.management.auth.logout(&self.session);
+		let mut response = no_content();
+		response
+			.headers_mut()
+			.insert(header::SET_COOKIE, clear_cookie(self.context.https));
+		response
+	}
+
+	async fn change_password(&self, request: Request<Incoming>) -> Answer {
+		let change: PasswordRequest = read_json(request, SMALL_BODY).await?;
+		self.management
+			.auth
+			.change_password(&self.session, &change.current, &change.new, self.peer.ip())
+			.await?;
+		Ok(no_content())
+	}
+
+	fn overview(&self) -> Response<Body> {
+		let management = self.management;
+		json(&json!({
 			"connected": true,
 			"server": management.op_server(),
 			"session": management.op_session(),
@@ -275,222 +422,116 @@ pub(crate) async fn handle(context: &Context, request: Request<Incoming>, peer: 
 			"stats": management.op_stats(),
 			"web": {
 				"url": management.web_url(),
-				"assets_version": context.assets.version(),
+				"assets_version": self.context.assets.version(),
 			},
-		})),
-		(&Method::GET, "server") => json(&management.op_server()),
-		(&Method::POST, "server/restart") => {
-			audit!("restart");
-			respond(management.op_restart(&actor).map(|()| no_content()))
-		},
-		(&Method::GET, "desktop") => json(&management.op_desktop_status().await),
-		(&Method::POST, "desktop/authorize") => {
-			audit!("authorize_desktop_input");
-			respond(management.op_desktop_authorize().await.map(|()| no_content()))
-		},
-		(&Method::POST, "desktop/restore") => {
-			audit!("restore_desktop");
-			respond(management.op_desktop_restore().await.map(|status| json(&status)))
-		},
-		(&Method::GET, "session") => json(&management.op_session()),
-		(&Method::POST, "stream/token") => match &context.webtransport {
-			Some(webtransport) => {
-				audit!("browser_stream_token");
-				match webtransport.issue_token(peer.ip()) {
-					Ok(token) => json(&token),
-					Err(reason) => error(StatusCode::INTERNAL_SERVER_ERROR, "stream_unavailable", &reason),
-				}
-			},
-			None => error(
+		}))
+	}
+
+	/// A single-use token for the WebTransport endpoint that streams to this browser.
+	fn stream_token(&self) -> Answer {
+		let webtransport = self.context.webtransport.as_ref().ok_or_else(|| {
+			error(
 				StatusCode::NOT_FOUND,
 				"stream_unavailable",
 				"Streaming to the browser is off ([management] browser_streaming).",
-			),
-		},
-		(&Method::POST, "session/end") => {
-			audit!("end_session");
-			respond(management.op_end_session(&actor).await.map(|()| no_content()))
-		},
-
-		(&Method::GET, "pairing") => json(&management.op_pairing()),
-		(&Method::POST, "pairing/approve") => {
-			let approval = body!(PairingRequest);
-			audit!("approve_pairing");
-			respond(
-				management
-					.op_approve_pairing(
-						&approval.client_id,
-						&approval.request,
-						&approval.pin,
-						&approval.label,
-						&actor,
-					)
-					.map(|()| no_content()),
 			)
-		},
-		(&Method::POST, "pairing/reject") => {
-			let rejection = body!(PairingRequest);
-			audit!("reject_pairing");
-			respond(
-				management
-					.op_reject_pairing(&rejection.client_id, &rejection.request, &actor)
-					.map(|()| no_content()),
-			)
-		},
+		})?;
+		audit!(self, "browser_stream_token");
+		let token = webtransport
+			.issue_token(self.peer.ip())
+			.map_err(|reason| error(StatusCode::INTERNAL_SERVER_ERROR, "stream_unavailable", &reason))?;
+		Ok(json(&token))
+	}
 
-		(&Method::GET, "clients") => respond(management.op_clients().map(|clients| json(&clients))),
-		(&Method::POST, "clients/rename") => {
-			let rename = body!(ClientRequest);
-			audit!("rename_client");
-			respond(
-				management
-					.op_rename_client(&rename.fingerprint, &rename.label)
-					.map(|()| no_content()),
-			)
-		},
-		(&Method::POST, "clients/revoke") => {
-			let revoke = body!(ClientRequest);
-			audit!("revoke_client");
-			respond(
-				management
-					.op_revoke_client(&revoke.fingerprint, &actor)
-					.await
-					.map(|()| no_content()),
-			)
-		},
+	async fn approve_pairing(&self, request: Request<Incoming>) -> Answer {
+		let approval: PairingRequest = read_json(request, SMALL_BODY).await?;
+		audit!(self, "approve_pairing");
+		self.management.op_approve_pairing(
+			&approval.client_id,
+			&approval.request,
+			&approval.pin,
+			&approval.label,
+			&self.actor,
+		)?;
+		Ok(no_content())
+	}
 
-		(&Method::GET, "config") => respond(management.op_config().map(|document| {
-			json(&json!({
-				"document": document,
-				"schema": management.op_config_schema(),
-			}))
-		})),
-		(&Method::POST, "config/validate") => {
-			let validate = body!(ValuesRequest, MAX_BODY);
-			respond(
-				management
-					.op_validate_config(&validate.values.to_string())
-					.map(|report| json(&report)),
-			)
-		},
-		(&Method::PUT, "config") => {
-			let save = body!(SaveRequest, MAX_BODY);
-			audit!("save_config");
-			respond(
-				management
-					.op_save_config(&save.values.to_string(), &save.revision, &actor)
-					.await
-					.map(|outcome| json(&outcome)),
-			)
-		},
+	async fn reject_pairing(&self, request: Request<Incoming>) -> Answer {
+		let rejection: PairingRequest = read_json(request, SMALL_BODY).await?;
+		audit!(self, "reject_pairing");
+		self.management
+			.op_reject_pairing(&rejection.client_id, &rejection.request, &self.actor)?;
+		Ok(no_content())
+	}
 
-		(&Method::GET, "library") => json(&management.op_library()),
-		(&Method::POST, "library/rescan") => {
-			audit!("rescan_library");
-			respond(management.op_rescan_library().map(|()| no_content()))
-		},
-		(&Method::POST, "library/hidden") => {
-			let hidden = body!(HiddenRequest);
-			audit!("set_application_hidden", hidden = hidden.hidden);
-			respond(
-				management
-					.op_set_application_hidden(&hidden.key, hidden.hidden)
-					.await
-					.map(|()| no_content()),
-			)
-		},
+	async fn rename_client(&self, request: Request<Incoming>) -> Answer {
+		let rename: ClientRequest = read_json(request, SMALL_BODY).await?;
+		audit!(self, "rename_client");
+		self.management.op_rename_client(&rename.fingerprint, &rename.label)?;
+		Ok(no_content())
+	}
 
-		(&Method::GET, "events/recent") => json(&management.op_events()),
-		(&Method::POST, "health/run") => {
-			audit!("run_health_check");
-			json(&management.op_run_health_check().await)
-		},
-		(&Method::GET, "diagnostics/report") => json_bytes(management.op_diagnostic_report().await),
-		// POST: collecting is expensive and the archive holds logs, so it
-		// needs the CSRF token like a change.
-		(&Method::GET, "library/artwork") => {
-			let key = url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
-				.find(|(name, _)| name == "key")
-				.map(|(_, value)| value.into_owned())
-				.unwrap_or_default();
-			match management.op_library_artwork(&key).await {
-				Ok(png) => {
-					let mut response = Response::new(super::http::body(png));
-					let headers = response.headers_mut();
-					headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
-					// The page versions the address with the catalog generation.
-					headers.insert(
-						header::CACHE_CONTROL,
-						HeaderValue::from_static("private, max-age=86400"),
-					);
-					response
-				},
-				Err(failure) => management_error(&failure),
-			}
-		},
-		(&Method::POST, "diagnostics/bundle") => {
-			audit!("support_bundle");
-			match management.op_support_bundle().await {
-				Ok(archive) => {
-					let seconds = std::time::SystemTime::now()
-						.duration_since(std::time::UNIX_EPOCH)
-						.map_or(0, |elapsed| elapsed.as_secs());
-					let name = moonshine_management::support_bundle_name(seconds);
-					let mut response = Response::new(super::http::body(archive));
-					let headers = response.headers_mut();
-					headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/gzip"));
-					headers.insert(
-						header::CONTENT_DISPOSITION,
-						HeaderValue::from_str(&format!("attachment; filename=\"{name}.tar.gz\""))
-							.expect("bundle names are ASCII"),
-					);
-					response
-				},
-				Err(failure) => management_error(&failure),
-			}
-		},
+	async fn revoke_client(&self, request: Request<Incoming>) -> Answer {
+		let revoke: ClientRequest = read_json(request, SMALL_BODY).await?;
+		audit!(self, "revoke_client");
+		self.management
+			.op_revoke_client(&revoke.fingerprint, &self.actor)
+			.await?;
+		Ok(no_content())
+	}
 
-		(&Method::GET, "history") => {
-			let (limit, before) = page_query(request.uri().query());
-			json(&management.history.page(limit, before).await)
-		},
-		(&Method::DELETE, "history") => {
-			audit!("clear_history");
-			respond(management.history.clear().await.map(|()| no_content()))
-		},
-		(&Method::GET, route) if route.starts_with("history/") => match route["history/".len()..].parse::<i64>() {
-			Ok(id) => respond(management.history.entry(id).await.map(|entry| json(&entry))),
-			Err(_) => error(StatusCode::NOT_FOUND, "not_found", "Unknown session."),
-		},
+	async fn save_config(&self, request: Request<Incoming>) -> Answer {
+		let save: SaveRequest = read_json(request, MAX_BODY).await?;
+		audit!(self, "save_config");
+		let outcome = self
+			.management
+			.op_save_config(&save.values.to_string(), &save.revision, &self.actor)
+			.await?;
+		Ok(json(&outcome))
+	}
 
-		(&Method::GET, "updates") => json(&management.updates.status()),
-		(&Method::POST, "updates/check") => {
-			audit!("check_updates");
-			json(&management.updates.check().await)
-		},
-		(&Method::PUT, "updates/settings") => {
-			let settings = body!(UpdateSettings);
-			audit!("update_settings", automatic = settings.automatic);
-			respond(
-				management
-					.updates
-					.set(settings.automatic, &settings.channel)
-					.map(|status| json(&status)),
-			)
-		},
-		(&Method::POST, "updates/dismiss") => {
-			let dismiss = body!(DismissRequest);
-			respond(management.updates.dismiss(&dismiss.version).map(|status| json(&status)))
-		},
+	async fn hide_application(&self, request: Request<Incoming>) -> Answer {
+		let hidden: HiddenRequest = read_json(request, SMALL_BODY).await?;
+		audit!(self, "set_application_hidden", hidden = hidden.hidden);
+		self.management
+			.op_set_application_hidden(&hidden.key, hidden.hidden)
+			.await?;
+		Ok(no_content())
+	}
 
-		(&Method::GET, "stream") => super::events::stream(context, session).await,
+	/// `GET library/artwork?key=`: the box art of an application.
+	async fn artwork(&self, query: Option<&str>) -> Answer {
+		let key = url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+			.find(|(name, _)| name == "key")
+			.map(|(_, value)| value.into_owned())
+			.unwrap_or_default();
+		let png = self.management.op_library_artwork(&key).await?;
+		let mut response = Response::new(super::http::body(png));
+		let headers = response.headers_mut();
+		headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+		// The page versions the address with the catalog generation.
+		headers.insert(
+			header::CACHE_CONTROL,
+			HeaderValue::from_static("private, max-age=86400"),
+		);
+		Ok(response)
+	}
 
-		(_, route) if is_known(route) => error(
-			StatusCode::METHOD_NOT_ALLOWED,
-			"invalid",
-			"This method is not supported here.",
-		),
-		_ => error(StatusCode::NOT_FOUND, "not_found", "Unknown management API route."),
+	async fn support_bundle(&self) -> Answer {
+		audit!(self, "support_bundle");
+		let archive = self.management.op_support_bundle().await?;
+		let seconds = std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.map_or(0, |elapsed| elapsed.as_secs());
+		let name = moonshine_management::support_bundle_name(seconds);
+		let mut response = Response::new(super::http::body(archive));
+		let headers = response.headers_mut();
+		headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/gzip"));
+		headers.insert(
+			header::CONTENT_DISPOSITION,
+			HeaderValue::from_str(&format!("attachment; filename=\"{name}.tar.gz\"")).expect("bundle names are ASCII"),
+		);
+		Ok(response)
 	}
 }
 
@@ -532,6 +573,7 @@ fn is_known(route: &str) -> bool {
 		"updates/settings",
 		"updates/dismiss",
 		"stream",
+		"stream/token",
 	];
 	ROUTES.contains(&route) || route.starts_with("auth/sessions/") || route.starts_with("history/")
 }

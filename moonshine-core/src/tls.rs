@@ -4,6 +4,7 @@ use std::io::{BufReader, ErrorKind};
 use std::net::SocketAddr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -283,25 +284,26 @@ pub(crate) struct TlsAcceptor {
 }
 
 impl TlsAcceptor {
-	pub(crate) fn from_config<P: AsRef<Path>>(certificate: P, private_key: P) -> Result<Self, ()> {
+	pub(crate) fn from_config<P: AsRef<Path>>(certificate: P, private_key: P) -> Result<Self, TlsError> {
 		let config = load_tls_files(certificate, private_key)?;
 		let acceptor = TlsAcceptorTokio::from(Arc::new(config));
 		Ok(Self { acceptor })
 	}
 
-	pub(crate) async fn accept<IO>(&self, connection: IO, peer: SocketAddr) -> Result<TlsStream<IO>, ()>
+	/// Complete a client's handshake. `None` (already logged) if it failed.
+	pub(crate) async fn accept<IO>(&self, connection: IO, peer: SocketAddr) -> Option<TlsStream<IO>>
 	where
 		IO: AsyncRead + AsyncWrite + Unpin,
 	{
 		match self.acceptor.accept(connection).await {
-			Ok(stream) => Ok(stream),
+			Ok(stream) => Some(stream),
 			Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
 				tracing::debug!(%peer, "TLS handshake aborted by peer: {}", e);
-				Err(())
+				None
 			},
 			Err(e) => {
 				tracing::warn!(%peer, "TLS handshake failed: {}", e);
-				Err(())
+				None
 			},
 		}
 	}
@@ -311,13 +313,12 @@ impl TlsAcceptor {
 	/// An acceptor for browsers (the web management interface): the same
 	/// certificate files, but no client certificate is requested, so browsers
 	/// do not prompt for one.
-	pub(crate) fn for_browsers<P: AsRef<Path>>(certificate: P, private_key: P) -> Result<Self, ()> {
+	pub(crate) fn for_browsers<P: AsRef<Path>>(certificate: P, private_key: P) -> Result<Self, TlsError> {
 		let certs = load_certs(certificate.as_ref())?;
 		let key = load_private_key(private_key.as_ref())?;
 		let mut config = ServerConfig::builder()
 			.with_no_client_auth()
-			.with_single_cert(certs, key)
-			.map_err(|e| tracing::error!("Failed to create TLS configuration: {}", e))?;
+			.with_single_cert(certs, key)?;
 		config.alpn_protocols = vec![b"http/1.1".to_vec()];
 		Ok(Self {
 			acceptor: TlsAcceptorTokio::from(Arc::new(config)),
@@ -325,32 +326,47 @@ impl TlsAcceptor {
 	}
 }
 
-fn load_tls_files<P: AsRef<Path>>(certificate: P, private_key: P) -> Result<ServerConfig, ()> {
+fn load_tls_files<P: AsRef<Path>>(certificate: P, private_key: P) -> Result<ServerConfig, TlsError> {
 	let certs = load_certs(certificate.as_ref())?;
 	let key = load_private_key(private_key.as_ref())?;
 
 	let config = ServerConfig::builder()
 		.with_client_cert_verifier(Arc::new(LenientClientCertVerifier::new()))
-		.with_single_cert(certs, key)
-		.map_err(|e| tracing::error!("Failed to create TLS configuration: {}", e))?;
+		.with_single_cert(certs, key)?;
 
 	Ok(config)
 }
 
-fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, ()> {
-	let mut reader =
-		BufReader::new(File::open(path).map_err(|e| tracing::error!("Failed to open certificate file: {}", e))?);
-	rustls_pemfile::certs(&mut reader)
-		.collect::<Result<Vec<_>, _>>()
-		.map_err(|e| tracing::error!("Failed to load certificate: {}", e))
+/// Why the server's TLS identity cannot be used.
+#[derive(Debug, thiserror::Error)]
+pub enum TlsError {
+	#[error("cannot read {}: {source}", path.display())]
+	Read { path: PathBuf, source: std::io::Error },
+	#[error("{} contains no private key", .0.display())]
+	NoPrivateKey(PathBuf),
+	#[error("the certificate and private key cannot be used: {0}")]
+	Unusable(#[from] rustls::Error),
+	#[error("cannot load or provision the TLS identity: {0}")]
+	Identity(Box<dyn std::error::Error + Send + Sync>),
 }
 
-fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, ()> {
-	let mut reader =
-		BufReader::new(File::open(path).map_err(|e| tracing::error!("Failed to open private key file: {}", e))?);
-	rustls_pemfile::private_key(&mut reader)
-		.map_err(|e| tracing::error!("Failed to load private key: {}", e))?
-		.ok_or_else(|| tracing::error!("No private key found in file"))
+fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, TlsError> {
+	File::open(path)
+		.and_then(|file| rustls_pemfile::certs(&mut BufReader::new(file)).collect())
+		.map_err(|source| TlsError::Read {
+			path: path.to_path_buf(),
+			source,
+		})
+}
+
+fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, TlsError> {
+	File::open(path)
+		.and_then(|file| rustls_pemfile::private_key(&mut BufReader::new(file)))
+		.map_err(|source| TlsError::Read {
+			path: path.to_path_buf(),
+			source,
+		})?
+		.ok_or_else(|| TlsError::NoPrivateKey(path.to_path_buf()))
 }
 
 /// Generate a self-signed TLS certificate and private key.
@@ -361,19 +377,21 @@ fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, ()> {
 /// - CA constraint: unconstrained (can sign other certificates)
 /// - Key usages: digital signature, key encipherment, key agreement
 /// - Serial number: random 64-bit value
-pub(crate) fn create_certificate() -> Result<(String, String), Box<dyn std::error::Error>> {
+pub(crate) fn create_certificate() -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
 	let key = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048)?;
 	self_signed_certificate(pkcs8_pem(&key)?)
 }
 
 /// `key` as a PKCS#8 PEM private key.
-pub(crate) fn pkcs8_pem(key: &aws_lc_rs::rsa::KeyPair) -> Result<String, Box<dyn std::error::Error>> {
+pub(crate) fn pkcs8_pem(key: &aws_lc_rs::rsa::KeyPair) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
 	let der: aws_lc_rs::encoding::Pkcs8V1Der = key.as_der()?;
 	Ok(KeyPair::try_from(der.as_ref())?.serialize_pem())
 }
 
 /// A self-signed certificate for `key_pem` (PKCS#8): the certificate and the key, as PEM.
-pub(crate) fn self_signed_certificate(key_pem: String) -> Result<(String, String), Box<dyn std::error::Error>> {
+pub(crate) fn self_signed_certificate(
+	key_pem: String,
+) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
 	let mut serial = [0u8; 8];
 	aws_lc_rs::rand::SystemRandom::new().fill(&mut serial)?;
 	let mut params = CertificateParams::default();
@@ -399,9 +417,9 @@ pub(crate) fn self_signed_certificate(key_pem: String) -> Result<(String, String
 }
 
 /// Load existing TLS certificate and private key from disk, or create new ones if they don't exist.
-pub fn load_or_create_certificate(config: &Config) -> Result<(String, String), ()> {
+pub fn load_or_create_certificate(config: &Config) -> Result<(String, String), TlsError> {
 	let identity = initialize_identity(&config.webserver.certificate, &config.webserver.private_key)
-		.map_err(|e| tracing::error!("Failed to load or provision TLS identity: {e}"))?;
+		.map_err(TlsError::Identity)?;
 	if std::fs::metadata(&config.webserver.private_key).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
 		tracing::warn!(
 			"Existing TLS private key permits group/other access; ask its administrator to restrict permissions to 0600"
@@ -422,13 +440,13 @@ fn identity_sidecar(key: &Path, suffix: &str) -> std::path::PathBuf {
 	name.into()
 }
 
-fn initialize_identity(cert: &Path, key: &Path) -> Result<(String, String), Box<dyn std::error::Error>> {
+fn initialize_identity(cert: &Path, key: &Path) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
 	if cert == key {
 		return Err("Certificate and key paths must differ".into());
 	}
 	let journal_path = identity_sidecar(key, ".creation.toml");
 	if cert.exists() && key.exists() && !journal_path.exists() {
-		load_tls_files(cert, key).map_err(|_| "Invalid existing identity")?;
+		load_tls_files(cert, key).map_err(|e| format!("Invalid existing identity: {e}"))?;
 		return Ok((std::fs::read_to_string(cert)?, std::fs::read_to_string(key)?));
 	}
 	crate::durable::create_directories(crate::durable::directory(key))?;
@@ -453,7 +471,7 @@ fn initialize_identity(cert: &Path, key: &Path) -> Result<(String, String), Box<
 	};
 	if exists(cert)? && exists(key)? {
 		// Validate the pair without changing externally managed permissions/content.
-		load_tls_files(cert, key).map_err(|_| "Invalid existing identity")?;
+		load_tls_files(cert, key).map_err(|e| format!("Invalid existing identity: {e}"))?;
 		let certificate = std::fs::read_to_string(cert)?;
 		let private_key = std::fs::read_to_string(key)?;
 		if exists(&journal_path)? && !std::fs::symlink_metadata(&journal_path)?.file_type().is_symlink() {
@@ -497,7 +515,7 @@ fn initialize_identity(cert: &Path, key: &Path) -> Result<(String, String), Box<
 			crate::durable::create(path, content.as_bytes())?;
 		}
 	}
-	load_tls_files(cert, key).map_err(|_| "Invalid provisioned identity")?;
+	load_tls_files(cert, key).map_err(|e| format!("Invalid provisioned identity: {e}"))?;
 	std::fs::remove_file(&journal_path)?;
 	crate::durable::sync_parent(&journal_path)?;
 	Ok((journal.certificate, journal.private_key))

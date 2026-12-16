@@ -1,4 +1,6 @@
 use super::*;
+use crate::session::stream::video::vaapi::readback::coded_segments;
+use crate::session::stream::video::vaapi::surface::layer_formats;
 
 #[test]
 fn profiles_map_each_format_to_its_surface_layout() {
@@ -132,6 +134,7 @@ fn entry_points_prefer_low_power_and_fall_back_to_slice() {
 /// A libva stand-in for the readback thread: syncs return the statuses set
 /// here and the coded buffer maps to one three-byte segment.
 mod fake {
+	use crate::session::stream::video::vaapi::library::Va;
 	use std::sync::atomic::AtomicI32;
 
 	use super::*;
@@ -298,7 +301,7 @@ mod fake {
 			lock: Mutex::new(()),
 			busy: Mutex::new(vec![
 				true;
-				crate::session::stream::video::pipeline::conventional_input_slots()
+				crate::session::stream::video::pipeline::credits::conventional_input_slots()
 			]),
 			freed: Condvar::new(),
 			lost: AtomicBool::new(false),

@@ -33,6 +33,7 @@
 //! in Game Mode, a PipeWire source in Desktop Mode) plays the feed out at its
 //! own clock; the feed's bounds keep the microphone's delay small.
 
+use crate::session::stream::audio::AuthorizationGeneration;
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -41,7 +42,7 @@ use std::time::{Duration, Instant};
 use async_shutdown::{DelayShutdownToken, ShutdownManager};
 use tokio::net::UdpSocket;
 
-use super::encoder::audio_iv;
+use super::rtp::audio_iv;
 use crate::session::keys::ActiveKeys;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::audio::CAPTURE_SAMPLE_RATE;
@@ -232,6 +233,31 @@ struct ReceiveStats {
 	decode_errors: u64,
 }
 
+/// Who sends the microphone. A change restarts sequence tracking.
+///
+/// Network clients are told apart by the key their packets are sealed with;
+/// a browser's link is already authenticated, so its authorization identifies
+/// it. The two counters are unrelated and may hold the same number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sender {
+	Network {
+		key_generation: u64,
+		client: IpAddr,
+	},
+	Browser {
+		generation: AuthorizationGeneration,
+		client: IpAddr,
+	},
+}
+
+impl Sender {
+	fn client(&self) -> IpAddr {
+		match self {
+			Self::Network { client, .. } | Self::Browser { client, .. } => *client,
+		}
+	}
+}
+
 /// Decodes datagrams into a feed; socket-free for tests.
 struct Receiver {
 	decoder: opus::Decoder,
@@ -240,8 +266,7 @@ struct Receiver {
 	last_sequence: Option<u16>,
 	/// Samples per packet of the current sender, for concealment.
 	packet_samples: usize,
-	/// Key generation and client of the current sender.
-	sender: Option<(u64, IpAddr)>,
+	sender: Option<Sender>,
 	last_packet: Option<Instant>,
 	pcm: Vec<f32>,
 	stats: ReceiveStats,
@@ -281,18 +306,18 @@ impl Receiver {
 		};
 
 		// A new key (a resume) or client starts a new sender.
-		let sender = (
-			keys.material().generation(),
-			crate::session::authorization::canonical_ip(from.ip()),
-		);
+		let sender = Sender::Network {
+			key_generation: keys.material().generation(),
+			client: crate::session::authorization::canonical_ip(from.ip()),
+		};
 		self.play(sender, packet.sequence, &opus)
 	}
 
-	/// Decode one Opus packet of `sender` (key generation and client) in sequence order.
-	fn play(&mut self, sender: (u64, IpAddr), sequence: u16, opus: &[u8]) -> Received {
+	/// Decode one Opus packet of `sender` in sequence order.
+	fn play(&mut self, sender: Sender, sequence: u16, opus: &[u8]) -> Received {
 		if self.sender != Some(sender) {
 			if self.sender.is_some() {
-				tracing::info!(client = %sender.1, "Microphone sender changed");
+				tracing::info!(client = %sender.client(), "Microphone sender changed");
 			}
 			self.restart();
 			self.sender = Some(sender);
@@ -444,7 +469,10 @@ async fn receive(
 			Some((sequence, opus)) = next_browser_packet(&mut browser) => {
 				let sender = {
 					let authorization = authorization_rx.borrow();
-					(authorization.generation(), authorization.client_ip())
+					Sender::Browser {
+						generation: authorization.generation(),
+						client: authorization.client_ip(),
+					}
 				};
 				// The receiver follows 16-bit sequences; the browser's count wraps with them.
 				if matches!(receiver.play(sender, sequence as u16, &opus), Received::Played { .. })
@@ -679,6 +707,32 @@ mod tests {
 		assert_eq!(feed.state().samples.len(), ms(10));
 	}
 
+	/// Key and authorization generations count independently, so a browser taking
+	/// over from a network client at the same address may repeat its number.
+	#[test]
+	fn a_browser_with_the_same_number_is_still_a_new_sender() {
+		let client = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+		let mut receiver = Receiver::new(MicrophoneFeed::default()).unwrap();
+		receiver.sender = Some(Sender::Network {
+			key_generation: 3,
+			client,
+		});
+		receiver.last_sequence = Some(40);
+		let browser = Sender::Browser {
+			generation: AuthorizationGeneration::new(3),
+			client,
+		};
+		let mut encoder =
+			opus::Encoder::new(MICROPHONE_SAMPLE_RATE, opus::Channels::Mono, opus::Application::Voip).unwrap();
+		let packet = encoder.encode_vec_float(&vec![0.25; ms(10)], 1500).unwrap();
+		assert!(
+			!matches!(receiver.play(browser, 0, &packet), Received::Late),
+			"the browser's first packet must not be judged by the client's sequence"
+		);
+		assert_eq!(receiver.sender, Some(browser));
+		assert_eq!(receiver.last_sequence, Some(0));
+	}
+
 	#[test]
 	fn the_feed_starts_after_a_margin_and_stays_bounded() {
 		let feed = MicrophoneFeed::default();
@@ -712,7 +766,8 @@ mod tests {
 		let feed = socket.feed();
 		let keys = ActiveKeys::for_test(KEY, KEY_ID);
 		let (_keys_tx, keys_rx) = tokio::sync::watch::channel(keys);
-		let authorization = StreamAuthorization::new(1, Ipv4Addr::LOCALHOST.into()).unwrap();
+		let authorization =
+			StreamAuthorization::new(AuthorizationGeneration::new(1), Ipv4Addr::LOCALHOST.into()).unwrap();
 		let (authorization_tx, authorization_rx) = tokio::sync::watch::channel(authorization);
 		let stop = ShutdownManager::new();
 		socket.spawn(keys_rx, authorization_rx, stop.clone()).unwrap();
@@ -733,7 +788,9 @@ mod tests {
 		.expect("five packets are queued");
 
 		// Another client of the session's address space is not admitted.
-		authorization_tx.send_replace(StreamAuthorization::new(2, Ipv4Addr::new(10, 0, 0, 9).into()).unwrap());
+		authorization_tx.send_replace(
+			StreamAuthorization::new(AuthorizationGeneration::new(2), Ipv4Addr::new(10, 0, 0, 9).into()).unwrap(),
+		);
 		let datagram = seal(5, &tone(&mut encoder, 5), true);
 		client.send_to(&datagram, target).await.unwrap();
 		tokio::time::sleep(Duration::from_millis(100)).await;

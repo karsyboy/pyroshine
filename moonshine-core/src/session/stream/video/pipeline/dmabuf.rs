@@ -272,6 +272,11 @@ pub(crate) struct DmaBufImporter {
 }
 
 impl DmaBufImporter {
+	/// The device buffers are imported into.
+	pub(super) fn context(&self) -> &VideoContext {
+		&self.context
+	}
+
 	/// Create a new DMA-BUF importer.
 	pub fn new(context: VideoContext) -> Self {
 		let external_memory_fd = ash::khr::external_memory_fd::Device::load(context.instance(), context.device());

@@ -1,0 +1,139 @@
+//! What a launch or resume request asks of a session.
+
+use super::application::ApplicationConfig;
+use super::keys::SessionKeyData;
+use crate::session::stream::audio::AudioChannels;
+use std::net::IpAddr;
+
+use super::{SessionKeysReceiver, browser};
+
+/// Session keys — validated keys from launch, then the manager-published watch.
+#[derive(Clone, Debug)]
+pub enum SessionKeys {
+	Keys(SessionKeyData),
+	Rx(SessionKeysReceiver),
+}
+
+impl SessionKeys {
+	pub(crate) fn clone_rx(&self) -> Option<SessionKeysReceiver> {
+		match self {
+			Self::Rx(rx) => Some(rx.clone()),
+			_ => None,
+		}
+	}
+}
+
+/// Additional metadata from the original application launch, used only for
+/// the application environment. It never participates in stream negotiation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchMetadata {
+	/// Catalog key, empty for an application launched without a catalog.
+	pub application_key: String,
+	/// Catalog source (`manual` or the scanner kind); empty for local tools.
+	pub application_source: String,
+	/// Launcher-native ID, empty for manual applications and local tools.
+	pub application_native_id: String,
+	/// Operator-assigned name of the authenticated client, if available.
+	pub client_name: String,
+	/// Requested gamepad mask, in Sunshine's signed 32-bit representation.
+	pub gcmap: i32,
+	/// Client requests only: these do not enable host audio or game optimization.
+	pub host_audio: bool,
+	pub enable_sops: bool,
+	/// Original opaque surround parameters, not used to configure audio.
+	pub surround_params: String,
+	/// Original browser HDR preference before capability-based negotiation.
+	/// Other launch paths use `SessionContext::hdr_mode` (or `hdr`).
+	pub requested_hdr: Option<bool>,
+}
+
+impl LaunchMetadata {
+	/// Copy identity from the same immutable catalog entry as the application.
+	pub(crate) fn set_application(&mut self, entry: &crate::app_scanner::CatalogEntry) {
+		use crate::app_scanner::Origin;
+		self.application_key.clone_from(&entry.key);
+		match &entry.origin {
+			Origin::Manual { .. } => {
+				self.application_source = "manual".into();
+				self.application_native_id.clear();
+			},
+			Origin::Discovered { kind, native_id, .. } => {
+				self.application_source = kind.id().into();
+				self.application_native_id.clone_from(native_id);
+			},
+		}
+	}
+}
+
+/// Context for a session.
+///
+/// This is created at launch time and contains all the information about the session
+/// that is needed to start the compositor, application, and streams.
+#[derive(Clone, Debug)]
+pub struct SessionContext {
+	/// Application to launch.
+	pub application: ApplicationConfig,
+
+	/// ID of the application as reported to the client.
+	pub application_id: i32,
+
+	/// Application and client metadata captured at the original launch.
+	pub launch_metadata: LaunchMetadata,
+
+	/// Resolution of the video stream (width, height).
+	pub resolution: (u32, u32),
+
+	/// Refresh rate of the video stream (in Hz).
+	pub refresh_rate: u32,
+
+	/// Encryption keys for encoding traffic.
+	pub keys: SessionKeys,
+
+	/// Audio channel count (2, 6, or 8).
+	pub audio_channels: AudioChannels,
+
+	/// Audio channel mask.
+	pub audio_channel_mask: u32,
+
+	/// If true, the compositor will be launched with HDR support.
+	pub hdr: bool,
+
+	/// The launch's `hdrMode`, when it sent one. Moonlight clients send
+	/// `hdrMode=1` for HDR and nothing otherwise; an explicit `hdrMode=0` is how
+	/// Sunshine-family clients (Nightjar) ask for 10-bit SDR alongside an
+	/// ANNOUNCE `dynamicRangeMode=1`, which alone means 10-bit (see `rtsp`).
+	pub hdr_mode: Option<bool>,
+
+	/// Address of the paired client that authenticated the original launch.
+	/// The current launch/resume client is owned by `StreamAuthorization`;
+	/// this launch metadata does not change when the retained session resumes.
+	pub client_ip: IpAddr,
+	/// Verified TLS certificate fingerprint for per-client desktop preferences.
+	/// Absent for local tools; never derived from a request's uniqueid or IP.
+	pub client_identity: Option<String>,
+
+	/// The launching client asked for VRR presentation (`clientVrrRequested`).
+	/// Carried by its authorization generation, like a resume's request.
+	pub vrr_requested: bool,
+
+	/// The browser that launched the session from the web interface, instead of a network
+	/// client (see `session::browser`). Carried by its authorization generation.
+	pub browser: Option<std::sync::Arc<browser::BrowserEndpoint>>,
+}
+
+/// Session-level values carried by the authenticated HTTP `/resume` request.
+/// RTSP ANNOUNCE remains authoritative for encoded stream properties; these
+/// values are retained to drive and diagnose compositor/capture changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResumeRequest {
+	pub client_identity: Option<String>,
+	pub resolution: Option<(u32, u32)>,
+	pub refresh_rate: Option<u32>,
+	pub hdr: Option<bool>,
+	pub audio_channels: Option<AudioChannels>,
+	pub audio_channel_mask: Option<u32>,
+	/// `clientVrrRequested`; absent means not requested by this client.
+	pub vrr_requested: bool,
+	/// A browser resumes the session from the web interface.
+	pub browser: Option<std::sync::Arc<browser::BrowserEndpoint>>,
+}

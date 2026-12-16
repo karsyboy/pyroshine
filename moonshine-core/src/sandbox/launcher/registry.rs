@@ -1,0 +1,134 @@
+//! The sandboxes that run, by name, so that any of them can be found and stopped.
+
+use crate::sandbox::devices::DeviceTask;
+use crate::sandbox::uinput_proxy::UinputProxy;
+use crate::sandbox::user_manager::SandboxCgroup;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::{KILL_WAIT, STOP_DEADLINE, StopError};
+
+/// One owner is registered before any host command runs. It is not replaced until cleanup succeeds.
+pub(super) struct Running {
+	pub(super) init_pid: AtomicU32,
+	pub(super) stop: tokio::sync::watch::Sender<bool>,
+	pub(super) done: tokio::sync::watch::Receiver<Option<Result<(), StopError>>>,
+}
+
+/// What the sandbox holds on the host, released after it stopped.
+#[derive(Default)]
+pub(super) struct Resources {
+	pub(super) devices: Option<DeviceTask>,
+	pub(super) helper: Option<std::process::Child>,
+	pub(super) uinput_proxy: Option<UinputProxy>,
+	pub(super) cgroup: Option<SandboxCgroup>,
+}
+
+impl Resources {
+	/// Release on the lifecycle's blocking worker. Attempt every release even after a failure.
+	pub(super) fn release(mut self) -> Result<(), StopError> {
+		let stopped = self.stop_workers();
+		let cgroup_empty = self.cgroup.take().is_none_or(SandboxCgroup::remove);
+		if !cgroup_empty {
+			Err(StopError::ApplicationNotStopped)
+		} else if !stopped {
+			Err(StopError::CleanupFailed)
+		} else {
+			Ok(())
+		}
+	}
+
+	fn stop_workers(&mut self) -> bool {
+		// Kill the helper first: the device thread may be blocked waiting for its reply.
+		let helper_stopped = self
+			.helper
+			.take()
+			.is_none_or(|mut helper| terminate_helper(&mut helper));
+		let devices_stopped = self.devices.take().is_none_or(DeviceTask::stop);
+		let proxy_stopped = self.uinput_proxy.take().is_none_or(UinputProxy::stop);
+		helper_stopped && devices_stopped && proxy_stopped
+	}
+}
+
+impl Drop for Resources {
+	fn drop(&mut self) {
+		// Fallback for unwinding, not the normal ownership path.
+		let _ = self.stop_workers();
+		self.cgroup.take();
+	}
+}
+
+pub(super) fn terminate_helper(helper: &mut std::process::Child) -> bool {
+	// Child owns the PID until try_wait reaps it. Do not kill an already reaped PID.
+	match helper.try_wait() {
+		Ok(Some(_)) => return true,
+		Ok(None) => {},
+		Err(e) => {
+			tracing::error!("Cannot establish sandbox device helper status: {e}");
+			return false;
+		},
+	}
+	let _ = helper.kill();
+	wait_for_helper_exit(helper, std::time::Instant::now() + KILL_WAIT)
+}
+
+pub(super) fn wait_for_helper_exit(helper: &mut std::process::Child, deadline: std::time::Instant) -> bool {
+	loop {
+		match helper.try_wait() {
+			Ok(Some(_)) => return true,
+			Ok(None) if std::time::Instant::now() < deadline => {
+				std::thread::sleep(Duration::from_millis(10));
+			},
+			result => {
+				tracing::error!(?result, "Sandbox device helper termination could not be established");
+				return false;
+			},
+		}
+	}
+}
+
+static RUNNING: Mutex<Option<HashMap<String, Arc<Running>>>> = Mutex::new(None);
+
+pub(super) fn registry() -> std::sync::MutexGuard<'static, Option<HashMap<String, Arc<Running>>>> {
+	RUNNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(crate) fn init_pid(name: &str) -> Option<u32> {
+	registry()
+		.as_ref()
+		.and_then(|running| running.get(name))
+		.map(|running| running.init_pid.load(Ordering::Acquire))
+		.filter(|pid| *pid != 0)
+}
+
+pub(super) fn unregister(name: &str, running: &Arc<Running>) {
+	let mut registry = registry();
+	if let Some(map) = registry.as_mut()
+		&& map.get(name).is_some_and(|current| Arc::ptr_eq(current, running))
+	{
+		map.remove(name);
+	}
+}
+
+/// Includes preparation, cleanup and failed owners, not just live init processes.
+pub(crate) fn is_running(name: &str) -> bool {
+	registry().as_ref().is_some_and(|running| running.contains_key(name))
+}
+
+/// Join the same completion result from any number of callers. Dropping a waiter cannot cancel
+/// cleanup. A failed owner stays registered so another stop cannot report false success.
+pub(crate) async fn stop_named(name: &str) -> Result<(), StopError> {
+	let running = registry().as_ref().and_then(|running| running.get(name)).cloned();
+	let Some(running) = running else {
+		return Ok(());
+	};
+	running.stop.send_replace(true);
+	let mut done = running.done.clone();
+	let result = tokio::time::timeout(STOP_DEADLINE, done.wait_for(Option::is_some))
+		.await
+		.map_err(|_| StopError::ApplicationNotStopped)?
+		.map_err(|_| StopError::ApplicationNotStopped)?;
+	(*result).expect("waited for completion")
+}

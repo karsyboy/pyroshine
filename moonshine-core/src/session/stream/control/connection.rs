@@ -1,0 +1,560 @@
+//! The ENet control loop: adopts, serves and detaches the authorized peer.
+
+use super::peers::ControlPeers;
+use super::{feedback::FeedbackCommand, input::InputHandler};
+use crate::session::AuthorizationReceiver;
+use crate::session::SessionKeysReceiver;
+use crate::session::browser::BrowserCommand;
+use crate::session::browser::BrowserEndpoint;
+use crate::session::browser::BrowserEvent;
+use crate::session::capture::frame::{Hdr10Metadata, HdrModeState};
+use crate::session::error::StreamError;
+use crate::session::ids::AuthorizationGeneration;
+use crate::session::keys::ActiveKeys;
+use crate::session::manager::SessionShutdownReason;
+use crate::session::status::ClientPresence;
+use crate::session::stream::audio::AudioStartHandle;
+use crate::session::stream::control::input::InputStopped;
+use crate::session::stream::video::VideoStreamHandle;
+use async_shutdown::ShutdownManager;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::sync::watch;
+use tokio_enet::{Event, Host, Packet, PacketMode, PeerId, PeerState};
+
+use super::ControlStreamContext;
+use super::browser::BrowserControl;
+use super::cipher::ControlCipher;
+use super::presence::publish_presence;
+use super::protocol::{ControlMessage, build_hdr_mode_payload, build_termination_payload};
+
+/// Encrypt and send a host-originated message. Its envelope sequence number
+/// is the GCM nonce counter, so it is allocated from the key's control nonce
+/// sequence: it never restarts for a key that was used before (resume with the
+/// same key, a new control task, or a later session reusing the key).
+fn send_to_peer(
+	host: &mut Host,
+	peer_id: PeerId,
+	keys: &ActiveKeys,
+	cipher: &mut ControlCipher,
+	payload: &[u8],
+	label: &str,
+) {
+	let Ok(sequence_number) = keys.material().nonces().control.reserve(1) else {
+		tracing::error!("Control encryption nonce space exhausted; not sending {label}");
+		return;
+	};
+	cipher.sync(keys);
+	// `CONTROL_NONCE_END` bounds the sequence to the 32-bit envelope field.
+	let sequence_number = sequence_number as u32;
+	if let Ok(packet) = cipher.encrypt_host(sequence_number, payload)
+		&& let Some(peer) = host.peer_mut(peer_id)
+		&& peer.state() == PeerState::Connected
+	{
+		let _ = peer
+			.send(0, Packet::new(packet, PacketMode::ReliableSequenced))
+			.map_err(|e| tracing::warn!("Failed to send {label} to peer: {e}"));
+	}
+}
+
+/// The control stream of one session.
+///
+/// The caller's `WorkerGuard` stops the session when [`Self::run`] returns and
+/// holds completion until the ENet host has been dropped. The loop therefore
+/// ends only on session shutdown or a genuine control failure: losing the
+/// client (disconnect or liveness timeout) detaches the session instead.
+struct ControlLoop {
+	host: Host,
+	/// Only the peer that authenticated the current generation is dispatched to
+	/// and receives feedback.
+	peers: ControlPeers,
+	/// The browser that owns the current generation, instead of a peer.
+	browser: Option<BrowserControl>,
+	authorization_rx: AuthorizationReceiver,
+	keys_rx: SessionKeysReceiver,
+	cipher: ControlCipher,
+	hdr_metadata_rx: watch::Receiver<HdrModeState>,
+	input: InputHandler,
+	video: VideoStreamHandle,
+	audio: AudioStartHandle,
+	audio_triggered: bool,
+	/// Feedback for the client. Replaced with each client, so none reaches the
+	/// next one.
+	feedback_tx: mpsc::Sender<FeedbackCommand>,
+	feedback_rx: mpsc::Receiver<FeedbackCommand>,
+	presence_tx: Arc<watch::Sender<ClientPresence>>,
+	presence: ClientPresence,
+	stream_timeout: Duration,
+	stop: ShutdownManager<SessionShutdownReason>,
+}
+
+/// Why the control loop ends although the session did not stop.
+#[derive(Debug, thiserror::Error)]
+enum ControlEnded {
+	#[error("the ENet host failed: {0}")]
+	Enet(#[from] tokio_enet::Error),
+	#[error(transparent)]
+	Input(#[from] InputStopped),
+	#[error("cannot detach the client: {0}")]
+	Media(#[from] StreamError),
+}
+
+/// What ended a wait for control traffic.
+enum Wake {
+	/// ENet's next event, if any.
+	Enet(Option<Event>),
+	/// Feedback, HDR state or an authorization was served already.
+	Served,
+	Stop,
+}
+
+/// What the control stream starts and steers for its client.
+pub(super) struct ClientMedia {
+	pub video: VideoStreamHandle,
+	pub audio: AudioStartHandle,
+	pub hdr_metadata: watch::Receiver<HdrModeState>,
+}
+
+pub(super) async fn run_control_loop(
+	stream_timeout: Duration,
+	host: Host,
+	input: InputHandler,
+	media: ClientMedia,
+	context: ControlStreamContext,
+	stop: ShutdownManager<SessionShutdownReason>,
+) {
+	let ControlStreamContext {
+		keys_rx,
+		mut authorization_rx,
+		presence: presence_tx,
+	} = context;
+	let (generation, endpoint) = current_owner(&mut authorization_rx);
+	let presence = ClientPresence {
+		generation,
+		..Default::default()
+	};
+	presence_tx.send_replace(presence);
+	let (feedback_tx, feedback_rx) = feedback_channel();
+	let cipher = ControlCipher::from_keys(&keys_rx.borrow());
+	ControlLoop {
+		host,
+		peers: ControlPeers::new(generation, stream_timeout),
+		browser: endpoint.and_then(BrowserControl::adopt),
+		authorization_rx,
+		keys_rx,
+		cipher,
+		hdr_metadata_rx: media.hdr_metadata,
+		input,
+		video: media.video,
+		audio: media.audio,
+		audio_triggered: false,
+		feedback_tx,
+		feedback_rx,
+		presence_tx,
+		presence,
+		stream_timeout,
+		stop,
+	}
+	.run()
+	.await;
+}
+
+fn feedback_channel() -> (mpsc::Sender<FeedbackCommand>, mpsc::Receiver<FeedbackCommand>) {
+	mpsc::channel(10)
+}
+
+/// The current generation and, if a browser owns it, its endpoint.
+fn current_owner(
+	authorization_rx: &mut AuthorizationReceiver,
+) -> (AuthorizationGeneration, Option<Arc<BrowserEndpoint>>) {
+	let authorization = authorization_rx.borrow_and_update();
+	(authorization.generation(), authorization.browser().cloned())
+}
+
+impl ControlLoop {
+	async fn run(mut self) {
+		while !self.stop.is_shutdown_triggered() {
+			if let Err(error) = self.pass().await {
+				// Workers end in any order once the session stops.
+				if !self.stop.is_shutdown_triggered() {
+					tracing::error!(%error, "The control stream cannot go on");
+				}
+				break;
+			}
+		}
+		tracing::debug!("Control stream stopped.");
+		self.close().await;
+	}
+
+	/// Serve what is pending, then at most one ENet event.
+	async fn pass(&mut self) -> Result<(), ControlEnded> {
+		self.adopt_current_generation().await?;
+		// Reports the previous pass's outcome.
+		publish_presence(&self.presence_tx, &self.peers, &self.browser, &mut self.presence);
+		self.send_queued_feedback().await;
+
+		// A browser's commands must not wait for the ENet poll. While a browser owns the session,
+		// ENet only serves connections to refuse, so it is polled between commands.
+		let event = if self.browser.is_some() {
+			self.serve_browser().await?;
+			self.service_enet(Duration::from_millis(1)).await?
+		} else {
+			match self.wait_for_traffic().await? {
+				Wake::Enet(event) => event,
+				Wake::Served => return Ok(()),
+				Wake::Stop => return Ok(()),
+			}
+		};
+		// A launch/resume may have completed while servicing; never attribute an
+		// event from a replaced generation's peer to the new one.
+		self.adopt_current_generation().await?;
+		let started = match event {
+			Some(event) => self.handle_event(event).await?,
+			None => {
+				self.expire_silent_peer().await?;
+				false
+			},
+		};
+
+		// The state a new client needs first, else a change of the content's.
+		if started {
+			self.send_hdr_state("initial").await;
+		} else if self.hdr_metadata_rx.has_changed().unwrap_or(false) {
+			self.send_hdr_state("metadata update").await;
+		}
+		Ok(())
+	}
+
+	async fn service_enet(&mut self, timeout: Duration) -> Result<Option<Event>, ControlEnded> {
+		Ok(self.host.service(timeout).await?)
+	}
+
+	/// Wait for an ENet event, feedback, an HDR change or a new authorization.
+	///
+	/// `Host::service` takes commands off the peer's queue and numbers the reliable ones
+	/// before it awaits the socket send; dropping it there (another `select!` arm winning
+	/// while the send is blocked) would lose a numbered command and stall the client's
+	/// reliable channel. A zero timeout runs ENet's timeouts, pings, retransmits and sends
+	/// to completion without reading the socket, so the raced call starts in the
+	/// cancel-safe `recv_from` and later sends only what a received datagram adds
+	/// (acknowledgements, and retransmits, which ENet spaces at least 5 s apart).
+	async fn wait_for_traffic(&mut self) -> Result<Wake, ControlEnded> {
+		if let Some(event) = self.service_enet(Duration::ZERO).await? {
+			return Ok(Wake::Enet(Some(event)));
+		}
+		let attached = self.peers.active().is_some();
+		// Feedback, authorization, HDR metadata and shutdown all wake the `select!` below
+		// immediately, so ENet only needs periodic service for keepalive pings (500 ms) and
+		// reliable retransmits. Without an active peer there is nothing to send, and
+		// incoming UDP connections still wake `recv_from`.
+		let timeout = Duration::from_millis(if attached { 100 } else { 250 });
+		tokio::select! {
+			biased;
+			_ = self.stop.wait_shutdown_triggered() => Ok(Wake::Stop),
+			Ok(()) = self.authorization_rx.changed() => {
+				// The channel is marked seen here; the next pass compares generations.
+				self.adopt_generation().await?;
+				Ok(Wake::Served)
+			},
+			Some(command) = self.feedback_rx.recv() => {
+				if attached {
+					self.send_feedback(command);
+					while let Ok(more) = self.feedback_rx.try_recv() {
+						self.send_feedback(more);
+					}
+					let _ = self.host.flush().await;
+				}
+				Ok(Wake::Served)
+			},
+			Ok(()) = self.hdr_metadata_rx.changed(), if attached => {
+				self.send_hdr_state("metadata update").await;
+				Ok(Wake::Served)
+			},
+			event = self.host.service(timeout) => Ok(Wake::Enet(event?)),
+		}
+	}
+
+	async fn adopt_current_generation(&mut self) -> Result<(), ControlEnded> {
+		if self.authorization_rx.has_changed().unwrap_or(false) {
+			self.adopt_generation().await?;
+		}
+		Ok(())
+	}
+
+	/// Follow a replaced launch/resume generation: disconnect its peers.
+	///
+	/// The previous client is disconnected gracefully so a still-running Moonlight
+	/// instance learns that another resume took over. Unauthorized peers are
+	/// instead reset immediately, which frees their slot without waiting for an
+	/// acknowledgement they control.
+	async fn adopt_generation(&mut self) -> Result<(), ControlEnded> {
+		let (generation, endpoint) = current_owner(&mut self.authorization_rx);
+		if generation == self.peers.generation() {
+			return Ok(());
+		}
+		let had_owner = self.peers.active().is_some() || self.browser.is_some();
+		if let Some(previous) = self.browser.take() {
+			tracing::info!("Another client took over the session from the browser");
+			previous
+				.endpoint
+				.send_event(BrowserEvent::Ended("Another device took over the stream.".to_string()));
+		}
+		// A browser's generation is owned by the browser from the start: the web interface
+		// authenticated it, and there is no network peer to wait for.
+		self.browser = endpoint.and_then(BrowserControl::adopt);
+		let stale_peers = self.peers.begin_generation(generation);
+		(self.feedback_tx, self.feedback_rx) = feedback_channel();
+		if had_owner {
+			self.input.reset().await?;
+		}
+		let mut disconnected = false;
+		for peer_id in stale_peers {
+			tracing::info!(%peer_id, "Disconnecting control peer of a replaced launch/resume generation");
+			if let Some(peer) = self.host.peer_mut(peer_id) {
+				peer.disconnect(0);
+				disconnected = true;
+			}
+		}
+		if disconnected {
+			let _ = self.host.flush().await;
+		}
+		Ok(())
+	}
+
+	/// Detach the session from its retired client: release the input it
+	/// holds, drop feedback queued for it and stop high-bitrate traffic to its UDP
+	/// endpoints. The application, compositor and stream workers are retained;
+	/// `/resume` + ANNOUNCE/PLAY activate the next media epochs for a new peer.
+	///
+	/// Shared by a clean ENet disconnect, a liveness timeout and a browser that
+	/// left, so that client loss always leaves the same resumable state. Call it
+	/// only after `ControlPeers` has retired the peer, so a stale peer's event can
+	/// never detach its replacement. An error means a session subsystem is gone
+	/// and is fatal.
+	async fn detach_client(&mut self) -> Result<(), ControlEnded> {
+		(self.feedback_tx, self.feedback_rx) = feedback_channel();
+		self.input.reset().await?;
+		self.audio.pause_for_reconfigure().await?;
+		self.video.pause_for_reconfigure().await?;
+		Ok(())
+	}
+
+	/// Forward all queued feedback (bounded by the channel), so producers that
+	/// coalesce on a full channel catch up within one pass.
+	async fn send_queued_feedback(&mut self) {
+		let mut sent = false;
+		while let Ok(command) = self.feedback_rx.try_recv() {
+			if let Some(browser) = &self.browser {
+				browser.endpoint.send_event(BrowserEvent::Feedback(command.as_packet()));
+			} else {
+				sent |= self.send_feedback(command);
+			}
+		}
+		if sent {
+			let _ = self.host.flush().await;
+		}
+	}
+
+	/// Queue feedback for the active peer; false without one.
+	fn send_feedback(&mut self, command: FeedbackCommand) -> bool {
+		if self.peers.active().is_none() {
+			return false;
+		}
+		tracing::debug!("Sending control feedback command: {command:?}");
+		self.send_to_client(&command.as_packet(), "feedback");
+		true
+	}
+
+	fn send_to_client(&mut self, payload: &[u8], label: &str) {
+		if let Some(peer_id) = self.peers.active() {
+			let keys = self.keys_rx.borrow().clone();
+			send_to_peer(&mut self.host, peer_id, &keys, &mut self.cipher, payload, label);
+		}
+	}
+
+	/// Tell the active peer the current HDR state, with the same values as the
+	/// bitstream metadata of the frame (see `Hdr10Metadata::for_stream`). Without
+	/// a peer the state stays unseen, for the next one.
+	async fn send_hdr_state(&mut self, label: &str) {
+		if self.peers.active().is_none() {
+			return;
+		}
+		let state = self.hdr_metadata_rx.borrow_and_update().clone();
+		let metadata = state
+			.enabled
+			.then(|| Hdr10Metadata::for_stream(state.metadata.as_ref()));
+		self.send_to_client(&build_hdr_mode_payload(state.enabled, metadata.as_ref()), label);
+		tracing::debug!("Sent HDR mode ({label}) to client: enabled={}", state.enabled);
+		let _ = self.host.flush().await;
+	}
+
+	fn start_streams(&mut self) {
+		self.video.trigger();
+		if !self.audio_triggered {
+			self.audio.trigger();
+			self.audio_triggered = true;
+		}
+	}
+
+	/// Serve the browser's queued commands.
+	async fn serve_browser(&mut self) -> Result<(), ControlEnded> {
+		let Some(browser) = self.browser.as_mut() else {
+			return Ok(());
+		};
+		let (commands, left) = browser.next_commands().await;
+		for command in commands {
+			match command {
+				BrowserCommand::Start => self.start_streams(),
+				BrowserCommand::Input(event) => {
+					self.input.handle_raw_input(&event, &self.feedback_tx).await;
+				},
+				BrowserCommand::RequestKeyFrame => self.video.request_idr_frame(),
+				BrowserCommand::InvalidateReferenceFrames { first, last } => {
+					self.video.invalidate_reference_frames(first, last);
+				},
+			}
+		}
+		if left {
+			tracing::info!("The browser left; paused media delivery and released input for resume");
+			self.browser = None;
+			self.detach_client().await?;
+		}
+		Ok(())
+	}
+
+	/// Handle one ENet event; true when the client started its streams.
+	async fn handle_event(&mut self, event: Event) -> Result<bool, ControlEnded> {
+		match event {
+			Event::Connect { peer_id, data } => {
+				let from = self.host.peer(peer_id).map(|peer| peer.address());
+				if !self.peers.connect(peer_id, from, data, &self.authorization_rx.borrow()) {
+					tracing::warn!(
+						?from,
+						"Rejected control connection that is not authorized for the current session"
+					);
+					self.host.disconnect_now(peer_id, 0);
+				}
+				Ok(false)
+			},
+			Event::Disconnect { peer_id, .. } => {
+				// Peers of a replaced generation (or an already expired owner) were
+				// already forgotten, so an old client disconnecting after resume
+				// cannot detach the new epoch.
+				if self.peers.disconnect(peer_id) {
+					self.detach_client().await?;
+					tracing::info!("Control peer disconnected; paused media delivery and released input for resume");
+				}
+				Ok(false)
+			},
+			Event::Receive {
+				peer_id, ref packet, ..
+			} => Ok(self.handle_packet(peer_id, packet.data()).await),
+		}
+	}
+
+	/// Authenticate and dispatch a packet; true when it started the streams.
+	async fn handle_packet(&mut self, peer_id: PeerId, data: &[u8]) -> bool {
+		self.cipher.sync(&self.keys_rx.borrow());
+		let decrypted = match self.peers.authenticate_with(peer_id, data, &mut self.cipher) {
+			Ok(decrypted) => decrypted,
+			// The authenticated client keeps its session; a bad packet is dropped.
+			Err(rejection) if self.peers.active() == Some(peer_id) => {
+				tracing::debug!(?rejection, "Dropping control packet from the active peer");
+				return false;
+			},
+			Err(rejection) => {
+				tracing::warn!(%peer_id, ?rejection, "Disconnecting unauthenticated control peer");
+				self.peers.disconnect(peer_id);
+				self.host.disconnect_now(peer_id, 0);
+				return false;
+			},
+		};
+		let message = match ControlMessage::from_decrypted(decrypted) {
+			Ok(message) => message,
+			Err(error) => {
+				tracing::debug!(?error, "Dropping malformed decrypted control message");
+				return false;
+			},
+		};
+		tracing::trace!("Decrypted control message: {message:?}");
+		match message {
+			ControlMessage::RequestIdrFrame => {
+				self.video.counters().record_idr_request();
+				self.video.request_idr_frame();
+			},
+			ControlMessage::InvalidateReferenceFrames { first, last } => {
+				self.video.counters().record_reference_invalidation();
+				self.video.invalidate_reference_frames(first, last);
+			},
+			ControlMessage::StartB => {
+				self.start_streams();
+				return true;
+			},
+			ControlMessage::Ping => {
+				self.peers.keep_alive(peer_id, std::time::Instant::now());
+				if let Some(peer) = self.host.peer(peer_id) {
+					self.video.counters().record_rtt(peer.round_trip_time());
+				}
+			},
+			ControlMessage::InputData(event) => {
+				self.input.handle_raw_input(event, &self.feedback_tx).await;
+			},
+			ControlMessage::HdrMode => {
+				tracing::info!("Received HdrMode toggle from client");
+			},
+			ControlMessage::FrameFecStatus(status) => {
+				self.video.report_fec_status(status);
+			},
+			ControlMessage::Unknown(message_type) => {
+				tracing::trace!("Ignoring unsupported control message type {message_type:#06x}");
+			},
+			skipped_message => {
+				tracing::trace!("Skipped control message: {skipped_message:?}");
+			},
+		}
+		false
+	}
+
+	/// Detach a client that stopped pinging.
+	///
+	/// Checked only once ENet has no pending event, so a ping that already
+	/// arrived is credited before its sender can be expired. A detached session
+	/// has no deadline, so this never repeats against an absent peer.
+	async fn expire_silent_peer(&mut self) -> Result<(), ControlEnded> {
+		let Some(peer_id) = self.peers.take_expired(std::time::Instant::now()) else {
+			return Ok(());
+		};
+		tracing::info!(
+			%peer_id,
+			timeout_secs = self.stream_timeout.as_secs(),
+			"Control peer sent no ping within the stream timeout; detaching it and retaining the session for resume"
+		);
+		// Graceful, so a client that was merely suspended learns the stream
+		// detached; its eventual disconnect event is no longer attributed to
+		// anyone.
+		if let Some(peer) = self.host.peer_mut(peer_id) {
+			peer.disconnect(0);
+		}
+		self.detach_client().await
+	}
+
+	/// Tell the client the session ended before closing the connection.
+	async fn close(mut self) {
+		self.presence_tx.send_modify(|presence| presence.attached = false);
+		if let Some(browser) = self.browser.take() {
+			browser
+				.endpoint
+				.send_event(BrowserEvent::Ended("The session ended.".to_string()));
+		}
+		// NVST_DISCONN_SERVER_TERMINATED_CLOSED (0x80030023) is recognized by the
+		// client as a graceful shutdown so it does not display an error.
+		self.send_to_client(&build_termination_payload(0x80030023), "termination");
+		let _ = self.host.flush().await;
+		// Explicitly drop the ENet host before the delay shutdown token
+		// to ensure the socket is released before wait_shutdown_complete
+		// returns. Without this, the next session's control stream may
+		// fail to bind to the same port.
+		drop(self.host);
+	}
+}

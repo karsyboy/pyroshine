@@ -1,8 +1,21 @@
 //! Real loopback HTTPS requests through the normal TLS and Webserver handlers.
+use super::config::WebserverConfig;
+use super::server::WebLimits;
 use super::*;
+use crate::clients::ClientManager;
+use crate::session::manager::SessionManager;
+use crate::session::manager::SessionManagerConfig;
+use crate::tls::TlsAcceptor;
+use async_shutdown::ShutdownManager;
+use hyper::service::service_fn;
+use hyper_util::rt::tokio::TokioIo;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use sha2::Digest;
+use sha2::Sha256;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 async fn request(
 	server: Webserver,
@@ -28,7 +41,20 @@ async fn request(
 					service_fn(move |req| {
 						let server = server.clone();
 						let fingerprint = fingerprint.clone();
-						async move { server.serve(req, Some(address), peer, None, true, fingerprint).await }
+						async move {
+							server
+								.serve(
+									req,
+									Caller {
+										address: peer,
+										local_address: Some(address),
+										mac_address: None,
+										https: true,
+										fingerprint,
+									},
+								)
+								.await
+						}
 					}),
 				)
 				.await
@@ -39,7 +65,20 @@ async fn request(
 					TokioIo::new(socket),
 					service_fn(move |req| {
 						let server = server.clone();
-						async move { server.serve(req, Some(address), peer, None, false, None).await }
+						async move {
+							server
+								.serve(
+									req,
+									Caller {
+										address: peer,
+										local_address: Some(address),
+										mac_address: None,
+										https: false,
+										fingerprint: None,
+									},
+								)
+								.await
+						}
 					}),
 				)
 				.await
@@ -91,16 +130,11 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 		.with_no_client_auth();
 	let shutdown = ShutdownManager::new();
 	let session_manager = SessionManager::new(
-		Default::default(),
-		Default::default(),
-		Default::default(),
-		Default::default(),
-		Default::default(),
-		"127.0.0.1".into(),
-		30,
-		false,
-		Default::default(),
-		Default::default(),
+		SessionManagerConfig {
+			address: "127.0.0.1".into(),
+			inhibit_sleep: false,
+			..Default::default()
+		},
 		shutdown.clone(),
 	)
 	.unwrap();
@@ -211,19 +245,15 @@ impl Fixture {
 			.with_no_client_auth();
 		let shutdown = ShutdownManager::new();
 		let session_manager = SessionManager::new(
-			Default::default(),
-			Default::default(),
-			crate::session::stream::video::VideoStreamConfig {
-				port: video_port,
+			SessionManagerConfig {
+				address: "127.0.0.1".into(),
+				inhibit_sleep: false,
+				video: crate::session::stream::video::VideoStreamConfig {
+					port: video_port,
+					..Default::default()
+				},
 				..Default::default()
 			},
-			Default::default(),
-			Default::default(),
-			"127.0.0.1".into(),
-			30,
-			false,
-			Default::default(),
-			Default::default(),
 			shutdown.clone(),
 		)
 		.unwrap();

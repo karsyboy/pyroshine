@@ -532,7 +532,7 @@ fn negotiate(
 				NegotiatedVideoFormat::sdr(codec, chroma, BitDepth::Eight, ColorRange::Limited)
 			}
 		})
-		.find(|format| crate::healthcheck::supports_video_format(management.supported_codecs, *format))
+		.find(|format| crate::healthcheck::supports_video_format(management.host.supported_codecs, *format))
 		.ok_or_else(|| {
 			format!(
 				"This computer encodes no {}codec that this browser decodes.",
@@ -664,7 +664,7 @@ async fn run(
 						skip_until_key_frame = true;
 						let _ = link.commands.try_send(BrowserCommand::RequestKeyFrame);
 					},
-					Err(()) => break,
+					Err(ConnectionLost) => break,
 				}
 			},
 			packet = link.audio.recv() => {
@@ -740,6 +740,10 @@ async fn run(
 	connection.close(0u32.into(), b"");
 }
 
+/// The browser is gone, or its path cannot carry the stream.
+#[derive(Debug)]
+struct ConnectionLost;
+
 /// Send one frame as datagrams. Waits while the send queue is long; the frame keeps its encoder
 /// credit meanwhile, so capture admission drops captures instead. Returns false when the frame was
 /// dropped, and an error when the connection is gone.
@@ -749,10 +753,10 @@ async fn send_frame(
 	average_frame: usize,
 	webtransport: &WebTransport,
 	fec: &mut Fec,
-) -> Result<bool, ()> {
-	let max_datagram = connection.max_datagram_size().ok_or(())?;
+) -> Result<bool, ConnectionLost> {
+	let max_datagram = connection.max_datagram_size().ok_or(ConnectionLost)?;
 	if max_datagram <= VIDEO_HEADER {
-		return Err(());
+		return Err(ConnectionLost);
 	}
 	let flags = u8::from(frame.key_frame) | (u8::from(frame.recovery) << 1);
 	let timestamp = webtransport.micros(frame.captured_at);
@@ -793,7 +797,7 @@ async fn send_frame(
 			Ok(()) => {},
 			// The path's datagram size shrank since the shards were cut: the next frame fits.
 			Err(SendDatagramError::TooLarge) => return Ok(false),
-			Err(_) => return Err(()),
+			Err(_) => return Err(ConnectionLost),
 		}
 	}
 	Ok(true)
@@ -968,17 +972,18 @@ async fn read_message(recv: &mut RecvStream) -> Option<(u8, Vec<u8>)> {
 	Some((kind, message))
 }
 
-async fn write_message(send: &mut SendStream, kind: u8, payload: &[u8]) -> Result<(), ()> {
+async fn write_message(send: &mut SendStream, kind: u8, payload: &[u8]) -> Result<(), ConnectionLost> {
 	let mut message = Vec::with_capacity(5 + payload.len());
 	message.extend_from_slice(&(payload.len() as u32 + 1).to_le_bytes());
 	message.push(kind);
 	message.extend_from_slice(payload);
-	send.write_all(&message).await.map_err(|_| ())
+	send.write_all(&message).await.map_err(|_| ConnectionLost)
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::management::HostCapabilities;
 
 	fn webtransport() -> WebTransport {
 		WebTransport {
@@ -1130,17 +1135,22 @@ mod tests {
 			ServerFacts {
 				version: "test".into(),
 				config_path,
-				supported_codecs: crate::healthcheck::CODEC_H264,
+				host: HostCapabilities {
+					supported_codecs: crate::healthcheck::CODEC_H264,
+					dma_buf: true,
+					gpu_name: "Test GPU".into(),
+					..Default::default()
+				},
 				hdr_advertised: false,
-				dma_buf: true,
-				gpu_name: "Test GPU".into(),
 				health: None,
 			},
 			&config,
-			Library::fixed(&config.applications),
-			SessionManager::for_test(shutdown.clone()),
-			ClientManager::isolated(directory.path().join("state.toml")),
-			Arc::new(Auth::open(directory.path().join("management.json"))),
+			crate::management::Services {
+				library: Library::fixed(&config.applications),
+				sessions: SessionManager::for_test(shutdown.clone()),
+				clients: ClientManager::isolated(directory.path().join("state.toml")),
+				auth: Arc::new(Auth::open(directory.path().join("management.json"))),
+			},
 			None,
 			shutdown.clone(),
 		);

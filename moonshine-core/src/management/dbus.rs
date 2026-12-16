@@ -16,8 +16,9 @@ use tokio::sync::broadcast;
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
 
+use super::Management;
 use super::hub::EventKind;
-use super::{Management, json};
+use super::observers::json;
 
 /// Recorded in the log as who asked for an operation.
 const ACTOR: &str = "dbus";

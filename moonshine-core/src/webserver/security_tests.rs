@@ -1,12 +1,47 @@
 //! Pairing approval authority and network ingress regressions (SEC-001,
 //! STAB-005), driven through the normal HTTP handlers.
+use super::authorization::authorize_operator_request;
+use super::config::WebserverConfig;
+use super::parameters::launch_client_metadata;
+use super::replacement::REPLACEMENT_CONFIRMATION;
+use super::replacement::REPLACEMENT_CONFIRMATION_WINDOW;
+use super::replacement::ReplacementConfirmations;
+use super::server::MAX_HTTP_CONNECTIONS;
+use super::server::WebLimits;
+use super::server::operator_listen_address;
+use super::server_info::APP_SOURCES_VERSION;
+use super::server_info::CONDITIONAL_CANCEL_VERSION;
 use super::*;
+use crate::ShutdownReason;
+use crate::clients::ClientManager;
 use crate::clients::{aes_decrypt_ecb, aes_encrypt_ecb, create_key, extract_certificate_signature, sign};
+use crate::ingress::Ingress;
 use crate::rtsp::{RtspLimits, RtspServer};
+use crate::session::LaunchMetadata;
+use crate::session::SessionContext;
+use crate::session::SessionKeyData;
+use crate::session::SessionKeys;
+use crate::session::ids::SessionEpoch;
+use crate::session::manager::SessionManager;
+use crate::session::stream::audio::AudioChannels;
+use crate::tls::TlsAcceptor;
+use async_shutdown::ShutdownManager;
+use http_body_util::Full;
+use hyper::Response;
+use hyper::body::Bytes;
+use hyper::header;
+use hyper_util::rt::tokio::TokioIo;
 use rustls::pki_types::ServerName;
+use sha2::Digest;
+use sha2::Sha256;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 const HTTP_PORT: u16 = 47989;
 const REMOTE: &str = "192.168.1.50:50000";
@@ -69,11 +104,7 @@ async fn http(server: &Webserver, peer: &str, request: String) -> (u16, String) 
 		server
 			.serve_http(
 				TokioIo::new(serving),
-				local,
-				peer,
-				None,
-				false,
-				None,
+				caller(peer, local, false),
 				crate::ingress::ConnectionActivity::untracked(),
 			)
 			.await;
@@ -217,6 +248,17 @@ impl PairingClient {
 		pairing_secret.extend(sign(&client_secret, &self.key_pem).unwrap());
 		let (status, _) = pair(format!("clientpairingsecret={}", hex::encode(pairing_secret))).await;
 		status == 200
+	}
+}
+
+/// A caller without a TLS certificate.
+fn caller(address: SocketAddr, local_address: Option<SocketAddr>, https: bool) -> Caller {
+	Caller {
+		address,
+		local_address,
+		mac_address: None,
+		https,
+		fingerprint: None,
 	}
 }
 
@@ -798,7 +840,9 @@ async fn rtsp_encryption_policy_matches_corever_at_http_boundary() {
 		server.encryption_policy = EncryptionPolicy::new(0, mode);
 		let params = launch_params(&[("corever", corever)]);
 		assert_eq!(
-			server.rtsp_encryption(&params, peer).map_err(|(code, _)| code),
+			server
+				.rtsp_encryption(&params, peer)
+				.map_err(|rejection| rejection.status),
 			expected
 		);
 	}
@@ -981,11 +1025,15 @@ async fn malformed_resume_from_another_client_preserves_reported_address() {
 fn client_vrr_request_is_read_per_request() {
 	for (value, expected) in [(None, false), (Some("0"), false), (Some("1"), true), (Some("2"), true)] {
 		let mut params = launch_params(&[("clientVrrRequested", value)]);
-		assert_eq!(super::client_vrr_requested(&mut params), Ok(expected), "{value:?}");
+		assert_eq!(
+			super::parameters::client_vrr_requested(&mut params),
+			Ok(expected),
+			"{value:?}"
+		);
 		assert!(!params.contains_key("clientVrrRequested"), "consumed");
 	}
 	let mut params = launch_params(&[("clientVrrRequested", Some("true"))]);
-	assert!(super::client_vrr_requested(&mut params).is_err());
+	assert!(super::parameters::client_vrr_requested(&mut params).is_err());
 }
 
 #[test]
@@ -1159,7 +1207,7 @@ async fn malformed_launch_and_resume_values_change_nothing() {
 		assert!(resume.contains("Failed to update session keys"), "{resume}");
 	}
 
-	assert!(server.session_manager.get_session_context().await.unwrap().is_none());
+	assert!(server.session_manager.get_session_context().await.is_none());
 	assert_eq!(
 		server.session_manager.authorize_stream(peer.ip()).await,
 		Some(grant),
@@ -1448,7 +1496,7 @@ async fn catalog_refresh_during_an_active_stream_leaves_it_untouched() {
 
 	// Clients are still told the game they launched is running.
 	let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
-	let info = body_text(server.server_info(None, peer, None, false, None).await).await;
+	let info = body_text(server.server_info(&caller(peer, None, false)).await).await;
 	assert!(
 		info.contains(&format!("<currentgame>{}</currentgame>", entry.id)),
 		"{info}"
@@ -1457,7 +1505,7 @@ async fn catalog_refresh_during_an_active_stream_leaves_it_untouched() {
 	// Pair status comes from a paired client certificate, never from the
 	// shared `uniqueid` Moonlight clients send.
 	assert!(info.contains("<PairStatus>0</PairStatus>"), "{info}");
-	let https_info = body_text(server.server_info(None, peer, None, true, None).await).await;
+	let https_info = body_text(server.server_info(&caller(peer, None, true)).await).await;
 	assert!(https_info.contains("<PairStatus>0</PairStatus>"), "{https_info}");
 
 	server.session_manager.stop_session().await.unwrap();
@@ -1482,7 +1530,7 @@ async fn serverinfo_advertises_integration_versions() {
 /// reports about it, and only while a Steam game's session is live.
 #[tokio::test]
 async fn serverinfo_reports_steam_game_state_with_the_running_game() {
-	use moonshine_management::dto::{SteamGameDetails, SteamGameState};
+	use crate::session::steam_game::{SteamGame, SteamGameState};
 	let Fixture { server, .. } = fixture(true, WebLimits::default());
 	let (_, idle) = http(&server, REMOTE, get("/serverinfo", "192.168.1.10")).await;
 	assert!(!idle.contains("PyroshineGameState"), "{idle}");
@@ -1522,10 +1570,10 @@ async fn serverinfo_reports_steam_game_state_with_the_running_game() {
 		(SteamGameState::Updating, "updating"),
 		(SteamGameState::Running, "running"),
 	] {
-		steam.send_replace(Some(SteamGameDetails {
+		steam.send_replace(Some(SteamGame {
 			app_id: 892970,
 			state,
-			since_ms: 1,
+			since: std::time::SystemTime::UNIX_EPOCH,
 		}));
 		let (_, body) = http(&server, REMOTE, get("/serverinfo", "192.168.1.10")).await;
 		assert_eq!(xml_value(&body, "PyroshineGameState"), text);
@@ -1645,20 +1693,23 @@ async fn live_bitrate_requires_a_paired_caller_and_its_own_stream() {
 fn launch_replacement_needs_a_matching_repeat_within_the_window() {
 	let start = Instant::now();
 	let mut confirmations = ReplacementConfirmations::default();
-	assert!(!confirmations.arm_or_confirm("a", 1, 10, start));
+	assert!(!confirmations.arm_or_confirm("a", SessionEpoch::new(1), 10, start));
 	// Another client, application or session does not confirm it.
-	assert!(!confirmations.arm_or_confirm("b", 1, 10, start));
-	assert!(!confirmations.arm_or_confirm("a", 1, 11, start), "re-armed for 11");
+	assert!(!confirmations.arm_or_confirm("b", SessionEpoch::new(1), 10, start));
 	assert!(
-		!confirmations.arm_or_confirm("a", 2, 11, start),
+		!confirmations.arm_or_confirm("a", SessionEpoch::new(1), 11, start),
+		"re-armed for 11"
+	);
+	assert!(
+		!confirmations.arm_or_confirm("a", SessionEpoch::new(2), 11, start),
 		"re-armed for session 2"
 	);
-	assert!(confirmations.arm_or_confirm("a", 2, 11, start + Duration::from_secs(59)));
+	assert!(confirmations.arm_or_confirm("a", SessionEpoch::new(2), 11, start + Duration::from_secs(59)));
 	// Consumed: a third request prompts again.
-	assert!(!confirmations.arm_or_confirm("a", 2, 11, start + Duration::from_secs(59)));
+	assert!(!confirmations.arm_or_confirm("a", SessionEpoch::new(2), 11, start + Duration::from_secs(59)));
 	// Expired: a repeat at the window's end prompts again.
-	assert!(!confirmations.arm_or_confirm("c", 1, 10, start));
-	assert!(!confirmations.arm_or_confirm("c", 1, 10, start + REPLACEMENT_CONFIRMATION_WINDOW));
+	assert!(!confirmations.arm_or_confirm("c", SessionEpoch::new(1), 10, start));
+	assert!(!confirmations.arm_or_confirm("c", SessionEpoch::new(1), 10, start + REPLACEMENT_CONFIRMATION_WINDOW));
 	assert_eq!(
 		REPLACEMENT_CONFIRMATION,
 		"An app is already running. Launch this app again within 60 seconds to confirm that you want to close it."

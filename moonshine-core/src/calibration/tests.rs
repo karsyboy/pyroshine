@@ -103,7 +103,7 @@ async fn probe_encryption_prefix_follows_the_peer_policy() {
 			.unwrap();
 		assert_eq!(
 			Some(reply.plan.shard_bytes),
-			crate::session::stream::video::wire_shard_size(reply.packet_size, video_encryption)
+			crate::session::stream::video::transport::wire_shard_size(reply.packet_size, video_encryption)
 		);
 		shards.push(reply.plan.shard_bytes);
 	}

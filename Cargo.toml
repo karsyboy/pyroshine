@@ -28,6 +28,7 @@ moonshine-core = { path = "moonshine-core" }
 moonshine-management = { path = "moonshine-management" }
 serde = "1.0.229"
 serde_json = "1.0.154"
+thiserror = "2.0.21"
 tokio = { version = "1.53.2", features = ["rt-multi-thread", "signal", "sync", "macros", "time", "process", "io-std", "io-util"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

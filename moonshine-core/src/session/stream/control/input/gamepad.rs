@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use strum_macros::FromRepr;
 
+use super::error::{InputError, payload};
 use super::ownership::FeedbackRoute;
 use super::virtual_pad::{self, Feedback, ProfileKind, TouchPoint, VirtualPad};
 use crate::session::stream::control::{
@@ -168,21 +169,8 @@ pub(crate) struct GamepadInfo {
 }
 
 impl GamepadInfo {
-	pub fn from_bytes(buffer: &[u8]) -> Result<Self, ()> {
-		const EXPECTED_SIZE: usize =
-			std::mem::size_of::<u8>()    // index
-			+ std::mem::size_of::<u8>()  // kind
-			+ std::mem::size_of::<u16>() // capabilities
-			+ std::mem::size_of::<u32>() // supported_buttons
-		;
-
-		if buffer.len() < EXPECTED_SIZE {
-			tracing::warn!(
-				"Expected at least {EXPECTED_SIZE} bytes for GamepadInfo, got {} bytes.",
-				buffer.len()
-			);
-			return Err(());
-		}
+	pub fn from_bytes(buffer: &[u8]) -> Result<Self, InputError> {
+		let buffer: &[u8; 8] = payload("a gamepad arrival", buffer)?;
 
 		Ok(Self {
 			index: buffer[0],
@@ -286,24 +274,8 @@ pub(crate) struct GamepadTouch {
 }
 
 impl GamepadTouch {
-	pub fn from_bytes(buffer: &[u8]) -> Result<Self, ()> {
-		const EXPECTED_SIZE: usize =
-			std::mem::size_of::<u8>()    // index
-			+ std::mem::size_of::<u8>()  // event_type
-			+ std::mem::size_of::<u16>() // zero
-			+ std::mem::size_of::<u32>() // pointer_id
-			+ std::mem::size_of::<f32>() // x
-			+ std::mem::size_of::<f32>() // y
-			+ std::mem::size_of::<f32>() // pressure
-		;
-
-		if buffer.len() < EXPECTED_SIZE {
-			tracing::warn!(
-				"Expected at least {EXPECTED_SIZE} bytes for GamepadTouch, got {} bytes.",
-				buffer.len()
-			);
-			return Err(());
-		}
+	pub fn from_bytes(buffer: &[u8]) -> Result<Self, InputError> {
+		let buffer: &[u8; 20] = payload("a gamepad touch", buffer)?;
 
 		// Cancellation ignores coordinates/pressure by protocol contract. A
 		// non-finite unused coordinate must not prevent releasing a contact.
@@ -325,8 +297,7 @@ impl GamepadTouch {
 		};
 		// `clamp` keeps NaN, which would otherwise reach the touchpad conversion.
 		if !x.is_finite() || !y.is_finite() || !pressure.is_finite() {
-			tracing::warn!(?x, ?y, ?pressure, "Ignoring gamepad touch with non-finite values");
-			return Err(());
+			return Err(InputError::NotFinite("a gamepad touch"));
 		}
 
 		Ok(Self {
@@ -353,31 +324,8 @@ pub(crate) struct GamepadUpdate {
 }
 
 impl GamepadUpdate {
-	pub fn from_bytes(buffer: &[u8]) -> Result<Self, ()> {
-		const EXPECTED_SIZE: usize =
-			std::mem::size_of::<u16>()   // header
-			+ std::mem::size_of::<u16>() // index
-			+ std::mem::size_of::<u16>() // active gamepad mask
-			+ std::mem::size_of::<u16>() // mid B
-			+ std::mem::size_of::<u16>() // button flags
-			+ std::mem::size_of::<u8>()  // left trigger
-			+ std::mem::size_of::<u8>()  // right trigger
-			+ std::mem::size_of::<i16>() // left stick x
-			+ std::mem::size_of::<i16>() // left stick y
-			+ std::mem::size_of::<i16>() // right stick x
-			+ std::mem::size_of::<i16>() // right stick y
-			+ std::mem::size_of::<i16>() // tail a
-			+ std::mem::size_of::<i16>() // button flags 2
-			+ std::mem::size_of::<i16>() // tail b
-		;
-
-		if buffer.len() < EXPECTED_SIZE {
-			tracing::warn!(
-				"Expected at least {EXPECTED_SIZE} bytes for GamepadUpdate, got {} bytes.",
-				buffer.len()
-			);
-			return Err(());
-		}
+	pub fn from_bytes(buffer: &[u8]) -> Result<Self, InputError> {
+		let buffer: &[u8; 26] = payload("a gamepad update", buffer)?;
 
 		Ok(Self {
 			index: u16::from_le_bytes(buffer[2..4].try_into().unwrap()),
@@ -423,32 +371,19 @@ pub(crate) struct GamepadMotion {
 }
 
 impl GamepadMotion {
-	pub fn from_bytes(buffer: &[u8]) -> Result<Self, ()> {
-		const EXPECTED_SIZE: usize =
-			std::mem::size_of::<u8>() // index
-			+ std::mem::size_of::<u8>() // motion type
-			+ std::mem::size_of::<u16>() // alignment/reserved
-			+ std::mem::size_of::<f32>() // x
-			+ std::mem::size_of::<f32>() // y
-			+ std::mem::size_of::<f32>() // z
-		;
-
-		if buffer.len() < EXPECTED_SIZE {
-			tracing::warn!(
-				"Expected at least {EXPECTED_SIZE} bytes for GamepadMotion, got {} bytes.",
-				buffer.len()
-			);
-			return Err(());
-		}
+	pub fn from_bytes(buffer: &[u8]) -> Result<Self, InputError> {
+		let buffer: &[u8; 16] = payload("a gamepad motion", buffer)?;
 
 		Ok(Self {
 			index: buffer[0],
 			motion_type: match buffer[1] {
 				1 => MotionType::Acceleration,
 				2 => MotionType::Gyroscope,
-				_ => {
-					tracing::warn!("Unknown gamepad motion type: {}", buffer[1]);
-					return Err(());
+				value => {
+					return Err(InputError::Unknown {
+						what: "gamepad motion type",
+						value: value.into(),
+					});
 				},
 			},
 			// zero: u16::from_le_bytes(buffer[2..4].try_into().unwrap()),
@@ -461,11 +396,10 @@ impl GamepadMotion {
 
 /// Motion samples become the virtual pad's integer sensor values; reject NaN/infinity
 /// instead of relying on float-to-integer saturation.
-fn finite_motion(bytes: [u8; 4]) -> Result<f32, ()> {
+fn finite_motion(bytes: [u8; 4]) -> Result<f32, InputError> {
 	let value = f32::from_le_bytes(bytes);
 	if !value.is_finite() {
-		tracing::warn!(?value, "Ignoring gamepad motion with a non-finite value");
-		return Err(());
+		return Err(InputError::NotFinite("a gamepad motion"));
 	}
 	Ok(value)
 }
@@ -490,26 +424,15 @@ pub(crate) struct GamepadBattery {
 }
 
 impl GamepadBattery {
-	pub fn from_bytes(buffer: &[u8]) -> Result<Self, ()> {
-		const EXPECTED_SIZE: usize =
-			std::mem::size_of::<u8>() // index
-			+ std::mem::size_of::<u8>() // battery state
-			+ std::mem::size_of::<u8>() // battery percentage
-			+ std::mem::size_of::<u8>() // padding
-		;
-
-		if buffer.len() < EXPECTED_SIZE {
-			tracing::warn!(
-				"Expected at least {EXPECTED_SIZE} bytes for GamepadBattery, got {} bytes.",
-				buffer.len()
-			);
-			return Err(());
-		}
+	pub fn from_bytes(buffer: &[u8]) -> Result<Self, InputError> {
+		let buffer: &[u8; 4] = payload("a gamepad battery", buffer)?;
 
 		Ok(Self {
 			index: buffer[0],
-			battery_state: BatteryState::from_repr(buffer[1])
-				.ok_or_else(|| tracing::warn!("Unknown battery state: {}", buffer[1]))?,
+			battery_state: BatteryState::from_repr(buffer[1]).ok_or(InputError::Unknown {
+				what: "battery state",
+				value: buffer[1].into(),
+			})?,
 			battery_percentage: buffer[2],
 		})
 	}
@@ -587,7 +510,7 @@ impl Gamepad {
 		route: FeedbackRoute,
 		kind: ProfileKind,
 		device_tag: Option<&str>,
-	) -> Result<Self, ()> {
+	) -> std::io::Result<Self> {
 		let mac = [0x00, 0x11, 0x22, 0x33, info.index, 0x00];
 		let address = mac.map(|b| format!("{b:02x}")).join(":");
 		let phys = match device_tag {
@@ -609,8 +532,7 @@ impl Gamepad {
 			// Never blocks: the route coalesces what the owner has no room for.
 			route.deliver(feedback_command(id, feedback));
 		};
-		let pad = VirtualPad::new(kind, &name, &phys, mac, on_feedback)
-			.map_err(|e| tracing::warn!("Failed to create gamepad: {e}"))?;
+		let pad = VirtualPad::new(kind, &name, &phys, mac, on_feedback)?;
 		tracing::info!(
 			index = info.index,
 			client_kind = ?info.kind,

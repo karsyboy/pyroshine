@@ -1,155 +1,25 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
-use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
-use crate::sandbox::{ExitOutcome, LaunchError, LaunchSpec, SandboxConfig, SandboxedApplication};
+use crate::sandbox::{LaunchError, LaunchSpec, SandboxConfig, SandboxedApplication};
 
-pub fn default_launch_timeout() -> u64 {
-	2
-}
-
-/// What a session of an application entry streams.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionMode {
-	/// Game Mode: the application in Pyroshine's own isolated compositor.
-	#[default]
-	Game,
-	/// Desktop Mode: the user's running desktop; no application is launched.
-	Desktop,
-}
-
-impl SessionMode {
-	pub fn is_game(&self) -> bool {
-		*self == Self::Game
-	}
-
-	pub fn as_str(self) -> &'static str {
-		match self {
-			Self::Game => "game",
-			Self::Desktop => "desktop",
-		}
-	}
-}
-
-/// One host preparation operation and its optional rollback, as argument vectors.
-/// Empty vectors are no-ops; an empty Do still registers its Undo.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PrepCommand {
-	#[serde(default, rename = "do")]
-	pub do_command: Vec<String>,
-	#[serde(default)]
-	pub undo: Vec<String>,
-}
-
-/// Configuration for a single application that can be launched in a session.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ApplicationConfig {
-	/// Title of the application.
-	pub title: String,
-
-	/// `game` (default) launches `command` in the isolated compositor;
-	/// `desktop` streams the running desktop and ignores `command`.
-	#[serde(default, skip_serializing_if = "SessionMode::is_game")]
-	pub mode: SessionMode,
-
-	/// Path to a boxart image.
-	pub boxart: Option<PathBuf>,
-
-	/// The command to run.
-	pub command: Vec<String>,
-
-	/// The directory to start the application in. `~` and environment
-	/// variables are expanded; the result has to be an absolute path to an
-	/// existing directory. If not set, the application starts in the home
-	/// directory. The pre and post commands run there too.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub working_directory: Option<PathBuf>,
-
-	/// Optional scale advertised by the compositor for this application's output.
-	/// The stream resolution remains the physical framebuffer size.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub output_scale: Option<f64>,
-
-	/// Commands to run before launching the application.
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub pre_command: Vec<Vec<String>>,
-
-	/// Commands to run after the streaming session ends.
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub post_command: Vec<Vec<String>>,
-
-	/// Paired preparation and rollback commands. Do follows the legacy pre list;
-	/// Undo of completed pairs precedes the legacy post list, in reverse order.
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub prep_command: Vec<PrepCommand>,
-
-	/// Where the application's output goes, with systemd's `StandardOutput` names: `null` (the
-	/// default), `journal`, `inherit` (Pyroshine's own output), `file:<path>`, `append:<path>`
-	/// or `truncate:<path>`. The pre and post commands write there too.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub stdout: Option<String>,
-
-	/// Where the application's error output goes, with the same values as `stdout`.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub stderr: Option<String>,
-
-	/// Seconds after the launch in which an exit counts as a failed launch.
-	#[serde(default = "default_launch_timeout")]
-	pub launch_timeout_secs: u64,
-
-	/// Overrides of `[frame_limit]` (`frame_limit_mode`, `frame_limit_fps`,
-	/// `frame_limit_method`).
-	#[serde(flatten)]
-	pub frame_limit: crate::session::frame_limit::FrameLimitOverride,
-
-	/// Extra environment variables for the application. They override the
-	/// variables Pyroshine sets, such as `DISPLAY`.
-	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-	pub env: BTreeMap<String, String>,
-
-	/// A profile: the application runs with a home folder of its own
-	/// (`~/.local/share/moonshine/profiles/<name>`) and a private `/tmp`, so for example Steam
-	/// in the stream can use another account than Steam on the desktop.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub profile: Option<String>,
-
-	/// Whether the application also gets the computer's own controllers, besides the stream's
-	/// gamepads. Off by default.
-	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
-	pub host_gamepads: bool,
-}
-
-impl Default for ApplicationConfig {
-	fn default() -> Self {
-		Self {
-			title: String::new(),
-			mode: SessionMode::Game,
-			boxart: None,
-			command: Vec::new(),
-			working_directory: None,
-			output_scale: None,
-			pre_command: Vec::new(),
-			post_command: Vec::new(),
-			prep_command: Vec::new(),
-			stdout: None,
-			stderr: None,
-			launch_timeout_secs: default_launch_timeout(),
-			frame_limit: Default::default(),
-			env: BTreeMap::new(),
-			profile: None,
-			host_gamepads: false,
-		}
-	}
-}
-
-use crate::session::failure::{SessionFailure, StopCause, StopCauseSlot};
+use crate::session::failure::{SessionFailure, StopCauseSlot};
 use crate::session::manager::SessionShutdownReason;
+
+mod config;
+mod environment;
+mod exit;
+
+use self::config::check_commands;
+pub(crate) use self::config::validate_prep_commands;
+pub use self::config::{ApplicationConfig, PrepCommand, SessionMode, default_launch_timeout, validate_environment};
+pub(crate) use self::environment::make_envs;
+use self::environment::{base_environment, env_value, frame_limit_environment};
+use self::exit::{ExitReport, ExitStatus, output_hint, spawn_exit_monitor};
 
 /// Upper bound of [`stop_application_unit`]. The session manager's teardown allows exactly this
 /// long.
@@ -323,102 +193,6 @@ impl Drop for Application {
 	}
 }
 
-/// The last value of `key` in `KEY=value` entries: a later entry wins.
-fn env_value<'a>(envs: &'a [String], key: &str) -> Option<&'a str> {
-	envs.iter()
-		.rev()
-		.find_map(|entry| entry.strip_prefix(key)?.strip_prefix('='))
-		.filter(|value| !value.is_empty())
-}
-
-/// Find `program` as the launch would: a path as it is, a name in `path` (`PATH`).
-fn resolve_program(program: &str, path: Option<&str>) -> Result<PathBuf, which::Error> {
-	let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-	which::which_in(program, path.or(std::env::var("PATH").ok().as_deref()), cwd)
-}
-
-/// Check every pre and post command, in order: each must name a program that can be found.
-/// Fails on the first that is empty or cannot be resolved, naming the stage, its index and the
-/// program. Arguments are never in the error: users may keep secrets in them.
-fn check_hooks(stage: &str, commands: &[Vec<String>], path: Option<&str>) -> Result<(), String> {
-	for (index, command) in commands.iter().enumerate() {
-		let program = command
-			.first()
-			.filter(|program| !program.trim().is_empty())
-			.ok_or_else(|| format!("{stage}[{index}] is empty"))?;
-		resolve_program(program, path)
-			.map_err(|error| format!("{stage}[{index}]: executable '{program}' cannot be resolved: {error}"))?;
-	}
-	Ok(())
-}
-
-/// Validate paired hook syntax without requiring a particular host PATH at config-save time.
-pub(crate) fn validate_prep_commands(commands: &[PrepCommand], owner: &str) -> Result<(), String> {
-	for (index, pair) in commands.iter().enumerate() {
-		for (phase, argv) in [("do", &pair.do_command), ("undo", &pair.undo)] {
-			if argv.first().is_some_and(|program| program.trim().is_empty()) {
-				return Err(format!(
-					"{owner}: prep_command[{index}].{phase} needs an executable or an empty array"
-				));
-			}
-			if argv.iter().any(|arg| arg.contains('\0')) {
-				return Err(format!("{owner}: prep_command[{index}].{phase} contains a NUL"));
-			}
-		}
-	}
-	Ok(())
-}
-
-fn check_prep_commands(commands: &[PrepCommand], path: Option<&str>) -> Result<(), String> {
-	validate_prep_commands(commands, "application")?;
-	for (index, pair) in commands.iter().enumerate() {
-		for (phase, argv) in [("do", &pair.do_command), ("undo", &pair.undo)] {
-			if let Some(program) = argv.first() {
-				resolve_program(program, path).map_err(|error| {
-					format!("prep_command[{index}].{phase}: executable '{program}' cannot be resolved: {error}")
-				})?;
-			}
-		}
-	}
-	Ok(())
-}
-
-/// Check the application's commands before the launch: the hooks run on the host, and the
-/// application's program must exist. With a profile, the home folder differs in the sandbox, so
-/// the program is left to the sandbox, which reports a missing one with exit status 127.
-fn check_commands(config: &ApplicationConfig, path: Option<&str>) -> Result<(), SessionFailure> {
-	for (stage, commands) in [
-		("pre_command", &config.pre_command),
-		("post_command", &config.post_command),
-	] {
-		check_hooks(stage, commands, path).map_err(|error| {
-			tracing::error!(%error, "Application hook cannot run; not launching");
-			SessionFailure::new("application_hook_invalid", format!("Application hook {error}."))
-				.with_hint("Fix the application's pre_command/post_command in the Pyroshine configuration.")
-		})?;
-	}
-	check_prep_commands(&config.prep_command, path).map_err(|error| {
-		tracing::error!(%error, "Application prep command cannot run; not launching");
-		SessionFailure::new("application_hook_invalid", format!("Application hook {error}."))
-			.with_hint("Fix the application's prep_command in the Pyroshine configuration.")
-	})?;
-	let Some(program) = config.command.first() else {
-		return Ok(());
-	};
-	if config.profile.is_none() && resolve_program(program, path).is_err() {
-		tracing::error!("Main program '{program}' not found in PATH.");
-		return Err(SessionFailure::new(
-			"application_not_found",
-			format!("The application command '{program}' was not found."),
-		)
-		.with_hint(
-			"Install it, or use an absolute path in the application's command (commands are looked up in the \
-			 PATH of the user's systemd manager, or of the Pyroshine service).",
-		));
-	}
-	Ok(())
-}
-
 /// The session failure for a launch that did not get its application running.
 fn launch_failure(config: &ApplicationConfig, error: LaunchError, launched_at: Instant) -> SessionFailure {
 	let output = output_hint(&config.title, &config.stdout, &config.stderr);
@@ -465,33 +239,6 @@ fn launch_failure(config: &ApplicationConfig, error: LaunchError, launched_at: I
 	}
 }
 
-/// Where the operator can read the application's output, as configured by its `stdout`/`stderr`
-/// settings. The journal lines carry the application's title as their identifier.
-fn output_hint(title: &str, stdout: &Option<String>, stderr: &Option<String>) -> String {
-	let identifier: String = title.chars().filter(|c| !c.is_control()).collect();
-	let journal = format!("journalctl -t '{}' -e", identifier.replace('\'', "'\\''"));
-	for value in [stderr, stdout].into_iter().flatten() {
-		for prefix in ["file:", "append:", "truncate:"] {
-			if let Some(path) = value.strip_prefix(prefix) {
-				return format!("Its output is in {path}.");
-			}
-		}
-		if ["journal", "kmsg", "syslog"]
-			.iter()
-			.any(|prefix| value.starts_with(prefix))
-		{
-			return format!("Read its output with: {journal}");
-		}
-		if value == "inherit" {
-			return "Its output is in Pyroshine's log.".to_string();
-		}
-	}
-	format!(
-		"Its output is discarded: set stdout = \"journal\" and stderr = \"journal\" for this application, \
-		 launch it again, then read it with: {journal}"
-	)
-}
-
 /// Stop the application and await its owned host cleanup. Idempotent on success.
 pub(crate) async fn stop_application_unit(unit_name: &str) -> Result<(), crate::sandbox::StopError> {
 	tracing::info!(name = unit_name, "Stopping the application's sandbox.");
@@ -535,515 +282,6 @@ fn sandbox_pids(name: &str) -> Vec<u32> {
 	pids
 }
 
-/// Preserve the user's exported configuration where available, without letting a
-/// desktop's runtime or activation environment replace the service's. The service
-/// environment is sufficient on its own and explicitly configured values win.
-async fn base_environment() -> Vec<String> {
-	let from_manager = async {
-		let conn = crate::runtime::desktop_bus().await.ok()?;
-		// One read: no property cache, which would log a warning on buses without systemd.
-		let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(&conn)
-			.destination("org.freedesktop.systemd1")
-			.ok()?
-			.path("/org/freedesktop/systemd1")
-			.ok()?
-			.interface("org.freedesktop.systemd1.Manager")
-			.ok()?
-			.cache_properties(zbus::proxy::CacheProperties::No)
-			.build()
-			.await
-			.ok()?;
-		proxy.get_property::<Vec<String>>("Environment").await.ok()
-	};
-	let mut environment = BTreeMap::new();
-	if let Ok(Some(entries)) = tokio::time::timeout(Duration::from_secs(2), from_manager).await {
-		for entry in entries {
-			if let Some((key, value)) = entry.split_once('=') {
-				environment.insert(key.to_string(), value.to_string());
-			}
-		}
-	}
-	environment.remove("XDG_RUNTIME_DIR");
-	let user_path = environment.remove("PATH");
-	environment.extend(std::env::vars());
-	let path = application_path(
-		environment.get("PATH").map(String::as_str),
-		user_path.as_deref(),
-		dirs::home_dir().as_deref(),
-	);
-	environment.insert("PATH".into(), path);
-	application_environment(environment)
-}
-
-/// The service's explicit search order wins, followed by the user's exported
-/// paths and conventional home bin directories. Never add implicit cwd entries
-/// from empty or relative paths to an unattended service's search path.
-fn application_path(service: Option<&str>, user: Option<&str>, home: Option<&Path>) -> String {
-	let mut seen = HashSet::new();
-	let mut paths = Vec::new();
-	let mut add = |path: PathBuf| {
-		if path.is_absolute() && std::env::join_paths([&path]).is_ok() && seen.insert(path.clone()) {
-			paths.push(path);
-		}
-	};
-	for path in std::env::split_paths(service.unwrap_or("/usr/local/bin:/usr/bin:/bin")) {
-		add(path);
-	}
-	if let Some(user) = user {
-		for path in std::env::split_paths(user) {
-			add(path);
-		}
-	}
-	if let Some(home) = home.filter(|home| home.is_absolute()) {
-		for path in [home.join(".local/bin"), home.join("bin")] {
-			if path.is_dir() {
-				add(path);
-			}
-		}
-	}
-	// These paths are used by packaged games on Debian-derived distributions.
-	for path in ["/usr/local/games", "/usr/games"] {
-		if Path::new(path).is_dir() {
-			add(PathBuf::from(path));
-		}
-	}
-	if paths.is_empty() {
-		return "/usr/local/bin:/usr/bin:/bin".into();
-	}
-	std::env::join_paths(paths)
-		.unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into())
-		.to_string_lossy()
-		.into_owned()
-}
-
-/// Keep the service's configuration environment, but not inherited desktop identity,
-/// service activation descriptors or management credentials. The compositor and sandbox
-/// supply their own session endpoints. Application-specific `env` overrides still apply.
-fn application_environment(entries: impl IntoIterator<Item = (String, String)>) -> Vec<String> {
-	entries
-		.into_iter()
-		.filter(|(key, _)| {
-			!matches!(
-				key.as_str(),
-				"DBUS_SESSION_BUS_ADDRESS"
-					| "DBUS_SESSION_BUS_PID"
-					| "DBUS_SESSION_BUS_WINDOWID"
-					| "DISPLAY"
-					| "WAYLAND_DISPLAY"
-					| "WAYLAND_SOCKET"
-					| "XAUTHORITY"
-					| "SESSION_MANAGER"
-					| "XDG_SESSION_ID"
-					| "XDG_SESSION_TYPE"
-					| "XDG_SESSION_DESKTOP"
-					| "XDG_CURRENT_DESKTOP"
-					| "XDG_ACTIVATION_TOKEN"
-					| "DESKTOP_SESSION"
-					| "DESKTOP_STARTUP_ID"
-					| "PULSE_SERVER"
-					| "PULSE_RUNTIME_PATH"
-					| "PIPEWIRE_REMOTE"
-					| "PIPEWIRE_RUNTIME_DIR"
-					| "NOTIFY_SOCKET"
-					| "LISTEN_PID"
-					| "LISTEN_FDS"
-					| "LISTEN_FDNAMES"
-					| "INVOCATION_ID"
-					| "JOURNAL_STREAM"
-					| "RUNTIME_DIRECTORY"
-					| "MOONSHINE_DESKTOP_RUNTIME_DIR"
-					| "MOONSHINE_DESKTOP_BUS"
-					| "MOONSHINE_MANAGEMENT_BUS"
-					| "PYROSHINE_MANAGEMENT_BUS"
-			)
-		})
-		.map(|(key, value)| format!("{key}={value}"))
-		.collect()
-}
-
-/// Environment that applies `limit` to the application (see `session::frame_limit`). Only runs
-/// when a limit is configured.
-async fn frame_limit_environment(
-	base: &[String],
-	title: &str,
-	limit: crate::session::frame_limit::FrameLimit,
-) -> Vec<(String, String)> {
-	use crate::session::frame_limit;
-	// A limit configured in the inherited environment is the user's to keep.
-	let inherited: HashSet<String> = base
-		.iter()
-		.filter_map(|entry| entry.split_once('=').map(|(key, _)| key.to_string()))
-		.collect();
-	let mangohud = limit.method == frame_limit::FrameLimitMethod::Mangohud
-		&& tokio::task::spawn_blocking(frame_limit::mangohud_layer_installed)
-			.await
-			.unwrap_or(false);
-	let applied = frame_limit::environment(limit, &inherited, mangohud);
-	for note in &applied.notes {
-		tracing::warn!(application = title, "Frame limit: {note}");
-	}
-	match applied.method {
-		Some(method) => tracing::info!(
-			application = title,
-			fps = limit.fps,
-			?method,
-			variables = ?applied.variables,
-			"Frame limit applied to the application"
-		),
-		None => tracing::info!(application = title, "Frame limit left to the user environment"),
-	}
-	applied.variables
-}
-
-#[cfg(test)]
-#[test]
-fn application_environment_keeps_configuration_but_not_host_session_endpoints() {
-	let entries = [
-		("PATH", "/custom/bin:/usr/bin"),
-		("LANG", "it_IT.UTF-8"),
-		("DXVK_FRAME_RATE", "60"),
-		("XDG_RUNTIME_DIR", "/run/pyroshine-user"),
-		("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
-		("WAYLAND_DISPLAY", "wayland-0"),
-		("DESKTOP_SESSION", "ubuntu"),
-		("XDG_SESSION_TYPE", "x11"),
-		("PIPEWIRE_RUNTIME_DIR", "/run/user/1000"),
-		("MOONSHINE_MANAGEMENT_BUS", "unix:path=/private/bus"),
-		("NOTIFY_SOCKET", "/run/systemd/notify"),
-	];
-	let filtered = application_environment(entries.map(|(key, value)| (key.into(), value.into())));
-	assert_eq!(
-		filtered,
-		[
-			"PATH=/custom/bin:/usr/bin",
-			"LANG=it_IT.UTF-8",
-			"DXVK_FRAME_RATE=60",
-			"XDG_RUNTIME_DIR=/run/pyroshine-user",
-		]
-	);
-}
-
-#[cfg(test)]
-#[test]
-fn application_path_keeps_service_order_and_supports_headless_user_tools() {
-	let home = tempfile::tempdir().unwrap();
-	let local = home.path().join(".local/bin");
-	let bin = home.path().join("bin");
-	std::fs::create_dir_all(&local).unwrap();
-	std::fs::create_dir_all(&bin).unwrap();
-	let path = application_path(
-		Some("/opt/service:/usr/bin::relative"),
-		Some("/opt/user:/usr/bin"),
-		Some(home.path()),
-	);
-	let paths: Vec<_> = std::env::split_paths(&path).collect();
-	assert_eq!(
-		&paths[..5],
-		&[
-			PathBuf::from("/opt/service"),
-			PathBuf::from("/usr/bin"),
-			PathBuf::from("/opt/user"),
-			local.clone(),
-			bin.clone(),
-		]
-	);
-	assert!(paths.iter().all(|path| path.is_absolute()));
-	let path = application_path(Some("/usr/bin"), None, Some(home.path()));
-	let paths: Vec<_> = std::env::split_paths(&path).collect();
-	assert_eq!(&paths[..3], &[PathBuf::from("/usr/bin"), local, bin]);
-}
-
-/// File name, in the session's audio directory, that `PIPEWIRE_REMOTE` names.
-/// Nothing ever listens there (see [`make_envs`]).
-const NO_PIPEWIRE_REMOTE: &str = "no-pipewire";
-
-/// Build environment variables for the application based on the context (e.g. display, PulseAudio socket).
-pub(crate) fn make_envs(
-	context: &ApplicationContext,
-	frame_limit: &[(String, String)],
-	config_env: &BTreeMap<String, String>,
-) -> Result<Vec<String>, SessionFailure> {
-	let audio_dir = context.pulse_socket_path.parent().ok_or_else(|| {
-		tracing::error!("Failed to get parent directory of PulseAudio socket.");
-		SessionFailure::see_log("internal_error", "The audio socket path is invalid.")
-	})?;
-	// Build environment variables as "KEY=value" strings for systemd.
-	let mut envs: Vec<String> = vec![
-		format!("PULSE_SERVER=unix:{}", context.pulse_socket_path.display()),
-		format!("PULSE_RUNTIME_PATH={}", audio_dir.to_string_lossy()),
-		// The stream's audio server speaks only the PulseAudio protocol. Native
-		// PipeWire clients ignore PULSE_SERVER and would reach the user's real
-		// PipeWire through $XDG_RUNTIME_DIR, playing on the host's devices
-		// instead of the stream. SDL3 (and SDL2 through sdl2-compat) and OpenAL
-		// Soft prefer PipeWire; a remote that never exists makes them fall back
-		// to their PulseAudio backend, as PROTON_USE_PIPEWIRE does for Proton.
-		// Portal clients connect through a passed fd and are unaffected.
-		format!(
-			"PIPEWIRE_REMOTE={}",
-			audio_dir.join(NO_PIPEWIRE_REMOTE).to_string_lossy()
-		),
-		format!("DISPLAY=:{}", context.xdisplay),
-		format!("WAYLAND_DISPLAY={}", context.wayland_display),
-		// The isolated compositor is Wayland, even when XWayland is available.
-		// Applications such as input remappers use this to select their backend.
-		"XDG_SESSION_TYPE=wayland".to_string(),
-		// Force Proton to use winepulse.drv instead of winepipewire.drv,
-		// so it respects PULSE_SERVER and routes audio through Moonshine.
-		"PROTON_USE_PIPEWIRE=0".to_string(),
-	];
-
-	// Impersonate gamescope so Steam uses its external-overlay mode.
-	envs.push("XDG_CURRENT_DESKTOP=gamescope".to_string());
-	envs.push(format!("GAMESCOPE_WAYLAND_DISPLAY={}", context.wayland_display));
-	envs.push(format!("STEAM_GAME_DISPLAY_0=:{}", context.xdisplay));
-	envs.push("STEAM_GAMESCOPE_FANCY_SCALING_SUPPORT=1".to_string());
-	envs.push("STEAM_GAMESCOPE_NIS_SUPPORTED=1".to_string());
-	envs.push("STEAM_GAMESCOPE_VRR_SUPPORTED=1".to_string());
-
-	if context.hdr {
-		// DXVK's dxgi.dll gates HDR color space exposure on this env var.
-		// Without it, both DX11 (DXVK) and DX12 (vkd3d-proton via DXVK dxgi)
-		// games will not see HDR as available.
-		envs.push("DXVK_HDR=1".to_string());
-	}
-
-	for (key, value) in context.extra_env.iter().chain(config_env) {
-		if obsolete_presentation_environment(key, value) {
-			tracing::error!(
-				key,
-				"Removed presentation-layer setting; remove it from the application environment"
-			);
-			return Err(SessionFailure::new(
-				"application_environment_obsolete",
-				format!("The application environment sets {key}, a removed presentation-layer setting."),
-			)
-			.with_hint("Remove it from the application's environment."));
-		}
-	}
-	envs.extend(context.extra_env.iter().map(|(key, value)| format!("{key}={value}")));
-
-	// Only this application and its children see these.
-	envs.extend(frame_limit.iter().map(|(key, value)| format!("{key}={value}")));
-
-	// The application's own variables come last: the last assignment wins, so they override
-	// everything above.
-	envs.extend(config_env.iter().map(|(key, value)| format!("{key}={value}")));
-
-	Ok(envs)
-}
-
-// Upgrade validation only: these settings have no supported native equivalent.
-/// Check an `env` table: a launch whose environment has an invalid name or a NUL fails, so
-/// report it where the setting is entered instead.
-pub fn validate_environment(env: &BTreeMap<String, String>, owner: &str) -> Result<(), String> {
-	for (key, value) in env {
-		let mut chars = key.chars();
-		let valid_name = chars.next().is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
-			&& chars.all(|c| c == '_' || c.is_ascii_alphanumeric());
-		if !valid_name {
-			return Err(format!(
-				"env of {owner}: '{key}' is not a valid variable name (letters, digits and _, not starting with a digit)"
-			));
-		}
-		if value.contains('\0') {
-			return Err(format!("env of {owner}: the value of {key} contains a NUL character"));
-		}
-		if obsolete_presentation_environment(key, value) {
-			return Err(format!(
-				"env of {owner}: {key} is a removed presentation-layer setting; remove it"
-			));
-		}
-	}
-	Ok(())
-}
-
-fn obsolete_presentation_environment(key: &str, value: &str) -> bool {
-	key.starts_with("MOONSHINE_WSI_")
-		|| matches!(
-			key,
-			"ENABLE_MOONSHINE_WSI"
-				| "DISABLE_MOONSHINE_WSI"
-				| "MOONSHINE_WAYLAND_DISPLAY"
-				| "MOONSHINE_HDR"
-				| "MOONSHINE_LIMITER_FILE"
-		)
-		|| (key == "VK_INSTANCE_LAYERS" && value.split(':').any(|layer| layer == "VK_LAYER_MOONSHINE_wsi"))
-}
-
-/// How the application's main process ended. The sandbox's init exits with the application's
-/// status, 128 + the signal number when a signal ended it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct ExitStatus {
-	/// The exit status, when the process exited.
-	code: Option<i32>,
-	/// The signal that ended it.
-	signal: Option<i32>,
-}
-
-/// The init's own failure (see `sandbox::init`).
-const INIT_FAILED: i32 = 125;
-/// The command could not be started.
-const COMMAND_NOT_STARTED: i32 = 127;
-
-impl From<&ExitOutcome> for ExitStatus {
-	fn from(outcome: &ExitOutcome) -> Self {
-		use std::os::unix::process::ExitStatusExt;
-		let ExitOutcome::Status(status) = outcome else {
-			return Self::default();
-		};
-		match (status.code(), status.signal()) {
-			(Some(code), _) if code > 128 && code < 128 + 65 => Self {
-				code: None,
-				signal: Some(code - 128),
-			},
-			(code, signal) => Self { code, signal },
-		}
-	}
-}
-
-impl ExitStatus {
-	/// What happened to the process, completing "<title> ...".
-	fn describe(&self) -> String {
-		match (self.code, self.signal) {
-			(Some(0), _) => "exited normally".into(),
-			(Some(INIT_FAILED), _) => "could not be started in the sandbox (status 125)".into(),
-			(Some(COMMAND_NOT_STARTED), _) => "could not be started: its command was not found (status 127)".into(),
-			(Some(status), _) => format!("exited with status {status}"),
-			(None, Some(signal)) if signal_crashes(signal) => format!("crashed ({})", signal_name(signal)),
-			(None, Some(signal)) => format!("was killed by {}", signal_name(signal)),
-			(None, None) => "exited".into(),
-		}
-	}
-
-	/// The process failed rather than quitting on its own: a non-zero status or a fatal signal.
-	fn failed(&self) -> bool {
-		match (self.code, self.signal) {
-			(Some(status), _) => status != 0,
-			(None, Some(_)) => true,
-			(None, None) => false,
-		}
-	}
-
-	/// A crash rather than an exit the application chose.
-	fn crashed(&self) -> bool {
-		self.signal
-			.is_some_and(|signal| ![libc::SIGTERM, libc::SIGINT, libc::SIGHUP].contains(&signal))
-	}
-}
-
-/// Signals whose default action dumps core: a crash of the program itself.
-fn signal_crashes(signal: i32) -> bool {
-	[
-		libc::SIGQUIT,
-		libc::SIGILL,
-		libc::SIGABRT,
-		libc::SIGBUS,
-		libc::SIGFPE,
-		libc::SIGSEGV,
-	]
-	.contains(&signal)
-}
-
-fn signal_name(signal: i32) -> String {
-	let name = match signal {
-		libc::SIGHUP => "SIGHUP",
-		libc::SIGINT => "SIGINT",
-		libc::SIGQUIT => "SIGQUIT",
-		libc::SIGILL => "SIGILL",
-		libc::SIGABRT => "SIGABRT",
-		libc::SIGBUS => "SIGBUS",
-		libc::SIGFPE => "SIGFPE",
-		libc::SIGKILL => "SIGKILL",
-		libc::SIGSEGV => "SIGSEGV",
-		libc::SIGPIPE => "SIGPIPE",
-		libc::SIGTERM => "SIGTERM",
-		_ => return format!("signal {signal}"),
-	};
-	name.to_string()
-}
-
-/// An exit within this long after launch is reported as a startup failure.
-const EARLY_EXIT: Duration = Duration::from_secs(30);
-
-/// What to do about an early or failed exit. A command that quits cleanly
-/// right away usually handed off to a process that was already running (a
-/// second `steam` launch does this), so it gets no stream of its own.
-fn exit_hint(exit: &ExitStatus, output: &str) -> String {
-	if exit.failed() {
-		output.to_string()
-	} else {
-		format!(
-			"A command that exits right away often hands off to an instance that is already running, or starts \
-			 another process and returns; Pyroshine ends the session when the launched command exits. Close the \
-			 running instance, or launch a command that stays running. {output}"
-		)
-	}
-}
-
-/// What the exit monitor needs to explain an exit.
-struct ExitReport {
-	title: String,
-	/// Where the application's output can be read.
-	output: String,
-	launched_at: Instant,
-}
-
-impl ExitReport {
-	fn cause(&self, exit: &ExitStatus) -> StopCause {
-		let elapsed = self.launched_at.elapsed();
-		let early = elapsed < EARLY_EXIT;
-		let detail = format!(
-			"{} {}, {} after launch.",
-			self.title,
-			exit.describe(),
-			crate::session::failure::human_duration(elapsed)
-		);
-		let hint = (exit.failed() || early).then(|| exit_hint(exit, &self.output));
-		StopCause {
-			detail,
-			hint,
-			unexpected: exit.crashed() || (early && exit.failed()),
-			reported: false,
-		}
-	}
-}
-
-fn spawn_exit_monitor(
-	report: ExitReport,
-	sandbox: SandboxedApplication,
-	unit_name: String,
-	stop: ShutdownManager<SessionShutdownReason>,
-	cause: StopCauseSlot,
-) -> JoinHandle<()> {
-	let mut exited = sandbox.exited();
-	tokio::spawn(async move {
-		tokio::select! {
-			outcome = async {
-				// Return an owned status, not a watch read guard, before awaiting cleanup.
-				exited.wait_for(Option::is_some).await.map(|outcome| {
-					(*outcome).clone().expect("waited for an exit status")
-				})
-			} => {
-				let Ok(outcome) = outcome else {
-					tracing::warn!("Application exit monitor stopped unexpectedly.");
-					return;
-				};
-				let exit = ExitStatus::from(&outcome);
-				let exit_cause = report.cause(&exit);
-				tracing::info!(status = outcome.describe(), "{} Stopping session.", exit_cause.detail);
-				// Recorded before the stop so teardown reports it.
-				cause.record(exit_cause);
-				// A natural exit is published before host cleanup. Do not stop workers
-				// until that cleanup finishes; the manager will also join any sticky failure.
-				let _ = crate::sandbox::stop_named(&unit_name).await;
-				let _ = stop.trigger_shutdown(SessionShutdownReason::ApplicationStopped);
-			},
-			_ = stop.wait_shutdown_triggered() => {},
-		}
-		drop(sandbox);
-	})
-}
-
 /// Expand a configured working directory and check it before launch.
 ///
 /// The sandbox needs an absolute path, and fails with a bare `chdir` error when the directory
@@ -1077,6 +315,7 @@ fn resolve_working_directory(title: &str, directory: &Path) -> Result<String, Se
 
 #[cfg(test)]
 mod tests {
+
 	use super::ApplicationConfig;
 
 	fn test_context() -> super::ApplicationContext {
@@ -1104,7 +343,7 @@ mod tests {
 	/// dropped, and arguments never reach the error.
 	#[test]
 	fn unresolvable_hooks_fail_with_their_position() {
-		let error = super::check_hooks(
+		let error = super::config::check_hooks(
 			"pre_command",
 			&[
 				vec![absolute_executable()],
@@ -1123,13 +362,14 @@ mod tests {
 		);
 		assert!(!error.contains("hunter2"), "arguments are not logged: {error}");
 		for empty in [Vec::new(), vec![String::new()], vec!["  ".to_string()]] {
-			let error = super::check_hooks("post_command", &[vec![absolute_executable()], empty], None).unwrap_err();
+			let error =
+				super::config::check_hooks("post_command", &[vec![absolute_executable()], empty], None).unwrap_err();
 			assert_eq!(error, "post_command[1] is empty");
 		}
-		assert_eq!(super::check_hooks("post_command", &[], None), Ok(()));
+		assert_eq!(super::config::check_hooks("post_command", &[], None), Ok(()));
 		// The application's PATH decides.
-		assert!(super::check_hooks("pre_command", &[vec!["sh".to_string()]], Some("/nonexistent")).is_err());
-		assert!(super::check_hooks("pre_command", &[vec!["sh".to_string()]], Some("/usr/bin:/bin")).is_ok());
+		assert!(super::config::check_hooks("pre_command", &[vec!["sh".to_string()]], Some("/nonexistent")).is_err());
+		assert!(super::config::check_hooks("pre_command", &[vec!["sh".to_string()]], Some("/usr/bin:/bin")).is_ok());
 	}
 
 	#[test]
@@ -1150,7 +390,7 @@ mod tests {
 		assert!(config.prep_command[1].undo.is_empty());
 		assert_eq!(config.prep_command[0].undo[3], "");
 		assert_eq!(
-			super::check_prep_commands(&config.prep_command, Some("/usr/bin:/bin")),
+			super::config::check_prep_commands(&config.prep_command, Some("/usr/bin:/bin")),
 			Ok(())
 		);
 		assert_eq!(
@@ -1159,7 +399,7 @@ mod tests {
 		);
 		let mut invalid = config.prep_command;
 		invalid[1].undo = vec!["missing-pyroshine-test-program".into(), "secret-argument".into()];
-		let error = super::check_prep_commands(&invalid, Some("/usr/bin:/bin")).unwrap_err();
+		let error = super::config::check_prep_commands(&invalid, Some("/usr/bin:/bin")).unwrap_err();
 		assert!(error.starts_with("prep_command[1].undo:"));
 		assert!(!error.contains("secret-argument"));
 		invalid[1].undo = vec![" ".into()];
@@ -1507,7 +747,8 @@ mod tests {
 
 	#[test]
 	fn exit_status_descriptions() {
-		use super::{ExitOutcome, ExitStatus};
+		use super::ExitStatus;
+		use crate::sandbox::ExitOutcome;
 		use std::os::unix::process::ExitStatusExt;
 		let status = |raw: i32| ExitStatus::from(&ExitOutcome::Status(std::process::ExitStatus::from_raw(raw)));
 		// Raw wait statuses: an exit status in the second byte, a signal in the first.
@@ -1600,7 +841,7 @@ mod tests {
 		// (they fall back to PulseAudio) instead of the user's PipeWire.
 		assert!(env.contains(&"PULSE_SERVER=unix:/tmp/audio/socket".into()));
 		assert!(env.contains(&"PIPEWIRE_REMOTE=/tmp/audio/no-pipewire".into()));
-		assert!(env.iter().all(|e| !super::obsolete_presentation_environment(
+		assert!(env.iter().all(|e| !super::config::obsolete_presentation_environment(
 			e.split('=').next().unwrap(),
 			e.split_once('=').unwrap().1
 		)));
@@ -1620,11 +861,11 @@ mod tests {
 		let mut obsolete = context;
 		obsolete.extra_env.insert("ENABLE_MOONSHINE_WSI".into(), "1".into());
 		assert!(super::make_envs(&obsolete, &[], &Default::default()).is_err());
-		assert!(super::obsolete_presentation_environment(
+		assert!(super::config::obsolete_presentation_environment(
 			"MOONSHINE_WSI_DISABLE_BYPASS",
 			"1"
 		));
-		assert!(super::obsolete_presentation_environment(
+		assert!(super::config::obsolete_presentation_environment(
 			"VK_INSTANCE_LAYERS",
 			"VK_LAYER_MESA_device_select:VK_LAYER_MOONSHINE_wsi"
 		));

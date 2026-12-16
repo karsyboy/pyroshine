@@ -46,6 +46,7 @@ use smithay::backend::allocator::Fourcc;
 use crate::session::SessionContext;
 use crate::session::capture::input::CaptureInputEvent;
 use crate::session::compositor::{Compositor, CompositorConfig, LaunchedCompositor};
+use crate::session::error::StreamError;
 use crate::session::failure::{SessionFailure, StopCauseSlot};
 use crate::session::lifecycle::WorkerGuard;
 use crate::session::manager::SessionShutdownReason;
@@ -141,6 +142,16 @@ impl CaptureCapabilities {
 	}
 }
 
+/// A running capture as status reporting sees it.
+#[derive(Clone, Debug)]
+pub(crate) struct CaptureDetails {
+	pub render_node: PathBuf,
+	/// Whether the captured content can be HDR.
+	pub hdr: bool,
+	/// The streamed desktop; `None` in Game Mode.
+	pub desktop: Option<portal::DesktopReady>,
+}
+
 /// Where the launched application connects to present.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ApplicationDisplay {
@@ -173,7 +184,6 @@ pub(crate) enum CaptureSource {
 
 impl CaptureSource {
 	/// Create the selected backend's channels. Nothing runs until [`Self::launch`].
-	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn new(
 		backend: CaptureBackend,
 		settings: CaptureSettings,
@@ -181,7 +191,7 @@ impl CaptureSource {
 		log_stats: bool,
 		stop: ShutdownManager<SessionShutdownReason>,
 		cause: StopCauseSlot,
-		foreground_tx: tokio::sync::watch::Sender<Option<moonshine_management::dto::ForegroundApplication>>,
+		foreground_tx: tokio::sync::watch::Sender<Option<crate::session::status::ForegroundApplication>>,
 	) -> (Self, CaptureEndpoints) {
 		match backend {
 			CaptureBackend::Isolated => {
@@ -249,42 +259,17 @@ impl LiveCapture {
 		}
 	}
 
-	/// What the management interface shows about this capture.
-	pub(crate) fn details(&self) -> moonshine_management::dto::CaptureDetails {
+	/// What this capture is, for status reporting.
+	pub(crate) fn details(&self) -> CaptureDetails {
 		let capabilities = self.capabilities();
-		let mut details = moonshine_management::dto::CaptureDetails {
-			mode: "game".into(),
-			mode_label: "Game Mode".into(),
-			backend: capabilities.backend.as_str().into(),
-			render_node: capabilities.render_node.display().to_string(),
-			dynamic_range: if capabilities.hdr() { "HDR" } else { "SDR" }.into(),
-			output: None,
-			desktop: None,
-			current_desktop: None,
-			input: None,
-			consent: None,
-		};
-		if let Self::Desktop(desktop) = self {
-			let ready = desktop.ready();
-			details.mode = "desktop".into();
-			details.mode_label = "Desktop Mode".into();
-			details.output = Some(moonshine_management::dto::CapturedOutputDetails {
-				width: ready.output.width,
-				height: ready.output.height,
-				refresh_millihertz: ready.output.refresh_millihertz,
-			});
-			details.desktop = Some(ready.desktop.kind.as_str().into());
-			details.current_desktop = Some(ready.desktop.current_desktop.clone());
-			details.input = Some(ready.input.as_str().into());
-			details.consent = Some(
-				match ready.consent {
-					portal::Consent::Restored => "restored",
-					portal::Consent::Requested => "requested",
-				}
-				.into(),
-			);
+		CaptureDetails {
+			render_node: capabilities.render_node.clone(),
+			hdr: capabilities.hdr(),
+			desktop: match self {
+				Self::Isolated(_) => None,
+				Self::Desktop(desktop) => Some(desktop.ready().clone()),
+			},
 		}
-		details
 	}
 
 	/// Where a launched application presents: the isolated backend's own
@@ -310,7 +295,7 @@ impl LiveCapture {
 
 	/// Apply `mode` to the live output and return the effective HDR state.
 	/// The caller refuses the stream when that differs from the negotiated one.
-	pub(crate) async fn reconfigure(&mut self, mode: OutputMode) -> Result<bool, ()> {
+	pub(crate) async fn reconfigure(&mut self, mode: OutputMode) -> Result<bool, StreamError> {
 		match self {
 			Self::Isolated(compositor) => compositor.reconfigure(mode).await,
 			Self::Desktop(desktop) => desktop.reconfigure(mode).await,
@@ -346,7 +331,7 @@ pub(crate) fn start_capture_thread<R: Send + 'static>(
 	body: impl FnOnce(mpsc::SyncSender<R>) -> Result<(), String> + Send + 'static,
 ) -> Result<R, String> {
 	let worker =
-		WorkerGuard::register(stop, reason).map_err(|()| format!("the session stopped before the {name} started"))?;
+		WorkerGuard::register(stop, reason).map_err(|_| format!("the session stopped before the {name} started"))?;
 	let (ready_tx, ready_rx) = mpsc::sync_channel(1);
 	// Why the thread ended before readiness. The body drops its ready sender
 	// before this is sent, so a disconnected ready channel waits briefly for it.

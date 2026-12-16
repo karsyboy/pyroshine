@@ -53,14 +53,20 @@ The initial pool and resolution/HDR reconfiguration also check the actual
 exported buffers, since GBM can substitute an unrequested modifier. An
 unsupported allocation fails setup before any frames use it.
 
-The implementation is under `moonshine-core/src/session/`: event loop, state
-and protocol handlers in `compositor/{mod,state,handlers}.rs`, capture and
-eligibility in `compositor/{capture,admission,frame}.rs`, cursor in
-`compositor/cursor.rs`, focus and Steam classification in
-`compositor/{focus,x11_focus}.rs`, input injection in `compositor/input.rs`,
-native color protocols and draws in
-`compositor/{color_management,color_render}.rs`,
-and controller emulation in `stream/control/input/{gamepad,mod}.rs`.
+The implementation is under `moonshine-core/src/session/`:
+
+| Concern | Code |
+| --- | --- |
+| Event loop, GPU and renderer setup | `compositor/{mod,event_loop,graphics}.rs` |
+| Compositor state, grouped by owner, and the steps of a capture | `compositor/state.rs`, `compositor/state/`: scene, direct export, late layers, composition and export, pacing, output scaling |
+| Wayland and X11 protocol handlers, applying focus | `compositor/handlers.rs`, `compositor/handlers/` |
+| Capture eligibility | `compositor/capture.rs` |
+| Admission and the frame contract shared by every backend | `capture/{admission,frame}.rs` |
+| Cursor | `compositor/cursor.rs` |
+| Focus selection, the selected windows and Steam classification | `compositor/{focus,focus_windows,x11_focus}.rs`, `compositor/x11_focus/` |
+| Input injection | `compositor/input.rs` |
+| Native color protocols and draws | `compositor/{color_management,color_render}.rs`, `compositor/color_management/` |
+| Controller emulation | `stream/control/input/` |
 
 ## Configuration
 
@@ -131,7 +137,7 @@ distinguished from Smithay's fallback callbacks.
 
 ## Scene and input decisions
 
-`can_direct_scanout_scene()` consumes classified special-window state and cursor
+`direct_scanout_source()` consumes classified special-window state and cursor
 visibility, then checks the actual top visible source. Cursor, Steam overlays,
 notifications, external overlays, dropdowns, decorations, scaling, popup trees,
 and independently visible subsurfaces require composition. An opaque fullscreen
@@ -472,9 +478,9 @@ the scene. See [native HDR](NATIVE_PRESENTATION.md), [PyroWave ownership](PYROWA
 
 ## Foreground application reporting
 
-`focused_window` is the primary application selected by
+`FocusWindows::window` is the primary application selected by
 `pick_primary_focus_and_override` and installed by `apply_focus`. Reporting uses
-that window, independently of `input_focus_window`, `pointer_focus_window`,
+that window, independently of the `input` and `pointer` windows and of the
 overlay, notification and dropdown/override roles. The existing classification,
 Steam focus contract, candidate filtering and ranking remain authoritative.
 XDG popups are tracked separately from primary toplevel windows.
