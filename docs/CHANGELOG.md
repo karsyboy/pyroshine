@@ -14,6 +14,8 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+## [v0.25.1] - 2026-12-16
+
 ### Added
 
 - **Desktop Mode uses the desktop's own GPU and encoder.** On a host with several GPUs, Desktop Mode now captures, converts and encodes on the GPU the desktop runs on, whichever GPU Game Mode uses. It finds that GPU by itself and checks what it can encode each time a desktop stream starts. `[desktop] gpu` names the GPU where that does not work, and `[desktop] encoder` chooses Vulkan Video, VA-API or NVENC for Desktop Mode alone; both are in **Settings** under Desktop Mode. `stream.video.encoder` now applies to Game Mode only. A host with several GPUs whose desktop does not announce its GPU needs `desktop.gpu`. See [Desktop Mode](DESKTOP_MODE.md#gpu-and-codec-selection). Contributed by [@ste94pz](https://github.com/ste94pz).
