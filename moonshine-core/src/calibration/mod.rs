@@ -29,7 +29,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
-use crate::session::stream::video::{FecMode, UdpGsoSocket, VideoStreamConfig};
+use crate::session::stream::video::transport::UdpGsoSocket;
+use crate::session::stream::video::{FecMode, VideoStreamConfig};
 pub use plan::{ProbePlan, ProbeRequest, Shape};
 pub use recommend::{ClientStep, Confidence, Recommendation, Verdict};
 pub use sender::{HostRun, HostStep, Outcome};

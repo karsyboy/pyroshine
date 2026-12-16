@@ -23,10 +23,10 @@ use crate::session::capture::frame::HdrModeState;
 use crate::session::lifecycle::{StartWaiter, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
 
-use crate::session::stream::video::fec::FrameFecStatus;
-use crate::session::stream::video::{
-	FrameStats, VideoCodec, VideoPacketMessage, VideoReconfigureCommand, VideoStreamConfig, VideoStreamContext,
-};
+use crate::session::stream::video::handle::VideoReconfigureCommand;
+use crate::session::stream::video::transport::VideoPacketMessage;
+use crate::session::stream::video::transport::fec::FrameFecStatus;
+use crate::session::stream::video::{FrameStats, VideoCodec, VideoStreamConfig, VideoStreamContext};
 
 pub use backend::{EncoderBackend, EncoderPreference, EncoderTable};
 pub use convert::ConversionQueueMode;
@@ -49,7 +49,6 @@ use self::demand::{DETACHED_ENCODER_RELEASE, DemandTracker, PAUSED_WAKE_BOUND};
 pub(crate) use self::epoch::EpochActivation;
 use self::epoch::LoopExit;
 use self::error::{EncoderError, encoder_stop_cause};
-pub(in crate::session::stream::video) use self::pyrowave::PyroWaveCompletion;
 
 pub(crate) struct VideoPipeline {}
 
@@ -81,7 +80,7 @@ impl VideoPipeline {
 		let capture_context = frame_rx.context().map_err(|error| {
 			tracing::error!(%error, "Cannot start video pipeline");
 		})?;
-		let fec_pool = super::packetizer::fec_thread_pool(config.fec_threads);
+		let fec_pool = super::transport::packetizer::fec_thread_pool(config.fec_threads);
 		let inner = VideoPipelineInner {
 			rate_rx,
 			capture_context,

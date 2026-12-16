@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 use async_shutdown::ShutdownManager;
 use tokio::sync::mpsc;
 
-use super::gso_socket::{SendStats, duration_micros_u64};
-use super::{FrameStats, VideoPacketMessage};
+use super::FrameStats;
+use super::transport::gso_socket::{SendStats, duration_micros_u64};
 use crate::session::manager::SessionShutdownReason;
+use crate::session::stream::video::transport::VideoPacketMessage;
 
 const INTERVAL: Duration = Duration::from_secs(5);
 
@@ -189,7 +190,7 @@ impl EgressQueueDrops {
 	/// interface or the dump fails (logged once per interface at debug).
 	fn read(&mut self) -> Option<(String, u32)> {
 		let (name, index) = self.interface.as_ref()?;
-		match super::qdisc_stats::root_qdisc(*index) {
+		match super::transport::qdisc_stats::root_qdisc(*index) {
 			Ok(qdisc) => qdisc.map(|qdisc| (qdisc.kind, qdisc.drops)),
 			Err(error) => {
 				tracing::debug!(%error, interface = name, "Cannot read the egress qdisc statistics");

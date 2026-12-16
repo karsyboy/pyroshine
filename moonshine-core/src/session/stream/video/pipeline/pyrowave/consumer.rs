@@ -3,23 +3,14 @@
 
 use crate::session::capture::frame::CaptureOrigin;
 use crate::session::stream::video::diagnostics::PipelineWindow;
-use crate::session::stream::video::gso_socket::duration_micros_u64;
-use crate::session::stream::video::packetizer::{Packetizer, PreparedFrame};
 use crate::session::stream::video::pipeline::epoch::EpochActivation;
-use crate::session::stream::video::shard_batch::NetworkCredit;
-use crate::session::stream::video::{FrameStats, VideoPacketMessage, VideoStreamConfig, VideoStreamContext};
+use crate::session::stream::video::transport::VideoPacketMessage;
+use crate::session::stream::video::transport::gso_socket::duration_micros_u64;
+use crate::session::stream::video::transport::packetizer::{Packetizer, PreparedFrame};
+use crate::session::stream::video::transport::shard_batch::{NetworkCredit, PyroWaveCompletion};
+use crate::session::stream::video::{FrameStats, VideoStreamConfig, VideoStreamContext};
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
-
-/// A PyroWave batch's transport completion, reported back to the encode
-/// thread (live-rate application, slow-send warnings). Statistics travel
-/// separately as [`FrameStats`].
-pub(in crate::session::stream::video) struct PyroWaveCompletion {
-	pub(in crate::session::stream::video) epoch: u64,
-	pub(in crate::session::stream::video) frame_number: u32,
-	pub(in crate::session::stream::video) rate_generation: Option<u64>,
-	pub(in crate::session::stream::video) send: std::time::Duration,
-}
 
 /// Prepared PyroWave data shards handed to the packetization consumer so
 /// Reed-Solomon FEC and AES-GCM encryption overlap with the next frame's GPU
@@ -85,8 +76,8 @@ pub(super) async fn run_pyrowave_packet_consumer(
 	packet_tx: mpsc::Sender<VideoPacketMessage>,
 	stats_tx: broadcast::Sender<FrameStats>,
 	completion_tx: std::sync::mpsc::SyncSender<PyroWaveCompletion>,
-	credits_in_flight: Arc<crate::session::stream::video::shard_batch::FrameCredits>,
-	network_queue: Arc<crate::session::stream::video::shard_batch::QueueDepth>,
+	credits_in_flight: Arc<crate::session::stream::video::transport::shard_batch::FrameCredits>,
+	network_queue: Arc<crate::session::stream::video::transport::shard_batch::QueueDepth>,
 	mut packetizer: Packetizer,
 	ctx: VideoStreamContext,
 	config: VideoStreamConfig,
@@ -247,17 +238,19 @@ pub(super) async fn run_pyrowave_packet_consumer(
 			capture_origin: target.capture_origin,
 		};
 		let created_at = target.created_at;
-		shards.set_observer(crate::session::stream::video::shard_batch::BatchObserver::PyroWave {
-			stats: stats.clone(),
-			stats_tx: stats_tx.clone(),
-			completion_tx: completion_tx.clone(),
-			epoch: target.epoch,
-			frame_number,
-			rate_generation: target.rate_generation,
-			packet_count,
-			packetized,
-			created_at,
-		});
+		shards.set_observer(
+			crate::session::stream::video::transport::shard_batch::BatchObserver::PyroWave {
+				stats: stats.clone(),
+				stats_tx: stats_tx.clone(),
+				completion_tx: completion_tx.clone(),
+				epoch: target.epoch,
+				frame_number,
+				rate_generation: target.rate_generation,
+				packet_count,
+				packetized,
+				created_at,
+			},
+		);
 		if packet_tx.send(VideoPacketMessage::Batch(shards)).await.is_err() {
 			return Err("video packet channel closed".to_string());
 		}

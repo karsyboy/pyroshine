@@ -9,15 +9,15 @@ use async_shutdown::ShutdownManager;
 use tokio::sync::{broadcast, mpsc, watch};
 // The UDP bandwidth calibration probe (`crate::calibration`) reuses the
 // production sender so its datagrams leave with the stream's GSO cadence and pacing.
-use super::fec::FrameFecStatus;
-use super::gso_socket::UdpGsoSocket;
 use super::pipeline::VideoPipeline;
+use super::transport::fec::FrameFecStatus;
+use super::transport::gso_socket::UdpGsoSocket;
 
 use super::config::VideoStreamConfig;
 use super::context::VideoStreamContext;
-use super::delivery::{VideoPacketMessage, spawn_handle_video_packets};
 use super::handle::VideoStreamHandle;
 use super::stats::FrameStats;
+use super::transport::{VideoPacketMessage, spawn_handle_video_packets};
 use super::{diagnostics, rate};
 
 pub(crate) struct VideoStream {

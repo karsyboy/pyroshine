@@ -1,13 +1,14 @@
 //! Configuration of the video stream.
 
-use super::link_budget::PyroWavePacing;
+use super::transport::link_budget::PyroWavePacing;
 use serde::{Deserialize, Serialize};
 // The UDP bandwidth calibration probe (`crate::calibration`) reuses the
 // production sender so its datagrams leave with the stream's GSO cadence and pacing.
-use super::fec::FecMode;
+use super::transport::fec::FecMode;
 
 use super::context::VideoStreamContext;
-use super::{link_budget, packetizer, pipeline, pyrowave};
+use super::transport::{link_budget, packetizer};
+use super::{pipeline, pyrowave};
 
 /// Configuration for the video stream.
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -1,3 +1,4 @@
+use crate::session::stream::video::stats::FrameStats;
 use std::sync::{
 	Arc,
 	atomic::{AtomicUsize, Ordering},
@@ -171,13 +172,23 @@ const MAX_POOLED_SHARD_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 /// Recycled backing buffers returned when a [`ShardBatch`] finishes or drops.
 pub(crate) type ShardBufferPool = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
 
+/// A PyroWave batch's transport completion, reported back to the encode
+/// thread (live-rate application, slow-send warnings). Statistics travel
+/// separately as [`FrameStats`].
+pub(in crate::session::stream::video) struct PyroWaveCompletion {
+	pub(in crate::session::stream::video) epoch: u64,
+	pub(in crate::session::stream::video) frame_number: u32,
+	pub(in crate::session::stream::video) rate_generation: Option<u64>,
+	pub(in crate::session::stream::video) send: std::time::Duration,
+}
+
 /// Inline completion observer carried by [`ShardBatch`] so the video hot path
 /// reports transport completion without boxing a closure on every frame.
-pub(super) enum BatchObserver {
+pub(in crate::session::stream::video) enum BatchObserver {
 	PyroWave {
-		stats: super::FrameStats,
-		stats_tx: tokio::sync::broadcast::Sender<super::FrameStats>,
-		completion_tx: std::sync::mpsc::SyncSender<super::pipeline::PyroWaveCompletion>,
+		stats: FrameStats,
+		stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
+		completion_tx: std::sync::mpsc::SyncSender<PyroWaveCompletion>,
 		epoch: u64,
 		frame_number: u32,
 		rate_generation: Option<u64>,
@@ -186,8 +197,8 @@ pub(super) enum BatchObserver {
 		created_at: Instant,
 	},
 	Conventional {
-		stats: super::FrameStats,
-		stats_tx: tokio::sync::broadcast::Sender<super::FrameStats>,
+		stats: FrameStats,
+		stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
 		idr_tx: tokio::sync::broadcast::Sender<()>,
 		packet_count: usize,
 		packetized: Instant,
@@ -221,7 +232,7 @@ impl BatchObserver {
 				stats.failed_packet_count = completion.outcome.failed_datagrams;
 				stats.discarded_packet_count =
 					packet_count.saturating_sub(stats.packet_count + stats.failed_packet_count);
-				let _ = completion_tx.try_send(super::pipeline::PyroWaveCompletion {
+				let _ = completion_tx.try_send(PyroWaveCompletion {
 					epoch,
 					frame_number,
 					rate_generation,
@@ -421,7 +432,7 @@ impl ShardBatch {
 		self.release = Some(credit);
 	}
 
-	pub(super) fn set_observer(&mut self, observer: BatchObserver) {
+	pub(in crate::session::stream::video) fn set_observer(&mut self, observer: BatchObserver) {
 		self.observer = Some(observer);
 	}
 
@@ -652,7 +663,7 @@ impl ShardBuf {
 	/// divide evenly among workers, join the pool just once per frame.
 	/// A minimum parity request can round up differently in the last block,
 	/// so check that it fits the chunk before splitting the frame.
-	pub(super) fn encode_frame_parity(
+	pub(in crate::session::stream::video) fn encode_frame_parity(
 		&mut self,
 		blocks: &[super::packetizer::FecBlock],
 		pool: Option<&rayon::ThreadPool>,

@@ -1,4 +1,4 @@
-use super::pyrowave_protocol::{FecBlockLayout, PyroWaveDialect, record_boundaries};
+use crate::session::stream::video::pyrowave_protocol::{FecBlockLayout, PyroWaveDialect, record_boundaries};
 use aws_lc_rs::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce as AwsNonce, UnboundKey};
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -7,7 +7,7 @@ use std::time::Instant;
 use crate::session::SessionKeysReceiver;
 use crate::session::keys::KeyNonces;
 
-use crate::session::stream::video::shard_batch::{ShardBatch, ShardBuf, ShardBufferPool};
+use crate::session::stream::video::transport::shard_batch::{ShardBatch, ShardBuf, ShardBufferPool};
 
 /// Maximum allowed number of shards in the encoder (data + parity).
 pub(crate) const MAX_SHARDS: usize = 255;
@@ -63,7 +63,7 @@ const NV_PACKET_OFFSET: usize = RTP_HEADER_SIZE + PADDING_SIZE;
 const PAYLOAD_OFFSET: usize = NV_PACKET_OFFSET + NV_VIDEO_PACKET_SIZE;
 
 /// Size of the per-shard encryption prefix: iv(12) + frameNumber(4) + tag(16).
-pub(super) const ENC_PREFIX_SIZE: usize = 12 + 4 + 16;
+pub(in crate::session::stream::video) const ENC_PREFIX_SIZE: usize = 12 + 4 + 16;
 
 #[repr(u8)]
 enum RtpFlag {
@@ -488,7 +488,7 @@ impl<'a> ShardPayloadWriter<'a> {
 /// copying each byte once.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_pyrowave_mapped(
-	mapped: &super::pyrowave::MappedPyroWaveFrame<'_>,
+	mapped: &crate::session::stream::video::pyrowave::MappedPyroWaveFrame<'_>,
 	shard_pool: &ShardBufferPool,
 	pyrowave_dialect: Option<PyroWaveDialect>,
 	fec_layout: FecBlockLayout,
@@ -637,7 +637,11 @@ pub(crate) fn prepare_pyrowave_mapped(
 		const PREFETCH_ACTIVE: usize = 16;
 		#[cfg(target_arch = "x86_64")]
 		#[inline(always)]
-		fn prefetch_next_active(meta: &[super::pyrowave::RawBitstreamPacket], bitstream: &[u8], pf_idx: &mut usize) {
+		fn prefetch_next_active(
+			meta: &[crate::session::stream::video::pyrowave::RawBitstreamPacket],
+			bitstream: &[u8],
+			pf_idx: &mut usize,
+		) {
 			while *pf_idx < meta.len() {
 				let ahead = meta[*pf_idx];
 				*pf_idx += 1;
@@ -1206,14 +1210,14 @@ impl Packetizer {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct FecBlock {
-	pub(super) data: usize,
-	pub(super) parity: usize,
+pub(in crate::session::stream::video) struct FecBlock {
+	pub(in crate::session::stream::video) data: usize,
+	pub(in crate::session::stream::video) parity: usize,
 	percentage: u8,
 }
 
 impl FecBlock {
-	pub(super) fn shard_count(self) -> usize {
+	pub(in crate::session::stream::video) fn shard_count(self) -> usize {
 		self.data + self.parity
 	}
 }
@@ -2252,8 +2256,8 @@ mod tests {
 
 	#[test]
 	fn prepare_pyrowave_mapped_matches_packetize_byte_for_byte() {
-		use super::super::format::ChromaFormat;
-		use super::super::pyrowave::{MappedPyroWaveFrame, RawBitstreamPacket};
+		use crate::session::stream::video::format::ChromaFormat;
+		use crate::session::stream::video::pyrowave::{MappedPyroWaveFrame, RawBitstreamPacket};
 		use std::time::Duration;
 
 		// Build a realistic scattered raw bitstream with varying block sizes and empty holes.
@@ -2427,8 +2431,8 @@ mod tests {
 
 	#[test]
 	fn prepare_pyrowave_mapped_native_wire_v1_uses_contiguous_gpu_payload() {
-		use super::super::format::ChromaFormat;
-		use super::super::pyrowave::{MappedPyroWaveFrame, RawBitstreamPacket};
+		use crate::session::stream::video::format::ChromaFormat;
+		use crate::session::stream::video::pyrowave::{MappedPyroWaveFrame, RawBitstreamPacket};
 		use std::time::Duration;
 
 		// Lay out non-zero blocks back-to-back from offset 0 in shuffled GPU

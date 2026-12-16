@@ -3,9 +3,10 @@
 // The UDP bandwidth calibration probe (`crate::calibration`) reuses the
 // production sender so its datagrams leave with the stream's GSO cadence and pacing.
 use super::format::{ChromaFormat, NegotiatedVideoFormat, VideoCodec};
-use super::gso_socket::FramePacing;
+use super::transport::gso_socket::FramePacing;
 
-use super::{gso_socket, link_budget, packetizer, pyrowave_protocol};
+use super::pyrowave_protocol;
+use super::transport::{gso_socket, link_budget, packetizer};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VideoStreamContext {

@@ -22,7 +22,7 @@ use std::sync::atomic::Ordering;
 /// RX 9070 hosts, two credits cut p50 frame age by 35–43% under encoder or link
 /// saturation, cost at most 3% of the saturated frame rate, and matched three
 /// everywhere else. This depends on the prompt wakeup in
-/// [`crate::session::stream::video::shard_batch::CreditWake`]: without it, re-admission lags a release
+/// [`crate::session::stream::video::transport::shard_batch::CreditWake`]: without it, re-admission lags a release
 /// by up to an interval and two credits lose a quarter of saturated throughput.
 pub(super) const DEFAULT_FRAMES_IN_FLIGHT: usize = 2;
 

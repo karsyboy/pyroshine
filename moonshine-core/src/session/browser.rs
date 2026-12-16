@@ -25,7 +25,7 @@ use std::time::Instant;
 
 use tokio::sync::mpsc;
 
-use crate::session::stream::video::NetworkCredit;
+use crate::session::stream::video::transport::NetworkCredit;
 
 /// An encoded video frame for the browser, which does its own framing.
 pub struct EncodedFrame {

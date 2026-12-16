@@ -14,8 +14,9 @@ use super::gso_socket::duration_micros_u64;
 use super::gso_socket::{FramePacing, UdpGsoSocket};
 use super::shard_batch::ShardBatch;
 
-use super::context::VideoStreamContext;
-use super::{diagnostics, gso_socket, shard_batch};
+use super::{gso_socket, shard_batch};
+use crate::session::stream::video::context::VideoStreamContext;
+use crate::session::stream::video::diagnostics;
 
 // Almost every message on this small bounded channel is `Batch(ShardBatch)`;
 // keep it unboxed so video frames avoid a per-frame heap allocation.
@@ -53,7 +54,7 @@ pub(in crate::session::stream) enum VideoPacketMessage {
 /// handed to the kernel cannot be recalled. Pause/epoch commands and endpoint
 /// discovery are served before `StartB` so a reconnect never waits on it.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_handle_video_packets(
+pub(in crate::session::stream::video) fn spawn_handle_video_packets(
 	packet_rx: mpsc::Receiver<VideoPacketMessage>,
 	mut pause_rx: watch::Receiver<u64>,
 	socket: UdpGsoSocket,

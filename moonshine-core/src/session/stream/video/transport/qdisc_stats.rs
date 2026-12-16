@@ -31,14 +31,14 @@ const GNET_QUEUE_DROPS_OFFSET: usize = 8;
 
 /// Root egress qdisc statistics of one interface.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct RootQdisc {
+pub(in crate::session::stream::video) struct RootQdisc {
 	pub kind: String,
 	/// Kernel counter; 32 bits, so callers diff it with `wrapping_sub`.
 	pub drops: u32,
 }
 
 /// Dump the qdiscs of `ifindex` and return its root egress qdisc.
-pub(super) fn root_qdisc(ifindex: u32) -> io::Result<Option<RootQdisc>> {
+pub(in crate::session::stream::video) fn root_qdisc(ifindex: u32) -> io::Result<Option<RootQdisc>> {
 	let socket = NetlinkSocket::open()?;
 	socket.send_dump_request(ifindex)?;
 	let mut root = None;

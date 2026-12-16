@@ -726,7 +726,7 @@ impl RtspServer {
 			pacing_link_mbps: 0,
 		};
 		{
-			use crate::session::stream::video::link_budget;
+			use crate::session::stream::video::transport::link_budget;
 			video_stream_context.link_mbps = link_budget::host_link_mbps(grant.client_ip());
 			if video_stream_context.format.codec == VideoCodec::PyroWave {
 				video_stream_context.pacing_link_mbps = link_budget::pacing_link_mbps(

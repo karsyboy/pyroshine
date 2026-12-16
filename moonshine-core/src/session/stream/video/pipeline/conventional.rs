@@ -9,10 +9,12 @@ use crate::session::capture::frame::{
 	CaptureOrigin, FrameColorSpace, FrameOverlay, HdrModeState, MAX_OVERLAYS, OverlayContent,
 };
 use crate::session::manager::SessionShutdownReason;
-use crate::session::stream::video::fec::{EncoderBudget, FecController};
-use crate::session::stream::video::packetizer::Packetizer;
-use crate::session::stream::video::shard_batch::NetworkCredit;
-use crate::session::stream::video::{ColorRange, FrameStats, VideoPacketMessage, VideoReconfigureCommand};
+use crate::session::stream::video::handle::VideoReconfigureCommand;
+use crate::session::stream::video::transport::VideoPacketMessage;
+use crate::session::stream::video::transport::fec::{EncoderBudget, FecController};
+use crate::session::stream::video::transport::packetizer::Packetizer;
+use crate::session::stream::video::transport::shard_batch::NetworkCredit;
+use crate::session::stream::video::{ColorRange, FrameStats};
 use async_shutdown::ShutdownManager;
 use pixelforge::{ColorDescription, VideoContext};
 use std::os::fd::AsRawFd;
@@ -108,7 +110,7 @@ impl VideoPipelineInner {
 		// governed by the credit gate, not by the channel filling.
 		let in_flight = Arc::new(AtomicUsize::new(0));
 		let credit_limit = conventional_credit_limit();
-		let credit_wake = Arc::new(crate::session::stream::video::shard_batch::CreditWake::default());
+		let credit_wake = Arc::new(crate::session::stream::video::transport::shard_batch::CreditWake::default());
 		let (frame_ctx_tx, frame_ctx_rx) = mpsc::channel::<ConsumerMessage>(MAX_FRAMES_IN_FLIGHT + 2);
 		// Automatic parity rides inside the bitrate: the consumer's controller
 		// publishes its level, and the encoder's budget makes room for it.

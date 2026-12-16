@@ -4,13 +4,16 @@ use super::failure::{EncodeFailure, EncodeStage, FailurePolicy, Recovery, Source
 use crate::session::capture::admission::OverlayCaps;
 use crate::session::capture::frame::{CaptureOrigin, FrameColorSpace, HdrModeState};
 use crate::session::manager::SessionShutdownReason;
-use crate::session::stream::video::fec::{EncoderBudget, FecController};
-use crate::session::stream::video::gso_socket::duration_micros_u64;
-use crate::session::stream::video::packetizer::{FrameType, Packetizer, prepare_pyrowave_mapped};
+use crate::session::stream::video::FrameStats;
+use crate::session::stream::video::handle::VideoReconfigureCommand;
 use crate::session::stream::video::pyrowave::{
 	PyroWaveEncoder, SOURCE_PATCHES, SOURCE_REVISION, SOURCE_URL, quality_reference_frame_bytes,
 };
-use crate::session::stream::video::{FrameStats, VideoPacketMessage, VideoReconfigureCommand};
+use crate::session::stream::video::transport::VideoPacketMessage;
+use crate::session::stream::video::transport::fec::{EncoderBudget, FecController};
+use crate::session::stream::video::transport::gso_socket::duration_micros_u64;
+use crate::session::stream::video::transport::packetizer::{FrameType, Packetizer, prepare_pyrowave_mapped};
+use crate::session::stream::video::transport::shard_batch::PyroWaveCompletion;
 use async_shutdown::ShutdownManager;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -25,7 +28,6 @@ use super::{RENDER_READY_BOUND, VideoPipelineInner};
 
 mod consumer;
 
-pub(in crate::session::stream::video) use self::consumer::PyroWaveCompletion;
 use self::consumer::{
 	PyroWaveBrowserFrame, PyroWaveConsumerMessage, PyroWavePacketTarget, PyroWavePreparedFrame,
 	run_pyrowave_packet_consumer,
@@ -77,7 +79,7 @@ impl VideoPipelineInner {
 			self.config.fec_max_percentage,
 			true,
 		);
-		fec_controller.limit_max(crate::session::stream::video::link_budget::fec_ceiling(
+		fec_controller.limit_max(crate::session::stream::video::transport::link_budget::fec_ceiling(
 			ctx.path_link_mbps(),
 			ctx.packet_size,
 			ctx.bitrate as u64,
@@ -146,7 +148,7 @@ impl VideoPipelineInner {
 		// Ignore any FEC report carried over from a previous pipeline or epoch.
 		fec_feedback_rx.borrow_and_update();
 		let link_fec_ceiling = |bitrate: u64| {
-			crate::session::stream::video::link_budget::fec_ceiling(
+			crate::session::stream::video::transport::link_budget::fec_ceiling(
 				ctx.path_link_mbps(),
 				ctx.packet_size,
 				bitrate,
@@ -155,7 +157,7 @@ impl VideoPipelineInner {
 		};
 		let mut frame_number = 0u32;
 		let mut sequence_number = 0u32;
-		let mut rtp_clock = crate::session::stream::video::rtp_clock::RtpClock::new();
+		let mut rtp_clock = crate::session::stream::video::transport::rtp_clock::RtpClock::new();
 		let mut last_fec_warning: Option<std::time::Instant> = None;
 
 		let frame_interval = std::time::Duration::from_secs_f64(1.0 / ctx.fps as f64);
@@ -166,10 +168,9 @@ impl VideoPipelineInner {
 		// `DEFAULT_PYROWAVE_FRAMES_IN_FLIGHT`). Capture admission itself ends
 		// once a frame is encoded; these credits travel through packetization to
 		// the sender and wake this thread when released.
-		let credits = Arc::new(crate::session::stream::video::shard_batch::FrameCredits::new(
-			pyrowave_credit_limit(),
-		));
-		let network_queue = Arc::new(crate::session::stream::video::shard_batch::QueueDepth::default());
+		let credits =
+			Arc::new(crate::session::stream::video::transport::shard_batch::FrameCredits::new(pyrowave_credit_limit()));
+		let network_queue = Arc::new(crate::session::stream::video::transport::shard_batch::QueueDepth::default());
 		// Each batch reports its completion here once. The credits bound the
 		// number outstanding, so a send never finds the channel full.
 		let (completion_tx, completion_rx) = std::sync::mpsc::sync_channel::<PyroWaveCompletion>(MAX_FRAMES_IN_FLIGHT);

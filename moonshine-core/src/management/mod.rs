@@ -919,7 +919,7 @@ fn transport_details(
 	video: &crate::session::stream::video::VideoStreamContext,
 	video_config: &VideoStreamConfig,
 ) -> TransportDetails {
-	use crate::session::stream::video::fec::FecMode;
+	use crate::session::stream::video::transport::fec::FecMode;
 	let known = |mbps: u64| (mbps > 0).then_some(mbps);
 	TransportDetails {
 		fec_mode: match video_config.fec_mode {

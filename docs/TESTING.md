@@ -25,7 +25,7 @@ CI (`.github/workflows/ci.yaml`) runs, on every pull request to `main`:
 | Formatting | `cargo fmt --all -- --check` |
 | Lint | `cargo clippy --workspace --all-features --all-targets -- -D warnings` |
 | Unit/integration tests | `cargo test --workspace --all-features` |
-| Session lifecycle and protocol contracts (named step) | `cargo test -p moonshine-core --lib --all-features -- session::manager:: session::lifecycle:: session::authorization:: session::status:: rtsp:: session::stream::control:: session::stream::video::packetizer:: session::stream::video::pyrowave_protocol:: session::stream::video::tests::` |
+| Session lifecycle and protocol contracts (named step) | `cargo test -p moonshine-core --lib --all-features -- session::manager:: session::lifecycle:: session::authorization:: session::status:: rtsp:: session::stream::control:: session::stream::video::transport:: session::stream::video::pyrowave_protocol:: session::stream::video::tests::` |
 | Hardware-test registry and availability report | `python3 scripts/hardware_tests.py check-registry` and `report` |
 | Benchmark and hardware tooling | `python3 -m unittest discover -s scripts -p 'test_bench_results.py'` |
 | Documentation | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features` |

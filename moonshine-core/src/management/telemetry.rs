@@ -761,7 +761,7 @@ mod tests {
 	/// reports received during it.
 	#[test]
 	fn fec_parity_and_client_loss_are_reported_per_window() {
-		use crate::session::stream::video::fec::FrameFecStatus;
+		use crate::session::stream::video::transport::fec::FrameFecStatus;
 		let start = Instant::now();
 		let mut window = StatsWindow::new(start);
 		for percent in [0u8, 10, 20] {

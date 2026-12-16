@@ -11,7 +11,7 @@ use super::shard_batch::{ShardBatch, TransportCompletion, TransportOutcome};
 use crate::session::stream::ReadableUdpSocket;
 
 /// Maximum payload of one UDP datagram (65535 minus IPv4/UDP headers).
-pub(super) const MAX_UDP_PAYLOAD: usize = 65507;
+pub(in crate::session::stream::video) const MAX_UDP_PAYLOAD: usize = 65507;
 /// Use the common 64-segment GSO cadence for pacing even when GSO is off.
 const MAX_PACING_SEGMENTS: usize = 64;
 /// Datagrams per GSO send. A GSO send is one skb in the qdisc, and an AQM
@@ -156,7 +156,7 @@ pub(crate) struct FramePacing {
 
 /// A late frame finishes within this many tenths of its capture slot, so the
 /// frame captured at the next tick does not wait behind it.
-pub(super) const LATE_FRAME_SLOT_TENTHS: u32 = 9;
+pub(in crate::session::stream::video) const LATE_FRAME_SLOT_TENTHS: u32 = 9;
 /// A late frame is never sent faster than this multiple of the bitrate, also
 /// when it was late only for part of its window (it waited for the previous
 /// frame's send or a slow encode): no catch-up burst approaches line rate.
@@ -418,7 +418,7 @@ impl SendStats {
 
 #[cfg(test)]
 #[derive(Default)]
-pub(super) struct SendFaults {
+pub(in crate::session::stream::video) struct SendFaults {
 	pub reject_gso: bool,
 	pub fail_after: Option<usize>,
 	pub stall_after: Option<usize>,
@@ -466,7 +466,7 @@ fn sleep_until_direct(
 /// and actual per-frame wire bytes.
 pub(crate) struct UdpGsoSocket {
 	#[cfg(test)]
-	pub(super) faults: SendFaults,
+	pub(in crate::session::stream::video) faults: SendFaults,
 	#[cfg(test)]
 	chunk_starts: Vec<Instant>,
 	socket: ReadableUdpSocket,
@@ -528,7 +528,7 @@ impl UdpGsoSocket {
 	}
 
 	#[cfg(test)]
-	pub(super) fn force_no_gso_for_test(&mut self) {
+	pub(in crate::session::stream::video) fn force_no_gso_for_test(&mut self) {
 		self.disable_gso = true;
 	}
 
@@ -858,7 +858,7 @@ impl UdpGsoSocket {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::session::stream::video::shard_batch::ShardBuf;
+	use crate::session::stream::video::transport::shard_batch::ShardBuf;
 
 	async fn loopback_socket(disable_gso: bool) -> (UdpGsoSocket, UdpSocket, SocketAddr) {
 		let receiver = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();

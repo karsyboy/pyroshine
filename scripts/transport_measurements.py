@@ -11,7 +11,9 @@ import subprocess
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKETIZER = Path('moonshine-core/src/session/stream/video/packetizer.rs')
+PACKETIZER = Path('moonshine-core/src/session/stream/video/transport/packetizer.rs')
+# Where the measured baseline revisions keep it.
+BASELINE_PACKETIZER = Path('moonshine-core/src/session/stream/video/packetizer.rs')
 BENCH = Path('moonshine-tools/src/bin/bench.rs')
 
 
@@ -28,13 +30,13 @@ def prepare(args):
     end = current.index('\n\t/// `(iv, plaintext)`', start)
     allocator = current[current.index('#[cfg(test)]\nmod measurement_allocator {'):]
     allocator = allocator.replace('\tpub fn reset()', '\tpub fn assembly_copy(bytes: usize) { record(3, bytes); }\n\tpub fn reset()')
-    baseline = (dest / PACKETIZER).read_text()
+    baseline = (dest / BASELINE_PACKETIZER).read_text()
     insertion = baseline.index('\n\t/// `(iv, plaintext)`')
     baseline = baseline[:insertion] + current[start:end] + baseline[insertion:]
     copy = 'all_shards.extend_from(&shard_buf.into_batch());'
     assert baseline.count(copy) == 1
     baseline = baseline.replace(copy, '#[cfg(test)]\n\t\t\tmeasurement_allocator::assembly_copy(total_shards * (requested_shard_size + prefix_size));\n\t\t\t' + copy)
-    (dest / PACKETIZER).write_text(baseline + '\n' + allocator)
+    (dest / BASELINE_PACKETIZER).write_text(baseline + '\n' + allocator)
     # Match socket-completion timestamps and the live receiver in both builds.
     from transport_baseline_instrumentation import instrument
     instrument(dest, ROOT)

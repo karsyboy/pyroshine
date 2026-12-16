@@ -67,7 +67,7 @@ for GPU timestamp, composition and encoded/UDP/Ethernet measurement boundaries.
 Raw quinn-udp sends bypass Tokio. After `WouldBlock`, retries must run through
 Tokio `async_io(WRITABLE, ...)` so repeated failures clear cached readiness;
 awaiting `writable()` alone can spin. Preserve the successful raw fast path and
-the cancellation/fallback behavior in `stream/video/gso_socket.rs`.
+the cancellation/fallback behavior in `stream/video/transport/gso_socket.rs`.
 
 ## Resource lifetimes
 

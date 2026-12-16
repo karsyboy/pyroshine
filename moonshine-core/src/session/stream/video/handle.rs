@@ -5,10 +5,10 @@ use crate::session::stream::MediaDemand;
 use tokio::sync::{broadcast, mpsc, watch};
 // The UDP bandwidth calibration probe (`crate::calibration`) reuses the
 // production sender so its datagrams leave with the stream's GSO cadence and pacing.
-use super::fec::FrameFecStatus;
+use super::transport::fec::FrameFecStatus;
 
 use super::context::VideoStreamContext;
-use super::delivery::VideoPacketMessage;
+use super::transport::VideoPacketMessage;
 use super::{pipeline, rate};
 
 /// Handle returned by `VideoStream::start` that gates the pipeline and packet handler.

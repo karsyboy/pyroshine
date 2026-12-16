@@ -1,15 +1,15 @@
 use super::color::{BT2408_SDR_REFERENCE_NITS, SCRGB_REFERENCE_WHITE_NITS, drm_fourcc_to_vk};
 use super::error::{EncoderError, encoder_stop_cause};
 use super::{VideoCodec, convert};
-use crate::session::stream::video::fec::FecController;
-use crate::session::stream::video::packetizer::Packetizer;
 use crate::session::stream::video::pipeline::backend::EncodeError;
 use crate::session::stream::video::pipeline::conventional::ConsumerMessage;
 use crate::session::stream::video::pipeline::conventional::run_packet_consumer;
 use crate::session::stream::video::pipeline::convert::ConvertFormat;
 use crate::session::stream::video::pipeline::credits::DEFAULT_FRAMES_IN_FLIGHT;
 use crate::session::stream::video::pipeline::credits::conventional_can_admit;
-use crate::session::stream::video::shard_batch::NetworkCredit;
+use crate::session::stream::video::transport::fec::FecController;
+use crate::session::stream::video::transport::packetizer::Packetizer;
+use crate::session::stream::video::transport::shard_batch::NetworkCredit;
 use ash::vk;
 use pixelforge::PixelForgeError;
 use std::sync::atomic::AtomicUsize;
@@ -206,7 +206,7 @@ async fn conventional_credit_bound_includes_a_delayed_network_queue() {
 	for _ in 0..DEFAULT_FRAMES_IN_FLIGHT {
 		assert!(conventional_can_admit(&in_flight, DEFAULT_FRAMES_IN_FLIGHT));
 		in_flight.fetch_add(1, Ordering::Relaxed);
-		let mut batch = super::super::shard_batch::ShardBuf::new(1, 64, 0).into_batch();
+		let mut batch = super::super::transport::shard_batch::ShardBuf::new(1, 64, 0).into_batch();
 		batch.hold_until_release(NetworkCredit::new(in_flight.clone()));
 		tx.send(batch).await.unwrap();
 	}

@@ -2,7 +2,9 @@
 //! next one.
 
 use crate::session::manager::SessionShutdownReason;
-use crate::session::stream::video::{VideoPacketMessage, VideoReconfigureCommand, VideoStreamContext};
+use crate::session::stream::video::VideoStreamContext;
+use crate::session::stream::video::handle::VideoReconfigureCommand;
+use crate::session::stream::video::transport::VideoPacketMessage;
 use async_shutdown::ShutdownManager;
 use tokio::sync::mpsc;
 

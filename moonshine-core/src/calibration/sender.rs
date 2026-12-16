@@ -19,7 +19,7 @@ use super::wire::{
 	CONTROL_BYTES, Control, ControlKind, FILLER, FLAG_END_OF_FRAME, FLAG_END_OF_RUN, FLAG_END_OF_STEP, KEY_BYTES,
 	MAX_STEPS, PROBE_HEADER_BYTES, ProbeHeader, RUN_ID_BYTES, run_tag,
 };
-use crate::session::stream::video::{FramePacing, PacingTimer, ShardBuf, UdpGsoSocket};
+use crate::session::stream::video::transport::{FramePacing, PacingTimer, ShardBuf, UdpGsoSocket};
 
 /// Time for the client's first authenticated hello after the HTTPS reply.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(3);

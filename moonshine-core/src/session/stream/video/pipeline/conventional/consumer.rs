@@ -3,8 +3,6 @@
 
 use crate::session::capture::frame::{CaptureOrigin, Hdr10Metadata, HdrMetadata};
 use crate::session::stream::video::diagnostics::PipelineWindow;
-use crate::session::stream::video::fec::{FecController, FrameFecStatus};
-use crate::session::stream::video::packetizer::{FrameType, Packetizer};
 use crate::session::stream::video::pipeline::backend::PacketFuture;
 use crate::session::stream::video::pipeline::epoch::EpochActivation;
 use crate::session::stream::video::pipeline::error::{apply_failure, encoder_failure};
@@ -12,8 +10,11 @@ use crate::session::stream::video::pipeline::failure::{
 	EncodeFailure, EncodeStage, FailurePolicy, Recovery, SourceAccess,
 };
 use crate::session::stream::video::pipeline::{hdr_sei, padding};
-use crate::session::stream::video::shard_batch::NetworkCredit;
-use crate::session::stream::video::{FrameStats, VideoPacketMessage, VideoStreamConfig, VideoStreamContext};
+use crate::session::stream::video::transport::VideoPacketMessage;
+use crate::session::stream::video::transport::fec::{FecController, FrameFecStatus};
+use crate::session::stream::video::transport::packetizer::{FrameType, Packetizer};
+use crate::session::stream::video::transport::shard_batch::NetworkCredit;
+use crate::session::stream::video::{FrameStats, VideoStreamConfig, VideoStreamContext};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -108,10 +109,10 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 ) -> Result<(), String> {
 	let mut failures = FailurePolicy::default();
 	let mut logged_padding = false;
-	let network_queue = Arc::new(crate::session::stream::video::shard_batch::QueueDepth::default());
+	let network_queue = Arc::new(crate::session::stream::video::transport::shard_batch::QueueDepth::default());
 	let mut frame_number = 0u32;
 	let mut sequence_number = 0u32;
-	let mut rtp_clock = crate::session::stream::video::rtp_clock::RtpClock::new();
+	let mut rtp_clock = crate::session::stream::video::transport::rtp_clock::RtpClock::new();
 	let mut latency_samples: Vec<LatencySample> = if config.log_stats {
 		Vec::with_capacity(512)
 	} else {
@@ -135,10 +136,12 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 	while let Some(msg) = ctx_rx.recv().await {
 		let (frame_context, future, credit) = match msg {
 			ConsumerMessage::PacingBitrate(bitrate_bps) => {
-				let burst_bps = Some(crate::session::stream::video::link_budget::conventional_burst_bps(
-					bitrate_bps,
-					ctx.path_link_mbps(),
-				));
+				let burst_bps = Some(
+					crate::session::stream::video::transport::link_budget::conventional_burst_bps(
+						bitrate_bps,
+						ctx.path_link_mbps(),
+					),
+				);
 				if packet_tx
 					.send(VideoPacketMessage::PacingBitrate { bitrate_bps, burst_bps })
 					.await
@@ -395,7 +398,7 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 			capture_origin,
 		};
 		shards.set_observer(
-			crate::session::stream::video::shard_batch::BatchObserver::Conventional {
+			crate::session::stream::video::transport::shard_batch::BatchObserver::Conventional {
 				stats: completion_stats,
 				stats_tx: stats_tx.clone(),
 				idr_tx: idr_tx.clone(),

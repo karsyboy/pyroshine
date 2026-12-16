@@ -26,7 +26,7 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::status::ClientPresence;
 use crate::session::stream::audio::AudioStartHandle;
 use crate::session::stream::video::VideoStreamHandle;
-use crate::session::stream::video::fec::FrameFecStatus;
+use crate::session::stream::video::transport::fec::FrameFecStatus;
 use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 
 mod feedback;
@@ -1451,7 +1451,7 @@ mod tests {
 		use super::*;
 		use crate::session::authorization::StreamAuthorization;
 		use crate::session::keys::KeyLedger;
-		use crate::session::stream::video::VideoPacketMessage;
+		use crate::session::stream::video::transport::VideoPacketMessage;
 		use crate::session::{RemoteInputKey, RemoteInputKeyId, SessionKeyData};
 
 		const NEW_KEY: [u8; 16] = [5; 16];

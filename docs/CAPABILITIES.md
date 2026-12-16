@@ -87,9 +87,9 @@ they occur. The verified hardware is listed in [GPU compatibility](GPU_COMPATIBI
 
 | Capability | Status | Code | Automated tests | Hardware check |
 | --- | --- | --- | --- | --- |
-| Video packetization (RTP + NV header) | Implemented | `session/stream/video/packetizer.rs`, `shard_batch.rs` | `packetizer` (byte-exact fingerprints), `shard_batch` | `bench` |
+| Video packetization (RTP + NV header) | Implemented | `session/stream/video/transport/packetizer.rs`, `shard_batch.rs` | `packetizer` (byte-exact fingerprints), `shard_batch` | `bench` |
 | Video encryption (AES-GCM, per-generation keys) | Implemented | `packetizer.rs`, `session/keys.rs` | `packetizer`, `keys::tests` | `bench --encrypt-video` |
-| Video FEC (off/fixed/auto) | Implemented | `session/stream/video/fec.rs` | `fec` | `bench --fec-mode auto` |
+| Video FEC (off/fixed/auto) | Implemented | `session/stream/video/transport/fec.rs` | `fec` | `bench --fec-mode auto` |
 | GSO batching and send pacing | Implemented | `gso_socket.rs`, `pacing_timer.rs` | `gso_socket` (21) | `bench` (transport summary) |
 | Endpoint discovery bound to the authorized generation | Implemented | `session/authorization.rs`, `video/mod.rs` | `authorization::tests`, `video::tests::endpoint_discovery_is_bound_…` | `cycles` |
 | Audio encryption and FEC | Implemented | `session/stream/audio/` | `audio::tests` | — (needs a client) |
