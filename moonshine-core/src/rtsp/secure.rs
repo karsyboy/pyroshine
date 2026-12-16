@@ -8,7 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use crate::crypto;
 use crate::session::keys::ActiveKeys;
 
-use super::{MAX_RTSP_BODY_BYTES, MAX_RTSP_HEADER_BYTES, RtspRequestError, RtspRequestFramer};
+use super::framing::{MAX_RTSP_BODY_BYTES, MAX_RTSP_HEADER_BYTES, RtspRequestError, RtspRequestFramer};
 
 const ENCRYPTED: u32 = 0x8000_0000;
 const HEADER_BYTES: usize = 24;
