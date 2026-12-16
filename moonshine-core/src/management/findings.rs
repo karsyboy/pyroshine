@@ -39,132 +39,192 @@ const GPU_CONTENTION_HINT: &str = "Cap the game's frame rate below the stream's,
 
 /// Findings for one window, warnings first.
 pub(crate) fn analyze(stats: &StreamStats, target: &StreamTarget) -> Vec<Finding> {
-	let mut findings = Vec::new();
 	if stats.frames == 0 || target.fps == 0 {
-		return findings;
+		return Vec::new();
 	}
-	let budget_us = 1e6 / f64::from(target.fps);
-	let target_fps = f64::from(target.fps);
-	let stage = |id: &str| stats.stages.iter().find(|stage| stage.id == id);
-	let source_fps = stats.capture.as_ref().map_or(0.0, |capture| capture.source_fps);
-	// What the pipeline could have delivered: the game's new frames, at most
-	// the stream rate. Static content (no new frames) offers nothing to miss.
-	let available_fps = if source_fps > 0.0 {
-		source_fps.min(target_fps)
-	} else {
-		target_fps
-	};
-	let short = stats.fps < available_fps * SHORTFALL;
-	let skipped = stats.stale_frames_dropped as f64;
-	let skipping = skipped > 0.0 && skipped >= stats.frames as f64 * SKIPPED_SHARE;
-	let gpu = stats.gpu.as_ref();
-	let gpu_busy = gpu.and_then(|gpu| gpu.busy_percent);
-	let encoder_engine = gpu.and_then(encoder_busy);
-	let gpu_saturated = gpu_busy.is_some_and(|busy| busy >= GPU_SATURATED);
+	let window = Window::new(stats, target);
+	let encoder_bound = window.encoder_bound();
+	// A slow encoder already explains a busy GPU and a long pipeline.
+	let gpu_saturated = encoder_bound.is_none().then(|| window.gpu_saturated()).flatten();
+	let pipeline_latency = encoder_bound.is_none().then(|| window.pipeline_latency()).flatten();
+	let mut findings: Vec<_> = [
+		encoder_bound,
+		gpu_saturated,
+		window.frames_skipped(),
+		window.send_failures(),
+		window.send_backlog(),
+		window.client_loss(),
+		window.host_queue_drops(),
+		pipeline_latency,
+		window.game_bound(),
+		window.composited(),
+		window.uneven_pacing(),
+	]
+	.into_iter()
+	.flatten()
+	.collect();
+	findings.sort_by_key(|finding| finding.severity != "warning");
+	findings
+}
 
-	if let Some(encode) = stage("encode").filter(|encode| short && encode.p50_us > budget_us * BOTTLENECK_SHARE) {
-		let hint = if encoder_engine.is_some_and(|busy| busy >= ENCODER_SATURATED) {
+/// One statistics window and what its numbers say about the frame rate.
+struct Window<'a> {
+	stats: &'a StreamStats,
+	target: &'a StreamTarget,
+	/// Time of one frame at the stream's rate.
+	budget_us: f64,
+	/// What the pipeline could have delivered: the game's new frames, at most
+	/// the stream rate. Static content (no new frames) offers nothing to miss.
+	available_fps: f64,
+	/// Fewer frames than available were delivered.
+	short: bool,
+	/// The encoder missed captured frames.
+	skipping: bool,
+	gpu_busy: Option<f64>,
+	encoder_engine: Option<f64>,
+	host_drops: u64,
+}
+
+impl<'a> Window<'a> {
+	fn new(stats: &'a StreamStats, target: &'a StreamTarget) -> Self {
+		let target_fps = f64::from(target.fps);
+		let source_fps = stats.capture.as_ref().map_or(0.0, |capture| capture.source_fps);
+		let available_fps = if source_fps > 0.0 {
+			source_fps.min(target_fps)
+		} else {
+			target_fps
+		};
+		let skipped = stats.stale_frames_dropped as f64;
+		Self {
+			stats,
+			target,
+			budget_us: 1e6 / target_fps,
+			available_fps,
+			short: stats.fps < available_fps * SHORTFALL,
+			skipping: skipped > 0.0 && skipped >= stats.frames as f64 * SKIPPED_SHARE,
+			gpu_busy: stats.gpu.as_ref().and_then(|gpu| gpu.busy_percent),
+			encoder_engine: stats.gpu.as_ref().and_then(encoder_busy),
+			host_drops: stats.network.as_ref().map_or(0, |network| network.host_queue_drops),
+		}
+	}
+
+	fn stage(&self, id: &str) -> Option<&'a StageStats> {
+		self.stats.stages.iter().find(|stage| stage.id == id)
+	}
+
+	fn gpu_is_saturated(&self) -> bool {
+		self.gpu_busy.is_some_and(|busy| busy >= GPU_SATURATED)
+	}
+
+	fn encoder_bound(&self) -> Option<Finding> {
+		let encode = self.stage("encode")?;
+		if !self.short || encode.p50_us <= self.budget_us * BOTTLENECK_SHARE {
+			return None;
+		}
+		let hint = if self.encoder_engine.is_some_and(|busy| busy >= ENCODER_SATURATED) {
 			"The GPU's video encoder is at its limit: lower the resolution, frame rate or bitrate in the client, or \
 			 choose a codec this GPU encodes faster."
-		} else if gpu_saturated {
+		} else if self.gpu_is_saturated() {
 			GPU_CONTENTION_HINT
 		} else {
 			"Lower the resolution, frame rate or bitrate in the client, or choose a codec this GPU encodes faster. \
 			 A GPU busy rendering the game also slows encoding."
 		};
-		findings.push(Finding {
-			id: "encoder_bound".into(),
-			severity: "warning".into(),
-			title: format!("The encoder cannot keep up with {} fps", target.fps),
-			detail: format!(
+		Some(warning(
+			"encoder_bound",
+			format!("The encoder cannot keep up with {} fps", self.target.fps),
+			format!(
 				"Encoding takes {} per frame (p95 {}), against a budget of {} at {} fps; {:.0} fps were delivered.{}",
 				millis(encode.p50_us),
 				millis(encode.p95_us),
-				millis(budget_us),
-				target.fps,
-				stats.fps,
-				gpu_context(gpu_busy, encoder_engine)
+				millis(self.budget_us),
+				self.target.fps,
+				self.stats.fps,
+				gpu_context(self.gpu_busy, self.encoder_engine)
 			),
-			hint: Some(hint.into()),
-		});
+			hint,
+		))
 	}
 
-	if gpu_saturated
-		&& (short || skipping)
-		&& !findings.iter().any(|finding| finding.id == "encoder_bound")
-		&& let (Some(gpu), Some(busy)) = (gpu, gpu_busy)
-	{
-		findings.push(Finding {
-			id: "gpu_saturated".into(),
-			severity: "warning".into(),
-			title: "The GPU is fully busy".into(),
-			detail: format!(
+	fn gpu_saturated(&self) -> Option<Finding> {
+		if !self.gpu_is_saturated() || !(self.short || self.skipping) {
+			return None;
+		}
+		let (gpu, busy) = (self.stats.gpu.as_ref()?, self.gpu_busy?);
+		Some(warning(
+			"gpu_saturated",
+			"The GPU is fully busy",
+			format!(
 				"The GPU was {busy:.0} % busy{}, and the host {}.",
 				attribution(gpu),
-				if short {
-					format!("delivered {:.0} of {available_fps:.0} fps", stats.fps)
+				if self.short {
+					format!("delivered {:.0} of {:.0} fps", self.stats.fps, self.available_fps)
 				} else {
 					"skipped captured frames".into()
 				}
 			),
-			hint: Some(GPU_CONTENTION_HINT.into()),
-		});
+			GPU_CONTENTION_HINT,
+		))
 	}
 
-	if skipping {
-		findings.push(Finding {
-			id: "frames_skipped".into(),
-			severity: "warning".into(),
-			title: "Captured frames were skipped".into(),
-			detail: format!(
-				"{} captured frames were replaced by newer ones before the encoder could take them ({} encoded).",
-				stats.stale_frames_dropped, stats.frames
-			),
-			hint: Some(slowest_stage_hint(&stats.stages)),
-		});
+	fn frames_skipped(&self) -> Option<Finding> {
+		self.skipping.then(|| {
+			warning(
+				"frames_skipped",
+				"Captured frames were skipped",
+				format!(
+					"{} captured frames were replaced by newer ones before the encoder could take them ({} encoded).",
+					self.stats.stale_frames_dropped, self.stats.frames
+				),
+				slowest_stage_hint(&self.stats.stages),
+			)
+		})
 	}
 
-	if stats.failed_packets > 0 {
-		findings.push(Finding {
-			id: "send_failures".into(),
-			severity: "warning".into(),
-			title: "Video packets failed to send".into(),
-			detail: format!(
-				"The host's network stack rejected {} of {} packets.",
-				stats.failed_packets,
-				stats.packets + stats.failed_packets
-			),
-			hint: Some(
-				"Check the host's network interface and route to the client; the service log names the socket error."
-					.into(),
-			),
-		});
+	fn send_failures(&self) -> Option<Finding> {
+		let failed = self.stats.failed_packets;
+		(failed > 0).then(|| {
+			warning(
+				"send_failures",
+				"Video packets failed to send",
+				format!(
+					"The host's network stack rejected {failed} of {} packets.",
+					self.stats.packets + failed
+				),
+				"Check the host's network interface and route to the client; the service log names the socket error.",
+			)
+		})
 	}
 
-	if stats.discarded_packets > 0 {
-		findings.push(Finding {
-			id: "send_backlog".into(),
-			severity: "warning".into(),
-			title: "The network could not keep up with the bitrate".into(),
-			detail: format!(
-				"{} packets were discarded before sending at {} (requested {}).",
-				stats.discarded_packets,
-				megabits(stats.wire_bitrate_bps),
-				megabits(target.bitrate_bps as f64)
-			),
-			hint: Some("Lower the bitrate in the client, or use a wired connection.".into()),
-		});
+	fn send_backlog(&self) -> Option<Finding> {
+		(self.stats.discarded_packets > 0).then(|| {
+			warning(
+				"send_backlog",
+				"The network could not keep up with the bitrate",
+				format!(
+					"{} packets were discarded before sending at {} (requested {}).",
+					self.stats.discarded_packets,
+					megabits(self.stats.wire_bitrate_bps),
+					megabits(self.target.bitrate_bps as f64)
+				),
+				"Lower the bitrate in the client, or use a wired connection.",
+			)
+		})
 	}
 
-	let host_drops = stats.network.as_ref().map_or(0, |network| network.host_queue_drops);
-	if let Some(fec) = stats.fec.as_ref().filter(|fec| fec.client_unrecoverable_blocks > 0) {
+	fn client_loss(&self) -> Option<Finding> {
+		let fec = self
+			.stats
+			.fec
+			.as_ref()
+			.filter(|fec| fec.client_unrecoverable_blocks > 0)?;
 		let block = (fec.client_reports > 0).then(|| fec.client_block_data_packets / fec.client_reports);
 		let parity = if fec.percent_min == fec.percent_max {
 			format!("{} %", fec.percent_max)
 		} else {
 			format!("{}–{} %", fec.percent_min, fec.percent_max)
 		};
-		let hint = if host_drops > 0 {
+		let hint = if self.host_drops > 0 {
 			"The host's own network queue dropped packets: lower the bitrate, or give the interface the fq qdisc (see \
 			 the PyroWave bitrate tip in docs/TIPS.md)."
 		} else if fec.client_worst_block_loss_percent > f64::from(fec.percent_max) {
@@ -174,117 +234,141 @@ pub(crate) fn analyze(stats: &StreamStats, target: &StreamTarget) -> Vec<Finding
 			"Packets were lost after the host. Use a wired connection or a less busy Wi-Fi channel, or lower the \
 			 bitrate."
 		};
-		findings.push(Finding {
-			id: "client_loss".into(),
-			severity: "warning".into(),
-			title: format!(
+		Some(warning(
+			"client_loss",
+			format!(
 				"The client lost {} block{} of video",
 				fec.client_unrecoverable_blocks,
-				if fec.client_unrecoverable_blocks == 1 { "" } else { "s" }
+				plural(fec.client_unrecoverable_blocks)
 			),
-			detail: format!(
+			format!(
 				"{} packets were missing; up to {:.0} % of one block{}, with {parity} parity. {} block{} were repaired.",
 				fec.client_missing_packets,
 				fec.client_worst_block_loss_percent,
 				block.map_or(String::new(), |block| format!(" of {block} packets")),
 				fec.client_recovered_blocks,
-				if fec.client_recovered_blocks == 1 { "" } else { "s" }
+				plural(fec.client_recovered_blocks)
 			),
-			hint: Some(hint.into()),
-		});
+			hint,
+		))
 	}
-	if host_drops > 0 {
-		findings.push(Finding {
-			id: "host_queue_drops".into(),
-			severity: "warning".into(),
-			title: "The host's network queue dropped packets".into(),
-			detail: format!(
-				"The queue of the interface that routes to the client dropped {host_drops} packets (all traffic on the \
-				 interface)."
+
+	fn host_queue_drops(&self) -> Option<Finding> {
+		(self.host_drops > 0).then(|| {
+			warning(
+				"host_queue_drops",
+				"The host's network queue dropped packets",
+				format!(
+					"The queue of the interface that routes to the client dropped {} packets (all traffic on the \
+					 interface).",
+					self.host_drops
+				),
+				"Lower the bitrate, or give the interface the fq qdisc (see the PyroWave bitrate tip in docs/TIPS.md).",
+			)
+		})
+	}
+
+	fn pipeline_latency(&self) -> Option<Finding> {
+		let total = self.stage("total")?;
+		(total.p95_us > 2.0 * self.budget_us).then(|| {
+			info(
+				"pipeline_latency",
+				"Frames spend several frame times in the host pipeline",
+				format!(
+					"Capture to send takes {} (p95 {}), against a frame time of {}.",
+					millis(total.p50_us),
+					millis(total.p95_us),
+					millis(self.budget_us)
+				),
+				Some(slowest_stage_hint(&self.stats.stages)),
+			)
+		})
+	}
+
+	/// The game, not the host, sets the rate: new frames arrive slower than
+	/// the stream runs, and the pipeline delivers what arrives.
+	fn game_bound(&self) -> Option<Finding> {
+		let source_fps = self.stats.capture.as_ref()?.source_fps;
+		if source_fps <= 1.0 || source_fps >= f64::from(self.target.fps) * SHORTFALL || self.short {
+			return None;
+		}
+		Some(info(
+			"game_bound",
+			format!("The game renders {source_fps:.0} fps"),
+			format!(
+				"The stream runs at {} fps; the game presented new frames at {source_fps:.0} fps and every one was \
+				 delivered.",
+				self.target.fps
 			),
-			hint: Some(
-				"Lower the bitrate, or give the interface the fq qdisc (see the PyroWave bitrate tip in docs/TIPS.md)."
+			Some("The game limits the frame rate: check its frame limiter, V-Sync and graphics settings.".into()),
+		))
+	}
+
+	fn composited(&self) -> Option<Finding> {
+		let path = self.stats.capture.as_ref()?.path.as_ref()?;
+		let frames = path.direct_frames + path.direct_late_frames + path.composited_frames;
+		if frames == 0 || (path.composited_frames as f64) < frames as f64 * COMPOSITED_SHARE {
+			return None;
+		}
+		let reason = path.composition_reasons.first();
+		Some(info(
+			"composited",
+			match reason {
+				Some(reason) => format!("Frames are composited: {}", lowercase_first(&reason.label)),
+				None => "Frames are composited".into(),
+			},
+			format!(
+				"{:.0} % of frames were composited rather than exported directly, which costs GPU time and latency.",
+				path.composited_frames as f64 * 100.0 / frames as f64
+			),
+			reason.and_then(|reason| reason.hint.clone()),
+		))
+	}
+
+	fn uneven_pacing(&self) -> Option<Finding> {
+		let capture = self.stats.capture.as_ref()?;
+		if capture.pacing != "fixed" || capture.source_fps <= 1.0 || capture.uneven_percent <= UNEVEN_PERCENT {
+			return None;
+		}
+		Some(info(
+			"uneven_pacing",
+			"The game's frame times are uneven",
+			format!(
+				"{:.0} % of consecutive frame times differ by more than 2 ms (p95 interval {}).",
+				capture.uneven_percent,
+				millis(capture.interval_p95_us)
+			),
+			Some(
+				"Cap the game's frame rate at or below the stream's, or enable VRR in Pyrolight so the host captures \
+				 frames as the game presents them."
 					.into(),
 			),
-		});
+		))
 	}
+}
 
-	let encoder_found = findings.iter().any(|finding| finding.id == "encoder_bound");
-	if !encoder_found && let Some(total) = stage("total").filter(|total| total.p95_us > 2.0 * budget_us) {
-		findings.push(Finding {
-			id: "pipeline_latency".into(),
-			severity: "info".into(),
-			title: "Frames spend several frame times in the host pipeline".into(),
-			detail: format!(
-				"Capture to send takes {} (p95 {}), against a frame time of {}.",
-				millis(total.p50_us),
-				millis(total.p95_us),
-				millis(budget_us)
-			),
-			hint: Some(slowest_stage_hint(&stats.stages)),
-		});
+fn warning(id: &str, title: impl Into<String>, detail: String, hint: impl Into<String>) -> Finding {
+	Finding {
+		id: id.into(),
+		severity: "warning".into(),
+		title: title.into(),
+		detail,
+		hint: Some(hint.into()),
 	}
+}
 
-	if let Some(capture) = &stats.capture {
-		// The game, not the host, sets the rate: new frames arrive slower than
-		// the stream runs, and the pipeline delivers what arrives.
-		if capture.source_fps > 1.0 && capture.source_fps < target_fps * SHORTFALL && !short {
-			findings.push(Finding {
-				id: "game_bound".into(),
-				severity: "info".into(),
-				title: format!("The game renders {:.0} fps", capture.source_fps),
-				detail: format!(
-					"The stream runs at {} fps; the game presented new frames at {:.0} fps and every one was delivered.",
-					target.fps, capture.source_fps
-				),
-				hint: Some(
-					"The game limits the frame rate: check its frame limiter, V-Sync and graphics settings.".into(),
-				),
-			});
-		}
-
-		if let Some(path) = &capture.path {
-			let frames = path.direct_frames + path.direct_late_frames + path.composited_frames;
-			if frames > 0 && path.composited_frames as f64 >= frames as f64 * COMPOSITED_SHARE {
-				let reason = path.composition_reasons.first();
-				findings.push(Finding {
-					id: "composited".into(),
-					severity: "info".into(),
-					title: match reason {
-						Some(reason) => format!("Frames are composited: {}", lowercase_first(&reason.label)),
-						None => "Frames are composited".into(),
-					},
-					detail: format!(
-						"{:.0} % of frames were composited rather than exported directly, which costs GPU time and \
-						 latency.",
-						path.composited_frames as f64 * 100.0 / frames as f64
-					),
-					hint: reason.and_then(|reason| reason.hint.clone()),
-				});
-			}
-		}
-
-		if capture.pacing == "fixed" && capture.source_fps > 1.0 && capture.uneven_percent > UNEVEN_PERCENT {
-			findings.push(Finding {
-				id: "uneven_pacing".into(),
-				severity: "info".into(),
-				title: "The game's frame times are uneven".into(),
-				detail: format!(
-					"{:.0} % of consecutive frame times differ by more than 2 ms (p95 interval {}).",
-					capture.uneven_percent,
-					millis(capture.interval_p95_us)
-				),
-				hint: Some(
-					"Cap the game's frame rate at or below the stream's, or enable VRR in Pyrolight so the host \
-					 captures frames as the game presents them."
-						.into(),
-				),
-			});
-		}
+fn info(id: &str, title: impl Into<String>, detail: String, hint: Option<String>) -> Finding {
+	Finding {
+		id: id.into(),
+		severity: "info".into(),
+		title: title.into(),
+		detail,
+		hint,
 	}
+}
 
-	findings.sort_by_key(|finding| finding.severity != "warning");
-	findings
+fn plural(count: u64) -> &'static str {
+	if count == 1 { "" } else { "s" }
 }
 
 /// The video encode engine's busy share: the device's own counter, or else
