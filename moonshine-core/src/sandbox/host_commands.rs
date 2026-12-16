@@ -40,10 +40,8 @@ pub(super) struct HostCommands {
 }
 
 impl HostCommands {
-	fn command(&self, argv: &[String]) -> Result<std::process::Command, ()> {
-		let (program, args) = argv
-			.split_first()
-			.ok_or_else(|| tracing::error!("A host command is empty."))?;
+	fn command(&self, argv: &[String]) -> Result<std::process::Command, String> {
+		let (program, args) = argv.split_first().ok_or("the command is empty")?;
 		let mut command = std::process::Command::new(program);
 		command.args(args).env_clear().current_dir(&self.working_directory);
 		// Isolate each command for cancellation without signalling Pyroshine or other applications.
@@ -114,7 +112,7 @@ impl HostCommands {
 	/// the service unusable, and restarting Pyroshine would not restore what the hook left behind.
 	/// `Err` means only that a command's termination is unconfirmed: it may still run, so no
 	/// further command starts and the lifecycle owner stays registered (see [`CommandError`]).
-	pub async fn run_cleanup(&self, completed: &[PrepCommand], post: &[Vec<String>]) -> Result<(), ()> {
+	pub async fn run_cleanup(&self, completed: &[PrepCommand], post: &[Vec<String>]) -> Result<(), CommandError> {
 		self.run_cleanup_until(completed, post, Instant::now() + CLEANUP_TIMEOUT)
 			.await
 	}
@@ -124,7 +122,7 @@ impl HostCommands {
 		completed: &[PrepCommand],
 		post: &[Vec<String>],
 		deadline: Instant,
-	) -> Result<(), ()> {
+	) -> Result<(), CommandError> {
 		let undo = completed
 			.iter()
 			.rev()
@@ -149,7 +147,7 @@ impl HostCommands {
 				Err(CommandError::Failed) => {
 					tracing::warn!(command = ?argv, "The {stage} command failed; continuing with cleanup.");
 				},
-				Err(CommandError::Unterminated) => return Err(()),
+				Err(error @ CommandError::Unterminated) => return Err(error),
 			}
 		}
 		Ok(())
@@ -167,8 +165,13 @@ impl HostCommands {
 		}
 		// Only the lifecycle owner may signal the group. In particular, do not
 		// implicitly kill a numeric PID on Drop after losing wait ownership.
-		let mut child = tokio::process::Command::from(self.command(argv).map_err(|()| CommandError::Failed)?)
-			.spawn()
+		let mut child = self
+			.command(argv)
+			.and_then(|command| {
+				tokio::process::Command::from(command)
+					.spawn()
+					.map_err(|e| e.to_string())
+			})
 			.map_err(|e| {
 				tracing::error!("Cannot start host command {argv:?}: {e}");
 				CommandError::Failed

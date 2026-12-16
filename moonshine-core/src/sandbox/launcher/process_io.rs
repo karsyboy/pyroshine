@@ -21,11 +21,11 @@ pub(in crate::sandbox) fn standard_io(
 	value: &Option<String>,
 	identifier: &str,
 	priority: Priority,
-) -> Result<Stdio, ()> {
+) -> Result<Stdio, String> {
 	let Some(value) = value.as_deref() else {
 		return Ok(Stdio::null());
 	};
-	let open = |path: &str, append: bool, truncate: bool| -> Result<Stdio, ()> {
+	let open = |path: &str, append: bool, truncate: bool| -> Result<Stdio, String> {
 		std::fs::OpenOptions::new()
 			.create(true)
 			.write(true)
@@ -33,7 +33,7 @@ pub(in crate::sandbox) fn standard_io(
 			.truncate(truncate)
 			.open(path)
 			.map(Stdio::from)
-			.map_err(|e| tracing::error!("Cannot open the output file {path}: {e}"))
+			.map_err(|e| format!("Cannot open the output file {path}: {e}"))
 	};
 	if let Some(path) = value.strip_prefix("file:") {
 		return open(path, false, false);
@@ -90,8 +90,8 @@ fn journal_stream(identifier: &str, priority: Priority) -> std::io::Result<std::
 }
 
 /// Open Pyroshine's own executable as an `O_PATH` fd, for `--ro-bind-fd`.
-pub(super) fn open_own_executable() -> Result<OwnedFd, ()> {
-	let exe = std::env::current_exe().map_err(|e| tracing::error!("Cannot find Pyroshine's executable: {e}"))?;
+pub(super) fn open_own_executable() -> Result<OwnedFd, String> {
+	let exe = std::env::current_exe().map_err(|e| format!("Cannot find Pyroshine's executable: {e}"))?;
 	// After a rebuild, the running binary is deleted and a new one has its path.
 	let exe = match exe.to_str().and_then(|p| p.strip_suffix(" (deleted)")) {
 		Some(path) => PathBuf::from(path),
@@ -102,21 +102,25 @@ pub(super) fn open_own_executable() -> Result<OwnedFd, ()> {
 		rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
 		rustix::fs::Mode::empty(),
 	)
-	.map_err(|e| tracing::error!("Cannot open Pyroshine's executable {}: {e}", exe.display()))
+	.map_err(|e| format!("Cannot open Pyroshine's executable {}: {e}", exe.display()))
 }
 
-pub(super) fn pipe() -> Result<(OwnedFd, OwnedFd), ()> {
-	rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
-		.map_err(|e| tracing::error!("Failed to create a pipe: {e}"))
+pub(super) fn pipe() -> Result<(OwnedFd, OwnedFd), String> {
+	rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).map_err(|e| format!("Cannot create a pipe: {e}"))
 }
 
-pub(super) fn write_all(fd: &OwnedFd, data: &[u8]) -> Result<(), ()> {
-	let mut file = std::fs::File::from(
-		fd.try_clone()
-			.map_err(|e| tracing::error!("Failed to clone an fd: {e}"))?,
-	);
-	file.write_all(data)
-		.map_err(|e| tracing::error!("Failed to write to bwrap: {e}"))
+/// A pipe that holds `data` and then ends.
+pub(super) fn pipe_with(data: &[u8]) -> Result<OwnedFd, String> {
+	let (read, write) = pipe()?;
+	write_all(write, data)?;
+	Ok(read)
+}
+
+/// Write `data` and close the pipe.
+pub(super) fn write_all(fd: OwnedFd, data: &[u8]) -> Result<(), String> {
+	std::fs::File::from(fd)
+		.write_all(data)
+		.map_err(|e| format!("Cannot write to the sandbox: {e}"))
 }
 
 /// In the child, between fork and exec: put each fd at its fixed number. The sources are moved
@@ -151,13 +155,13 @@ pub(super) async fn read_ready(ready: OwnedFd) -> bool {
 }
 
 /// Read `"child-pid": N` from bwrap's info fd.
-pub(super) async fn read_child_pid(info: OwnedFd) -> Result<i32, ()> {
+pub(super) async fn read_child_pid(info: OwnedFd) -> Option<i32> {
 	tokio::task::spawn_blocking(move || {
 		let mut file = std::fs::File::from(info);
 		let mut text = String::new();
 		let mut buffer = [0u8; 256];
 		loop {
-			let n = file.read(&mut buffer).map_err(|_| ())?;
+			let n = file.read(&mut buffer).ok()?;
 			if n == 0 {
 				break;
 			}
@@ -166,10 +170,10 @@ pub(super) async fn read_child_pid(info: OwnedFd) -> Result<i32, ()> {
 				break;
 			}
 		}
-		parse_child_pid(&text).ok_or(())
+		parse_child_pid(&text)
 	})
 	.await
-	.map_err(|_| ())?
+	.ok()?
 }
 
 pub(in crate::sandbox) fn parse_child_pid(info: &str) -> Option<i32> {

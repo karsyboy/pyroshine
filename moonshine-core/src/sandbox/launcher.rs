@@ -18,7 +18,9 @@
 //! [`STOP_WAIT`]. Then the device helper, the uinput proxy and the cgroup go, and host cleanup
 //! commands (Undo, then legacy post) run and are awaited. Dropping a [`SandboxedApplication`] only releases the handle.
 
+use crate::sandbox::launcher::process_io::pipe_with;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -195,13 +197,12 @@ fn check_stop(stop: &StopRequest) -> Result<(), LaunchError> {
 impl SandboxedApplication {
 	/// The task owns the launch through teardown, even if the manager cancels its launch future.
 	pub async fn spawn(spec: LaunchSpec) -> Result<Self, LaunchError> {
-		let bwrap = which::which("bwrap").map_err(|_| {
-			tracing::error!("The sandbox is on, but bubblewrap (bwrap) is not installed.");
-		})?;
-		let home = dirs::home_dir().ok_or_else(|| tracing::error!("Cannot find the home folder."))?;
+		let bwrap = which::which("bwrap")
+			.map_err(|_| "Applications need bubblewrap (bwrap), which is not installed.".to_string())?;
+		let home = dirs::home_dir().ok_or_else(|| "Cannot find the home folder.".to_string())?;
 		if let Some(profile) = &spec.profile_home {
 			std::fs::create_dir_all(profile)
-				.map_err(|e| tracing::error!("Cannot create the profile folder {}: {e}", profile.display()))?;
+				.map_err(|e| format!("Cannot create the profile folder {}: {e}", profile.display()))?;
 		}
 		Self::spawn_owned(spec, bwrap, home).await
 	}
@@ -444,6 +445,66 @@ fn stop_init(init: &OwnedFd) -> bool {
 	stopped
 }
 
+/// The descriptors bwrap and the init get, at fixed numbers.
+struct ChildPipes {
+	/// bwrap reports the init's PID here.
+	info: OwnedFd,
+	/// The init starts the application once this has a byte.
+	go: OwnedFd,
+	/// The init reports that bwrap's setup is done.
+	ready: OwnedFd,
+	executable: OwnedFd,
+	/// The content of `/run/host/container-manager`.
+	manager: OwnedFd,
+	session_select: Option<OwnedFd>,
+}
+
+/// Pyroshine's ends of the pipes.
+struct ParentPipes {
+	info: OwnedFd,
+	go: OwnedFd,
+	ready: OwnedFd,
+}
+
+impl ChildPipes {
+	fn open(steam_integration: bool) -> Result<(Self, ParentPipes), LaunchError> {
+		let executable = open_own_executable()?;
+		let (info_read, info) = pipe()?;
+		let (go, go_write) = pipe()?;
+		let (ready_read, ready) = pipe()?;
+		let child = Self {
+			info,
+			go,
+			ready,
+			executable,
+			manager: pipe_with(CONTAINER_MANAGER.as_bytes())?,
+			session_select: steam_integration
+				.then(|| pipe_with(STEAMOS_SESSION_SELECT.as_bytes()))
+				.transpose()?,
+		};
+		let parent = ParentPipes {
+			info: info_read,
+			go: go_write,
+			ready: ready_read,
+		};
+		Ok((child, parent))
+	}
+
+	fn numbers(&self) -> Vec<(RawFd, RawFd)> {
+		let mut numbers = vec![
+			(self.info.as_raw_fd(), INFO_FD),
+			(self.go.as_raw_fd(), GO_FD),
+			(self.ready.as_raw_fd(), READY_FD),
+			(self.executable.as_raw_fd(), EXE_FD),
+			(self.manager.as_raw_fd(), MANAGER_FD),
+		];
+		if let Some(read) = &self.session_select {
+			numbers.push((read.as_raw_fd(), SESSION_SELECT_FD));
+		}
+		numbers
+	}
+}
+
 async fn start_sandbox(
 	spec: &LaunchSpec,
 	bwrap: &Path,
@@ -452,22 +513,7 @@ async fn start_sandbox(
 	stop: &StopRequest,
 	process: &mut SandboxProcess,
 ) -> Result<(), LaunchError> {
-	let exe = open_own_executable()?;
-	let (info_read, info_write) = pipe()?;
-	let (go_read, go_write) = pipe()?;
-	let (ready_read, ready_write) = pipe()?;
-	let (manager_read, manager_write) = pipe()?;
-	write_all(&manager_write, CONTAINER_MANAGER.as_bytes())?;
-	drop(manager_write);
-	let session_select = match spec.steam_integration {
-		true => {
-			let (read, write) = pipe()?;
-			write_all(&write, STEAMOS_SESSION_SELECT.as_bytes())?;
-			Some(read)
-		},
-		false => None,
-	};
-
+	let (child_pipes, pipes) = ChildPipes::open(spec.steam_integration)?;
 	// The compositor's sockets live in the service runtime, not in a runtime
 	// named by the application's configuration. Always isolate that directory.
 	let runtime_dir = dirs::runtime_dir()
@@ -477,12 +523,12 @@ async fn start_sandbox(
 		process.resources.cgroup = Some(cgroup);
 		manager
 	});
-	let init_spec = InitSpec {
-		command: spec.command.to_vec(),
-		user_manager: user_manager.clone(),
-	};
-	let init_arg =
-		serde_json::to_string(&init_spec).map_err(|e| tracing::error!("Failed to encode the init's spec: {e}"))?;
+	let init_arg = serde_json::to_string(&InitSpec {
+		command: spec.command.clone(),
+		user_manager,
+	})
+	.map_err(|e| format!("Cannot encode the init's spec: {e}"))?;
+	process.resources.uinput_proxy = start_uinput_proxy(spec).await;
 
 	let devices = sandbox_devices(&spec.sandbox, spec.host_gamepads);
 	// The nodes directly in /dev, so the device task can remove them when they go away.
@@ -495,22 +541,7 @@ async fn start_sandbox(
 			_ => None,
 		})
 		.collect();
-	// The uinput proxy, at /dev/uinput in the sandbox.
-	process.resources.uinput_proxy = {
-		let (session_name, tag) = (spec.session_name.to_string(), super::device_tag(&spec.session_name));
-		let seat_input = spec.seat_input.clone();
-		tokio::task::spawn_blocking(move || UinputProxy::start(&session_name, &tag, seat_input))
-			.await
-			.map_err(|e| e.to_string())
-			.and_then(|result| result)
-			.map_err(|e| {
-				tracing::warn!(
-					"Applications in the sandbox cannot create input devices (such as Steam Input's controllers): the uinput proxy failed: {e}."
-				)
-			})
-			.ok()
-	};
-	let plan = MountPlan {
+	let mut args = bwrap_args(&MountPlan {
 		devices,
 		uinput: process
 			.resources
@@ -525,51 +556,12 @@ async fn start_sandbox(
 		private_runtime: Some(private_runtime(&runtime_dir, spec)),
 		x11_sockets: x11_sockets(),
 		x11_locks: x11_locks(),
-	};
-	let mut args = bwrap_args(&plan);
+	});
 	args.extend(["--".into(), INIT_PATH.into(), INIT_ARG.into(), init_arg.into()]);
 
 	check_stop(stop)?;
-	let mut command = tokio::process::Command::new(bwrap);
-	command.args(&args).env_clear();
-	// bwrap sets NO_NEW_PRIVS, so fusermount (setuid) cannot mount an AppImage. With this, the
-	// AppImage runtime extracts the image instead. The application's environment can override it.
-	command.env("APPIMAGE_EXTRACT_AND_RUN", "1");
-	for entry in &spec.envs {
-		if let Some((key, value)) = entry.split_once('=') {
-			command.env(key, value);
-		}
-	}
-	if spec.steam_integration {
-		command.env("PATH", steam_path(&spec.envs));
-	}
-	// Always use the isolated runtime, even without a delegated cgroup. The
-	// init can provide a standalone session bus in that same namespace.
-	command.env("XDG_RUNTIME_DIR", &runtime_dir);
-	command.env(
-		"DBUS_SESSION_BUS_ADDRESS",
-		crate::runtime::unix_address(&runtime_dir.join("bus")),
-	);
-	command.env_remove("DBUS_SESSION_BUS_PID");
-	command.env_remove("DBUS_SESSION_BUS_WINDOWID");
-	command.env_remove("MOONSHINE_MANAGEMENT_BUS");
-	command.env_remove("PYROSHINE_MANAGEMENT_BUS");
-	command
-		.stdin(Stdio::null())
-		.stdout(standard_io(&spec.stdout, &spec.name, Priority::Info)?)
-		.stderr(standard_io(&spec.stderr, &spec.name, Priority::Error)?);
-
-	// Give bwrap its fds at fixed numbers.
-	let mut fds = vec![
-		(info_write.as_raw_fd(), INFO_FD),
-		(go_read.as_raw_fd(), GO_FD),
-		(ready_write.as_raw_fd(), READY_FD),
-		(exe.as_raw_fd(), EXE_FD),
-		(manager_read.as_raw_fd(), MANAGER_FD),
-	];
-	if let Some(read) = &session_select {
-		fds.push((read.as_raw_fd(), SESSION_SELECT_FD));
-	}
+	let mut command = bwrap_command(spec, bwrap, &args, &runtime_dir)?;
+	let fds = child_pipes.numbers();
 	let cgroup_procs = process.resources.cgroup.as_ref().map(SandboxCgroup::procs_fd);
 	// SAFETY: only async-signal-safe calls (write, dup2) between fork and exec.
 	unsafe {
@@ -586,7 +578,6 @@ async fn start_sandbox(
 			dup_to_fixed(&fds)
 		});
 	}
-
 	tracing::info!(
 		command = ?spec.command,
 		profile = ?spec.profile_home,
@@ -602,66 +593,106 @@ async fn start_sandbox(
 			.map_err(|e| LaunchError::Setup(format!("Failed to start bwrap: {e}")))?,
 	);
 	// The child has its copies now.
-	drop((info_write, go_read, ready_write, exe, manager_read, session_select));
+	drop(child_pipes);
 
-	// 2. The init's host PID.
-	let init_pid = match tokio::time::timeout(SETUP_TIMEOUT, read_child_pid(info_read)).await {
-		Ok(Ok(pid)) => pid,
-		Ok(Err(())) | Err(_) => {
+	let init_pid = match tokio::time::timeout(SETUP_TIMEOUT, read_child_pid(pipes.info)).await {
+		Ok(Some(pid)) => pid,
+		_ => {
 			return Err(LaunchError::Setup(
 				"bwrap did not start the sandbox. Check that unprivileged user namespaces are allowed.".into(),
 			));
 		},
 	};
+	let pid = rustix::process::Pid::from_raw(init_pid).ok_or_else(|| format!("bwrap reported PID {init_pid}."))?;
 	process.init = Some(
-		rustix::process::pidfd_open(
-			rustix::process::Pid::from_raw(init_pid)
-				.ok_or_else(|| tracing::error!("bwrap reported PID {init_pid}."))?,
-			rustix::process::PidfdFlags::empty(),
-		)
-		.map_err(|e| tracing::error!("Failed to open a pidfd for the sandbox: {e}"))?,
+		rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
+			.map_err(|e| format!("Cannot watch the sandbox's init: {e}"))?,
 	);
 	owner.init_pid.store(init_pid as u32, Ordering::Release);
 
-	// 3. The init runs, so bwrap's setup is done.
+	// The init runs, so bwrap's setup is done.
 	if !matches!(
-		tokio::time::timeout(SETUP_TIMEOUT, read_ready(ready_read)).await,
+		tokio::time::timeout(SETUP_TIMEOUT, read_ready(pipes.ready)).await,
 		Ok(true)
 	) {
 		return Err(LaunchError::Setup("The sandbox's init did not start.".into()));
 	}
-
 	check_stop(stop)?;
-	// 4. The device helper.
-	let helper_socket = match start_device_helper(init_pid, &mut process.resources.helper).await {
-		Ok(helper) => helper,
-		Err(()) => {
-			return Err(LaunchError::Setup(
-				"The sandbox-devices helper failed; see the log.".into(),
-			));
-		},
-	};
-
+	let helper_socket = start_device_helper(init_pid, &mut process.resources.helper)
+		.await
+		.map_err(|e| format!("The sandbox-devices helper failed: {e}"))?;
 	check_stop(stop)?;
-	// 5. Release the init.
-	write_all(&go_write, b"1")?;
-	drop(go_write);
+	// Release the init.
+	write_all(pipes.go, b"1")?;
 
-	// 6. The device task.
 	process.resources.devices = DeviceTask::start(
 		super::device_tag(&spec.session_name),
 		helper_socket,
 		spec.host_gamepads,
 		bound_nodes,
 	)
+	.inspect_err(|error| tracing::error!(%error, "Controllers connected later will not reach the sandbox"))
 	.ok();
-
 	Ok(())
 }
 
-impl From<()> for LaunchError {
-	fn from((): ()) -> Self {
-		Self::Setup("The sandbox could not be set up; see the log.".into())
+/// The uinput proxy, at `/dev/uinput` in the sandbox. Applications work without it.
+async fn start_uinput_proxy(spec: &LaunchSpec) -> Option<UinputProxy> {
+	let (session_name, tag) = (spec.session_name.clone(), super::device_tag(&spec.session_name));
+	let seat_input = spec.seat_input.clone();
+	tokio::task::spawn_blocking(move || UinputProxy::start(&session_name, &tag, seat_input))
+		.await
+		.map_err(|e| e.to_string())
+		.and_then(|result| result)
+		.inspect_err(|e| {
+			tracing::warn!(
+				"Applications in the sandbox cannot create input devices (such as Steam Input's controllers): the uinput proxy failed: {e}."
+			)
+		})
+		.ok()
+}
+
+/// bwrap with the application's environment and output, without its descriptors.
+fn bwrap_command(
+	spec: &LaunchSpec,
+	bwrap: &Path,
+	args: &[OsString],
+	runtime_dir: &Path,
+) -> Result<tokio::process::Command, LaunchError> {
+	let mut command = tokio::process::Command::new(bwrap);
+	command.args(args).env_clear();
+	// bwrap sets NO_NEW_PRIVS, so fusermount (setuid) cannot mount an AppImage. With this, the
+	// AppImage runtime extracts the image instead. The application's environment can override it.
+	command.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+	command.envs(spec.envs.iter().filter_map(|entry| entry.split_once('=')));
+	if spec.steam_integration {
+		command.env("PATH", steam_path(&spec.envs));
+	}
+	// Always use the isolated runtime, even without a delegated cgroup. The
+	// init can provide a standalone session bus in that same namespace.
+	command.env("XDG_RUNTIME_DIR", runtime_dir);
+	command.env(
+		"DBUS_SESSION_BUS_ADDRESS",
+		crate::runtime::unix_address(&runtime_dir.join("bus")),
+	);
+	for variable in [
+		"DBUS_SESSION_BUS_PID",
+		"DBUS_SESSION_BUS_WINDOWID",
+		"MOONSHINE_MANAGEMENT_BUS",
+		"PYROSHINE_MANAGEMENT_BUS",
+	] {
+		command.env_remove(variable);
+	}
+	command
+		.stdin(Stdio::null())
+		.stdout(standard_io(&spec.stdout, &spec.name, Priority::Info)?)
+		.stderr(standard_io(&spec.stderr, &spec.name, Priority::Error)?);
+	Ok(command)
+}
+
+impl From<String> for LaunchError {
+	fn from(reason: String) -> Self {
+		Self::Setup(reason)
 	}
 }
 
@@ -705,14 +736,14 @@ fn prepare_user_manager(spec: &LaunchSpec, runtime_dir: &Path) -> Option<(Sandbo
 }
 
 /// Start the device helper for the sandbox whose init has `init_pid`, and wait for its `ready`.
-async fn start_device_helper(init_pid: i32, helper: &mut Option<std::process::Child>) -> Result<OwnedFd, ()> {
+async fn start_device_helper(init_pid: i32, helper: &mut Option<std::process::Child>) -> Result<OwnedFd, String> {
 	let (ours, theirs) = rustix::net::socketpair(
 		rustix::net::AddressFamily::UNIX,
 		rustix::net::SocketType::SEQPACKET,
 		rustix::net::SocketFlags::CLOEXEC,
 		None,
 	)
-	.map_err(|e| tracing::error!("Failed to create the device helper's socket: {e}"))?;
+	.map_err(|e| format!("cannot create its socket: {e}"))?;
 
 	let mut command = std::process::Command::new("/proc/self/exe");
 	command.arg(DEVICES_ARG).arg(init_pid.to_string());
@@ -726,11 +757,11 @@ async fn start_device_helper(init_pid: i32, helper: &mut Option<std::process::Ch
 		command
 			.stdin(Stdio::null())
 			.spawn()
-			.map_err(|e| tracing::error!("Failed to start the sandbox-devices helper: {e}"))?,
+			.map_err(|e| format!("cannot start it: {e}"))?,
 	);
 	drop(theirs);
 
-	let ours = tokio::task::spawn_blocking(move || -> Result<OwnedFd, String> {
+	tokio::task::spawn_blocking(move || -> Result<OwnedFd, String> {
 		let timeout =
 			rustix::net::sockopt::set_socket_timeout(&ours, rustix::net::sockopt::Timeout::Recv, Some(SETUP_TIMEOUT));
 		timeout.map_err(|e| e.to_string())?;
@@ -745,15 +776,8 @@ async fn start_device_helper(init_pid: i32, helper: &mut Option<std::process::Ch
 			Err(reply.trim_start_matches("error ").to_string())
 		}
 	})
-	.await;
-
-	match ours {
-		Ok(Ok(socket)) => Ok(socket),
-		failure => {
-			tracing::error!(?failure, "The sandbox-devices helper failed");
-			Err(())
-		},
-	}
+	.await
+	.map_err(|e| e.to_string())?
 }
 
 const _: () = assert!(STOP_TIMEOUT.as_secs() < STOP_WAIT.as_secs());

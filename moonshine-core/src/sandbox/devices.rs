@@ -70,12 +70,9 @@ pub(super) struct DeviceTask {
 impl DeviceTask {
 	/// Start the task. `helper` is the device helper's socket, after its `ready`. `bound` are the
 	/// nodes directly in `/dev` that bwrap bound when the sandbox started.
-	pub fn start(tag: String, helper: OwnedFd, host_gamepads: bool, bound: Vec<String>) -> Result<Self, ()> {
-		let monitor = open_monitor().map_err(|e| tracing::error!("Failed to listen to udev events: {e}"))?;
-		let pipe = || {
-			rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK)
-				.map_err(|e| tracing::error!("Failed to create a pipe: {e}"))
-		};
+	pub fn start(tag: String, helper: OwnedFd, host_gamepads: bool, bound: Vec<String>) -> std::io::Result<Self> {
+		let monitor = open_monitor()?;
+		let pipe = || rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK);
 		let (stop_rx, stop_tx) = pipe()?;
 		let (wake_rx, wake_tx) = pipe()?;
 		let announcements = Arc::new(Announcements {
@@ -101,8 +98,7 @@ impl DeviceTask {
 					announcements: thread_announcements,
 				}
 				.run(&monitor, &stop_rx, &wake_rx)
-			})
-			.map_err(|e| tracing::error!("Failed to start the device thread: {e}"))?;
+			})?;
 		Ok(Self {
 			stop: Some(stop_tx),
 			thread: Some(thread),
