@@ -1,0 +1,105 @@
+//! Constructors and seeded state for tests of other modules.
+
+use crate::ShutdownReason;
+use crate::session::SessionContext;
+use crate::session::SessionKeyData;
+use crate::session::authorization::StreamAuthorization;
+use crate::session::failure::StopCauseSlot;
+use async_shutdown::ShutdownManager;
+use std::net::IpAddr;
+use std::time::SystemTime;
+use tokio::sync::watch;
+
+use super::SessionManager;
+use super::backend::SessionBackend;
+use super::session_core::SessionCore;
+use super::state::{Lifecycle, LiveSession, SessionRecord};
+
+#[cfg(test)]
+impl SessionManager {
+	/// Manager with default stream configuration, for RTSP/ingress tests.
+	pub(crate) fn for_test(shutdown: ShutdownManager<ShutdownReason>) -> Self {
+		Self::new(
+			Default::default(),
+			Default::default(),
+			Default::default(),
+			Default::default(),
+			Default::default(),
+			"127.0.0.1".into(),
+			30,
+			false,
+			Default::default(),
+			Default::default(),
+			shutdown,
+		)
+		.unwrap()
+	}
+
+	/// Seed reporting state without opening the production compositor or audio
+	/// sockets. D-Bus tests exercise subscriptions/snapshots over this record;
+	/// backend lifetime behavior is covered by the lifecycle harness.
+	pub(crate) async fn reporting_session_for_test(
+		&self,
+		context: SessionContext,
+	) -> watch::Sender<Option<moonshine_management::dto::ForegroundApplication>> {
+		let (sender, foreground) = watch::channel(None);
+		let mut guard = self.core.lock().await;
+		assert!(matches!(guard.lifecycle, Lifecycle::Idle));
+		guard.lifecycle = Lifecycle::Live(Box::new(LiveSession {
+			record: SessionRecord {
+				epoch: 1,
+				stop: ShutdownManager::new(),
+				launch_stop: ShutdownManager::new(),
+				context,
+				foreground,
+				steam_game: None,
+				streams: None,
+				application_unit: None,
+				start_latches: Vec::new(),
+				started_at: SystemTime::now(),
+				first_generation: None,
+				cause: StopCauseSlot::default(),
+				capture: None,
+				desktop_lease: None,
+			},
+			state: None,
+			transition: None,
+		}));
+		sender
+	}
+
+	/// Attach a Steam game state to the live test session, as launching a
+	/// Steam game does.
+	pub(crate) async fn report_steam_game_for_test(
+		&self,
+	) -> watch::Sender<Option<moonshine_management::dto::SteamGameDetails>> {
+		let (sender, receiver) = watch::channel(None);
+		let mut guard = self.core.lock().await;
+		guard.live().expect("a live test session").record.steam_game = Some(receiver);
+		sender
+	}
+
+	/// Start an authorization generation without launching a session, as an
+	/// authenticated `/launch` would.
+	pub(crate) async fn authorize_client_for_test(&self, client_ip: IpAddr) -> StreamAuthorization {
+		self.core.authorize_client_for_test(client_ip).await
+	}
+
+	pub(crate) async fn authorize_encrypted_rtsp_for_test(&self, client_ip: IpAddr, keys: SessionKeyData) {
+		let mut guard = self.core.lock().await;
+		guard.rotate_authorization(client_ip, false, None).unwrap();
+		let keys = keys.with_rtsp_encryption(true);
+		guard.key_ledger.reserve_rtsp_key(&keys).unwrap();
+		let keys = guard.key_ledger.publish(keys);
+		guard.keys_tx = Some(watch::channel(keys).0);
+	}
+}
+
+#[cfg(test)]
+impl<B: SessionBackend> SessionCore<B> {
+	pub(crate) async fn authorize_client_for_test(&self, client_ip: IpAddr) -> StreamAuthorization {
+		let mut guard = self.lock().await;
+		guard.rotate_authorization(client_ip, false, None).unwrap();
+		guard.authorization_tx.as_ref().unwrap().borrow().clone()
+	}
+}

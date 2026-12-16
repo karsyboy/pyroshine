@@ -1,0 +1,503 @@
+//! Negotiation, PLAY and resume: committing a client's media epoch to the
+//! session.
+
+use crate::session::ResumeRequest;
+use crate::session::SessionContext;
+use crate::session::SessionKeyData;
+use crate::session::authorization::StreamAuthorization;
+use crate::session::capture::CapturePacing;
+use crate::session::stream::audio::AudioStreamContext;
+use crate::session::stream::video::VideoStreamContext;
+use std::net::IpAddr;
+use std::time::Instant;
+use tokio::sync::watch;
+
+use super::SessionShutdownReason;
+use super::backend::{ResumePlan, SessionBackend, StartRequest};
+use super::session_core::SessionCore;
+use super::state::{PendingStreams, SessionManagerInner, SessionState};
+use super::transition::TransitionKind;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ReconnectDecision {
+	FastResume,
+	Reconfigure {
+		video_changed_fields: Vec<&'static str>,
+		audio_changed: bool,
+	},
+	RejectShuttingDown,
+}
+
+pub(super) fn reconnect_decision(
+	active_video: &VideoStreamContext,
+	requested_video: &VideoStreamContext,
+	active_audio: &AudioStreamContext,
+	requested_audio: &AudioStreamContext,
+	shutting_down: bool,
+) -> ReconnectDecision {
+	if shutting_down {
+		return ReconnectDecision::RejectShuttingDown;
+	}
+	let video_changed_fields = active_video.changed_fields(requested_video);
+	let audio_changed = active_audio != requested_audio;
+	if video_changed_fields.is_empty() && !audio_changed {
+		ReconnectDecision::FastResume
+	} else {
+		ReconnectDecision::Reconfigure {
+			video_changed_fields,
+			audio_changed,
+		}
+	}
+}
+
+impl<B: SessionBackend> SessionCore<B> {
+	/// Set the video and audio stream contexts after receiving RTSP ANNOUNCE.
+	///
+	/// For an active session the live epoch is paused first; the contexts are
+	/// published (and may be committed by PLAY) only after that barrier.
+	pub(crate) async fn set_stream_context(
+		&self,
+		grant: &StreamAuthorization,
+		video_stream_context: VideoStreamContext,
+		audio_stream_context: AudioStreamContext,
+		session_id_v1: bool,
+	) -> Result<(), ()> {
+		// RTSP validates first to return a precise error; this guard keeps any
+		// other caller from pausing or replacing a working epoch with values
+		// the encoders, timers or transport cannot use.
+		if let Err(reason) = video_stream_context.validate().and_then(|()| {
+			crate::session::negotiation::validate_audio_packet_duration(audio_stream_context.packet_duration_ms)
+		}) {
+			tracing::warn!(
+				reason,
+				"Rejecting invalid stream negotiation before changing the session"
+			);
+			return Err(());
+		}
+		let pending = PendingStreams {
+			video: video_stream_context,
+			audio: audio_stream_context,
+			generation: grant.generation(),
+		};
+		let (ticket, pause) = {
+			let mut guard = self.lock().await;
+			if !guard.is_current(grant) {
+				tracing::warn!(
+					generation = grant.generation(),
+					"Rejecting RTSP ANNOUNCE from a replaced launch/resume generation"
+				);
+				return Err(());
+			}
+			let resume_request = guard.resume_request.clone();
+			let Some(live) = guard.live() else {
+				tracing::warn!("SetStreamContext rejected: no active session");
+				return Err(());
+			};
+			if let Some(transition) = live.transition {
+				tracing::warn!(in_progress = ?transition.kind, "SetStreamContext rejected: a session transition is in progress");
+				return Err(());
+			}
+			let (video, audio) = (&pending.video, &pending.audio);
+			let pause = match &live.state {
+				Some(SessionState::Launched(_)) => {
+					tracing::debug!("Stream contexts received via RTSP ANNOUNCE.");
+					None
+				},
+				Some(SessionState::Active(active)) => {
+					let (active_video, active_audio) = live
+						.record
+						.streams
+						.as_ref()
+						.expect("active sessions record their streams");
+					let changed = active_video.changed_fields(video);
+					let audio_changed = active_audio != audio;
+					tracing::info!(
+						active_width = active_video.width,
+						active_height = active_video.height,
+						active_fps = active_video.fps,
+						active_codec = %active_video.format.codec,
+						active_chroma = %active_video.format.chroma,
+						active_bit_depth = active_video.format.bit_depth.bits(),
+						active_hdr = active_video.format.hdr,
+						active_bitrate = active_video.bitrate,
+						requested_width = video.width,
+						requested_height = video.height,
+						requested_fps = video.fps,
+						requested_codec = %video.format.codec,
+						requested_chroma = %video.format.chroma,
+						requested_bit_depth = video.format.bit_depth.bits(),
+						requested_hdr = video.format.hdr,
+						requested_bitrate = video.bitrate,
+						changed_fields = ?changed,
+						audio_changed,
+						"Reconnect negotiation received"
+					);
+					if let Some(request) = resume_request
+						&& (request
+							.resolution
+							.is_some_and(|value| value != (video.width, video.height))
+							|| request.refresh_rate.is_some_and(|value| value != video.fps)
+							|| request.hdr.is_some_and(|value| value != video.format.hdr))
+					{
+						tracing::warn!(
+							?request,
+							"HTTP resume parameters differ from authoritative RTSP negotiation"
+						);
+					}
+					// Every reconnect needs a barrier, including identical-mode resume.
+					Some(self.backend.pause(active, true, true))
+				},
+				Some(SessionState::Initialized(_)) => {
+					tracing::warn!("SetStreamContext rejected: session not yet launched (Initialized state)");
+					return Err(());
+				},
+				None => unreachable!("state is checked out only by a transition"),
+			};
+			match pause {
+				None => {
+					publish_pending(&mut guard, pending, session_id_v1);
+					return Ok(());
+				},
+				Some(pause) => (guard.begin_transition(TransitionKind::Announce)?, pause),
+			}
+		};
+
+		let core = self.clone();
+		let grant = grant.clone();
+		let task = tokio::spawn(async move {
+			let result = ticket.stop.wrap_cancel(pause).await;
+			let mut guard = core.lock().await;
+			let committable = guard.committable(&ticket).is_some();
+			guard.end_transition(&ticket);
+			let outcome = match result {
+				Ok(Ok(())) if committable && guard.is_current(&grant) => {
+					publish_pending(&mut guard, pending, session_id_v1);
+					Ok(())
+				},
+				Ok(Ok(())) => {
+					tracing::warn!("Discarding ANNOUNCE contexts from a replaced generation or stopping session");
+					Err(())
+				},
+				// A failed pause may have paused one medium and not the other, and
+				// means a media worker no longer answers. Neither the old epoch nor
+				// a new negotiation can be trusted: hand the session to teardown.
+				Ok(Err(())) => {
+					if committable {
+						tracing::error!(epoch = ticket.epoch, "Reconnect pause failed; stopping the session");
+						core.begin_teardown(&mut guard, Some(ticket.epoch), SessionShutdownReason::TransitionFailed);
+					}
+					Err(())
+				},
+				Err(_) => Err(()),
+			};
+			drop(guard);
+			drop(ticket);
+			outcome
+		});
+		task.await.map_err(|e| tracing::error!("ANNOUNCE task failed: {e}"))?
+	}
+
+	/// Start the streams of a launched session, or commit a reconnect epoch of
+	/// an active one.
+	///
+	/// `grant` must be the authorization under which the pending contexts were
+	/// announced; PLAY from a replaced generation cannot commit them. Every
+	/// prerequisite is checked before anything moves, so a duplicate,
+	/// premature or stale PLAY leaves the session (and its application) as is.
+	pub(crate) async fn start_session(&self, grant: &StreamAuthorization) -> Result<(), ()> {
+		enum Work<B: SessionBackend> {
+			Start(B::Launched, StartRequest),
+			Resume(B::Active, ResumePlan),
+		}
+		let (ticket, work, video, audio) = {
+			let mut guard = self.lock().await;
+			let announced = guard.pending.as_ref().map(|pending| pending.generation);
+			if !guard.is_current(grant) || announced != Some(grant.generation()) {
+				tracing::warn!(
+					generation = grant.generation(),
+					pending_generation = ?announced,
+					"Rejecting RTSP PLAY without a pending ANNOUNCE from the current generation"
+				);
+				return Err(());
+			}
+			let authorization_rx = guard
+				.authorization_tx
+				.as_ref()
+				.map(watch::Sender::subscribe)
+				.expect("a current grant implies an authorization channel");
+			let generation = grant.generation();
+			let capture_pacing = if grant.vrr_requested() {
+				CapturePacing::Vrr
+			} else {
+				CapturePacing::Fixed
+			};
+			let Some(keys) = guard.keys_tx.as_ref().map(|keys_tx| keys_tx.borrow().clone()) else {
+				tracing::warn!("StartSession rejected: the session has no published keys");
+				return Err(());
+			};
+			let Some(live) = guard.live() else {
+				tracing::warn!("StartSession rejected: no active session");
+				return Err(());
+			};
+			match &live.state {
+				Some(SessionState::Launched(_) | SessionState::Active(_)) => {},
+				Some(SessionState::Initialized(_)) => {
+					tracing::warn!("StartSession rejected: session not yet launched");
+					return Err(());
+				},
+				None => {
+					tracing::warn!("StartSession rejected: a session transition is in progress");
+					return Err(());
+				},
+			}
+			let ticket = guard.begin_transition(TransitionKind::Start)?;
+			// Prerequisites hold; consume the announcement and check out the state.
+			let PendingStreams { video, audio, .. } = guard.pending.take().expect("checked above");
+			let resume_request = guard.resume_request.take();
+			let live = guard.live().expect("checked above");
+			let work = match live.state.take().expect("checked above") {
+				SessionState::Launched(launched) => Work::<B>::Start(
+					launched,
+					StartRequest {
+						video: video.clone(),
+						audio: audio.clone(),
+						capture_pacing,
+						generation,
+						authorization_rx,
+						stop: live.record.stop.clone(),
+					},
+				),
+				SessionState::Active(active) => {
+					if let Some(transition) = live.transition.as_mut() {
+						transition.kind = TransitionKind::Resume;
+					}
+					let (active_video, active_audio) = live
+						.record
+						.streams
+						.as_ref()
+						.expect("active sessions record their streams");
+					let plan = match reconnect_decision(
+						active_video,
+						&video,
+						active_audio,
+						&audio,
+						live.record.stop.is_shutdown_triggered(),
+					) {
+						ReconnectDecision::RejectShuttingDown => {
+							unreachable!("begin_transition rejects stopping sessions")
+						},
+						ReconnectDecision::FastResume => {
+							tracing::info!("Reconnect stream configuration unchanged; using fast resume path");
+							ResumePlan {
+								video: None,
+								audio: audio.clone(),
+								capture_pacing,
+								generation,
+								keys: keys.clone(),
+							}
+						},
+						ReconnectDecision::Reconfigure {
+							video_changed_fields,
+							audio_changed,
+						} => {
+							if !video_changed_fields.is_empty() {
+								tracing::info!(changed_fields = ?video_changed_fields, "Recreating video pipeline for changed reconnect configuration");
+							}
+							if audio_changed {
+								tracing::info!("Recreating audio epoch for changed reconnect configuration");
+							}
+							ResumePlan {
+								video: (!video_changed_fields.is_empty()).then(|| video.clone()),
+								audio: audio.clone(),
+								capture_pacing,
+								generation,
+								keys: keys.clone(),
+							}
+						},
+					};
+					tracing::debug!(?resume_request, "Committing reconnect PLAY");
+					Work::Resume(active, plan)
+				},
+				SessionState::Initialized(_) => unreachable!("checked above"),
+			};
+			(ticket, work, video, audio)
+		};
+
+		let core = self.clone();
+		let grant = grant.clone();
+		let task = tokio::spawn(async move {
+			let outcome = match work {
+				Work::Start(launched, request) => {
+					tracing::info!("Starting session streams.");
+					let result = ticket.stop.wrap_cancel(core.backend.start(launched, request)).await;
+					let mut guard = core.lock().await;
+					match result {
+						Ok(Ok((active, latches))) => {
+							let state = SessionState::Active(active);
+							match guard.committable(&ticket) {
+								Some(live) => {
+									// The backend applied the authoritative RTSP output mode
+									// before starting streams; publish it like a reconnect.
+									record_negotiated_mode(&mut live.record.context, &video, &audio);
+									live.record.streams = Some((video, audio));
+									live.record.start_latches = latches;
+									live.state = Some(state);
+									live.transition = None;
+									guard.progress_at = Instant::now();
+									Ok(())
+								},
+								None => {
+									guard.orphan(&ticket, state);
+									Err(())
+								},
+							}
+						},
+						Ok(Err(())) => {
+							tracing::error!("Failed to start session streams.");
+							core.fail_transition(&mut guard, &ticket, None);
+							Err(())
+						},
+						Err(_) => Err(()),
+					}
+				},
+				Work::Resume(mut active, plan) => {
+					let result = ticket.stop.wrap_cancel(core.backend.resume(&mut active, plan)).await;
+					let mut guard = core.lock().await;
+					let state = SessionState::Active(active);
+					let current = guard.is_current(&grant);
+					match result {
+						Ok(Ok(())) => match guard.committable(&ticket) {
+							Some(live) => {
+								// Record what the workers now run either way, so the next
+								// reconnect compares against reality.
+								record_negotiated_mode(&mut live.record.context, &video, &audio);
+								live.record.streams = Some((video, audio));
+								live.state = Some(state);
+								live.transition = None;
+								guard.progress_at = Instant::now();
+								if current {
+									Ok(())
+								} else {
+									// A newer `/resume` replaced this PLAY's generation while it
+									// reconfigured. Its epoch was activated for the old
+									// generation, which the media senders no longer serve;
+									// the new client's ANNOUNCE/PLAY activates its own epoch.
+									tracing::warn!(
+										generation = grant.generation(),
+										"Reconnect PLAY was superseded by a newer resume; not activating its epoch"
+									);
+									Err(())
+								}
+							},
+							None => {
+								guard.orphan(&ticket, state);
+								Err(())
+							},
+						},
+						// A partially applied reconfiguration cannot be trusted; the
+						// application is stopped cleanly with the rest of the session.
+						Ok(Err(())) => {
+							tracing::error!("Reconnect reconfiguration failed.");
+							core.fail_transition(&mut guard, &ticket, Some(state));
+							Err(())
+						},
+						Err(_) => {
+							guard.orphan(&ticket, state);
+							Err(())
+						},
+					}
+				},
+			};
+			drop(ticket);
+			outcome
+		});
+		task.await
+			.map_err(|e| tracing::error!("Session start task failed: {e}"))?
+	}
+
+	/// Update keys and retain authenticated session-level resume parameters.
+	///
+	/// A resume starts a new authorization generation for `client_ip`: the
+	/// previous client's RTSP, control and media discovery stop being accepted.
+	pub(crate) async fn resume_session(
+		&self,
+		keys: SessionKeyData,
+		request: ResumeRequest,
+		client_ip: IpAddr,
+	) -> Result<(), ()> {
+		let mut guard = self.lock().await;
+		let resumable = match guard.live() {
+			Some(live) if live.record.stop.is_shutdown_triggered() => {
+				tracing::warn!("Session is shutting down; rejecting resume key update.");
+				return Err(());
+			},
+			// A reconnect: the resuming client's PLAY resumes the streams.
+			Some(live) if live.record.streams.is_some() => true,
+			// Launched (or launching), but the client gave up before its first
+			// ANNOUNCE/PLAY. Clients resume because the host reports the game as
+			// running; the resuming client's ANNOUNCE/PLAY starts the streams.
+			// An initialized session or a first PLAY in progress is refused.
+			Some(live) => matches!(
+				(&live.state, live.transition.map(|transition| transition.kind)),
+				(Some(SessionState::Launched(_)), None) | (None, Some(TransitionKind::Launch))
+			),
+			None => false,
+		};
+		if !resumable {
+			tracing::warn!("No launched session to update keys for.");
+			return Err(());
+		}
+		if guard.keys_tx.is_none() {
+			tracing::warn!("Active streaming session has no key sender; rejecting resume.");
+			return Err(());
+		}
+		// Consume the encrypted RTSP admission before changing the desktop,
+		// rotating authorization or publishing the key to stream workers.
+		let keys = guard
+			.key_ledger
+			.publish_admitted(keys)
+			.map_err(|error| tracing::warn!(?error, "Rejected resume key publication"))?;
+		if let Some(client) = request.client_identity.clone()
+			&& let Some(lease) = guard.live().and_then(|live| live.record.desktop_lease.clone())
+		{
+			// Administrative work only. Serialize client selection with resume
+			// generations; no frame or input-event loop performs this RPC.
+			tokio::task::spawn_blocking(move || crate::desktop::Client::observer(lease).select_client(client))
+				.await
+				.map_err(|e| tracing::warn!("Desktop client selection task failed: {e}"))?
+				.map_err(|e| tracing::warn!("Cannot apply the resuming client's desktop scale: {e}"))?;
+		}
+		guard.rotate_authorization(client_ip, request.vrr_requested, request.browser.clone())?;
+		// The admitted keys and authorization are published under the same lock.
+		// Legacy plaintext RTSP can still reuse keys without resetting host nonces.
+		if let Some(keys_tx) = &guard.keys_tx {
+			keys_tx.send_replace(keys);
+		}
+		// Contexts announced under the previous generation must not be committed.
+		guard.pending = None;
+		guard.resume_request = Some(request);
+
+		Ok(())
+	}
+}
+
+/// Publish the negotiated output/audio mode an epoch actually runs with.
+fn record_negotiated_mode(context: &mut SessionContext, video: &VideoStreamContext, audio: &AudioStreamContext) {
+	context.resolution = (video.width, video.height);
+	context.refresh_rate = video.fps;
+	context.hdr = video.format.hdr;
+	context.audio_channels = audio.audio_config.channels;
+	context.audio_channel_mask = audio.audio_config.channel_mask;
+}
+
+fn publish_pending<B: SessionBackend>(
+	guard: &mut SessionManagerInner<B>,
+	pending: PendingStreams,
+	session_id_v1: bool,
+) {
+	guard.pending = Some(pending);
+	guard.progress_at = Instant::now();
+	if session_id_v1 && let Some(tx) = &guard.authorization_tx {
+		tx.send_modify(StreamAuthorization::require_session_id);
+	}
+}
