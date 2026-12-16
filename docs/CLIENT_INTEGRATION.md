@@ -248,7 +248,7 @@ cargo test -p moonshine-core --lib -- app_scanner::catalog webserver steam_insta
 
 - `catalog::tests::launcher_identities_*`: own keys, manual overrides, equal
   titles, hidden entries.
-- `webserver::app_list_tests`: the `/applist` document.
+- `webserver::applications::app_list_tests`: the `/applist` document.
 - `app_scanner::steam::tests` and `app_scanner::service::tests::steam_shortcuts_*`:
   saved shortcut launch IDs, custom art, profile/file watches, catalog refresh,
   rename stability and retention during failed reads.

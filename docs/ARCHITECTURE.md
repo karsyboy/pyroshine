@@ -16,7 +16,7 @@ User-facing configuration lives in [CONFIGURATION.md](CONFIGURATION.md).
 | --- | --- | --- |
 | Root `moonshine` (`src/`) | `moonshine` binary, installed as `pyroshine` | CLI, configuration loading, host checks, service wiring, process shutdown; the desktop tray (`src/tray/`, run as a child process) |
 | `moonshine-core` | Library | Every server subsystem: protocol endpoints, pairing, sessions, compositor, encoders, transport, input |
-| `moonshine-tools` | `moonshine-bench` | Developer benchmark that drives the production session stack without a client |
+| `moonshine-tools` | `moonshine-bench`, `moonshine-library`, `moonshine-udp-probe`, `moonshine-desktop-probe`, `moonshine-pad-test`, `moonshine-sandbox-test` | Developer tools that drive the production code without a client |
 | `moonshine-management` | Library | Management contract: JSON documents, D-Bus names, error names and client proxies |
 | `web/` (npm, not Cargo) | Static files in `share/pyroshine/web` | The web management interface's React/Material UI frontend |
 
@@ -57,7 +57,6 @@ flowchart LR
   HTTP --> MGR
   RTSP --> MGR
   MGR --> Session
-  APP -- "Wayland / X11 surfaces" --> COMP
   APP -- "Wayland / XWayland surfaces" --> COMP
   APP -- "PulseAudio protocol" --> AUD
   COMP -- "DMA-BUF frames" --> VID -- "RTP video" --> C
@@ -72,11 +71,11 @@ flowchart LR
 | `src/main.rs` with `cli.rs`, `commands.rs`, `daemon.rs`, `probe.rs`, `services.rs`, `shutdown.rs` | Parse the command line, then run one subcommand or the server: load config, start the application library, run the host probes in a child process, construct services, handle SIGTERM/SIGINT and restarts | Session state |
 | `config.rs` | The configuration stages (see [configuration](#configuration-and-persistent-state)) | Runtime reconfiguration |
 | `app_scanner/` | The application catalog: discover Steam, Lutris, Heroic, Epic Games Launcher, Bottles, Faugus Launcher and desktop-entry applications, follow their changes, keep stable IDs and visibility choices, render box art | Sessions (a launch copies its entry) |
-| `healthcheck.rs`, `healthcheck/`, `gpu.rs` | Probe GPU, Vulkan, DMA-BUF and encoder profiles; verify the capture and encode devices are the same GPU | Encoding |
+| `healthcheck.rs`, `healthcheck/`, `gpu.rs` | Check the host (programs, permissions, ports); probe GPU, Vulkan, DMA-BUF and encoder profiles (`healthcheck/encoders.rs`); verify the capture and encode devices are the same GPU | Encoding |
 | `discovery.rs` | Advertise `_nvstream._tcp` over mDNS | — |
 | `tls.rs`, `clients.rs`, `state.rs`, `durable.rs` | Server identity, paired-client trust, durable `state.toml` | Session authorization |
 | `webserver/` | GameStream HTTP/HTTPS API: server info, app list, pairing, launch/resume/cancel, PyroWave bandwidth probe | Stream properties |
-| `calibration/` | UDP bandwidth calibration runs on the idle video port through the production sender; yields the port to sessions | Calibration runs |
+| `calibration/` | UDP bandwidth calibration runs on the idle video port through the production sender; yields the port to sessions | Stream sessions |
 | `rtsp.rs`, `rtsp/` | The RTSP server: bounded framing, SDP, the offered capabilities, and OPTIONS/DESCRIBE/SETUP/ANNOUNCE/PLAY. `rtsp/announce.rs` turns a client's request into validated stream contexts or a refusal | Encoders or sockets |
 | `ingress.rs` | Bounded, cancellable tasks for accepted HTTP, HTTPS and RTSP connections | Protocol semantics |
 | `session/manager.rs`, `session/manager/` | The single session's lifecycle, transitions, authorization generations, keys and teardown | Resource creation details |
@@ -114,11 +113,15 @@ of its own (`session/keys.rs`), which is none of these.
 
 Each subsystem has its own error type and converts it at its boundary; there is
 no global one. `StreamError` is what the capture backend and media workers
-report, `SessionError` why the session manager refused or could not finish a
-request, and `SessionFailure` what the operator is told about a launch. The
-component that fails logs the technical cause; the boundary that answers a
-client or the operator reports the outcome. Recovery and reported causes follow
-the error's data, never its wording.
+report, `StreamSetupError` why an audio, video or control stream could not be
+set up, `SessionError` why the session manager refused or could not finish a
+request, and `SessionFailure` what the operator is told about a launch. Pairing
+(`PairingError`), control input (`InputError`) and the sandbox (`LaunchError`)
+have their own.
+
+An error carries its reason to the place that handles it, which logs it once
+and answers the client or the operator. Recovery and reported causes follow the
+error's data, never its wording.
 
 ### Layout and upstream
 
@@ -345,6 +348,7 @@ carries its content time, from which the video stream derives the RTP
 timestamp (see [capture pacing](PIPELINE_OPTIMIZATION.md#capture-pacing-and-source-timing)).
 
 **Presentation.** Applications present through ordinary Wayland or X11 surfaces.
+
 **Capture.** Capture visibility and input focus are separate decisions:
 
 - *Direct export* hands the encoder the application's own DMA-BUF when it
@@ -388,12 +392,14 @@ transfer, primaries, matrix, range and HDR as independent negotiated properties.
 | Backend | Formats | Path |
 | --- | --- | --- |
 | Conventional (`pipeline/conventional.rs`, `pipeline/convert.rs`, `pipeline/backend.rs`) | H.264, HEVC, AV1 via Vulkan Video (Pixelforge), VA-API (`pipeline/vaapi/`) or NVENC (`pipeline/nvenc/`) | DMA-BUF import → compute conversion (with optional cursor/notification layers) into the encoder's input (a Vulkan image, an imported VA surface or a CUDA-imported Vulkan buffer) → asynchronous encode with bounded in-flight frames → rate-control padding removed (`pipeline/padding.rs`) → HDR SEI/OBU metadata on keyframes (`pipeline/hdr_sei.rs`) |
-| PyroWave (`pipeline/pyrowave.rs`, `pyrowave.rs`, `pyrowave_protocol.rs`) | Intra-only wavelet codec, 4:2:0/4:4:4, SDR/HDR10 | DMA-BUF import into a PyroWave-owned Vulkan device on the same GPU → GPU scale, color transform and encode → one frame at a time through send completion |
+| PyroWave (`pipeline/pyrowave.rs`, `pyrowave.rs`, `pyrowave/`, `pyrowave_protocol.rs`) | Intra-only wavelet codec, 4:2:0/4:4:4, SDR/HDR10 | DMA-BUF import into a PyroWave-owned Vulkan device on the same GPU → GPU scale, color transform and encode → one frame at a time through send completion |
 
 `pipeline/mod.rs` owns the encoding thread and the order of encoder *epochs* on
 it; each codec path is one epoch type with a loop that serves commands,
-receives one capture and submits it. What both share has one module: credits,
-client demand, epoch activation, overlays and failure handling. A conventional
+receives one capture and submits it. `pipeline/conventional/consumer.rs` and
+`pipeline/pyrowave/consumer.rs` hold the packet side of each path. What both
+share has one module: credits, client demand, epoch activation, overlays and
+failure handling. A conventional
 epoch also tracks what it owes the client after a loss (`pipeline/recovery.rs`).
 
 Conventional encoders sit behind `ConventionalEncoder` (`pipeline/backend.rs`)
@@ -406,7 +412,8 @@ ownership between drivers and frame-failure recovery are in
 **Transport** (`stream/video/transport/`). It never touches GPU resources: a
 batch carries the frame credit that its release returns to the pipeline.
 `packetizer.rs` keeps Moonlight's RTP/NV framing, Reed-Solomon
-FEC covers plaintext shards before optional per-shard AES-GCM encryption, and
+FEC covers plaintext shards before optional per-shard AES-GCM encryption,
+`delivery.rs` owns the `video-tx` thread and the client's endpoint, and
 `gso_socket.rs` sends with UDP GSO. PyroWave frames are paced across a
 bitrate-derived window and never faster than the host's Ethernet link. See
 [transport ownership](PIPELINE_OPTIMIZATION.md#transport-ownership-and-outcomes)
@@ -436,7 +443,8 @@ encrypts the payload in place when AES-CBC is negotiated. Each RTP packet
 contributes to two parity rows before it goes to the UDP sender. Every fourth
 packet completes the rows, which use Moonlight's fixed audio coefficients.
 Opus bitrate is bounded by Moonlight's 1400-byte audio packet
-limit. Reconnects follow the epoch barrier described under negotiation.
+limit. Encoding is in `encoder.rs`, RTP packets and parity in `rtp.rs`, and
+endpoint discovery and sending in `delivery.rs`. Reconnects follow the epoch barrier described under negotiation.
 
 The client chooses the layout; the Opus bitrate comes from an audio quality
 level that Pyrolight requests and other clients take from
@@ -454,7 +462,7 @@ peer authorization it decrypts AES-GCM control messages and dispatches:
 | Message class | Destination |
 | --- | --- |
 | Keyboard, text, mouse, scroll, touch, pen | Compositor input channel, injected into the Smithay seat with the compositor's focus |
-| Controller arrival, state, touchpad, motion, battery | `control/input/gamepad.rs` → uhid virtual pads (`control/input/virtual_pad/`) through the `gamepad-input` thread |
+| Controller arrival, state, touchpad, motion, battery | `control/input/gamepads.rs` (the `gamepad-input` thread, one `slot.rs` per controller) → uhid virtual pads (`control/input/virtual_pad/`) |
 | `StartB`, IDR requests, reference-frame invalidation, FEC status | Stream start latches and the video stream handle |
 | Ping | Active-peer liveness (`[stream].timeout`) |
 

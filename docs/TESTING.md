@@ -43,7 +43,7 @@ affect newer ones; every application sandbox stopped exactly once; bounded
 teardown. Control-stream peer replacement, silent and clean client loss and
 retained controllers are in `session/stream/control/`; media epochs, endpoint
 discovery and pause/stop interruption in `session/stream/video/tests.rs` and
-`session/stream/audio/mod.rs`; what an encoder answers to reported losses in
+`session/stream/audio/mod.rs` and `audio/pulse_server/tests/`; what an encoder answers to reported losses in
 `session/stream/video/pipeline/recovery.rs`.
 
 Managed Desktop Mode has a separate [physical KDE/GNOME acceptance matrix](DESKTOP_MODE.md#validation).
@@ -91,8 +91,8 @@ RTX 3080 in release builds, while a debug build's slower teardown passed.
 The sandbox tests (requirement `sandbox`: bubblewrap that can nest) run
 sandboxes named `pyroshine-test-<pid>-*` and never touch the live service's;
 the XWayland tests start private
-compositors. The device test creates virtual controllers through `/dev/uinput`
-and `/dev/uhid`.
+compositors. The device test creates virtual controllers through
+`/dev/uhid`.
 
 ## Lifecycle cycles on real hardware
 

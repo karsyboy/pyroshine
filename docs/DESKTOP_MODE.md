@@ -180,7 +180,20 @@ failure. Neither mode permits CPU video buffers or another GPU.
 
 ## Ownership and adapters
 
-`moonshine-core/src/desktop/` holds lifecycle-only control. The guard snapshots
+`moonshine-core/src/desktop/` holds lifecycle-only control; capture and input are
+in `session/capture/portal/`:
+
+| Concern | Code |
+| --- | --- |
+| The transaction: prepare, commit, restore, recover | `desktop/guard.rs` |
+| Recovery journal and the login it belongs to | `desktop/guard/journal.rs` |
+| Socket, caller checks and service loop | `desktop/guard/{requests,process,server}.rs` |
+| KDE and GNOME adapters | `desktop/native.rs`, `desktop/native/` |
+| Desktop audio routing, saved scales, reconnect grace | `desktop/{audio,preferences,grace}.rs` |
+| Consent, PipeWire negotiation and the capture thread | `session/capture/portal/{setup,negotiate,capture_loop}.rs` |
+| Portal revocation, screen lock and remote input | `session/capture/portal/{watcher,input}.rs` |
+
+The guard snapshots
 before mutation and persists each owned resource before native creation. It
 prepares an output while physical displays remain enabled. The capture worker
 validates native size/rate, importable frames and authorized input devices before

@@ -297,6 +297,10 @@ that only lowers `total` may be deferring captures instead.
 
 ### How It Works
 
+The benchmark is `moonshine-tools/src/bin/bench/`: `run.rs` drives one run,
+`matrix.rs` and `cycles.rs` repeat it, and `stats.rs` and `report.rs` summarize
+it.
+
 The tool launches the application through `SessionManager`, negotiates stream
 contexts, triggers stream gates and collects broadcast `FrameStats` after warmup.
 It reuses the production compositor/encode/packet path; see

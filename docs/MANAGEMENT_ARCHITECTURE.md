@@ -232,7 +232,9 @@ The launch path returns a typed
 instead of a bare error: an empty or missing command, an invalid hook, working
 directory or profile, a failed pre command or sandbox, an exit during launch
 with its exit status or signal,
-stream sockets, compositor start and manager state. `/launch` answers with it as
+stream sockets, compositor start and manager state. A failed socket names its
+stream and port; `session/system.rs` logs the typed cause (`StreamSetupError`)
+once. `/launch` answers with it as
 `status_message`, which Moonlight shows in its error dialog. A failure that
 ends a created session is also recorded as that session's `StopCause` in its
 `StopCauseSlot`; so are the application's exit (the exit status or signal of

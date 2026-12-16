@@ -220,7 +220,8 @@ recovery. The existing source-release and IDR recovery rules still apply.
 
 The shader writes each block sample by sample without private arrays or
 loops. Every converter first converts a small edge-padded pattern on its queue
-and compares it with the CPU reference in `convert::reference` (standard
+(`convert/self_check.rs`) and compares it with the CPU reference in
+`convert/reference.rs` (standard
 BT.709/BT.2020/PQ equations, round-to-nearest quantization); a mismatch fails
 the stream setup with an error naming the plane and block column, rather than
 streaming corrupted color. Edit `pipeline/shaders/convert.comp` and regenerate
@@ -236,8 +237,7 @@ The conversion writes into the encoder's current input slot
 chains directly onto that timeline point (`Frame::input(slot).wait(&[point])`)
 so VCN starts as soon as compute finishes on the GPU without a CPU fence
 round-trip in between; `InputConverter::finish_convert` then waits directly on
-that timeline semaphore value (bounded at 5 s, avoiding per-frame binary fence
-resets), samples GPU conversion timestamps 1-in-16, and releases the source
+that timeline semaphore value (bounded at 5 s), samples GPU conversion timestamps 1-in-16, and releases the source
 DMA-BUF and
 transient imports immediately, keeping source buffer hold time unchanged. A GPU
 that stops without reporting device loss stops the stream like device loss
@@ -430,7 +430,7 @@ into it and submits; everything after the encoded packet is shared. VA-API
 writes its own SPS/PPS/VPS, slice headers and AV1 OBUs (`vaapi/h264.rs`,
 `hevc.rs`, `av1.rs`) so the VUI, color description and level/tier (frame
 size, rate and bitrate) match the stream, and reads coded buffers on a
-readback thread; NVENC maps the CUDA-imported buffer and recovers from loss
+readback thread (`vaapi/readback.rs`); NVENC maps the CUDA-imported buffer and recovers from loss
 with reference invalidation. A stream's encoder is the one its profile was
 probed with; it never changes during a stream, and a failure is reported like
 any other encoder failure.
@@ -438,7 +438,7 @@ any other encoder failure.
 The native encoders share their input with other drivers, so ownership is
 explicit. The NVENC input buffer is released by the converter queue to
 `VK_QUEUE_FAMILY_EXTERNAL` (CUDA belongs to the same driver) before the
-conversion fence. VA surfaces come from another driver and are handed over
+conversion signals completion. VA surfaces come from another driver and are handed over
 through `VK_QUEUE_FAMILY_FOREIGN_EXT`, so VA-API needs
 `VK_EXT_queue_family_foreign`. Captured DMA-BUFs (game buffers, overlay
 layers) are written by other drivers too and are acquired on first use from
@@ -453,8 +453,8 @@ reconfiguration, so no frame converted for a new color description is encoded
 under the previous one.
 
 PyroWave is a separate codec (`bitStreamFormat` 100, older 16 and 3); it never impersonates a
-conventional codec and has no CPU or alternate-codec fallback. `pyrowave.rs`
-owns the C API's unsafe boundary: exact ABI checks, handle ownership, and
+conventional codec and has no CPU or alternate-codec fallback. `pyrowave.rs` and
+`pyrowave/` own the C API's unsafe boundary: exact ABI checks, handle ownership, and
 destroying child resources before the device and library. See
 [PyroWave](PYROWAVE.md).
 
@@ -520,6 +520,9 @@ pipeline, which stops the session.
 
 ## Transport ownership and outcomes
 
+Paths in this section are relative to
+`moonshine-core/src/session/stream/video/transport/`.
+
 `packetizer.rs` preserves Moonlight's RTP/NV framing and
 sequencing. Each frame's shards live in one contiguous `ShardBatch`
 (`shard_batch.rs`), which also carries network credits and transport outcomes.
@@ -537,8 +540,9 @@ TOS and IPv6 traffic class) and gives audio the interactive local priority, so
 it leads a priority-banded qdisc; video stays best effort there, as the default
 priomap would otherwise demote it.
 
-Packetization plans every FEC block first and writes into disjoint views of one
-pooled frame buffer. Each parity row overwrites its entire slot on the first
+Packetization plans every FEC block first (`packetizer/plan.rs`) and writes into
+disjoint views of one pooled frame buffer (`packetizer/writer.rs`); large frames
+share the parity and encryption work with the threads in `fec_pool.rs`. Each parity row overwrites its entire slot on the first
 input shard and accumulates the remaining contributions by XOR. Prefix bytes
 stay outside FEC. Encryption runs in place after parity and metadata. The
 sender holds the buffer through completion before it can return to the pool.
