@@ -101,7 +101,7 @@ pub(super) fn handle_command(
 
 		Command::CreatePlaybackStream(params) => create_playback_stream(client, server, seq, params),
 		Command::CreateRecordStream(params) => create_record_stream(client, server, seq, params),
-		command => handle_stream_command(client, server, seq, command),
+		command => handle_playback_command(client, server, seq, command),
 	}
 }
 
@@ -116,8 +116,8 @@ fn reply_or_no_entity<T: pulse::CommandReply + std::fmt::Debug>(
 	}
 }
 
-/// Commands about a stream the client created.
-fn handle_stream_command(client: &mut Client, server: &ServerState, seq: u32, command: Command) -> Result<(), Error> {
+/// Commands about a playback stream the client created.
+fn handle_playback_command(client: &mut Client, server: &ServerState, seq: u32, command: Command) -> Result<(), Error> {
 	match command {
 		Command::DeletePlaybackStream(channel) => {
 			// Like PulseAudio's playback_stream_unlink: a pending drain is
@@ -227,7 +227,14 @@ fn handle_stream_command(client: &mut Client, server: &ServerState, seq: u32, co
 				}
 			}
 		},
+		command => return handle_record_command(client, seq, command),
+	}
+	client.ack(seq)
+}
 
+/// Commands about a record stream the client created.
+fn handle_record_command(client: &mut Client, seq: u32, command: Command) -> Result<(), Error> {
+	match command {
 		Command::DeleteRecordStream(channel) => {
 			client.record_streams.remove(&channel);
 		},
@@ -297,7 +304,6 @@ fn handle_stream_command(client: &mut Client, server: &ServerState, seq: u32, co
 				}
 			}
 		},
-
 		Command::UpdatePlaybackStreamProplist(_)
 		| Command::SetRecordStreamName(_)
 		| Command::UpdateRecordStreamProplist(_)

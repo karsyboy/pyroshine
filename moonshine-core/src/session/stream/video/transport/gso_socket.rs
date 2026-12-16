@@ -6,6 +6,7 @@ use quinn_udp::{Transmit, UdpSockRef, UdpSocketState};
 #[cfg(test)]
 use tokio::net::UdpSocket;
 
+use super::link_budget;
 use super::pacing_timer::PacingTimer;
 use super::shard_batch::{ShardBatch, TransportCompletion, TransportOutcome};
 use crate::session::stream::ReadableUdpSocket;
@@ -578,189 +579,48 @@ impl UdpGsoSocket {
 		let started = Instant::now();
 		*batch.transport_parts().1 = TransportOutcome::default();
 		let shard_size = batch.shard_size();
-		let shard_count = batch.shard_count();
 		let mut stats = SendStats {
-			planned_wire_bytes: wire_bytes(batch.as_bytes().len(), shard_count, addr),
+			planned_wire_bytes: wire_bytes(batch.as_bytes().len(), batch.shard_count(), addr),
 			..Default::default()
 		};
-		if shard_size == 0 || shard_count == 0 {
+		if shard_size == 0 || batch.shard_count() == 0 {
 			return Some(stats);
 		}
-
-		let gso_available = !self.disable_gso && self.udp_state.max_gso_segments() > 1;
-		let mut gso_active = gso_available;
+		let gso = !self.disable_gso && self.udp_state.max_gso_segments() > 1;
 		let segments_per_send = self.segments_per_send(shard_size);
-		stats.gso_segments_per_send = if gso_available { segments_per_send } else { 0 };
+		stats.gso_segments_per_send = if gso { segments_per_send } else { 0 };
 		let chunk_bytes = segments_per_send.saturating_mul(shard_size).max(shard_size);
-		let pacing_duration = pacing
-			.map(|pacing| frame_pacing_duration(batch.encoded_size(), pacing.bitrate_bps))
-			.unwrap_or_default();
-		if !self.direct_pacing && !pacing_duration.is_zero() && !self.pacing_timer_initialized {
-			self.pacing_timer_initialized = true;
-			match PacingTimer::new() {
-				Ok(timer) => self.pacing_timer = Some(timer),
-				Err(error) => tracing::warn!(%error, "High-resolution video pacing unavailable; using Tokio timer"),
-			}
-		}
-		// Under link pacing, a frame is done in the time it takes at its burst
-		// rate when that is shorter than its bitrate window: its last datagram,
-		// which the decoder waits for, arrives that much sooner.
-		let pacing_duration = match pacing {
-			Some(pacing) if pacing.burst_bps > 0 && !pacing_duration.is_zero() => {
-				pacing_duration.min(super::link_budget::serialization_floor(
-					pacing.burst_bps,
-					stats.planned_wire_bytes,
-					u64::try_from(shard_count).unwrap_or(u64::MAX),
-				))
-			},
-			_ => pacing_duration,
-		};
-		stats.pacing_duration = pacing_duration;
-		let link_floor = pacing
-			.map(|pacing| {
-				super::link_budget::serialization_floor(
-					pacing.link_bps,
-					stats.planned_wire_bytes,
-					u64::try_from(shard_count).unwrap_or(u64::MAX),
-				)
-			})
-			.unwrap_or_default();
-		let requested_pacing_origin = batch.pacing_origin().unwrap_or(started);
-		// A frame whose pacing window elapsed during encode, or while it waited
-		// behind the previous frame, is already late. Rebase it instead of
-		// releasing every overdue GSO chunk as one catch-up burst. The
-		// pipeline's frame credits bound how many frames can wait here.
-		let (pacing_origin, scheduled_pacing_duration, pacing_rebased, initial_lateness) = pacing_schedule(
-			requested_pacing_origin,
-			pacing_duration,
-			pacing.map(|pacing| pacing.frame_interval).unwrap_or_default(),
-			link_floor,
-			started,
-		);
-		stats.pacing_rebased = pacing_rebased;
-		stats.initial_pacing_lateness = initial_lateness;
-		stats.scheduled_pacing_duration = scheduled_pacing_duration;
-		let mut pacer = ChunkPacer::new(
-			pacing_origin,
-			scheduled_pacing_duration,
-			pacing_duration,
-			link_floor,
-			stats.planned_wire_bytes,
-		);
+		let mut pacer = self.schedule(batch, pacing, started, &mut stats);
 		let header_size = network_header_size(addr) as u64;
-		let mut preceding_wire_bytes = 0u64;
 
 		let (bytes, outcome) = batch.transport_parts();
+		let mut send = ShardSend {
+			socket: self,
+			shard_size,
+			addr,
+			gso,
+			stats: &mut stats,
+			outcome,
+			should_stop: &mut should_stop,
+		};
+		let mut preceding_wire_bytes = 0u64;
 		let mut last_now = started;
 		for chunk in bytes.chunks(chunk_bytes) {
-			if should_stop() {
+			if (send.should_stop)() {
 				return None;
 			}
 			if !pacer.segment_duration.is_zero() {
-				let deadline = pacer.deadline_for(preceding_wire_bytes);
-				let now = if preceding_wire_bytes == 0 { started } else { last_now };
-				let woken = if now < deadline {
-					if self.direct_pacing {
-						sleep_until_direct(now, deadline, &mut should_stop)?
-					} else if let Some(timer) = &mut self.pacing_timer {
-						match timer.sleep_until(deadline).await {
-							Ok(woken) => woken,
-							Err(error) => {
-								tracing::warn!(%error, "High-resolution video pacing failed; using Tokio timer");
-								self.pacing_timer = None;
-								tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
-								Instant::now()
-							},
-						}
-					} else {
-						tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
-						Instant::now()
-					}
-				} else {
-					let lateness = now.saturating_duration_since(deadline);
-					if preceding_wire_bytes == 0 && !stats.pacing_rebased {
-						stats.initial_pacing_lateness = lateness;
-					}
-					now
-				};
-				// Include timer wakeup overshoot, not only arrival after a deadline.
-				stats.max_pacing_lateness = stats.max_pacing_lateness.max(woken.saturating_duration_since(deadline));
-			}
-
-			#[cfg(test)]
-			self.chunk_starts.push(Instant::now());
-			let chunk_segments = chunk.len().div_ceil(shard_size);
-			stats.final_chunk_segments = chunk_segments;
-			stats.final_chunk_bytes = chunk.len();
-			let before_would_block = stats.would_block_events;
-			let mut chunk_would_block = false;
-			if gso_active {
-				outcome.attempted_datagrams += chunk_segments;
-				outcome.attempted_payload_bytes += chunk.len();
-				let transmit = Transmit {
-					destination: addr,
-					ecn: None,
-					contents: chunk,
-					segment_size: Some(shard_size),
-					src_ip: None,
-				};
-				let result = send_with_readiness(
-					&self.socket,
-					self.direct_pacing,
-					&mut should_stop,
-					&mut stats.would_block_events,
-					&mut stats.writable_wait,
-					|| {
-						#[cfg(test)]
-						if self.faults.reject_gso {
-							return Err(std::io::ErrorKind::InvalidInput.into());
-						}
-						let result = self
-							.udp_state
-							.try_send(UdpSockRef::from(self.socket.as_std()), &transmit);
-						chunk_would_block |= matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
-						result
-					},
+				send.pace(
+					pacer.deadline_for(preceding_wire_bytes),
+					last_now,
+					preceding_wire_bytes == 0,
 				)
 				.await?;
-				if let Err(e) = result {
-					gso_active = false;
-					stats.fallback_chunks = stats.fallback_chunks.saturating_add(1);
-					outcome.last_error = Some(e.kind());
-					stats.per_shard_sends = stats.per_shard_sends.saturating_add(
-						self.send_shards(
-							chunk,
-							shard_size,
-							addr,
-							(&mut stats.would_block_events, &mut stats.writable_wait),
-							outcome,
-							true,
-							&mut should_stop,
-						)
-						.await?,
-					);
-				} else {
-					stats.gso_sends = stats.gso_sends.saturating_add(1);
-					outcome.submitted_datagrams += chunk_segments;
-					outcome.submitted_payload_bytes += chunk.len();
-				}
-			} else {
-				stats.per_shard_sends = stats.per_shard_sends.saturating_add(
-					self.send_shards(
-						chunk,
-						shard_size,
-						addr,
-						(&mut stats.would_block_events, &mut stats.writable_wait),
-						outcome,
-						false,
-						&mut should_stop,
-					)
-					.await?,
-				);
 			}
-
+			let would_block_before = send.stats.would_block_events;
+			send.chunk(chunk).await?;
 			let chunk_wire_bytes = u64::try_from(chunk.len()).unwrap_or(u64::MAX).saturating_add(
-				u64::try_from(chunk_segments)
+				u64::try_from(send.stats.final_chunk_segments)
 					.unwrap_or(u64::MAX)
 					.saturating_mul(header_size),
 			);
@@ -768,13 +628,9 @@ impl UdpGsoSocket {
 			// Socket backpressure or full-window stalls rebase remaining chunks at
 			// 1x; minor wakeup jitter inside the frame window is absorbed evenly
 			// across remaining chunks so frames stay within their capture slot.
-			if pacer.on_chunk_sent(
-				preceding_wire_bytes,
-				chunk_wire_bytes,
-				last_now,
-				chunk_would_block || stats.would_block_events > before_would_block,
-			) {
-				stats.backpressure_rebases = stats.backpressure_rebases.saturating_add(1);
+			let waited = send.stats.would_block_events > would_block_before;
+			if pacer.on_chunk_sent(preceding_wire_bytes, chunk_wire_bytes, last_now, waited) {
+				send.stats.backpressure_rebases = send.stats.backpressure_rebases.saturating_add(1);
 			}
 			preceding_wire_bytes = preceding_wire_bytes.saturating_add(chunk_wire_bytes);
 		}
@@ -784,71 +640,211 @@ impl UdpGsoSocket {
 		Some(stats)
 	}
 
-	#[allow(clippy::too_many_arguments)]
-	async fn send_shards(
-		&self,
-		bytes: &[u8],
-		shard_size: usize,
-		addr: SocketAddr,
-		(would_block, waited): (&mut u32, &mut Duration),
-		outcome: &mut TransportOutcome,
-		already_attempted: bool,
-		should_stop: &mut impl FnMut() -> bool,
-	) -> Option<u32> {
-		if shard_size == 0 {
-			return Some(0);
+	/// Plan when each chunk of a frame leaves. Without `pacing` the windows are
+	/// zero, and chunks are sent back to back.
+	fn schedule(
+		&mut self,
+		batch: &ShardBatch,
+		pacing: Option<FramePacing>,
+		started: Instant,
+		stats: &mut SendStats,
+	) -> ChunkPacer {
+		let datagrams = u64::try_from(batch.shard_count()).unwrap_or(u64::MAX);
+		let floor = |bps| link_budget::serialization_floor(bps, stats.planned_wire_bytes, datagrams);
+		let (window, link_floor, frame_interval) = match pacing {
+			Some(pacing) => {
+				let window = frame_pacing_duration(batch.encoded_size(), pacing.bitrate_bps);
+				// Under link pacing, a frame is done in the time it takes at its burst
+				// rate when that is shorter than its bitrate window: its last datagram,
+				// which the decoder waits for, arrives that much sooner.
+				let window = if pacing.burst_bps > 0 && !window.is_zero() {
+					window.min(floor(pacing.burst_bps))
+				} else {
+					window
+				};
+				(window, floor(pacing.link_bps), pacing.frame_interval)
+			},
+			None => Default::default(),
+		};
+		if !self.direct_pacing && !window.is_zero() && !self.pacing_timer_initialized {
+			self.pacing_timer_initialized = true;
+			match PacingTimer::new() {
+				Ok(timer) => self.pacing_timer = Some(timer),
+				Err(error) => tracing::warn!(%error, "High-resolution video pacing unavailable; using Tokio timer"),
+			}
 		}
-		let mut sent = 0;
-		for shard in bytes.chunks(shard_size) {
-			if !already_attempted {
-				outcome.attempted_datagrams += 1;
-				outcome.attempted_payload_bytes += shard.len();
-			}
-			#[cfg(test)]
-			if self.faults.stall_after == Some(outcome.submitted_datagrams) {
-				*would_block += 1;
-				match self.faults.stall_duration {
-					Some(delay) => tokio::time::sleep(delay).await,
-					None => std::future::pending::<()>().await,
-				}
-			}
-			// Use the same readiness and stall observation as raw GSO sends.
-			let result = send_with_readiness(
-				&self.socket,
-				self.direct_pacing,
-				should_stop,
-				would_block,
-				waited,
-				|| {
-					#[cfg(test)]
-					if self.faults.fail_after.is_some_and(|n| outcome.submitted_datagrams >= n) {
-						return Err(std::io::ErrorKind::NetworkUnreachable.into());
-					}
-					socket2::SockRef::from(self.socket.as_std())
-						.send_to(shard, &addr.into())
-						.and_then(|n| {
-							if n == shard.len() {
-								Ok(())
-							} else {
-								Err(std::io::ErrorKind::WriteZero.into())
-							}
-						})
+		// A frame whose pacing window elapsed during encode, or while it waited
+		// behind the previous frame, is already late. Rebase it instead of
+		// releasing every overdue GSO chunk as one catch-up burst. The
+		// pipeline's frame credits bound how many frames can wait here.
+		let requested = batch.pacing_origin().unwrap_or(started);
+		let (origin, scheduled, rebased, lateness) =
+			pacing_schedule(requested, window, frame_interval, link_floor, started);
+		stats.pacing_duration = window;
+		stats.pacing_rebased = rebased;
+		stats.initial_pacing_lateness = lateness;
+		stats.scheduled_pacing_duration = scheduled;
+		ChunkPacer::new(origin, scheduled, window, link_floor, stats.planned_wire_bytes)
+	}
+
+	/// Sleep from `now` until `deadline`; `None` if `should_stop` ended it.
+	async fn sleep_until(
+		&mut self,
+		now: Instant,
+		deadline: Instant,
+		should_stop: &mut impl FnMut() -> bool,
+	) -> Option<Instant> {
+		if self.direct_pacing {
+			return sleep_until_direct(now, deadline, should_stop);
+		}
+		if let Some(timer) = &mut self.pacing_timer {
+			match timer.sleep_until(deadline).await {
+				Ok(woken) => return Some(woken),
+				Err(error) => {
+					tracing::warn!(%error, "High-resolution video pacing failed; using Tokio timer");
+					self.pacing_timer = None;
 				},
-			)
-			.await?;
-			match result {
+			}
+		}
+		tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+		Some(Instant::now())
+	}
+}
+
+/// One frame's shards on their way out.
+struct ShardSend<'a, S> {
+	socket: &'a mut UdpGsoSocket,
+	shard_size: usize,
+	addr: SocketAddr,
+	/// Off for the rest of the frame once the kernel refused a GSO send.
+	gso: bool,
+	stats: &'a mut SendStats,
+	outcome: &'a mut TransportOutcome,
+	should_stop: &'a mut S,
+}
+
+impl<S: FnMut() -> bool> ShardSend<'_, S> {
+	/// Wait for a chunk's deadline; `None` if the wait was interrupted.
+	async fn pace(&mut self, deadline: Instant, now: Instant, first: bool) -> Option<()> {
+		let woken = if now < deadline {
+			self.socket.sleep_until(now, deadline, self.should_stop).await?
+		} else {
+			if first && !self.stats.pacing_rebased {
+				self.stats.initial_pacing_lateness = now.saturating_duration_since(deadline);
+			}
+			now
+		};
+		// Include timer wakeup overshoot, not only arrival after a deadline.
+		let lateness = woken.saturating_duration_since(deadline);
+		self.stats.max_pacing_lateness = self.stats.max_pacing_lateness.max(lateness);
+		Some(())
+	}
+
+	/// Send one chunk, as a single GSO send where possible.
+	async fn chunk(&mut self, chunk: &[u8]) -> Option<()> {
+		#[cfg(test)]
+		self.socket.chunk_starts.push(Instant::now());
+		let segments = chunk.len().div_ceil(self.shard_size);
+		self.stats.final_chunk_segments = segments;
+		self.stats.final_chunk_bytes = chunk.len();
+		self.outcome.attempted_datagrams += segments;
+		self.outcome.attempted_payload_bytes += chunk.len();
+		if self.gso {
+			match self.super_packet(chunk).await? {
 				Ok(()) => {
-					sent += 1;
-					outcome.submitted_datagrams += 1;
-					outcome.submitted_payload_bytes += shard.len();
+					self.stats.gso_sends = self.stats.gso_sends.saturating_add(1);
+					self.outcome.submitted_datagrams += segments;
+					self.outcome.submitted_payload_bytes += chunk.len();
+					return Some(());
 				},
 				Err(error) => {
-					outcome.last_error = Some(error.kind());
-					outcome.failed_datagrams += 1;
+					self.gso = false;
+					self.stats.fallback_chunks = self.stats.fallback_chunks.saturating_add(1);
+					self.outcome.last_error = Some(error.kind());
 				},
 			}
 		}
-		Some(sent)
+		for shard in chunk.chunks(self.shard_size) {
+			self.shard(shard).await?;
+		}
+		Some(())
+	}
+
+	async fn super_packet(&mut self, chunk: &[u8]) -> Option<std::io::Result<()>> {
+		let socket = &*self.socket;
+		let transmit = Transmit {
+			destination: self.addr,
+			ecn: None,
+			contents: chunk,
+			segment_size: Some(self.shard_size),
+			src_ip: None,
+		};
+		send_with_readiness(
+			&socket.socket,
+			socket.direct_pacing,
+			self.should_stop,
+			&mut self.stats.would_block_events,
+			&mut self.stats.writable_wait,
+			|| {
+				#[cfg(test)]
+				if socket.faults.reject_gso {
+					return Err(std::io::ErrorKind::InvalidInput.into());
+				}
+				socket
+					.udp_state
+					.try_send(UdpSockRef::from(socket.socket.as_std()), &transmit)
+			},
+		)
+		.await
+	}
+
+	/// Send one shard. Uses the same readiness and stall observation as GSO sends.
+	async fn shard(&mut self, shard: &[u8]) -> Option<()> {
+		let socket = &*self.socket;
+		#[cfg(test)]
+		if socket.faults.stall_after == Some(self.outcome.submitted_datagrams) {
+			self.stats.would_block_events += 1;
+			match socket.faults.stall_duration {
+				Some(delay) => tokio::time::sleep(delay).await,
+				None => std::future::pending::<()>().await,
+			}
+		}
+		#[cfg(test)]
+		let fail = socket
+			.faults
+			.fail_after
+			.is_some_and(|n| self.outcome.submitted_datagrams >= n);
+		let result = send_with_readiness(
+			&socket.socket,
+			socket.direct_pacing,
+			self.should_stop,
+			&mut self.stats.would_block_events,
+			&mut self.stats.writable_wait,
+			|| {
+				#[cfg(test)]
+				if fail {
+					return Err(std::io::ErrorKind::NetworkUnreachable.into());
+				}
+				let sent = socket2::SockRef::from(socket.socket.as_std()).send_to(shard, &self.addr.into())?;
+				if sent != shard.len() {
+					return Err(std::io::ErrorKind::WriteZero.into());
+				}
+				Ok(())
+			},
+		)
+		.await?;
+		match result {
+			Ok(()) => {
+				self.stats.per_shard_sends = self.stats.per_shard_sends.saturating_add(1);
+				self.outcome.submitted_datagrams += 1;
+				self.outcome.submitted_payload_bytes += shard.len();
+			},
+			Err(error) => {
+				self.outcome.last_error = Some(error.kind());
+				self.outcome.failed_datagrams += 1;
+			},
+		}
+		Some(())
 	}
 }
 

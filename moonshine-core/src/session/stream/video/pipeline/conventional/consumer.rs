@@ -287,10 +287,6 @@ impl PacketConsumer {
 			FrameType::Predicted
 		};
 
-		let started = Instant::now();
-		// A browser does its own framing over an encrypted connection: hand it
-		// the frame. The packet handler delivers it only while its generation is
-		// current, like a batch.
 		if self.authorization.borrow().browser().is_some() {
 			let frame = EncodedFrame {
 				data: packet.data,
@@ -300,36 +296,60 @@ impl PacketConsumer {
 				captured_at: context.created_at,
 				_credit: Some(credit),
 			};
-			let flow = self.forward(VideoPacketMessage::Encoded(frame)).await;
-			if flow.is_continue() {
-				self.failures.record_success();
-				let _ = self.outputs.stats.send(FrameStats {
-					total: started.saturating_duration_since(context.created_at),
-					wire_bytes: stats.encoded_bytes,
-					packet_count: 1,
-					attempted_packet_count: 1,
-					..stats
-				});
-			}
-			return Ok(flow);
+			return Ok(self.send_to_browser(frame, stats).await);
 		}
-
-		// Capture-to-packetization latency in 100µs units, clamped to u16::MAX
-		// (~6.55s). Clamp in the wider u128 *before* the cast, otherwise the
-		// `as u16` would wrap for latencies > ~6.55s and report a tiny value.
-		let latency = started.duration_since(context.created_at);
-		let latency_100us = (latency.as_micros() / 100).min(u16::MAX as u128) as u16;
-		// Runs on the dedicated `video-packetize` OS thread (see `ConsumerThread`),
-		// so packetizing directly never blocks a Tokio worker or triggers `block_in_place`.
 		let frame = FrameInfo {
 			frame_type,
 			frame_number: self.frame_number,
 			rtp_timestamp,
-			processing_latency: latency_100us,
+			processing_latency: 0,
 			packet_size: self.outputs.context.packet_size,
 			fec_percentage: self.fec.percentage(),
 			minimum_fec_packets: self.fec.minimum_packets(self.outputs.context.minimum_fec_packets),
 		};
+		self.send_packets(packet, frame, &context, credit, stats).await
+	}
+
+	/// A browser does its own framing over an encrypted connection: hand it the
+	/// frame. The packet handler delivers it only while its generation is
+	/// current, like a batch.
+	async fn send_to_browser(&mut self, frame: EncodedFrame, stats: FrameStats) -> ControlFlow<()> {
+		let total = frame.captured_at.elapsed();
+		let flow = self.forward(VideoPacketMessage::Encoded(frame)).await;
+		if flow.is_continue() {
+			self.failures.record_success();
+			let _ = self.outputs.stats.send(FrameStats {
+				total,
+				wire_bytes: stats.encoded_bytes,
+				packet_count: 1,
+				attempted_packet_count: 1,
+				..stats
+			});
+		}
+		flow
+	}
+
+	/// Packetize a frame and hand its datagrams to the sender.
+	async fn send_packets(
+		&mut self,
+		packet: Packet,
+		frame: FrameInfo,
+		context: &FrameContext,
+		credit: NetworkCredit,
+		stats: FrameStats,
+	) -> Result<ControlFlow<()>, String> {
+		const NEXT: ControlFlow<()> = ControlFlow::Continue(());
+		let started = Instant::now();
+		// Capture-to-packetization latency in 100µs units, clamped to u16::MAX
+		// (~6.55s). Clamp in the wider u128 *before* the cast, otherwise the
+		// `as u16` would wrap for latencies > ~6.55s and report a tiny value.
+		let latency = started.duration_since(context.created_at);
+		let frame = FrameInfo {
+			processing_latency: (latency.as_micros() / 100).min(u16::MAX as u128) as u16,
+			..frame
+		};
+		// Runs on the dedicated `video-packetize` OS thread (see `ConsumerThread`),
+		// so packetizing directly never blocks a Tokio worker or triggers `block_in_place`.
 		let packetized = self
 			.packetizer
 			.packetize(&packet.data, frame, &mut self.sequence_number);

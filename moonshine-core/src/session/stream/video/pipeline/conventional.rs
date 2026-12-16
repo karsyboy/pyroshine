@@ -79,6 +79,18 @@ struct EncoderRate {
 	pending: Option<PendingRate>,
 }
 
+/// What a conversion reads and writes.
+struct EncodeInput {
+	source: DmaBufImport,
+	format: vk::Format,
+	layers: LayerImports,
+	/// The encoder's image the conversion writes.
+	target: Target,
+	imported_at: Instant,
+	/// Time the encoder's pipeline depth held the frame back.
+	slot_wait: Duration,
+}
+
 /// A capture's conversion and, for encoders that chain on the GPU, its encode.
 struct Conversion {
 	converted: Result<(), EncodeError>,
@@ -580,77 +592,20 @@ impl<'a> ConventionalEpoch<'a> {
 			self.drop_capture(&frame, &failure)?;
 			return Ok(NEXT);
 		}
-		tracing::trace!(
-			"Received frame: format=0x{:08X}, modifier={:#x}, {}x{}, planes={}",
-			frame.format,
-			frame.modifier,
-			frame.width,
-			frame.height,
-			frame.planes().len()
-		);
-		// Imported for this conversion only (see `DmaBufImporter`). A fresh import
-		// is in UNDEFINED layout and owned by the foreign producer; the conversion
-		// acquires it.
-		let (source, format) = match self.import_source(&frame) {
-			Ok(source) => source,
-			Err(message) => {
-				let failure = EncodeFailure::new(
-					EncodeStage::Import,
-					Recovery::DropFrame,
-					SourceAccess::NotSubmitted,
-					message,
-				);
-				self.drop_capture(&frame, &failure)?;
-				return Ok(NEXT);
-			},
+		let Some(input) = self.acquire_input(&frame)? else {
+			return Ok(NEXT);
 		};
-		let imported_at = Instant::now();
-
-		let (color_space, white_nits) = self.follow_color(&frame)?;
-		self.converter
-			.set_color(color_space, self.ctx.format.range == ColorRange::Full, white_nits);
-		let layer_imports = match self.import_layers(&frame) {
-			Ok(imports) => imports,
-			Err(message) => {
-				let failure = EncodeFailure::new(
-					EncodeStage::Import,
-					Recovery::DropFrame,
-					SourceAccess::NotSubmitted,
-					message,
-				);
-				self.drop_capture(&frame, &failure)?;
-				return Ok(NEXT);
-			},
-		};
-		// Blocks until the readback of the frame submitted earlier into this slot
-		// has freed it (the encoder's pipeline depth).
-		let slot_started = Instant::now();
-		let target = match self.encoder.input_target() {
-			Ok(target) => target,
-			Err(error) => {
-				let recovery = if error.device_lost() {
-					Recovery::Terminal
-				} else {
-					Recovery::RequestIdr
-				};
-				let failure = EncodeFailure::new(
-					EncodeStage::Submit,
-					recovery,
-					SourceAccess::NotSubmitted,
-					format!("no encoder input available: {error}"),
-				)
-				.with_device_lost(error.device_lost());
-				if self.drop_capture(&frame, &failure)? == Recovery::RequestIdr {
-					self.request_key_frame();
-				}
-				return Ok(NEXT);
-			},
-		};
-		let slot_wait = slot_started.elapsed();
+		let imported_at = input.imported_at;
 		let (hdr_metadata, metadata_key_frame) = self.follow_hdr_metadata(&frame, imported_at);
 
 		let display_order = self.encoder.next_display_order();
-		let conversion = self.convert(&source, format, &frame, &layers(&frame, &layer_imports), target);
+		let conversion = self.convert(
+			&input.source,
+			input.format,
+			&frame,
+			&layers(&frame, &input.layers),
+			input.target,
+		);
 		if let Err(error) = conversion.converted {
 			self.last_output = false;
 			self.conversion_failed(&frame, &error, conversion.encode)?;
@@ -664,6 +619,7 @@ impl<'a> ConventionalEpoch<'a> {
 		// signal the compositor that this GBM buffer is free.
 		frame.consumed.store(true, Ordering::Release);
 		self.last_output = true;
+		let (target, slot_wait) = (input.target, input.slot_wait);
 		// Keep no client buffer imported between frames. Implicit
 		// synchronization makes this device's later submissions, the
 		// video encode among them, wait for whatever the game is
@@ -673,8 +629,7 @@ impl<'a> ConventionalEpoch<'a> {
 		// new import costs ~0.3 ms of submission time when the GPU is
 		// otherwise idle; see PIPELINE_OPTIMIZATION.md.
 		// The converter destroyed its views of them after its fence.
-		drop(layer_imports);
-		drop(source);
+		drop(input);
 
 		// Encoders without GPU chaining (VA-API, NVENC) submit now that the
 		// conversion has completed.
@@ -733,6 +688,79 @@ impl<'a> ConventionalEpoch<'a> {
 		}
 		self.has_encoded = true;
 		Ok(NEXT)
+	}
+
+	/// Import a capture and its layers, and wait for an encoder input. `None`
+	/// when the frame was dropped.
+	fn acquire_input(&mut self, frame: &ExportedFrame) -> Result<Option<EncodeInput>, LoopError> {
+		tracing::trace!(
+			"Received frame: format=0x{:08X}, modifier={:#x}, {}x{}, planes={}",
+			frame.format,
+			frame.modifier,
+			frame.width,
+			frame.height,
+			frame.planes().len()
+		);
+		let not_imported = |message| {
+			EncodeFailure::new(
+				EncodeStage::Import,
+				Recovery::DropFrame,
+				SourceAccess::NotSubmitted,
+				message,
+			)
+		};
+		// Imported for this conversion only (see `DmaBufImporter`). A fresh import
+		// is in UNDEFINED layout and owned by the foreign producer; the conversion
+		// acquires it.
+		let (source, format) = match self.import_source(frame) {
+			Ok(source) => source,
+			Err(message) => {
+				self.drop_capture(frame, &not_imported(message))?;
+				return Ok(None);
+			},
+		};
+		let imported_at = Instant::now();
+		let (color_space, white_nits) = self.follow_color(frame)?;
+		self.converter
+			.set_color(color_space, self.ctx.format.range == ColorRange::Full, white_nits);
+		let layers = match self.import_layers(frame) {
+			Ok(layers) => layers,
+			Err(message) => {
+				self.drop_capture(frame, &not_imported(message))?;
+				return Ok(None);
+			},
+		};
+		// Blocks until the readback of the frame submitted earlier into this slot
+		// has freed it (the encoder's pipeline depth).
+		let slot_started = Instant::now();
+		let target = match self.encoder.input_target() {
+			Ok(target) => target,
+			Err(error) => {
+				let failure = EncodeFailure::new(
+					EncodeStage::Submit,
+					if error.device_lost() {
+						Recovery::Terminal
+					} else {
+						Recovery::RequestIdr
+					},
+					SourceAccess::NotSubmitted,
+					format!("no encoder input available: {error}"),
+				)
+				.with_device_lost(error.device_lost());
+				if self.drop_capture(frame, &failure)? == Recovery::RequestIdr {
+					self.request_key_frame();
+				}
+				return Ok(None);
+			},
+		};
+		Ok(Some(EncodeInput {
+			source,
+			format,
+			layers,
+			target,
+			imported_at,
+			slot_wait: slot_started.elapsed(),
+		}))
 	}
 
 	fn warn_backpressure(&mut self) {
