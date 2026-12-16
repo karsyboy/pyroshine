@@ -61,12 +61,16 @@ impl Webserver {
 			let shutdown = server.shutdown.clone();
 			let _ = shutdown
 				.wrap_cancel(shutdown.wrap_trigger_shutdown(reason, async move {
-					let listener = bind_listener(address)
-						.map_err(|e| tracing::error!("Failed to bind to address {address}: {e}"))?;
-					tracing::debug!("{name} server listening for connections on {address}");
-					let ingress =
-						Ingress::new(name, MAX_HTTP_CONNECTIONS, server.shutdown.clone()).with_idle_eviction();
-					server.serve_listener(listener, tls, ingress).await
+					let served = async {
+						let listener = bind_listener(address)?;
+						tracing::debug!("{name} server listening for connections on {address}");
+						let ingress =
+							Ingress::new(name, MAX_HTTP_CONNECTIONS, server.shutdown.clone()).with_idle_eviction();
+						server.serve_listener(listener, tls, ingress).await
+					};
+					if let Err(error) = served.await {
+						tracing::error!(%address, %error, "The {name} server cannot accept connections");
+					}
 				}))
 				.await;
 			tracing::debug!("{name} server shutting down.");
@@ -80,12 +84,9 @@ impl Webserver {
 		listener: TcpListener,
 		tls: Option<std::sync::Arc<TlsAcceptor>>,
 		ingress: Ingress,
-	) -> Result<(), ()> {
+	) -> std::io::Result<()> {
 		loop {
-			let (connection, address) = listener
-				.accept()
-				.await
-				.map_err(|e| tracing::error!("Failed to accept connection: {e}"))?;
+			let (connection, address) = listener.accept().await?;
 			tracing::trace!("Accepted connection from {address}.");
 
 			let Some(permit) = ingress.admit(address) else {
@@ -109,7 +110,7 @@ impl Webserver {
 		let mut caller = Caller {
 			address: unmap_v4_mapped(address),
 			local_address,
-			mac_address: local_address.and_then(|address| get_mac_address(address.ip()).unwrap_or(None)),
+			mac_address: local_address.and_then(|address| get_mac_address(address.ip())),
 			https: tls.is_some(),
 			fingerprint: None,
 		};
@@ -125,8 +126,8 @@ impl Webserver {
 		)
 		.await
 		{
-			Ok(Ok(connection)) => connection,
-			Ok(Err(())) => return,
+			Ok(Some(connection)) => connection,
+			Ok(None) => return,
 			Err(_) => {
 				tracing::debug!("TLS handshake from {} timed out.", caller.address);
 				return;

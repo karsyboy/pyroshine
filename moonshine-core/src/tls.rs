@@ -290,19 +290,20 @@ impl TlsAcceptor {
 		Ok(Self { acceptor })
 	}
 
-	pub(crate) async fn accept<IO>(&self, connection: IO, peer: SocketAddr) -> Result<TlsStream<IO>, ()>
+	/// Complete a client's handshake. `None` (already logged) if it failed.
+	pub(crate) async fn accept<IO>(&self, connection: IO, peer: SocketAddr) -> Option<TlsStream<IO>>
 	where
 		IO: AsyncRead + AsyncWrite + Unpin,
 	{
 		match self.acceptor.accept(connection).await {
-			Ok(stream) => Ok(stream),
+			Ok(stream) => Some(stream),
 			Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
 				tracing::debug!(%peer, "TLS handshake aborted by peer: {}", e);
-				Err(())
+				None
 			},
 			Err(e) => {
 				tracing::warn!(%peer, "TLS handshake failed: {}", e);
-				Err(())
+				None
 			},
 		}
 	}

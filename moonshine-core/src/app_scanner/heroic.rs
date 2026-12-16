@@ -460,8 +460,8 @@ mod tests {
 
 	use super::*;
 
-	fn scan_heroic_applications(config: &HeroicApplicationScannerConfig) -> Result<Vec<ApplicationConfig>, ()> {
-		Ok(scan(config).applications())
+	fn scan_heroic_applications(config: &HeroicApplicationScannerConfig) -> Vec<ApplicationConfig> {
+		scan(config).applications()
 	}
 
 	/// A library or manifest Heroic is rewriting fails only the units that
@@ -583,7 +583,7 @@ mod tests {
 			r#"{"games": [{"app_name": "side-id", "title": "Sideloaded", "is_installed": true}]}"#,
 		);
 
-		let applications = scan_heroic_applications(&scanner_config(config_dir.to_path_buf())).unwrap();
+		let applications = scan_heroic_applications(&scanner_config(config_dir.to_path_buf()));
 
 		// Store caches are scanned in name order, with sideloaded games last.
 		let titles: Vec<&str> = applications.iter().map(|app| app.title.as_str()).collect();
@@ -623,7 +623,7 @@ mod tests {
 			]}"#,
 		);
 
-		let applications = scan_heroic_applications(&scanner_config(config_dir.to_path_buf())).unwrap();
+		let applications = scan_heroic_applications(&scanner_config(config_dir.to_path_buf()));
 
 		let titles: Vec<&str> = applications.iter().map(|app| app.title.as_str()).collect();
 		assert_eq!(titles, vec!["HITMAN 3", "No Install Block"]);
@@ -642,7 +642,7 @@ mod tests {
 			]}"#,
 		);
 
-		let applications = scan_heroic_applications(&scanner_config(config_dir.to_path_buf())).unwrap();
+		let applications = scan_heroic_applications(&scanner_config(config_dir.to_path_buf()));
 		assert!(applications.is_empty());
 	}
 
@@ -673,7 +673,7 @@ mod tests {
 			]}"#,
 		);
 
-		let applications = scan_heroic_applications(&scanner_config(config_dir.to_path_buf())).unwrap();
+		let applications = scan_heroic_applications(&scanner_config(config_dir.to_path_buf()));
 
 		let titles: Vec<&str> = applications.iter().map(|app| app.title.as_str()).collect();
 		assert_eq!(titles, vec!["GOG Game"]);
@@ -690,7 +690,7 @@ mod tests {
 			r#"{"games": [{"app_name": "side-id", "title": "Sideloaded", "is_installed": true}]}"#,
 		);
 
-		let applications = scan_heroic_applications(&scanner_config(config_dir.to_path_buf())).unwrap();
+		let applications = scan_heroic_applications(&scanner_config(config_dir.to_path_buf()));
 
 		assert_eq!(applications.len(), 1);
 		assert_eq!(
@@ -728,7 +728,7 @@ mod tests {
 	}
 
 	fn scan_one_boxart(config_dir: &Path) -> Option<PathBuf> {
-		let applications = scan_heroic_applications(&scanner_config(config_dir.to_path_buf())).unwrap();
+		let applications = scan_heroic_applications(&scanner_config(config_dir.to_path_buf()));
 		assert_eq!(applications.len(), 1);
 		applications[0].boxart.clone()
 	}
@@ -867,7 +867,7 @@ mod tests {
 		let tempdir = tempdir().unwrap();
 		let config_dir = tempdir.path().join("missing");
 
-		let applications = scan_heroic_applications(&scanner_config(config_dir)).unwrap();
+		let applications = scan_heroic_applications(&scanner_config(config_dir));
 		assert!(applications.is_empty());
 	}
 }

@@ -97,17 +97,9 @@ impl RtspServer {
 					.wrap_cancel(shutdown.wrap_trigger_shutdown(ShutdownReason::RtspShutdown, {
 						let server = server.clone();
 						async move {
-							let ip = server
-								.address
-								.parse::<IpAddr>()
-								.map_err(|e| tracing::error!("Failed to parse address '{}': {}", server.address, e))?;
-							let socket_addr = SocketAddr::new(ip, server.rtsp_port);
-							let listener = TcpListener::bind(socket_addr)
-								.await
-								.map_err(|e| tracing::error!("Failed to bind to address {}: {}", socket_addr, e))?;
-
-							tracing::debug!("RTSP server listening on {}", socket_addr);
-							server.serve_listener(listener, ingress).await
+							if let Err(error) = server.listen(ingress).await {
+								tracing::error!(address = server.address, port = server.rtsp_port, %error, "The RTSP server cannot accept connections");
+							}
 						}
 					}))
 					.await;
@@ -135,13 +127,17 @@ impl RtspServer {
 		}
 	}
 
+	async fn listen(&self, ingress: Ingress) -> std::io::Result<()> {
+		let address = self.address.parse::<IpAddr>().map_err(std::io::Error::other)?;
+		let listener = TcpListener::bind((address, self.rtsp_port)).await?;
+		tracing::debug!("RTSP server listening on {address}:{}", self.rtsp_port);
+		self.serve_listener(listener, ingress).await
+	}
+
 	/// Accept connections, each handled in its own bounded, cancellable task.
-	pub(crate) async fn serve_listener(&self, listener: TcpListener, ingress: Ingress) -> Result<(), ()> {
+	pub(crate) async fn serve_listener(&self, listener: TcpListener, ingress: Ingress) -> std::io::Result<()> {
 		loop {
-			let (connection, address) = listener
-				.accept()
-				.await
-				.map_err(|e| tracing::error!("Failed to accept connection: {}", e))?;
+			let (connection, address) = listener.accept().await?;
 			tracing::trace!("Accepted connection from {}", address);
 
 			let Some(permit) = ingress.admit(address) else {
@@ -149,7 +145,9 @@ impl RtspServer {
 			};
 			let server = self.clone();
 			permit.spawn(async move {
-				let _ = server.handle_connection(connection, address).await;
+				if let Err(reason) = server.handle_connection(connection, address).await {
+					tracing::warn!(%address, "Dropped an RTSP connection: {reason}");
+				}
 			});
 		}
 	}
@@ -162,18 +160,13 @@ impl RtspServer {
 			.report_problem(Problem::new(code, message, Some(hint.into())));
 	}
 
-	async fn handle_connection(&self, mut connection: TcpStream, address: SocketAddr) -> Result<(), ()> {
+	async fn handle_connection(&self, mut connection: TcpStream, address: SocketAddr) -> Result<(), String> {
 		// Gate RTSP access and snapshot the matching key generation atomically.
 		let Some((grant, rtsp_keys)) = self.session_manager.authorize_rtsp(canonical_ip(address.ip())).await else {
-			tracing::warn!(
-				"Rejected RTSP connection from {}: no session authorized for this client",
-				address
-			);
-			return Ok(());
+			return Err("no session is authorized for this client".into());
 		};
 		if rtsp_keys.is_none() && self.encryption_policy.mode_for(grant.client_ip()) == EncryptionMode::Mandatory {
-			tracing::warn!(%address, "Rejected plaintext RTSP under mandatory encryption policy");
-			return Err(());
+			return Err("plaintext RTSP, but encryption is mandatory".into());
 		}
 		let read = async {
 			match &rtsp_keys {
@@ -183,24 +176,13 @@ impl RtspServer {
 		};
 		let request = match tokio::time::timeout(self.limits.request_timeout, read).await {
 			Ok(Ok(request)) => request,
-			Ok(Err(error)) => {
-				tracing::warn!(%address, ?error, "Rejected RTSP request");
-				return Err(());
-			},
-			Err(_) => {
-				tracing::warn!(%address, "RTSP request was not received in time");
-				return Err(());
-			},
+			Ok(Err(error)) => return Err(format!("the request was rejected ({error:?})")),
+			Err(_) => return Err("the request was not received in time".into()),
 		};
 		let request = normalize_request_target(request);
 
-		let message = match rtsp_types::Message::parse(&request) {
-			Ok((message, _consumed)) => message,
-			Err(e) => {
-				tracing::warn!("Failed to parse request as RTSP message: {}", e);
-				return Err(());
-			},
-		};
+		let (message, _consumed) =
+			rtsp_types::Message::parse(&request).map_err(|e| format!("the request is not RTSP ({e})"))?;
 
 		let response = match message {
 			rtsp_types::Message::Request(ref request) => {
@@ -208,10 +190,10 @@ impl RtspServer {
 
 				let cseq: i32 = request
 					.header(&headers::CSEQ)
-					.ok_or_else(|| tracing::warn!("RTSP request has no CSeq header"))?
+					.ok_or("the request has no CSeq header")?
 					.as_str()
 					.parse()
-					.map_err(|e| tracing::warn!("Failed to parse CSeq header: {}", e))?;
+					.map_err(|e| format!("the CSeq header is not a number ({e})"))?;
 
 				match request.method() {
 					Method::Announce => self.handle_announce_request(request, cseq, &grant).await,
@@ -236,11 +218,11 @@ impl RtspServer {
 		let mut buffer = Vec::new();
 		response
 			.write(&mut buffer)
-			.map_err(|e| tracing::warn!("Failed to serialize RTSP response: {}", e))?;
+			.map_err(|e| format!("the response cannot be serialized ({e})"))?;
 
 		if let Some(keys) = &rtsp_keys {
 			buffer =
-				secure::seal(&buffer, keys).map_err(|error| tracing::warn!(?error, "Failed to seal RTSP response"))?;
+				secure::seal(&buffer, keys).map_err(|error| format!("the response cannot be sealed ({error:?})"))?;
 		}
 
 		let respond = async {
@@ -249,15 +231,8 @@ impl RtspServer {
 			connection.shutdown().await
 		};
 		match tokio::time::timeout(self.limits.response_timeout, respond).await {
-			Ok(Ok(())) => Ok(()),
-			Ok(Err(e)) => {
-				tracing::warn!("Failed to send RTSP response: {e}");
-				Err(())
-			},
-			Err(_) => {
-				tracing::warn!(%address, "RTSP response was not delivered in time");
-				Err(())
-			},
+			Ok(result) => result.map_err(|e| format!("the response could not be sent ({e})")),
+			Err(_) => Err("the response was not delivered in time".into()),
 		}
 	}
 }

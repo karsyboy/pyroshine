@@ -108,8 +108,9 @@ pub(crate) trait SessionBackend: Send + Sync + 'static {
 	fn desktop_lease(_launched: &Self::Launched) -> Option<String> {
 		None
 	}
-	fn verify_desktop_cleanup(&self) -> impl Future<Output = Result<(), ()>> + Send {
-		async { Ok(()) }
+	/// Wait until the desktop guard restored the displays and the sound.
+	fn desktop_restored(&self) -> impl Future<Output = bool> + Send {
+		async { true }
 	}
 
 	/// What the launched session captures, for status reporting.

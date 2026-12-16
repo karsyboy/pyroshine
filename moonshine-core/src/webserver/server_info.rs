@@ -148,9 +148,10 @@ fn frame_limiter_fields(config: &FrameLimitConfig) -> String {
 	)
 }
 
-pub(super) fn get_mac_address(address: IpAddr) -> Result<Option<String>, ()> {
+pub(super) fn get_mac_address(address: IpAddr) -> Option<String> {
 	let interfaces = network_interface::NetworkInterface::show()
-		.map_err(|e| tracing::warn!("Failed to retrieve network interfaces: {e}"))?;
+		.inspect_err(|e| tracing::warn!("Failed to retrieve network interfaces: {e}"))
+		.ok()?;
 
 	for interface in interfaces {
 		for interface_address in interface.addr {
@@ -160,11 +161,11 @@ pub(super) fn get_mac_address(address: IpAddr) -> Result<Option<String>, ()> {
 					address,
 					interface.mac_addr.as_ref().unwrap_or(&"None".to_string())
 				);
-				return Ok(interface.mac_addr);
+				return interface.mac_addr;
 			}
 		}
 	}
 
 	tracing::warn!("No interface found matching address {:?}", address);
-	Ok(None)
+	None
 }

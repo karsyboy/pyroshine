@@ -22,6 +22,7 @@ use crate::session::ids::AuthorizationGeneration;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
+use aws_lc_rs::error::Unspecified;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
 use crate::session::browser::BrowserEndpoint;
@@ -64,11 +65,10 @@ pub struct StreamAuthorization {
 }
 
 impl StreamAuthorization {
-	pub(crate) fn new(generation: AuthorizationGeneration, client_ip: IpAddr) -> Result<Self, ()> {
+	/// Fails only if the system has no random numbers for the identifiers.
+	pub(crate) fn new(generation: AuthorizationGeneration, client_ip: IpAddr) -> Result<Self, Unspecified> {
 		let mut random = [0u8; 2 * PING_PAYLOAD_LENGTH + 4];
-		SystemRandom::new()
-			.fill(&mut random)
-			.map_err(|_| tracing::error!("Failed to generate stream session identifiers"))?;
+		SystemRandom::new().fill(&mut random)?;
 		let payload = |bytes: &[u8]| -> [u8; PING_PAYLOAD_LENGTH] {
 			std::array::from_fn(|i| PAYLOAD_ALPHABET[usize::from(bytes[i]) % PAYLOAD_ALPHABET.len()])
 		};

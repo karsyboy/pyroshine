@@ -197,12 +197,8 @@ fn injected() -> SessionFailure {
 }
 
 impl SessionBackend for FakeBackend {
-	async fn verify_desktop_cleanup(&self) -> Result<(), ()> {
-		if self.counters.desktop_cleanup_failed.load(Ordering::SeqCst) {
-			Err(())
-		} else {
-			Ok(())
-		}
+	async fn desktop_restored(&self) -> bool {
+		!self.counters.desktop_cleanup_failed.load(Ordering::SeqCst)
 	}
 	type Initialized = FakeSession;
 	type Launched = FakeSession;

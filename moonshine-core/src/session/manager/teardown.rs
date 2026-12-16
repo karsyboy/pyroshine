@@ -163,10 +163,10 @@ impl<B: SessionBackend> SessionCore<B> {
 		};
 		if desktop_session
 			&& failure.is_none()
-			&& !matches!(
-				tokio::time::timeout_at(deadline, self.backend.verify_desktop_cleanup()).await,
-				Ok(Ok(()))
-			) {
+			&& !tokio::time::timeout_at(deadline, self.backend.desktop_restored())
+				.await
+				.unwrap_or(false)
+		{
 			failure = Some(TeardownFailure::DesktopNotRestored);
 		}
 		let mut guard = self.lock().await;

@@ -216,7 +216,7 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 		client_ip: IpAddr,
 		vrr_requested: bool,
 		browser: Option<Arc<crate::session::browser::BrowserEndpoint>>,
-	) -> Result<(), ()> {
+	) -> Result<(), aws_lc_rs::error::Unspecified> {
 		let authorization = StreamAuthorization::new(self.next_generation, client_ip)?
 			.with_vrr_requested(vrr_requested)
 			.with_browser(browser);

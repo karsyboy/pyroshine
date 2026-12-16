@@ -148,7 +148,11 @@ pub(crate) fn scan(config: &DesktopApplicationScannerConfig, icons: &mut IconInd
 			let file_id = desktop_file_id(&directory, &path);
 			let entry = match DesktopEntry::load(&path) {
 				Ok(Some(entry)) => entry,
-				Ok(None) | Err(()) => continue,
+				Ok(None) => continue,
+				Err(e) => {
+					tracing::warn!("Failed to read desktop entry '{}': {e}", path.display());
+					continue;
+				},
 			};
 			// Any entry claims its ID, including one that hides itself.
 			if !claimed.insert(file_id.clone()) {
@@ -305,9 +309,8 @@ struct DesktopEntry {
 }
 
 impl DesktopEntry {
-	fn load(path: &Path) -> Result<Option<Self>, ()> {
-		let contents = fs::read_to_string(path)
-			.map_err(|e| tracing::warn!("Failed to read desktop entry '{}': {e}", path.display()))?;
+	fn load(path: &Path) -> std::io::Result<Option<Self>> {
+		let contents = fs::read_to_string(path)?;
 		let mut entry = DesktopEntry::default();
 		let mut in_desktop_entry = false;
 		let mut found_desktop_entry = false;
@@ -617,8 +620,8 @@ pub(crate) mod tests {
 
 	pub(crate) static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
-	fn scan_desktop_applications(config: &DesktopApplicationScannerConfig) -> Result<Vec<ApplicationConfig>, ()> {
-		Ok(scan(config, &mut IconIndex::new()).applications())
+	fn scan_desktop_applications(config: &DesktopApplicationScannerConfig) -> Vec<ApplicationConfig> {
+		scan(config, &mut IconIndex::new()).applications()
 	}
 
 	const GAME: &str = "[Desktop Entry]\nType=Application\nName=Game\nExec=/usr/bin/game\n";
@@ -713,7 +716,7 @@ Exec=/usr/bin/example --flag %U %%done
 "#,
 		);
 
-		let applications = scan_desktop_applications(&scanner_config(vec![app_dir])).unwrap();
+		let applications = scan_desktop_applications(&scanner_config(vec![app_dir]));
 		assert_eq!(applications.len(), 1);
 		assert_eq!(applications[0].title, "Moonshine Game");
 		assert_eq!(applications[0].command, vec!["/usr/bin/example", "--flag", "%done"]);
@@ -753,7 +756,7 @@ Exec=/usr/bin/link
 "#,
 		);
 
-		let applications = scan_desktop_applications(&scanner_config(vec![app_dir])).unwrap();
+		let applications = scan_desktop_applications(&scanner_config(vec![app_dir]));
 		assert!(applications.is_empty());
 	}
 
@@ -775,7 +778,7 @@ Terminal=true
 		let mut config = scanner_config(vec![app_dir]);
 		config.include_terminal = true;
 
-		let applications = scan_desktop_applications(&config).unwrap();
+		let applications = scan_desktop_applications(&config);
 		assert_eq!(applications.len(), 1);
 		assert_eq!(applications[0].title, "Terminal");
 	}
@@ -795,7 +798,7 @@ TryExec=/definitely/missing
 "#,
 		);
 
-		let applications = scan_desktop_applications(&scanner_config(vec![app_dir])).unwrap();
+		let applications = scan_desktop_applications(&scanner_config(vec![app_dir]));
 		assert_eq!(applications.len(), 1);
 		assert_eq!(applications[0].title, "Broken");
 	}
@@ -814,7 +817,7 @@ Exec=/usr/bin/duplicate --run
 		write_file(&first_dir.join("duplicate.desktop"), contents);
 		write_file(&second_dir.join("duplicate.desktop"), contents);
 
-		let applications = scan_desktop_applications(&scanner_config(vec![first_dir, second_dir])).unwrap();
+		let applications = scan_desktop_applications(&scanner_config(vec![first_dir, second_dir]));
 		assert_eq!(applications.len(), 1);
 	}
 
@@ -856,7 +859,7 @@ Icon=moonshine
 "#,
 		);
 
-		let applications = scan_desktop_applications(&scanner_config(vec![app_dir])).unwrap();
+		let applications = scan_desktop_applications(&scanner_config(vec![app_dir]));
 		assert_eq!(applications.len(), 2);
 		let explicit_application = applications
 			.iter()
@@ -906,7 +909,7 @@ TryExec=moonshine-test
 "#,
 		);
 
-		let applications = scan_desktop_applications(&scanner_config(vec![app_dir])).unwrap();
+		let applications = scan_desktop_applications(&scanner_config(vec![app_dir]));
 		assert_eq!(applications.len(), 1);
 
 		match previous_path {

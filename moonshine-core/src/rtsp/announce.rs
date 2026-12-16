@@ -84,10 +84,12 @@ impl Refusal {
 	}
 }
 
-/// An attribute every client sends. `get_sdp_attribute` logs what is wrong
-/// with it.
+/// An attribute every client sends.
 fn required<F: FromStr>(sdp: &Session, name: &str) -> Result<F, Refusal> {
-	get_sdp_attribute(sdp, name).map_err(|()| Refusal::malformed())
+	get_sdp_attribute(sdp, name).map_err(|reason| {
+		tracing::warn!("The ANNOUNCE attribute {name} {reason}");
+		Refusal::malformed()
+	})
 }
 
 /// The output mode and packet size a client asks for.

@@ -161,14 +161,16 @@ impl Webserver {
 					let shutdown = server.shutdown.clone();
 					let _ = shutdown
 						.wrap_cancel(async move {
-							let listener = bind_listener(operator_address).map_err(|e| {
-								tracing::warn!(
-									"Failed to bind the local revocation listener on {operator_address}: {e}"
-								)
-							})?;
-							tracing::debug!("Local revocation available on {operator_address}");
-							let ingress = Ingress::new("http-operator", MAX_HTTP_CONNECTIONS, server.shutdown.clone());
-							server.serve_listener(listener, None, ingress).await
+							let served = async {
+								let listener = bind_listener(operator_address)?;
+								tracing::debug!("Local revocation available on {operator_address}");
+								let ingress =
+									Ingress::new("http-operator", MAX_HTTP_CONNECTIONS, server.shutdown.clone());
+								server.serve_listener(listener, None, ingress).await
+							};
+							if let Err(error) = served.await {
+								tracing::warn!(address = %operator_address, %error, "Local revocation is unavailable");
+							}
 						})
 						.await;
 				}

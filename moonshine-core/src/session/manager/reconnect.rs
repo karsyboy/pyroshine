@@ -503,7 +503,7 @@ impl<B: SessionBackend> SessionCore<B> {
 		}
 		guard
 			.rotate_authorization(client_ip, request.vrr_requested, request.browser.clone())
-			.map_err(|()| SessionError::Authorization)?;
+			.map_err(|_| SessionError::Authorization)?;
 		// The admitted keys and authorization are published under the same lock.
 		// Legacy plaintext RTSP can still reuse keys without resetting host nonces.
 		if let Some(keys_tx) = &guard.keys_tx {

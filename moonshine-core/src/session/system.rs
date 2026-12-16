@@ -156,18 +156,13 @@ impl SessionBackend for SystemSession {
 	fn desktop_lease(launched: &LaunchedSession) -> Option<String> {
 		launched.capture.desktop_lease()
 	}
-	async fn verify_desktop_cleanup(&self) -> Result<(), ()> {
+	async fn desktop_restored(&self) -> bool {
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
 		loop {
-			if tokio::task::spawn_blocking(crate::desktop::cleanup_complete)
-				.await
-				.map_err(|_| ())?
-				.is_ok()
-			{
-				return Ok(());
-			}
-			if tokio::time::Instant::now() >= deadline {
-				return Err(());
+			match tokio::task::spawn_blocking(crate::desktop::cleanup_complete).await {
+				Ok(Ok(())) => return true,
+				Ok(Err(_)) if tokio::time::Instant::now() < deadline => {},
+				_ => return false,
 			}
 			tokio::time::sleep(Duration::from_millis(50)).await;
 		}

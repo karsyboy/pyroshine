@@ -43,12 +43,15 @@ pub(super) fn get_optional_sdp_attribute<F: FromStr>(sdp_session: &sdp_types::Se
 		.and_then(|s| s.parse().ok())
 }
 
-pub(super) fn get_sdp_attribute<F: FromStr>(sdp_session: &sdp_types::Session, attribute: &str) -> Result<F, ()> {
+pub(super) fn get_sdp_attribute<F: FromStr>(
+	sdp_session: &sdp_types::Session,
+	attribute: &str,
+) -> Result<F, &'static str> {
 	sdp_session
 		.get_first_attribute_value(attribute)
-		.ok_or_else(|| tracing::warn!("No {attribute} attribute in request"))?
-		.ok_or_else(|| tracing::warn!("Attribute {attribute} has no value in request"))?
+		.ok_or("is missing")?
+		.ok_or("has no value")?
 		.trim()
 		.parse()
-		.map_err(|_| tracing::warn!("Attribute {attribute} can't be parsed."))
+		.map_err(|_| "cannot be parsed")
 }

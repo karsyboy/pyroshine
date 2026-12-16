@@ -62,13 +62,6 @@ impl RtspServer {
 	pub(super) fn description_for(&self, peer: IpAddr) -> String {
 		let mode = self.encryption_policy.mode_for(peer);
 		// This is a very simple SDP description, the minimal that Moonlight requires.
-		// TODO: Fill this based on server settings.
-		// TODO: Use:
-		//       "a=x-ss-general.featureFlags: <FEATURE FLAGS>"
-		//       "x-nv-video[0].refPicInvalidation=1"
-		//       "a=rtpmap:98 AV1/90000" (For AV1 support)
-		//       "a=fmtp:97 surround-params=<SURROUND PARAMS>"
-		//       "<AUDIO STREAM MAPPING>"
 		let mut result = String::new();
 
 		result.push_str(&format!("a=x-ss-general.featureFlags:{}\r\n", self.capabilities()));
