@@ -1,6 +1,6 @@
 //! The result of a health check, and how it is printed and logged.
 
-use crate::session::stream::video::{EncoderBackend, EncoderTable};
+use crate::session::stream::video::{EncoderBackend, EncoderPreference, EncoderTable};
 use std::borrow::Cow;
 use std::io::IsTerminal;
 use std::time::Duration;
@@ -36,6 +36,7 @@ pub struct HealthReport {
 /// derived from, and why each profile that is not advertised failed.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct GpuDetails {
+	pub(super) probe_identity: Option<([u8; 16], EncoderPreference)>,
 	/// Vulkan driver name and version (`driverName`/`driverInfo`).
 	pub driver: String,
 	/// Vulkan Video encode support of the capture device (see `gpu::encode_status`).
@@ -58,6 +59,9 @@ impl GpuDetails {
 	/// Each advertised conventional profile's backend, for stream setup.
 	pub fn encoder_table(&self) -> EncoderTable {
 		let mut table = EncoderTable::default();
+		if let Some((uuid, preference)) = self.probe_identity {
+			table.bind(uuid, preference);
+		}
 		for probe in self.profiles.iter().filter(|probe| probe.unavailable.is_none()) {
 			if let Some(backend) = probe.backend {
 				table.insert(probe.bit, backend);

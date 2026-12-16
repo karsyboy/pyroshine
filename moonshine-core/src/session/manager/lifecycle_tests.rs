@@ -1642,6 +1642,42 @@ async fn failed_announce_pause_has_a_defined_outcome() {
 	h.assert_released().await;
 }
 
+// The fake launch has no GPU; inject the result of a desktop capability probe.
+#[tokio::test]
+async fn desktop_codec_rejection_does_not_pause_an_active_epoch() {
+	let h = Harness::new();
+	let grant = h.active().await;
+	{
+		let mut guard = h.core.lock().await;
+		guard.live().unwrap().record.desktop_codec_mask = Some(crate::healthcheck::CODEC_H264);
+	}
+	// Game Mode's RTSP advertisement remains the startup mask.
+	assert_eq!(
+		h.core.codec_mask_for(&grant, crate::healthcheck::CODEC_HEVC).await,
+		Some(crate::healthcheck::CODEC_HEVC)
+	);
+	let unsupported = VideoStreamContext {
+		format: NegotiatedVideoFormat::sdr(
+			VideoCodec::Hevc,
+			ChromaFormat::Yuv420,
+			BitDepth::Eight,
+			ColorRange::Limited,
+		),
+		..video()
+	};
+	assert!(
+		h.core
+			.set_stream_context(&grant, unsupported, audio(), false)
+			.await
+			.is_err()
+	);
+	assert_eq!(h.phase().await, "active");
+	assert!(!h.counters().order.lock().unwrap().contains(&Op::Pause));
+	h.core.stop(SessionShutdownReason::UserStopped).await.unwrap();
+	h.wait_idle().await;
+	h.assert_released().await;
+}
+
 /// Review 2026-10-05 BUG-003: the first PLAY must leave one coherent output
 /// mode. If the authoritative RTSP mode differs from the HTTP launch mode it
 /// is either rejected before streams start or applied and published, as a

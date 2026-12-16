@@ -105,6 +105,16 @@ pub(crate) trait SessionBackend: Send + Sync + 'static {
 	/// absent owner. `Err` keeps the session from being reported idle.
 	fn stop_application(&self, unit_name: &str) -> impl Future<Output = Result<(), StopError>> + Send;
 
+	/// The probe of the actual desktop GPU, retained across client generations.
+	fn desktop_codec_mask(_launched: &Self::Launched) -> Option<u32> {
+		None
+	}
+
+	/// The authoritative GPU name and backend table for Desktop Mode.
+	fn desktop_video(_launched: &Self::Launched) -> Option<crate::session::capture::portal::DesktopVideoCapabilities> {
+		None
+	}
+
 	fn desktop_lease(_launched: &Self::Launched) -> Option<String> {
 		None
 	}

@@ -46,6 +46,8 @@
       "audio": true,
       "disconnect_grace_secs": 30,
       "enabled": false,
+      "encoder": "auto",
+      "gpu": null,
       "input": true,
       "title": "Desktop Mode"
     },
@@ -1101,6 +1103,60 @@
         },
         "label": "Offer Desktop Mode",
         "path": "desktop.enabled",
+        "required": false,
+        "section": "desktop"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": null,
+        "heading": null,
+        "help": "Optional render node path, name or PCI address matching the desktop compositor. Automatic uses Wayland DMA-BUF feedback or a unique render node.",
+        "kind": {
+          "optional": true,
+          "placeholder": "Automatic",
+          "suggestions": [],
+          "type": "text"
+        },
+        "label": "Desktop GPU",
+        "path": "desktop.gpu",
+        "required": false,
+        "section": "desktop"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": null,
+        "heading": null,
+        "help": "Conventional encoder for Desktop Mode, probed on the desktop GPU at each launch.",
+        "kind": {
+          "options": [
+            {
+              "description": "Vulkan Video where the GPU supports a profile, otherwise VA-API or NVENC (recommended).",
+              "label": "Automatic",
+              "value": "auto"
+            },
+            {
+              "description": "Only Vulkan Video.",
+              "label": "Vulkan Video",
+              "value": "vulkan"
+            },
+            {
+              "description": "Only VA-API (Intel, AMD).",
+              "label": "VA-API",
+              "value": "vaapi"
+            },
+            {
+              "description": "Only NVENC (NVIDIA).",
+              "label": "NVENC",
+              "value": "nvenc"
+            }
+          ],
+          "type": "choice",
+          "unset_label": null
+        },
+        "label": "Desktop encoder",
+        "path": "desktop.encoder",
         "required": false,
         "section": "desktop"
       },

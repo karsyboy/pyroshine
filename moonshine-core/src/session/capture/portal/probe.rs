@@ -147,7 +147,8 @@ pub fn run(options: ProbeOptions) -> Result<ProbeReport, String> {
 				input: options.input,
 				..DesktopConfig::default()
 			},
-			gpu: None,
+			conversion_queue: None,
+			defer_takeover: false,
 			client_identity: None,
 			restore_token: options.restore_token.clone(),
 			refresh_rate: options.refresh_rate,

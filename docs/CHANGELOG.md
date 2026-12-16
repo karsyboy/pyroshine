@@ -14,7 +14,15 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Added
+
+- **Independent Desktop Mode GPU and encoder selection.** Select `desktop.gpu` and `desktop.encoder` separately from Game Mode. Probe the actual desktop GPU before preparing its virtual output, retain its codec results for the session, and reject incompatible RTSP profiles without silently changing the requested codec.
+
 ### Fixed
+
+- **Desktop takeover waits for the selected video profile.** Prepare capture and authorize input before the first PLAY, but defer the sole virtual display and audio routing until its format has been accepted. An unchanged first PLAY commits once; a different initial mode can replace the prepared virtual output without losing its recovery identity. A resume before PLAY only records the new client's scale preference. RTSP refuses stale or unprobed desktop capabilities instead of using the Game Mode mask. An HDR-capable conventional desktop stream initially signals SDR, without changing its negotiated bit depth or codec.
+
+- **Desktop startup and session reporting.** Connect EIS after video capture is prepared and before display takeover, preserving prior consent and rollback. Record capture failure before draining the video consumer; accept a lost guard reply only if recovery is independently confirmed complete. Report the negotiated capture synchronization and use the actual session GPU and its encoder probe for statistics and management.
 
 - **Desktop capture accepts pictureless PipeWire buffers.** Empty and cursor-only updates may reuse their previous timeline points without replacing the last usable picture. Unused new buffers schedule release against producer completion rather than signalling before rendering completes. Explicit synchronization remains automatically negotiated.
 

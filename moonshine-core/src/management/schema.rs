@@ -835,6 +835,7 @@ pub(crate) mod tests {
 	pub(crate) fn complete_config() -> Value {
 		let mut config = serde_json::to_value(Config::default()).unwrap();
 		config["compositor"]["gpu"] = json!("/dev/dri/renderD128");
+		config["desktop"]["gpu"] = json!("/dev/dri/renderD129");
 		config["management"]["certificate"] = json!("/tmp/web.pem");
 		config["management"]["private_key"] = json!("/tmp/web.key");
 		config["management"]["web_root"] = json!("/usr/share/pyroshine/web");

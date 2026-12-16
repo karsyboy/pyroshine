@@ -75,6 +75,8 @@ pub(super) struct SessionRecord {
 	/// The running capture backend, once launched.
 	pub(super) capture: Option<crate::session::capture::CaptureDetails>,
 	pub(super) desktop_lease: Option<String>,
+	pub(super) desktop_codec_mask: Option<u32>,
+	pub(super) desktop_video: Option<crate::session::capture::portal::DesktopVideoCapabilities>,
 }
 
 pub(super) struct LiveSession<B: SessionBackend> {
@@ -116,6 +118,7 @@ pub(crate) struct SessionView {
 	pub client_ip: IpAddr,
 	pub streams: Option<(VideoStreamContext, AudioStreamContext)>,
 	pub capture: Option<crate::session::capture::CaptureDetails>,
+	pub desktop_video: Option<crate::session::capture::portal::DesktopVideoCapabilities>,
 }
 
 pub(super) struct SessionManagerInner<B: SessionBackend> {

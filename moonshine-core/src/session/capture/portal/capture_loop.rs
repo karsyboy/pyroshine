@@ -15,7 +15,7 @@ use calloop::{EventLoop, Interest, LoopHandle, PostAction, channel};
 use pipewire as pw;
 use smithay::backend::allocator::Fourcc;
 
-use super::config::{CapturedOutput, Consent, DesktopReady, PortalCaptureConfig};
+use super::config::{CapturedOutput, Consent, DesktopReady, DesktopVideoCapabilities, PortalCaptureConfig};
 use super::connection::Connection;
 use super::dbus::{PortalError, PortalSession};
 use super::desktop::DesktopSession;
@@ -25,7 +25,7 @@ use super::negotiate::open_stream;
 use super::setup::{CONSENT_TIMEOUT, PortalSetup, capture_render_node, setup};
 use super::stream::{CaptureStream, OfferedFormat, StreamFormat, StreamOptions};
 use super::watcher::{WatchEvent, spawn_watcher};
-use super::{Live, ModeChange, input, readiness, stream, sync};
+use super::{Live, ModeChange, Takeover, device, input, readiness, stream, sync};
 use crate::desktop::{Client, Mode, Target};
 use crate::session::capture::admission::CaptureSender;
 use crate::session::capture::input::CaptureInputEvent;
@@ -55,7 +55,7 @@ pub(super) struct CaptureIo {
 /// this returns.
 pub(super) fn run(
 	config: PortalCaptureConfig,
-	io: CaptureIo,
+	mut io: CaptureIo,
 	ready_tx: mpsc::SyncSender<DesktopReady>,
 ) -> Result<(), SessionFailure> {
 	let runtime = tokio::runtime::Builder::new_current_thread()
@@ -71,7 +71,6 @@ pub(super) fn run(
 	let PortalSetup {
 		desktop,
 		session,
-		eis,
 		consent,
 	} = match setup {
 		// The session stopped while the portal was asking: nothing was
@@ -80,28 +79,41 @@ pub(super) fn run(
 		Ok(Err(_)) => return Err(portal_failure(&PortalError::TimedOut, desktop_kind.get().copied())),
 		Ok(Ok(setup)) => setup?,
 	};
-	let mode = Mode {
-		width: config.resolution.0,
-		height: config.resolution.1,
-		refresh_millihertz: config.refresh_rate.saturating_mul(1000),
-	};
-	let (guard, target) = Client::prepare(mode, config.desktop.audio, config.client_identity.clone())
-		.map_err(|e| capture_failure("desktop_prepare_failed", e))?;
-	let result = Capture {
-		config: &config,
-		desktop: &desktop,
-		session: session.as_ref(),
-		consent,
-		guard: guard.clone(),
-	}
-	.run(io, target, eis, &ready_tx);
-	let restored = guard.restore();
+	let result = (|| {
+		let gpu = CaptureGpu::open(&config, &desktop, &mut io.frames)?;
+		if io.stop.is_shutdown_triggered() {
+			return Ok(());
+		}
+		let mode = Mode {
+			width: config.resolution.0,
+			height: config.resolution.1,
+			refresh_millihertz: config.refresh_rate.saturating_mul(1000),
+		};
+		let (guard, target) = Client::prepare(mode, config.desktop.audio, config.client_identity.clone())
+			.map_err(|e| capture_failure("desktop_prepare_failed", e))?;
+		let result = Capture {
+			config: &config,
+			desktop: &desktop,
+			session: session.as_ref(),
+			consent,
+			guard: guard.clone(),
+			runtime: &runtime,
+		}
+		.run(io, target, gpu, &ready_tx);
+		if let Err(error) = guard.restore() {
+			// A logout can stop the guard after it has already finished recovery.
+			if crate::desktop::cleanup_complete().is_err() {
+				return Err(capture_failure("desktop_recovery_required", error));
+			}
+			tracing::info!(%error, "Desktop recovery already complete despite failed guard restore reply");
+		}
+		result
+	})();
 	runtime.block_on(async {
 		if let Some(session) = session {
 			let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
 		}
 	});
-	restored.map_err(|error| capture_failure("desktop_recovery_required", error))?;
 	result
 }
 
@@ -110,6 +122,7 @@ struct Capture<'a> {
 	config: &'a PortalCaptureConfig,
 	desktop: &'a DesktopSession,
 	session: Option<&'a PortalSession>,
+	runtime: &'a tokio::runtime::Runtime,
 	consent: Consent,
 	guard: Client,
 }
@@ -119,7 +132,7 @@ impl Capture<'_> {
 		self,
 		io: CaptureIo,
 		target: Target,
-		eis: Option<OwnedFd>,
+		gpu: CaptureGpu,
 		ready_tx: &mpsc::SyncSender<DesktopReady>,
 	) -> Result<(), SessionFailure> {
 		let CaptureIo {
@@ -130,7 +143,15 @@ impl Capture<'_> {
 			stop,
 			cause,
 		} = io;
-		let gpu = CaptureGpu::open(self.config, self.desktop, &mut frames)?;
+		// Recheck feedback after Prepare, before linking the PipeWire stream.
+		let current = capture_render_node(self.config, self.desktop)?;
+		let number = device::device_number(&gpu.render_node);
+		if number.is_none() || number != device::device_number(&current) {
+			return Err(capture_failure(
+				"desktop_gpu_mismatch",
+				"The desktop GPU changed during preparation",
+			));
+		}
 		let demand = frames.take_demand_source();
 		let connection = Connection::open().map_err(|e| capture_failure("desktop_capture_failed", e))?;
 		let readiness = readiness::Readiness::new().map_err(|e| capture_failure("desktop_capture_failed", e))?;
@@ -145,26 +166,61 @@ impl Capture<'_> {
 		let (stream, format) = open_stream(&connection, &target, &gpu.offered, frames, options, &stop)
 			.map_err(|e| capture_failure("desktop_capture_unsupported", e))?;
 
-		// The physical displays stay on until the input works.
+		// Once the stream is ready, connect and dispatch EIS without leaving its handshake idle.
+		let eis = if let Some(session) = self.session {
+			let connected = self.runtime.block_on(async {
+				stop.wrap_cancel(tokio::time::timeout(Duration::from_secs(2), session.connect_to_eis()))
+					.await
+			});
+			match connected {
+				Err(_) => return Ok(()),
+				Ok(Err(_)) => {
+					return Err(capture_failure(
+						"desktop_input_unavailable",
+						"Connecting to EIS timed out",
+					));
+				},
+				Ok(Ok(result)) => Some(result.map_err(|e| portal_failure(&e, Some(self.desktop.kind)))?),
+			}
+		} else {
+			None
+		};
 		let mut input = match eis {
 			Some(fd) => DesktopInput::eis(fd, geometry(&target)).map_err(failed("Cannot use the input connection"))?,
 			None => DesktopInput::none(geometry(&target)),
 		};
 		wait_input_devices(&connection, &mut input, &stop)
 			.map_err(|e| capture_failure("desktop_input_unavailable", e))?;
-		let target = self
-			.guard
-			.commit(&target.id)
-			.map_err(|e| capture_failure("desktop_commit_failed", e))?;
-		input.set_output(geometry(&target));
+		if format.color.color_space().is_none_or(|color| color.is_hdr()) {
+			return Err(capture_failure(
+				"desktop_hdr_unsupported",
+				"The prepared virtual output is not SDR",
+			));
+		}
+		let takeover = Takeover {
+			mode: target.mode,
+			committed: !self.config.defer_takeover,
+		};
+		let target = if takeover.committed {
+			let target = self
+				.guard
+				.commit(&target.id)
+				.map_err(|e| capture_failure("desktop_commit_failed", e))?;
+			input.set_output(geometry(&target));
+			wait_input(&connection, &mut input, &stop).map_err(|e| capture_failure("desktop_input_unavailable", e))?;
+			target
+		} else {
+			target
+		};
+		*live.takeover.lock().unwrap_or_else(|e| e.into_inner()) = takeover;
 		*live.size.lock().unwrap_or_else(|e| e.into_inner()) = (format.width, format.height);
-		wait_input(&connection, &mut input, &stop).map_err(|e| capture_failure("desktop_input_unavailable", e))?;
 		input.set_view(live.view.clone());
+		input.set_suspended(!takeover.committed);
 		stream.observe_output(target.observed_mode);
-		stream.set_active(true);
+		stream.set_active(takeover.committed);
 		*live.diagnostics.lock().unwrap_or_else(|e| e.into_inner()) = Some(stream.report());
 
-		let ready = self.ready(gpu.render_node, &format, &input);
+		let ready = self.ready(gpu.render_node, gpu.video, &format, &input);
 		// Watch the portal session and the desktop lock from a helper thread.
 		let (watch_tx, watcher_rx) = channel::channel();
 		let (watch_done, watch_done_rx) = tokio::sync::oneshot::channel();
@@ -179,6 +235,7 @@ impl Capture<'_> {
 			stream,
 			input,
 			input_readiness: input::Readiness::default(),
+			takeover,
 			live,
 			format,
 			ended: None,
@@ -209,8 +266,15 @@ impl Capture<'_> {
 	}
 
 	/// What the session learns about the running capture. The managed output is always SDR.
-	fn ready(&self, render_node: PathBuf, format: &StreamFormat, input: &DesktopInput) -> DesktopReady {
+	fn ready(
+		&self,
+		render_node: PathBuf,
+		video: Option<DesktopVideoCapabilities>,
+		format: &StreamFormat,
+		input: &DesktopInput,
+	) -> DesktopReady {
 		DesktopReady {
+			video,
 			capabilities: CaptureCapabilities {
 				backend: CaptureBackend::Desktop,
 				render_node,
@@ -226,8 +290,8 @@ impl Capture<'_> {
 					.framerate
 					.or(format.max_framerate)
 					.map(|rate| (u64::from(rate.num) * 1000 / u64::from(rate.denom.max(1))) as u32),
-				logical_position: Some((0, 0)),
-				logical_size: Some((format.width as i32, format.height as i32)),
+				logical_position: (!self.config.defer_takeover).then_some((0, 0)),
+				logical_size: (!self.config.defer_takeover).then_some((format.width as i32, format.height as i32)),
 			},
 			input: input.transport(),
 			consent: self.consent,
@@ -240,6 +304,7 @@ impl Capture<'_> {
 struct CaptureGpu {
 	render_node: PathBuf,
 	device: File,
+	video: Option<DesktopVideoCapabilities>,
 	/// What it can import.
 	offered: Vec<OfferedFormat>,
 }
@@ -260,11 +325,32 @@ impl CaptureGpu {
 		})?;
 		let context =
 			crate::gpu::capture_context(&device).map_err(|error| capture_failure("desktop_capture_failed", error))?;
+		let video = config
+			.conversion_queue
+			.map(|queue| {
+				let report = crate::healthcheck::probe_desktop_video(&context, queue, config.desktop.encoder)
+					.map_err(|error| capture_failure("desktop_encoder_unavailable", error))?;
+				tracing::info!(
+					render_node = %render_node.display(),
+					encoder = ?config.desktop.encoder,
+					supported_codecs = report.supported_codecs,
+					profiles = ?crate::healthcheck::codec_profile_labels(report.supported_codecs),
+					"Desktop video capabilities probed"
+				);
+				Ok::<_, SessionFailure>(DesktopVideoCapabilities {
+					supported_codecs: report.supported_codecs,
+					gpu_name: report.gpu_name,
+					encoder: config.desktop.encoder,
+					encoder_table: report.gpu.encoder_table(),
+				})
+			})
+			.transpose()?;
 		let importable = crate::gpu::ImportableModifiers::query(&context);
 		frames.set_context(context);
 		Ok(Self {
 			render_node,
 			device,
+			video,
 			offered: stream::offered_formats(|fourcc| importable.modifiers(fourcc)),
 		})
 	}
@@ -285,6 +371,8 @@ struct CaptureLoop {
 	input: DesktopInput,
 	input_readiness: input::Readiness,
 	live: Arc<Live>,
+	/// Loop-owned state; mirrored to Live only after a successful commit.
+	takeover: Takeover,
 	format: StreamFormat,
 	/// Why the capture ended; the loop exits once set.
 	ended: Option<SessionFailure>,
@@ -337,8 +425,15 @@ impl CaptureLoop {
 	}
 
 	fn check_input(&mut self) {
-		let ready = self.input.ready();
-		self.input.set_suspended(!ready);
+		let committed = self.takeover.committed;
+		// The prepared output may not yet be at the origin or have its final
+		// scale. Check authorized devices, but never forward input to it yet.
+		let ready = if committed {
+			self.input.ready()
+		} else {
+			self.input.authorized_devices()
+		};
+		self.input.set_suspended(!committed || !ready);
 		if self.input_readiness.expired(ready, Instant::now()) {
 			self.ended.get_or_insert_with(|| {
 				capture_failure(
@@ -374,11 +469,26 @@ impl CaptureLoop {
 	}
 
 	fn reconfigure(&mut self, mode: Mode) -> Result<(), String> {
-		if self.stop.is_shutdown_triggered() {
-			return Err("Session is stopping".into());
+		if self.stop.is_shutdown_triggered() || self.ended.is_some() || self.locked {
+			return Err("Session is stopping or desktop is unavailable".into());
+		}
+		let takeover = self.takeover;
+		if !takeover.needs_apply(mode) {
+			return Ok(());
+		}
+		if !takeover.committed && takeover.mode == mode {
+			// The first PLAY confirms the prepared mode. Only now change the
+			// display/audio topology and verify the final input region.
+			let target = self.guard.commit(&self.target.id)?;
+			self.input.set_output(geometry(&target));
+			wait_input(&self.connection, &mut self.input, &self.stop)?;
+			self.stream.observe_output(target.observed_mode);
+			self.target = target;
+			self.finish_takeover(mode);
+			return Ok(());
 		}
 		let target = self.guard.replacement(mode)?;
-		let (replacement, _) = open_stream(
+		let (replacement, format) = open_stream(
 			&self.connection,
 			&target,
 			&self.offered,
@@ -397,6 +507,9 @@ impl CaptureLoop {
 			},
 			&self.stop,
 		)?;
+		if format.color.color_space().is_none_or(|color| color.is_hdr()) {
+			return Err("Replacement virtual output is not SDR".into());
+		}
 		self.stream.set_active(false);
 		let deadline = Instant::now() + FORMAT_TIMEOUT;
 		while !self.drained() {
@@ -421,6 +534,9 @@ impl CaptureLoop {
 		let format = replacement
 			.with_status(|s| s.format)
 			.ok_or("Replacement stream has no format")?;
+		if format.color.color_space().is_none_or(|color| color.is_hdr()) {
+			return Err("Replacement virtual output is not SDR".into());
+		}
 		replacement.observe_output(target.observed_mode);
 		let previous = std::mem::replace(&mut self.stream, replacement);
 		self.retired.push((previous, self.target.id.clone()));
@@ -428,11 +544,18 @@ impl CaptureLoop {
 		self.format = format;
 		self.stats_sent = 0;
 		self.stats_at = Instant::now();
-		*self.live.size.lock().unwrap_or_else(|e| e.into_inner()) = (mode.width, mode.height);
-		*self.live.mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
-		self.live.view.set(mode.width, mode.height, true);
-		self.stream.set_active(true);
+		self.finish_takeover(mode);
 		Ok(())
+	}
+
+	fn finish_takeover(&mut self, mode: Mode) {
+		*self.live.size.lock().unwrap_or_else(|e| e.into_inner()) = (mode.width, mode.height);
+		self.takeover = Takeover { mode, committed: true };
+		*self.live.takeover.lock().unwrap_or_else(|e| e.into_inner()) = self.takeover;
+		self.input_readiness = input::Readiness::default();
+		self.input.set_suspended(false);
+		self.stream.set_active(true);
+		tracing::info!(?mode, "Desktop takeover committed");
 	}
 
 	fn log_stats(&mut self) {
@@ -584,6 +707,8 @@ impl CaptureLoop {
 			height = self.format.height,
 			render_node = %ready.capabilities.render_node.display(),
 			input = self.input.transport().as_str(),
+			sync_mode = %self.stream.report().sync_mode,
+			takeover_committed = self.takeover.committed,
 			"Desktop capture ready"
 		);
 		if ready_tx.send(ready).is_err() {
@@ -594,20 +719,19 @@ impl CaptureLoop {
 				self.ended = Some(failed("Event loop failed")(error));
 			}
 		}
-		self.release();
-		match self.ended.take() {
-			Some(ended) if !self.stop.is_shutdown_triggered() => {
-				// Recorded before this thread's exit stops the session.
-				self.cause.record(StopCause {
-					detail: ended.message.clone(),
-					hint: ended.hint.clone(),
-					unexpected: ended.code != "desktop_capture_stopped",
-					reported: false,
-				});
-				Err(ended)
-			},
-			_ => Ok(()),
+		// Record the capture failure before waking the encoder to release its buffers.
+		let failure = self.ended.take().filter(|_| !self.stop.is_shutdown_triggered());
+		if let Some(ended) = &failure {
+			self.cause.record(StopCause {
+				detail: ended.message.clone(),
+				hint: ended.hint.clone(),
+				unexpected: ended.code != "desktop_capture_stopped",
+				reported: false,
+			});
+			let _ = self.stop.trigger_shutdown(SessionShutdownReason::DesktopCaptureStopped);
 		}
+		self.release();
+		failure.map_or(Ok(()), Err)
 	}
 
 	/// Release everything held before the devices and the stream go away.

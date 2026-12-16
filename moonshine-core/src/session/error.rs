@@ -11,6 +11,8 @@ use super::lifecycle::SessionStopped;
 /// Why the capture backend or a media worker could not follow the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StreamError {
+	#[error("the negotiated video profile is unavailable on the desktop GPU")]
+	UnsupportedVideoFormat,
 	/// The worker ended before it acknowledged a command.
 	#[error("the {0} worker stopped")]
 	WorkerStopped(Worker),

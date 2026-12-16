@@ -85,7 +85,10 @@ impl VideoPipelineInner {
 		let format = self.context.format;
 		let bit = crate::healthcheck::profile_bit(format)
 			.ok_or_else(|| format!("{format:?} is not a conventional profile"))?;
-		if let Some(backend) = self.encoder_table.get(bit) {
+		if let Some(backend) =
+			self.encoder_table
+				.resolve(crate::gpu::device_uuid(&self.capture_context), self.config.encoder, bit)?
+		{
 			return Ok(backend);
 		}
 		let codec = pixelforge_codec(format.codec)?;

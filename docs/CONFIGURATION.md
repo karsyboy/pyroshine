@@ -588,6 +588,8 @@ applications stay open; window placement is best effort.
 | --- | --- | --- |
 | `enabled` | boolean, `false` | Offer one Desktop Mode entry to clients. |
 | `title` | string, `"Desktop Mode"` | Name of the automatically offered entry. |
+| `gpu` | optional string, unset | Match the desktop compositor's GPU (render node path, name or PCI address). Unset uses Wayland DMA-BUF feedback, or the only render node. Independent of `compositor.gpu` and `MOONSHINE_RENDER_NODE`. |
+| `encoder` | `"auto"`, `"vulkan"`, `"vaapi"`, `"nvenc"`; default `"auto"` | Conventional encoder preference for Desktop Mode, probed on the actual capture GPU at each launch. Does not affect Game Mode. |
 | `input` | boolean, `true` | Authorize remote keyboard/pointer through the host portal and EIS; false permits view-only. |
 | `audio` | boolean, `true` | Route desktop playback to the client and restore destinations on exit; false keeps playback local. |
 | `disconnect_grace_secs` | integer 0–86400, `30` | Retain takeover during reconnect; 0 restores immediately on disconnect. Explicit Stop always restores immediately. |
@@ -595,6 +597,8 @@ applications stay open; window placement is best effort.
 ```toml
 [desktop]
 enabled = true
+# gpu = "/dev/dri/renderD129"  # Set only when automatic detection is insufficient.
+# encoder = "vaapi"            # Optional Desktop Mode encoder preference.
 disconnect_grace_secs = 30
 ```
 

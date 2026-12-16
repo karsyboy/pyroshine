@@ -37,6 +37,13 @@ nothing.
 | Failed ANNOUNCE pause | One medium may already be paused and a worker no longer answers; the session is handed to teardown |
 | Cancel, application exit or failure | One teardown stops the application's sandbox and joins every worker; only then can a new launch start |
 
+For Desktop Mode, launch prepares the virtual output, capture GPU probe and
+input authorization but does not commit the sole-output display/audio
+configuration. The first PLAY applies the accepted format and commits the
+prepared output, even when its dimensions match launch; a changed mode first
+replaces it. A resume before PLAY can update the client preference without
+committing the output. Cancellation restores through the existing guard.
+
 Negotiation invariants:
 
 - **Pending is not active.** Keep pending and active contexts separate until

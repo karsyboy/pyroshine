@@ -59,7 +59,12 @@ impl RtspServer {
 		self.description_for(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
 	}
 
+	#[cfg(test)]
 	pub(super) fn description_for(&self, peer: IpAddr) -> String {
+		self.description_for_codecs(peer, self.supported_codecs)
+	}
+
+	pub(super) fn description_for_codecs(&self, peer: IpAddr, supported_codecs: u32) -> String {
 		let mode = self.encryption_policy.mode_for(peer);
 		// This is a very simple SDP description, the minimal that Moonlight requires.
 		let mut result = String::new();
@@ -77,9 +82,9 @@ impl RtspServer {
 		result.push_str("a=x-nv-video[0].refPicInvalidation:1\r\n");
 		result.push_str("a=rtpmap:98 AV1/90000\r\n");
 		result.push_str("a=fmtp:96 packetization-mode=1\r\n");
-		if self.supported_codecs & CODEC_PYROWAVE_MASK != 0 {
+		if supported_codecs & CODEC_PYROWAVE_MASK != 0 {
 			result.push_str("a=x-ss-pyrowave.version:1\r\na=rtpmap:99 PYROWAVE/90000\r\n");
-			result.push_str(&format!("a=x-ss-pyrowave.bitstream:{BITSTREAM_ID}\r\na=x-ss-pyrowave.dialects:native-wire-v1 record-framed\r\na=x-ss-pyrowave.profiles:{}\r\n", pyrowave_profiles(self.supported_codecs)));
+			result.push_str(&format!("a=x-ss-pyrowave.bitstream:{BITSTREAM_ID}\r\na=x-ss-pyrowave.dialects:native-wire-v1 record-framed\r\na=x-ss-pyrowave.profiles:{}\r\n", pyrowave_profiles(supported_codecs)));
 			result.push_str(&format!(
 				"a={ANNOUNCE_FORMAT_ATTRIBUTE}:{PYROWAVE_BITSTREAM_FORMAT}\r\n"
 			));

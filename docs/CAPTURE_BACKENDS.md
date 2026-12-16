@@ -169,8 +169,11 @@ an obsolete credit without discarding those pixels. Replacing pending pixels
 transfers a current credit. Producer completion is registered with a shared epoll source; the capture
 loop publishes only after nonblocking readiness succeeds. Error/hangup or an
 unsignaled fence beyond 50 ms fails capture; elapsed time never implies readiness.
-Startup validates completed pixels before committing takeover and discards those
-validation pixels before streaming starts.
+Startup validates completed pixels before reporting capture readiness, then
+keeps the stream inactive until the first accepted PLAY commits display and
+audio takeover (capture-only probes commit immediately). Validation pixels
+are discarded; remote input stays suspended until the final virtual region
+is confirmed. A same-mode first PLAY still needs this commit.
 
 Explicit synchronization is offered only after timeline create/import, eventfd
 wait and signal succeed on the verified capture node. Negotiation offers a

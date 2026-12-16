@@ -284,6 +284,12 @@ impl<B: SessionBackend> SessionCore<B> {
 				return Err(SessionError::Busy);
 			}
 			let (video, audio) = (&pending.video, &pending.audio);
+			if let Some(mask) = live.record.desktop_codec_mask
+				&& !crate::healthcheck::supports_video_format(mask, video.format)
+			{
+				tracing::warn!(format = ?video.format, "Rejecting a profile not supported by the desktop GPU");
+				return Err(SessionError::Stream(StreamError::UnsupportedVideoFormat));
+			}
 			let pause = match &live.state {
 				Some(SessionState::Launched(_)) => {
 					tracing::debug!("Stream contexts received via RTSP ANNOUNCE.");

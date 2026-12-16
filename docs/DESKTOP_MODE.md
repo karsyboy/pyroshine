@@ -46,7 +46,9 @@ continue to use their isolated Game Mode session. A Desktop Mode launch does
 not execute application commands or hooks. The first implementation uses SDR,
 fixed refresh, a per-client UI scale (initially 100%), an embedded cursor and
 direct PipeWire DMA-BUF capture. A client that asks for HDR still connects: the
-stream keeps its negotiated HDR format and carries the desktop's SDR image.
+stream keeps its negotiated HDR-capable format and carries the desktop's SDR image.
+Conventional encoders initially signal SDR for this known SDR source, rather
+than enabling HDR until the first frame arrives.
 KWin creates the client's mode with CVT reduced blanking, so the virtual output
 can run slightly off the requested rate (for example 115.886 Hz for 116 Hz);
 Pyroshine accepts KWin's mode within 1 % of the requested rate.
@@ -178,6 +180,17 @@ explicit timeline synchronization on the selected GPU, negotiates it only when
 the producer supports it, and reopens an implicit-only candidate after setup
 failure. Neither mode permits CPU video buffers or another GPU.
 
+## GPU and codec selection
+
+Desktop Mode uses its compositor's GPU for capture, conversion and encoding.
+Set `desktop.gpu` only to identify that GPU explicitly; `desktop.encoder`
+selects conventional encoders independently of `stream.video.encoder`.
+The server probes the desktop device before preparing its virtual output.
+The Game Mode startup advertisement remains global for stock Moonlight;
+RTSP validates the selected desktop session's actual codec profiles. A client
+that requests an unsupported profile must select another codec or chroma
+format. Game Mode still uses the startup probe.
+
 ## Ownership and adapters
 
 `moonshine-core/src/desktop/` holds lifecycle-only control; capture and input are
@@ -195,10 +208,16 @@ in `session/capture/portal/`:
 
 The guard snapshots
 before mutation and persists each owned resource before native creation. It
-prepares an output while physical displays remain enabled. The capture worker
-validates native size/rate, importable frames and authorized input devices before
-asking the guard to commit the sole virtual display. Input coordinates are then
-verified against the virtual region before readiness is published.
+prepares an output while physical displays remain enabled. The capture worker validates native size/rate, importable frames and authorized
+input devices before publishing capture readiness and the session's codec mask.
+The first valid PLAY (or the equivalent browser start) commits the sole virtual
+display and audio routing. Until then physical outputs remain enabled, frames
+are not delivered and input is suspended. The negotiated mode may replace the
+prepared output; the guard resolves its identity before another virtual is
+created. Input coordinates are verified against the committed virtual region
+before media workers start. An abandoned or rejected negotiation follows the
+existing rollback and timeout paths. Diagnostic capture probes still perform
+an immediate takeover because they have no RTSP negotiation.
 
 The guard's bounded same-user Unix socket carries administrative messages only.
 Frames travel directly from the native compositor through PipeWire to capture

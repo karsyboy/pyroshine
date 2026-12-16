@@ -383,6 +383,10 @@ impl SessionManager {
 		self.core.get_session_context().await
 	}
 
+	pub(crate) async fn codec_mask_for(&self, grant: &StreamAuthorization, game_codecs: u32) -> Option<u32> {
+		self.core.codec_mask_for(grant, game_codecs).await
+	}
+
 	/// Audio layout the current launch or resume request asked for over HTTP.
 	pub(crate) async fn requested_audio_layout(&self) -> Option<(crate::session::stream::audio::AudioChannels, u32)> {
 		self.core.requested_audio_layout().await
