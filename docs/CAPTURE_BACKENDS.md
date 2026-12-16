@@ -250,7 +250,7 @@ Automated, without a GPU:
   released, the GPU hold ending with the thread, and resources dropped once.
 - `capture::admission::tests` and `capture::frame::tests`: admission credits,
   epochs and source-descriptor ownership.
-- `compositor::reconfigure_tests`: only output-mode changes reach the live
+- `compositor::handle::reconfigure_tests`: only output-mode changes reach the live
   compositor.
 - `manager::lifecycle_tests`: the backend-independent manager contract,
   including cancellation at every transition await, failed transitions,
