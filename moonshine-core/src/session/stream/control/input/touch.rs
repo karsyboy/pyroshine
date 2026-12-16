@@ -1,5 +1,7 @@
 use strum_macros::FromRepr;
 
+use super::error::{InputError, payload};
+
 const POINTER_PAYLOAD_SIZE: usize = 28;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, FromRepr)]
@@ -38,23 +40,18 @@ pub(crate) struct Touch {
 }
 
 impl Touch {
-	pub fn from_bytes(buffer: &[u8]) -> Result<Self, ()> {
-		if buffer.len() < POINTER_PAYLOAD_SIZE {
-			tracing::warn!(
-				"Expected at least {POINTER_PAYLOAD_SIZE} bytes for Touch, got {} bytes.",
-				buffer.len()
-			);
-			return Err(());
-		}
+	pub fn from_bytes(buffer: &[u8]) -> Result<Self, InputError> {
+		let buffer: &[u8; POINTER_PAYLOAD_SIZE] = payload("a touch event", buffer)?;
 
-		let event_kind = PointerEventKind::from_repr(buffer[0])
-			.ok_or_else(|| tracing::warn!(event_type = buffer[0], "Unknown touch event type"))?;
+		let event_kind = PointerEventKind::from_repr(buffer[0]).ok_or(InputError::Unknown {
+			what: "touch event",
+			value: buffer[0].into(),
+		})?;
 		let x = f32::from_le_bytes(buffer[8..12].try_into().unwrap());
 		let y = f32::from_le_bytes(buffer[12..16].try_into().unwrap());
 
 		if event_kind.has_position() && (!x.is_finite() || !y.is_finite()) {
-			tracing::warn!(?x, ?y, "Ignoring touch event with non-finite coordinates");
-			return Err(());
+			return Err(InputError::NotFinite("a touch event"));
 		}
 
 		Ok(Self {
@@ -79,31 +76,23 @@ pub(crate) struct Pen {
 }
 
 impl Pen {
-	pub fn from_bytes(buffer: &[u8]) -> Result<Self, ()> {
-		if buffer.len() < POINTER_PAYLOAD_SIZE {
-			tracing::warn!(
-				"Expected at least {POINTER_PAYLOAD_SIZE} bytes for Pen, got {} bytes.",
-				buffer.len()
-			);
-			return Err(());
-		}
+	pub fn from_bytes(buffer: &[u8]) -> Result<Self, InputError> {
+		let buffer: &[u8; POINTER_PAYLOAD_SIZE] = payload("a pen event", buffer)?;
 
-		let event_kind = PointerEventKind::from_repr(buffer[0])
-			.ok_or_else(|| tracing::warn!(event_type = buffer[0], "Unknown pen event type"))?;
-		let tool_kind = PenToolKind::from_repr(buffer[1])
-			.ok_or_else(|| tracing::warn!(tool_type = buffer[1], "Unknown pen tool type"))?;
+		let event_kind = PointerEventKind::from_repr(buffer[0]).ok_or(InputError::Unknown {
+			what: "pen event",
+			value: buffer[0].into(),
+		})?;
+		let tool_kind = PenToolKind::from_repr(buffer[1]).ok_or(InputError::Unknown {
+			what: "pen tool",
+			value: buffer[1].into(),
+		})?;
 		let x = f32::from_le_bytes(buffer[4..8].try_into().unwrap());
 		let y = f32::from_le_bytes(buffer[8..12].try_into().unwrap());
 		let pressure_or_distance = f32::from_le_bytes(buffer[12..16].try_into().unwrap());
 
 		if event_kind.has_position() && (!x.is_finite() || !y.is_finite() || !pressure_or_distance.is_finite()) {
-			tracing::warn!(
-				?x,
-				?y,
-				?pressure_or_distance,
-				"Ignoring pen event with non-finite values"
-			);
-			return Err(());
+			return Err(InputError::NotFinite("a pen event"));
 		}
 
 		Ok(Self {

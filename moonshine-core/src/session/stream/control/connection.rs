@@ -8,11 +8,13 @@ use crate::session::browser::BrowserCommand;
 use crate::session::browser::BrowserEndpoint;
 use crate::session::browser::BrowserEvent;
 use crate::session::capture::frame::{Hdr10Metadata, HdrModeState};
+use crate::session::error::StreamError;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::keys::ActiveKeys;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::status::ClientPresence;
 use crate::session::stream::audio::AudioStartHandle;
+use crate::session::stream::control::input::InputStopped;
 use crate::session::stream::video::VideoStreamHandle;
 use async_shutdown::ShutdownManager;
 use std::sync::Arc;
@@ -87,6 +89,17 @@ struct ControlLoop {
 	stop: ShutdownManager<SessionShutdownReason>,
 }
 
+/// Why the control loop ends although the session did not stop.
+#[derive(Debug, thiserror::Error)]
+enum ControlEnded {
+	#[error("the ENet host failed: {0}")]
+	Enet(#[from] tokio_enet::Error),
+	#[error(transparent)]
+	Input(#[from] InputStopped),
+	#[error("cannot detach the client: {0}")]
+	Media(#[from] StreamError),
+}
+
 /// What ended a wait for control traffic.
 enum Wake {
 	/// ENet's next event, if any.
@@ -157,14 +170,21 @@ fn current_owner(
 
 impl ControlLoop {
 	async fn run(mut self) {
-		// An error means a session subsystem or the ENet host is gone.
-		while !self.stop.is_shutdown_triggered() && self.pass().await.is_ok() {}
+		while !self.stop.is_shutdown_triggered() {
+			if let Err(error) = self.pass().await {
+				// Workers end in any order once the session stops.
+				if !self.stop.is_shutdown_triggered() {
+					tracing::error!(%error, "The control stream cannot go on");
+				}
+				break;
+			}
+		}
 		tracing::debug!("Control stream stopped.");
 		self.close().await;
 	}
 
 	/// Serve what is pending, then at most one ENet event.
-	async fn pass(&mut self) -> Result<(), ()> {
+	async fn pass(&mut self) -> Result<(), ControlEnded> {
 		self.adopt_current_generation().await?;
 		// Reports the previous pass's outcome.
 		publish_presence(&self.presence_tx, &self.peers, &self.browser, &mut self.presence);
@@ -179,7 +199,7 @@ impl ControlLoop {
 			match self.wait_for_traffic().await? {
 				Wake::Enet(event) => event,
 				Wake::Served => return Ok(()),
-				Wake::Stop => return Err(()),
+				Wake::Stop => return Ok(()),
 			}
 		};
 		// A launch/resume may have completed while servicing; never attribute an
@@ -202,11 +222,8 @@ impl ControlLoop {
 		Ok(())
 	}
 
-	async fn service_enet(&mut self, timeout: Duration) -> Result<Option<Event>, ()> {
-		self.host
-			.service(timeout)
-			.await
-			.map_err(|e| tracing::error!("Failure in enet host: {e}"))
+	async fn service_enet(&mut self, timeout: Duration) -> Result<Option<Event>, ControlEnded> {
+		Ok(self.host.service(timeout).await?)
 	}
 
 	/// Wait for an ENet event, feedback, an HDR change or a new authorization.
@@ -218,7 +235,7 @@ impl ControlLoop {
 	/// to completion without reading the socket, so the raced call starts in the
 	/// cancel-safe `recv_from` and later sends only what a received datagram adds
 	/// (acknowledgements, and retransmits, which ENet spaces at least 5 s apart).
-	async fn wait_for_traffic(&mut self) -> Result<Wake, ()> {
+	async fn wait_for_traffic(&mut self) -> Result<Wake, ControlEnded> {
 		if let Some(event) = self.service_enet(Duration::ZERO).await? {
 			return Ok(Wake::Enet(Some(event)));
 		}
@@ -250,17 +267,11 @@ impl ControlLoop {
 				self.send_hdr_state("metadata update").await;
 				Ok(Wake::Served)
 			},
-			event = self.host.service(timeout) => match event {
-				Ok(event) => Ok(Wake::Enet(event)),
-				Err(e) => {
-					tracing::error!("Failure in enet host: {e}");
-					Err(())
-				},
-			},
+			event = self.host.service(timeout) => Ok(Wake::Enet(event?)),
 		}
 	}
 
-	async fn adopt_current_generation(&mut self) -> Result<(), ()> {
+	async fn adopt_current_generation(&mut self) -> Result<(), ControlEnded> {
 		if self.authorization_rx.has_changed().unwrap_or(false) {
 			self.adopt_generation().await?;
 		}
@@ -273,7 +284,7 @@ impl ControlLoop {
 	/// instance learns that another resume took over. Unauthorized peers are
 	/// instead reset immediately, which frees their slot without waiting for an
 	/// acknowledgement they control.
-	async fn adopt_generation(&mut self) -> Result<(), ()> {
+	async fn adopt_generation(&mut self) -> Result<(), ControlEnded> {
 		let (generation, endpoint) = current_owner(&mut self.authorization_rx);
 		if generation == self.peers.generation() {
 			return Ok(());
@@ -317,14 +328,12 @@ impl ControlLoop {
 	/// only after `ControlPeers` has retired the peer, so a stale peer's event can
 	/// never detach its replacement. An error means a session subsystem is gone
 	/// and is fatal.
-	async fn detach_client(&mut self) -> Result<(), ()> {
+	async fn detach_client(&mut self) -> Result<(), ControlEnded> {
 		(self.feedback_tx, self.feedback_rx) = feedback_channel();
 		self.input.reset().await?;
-		let paused = match self.audio.pause_for_reconfigure().await {
-			Ok(()) => self.video.pause_for_reconfigure().await,
-			stopped => stopped,
-		};
-		paused.map_err(|error| tracing::error!(%error, "Cannot detach the client"))
+		self.audio.pause_for_reconfigure().await?;
+		self.video.pause_for_reconfigure().await?;
+		Ok(())
 	}
 
 	/// Forward all queued feedback (bounded by the channel), so producers that
@@ -385,7 +394,7 @@ impl ControlLoop {
 	}
 
 	/// Serve the browser's queued commands.
-	async fn serve_browser(&mut self) -> Result<(), ()> {
+	async fn serve_browser(&mut self) -> Result<(), ControlEnded> {
 		let Some(browser) = self.browser.as_mut() else {
 			return Ok(());
 		};
@@ -394,7 +403,7 @@ impl ControlLoop {
 			match command {
 				BrowserCommand::Start => self.start_streams(),
 				BrowserCommand::Input(event) => {
-					let _ = self.input.handle_raw_input(&event, &self.feedback_tx).await;
+					self.input.handle_raw_input(&event, &self.feedback_tx).await;
 				},
 				BrowserCommand::RequestKeyFrame => self.video.request_idr_frame(),
 				BrowserCommand::InvalidateReferenceFrames { first, last } => {
@@ -411,7 +420,7 @@ impl ControlLoop {
 	}
 
 	/// Handle one ENet event; true when the client started its streams.
-	async fn handle_event(&mut self, event: Event) -> Result<bool, ()> {
+	async fn handle_event(&mut self, event: Event) -> Result<bool, ControlEnded> {
 		match event {
 			Event::Connect { peer_id, data } => {
 				let from = self.host.peer(peer_id).map(|peer| peer.address());
@@ -485,7 +494,7 @@ impl ControlLoop {
 				}
 			},
 			ControlMessage::InputData(event) => {
-				let _ = self.input.handle_raw_input(event, &self.feedback_tx).await;
+				self.input.handle_raw_input(event, &self.feedback_tx).await;
 			},
 			ControlMessage::HdrMode => {
 				tracing::info!("Received HdrMode toggle from client");
@@ -508,7 +517,7 @@ impl ControlLoop {
 	/// Checked only once ENet has no pending event, so a ping that already
 	/// arrived is credited before its sender can be expired. A detached session
 	/// has no deadline, so this never repeats against an absent peer.
-	async fn expire_silent_peer(&mut self) -> Result<(), ()> {
+	async fn expire_silent_peer(&mut self) -> Result<(), ControlEnded> {
 		let Some(peer_id) = self.peers.take_expired(std::time::Instant::now()) else {
 			return Ok(());
 		};

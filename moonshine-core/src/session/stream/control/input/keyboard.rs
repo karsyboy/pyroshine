@@ -1,5 +1,7 @@
 use strum_macros::FromRepr;
 
+use super::error::{InputError, payload};
+
 #[derive(Debug, Eq, PartialEq, FromRepr)]
 #[repr(u8)]
 pub(crate) enum Key {
@@ -134,36 +136,19 @@ pub(crate) enum Key {
 }
 
 impl Key {
-	pub fn from_bytes(buffer: &[u8]) -> Result<Self, ()> {
-		const EXPECTED_SIZE: usize =
-			std::mem::size_of::<u8>()    // flags
-			+ std::mem::size_of::<u16>() // key
-			+ std::mem::size_of::<u8>()  // modifiers
-			+ std::mem::size_of::<u16>() // padding
-		;
-
-		if buffer.len() < EXPECTED_SIZE {
-			tracing::warn!(
-				"Expected at least {EXPECTED_SIZE} bytes for Key, got {} bytes.",
-				buffer.len()
-			);
-			return Err(());
-		}
+	pub fn from_bytes(buffer: &[u8]) -> Result<Self, InputError> {
+		let buffer: &[u8; 6] = payload("a key", buffer)?;
 
 		let wire_keycode = u16::from_le_bytes(buffer[1..3].try_into().unwrap());
 		let keycode = (wire_keycode & 0x00FF) as u8;
 
-		// Some clients emit null or unmapped keyboard packets while handling
-		// touch input. They do not represent a key and must not flood the logs.
 		if matches!(keycode, 0x00 | 0xFF) {
-			return Err(());
+			return Err(InputError::NoKey);
 		}
 
-		Key::from_repr(keycode).ok_or_else(|| {
-			tracing::warn!(
-				wire_keycode = format_args!("0x{wire_keycode:04X}"),
-				"Unsupported keyboard keycode"
-			)
+		Key::from_repr(keycode).ok_or(InputError::Unknown {
+			what: "key",
+			value: wire_keycode.into(),
 		})
 	}
 
@@ -282,7 +267,7 @@ impl Key {
 
 #[cfg(test)]
 mod tests {
-	use super::Key;
+	use super::*;
 
 	#[test]
 	fn parses_normalized_keyboard_keycode() {
@@ -293,12 +278,12 @@ mod tests {
 	#[test]
 	fn ignores_null_keyboard_keycode() {
 		let payload = [0x00, 0x00, 0x80, 0x00, 0x00, 0x00];
-		assert_eq!(Key::from_bytes(&payload), Err(()));
+		assert_eq!(Key::from_bytes(&payload), Err(InputError::NoKey));
 	}
 
 	#[test]
 	fn ignores_unmapped_keyboard_keycode() {
 		let payload = [0x00, 0xFF, 0x00, 0x00, 0x00, 0x00];
-		assert_eq!(Key::from_bytes(&payload), Err(()));
+		assert_eq!(Key::from_bytes(&payload), Err(InputError::NoKey));
 	}
 }

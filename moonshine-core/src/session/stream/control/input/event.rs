@@ -1,0 +1,85 @@
+//! The client's input events (Moonlight's input packets).
+
+use strum_macros::FromRepr;
+
+use super::error::{InputError, payload};
+use super::gamepad::{GamepadBattery, GamepadInfo, GamepadMotion, GamepadTouch, GamepadUpdate};
+use super::keyboard::Key;
+use super::mouse::{MouseButton, MouseMoveAbsolute, MouseMoveRelative, MouseScroll};
+use super::touch::{Pen, Touch};
+
+#[derive(FromRepr)]
+#[repr(u32)]
+enum InputEventType {
+	KeyDown = 0x00000003,
+	KeyUp = 0x00000004,
+	MouseMoveAbsolute = 0x00000005,
+	MouseMoveRelative = 0x00000007,
+	MouseButtonDown = 0x00000008,
+	MouseButtonUp = 0x00000009,
+	MouseScrollVertical = 0x0000000A,
+	MouseScrollHorizontal = 0x55000001,
+	Touch = 0x55000002,
+	Pen = 0x55000003,
+	GamepadInfo = 0x55000004, // Called ControllerArrival in Moonlight.
+	GamepadTouch = 0x55000005,
+	GamepadMotion = 0x55000006,
+	GamepadBattery = 0x55000007,
+	GamepadUpdate = 0x0000000C,
+	GamepadEnableHaptics = 0x0000000D,
+	Utf8Text = 0x00000017,
+}
+
+#[derive(Debug)]
+pub(super) enum InputEvent {
+	KeyDown(Key),
+	KeyUp(Key),
+	MouseMoveAbsolute(MouseMoveAbsolute),
+	MouseMoveRelative(MouseMoveRelative),
+	MouseButtonDown(MouseButton),
+	MouseButtonUp(MouseButton),
+	MouseScrollVertical(MouseScroll),
+	MouseScrollHorizontal(MouseScroll),
+	Touch(Touch),
+	Pen(Pen),
+	GamepadInfo(GamepadInfo),
+	GamepadTouch(GamepadTouch),
+	GamepadMotion(GamepadMotion),
+	GamepadBattery(GamepadBattery),
+	GamepadUpdate(GamepadUpdate),
+	GamepadEnableHaptics,
+	Utf8Text(String),
+}
+
+impl InputEvent {
+	pub fn from_bytes(buffer: &[u8]) -> Result<Self, InputError> {
+		let event_type = u32::from_le_bytes(*payload("an input event", buffer)?);
+		let payload = &buffer[4..];
+		let event_type = InputEventType::from_repr(event_type).ok_or(InputError::Unknown {
+			what: "input event",
+			value: event_type,
+		})?;
+		Ok(match event_type {
+			InputEventType::KeyDown => Self::KeyDown(Key::from_bytes(payload)?),
+			InputEventType::KeyUp => Self::KeyUp(Key::from_bytes(payload)?),
+			InputEventType::MouseMoveAbsolute => Self::MouseMoveAbsolute(MouseMoveAbsolute::from_bytes(payload)?),
+			InputEventType::MouseMoveRelative => Self::MouseMoveRelative(MouseMoveRelative::from_bytes(payload)?),
+			InputEventType::MouseButtonDown => Self::MouseButtonDown(MouseButton::from_bytes(payload)?),
+			InputEventType::MouseButtonUp => Self::MouseButtonUp(MouseButton::from_bytes(payload)?),
+			InputEventType::MouseScrollVertical => Self::MouseScrollVertical(MouseScroll::from_bytes(payload)?),
+			InputEventType::MouseScrollHorizontal => Self::MouseScrollHorizontal(MouseScroll::from_bytes(payload)?),
+			InputEventType::Touch => Self::Touch(Touch::from_bytes(payload)?),
+			InputEventType::Pen => Self::Pen(Pen::from_bytes(payload)?),
+			InputEventType::GamepadInfo => Self::GamepadInfo(GamepadInfo::from_bytes(payload)?),
+			InputEventType::GamepadTouch => Self::GamepadTouch(GamepadTouch::from_bytes(payload)?),
+			InputEventType::GamepadMotion => Self::GamepadMotion(GamepadMotion::from_bytes(payload)?),
+			InputEventType::GamepadBattery => Self::GamepadBattery(GamepadBattery::from_bytes(payload)?),
+			InputEventType::GamepadUpdate => Self::GamepadUpdate(GamepadUpdate::from_bytes(payload)?),
+			InputEventType::GamepadEnableHaptics => Self::GamepadEnableHaptics,
+			InputEventType::Utf8Text => match std::str::from_utf8(payload) {
+				Ok(text) if !text.is_empty() => Self::Utf8Text(text.to_string()),
+				_ => return Err(InputError::Text),
+			},
+		})
+	}
+}

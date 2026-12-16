@@ -1,0 +1,579 @@
+use super::InputEvent;
+
+#[tokio::test]
+async fn owner_reset_orders_key_modifier_mouse_pointer_text_and_gamepad_cleanup() {
+	use super::*;
+	let stop = ShutdownManager::new();
+	let (tx, rx) = calloop::channel::channel();
+	let mut handler = InputHandler::new(tx, stop.clone(), Default::default(), None).unwrap();
+	let (feedback, _feedback_rx) = mpsc::channel(10);
+	for event in [
+		InputEvent::KeyDown(keyboard::Key::A),
+		InputEvent::KeyDown(keyboard::Key::LeftControl),
+		InputEvent::MouseButtonDown(mouse::MouseButton::Left),
+		InputEvent::Utf8Text("queued text".into()),
+		InputEvent::Touch(touch::Touch {
+			event_kind: PointerEventKind::Down,
+			pointer_id: 7,
+			x: 0.2,
+			y: 0.4,
+		}),
+		InputEvent::Pen(touch::Pen {
+			event_kind: PointerEventKind::Down,
+			tool_kind: touch::PenToolKind::Pen,
+			buttons: 3,
+			x: 0.2,
+			y: 0.4,
+			pressure_or_distance: 0.5,
+			rotation: 0,
+			tilt: 0,
+		}),
+	] {
+		handler.handle_input(event, &feedback).await;
+	}
+	let reset = tokio::spawn(async move {
+		handler.reset().await.unwrap();
+		handler
+	});
+	let ready = loop {
+		if let Ok(CaptureInputEvent::Reset { keys, buttons, ready }) = rx.try_recv() {
+			assert_eq!(keys, vec![29, 30]);
+			assert_eq!(buttons, vec![0x110]);
+			break ready;
+		}
+		tokio::task::yield_now().await;
+	};
+	assert!(!reset.is_finished(), "reset waits for compositor cleanup");
+	ready.send(()).unwrap();
+	let mut handler = reset.await.unwrap();
+	assert!(handler.keys.is_empty() && handler.buttons.is_empty());
+	handler
+		.handle_input(InputEvent::KeyDown(keyboard::Key::B), &feedback)
+		.await;
+	assert_eq!(handler.keys.iter().copied().collect::<Vec<_>>(), vec![48]);
+	stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
+	stop.wait_shutdown_complete().await;
+}
+
+/// Recording stand-in for a virtual pad, so ownership can be tested
+/// without uhid access.
+mod fake {
+	use super::super::*;
+	use crate::session::stream::control::input::gamepad::GamepadBattery;
+	use crate::session::stream::control::input::gamepad::GamepadMotion;
+	use crate::session::stream::control::input::gamepad::GamepadTouch;
+	use crate::session::stream::control::input::gamepad::GamepadUpdate;
+	use std::sync::Arc;
+	use std::sync::Mutex as StdMutex;
+
+	#[derive(Clone, Default)]
+	pub struct Log {
+		pub events: Arc<StdMutex<Vec<String>>>,
+		pub routes: Arc<StdMutex<Vec<FeedbackRoute>>>,
+	}
+
+	impl Log {
+		pub fn push(&self, event: String) {
+			self.events.lock().unwrap().push(event);
+		}
+		pub fn take(&self) -> Vec<String> {
+			std::mem::take(&mut self.events.lock().unwrap())
+		}
+		pub fn snapshot(&self) -> Vec<String> {
+			self.events.lock().unwrap().clone()
+		}
+		/// The feedback route held by the device's thread.
+		pub fn route(&self, device: usize) -> FeedbackRoute {
+			self.routes.lock().unwrap()[device].clone()
+		}
+	}
+
+	pub struct Pad {
+		id: usize,
+		log: Log,
+	}
+
+	pub fn factory(log: Log) -> impl Fn(&GamepadInfo, FeedbackRoute, VirtualIdentity) -> std::io::Result<Pad> + Send {
+		move |info, route, _| {
+			let id = {
+				let mut routes = log.routes.lock().unwrap();
+				routes.push(route);
+				routes.len() - 1
+			};
+			log.push(format!("create {id} index {}", info.index));
+			Ok(Pad { id, log: log.clone() })
+		}
+	}
+
+	impl VirtualGamepad for Pad {
+		fn neutralize(&mut self) {
+			self.log.push(format!("neutralize {}", self.id));
+		}
+		fn set_pressed(&self, flags: u32) {
+			self.log.push(format!("pressed {} {flags:#x}", self.id));
+		}
+		fn apply_update(&self, _: &GamepadUpdate) {}
+		fn touch(&mut self, _: &GamepadTouch) {}
+		fn set_motion(&self, _: &GamepadMotion) {}
+		fn set_battery(&self, _: &GamepadBattery) {}
+	}
+
+	impl Drop for Pad {
+		fn drop(&mut self) {
+			self.log.push(format!("destroy {}", self.id));
+		}
+	}
+}
+
+mod ownership_tests {
+	use super::super::*;
+	use super::fake;
+	use crate::session::stream::control::feedback::RumbleCommand;
+	use crate::session::stream::control::input::gamepad::GamepadUpdate;
+	use crate::session::stream::control::input::remap::{BACK_FLAG, SPECIAL_FLAG};
+	use std::time::Duration;
+
+	const PLAYSTATION: u8 = 2;
+	const XBOX: u8 = 1;
+
+	fn arrival(index: u8, kind: u8) -> InputEvent {
+		InputEvent::GamepadInfo(GamepadInfo::from_bytes(&[index, kind, 0xff, 0, 0, 0, 0, 0]).unwrap())
+	}
+
+	fn update(index: u8, mask: u16, buttons: u16) -> InputEvent {
+		let mut packet = [0u8; 26];
+		packet[2..4].copy_from_slice(&u16::from(index).to_le_bytes());
+		packet[4..6].copy_from_slice(&mask.to_le_bytes());
+		packet[8..10].copy_from_slice(&buttons.to_le_bytes());
+		InputEvent::GamepadUpdate(GamepadUpdate::from_bytes(&packet).unwrap())
+	}
+
+	fn rumble(level: u16) -> FeedbackCommand {
+		FeedbackCommand::Rumble(RumbleCommand {
+			id: 0,
+			low_frequency: level,
+			high_frequency: level,
+		})
+	}
+
+	struct Harness {
+		handler: InputHandler,
+		compositor: calloop::channel::Channel<CaptureInputEvent>,
+		log: fake::Log,
+		stop: ShutdownManager<SessionShutdownReason>,
+	}
+
+	impl Harness {
+		fn new(config: GamepadConfig) -> Self {
+			let stop = ShutdownManager::new();
+			let (tx, compositor) = calloop::channel::channel();
+			let log = fake::Log::default();
+			let handler = InputHandler::with_gamepads(tx, stop.clone(), config, fake::factory(log.clone())).unwrap();
+			Self {
+				handler,
+				compositor,
+				log,
+				stop,
+			}
+		}
+
+		async fn send(&mut self, event: InputEvent, owner: &mpsc::Sender<FeedbackCommand>) {
+			self.handler.handle_input(event, owner).await;
+		}
+
+		/// Wait until the gamepad thread has logged `count` events.
+		async fn settle(&self, count: usize) -> Vec<String> {
+			for _ in 0..200 {
+				if self.log.snapshot().len() >= count {
+					break;
+				}
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+			self.log.take()
+		}
+
+		/// Revoke the owner as a peer disconnect/replacement does,
+		/// acknowledging the compositor part of the reset.
+		async fn revoke(&mut self) {
+			let compositor = &self.compositor;
+			let ack = async {
+				loop {
+					if let Ok(CaptureInputEvent::Reset { ready, .. }) = compositor.try_recv() {
+						ready.send(()).unwrap();
+						break;
+					}
+					tokio::task::yield_now().await;
+				}
+			};
+			let (reset, ()) = tokio::join!(self.handler.reset(), ack);
+			reset.unwrap();
+		}
+
+		async fn stop(self) -> Vec<String> {
+			self.stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
+			self.stop.wait_shutdown_complete().await;
+			self.log.take()
+		}
+	}
+
+	fn drain(rx: &mut mpsc::Receiver<FeedbackCommand>) -> Vec<FeedbackCommand> {
+		std::iter::from_fn(|| rx.try_recv().ok()).collect()
+	}
+
+	/// Each virtual pad delivers its feedback from its own thread.
+	fn native_feedback(route: &FeedbackRoute, command: FeedbackCommand) {
+		let route = route.clone();
+		std::thread::spawn(move || route.deliver(command)).join().unwrap();
+	}
+
+	/// Review 2026-10-05 STAB-004: a full feedback queue must not block
+	/// shutdown. The PlayStation claim on arrival publishes motion enables
+	/// with an awaited send outside the handler's cancellation, so a
+	/// production-capacity (ten-entry) feedback receiver that is not being
+	/// drained holds the gamepad worker, and the session, open.
+	/// Review 2026-10-05 STAB-004 at production capacity: sixteen
+	/// PlayStation slots claimed while the owner's ten-entry feedback queue
+	/// is full, plus a native rumble storm, never block the gamepad thread.
+	/// Once the owner drains, the timer task delivers every pending motion
+	/// enable and each slot's latest rumble; a stop is prompt throughout.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn sixteen_saturated_slots_progress_and_stop_promptly() {
+		let mut h = Harness::new(GamepadConfig::default());
+		let (owner, mut rx) = mpsc::channel(10);
+		while owner.try_send(rumble(1)).is_ok() {}
+		for index in 0..16 {
+			h.send(arrival(index, PLAYSTATION), &owner).await;
+		}
+		assert_eq!(h.settle(16).await.len(), 16, "all sixteen devices created");
+		let rumble_for = |device: usize, level: u16| {
+			FeedbackCommand::Rumble(RumbleCommand {
+				id: device as u16,
+				low_frequency: level,
+				high_frequency: level,
+			})
+		};
+		for device in 0..16 {
+			for level in 2..20 {
+				native_feedback(&h.log.route(device), rumble_for(device, level));
+			}
+			native_feedback(&h.log.route(device), rumble_for(device, 0));
+		}
+		let mut enables = 0;
+		let mut stops = std::collections::HashSet::new();
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while enables < 32 || stops.len() < 16 {
+				match rx.recv().await.unwrap() {
+					FeedbackCommand::EnableMotionEvent(_) => enables += 1,
+					FeedbackCommand::Rumble(command) if command.low_frequency == 0 => {
+						stops.insert(command.id);
+					},
+					_ => {},
+				}
+			}
+		})
+		.await
+		.expect("pending feedback must reach the owner once it drains");
+		let stopped = tokio::time::Instant::now();
+		h.stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
+		tokio::time::timeout(Duration::from_secs(5), h.stop.wait_shutdown_complete())
+			.await
+			.unwrap();
+		assert!(stopped.elapsed() < Duration::from_secs(1));
+	}
+
+	#[tokio::test]
+	async fn full_feedback_queue_cannot_block_gamepad_shutdown() {
+		let mut h = Harness::new(GamepadConfig::default());
+		let (owner, mut rx) = mpsc::channel(10);
+		while owner.try_send(rumble(1)).is_ok() {}
+		h.send(arrival(0, PLAYSTATION), &owner).await;
+		// The device exists, so the handler has taken the arrival and is
+		// in (or past) the claim that follows creation.
+		assert_eq!(h.settle(1).await, vec!["create 0 index 0".to_string()]);
+		h.stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
+		let completed = tokio::time::timeout(Duration::from_secs(5), h.stop.wait_shutdown_complete())
+			.await
+			.is_ok();
+		// Unblock the worker either way so a failure does not leak the thread.
+		rx.close();
+		assert!(
+			completed,
+			"review 2026-10-05 STAB-004: gamepad shutdown waited on a full, undrained feedback queue"
+		);
+	}
+
+	#[tokio::test]
+	async fn native_model_changes_recreate_and_paddles_release_across_owners() {
+		let mut harness = Harness::new(GamepadConfig::default());
+		let (owner, _rx) = mpsc::channel(64);
+		for (device, (kind, caps)) in [
+			(1u8, 0u16),
+			(1, 0x400),
+			(4, 0x800),
+			(4, 0x1000),
+			(4, 0),
+			(2, 0x200),
+			(2, 0),
+			(3, 0),
+		]
+		.into_iter()
+		.enumerate()
+		{
+			let mut bytes = [0u8; 8];
+			bytes[1] = kind;
+			bytes[2..4].copy_from_slice(&caps.to_le_bytes());
+			bytes[4..].copy_from_slice(&0xf0000u32.to_le_bytes());
+			let info = GamepadInfo::from_bytes(&bytes).unwrap();
+			harness.send(InputEvent::GamepadInfo(info), &owner).await;
+			let events = harness.settle(if device == 0 { 1 } else { 3 }).await;
+			if device > 0 {
+				assert_eq!(
+					&events[..2],
+					&[format!("neutralize {}", device - 1), format!("destroy {}", device - 1)]
+				);
+			}
+			assert_eq!(events.last().unwrap(), &format!("create {device} index 0"));
+			// Same native identity reuses the device, even if capability bits change: the
+			// Elite Series 2 bit too, since both Elite generations are one Series 2 pad.
+			bytes[2] |= 0x40;
+			bytes[3] |= 0x20;
+			harness
+				.send(
+					InputEvent::GamepadInfo(GamepadInfo::from_bytes(&bytes).unwrap()),
+					&owner,
+				)
+				.await;
+			let mut packet = [0u8; 26];
+			packet[4..6].copy_from_slice(&1u16.to_le_bytes());
+			packet[22..24].copy_from_slice(&15u16.to_le_bytes());
+			harness
+				.send(
+					InputEvent::GamepadUpdate(GamepadUpdate::from_bytes(&packet).unwrap()),
+					&owner,
+				)
+				.await;
+			assert_eq!(harness.settle(1).await, vec![format!("pressed {device} 0xf0000")]);
+			packet[22..24].fill(0);
+			harness
+				.send(
+					InputEvent::GamepadUpdate(GamepadUpdate::from_bytes(&packet).unwrap()),
+					&owner,
+				)
+				.await;
+			assert_eq!(harness.settle(1).await, vec![format!("pressed {device} 0x0")]);
+		}
+		harness.revoke().await;
+		assert_eq!(harness.log.take(), vec!["neutralize 7"]);
+		let (replacement, _rx) = mpsc::channel(64);
+		harness.send(arrival(0, 3), &replacement).await;
+		harness.send(update(0, 1, 0), &replacement).await;
+		assert_eq!(harness.settle(1).await, vec!["pressed 7 0x0"]);
+		// Active-mask removal neutralizes and destroys; reconnect makes a new device.
+		harness.send(update(0, 0, 0), &replacement).await;
+		let events = harness.settle(3).await;
+		assert_eq!(events, vec!["pressed 7 0x0", "neutralize 7", "destroy 7"]);
+		harness.send(arrival(0, XBOX), &replacement).await;
+		assert_eq!(harness.settle(1).await, vec!["create 8 index 0"]);
+		assert_eq!(harness.stop().await, vec!["neutralize 8", "destroy 8"]);
+	}
+
+	#[tokio::test]
+	async fn peer_replacement_keeps_the_device_but_revokes_state_and_feedback() {
+		let mut harness = Harness::new(GamepadConfig::default());
+		let (old, mut old_rx) = mpsc::channel(10);
+		harness.send(arrival(0, PLAYSTATION), &old).await;
+		harness.send(update(0, 1, 0x1000), &old).await;
+		assert_eq!(harness.settle(2).await, vec!["create 0 index 0", "pressed 0 0x1000"]);
+		assert_eq!(drain(&mut old_rx).len(), 2, "motion enabled for the owner");
+		let route = harness.log.route(0);
+
+		// Ownership loss neutralizes the device without unplugging it.
+		harness.revoke().await;
+		assert_eq!(harness.log.take(), vec!["neutralize 0"]);
+		native_feedback(&route, rumble(1));
+		assert!(drain(&mut old_rx).is_empty(), "no feedback after revocation");
+
+		// The replacement peer reconnects the same controller: same device,
+		// fresh motion enable, and native feedback now reaches only it.
+		let (new, mut new_rx) = mpsc::channel(10);
+		harness.send(arrival(0, PLAYSTATION), &new).await;
+		harness.send(update(0, 1, 0x2000), &new).await;
+		assert_eq!(harness.settle(1).await, vec!["pressed 0 0x2000"]);
+		assert_eq!(drain(&mut new_rx).len(), 2, "motion re-enabled for the new owner");
+		native_feedback(&route, rumble(2));
+		assert_eq!(drain(&mut new_rx), vec![rumble(2)]);
+		assert!(drain(&mut old_rx).is_empty());
+
+		// Session teardown still destroys the device.
+		assert_eq!(harness.stop().await, vec!["neutralize 0", "destroy 0"]);
+	}
+
+	#[tokio::test]
+	async fn input_without_arrival_rebinds_a_retained_device() {
+		let mut harness = Harness::new(GamepadConfig::default());
+		let (old, _old_rx) = mpsc::channel(10);
+		harness.send(update(0, 1, 0x1000), &old).await;
+		assert_eq!(harness.settle(2).await, vec!["create 0 index 0", "pressed 0 0x1000"]);
+		harness.revoke().await;
+		harness.log.take();
+
+		// Some clients send state without an arrival; the retained device
+		// is claimed rather than recreated.
+		let (new, mut new_rx) = mpsc::channel(10);
+		harness.send(update(0, 1, 0x10), &new).await;
+		assert_eq!(harness.settle(1).await, vec!["pressed 0 0x10"]);
+		native_feedback(&harness.log.route(0), rumble(3));
+		assert_eq!(drain(&mut new_rx), vec![rumble(3)]);
+		harness.stop().await;
+	}
+
+	#[tokio::test]
+	async fn reported_removal_and_identity_change_still_destroy_devices() {
+		let mut harness = Harness::new(GamepadConfig::default());
+		let (owner, _rx) = mpsc::channel(10);
+		harness.send(arrival(0, XBOX), &owner).await;
+		harness.send(arrival(1, XBOX), &owner).await;
+		assert_eq!(harness.settle(2).await, vec!["create 0 index 0", "create 1 index 1"]);
+
+		// A different virtual identity at the same index replaces the device.
+		harness.send(arrival(0, PLAYSTATION), &owner).await;
+		assert_eq!(
+			harness.settle(3).await,
+			vec!["neutralize 0", "destroy 0", "create 2 index 0"]
+		);
+
+		// After a reconnect the new client reports only controller 0: the
+		// missing controller is a real removal.
+		harness.revoke().await;
+		harness.log.take();
+		let (new, _new_rx) = mpsc::channel(10);
+		harness.send(update(0, 0b01, 0), &new).await;
+		let events = harness.settle(3).await;
+		assert!(events.contains(&"destroy 1".to_string()), "{events:?}");
+		assert!(!events.iter().any(|event| event.starts_with("create")), "{events:?}");
+		assert!(!events.contains(&"destroy 2".to_string()), "{events:?}");
+		harness.stop().await;
+	}
+
+	#[tokio::test]
+	async fn pending_home_hold_never_fires_across_owners() {
+		let mut config = GamepadConfig::default();
+		config.home_button.hold_ms = 40;
+		let mut harness = Harness::new(config);
+		let (old, mut old_rx) = mpsc::channel(10);
+		harness.send(update(0, 1, BACK_FLAG as u16), &old).await;
+		harness.settle(2).await;
+
+		// Ownership is lost while Back is held and the Home deadline pending.
+		harness.revoke().await;
+		let (new, mut new_rx) = mpsc::channel(10);
+		tokio::time::sleep(Duration::from_millis(120)).await;
+		let events = harness.log.take();
+		assert!(
+			!events.iter().any(|event| event.contains(&format!("{SPECIAL_FLAG:#x}"))),
+			"old Home shortcut fired: {events:?}"
+		);
+		assert!(drain(&mut old_rx).is_empty(), "no activation pulse");
+
+		// The new owner starts from rest and its own hold still works.
+		harness.send(update(0, 1, 0), &new).await;
+		harness.settle(1).await;
+		harness.send(update(0, 1, BACK_FLAG as u16), &new).await;
+		tokio::time::sleep(Duration::from_millis(120)).await;
+		let events = harness.log.take();
+		assert!(
+			events.iter().any(|event| event.contains(&format!("{SPECIAL_FLAG:#x}"))),
+			"{events:?}"
+		);
+		assert!(
+			drain(&mut new_rx)
+				.iter()
+				.any(|command| matches!(command, FeedbackCommand::Rumble(_)))
+		);
+		harness.stop().await;
+	}
+}
+
+#[test]
+fn parses_utf8_text_event() {
+	let payload = [0x17, 0x00, 0x00, 0x00, b'h', b'e', b'y'];
+	assert!(matches!(
+		InputEvent::from_bytes(&payload),
+		Ok(InputEvent::Utf8Text(text)) if text == "hey"
+	));
+}
+
+#[test]
+fn rejects_empty_utf8_text_event() {
+	let payload = [0x17, 0x00, 0x00, 0x00];
+	assert!(InputEvent::from_bytes(&payload).is_err());
+}
+
+const EVENT_TYPES: [u32; 17] = [
+	0x03,
+	0x04,
+	0x05,
+	0x07,
+	0x08,
+	0x09,
+	0x0A,
+	0x5500_0001,
+	0x5500_0002,
+	0x5500_0003,
+	0x5500_0004,
+	0x5500_0005,
+	0x5500_0006,
+	0x5500_0007,
+	0x0C,
+	0x0D,
+	0x17,
+];
+
+/// Every subtype decoder bounds-checks before reading: all truncations of
+/// zero-, one- and pattern-filled payloads yield a value or an error.
+#[test]
+fn every_subtype_truncation_is_bounded() {
+	for event_type in EVENT_TYPES {
+		for fill in [0x00, 0x01, 0xff, 0x7f] {
+			for len in 0..64 {
+				let mut payload = event_type.to_le_bytes().to_vec();
+				payload.extend(std::iter::repeat_n(fill, len));
+				let _ = InputEvent::from_bytes(&payload);
+			}
+		}
+	}
+	for len in 0..4 {
+		assert!(InputEvent::from_bytes(&[0x03; 4][..len]).is_err());
+	}
+}
+
+/// Non-finite motion and touch values are rejected before they reach the
+/// native device or the touchpad conversion.
+#[test]
+fn rejects_non_finite_gamepad_values() {
+	let finite = 0.5_f32.to_le_bytes();
+	for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+		for field in 0..3 {
+			let mut motion = 0x5500_0006_u32.to_le_bytes().to_vec();
+			motion.extend([0, 1, 0, 0]); // index, acceleration, reserved
+			for i in 0..3 {
+				motion.extend(if i == field { bad.to_le_bytes() } else { finite });
+			}
+			assert!(InputEvent::from_bytes(&motion).is_err(), "motion {field} {bad}");
+
+			let mut touch = 0x5500_0005_u32.to_le_bytes().to_vec();
+			touch.extend([0, 1, 0, 0, 1, 0, 0, 0]); // index, event, reserved, pointer
+			for i in 0..3 {
+				touch.extend(if i == field { bad.to_le_bytes() } else { finite });
+			}
+			assert!(InputEvent::from_bytes(&touch).is_err(), "touch {field} {bad}");
+		}
+	}
+	let mut motion = 0x5500_0006_u32.to_le_bytes().to_vec();
+	motion.extend([0, 2, 0, 0]);
+	motion.extend(finite.repeat(3));
+	assert!(matches!(
+		InputEvent::from_bytes(&motion),
+		Ok(InputEvent::GamepadMotion(_))
+	));
+}

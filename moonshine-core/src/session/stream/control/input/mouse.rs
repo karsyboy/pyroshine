@@ -1,5 +1,7 @@
 use strum_macros::FromRepr;
 
+use super::error::{InputError, payload};
+
 #[derive(Debug)]
 pub(crate) struct MouseMoveAbsolute {
 	pub x: i16,
@@ -9,22 +11,8 @@ pub(crate) struct MouseMoveAbsolute {
 }
 
 impl MouseMoveAbsolute {
-	pub fn from_bytes(buffer: &[u8]) -> Result<Self, ()> {
-		const EXPECTED_SIZE: usize =
-			std::mem::size_of::<i16>()   // x
-			+ std::mem::size_of::<i16>() // y
-			+ std::mem::size_of::<i16>() // padding
-			+ std::mem::size_of::<i16>() // width
-			+ std::mem::size_of::<i16>() // height
-		;
-
-		if buffer.len() < EXPECTED_SIZE {
-			tracing::warn!(
-				"Expected at least {EXPECTED_SIZE} bytes for MouseMoveAbsolute, got {} bytes.",
-				buffer.len()
-			);
-			return Err(());
-		}
+	pub fn from_bytes(buffer: &[u8]) -> Result<Self, InputError> {
+		let buffer: &[u8; 10] = payload("an absolute mouse move", buffer)?;
 
 		Ok(Self {
 			x: i16::from_be_bytes(buffer[0..2].try_into().unwrap()),
@@ -42,15 +30,8 @@ pub(crate) struct MouseMoveRelative {
 }
 
 impl MouseMoveRelative {
-	pub fn from_bytes(buffer: &[u8]) -> Result<Self, ()> {
-		if buffer.len() < std::mem::size_of::<Self>() {
-			tracing::warn!(
-				"Expected at least {} bytes for MouseMoveRelative, got {} bytes.",
-				std::mem::size_of::<Self>(),
-				buffer.len()
-			);
-			return Err(());
-		}
+	pub fn from_bytes(buffer: &[u8]) -> Result<Self, InputError> {
+		let buffer: &[u8; 4] = payload("a relative mouse move", buffer)?;
 
 		Ok(Self {
 			x: i16::from_be_bytes(buffer[0..2].try_into().unwrap()),
@@ -70,18 +51,13 @@ pub(crate) enum MouseButton {
 }
 
 impl MouseButton {
-	pub fn from_bytes(buffer: &[u8]) -> Result<Self, ()> {
-		const EXPECTED_SIZE: usize = std::mem::size_of::<u8>(); // button
+	pub fn from_bytes(buffer: &[u8]) -> Result<Self, InputError> {
+		let buffer: &[u8; 1] = payload("a mouse button", buffer)?;
 
-		if buffer.len() < EXPECTED_SIZE {
-			tracing::warn!(
-				"Expected at least {EXPECTED_SIZE} bytes for MouseButton, got {} bytes.",
-				buffer.len()
-			);
-			return Err(());
-		}
-
-		MouseButton::from_repr(buffer[0]).ok_or_else(|| tracing::warn!("Unknown mouse button: {}", buffer[0]))
+		MouseButton::from_repr(buffer[0]).ok_or(InputError::Unknown {
+			what: "mouse button",
+			value: buffer[0].into(),
+		})
 	}
 }
 
@@ -98,45 +74,15 @@ impl From<MouseButton> for u32 {
 }
 
 #[derive(Debug)]
-pub(crate) struct MouseScrollVertical {
+pub(crate) struct MouseScroll {
 	pub amount: i16,
 }
 
-impl MouseScrollVertical {
-	pub fn from_bytes(buffer: &[u8]) -> Result<Self, ()> {
-		if buffer.len() < std::mem::size_of::<Self>() {
-			tracing::warn!(
-				"Expected at least {} bytes for MouseScrollVertical, got {} bytes.",
-				std::mem::size_of::<Self>(),
-				buffer.len()
-			);
-			return Err(());
-		}
-
+impl MouseScroll {
+	pub fn from_bytes(buffer: &[u8]) -> Result<Self, InputError> {
+		let buffer: &[u8; 2] = payload("a mouse scroll", buffer)?;
 		Ok(Self {
-			amount: i16::from_be_bytes(buffer[0..2].try_into().unwrap()),
-		})
-	}
-}
-
-#[derive(Debug)]
-pub(crate) struct MouseScrollHorizontal {
-	pub amount: i16,
-}
-
-impl MouseScrollHorizontal {
-	pub fn from_bytes(buffer: &[u8]) -> Result<Self, ()> {
-		if buffer.len() < std::mem::size_of::<Self>() {
-			tracing::warn!(
-				"Expected at least {} bytes for MouseScrollHorizontal, got {} bytes.",
-				std::mem::size_of::<Self>(),
-				buffer.len()
-			);
-			return Err(());
-		}
-
-		Ok(Self {
-			amount: i16::from_be_bytes(buffer[0..2].try_into().unwrap()),
+			amount: i16::from_be_bytes(*buffer),
 		})
 	}
 }
