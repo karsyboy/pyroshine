@@ -104,11 +104,7 @@ async fn http(server: &Webserver, peer: &str, request: String) -> (u16, String) 
 		server
 			.serve_http(
 				TokioIo::new(serving),
-				local,
-				peer,
-				None,
-				false,
-				None,
+				caller(peer, local, false),
 				crate::ingress::ConnectionActivity::untracked(),
 			)
 			.await;
@@ -252,6 +248,17 @@ impl PairingClient {
 		pairing_secret.extend(sign(&client_secret, &self.key_pem).unwrap());
 		let (status, _) = pair(format!("clientpairingsecret={}", hex::encode(pairing_secret))).await;
 		status == 200
+	}
+}
+
+/// A caller without a TLS certificate.
+fn caller(address: SocketAddr, local_address: Option<SocketAddr>, https: bool) -> Caller {
+	Caller {
+		address,
+		local_address,
+		mac_address: None,
+		https,
+		fingerprint: None,
 	}
 }
 
@@ -1489,7 +1496,7 @@ async fn catalog_refresh_during_an_active_stream_leaves_it_untouched() {
 
 	// Clients are still told the game they launched is running.
 	let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
-	let info = body_text(server.server_info(None, peer, None, false, None).await).await;
+	let info = body_text(server.server_info(&caller(peer, None, false)).await).await;
 	assert!(
 		info.contains(&format!("<currentgame>{}</currentgame>", entry.id)),
 		"{info}"
@@ -1498,7 +1505,7 @@ async fn catalog_refresh_during_an_active_stream_leaves_it_untouched() {
 	// Pair status comes from a paired client certificate, never from the
 	// shared `uniqueid` Moonlight clients send.
 	assert!(info.contains("<PairStatus>0</PairStatus>"), "{info}");
-	let https_info = body_text(server.server_info(None, peer, None, true, None).await).await;
+	let https_info = body_text(server.server_info(&caller(peer, None, true)).await).await;
 	assert!(https_info.contains("<PairStatus>0</PairStatus>"), "{https_info}");
 
 	server.session_manager.stop_session().await.unwrap();

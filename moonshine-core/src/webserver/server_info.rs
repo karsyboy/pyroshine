@@ -2,14 +2,12 @@
 
 use crate::healthcheck::{CODEC_PYROWAVE, CODEC_PYROWAVE_444};
 use crate::session::frame_limit::{FrameLimitConfig, FrameLimitMode};
+use crate::webserver::Caller;
+use crate::webserver::responses::xml_document;
 use http_body_util::Full;
-use hyper::{
-	Response,
-	body::Bytes,
-	header::{self, HeaderValue},
-};
+use hyper::{Response, body::Bytes};
 use network_interface::NetworkInterfaceConfig;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 
 use super::responses::escape_xml;
 use super::{Webserver, bandwidth};
@@ -24,114 +22,107 @@ const SERVERINFO_GFE_VERSION: &str = "3.23.0.74";
 /// an incompatible change; adding elements is compatible.
 pub(crate) const APP_SOURCES_VERSION: u32 = 1;
 
+/// The largest HEVC picture NVIDIA's hosts report; Moonlight only tests it for 0.
+const MAX_LUMA_PIXELS_HEVC: u32 = 1_869_449_984;
+
 /// Version of conditional `/cancel?expectedAppId=`, advertised as
 /// `<PyroshineConditionalCancel>` in `/serverinfo`.
 pub(crate) const CONDITIONAL_CANCEL_VERSION: u32 = 1;
 
 impl Webserver {
-	pub(super) async fn server_info(
-		&self,
-		local_address: Option<SocketAddr>,
-		peer_address: SocketAddr,
-		mac_address: Option<String>,
-		https: bool,
-		peer_cert_fingerprint: Option<&String>,
-	) -> Response<Full<Bytes>> {
-		let session_context = self.session_manager.get_session_context().await;
-
-		// Seems we should only say we paired when using HTTPS.
-
-		let local_ip = local_address.map(|addr| addr.ip().to_string()).unwrap_or_default();
-
-		// TODO: Check the use of some of these values, we leave most of them blank and Moonlight doesn't care.
-		let mut response = "<root status_code=\"200\">".to_string();
-		response += &format!("<hostname>{}</hostname>", escape_xml(&self.name));
-		response += &format!("<appversion>{}</appversion>", SERVERINFO_APP_VERSION);
-		response += &format!("<GfeVersion>{}</GfeVersion>", SERVERINFO_GFE_VERSION);
+	/// `/serverinfo`: what clients read before and after pairing. Fields left
+	/// empty or constant are ones Moonlight expects but does not use.
+	pub(super) async fn server_info(&self, caller: &Caller) -> Response<Full<Bytes>> {
+		let session = self.session_manager.get_session_context().await;
 		// Only HTTPS carries the client certificate, which is what pairing
 		// registers. The `uniqueid` parameter is not unique: Moonlight clients
-		// all send the same one, so it cannot say whether this client is paired
-		// (upstream Moonshine 060b074).
-		let paired_peer = https
-			&& peer_cert_fingerprint.is_some_and(|fp| {
-				self.verify_paired_client(&Some(fp.clone()), peer_address.ip())
-					.is_none()
-			});
-		let paired = if paired_peer { "1" } else { "0" };
-		response += &format!("<uniqueid>{}</uniqueid>", self.unique_id);
-		response += &format!("<HttpsPort>{}</HttpsPort>", self.webserver_config.port_https);
-		response += &format!("<ExternalPort>{}</ExternalPort>", self.webserver_config.port);
-		response += &format!("<mac>{}</mac>", mac_address.unwrap_or("".to_string()));
-		response += "<MaxLumaPixelsHEVC>1869449984</MaxLumaPixelsHEVC>"; // TODO: Check if HEVC is supported, set this to 0 if it is not.
-		response += &format!("<LocalIP>{}</LocalIP>", escape_xml(local_ip));
+		// all send the same one, so it cannot say whether this client is paired.
+		let paired = caller.https
+			&& caller.fingerprint.is_some()
+			&& self
+				.verify_paired_client(&caller.fingerprint, caller.address.ip())
+				.is_none();
+		let local_ip = caller.local_address.map(|address| address.ip().to_string());
+
+		let mut info = Fields::default();
+		info.add("hostname", escape_xml(&self.name));
+		info.add("appversion", SERVERINFO_APP_VERSION);
+		info.add("GfeVersion", SERVERINFO_GFE_VERSION);
+		info.add("uniqueid", &self.unique_id);
+		info.add("HttpsPort", self.webserver_config.port_https);
+		info.add("ExternalPort", self.webserver_config.port);
+		info.add("mac", caller.mac_address.as_deref().unwrap_or_default());
+		info.add("MaxLumaPixelsHEVC", MAX_LUMA_PIXELS_HEVC);
+		info.add("LocalIP", escape_xml(local_ip.unwrap_or_default()));
 		// PyroWave's bits as upstream moonlight-common-c reserves them, where
 		// older Pyrolight reads them correctly, plus the legacy bits (and the
 		// record HDR444 alias); see `advertised_pyrowave_modes`.
-		let server_codec_mode_support = crate::healthcheck::server_codec_mode_support(self.supported_codecs);
-		response += &format!(
-			"<ServerCodecModeSupport>{}</ServerCodecModeSupport>",
-			server_codec_mode_support
+		info.add(
+			"ServerCodecModeSupport",
+			crate::healthcheck::server_codec_mode_support(self.supported_codecs),
 		);
-		if paired_peer {
-			// UDP calibration works for every codec; clients without it ignore these.
-			response += &format!(
-				"<PyroshineUdpProbeVersion>{}</PyroshineUdpProbeVersion><PyroshineUdpProbeMaxKbps>{}</PyroshineUdpProbeMaxKbps>",
-				crate::calibration::plan::PROTOCOL_VERSION,
-				crate::calibration::plan::MAX_RATE_KBPS
-			);
+		if paired {
+			self.add_paired_fields(&mut info, caller).await;
 		}
-		if paired_peer && self.supported_codecs & (CODEC_PYROWAVE | CODEC_PYROWAVE_444) != 0 {
-			let speed = local_address
-				.map(|a| bandwidth::routed_link_mbps(a.ip(), peer_address.ip()))
-				.unwrap_or(0);
-			response += &format!(
-				"<PyroWaveHostLinkMbps>{speed}</PyroWaveHostLinkMbps><PyroWaveBandwidthProbeBytes>{}</PyroWaveBandwidthProbeBytes>",
-				bandwidth::PROBE_BYTES
-			);
-		}
-		if paired_peer && let Some((current, negotiated)) = self.session_manager.video_bitrate().await {
-			// Rubylight's names; Nightjar's automatic bitrate starts from the
-			// live encoder rate and treats the negotiated one as its ceiling.
-			response += &format!(
-				"<RustHostEncoderBitrateKbps>{}</RustHostEncoderBitrateKbps><RustHostInitialEncoderBitrateKbps>{}</RustHostInitialEncoderBitrateKbps>",
-				current.div_ceil(1000),
-				negotiated.div_ceil(1000)
-			);
-		}
-		response += &frame_limiter_fields(&self.frame_limit);
+		info.0 += &frame_limiter_fields(&self.frame_limit);
 		// Public like the rest of this document: it only tells an integration
 		// whether `/applist` (paired clients only) carries launcher identities.
-		response += &format!("<PyroshineAppSources>{APP_SOURCES_VERSION}</PyroshineAppSources>");
+		info.add("PyroshineAppSources", APP_SOURCES_VERSION);
 		// `/cancel?expectedAppId=` is checked under the session lifecycle lock.
 		// Earlier builds ignored the parameter and stopped any game, so clients
 		// must see this before relying on the check.
-		response += &format!("<PyroshineConditionalCancel>{CONDITIONAL_CANCEL_VERSION}</PyroshineConditionalCancel>");
-		response += "<SupportedDisplayMode></SupportedDisplayMode>";
-		response += &format!("<PairStatus>{paired}</PairStatus>");
-		response += &format!(
-			"<currentgame>{}</currentgame>",
-			session_context.clone().map(|s| s.application_id).unwrap_or(0)
-		);
+		info.add("PyroshineConditionalCancel", CONDITIONAL_CANCEL_VERSION);
+		info.add("SupportedDisplayMode", "");
+		info.add("PairStatus", u8::from(paired));
+		info.add("currentgame", session.as_ref().map_or(0, |s| s.application_id));
 		// Public like `currentgame`, which it qualifies: what Steam reports
 		// about the running game (launching, updating, running, exited).
-		if session_context.is_some()
+		if session.is_some()
 			&& let Some(game) = self.session_manager.steam_game().await
 		{
-			response += &format!("<PyroshineGameState>{}</PyroshineGameState>", game.state.as_str());
+			info.add("PyroshineGameState", game.state.as_str());
 		}
-		response += &format!(
-			"<state>{}</state>",
-			session_context
-				.map(|_| "MOONSHINE_SERVER_BUSY")
-				.unwrap_or("MOONSHINE_SERVER_FREE")
+		info.add(
+			"state",
+			if session.is_some() {
+				"MOONSHINE_SERVER_BUSY"
+			} else {
+				"MOONSHINE_SERVER_FREE"
+			},
 		);
-		response += "</root>";
+		xml_document(format!("<root status_code=\"200\">{}</root>", info.0))
+	}
 
-		let mut response = Response::new(Full::new(Bytes::from(response)));
-		response
-			.headers_mut()
-			.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
-		response
+	/// What only a paired client is told.
+	async fn add_paired_fields(&self, info: &mut Fields, caller: &Caller) {
+		// UDP calibration works for every codec; clients without it ignore these.
+		info.add("PyroshineUdpProbeVersion", crate::calibration::plan::PROTOCOL_VERSION);
+		info.add("PyroshineUdpProbeMaxKbps", crate::calibration::plan::MAX_RATE_KBPS);
+		if self.supported_codecs & (CODEC_PYROWAVE | CODEC_PYROWAVE_444) != 0 {
+			let link = caller
+				.local_address
+				.map_or(0, |local| bandwidth::routed_link_mbps(local.ip(), caller.address.ip()));
+			info.add("PyroWaveHostLinkMbps", link);
+			info.add("PyroWaveBandwidthProbeBytes", bandwidth::PROBE_BYTES);
+		}
+		if let Some((current, negotiated)) = self.session_manager.video_bitrate().await {
+			// Rubylight's names; Nightjar's automatic bitrate starts from the
+			// live encoder rate and treats the negotiated one as its ceiling.
+			info.add("RustHostEncoderBitrateKbps", current.div_ceil(1000));
+			info.add("RustHostInitialEncoderBitrateKbps", negotiated.div_ceil(1000));
+		}
+	}
+}
+
+/// Elements of an XML document, in order.
+#[derive(Default)]
+struct Fields(String);
+
+impl Fields {
+	/// `value` is already safe in XML.
+	fn add(&mut self, name: &str, value: impl std::fmt::Display) {
+		use std::fmt::Write as _;
+		let _ = write!(self.0, "<{name}>{value}</{name}>");
 	}
 }
 

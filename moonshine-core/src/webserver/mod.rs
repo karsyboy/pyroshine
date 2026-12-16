@@ -16,7 +16,7 @@ use crate::{
 	clients::{ClientManager, RevokeError},
 	config::RuntimeConfig,
 	ingress::Ingress,
-	session::{frame_limit::FrameLimitConfig, manager::SessionManager},
+	session::{frame_limit::FrameLimitConfig, manager::SessionManager, stream::encryption::EncryptionMode},
 	tls::TlsAcceptor,
 };
 
@@ -46,6 +46,35 @@ pub(crate) use self::responses::escape_xml;
 use self::responses::{bad_request, not_found, xml_error, xml_response};
 pub(crate) use self::server::WebLimits;
 use self::server::{MAX_HTTP_CONNECTIONS, bind_listener, operator_listen_address, resolve_listen_address};
+
+type Params = std::collections::HashMap<String, String>;
+
+/// HTTPS routes only a paired client may use.
+const PAIRED_ROUTES: &[&str] = &[
+	"/applist",
+	"/appasset",
+	"/launch",
+	"/resume",
+	"/cancel",
+	"/bitrate",
+	"/unpair",
+	"/pyroshine-udp-probe",
+	"/pyroshine-udp-probe-result",
+];
+
+const END_STREAM_FIRST: &str = "End the stream before bandwidth calibration";
+
+/// The connection a request came in on.
+#[derive(Clone)]
+struct Caller {
+	address: SocketAddr,
+	/// The address of this host the client connected to, and its interface's MAC.
+	local_address: Option<SocketAddr>,
+	mac_address: Option<String>,
+	https: bool,
+	/// Fingerprint of the TLS certificate the client presented.
+	fingerprint: Option<String>,
+}
 
 #[derive(Clone)]
 pub struct Webserver {
@@ -165,229 +194,153 @@ impl Webserver {
 	async fn serve(
 		&self,
 		request: Request<hyper::body::Incoming>,
-		local_address: Option<SocketAddr>,
-		peer_address: SocketAddr,
-		mac_address: Option<String>,
-		https: bool,
-		peer_cert_fingerprint: Option<String>,
+		caller: Caller,
 	) -> Result<Response<bandwidth::ResponseBody>, Infallible> {
-		let params = request
+		let params: Params = request
 			.uri()
 			.query()
 			.map(|v| url::form_urlencoded::parse(v.as_bytes()).into_owned().collect())
 			.unwrap_or_default();
+		let method = request.method().clone();
+		let path = request.uri().path().to_string();
+		tracing::debug!("Received {method} request for {path}.");
 
-		tracing::debug!("Received {} request for {}.", request.method(), request.uri().path());
+		let response = match (&method, path.as_str()) {
+			(&Method::GET, "/serverinfo") => self.server_info(&caller).await,
+			(&Method::GET, "/pair") => self.pair(request, params, &caller).await,
+			(&Method::GET, "/pyrowave-bandwidth-probe") if caller.https => {
+				return Ok(self.bandwidth_probe(&caller).await);
+			},
+			(&Method::GET, path) if caller.https && PAIRED_ROUTES.contains(&path) => {
+				self.serve_paired(path, params, &caller).await
+			},
+			// The loopback PIN page trusted any local process and user; approval
+			// now needs the web interface's administrator sign-in, the tray or
+			// `pyroshine pair` (all through the management operations).
+			(&Method::GET, "/pin") | (&Method::POST, "/submit-pin") if !caller.https => self.operator_page_moved(),
+			(&Method::POST, "/unpair") if !caller.https => match self.verify_operator(&request, caller.address) {
+				Some(refusal) => refusal,
+				None => {
+					let param = |name: &str| params.get(name).map(String::as_str);
+					self.unpair(param("uniqueid"), param("fingerprint")).await
+				},
+			},
+			_ => {
+				tracing::warn!("Unhandled {method} request with URI '{path}'");
+				not_found()
+			},
+		};
+		Ok(response.map(BodyExt::boxed_unsync))
+	}
 
+	/// Pairing needs no trust: it is how a client gets it.
+	async fn pair(
+		&self,
+		request: Request<hyper::body::Incoming>,
+		params: Params,
+		caller: &Caller,
+	) -> Response<Full<Bytes>> {
+		if !self.webserver_config.enable_pairing {
+			tracing::warn!("Pairing is disabled in configuration.");
+			return bad_request("Pairing is disabled.".to_string());
+		}
+		handle_pair_request(
+			request,
+			params,
+			caller.local_address,
+			caller.address,
+			&self.server_certs,
+			&self.client_manager,
+			self.limits.pairing_approval_timeout,
+			&self.shutdown,
+		)
+		.await
+	}
+
+	/// [`PAIRED_ROUTES`], for a client whose certificate is trusted.
+	async fn serve_paired(&self, path: &str, params: Params, caller: &Caller) -> Response<Full<Bytes>> {
 		// Drain in-flight launch/resume/cancel operations before revoking trust
 		// and stopping sessions. Requests starting afterward recheck durable trust.
-		let _authorization = if https && matches!(request.uri().path(), "/launch" | "/resume" | "/cancel") {
+		let _authorization = if matches!(path, "/launch" | "/resume" | "/cancel") {
 			Some(self.client_manager.authorization_gate.read().await)
 		} else {
 			None
 		};
-		let response = if https {
-			match (request.method(), request.uri().path()) {
-				(&Method::GET, "/serverinfo") => {
-					self.server_info(
-						local_address,
-						peer_address,
-						mac_address,
-						https,
-						peer_cert_fingerprint.as_ref(),
-					)
+		if let Some(refusal) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
+			return refusal;
+		}
+		let fingerprint = caller.fingerprint.as_deref().unwrap_or_default();
+		match path {
+			"/applist" => self.app_list(),
+			"/appasset" => self.app_asset(params).await,
+			// TLS self-revocation targets the authenticated credential, never a
+			// caller-supplied uniqueid or fingerprint.
+			"/unpair" => self.unpair(None, Some(fingerprint)).await,
+			"/launch" => {
+				self.launch(params, caller.local_address, caller.address, caller.fingerprint.clone())
 					.await
-				},
-				(&Method::GET, "/pyrowave-bandwidth-probe") => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint, peer_address.ip()) {
-						return Ok(resp.map(BodyExt::boxed_unsync));
-					}
-					if self.supported_codecs & (CODEC_PYROWAVE | CODEC_PYROWAVE_444) == 0 {
-						return Ok(not_found().map(BodyExt::boxed_unsync));
-					}
-					// Explicit calibration is unavailable during a session so a
-					// bulk download never competes with interactive streaming.
-					if self.session_manager.get_session_context().await.is_some() {
-						return Ok(Response::builder()
-							.status(StatusCode::CONFLICT)
-							.body(Full::new(Bytes::from_static(
-								b"End the stream before bandwidth calibration",
-							)))
-							.unwrap()
-							.map(BodyExt::boxed_unsync));
-					}
-					let Ok(permit) = self.probe_slots.clone().try_acquire_owned() else {
-						return Ok(Response::builder()
-							.status(StatusCode::TOO_MANY_REQUESTS)
-							.body(Full::new(Bytes::new()))
-							.unwrap()
-							.map(BodyExt::boxed_unsync));
-					};
-					return Ok(bandwidth::response(permit));
-				},
-				// UDP bandwidth calibration (see `crate::calibration`). Like the HTTPS
-				// probe it is refused during a session; a session start preempts it.
-				(&Method::GET, "/pyroshine-udp-probe") => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint, peer_address.ip()) {
-						return Ok(resp.map(BodyExt::boxed_unsync));
-					}
-					if self.session_manager.get_session_context().await.is_some() {
-						return Ok(
-							xml_error(409, "End the stream before bandwidth calibration").map(BodyExt::boxed_unsync)
-						);
-					}
-					let link = crate::calibration::host_link_mbps(local_address, peer_address.ip());
-					let video_encryption = self.encryption_policy.mode_for(peer_address.ip())
-						!= crate::session::stream::encryption::EncryptionMode::Never;
-					match self
-						.session_manager
-						.calibration()
-						.start(
-							&params,
-							peer_cert_fingerprint.as_deref().unwrap_or_default(),
-							peer_address,
-							link,
-							video_encryption,
-						)
-						.await
-					{
-						Ok(reply) => xml_response(reply.to_xml()),
-						Err(error) => xml_error(error.status, &error.message),
-					}
-				},
-				(&Method::GET, "/pyroshine-udp-probe-result") => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint, peer_address.ip()) {
-						return Ok(resp.map(BodyExt::boxed_unsync));
-					}
-					match self
-						.session_manager
-						.calibration()
-						.result(&params, peer_cert_fingerprint.as_deref().unwrap_or_default())
-						.await
-					{
-						Ok(xml) => xml_response(xml),
-						Err(error) => xml_error(error.status, &error.message),
-					}
-				},
-				(&Method::GET, "/applist") => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint, peer_address.ip()) {
-						return Ok(resp.map(BodyExt::boxed_unsync));
-					}
-					self.app_list()
-				},
-				(&Method::GET, "/appasset") => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint, peer_address.ip()) {
-						return Ok(resp.map(BodyExt::boxed_unsync));
-					}
-					self.app_asset(params).await
-				},
-				(&Method::GET, "/pair") => {
-					if !self.webserver_config.enable_pairing {
-						tracing::warn!("Pairing is disabled in configuration.");
-						return Ok(bad_request("Pairing is disabled.".to_string()).map(BodyExt::boxed_unsync));
-					}
-					handle_pair_request(
-						request,
-						params,
-						local_address,
-						peer_address,
-						&self.server_certs,
-						&self.client_manager,
-						self.limits.pairing_approval_timeout,
-						&self.shutdown,
-					)
+			},
+			"/resume" => {
+				self.resume(params, caller.local_address, caller.address, caller.fingerprint.clone())
 					.await
-				},
-				(&Method::GET, "/unpair") => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint, peer_address.ip()) {
-						return Ok(resp.map(BodyExt::boxed_unsync));
-					}
-					// TLS self-revocation targets the authenticated credential, never a
-					// caller-supplied uniqueid or fingerprint.
-					self.unpair(None, peer_cert_fingerprint.as_deref()).await
-				},
-				(&Method::GET, "/launch") => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint, peer_address.ip()) {
-						return Ok(resp.map(BodyExt::boxed_unsync));
-					}
-					self.launch(params, local_address, peer_address, peer_cert_fingerprint.clone())
-						.await
-				},
-				(&Method::GET, "/resume") => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint, peer_address.ip()) {
-						return Ok(resp.map(BodyExt::boxed_unsync));
-					}
-					self.resume(params, local_address, peer_address, peer_cert_fingerprint.clone())
-						.await
-				},
-				(&Method::GET, "/cancel") => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint, peer_address.ip()) {
-						return Ok(resp.map(BodyExt::boxed_unsync));
-					}
-					self.cancel(params).await
-				},
-				(&Method::GET, "/bitrate") => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint, peer_address.ip()) {
-						return Ok(resp.map(BodyExt::boxed_unsync));
-					}
-					self.set_live_bitrate(params, peer_address).await
-				},
-				(method, uri) => {
-					tracing::warn!("Unhandled {method} request with URI '{uri}'");
-					not_found()
-				},
-			}
-		} else {
-			match (request.method(), request.uri().path()) {
-				(&Method::GET, "/serverinfo") => {
-					self.server_info(
-						local_address,
-						peer_address,
-						mac_address,
-						https,
-						peer_cert_fingerprint.as_ref(),
-					)
-					.await
-				},
-				(&Method::GET, "/pair") => {
-					if !self.webserver_config.enable_pairing {
-						tracing::warn!("Pairing is disabled in configuration.");
-						return Ok(bad_request("Pairing is disabled.".to_string()).map(BodyExt::boxed_unsync));
-					}
-					handle_pair_request(
-						request,
-						params,
-						local_address,
-						peer_address,
-						&self.server_certs,
-						&self.client_manager,
-						self.limits.pairing_approval_timeout,
-						&self.shutdown,
-					)
-					.await
-				},
-				// The loopback PIN page trusted any local process and user; approval
-				// now needs the web interface's administrator sign-in, the tray or
-				// `pyroshine pair` (all through the management operations).
-				(&Method::GET, "/pin") | (&Method::POST, "/submit-pin") => self.operator_page_moved(),
-				(&Method::POST, "/unpair") => {
-					if let Some(resp) = self.verify_operator(&request, peer_address) {
-						return Ok(resp.map(BodyExt::boxed_unsync));
-					}
-					self.unpair(
-						params.get("uniqueid").map(String::as_str),
-						params.get("fingerprint").map(String::as_str),
-					)
-					.await
-				},
-				(method, uri) => {
-					tracing::warn!("Unhandled {method} request with URI '{uri}'");
-					not_found()
-				},
-			}
-		};
+			},
+			"/cancel" => self.cancel(params).await,
+			"/bitrate" => self.set_live_bitrate(params, caller.address).await,
+			"/pyroshine-udp-probe" => self.start_calibration(&params, fingerprint, caller).await,
+			"/pyroshine-udp-probe-result" => {
+				match self.session_manager.calibration().result(&params, fingerprint).await {
+					Ok(xml) => xml_response(xml),
+					Err(error) => xml_error(error.status, &error.message),
+				}
+			},
+			_ => not_found(),
+		}
+	}
 
-		Ok(response.map(BodyExt::boxed_unsync))
+	/// The HTTPS bulk download a PyroWave client estimates its bandwidth with.
+	async fn bandwidth_probe(&self, caller: &Caller) -> Response<bandwidth::ResponseBody> {
+		let refuse = |status, message: &'static str| {
+			Response::builder()
+				.status(status)
+				.body(Full::new(Bytes::from_static(message.as_bytes())))
+				.expect("a static response")
+				.map(BodyExt::boxed_unsync)
+		};
+		if let Some(refusal) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
+			return refusal.map(BodyExt::boxed_unsync);
+		}
+		if self.supported_codecs & (CODEC_PYROWAVE | CODEC_PYROWAVE_444) == 0 {
+			return not_found().map(BodyExt::boxed_unsync);
+		}
+		// Explicit calibration is unavailable during a session so a
+		// bulk download never competes with interactive streaming.
+		if self.session_manager.get_session_context().await.is_some() {
+			return refuse(StatusCode::CONFLICT, END_STREAM_FIRST);
+		}
+		match self.probe_slots.clone().try_acquire_owned() {
+			Ok(permit) => bandwidth::response(permit),
+			Err(_) => refuse(StatusCode::TOO_MANY_REQUESTS, ""),
+		}
+	}
+
+	/// UDP bandwidth calibration (see `crate::calibration`). Like the HTTPS
+	/// probe it is refused during a session; a session start preempts it.
+	async fn start_calibration(&self, params: &Params, fingerprint: &str, caller: &Caller) -> Response<Full<Bytes>> {
+		if self.session_manager.get_session_context().await.is_some() {
+			return xml_error(409, END_STREAM_FIRST);
+		}
+		let client = caller.address.ip();
+		let link = crate::calibration::host_link_mbps(caller.local_address, client);
+		let video_encryption = self.encryption_policy.mode_for(client) != EncryptionMode::Never;
+		let started = self
+			.session_manager
+			.calibration()
+			.start(params, fingerprint, caller.address, link, video_encryption)
+			.await;
+		match started {
+			Ok(reply) => xml_response(reply.to_xml()),
+			Err(error) => xml_error(error.status, &error.message),
+		}
 	}
 
 	fn operator_page_moved(&self) -> Response<Full<Bytes>> {

@@ -41,7 +41,20 @@ async fn request(
 					service_fn(move |req| {
 						let server = server.clone();
 						let fingerprint = fingerprint.clone();
-						async move { server.serve(req, Some(address), peer, None, true, fingerprint).await }
+						async move {
+							server
+								.serve(
+									req,
+									Caller {
+										address: peer,
+										local_address: Some(address),
+										mac_address: None,
+										https: true,
+										fingerprint,
+									},
+								)
+								.await
+						}
 					}),
 				)
 				.await
@@ -52,7 +65,20 @@ async fn request(
 					TokioIo::new(socket),
 					service_fn(move |req| {
 						let server = server.clone();
-						async move { server.serve(req, Some(address), peer, None, false, None).await }
+						async move {
+							server
+								.serve(
+									req,
+									Caller {
+										address: peer,
+										local_address: Some(address),
+										mac_address: None,
+										https: false,
+										fingerprint: None,
+									},
+								)
+								.await
+						}
 					}),
 				)
 				.await

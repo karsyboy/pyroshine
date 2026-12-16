@@ -1,5 +1,6 @@
 //! Listeners and connections of the HTTP and HTTPS servers.
 
+use crate::webserver::Caller;
 use crate::webserver::WebserverError;
 use crate::{
 	ShutdownReason,
@@ -104,71 +105,48 @@ impl Webserver {
 		tls: Option<std::sync::Arc<TlsAcceptor>>,
 		activity: std::sync::Arc<ConnectionActivity>,
 	) {
-		let peer_address = unmap_v4_mapped(address);
 		let local_address = connection.local_addr().ok().map(unmap_v4_mapped);
-		let mac_address = local_address.and_then(|address| get_mac_address(address.ip()).unwrap_or(None));
+		let mut caller = Caller {
+			address: unmap_v4_mapped(address),
+			local_address,
+			mac_address: local_address.and_then(|address| get_mac_address(address.ip()).unwrap_or(None)),
+			https: tls.is_some(),
+			fingerprint: None,
+		};
 		let connection = ActivityIo::new(connection, activity.clone());
 
 		let Some(acceptor) = tls else {
-			self.serve_http(
-				TokioIo::new(connection),
-				local_address,
-				peer_address,
-				mac_address,
-				false,
-				None,
-				activity,
-			)
-			.await;
-			return;
+			return self.serve_http(TokioIo::new(connection), caller, activity).await;
 		};
 
 		let connection = match tokio::time::timeout(
 			self.limits.tls_handshake_timeout,
-			acceptor.accept(connection, peer_address),
+			acceptor.accept(connection, caller.address),
 		)
 		.await
 		{
 			Ok(Ok(connection)) => connection,
 			Ok(Err(())) => return,
 			Err(_) => {
-				tracing::debug!("TLS handshake from {peer_address} timed out.");
+				tracing::debug!("TLS handshake from {} timed out.", caller.address);
 				return;
 			},
 		};
 
 		// Extract peer certificate fingerprint from TLS connection for mTLS verification.
-		let peer_cert_fingerprint = connection
+		caller.fingerprint = connection
 			.get_ref()
 			.1
 			.peer_certificates()
 			.and_then(|certs| certs.first())
 			.map(|cert| hex::encode(Sha256::digest(cert.as_ref())));
 
-		self.serve_http(
-			TokioIo::new(connection),
-			local_address,
-			peer_address,
-			mac_address,
-			true,
-			peer_cert_fingerprint,
-			activity,
-		)
-		.await;
+		self.serve_http(TokioIo::new(connection), caller, activity).await;
 	}
 
 	/// Serve HTTP/1.1 requests on an established (optionally TLS) connection.
-	#[allow(clippy::too_many_arguments)]
-	pub(super) async fn serve_http<I>(
-		&self,
-		io: I,
-		local_address: Option<SocketAddr>,
-		peer_address: SocketAddr,
-		mac_address: Option<String>,
-		https: bool,
-		peer_cert_fingerprint: Option<String>,
-		activity: std::sync::Arc<ConnectionActivity>,
-	) where
+	pub(super) async fn serve_http<I>(&self, io: I, caller: Caller, activity: std::sync::Arc<ConnectionActivity>)
+	where
 		I: hyper::rt::Read + hyper::rt::Write + Unpin,
 	{
 		let _ = hyper::server::conn::http1::Builder::new()
@@ -181,14 +159,7 @@ impl Webserver {
 					// In progress until the response is produced: a waiting
 					// request (a pairing PIN, an app launch) is never evicted.
 					let request_guard = activity.request();
-					let response = self.serve(
-						request,
-						local_address,
-						peer_address,
-						mac_address.clone(),
-						https,
-						peer_cert_fingerprint.clone(),
-					);
+					let response = self.serve(request, caller.clone());
 					async move {
 						let response = response.await;
 						drop(request_guard);
