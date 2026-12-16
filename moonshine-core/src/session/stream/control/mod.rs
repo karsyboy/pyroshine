@@ -31,7 +31,7 @@ mod presence;
 mod protocol;
 
 pub(in crate::session::stream) use self::cipher::ControlCipher;
-use self::connection::run_control_loop;
+use self::connection::{ClientMedia, run_control_loop};
 pub(in crate::session::stream) use self::protocol::ControlParseError;
 
 /// Configuration for the control stream.
@@ -131,35 +131,23 @@ impl ControlStream {
 		self,
 		stream_timeout: Duration,
 		context: ControlStreamContext,
-		video_handle: VideoStreamHandle,
-		audio_trigger: AudioStartHandle,
-		hdr_metadata_rx: watch::Receiver<HdrModeState>,
+		video: VideoStreamHandle,
+		audio: AudioStartHandle,
+		hdr_metadata: watch::Receiver<HdrModeState>,
 	) {
-		let Self {
-			stop: stop_session_manager,
-			input_handler,
-			host,
-		} = self;
-
 		// Registered before spawning so a stop that races the first poll still
 		// waits for the ENet host to be released.
-		let Ok(worker) = WorkerGuard::register(&stop_session_manager, SessionShutdownReason::ControlStreamStopped)
-		else {
+		let Ok(worker) = WorkerGuard::register(&self.stop, SessionShutdownReason::ControlStreamStopped) else {
 			return;
+		};
+		let media = ClientMedia {
+			video,
+			audio,
+			hdr_metadata,
 		};
 		tokio::spawn(async move {
 			let _worker = worker;
-			run_control_loop(
-				stream_timeout,
-				host,
-				video_handle,
-				audio_trigger,
-				context,
-				input_handler,
-				stop_session_manager,
-				hdr_metadata_rx,
-			)
-			.await;
+			run_control_loop(stream_timeout, self.host, self.input_handler, media, context, self.stop).await;
 		});
 	}
 }

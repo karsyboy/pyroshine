@@ -983,7 +983,6 @@ impl Inner {
 
 impl CaptureStream {
 	/// Connect to `node_id` on `core` (the portal's PipeWire remote).
-	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn connect(
 		core: &pw::core::CoreRc,
 		target: &crate::desktop::Target,

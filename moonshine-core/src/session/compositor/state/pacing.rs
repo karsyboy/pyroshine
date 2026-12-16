@@ -1,5 +1,6 @@
 //! When to capture, and when clients may draw their next frame.
 
+use crate::session::compositor::capture::PublishedCapture;
 use smithay::desktop::utils::OutputPresentationFeedback;
 use smithay::output::Mode;
 use smithay::reexports::calloop::{RegistrationToken, timer};
@@ -331,14 +332,14 @@ impl MoonshineCompositor {
 		self.pacing.flip_pending = false;
 		self.pacing.content_changed_at = None;
 		let trigger = self.pacing.trigger;
-		self.pacing.cadence.record(
+		self.pacing.cadence.record(PublishedCapture {
 			now,
-			self.pacing.deadline,
-			source_time,
+			deadline: self.pacing.deadline,
+			content: source_time,
 			trigger,
-			self.pacing.commit_generation,
-			self.pacing.source_commit_generation,
-		);
+			commit_generation: self.pacing.commit_generation,
+			source_generation: self.pacing.source_commit_generation,
+		});
 		tracing::trace!(
 			?trigger,
 			lateness_us = now.saturating_duration_since(self.pacing.deadline).as_micros() as u64,

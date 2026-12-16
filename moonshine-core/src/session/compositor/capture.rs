@@ -7,6 +7,7 @@ use std::sync::{
 	atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
+use std::time::Instant;
 
 pub(super) struct CaptureTick {
 	pub render: bool,
@@ -1146,6 +1147,20 @@ pub(super) struct CadenceSummary {
 	pub source_commit_phase_us: [u32; 3],
 }
 
+/// A capture the consumer accepted.
+#[derive(Clone, Copy)]
+pub(crate) struct PublishedCapture {
+	pub now: Instant,
+	/// The refresh deadline (fixed pacing) or the request time of the VRR flip.
+	pub deadline: Instant,
+	/// When the newest captured content latched.
+	pub content: Instant,
+	pub trigger: CaptureTrigger,
+	pub commit_generation: u64,
+	/// Commits of the captured game surface.
+	pub source_generation: u64,
+}
+
 impl CaptureCadence {
 	pub fn new(enabled: bool) -> Self {
 		let capacity = if enabled { CADENCE_SAMPLES } else { 0 };
@@ -1183,21 +1198,18 @@ impl CaptureCadence {
 		}
 	}
 
-	/// `deadline` is the refresh deadline (fixed pacing) or the request time
-	/// of the VRR flip; `content` is when the newest captured content latched.
-	#[allow(clippy::too_many_arguments)]
-	pub fn record(
-		&mut self,
-		now: std::time::Instant,
-		deadline: std::time::Instant,
-		content: std::time::Instant,
-		trigger: CaptureTrigger,
-		commit_generation: u64,
-		source_generation: u64,
-	) {
+	pub fn record(&mut self, capture: PublishedCapture) {
 		if !self.enabled {
 			return;
 		}
+		let PublishedCapture {
+			now,
+			deadline,
+			content,
+			trigger,
+			commit_generation,
+			source_generation,
+		} = capture;
 		let micros = |duration: Duration| duration.as_micros().min(u128::from(u32::MAX)) as u32;
 		if let Some(last) = self.last_capture
 			&& self.intervals_us.len() < CADENCE_SAMPLES
@@ -1405,14 +1417,14 @@ mod cadence_tests {
 		];
 		for (slot, generation, trigger, late) in captures {
 			let deadline = start + interval * slot;
-			cadence.record(
-				deadline + Duration::from_micros(late),
+			cadence.record(PublishedCapture {
+				now: deadline + Duration::from_micros(late),
 				deadline,
-				deadline,
+				content: deadline,
 				trigger,
-				generation,
-				generation,
-			);
+				commit_generation: generation,
+				source_generation: generation,
+			});
 		}
 		let summary = cadence.take_summary();
 		assert_eq!(summary.captures, 4);
@@ -1424,14 +1436,14 @@ mod cadence_tests {
 		assert_eq!(summary.interval_us[4], 8_933);
 		assert_eq!(summary.lateness_us[2], 600);
 		// The next window starts empty but still measures its first spacing.
-		cadence.record(
-			start + interval * 4,
-			start + interval * 4,
-			start + interval * 4,
-			CaptureTrigger::Refresh,
-			6,
-			6,
-		);
+		cadence.record(PublishedCapture {
+			now: start + interval * 4,
+			deadline: start + interval * 4,
+			content: start + interval * 4,
+			trigger: CaptureTrigger::Refresh,
+			commit_generation: 6,
+			source_generation: 6,
+		});
 		let next = cadence.take_summary();
 		assert_eq!(next.captures, 1);
 		assert_eq!(next.interval_us[0], 8_333);
@@ -1442,8 +1454,22 @@ mod cadence_tests {
 	fn cadence_flags_two_captures_of_one_refresh_deadline() {
 		let deadline = Instant::now();
 		let mut cadence = CaptureCadence::new(true);
-		cadence.record(deadline, deadline, deadline, CaptureTrigger::Refresh, 1, 1);
-		cadence.record(deadline, deadline, deadline, CaptureTrigger::DeferredSlot, 1, 1);
+		cadence.record(PublishedCapture {
+			now: deadline,
+			deadline,
+			content: deadline,
+			trigger: CaptureTrigger::Refresh,
+			commit_generation: 1,
+			source_generation: 1,
+		});
+		cadence.record(PublishedCapture {
+			now: deadline,
+			deadline,
+			content: deadline,
+			trigger: CaptureTrigger::DeferredSlot,
+			commit_generation: 1,
+			source_generation: 1,
+		});
 		assert_eq!(cadence.take_summary().same_slot, 1);
 	}
 
@@ -1559,30 +1585,30 @@ mod cadence_tests {
 		let start = Instant::now();
 		let mut cadence = CaptureCadence::new(true);
 		let latch = start + Duration::from_micros(200);
-		cadence.record(
-			start + Duration::from_micros(700),
-			latch,
-			latch,
-			CaptureTrigger::Presentation,
-			1,
-			1,
-		);
-		cadence.record(
-			start + Duration::from_millis(9),
-			start + Duration::from_millis(9),
-			start + Duration::from_millis(9),
-			CaptureTrigger::Heartbeat,
-			1,
-			1,
-		);
-		cadence.record(
-			start + Duration::from_millis(20),
-			start + Duration::from_millis(18),
-			start + Duration::from_millis(19),
-			CaptureTrigger::Pending,
-			3,
-			2,
-		);
+		cadence.record(PublishedCapture {
+			now: start + Duration::from_micros(700),
+			deadline: latch,
+			content: latch,
+			trigger: CaptureTrigger::Presentation,
+			commit_generation: 1,
+			source_generation: 1,
+		});
+		cadence.record(PublishedCapture {
+			now: start + Duration::from_millis(9),
+			deadline: start + Duration::from_millis(9),
+			content: start + Duration::from_millis(9),
+			trigger: CaptureTrigger::Heartbeat,
+			commit_generation: 1,
+			source_generation: 1,
+		});
+		cadence.record(PublishedCapture {
+			now: start + Duration::from_millis(20),
+			deadline: start + Duration::from_millis(18),
+			content: start + Duration::from_millis(19),
+			trigger: CaptureTrigger::Pending,
+			commit_generation: 3,
+			source_generation: 2,
+		});
 		let summary = cadence.take_summary();
 		assert_eq!((summary.presentation, summary.heartbeat, summary.pending), (1, 1, 1));
 		assert_eq!(summary.refresh + summary.deferred, 0);
@@ -1595,7 +1621,14 @@ mod cadence_tests {
 		let mut cadence = CaptureCadence::new(false);
 		let now = Instant::now();
 		for generation in 0..10_000 {
-			cadence.record(now, now, now, CaptureTrigger::Refresh, generation, generation);
+			cadence.record(PublishedCapture {
+				now,
+				deadline: now,
+				content: now,
+				trigger: CaptureTrigger::Refresh,
+				commit_generation: generation,
+				source_generation: generation,
+			});
 		}
 		assert_eq!(cadence.intervals_us.capacity(), 0);
 		assert_eq!(cadence.take_summary(), CadenceSummary::default());

@@ -352,6 +352,18 @@ fn encoder_label(table: &EncoderTable, video: &VideoStreamContext) -> &'static s
 	}
 }
 
+/// The outcome of one cycle.
+struct Cycle<'a> {
+	kind: &'a str,
+	cycle: u32,
+	step: &'a str,
+	settings: &'a str,
+	window: Option<&'a Window>,
+	resources: Resources,
+	checks: &'a [(&'a str, bool)],
+	elapsed: Duration,
+}
+
 struct CycleLog {
 	file: Option<std::fs::File>,
 	failures: usize,
@@ -365,18 +377,17 @@ impl CycleLog {
 		})
 	}
 
-	#[allow(clippy::too_many_arguments)]
-	fn record(
-		&mut self,
-		kind: &str,
-		cycle: u32,
-		step: &str,
-		settings: &str,
-		window: Option<&Window>,
-		resources: Resources,
-		checks: &[(&str, bool)],
-		elapsed: Duration,
-	) -> Result<(), BoxError> {
+	fn record(&mut self, cycle: Cycle<'_>) -> Result<(), BoxError> {
+		let Cycle {
+			kind,
+			cycle,
+			step,
+			settings,
+			window,
+			resources,
+			checks,
+			elapsed,
+		} = cycle;
 		let passed = checks.iter().all(|(_, ok)| *ok);
 		self.failures += usize::from(!passed);
 		let failed: Vec<&str> = checks.iter().filter(|(_, ok)| !ok).map(|(name, _)| *name).collect();
@@ -584,16 +595,16 @@ pub(super) async fn run_full_cycles(args: &Args) -> Result<(), BoxError> {
 		let resources = Resources::sample();
 		checks.push(("no-children", resources.children == 0));
 		checks.push(("dmabufs-released", resources.dmabuf_fds <= baseline.dmabuf_fds));
-		log.record(
-			"full",
+		log.record(Cycle {
+			kind: "full",
 			cycle,
-			STEPS[step],
-			&description,
-			window.as_ref(),
+			step: STEPS[step],
+			settings: &description,
+			window: window.as_ref(),
 			resources,
-			&checks,
-			started.elapsed(),
-		)?;
+			checks: &checks,
+			elapsed: started.elapsed(),
+		})?;
 		if shutdown.is_shutdown_triggered() {
 			return Err(boxed_error("service shutdown requested during cycles"));
 		}
@@ -732,16 +743,16 @@ pub(super) async fn run_reconnect_cycles(args: &Args) -> Result<(), BoxError> {
 					&& context.hdr == video.format.hdr
 			}),
 		));
-		log.record(
-			"reconnect",
+		log.record(Cycle {
+			kind: "reconnect",
 			cycle,
-			STEPS[step],
-			&description,
-			window.as_ref(),
-			Resources::sample(),
-			&checks,
-			started.elapsed(),
-		)?;
+			step: STEPS[step],
+			settings: &description,
+			window: window.as_ref(),
+			resources: Resources::sample(),
+			checks: &checks,
+			elapsed: started.elapsed(),
+		})?;
 		if result.is_err() {
 			// A failed reconnect tears the session down by design.
 			break;

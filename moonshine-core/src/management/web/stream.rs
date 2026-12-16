@@ -1141,10 +1141,12 @@ mod tests {
 				health: None,
 			},
 			&config,
-			Library::fixed(&config.applications),
-			SessionManager::for_test(shutdown.clone()),
-			ClientManager::isolated(directory.path().join("state.toml")),
-			Arc::new(Auth::open(directory.path().join("management.json"))),
+			crate::management::Services {
+				library: Library::fixed(&config.applications),
+				sessions: SessionManager::for_test(shutdown.clone()),
+				clients: ClientManager::isolated(directory.path().join("state.toml")),
+				auth: Arc::new(Auth::open(directory.path().join("management.json"))),
+			},
 			None,
 			shutdown.clone(),
 		);

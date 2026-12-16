@@ -97,17 +97,13 @@ pub(in crate::session::stream::video::pipeline) enum ConsumerMessage {
 ///
 /// Each frame holds a [`NetworkCredit`] from submission through transport
 /// resource release; `credits` is the bound the encoding thread admits by.
-#[allow(clippy::too_many_arguments)]
 pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 	messages: mpsc::Receiver<ConsumerMessage>,
 	outputs: ConsumerOutputs,
 	packetizer: Packetizer,
-	credits: Arc<FrameCredits>,
-	idr_tx: broadcast::Sender<()>,
+	encoder: EncoderLink,
 	mut fec_feedback: watch::Receiver<FrameFecStatus>,
 	authorization: AuthorizationReceiver,
-	parity_level: Arc<AtomicU8>,
-	packet_buffers: Option<pixelforge::PacketBufferPool>,
 ) -> Result<(), String> {
 	let config = &outputs.config;
 	let fec = FecController::new(
@@ -125,12 +121,9 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 		frame_interval: Duration::from_micros(1_000_000 / u64::from(outputs.context.fps)),
 		outputs,
 		packetizer,
-		credits,
-		idr_tx,
+		encoder,
 		fec_feedback,
 		authorization,
-		parity_level,
-		packet_buffers,
 		fec,
 		failures: FailurePolicy::default(),
 		network_queue: Arc::new(QueueDepth::default()),
@@ -143,18 +136,24 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 	.await
 }
 
+/// What the consumer shares with the encoding thread.
+pub(in crate::session::stream::video::pipeline) struct EncoderLink {
+	/// The encoding thread's admission bound; diagnostics only.
+	pub credits: Arc<FrameCredits>,
+	/// Asks the encoder for a key frame when one it predicts from is not sent.
+	pub key_frame: broadcast::Sender<()>,
+	/// The parity the encoder budgets its next frames for (`EncoderBudget`).
+	pub parity_level: Arc<AtomicU8>,
+	/// Returns bitstream buffers to the encoder.
+	pub packet_buffers: Option<pixelforge::PacketBufferPool>,
+}
+
 struct PacketConsumer {
 	outputs: ConsumerOutputs,
 	packetizer: Packetizer,
-	/// The encoding thread's admission bound; diagnostics only.
-	credits: Arc<FrameCredits>,
-	/// Asks the encoder for a key frame when one it predicts from is not sent.
-	idr_tx: broadcast::Sender<()>,
+	encoder: EncoderLink,
 	fec_feedback: watch::Receiver<FrameFecStatus>,
 	authorization: AuthorizationReceiver,
-	/// The parity the encoder budgets its next frames for (`EncoderBudget`).
-	parity_level: Arc<AtomicU8>,
-	packet_buffers: Option<pixelforge::PacketBufferPool>,
 	fec: FecController,
 	failures: FailurePolicy,
 	network_queue: Arc<QueueDepth>,
@@ -215,7 +214,9 @@ impl PacketConsumer {
 		self.sequence_number = 0;
 		self.fec_feedback.borrow_and_update();
 		self.fec.restart(now);
-		self.parity_level.store(self.fec.percentage(), Ordering::Relaxed);
+		self.encoder
+			.parity_level
+			.store(self.fec.percentage(), Ordering::Relaxed);
 		self.rtp_clock.reset(now);
 	}
 
@@ -224,7 +225,9 @@ impl PacketConsumer {
 			self.fec.observe(*self.fec_feedback.borrow_and_update());
 		}
 		self.fec.tick(Instant::now());
-		self.parity_level.store(self.fec.percentage(), Ordering::Relaxed);
+		self.encoder
+			.parity_level
+			.store(self.fec.percentage(), Ordering::Relaxed);
 	}
 
 	/// Await one frame's packet and hand it to the sender. `credit` is released
@@ -246,7 +249,7 @@ impl PacketConsumer {
 				// needs an IDR to keep the client's reference chain decodable.
 				let failure = encoder_failure(EncodeStage::Readback, &error);
 				if self.frame_failed(&failure)? == Recovery::RequestIdr {
-					let _ = self.idr_tx.send(());
+					let _ = self.encoder.key_frame.send(());
 				}
 				return Ok(NEXT);
 			},
@@ -353,7 +356,7 @@ impl PacketConsumer {
 		let packetized = self
 			.packetizer
 			.packetize(&packet.data, frame, &mut self.sequence_number);
-		if let Some(pool) = &self.packet_buffers {
+		if let Some(pool) = &self.encoder.packet_buffers {
 			pool.recycle(packet.data);
 		}
 		// Drop just this frame rather than tearing down the session: the client
@@ -369,7 +372,7 @@ impl PacketConsumer {
 					SourceAccess::Completed,
 					format!("failed to packetize encoded frame: {error}"),
 				))?;
-				let _ = self.idr_tx.send(());
+				let _ = self.encoder.key_frame.send(());
 				return Ok(NEXT);
 			},
 		};
@@ -392,7 +395,7 @@ impl PacketConsumer {
 		shards.set_observer(BatchObserver::Conventional {
 			stats: stats.clone(),
 			stats_tx: self.outputs.stats.clone(),
-			idr_tx: self.idr_tx.clone(),
+			idr_tx: self.encoder.key_frame.clone(),
 			packet_count,
 			packetized: packetized_at,
 			created_at: context.created_at,
@@ -466,6 +469,6 @@ impl PacketConsumer {
 		}
 		self.latency.record(stats);
 		self.diagnostics
-			.record(stats, self.credits.outstanding(), self.outputs.queued(), None);
+			.record(stats, self.encoder.credits.outstanding(), self.outputs.queued(), None);
 	}
 }

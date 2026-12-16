@@ -5,6 +5,7 @@ use crate::ShutdownReason;
 use crate::app_scanner::Library;
 use crate::clients::ClientManager;
 use crate::config::Config;
+use crate::management::Services;
 use crate::session::manager::SessionManager;
 use async_shutdown::ShutdownManager;
 use std::sync::Arc;
@@ -60,10 +61,12 @@ impl ManagementService {
 		let management = Arc::new(Management::new(
 			facts,
 			config,
-			library,
-			sessions,
-			clients,
-			auth,
+			Services {
+				library,
+				sessions,
+				clients,
+				auth,
+			},
 			web_url.clone(),
 			shutdown.clone(),
 		));

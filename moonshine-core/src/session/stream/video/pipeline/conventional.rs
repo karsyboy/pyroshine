@@ -49,7 +49,7 @@ use crate::session::stream::video::{ColorRange, VideoStreamConfig, VideoStreamCo
 mod consumer;
 mod latency;
 
-pub(super) use self::consumer::{ConsumerMessage, FrameContext, run_packet_consumer};
+pub(super) use self::consumer::{ConsumerMessage, EncoderLink, FrameContext, run_packet_consumer};
 
 /// Encode a recovery keyframe for a static scene: an IDR is pending (already
 /// requested from the encoder) and no new frame arrived.
@@ -219,12 +219,14 @@ impl<'a> ConventionalEpoch<'a> {
 					config: config.clone(),
 				},
 				packetizer,
-				credits.clone(),
-				io.commands.idr_tx.clone(),
+				EncoderLink {
+					credits: credits.clone(),
+					key_frame: io.commands.idr_tx.clone(),
+					parity_level: budget.level(),
+					packet_buffers: encoder.packet_buffer_pool(),
+				},
 				io.commands.fec_feedback.clone(),
 				pipeline.authorization_rx.clone(),
-				budget.level(),
-				encoder.packet_buffer_pool(),
 			),
 		)?;
 

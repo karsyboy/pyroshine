@@ -184,7 +184,6 @@ pub(crate) enum CaptureSource {
 
 impl CaptureSource {
 	/// Create the selected backend's channels. Nothing runs until [`Self::launch`].
-	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn new(
 		backend: CaptureBackend,
 		settings: CaptureSettings,

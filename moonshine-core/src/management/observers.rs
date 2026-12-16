@@ -241,10 +241,12 @@ async fn follow_stats(management: &Management) {
 			);
 			let gpu = sampler.map(|sampler| telemetry::GpuProbe::new(sampler, application));
 			let aggregation = telemetry::aggregate(
-				receiver,
-				counters,
-				epoch,
-				target,
+				telemetry::ObservedStream {
+					receiver,
+					counters,
+					epoch,
+					target,
+				},
 				gpu,
 				active.clone(),
 				&management.stats,

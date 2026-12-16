@@ -146,10 +146,12 @@ impl Harness {
 		let management = Arc::new(Management::new(
 			facts,
 			&config,
-			crate::app_scanner::Library::fixed(&config.applications),
-			sessions.clone(),
-			clients.clone(),
-			Arc::new(super::auth::Auth::open(directory.path().join("management.json"))),
+			super::Services {
+				library: crate::app_scanner::Library::fixed(&config.applications),
+				sessions: sessions.clone(),
+				clients: clients.clone(),
+				auth: Arc::new(super::auth::Auth::open(directory.path().join("management.json"))),
+			},
 			None,
 			shutdown,
 		));

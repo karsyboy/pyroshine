@@ -506,21 +506,31 @@ async fn sample_gpu(probe: &mut Option<GpuProbe>) -> Option<GpuStats> {
 	}
 }
 
-/// Aggregate `receiver` until `active` turns false, publishing summaries to
+/// One epoch of a stream whose statistics are collected.
+pub(crate) struct ObservedStream {
+	pub receiver: broadcast::Receiver<FrameStats>,
+	pub counters: std::sync::Arc<StreamCounters>,
+	pub epoch: u64,
+	pub target: StreamTarget,
+}
+
+/// Aggregate `stream` until `active` turns false, publishing summaries to
 /// `latest` and `publish`. Returns when aggregation is no longer wanted or
 /// the channel closed.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn aggregate(
-	mut receiver: broadcast::Receiver<FrameStats>,
-	counters: std::sync::Arc<StreamCounters>,
-	epoch: u64,
-	target: StreamTarget,
+	stream: ObservedStream,
 	mut gpu: Option<GpuProbe>,
 	mut active: watch::Receiver<bool>,
 	latest: &watch::Sender<Option<StreamStats>>,
 	observed: impl Fn() -> bool,
 	mut publish: impl FnMut(&StreamStats),
 ) {
+	let ObservedStream {
+		mut receiver,
+		counters,
+		epoch,
+		target,
+	} = stream;
 	let mut window = StatsWindow::new(Instant::now());
 	let mut previous = counters.take();
 	let mut drain = tokio::time::interval(DRAIN_PERIOD);
@@ -827,10 +837,12 @@ mod tests {
 		let (latest, mut latest_rx) = watch::channel(None);
 		tokio::spawn(async move {
 			aggregate(
-				receiver,
-				Default::default(),
-				1,
-				TARGET,
+				ObservedStream {
+					receiver,
+					counters: Default::default(),
+					epoch: 1,
+					target: TARGET,
+				},
 				None,
 				active,
 				&latest,
@@ -866,10 +878,12 @@ mod tests {
 		let (latest, mut latest_rx) = watch::channel(None);
 		let task = tokio::spawn(async move {
 			aggregate(
-				receiver,
-				Default::default(),
-				3,
-				TARGET,
+				ObservedStream {
+					receiver,
+					counters: Default::default(),
+					epoch: 3,
+					target: TARGET,
+				},
 				None,
 				active,
 				&latest,

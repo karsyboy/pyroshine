@@ -109,16 +109,20 @@ enum Wake {
 	Stop,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What the control stream starts and steers for its client.
+pub(super) struct ClientMedia {
+	pub video: VideoStreamHandle,
+	pub audio: AudioStartHandle,
+	pub hdr_metadata: watch::Receiver<HdrModeState>,
+}
+
 pub(super) async fn run_control_loop(
 	stream_timeout: Duration,
 	host: Host,
-	video: VideoStreamHandle,
-	audio: AudioStartHandle,
-	context: ControlStreamContext,
 	input: InputHandler,
+	media: ClientMedia,
+	context: ControlStreamContext,
 	stop: ShutdownManager<SessionShutdownReason>,
-	hdr_metadata_rx: watch::Receiver<HdrModeState>,
 ) {
 	let ControlStreamContext {
 		keys_rx,
@@ -140,10 +144,10 @@ pub(super) async fn run_control_loop(
 		authorization_rx,
 		keys_rx,
 		cipher,
-		hdr_metadata_rx,
+		hdr_metadata_rx: media.hdr_metadata,
 		input,
-		video,
-		audio,
+		video: media.video,
+		audio: media.audio,
 		audio_triggered: false,
 		feedback_tx,
 		feedback_rx,

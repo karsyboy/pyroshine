@@ -4,6 +4,7 @@ use super::{VideoCodec, convert};
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::stream::video::pipeline::backend::EncodeError;
 use crate::session::stream::video::pipeline::conventional::ConsumerMessage;
+use crate::session::stream::video::pipeline::conventional::EncoderLink;
 use crate::session::stream::video::pipeline::conventional::run_packet_consumer;
 use crate::session::stream::video::pipeline::convert::ConvertFormat;
 use crate::session::stream::video::pipeline::credits::DEFAULT_FRAMES_IN_FLIGHT;
@@ -39,8 +40,12 @@ async fn resume_ack_waits_for_transport_epoch_and_reports_activation_failure() {
 				config: VideoStreamConfig::default(),
 			},
 			Packetizer::new(false, keys_rx),
-			Arc::new(FrameCredits::new(DEFAULT_FRAMES_IN_FLIGHT)),
-			idr_tx,
+			EncoderLink {
+				credits: Arc::new(FrameCredits::new(DEFAULT_FRAMES_IN_FLIGHT)),
+				key_frame: idr_tx,
+				parity_level: Default::default(),
+				packet_buffers: None,
+			},
 			fec_rx,
 			watch::channel(
 				crate::session::authorization::StreamAuthorization::new(
@@ -50,8 +55,6 @@ async fn resume_ack_waits_for_transport_epoch_and_reports_activation_failure() {
 				.unwrap(),
 			)
 			.1,
-			Default::default(),
-			None,
 		));
 		let (applied, mut waiting) = tokio::sync::oneshot::channel();
 		consumer_tx
@@ -126,8 +129,12 @@ async fn stale_fec_feedback_is_ignored_on_consumer_start_and_reset() {
 			config,
 		},
 		Packetizer::new(false, keys_rx),
-		Arc::new(FrameCredits::new(DEFAULT_FRAMES_IN_FLIGHT)),
-		idr_tx,
+		EncoderLink {
+			credits: Arc::new(FrameCredits::new(DEFAULT_FRAMES_IN_FLIGHT)),
+			key_frame: idr_tx,
+			parity_level: parity_level.clone(),
+			packet_buffers: None,
+		},
 		fec_rx,
 		watch::channel(
 			crate::session::authorization::StreamAuthorization::new(
@@ -137,8 +144,6 @@ async fn stale_fec_feedback_is_ignored_on_consumer_start_and_reset() {
 			.unwrap(),
 		)
 		.1,
-		parity_level.clone(),
-		None,
 	));
 	// Also publish a second stale loss report right before ResetCounters.
 	fec_tx.send_replace(FrameFecStatus {

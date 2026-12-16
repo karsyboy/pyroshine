@@ -136,18 +136,28 @@ pub(crate) struct Management {
 	runtime: tokio::runtime::Handle,
 }
 
+/// The parts of the server that the operations act on.
+struct Services {
+	library: Library,
+	sessions: SessionManager,
+	clients: ClientManager,
+	auth: Arc<auth::Auth>,
+}
+
 impl Management {
-	#[allow(clippy::too_many_arguments)]
 	fn new(
 		facts: ServerFacts,
 		config: &Config,
-		library: Library,
-		sessions: SessionManager,
-		clients: ClientManager,
-		auth: Arc<auth::Auth>,
+		services: Services,
 		web_url: Option<String>,
 		shutdown: ShutdownManager<ShutdownReason>,
 	) -> Self {
+		let Services {
+			library,
+			sessions,
+			clients,
+			auth,
+		} = services;
 		let hub = Arc::new(Hub::default());
 		let state_path = clients.persistent_state().path().to_path_buf();
 		let history = history::History::start(history::history_path(&state_path), &config.history, {

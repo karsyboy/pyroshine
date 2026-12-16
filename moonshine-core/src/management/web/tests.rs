@@ -56,10 +56,12 @@ async fn start() -> Server {
 	let management = Arc::new(Management::new(
 		facts,
 		&config,
-		crate::app_scanner::Library::fixed(&config.applications),
-		sessions,
-		clients.clone(),
-		Arc::new(Auth::open(directory.path().join("management.json"))),
+		crate::management::Services {
+			library: crate::app_scanner::Library::fixed(&config.applications),
+			sessions,
+			clients: clients.clone(),
+			auth: Arc::new(Auth::open(directory.path().join("management.json"))),
+		},
 		Some(format!("http://{address}/")),
 		shutdown.clone(),
 	));
