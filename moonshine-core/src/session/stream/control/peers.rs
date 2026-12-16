@@ -28,8 +28,9 @@ use std::time::{Duration, Instant};
 use tokio_enet::PeerId;
 
 #[cfg(test)]
-use super::decrypt_control;
-use super::{ControlCipher, ControlMessage, ControlParseError};
+use super::cipher::decrypt_control;
+use super::protocol::ControlMessage;
+use super::{ControlCipher, ControlParseError};
 use crate::session::authorization::StreamAuthorization;
 
 /// Sequence numbers tracked behind the highest authenticated one. Moonlight
@@ -295,7 +296,7 @@ fn liveness_deadline(now: Instant, liveness: Duration) -> Instant {
 mod tests {
 	use std::net::{IpAddr, Ipv4Addr};
 
-	use super::super::{encode_client_control, plaintext_control};
+	use super::super::cipher::{encode_client_control, plaintext_control};
 	use super::*;
 
 	const KEY: [u8; 16] = [7; 16];
