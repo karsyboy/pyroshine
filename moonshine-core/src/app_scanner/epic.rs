@@ -260,29 +260,63 @@ pub(crate) fn scan(config: &EpicApplicationScannerConfig) -> SourceScan {
 	});
 
 	let mut applications = Vec::new();
-	let mut seen = HashSet::new();
+	let mut releases = HashSet::new();
 	let mut ids = HashSet::new();
-
-	for installation in installations {
-		if !installation.complete || installation.parent_installation_id.is_some() || installation.is_fab {
-			continue;
-		}
-
-		let (Some(namespace), Some(item_id), Some(artifact_id)) = (
-			installation.namespace.as_deref(),
-			installation.item_id.as_deref(),
-			installation.artifact_id.as_deref(),
-		) else {
+	for installation in &installations {
+		let Some(game) = Game::of(installation, &catalog) else {
 			continue;
 		};
-
-		let catalog_item = catalog.get(item_id);
-
-		// A catalog add-on is launched through its base game as well.
-		if catalog_item.is_some_and(|item| !item.main_game_item.is_null()) {
+		// The same game can be recorded under more than one installation id
+		// (for example after a move), so keep the newest one only.
+		let item = format!("{}:{}", game.namespace, game.item_id);
+		let release = format!("{item}:{}", game.app_name);
+		if !releases.insert(release.clone()) {
 			continue;
 		}
+		// The item is the game, whatever release name the catalog gives it later.
+		// A second release of the same item (another platform) keeps its own entry.
+		let native_id = if ids.insert(item.clone()) { item } else { release };
+		let boxart = game
+			.catalog_item
+			.map(|item| find_boxart(&images, item))
+			.unwrap_or_default();
+		applications
+			.push(Discovered::new(native_id, game.application(config)).with_artwork(boxart, ArtworkOrigin::Launcher));
+	}
 
+	tracing::debug!("Scanned {} installed Epic games.", applications.len());
+
+	SourceScan {
+		units: vec![Unit::ok(key, applications)],
+		failure: None,
+	}
+}
+
+/// An installed game, as the launcher's deep links name it.
+struct Game<'a> {
+	namespace: &'a str,
+	item_id: &'a str,
+	artifact_id: &'a str,
+	app_name: String,
+	install_dir: &'a str,
+	catalog_item: Option<&'a CatalogItem>,
+}
+
+impl<'a> Game<'a> {
+	/// `None` for what is no game of its own: unfinished installations, add-ons
+	/// and Fab assets.
+	fn of(installation: &'a Installation, catalog: &'a HashMap<String, CatalogItem>) -> Option<Self> {
+		if !installation.complete || installation.parent_installation_id.is_some() || installation.is_fab {
+			return None;
+		}
+		let namespace = installation.namespace.as_deref()?;
+		let item_id = installation.item_id.as_deref()?;
+		let artifact_id = installation.artifact_id.as_deref()?;
+		let catalog_item = catalog.get(item_id);
+		// A catalog add-on is launched through its base game as well.
+		if catalog_item.is_some_and(|item| !item.main_game_item.is_null()) {
+			return None;
+		}
 		// The launcher names a release by its own app id (the `releaseInfo`
 		// entry for the installed platform), which is not the artifact id.
 		let app_name = release_app_name(catalog_item, installation.platform.as_deref()).unwrap_or_else(|| {
@@ -296,50 +330,49 @@ pub(crate) fn scan(config: &EpicApplicationScannerConfig) -> SourceScan {
 			);
 			artifact_id.to_string()
 		});
+		Some(Self {
+			namespace,
+			item_id,
+			artifact_id,
+			app_name,
+			install_dir: installation.dir.as_deref().unwrap_or_default(),
+			catalog_item,
+		})
+	}
 
-		// The same game can be recorded under more than one installation id
-		// (for example after a move), so keep the newest one only.
-		if !seen.insert(format!("{namespace}:{item_id}:{app_name}")) {
-			continue;
-		}
+	/// The catalog's title, or the name of the install folder.
+	fn title(&self) -> String {
+		let catalog_title = self.catalog_item.and_then(|item| item.title.as_deref()).map(str::trim);
+		let folder = || Path::new(self.install_dir).file_name().and_then(|name| name.to_str());
+		catalog_title
+			.filter(|title| !title.is_empty())
+			.or_else(folder)
+			.unwrap_or("Epic game")
+			.to_string()
+	}
 
+	fn application(&self, config: &EpicApplicationScannerConfig) -> ApplicationConfig {
+		let title = self.title();
 		let app_id = format!(
 			"{}%3A{}%3A{}",
-			encode_component(namespace),
-			encode_component(item_id),
-			encode_component(&app_name)
+			encode_component(self.namespace),
+			encode_component(self.item_id),
+			encode_component(&self.app_name)
 		);
-
-		let install_dir = installation.dir.as_deref().unwrap_or_default();
-		let title = catalog_item
-			.and_then(|item| item.title.as_deref())
-			.map(str::trim)
-			.filter(|title| !title.is_empty())
-			.map(str::to_string)
-			.or_else(|| {
-				Path::new(install_dir)
-					.file_name()
-					.and_then(|name| name.to_str())
-					.map(str::to_string)
-			})
-			.unwrap_or_else(|| "Epic game".to_string());
-		let boxart = catalog_item.map(|item| find_boxart(&images, item)).unwrap_or_default();
-
 		let command = config
 			.command
 			.iter()
 			.map(|arg| {
 				arg.replace("{app_id}", &app_id)
-					.replace("{namespace}", namespace)
-					.replace("{item_id}", item_id)
-					.replace("{artifact_id}", artifact_id)
-					.replace("{app_name}", &app_name)
-					.replace("{install_dir}", install_dir)
+					.replace("{namespace}", self.namespace)
+					.replace("{item_id}", self.item_id)
+					.replace("{artifact_id}", self.artifact_id)
+					.replace("{app_name}", &self.app_name)
+					.replace("{install_dir}", self.install_dir)
 					.replace("{name}", &title)
 			})
 			.collect();
-
-		let application = ApplicationConfig {
+		ApplicationConfig {
 			title,
 			pre_command: config.pre_command.clone(),
 			post_command: config.post_command.clone(),
@@ -353,23 +386,7 @@ pub(crate) fn scan(config: &EpicApplicationScannerConfig) -> SourceScan {
 			profile: config.profile.clone(),
 			host_gamepads: false,
 			..Default::default()
-		};
-		// The item is the game, whatever release name the catalog gives it later.
-		// A second release of the same item (another platform) keeps its own entry.
-		let item = format!("{namespace}:{item_id}");
-		let native_id = if ids.insert(item.clone()) {
-			item
-		} else {
-			format!("{item}:{app_name}")
-		};
-		applications.push(Discovered::new(native_id, application).with_artwork(boxart, ArtworkOrigin::Launcher));
-	}
-
-	tracing::debug!("Scanned {} installed Epic games.", applications.len());
-
-	SourceScan {
-		units: vec![Unit::ok(key, applications)],
-		failure: None,
+		}
 	}
 }
 

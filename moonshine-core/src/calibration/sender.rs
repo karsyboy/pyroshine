@@ -19,7 +19,9 @@ use super::wire::{
 	CONTROL_BYTES, Control, ControlKind, FILLER, FLAG_END_OF_FRAME, FLAG_END_OF_RUN, FLAG_END_OF_STEP, KEY_BYTES,
 	MAX_STEPS, PROBE_HEADER_BYTES, ProbeHeader, RUN_ID_BYTES, run_tag,
 };
-use crate::session::stream::video::transport::{FramePacing, PacingTimer, ShardBuf, UdpGsoSocket};
+use crate::session::stream::video::transport::{
+	FramePacing, PacingTimer, SendStats, ShardBatch, ShardBuf, UdpGsoSocket,
+};
 
 /// Time for the client's first authenticated hello after the HTTPS reply.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -211,37 +213,19 @@ async fn send(
 	steps: &mut [HostStep],
 	buffer: &mut [u8],
 ) -> Outcome {
-	// Handshake: the first authenticated hello fixes the destination.
-	let hello_deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
-	while consent.destination.is_none() {
-		tokio::select! {
-			biased;
-			_ = context.preempt.changed() => return Outcome::Preempted,
-			_ = tokio::time::sleep_until(hello_deadline) => return Outcome::HandshakeTimeout,
-			received = socket.recv_from(buffer) => match received {
-				Ok((length, source)) => {
-					if consent.accept(context, &buffer[..length], source) == Some(ControlKind::Hello) {
-						consent.destination = Some(source);
-					}
-				},
-				// Errors on an unconnected UDP socket are transient (for example a
-				// queued ICMP report); do not spin on them.
-				Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
-			},
-		}
-	}
-	let destination = consent.destination.expect("handshake completed");
+	let destination = match handshake(socket, context, consent, buffer).await {
+		Ok(destination) => destination,
+		Err(outcome) => return outcome,
+	};
 	// Marked as the stream's video will be, so the measured path matches it.
 	if context.qos {
 		crate::session::stream::qos::apply(&*socket, crate::session::stream::qos::MediaClass::Video, true);
 	}
 
 	let mut timer = PacingTimer::new().ok();
-	let interval = plan.frame_interval();
 	let start = Instant::now() + LEAD_IN;
 	let deadline = start + plan.duration() + OVERRUN_ALLOWANCE;
 	let tag = run_tag(&context.run_id);
-	let last_step = plan.steps.len() - 1;
 	let mut sequence = 0u32;
 	let mut frame = 0u32;
 	let mut step_ends: Vec<Option<Instant>> = vec![None; plan.steps.len()];
@@ -272,67 +256,21 @@ async fn send(
 					},
 				}
 			}
-			let accounting = &mut steps[step_index];
-
-			let frame_offset_us = plan.frame_offset(frame).as_micros().min(u128::from(u32::MAX)) as u32;
-			let bytes = batch.as_bytes_mut();
-			for index in 0..packets {
-				let mut flags = 0;
-				if index + 1 == packets {
-					flags |= FLAG_END_OF_FRAME;
-					if frame_in_step + 1 == step.frames {
-						flags |= FLAG_END_OF_STEP;
-						if step_index == last_step {
-							flags |= FLAG_END_OF_RUN;
-						}
-					}
-				}
-				ProbeHeader {
-					run_tag: tag,
-					sequence: sequence.wrapping_add(index as u32),
-					step: step_index as u8,
-					flags,
-					index: index as u16,
-					frame,
-					frame_offset_us,
-				}
-				.write(&mut bytes[index * plan.shard_bytes..index * plan.shard_bytes + PROBE_HEADER_BYTES]);
-			}
+			let first = ProbeHeader {
+				run_tag: tag,
+				sequence,
+				step: step_index as u8,
+				flags: 0,
+				index: 0,
+				frame,
+				frame_offset_us: plan.frame_offset(frame).as_micros().min(u128::from(u32::MAX)) as u32,
+			};
+			write_headers(batch.as_bytes_mut(), plan, first, frame_in_step + 1 == step.frames);
 
 			let lateness = Instant::now().saturating_duration_since(due);
-			if lateness > interval {
-				accounting.late_frames += 1;
-			}
-			accounting.max_start_lateness_us = accounting.max_start_lateness_us.max(lateness.as_micros() as u64);
-			let pacing = match plan.shape {
-				Shape::Burst => None,
-				Shape::Paced => {
-					// The production pacer spreads a frame across the time its encoded
-					// bytes represent at the negotiated bitrate. Declaring the whole
-					// frame as encoded bytes at exactly one frame interval's rate
-					// spreads it across its interval, as a CBR PyroWave frame is.
-					let encoded = packets * plan.shard_bytes;
-					batch.set_frame_metadata(frame, encoded, packets, 0, 1);
-					batch.set_pacing_origin(due);
-					Some(FramePacing {
-						bitrate_bps: encoded as u64 * 8 * u64::from(plan.fps),
-						frame_interval: interval,
-						// Calibration measures the path, including rates above the
-						// host's link; it must not be bounded by it.
-						link_bps: 0,
-						burst_bps: 0,
-					})
-				},
-			};
+			let pacing = frame_pacing(&mut batch, plan, frame, due);
 			let stats = socket.send_batch(&mut batch, destination, pacing).await;
-			accounting.sent_frames += 1;
-			accounting.attempted += stats.outcome.attempted_datagrams as u64;
-			accounting.submitted += stats.outcome.submitted_datagrams as u64;
-			accounting.failed += stats.outcome.failed_datagrams as u64;
-			accounting.would_block += u64::from(stats.would_block_events);
-			accounting.max_pacing_lateness_us = accounting
-				.max_pacing_lateness_us
-				.max(stats.max_pacing_lateness.as_micros() as u64);
+			steps[step_index].record(lateness, plan.frame_interval(), &stats);
 			if stats.outcome.submitted_datagrams == 0 {
 				let error = stats
 					.outcome
@@ -346,18 +284,121 @@ async fn send(
 		}
 		step_ends[step_index] = Some(Instant::now());
 	}
+	let last_end = step_ends.last().copied().flatten().expect("all steps ran");
+	await_final_report(socket, context, consent, buffer, last_end).await;
+	saturation(consent, steps, &step_ends).map_or(Outcome::Completed, |step| Outcome::Saturated { step })
+}
 
-	// Wait briefly for a report that reflects the final step.
-	let final_deadline = Instant::now() + FINAL_REPORT_WAIT;
-	let last_end = step_ends[last_step].expect("all steps ran");
-	while Instant::now() < final_deadline && !consent.stop {
+/// The first authenticated hello fixes the destination.
+async fn handshake(
+	socket: &UdpGsoSocket,
+	context: &mut RunContext,
+	consent: &mut Consent,
+	buffer: &mut [u8],
+) -> Result<SocketAddr, Outcome> {
+	let deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
+	loop {
+		tokio::select! {
+			biased;
+			_ = context.preempt.changed() => return Err(Outcome::Preempted),
+			_ = tokio::time::sleep_until(deadline) => return Err(Outcome::HandshakeTimeout),
+			received = socket.recv_from(buffer) => match received {
+				Ok((length, source)) => {
+					if consent.accept(context, &buffer[..length], source) == Some(ControlKind::Hello) {
+						consent.destination = Some(source);
+						return Ok(source);
+					}
+				},
+				// Errors on an unconnected UDP socket are transient (for example a
+				// queued ICMP report); do not spin on them.
+				Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
+			},
+		}
+	}
+}
+
+/// Number a frame's packets after `first`, and mark where the frame, the step
+/// and the run end.
+fn write_headers(bytes: &mut [u8], plan: &ProbePlan, first: ProbeHeader, ends_step: bool) {
+	let packets = bytes.len() / plan.shard_bytes;
+	for (index, packet) in bytes.chunks_exact_mut(plan.shard_bytes).enumerate() {
+		let mut flags = 0;
+		if index + 1 == packets {
+			flags |= FLAG_END_OF_FRAME;
+			if ends_step {
+				flags |= FLAG_END_OF_STEP;
+				if usize::from(first.step) + 1 == plan.steps.len() {
+					flags |= FLAG_END_OF_RUN;
+				}
+			}
+		}
+		ProbeHeader {
+			sequence: first.sequence.wrapping_add(index as u32),
+			index: index as u16,
+			flags,
+			..first
+		}
+		.write(&mut packet[..PROBE_HEADER_BYTES]);
+	}
+}
+
+/// How the production pacer spreads a probe frame.
+fn frame_pacing(batch: &mut ShardBatch, plan: &ProbePlan, frame: u32, due: Instant) -> Option<FramePacing> {
+	match plan.shape {
+		Shape::Burst => None,
+		Shape::Paced => {
+			// The production pacer spreads a frame across the time its encoded
+			// bytes represent at the negotiated bitrate. Declaring the whole
+			// frame as encoded bytes at exactly one frame interval's rate
+			// spreads it across its interval, as a CBR PyroWave frame is.
+			let packets = batch.shard_count();
+			let encoded = packets * plan.shard_bytes;
+			batch.set_frame_metadata(frame, encoded, packets, 0, 1);
+			batch.set_pacing_origin(due);
+			Some(FramePacing {
+				bitrate_bps: encoded as u64 * 8 * u64::from(plan.fps),
+				frame_interval: plan.frame_interval(),
+				// Calibration measures the path, including rates above the
+				// host's link; it must not be bounded by it.
+				link_bps: 0,
+				burst_bps: 0,
+			})
+		},
+	}
+}
+
+impl HostStep {
+	fn record(&mut self, lateness: Duration, interval: Duration, stats: &SendStats) {
+		self.late_frames += u32::from(lateness > interval);
+		self.max_start_lateness_us = self.max_start_lateness_us.max(lateness.as_micros() as u64);
+		self.sent_frames += 1;
+		self.attempted += stats.outcome.attempted_datagrams as u64;
+		self.submitted += stats.outcome.submitted_datagrams as u64;
+		self.failed += stats.outcome.failed_datagrams as u64;
+		self.would_block += u64::from(stats.would_block_events);
+		self.max_pacing_lateness_us = self
+			.max_pacing_lateness_us
+			.max(stats.max_pacing_lateness.as_micros() as u64);
+	}
+}
+
+/// Wait briefly for a report that reflects the final step.
+async fn await_final_report(
+	socket: &UdpGsoSocket,
+	context: &mut RunContext,
+	consent: &mut Consent,
+	buffer: &mut [u8],
+	last_end: Instant,
+) {
+	let deadline = Instant::now() + FINAL_REPORT_WAIT;
+	while Instant::now() < deadline && !consent.stop {
 		if consent.last_report_at.is_some_and(|at| at >= last_end + REPORT_GRACE) {
 			break;
 		}
 		tokio::select! {
 			biased;
 			_ = context.preempt.changed() => break,
-			_ = tokio::time::sleep_until(final_deadline.into()) => break,
+			_ = tokio::time::sleep_until(deadline.into()) => break,
 			received = socket.recv_from(buffer) => {
 				if let Ok((length, source)) = received {
 					consent.accept(context, &buffer[..length], source);
@@ -365,7 +406,6 @@ async fn send(
 			},
 		}
 	}
-	saturation(consent, steps, &step_ends).map_or(Outcome::Completed, |step| Outcome::Saturated { step })
 }
 
 /// Conditions that end a run between frames.

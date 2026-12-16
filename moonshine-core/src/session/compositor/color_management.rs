@@ -3,6 +3,7 @@
 //! and carried with its pixels to the encoder. Unsupported encodings fail rather
 //! than being mislabeled SDR. scRGB uses the encoder's 80 cd/m² linear scale.
 
+use crate::session::compositor::color_management::description::CreatorParams;
 use std::collections::HashMap;
 
 use smithay::reexports::wayland_protocols::wp::color_management::v1::server::{
@@ -293,157 +294,62 @@ impl ColorManagementState {
 // wp_image_description_creator_params_v1
 // ---------------------------------------------------------------------------
 
-impl Dispatch<wp_image_description_creator_params_v1::WpImageDescriptionCreatorParamsV1, CreatorParamsUserData>
-	for MoonshineCompositor
-{
-	fn request(
-		_state: &mut Self,
-		_client: &Client,
-		_resource: &wp_image_description_creator_params_v1::WpImageDescriptionCreatorParamsV1,
-		request: wp_image_description_creator_params_v1::Request,
-		data: &CreatorParamsUserData,
-		_dhandle: &DisplayHandle,
-		data_init: &mut DataInit<'_, Self>,
-	) {
+use wp_image_description_creator_params_v1::{Error as ParamsError, Request as ParamsRequest};
+
+/// A protocol error: its code and message.
+type Violation = (ParamsError, &'static str);
+
+/// Set a parameter that may be given once.
+fn set_once<T>(parameter: &mut Option<T>, value: T, message: &'static str) -> Result<(), Violation> {
+	if parameter.is_some() {
+		return Err((ParamsError::AlreadySet, message));
+	}
+	*parameter = Some(value);
+	Ok(())
+}
+
+const ALREADY_SET: &str = "Parameter already set";
+
+impl CreatorParams {
+	/// Take one `set_*` request. Others are ignored.
+	fn apply(&mut self, request: ParamsRequest) -> Result<(), Violation> {
 		match request {
-			wp_image_description_creator_params_v1::Request::Create { image_description } => {
-				let params = data.params.lock().unwrap();
-				let (Some(transfer_function), Some(primaries)) = (params.transfer_function, params.primaries) else {
-					data_init.init(
-						image_description,
-						ImageDescriptionUserData {
-							desc: ImageDescription::srgb(),
-							valid: false,
-							information_allowed: false,
-						},
-					);
-					_resource.post_error(
-						wp_image_description_creator_params_v1::Error::IncompleteSet,
-						"Transfer function and primaries are required",
-					);
-					return;
-				};
-				let desc = ImageDescription {
-					transfer_function,
-					primaries,
-					max_cll: params.max_cll,
-					max_fall: params.max_fall,
-					mastering_luminance: params.mastering_luminance,
-					mastering_primaries: params.mastering_primaries,
-					white_point: params.white_point,
-				};
-				if !supported_description(desc, params.luminances) {
-					let resource = data_init.init(
-						image_description,
-						ImageDescriptionUserData {
-							desc,
-							valid: false,
-							information_allowed: false,
-						},
-					);
-					resource.failed(
-						wp_image_description_v1::Cause::Unsupported,
-						"Unsupported color encoding or luminance scale".to_string(),
-					);
-					return;
-				}
-				tracing::trace!(?desc, "Created parametric image description");
-
-				let resource = data_init.init(
-					image_description,
-					ImageDescriptionUserData {
-						desc,
-						valid: true,
-						information_allowed: false,
-					},
-				);
-				// Signal that the image description is ready.
-				send_ready(&resource);
-			},
-
-			wp_image_description_creator_params_v1::Request::SetTfNamed { tf } => {
+			ParamsRequest::SetTfNamed { tf } => {
 				let tf = match tf.into_result() {
 					Ok(wp_color_manager_v1::TransferFunction::St2084Pq) => TransferFunction::St2084Pq,
 					Ok(wp_color_manager_v1::TransferFunction::Gamma22) => TransferFunction::Gamma22,
 					Ok(wp_color_manager_v1::TransferFunction::Srgb) => TransferFunction::Srgb,
 					Ok(wp_color_manager_v1::TransferFunction::ExtLinear) => TransferFunction::ScrgbLinear,
-					_ => {
-						_resource.post_error(
-							wp_image_description_creator_params_v1::Error::InvalidTf,
-							"Unsupported transfer function",
-						);
-						return;
-					},
+					_ => return Err((ParamsError::InvalidTf, "Unsupported transfer function")),
 				};
-				let mut params = data.params.lock().unwrap();
-				if params.transfer_function.is_some() {
-					_resource.post_error(
-						wp_image_description_creator_params_v1::Error::AlreadySet,
-						"Parameter already set",
-					);
-					return;
-				}
-				params.transfer_function = Some(tf);
+				set_once(&mut self.transfer_function, tf, ALREADY_SET)
 			},
-
-			wp_image_description_creator_params_v1::Request::SetPrimariesNamed { primaries } => {
-				let p = match primaries.into_result() {
+			ParamsRequest::SetPrimariesNamed { primaries } => {
+				let primaries = match primaries.into_result() {
 					Ok(wp_color_manager_v1::Primaries::Bt2020) => Primaries::Bt2020,
 					Ok(wp_color_manager_v1::Primaries::Srgb) => Primaries::Srgb,
-					_ => {
-						_resource.post_error(
-							wp_image_description_creator_params_v1::Error::InvalidPrimariesNamed,
-							"Unsupported primaries",
-						);
-						return;
-					},
+					_ => return Err((ParamsError::InvalidPrimariesNamed, "Unsupported primaries")),
 				};
-				let mut params = data.params.lock().unwrap();
-				if params.primaries.is_some() {
-					_resource.post_error(
-						wp_image_description_creator_params_v1::Error::AlreadySet,
-						"Parameter already set",
-					);
-					return;
-				}
-				params.primaries = Some(p);
+				set_once(&mut self.primaries, primaries, ALREADY_SET)
 			},
-
-			wp_image_description_creator_params_v1::Request::SetMaxCll { max_cll } => {
-				tracing::debug!(max_cll, "Set max content light level");
-				let mut params = data.params.lock().unwrap();
-				params.max_cll = Some(max_cll);
+			ParamsRequest::SetMaxCll { max_cll } => {
+				self.max_cll = Some(max_cll);
+				Ok(())
 			},
-
-			wp_image_description_creator_params_v1::Request::SetMaxFall { max_fall } => {
-				tracing::debug!(max_fall, "Set max frame-average light level");
-				let mut params = data.params.lock().unwrap();
-				params.max_fall = Some(max_fall);
+			ParamsRequest::SetMaxFall { max_fall } => {
+				self.max_fall = Some(max_fall);
+				Ok(())
 			},
-
-			wp_image_description_creator_params_v1::Request::SetMasteringLuminance { min_lum, max_lum } => {
+			ParamsRequest::SetMasteringLuminance { min_lum, max_lum } => {
 				if u64::from(max_lum) * 10000 <= u64::from(min_lum) {
-					_resource.post_error(
-						wp_image_description_creator_params_v1::Error::InvalidLuminance,
-						"Invalid mastering luminance range",
-					);
-					return;
+					return Err((ParamsError::InvalidLuminance, "Invalid mastering luminance range"));
 				}
-				tracing::debug!(min_lum, max_lum, "Set mastering luminance");
 				// min_lum is in 0.0001 cd/m² units; max_lum is in 1 cd/m² units.
 				// Normalize both to 0.0001 cd/m² units.
-				let mut params = data.params.lock().unwrap();
-				if params.mastering_luminance.is_some() {
-					_resource.post_error(
-						wp_image_description_creator_params_v1::Error::AlreadySet,
-						"Parameter already set",
-					);
-					return;
-				}
-				params.mastering_luminance = Some((min_lum, max_lum.saturating_mul(10000)));
+				let range = (min_lum, max_lum.saturating_mul(10000));
+				set_once(&mut self.mastering_luminance, range, ALREADY_SET)
 			},
-
-			wp_image_description_creator_params_v1::Request::SetMasteringDisplayPrimaries {
+			ParamsRequest::SetMasteringDisplayPrimaries {
 				r_x,
 				r_y,
 				g_x,
@@ -455,35 +361,17 @@ impl Dispatch<wp_image_description_creator_params_v1::WpImageDescriptionCreatorP
 			} => {
 				// Protocol sends primaries as 1/1,000,000 chromaticity (i32).
 				// Convert to 0.00002 units (divide by 20) to match CTA-861.G format.
-				let to_cta = |v: i32| -> u32 { (v.max(0) as u32) / 20 };
-				let mut params = data.params.lock().unwrap();
-				if params.mastering_primaries.is_some() {
-					_resource.post_error(
-						wp_image_description_creator_params_v1::Error::AlreadySet,
-						"Mastering primaries already set",
-					);
-					return;
-				}
-				params.mastering_primaries = Some([
-					(to_cta(r_x), to_cta(r_y)),
-					(to_cta(g_x), to_cta(g_y)),
-					(to_cta(b_x), to_cta(b_y)),
-				]);
-				params.white_point = Some((to_cta(w_x), to_cta(w_y)));
-				tracing::debug!(
-					r_x,
-					r_y,
-					g_x,
-					g_y,
-					b_x,
-					b_y,
-					w_x,
-					w_y,
-					"Set mastering display primaries"
-				);
+				let point = |x: i32, y: i32| ((x.max(0) as u32) / 20, (y.max(0) as u32) / 20);
+				let primaries = [point(r_x, r_y), point(g_x, g_y), point(b_x, b_y)];
+				set_once(
+					&mut self.mastering_primaries,
+					primaries,
+					"Mastering primaries already set",
+				)?;
+				self.white_point = Some(point(w_x, w_y));
+				Ok(())
 			},
-
-			wp_image_description_creator_params_v1::Request::SetLuminances {
+			ParamsRequest::SetLuminances {
 				min_lum,
 				max_lum,
 				reference_lum,
@@ -491,29 +379,81 @@ impl Dispatch<wp_image_description_creator_params_v1::WpImageDescriptionCreatorP
 				if u64::from(max_lum) * 10000 <= u64::from(min_lum)
 					|| u64::from(reference_lum) * 10000 <= u64::from(min_lum)
 				{
-					_resource.post_error(
-						wp_image_description_creator_params_v1::Error::InvalidLuminance,
-						"Invalid luminance range",
-					);
-					return;
+					return Err((ParamsError::InvalidLuminance, "Invalid luminance range"));
 				}
-				let mut params = data.params.lock().unwrap();
-				if params.luminances.replace((min_lum, max_lum, reference_lum)).is_some() {
-					_resource.post_error(
-						wp_image_description_creator_params_v1::Error::AlreadySet,
-						"Luminances already set",
-					);
-				}
+				set_once(
+					&mut self.luminances,
+					(min_lum, max_lum, reference_lum),
+					"Luminances already set",
+				)
 			},
-			wp_image_description_creator_params_v1::Request::SetTfPower { .. }
-			| wp_image_description_creator_params_v1::Request::SetPrimaries { .. } => {
-				_resource.post_error(
-					wp_image_description_creator_params_v1::Error::UnsupportedFeature,
-					"Only advertised named encodings are supported",
-				);
-			},
+			ParamsRequest::SetTfPower { .. } | ParamsRequest::SetPrimaries { .. } => Err((
+				ParamsError::UnsupportedFeature,
+				"Only advertised named encodings are supported",
+			)),
+			_ => Ok(()),
+		}
+	}
 
-			_ => {},
+	/// The description the parameters ask for, once they are complete.
+	fn description(&self) -> Option<ImageDescription> {
+		Some(ImageDescription {
+			transfer_function: self.transfer_function?,
+			primaries: self.primaries?,
+			max_cll: self.max_cll,
+			max_fall: self.max_fall,
+			mastering_luminance: self.mastering_luminance,
+			mastering_primaries: self.mastering_primaries,
+			white_point: self.white_point,
+		})
+	}
+}
+
+impl Dispatch<wp_image_description_creator_params_v1::WpImageDescriptionCreatorParamsV1, CreatorParamsUserData>
+	for MoonshineCompositor
+{
+	fn request(
+		_state: &mut Self,
+		_client: &Client,
+		resource: &wp_image_description_creator_params_v1::WpImageDescriptionCreatorParamsV1,
+		request: ParamsRequest,
+		data: &CreatorParamsUserData,
+		_dhandle: &DisplayHandle,
+		data_init: &mut DataInit<'_, Self>,
+	) {
+		let mut params = data.params.lock().unwrap();
+		let ParamsRequest::Create { image_description } = request else {
+			tracing::debug!(?request, "Image description parameter");
+			if let Err((code, message)) = params.apply(request) {
+				resource.post_error(code, message);
+			}
+			return;
+		};
+		let description = params.description();
+		let valid = description.is_some_and(|desc| supported_description(desc, params.luminances));
+		// Initialized even on a protocol error: wayland-server requires object
+		// data before returning from a constructor.
+		let created = data_init.init(
+			image_description,
+			ImageDescriptionUserData {
+				desc: description.unwrap_or_else(ImageDescription::srgb),
+				valid,
+				information_allowed: false,
+			},
+		);
+		if description.is_none() {
+			resource.post_error(
+				ParamsError::IncompleteSet,
+				"Transfer function and primaries are required",
+			);
+		} else if valid {
+			tracing::trace!(?description, "Created parametric image description");
+			send_ready(&created);
+		} else {
+			created.failed(
+				wp_image_description_v1::Cause::Unsupported,
+				"Unsupported color encoding or luminance scale".to_string(),
+			);
 		}
 	}
 }
