@@ -103,6 +103,46 @@ pub struct PersistentState {
 	_writer_lock: Option<Arc<std::fs::File>>,
 }
 
+/// Why the trust state cannot be read or changed. No caller may treat any of
+/// these as "not paired" and continue: authorization is refused instead.
+#[derive(Debug, thiserror::Error)]
+pub enum StateError {
+	#[error("cannot determine the data directory")]
+	NoDirectory,
+	#[error("cannot {action} the state file {}: {source}", path.display())]
+	File {
+		action: &'static str,
+		path: PathBuf,
+		source: std::io::Error,
+	},
+	#[error("cannot acquire the state writer lock (another service may be running): {0}")]
+	Locked(#[from] std::fs::TryLockError),
+	#[error("cannot parse the state file {}: {source}", path.display())]
+	Parse {
+		path: PathBuf,
+		source: Box<toml::de::Error>,
+	},
+	#[error("cannot serialize the state: {0}")]
+	Serialize(#[from] toml::ser::Error),
+	/// An earlier commit failed, so what is on disk is unknown.
+	#[error("authorization is disabled until the server restarts")]
+	Unavailable,
+	#[error("no such paired client")]
+	UnknownClient,
+	#[error("an earlier operation on the state panicked")]
+	Poisoned,
+}
+
+impl StateError {
+	fn file(action: &'static str, path: &std::path::Path, source: std::io::Error) -> Self {
+		Self::File {
+			action,
+			path: path.to_path_buf(),
+			source,
+		}
+	}
+}
+
 impl PersistentState {
 	#[cfg(test)]
 	pub(crate) fn isolated(path: PathBuf) -> Self {
@@ -114,11 +154,11 @@ impl PersistentState {
 		}
 	}
 
-	pub(crate) fn new() -> Result<Self, ()> {
-		let path = state_path().ok_or_else(|| tracing::error!("Failed to get data directory."))?;
+	pub(crate) fn new() -> Result<Self, StateError> {
+		let path = state_path().ok_or(StateError::NoDirectory)?;
 
 		crate::durable::create_directories(crate::durable::directory(&path))
-			.map_err(|e| tracing::error!("Failed to create state directory: {e}"))?;
+			.map_err(|source| StateError::file("create the directory of", &path, source))?;
 		let lock = std::fs::OpenOptions::new()
 			.read(true)
 			.write(true)
@@ -127,28 +167,26 @@ impl PersistentState {
 			.mode(0o600)
 			.custom_flags(libc::O_NOFOLLOW)
 			.open(path.with_extension("lock"))
-			.map_err(|e| tracing::error!("Failed to open state writer lock: {e}"))?;
-		lock.try_lock()
-			.map_err(|e| tracing::error!("Cannot acquire state writer lock (another service may be running): {e}"))?;
+			.map_err(|source| StateError::file("open the lock of", &path, source))?;
+		lock.try_lock()?;
 		let mut state = Self::load(path)?;
 		state._writer_lock = Some(Arc::new(lock));
 		Ok(state)
 	}
 
-	pub(crate) fn load(path: PathBuf) -> Result<Self, ()> {
+	pub(crate) fn load(path: PathBuf) -> Result<Self, StateError> {
 		let exists = match std::fs::symlink_metadata(&path) {
 			Ok(_) => true,
 			Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-			Err(e) => {
-				tracing::error!("Failed to inspect state file: {e}");
-				return Err(());
-			},
+			Err(source) => return Err(StateError::file("inspect", &path, source)),
 		};
 		let data = if exists {
 			let serialized =
-				std::fs::read_to_string(&path).map_err(|e| tracing::error!("Failed to read state file: {e}"))?;
-			let data: StateData = toml::from_str(&serialized)
-				.map_err(|e| tracing::error!("Failed to parse state file at '{}': {e}", path.display()))?;
+				std::fs::read_to_string(&path).map_err(|source| StateError::file("read", &path, source))?;
+			let data: StateData = toml::from_str(&serialized).map_err(|source| StateError::Parse {
+				path: path.clone(),
+				source: Box::new(source),
+			})?;
 
 			tracing::debug!("Successfully loaded state from {:?}", path);
 
@@ -173,33 +211,31 @@ impl PersistentState {
 		&self.path
 	}
 
-	pub fn get_uuid(&self) -> Result<String, ()> {
-		let data = self
-			.data
-			.read()
-			.map_err(|poison| tracing::error!("RwLock poisoned: {poison}"))?;
+	pub fn get_uuid(&self) -> Result<String, StateError> {
+		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
 		Ok(data.unique_id.clone())
 	}
 
-	fn persist(&self, data: &StateData) -> Result<(), ()> {
-		let serialized = toml::to_string_pretty(data).map_err(|e| tracing::error!("Failed to serialize state: {e}"))?;
+	fn persist(&self, data: &StateData) -> Result<(), StateError> {
+		let serialized = toml::to_string_pretty(data)?;
 		crate::durable::replace(&self.path, serialized.as_bytes()).map_err(|e| {
 			// A directory sync failure after rename has an uncertain durable outcome.
 			// Refuse authorization until restart/recovery instead of using stale trust.
 			self.available.store(false, Ordering::Release);
 			tracing::error!("Failed to commit state; authorization disabled until restart: {e}");
+			StateError::file("commit", &self.path, e)
 		})
 	}
 
-	pub(crate) fn save(&self) -> Result<(), ()> {
-		let data = self.data.write().map_err(|_| ())?;
+	pub(crate) fn save(&self) -> Result<(), StateError> {
+		let data = self.data.write().map_err(|_| StateError::Poisoned)?;
 		self.persist(&data)
 	}
 
-	fn transaction(&self, mutate: impl FnOnce(&mut StateData) -> Result<bool, ()>) -> Result<bool, ()> {
-		let mut data = self.data.write().map_err(|_| ())?;
+	fn transaction(&self, mutate: impl FnOnce(&mut StateData) -> Result<bool, StateError>) -> Result<bool, StateError> {
+		let mut data = self.data.write().map_err(|_| StateError::Poisoned)?;
 		if !self.available.load(Ordering::Acquire) {
-			return Err(());
+			return Err(StateError::Unavailable);
 		}
 		let mut next = data.clone();
 		let changed = mutate(&mut next)?;
@@ -211,27 +247,27 @@ impl PersistentState {
 	}
 
 	#[cfg(test)]
-	pub(crate) fn has_client(&self, client: String) -> Result<bool, ()> {
-		let data = self.data.read().map_err(|_| ())?;
+	pub(crate) fn has_client(&self, client: String) -> Result<bool, StateError> {
+		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
 		if !self.available.load(Ordering::Acquire) {
-			return Err(());
+			return Err(StateError::Unavailable);
 		}
 		Ok(data.clients.contains(&client))
 	}
 
-	pub(crate) fn has_paired_cert(&self, fingerprint: String) -> Result<bool, ()> {
-		let data = self.data.read().map_err(|_| ())?;
+	pub(crate) fn has_paired_cert(&self, fingerprint: String) -> Result<bool, StateError> {
+		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
 		if !self.available.load(Ordering::Acquire) {
-			return Err(());
+			return Err(StateError::Unavailable);
 		}
 		Ok(data.paired_certs.contains(&fingerprint))
 	}
 
 	/// The operator-assigned name of a still-trusted certificate, if any.
-	pub(crate) fn paired_client_label(&self, fingerprint: &str) -> Result<Option<String>, ()> {
-		let data = self.data.read().map_err(|_| ())?;
+	pub(crate) fn paired_client_label(&self, fingerprint: &str) -> Result<Option<String>, StateError> {
+		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
 		if !self.available.load(Ordering::Acquire) {
-			return Err(());
+			return Err(StateError::Unavailable);
 		}
 		if !data.paired_certs.contains(fingerprint) {
 			return Ok(None);
@@ -243,13 +279,18 @@ impl PersistentState {
 	}
 
 	#[cfg(test)]
-	pub(crate) fn pair(&self, id: String, fingerprint: String) -> Result<bool, ()> {
+	pub(crate) fn pair(&self, id: String, fingerprint: String) -> Result<bool, StateError> {
 		self.pair_with_label(id, fingerprint, None)
 	}
 
 	/// Trust `fingerprint` for `id`, recording when it was paired and, if
 	/// given, the operator's name for it (an existing name is kept otherwise).
-	pub(crate) fn pair_with_label(&self, id: String, fingerprint: String, label: Option<String>) -> Result<bool, ()> {
+	pub(crate) fn pair_with_label(
+		&self,
+		id: String,
+		fingerprint: String,
+		label: Option<String>,
+	) -> Result<bool, StateError> {
 		let paired_at = std::time::SystemTime::now()
 			.duration_since(std::time::UNIX_EPOCH)
 			.map(|elapsed| elapsed.as_secs())
@@ -269,10 +310,10 @@ impl PersistentState {
 
 	/// Set or clear the operator's name for a paired certificate. Fails for
 	/// an unknown certificate.
-	pub(crate) fn set_label(&self, fingerprint: &str, label: Option<String>) -> Result<bool, ()> {
+	pub(crate) fn set_label(&self, fingerprint: &str, label: Option<String>) -> Result<bool, StateError> {
 		self.transaction(|data| {
 			if !data.paired_certs.contains(fingerprint) {
-				return Err(());
+				return Err(StateError::UnknownClient);
 			}
 			let metadata = data.client_metadata.entry(fingerprint.to_string()).or_default();
 			let changed = metadata.label != label;
@@ -286,8 +327,8 @@ impl PersistentState {
 
 	/// Paired certificates (sorted by fingerprint) and the legacy client IDs
 	/// that have no known certificate association.
-	pub(crate) fn paired_credentials(&self) -> Result<(Vec<PairedCredential>, Vec<String>), ()> {
-		let data = self.data.read().map_err(|_| ())?;
+	pub(crate) fn paired_credentials(&self) -> Result<(Vec<PairedCredential>, Vec<String>), StateError> {
+		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
 		let mut credentials: Vec<_> = data
 			.paired_certs
 			.iter()
@@ -321,16 +362,17 @@ impl PersistentState {
 
 	/// Revoke a credential and every known alias for it. Legacy IDs are retained
 	/// when their certificate association is unknown, but cannot authorize TLS.
-	pub(crate) fn revoke(&self, id: Option<&str>, fingerprint: Option<&str>) -> Result<bool, ()> {
+	pub(crate) fn revoke(&self, id: Option<&str>, fingerprint: Option<&str>) -> Result<bool, StateError> {
 		self.transaction(|data| {
 			let targets = if let Some(fp) = fingerprint {
 				HashSet::from([fp.to_string()])
 			} else if let Some(id) = id {
 				data.client_certs.get(id).cloned().ok_or_else(|| {
 					tracing::warn!("Client has no known certificate association; revoke by fingerprint");
+					StateError::UnknownClient
 				})?
 			} else {
-				return Err(());
+				return Err(StateError::UnknownClient);
 			};
 			let mut changed = false;
 			for fp in &targets {
@@ -351,7 +393,7 @@ impl PersistentState {
 	}
 
 	#[cfg(test)]
-	pub(crate) fn add_paired_cert(&self, fingerprint: String) -> Result<bool, ()> {
+	pub(crate) fn add_paired_cert(&self, fingerprint: String) -> Result<bool, StateError> {
 		self.transaction(|data| Ok(data.paired_certs.insert(fingerprint)))
 	}
 }

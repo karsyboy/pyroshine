@@ -4,6 +4,7 @@ use crate::ShutdownReason;
 use crate::session::SessionContext;
 use crate::session::SessionKeyData;
 use crate::session::authorization::StreamAuthorization;
+use crate::session::error::SessionManagerError;
 use crate::session::keys::RtspKeyError;
 use crate::session::status::ManagerStatus;
 use async_shutdown::ShutdownManager;
@@ -29,10 +30,10 @@ pub(crate) struct SessionCore<B: SessionBackend> {
 }
 
 impl<B: SessionBackend> SessionCore<B> {
-	pub(crate) fn new(backend: B, shutdown: ShutdownManager<ShutdownReason>) -> Result<Self, ()> {
-		let delay = shutdown.delay_shutdown_token().map_err(|e| {
-			tracing::error!("Failed to create delay shutdown token: {e:?}");
-		})?;
+	pub(crate) fn new(backend: B, shutdown: ShutdownManager<ShutdownReason>) -> Result<Self, SessionManagerError> {
+		let delay = shutdown
+			.delay_shutdown_token()
+			.map_err(|_| SessionManagerError::ShuttingDown)?;
 		let trigger = shutdown.trigger_shutdown_token(ShutdownReason::SessionManagerShutdown);
 		let core = Self {
 			inner: Arc::new(Mutex::new(SessionManagerInner::new())),
@@ -44,8 +45,7 @@ impl<B: SessionBackend> SessionCore<B> {
 		// Global shutdown owner: tear the session down (application included)
 		// before releasing the service's shutdown, within the session deadline.
 		let supervisor = core.clone();
-		let runtime = tokio::runtime::Handle::try_current()
-			.map_err(|e| tracing::error!("Session manager requires a Tokio runtime: {e}"))?;
+		let runtime = tokio::runtime::Handle::try_current().map_err(|_| SessionManagerError::NoRuntime)?;
 		runtime.spawn(async move {
 			// If this task ends for any other reason, stop the service.
 			let _trigger = trigger;

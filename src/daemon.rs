@@ -5,9 +5,13 @@ use std::path::PathBuf;
 use async_shutdown::ShutdownManager;
 use moonshine_core::ShutdownReason;
 use moonshine_core::app_scanner::{self, Library};
+use moonshine_core::clients::StateError;
 use moonshine_core::config::{Config, ConfigError, RuntimeConfig};
 use moonshine_core::healthcheck;
 use moonshine_core::management::ServerFacts;
+use moonshine_core::session::error::SessionManagerError;
+use moonshine_core::tls::TlsError;
+use moonshine_core::webserver::WebserverError;
 
 use crate::services::Services;
 use crate::{probe, restart, shutdown};
@@ -30,10 +34,16 @@ pub enum StartupError {
 		 start. Update GPU drivers to the latest version."
 	)]
 	NoDmaBuf,
+	#[error(transparent)]
+	Identity(#[from] TlsError),
+	#[error(transparent)]
+	State(#[from] StateError),
+	#[error("cannot start the web server: {0}")]
+	Webserver(#[from] WebserverError),
 	#[error("cannot handle termination signals: {0}")]
 	Signals(std::io::Error),
-	#[error("the {0} could not be started")]
-	Service(&'static str),
+	#[error(transparent)]
+	Sessions(#[from] SessionManagerError),
 	#[error("a startup task failed: {0}")]
 	Task(#[from] tokio::task::JoinError),
 }

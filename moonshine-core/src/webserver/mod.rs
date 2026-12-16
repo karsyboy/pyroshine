@@ -1,3 +1,4 @@
+use crate::tls::TlsError;
 use std::{convert::Infallible, net::SocketAddr};
 
 use async_shutdown::ShutdownManager;
@@ -70,6 +71,15 @@ pub struct Webserver {
 	limits: WebLimits,
 }
 
+/// Why the GameStream web server did not start.
+#[derive(Debug, thiserror::Error)]
+pub enum WebserverError {
+	#[error("cannot resolve the listen address {0}")]
+	Address(String),
+	#[error(transparent)]
+	Tls(#[from] TlsError),
+}
+
 /// The identity this host presents to GameStream clients.
 pub struct HostIdentity {
 	pub unique_id: String,
@@ -78,7 +88,6 @@ pub struct HostIdentity {
 }
 
 impl Webserver {
-	#[allow(clippy::result_unit_err)]
 	pub fn new(
 		runtime: &RuntimeConfig,
 		identity: HostIdentity,
@@ -86,7 +95,7 @@ impl Webserver {
 		client_manager: ClientManager,
 		session_manager: SessionManager,
 		shutdown: ShutdownManager<ShutdownReason>,
-	) -> Result<Self, ()> {
+	) -> Result<Self, WebserverError> {
 		let settings = &runtime.settings;
 		let address = &settings.address;
 		let server = Self {

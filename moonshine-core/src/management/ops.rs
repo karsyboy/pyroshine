@@ -10,6 +10,7 @@
 //! runs there).
 
 use crate::session::ids::SessionEpoch;
+use crate::state::StateError;
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
 	ClientsSnapshot, ConfigDocument, ConfigSaved, ConfigSchema, HealthReport, LibrarySnapshot, PairingSnapshot,
@@ -154,7 +155,7 @@ impl Management {
 
 	pub(crate) fn op_clients(&self) -> Result<ClientsSnapshot, ManagementError> {
 		self.clients_snapshot()
-			.map_err(|()| ManagementError::Failed("Pairing state is unavailable; see the Pyroshine log.".into()))
+			.map_err(|error| ManagementError::Failed(format!("Pairing state is unavailable: {error}.")))
 	}
 
 	/// Revoke one certificate through the canonical revocation, which also
@@ -185,7 +186,10 @@ impl Management {
 		self.clients
 			.set_client_label(&fingerprint, label)
 			.map(|_| ())
-			.map_err(|()| ManagementError::NotFound("This client is not paired.".into()))
+			.map_err(|error| match error {
+				StateError::UnknownClient => ManagementError::NotFound("This client is not paired.".into()),
+				error => ManagementError::Failed(format!("The client could not be renamed: {error}.")),
+			})
 	}
 
 	pub(crate) fn op_config(&self) -> Result<ConfigDocument, ManagementError> {

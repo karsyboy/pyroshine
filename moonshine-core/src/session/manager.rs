@@ -17,7 +17,7 @@
 //! transition id are still current and the session is not stopping. See
 //! `docs/ARCHITECTURE.md` ("Session ownership and shutdown").
 
-use crate::session::error::SessionError;
+use crate::session::error::{SessionError, SessionManagerError};
 use crate::session::ids::SessionEpoch;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -189,7 +189,10 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
-	pub fn new(config: SessionManagerConfig, shutdown: ShutdownManager<ShutdownReason>) -> Result<Self, ()> {
+	pub fn new(
+		config: SessionManagerConfig,
+		shutdown: ShutdownManager<ShutdownReason>,
+	) -> Result<Self, SessionManagerError> {
 		let stats_tx = broadcast::channel(256).0;
 		let counters = Arc::new(crate::session::stream::counters::StreamCounters::default());
 		let presence_tx = Arc::new(watch::channel(ClientPresence::default()).0);

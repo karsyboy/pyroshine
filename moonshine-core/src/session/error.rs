@@ -38,6 +38,15 @@ impl std::fmt::Display for Worker {
 	}
 }
 
+/// Why the session manager could not be created.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SessionManagerError {
+	#[error("the service is already shutting down")]
+	ShuttingDown,
+	#[error("the session manager needs a Tokio runtime")]
+	NoRuntime,
+}
+
 /// Why the session manager did not carry out a request.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SessionError {

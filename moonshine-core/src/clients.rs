@@ -26,6 +26,7 @@ use tokio::time::Instant;
 use x509_parser::prelude::*;
 
 use crate::session::manager::SessionManager;
+pub use crate::state::StateError;
 use crate::state::{PairedCredential, PersistentState};
 
 /// Bound retained certificates, challenge state and human approvals.
@@ -220,7 +221,7 @@ impl ClientManager {
 		}
 	}
 
-	pub fn new(server_cert_pem: String, server_private_key_pem: String) -> Result<Self, ()> {
+	pub fn new(server_cert_pem: String, server_private_key_pem: String) -> Result<Self, StateError> {
 		Ok(Self {
 			pending_clients: Arc::new(RwLock::new(BTreeMap::new())),
 			cleanup_started: Default::default(),
@@ -288,7 +289,7 @@ impl ClientManager {
 	}
 
 	/// Paired certificates and legacy client IDs without a known certificate.
-	pub(crate) fn paired_clients(&self) -> Result<(Vec<PairedClientView>, Vec<String>), ()> {
+	pub(crate) fn paired_clients(&self) -> Result<(Vec<PairedClientView>, Vec<String>), StateError> {
 		let (credentials, legacy) = self.state.paired_credentials()?;
 		let seen = self.last_seen.lock().map(|seen| seen.clone()).unwrap_or_default();
 		let clients = credentials
@@ -302,7 +303,7 @@ impl ClientManager {
 	}
 
 	/// Name (or with `None`, unname) a paired certificate.
-	pub(crate) fn set_client_label(&self, fingerprint: &str, label: Option<String>) -> Result<bool, ()> {
+	pub(crate) fn set_client_label(&self, fingerprint: &str, label: Option<String>) -> Result<bool, StateError> {
 		let changed = self.state.set_label(fingerprint, label)?;
 		if changed {
 			self.emit(PairingEvent::TrustChanged);
@@ -338,11 +339,11 @@ impl ClientManager {
 	}
 
 	#[cfg(test)]
-	pub(crate) fn is_paired(&self, id: String) -> Result<bool, ()> {
+	pub(crate) fn is_paired(&self, id: String) -> Result<bool, StateError> {
 		self.state.has_client(id)
 	}
 
-	pub(crate) fn is_cert_paired(&self, fingerprint: &str) -> Result<bool, ()> {
+	pub(crate) fn is_cert_paired(&self, fingerprint: &str) -> Result<bool, StateError> {
 		self.state.has_paired_cert(fingerprint.to_string())
 	}
 
@@ -453,10 +454,10 @@ impl ClientManager {
 		})
 	}
 
-	pub(crate) fn revoke(&self, id: Option<&str>, fingerprint: Option<&str>) -> Result<bool, ()> {
+	pub(crate) fn revoke(&self, id: Option<&str>, fingerprint: Option<&str>) -> Result<bool, StateError> {
 		// Serializes against completion: an already-approved transaction cannot
 		// restore the credential just revoked. New requests need new approval.
-		let mut inner = self.pending_clients.write().map_err(|_| ())?;
+		let mut inner = self.pending_clients.write().map_err(|_| StateError::Poisoned)?;
 		let changed = self.state.revoke(id, fingerprint)?;
 		if changed {
 			Self::clear_pending(&mut inner, &self.events);
@@ -702,6 +703,7 @@ impl ClientManager {
 			.and_then(|fingerprint| {
 				self.state
 					.pair_with_label(id.to_string(), fingerprint, client.label.clone())
+					.map_err(|error| tracing::error!(%error, "Cannot record the paired client"))
 			});
 		match result {
 			Ok(_) => {

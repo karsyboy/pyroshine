@@ -473,7 +473,7 @@ fn session_manager(
 		},
 		shutdown.clone(),
 	)
-	.map_err(|()| boxed_error("Failed to create session manager"))
+	.map_err(|error| boxed_error(error.to_string()))
 	.inspect(|_| tracing::info!(command = ?args.command, "Session manager ready for cycles"))
 }
 

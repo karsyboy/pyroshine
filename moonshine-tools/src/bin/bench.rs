@@ -1248,7 +1248,7 @@ async fn run_benchmark(
 		},
 		shutdown.clone(),
 	)
-	.map_err(|_| boxed_error("Failed to create session manager"))?;
+	.map_err(|error| boxed_error(error.to_string()))?;
 
 	let mut stats_rx = session_manager.bench_stats_receiver();
 

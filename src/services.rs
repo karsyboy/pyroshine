@@ -34,14 +34,10 @@ impl Services {
 		shutdown: ShutdownManager<ShutdownReason>,
 	) -> Result<Self, StartupError> {
 		let settings = &runtime.settings;
-		// Each service logs why it could not start.
-		let failed = |service: &'static str| move |()| StartupError::Service(service);
-		let (certificate, private_key) =
-			moonshine_core::tls::load_or_create_certificate(settings).map_err(failed("TLS identity"))?;
+		let (certificate, private_key) = moonshine_core::tls::load_or_create_certificate(settings)?;
 
-		let session_manager =
-			SessionManager::new(runtime.into(), shutdown.clone()).map_err(failed("session manager"))?;
-		let client_manager = ClientManager::new(certificate.clone(), private_key).map_err(failed("client manager"))?;
+		let session_manager = SessionManager::new(runtime.into(), shutdown.clone())?;
+		let client_manager = ClientManager::new(certificate.clone(), private_key)?;
 		// Optional: without a management bus name the server runs unchanged.
 		let management = ManagementService::spawn(
 			facts,
@@ -57,11 +53,7 @@ impl Services {
 			.tray
 			.then(|| tray::Launcher::spawn(management.tray_requests()));
 		let rtsp_server = RtspServer::new(runtime, session_manager.clone(), shutdown.clone());
-		let unique_id = client_manager
-			.persistent_state()
-			.get_uuid()
-			.map_err(failed("client manager"))?
-			.to_string();
+		let unique_id = client_manager.persistent_state().get_uuid()?;
 		let webserver = Webserver::new(
 			runtime,
 			HostIdentity { unique_id, certificate },
@@ -69,8 +61,7 @@ impl Services {
 			client_manager.clone(),
 			session_manager.clone(),
 			shutdown,
-		)
-		.map_err(failed("web server"))?;
+		)?;
 
 		Ok(Self {
 			_tray: tray,

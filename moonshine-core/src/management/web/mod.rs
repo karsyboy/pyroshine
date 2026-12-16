@@ -194,8 +194,8 @@ impl WebServer {
 			};
 			match TlsAcceptor::for_browsers(expand(certificate), expand(private_key)) {
 				Ok(acceptor) => Some(Arc::new(acceptor)),
-				Err(()) => {
-					tracing::error!("Web management interface not started: its TLS certificate cannot be loaded");
+				Err(error) => {
+					tracing::error!(%error, "Web management interface not started: its TLS certificate cannot be loaded");
 					return None;
 				},
 			}

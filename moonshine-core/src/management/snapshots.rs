@@ -14,6 +14,7 @@ use crate::session::stream::video::{
 	ColorPrimaries, ColorRange, EncoderBackend, MatrixCoefficients, NegotiatedVideoFormat, TransferFunction,
 	VideoCodec, VideoStreamConfig,
 };
+use crate::state::StateError;
 use moonshine_management::dto::{
 	self, ApplicationSummary, AudioDetails, ClientsSnapshot, EncoderDetails, LastStop, PairedClient, PairingSnapshot,
 	PendingPairing, RequestedMode, SessionDetails, SessionPhase, SessionSnapshot, TransportDetails, VideoDetails,
@@ -84,7 +85,7 @@ impl Management {
 			.and_then(|client| client.label)
 	}
 
-	pub(super) fn clients_snapshot(&self) -> Result<ClientsSnapshot, ()> {
+	pub(super) fn clients_snapshot(&self) -> Result<ClientsSnapshot, StateError> {
 		let (clients, legacy_client_ids) = self.clients.paired_clients()?;
 		Ok(ClientsSnapshot {
 			clients: clients

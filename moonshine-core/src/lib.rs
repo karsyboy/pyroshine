@@ -1,6 +1,3 @@
-// TODO: Remove this when a proper error type is implemented for all functions that return `Result<(), ()>`.
-#![allow(clippy::result_unit_err)]
-
 pub mod app_scanner;
 pub mod calibration;
 pub mod clients;

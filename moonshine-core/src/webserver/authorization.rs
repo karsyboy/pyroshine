@@ -49,7 +49,10 @@ impl Webserver {
 					tracing::warn!("Client certificate not recognized (fingerprint: {fingerprint})");
 					Some(unauthorized("Client certificate is not from a paired client."))
 				},
-				Err(()) => Some(bad_request("Failed to verify client certificate.".to_string())),
+				Err(error) => {
+					tracing::error!(%error, "Cannot verify a client certificate");
+					Some(bad_request("Failed to verify client certificate.".to_string()))
+				},
 			},
 			None => {
 				tracing::warn!("No client certificate provided for protected endpoint.");

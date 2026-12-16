@@ -1,5 +1,6 @@
 //! Listeners and connections of the HTTP and HTTPS servers.
 
+use crate::webserver::WebserverError;
 use crate::{
 	ShutdownReason,
 	ingress::{ActivityIo, ConnectionActivity, Ingress},
@@ -199,12 +200,12 @@ impl Webserver {
 	}
 }
 
-pub(super) fn resolve_listen_address(address: &str, port: u16) -> Result<SocketAddr, ()> {
+pub(super) fn resolve_listen_address(address: &str, port: u16) -> Result<SocketAddr, WebserverError> {
 	(address, port)
 		.to_socket_addrs()
-		.map_err(|e| tracing::error!("Failed to resolve address '{address}' port {port}: {e}"))?
-		.next()
-		.ok_or_else(|| tracing::error!("Failed to resolve address '{address}' port {port}"))
+		.ok()
+		.and_then(|mut addresses| addresses.next())
+		.ok_or_else(|| WebserverError::Address(format!("{address}:{port}")))
 }
 
 /// Address of the loopback listener for operator revocation, needed only when
