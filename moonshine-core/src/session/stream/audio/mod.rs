@@ -1,3 +1,4 @@
+use crate::session::error::{StreamError, Worker};
 use crate::session::ids::AuthorizationGeneration;
 use std::collections::VecDeque;
 use std::os::unix::net::UnixListener;
@@ -676,6 +677,8 @@ pub(crate) enum AudioPacketMessage {
 	},
 }
 
+const STOPPED: StreamError = StreamError::WorkerStopped(Worker::Audio);
+
 impl AudioStartHandle {
 	/// Signal the encoder and packet handler to begin processing.
 	/// Idempotent: a duplicate `StartB` has no further effect.
@@ -690,13 +693,13 @@ impl AudioStartHandle {
 		self.start.clone()
 	}
 
-	pub async fn pause_for_reconfigure(&self) -> Result<(), ()> {
+	pub async fn pause_for_reconfigure(&self) -> Result<(), StreamError> {
 		let (ready, waiting) = tokio::sync::oneshot::channel();
 		self.packet_tx
 			.send(AudioPacketMessage::Pause(ready))
 			.await
-			.map_err(|_| ())?;
-		waiting.await.map_err(|_| ())
+			.map_err(|_| STOPPED)?;
+		waiting.await.map_err(|_| STOPPED)
 	}
 
 	/// Reconfigure capture and encoding for the epoch of `generation`, using
@@ -709,7 +712,7 @@ impl AudioStartHandle {
 		reconfigure_capture: bool,
 		generation: AuthorizationGeneration,
 		keys: crate::session::keys::ActiveKeys,
-	) -> Result<(), ()> {
+	) -> Result<(), StreamError> {
 		{
 			let (pulse_applied, pulse_waiting) = tokio::sync::oneshot::channel();
 			self.pulse_reconfigure_tx
@@ -720,11 +723,11 @@ impl AudioStartHandle {
 					packet_duration_ms: context.packet_duration_ms,
 					applied: pulse_applied,
 				})
-				.map_err(|_| ())?;
-			pulse_waiting
-				.await
-				.map_err(|_| ())?
-				.map_err(|error| tracing::warn!(%error, "PulseAudio capture reconfiguration failed"))?;
+				.map_err(|_| STOPPED)?;
+			pulse_waiting.await.map_err(|_| STOPPED)?.map_err(|error| {
+				tracing::warn!(%error, "PulseAudio capture reconfiguration failed");
+				StreamError::Start(Worker::Audio)
+			})?;
 		}
 
 		let (applied, waiting) = tokio::sync::oneshot::channel();
@@ -735,8 +738,13 @@ impl AudioStartHandle {
 				context,
 				applied,
 			})
-			.map_err(|_| ())?;
-		waiting.await.map_err(|_| ())?
+			.map_err(|_| STOPPED)?;
+		match waiting.await {
+			Ok(Ok(())) => Ok(()),
+			// The encoder logged why it refused the new context.
+			Ok(Err(())) => Err(StreamError::Start(Worker::Audio)),
+			Err(_) => Err(STOPPED),
+		}
 	}
 }
 

@@ -11,7 +11,7 @@ use hyper::{
 use network_interface::NetworkInterfaceConfig;
 use std::net::{IpAddr, SocketAddr};
 
-use super::responses::{bad_request, escape_xml};
+use super::responses::escape_xml;
 use super::{Webserver, bandwidth};
 
 // The negative fourth value is to indicate that we are following the protocol introduced with Sunshine.
@@ -37,14 +37,7 @@ impl Webserver {
 		https: bool,
 		peer_cert_fingerprint: Option<&String>,
 	) -> Response<Full<Bytes>> {
-		let session_context = match self.session_manager.get_session_context().await {
-			Ok(session_context) => session_context,
-			Err(()) => {
-				let message = "Failed to get session context".to_string();
-				tracing::warn!("{message}");
-				return bad_request(message);
-			},
-		};
+		let session_context = self.session_manager.get_session_context().await;
 
 		// Seems we should only say we paired when using HTTPS.
 

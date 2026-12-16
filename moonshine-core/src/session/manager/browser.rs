@@ -104,7 +104,7 @@ impl SessionManager {
 						peer,
 					)
 					.await
-					.map_err(|()| "The session could not be resumed.".to_string())?;
+					.map_err(|error| format!("The session could not be resumed: {error}."))?;
 			},
 			LifecycleStatus::Live(_) => {
 				return Err("A device is starting or changing the stream. Try again in a moment.".to_string());

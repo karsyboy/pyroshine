@@ -1295,7 +1295,7 @@ async fn run_benchmark(
 	tracing::info!("Launching session (compositor + app)...");
 	if let Err(err) = session_manager.launch_session().await {
 		let _ = session_manager.stop_session().await;
-		return Err(boxed_error(format!("Failed to launch session: {err:?}")));
+		return Err(boxed_error(format!("Failed to launch session: {err}")));
 	}
 
 	if let Some(delay) = args.test_pads {
@@ -1372,13 +1372,13 @@ async fn run_benchmark(
 		.await
 	{
 		let _ = session_manager.stop_session().await;
-		return Err(boxed_error(format!("Failed to set stream context: {err:?}")));
+		return Err(boxed_error(format!("Failed to set stream context: {err}")));
 	}
 
 	tracing::info!("Starting session streams...");
 	if let Err(err) = session_manager.start_session(&grant).await {
 		let _ = session_manager.stop_session().await;
-		return Err(boxed_error(format!("Failed to start session: {err:?}")));
+		return Err(boxed_error(format!("Failed to start session: {err}")));
 	}
 
 	tracing::info!("Triggering video and audio pipelines...");

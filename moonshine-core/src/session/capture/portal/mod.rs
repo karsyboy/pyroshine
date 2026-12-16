@@ -34,6 +34,7 @@ use self::stream::{CaptureStream, StreamFormat};
 use super::admission::{CaptureReceiver, CaptureSender, capture_channel};
 use super::input::CaptureInputEvent;
 use super::{CaptureBackend, CaptureCapabilities, CaptureEndpoints, OutputMode};
+use crate::session::error::StreamError;
 use crate::session::failure::{SessionFailure, StopCause, StopCauseSlot};
 use crate::session::manager::SessionShutdownReason;
 
@@ -317,7 +318,7 @@ impl LaunchedPortal {
 	/// Reconfigure the owned native output, never simulate a mode with scaling.
 	/// The managed output is always SDR, so a request for HDR yields SDR (the
 	/// returned effective state) rather than failing the stream.
-	pub(crate) async fn reconfigure(&mut self, mode: OutputMode) -> Result<bool, ()> {
+	pub(crate) async fn reconfigure(&mut self, mode: OutputMode) -> Result<bool, StreamError> {
 		let mode = crate::desktop::Mode {
 			width: mode.width,
 			height: mode.height,
@@ -327,11 +328,15 @@ impl LaunchedPortal {
 			return Ok(false);
 		}
 		let (done, waiting) = tokio::sync::oneshot::channel();
-		self.live.changes.send(ModeChange { mode, done }).map_err(|_| ())?;
-		tokio::time::timeout(Duration::from_secs(20), waiting)
-			.await
-			.map_err(|_| ())?
-			.map_err(|_| ())?
+		self.live
+			.changes
+			.send(ModeChange { mode, done })
+			.map_err(|_| StreamError::OutputMode)?;
+		match tokio::time::timeout(Duration::from_secs(20), waiting).await {
+			Ok(Ok(Ok(hdr))) => Ok(hdr),
+			// Refused, abandoned or not answered in time.
+			_ => Err(StreamError::OutputMode),
+		}
 	}
 }
 

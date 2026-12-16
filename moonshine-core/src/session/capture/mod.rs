@@ -46,6 +46,7 @@ use smithay::backend::allocator::Fourcc;
 use crate::session::SessionContext;
 use crate::session::capture::input::CaptureInputEvent;
 use crate::session::compositor::{Compositor, CompositorConfig, LaunchedCompositor};
+use crate::session::error::StreamError;
 use crate::session::failure::{SessionFailure, StopCauseSlot};
 use crate::session::lifecycle::WorkerGuard;
 use crate::session::manager::SessionShutdownReason;
@@ -310,7 +311,7 @@ impl LiveCapture {
 
 	/// Apply `mode` to the live output and return the effective HDR state.
 	/// The caller refuses the stream when that differs from the negotiated one.
-	pub(crate) async fn reconfigure(&mut self, mode: OutputMode) -> Result<bool, ()> {
+	pub(crate) async fn reconfigure(&mut self, mode: OutputMode) -> Result<bool, StreamError> {
 		match self {
 			Self::Isolated(compositor) => compositor.reconfigure(mode).await,
 			Self::Desktop(desktop) => desktop.reconfigure(mode).await,

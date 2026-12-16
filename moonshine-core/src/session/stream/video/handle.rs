@@ -1,5 +1,6 @@
 //! Commands to a running video stream.
 
+use crate::session::error::{StreamError, Worker};
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::StartLatch;
 use crate::session::stream::MediaDemand;
@@ -11,6 +12,8 @@ use super::transport::fec::FrameFecStatus;
 use super::context::VideoStreamContext;
 use super::transport::VideoPacketMessage;
 use super::{pipeline, rate};
+
+const STOPPED: StreamError = StreamError::WorkerStopped(Worker::Video);
 
 /// Handle returned by `VideoStream::start` that gates the pipeline and packet handler.
 ///
@@ -75,17 +78,20 @@ impl VideoStreamHandle {
 	/// Moonlight session expects frame numbers to start at 1; without a reset it counts
 	/// the jump as massive frame loss and reports a poor connection. This also forces an
 	/// IDR so the resumed client has a decodable starting frame.
-	pub async fn request_reset(&self, generation: AuthorizationGeneration) -> Result<(), ()> {
+	pub async fn request_reset(&self, generation: AuthorizationGeneration) -> Result<(), StreamError> {
 		let (applied, waiting) = tokio::sync::oneshot::channel();
 		self.reset_tx
 			.send(pipeline::EpochActivation { generation, applied })
-			.map_err(|_| ())?;
+			.map_err(|_| STOPPED)?;
 		self.demand.wake();
-		waiting.await.map_err(|_| ())?
+		match waiting.await {
+			Ok(Ok(())) => Ok(()),
+			Ok(Err(())) | Err(_) => Err(STOPPED),
+		}
 	}
 
 	/// Stop delivering packets until the encoder activates the next client epoch.
-	pub async fn pause_for_reconfigure(&self) -> Result<(), ()> {
+	pub async fn pause_for_reconfigure(&self) -> Result<(), StreamError> {
 		// Interrupt socket waits before ordering the pause barrier behind old work.
 		self.pause_tx
 			.send_modify(|generation| *generation = generation.wrapping_add(1));
@@ -93,8 +99,8 @@ impl VideoStreamHandle {
 		self.packet_tx
 			.send(VideoPacketMessage::Pause(ready))
 			.await
-			.map_err(|_| ())?;
-		waiting.await.map_err(|_| ())
+			.map_err(|_| STOPPED)?;
+		waiting.await.map_err(|_| STOPPED)
 	}
 
 	/// Replace the encoder/packetizer epoch and wait until it is ready.
@@ -102,7 +108,7 @@ impl VideoStreamHandle {
 		&self,
 		context: VideoStreamContext,
 		generation: AuthorizationGeneration,
-	) -> Result<(), ()> {
+	) -> Result<(), StreamError> {
 		let (applied, waiting) = tokio::sync::oneshot::channel();
 		self.reconfigure_tx
 			.send(VideoReconfigureCommand {
@@ -110,9 +116,12 @@ impl VideoStreamHandle {
 				generation,
 				applied,
 			})
-			.map_err(|_| ())?;
+			.map_err(|_| STOPPED)?;
 		self.demand.wake();
-		waiting.await.map_err(|_| ())?
+		match waiting.await {
+			Ok(Ok(())) => Ok(()),
+			Ok(Err(())) | Err(_) => Err(STOPPED),
+		}
 	}
 
 	/// The stream's event counts, for management telemetry.

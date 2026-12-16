@@ -71,7 +71,7 @@ impl Management {
 		self.sessions
 			.stop_session()
 			.await
-			.map_err(|()| ManagementError::Failed("The session did not stop cleanly; see the Pyroshine log.".into()))
+			.map_err(|_| ManagementError::Failed("The session did not stop cleanly; see the Pyroshine log.".into()))
 	}
 
 	/// Restart the server: the normal shutdown (a session ends through its

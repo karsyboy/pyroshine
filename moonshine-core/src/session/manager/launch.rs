@@ -103,7 +103,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			}));
 			let ticket = guard
 				.begin_transition(TransitionKind::Initialize)
-				.map_err(|()| SessionFailure::busy("The new session could not be started."))?;
+				.map_err(|_| SessionFailure::busy("The new session could not be started."))?;
 			self.spawn_watchdog(epoch, stop);
 			break (ticket, tx, foreground_tx, cause);
 		};
@@ -188,7 +188,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			}
 			let ticket = guard
 				.begin_transition(TransitionKind::Launch)
-				.map_err(|()| SessionFailure::busy("The session could not be launched."))?;
+				.map_err(|_| SessionFailure::busy("The session could not be launched."))?;
 			let live = guard.live().expect("checked above");
 			// Recorded before anything can create the unit. Desktop Mode
 			// launches no application, so its teardown stops no unit.

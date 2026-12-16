@@ -481,15 +481,14 @@ impl RtspServer {
 		let client_features: u32 = get_optional_sdp_attribute(&sdp_session, "x-ml-general.featureFlags").unwrap_or(0);
 		let session_id_v1 = client_features & ML_FF_SESSION_ID_V1 != 0;
 
-		if self
+		if let Err(error) = self
 			.session_manager
 			.set_stream_context(grant, video_stream_context, audio_stream_context, session_id_v1)
 			.await
-			.is_err()
 		{
 			self.report_rejection(
 				"stream_negotiation_failed",
-				"Pyroshine could not apply the client's stream settings to the session.",
+				format!("Pyroshine could not apply the client's stream settings to the session: {error}."),
 				SEE_SERVICE_LOG,
 			);
 			return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::InternalServerError);
@@ -501,7 +500,6 @@ impl RtspServer {
 	}
 }
 
-/// A 400 response whose body tells the client which value was rejected.
 /// A requested format for the operator, for example "HEVC 4:4:4 10-bit HDR".
 fn requested_profile(format: crate::session::stream::video::NegotiatedVideoFormat) -> String {
 	format!(

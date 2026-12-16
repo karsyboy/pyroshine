@@ -2,6 +2,7 @@
 
 use crate::ShutdownReason;
 use crate::sandbox::StopError;
+use crate::session::error::SessionError;
 use crate::session::ids::SessionEpoch;
 use crate::session::status::{StopRecord, TeardownFailure};
 use async_shutdown::ShutdownManager;
@@ -40,10 +41,10 @@ enum TeardownStatus {
 pub(super) struct TeardownWaiter(watch::Receiver<TeardownStatus>);
 
 impl TeardownWaiter {
-	pub(super) async fn wait(mut self) -> Result<(), ()> {
+	pub(super) async fn wait(mut self) -> Result<(), SessionError> {
 		match self.0.wait_for(|status| *status != TeardownStatus::Running).await {
 			Ok(status) if *status == TeardownStatus::Completed => Ok(()),
-			_ => Err(()),
+			_ => Err(SessionError::Teardown),
 		}
 	}
 }
@@ -264,7 +265,7 @@ impl<B: SessionBackend> SessionCore<B> {
 	}
 
 	/// Stop the session (if any) and wait until its teardown has completed.
-	pub(super) async fn stop(&self, reason: SessionShutdownReason) -> Result<(), ()> {
+	pub(super) async fn stop(&self, reason: SessionShutdownReason) -> Result<(), SessionError> {
 		let waiter = {
 			let mut guard = self.lock().await;
 			self.begin_teardown(&mut guard, None, reason)
@@ -277,13 +278,13 @@ impl<B: SessionBackend> SessionCore<B> {
 
 	/// Stop the session and return to `Idle`. Returns only after every owned
 	/// worker, socket and the application unit have been released.
-	pub(crate) async fn stop_session(&self) -> Result<(), ()> {
+	pub(crate) async fn stop_session(&self) -> Result<(), SessionError> {
 		self.stop(SessionShutdownReason::UserStopped).await
 	}
 
 	/// Compare and stop under the lifecycle lock. An integration's stale End
 	/// Game action cannot tear down a different application that replaced it.
-	pub(crate) async fn stop_session_if_application(&self, expected_id: i32) -> Result<bool, ()> {
+	pub(crate) async fn stop_session_if_application(&self, expected_id: i32) -> Result<bool, SessionError> {
 		let waiter = {
 			let mut guard = self.lock().await;
 			if !matches!(&guard.lifecycle, Lifecycle::Live(live) if live.record.context.application_id == expected_id) {
@@ -298,7 +299,7 @@ impl<B: SessionBackend> SessionCore<B> {
 	}
 
 	/// An asynchronous desktop restore must not stop a replacement Game Mode.
-	pub(crate) async fn stop_desktop_if_epoch(&self, epoch: SessionEpoch) -> Result<(), ()> {
+	pub(crate) async fn stop_desktop_if_epoch(&self, epoch: SessionEpoch) -> Result<(), SessionError> {
 		let waiter = {
 			let mut guard = self.lock().await;
 			if !matches!(&guard.lifecycle, Lifecycle::Live(live)

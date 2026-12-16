@@ -1,6 +1,7 @@
 //! OPTIONS, DESCRIBE, SETUP and PLAY.
 
 use crate::session::authorization::{MediaStream, StreamAuthorization};
+use crate::session::error::{SessionError, StreamError};
 use crate::session::failure::SEE_SERVICE_LOG;
 use rtsp_types::headers;
 use rtsp_types::headers::Transport;
@@ -133,14 +134,17 @@ impl RtspServer {
 		cseq: i32,
 		grant: &StreamAuthorization,
 	) -> rtsp_types::Response<Vec<u8>> {
-		if self.session_manager.start_session(grant).await.is_err() {
+		if let Err(error) = self.session_manager.start_session(grant).await {
+			let hint = match error {
+				SessionError::Stream(StreamError::HdrMode) => {
+					format!("Turn HDR off in the client, or see HDR on the Diagnostics page. {SEE_SERVICE_LOG}")
+				},
+				_ => SEE_SERVICE_LOG.to_string(),
+			};
 			self.report_rejection(
 				"stream_start_failed",
-				"The stream could not start after the client's settings were accepted.",
-				format!(
-					"A common cause is HDR requested while the host cannot present HDR (see HDR on the Diagnostics \
-					 page). {SEE_SERVICE_LOG}"
-				),
+				format!("The stream could not start after the client's settings were accepted: {error}."),
+				hint,
 			);
 			return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::InternalServerError);
 		}

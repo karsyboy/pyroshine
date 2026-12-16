@@ -17,6 +17,7 @@
 //! transition id are still current and the session is not stopping. See
 //! `docs/ARCHITECTURE.md` ("Session ownership and shutdown").
 
+use crate::session::error::SessionError;
 use crate::session::ids::SessionEpoch;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -312,7 +313,12 @@ impl SessionManager {
 	/// authenticated HTTPS `/resume` from `client_ip` would. For the benchmark's
 	/// reconnect cycles, which have no Moonlight client; servers use `/resume`.
 	/// `vrr_requested` is the client's `clientVrrRequested` parameter.
-	pub async fn bench_resume(&self, keys: SessionKeyData, client_ip: IpAddr, vrr_requested: bool) -> Result<(), ()> {
+	pub async fn bench_resume(
+		&self,
+		keys: SessionKeyData,
+		client_ip: IpAddr,
+		vrr_requested: bool,
+	) -> Result<(), SessionError> {
 		let request = ResumeRequest {
 			vrr_requested,
 			..ResumeRequest::default()
@@ -361,7 +367,7 @@ impl SessionManager {
 		video_stream_context: VideoStreamContext,
 		audio_stream_context: AudioStreamContext,
 		session_id_v1: bool,
-	) -> Result<(), ()> {
+	) -> Result<(), SessionError> {
 		self.core
 			.set_stream_context(grant, video_stream_context, audio_stream_context, session_id_v1)
 			.await
@@ -370,8 +376,8 @@ impl SessionManager {
 	/// Get the current session context if there is a live session (including
 	/// one in a transition); otherwise return `None`. A session that is
 	/// stopping is not reported.
-	pub async fn get_session_context(&self) -> Result<Option<SessionContext>, ()> {
-		Ok(self.core.get_session_context().await)
+	pub async fn get_session_context(&self) -> Option<SessionContext> {
+		self.core.get_session_context().await
 	}
 
 	/// Audio layout the current launch or resume request asked for over HTTP.
@@ -398,22 +404,22 @@ impl SessionManager {
 	/// Start the video and audio streams.
 	///
 	/// Returns `Ok(())` only after all three streams (video, audio, control) are
-	/// successfully constructed. Returns `Err(())` if any stream fails to initialize.
-	pub async fn start_session(&self, grant: &StreamAuthorization) -> Result<(), ()> {
+	/// successfully constructed.
+	pub async fn start_session(&self, grant: &StreamAuthorization) -> Result<(), SessionError> {
 		self.core.start_session(grant).await
 	}
 
 	/// Stop the session and return to the idle state. Completes only after the
 	/// application unit and every session worker have been released.
-	pub async fn stop_session(&self) -> Result<(), ()> {
+	pub async fn stop_session(&self) -> Result<(), SessionError> {
 		self.core.stop_session().await
 	}
 
-	pub(crate) async fn stop_session_if_application(&self, expected_id: i32) -> Result<bool, ()> {
+	pub(crate) async fn stop_session_if_application(&self, expected_id: i32) -> Result<bool, SessionError> {
 		self.core.stop_session_if_application(expected_id).await
 	}
 
-	pub(crate) async fn stop_desktop_if_epoch(&self, epoch: SessionEpoch) -> Result<(), ()> {
+	pub(crate) async fn stop_desktop_if_epoch(&self, epoch: SessionEpoch) -> Result<(), SessionError> {
 		self.core.stop_desktop_if_epoch(epoch).await
 	}
 
@@ -423,7 +429,7 @@ impl SessionManager {
 		keys: SessionKeyData,
 		request: ResumeRequest,
 		client_ip: IpAddr,
-	) -> Result<(), ()> {
+	) -> Result<(), SessionError> {
 		self.core.resume_session(keys, request, client_ip).await
 	}
 }

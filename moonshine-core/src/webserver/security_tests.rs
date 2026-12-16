@@ -1198,7 +1198,7 @@ async fn malformed_launch_and_resume_values_change_nothing() {
 		assert!(resume.contains("Failed to update session keys"), "{resume}");
 	}
 
-	assert!(server.session_manager.get_session_context().await.unwrap().is_none());
+	assert!(server.session_manager.get_session_context().await.is_none());
 	assert_eq!(
 		server.session_manager.authorize_stream(peer.ip()).await,
 		Some(grant),

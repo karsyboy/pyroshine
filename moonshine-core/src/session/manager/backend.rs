@@ -4,6 +4,7 @@ use crate::sandbox::StopError;
 use crate::session::AuthorizationReceiver;
 use crate::session::SessionContext;
 use crate::session::capture::CapturePacing;
+use crate::session::error::StreamError;
 use crate::session::failure::{SessionFailure, StopCauseSlot};
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::StartLatch;
@@ -83,7 +84,7 @@ pub(crate) trait SessionBackend: Send + Sync + 'static {
 		&self,
 		session: Self::Launched,
 		request: StartRequest,
-	) -> impl Future<Output = Result<(Self::Active, Vec<StartLatch>), ()>> + Send;
+	) -> impl Future<Output = Result<(Self::Active, Vec<StartLatch>), StreamError>> + Send;
 
 	/// Barrier for a reconnect: stop delivering the current epoch. The future
 	/// must not borrow the session so the manager can await it unlocked.
@@ -92,9 +93,13 @@ pub(crate) trait SessionBackend: Send + Sync + 'static {
 		session: &Self::Active,
 		video: bool,
 		audio: bool,
-	) -> impl Future<Output = Result<(), ()>> + Send + 'static;
+	) -> impl Future<Output = Result<(), StreamError>> + Send + 'static;
 
-	fn resume(&self, session: &mut Self::Active, plan: ResumePlan) -> impl Future<Output = Result<(), ()>> + Send;
+	fn resume(
+		&self,
+		session: &mut Self::Active,
+		plan: ResumePlan,
+	) -> impl Future<Output = Result<(), StreamError>> + Send;
 
 	/// Stop the application and complete host cleanup. Must be idempotent; `Ok` for an
 	/// absent owner. `Err` keeps the session from being reported idle.

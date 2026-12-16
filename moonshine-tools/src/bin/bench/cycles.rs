@@ -31,6 +31,7 @@ use moonshine_core::ShutdownReason;
 use moonshine_core::config::ApplicationConfig;
 use moonshine_core::healthcheck;
 use moonshine_core::session::compositor::{CaptureMode, CompositorConfig};
+use moonshine_core::session::error::SessionError;
 use moonshine_core::session::manager::{SessionManager, SessionManagerConfig};
 use moonshine_core::session::stream::audio::{AudioChannels, AudioConfig, AudioStreamConfig, AudioStreamContext};
 use moonshine_core::session::stream::control::ControlStreamConfig;
@@ -562,8 +563,8 @@ pub(super) async fn run_full_cycles(args: &Args) -> Result<(), BoxError> {
 			manager
 				.set_stream_context(&grant, video.clone(), audio.clone(), false)
 				.await
-				.map_err(|()| "announce")?;
-			manager.start_session(&grant).await.map_err(|()| "play")?;
+				.map_err(|_| "announce")?;
+			manager.start_session(&grant).await.map_err(|_| "play")?;
 			manager.trigger_streams_start().await;
 			Ok(())
 		}
@@ -646,7 +647,10 @@ pub(super) async fn run_reconnect_cycles(args: &Args) -> Result<(), BoxError> {
 				manager
 					.bench_resume(keys(cycle), Ipv4Addr::LOCALHOST.into(), args.vrr)
 					.await?;
-				let grant = manager.authorize_stream(Ipv4Addr::LOCALHOST.into()).await.ok_or(())?;
+				let grant = manager
+					.authorize_stream(Ipv4Addr::LOCALHOST.into())
+					.await
+					.ok_or(SessionError::Replaced)?;
 				manager
 					.set_stream_context(&grant, video.clone(), settings.audio(), false)
 					.await?;
@@ -691,7 +695,7 @@ pub(super) async fn run_reconnect_cycles(args: &Args) -> Result<(), BoxError> {
 			manager
 				.bench_resume(keys(cycle), Ipv4Addr::LOCALHOST.into(), args.vrr && cycle % 2 == 0)
 				.await
-				.map_err(|()| "resume")?;
+				.map_err(|_| "resume")?;
 			let grant = manager
 				.authorize_stream(Ipv4Addr::LOCALHOST.into())
 				.await
@@ -699,8 +703,8 @@ pub(super) async fn run_reconnect_cycles(args: &Args) -> Result<(), BoxError> {
 			manager
 				.set_stream_context(&grant, video.clone(), audio.clone(), false)
 				.await
-				.map_err(|()| "announce")?;
-			manager.start_session(&grant).await.map_err(|()| "play")?;
+				.map_err(|_| "announce")?;
+			manager.start_session(&grant).await.map_err(|_| "play")?;
 			manager.trigger_streams_start().await;
 			Ok(())
 		}
@@ -719,7 +723,7 @@ pub(super) async fn run_reconnect_cycles(args: &Args) -> Result<(), BoxError> {
 			checks.extend(streaming_checks(&measured, &video, args.cycle_seconds));
 			window = Some(measured);
 		}
-		let context = manager.get_session_context().await.ok().flatten();
+		let context = manager.get_session_context().await;
 		checks.push((
 			"context",
 			context.is_some_and(|context| {

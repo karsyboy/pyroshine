@@ -330,7 +330,7 @@ impl ClientManager {
 		sessions
 			.stop_session()
 			.await
-			.map_err(|()| RevokeError::SessionStopFailed)
+			.map_err(|_| RevokeError::SessionStopFailed)
 	}
 
 	pub fn persistent_state(&self) -> &PersistentState {

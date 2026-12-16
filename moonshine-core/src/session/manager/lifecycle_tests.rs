@@ -9,6 +9,7 @@
 use crate::sandbox::StopError;
 use crate::session::SessionKeys;
 use crate::session::capture::CapturePacing;
+use crate::session::error::StreamError;
 use crate::session::failure::StopCauseSlot;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::StartLatch;
@@ -248,13 +249,19 @@ impl SessionBackend for FakeBackend {
 		Ok(launched)
 	}
 
-	async fn start(&self, session: FakeSession, request: StartRequest) -> Result<(FakeSession, Vec<StartLatch>), ()> {
+	async fn start(
+		&self,
+		session: FakeSession,
+		request: StartRequest,
+	) -> Result<(FakeSession, Vec<StartLatch>), StreamError> {
 		self.start_pacing.lock().unwrap().push(request.capture_pacing);
 		let latch = StartLatch::new();
 		// Workers exist (and own resources) before the fallible step below.
-		self.spawn_worker(&request.stop, Some(latch.clone()))?;
-		self.spawn_worker(&request.stop, Some(latch.clone()))?;
-		self.gate(Op::Start).await?;
+		self.spawn_worker(&request.stop, Some(latch.clone()))
+			.map_err(|()| FAILED)?;
+		self.spawn_worker(&request.stop, Some(latch.clone()))
+			.map_err(|()| FAILED)?;
+		self.gate(Op::Start).await.map_err(|()| FAILED)?;
 		let active = self.session(&session.stop, 3);
 		drop(session);
 		Ok((active, vec![latch]))
@@ -265,7 +272,7 @@ impl SessionBackend for FakeBackend {
 		_session: &FakeSession,
 		video: bool,
 		audio: bool,
-	) -> impl Future<Output = Result<(), ()>> + Send + 'static {
+	) -> impl Future<Output = Result<(), StreamError>> + Send + 'static {
 		assert!(video && audio, "every reconnect pauses both media epochs");
 		let gate = (
 			self.gates[&Op::Pause].entered.clone(),
@@ -281,11 +288,11 @@ impl SessionBackend for FakeBackend {
 			if hold {
 				let _ = released.wait_for(|released| *released).await;
 			}
-			if fail { Err(()) } else { Ok(()) }
+			if fail { Err(FAILED) } else { Ok(()) }
 		}
 	}
 
-	async fn resume(&self, _session: &mut FakeSession, plan: ResumePlan) -> Result<(), ()> {
+	async fn resume(&self, _session: &mut FakeSession, plan: ResumePlan) -> Result<(), StreamError> {
 		assert!(matches!(plan.audio.packet_duration_ms, 5 | 10));
 		self.plans.lock().unwrap().push(PlanRecord {
 			video_recreated: plan.video.is_some(),
@@ -294,7 +301,7 @@ impl SessionBackend for FakeBackend {
 			key_id: plan.keys.key_id().get(),
 			capture_pacing: plan.capture_pacing,
 		});
-		self.gate(Op::Resume).await
+		self.gate(Op::Resume).await.map_err(|()| FAILED)
 	}
 
 	async fn stop_application(&self, _unit_name: &str) -> Result<(), StopError> {
@@ -438,7 +445,7 @@ impl Harness {
 		self.core.authorize_stream(self.client).await.unwrap()
 	}
 
-	async fn announce(&self, grant: &StreamAuthorization) -> Result<(), ()> {
+	async fn announce(&self, grant: &StreamAuthorization) -> Result<(), SessionError> {
 		self.core.set_stream_context(grant, video(), audio(), false).await
 	}
 
@@ -715,6 +722,9 @@ fn audio() -> AudioStreamContext {
 	}
 }
 
+/// What the fake backend's injected stream failures report.
+const FAILED: StreamError = StreamError::OutputMode;
+
 /// Drive a session to the point where `op` is in flight, holding it there.
 async fn hold_at(h: &Harness, op: Op) -> tokio::task::JoinHandle<Result<(), ()>> {
 	h.hold(op);
@@ -729,16 +739,20 @@ async fn hold_at(h: &Harness, op: Op) -> tokio::task::JoinHandle<Result<(), ()>>
 			h.launched().await;
 			let grant = h.grant().await;
 			h.announce(&grant).await.unwrap();
-			tokio::spawn(async move { core.start_session(&grant).await })
+			tokio::spawn(async move { core.start_session(&grant).await.map_err(drop) })
 		},
 		Op::Pause => {
 			h.active().await;
 			let grant = h.grant().await;
-			tokio::spawn(async move { core.set_stream_context(&grant, video(), audio(), false).await })
+			tokio::spawn(async move {
+				core.set_stream_context(&grant, video(), audio(), false)
+					.await
+					.map_err(drop)
+			})
 		},
 		Op::Resume => {
 			let grant = h.resumed().await;
-			tokio::spawn(async move { core.start_session(&grant).await })
+			tokio::spawn(async move { core.start_session(&grant).await.map_err(drop) })
 		},
 		Op::StopApplication => unreachable!("not a transition"),
 	};
@@ -747,6 +761,35 @@ async fn hold_at(h: &Harness, op: Op) -> tokio::task::JoinHandle<Result<(), ()>>
 }
 
 const TRANSITIONS: [Op; 5] = [Op::Initialize, Op::Launch, Op::Start, Op::Pause, Op::Resume];
+
+/// Every refusal names its reason, and a refused request changes nothing.
+#[tokio::test]
+async fn refusals_name_their_reason() {
+	let h = Harness::new();
+	let stranger = h.core.authorize_client_for_test(h.client).await;
+	assert_eq!(h.announce(&stranger).await, Err(SessionError::NoSession));
+	assert_eq!(h.core.start_session(&stranger).await, Err(SessionError::NotAnnounced));
+
+	h.initialize().await.unwrap();
+	let grant = h.grant().await;
+	assert_eq!(h.announce(&grant).await, Err(SessionError::NotLaunched));
+	h.core.launch_session().await.unwrap();
+	assert_eq!(h.core.start_session(&grant).await, Err(SessionError::NotAnnounced));
+	let invalid = VideoStreamContext { fps: 0, ..video() };
+	assert!(matches!(
+		h.core.set_stream_context(&grant, invalid, audio(), false).await,
+		Err(SessionError::InvalidStream(_))
+	));
+	h.announce(&grant).await.unwrap();
+	assert_eq!(h.core.start_session(&stranger).await, Err(SessionError::Replaced));
+	h.core.start_session(&grant).await.unwrap();
+
+	// The backend's own reason reaches the caller, not just "failed".
+	h.fail(Op::Pause);
+	assert_eq!(h.announce(&grant).await, Err(SessionError::Stream(FAILED)));
+	h.core.stop_session().await.unwrap();
+	h.assert_released().await;
+}
 
 /// Full happy path, then a stop that releases everything, twice in a row.
 #[tokio::test]
@@ -800,11 +843,11 @@ async fn failure_of_each_transition_tears_down_deterministically() {
 				h.launched().await;
 				let grant = h.grant().await;
 				h.announce(&grant).await.unwrap();
-				h.core.start_session(&grant).await
+				h.core.start_session(&grant).await.map_err(drop)
 			},
 			Op::Resume => {
 				let grant = h.resumed().await;
-				h.core.start_session(&grant).await
+				h.core.start_session(&grant).await.map_err(drop)
 			},
 			_ => unreachable!(),
 		};
@@ -1583,7 +1626,7 @@ async fn resume_during_first_play_is_refused() {
 }
 
 /// Review 2026-10-05 STAB-007: a failed ANNOUNCE pause has side effects the
-/// manager cannot see through `Result<(), ()>`; one subsystem may already be
+/// manager cannot tell which; one subsystem may already be
 /// paused. The session must not stay Active with a running-looking epoch:
 /// it is handed to teardown (or, once the backend reports a finer outcome,
 /// left in an explicitly defined state).

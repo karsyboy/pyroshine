@@ -6,6 +6,7 @@ use crate::session::SessionContext;
 use crate::session::SessionKeyData;
 use crate::session::authorization::StreamAuthorization;
 use crate::session::capture::CapturePacing;
+use crate::session::error::SessionError;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::video::VideoStreamContext;
 use std::net::IpAddr;
@@ -61,7 +62,7 @@ impl<B: SessionBackend> SessionCore<B> {
 		video_stream_context: VideoStreamContext,
 		audio_stream_context: AudioStreamContext,
 		session_id_v1: bool,
-	) -> Result<(), ()> {
+	) -> Result<(), SessionError> {
 		// RTSP validates first to return a precise error; this guard keeps any
 		// other caller from pausing or replacing a working epoch with values
 		// the encoders, timers or transport cannot use.
@@ -72,7 +73,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				reason,
 				"Rejecting invalid stream negotiation before changing the session"
 			);
-			return Err(());
+			return Err(SessionError::InvalidStream(reason));
 		}
 		let pending = PendingStreams {
 			video: video_stream_context,
@@ -86,16 +87,16 @@ impl<B: SessionBackend> SessionCore<B> {
 					generation = %grant.generation(),
 					"Rejecting RTSP ANNOUNCE from a replaced launch/resume generation"
 				);
-				return Err(());
+				return Err(SessionError::Replaced);
 			}
 			let resume_request = guard.resume_request.clone();
 			let Some(live) = guard.live() else {
 				tracing::warn!("SetStreamContext rejected: no active session");
-				return Err(());
+				return Err(SessionError::NoSession);
 			};
 			if let Some(transition) = live.transition {
 				tracing::warn!(in_progress = ?transition.kind, "SetStreamContext rejected: a session transition is in progress");
-				return Err(());
+				return Err(SessionError::Busy);
 			}
 			let (video, audio) = (&pending.video, &pending.audio);
 			let pause = match &live.state {
@@ -149,7 +150,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				},
 				Some(SessionState::Initialized(_)) => {
 					tracing::warn!("SetStreamContext rejected: session not yet launched (Initialized state)");
-					return Err(());
+					return Err(SessionError::NotLaunched);
 				},
 				None => unreachable!("state is checked out only by a transition"),
 			};
@@ -176,25 +177,32 @@ impl<B: SessionBackend> SessionCore<B> {
 				},
 				Ok(Ok(())) => {
 					tracing::warn!("Discarding ANNOUNCE contexts from a replaced generation or stopping session");
-					Err(())
+					Err(if committable {
+						SessionError::Replaced
+					} else {
+						SessionError::Stopping
+					})
 				},
 				// A failed pause may have paused one medium and not the other, and
 				// means a media worker no longer answers. Neither the old epoch nor
 				// a new negotiation can be trusted: hand the session to teardown.
-				Ok(Err(())) => {
+				Ok(Err(error)) => {
 					if committable {
-						tracing::error!(epoch = %ticket.epoch, "Reconnect pause failed; stopping the session");
+						tracing::error!(epoch = %ticket.epoch, %error, "Reconnect pause failed; stopping the session");
 						core.begin_teardown(&mut guard, Some(ticket.epoch), SessionShutdownReason::TransitionFailed);
 					}
-					Err(())
+					Err(error.into())
 				},
-				Err(_) => Err(()),
+				Err(_) => Err(SessionError::Stopping),
 			};
 			drop(guard);
 			drop(ticket);
 			outcome
 		});
-		task.await.map_err(|e| tracing::error!("ANNOUNCE task failed: {e}"))?
+		task.await.map_err(|e| {
+			tracing::error!("ANNOUNCE task failed: {e}");
+			SessionError::Internal
+		})?
 	}
 
 	/// Start the streams of a launched session, or commit a reconnect epoch of
@@ -204,7 +212,7 @@ impl<B: SessionBackend> SessionCore<B> {
 	/// announced; PLAY from a replaced generation cannot commit them. Every
 	/// prerequisite is checked before anything moves, so a duplicate,
 	/// premature or stale PLAY leaves the session (and its application) as is.
-	pub(crate) async fn start_session(&self, grant: &StreamAuthorization) -> Result<(), ()> {
+	pub(crate) async fn start_session(&self, grant: &StreamAuthorization) -> Result<(), SessionError> {
 		enum Work<B: SessionBackend> {
 			Start(B::Launched, StartRequest),
 			Resume(B::Active, ResumePlan),
@@ -218,7 +226,11 @@ impl<B: SessionBackend> SessionCore<B> {
 					pending_generation = ?announced,
 					"Rejecting RTSP PLAY without a pending ANNOUNCE from the current generation"
 				);
-				return Err(());
+				return Err(if guard.is_current(grant) {
+					SessionError::NotAnnounced
+				} else {
+					SessionError::Replaced
+				});
 			}
 			let authorization_rx = guard
 				.authorization_tx
@@ -233,21 +245,21 @@ impl<B: SessionBackend> SessionCore<B> {
 			};
 			let Some(keys) = guard.keys_tx.as_ref().map(|keys_tx| keys_tx.borrow().clone()) else {
 				tracing::warn!("StartSession rejected: the session has no published keys");
-				return Err(());
+				return Err(SessionError::NoKeys);
 			};
 			let Some(live) = guard.live() else {
 				tracing::warn!("StartSession rejected: no active session");
-				return Err(());
+				return Err(SessionError::NoSession);
 			};
 			match &live.state {
 				Some(SessionState::Launched(_) | SessionState::Active(_)) => {},
 				Some(SessionState::Initialized(_)) => {
 					tracing::warn!("StartSession rejected: session not yet launched");
-					return Err(());
+					return Err(SessionError::NotLaunched);
 				},
 				None => {
 					tracing::warn!("StartSession rejected: a session transition is in progress");
-					return Err(());
+					return Err(SessionError::Busy);
 				},
 			}
 			let ticket = guard.begin_transition(TransitionKind::Start)?;
@@ -348,16 +360,16 @@ impl<B: SessionBackend> SessionCore<B> {
 								},
 								None => {
 									guard.orphan(&ticket, state);
-									Err(())
+									Err(SessionError::Stopping)
 								},
 							}
 						},
-						Ok(Err(())) => {
-							tracing::error!("Failed to start session streams.");
+						Ok(Err(error)) => {
+							tracing::error!(%error, "Failed to start session streams.");
 							core.fail_transition(&mut guard, &ticket, None);
-							Err(())
+							Err(error.into())
 						},
-						Err(_) => Err(()),
+						Err(_) => Err(SessionError::Stopping),
 					}
 				},
 				Work::Resume(mut active, plan) => {
@@ -386,24 +398,24 @@ impl<B: SessionBackend> SessionCore<B> {
 										generation = %grant.generation(),
 										"Reconnect PLAY was superseded by a newer resume; not activating its epoch"
 									);
-									Err(())
+									Err(SessionError::Replaced)
 								}
 							},
 							None => {
 								guard.orphan(&ticket, state);
-								Err(())
+								Err(SessionError::Stopping)
 							},
 						},
 						// A partially applied reconfiguration cannot be trusted; the
 						// application is stopped cleanly with the rest of the session.
-						Ok(Err(())) => {
-							tracing::error!("Reconnect reconfiguration failed.");
+						Ok(Err(error)) => {
+							tracing::error!(%error, "Reconnect reconfiguration failed.");
 							core.fail_transition(&mut guard, &ticket, Some(state));
-							Err(())
+							Err(error.into())
 						},
 						Err(_) => {
 							guard.orphan(&ticket, state);
-							Err(())
+							Err(SessionError::Stopping)
 						},
 					}
 				},
@@ -411,8 +423,10 @@ impl<B: SessionBackend> SessionCore<B> {
 			drop(ticket);
 			outcome
 		});
-		task.await
-			.map_err(|e| tracing::error!("Session start task failed: {e}"))?
+		task.await.map_err(|e| {
+			tracing::error!("Session start task failed: {e}");
+			SessionError::Internal
+		})?
 	}
 
 	/// Update keys and retain authenticated session-level resume parameters.
@@ -424,12 +438,12 @@ impl<B: SessionBackend> SessionCore<B> {
 		keys: SessionKeyData,
 		request: ResumeRequest,
 		client_ip: IpAddr,
-	) -> Result<(), ()> {
+	) -> Result<(), SessionError> {
 		let mut guard = self.lock().await;
 		let resumable = match guard.live() {
 			Some(live) if live.record.stop.is_shutdown_triggered() => {
 				tracing::warn!("Session is shutting down; rejecting resume key update.");
-				return Err(());
+				return Err(SessionError::Stopping);
 			},
 			// A reconnect: the resuming client's PLAY resumes the streams.
 			Some(live) if live.record.streams.is_some() => true,
@@ -445,18 +459,22 @@ impl<B: SessionBackend> SessionCore<B> {
 		};
 		if !resumable {
 			tracing::warn!("No launched session to update keys for.");
-			return Err(());
+			return Err(if guard.live().is_some() {
+				SessionError::Busy
+			} else {
+				SessionError::NoSession
+			});
 		}
 		if guard.keys_tx.is_none() {
 			tracing::warn!("Active streaming session has no key sender; rejecting resume.");
-			return Err(());
+			return Err(SessionError::NoKeys);
 		}
 		// Consume the encrypted RTSP admission before changing the desktop,
 		// rotating authorization or publishing the key to stream workers.
-		let keys = guard
-			.key_ledger
-			.publish_admitted(keys)
-			.map_err(|error| tracing::warn!(?error, "Rejected resume key publication"))?;
+		let keys = guard.key_ledger.publish_admitted(keys).map_err(|error| {
+			tracing::warn!(?error, "Rejected resume key publication");
+			SessionError::Keys(error)
+		})?;
 		if let Some(client) = request.client_identity.clone()
 			&& let Some(lease) = guard.live().and_then(|live| live.record.desktop_lease.clone())
 		{
@@ -464,10 +482,18 @@ impl<B: SessionBackend> SessionCore<B> {
 			// generations; no frame or input-event loop performs this RPC.
 			tokio::task::spawn_blocking(move || crate::desktop::Client::observer(lease).select_client(client))
 				.await
-				.map_err(|e| tracing::warn!("Desktop client selection task failed: {e}"))?
-				.map_err(|e| tracing::warn!("Cannot apply the resuming client's desktop scale: {e}"))?;
+				.map_err(|e| {
+					tracing::warn!("Desktop client selection task failed: {e}");
+					SessionError::Internal
+				})?
+				.map_err(|e| {
+					tracing::warn!("Cannot apply the resuming client's desktop scale: {e}");
+					SessionError::Desktop(e.to_string())
+				})?;
 		}
-		guard.rotate_authorization(client_ip, request.vrr_requested, request.browser.clone())?;
+		guard
+			.rotate_authorization(client_ip, request.vrr_requested, request.browser.clone())
+			.map_err(|()| SessionError::Authorization)?;
 		// The admitted keys and authorization are published under the same lock.
 		// Legacy plaintext RTSP can still reuse keys without resetting host nonces.
 		if let Some(keys_tx) = &guard.keys_tx {

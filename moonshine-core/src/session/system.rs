@@ -6,6 +6,7 @@ use super::application::ApplicationContext;
 use super::application::SessionMode;
 use super::capture::frame::HdrModeState;
 use super::capture::{CaptureBackend, CapturePacing, CaptureSettings, CaptureSource, LiveCapture};
+use super::error::{StreamError, Worker};
 use super::failure::{SessionFailure, StopCauseSlot};
 use super::inhibit::SleepInhibitor;
 use super::lifecycle::StartLatch;
@@ -86,7 +87,7 @@ impl SessionBackend for SystemSession {
 		&self,
 		mut session: LaunchedSession,
 		request: StartRequest,
-	) -> Result<(ActiveSession, Vec<StartLatch>), ()> {
+	) -> Result<(ActiveSession, Vec<StartLatch>), StreamError> {
 		// RTSP ANNOUNCE is authoritative for the output mode. Apply it before
 		// any stream exists, exactly as a reconnect does, or refuse the PLAY.
 		session
@@ -112,25 +113,25 @@ impl SessionBackend for SystemSession {
 		session: &ActiveSession,
 		video: bool,
 		audio: bool,
-	) -> impl Future<Output = Result<(), ()>> + Send + 'static {
+	) -> impl Future<Output = Result<(), StreamError>> + Send + 'static {
 		let video = video.then(|| session.video_handle.clone());
 		let audio = audio.then(|| session.audio_handle.clone());
 		async move {
 			if let Some(handle) = video {
-				handle.pause_for_reconfigure().await.map_err(|()| {
-					tracing::warn!("Failed to pause the active video epoch for reconnect reconfiguration")
-				})?;
+				handle.pause_for_reconfigure().await.inspect_err(
+					|error| tracing::warn!(%error, "Failed to pause the active video epoch for reconnect reconfiguration"),
+				)?;
 			}
 			if let Some(handle) = audio {
-				handle.pause_for_reconfigure().await.map_err(|()| {
-					tracing::warn!("Failed to pause the active audio epoch for reconnect reconfiguration")
-				})?;
+				handle.pause_for_reconfigure().await.inspect_err(
+					|error| tracing::warn!(%error, "Failed to pause the active audio epoch for reconnect reconfiguration"),
+				)?;
 			}
 			Ok(())
 		}
 	}
 
-	async fn resume(&self, session: &mut ActiveSession, plan: ResumePlan) -> Result<(), ()> {
+	async fn resume(&self, session: &mut ActiveSession, plan: ResumePlan) -> Result<(), StreamError> {
 		match plan.video {
 			Some(context) => {
 				session
@@ -422,7 +423,7 @@ impl LaunchedSession {
 		&mut self,
 		video: &VideoStreamContext,
 		capture_pacing: CapturePacing,
-	) -> Result<(), ()> {
+	) -> Result<(), StreamError> {
 		self.capture.set_scaling_fit(video.format.codec != VideoCodec::PyroWave);
 		let effective_hdr = self.capture.reconfigure(video.output_mode(capture_pacing)).await?;
 		if !hdr_state_acceptable(video.format.hdr, effective_hdr, self.capture.capabilities().hdr()) {
@@ -431,7 +432,7 @@ impl LaunchedSession {
 				effective_hdr,
 				"Compositor could not apply the negotiated HDR mode; refusing PLAY"
 			);
-			return Err(());
+			return Err(StreamError::HdrMode);
 		}
 		Ok(())
 	}
@@ -447,7 +448,7 @@ impl LaunchedSession {
 		request: StartRequest,
 		sleep_inhibitor: Option<SleepInhibitor>,
 		presence_tx: std::sync::Arc<watch::Sender<status::ClientPresence>>,
-	) -> Result<(ActiveSession, Vec<StartLatch>), ()> {
+	) -> Result<(ActiveSession, Vec<StartLatch>), StreamError> {
 		let Self {
 			context,
 			capture,
@@ -470,6 +471,7 @@ impl LaunchedSession {
 		// Extract the watch receiver for streams.
 		let keys_rx = context.keys.clone_rx().ok_or_else(|| {
 			tracing::error!("Session keys not initialized");
+			StreamError::Start(Worker::Video)
 		})?;
 
 		// Start video stream — gated, returns VideoStreamHandle.
@@ -481,12 +483,12 @@ impl LaunchedSession {
 				authorization_rx.clone(),
 				stop.clone(),
 			)
-			.map_err(|()| tracing::error!("Failed to start video stream"))?;
+			.map_err(|()| StreamError::Start(Worker::Video))?;
 
 		// Start audio stream — gated, returns AudioStartHandle.
 		let audio_trigger = audio
 			.start(audio_ctx.clone(), keys_rx, generation, authorization_rx.clone())
-			.map_err(|()| tracing::error!("Failed to start audio stream"))?;
+			.map_err(|()| StreamError::Start(Worker::Audio))?;
 
 		// Start latches for external triggering (e.g. bench binary).
 		let latches = vec![video_handle.start_latch(), audio_trigger.start_latch()];
@@ -543,12 +545,12 @@ impl ActiveSession {
 	}
 
 	/// Reset the video stream's frame counters and force an IDR for a resuming client.
-	pub(crate) async fn reset_video_stream(&self, generation: AuthorizationGeneration) -> Result<(), ()> {
+	pub(crate) async fn reset_video_stream(&self, generation: AuthorizationGeneration) -> Result<(), StreamError> {
 		self.video_handle.request_reset(generation).await
 	}
 
 	/// Apply a resuming client's capture pacing to the unchanged output.
-	pub(crate) async fn apply_capture_pacing(&mut self, capture_pacing: CapturePacing) -> Result<(), ()> {
+	pub(crate) async fn apply_capture_pacing(&mut self, capture_pacing: CapturePacing) -> Result<(), StreamError> {
 		self.capture
 			.reconfigure(self.video_context.output_mode(capture_pacing))
 			.await
@@ -560,7 +562,7 @@ impl ActiveSession {
 		context: VideoStreamContext,
 		capture_pacing: CapturePacing,
 		generation: AuthorizationGeneration,
-	) -> Result<(), ()> {
+	) -> Result<(), StreamError> {
 		self.capture
 			.set_scaling_fit(context.format.codec != VideoCodec::PyroWave);
 		let effective_hdr = self.capture.reconfigure(context.output_mode(capture_pacing)).await?;
@@ -570,7 +572,7 @@ impl ActiveSession {
 				effective_hdr,
 				"Compositor could not apply the negotiated HDR mode"
 			);
-			return Err(());
+			return Err(StreamError::HdrMode);
 		}
 		self.video_handle.reconfigure(context.clone(), generation).await?;
 		self.video_context = context;
@@ -582,7 +584,7 @@ impl ActiveSession {
 		context: AudioStreamContext,
 		generation: AuthorizationGeneration,
 		keys: keys::ActiveKeys,
-	) -> Result<(), ()> {
+	) -> Result<(), StreamError> {
 		let reconfigure_capture = self.audio_context.packet_duration_ms != context.packet_duration_ms
 			|| self.audio_context.audio_config.channels != context.audio_config.channels;
 		self.audio_handle

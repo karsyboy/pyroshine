@@ -1,6 +1,7 @@
 //! Transition tickets: who may change the session, and whether the result may
 //! still be committed.
 
+use crate::session::error::SessionError;
 use crate::session::ids::SessionEpoch;
 use crate::session::ids::TransitionId;
 use crate::session::status::TransitionStatus;
@@ -62,23 +63,32 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 
 	/// Issue a ticket and mark `kind` in progress. Fails if the session is
 	/// stopping or another transition owns it.
-	pub(super) fn begin_transition(&mut self, kind: TransitionKind) -> Result<TransitionTicket, ()> {
+	pub(super) fn begin_transition(&mut self, kind: TransitionKind) -> Result<TransitionTicket, SessionError> {
 		let id = self.next_transition;
 		let Some(live) = self.live() else {
 			tracing::warn!(?kind, "Rejecting session transition: no live session");
-			return Err(());
+			return Err(SessionError::NoSession);
 		};
 		if let Some(current) = live.transition {
 			tracing::warn!(?kind, in_progress = ?current.kind, "Rejecting session transition: another transition is in progress");
-			return Err(());
+			return Err(SessionError::Busy);
 		}
 		if live.record.stop.is_shutdown_triggered() {
 			tracing::warn!(?kind, "Rejecting session transition: session is stopping");
-			return Err(());
+			return Err(SessionError::Stopping);
 		}
-		let completion = live.record.stop.delay_shutdown_token().map_err(|_| ())?;
+		let completion = live
+			.record
+			.stop
+			.delay_shutdown_token()
+			.map_err(|_| SessionError::Stopping)?;
 		let launch_completion = if kind == TransitionKind::Launch {
-			Some(live.record.launch_stop.delay_shutdown_token().map_err(|_| ())?)
+			Some(
+				live.record
+					.launch_stop
+					.delay_shutdown_token()
+					.map_err(|_| SessionError::Stopping)?,
+			)
 		} else {
 			None
 		};

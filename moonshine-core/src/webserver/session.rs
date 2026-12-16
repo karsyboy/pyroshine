@@ -379,17 +379,14 @@ impl Webserver {
 		if let Err((code, message)) = self.reserve_rtsp_key(&keys).await {
 			return xml_error(code, message);
 		}
-		match self
+		if let Err(error) = self
 			.session_manager
 			.resume_session(keys, resume_request, peer_address.ip())
 			.await
 		{
-			Ok(()) => {},
-			Err(()) => {
-				let message = "Failed to update session keys".to_string();
-				tracing::warn!("{message}");
-				return xml_error(400, &message);
-			},
+			let message = "Failed to update session keys";
+			tracing::warn!(%error, "{message}");
+			return xml_error(400, message);
 		}
 
 		let mut response = "<root status_code=\"200\">".to_string();
@@ -423,14 +420,14 @@ impl Webserver {
 			match self.session_manager.stop_session_if_application(expected).await {
 				Ok(false) => return xml_error(409, "The running application changed"),
 				Ok(true) => Ok(()),
-				Err(()) => Err(()),
+				Err(error) => Err(error),
 			}
 		} else {
 			self.session_manager.stop_session().await
 		};
-		if stopped.is_err() {
+		if let Err(error) = stopped {
 			let message = "Failed to stop session".to_string();
-			tracing::warn!("{message}");
+			tracing::warn!(%error, "{message}");
 			return bad_request(message);
 		}
 

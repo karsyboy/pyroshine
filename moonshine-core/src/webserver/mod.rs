@@ -198,7 +198,7 @@ impl Webserver {
 					}
 					// Explicit calibration is unavailable during a session so a
 					// bulk download never competes with interactive streaming.
-					if !matches!(self.session_manager.get_session_context().await, Ok(None)) {
+					if self.session_manager.get_session_context().await.is_some() {
 						return Ok(Response::builder()
 							.status(StatusCode::CONFLICT)
 							.body(Full::new(Bytes::from_static(
@@ -222,7 +222,7 @@ impl Webserver {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint, peer_address.ip()) {
 						return Ok(resp.map(BodyExt::boxed_unsync));
 					}
-					if !matches!(self.session_manager.get_session_context().await, Ok(None)) {
+					if self.session_manager.get_session_context().await.is_some() {
 						return Ok(
 							xml_error(409, "End the stream before bandwidth calibration").map(BodyExt::boxed_unsync)
 						);

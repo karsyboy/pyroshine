@@ -8,6 +8,7 @@ pub mod authorization;
 pub mod browser;
 pub(crate) mod capture;
 pub mod compositor;
+pub mod error;
 pub mod failure;
 pub mod frame_limit;
 pub mod ids;

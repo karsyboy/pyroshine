@@ -338,9 +338,12 @@ const MAX_LEDGER_ENTRIES: usize = 4096;
 // the replayed sequence numbers.
 const MAX_RTSP_KEY_HISTORY: usize = 65_536;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RtspKeyError {
+/// Why a key for encrypted RTSP was not admitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RtspKeyError {
+	#[error("the key was already used")]
 	Reused,
+	#[error("the key was not admitted first")]
 	NotReserved,
 }
 

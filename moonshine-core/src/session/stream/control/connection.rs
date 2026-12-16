@@ -140,8 +140,11 @@ async fn detach_active_peer(
 ) -> Result<(), ()> {
 	(*feedback_tx, *feedback_rx) = mpsc::channel(10);
 	input.reset().await?;
-	audio.pause_for_reconfigure().await?;
-	video.pause_for_reconfigure().await
+	let paused = match audio.pause_for_reconfigure().await {
+		Ok(()) => video.pause_for_reconfigure().await,
+		stopped => stopped,
+	};
+	paused.map_err(|error| tracing::error!(%error, "Cannot detach the client"))
 }
 
 #[allow(clippy::too_many_arguments)]

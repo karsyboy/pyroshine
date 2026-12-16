@@ -1,6 +1,7 @@
 //! Starts the compositor thread and reconfigures the running compositor.
 
 use crate::session::SessionContext;
+use crate::session::error::StreamError;
 use async_shutdown::ShutdownManager;
 use std::sync::mpsc;
 // The shared capture contract this backend produces; submodules reach it as
@@ -202,7 +203,7 @@ impl LaunchedCompositor {
 	/// An unchanged mode is not sent to the compositor: resetting the output,
 	/// its damage tracking or the clients' advertised wl_output state for a
 	/// media-only reconnect (codec, bitrate, chroma, FEC, ...) has no purpose.
-	pub async fn reconfigure(&mut self, mode: OutputMode) -> Result<bool, ()> {
+	pub async fn reconfigure(&mut self, mode: OutputMode) -> Result<bool, StreamError> {
 		if mode == self.mode {
 			tracing::debug!(?mode, "Reconnect keeps the live compositor output mode");
 			return Ok(self.mode.hdr);
@@ -210,11 +211,11 @@ impl LaunchedCompositor {
 		let (applied, waiting) = tokio::sync::oneshot::channel();
 		self.reconfigure_tx
 			.send(CompositorReconfigure { mode, applied })
-			.map_err(|_| ())?;
-		let hdr = waiting
-			.await
-			.map_err(|_| ())?
-			.map_err(|error| tracing::warn!(%error, "Compositor reconfiguration failed"))?;
+			.map_err(|_| StreamError::OutputMode)?;
+		let hdr = waiting.await.map_err(|_| StreamError::OutputMode)?.map_err(|error| {
+			tracing::warn!(%error, "Compositor reconfiguration failed");
+			StreamError::OutputMode
+		})?;
 		self.mode = OutputMode { hdr, ..mode };
 		Ok(hdr)
 	}
