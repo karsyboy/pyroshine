@@ -26,7 +26,7 @@ impl Guard {
 				let mode = mode.validate()?;
 				let client = client.as_deref().map(preferences::client_key).transpose()?;
 				match lease {
-					Some(lease) => self.check(&lease)?,
+					Some(lease) => self.prepare_replacement(&lease)?,
 					None => self.take_over(pid, audio, client)?,
 				}
 				self.add_target(mode).map(Some)
@@ -106,6 +106,24 @@ impl Guard {
 		Ok(())
 	}
 
+	/// Resolve the prepared GNOME output while it is still the only new virtual.
+	fn prepare_replacement(&mut self, lease: &str) -> Result<()> {
+		self.check(lease)?;
+		if self.desktop == "gnome" && self.journal.as_ref().is_some_and(|j| !j.committed) {
+			let journal = self.journal.as_mut().ok_or(NO_LEASE)?;
+			for target in &mut journal.targets {
+				if target.output.is_empty() {
+					*target = self.native.resolve_target(target)?;
+					if target.output.is_empty() {
+						return Err("Cannot identify the prepared GNOME virtual output".into());
+					}
+				}
+			}
+			self.persist()?;
+		}
+		Ok(())
+	}
+
 	/// Create an output to capture. It is in the journal before the compositor creates it, so
 	/// that a crash in between still retires it.
 	fn add_target(&mut self, mode: Mode) -> Result<Target> {
@@ -158,6 +176,9 @@ impl Guard {
 		journal.scale_ready = false;
 		self.phase = Phase::Committing;
 		self.route_audio()?;
+		if self.desktop == "gnome" {
+			self.retire_gnome_replacements(&target)?;
+		}
 		self.apply_target(&target, scale)?;
 		Ok(target)
 	}
@@ -171,6 +192,15 @@ impl Guard {
 			.as_ref()
 			.is_some_and(|j| j.client.as_ref() == Some(&client))
 		{
+			return Ok(());
+		}
+		if self.phase == Phase::Preparing && self.journal.as_ref().is_some_and(|j| !j.committed) {
+			// A client can resume before PLAY commits the display takeover.
+			let previous = self.journal_mut()?.client.replace(client);
+			if let Err(error) = self.persist() {
+				self.journal_mut()?.client = previous;
+				return Err(error);
+			}
 			return Ok(());
 		}
 		if !self.phase.is_streaming() {

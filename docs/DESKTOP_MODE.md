@@ -215,9 +215,16 @@ position, scale, transform, primary/priority and exposed color state. The guard
 reconciles stable output identities on recovery and verifies observed settings.
 KWin virtual outputs cannot be disabled through output configuration: recovery
 first restores physical displays with the owned output still live, then closes
-its owner and verifies the final topology. Replacement waits for old capture
-buffers to drain and disconnects the old PipeWire consumer before closing its
-native producer owner. PipeWire format negotiation may
+its owner and verifies the final topology. GNOME likewise avoids disabling a
+live platform virtual monitor through DisplayConfig. If no physical image is
+active, the guard enables and verifies a temporary physical output alongside
+the owned virtual monitors, then closes their ScreenCast producers and waits
+for removal before replaying the complete saved layout. If no physical
+output is available or removal is not confirmed, recovery retains its
+journal. Replacement waits for old capture buffers to drain and disconnects
+the old PipeWire consumer before closing its native producer owner. GNOME
+keeps the replacement image active before retiring the previous producer,
+then applies the sole-output layout. PipeWire format negotiation may
 briefly report the initial 60 Hz mode; readiness waits for the requested mode
 within its existing deadline.
 

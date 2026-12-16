@@ -205,6 +205,76 @@ pub(super) fn restore_configuration(
 	))
 }
 
+/// Mutter identifies platform virtual monitors by their native monitor spec.
+/// The name check also covers the other managed virtual-output naming scheme.
+pub(super) fn virtual_output(output: &super::Output) -> bool {
+	output.name.starts_with("Virtual-") || output.key.contains("MetaVendor")
+}
+
+/// Construct a temporary GNOME layout with one replacement image and all
+/// still-live owned virtual outputs. Do not disable a virtual monitor through
+/// DisplayConfig while its ScreenCast producer exists. Keep its mode, scale
+/// and transform; only its logical placement and primary status may change.
+pub(super) fn gnome_handoff_configuration(
+	current: &Snapshot,
+	anchor: &super::Output,
+	retained: &[String],
+) -> Result<Snapshot> {
+	fn logical_width(output: &super::Output, layout_mode: Option<u32>) -> Result<i32> {
+		let width = match output.transform {
+			0 | 2 | 4 | 6 => output.mode.width,
+			1 | 3 | 5 | 7 => output.mode.height,
+			_ => return Err("Unknown GNOME monitor transform".into()),
+		};
+		let width = match layout_mode {
+			None | Some(1) if super::preferences::valid_scale(output.scale) => {
+				(width as f32 / output.scale as f32).round()
+			},
+			Some(2) => width as f32,
+			_ => return Err("Unknown GNOME layout mode or invalid scale".into()),
+		};
+		if width <= 0.0 || width >= i32::MAX as f32 {
+			return Err("Invalid GNOME logical monitor width".into());
+		}
+		Ok(width as i32)
+	}
+
+	let mut desired = current.clone();
+	let selected = desired
+		.outputs
+		.iter_mut()
+		.find(|o| o.key == anchor.key)
+		.ok_or("The GNOME handoff output disappeared")?;
+	*selected = anchor.clone();
+	selected.enabled = true;
+	selected.x = 0;
+	selected.y = 0;
+	selected.priority = 1;
+	selected.group = 1;
+	let mut x = logical_width(selected, current.layout_mode)?;
+	let mut group = 2;
+	for output in &mut desired.outputs {
+		if output.key == anchor.key {
+			continue;
+		}
+		if output.enabled && retained.contains(&output.key) {
+			output.x = x;
+			output.y = 0;
+			output.group = group;
+			output.priority = 2;
+			x = x
+				.checked_add(logical_width(output, current.layout_mode)?)
+				.ok_or("GNOME handoff layout is too wide")?;
+			group += 1;
+		} else if output.enabled && virtual_output(output) {
+			return Err("Cannot disable an unowned live virtual output during GNOME handoff".into());
+		} else {
+			output.enabled = false;
+		}
+	}
+	Ok(desired)
+}
+
 /// Administrative operations are injectable for transaction fault tests. This
 /// interface is never called on the frame or input-event paths.
 pub(super) trait Platform {

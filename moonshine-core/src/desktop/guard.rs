@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::audio::Audio;
-use super::native::{Platform, restore_configuration, verify};
+use super::native::{Platform, gnome_handoff_configuration, restore_configuration, verify, virtual_output};
 use super::wire::{self, Reply, Request};
-use super::{DesktopStatus, Result, Snapshot, preferences};
+use super::{DesktopStatus, Result, Snapshot, Target, preferences};
 
 mod journal;
 mod process;
@@ -153,6 +153,54 @@ impl Guard {
 			Err("Desktop lease is stale or requires recovery".into())
 		}
 	}
+	fn apply_verified(&mut self, current: &Snapshot, desired: &Snapshot) -> Result<()> {
+		if verify(current, desired).is_err() {
+			self.native.apply(desired)?;
+			verify(&self.native.snapshot()?, desired)?;
+		}
+		Ok(())
+	}
+
+	/// The capture thread has disconnected the old consumer before Commit.
+	/// Ensure a replacement image exists, then close old GNOME producers
+	/// before applying the sole-output layout. Retain their journal entries
+	/// until the capture thread's normal Retire acknowledgement.
+	fn retire_gnome_replacements(&mut self, target: &Target) -> Result<()> {
+		let old: Vec<_> = self
+			.journal
+			.as_ref()
+			.ok_or("Desktop lease disappeared")?
+			.targets
+			.iter()
+			.filter(|t| t.id != target.id)
+			.cloned()
+			.collect();
+		if old.is_empty() {
+			return Ok(());
+		}
+		if old.iter().any(|t| t.output.is_empty() || t.output == target.output) {
+			return Err("Cannot identify the previous GNOME virtual output".into());
+		}
+		let owned: Vec<_> = old.iter().map(|t| t.output.clone()).collect();
+		let current = self.native.snapshot()?;
+		let mut anchor = current
+			.outputs
+			.iter()
+			.find(|o| o.key == target.output)
+			.cloned()
+			.ok_or("The replacement GNOME virtual output disappeared")?;
+		if !anchor.enabled {
+			anchor.mode = target.mode;
+			let desired = gnome_handoff_configuration(&current, &anchor, &owned)?;
+			self.apply_verified(&current, &desired)?;
+		}
+		self.retire_targets(&old)?;
+		let current = self.wait_until_gone(&owned)?;
+		if !current.outputs.iter().any(|o| o.key == target.output && o.enabled) {
+			return Err("The replacement GNOME virtual output is not active after retiring its predecessor".into());
+		}
+		Ok(())
+	}
 
 	fn restore(&mut self) -> Result<()> {
 		let Some(journal) = self.journal.clone() else {
@@ -171,34 +219,63 @@ impl Guard {
 		let mut current = self.native.snapshot()?;
 		self.remember_scale(&current);
 		let owned = self.owned_outputs(&journal, &current);
-		// Before Commit, the guard has not taken over the physical outputs. If
-		// a saved physical output is still enabled, close the prepared producers
-		// first. In particular, do not disable a live GNOME virtual monitor
-		// through DisplayConfig merely to undo a failed capture negotiation.
-		let retire_first = !journal.committed
-			&& current.outputs.iter().any(|output| {
-				output.enabled
-					&& journal
-						.baseline
+		let gnome = self.desktop == "gnome";
+		// GNOME must never disable a live virtual monitor via DisplayConfig,
+		// even after Commit. If the physical outputs are off, first restore a
+		// usable physical image alongside the still-live virtual output(s).
+		if gnome
+			&& !current
+				.outputs
+				.iter()
+				.any(|o| o.enabled && !owned.contains(&o.key) && !virtual_output(o))
+		{
+			let (desired, _) = restore_configuration(&current, &journal.baseline, &owned)?;
+			let anchor = desired
+				.outputs
+				.iter()
+				.filter(|o| o.enabled && !owned.contains(&o.key) && !virtual_output(o))
+				.min_by_key(|o| o.priority != 1)
+				.ok_or("No connected physical output is available for GNOME recovery; virtual output retained")?;
+			let handoff = gnome_handoff_configuration(&current, anchor, &owned)?;
+			self.apply_verified(&current, &handoff)?;
+			tracing::info!(output = %anchor.name, "Restored a physical GNOME output before closing virtual captures");
+		}
+		// Preserve the existing early rollback for uncommitted KDE captures.
+		let retire_first = gnome
+			|| (!journal.committed
+				&& current.outputs.iter().any(|output| {
+					output.enabled
+						&& journal
+							.baseline
+							.outputs
+							.iter()
+							.any(|saved| saved.enabled && saved.key == output.key)
+				}));
+		if retire_first {
+			self.retire_targets(&journal.targets)?;
+			current = self.wait_until_gone(&owned)?;
+			if gnome {
+				// If a failed Prepare did not resolve its output identity, do not
+				// clear the journal while an unidentified virtual monitor remains.
+				if journal.targets.iter().any(|t| t.output.is_empty())
+					&& current
 						.outputs
 						.iter()
-						.any(|saved| saved.enabled && saved.key == output.key)
-			});
-		if retire_first {
-			self.retire_all(&journal)?;
-			current = self.wait_until_gone(&owned)?;
+						.any(|o| virtual_output(o) && !journal.baseline.outputs.iter().any(|saved| saved.key == o.key))
+				{
+					return Err("An unidentified GNOME virtual output remains after closing captures".into());
+				}
+				tracing::info!("GNOME virtual captures retired; restoring the saved display layout");
+			}
 		}
 		let (mut desired, partial) = restore_configuration(&current, &journal.baseline, &owned)?;
-		if verify(&current, &desired).is_err() {
-			self.native.apply(&desired)?;
-			verify(&self.native.snapshot()?, &desired)?;
-		}
+		self.apply_verified(&current, &desired)?;
 		self.restore_audio(&journal)?;
 		if started.elapsed() >= Duration::from_secs(15) {
 			return Err("Desktop restoration exceeded 15 seconds".into());
 		}
 		if !retire_first {
-			self.retire_all(&journal)?;
+			self.retire_targets(&journal.targets)?;
 		}
 		desired.outputs.retain(|o| !owned.contains(&o.key));
 		let restored = self.native.snapshot()?;
@@ -243,8 +320,8 @@ impl Guard {
 			.collect()
 	}
 
-	fn retire_all(&mut self, journal: &Journal) -> Result<()> {
-		for target in &journal.targets {
+	fn retire_targets(&mut self, targets: &[Target]) -> Result<()> {
+		for target in targets {
 			self.native.retire(&target.id)?;
 		}
 		Ok(())
@@ -454,6 +531,11 @@ mod tests {
 		fail_prepare: bool,
 		fail_commit: bool,
 		fail_restore: bool,
+		protect_live_virtuals: bool,
+		defer_retirement: bool,
+		stall_retirement: bool,
+		pending_retirement: Vec<String>,
+		applied: Vec<Snapshot>,
 		retired: Vec<String>,
 	}
 	struct Fake(Rc<RefCell<FakeState>>);
@@ -482,7 +564,11 @@ mod tests {
 			})
 		}
 		fn resolve_target(&mut self, target: &Target) -> Result<Target> {
-			Ok(target.clone())
+			let mut target = target.clone();
+			if target.output.is_empty() && self.0.borrow().current.outputs.iter().any(|o| o.key == target.id) {
+				target.output = target.id.clone();
+			}
+			Ok(target)
 		}
 		fn apply(&mut self, snapshot: &Snapshot) -> Result<()> {
 			let mut state = self.0.borrow_mut();
@@ -501,6 +587,21 @@ mod tests {
 					return Err("attempted to disable an output without Disable capability".into());
 				}
 			}
+			if state.protect_live_virtuals
+				&& state
+					.current
+					.outputs
+					.iter()
+					.filter(|o| o.enabled && virtual_output(o))
+					.any(|o| {
+						!snapshot
+							.outputs
+							.iter()
+							.any(|desired| desired.key == o.key && desired.enabled)
+					}) {
+				return Err("attempted to disable a live GNOME virtual output".into());
+			}
+			state.applied.push(snapshot.clone());
 			state.current = snapshot.clone();
 			Ok(())
 		}
@@ -508,7 +609,17 @@ mod tests {
 			let mut state = self.0.borrow_mut();
 			let journal = load(&state.journal)?.unwrap();
 			assert_eq!(journal.active_target.as_deref(), Some(target.id.as_str()));
-			state.current = super::super::native::takeover_configuration(&state.current, target, scale)?;
+			let desired = super::super::native::takeover_configuration(&state.current, target, scale)?;
+			if state.protect_live_virtuals
+				&& state
+					.current
+					.outputs
+					.iter()
+					.any(|o| o.enabled && virtual_output(o) && o.key != target.output)
+			{
+				return Err("attempted to disable the previous live GNOME virtual output".into());
+			}
+			state.current = desired;
 			if state.fail_commit {
 				return Err("injected failure after physical displays disabled".into());
 			}
@@ -525,11 +636,20 @@ mod tests {
 					|| state.current.outputs.iter().any(|o| o.enabled && o.key != id),
 				"never remove the last usable image"
 			);
-			state.current.outputs.retain(|o| o.key != id);
+			if state.defer_retirement {
+				state.pending_retirement.push(id.into());
+			} else {
+				state.current.outputs.retain(|o| o.key != id);
+			}
 			state.retired.push(id.into());
 			Ok(())
 		}
 		fn pump(&mut self) -> Result<()> {
+			let mut state = self.0.borrow_mut();
+			if !state.stall_retirement {
+				let pending = std::mem::take(&mut state.pending_retirement);
+				state.current.outputs.retain(|o| !pending.contains(&o.key));
+			}
 			Ok(())
 		}
 	}
@@ -568,6 +688,11 @@ mod tests {
 			fail_prepare: false,
 			fail_commit: false,
 			fail_restore: false,
+			protect_live_virtuals: false,
+			defer_retirement: false,
+			stall_retirement: false,
+			pending_retirement: Vec::new(),
+			applied: Vec::new(),
 			retired: Vec::new(),
 		}));
 		// A real file stands in for the live login's Wayland socket.
@@ -653,6 +778,206 @@ mod tests {
 		assert_eq!(state.borrow().current, baseline);
 		assert_eq!(guard.phase, Phase::Idle);
 		assert_eq!(state.borrow().retired, [target.id]);
+	}
+
+	fn gnome_fixture() -> (tempfile::TempDir, Guard, Rc<RefCell<FakeState>>) {
+		let (directory, mut guard, state) = fixture();
+		guard.desktop = "gnome".into();
+		state.borrow_mut().protect_live_virtuals = true;
+		(directory, guard, state)
+	}
+
+	#[test]
+	fn gnome_committed_restore_keeps_virtual_live_until_physical_image_is_verified() {
+		let (_directory, mut guard, state) = gnome_fixture();
+		{
+			let mut state = state.borrow_mut();
+			state.current.layout_mode = Some(1);
+			state.current.outputs[0].transform = 1;
+			state.current.outputs[0].scale = 1.5;
+			let mut mirror = state.current.outputs[0].clone();
+			mirror.key = "HDMI-1".into();
+			mirror.name = mirror.key.clone();
+			state.current.outputs.push(mirror);
+			state.defer_retirement = true;
+		}
+		let baseline = state.borrow().current.clone();
+		let target = prepare(&mut guard);
+		commit(&mut guard, &target);
+		guard.restore().unwrap();
+		let state = state.borrow();
+		assert_eq!(state.applied.len(), 2);
+		let staged = &state.applied[0];
+		let virtual_monitor = staged.outputs.iter().find(|o| o.key == target.output).unwrap();
+		assert!(virtual_monitor.enabled);
+		assert_eq!(virtual_monitor.x, 960, "rotated 1440px at 150% logical scale");
+		assert_eq!(virtual_monitor.priority, 2);
+		assert!(
+			staged
+				.outputs
+				.iter()
+				.any(|o| o.key == "DP-1" && o.enabled && o.priority == 1)
+		);
+		assert_eq!(state.current, baseline);
+		assert_eq!(state.retired, [target.id]);
+		assert!(guard.journal.is_none());
+	}
+
+	#[test]
+	fn gnome_precommit_restore_closes_producer_without_applying_a_layout() {
+		let (_directory, mut guard, state) = gnome_fixture();
+		let baseline = state.borrow().current.clone();
+		let target = prepare(&mut guard);
+		guard.restore().unwrap();
+		let state = state.borrow();
+		assert!(state.applied.is_empty());
+		assert_eq!(state.current, baseline);
+		assert_eq!(state.retired, [target.id]);
+	}
+
+	#[test]
+	fn gnome_restore_preserves_virtual_and_journal_without_a_physical_output() {
+		let (_directory, mut guard, state) = gnome_fixture();
+		let baseline = state.borrow().current.clone();
+		let target = prepare(&mut guard);
+		commit(&mut guard, &target);
+		state.borrow_mut().current.outputs.retain(|o| o.key != "DP-1");
+		guard.recover();
+		assert_eq!(guard.phase, Phase::RecoveryRequired);
+		assert!(guard.path.exists());
+		assert!(state.borrow().retired.is_empty());
+		let mut physical = baseline.outputs[0].clone();
+		physical.enabled = false;
+		state.borrow_mut().current.outputs.push(physical);
+		guard.restore().unwrap();
+		assert!(verify(&state.borrow().current, &baseline).is_ok());
+		assert!(guard.journal.is_none());
+	}
+
+	#[test]
+	fn gnome_failed_handoff_does_not_close_the_only_active_output() {
+		let (_directory, mut guard, state) = gnome_fixture();
+		let baseline = state.borrow().current.clone();
+		let target = prepare(&mut guard);
+		commit(&mut guard, &target);
+		state.borrow_mut().fail_restore = true;
+		guard.recover();
+		assert_eq!(guard.phase, Phase::RecoveryRequired);
+		assert!(guard.path.exists());
+		assert!(state.borrow().retired.is_empty());
+		assert!(
+			state
+				.borrow()
+				.current
+				.outputs
+				.iter()
+				.any(|o| o.key == target.output && o.enabled)
+		);
+		state.borrow_mut().fail_restore = false;
+		guard.restore().unwrap();
+		assert_eq!(state.borrow().current, baseline);
+	}
+
+	#[test]
+	fn gnome_handoff_preserves_multiple_owned_virtuals_and_uses_physical_coordinates() {
+		let mut physical = output("DP-1", false);
+		physical.transform = 3;
+		let mut first = output("first", true);
+		first.name = "Virtual-first".into();
+		first.mode.width = 1920;
+		let mut second = first.clone();
+		second.key = "second".into();
+		second.name = "Virtual-second".into();
+		let current = Snapshot {
+			outputs: vec![physical.clone(), first, second],
+			layout_mode: Some(2),
+		};
+		let owned = vec!["first".into(), "second".into()];
+		let desired = gnome_handoff_configuration(&current, &physical, &owned).unwrap();
+		assert!(desired.outputs.iter().all(|o| o.enabled));
+		assert_eq!(desired.outputs[1].x, 1440);
+		assert_eq!(desired.outputs[2].x, 3360);
+		assert_eq!(desired.outputs[2].group, 3);
+		assert!(gnome_handoff_configuration(&current, &physical, &owned[..1]).is_err());
+	}
+
+	#[test]
+	fn gnome_restore_waits_for_removal_and_retains_journal_on_timeout() {
+		let (_directory, mut guard, state) = gnome_fixture();
+		let baseline = state.borrow().current.clone();
+		let target = prepare(&mut guard);
+		commit(&mut guard, &target);
+		{
+			let mut state = state.borrow_mut();
+			state.defer_retirement = true;
+			state.stall_retirement = true;
+		}
+		guard.recover();
+		assert_eq!(guard.phase, Phase::RecoveryRequired);
+		assert!(guard.path.exists());
+		assert_eq!(state.borrow().applied.len(), 1);
+		assert!(
+			state
+				.borrow()
+				.current
+				.outputs
+				.iter()
+				.any(|o| o.key == target.output && o.enabled)
+		);
+		state.borrow_mut().stall_retirement = false;
+		guard.restore().unwrap();
+		assert_eq!(state.borrow().current, baseline);
+		assert!(guard.journal.is_none());
+	}
+
+	#[test]
+	fn gnome_replacement_retires_old_producer_before_sole_output_commit() {
+		let (_directory, mut guard, state) = gnome_fixture();
+		let baseline = state.borrow().current.clone();
+		let old = prepare(&mut guard);
+		commit(&mut guard, &old);
+		let lease = guard.journal.as_ref().unwrap().lease.clone();
+		let next = guard
+			.handle(
+				Request::Prepare {
+					lease: Some(lease.clone()),
+					mode: Mode {
+						width: 2560,
+						height: 1440,
+						refresh_millihertz: 120000,
+					},
+					client: None,
+					audio: false,
+				},
+				std::process::id() as i32,
+			)
+			.unwrap()
+			.unwrap();
+		// Cover a producer that exists but has not enabled its output yet.
+		state
+			.borrow_mut()
+			.current
+			.outputs
+			.iter_mut()
+			.find(|o| o.key == next.output)
+			.unwrap()
+			.enabled = false;
+		commit(&mut guard, &next);
+		assert_eq!(state.borrow().retired.as_slice(), std::slice::from_ref(&old.id));
+		assert!(
+			state
+				.borrow()
+				.current
+				.outputs
+				.iter()
+				.any(|o| o.key == next.output && o.enabled)
+		);
+		assert_eq!(guard.journal.as_ref().unwrap().targets.len(), 2);
+		guard
+			.handle(Request::Retire { lease, target: old.id }, std::process::id() as i32)
+			.unwrap();
+		guard.restore().unwrap();
+		assert_eq!(state.borrow().current, baseline);
 	}
 
 	#[test]
@@ -912,6 +1237,61 @@ mod tests {
 				.scale,
 			2.0
 		);
+		guard.restore().unwrap();
+		assert_eq!(state.borrow().current, baseline);
+	}
+
+	#[test]
+	fn first_play_can_replace_an_uncommitted_gnome_output_and_select_a_new_client() {
+		let (_directory, mut guard, state) = gnome_fixture();
+		let baseline = state.borrow().current.clone();
+		let old = prepare_client(&mut guard, Some("a".repeat(64)));
+		let lease = guard.journal.as_ref().unwrap().lease.clone();
+		// Real GNOME Prepare has not resolved the virtual monitor identity yet.
+		guard.journal.as_mut().unwrap().targets[0].output.clear();
+		guard.persist().unwrap();
+		guard
+			.handle(
+				Request::SelectClient {
+					lease: lease.clone(),
+					client: "b".repeat(64),
+				},
+				std::process::id() as i32,
+			)
+			.unwrap();
+		assert!(!guard.journal.as_ref().unwrap().committed);
+		assert_eq!(guard.phase, Phase::Preparing);
+		assert!(
+			state
+				.borrow()
+				.current
+				.outputs
+				.iter()
+				.any(|o| o.key == "DP-1" && o.enabled)
+		);
+		let next = guard
+			.handle(
+				Request::Prepare {
+					lease: Some(lease.clone()),
+					mode: Mode {
+						width: 2560,
+						height: 1440,
+						refresh_millihertz: 60000,
+					},
+					client: None,
+					audio: false,
+				},
+				std::process::id() as i32,
+			)
+			.unwrap()
+			.unwrap();
+		assert_eq!(guard.journal.as_ref().unwrap().targets[0].output, old.output);
+		assert!(!guard.journal.as_ref().unwrap().committed);
+		commit(&mut guard, &next);
+		assert_eq!(state.borrow().retired.as_slice(), std::slice::from_ref(&old.id));
+		guard
+			.handle(Request::Retire { lease, target: old.id }, std::process::id() as i32)
+			.unwrap();
 		guard.restore().unwrap();
 		assert_eq!(state.borrow().current, baseline);
 	}

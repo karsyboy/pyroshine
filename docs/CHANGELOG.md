@@ -14,6 +14,10 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Fixed
+
+- **GNOME virtual monitor recovery and replacement.** Keep live virtual monitors enabled during a temporary handoff to a physical or replacement output, close the ScreenCast producers, and wait for their removal before applying the final layout. Retain recovery state on failure and refuse DisplayConfig requests that would disable live platform virtual monitors.
+
 ## [v0.25.0] - 2026-12-16
 
 First stable 0.25 release; it collects the changes from v0.25.0-prerelease.1 and v0.25.0-prerelease.2 and adds the reorganized Settings page, clearer failure reasons and the restructured server code.
