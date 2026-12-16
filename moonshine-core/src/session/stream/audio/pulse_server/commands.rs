@@ -1,676 +1,414 @@
-use std::collections::BTreeMap;
-use std::ffi::{CStr, CString};
-use std::time;
+//! Answers the commands of PulseAudio's native protocol.
 
-use bytes::BytesMut;
-use pulseaudio::protocol::{self as pulse, ClientInfoList};
+use std::ffi::CString;
+use std::time::SystemTime;
 
-use crate::session::stream::audio::pulse_server::dyn_buffer::DynPlaybackBuffer;
-use crate::session::stream::audio::pulse_server::record::{self, RecordStream};
-use crate::session::stream::audio::pulse_server::{
-	Client, ClientWriter, Error, PlaybackStream, SINK_NAME, ServerState, StreamState, pop_missing,
+use pulseaudio::protocol::{self as pulse, Command, PulseError};
+
+use super::Error;
+use super::client::Client;
+use super::dyn_buffer::DynPlaybackBuffer;
+use super::format::{
+	cvolume_to_linear, format_info, is_supported_format, linear_to_cvolume, sample_spec_from_format,
+	validate_sample_spec,
 };
+use super::playback::{PlaybackStream, StreamState, configure_buffer, write_request_message};
+use super::record::{self, RecordStream};
+use super::server_state::{SINK_NAME, ServerState};
+
+/// Latency of the virtual sink reported to clients, in microseconds.
+const SINK_LATENCY_US: u64 = 10_000;
+/// The only sink's index.
+const SINK_INDEX: u32 = 1;
 
 pub(super) fn handle_command(
 	client: &mut Client,
 	server: &mut ServerState,
 	seq: u32,
-	cmd: pulse::Command,
+	command: Command,
 ) -> Result<(), Error> {
-	tracing::trace!("got command [{}]: {:#?}", seq, cmd);
-
-	match cmd {
-		pulse::Command::Auth(pulse::AuthParams { version, .. }) => {
-			let version = std::cmp::min(version, pulse::MAX_VERSION);
-			client.protocol_version = version;
-			tracing::trace!("client protocol version: {}", version);
-
-			write_reply(
-				client,
-				seq,
-				&pulse::AuthReply {
-					version: pulse::MAX_VERSION,
-					..Default::default()
-				},
-				client.protocol_version,
-			)?;
-
-			Ok(())
-		},
-		pulse::Command::SetClientName(props) => {
-			client.props = Some(props);
-
-			write_reply(
-				client,
-				seq,
-				&pulse::SetClientNameReply { client_id: client.id },
-				client.protocol_version,
-			)?;
-
-			Ok(())
-		},
-		pulse::Command::GetServerInfo => {
-			write_reply(client, seq, &server.server_info, client.protocol_version)?;
-			Ok(())
-		},
-		pulse::Command::GetClientInfo(id) => {
-			let reply = pulse::ClientInfo {
-				index: id,
+	tracing::trace!("got command [{}]: {:#?}", seq, command);
+	match command {
+		// The connection, and the devices it can use.
+		Command::Auth(params) => {
+			client.protocol_version = params.version.min(pulse::MAX_VERSION);
+			tracing::trace!("client protocol version: {}", client.protocol_version);
+			let reply = pulse::AuthReply {
+				version: pulse::MAX_VERSION,
 				..Default::default()
 			};
-			write_reply(client, seq, &reply, client.protocol_version)?;
-			Ok(())
+			client.reply(seq, &reply)
 		},
-		pulse::Command::GetClientInfoList => {
-			let reply: ClientInfoList = Vec::new();
-			write_reply(client, seq, &reply, client.protocol_version)?;
-			Ok(())
+		Command::SetClientName(_) => client.reply(seq, &pulse::SetClientNameReply { client_id: client.id }),
+		Command::GetServerInfo => client.reply(seq, &server.server_info),
+		Command::GetClientInfo(index) => client.reply(
+			seq,
+			&pulse::ClientInfo {
+				index,
+				..Default::default()
+			},
+		),
+		Command::GetClientInfoList => client.reply(seq, &pulse::ClientInfoList::new()),
+		Command::GetCardInfo(_) => client.refuse(seq, PulseError::NoEntity),
+		Command::GetCardInfoList => client.reply(seq, &Vec::<pulse::CardInfo>::new()),
+		Command::GetModuleInfoList => client.reply(seq, &pulse::ModuleInfoList::new()),
+		Command::GetSampleInfoList => client.reply(seq, &pulse::SampleInfoList::new()),
+		Command::Stat => client.reply(seq, &pulse::StatInfo::default()),
+		Command::Subscribe(_) => client.ack(seq),
+		Command::Extension(_) => client.refuse(seq, PulseError::NoExtension),
+
+		// The sink.
+		Command::GetSinkInfo(_) => client.reply(seq, &server.sink),
+		Command::GetSinkInfoList => client.reply(seq, &vec![server.sink.clone()]),
+		Command::LookupSink(name) if name.as_c_str() == SINK_NAME => client.reply(seq, &pulse::LookupReply(SINK_INDEX)),
+		Command::LookupSink(_) => client.refuse(seq, PulseError::NoEntity),
+		Command::SetSinkVolume(params) => {
+			server.sink_volume = cvolume_to_linear(&params.volume, server.channels());
+			client.ack(seq)
 		},
-		pulse::Command::GetCardInfo(_) => {
-			pulse::write_error(
-				&mut ClientWriter(&mut client.outgoing),
-				seq,
-				&pulse::PulseError::NoEntity,
-			)?;
-			Ok(())
+		Command::SetSinkMute(params) => {
+			server.sink_muted = params.mute;
+			client.ack(seq)
 		},
-		pulse::Command::GetCardInfoList => {
-			let reply: Vec<pulse::CardInfo> = Vec::new();
-			write_reply(client, seq, &reply, client.protocol_version)?;
-			Ok(())
+
+		// The microphone's source. A lookup without name and index is the default.
+		Command::GetSourceInfo(params) => {
+			let source = server
+				.source()
+				.filter(|_| record::selects_source(params.index, params.name.as_ref()));
+			reply_or_no_entity(client, seq, source.as_ref())
 		},
-		pulse::Command::GetSinkInfo(_) => {
-			write_reply(client, seq, &server.sinks[0], client.protocol_version)?;
-			Ok(())
+		Command::GetSourceInfoList => {
+			let sources: pulse::SourceInfoList = server.source().into_iter().collect();
+			client.reply(seq, &sources)
 		},
-		pulse::Command::GetSinkInfoList => {
-			write_reply(client, seq, &server.sinks, client.protocol_version)?;
-			Ok(())
+		Command::LookupSource(name) => {
+			let index = server
+				.source()
+				.filter(|_| record::selects_source(None, Some(&name)))
+				.map(|_| pulse::LookupReply(record::SOURCE_INDEX));
+			reply_or_no_entity(client, seq, index.as_ref())
 		},
-		pulse::Command::GetSourceInfo(params) => {
-			match server.sources.first().filter(|_| {
-				// A lookup by name or index; both unset is the default source.
-				record::selects_source(params.index, params.name.as_ref())
-			}) {
-				Some(source) => {
-					let mut source = source.clone();
-					source.muted = server.source_muted;
-					source.cvolume = linear_to_cvolume(&[server.source_volume]);
-					write_reply(client, seq, &source, client.protocol_version)?;
-				},
-				None => pulse::write_error(
-					&mut ClientWriter(&mut client.outgoing),
-					seq,
-					&pulse::PulseError::NoEntity,
-				)?,
+		Command::SetSourceVolume(params) => {
+			server.source_volume = cvolume_to_linear(&params.volume, 1)[0];
+			client.ack(seq)
+		},
+		Command::SetSourceMute(params) => {
+			server.source_muted = params.mute;
+			client.ack(seq)
+		},
+		Command::SetDefaultSource(_) | Command::SuspendSource(_) => client.ack(seq),
+
+		Command::CreatePlaybackStream(params) => create_playback_stream(client, server, seq, params),
+		Command::CreateRecordStream(params) => create_record_stream(client, server, seq, params),
+		command => handle_stream_command(client, server, seq, command),
+	}
+}
+
+fn reply_or_no_entity<T: pulse::CommandReply + std::fmt::Debug>(
+	client: &mut Client,
+	seq: u32,
+	reply: Option<&T>,
+) -> Result<(), Error> {
+	match reply {
+		Some(reply) => client.reply(seq, reply),
+		None => client.refuse(seq, PulseError::NoEntity),
+	}
+}
+
+/// Commands about a stream the client created.
+fn handle_stream_command(client: &mut Client, server: &ServerState, seq: u32, command: Command) -> Result<(), Error> {
+	match command {
+		Command::DeletePlaybackStream(channel) => {
+			// Like PulseAudio's playback_stream_unlink: a pending drain is
+			// answered with an error, never left without a reply.
+			let stream = client.playback_streams.remove(&channel);
+			for tag in stream.map(|stream| stream.drains).unwrap_or_default() {
+				client.refuse(tag, PulseError::NoEntity)?;
 			}
-			Ok(())
 		},
-		pulse::Command::GetSourceOutputInfoList => {
-			let reply: pulse::SourceOutputInfoList = client
+		Command::DrainPlaybackStream(channel) => {
+			// Mirrors PulseAudio: acknowledged at once when nothing is left to
+			// play, otherwise by the clock once the buffer has played out (a
+			// corked stream waits for its uncork). See `PlaybackStream::drains`.
+			let Some(stream) = client.playback_streams.get_mut(&channel) else {
+				return client.refuse(seq, PulseError::NoEntity);
+			};
+			if stream.buffer.available_frames() != 0 || !stream.drains.is_empty() {
+				stream.drains.push(seq);
+				stream.trigger();
+				return Ok(());
+			}
+		},
+		Command::CorkPlaybackStream(params) => {
+			if let Some(stream) = client.playback_streams.get_mut(&params.channel) {
+				if params.cork {
+					stream.cork();
+				} else if let Some(length) = stream.uncork() {
+					write_request_message(&mut client.outgoing, params.channel, length, client.protocol_version)?;
+				}
+			}
+		},
+		Command::FlushPlaybackStream(channel) => {
+			// Mirrors `pa_memblockq_flush_write(bq, false)`: the dropped bytes
+			// become demand, requested on the next clock tick.
+			if let Some(stream) = client.playback_streams.get_mut(&channel) {
+				stream.discard_buffered();
+				stream.played_bytes = 0;
+				stream.restart();
+			}
+		},
+		Command::TriggerPlaybackStream(channel) => {
+			if let Some(stream) = client.playback_streams.get_mut(&channel) {
+				stream.trigger();
+			}
+		},
+		Command::PrebufPlaybackStream(channel) => {
+			if let Some(stream) = client.playback_streams.get_mut(&channel)
+				&& stream.state == StreamState::Playing
+			{
+				stream.prebuf_force();
+			}
+		},
+		Command::GetPlaybackLatency(params) => {
+			let latency = client
+				.playback_streams
+				.get(&params.channel)
+				.map(|stream| pulse::PlaybackLatency {
+					sink_usec: SINK_LATENCY_US,
+					source_usec: 0,
+					playing: stream.state == StreamState::Playing,
+					local_time: params.now,
+					remote_time: SystemTime::now(),
+					write_offset: stream.write_offset as i64,
+					read_offset: stream.read_offset as i64,
+					underrun_for: u64::MAX,
+					playing_for: stream.played_bytes,
+				});
+			return reply_or_no_entity(client, seq, latency.as_ref());
+		},
+		Command::SetPlaybackStreamBufferAttr(params) => {
+			let reply = client.playback_streams.get_mut(&params.index).map(|stream| {
+				stream.set_buffer_attr(params.buffer_attr);
+				pulse::SetPlaybackStreamBufferAttrReply {
+					buffer_attr: stream.buffer_attr,
+					configured_sink_latency: SINK_LATENCY_US,
+				}
+			});
+			return reply_or_no_entity(client, seq, reply.as_ref());
+		},
+		Command::GetSinkInputInfo(index) => {
+			let info = client
+				.playback_streams
+				.values()
+				.find(|stream| stream.stream_index == index)
+				.map(|stream| sink_input_info(stream, client.id));
+			return reply_or_no_entity(client, seq, info.as_ref());
+		},
+		Command::GetSinkInputInfoList => {
+			let list: pulse::SinkInputInfoList = client
+				.playback_streams
+				.values()
+				.map(|stream| sink_input_info(stream, client.id))
+				.collect();
+			return client.reply(seq, &list);
+		},
+		Command::SetSinkInputVolume(params) => {
+			for stream in client.playback_streams.values_mut() {
+				if stream.stream_index == params.index {
+					stream.volume = cvolume_to_linear(&params.volume, server.channels());
+				}
+			}
+		},
+		Command::SetSinkInputMute(params) => {
+			for stream in client.playback_streams.values_mut() {
+				if stream.stream_index == params.index {
+					stream.muted = params.mute;
+				}
+			}
+		},
+
+		Command::DeleteRecordStream(channel) => {
+			client.record_streams.remove(&channel);
+		},
+		Command::CorkRecordStream(params) => {
+			if let Some(stream) = client.record_streams.get_mut(&params.channel) {
+				stream.corked = params.cork;
+			}
+		},
+		Command::FlushRecordStream(channel) => {
+			if let Some(stream) = client.record_streams.get_mut(&channel) {
+				stream.flush();
+			}
+		},
+		Command::GetRecordLatency(params) => {
+			let latency = client
+				.record_streams
+				.get(&params.channel)
+				.map(|stream| pulse::RecordLatency {
+					sink_usec: 0,
+					source_usec: 0,
+					playing: !stream.corked,
+					local_time: params.now,
+					remote_time: SystemTime::now(),
+					write_offset: (stream.sent + stream.pending_bytes() as u64) as i64,
+					read_offset: stream.sent as i64,
+				});
+			return reply_or_no_entity(client, seq, latency.as_ref());
+		},
+		Command::SetRecordStreamBufferAttr(params) => {
+			let reply = client.record_streams.get_mut(&params.index).map(|stream| {
+				stream.buffer_attr = params.buffer_attr;
+				record::configure_record_buffer(&mut stream.buffer_attr, &stream.spec);
+				pulse::SetRecordStreamBufferAttrReply {
+					buffer_attr: stream.buffer_attr,
+					configured_source_latency: 0,
+				}
+			});
+			return reply_or_no_entity(client, seq, reply.as_ref());
+		},
+		Command::GetSourceOutputInfo(index) => {
+			let info = client
+				.record_streams
+				.values()
+				.find(|stream| stream.stream_index == index)
+				.map(|stream| stream.source_output_info(client.id));
+			return reply_or_no_entity(client, seq, info.as_ref());
+		},
+		Command::GetSourceOutputInfoList => {
+			let list: pulse::SourceOutputInfoList = client
 				.record_streams
 				.values()
 				.map(|stream| stream.source_output_info(client.id))
 				.collect();
-			write_reply(client, seq, &reply, client.protocol_version)?;
-			Ok(())
+			return client.reply(seq, &list);
 		},
-		pulse::Command::GetSourceOutputInfo(index) => {
-			match client
-				.record_streams
-				.values()
-				.find(|stream| stream.stream_index == index)
-			{
-				Some(stream) => {
-					let info = stream.source_output_info(client.id);
-					write_reply(client, seq, &info, client.protocol_version)?;
-				},
-				None => pulse::write_error(
-					&mut ClientWriter(&mut client.outgoing),
-					seq,
-					&pulse::PulseError::NoEntity,
-				)?,
-			}
-			Ok(())
-		},
-		pulse::Command::GetSourceInfoList => {
-			let mut reply: pulse::SourceInfoList = server.sources.clone();
-			for source in &mut reply {
-				source.muted = server.source_muted;
-				source.cvolume = linear_to_cvolume(&[server.source_volume]);
-			}
-			write_reply(client, seq, &reply, client.protocol_version)?;
-			Ok(())
-		},
-		pulse::Command::LookupSource(name) => {
-			if !server.sources.is_empty() && record::selects_source(None, Some(&name)) {
-				write_reply(
-					client,
-					seq,
-					&pulse::LookupReply(record::SOURCE_INDEX),
-					client.protocol_version,
-				)?;
-			} else {
-				pulse::write_error(
-					&mut ClientWriter(&mut client.outgoing),
-					seq,
-					&pulse::PulseError::NoEntity,
-				)?;
-			}
-			Ok(())
-		},
-		pulse::Command::CreateRecordStream(params) => create_record_stream(client, server, seq, params),
-		pulse::Command::DeleteRecordStream(channel) => {
-			client.record_streams.remove(&channel);
-			pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
-			Ok(())
-		},
-		pulse::Command::CorkRecordStream(params) => {
-			if let Some(stream) = client.record_streams.get_mut(&params.channel) {
-				stream.corked = params.cork;
-			}
-			pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
-			Ok(())
-		},
-		pulse::Command::FlushRecordStream(channel) => {
-			if let Some(stream) = client.record_streams.get_mut(&channel) {
-				stream.flush();
-			}
-			pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
-			Ok(())
-		},
-		pulse::Command::GetRecordLatency(pulse::LatencyParams { channel, now, .. }) => {
-			if let Some(stream) = client.record_streams.get(&channel) {
-				let reply = pulse::RecordLatency {
-					sink_usec: 0,
-					source_usec: 0,
-					playing: !stream.corked,
-					local_time: now,
-					remote_time: time::SystemTime::now(),
-					write_offset: (stream.sent + stream.pending_bytes() as u64) as i64,
-					read_offset: stream.sent as i64,
-				};
-				write_reply(client, seq, &reply, client.protocol_version)?;
-			} else {
-				pulse::write_error(
-					&mut ClientWriter(&mut client.outgoing),
-					seq,
-					&pulse::PulseError::NoEntity,
-				)?;
-			}
-			Ok(())
-		},
-		pulse::Command::SetRecordStreamBufferAttr(params) => {
-			if let Some(stream) = client.record_streams.get_mut(&params.index) {
-				stream.buffer_attr = params.buffer_attr;
-				record::configure_record_buffer(&mut stream.buffer_attr, &stream.spec);
-				let buffer_attr = stream.buffer_attr;
-				write_reply(
-					client,
-					seq,
-					&pulse::SetRecordStreamBufferAttrReply {
-						buffer_attr,
-						configured_source_latency: 0,
-					},
-					client.protocol_version,
-				)?;
-			} else {
-				pulse::write_error(
-					&mut ClientWriter(&mut client.outgoing),
-					seq,
-					&pulse::PulseError::NoEntity,
-				)?;
-			}
-			Ok(())
-		},
-		pulse::Command::SetRecordStreamName(_)
-		| pulse::Command::UpdateRecordStreamProplist(_)
-		| pulse::Command::RemoveRecordStreamProplist(_)
-		| pulse::Command::SetDefaultSource(_)
-		| pulse::Command::SuspendSource(_) => {
-			pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
-			Ok(())
-		},
-		pulse::Command::SetSourceVolume(params) => {
-			server.source_volume = cvolume_to_linear(&params.volume, 1)[0];
-			pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
-			Ok(())
-		},
-		pulse::Command::SetSourceMute(params) => {
-			server.source_muted = params.mute;
-			pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
-			Ok(())
-		},
-		pulse::Command::SetSourceOutputVolume(params) => {
+		Command::SetSourceOutputVolume(params) => {
 			for stream in client.record_streams.values_mut() {
 				if stream.stream_index == params.index {
 					stream.volume = cvolume_to_linear(&params.volume, 1)[0];
 				}
 			}
-			pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
-			Ok(())
 		},
-		pulse::Command::SetSourceOutputMute(params) => {
+		Command::SetSourceOutputMute(params) => {
 			for stream in client.record_streams.values_mut() {
 				if stream.stream_index == params.index {
 					stream.muted = params.mute;
 				}
 			}
-			pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
-			Ok(())
 		},
-		pulse::Command::Subscribe(_) => {
-			pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
-			Ok(())
-		},
-		pulse::Command::CreatePlaybackStream(params) => {
-			let mut sample_spec = params.sample_spec;
-			let mut spec_from_formats = false;
-			if sample_spec.format == pulse::SampleFormat::Invalid
-				&& let Some(format) = params.formats.iter().find_map(|f| match sample_spec_from_format(f) {
-					Ok(ss) => Some(ss),
-					Err(e) => {
-						tracing::warn!("rejecting invalid format: {:#}", e);
-						None
-					},
-				}) {
-				sample_spec = format;
-				spec_from_formats = true;
-			}
 
-			if !is_supported_format(sample_spec.format) {
-				tracing::warn!("rejecting unsupported sample format {:?}", sample_spec.format);
-				pulse::write_error(
-					&mut ClientWriter(&mut client.outgoing),
-					seq,
-					&pulse::PulseError::NotSupported,
-				)?;
-				return Ok(());
-			}
-
-			// When fix_channels is set, the client expects the stream to be fixed
-			// to the sink's channel configuration (used by winepulse for probing).
-			let (stream_spec, stream_channel_map) = if params.flags.fix_channels {
-				let mut fixed_spec = sample_spec;
-				fixed_spec.channels = server.capture_spec.channels;
-				let fixed_map = server.sinks[0].channel_map;
-				(fixed_spec, fixed_map)
-			} else {
-				(sample_spec, params.channel_map)
-			};
-
-			// Validate the effective spec (after format/fix_channels fallbacks,
-			// which Wine relies on) before any arithmetic or allocation uses it.
-			// Like PulseAudio, the channel map must match an explicit spec.
-			let explicit_map = (!params.flags.fix_channels && !spec_from_formats).then_some(&stream_channel_map);
-			if let Err(reason) = validate_sample_spec(&stream_spec, explicit_map) {
-				tracing::warn!("rejecting playback stream: {reason}");
-				pulse::write_error(
-					&mut ClientWriter(&mut client.outgoing),
-					seq,
-					&pulse::PulseError::Invalid,
-				)?;
-				return Ok(());
-			}
-
-			let buffer = match DynPlaybackBuffer::new(stream_spec, stream_channel_map, server.capture_spec) {
-				Ok(buffer) => buffer,
-				Err(reason) => {
-					tracing::warn!("rejecting playback stream: {reason}");
-					pulse::write_error(
-						&mut ClientWriter(&mut client.outgoing),
-						seq,
-						&pulse::PulseError::NotSupported,
-					)?;
-					return Ok(());
-				},
-			};
-
-			let mut buffer_attr = params.buffer_attr;
-			configure_buffer(&mut buffer_attr, &stream_spec);
-
-			let target_length = buffer_attr.target_length;
-			let flags = params.flags;
-
-			let cvolume = params
-				.cvolume
-				.unwrap_or_else(|| pulse::ChannelVolume::norm(stream_spec.channels));
-			let volume = cvolume_to_linear(&cvolume, server.capture_channels);
-			let muted = params.flags.start_muted == Some(true);
-
-			let mut stream = PlaybackStream {
-				stream_index: server.next_stream_index,
-				state: StreamState::Prebuffering(buffer_attr.pre_buffering as u64),
-				buffer_attr,
-				buffer,
-				volume,
-				muted,
-				// Mirrors pa_memblockq_set_tlength: seed missing = tlength so the first
-				// pop_missing() immediately issues the initial REQUEST for a full buffer-fill.
-				missing: target_length as i64,
-				requested: 0,
-				played_bytes: 0,
-				write_offset: 0,
-				read_offset: 0,
-				drains: Vec::new(),
-				underrun: false,
-			};
-
-			if buffer_attr.pre_buffering == 0 || flags.start_corked {
-				stream.state = StreamState::Corked;
-			}
-
-			let channel = server.next_playback_channel_index;
-			server.next_playback_channel_index += 1;
-
-			let stream_index = server.next_stream_index;
-			server.next_stream_index += 1;
-
-			client.playback_streams.insert(channel, stream);
-
-			// Pop the initial missing demand so the wire reply carries the correct seeding
-			// REQUEST size, mirroring PA's playback_stream_new() → pop_missing() call.
-			let initial_req = {
-				let stream = client.playback_streams.get_mut(&channel).unwrap();
-				let in_prebuf = matches!(stream.state, StreamState::Prebuffering(_));
-				let min_req = stream.buffer_attr.minimum_request_length as usize;
-				pop_missing(&mut stream.missing, &mut stream.requested, min_req, in_prebuf)
-			};
-
-			let sink_name = CString::new(SINK_NAME).unwrap();
-			let reply = pulse::CreatePlaybackStreamReply {
-				channel,
-				stream_index,
-				sample_spec: stream_spec,
-				channel_map: stream_channel_map,
-				buffer_attr,
-				requested_bytes: initial_req as u32,
-				sink_name: Some(sink_name),
-				format: server.default_format_info.clone(),
-				stream_latency: 10000,
-				..Default::default()
-			};
-
-			write_reply(client, seq, &reply, client.protocol_version)?;
-			Ok(())
-		},
-		pulse::Command::DrainPlaybackStream(channel) => {
-			// Mirrors PulseAudio: acknowledged at once when nothing is left to
-			// play, otherwise by the clock once the buffer has played out (a
-			// corked stream waits for its uncork). See `PlaybackStream::drains`.
-			if let Some(stream) = client.playback_streams.get_mut(&channel) {
-				if stream.buffer.available_frames() == 0 && stream.drains.is_empty() {
-					pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
-				} else {
-					stream.drains.push(seq);
-					if matches!(stream.state, StreamState::Prebuffering(_)) {
-						stream.state = StreamState::Playing;
-					}
-				}
-			} else {
-				pulse::write_error(
-					&mut ClientWriter(&mut client.outgoing),
-					seq,
-					&pulse::PulseError::NoEntity,
-				)?;
-			}
-			Ok(())
-		},
-		pulse::Command::GetPlaybackLatency(pulse::LatencyParams { channel, now, .. }) => {
-			if let Some(stream) = client.playback_streams.get_mut(&channel) {
-				let reply = pulse::PlaybackLatency {
-					sink_usec: 10000,
-					source_usec: 0,
-					playing: matches!(stream.state, StreamState::Playing),
-					local_time: now,
-					remote_time: time::SystemTime::now(),
-					write_offset: stream.write_offset as i64,
-					read_offset: stream.read_offset as i64,
-					underrun_for: u64::MAX,
-					playing_for: stream.played_bytes,
-				};
-
-				write_reply(client, seq, &reply, client.protocol_version)?;
-			} else {
-				pulse::write_error(
-					&mut ClientWriter(&mut client.outgoing),
-					seq,
-					&pulse::PulseError::NoEntity,
-				)?;
-			}
-
-			Ok(())
-		},
-		pulse::Command::UpdatePlaybackStreamProplist(_) => {
-			pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
-			Ok(())
-		},
-		pulse::Command::CorkPlaybackStream(params) => {
-			if let Some(stream) = client.playback_streams.get_mut(&params.channel) {
-				if params.cork {
-					// Cork: pause the stream from any playing-like state.
-					if matches!(stream.state, StreamState::Playing | StreamState::Prebuffering(_)) {
-						stream.state = StreamState::Corked;
-					}
-				} else {
-					// Uncork: resume from corked state.
-					// Mirrors PA's PA_SINK_INPUT_MESSAGE_SET_STATE handler:
-					//   prebuf_force() sets in_prebuf=true, then handle_seek() → pop_missing()
-					//   immediately issues a seeding REQUEST from the command handler (not
-					//   deferred to the audio clock) for low startup latency.
-					if stream.state == StreamState::Corked {
-						let min_req = stream.buffer_attr.minimum_request_length as usize;
-						stream.state = StreamState::Playing;
-						stream.prebuf_force();
-
-						// Accounting is unchanged: the client keeps any credit it
-						// holds. pop_missing with in_prebuf=true bypasses the min_req
-						// gate, ensuring an immediate REQUEST even when missing < min_req.
-						// A draining stream is emptying, not refilling.
-						let req = if stream.drains.is_empty() {
-							pop_missing(&mut stream.missing, &mut stream.requested, min_req, true)
-						} else {
-							0
-						};
-						if req > 0 {
-							pulse::write_command_message(
-								&mut ClientWriter(&mut client.outgoing),
-								u32::MAX,
-								&pulse::Command::Request(pulse::Request {
-									channel: params.channel,
-									length: req as u32,
-								}),
-								client.protocol_version,
-							)?;
-						}
-					}
-				}
-			}
-
-			pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
-			Ok(())
-		},
-		pulse::Command::FlushPlaybackStream(channel) => {
-			if let Some(stream) = client.playback_streams.get_mut(&channel) {
-				// Mirrors `pa_memblockq_flush_write(bq, false)`: the dropped bytes
-				// become demand, requested on the next clock tick. libpulse keeps
-				// its credit across a flush, so the server's mirror does too.
-				stream.missing += stream.buffer.len_bytes() as i64;
-				stream.buffer.clear();
-				stream.played_bytes = 0;
-				stream.read_offset = stream.write_offset;
-				if matches!(stream.state, StreamState::Playing | StreamState::Prebuffering(_)) {
-					stream.prebuf_force();
-				}
-			}
-
-			pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
-			Ok(())
-		},
-		pulse::Command::Extension(_) => {
-			pulse::write_error(
-				&mut ClientWriter(&mut client.outgoing),
-				seq,
-				&pulse::PulseError::NoExtension,
-			)?;
-			Ok(())
-		},
-		pulse::Command::SetSinkInputVolume(params) => {
-			for stream in client.playback_streams.values_mut() {
-				if stream.stream_index == params.index {
-					stream.volume = cvolume_to_linear(&params.volume, server.capture_channels);
-				}
-			}
-			pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
-			Ok(())
-		},
-		pulse::Command::SetSinkInputMute(params) => {
-			for stream in client.playback_streams.values_mut() {
-				if stream.stream_index == params.index {
-					stream.muted = params.mute;
-				}
-			}
-			pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
-			Ok(())
-		},
-		pulse::Command::SetSinkVolume(params) => {
-			server.sink_volume = cvolume_to_linear(&params.volume, server.capture_channels);
-			pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
-			Ok(())
-		},
-		pulse::Command::SetSinkMute(params) => {
-			server.sink_muted = params.mute;
-			pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
-			Ok(())
-		},
-		pulse::Command::DeletePlaybackStream(channel) => {
-			// Like PulseAudio's playback_stream_unlink: a pending drain is
-			// answered with an error, never left without a reply.
-			if let Some(stream) = client.playback_streams.remove(&channel) {
-				for tag in stream.drains {
-					pulse::write_error(
-						&mut ClientWriter(&mut client.outgoing),
-						tag,
-						&pulse::PulseError::NoEntity,
-					)?;
-				}
-			}
-			pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
-			Ok(())
-		},
-		pulse::Command::LookupSink(name) => {
-			let sink_name = CString::new(SINK_NAME).unwrap();
-			if name == sink_name {
-				write_reply(client, seq, &pulse::LookupReply(1), client.protocol_version)?;
-			} else {
-				pulse::write_error(
-					&mut ClientWriter(&mut client.outgoing),
-					seq,
-					&pulse::PulseError::NoEntity,
-				)?;
-			}
-			Ok(())
-		},
-		pulse::Command::Stat => {
-			write_reply(client, seq, &pulse::StatInfo::default(), client.protocol_version)?;
-			Ok(())
-		},
-		pulse::Command::TriggerPlaybackStream(channel) => {
-			if let Some(stream) = client.playback_streams.get_mut(&channel)
-				&& matches!(stream.state, StreamState::Prebuffering(_))
-			{
-				stream.state = StreamState::Playing;
-			}
-			pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
-			Ok(())
-		},
-		pulse::Command::PrebufPlaybackStream(channel) => {
-			if let Some(stream) = client.playback_streams.get_mut(&channel)
-				&& matches!(stream.state, StreamState::Playing)
-			{
-				stream.prebuf_force();
-			}
-			pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), seq)?;
-			Ok(())
-		},
-		pulse::Command::GetSinkInputInfo(index) => {
-			let info = client
-				.playback_streams
-				.values()
-				.find(|s| s.stream_index == index)
-				.map(|s| sink_input_info_from_stream(s, client.id));
-
-			if let Some(info) = info {
-				write_reply(client, seq, &info, client.protocol_version)?;
-			} else {
-				pulse::write_error(
-					&mut ClientWriter(&mut client.outgoing),
-					seq,
-					&pulse::PulseError::NoEntity,
-				)?;
-			}
-			Ok(())
-		},
-		pulse::Command::GetSinkInputInfoList => {
-			let list: pulse::SinkInputInfoList = client
-				.playback_streams
-				.values()
-				.map(|s| sink_input_info_from_stream(s, client.id))
-				.collect();
-			write_reply(client, seq, &list, client.protocol_version)?;
-			Ok(())
-		},
-		pulse::Command::SetPlaybackStreamBufferAttr(params) => {
-			if let Some(stream) = client.playback_streams.get_mut(&params.index) {
-				stream.buffer_attr = params.buffer_attr;
-				let sample_spec = stream.buffer.sample_spec();
-				configure_buffer(&mut stream.buffer_attr, &sample_spec);
-
-				// Re-seed missing for the new target (buffered + credit + missing =
-				// target), so the next pop_missing() issues a correctly-sized REQUEST.
-				let new_target = i64::from(stream.buffer_attr.target_length);
-				let buf_len = stream.buffer.len_bytes() as i64;
-				stream.missing = new_target - buf_len - stream.requested;
-
-				let buffer_attr = stream.buffer_attr;
-				write_reply(
-					client,
-					seq,
-					&pulse::SetPlaybackStreamBufferAttrReply {
-						buffer_attr,
-						configured_sink_latency: 10000,
-					},
-					client.protocol_version,
-				)?;
-			} else {
-				pulse::write_error(
-					&mut ClientWriter(&mut client.outgoing),
-					seq,
-					&pulse::PulseError::NoEntity,
-				)?;
-			}
-			Ok(())
-		},
-		pulse::Command::GetModuleInfoList => {
-			let reply: pulse::ModuleInfoList = Vec::new();
-			write_reply(client, seq, &reply, client.protocol_version)?;
-			Ok(())
-		},
-		pulse::Command::GetSampleInfoList => {
-			let reply: pulse::SampleInfoList = Vec::new();
-			write_reply(client, seq, &reply, client.protocol_version)?;
-			Ok(())
-		},
-		_ => {
-			tracing::warn!("ignoring command {:?}", cmd.tag());
-			pulse::write_error(
-				&mut ClientWriter(&mut client.outgoing),
-				seq,
-				&pulse::PulseError::NotImplemented,
-			)?;
-			Ok(())
+		Command::UpdatePlaybackStreamProplist(_)
+		| Command::SetRecordStreamName(_)
+		| Command::UpdateRecordStreamProplist(_)
+		| Command::RemoveRecordStreamProplist(_) => {},
+		command => {
+			tracing::warn!("ignoring command {:?}", command.tag());
+			return client.refuse(seq, PulseError::NotImplemented);
 		},
 	}
+	client.ack(seq)
+}
+
+/// The sample spec a stream asks for, or the first usable one of its formats.
+/// The flag says whether it came from the formats.
+fn requested_spec(spec: pulse::SampleSpec, formats: &[pulse::FormatInfo]) -> (pulse::SampleSpec, bool) {
+	if spec.format != pulse::SampleFormat::Invalid {
+		return (spec, false);
+	}
+	let parse = |format| {
+		sample_spec_from_format(format)
+			.inspect_err(|e| tracing::warn!("rejecting invalid format: {e:#}"))
+			.ok()
+	};
+	match formats.iter().find_map(parse) {
+		Some(spec) => (spec, true),
+		None => (spec, false),
+	}
+}
+
+fn create_playback_stream(
+	client: &mut Client,
+	server: &mut ServerState,
+	seq: u32,
+	params: pulse::PlaybackStreamParams,
+) -> Result<(), Error> {
+	let flags = params.flags;
+	let (mut spec, from_formats) = requested_spec(params.sample_spec, &params.formats);
+	if !is_supported_format(spec.format) {
+		tracing::warn!("rejecting unsupported sample format {:?}", spec.format);
+		return client.refuse(seq, PulseError::NotSupported);
+	}
+	// When fix_channels is set, the client expects the stream to be fixed
+	// to the sink's channel configuration (used by winepulse for probing).
+	let mut channel_map = params.channel_map;
+	if flags.fix_channels {
+		spec.channels = server.channels();
+		channel_map = server.sink.channel_map;
+	}
+	// Validate the effective spec (after format/fix_channels fallbacks,
+	// which Wine relies on) before any arithmetic or allocation uses it.
+	// Like PulseAudio, the channel map must match an explicit spec.
+	let explicit_map = (!flags.fix_channels && !from_formats).then_some(&channel_map);
+	if let Err(reason) = validate_sample_spec(&spec, explicit_map) {
+		tracing::warn!("rejecting playback stream: {reason}");
+		return client.refuse(seq, PulseError::Invalid);
+	}
+	let buffer = match DynPlaybackBuffer::new(spec, channel_map, server.capture_spec) {
+		Ok(buffer) => buffer,
+		Err(reason) => {
+			tracing::warn!("rejecting playback stream: {reason}");
+			return client.refuse(seq, PulseError::NotSupported);
+		},
+	};
+
+	let mut buffer_attr = params.buffer_attr;
+	configure_buffer(&mut buffer_attr, &spec);
+	let cvolume = params
+		.cvolume
+		.unwrap_or_else(|| pulse::ChannelVolume::norm(spec.channels));
+	let stream_index = server.take_stream_index();
+	let mut stream = PlaybackStream {
+		stream_index,
+		state: if buffer_attr.pre_buffering == 0 || flags.start_corked {
+			StreamState::Corked
+		} else {
+			StreamState::Prebuffering(buffer_attr.pre_buffering as u64)
+		},
+		buffer_attr,
+		buffer,
+		volume: cvolume_to_linear(&cvolume, server.channels()),
+		muted: flags.start_muted == Some(true),
+		// Mirrors pa_memblockq_set_tlength: seed missing = tlength so the first
+		// request immediately asks for a full buffer-fill.
+		missing: i64::from(buffer_attr.target_length),
+		requested: 0,
+		played_bytes: 0,
+		write_offset: 0,
+		read_offset: 0,
+		drains: Vec::new(),
+		underrun: false,
+	};
+	// The reply carries the first request, mirroring PA's playback_stream_new()
+	// → pop_missing() call.
+	let requested_bytes = stream.take_request(false).unwrap_or(0);
+	let channel = server.next_playback_channel_index;
+	server.next_playback_channel_index += 1;
+	client.playback_streams.insert(channel, stream);
+
+	let reply = pulse::CreatePlaybackStreamReply {
+		channel,
+		stream_index,
+		sample_spec: spec,
+		channel_map,
+		buffer_attr,
+		requested_bytes,
+		sink_name: Some(SINK_NAME.to_owned()),
+		format: server.default_format_info.clone(),
+		stream_latency: SINK_LATENCY_US,
+		..Default::default()
+	};
+	client.reply(seq, &reply)
 }
 
 /// A record stream from the microphone source, in the format the client asks
@@ -681,28 +419,18 @@ fn create_record_stream(
 	seq: u32,
 	params: pulse::RecordStreamParams,
 ) -> Result<(), Error> {
-	if server.sources.is_empty() || !record::selects_source(params.source_index, params.source_name.as_ref()) {
+	let source = server
+		.source()
+		.filter(|_| record::selects_source(params.source_index, params.source_name.as_ref()));
+	let Some(source) = source else {
 		tracing::debug!(
 			source = ?params.source_name,
 			"Refusing a record stream: the only source is the microphone, when it is on"
 		);
-		pulse::write_error(
-			&mut ClientWriter(&mut client.outgoing),
-			seq,
-			&pulse::PulseError::NoEntity,
-		)?;
-		return Ok(());
-	}
+		return client.refuse(seq, PulseError::NoEntity);
+	};
 
-	let mut sample_spec = params.sample_spec;
-	let mut spec_from_formats = false;
-	if sample_spec.format == pulse::SampleFormat::Invalid
-		&& let Some(format) = params.formats.iter().find_map(|f| sample_spec_from_format(f).ok())
-	{
-		sample_spec = format;
-		spec_from_formats = true;
-	}
-	let source = &server.sources[0];
+	let (mut sample_spec, spec_from_formats) = requested_spec(params.sample_spec, &params.formats);
 	let mut channel_map = params.channel_map;
 	// Flags that leave a property to the source take the source's.
 	if params.flags.fix_format {
@@ -718,12 +446,7 @@ fn create_record_stream(
 	let explicit_map = (!params.flags.fix_channels && !spec_from_formats).then_some(&channel_map);
 	if let Err(reason) = validate_sample_spec(&sample_spec, explicit_map) {
 		tracing::warn!("rejecting record stream: {reason}");
-		pulse::write_error(
-			&mut ClientWriter(&mut client.outgoing),
-			seq,
-			&pulse::PulseError::Invalid,
-		)?;
-		return Ok(());
+		return client.refuse(seq, PulseError::Invalid);
 	}
 	if channel_map.num_channels() != sample_spec.channels {
 		channel_map = match sample_spec.channels {
@@ -731,12 +454,7 @@ fn create_record_stream(
 			2 => pulse::ChannelMap::stereo(),
 			channels => {
 				tracing::warn!(channels, "rejecting record stream: no channel map");
-				pulse::write_error(
-					&mut ClientWriter(&mut client.outgoing),
-					seq,
-					&pulse::PulseError::Invalid,
-				)?;
-				return Ok(());
+				return client.refuse(seq, PulseError::Invalid);
 			},
 		};
 	}
@@ -755,12 +473,7 @@ fn create_record_stream(
 		Ok(stream) => stream,
 		Err(reason) => {
 			tracing::warn!("rejecting record stream: {reason}");
-			pulse::write_error(
-				&mut ClientWriter(&mut client.outgoing),
-				seq,
-				&pulse::PulseError::NotSupported,
-			)?;
-			return Ok(());
+			return client.refuse(seq, PulseError::NotSupported);
 		},
 	};
 	stream.muted = params.flags.start_muted == Some(true);
@@ -789,297 +502,16 @@ fn create_record_stream(
 		suspended: false,
 		format: format_info(&sample_spec),
 	};
-	write_reply(client, seq, &reply, client.protocol_version)
+	client.reply(seq, &reply)
 }
 
-/// The PCM `FormatInfo` of a stream's sample spec.
-fn format_info(spec: &pulse::SampleSpec) -> pulse::FormatInfo {
-	let mut props = pulse::Props::new();
-	props.set(
-		pulse::Prop::FormatChannels,
-		CString::new(spec.channels.to_string()).unwrap(),
-	);
-	props.set(
-		pulse::Prop::FormatRate,
-		CString::new(spec.sample_rate.to_string()).unwrap(),
-	);
-	pulse::FormatInfo {
-		encoding: pulse::FormatEncoding::Pcm,
-		props,
-	}
-}
-
-fn is_supported_format(format: pulse::SampleFormat) -> bool {
-	matches!(
-		format,
-		pulse::SampleFormat::U8
-			| pulse::SampleFormat::S16Le
-			| pulse::SampleFormat::S16Be
-			| pulse::SampleFormat::Float32Le
-			| pulse::SampleFormat::Float32Be
-			| pulse::SampleFormat::S32Le
-			| pulse::SampleFormat::S32Be
-			| pulse::SampleFormat::S24Le
-			| pulse::SampleFormat::S24Be
-	)
-}
-
-fn sample_spec_from_format(f: &pulse::FormatInfo) -> Result<pulse::SampleSpec, Error> {
-	let format = f
-		.props
-		.get(pulse::Prop::FormatSampleFormat)
-		.ok_or_else(|| -> Error { "missing sample format".into() })?;
-	let rate = f
-		.props
-		.get(pulse::Prop::FormatRate)
-		.ok_or_else(|| -> Error { "missing sample rate".into() })?;
-	let channels = f
-		.props
-		.get(pulse::Prop::FormatChannels)
-		.ok_or_else(|| -> Error { "missing channel count".into() })?;
-
-	let format_str = sanitize_prop_str(format)?;
-	let format = match format_str {
-		"s16le" => pulse::SampleFormat::S16Le,
-		"s16be" => pulse::SampleFormat::S16Be,
-		"u8" => pulse::SampleFormat::U8,
-		"s32le" => pulse::SampleFormat::S32Le,
-		"s32be" => pulse::SampleFormat::S32Be,
-		"s24le" => pulse::SampleFormat::S24Le,
-		"s24be" => pulse::SampleFormat::S24Be,
-		"float32le" => pulse::SampleFormat::Float32Le,
-		"float32be" => pulse::SampleFormat::Float32Be,
-		_ => return Err(format!("unsupported sample format: {format_str:?}").into()),
-	};
-
-	let rate = sanitize_prop_str(rate)?
-		.parse()
-		.map_err(|e| -> Error { format!("invalid sample rate {rate:?}: {e}").into() })?;
-
-	let channels = sanitize_prop_str(channels)?
-		.parse()
-		.map_err(|e| -> Error { format!("invalid channel count {channels:?}: {e}").into() })?;
-
-	Ok(pulse::SampleSpec {
-		format,
-		sample_rate: rate,
-		channels,
-	})
-}
-
-fn sanitize_prop_str(b: &[u8]) -> Result<&str, Error> {
-	let s = CStr::from_bytes_with_nul(b).map_err(|e| -> Error { format!("invalid string: {e}").into() })?;
-	let s = s
-		.to_str()
-		.map_err(|e| -> Error { format!("invalid utf-8: {e}").into() })?;
-	Ok(s.trim_matches('"'))
-}
-
-pub(super) fn handle_stream_write(
-	playback_streams: &mut BTreeMap<u32, PlaybackStream>,
-	outgoing: &mut BytesMut,
-	protocol_version: u16,
-	desc: pulse::Descriptor,
-	payload: &[u8],
-) -> Result<(), Error> {
-	let stream = playback_streams
-		.get_mut(&desc.channel)
-		.ok_or_else(|| -> Error { format!("invalid channel {}", desc.channel).into() })?;
-
-	if desc.offset != 0 {
-		tracing::warn!("seeking not supported, ignoring offset {}", desc.offset);
-	}
-
-	// libpulse charges the whole write against its credit, including any part
-	// dropped as overflow below, and may go negative (it writes whole chunks).
-	stream.requested -= payload.len() as i64;
-
-	let buffer_len = stream.buffer.len_bytes();
-	let remaining = (stream.buffer_attr.max_length as usize).saturating_sub(buffer_len);
-	let payload = if payload.len() > remaining {
-		pulse::write_command_message(
-			&mut ClientWriter(outgoing),
-			u32::MAX,
-			&pulse::Command::Overflow(payload.len().saturating_sub(remaining) as u32),
-			protocol_version,
-		)?;
-		&payload[..remaining]
-	} else {
-		payload
-	};
-
-	if let StreamState::Prebuffering(n) = stream.state {
-		let needed = n.saturating_sub(payload.len() as u64);
-		if needed > 0 {
-			stream.state = StreamState::Prebuffering(needed);
-		} else {
-			tracing::debug!("Starting playback for stream {}", desc.channel);
-			pulse::write_command_message(
-				&mut ClientWriter(outgoing),
-				u32::MAX,
-				&pulse::Command::Started(desc.channel),
-				protocol_version,
-			)?;
-			stream.state = StreamState::Playing;
-		}
-	}
-
-	stream.buffer.write(payload);
-	stream.write_offset += payload.len() as u64;
-
-	Ok(())
-}
-
-/// PA_CHANNELS_MAX; also the width of the playback buffer's per-frame scratch.
-const MAX_STREAM_CHANNELS: u8 = 32;
-/// PA_RATE_MAX.
-const MAX_STREAM_RATE: u32 = 48_000 * 16;
-
-/// Check a stream sample spec (and, for an explicit spec, its channel map)
-/// against the ranges PulseAudio itself accepts. A zero channel count or rate
-/// would otherwise reach frame-size and resampler division.
-fn validate_sample_spec(spec: &pulse::SampleSpec, channel_map: Option<&pulse::ChannelMap>) -> Result<(), String> {
-	if !is_supported_format(spec.format) {
-		return Err(format!("unsupported sample format {:?}", spec.format));
-	}
-	if !(1..=MAX_STREAM_CHANNELS).contains(&spec.channels) {
-		return Err(format!(
-			"channel count {} is outside 1..={MAX_STREAM_CHANNELS}",
-			spec.channels
-		));
-	}
-	if !(1..=MAX_STREAM_RATE).contains(&spec.sample_rate) {
-		return Err(format!(
-			"sample rate {} is outside 1..={MAX_STREAM_RATE}",
-			spec.sample_rate
-		));
-	}
-	if let Some(map) = channel_map
-		&& map.num_channels() != spec.channels
-	{
-		return Err(format!(
-			"channel map has {} channels but the sample spec has {}",
-			map.num_channels(),
-			spec.channels
-		));
-	}
-	Ok(())
-}
-
-/// Negotiate playback buffer attributes, as PulseAudio's
-/// `fix_playback_buffer_attr` does, for a spec accepted by `validate_sample_spec`.
-///
-/// `u32::MAX` selects a default. Arithmetic is done in `u64` so client values
-/// cannot overflow, and the result always satisfies:
-/// every value is a whole number of frames; `frame <= minreq`;
-/// `2 * minreq <= tlength <= maxlength <= 1 s`; `prebuf <= tlength`.
-fn configure_buffer(attr: &mut pulse::stream::BufferAttr, spec: &pulse::SampleSpec) {
-	let frame = (spec.channels as u64 * spec.format.bytes_per_sample() as u64).max(1);
-	let align_up = |bytes: u64, unit: u64| bytes.div_ceil(unit) * unit;
-	let align_down = |bytes: u64| bytes / frame * frame;
-	// One 10 ms block, a whole number of frames (at least one).
-	let len_10ms = align_down(frame * u64::from(spec.sample_rate) / 100).max(frame);
-	// Half a block, but at least one frame (a block may be a single frame).
-	let half_10ms = align_up(len_10ms / 2, frame).max(frame);
-	let cap = len_10ms * 100;
-
-	let mut max_length = match attr.max_length {
-		u32::MAX => len_10ms * 20,
-		requested => align_up(u64::from(requested), frame),
-	}
-	// Room for at least two minimum requests.
-	.clamp(2 * half_10ms, cap);
-
-	let mut minimum_request_length = match attr.minimum_request_length {
-		u32::MAX => half_10ms,
-		requested => align_up(u64::from(requested), frame).max(half_10ms),
-	};
-	// SDL sets minreq to one mix buffer and writes only when at least that
-	// much is writable. A 200 ms default would shrink a longer mix buffer and
-	// the initial credit would never reach it, so the callback would not run.
-	// Grow the buffer (up to one second) to hold two of those requests.
-	if attr.minimum_request_length != u32::MAX {
-		let room = minimum_request_length.saturating_mul(2).min(cap);
-		if room > max_length {
-			max_length = room;
-		}
-	}
-	minimum_request_length = minimum_request_length.min(align_down(max_length / 2).max(frame));
-
-	let target_length = match attr.target_length {
-		u32::MAX => align_up(len_10ms * 6, minimum_request_length),
-		requested => align_up(u64::from(requested), minimum_request_length).max(len_10ms * 6),
-	}
-	.min(max_length)
-	.max(2 * minimum_request_length);
-
-	let pre_buffering = match attr.pre_buffering {
-		u32::MAX => target_length,
-		requested => align_up(u64::from(requested), minimum_request_length).min(target_length),
-	};
-
-	// Every value is bounded by `cap` (1 s of at most 32 x 4-byte channels at
-	// PA_RATE_MAX), which fits in u32.
-	let narrow = |bytes: u64| u32::try_from(bytes).unwrap_or(u32::MAX);
-	attr.max_length = narrow(max_length);
-	attr.minimum_request_length = narrow(minimum_request_length);
-	attr.target_length = narrow(target_length);
-	attr.pre_buffering = narrow(pre_buffering);
-}
-
-fn write_reply<T: pulse::CommandReply + std::fmt::Debug>(
-	client: &mut Client,
-	seq: u32,
-	reply: &T,
-	version: u16,
-) -> Result<(), Error> {
-	tracing::trace!("sending reply [{}] ({}): {:#?}", seq, version, reply);
-	// Reuse a per-client scratch buffer instead of `write_reply_message`'s
-	// temporary `Vec::new()`, avoiding malloc/realloc churn on periodic
-	// `GetPlaybackLatency` queries.
-	client.reply_scratch.clear();
-	let len = pulse::encode_reply_message(&mut client.reply_scratch, seq, reply, version)?;
-	client.outgoing.extend_from_slice(&client.reply_scratch[..len]);
-	if client.reply_scratch.capacity() > 4096 {
-		client.reply_scratch.shrink_to(4096);
-	}
-	Ok(())
-}
-
-/// Convert a PulseAudio `ChannelVolume` to N linear gain values.
-/// If the volume has fewer channels than `out_channels`, the last
-/// volume value is repeated. If more, only the first `out_channels` are taken.
-fn cvolume_to_linear(cv: &pulse::ChannelVolume, out_channels: u8) -> Vec<f32> {
-	let vols = cv.channels();
-	let n = out_channels as usize;
-	(0..n)
-		.map(|i| {
-			if i < vols.len() {
-				vols[i].to_linear()
-			} else if !vols.is_empty() {
-				vols[vols.len() - 1].to_linear()
-			} else {
-				1.0
-			}
-		})
-		.collect()
-}
-
-fn linear_to_cvolume(vol: &[f32]) -> pulse::ChannelVolume {
-	let mut cv = pulse::ChannelVolume::empty();
-	for &v in vol {
-		cv.push(pulse::Volume::from_linear(v));
-	}
-	cv
-}
-
-fn sink_input_info_from_stream(stream: &PlaybackStream, client_id: u32) -> pulse::SinkInputInfo {
+fn sink_input_info(stream: &PlaybackStream, client_id: u32) -> pulse::SinkInputInfo {
 	let sample_spec = stream.buffer.sample_spec();
 	pulse::SinkInputInfo {
 		index: stream.stream_index,
 		name: CString::new(format!("stream-{}", stream.stream_index)).unwrap(),
 		client_index: Some(client_id),
-		sink_index: 1,
+		sink_index: SINK_INDEX,
 		sample_spec,
 		cvolume: linear_to_cvolume(&stream.volume),
 		muted: stream.muted,
@@ -1093,6 +525,7 @@ fn sink_input_info_from_stream(stream: &PlaybackStream, client_id: u32) -> pulse
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::session::stream::audio::pulse_server::format::MAX_STREAM_RATE;
 
 	fn spec(format: pulse::SampleFormat, channels: u8, sample_rate: u32) -> pulse::SampleSpec {
 		pulse::SampleSpec {

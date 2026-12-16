@@ -1,5 +1,6 @@
 use crate::session::error::{StreamError, Worker};
 use crate::session::ids::AuthorizationGeneration;
+use crate::session::stream::audio::pulse_server::PulseServerConfig;
 use std::collections::VecDeque;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -909,17 +910,18 @@ impl AudioStream {
 		match (self.source, self.pulse_socket) {
 			(AudioSource::Pulse, Some(pulse_socket)) => PulseServer::spawn(
 				pulse_socket,
-				self.pulse_socket_path.clone(),
-				context.audio_config.channels as u8,
-				context.packet_duration_ms,
-				frame_tx,
-				frame_recycle_rx,
+				PulseServerConfig {
+					channels: context.audio_config.channels as u8,
+					packet_duration_ms: context.packet_duration_ms,
+					frame_tx,
+					frame_recycle_rx,
+					reconfigure_rx: pulse_reconfigure_rx,
+					generation,
+					demand: demand.clone(),
+					microphone: microphone_feed,
+					counters: self.counters.clone(),
+				},
 				self.stop.clone(),
-				pulse_reconfigure_rx,
-				generation,
-				demand.clone(),
-				microphone_feed,
-				self.counters.clone(),
 			)
 			.map_err(|e| tracing::error!("Failed to create PulseServer: {e}"))?,
 			(AudioSource::Desktop { capture }, _) => desktop::DesktopAudio::spawn(
