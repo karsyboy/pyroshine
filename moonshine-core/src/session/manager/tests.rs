@@ -37,7 +37,7 @@ fn audio() -> AudioStreamContext {
 
 fn assert_video_reconfigure(active: &VideoStreamContext, requested: &VideoStreamContext) {
 	assert!(matches!(
-		reconnect_decision(active, requested, &audio(), &audio(), false),
+		reconnect_decision(active, requested, &audio(), &audio()),
 		ReconnectDecision::Reconfigure {
 			audio_changed: false,
 			..
@@ -100,13 +100,7 @@ async fn stream_grants_are_bound_to_client_and_generation() {
 #[test]
 fn identical_reconnect_uses_fast_resume() {
 	assert_eq!(
-		reconnect_decision(
-			&video(VideoCodec::H264),
-			&video(VideoCodec::H264),
-			&audio(),
-			&audio(),
-			false
-		),
+		reconnect_decision(&video(VideoCodec::H264), &video(VideoCodec::H264), &audio(), &audio()),
 		ReconnectDecision::FastResume
 	);
 }
@@ -215,8 +209,7 @@ fn audio_context_change_reconfigures_audio() {
 			&video(VideoCodec::H264),
 			&video(VideoCodec::H264),
 			&active_audio,
-			&requested_audio,
-			false,
+			&requested_audio
 		),
 		ReconnectDecision::Reconfigure {
 			video_changed_fields: Vec::new(),
@@ -234,21 +227,7 @@ fn encryption_mode_change_reconfigures_but_key_refresh_does_not() {
 	// Session keys are refreshed through a watch channel and deliberately do
 	// not participate in negotiated-context equality.
 	assert_eq!(
-		reconnect_decision(&active, &active, &audio(), &audio(), false),
+		reconnect_decision(&active, &active, &audio(), &audio()),
 		ReconnectDecision::FastResume
-	);
-}
-
-#[test]
-fn shutdown_rejects_reconnect() {
-	assert_eq!(
-		reconnect_decision(
-			&video(VideoCodec::H264),
-			&video(VideoCodec::H264),
-			&audio(),
-			&audio(),
-			true
-		),
-		ReconnectDecision::RejectShuttingDown
 	);
 }

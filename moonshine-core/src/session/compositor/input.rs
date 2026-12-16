@@ -210,68 +210,25 @@ fn process_sandbox_input(message: SandboxInputMessage, state: &mut MoonshineComp
 	}
 }
 
+/// The surface under a point, and its origin.
+type SurfaceUnder = Option<(<MoonshineCompositor as SeatHandler>::PointerFocus, Point<f64, Logical>)>;
+
 /// Inject already-routed input on the compositor's calloop thread.
 fn inject_input(event: CaptureInputEvent, state: &mut MoonshineCompositor) {
-	let serial = SERIAL_COUNTER.next_serial();
+	use CaptureInputEvent as Event;
 	let time = InputTime::from_millis(state.clock.now().as_millis());
-
-	// Pointer use activates the fallback cursor; it never overrides an app hide.
 	match event {
-		CaptureInputEvent::SandboxInputReady(_)
-		| CaptureInputEvent::Reset { .. }
-		| CaptureInputEvent::KeyDown { .. }
-		| CaptureInputEvent::KeyUp { .. }
-		| CaptureInputEvent::TypeText { .. }
-		| CaptureInputEvent::TouchDown { .. }
-		| CaptureInputEvent::TouchMove { .. }
-		| CaptureInputEvent::TouchUp { .. }
-		| CaptureInputEvent::TouchCancelAll => {},
-		_ => {
-			state.cursor.activate_pointer();
-			state.screen_dirty = true;
-		},
-	}
-
-	match event {
-		CaptureInputEvent::SandboxInputReady(_) => {
-			unreachable!("process_input drains the sandbox mailbox")
-		},
+		Event::SandboxInputReady(_) => unreachable!("process_input drains the sandbox mailbox"),
 		// Held keys and buttons were released by `process_input`.
-		CaptureInputEvent::Reset { ready, .. } => {
+		Event::Reset { ready, .. } => {
 			state.pending_text.clear();
-			inject_input(CaptureInputEvent::TouchCancelAll, state);
+			cancel_touches(state);
 			release_pen(state, time);
 			let _ = ready.send(());
 		},
-		CaptureInputEvent::KeyDown { keycode } => {
-			tracing::trace!(target: "input", "Key down: {keycode}");
-
-			if let Some(keyboard) = state.seat.get_keyboard() {
-				keyboard.input::<(), _>(
-					state,
-					Keycode::from(keycode + 8),
-					KeyState::Pressed,
-					serial,
-					time,
-					|_, _, _| FilterResult::Forward,
-				);
-			}
-		},
-		CaptureInputEvent::KeyUp { keycode } => {
-			tracing::trace!(target: "input", "Key up: {keycode}");
-
-			if let Some(keyboard) = state.seat.get_keyboard() {
-				keyboard.input::<(), _>(
-					state,
-					Keycode::from(keycode + 8),
-					KeyState::Released,
-					serial,
-					time,
-					|_, _, _| FilterResult::Forward,
-				);
-			}
-		},
-		CaptureInputEvent::TypeText { text } => {
+		Event::KeyDown { keycode } => key(state, keycode, KeyState::Pressed, time),
+		Event::KeyUp { keycode } => key(state, keycode, KeyState::Released, time),
+		Event::TypeText { text } => {
 			if state.pending_text.len() < MAX_PENDING_TEXT {
 				state.pending_text.push_str(&text);
 				if state.pending_text.len() >= MAX_PENDING_TEXT {
@@ -279,201 +236,71 @@ fn inject_input(event: CaptureInputEvent, state: &mut MoonshineCompositor) {
 				}
 			}
 		},
-		CaptureInputEvent::MouseMoveAbsolute {
+		Event::TouchDown { slot, x, y } => {
+			let location = normalized_pointer_location(state, x, y);
+			let under = find_surface_at(state, location);
+			let event = TouchDownEvent {
+				slot: TouchSlot::from(Some(slot)),
+				location,
+				serial: SERIAL_COUNTER.next_serial(),
+				time,
+			};
+			if let Some(touch) = state.seat.get_touch() {
+				touch.down(state, under, &event);
+				touch.frame(state);
+			}
+		},
+		Event::TouchMove { slot, x, y } => {
+			let location = normalized_pointer_location(state, x, y);
+			let under = find_surface_at(state, location);
+			let event = TouchMotionEvent {
+				slot: TouchSlot::from(Some(slot)),
+				location,
+				time,
+			};
+			if let Some(touch) = state.seat.get_touch() {
+				touch.motion(state, under, &event);
+				touch.frame(state);
+			}
+		},
+		Event::TouchUp { slot } => {
+			let event = TouchUpEvent {
+				slot: TouchSlot::from(Some(slot)),
+				serial: SERIAL_COUNTER.next_serial(),
+				time,
+			};
+			if let Some(touch) = state.seat.get_touch() {
+				touch.up(state, &event);
+				touch.frame(state);
+			}
+		},
+		Event::TouchCancelAll => cancel_touches(state),
+		pointer => {
+			// Pointer use activates the fallback cursor; it never overrides an app hide.
+			state.cursor.activate_pointer();
+			state.screen_dirty = true;
+			inject_pointer(pointer, state, time);
+		},
+	}
+}
+
+/// Mouse and pen events.
+fn inject_pointer(event: CaptureInputEvent, state: &mut MoonshineCompositor, time: InputTime) {
+	use CaptureInputEvent as Event;
+	match event {
+		Event::MouseMoveAbsolute {
 			x,
 			y,
 			screen_width,
 			screen_height,
-		} => {
-			tracing::trace!(target: "input", "Mouse absolute: ({x}, {y}) screen: ({screen_width}x{screen_height})");
-			let output_size = state.output_rect().size;
-
-			let new_x = if screen_width > 0 {
-				x as f64 / screen_width as f64 * output_size.w as f64
-			} else {
-				x as f64
-			};
-			let new_y = if screen_height > 0 {
-				y as f64 / screen_height as f64 * output_size.h as f64
-			} else {
-				y as f64
-			};
-
-			// Input is in output coordinates; the scene may be scaled.
-			state.cursor_position = state.output_to_scene(Point::from((new_x, new_y)));
-			clamp_cursor(state);
-
-			let under = find_surface_under(state);
-			let pointer = state.seat.get_pointer().expect("pointer should exist");
-			pointer.motion(
-				state,
-				under,
-				&MotionEvent {
-					location: state.cursor_position,
-					serial,
-					time,
-				},
-			);
-			pointer.frame(state);
-		},
-		CaptureInputEvent::MouseMoveRelative { dx, dy } => {
-			tracing::trace!(target: "input", "Mouse relative: ({dx}, {dy})");
-
-			let (rx, ry) = state.scene_input_ratio();
-			let delta = Point::from((dx as f64 * rx, dy as f64 * ry));
-			let pointer = state.seat.get_pointer().expect("pointer should exist");
-
-			// Check for pointer constraints (lock/confine).
-			let mut pointer_locked = false;
-			let under = find_surface_under(state);
-
-			if let Some((ref surface, ref _surface_loc)) = under {
-				with_pointer_constraint(surface, &pointer, |constraint| match constraint {
-					Some(constraint) if constraint.is_active() => match &*constraint {
-						PointerConstraint::Locked(_) => {
-							pointer_locked = true;
-						},
-						PointerConstraint::Confined(_) => {},
-					},
-					_ => {},
-				});
-			}
-
-			pointer.relative_motion(
-				state,
-				under.clone(),
-				&RelativeMotionEvent {
-					delta,
-					delta_unaccel: delta,
-					time,
-				},
-			);
-
-			state.cursor_position += delta;
-			clamp_cursor(state);
-
-			if pointer_locked {
-				pointer.frame(state);
-				return;
-			}
-
-			pointer.motion(
-				state,
-				under,
-				&MotionEvent {
-					location: state.cursor_position,
-					serial,
-					time,
-				},
-			);
-			pointer.frame(state);
-		},
-		CaptureInputEvent::MouseButtonDown { button } => {
-			tracing::trace!(target: "input", "Mouse button down: {button:#x}");
-
-			let pointer = state.seat.get_pointer().expect("pointer should exist");
-			pointer.button(
-				state,
-				&ButtonEvent {
-					serial,
-					time,
-					button,
-					state: ButtonState::Pressed,
-				},
-			);
-			pointer.frame(state);
-		},
-		CaptureInputEvent::MouseButtonUp { button } => {
-			tracing::trace!(target: "input", "Mouse button up: {button:#x}");
-
-			let pointer = state.seat.get_pointer().expect("pointer should exist");
-			pointer.button(
-				state,
-				&ButtonEvent {
-					serial,
-					time,
-					button,
-					state: ButtonState::Released,
-				},
-			);
-			pointer.frame(state);
-		},
-		CaptureInputEvent::ScrollVertical { amount } => {
-			tracing::trace!(target: "input", "Scroll vertical: {amount}");
-
-			let pointer = state.seat.get_pointer().expect("pointer should exist");
-			pointer.axis(
-				state,
-				AxisFrame::new(time)
-					.value(Axis::Vertical, -(amount as f64) / 120.0 * 15.0)
-					.v120(Axis::Vertical, -i32::from(amount)),
-			);
-			pointer.frame(state);
-		},
-		CaptureInputEvent::ScrollHorizontal { amount } => {
-			tracing::trace!(target: "input", "Scroll horizontal: {amount}");
-
-			let pointer = state.seat.get_pointer().expect("pointer should exist");
-			pointer.axis(
-				state,
-				AxisFrame::new(time)
-					.value(Axis::Horizontal, amount as f64 / 120.0 * 15.0)
-					.v120(Axis::Horizontal, amount as i32),
-			);
-			pointer.frame(state);
-		},
-		CaptureInputEvent::TouchDown { slot, x, y } => {
-			let location = normalized_pointer_location(state, x, y);
-			let under = find_surface_at(state, location);
-			if let Some(touch) = state.seat.get_touch() {
-				touch.down(
-					state,
-					under,
-					&TouchDownEvent {
-						slot: TouchSlot::from(Some(slot)),
-						location,
-						serial,
-						time,
-					},
-				);
-				touch.frame(state);
-			}
-		},
-		CaptureInputEvent::TouchMove { slot, x, y } => {
-			let location = normalized_pointer_location(state, x, y);
-			let under = find_surface_at(state, location);
-			if let Some(touch) = state.seat.get_touch() {
-				touch.motion(
-					state,
-					under,
-					&TouchMotionEvent {
-						slot: TouchSlot::from(Some(slot)),
-						location,
-						time,
-					},
-				);
-				touch.frame(state);
-			}
-		},
-		CaptureInputEvent::TouchUp { slot } => {
-			if let Some(touch) = state.seat.get_touch() {
-				touch.up(
-					state,
-					&TouchUpEvent {
-						slot: TouchSlot::from(Some(slot)),
-						serial,
-						time,
-					},
-				);
-				touch.frame(state);
-			}
-		},
-		CaptureInputEvent::TouchCancelAll => {
-			if let Some(touch) = state.seat.get_touch() {
-				touch.cancel(state);
-			}
-		},
-		CaptureInputEvent::Pen {
+		} => move_to(state, (x, y), (screen_width, screen_height), time),
+		Event::MouseMoveRelative { dx, dy } => move_by(state, dx, dy, time),
+		Event::MouseButtonDown { button } => pointer_button(state, button, ButtonState::Pressed, time),
+		Event::MouseButtonUp { button } => pointer_button(state, button, ButtonState::Released, time),
+		// Wayland's vertical axis points down.
+		Event::ScrollVertical { amount } => scroll(state, Axis::Vertical, -i32::from(amount), time),
+		Event::ScrollHorizontal { amount } => scroll(state, Axis::Horizontal, i32::from(amount), time),
+		Event::Pen {
 			event_kind,
 			tool_kind,
 			buttons,
@@ -482,9 +309,8 @@ fn inject_input(event: CaptureInputEvent, state: &mut MoonshineCompositor) {
 			pressure_or_distance,
 			rotation,
 			tilt,
-		} => process_pen_input(
-			state,
-			PenInput {
+		} => {
+			let input = PenInput {
 				event_kind,
 				tool_kind,
 				buttons,
@@ -493,11 +319,113 @@ fn inject_input(event: CaptureInputEvent, state: &mut MoonshineCompositor) {
 				pressure_or_distance,
 				rotation,
 				tilt,
-			},
-			serial,
-			time,
-		),
+			};
+			process_pen_input(state, input, SERIAL_COUNTER.next_serial(), time);
+		},
+		_ => {},
 	}
+}
+
+fn cancel_touches(state: &mut MoonshineCompositor) {
+	if let Some(touch) = state.seat.get_touch() {
+		touch.cancel(state);
+	}
+}
+
+/// `keycode` is a Linux input event code; XKB key codes are eight higher.
+fn key(state: &mut MoonshineCompositor, keycode: u32, pressed: KeyState, time: InputTime) {
+	tracing::trace!(target: "input", "Key {pressed:?}: {keycode}");
+	if let Some(keyboard) = state.seat.get_keyboard() {
+		let serial = SERIAL_COUNTER.next_serial();
+		keyboard.input::<(), _>(state, Keycode::from(keycode + 8), pressed, serial, time, |_, _, _| {
+			FilterResult::Forward
+		});
+	}
+}
+
+fn pointer_button(state: &mut MoonshineCompositor, button: u32, pressed: ButtonState, time: InputTime) {
+	tracing::trace!(target: "input", "Mouse button {pressed:?}: {button:#x}");
+	let pointer = state.seat.get_pointer().expect("pointer should exist");
+	let event = ButtonEvent {
+		serial: SERIAL_COUNTER.next_serial(),
+		time,
+		button,
+		state: pressed,
+	};
+	pointer.button(state, &event);
+	pointer.frame(state);
+}
+
+/// `v120` is the distance in 120ths of a wheel detent.
+fn scroll(state: &mut MoonshineCompositor, axis: Axis, v120: i32, time: InputTime) {
+	tracing::trace!(target: "input", "Scroll {axis:?}: {v120}");
+	/// Distance of one detent in surface coordinates, as other compositors use.
+	const DETENT: f64 = 15.0;
+	let pointer = state.seat.get_pointer().expect("pointer should exist");
+	let frame = AxisFrame::new(time)
+		.value(axis, f64::from(v120) / 120.0 * DETENT)
+		.v120(axis, v120);
+	pointer.axis(state, frame);
+	pointer.frame(state);
+}
+
+/// Move the pointer to a position on the client's screen.
+fn move_to(state: &mut MoonshineCompositor, (x, y): (i16, i16), screen: (i16, i16), time: InputTime) {
+	tracing::trace!(target: "input", "Mouse absolute: ({x}, {y}) screen: ({}x{})", screen.0, screen.1);
+	let output = state.output_rect().size;
+	let scale = |position: i16, screen: i16, output: i32| {
+		if screen > 0 {
+			f64::from(position) / f64::from(screen) * f64::from(output)
+		} else {
+			f64::from(position)
+		}
+	};
+	let position = Point::from((scale(x, screen.0, output.w), scale(y, screen.1, output.h)));
+	// Input is in output coordinates; the scene may be scaled.
+	state.cursor_position = state.output_to_scene(position);
+	clamp_cursor(state);
+	let under = find_surface_under(state);
+	pointer_motion(state, under, time);
+}
+
+fn move_by(state: &mut MoonshineCompositor, dx: i16, dy: i16, time: InputTime) {
+	tracing::trace!(target: "input", "Mouse relative: ({dx}, {dy})");
+	let (rx, ry) = state.scene_input_ratio();
+	let delta = Point::from((f64::from(dx) * rx, f64::from(dy) * ry));
+	let pointer = state.seat.get_pointer().expect("pointer should exist");
+	let under = find_surface_under(state);
+	let locked = under.as_ref().is_some_and(|(surface, _)| {
+		with_pointer_constraint(surface, &pointer, |constraint| {
+			constraint.is_some_and(|constraint| {
+				constraint.is_active() && matches!(&*constraint, PointerConstraint::Locked(_))
+			})
+		})
+	});
+	let motion = RelativeMotionEvent {
+		delta,
+		delta_unaccel: delta,
+		time,
+	};
+	pointer.relative_motion(state, under.clone(), &motion);
+	state.cursor_position += delta;
+	clamp_cursor(state);
+	if locked {
+		pointer.frame(state);
+	} else {
+		pointer_motion(state, under, time);
+	}
+}
+
+/// Tell `under` that the pointer is at the cursor position.
+fn pointer_motion(state: &mut MoonshineCompositor, under: SurfaceUnder, time: InputTime) {
+	let pointer = state.seat.get_pointer().expect("pointer should exist");
+	let motion = MotionEvent {
+		location: state.cursor_position,
+		serial: SERIAL_COUNTER.next_serial(),
+		time,
+	};
+	pointer.motion(state, under, &motion);
+	pointer.frame(state);
 }
 
 /// Modifier keys used to type a code point through the "Ctrl+Shift+U" Unicode
@@ -915,22 +843,11 @@ fn clamp_cursor(state: &mut MoonshineCompositor) {
 /// 1. An interactive Steam input-focus window, then a dropdown (override
 ///    window), when they accept pointer input.
 /// 2. The topmost actual scene surface accepting input.
-fn find_surface_under(
-	state: &MoonshineCompositor,
-) -> Option<(
-	<MoonshineCompositor as smithay::input::SeatHandler>::PointerFocus,
-	Point<f64, Logical>,
-)> {
+fn find_surface_under(state: &MoonshineCompositor) -> SurfaceUnder {
 	find_surface_at(state, state.cursor_position)
 }
 
-fn find_surface_at(
-	state: &MoonshineCompositor,
-	position: Point<f64, Logical>,
-) -> Option<(
-	<MoonshineCompositor as smithay::input::SeatHandler>::PointerFocus,
-	Point<f64, Logical>,
-)> {
+fn find_surface_at(state: &MoonshineCompositor, position: Point<f64, Logical>) -> SurfaceUnder {
 	// Input state is independent of which buffer supplies the video frame.
 	// Interactive Steam focus takes precedence over dropdown routing.
 	for (window, focus_fallback) in [
