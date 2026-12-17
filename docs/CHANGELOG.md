@@ -14,7 +14,7 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
-## [v0.25.1] - 2026-12-16
+## [v0.25.1] - 2026-12-17
 
 ### Added
 
