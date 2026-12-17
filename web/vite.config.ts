@@ -1,6 +1,8 @@
 import { defineConfig, type Plugin } from "vitest/config";
 import react from "@vitejs/plugin-react";
-import { version } from "./package.json";
+import manifest from "./package.json" with { type: "json" };
+
+const { version } = manifest;
 
 /// `pyroshine-web.json` names the Pyroshine version the files were built
 /// for; the server compares it with its own and the page warns on a mismatch.

@@ -33,12 +33,13 @@ fi
 [[ "$(git -C "${src}/Granite/third_party/volk" rev-parse HEAD)" == "${VOLK_REVISION}" ]]
 [[ "$(git -C "${src}/Granite/third_party/khronos/vulkan-headers" rev-parse HEAD)" == "${VULKAN_HEADERS_REVISION}" ]]
 
-cmake -S "${src}" -B "${workdir}/build" \
+# The pinned Granite declares CMake 3.6, which CMake 4 warns about and a later
+# release will refuse. Configure it as 3.10; CMake before 4.0 ignores this.
+CMAKE_POLICY_VERSION_MINIMUM=3.10 cmake -S "${src}" -B "${workdir}/build" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="${prefix}" \
   -DPYROWAVE_DEVEL=OFF \
-  -DPYROWAVE_UTILS=OFF \
-  -DBUILD_TESTING=OFF
+  -DPYROWAVE_UTILS=OFF
 cmake --build "${workdir}/build" --parallel
 ctest --test-dir "${workdir}/build" --output-on-failure -R '^packet-validation$'
 cmake --install "${workdir}/build"
