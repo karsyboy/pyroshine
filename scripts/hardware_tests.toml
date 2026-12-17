@@ -75,6 +75,12 @@ env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
 [[test]]
+name = "session::capture::portal::sync::tests::discarded_buffers_are_released_whether_or_not_the_producer_submitted"
+requires = ["render-node"]
+env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 120
+
+[[test]]
 name = "session::compositor::color_management::tests::invalid_native_color_constructors_disconnect_only_the_offending_client"
 requires = ["render-node", "xwayland"]
 timeout = 120
