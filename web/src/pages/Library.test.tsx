@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { LibraryApplication, LibrarySnapshot, LibrarySource } from "../api/types";
+import { libraryOverrideKeys } from "../state/applications";
 import { LibraryContent, LibraryPage, PAGE_SIZE, filterApplications, rowKeys } from "./Library";
 
 const library = vi.hoisted(() => ({
@@ -111,6 +112,48 @@ describe("library page", () => {
     expect(html).toContain("Duplicate");
     expect(html).toContain("Hidden");
     expect(html).toContain("Rescan");
+  });
+
+  it("marks every manual controller and frame limit override even after the list is reordered", () => {
+    const manual = { title: "Steam", command: ["steam"], host_gamepads: false };
+    const catalog = [applications[0]];
+    const renderManual = (settings: Record<string, unknown>) => renderToStaticMarkup(
+      <LibraryContent snapshot={snapshot({ applications: catalog })} onRescan={() => {}} onToggle={() => {}}
+        overrideKeys={libraryOverrideKeys(catalog, [{ title: "Other" }, { ...manual, ...settings }], [])} />
+    );
+    const settings = {
+      gamepad_emulation: "auto", gamepad_xbox_fallback: "xbox_elite", gamepad_playstation_fallback: "dualshock4",
+      gamepad_motion_profile: "off", touchpad_mode: "native", touchpad_options_switch: "disabled",
+      touchpad_sensitivity: 100, touchpad_scroll: "off", touchpad_press: "on", touchpad_tap: "off",
+      touchpad_two_finger: "on", touchpad_corner: "off", frame_limit_mode: "off", frame_limit_method: "proton",
+      frame_limit_fps: 60,
+    };
+    for (const [path, value] of Object.entries(settings)) {
+      expect(renderManual({ [path]: value }), path).toContain("Overrides");
+    }
+    expect(renderManual({ touchpad_mode: null, frame_limit_mode: "" })).not.toContain("Overrides");
+    expect(renderManual({})).not.toContain("Overrides");
+  });
+
+  it("orders badges before Edit and renders changes from saved settings and visibility", () => {
+    const manual = applications[0];
+    const game = applications[1];
+    const renderRows = (hidden: boolean, enabled: boolean) => {
+      const catalog = [manual, { ...game, state: hidden ? "hidden" as const : "available" as const, offered: !hidden }];
+      const manualItem = enabled ? { title: manual.title, frame_limit_fps: 60 } : { title: manual.title };
+      const override = enabled ? { key: game.key, host_gamepads: false } : { key: game.key };
+      const html = renderToStaticMarkup(<LibraryContent snapshot={snapshot({ applications: catalog })}
+        onRescan={() => {}} onToggle={() => {}} onOverride={() => {}}
+        overrideKeys={libraryOverrideKeys(catalog, [manualItem], [override])} />);
+      return html.split(/data-key="(?:manual:0|steam:620)"/).slice(1);
+    };
+    const [manualRow, hiddenRow] = renderRows(true, true);
+    expect(manualRow).toMatch(/>Overrides<.*>Manual<.*>Edit</);
+    expect(hiddenRow).toMatch(/>Overrides<.*>Hidden<.*>Edit</);
+    const [clearedManual, visibleRow] = renderRows(false, false);
+    expect(clearedManual).toMatch(/>Manual<.*>Edit</);
+    expect(clearedManual).not.toContain(">Overrides<");
+    expect(visibleRow).not.toMatch(/>(Overrides|Hidden)</);
   });
 
   it("offers discovered override editing without replacing visibility controls", () => {

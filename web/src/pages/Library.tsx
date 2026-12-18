@@ -33,7 +33,7 @@ import { ConfirmDialog, PageHeader } from "../components/common";
 import { ItemDialog, newScanner } from "../components/lists";
 import { ApplicationOverrideDialog } from "../components/ApplicationOverrideDialog";
 import { RestartButton } from "../components/Restart";
-import { configIndex, scannerIndex, useLibraryConfig, type Item } from "../state/applications";
+import { configIndex, hasDiscoveredOverrides, libraryOverrideKeys, scannerIndex, useLibraryConfig, type Item } from "../state/applications";
 import { useDaemon, useNow } from "../state/daemon";
 import { useLibrary } from "../state/library";
 import { relative } from "../util/format";
@@ -229,9 +229,9 @@ const ApplicationRow = memo(function ApplicationRow({
           {application.state_detail && application.state !== "hidden" && ` · ${application.state_detail}`}
         </Typography>
       </Box>
-      {application.manual && <Chip size="small" label="Manual" color="primary" variant="outlined" />}
-      {overridden && !application.manual && application.state !== "duplicate" && <Chip size="small" label="Overrides" variant="outlined" />}
+      {overridden && application.state !== "duplicate" && <Chip size="small" label="Overrides" variant="outlined" />}
       {state && <Chip size="small" label={state[0]} color={state[1]} variant="outlined" />}
+      {application.manual && <Chip size="small" label="Manual" color="primary" variant="outlined" />}
       {!application.manual && application.state !== "duplicate" && onOverride && (
         <Button size="small" startIcon={<EditOutlined />} onClick={() => onOverride(application)}>Edit</Button>
       )}
@@ -504,7 +504,8 @@ export function LibraryPage(_props: { navigate: (to: string) => void }) {
     setEditing(next);
   }, []);
   const { applications, scanners, overrides, overrideFields, discoveryFields, value } = config;
-  const overrideKeys = useMemo(() => new Set(overrides.map((item) => String(item.key))), [overrides]);
+  const overrideKeys = useMemo(() => libraryOverrideKeys(snapshot?.applications ?? [], applications, overrides),
+    [snapshot?.applications, applications, overrides]);
   const openOverride = useCallback((key: string, title: string) => {
     const index = overrides.findIndex((item) => item.key === key);
     open({ what: "override", title, index: index < 0 ? null : index, item: index < 0 ? { key } : structuredClone(overrides[index]) });
@@ -582,7 +583,8 @@ export function LibraryPage(_props: { navigate: (to: string) => void }) {
             (target.index !== null && (found < 0 || !equal(overrides[found], target.item)))) {
           throw new Error("This override changed in the configuration file. Close the editor and reopen it.");
         }
-        await config.saveOverrides(replace(overrides, found < 0 ? null : found, item));
+        const savedOverride = item && hasDiscoveredOverrides(item) ? item : null;
+        await config.saveOverrides(replace(overrides, found < 0 ? null : found, savedOverride));
       }
       else await config.save(Object.fromEntries(discoveryFields.map((field) => [field.path, item?.[field.path]])));
       setEditing(null);
