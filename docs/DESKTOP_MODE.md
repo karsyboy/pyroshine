@@ -6,6 +6,11 @@ onto it by disabling the other outputs, and restores the saved display
 configuration when the session ends. Existing applications stay running.
 Window positions after restoration depend on the desktop compositor.
 
+Desktop Mode leaves [controller touchpad input](NATIVE_CONTROLLERS.md#use-a-controller-touchpad-as-a-mouse)
+to the desktop. Use a virtual controller with a touchpad and configure pointer
+behavior in the desktop's input settings. The Game Mode touchpad shortcut has
+no effect here.
+
 This implementation has native KDE Plasma and GNOME adapters. It requires the
 compositor capabilities detected by `pyroshine desktop status`; other desktops
 are refused with a reason. Wayland has no common protocol for this combination

@@ -14,6 +14,28 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Changed
+
+- **Per-game controller settings.** Manual and discovered apps can select a virtual controller, including DUALSHOCK 4 and DualSense, or inherit the server policy. Desktop Mode leaves native touchpad input to the desktop and keeps the configured Moonlight tvOS button workaround. In Game Mode, controller touchpads can send mouse movement, two-finger scrolling, and configurable clicks. An optional long press of Share, Options or both stick clicks cycles through native input, mouse input or both without consuming those buttons. The selected mode survives reconnects to the same session. An optional controller rumble capability provides a brief confirmation pulse at each mode change. Generic Xbox announcements can use a configurable Xbox Wireless Controller or Xbox Elite Wireless Controller Series 2 fallback in Auto.
+
+### Fixed
+
+- **Phantom Share on Moonlight tvOS.** Pyroshine filters an initial Share press accompanying a button, stick, trigger or touchpad gesture. Releasing a hidden Share by itself restores one native tap. The new **Moonlight tvOS Share and Options workaround** switch disables both corrections for clients that report these buttons correctly.
+
+- **PlayStation touchpad shortcuts and scrolling.** Native Options and the touchpad shortcut now share the correction for a client-emulated Home press when Share is reported held from startup. After detection, the virtual controller also releases the stuck Share button. Scrolling resumes when a finger briefly lifts and returns while the other keeps moving.
+
+- **Reusing virtual controllers.** Late announcements and reconnects update the touchpad layout and trigger rumble support without unplugging the virtual controller when its model stays the same.
+
+- **Moonlight touchpad movement after two-finger gestures.** The ENet receiver now accepts the first movement after each reliable controller update, so a previous two-finger movement cannot suppress subsequent single-finger strokes.
+
+- **Touchpad recovery after scrolling and reconnecting.** Moving the last finger during a staggered lift no longer pairs it with the next stroke. A neutral controller report before the reconnect announcement re-arms the mode shortcut. Debug logs summarize touch input, shortcut transitions and pointer delivery.
+
+- **Controller touchpad mouse gestures tolerate staggered touches.** Small initial movements wait up to 60 ms for the second finger to join a right-click or scroll. Two-finger scrolling continues when one finger stays still and ends when either finger lifts. A new stroke can move the pointer after a tap or scroll even if the second release arrives late. A tap holds the mouse button long enough for games that poll its state. The shortcut switches modes at 500 ms while held and confirms with a 150 ms pulse on the weak motor.
+
+- **Game Mode controller touchpads stay out of the host desktop.** The packaged udev rule tells libinput to ignore sandboxed virtual controllers, so their native touchpad input reaches the game without moving the host pointer.
+
+- **Automatic PlayStation fallback.** Generic PlayStation arrivals use DUALSHOCK 4 by default. An explicit DualSense Edge subtype still selects Edge. All virtual controller models can be selected explicitly. The generic PlayStation and unknown motion fallbacks both default to DUALSHOCK 4 and can be configured independently, including DualSense Edge.
+
 ## [v0.25.1] - 2026-12-17
 
 ### Added

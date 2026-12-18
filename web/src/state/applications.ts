@@ -81,6 +81,19 @@ export function useLibraryConfig(): LibraryConfig {
   const values = loaded?.document.values;
   const list = (field: FieldSpec | undefined) => ((field && values ? getPath(values, field.path) : undefined) as Item[] | undefined) ?? [];
 
+  const withControllerInheritance = (fields: FieldSpec[]) => fields.map((field) => {
+    if (!field.path.startsWith("gamepad_") && !field.path.startsWith("touchpad_")) return field;
+    const key = field.path.replace(/^gamepad_/, "");
+    if (!loaded) return field;
+    const path = `stream.control.gamepad.${key}`;
+    const value = getPath(loaded.document.values, path) ?? getPath(loaded.document.defaults, path);
+    if (value == null) return field;
+    const kind = field.kind;
+    const label = kind.type === "choice" ? kind.options.find((option) => option.value === value)?.label : undefined;
+    const configured = label ?? (key === "touchpad_sensitivity" ? `${value}%` : String(value));
+    return { ...field, help: `${field.help} Saved global setting: ${configured}.` };
+  });
+
   const save = useCallback(
     async (changes: Record<string, unknown>) => {
       if (!loaded) throw new Error("The configuration is not loaded yet.");
@@ -106,9 +119,9 @@ export function useLibraryConfig(): LibraryConfig {
 
   return {
     ready: loaded !== null && applicationsField !== undefined && scannersField !== undefined,
-    applicationFields: applicationsField?.kind.type === "applications" ? applicationsField.kind.item : [],
+    applicationFields: applicationsField?.kind.type === "applications" ? withControllerInheritance(applicationsField.kind.item) : [],
     applications: list(applicationsField),
-    overrideFields: overridesField?.kind.type === "applications" ? overridesField.kind.item : [],
+    overrideFields: overridesField?.kind.type === "applications" ? withControllerInheritance(overridesField.kind.item) : [],
     overrides: list(overridesField),
     scannerVariants: scannersField?.kind.type === "scanners" ? scannersField.kind.variants : [],
     scanners: list(scannersField),

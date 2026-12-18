@@ -2,6 +2,7 @@
 //! backend, controllers to virtual devices.
 
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 use async_shutdown::ShutdownManager;
 use tokio::sync::mpsc;
@@ -9,9 +10,12 @@ use tokio::sync::mpsc;
 use self::error::InputError;
 use self::event::InputEvent;
 use self::gamepad::{Gamepad, GamepadConfig, GamepadInfo, VirtualGamepad, VirtualIdentity};
+use self::gamepad_buttons::GamepadButtons;
 use self::gamepads::{GamepadCommand, run_gamepad_handler};
+use self::mouse::MouseButtons;
 use self::ownership::FeedbackRoute;
 use self::touch::PointerEventKind;
+use self::touchpad::TouchpadMouse;
 use crate::session::capture::input::CaptureInputEvent;
 use crate::session::error::StreamSetupError;
 use crate::session::lifecycle::WorkerGuard;
@@ -21,6 +25,7 @@ use crate::session::stream::control::FeedbackCommand;
 mod error;
 mod event;
 pub(crate) mod gamepad;
+mod gamepad_buttons;
 mod gamepads;
 mod keyboard;
 mod mouse;
@@ -30,6 +35,9 @@ mod slot;
 #[cfg(test)]
 mod tests;
 mod touch;
+pub(crate) mod touchpad;
+#[cfg(test)]
+mod touchpad_tests;
 pub(crate) mod virtual_pad;
 
 /// The capture backend or the gamepad thread ended.
@@ -45,7 +53,9 @@ pub(super) fn parse_input_event(buffer: &[u8]) -> Result<(), impl std::error::Er
 
 pub(crate) struct InputHandler {
 	keys: BTreeSet<u32>,
-	buttons: BTreeSet<u32>,
+	mouse: MouseButtons,
+	touchpad: Option<Box<TouchpadMouse>>,
+	buttons: Option<GamepadButtons>,
 	input_tx: calloop::channel::Sender<CaptureInputEvent>,
 	gamepad_tx: mpsc::Sender<GamepadCommand>,
 }
@@ -80,6 +90,8 @@ impl InputHandler {
 		F: Fn(&GamepadInfo, FeedbackRoute, VirtualIdentity) -> std::io::Result<D> + Send + 'static,
 	{
 		let (gamepad_tx, gamepad_rx) = mpsc::channel(10);
+		let buttons = gamepad_config.moonlight_tvos_workaround.then(GamepadButtons::default);
+		let touchpad = TouchpadMouse::new(gamepad_config.clone());
 
 		// Registered before the thread exists so virtual devices are always
 		// destroyed before the session reports completion.
@@ -108,10 +120,12 @@ impl InputHandler {
 			})?;
 
 		Ok(Self {
+			mouse: MouseButtons::new(input_tx.clone()),
+			touchpad,
+			buttons,
 			input_tx,
 			gamepad_tx,
 			keys: Default::default(),
-			buttons: Default::default(),
 		})
 	}
 
@@ -147,22 +161,8 @@ impl InputHandler {
 					dy: event.y,
 				});
 			},
-			InputEvent::MouseButtonDown(button) => {
-				tracing::trace!("Pressing mouse button: {button:?}");
-				let button_code: u32 = button.into();
-				self.buttons.insert(button_code);
-				let _ = self
-					.input_tx
-					.send(CaptureInputEvent::MouseButtonDown { button: button_code });
-			},
-			InputEvent::MouseButtonUp(button) => {
-				tracing::trace!("Releasing mouse button: {button:?}");
-				let button_code: u32 = button.into();
-				self.buttons.remove(&button_code);
-				let _ = self
-					.input_tx
-					.send(CaptureInputEvent::MouseButtonUp { button: button_code });
-			},
+			InputEvent::MouseButtonDown(button) => self.mouse.remote(button, true),
+			InputEvent::MouseButtonUp(button) => self.mouse.remote(button, false),
 			InputEvent::MouseScrollVertical(event) => {
 				tracing::trace!("Scrolling vertically: {event:?}");
 				let _ = self
@@ -205,7 +205,41 @@ impl InputHandler {
 				let _ = self.input_tx.send(CaptureInputEvent::TypeText { text });
 			},
 			// Gamepad events: forward to gamepad handler thread.
-			gamepad_event => {
+			mut gamepad_event => {
+				match &mut gamepad_event {
+					InputEvent::GamepadInfo(info) => {
+						if let Some(buttons) = &mut self.buttons {
+							buttons.arrival(info);
+						}
+						if let Some(touchpad) = &mut self.touchpad {
+							touchpad.arrival(info, &mut self.mouse);
+						}
+					},
+					InputEvent::GamepadUpdate(update) => {
+						let now = Instant::now();
+						let raw = update.button_flags();
+						if let Some(buttons) = &mut self.buttons {
+							buttons.update(update, now);
+						}
+						if let Some(touchpad) = &mut self.touchpad {
+							touchpad.update(update, raw, now, &mut self.mouse);
+						}
+					},
+					InputEvent::GamepadTouch(touch) => {
+						let now = Instant::now();
+						if let Some(buttons) = &mut self.buttons {
+							buttons.touch(touch, now);
+						}
+						if self
+							.touchpad
+							.as_mut()
+							.is_some_and(|pad| !pad.touch(touch, now, &mut self.mouse))
+						{
+							return;
+						}
+					},
+					_ => {},
+				}
 				let command = GamepadCommand::Input(gamepad_event, feedback.clone());
 				if self.gamepad_tx.send(command).await.is_err() {
 					tracing::warn!("The gamepad thread ended; dropping its input");
@@ -219,11 +253,17 @@ impl InputHandler {
 	/// state, Home timer or feedback route of the old owner survives. Virtual
 	/// controllers themselves stay plugged in for the next owner.
 	pub async fn reset(&mut self) -> Result<(), InputStopped> {
+		if let Some(buttons) = &mut self.buttons {
+			*buttons = GamepadButtons::default();
+		}
+		if let Some(touchpad) = &mut self.touchpad {
+			touchpad.reset();
+		}
 		let (ready, waiting) = tokio::sync::oneshot::channel();
 		self.input_tx
 			.send(CaptureInputEvent::Reset {
 				keys: std::mem::take(&mut self.keys).into_iter().collect(),
-				buttons: std::mem::take(&mut self.buttons).into_iter().collect(),
+				buttons: self.mouse.take_held().into_iter().collect(),
 				ready,
 			})
 			.map_err(|_| InputStopped)?;
@@ -236,12 +276,58 @@ impl InputHandler {
 		waiting.await.map_err(|_| InputStopped)
 	}
 
+	pub(super) fn touchpad_deadline(&self) -> Option<Instant> {
+		self.touchpad
+			.as_ref()
+			.and_then(|touchpad| touchpad.deadline())
+			.into_iter()
+			.chain(self.buttons.as_ref().and_then(GamepadButtons::deadline))
+			.min()
+	}
+
+	pub(super) async fn flush_touchpad(
+		&mut self,
+		feedback: &mpsc::Sender<FeedbackCommand>,
+	) -> Result<(), InputStopped> {
+		let now = Instant::now();
+		while let Some(mut update) = self.buttons.as_mut().and_then(|buttons| buttons.due(now)) {
+			if let Some(touchpad) = &mut self.touchpad {
+				let raw = update.button_flags();
+				touchpad.update(&mut update, raw, now, &mut self.mouse);
+			}
+			self.gamepad_tx
+				.send(GamepadCommand::Input(
+					InputEvent::GamepadUpdate(update),
+					feedback.clone(),
+				))
+				.await
+				.map_err(|_| InputStopped)?;
+		}
+		if let Some(touchpad) = &mut self.touchpad {
+			for switch in touchpad.flush(now, &mut self.mouse) {
+				self.gamepad_tx
+					.send(GamepadCommand::TouchpadSwitch(switch, feedback.clone()))
+					.await
+					.map_err(|_| InputStopped)?;
+			}
+		}
+		Ok(())
+	}
+
 	/// Apply one input packet of the client that owns the session.
 	pub async fn handle_raw_input(&mut self, event: &[u8], feedback: &mpsc::Sender<FeedbackCommand>) {
 		match InputEvent::from_bytes(event) {
 			Ok(event) => self.handle_input(event, feedback).await,
 			Err(InputError::NoKey) => {},
 			Err(error) => tracing::warn!(%error, "Ignoring an input event"),
+		}
+	}
+}
+
+impl Drop for InputHandler {
+	fn drop(&mut self) {
+		for button in self.mouse.take_held() {
+			self.mouse.send(CaptureInputEvent::MouseButtonUp { button });
 		}
 	}
 }

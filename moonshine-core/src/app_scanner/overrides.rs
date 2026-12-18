@@ -12,6 +12,10 @@ use crate::session::application::{
 	ApplicationConfig, PrepCommand, SessionMode, validate_environment, validate_prep_commands,
 };
 use crate::session::frame_limit::{FrameLimitMethod, FrameLimitMode, FrameLimitOverride};
+use crate::session::stream::control::input::{
+	gamepad::{GamepadEmulation, MotionProfile, PlayStationFallback, XboxFallback},
+	touchpad::{GamepadOverride, TouchpadGesture, TouchpadMode, TouchpadToggle},
+};
 
 /// How a per-application hook list combines with the scanner's list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +92,30 @@ pub struct ApplicationOverride {
 	pub frame_limit_fps: Option<u32>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub frame_limit_method: Option<FrameLimitMethod>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) gamepad_emulation: Option<GamepadEmulation>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) gamepad_xbox_fallback: Option<XboxFallback>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) gamepad_playstation_fallback: Option<PlayStationFallback>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) gamepad_motion_profile: Option<MotionProfile>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) touchpad_mode: Option<TouchpadMode>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) touchpad_options_switch: Option<TouchpadToggle>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) touchpad_scroll: Option<TouchpadGesture>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) touchpad_sensitivity: Option<u16>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) touchpad_tap: Option<TouchpadGesture>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) touchpad_press: Option<TouchpadGesture>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) touchpad_two_finger: Option<TouchpadGesture>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) touchpad_corner: Option<TouchpadGesture>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub clear: Vec<ClearField>,
 	#[serde(default, skip_serializing_if = "HookMode::is_inherit")]
@@ -109,6 +137,23 @@ pub struct ApplicationOverride {
 }
 
 impl ApplicationOverride {
+	fn gamepad(&self) -> GamepadOverride {
+		GamepadOverride {
+			gamepad_emulation: self.gamepad_emulation,
+			gamepad_xbox_fallback: self.gamepad_xbox_fallback,
+			gamepad_playstation_fallback: self.gamepad_playstation_fallback,
+			gamepad_motion_profile: self.gamepad_motion_profile,
+			touchpad_mode: self.touchpad_mode,
+			touchpad_options_switch: self.touchpad_options_switch,
+			touchpad_scroll: self.touchpad_scroll,
+			touchpad_sensitivity: self.touchpad_sensitivity,
+			touchpad_tap: self.touchpad_tap,
+			touchpad_press: self.touchpad_press,
+			touchpad_two_finger: self.touchpad_two_finger,
+			touchpad_corner: self.touchpad_corner,
+		}
+	}
+
 	pub(crate) fn validate(&self) -> Result<(), String> {
 		let owner = format!("application_override '{}'", self.key);
 		let fail = |reason: &str| format!("{owner}: {reason}");
@@ -173,6 +218,7 @@ impl ApplicationOverride {
 			frame_limit_method: self.frame_limit_method,
 		}
 		.validate(&owner)?;
+		self.gamepad().validate(&owner)?;
 		if let Some(profile) = &self.profile {
 			crate::sandbox::profiles::validate_name(profile).map_err(|e| format!("profile of {owner}: {e}"))?;
 		}
@@ -255,6 +301,7 @@ impl ApplicationOverride {
 		if let Some(value) = &self.host_gamepads {
 			app.host_gamepads = *value;
 		}
+		app.gamepad = self.gamepad();
 		if self.clear.contains(&ClearField::FrameLimitMode) {
 			app.frame_limit.frame_limit_mode = None;
 		} else if let Some(value) = &self.frame_limit_mode {

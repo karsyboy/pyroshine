@@ -73,6 +73,20 @@ impl ProfileKind {
 		!matches!(self, Self::XboxOne | Self::XboxElite)
 	}
 
+	pub(crate) fn model_label(self) -> &'static str {
+		match self {
+			Self::DualSense => "DualSense",
+			Self::DualSenseEdge => "DualSense Edge",
+			Self::DualShock4 => "DUALSHOCK 4",
+			Self::SwitchPro => "Nintendo Switch Pro Controller",
+			Self::SteamController => "Steam Controller (2026)",
+			Self::SteamControllerClassic => "Steam Controller (2015)",
+			Self::SteamDeck => "Steam Deck",
+			Self::XboxOne => "Xbox Wireless Controller",
+			Self::XboxElite => "Xbox Elite Wireless Controller Series 2",
+		}
+	}
+
 	/// The device name, before the sandbox's suffix. Games show the name that SDL or Steam give
 	/// the vendor and product ID instead.
 	pub fn name(self) -> &'static str {
