@@ -482,6 +482,8 @@ mod tests {
 
 	#[test]
 	fn persistent_overrides_follow_discovered_keys_without_changing_identity_or_cache() {
+		use crate::session::stream::control::input::gamepad::GamepadEmulation;
+		use crate::session::stream::control::input::touchpad::TouchpadMode;
 		let mut identity = IdentityStore::in_memory();
 		let mut game = found("game", "Original");
 		game.application.boxart = Some("/original.png".into());
@@ -505,6 +507,8 @@ mod tests {
 			command: Some(vec!["custom".into()]),
 			boxart: Some("/custom.png".into()),
 			clear: vec![ClearField::Profile],
+			gamepad_emulation: Some(GamepadEmulation::Dualshock4),
+			touchpad_mode: Some(TouchpadMode::Mouse),
 			..Default::default()
 		};
 		let overrides = [settings];
@@ -516,6 +520,12 @@ mod tests {
 		assert_eq!(resolved[0].artwork, vec![PathBuf::from("/custom.png")]);
 		assert_eq!(resolved[0].artwork_origin, Some(ArtworkOrigin::Override));
 		assert_eq!(resolved[0].application.profile, None);
+		assert_eq!(
+			resolved[0].application.gamepad.gamepad_emulation,
+			Some(GamepadEmulation::Dualshock4)
+		);
+		assert_eq!(resolved[0].application.gamepad.touchpad_mode, Some(TouchpadMode::Mouse));
+		assert_eq!(entries[0].application.gamepad, Default::default());
 		assert_eq!(entries[0].application.title, "Original");
 		assert_eq!(entries[0].application.profile.as_deref(), Some("scanner"));
 		assert_eq!(identity.record("lutris:game").unwrap().title, "Original");

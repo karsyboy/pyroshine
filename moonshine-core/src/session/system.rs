@@ -279,8 +279,10 @@ impl InitializedSession {
 			.is_game()
 			.then(|| crate::sandbox::device_tag(pulse_runtime_subdir()));
 		let seat_input = context.application.mode.is_game().then(|| endpoints.input.clone());
+		let mut control = config.control.clone();
+		context.application.apply_gamepad_settings(&mut control.gamepad);
 		let control_stream = ControlStream::new(
-			config.control.clone(),
+			control,
 			config.address.clone(),
 			endpoints.input,
 			device_tag,

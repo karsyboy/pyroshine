@@ -198,9 +198,11 @@ impl Config {
 			));
 		}
 		self.frame_limit.validate()?;
+		self.stream.control.gamepad.touchpad.validate()?;
 		for application in &self.applications {
 			let owner = format!("application '{}'", application.title);
 			application.frame_limit.validate(&owner)?;
+			application.gamepad.validate(&owner)?;
 			crate::session::application::validate_environment(&application.env, &owner)?;
 			crate::session::application::validate_prep_commands(&application.prep_command, &owner)?;
 			if let Some(profile) = &application.profile {
@@ -398,6 +400,77 @@ impl Default for Config {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn gamepad_overrides_distinguish_inherit_from_auto() {
+		use crate::session::stream::control::input::gamepad::{
+			GamepadEmulation, MotionProfile, PlayStationFallback, XboxFallback,
+		};
+		use crate::session::stream::control::input::touchpad::{TouchpadGesture, TouchpadMode, TouchpadToggle};
+
+		let config: Config = toml::from_str(
+			r#"
+[stream.control.gamepad]
+emulation = "xbox"
+xbox_fallback = "xbox_elite"
+playstation_fallback = "dualsense_edge"
+touchpad_mode = "both"
+touchpad_sensitivity = 160
+touchpad_options_switch = "on"
+
+[[application]]
+title = "Inherit"
+command = ["game"]
+
+[[application]]
+title = "Auto"
+command = ["game"]
+gamepad_emulation = "auto"
+gamepad_xbox_fallback = "xbox"
+gamepad_playstation_fallback = "dualsense"
+touchpad_mode = "native"
+touchpad_options_switch = "off"
+
+[[application_override]]
+key = "lutris:game"
+gamepad_emulation = "auto"
+gamepad_xbox_fallback = "xbox"
+gamepad_motion_profile = "dualsense_edge"
+touchpad_scroll = "off"
+touchpad_options_switch = "l3_r3"
+"#,
+		)
+		.unwrap();
+		config.validate().unwrap();
+		let resolve = |app: &ApplicationConfig| {
+			let mut gamepad = config.stream.control.gamepad.clone();
+			app.apply_gamepad_settings(&mut gamepad);
+			gamepad
+		};
+		let inherited = resolve(&config.applications[0]);
+		assert_eq!(inherited.emulation, GamepadEmulation::Xbox);
+		assert_eq!(inherited.xbox_fallback, XboxFallback::XboxElite);
+		assert_eq!(inherited.playstation_fallback, PlayStationFallback::DualsenseEdge);
+		assert_eq!(inherited.touchpad.touchpad_mode, TouchpadMode::Both);
+		assert_eq!(inherited.touchpad.touchpad_options_switch, TouchpadToggle::Options);
+		assert_eq!(inherited.touchpad.touchpad_scroll, TouchpadGesture::On);
+		let auto = resolve(&config.applications[1]);
+		assert_eq!(auto.emulation, GamepadEmulation::Auto);
+		assert_eq!(auto.xbox_fallback, XboxFallback::Xbox);
+		assert_eq!(auto.playstation_fallback, PlayStationFallback::Dualsense);
+		assert_eq!(auto.motion_profile, MotionProfile::Dualshock4);
+		assert_eq!(auto.touchpad.touchpad_mode, TouchpadMode::Native);
+		assert_eq!(auto.touchpad.touchpad_sensitivity, 160);
+		assert_eq!(auto.touchpad.touchpad_options_switch, TouchpadToggle::Disabled);
+		let mut discovered = ApplicationConfig::default();
+		config.application_overrides[0].apply(&mut discovered);
+		let discovered = resolve(&discovered);
+		assert_eq!(discovered.emulation, GamepadEmulation::Auto);
+		assert_eq!(discovered.xbox_fallback, XboxFallback::Xbox);
+		assert_eq!(discovered.motion_profile, MotionProfile::DualsenseEdge);
+		assert_eq!(discovered.touchpad.touchpad_scroll, TouchpadGesture::Off);
+		assert_eq!(discovered.touchpad.touchpad_options_switch, TouchpadToggle::L3R3);
+	}
 
 	#[test]
 	fn desktop_mode_is_offered_once_after_the_configured_entries_when_enabled() {

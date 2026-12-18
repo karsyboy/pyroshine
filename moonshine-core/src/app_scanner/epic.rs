@@ -382,6 +382,7 @@ impl<'a> Game<'a> {
 			stderr: config.stderr.clone(),
 			launch_timeout_secs: config.launch_timeout_secs,
 			frame_limit: config.frame_limit.clone(),
+			gamepad: Default::default(),
 			env: config.env.clone(),
 			profile: config.profile.clone(),
 			host_gamepads: false,

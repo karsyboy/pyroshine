@@ -50,6 +50,61 @@ describe("settings that depend on another", () => {
     }
   });
 
+  it("offers model-specific controller choices and separate Auto fallbacks", () => {
+    const prefix = "stream.control.gamepad";
+    const controller = field(`${prefix}.emulation`).kind;
+    const xbox = field(`${prefix}.xbox_fallback`);
+    const playstation = field(`${prefix}.playstation_fallback`);
+    const motion = field(`${prefix}.motion_profile`);
+    if (controller.type !== "choice" || xbox.kind.type !== "choice" || playstation.kind.type !== "choice" || motion.kind.type !== "choice") {
+      throw new Error("Controller settings should be choices");
+    }
+    expect(controller.options.filter((option) => !option.legacy).map((option) => option.label)).toEqual([
+      "Automatic", "Xbox Wireless Controller", "Xbox Elite Wireless Controller Series 2",
+      "DUALSHOCK 4", "DualSense", "DualSense Edge", "Nintendo Switch Pro Controller",
+      "Steam Controller (2015)", "Steam Controller (2026)", "Steam Deck",
+    ]);
+    expect(controller.options.find((option) => option.legacy)?.value).toBe("playstation");
+    expect(xbox.kind.options.map((option) => option.label)).toEqual([
+      "Xbox Wireless Controller", "Xbox Elite Wireless Controller Series 2",
+    ]);
+    expect(playstation.kind.options.map((option) => option.label)).toEqual(["DUALSHOCK 4", "DualSense", "DualSense Edge"]);
+    expect(motion.kind.options.map((option) => option.label)).toContain("DualSense Edge");
+    const forced = setPath(defaults, `${prefix}.emulation`, "xbox");
+    expect(applies(xbox, forced)).toBe(false);
+    expect(applies(xbox, setPath(forced, "application_override", [{ gamepad_emulation: "auto" }]))).toBe(true);
+    expect(applies(playstation, forced)).toBe(false);
+    expect(applies(playstation, setPath(forced, "application", [{ gamepad_emulation: "auto" }]))).toBe(true);
+  });
+
+  it("keeps the tvOS workaround available with a forced controller and native touchpad", () => {
+    const path = "stream.control.gamepad.moonlight_tvos_workaround";
+    const workaround = field(path);
+    expect(workaround.kind.type).toBe("bool");
+    expect(fixture.defaults.stream.control.gamepad.moonlight_tvos_workaround).toBe(true);
+    expect(applies(workaround, setPath(defaults, "stream.control.gamepad.emulation", "xbox"))).toBe(true);
+    expect(found("tvOS")).toContain(path);
+  });
+
+  it("shows the shortcut in all modes and gestures when Native can cycle", () => {
+    const prefix = "stream.control.gamepad";
+    const mode = field(`${prefix}.touchpad_mode`);
+    if (mode.kind.type !== "choice") throw new Error("Touchpad mode should be a choice");
+    expect(mode.kind.options.map((option) => option.value)).toEqual(["native", "mouse", "both"]);
+    const modifier = field(`${prefix}.touchpad_options_switch`);
+    const scroll = field(`${prefix}.touchpad_scroll`);
+    expect(applies(modifier, defaults)).toBe(true);
+    expect(applies(scroll, defaults)).toBe(false);
+    if (modifier.kind.type !== "choice") throw new Error("Touchpad shortcut should be a choice");
+    expect(modifier.kind.options.map((option) => option.label)).toEqual(["Disabled", "Share", "Options", "L3 + R3"]);
+    for (const value of ["share", "options", "l3_r3"]) {
+      expect(applies(scroll, setPath(defaults, modifier.path, value))).toBe(true);
+    }
+    const both = setPath(defaults, `${prefix}.touchpad_mode`, "both");
+    expect(applies(modifier, both)).toBe(true);
+    expect(applies(scroll, both)).toBe(true);
+  });
+
   it("say what makes them apply", () => {
     expect(conditionText(field("frame_limit.fps"), schema)).toContain("Applies when Frame limit is Custom");
     expect(conditionText(field("compositor.virtual_connector_strategy"), schema)).toContain("Steam mode is Off");

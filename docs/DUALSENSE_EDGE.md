@@ -6,10 +6,12 @@ capability field. A PS device with four paddle mappings alone is insufficient:
 third-party PlayStation controllers can have extra buttons too. Explicit identity
 avoids relabeling those controllers as Sony Edge.
 
-Pyroshine's `auto` and `playstation` emulation preserve this subtype. The virtual
-controller is the uhid DualSense pad (`control/input/virtual_pad/dualsense.rs`)
-with Sony `054c:0df2` and native Edge report bits. A standard PS arrival uses `054c:0ce6`. Explicit `xbox`
-or `nintendo` emulation still selects that configured family.
+Auto preserves this subtype. Select **DualSense Edge** in **Controller type**
+to force the profile. The virtual controller uses the uhid DualSense pad
+(`control/input/virtual_pad/dualsense.rs`) with Sony `054c:0df2` and native Edge
+report bits. The standard **DualSense** profile uses `054c:0ce6`. A generic
+PlayStation announcement uses the configured PlayStation fallback in Auto.
+Explicit model selections always use the selected identity.
 
 Old clients retain their previous behavior. Old hosts ignore the new capability
 and receive the same PS family and normal controller input. Packet types, lengths,

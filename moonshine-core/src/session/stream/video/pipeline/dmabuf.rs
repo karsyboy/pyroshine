@@ -42,7 +42,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::io::{BorrowedFd, IntoRawFd};
 use std::sync::OnceLock;
-use tracing::debug;
+use tracing::trace;
 
 /// The capture path stores at most four DRM modifier planes per frame.
 /// Keep this in sync with the bounded plane array in `pipeline::mod`.
@@ -390,7 +390,7 @@ impl DmaBufImporter {
 
 		let memory_type_bits = mem_requirements.memory_type_bits & memory_fd_properties.memory_type_bits;
 
-		debug!(
+		trace!(
 			"Memory allocation: size={}, image_type_bits={:#x}, fd_type_bits={:#x}, combined={:#x}",
 			mem_requirements.size,
 			mem_requirements.memory_type_bits,

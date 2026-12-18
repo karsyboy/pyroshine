@@ -35,7 +35,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{Notify, mpsc};
 
 use crate::session::stream::control::FeedbackCommand;
-use crate::session::stream::control::feedback::{EnableMotionEventCommand, SetLedCommand, TriggerEffectCommand};
+use crate::session::stream::control::feedback::{
+	EnableMotionEventCommand, RumbleCommand, SetLedCommand, TriggerEffectCommand,
+};
 
 /// `TriggerEffectCommand::trigger_event_flags` bits (DualSense output report).
 const RIGHT_TRIGGER_EFFECT: u8 = 0x04;
@@ -70,9 +72,20 @@ impl Pending {
 	}
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum RumbleState {
+	#[default]
+	Idle,
+	/// Game and Home rumble has priority over the touchpad confirmation.
+	Requested,
+	TouchpadPulse,
+}
+
 #[derive(Default)]
 struct RouteState {
 	owner: Option<mpsc::Sender<FeedbackCommand>>,
+	rumble: RumbleState,
+	trigger_motors: bool,
 	led: Option<(u8, u8, u8)>,
 	left_trigger: Option<TriggerState>,
 	right_trigger: Option<TriggerState>,
@@ -177,6 +190,30 @@ impl RouteState {
 		}
 		true
 	}
+
+	/// Send or coalesce a command for the current owner. Returns true if it needs a retry.
+	fn send(&mut self, id: u16, command: FeedbackCommand) -> bool {
+		if self.owner.is_none() {
+			return false;
+		}
+		// Older pending feedback goes first. A full queue keeps only the latest rumble state.
+		let command = if self.flush(id) {
+			match self.owner.as_ref().expect("checked above").try_send(command) {
+				Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => return false,
+				Err(mpsc::error::TrySendError::Full(command)) => command,
+			}
+		} else {
+			command
+		};
+		match command {
+			FeedbackCommand::Rumble(_) => self.pending.rumble = Some(command),
+			FeedbackCommand::RumbleTriggers(_) => self.pending.trigger_rumble = Some(command),
+			FeedbackCommand::SetLed(_) => self.pending.led = true,
+			FeedbackCommand::TriggerEffect(_) => self.pending.triggers = true,
+			FeedbackCommand::EnableMotionEvent(_) => self.pending.motion = true,
+		}
+		true
+	}
 }
 
 /// Owner-switchable feedback destination for one virtual controller.
@@ -205,37 +242,88 @@ impl FeedbackRoute {
 		self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 	}
 
+	// A retained UHID device can outlive the controller that first announced it.
+	pub(super) fn set_trigger_motors(&self, enabled: bool) {
+		let mut state = self.state();
+		state.trigger_motors = enabled;
+		if !enabled {
+			state.pending.trigger_rumble = None;
+		}
+	}
+
 	/// Deliver feedback to the current owner without blocking. Called from
 	/// the virtual pads' threads and the gamepad thread.
 	///
 	/// The lock is held only for non-blocking sends, so it orders deliveries
 	/// against claim and revocation without ever waiting on the channel.
 	pub fn deliver(&self, command: FeedbackCommand) {
-		let id = u16::from(self.index);
-		let mut state = self.state();
-		state.record(&command);
-		if state.owner.is_none() {
-			return;
-		}
-		// Older pending feedback goes first; if it still does not fit, the new
-		// command is coalesced behind it rather than overtaking it.
-		let command = if state.flush(id) {
-			match state.owner.as_ref().expect("checked above").try_send(command) {
-				Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => return,
-				Err(mpsc::error::TrySendError::Full(command)) => command,
+		let retry = {
+			let mut state = self.state();
+			if matches!(command, FeedbackCommand::RumbleTriggers(_)) && !state.trigger_motors {
+				return;
 			}
-		} else {
-			command
+			state.record(&command);
+			if let FeedbackCommand::Rumble(rumble) = &command {
+				state.rumble = if rumble.low_frequency != 0 || rumble.high_frequency != 0 {
+					RumbleState::Requested
+				} else {
+					RumbleState::Idle
+				};
+			}
+			state.send(u16::from(self.index), command)
 		};
-		match command {
-			FeedbackCommand::Rumble(_) => state.pending.rumble = Some(command),
-			FeedbackCommand::RumbleTriggers(_) => state.pending.trigger_rumble = Some(command),
-			FeedbackCommand::SetLed(_) => state.pending.led = true,
-			FeedbackCommand::TriggerEffect(_) => state.pending.triggers = true,
-			FeedbackCommand::EnableMotionEvent(_) => state.pending.motion = true,
+		if retry {
+			self.retry.notify_one();
 		}
-		drop(state);
-		self.retry.notify_one();
+	}
+
+	/// Start a best-effort confirmation. A short pulse is skipped if it would be queued behind
+	/// other feedback or interfere with rumble already requested by the game or Home shortcut.
+	pub(super) fn start_touchpad_pulse(&self) -> bool {
+		let mut state = self.state();
+		let id = u16::from(self.index);
+		if state.rumble != RumbleState::Idle || !state.flush(id) {
+			return false;
+		}
+		let command = FeedbackCommand::Rumble(RumbleCommand {
+			id,
+			low_frequency: 0,
+			high_frequency: u16::MAX,
+		});
+		if state
+			.owner
+			.as_ref()
+			.is_some_and(|owner| owner.try_send(command).is_ok())
+		{
+			state.rumble = RumbleState::TouchpadPulse;
+			true
+		} else {
+			false
+		}
+	}
+
+	/// End only the confirmation that is still in effect. Any later rumble from the game
+	/// replaces it under the same lock, so this timer cannot stop the game's motors.
+	pub(super) fn stop_touchpad_pulse(&self) {
+		let retry = {
+			let mut state = self.state();
+			let id = u16::from(self.index);
+			if state.rumble != RumbleState::TouchpadPulse {
+				return;
+			}
+			state.rumble = RumbleState::Idle;
+			state.send(
+				id,
+				FeedbackCommand::Rumble(RumbleCommand {
+					id,
+					low_frequency: 0,
+					high_frequency: 0,
+				}),
+			)
+		};
+		if retry {
+			self.retry.notify_one();
+		}
 	}
 
 	/// Retry pending feedback. Returns whether some is still pending.
@@ -252,6 +340,7 @@ impl FeedbackRoute {
 	pub fn revoke(&self) {
 		let mut state = self.state();
 		state.owner = None;
+		state.rumble = RumbleState::Idle;
 		state.pending = Pending::default();
 	}
 
@@ -267,6 +356,7 @@ impl FeedbackRoute {
 			return false;
 		}
 		state.owner = Some(owner.clone());
+		state.rumble = RumbleState::Idle;
 		state.pending = Pending {
 			rumble: None,
 			trigger_rumble: None,
@@ -292,6 +382,14 @@ mod tests {
 			id: 3,
 			low_frequency: level,
 			high_frequency: level,
+		})
+	}
+
+	fn touchpad_rumble() -> FeedbackCommand {
+		FeedbackCommand::Rumble(RumbleCommand {
+			id: 3,
+			low_frequency: 0,
+			high_frequency: u16::MAX,
 		})
 	}
 
@@ -326,6 +424,46 @@ mod tests {
 	fn from_native_thread(route: &FeedbackRoute, command: FeedbackCommand) {
 		let route = route.clone();
 		std::thread::spawn(move || route.deliver(command)).join().unwrap();
+	}
+
+	#[test]
+	fn touchpad_confirmation_yields_to_game_rumble() {
+		let route = route(3, false);
+		let (owner, mut rx) = mpsc::channel(10);
+		route.claim(&owner);
+
+		route.deliver(rumble(14000));
+		assert!(!route.start_touchpad_pulse());
+		assert_eq!(drain(&mut rx), [rumble(14000)]);
+		route.deliver(rumble(0));
+		assert_eq!(drain(&mut rx), [rumble(0)]);
+
+		assert!(route.start_touchpad_pulse());
+		assert_eq!(drain(&mut rx), [touchpad_rumble()]);
+		from_native_thread(&route, rumble(12000));
+		route.stop_touchpad_pulse();
+		assert_eq!(
+			drain(&mut rx),
+			[rumble(12000)],
+			"end of the old pulse leaves new rumble active"
+		);
+	}
+
+	#[test]
+	fn touchpad_confirmation_skips_a_full_queue_but_retries_its_stop() {
+		let route = route(3, false);
+		let (owner, mut rx) = mpsc::channel(1);
+		route.claim(&owner);
+		owner.try_send(rumble(0)).unwrap();
+		assert!(!route.start_touchpad_pulse());
+		assert!(!route.flush_pending());
+		assert_eq!(drain(&mut rx), [rumble(0)]);
+
+		assert!(route.start_touchpad_pulse());
+		route.stop_touchpad_pulse();
+		assert_eq!(drain(&mut rx), [touchpad_rumble()]);
+		assert!(!route.flush_pending());
+		assert_eq!(drain(&mut rx), [rumble(0)]);
 	}
 
 	#[test]
@@ -473,6 +611,7 @@ mod tests {
 			})
 		};
 		let route = route(3, false);
+		route.set_trigger_motors(true);
 		let (owner, mut rx) = mpsc::channel(1);
 		owner.try_send(rumble(100)).unwrap();
 		assert!(route.claim(&owner));
