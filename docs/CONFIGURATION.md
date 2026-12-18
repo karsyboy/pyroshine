@@ -342,11 +342,28 @@ to 1,088,000 bits/s.
 
 [Source](../moonshine-core/src/session/stream/control/input/gamepad.rs).
 
+The `touchpad_*` settings apply only in Game Mode. Desktop Mode always forwards
+native touchpad input and disables the mode shortcut. The Moonlight tvOS
+button workaround applies to both modes.
+
 | Setting | Type / default | Effect |
 | --- | --- | --- |
-| `emulation` | string, `"auto"` | Virtual controller family: `auto`, `xbox`, `playstation`, or `nintendo`. Auto preserves supported native models (Xbox Elite, DualSense/Edge, Switch, classic Steam Controller, Steam Deck and other Steam controllers) and picks the controller for an unknown model by `motion_profile`. See [native controllers](NATIVE_CONTROLLERS.md). Advanced motion, touch, and feedback features depend on the selected family. |
-| `motion_profile` | string, `"dualsense"` | With `auto`, the virtual controller for a controller of unknown type that has a gyroscope or an accelerometer: `dualsense`, `dualshock4`, `switch_pro`, `steam_controller` (seen only by Steam and SDL), or `off` (an Xbox controller without motion). Unknown controllers without motion sensors and every known type keep their own controller. |
+| `emulation` | string, `"auto"` | Select `auto`, `xbox` (Xbox Wireless Controller), `xbox_elite` (Xbox Elite Wireless Controller Series 2), `dualshock4`, `dualsense`, `dualsense_edge`, `switch_pro`, `steam_controller_classic` (2015), `steam_controller` (2026) or `steam_deck`. An explicit model takes precedence over client metadata. |
+| `xbox_fallback` | string, `"xbox"` | In Auto, select `xbox` (Xbox Wireless Controller) or `xbox_elite` (Xbox Elite Wireless Controller Series 2) for generic Xbox announcements. An explicit Elite announcement takes precedence. |
+| `playstation_fallback` | string, `"dualshock4"` | In Auto, select `dualshock4`, `dualsense` or `dualsense_edge` for generic PlayStation announcements. An explicit DualSense Edge announcement takes precedence. |
+| `motion_profile` | string, `"dualshock4"` | In Auto, select `dualsense`, `dualsense_edge`, `dualshock4`, `switch_pro`, `steam_controller` (2026) or `off` (Xbox Wireless Controller) for an unknown controller with a gyroscope or accelerometer. Unknown controllers without motion use Xbox Wireless Controller. |
+| `moonlight_tvos_workaround` | boolean, `true` | Correct [Share and Options on PlayStation controllers](NATIVE_CONTROLLERS.md#playstation-options-at-connection). Set to `false` to pass these buttons through to the normal touchpad and Home settings. This applies to all clients. |
+| `touchpad_mode` | string, `"native"` | Native controller input (`native`), mouse only (`mouse`), or both (`both`). See [using a touchpad as a mouse](NATIVE_CONTROLLERS.md#use-a-controller-touchpad-as-a-mouse). |
+| `touchpad_options_switch` | string, `"disabled"` | Select `disabled`, `share`, `options` or `l3_r3`. Hold the selected button or chord for 500 ms to advance through `native`, `mouse` and `both`, starting from the configured mode. Release the shortcut buttons before switching again. The selection persists for that controller slot across reconnects to the same session. Shortcut buttons keep their regular game actions. Existing `"off"` and `"on"` values mean `"disabled"` and `"options"`. |
+| `touchpad_scroll` | string, `"on"` | Move two fingers on the controller touchpad to scroll vertically or horizontally when mouse routing is active. Set to `"off"` to disable scrolling. |
+| `touchpad_sensitivity` | integer percentage, `100` | Relative pointer and scroll speed in the mouse modes, from 25 to 400. |
+| `touchpad_tap`, `touchpad_press` | strings, `"on"` | Enable or disable tap-to-click and physical press-to-click independently with `"on"` or `"off"`. Press-and-hold supports dragging. |
+| `touchpad_two_finger`, `touchpad_corner` | strings, `"on"` | Select right-click for two contacts or the lower-right corner. Turn each gesture off independently with `"off"`. |
 | `home_button` | table | Intentional Home/Guide shortcut below. |
+
+Existing configurations can still use `nintendo` for Nintendo Switch Pro
+Controller and `playstation` for DualSense with explicit Edge preservation.
+See [native controllers](NATIVE_CONTROLLERS.md) for what Auto can identify.
 
 ### `[stream.control.gamepad.home_button]`
 
@@ -390,7 +407,10 @@ Recommended example:
 ```toml
 [stream.control.gamepad]
 emulation = "auto"
-motion_profile = "dualsense"
+xbox_fallback = "xbox"
+playstation_fallback = "dualshock4"
+motion_profile = "dualshock4"
+moonlight_tvos_workaround = true
 
 [stream.control.gamepad.home_button]
 trigger = "back_start"
@@ -457,6 +477,9 @@ retains the NVIDIA/AMD/other preference and stable node sorting.
 | `stderr` | optional string, effective `"null"` | Where the error output goes, with the same names. Set `journal` to capture errors; the sandbox's own errors go there too. |
 | `launch_timeout_secs` | nonnegative integer, `2` | An exit within this many seconds of the launch counts as a failed launch, which the client sees. The wait for host preparation is separate; HTTP/browser launch has a total 60-second wait, including preparation. |
 | `profile` | optional string, unset | Run the application with a home folder of its own, `~/.local/share/moonshine/profiles/<name>`, and a private `/tmp`, for example [a second Steam account](TIPS.md#use-another-steam-account-in-the-stream). Letters, digits, `_`, `-` and `.`, not starting with `.`. The folder is created at the first launch. |
+| `gamepad_emulation` | optional string | Overrides `emulation` in [the controller settings](#streamcontrolgamepad). Omit to inherit. Explicit `"auto"` uses client metadata even if the global setting forces a model. |
+| `gamepad_xbox_fallback`, `gamepad_playstation_fallback`, `gamepad_motion_profile` | optional strings | Override the Auto fallbacks for this application. Omitted values inherit independently. |
+| `touchpad_mode`, `touchpad_options_switch`, `touchpad_scroll`, `touchpad_sensitivity`, `touchpad_tap`, `touchpad_press`, `touchpad_two_finger`, `touchpad_corner` | optional | Game Mode only. Same values as [the controller settings](#streamcontrolgamepad). Omitted fields inherit individually. Both manual applications and discovered application overrides support these fields. |
 | `host_gamepads` | boolean, `false` | Also give the application the computer's own controllers. By default the sandbox shows it only the stream's gamepads. |
 | `env` | table of strings, `{}` | Extra environment variables for the application, for example `env = { COSMIC_BACKEND = "winit" }`. They override the variables Pyroshine sets (such as `DISPLAY` and the frame limiter's). Names use letters, digits and `_` and do not start with a digit. Support bundles keep the names and redact the values. |
 | `frame_limit_mode` | optional `"off"`, `"stream"` or `"custom"`; unset uses [`[frame_limit]`](#frame_limit) | Frame limiting for this application. `"off"` opts out of a global limit. |

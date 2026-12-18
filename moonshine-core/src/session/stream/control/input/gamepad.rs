@@ -60,26 +60,128 @@ impl Default for HomeButtonConfig {
 }
 
 /// Configuration for gamepad input handling.
-#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GamepadConfig {
+	/// Correct spurious Share and translated Options reports from Moonlight on tvOS.
+	pub moonlight_tvos_workaround: bool,
 	/// Configuration for the intentional Home shortcut.
 	pub home_button: HomeButtonConfig,
-	/// Virtual controller family; auto preserves native client features.
+	/// Virtual controller model; auto uses metadata and the configured fallbacks.
 	pub emulation: GamepadEmulation,
+	/// Model for a generic Xbox announcement in Auto.
+	pub xbox_fallback: XboxFallback,
+	/// Model for a generic PlayStation announcement in Auto.
+	pub playstation_fallback: PlayStationFallback,
 	/// With `auto` emulation, the virtual pad for a controller of unknown type that has a
 	/// gyroscope or an accelerometer. Known controller types keep their own virtual pad.
 	pub motion_profile: MotionProfile,
+	#[serde(flatten)]
+	pub touchpad: super::touchpad::TouchpadConfig,
 }
 
-#[derive(Default, Clone, Copy, Debug, Serialize, Deserialize)]
+impl Default for GamepadConfig {
+	fn default() -> Self {
+		Self {
+			moonlight_tvos_workaround: true,
+			home_button: Default::default(),
+			emulation: Default::default(),
+			xbox_fallback: Default::default(),
+			playstation_fallback: Default::default(),
+			motion_profile: Default::default(),
+			touchpad: Default::default(),
+		}
+	}
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GamepadEmulation {
 	#[default]
 	Auto,
 	Xbox,
+	XboxElite,
+	/// Compatibility policy for configurations saved before all models were selectable.
 	Playstation,
-	Nintendo,
+	#[serde(alias = "nintendo")]
+	SwitchPro,
+	Dualshock4,
+	Dualsense,
+	DualsenseEdge,
+	SteamController,
+	SteamControllerClassic,
+	SteamDeck,
+}
+
+impl GamepadEmulation {
+	pub const ALL: [Self; 11] = [
+		Self::Auto,
+		Self::Xbox,
+		Self::XboxElite,
+		Self::Dualshock4,
+		Self::Dualsense,
+		Self::DualsenseEdge,
+		Self::SwitchPro,
+		Self::SteamControllerClassic,
+		Self::SteamController,
+		Self::SteamDeck,
+		Self::Playstation,
+	];
+
+	pub(crate) fn forced_model(self) -> Option<ProfileKind> {
+		Some(match self {
+			Self::Auto | Self::Playstation => return None,
+			Self::Xbox => ProfileKind::XboxOne,
+			Self::XboxElite => ProfileKind::XboxElite,
+			Self::Dualshock4 => ProfileKind::DualShock4,
+			Self::Dualsense => ProfileKind::DualSense,
+			Self::DualsenseEdge => ProfileKind::DualSenseEdge,
+			Self::SwitchPro => ProfileKind::SwitchPro,
+			Self::SteamController => ProfileKind::SteamController,
+			Self::SteamControllerClassic => ProfileKind::SteamControllerClassic,
+			Self::SteamDeck => ProfileKind::SteamDeck,
+		})
+	}
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum XboxFallback {
+	#[default]
+	Xbox,
+	XboxElite,
+}
+
+impl XboxFallback {
+	pub const ALL: [Self; 2] = [Self::Xbox, Self::XboxElite];
+
+	pub(crate) fn model(self) -> ProfileKind {
+		match self {
+			Self::Xbox => ProfileKind::XboxOne,
+			Self::XboxElite => ProfileKind::XboxElite,
+		}
+	}
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayStationFallback {
+	#[default]
+	Dualshock4,
+	Dualsense,
+	DualsenseEdge,
+}
+
+impl PlayStationFallback {
+	pub const ALL: [Self; 3] = [Self::Dualshock4, Self::Dualsense, Self::DualsenseEdge];
+
+	pub(crate) fn model(self) -> ProfileKind {
+		match self {
+			Self::Dualshock4 => ProfileKind::DualShock4,
+			Self::Dualsense => ProfileKind::DualSense,
+			Self::DualsenseEdge => ProfileKind::DualSenseEdge,
+		}
+	}
 }
 
 /// The virtual pad for a client pad of unknown kind that has motion sensors.
@@ -89,9 +191,10 @@ pub enum MotionProfile {
 	/// Such pads get an Xbox pad, and lose their motion sensors.
 	Off,
 	/// A DualSense (PS5) pad.
-	#[default]
 	Dualsense,
-	/// A DualShock 4 (PS4) pad.
+	DualsenseEdge,
+	/// A DUALSHOCK 4 (PS4) pad.
+	#[default]
 	Dualshock4,
 	/// A Switch Pro Controller.
 	SwitchPro,
@@ -101,13 +204,25 @@ pub enum MotionProfile {
 
 impl MotionProfile {
 	/// Every value, in the order the web interface offers them.
-	pub const ALL: [Self; 5] = [
+	pub const ALL: [Self; 6] = [
 		Self::Off,
 		Self::Dualsense,
+		Self::DualsenseEdge,
 		Self::Dualshock4,
 		Self::SwitchPro,
 		Self::SteamController,
 	];
+
+	pub(crate) fn model(self) -> ProfileKind {
+		match self {
+			Self::Off => ProfileKind::XboxOne,
+			Self::Dualshock4 => ProfileKind::DualShock4,
+			Self::Dualsense => ProfileKind::DualSense,
+			Self::DualsenseEdge => ProfileKind::DualSenseEdge,
+			Self::SwitchPro => ProfileKind::SwitchPro,
+			Self::SteamController => ProfileKind::SteamController,
+		}
+	}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, FromRepr)]
@@ -128,13 +243,13 @@ enum GamepadCapability {
 	_AnalogTriggers = 0x01,
 
 	/// Can rumble.
-	_Rumble = 0x02,
+	Rumble = 0x02,
 
 	/// Can rumble triggers.
 	TriggerRumble = 0x04,
 
 	/// Reports touchpad events.
-	_Touchpad = 0x08,
+	Touchpad = 0x08,
 
 	/// Can report accelerometer events.
 	Acceleration = 0x10,
@@ -253,6 +368,39 @@ impl GamepadInfo {
 		self.kind == GamepadKind::PlayStation && self.has_capability(GamepadCapability::DualSenseEdge)
 	}
 
+	pub(super) fn has_touchpad(&self) -> bool {
+		self.has_capability(GamepadCapability::Touchpad)
+			|| self.has_capability(GamepadCapability::DualTouchpad)
+			|| self.supported_buttons & super::virtual_pad::buttons::TOUCHPAD != 0
+	}
+
+	pub(super) fn has_trigger_rumble(&self) -> bool {
+		self.has_capability(GamepadCapability::TriggerRumble)
+	}
+
+	pub(super) fn touch_layout(&self, identity: VirtualIdentity) -> TouchLayout {
+		TouchLayout::new(identity, self.has_capability(GamepadCapability::DualTouchpad))
+	}
+
+	pub(super) fn has_rumble(&self) -> bool {
+		self.has_capability(GamepadCapability::Rumble)
+	}
+
+	pub(super) fn playstation_without_home(&self) -> bool {
+		use super::virtual_pad::buttons::{BACK, HOME, START};
+		self.kind == GamepadKind::PlayStation && self.supported_buttons & (BACK | START | HOME) == BACK | START
+	}
+
+	pub(super) fn share_button(&self) -> u32 {
+		use super::virtual_pad::buttons;
+		// PlayStation Share/Create is Select on the wire. MISC is a different control.
+		if self.kind == GamepadKind::PlayStation {
+			buttons::BACK
+		} else {
+			buttons::MISC
+		}
+	}
+
 	pub fn default_for_index(index: u8) -> Self {
 		Self {
 			index,
@@ -269,21 +417,23 @@ impl GamepadInfo {
 	/// The virtual pad this arrival produces under `config`'s emulation policy and motion
 	/// profile. It decides both creation and whether a slot's device can be reused.
 	pub fn virtual_identity(&self, config: &GamepadConfig) -> VirtualIdentity {
-		let playstation = if self.is_dualsense_edge() {
-			ProfileKind::DualSenseEdge
-		} else {
-			ProfileKind::DualSense
-		};
-		match config.emulation {
-			GamepadEmulation::Xbox => return ProfileKind::XboxOne,
-			GamepadEmulation::Nintendo => return ProfileKind::SwitchPro,
-			GamepadEmulation::Playstation => return playstation,
-			GamepadEmulation::Auto => {},
+		if let Some(model) = config.emulation.forced_model() {
+			return model;
+		}
+		if config.emulation == GamepadEmulation::Playstation {
+			return if self.is_dualsense_edge() {
+				ProfileKind::DualSenseEdge
+			} else {
+				ProfileKind::DualSense
+			};
 		}
 		match self.kind {
 			GamepadKind::Xbox if self.has_capability(GamepadCapability::XboxElite) => ProfileKind::XboxElite,
-			GamepadKind::Xbox => ProfileKind::XboxOne,
-			GamepadKind::PlayStation => playstation,
+			GamepadKind::Xbox => config.xbox_fallback.model(),
+			GamepadKind::PlayStation if self.is_dualsense_edge() => ProfileKind::DualSenseEdge,
+			// Stock clients collapse several models into this family. Their button masks
+			// describe mappings, so MISC and paddle bits are not hardware identifiers.
+			GamepadKind::PlayStation => config.playstation_fallback.model(),
 			GamepadKind::Nintendo => ProfileKind::SwitchPro,
 			GamepadKind::Steam => match self.capabilities
 				& (GamepadCapability::SteamController as u16 | GamepadCapability::SteamDeck as u16)
@@ -297,13 +447,10 @@ impl GamepadInfo {
 			GamepadKind::Unknown => {
 				let has_motion = self.has_capability(GamepadCapability::Gyro)
 					|| self.has_capability(GamepadCapability::Acceleration);
-				match config.motion_profile {
-					_ if !has_motion => ProfileKind::XboxOne,
-					MotionProfile::Off => ProfileKind::XboxOne,
-					MotionProfile::Dualsense => ProfileKind::DualSense,
-					MotionProfile::Dualshock4 => ProfileKind::DualShock4,
-					MotionProfile::SwitchPro => ProfileKind::SwitchPro,
-					MotionProfile::SteamController => ProfileKind::SteamController,
+				if has_motion {
+					config.motion_profile.model()
+				} else {
+					ProfileKind::XboxOne
 				}
 			},
 		}
@@ -322,6 +469,7 @@ pub(crate) trait VirtualGamepad {
 	fn neutralize(&mut self);
 	fn set_pressed(&self, button_flags: u32);
 	fn apply_update(&self, update: &GamepadUpdate);
+	fn set_touch_layout(&mut self, layout: TouchLayout);
 	fn touch(&mut self, touch: &GamepadTouch);
 	fn set_motion(&self, motion: &GamepadMotion);
 	fn set_battery(&self, battery: &GamepadBattery);
@@ -330,16 +478,28 @@ pub(crate) trait VirtualGamepad {
 #[derive(Debug)]
 pub(crate) struct GamepadTouch {
 	pub index: u8,
-	event_type: u8,
-	touchpad: u8,
+	pub(super) event_type: u8,
+	pub(super) touchpad: u8,
 	// payload byte 2 is reserved; byte 3 is touchpad index.
-	pointer_id: u32,
+	pub(super) pointer_id: u32,
 	pub x: f32,
 	pub y: f32,
 	pub pressure: f32,
 }
 
 impl GamepadTouch {
+	pub(super) fn cancel_all(index: u8) -> Self {
+		Self {
+			index,
+			event_type: super::touch::PointerEventKind::CancelAll as u8,
+			touchpad: 0,
+			pointer_id: 0,
+			x: 0.0,
+			y: 0.0,
+			pressure: 0.0,
+		}
+	}
+
 	pub fn from_bytes(buffer: &[u8]) -> Result<Self, InputError> {
 		let buffer: &[u8; 20] = payload("a gamepad touch", buffer)?;
 
@@ -378,11 +538,12 @@ impl GamepadTouch {
 	}
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct GamepadUpdate {
+	pub(super) recover_share: bool,
 	pub index: u16,
 	pub active_gamepad_mask: u16,
-	button_flags: u32,
+	pub(super) button_flags: u32,
 	left_trigger: u8,
 	right_trigger: u8,
 	left_stick: (i16, i16),
@@ -395,6 +556,7 @@ impl GamepadUpdate {
 
 		Ok(Self {
 			index: u16::from_le_bytes(buffer[2..4].try_into().unwrap()),
+			recover_share: false,
 			active_gamepad_mask: u16::from_le_bytes(buffer[4..6].try_into().unwrap()),
 			button_flags: u16::from_le_bytes(buffer[8..10].try_into().unwrap()) as u32
 				| (u16::from_le_bytes(buffer[22..24].try_into().unwrap()) as u32) << 16,
@@ -411,8 +573,24 @@ impl GamepadUpdate {
 		})
 	}
 
+	/// Compare activity per control so a held stick does not hide a later real Share.
+	pub(super) fn analog_controls(&self) -> u8 {
+		let (lx, ly) = self.left_stick;
+		let (rx, ry) = self.right_stick;
+		u8::from(lx != 0)
+			| (u8::from(ly != 0) << 1)
+			| (u8::from(rx != 0) << 2)
+			| (u8::from(ry != 0) << 3)
+			| (u8::from(self.left_trigger != 0) << 4)
+			| (u8::from(self.right_trigger != 0) << 5)
+	}
+
 	pub fn button_flags(&self) -> u32 {
 		self.button_flags
+	}
+
+	pub(super) fn suppress_touchpad_click(&mut self) {
+		self.button_flags &= !super::virtual_pad::buttons::TOUCHPAD;
 	}
 }
 
@@ -515,7 +693,7 @@ pub(crate) struct Gamepad {
 
 /// Where the client's touches go on the virtual pad's touch points ([`virtual_pad::PadState::touch`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TouchLayout {
+pub(crate) enum TouchLayout {
 	/// The pad has no touch input that Moonlight can fill: the classic Steam Controller, whose
 	/// pads Moonlight sends as the D-pad and right stick.
 	None,
@@ -589,12 +767,7 @@ impl Gamepad {
 		};
 
 		let id = u16::from(info.index);
-		let trigger_rumble = info.has_capability(GamepadCapability::TriggerRumble);
 		let on_feedback = move |feedback| {
-			// Only clients that say their pad has trigger motors expect trigger rumble.
-			if matches!(feedback, Feedback::TriggerRumble { .. }) && !trigger_rumble {
-				return;
-			}
 			// Never blocks: the route coalesces what the owner has no room for.
 			route.deliver(feedback_command(id, feedback));
 		};
@@ -623,7 +796,7 @@ impl Gamepad {
 		Ok(Self {
 			pad,
 			next_touch_id: 0,
-			touch_layout: TouchLayout::new(kind, info.has_capability(GamepadCapability::DualTouchpad)),
+			touch_layout: info.touch_layout(kind),
 		})
 	}
 }
@@ -648,6 +821,10 @@ impl VirtualGamepad for Gamepad {
 			state.left_trigger = update.left_trigger;
 			state.right_trigger = update.right_trigger;
 		});
+	}
+
+	fn set_touch_layout(&mut self, layout: TouchLayout) {
+		self.touch_layout = layout;
 	}
 
 	fn touch(&mut self, touch: &GamepadTouch) {
@@ -869,7 +1046,7 @@ mod compatibility_tests {
 					ProfileKind::XboxOne
 				);
 				assert_eq!(
-					info.virtual_identity(&policy(GamepadEmulation::Nintendo)),
+					info.virtual_identity(&policy(GamepadEmulation::SwitchPro)),
 					ProfileKind::SwitchPro
 				);
 				let edge = kind == 2 && caps & 0x200 != 0;
@@ -882,6 +1059,69 @@ mod compatibility_tests {
 					}
 				);
 			}
+		}
+	}
+
+	#[test]
+	fn every_selectable_model_overrides_family_and_subtype() {
+		use ProfileKind::*;
+		for (value, expected) in [
+			("xbox", XboxOne),
+			("xbox_elite", XboxElite),
+			("dualshock4", DualShock4),
+			("dualsense", DualSense),
+			("dualsense_edge", DualSenseEdge),
+			("switch_pro", SwitchPro),
+			("steam_controller", SteamController),
+			("steam_controller_classic", SteamControllerClassic),
+			("steam_deck", SteamDeck),
+		] {
+			let config: GamepadConfig = toml::from_str(&format!("emulation = \"{value}\"")).unwrap();
+			for raw_kind in [0, 1, 2, 3, 4] {
+				assert_eq!(info(raw_kind, 0xffff).virtual_identity(&config), expected);
+			}
+		}
+
+		let nintendo: GamepadConfig = toml::from_str(r#"emulation = "nintendo""#).unwrap();
+		assert_eq!(info(0, 0).virtual_identity(&nintendo), SwitchPro);
+		let playstation: GamepadConfig = toml::from_str(r#"emulation = "playstation""#).unwrap();
+		assert_eq!(info(0, 0).virtual_identity(&playstation), DualSense);
+		assert_eq!(info(2, 0x0200).virtual_identity(&playstation), DualSenseEdge);
+	}
+
+	#[test]
+	fn xbox_fallback_only_changes_generic_xbox_in_auto() {
+		let mut config: GamepadConfig = toml::from_str(r#"xbox_fallback = "xbox_elite""#).unwrap();
+		for caps in [0, 0x07, 0x2000] {
+			assert_eq!(info(1, caps).virtual_identity(&auto()), ProfileKind::XboxOne);
+			assert_eq!(info(1, caps).virtual_identity(&config), ProfileKind::XboxElite);
+		}
+		for caps in [0x0400, 0x2400] {
+			assert_eq!(info(1, caps).virtual_identity(&auto()), ProfileKind::XboxElite);
+			assert_eq!(info(1, caps).virtual_identity(&config), ProfileKind::XboxElite);
+		}
+		assert_eq!(info(0, 0).virtual_identity(&config), ProfileKind::XboxOne);
+		assert_eq!(info(2, 0).virtual_identity(&config), ProfileKind::DualShock4);
+		assert_eq!(info(2, 0x0200).virtual_identity(&config), ProfileKind::DualSenseEdge);
+		config.emulation = GamepadEmulation::Xbox;
+		assert_eq!(info(1, 0x2400).virtual_identity(&config), ProfileKind::XboxOne);
+		assert!(toml::from_str::<GamepadConfig>(r#"xbox_fallback = "dualsense""#).is_err());
+	}
+
+	#[test]
+	fn playstation_fallback_only_changes_generic_playstation_in_auto() {
+		for (fallback, model) in [
+			("dualshock4", ProfileKind::DualShock4),
+			("dualsense", ProfileKind::DualSense),
+			("dualsense_edge", ProfileKind::DualSenseEdge),
+		] {
+			let mut config: GamepadConfig = toml::from_str(&format!("playstation_fallback = \"{fallback}\"")).unwrap();
+			assert_eq!(info(2, 0xea).virtual_identity(&config), model);
+			assert_eq!(info(2, 0x02ea).virtual_identity(&config), ProfileKind::DualSenseEdge);
+			assert_eq!(info(0, 0).virtual_identity(&config), ProfileKind::XboxOne);
+			assert_eq!(info(0, 0x20).virtual_identity(&config), ProfileKind::DualShock4);
+			config.emulation = GamepadEmulation::Xbox;
+			assert_eq!(info(2, 0xea).virtual_identity(&config), ProfileKind::XboxOne);
 		}
 	}
 
@@ -909,9 +1149,9 @@ mod compatibility_tests {
 			(1, 0x2400, XboxElite),
 			(1, 0x2000, XboxOne),
 			(1, 0x1800, XboxOne),
-			(2, 0, DualSense),
+			(2, 0, DualShock4),
 			(2, 0x200, DualSenseEdge),
-			(2, 0x2400, DualSense),
+			(2, 0x2400, DualShock4),
 			(3, 0, SwitchPro),
 			(3, 0x30, SwitchPro),
 			(4, 0x800, SteamControllerClassic),
@@ -920,7 +1160,7 @@ mod compatibility_tests {
 			(4, 0x1800, SteamController),
 			(4, 0x200, SteamController),
 			(255, 0xffcf, XboxOne),
-			(255, 0xffff, DualSense),
+			(255, 0xffff, DualShock4),
 		] {
 			for buttons in [0u32, 0xf0000] {
 				let mut packet = [0u8; 8];
@@ -930,6 +1170,20 @@ mod compatibility_tests {
 				let info = GamepadInfo::from_bytes(&packet).unwrap();
 				assert_eq!(info.virtual_identity(&auto()), model, "kind {kind}, caps {caps:#x}");
 			}
+		}
+	}
+
+	#[test]
+	fn generic_playstation_arrivals_use_ds4_even_with_misc_or_paddles() {
+		for buttons in [0x0010_f3ff_u32, 0x0030_f3ff, 0x0013_f3ff, 0x0033_f3ff, 0x003f_f3ff] {
+			let mut packet = [0, GamepadKind::PlayStation as u8, 0xea, 0, 0, 0, 0, 0];
+			packet[4..].copy_from_slice(&buttons.to_le_bytes());
+			let info = GamepadInfo::from_bytes(&packet).unwrap();
+			assert_eq!(info.virtual_identity(&auto()), ProfileKind::DualShock4);
+			assert_eq!(
+				info.virtual_identity(&policy(GamepadEmulation::Dualsense)),
+				ProfileKind::DualSense
+			);
 		}
 	}
 
@@ -944,6 +1198,7 @@ mod compatibility_tests {
 		for (profile, expected) in [
 			(MotionProfile::Off, ProfileKind::XboxOne),
 			(MotionProfile::Dualsense, ProfileKind::DualSense),
+			(MotionProfile::DualsenseEdge, ProfileKind::DualSenseEdge),
 			(MotionProfile::Dualshock4, ProfileKind::DualShock4),
 			(MotionProfile::SwitchPro, ProfileKind::SwitchPro),
 			(MotionProfile::SteamController, ProfileKind::SteamController),
@@ -1085,7 +1340,7 @@ mod compatibility_tests {
 	fn configuration_defaults_and_invalid_policies() {
 		let config: GamepadConfig = toml::from_str("").unwrap();
 		assert!(matches!(config.emulation, GamepadEmulation::Auto));
-		assert_eq!(config.motion_profile, MotionProfile::Dualsense);
+		assert_eq!(config.motion_profile, MotionProfile::Dualshock4);
 		for value in ["auto", "xbox", "playstation", "nintendo"] {
 			assert!(toml::from_str::<GamepadConfig>(&format!("emulation = \"{value}\"")).is_ok());
 		}
@@ -1093,6 +1348,7 @@ mod compatibility_tests {
 		for (value, expected) in [
 			("off", MotionProfile::Off),
 			("dualsense", MotionProfile::Dualsense),
+			("dualsense_edge", MotionProfile::DualsenseEdge),
 			("dualshock4", MotionProfile::Dualshock4),
 			("switch_pro", MotionProfile::SwitchPro),
 			("steam_controller", MotionProfile::SteamController),
@@ -1146,7 +1402,7 @@ mod compatibility_tests {
 			let identity = info.virtual_identity(&GamepadConfig::default());
 			Gamepad::new(&info, route, identity, tag).expect("device creation")
 		};
-		// Xbox, DualSense, Switch, Steam Deck, Elite, Edge; and an untagged Xbox pad (Desktop Mode).
+		// Xbox, DualShock 4, Switch, Steam Deck, Elite, Edge; and an untagged Xbox pad (Desktop Mode).
 		let pads = [
 			create(0, 1, 0, Some(&tag)),
 			create(1, 2, 0, Some(&tag)),
@@ -1216,7 +1472,15 @@ mod compatibility_tests {
 				let [low, high] = caps.to_le_bytes();
 				let info = GamepadInfo::from_bytes(&[index, kind, low, high, 0, 0, 0, 0]).unwrap();
 				let route = FeedbackRoute::new(index, true, Arc::new(tokio::sync::Notify::new()));
-				let identity = info.virtual_identity(&GamepadConfig::default());
+				let config = GamepadConfig {
+					emulation: if kind == GamepadKind::PlayStation as u8 {
+						GamepadEmulation::Dualsense
+					} else {
+						GamepadEmulation::Auto
+					},
+					..Default::default()
+				};
+				let identity = info.virtual_identity(&config);
 				pads.push(Gamepad::new(&info, route, identity, None).expect("device creation"));
 			}
 			for buttons in 0..200u32 {

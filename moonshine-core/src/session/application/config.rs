@@ -105,6 +105,10 @@ pub struct ApplicationConfig {
 	#[serde(flatten)]
 	pub frame_limit: crate::session::frame_limit::FrameLimitOverride,
 
+	/// Controller settings resolved when a new session starts.
+	#[serde(flatten)]
+	pub gamepad: crate::session::stream::control::GamepadOverride,
+
 	/// Extra environment variables for the application. They override the
 	/// variables Pyroshine sets, such as `DISPLAY`.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -120,6 +124,19 @@ pub struct ApplicationConfig {
 	/// gamepads. Off by default.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub host_gamepads: bool,
+}
+
+impl ApplicationConfig {
+	pub(crate) fn apply_gamepad_settings(&self, gamepad: &mut crate::session::stream::control::GamepadConfig) {
+		use crate::session::stream::control::{TouchpadMode, TouchpadToggle};
+
+		self.gamepad.apply(gamepad);
+		// The desktop can already turn native controller contacts into pointer events.
+		if self.mode == SessionMode::Desktop {
+			gamepad.touchpad.touchpad_mode = TouchpadMode::Native;
+			gamepad.touchpad.touchpad_options_switch = TouchpadToggle::Disabled;
+		}
+	}
 }
 
 impl Default for ApplicationConfig {
@@ -138,6 +155,7 @@ impl Default for ApplicationConfig {
 			stderr: None,
 			launch_timeout_secs: default_launch_timeout(),
 			frame_limit: Default::default(),
+			gamepad: Default::default(),
 			env: BTreeMap::new(),
 			profile: None,
 			host_gamepads: false,

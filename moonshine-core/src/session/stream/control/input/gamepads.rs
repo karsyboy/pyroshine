@@ -7,20 +7,24 @@ use async_shutdown::ShutdownManager;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 
 use super::event::InputEvent;
-use super::gamepad::{ControllerIdentity, GamepadConfig, GamepadInfo, GamepadUpdate, VirtualGamepad, VirtualIdentity};
+use super::gamepad::{
+	ControllerIdentity, GamepadConfig, GamepadInfo, GamepadTouch, GamepadUpdate, VirtualGamepad, VirtualIdentity,
+};
 use super::ownership::FeedbackRoute;
 use super::slot::GamepadSlot;
+use super::touchpad::TouchpadSwitch;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::control::FeedbackCommand;
 
 /// Controllers a client can have: the active mask has 16 bits.
-const SLOTS: usize = 16;
+pub(super) const SLOTS: usize = 16;
 
 type Slots<D> = Arc<Mutex<[Option<GamepadSlot<D>>; SLOTS]>>;
 
 pub(super) enum GamepadCommand {
 	/// Input from the active peer, with that peer's feedback channel.
 	Input(InputEvent, mpsc::Sender<FeedbackCommand>),
+	TouchpadSwitch(TouchpadSwitch, mpsc::Sender<FeedbackCommand>),
 	/// The controlling peer lost ownership: neutralize and unbind every
 	/// controller, but keep the devices.
 	RevokeOwner(oneshot::Sender<()>),
@@ -64,6 +68,17 @@ pub(super) async fn run_gamepad_handler<D, F>(
 			},
 			GamepadCommand::Input(_, owner) if owner.is_closed() => {},
 			GamepadCommand::Input(event, owner) => gamepads.apply(event, &owner).await,
+			GamepadCommand::TouchpadSwitch(switch, owner) if !owner.is_closed() => {
+				gamepads
+					.with_slot(switch.index.into(), &owner, |slot| {
+						if switch.cancel_native_touch {
+							slot.device.touch(&GamepadTouch::cancel_all(switch.index));
+						}
+						slot.pulse_touchpad_mode(Instant::now());
+					})
+					.await;
+			},
+			GamepadCommand::TouchpadSwitch(_, _) => {},
 		}
 	}
 
@@ -98,7 +113,6 @@ where
 	}
 
 	async fn apply(&self, event: InputEvent, owner: &mpsc::Sender<FeedbackCommand>) {
-		tracing::trace!(?event, "Gamepad event");
 		match event {
 			InputEvent::ControllerIdentity(identity) => {
 				tracing::debug!("Controller identity: {identity:?}");
@@ -122,13 +136,12 @@ where
 					.get_mut(usize::from(info.index))
 					.and_then(Option::take);
 				let info = identity.map_or(info, |identity| info.identified(identity));
-				tracing::debug!("Gamepad info: {info:?}");
 				let mut slots = self.slots.lock().await;
 				let Some(slot) = slots.get_mut(usize::from(info.index)) else {
 					tracing::warn!("Received info for gamepad {}, but there are {SLOTS} slots.", info.index);
 					return;
 				};
-				if let Some(slot) = self.connect(slot, &info) {
+				if let Some(slot) = self.connect(slot, &info, "arrival") {
 					slot.claim(owner);
 				}
 			},
@@ -181,13 +194,17 @@ where
 		// Some clients (e.g. Moonlight Android OSC) send GamepadUpdate without a
 		// preceding GamepadInfo. Auto-create a default gamepad in that case.
 		if slots[index].is_none() && is_active(index) {
-			tracing::debug!("Received update for gamepad {index} before arrival, auto-creating default gamepad.");
-			self.connect(&mut slots[index], &GamepadInfo::default_for_index(index as u8));
+			self.connect(
+				&mut slots[index],
+				&GamepadInfo::default_for_index(index as u8),
+				"missing arrival",
+			);
 		}
 		match &mut slots[index] {
 			Some(slot) => {
 				slot.claim(owner);
-				slot.apply_buttons(update.button_flags(), Instant::now());
+				let now = Instant::now();
+				slot.apply_buttons(update.button_flags(), update.recover_share, now);
 				slot.device.apply_update(update);
 			},
 			None => tracing::warn!("Received input for gamepad {index}, which is not connected."),
@@ -197,7 +214,7 @@ where
 		// slot, so dropping it resets hold-to-Home.
 		for (index, slot) in slots.iter_mut().enumerate() {
 			if slot.is_some() && !is_active(index) {
-				tracing::debug!("Gamepad {index} disconnected.");
+				tracing::debug!(index, active_mask = update.active_gamepad_mask, "Gamepad disconnected.");
 				*slot = None;
 			}
 		}
@@ -205,12 +222,25 @@ where
 
 	/// Make `slot` hold a device for `info`, reusing a compatible one. `None` if
 	/// a required device could not be created.
-	fn connect<'a>(&self, slot: &'a mut Option<GamepadSlot<D>>, info: &GamepadInfo) -> Option<&'a mut GamepadSlot<D>> {
+	fn connect<'a>(
+		&self,
+		slot: &'a mut Option<GamepadSlot<D>>,
+		info: &GamepadInfo,
+		source: &'static str,
+	) -> Option<&'a mut GamepadSlot<D>> {
 		let identity = info.virtual_identity(&self.config);
+		let previous = slot.as_ref().map(|slot| slot.identity);
+		tracing::debug!(
+			?info, source, ?previous, profile = ?identity,
+			emulation = ?self.config.emulation, xbox_fallback = ?self.config.xbox_fallback,
+			playstation_fallback = ?self.config.playstation_fallback, motion_profile = ?self.config.motion_profile,
+			action = if previous == Some(identity) { "reuse" } else if previous.is_some() { "replace" } else { "create" },
+			"Selected virtual gamepad identity"
+		);
 		if slot.as_ref().is_some_and(|slot| slot.identity == identity) {
 			// Same native device: keep it plugged in for the running game.
 			let slot = slot.as_mut()?;
-			slot.info = *info;
+			slot.refresh(info);
 			return Some(slot);
 		}
 		// Destroy the old UHID device before reusing its MAC. This also handles

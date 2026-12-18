@@ -65,6 +65,7 @@ impl PenState {
 
 #[derive(Default)]
 pub(super) struct InputSources {
+	remote_relative_moves: u64,
 	held: HashMap<HeldInput, BTreeSet<InputSource>>,
 }
 
@@ -147,7 +148,13 @@ pub(crate) fn process_input(event: CaptureInputEvent, state: &mut MoonshineCompo
 		Event::KeyUp { keycode } => update_held(state, InputSource::Remote, HeldInput::Key(keycode), false),
 		Event::MouseButtonDown { button } => update_held(state, InputSource::Remote, HeldInput::Button(button), true),
 		Event::MouseButtonUp { button } => update_held(state, InputSource::Remote, HeldInput::Button(button), false),
+		Event::MouseMoveRelative { .. } => {
+			state.input_sources.remote_relative_moves += 1;
+			inject_input(event, state);
+		},
 		Event::Reset { .. } => {
+			let moves = std::mem::take(&mut state.input_sources.remote_relative_moves);
+			tracing::debug!(moves, "Remote relative motion received by compositor before reset");
 			// Release what the seat records for the client rather than the
 			// control stream's list: a key also held by a sandbox device stays down.
 			release_source(state, InputSource::Remote);

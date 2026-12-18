@@ -376,7 +376,11 @@ export function FieldControl(props: ControlProps) {
       );
     case "choice":
     case "integer_choice": {
-      const options = kind.options.map((option) => ({ ...option, value: String(option.value) }));
+      const options = kind.options.map((option) => ({
+        ...option,
+        value: String(option.value),
+        legacy: "legacy" in option && option.legacy,
+      })).filter((option) => !option.legacy || option.value === String(value));
       const current = options.find((option) => option.value === String(value));
       return (
         <TextField
@@ -399,7 +403,7 @@ export function FieldControl(props: ControlProps) {
         >
           {kind.unset_label && <MenuItem value="">{kind.unset_label}</MenuItem>}
           {options.map((option) => (
-            <MenuItem key={option.value} value={option.value}>
+            <MenuItem key={option.value} value={option.value} disabled={option.legacy}>
               <Stack>
                 <span>{option.label}</span>
                 <Typography variant="caption" color="text.secondary" sx={{ whiteSpace: "normal" }}>

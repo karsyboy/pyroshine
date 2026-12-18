@@ -18,7 +18,10 @@ use crate::session::application::SessionMode;
 use crate::session::compositor::{CaptureMode, VirtualConnectorStrategy, VrrCapture};
 use crate::session::frame_limit::{FrameLimitMethod, FrameLimitMode};
 use crate::session::stream::audio::AudioQuality;
-use crate::session::stream::control::input::gamepad::{GamepadEmulation, HomeTrigger, MotionProfile};
+use crate::session::stream::control::input::gamepad::{
+	GamepadEmulation, HomeTrigger, MotionProfile, PlayStationFallback, XboxFallback,
+};
+use crate::session::stream::control::input::touchpad::{TouchpadGesture, TouchpadMode, TouchpadToggle};
 use crate::session::stream::video::{
 	ConversionQueueMode, EncoderPreference, FecMode, PyroWavePacing, PyroWaveQueueMode,
 };
@@ -111,6 +114,7 @@ fn choices<T: Serialize + Copy>(variants: &[T], describe: impl Fn(T) -> (&'stati
 						.expect("choice enums serialize as strings"),
 					label: label.into(),
 					description: description.into(),
+					legacy: false,
 				}
 			})
 			.collect(),
@@ -183,32 +187,140 @@ fn conversion_mode(mode: ConversionQueueMode) -> (&'static str, &'static str) {
 	}
 }
 
-fn emulation(mode: GamepadEmulation) -> (&'static str, &'static str) {
-	match mode {
-		GamepadEmulation::Auto => (
-			"Automatic",
-			"Preserve supported native controller models; Xbox for unknown or older model metadata.",
+fn touchpad_fields() -> [(&'static str, &'static str, &'static str, FieldKind); 8] {
+	let gesture = || {
+		choices(&[TouchpadGesture::On, TouchpadGesture::Off], |value| match value {
+			TouchpadGesture::On => ("On", "Enable this gesture."),
+			TouchpadGesture::Off => ("Off", "Disable this gesture."),
+		})
+	};
+	[
+		(
+			"touchpad_mode",
+			"Controller touchpad",
+			"Choose how Game Mode routes controller touchpad input. Desktop Mode always uses native input.",
+			choices(&TouchpadMode::ALL, |mode| match mode {
+				TouchpadMode::Native => ("Native", "Send touchpad input to the virtual controller."),
+				TouchpadMode::Mouse => ("Mouse only", "Use the controller touchpad as a mouse."),
+				TouchpadMode::Both => ("Native and mouse", "Send both. Games may respond to both inputs."),
+			}),
 		),
-		GamepadEmulation::Xbox => ("Xbox", "Always emulate Xbox controllers."),
-		GamepadEmulation::Playstation => (
-			"PlayStation",
-			"Always emulate PlayStation controllers (motion and touchpad).",
+		(
+			"touchpad_options_switch",
+			"Touchpad mode shortcut",
+			"In Game Mode, hold the selected buttons for 500 ms to cycle through Native, Mouse only, and Native and mouse. Release them before switching again. The mode survives reconnects to the same session, and the buttons retain their game actions.",
+			choices(&TouchpadToggle::ALL, |shortcut| match shortcut {
+				TouchpadToggle::Disabled => ("Disabled", "Use the configured touchpad mode."),
+				TouchpadToggle::Share => ("Share", "Hold Share or Create on a PlayStation controller."),
+				TouchpadToggle::Options => (
+					"Options",
+					"Hold Options on a PlayStation controller or Start on other controllers.",
+				),
+				TouchpadToggle::L3R3 => ("L3 + R3", "Hold both stick clicks together."),
+			}),
 		),
-		GamepadEmulation::Nintendo => ("Nintendo", "Always emulate Nintendo controllers."),
-	}
+		(
+			"touchpad_scroll",
+			"Two-finger scrolling",
+			"Scroll vertically or horizontally by moving two fingers on the controller touchpad in mouse mode.",
+			gesture(),
+		),
+		(
+			"touchpad_sensitivity",
+			"Touchpad speed",
+			"Relative pointer and scroll speed when the controller touchpad acts as a mouse.",
+			integer(25.0, 400.0, Some("%")),
+		),
+		(
+			"touchpad_tap",
+			"Tap to click",
+			"Click on a short tap with little movement in mouse modes.",
+			gesture(),
+		),
+		(
+			"touchpad_press",
+			"Press to click",
+			"Hold the mouse button while the touchpad is physically pressed in mouse modes.",
+			gesture(),
+		),
+		(
+			"touchpad_two_finger",
+			"Two-finger right click",
+			"Use a right click for two-finger taps and presses in mouse modes.",
+			gesture(),
+		),
+		(
+			"touchpad_corner",
+			"Corner right click",
+			"Use a right click in the lower-right corner in mouse modes.",
+			gesture(),
+		),
+	]
 }
 
-fn motion_profile(profile: MotionProfile) -> (&'static str, &'static str) {
-	match profile {
-		MotionProfile::Off => ("Off", "An Xbox controller without motion."),
-		MotionProfile::Dualsense => ("DualSense", "A DualSense (PS5) controller."),
-		MotionProfile::Dualshock4 => ("DualShock 4", "A DualShock 4 (PS4) controller."),
-		MotionProfile::SwitchPro => ("Switch Pro Controller", "A Nintendo Switch Pro Controller."),
-		MotionProfile::SteamController => (
-			"Steam Controller",
-			"A Steam Controller (2026 model); only Steam and SDL see it.",
-		),
+fn controller_fields() -> [(&'static str, &'static str, &'static str, FieldKind); 4] {
+	let mut emulation = choices(&GamepadEmulation::ALL, |mode| {
+		if let Some(model) = mode.forced_model() {
+			(model.model_label(), "Present this model to the game.")
+		} else if mode == GamepadEmulation::Auto {
+			("Automatic", "Use the client announcement and the configured fallbacks.")
+		} else {
+			(
+				"PlayStation (legacy)",
+				"Emulate DualSense and preserve an explicitly announced DualSense Edge.",
+			)
+		}
+	});
+	if let FieldKind::Choice { options, .. } = &mut emulation {
+		for option in options {
+			option.legacy = option.value == "playstation";
+		}
 	}
+	[
+		(
+			"emulation",
+			"Controller type",
+			"Virtual controller model presented to games.",
+			emulation,
+		),
+		(
+			"xbox_fallback",
+			"Generic Xbox fallback",
+			"With Automatic selected, choose the model for an Xbox controller announced without an identifiable model.",
+			choices(&XboxFallback::ALL, |fallback| {
+				(
+					fallback.model().model_label(),
+					"Use this model for generic Xbox announcements.",
+				)
+			}),
+		),
+		(
+			"playstation_fallback",
+			"Generic PlayStation fallback",
+			"With Automatic selected, choose the model for a PlayStation controller announced without an identifiable model.",
+			choices(&PlayStationFallback::ALL, |fallback| {
+				(
+					fallback.model().model_label(),
+					"Use this model for generic PlayStation announcements.",
+				)
+			}),
+		),
+		(
+			"motion_profile",
+			"Unknown controller with motion",
+			"With Automatic selected, choose the model for an unknown controller that reports a gyroscope or accelerometer.",
+			choices(&MotionProfile::ALL, |profile| {
+				if profile == MotionProfile::Off {
+					("Off", "Use an Xbox Wireless Controller without motion.")
+				} else {
+					(
+						profile.model().model_label(),
+						"Use this model for unknown controllers with motion.",
+					)
+				}
+			}),
+		),
+	]
 }
 
 fn home_trigger(trigger: HomeTrigger) -> (&'static str, &'static str) {
@@ -510,6 +622,21 @@ fn application_fields() -> Vec<FieldSpec> {
 		.0,
 	];
 	fields.extend(launch_fields(section, false));
+	fields.extend(controller_fields().map(|(path, label, help, kind)| {
+		Field::new(
+			&format!("gamepad_{path}"),
+			section,
+			label,
+			help,
+			optional(kind, "Global setting"),
+		)
+		.0
+	}));
+	fields.extend(touchpad_fields().map(|(path, label, help, kind)| {
+		Field::new(path, section, label, help, optional(kind, "Global setting"))
+			.advanced()
+			.0
+	}));
 	fields.push(
 		Field::new(
 			"host_gamepads",
@@ -830,6 +957,14 @@ pub(crate) mod tests {
 	use super::*;
 	use crate::config::Config;
 
+	#[test]
+	fn tvos_workaround_is_enabled_by_default_and_can_be_disabled() {
+		let config: Config = toml::from_str("").unwrap();
+		assert!(config.stream.control.gamepad.moonlight_tvos_workaround);
+		let config: Config = toml::from_str("[stream.control.gamepad]\nmoonlight_tvos_workaround = false").unwrap();
+		assert!(!config.stream.control.gamepad.moonlight_tvos_workaround);
+	}
+
 	/// A configuration in which every optional setting is set and every list
 	/// and scanner type is present, so its serialization names every setting.
 	pub(crate) fn complete_config() -> Value {
@@ -867,6 +1002,18 @@ pub(crate) mod tests {
 			"boxart": "/tmp/art.png",
 			"output_scale": 1.5,
 			"host_gamepads": true,
+			"gamepad_emulation": "dualshock4",
+			"gamepad_xbox_fallback": "xbox_elite",
+			"gamepad_playstation_fallback": "dualsense",
+			"gamepad_motion_profile": "dualsense_edge",
+			"touchpad_mode": "both",
+			"touchpad_options_switch": "disabled",
+			"touchpad_scroll": "on",
+			"touchpad_sensitivity": 150,
+			"touchpad_tap": "off",
+			"touchpad_press": "on",
+			"touchpad_two_finger": "off",
+			"touchpad_corner": "on",
 		});
 		merge(&mut application, &launch);
 		let mut application_override = application.clone();

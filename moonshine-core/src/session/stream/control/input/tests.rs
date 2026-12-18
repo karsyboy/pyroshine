@@ -46,7 +46,7 @@ async fn owner_reset_orders_key_modifier_mouse_pointer_text_and_gamepad_cleanup(
 	assert!(!reset.is_finished(), "reset waits for compositor cleanup");
 	ready.send(()).unwrap();
 	let mut handler = reset.await.unwrap();
-	assert!(handler.keys.is_empty() && handler.buttons.is_empty());
+	assert!(handler.keys.is_empty() && handler.mouse.take_held().is_empty());
 	handler
 		.handle_input(InputEvent::KeyDown(keyboard::Key::B), &feedback)
 		.await;
@@ -116,7 +116,12 @@ mod fake {
 			self.log.push(format!("pressed {} {flags:#x}", self.id));
 		}
 		fn apply_update(&self, _: &GamepadUpdate) {}
-		fn touch(&mut self, _: &GamepadTouch) {}
+		fn set_touch_layout(&mut self, layout: gamepad::TouchLayout) {
+			self.log.push(format!("layout {} {layout:?}", self.id));
+		}
+		fn touch(&mut self, touch: &GamepadTouch) {
+			self.log.push(format!("touch {} {}", self.id, touch.event_type));
+		}
 		fn set_motion(&self, _: &GamepadMotion) {}
 		fn set_battery(&self, _: &GamepadBattery) {}
 	}
@@ -217,6 +222,340 @@ mod ownership_tests {
 			self.stop.wait_shutdown_complete().await;
 			self.log.take()
 		}
+	}
+
+	#[tokio::test]
+	async fn retained_controller_refreshes_capabilities_without_replugging() {
+		use crate::session::stream::control::feedback::RumbleTriggersCommand;
+		let mut h = Harness::new(GamepadConfig {
+			emulation: gamepad::GamepadEmulation::Dualshock4,
+			..Default::default()
+		});
+		let (owner, mut rx) = mpsc::channel(16);
+		h.send(update(0, 1, 0), &owner).await;
+		assert_eq!(h.settle(2).await, ["create 0 index 0", "pressed 0 0x0"]);
+		let route = h.log.route(0);
+		let trigger = FeedbackCommand::RumbleTriggers(RumbleTriggersCommand {
+			id: 0,
+			left: 1,
+			right: 2,
+		});
+		let announce = |caps, dual| {
+			InputEvent::GamepadInfo(GamepadInfo::from_bytes(&[0, PLAYSTATION, caps, dual, 0, 0, 0, 0]).unwrap())
+		};
+		h.send(announce(4, 1), &owner).await;
+		h.send(announce(4, 1), &owner).await;
+		h.send(update(0, 1, 0), &owner).await;
+		assert_eq!(h.settle(3).await, ["touch 0 7", "layout 0 Halves", "pressed 0 0x0"]);
+		while rx.try_recv().is_ok() {}
+		route.deliver(trigger.clone());
+		assert_eq!(rx.try_recv().unwrap(), trigger);
+		h.revoke().await;
+		h.log.take();
+		let (next, mut rx) = mpsc::channel(16);
+		h.send(announce(0, 0), &next).await;
+		h.send(update(0, 1, 0), &next).await;
+		assert_eq!(h.settle(3).await, ["touch 0 7", "layout 0 Fingers", "pressed 0 0x0"]);
+		while rx.try_recv().is_ok() {}
+		route.deliver(trigger);
+		route.deliver(rumble(9));
+		assert_eq!(rx.try_recv().unwrap(), rumble(9));
+		h.stop().await;
+	}
+
+	#[tokio::test]
+	async fn desktop_keeps_native_touch_and_respects_the_tvos_setting_across_resume() {
+		use crate::session::application::{ApplicationConfig, SessionMode};
+		use touchpad::{TouchpadMode, TouchpadToggle};
+		use virtual_pad::buttons::{BACK, HOME, START};
+
+		let mut app = ApplicationConfig {
+			mode: SessionMode::Desktop,
+			..Default::default()
+		};
+		app.gamepad.touchpad_mode = Some(TouchpadMode::Mouse);
+		app.gamepad.touchpad_options_switch = Some(TouchpadToggle::Options);
+		for enabled in [true, false] {
+			let mut config = GamepadConfig {
+				moonlight_tvos_workaround: enabled,
+				..Default::default()
+			};
+			config.touchpad.touchpad_mode = TouchpadMode::Both;
+			config.touchpad.touchpad_options_switch = TouchpadToggle::Share;
+			app.apply_gamepad_settings(&mut config);
+			let mut h = Harness::new(config);
+			assert!(h.handler.touchpad.is_none());
+			for initial in [true, false] {
+				let (owner, _rx) = mpsc::channel(10);
+				let info = GamepadInfo::from_bytes(&[0, 2, 0xea, 0, 0xff, 0xf3, 0x10, 0]).unwrap();
+				h.send(InputEvent::GamepadInfo(info), &owner).await;
+				if initial {
+					assert_eq!(h.settle(1).await, ["create 0 index 0"]);
+				}
+				h.send(update(0, 1, (BACK | HOME) as u16), &owner).await;
+				let expected = if enabled { START } else { BACK | HOME };
+				assert_eq!(h.settle(1).await, [format!("pressed 0 {expected:#x}")]);
+				assert!(h.handler.touchpad_deadline().is_none());
+				for (kind, x) in [(PointerEventKind::Down, 0.1_f32), (PointerEventKind::Move, 0.5)] {
+					let mut bytes = [0; 20];
+					bytes[1] = kind as u8;
+					bytes[8..12].copy_from_slice(&x.to_le_bytes());
+					h.send(
+						InputEvent::GamepadTouch(gamepad::GamepadTouch::from_bytes(&bytes).unwrap()),
+						&owner,
+					)
+					.await;
+				}
+				assert_eq!(h.settle(2).await, ["touch 0 1", "touch 0 3"]);
+				assert!(h.compositor.try_recv().is_err());
+				h.revoke().await;
+				h.log.take();
+			}
+			h.stop().await;
+		}
+	}
+
+	#[tokio::test]
+	async fn touch_after_first_snapshot_recovers_one_native_tap_without_a_shortcut() {
+		use gamepad::{GamepadTouch, HomeTrigger};
+		use touchpad::{TouchpadMode, TouchpadToggle};
+		let mut config = GamepadConfig::default();
+		config.touchpad.touchpad_mode = TouchpadMode::Mouse;
+		config.touchpad.touchpad_options_switch = TouchpadToggle::Share;
+		config.home_button.trigger = Some(HomeTrigger::HoldBack);
+		config.home_button.hold_ms = 10;
+		let mut h = Harness::new(config);
+		let (owner, _rx) = mpsc::channel(10);
+		let info = GamepadInfo::from_bytes(&[0, 2, 0xea, 0, 0xff, 0xf3, 0x10, 0]).unwrap();
+		h.send(InputEvent::GamepadInfo(info), &owner).await;
+		h.send(update(0, 1, BACK_FLAG as u16), &owner).await;
+		let mut bytes = [0; 20];
+		bytes[1] = PointerEventKind::Down as u8;
+		h.send(
+			InputEvent::GamepadTouch(GamepadTouch::from_bytes(&bytes).unwrap()),
+			&owner,
+		)
+		.await;
+		assert_eq!(h.settle(2).await, ["create 0 index 0", "pressed 0 0x0"]);
+		tokio::time::sleep(Duration::from_millis(40)).await;
+		h.handler.flush_touchpad(&owner).await.unwrap();
+		assert!(h.handler.touchpad_deadline().is_none());
+		h.send(update(0, 1, 0), &owner).await;
+		assert_eq!(h.settle(2).await, ["pressed 0 0x20", "pressed 0 0x0"]);
+		h.send(update(0, 1, 0), &owner).await;
+		assert_eq!(h.settle(1).await, ["pressed 0 0x0"]);
+		h.stop().await;
+	}
+
+	#[tokio::test]
+	async fn disabling_tvos_workaround_preserves_share_and_home_across_resume() {
+		use touchpad::TouchpadToggle;
+		use virtual_pad::buttons::{A, BACK, HOME};
+		let mut config = GamepadConfig {
+			moonlight_tvos_workaround: false,
+			..Default::default()
+		};
+		config.touchpad.touchpad_options_switch = TouchpadToggle::Options;
+		let mut h = Harness::new(config);
+		for first in [BACK | A, BACK | HOME] {
+			let (owner, _rx) = mpsc::channel(10);
+			let info = GamepadInfo::from_bytes(&[0, 2, 0xea, 0, 0xff, 0xf3, 0x10, 0]).unwrap();
+			h.send(InputEvent::GamepadInfo(info), &owner).await;
+			if first == BACK | A {
+				assert_eq!(h.settle(1).await, ["create 0 index 0"]);
+			}
+			for raw in [0, first, BACK, BACK | HOME, 0] {
+				h.send(update(0, 1, raw as u16), &owner).await;
+				let events = h.settle(1).await;
+				assert!(events.contains(&format!("pressed 0 {raw:#x}")), "{events:?}");
+				assert!(h.handler.touchpad_deadline().is_none());
+			}
+			h.revoke().await;
+			h.log.take();
+		}
+		h.stop().await;
+	}
+
+	#[tokio::test]
+	async fn native_options_recovers_before_home_remapping_even_without_mouse_input() {
+		use gamepad::HomeTrigger;
+		use virtual_pad::buttons::{A, BACK, HOME, LEFT_SHOULDER, RIGHT_SHOULDER, START};
+		let mut config = GamepadConfig::default();
+		config.home_button.trigger = Some(HomeTrigger::BackStart);
+		config.home_button.hold_ms = 500;
+		let mut h = Harness::new(config);
+		assert!(h.handler.touchpad.is_none());
+		let (owner, _rx) = mpsc::channel(10);
+		let ds4 = || InputEvent::GamepadInfo(GamepadInfo::from_bytes(&[0, 2, 0xea, 0, 0xff, 0xf3, 0x10, 0]).unwrap());
+		h.send(ds4(), &owner).await;
+		assert_eq!(h.settle(1).await, ["create 0 index 0"]);
+		for (raw, expected) in [
+			(0, 0),
+			(BACK | HOME, START),
+			(BACK, 0),
+			(BACK | A, A),
+			(BACK | A | HOME, START | A),
+			(BACK | LEFT_SHOULDER | START, LEFT_SHOULDER | START),
+			(BACK | RIGHT_SHOULDER | HOME, RIGHT_SHOULDER | START),
+			(BACK, 0),
+			(0, BACK),
+			(BACK, BACK),
+			(BACK | HOME, BACK | HOME),
+			(0, 0),
+			(START, START),
+		] {
+			h.send(update(0, 1, raw as u16), &owner).await;
+			if raw == 0 && expected == BACK {
+				assert_eq!(h.settle(2).await, ["pressed 0 0x20", "pressed 0 0x0"]);
+			} else {
+				assert_eq!(h.settle(1).await, [format!("pressed 0 {expected:#x}")], "raw {raw:#x}");
+			}
+		}
+		h.stop().await;
+	}
+
+	#[tokio::test]
+	async fn touchpad_modes_route_raw_press_before_virtual_controller_mapping() {
+		use gamepad::GamepadEmulation;
+		use touchpad::TouchpadMode;
+		for (mode, native, pointer) in [
+			(TouchpadMode::Native, 0x10_0000, false),
+			(TouchpadMode::Mouse, 0, true),
+			(TouchpadMode::Both, 0x10_0000, true),
+		] {
+			let mut config = GamepadConfig {
+				emulation: GamepadEmulation::Xbox,
+				..Default::default()
+			};
+			config.touchpad.touchpad_mode = mode;
+			let mut h = Harness::new(config);
+			let (owner, _rx) = mpsc::channel(10);
+			let mut bytes = [0; 26];
+			bytes[4] = 1;
+			bytes[22] = 0x10;
+			let update = GamepadUpdate::from_bytes(&bytes).unwrap();
+			h.send(InputEvent::GamepadUpdate(update), &owner).await;
+			assert_eq!(
+				h.settle(2).await,
+				["create 0 index 0", &format!("pressed 0 {native:#x}")]
+			);
+			assert_eq!(
+				matches!(
+					h.compositor.try_recv(),
+					Ok(CaptureInputEvent::MouseButtonDown { button: 0x110 })
+				),
+				pointer
+			);
+			let (reset, ack) = tokio::join!(h.handler.reset(), async {
+				loop {
+					if let Ok(CaptureInputEvent::Reset { buttons, ready, .. }) = h.compositor.try_recv() {
+						assert_eq!(buttons, if pointer { vec![0x110] } else { vec![] });
+						break ready.send(());
+					}
+					tokio::task::yield_now().await;
+				}
+			});
+			reset.unwrap();
+			ack.unwrap();
+			h.stop().await;
+		}
+	}
+
+	#[tokio::test]
+	async fn options_cancels_native_touch_and_preserves_the_home_shortcut() {
+		use gamepad::{GamepadTouch, HomeTrigger};
+		use remap::START_FLAG;
+		use touchpad::{TOGGLE_HOLD, TouchpadToggle};
+
+		let mut config = GamepadConfig::default();
+		config.touchpad.touchpad_options_switch = TouchpadToggle::Options;
+		config.home_button.trigger = Some(HomeTrigger::BackStart);
+		config.home_button.hold_ms = 25;
+		let mut h = Harness::new(config);
+		let (owner, _rx) = mpsc::channel(10);
+		let info = GamepadInfo::from_bytes(&[0, PLAYSTATION, 0x08, 0, 0, 0, 0, 0]).unwrap();
+		h.send(InputEvent::GamepadInfo(info), &owner).await;
+		let mut bytes = [0; 20];
+		bytes[1] = PointerEventKind::Down as u8;
+		let touch = GamepadTouch::from_bytes(&bytes).unwrap();
+		h.send(InputEvent::GamepadTouch(touch), &owner).await;
+		assert_eq!(h.settle(2).await, ["create 0 index 0", "touch 0 1"]);
+
+		h.send(update(0, 1, START_FLAG as u16), &owner).await;
+		assert_eq!(h.settle(1).await, ["pressed 0 0x10"]);
+		tokio::time::sleep(TOGGLE_HOLD).await;
+		h.handler.flush_touchpad(&owner).await.unwrap();
+		assert_eq!(h.settle(1).await, ["touch 0 7"]);
+		h.send(update(0, 1, 0), &owner).await;
+		assert_eq!(h.settle(1).await, ["pressed 0 0x0"]);
+		h.send(update(0, 1, (BACK_FLAG | START_FLAG) as u16), &owner).await;
+		assert_eq!(&h.settle(2).await[..2], ["pressed 0 0x0", "pressed 0 0x400"]);
+		h.revoke().await;
+		h.log.take();
+		let (replacement, _replacement_rx) = mpsc::channel(10);
+		h.send(arrival(0, PLAYSTATION), &replacement).await;
+		let send_touch = |kind: PointerEventKind, x: f32, bytes: &mut [u8; 20]| {
+			bytes[1] = kind as u8;
+			bytes[8..12].copy_from_slice(&x.to_le_bytes());
+			InputEvent::GamepadTouch(GamepadTouch::from_bytes(bytes).unwrap())
+		};
+		h.send(send_touch(PointerEventKind::Down, 0.0, &mut bytes), &replacement)
+			.await;
+		h.send(send_touch(PointerEventKind::Move, 0.5, &mut bytes), &replacement)
+			.await;
+		assert!(matches!(
+			h.compositor.try_recv(),
+			Ok(CaptureInputEvent::MouseMoveRelative { dx: 400, dy: 0 })
+		));
+
+		let xbox = GamepadInfo::from_bytes(&[1, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+		h.send(InputEvent::GamepadInfo(xbox), &replacement).await;
+		h.send(update(1, 3, START_FLAG as u16), &replacement).await;
+		let events = h.settle(2).await;
+		assert_eq!(&events[..2], ["create 1 index 1", "pressed 1 0x10"]);
+		h.stop().await;
+	}
+
+	#[tokio::test]
+	async fn mode_switch_pulses_only_the_controller_that_toggled() {
+		use gamepad::GamepadInfo;
+		use remap::START_FLAG;
+		use touchpad::{TOGGLE_HOLD, TouchpadToggle};
+
+		let mut config = GamepadConfig::default();
+		config.touchpad.touchpad_options_switch = TouchpadToggle::Options;
+		let mut h = Harness::new(config);
+		let (owner, mut feedback) = mpsc::channel(10);
+		h.send(arrival(0, PLAYSTATION), &owner).await;
+		let no_rumble = GamepadInfo::from_bytes(&[1, PLAYSTATION, 0x08, 0, 0, 0, 0, 0]).unwrap();
+		h.send(InputEvent::GamepadInfo(no_rumble), &owner).await;
+		h.settle(2).await;
+
+		h.send(update(0, 3, START_FLAG as u16), &owner).await;
+		h.send(update(1, 3, START_FLAG as u16), &owner).await;
+		tokio::time::sleep(TOGGLE_HOLD).await;
+		h.handler.flush_touchpad(&owner).await.unwrap();
+
+		let pulses = tokio::time::timeout(Duration::from_secs(2), async {
+			let mut pulses = Vec::new();
+			while let Some(command) = feedback.recv().await {
+				if let FeedbackCommand::Rumble(rumble) = command {
+					let stopped = rumble.low_frequency == 0 && rumble.high_frequency == 0;
+					pulses.push(rumble);
+					if stopped {
+						break;
+					}
+				}
+			}
+			pulses
+		})
+		.await
+		.unwrap();
+		assert_eq!(pulses.len(), 2);
+		assert_eq!((pulses[0].id, pulses[1].id), (0, 0));
+		assert_eq!(pulses[0].low_frequency, 0);
+		assert_eq!(pulses[0].high_frequency, u16::MAX);
+		h.stop().await;
 	}
 
 	fn drain(rx: &mut mpsc::Receiver<FeedbackCommand>) -> Vec<FeedbackCommand> {
