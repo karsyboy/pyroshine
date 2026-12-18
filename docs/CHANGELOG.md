@@ -61,6 +61,8 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 - **Controller touchpad mouse gestures tolerate staggered touches.** Small initial movements wait up to 60 ms for the second finger to join a right-click or scroll. Two-finger scrolling continues when one finger stays still and ends when either finger lifts. A new stroke can move the pointer after a tap or scroll even if the second release arrives late. A tap holds the mouse button long enough for games that poll its state. The shortcut switches modes at 500 ms while held and confirms with a 150 ms pulse on the weak motor.
 
+- **Debug logging avoids per-frame DMA-BUF allocation messages.** These messages are available at trace level.
+
 - **Game Mode controller touchpads stay out of the host desktop.** The packaged udev rule tells libinput to ignore sandboxed virtual controllers, so their native touchpad input reaches the game without moving the host pointer.
 
 - **Automatic PlayStation fallback.** Generic PlayStation arrivals use DUALSHOCK 4 by default. An explicit DualSense Edge subtype still selects Edge. All virtual controller models can be selected explicitly. The generic PlayStation and unknown motion fallbacks both default to DUALSHOCK 4 and can be configured independently, including DualSense Edge.
