@@ -18,6 +18,7 @@
 
 import { FrameShards, parseVideoDatagram } from "./fec.js";
 import { OnScreenPad } from "./stream-pad.js";
+import { gamepadMetadata, mappedButton } from "./stream-gamepad.js";
 
 const AUDIO_WORKLETS = new URL("./stream-audio.js", import.meta.url).href;
 // Loaded on demand: only a browser with WebGPU decodes PyroWave.
@@ -86,14 +87,6 @@ const VK = (() => {
   return map;
 })();
 
-// Gamepad API "standard" mapping to Moonlight button flags (bit 16 and up go in the second field).
-const PAD_BUTTONS = [
-  0x1000, 0x2000, 0x4000, 0x8000, // A B X Y
-  0x0100, 0x0200, 0, 0, // LB RB (LT and RT are analog)
-  0x0020, 0x0010, 0x0040, 0x0080, // back start LS RS
-  0x0001, 0x0002, 0x0004, 0x0008, // dpad up down left right
-  0x0400, 0x100000, // home, touchpad
-];
 
 const CODEC_TESTS = {
   hevc: "hvc1.1.6.L153.B0",
@@ -373,7 +366,7 @@ class PyroWaveRenderer {
 // ---------- The player ----------
 
 /// The on-screen controller, as a gamepad for its arrival message.
-const SCREEN_PAD = { id: "on-screen controller", vibrationActuator: navigator.vibrate ? {} : null };
+const SCREEN_PAD = { kind: 1, capabilities: 0x01 | (navigator.vibrate ? 0x02 : 0), supportedButtons: 0xf7ff };
 
 class Player {
   constructor(options) {
@@ -1505,15 +1498,15 @@ class Player {
     const pads = navigator.getGamepads ? [...navigator.getGamepads()] : [];
     const seen = new Set();
     for (const pad of pads) {
-      if (!pad || !pad.connected) continue;
+      if (!pad || !pad.connected || pad.mapping !== "standard") continue;
       seen.add(pad.index);
       let entry = this.pads.get(pad.index);
       if (!entry) {
         const slot = this.freeSlot();
         if (slot === null) continue;
-        entry = { slot, state: "" };
+        entry = { slot, state: "", metadata: gamepadMetadata(pad) };
         this.pads.set(pad.index, entry);
-        this.sendArrival(pad, slot);
+        this.sendArrival(entry.metadata, slot);
       }
       this.sendPadState(pad, entry);
     }
@@ -1532,21 +1525,20 @@ class Player {
     return mask;
   }
 
-  sendArrival(pad, slot) {
-    const id = pad.id.toLowerCase();
-    const kind = /054c|playstation|dualsense|dualshock/.test(id) ? 2 : /057e|nintendo|pro controller/.test(id) ? 3 : 1;
+  sendArrival(metadata, slot) {
     const { buffer, view } = packet(INPUT.gamepadArrival, 8);
     view.setUint8(4, slot);
-    view.setUint8(5, kind);
-    view.setUint16(6, 0x01 | (pad.vibrationActuator ? 0x02 : 0), true); // analog triggers, rumble
-    view.setUint32(8, 0x0017ffff, true);
+    view.setUint8(5, metadata.kind);
+    view.setUint16(6, metadata.capabilities, true);
+    view.setUint32(8, metadata.supportedButtons, true);
     this.sendInput(buffer);
   }
 
   sendPadState(pad, entry) {
-    if (pad.mapping !== "standard") return;
     let flags = 0;
-    pad.buttons.forEach((b, i) => { if (b.pressed && PAD_BUTTONS[i]) flags |= PAD_BUTTONS[i]; });
+    pad.buttons.forEach((button, i) => {
+      if (button.pressed) flags |= mappedButton(i, entry.metadata.kind);
+    });
     const lt = Math.round((pad.buttons[6]?.value || 0) * 255), rt = Math.round((pad.buttons[7]?.value || 0) * 255);
     const axes = [pad.axes[0] || 0, -(pad.axes[1] || 0), pad.axes[2] || 0, -(pad.axes[3] || 0)].map(v => clamp16(v * 32767));
     const state = `${flags},${lt},${rt},${axes}`;
