@@ -1,7 +1,8 @@
 [workspace]
 # web/ is the web interface's npm project (no Rust). The desktop tray in
 # src/tray links no GUI toolkit, so every member builds on a headless host.
-members = [".", "moonshine-core", "moonshine-management", "moonshine-tools"]
+members = ["moonshine-core", "moonshine-management", "moonshine-tools"]
+exclude = ["vendor/tokio-enet"]
 resolver = "2"
 
 [workspace.package]
