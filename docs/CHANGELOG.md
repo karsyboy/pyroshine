@@ -20,6 +20,8 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Fixed
 
+- **Library overrides.** Manual applications show the Overrides badge for saved controller, touchpad and frame limit settings. The badge appears before Manual or Hidden and updates on save for both manual and discovered games.
+
 - **Phantom Share on Moonlight tvOS.** Pyroshine filters an initial Share press accompanying a button, stick, trigger or touchpad gesture. Releasing a hidden Share by itself restores one native tap. The new **Moonlight tvOS Share and Options workaround** switch disables both corrections for clients that report these buttons correctly.
 
 - **PlayStation touchpad shortcuts and scrolling.** Native Options and the touchpad shortcut now share the correction for a client-emulated Home press when Share is reported held from startup. After detection, the virtual controller also releases the stuck Share button. Scrolling resumes when a finger briefly lifts and returns while the other keeps moving.

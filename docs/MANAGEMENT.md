@@ -245,6 +245,14 @@ interrupted, even when its game is removed or hidden.
 - **Rescan** reads every launcher again, for example after changing files the
   watchers cannot see.
 
+The **Overrides** badge marks saved per-game settings for discovered games.
+Manual applications also show it when a controller, touchpad or frame limit
+setting explicitly overrides a global value, even if the two values match.
+The badge updates as soon as the settings are saved. The **Hidden** badge
+updates when the visibility toggle succeeds.
+Return these settings to **Global setting** or clear the optional numbers to
+restore inheritance.
+
 Choose **Edit** beside a discovered application to customize its settings
 without changing its identity or visibility. Scalar controls distinguish
 **Inherit**, **Set** and (for optional fields) **Clear inherited value**.
