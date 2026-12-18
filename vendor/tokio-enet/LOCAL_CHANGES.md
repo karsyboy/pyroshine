@@ -1,0 +1,33 @@
+# ENet controller input
+
+Pyroshine uses the published tokio-enet 0.1.1 crate with sequencing patches. Its archive checksum and source revision are in
+[UPSTREAM](../tokio-enet-patches/UPSTREAM). The BSD license is preserved.
+
+## Sequencing
+
+Moonlight can send two unreliable contact moves followed by a reliable
+gamepad snapshot on the same channel. The next move can have sequence 1
+again. Retaining sequence 2 across reliable deliveries would discard every
+subsequent single-finger update in this pattern.
+
+Advance the per-channel baseline only when reliable commands are delivered,
+including buffered commands and completed reliable fragments. Discard
+incomplete unreliable fragments from the previous group. Only accept newer
+unreliable samples belonging to the current reliable sequence. This drops
+early samples during reordering until the corresponding reliable state
+arrives. A reliable fragment group remains queued until all fragments arrive,
+even if the preceding gap closes first.
+
+The sender reserves channel sequence numbers in queue order. Movements queued
+after a reliable packet share its group even when sent in the same datagram.
+Each reliable fragment advances the group. Unreliable fragments share the
+current group. A reliable packet starts a new group before the unreliable
+counter wraps.
+
+## Validation
+
+Run `scripts/vendor-tokio-enet.sh --check` and
+`scripts/vendor-tokio-enet.sh --test` from the repository root with the
+published archive in the Cargo cache. The mixed delivery tests exercise
+repeated contacts, duplicates, channel isolation and reordered reports.
+For client validation see [controller acceptance](../../docs/NATIVE_CONTROLLERS.md#per-game-profiles-and-touchpad-mouse-acceptance).

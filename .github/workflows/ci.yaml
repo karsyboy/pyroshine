@@ -25,6 +25,13 @@ jobs:
           scripts/vendor-pixelforge.sh --check
           scripts/vendor-pyrowave.sh --check
       - uses: dtolnay/rust-toolchain@stable
+      - name: Verify and test vendored tokio-enet
+        run: |
+          version=$(awk '$1 == "describe" {print $2}' vendor/tokio-enet-patches/UPSTREAM)
+          export TOKIO_ENET_ARCHIVE="$RUNNER_TEMP/tokio-enet-$version.crate"
+          curl --fail --retry 3 "https://static.crates.io/crates/tokio-enet/tokio-enet-$version.crate" -o "$TOKIO_ENET_ARCHIVE"
+          scripts/vendor-tokio-enet.sh --check
+          scripts/vendor-tokio-enet.sh --test
       - name: Test vendored Pixelforge
         run: scripts/vendor-pixelforge.sh --test
 
