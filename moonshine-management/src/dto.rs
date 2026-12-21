@@ -1011,6 +1011,9 @@ pub struct ChoiceOption {
 	pub value: String,
 	pub label: String,
 	pub description: String,
+	/// A saved compatibility value, displayed only when already selected.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub legacy: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

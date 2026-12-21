@@ -47,6 +47,33 @@ export function configIndex(application: LibraryApplication, items: Item[]): num
   return byTitle >= 0 ? byTitle : null;
 }
 
+// A saved scanner entry can contain just its key after every field returns to Inherit.
+export function hasDiscoveredOverrides(item: Item): boolean {
+  return Object.entries(item).some(([path, value]) => {
+    if (path === "key" || value == null) return false;
+    if (["pre_command_mode", "post_command_mode", "prep_command_mode"].includes(path)) return value !== "inherit";
+    if (Array.isArray(value)) return path === "command" || value.length > 0;
+    if (typeof value === "object") return Object.keys(value).length > 0;
+    return true;
+  });
+}
+
+// Only manual settings that inherit from a global policy are overrides.
+// Match through the editor's lookup in case the saved list was reordered.
+export function libraryOverrideKeys(catalog: LibraryApplication[], applications: Item[], overrides: Item[]): Set<string> {
+  const keys = new Set(overrides.filter(hasDiscoveredOverrides).map((item) => String(item.key)));
+  for (const app of catalog) {
+    if (!app.manual) continue;
+    const index = configIndex(app, applications);
+    if (index === null) continue;
+    const item = applications[index];
+    if (Object.entries(item).some(([path, value]) =>
+      value != null && value !== "" && /^(gamepad_|touchpad_|frame_limit_)/.test(path)
+    )) keys.add(app.key);
+  }
+  return keys;
+}
+
 /// The configuration entry behind a running scanner, confirmed by its type.
 export function scannerIndex(source: LibrarySource, items: Item[]): number | null {
   if (items[source.scanner]?.type === source.kind) return source.scanner;
@@ -81,6 +108,19 @@ export function useLibraryConfig(): LibraryConfig {
   const values = loaded?.document.values;
   const list = (field: FieldSpec | undefined) => ((field && values ? getPath(values, field.path) : undefined) as Item[] | undefined) ?? [];
 
+  const withControllerInheritance = (fields: FieldSpec[]) => fields.map((field) => {
+    if (!field.path.startsWith("gamepad_") && !field.path.startsWith("touchpad_")) return field;
+    const key = field.path.replace(/^gamepad_/, "");
+    if (!loaded) return field;
+    const path = `stream.control.gamepad.${key}`;
+    const value = getPath(loaded.document.values, path) ?? getPath(loaded.document.defaults, path);
+    if (value == null) return field;
+    const kind = field.kind;
+    const label = kind.type === "choice" ? kind.options.find((option) => option.value === value)?.label : undefined;
+    const configured = label ?? (key === "touchpad_sensitivity" ? `${value}%` : String(value));
+    return { ...field, help: `${field.help} Saved global setting: ${configured}.` };
+  });
+
   const save = useCallback(
     async (changes: Record<string, unknown>) => {
       if (!loaded) throw new Error("The configuration is not loaded yet.");
@@ -91,7 +131,16 @@ export function useLibraryConfig(): LibraryConfig {
       const report = await api.validateConfig(next);
       if (!report.valid) throw new Error(report.issues.map((issue) => issue.message).join(" "));
       try {
-        await api.saveConfig(next, loaded.document.revision);
+        const saved = await api.saveConfig(next, loaded.document.revision);
+        setLoaded((current) => current?.document.revision === loaded.document.revision ? {
+          ...current,
+          document: {
+            ...current.document,
+            values: next,
+            revision: saved.revision,
+            restart_required: saved.restart_required,
+          },
+        } : current);
       } catch (failure) {
         if (errorKind(failure) === "conflict") {
           await load();
@@ -106,9 +155,9 @@ export function useLibraryConfig(): LibraryConfig {
 
   return {
     ready: loaded !== null && applicationsField !== undefined && scannersField !== undefined,
-    applicationFields: applicationsField?.kind.type === "applications" ? applicationsField.kind.item : [],
+    applicationFields: applicationsField?.kind.type === "applications" ? withControllerInheritance(applicationsField.kind.item) : [],
     applications: list(applicationsField),
-    overrideFields: overridesField?.kind.type === "applications" ? overridesField.kind.item : [],
+    overrideFields: overridesField?.kind.type === "applications" ? withControllerInheritance(overridesField.kind.item) : [],
     overrides: list(overridesField),
     scannerVariants: scannersField?.kind.type === "scanners" ? scannersField.kind.variants : [],
     scanners: list(scannersField),

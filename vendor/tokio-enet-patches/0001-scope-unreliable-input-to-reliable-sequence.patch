@@ -1,0 +1,239 @@
+--- a/src/channel.rs
++++ b/src/channel.rs
+@@ -45,6 +45,21 @@
+ }
+ 
+ impl Channel {
++    // C ENet restarts unreliable numbering at one after each reliable
++    // command. Only delivery advances the channel, never a buffered arrival.
++    pub(crate) fn advance_reliable(&mut self, sequence: u16) {
++        self.incoming_reliable_sequence_number = sequence;
++        self.incoming_unreliable_sequence_number = 0;
++        self.incoming_unreliable_commands.clear();
++    }
++
++    pub(crate) fn accepts_unreliable(&self, reliable: u16, sequence: u16) -> bool {
++        // A delayed movement must not overwrite the baseline for a new
++        // contact. Drop early movements until their reliable state arrives.
++        reliable == self.incoming_reliable_sequence_number
++            && sequence > self.incoming_unreliable_sequence_number
++    }
++
+     pub(crate) fn reset(&mut self) {
+         *self = Self::default();
+     }
+--- a/src/host.rs
++++ b/src/host.rs
+@@ -686,13 +686,14 @@
+         // Queue acknowledgment if the command requires it.
+         // sent_time is guaranteed to be Some here (validated above).
+         if cmd_header.needs_acknowledge()
+-            && let Some(idx) = peer_idx {
+-                self.peers[idx].queue_acknowledgement(
+-                    cmd_header.channel_id,
+-                    cmd_header.reliable_sequence_number,
+-                    sent_time.unwrap(),
+-                );
+-            }
++            && let Some(idx) = peer_idx
++        {
++            self.peers[idx].queue_acknowledgement(
++                cmd_header.channel_id,
++                cmd_header.reliable_sequence_number,
++                sent_time.unwrap(),
++            );
++        }
+ 
+         Ok(())
+     }
+@@ -1116,7 +1117,7 @@
+             return Ok(());
+         }
+ 
+-        channel.incoming_reliable_sequence_number = reliable_seq;
++        channel.advance_reliable(reliable_seq);
+ 
+         // Dispatch the packet.
+         let packet = Packet::new(&data, PacketMode::ReliableSequenced);
+@@ -1146,16 +1147,11 @@
+ 
+             if let Some(pos) = pos {
+                 let cmd = channel.incoming_reliable_commands.remove(pos).unwrap();
+-                channel.incoming_reliable_sequence_number = cmd.reliable_sequence_number;
+-
+-                // C ENet: if the command was reassembled from fragments, advance
+-                // the sequence number by fragment_count - 1 (each fragment used a
+-                // unique reliable sequence number on the wire).
+-                if cmd.fragment_count > 1 {
+-                    channel.incoming_reliable_sequence_number = channel
+-                        .incoming_reliable_sequence_number
+-                        .wrapping_add((cmd.fragment_count - 1) as u16);
+-                }
++                // Reassembled packets consume one reliable number per fragment.
++                channel.advance_reliable(
++                    cmd.reliable_sequence_number
++                        .wrapping_add(cmd.fragment_count.saturating_sub(1) as u16),
++                );
+ 
+                 if let Some(packet) = cmd.packet {
+                     to_dispatch.push(packet);
+@@ -1194,8 +1190,7 @@
+ 
+         let channel = &mut peer.channels[channel_id as usize];
+ 
+-        // Drop packets that are older than what we've already received.
+-        if unreliable_seq.wrapping_sub(channel.incoming_unreliable_sequence_number) > 0x7FFF {
++        if !channel.accepts_unreliable(cmd_header.reliable_sequence_number, unreliable_seq) {
+             return Ok(());
+         }
+ 
+@@ -1389,9 +1384,7 @@
+ 
+         let channel = &mut peer.channels[channel_id as usize];
+ 
+-        // Drop fragments for packets older than the most recent unreliable
+-        // sequence we've seen, matching the age check in handle_send_unreliable.
+-        if start_seq.wrapping_sub(channel.incoming_unreliable_sequence_number) > 0x7FFF {
++        if !channel.accepts_unreliable(cmd_header.reliable_sequence_number, start_seq) {
+             return Ok(());
+         }
+ 
+@@ -1479,6 +1472,7 @@
+         if fragment.fragments_remaining == 0 {
+             let reassembled_data = fragment.data.clone();
+             channel.incoming_unreliable_commands.remove(cmd_idx);
++            channel.incoming_unreliable_sequence_number = start_seq;
+ 
+             let packet = Packet::new(&reassembled_data, PacketMode::UnreliableFragment);
+             self.queue_receive_event(peer_idx, channel_id, packet);
+@@ -2018,3 +2012,126 @@
+         .unwrap_or_default()
+         .as_nanos() as u32
+ }
++
++#[cfg(test)]
++mod mixed_delivery {
++    use super::*;
++
++    fn receiver() -> Host {
++        let mut host = Host::new(HostConfig {
++            address: Some("127.0.0.1:0".parse().unwrap()),
++            peer_count: 1,
++            ..Default::default()
++        })
++        .unwrap();
++        host.peers[0].state = PeerState::Connected;
++        host.peers[0].channels = vec![Channel::default(), Channel::default()];
++        host
++    }
++
++    fn header(channel_id: u8, reliable_sequence_number: u16, command: u8) -> CommandHeader {
++        CommandHeader {
++            command,
++            channel_id,
++            reliable_sequence_number,
++        }
++    }
++
++    fn movement(host: &mut Host, channel: u8, reliable: u16, sequence: u16, finger: u8) {
++        let cmd = header(channel, reliable, protocol::COMMAND_SEND_UNRELIABLE);
++        host.handle_send_unreliable(0, &cmd, sequence, vec![finger])
++            .unwrap();
++    }
++
++    fn report(host: &mut Host, sequence: u16, value: u8) {
++        let cmd = header(
++            0,
++            sequence,
++            protocol::COMMAND_SEND_RELIABLE | COMMAND_FLAG_ACKNOWLEDGE,
++        );
++        host.handle_send_reliable(0, &cmd, vec![value]).unwrap();
++    }
++
++    fn received(host: &mut Host) -> Vec<u8> {
++        host.pending_events
++            .drain(..)
++            .map(|event| match event {
++                Event::Receive { packet, .. } => packet.data()[0],
++                _ => panic!("expected input"),
++            })
++            .collect()
++    }
++
++    #[tokio::test]
++    async fn two_contacts_then_single_contact_and_button_reports() {
++        let mut host = receiver();
++        // Moonlight sends one Move per changed finger, then a reliable
++        // controller snapshot. C ENet restarts Move numbering at one.
++        movement(&mut host, 0, 0, 1, 0);
++        movement(&mut host, 0, 0, 2, 1);
++        report(&mut host, 1, 10);
++        assert_eq!(received(&mut host), [0, 1, 10]);
++        for sequence in 1..=128 {
++            movement(&mut host, 0, sequence, 1, 0);
++            report(&mut host, sequence + 1, 11);
++            assert_eq!(received(&mut host), [0, 11]);
++        }
++    }
++
++    #[tokio::test]
++    async fn reordered_reports_do_not_reopen_old_movements() {
++        let mut host = receiver();
++        movement(&mut host, 1, 0, 2, 9);
++        movement(&mut host, 0, 0, 2, 1);
++        report(&mut host, 2, 12);
++        movement(&mut host, 0, 0, 1, 0);
++        assert_eq!(received(&mut host), [9, 1]);
++        report(&mut host, 1, 11);
++        report(&mut host, 1, 11);
++        movement(&mut host, 0, 1, 3, 8);
++        movement(&mut host, 1, 0, 1, 7);
++        movement(&mut host, 0, 2, 1, 0);
++        movement(&mut host, 0, 2, 1, 0);
++        assert_eq!(received(&mut host), [11, 12, 0]);
++    }
++
++    #[tokio::test]
++    async fn reliable_fragments_start_a_new_group_only_after_reassembly() {
++        let mut host = receiver();
++        movement(&mut host, 0, 0, 2, 1);
++        let fragment = header(0, 0, protocol::COMMAND_SEND_UNRELIABLE_FRAGMENT);
++        host.handle_send_unreliable_fragment(0, &fragment, 3, 2, 0, 2, 0, &[9])
++            .unwrap();
++        let first = header(
++            0,
++            1,
++            protocol::COMMAND_SEND_FRAGMENT | COMMAND_FLAG_ACKNOWLEDGE,
++        );
++        host.handle_send_fragment(0, &first, 1, 2, 0, 2, 0, &[12])
++            .unwrap();
++        movement(&mut host, 0, 0, 1, 0);
++        assert_eq!(received(&mut host), [1]);
++        let last = header(
++            0,
++            2,
++            protocol::COMMAND_SEND_FRAGMENT | COMMAND_FLAG_ACKNOWLEDGE,
++        );
++        host.handle_send_fragment(0, &last, 1, 2, 1, 2, 1, &[13])
++            .unwrap();
++        host.handle_send_unreliable_fragment(0, &fragment, 3, 2, 1, 2, 1, &[8])
++            .unwrap();
++        movement(&mut host, 0, 2, 1, 0);
++        assert_eq!(received(&mut host), [12, 0]);
++    }
++
++    #[tokio::test]
++    async fn movement_restarts_across_reliable_wrap() {
++        let mut host = receiver();
++        host.peers[0].channels[0].incoming_reliable_sequence_number = u16::MAX;
++        movement(&mut host, 0, u16::MAX, 2, 1);
++        report(&mut host, 0, 11);
++        movement(&mut host, 0, u16::MAX, 3, 8);
++        movement(&mut host, 0, 0, 1, 0);
++        assert_eq!(received(&mut host), [1, 11, 0]);
++    }
++}
+--- /dev/null
++++ b/rustfmt.toml
+@@ -0,0 +1 @@
++style_edition = "2024"

@@ -7,9 +7,11 @@ use tokio::sync::{Notify, mpsc};
 
 use super::gamepad::{GamepadConfig, GamepadInfo, VirtualGamepad, VirtualIdentity};
 use super::ownership::FeedbackRoute;
-use super::remap::{HoldToHome, HoldTransition};
+use super::remap::{BACK_FLAG, HoldToHome, HoldTransition};
 use crate::session::stream::control::FeedbackCommand;
 use crate::session::stream::control::feedback::RumbleCommand;
+
+const TOUCHPAD_PULSE_DURATION: Duration = Duration::from_millis(150);
 
 /// Per-gamepad slot holding the virtual device, remap state, feedback route
 /// and rumble tracking.
@@ -47,6 +49,8 @@ pub(super) struct GamepadSlot<D: VirtualGamepad> {
 	/// Instant at which the hold-to-Home rumble pulse should be turned off,
 	/// or `None` if no pulse is active.
 	home_rumble_off_at: Option<Instant>,
+	touchpad_rumble_off_at: Option<Instant>,
+	share_release: Option<Instant>,
 }
 
 impl<D: VirtualGamepad> GamepadSlot<D> {
@@ -58,6 +62,7 @@ impl<D: VirtualGamepad> GamepadSlot<D> {
 	) -> std::io::Result<Self> {
 		let identity = info.virtual_identity(config);
 		let route = FeedbackRoute::new(info.index, identity.has_motion(), timer_wake.clone());
+		route.set_trigger_motors(info.has_trigger_rumble());
 		let device = create_gamepad(info, route.clone(), identity)?;
 		Ok(Self {
 			info: *info,
@@ -70,7 +75,20 @@ impl<D: VirtualGamepad> GamepadSlot<D> {
 			home_rumble_intensity: config.home_button.rumble_intensity,
 			home_rumble_duration: Duration::from_millis(config.home_button.rumble_duration_ms),
 			home_rumble_off_at: None,
+			touchpad_rumble_off_at: None,
+			share_release: None,
 		})
+	}
+
+	pub(super) fn refresh(&mut self, info: &GamepadInfo) {
+		let layout = info.touch_layout(self.identity);
+		if self.info.touch_layout(self.identity) != layout {
+			// Release the old points before changing the mapping of finger IDs.
+			self.device.touch(&super::gamepad::GamepadTouch::cancel_all(info.index));
+			self.device.set_touch_layout(layout);
+		}
+		self.route.set_trigger_motors(info.has_trigger_rumble());
+		self.info = *info;
 	}
 
 	/// Bind the device to the peer whose input is being applied; the route
@@ -81,23 +99,40 @@ impl<D: VirtualGamepad> GamepadSlot<D> {
 		}
 	}
 
+	pub(super) fn pulse_touchpad_mode(&mut self, now: Instant) {
+		if self.info.has_rumble() && self.route.start_touchpad_pulse() {
+			self.touchpad_rumble_off_at = Some(now + TOUCHPAD_PULSE_DURATION);
+			self.timer_wake.notify_one();
+		}
+	}
+
 	/// Ownership was lost: stop the shortcut pulse at the old owner, cancel
 	/// any pending Home/Guide transition, return every input to rest and
 	/// unbind feedback. The device stays connected.
 	pub fn revoke_owner(&mut self) {
+		if self.touchpad_rumble_off_at.take().is_some() {
+			self.route.stop_touchpad_pulse();
+		}
 		if self.home_rumble_off_at.take().is_some() {
 			self.send_rumble(0, 0);
 		}
+		self.share_release = None;
 		self.remap.cancel();
 		self.device.neutralize();
 		self.route.revoke();
 	}
 
 	/// Apply button flags through the remap layer. Returns any transition.
-	pub fn apply_buttons(&mut self, flags: u32, now: Instant) -> HoldTransition {
+	pub fn apply_buttons(&mut self, flags: u32, recover_share: bool, now: Instant) -> HoldTransition {
 		let had_deadline = self.next_deadline().is_some();
+		// Recover only a native tap, never a new Home or touchpad shortcut.
+		if recover_share {
+			self.share_release = Some(now + Duration::from_millis(60));
+		} else if flags != 0 {
+			self.share_release = None;
+		}
 		let (remapped, transition) = self.remap.apply(flags, now);
-		self.device.set_pressed(remapped);
+		self.set_buttons(remapped, now);
 		self.check_rumble(now);
 		let transition = self.maybe_fire_rumble(transition, now);
 		// Only wake the timer task when a deadline was armed, updated, or cleared.
@@ -111,15 +146,28 @@ impl<D: VirtualGamepad> GamepadSlot<D> {
 	pub fn advance(&mut self, now: Instant) -> HoldTransition {
 		if !self.route.is_owned() {
 			// Defensive: revocation already cancelled the timers.
+			self.share_release = None;
 			self.remap.cancel();
 			self.home_rumble_off_at = None;
+			self.touchpad_rumble_off_at = None;
 			self.device.neutralize();
 			return HoldTransition::None;
 		}
 		self.check_rumble(now);
 		let (remapped, transition) = self.remap.advance(now);
-		self.device.set_pressed(remapped);
+		self.set_buttons(remapped, now);
 		self.maybe_fire_rumble(transition, now)
+	}
+
+	fn set_buttons(&mut self, flags: u32, now: Instant) {
+		if self.share_release.is_some_and(|at| now >= at) {
+			self.share_release = None;
+		}
+		self.device.set_pressed(if self.share_release.is_some() {
+			flags | BACK_FLAG
+		} else {
+			flags
+		});
 	}
 
 	/// The next time at which `advance()` should be called, or `None`.
@@ -127,10 +175,19 @@ impl<D: VirtualGamepad> GamepadSlot<D> {
 	pub fn next_deadline(&self) -> Option<Instant> {
 		let remap = self.remap.next_deadline();
 		let rumble = self.home_rumble_off_at;
-		remap.into_iter().chain(rumble).min()
+		remap
+			.into_iter()
+			.chain(rumble)
+			.chain(self.touchpad_rumble_off_at)
+			.chain(self.share_release)
+			.min()
 	}
 
 	fn check_rumble(&mut self, now: Instant) {
+		if self.touchpad_rumble_off_at.is_some_and(|off_at| now >= off_at) {
+			self.touchpad_rumble_off_at = None;
+			self.route.stop_touchpad_pulse();
+		}
 		if let Some(off_at) = self.home_rumble_off_at
 			&& now >= off_at
 		{
@@ -163,7 +220,10 @@ impl<D: VirtualGamepad> GamepadSlot<D> {
 
 impl<D: VirtualGamepad> Drop for GamepadSlot<D> {
 	fn drop(&mut self) {
-		// Release input and the shortcut pulse before destroying/reusing a slot.
+		// Release input and shortcut pulses before destroying/reusing a slot.
+		if self.touchpad_rumble_off_at.is_some() {
+			self.route.stop_touchpad_pulse();
+		}
 		self.device.neutralize();
 		if self.home_rumble_off_at.is_some() {
 			self.send_rumble(0, 0);

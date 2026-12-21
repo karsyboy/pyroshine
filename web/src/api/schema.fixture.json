@@ -99,7 +99,18 @@
             "rumble_intensity": 0.5,
             "suppress_home": false
           },
-          "motion_profile": "dualsense"
+          "moonlight_tvos_workaround": false,
+          "motion_profile": "dualsense",
+          "playstation_fallback": "dualsense",
+          "touchpad_corner": "on",
+          "touchpad_mode": "native",
+          "touchpad_options_switch": "disabled",
+          "touchpad_press": "on",
+          "touchpad_scroll": "on",
+          "touchpad_sensitivity": 100,
+          "touchpad_tap": "on",
+          "touchpad_two_finger": "on",
+          "xbox_fallback": "xbox"
         },
         "port": 47999
       },
@@ -390,28 +401,64 @@
         "applies_when": [],
         "caution": null,
         "heading": "Controllers",
-        "help": "Virtual controller family presented to games.",
+        "help": "Virtual controller model presented to games.",
         "kind": {
           "options": [
             {
-              "description": "Preserve supported native controller models; Xbox for unknown or older model metadata.",
+              "description": "Use the client announcement and the configured fallbacks.",
               "label": "Automatic",
               "value": "auto"
             },
             {
-              "description": "Always emulate Xbox controllers.",
-              "label": "Xbox",
+              "description": "Present this model to the game.",
+              "label": "Xbox Wireless Controller",
               "value": "xbox"
             },
             {
-              "description": "Always emulate PlayStation controllers (motion and touchpad).",
-              "label": "PlayStation",
-              "value": "playstation"
+              "description": "Present this model to the game.",
+              "label": "Xbox Elite Wireless Controller Series 2",
+              "value": "xbox_elite"
             },
             {
-              "description": "Always emulate Nintendo controllers.",
-              "label": "Nintendo",
-              "value": "nintendo"
+              "description": "Present this model to the game.",
+              "label": "DUALSHOCK 4",
+              "value": "dualshock4"
+            },
+            {
+              "description": "Present this model to the game.",
+              "label": "DualSense",
+              "value": "dualsense"
+            },
+            {
+              "description": "Present this model to the game.",
+              "label": "DualSense Edge",
+              "value": "dualsense_edge"
+            },
+            {
+              "description": "Present this model to the game.",
+              "label": "Nintendo Switch Pro Controller",
+              "value": "switch_pro"
+            },
+            {
+              "description": "Present this model to the game.",
+              "label": "Steam Controller (2015)",
+              "value": "steam_controller_classic"
+            },
+            {
+              "description": "Present this model to the game.",
+              "label": "Steam Controller (2026)",
+              "value": "steam_controller"
+            },
+            {
+              "description": "Present this model to the game.",
+              "label": "Steam Deck",
+              "value": "steam_deck"
+            },
+            {
+              "description": "Emulate DualSense and preserve an explicitly announced DualSense Edge.",
+              "label": "PlayStation (legacy)",
+              "legacy": true,
+              "value": "playstation"
             }
           ],
           "type": "choice",
@@ -430,44 +477,490 @@
             "values": [
               "auto"
             ]
+          },
+          {
+            "path": "application[].gamepad_emulation",
+            "values": [
+              "auto"
+            ]
+          },
+          {
+            "path": "application_override[].gamepad_emulation",
+            "values": [
+              "auto"
+            ]
           }
         ],
         "caution": null,
         "heading": "Controllers",
-        "help": "With the automatic controller type, a controller of unknown type that has a gyroscope shows as this controller, so games get its motion. Xbox, PlayStation, Nintendo and Steam controllers keep their own type.",
+        "help": "With Automatic selected, choose the model for an Xbox controller announced without an identifiable model.",
         "kind": {
           "options": [
             {
-              "description": "An Xbox controller without motion.",
-              "label": "Off",
-              "value": "off"
+              "description": "Use this model for generic Xbox announcements.",
+              "label": "Xbox Wireless Controller",
+              "value": "xbox"
             },
             {
-              "description": "A DualSense (PS5) controller.",
+              "description": "Use this model for generic Xbox announcements.",
+              "label": "Xbox Elite Wireless Controller Series 2",
+              "value": "xbox_elite"
+            }
+          ],
+          "type": "choice",
+          "unset_label": null
+        },
+        "label": "Generic Xbox fallback",
+        "path": "stream.control.gamepad.xbox_fallback",
+        "required": false,
+        "section": "input"
+      },
+      {
+        "advanced": false,
+        "applies_when": [
+          {
+            "path": "stream.control.gamepad.emulation",
+            "values": [
+              "auto"
+            ]
+          },
+          {
+            "path": "application[].gamepad_emulation",
+            "values": [
+              "auto"
+            ]
+          },
+          {
+            "path": "application_override[].gamepad_emulation",
+            "values": [
+              "auto"
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": "Controllers",
+        "help": "With Automatic selected, choose the model for a PlayStation controller announced without an identifiable model.",
+        "kind": {
+          "options": [
+            {
+              "description": "Use this model for generic PlayStation announcements.",
+              "label": "DUALSHOCK 4",
+              "value": "dualshock4"
+            },
+            {
+              "description": "Use this model for generic PlayStation announcements.",
               "label": "DualSense",
               "value": "dualsense"
             },
             {
-              "description": "A DualShock 4 (PS4) controller.",
-              "label": "DualShock 4",
+              "description": "Use this model for generic PlayStation announcements.",
+              "label": "DualSense Edge",
+              "value": "dualsense_edge"
+            }
+          ],
+          "type": "choice",
+          "unset_label": null
+        },
+        "label": "Generic PlayStation fallback",
+        "path": "stream.control.gamepad.playstation_fallback",
+        "required": false,
+        "section": "input"
+      },
+      {
+        "advanced": false,
+        "applies_when": [
+          {
+            "path": "stream.control.gamepad.emulation",
+            "values": [
+              "auto"
+            ]
+          },
+          {
+            "path": "application[].gamepad_emulation",
+            "values": [
+              "auto"
+            ]
+          },
+          {
+            "path": "application_override[].gamepad_emulation",
+            "values": [
+              "auto"
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": "Controllers",
+        "help": "With Automatic selected, choose the model for an unknown controller that reports a gyroscope or accelerometer.",
+        "kind": {
+          "options": [
+            {
+              "description": "Use an Xbox Wireless Controller without motion.",
+              "label": "Off",
+              "value": "off"
+            },
+            {
+              "description": "Use this model for unknown controllers with motion.",
+              "label": "DualSense",
+              "value": "dualsense"
+            },
+            {
+              "description": "Use this model for unknown controllers with motion.",
+              "label": "DualSense Edge",
+              "value": "dualsense_edge"
+            },
+            {
+              "description": "Use this model for unknown controllers with motion.",
+              "label": "DUALSHOCK 4",
               "value": "dualshock4"
             },
             {
-              "description": "A Nintendo Switch Pro Controller.",
-              "label": "Switch Pro Controller",
+              "description": "Use this model for unknown controllers with motion.",
+              "label": "Nintendo Switch Pro Controller",
               "value": "switch_pro"
             },
             {
-              "description": "A Steam Controller (2026 model); only Steam and SDL see it.",
-              "label": "Steam Controller",
+              "description": "Use this model for unknown controllers with motion.",
+              "label": "Steam Controller (2026)",
               "value": "steam_controller"
             }
           ],
           "type": "choice",
           "unset_label": null
         },
-        "label": "Motion controls",
+        "label": "Unknown controller with motion",
         "path": "stream.control.gamepad.motion_profile",
+        "required": false,
+        "section": "input"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Controllers",
+        "help": "For Moonlight on Apple TV: filter a stuck Share button and restore Options on PlayStation controllers without a reported Home button. Turn this on only if Share seems stuck or Options opens the Home menu.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Moonlight tvOS Share and Options workaround",
+        "path": "stream.control.gamepad.moonlight_tvos_workaround",
+        "required": false,
+        "section": "input"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Touchpad mouse",
+        "help": "Choose how Game Mode routes controller touchpad input. Desktop Mode always uses native input.",
+        "kind": {
+          "options": [
+            {
+              "description": "Send touchpad input to the virtual controller.",
+              "label": "Native",
+              "value": "native"
+            },
+            {
+              "description": "Use the controller touchpad as a mouse.",
+              "label": "Mouse only",
+              "value": "mouse"
+            },
+            {
+              "description": "Send both. Games may respond to both inputs.",
+              "label": "Native and mouse",
+              "value": "both"
+            }
+          ],
+          "type": "choice",
+          "unset_label": null
+        },
+        "label": "Controller touchpad",
+        "path": "stream.control.gamepad.touchpad_mode",
+        "required": false,
+        "section": "input"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Touchpad mouse",
+        "help": "In Game Mode, hold the selected buttons for 500 ms to cycle through Native, Mouse only, and Native and mouse. Release them before switching again. The mode survives reconnects to the same session, and the buttons retain their game actions.",
+        "kind": {
+          "options": [
+            {
+              "description": "Use the configured touchpad mode.",
+              "label": "Disabled",
+              "value": "disabled"
+            },
+            {
+              "description": "Hold Share or Create on a PlayStation controller.",
+              "label": "Share",
+              "value": "share"
+            },
+            {
+              "description": "Hold Options on a PlayStation controller or Start on other controllers.",
+              "label": "Options",
+              "value": "options"
+            },
+            {
+              "description": "Hold both stick clicks together.",
+              "label": "L3 + R3",
+              "value": "l3_r3"
+            }
+          ],
+          "type": "choice",
+          "unset_label": null
+        },
+        "label": "Touchpad mode shortcut",
+        "path": "stream.control.gamepad.touchpad_options_switch",
+        "required": false,
+        "section": "input"
+      },
+      {
+        "advanced": false,
+        "applies_when": [
+          {
+            "path": "stream.control.gamepad.touchpad_mode",
+            "values": [
+              "mouse",
+              "both"
+            ]
+          },
+          {
+            "path": "stream.control.gamepad.touchpad_options_switch",
+            "values": [
+              "share",
+              "options",
+              "l3_r3"
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": "Touchpad mouse",
+        "help": "Scroll vertically or horizontally by moving two fingers on the controller touchpad in mouse mode.",
+        "kind": {
+          "options": [
+            {
+              "description": "Enable this gesture.",
+              "label": "On",
+              "value": "on"
+            },
+            {
+              "description": "Disable this gesture.",
+              "label": "Off",
+              "value": "off"
+            }
+          ],
+          "type": "choice",
+          "unset_label": null
+        },
+        "label": "Two-finger scrolling",
+        "path": "stream.control.gamepad.touchpad_scroll",
+        "required": false,
+        "section": "input"
+      },
+      {
+        "advanced": false,
+        "applies_when": [
+          {
+            "path": "stream.control.gamepad.touchpad_mode",
+            "values": [
+              "mouse",
+              "both"
+            ]
+          },
+          {
+            "path": "stream.control.gamepad.touchpad_options_switch",
+            "values": [
+              "share",
+              "options",
+              "l3_r3"
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": "Touchpad mouse",
+        "help": "Relative pointer and scroll speed when the controller touchpad acts as a mouse.",
+        "kind": {
+          "max": 400.0,
+          "min": 25.0,
+          "optional": false,
+          "type": "integer",
+          "unit": "%"
+        },
+        "label": "Touchpad speed",
+        "path": "stream.control.gamepad.touchpad_sensitivity",
+        "required": false,
+        "section": "input"
+      },
+      {
+        "advanced": false,
+        "applies_when": [
+          {
+            "path": "stream.control.gamepad.touchpad_mode",
+            "values": [
+              "mouse",
+              "both"
+            ]
+          },
+          {
+            "path": "stream.control.gamepad.touchpad_options_switch",
+            "values": [
+              "share",
+              "options",
+              "l3_r3"
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": "Touchpad mouse",
+        "help": "Click on a short tap with little movement in mouse modes.",
+        "kind": {
+          "options": [
+            {
+              "description": "Enable this gesture.",
+              "label": "On",
+              "value": "on"
+            },
+            {
+              "description": "Disable this gesture.",
+              "label": "Off",
+              "value": "off"
+            }
+          ],
+          "type": "choice",
+          "unset_label": null
+        },
+        "label": "Tap to click",
+        "path": "stream.control.gamepad.touchpad_tap",
+        "required": false,
+        "section": "input"
+      },
+      {
+        "advanced": false,
+        "applies_when": [
+          {
+            "path": "stream.control.gamepad.touchpad_mode",
+            "values": [
+              "mouse",
+              "both"
+            ]
+          },
+          {
+            "path": "stream.control.gamepad.touchpad_options_switch",
+            "values": [
+              "share",
+              "options",
+              "l3_r3"
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": "Touchpad mouse",
+        "help": "Hold the mouse button while the touchpad is physically pressed in mouse modes.",
+        "kind": {
+          "options": [
+            {
+              "description": "Enable this gesture.",
+              "label": "On",
+              "value": "on"
+            },
+            {
+              "description": "Disable this gesture.",
+              "label": "Off",
+              "value": "off"
+            }
+          ],
+          "type": "choice",
+          "unset_label": null
+        },
+        "label": "Press to click",
+        "path": "stream.control.gamepad.touchpad_press",
+        "required": false,
+        "section": "input"
+      },
+      {
+        "advanced": false,
+        "applies_when": [
+          {
+            "path": "stream.control.gamepad.touchpad_mode",
+            "values": [
+              "mouse",
+              "both"
+            ]
+          },
+          {
+            "path": "stream.control.gamepad.touchpad_options_switch",
+            "values": [
+              "share",
+              "options",
+              "l3_r3"
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": "Touchpad mouse",
+        "help": "Use a right click for two-finger taps and presses in mouse modes.",
+        "kind": {
+          "options": [
+            {
+              "description": "Enable this gesture.",
+              "label": "On",
+              "value": "on"
+            },
+            {
+              "description": "Disable this gesture.",
+              "label": "Off",
+              "value": "off"
+            }
+          ],
+          "type": "choice",
+          "unset_label": null
+        },
+        "label": "Two-finger right click",
+        "path": "stream.control.gamepad.touchpad_two_finger",
+        "required": false,
+        "section": "input"
+      },
+      {
+        "advanced": false,
+        "applies_when": [
+          {
+            "path": "stream.control.gamepad.touchpad_mode",
+            "values": [
+              "mouse",
+              "both"
+            ]
+          },
+          {
+            "path": "stream.control.gamepad.touchpad_options_switch",
+            "values": [
+              "share",
+              "options",
+              "l3_r3"
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": "Touchpad mouse",
+        "help": "Use a right click in the lower-right corner in mouse modes.",
+        "kind": {
+          "options": [
+            {
+              "description": "Enable this gesture.",
+              "label": "On",
+              "value": "on"
+            },
+            {
+              "description": "Disable this gesture.",
+              "label": "Off",
+              "value": "off"
+            }
+          ],
+          "type": "choice",
+          "unset_label": null
+        },
+        "label": "Corner right click",
+        "path": "stream.control.gamepad.touchpad_corner",
         "required": false,
         "section": "input"
       },
@@ -2224,6 +2717,407 @@
               "section": "applications"
             },
             {
+              "advanced": false,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Virtual controller model presented to games.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Use the client announcement and the configured fallbacks.",
+                    "label": "Automatic",
+                    "value": "auto"
+                  },
+                  {
+                    "description": "Present this model to the game.",
+                    "label": "Xbox Wireless Controller",
+                    "value": "xbox"
+                  },
+                  {
+                    "description": "Present this model to the game.",
+                    "label": "Xbox Elite Wireless Controller Series 2",
+                    "value": "xbox_elite"
+                  },
+                  {
+                    "description": "Present this model to the game.",
+                    "label": "DUALSHOCK 4",
+                    "value": "dualshock4"
+                  },
+                  {
+                    "description": "Present this model to the game.",
+                    "label": "DualSense",
+                    "value": "dualsense"
+                  },
+                  {
+                    "description": "Present this model to the game.",
+                    "label": "DualSense Edge",
+                    "value": "dualsense_edge"
+                  },
+                  {
+                    "description": "Present this model to the game.",
+                    "label": "Nintendo Switch Pro Controller",
+                    "value": "switch_pro"
+                  },
+                  {
+                    "description": "Present this model to the game.",
+                    "label": "Steam Controller (2015)",
+                    "value": "steam_controller_classic"
+                  },
+                  {
+                    "description": "Present this model to the game.",
+                    "label": "Steam Controller (2026)",
+                    "value": "steam_controller"
+                  },
+                  {
+                    "description": "Present this model to the game.",
+                    "label": "Steam Deck",
+                    "value": "steam_deck"
+                  },
+                  {
+                    "description": "Emulate DualSense and preserve an explicitly announced DualSense Edge.",
+                    "label": "PlayStation (legacy)",
+                    "legacy": true,
+                    "value": "playstation"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Global setting"
+              },
+              "label": "Controller type",
+              "path": "gamepad_emulation",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": false,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "With Automatic selected, choose the model for an Xbox controller announced without an identifiable model.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Use this model for generic Xbox announcements.",
+                    "label": "Xbox Wireless Controller",
+                    "value": "xbox"
+                  },
+                  {
+                    "description": "Use this model for generic Xbox announcements.",
+                    "label": "Xbox Elite Wireless Controller Series 2",
+                    "value": "xbox_elite"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Global setting"
+              },
+              "label": "Generic Xbox fallback",
+              "path": "gamepad_xbox_fallback",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": false,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "With Automatic selected, choose the model for a PlayStation controller announced without an identifiable model.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Use this model for generic PlayStation announcements.",
+                    "label": "DUALSHOCK 4",
+                    "value": "dualshock4"
+                  },
+                  {
+                    "description": "Use this model for generic PlayStation announcements.",
+                    "label": "DualSense",
+                    "value": "dualsense"
+                  },
+                  {
+                    "description": "Use this model for generic PlayStation announcements.",
+                    "label": "DualSense Edge",
+                    "value": "dualsense_edge"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Global setting"
+              },
+              "label": "Generic PlayStation fallback",
+              "path": "gamepad_playstation_fallback",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": false,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "With Automatic selected, choose the model for an unknown controller that reports a gyroscope or accelerometer.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Use an Xbox Wireless Controller without motion.",
+                    "label": "Off",
+                    "value": "off"
+                  },
+                  {
+                    "description": "Use this model for unknown controllers with motion.",
+                    "label": "DualSense",
+                    "value": "dualsense"
+                  },
+                  {
+                    "description": "Use this model for unknown controllers with motion.",
+                    "label": "DualSense Edge",
+                    "value": "dualsense_edge"
+                  },
+                  {
+                    "description": "Use this model for unknown controllers with motion.",
+                    "label": "DUALSHOCK 4",
+                    "value": "dualshock4"
+                  },
+                  {
+                    "description": "Use this model for unknown controllers with motion.",
+                    "label": "Nintendo Switch Pro Controller",
+                    "value": "switch_pro"
+                  },
+                  {
+                    "description": "Use this model for unknown controllers with motion.",
+                    "label": "Steam Controller (2026)",
+                    "value": "steam_controller"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Global setting"
+              },
+              "label": "Unknown controller with motion",
+              "path": "gamepad_motion_profile",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Choose how Game Mode routes controller touchpad input. Desktop Mode always uses native input.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Send touchpad input to the virtual controller.",
+                    "label": "Native",
+                    "value": "native"
+                  },
+                  {
+                    "description": "Use the controller touchpad as a mouse.",
+                    "label": "Mouse only",
+                    "value": "mouse"
+                  },
+                  {
+                    "description": "Send both. Games may respond to both inputs.",
+                    "label": "Native and mouse",
+                    "value": "both"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Global setting"
+              },
+              "label": "Controller touchpad",
+              "path": "touchpad_mode",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "In Game Mode, hold the selected buttons for 500 ms to cycle through Native, Mouse only, and Native and mouse. Release them before switching again. The mode survives reconnects to the same session, and the buttons retain their game actions.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Use the configured touchpad mode.",
+                    "label": "Disabled",
+                    "value": "disabled"
+                  },
+                  {
+                    "description": "Hold Share or Create on a PlayStation controller.",
+                    "label": "Share",
+                    "value": "share"
+                  },
+                  {
+                    "description": "Hold Options on a PlayStation controller or Start on other controllers.",
+                    "label": "Options",
+                    "value": "options"
+                  },
+                  {
+                    "description": "Hold both stick clicks together.",
+                    "label": "L3 + R3",
+                    "value": "l3_r3"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Global setting"
+              },
+              "label": "Touchpad mode shortcut",
+              "path": "touchpad_options_switch",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Scroll vertically or horizontally by moving two fingers on the controller touchpad in mouse mode.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Enable this gesture.",
+                    "label": "On",
+                    "value": "on"
+                  },
+                  {
+                    "description": "Disable this gesture.",
+                    "label": "Off",
+                    "value": "off"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Global setting"
+              },
+              "label": "Two-finger scrolling",
+              "path": "touchpad_scroll",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Relative pointer and scroll speed when the controller touchpad acts as a mouse.",
+              "kind": {
+                "max": 400.0,
+                "min": 25.0,
+                "optional": true,
+                "type": "integer",
+                "unit": "%"
+              },
+              "label": "Touchpad speed",
+              "path": "touchpad_sensitivity",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Click on a short tap with little movement in mouse modes.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Enable this gesture.",
+                    "label": "On",
+                    "value": "on"
+                  },
+                  {
+                    "description": "Disable this gesture.",
+                    "label": "Off",
+                    "value": "off"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Global setting"
+              },
+              "label": "Tap to click",
+              "path": "touchpad_tap",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Hold the mouse button while the touchpad is physically pressed in mouse modes.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Enable this gesture.",
+                    "label": "On",
+                    "value": "on"
+                  },
+                  {
+                    "description": "Disable this gesture.",
+                    "label": "Off",
+                    "value": "off"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Global setting"
+              },
+              "label": "Press to click",
+              "path": "touchpad_press",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Use a right click for two-finger taps and presses in mouse modes.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Enable this gesture.",
+                    "label": "On",
+                    "value": "on"
+                  },
+                  {
+                    "description": "Disable this gesture.",
+                    "label": "Off",
+                    "value": "off"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Global setting"
+              },
+              "label": "Two-finger right click",
+              "path": "touchpad_two_finger",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Use a right click in the lower-right corner in mouse modes.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Enable this gesture.",
+                    "label": "On",
+                    "value": "on"
+                  },
+                  {
+                    "description": "Disable this gesture.",
+                    "label": "Off",
+                    "value": "off"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Global setting"
+              },
+              "label": "Corner right click",
+              "path": "touchpad_corner",
+              "required": false,
+              "section": "applications"
+            },
+            {
               "advanced": true,
               "applies_when": [],
               "caution": null,
@@ -2689,6 +3583,407 @@
               },
               "label": "Profile",
               "path": "profile",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": false,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Virtual controller model presented to games.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Use the client announcement and the configured fallbacks.",
+                    "label": "Automatic",
+                    "value": "auto"
+                  },
+                  {
+                    "description": "Present this model to the game.",
+                    "label": "Xbox Wireless Controller",
+                    "value": "xbox"
+                  },
+                  {
+                    "description": "Present this model to the game.",
+                    "label": "Xbox Elite Wireless Controller Series 2",
+                    "value": "xbox_elite"
+                  },
+                  {
+                    "description": "Present this model to the game.",
+                    "label": "DUALSHOCK 4",
+                    "value": "dualshock4"
+                  },
+                  {
+                    "description": "Present this model to the game.",
+                    "label": "DualSense",
+                    "value": "dualsense"
+                  },
+                  {
+                    "description": "Present this model to the game.",
+                    "label": "DualSense Edge",
+                    "value": "dualsense_edge"
+                  },
+                  {
+                    "description": "Present this model to the game.",
+                    "label": "Nintendo Switch Pro Controller",
+                    "value": "switch_pro"
+                  },
+                  {
+                    "description": "Present this model to the game.",
+                    "label": "Steam Controller (2015)",
+                    "value": "steam_controller_classic"
+                  },
+                  {
+                    "description": "Present this model to the game.",
+                    "label": "Steam Controller (2026)",
+                    "value": "steam_controller"
+                  },
+                  {
+                    "description": "Present this model to the game.",
+                    "label": "Steam Deck",
+                    "value": "steam_deck"
+                  },
+                  {
+                    "description": "Emulate DualSense and preserve an explicitly announced DualSense Edge.",
+                    "label": "PlayStation (legacy)",
+                    "legacy": true,
+                    "value": "playstation"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Inherit"
+              },
+              "label": "Controller type",
+              "path": "gamepad_emulation",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": false,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "With Automatic selected, choose the model for an Xbox controller announced without an identifiable model.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Use this model for generic Xbox announcements.",
+                    "label": "Xbox Wireless Controller",
+                    "value": "xbox"
+                  },
+                  {
+                    "description": "Use this model for generic Xbox announcements.",
+                    "label": "Xbox Elite Wireless Controller Series 2",
+                    "value": "xbox_elite"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Inherit"
+              },
+              "label": "Generic Xbox fallback",
+              "path": "gamepad_xbox_fallback",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": false,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "With Automatic selected, choose the model for a PlayStation controller announced without an identifiable model.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Use this model for generic PlayStation announcements.",
+                    "label": "DUALSHOCK 4",
+                    "value": "dualshock4"
+                  },
+                  {
+                    "description": "Use this model for generic PlayStation announcements.",
+                    "label": "DualSense",
+                    "value": "dualsense"
+                  },
+                  {
+                    "description": "Use this model for generic PlayStation announcements.",
+                    "label": "DualSense Edge",
+                    "value": "dualsense_edge"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Inherit"
+              },
+              "label": "Generic PlayStation fallback",
+              "path": "gamepad_playstation_fallback",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": false,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "With Automatic selected, choose the model for an unknown controller that reports a gyroscope or accelerometer.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Use an Xbox Wireless Controller without motion.",
+                    "label": "Off",
+                    "value": "off"
+                  },
+                  {
+                    "description": "Use this model for unknown controllers with motion.",
+                    "label": "DualSense",
+                    "value": "dualsense"
+                  },
+                  {
+                    "description": "Use this model for unknown controllers with motion.",
+                    "label": "DualSense Edge",
+                    "value": "dualsense_edge"
+                  },
+                  {
+                    "description": "Use this model for unknown controllers with motion.",
+                    "label": "DUALSHOCK 4",
+                    "value": "dualshock4"
+                  },
+                  {
+                    "description": "Use this model for unknown controllers with motion.",
+                    "label": "Nintendo Switch Pro Controller",
+                    "value": "switch_pro"
+                  },
+                  {
+                    "description": "Use this model for unknown controllers with motion.",
+                    "label": "Steam Controller (2026)",
+                    "value": "steam_controller"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Inherit"
+              },
+              "label": "Unknown controller with motion",
+              "path": "gamepad_motion_profile",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Choose how Game Mode routes controller touchpad input. Desktop Mode always uses native input.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Send touchpad input to the virtual controller.",
+                    "label": "Native",
+                    "value": "native"
+                  },
+                  {
+                    "description": "Use the controller touchpad as a mouse.",
+                    "label": "Mouse only",
+                    "value": "mouse"
+                  },
+                  {
+                    "description": "Send both. Games may respond to both inputs.",
+                    "label": "Native and mouse",
+                    "value": "both"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Inherit"
+              },
+              "label": "Controller touchpad",
+              "path": "touchpad_mode",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "In Game Mode, hold the selected buttons for 500 ms to cycle through Native, Mouse only, and Native and mouse. Release them before switching again. The mode survives reconnects to the same session, and the buttons retain their game actions.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Use the configured touchpad mode.",
+                    "label": "Disabled",
+                    "value": "disabled"
+                  },
+                  {
+                    "description": "Hold Share or Create on a PlayStation controller.",
+                    "label": "Share",
+                    "value": "share"
+                  },
+                  {
+                    "description": "Hold Options on a PlayStation controller or Start on other controllers.",
+                    "label": "Options",
+                    "value": "options"
+                  },
+                  {
+                    "description": "Hold both stick clicks together.",
+                    "label": "L3 + R3",
+                    "value": "l3_r3"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Inherit"
+              },
+              "label": "Touchpad mode shortcut",
+              "path": "touchpad_options_switch",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Scroll vertically or horizontally by moving two fingers on the controller touchpad in mouse mode.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Enable this gesture.",
+                    "label": "On",
+                    "value": "on"
+                  },
+                  {
+                    "description": "Disable this gesture.",
+                    "label": "Off",
+                    "value": "off"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Inherit"
+              },
+              "label": "Two-finger scrolling",
+              "path": "touchpad_scroll",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Relative pointer and scroll speed when the controller touchpad acts as a mouse.",
+              "kind": {
+                "max": 400.0,
+                "min": 25.0,
+                "optional": true,
+                "type": "integer",
+                "unit": "%"
+              },
+              "label": "Touchpad speed",
+              "path": "touchpad_sensitivity",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Click on a short tap with little movement in mouse modes.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Enable this gesture.",
+                    "label": "On",
+                    "value": "on"
+                  },
+                  {
+                    "description": "Disable this gesture.",
+                    "label": "Off",
+                    "value": "off"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Inherit"
+              },
+              "label": "Tap to click",
+              "path": "touchpad_tap",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Hold the mouse button while the touchpad is physically pressed in mouse modes.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Enable this gesture.",
+                    "label": "On",
+                    "value": "on"
+                  },
+                  {
+                    "description": "Disable this gesture.",
+                    "label": "Off",
+                    "value": "off"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Inherit"
+              },
+              "label": "Press to click",
+              "path": "touchpad_press",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Use a right click for two-finger taps and presses in mouse modes.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Enable this gesture.",
+                    "label": "On",
+                    "value": "on"
+                  },
+                  {
+                    "description": "Disable this gesture.",
+                    "label": "Off",
+                    "value": "off"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Inherit"
+              },
+              "label": "Two-finger right click",
+              "path": "touchpad_two_finger",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Use a right click in the lower-right corner in mouse modes.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Enable this gesture.",
+                    "label": "On",
+                    "value": "on"
+                  },
+                  {
+                    "description": "Disable this gesture.",
+                    "label": "Off",
+                    "value": "off"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Inherit"
+              },
+              "label": "Corner right click",
+              "path": "touchpad_corner",
               "required": false,
               "section": "applications"
             },

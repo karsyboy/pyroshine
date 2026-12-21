@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio_enet::{Host, HostConfig};
 
-use self::input::gamepad::GamepadConfig;
+pub use self::input::gamepad::{GamepadConfig, GamepadEmulation, MotionProfile, PlayStationFallback, XboxFallback};
+pub use self::input::touchpad::{GamepadOverride, TouchpadConfig, TouchpadGesture, TouchpadMode, TouchpadToggle};
 use self::{feedback::FeedbackCommand, input::InputHandler};
 use crate::session::SessionContext;
 use crate::session::capture::frame::HdrModeState;

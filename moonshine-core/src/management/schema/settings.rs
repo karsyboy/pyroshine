@@ -223,31 +223,44 @@ fn input() -> Section {
 	)
 	.part(
 		"Controllers",
-		vec![
-			setting(
-				"stream.control.gamepad.emulation",
-				"Controller type",
-				"Virtual controller family presented to games.",
-				choices(
-					&[
-						GamepadEmulation::Auto,
-						GamepadEmulation::Xbox,
-						GamepadEmulation::Playstation,
-						GamepadEmulation::Nintendo,
-					],
-					emulation,
-				),
-			),
-			setting(
-				"stream.control.gamepad.motion_profile",
-				"Motion controls",
-				"With the automatic controller type, a controller of unknown type that has a gyroscope shows as this \
-				 controller, so games get its motion. Xbox, PlayStation, Nintendo and Steam controllers keep their \
-				 own type.",
-				choices(&MotionProfile::ALL, motion_profile),
-			)
-			.applies_when("stream.control.gamepad.emulation", &[json!("auto")]),
-		],
+		controller_fields()
+			.into_iter()
+			.map(|(path, label, help, kind)| {
+				let field = setting(&format!("stream.control.gamepad.{path}"), label, help, kind);
+				if path == "emulation" {
+					field
+				} else {
+					field
+						.applies_when("stream.control.gamepad.emulation", &[json!("auto")])
+						.applies_when("application[].gamepad_emulation", &[json!("auto")])
+						.applies_when("application_override[].gamepad_emulation", &[json!("auto")])
+				}
+			})
+			.chain([setting(
+				"stream.control.gamepad.moonlight_tvos_workaround",
+				"Moonlight tvOS Share and Options workaround",
+				"For Moonlight on Apple TV: filter a stuck Share button and restore Options on PlayStation controllers without a reported Home button. Turn this on only if Share seems stuck or Options opens the Home menu.",
+				FieldKind::Bool,
+			)])
+			.collect(),
+	)
+	.part(
+		"Touchpad mouse",
+		touchpad_fields()
+			.into_iter()
+			.map(|(path, label, help, kind)| {
+				let field = setting(&format!("stream.control.gamepad.{path}"), label, help, kind);
+				match path {
+					"touchpad_mode" | "touchpad_options_switch" => field,
+					_ => field
+						.applies_when("stream.control.gamepad.touchpad_mode", &[json!("mouse"), json!("both")])
+						.applies_when(
+							"stream.control.gamepad.touchpad_options_switch",
+							&[json!("share"), json!("options"), json!("l3_r3")],
+						),
+				}
+			})
+			.collect(),
 	)
 	.part(
 		"Home button",

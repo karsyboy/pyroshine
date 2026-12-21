@@ -13,13 +13,14 @@ not Steam's recognition. Valve exposes a subset of firmware features, as below.
 
 | Physical model / client detection | Wire family / subtype | Host virtual identity | Extra controls | Motion | Touch | Feedback / limits |
 | --- | --- | --- | --- | --- | --- | --- |
-| Generic Xbox / SDL Xbox family | Xbox / none | Bluetooth uhid `045e:0b20` (`hid-microsoft`) | None | No | No | Rumble and trigger rumble |
+| Generic Xbox / SDL Xbox family | Xbox / none | The configured Xbox fallback (Xbox Wireless Controller `045e:0b20` by default) | Per pad | No | No | Rumble and trigger rumble |
 | Elite Series 1 / Microsoft `02e3` | Xbox / Elite | Bluetooth uhid `045e:0b22`, Elite Series 2 | Four paddles | No | No | Rumble and trigger rumble; paddles depend on SDL firmware/profile exposing them |
 | Elite Series 2 / Microsoft `0b00`, `0b05`, `0b22` | Xbox / Elite + Series 2 | Bluetooth uhid `045e:0b22` | Four paddles | No | No | Rumble and trigger rumble; Steam Elite recognition unverified |
 | Classic Steam Controller / Valve `1101`, `1102`, `1105`, `1106`, `1142` | Steam / classic | USB uhid `28de:1102` (`hid-steam`) | Two rear grips | Gyro/accel when SDL exposes them | No physical contact API in audited SDL builds | Classic SDL rumble is unsupported; pulse haptics unsupported |
 | Steam Deck built-in / Valve `1205` | Steam / Deck | USB uhid `28de:1205` (`hid-steam`) | Four rear buttons; QAM | Gyro/accel when SDL exposes them | Two pads with audited SDL3 + sdl2-compat; none with native SDL2 | Native simple rumble forwarded; pulse waveforms unsupported; no controller battery report |
 | Steam family without a model (upstream Moonlight's Deck) | Steam / none or both | USB uhid `28de:1302`, the 2026 Steam Controller (hidraw only) | Four rear buttons | Gyro/accel | Two trackpads | Rumble |
-| DualSense / SDL PlayStation family | PS / none | Bluetooth uhid `054c:0ce6` (`hid-playstation`) | None | Yes | Yes | Rumble, LED, adaptive triggers, battery |
+| Generic PlayStation | PS / none | The configured PlayStation fallback (DualSense `054c:0ce6` by default) | Per pad | Yes | Yes | Per pad |
+| DualSense or DUALSHOCK 4 named by Nightjar | PS / identity | Bluetooth uhid `054c:0ce6` or `054c:05c4`, whatever the fallback | None | Yes | Yes | Per pad |
 | DualSense Edge / Sony `054c:0df2` | PS / Edge | Bluetooth uhid `054c:0df2` | Four native Edge controls | Yes | Yes | Rumble, LED, adaptive triggers, battery |
 | Nintendo / SDL Nintendo family | Nintendo / none | USB uhid `057e:2009` (`hid-nintendo`) | None | Yes | No | Rumble |
 | Unknown family with motion | none | The `motion_profile` pad (DualSense by default) | None | Yes | Per pad | Per pad |
@@ -33,14 +34,160 @@ Series 2 over Bluetooth LE: Linux has no uhid-compatible Series 1 transport, and
 SDL reads the paddles from the Series 2 Bluetooth report. The GIP keyboard PID
 `0b02` is deliberately excluded.
 
-Explicit `xbox` always selects generic Xbox, including for Elite/Valve/Edge.
-Explicit `nintendo` selects Switch. Explicit `playstation` selects DualSense,
-including Edge when the incoming PS model explicitly says Edge. In `auto`, a pad
-of unknown family that reports motion becomes the `motion_profile` pad (`off`
-keeps it an Xbox pad). Changing the emulation setting requires restarting the
-host.
+**Controller type** offers Auto and all nine virtual models in
+[the configuration reference](CONFIGURATION.md#streamcontrolgamepad).
+Selecting a model forces its virtual identity. The client's capabilities still
+determine which physical controls and feedback it can use. Existing
+`nintendo` and `playstation` settings retain their original semantics.
+
+In Auto, choose one of the following fallbacks:
+
+- **Generic Xbox fallback** offers Xbox Wireless Controller (default) and
+  Xbox Elite Wireless Controller Series 2. An explicit Elite announcement
+  selects Elite. The game receives independent paddle events when the client
+  transmits them.
+- **Generic PlayStation fallback** offers DualSense (default), DUALSHOCK 4 and
+  DualSense Edge. An explicit Edge announcement selects Edge, and a DualSense
+  or DUALSHOCK 4 that Nightjar names keeps its own model.
+- **Unknown controller with motion** applies only to unknown controllers with
+  a gyroscope or accelerometer. It defaults to DualSense and also offers
+  DUALSHOCK 4 and DualSense Edge. **Off** uses an Xbox Wireless Controller without motion.
+
+Apply changes by restarting Pyroshine.
+
+## Choose a controller for a game
+
+1. Open **Library** and edit the manual application, or open **Overrides** for
+   the discovered game. Choose **Controller type** to select a profile.
+2. Select **DUALSHOCK 4** for a game that expects that model, or **Xbox Wireless Controller** for a
+   game that expects Xbox input. **Inherit** uses the saved global setting.
+   **Auto** explicitly selects the automatic policy for this game. Each fallback can also be inherited or overridden individually.
+3. Save, apply the server restart from the web interface, and start a new
+   session. Reconnects to a retained session keep that session's policy.
+   Reset a discovered game's settings through its override editor.
+
+To edit the configuration file for a discovered game, use its stable catalog
+key from Library. For a manual app, put the same setting in its existing
+`[[application]]` entry.
+
+```toml
+[[application_override]]
+key = "lutris:example-game"
+gamepad_emulation = "dualshock4"
+```
+
+A host DEBUG log shows the arrival metadata,
+selected profile, applied policy, and whether a device was created, reused or
+replaced. An update from a client that sends no arrival also logs compatibility
+creation. Reusing the same virtual model refreshes the trigger motor
+capability and touch layout. A layout change releases existing contacts.
+To verify what the game receives, check the virtual VID/PID on the host
+and inspect the controller from inside the game's sandbox or desktop session.
+
+## PlayStation Options at connection
+
+Some tvOS sessions report Back (Share) held from startup and send Back
+plus Home for Options. Pyroshine handles this before the native Home
+mapping and the touchpad shortcut, including with mouse emulation disabled.
+It requires a PlayStation touchpad controller advertising Start and Back
+without Home.
+
+In **Settings → Controllers & keyboard → Controllers**, turn on
+**Moonlight tvOS Share and Options workaround** if Share seems stuck or
+Options opens the Home menu with Moonlight on Apple TV. Save and start a new
+session. This global setting is off by default: the server recognizes the
+pattern only from controller capabilities and button reports, so other
+clients, such as Moonlight on iPhone and iPad, can match it too.
+
+Pyroshine filters the first Share press when it coincides with another
+button press, stick or trigger activation, or touchpad contact or movement
+on the same controller. A button already held before Share stays held.
+Because touch and button packets can arrive in either order, the first
+isolated Share report may wait up to 32 ms for a matching contact. Other
+controls pass through immediately. Background sensor and battery reports
+do not count as gestures. The filter resets on reconnect or controller removal.
+
+When the client reports the hidden Share button alone and then releases it
+with no other buttons down, Pyroshine sends one 60 ms native Share tap.
+It cannot recover the physical hold duration. The tap cannot activate Home
+or change touchpad mode. A client that clears the stuck bit on its own
+can look identical to a real release.
+
+After an optional neutral arrival report, Back plus Home without shoulder
+buttons on the first input is treated as Start. If Back arrives alone
+first, the combination must arrive after at least two seconds of continuous
+Back. An intentional combination matching the startup pattern is
+indistinguishable on the wire.
+
+While active, this correction removes stuck Back, translates Home to Start
+and preserves other buttons, including direct Start with L1. Releasing
+Back, reporting normal Start without L1 or pressing both shoulders ends
+the correction. Each controller and connection is independent.
+
+If the first Share press only clears the client's held state, release it
+and press it again. Pyroshine cannot reconstruct a press from neutral input.
+
+## Use a controller touchpad as a mouse
+
+In Game Mode, you can use the controller touchpad to control the session pointer.
+
+1. Open **Settings → Controllers & keyboard → Touchpad mouse** to change the
+   global policy. In Library, edit an app's settings to override it for one game.
+2. Select **Mouse only** to send controller contacts and clicks to the session
+   pointer. **Native and mouse** also passes the original controller input
+   through. A game that handles the native pad may respond twice in
+   this mode. **Native** is the default.
+3. Set **Touchpad mode shortcut** to **Share**, **Options** or **L3 + R3**.
+   On a controller that announces touchpad input, hold the selected button
+   or chord for 500 ms to advance through **Native**,
+   **Mouse only**, and **Native and mouse** in that order. Release the shortcut
+   buttons before switching again. The first press
+   advances from the configured mode. **Share** also covers Create on
+   PlayStation controllers. The shortcut leaves normal button input and
+   the configured Home shortcut available. A 150 ms pulse on the weak motor
+   at full strength confirms a switch on controllers that advertise vibration.
+   Game rumble takes priority.
+   The selected mode is kept per controller slot for the session, including
+   reconnects. A new session starts in the configured mode.
+4. Set pointer speed and choose tap or physical press, two-finger right-click
+   and lower-right-corner right-click. Keep the pad physically pressed to drag.
+   Drag one finger to move the pointer and two to scroll vertically or
+   horizontally. Tap with two fingers or tap the lower-right corner with
+   one finger to right-click. Pyroshine holds small initial movements for
+   up to 60 ms to let the second finger join. A larger drag moves the
+   pointer immediately. **Two-finger scrolling** is on by default in mouse
+   mode and can be turned off separately. Save and start a new session after
+   applying the configuration.
+
+Pointer movement, scrolling, taps and contact-based right-clicks require controller touch
+packets from the client. A client that sends only a touchpad press can still
+trigger a left press. The browser player uses the standard Gamepad API mapping
+and currently sends no controller contact packets. A PlayStation pad's click
+can work if its browser exposes the extra button. Forcing Xbox for a game still
+allows contact-based mouse emulation when the client sends the required data.
+In Game Mode Pyroshine sends the pointer to the isolated compositor, whose
+seat receives injected input. The packaged udev rule keeps the sandboxed
+controller's native touchpad out of the host desktop's libinput seat.
+
+Desktop Mode always forwards native touchpad input to the virtual controller.
+Pyroshine disables its touchpad mouse gestures and mode shortcut to avoid
+duplicate pointer events. Pointer movement depends on the desktop's input
+settings and a virtual controller with a touchpad, such as a DUALSHOCK 4.
+An Xbox profile has no native touchpad. The Moonlight tvOS button workaround
+applies in both modes when enabled.
+
 
 ## Client and protocol
+
+[Moonlight iOS/tvOS](https://github.com/moonlight-stream/moonlight-ios/blob/master/Limelight/Input/ControllerSupport.m)
+reports both GameController PlayStation classes as one wire family. Its
+supported-button mask maps the framework's Share control to `MISC_FLAG` and
+the named paddle controls to the four paddle bits.
+[Moonlight Qt](https://github.com/moonlight-stream/moonlight-qt/blob/master/app/streaming/input/gamepad.cpp)
+groups SDL PS3, PS4 and PS5 types into the same wire family and reports the
+buttons exposed by the active SDL mapping. Pyroshine uses the family and
+explicit subtype to select a profile. Button suffixes describe available
+controls and can vary with platform and mapping.
 
 Pyroshine represents a native model as bits of the 16-bit arrival
 capability field, which no other meaning uses:
@@ -75,7 +222,9 @@ Pyroshine sets to `1`.
 
 The arrival of that controller number takes the identity once
 (`GamepadInfo::identified`). For the identities below it sets the family and
-model bits of the table above, so the same native models follow. An arrival
+model bits of the table above, so the same native models follow. A DualSense
+or DUALSHOCK 4 has no model bit: the identity names its model directly, ahead
+of `playstation_fallback`. An arrival
 that already carries a model bit keeps it, other identities change nothing,
 and an identity still pending when the controlling peer changes is dropped:
 
@@ -87,6 +236,8 @@ and an identity still pending when the controlling peer changes is dropped:
 | `28de` | `1205` | Steam, Steam Deck |
 | `28de` | `1302`–`1304` | Steam, no model bit: the 2026 Steam Controller |
 | `054c` | `0df2` | PS, DualSense Edge |
+| `054c` | `0ce6` | PS, DualSense |
+| `054c` | `05c4`, `09cc`, `0ba0` | PS, DUALSHOCK 4 |
 
 Nightjar also sends a Switch 2 controller's C button as button flag
 `0x00400000` once the field is present. No virtual pad reads that flag, so the
@@ -95,7 +246,7 @@ press has no effect.
 ## Host identities, mapping and lifetime
 
 `VirtualIdentity` (`ProfileKind` in `control/input/virtual_pad/`) models
-generic Xbox, Elite, DualSense, Edge, DualShock 4, Switch Pro, the 2026 Steam
+generic Xbox, Elite, DualSense, Edge, DUALSHOCK 4, Switch Pro, the 2026 Steam
 Controller, classic Steam and Deck. It drives both creation and slot
 comparison. Different models destroy the previous device before reusing the
 slot; identical models reuse it. Supported-button/capability changes unrelated
@@ -164,7 +315,7 @@ destroys all devices. Home shortcuts preserve extended bits through timers.
 The report and event contracts are grounded in authoritative implementations:
 
 - [Linux hid-microsoft](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-microsoft.c): Xbox Bluetooth identities and force feedback.
-- [Linux hid-playstation](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-playstation.c), [hid-nintendo](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-nintendo.c): DualSense/Edge/DualShock 4 and Switch Pro reports.
+- [Linux hid-playstation](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-playstation.c), [hid-nintendo](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-nintendo.c): DualSense/Edge/DUALSHOCK 4 and Switch Pro reports.
 - [Linux hid-steam](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-steam.c): controller interface selection, state layouts, feature/serial commands and rumble.
 - [SDL2 USB IDs](https://github.com/libsdl-org/SDL/blob/SDL2/src/joystick/usb_ids.h) and [controller list](https://github.com/libsdl-org/SDL/blob/SDL2/src/joystick/controller_list.h): transport identities.
 - [SDL2 normalized mappings](https://github.com/libsdl-org/SDL/blob/SDL2/src/joystick/SDL_gamecontroller.c), [Xbox HIDAPI](https://github.com/libsdl-org/SDL/blob/SDL2/src/joystick/hidapi/SDL_hidapi_xboxone.c), [classic Steam HIDAPI](https://github.com/libsdl-org/SDL/blob/SDL2/src/joystick/hidapi/SDL_hidapi_steam.c), [Deck HIDAPI](https://github.com/libsdl-org/SDL/blob/SDL2/src/joystick/hidapi/SDL_hidapi_steamdeck.c): input availability and profile limits.
@@ -251,3 +402,84 @@ Steam Deck client where available.
     ordinary controls and existing family fallback; record missing native features
     as expected version limitations. Build Nix and Windows packages in their
     supported environments before release.
+
+### Per-game profiles and touchpad mouse acceptance
+
+1. Stream the same game with a DUALSHOCK 4 and a DualSense. Record the client
+   version, arrival family and capabilities, virtual VID/PID and model seen by
+   the game. Compare Auto, DUALSHOCK 4 and Xbox on cold starts. Include a
+   stock client that sends no model subtype.
+2. With the stream stopped, edit a scanned game's profile, rescan, and check
+   that the change follows the discovered key. Start the game, reconnect to the
+   retained session, then start a different game. Verify the retained session's
+   model and the other game's inherited selection.
+3. With a client that sends contacts, use Mouse only and a forced Xbox profile.
+   Check one-finger motion, tap, a physical click and drag, two-finger and
+   lower-right clicks, and scroll in both directions. Hold the configured shortcut
+   mid-contact with the mode switch enabled to check that no click is carried
+   to the other route. Hold the pad click and the remote mouse button together.
+   Release either input first, remove the pad, and reconnect while holding a
+   button. Check that the pointer never keeps a stale hold.
+4. In Game Mode with a DUALSHOCK 4 virtual controller, use
+   `udevadm info --query=property --name=/dev/input/eventN` on its touchpad
+   node and check for `LIBINPUT_IGNORE_DEVICE=1`. Move and click the touchpad
+   in Native, Mouse only and Native and mouse. Check the selected response
+   inside the stream and confirm the host desktop pointer stays still.
+   In both mouse modes, alternate two-finger taps and one-finger strokes
+   several times. Check that the pointer moves after each right-click.
+   With Moonlight on tvOS, check that moves for finger 0 keep arriving
+   after moving both fingers. The [ENet receive path](../vendor/tokio-enet/LOCAL_CHANGES.md)
+   restarts movement numbering after each reliable controller update.
+   Then scroll for several seconds with one finger stationary. Check that
+   the pointer stays still during scrolling and moves after both fingers
+   lift and a new one-finger stroke begins. Briefly lift and replace one
+   finger while the other continues moving. Check that scrolling resumes
+   when the remaining contact moves again.
+   When a mode change or disconnect clears the gesture, the debug log
+   summarizes contact starts, moves and releases, pointer and scroll output,
+   recovered moves, expired contacts and two-finger gestures interrupted
+   by a new contact before the second release. Repeat with staggered lifts
+   and movement of the remaining finger. Reconnect in Native, release the
+   shortcut, then hold it again for 500 ms and check for Mouse only.
+   Repeat with Options as the first input after resume, before touching
+   the pad. Verify one change per hold, then disconnect with the client
+   shortcut and verify that it does not trigger an extra change.
+   In a controller tester, press Cross first after resume. Check that Cross
+   works without Share staying down. Release Share and test a deliberate
+   Share chord. Repeat with the workaround disabled in a new session and
+   compare the virtual buttons with the original client reports.
+5. Start Desktop Mode with **Mouse only** and **Options** configured.
+   Check native contacts and clicks on a virtual DUALSHOCK 4. Hold Options
+   and verify Start reaches the application without a mode change or pulse.
+   Check pointer movement with desktop touchpad support enabled and disabled.
+   Repeat after reconnecting.
+
+### Diagnosing a stalled touchpad
+
+With debug logging enabled, reproduce the stall, drag one finger for two
+seconds, hold and release the shortcut, then disconnect. Filter the journal
+for `Touchpad` and `Remote relative motion`. The shortcut or mouse route
+must be configured for controller diagnostics.
+
+- `Touchpad controller announced` shows the retained mode and shortcut
+  availability. `Touchpad shortcut transition` shows arming, early release
+  and waiting for release. Check for `Touchpad mode changed` after 500 ms.
+- `inferred_options=true` identifies an Options press recovered from a
+  client-emulated Home press. Compare a gamepad tester with the
+  [native mapping](#playstation-options-at-connection). A neutral report
+  cannot identify a physical Share press.
+- `Touchpad input window` summarizes incoming controller reports and contacts
+  even in Native. A new report closes the window after one second. A switch
+  or disconnect closes it early. `shortcut_reports` counts reports with
+  the complete enabled shortcut down. The `*_seen` fields show whether
+  individual shortcut or Home buttons appeared before remapping, even in
+  separate reports. `moves` groups finger IDs 0, 1 and
+  all others. `unbound` counts touches received without a controller identity.
+  Shortcut transitions are logged at debug level. Contact edges require trace
+  logging. The two share a limit of 12 events per window.
+- `active` counts tracked mouse contacts on each pad. `pointer_total` and
+  `scroll_total` count generated events since the gesture state was reset.
+  In Game Mode, compare pointer output with the compositor's relative motion
+  count at disconnect. This includes other remote mice and controllers and
+  excludes sandbox devices. It measures delivery to the compositor, not
+  whether a game locked or displayed the pointer.

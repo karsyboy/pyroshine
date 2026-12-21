@@ -190,6 +190,7 @@ impl ControlLoop {
 	/// Serve what is pending, then at most one ENet event.
 	async fn pass(&mut self) -> Result<(), ControlEnded> {
 		self.adopt_current_generation().await?;
+		self.input.flush_touchpad(&self.feedback_tx).await?;
 		// Reports the previous pass's outcome.
 		publish_presence(&self.presence_tx, &self.peers, &self.browser, &mut self.presence);
 		self.send_queued_feedback().await;
@@ -209,6 +210,7 @@ impl ControlLoop {
 		// A launch/resume may have completed while servicing; never attribute an
 		// event from a replaced generation's peer to the new one.
 		self.adopt_current_generation().await?;
+		self.input.flush_touchpad(&self.feedback_tx).await?;
 		let started = match event {
 			Some(event) => self.handle_event(event).await?,
 			None => {
@@ -232,7 +234,7 @@ impl ControlLoop {
 
 	/// Wait for an ENet event, feedback, an HDR change or a new authorization.
 	///
-	/// `Host::service` takes commands off the peer's queue and numbers the reliable ones
+	/// `Host::service` takes numbered reliable commands off the peer's queue
 	/// before it awaits the socket send; dropping it there (another `select!` arm winning
 	/// while the send is blocked) would lose a numbered command and stall the client's
 	/// reliable channel. A zero timeout runs ENet's timeouts, pings, retransmits and sends
@@ -249,6 +251,9 @@ impl ControlLoop {
 		// reliable retransmits. Without an active peer there is nothing to send, and
 		// incoming UDP connections still wake `recv_from`.
 		let timeout = Duration::from_millis(if attached { 100 } else { 250 });
+		let timeout = self.input.touchpad_deadline().map_or(timeout, |deadline| {
+			timeout.min(deadline.saturating_duration_since(std::time::Instant::now()))
+		});
 		tokio::select! {
 			biased;
 			_ = self.stop.wait_shutdown_triggered() => Ok(Wake::Stop),

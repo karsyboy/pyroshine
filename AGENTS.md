@@ -91,7 +91,7 @@ Other areas:
   device permissions and releases. The Arch `pyroshine-bin` PKGBUILD lives in
   `karsyboy/pyrowave-packages`.
 - `nix/`, `flake.nix`: Nix package, development shell and service module.
-- `vendor/pixelforge/`, `vendor/pyrowave/`: generated trees with numbered
+- `vendor/pixelforge/`, `vendor/pyrowave/`, `vendor/tokio-enet/`: generated trees with numbered
   patch series (`vendor/README.md`).
 
 ## Where to look
@@ -159,11 +159,14 @@ Other areas:
   `moonshine-core`'s Pixelforge dependency stays on its pinned Git source. Do
   not reorganize this.
 - Vendor trees are generated: never edit them by hand. Change a numbered patch
-  in `vendor/pixelforge-patches/` or `vendor/pyrowave-patches/` (Granite
+  in `vendor/pixelforge-patches/`, `vendor/tokio-enet-patches/` or `vendor/pyrowave-patches/` (Granite
   changes are patches inside the PyroWave series) and run the matching
   `scripts/vendor-*.sh`. `--check` verifies the reconstruction and pins;
   `--test` runs the dependency's tests. Follow each `LOCAL_CHANGES.md` and
   `vendor/README.md`, and keep Nix in step.
+- The core crate uses the patched tokio-enet path dependency. Verify it with
+  `scripts/vendor-tokio-enet.sh --check` and `--test` using the pinned crate
+  archive in the Cargo cache. See `vendor/tokio-enet/LOCAL_CHANGES.md`.
 - For PyroWave pins, C API or build changes, follow the pinned dependency
   process in `docs/PYROWAVE.md`. Keep Rust provenance checks, `nix/pyrowave.nix`
   and the documented pins in sync; never substitute another PyroWave source or

@@ -10,6 +10,17 @@ Dependency-specific behavior and hardware acceptance checks live in each
 | Pixelforge | `pixelforge/` | `pixelforge-patches/`, `pixelforge-patches/UPSTREAM` | [Pixelforge notes](pixelforge/LOCAL_CHANGES.md) |
 | PyroWave | `pyrowave/` | `pyrowave-patches/`, `pyrowave-patches/UPSTREAM` | [PyroWave notes](pyrowave/LOCAL_CHANGES.md) |
 
+## ENet crate
+
+The [tokio-enet notes](tokio-enet/LOCAL_CHANGES.md) describe the controller
+input patch. The core crate uses an exact path dependency. Normal builds
+use the checked-in source. To regenerate it, run
+`scripts/vendor-tokio-enet.sh` with the published crate archive in Cargo's
+registry cache or set `TOKIO_ENET_ARCHIVE` to the archive path as CI does.
+The script checks the SHA-256 pin before applying the
+numbered series from `tokio-enet-patches/`. Use `--check` to compare the
+tree or `--test` to test a clean reconstruction.
+
 ## Source and patch format
 
 `UPSTREAM` records `commit <40-character SHA>` and `describe <tag or short SHA>`.
@@ -88,8 +99,8 @@ review removal of the vendor override and return to the pinned upstream source.
 ## Validation
 
 CI verifies reconstruction and pin consistency for every dependency and
-runs Pixelforge's unit tests explicitly: workspace tests do not run the unit
-tests of a path-patched dependency. Maintenance-tool regression tests run with:
+runs the Pixelforge and tokio-enet tests explicitly. Both dependencies are
+excluded from the workspace test suite. Maintenance-tool regression tests run with:
 
 ```sh
 python3 -m unittest discover -s scripts -p 'test_vendor_dependency.py'
