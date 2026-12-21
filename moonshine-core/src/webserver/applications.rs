@@ -9,7 +9,7 @@ use hyper::{
 use std::collections::HashMap;
 
 use super::Webserver;
-use super::responses::{bad_request, escape_xml};
+use super::responses::{bad_request, escape_xml, not_found_because};
 
 impl Webserver {
 	pub(super) fn app_list(&self) -> Response<Full<Bytes>> {
@@ -43,15 +43,19 @@ impl Webserver {
 		let entry = match catalog.find(application_id) {
 			Some(entry) => entry,
 			None => {
+				// A cover for an application the catalog no longer lists does not
+				// exist, like one with no art (below).
 				let message = format!("Couldn't find application with ID {application_id}.");
 				tracing::warn!("{message}");
-				return bad_request(message);
+				return not_found_because(message);
 			},
 		};
 		if entry.artwork.is_empty() {
+			// 404, as hosts answer for an app without art: Nightjar shows the title
+			// or a cover from elsewhere for it, and retries a 400 as a failed load.
 			let message = format!("No boxart defined for app '{}'.", entry.application.title);
 			tracing::debug!("{message}");
-			return bad_request(message);
+			return not_found_because(message);
 		}
 
 		// Decoding and resizing run on a blocking thread, bounded and cached

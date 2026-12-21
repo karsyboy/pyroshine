@@ -1029,6 +1029,55 @@ async fn client_link_speed_is_offered_and_validated() {
 		assert!(link(true, malformed).is_err(), "{malformed}");
 		assert_eq!(link(false, malformed), Ok(0));
 	}
+
+	// Nightjar sends its own form unasked, on every wired route of known speed.
+	assert_eq!(link(true, "a=x-ss-video[0].pyrowaveLinkMbps:2500\r\n"), Ok(2_500));
+	assert_eq!(link(false, "a=x-ss-video[0].pyrowaveLinkMbps:2500\r\n"), Ok(0));
+	assert_eq!(
+		link(
+			true,
+			"a=x-ss-pyrowave.linkMbps:2500\r\na=x-ss-video[0].pyrowaveLinkMbps:2500\r\n"
+		),
+		Ok(2_500)
+	);
+	assert!(
+		link(
+			true,
+			"a=x-ss-pyrowave.linkMbps:2500\r\na=x-ss-video[0].pyrowaveLinkMbps:1000\r\n"
+		)
+		.is_err()
+	);
+	// An unasked value the offer could not have produced is ignored, not refused.
+	for ignored in [
+		"a=x-ss-video[0].pyrowaveLinkMbps:0\r\n",
+		"a=x-ss-video[0].pyrowaveLinkMbps:fast\r\n",
+		"a=x-ss-video[0].pyrowaveLinkMbps\r\n",
+		"a=x-ss-video[0].pyrowaveLinkMbps:1000\r\na=x-ss-video[0].pyrowaveLinkMbps:1000\r\n",
+	] {
+		assert_eq!(link(true, ignored), Ok(0), "{ignored}");
+	}
+	assert_eq!(
+		link(
+			true,
+			"a=x-ss-pyrowave.linkMbps:1000\r\na=x-ss-video[0].pyrowaveLinkMbps:fast\r\n"
+		),
+		Ok(1_000)
+	);
+	// A wireless route keeps bitrate pacing whatever speed is reported.
+	for wireless in [
+		"a=x-rl-video[0].clientWireless:1\r\na=x-ss-video[0].pyrowaveLinkMbps:2500\r\n",
+		"a=x-rl-video[0].clientWireless:1\r\na=x-ss-pyrowave.linkMbps:2500\r\n",
+		"a=x-rl-video[0].clientWireless\r\na=x-ss-pyrowave.linkMbps:2500\r\n",
+	] {
+		assert_eq!(link(true, wireless), Ok(0), "{wireless}");
+	}
+	assert_eq!(
+		link(
+			true,
+			"a=x-rl-video[0].clientWireless:0\r\na=x-ss-video[0].pyrowaveLinkMbps:2500\r\n"
+		),
+		Ok(2_500)
+	);
 	shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 }
 

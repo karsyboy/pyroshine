@@ -1523,6 +1523,8 @@ async fn serverinfo_advertises_integration_versions() {
 		xml_value(&body, "PyroshineConditionalCancel"),
 		CONDITIONAL_CANCEL_VERSION.to_string()
 	);
+	// Nightjar sends controller identities only to a host that lists this.
+	assert_eq!(xml_value(&body, "ControllerIdentityVersion"), "1");
 	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
 }
 
@@ -1838,4 +1840,34 @@ async fn serverinfo_describes_the_frame_limiter() {
 		.shutdown
 		.trigger_shutdown(ShutdownReason::AppQuit)
 		.unwrap();
+}
+
+/// Box art for an application without any, or for an id the catalog does not
+/// list, is a 404, which clients read as "no cover" (Nightjar retries anything
+/// else as a failed load). A request it cannot read stays a 400.
+#[tokio::test]
+async fn missing_box_art_is_not_found_and_a_malformed_request_is_bad() {
+	use crate::app_scanner::{Library, legacy_id};
+	use crate::session::application::ApplicationConfig;
+	let mut fixture = fixture(true, WebLimits::default());
+	fixture.server.library = Library::fixed(&[ApplicationConfig {
+		title: "Plain".into(),
+		command: vec!["/usr/bin/true".into()],
+		..Default::default()
+	}]);
+	let server = &fixture.server;
+	let asset = |appid: Option<String>| {
+		let mut params = HashMap::from([
+			("AssetType".to_string(), "2".to_string()),
+			("AssetIdx".to_string(), "0".to_string()),
+		]);
+		if let Some(appid) = appid {
+			params.insert("appid".to_string(), appid);
+		}
+		server.app_asset(params)
+	};
+	assert_eq!(asset(Some(legacy_id("Plain").to_string())).await.status(), 404);
+	assert_eq!(asset(Some(legacy_id("Missing").to_string())).await.status(), 404);
+	assert_eq!(asset(Some("cover".to_string())).await.status(), 400);
+	assert_eq!(asset(None).await.status(), 400);
 }

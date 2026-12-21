@@ -6,12 +6,13 @@ use aes_gcm::{
 };
 
 use super::plan::{
-	MAX_DATA_SHARDS_WITHOUT_FEC, PacketLayout, block_fec_parameters, packet_layout, receiver_parity_shards,
+	MAX_DATA_SHARDS_WITHOUT_FEC, PacketLayout, block_fec_parameters, critical_layout, packet_layout,
+	receiver_parity_shards,
 };
 use super::wire::VIDEO_FRAME_HEADER_SIZE;
 use super::*;
 use crate::session::keys::ActiveKeys;
-use crate::session::stream::video::pyrowave_protocol::{PyroWaveDialect, record_boundaries};
+use crate::session::stream::video::pyrowave_protocol::{PyroWaveDialect, record_critical_end};
 use crate::session::stream::video::transport::fec_pool::fec_thread_pool;
 use fec_rs::ReedSolomon;
 
@@ -99,9 +100,19 @@ impl TestPacketizer {
 		}
 		let packetizer = &mut self.packetizer;
 		packetizer.encryption.refresh()?;
-		let plan = FramePlan::new(frame, data.len(), packetizer.fec_layout, &mut packetizer.warnings)?;
-		let mut starts = vec![false; plan.data_shards];
-		let critical = record_boundaries(data, plan.payload_size, &mut starts).map_err(|()| PacketizeError::Records)?;
+		let payload_size = packet_size - NV_VIDEO_PACKET_SIZE;
+		let mut starts = vec![false; (VIDEO_FRAME_HEADER_SIZE + data.len()).div_ceil(payload_size)];
+		let critical_bytes =
+			record_critical_end(data, payload_size, &mut starts).map_err(|()| PacketizeError::Records)?;
+		let critical = u16::try_from((VIDEO_FRAME_HEADER_SIZE + critical_bytes).div_ceil(payload_size))
+			.map_err(|_| PacketizeError::Records)?;
+		let plan = FramePlan::new(
+			frame,
+			data.len(),
+			packetizer.fec_layout,
+			Some(critical_bytes),
+			&mut packetizer.warnings,
+		)?;
 		let encrypt = packetizer.encryption.is_enabled();
 		let mut prepared = PreparedFrame::write(plan, encrypt, &packetizer.shard_pool, sequence, |plan, writer| {
 			writer.write_slice(&plan.header);
@@ -723,6 +734,109 @@ fn extended_fec_frame_matches_the_client_fixture() {
 	);
 }
 
+/// A flat 128×128 record frame (its first 12 blocks are the coarse bands):
+/// `coarse` records of 16 words, then `detail` records of 64 words.
+fn record_frame(coarse: u32, detail: u32) -> Vec<u8> {
+	let mut frame = (0x80000000u32 | 127 | (127 << 14)).to_le_bytes().to_vec();
+	frame.extend_from_slice(&(coarse + detail).to_le_bytes());
+	for block in 0..coarse + detail {
+		let words: u32 = if block < coarse { 16 } else { 64 };
+		frame.extend_from_slice(&(words << 16).to_le_bytes());
+		frame.extend_from_slice(&(block << 8).to_le_bytes());
+		frame.extend((8..words * 4).map(|i| (i * 7 + block * 13) as u8));
+	}
+	frame
+}
+
+/// Each block's data shards and wire percentage, from the first shard of each block.
+fn block_shapes(batch: &ShardBatch) -> Vec<(usize, u8)> {
+	let shards: Vec<&[u8]> = batch.as_bytes().chunks_exact(batch.shard_size()).collect();
+	let (mut index, mut shapes) = (0, Vec::new());
+	while index < shards.len() {
+		let nv = &shards[index][NV_PACKET_OFFSET..];
+		let fec_info = u32::from_le_bytes(nv[12..16].try_into().unwrap());
+		let (data, percentage) = (((fec_info >> 22) & 0x3ff) as usize, ((fec_info >> 4) & 0xff) as u8);
+		shapes.push((data, percentage));
+		index += data + receiver_parity_shards(data, percentage);
+	}
+	shapes
+}
+
+#[test]
+fn record_frames_beyond_uniform_fec_keep_parity_on_the_critical_prefix() {
+	// 80-byte packets carry 64 bytes: the prefix (both 8-byte headers and 12
+	// coarse records of 64 bytes) needs 13 shards, the frame 1093, more than
+	// four uniform blocks protect at any percentage.
+	let frame = record_frame(12, 270);
+	let mut p = packetizer();
+	p.set_pyrowave_dialect(Some(PyroWaveDialect::RecordFramed));
+	let batch = p.pack(&frame, FrameType::Key, 80, 0, 20, 1, &mut 0, 0, 0).unwrap();
+	assert_eq!(batch.data_shards(), 1093);
+	assert_eq!(block_shapes(&batch), vec![(13, 20), (540, 0), (540, 0)]);
+	assert_eq!(batch.parity_shards(), 3);
+	assert_eq!(batch.fec_percentage(), 0, "the frame as a whole is not protected");
+	let first = &batch.as_bytes()[..batch.shard_size()];
+	assert_eq!(
+		u16::from_le_bytes(first[PAYLOAD_OFFSET + 6..PAYLOAD_OFFSET + 8].try_into().unwrap()),
+		13,
+		"the critical packet count names exactly the protected block"
+	);
+	let check = |rebuilt: Vec<u8>| assert_eq!(&rebuilt[8..8 + frame.len()], &frame[..]);
+	check(recover_extended_frame(&batch, |_, _| false).unwrap());
+	// Up to the parity count of the prefix is recovered, data and parity alike.
+	check(recover_extended_frame(&batch, |block, i| block == 0 && [0, 7, 14].contains(&i)).unwrap());
+	assert!(recover_extended_frame(&batch, |block, i| block == 0 && i < 4).is_err());
+	// Detail has no parity: its loss is the client's partial frame, not recovery.
+	assert!(recover_extended_frame(&batch, |block, i| block == 1 && i == 0).is_err());
+}
+
+#[test]
+fn record_frames_that_fit_uniform_fec_keep_it_on_every_block() {
+	let frame = record_frame(12, 150);
+	let mut p = packetizer();
+	p.set_pyrowave_dialect(Some(PyroWaveDialect::RecordFramed));
+	let batch = p.pack(&frame, FrameType::Key, 80, 0, 20, 1, &mut 0, 0, 0).unwrap();
+	assert_eq!(batch.fec_percentage(), 20);
+	assert!(block_shapes(&batch).iter().all(|&(_, percentage)| percentage == 20));
+}
+
+#[test]
+fn only_record_frames_protect_a_critical_prefix() {
+	// The same bytes outside record framing have no prefix to protect.
+	let frame = record_frame(12, 270);
+	for dialect in [None, Some(PyroWaveDialect::NativeWireV1)] {
+		let mut p = packetizer();
+		p.set_pyrowave_dialect(dialect);
+		let batch = p.pack(&frame, FrameType::Key, 80, 0, 20, 1, &mut 0, 0, 0).unwrap();
+		assert_eq!(batch.parity_shards(), 0, "{dialect:?}");
+	}
+}
+
+#[test]
+fn critical_layout_limits() {
+	// Three detail blocks of 1023 shards at most.
+	let at_limit = critical_layout(13 + 3 * MAX_DATA_SHARDS_WITHOUT_FEC, 13, 20, 0, 4).unwrap();
+	assert_eq!(at_limit.count, 4);
+	assert!(
+		at_limit.blocks[1..4]
+			.iter()
+			.all(|block| block.data == MAX_DATA_SHARDS_WITHOUT_FEC)
+	);
+	assert!(critical_layout(14 + 3 * MAX_DATA_SHARDS_WITHOUT_FEC, 13, 20, 0, 4).is_none());
+	// A prefix one Reed-Solomon block cannot protect keeps whatever parity fits.
+	let large = critical_layout(2000, 250, 20, 0, 4).unwrap().blocks[0];
+	assert_eq!((large.data, large.parity, large.percentage), (250, 5, 2));
+	assert!(critical_layout(2000, 255, 20, 0, 4).is_none());
+	// The client's minimum raises the prefix's parity.
+	let minimum = critical_layout(1100, 4, 20, 2, 4).unwrap().blocks[0];
+	assert_eq!(minimum.parity, 2);
+	assert_eq!(receiver_parity_shards(4, minimum.percentage), 2);
+	// Nothing to protect, or no detail after the prefix.
+	assert!(critical_layout(1100, 0, 20, 0, 4).is_none());
+	assert!(critical_layout(1100, 1100, 20, 0, 4).is_none());
+	assert!(critical_layout(1100, 13, 0, 0, 4).is_none());
+}
+
 #[test]
 fn zero_percentage_and_zero_minimum_disable_fec() {
 	let layout = packet_layout(100, 0, 0, 4).unwrap();
@@ -1172,6 +1286,86 @@ fn prepare_pyrowave_mapped_matches_packetize_byte_for_byte() {
 		let actual = mapped_p.finish_prepared(prepared).unwrap();
 		assert_eq!(mapped_seq, ref_seq);
 		assert_eq!(actual.as_bytes(), expected.as_bytes());
+	}
+}
+
+#[test]
+fn mapped_record_frames_find_the_critical_prefix_from_metadata() {
+	use crate::session::stream::video::format::ChromaFormat;
+	use crate::session::stream::video::pyrowave::{MappedPyroWaveFrame, RawBitstreamPacket};
+
+	// 128×128: blocks 0..12 are coarse. Scattered blocks with gaps and an
+	// empty coarse block, too large for any protected uniform layout.
+	let (mut bitstream, mut meta) = (vec![0xaa; 16], Vec::new());
+	for block in 0..282u32 {
+		let words = match block {
+			5 => 0,
+			0..12 => 16,
+			_ => 64,
+		};
+		if words == 0 {
+			meta.push(RawBitstreamPacket {
+				offset_u32: (bitstream.len() / 4) as u32,
+				num_words: 0,
+			});
+			continue;
+		}
+		bitstream.resize(bitstream.len() + (block as usize % 3 + 1) * 4, 0x55);
+		let offset_u32 = (bitstream.len() / 4) as u32;
+		bitstream.extend_from_slice(&((words << 16) | (2u32 << 28)).to_le_bytes());
+		bitstream.extend_from_slice(&(block << 8).to_le_bytes());
+		bitstream.extend((8..words * 4).map(|i| (i * 7 + block * 13) as u8));
+		meta.push(RawBitstreamPacket {
+			offset_u32,
+			num_words: words,
+		});
+	}
+	let mapped = MappedPyroWaveFrame::from_raw(
+		FrameShape {
+			width: 128,
+			height: 128,
+			chroma: ChromaFormat::Yuv420,
+			hdr: false,
+			narrow_range: false,
+		},
+		&meta,
+		&bitstream,
+		EncodeTimes::default(),
+	)
+	.unwrap();
+	let flat = mapped.to_vec();
+	for encrypt in [false, true] {
+		let mut reference = packetizer_with(encrypt);
+		reference.set_pyrowave_dialect(Some(PyroWaveDialect::RecordFramed));
+		let expected = reference
+			.pack(&flat, FrameType::Key, 80, 0, 20, 3, &mut 0, 9000, 1)
+			.unwrap();
+		let mut mapped_p = packetizer_with(encrypt);
+		let pool = mapped_p.shard_pool();
+		let prepared = prepare_pyrowave_mapped(
+			&mapped,
+			PyroWaveFraming {
+				dialect: Some(PyroWaveDialect::RecordFramed),
+				fec_layout: FecBlockLayout::GameStream,
+				encrypt,
+			},
+			info(FrameType::Key, 80, 0, 20, 3, 9000, 1),
+			&pool,
+			&mut 0,
+			&mut FecWarnings::default(),
+		)
+		.unwrap();
+		let actual = mapped_p.finish_prepared(prepared).unwrap();
+		assert_eq!(actual.as_bytes(), expected.as_bytes(), "encrypt={encrypt}");
+		if !encrypt {
+			// 8 + 8 + 11 coarse records of 64 bytes: 12 shards of 64 bytes.
+			assert_eq!(block_shapes(&actual)[0], (12, 20));
+			assert!(
+				block_shapes(&actual)[1..]
+					.iter()
+					.all(|&(_, percentage)| percentage == 0)
+			);
+		}
 	}
 }
 

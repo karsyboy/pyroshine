@@ -25,10 +25,25 @@ pub(crate) fn prepare_pyrowave_mapped(
 	sequence_number: &mut u32,
 	warnings: &mut FecWarnings,
 ) -> Result<PreparedFrame, PacketizeError> {
-	let plan = FramePlan::new(frame, mapped.total_bytes(), framing.fec_layout, warnings)?;
 	if framing.dialect == Some(PyroWaveDialect::RecordFramed) {
-		return prepare_records(mapped, plan, framing.encrypt, shard_pool, sequence_number);
+		let critical_bytes = critical_prefix_bytes(mapped)?;
+		let plan = FramePlan::new(
+			frame,
+			mapped.total_bytes(),
+			framing.fec_layout,
+			Some(critical_bytes),
+			warnings,
+		)?;
+		return prepare_records(
+			mapped,
+			plan,
+			critical_bytes,
+			framing.encrypt,
+			shard_pool,
+			sequence_number,
+		);
 	}
+	let plan = FramePlan::new(frame, mapped.total_bytes(), framing.fec_layout, None, warnings)?;
 	let contiguous = mapped
 		.contiguous_payload()
 		.filter(|_| framing.dialect == Some(PyroWaveDialect::NativeWireV1));
@@ -50,11 +65,31 @@ pub(crate) fn prepare_pyrowave_mapped(
 	})
 }
 
+/// The bytes of a record frame's critical prefix: the sequence header and the
+/// coarse-band records. PyroWave's metadata is indexed by block number
+/// (`Encoder::Impl::validate_bitstream` checks it), and the coarse bands are
+/// the lowest block numbers, so this reads only the metadata, before the plan
+/// is made. [`prepare_records`] checks it against the records it writes.
+fn critical_prefix_bytes(mapped: &MappedPyroWaveFrame<'_>) -> Result<usize, PacketizeError> {
+	if mapped.header().len() < 8 {
+		return Err(PacketizeError::Records);
+	}
+	let coarse = coarse_blocks(mapped.header())?;
+	let meta = mapped.meta();
+	Ok(8 + meta[..coarse.min(meta.len())]
+		.iter()
+		.map(|packet| packet.num_words as usize * 4)
+		.sum::<usize>())
+}
+
 /// Frames for Nonary's and Nightjar's record dialect: shards that start at a
 /// record are flagged, and the first shard says how many the coarse bands need.
+/// `planned_critical_bytes` is the prefix the plan protects; a frame whose
+/// records disagree is refused rather than sent with parity on the wrong data.
 fn prepare_records(
 	mapped: &MappedPyroWaveFrame<'_>,
 	plan: FramePlan,
+	planned_critical_bytes: usize,
 	encrypt: bool,
 	shard_pool: &ShardBufferPool,
 	sequence_number: &mut u32,
@@ -95,6 +130,9 @@ fn prepare_records(
 		}
 		Ok(())
 	})?;
+	if critical_end != planned_critical_bytes {
+		return Err(PacketizeError::Records);
+	}
 	let critical_packets = (VIDEO_FRAME_HEADER_SIZE + critical_end).div_ceil(prepared.plan.payload_size);
 	let critical_packets = u16::try_from(critical_packets).map_err(|_| PacketizeError::Records)?;
 	prepared.first_shard()[PAYLOAD_OFFSET + 6..PAYLOAD_OFFSET + 8].copy_from_slice(&critical_packets.to_le_bytes());

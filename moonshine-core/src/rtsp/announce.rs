@@ -14,8 +14,8 @@ use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::VideoStreamContext;
 use crate::session::stream::video::pyrowave_protocol::{
-	BITSTREAM_ID, FEC_BLOCKS_ATTRIBUTE, FecBlockLayout, LINK_MBPS_ATTRIBUTE, PyroWaveDialect,
-	record_client_follows_hdr_mode,
+	BITSTREAM_ID, CLIENT_WIRELESS_ATTRIBUTE, FEC_BLOCKS_ATTRIBUTE, FecBlockLayout, LINK_MBPS_ATTRIBUTE,
+	PyroWaveDialect, RECORD_LINK_MBPS_ATTRIBUTE, record_client_follows_hdr_mode,
 };
 use crate::session::stream::video::transport::link_budget;
 use crate::session::stream::video::{
@@ -543,22 +543,45 @@ pub(super) fn negotiated_pyrowave_dialect(
 	.map(Some)
 }
 
-/// The wired link speed a PyroWave client reported for its end (see
-/// [`LINK_MBPS_ATTRIBUTE`]); 0 when it reported none. Only a value DESCRIBE
-/// could have asked for is accepted: a positive Mb/s no faster than
-/// 1 Tb/s, once.
+/// The wired link speed a PyroWave client reported for its end; 0 when it
+/// reported none.
+///
+/// [`LINK_MBPS_ATTRIBUTE`] answers DESCRIBE's offer, so only a value the offer
+/// could ask for is accepted: a positive Mb/s no faster than 1 Tb/s, once.
+/// Nightjar sends [`RECORD_LINK_MBPS_ATTRIBUTE`] unasked, so a value outside
+/// that range is ignored rather than refused. Both forms must agree, and a
+/// client that says its route is wireless ([`CLIENT_WIRELESS_ATTRIBUTE`]) gets
+/// none: an access point cannot take a burst at a wired link's speed.
 pub(super) fn negotiated_client_link_mbps(pyrowave: bool, session: &sdp_types::Session) -> Result<u64, &'static str> {
 	if !pyrowave {
 		return Ok(0);
 	}
-	match unique_sdp_attribute(session, LINK_MBPS_ATTRIBUTE)? {
-		None => Ok(0),
-		Some(value) => value
-			.parse::<u64>()
-			.ok()
-			.filter(|mbps| (1..=1_000_000).contains(mbps))
-			.ok_or("Invalid client link speed"),
+	let valid = |value: &str| value.parse::<u64>().ok().filter(|mbps| (1..=1_000_000).contains(mbps));
+	let answered = match unique_sdp_attribute(session, LINK_MBPS_ATTRIBUTE)? {
+		None => None,
+		Some(value) => Some(valid(value).ok_or("Invalid client link speed")?),
+	};
+	let unasked = match unique_sdp_attribute(session, RECORD_LINK_MBPS_ATTRIBUTE) {
+		Ok(Some(value)) => valid(value).or_else(|| {
+			tracing::warn!(value, "Ignoring the client's invalid {RECORD_LINK_MBPS_ATTRIBUTE}");
+			None
+		}),
+		Ok(None) => None,
+		Err(_) => {
+			tracing::warn!("Ignoring the client's empty or repeated {RECORD_LINK_MBPS_ATTRIBUTE}");
+			None
+		},
+	};
+	let mbps = match (answered, unasked) {
+		(Some(a), Some(b)) if a != b => return Err("Contradictory client link speeds"),
+		(answered, unasked) => answered.or(unasked).unwrap_or(0),
+	};
+	let wireless = unique_sdp_attribute(session, CLIENT_WIRELESS_ATTRIBUTE).unwrap_or(Some("1")) == Some("1");
+	if wireless && mbps != 0 {
+		tracing::warn!(mbps, "The client reports a wireless route; ignoring its link speed");
+		return Ok(0);
 	}
+	Ok(mbps)
 }
 
 /// The FEC block layout a PyroWave client echoed (see [`FecBlockLayout`]).

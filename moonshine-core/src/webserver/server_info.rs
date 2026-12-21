@@ -72,6 +72,12 @@ impl Webserver {
 		// Earlier builds ignored the parameter and stopped any game, so clients
 		// must see this before relying on the check.
 		info.add("PyroshineConditionalCancel", CONDITIONAL_CANCEL_VERSION);
+		// Nightjar then names each controller's USB identity before its arrival,
+		// from which the native virtual models are chosen.
+		info.add(
+			"ControllerIdentityVersion",
+			crate::session::stream::control::input::gamepad::ControllerIdentity::VERSION,
+		);
 		info.add("SupportedDisplayMode", "");
 		info.add("PairStatus", u8::from(paired));
 		info.add("currentgame", session.as_ref().map_or(0, |s| s.application_id));

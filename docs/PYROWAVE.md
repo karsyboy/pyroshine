@@ -132,6 +132,8 @@ A compatible client selects the following ANNOUNCE SDP attributes:
 | `x-ss-pyrowave.version` | `1` |
 | `x-ss-pyrowave.fecBlocks` | `16`: the extended FEC block layout, only when DESCRIBE offered it (see [FEC policy](#fec-policy)) |
 | `x-ss-pyrowave.linkMbps` | `1`–`1000000`: the client's wired Ethernet speed in Mb/s, only when DESCRIBE offered it (`x-ss-pyrowave.linkMbps:1`) and the client's route to the host is wired; omitted otherwise (see [transport pacing](#transport-pacing-and-diagnostics)) |
+| `x-ss-video[0].pyrowaveLinkMbps` | Nightjar's form of the same speed, sent unasked on a wired route of known speed. A value outside `1`–`1000000`, or a repeat, is ignored; one that differs from `x-ss-pyrowave.linkMbps` is rejected |
+| `x-rl-video[0].clientWireless` | `1` (Nightjar): the client's route is wireless, so neither link speed is used. An empty or repeated attribute counts as wireless |
 
 Wire v1 uses an 8-bit intermediate for SDR and a 10-bit intermediate for HDR10.
 An HDR10 stream to Nightjar encodes SDR content as 10-bit SDR (sRGB transfer,
@@ -207,7 +209,9 @@ bitrate window; at 500 Mb/s on 2.5 GbE that is about 1.4 ms. The 80% leaves the
 switch ports a frame crosses room for other traffic. In the default `auto`
 mode, link pacing needs both ends' speeds: the host's own route
 (`link_budget.rs`) and the client's `x-ss-pyrowave.linkMbps`, which Pyrolight
-sends only for a wired route. A Wi-Fi, VPN or other client keeps bitrate
+sends only for a wired route, or Nightjar's unasked
+`x-ss-video[0].pyrowaveLinkMbps`. A client that reports
+`x-rl-video[0].clientWireless:1`, and a Wi-Fi, VPN or other client, keeps bitrate
 pacing, because an access point or slower hop downstream would drop or queue
 the burst. `link` also uses link pacing when only one end is known; `bitrate`
 never does. ANNOUNCE logs the resolved mode and burst rate.
@@ -332,6 +336,26 @@ protected layout is representable. Such frames are logged (rate-limited) with
 the requested and effective percentage, and the pipeline summary reports the
 effective parity percentage and the number of frames that carried less than
 requested.
+
+A record-framed frame with no protected uniform layout keeps parity on its
+critical prefix instead, the layout Nightjar, Vibepollo and Rubylight use:
+
+- **Block 0** holds exactly the prefix's shards (the sequence header and the
+  coarse-band records, whose count the first shard carries) with the highest
+  representable parity at or below the requested percentage.
+- **Up to three detail blocks** of at most 1023 data shards follow, without
+  parity. When four uniform blocks cannot carry even 1%, three detail blocks
+  cannot carry any parity either.
+
+These clients decode a frame whose prefix arrived even with detail packets
+missing, so a lost detail packet costs detail instead of the frame. At
+1392-byte packets this applies from about 1,020 data shards per frame: 560 Mb/s
+at 60 FPS loses 20% uniform parity, and 670 Mb/s any. The prefix is found from
+PyroWave's per-block metadata, which is indexed by block number, before the
+frame is planned. A frame whose records disagree with that prefix is refused.
+The log line names the prefix's data and parity shards, and the pipeline
+summary counts such frames as reduced. Native wire-v1 needs complete frames,
+so it keeps the uniform rules above.
 
 Sender parity uses the same rule as Moonlight's receiver:
 `ceil(data_shards * fec_percentage / 100)`. The emitted integer percentage is

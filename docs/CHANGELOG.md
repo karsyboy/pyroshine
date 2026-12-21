@@ -14,6 +14,19 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Added
+
+- **Nightjar gets native controller models.** Pyroshine now accepts the controller identity Nightjar sends before each controller connects, and picks the matching virtual pad from it: Xbox Elite, classic Steam Controller, Steam Deck, the 2026 Steam Controller and DualSense Edge, as Pyrolight already gets. `emulation` settings other than `auto` still win. See [native controllers](NATIVE_CONTROLLERS.md#client-identification).
+
+### Changed
+
+- **Nightjar's wired link speed paces PyroWave.** On a wired network, Nightjar's frames are now sent at the link's burst share instead of being spread across the bitrate window, as Pyrolight's already are. A client that reports a wireless route keeps bitrate pacing. See [transport pacing](PYROWAVE.md#transport-pacing-and-diagnostics).
+
+### Fixed
+
+- **Nightjar's high-bitrate PyroWave frames keep FEC.** A record-framed PyroWave frame too large for any protected four-block layout (from about 560 Mb/s at 60 FPS) was sent without parity. Its critical prefix, which a client needs to show the frame at all, now keeps the requested parity, as Nightjar expects; a lost detail packet then costs detail instead of the frame. See [FEC policy](PYROWAVE.md#fec-policy).
+- **Nightjar no longer retries box art for apps that have none.** `/appasset` answered 400 for an app without artwork and for an unknown app, which Nightjar retried about every 30 seconds and never replaced with its own covers. Both now answer 404.
+
 ## [v0.25.1] - 2026-12-17
 
 ### Added

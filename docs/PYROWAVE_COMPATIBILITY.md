@@ -54,7 +54,10 @@ from packets.
 
 Either dialect may also answer `x-ss-pyrowave.linkMbps:<Mb/s>` with the speed of
 its own wired Ethernet route to the host; Pyrolight does when the host offers
-it and the route is wired, and sends nothing on Wi-Fi. The value bounds the
+it and the route is wired, and sends nothing on Wi-Fi. Nightjar sends the same
+speed unasked as `x-ss-video[0].pyrowaveLinkMbps`, and
+`x-rl-video[0].clientWireless:1` on a wireless route, which keeps bitrate
+pacing (see [transport pacing](PYROWAVE.md#transport-pacing-and-diagnostics)). The value bounds the
 bitrate and FEC and enables link pacing (see
 [transport pacing](PYROWAVE.md#transport-pacing-and-diagnostics)). A client that
 sends nothing keeps bitrate pacing; a malformed or repeated value is rejected.
@@ -72,7 +75,10 @@ prefix. Short-header bytes 6–7 carry its leading packet count, and NV extraFla
 bit `0x80` marks shards that actually begin records. Straddling records are valid;
 the host introduces no padding or extra GPU copies. Metadata precedes existing
 FEC generation and encryption. The configured native FEC policy is reused;
-compatibility does not add parity on a healthy network.
+compatibility does not add parity on a healthy network. A frame too large for
+any protected uniform layout keeps that policy's parity on its critical prefix
+alone, in a block of its own, and sends the detail without parity (see
+[FEC policy](PYROWAVE.md#fec-policy)).
 
 The receiving compatibility adapter strips validated optional padding, excludes
 lost records, and admits partial frames only with an intact critical prefix.

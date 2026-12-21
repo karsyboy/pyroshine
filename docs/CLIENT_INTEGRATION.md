@@ -238,6 +238,21 @@ The features it unlocks, all served here:
   one without a client certificate, is unchanged and reports the running
   session.
 
+## Nightjar extensions
+
+Nightjar enables these from fields that Rubylight defines. Pyroshine serves
+them as follows:
+
+| Element | Pyroshine |
+| --- | --- |
+| `<ControllerIdentityVersion>1` in `/serverinfo` | Nightjar then sends each controller's USB identity before its arrival, which selects the native virtual model (see [client identification](NATIVE_CONTROLLERS.md#client-identification)) |
+| `x-ss-video[0].pyrowaveLinkMbps`, `x-rl-video[0].clientWireless` in ANNOUNCE | The client's wired link speed for PyroWave pacing, or its wireless route (see [transport pacing](PYROWAVE.md#transport-pacing-and-diagnostics)) |
+| Box art | `/appasset` answers 404 for an application without artwork or an unknown application, which Nightjar reads as "no cover" and fills from its own sources. A malformed request answers 400 |
+
+Record-framed PyroWave frames too large for uniform FEC keep parity on their
+critical prefix, the layout Nightjar's receiver expects (see
+[FEC policy](PYROWAVE.md#fec-policy)).
+
 ## Validation
 
 Automated:

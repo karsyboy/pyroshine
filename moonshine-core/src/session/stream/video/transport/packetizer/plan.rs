@@ -46,10 +46,16 @@ pub(super) struct FramePlan {
 }
 
 impl FramePlan {
+	/// `critical_bytes`, for a PyroWave record frame, is the length of its
+	/// critical prefix after the video frame header: the sequence header and
+	/// the coarse-band records, which decode without the detail after them.
+	/// A frame too large for any protected uniform layout then keeps parity
+	/// on that prefix (see [`critical_layout`]).
 	pub(super) fn new(
 		frame: FrameInfo,
 		encoded_bytes: usize,
 		fec_layout: FecBlockLayout,
+		critical_bytes: Option<usize>,
 		warnings: &mut FecWarnings,
 	) -> Result<Self, PacketizeError> {
 		let payload_size = frame
@@ -67,7 +73,36 @@ impl FramePlan {
 			minimum_parity,
 			fec_layout.max_blocks(),
 		)?;
-		warnings.check(&frame, data_shards, &layout, fec_layout);
+		let critical = critical_bytes.filter(|_| layout.disable_fec).and_then(|critical| {
+			let critical_shards = (VIDEO_FRAME_HEADER_SIZE + critical).div_ceil(payload_size);
+			critical_layout(
+				data_shards,
+				critical_shards,
+				frame.fec_percentage,
+				minimum_parity,
+				fec_layout.max_blocks(),
+			)
+		});
+		warnings.check(&frame, data_shards, &layout, critical.as_ref(), fec_layout);
+
+		if let Some(critical) = critical {
+			return Ok(Self {
+				frame,
+				header: video_frame_header(frame.frame_type, frame.processing_latency, last_payload_len as u32),
+				encoded_bytes,
+				payload_size,
+				data_shards,
+				shards: critical.blocks[..critical.count]
+					.iter()
+					.map(|block| block.shard_count())
+					.sum(),
+				// The frame as a whole is not protected at the requested level.
+				fec_percentage: 0,
+				fec_layout,
+				blocks: critical.blocks,
+				block_count: critical.count,
+			});
+		}
 
 		let mut blocks = [FecBlock::default(); FecBlockLayout::Extended.max_blocks()];
 		let mut shards = 0;
@@ -118,13 +153,31 @@ pub(crate) struct FecWarnings {
 }
 
 impl FecWarnings {
-	fn check(&mut self, frame: &FrameInfo, data_shards: usize, layout: &PacketLayout, blocks: FecBlockLayout) {
+	fn check(
+		&mut self,
+		frame: &FrameInfo,
+		data_shards: usize,
+		layout: &PacketLayout,
+		critical: Option<&CriticalLayout>,
+		blocks: FecBlockLayout,
+	) {
 		let reduced = layout.fec_percentage < frame.fec_percentage;
 		let unprotected = layout.disable_fec && frame.minimum_fec_packets > 0;
 		if !(reduced || unprotected) || self.last.is_some_and(|last| last.elapsed() < Duration::from_secs(5)) {
 			return;
 		}
-		if layout.disable_fec {
+		if let Some(critical) = critical {
+			let block = critical.blocks[0];
+			tracing::warn!(
+				data_shards,
+				critical_data_shards = block.data,
+				critical_parity_shards = block.parity,
+				critical_fec_percentage = block.percentage,
+				requested_fec_percentage = frame.fec_percentage,
+				blocks = critical.count,
+				"No protected uniform video FEC layout is representable; protecting only the PyroWave critical prefix"
+			);
+		} else if layout.disable_fec {
 			tracing::warn!(
 				data_shards,
 				requested_fec_percentage = frame.fec_percentage,
@@ -164,6 +217,61 @@ pub(super) struct PacketLayout {
 	pub(super) data_shards_per_block: usize,
 	pub(super) fec_percentage: u8,
 	pub(super) disable_fec: bool,
+}
+
+/// The blocks of a record frame whose critical prefix alone is protected.
+pub(super) struct CriticalLayout {
+	pub(super) blocks: [FecBlock; FecBlockLayout::Extended.max_blocks()],
+	pub(super) count: usize,
+}
+
+/// The layout Nonary-derived record clients expect for a frame no protected
+/// uniform layout fits, as Vibepollo and Rubylight send it. The first block
+/// holds exactly the critical prefix, its first `critical_shards` data shards,
+/// with the highest parity at or below the requested percentage that still
+/// fits one Reed-Solomon block. The detail after it travels in up to
+/// `max_blocks - 1` blocks without parity. Those clients decode a frame whose
+/// prefix arrived even when detail packets are lost, so losing detail costs
+/// detail, not the frame.
+///
+/// When uniform protection fails, no detail parity can fit either: four
+/// uniform blocks already failed at 1%, so three detail blocks cannot carry
+/// the larger rest. `None` when the prefix cannot carry parity or the detail
+/// needs more blocks than remain; the caller then keeps the unprotected
+/// uniform layout.
+pub(super) fn critical_layout(
+	data_shards: usize,
+	critical_shards: usize,
+	requested_fec_percentage: u8,
+	minimum_parity_shards: usize,
+	max_blocks: usize,
+) -> Option<CriticalLayout> {
+	if critical_shards == 0 || critical_shards >= data_shards || max_blocks < 2 {
+		return None;
+	}
+	let (percentage, parity) = (0..=requested_fec_percentage)
+		.rev()
+		.filter_map(|percentage| block_fec_parameters(critical_shards, percentage, minimum_parity_shards))
+		.find(|(_, parity)| *parity > 0)?;
+	let detail = data_shards - critical_shards;
+	let detail_blocks = detail.div_ceil(MAX_DATA_SHARDS_WITHOUT_FEC);
+	if 1 + detail_blocks > max_blocks {
+		return None;
+	}
+	let per_block = detail.div_ceil(detail_blocks);
+	let mut blocks = [FecBlock::default(); FecBlockLayout::Extended.max_blocks()];
+	blocks[0] = FecBlock {
+		data: critical_shards,
+		parity,
+		percentage,
+	};
+	for (index, block) in blocks[1..=detail_blocks].iter_mut().enumerate() {
+		block.data = detail.saturating_sub(index * per_block).min(per_block);
+	}
+	Some(CriticalLayout {
+		blocks,
+		count: 1 + detail_blocks,
+	})
 }
 
 /// Moonlight derives parity as `ceil(data * percentage / 100)`. Keeping this

@@ -56,6 +56,12 @@ pub const FEC_BLOCKS_ATTRIBUTE: &str = "x-ss-pyrowave.fecBlocks";
 /// the host, and omits it on Wi-Fi or an unknown link.
 pub const LINK_MBPS_ATTRIBUTE: &str = "x-ss-pyrowave.linkMbps";
 pub const LINK_MBPS_OFFER: &str = "1";
+/// Nightjar's form of [`LINK_MBPS_ATTRIBUTE`] (Rubylight's
+/// `rubylight_protocol` names): sent unasked in every ANNOUNCE whose route is
+/// a known-speed wired link, never as 0.
+pub const RECORD_LINK_MBPS_ATTRIBUTE: &str = "x-ss-video[0].pyrowaveLinkMbps";
+/// Nightjar's `1` when its route to the host is wireless; absent otherwise.
+pub const CLIENT_WIRELESS_ATTRIBUTE: &str = "x-rl-video[0].clientWireless";
 
 /// How many Reed-Solomon blocks one video frame may span, and how their
 /// indices are written to `NV_VIDEO_PACKET::multiFecBlocks`.
@@ -130,6 +136,14 @@ pub fn record_client_follows_hdr_mode(
 /// partial recovery; ordinary GameStream FEC and encryption remain unchanged.
 #[cfg(test)]
 pub(crate) fn record_boundaries(frame: &[u8], payload: usize, starts: &mut [bool]) -> Result<u16, ()> {
+	let critical_end = record_critical_end(frame, payload, starts)?;
+	u16::try_from((8 + critical_end).div_ceil(payload)).map_err(|_| ())
+}
+
+/// [`record_boundaries`], returning the critical prefix in bytes (the sequence
+/// header and the coarse records) instead of packets.
+#[cfg(test)]
+pub(crate) fn record_critical_end(frame: &[u8], payload: usize, starts: &mut [bool]) -> Result<usize, ()> {
 	if frame.len() < 8 || payload < 16 {
 		return Err(());
 	}
@@ -175,7 +189,7 @@ pub(crate) fn record_boundaries(frame: &[u8], payload: usize, starts: &mut [bool
 		}
 		offset += bytes;
 	}
-	u16::try_from((header + critical_end).div_ceil(payload)).map_err(|_| ())
+	Ok(critical_end)
 }
 #[cfg(test)]
 mod tests {

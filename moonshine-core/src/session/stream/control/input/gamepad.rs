@@ -157,7 +157,60 @@ enum GamepadCapability {
 	SteamController = 0x800,
 	SteamDeck = 0x1000,
 	/// Refines `XboxElite`; Series 1 and 2 share the virtual Elite Series 2.
-	_XboxEliteSeries2 = 0x2000,
+	XboxEliteSeries2 = 0x2000,
+}
+
+/// The capability bits that name a controller model rather than a feature.
+const MODEL_CAPABILITIES: u16 = GamepadCapability::DualSenseEdge as u16
+	| GamepadCapability::XboxElite as u16
+	| GamepadCapability::SteamController as u16
+	| GamepadCapability::SteamDeck as u16
+	| GamepadCapability::XboxEliteSeries2 as u16;
+
+/// The physical controller behind a client's gamepad, as Nightjar names it
+/// (Rubylight's `ControllerIdentity`, input magic `0x55000080`): sent on the
+/// gamepad's channel just before its arrival, and only to a host whose
+/// serverinfo lists `ControllerIdentityVersion`.
+///
+/// Payload after the magic: `controller u8`, `reserved u8`, `vendor u16 LE`,
+/// `product u16 LE`, `reserved u16`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ControllerIdentity {
+	pub index: u8,
+	pub vendor: u16,
+	pub product: u16,
+}
+
+impl ControllerIdentity {
+	/// The version serverinfo advertises.
+	pub const VERSION: u32 = 1;
+
+	pub fn from_bytes(buffer: &[u8]) -> Result<Self, InputError> {
+		let buffer: &[u8; 8] = payload("a controller identity", buffer)?;
+		Ok(Self {
+			index: buffer[0],
+			vendor: u16::from_le_bytes([buffer[2], buffer[3]]),
+			product: u16::from_le_bytes([buffer[4], buffer[5]]),
+		})
+	}
+
+	/// The family and model bits Pyroshine's native virtual models answer to, for the
+	/// exact USB identities Pyrolight's `GamepadIdentity` recognizes (and SDL lists).
+	/// Other controllers keep the client's arrival as it is.
+	fn native_model(self) -> Option<(GamepadKind, u16)> {
+		use GamepadCapability::*;
+		match (self.vendor, self.product) {
+			(0x045e, 0x02e3) => Some((GamepadKind::Xbox, XboxElite as u16)),
+			(0x045e, 0x0b00 | 0x0b05 | 0x0b22) => Some((GamepadKind::Xbox, XboxElite as u16 | XboxEliteSeries2 as u16)),
+			(0x28de, 0x1101 | 0x1102 | 0x1105 | 0x1106 | 0x1142) => Some((GamepadKind::Steam, SteamController as u16)),
+			(0x28de, 0x1205) => Some((GamepadKind::Steam, SteamDeck as u16)),
+			// The 2026 Steam Controller (USB, Bluetooth LE, wireless puck): a Steam
+			// pad without a model bit, which is the virtual 2026 controller.
+			(0x28de, 0x1302..=0x1304) => Some((GamepadKind::Steam, 0)),
+			(0x054c, 0x0df2) => Some((GamepadKind::PlayStation, DualSenseEdge as u16)),
+			_ => None,
+		}
+	}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,6 +234,19 @@ impl GamepadInfo {
 			capabilities: u16::from_le_bytes(buffer[2..4].try_into().unwrap()),
 			supported_buttons: u32::from_le_bytes(buffer[4..8].try_into().unwrap()),
 		})
+	}
+
+	/// This arrival with the model that `identity` names. An arrival that already
+	/// names a model (Pyrolight's subtype bits) keeps it: the client knew better.
+	pub fn identified(mut self, identity: ControllerIdentity) -> Self {
+		if self.capabilities & MODEL_CAPABILITIES != 0 {
+			return self;
+		}
+		if let Some((kind, model)) = identity.native_model() {
+			self.kind = kind;
+			self.capabilities |= model;
+		}
+		self
 	}
 
 	fn is_dualsense_edge(&self) -> bool {
@@ -714,6 +780,68 @@ mod compatibility_tests {
 		bytes.extend_from_slice(&capabilities.to_le_bytes());
 		bytes.extend_from_slice(&0u32.to_le_bytes());
 		GamepadInfo::from_bytes(&bytes).unwrap()
+	}
+
+	fn identity(vendor: u16, product: u16) -> ControllerIdentity {
+		let mut bytes = [3u8, 0, 0, 0, 0, 0, 0, 0];
+		bytes[2..4].copy_from_slice(&vendor.to_le_bytes());
+		bytes[4..6].copy_from_slice(&product.to_le_bytes());
+		ControllerIdentity::from_bytes(&bytes).unwrap()
+	}
+
+	#[test]
+	fn controller_identity_parses_nightjars_layout() {
+		// After the magic: controller, reserved, vendor LE, product LE, reserved.
+		let parsed = ControllerIdentity::from_bytes(&[5, 0, 0xde, 0x28, 0x05, 0x12, 0, 0]).unwrap();
+		assert_eq!(
+			parsed,
+			ControllerIdentity {
+				index: 5,
+				vendor: 0x28de,
+				product: 0x1205
+			}
+		);
+		assert!(ControllerIdentity::from_bytes(&[5, 0, 0xde, 0x28, 0x05, 0x12, 0]).is_err());
+	}
+
+	#[test]
+	fn controller_identities_select_the_native_models() {
+		const XBOX: u8 = 1;
+		for (vendor, product, kind, expected) in [
+			(0x045e, 0x02e3, XBOX, ProfileKind::XboxElite),
+			(0x045e, 0x0b00, XBOX, ProfileKind::XboxElite),
+			(0x045e, 0x0b05, XBOX, ProfileKind::XboxElite),
+			(0x045e, 0x0b22, XBOX, ProfileKind::XboxElite),
+			(0x28de, 0x1102, XBOX, ProfileKind::SteamControllerClassic),
+			(0x28de, 0x1142, 0, ProfileKind::SteamControllerClassic),
+			(0x28de, 0x1205, XBOX, ProfileKind::SteamDeck),
+			(0x28de, 0x1302, XBOX, ProfileKind::SteamController),
+			(0x28de, 0x1304, 0, ProfileKind::SteamController),
+			(0x054c, 0x0df2, 2, ProfileKind::DualSenseEdge),
+			// Unrecognized hardware keeps the client's own family.
+			(0x054c, 0x0ce6, 2, ProfileKind::DualSense),
+			(0x045e, 0x0b12, XBOX, ProfileKind::XboxOne),
+			(0x28de, 0x11ff, XBOX, ProfileKind::XboxOne),
+			(0x057e, 0x2069, 3, ProfileKind::SwitchPro),
+		] {
+			let identified = info(kind, 0x30).identified(identity(vendor, product));
+			assert_eq!(
+				identified.virtual_identity(&auto()),
+				expected,
+				"{vendor:04x}:{product:04x}"
+			);
+			// Feature bits the client reported stay.
+			assert_eq!(identified.capabilities & 0x30, 0x30);
+		}
+		// An arrival that names its model itself keeps it.
+		let named = info(4, 0x800).identified(identity(0x28de, 0x1205));
+		assert_eq!(named.virtual_identity(&auto()), ProfileKind::SteamControllerClassic);
+		// An explicit emulation policy still wins over the hardware.
+		let forced = info(XBOX, 0).identified(identity(0x28de, 0x1205));
+		assert_eq!(
+			forced.virtual_identity(&policy(GamepadEmulation::Xbox)),
+			ProfileKind::XboxOne
+		);
 	}
 
 	#[test]

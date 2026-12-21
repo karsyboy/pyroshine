@@ -70,6 +70,8 @@ mod fake {
 	pub struct Log {
 		pub events: Arc<StdMutex<Vec<String>>>,
 		pub routes: Arc<StdMutex<Vec<FeedbackRoute>>>,
+		/// The virtual model of each device created, in creation order.
+		pub models: Arc<StdMutex<Vec<VirtualIdentity>>>,
 	}
 
 	impl Log {
@@ -94,7 +96,8 @@ mod fake {
 	}
 
 	pub fn factory(log: Log) -> impl Fn(&GamepadInfo, FeedbackRoute, VirtualIdentity) -> std::io::Result<Pad> + Send {
-		move |info, route, _| {
+		move |info, route, model| {
+			log.models.lock().unwrap().push(model);
 			let id = {
 				let mut routes = log.routes.lock().unwrap();
 				routes.push(route);
@@ -375,6 +378,54 @@ mod ownership_tests {
 		harness.send(arrival(0, XBOX), &replacement).await;
 		assert_eq!(harness.settle(1).await, vec!["create 8 index 0"]);
 		assert_eq!(harness.stop().await, vec!["neutralize 8", "destroy 8"]);
+	}
+
+	/// Nightjar names each controller just before its arrival. The arrival
+	/// takes the identity of its own index, once; a revoked owner's identities
+	/// never reach the next owner's arrivals.
+	#[tokio::test]
+	async fn controller_identities_name_the_next_arrival_of_their_controller() {
+		use crate::session::stream::control::input::gamepad::ControllerIdentity;
+		use crate::session::stream::control::input::virtual_pad::ProfileKind;
+		let identity = |index: u8, vendor: u16, product: u16| {
+			let mut bytes = [0u8; 8];
+			bytes[0] = index;
+			bytes[2..4].copy_from_slice(&vendor.to_le_bytes());
+			bytes[4..6].copy_from_slice(&product.to_le_bytes());
+			InputEvent::ControllerIdentity(ControllerIdentity::from_bytes(&bytes).unwrap())
+		};
+		let mut h = Harness::new(GamepadConfig::default());
+		let models = |h: &Harness| h.log.models.lock().unwrap().clone();
+		async fn created(h: &Harness, count: usize) {
+			for _ in 0..200 {
+				if h.log.models.lock().unwrap().len() >= count {
+					return;
+				}
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+			panic!("{count} devices were not created");
+		}
+		let (owner, _rx) = mpsc::channel(64);
+		// A Steam Deck that Nightjar announces as an Xbox pad, and an Elite
+		// Series 2 for another controller number.
+		h.send(identity(0, 0x28de, 0x1205), &owner).await;
+		h.send(identity(1, 0x045e, 0x0b22), &owner).await;
+		h.send(arrival(1, XBOX), &owner).await;
+		h.send(arrival(0, XBOX), &owner).await;
+		created(&h, 2).await;
+		assert_eq!(models(&h), vec![ProfileKind::XboxElite, ProfileKind::SteamDeck]);
+		// The identity was taken: a later bare arrival is the generic model again.
+		h.send(arrival(0, XBOX), &owner).await;
+		created(&h, 3).await;
+		assert_eq!(models(&h).last(), Some(&ProfileKind::XboxOne));
+		// An identity left pending when the owner changes is dropped.
+		h.send(identity(2, 0x054c, 0x0df2), &owner).await;
+		h.revoke().await;
+		let (next, _rx) = mpsc::channel(64);
+		h.send(arrival(2, PLAYSTATION), &next).await;
+		created(&h, 4).await;
+		assert_eq!(models(&h).last(), Some(&ProfileKind::DualSense));
+		h.stop().await;
 	}
 
 	#[tokio::test]

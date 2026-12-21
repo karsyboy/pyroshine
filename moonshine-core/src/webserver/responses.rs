@@ -100,6 +100,14 @@ pub(super) fn not_found() -> Response<Full<Bytes>> {
 		.unwrap()
 }
 
+/// A 404 whose body says what is missing.
+pub(super) fn not_found_because(message: String) -> Response<Full<Bytes>> {
+	Response::builder()
+		.status(StatusCode::NOT_FOUND)
+		.body(Full::new(Bytes::from(message)))
+		.unwrap()
+}
+
 pub(crate) fn escape_xml(input: impl AsRef<str>) -> String {
 	input
 		.as_ref()

@@ -73,6 +73,34 @@ has every control of both. Unknown future bits do not
 change recognized models. This is an optional fork extension; upstream clients
 remain supported without gaining model preservation they do not advertise.
 
+### Client identification
+
+Nightjar names each controller's USB identity instead, in Rubylight's
+`ControllerIdentity` input packet (magic `0x55000080`; after the magic:
+controller `u8`, reserved `u8`, vendor `u16` LE, product `u16` LE, reserved
+`u16`). It sends the packet on the gamepad's channel just before the arrival,
+and only to a host whose `/serverinfo` lists `ControllerIdentityVersion`, which
+Pyroshine sets to `1`.
+
+The arrival of that controller number takes the identity once
+(`GamepadInfo::identified`). For the identities below it sets the family and
+model bits of the table above, so the same native models follow. An arrival
+that already carries a model bit keeps it, other identities change nothing,
+and an identity still pending when the controlling peer changes is dropped:
+
+| Vendor | Products | Family and model |
+| --- | --- | --- |
+| `045e` | `02e3` | Xbox, Elite (Series 1) |
+| `045e` | `0b00`, `0b05`, `0b22` | Xbox, Elite Series 2 |
+| `28de` | `1101`, `1102`, `1105`, `1106`, `1142` | Steam, classic Steam Controller |
+| `28de` | `1205` | Steam, Steam Deck |
+| `28de` | `1302`–`1304` | Steam, no model bit: the 2026 Steam Controller |
+| `054c` | `0df2` | PS, DualSense Edge |
+
+Nightjar also sends a Switch 2 controller's C button as button flag
+`0x00400000` once the field is present. No virtual pad reads that flag, so the
+press has no effect.
+
 Pyrolight consumes SDL's normalized button map. SDL HIDAPI defaults for classic
 Steam are enabled during streaming, respecting higher-priority environment
 hints. MappingManager loads GameControllerDB and saved/user mappings; these can

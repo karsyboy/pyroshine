@@ -141,7 +141,7 @@ impl Packetizer {
 	) -> Result<ShardBatch, PacketizeError> {
 		// Before any work, and before the frame's sequence numbers are used.
 		self.encryption.refresh()?;
-		let plan = FramePlan::new(frame, encoded_data.len(), self.fec_layout, &mut self.warnings)?;
+		let plan = FramePlan::new(frame, encoded_data.len(), self.fec_layout, None, &mut self.warnings)?;
 		let encrypt = self.encryption.is_enabled();
 		let prepared = PreparedFrame::write(plan, encrypt, &self.shard_pool, sequence_number, |plan, writer| {
 			writer.write_slice(&plan.header);

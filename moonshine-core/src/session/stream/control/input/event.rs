@@ -3,7 +3,7 @@
 use strum_macros::FromRepr;
 
 use super::error::{InputError, payload};
-use super::gamepad::{GamepadBattery, GamepadInfo, GamepadMotion, GamepadTouch, GamepadUpdate};
+use super::gamepad::{ControllerIdentity, GamepadBattery, GamepadInfo, GamepadMotion, GamepadTouch, GamepadUpdate};
 use super::keyboard::Key;
 use super::mouse::{MouseButton, MouseMoveAbsolute, MouseMoveRelative, MouseScroll};
 use super::touch::{Pen, Touch};
@@ -25,6 +25,8 @@ enum InputEventType {
 	GamepadTouch = 0x55000005,
 	GamepadMotion = 0x55000006,
 	GamepadBattery = 0x55000007,
+	/// Nightjar's (Rubylight's) physical controller identity, before an arrival.
+	ControllerIdentity = 0x55000080,
 	GamepadUpdate = 0x0000000C,
 	GamepadEnableHaptics = 0x0000000D,
 	Utf8Text = 0x00000017,
@@ -46,6 +48,7 @@ pub(super) enum InputEvent {
 	GamepadTouch(GamepadTouch),
 	GamepadMotion(GamepadMotion),
 	GamepadBattery(GamepadBattery),
+	ControllerIdentity(ControllerIdentity),
 	GamepadUpdate(GamepadUpdate),
 	GamepadEnableHaptics,
 	Utf8Text(String),
@@ -74,6 +77,7 @@ impl InputEvent {
 			InputEventType::GamepadTouch => Self::GamepadTouch(GamepadTouch::from_bytes(payload)?),
 			InputEventType::GamepadMotion => Self::GamepadMotion(GamepadMotion::from_bytes(payload)?),
 			InputEventType::GamepadBattery => Self::GamepadBattery(GamepadBattery::from_bytes(payload)?),
+			InputEventType::ControllerIdentity => Self::ControllerIdentity(ControllerIdentity::from_bytes(payload)?),
 			InputEventType::GamepadUpdate => Self::GamepadUpdate(GamepadUpdate::from_bytes(payload)?),
 			InputEventType::GamepadEnableHaptics => Self::GamepadEnableHaptics,
 			InputEventType::Utf8Text => match std::str::from_utf8(payload) {

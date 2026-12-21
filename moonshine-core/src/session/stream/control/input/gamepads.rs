@@ -7,7 +7,7 @@ use async_shutdown::ShutdownManager;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 
 use super::event::InputEvent;
-use super::gamepad::{GamepadConfig, GamepadInfo, GamepadUpdate, VirtualGamepad, VirtualIdentity};
+use super::gamepad::{ControllerIdentity, GamepadConfig, GamepadInfo, GamepadUpdate, VirtualGamepad, VirtualIdentity};
 use super::ownership::FeedbackRoute;
 use super::slot::GamepadSlot;
 use crate::session::manager::SessionShutdownReason;
@@ -28,6 +28,9 @@ pub(super) enum GamepadCommand {
 
 struct Gamepads<D: VirtualGamepad, F> {
 	slots: Slots<D>,
+	/// The identity each controller's client sent for its next arrival (see
+	/// [`ControllerIdentity`]); the arrival takes it.
+	identities: std::sync::Mutex<[Option<ControllerIdentity>; SLOTS]>,
 	config: GamepadConfig,
 	/// Wakes the timer task for a changed deadline.
 	timer_wake: Arc<Notify>,
@@ -45,6 +48,7 @@ pub(super) async fn run_gamepad_handler<D, F>(
 {
 	let gamepads = Gamepads {
 		slots: Arc::new(Mutex::new([const { None }; SLOTS])),
+		identities: std::sync::Mutex::new([None; SLOTS]),
 		config,
 		timer_wake: Arc::new(Notify::new()),
 		create,
@@ -82,6 +86,11 @@ where
 	/// peer until a new owner claims a slot. Devices stay connected: a
 	/// retained-session reconnect must not look like an unplug to the running game.
 	async fn revoke_owner(&self) {
+		// An identity names the previous owner's controller, not the next one's.
+		*self
+			.identities
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner) = [None; SLOTS];
 		for slot in self.slots.lock().await.iter_mut().flatten() {
 			slot.revoke_owner();
 		}
@@ -91,7 +100,28 @@ where
 	async fn apply(&self, event: InputEvent, owner: &mpsc::Sender<FeedbackCommand>) {
 		tracing::trace!(?event, "Gamepad event");
 		match event {
+			InputEvent::ControllerIdentity(identity) => {
+				tracing::debug!("Controller identity: {identity:?}");
+				let mut identities = self
+					.identities
+					.lock()
+					.unwrap_or_else(std::sync::PoisonError::into_inner);
+				match identities.get_mut(usize::from(identity.index)) {
+					Some(pending) => *pending = Some(identity),
+					None => tracing::warn!(
+						"Received the identity of gamepad {}, but there are {SLOTS} slots.",
+						identity.index
+					),
+				}
+			},
 			InputEvent::GamepadInfo(info) => {
+				let identity = self
+					.identities
+					.lock()
+					.unwrap_or_else(std::sync::PoisonError::into_inner)
+					.get_mut(usize::from(info.index))
+					.and_then(Option::take);
+				let info = identity.map_or(info, |identity| info.identified(identity));
 				tracing::debug!("Gamepad info: {info:?}");
 				let mut slots = self.slots.lock().await;
 				let Some(slot) = slots.get_mut(usize::from(info.index)) else {
