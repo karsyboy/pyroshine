@@ -1,8 +1,7 @@
 # Native controller streaming
 
 Set `[stream.control.gamepad] emulation = "auto"` to preserve supported native
-controller models reported by Pyrolight. Install matching Pyrolight and
-moonlight-common-c changes with the host. Every virtual controller is a uhid
+controller models that Nightjar reports. Every virtual controller is a uhid
 device that a kernel HID driver binds, so the host needs `/dev/uhid` and hidraw
 access; see [installation](INSTALLATION.md).
 
@@ -43,17 +42,12 @@ host.
 
 ## Client and protocol
 
-Pyrolight's `GamepadIdentity::subtype()` identifies exact VID/PID pairs without
-controller-name or paddle-count heuristics. Known subtypes override an absent
-SDL family classification. Unknown Valve devices and newer Valve controller
-models are not mislabeled as classic or Deck.
-
-The common-c `Limelight.h` is the protocol source of truth. New values occupy
-previously unused bits in the existing 16-bit arrival capability field:
+Pyroshine represents a native model as bits of the 16-bit arrival
+capability field, which no other meaning uses:
 
 | Capability | Value | Required family / meaning |
 | --- | --- | --- |
-| DualSense Edge | `0x0200` | PS, existing extension |
+| DualSense Edge | `0x0200` | PS |
 | Xbox Elite | `0x0400` | Xbox; without Series 2 modifier selects Series 1 |
 | Classic Steam Controller | `0x0800` | Steam |
 | Steam Deck | `0x1000` | Steam |
@@ -64,18 +58,15 @@ existing motion/touch/battery packets do not change. Four paddle bits remain
 `0x00010000`, `0x00020000`, `0x00040000`, `0x00080000`.
 Controller touchpad index is at payload byte 3, after reserved byte 2.
 
-New client → old host: unknown subtype bits are ignored; ordinary controls use
-that host's existing family policy (usually Xbox for Valve). Old client → new
-host: no subtype means generic family behavior, including Xbox for Valve. The
-host never guesses Elite, Edge or Deck from supported buttons. A Steam pad with
-no or contradictory Valve subtype bits becomes the 2026 Steam Controller, which
-has every control of both. Unknown future bits do not
-change recognized models. This is an optional fork extension; upstream clients
-remain supported without gaining model preservation they do not advertise.
+A client that names no model gets generic family behavior, including Xbox for
+Valve. The host never guesses Elite, Edge or Deck from supported buttons. A
+Steam pad with no or contradictory Valve model bits becomes the 2026 Steam
+Controller, which has every control of both. Unknown future bits do not
+change recognized models.
 
 ### Client identification
 
-Nightjar names each controller's USB identity instead, in Rubylight's
+Nightjar names each controller's USB identity in Rubylight's
 `ControllerIdentity` input packet (magic `0x55000080`; after the magic:
 controller `u8`, reserved `u8`, vendor `u16` LE, product `u16` LE, reserved
 `u16`). It sends the packet on the gamepad's channel just before the arrival,
@@ -100,19 +91,6 @@ and an identity still pending when the controlling peer changes is dropped:
 Nightjar also sends a Switch 2 controller's C button as button flag
 `0x00400000` once the field is present. No virtual pad reads that flag, so the
 press has no effect.
-
-Pyrolight consumes SDL's normalized button map. SDL HIDAPI defaults for classic
-Steam are enabled during streaming, respecting higher-priority environment
-hints. MappingManager loads GameControllerDB and saved/user mappings; these can
-omit independent controls. The AppImage pins SDL `release-3.4.18` and
-sdl2-compat `release-2.32.74`. Other builds use their packaged SDL runtime.
-Native SDL2's Steam/Deck drivers expose sensors and rear controls, but no
-controller touchpad contacts. The pinned SDL3 Deck driver exposes two contacts
-through sdl2-compat; classic Steam still exposes pad-derived D-pad/right axes,
-not contact coordinates. Always inspect actual arrival capability flags.
-Classic SDL battery state is generally unknown; native status messages can carry
-a valid supplied percentage, but the virtual wired controller has no Linux
-wireless-battery device. No voltage or charging data is synthesized.
 
 ## Host identities, mapping and lifetime
 
@@ -209,7 +187,6 @@ output-report feedback.
 
 ```sh
 cargo test --locked -p moonshine-core session::stream::control::input
-python3 scripts/check-controller-protocol.py /path/to/moonlight-common-c/src/Limelight.h
 ```
 
 With `/dev/uhid` access, the device tests create real pads and check their
@@ -221,11 +198,6 @@ MOONSHINE_TEST_DEVICES=1 cargo test -p moonshine-core gamepad::compatibility_tes
 
 `moonshine-pad-test --kind <kind>` creates one pad of any model and drives it
 for `evtest`, SDL or Steam checks without a client.
-
-Client tests use SDL virtual devices for two/four paddle combinations, release
-and ordinary-button isolation. Common-c tests verify capability values, arrival,
-touch and input sizes/offsets, byte order, old masks and all four high button bits.
-Run their CMake suites from Pyrolight as documented in its contributor guide.
 
 ### Physical and Steam acceptance
 

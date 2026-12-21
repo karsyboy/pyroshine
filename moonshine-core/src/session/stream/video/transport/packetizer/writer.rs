@@ -1,8 +1,9 @@
 //! Writes a frame's bytes straight into its data shards.
 
 use super::plan::{FecBlock, FramePlan};
-use super::wire::{NV_PACKET_OFFSET, PAYLOAD_OFFSET, RtpFlag, fec_info_base, write_nv_video_packet, write_rtp_header};
-use crate::session::stream::video::pyrowave_protocol::FecBlockLayout;
+use super::wire::{
+	NV_PACKET_OFFSET, PAYLOAD_OFFSET, RtpFlag, fec_info_base, multi_fec_blocks, write_nv_video_packet, write_rtp_header,
+};
 use crate::session::stream::video::transport::shard_batch::ShardBuf;
 
 /// Streams logical payload bytes (`[VideoFrameHeader ++ SequenceHeader ++ blocks...]`)
@@ -12,7 +13,6 @@ pub(super) struct ShardPayloadWriter<'a> {
 	stride: usize,
 	blocks: &'a [FecBlock],
 	payload_size: usize,
-	fec_layout: FecBlockLayout,
 	last_block_index: usize,
 	/// Prebuilt 32-byte RTP + padding + NvVideoPacket header template for the
 	/// current FEC block stored as four native-endian `u64` words so each shard
@@ -46,7 +46,7 @@ impl<'a> ShardPayloadWriter<'a> {
 			0,
 			plan.frame.frame_number,
 			0,
-			plan.fec_layout.encode(0, last_block_index),
+			multi_fec_blocks(0, last_block_index),
 			0,
 		);
 		let word = |at: usize| u64::from_le_bytes(template[at..at + 8].try_into().unwrap());
@@ -55,7 +55,6 @@ impl<'a> ShardPayloadWriter<'a> {
 			stride,
 			blocks,
 			payload_size: plan.payload_size,
-			fec_layout: plan.fec_layout,
 			last_block_index,
 			header_words: [word(0), word(8), word(16), word(24)],
 			block_fec_base: fec_info_base(blocks[0]),
@@ -114,7 +113,7 @@ impl<'a> ShardPayloadWriter<'a> {
 			let next_block = self.blocks[self.block_index];
 			self.block_data = next_block.data;
 			self.block_fec_base = fec_info_base(next_block);
-			let encoded = u64::from(self.fec_layout.encode(self.block_index, self.last_block_index));
+			let encoded = u64::from(multi_fec_blocks(self.block_index, self.last_block_index));
 			self.header_words[3] = (self.header_words[3] & !(0xffu64 << 24)) | (encoded << 24);
 		}
 		self.init_current_shard();

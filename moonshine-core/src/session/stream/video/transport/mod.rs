@@ -19,9 +19,4 @@ pub(in crate::session::stream::video) mod shard_batch;
 
 pub(in crate::session::stream::video) use self::delivery::PacketSender;
 pub(in crate::session::stream) use self::delivery::VideoPacketMessage;
-// The UDP bandwidth calibration probe (`crate::calibration`) reuses the
-// production sender so its datagrams leave with the stream's GSO cadence and pacing.
-pub(crate) use self::gso_socket::{FramePacing, SendStats, UdpGsoSocket};
-pub(crate) use self::pacing_timer::PacingTimer;
-pub(crate) use self::packetizer::wire_shard_size;
-pub(crate) use self::shard_batch::{NetworkCredit, ShardBatch, ShardBuf};
+pub(crate) use self::shard_batch::NetworkCredit;

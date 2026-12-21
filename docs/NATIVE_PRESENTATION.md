@@ -253,7 +253,7 @@ when eligible, and absence of the old layer using D.
 
 ### C — native HDR
 
-Connect an HDR-capable Moonlight/Pyrolight client using HEVC or AV1 with HDR
+Connect an HDR-capable Nightjar or Moonlight client using HEVC or AV1 with HDR
 enabled. Launch a native Wayland HDR game or a supported Wine/Proton Wayland
 game with the runtime-specific configuration above. Save its color protocol
 trace and Pyroshine's committed surface/frame diagnostics.

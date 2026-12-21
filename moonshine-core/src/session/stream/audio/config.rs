@@ -43,8 +43,7 @@ impl Default for AudioStreamConfig {
 ///
 /// Stereo and the normal-quality surround layouts keep their stream mapping at
 /// every level; Opus packets describe their own size, so any client decodes a
-/// higher bitrate without negotiating it. Pyrolight requests a level with
-/// `x-moonshine-audio.quality` (the wire value is the variant index). The
+/// higher bitrate without negotiating it, and the host's setting chooses it. The
 /// high-quality surround layouts already use their maximum bitrate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,24 +58,6 @@ pub enum AudioQuality {
 }
 
 impl AudioQuality {
-	/// The highest level, advertised in RTSP DESCRIBE.
-	pub(crate) const MAX: Self = Self::Maximum;
-
-	/// The `x-moonshine-audio.quality` wire value.
-	pub(crate) fn level(self) -> u32 {
-		self as u32
-	}
-
-	/// A requested wire level; levels above the highest known one (from a newer
-	/// client) select the highest.
-	pub(crate) fn from_level(level: u32) -> Self {
-		match level {
-			0 => Self::Standard,
-			1 => Self::High,
-			_ => Self::Maximum,
-		}
-	}
-
 	/// Opus bitrate of a stereo or normal-quality surround layout.
 	fn bitrate(self, channels: AudioChannels) -> u32 {
 		match (channels, self) {
@@ -192,8 +173,6 @@ pub struct AudioConfig {
 	pub high_quality: bool,
 	/// Bitrate level of a stereo or normal-quality surround layout.
 	pub quality: AudioQuality,
-	/// Whether the client requested `quality`; otherwise it is the host default.
-	pub quality_requested: bool,
 	/// Configured Opus encoder complexity.
 	pub opus_complexity: i32,
 	pub stream_config: OpusStreamConfig,
@@ -206,7 +185,6 @@ impl Default for AudioConfig {
 			channel_mask: 0x3,
 			high_quality: true,
 			quality: AudioQuality::default(),
-			quality_requested: false,
 			opus_complexity: 10,
 			stream_config: OPUS_HIGH_STEREO,
 		}
@@ -239,7 +217,6 @@ impl AudioConfig {
 			channel_mask,
 			high_quality,
 			quality: AudioQuality::default(),
-			quality_requested: false,
 			opus_complexity: 10,
 			stream_config,
 		}

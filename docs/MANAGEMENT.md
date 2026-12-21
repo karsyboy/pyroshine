@@ -102,7 +102,7 @@ network, and never forward them from the internet.
 
 ## Pair a client
 
-1. In Moonlight or Pyrolight, select the host and start pairing. The client
+1. In Nightjar or Moonlight, select the host and start pairing. The client
    shows a PIN. If the host is not listed, add its LAN or VPN address.
 2. Open **Clients**. The request appears at once; the tray's **Pairing
    request** notification opens it directly.
@@ -129,7 +129,7 @@ Use this when you cannot reach the web interface, or prefer a terminal.
    Over SSH, sign in as that user, or run `ssh -t user@host 'pyroshine pair'`.
    Portable installs run `/opt/pyroshine/bin/pyroshine pair`; NixOS runs
    `moonshine pair`.
-2. Start pairing in Moonlight or Pyrolight. The command waits up to five
+2. Start pairing in Nightjar or Moonlight. The command waits up to five
    minutes for a request.
 3. Check the requester's address and certificate fingerprint. If there are
    several requests, choose yours. Confirm, then enter the PIN shown by the
@@ -170,7 +170,7 @@ use it on a fast wired network. Automatic never chooses it. Choosing it raises
 a lower bitrate to what the picture needs, and **Full chroma (4:4:4)** keeps
 colour at full resolution for about half more bitrate. HDR works with PyroWave
 too. Chrome and Edge on Linux need `chrome://flags/#enable-unsafe-webgpu` and
-`chrome://flags/#enable-vulkan` turned on for WebGPU. Pyrolight remains the
+`chrome://flags/#enable-vulkan` turned on for WebGPU. Nightjar remains the
 client for PyroWave's own transport, its pacing and link-speed budget.
 
 1. Open **Play**. The application that is running comes first, then the ones
@@ -211,7 +211,7 @@ display on the host changes size with it.
 | Ctrl+Alt+Shift+Z | Release the mouse |
 | Ctrl+Alt+Shift+X | Toggle full screen |
 
-**Sessions.** The browser is a client like Moonlight. A Moonlight or Pyrolight
+**Sessions.** The browser is a client like Moonlight. A Nightjar or Moonlight
 client that resumes the session takes it over, and **Resume here** continues
 a session whose client left. A session that another device is streaming is not
 taken over: end that stream first.

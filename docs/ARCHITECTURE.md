@@ -16,7 +16,7 @@ User-facing configuration lives in [CONFIGURATION.md](CONFIGURATION.md).
 | --- | --- | --- |
 | Root `moonshine` (`src/`) | `moonshine` binary, installed as `pyroshine` | CLI, configuration loading, host checks, service wiring, process shutdown; the desktop tray (`src/tray/`, run as a child process) |
 | `moonshine-core` | Library | Every server subsystem: protocol endpoints, pairing, sessions, compositor, encoders, transport, input |
-| `moonshine-tools` | `moonshine-bench`, `moonshine-library`, `moonshine-udp-probe`, `moonshine-desktop-probe`, `moonshine-pad-test`, `moonshine-sandbox-test` | Developer tools that drive the production code without a client |
+| `moonshine-tools` | `moonshine-bench`, `moonshine-library`, `moonshine-desktop-probe`, `moonshine-pad-test`, `moonshine-sandbox-test` | Developer tools that drive the production code without a client |
 | `moonshine-management` | Library | Management contract: JSON documents, D-Bus names, error names and client proxies |
 | `web/` (npm, not Cargo) | Static files in `share/pyroshine/web` | The web management interface's React/Material UI frontend |
 
@@ -75,7 +75,6 @@ flowchart LR
 | `discovery.rs` | Advertise `_nvstream._tcp` over mDNS | — |
 | `tls.rs`, `clients.rs`, `state.rs`, `durable.rs` | Server identity, paired-client trust, durable `state.toml` | Session authorization |
 | `webserver/` | GameStream HTTP/HTTPS API: server info, app list, pairing, launch/resume/cancel, PyroWave bandwidth probe | Stream properties |
-| `calibration/` | UDP bandwidth calibration runs on the idle video port through the production sender; yields the port to sessions | Stream sessions |
 | `rtsp.rs`, `rtsp/` | The RTSP server: bounded framing, SDP, the offered capabilities, and OPTIONS/DESCRIBE/SETUP/ANNOUNCE/PLAY. `rtsp/announce.rs` turns a client's request into validated stream contexts or a refusal | Encoders or sockets |
 | `ingress.rs` | Bounded, cancellable tasks for accepted HTTP, HTTPS and RTSP connections | Protocol semantics |
 | `session/manager.rs`, `session/manager/` | The single session's lifecycle, transitions, authorization generations, keys and teardown | Resource creation details |
@@ -446,8 +445,7 @@ Opus bitrate is bounded by Moonlight's 1400-byte audio packet
 limit. Encoding is in `encoder.rs`, RTP packets and parity in `rtp.rs`, and
 endpoint discovery and sending in `delivery.rs`. Reconnects follow the epoch barrier described under negotiation.
 
-The client chooses the layout; the Opus bitrate comes from an audio quality
-level that Pyrolight requests and other clients take from
+The client chooses the layout; the Opus bitrate comes from
 `[stream.audio] quality` (see [audio quality](CLIENT_INTEGRATION.md#audio-quality)).
 The server's single Pulse thread serves every client, the capture clock and
 reconfiguration, so no client may hold it: a receive pass reads at most
@@ -614,7 +612,7 @@ Changes must preserve these properties unless a task explicitly redesigns them:
 | Capture admission, encoder input ownership, failures and transport | [Capture pipeline](PIPELINE_OPTIMIZATION.md) |
 | GPU probing and encoder requirements | [GPU compatibility](GPU_COMPATIBILITY.md) |
 | PyroWave dependency, negotiation, color, FEC, pacing and GPU matrix | [PyroWave](PYROWAVE.md) |
-| PyroWave dialects and authenticated bandwidth calibration | [PyroWave compatibility](PYROWAVE_COMPATIBILITY.md), [Bandwidth calibration](BANDWIDTH_CALIBRATION.md) |
+| PyroWave record framing and the authenticated bandwidth probe | [PyroWave compatibility](PYROWAVE_COMPATIBILITY.md) |
 | Protocol extensions clients rely on | [Client integration](CLIENT_INTEGRATION.md) |
 | Native color descriptions and Wine/Proton setup | [Native presentation](NATIVE_PRESENTATION.md) |
 | Native controller identity and report mapping | [Native controllers](NATIVE_CONTROLLERS.md), [DualSense Edge](DUALSENSE_EDGE.md) |

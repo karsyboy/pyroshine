@@ -229,16 +229,15 @@ describe("audio stream", () => {
     packet_duration_ms: 5,
     encrypted: true,
     quality: "high",
-    quality_requested: true,
     opus_streams: 1,
     opus_coupled_streams: 1,
     sample_rate_hz: 48_000,
   };
   const withAudio = (audio: AudioDetails | null) => render({ ...snapshot, session: { ...snapshot.session!, audio } });
 
-  it("shows the quality the client requested and the encoded stream", () => {
+  it("shows the audio quality and the encoded stream", () => {
     const html = withAudio(stereo);
-    expect(html).toContain("High · requested by the client");
+    expect(html).toContain(">High<");
     expect(html).toContain("256 kb/s");
     expect(html).toContain("1 stream (1 stereo)");
     expect(html).toContain("48 kHz");
@@ -246,7 +245,7 @@ describe("audio stream", () => {
     expect(html).toContain("AES-128-CBC");
   });
 
-  it("labels the host default and the high-quality surround layout", () => {
+  it("labels the quality and the high-quality surround layout", () => {
     const html = withAudio({
       ...stereo,
       channels: 8,
@@ -255,18 +254,17 @@ describe("audio stream", () => {
       opus_bitrate_bps: 1_088_000,
       packet_duration_ms: 10,
       quality: "standard",
-      quality_requested: false,
       opus_streams: 8,
       opus_coupled_streams: 0,
     });
-    expect(html).toContain("Standard · host default");
+    expect(html).toContain(">Standard<");
     expect(html).toContain("7.1 surround · mask 0x63f");
     expect(html).toContain("High-quality surround · 8 mono streams");
     expect(html).toContain("1.1 Mb/s");
   });
 
   it("falls back for an older daemon and while negotiating", () => {
-    const { quality: _q, quality_requested: _r, opus_streams: _s, opus_coupled_streams: _c, sample_rate_hz: _h, ...older } = stereo;
+    const { quality: _q, opus_streams: _s, opus_coupled_streams: _c, sample_rate_hz: _h, ...older } = stereo;
     const html = withAudio({ ...older, opus_bitrate_bps: 96_000 });
     expect(html).toContain("96 kb/s");
     expect(html).toMatch(/>Opus layout<\/dt><dd[^>]*>Standard</);

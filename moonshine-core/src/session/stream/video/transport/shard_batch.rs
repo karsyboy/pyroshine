@@ -337,12 +337,6 @@ impl ShardBatch {
 		&self.data[..self.frame_len]
 	}
 
-	/// Mutable contiguous buffer, for a sender that rewrites shard headers in
-	/// place between sends (the calibration probe reuses one batch per step).
-	pub fn as_bytes_mut(&mut self) -> &mut [u8] {
-		&mut self.data[..self.frame_len]
-	}
-
 	/// Size of each individual shard.
 	pub fn shard_size(&self) -> usize {
 		self.shard_size
@@ -1125,7 +1119,7 @@ mod tests {
 		pool.lock().unwrap().push(vec![0xaa; 1024]);
 		let mut small = ShardBuf::from_pool_unzeroed(3, 96, 32, &pool).into_batch();
 		small.set_buffer_pool(pool.clone());
-		small.as_bytes_mut().fill(0x55);
+		small.data[..small.frame_len].fill(0x55);
 		assert_eq!(small.shard_count(), 3);
 		assert_eq!(small.as_bytes(), &[0x55; 384]);
 		assert_eq!(small.transport_parts().0, &[0x55; 384]);
@@ -1165,7 +1159,7 @@ mod tests {
 		let mut batch = batch;
 		batch.set_buffer_pool(pool.clone());
 		// Mutate payload bytes before drop to verify pooled reuse zeroes cleanly.
-		batch.as_bytes_mut().fill(0x5a);
+		batch.data[..batch.frame_len].fill(0x5a);
 		drop(batch);
 		assert_eq!(pool.lock().unwrap().len(), 1);
 

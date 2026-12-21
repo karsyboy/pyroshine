@@ -181,7 +181,7 @@ pub(super) fn launch_client_metadata(params: &mut HashMap<String, String>) -> La
 
 /// `clientVrrRequested` launch/resume parameter: the client presents video
 /// on a variable-refresh display and paces playback from RTP timestamps
-/// (Pyrolight, Nonary's Moonlight fork). Hosts that do not know it ignore it;
+/// (Nightjar, Nonary's Moonlight fork). Hosts that do not know it ignore it;
 /// absent means not requested.
 pub(super) fn client_vrr_requested(params: &mut HashMap<String, String>) -> Result<bool, std::num::ParseIntError> {
 	Ok(flag(params, "clientVrrRequested")?.unwrap_or(false))

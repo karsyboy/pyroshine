@@ -419,7 +419,7 @@ function FramePacing({ capture, streamFps }: { capture: CaptureStats; streamFps?
       </Stack>
       <Typography variant="caption" color="text.secondary" sx={{ display: "block" }}>
         {capture.pacing === "fixed"
-          ? "Captured at the stream's fixed refresh rate. Pyrolight with VRR on switches this to VRR capture."
+          ? "Captured at the stream's fixed refresh rate. A client with VRR on, such as Nightjar with Real VRR, switches this to VRR capture."
           : "Captured as the game presents frames, up to the stream's frame rate, so a VRR client can match its timing."}
       </Typography>
     </Box>
@@ -554,8 +554,7 @@ const QUALITY_LABELS: Record<string, string> = { standard: "Standard", high: "Hi
 
 function audioQuality(audio: AudioDetails): string {
   if (!audio.quality) return "—";
-  const level = QUALITY_LABELS[audio.quality] ?? audio.quality;
-  return `${level} · ${audio.quality_requested ? "requested by the client" : "host default"}`;
+  return QUALITY_LABELS[audio.quality] ?? audio.quality;
 }
 
 function opusLayout(audio: AudioDetails): string {

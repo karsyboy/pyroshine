@@ -100,7 +100,7 @@ Each encoder on a GPU passes through separate validation stages, listed in
 - **Encode tested:** the capability report and the GPU tests (encode/decode
   round trips against the CPU reference) passed on that hardware and driver.
 - **Session tested:** benchmark sessions and their full and reconnect cycles
-  ran with that encoder, and a real Moonlight or Pyrolight client streamed and
+  ran with that encoder, and a real Nightjar or Moonlight client streamed and
   reconnected with changed and unchanged settings.
 
 **Expected** rows follow from the driver's source or documentation but were

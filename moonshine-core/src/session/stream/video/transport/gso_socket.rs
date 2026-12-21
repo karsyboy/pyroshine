@@ -550,12 +550,8 @@ impl UdpGsoSocket {
 		self.socket.recv_from(buf).await
 	}
 
-	/// Non-blocking receive; `WouldBlock` when no datagram is queued.
-	pub fn try_recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-		self.socket.try_recv_from(buf)
-	}
-
 	/// Send a packetized video frame, pacing GSO chunks when `pacing` is set.
+	#[cfg(test)]
 	pub async fn send_batch(
 		&mut self,
 		batch: &mut ShardBatch,

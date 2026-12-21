@@ -167,10 +167,6 @@ impl ReadableUdpSocket {
 		self.inner.get_ref().local_addr()
 	}
 
-	pub(crate) fn try_recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, std::net::SocketAddr)> {
-		self.inner.get_ref().recv_from(buf)
-	}
-
 	pub(crate) async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, std::net::SocketAddr)> {
 		self.inner
 			.async_io(tokio::io::Interest::READABLE, |socket| socket.recv_from(buf))

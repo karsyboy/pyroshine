@@ -106,13 +106,7 @@ impl TestPacketizer {
 			record_critical_end(data, payload_size, &mut starts).map_err(|()| PacketizeError::Records)?;
 		let critical = u16::try_from((VIDEO_FRAME_HEADER_SIZE + critical_bytes).div_ceil(payload_size))
 			.map_err(|_| PacketizeError::Records)?;
-		let plan = FramePlan::new(
-			frame,
-			data.len(),
-			packetizer.fec_layout,
-			Some(critical_bytes),
-			&mut packetizer.warnings,
-		)?;
+		let plan = FramePlan::new(frame, data.len(), Some(critical_bytes), &mut packetizer.warnings)?;
 		let encrypt = packetizer.encryption.is_enabled();
 		let mut prepared = PreparedFrame::write(plan, encrypt, &packetizer.shard_pool, sequence, |plan, writer| {
 			writer.write_slice(&plan.header);
@@ -133,30 +127,18 @@ impl TestPacketizer {
 }
 
 #[test]
-fn native_wire_v1_uses_the_ordinary_packetizer_byte_for_byte() {
-	// Opaque bytes deliberately lack a codec header: the native packetizer
-	// must not inspect them, add record metadata, or choose another framing.
-	for encrypt in [false, true] {
-		for fec in [0, 20] {
-			let data: Vec<u8> = (0..32768).map(|i| (i * 131) as u8).collect();
-			let mut ordinary = packetizer_with(encrypt);
-			let mut native = packetizer_with(encrypt);
-			native.set_pyrowave_dialect(Some(PyroWaveDialect::NativeWireV1));
-			let a = ordinary
+fn record_framing_refuses_bytes_that_are_not_records() {
+	// Opaque bytes deliberately lack a codec header: the record packetizer must
+	// refuse them instead of sending a frame with the wrong critical prefix.
+	for fec in [0, 20] {
+		let data: Vec<u8> = (0..32768).map(|i| (i * 131) as u8).collect();
+		let mut records = packetizer();
+		records.set_pyrowave_dialect(Some(PyroWaveDialect::RecordFramed));
+		assert!(
+			records
 				.pack(&data, FrameType::Key, 1392, 0, fec, 1, &mut 0, 42, 3)
-				.unwrap();
-			let b = native
-				.pack(&data, FrameType::Key, 1392, 0, fec, 1, &mut 0, 42, 3)
-				.unwrap();
-			assert_eq!(a.as_bytes(), b.as_bytes());
-			let mut records = packetizer();
-			records.set_pyrowave_dialect(Some(PyroWaveDialect::RecordFramed));
-			assert!(
-				records
-					.pack(&data, FrameType::Key, 1392, 0, fec, 1, &mut 0, 42, 3)
-					.is_err()
-			);
-		}
+				.is_err()
+		);
 	}
 }
 
@@ -357,22 +339,21 @@ fn transport_packetizer_measurements() {
 	}
 }
 
-/// CPU-only cost of packetizing full-budget PyroWave 4K120 frames with
-/// GameStream's and the extended FEC layout, on the stream's FEC pool.
+/// CPU-only cost of packetizing full-budget PyroWave 4K120 frames on the
+/// stream's FEC pool.
 /// Run alone with `--release --ignored --nocapture`.
 #[test]
 #[ignore]
 fn pyrowave_high_bitrate_packetizer_measurements() {
 	let pool = fec_thread_pool(0);
-	println!("layout,mbps,encrypted,data_shards,parity_shards,blocks,fec_percent,p50_us,p99_us,max_us,allocations");
-	for layout in [FecBlockLayout::GameStream, FecBlockLayout::Extended] {
+	println!("mbps,encrypted,data_shards,parity_shards,blocks,fec_percent,p50_us,p99_us,max_us,allocations");
+	{
 		for mbps in [500usize, 800, 1000, 1150, 1300, 1500] {
 			for encrypted in [false, true] {
 				let bytes = mbps * 1_000_000 / (120 * 8);
 				let data: Vec<u8> = (0..bytes).map(|i| (i * 31 + i / 97) as u8).collect();
 				let (_tx, rx) = tokio::sync::watch::channel(ActiveKeys::for_test([0x11; 16], 7));
 				let mut packetizer = TestPacketizer::new(encrypted, rx).with_fec_pool(pool.clone());
-				packetizer.set_fec_layout(layout);
 				let mut times = Vec::new();
 				let mut last = None;
 				let mut allocations = 0;
@@ -392,7 +373,7 @@ fn pyrowave_high_bitrate_packetizer_measurements() {
 				times.sort_unstable();
 				let batch = last.unwrap();
 				println!(
-					"{layout:?},{mbps},{encrypted},{},{},{},{},{},{},{},{allocations}",
+					"{mbps},{encrypted},{},{},{},{},{},{},{},{allocations}",
 					batch.data_shards(),
 					batch.parity_shards(),
 					batch.fec_blocks(),
@@ -614,45 +595,9 @@ fn frames_beyond_the_header_limit_are_rejected() {
 	assert!(packet_layout(MAX_DATA_SHARDS_WITHOUT_FEC * 4 + 1, 20, 0, 4).is_err());
 }
 
-#[test]
-fn extended_layout_keeps_the_requested_fec_beyond_four_blocks() {
-	// 1392-byte packets at 120 FPS: data shards per frame at 1.15, 1.3,
-	// 1.5 and 2 Gb/s; GameStream's four blocks protect at most 848 at 20%.
-	for data_shards in [871, 985, 1136, 1515] {
-		let gamestream = packet_layout(data_shards, 20, 0, 4).unwrap();
-		assert!(gamestream.fec_percentage < 20 || gamestream.disable_fec);
-		let extended = packet_layout(data_shards, 20, 0, FecBlockLayout::Extended.max_blocks()).unwrap();
-		assert_eq!(extended.fec_percentage, 20);
-		assert!(!extended.disable_fec);
-		assert!(extended.blocks > 4 && extended.blocks <= 16);
-		assert!(
-			extended.data_shards_per_block + receiver_parity_shards(extended.data_shards_per_block, 20) <= MAX_SHARDS
-		);
-	}
-	// The largest protected frame: 16 full blocks.
-	assert_eq!(packet_layout(16 * 212, 20, 0, 16).unwrap().fec_percentage, 20);
-	assert!(packet_layout(16 * 212 + 1, 20, 0, 16).unwrap().fec_percentage < 20);
-	// Below five blocks the extended layout is byte-identical to GameStream's.
-	for encrypt in [false, true] {
-		let data: Vec<u8> = (0..800 * 1376).map(|i| (i * 7 + i / 13) as u8).collect();
-		let mut gamestream = packetizer_with(encrypt);
-		let mut extended = packetizer_with(encrypt);
-		extended.set_fec_layout(FecBlockLayout::Extended);
-		// Each test packetizer has its own key, so nonces match too.
-		let a = gamestream
-			.pack(&data, FrameType::Key, 1392, 0, 20, 1, &mut 0, 7, 1)
-			.unwrap();
-		let b = extended
-			.pack(&data, FrameType::Key, 1392, 0, 20, 1, &mut 0, 7, 1)
-			.unwrap();
-		assert_eq!(a.fec_blocks(), 4);
-		assert_eq!(a.as_bytes(), b.as_bytes());
-	}
-}
-
 /// Data shards of every block of `batch`, recovered from the wire with
 /// up to `lose` data shards missing per block, reassembled to the frame.
-fn recover_extended_frame(batch: &ShardBatch, lose: impl Fn(usize, usize) -> bool) -> Result<Vec<u8>, ()> {
+fn recover_frame(batch: &ShardBatch, lose: impl Fn(usize, usize) -> bool) -> Result<Vec<u8>, ()> {
 	let shards: Vec<&[u8]> = batch.as_bytes().chunks_exact(batch.shard_size()).collect();
 	let mut frame = Vec::new();
 	let mut index = 0;
@@ -688,50 +633,6 @@ fn recover_extended_frame(batch: &ShardBatch, lose: impl Fn(usize, usize) -> boo
 	}
 	assert_eq!(block, batch.fec_blocks());
 	Ok(frame)
-}
-
-#[test]
-fn extended_blocks_recover_random_and_burst_loss_up_to_their_parity() {
-	// 1.3 Gb/s at 120 FPS: 985 data shards in five blocks of 197 + 40.
-	let data: Vec<u8> = (0..985 * 1376 - 8).map(|i| (i * 131 + i / 7) as u8).collect();
-	let mut p = packetizer();
-	p.set_fec_layout(FecBlockLayout::Extended);
-	let batch = p.pack(&data, FrameType::Key, 1392, 0, 20, 1, &mut 0, 0, 0).unwrap();
-	assert_eq!((batch.fec_blocks(), batch.fec_percentage()), (5, 20));
-	assert_eq!(batch.data_shards(), 985);
-	assert_eq!(batch.parity_shards(), 5 * 40);
-	let check = |frame: Vec<u8>| assert_eq!(&frame[8..8 + data.len()], &data[..]);
-	check(recover_extended_frame(&batch, |_, _| false).unwrap());
-	// A burst of exactly the parity count in every block.
-	check(recover_extended_frame(&batch, |_, i| (50..90).contains(&i)).unwrap());
-	// Scattered loss, data and parity alike, up to the parity count.
-	check(recover_extended_frame(&batch, |block, i| (i * 7 + block) % 6 == 0 && i < 6 * 40).unwrap());
-	// One more than the parity in a single block is unrecoverable.
-	assert!(recover_extended_frame(&batch, |block, i| block == 3 && i < 41).is_err());
-}
-
-/// The client's reassembly test (`tests/pyrowave_extended_fec.c` in
-/// Pyrolight's moonlight-common-c) feeds this exact frame through its
-/// queue, Reed-Solomon recovery and depacketizer. Rewrite the fixture with
-/// `MOONSHINE_UPDATE_FEC_FIXTURE=1` and copy it to the client.
-#[test]
-fn extended_fec_frame_matches_the_client_fixture() {
-	// 24-byte packets keep the fixture small: 849 data shards, one more
-	// than four 20%-protected blocks hold, so the frame needs five.
-	let data: Vec<u8> = (0..849 * 8 - 8).map(|i| (i * 131 + i / 7) as u8).collect();
-	let mut p = packetizer();
-	p.set_fec_layout(FecBlockLayout::Extended);
-	let batch = p.pack(&data, FrameType::Key, 24, 0, 20, 1, &mut 0, 9000, 3).unwrap();
-	assert_eq!((batch.fec_blocks(), batch.fec_percentage()), (5, 20));
-	let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/protocol/pyrowave-extended-fec.bin");
-	if std::env::var_os("MOONSHINE_UPDATE_FEC_FIXTURE").is_some() {
-		std::fs::write(&path, batch.as_bytes()).unwrap();
-	}
-	assert_eq!(std::fs::read(&path).unwrap(), batch.as_bytes());
-	assert_eq!(
-		&recover_extended_frame(&batch, |_, i| i % 7 == 1).unwrap()[8..8 + data.len()],
-		&data[..]
-	);
 }
 
 /// A flat 128×128 record frame (its first 12 blocks are the coarse bands):
@@ -782,12 +683,12 @@ fn record_frames_beyond_uniform_fec_keep_parity_on_the_critical_prefix() {
 		"the critical packet count names exactly the protected block"
 	);
 	let check = |rebuilt: Vec<u8>| assert_eq!(&rebuilt[8..8 + frame.len()], &frame[..]);
-	check(recover_extended_frame(&batch, |_, _| false).unwrap());
+	check(recover_frame(&batch, |_, _| false).unwrap());
 	// Up to the parity count of the prefix is recovered, data and parity alike.
-	check(recover_extended_frame(&batch, |block, i| block == 0 && [0, 7, 14].contains(&i)).unwrap());
-	assert!(recover_extended_frame(&batch, |block, i| block == 0 && i < 4).is_err());
+	check(recover_frame(&batch, |block, i| block == 0 && [0, 7, 14].contains(&i)).unwrap());
+	assert!(recover_frame(&batch, |block, i| block == 0 && i < 4).is_err());
 	// Detail has no parity: its loss is the client's partial frame, not recovery.
-	assert!(recover_extended_frame(&batch, |block, i| block == 1 && i == 0).is_err());
+	assert!(recover_frame(&batch, |block, i| block == 1 && i == 0).is_err());
 }
 
 #[test]
@@ -804,11 +705,10 @@ fn record_frames_that_fit_uniform_fec_keep_it_on_every_block() {
 fn only_record_frames_protect_a_critical_prefix() {
 	// The same bytes outside record framing have no prefix to protect.
 	let frame = record_frame(12, 270);
-	for dialect in [None, Some(PyroWaveDialect::NativeWireV1)] {
+	{
 		let mut p = packetizer();
-		p.set_pyrowave_dialect(dialect);
 		let batch = p.pack(&frame, FrameType::Key, 80, 0, 20, 1, &mut 0, 0, 0).unwrap();
-		assert_eq!(batch.parity_shards(), 0, "{dialect:?}");
+		assert_eq!(batch.parity_shards(), 0);
 	}
 }
 
@@ -1179,21 +1079,11 @@ fn prepare_pyrowave_mapped_matches_packetize_byte_for_byte() {
 	.unwrap();
 	let flat = mapped.to_vec();
 
-	for dialect in [
-		None,
-		Some(PyroWaveDialect::NativeWireV1),
-		Some(PyroWaveDialect::RecordFramed),
-	] {
+	for dialect in [None, Some(PyroWaveDialect::RecordFramed)] {
 		for encrypt in [false, true] {
-			for (packet_size, fec, layout) in [
-				(32, 0, FecBlockLayout::GameStream),
-				(80, 20, FecBlockLayout::GameStream),
-				(1392, 1, FecBlockLayout::GameStream),
-				(1392, 20, FecBlockLayout::Extended),
-			] {
+			for (packet_size, fec) in [(32, 0), (80, 20), (1392, 1), (1392, 20)] {
 				let mut ref_p = packetizer_with(encrypt);
 				ref_p.set_pyrowave_dialect(dialect);
-				ref_p.set_fec_layout(layout);
 				let mut ref_seq = u32::MAX - 5;
 				let expected = ref_p
 					.pack(&flat, FrameType::Key, packet_size, 0, fec, 77, &mut ref_seq, 9000, 12)
@@ -1201,17 +1091,12 @@ fn prepare_pyrowave_mapped_matches_packetize_byte_for_byte() {
 
 				let mut mapped_p = packetizer_with(encrypt);
 				mapped_p.set_pyrowave_dialect(dialect);
-				mapped_p.set_fec_layout(layout);
 				let pool = mapped_p.shard_pool();
 				let mut mapped_seq = u32::MAX - 5;
 				let mut warn = FecWarnings::default();
 				let prepared = prepare_pyrowave_mapped(
 					&mapped,
-					PyroWaveFraming {
-						dialect,
-						fec_layout: layout,
-						encrypt,
-					},
+					PyroWaveFraming { dialect, encrypt },
 					info(FrameType::Key, packet_size, 0, fec, 77, 9000, 12),
 					&pool,
 					&mut mapped_seq,
@@ -1257,7 +1142,7 @@ fn prepare_pyrowave_mapped_matches_packetize_byte_for_byte() {
 	)
 	.unwrap();
 	let blank_flat = blank_mapped.to_vec();
-	for dialect in [Some(PyroWaveDialect::NativeWireV1), Some(PyroWaveDialect::RecordFramed)] {
+	for dialect in [None, Some(PyroWaveDialect::RecordFramed)] {
 		let mut ref_p = packetizer_with(false);
 		ref_p.set_pyrowave_dialect(dialect);
 		let mut ref_seq = 0;
@@ -1274,7 +1159,6 @@ fn prepare_pyrowave_mapped_matches_packetize_byte_for_byte() {
 			&blank_mapped,
 			PyroWaveFraming {
 				dialect,
-				fec_layout: FecBlockLayout::GameStream,
 				encrypt: false,
 			},
 			info(FrameType::Key, 32, 0, 20, 1, 0, 0),
@@ -1346,7 +1230,6 @@ fn mapped_record_frames_find_the_critical_prefix_from_metadata() {
 			&mapped,
 			PyroWaveFraming {
 				dialect: Some(PyroWaveDialect::RecordFramed),
-				fec_layout: FecBlockLayout::GameStream,
 				encrypt,
 			},
 			info(FrameType::Key, 80, 0, 20, 3, 9000, 1),
@@ -1366,213 +1249,5 @@ fn mapped_record_frames_find_the_critical_prefix_from_metadata() {
 					.all(|&(_, percentage)| percentage == 0)
 			);
 		}
-	}
-}
-
-#[test]
-fn prepare_pyrowave_mapped_native_wire_v1_uses_contiguous_gpu_payload() {
-	use crate::session::stream::video::format::ChromaFormat;
-	use crate::session::stream::video::pyrowave::{MappedPyroWaveFrame, RawBitstreamPacket};
-
-	// Lay out non-zero blocks back-to-back from offset 0 in shuffled GPU
-	// allocation order (so `bitstream[..total]` != `mapped.to_vec()`), plus
-	// trailing unused buffer capacity.
-	let block_word_counts = [
-		4u32, 0, 17, 9, 0, 64, 3, 250, 12, 81, 0, 45, 33, 199, 7, 16, 400, 2, 111,
-	];
-	let alloc_order: Vec<usize> = (0..block_word_counts.len())
-		.filter(|&i| block_word_counts[i] != 0)
-		.rev()
-		.collect();
-	let mut offsets = vec![0u32; block_word_counts.len()];
-	let mut bitstream = Vec::new();
-	let mut word_cursor = 0u32;
-	for block_idx in alloc_order {
-		let words = block_word_counts[block_idx];
-		offsets[block_idx] = word_cursor;
-		let w0: u32 = ((block_idx as u32 * 0x1337) & 0xffff) | ((words & 0xfff) << 16) | (4u32 << 28);
-		let w1: u32 = ((block_idx as u32) & 0xff) | ((block_idx as u32) << 8);
-		bitstream.extend_from_slice(&w0.to_le_bytes());
-		bitstream.extend_from_slice(&w1.to_le_bytes());
-		for w in 2..words {
-			let val = (block_idx as u32).wrapping_mul(2654435761).wrapping_add(w);
-			bitstream.extend_from_slice(&val.to_le_bytes());
-		}
-		word_cursor += words;
-	}
-	let payload_bytes = word_cursor as usize * 4;
-	bitstream.resize(payload_bytes + 512, 0xcc);
-
-	let meta: Vec<RawBitstreamPacket> = block_word_counts
-		.iter()
-		.enumerate()
-		.map(|(i, &words)| RawBitstreamPacket {
-			offset_u32: offsets[i],
-			num_words: words,
-		})
-		.collect();
-
-	let mapped = MappedPyroWaveFrame::from_gpu_raw(
-		FrameShape {
-			width: 3840,
-			height: 2160,
-			chroma: ChromaFormat::Yuv420,
-			hdr: true,
-			narrow_range: false,
-		},
-		&meta,
-		&bitstream,
-		EncodeTimes::default(),
-	)
-	.unwrap();
-	assert_eq!(mapped.contiguous_payload(), Some(&bitstream[..payload_bytes]));
-
-	let mut contiguous_frame = Vec::with_capacity(8 + payload_bytes);
-	contiguous_frame.extend_from_slice(mapped.header());
-	contiguous_frame.extend_from_slice(&bitstream[..payload_bytes]);
-	let meta_ordered_frame = mapped.to_vec();
-	assert_ne!(contiguous_frame, meta_ordered_frame);
-
-	for encrypt in [false, true] {
-		for (packet_size, fec, layout) in [
-			(32, 0, FecBlockLayout::GameStream),
-			(80, 20, FecBlockLayout::GameStream),
-			(1392, 1, FecBlockLayout::GameStream),
-			(1392, 20, FecBlockLayout::Extended),
-		] {
-			// NativeWireV1 copies the contiguous GPU payload directly.
-			let mut ref_native = packetizer_with(encrypt);
-			ref_native.set_pyrowave_dialect(Some(PyroWaveDialect::NativeWireV1));
-			ref_native.set_fec_layout(layout);
-			let mut ref_seq = 100;
-			let expected_native = ref_native
-				.pack(
-					&contiguous_frame,
-					FrameType::Key,
-					packet_size,
-					0,
-					fec,
-					42,
-					&mut ref_seq,
-					9000,
-					7,
-				)
-				.unwrap();
-
-			let mut mapped_native = packetizer_with(encrypt);
-			mapped_native.set_pyrowave_dialect(Some(PyroWaveDialect::NativeWireV1));
-			mapped_native.set_fec_layout(layout);
-			let pool = mapped_native.shard_pool();
-			let mut mapped_seq = 100;
-			let mut warn = FecWarnings::default();
-			let prepared = prepare_pyrowave_mapped(
-				&mapped,
-				PyroWaveFraming {
-					dialect: Some(PyroWaveDialect::NativeWireV1),
-					fec_layout: layout,
-					encrypt,
-				},
-				info(FrameType::Key, packet_size, 0, fec, 42, 9000, 7),
-				&pool,
-				&mut mapped_seq,
-				&mut warn,
-			)
-			.unwrap();
-			let actual_native = mapped_native.finish_prepared(prepared).unwrap();
-			assert_eq!(mapped_seq, ref_seq);
-			assert_eq!(actual_native.as_bytes(), expected_native.as_bytes());
-
-			// RecordFramed keeps meta order and record-start flags even on contiguous GPU frames.
-			let mut ref_record = packetizer_with(encrypt);
-			ref_record.set_pyrowave_dialect(Some(PyroWaveDialect::RecordFramed));
-			ref_record.set_fec_layout(layout);
-			let mut ref_rec_seq = 100;
-			let expected_record = ref_record
-				.pack(
-					&meta_ordered_frame,
-					FrameType::Key,
-					packet_size,
-					0,
-					fec,
-					42,
-					&mut ref_rec_seq,
-					9000,
-					7,
-				)
-				.unwrap();
-
-			let mut mapped_record = packetizer_with(encrypt);
-			mapped_record.set_pyrowave_dialect(Some(PyroWaveDialect::RecordFramed));
-			mapped_record.set_fec_layout(layout);
-			let rec_pool = mapped_record.shard_pool();
-			let mut mapped_rec_seq = 100;
-			let mut rec_warn = FecWarnings::default();
-			let rec_prepared = prepare_pyrowave_mapped(
-				&mapped,
-				PyroWaveFraming {
-					dialect: Some(PyroWaveDialect::RecordFramed),
-					fec_layout: layout,
-					encrypt,
-				},
-				info(FrameType::Key, packet_size, 0, fec, 42, 9000, 7),
-				&rec_pool,
-				&mut mapped_rec_seq,
-				&mut rec_warn,
-			)
-			.unwrap();
-			let actual_record = mapped_record.finish_prepared(rec_prepared).unwrap();
-			assert_eq!(mapped_rec_seq, ref_rec_seq);
-			assert_eq!(actual_record.as_bytes(), expected_record.as_bytes());
-		}
-	}
-
-	// Verify blank GPU frame with exact shard-multiple payload size (16 + 8 = 24 bytes).
-	let blank_meta = [RawBitstreamPacket {
-		offset_u32: 0,
-		num_words: 0,
-	}];
-	let blank_mapped = MappedPyroWaveFrame::from_gpu_raw(
-		FrameShape {
-			width: 1920,
-			height: 1080,
-			chroma: ChromaFormat::Yuv420,
-			hdr: false,
-			narrow_range: false,
-		},
-		&blank_meta,
-		&[0u8; 8],
-		EncodeTimes::default(),
-	)
-	.unwrap();
-	assert_eq!(blank_mapped.contiguous_payload(), Some(&[][..]));
-	let blank_flat = blank_mapped.to_vec();
-	for packet_size in [32usize, 40, 1392] {
-		let mut ref_p = packetizer_with(false);
-		ref_p.set_pyrowave_dialect(Some(PyroWaveDialect::NativeWireV1));
-		let mut ref_seq = 0;
-		let expected = ref_p
-			.pack(&blank_flat, FrameType::Key, packet_size, 0, 20, 1, &mut ref_seq, 0, 0)
-			.unwrap();
-		let mut mapped_p = packetizer_with(false);
-		mapped_p.set_pyrowave_dialect(Some(PyroWaveDialect::NativeWireV1));
-		let pool = mapped_p.shard_pool();
-		let mut mapped_seq = 0;
-		let mut warn = FecWarnings::default();
-		let prepared = prepare_pyrowave_mapped(
-			&blank_mapped,
-			PyroWaveFraming {
-				dialect: Some(PyroWaveDialect::NativeWireV1),
-				fec_layout: FecBlockLayout::GameStream,
-				encrypt: false,
-			},
-			info(FrameType::Key, packet_size, 0, 20, 1, 0, 0),
-			&pool,
-			&mut mapped_seq,
-			&mut warn,
-		)
-		.unwrap();
-		let actual = mapped_p.finish_prepared(prepared).unwrap();
-		assert_eq!(mapped_seq, ref_seq);
-		assert_eq!(actual.as_bytes(), expected.as_bytes());
 	}
 }

@@ -229,7 +229,7 @@ RFC1918, CGNAT, link-local IPv4, ULA and Sunshine's IPv6 link-local range are
 LAN. Unlike Sunshine, a global IPv6 address on a prefix of `/64` or longer that
 one of the host's interfaces holds is also LAN: home networks hand out such
 prefixes, and a client on the same network would otherwise get WAN encryption
-(Pyrolight then requests video encryption, which costs AES-GCM on every
+(the client then requests video encryption, which costs AES-GCM on every
 PyroWave packet). Other addresses are WAN. A NAT or VPN can make a remote
 client appear local.
 The browser transport is separate and is not changed by these options.
@@ -262,7 +262,7 @@ encrypted or authenticated.
 | `fec_min_percentage` | integer (0–255), `0` | Lower bound for auto FEC. |
 | `fec_max_percentage` | integer (0–255), `25` | Upper bound for auto FEC. Use a value at least as large as the minimum; the controller raises a smaller maximum to the minimum. |
 | `pyrowave_queue` | string, `"auto"` | Queue selection and global priority for PyroWave. `"auto"` and `"graphics"` select graphics at normal (`MEDIUM`) priority. `"compute"` requests the async compute queue at `HIGH` global priority, which needs `CAP_SYS_NICE` on AMD; without it, compute runs at normal priority, and the library falls back to graphics when compute is unavailable. |
-| `pyrowave_pacing` | string, `"auto"` | How fast PyroWave frames are sent. A frame shows only once all of it arrived. `"bitrate"` spreads each frame across the time its size represents at the stream bitrate: safe on any path, but up to most of a frame interval of latency below the link's capacity. `"link"` sends it at 80% of the slower known wired link (the host's, and the client's when it reports one), never slower than the bitrate. `"auto"` uses link pacing only when both ends report wired Ethernet, which Pyrolight does; Wi-Fi, VPN and other clients get bitrate pacing. Use `"bitrate"` if a slower hop between two wired ends (a 1 GbE switch uplink, a powerline adapter) drops PyroWave frames. See [PyroWave pacing](PYROWAVE.md#transport-pacing-and-diagnostics). |
+| `pyrowave_pacing` | string, `"auto"` | How fast PyroWave frames are sent. A frame shows only once all of it arrived. `"bitrate"` spreads each frame across the time its size represents at the stream bitrate: safe on any path, but up to most of a frame interval of latency below the link's capacity. `"link"` sends it at 80% of the slower known wired link (the host's, and the client's when it reports one), never slower than the bitrate. `"auto"` uses link pacing only when both ends report wired Ethernet, which Nightjar does; Wi-Fi, VPN and other clients get bitrate pacing. Use `"bitrate"` if a slower hop between two wired ends (a 1 GbE switch uplink, a powerline adapter) drops PyroWave frames. See [PyroWave pacing](PYROWAVE.md#transport-pacing-and-diagnostics). |
 | `encoder` | string, `"auto"` | Encoder implementations for H.264/HEVC/AV1. `"auto"` uses Vulkan Video for every profile it encodes on the capture GPU and VA-API, then NVENC, for the profiles it cannot (for example on Intel GPUs, whose Mesa driver has no Vulkan Video encoder). `"vulkan"`, `"vaapi"` or `"nvenc"` use only that one; profiles it cannot encode are not offered. The startup check decides each profile's encoder, so a change takes effect after a restart. Desktop Mode has its own setting, [`desktop.encoder`](#desktop). See [GPU compatibility](GPU_COMPATIBILITY.md). |
 | `conversion_queue` | string, `"auto"` | Queue for the H.264/HEVC/AV1 RGB-to-YCbCr conversion. `"auto"` and `"compute"` use the device's dedicated compute family when it has one (otherwise graphics); `"graphics"` uses the graphics family. Normal queue priority in all modes. |
 | `encrypt` | boolean, `false` | Legacy LAN encryption opt-in. Prefer the explicit LAN/WAN encryption policies above. |
@@ -301,9 +301,9 @@ Requests whose datagram would exceed one UDP payload (65507 bytes) are rejected.
 | Setting | Type / default | Effect |
 | --- | --- | --- |
 | `port` | integer, `48000` | Audio listener port (UDP). |
-| `quality` | string, `"standard"` | Opus bitrate for clients that do not request one: `standard`, `high` or `maximum` (table below). Pyrolight sends its own **Audio quality** setting, which takes precedence. |
+| `quality` | string, `"standard"` | Opus bitrate of stereo and normal-quality surround audio: `standard`, `high` or `maximum` (table below). |
 | `opus_complexity` | integer, `10` | Opus encoder complexity from `0` to `10`. Lower values use less host CPU; values outside this range are rejected. |
-| `microphone` | boolean, `true` | Let clients send their microphone (Pyrolight's **Send microphone to the host**, Nightjar's **Send microphone to the PC**). The client turns it on; nothing is received otherwise. Game Mode applications get it as the default input device; in Desktop Mode, choose **Pyroshine client microphone** as the input. |
+| `microphone` | boolean, `true` | Let clients send their microphone (Nightjar's **Send microphone to the PC**). The client turns it on; nothing is received otherwise. Game Mode applications get it as the default input device; in Desktop Mode, choose **Pyroshine client microphone** as the input. |
 | `microphone_port` | integer, `48001` | Microphone listener port (UDP), used while `microphone` is on. |
 
 For example, set complexity to `6` to reduce encoding CPU use:
@@ -321,8 +321,7 @@ opus_complexity = 6
 
 Every Moonlight-compatible client decodes these bitrates; only the bitrate
 changes, not the stream layout. A client that requests GameStream high-quality
-surround (Moonlight does at 15 Mbit/s and above; Pyrolight at **High** and
-**Maximum**) gets its fixed 1536 kbit/s 5.1 or 2048 kbit/s 7.1 layout instead.
+surround (Moonlight does at 15 Mbit/s and above) gets its fixed 1536 kbit/s 5.1 or 2048 kbit/s 7.1 layout instead.
 
 Channel count, resolution, FPS, bitrate, and video codec are negotiated with the
 client; they are not additional `config.toml` settings. Audio supports 5/10 ms
@@ -409,7 +408,7 @@ suppress_home = true
 | --- | --- | --- |
 | `gpu` | optional string, automatic selection | Select a DRM render node using an absolute path (such as `/dev/dri/renderD128`), render-node name, or case-insensitive substring of its device `uevent` information (such as a PCI identifier). `MOONSHINE_RENDER_NODE`, if set, overrides this. |
 | `capture_mode` | string, `"auto"` | `auto` directly exports a fullscreen DMA-BUF only when it represents the complete visible scene; `composited` forces GLES scene composition for compatibility diagnosis. |
-| `vrr_capture` | string, `"auto"` | `auto` captures each new frame as the application presents it, at up to the stream's frame rate, when the client requests VRR presentation (Pyrolight with VRR enabled sends `clientVrrRequested`); other clients keep the fixed refresh clock. `off` always uses the fixed refresh clock. See [capture pacing](PIPELINE_OPTIMIZATION.md#capture-pacing-and-source-timing). |
+| `vrr_capture` | string, `"auto"` | `auto` captures each new frame as the application presents it, at up to the stream's frame rate, when the client requests VRR presentation (Nightjar with Real VRR sends `clientVrrRequested`); other clients keep the fixed refresh clock. `off` always uses the fixed refresh clock. See [capture pacing](PIPELINE_OPTIMIZATION.md#capture-pacing-and-source-timing). |
 | `detached_frame_rate` | integer, `0` | Frame callbacks per second while no client receives the stream (detached or reconnecting), which paces most games (FIFO presentation) to that rate to save power and GPU time while nobody watches. `0` keeps the stream's rate. A returning client gets the stream rate on the next refresh. Games that render without waiting for the compositor are unaffected, and games may treat the lower rate like a slow display. |
 | `hdr` | boolean, `true` | Allow HDR when both the GPU probe and client support it. Disabling it also stops advertising HDR support. |
 | `steam_mode` | boolean, `true` | Enable Steam window filtering and use the Steam-controlled focus strategy, similar to Gamescope's `-e`. |

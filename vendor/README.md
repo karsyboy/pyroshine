@@ -36,8 +36,9 @@ that `SOURCE_REVISION` in `pyrowave.rs` and Nix's `upstreamRevision` equal the
 base commit. Its Granite changes are patch files inside the series
 (`vendor/pyrowave/patches/`), applied by the vendored `checkout_granite.sh` or
 by Nix to the pinned Granite; changing a Granite shader also means regenerating
-`shaders/slangmosh_scaler.hpp` in the same patch. Pyrolight builds its decoder
-from this tree at a pinned Pyroshine commit.
+`shaders/slangmosh_scaler.hpp` in the same patch. Nightjar pins its own
+decoder build of the same upstream, so bitstream changes must stay decodable
+by it.
 
 Nix includes the Pixelforge source tree through `nix/package.nix`'s vendor fileset.
 

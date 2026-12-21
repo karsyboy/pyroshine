@@ -113,7 +113,6 @@ export interface AudioDetails {
   encrypted: boolean;
   /** The remaining fields are absent from older daemons. */
   quality?: "standard" | "high" | "maximum" | null;
-  quality_requested?: boolean;
   opus_streams?: number;
   opus_coupled_streams?: number;
   sample_rate_hz?: number;

@@ -261,9 +261,6 @@ fn session_details(
 				),
 				pyrowave_dialect: video.pyrowave_dialect.map(|dialect| {
 					match dialect {
-						crate::session::stream::video::pyrowave_protocol::PyroWaveDialect::NativeWireV1 => {
-							"native_wire_v1"
-						},
 						crate::session::stream::video::pyrowave_protocol::PyroWaveDialect::RecordFramed => {
 							"record_framed"
 						},
@@ -364,7 +361,6 @@ fn audio_details(audio: AudioStreamContext) -> AudioDetails {
 			}
 			.into(),
 		),
-		quality_requested: audio.audio_config.quality_requested,
 		opus_streams: audio.audio_config.stream_config.streams,
 		opus_coupled_streams: audio.audio_config.stream_config.coupled_streams,
 		sample_rate_hz: audio.sample_rate_hz(),
@@ -376,13 +372,11 @@ mod audio_details_tests {
 	use super::*;
 	use crate::session::stream::audio::{AudioChannels, AudioConfig};
 
-	/// The dashboard reports the level, who chose it, the Opus layout and the
+	/// The dashboard reports the level, the Opus layout and the
 	/// bitrate the encoder actually uses.
 	#[test]
 	fn audio_details_report_quality_layout_and_encoded_bitrate() {
-		let mut config =
-			AudioConfig::from_channels(AudioChannels::Stereo, 0x3, false).with_quality(AudioQuality::Maximum);
-		config.quality_requested = true;
+		let config = AudioConfig::from_channels(AudioChannels::Stereo, 0x3, false).with_quality(AudioQuality::Maximum);
 		let stereo = audio_details(AudioStreamContext {
 			packet_duration_ms: 5,
 			qos: false,
@@ -390,7 +384,6 @@ mod audio_details_tests {
 			encrypt_audio: true,
 		});
 		assert_eq!(stereo.quality.as_deref(), Some("maximum"));
-		assert!(stereo.quality_requested);
 		assert!(!stereo.high_quality);
 		assert_eq!(stereo.opus_bitrate_bps, 512_000);
 		assert_eq!((stereo.opus_streams, stereo.opus_coupled_streams), (1, 1));
@@ -405,7 +398,6 @@ mod audio_details_tests {
 			encrypt_audio: false,
 		});
 		assert_eq!(surround.quality.as_deref(), Some("standard"));
-		assert!(!surround.quality_requested);
 		assert!(surround.high_quality);
 		assert_eq!(surround.opus_bitrate_bps, 1_088_000);
 		assert_eq!((surround.opus_streams, surround.opus_coupled_streams), (8, 0));

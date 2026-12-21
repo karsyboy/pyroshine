@@ -27,7 +27,7 @@ pub enum Command {
 	},
 	/// Run health checks and report results, then exit.
 	Healthcheck,
-	/// Pair a Moonlight or Pyrolight device with the running server.
+	/// Pair a Nightjar or Moonlight device with the running server.
 	Pair {
 		/// Optional name for the paired device.
 		#[arg(long)]

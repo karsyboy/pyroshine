@@ -77,16 +77,9 @@ impl Webserver {
 	}
 }
 
-/// The `/applist` document for `catalog`.
-///
-/// Besides Moonlight's fields, each `<App>` carries one `<PyroshineSource>`
-/// per launcher identity it starts (`steam:892970`; see
-/// [`CatalogSnapshot::launcher_identities`](crate::app_scanner::catalog::CatalogSnapshot::launcher_identities)), so an integration such as
-/// PyroDeck can find a Steam game by its app ID instead of by title.
-/// Moonlight clients ignore unknown elements. The list is only served to
-/// paired clients, like the titles themselves.
+/// The `/applist` document for `catalog`: Moonlight's fields for each offered
+/// entry. The list is only served to paired clients, like the titles themselves.
 fn app_list_xml(catalog: &crate::app_scanner::CatalogSnapshot, hdr_supported: bool) -> String {
-	let identities = catalog.launcher_identities();
 	let mut response = "<root status_code=\"200\">".to_string();
 	for entry in catalog.offered() {
 		response += "<App>";
@@ -98,9 +91,6 @@ fn app_list_xml(catalog: &crate::app_scanner::CatalogSnapshot, hdr_supported: bo
 		response += format!("<IsHdrSupported>{hdr_supported}</IsHdrSupported>").as_ref();
 		response += format!("<AppTitle>{}</AppTitle>", escape_xml(&entry.application.title)).as_ref();
 		response += format!("<ID>{}</ID>", entry.id).as_ref();
-		for source in identities.get(entry.key.as_str()).into_iter().flatten() {
-			response += format!("<PyroshineSource>{}</PyroshineSource>", escape_xml(source)).as_ref();
-		}
 
 		response += "</App>";
 	}
@@ -141,7 +131,7 @@ mod app_list_tests {
 	}
 
 	#[test]
-	fn applist_reports_launcher_identities_beside_moonlight_fields() {
+	fn applist_reports_moonlight_fields_of_offered_entries() {
 		let catalog = CatalogSnapshot::new(
 			1,
 			vec![
@@ -161,8 +151,7 @@ mod app_list_tests {
 			xml,
 			"<root status_code=\"200\">\
 			 <App><IsHdrSupported>1</IsHdrSupported><AppTitle>Desktop &amp; More</AppTitle><ID>11</ID></App>\
-			 <App><IsHdrSupported>1</IsHdrSupported><AppTitle>Valheim</AppTitle><ID>22</ID>\
-			 <PyroshineSource>steam:892970</PyroshineSource></App>\
+			 <App><IsHdrSupported>1</IsHdrSupported><AppTitle>Valheim</AppTitle><ID>22</ID></App>\
 			 </root>"
 		);
 	}

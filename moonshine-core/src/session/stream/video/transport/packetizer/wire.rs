@@ -67,6 +67,17 @@ pub(super) fn video_frame_header(
 	header
 }
 
+/// GameStream has two bits each for the current (bits 4–5) and last (bits 6–7)
+/// FEC block index of `NV_VIDEO_PACKET::multiFecBlocks`, so a frame spans at
+/// most four Reed-Solomon blocks of 255 shards.
+pub(crate) const MAX_FEC_BLOCKS: usize = 4;
+
+/// The `multiFecBlocks` byte of a shard in block `block` of `last + 1`.
+pub(super) const fn multi_fec_blocks(block: usize, last: usize) -> u8 {
+	debug_assert!(block <= last && last < MAX_FEC_BLOCKS);
+	(((block & 3) << 4) | ((last & 3) << 6)) as u8
+}
+
 /// The data-shard count and parity percentage of a `fecInfo` word; the shard's
 /// index within its block belongs at bit 12.
 pub(super) fn fec_info_base(block: FecBlock) -> u32 {

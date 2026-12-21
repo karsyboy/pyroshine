@@ -1,17 +1,18 @@
-//! PyroWave setup contract. Codec API and transport dialect are independent.
+//! PyroWave setup contract: the record-framed dialect that Nightjar and other
+//! Nonary-derived clients use. Codec API and transport framing are independent.
 /// Shared block format, verified against Nonary's vendored codec.
 pub const BITSTREAM_ID: &str = "186f0393";
+/// How PyroWave frames travel. Record framing is the only dialect: shards that
+/// start a record are flagged and the first shard names the critical prefix,
+/// so a client can decode a frame that lost detail packets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PyroWaveDialect {
-	NativeWireV1,
 	RecordFramed,
 }
 impl PyroWaveDialect {
-	/// Older native peers echo version 1. Nonary advertises record support by
-	/// feature bit 1 or its documented adaptive-FEC attribute. No UA heuristics.
+	/// A record client announces itself by feature bit 1 (Nightjar) or by Nonary's
+	/// documented adaptive-FEC attribute. No user-agent heuristics.
 	pub fn negotiate(
-		version: Option<&str>,
-		dialect: Option<&str>,
 		bitstream: Option<&str>,
 		features: Option<&str>,
 		adaptive_fec: Option<&str>,
@@ -25,107 +26,31 @@ impl PyroWaveDialect {
 		if adaptive_fec.is_some_and(|s| s != "0" && s != "1") {
 			return Err("Malformed PyroWave adaptive FEC attribute");
 		}
-		let record = features.is_some_and(|f| f & 1 != 0) || adaptive_fec.is_some();
-		if let Some(version) = version {
-			if version != "1" {
-				return Err("Unsupported PyroWave native wire version; expected 1");
-			}
-			if record || dialect.is_some_and(|d| d != "native-wire-v1") {
-				return Err("Contradictory PyroWave transport attributes");
-			}
-			return Ok(Self::NativeWireV1);
-		}
-		if record && dialect.is_none_or(|d| d == "record-framed") {
+		if features.is_some_and(|f| f & 1 != 0) || adaptive_fec.is_some() {
 			return Ok(Self::RecordFramed);
 		}
-		Err("Unsupported PyroWave protocol dialect; native requires version 1, records require feature bit 1")
+		Err(
+			"Unsupported PyroWave client: Pyroshine sends record-framed PyroWave, announced by feature bit 1 (Nightjar)",
+		)
 	}
 }
-/// DESCRIBE attribute naming the `x-nv-vqos[0].bitStreamFormat` value a
-/// client should send for PyroWave: upstream's reservation,
-/// [`PYROWAVE_BITSTREAM_FORMAT`](super::format::PYROWAVE_BITSTREAM_FORMAT).
-/// Clients that do not know it send 16 or 3, which ANNOUNCE still accepts.
-/// The name avoids the `bitstream` prefix, which other parsers match loosely.
-pub const ANNOUNCE_FORMAT_ATTRIBUTE: &str = "x-ss-pyrowave.announceFormat";
-/// SDP attribute of the extended FEC block layout. The host advertises the
-/// layout it supports in DESCRIBE; a client that implements it echoes the
-/// same value in ANNOUNCE, and only then does the host use it.
-pub const FEC_BLOCKS_ATTRIBUTE: &str = "x-ss-pyrowave.fecBlocks";
-/// DESCRIBE offers it with [`LINK_MBPS_OFFER`]; a client that understands it
-/// answers in ANNOUNCE with the speed in Mb/s of its own wired Ethernet link to
-/// the host, and omits it on Wi-Fi or an unknown link.
-pub const LINK_MBPS_ATTRIBUTE: &str = "x-ss-pyrowave.linkMbps";
-pub const LINK_MBPS_OFFER: &str = "1";
-/// Nightjar's form of [`LINK_MBPS_ATTRIBUTE`] (Rubylight's
-/// `rubylight_protocol` names): sent unasked in every ANNOUNCE whose route is
-/// a known-speed wired link, never as 0.
-pub const RECORD_LINK_MBPS_ATTRIBUTE: &str = "x-ss-video[0].pyrowaveLinkMbps";
+/// The client's own wired link speed in Mb/s (Rubylight's `rubylight_protocol`
+/// name, which Nightjar sends unasked in every ANNOUNCE whose route is a
+/// known-speed wired link, never as 0).
+pub const LINK_MBPS_ATTRIBUTE: &str = "x-ss-video[0].pyrowaveLinkMbps";
 /// Nightjar's `1` when its route to the host is wireless; absent otherwise.
 pub const CLIENT_WIRELESS_ATTRIBUTE: &str = "x-rl-video[0].clientWireless";
-
-/// How many Reed-Solomon blocks one video frame may span, and how their
-/// indices are written to `NV_VIDEO_PACKET::multiFecBlocks`.
-///
-/// GameStream has two bits each for the current (bits 4–5) and last
-/// (bits 6–7) block index, so at most four blocks of 255 shards protect a
-/// frame. At 1392-byte packets that keeps 20% parity only up to 848 data
-/// shards (about 1.1 Gb/s at 120 FPS); larger frames lose most of their
-/// parity. The extended layout carries the high two bits of each index in the
-/// byte's low nibble (bits 0–1 current, bits 2–3 last), which GameStream
-/// senders leave zero, for up to sixteen blocks. It is never inferred from
-/// packets: only a client that echoed [`FEC_BLOCKS_ATTRIBUTE`] receives it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FecBlockLayout {
-	#[default]
-	GameStream,
-	Extended,
-}
-impl FecBlockLayout {
-	/// The value both sides exchange for [`Self::Extended`].
-	pub const EXTENDED_VALUE: &'static str = "16";
-
-	/// Select the layout from the client's ANNOUNCE. Conventional codecs and
-	/// PyroWave clients that do not echo the attribute keep GameStream's.
-	pub fn negotiate(pyrowave: bool, attribute: Option<&str>) -> Result<Self, &'static str> {
-		match attribute {
-			_ if !pyrowave => Ok(Self::GameStream),
-			None => Ok(Self::GameStream),
-			Some(Self::EXTENDED_VALUE) => Ok(Self::Extended),
-			Some(_) => Err("Unsupported PyroWave FEC block layout; expected 16"),
-		}
-	}
-
-	pub const fn max_blocks(self) -> usize {
-		match self {
-			Self::GameStream => 4,
-			Self::Extended => 16,
-		}
-	}
-
-	/// The `multiFecBlocks` byte of a shard in block `block` of `last + 1`.
-	/// Identical to GameStream's encoding whenever both indices are below 4.
-	pub(crate) const fn encode(self, block: usize, last: usize) -> u8 {
-		debug_assert!(block <= last && last < self.max_blocks());
-		(((block & 3) << 4) | ((last & 3) << 6) | ((block >> 2) & 3) | (((last >> 2) & 3) << 2)) as u8
-	}
-}
 
 /// Whether a record-framed client converts PyroWave planes by the control
 /// stream's HDR mode rather than by the sequence header, so SDR frames of an
 /// HDR10 stream can be sent as SDR with HDR mode off (the Rubylight host's
 /// convention).
 ///
-/// Nightjar does, and announces records by feature bit 1 alone. Pyrolight's
-/// record mode (explicit `x-ss-pyrowave.dialect` echo) and Nonary builds that
-/// send the adaptive FEC or bitrate attributes treat zero header color bits
-/// as "the negotiated format" and would show such SDR frames as PQ, so they
-/// keep every frame in HDR10.
-pub fn record_client_follows_hdr_mode(
-	dialect: Option<&str>,
-	adaptive_fec: Option<&str>,
-	adaptive_bitrate: Option<&str>,
-) -> bool {
-	dialect.is_none() && adaptive_fec.is_none() && adaptive_bitrate.is_none()
+/// Nightjar does. Nonary builds that send the adaptive FEC or bitrate
+/// attributes treat zero header color bits as "the negotiated format" and
+/// would show such SDR frames as PQ, so they keep every frame in HDR10.
+pub fn record_client_follows_hdr_mode(adaptive_fec: Option<&str>, adaptive_bitrate: Option<&str>) -> bool {
+	adaptive_fec.is_none() && adaptive_bitrate.is_none()
 }
 
 /// Which packets of a flat record frame start at a record, and how many the
@@ -196,61 +121,27 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn only_bare_feature_bit_record_clients_follow_hdr_mode() {
-		assert!(record_client_follows_hdr_mode(None, None, None));
-		assert!(!record_client_follows_hdr_mode(Some("record-framed"), None, None));
-		assert!(!record_client_follows_hdr_mode(None, Some("0"), None));
-		assert!(!record_client_follows_hdr_mode(None, None, Some("1")));
+	fn only_clients_without_nonary_attributes_follow_hdr_mode() {
+		assert!(record_client_follows_hdr_mode(None, None));
+		assert!(!record_client_follows_hdr_mode(Some("0"), None));
+		assert!(!record_client_follows_hdr_mode(None, Some("1")));
 	}
 	#[test]
-	fn fec_block_layout_is_explicit_and_pyrowave_only() {
-		assert_eq!(FecBlockLayout::negotiate(true, None), Ok(FecBlockLayout::GameStream));
+	fn record_clients_are_explicit() {
 		assert_eq!(
-			FecBlockLayout::negotiate(true, Some("16")),
-			Ok(FecBlockLayout::Extended)
-		);
-		assert!(FecBlockLayout::negotiate(true, Some("4")).is_err());
-		assert!(FecBlockLayout::negotiate(true, Some("32")).is_err());
-		assert!(FecBlockLayout::negotiate(true, Some("sixteen")).is_err());
-		// Conventional codecs never change their GameStream wire format.
-		assert_eq!(
-			FecBlockLayout::negotiate(false, Some("16")),
-			Ok(FecBlockLayout::GameStream)
-		);
-	}
-	#[test]
-	fn extended_block_indices_keep_the_gamestream_bits() {
-		for layout in [FecBlockLayout::GameStream, FecBlockLayout::Extended] {
-			for last in 0..4 {
-				for block in 0..=last {
-					assert_eq!(layout.encode(block, last), ((block << 4) | (last << 6)) as u8);
-				}
-			}
-		}
-		let extended = FecBlockLayout::Extended;
-		for last in 0..16usize {
-			for block in 0..=last {
-				let byte = extended.encode(block, last) as usize;
-				assert_eq!((byte >> 4) & 3 | (byte & 3) << 2, block);
-				assert_eq!((byte >> 6) & 3 | ((byte >> 2) & 3) << 2, last);
-			}
-		}
-	}
-	#[test]
-	fn native_and_nonary_are_explicit() {
-		assert_eq!(
-			PyroWaveDialect::negotiate(Some("1"), None, None, None, None),
-			Ok(PyroWaveDialect::NativeWireV1)
-		);
-		assert_eq!(
-			PyroWaveDialect::negotiate(None, None, None, Some("1"), Some("0")),
+			PyroWaveDialect::negotiate(None, Some("1"), None),
 			Ok(PyroWaveDialect::RecordFramed)
 		);
-		assert!(PyroWaveDialect::negotiate(None, None, None, None, None).is_err());
-		assert!(PyroWaveDialect::negotiate(Some("2"), None, None, None, None).is_err());
-		assert!(PyroWaveDialect::negotiate(Some("1"), None, None, Some("1"), None).is_err());
-		assert!(PyroWaveDialect::negotiate(None, None, Some("unknown"), Some("1"), None).is_err());
-		assert!(PyroWaveDialect::negotiate(None, None, None, Some("junk"), None).is_err());
+		assert_eq!(
+			PyroWaveDialect::negotiate(Some(BITSTREAM_ID), None, Some("0")),
+			Ok(PyroWaveDialect::RecordFramed)
+		);
+		// A native wire v1 client announced only a version; it is not served.
+		assert!(PyroWaveDialect::negotiate(None, None, None).is_err());
+		assert!(PyroWaveDialect::negotiate(None, Some("2"), None).is_err());
+		assert!(PyroWaveDialect::negotiate(Some("unknown"), Some("1"), None).is_err());
+		assert!(PyroWaveDialect::negotiate(None, Some("junk"), None).is_err());
+		assert!(PyroWaveDialect::negotiate(None, None, Some("2")).is_err());
 	}
 	#[test]
 	fn prefix_and_record_starts_are_bounded() {

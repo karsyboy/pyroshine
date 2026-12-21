@@ -37,8 +37,6 @@ moonshine-bench [OPTIONS] <COMMAND>
 | `--conversion-queue <mode>` | `auto` | H.264/HEVC/AV1 conversion queue: `auto`/`compute` (dedicated compute family when present) or `graphics` |
 | `--detached-frame-rate <N>` | `0` | Frame callbacks per second while no client receives the stream, as [`compositor.detached_frame_rate`](CONFIGURATION.md#compositor); measure with `--detach-seconds` |
 | `--fec-threads <N>` | `0` | FEC parity threads per stream, as [`stream.video.fec_threads`](CONFIGURATION.md#streamvideo): `0` scales with the host's CPU threads |
-| `--pyrowave-record` | off | Use PyroWave's record-framed dialect as Nightjar does: SDR frames of an HDR stream are encoded as 10-bit sRGB SDR (BT.709 primaries and matrix) |
-| `--pyrowave-fec-blocks-extended` | off | Use the extended FEC block layout Pyrolight negotiates (up to 16 blocks per frame) instead of GameStream's four, so large frames keep the requested parity |
 | `--pyrowave-queue <mode>` | `auto` | Compare PyroWave `auto` (graphics), `graphics`, or explicit `compute` at normal queue priority |
 | `--pyrowave-matrix` | off | Run the PyroWave 1080p/1440p/4K matrix across 60/120/144 FPS |
 | `--resolution <WxH>` | `1920x1080` | Stream resolution |
@@ -53,7 +51,7 @@ moonshine-bench [OPTIONS] <COMMAND>
 | `--codec <codec>` | `h264` | Video codec: `h264`, `hevc`, `av1`, or `pyrowave` |
 | `--chroma <mode>` | `420` | Chroma sampling: `420` or `444`, subject to codec support |
 | `--bit-depth <N>` | `8` (SDR), `10` (HDR) | Select `8` or `10` bits; incompatible formats are rejected |
-| `--full-range` | off | Use full-range YCbCr (PyroWave's default, as Pyrolight requests) |
+| `--full-range` | off | Use full-range YCbCr (PyroWave's default) |
 | `--limited-range` | off | Use limited-range YCbCr, also for PyroWave (the default of Moonlight clients such as Nightjar) |
 | `--duration <N>` | `0` | Seconds to run before stopping (`0` = run until Ctrl+C) |
 | `--warmup <N>` | `4` | Seconds to discard before recording stats |
@@ -420,13 +418,13 @@ frame budget, optionally beside the GPU-bound `gpuload` probe (`--gpu-load
 delivered FPS, missed capture slots, frame age, send and packetization time,
 encoded and submitted UDP Mb/s, effective FEC, frames outstanding at
 submission, process CPU and peak RSS, and keeps each run's JSON. Arguments
-after `--` go to `moonshine-bench`, for example `--pyrowave-fec-blocks-extended`;
+after `--` go to `moonshine-bench`, for example `--encrypt-video`;
 `MOONSHINE_PYROWAVE_FRAMES_IN_FLIGHT=1` reproduces the serialized pipeline.
 
 ```sh
 scripts/pyrowave_high_bitrate/run.py --label after --bench target/release/moonshine-bench \
   --pyrowave-lib /usr/lib/libpyrowave-shared.so.1 --out runs/after --cpu-load 12 \
-  -- --pyrowave-fec-blocks-extended
+  -- --encrypt-video
 ```
 
 Noise is a worst case for the encoder and the transport, not a game; the

@@ -321,23 +321,8 @@ impl Webserver {
 		Ok(encrypted_rtsp)
 	}
 
-	pub(super) async fn cancel(&self, params: HashMap<String, String>) -> Response<Full<Bytes>> {
-		let stopped = if let Some(expected) = params.get("expectedAppId") {
-			let Ok(expected) = expected.parse::<i32>() else {
-				return xml_error(400, "Invalid expectedAppId");
-			};
-			if expected <= 0 {
-				return xml_error(400, "Invalid expectedAppId");
-			}
-			match self.session_manager.stop_session_if_application(expected).await {
-				Ok(false) => return xml_error(409, "The running application changed"),
-				Ok(true) => Ok(()),
-				Err(error) => Err(error),
-			}
-		} else {
-			self.session_manager.stop_session().await
-		};
-		if let Err(error) = stopped {
+	pub(super) async fn cancel(&self) -> Response<Full<Bytes>> {
+		if let Err(error) = self.session_manager.stop_session().await {
 			let message = "Failed to stop session".to_string();
 			tracing::warn!(%error, "{message}");
 			return bad_request(message);

@@ -38,7 +38,7 @@ and profiles; the GPU model alone does not tell you what works. See
   | Fedora | `sudo dnf install libva intel-media-driver` (RPM Fusion) |
 
 - A GPU with no usable encoder still starts the server and offers only
-  PyroWave to Pyrolight.
+  PyroWave to Nightjar.
 
 **Application sandbox.** Every Game Mode application runs in a
 [bubblewrap](https://github.com/containers/bubblewrap) sandbox, which needs
@@ -47,11 +47,11 @@ On Ubuntu 23.10 and newer, the `.deb` and the portable installer add the
 AppArmor profile that allows the namespaces
 ([fix if it is not loaded](TIPS.md#ubuntu-allow-the-application-sandbox)).
 
-**Optional features.** PyroWave needs Pyrolight, the bundled encoder library
+**Optional features.** PyroWave needs Nightjar, the bundled encoder library
 and a hardware Vulkan GPU with compute, timeline semaphores and external
 memory; software Vulkan is refused. HDR needs a compatible game, a 10-bit
-profile, client and display. VRR needs Pyrolight's VRR presentation and a VRR
-display. See [PyroWave](PYROWAVE.md) and [native HDR](NATIVE_PRESENTATION.md).
+profile, client and display. VRR needs a client that presents by VRR (Nightjar's
+Real VRR) and a VRR display. See [PyroWave](PYROWAVE.md) and [native HDR](NATIVE_PRESENTATION.md).
 
 Where a sandbox blocks `kcmp(2)` (Podman's default seccomp profile, Flatpak),
 Pyroshine compares DMA-BUF inode numbers instead and still streams.

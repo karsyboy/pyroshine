@@ -16,10 +16,8 @@ pub use self::codecs::{
 	CODEC_AV1_HIGH_8444, CODEC_AV1_HIGH_10444, CODEC_AV1_MAIN8, CODEC_AV1_MAIN10, CODEC_H264, CODEC_H264_HIGH_8444,
 	CODEC_HEVC, CODEC_HEVC_MAIN10, CODEC_HEVC_REXT_8444, CODEC_HEVC_REXT_10444, CODEC_PROFILES, CODEC_PYROWAVE,
 	CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR, CODEC_PYROWAVE_MASK, LEGACY_CODEC_PYROWAVE, LEGACY_CODEC_PYROWAVE_444,
-	LEGACY_CODEC_PYROWAVE_HDR, LEGACY_CODEC_PYROWAVE_RECORD_HDR444, WIRE_SCM_PYROWAVE, WIRE_SCM_PYROWAVE_444,
-	WIRE_SCM_PYROWAVE_HDR10, WIRE_SCM_PYROWAVE_HDR10_444, WIRE_SCM_PYROWAVE_MASK, advertised_pyrowave_modes,
-	codec_profile_labels, legacy_pyrowave_modes, profile_bit, server_codec_mode_support, supports_video_format,
-	upstream_pyrowave_modes,
+	LEGACY_CODEC_PYROWAVE_HDR, LEGACY_CODEC_PYROWAVE_RECORD_HDR444, codec_profile_labels, legacy_pyrowave_modes,
+	profile_bit, server_codec_mode_support, supports_video_format,
 };
 pub(crate) use self::encoders::probe_vulkan_capabilities;
 use self::encoders::{COLOR_CONVERSION, check_codecs, check_color_conversion};

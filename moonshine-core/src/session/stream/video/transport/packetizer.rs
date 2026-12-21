@@ -21,10 +21,9 @@ pub(crate) use self::plan::{FecWarnings, FrameInfo, MAX_SHARDS};
 pub(crate) use self::pyrowave::{PyroWaveFraming, prepare_pyrowave_mapped};
 pub(in crate::session::stream::video) use self::wire::ENC_PREFIX_SIZE;
 pub(crate) use self::wire::{FrameType, MIN_VIDEO_PACKET_SIZE, wire_shard_size};
-use self::wire::{NV_PACKET_OFFSET, NV_VIDEO_PACKET_SIZE, PAYLOAD_OFFSET, fec_info_base};
+use self::wire::{NV_PACKET_OFFSET, NV_VIDEO_PACKET_SIZE, PAYLOAD_OFFSET, fec_info_base, multi_fec_blocks};
 use self::writer::ShardPayloadWriter;
 use crate::session::SessionKeysReceiver;
-use crate::session::stream::video::pyrowave_protocol::FecBlockLayout;
 use crate::session::stream::video::transport::shard_batch::{ShardBatch, ShardBuf, ShardBufferPool};
 
 /// Why a frame could not be packetized.
@@ -32,7 +31,7 @@ use crate::session::stream::video::transport::shard_batch::{ShardBatch, ShardBuf
 pub(crate) enum PacketizeError {
 	#[error("a packet size of {0} bytes leaves no room for a payload")]
 	PacketSize(usize),
-	#[error("{data_shards} data shards exceed the {max_blocks} negotiated FEC blocks")]
+	#[error("{data_shards} data shards exceed {max_blocks} FEC blocks")]
 	FrameTooLarge { data_shards: usize, max_blocks: usize },
 	#[error("the PyroWave bitstream does not consist of complete records")]
 	Records,
@@ -47,8 +46,6 @@ pub(crate) enum PacketizeError {
 }
 
 pub(crate) struct Packetizer {
-	/// How many FEC blocks a frame may span (see [`FecBlockLayout`]).
-	fec_layout: FecBlockLayout,
 	encryption: VideoEncryption,
 	warnings: FecWarnings,
 	/// The stream's FEC thread pool (see `fec_pool::fec_thread_pool`).
@@ -106,7 +103,6 @@ impl PreparedFrame {
 impl Packetizer {
 	pub fn new(encrypt: bool, keys_rx: SessionKeysReceiver) -> Self {
 		Self {
-			fec_layout: FecBlockLayout::GameStream,
 			encryption: VideoEncryption::new(encrypt, keys_rx),
 			warnings: FecWarnings::default(),
 			fec_pool: None,
@@ -118,12 +114,6 @@ impl Packetizer {
 	pub(crate) fn with_fec_pool(mut self, pool: Option<Arc<rayon::ThreadPool>>) -> Self {
 		self.fec_pool = pool;
 		self
-	}
-
-	/// Use the block layout the client negotiated. Only PyroWave clients that
-	/// echoed the extended layout may receive more than four blocks.
-	pub fn set_fec_layout(&mut self, layout: FecBlockLayout) {
-		self.fec_layout = layout;
 	}
 
 	/// Shared backing buffer pool for preparing shards directly on the encoder thread.
@@ -141,7 +131,7 @@ impl Packetizer {
 	) -> Result<ShardBatch, PacketizeError> {
 		// Before any work, and before the frame's sequence numbers are used.
 		self.encryption.refresh()?;
-		let plan = FramePlan::new(frame, encoded_data.len(), self.fec_layout, None, &mut self.warnings)?;
+		let plan = FramePlan::new(frame, encoded_data.len(), None, &mut self.warnings)?;
 		let encrypt = self.encryption.is_enabled();
 		let prepared = PreparedFrame::write(plan, encrypt, &self.shard_pool, sequence_number, |plan, writer| {
 			writer.write_slice(&plan.header);
@@ -200,7 +190,7 @@ fn write_parity_headers(shards: &mut ShardBuf, plan: &FramePlan, first_sequence:
 	let blocks = plan.blocks();
 	let mut block_start = 0;
 	for (block_index, block) in blocks.iter().enumerate() {
-		let multi_fec_blocks = plan.fec_layout.encode(block_index, blocks.len() - 1);
+		let multi_fec_blocks = multi_fec_blocks(block_index, blocks.len() - 1);
 		shards.select_block(block_start, block.shard_count());
 		for index in block.data..block.shard_count() {
 			let shard = shards.shard_mut(index);

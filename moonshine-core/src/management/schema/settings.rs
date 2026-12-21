@@ -144,7 +144,7 @@ fn video() -> Section {
 				setting(
 					"compositor.vrr_capture",
 					"VRR capture",
-					"Presentation-driven capture for clients that request VRR presentation, such as Pyrolight.",
+					"Presentation-driven capture for clients that request VRR presentation, such as Nightjar.",
 					choices(&[VrrCapture::Auto, VrrCapture::Off], vrr_capture),
 				)
 				.advanced(),
@@ -191,8 +191,8 @@ fn audio() -> Section {
 		setting(
 			"stream.audio.quality",
 			"Quality",
-			"Opus bitrate for clients that do not request a quality. Pyrolight chooses its own; any client \
-			 decodes the higher bitrates.",
+			"Opus bitrate of stereo and normal-quality surround audio. Every client decodes the higher \
+			 bitrates.",
 			choices(
 				&[AudioQuality::Standard, AudioQuality::High, AudioQuality::Maximum],
 				audio_quality,
@@ -207,7 +207,7 @@ fn audio() -> Section {
 		setting(
 			"stream.audio.microphone",
 			"Client microphone",
-			"Let clients that offer it (Pyrolight, Nightjar) send their microphone. Applications hear it as the \
+			"Let clients that offer it (Nightjar) send their microphone. Applications hear it as the \
 			 session's microphone; in Desktop Mode, select \"Pyroshine client microphone\" as the input.",
 			FieldKind::Bool,
 		),

@@ -34,7 +34,7 @@ pub(crate) const SOURCE_URL: &str = "https://github.com/Themaister/pyrowave";
 pub(crate) const SOURCE_REVISION: &str = "a32b05e03d70826b19d4d11ff74fe166ed74371b";
 /// Where the local changes on top of [`SOURCE_REVISION`] live.
 pub(crate) const SOURCE_PATCHES: &str = "vendor/pyrowave-patches";
-/// Wire-v1 clients cap a reassembled PyroWave frame at 3 MiB.
+/// Clients cap a reassembled PyroWave frame at 3 MiB.
 const PYROWAVE_MAX_FRAME_BYTES: usize = 3 * 1024 * 1024;
 const QUALITY_REFERENCE_4K_420_SDR_BYTES: u64 = 400_000;
 
@@ -63,9 +63,9 @@ pub(crate) fn quality_reference_frame_bytes(
 	usize::try_from(bytes).unwrap_or(usize::MAX) & !3
 }
 
-/// The bytes each frame of a `bitrate` stream may take, or `None` outside wire v1's 1 KiB to
-/// 3 MiB frames.
-pub(crate) fn wire_v1_frame_budget(bitrate: usize, fps: u32) -> Option<usize> {
+/// The bytes each frame of a `bitrate` stream may take, or `None` outside PyroWave's 1 KiB
+/// to 3 MiB frames.
+pub(crate) fn frame_budget(bitrate: usize, fps: u32) -> Option<usize> {
 	let divisor = (fps as usize).checked_mul(8)?;
 	let bytes = bitrate.checked_div(divisor)? & !3;
 	(1024..=PYROWAVE_MAX_FRAME_BYTES - 8).contains(&bytes).then_some(bytes)
@@ -135,12 +135,12 @@ impl PyroWaveEncoder {
 		fps: u32,
 		queue_mode: PyroWaveQueueMode,
 	) -> Result<Self, String> {
-		let maximum_frame_bytes = wire_v1_frame_budget(bitrate, fps).ok_or_else(|| {
+		let maximum_frame_bytes = frame_budget(bitrate, fps).ok_or_else(|| {
 			let bytes = bitrate
 				.checked_div((fps as usize).saturating_mul(8))
 				.unwrap_or_default()
 				& !3;
-			format!("PyroWave frame budget {bytes} is outside the wire-v1 range (1 KiB to 3 MiB)")
+			format!("PyroWave frame budget {bytes} is outside PyroWave's range (1 KiB to 3 MiB)")
 		})?;
 		let device = Device::for_video_context(Api::load()?, context, queue_mode, true)?;
 		let mut codec = Codec::create(device, width, height, format.chroma)?;
@@ -170,7 +170,7 @@ impl PyroWaveEncoder {
 	/// planes by that mode rather than by the sequence header, and HDR-off
 	/// shows them on an sRGB surface. Mapped into HDR10 instead, SDR white
 	/// sits at the 203-nit reference white and looks dim beside the device's
-	/// SDR brightness. Pyrolight reads the sequence header and keeps HDR10.
+	/// SDR brightness.
 	pub(crate) fn set_sdr_content_as_sdr(&mut self, enabled: bool) {
 		self.sdr_content_as_sdr = enabled;
 	}
@@ -208,7 +208,7 @@ impl PyroWaveEncoder {
 	/// this is all a rate change is. Returns the accepted bitrate, which the
 	/// budget's 4-byte alignment may lower slightly.
 	pub(crate) fn set_bitrate(&mut self, bitrate: usize, fps: u32) -> Result<usize, String> {
-		let bytes = wire_v1_frame_budget(bitrate, fps)
+		let bytes = frame_budget(bitrate, fps)
 			.ok_or_else(|| format!("a {bitrate} bps PyroWave frame budget is outside 1 KiB to 3 MiB"))?;
 		self.maximum_frame_bytes = bytes;
 		Ok(bytes.saturating_mul(8).saturating_mul(fps as usize))
@@ -235,7 +235,7 @@ mod tests {
 	use super::*;
 
 	/// Nightjar's HDR10 streams carry SDR frames as 10-bit sRGB SDR; other
-	/// HDR10 streams (Pyrolight) and SDR streams are unchanged.
+	/// HDR10 streams and SDR streams are unchanged.
 	#[test]
 	fn only_record_framed_hdr_streams_carry_sdr_frames_as_sdr() {
 		use FrameColorSpace::{Bt2020Pq, ScrgbLinear, Srgb};
@@ -268,12 +268,12 @@ mod tests {
 	}
 
 	#[test]
-	fn wire_v1_budget_matches_the_client_protocol() {
-		assert_eq!(wire_v1_frame_budget(200_000_000, 60), Some(416_664));
-		assert_eq!(wire_v1_frame_budget(1_000_000_000, 120), Some(1_041_664));
-		assert_eq!(wire_v1_frame_budget(2_000_000_000, 120), Some(2_083_332));
-		assert_eq!(wire_v1_frame_budget(2_000_000_000, 60), None);
-		assert_eq!(wire_v1_frame_budget(200_000_000, 0), None);
+	fn frame_budget_matches_the_client_protocol() {
+		assert_eq!(frame_budget(200_000_000, 60), Some(416_664));
+		assert_eq!(frame_budget(1_000_000_000, 120), Some(1_041_664));
+		assert_eq!(frame_budget(2_000_000_000, 120), Some(2_083_332));
+		assert_eq!(frame_budget(2_000_000_000, 60), None);
+		assert_eq!(frame_budget(200_000_000, 0), None);
 	}
 
 	#[test]

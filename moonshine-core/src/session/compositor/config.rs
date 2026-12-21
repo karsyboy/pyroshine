@@ -39,7 +39,7 @@ pub enum CaptureMode {
 }
 
 /// Whether presentation-driven capture may be used for clients that request
-/// VRR presentation (Pyrolight and Moonlight forks send `clientVrrRequested`).
+/// VRR presentation (Nightjar and other Moonlight forks send `clientVrrRequested`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VrrCapture {

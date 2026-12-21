@@ -339,8 +339,8 @@ impl<'a> Window<'a> {
 				millis(capture.interval_p95_us)
 			),
 			Some(
-				"Cap the game's frame rate at or below the stream's, or enable VRR in Pyrolight so the host captures \
-				 frames as the game presents them."
+				"Cap the game's frame rate at or below the stream's, or turn on VRR in the client (Nightjar's Real VRR) \
+				 so the host captures frames as the game presents them."
 					.into(),
 			),
 		))

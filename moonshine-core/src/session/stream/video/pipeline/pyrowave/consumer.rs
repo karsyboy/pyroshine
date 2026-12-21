@@ -28,7 +28,7 @@ pub(super) enum PyroWavePayload {
 	/// with the next frame's GPU capture and encode without copying through an
 	/// intermediate `Vec<u8>`.
 	Packets(PreparedFrame),
-	/// A contiguous wire-v1 frame for browser WebTransport clients, which frame
+	/// A contiguous frame for browser WebTransport clients, which frame
 	/// and protect packets themselves.
 	Browser(Vec<u8>),
 }

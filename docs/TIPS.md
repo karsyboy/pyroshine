@@ -29,7 +29,7 @@ before `journalctl`.
 ### Host not found or connection fails
 
 1. Check the [service status and ready message](INSTALLATION.md#service-diagnostics).
-2. Run `hostname -I` on the host. In Moonlight or Pyrolight, add the LAN or
+2. Run `hostname -I` on the host. In Nightjar or Moonlight, add the LAN or
    VPN address that the client can reach (not a container address). Listeners
    use IPv4 (`0.0.0.0`) by default.
 3. Check the [firewall ports](INSTALLATION.md#network-and-firewall). Discovery
@@ -90,7 +90,7 @@ it does not test a client, a game or a stream.
 | Render nodes, GPU, EGL, Vulkan, DMA-BUF or Codecs | Install the current driver for your GPU and check again. Without a usable encoder profile or DMA-BUF support, this host cannot stream with its current setup. |
 | Render access denied | Check `ls -l /dev/dri/renderD*` and the group the check names. Give the streaming user that group, then log out and in (reboot if a headless user manager keeps the old groups). Never make devices world-writable. |
 | Color conversion warning or failure | The GPU converted the test pattern with wrong colors, so those profiles are not offered. This is a Pyroshine or driver bug, not a setting: report it with the check output or **Copy diagnostics**. Meanwhile use the profiles still listed, or PyroWave. |
-| Codecs: only PyroWave can stream from this GPU | No H.264/HEVC/AV1 encoder works: the driver has no Vulkan Video encoder (Intel GPUs with Mesa; the **Vulkan** line says why) and VA-API or NVENC is missing (each profile's reason says which). On Intel, install libva and `intel-media-driver` ([table](INSTALLATION.md#platform-compatibility)) and restart. Otherwise stream PyroWave with Pyrolight. See [GPU compatibility](GPU_COMPATIBILITY.md). |
+| Codecs: only PyroWave can stream from this GPU | No H.264/HEVC/AV1 encoder works: the driver has no Vulkan Video encoder (Intel GPUs with Mesa; the **Vulkan** line says why) and VA-API or NVENC is missing (each profile's reason says which). On Intel, install libva and `intel-media-driver` ([table](INSTALLATION.md#platform-compatibility)) and restart. Otherwise stream PyroWave with Nightjar. See [GPU compatibility](GPU_COMPATIBILITY.md). |
 | Capture/Vulkan device mismatch | Capture and encoding must use the same GPU. Select it with [`compositor.gpu`](CONFIGURATION.md#compositor), using the identities in the error. There is no cross-GPU fallback. |
 | Runtime dir or no session bus | Check the service runtime and `dbus-daemon`. Game Mode and local management do not require a login; the tray and Desktop Mode use the real desktop bus. Never run the server as root. |
 | bubblewrap cannot create a sandbox | Install `bubblewrap`. On Ubuntu, [load the AppArmor profile](#ubuntu-allow-the-application-sandbox). |
@@ -104,8 +104,7 @@ it does not test a client, a game or a stream.
 PyroWave is optional. When the health check or **Logs → Diagnostics** reports
 it as unavailable:
 
-1. Use matching server and client releases; PyroWave needs Pyrolight, not
-   Moonlight.
+1. Use a current Nightjar; PyroWave needs Nightjar, not Moonlight.
 2. Keep the PyroWave library that came with your package or portable install.
    On current portable installs, run `/opt/pyroshine/bin/pyroshine` directly; older releases may require their startup wrapper.
 3. Check that the GPU passes as hardware Vulkan; software Vulkan is refused.
@@ -314,8 +313,7 @@ journalctl -u "pyroshine@$USER" | grep "network queue dropped"
    ```
 
 Delete that file to return to the distribution's default. A lower bitrate also
-helps: [bandwidth calibration](BANDWIDTH_CALIBRATION.md) recommends one for your
-link.
+helps.
 
 ### Lower PyroWave latency on a lightly loaded NVIDIA GPU
 

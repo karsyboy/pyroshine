@@ -1,144 +1,95 @@
-# PyroWave compatibility and bandwidth calibration
+# PyroWave compatibility and bandwidth probe
 
-Pyroshine accepts two PyroWave transport dialects: *native wire-v1*, used by
-[Pyrolight](https://github.com/karsyboy/pyrolight), and
-*record-framed*, used by Nonary-derived clients such as Nightjar. Both use the
-same encoder and block format. This guide also covers the authenticated bandwidth probe that
-clients use for calibration.
-
-Native wire-v1 has exactly one production path: the pinned C API 1.1.0 encoder
-returns a contiguous frame; the existing GameStream packetizer applies sequencing,
-FEC and encryption; Moonlight reassembles a complete decode unit; the native
-decoder validates and consumes that frame. No record adapter, partial delivery,
-length prefix, padding, second encoder, or framing inference enters this path.
+Pyroshine sends PyroWave *record-framed*, the transport dialect of Nightjar and
+other Nonary-derived clients: the frame fills the GameStream shards back to
+back, shards that begin a record are flagged, and the first shard names the
+packets of the critical prefix, so a client decodes a frame that lost detail
+packets. This guide also covers the authenticated bandwidth probe clients use to
+estimate throughput.
 
 ## Setup negotiation
 
-PyroWave uses `bitStreamFormat:100`, upstream moonlight-common-c's
-reservation, which DESCRIBE names in `x-ss-pyrowave.announceFormat`.
-Pyroshine also accepts `16` from Pyrolight up to 6.2.15 and the legacy `3`,
-which record clients send (see
-[capability bits](PYROWAVE.md#capability-and-negotiation-extension)).
-DESCRIBE adds these attributes:
+PyroWave is `bitStreamFormat` `3` (see
+[capability bits](PYROWAVE.md#capability-and-negotiation-extension)). DESCRIBE
+adds these attributes:
 
 ```sdp
-a=x-ss-pyrowave.version:1
 a=rtpmap:99 PYROWAVE/90000
 a=x-ss-pyrowave.bitstream:186f0393
-a=x-ss-pyrowave.dialects:native-wire-v1 record-framed
 a=x-ss-pyrowave.profiles:420-sdr8 420-hdr10 444-sdr8 444-hdr10
-a=x-ss-pyrowave.fecBlocks:16
-a=x-ss-pyrowave.linkMbps:1
-a=x-ss-pyrowave.announceFormat:100
 ```
 
-The profile list contains only modes enabled by startup capability checks. The
+Nightjar offers PyroWave when it finds the rtpmap and the bitstream line. The
+profile list contains only modes enabled by startup capability checks. The
 bitstream ID names a verified block-format family, independently of C API ABI
-or repository revision. The native source and Granite pins remain unchanged.
+or repository revision.
 
-Native ANNOUNCE declares version `1`, optionally the explicit `native-wire-v1`
-dialect and matching bitstream ID. Older native clients remain compatible.
-Record ANNOUNCE declares feature bit `pyrowaveFeatures:1`, or the documented
-`pyrowaveAdaptiveFec:0/1` capability, without claiming native version 1.
-Pyrolight, when it selects record framing for a record-only host,
-also sends `x-ss-pyrowave.dialect:record-framed` and the bitstream ID. Nonary release/6.1.0-vrr18 predates those explicit echoes and is
-recognized by its record capability markers, as is Nightjar, which sends
-feature bit 1 to hosts that report PyroWave fields in `/serverinfo` and ignores
-its additional pacing hints. User-agent strings are irrelevant.
-
-Either dialect may echo `x-ss-pyrowave.fecBlocks:16` to receive frames in up to
-sixteen FEC blocks instead of four (see [FEC policy](PYROWAVE.md#fec-policy));
-Pyrolight does when the host offers it. A client that does not echo it receives
-GameStream's layout. The layout is chosen only from this echo, never inferred
-from packets.
-
-Either dialect may also answer `x-ss-pyrowave.linkMbps:<Mb/s>` with the speed of
-its own wired Ethernet route to the host; Pyrolight does when the host offers
-it and the route is wired, and sends nothing on Wi-Fi. Nightjar sends the same
-speed unasked as `x-ss-video[0].pyrowaveLinkMbps`, and
+A record client's ANNOUNCE declares feature bit 1
+(`x-ss-video[0].pyrowaveFeatures:1`, Nightjar) or Nonary's documented
+`pyrowaveAdaptiveFec:0/1` capability. Nightjar also sends its wired link speed
+unasked as `x-ss-video[0].pyrowaveLinkMbps`, and
 `x-rl-video[0].clientWireless:1` on a wireless route, which keeps bitrate
-pacing (see [transport pacing](PYROWAVE.md#transport-pacing-and-diagnostics)). The value bounds the
-bitrate and FEC and enables link pacing (see
-[transport pacing](PYROWAVE.md#transport-pacing-and-diagnostics)). A client that
-sends nothing keeps bitrate pacing; a malformed or repeated value is rejected.
+pacing (see [transport pacing](PYROWAVE.md#transport-pacing-and-diagnostics)).
+An invalid or repeated link speed is ignored. User-agent strings are
+irrelevant.
 
-Unknown revisions, native versions other than 1, FEC block layouts other than
-16, duplicate/empty attributes, and contradictory dialect markers are rejected
-with RTSP 400 and a text reason. Conventional codec requests bypass PyroWave
-dialect and FEC layout negotiation.
+An ANNOUNCE without record markers (such as a native wire v1 client's
+`x-ss-pyrowave.version:1` alone), an unknown bitstream ID, and duplicate, empty
+or malformed markers are rejected with RTSP 400 and a text reason. Conventional
+codec requests bypass PyroWave negotiation.
 
 ## Record compatibility boundary
 
-Records use the same native encoder and packetizer. A CPU scan is performed
-only in record mode to describe actual record starts and the critical coarse
-prefix. Short-header bytes 6–7 carry its leading packet count, and NV extraFlags
-bit `0x80` marks shards that actually begin records. Straddling records are valid;
+Records use the same encoder and packetizer as every other codec. A CPU scan
+describes the actual record starts and the critical coarse prefix.
+Short-header bytes 6–7 carry its leading packet count, and NV extraFlags bit
+`0x80` marks shards that actually begin records. Straddling records are valid;
 the host introduces no padding or extra GPU copies. Metadata precedes existing
-FEC generation and encryption. The configured native FEC policy is reused;
+FEC generation and encryption. The configured FEC policy is used unchanged;
 compatibility does not add parity on a healthy network. A frame too large for
 any protected uniform layout keeps that policy's parity on its critical prefix
 alone, in a block of its own, and sends the detail without parity (see
 [FEC policy](PYROWAVE.md#fec-policy)).
 
-The receiving compatibility adapter strips validated optional padding, excludes
-lost records, and admits partial frames only with an intact critical prefix.
-Zero-parity record frames can expire after 1 ms without new data, only after
-their final data packet actually arrived. Missing tails await a successor;
-duplicates do not prolong deadlines. Native wire-v1 never uses this mechanism.
-The native decoder clears absent coefficients and receives the compacted frame.
-No legacy length-prefixed transport is implemented or inferred.
+The receiving client admits partial frames only with an intact critical
+prefix. Nightjar replays lost detail records from earlier frames of the same
+format. No legacy length-prefixed transport is implemented or inferred.
 
 ## Color capability translation
 
-| Profile | Upstream HTTP bit | Pyrolight up to 6.2.15 | Legacy native / record HTTP requirement |
-| --- | --- | --- | --- |
-| SDR 8-bit 420 | `0x08000000` | `0x10000000` | `0x00800000` |
-| SDR 8-bit 444 | `0x10000000` | `0x20000000` | `0x01000000` |
-| HDR10 10-bit 420 | `0x20000000` | 420 plus `0x40000000` | 420 plus `0x02000000` |
-| HDR10 10-bit 444 | `0x40000000` | 444 plus `0x40000000` | 444 plus `0x02000000` (native) or `0x04000000` (record) |
+| Profile | HTTP bit |
+| --- | --- |
+| SDR 8-bit 420 | `0x00800000` |
+| SDR 8-bit 444 | `0x01000000` |
+| HDR10 10-bit 420 | 420 plus `0x02000000` |
+| HDR10 10-bit 444 | 444 plus `0x02000000` and `0x04000000` |
 
-Pyroshine always advertises the legacy column. It adds upstream's bits only
-when Pyrolight up to 6.2.15, reading them by its own column, sees either
-exactly the probed profiles or nothing (see
-[capability bits](PYROWAVE.md#capability-and-negotiation-extension)). It adds
-the HDR444 record alias only when native HDR444 is supported.
 Internal formats remain typed independent axes. Only 8-bit SDR and 10-bit
 HDR10 are supported by the current scaled encoder, in full or limited range as
 the client asks; contradictory depth or chroma requests are rejected. SDR uses
 BT.709/sRGB; HDR uses BT.2020/PQ.
 
 An HDR10 stream follows its content per frame, as the conventional codecs do,
-only for a record client that presents by the control stream's HDR mode:
-Nightjar, after the Rubylight host, which converts the planes by that mode,
-not by the sequence header. Pyroshine recognizes it by its record ANNOUNCE:
-feature bit 1 with neither an explicit `x-ss-pyrowave.dialect` echo nor the
-Nonary adaptive FEC/bitrate attributes. For it, SDR frames are encoded as
-10-bit SDR (sRGB transfer, BT.709 primaries and matrix) with HDR mode off, and
-HDR frames as BT.2020/PQ with it on. Every frame's sequence header states its
-own encoding. HDR mode travels on the control stream, separately from the
-video, so a frame or two around a switch can be converted with the previous
-mode; nothing in the record contract orders the two.
+for a record client that presents by the control stream's HDR mode: Nightjar,
+after the Rubylight host, which converts the planes by that mode, not by the
+sequence header. Pyroshine recognizes it by its record ANNOUNCE: feature bit 1
+without the Nonary adaptive FEC/bitrate attributes. For it, SDR frames are
+encoded as 10-bit SDR (sRGB transfer, BT.709 primaries and matrix) with HDR
+mode off, and HDR frames as BT.2020/PQ with it on. Every frame's sequence
+header states its own encoding. HDR mode travels on the control stream,
+separately from the video, so a frame or two around a switch can be converted
+with the previous mode; nothing in the record contract orders the two.
 
-Every other HDR10 PyroWave stream keeps every frame in HDR10, SDR frames
-mapped with their white at the 203-nit BT.2408 reference white (the same scale
-as composition and the conventional converter): native wire-v1, because
-Pyrolight reads the sequence header, and the other record clients, because
-they normalize zero header color bits to the negotiated format.
+Nonary builds with the adaptive attributes keep every frame of an HDR10 stream
+in HDR10, SDR frames mapped with their white at the 203-nit BT.2408 reference
+white (the same scale as composition and the conventional converter): they
+normalize zero header color bits to the negotiated format, and zero color bits
+mean BT.709/sRGB in a Pyroshine sequence header.
 
-Nonary's scaled encoder leaves sequence-header color bits at zero, including
-HDR. Record sessions in Pyrolight therefore normalize default metadata from
-negotiated SDP before native validation. Already matching metadata is
-accepted; conflicting metadata is rejected. Native metadata is never
-rewritten. Zero color bits mean BT.709/sRGB in a Pyroshine sequence header, so
-a client that normalizes them must not be sent SDR frames in an HDR10 stream,
-which is why only Nightjar's form receives them.
+## Authenticated bandwidth probe
 
-## Authenticated calibration
-
-This section describes the HTTPS download probe that PyroWave clients use when
-the host lacks UDP calibration. Current Pyroshine hosts also offer frame-shaped
-[UDP bandwidth calibration](BANDWIDTH_CALIBRATION.md) for every codec, which
-measures loss, bursts and queueing that a TCP download cannot.
+This section describes the HTTPS download probe that PyroWave clients use to
+estimate the network's throughput (Nightjar's PyroWave bandwidth probe).
 
 Paired HTTPS `/serverinfo` advertises `PyroWaveBandwidthProbeBytes=33554432` and
 `PyroWaveHostLinkMbps`. HTTP and unpaired clients do not receive probe discovery.
@@ -167,7 +118,7 @@ or a guarantee of loss-free UDP. Applying a recommendation is a user action.
 Record-framed shards were reassembled byte-exact by Nightjar's own record
 reassembler (`rubylight-protocol`), with and without FEC.
 
-Setup fixtures, packet/FEC/encryption tests, native byte-preservation tests,
+Setup fixtures, packet/FEC/encryption tests, critical-prefix layout tests,
 reconnect dialect changes, and real loopback HTTPS authentication/admission tests
 are automated. Bidirectional GPU codec tests compare all four profiles against
 self-decode; the runner in the authoritative codec repository also tests 1080p,
@@ -176,5 +127,5 @@ block-format compatibility for those inputs, not live network/display validation
 
 Real clients must still exercise the [reconnect matrix](reconnect-validation.md)
 and [GPU/display matrix](PYROWAVE.md#validation-matrix), including loss, reordering,
-HDR luminance and sustained gigabit traffic. Do not mark cross-fork streaming as
+HDR luminance and sustained gigabit traffic. Do not mark client streaming as
 runtime-validated merely because codec fixtures and protocol tests pass.

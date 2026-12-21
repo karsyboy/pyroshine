@@ -79,7 +79,7 @@ fn is_lan(peer: IpAddr, on_link_v6: impl FnOnce(Ipv6Addr) -> bool) -> bool {
 /// Whether `peer` is on an IPv6 prefix (at least /64) assigned to a host
 /// interface. Home networks hand out global /64 prefixes, so a client on the
 /// same LAN often connects from a global address. Sunshine calls that WAN;
-/// Pyrolight then requests video encryption and PyroWave pays AES-GCM on
+/// the client then requests video encryption and PyroWave pays AES-GCM on
 /// every packet of a local, possibly multi-gigabit, stream. Such a peer is
 /// reached without a router, like an RFC1918 neighbor. IPv4 keeps Sunshine's
 /// ranges: a public on-link IPv4 subnet is usually a hosting network.

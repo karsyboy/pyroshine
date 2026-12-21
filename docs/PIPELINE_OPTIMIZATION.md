@@ -505,7 +505,7 @@ The moving-picture loss fixtures drop dependent pictures and the first recovery
 picture, then compare surviving decoded output with its own source. Set
 `MOONSHINE_TEST_RFI_FRAMES=270` at 1280x720 to exercise picture-number/POC wrap.
 Continuous codec fixtures also lower, restore and clamp live rates and check that
-rate changes add no keyframes. Real Moonlight/Pyrolight packet-loss, long-run VBV
+rate changes add no keyframes. Real Nightjar/Moonlight packet-loss, long-run VBV
 settling and GNOME capture remain separate hardware/client acceptance checks.
 
 ## Frame failures

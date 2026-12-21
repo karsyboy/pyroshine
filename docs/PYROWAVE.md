@@ -52,9 +52,9 @@ base and patches, and that `SOURCE_REVISION` in `pyrowave.rs` and Nix's
 `upstreamRevision` name the same base; a unit test checks the same pins.
 
 To update the base or a patch, follow the [vendor guide](../vendor/README.md#updating),
-then run the full test suite and the manual GPU matrix below. Pyrolight builds
-its decoder from this same tree at a pinned Pyroshine commit, so re-pin it
-after a change that reaches the decoder or the bitstream.
+then run the full test suite and the manual GPU matrix below. Nightjar pins
+its own PyroWave decoder (`protocol/desktop-media/pyrowave-sdk.pin` in its
+repository): a change that reaches the bitstream must stay decodable by it.
 
 At runtime Pyroshine first loads `lib/libpyrowave-shared.so.1` beside its
 executable's directory (`/opt/pyroshine/lib` for the portable install,
@@ -68,39 +68,22 @@ rejected.
 ## Capability and negotiation extension
 
 The normal `ServerCodecModeSupport` bits retain their existing meanings.
-PyroWave uses the four discrete bits upstream moonlight-common-c reserves for
-it, plus the legacy bits older clients read:
+PyroWave uses the bits Nightjar and the other record-framed clients read:
 
-| Bit | Legacy bit | Mode |
-| ---: | ---: | --- |
-| `0x08000000` | `0x00800000` | PyroWave 4:2:0 SDR |
-| `0x10000000` | `0x01000000` | PyroWave 4:4:4 SDR |
-| `0x20000000` | `0x02000000` | PyroWave HDR10 4:2:0 (legacy: HDR10 with either advertised chroma mode) |
-| `0x40000000` | `0x04000000` (record alias) | PyroWave HDR10 4:4:4 |
+| Bit | Mode |
+| ---: | --- |
+| `0x00800000` | PyroWave 4:2:0 SDR |
+| `0x01000000` | PyroWave 4:4:4 SDR |
+| `0x02000000` | PyroWave HDR10, with either advertised chroma mode |
+| `0x04000000` | PyroWave HDR10 4:4:4 (sent with HDR10 and 4:4:4) |
 
-The legacy bits are the ones PyroWave used before upstream gave `0x00800000`
-to MPEG-2 and `0x02000000` to H.263+ (and `bitStreamFormat` `3` to MPEG-2).
-Nightjar, Nonary-derived clients and Pyrolight before 6.2.16 read them. A
-client takes legacy bits as PyroWave only when DESCRIBE also carries the
-`x-ss-pyrowave.*` attributes and `PYROWAVE/90000` rtpmap; MPEG-2 and H.263+
-need an `MPV`/`H263` rtpmap, which Pyroshine never sends.
-
-Pyrolight 6.2.x up to 6.2.15 reads bits 28–30 differently: `0x10000000` as
-4:2:0, `0x20000000` as 4:4:4 and `0x40000000` as HDR for either chroma mode.
-Pyroshine therefore sends upstream's bits only where such a client reads them
-correctly: with every profile available (`0x78000000`, which it reads as
-4:2:0, 4:4:4 and HDR) or with 4:2:0 SDR alone (`0x08000000`, which it ignores
-and falls back to the legacy bits). For any other set it sends only the legacy
-bits, which every PyroWave client accepts with Pyroshine's DESCRIBE
-(`healthcheck::advertised_pyrowave_modes`). A host with every profile
-advertises `0x7F800000` plus its conventional codec bits. Never set bit 31:
-clients parse the value into a signed `int`.
-
-Current Pyrolight tells the layouts apart by bit 27: Pyroshine up to 0.24 sets
-`0x10000000`–`0x40000000` without it, and every upstream-layout
-host with 4:2:0 SDR sets it. It announces the `bitStreamFormat` DESCRIBE names
-in `x-ss-pyrowave.announceFormat` (`100`), else `100`, `16` or `3` for the
-upstream, older Pyroshine or legacy layout.
+Upstream moonlight-common-c later gave `0x00800000` to MPEG-2, `0x02000000` to
+H.263+ and `bitStreamFormat` `3` to MPEG-2. A client takes these bits as
+PyroWave only when DESCRIBE also carries the `PYROWAVE/90000` rtpmap and
+`x-ss-pyrowave.bitstream`; MPEG-2 and H.263+ need an `MPV`/`H263` rtpmap,
+which Pyroshine never sends (`healthcheck::legacy_pyrowave_modes`). A host with
+every profile advertises `0x07800000` plus its conventional codec bits. Never
+set bit 31: clients parse the value into a signed `int`.
 
 The server advertises a chroma bit only after loading API 1.1.0, matching
 PyroWave to the capture-verified Vulkan adapter, confirming external-memory
@@ -113,29 +96,27 @@ PyroWave encoding requires a hardware Vulkan device. Software Vulkan devices
 are rejected explicitly, and the selected GPU is logged when the encoder starts;
 there is no CPU encoder or fallback to a conventional codec.
 
-The DESCRIBE response advertises native version 1, the verified `186f0393`
-block-format family, the `native-wire-v1 record-framed` dialect list, only
-profiles that passed startup probes, and `x-ss-pyrowave.announceFormat:100`,
-the `bitStreamFormat` clients should send. Native ANNOUNCE echoes version 1.
-Nonary-compatible record ANNOUNCE instead declares record feature bit 1 or its
-adaptive-FEC capability attribute. Missing, contradictory, duplicate, and unknown
-markers are rejected. See [compatibility and calibration](PYROWAVE_COMPATIBILITY.md).
+The DESCRIBE response advertises the `PYROWAVE/90000` rtpmap, the verified
+`186f0393` block-format family (`x-ss-pyrowave.bitstream`) and only the
+profiles that passed startup probes (`x-ss-pyrowave.profiles`). A client's
+ANNOUNCE declares record framing by feature bit 1
+(`x-ss-video[0].pyrowaveFeatures`, Nightjar) or Nonary's adaptive-FEC
+attribute. An ANNOUNCE without either, an unknown bitstream, and duplicate or
+malformed markers are rejected. See [compatibility](PYROWAVE_COMPATIBILITY.md).
 
 A compatible client selects the following ANNOUNCE SDP attributes:
 
 | Attribute | Values |
 | --- | --- |
-| `x-nv-vqos[0].bitStreamFormat` | `0` H.264, `1` HEVC, `2` AV1, `100` PyroWave (also accepted: `16` from Pyrolight up to 6.2.15, `3` from Nightjar, Nonary-derived clients and clients before 2026-11) |
+| `x-nv-vqos[0].bitStreamFormat` | `0` H.264, `1` HEVC, `2` AV1, `3` PyroWave |
 | `x-ss-video[0].chromaSamplingType` | `0` 4:2:0, `1` 4:4:4 |
 | `x-nv-video[0].dynamicRangeMode` | `0` SDR, `1` HDR10 (also after `hdrMode=0`: PyroWave has no 10-bit SDR) |
 | `x-nv-video[0].encoderCscMode` bit 0 | `0` limited, `1` full range |
-| `x-ss-pyrowave.version` | `1` |
-| `x-ss-pyrowave.fecBlocks` | `16`: the extended FEC block layout, only when DESCRIBE offered it (see [FEC policy](#fec-policy)) |
-| `x-ss-pyrowave.linkMbps` | `1`–`1000000`: the client's wired Ethernet speed in Mb/s, only when DESCRIBE offered it (`x-ss-pyrowave.linkMbps:1`) and the client's route to the host is wired; omitted otherwise (see [transport pacing](#transport-pacing-and-diagnostics)) |
-| `x-ss-video[0].pyrowaveLinkMbps` | Nightjar's form of the same speed, sent unasked on a wired route of known speed. A value outside `1`–`1000000`, or a repeat, is ignored; one that differs from `x-ss-pyrowave.linkMbps` is rejected |
-| `x-rl-video[0].clientWireless` | `1` (Nightjar): the client's route is wireless, so neither link speed is used. An empty or repeated attribute counts as wireless |
+| `x-ss-video[0].pyrowaveFeatures` | bit 1: record framing |
+| `x-ss-video[0].pyrowaveLinkMbps` | The client's wired Ethernet speed in Mb/s, sent unasked by Nightjar on a wired route of known speed. A value outside `1`–`1000000`, or a repeat, is ignored (see [transport pacing](#transport-pacing-and-diagnostics)) |
+| `x-rl-video[0].clientWireless` | `1` (Nightjar): the client's route is wireless, so its link speed is not used. An empty or repeated attribute counts as wireless |
 
-Wire v1 uses an 8-bit intermediate for SDR and a 10-bit intermediate for HDR10.
+PyroWave uses an 8-bit intermediate for SDR and a 10-bit intermediate for HDR10.
 An HDR10 stream to Nightjar encodes SDR content as 10-bit SDR (sRGB transfer,
 BT.709 primaries and matrix) and reports HDR mode off for it (see
 [color capability translation](PYROWAVE_COMPATIBILITY.md#color-capability-translation)).
@@ -145,8 +126,7 @@ Pyroshine does not silently fall back to another chroma, depth, or codec.
 
 PyroWave encodes the negotiated range: the scaled RGB API writes full or
 narrow (limited) range YCbCr at the stream's bit depth and records it in the
-sequence header. Pyrolight always asks for full range. Moonlight clients such
-as Nightjar ask for limited range unless their full-range setting is on, and
+sequence header. Moonlight clients such as Nightjar ask for limited range unless their full-range setting is on, and
 convert the decoded planes with that setting rather than the header, so the
 range is never substituted. Range needs no startup probe of its own; profiles
 are advertised by chroma and dynamic range only.
@@ -160,12 +140,12 @@ intermediate planes; HDR10 always uses the R16 path with BT.2020/PQ metadata.
 Pyroshine passes the client's requested bitrate to conventional encoders. For
 PyroWave, whose current API exposes a per-frame maximum rather than a CBR
 target, Pyroshine derives that maximum in bytes from `bitrate / (frame_rate * 8)`, aligned
-down to a 32-bit word exactly as wire-v1 clients do. Valid budgets range from
+down to a 32-bit word exactly as clients do. Valid budgets range from
 1 KiB to just under 3 MiB. The value is logged when the encoder starts. There
 is no separate low bitrate cap for 4:4:4 or HDR.
 
-Client default-bitrate heuristics are owned by Pyrolight, not a host
-congestion controller. The negotiated manual bitrate remains authoritative;
+Client default-bitrate heuristics are owned by the client (Nightjar's
+automatic bitrate), not a host congestion controller. The negotiated manual bitrate remains authoritative;
 FEC feedback adjusts parity, not PyroWave codec bitrate. A client may change
 the bitrate of its own stream with `GET /bitrate`
 ([client integration](CLIENT_INTEGRATION.md#live-bitrate)): the next frame is
@@ -175,7 +155,7 @@ ANNOUNCE negotiates. Pyroshine itself runs no bitrate controller.
 
 The one bound the host applies is the network link. When the route to the
 client leaves through a physical, full-duplex Ethernet interface, or the client
-reports its wired speed (`x-ss-pyrowave.linkMbps`), ANNOUNCE lowers a PyroWave
+reports its wired speed (`x-ss-video[0].pyrowaveLinkMbps`), ANNOUNCE lowers a PyroWave
 bitrate the slower of those links cannot carry to the most it can: 93% of the
 link speed, minus IP/UDP headers and Ethernet framing, sent within nine tenths
 of each frame interval (the rest absorbs a late encode instead of delaying every
@@ -208,9 +188,8 @@ frame at 80% of the slower known wired link instead, and never slower than the
 bitrate window; at 500 Mb/s on 2.5 GbE that is about 1.4 ms. The 80% leaves the
 switch ports a frame crosses room for other traffic. In the default `auto`
 mode, link pacing needs both ends' speeds: the host's own route
-(`link_budget.rs`) and the client's `x-ss-pyrowave.linkMbps`, which Pyrolight
-sends only for a wired route, or Nightjar's unasked
-`x-ss-video[0].pyrowaveLinkMbps`. A client that reports
+(`link_budget.rs`) and the client's `x-ss-video[0].pyrowaveLinkMbps`, which
+Nightjar sends only for a wired route. A client that reports
 `x-rl-video[0].clientWireless:1`, and a Wi-Fi, VPN or other client, keeps bitrate
 pacing, because an access point or slower hop downstream would drop or queue
 the burst. `link` also uses link pacing when only one end is known; `bitrate`
@@ -319,18 +298,9 @@ Large frames must fit representable Reed-Solomon blocks: at most 255 shards
 each, at most four blocks per frame in GameStream's header. At 1392-byte packets
 that keeps 20% parity only up to 848 data shards, about 1.1 Gb/s at 120 FPS; a
 full 1.3 Gb/s frame (985 data shards) fits only 3%, and above about 1.4 Gb/s no
-protected four-block layout exists. Pyroshine offers PyroWave clients an
-extended layout in DESCRIBE (`x-ss-pyrowave.fecBlocks:16`): up to sixteen blocks
-per frame, with the high two bits of the current and last block index in the
-low nibble of `multiFecBlocks`, which GameStream senders leave zero. A client
-that implements it echoes the attribute in ANNOUNCE; only then are frames sent
-in more than four blocks, so the configured percentage holds up to 3392 data
-shards (4.6 MB). Any other echoed value is rejected; Moonlight, Nightjar and
-older Pyrolight builds keep the GameStream layout, and conventional codecs never
-use the extension. Frames of up to four blocks are byte-identical in both
-layouts.
+protected four-block layout exists.
 
-If requested protection does not fit the negotiated layout, choose the largest
+If requested protection does not fit four blocks, choose the largest
 lower integer percentage Moonlight can recover exactly; use zero only when no
 protected layout is representable. Such frames are logged (rate-limited) with
 the requested and effective percentage, and the pipeline summary reports the
@@ -354,8 +324,7 @@ at 60 FPS loses 20% uniform parity, and 670 Mb/s any. The prefix is found from
 PyroWave's per-block metadata, which is indexed by block number, before the
 frame is planned. A frame whose records disagree with that prefix is refused.
 The log line names the prefix's data and parity shards, and the pipeline
-summary counts such frames as reduced. Native wire-v1 needs complete frames,
-so it keeps the uniform rules above.
+summary counts such frames as reduced.
 
 Sender parity uses the same rule as Moonlight's receiver:
 `ceil(data_shards * fec_percentage / 100)`. The emitted integer percentage is
@@ -435,31 +404,31 @@ native unsafe boundaries exist elsewhere in Pyroshine.
 
 ## Transport extension
 
-Wire version 1 asks PyroWave for one contiguous encoded frame (up to 3 MiB) and
-sends those bytes through the ordinary GameStream packetizer. Moonlight performs
-its normal RTP/NvVideoPacket reassembly and gives the complete decode unit to
-`pyrowave_decoder_push_packet()`. There is no per-shard PyroWave length prefix
-or padding inside the encoded frame. Existing sequencing, encryption,
-multi-block FEC, and frame boundaries remain unchanged; the extended FEC block
-layout, when negotiated, only widens the block index. Every PyroWave frame is
-independently decodable, so IDR requests resend the last complete PyroWave frame
-and reference-frame invalidation has no codec state to modify.
+PyroWave frames travel record-framed through the ordinary GameStream
+packetizer: the frame (sequence header and blocks, up to 3 MiB) fills the
+shards back to back, shards that begin a record are flagged, and the first
+shard names the packets of the critical prefix (see
+[record compatibility](PYROWAVE_COMPATIBILITY.md#record-compatibility-boundary)).
+There is no per-shard PyroWave length prefix or padding inside the encoded
+frame. Existing sequencing, encryption, multi-block FEC, and frame boundaries
+remain unchanged. Every PyroWave frame is independently decodable, so IDR
+requests resend the last complete PyroWave frame and reference-frame
+invalidation has no codec state to modify.
 
 The web interface's browser stream can also carry PyroWave, when the user
 chooses it. The browser asks for `pyrowave` (and `yuv444` for 4:4:4) in its
 stream request; the host negotiates it like a Moonlight format, from the same
 `pyrowave`, `pyrowave_444` and `pyrowave_hdr` capabilities, and refuses a
-bitrate whose frames fall outside wire v1's 1 KiB to 3 MiB. The PyroWave packet
-consumer then hands each whole wire-v1 frame to the browser instead of
+bitrate whose frames fall outside PyroWave's 1 KiB to 3 MiB. The PyroWave packet
+consumer then hands each whole frame to the browser instead of
 packetizing it; the browser's WebTransport framing and FEC carry it, and
 `web/public/stream/pyrowave.js` (upstream Moonshine's WebGPU port of the
 decoder shaders) reads the header's size, chroma, matrix, range, siting and
-transfer. No dialect, pacing link or extended FEC layout is negotiated for a
-browser.
+transfer. No dialect or pacing link is negotiated for a browser.
 
 ## Validation matrix
 
-The automated suite covers format independence, wire-v1 capability masks,
+The automated suite covers format independence, capability masks,
 range rejection, dependency provenance, DMA-BUF identity, color selection, and
 large-frame transport layout. Hardware validation still must cover, on each
 supported driver/GPU:

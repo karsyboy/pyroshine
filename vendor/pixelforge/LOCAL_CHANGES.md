@@ -120,7 +120,7 @@ For HEVC 4:4:4 compatibility, save streams from the streaming CBR fixture
 `MOONSHINE_TEST_E2E_SAVE_DIR=/tmp/streams`) and decode them on the intended client
 GPU. Require VAAPI output and a `hwdownload` filter to prevent FFmpeg from hiding
 a hardware failure with software fallback. Check both 8-bit and 10-bit, and
-repeat 4:2:0, initial connection and reconnect in Pyrolight/Moonlight. See
+repeat 4:2:0, initial connection and reconnect in Nightjar or Moonlight. See
 [the pipeline validation guide](../../docs/PIPELINE_OPTIMIZATION.md#measurement-and-changes-needing-more-proof).
 
 Patch 0008's rate-control check is covered by the unit test

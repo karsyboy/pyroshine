@@ -10,20 +10,20 @@
 Pyroshine is a Linux game-streaming server based on
 [Moonshine](https://github.com/hgaiser/moonshine). It runs each game in its
 own hidden session on the host and streams it to
-[Moonlight](https://moonlight-stream.org/) or
-[Pyrolight](https://github.com/karsyboy/pyrolight). Your desktop stays usable
-while you stream, and the host needs no monitor or desktop login. On a Steam
-Deck, [PyroDeck](https://github.com/karsyboy/pyrodeck) starts streams from
-your Steam library.
+[Nightjar](https://github.com/RamazanKara/nightjar) or another
+[Moonlight](https://moonlight-stream.org/)-compatible client. Your desktop
+stays usable while you stream, and the host needs no monitor or desktop login.
+Nightjar runs on Windows, Linux, macOS, Android, iOS and the
+[Steam Deck](https://github.com/RamazanKara/nightjar/blob/main/docs/steam-deck.md).
 
 - H.264, HEVC and AV1 hardware encoding for any Moonlight-compatible client.
-- PyroWave, a high-bandwidth wavelet codec for Pyrolight on a fast local
+- PyroWave, a high-bandwidth wavelet codec for Nightjar on a fast local
   network, in 4:2:0 or 4:4:4, SDR or HDR10.
-- [Native HDR](docs/NATIVE_PRESENTATION.md), and VRR capture when Pyrolight
-  asks for it.
+- [Native HDR](docs/NATIVE_PRESENTATION.md), and VRR capture when the client
+  asks for it (Nightjar's Real VRR).
 - Keyboard, mouse, touch, pen, controllers with haptics, and surround sound.
   Xbox Elite, Steam Controller, Steam Deck and DualSense Edge stream as
-  themselves with Pyrolight ([details](docs/NATIVE_CONTROLLERS.md)).
+  themselves with Nightjar ([details](docs/NATIVE_CONTROLLERS.md)).
 - A [web interface](docs/MANAGEMENT.md) for pairing, settings, applications,
   stream status and diagnostics, which also streams to a browser. A tray icon
   appears while you are signed in to a desktop.
@@ -35,15 +35,16 @@ your Steam library.
   need a [source build](CONTRIBUTING.md#manually-building-the-app).
 - **GPU:** one GPU that both captures and encodes. For H.264/HEVC/AV1 it needs
   a hardware encoder; Intel GPUs also need `intel-media-driver`. A GPU without
-  one can still stream PyroWave to Pyrolight. The health check in
+  one can still stream PyroWave to Nightjar. The health check in
   [step 2](#2-start) tells you what your GPU supports; see
   [GPU compatibility](docs/GPU_COMPATIBILITY.md).
 - **Steam:** native Steam installed at `/usr/bin/steam` by the user who will
   stream. Flatpak Steam and other launchers work after
   [a configuration change](docs/TIPS.md#steam-or-games-are-missing).
-- **Client:** Moonlight 6.0 or newer, or Pyrolight, on a trusted LAN or VPN.
+- **Client:** [Nightjar](https://github.com/RamazanKara/nightjar), or Moonlight
+  6.0 or newer, on a trusted LAN or VPN.
 
-PyroWave additionally needs Pyrolight and a hardware Vulkan GPU on both ends.
+PyroWave additionally needs Nightjar and a hardware Vulkan GPU on both ends.
 HDR needs a compatible game, client and display. Both are optional. The full
 list is in [platform compatibility](docs/INSTALLATION.md#platform-compatibility).
 
@@ -158,7 +159,7 @@ password resets and remote access.
 
 ### 4. Pair
 
-1. In Moonlight or Pyrolight, select the host. If it is not listed, add the
+1. In Nightjar or Moonlight, select the host. If it is not listed, add the
    host's LAN or VPN address (`hostname -I` shows it). The client shows a PIN.
 2. In the web interface, open **Clients**. The request appears there. On a
    desktop, the tray also shows a notification that opens it.
@@ -181,18 +182,18 @@ active stream: select **Restart now** in the web interface.
 
 ## Streaming with PyroWave
 
-1. Pair Pyrolight as above.
-2. In Pyrolight's **Settings**, set **Video codec** to **PyroWave**. The
-   option appears when the client's GPU can decode it.
-3. Start with SDR and 4:2:0. Turn on **HDR** or **YUV 4:4:4** once that works.
-4. Run **Calibrate network bandwidth** in Pyrolight to pick a bitrate your
-   network can carry. PyroWave needs far more bandwidth than the standard
-   codecs.
+1. Pair Nightjar as above.
+2. In Nightjar's settings, choose **PyroWave** as the video codec. It is
+   offered when the client's GPU can decode it and the host advertises it.
+3. Start with SDR and 4:2:0. Turn on HDR or 4:4:4 once that works.
+4. Pick a bitrate your network can carry. PyroWave needs far more bandwidth
+   than the standard codecs; on a wired link, Nightjar's default for the
+   resolution and link speed is a good start.
 
 If the host cannot stream the chosen mode, the stream fails with an error
-instead of switching codecs. See the
-[Pyrolight streaming guide](https://github.com/karsyboy/pyrolight#streaming-with-pyrowave)
-for client settings and the
+instead of switching codecs. See
+[Nightjar's PyroWave notes](https://github.com/RamazanKara/nightjar/blob/main/docs/pyrowave-decode.md)
+for the client side and the
 [PyroWave bitrate tip](docs/TIPS.md#stop-high-pyrowave-bitrates-from-losing-frames-on-the-host)
 for links of 1 Gb/s and faster.
 
@@ -235,9 +236,9 @@ validation and security standards, whether written by a human or with AI assista
 Pyroshine is an independent community fork of
 [Moonshine](https://github.com/hgaiser/moonshine), which builds on the Moonlight
 ecosystem and work pioneered by [Sunshine](https://github.com/LizardByte/Sunshine).
-It retains Moonshine's internal names and paths for compatibility. The client fork is
-[Pyrolight](https://github.com/karsyboy/pyrolight), the Steam Deck plugin is
-[PyroDeck](https://github.com/karsyboy/pyrodeck), and the codec is [PyroWave](https://github.com/Themaister/pyrowave), vendored with a
+It retains Moonshine's internal names and paths for compatibility. The
+recommended client is [Nightjar](https://github.com/RamazanKara/nightjar), and
+the codec is [PyroWave](https://github.com/Themaister/pyrowave), vendored with a
 small patch series (`vendor/pyrowave-patches/`).
 
 VRR streaming is based on [Nonary](https://github.com/Nonary)'s idea and

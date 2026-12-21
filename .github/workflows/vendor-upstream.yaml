@@ -207,7 +207,6 @@ jobs:
             printf -- '- [ ] `scripts/vendor-%s.sh --test` and the workspace CI pass.\n' "${DEPENDENCY}"
             printf -- '- [ ] Hardware acceptance checks in `LOCAL_CHANGES.md` and the Nix build.\n'
             if [[ "${DEPENDENCY}" == pyrowave ]]; then
-              printf -- '- [ ] After merging, re-pin Pyrolight to the merge commit (it builds its decoder from `vendor/pyrowave`).\n'
             fi
             printf '\n_Opened by the Vendor upstream workflow. A newer upstream revision updates this branch and pull request._\n'
           } > "${RUNNER_TEMP}/body.md"

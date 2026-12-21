@@ -3,20 +3,14 @@ use super::reference_frames;
 use crate::healthcheck::CODEC_PYROWAVE;
 use crate::healthcheck::CODEC_PYROWAVE_444;
 use crate::healthcheck::CODEC_PYROWAVE_HDR;
-use crate::rtsp::announce::negotiated_audio_quality;
 use crate::rtsp::announce::negotiated_client_link_mbps;
-use crate::rtsp::announce::negotiated_fec_layout;
 use crate::rtsp::announce::negotiated_pyrowave_dialect;
 use crate::rtsp::announce::negotiated_pyrowave_sdr_as_sdr;
 use crate::rtsp::announce::negotiated_video_axes;
-use crate::session::stream::audio::AudioQuality;
 use crate::session::stream::video::BitDepth;
 use crate::session::stream::video::VideoChromaSampling;
 use crate::session::stream::video::VideoCodec;
 use crate::session::stream::video::VideoDynamicRange;
-use crate::session::stream::video::pyrowave_protocol::FEC_BLOCKS_ATTRIBUTE;
-use crate::session::stream::video::pyrowave_protocol::FecBlockLayout;
-use crate::session::stream::video::pyrowave_protocol::LINK_MBPS_ATTRIBUTE;
 use crate::session::stream::video::pyrowave_protocol::PyroWaveDialect;
 
 #[test]
@@ -35,7 +29,6 @@ mod negotiation_domains {
 	use crate::healthcheck::CODEC_HEVC;
 	use crate::rtsp::sdp::parse_sdp;
 	use crate::session::authorization::StreamAuthorization;
-	use crate::session::stream::video::pyrowave_protocol::ANNOUNCE_FORMAT_ATTRIBUTE;
 
 	fn sdp(overrides: &[(&str, &str)]) -> String {
 		let mut attributes = vec![
@@ -131,24 +124,26 @@ mod negotiation_domains {
 		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 	}
 
-	/// DESCRIBE asks PyroWave clients for upstream's `bitStreamFormat`
-	/// 100; ANNOUNCE also takes older Pyrolight's 16 and the legacy 3, in
-	/// either dialect, with chroma and HDR from their own attributes.
+	/// DESCRIBE names PyroWave with the rtpmap and bitstream ID Nightjar reads,
+	/// and nothing of the retired client's. ANNOUNCE takes bitStreamFormat 3 from the
+	/// record clients, with chroma and HDR from their own attributes; the
+	/// values other forks sent, and anything upstream keeps, are no PyroWave.
 	#[tokio::test]
-	async fn pyrowave_announce_accepts_upstream_fork_and_legacy_formats() {
+	async fn pyrowave_announce_takes_the_record_clients_format() {
 		use crate::healthcheck::{CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR};
 		let shutdown = ShutdownManager::new();
 		let manager = SessionManager::for_test(shutdown.clone());
 		let grant = manager.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
 		let mut server = RtspServer::for_test(manager, RtspLimits::default());
-		assert_eq!(server.description().matches(ANNOUNCE_FORMAT_ATTRIBUTE).count(), 0);
 		server.supported_codecs = CODEC_PYROWAVE | CODEC_PYROWAVE_444 | CODEC_PYROWAVE_HDR;
 		let description = server.description();
-		assert_eq!(description.matches(ANNOUNCE_FORMAT_ATTRIBUTE).count(), 1);
-		assert!(description.contains("a=x-ss-pyrowave.announceFormat:100\r\n"));
+		assert!(description.contains("a=rtpmap:99 PYROWAVE/90000\r\n"));
+		assert!(description.contains("a=x-ss-pyrowave.bitstream:186f0393\r\n"));
+		for gone in ["version", "dialects", "announceFormat", "fecBlocks", "linkMbps"] {
+			assert!(!description.contains(&format!("x-ss-pyrowave.{gone}")), "{gone}");
+		}
 
 		for fixture in [
-			include_str!("../../tests/protocol/native-announce.sdp"),
 			include_str!("../../tests/protocol/nonary-announce.sdp"),
 			include_str!("../../tests/protocol/nightjar-announce.sdp"),
 		] {
@@ -156,21 +151,20 @@ mod negotiation_domains {
 				.lines()
 				.filter_map(|line| line.strip_prefix("a=")?.split_once(':'))
 				.collect();
-			for format in ["100", "16", "3"] {
-				for (chroma, range) in [("0", "0"), ("1", "0"), ("0", "1"), ("1", "1")] {
-					let mut overrides = attributes.clone();
-					overrides.push(("x-nv-vqos[0].bitStreamFormat", format));
-					overrides.push(("x-ss-video[0].chromaSamplingType", chroma));
-					overrides.push(("x-nv-video[0].dynamicRangeMode", range));
-					// 500: negotiation passed and reached the test manager.
-					let (status, body) = announce(&server, &grant, sdp(&overrides)).await;
-					assert_eq!(status, 500, "{format} {chroma} {range}: {body}\n{fixture}");
-				}
+			for (chroma, range) in [("0", "0"), ("1", "0"), ("0", "1"), ("1", "1")] {
+				let mut overrides = attributes.clone();
+				overrides.push(("x-nv-vqos[0].bitStreamFormat", "3"));
+				overrides.push(("x-ss-video[0].chromaSamplingType", chroma));
+				overrides.push(("x-nv-video[0].dynamicRangeMode", range));
+				// 500: negotiation passed and reached the test manager.
+				let (status, body) = announce(&server, &grant, sdp(&overrides)).await;
+				assert_eq!(status, 500, "{chroma} {range}: {body}\n{fixture}");
 			}
-			// Values upstream keeps for itself are no PyroWave.
-			let mut overrides = attributes.clone();
-			overrides.push(("x-nv-vqos[0].bitStreamFormat", "5"));
-			assert_eq!(announce(&server, &grant, sdp(&overrides)).await.0, 400);
+			for format in ["5", "16", "100"] {
+				let mut overrides = attributes.clone();
+				overrides.push(("x-nv-vqos[0].bitStreamFormat", format));
+				assert_eq!(announce(&server, &grant, sdp(&overrides)).await.0, 400, "{format}");
+			}
 		}
 		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 	}
@@ -201,10 +195,8 @@ mod negotiation_domains {
 			][..],
 			// Encrypted jumbo packets that still fit one datagram.
 			&[("x-nv-video[0].packetSize", "65459")][..],
-			&[("x-moonshine-audio.quality", "0")][..],
-			&[("x-moonshine-audio.quality", "2")][..],
-			// A newer client's higher level selects the highest known one.
-			&[("x-moonshine-audio.quality", "7")][..],
+			// The retired audio quality request is no longer read, even malformed.
+			&[("x-moonshine-audio.quality", "high")][..],
 		] {
 			let (status, body) = announce(&server, &grant, sdp(overrides)).await;
 			assert_eq!(status, 500, "{overrides:?}: {body}");
@@ -226,8 +218,6 @@ mod negotiation_domains {
 			(&[("x-ml-video.configuredBitrateKbps", "5000000")][..], "32-bit"),
 			(&[("x-nv-aqos.packetDuration", "20")][..], "audio packet duration"),
 			(&[("x-nv-aqos.packetDuration", "0")][..], "audio packet duration"),
-			(&[("x-moonshine-audio.quality", "high")][..], "audio.quality"),
-			(&[("x-moonshine-audio.quality", "-1")][..], "audio.quality"),
 			(
 				&[
 					("x-nv-audio.surround.enable", "1"),
@@ -784,10 +774,6 @@ fn negotiation_fixtures_and_conventional_isolation() {
 	let base = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=fixture\r\nt=0 0\r\n";
 	for (attributes, expected) in [
 		(
-			include_str!("../../tests/protocol/native-announce.sdp"),
-			PyroWaveDialect::NativeWireV1,
-		),
-		(
 			include_str!("../../tests/protocol/nonary-announce.sdp"),
 			PyroWaveDialect::RecordFramed,
 		),
@@ -804,14 +790,15 @@ fn negotiation_fixtures_and_conventional_isolation() {
 			Ok(Some(expected))
 		);
 	}
+	// Without record markers there is no PyroWave client to serve: a
+	// native wire v1 (version 1 alone) included.
 	for attributes in [
 		"",
-		"a=x-ss-pyrowave.dialect:native-wire-v1\r\n",
-		"a=x-ss-pyrowave.version:2\r\n",
-		"a=x-ss-pyrowave.version:1\r\na=x-ss-pyrowave.version:1\r\n",
-		"a=x-ss-pyrowave.version:1\r\na=x-ss-pyrowave.dialect:unknown\r\n",
-		"a=x-ss-pyrowave.version:1\r\na=x-ss-pyrowave.bitstream:unknown\r\n",
-		"a=x-ss-pyrowave.version\r\n",
+		"a=x-ss-pyrowave.version:1\r\na=x-ss-pyrowave.dialect:native-wire-v1\r\na=x-ss-pyrowave.bitstream:186f0393\r\n",
+		"a=x-ss-pyrowave.version:1\r\n",
+		"a=x-ss-video[0].pyrowaveFeatures:1\r\na=x-ss-pyrowave.bitstream:unknown\r\n",
+		"a=x-ss-video[0].pyrowaveFeatures:1\r\na=x-ss-video[0].pyrowaveFeatures:1\r\n",
+		"a=x-ss-video[0].pyrowaveAdaptiveFec:2\r\n",
 	] {
 		let session = sdp_types::Session::parse(format!("{base}{attributes}").as_bytes()).unwrap();
 		assert!(negotiated_pyrowave_dialect(VideoCodec::PyroWave, &session).is_err());
@@ -827,16 +814,12 @@ fn negotiation_fixtures_and_conventional_isolation() {
 }
 
 /// Only a record client that presents by HDR mode (Nightjar: feature bit 1
-/// alone) gets SDR frames as SDR. Clients that normalize zero header color
-/// bits to the negotiated format keep every frame in HDR10: Pyrolight's
-/// record mode (explicit dialect echo), Nonary builds with the adaptive
-/// attributes, native clients and the conventional codecs.
+/// without Nonary's adaptive attributes) gets SDR frames as SDR. Nonary builds
+/// with the adaptive attributes and the conventional codecs keep every frame
+/// in HDR10.
 #[test]
 fn only_hdr_mode_record_clients_receive_sdr_frames_as_sdr() {
 	let base = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=fixture\r\nt=0 0\r\n";
-	let pyrolight_record = format!(
-		"{base}a=x-ss-video[0].pyrowaveFeatures:1\r\na=x-ss-pyrowave.dialect:record-framed\r\na=x-ss-pyrowave.bitstream:186f0393\r\n"
-	);
 	let nonary_bitrate_only =
 		format!("{base}a=x-ss-video[0].pyrowaveFeatures:1\r\na=x-ss-video[0].pyrowaveAdaptiveBitrate:1\r\n");
 	let repeated_marker = format!(
@@ -857,12 +840,6 @@ fn only_hdr_mode_record_clients_receive_sdr_frames_as_sdr() {
 		),
 		(nonary_bitrate_only.as_str(), VideoCodec::PyroWave, false),
 		(repeated_marker.as_str(), VideoCodec::PyroWave, false),
-		(pyrolight_record.as_str(), VideoCodec::PyroWave, false),
-		(
-			include_str!("../../tests/protocol/native-announce.sdp"),
-			VideoCodec::PyroWave,
-			false,
-		),
 		(
 			include_str!("../../tests/protocol/nightjar-announce.sdp"),
 			VideoCodec::Hevc,
@@ -880,26 +857,22 @@ fn only_hdr_mode_record_clients_receive_sdr_frames_as_sdr() {
 }
 
 #[test]
-fn profile_axes_preserve_hdr_chroma_and_explicit_sdr_depth() {
-	for hdr in [0, 1] {
+fn profile_axes_follow_dynamic_range_and_chroma() {
+	for (hdr, depth) in [(0, BitDepth::Eight), (1, BitDepth::Ten)] {
 		for chroma in [0, 1] {
-			for depth in [8, 10] {
-				let data = format!(
-					"v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\na=x-nv-video[0].dynamicRangeMode:{hdr}\r\na=x-ss-video[0].chromaSamplingType:{chroma}\r\na=x-moonshine-video[0].bitDepth:{depth}\r\n"
-				);
-				let session = sdp_types::Session::parse(data.as_bytes()).unwrap();
-				// An explicit depth is never reinterpreted by the launch's hdrMode.
-				for hdr_mode in [None, Some(false), Some(true)] {
-					assert_eq!(
-						negotiated_video_axes(&session, VideoCodec::Hevc, hdr_mode).unwrap(),
-						(
-							VideoDynamicRange::try_from(hdr).unwrap(),
-							VideoChromaSampling::try_from(chroma).unwrap(),
-							BitDepth::try_from(depth).unwrap()
-						)
-					);
-				}
-			}
+			// A retired client's bit-depth attribute changes nothing.
+			let data = format!(
+				"v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\na=x-nv-video[0].dynamicRangeMode:{hdr}\r\na=x-ss-video[0].chromaSamplingType:{chroma}\r\na=x-moonshine-video[0].bitDepth:8\r\n"
+			);
+			let session = sdp_types::Session::parse(data.as_bytes()).unwrap();
+			assert_eq!(
+				negotiated_video_axes(&session, VideoCodec::Hevc, None).unwrap(),
+				(
+					VideoDynamicRange::try_from(hdr).unwrap(),
+					VideoChromaSampling::try_from(chroma).unwrap(),
+					depth
+				)
+			);
 		}
 	}
 }
@@ -915,10 +888,8 @@ fn invalid_profile_attributes_are_rejected_and_absence_defaults() {
 	for (attribute, value) in [
 		("x-nv-video[0].dynamicRangeMode", "2"),
 		("x-ss-video[0].chromaSamplingType", "2"),
-		("x-moonshine-video[0].bitDepth", "12"),
 		("x-nv-video[0].dynamicRangeMode", "hdr"),
 		("x-ss-video[0].chromaSamplingType", "444"),
-		("x-moonshine-video[0].bitDepth", "ten"),
 	] {
 		let data = format!("{base}a={attribute}:{value}\r\n");
 		let session = sdp_types::Session::parse(data.as_bytes()).unwrap();
@@ -953,59 +924,11 @@ fn explicit_sdr_launch_turns_ten_bit_dynamic_range_into_sdr() {
 	);
 }
 
-/// DESCRIBE advertises the extended FEC block layout with PyroWave; only a
-/// PyroWave client that echoes it receives more than four blocks per frame.
-#[tokio::test]
-async fn extended_fec_blocks_are_advertised_and_require_an_echo() {
-	use super::*;
-	use crate::healthcheck::{CODEC_HEVC, CODEC_PYROWAVE};
-	let shutdown = ShutdownManager::new();
-	let mut server = RtspServer::for_test(SessionManager::for_test(shutdown.clone()), RtspLimits::default());
-	server.supported_codecs = CODEC_HEVC;
-	assert!(!server.description().contains(FEC_BLOCKS_ATTRIBUTE));
-	server.supported_codecs = CODEC_PYROWAVE;
-	assert!(server.description().contains("a=x-ss-pyrowave.fecBlocks:16\r\n"));
-
-	let base = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\n";
-	let layout = |pyrowave: bool, extra: &str| {
-		negotiated_fec_layout(
-			pyrowave,
-			&sdp_types::Session::parse(format!("{base}{extra}").as_bytes()).unwrap(),
-		)
-	};
-	let native = include_str!("../../tests/protocol/native-announce.sdp");
-	let native = sdp_types::Session::parse(native.as_bytes()).unwrap();
-	assert_eq!(negotiated_fec_layout(true, &native), Ok(FecBlockLayout::GameStream));
-	assert_eq!(layout(true, ""), Ok(FecBlockLayout::GameStream));
-	assert_eq!(
-		layout(true, "a=x-ss-pyrowave.fecBlocks:16\r\n"),
-		Ok(FecBlockLayout::Extended)
-	);
-	for malformed in [
-		"a=x-ss-pyrowave.fecBlocks:8\r\n",
-		"a=x-ss-pyrowave.fecBlocks\r\n",
-		"a=x-ss-pyrowave.fecBlocks:16\r\na=x-ss-pyrowave.fecBlocks:16\r\n",
-	] {
-		assert!(layout(true, malformed).is_err(), "{malformed}");
-		// Conventional codecs ignore the PyroWave attribute entirely.
-		assert_eq!(layout(false, malformed), Ok(FecBlockLayout::GameStream));
-	}
-	shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
-}
-
-/// DESCRIBE offers the client link speed with PyroWave; a PyroWave client
-/// answers with its wired speed or nothing, and nothing else is accepted.
-#[tokio::test]
-async fn client_link_speed_is_offered_and_validated() {
-	use super::*;
-	use crate::healthcheck::{CODEC_HEVC, CODEC_PYROWAVE};
-	let shutdown = ShutdownManager::new();
-	let mut server = RtspServer::for_test(SessionManager::for_test(shutdown.clone()), RtspLimits::default());
-	server.supported_codecs = CODEC_HEVC;
-	assert!(!server.description().contains(LINK_MBPS_ATTRIBUTE));
-	server.supported_codecs = CODEC_PYROWAVE;
-	assert!(server.description().contains("a=x-ss-pyrowave.linkMbps:1\r\n"));
-
+/// Nightjar reports its wired link speed unasked; Pyroshine paces PyroWave by
+/// it, ignores what the client could not have meant, and never uses it on a
+/// wireless route or for the conventional codecs.
+#[test]
+fn client_link_speed_is_read_from_nightjars_hint() {
 	let base = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\n";
 	let link = |pyrowave: bool, extra: &str| {
 		negotiated_client_link_mbps(
@@ -1013,106 +936,52 @@ async fn client_link_speed_is_offered_and_validated() {
 			&sdp_types::Session::parse(format!("{base}{extra}").as_bytes()).unwrap(),
 		)
 	};
-	let native = include_str!("../../tests/protocol/native-announce.sdp");
-	let native = sdp_types::Session::parse(native.as_bytes()).unwrap();
-	assert_eq!(negotiated_client_link_mbps(true, &native), Ok(0));
-	assert_eq!(link(true, "a=x-ss-pyrowave.linkMbps:2500\r\n"), Ok(2_500));
-	assert_eq!(link(true, "a=x-ss-pyrowave.linkMbps:1000000\r\n"), Ok(1_000_000));
-	for malformed in [
-		"a=x-ss-pyrowave.linkMbps:0\r\n",
-		"a=x-ss-pyrowave.linkMbps:-1\r\n",
-		"a=x-ss-pyrowave.linkMbps:1000001\r\n",
-		"a=x-ss-pyrowave.linkMbps:fast\r\n",
-		"a=x-ss-pyrowave.linkMbps\r\n",
-		"a=x-ss-pyrowave.linkMbps:1000\r\na=x-ss-pyrowave.linkMbps:1000\r\n",
-	] {
-		assert!(link(true, malformed).is_err(), "{malformed}");
-		assert_eq!(link(false, malformed), Ok(0));
-	}
-
-	// Nightjar sends its own form unasked, on every wired route of known speed.
-	assert_eq!(link(true, "a=x-ss-video[0].pyrowaveLinkMbps:2500\r\n"), Ok(2_500));
-	assert_eq!(link(false, "a=x-ss-video[0].pyrowaveLinkMbps:2500\r\n"), Ok(0));
-	assert_eq!(
-		link(
-			true,
-			"a=x-ss-pyrowave.linkMbps:2500\r\na=x-ss-video[0].pyrowaveLinkMbps:2500\r\n"
-		),
-		Ok(2_500)
-	);
-	assert!(
-		link(
-			true,
-			"a=x-ss-pyrowave.linkMbps:2500\r\na=x-ss-video[0].pyrowaveLinkMbps:1000\r\n"
-		)
-		.is_err()
-	);
-	// An unasked value the offer could not have produced is ignored, not refused.
+	assert_eq!(link(true, ""), 0);
+	assert_eq!(link(true, "a=x-ss-video[0].pyrowaveLinkMbps:2500\r\n"), 2_500);
+	assert_eq!(link(true, "a=x-ss-video[0].pyrowaveLinkMbps:1000000\r\n"), 1_000_000);
+	assert_eq!(link(false, "a=x-ss-video[0].pyrowaveLinkMbps:2500\r\n"), 0);
 	for ignored in [
 		"a=x-ss-video[0].pyrowaveLinkMbps:0\r\n",
+		"a=x-ss-video[0].pyrowaveLinkMbps:-1\r\n",
+		"a=x-ss-video[0].pyrowaveLinkMbps:1000001\r\n",
 		"a=x-ss-video[0].pyrowaveLinkMbps:fast\r\n",
 		"a=x-ss-video[0].pyrowaveLinkMbps\r\n",
 		"a=x-ss-video[0].pyrowaveLinkMbps:1000\r\na=x-ss-video[0].pyrowaveLinkMbps:1000\r\n",
+		// The retired `x-ss-pyrowave.linkMbps` is no longer read.
+		"a=x-ss-pyrowave.linkMbps:2500\r\n",
 	] {
-		assert_eq!(link(true, ignored), Ok(0), "{ignored}");
+		assert_eq!(link(true, ignored), 0, "{ignored}");
 	}
-	assert_eq!(
-		link(
-			true,
-			"a=x-ss-pyrowave.linkMbps:1000\r\na=x-ss-video[0].pyrowaveLinkMbps:fast\r\n"
-		),
-		Ok(1_000)
-	);
 	// A wireless route keeps bitrate pacing whatever speed is reported.
 	for wireless in [
 		"a=x-rl-video[0].clientWireless:1\r\na=x-ss-video[0].pyrowaveLinkMbps:2500\r\n",
-		"a=x-rl-video[0].clientWireless:1\r\na=x-ss-pyrowave.linkMbps:2500\r\n",
-		"a=x-rl-video[0].clientWireless\r\na=x-ss-pyrowave.linkMbps:2500\r\n",
+		"a=x-rl-video[0].clientWireless\r\na=x-ss-video[0].pyrowaveLinkMbps:2500\r\n",
 	] {
-		assert_eq!(link(true, wireless), Ok(0), "{wireless}");
+		assert_eq!(link(true, wireless), 0, "{wireless}");
 	}
 	assert_eq!(
 		link(
 			true,
 			"a=x-rl-video[0].clientWireless:0\r\na=x-ss-video[0].pyrowaveLinkMbps:2500\r\n"
 		),
-		Ok(2_500)
+		2_500
 	);
-	shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	// The Nightjar fixture is on Wi-Fi.
+	let nightjar = include_str!("../../tests/protocol/nightjar-announce.sdp");
+	assert_eq!(
+		negotiated_client_link_mbps(true, &sdp_types::Session::parse(nightjar.as_bytes()).unwrap()),
+		0
+	);
 }
 
-/// DESCRIBE advertises the highest audio quality level, ANNOUNCE requests a
-/// level, and clients that send none get the configured default.
+/// The retired audio quality request is gone: DESCRIBE offers no level, and
+/// an ANNOUNCE that still asks for one gets the configured quality.
 #[tokio::test]
-async fn audio_quality_is_advertised_and_parsed() {
+async fn audio_quality_is_the_hosts_setting() {
 	use super::*;
 	let shutdown = ShutdownManager::new();
 	let server = RtspServer::for_test(SessionManager::for_test(shutdown.clone()), RtspLimits::default());
-	assert!(server.description().contains("a=x-moonshine-audio.quality:2\r\n"));
-
-	let base = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\n";
-	let parse = |extra: &str| {
-		negotiated_audio_quality(&sdp_types::Session::parse(format!("{base}{extra}").as_bytes()).unwrap())
-	};
-	assert_eq!(parse(""), Ok(None));
-	for (level, quality) in [
-		("0", AudioQuality::Standard),
-		("1", AudioQuality::High),
-		("2", AudioQuality::Maximum),
-		("3", AudioQuality::Maximum),
-	] {
-		assert_eq!(
-			parse(&format!("a=x-moonshine-audio.quality:{level}\r\n")),
-			Ok(Some(quality))
-		);
-	}
-	for invalid in [
-		"a=x-moonshine-audio.quality:max\r\n",
-		"a=x-moonshine-audio.quality:\r\n",
-		"a=x-moonshine-audio.quality:1\r\na=x-moonshine-audio.quality:2\r\n",
-	] {
-		assert!(parse(invalid).is_err(), "{invalid:?}");
-	}
+	assert!(!server.description().contains("x-moonshine-audio.quality"));
 	shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 }
 

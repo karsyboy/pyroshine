@@ -42,15 +42,14 @@ guide for the area you change. Each guide ends with its validation steps.
 | Session states, negotiation, authorization, browser clients and teardown | [Session lifecycle](SESSION_LIFECYCLE.md) |
 | Mode changes, epochs and reconnect acceptance | [Reconnect validation](reconnect-validation.md) |
 | Application discovery, IDs, visibility and box art | [Application catalog](APPLICATION_CATALOG.md) |
-| Launcher identities, launch errors and protocol extensions for clients (PyroDeck) | [Client integration](CLIENT_INTEGRATION.md) |
+| Launch errors and protocol extensions for clients (Nightjar) | [Client integration](CLIENT_INTEGRATION.md) |
 | Management operations, web transport, D-Bus, telemetry, history and the tray | [Management architecture](MANAGEMENT_ARCHITECTURE.md), [web interface](../web/README.md) |
 | Capture backends and the frame contract | [Capture backends](CAPTURE_BACKENDS.md) |
 | Scene capture, cursor, focus and Steam input | [Compositor](COMPOSITOR.md) |
 | Capture admission, encoders, GPU completion and transport | [Capture pipeline](PIPELINE_OPTIMIZATION.md) |
 | GPU probing, encoder requirements and device limits | [GPU compatibility](GPU_COMPATIBILITY.md) |
 | PyroWave dependency, negotiation, color, FEC and pacing | [PyroWave](PYROWAVE.md) |
-| Cross-fork PyroWave framing and authenticated calibration | [PyroWave compatibility](PYROWAVE_COMPATIBILITY.md) |
-| UDP bandwidth calibration | [Bandwidth calibration](BANDWIDTH_CALIBRATION.md) |
+| PyroWave record framing and the authenticated bandwidth probe | [PyroWave compatibility](PYROWAVE_COMPATIBILITY.md) |
 | Native Wayland/XWayland presentation, HDR and Wine/Proton | [Native presentation](NATIVE_PRESENTATION.md) |
 | Native controller identities and report mapping | [Native controllers](NATIVE_CONTROLLERS.md), [DualSense Edge](DUALSENSE_EDGE.md) |
 | Existing-desktop takeover and recovery | [Desktop Mode](DESKTOP_MODE.md) |
@@ -64,5 +63,5 @@ guide for the area you change. Each guide ends with its validation steps.
 Guides describe the current design and how to validate it. Dated
 investigation reports and measurement logs are not kept here: record new
 evidence (revision, hardware, workload and checks not performed) with the
-change that needs it. The client is maintained separately in
-[Pyrolight](https://github.com/karsyboy/pyrolight).
+change that needs it. The client is
+[Nightjar](https://github.com/RamazanKara/nightjar), maintained separately.

@@ -263,9 +263,6 @@ pub struct AudioDetails {
 	/// Audio quality level: `standard`, `high` or `maximum`. Absent from older daemons.
 	#[serde(default)]
 	pub quality: Option<String>,
-	/// Whether the client requested `quality` (Pyrolight); otherwise the host default applied.
-	#[serde(default)]
-	pub quality_requested: bool,
 	/// Opus streams in the layout, of which `opus_coupled_streams` are stereo pairs.
 	/// Zero from older daemons.
 	#[serde(default)]
@@ -1436,7 +1433,6 @@ mod tests {
 		}))
 		.unwrap();
 		assert_eq!(audio.quality, None);
-		assert!(!audio.quality_requested);
 		assert_eq!(
 			(audio.opus_streams, audio.opus_coupled_streams, audio.sample_rate_hz),
 			(0, 0, 0)

@@ -7,15 +7,13 @@ use crate::session::failure::{Problem, SEE_SERVICE_LOG};
 use crate::session::negotiation;
 use crate::session::stream::audio::AudioChannels;
 use crate::session::stream::audio::AudioConfig;
-use crate::session::stream::audio::AudioQuality;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::encryption::EncryptionMode;
 use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::VideoStreamContext;
 use crate::session::stream::video::pyrowave_protocol::{
-	BITSTREAM_ID, CLIENT_WIRELESS_ATTRIBUTE, FEC_BLOCKS_ATTRIBUTE, FecBlockLayout, LINK_MBPS_ATTRIBUTE,
-	PyroWaveDialect, RECORD_LINK_MBPS_ATTRIBUTE, record_client_follows_hdr_mode,
+	BITSTREAM_ID, CLIENT_WIRELESS_ATTRIBUTE, LINK_MBPS_ATTRIBUTE, PyroWaveDialect, record_client_follows_hdr_mode,
 };
 use crate::session::stream::video::transport::link_budget;
 use crate::session::stream::video::{
@@ -70,7 +68,7 @@ impl Refusal {
 			.with_problem(
 				"pyrowave_negotiation_failed",
 				format!("The client's PyroWave stream request was rejected: {reason}."),
-				"Update Pyrolight and Pyroshine to releases that speak the same PyroWave version.",
+				"Use a client that sends record-framed PyroWave, such as Nightjar, and update it and Pyroshine.",
 			)
 	}
 
@@ -121,7 +119,6 @@ struct PyroWaveOptions {
 	dialect: Option<PyroWaveDialect>,
 	sdr_as_sdr: bool,
 	client_link_mbps: u64,
-	fec_layout: FecBlockLayout,
 }
 
 impl PyroWaveOptions {
@@ -129,8 +126,7 @@ impl PyroWaveOptions {
 		let dialect = negotiated_pyrowave_dialect(codec, sdp).map_err(Refusal::pyrowave)?;
 		Ok(Self {
 			sdr_as_sdr: negotiated_pyrowave_sdr_as_sdr(dialect, sdp),
-			client_link_mbps: negotiated_client_link_mbps(dialect.is_some(), sdp).map_err(Refusal::pyrowave)?,
-			fec_layout: negotiated_fec_layout(dialect.is_some(), sdp).map_err(Refusal::pyrowave)?,
+			client_link_mbps: negotiated_client_link_mbps(dialect.is_some(), sdp),
 			dialect,
 		})
 	}
@@ -292,7 +288,6 @@ impl RtspServer {
 			fps = output.fps,
 			pyrowave_dialect = ?pyrowave.dialect,
 			pyrowave_sdr_as_sdr = pyrowave.sdr_as_sdr,
-			fec_max_blocks = pyrowave.fec_layout.max_blocks(),
 			pyrowave_bitstream = BITSTREAM_ID,
 			bit_stream_format,
 			packet_size,
@@ -301,7 +296,6 @@ impl RtspServer {
 		let mut video = VideoStreamContext {
 			pyrowave_dialect: pyrowave.dialect,
 			pyrowave_sdr_as_sdr: pyrowave.sdr_as_sdr,
-			fec_layout: pyrowave.fec_layout,
 			width: output.width,
 			height: output.height,
 			fps: output.fps,
@@ -432,23 +426,14 @@ impl RtspServer {
 		let requested_layout = self.session_manager.requested_audio_layout().await;
 		let (channels, channel_mask) = negotiated_audio_layout(sdp, requested_layout)
 			.map_err(|reason| Refusal::audio(&reason, "Choose stereo, 5.1 or 7.1 audio in the client."))?;
-		// Pyrolight requests a bitrate level; other clients get the configured default.
-		let requested_quality = negotiated_audio_quality(sdp).map_err(|reason| {
-			Refusal::audio(
-				reason,
-				"Reset the client's audio quality setting, or update the client.",
-			)
-		})?;
 		let mut audio_config = AudioConfig::from_channels(channels, channel_mask, quality_flag != 0)
-			.with_quality(requested_quality.unwrap_or(self.audio_config.quality));
+			.with_quality(self.audio_config.quality);
 		audio_config.opus_complexity = self.audio_config.opus_complexity;
-		audio_config.quality_requested = requested_quality.is_some();
 		tracing::info!(
 			channels = %audio_config.channels,
 			channel_mask = format_args!("{:#x}", audio_config.channel_mask),
 			high_quality = audio_config.high_quality,
 			quality = ?audio_config.quality,
-			quality_requested = audio_config.quality_requested,
 			opus_complexity = audio_config.opus_complexity,
 			bitrate = audio_config.stream_config.bitrate,
 			packet_duration_ms,
@@ -534,8 +519,6 @@ pub(super) fn negotiated_pyrowave_dialect(
 		return Ok(None);
 	}
 	PyroWaveDialect::negotiate(
-		unique_sdp_attribute(session, "x-ss-pyrowave.version")?,
-		unique_sdp_attribute(session, "x-ss-pyrowave.dialect")?,
 		unique_sdp_attribute(session, "x-ss-pyrowave.bitstream")?,
 		unique_sdp_attribute(session, "x-ss-video[0].pyrowaveFeatures")?,
 		unique_sdp_attribute(session, "x-ss-video[0].pyrowaveAdaptiveFec")?,
@@ -543,56 +526,37 @@ pub(super) fn negotiated_pyrowave_dialect(
 	.map(Some)
 }
 
-/// The wired link speed a PyroWave client reported for its end; 0 when it
-/// reported none.
-///
-/// [`LINK_MBPS_ATTRIBUTE`] answers DESCRIBE's offer, so only a value the offer
-/// could ask for is accepted: a positive Mb/s no faster than 1 Tb/s, once.
-/// Nightjar sends [`RECORD_LINK_MBPS_ATTRIBUTE`] unasked, so a value outside
-/// that range is ignored rather than refused. Both forms must agree, and a
-/// client that says its route is wireless ([`CLIENT_WIRELESS_ATTRIBUTE`]) gets
-/// none: an access point cannot take a burst at a wired link's speed.
-pub(super) fn negotiated_client_link_mbps(pyrowave: bool, session: &sdp_types::Session) -> Result<u64, &'static str> {
+/// The wired link speed a PyroWave client reported for its end
+/// ([`LINK_MBPS_ATTRIBUTE`]); 0 when it reported none. The client sends it
+/// unasked, so a value outside 1 Mb/s to 1 Tb/s, or a repeated one, is ignored
+/// rather than refused. A client that says its route is wireless
+/// ([`CLIENT_WIRELESS_ATTRIBUTE`]) gets none: an access point cannot take a
+/// burst at a wired link's speed.
+pub(super) fn negotiated_client_link_mbps(pyrowave: bool, session: &sdp_types::Session) -> u64 {
 	if !pyrowave {
-		return Ok(0);
+		return 0;
 	}
-	let valid = |value: &str| value.parse::<u64>().ok().filter(|mbps| (1..=1_000_000).contains(mbps));
-	let answered = match unique_sdp_attribute(session, LINK_MBPS_ATTRIBUTE)? {
-		None => None,
-		Some(value) => Some(valid(value).ok_or("Invalid client link speed")?),
-	};
-	let unasked = match unique_sdp_attribute(session, RECORD_LINK_MBPS_ATTRIBUTE) {
-		Ok(Some(value)) => valid(value).or_else(|| {
-			tracing::warn!(value, "Ignoring the client's invalid {RECORD_LINK_MBPS_ATTRIBUTE}");
-			None
-		}),
-		Ok(None) => None,
+	let mbps = match unique_sdp_attribute(session, LINK_MBPS_ATTRIBUTE) {
+		Ok(Some(value)) => value
+			.parse::<u64>()
+			.ok()
+			.filter(|mbps| (1..=1_000_000).contains(mbps))
+			.unwrap_or_else(|| {
+				tracing::warn!(value, "Ignoring the client's invalid {LINK_MBPS_ATTRIBUTE}");
+				0
+			}),
+		Ok(None) => 0,
 		Err(_) => {
-			tracing::warn!("Ignoring the client's empty or repeated {RECORD_LINK_MBPS_ATTRIBUTE}");
-			None
+			tracing::warn!("Ignoring the client's empty or repeated {LINK_MBPS_ATTRIBUTE}");
+			0
 		},
-	};
-	let mbps = match (answered, unasked) {
-		(Some(a), Some(b)) if a != b => return Err("Contradictory client link speeds"),
-		(answered, unasked) => answered.or(unasked).unwrap_or(0),
 	};
 	let wireless = unique_sdp_attribute(session, CLIENT_WIRELESS_ATTRIBUTE).unwrap_or(Some("1")) == Some("1");
 	if wireless && mbps != 0 {
 		tracing::warn!(mbps, "The client reports a wireless route; ignoring its link speed");
-		return Ok(0);
+		return 0;
 	}
-	Ok(mbps)
-}
-
-/// The FEC block layout a PyroWave client echoed (see [`FecBlockLayout`]).
-pub(super) fn negotiated_fec_layout(
-	pyrowave: bool,
-	session: &sdp_types::Session,
-) -> Result<FecBlockLayout, &'static str> {
-	if !pyrowave {
-		return Ok(FecBlockLayout::GameStream);
-	}
-	FecBlockLayout::negotiate(true, unique_sdp_attribute(session, FEC_BLOCKS_ATTRIBUTE)?)
+	mbps
 }
 
 /// Whether a record-framed PyroWave client presents by the control stream's
@@ -602,7 +566,6 @@ pub(super) fn negotiated_pyrowave_sdr_as_sdr(dialect: Option<PyroWaveDialect>, s
 	let attribute = |name| unique_sdp_attribute(session, name).unwrap_or(Some(""));
 	dialect == Some(PyroWaveDialect::RecordFramed)
 		&& record_client_follows_hdr_mode(
-			attribute("x-ss-pyrowave.dialect"),
 			attribute("x-ss-video[0].pyrowaveAdaptiveFec"),
 			attribute("x-ss-video[0].pyrowaveAdaptiveBitrate"),
 		)
@@ -630,18 +593,6 @@ pub(super) fn negotiated_audio_layout(
 	}
 }
 
-/// The audio quality level a Pyrolight client requested, if any.
-pub(super) fn negotiated_audio_quality(session: &sdp_types::Session) -> Result<Option<AudioQuality>, &'static str> {
-	unique_sdp_attribute(session, "x-moonshine-audio.quality")?
-		.map(|value| {
-			value
-				.parse::<u32>()
-				.map(AudioQuality::from_level)
-				.map_err(|_| "invalid x-moonshine-audio.quality")
-		})
-		.transpose()
-}
-
 /// Dynamic range, chroma and bit depth of an ANNOUNCE. Missing legacy
 /// attributes have defaults; malformed or unknown values do not.
 ///
@@ -649,7 +600,6 @@ pub(super) fn negotiated_audio_quality(session: &sdp_types::Session) -> Result<O
 /// `hdrMode=0` outright: Sunshine reads the mode as 10-bit encoding and HDR as
 /// a separate launch choice, and Nightjar asks for 10-bit SDR that way. Only
 /// the conventional codecs encode 10-bit SDR; PyroWave's 10-bit format is HDR10.
-/// An explicit `x-moonshine-video[0].bitDepth` keeps its own meaning.
 pub(super) fn negotiated_video_axes(
 	session: &sdp_types::Session,
 	codec: VideoCodec,
@@ -664,15 +614,14 @@ pub(super) fn negotiated_video_axes(
 	let dynamic = VideoDynamicRange::try_from(optional_u32(session, "x-nv-video[0].dynamicRangeMode")?.unwrap_or(0))?;
 	let chroma =
 		VideoChromaSampling::try_from(optional_u32(session, "x-ss-video[0].chromaSamplingType")?.unwrap_or(0))?;
-	let depth = match optional_u32(session, "x-moonshine-video[0].bitDepth")? {
-		Some(value) => BitDepth::try_from(value)?,
-		None if dynamic == VideoDynamicRange::Hdr => {
+	let depth = match dynamic {
+		VideoDynamicRange::Hdr => {
 			if requested_hdr_mode == Some(false) && codec != VideoCodec::PyroWave {
 				return Ok((VideoDynamicRange::Sdr, chroma, BitDepth::Ten));
 			}
 			BitDepth::Ten
 		},
-		None => BitDepth::Eight,
+		VideoDynamicRange::Sdr => BitDepth::Eight,
 	};
 	Ok((dynamic, chroma, depth))
 }

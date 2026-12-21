@@ -30,7 +30,7 @@ use crate::session::stream::video::{NegotiatedVideoFormat, VideoCodec, VideoStre
 
 /// An encoded video frame for the browser, which does its own framing.
 pub struct EncodedFrame {
-	/// The bitstream: Annex B for H.264 and HEVC, OBUs for AV1, and for PyroWave a whole wire-v1
+	/// The bitstream: Annex B for H.264 and HEVC, OBUs for AV1, and for PyroWave a whole
 	/// frame (its start-of-frame header and blocks), which the browser decodes with WebGPU.
 	pub data: Vec<u8>,
 	pub key_frame: bool,
@@ -232,9 +232,9 @@ impl BrowserVideoOffer {
 			..self.template.clone()
 		};
 		video.validate()?;
-		// A PyroWave frame takes the frame's share of the bitrate, within wire v1's bounds.
+		// A PyroWave frame takes the frame's share of the bitrate, within PyroWave's frame bounds.
 		if format.codec == VideoCodec::PyroWave
-			&& crate::session::stream::video::pyrowave::wire_v1_frame_budget(video.bitrate, video.fps).is_none()
+			&& crate::session::stream::video::pyrowave::frame_budget(video.bitrate, video.fps).is_none()
 		{
 			return Err(format!(
 				"PyroWave needs between 1 KiB and 3 MiB for each frame: {} Mb/s at {} FPS is outside that. Change the bitrate or the frame rate.",

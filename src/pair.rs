@@ -124,7 +124,7 @@ async fn pair(
 	let mut resolved = proxy.receive_pairing_resolved().await.map_err(service_error)?;
 	writeln!(
 		output,
-		"Start pairing in Moonlight or Pyrolight. Waiting for a request (Ctrl+C to cancel)..."
+		"Start pairing in Nightjar or Moonlight. Waiting for a request (Ctrl+C to cancel)..."
 	)
 	.map_err(|error| error.to_string())?;
 	let requests = tokio::time::timeout(wait, async {

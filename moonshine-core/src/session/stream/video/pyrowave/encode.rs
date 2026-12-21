@@ -255,9 +255,9 @@ impl PyroWaveEncoder {
 			skip_dither: false,
 			crop_rect: ptr::null(),
 			// The scaler writes the negotiated range and stamps it in the
-			// sequence header. Pyrolight always asks for full range; Moonlight
-			// clients such as Nightjar default to limited and convert with
-			// their own setting rather than the header, so it must be honored.
+			// sequence header. Moonlight clients such as Nightjar default to
+			// limited and convert with their own setting rather than the header,
+			// so it must be honored.
 			ycbcr_range: match self.format.range {
 				ColorRange::Full => vk::SamplerYcbcrRange::ITU_FULL,
 				ColorRange::Limited => vk::SamplerYcbcrRange::ITU_NARROW,

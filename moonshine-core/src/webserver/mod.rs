@@ -16,7 +16,7 @@ use crate::{
 	clients::{ClientManager, RevokeError},
 	config::RuntimeConfig,
 	ingress::Ingress,
-	session::{frame_limit::FrameLimitConfig, manager::SessionManager, stream::encryption::EncryptionMode},
+	session::{frame_limit::FrameLimitConfig, manager::SessionManager},
 	tls::TlsAcceptor,
 };
 
@@ -42,8 +42,7 @@ mod session;
 
 pub use self::config::WebserverConfig;
 use self::replacement::ReplacementConfirmations;
-pub(crate) use self::responses::escape_xml;
-use self::responses::{bad_request, not_found, xml_error, xml_response};
+use self::responses::{bad_request, not_found};
 pub(crate) use self::server::WebLimits;
 use self::server::{MAX_HTTP_CONNECTIONS, bind_listener, operator_listen_address, resolve_listen_address};
 
@@ -58,8 +57,6 @@ const PAIRED_ROUTES: &[&str] = &[
 	"/cancel",
 	"/bitrate",
 	"/unpair",
-	"/pyroshine-udp-probe",
-	"/pyroshine-udp-probe-result",
 ];
 
 const END_STREAM_FIRST: &str = "End the stream before bandwidth calibration";
@@ -280,15 +277,8 @@ impl Webserver {
 				self.resume(params, caller.local_address, caller.address, caller.fingerprint.clone())
 					.await
 			},
-			"/cancel" => self.cancel(params).await,
+			"/cancel" => self.cancel().await,
 			"/bitrate" => self.set_live_bitrate(params, caller.address).await,
-			"/pyroshine-udp-probe" => self.start_calibration(&params, fingerprint, caller).await,
-			"/pyroshine-udp-probe-result" => {
-				match self.session_manager.calibration().result(&params, fingerprint).await {
-					Ok(xml) => xml_response(xml),
-					Err(error) => xml_error(error.status, &error.message),
-				}
-			},
 			_ => not_found(),
 		}
 	}
@@ -316,26 +306,6 @@ impl Webserver {
 		match self.probe_slots.clone().try_acquire_owned() {
 			Ok(permit) => bandwidth::response(permit),
 			Err(_) => refuse(StatusCode::TOO_MANY_REQUESTS, ""),
-		}
-	}
-
-	/// UDP bandwidth calibration (see `crate::calibration`). Like the HTTPS
-	/// probe it is refused during a session; a session start preempts it.
-	async fn start_calibration(&self, params: &Params, fingerprint: &str, caller: &Caller) -> Response<Full<Bytes>> {
-		if self.session_manager.get_session_context().await.is_some() {
-			return xml_error(409, END_STREAM_FIRST);
-		}
-		let client = caller.address.ip();
-		let link = crate::calibration::host_link_mbps(caller.local_address, client);
-		let video_encryption = self.encryption_policy.mode_for(client) != EncryptionMode::Never;
-		let started = self
-			.session_manager
-			.calibration()
-			.start(params, fingerprint, caller.address, link, video_encryption)
-			.await;
-		match started {
-			Ok(reply) => xml_response(reply.to_xml()),
-			Err(error) => xml_error(error.status, &error.message),
 		}
 	}
 

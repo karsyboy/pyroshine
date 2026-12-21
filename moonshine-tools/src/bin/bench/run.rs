@@ -13,7 +13,7 @@ use moonshine_core::session::compositor::{CaptureMode, CompositorConfig};
 use moonshine_core::session::manager::{SessionManager, SessionManagerConfig};
 use moonshine_core::session::stream::audio::{AudioChannels, AudioConfig, AudioStreamConfig, AudioStreamContext};
 use moonshine_core::session::stream::control::ControlStreamConfig;
-use moonshine_core::session::stream::video::pyrowave_protocol::{FecBlockLayout, PyroWaveDialect};
+use moonshine_core::session::stream::video::pyrowave_protocol::PyroWaveDialect;
 use moonshine_core::session::stream::video::{
 	ConversionQueueMode, FecMode, FrameStats, NegotiatedVideoFormat, PyroWaveQueueMode, VideoCodec, VideoStreamConfig,
 	VideoStreamContext,
@@ -83,8 +83,6 @@ impl Workload {
 			"fec_threads": args.fec_threads,
 			"detached_frame_rate": args.detached_frame_rate,
 			"pyrowave_queue": args.pyrowave_queue,
-			"pyrowave_record": args.pyrowave_record,
-			"pyrowave_fec_blocks_extended": args.pyrowave_fec_blocks_extended,
 			"duration_s": self.duration,
 			"warmup_s": args.warmup,
 			"command": args.command,
@@ -270,18 +268,10 @@ fn video_context(
 ) -> VideoStreamContext {
 	let pyrowave = format.codec == VideoCodec::PyroWave;
 	VideoStreamContext {
-		pyrowave_dialect: pyrowave.then_some(if args.pyrowave_record {
-			PyroWaveDialect::RecordFramed
-		} else {
-			PyroWaveDialect::NativeWireV1
-		}),
-		// `--pyrowave-record` emulates Nightjar, which presents by HDR mode.
-		pyrowave_sdr_as_sdr: args.pyrowave_record,
-		fec_layout: if args.pyrowave_fec_blocks_extended && pyrowave {
-			FecBlockLayout::Extended
-		} else {
-			FecBlockLayout::GameStream
-		},
+		// PyroWave is framed as Nightjar negotiates it: records, with SDR frames of
+		// an HDR stream sent as SDR.
+		pyrowave_dialect: pyrowave.then_some(PyroWaveDialect::RecordFramed),
+		pyrowave_sdr_as_sdr: pyrowave,
 		width,
 		height,
 		fps: workload.fps,

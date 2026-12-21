@@ -76,44 +76,18 @@ pub(crate) struct MappedPyroWaveFrame<'a> {
 	header: [u8; 8],
 	meta: &'a [RawBitstreamPacket],
 	bitstream: &'a [u8],
-	/// Total wire-v1 frame size in bytes (8-byte sequence header + all non-zero blocks).
+	/// Total frame size in bytes (8-byte sequence header + all non-zero blocks).
 	total_bytes: usize,
-	/// Byte length of the contiguous block prefix `bitstream[..len]` when the GPU
-	/// packer laid out every non-zero block back-to-back from offset 0 with no gaps.
-	contiguous_bytes: Option<usize>,
 	pub(crate) times: EncodeTimes,
 }
 
 impl<'a> MappedPyroWaveFrame<'a> {
-	/// A frame whose blocks may overlap or leave gaps.
-	#[cfg(test)]
+	/// A frame from PyroWave's packer output: `meta` indexed by block number,
+	/// each non-zero block's words at its offset in `bitstream`.
 	pub(crate) fn from_raw(
 		shape: FrameShape,
 		meta: &'a [RawBitstreamPacket],
 		bitstream: &'a [u8],
-		times: EncodeTimes,
-	) -> Result<Self, &'static str> {
-		Self::new(shape, meta, bitstream, false, times)
-	}
-
-	/// Build a mapped frame from PyroWave's GPU packer (`block_packing.comp`),
-	/// whose `atomicAdd` allocator assigns strictly disjoint word ranges starting
-	/// at offset 0. When `max_end_words == total_words`, `bitstream[..total_words * 4]`
-	/// is a gap-free, overlap-free sequence of all non-zero blocks.
-	pub(crate) fn from_gpu_raw(
-		shape: FrameShape,
-		meta: &'a [RawBitstreamPacket],
-		bitstream: &'a [u8],
-		times: EncodeTimes,
-	) -> Result<Self, &'static str> {
-		Self::new(shape, meta, bitstream, true, times)
-	}
-
-	fn new(
-		shape: FrameShape,
-		meta: &'a [RawBitstreamPacket],
-		bitstream: &'a [u8],
-		assume_disjoint: bool,
 		times: EncodeTimes,
 	) -> Result<Self, &'static str> {
 		let first = meta.first().ok_or("PyroWave mapped metadata is empty")?;
@@ -142,16 +116,14 @@ impl<'a> MappedPyroWaveFrame<'a> {
 			.and_then(|bytes| usize::try_from(bytes).ok())
 			.ok_or("PyroWave total frame size overflow")?;
 		if total_bytes > PYROWAVE_MAX_FRAME_BYTES {
-			return Err("PyroWave frame exceeds wire-v1 3 MiB limit");
+			return Err("PyroWave frame exceeds the 3 MiB limit");
 		}
 		let header = build_sequence_header(shape, sequence, non_zero_blocks)?;
-		let contiguous_bytes = (assume_disjoint && max_end_words == total_words).then_some(total_bytes - 8);
 		Ok(Self {
 			header,
 			meta,
 			bitstream,
 			total_bytes,
-			contiguous_bytes,
 			times,
 		})
 	}
@@ -172,12 +144,6 @@ impl<'a> MappedPyroWaveFrame<'a> {
 		self.bitstream
 	}
 
-	/// Contiguous block payload (`bitstream[..len]`) in GPU-allocation order when
-	/// all non-zero blocks are packed back-to-back from offset 0 with no gaps.
-	pub(crate) fn contiguous_payload(&self) -> Option<&'a [u8]> {
-		self.contiguous_bytes.map(|len| &self.bitstream[..len])
-	}
-
 	pub(crate) fn blocks(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
 		self.meta.iter().filter(|pkt| pkt.num_words != 0).map(|pkt| {
 			let start = pkt.offset_u32 as usize * 4;
@@ -186,7 +152,7 @@ impl<'a> MappedPyroWaveFrame<'a> {
 		})
 	}
 
-	/// Materialize the contiguous wire-v1 frame (for browser WebTransport clients and tests).
+	/// Materialize the contiguous frame (for browser WebTransport clients and tests).
 	pub(crate) fn to_vec(&self) -> Vec<u8> {
 		let mut out = Vec::with_capacity(self.total_bytes);
 		out.extend_from_slice(&self.header);
@@ -369,115 +335,6 @@ mod tests {
 			)
 			.is_err()
 		);
-	}
-
-	#[test]
-	fn from_gpu_raw_detects_contiguous_and_non_contiguous_bitstreams() {
-		let mut bitstream = vec![0xabu8; 128];
-		// Three blocks allocated in non-monotonic GPU atomicAdd order covering words [0..16) with no gaps.
-		let placements = [(0usize, 12u32, 4u32), (1usize, 0u32, 8u32), (3usize, 8u32, 4u32)];
-		for (block_idx, offset_u32, num_words) in placements {
-			let byte_off = offset_u32 as usize * 4;
-			let w0: u32 = 0x1111 | (num_words << 16) | (2u32 << 28);
-			let w1: u32 = ((block_idx as u32) << 8) | 0x33;
-			bitstream[byte_off..byte_off + 4].copy_from_slice(&w0.to_le_bytes());
-			bitstream[byte_off + 4..byte_off + 8].copy_from_slice(&w1.to_le_bytes());
-		}
-		let meta = [
-			RawBitstreamPacket {
-				offset_u32: 12,
-				num_words: 4,
-			},
-			RawBitstreamPacket {
-				offset_u32: 0,
-				num_words: 8,
-			},
-			RawBitstreamPacket {
-				offset_u32: 8,
-				num_words: 0,
-			},
-			RawBitstreamPacket {
-				offset_u32: 8,
-				num_words: 4,
-			},
-		];
-
-		let gpu = MappedPyroWaveFrame::from_gpu_raw(
-			FrameShape {
-				width: 3840,
-				height: 2160,
-				chroma: ChromaFormat::Yuv420,
-				hdr: true,
-				narrow_range: false,
-			},
-			&meta,
-			&bitstream,
-			EncodeTimes::default(),
-		)
-		.unwrap();
-		assert_eq!(gpu.total_bytes(), 8 + 16 * 4);
-		assert_eq!(gpu.contiguous_payload(), Some(&bitstream[..16 * 4]));
-
-		let non_gpu = MappedPyroWaveFrame::from_raw(
-			FrameShape {
-				width: 3840,
-				height: 2160,
-				chroma: ChromaFormat::Yuv420,
-				hdr: true,
-				narrow_range: false,
-			},
-			&meta,
-			&bitstream,
-			EncodeTimes::default(),
-		)
-		.unwrap();
-		assert_eq!(non_gpu.contiguous_payload(), None);
-
-		// A gap between blocks disables the contiguous payload fast path.
-		let gapped_meta = [
-			RawBitstreamPacket {
-				offset_u32: 0,
-				num_words: 4,
-			},
-			RawBitstreamPacket {
-				offset_u32: 6,
-				num_words: 4,
-			},
-		];
-		let gapped = MappedPyroWaveFrame::from_gpu_raw(
-			FrameShape {
-				width: 3840,
-				height: 2160,
-				chroma: ChromaFormat::Yuv420,
-				hdr: true,
-				narrow_range: false,
-			},
-			&gapped_meta,
-			&bitstream,
-			EncodeTimes::default(),
-		)
-		.unwrap();
-		assert_eq!(gapped.contiguous_payload(), None);
-
-		// A blank GPU frame has a 0-byte contiguous payload.
-		let blank_meta = [RawBitstreamPacket {
-			offset_u32: 0,
-			num_words: 0,
-		}];
-		let blank = MappedPyroWaveFrame::from_gpu_raw(
-			FrameShape {
-				width: 1920,
-				height: 1080,
-				chroma: ChromaFormat::Yuv420,
-				hdr: false,
-				narrow_range: false,
-			},
-			&blank_meta,
-			&bitstream,
-			EncodeTimes::default(),
-		)
-		.unwrap();
-		assert_eq!(blank.contiguous_payload(), Some(&bitstream[..0]));
 	}
 
 	#[test]

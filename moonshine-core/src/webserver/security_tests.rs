@@ -9,8 +9,6 @@ use super::replacement::ReplacementConfirmations;
 use super::server::MAX_HTTP_CONNECTIONS;
 use super::server::WebLimits;
 use super::server::operator_listen_address;
-use super::server_info::APP_SOURCES_VERSION;
-use super::server_info::CONDITIONAL_CANCEL_VERSION;
 use super::*;
 use crate::ShutdownReason;
 use crate::clients::ClientManager;
@@ -1511,31 +1509,32 @@ async fn catalog_refresh_during_an_active_stream_leaves_it_untouched() {
 	server.session_manager.stop_session().await.unwrap();
 }
 
-/// Integrations read the app-metadata version without pairing; the
-/// metadata itself stays behind the paired-client `/applist`.
+/// Client features gated on `/serverinfo` are advertised without pairing, and
+/// the fields of the retired clients are gone.
 #[tokio::test]
-async fn serverinfo_advertises_integration_versions() {
+async fn serverinfo_advertises_client_feature_versions() {
 	let Fixture { server, .. } = fixture(true, WebLimits::default());
 	let (status, body) = http(&server, REMOTE, get("/serverinfo", "192.168.1.10")).await;
 	assert_eq!(status, 200);
-	assert_eq!(xml_value(&body, "PyroshineAppSources"), APP_SOURCES_VERSION.to_string());
-	assert_eq!(
-		xml_value(&body, "PyroshineConditionalCancel"),
-		CONDITIONAL_CANCEL_VERSION.to_string()
-	);
+	for gone in [
+		"PyroshineAppSources",
+		"PyroshineConditionalCancel",
+		"PyroshineGameState",
+	] {
+		assert!(!body.contains(gone), "{gone} in {body}");
+	}
 	// Nightjar sends controller identities only to a host that lists this.
 	assert_eq!(xml_value(&body, "ControllerIdentityVersion"), "1");
 	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
 }
 
-/// `currentgame` says which game runs; `PyroshineGameState` adds what Steam
-/// reports about it, and only while a Steam game's session is live.
+/// `currentgame` says which game runs; the session view (the dashboard) adds
+/// what Steam reports about it, and only while a Steam game's session is live.
 #[tokio::test]
-async fn serverinfo_reports_steam_game_state_with_the_running_game() {
+async fn session_view_reports_steam_game_state_with_the_running_game() {
 	use crate::session::steam_game::{SteamGame, SteamGameState};
 	let Fixture { server, .. } = fixture(true, WebLimits::default());
-	let (_, idle) = http(&server, REMOTE, get("/serverinfo", "192.168.1.10")).await;
-	assert!(!idle.contains("PyroshineGameState"), "{idle}");
+	assert!(server.session_manager.session_view().await.is_none());
 
 	let _foreground = server
 		.session_manager
@@ -1565,7 +1564,15 @@ async fn serverinfo_reports_steam_game_state_with_the_running_game() {
 		.await;
 	let (_, unknown) = http(&server, REMOTE, get("/serverinfo", "192.168.1.10")).await;
 	assert_eq!(xml_value(&unknown, "currentgame"), "77");
-	assert!(!unknown.contains("PyroshineGameState"), "{unknown}");
+	assert!(
+		server
+			.session_manager
+			.session_view()
+			.await
+			.unwrap()
+			.steam_game
+			.is_none()
+	);
 
 	let steam = server.session_manager.report_steam_game_for_test().await;
 	for (state, text) in [
@@ -1577,8 +1584,8 @@ async fn serverinfo_reports_steam_game_state_with_the_running_game() {
 			state,
 			since: std::time::SystemTime::UNIX_EPOCH,
 		}));
-		let (_, body) = http(&server, REMOTE, get("/serverinfo", "192.168.1.10")).await;
-		assert_eq!(xml_value(&body, "PyroshineGameState"), text);
+		let view = server.session_manager.session_view().await.unwrap();
+		assert_eq!(view.steam_game.unwrap().state.as_str(), text);
 	}
 	assert_eq!(
 		server

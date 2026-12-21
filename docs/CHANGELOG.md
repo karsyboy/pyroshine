@@ -14,13 +14,23 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+### Removed
+
+- **Pyrolight and PyroDeck are no longer supported; Nightjar is Pyroshine's client.** Both projects are archived. Pyroshine now speaks PyroWave only in the record-framed form Nightjar and other Nonary-derived clients use, and drops everything only Pyrolight or PyroDeck used:
+  - native wire-v1 PyroWave and its DESCRIBE attributes (`x-ss-pyrowave.version`, `dialects`, `announceFormat`, `fecBlocks`, `linkMbps`), the 16-block FEC layout, `bitStreamFormat` 16 and 100, and the upstream-reserved PyroWave capability bits;
+  - UDP bandwidth calibration (`/pyroshine-udp-probe`, `PyroshineUdpProbe*` in `/serverinfo`) and the `moonshine-udp-probe` tool; Nightjar's HTTPS bandwidth probe stays;
+  - the requested audio quality (`x-moonshine-audio.quality`), the explicit bit depth (`x-moonshine-video[0].bitDepth`) and conditional `/cancel?expectedAppId=` (`PyroshineConditionalCancel`);
+  - PyroDeck's launcher identities (`<PyroshineSource>` in `/applist`, `PyroshineAppSources`) and `PyroshineGameState` in `/serverinfo`; the dashboard still shows Steam's game state.
+
+  The benchmark tool frames PyroWave as Nightjar does; `--pyrowave-record` and `--pyrowave-fec-blocks-extended` are gone. Pyrolight 6.x can no longer stream PyroWave from this release; its H.264, HEVC and AV1 streams work as from any Moonlight client.
+
 ### Added
 
-- **Nightjar gets native controller models.** Pyroshine now accepts the controller identity Nightjar sends before each controller connects, and picks the matching virtual pad from it: Xbox Elite, classic Steam Controller, Steam Deck, the 2026 Steam Controller and DualSense Edge, as Pyrolight already gets. `emulation` settings other than `auto` still win. See [native controllers](NATIVE_CONTROLLERS.md#client-identification).
+- **Nightjar gets native controller models.** Pyroshine now accepts the controller identity Nightjar sends before each controller connects, and picks the matching virtual pad from it: Xbox Elite, classic Steam Controller, Steam Deck, the 2026 Steam Controller and DualSense Edge. `emulation` settings other than `auto` still win. See [native controllers](NATIVE_CONTROLLERS.md#client-identification).
 
 ### Changed
 
-- **Nightjar's wired link speed paces PyroWave.** On a wired network, Nightjar's frames are now sent at the link's burst share instead of being spread across the bitrate window, as Pyrolight's already are. A client that reports a wireless route keeps bitrate pacing. See [transport pacing](PYROWAVE.md#transport-pacing-and-diagnostics).
+- **Nightjar's wired link speed paces PyroWave.** On a wired network, Nightjar's frames are now sent at the link's burst share instead of being spread across the bitrate window. A client that reports a wireless route keeps bitrate pacing. See [transport pacing](PYROWAVE.md#transport-pacing-and-diagnostics).
 
 ### Fixed
 
@@ -348,10 +358,10 @@ First stable 0.18 release; it collects the changes from v0.18.0-prerelease.1 to 
 - **Automatic game library.** Installed, removed and renamed games reach clients without a restart; Pyroshine watches each launcher and rescans only the one that changed (`[library]`). The **Library** page searches, filters, hides and rescans games and shows each launcher's status. See [`[library]`](CONFIGURATION.md#library).
 - **More game sources.** Discover Bottles games (native or Flatpak) and non-Steam games added to the host's Steam library, with their artwork and launch options. See [application scanners](CONFIGURATION.md#application_scanner).
 - **Environment variables per application.** Applications and scanners accept an [`env`](CONFIGURATION.md#application) table, for example `env = { COSMIC_BACKEND = "winit" }`; its variables override the ones Pyroshine sets. The web interface edits it under each entry's advanced settings, and invalid variable names are rejected. Ported from Moonshine.
-- **UDP bandwidth calibration** for every codec. Paired clients such as Pyrolight measure loss and queueing through the real video sender and get a conservative bitrate suggestion; nothing changes automatically. See [Bandwidth calibration](BANDWIDTH_CALIBRATION.md).
+- **UDP bandwidth calibration** for every codec. Paired clients such as Pyrolight measure loss and queueing through the real video sender and get a conservative bitrate suggestion; nothing changes automatically. See Bandwidth calibration.
 - **Live bitrate changes.** Clients can change their stream's bitrate without reconnecting (`GET /bitrate`), as Vibepollo and Foundation Sunshine define. Nightjar's stream menu and automatic bitrate now work. See [Client integration](CLIENT_INTEGRATION.md#live-bitrate).
 - **Nightjar support** for VRR, live bitrate and fractional refresh rates through the Vibepollo extensions; launching a different application asks the client to confirm instead of failing. See [Client integration](CLIENT_INTEGRATION.md#vibepollo-extensions).
-- **PyroDeck support.** The app list reports each game's launcher identity (such as `steam:892970`), `/serverinfo` reports what Steam says about a streamed game (launching, updating, running or exited), and cancellation can name the expected application; `/serverinfo` advertises that check as `<PyroshineConditionalCancel>1</PyroshineConditionalCancel>` so clients never send it to a host that would ignore it. See [Client integration](CLIENT_INTEGRATION.md#conditional-application-cancellation).
+- **PyroDeck support.** The app list reports each game's launcher identity (such as `steam:892970`), `/serverinfo` reports what Steam says about a streamed game (launching, updating, running or exited), and cancellation can name the expected application; `/serverinfo` advertises that check as `<PyroshineConditionalCancel>1</PyroshineConditionalCancel>` so clients never send it to a host that would ignore it. See Client integration.
 - **Optional frame limiting** of launched games (`[frame_limit]`, off by default) to the stream's or a fixed frame rate, through Proton's limiters or MangoHud, globally or per application. See [`[frame_limit]`](CONFIGURATION.md#frame_limit).
 - **Slow down a game nobody is watching** (opt-in). [`[compositor] detached_frame_rate`](CONFIGURATION.md#compositor) sets the frame rate most games are paced to while no client is connected; a returning client gets the full rate immediately.
 - **Developer tools.** `moonshine-library` reports what each launcher scan finds; `moonshine-bench --json`, `--capabilities` and `--encoder`, `scripts/bench_results.py` and `scripts/hardware_tests.py` record and compare hardware results. See [testing](TESTING.md).

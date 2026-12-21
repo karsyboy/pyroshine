@@ -48,14 +48,6 @@ struct Args {
 	/// PyroWave queue preference at normal priority; auto prefers graphics.
 	#[arg(long, default_value = "auto", value_parser = ["auto", "graphics", "compute"])]
 	pyrowave_queue: String,
-	/// Use PyroWave's record-framed dialect as Nightjar does: SDR frames of an
-	/// HDR stream are encoded as 10-bit sRGB SDR (BT.709 primaries and matrix).
-	#[arg(long)]
-	pyrowave_record: bool,
-	/// Negotiate the extended PyroWave FEC block layout (up to 16 FEC blocks
-	/// per frame) as Pyrolight does, instead of GameStream's four.
-	#[arg(long)]
-	pyrowave_fec_blocks_extended: bool,
 	/// Transport measurement controls; encoding bitrate/quality remains unchanged.
 	#[arg(long)]
 	encrypt_video: bool,

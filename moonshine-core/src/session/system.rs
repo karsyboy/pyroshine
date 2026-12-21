@@ -42,8 +42,6 @@ pub(crate) struct SystemSession {
 	/// Totals of the client's FEC reports, for management telemetry.
 	pub(crate) counters: std::sync::Arc<stream::counters::StreamCounters>,
 	pub(crate) presence_tx: std::sync::Arc<watch::Sender<status::ClientPresence>>,
-	/// Shares the video UDP port with bandwidth calibration runs.
-	pub(crate) video_port: crate::calibration::VideoPortArbiter,
 }
 
 impl SessionBackend for SystemSession {
@@ -68,8 +66,6 @@ impl SessionBackend for SystemSession {
 				.with_hint("Use Restore Desktop in the dashboard or run pyroshine desktop restore."));
 			}
 		}
-		// A calibration run may hold the video port; a session always wins.
-		let _claim = self.video_port.release_for_session().await;
 		InitializedSession::new(self, context, stop, cause, foreground_tx).await
 	}
 

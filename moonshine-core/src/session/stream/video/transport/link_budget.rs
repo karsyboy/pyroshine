@@ -112,7 +112,7 @@ pub(crate) const LINK_SHARE_PERCENT: u64 = 93;
 
 /// Preamble, start delimiter, MAC header, FCS and inter-frame gap of one
 /// Ethernet frame: serialization time a datagram occupies beyond its IP bytes.
-pub(crate) const ETHERNET_FRAMING_BYTES: u64 = crate::calibration::plan::ETHERNET_FRAMING_BYTES as u64;
+pub(crate) const ETHERNET_FRAMING_BYTES: u64 = 38;
 
 /// NV video header bytes inside each negotiated `packetSize`.
 const NV_HEADER_BYTES: u64 = 16;

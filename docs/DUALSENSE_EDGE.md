@@ -14,9 +14,10 @@ or `nintendo` emulation still selects that configured family.
 Old clients retain their previous behavior. Old hosts ignore the new capability
 and receive the same PS family and normal controller input. Packet types, lengths,
 and button-field encoding are unchanged. The extension adds one capability
-constant to moonlight-common-c; it does not add packets or a HID tunnel.
-The client side lives in [Pyrolight](https://github.com/karsyboy/pyrolight)
-and its moonlight-common-c submodule.
+capability bit; it does not add packets or a HID tunnel. Nightjar names an Edge
+by its USB identity instead (see
+[client identification](NATIVE_CONTROLLERS.md#client-identification)), which
+selects the same model.
 
 ## Mapping
 

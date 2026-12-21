@@ -8,12 +8,14 @@ read the ones relevant to your change, not every guide.
 
 Related repositories:
 
-- [Pyrolight](https://github.com/karsyboy/pyrolight): the client fork.
-  Protocol, capability-bit and PyroWave wire changes must stay compatible with
-  it and its `moonlight-common-c` submodule fork.
+- [Nightjar](https://github.com/RamazanKara/nightjar): the client
+  (`karsyboy/nightjar` is the fork, kept level with upstream). Protocol,
+  capability-bit and PyroWave wire changes must stay compatible with it; its
+  `rubylight-protocol` crate is the reference for the record framing,
+  controller identity and link hints Pyroshine serves.
 - [`Themaister/pyrowave`](https://github.com/Themaister/pyrowave): the codec,
-  vendored in `vendor/pyrowave/` with a numbered patch series. Pyrolight
-  builds its decoder from the same tree.
+  vendored in `vendor/pyrowave/` with a numbered patch series. Nightjar pins
+  its own decoder build of the same upstream.
 
 ## Working approach
 
@@ -54,7 +56,6 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | `app_scanner/` | Application catalog: launcher scanners, change watching, stable IDs and visibility (`library.toml`), reconciliation, box art, worker |
 | `clients.rs`, `state.rs`, `durable.rs`, `tls.rs`, `crypto.rs` | Paired-client trust, durable `state.toml`, atomic private writes, TLS identity, AES helpers |
 | `webserver/` | GameStream HTTP/HTTPS API, operator pairing, PyroWave bandwidth probe |
-| `calibration/` | Authenticated UDP bandwidth calibration and video-port arbitration with sessions |
 | `rtsp.rs`, `rtsp/`, `ingress.rs`, `discovery.rs` | RTSP server and negotiation (`announce.rs`); bounded connection supervision; mDNS |
 | `session/manager.rs`, `session/manager/`, `session/system.rs`, `session/lifecycle.rs` | Session states, transitions, teardown ownership; the production backend that creates resources; worker guards and start latches |
 | `session/ids.rs`, `session/error.rs`, `session/failure.rs` | Distinct epoch, authorization and transition ids; typed session, stream and stream-setup errors; operator-facing failures |
@@ -80,7 +81,7 @@ Other areas:
   documents, errors, proxies). `moonshine-core` and `moonshine-management`
   must never depend on the web interface or the tray.
 - `moonshine-tools/`: `moonshine-bench` (`src/bin/bench/`),
-  `moonshine-library`, `moonshine-udp-probe`, `moonshine-desktop-probe`,
+  `moonshine-library`, `moonshine-desktop-probe`,
   `moonshine-pad-test` and `moonshine-sandbox-test`.
 - `web/`: the React/Material UI web interface (npm only), served as static files.
 - `scripts/`: PyroWave build, shader and encoder-binding regeneration,
@@ -107,7 +108,7 @@ Other areas:
 | Capture, cursor, focus, Steam surfaces and input | `docs/COMPOSITOR.md` |
 | Admission, encoders, completion and transport | `docs/PIPELINE_OPTIMIZATION.md` |
 | GPU and driver support, capability probing | `docs/GPU_COMPATIBILITY.md`, `gpu.rs`, `healthcheck/encoders.rs` (`check_codecs`) |
-| PyroWave, FEC, pacing, calibration | `docs/PYROWAVE.md`, `docs/PYROWAVE_COMPATIBILITY.md`, `docs/BANDWIDTH_CALIBRATION.md` |
+| PyroWave, FEC, pacing, bandwidth probe | `docs/PYROWAVE.md`, `docs/PYROWAVE_COMPATIBILITY.md` |
 | HDR, color management, Wine/Proton | `docs/NATIVE_PRESENTATION.md` |
 | Desktop Mode | `docs/DESKTOP_MODE.md` |
 | Native controllers | `docs/NATIVE_CONTROLLERS.md`, `docs/DUALSENSE_EDGE.md` |
@@ -166,7 +167,7 @@ Other areas:
 - For PyroWave pins, C API or build changes, follow the pinned dependency
   process in `docs/PYROWAVE.md`. Keep Rust provenance checks, `nix/pyrowave.nix`
   and the documented pins in sync; never substitute another PyroWave source or
-  ABI; check that Pyrolight's pinned decoder accepts the bitstream.
+  ABI; check that Nightjar's pinned decoder accepts the bitstream.
 - A configuration change (field added, removed or renamed, or a default or
   behavior changed) updates, in the same change: the Rust types and defaults,
   examples, `docs/CONFIGURATION.md`, the editor schema in

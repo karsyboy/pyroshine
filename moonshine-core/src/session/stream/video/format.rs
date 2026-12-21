@@ -15,17 +15,11 @@ pub enum VideoCodec {
 	PyroWave,
 }
 
-/// `x-nv-vqos[0].bitStreamFormat` of PyroWave, as upstream moonlight-common-c
-/// reserves it (7a4d01a). DESCRIBE tells clients to send it
-/// ([`ANNOUNCE_FORMAT_ATTRIBUTE`](super::pyrowave_protocol::ANNOUNCE_FORMAT_ATTRIBUTE)).
-pub const PYROWAVE_BITSTREAM_FORMAT: u32 = 100;
-/// The value Pyrolight 6.2.x up to 6.2.15 sends (2026-11 to 2026-12). It lies
-/// in the range upstream keeps for its own codecs (5–99), so it is accepted
-/// only until those clients are gone.
-pub const FORK_PYROWAVE_BITSTREAM_FORMAT: u32 = 16;
-/// The value PyroWave used before 2026-11, still sent by Nightjar and
-/// Nonary-derived clients.
-pub const LEGACY_PYROWAVE_BITSTREAM_FORMAT: u32 = 3;
+/// `x-nv-vqos[0].bitStreamFormat` of PyroWave, as Nightjar and the other
+/// record-framed clients send it. Upstream moonlight-common-c now uses 3 for
+/// MPEG-2, which Pyroshine never offers (no `MPV` rtpmap in DESCRIBE), so a 3
+/// reaching it is PyroWave.
+pub const PYROWAVE_BITSTREAM_FORMAT: u32 = 3;
 
 impl TryFrom<u32> for VideoCodec {
 	type Error = ();
@@ -36,14 +30,8 @@ impl TryFrom<u32> for VideoCodec {
 			1 => Ok(Self::Hevc),
 			2 => Ok(Self::Av1),
 			// Pyroshine extension, only sent by a client which advertised it; it
-			// never impersonates AV1/HEVC. 100 is upstream's reservation, 16
-			// older Pyrolight's, 3 the legacy value, which upstream
-			// moonlight-common-c now uses for MPEG-2. Pyroshine never offers
-			// MPEG-2 (no MPV rtpmap in DESCRIBE), so a 3 reaching it is a
-			// PyroWave client from before the move.
-			PYROWAVE_BITSTREAM_FORMAT | FORK_PYROWAVE_BITSTREAM_FORMAT | LEGACY_PYROWAVE_BITSTREAM_FORMAT => {
-				Ok(Self::PyroWave)
-			},
+			// never impersonates AV1/HEVC.
+			PYROWAVE_BITSTREAM_FORMAT => Ok(Self::PyroWave),
 			_ => Err(()),
 		}
 	}
@@ -252,13 +240,11 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn pyrowave_has_upstreams_bitstream_format_and_its_older_ones() {
-		assert_eq!(VideoCodec::try_from(100), Ok(VideoCodec::PyroWave));
-		assert_eq!(VideoCodec::try_from(16), Ok(VideoCodec::PyroWave));
+	fn pyrowave_is_bitstream_format_3_and_nothing_else_is_offered() {
 		assert_eq!(VideoCodec::try_from(3), Ok(VideoCodec::PyroWave));
-		// H.263+ (Sunshine's 4) is not offered, nor is anything else upstream
-		// may assign (5–99) or past the reservation.
-		for unassigned in (4..100).filter(|value| *value != 16).chain([101, 255]) {
+		// H.263+ (Sunshine's 4), anything upstream may assign, and the values
+		// formats other forks used (16, 100) are not PyroWave.
+		for unassigned in (4..=101).chain([255]) {
 			assert_eq!(VideoCodec::try_from(unassigned), Err(()), "{unassigned}");
 		}
 	}

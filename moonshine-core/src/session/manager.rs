@@ -184,8 +184,6 @@ pub struct SessionManager {
 	presence_tx: Arc<watch::Sender<ClientPresence>>,
 	/// Failures reported to the operator (see [`Problem`]).
 	problems_tx: broadcast::Sender<Problem>,
-	/// UDP bandwidth calibration, which yields the video port to sessions.
-	calibration: crate::calibration::Calibration,
 }
 
 impl SessionManager {
@@ -196,14 +194,6 @@ impl SessionManager {
 		let stats_tx = broadcast::channel(256).0;
 		let counters = Arc::new(crate::session::stream::counters::StreamCounters::default());
 		let presence_tx = Arc::new(watch::channel(ClientPresence::default()).0);
-		let video_port = crate::calibration::VideoPortArbiter::default();
-		let calibration = crate::calibration::Calibration::new(
-			crate::calibration::StreamSettings {
-				address: config.address.clone(),
-				video: config.video.clone(),
-			},
-			video_port.clone(),
-		);
 		let attach = config.stream_timeout.max(Duration::from_secs(1));
 		let grace = Duration::from_secs(config.desktop.disconnect_grace_secs);
 		let backend = SystemSession {
@@ -211,7 +201,6 @@ impl SessionManager {
 			stats_tx: stats_tx.clone(),
 			counters: counters.clone(),
 			presence_tx: presence_tx.clone(),
-			video_port,
 		};
 		let core = SessionCore::new(backend, shutdown)?;
 		spawn_desktop_deadlines(core.clone(), presence_tx.subscribe(), attach, grace);
@@ -221,7 +210,6 @@ impl SessionManager {
 			counters,
 			presence_tx,
 			problems_tx: broadcast::channel(32).0,
-			calibration,
 		})
 	}
 
@@ -232,11 +220,6 @@ impl SessionManager {
 		{
 			stop.failure = None;
 		}
-	}
-
-	/// The UDP bandwidth calibration service.
-	pub(crate) fn calibration(&self) -> &crate::calibration::Calibration {
-		&self.calibration
 	}
 
 	/// Report a failure the operator should see: a rejected launch or
@@ -290,13 +273,6 @@ impl SessionManager {
 		&self,
 	) -> Option<watch::Receiver<Option<crate::session::steam_game::SteamGame>>> {
 		self.core.subscribe_steam_game().await
-	}
-
-	/// Steam's current state of the launched game, if a Steam game's session is live.
-	pub(crate) async fn steam_game(&self) -> Option<crate::session::steam_game::SteamGame> {
-		self.subscribe_steam_game()
-			.await
-			.and_then(|state| state.borrow().clone())
 	}
 
 	/// Read-only view of the live session, if any.

@@ -288,7 +288,7 @@ export function ClientsPage({ request }: { request: string | null }) {
             <CardContent sx={{ p: 3 }}>
               <Typography sx={{ mb: 1 }}>No client is waiting to pair.</Typography>
               <Typography variant="body2" color="text.secondary">
-                Select this PC in Moonlight or Pyrolight. The client shows a PIN and the request appears here.
+                Select this PC in Nightjar or Moonlight. The client shows a PIN and the request appears here.
               </Typography>
             </CardContent>
           </Card>

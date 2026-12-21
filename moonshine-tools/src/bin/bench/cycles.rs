@@ -135,9 +135,8 @@ impl Settings {
 		let bitrate = if self.high_bitrate { 50_000_000 } else { 20_000_000 };
 		let (width, height) = self.resolution();
 		VideoStreamContext {
-			pyrowave_dialect: pyrowave.then_some(PyroWaveDialect::NativeWireV1),
-			pyrowave_sdr_as_sdr: false,
-			fec_layout: Default::default(),
+			pyrowave_dialect: pyrowave.then_some(PyroWaveDialect::RecordFramed),
+			pyrowave_sdr_as_sdr: pyrowave,
 			width,
 			height,
 			fps: self.fps(),

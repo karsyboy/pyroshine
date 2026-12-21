@@ -1,6 +1,5 @@
 //! Client microphone: Apollo's microphone passthrough, the wire format Nightjar
-//! and Pyrolight send (and ClassicOldSong's moonlight-common-c, which defined
-//! it).
+//! sends (and ClassicOldSong's moonlight-common-c, which defined it).
 //!
 //! The client sends one UDP datagram per mono 48 kHz Opus packet to the
 //! microphone port it learned from RTSP `SETUP streamid=mic`:
@@ -617,10 +616,10 @@ mod tests {
 		}
 	}
 
-	/// A datagram from Pyrolight's moonlight-common-c `buildMicrophonePacket`
+	/// A datagram as moonlight-common-c's `buildMicrophonePacket` builds it
 	/// (17 bytes 1..=17, sequence 40, 1234 ms), byte for byte.
 	#[test]
-	fn a_pyrolight_datagram_opens() {
+	fn a_moonlight_common_c_datagram_opens() {
 		const DATAGRAM: &str = "00612800d204000078563412e7ffb8f89cf8cd70ab4e022e529668cfb8d6eea1a6148e3731773d3401dcb1c4dd017bb66bbaa82ce4bf6ac5cf4b4f5a";
 		let datagram: Vec<u8> = (0..DATAGRAM.len())
 			.step_by(2)

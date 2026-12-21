@@ -92,14 +92,6 @@ suffixed rather than shadowing the discovered entry a second time. Settings are
 loaded from configuration at startup, and survive a game being absent. See
 [configuration](CONFIGURATION.md#application_override) for the merge rules.
 
-## Launcher identities
-
-`/applist` reports, per offered entry, the launcher
-identities it starts (`<PyroshineSource>steam:620</PyroshineSource>`): a
-discovered entry's own key, or for a manual entry the keys it shadows. Clients
-such as PyroDeck use them to find a game without matching titles; standard
-Moonlight ignores them. See [Client integration](CLIENT_INTEGRATION.md).
-
 ## Box art
 
 Entries carry ordered candidates (launcher art, then icons, then a

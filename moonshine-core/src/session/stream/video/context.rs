@@ -16,9 +16,6 @@ pub struct VideoStreamContext {
 	/// (see [`pyrowave_protocol::record_client_follows_hdr_mode`]): SDR frames
 	/// of an HDR10 PyroWave stream are encoded as SDR with HDR mode off.
 	pub pyrowave_sdr_as_sdr: bool,
-	/// How many FEC blocks a frame may span; extended only for PyroWave
-	/// clients that negotiated it.
-	pub fec_layout: pyrowave_protocol::FecBlockLayout,
 	/// Width of the video stream in pixels.
 	pub width: u32,
 
@@ -187,7 +184,6 @@ impl VideoStreamContext {
 		}
 		changed!(pyrowave_dialect, "PyroWave dialect");
 		changed!(pyrowave_sdr_as_sdr, "PyroWave SDR presentation");
-		changed!(fec_layout, "FEC block layout");
 		changed!(width, "width");
 		changed!(height, "height");
 		changed!(fps, "fps");

@@ -3,8 +3,7 @@
 use std::time::{Duration, Instant};
 
 use super::PacketizeError;
-use super::wire::{FrameType, NV_VIDEO_PACKET_SIZE, VIDEO_FRAME_HEADER_SIZE, video_frame_header};
-use crate::session::stream::video::pyrowave_protocol::FecBlockLayout;
+use super::wire::{FrameType, MAX_FEC_BLOCKS, NV_VIDEO_PACKET_SIZE, VIDEO_FRAME_HEADER_SIZE, video_frame_header};
 
 /// Maximum allowed number of shards in the encoder (data + parity).
 pub(crate) const MAX_SHARDS: usize = 255;
@@ -40,8 +39,7 @@ pub(super) struct FramePlan {
 	pub(super) shards: usize,
 	/// The parity percentage the block layout left room for.
 	pub(super) fec_percentage: u8,
-	pub(super) fec_layout: FecBlockLayout,
-	blocks: [FecBlock; FecBlockLayout::Extended.max_blocks()],
+	blocks: [FecBlock; MAX_FEC_BLOCKS],
 	block_count: usize,
 }
 
@@ -54,7 +52,6 @@ impl FramePlan {
 	pub(super) fn new(
 		frame: FrameInfo,
 		encoded_bytes: usize,
-		fec_layout: FecBlockLayout,
 		critical_bytes: Option<usize>,
 		warnings: &mut FecWarnings,
 	) -> Result<Self, PacketizeError> {
@@ -67,12 +64,7 @@ impl FramePlan {
 		let data_shards = bytes.div_ceil(payload_size);
 		let last_payload_len = bytes - (data_shards - 1) * payload_size;
 		let minimum_parity = frame.minimum_fec_packets as usize;
-		let layout = packet_layout(
-			data_shards,
-			frame.fec_percentage,
-			minimum_parity,
-			fec_layout.max_blocks(),
-		)?;
+		let layout = packet_layout(data_shards, frame.fec_percentage, minimum_parity, MAX_FEC_BLOCKS)?;
 		let critical = critical_bytes.filter(|_| layout.disable_fec).and_then(|critical| {
 			let critical_shards = (VIDEO_FRAME_HEADER_SIZE + critical).div_ceil(payload_size);
 			critical_layout(
@@ -80,10 +72,10 @@ impl FramePlan {
 				critical_shards,
 				frame.fec_percentage,
 				minimum_parity,
-				fec_layout.max_blocks(),
+				MAX_FEC_BLOCKS,
 			)
 		});
-		warnings.check(&frame, data_shards, &layout, critical.as_ref(), fec_layout);
+		warnings.check(&frame, data_shards, &layout, critical.as_ref());
 
 		if let Some(critical) = critical {
 			return Ok(Self {
@@ -98,13 +90,12 @@ impl FramePlan {
 					.sum(),
 				// The frame as a whole is not protected at the requested level.
 				fec_percentage: 0,
-				fec_layout,
 				blocks: critical.blocks,
 				block_count: critical.count,
 			});
 		}
 
-		let mut blocks = [FecBlock::default(); FecBlockLayout::Extended.max_blocks()];
+		let mut blocks = [FecBlock::default(); MAX_FEC_BLOCKS];
 		let mut shards = 0;
 		for (index, block) in blocks[..layout.blocks].iter_mut().enumerate() {
 			let data = (data_shards - index * layout.data_shards_per_block).min(layout.data_shards_per_block);
@@ -115,7 +106,7 @@ impl FramePlan {
 				block_fec_parameters(data, layout.fec_percentage, minimum_parity).ok_or(
 					PacketizeError::FrameTooLarge {
 						data_shards,
-						max_blocks: fec_layout.max_blocks(),
+						max_blocks: MAX_FEC_BLOCKS,
 					},
 				)?
 			};
@@ -134,7 +125,6 @@ impl FramePlan {
 			data_shards,
 			shards,
 			fec_percentage: layout.fec_percentage,
-			fec_layout,
 			blocks,
 			block_count: layout.blocks,
 		})
@@ -159,7 +149,6 @@ impl FecWarnings {
 		data_shards: usize,
 		layout: &PacketLayout,
 		critical: Option<&CriticalLayout>,
-		blocks: FecBlockLayout,
 	) {
 		let reduced = layout.fec_percentage < frame.fec_percentage;
 		let unprotected = layout.disable_fec && frame.minimum_fec_packets > 0;
@@ -190,7 +179,7 @@ impl FecWarnings {
 				requested_fec_percentage = frame.fec_percentage,
 				effective_fec_percentage = layout.fec_percentage,
 				blocks = layout.blocks,
-				max_blocks = blocks.max_blocks(),
+				max_blocks = MAX_FEC_BLOCKS,
 				"Reduced video FEC to fit the negotiated FEC block limit"
 			);
 		}
@@ -221,7 +210,7 @@ pub(super) struct PacketLayout {
 
 /// The blocks of a record frame whose critical prefix alone is protected.
 pub(super) struct CriticalLayout {
-	pub(super) blocks: [FecBlock; FecBlockLayout::Extended.max_blocks()],
+	pub(super) blocks: [FecBlock; MAX_FEC_BLOCKS],
 	pub(super) count: usize,
 }
 
@@ -259,7 +248,7 @@ pub(super) fn critical_layout(
 		return None;
 	}
 	let per_block = detail.div_ceil(detail_blocks);
-	let mut blocks = [FecBlock::default(); FecBlockLayout::Extended.max_blocks()];
+	let mut blocks = [FecBlock::default(); MAX_FEC_BLOCKS];
 	blocks[0] = FecBlock {
 		data: critical_shards,
 		parity,
@@ -306,7 +295,7 @@ pub(super) fn block_fec_parameters(
 }
 
 /// Select a transport layout compatible with the negotiated block limit
-/// (GameStream's four, see [`FecBlockLayout`]) and Reed-Solomon's 255-shard
+/// (GameStream's four, [`MAX_FEC_BLOCKS`]) and Reed-Solomon's 255-shard
 /// limit. If the requested percentage does not fit, protection is reduced one
 /// representable percentage point at a time. Only when no protected layout
 /// exists is FEC disabled for the frame.

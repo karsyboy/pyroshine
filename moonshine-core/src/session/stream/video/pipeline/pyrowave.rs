@@ -113,7 +113,6 @@ impl FramePreparer<'_> {
 			let ctx = self.ctx;
 			let framing = PyroWaveFraming {
 				dialect: ctx.pyrowave_dialect,
-				fec_layout: ctx.fec_layout,
 				encrypt: ctx.encrypt_video,
 			};
 			let frame = FrameInfo {
@@ -357,9 +356,8 @@ impl<'a> PyroWaveEpoch<'a> {
 		}
 
 		let overlays = OverlaySupport::declare(&io.frames, OverlayCaps::PIXELS.union(OverlayCaps::DMABUF));
-		let mut packetizer =
+		let packetizer =
 			Packetizer::new(ctx.encrypt_video, pipeline.keys_rx.clone()).with_fec_pool(pipeline.fec_pool.clone());
-		packetizer.set_fec_layout(ctx.fec_layout);
 		let shard_pool = packetizer.shard_pool();
 		// Ignore any FEC report carried over from a previous pipeline or epoch.
 		io.commands.fec_feedback.borrow_and_update();

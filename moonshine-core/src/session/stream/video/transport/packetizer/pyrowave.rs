@@ -4,14 +4,13 @@ use super::plan::{FecWarnings, FrameInfo, FramePlan};
 use super::wire::{PAYLOAD_OFFSET, VIDEO_FRAME_HEADER_SIZE};
 use super::{PacketizeError, PreparedFrame};
 use crate::session::stream::video::pyrowave::{MappedPyroWaveFrame, RawBitstreamPacket};
-use crate::session::stream::video::pyrowave_protocol::{FecBlockLayout, PyroWaveDialect};
+use crate::session::stream::video::pyrowave_protocol::PyroWaveDialect;
 use crate::session::stream::video::transport::shard_batch::ShardBufferPool;
 
 /// What a client negotiated for the shards of its PyroWave frames.
 #[derive(Clone, Copy)]
 pub(crate) struct PyroWaveFraming {
 	pub(crate) dialect: Option<PyroWaveDialect>,
-	pub(crate) fec_layout: FecBlockLayout,
 	pub(crate) encrypt: bool,
 }
 
@@ -27,13 +26,7 @@ pub(crate) fn prepare_pyrowave_mapped(
 ) -> Result<PreparedFrame, PacketizeError> {
 	if framing.dialect == Some(PyroWaveDialect::RecordFramed) {
 		let critical_bytes = critical_prefix_bytes(mapped)?;
-		let plan = FramePlan::new(
-			frame,
-			mapped.total_bytes(),
-			framing.fec_layout,
-			Some(critical_bytes),
-			warnings,
-		)?;
+		let plan = FramePlan::new(frame, mapped.total_bytes(), Some(critical_bytes), warnings)?;
 		return prepare_records(
 			mapped,
 			plan,
@@ -43,24 +36,14 @@ pub(crate) fn prepare_pyrowave_mapped(
 			sequence_number,
 		);
 	}
-	let plan = FramePlan::new(frame, mapped.total_bytes(), framing.fec_layout, None, warnings)?;
-	let contiguous = mapped
-		.contiguous_payload()
-		.filter(|_| framing.dialect == Some(PyroWaveDialect::NativeWireV1));
+	// Every PyroWave client negotiates records. Without a dialect (tests and the
+	// benchmark's conventional comparisons), the frame is the sequence header and
+	// the blocks, as PyroWave's decoder takes them.
+	let plan = FramePlan::new(frame, mapped.total_bytes(), None, warnings)?;
 	PreparedFrame::write(plan, framing.encrypt, shard_pool, sequence_number, |plan, writer| {
 		writer.write_slice(&plan.header);
 		writer.write_slice(mapped.header());
-		match contiguous {
-			// PyroWave's GPU packer (`block_packing.comp`) allocates disjoint
-			// word slices from offset 0 via `atomicAdd`. When `max_end == total`,
-			// the bitstream prefix already holds every non-zero block back-to-back
-			// with no gaps. `PyroWave::Decoder::push_packet` indexes blocks by
-			// `BitstreamHeader::block_index` and is order-independent, so
-			// `NativeWireV1` copies sequentially into shards without per-block
-			// random gathers across cold `CachedHost` memory.
-			Some(contiguous) => writer.write_slice(contiguous),
-			None => active_blocks(mapped).for_each(|block| writer.write_slice(block)),
-		}
+		active_blocks(mapped).for_each(|block| writer.write_slice(block));
 		Ok(())
 	})
 }

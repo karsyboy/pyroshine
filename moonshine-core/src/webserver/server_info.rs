@@ -17,17 +17,8 @@ const SERVERINFO_APP_VERSION: &str = "7.1.431.-1";
 
 const SERVERINFO_GFE_VERSION: &str = "3.23.0.74";
 
-/// Version of the `<PyroshineSource>` application metadata in `/applist`,
-/// advertised as `<PyroshineAppSources>` in `/serverinfo`. Bump it only for
-/// an incompatible change; adding elements is compatible.
-pub(crate) const APP_SOURCES_VERSION: u32 = 1;
-
 /// The largest HEVC picture NVIDIA's hosts report; Moonlight only tests it for 0.
 const MAX_LUMA_PIXELS_HEVC: u32 = 1_869_449_984;
-
-/// Version of conditional `/cancel?expectedAppId=`, advertised as
-/// `<PyroshineConditionalCancel>` in `/serverinfo`.
-pub(crate) const CONDITIONAL_CANCEL_VERSION: u32 = 1;
 
 impl Webserver {
 	/// `/serverinfo`: what clients read before and after pairing. Fields left
@@ -54,9 +45,7 @@ impl Webserver {
 		info.add("mac", caller.mac_address.as_deref().unwrap_or_default());
 		info.add("MaxLumaPixelsHEVC", MAX_LUMA_PIXELS_HEVC);
 		info.add("LocalIP", escape_xml(local_ip.unwrap_or_default()));
-		// PyroWave's bits as upstream moonlight-common-c reserves them, where
-		// older Pyrolight reads them correctly, plus the legacy bits (and the
-		// record HDR444 alias); see `advertised_pyrowave_modes`.
+		// PyroWave's bits as Nightjar reads them; see `legacy_pyrowave_modes`.
 		info.add(
 			"ServerCodecModeSupport",
 			crate::healthcheck::server_codec_mode_support(self.supported_codecs),
@@ -65,13 +54,6 @@ impl Webserver {
 			self.add_paired_fields(&mut info, caller).await;
 		}
 		info.0 += &frame_limiter_fields(&self.frame_limit);
-		// Public like the rest of this document: it only tells an integration
-		// whether `/applist` (paired clients only) carries launcher identities.
-		info.add("PyroshineAppSources", APP_SOURCES_VERSION);
-		// `/cancel?expectedAppId=` is checked under the session lifecycle lock.
-		// Earlier builds ignored the parameter and stopped any game, so clients
-		// must see this before relying on the check.
-		info.add("PyroshineConditionalCancel", CONDITIONAL_CANCEL_VERSION);
 		// Nightjar then names each controller's USB identity before its arrival,
 		// from which the native virtual models are chosen.
 		info.add(
@@ -81,13 +63,6 @@ impl Webserver {
 		info.add("SupportedDisplayMode", "");
 		info.add("PairStatus", u8::from(paired));
 		info.add("currentgame", session.as_ref().map_or(0, |s| s.application_id));
-		// Public like `currentgame`, which it qualifies: what Steam reports
-		// about the running game (launching, updating, running, exited).
-		if session.is_some()
-			&& let Some(game) = self.session_manager.steam_game().await
-		{
-			info.add("PyroshineGameState", game.state.as_str());
-		}
 		info.add(
 			"state",
 			if session.is_some() {
@@ -101,9 +76,6 @@ impl Webserver {
 
 	/// What only a paired client is told.
 	async fn add_paired_fields(&self, info: &mut Fields, caller: &Caller) {
-		// UDP calibration works for every codec; clients without it ignore these.
-		info.add("PyroshineUdpProbeVersion", crate::calibration::plan::PROTOCOL_VERSION);
-		info.add("PyroshineUdpProbeMaxKbps", crate::calibration::plan::MAX_RATE_KBPS);
 		if self.supported_codecs & (CODEC_PYROWAVE | CODEC_PYROWAVE_444) != 0 {
 			let link = caller
 				.local_address

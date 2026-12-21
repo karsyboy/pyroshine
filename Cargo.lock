@@ -2264,16 +2264,9 @@ version = "0.25.1"
 dependencies = [
  "async-shutdown",
  "clap",
- "hex",
  "moonshine-core",
- "rcgen",
- "rustls",
- "rustls-pemfile",
  "serde_json",
- "sha2 0.11.1",
- "socket2",
  "tokio",
- "tokio-rustls",
  "tracing",
  "tracing-subscriber",
 ]

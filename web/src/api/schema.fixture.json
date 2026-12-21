@@ -233,7 +233,7 @@
         "applies_when": [],
         "caution": null,
         "heading": "Capture and encoding",
-        "help": "Presentation-driven capture for clients that request VRR presentation, such as Pyrolight.",
+        "help": "Presentation-driven capture for clients that request VRR presentation, such as Nightjar.",
         "kind": {
           "options": [
             {
@@ -324,7 +324,7 @@
         "applies_when": [],
         "caution": null,
         "heading": null,
-        "help": "Opus bitrate for clients that do not request a quality. Pyrolight chooses its own; any client decodes the higher bitrates.",
+        "help": "Opus bitrate of stereo and normal-quality surround audio. Every client decodes the higher bitrates.",
         "kind": {
           "options": [
             {
@@ -374,7 +374,7 @@
         "applies_when": [],
         "caution": null,
         "heading": null,
-        "help": "Let clients that offer it (Pyrolight, Nightjar) send their microphone. Applications hear it as the session's microphone; in Desktop Mode, select \"Pyroshine client microphone\" as the input.",
+        "help": "Let clients that offer it (Nightjar) send their microphone. Applications hear it as the session's microphone; in Desktop Mode, select \"Pyroshine client microphone\" as the input.",
         "kind": {
           "type": "bool"
         },

@@ -3,12 +3,8 @@
 use crate::healthcheck::{CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR, CODEC_PYROWAVE_MASK};
 use crate::session::stream::audio::ALL_AUDIO_CONFIGS;
 use crate::session::stream::audio::AudioChannels;
-use crate::session::stream::audio::AudioQuality;
 use crate::session::stream::encryption::EncryptionMode;
-use crate::session::stream::video::PYROWAVE_BITSTREAM_FORMAT;
-use crate::session::stream::video::pyrowave_protocol::{
-	ANNOUNCE_FORMAT_ATTRIBUTE, BITSTREAM_ID, FEC_BLOCKS_ATTRIBUTE, FecBlockLayout, LINK_MBPS_ATTRIBUTE, LINK_MBPS_OFFER,
-};
+use crate::session::stream::video::pyrowave_protocol::BITSTREAM_ID;
 use std::net::IpAddr;
 
 use super::RtspServer;
@@ -83,16 +79,13 @@ impl RtspServer {
 		result.push_str("a=rtpmap:98 AV1/90000\r\n");
 		result.push_str("a=fmtp:96 packetization-mode=1\r\n");
 		if supported_codecs & CODEC_PYROWAVE_MASK != 0 {
-			result.push_str("a=x-ss-pyrowave.version:1\r\na=rtpmap:99 PYROWAVE/90000\r\n");
-			result.push_str(&format!("a=x-ss-pyrowave.bitstream:{BITSTREAM_ID}\r\na=x-ss-pyrowave.dialects:native-wire-v1 record-framed\r\na=x-ss-pyrowave.profiles:{}\r\n", pyrowave_profiles(supported_codecs)));
+			// Nightjar takes PyroWave from these two lines; the profiles name the
+			// modes the startup probe passed.
+			result.push_str("a=rtpmap:99 PYROWAVE/90000\r\n");
 			result.push_str(&format!(
-				"a={ANNOUNCE_FORMAT_ATTRIBUTE}:{PYROWAVE_BITSTREAM_FORMAT}\r\n"
+				"a=x-ss-pyrowave.bitstream:{BITSTREAM_ID}\r\na=x-ss-pyrowave.profiles:{}\r\n",
+				pyrowave_profiles(supported_codecs)
 			));
-			result.push_str(&format!(
-				"a={FEC_BLOCKS_ATTRIBUTE}:{}\r\n",
-				FecBlockLayout::EXTENDED_VALUE
-			));
-			result.push_str(&format!("a={LINK_MBPS_ATTRIBUTE}:{LINK_MBPS_OFFER}\r\n"));
 		}
 
 		// Emit surround-params for each Opus configuration.
@@ -118,11 +111,6 @@ impl RtspServer {
 			}
 			result.push_str(&format!("a=fmtp:97 surround-params={}\r\n", params));
 		}
-		// The highest audio quality level a client may request in ANNOUNCE.
-		result.push_str(&format!(
-			"a=x-moonshine-audio.quality:{}\r\n",
-			AudioQuality::MAX.level()
-		));
 		// Apollo's microphone offer: the mono Opus rtpmap is what clients look
 		// for, after the `m=audio` line naming the port. Clients without
 		// microphone support ignore these lines and the encryption bit.

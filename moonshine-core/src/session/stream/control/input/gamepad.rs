@@ -195,7 +195,7 @@ impl ControllerIdentity {
 	}
 
 	/// The family and model bits Pyroshine's native virtual models answer to, for the
-	/// exact USB identities Pyrolight's `GamepadIdentity` recognizes (and SDL lists).
+	/// exact USB identities SDL lists for them.
 	/// Other controllers keep the client's arrival as it is.
 	fn native_model(self) -> Option<(GamepadKind, u16)> {
 		use GamepadCapability::*;
@@ -237,7 +237,7 @@ impl GamepadInfo {
 	}
 
 	/// This arrival with the model that `identity` names. An arrival that already
-	/// names a model (Pyrolight's subtype bits) keeps it: the client knew better.
+	/// already carries model bits keeps them: the client knew better.
 	pub fn identified(mut self, identity: ControllerIdentity) -> Self {
 		if self.capabilities & MODEL_CAPABILITIES != 0 {
 			return self;

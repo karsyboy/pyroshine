@@ -129,5 +129,5 @@ python3 scripts/record_baseline.py --bench-binary ./moonshine-bench \
 A build or unit-test run is not hardware validation. Report the GPU, driver,
 kernel and the exact checks that ran (the JSON reports record them), and list
 the checks that were skipped and why. Client decode, display latency, real
-networks and controllers still need a Moonlight/Pyrolight client; follow the
+networks and controllers still need a Nightjar or Moonlight client; follow the
 [reconnect validation matrix](reconnect-validation.md) for those.

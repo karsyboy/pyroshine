@@ -199,7 +199,7 @@ impl Codec {
 				std::slice::from_raw_parts(buffers.meta, meta_len),
 			)
 		};
-		MappedPyroWaveFrame::from_gpu_raw(shape, meta, bitstream, times).map_err(unreadable)
+		MappedPyroWaveFrame::from_raw(shape, meta, bitstream, times).map_err(unreadable)
 	}
 
 	/// GPU timings since the last call. Granite resolves timestamps when
