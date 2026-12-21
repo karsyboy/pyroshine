@@ -27,7 +27,8 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 ### Added
 
 - **Hide files from applications, and give them longer to exit** (from upstream Moonshine, by Joshua Ferguson). `hide` in the `[sandbox]` table lists files and folders that applications must not see, such as Pyroshine's private key and the list of paired clients: in the sandbox a folder is empty and a file cannot be opened. `stop_timeout_secs` (5 seconds by default, up to 30) is how long applications get to exit when a stream stops, for games that save when they exit. Both are under Settings → Games & desktop → Sandbox. See [`[sandbox]`](CONFIGURATION.md#sandbox).
-- **Nightjar gets native controller models.** Pyroshine now accepts the controller identity Nightjar sends before each controller connects, and picks the matching virtual pad from it: Xbox Elite, classic Steam Controller, Steam Deck, the 2026 Steam Controller and DualSense Edge. `emulation` settings other than `auto` still win. See [native controllers](NATIVE_CONTROLLERS.md#client-identification).
+- **Nightjar gets native controller models.** Pyroshine now accepts the controller identity Nightjar sends before each controller connects, and picks the matching virtual pad from it: Xbox Elite, classic Steam Controller, Steam Deck, the 2026 Steam Controller, DualSense Edge, DualSense and DUALSHOCK 4. `emulation` settings other than `auto` still win. See [native controllers](NATIVE_CONTROLLERS.md#client-identification).
+- **Choose the virtual controller per game, and use a controller touchpad as a mouse.** Every virtual model (Xbox, Xbox Elite, DUALSHOCK 4, DualSense, DualSense Edge, Switch Pro, both Steam Controllers and Steam Deck) can be selected for all games or for one manual or discovered game, and Auto gets separate fallbacks for a generic Xbox or PlayStation controller. In Game Mode, a controller touchpad can move the pointer, click, drag, right-click and scroll, instead of or as well as reaching the game; holding Share, Options or both stick buttons for half a second switches between the two. Moonlight on Apple TV can get a correction for its stuck Share and Options buttons (`moonlight_tvos_workaround`, off by default). See [native controllers](NATIVE_CONTROLLERS.md#use-a-controller-touchpad-as-a-mouse) and [`[stream.control.gamepad]`](CONFIGURATION.md#streamcontrolgamepad). Contributed by [@ste94pz](https://github.com/ste94pz).
 
 ### Changed
 
@@ -40,32 +41,8 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 - **The sandbox starts when Pyroshine cannot see all of `/dev`.** Under a mandatory access control policy that confines Pyroshine, as in a container, one `/dev` entry it could not look up stopped every application from starting ("Can't get type of source /dev/autofs"). Such entries are now left out (from upstream Moonshine, by Joshua Ferguson).
 - **Nightjar's high-bitrate PyroWave frames keep FEC.** A record-framed PyroWave frame too large for any protected four-block layout (from about 560 Mb/s at 60 FPS) was sent without parity. Its critical prefix, which a client needs to show the frame at all, now keeps the requested parity, as Nightjar expects; a lost detail packet then costs detail instead of the frame. See [FEC policy](PYROWAVE.md#fec-policy).
 - **Nightjar no longer retries box art for apps that have none.** `/appasset` answered 400 for an app without artwork and for an unknown app, which Nightjar retried about every 30 seconds and never replaced with its own covers. Both now answer 404.
-
-### Changed
-
-- **Per-game controller settings.** Manual and discovered apps can select a virtual controller, including DUALSHOCK 4 and DualSense, or inherit the server policy. Desktop Mode leaves native touchpad input to the desktop and keeps the configured Moonlight tvOS button workaround. In Game Mode, controller touchpads can send mouse movement, two-finger scrolling, and configurable clicks. An optional long press of Share, Options or both stick clicks cycles through native input, mouse input or both without consuming those buttons. The selected mode survives reconnects to the same session. An optional controller rumble capability provides a brief confirmation pulse at each mode change. Generic Xbox announcements can use a configurable Xbox Wireless Controller or Xbox Elite Wireless Controller Series 2 fallback in Auto.
-
-### Fixed
-
-- **Library overrides.** Manual applications show the Overrides badge for saved controller, touchpad and frame limit settings. The badge appears before Manual or Hidden and updates on save for both manual and discovered games.
-
-- **Phantom Share on Moonlight tvOS.** Pyroshine filters an initial Share press accompanying a button, stick, trigger or touchpad gesture. Releasing a hidden Share by itself restores one native tap. The new **Moonlight tvOS Share and Options workaround** switch disables both corrections for clients that report these buttons correctly.
-
-- **PlayStation touchpad shortcuts and scrolling.** Native Options and the touchpad shortcut now share the correction for a client-emulated Home press when Share is reported held from startup. After detection, the virtual controller also releases the stuck Share button. Scrolling resumes when a finger briefly lifts and returns while the other keeps moving.
-
-- **Reusing virtual controllers.** Late announcements and reconnects update the touchpad layout and trigger rumble support without unplugging the virtual controller when its model stays the same.
-
-- **Moonlight touchpad movement after two-finger gestures.** The ENet receiver now accepts the first movement after each reliable controller update, so a previous two-finger movement cannot suppress subsequent single-finger strokes.
-
-- **Touchpad recovery after scrolling and reconnecting.** Moving the last finger during a staggered lift no longer pairs it with the next stroke. A neutral controller report before the reconnect announcement re-arms the mode shortcut. Debug logs summarize touch input, shortcut transitions and pointer delivery.
-
-- **Controller touchpad mouse gestures tolerate staggered touches.** Small initial movements wait up to 60 ms for the second finger to join a right-click or scroll. Two-finger scrolling continues when one finger stays still and ends when either finger lifts. A new stroke can move the pointer after a tap or scroll even if the second release arrives late. A tap holds the mouse button long enough for games that poll its state. The shortcut switches modes at 500 ms while held and confirms with a 150 ms pulse on the weak motor.
-
-- **Debug logging avoids per-frame DMA-BUF allocation messages.** These messages are available at trace level.
-
-- **Game Mode controller touchpads stay out of the host desktop.** The packaged udev rule tells libinput to ignore sandboxed virtual controllers, so their native touchpad input reaches the game without moving the host pointer.
-
-- **Automatic PlayStation fallback.** Generic PlayStation arrivals use DUALSHOCK 4 by default. An explicit DualSense Edge subtype still selects Edge. All virtual controller models can be selected explicitly. The generic PlayStation and unknown motion fallbacks both default to DUALSHOCK 4 and can be configured independently, including DualSense Edge.
+- **Touchpad movement from Moonlight no longer stops after a two-finger gesture.** The control stream dropped every one-finger movement that followed a two-finger one, because it did not restart its numbering after each controller report as ENet does. Pyroshine now carries a patched tokio-enet. Contributed by [@ste94pz](https://github.com/ste94pz).
+- **Game Mode controller touchpads no longer move the host desktop's pointer.** The packaged udev rule tells the desktop's libinput to ignore the stream's virtual controllers. Contributed by [@ste94pz](https://github.com/ste94pz).
 
 ## [v0.25.1] - 2026-12-17
 

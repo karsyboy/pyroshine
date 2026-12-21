@@ -81,7 +81,7 @@ describe("settings that depend on another", () => {
     const path = "stream.control.gamepad.moonlight_tvos_workaround";
     const workaround = field(path);
     expect(workaround.kind.type).toBe("bool");
-    expect(fixture.defaults.stream.control.gamepad.moonlight_tvos_workaround).toBe(true);
+    expect(fixture.defaults.stream.control.gamepad.moonlight_tvos_workaround).toBe(false);
     expect(applies(workaround, setPath(defaults, "stream.control.gamepad.emulation", "xbox"))).toBe(true);
     expect(found("tvOS")).toContain(path);
   });

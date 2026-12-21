@@ -459,7 +459,7 @@ touchpad_options_switch = "l3_r3"
 		assert_eq!(auto.emulation, GamepadEmulation::Auto);
 		assert_eq!(auto.xbox_fallback, XboxFallback::Xbox);
 		assert_eq!(auto.playstation_fallback, PlayStationFallback::Dualsense);
-		assert_eq!(auto.motion_profile, MotionProfile::Dualshock4);
+		assert_eq!(auto.motion_profile, MotionProfile::Dualsense);
 		assert_eq!(auto.touchpad.touchpad_mode, TouchpadMode::Native);
 		assert_eq!(auto.touchpad.touchpad_sensitivity, 160);
 		assert_eq!(auto.touchpad.touchpad_options_switch, TouchpadToggle::Disabled);

@@ -350,9 +350,9 @@ button workaround applies to both modes.
 | --- | --- | --- |
 | `emulation` | string, `"auto"` | Select `auto`, `xbox` (Xbox Wireless Controller), `xbox_elite` (Xbox Elite Wireless Controller Series 2), `dualshock4`, `dualsense`, `dualsense_edge`, `switch_pro`, `steam_controller_classic` (2015), `steam_controller` (2026) or `steam_deck`. An explicit model takes precedence over client metadata. |
 | `xbox_fallback` | string, `"xbox"` | In Auto, select `xbox` (Xbox Wireless Controller) or `xbox_elite` (Xbox Elite Wireless Controller Series 2) for generic Xbox announcements. An explicit Elite announcement takes precedence. |
-| `playstation_fallback` | string, `"dualshock4"` | In Auto, select `dualshock4`, `dualsense` or `dualsense_edge` for generic PlayStation announcements. An explicit DualSense Edge announcement takes precedence. |
-| `motion_profile` | string, `"dualshock4"` | In Auto, select `dualsense`, `dualsense_edge`, `dualshock4`, `switch_pro`, `steam_controller` (2026) or `off` (Xbox Wireless Controller) for an unknown controller with a gyroscope or accelerometer. Unknown controllers without motion use Xbox Wireless Controller. |
-| `moonlight_tvos_workaround` | boolean, `true` | Correct [Share and Options on PlayStation controllers](NATIVE_CONTROLLERS.md#playstation-options-at-connection). Set to `false` to pass these buttons through to the normal touchpad and Home settings. This applies to all clients. |
+| `playstation_fallback` | string, `"dualsense"` | In Auto, select `dualsense`, `dualshock4` or `dualsense_edge` for generic PlayStation announcements. An explicit DualSense Edge announcement, or a DualSense or DUALSHOCK 4 that Nightjar names, takes precedence. |
+| `motion_profile` | string, `"dualsense"` | In Auto, select `dualsense`, `dualsense_edge`, `dualshock4`, `switch_pro`, `steam_controller` (2026) or `off` (Xbox Wireless Controller) for an unknown controller with a gyroscope or accelerometer. Unknown controllers without motion use Xbox Wireless Controller. |
+| `moonlight_tvos_workaround` | boolean, `false` | Correct [Share and Options on PlayStation controllers](NATIVE_CONTROLLERS.md#playstation-options-at-connection) for Moonlight on Apple TV, which can report Share held from the start and send Options as Share and Home. It applies to every client whose controller matches that pattern, so turn it on only if you see the problem. |
 | `touchpad_mode` | string, `"native"` | Native controller input (`native`), mouse only (`mouse`), or both (`both`). See [using a touchpad as a mouse](NATIVE_CONTROLLERS.md#use-a-controller-touchpad-as-a-mouse). |
 | `touchpad_options_switch` | string, `"disabled"` | Select `disabled`, `share`, `options` or `l3_r3`. Hold the selected button or chord for 500 ms to advance through `native`, `mouse` and `both`, starting from the configured mode. Release the shortcut buttons before switching again. The selection persists for that controller slot across reconnects to the same session. Shortcut buttons keep their regular game actions. Existing `"off"` and `"on"` values mean `"disabled"` and `"options"`. |
 | `touchpad_scroll` | string, `"on"` | Move two fingers on the controller touchpad to scroll vertically or horizontally when mouse routing is active. Set to `"off"` to disable scrolling. |
@@ -408,9 +408,9 @@ Recommended example:
 [stream.control.gamepad]
 emulation = "auto"
 xbox_fallback = "xbox"
-playstation_fallback = "dualshock4"
-motion_profile = "dualshock4"
-moonlight_tvos_workaround = true
+playstation_fallback = "dualsense"
+motion_profile = "dualsense"
+moonlight_tvos_workaround = false
 
 [stream.control.gamepad.home_button]
 trigger = "back_start"

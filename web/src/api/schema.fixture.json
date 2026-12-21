@@ -99,9 +99,9 @@
             "rumble_intensity": 0.5,
             "suppress_home": false
           },
-          "moonlight_tvos_workaround": true,
-          "motion_profile": "dualshock4",
-          "playstation_fallback": "dualshock4",
+          "moonlight_tvos_workaround": false,
+          "motion_profile": "dualsense",
+          "playstation_fallback": "dualsense",
           "touchpad_corner": "on",
           "touchpad_mode": "native",
           "touchpad_options_switch": "disabled",
@@ -637,7 +637,7 @@
         "applies_when": [],
         "caution": null,
         "heading": "Controllers",
-        "help": "Filter a stuck Share button and restore Options on PlayStation controllers without a reported Home button. Turn this off if your client sends these buttons correctly.",
+        "help": "For Moonlight on Apple TV: filter a stuck Share button and restore Options on PlayStation controllers without a reported Home button. Turn this on only if Share seems stuck or Options opens the Home menu.",
         "kind": {
           "type": "bool"
         },

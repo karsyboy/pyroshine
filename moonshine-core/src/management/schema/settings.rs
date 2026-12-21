@@ -239,7 +239,7 @@ fn input() -> Section {
 			.chain([setting(
 				"stream.control.gamepad.moonlight_tvos_workaround",
 				"Moonlight tvOS Share and Options workaround",
-				"Filter a stuck Share button and restore Options on PlayStation controllers without a reported Home button. Turn this off if your client sends these buttons correctly.",
+				"For Moonlight on Apple TV: filter a stuck Share button and restore Options on PlayStation controllers without a reported Home button. Turn this on only if Share seems stuck or Options opens the Home menu.",
 				FieldKind::Bool,
 			)])
 			.collect(),

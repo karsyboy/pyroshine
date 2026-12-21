@@ -113,6 +113,7 @@ where
 	}
 
 	async fn apply(&self, event: InputEvent, owner: &mpsc::Sender<FeedbackCommand>) {
+		tracing::trace!(?event, "Gamepad event");
 		match event {
 			InputEvent::ControllerIdentity(identity) => {
 				tracing::debug!("Controller identity: {identity:?}");

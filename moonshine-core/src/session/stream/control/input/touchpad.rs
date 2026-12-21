@@ -335,7 +335,7 @@ impl Pad {
 
 	fn report_recovery(&self) {
 		if self.down_events != 0 || self.move_events != 0 || self.up_events != 0 {
-			tracing::debug!(
+			tracing::trace!(
 				down_events = self.down_events,
 				up_events = self.up_events,
 				move_events = self.move_events,
@@ -644,7 +644,7 @@ impl Slot {
 		let stats = std::mem::take(&mut self.stats);
 		if stats.since.is_some() {
 			let seen = stats.shortcut_buttons_seen;
-			tracing::debug!(
+			tracing::trace!(
 				index, mode = ?self.mode, shortcut_enabled = self.toggle_mask != 0,
 				hold = self.toggle_hold.status(), pressed = self.pressed,
 				updates = stats.updates, shortcut_reports = stats.shortcut_reports, downs = stats.downs, ups = stats.ups,
@@ -820,7 +820,7 @@ impl TouchpadMouse {
 				slot.toggle_hold = ToggleHold::Released;
 			}
 			if previous != slot.toggle_hold && slot.stats.log_edge() {
-				tracing::debug!(index, mode = ?slot.mode, from = previous.status(), to = slot.toggle_hold.status(),
+				tracing::trace!(index, mode = ?slot.mode, from = previous.status(), to = slot.toggle_hold.status(),
 					shortcut_down = flags & slot.toggle_mask != 0, inferred_options = flags & buttons::START != 0 && raw & buttons::START == 0,
 					held_ms = ?previous.deadline().map(|at| now.saturating_duration_since(at - TOGGLE_HOLD).as_millis()),
 					"Touchpad shortcut transition");

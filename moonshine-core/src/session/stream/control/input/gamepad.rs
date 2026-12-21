@@ -60,7 +60,7 @@ impl Default for HomeButtonConfig {
 }
 
 /// Configuration for gamepad input handling.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GamepadConfig {
 	/// Correct spurious Share and translated Options reports from Moonlight on tvOS.
@@ -78,20 +78,6 @@ pub struct GamepadConfig {
 	pub motion_profile: MotionProfile,
 	#[serde(flatten)]
 	pub touchpad: super::touchpad::TouchpadConfig,
-}
-
-impl Default for GamepadConfig {
-	fn default() -> Self {
-		Self {
-			moonlight_tvos_workaround: true,
-			home_button: Default::default(),
-			emulation: Default::default(),
-			xbox_fallback: Default::default(),
-			playstation_fallback: Default::default(),
-			motion_profile: Default::default(),
-			touchpad: Default::default(),
-		}
-	}
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,8 +152,8 @@ impl XboxFallback {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlayStationFallback {
-	#[default]
 	Dualshock4,
+	#[default]
 	Dualsense,
 	DualsenseEdge,
 }
@@ -191,10 +177,11 @@ pub enum MotionProfile {
 	/// Such pads get an Xbox pad, and lose their motion sensors.
 	Off,
 	/// A DualSense (PS5) pad.
+	#[default]
 	Dualsense,
+	/// A DualSense Edge pad.
 	DualsenseEdge,
 	/// A DUALSHOCK 4 (PS4) pad.
-	#[default]
 	Dualshock4,
 	/// A Switch Pro Controller.
 	SwitchPro,
@@ -309,6 +296,16 @@ impl ControllerIdentity {
 		})
 	}
 
+	/// The PlayStation models that have no capability bit of their own: the family
+	/// alone would leave them to `playstation_fallback`.
+	fn exact_playstation_model(self) -> Option<ProfileKind> {
+		match (self.vendor, self.product) {
+			(0x054c, 0x05c4 | 0x09cc | 0x0ba0) => Some(ProfileKind::DualShock4),
+			(0x054c, 0x0ce6) => Some(ProfileKind::DualSense),
+			_ => None,
+		}
+	}
+
 	/// The family and model bits Pyroshine's native virtual models answer to, for the
 	/// exact USB identities SDL lists for them.
 	/// Other controllers keep the client's arrival as it is.
@@ -334,6 +331,8 @@ pub(crate) struct GamepadInfo {
 	kind: GamepadKind,
 	capabilities: u16,
 	supported_buttons: u32,
+	/// A model the client's controller identity named that no capability bit carries.
+	identified_model: Option<ProfileKind>,
 }
 
 impl GamepadInfo {
@@ -348,6 +347,7 @@ impl GamepadInfo {
 			}),
 			capabilities: u16::from_le_bytes(buffer[2..4].try_into().unwrap()),
 			supported_buttons: u32::from_le_bytes(buffer[4..8].try_into().unwrap()),
+			identified_model: None,
 		})
 	}
 
@@ -360,6 +360,9 @@ impl GamepadInfo {
 		if let Some((kind, model)) = identity.native_model() {
 			self.kind = kind;
 			self.capabilities |= model;
+		} else if let Some(model) = identity.exact_playstation_model() {
+			self.kind = GamepadKind::PlayStation;
+			self.identified_model = Some(model);
 		}
 		self
 	}
@@ -407,6 +410,7 @@ impl GamepadInfo {
 			kind: GamepadKind::Unknown,
 			capabilities: 0,
 			supported_buttons: 0,
+			identified_model: None,
 		}
 	}
 
@@ -431,6 +435,8 @@ impl GamepadInfo {
 			GamepadKind::Xbox if self.has_capability(GamepadCapability::XboxElite) => ProfileKind::XboxElite,
 			GamepadKind::Xbox => config.xbox_fallback.model(),
 			GamepadKind::PlayStation if self.is_dualsense_edge() => ProfileKind::DualSenseEdge,
+			// Nightjar named the exact model: the fallback is only for a guess.
+			GamepadKind::PlayStation if let Some(model) = self.identified_model => model,
 			// Stock clients collapse several models into this family. Their button masks
 			// describe mappings, so MISC and paddle bits are not hardware identifiers.
 			GamepadKind::PlayStation => config.playstation_fallback.model(),
@@ -995,8 +1001,12 @@ mod compatibility_tests {
 			(0x28de, 0x1302, XBOX, ProfileKind::SteamController),
 			(0x28de, 0x1304, 0, ProfileKind::SteamController),
 			(0x054c, 0x0df2, 2, ProfileKind::DualSenseEdge),
-			// Unrecognized hardware keeps the client's own family.
 			(0x054c, 0x0ce6, 2, ProfileKind::DualSense),
+			(0x054c, 0x05c4, 2, ProfileKind::DualShock4),
+			(0x054c, 0x09cc, 2, ProfileKind::DualShock4),
+			(0x054c, 0x0ba0, 0, ProfileKind::DualShock4),
+			// Unrecognized hardware keeps the client's own family.
+			(0x054c, 0x0e5f, 2, ProfileKind::DualSense),
 			(0x045e, 0x0b12, XBOX, ProfileKind::XboxOne),
 			(0x28de, 0x11ff, XBOX, ProfileKind::XboxOne),
 			(0x057e, 0x2069, 3, ProfileKind::SwitchPro),
@@ -1009,6 +1019,22 @@ mod compatibility_tests {
 			);
 			// Feature bits the client reported stay.
 			assert_eq!(identified.capabilities & 0x30, 0x30);
+		}
+		// A named PlayStation model is not a guess: the fallback does not replace it.
+		for fallback in PlayStationFallback::ALL {
+			let config = GamepadConfig {
+				playstation_fallback: fallback,
+				..Default::default()
+			};
+			for (product, expected) in [(0x0ce6, ProfileKind::DualSense), (0x09cc, ProfileKind::DualShock4)] {
+				let identified = info(2, 0).identified(identity(0x054c, product));
+				assert_eq!(
+					identified.virtual_identity(&config),
+					expected,
+					"{fallback:?} {product:04x}"
+				);
+			}
+			assert_eq!(info(2, 0).virtual_identity(&config), fallback.model());
 		}
 		// An arrival that names its model itself keeps it.
 		let named = info(4, 0x800).identified(identity(0x28de, 0x1205));
@@ -1101,7 +1127,7 @@ mod compatibility_tests {
 			assert_eq!(info(1, caps).virtual_identity(&config), ProfileKind::XboxElite);
 		}
 		assert_eq!(info(0, 0).virtual_identity(&config), ProfileKind::XboxOne);
-		assert_eq!(info(2, 0).virtual_identity(&config), ProfileKind::DualShock4);
+		assert_eq!(info(2, 0).virtual_identity(&config), ProfileKind::DualSense);
 		assert_eq!(info(2, 0x0200).virtual_identity(&config), ProfileKind::DualSenseEdge);
 		config.emulation = GamepadEmulation::Xbox;
 		assert_eq!(info(1, 0x2400).virtual_identity(&config), ProfileKind::XboxOne);
@@ -1119,7 +1145,8 @@ mod compatibility_tests {
 			assert_eq!(info(2, 0xea).virtual_identity(&config), model);
 			assert_eq!(info(2, 0x02ea).virtual_identity(&config), ProfileKind::DualSenseEdge);
 			assert_eq!(info(0, 0).virtual_identity(&config), ProfileKind::XboxOne);
-			assert_eq!(info(0, 0x20).virtual_identity(&config), ProfileKind::DualShock4);
+			// Unknown pads with motion follow `motion_profile`, not this fallback.
+			assert_eq!(info(0, 0x20).virtual_identity(&config), ProfileKind::DualSense);
 			config.emulation = GamepadEmulation::Xbox;
 			assert_eq!(info(2, 0xea).virtual_identity(&config), ProfileKind::XboxOne);
 		}
@@ -1149,9 +1176,9 @@ mod compatibility_tests {
 			(1, 0x2400, XboxElite),
 			(1, 0x2000, XboxOne),
 			(1, 0x1800, XboxOne),
-			(2, 0, DualShock4),
+			(2, 0, DualSense),
 			(2, 0x200, DualSenseEdge),
-			(2, 0x2400, DualShock4),
+			(2, 0x2400, DualSense),
 			(3, 0, SwitchPro),
 			(3, 0x30, SwitchPro),
 			(4, 0x800, SteamControllerClassic),
@@ -1160,7 +1187,7 @@ mod compatibility_tests {
 			(4, 0x1800, SteamController),
 			(4, 0x200, SteamController),
 			(255, 0xffcf, XboxOne),
-			(255, 0xffff, DualShock4),
+			(255, 0xffff, DualSense),
 		] {
 			for buttons in [0u32, 0xf0000] {
 				let mut packet = [0u8; 8];
@@ -1174,15 +1201,15 @@ mod compatibility_tests {
 	}
 
 	#[test]
-	fn generic_playstation_arrivals_use_ds4_even_with_misc_or_paddles() {
+	fn generic_playstation_arrivals_use_the_fallback_even_with_misc_or_paddles() {
 		for buttons in [0x0010_f3ff_u32, 0x0030_f3ff, 0x0013_f3ff, 0x0033_f3ff, 0x003f_f3ff] {
 			let mut packet = [0, GamepadKind::PlayStation as u8, 0xea, 0, 0, 0, 0, 0];
 			packet[4..].copy_from_slice(&buttons.to_le_bytes());
 			let info = GamepadInfo::from_bytes(&packet).unwrap();
-			assert_eq!(info.virtual_identity(&auto()), ProfileKind::DualShock4);
+			assert_eq!(info.virtual_identity(&auto()), ProfileKind::DualSense);
 			assert_eq!(
-				info.virtual_identity(&policy(GamepadEmulation::Dualsense)),
-				ProfileKind::DualSense
+				info.virtual_identity(&policy(GamepadEmulation::Dualshock4)),
+				ProfileKind::DualShock4
 			);
 		}
 	}
@@ -1340,7 +1367,9 @@ mod compatibility_tests {
 	fn configuration_defaults_and_invalid_policies() {
 		let config: GamepadConfig = toml::from_str("").unwrap();
 		assert!(matches!(config.emulation, GamepadEmulation::Auto));
-		assert_eq!(config.motion_profile, MotionProfile::Dualshock4);
+		assert_eq!(config.motion_profile, MotionProfile::Dualsense);
+		assert_eq!(config.playstation_fallback, PlayStationFallback::Dualsense);
+		assert!(!config.moonlight_tvos_workaround);
 		for value in ["auto", "xbox", "playstation", "nintendo"] {
 			assert!(toml::from_str::<GamepadConfig>(&format!("emulation = \"{value}\"")).is_ok());
 		}
@@ -1402,7 +1431,7 @@ mod compatibility_tests {
 			let identity = info.virtual_identity(&GamepadConfig::default());
 			Gamepad::new(&info, route, identity, tag).expect("device creation")
 		};
-		// Xbox, DualShock 4, Switch, Steam Deck, Elite, Edge; and an untagged Xbox pad (Desktop Mode).
+		// Xbox, DualSense, Switch, Steam Deck, Elite, Edge; and an untagged Xbox pad (Desktop Mode).
 		let pads = [
 			create(0, 1, 0, Some(&tag)),
 			create(1, 2, 0, Some(&tag)),
@@ -1472,15 +1501,7 @@ mod compatibility_tests {
 				let [low, high] = caps.to_le_bytes();
 				let info = GamepadInfo::from_bytes(&[index, kind, low, high, 0, 0, 0, 0]).unwrap();
 				let route = FeedbackRoute::new(index, true, Arc::new(tokio::sync::Notify::new()));
-				let config = GamepadConfig {
-					emulation: if kind == GamepadKind::PlayStation as u8 {
-						GamepadEmulation::Dualsense
-					} else {
-						GamepadEmulation::Auto
-					},
-					..Default::default()
-				};
-				let identity = info.virtual_identity(&config);
+				let identity = info.virtual_identity(&GamepadConfig::default());
 				pads.push(Gamepad::new(&info, route, identity, None).expect("device creation"));
 			}
 			for buttons in 0..200u32 {

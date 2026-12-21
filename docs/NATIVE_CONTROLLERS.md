@@ -19,10 +19,11 @@ not Steam's recognition. Valve exposes a subset of firmware features, as below.
 | Classic Steam Controller / Valve `1101`, `1102`, `1105`, `1106`, `1142` | Steam / classic | USB uhid `28de:1102` (`hid-steam`) | Two rear grips | Gyro/accel when SDL exposes them | No physical contact API in audited SDL builds | Classic SDL rumble is unsupported; pulse haptics unsupported |
 | Steam Deck built-in / Valve `1205` | Steam / Deck | USB uhid `28de:1205` (`hid-steam`) | Four rear buttons; QAM | Gyro/accel when SDL exposes them | Two pads with audited SDL3 + sdl2-compat; none with native SDL2 | Native simple rumble forwarded; pulse waveforms unsupported; no controller battery report |
 | Steam family without a model (upstream Moonlight's Deck) | Steam / none or both | USB uhid `28de:1302`, the 2026 Steam Controller (hidraw only) | Four rear buttons | Gyro/accel | Two trackpads | Rumble |
-| Generic PlayStation | PS / none | The configured PlayStation fallback (DUALSHOCK 4 `054c:05c4` by default) | Per pad | Yes | Yes | Per pad |
+| Generic PlayStation | PS / none | The configured PlayStation fallback (DualSense `054c:0ce6` by default) | Per pad | Yes | Yes | Per pad |
+| DualSense or DUALSHOCK 4 named by Nightjar | PS / identity | Bluetooth uhid `054c:0ce6` or `054c:05c4`, whatever the fallback | None | Yes | Yes | Per pad |
 | DualSense Edge / Sony `054c:0df2` | PS / Edge | Bluetooth uhid `054c:0df2` | Four native Edge controls | Yes | Yes | Rumble, LED, adaptive triggers, battery |
 | Nintendo / SDL Nintendo family | Nintendo / none | USB uhid `057e:2009` (`hid-nintendo`) | None | Yes | No | Rumble |
-| Unknown family with motion | none | The `motion_profile` pad (DUALSHOCK 4 by default) | None | Yes | Per pad | Per pad |
+| Unknown family with motion | none | The `motion_profile` pad (DualSense by default) | None | Yes | Per pad | Per pad |
 
 All rows still require physical regression checks. SDL sensors, battery,
 rumble and touch capabilities are queried per opened device, never assumed from
@@ -45,11 +46,12 @@ In Auto, choose one of the following fallbacks:
   Xbox Elite Wireless Controller Series 2. An explicit Elite announcement
   selects Elite. The game receives independent paddle events when the client
   transmits them.
-- **Generic PlayStation fallback** offers DUALSHOCK 4 (default), DualSense and
-  DualSense Edge. An explicit Edge announcement selects Edge.
+- **Generic PlayStation fallback** offers DualSense (default), DUALSHOCK 4 and
+  DualSense Edge. An explicit Edge announcement selects Edge, and a DualSense
+  or DUALSHOCK 4 that Nightjar names keeps its own model.
 - **Unknown controller with motion** applies only to unknown controllers with
-  a gyroscope or accelerometer. It defaults to DUALSHOCK 4 and also offers
-  DualSense Edge. **Off** uses an Xbox Wireless Controller without motion.
+  a gyroscope or accelerometer. It defaults to DualSense and also offers
+  DUALSHOCK 4 and DualSense Edge. **Off** uses an Xbox Wireless Controller without motion.
 
 Apply changes by restarting Pyroshine.
 
@@ -90,11 +92,12 @@ mapping and the touchpad shortcut, including with mouse emulation disabled.
 It requires a PlayStation touchpad controller advertising Start and Back
 without Home.
 
-In **Settings → Controllers & keyboard → Controllers**, turn off
-**Moonlight tvOS Share and Options workaround** if the client reports
-these buttons correctly. Save and start a new session. This global setting
-defaults to on. The server uses controller capabilities and button reports
-to recognize the pattern, so other clients can match it too.
+In **Settings → Controllers & keyboard → Controllers**, turn on
+**Moonlight tvOS Share and Options workaround** if Share seems stuck or
+Options opens the Home menu with Moonlight on Apple TV. Save and start a new
+session. This global setting is off by default: the server recognizes the
+pattern only from controller capabilities and button reports, so other
+clients, such as Moonlight on iPhone and iPad, can match it too.
 
 Pyroshine filters the first Share press when it coincides with another
 button press, stick or trigger activation, or touchpad contact or movement
@@ -219,7 +222,9 @@ Pyroshine sets to `1`.
 
 The arrival of that controller number takes the identity once
 (`GamepadInfo::identified`). For the identities below it sets the family and
-model bits of the table above, so the same native models follow. An arrival
+model bits of the table above, so the same native models follow. A DualSense
+or DUALSHOCK 4 has no model bit: the identity names its model directly, ahead
+of `playstation_fallback`. An arrival
 that already carries a model bit keeps it, other identities change nothing,
 and an identity still pending when the controlling peer changes is dropped:
 
@@ -231,6 +236,8 @@ and an identity still pending when the controlling peer changes is dropped:
 | `28de` | `1205` | Steam, Steam Deck |
 | `28de` | `1302`–`1304` | Steam, no model bit: the 2026 Steam Controller |
 | `054c` | `0df2` | PS, DualSense Edge |
+| `054c` | `0ce6` | PS, DualSense |
+| `054c` | `05c4`, `09cc`, `0ba0` | PS, DUALSHOCK 4 |
 
 Nightjar also sends a Switch 2 controller's C button as button flag
 `0x00400000` once the field is present. No virtual pad reads that flag, so the

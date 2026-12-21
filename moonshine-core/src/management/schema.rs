@@ -958,11 +958,11 @@ pub(crate) mod tests {
 	use crate::config::Config;
 
 	#[test]
-	fn tvos_workaround_is_enabled_by_default_and_can_be_disabled() {
+	fn tvos_workaround_is_disabled_by_default_and_can_be_enabled() {
 		let config: Config = toml::from_str("").unwrap();
-		assert!(config.stream.control.gamepad.moonlight_tvos_workaround);
-		let config: Config = toml::from_str("[stream.control.gamepad]\nmoonlight_tvos_workaround = false").unwrap();
 		assert!(!config.stream.control.gamepad.moonlight_tvos_workaround);
+		let config: Config = toml::from_str("[stream.control.gamepad]\nmoonlight_tvos_workaround = true").unwrap();
+		assert!(config.stream.control.gamepad.moonlight_tvos_workaround);
 	}
 
 	/// A configuration in which every optional setting is set and every list

@@ -319,7 +319,11 @@ mod ownership_tests {
 	async fn touch_after_first_snapshot_recovers_one_native_tap_without_a_shortcut() {
 		use gamepad::{GamepadTouch, HomeTrigger};
 		use touchpad::{TouchpadMode, TouchpadToggle};
-		let mut config = GamepadConfig::default();
+		// The workaround is opt-in: these sessions come from Moonlight on tvOS.
+		let mut config = GamepadConfig {
+			moonlight_tvos_workaround: true,
+			..Default::default()
+		};
 		config.touchpad.touchpad_mode = TouchpadMode::Mouse;
 		config.touchpad.touchpad_options_switch = TouchpadToggle::Share;
 		config.home_button.trigger = Some(HomeTrigger::HoldBack);
@@ -380,7 +384,11 @@ mod ownership_tests {
 	async fn native_options_recovers_before_home_remapping_even_without_mouse_input() {
 		use gamepad::HomeTrigger;
 		use virtual_pad::buttons::{A, BACK, HOME, LEFT_SHOULDER, RIGHT_SHOULDER, START};
-		let mut config = GamepadConfig::default();
+		// The workaround is opt-in: these sessions come from Moonlight on tvOS.
+		let mut config = GamepadConfig {
+			moonlight_tvos_workaround: true,
+			..Default::default()
+		};
 		config.home_button.trigger = Some(HomeTrigger::BackStart);
 		config.home_button.hold_ms = 500;
 		let mut h = Harness::new(config);
