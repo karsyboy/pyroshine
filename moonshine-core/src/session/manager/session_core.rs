@@ -181,6 +181,18 @@ impl<B: SessionBackend> SessionCore<B> {
 	}
 
 	/// The current launch or resume request's explicit `hdrMode`, if it sent one.
+	/// The Opus layout the current client asked for with `surroundParams`.
+	/// Per connection: a resuming client that sends none gets the standard
+	/// layouts, whatever the launching client asked for.
+	pub(crate) async fn requested_surround_params(&self) -> Option<crate::session::stream::audio::SurroundParams> {
+		let mut guard = self.lock().await;
+		if let Some(request) = guard.resume_request.as_ref() {
+			return request.surround_params;
+		}
+		let raw = &guard.live()?.record.context.launch_metadata.surround_params;
+		crate::session::stream::audio::SurroundParams::parse(raw).ok()
+	}
+
 	pub(crate) async fn requested_hdr_mode(&self) -> Option<bool> {
 		let mut guard = self.lock().await;
 		let resumed = guard.resume_request.as_ref().and_then(|request| request.hdr);

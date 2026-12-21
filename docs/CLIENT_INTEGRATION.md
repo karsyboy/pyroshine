@@ -68,6 +68,16 @@ their own size, so every client decodes every level. The high-quality surround
 layouts keep their fixed bitrates. User-facing levels and bitrates are in
 [`[stream.audio]`](CONFIGURATION.md#streamaudio).
 
+A client that needs its own Opus multistream layout sends Sunshine's
+`surroundParams` on `/launch` or `/resume`: one ASCII digit each for the
+channel count, the stream count, the coupled stream count and the mapping
+(`642014523` is 5.1 in 4 streams, 2 coupled, mapping `[0, 1, 4, 5, 2, 3]`).
+DESCRIBE then advertises that layout for both qualities of its channel count,
+and ANNOUNCE encodes with it; the bitrate stays the selected one. It holds per
+connection: a resuming client that sends none gets the standard layouts. A
+value that is not a valid layout (counts Opus cannot use, a mapping that
+leaves a coded channel out) is logged and ignored.
+
 ## Live bitrate
 
 A paired client may change the encoder bitrate of its own stream without

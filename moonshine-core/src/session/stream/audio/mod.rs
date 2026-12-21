@@ -31,7 +31,8 @@ mod rtp;
 
 pub(crate) use self::config::ALL_AUDIO_CONFIGS;
 pub use self::config::{
-	AudioChannels, AudioConfig, AudioQuality, AudioStreamConfig, AudioStreamContext, OpusStreamConfig,
+	AudioChannels, AudioConfig, AudioQuality, AudioStreamConfig, AudioStreamContext, OpusStreamConfig, SurroundParams,
+	SurroundParamsError,
 };
 use self::delivery::PacketHandler;
 pub(crate) use self::delivery::{AudioPacketMessage, DirectAudioTarget, DirectSendOutcome};

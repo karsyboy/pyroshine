@@ -1,7 +1,7 @@
 //! Query parameters of launch and resume requests.
 
 use crate::session::negotiation::{self, DisplayMode};
-use crate::session::stream::audio::AudioChannels;
+use crate::session::stream::audio::{AudioChannels, SurroundParams};
 use crate::session::{LaunchMetadata, ResumeRequest, SessionKeyData};
 use std::collections::HashMap;
 
@@ -105,6 +105,9 @@ pub(super) fn resume_parameters(
 	// gets fixed pacing even when the previous client asked for VRR.
 	let vrr_requested = client_vrr_requested(params)
 		.map_err(|error| Rejection::invalid(format!("Invalid clientVrrRequested in resume request: {error}.")))?;
+	let surround_params = params
+		.remove("surroundParams")
+		.and_then(|value| surround_layout(&value));
 	Ok(ResumeRequest {
 		client_identity,
 		resolution: display.as_ref().map(|mode| (mode.width, mode.height)),
@@ -112,6 +115,7 @@ pub(super) fn resume_parameters(
 		hdr,
 		audio_channels: audio.map(|(channels, _)| channels),
 		audio_channel_mask: audio.map(|(_, mask)| mask),
+		surround_params,
 		vrr_requested,
 		browser: None,
 	})
@@ -169,6 +173,9 @@ pub(super) fn launch_client_metadata(params: &mut HashMap<String, String>) -> La
 			}
 			valid
 		})
+		.inspect(|value| {
+			surround_layout(value);
+		})
 		.unwrap_or_default();
 	LaunchMetadata {
 		gcmap,
@@ -177,6 +184,21 @@ pub(super) fn launch_client_metadata(params: &mut HashMap<String, String>) -> La
 		surround_params,
 		..Default::default()
 	}
+}
+
+/// The Opus layout of a `surroundParams` value. Like Sunshine, a value that
+/// is not one falls back to the standard layouts instead of refusing the
+/// request.
+fn surround_layout(value: &str) -> Option<SurroundParams> {
+	SurroundParams::parse(value)
+		.inspect_err(|error| {
+			tracing::warn!(
+				length = value.len(),
+				%error,
+				"Ignoring surroundParams; using the standard Opus layouts."
+			);
+		})
+		.ok()
 }
 
 /// `clientVrrRequested` launch/resume parameter: the client presents video

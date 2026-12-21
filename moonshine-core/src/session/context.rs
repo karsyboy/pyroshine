@@ -23,8 +23,9 @@ impl SessionKeys {
 	}
 }
 
-/// Additional metadata from the original application launch, used only for
-/// the application environment. It never participates in stream negotiation.
+/// Additional metadata from the original application launch, used for the
+/// application environment. Only `surround_params` also reaches stream
+/// negotiation, as the launch's Opus layout.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchMetadata {
 	/// Catalog key, empty for an application launched without a catalog.
@@ -40,7 +41,9 @@ pub struct LaunchMetadata {
 	/// Client requests only: these do not enable host audio or game optimization.
 	pub host_audio: bool,
 	pub enable_sops: bool,
-	/// Original opaque surround parameters, not used to configure audio.
+	/// Original surround parameters (ASCII digits). When they parse as a
+	/// [`SurroundParams`](crate::session::stream::audio::SurroundParams) layout
+	/// they are also the launch's Opus layout.
 	pub surround_params: String,
 	/// Original browser HDR preference before capability-based negotiation.
 	/// Other launch paths use `SessionContext::hdr_mode` (or `hdr`).
@@ -132,6 +135,8 @@ pub(crate) struct ResumeRequest {
 	pub hdr: Option<bool>,
 	pub audio_channels: Option<AudioChannels>,
 	pub audio_channel_mask: Option<u32>,
+	/// `surroundParams`: this client's own Opus layout, if it sent a valid one.
+	pub surround_params: Option<crate::session::stream::audio::SurroundParams>,
 	/// `clientVrrRequested`; absent means not requested by this client.
 	pub vrr_requested: bool,
 	/// A browser resumes the session from the web interface.

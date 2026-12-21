@@ -530,6 +530,35 @@ async fn requested_hdr_mode_follows_the_launch_then_each_resume() {
 	}
 }
 
+/// The Opus layout follows the client of each connection: the launch's
+/// `surroundParams`, then each resume's own (none means the standard layouts).
+#[tokio::test]
+async fn requested_surround_params_follow_each_connection() {
+	use crate::session::stream::audio::SurroundParams;
+	let h = Harness::new();
+	let mut launch = context();
+	launch.launch_metadata.surround_params = "642014523".into();
+	h.core.initialize_session(launch).await.unwrap();
+	let webos = SurroundParams::parse("642014523").ok();
+	assert_eq!(h.core.requested_surround_params().await, webos);
+	h.core.launch_session().await.unwrap();
+	let grant = h.grant().await;
+	h.announce(&grant).await.unwrap();
+	h.core.start_session(&grant).await.unwrap();
+
+	h.core
+		.resume_session(keys(), ResumeRequest::default(), h.client)
+		.await
+		.unwrap();
+	assert_eq!(h.core.requested_surround_params().await, None);
+	let request = ResumeRequest {
+		surround_params: webos,
+		..ResumeRequest::default()
+	};
+	h.core.resume_session(keys(), request, h.client).await.unwrap();
+	assert_eq!(h.core.requested_surround_params().await, webos);
+}
+
 #[tokio::test]
 async fn launch_metadata_survives_resume_and_negotiated_mode_changes() {
 	let h = Harness::new();

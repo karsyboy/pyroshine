@@ -550,7 +550,8 @@ host-audio, SOPS and surround-parameter values. Moonlight's optional numeric
 metadata fields are read as 32-bit integers (unsigned for flags); nonzero flags
 mean true. As with Sunshine, a value that cannot be read uses its default and
 is logged; it never refuses the launch. `surroundParams` is kept only when it is
-at most 16 ASCII digits, its documented form, and is not interpreted. Treat
+at most 16 ASCII digits, its documented form; a valid layout also chooses the
+stream's Opus layout ([client integration](CLIENT_INTEGRATION.md#audio-quality)). Treat
 client-supplied metadata as data in scripts, not as shell code.
 See [tips](TIPS.md) for Gamescope and hooks and the
 [environment example](../examples/application-hooks/README.md).

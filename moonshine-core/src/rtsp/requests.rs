@@ -37,7 +37,8 @@ impl RtspServer {
 			tracing::warn!("Codec capabilities are unavailable for this RTSP generation");
 			return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
 		};
-		let description = self.description_for_codecs(grant.client_ip(), supported_codecs);
+		let surround_params = self.session_manager.requested_surround_params().await;
+		let description = self.description_for_codecs(grant.client_ip(), supported_codecs, surround_params);
 		tracing::debug!("SDP session data: \n{}", description.trim());
 		rtsp_types::Response::builder(request.version(), rtsp_types::StatusCode::Ok)
 			.header(headers::CSEQ, cseq.to_string())

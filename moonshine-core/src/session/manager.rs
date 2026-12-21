@@ -372,6 +372,10 @@ impl SessionManager {
 		self.core.requested_hdr_mode().await
 	}
 
+	pub(crate) async fn requested_surround_params(&self) -> Option<crate::session::stream::audio::SurroundParams> {
+		self.core.requested_surround_params().await
+	}
+
 	/// Initialize a new session with the provided context.
 	///
 	/// The session is not launched until `launch_session` is called.

@@ -1003,3 +1003,33 @@ fn bitrate_conversion_is_wide_and_checked() {
 	assert_eq!(bitrate_bps_from_kbps(u64::MAX), None);
 	assert_eq!(bitrate_bps_from_kbps(u64::MAX / 1000 + 1), None);
 }
+
+/// A client's `surroundParams` layout replaces both standard layouts of its
+/// channel count in DESCRIBE, so moonlight-common-c picks it at either quality.
+#[tokio::test]
+async fn describe_advertises_the_clients_surround_layout() {
+	use super::*;
+	use crate::session::stream::audio::SurroundParams;
+	fn layouts(description: &str, channels: char) -> Vec<String> {
+		description
+			.lines()
+			.filter_map(|line| line.strip_prefix("a=fmtp:97 surround-params="))
+			.filter(|value| value.starts_with(channels))
+			.map(str::to_owned)
+			.collect()
+	}
+	let shutdown = ShutdownManager::new();
+	let server = RtspServer::for_test(SessionManager::for_test(shutdown.clone()), RtspLimits::default());
+	let peer = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+	let standard = server.description_for_codecs(peer, server.supported_codecs, None);
+	// The normal-quality 5.1 entry is GFE-rotated (LFE last); high quality is uncoupled.
+	assert_eq!(layouts(&standard, '6'), ["642014235", "660012345"]);
+
+	let webos = SurroundParams::parse("642014523").ok();
+	let client = server.description_for_codecs(peer, server.supported_codecs, webos);
+	// Rotated for normal quality, which moonlight-common-c undoes to [0, 1, 4, 5, 2, 3].
+	assert_eq!(layouts(&client, '6'), ["642014235", "642014523"]);
+	assert_eq!(layouts(&client, '2'), layouts(&standard, '2'));
+	assert_eq!(layouts(&client, '8'), layouts(&standard, '8'));
+	shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+}

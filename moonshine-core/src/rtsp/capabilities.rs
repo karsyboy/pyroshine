@@ -1,8 +1,8 @@
 //! What this host offers a client in DESCRIBE.
 
 use crate::healthcheck::{CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR, CODEC_PYROWAVE_MASK};
-use crate::session::stream::audio::ALL_AUDIO_CONFIGS;
 use crate::session::stream::audio::AudioChannels;
+use crate::session::stream::audio::{ALL_AUDIO_CONFIGS, SurroundParams};
 use crate::session::stream::encryption::EncryptionMode;
 use crate::session::stream::video::pyrowave_protocol::BITSTREAM_ID;
 use std::net::IpAddr;
@@ -57,10 +57,17 @@ impl RtspServer {
 
 	#[cfg(test)]
 	pub(super) fn description_for(&self, peer: IpAddr) -> String {
-		self.description_for_codecs(peer, self.supported_codecs)
+		self.description_for_codecs(peer, self.supported_codecs, None)
 	}
 
-	pub(super) fn description_for_codecs(&self, peer: IpAddr, supported_codecs: u32) -> String {
+	/// The SDP description; `surround_params` replaces the standard layouts of
+	/// its channel count with the client's own (see [`SurroundParams`]).
+	pub(super) fn description_for_codecs(
+		&self,
+		peer: IpAddr,
+		supported_codecs: u32,
+		surround_params: Option<SurroundParams>,
+	) -> String {
 		let mode = self.encryption_policy.mode_for(peer);
 		// This is a very simple SDP description, the minimal that Moonlight requires.
 		let mut result = String::new();
@@ -93,19 +100,23 @@ impl RtspServer {
 		// Values are packed as single digits with no separators, matching moonlight-common-c's
 		// parseOpusConfigFromParamString() which reads one digit character at a time.
 		for (i, config) in ALL_AUDIO_CONFIGS.iter().enumerate() {
+			// ANNOUNCE encodes with the client's layout for both qualities of its
+			// channel count (`AudioConfig::with_surround_params`).
+			let (streams, coupled_streams, mut mapping) = match surround_params {
+				Some(client) if client.channels == config.channels => {
+					(client.streams, client.coupled_streams, client.mapping)
+				},
+				_ => (config.streams, config.coupled_streams, config.mapping),
+			};
 			// GFE advertises an incorrect mapping for normal quality surround configurations,
 			// rotating LFE (index 3) to the end. Moonlight undoes this rotation after parsing.
 			// We must apply the same rotation for normal quality 5.1 and 7.1 configs.
-			let mut mapping = config.mapping;
 			let is_normal_surround = i == 2 || i == 4; // SURROUND51 or SURROUND71
 			if is_normal_surround && config.channels >= AudioChannels::Surround51 {
 				mapping[3..config.channels as usize].rotate_left(1);
 			}
 
-			let mut params = format!(
-				"{}{}{}",
-				config.channels as usize, config.streams, config.coupled_streams
-			);
+			let mut params = format!("{}{}{}", config.channels as usize, streams, coupled_streams);
 			for &m in mapping.iter().take(config.channels as usize) {
 				params.push_str(&format!("{}", m));
 			}
