@@ -421,3 +421,114 @@ fn a_noisy_client_does_not_swing_the_phase() {
 		assert!((trim as f64 - expected).abs() < 4_000.0, "trim {trim} ns");
 	}
 }
+
+const MS: Duration = Duration::from_millis(1);
+
+#[test]
+fn vrr_flips_open_the_grid_and_wait_for_its_slots() {
+	let start = Instant::now();
+	let mut lock = PhaseLock::default();
+	// Without a lock the rate limiter decides.
+	assert_eq!(lock.flip_slot(start), None);
+	assert!(!lock.flip_delivered(NOMINAL_60, start));
+	assert_eq!(lock.flip_slot(start), None);
+
+	lock.on_report(&report(P60, 1_500_000, 0), NOMINAL_60, start);
+	// The first flip of the lock opens the grid from itself.
+	assert_eq!(lock.flip_slot(start), None);
+	let first = start + 2 * MS;
+	lock.flip_delivered(NOMINAL_60, first);
+	let slot = first + Duration::from_nanos(u64::from(P60));
+	assert_eq!(lock.flip_slot(first), Some(slot));
+	// A source that commits early waits for the slot, and the grid moves on
+	// one interval from the slot, not from the commit.
+	lock.flip_delivered(NOMINAL_60, slot);
+	assert_eq!(lock.flip_slot(slot), Some(slot + Duration::from_nanos(u64::from(P60))));
+}
+
+#[test]
+fn vrr_grid_keeps_its_phase_through_a_stall_and_ends_with_the_lock() {
+	let start = Instant::now();
+	let period = Duration::from_nanos(u64::from(P60));
+	let mut lock = PhaseLock::default();
+	lock.on_report(&report(P60, 1_500_000, 0), NOMINAL_60, start);
+	lock.flip_delivered(NOMINAL_60, start);
+	// The source stalls for 3.5 refreshes: the next slot is the grid's next.
+	let resumed = start + period * 7 / 2;
+	lock.flip_delivered(NOMINAL_60, resumed);
+	assert_eq!(lock.flip_slot(resumed), Some(start + period * 4));
+
+	lock.release();
+	assert_eq!(lock.flip_slot(resumed), None);
+
+	// Without reports the grid holds no flip, and the next one ends the lock.
+	lock.on_report(&report(P60, 1_500_000, 0), NOMINAL_60, start);
+	lock.flip_delivered(NOMINAL_60, start);
+	let silent = start + PhaseLock::TIMEOUT + MS;
+	assert_eq!(lock.flip_slot(silent), None);
+	assert!(lock.flip_delivered(NOMINAL_60, silent));
+	assert!(!lock.locked());
+	assert_eq!(lock.flip_slot(silent), None);
+}
+
+/// Presentation-driven pacing in a closed loop: a game paced by frame
+/// callbacks commits `render` after each flip, and the flip goes out at its
+/// slot (or at once when the commit is past it). Reports come from a client
+/// whose latches are another stream's presents, at 60 Hz.
+fn run_vrr(render: f64, seconds: f64) -> (Trace, Vec<f64>) {
+	let period = 16_666_667.0;
+	let start = Instant::now();
+	let at = |ns: f64| start + Duration::from_nanos(ns as u64);
+	let mut lock = PhaseLock::default();
+	let mut flip = 0.0f64;
+	let mut window = Vec::new();
+	let mut in_flight: std::collections::VecDeque<(f64, Report)> = Default::default();
+	let (mut reports, mut trims, mut phases, mut waits) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+	while flip < seconds * 1e9 {
+		lock.flip_delivered(NOMINAL_60, at(flip));
+		let ready = flip + 6e6;
+		phases.push((5e6 - ready).rem_euclid(period));
+		window.push((5e6 - ready).rem_euclid(period));
+		if window.len() == 30 {
+			let report = summarize(&mut window, period);
+			in_flight.push_back((ready + 3e6, report));
+			reports.push(report);
+		}
+		trims.push(lock.lock.map_or(0, |lock| lock.trim_ns));
+		let commit = flip + render;
+		while let Some(&(due, report)) = in_flight.front()
+			&& due <= commit
+		{
+			in_flight.pop_front();
+			lock.on_report(&report, NOMINAL_60, at(due));
+		}
+		// Before the first lock, the stream rate limits the flips.
+		let slot = lock
+			.flip_slot(at(commit))
+			.map_or(flip + duration_ns(NOMINAL_60) as f64, |slot| {
+				slot.duration_since(start).as_nanos() as f64
+			});
+		waits.push((slot - commit).max(0.0));
+		flip = commit.max(slot);
+	}
+	(Trace { reports, trims, phases }, waits)
+}
+
+#[test]
+fn vrr_flips_of_a_fast_source_converge_on_the_grid() {
+	let (trace, waits) = run_vrr(4e6, 60.0);
+	assert_settles(&trace, 20, 400_000);
+	// The game waits for its slot, as it waited for the limiter.
+	assert!(
+		waits[1200..].iter().all(|&wait| wait > 10e6),
+		"{:?}",
+		&waits[1200..1210]
+	);
+}
+
+#[test]
+fn vrr_flips_of_a_slow_source_never_wait() {
+	// 22 ms a frame (45 fps) on a 60 FPS stream: every commit is past its slot.
+	let (_, waits) = run_vrr(22e6, 30.0);
+	assert!(waits.iter().all(|&wait| wait == 0.0));
+}

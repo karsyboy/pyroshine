@@ -341,9 +341,10 @@ the refresh timer is the only capture clock: each refresh deadline offers at
 most one capture, independent of encoder completion. A client that presents on
 a VRR display asks for presentation-driven capture (`clientVrrRequested`):
 each latched buffer commit then opens a capture opportunity, rate-limited to
-the negotiated FPS, and frame callbacks follow those flips. Under fixed pacing
-Nightjar's display phase lock reports, forwarded by the control stream, steer
-the refresh timer so frames reach the client just before its display latches
+the negotiated FPS, and frame callbacks follow those flips. Nightjar's display
+phase lock reports, forwarded by the control stream, steer the refresh timer
+(or, under VRR pacing, a grid that flips wait for) so frames reach the client
+just before its display latches
 (see [display phase lock](PIPELINE_OPTIMIZATION.md#display-phase-lock)). Buffer releases,
 frame callbacks and input continue even while capture is blocked. Each frame
 carries its content time, from which the video stream derives the RTP

@@ -14,6 +14,13 @@
 //! between refresh ticks of the capture clock: it follows the client's refresh
 //! period, and moves the phase so the lead settles at a small safety margin.
 //!
+//! Under presentation-driven (VRR) pacing there is no refresh tick: each
+//! committed frame opens a flip. There the same intervals form a grid of flip
+//! slots ([`PhaseLock::flip_slot`]): a frame committed before its slot waits
+//! for it, one committed after goes out at once. This is the case of Nightjar's
+//! split screen with VRR, where one side is shown at the other side's presents
+//! and reports against those.
+//!
 //! The controller is proportional-integral. Each report replaces the phase
 //! shift still to apply with a quarter of the measured error (the report
 //! already shows part of the previous shift), capped per report and spread over the
@@ -143,6 +150,9 @@ pub(crate) struct PhaseLock {
 	/// Slack the early edge of the distribution keeps before the latch.
 	margin_ns: i64,
 	lock: Option<Lock>,
+	/// Presentation-driven (VRR) pacing: when the next flip is due on the
+	/// locked grid; `None` before the first flip of a lock.
+	slot: Option<Instant>,
 }
 
 impl Default for PhaseLock {
@@ -174,7 +184,11 @@ impl PhaseLock {
 	const COMMENSURATE_TOLERANCE: i64 = 50;
 
 	pub(crate) fn new(margin_ns: i64) -> Self {
-		Self { margin_ns, lock: None }
+		Self {
+			margin_ns,
+			lock: None,
+			slot: None,
+		}
 	}
 
 	/// Whether the capture clock currently follows a client.
@@ -185,6 +199,39 @@ impl PhaseLock {
 	/// Returns to the host's own timing.
 	pub(crate) fn release(&mut self) {
 		self.lock = None;
+		self.slot = None;
+	}
+
+	/// Whether a lock is held and its client still reports.
+	fn active(&self, now: Instant) -> bool {
+		self.lock
+			.is_some_and(|lock| now.saturating_duration_since(lock.last_report) <= Self::TIMEOUT)
+	}
+
+	/// Presentation-driven pacing: the earliest a flip may go out on the
+	/// locked grid, or `None` when no grid holds it (no lock, or no flip of
+	/// this lock yet) and the rate limiter decides. A flip past its slot goes
+	/// out at once, so a source slower than the stream never waits; a faster
+	/// one waits for the slot, as the limiter would make it wait for credit.
+	/// The grid replaces the limiter: its interval follows the client's
+	/// refresh, up to 2 % off the stream's own.
+	pub(crate) fn flip_slot(&self, now: Instant) -> Option<Instant> {
+		self.slot.filter(|_| self.active(now))
+	}
+
+	/// Presentation-driven pacing: a flip (not a heartbeat) went out at `now`.
+	/// Opens the grid from it on the first flip of a lock, and moves the next
+	/// slot one locked interval on, or past `now` by whole intervals after a
+	/// stall. Returns whether the lock just timed out.
+	pub(crate) fn flip_delivered(&mut self, nominal: Duration, now: Instant) -> bool {
+		if self.lock.is_none() {
+			self.slot = None;
+			return false;
+		}
+		let base = self.slot.unwrap_or(now);
+		let (interval, timed_out) = self.next_interval(nominal, now);
+		self.slot = self.lock.is_some().then(|| next_slot(base, now, interval));
+		timed_out
 	}
 
 	/// The early edge's target before the latch: the margin, or a quarter of
@@ -196,6 +243,14 @@ impl PhaseLock {
 	/// Applies one client report, for a host whose nominal frame interval is
 	/// `nominal`.
 	pub(crate) fn on_report(&mut self, report: &Report, nominal: Duration, now: Instant) -> ReportOutcome {
+		let outcome = self.apply_report(report, nominal, now);
+		if self.lock.is_none() {
+			self.slot = None;
+		}
+		outcome
+	}
+
+	fn apply_report(&mut self, report: &Report, nominal: Duration, now: Instant) -> ReportOutcome {
 		let period = i64::from(report.period_ns);
 		let nominal_ns = duration_ns(nominal);
 		let refreshes = (nominal_ns + period / 2) / period.max(1);
@@ -265,6 +320,7 @@ impl PhaseLock {
 		if timed_out || lock.nominal_ns != nominal_ns {
 			// A new stream rate needs a new report before it is followed.
 			self.lock = None;
+			self.slot = None;
 			return (nominal, timed_out);
 		}
 		let step = lock.pending_ns.clamp(-Self::MAX_STEP_NS, Self::MAX_STEP_NS);
@@ -275,6 +331,17 @@ impl PhaseLock {
 		let interval = interval.clamp(nominal_ns / 2, nominal_ns * 2);
 		(Duration::from_nanos(interval as u64), false)
 	}
+}
+
+/// The first slot after `previous` on a grid of `interval` that is later than
+/// `now`: one interval on, or whole intervals past a stall, keeping the phase.
+fn next_slot(previous: Instant, now: Instant, interval: Duration) -> Instant {
+	let ideal = previous + interval;
+	if ideal > now || interval.is_zero() {
+		return ideal;
+	}
+	let behind = now.duration_since(previous).as_nanos() % interval.as_nanos();
+	now + interval - Duration::from_nanos(behind as u64)
 }
 
 fn duration_ns(duration: Duration) -> i64 {

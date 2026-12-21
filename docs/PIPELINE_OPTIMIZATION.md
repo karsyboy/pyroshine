@@ -110,7 +110,7 @@ for a consumer credit.
 
 ### Display phase lock
 
-Under fixed pacing, the host and a client on a fixed-refresh display run on
+The host and a client on a fixed-refresh display run on
 separate clocks, so the moment a frame becomes ready on the client drifts
 against the client's refresh: each frame waits anywhere from nothing to a whole
 refresh to be shown, and one that lands at the latch is shown late or replaced.
@@ -136,13 +136,20 @@ by them follows) moves; RTP timestamps still come from the sampled deadlines.
   rate difference (bounded to 0.5 %). It learns only within a quarter refresh of
   the target, so the initial pull-in does not wind it up.
 - A report whose spread exceeds half a refresh holds the phase.
+- Under VRR pacing the same intervals form a grid of flip slots, which takes
+  the rate limiter's place while the lock holds. A flip requested before its
+  slot waits for it (counted in `limited_flips`); one requested after it goes
+  out at once, so a source slower than the stream never waits. The idle
+  heartbeat also waits for the slot, so its frame callbacks keep a game paced
+  by them on the grid. This serves Nightjar's split screen with VRR: the side
+  beside the presenting one is shown at that side's presents and reports
+  against them.
 - The lock ends, and the timer returns to its own interval, on the client's
   release, on a detach, after 3 s without a report, when the stream rate or
   capture pacing changes, and with the session.
 
 Phase lock is Game Mode only: Desktop Mode frames follow the desktop's clock,
-so DESCRIBE does not offer it there. Under VRR pacing captures follow the
-application's presentation and reports are ignored. The compositor logs
+so DESCRIBE does not offer it there. The compositor logs
 `Display phase lock engaged` and `released` at info, and each report (lead,
 error, shift, trim, interval) at debug under
 `moonshine_core::session::compositor::state::pacing`; `capture_interval_*` in
