@@ -1,6 +1,6 @@
 //! `/serverinfo`: the host's identity, capabilities and session state.
 
-use crate::healthcheck::{CODEC_PYROWAVE, CODEC_PYROWAVE_444};
+use crate::healthcheck::{CODEC_AV1_MAIN10, CODEC_HEVC_MAIN10, CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR};
 use crate::session::frame_limit::{FrameLimitConfig, FrameLimitMode};
 use crate::webserver::Caller;
 use crate::webserver::responses::xml_document;
@@ -54,6 +54,7 @@ impl Webserver {
 			self.add_paired_fields(&mut info, caller).await;
 		}
 		info.0 += &frame_limiter_fields(&self.frame_limit);
+		info.0 += &virtual_display_fields(self.supported_codecs);
 		// Nightjar then names each controller's USB identity before its arrival,
 		// from which the native virtual models are chosen.
 		info.add(
@@ -107,9 +108,10 @@ impl Fields {
 /// Vibepollo's description of the configured default frame limit. Clients
 /// built for Vibepollo (Nightjar) also read the presence of
 /// `FrameLimiterSupported` as the marker of Vibepollo's stream extensions:
-/// they then send `clientVrrRequested`, decimal refresh rates and the runtime
-/// `/bitrate` call, and `/launch` a different application without `/cancel`,
-/// expecting the host to confirm the replacement. Pyroshine serves all four.
+/// they then send decimal refresh rates and the runtime `/bitrate` call, and
+/// `/launch` a different application without `/cancel`, expecting the host to
+/// confirm the replacement; with [`virtual_display_fields`] also
+/// `clientVrrRequested`. Pyroshine serves all four.
 fn frame_limiter_fields(config: &FrameLimitConfig) -> String {
 	let enabled = config.mode != FrameLimitMode::Off;
 	let stream_rate = config.mode == FrameLimitMode::Stream;
@@ -123,6 +125,23 @@ fn frame_limiter_fields(config: &FrameLimitConfig) -> String {
 		 <FrameLimiterFpsLimitMilliHz>{millihertz}</FrameLimiterFpsLimitMilliHz>",
 		u8::from(enabled),
 		u8::from(stream_rate)
+	)
+}
+
+/// Apollo's virtual display fields (from upstream Moonshine). Each session
+/// has a compositor of its own whose output takes the client's size and rate,
+/// which is what a virtual display gives on other hosts; Desktop Mode streams
+/// through a virtual output too. Nightjar then offers host VRR (and sends
+/// `clientVrrRequested`) to a host with Vibepollo's extensions, and no longer
+/// warns that the virtual display it asked for is missing. HDR is offered when
+/// a 10-bit encoder passed its probe.
+fn virtual_display_fields(supported_codecs: u32) -> String {
+	let hdr = supported_codecs & (CODEC_HEVC_MAIN10 | CODEC_AV1_MAIN10 | CODEC_PYROWAVE_HDR) != 0;
+	format!(
+		"<VirtualDisplayCapable>1</VirtualDisplayCapable>\
+		 <VirtualDisplayDriverReady>1</VirtualDisplayDriverReady>\
+		 <VirtualDisplayHDRCapable>{}</VirtualDisplayHDRCapable>",
+		u8::from(hdr)
 	)
 }
 
@@ -146,4 +165,23 @@ pub(super) fn get_mac_address(address: IpAddr) -> Option<String> {
 
 	tracing::warn!("No interface found matching address {:?}", address);
 	None
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn every_session_is_a_virtual_display_with_hdr_from_a_10_bit_encoder() {
+		let fields = virtual_display_fields(0);
+		assert!(fields.contains("<VirtualDisplayCapable>1</VirtualDisplayCapable>"));
+		assert!(fields.contains("<VirtualDisplayDriverReady>1</VirtualDisplayDriverReady>"));
+		assert!(fields.contains("<VirtualDisplayHDRCapable>0</VirtualDisplayHDRCapable>"));
+		for codec in [CODEC_HEVC_MAIN10, CODEC_AV1_MAIN10, CODEC_PYROWAVE_HDR] {
+			assert!(virtual_display_fields(codec).contains("<VirtualDisplayHDRCapable>1</VirtualDisplayHDRCapable>"));
+		}
+		assert!(
+			virtual_display_fields(CODEC_PYROWAVE).contains("<VirtualDisplayHDRCapable>0</VirtualDisplayHDRCapable>")
+		);
+	}
 }

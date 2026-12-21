@@ -1525,6 +1525,9 @@ async fn serverinfo_advertises_client_feature_versions() {
 	}
 	// Nightjar sends controller identities only to a host that lists this.
 	assert_eq!(xml_value(&body, "ControllerIdentityVersion"), "1");
+	// Every session is a virtual display; Nightjar then offers host VRR.
+	assert_eq!(xml_value(&body, "VirtualDisplayCapable"), "1");
+	assert_eq!(xml_value(&body, "VirtualDisplayDriverReady"), "1");
 	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
 }
 

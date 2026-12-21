@@ -124,10 +124,18 @@ always sends it, with the configured default `[frame_limit]`:
 | `FrameLimiterEnabled` | `1` unless `mode = "off"` |
 | `VirtualDisplayFrameLimiterEnabled` | `1` for `mode = "stream"` |
 | `FrameLimiterFpsLimitMilliHz` | `fps` × 1000 for `mode = "custom"`, else `0` |
+| `VirtualDisplayCapable`, `VirtualDisplayDriverReady` | `1`: every Game Mode session has its own output at the client's size and rate, and Desktop Mode streams a virtual output |
+| `VirtualDisplayHDRCapable` | `1` when a 10-bit encoder (HEVC Main10, AV1 Main10 or PyroWave HDR) passed its probe |
 
 The features it unlocks, all served here:
 
 - `clientVrrRequested=1` at launch and resume, which selects VRR capture.
+  Nightjar sends it, with its VRR setting on, only to a host that also reports
+  a virtual display. Desktop Mode keeps the fixed refresh clock.
+- A virtual display request (`virtualDisplay=1&scaleFactor=`) is accepted and
+  needs nothing further; the output scale comes from the application's
+  configuration. Nightjar on Android then asks for the stream in its window's
+  shape.
 - Decimal refresh rates (see [display modes](#display-modes)).
 - `/bitrate` (see [live bitrate](#live-bitrate)).
 - Host-confirmed replacement. Such a client launches a different application
