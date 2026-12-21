@@ -6,14 +6,14 @@ Subject: [PATCH 04/13] Select the capture device by DRM identity with PCI
 
 ---
  src/lib.rs    |   2 +-
- src/vulkan.rs | 161 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/vulkan.rs | 161 ++++++++++++++++++++++++++++++++++++++++++++++++++
  2 files changed, 162 insertions(+), 1 deletion(-)
 
 diff --git a/src/lib.rs b/src/lib.rs
-index fc80978..ff49402 100644
+index aced163..ca2fd86 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -573,7 +573,7 @@ pub use encoder::{
+@@ -578,7 +578,7 @@ pub use encoder::{
  pub use error::PixelForgeError;
  pub use image::{DownloadedFrame, YuvDownloader, YuvLayout, YuvUploader};
  pub use sync::TimelinePoint;
@@ -23,7 +23,7 @@ index fc80978..ff49402 100644
  /// Re-export VideoContext for convenience.
  pub use vulkan::VideoContext;
 diff --git a/src/vulkan.rs b/src/vulkan.rs
-index 75ce9e0..c93780a 100644
+index f0a8983..fcc905a 100644
 --- a/src/vulkan.rs
 +++ b/src/vulkan.rs
 @@ -54,6 +54,89 @@ unsafe extern "system" fn debug_utils_callback(
@@ -148,7 +148,7 @@ index 75ce9e0..c93780a 100644
      /// Build the VideoContext, on a Vulkan instance of its own.
      ///
      /// The same as [`Self::build_on`] with a new instance from
-@@ -1270,6 +1364,12 @@ impl VideoInstance {
+@@ -1274,6 +1368,12 @@ impl VideoInstance {
          let instance = unsafe { entry.create_instance(&create_info, None) }
              .map_err(|e| PixelForgeError::InstanceCreation(e.to_string()))?;
  
@@ -161,7 +161,7 @@ index 75ce9e0..c93780a 100644
          info!("Created Vulkan instance");
  
          let debug_messenger = if has_debug_utils {
-@@ -1289,11 +1389,15 @@ impl VideoInstance {
+@@ -1293,11 +1393,15 @@ impl VideoInstance {
              let messenger = unsafe { debug_utils.create_debug_utils_messenger(&create_info, None) }
                  .map_err(|e| PixelForgeError::InstanceCreation(e.to_string()))?;
              info!("Validation layer messages are routed to tracing");
@@ -177,7 +177,7 @@ index 75ce9e0..c93780a 100644
          Ok(Self {
              inner: std::sync::Arc::new(VideoInstanceInner {
                  entry,
-@@ -1433,6 +1537,13 @@ impl VideoContext {
+@@ -1437,6 +1541,13 @@ impl VideoContext {
                  }
              };
  
@@ -191,7 +191,7 @@ index 75ce9e0..c93780a 100644
              // Check codec support for encoding.
              let mut encode_codecs = Vec::new();
              if let Some(eq) = encode_queue {
-@@ -1554,6 +1665,11 @@ impl VideoContext {
+@@ -1558,6 +1669,11 @@ impl VideoContext {
          }
  
          let physical_device = selected_device.ok_or_else(|| {
@@ -203,7 +203,7 @@ index 75ce9e0..c93780a 100644
              PixelForgeError::NoSuitableDevice(
                  if compute_only {
                      "No device that can run PyroWave found".to_string()
-@@ -2116,3 +2232,48 @@ mod tests {
+@@ -2120,3 +2236,48 @@ mod tests {
          }
      }
  }
@@ -253,5 +253,5 @@ index 75ce9e0..c93780a 100644
 +    }
 +}
 -- 
-2.53.0
+2.56.1
 

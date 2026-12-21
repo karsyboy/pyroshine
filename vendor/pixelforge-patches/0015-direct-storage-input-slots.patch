@@ -1,5 +1,5 @@
 diff --git a/src/encoder/api.rs b/src/encoder/api.rs
-index f514e8d..bc03ad0 100644
+index 1cd961f..254a938 100644
 --- a/src/encoder/api.rs
 +++ b/src/encoder/api.rs
 @@ -32,6 +32,7 @@ pub(crate) fn next_encoder_id() -> u64 {
@@ -10,7 +10,7 @@ index f514e8d..bc03ad0 100644
      fn encode_frame(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture>;
      fn encode_frame_now(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture>;
      fn flush(&mut self) -> Result<()>;
-@@ -48,6 +49,9 @@ impl<C: VideoCodec> EncoderApi for CodecEncoder<C> {
+@@ -50,6 +51,9 @@ impl<C: VideoCodec> EncoderApi for CodecEncoder<C> {
      fn input_image(&self) -> vk::Image {
          CodecEncoder::input_image(self)
      }
@@ -20,7 +20,7 @@ index f514e8d..bc03ad0 100644
      fn encode_frame(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture> {
          CodecEncoder::encode_frame(self, input, sync)
      }
-@@ -258,8 +262,10 @@ impl Encoder {
+@@ -305,8 +309,10 @@ impl Encoder {
                      .to_string(),
              ));
          }
@@ -33,10 +33,10 @@ index f514e8d..bc03ad0 100644
              ticket: self.ticket,
          })
 diff --git a/src/encoder/codec.rs b/src/encoder/codec.rs
-index 0e1b966..ea6b460 100644
+index 70b8e31..b2e0780 100644
 --- a/src/encoder/codec.rs
 +++ b/src/encoder/codec.rs
-@@ -812,6 +812,12 @@ impl<C: VideoCodec> CodecEncoder<C> {
+@@ -847,6 +847,12 @@ impl<C: VideoCodec> CodecEncoder<C> {
          self.common.pipeline.input_image()
      }
  
@@ -78,7 +78,7 @@ index 3d74ba8..026dacd 100644
  
  /// One frame to encode: its source, and what has to happen on the GPU before
 diff --git a/src/encoder/pipeline.rs b/src/encoder/pipeline.rs
-index 45f0a41..0123d6a 100644
+index 1267abd..41560c5 100644
 --- a/src/encoder/pipeline.rs
 +++ b/src/encoder/pipeline.rs
 @@ -45,7 +45,7 @@ use futures_channel::oneshot;
@@ -90,7 +90,7 @@ index 45f0a41..0123d6a 100644
      wait_and_read_bitstream,
  };
  use crate::encoder::{BitDepth, ChromaFormat, EncodedPacket, FrameType};
-@@ -254,6 +254,9 @@ pub(crate) struct EncodeSlot {
+@@ -255,6 +255,9 @@ pub(crate) struct EncodeSlot {
      pub input_image: vk::Image,
      pub input_image_memory: vk::DeviceMemory,
      pub input_image_view: vk::ImageView,
@@ -100,7 +100,7 @@ index 45f0a41..0123d6a 100644
      /// Tracked layout of `input_image` (to avoid UB when transitioning).
      pub input_image_layout: vk::ImageLayout,
  
-@@ -351,14 +354,18 @@ impl EncodePipeline {
+@@ -352,14 +355,18 @@ impl EncodePipeline {
  
          let mut slots = Vec::with_capacity(slot_count);
          for &encode_command_buffer in &command_buffers {
@@ -121,7 +121,7 @@ index 45f0a41..0123d6a 100644
  
              let (bitstream_buffer, bitstream_buffer_memory) = create_bitstream_buffer(
                  context,
-@@ -406,6 +413,7 @@ impl EncodePipeline {
+@@ -407,6 +414,7 @@ impl EncodePipeline {
                  input_image,
                  input_image_memory,
                  input_image_view,
@@ -129,7 +129,7 @@ index 45f0a41..0123d6a 100644
                  input_image_layout: vk::ImageLayout::VIDEO_ENCODE_SRC_KHR,
                  bitstream_buffer,
                  bitstream_buffer_memory,
-@@ -476,6 +484,13 @@ impl EncodePipeline {
+@@ -477,6 +485,13 @@ impl EncodePipeline {
          self.free_slots.wait_front()
      }
  
@@ -143,7 +143,7 @@ index 45f0a41..0123d6a 100644
      /// The input image of the slot the next submitted frame takes, see
      /// [`Self::next_index`].
      pub(crate) fn input_image(&self) -> vk::Image {
-@@ -706,6 +721,11 @@ impl EncodePipeline {
+@@ -707,6 +722,11 @@ impl EncodePipeline {
                  device.destroy_fence(slot.encode_fence, None);
                  device.destroy_buffer(slot.bitstream_buffer, None);
                  device.free_memory(slot.bitstream_buffer_memory, None);

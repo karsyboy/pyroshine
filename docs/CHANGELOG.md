@@ -30,6 +30,7 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Changed
 
+- **Pixelforge v0.16.0.** Pyroshine's Vulkan Video encoder library is updated to Pixelforge v0.16.0 (by Hans Gaiser; fixes #36). H.264 and HEVC streams now carry their frame rate, so decoders that take it from the stream, such as LG webOS TVs, no longer drop frames above 60 FPS. It also limits H.264 reference marking per slice and waits for the GPU to go idle before it destroys a device. Pyroshine's own Pixelforge changes are carried forward.
 - **Nightjar's wired link speed paces PyroWave.** On a wired network, Nightjar's frames are now sent at the link's burst share instead of being spread across the bitrate window. A client that reports a wireless route keeps bitrate pacing. See [transport pacing](PYROWAVE.md#transport-pacing-and-diagnostics).
 
 ### Fixed

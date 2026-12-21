@@ -12,10 +12,10 @@ index b79774e..eade121 100644
          // Only the references this frame predicts from go to the encode. The
          // rest of the window stays in its DPB slots, untouched.
 diff --git a/src/encoder/codec.rs b/src/encoder/codec.rs
-index 78d2645..0e1b966 100644
+index 2367362..70b8e31 100644
 --- a/src/encoder/codec.rs
 +++ b/src/encoder/codec.rs
-@@ -370,7 +370,7 @@ impl EncoderCommon {
+@@ -376,7 +376,7 @@ impl EncoderCommon {
          let rc_layers = [self.rate_control_layer(state).push(&mut codec_layer)];
          let mut rc_info = self.rate_control_info(state, &rc_layers);
  
@@ -25,10 +25,10 @@ index 78d2645..0e1b966 100644
          // Ash links pNext chains in place, so each command needs its own
          // extension structs. The first frame sets rate control with the
 diff --git a/src/encoder/h264/record.rs b/src/encoder/h264/record.rs
-index c2c8507..2673e7b 100644
+index ac1e47d..85deeb7 100644
 --- a/src/encoder/h264/record.rs
 +++ b/src/encoder/h264/record.rs
-@@ -79,7 +79,7 @@ impl H264 {
+@@ -89,7 +89,7 @@ impl H264 {
  
          // Prepare command buffer and transition DPB images for encode.
          unsafe {
@@ -115,7 +115,7 @@ index eff9267..72dd33b 100644
              command_buffer,
              vk::PipelineStageFlags::TOP_OF_PIPE,
 diff --git a/src/vulkan.rs b/src/vulkan.rs
-index ca84a67..81972d4 100644
+index a00292e..ad9bf71 100644
 --- a/src/vulkan.rs
 +++ b/src/vulkan.rs
 @@ -1015,6 +1015,7 @@ struct VideoContextInner {
@@ -126,7 +126,7 @@ index ca84a67..81972d4 100644
      /// What the device reports for PyroWave, if it was enabled.
      #[cfg(feature = "pyrowave")]
      pyrowave: Option<crate::pyrowave::device::PyroWaveSupport>,
-@@ -1173,6 +1174,14 @@ impl VideoContext {
+@@ -1177,6 +1178,14 @@ impl VideoContext {
          self.inner.external.foreign_queue
      }
  
@@ -141,7 +141,7 @@ index ca84a67..81972d4 100644
      /// Wait on the CPU until `point` is reached.
      pub(crate) fn wait_point(&self, point: crate::sync::TimelinePoint) -> crate::error::Result<()> {
          let semaphores = [point.semaphore];
-@@ -2000,6 +2009,16 @@ impl VideoContext {
+@@ -2004,6 +2013,16 @@ impl VideoContext {
          let mut timeline_features =
              vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
  
@@ -158,7 +158,7 @@ index ca84a67..81972d4 100644
          // Enable sampler YCbCr conversion feature (required for YUV image views with SAMPLED flag).
          let mut supported_ycbcr = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default();
          let mut ycbcr_query = vk::PhysicalDeviceFeatures2::default().push(&mut supported_ycbcr);
-@@ -2044,6 +2063,10 @@ impl VideoContext {
+@@ -2048,6 +2067,10 @@ impl VideoContext {
              .push(&mut sync2_features)
              .push(&mut timeline_features);
  
@@ -169,7 +169,7 @@ index ca84a67..81972d4 100644
          #[cfg(feature = "pyrowave")]
          let core_features =
              crate::pyrowave::device::EnabledFeatures::core(vk::PhysicalDeviceFeatures::default());
-@@ -2133,6 +2156,7 @@ impl VideoContext {
+@@ -2137,6 +2160,7 @@ impl VideoContext {
                  has_push_descriptor,
                  has_video_encode_rgb_conversion: has_rgb_conversion,
                  has_unified_image_layouts: has_unified_layouts,

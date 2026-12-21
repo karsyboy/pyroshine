@@ -8,7 +8,9 @@ use super::frame::{Frame, FrameSource, InputSlot};
 use super::input::{FrameInput, FrameSync, SourceOwnership};
 use super::source::{Conversion, Source, plan};
 use super::source_image::SourceImage;
-use super::{Codec, EncodeConfig, EncodeFuture, PacketBufferPool, RateControl, StreamColor};
+use super::{
+    Codec, EncodeConfig, EncodeFuture, FrameRate, PacketBufferPool, RateControl, StreamColor,
+};
 use crate::converter::ColorConverter;
 use crate::error::{PixelForgeError, Result};
 use crate::sync::TimelinePoint;
@@ -38,8 +40,10 @@ pub(crate) trait EncoderApi: Send {
     fn flush(&mut self) -> Result<()>;
     fn request_idr(&mut self);
     fn invalidate_reference_frames(&mut self, first_lost_display_order: u64) -> bool;
+    fn acknowledge_reference(&mut self, display_order: u64);
     fn set_color(&mut self, color: StreamColor) -> Result<()>;
     fn set_rate_control(&mut self, rate_control: RateControl);
+    fn set_frame_rate(&mut self, frame_rate: FrameRate, virtual_buffer_size_ms: u32);
 }
 
 impl<C: VideoCodec> EncoderApi for CodecEncoder<C> {
@@ -67,11 +71,17 @@ impl<C: VideoCodec> EncoderApi for CodecEncoder<C> {
     fn invalidate_reference_frames(&mut self, first_lost_display_order: u64) -> bool {
         CodecEncoder::invalidate_reference_frames(self, first_lost_display_order)
     }
+    fn acknowledge_reference(&mut self, display_order: u64) {
+        CodecEncoder::acknowledge_reference(self, display_order)
+    }
     fn set_color(&mut self, color: StreamColor) -> Result<()> {
         CodecEncoder::set_color(self, color)
     }
     fn set_rate_control(&mut self, rate_control: RateControl) {
         CodecEncoder::set_rate_control(self, rate_control)
+    }
+    fn set_frame_rate(&mut self, frame_rate: FrameRate, virtual_buffer_size_ms: u32) {
+        CodecEncoder::set_frame_rate(self, frame_rate, virtual_buffer_size_ms)
     }
 }
 
@@ -82,11 +92,13 @@ impl<C: VideoCodec> EncoderApi for CodecEncoder<C> {
 /// frames into the stream's YUV. Frames go in through [`Encoder::submit`],
 /// whatever the conversion.
 pub struct Encoder {
+    /// Declared before `inner` so `ColorConverter::drop` waits on the compute
+    /// queue before `inner` destroys the input images it may still be writing.
+    converter: Option<ColorConverter>,
     inner: Box<dyn EncoderApi>,
     context: VideoContext,
     config: EncodeConfig,
     conversion: Conversion,
-    converter: Option<ColorConverter>,
     /// Added to every packet's timestamps: the frames encoded before the
     /// codec encoder was last made again.
     pts_offset: u64,
@@ -217,6 +229,43 @@ impl Encoder {
         rate_control.check_change_from(self.config.rate_control)?;
         self.inner.set_rate_control(rate_control);
         Ok(())
+    }
+
+    /// Budget each frame from the next one on for `numerator / denominator`
+    /// frames a second, with a leaky bucket of `virtual_buffer_size_ms`.
+    ///
+    /// The bitrate controller gives each frame the bitrate divided by the
+    /// frame rate. A source that delivers fewer frames than the encoder was
+    /// made for (30 fps content in a 60 fps stream) so uses only part of the
+    /// bitrate; telling the encoder the rate it gets brings the stream back
+    /// to its bitrate. Like [`Self::set_rate_control`], the change needs no
+    /// key frame. The stream header keeps the frame rate it was made with.
+    /// The change lasts across [`Self::reconfigure`]. An initial buffer
+    /// fullness above the new buffer size is lowered to it.
+    pub fn set_frame_rate(
+        &mut self,
+        numerator: u32,
+        denominator: u32,
+        virtual_buffer_size_ms: u32,
+    ) -> Result<()> {
+        if numerator == 0 || denominator == 0 || virtual_buffer_size_ms == 0 {
+            return Err(crate::error::PixelForgeError::InvalidInput(format!(
+                "a frame rate of {numerator}/{denominator} with a buffer of {virtual_buffer_size_ms} ms"
+            )));
+        }
+        self.inner.set_frame_rate(
+            FrameRate {
+                numerator,
+                denominator,
+            },
+            virtual_buffer_size_ms,
+        );
+        Ok(())
+    }
+
+    /// The frame rate the encoder budgets each frame for now.
+    pub fn frame_rate(&self) -> FrameRate {
+        self.inner.common().config.frame_rate
     }
 
     /// Change a CBR encoder's bitrate from the next frame on, clamped rather
@@ -568,6 +617,21 @@ impl Encoder {
         self.inner.invalidate_reference_frames(local)
     }
 
+    /// The client decoded the frame shown at `display_order` (its `pts`),
+    /// whose packet had
+    /// [`EncodedPacket::asks_acknowledgement`](super::EncodedPacket::asks_acknowledgement)
+    /// set. The encoder keeps that frame as the anchor that
+    /// [`Self::invalidate_reference_frames`] can recover from. See
+    /// [`EncodeConfig::with_acknowledged_references`].
+    ///
+    /// Any other frame is ignored: one acknowledged before, one the encoder
+    /// has let go, or one that did not ask.
+    pub fn acknowledge_reference(&mut self, display_order: u64) {
+        if let Some(local) = display_order.checked_sub(self.pts_offset) {
+            self.inner.acknowledge_reference(local);
+        }
+    }
+
     /// Change what the frames are and what the stream says about its
     /// colours, together.
     ///
@@ -634,6 +698,10 @@ impl Encoder {
         // Made with the rate control the encoder was made with, it goes on
         // with the one set since, which was checked against that.
         next.inner.set_rate_control(self.rate_control());
+        // And with the frame rate and leaky bucket set since.
+        let current = &self.inner.common().config;
+        next.inner
+            .set_frame_rate(current.frame_rate, current.virtual_buffer_size_ms);
         next.pts_offset = self.pts_offset + encoded;
         next.id = self.id;
         // A slot taken before is not a slot of the new encoder.

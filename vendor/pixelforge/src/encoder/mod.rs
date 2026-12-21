@@ -334,6 +334,11 @@ pub enum StreamColor {
         /// The luma and chroma range.
         range: ColorRange,
     },
+    /// HLG: BT.2020 primaries and matrix, with the HLG transfer.
+    Hlg {
+        /// The luma and chroma range.
+        range: ColorRange,
+    },
     /// Any other H.273 description, for a YUV source whose pixels already
     /// are in it. No conversion from RGB produces one, so [`Encoder::new`]
     /// refuses it for [`Source::Rgb`].
@@ -355,6 +360,7 @@ impl StreamColor {
         match *self {
             Self::Sdr { range } => ColorDescription::bt709().with_full_range(range.is_full()),
             Self::Hdr10 { range } => ColorDescription::bt2020_pq().with_full_range(range.is_full()),
+            Self::Hlg { range } => ColorDescription::bt2020_hlg().with_full_range(range.is_full()),
             Self::Other(desc) => desc,
         }
     }
@@ -429,6 +435,7 @@ impl ColorDescription {
     const TRANSFER_BT709: u8 = 1;
     const TRANSFER_SRGB: u8 = 13;
     const TRANSFER_ST2084_PQ: u8 = 16;
+    const TRANSFER_ARIB_STD_B67: u8 = 18;
     const MATRIX_BT709: u8 = 1;
     const MATRIX_BT2020_NCL: u8 = 9;
 
@@ -471,6 +478,14 @@ impl ColorDescription {
         }
     }
 
+    /// BT.2020 with the HLG transfer function (ARIB STD-B67).
+    pub fn bt2020_hlg() -> Self {
+        Self {
+            transfer_characteristics: Self::TRANSFER_ARIB_STD_B67,
+            ..Self::bt2020_pq()
+        }
+    }
+
     /// Set full range (0-255) rather than limited/TV range (16-235).
     pub fn with_full_range(mut self, full_range: bool) -> Self {
         self.full_range = full_range;
@@ -485,10 +500,13 @@ impl ColorDescription {
 
     /// Whether this description makes the stream HDR.
     ///
-    /// The PQ (ST 2084) transfer function is what decides it; primaries and
+    /// The transfer function (PQ or HLG) is what decides it; primaries and
     /// luma range do not.
     pub fn is_hdr(&self) -> bool {
-        self.transfer_characteristics == Self::TRANSFER_ST2084_PQ
+        matches!(
+            self.transfer_characteristics,
+            Self::TRANSFER_ST2084_PQ | Self::TRANSFER_ARIB_STD_B67
+        )
     }
 }
 
@@ -521,6 +539,10 @@ pub struct EncodeConfig {
     /// encode, and the rest of the window stays for invalidation. B-frames
     /// still predict from one reference on each side.
     pub active_reference_frames: Option<u32>,
+    /// Whether the encoder asks the client to acknowledge frames, and keeps
+    /// the newest one acknowledged for recovery; see
+    /// [`Self::with_acknowledged_references`].
+    pub acknowledged_references: bool,
     /// How many B-frames go between two reference frames; see
     /// [`Self::with_b_frames`].
     pub b_frames: u32,
@@ -578,6 +600,7 @@ impl EncodeConfig {
             gop_size: DEFAULT_GOP_SIZE,
             max_reference_frames: DEFAULT_MAX_REFERENCE_FRAMES,
             active_reference_frames: None,
+            acknowledged_references: false,
             b_frames: 0,
             b_frame_references: BFrameReferences::Flat,
             virtual_buffer_size_ms: 1000,
@@ -644,6 +667,31 @@ impl EncodeConfig {
     /// [`max_reference_frames`](Self::max_reference_frames)).
     pub fn with_max_reference_frames(mut self, count: u32) -> Self {
         self.max_reference_frames = count;
+        self
+    }
+
+    /// Ask the client to acknowledge frames, and keep the newest frame it
+    /// acknowledged as a reference for as long as the codec allows.
+    ///
+    /// Now and then a packet has
+    /// [`EncodedPacket::asks_acknowledgement`] set. When the client has
+    /// decoded that frame, pass its `pts` to
+    /// [`Encoder::acknowledge_reference`](crate::Encoder::acknowledge_reference).
+    /// The encoder then keeps that frame, the anchor, outside the window of
+    /// [`max_reference_frames`](Self::max_reference_frames), until a newer one
+    /// is acknowledged. So
+    /// [`Encoder::invalidate_reference_frames`](crate::Encoder::invalidate_reference_frames)
+    /// can recover from the anchor when the loss covers the whole window,
+    /// where it would otherwise fall back to an IDR.
+    ///
+    /// The anchor and the frame that waits for its acknowledgement take two
+    /// DPB slots, which come out of the window when the device has no more.
+    /// The anchor is let go when the codec can no longer refer back to it:
+    /// after about 240 frames in H.264 and H.265, 120 in AV1. This is
+    /// Moonlight's "LTR frame" acknowledgement, done with ordinary
+    /// references.
+    pub fn with_acknowledged_references(mut self, enabled: bool) -> Self {
+        self.acknowledged_references = enabled;
         self
     }
 
@@ -796,6 +844,13 @@ pub struct EncodedPacket {
     /// client that stopped decoding at the loss can start again here.
     /// Moonlight's protocol marks it as frame type 5. Never set on a key frame.
     pub is_recovery_frame: bool,
+    /// Whether the client should acknowledge this frame once it has decoded
+    /// it, with
+    /// [`Encoder::acknowledge_reference`](crate::Encoder::acknowledge_reference).
+    /// Only with
+    /// [`EncodeConfig::with_acknowledged_references`]. Moonlight's protocol
+    /// calls it an LTR frame.
+    pub asks_acknowledgement: bool,
     /// Presentation timestamp: the number of the frame in the order it was
     /// submitted.
     pub pts: u64,
@@ -1141,6 +1196,7 @@ mod tests {
                 data: vec![0x00, 0x00, 0x00, 0x01, 0x67],
                 frame_type: FrameType::Idr,
                 is_recovery_frame: false,
+                asks_acknowledgement: false,
                 pts: 0,
                 dts: 0,
                 stats: EncodedPacketStats::default(),

@@ -19,10 +19,10 @@ columns.
  3 files changed, 39 insertions(+), 4 deletions(-)
 
 diff --git a/src/encoder/codec.rs b/src/encoder/codec.rs
-index 2ddbca1..69a3c65 100644
+index 54af376..206d837 100644
 --- a/src/encoder/codec.rs
 +++ b/src/encoder/codec.rs
-@@ -1247,6 +1247,26 @@ pub(crate) fn query_video_caps(
+@@ -1309,6 +1309,26 @@ pub(crate) fn query_video_caps(
      })
  }
  
@@ -49,7 +49,7 @@ index 2ddbca1..69a3c65 100644
  /// Query capabilities, create the video session, DPB images, command resources,
  /// the encode pipeline and the GOP structure — the ~85% of encoder
  /// initialization that is identical across codecs.
-@@ -1511,8 +1531,8 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
+@@ -1595,8 +1615,8 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
  
      let pipeline = EncodePipeline::new(&PipelineConfig {
          context,
@@ -60,10 +60,10 @@ index 2ddbca1..69a3c65 100644
          rgb_input: req.rgb_input.is_some(),
          chroma_format: config.chroma_format,
 diff --git a/src/encoder/pipeline.rs b/src/encoder/pipeline.rs
-index 1db6c34..45f0a41 100644
+index dece0e9..1267abd 100644
 --- a/src/encoder/pipeline.rs
 +++ b/src/encoder/pipeline.rs
-@@ -279,8 +279,10 @@ pub(crate) struct EncodeSlot {
+@@ -280,8 +280,10 @@ pub(crate) struct EncodeSlot {
  /// Configuration for building an [`EncodePipeline`].
  pub(crate) struct PipelineConfig<'a> {
      pub context: &'a VideoContext,
@@ -75,7 +75,7 @@ index 1db6c34..45f0a41 100644
      pub picture_format: vk::Format,
      /// Whether the input image is RGB, for the encoder to convert.
      pub rgb_input: bool,
-@@ -351,7 +353,7 @@ impl EncodePipeline {
+@@ -352,7 +354,7 @@ impl EncodePipeline {
          for &encode_command_buffer in &command_buffers {
              let (input_image, input_image_memory, input_image_view) = create_image(
                  context,
@@ -84,7 +84,7 @@ index 1db6c34..45f0a41 100644
                  config.aligned_height,
                  config.picture_format,
                  false,
-@@ -379,7 +381,7 @@ impl EncodePipeline {
+@@ -380,7 +382,7 @@ impl EncodePipeline {
                      fence: config.upload_fence,
                      queue: context.transfer_queue(),
                      image: input_image,
@@ -118,5 +118,5 @@ index 57d410a..1c8fcb6 100644
      fn test_align_up() {
          assert_eq!(align_up(130, 64), 192);
 -- 
-2.53.0
+2.56.1
 

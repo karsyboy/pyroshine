@@ -25,19 +25,19 @@ Upstream v0.12 sizes only the sequence header to the grid (its
 leaves the black edge; this patch replaces it and keeps its 8x8 minimum:
 ANV reports no alignment yet codes 8x8-aligned frames.
 ---
- src/encoder/av1/init.rs           | 13 ++++-----
- src/encoder/av1/mod.rs            | 32 +++-----------------
- src/encoder/av1/record.rs         | 16 ++++++----
- src/encoder/av1/session_params.rs |  8 ++---
- src/encoder/capabilities.rs       | 61 +++++++++++++++++++++++++++++++++++++++
- src/encoder/external.rs           | 21 ++++++++++++--
+ src/encoder/av1/init.rs           | 13 +++----
+ src/encoder/av1/mod.rs            | 32 ++--------------
+ src/encoder/av1/record.rs         | 16 +++++---
+ src/encoder/av1/session_params.rs |  8 ++--
+ src/encoder/capabilities.rs       | 61 +++++++++++++++++++++++++++++++
+ src/encoder/external.rs           | 21 ++++++++++-
  6 files changed, 104 insertions(+), 47 deletions(-)
 
 diff --git a/src/encoder/av1/init.rs b/src/encoder/av1/init.rs
-index eb34c55..efe33a5 100644
+index 082dee3..e135be4 100644
 --- a/src/encoder/av1/init.rs
 +++ b/src/encoder/av1/init.rs
-@@ -99,6 +99,9 @@ impl Av1 {
+@@ -102,6 +102,9 @@ impl Av1 {
              av1_caps.bidirectional_compound_reference_name_mask
          );
          let common = init.common;
@@ -47,7 +47,7 @@ index eb34c55..efe33a5 100644
  
          let codec = Av1 {
              frame_num: 0,
-@@ -108,18 +111,14 @@ impl Av1 {
+@@ -112,18 +115,14 @@ impl Av1 {
              single_reference_name_mask: av1_caps.single_reference_name_mask,
              bidirectional_reference_name_mask: av1_caps.bidirectional_compound_reference_name_mask,
              bidirectional_past_count,
@@ -70,7 +70,7 @@ index eb34c55..efe33a5 100644
  
          let mut encoder = CodecEncoder { common, codec };
 diff --git a/src/encoder/av1/mod.rs b/src/encoder/av1/mod.rs
-index a91802f..6308a91 100644
+index 80ada33..992115f 100644
 --- a/src/encoder/av1/mod.rs
 +++ b/src/encoder/av1/mod.rs
 @@ -56,21 +56,10 @@ pub(crate) struct Av1 {
@@ -99,7 +99,7 @@ index a91802f..6308a91 100644
  }
  
  /// The order hint of the frame with POC `poc`: its place in display order
-@@ -258,19 +247,6 @@ mod tests {
+@@ -274,19 +263,6 @@ mod tests {
          assert_eq!(SUPERBLOCK_SIZE, 64);
      }
  
@@ -289,5 +289,5 @@ index c76a981..8077f58 100644
              },
              Conversion::Shader => InputPlan {
 -- 
-2.53.0
+2.56.1
 

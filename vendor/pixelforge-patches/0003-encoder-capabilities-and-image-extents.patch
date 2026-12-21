@@ -5,23 +5,24 @@ Subject: [PATCH 03/13] Expose encoder capabilities and actual extents from
  shared profile construction
 
 ---
- src/encoder/api.rs          |  19 ++++
+ src/encoder/api.rs          |  19 +++
  src/encoder/av1/init.rs     |   6 +-
- src/encoder/capabilities.rs | 238 ++++++++++++++++++++++++++++++++++++++++++++
- src/encoder/codec.rs        |  49 ++++-----
+ src/encoder/capabilities.rs | 238 ++++++++++++++++++++++++++++++++++++
+ src/encoder/codec.rs        |  49 +++-----
  src/encoder/h264/init.rs    |   1 -
  src/encoder/h265/init.rs    |   3 +-
  src/encoder/mod.rs          |   2 +
- src/encoder/resources.rs    |  32 +-----
+ src/encoder/resources.rs    |  32 +----
  src/lib.rs                  |   3 +-
  src/video.rs                |   9 --
  10 files changed, 288 insertions(+), 74 deletions(-)
+ create mode 100644 src/encoder/capabilities.rs
 
 diff --git a/src/encoder/api.rs b/src/encoder/api.rs
-index 89189c1..dbfffe9 100644
+index 5c3b20e..2db8e90 100644
 --- a/src/encoder/api.rs
 +++ b/src/encoder/api.rs
-@@ -142,6 +142,25 @@ impl Encoder {
+@@ -152,6 +152,25 @@ impl Encoder {
          })
      }
  
@@ -48,7 +49,7 @@ index 89189c1..dbfffe9 100644
      pub fn conversion(&self) -> Conversion {
          self.conversion
 diff --git a/src/encoder/av1/init.rs b/src/encoder/av1/init.rs
-index 6dc8a51..eb34c55 100644
+index 672ef13..082dee3 100644
 --- a/src/encoder/av1/init.rs
 +++ b/src/encoder/av1/init.rs
 @@ -1,4 +1,4 @@
@@ -320,12 +321,12 @@ index 0000000..7c7d666
 +    }
 +}
 diff --git a/src/encoder/codec.rs b/src/encoder/codec.rs
-index 69a3c65..82235ce 100644
+index 206d837..5f53367 100644
 --- a/src/encoder/codec.rs
 +++ b/src/encoder/codec.rs
-@@ -24,8 +24,8 @@ use crate::encoder::pipeline::{
- };
+@@ -26,8 +26,8 @@ use crate::encoder::pipeline::{
  use crate::encoder::profile::EncodeProfile;
+ use crate::encoder::references::{ACKNOWLEDGED_SLOTS, Acknowledgements};
  use crate::encoder::resources::{
 -    EncoderTeardown, UploadParams, align_up, allocate_session_memory, create_command_resources,
 -    create_dpb_images, destroy_encoder_resources, end_timestamp, get_video_format, lcm,
@@ -334,7 +335,7 @@ index 69a3c65..82235ce 100644
      query_supported_video_formats, record_post_encode_dpb_barrier, reset_start_timestamp,
      upload_image_to_input,
  };
-@@ -58,6 +58,11 @@ pub(crate) struct EncoderCommon {
+@@ -64,6 +64,11 @@ pub(crate) struct EncoderCommon {
      pub session_params: vk::VideoSessionParametersKHR,
      pub session_memory: Vec<vk::DeviceMemory>,
  
@@ -346,7 +347,7 @@ index 69a3c65..82235ce 100644
      /// Coded extent (display dimensions aligned to the codec block size and the
      /// device's picture-access granularity).
      pub aligned_width: u32,
-@@ -1129,8 +1134,6 @@ pub(crate) struct CommonInitRequest<'a> {
+@@ -1185,8 +1190,6 @@ pub(crate) struct CommonInitRequest<'a> {
      pub rgb_input: Option<RgbFormat>,
      /// Device capabilities for this profile, resolved by [`query_video_caps`].
      pub caps: &'a DeviceVideoCaps,
@@ -354,8 +355,8 @@ index 69a3c65..82235ce 100644
 -    pub align_unit: u32,
      /// Upper bound on the reference window the codec's syntax allows.
      pub max_reference_window: usize,
-     /// The most pictures, the current one included, that the DPB of a stream
-@@ -1179,6 +1182,9 @@ pub(crate) struct DeviceVideoCaps {
+     /// How many frames back the codec's counters can refer, for the anchor
+@@ -1241,6 +1244,9 @@ pub(crate) struct DeviceVideoCaps {
      pub min_bitstream_buffer_size_alignment: vk::DeviceSize,
      pub flags: vk::VideoCapabilityFlagsKHR,
      pub std_header_version: vk::ExtensionProperties,
@@ -365,7 +366,7 @@ index 69a3c65..82235ce 100644
  }
  
  /// Check `config.quality_level` against the device's
-@@ -1244,6 +1250,7 @@ pub(crate) fn query_video_caps(
+@@ -1306,6 +1312,7 @@ pub(crate) fn query_video_caps(
          min_bitstream_buffer_size_alignment: capabilities.min_bitstream_buffer_size_alignment,
          flags: capabilities.flags,
          std_header_version: capabilities.std_header_version,
@@ -373,7 +374,7 @@ index 69a3c65..82235ce 100644
      })
  }
  
-@@ -1288,33 +1295,13 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
+@@ -1350,33 +1357,13 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
  
      // Align the coded extent to lcm(codec block size, device granularity), then
      // clamp up to the device minimum and re-align.
@@ -412,7 +413,7 @@ index 69a3c65..82235ce 100644
      tracing::info!(
          "Using coded extent {}x{} (granularity {}x{}, min {}x{}, max {}x{})",
          aligned_width,
-@@ -1532,7 +1519,7 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
+@@ -1616,7 +1603,7 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
      let pipeline = EncodePipeline::new(&PipelineConfig {
          context,
          aligned_height,
@@ -421,7 +422,7 @@ index 69a3c65..82235ce 100644
          picture_format,
          rgb_input: req.rgb_input.is_some(),
          chroma_format: config.chroma_format,
-@@ -1559,6 +1546,8 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
+@@ -1644,6 +1631,8 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
          session,
          session_params: vk::VideoSessionParametersKHR::null(),
          session_memory,
@@ -431,7 +432,7 @@ index 69a3c65..82235ce 100644
          aligned_height,
          pipeline,
 diff --git a/src/encoder/h264/init.rs b/src/encoder/h264/init.rs
-index c541eff..62c3763 100644
+index e324be4..90abbb7 100644
 --- a/src/encoder/h264/init.rs
 +++ b/src/encoder/h264/init.rs
 @@ -78,7 +78,6 @@ impl H264 {
@@ -440,10 +441,10 @@ index c541eff..62c3763 100644
              caps: &caps,
 -            align_unit: MB_SIZE,
              max_reference_window: 32,
-             max_dpb_pictures: Some(&max_dpb_pictures),
-             max_frame_references: h264_caps.max_p_picture_l0_reference_count as usize,
+             // `frame_num` counts reference frames modulo 256 (65536 with
+             // acknowledged references), and a marking operation names a
 diff --git a/src/encoder/h265/init.rs b/src/encoder/h265/init.rs
-index 7073a6b..0bab9a7 100644
+index 757d9c2..ed8d822 100644
 --- a/src/encoder/h265/init.rs
 +++ b/src/encoder/h265/init.rs
 @@ -1,4 +1,4 @@
@@ -458,10 +459,10 @@ index 7073a6b..0bab9a7 100644
              caps: &caps,
 -            align_unit: CTB_SIZE,
              max_reference_window: 15,
-             max_dpb_pictures: Some(&max_dpb_pictures),
-             max_frame_references: h265_caps.max_p_picture_l0_reference_count as usize,
+             // The same limit as H.264, which is well within the 16-bit POC
+             // distances a reference picture set can name.
 diff --git a/src/encoder/mod.rs b/src/encoder/mod.rs
-index ac7d7c7..5efcea6 100644
+index 90e0bf9..6b12048 100644
 --- a/src/encoder/mod.rs
 +++ b/src/encoder/mod.rs
 @@ -7,6 +7,8 @@
@@ -529,10 +530,10 @@ index 1c8fcb6..50b5ce7 100644
 -    }
  }
 diff --git a/src/lib.rs b/src/lib.rs
-index c9557b3..fc80978 100644
+index bba13d1..aced163 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -563,7 +563,8 @@ pub use encoder::external::{DmaBuf, DmaBufFormat, DmaBufImage, DmaBufModifier, D
+@@ -568,7 +568,8 @@ pub use encoder::external::{DmaBuf, DmaBufFormat, DmaBufImage, DmaBufModifier, D
  pub use encoder::{
      BFrameReferences, BFrameSupport, BitDepth, ChromaFormat, Codec, ColorDescription, Dimensions,
      EncodeConfig, EncodeContentHint, EncodeFuture, EncodeUsageHint, EncodedPacket, Encoder,
@@ -563,5 +564,5 @@ index 61a714a..4b9e42c 100644
  pub(crate) fn align_up(value: u32, alignment: u32) -> u32 {
      if alignment <= 1 {
 -- 
-2.53.0
+2.56.1
 

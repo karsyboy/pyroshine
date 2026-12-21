@@ -170,6 +170,7 @@ pub(crate) const ENCODE_PIPELINE_DEPTH: usize = 2;
 pub(crate) struct SlotPacketMetadata {
     pub frame_type: FrameType,
     pub is_recovery_frame: bool,
+    pub asks_acknowledgement: bool,
     pub pts: u64,
     pub dts: i64,
     /// Codec header (SPS/PPS, VPS/SPS/PPS, or AV1 sequence header) to prepend.
@@ -867,6 +868,7 @@ fn run_completion_thread(
             data,
             frame_type: work.metadata.frame_type,
             is_recovery_frame: work.metadata.is_recovery_frame,
+            asks_acknowledgement: work.metadata.asks_acknowledgement,
             pts: work.metadata.pts,
             dts: work.metadata.dts,
             stats,

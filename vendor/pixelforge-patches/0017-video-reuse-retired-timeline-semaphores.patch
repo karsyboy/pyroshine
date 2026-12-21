@@ -28,10 +28,10 @@ chains are alive at once.
  7 files changed, 133 insertions(+), 12 deletions(-)
 
 diff --git a/src/converter/mod.rs b/src/converter/mod.rs
-index aec49d0..b402b5c 100644
+index 83a1748..d2e79d4 100644
 --- a/src/converter/mod.rs
 +++ b/src/converter/mod.rs
-@@ -1089,7 +1089,7 @@ impl Drop for ColorConverter {
+@@ -1140,7 +1140,7 @@ impl Drop for ColorConverter {
              // Not destroyed here: an encode may still be waiting on a point
              // this converter handed out, and that wait outlives the
              // conversion it is waiting for.
@@ -41,10 +41,10 @@ index aec49d0..b402b5c 100644
              // Destroy sampler.
              device.destroy_sampler(self.sampler, None);
 diff --git a/src/encoder/codec.rs b/src/encoder/codec.rs
-index ea6b460..2573fe6 100644
+index b2e0780..964c0f5 100644
 --- a/src/encoder/codec.rs
 +++ b/src/encoder/codec.rs
-@@ -1101,12 +1101,8 @@ impl<C: VideoCodec> Drop for CodecEncoder<C> {
+@@ -1157,12 +1157,8 @@ impl<C: VideoCodec> Drop for CodecEncoder<C> {
  
              common.pipeline.destroy(device);
              // A caller may still wait on points these handed out.
@@ -60,10 +60,10 @@ index ea6b460..2573fe6 100644
              destroy_encoder_resources(
                  device,
 diff --git a/src/encoder/pipeline.rs b/src/encoder/pipeline.rs
-index ebb22d7..9d132a2 100644
+index 3032fab..4f743dd 100644
 --- a/src/encoder/pipeline.rs
 +++ b/src/encoder/pipeline.rs
-@@ -721,8 +721,8 @@ impl EncodePipeline {
+@@ -722,8 +722,8 @@ impl EncodePipeline {
  
      /// The timeline the encodes signal. Retired to the context rather than
      /// destroyed, since a caller may still wait on a point it handed out.
@@ -74,7 +74,7 @@ index ebb22d7..9d132a2 100644
      }
  
      /// Barrier: wait for every in-flight frame to be read back.
-@@ -747,7 +747,7 @@ impl EncodePipeline {
+@@ -748,7 +748,7 @@ impl EncodePipeline {
      }
  
      /// Destroy all slot resources. The timeline semaphore is left for the
@@ -133,7 +133,7 @@ index d597279..379c3e5 100644
      /// `None` when nothing has been submitted yet.
      pub(crate) fn wait(&self) -> Option<(vk::Semaphore, u64)> {
 diff --git a/src/vulkan.rs b/src/vulkan.rs
-index 09ee6b7..edb7cbf 100644
+index ad9bf71..0e6d765 100644
 --- a/src/vulkan.rs
 +++ b/src/vulkan.rs
 @@ -1032,6 +1032,10 @@ struct VideoContextInner {
@@ -147,7 +147,7 @@ index 09ee6b7..edb7cbf 100644
      /// The instance the device was created on, when pixelforge created it.
      /// Dropped after the device: `Drop` destroys the device, and the fields are
      /// dropped after `Drop` runs. `None` for an adopted device, whose instance
-@@ -1047,7 +1051,15 @@ impl Drop for VideoContextInner {
+@@ -1053,7 +1057,15 @@ impl Drop for VideoContextInner {
                  .get_mut()
                  .unwrap_or_else(|poisoned| poisoned.into_inner()),
          );
@@ -163,8 +163,8 @@ index 09ee6b7..edb7cbf 100644
 +        {
              unsafe { self.device.destroy_semaphore(semaphore, None) };
          }
-         // Only tear down the device/instance we created ourselves. An adopted
-@@ -1209,6 +1221,47 @@ impl VideoContext {
+         if self.owns_device {
+@@ -1213,6 +1225,47 @@ impl VideoContext {
              .push(semaphore);
      }
  
@@ -212,7 +212,7 @@ index 09ee6b7..edb7cbf 100644
      pub(crate) fn video_encode_queue_family(&self) -> Option<u32> {
          self.inner.video_encode_queue_family
      }
-@@ -2163,6 +2216,7 @@ impl VideoContext {
+@@ -2167,6 +2220,7 @@ impl VideoContext {
                  owns_device: true,
                  _device_owner: None,
                  retired_semaphores: Default::default(),
@@ -220,7 +220,7 @@ index 09ee6b7..edb7cbf 100644
                  _instance: Some(owner.clone()),
              }),
          })
-@@ -2516,3 +2570,56 @@ mod selection_tests {
+@@ -2520,3 +2574,56 @@ mod selection_tests {
          );
      }
  }

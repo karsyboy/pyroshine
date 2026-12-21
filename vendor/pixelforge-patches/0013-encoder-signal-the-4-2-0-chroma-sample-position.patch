@@ -12,11 +12,11 @@ ColorDescription::chroma_location (ChromaLocation, default Left, so the
 upstream signalling is unchanged), written as H.264/H.265 VUI
 chroma_loc_info and AV1 chroma_sample_position, for 4:2:0 only.
 ---
- src/encoder/av1/session_params.rs  |  7 ++--
- src/encoder/h264/session_params.rs | 16 ++++-----
- src/encoder/h265/session_params.rs | 14 +++++---
- src/encoder/mod.rs                 | 74 ++++++++++++++++++++++++++++++++++++++
- src/lib.rs                         |  8 ++---
+ src/encoder/av1/session_params.rs  |  7 +--
+ src/encoder/h264/session_params.rs | 16 +++----
+ src/encoder/h265/session_params.rs | 14 ++++--
+ src/encoder/mod.rs                 | 74 ++++++++++++++++++++++++++++++
+ src/lib.rs                         |  8 ++--
  5 files changed, 99 insertions(+), 20 deletions(-)
 
 diff --git a/src/encoder/av1/session_params.rs b/src/encoder/av1/session_params.rs
@@ -39,10 +39,10 @@ index 561256b..2be6fe4 100644
                  ash::vk::native::StdVideoAV1ChromaSamplePosition_STD_VIDEO_AV1_CHROMA_SAMPLE_POSITION_UNKNOWN
              },
 diff --git a/src/encoder/h264/session_params.rs b/src/encoder/h264/session_params.rs
-index 9192f62..42bfb0e 100644
+index d01b95f..4f9f2ff 100644
 --- a/src/encoder/h264/session_params.rs
 +++ b/src/encoder/h264/session_params.rs
-@@ -92,12 +92,12 @@ impl H264 {
+@@ -106,12 +106,12 @@ impl H264 {
          vui_flags.set_video_signal_type_present_flag(1);
          vui_flags.set_video_full_range_flag(if desc.full_range { 1 } else { 0 });
          vui_flags.set_color_description_present_flag(1);
@@ -60,9 +60,9 @@ index 9192f62..42bfb0e 100644
 +        vui_flags.set_chroma_loc_info_present_flag(u32::from(chroma_loc_type.is_some()));
          // Avoid HRD with zeroed bitrates (device loss on some drivers).
          vui_flags.set_nal_hrd_parameters_present_flag(0);
-         vui_flags.set_bitstream_restriction_flag(1);
-@@ -116,8 +116,8 @@ impl H264 {
-             time_scale: 0,
+         vui_flags.set_timing_info_present_flag(1);
+@@ -132,8 +132,8 @@ impl H264 {
+             time_scale: config.frame_rate.numerator.max(1).saturating_mul(2),
              max_num_reorder_frames: reorder_delay,
              max_dec_frame_buffering: dpb_frames,
 -            chroma_sample_loc_type_top_field: 0,
@@ -73,10 +73,10 @@ index 9192f62..42bfb0e 100644
              pHrdParameters: ptr::null(),
          };
 diff --git a/src/encoder/h265/session_params.rs b/src/encoder/h265/session_params.rs
-index f9d3a47..ad637ae 100644
+index a6b4611..e259487 100644
 --- a/src/encoder/h265/session_params.rs
 +++ b/src/encoder/h265/session_params.rs
-@@ -123,6 +123,11 @@ impl H265 {
+@@ -128,6 +128,11 @@ impl H265 {
              ),
          };
  
@@ -88,7 +88,7 @@ index f9d3a47..ad637ae 100644
          let vui_flags = ash::vk::native::StdVideoH265SpsVuiFlags {
              _bitfield_align_1: [],
              _bitfield_1: ash::vk::native::StdVideoH265SpsVuiFlags::new_bitfield_1(
-@@ -132,9 +137,8 @@ impl H265 {
+@@ -137,9 +142,8 @@ impl H265 {
                  1,
                  if desc.full_range { 1 } else { 0 },
                  1,
@@ -97,10 +97,10 @@ index f9d3a47..ad637ae 100644
 -                matches!(config.chroma_format, ChromaFormat::Yuv420) as u32,
 +                // chroma_loc_info_present_flag
 +                u32::from(chroma_loc_type.is_some()),
-                 0,
-                 0,
-                 0,
-@@ -160,8 +164,8 @@ impl H265 {
+                 0, // neutral_chroma_indication_flag
+                 0, // field_seq_flag
+                 0, // frame_field_info_present_flag
+@@ -165,8 +169,8 @@ impl H265 {
              colour_primaries: desc.color_primaries,
              transfer_characteristics: desc.transfer_characteristics,
              matrix_coeffs: desc.matrix_coefficients,
@@ -112,10 +112,10 @@ index f9d3a47..ad637ae 100644
              reserved2: 0,
              def_disp_win_left_offset: 0,
 diff --git a/src/encoder/mod.rs b/src/encoder/mod.rs
-index 249ff9b..c9a9eda 100644
+index 67a09cb..ff08b49 100644
 --- a/src/encoder/mod.rs
 +++ b/src/encoder/mod.rs
-@@ -375,6 +375,51 @@ pub struct ColorDescription {
+@@ -381,6 +381,51 @@ pub struct ColorDescription {
      pub matrix_coefficients: u8,
      /// Full range (true) or limited/TV range (false).
      pub full_range: bool,
@@ -167,7 +167,7 @@ index 249ff9b..c9a9eda 100644
  }
  
  impl ColorDescription {
-@@ -394,6 +439,7 @@ impl ColorDescription {
+@@ -401,6 +446,7 @@ impl ColorDescription {
              transfer_characteristics: Self::TRANSFER_BT709,
              matrix_coefficients: Self::MATRIX_BT709,
              full_range: false,
@@ -175,7 +175,7 @@ index 249ff9b..c9a9eda 100644
          }
      }
  
-@@ -410,6 +456,7 @@ impl ColorDescription {
+@@ -417,6 +463,7 @@ impl ColorDescription {
              transfer_characteristics: Self::TRANSFER_SRGB,
              matrix_coefficients: Self::MATRIX_BT709,
              full_range: false,
@@ -183,7 +183,7 @@ index 249ff9b..c9a9eda 100644
          }
      }
  
-@@ -420,6 +467,7 @@ impl ColorDescription {
+@@ -427,6 +474,7 @@ impl ColorDescription {
              transfer_characteristics: Self::TRANSFER_ST2084_PQ,
              matrix_coefficients: Self::MATRIX_BT2020_NCL,
              full_range: false,
@@ -191,7 +191,7 @@ index 249ff9b..c9a9eda 100644
          }
      }
  
-@@ -429,6 +477,12 @@ impl ColorDescription {
+@@ -444,6 +492,12 @@ impl ColorDescription {
          self
      }
  
@@ -203,8 +203,8 @@ index 249ff9b..c9a9eda 100644
 +
      /// Whether this description makes the stream HDR.
      ///
-     /// The PQ (ST 2084) transfer function is what decides it; primaries and
-@@ -1127,6 +1181,26 @@ mod tests {
+     /// The transfer function (PQ or HLG) is what decides it; primaries and
+@@ -1183,6 +1237,26 @@ mod tests {
              assert!(!cd.full_range);
          }
  
@@ -232,10 +232,10 @@ index 249ff9b..c9a9eda 100644
          fn test_srgb() {
              let cd = ColorDescription::srgb();
 diff --git a/src/lib.rs b/src/lib.rs
-index ff49402..76a4e10 100644
+index ca2fd86..46ae30f 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -561,10 +561,10 @@ pub use decoder::{
+@@ -566,10 +566,10 @@ pub use decoder::{
  #[cfg(feature = "dmabuf")]
  pub use encoder::external::{DmaBuf, DmaBufFormat, DmaBufImage, DmaBufModifier, DmaBufPlane};
  pub use encoder::{
@@ -251,5 +251,5 @@ index ff49402..76a4e10 100644
  pub use encoder::{
      Conversion, ConversionPreference, Handoff, InputSlot, RgbSource, Source, SourceImage,
 -- 
-2.53.0
+2.56.1
 

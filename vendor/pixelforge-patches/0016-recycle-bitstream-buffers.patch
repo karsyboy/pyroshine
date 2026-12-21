@@ -1,17 +1,19 @@
 diff --git a/src/encoder/api.rs b/src/encoder/api.rs
-index bc03ad0..e1c3535 100644
+index 254a938..8be5f48 100644
 --- a/src/encoder/api.rs
 +++ b/src/encoder/api.rs
-@@ -8,7 +8,7 @@ use super::frame::{Frame, FrameSource, InputSlot};
+@@ -8,7 +8,9 @@ use super::frame::{Frame, FrameSource, InputSlot};
  use super::input::{FrameInput, FrameSync, SourceOwnership};
  use super::source::{Conversion, Source, plan};
  use super::source_image::SourceImage;
--use super::{Codec, EncodeConfig, EncodeFuture, RateControl, StreamColor};
-+use super::{Codec, EncodeConfig, EncodeFuture, PacketBufferPool, RateControl, StreamColor};
+-use super::{Codec, EncodeConfig, EncodeFuture, FrameRate, RateControl, StreamColor};
++use super::{
++    Codec, EncodeConfig, EncodeFuture, FrameRate, PacketBufferPool, RateControl, StreamColor,
++};
  use crate::converter::ColorConverter;
  use crate::error::{PixelForgeError, Result};
  use crate::sync::TimelinePoint;
-@@ -165,6 +165,14 @@ impl Encoder {
+@@ -175,6 +177,14 @@ impl Encoder {
          self.inner.common().input_image_extent
      }
  
@@ -27,10 +29,10 @@ index bc03ad0..e1c3535 100644
      pub fn conversion(&self) -> Conversion {
          self.conversion
 diff --git a/src/encoder/mod.rs b/src/encoder/mod.rs
-index c9a9eda..2b3a222 100644
+index ff08b49..dbe7917 100644
 --- a/src/encoder/mod.rs
 +++ b/src/encoder/mod.rs
-@@ -765,7 +765,7 @@ impl EncodeConfig {
+@@ -813,7 +813,7 @@ impl EncodeConfig {
  pub use api::Encoder;
  pub use bframes::{BFrameReferences, BFrameSupport, MAX_B_FRAMES};
  pub use frame::{Frame, InputSlot};
@@ -40,7 +42,7 @@ index c9a9eda..2b3a222 100644
  
  pub use source_image::{Handoff, SourceImage};
 diff --git a/src/encoder/pipeline.rs b/src/encoder/pipeline.rs
-index 0123d6a..ebb22d7 100644
+index 41560c5..3032fab 100644
 --- a/src/encoder/pipeline.rs
 +++ b/src/encoder/pipeline.rs
 @@ -34,7 +34,7 @@
@@ -101,7 +103,7 @@ index 0123d6a..ebb22d7 100644
  /// A handle to one packet of the stream.
  ///
  /// Returned by `Encoder::submit`, one per submitted frame. Awaiting it yields
-@@ -315,6 +357,8 @@ pub(crate) struct EncodePipeline {
+@@ -316,6 +358,8 @@ pub(crate) struct EncodePipeline {
  
      /// The free slots, shared with the completion thread.
      free_slots: Arc<FreeSlots>,
@@ -110,7 +112,7 @@ index 0123d6a..ebb22d7 100644
      /// The senders of the futures no packet was assigned to yet, oldest first.
      senders: VecDeque<oneshot::Sender<Result<EncodedPacket>>>,
      /// Sends submitted work to the completion thread. Dropped on shutdown to end
-@@ -430,6 +474,7 @@ impl EncodePipeline {
+@@ -431,6 +475,7 @@ impl EncodePipeline {
          }
  
          let free_slots = Arc::new(FreeSlots::new(slots.len()));
@@ -118,7 +120,7 @@ index 0123d6a..ebb22d7 100644
          let (work_tx, work_rx) = std::sync::mpsc::channel::<WorkItem>();
  
          // The completion thread only needs a handle to the device; the Vulkan
-@@ -437,10 +482,11 @@ impl EncodePipeline {
+@@ -438,10 +483,11 @@ impl EncodePipeline {
          // for fence waits, query reads and host-coherent buffer reads.
          let thread_device = device.clone();
          let thread_free = free_slots.clone();
@@ -131,7 +133,7 @@ index 0123d6a..ebb22d7 100644
              })
              .map_err(|source| PixelForgeError::Io {
                  what: "spawning the readback thread",
-@@ -452,12 +498,18 @@ impl EncodePipeline {
+@@ -453,12 +499,18 @@ impl EncodePipeline {
              current_slot: 0,
              timeline: TimelineChain::new(context)?,
              free_slots,
@@ -150,7 +152,7 @@ index 0123d6a..ebb22d7 100644
      /// The slot of the frame being encoded, see [`Self::begin_encode`].
      pub(crate) fn current(&self) -> &EncodeSlot {
          &self.slots[self.current_slot]
-@@ -740,6 +792,7 @@ fn run_completion_thread(
+@@ -741,6 +793,7 @@ fn run_completion_thread(
      device: ash::Device,
      work_rx: Receiver<WorkItem>,
      free_slots: Arc<FreeSlots>,
@@ -158,7 +160,7 @@ index 0123d6a..ebb22d7 100644
  ) {
      // The bitstream of the encodes that go in front of the next packet.
      let mut carried: Option<Result<Vec<u8>>> = None;
-@@ -753,7 +806,10 @@ fn run_completion_thread(
+@@ -754,7 +807,10 @@ fn run_completion_thread(
          };
          // Start the packet from any codec header, then read the encoded bitstream
          // straight onto it — a single copy out of the mapped buffer.
@@ -170,7 +172,7 @@ index 0123d6a..ebb22d7 100644
          let mut result = Ok(());
          if matches!(deliver, Deliver::Packet(_)) {
              match carried.take() {
-@@ -824,3 +880,32 @@ fn run_completion_thread(
+@@ -826,3 +882,32 @@ fn run_completion_thread(
          free_slots.put_back(work.slot_index);
      }
  }
@@ -204,10 +206,10 @@ index 0123d6a..ebb22d7 100644
 +    }
 +}
 diff --git a/src/lib.rs b/src/lib.rs
-index 76a4e10..75c9379 100644
+index 46ae30f..ac57f63 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -564,7 +564,7 @@ pub use encoder::{
+@@ -569,7 +569,7 @@ pub use encoder::{
      BFrameReferences, BFrameSupport, BitDepth, ChromaFormat, ChromaLocation, Codec,
      ColorDescription, Dimensions, EncodeConfig, EncodeContentHint, EncodeFuture, EncodeUsageHint,
      EncodedPacket, Encoder, EncoderCapabilities, EncoderTuningMode, Frame, FrameRate, FrameType,

@@ -16,6 +16,7 @@ use ash::vk;
 use ash::vk::TaggedStructure;
 
 use crate::converter::RgbFormat;
+use crate::encoder::FrameRate;
 use crate::encoder::bframes::check_support as check_b_frame_support;
 use crate::encoder::gop::{GopFrameType, GopPlanner, GopPosition};
 use crate::encoder::input::{FrameInput, FrameSync, SourceOwnership};
@@ -23,6 +24,7 @@ use crate::encoder::pipeline::{
     Delivery, EncodeFuture, EncodePipeline, PipelineConfig, SlotPacketMetadata,
 };
 use crate::encoder::profile::EncodeProfile;
+use crate::encoder::references::{ACKNOWLEDGED_SLOTS, Acknowledgements};
 use crate::encoder::resources::{
     EncoderTeardown, UploadParams, allocate_session_memory, create_command_resources,
     create_dpb_images, destroy_encoder_resources, end_timestamp, get_video_format,
@@ -51,6 +53,10 @@ pub(crate) const MAX_DPB_SLOTS: usize = 16;
 pub(crate) struct EncoderCommon {
     pub context: VideoContext,
     pub config: EncodeConfig,
+    /// The frame rate the session was made with, which the stream headers
+    /// and the level go by. `config.frame_rate` is what the bitrate
+    /// controller budgets for, which `Encoder::set_frame_rate` changes.
+    pub header_frame_rate: FrameRate,
 
     pub video_queue_fn: ash::khr::video_queue::Device,
     pub video_encode_fn: ash::khr::video_encode_queue::Device,
@@ -472,8 +478,8 @@ impl EncoderCommon {
         vk::VideoEncodeRateControlLayerInfoKHR::default()
             .average_bitrate(u64::from(state.average_bitrate))
             .max_bitrate(u64::from(state.max_bitrate))
-            .frame_rate_numerator(self.config.frame_rate.numerator)
-            .frame_rate_denominator(self.config.frame_rate.denominator)
+            .frame_rate_numerator(state.frame_rate.numerator)
+            .frame_rate_denominator(state.frame_rate.denominator)
     }
 
     /// The rate control info for `state`, with its `layers`.
@@ -487,8 +493,14 @@ impl EncoderCommon {
             return info;
         }
         info.layers(layers)
-            .virtual_buffer_size_in_ms(self.config.virtual_buffer_size_ms)
-            .initial_virtual_buffer_size_in_ms(self.config.initial_virtual_buffer_size_ms)
+            .virtual_buffer_size_in_ms(state.virtual_buffer_size_ms)
+            // Vulkan wants it at most the buffer, which `Encoder::set_frame_rate`
+            // can make smaller.
+            .initial_virtual_buffer_size_in_ms(
+                self.config
+                    .initial_virtual_buffer_size_ms
+                    .min(state.virtual_buffer_size_ms),
+            )
     }
 
     /// The `ash` device handle.
@@ -539,6 +551,9 @@ pub(crate) struct HiddenFrame {
     pub frame_type: FrameType,
     /// The packet that shows the frame.
     pub show_packet: Vec<u8>,
+    /// Whether the client is asked to acknowledge the frame, which it does
+    /// once the packet that shows it is decoded.
+    pub asks_acknowledgement: bool,
     /// When the frame was submitted, for the packet's latency.
     pub submitted: std::time::Instant,
 }
@@ -639,29 +654,36 @@ pub(crate) struct RateControlPlan {
     /// QP/q-index: the configured quantizer for CQP, otherwise the
     /// codec's default starting point for the bitrate controller.
     pub qp: u32,
+    /// The frame rate the controller budgets each frame for.
+    pub frame_rate: FrameRate,
+    /// The size of the controller's leaky bucket.
+    pub virtual_buffer_size_ms: u32,
 }
 
 impl RateControlPlan {
     pub fn new(config: &EncodeConfig, controller_default_qp: u32) -> Self {
-        match config.rate_control {
-            RateControl::Cqp { qp } => Self {
-                mode: vk::VideoEncodeRateControlModeFlagsKHR::DISABLED,
-                average_bitrate: 0,
-                max_bitrate: 0,
-                qp,
-            },
-            RateControl::Cbr { bitrate } => Self {
-                mode: vk::VideoEncodeRateControlModeFlagsKHR::CBR,
-                average_bitrate: bitrate,
-                max_bitrate: bitrate,
-                qp: controller_default_qp,
-            },
-            RateControl::Vbr { target, max } => Self {
-                mode: vk::VideoEncodeRateControlModeFlagsKHR::VBR,
-                average_bitrate: target,
-                max_bitrate: max,
-                qp: controller_default_qp,
-            },
+        let (mode, average_bitrate, max_bitrate, qp) = match config.rate_control {
+            RateControl::Cqp { qp } => (vk::VideoEncodeRateControlModeFlagsKHR::DISABLED, 0, 0, qp),
+            RateControl::Cbr { bitrate } => (
+                vk::VideoEncodeRateControlModeFlagsKHR::CBR,
+                bitrate,
+                bitrate,
+                controller_default_qp,
+            ),
+            RateControl::Vbr { target, max } => (
+                vk::VideoEncodeRateControlModeFlagsKHR::VBR,
+                target,
+                max,
+                controller_default_qp,
+            ),
+        };
+        Self {
+            mode,
+            average_bitrate,
+            max_bitrate,
+            qp,
+            frame_rate: config.frame_rate,
+            virtual_buffer_size_ms: config.virtual_buffer_size_ms,
         }
     }
 
@@ -693,6 +715,8 @@ impl RateControlPlan {
             mode: self.mode,
             average_bitrate: self.average_bitrate,
             max_bitrate: self.max_bitrate,
+            frame_rate: self.frame_rate,
+            virtual_buffer_size_ms: self.virtual_buffer_size_ms,
         }
     }
 }
@@ -705,6 +729,8 @@ pub(crate) struct RateControlState {
     pub mode: vk::VideoEncodeRateControlModeFlagsKHR,
     pub average_bitrate: u32,
     pub max_bitrate: u32,
+    pub frame_rate: FrameRate,
+    pub virtual_buffer_size_ms: u32,
 }
 
 /// What a constant quantizer is raised by for the B-frame `plan`.
@@ -777,6 +803,15 @@ pub(crate) trait VideoCodec: Sized + Send {
         common: &mut EncoderCommon,
         first_lost_display_order: u64,
     ) -> bool;
+
+    /// Whether the reference frame of `level` encoded next becomes the
+    /// candidate for an acknowledgement (see
+    /// [`ReferenceSet::takes_candidate`](crate::encoder::references::ReferenceSet::takes_candidate)).
+    fn takes_candidate(&self, level: u8, is_idr: bool) -> bool;
+
+    /// The client decoded the frame shown at `display_order` (see
+    /// [`ReferenceSet::acknowledge`](crate::encoder::references::ReferenceSet::acknowledge)).
+    fn acknowledge_reference(&mut self, display_order: u64);
 
     /// Build the codec parameter sets and create Vulkan session parameters.
     /// Used at init and by `set_color`.
@@ -950,6 +985,7 @@ impl<C: VideoCodec> CodecEncoder<C> {
                 data: hidden.show_packet,
                 frame_type: hidden.frame_type,
                 is_recovery_frame: false,
+                asks_acknowledgement: hidden.asks_acknowledgement,
                 pts: hidden.display_order,
                 dts: hidden.display_order as i64,
                 stats: EncodedPacketStats {
@@ -980,9 +1016,15 @@ impl<C: VideoCodec> CodecEncoder<C> {
         let is_recovery_frame = !plan.hidden
             && std::mem::take(&mut self.common.recovery_pending)
             && plan.frame_type() != FrameType::Idr;
+        // Decided after `begin_picture`, which can let a candidate go.
+        let asks_acknowledgement = plan.is_reference()
+            && self
+                .codec
+                .takes_candidate(plan.pyramid_level(), plan.is_idr());
         self.common.set_pending_metadata(SlotPacketMetadata {
             frame_type: plan.frame_type(),
             is_recovery_frame,
+            asks_acknowledgement: asks_acknowledgement && !plan.hidden,
             pts: plan.display_order,
             // With hidden frames the packets are in display order.
             dts: if C::HIDDEN_FRAMES {
@@ -1003,6 +1045,7 @@ impl<C: VideoCodec> CodecEncoder<C> {
                 display_order: plan.display_order,
                 frame_type: plan.frame_type(),
                 show_packet: self.codec.show_packet(plan, dpb_slot),
+                asks_acknowledgement,
                 submitted,
             });
         }
@@ -1055,6 +1098,12 @@ impl<C: VideoCodec> CodecEncoder<C> {
         false
     }
 
+    /// The client decoded the frame shown at `display_order`, which asked
+    /// for an acknowledgement. See [`crate::Encoder::acknowledge_reference`].
+    pub fn acknowledge_reference(&mut self, display_order: u64) {
+        self.codec.acknowledge_reference(display_order);
+    }
+
     /// Rebuild session parameters with a new stream colour; the next frame is
     /// an IDR/key frame carrying the updated header.
     pub fn set_color(&mut self, color: StreamColor) -> Result<()> {
@@ -1083,6 +1132,13 @@ impl<C: VideoCodec> CodecEncoder<C> {
     /// checked. The frames that wait for their group are among them.
     pub fn set_rate_control(&mut self, rate_control: RateControl) {
         self.common.config.rate_control = rate_control;
+    }
+
+    /// Budget the frames from now on for `frame_rate`, with a leaky bucket of
+    /// `virtual_buffer_size_ms`, which the caller checked.
+    pub fn set_frame_rate(&mut self, frame_rate: FrameRate, virtual_buffer_size_ms: u32) {
+        self.common.config.frame_rate = frame_rate;
+        self.common.config.virtual_buffer_size_ms = virtual_buffer_size_ms;
     }
 }
 
@@ -1138,6 +1194,9 @@ pub(crate) struct CommonInitRequest<'a> {
     pub caps: &'a DeviceVideoCaps,
     /// Upper bound on the reference window the codec's syntax allows.
     pub max_reference_window: usize,
+    /// How many frames back the codec's counters can refer, for the anchor
+    /// of [`EncodeConfig::with_acknowledged_references`].
+    pub max_reference_age: u64,
     /// The most pictures, the current one included, that the DPB of a stream
     /// of the given aligned coded extent may hold, from the codec's level
     /// limits. `None` when the codec's syntax is the only limit.
@@ -1169,6 +1228,9 @@ pub(crate) struct CommonInit {
     /// session was made with. More than `active_reference_count` only with
     /// B-frames, which use a reference on each side.
     pub session_active_references: u32,
+    /// The limits for the references held for acknowledgements, or `None`
+    /// when none are held.
+    pub acknowledgements: Option<Acknowledgements>,
 }
 
 /// The device-capability fields the generic init needs, resolved once by the
@@ -1431,12 +1493,23 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
     let level_dpb_limit = req
         .max_dpb_pictures
         .map_or(usize::MAX, |limit| limit(aligned_width, aligned_height));
+    if config.acknowledged_references && config.b_frames > 0 {
+        return Err(PixelForgeError::InvalidInput(
+            "acknowledged references do not work with B-frames".to_string(),
+        ));
+    }
+    // The candidate and the anchor are held on top of the window.
+    let acknowledged_slots = if config.acknowledged_references {
+        ACKNOWLEDGED_SLOTS
+    } else {
+        0
+    };
     let window_limit = req
         .max_reference_window
         .min(max_dpb_slots_supported - 1)
         .min(level_dpb_limit.saturating_sub(1))
         .min(MAX_DPB_SLOTS - 1)
-        .saturating_sub(b_reference_count)
+        .saturating_sub(b_reference_count + acknowledged_slots)
         .max(1);
     let mut reference_window = (config.max_reference_frames as usize).clamp(1, window_limit);
     // A B-frame predicts from a reference on each side, so both have to stay.
@@ -1479,7 +1552,18 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
     // The window, the B-frame references, and a slot for the reconstructed
     // frame. A B-frame that is not a reference takes that slot too and
     // leaves it free again.
-    let dpb_slot_count = reference_window + b_reference_count + 1;
+    let dpb_slot_count = reference_window + b_reference_count + acknowledged_slots + 1;
+    if acknowledged_slots > 0
+        && dpb_slot_count
+            > max_dpb_slots_supported
+                .min(MAX_DPB_SLOTS)
+                .min(level_dpb_limit)
+    {
+        return Err(PixelForgeError::NoSuitableDevice(format!(
+            "acknowledged references need {dpb_slot_count} DPB slots, and the device allows \
+             {max_dpb_slots_supported}"
+        )));
+    }
     tracing::debug!(
         "Reference window {reference_window}, {max_active_reference_pictures} used per frame \
          (device: {max_dpb_slots_supported} DPB slots, {max_active_supported} active, \
@@ -1582,6 +1666,7 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
     let common = EncoderCommon {
         context: context.clone(),
         config: config.clone(),
+        header_frame_rate: config.frame_rate,
         video_queue_fn,
         video_encode_fn,
         session,
@@ -1624,6 +1709,12 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
         reference_window: reference_window as u32,
         active_reference_count: max_active_reference_pictures as u32,
         session_active_references: session_active_references as u32,
+        acknowledgements: config.acknowledged_references.then(|| {
+            Acknowledgements::new(
+                config.frame_rate.numerator as f64 / config.frame_rate.denominator.max(1) as f64,
+                req.max_reference_age,
+            )
+        }),
     })
 }
 

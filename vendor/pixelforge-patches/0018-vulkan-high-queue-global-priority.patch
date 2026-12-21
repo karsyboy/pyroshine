@@ -15,10 +15,10 @@ creation rejects HIGH, and log the granted priority.
  1 file changed, 78 insertions(+), 4 deletions(-)
 
 diff --git a/src/vulkan.rs b/src/vulkan.rs
-index 09ee6b7..d8367cf 100644
+index 0e6d765..750f5a2 100644
 --- a/src/vulkan.rs
 +++ b/src/vulkan.rs
-@@ -1858,7 +1858,25 @@ impl VideoContext {
+@@ -1915,7 +1915,25 @@ impl VideoContext {
              unique_families.push(graphics_queue_family);
          }
  
@@ -45,7 +45,7 @@ index 09ee6b7..d8367cf 100644
              .iter()
              .map(|&family| {
                  vk::DeviceQueueCreateInfo::default()
-@@ -1867,6 +1885,24 @@ impl VideoContext {
+@@ -1924,6 +1942,24 @@ impl VideoContext {
              })
              .collect();
  
@@ -70,7 +70,7 @@ index 09ee6b7..d8367cf 100644
          // Required device extensions; the video queue extension only with a
          // video queue (a compute-only context must not require it).
          let mut extension_names = vec![
-@@ -2043,6 +2079,11 @@ impl VideoContext {
+@@ -2100,6 +2136,11 @@ impl VideoContext {
              // Add the 2-plane 444 formats extension.
              push_ext(ash::ext::ycbcr_2plane_444_formats::NAME.as_ptr());
          }
@@ -82,7 +82,7 @@ index 09ee6b7..d8367cf 100644
  
          // Enable AV1 video encode feature only if AV1 is supported.
          // Only include AV1 features in the pNext chain when AV1 is actually supported,
-@@ -2057,8 +2098,13 @@ impl VideoContext {
+@@ -2114,8 +2155,13 @@ impl VideoContext {
              debug!("  - {}", ext_name.to_string_lossy());
          }
  
@@ -97,7 +97,7 @@ index 09ee6b7..d8367cf 100644
              .enabled_extension_names(&extension_names)
              .push(&mut sync2_features)
              .push(&mut timeline_features);
-@@ -2099,8 +2145,36 @@ impl VideoContext {
+@@ -2156,8 +2202,36 @@ impl VideoContext {
              device_create_info = device_create_info.push(&mut ycbcr_2plane_444_features);
          }
  

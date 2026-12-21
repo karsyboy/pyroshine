@@ -4,7 +4,7 @@ use super::H265;
 
 use crate::encoder::codec::EncoderCommon;
 use crate::encoder::resources::get_encoded_session_params;
-use crate::encoder::{BitDepth, ChromaFormat, ColorDescription};
+use crate::encoder::{BitDepth, ChromaFormat, ColorDescription, EncodeConfig};
 use crate::error::{PixelForgeError, Result};
 use ash::vk;
 use ash::vk::TaggedStructure;
@@ -17,7 +17,12 @@ impl H265 {
         common: &EncoderCommon,
         desc: &ColorDescription,
     ) -> Result<vk::VideoSessionParametersKHR> {
-        let config = &common.config;
+        // The headers keep the frame rate the session was made with, also
+        // after `Encoder::set_frame_rate`.
+        let config = &EncodeConfig {
+            frame_rate: common.header_frame_rate,
+            ..common.config.clone()
+        };
 
         let ctb_log2_size_y: u8 = 5;
         // 16x16. An 8x8 minimum makes streams 3% to 18% smaller, but on NVIDIA
@@ -139,17 +144,17 @@ impl H265 {
                 1,
                 // chroma_loc_info_present_flag
                 u32::from(chroma_loc_type.is_some()),
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
+                0, // neutral_chroma_indication_flag
+                0, // field_seq_flag
+                0, // frame_field_info_present_flag
+                0, // default_display_window_flag
+                1, // vui_timing_info_present_flag
+                0, // vui_poc_proportional_to_timing_flag
+                0, // vui_hrd_parameters_present_flag
+                0, // bitstream_restriction_flag
+                0, // tiles_fixed_structure_flag
+                0, // motion_vectors_over_pic_boundaries_flag
+                0, // restricted_ref_pic_lists_flag
             ),
             __bindgen_padding_0: 0,
         };
@@ -172,8 +177,8 @@ impl H265 {
             def_disp_win_right_offset: 0,
             def_disp_win_top_offset: 0,
             def_disp_win_bottom_offset: 0,
-            vui_num_units_in_tick: 0,
-            vui_time_scale: 0,
+            vui_num_units_in_tick: config.frame_rate.denominator.max(1),
+            vui_time_scale: config.frame_rate.numerator.max(1),
             vui_num_ticks_poc_diff_one_minus1: 0,
             min_spatial_segmentation_idc: 0,
             reserved3: 0,
@@ -214,7 +219,16 @@ impl H265 {
             sps_seq_parameter_set_id: 0,
             bit_depth_luma_minus8: bit_depth_minus8,
             bit_depth_chroma_minus8: bit_depth_minus8,
-            log2_max_pic_order_cnt_lsb_minus4: 4,
+            // A decoder that lost frames finds the POC of the next frame
+            // from the last one it has, which works across fewer than
+            // `MaxPicOrderCntLsb / 2` POC values: 64 frames with 8 bits. With
+            // acknowledged references a recovery can follow a longer loss, so
+            // the POC has 16 bits then.
+            log2_max_pic_order_cnt_lsb_minus4: if self.references.holds_acknowledged() {
+                12
+            } else {
+                4
+            },
             log2_min_luma_coding_block_size_minus3: min_cb_log2_size_y - 3,
             log2_diff_max_min_luma_coding_block_size: ctb_log2_size_y - min_cb_log2_size_y,
             log2_min_luma_transform_block_size_minus2: log2_min_transform_block_size - 2,
@@ -261,7 +275,12 @@ impl H265 {
 
         let vps_flags = ash::vk::native::StdVideoH265VpsFlags {
             _bitfield_align_1: [],
-            _bitfield_1: ash::vk::native::StdVideoH265VpsFlags::new_bitfield_1(1, 1, 0, 0),
+            _bitfield_1: ash::vk::native::StdVideoH265VpsFlags::new_bitfield_1(
+                1, // vps_temporal_id_nesting_flag
+                1, // vps_sub_layer_ordering_info_present_flag
+                1, // vps_timing_info_present_flag
+                0, // vps_poc_proportional_to_timing_flag
+            ),
             __bindgen_padding_0: [0; 3],
         };
 
@@ -271,8 +290,8 @@ impl H265 {
             vps_max_sub_layers_minus1: 0,
             reserved1: 0,
             reserved2: 0,
-            vps_num_units_in_tick: 0,
-            vps_time_scale: 0,
+            vps_num_units_in_tick: config.frame_rate.denominator.max(1),
+            vps_time_scale: config.frame_rate.numerator.max(1),
             vps_num_ticks_poc_diff_one_minus1: 0,
             reserved3: 0,
             pDecPicBufMgr: dec_pic_buf_mgr_boxed.as_ref(),

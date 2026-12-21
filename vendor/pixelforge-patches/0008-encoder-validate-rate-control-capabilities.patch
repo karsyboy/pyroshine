@@ -11,8 +11,8 @@ requirements that drivers do not report: ANV's Gen12 encoder offers only
 disabled rate control, and NVIDIA limits H.264/HEVC to 120 Mbps on an
 RTX 3080.
 ---
- src/encoder/capabilities.rs | 83 ++++++++++++++++++++++++++++++++++++++++++++-
- src/encoder/codec.rs        | 29 ++++++++++++++++
+ src/encoder/capabilities.rs | 83 ++++++++++++++++++++++++++++++++++++-
+ src/encoder/codec.rs        | 29 +++++++++++++
  2 files changed, 111 insertions(+), 1 deletion(-)
 
 diff --git a/src/encoder/capabilities.rs b/src/encoder/capabilities.rs
@@ -137,10 +137,10 @@ index d0cecd6..6a4ed46 100644
      fn coded_and_allocated_extents_are_distinct() {
          let limits = caps((1, 1), (1, 1), 8192);
 diff --git a/src/encoder/codec.rs b/src/encoder/codec.rs
-index 073313b..78d2645 100644
+index 1c62b1a..2367362 100644
 --- a/src/encoder/codec.rs
 +++ b/src/encoder/codec.rs
-@@ -1185,6 +1185,10 @@ pub(crate) struct DeviceVideoCaps {
+@@ -1247,6 +1247,10 @@ pub(crate) struct DeviceVideoCaps {
      /// AV1's coded picture grid; set by the AV1 encoder, which chains the
      /// AV1 capability struct.
      pub av1_coded_picture_alignment: Option<vk::Extent2D>,
@@ -151,7 +151,7 @@ index 073313b..78d2645 100644
  }
  
  /// Check `config.quality_level` against the device's
-@@ -1241,6 +1245,7 @@ pub(crate) fn query_video_caps(
+@@ -1303,6 +1307,7 @@ pub(crate) fn query_video_caps(
              result
          )));
      }
@@ -159,7 +159,7 @@ index 073313b..78d2645 100644
      Ok(DeviceVideoCaps {
          picture_access_granularity: capabilities.picture_access_granularity,
          min_coded_extent: capabilities.min_coded_extent,
-@@ -1251,9 +1256,32 @@ pub(crate) fn query_video_caps(
+@@ -1313,9 +1318,32 @@ pub(crate) fn query_video_caps(
          flags: capabilities.flags,
          std_header_version: capabilities.std_header_version,
          av1_coded_picture_alignment: None,
@@ -192,7 +192,7 @@ index 073313b..78d2645 100644
  /// Width of the encoder input images for a coded width.
  ///
  /// Pyroshine local change: input images are 64 texels wide-aligned (within
-@@ -1303,6 +1331,7 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
+@@ -1365,6 +1393,7 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
      // Align the coded extent to lcm(codec block size, device granularity), then
      // clamp up to the device minimum and re-align.
      let public_caps = super::EncoderCapabilities::from_caps(capabilities);
@@ -201,5 +201,5 @@ index 073313b..78d2645 100644
      let input_image_extent = public_caps.input_image_extent(config.codec, width, height)?;
      let aligned_width = coded_extent.width;
 -- 
-2.53.0
+2.56.1
 

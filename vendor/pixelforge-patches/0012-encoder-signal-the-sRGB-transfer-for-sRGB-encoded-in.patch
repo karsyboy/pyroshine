@@ -28,10 +28,10 @@ index 7ca8e2d..561256b 100644
              _ => ash::vk::native::StdVideoAV1TransferCharacteristics_STD_VIDEO_AV1_TRANSFER_CHARACTERISTICS_BT_709,
          };
 diff --git a/src/encoder/mod.rs b/src/encoder/mod.rs
-index 5efcea6..249ff9b 100644
+index 6b12048..67a09cb 100644
 --- a/src/encoder/mod.rs
 +++ b/src/encoder/mod.rs
-@@ -369,7 +369,7 @@ impl StreamColor {
+@@ -375,7 +375,7 @@ impl StreamColor {
  pub struct ColorDescription {
      /// Color primaries (1=BT.709, 9=BT.2020).
      pub color_primaries: u8,
@@ -40,15 +40,15 @@ index 5efcea6..249ff9b 100644
      pub transfer_characteristics: u8,
      /// Matrix coefficients (1=BT.709, 9=BT.2020 NCL).
      pub matrix_coefficients: u8,
-@@ -382,6 +382,7 @@ impl ColorDescription {
+@@ -388,6 +388,7 @@ impl ColorDescription {
      const PRIMARIES_BT709: u8 = 1;
      const PRIMARIES_BT2020: u8 = 9;
      const TRANSFER_BT709: u8 = 1;
 +    const TRANSFER_SRGB: u8 = 13;
      const TRANSFER_ST2084_PQ: u8 = 16;
+     const TRANSFER_ARIB_STD_B67: u8 = 18;
      const MATRIX_BT709: u8 = 1;
-     const MATRIX_BT2020_NCL: u8 = 9;
-@@ -396,6 +397,22 @@ impl ColorDescription {
+@@ -403,6 +404,22 @@ impl ColorDescription {
          }
      }
  
@@ -71,7 +71,7 @@ index 5efcea6..249ff9b 100644
      /// BT.2020 with PQ transfer function (HDR10).
      pub fn bt2020_pq() -> Self {
          Self {
-@@ -1110,6 +1127,16 @@ mod tests {
+@@ -1166,6 +1183,16 @@ mod tests {
              assert!(!cd.full_range);
          }
  
@@ -89,5 +89,5 @@ index 5efcea6..249ff9b 100644
          fn test_bt2020_pq() {
              let cd = ColorDescription::bt2020_pq();
 -- 
-2.53.0
+2.56.1
 

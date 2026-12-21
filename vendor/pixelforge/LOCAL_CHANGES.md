@@ -1,7 +1,7 @@
 # Local Pixelforge patches
 
 Base: https://github.com/hgaiser/pixelforge, the revision recorded in
-`../pixelforge-patches/UPSTREAM` (v0.15.0, `3483eee6cc6824e687ba77f152261f4d95e5e23d`).
+`../pixelforge-patches/UPSTREAM` (v0.16.0, `77a8dc0c69168e3da61175b557c1e592a9f8e6e8`).
 The crate files Pyroshine builds (`Cargo.toml`, `src/`, `shader/`, license, README,
 changelog) are copied with their BSD-2-Clause license, with `benches/` and `tests/`
 so the crate builds and tests on its own: the manifest names a bench target and
@@ -81,6 +81,20 @@ library in `../pyrowave`. Patches 0004 and 0007 sit beside the builder's new
 `device_owner` and `required_pyrowave` fields, so a selected device may also be
 compute-only for PyroWave; patch 0006 now changes the encoder's `input_plan`, which
 moved within `src/encoder/external.rs`.
+
+Upstream v0.16.0 writes H.264/H.265 VUI (and H.265 VPS) timing info from
+`EncodeConfig::frame_rate`, changes a running encoder's frame rate
+(`Encoder::set_frame_rate`), adds opt-in acknowledged references
+(`EncodeConfig::with_acknowledged_references`, Moonlight's LTR frames; Pyroshine
+does not enable them), limits H.264 marking operations per slice header, adds HLG
+output and RGB-source scaling in its colour converter, drops the encoder's
+converter before its images and waits for the device to go idle before a context
+destroys a device it created. Patch 0010's `set_bitrate` sits beside the new
+`set_frame_rate` and `frame_rate`; patch 0013 keeps upstream's new
+`vui_timing_info_present_flag` in the H.265 VUI flag list and still replaces its
+fixed left-sited chroma location; patch 0016's `PacketBufferPool` import joins
+`FrameRate`. Patch 0003's changes to `codec.rs` and the H.264/H.265 `init.rs`
+merged with upstream's acknowledged-reference changes without edits.
 
 Pyroshine converts frames itself and submits them with
 `Encoder::submit(Frame::input(slot))` from a YUV `Source`, so none of upstream's

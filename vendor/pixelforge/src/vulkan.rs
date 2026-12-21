@@ -1045,6 +1045,12 @@ struct VideoContextInner {
 
 impl Drop for VideoContextInner {
     fn drop(&mut self) {
+        // Wait for all queues to finish before destroying retired semaphores
+        // and the device we created. An adopted device is owned by the caller
+        // and outlives this context.
+        if self.owns_device {
+            let _ = unsafe { self.device.device_wait_idle() };
+        }
         // Ours whoever owns the device, and gone before the device can be.
         let retired = std::mem::take(
             self.retired_semaphores
@@ -1062,8 +1068,6 @@ impl Drop for VideoContextInner {
         {
             unsafe { self.device.destroy_semaphore(semaphore, None) };
         }
-        // Only tear down the device/instance we created ourselves. An adopted
-        // device is owned by the caller and outlives this context.
         if self.owns_device {
             unsafe {
                 self.device.destroy_device(None);

@@ -3,8 +3,9 @@
 use super::{H264, level};
 
 use crate::encoder::codec::EncoderCommon;
+use crate::encoder::references::ACKNOWLEDGED_SLOTS;
 use crate::encoder::resources::get_encoded_session_params;
-use crate::encoder::{BitDepth, ChromaFormat, ColorDescription};
+use crate::encoder::{BitDepth, ChromaFormat, ColorDescription, EncodeConfig};
 use crate::error::{PixelForgeError, Result};
 use ash::vk;
 use ash::vk::TaggedStructure;
@@ -21,7 +22,12 @@ impl H264 {
         common: &EncoderCommon,
         desc: &ColorDescription,
     ) -> Result<vk::VideoSessionParametersKHR> {
-        let config = &common.config;
+        // The headers keep the frame rate the session was made with, also
+        // after `Encoder::set_frame_rate`.
+        let config = &EncodeConfig {
+            frame_rate: common.header_frame_rate,
+            ..common.config.clone()
+        };
         let width = config.dimensions.width;
         let height = config.dimensions.height;
 
@@ -72,7 +78,15 @@ impl H264 {
         let max_active = self.active_reference_count() as u8;
         // The decoder's sliding window holds as many frames as the encoder
         // keeps, so older ones survive for reference frame invalidation.
-        let window = self.reference_window() as u8 + common.gop.b_reference_count() as u8;
+        // The candidate and the anchor of acknowledged references are held
+        // on top of the window.
+        let acknowledged = if self.references.holds_acknowledged() {
+            ACKNOWLEDGED_SLOTS as u8
+        } else {
+            0
+        };
+        let window =
+            self.reference_window() as u8 + common.gop.b_reference_count() as u8 + acknowledged;
         // With B-frames a decoder has to hold frames back to show them in
         // order, and the POC no longer follows from the decode order.
         let reorder_delay = common.gop.reorder_delay() as u8;
@@ -100,6 +114,7 @@ impl H264 {
         vui_flags.set_chroma_loc_info_present_flag(u32::from(chroma_loc_type.is_some()));
         // Avoid HRD with zeroed bitrates (device loss on some drivers).
         vui_flags.set_nal_hrd_parameters_present_flag(0);
+        vui_flags.set_timing_info_present_flag(1);
         vui_flags.set_bitstream_restriction_flag(1);
 
         let vui = ash::vk::native::StdVideoH264SequenceParameterSetVui {
@@ -112,8 +127,9 @@ impl H264 {
             colour_primaries: desc.color_primaries,
             transfer_characteristics: desc.transfer_characteristics,
             matrix_coefficients: desc.matrix_coefficients,
-            num_units_in_tick: 0,
-            time_scale: 0,
+            // H.264 §E.2.1: frame rate = time_scale / (2 * num_units_in_tick).
+            num_units_in_tick: config.frame_rate.denominator.max(1),
+            time_scale: config.frame_rate.numerator.max(1).saturating_mul(2),
             max_num_reorder_frames: reorder_delay,
             max_dec_frame_buffering: dpb_frames,
             chroma_sample_loc_type_top_field: chroma_loc_type.unwrap_or(0),
@@ -130,7 +146,7 @@ impl H264 {
             seq_parameter_set_id: 0,
             bit_depth_luma_minus8,
             bit_depth_chroma_minus8,
-            log2_max_frame_num_minus4: 4,
+            log2_max_frame_num_minus4: (self.log2_max_frame_num() - 4) as u8,
             pic_order_cnt_type,
             offset_for_non_ref_pic: 0,
             offset_for_top_to_bottom_field: 0,
