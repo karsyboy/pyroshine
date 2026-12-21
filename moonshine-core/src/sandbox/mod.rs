@@ -70,13 +70,57 @@ const INIT_ARG: &str = "__moonshine-sandbox-init";
 /// The argument that makes the Pyroshine binary run the device helper process.
 const DEVICES_ARG: &str = "__moonshine-sandbox-devices";
 
+/// How long applications get to exit after SIGTERM, by default. Steam needs about 4 s.
+const DEFAULT_STOP_TIMEOUT_SECS: u64 = 5;
+
+/// The longest `stop_timeout_secs`: it keeps the whole stop, with host cleanup, within
+/// [`STOP_DEADLINE`] (see `launcher.rs`).
+pub(crate) const MAX_STOP_TIMEOUT_SECS: u64 = 30;
+
 /// The `[sandbox]` table.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SandboxConfig {
 	/// More device nodes or folders to make visible in the sandbox's `/dev`, for example
 	/// `/dev/ttyACM0`. The GPU, `/dev/fuse`, `/dev/ntsync` and sound devices are always there.
 	pub devices: Vec<PathBuf>,
+
+	/// Files and folders of the host that applications must not see, for example Pyroshine's own
+	/// private key. In the sandbox a folder is empty and a file cannot be opened. `~` and
+	/// environment variables are expanded when an application launches; paths that do not exist
+	/// then are skipped.
+	pub hide: Vec<PathBuf>,
+
+	/// Seconds that applications get to exit when the stream stops: every process in the sandbox
+	/// gets SIGTERM, and SIGKILL after this time. Raise it for a game that saves when it exits.
+	pub stop_timeout_secs: u64,
+}
+
+impl Default for SandboxConfig {
+	fn default() -> Self {
+		Self {
+			devices: Vec::new(),
+			hide: Vec::new(),
+			stop_timeout_secs: DEFAULT_STOP_TIMEOUT_SECS,
+		}
+	}
+}
+
+impl SandboxConfig {
+	/// The time applications get to exit, before SIGKILL.
+	pub(crate) fn stop_timeout(&self) -> std::time::Duration {
+		std::time::Duration::from_secs(self.stop_timeout_secs)
+	}
+
+	pub(crate) fn validate(&self) -> Result<(), String> {
+		if self.stop_timeout_secs > MAX_STOP_TIMEOUT_SECS {
+			return Err(format!(
+				"sandbox.stop_timeout_secs must be between 0 and {MAX_STOP_TIMEOUT_SECS} seconds, not {}",
+				self.stop_timeout_secs
+			));
+		}
+		Ok(())
+	}
 }
 
 /// Run a sandbox helper process if this process was started as one, and exit.
@@ -323,5 +367,29 @@ impl TestGamepad {
 	/// The feedback (rumble, LED, trigger effects) that programs sent since the last call.
 	pub fn feedback(&self) -> Vec<String> {
 		self.feedback.try_iter().collect()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{MAX_STOP_TIMEOUT_SECS, SandboxConfig};
+
+	#[test]
+	fn the_stop_timeout_defaults_to_five_seconds() {
+		let config: SandboxConfig = toml::from_str("").unwrap();
+		assert_eq!(config.stop_timeout_secs, 5);
+		assert_eq!(config, SandboxConfig::default());
+		assert!(config.hide.is_empty());
+	}
+
+	#[test]
+	fn a_stop_timeout_beyond_the_stop_deadline_is_refused() {
+		let mut config = SandboxConfig {
+			stop_timeout_secs: MAX_STOP_TIMEOUT_SECS,
+			..SandboxConfig::default()
+		};
+		assert!(config.validate().is_ok());
+		config.stop_timeout_secs += 1;
+		assert!(config.validate().unwrap_err().contains("sandbox.stop_timeout_secs"));
 	}
 }

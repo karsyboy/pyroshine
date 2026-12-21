@@ -41,6 +41,18 @@ pub(in crate::sandbox) struct MountPlan {
 	/// The host's X11 lock files (`/tmp/.X<n>-lock`), bound over themselves when the sandbox shares
 	/// the host's `/tmp`.
 	pub x11_locks: Vec<PathBuf>,
+	/// The paths of the `hide` setting, mounted over last.
+	pub hidden: Vec<Hidden>,
+}
+
+/// A path of the host that the sandbox hides.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::sandbox) enum Hidden {
+	/// A folder, covered by an empty tmpfs.
+	Folder(PathBuf),
+	/// Anything else, covered by `/dev/null`. bwrap's `--ro-bind` mounts it `nodev`, so opening the
+	/// file fails with `EACCES`.
+	File(PathBuf),
 }
 
 /// A tmpfs over `$XDG_RUNTIME_DIR`, with only the session's own sockets from the host's.
@@ -142,6 +154,13 @@ pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 			push(&[&"--ro-bind", lock, lock]);
 		}
 	}
+	// After every other mount, so that none shows a hidden path again.
+	for hidden in &plan.hidden {
+		match hidden {
+			Hidden::Folder(path) => push(&[&"--tmpfs", path]),
+			Hidden::File(path) => push(&[&"--ro-bind", &"/dev/null", path]),
+		}
+	}
 	push(&[
 		&"--ro-bind-data",
 		&MANAGER_FD.to_string(),
@@ -160,6 +179,43 @@ pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 		push(&[&"--chdir", &plan.home]);
 	}
 	args
+}
+
+/// The paths of the `hide` setting that exist, with `~` and variables expanded and symbolic links
+/// resolved (a mount on a link would cover its target anyway, and the link must lead to the cover).
+///
+/// With a profile, the profile's folder is mounted over `home`, so the host's own files there are
+/// out of sight already; covering them would add mount points to the profile's folder instead.
+pub(super) fn hidden_paths(configured: &[PathBuf], home: &Path, profile: bool) -> Vec<Hidden> {
+	let mut hidden = Vec::new();
+	for path in configured {
+		let text = path.to_string_lossy();
+		let expanded = match shellexpand::full(&text) {
+			Ok(expanded) => PathBuf::from(expanded.as_ref()),
+			Err(e) => {
+				tracing::warn!("Cannot expand the hidden path {text:?}, so the sandbox does not hide it: {e}");
+				continue;
+			},
+		};
+		if !expanded.is_absolute() {
+			tracing::warn!("The hidden path {text:?} is not absolute, so the sandbox does not hide it.");
+			continue;
+		}
+		let Ok(resolved) = expanded.canonicalize() else {
+			tracing::debug!("The hidden path {} does not exist.", expanded.display());
+			continue;
+		};
+		if profile && resolved.starts_with(home) {
+			tracing::debug!("The profile's home folder already hides {}.", resolved.display());
+			continue;
+		}
+		hidden.push(if resolved.is_dir() {
+			Hidden::Folder(resolved)
+		} else {
+			Hidden::File(resolved)
+		});
+	}
+	hidden
 }
 
 /// The last value of `key` in `KEY=value` entries. A later entry wins, as in `Command::env`.

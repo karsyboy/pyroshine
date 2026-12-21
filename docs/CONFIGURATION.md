@@ -25,7 +25,7 @@ from this file.
 | Streaming the signed-in desktop | [`[desktop]`](#desktop) |
 | Capping game frame rates | [`[frame_limit]`](#frame_limit) |
 | Session history | [`[history]`](#history) |
-| Extra devices in the application sandbox | [`[sandbox]`](#sandbox) |
+| Extra devices, hidden paths and the stop timeout of the application sandbox | [`[sandbox]`](#sandbox) |
 | Where the file lives | [File location and loading](#file-location-and-loading) |
 
 ## File location and loading
@@ -910,6 +910,18 @@ sees your files (outside a profile) and other host resources. Its runtime and se
 | Setting | Type / default | Effect |
 | --- | --- | --- |
 | `devices` | array of paths, `[]` | More device nodes or folders to show in the sandbox's `/dev`, for example `/dev/ttyACM0`. The GPU, `/dev/fuse`, `/dev/ntsync` and sound devices are always there. |
+| `hide` | array of paths, `[]` | Files and folders that applications must not see, for example `~/.config/moonshine` (Pyroshine's private key) and `~/.local/share/moonshine/state.toml` (the paired clients). In the sandbox a folder is empty and a file cannot be opened. `~` and `$VARIABLES` are expanded and symbolic links resolved when an application launches; paths that do not exist then are skipped. With a `profile`, paths in your home folder are already out of sight. |
+| `stop_timeout_secs` | integer seconds `0`–`30`, `5` | How long applications get to exit when a stream stops: every process in the sandbox gets SIGTERM, and SIGKILL after this time. Raise it for a game that saves when it exits. Clients wait for the application to exit before they start the next stream. |
+
+```toml
+[sandbox]
+hide = ["~/.config/moonshine", "~/.local/share/moonshine/state.toml"]
+stop_timeout_secs = 20
+```
+
+Entries of the host's `/dev` that Pyroshine itself cannot look up, for example
+under a mandatory access control policy in a container, are left out of the
+sandbox instead of stopping it from starting.
 
 bubblewrap must be installed and able to nest a sandbox (Steam's games run in
 one). The health check fails without it. On Ubuntu, unprivileged user

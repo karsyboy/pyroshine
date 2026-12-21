@@ -26,6 +26,7 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Added
 
+- **Hide files from applications, and give them longer to exit** (from upstream Moonshine, by Joshua Ferguson). `hide` in the `[sandbox]` table lists files and folders that applications must not see, such as Pyroshine's private key and the list of paired clients: in the sandbox a folder is empty and a file cannot be opened. `stop_timeout_secs` (5 seconds by default, up to 30) is how long applications get to exit when a stream stops, for games that save when they exit. Both are under Settings → Games & desktop → Sandbox. See [`[sandbox]`](CONFIGURATION.md#sandbox).
 - **Nightjar gets native controller models.** Pyroshine now accepts the controller identity Nightjar sends before each controller connects, and picks the matching virtual pad from it: Xbox Elite, classic Steam Controller, Steam Deck, the 2026 Steam Controller and DualSense Edge. `emulation` settings other than `auto` still win. See [native controllers](NATIVE_CONTROLLERS.md#client-identification).
 
 ### Changed
@@ -35,6 +36,7 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Fixed
 
+- **The sandbox starts when Pyroshine cannot see all of `/dev`.** Under a mandatory access control policy that confines Pyroshine, as in a container, one `/dev` entry it could not look up stopped every application from starting ("Can't get type of source /dev/autofs"). Such entries are now left out (from upstream Moonshine, by Joshua Ferguson).
 - **Nightjar's high-bitrate PyroWave frames keep FEC.** A record-framed PyroWave frame too large for any protected four-block layout (from about 560 Mb/s at 60 FPS) was sent without parity. Its critical prefix, which a client needs to show the frame at all, now keeps the requested parity, as Nightjar expects; a lost detail packet then costs detail instead of the frame. See [FEC policy](PYROWAVE.md#fec-policy).
 - **Nightjar no longer retries box art for apps that have none.** `/appasset` answered 400 for an app without artwork and for an unknown app, which Nightjar retried about every 30 seconds and never replaced with its own covers. Both now answer 404.
 

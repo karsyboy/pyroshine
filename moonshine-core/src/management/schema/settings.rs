@@ -524,6 +524,24 @@ fn game_mode() -> Section {
 				FieldKind::PathList { expands: false },
 			)
 			.advanced(),
+			setting(
+				"sandbox.hide",
+				"Hidden paths",
+				"Files and folders that applications must not see, for example ~/.config/moonshine with \
+				 Pyroshine's private key. In the sandbox a folder is empty and a file cannot be opened. Paths that \
+				 do not exist are skipped. Takes effect at the next launch.",
+				FieldKind::PathList { expands: true },
+			)
+			.advanced(),
+			setting(
+				"sandbox.stop_timeout_secs",
+				"Stop timeout",
+				"How long applications get to exit when a stream stops, before Pyroshine kills them. Raise it for \
+				 a game that saves when it exits. Clients wait for the application to exit before they start the \
+				 next stream. Takes effect at the next launch.",
+				integer(0.0, crate::sandbox::MAX_STOP_TIMEOUT_SECS as f64, Some("s")),
+			)
+			.advanced(),
 		],
 	)
 }

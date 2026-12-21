@@ -78,7 +78,9 @@
     },
     "name": "Pyroshine",
     "sandbox": {
-      "devices": []
+      "devices": [],
+      "hide": [],
+      "stop_timeout_secs": 5
     },
     "stream": {
       "audio": {
@@ -1089,6 +1091,39 @@
         },
         "label": "Extra devices",
         "path": "sandbox.devices",
+        "required": false,
+        "section": "game_mode"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Sandbox",
+        "help": "Files and folders that applications must not see, for example ~/.config/moonshine with Pyroshine's private key. In the sandbox a folder is empty and a file cannot be opened. Paths that do not exist are skipped. Takes effect at the next launch.",
+        "kind": {
+          "expands": true,
+          "type": "path_list"
+        },
+        "label": "Hidden paths",
+        "path": "sandbox.hide",
+        "required": false,
+        "section": "game_mode"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Sandbox",
+        "help": "How long applications get to exit when a stream stops, before Pyroshine kills them. Raise it for a game that saves when it exits. Clients wait for the application to exit before they start the next stream. Takes effect at the next launch.",
+        "kind": {
+          "max": 30.0,
+          "min": 0.0,
+          "optional": false,
+          "type": "integer",
+          "unit": "s"
+        },
+        "label": "Stop timeout",
+        "path": "sandbox.stop_timeout_secs",
         "required": false,
         "section": "game_mode"
       },

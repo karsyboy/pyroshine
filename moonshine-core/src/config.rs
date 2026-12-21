@@ -146,6 +146,7 @@ impl Config {
 			.map_err(|error| format!("address '{}' is not an IP address: {error}", self.address))?;
 		self.management.validate()?;
 		self.history.validate()?;
+		self.sandbox.validate()?;
 
 		for (path, mode) in [
 			("stream.lan_encryption_mode", self.stream.lan_encryption_mode),

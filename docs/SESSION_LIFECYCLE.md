@@ -243,8 +243,10 @@ run commands again.
 
 The sandbox's init (PID 1 of its namespace) must have exited, which ends every
 process left in the namespace. The stop sends the init SIGTERM; it forwards
-SIGTERM to every process and SIGKILLs what is left after 5 s; Pyroshine waits 8 s
-on the init's pidfd, then SIGKILLs it and waits 2 s more (`sandbox::launcher`).
+SIGTERM to every process and SIGKILLs what is left after the stop timeout
+(`[sandbox] stop_timeout_secs`, 5 s by default, at most 30 s so the whole stop
+stays within its 240 s ceiling); Pyroshine waits 3 s longer on the init's pidfd,
+then SIGKILLs it and waits 2 s more (`sandbox::launcher`).
 It then reaps bwrap and releases the device helper, uinput proxy and cgroup on a
 blocking worker. The helper is stopped before joining the device thread; each
 host worker and helper has a 2 s termination bound. An empty cgroup that cannot

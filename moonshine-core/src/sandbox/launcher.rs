@@ -14,8 +14,8 @@
 //! cgroup is delegated, the init starts its own user manager there (see `user_manager.rs`).
 //!
 //! Each running sandbox is registered by name. The session's teardown stops it with
-//! [`stop_named`]: SIGTERM to the init, which stops every process in the sandbox; SIGKILL after
-//! [`STOP_WAIT`]. Then the device helper, the uinput proxy and the cgroup go, and host cleanup
+//! [`stop_named`]: SIGTERM to the init, which stops every process in the sandbox and sends SIGKILL
+//! after the stop timeout; Pyroshine sends SIGKILL to the init [`STOP_MARGIN`] later. Then the device helper, the uinput proxy and the cgroup go, and host cleanup
 //! commands (Undo, then legacy post) run and are awaited. Dropping a [`SandboxedApplication`] only releases the handle.
 
 use crate::sandbox::launcher::process_io::pipe_with;
@@ -31,9 +31,9 @@ use std::time::Duration;
 
 use super::device_helper::{READY, SOCKET_FD};
 use super::devices::DeviceTask;
-use super::host_commands::{CommandError, HostCommands, StopRequest, stop_requested};
+use super::host_commands::{CLEANUP_TIMEOUT, CommandError, HostCommands, StopRequest, stop_requested};
 use super::hostdev::Entry;
-use super::init::{GO_FD, InitSpec, READY_FD, STOP_TIMEOUT};
+use super::init::{GO_FD, InitSpec, READY_FD};
 use super::uinput_proxy::UinputProxy;
 use super::user_manager::{self, SandboxCgroup, UserManagerSpec};
 use super::{DEVICES_ARG, INIT_ARG, SandboxConfig};
@@ -44,8 +44,8 @@ mod process_io;
 mod registry;
 
 use self::mounts::{
-	INIT_PATH, STEAMOS_SESSION_SELECT, private_runtime, run_entries, sandbox_devices, steam_path, x11_locks,
-	x11_sockets,
+	INIT_PATH, STEAMOS_SESSION_SELECT, hidden_paths, private_runtime, run_entries, sandbox_devices, steam_path,
+	x11_locks, x11_sockets,
 };
 pub(in crate::sandbox) use self::mounts::{MountPlan, bwrap_args};
 pub(in crate::sandbox) use self::process_io::{Priority, standard_io};
@@ -53,14 +53,15 @@ use self::process_io::{describe_exit, dup_to_fixed, open_own_executable, pipe, r
 use self::registry::{Resources, Running, registry, unregister};
 pub(crate) use self::registry::{init_pid, is_running, stop_named};
 
-/// How long Pyroshine waits for the sandbox to stop before SIGKILL. Longer than the init's own
-/// budget ([`STOP_TIMEOUT`]), shorter than the session's shutdown timeout.
-const STOP_WAIT: Duration = Duration::from_secs(8);
+/// How much longer than the init's own budget (the stop timeout) Pyroshine waits for the sandbox
+/// to stop, before it sends SIGKILL to the init.
+const STOP_MARGIN: Duration = Duration::from_secs(3);
 
 /// How long the sandbox gets to go after SIGKILL.
 const KILL_WAIT: Duration = Duration::from_secs(2);
 
-/// Budget for stopping even during setup, including the host cleanup budget and slack.
+/// Budget for stopping even during setup: the longest stop timeout and its margin, the kill and
+/// reap waits, the host cleanup budget and slack.
 pub(crate) const STOP_DEADLINE: Duration = Duration::from_secs(240);
 
 /// How long to wait for bwrap and the device helper to be ready.
@@ -339,6 +340,7 @@ async fn run_lifecycle(
 			&spec.prep_commands[..completed],
 			&spec.post_commands,
 			exit_report,
+			spec.sandbox.stop_timeout() + STOP_MARGIN,
 		)
 		.await
 	};
@@ -365,9 +367,10 @@ async fn finish_lifecycle(
 	completed: &[PrepCommand],
 	post: &[Vec<String>],
 	exit_report: Option<tokio::sync::watch::Sender<Option<ExitOutcome>>>,
+	stop_wait: Duration,
 ) -> Result<(), StopError> {
 	let stopped = if let Some(init) = process.init.take() {
-		tokio::task::spawn_blocking(move || stop_init(&init))
+		tokio::task::spawn_blocking(move || stop_init(&init, stop_wait))
 			.await
 			.unwrap_or(false)
 	} else {
@@ -431,11 +434,12 @@ async fn finish_lifecycle(
 	}
 }
 
-fn stop_init(init: &OwnedFd) -> bool {
+/// SIGTERM to the init, and SIGKILL when it still runs after `stop_wait`.
+fn stop_init(init: &OwnedFd, stop_wait: Duration) -> bool {
 	let mut stopped = wait_for_exit(init, Duration::ZERO);
 	if !stopped {
 		let _ = rustix::process::pidfd_send_signal(init, rustix::process::Signal::TERM);
-		stopped = wait_for_exit(init, STOP_WAIT);
+		stopped = wait_for_exit(init, stop_wait);
 	}
 	if !stopped {
 		tracing::warn!("The sandbox did not stop in time; killing it.");
@@ -525,6 +529,7 @@ async fn start_sandbox(
 	});
 	let init_arg = serde_json::to_string(&InitSpec {
 		command: spec.command.clone(),
+		stop_timeout: spec.sandbox.stop_timeout(),
 		user_manager,
 	})
 	.map_err(|e| format!("Cannot encode the init's spec: {e}"))?;
@@ -556,6 +561,7 @@ async fn start_sandbox(
 		private_runtime: Some(private_runtime(&runtime_dir, spec)),
 		x11_sockets: x11_sockets(),
 		x11_locks: x11_locks(),
+		hidden: hidden_paths(&spec.sandbox.hide, home, spec.profile_home.is_some()),
 	});
 	args.extend(["--".into(), INIT_PATH.into(), INIT_ARG.into(), init_arg.into()]);
 
@@ -780,7 +786,12 @@ async fn start_device_helper(init_pid: i32, helper: &mut Option<std::process::Ch
 	.map_err(|e| e.to_string())?
 }
 
-const _: () = assert!(STOP_TIMEOUT.as_secs() < STOP_WAIT.as_secs());
+// The longest configurable stop, the init's SIGKILL wait and bwrap's reap with its kill, and the
+// host cleanup budget fit in the stop deadline.
+const _: () = assert!(
+	super::MAX_STOP_TIMEOUT_SECS + STOP_MARGIN.as_secs() + 3 * KILL_WAIT.as_secs() + CLEANUP_TIMEOUT.as_secs()
+		< STOP_DEADLINE.as_secs()
+);
 
 #[cfg(test)]
 mod tests {
@@ -1090,6 +1101,62 @@ mod tests {
 
 	fn has(args: &[String], seq: &[&str]) -> bool {
 		args.windows(seq.len()).any(|w| w.iter().zip(seq).all(|(a, b)| a == b))
+	}
+
+	#[test]
+	fn hidden_paths_are_covered_after_every_other_mount() {
+		use self::mounts::Hidden;
+		let plan = MountPlan {
+			home: "/home/alice".into(),
+			run_entries: vec![("/run/user".into(), None)],
+			hidden: vec![
+				Hidden::Folder("/run/user/1000/secrets".into()),
+				Hidden::File("/home/alice/.config/moonshine/key.pem".into()),
+			],
+			..Default::default()
+		};
+		let a = args(&plan);
+		assert!(has(&a, &["--tmpfs", "/run/user/1000/secrets"]));
+		assert!(has(
+			&a,
+			&["--ro-bind", "/dev/null", "/home/alice/.config/moonshine/key.pem"]
+		));
+		let pos = |x: &str| a.iter().position(|y| y == x).unwrap();
+		assert!(pos("/run/user") < pos("/run/user/1000/secrets"));
+		assert!(pos("/run/user/1000/secrets") < pos(INIT_PATH));
+	}
+
+	#[test]
+	fn hidden_paths_that_exist_are_resolved() {
+		use self::mounts::Hidden;
+		let dir = tempfile::tempdir().unwrap();
+		let folder = dir.path().join("folder");
+		let file = dir.path().join("key.pem");
+		let link = dir.path().join("link");
+		std::fs::create_dir(&folder).unwrap();
+		std::fs::write(&file, "secret").unwrap();
+		std::os::unix::fs::symlink(&folder, &link).unwrap();
+		let configured = [
+			folder.clone(),
+			file.clone(),
+			link,
+			dir.path().join("missing"),
+			"relative/path".into(),
+		];
+		let hidden = hidden_paths(&configured, Path::new("/nonexistent-home"), false);
+		let folder = folder.canonicalize().unwrap();
+		assert_eq!(
+			hidden,
+			vec![
+				Hidden::Folder(folder.clone()),
+				Hidden::File(file.canonicalize().unwrap()),
+				Hidden::Folder(folder),
+			]
+		);
+		// A profile's home folder covers the host's home already.
+		let home = dir.path().canonicalize().unwrap();
+		assert!(hidden_paths(&configured, &home, true).is_empty());
+		assert_eq!(hidden_paths(&configured, &home, false).len(), 3);
 	}
 
 	#[test]

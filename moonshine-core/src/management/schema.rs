@@ -844,7 +844,8 @@ pub(crate) mod tests {
 		config["stream"]["control"]["gamepad"]["home_button"]["trigger"] = json!("back_start");
 		config["stream"]["lan_encryption_mode"] = json!(0);
 		config["stream"]["wan_encryption_mode"] = json!(2);
-		config["sandbox"] = json!({"devices": ["/dev/ttyACM0"]});
+		config["sandbox"] =
+			json!({"devices": ["/dev/ttyACM0"], "hide": ["~/.config/moonshine"], "stop_timeout_secs": 30});
 		let launch = json!({
 			"pre_command": [["/usr/bin/true"]],
 			"post_command": [["/usr/bin/true"]],

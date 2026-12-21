@@ -10,13 +10,14 @@
 //!    application does not start;
 //! 2. runs the application, and reaps every process that is orphaned in the namespace;
 //! 3. when the application exits, or Pyroshine sends SIGTERM: sends SIGTERM to every process in the
-//!    namespace (the user manager too), and SIGKILL after [`STOP_TIMEOUT`];
+//!    namespace (the user manager too), and SIGKILL after the stop timeout (`stop_timeout_secs` in
+//!    the `[sandbox]` table, 5 s by default);
 //! 4. exits with the application's exit status. When PID 1 exits, the kernel kills anything left.
 //!
 //! The pre and post commands run on the host (see `host_commands.rs`), not here.
 //!
-//! The budget (5 s) stays under Pyroshine's own wait of 8 s, which stays under the session's
-//! shutdown timeout of 10 s. Steam needs about 4 s to exit cleanly.
+//! Pyroshine's own wait is a few seconds longer than this budget (see `launcher.rs`). Steam needs
+//! about 4 s to exit cleanly.
 
 use std::os::fd::RawFd;
 use std::process::Command;
@@ -26,9 +27,6 @@ use serde::{Deserialize, Serialize};
 
 use super::user_manager::{self, UserManagerSpec};
 
-/// Time for the processes to exit after SIGTERM, before SIGKILL.
-pub(super) const STOP_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// The fd on which the init reports that it runs (a pipe to Pyroshine).
 pub(super) const READY_FD: RawFd = 7;
 
@@ -36,9 +34,11 @@ pub(super) const READY_FD: RawFd = 7;
 pub(super) const GO_FD: RawFd = 4;
 
 /// What the init runs. Pyroshine passes it as one JSON argument.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct InitSpec {
 	pub command: Vec<String>,
+	/// Time for the processes to exit after SIGTERM, before SIGKILL.
+	pub stop_timeout: Duration,
 	/// The sandbox's own systemd user manager, if it gets one.
 	#[serde(default)]
 	pub user_manager: Option<UserManagerSpec>,
@@ -65,6 +65,7 @@ pub(super) fn run(args: &[String]) -> i32 {
 	let mut init = Init {
 		signals,
 		stopping: false,
+		stop_timeout: spec.stop_timeout,
 	};
 
 	// 1. The user manager.
@@ -91,6 +92,8 @@ struct Init {
 	signals: Signals,
 	/// Whether Pyroshine asked to stop.
 	stopping: bool,
+	/// Time for the processes to exit after SIGTERM, before SIGKILL.
+	stop_timeout: Duration,
 }
 
 impl Init {
@@ -111,7 +114,7 @@ impl Init {
 		let mut kill_at: Option<Instant> = None;
 		if self.stopping {
 			self.kill_all(libc::SIGTERM);
-			kill_at = Some(Instant::now() + STOP_TIMEOUT);
+			kill_at = Some(Instant::now() + self.stop_timeout);
 		}
 		loop {
 			match reap() {
@@ -120,7 +123,7 @@ impl Init {
 						status = Some(code);
 						// The application is gone: stop what it left behind.
 						self.kill_all(libc::SIGTERM);
-						kill_at.get_or_insert(Instant::now() + STOP_TIMEOUT);
+						kill_at.get_or_insert(Instant::now() + self.stop_timeout);
 					}
 					continue;
 				},
@@ -135,7 +138,7 @@ impl Init {
 			if self.signals.wait(Duration::from_millis(100)) {
 				self.stopping = true;
 				self.kill_all(libc::SIGTERM);
-				kill_at.get_or_insert(Instant::now() + STOP_TIMEOUT);
+				kill_at.get_or_insert(Instant::now() + self.stop_timeout);
 			}
 		}
 	}
@@ -274,6 +277,7 @@ mod tests {
 	fn spec_round_trips_as_json() {
 		let spec = InitSpec {
 			command: vec!["steam".into(), "-gamepadui".into()],
+			stop_timeout: std::time::Duration::from_secs(30),
 			user_manager: Some(UserManagerSpec {
 				systemd: "/usr/lib/systemd/systemd".into(),
 				runtime_dir: "/run/user/1000".into(),

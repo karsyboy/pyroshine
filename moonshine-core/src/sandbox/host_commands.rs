@@ -14,7 +14,7 @@ use crate::session::application::PrepCommand;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(90);
 const REAP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Aggregate cleanup budget, including time spent terminating commands.
-const CLEANUP_TIMEOUT: Duration = Duration::from_secs(180);
+pub(super) const CLEANUP_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub(super) type StopRequest = watch::Receiver<bool>;
 
