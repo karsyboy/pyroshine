@@ -1,6 +1,7 @@
 //! What this host offers a client in DESCRIBE.
 
 use crate::healthcheck::{CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR, CODEC_PYROWAVE_MASK};
+use crate::session::capture::phase_lock;
 use crate::session::stream::audio::AudioChannels;
 use crate::session::stream::audio::{ALL_AUDIO_CONFIGS, SurroundParams};
 use crate::session::stream::encryption::EncryptionMode;
@@ -57,16 +58,18 @@ impl RtspServer {
 
 	#[cfg(test)]
 	pub(super) fn description_for(&self, peer: IpAddr) -> String {
-		self.description_for_codecs(peer, self.supported_codecs, None)
+		self.description_for_codecs(peer, self.supported_codecs, None, true)
 	}
 
 	/// The SDP description; `surround_params` replaces the standard layouts of
 	/// its channel count with the client's own (see [`SurroundParams`]).
+	/// `phase_lock` offers display phase lock reports (Game Mode).
 	pub(super) fn description_for_codecs(
 		&self,
 		peer: IpAddr,
 		supported_codecs: u32,
 		surround_params: Option<SurroundParams>,
+		phase_lock: bool,
 	) -> String {
 		let mode = self.encryption_policy.mode_for(peer);
 		// This is a very simple SDP description, the minimal that Moonlight requires.
@@ -81,6 +84,11 @@ impl RtspServer {
 			"a=x-ss-general.encryptionRequested:{}\r\n",
 			Self::encryption_flags_requested(mode)
 		));
+		if phase_lock {
+			// Rubylight control messages this host takes; Nightjar sends phase
+			// lock reports only to a host listing them.
+			result.push_str(&format!("a=x-rl-control:{:#06x}\r\n", phase_lock::REPORT_MESSAGE_TYPE));
+		}
 		result.push_str("sprop-parameter-sets=AAAAAU\r\n");
 		result.push_str("a=x-nv-video[0].refPicInvalidation:1\r\n");
 		result.push_str("a=rtpmap:98 AV1/90000\r\n");

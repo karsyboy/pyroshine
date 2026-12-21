@@ -112,7 +112,11 @@ impl PortalCapture {
 				frame_tx,
 				input_rx,
 			},
-			CaptureEndpoints { frames, input },
+			CaptureEndpoints {
+				frames,
+				input,
+				phase_lock: None,
+			},
 		)
 	}
 

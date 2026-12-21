@@ -13,6 +13,7 @@
 //! | Frame contract and buffer lifetime | [`frame::ExportedFrame`] (shared) |
 //! | Capability reporting | [`CaptureCapabilities`], reported once at readiness |
 //! | Output mode and capture pacing | [`LiveCapture::reconfigure`] with [`OutputMode`] |
+//! | Display phase lock | [`CaptureEndpoints::phase_lock`], fed by the control stream ([`phase_lock`]) |
 //! | Shutdown | The session stop; the backend's worker guard holds completion |
 //! | Failure reporting | Launch errors, then the worker's exit stopping the session |
 //! | Resource ownership | The backend's thread; the capture GPU outlives it |
@@ -34,6 +35,7 @@
 pub(crate) mod admission;
 pub(crate) mod frame;
 pub(crate) mod input;
+pub(crate) mod phase_lock;
 pub(crate) mod portal;
 
 use std::path::PathBuf;
@@ -167,6 +169,9 @@ pub(crate) struct CaptureEndpoints {
 	pub frames: CaptureReceiver,
 	/// Keyboard, pointer, touch and pen input for the captured scene.
 	pub input: calloop::channel::Sender<CaptureInputEvent>,
+	/// Display phase lock reports for the capture clock; `None` for a backend
+	/// that does not own its clock (Desktop Mode follows the desktop's).
+	pub phase_lock: Option<calloop::channel::Sender<phase_lock::PhaseLockUpdate>>,
 }
 
 /// Configuration of every backend; the session's backend uses its part.

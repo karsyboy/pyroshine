@@ -108,6 +108,46 @@ captures are counted as `presentation_captures`, `heartbeat_captures` and
 counts flips the rate limiter postponed and `pending_flips` flips that waited
 for a consumer credit.
 
+### Display phase lock
+
+Under fixed pacing, the host and a client on a fixed-refresh display run on
+separate clocks, so the moment a frame becomes ready on the client drifts
+against the client's refresh: each frame waits anywhere from nothing to a whole
+refresh to be shown, and one that lands at the latch is shown late or replaced.
+Nightjar measures each shown frame's slack (ready to the next latch) and, when
+DESCRIBE lists `a=x-rl-control:0x5530`, sends a phase lock report on the
+control stream about twice a second: the slack's 10th percentile (the lead), its
+10th-to-90th percentile spread and the client's refresh period.
+
+`capture::phase_lock::PhaseLock` turns reports into the refresh timer's
+interval, so the whole capture grid (frame callbacks included, so a game paced
+by them follows) moves; RTP timestamps still come from the sampled deadlines.
+
+- The interval follows the client's refresh period, or a whole multiple of it
+  (60 FPS on 120 Hz), when that is within 2 % of the stream's own interval; a
+  59.94 Hz display is followed at 59.94. Other pairs (50 Hz, or a stream faster
+  than the display) are not locked.
+- Each report replaces the phase shift still to apply with a quarter of the
+  lead's error against its target (a client's windows move together by a
+  millisecond or more on a busy desktop; correcting more passes that on): 1.5 ms, or a quarter of a wide spread, at most a
+  third of the refresh. One report moves the phase at most 2 ms (a quarter of a
+  refresh on faster displays), applied at most 0.25 ms per frame.
+- A rate trim of 1/32 of the per-frame error per report absorbs the clocks'
+  rate difference (bounded to 0.5 %). It learns only within a quarter refresh of
+  the target, so the initial pull-in does not wind it up.
+- A report whose spread exceeds half a refresh holds the phase.
+- The lock ends, and the timer returns to its own interval, on the client's
+  release, on a detach, after 3 s without a report, when the stream rate or
+  capture pacing changes, and with the session.
+
+Phase lock is Game Mode only: Desktop Mode frames follow the desktop's clock,
+so DESCRIBE does not offer it there. Under VRR pacing captures follow the
+application's presentation and reports are ignored. The compositor logs
+`Display phase lock engaged` and `released` at info, and each report (lead,
+error, shift, trim, interval) at debug under
+`moonshine_core::session::compositor::state::pacing`; `capture_interval_*` in
+the cadence summary shows the moved grid.
+
 Completed scanout holds must be released and resulting Wayland events flushed
 before static-screen skipping. A clean screen can mean the game is waiting for
 its swapchain buffers, not that client lifecycle work is unnecessary.

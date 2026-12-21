@@ -150,6 +150,7 @@ them as follows:
 | --- | --- |
 | `<ControllerIdentityVersion>1` in `/serverinfo` | Nightjar then sends each controller's USB identity before its arrival, which selects the native virtual model (see [client identification](NATIVE_CONTROLLERS.md#client-identification)) |
 | `x-ss-video[0].pyrowaveLinkMbps`, `x-rl-video[0].clientWireless` in ANNOUNCE | The client's wired link speed for PyroWave pacing, or its wireless route (see [transport pacing](PYROWAVE.md#transport-pacing-and-diagnostics)) |
+| `a=x-rl-control:0x5530` in DESCRIBE (Game Mode) | Nightjar sends display phase lock reports on the control stream, and the capture clock times frames to reach it just before its display latches (see [display phase lock](PIPELINE_OPTIMIZATION.md#display-phase-lock)) |
 | Box art | `/appasset` answers 404 for an application without artwork or an unknown application, which Nightjar reads as "no cover" and fills from its own sources. A malformed request answers 400 |
 
 Record-framed PyroWave frames too large for uniform FEC keep parity on their

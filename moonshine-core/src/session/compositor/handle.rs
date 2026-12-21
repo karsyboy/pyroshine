@@ -8,6 +8,7 @@ use std::sync::mpsc;
 // `super::super::frame` and `super::super::admission`.
 use super::admission::{CaptureSender, capture_channel};
 use crate::session::capture::input::CaptureInputEvent;
+use crate::session::capture::phase_lock::PhaseLockUpdate;
 use crate::session::capture::{ApplicationDisplay, CaptureCapabilities, CapturePacing, OutputMode};
 use crate::session::manager::SessionShutdownReason;
 
@@ -38,6 +39,13 @@ pub(super) struct CompositorReconfigure {
 	pub(super) applied: tokio::sync::oneshot::Sender<Result<bool, String>>,
 }
 
+/// What the session sends the compositor thread while it runs.
+pub(super) struct CompositorRequests {
+	pub(super) input: calloop::channel::Channel<CaptureInputEvent>,
+	pub(super) phase_lock: calloop::channel::Channel<PhaseLockUpdate>,
+	pub(super) reconfigure: calloop::channel::Channel<CompositorReconfigure>,
+}
+
 /// Producer endpoints handed to the compositor thread at launch.
 pub(super) struct CompositorOutputs {
 	pub(super) frame_tx: CaptureSender,
@@ -52,9 +60,8 @@ pub(crate) struct Compositor {
 	stop: ShutdownManager<SessionShutdownReason>,
 	frame_tx: CaptureSender,
 	foreground_tx: tokio::sync::watch::Sender<Option<crate::session::status::ForegroundApplication>>,
-	input_rx: calloop::channel::Channel<CaptureInputEvent>,
+	requests: CompositorRequests,
 	reconfigure_tx: calloop::channel::Sender<CompositorReconfigure>,
-	reconfigure_rx: calloop::channel::Channel<CompositorReconfigure>,
 }
 
 /// Launched compositor — can be queried, cannot be launched again.
@@ -104,6 +111,7 @@ impl Compositor {
 	) -> (Self, crate::session::capture::CaptureEndpoints) {
 		let (frame_tx, frames) = capture_channel();
 		let (input, input_rx) = calloop::channel::channel();
+		let (phase_lock, phase_lock_rx) = calloop::channel::channel();
 		let (reconfigure_tx, reconfigure_rx) = calloop::channel::channel();
 
 		(
@@ -113,11 +121,18 @@ impl Compositor {
 				stop,
 				frame_tx,
 				foreground_tx,
-				input_rx,
+				requests: CompositorRequests {
+					input: input_rx,
+					phase_lock: phase_lock_rx,
+					reconfigure: reconfigure_rx,
+				},
 				reconfigure_tx,
-				reconfigure_rx,
 			},
-			crate::session::capture::CaptureEndpoints { frames, input },
+			crate::session::capture::CaptureEndpoints {
+				frames,
+				input,
+				phase_lock: Some(phase_lock),
+			},
 		)
 	}
 
@@ -130,9 +145,8 @@ impl Compositor {
 			stop,
 			frame_tx,
 			foreground_tx,
-			input_rx,
+			requests,
 			reconfigure_tx,
-			reconfigure_rx,
 		} = self;
 
 		// The launch output has no client epoch yet; PLAY applies its pacing.
@@ -163,16 +177,8 @@ impl Compositor {
 					ready_tx,
 					foreground_tx,
 				};
-				run_compositor(
-					config,
-					context,
-					outputs,
-					input_rx,
-					reconfigure_rx,
-					thread_scaling_fit,
-					thread_stop,
-				)
-				.inspect_err(|e| tracing::error!("Compositor failed: {e}"))
+				run_compositor(config, context, outputs, requests, thread_scaling_fit, thread_stop)
+					.inspect_err(|e| tracing::error!("Compositor failed: {e}"))
 			},
 		)?;
 

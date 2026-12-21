@@ -1,6 +1,7 @@
 //! Control messages on the wire: types, parsing and host payloads.
 
 use crate::session::capture::frame::Hdr10Metadata;
+use crate::session::capture::phase_lock::{self, PhaseLockMessage};
 use crate::session::stream::video::transport::fec::FrameFecStatus;
 
 use super::cipher::ENCRYPTION_TAG_LENGTH;
@@ -28,6 +29,8 @@ pub(super) enum ControlMessageType {
 	SetMotionEvent = 0x5501,
 	FrameFecStatus = 0x5502,
 	SetTriggerEffect = 0x5503,
+	/// Nightjar's display phase lock report (`a=x-rl-control` in DESCRIBE).
+	PhaseLockReport = phase_lock::REPORT_MESSAGE_TYPE,
 }
 
 impl TryFrom<u16> for ControlMessageType {
@@ -50,6 +53,7 @@ impl TryFrom<u16> for ControlMessageType {
 			x if x == Self::SetMotionEvent as u16 => Ok(Self::SetMotionEvent),
 			x if x == Self::FrameFecStatus as u16 => Ok(Self::FrameFecStatus),
 			x if x == Self::SetTriggerEffect as u16 => Ok(Self::SetTriggerEffect),
+			x if x == Self::PhaseLockReport as u16 => Ok(Self::PhaseLockReport),
 			_ => Err(()),
 		}
 	}
@@ -92,6 +96,9 @@ pub(super) enum ControlMessage<'a> {
 	SetMotionEvent,
 	FrameFecStatus(FrameFecStatus),
 	SetTriggerEffect,
+	/// A display phase lock report, `None` for a version this host does not
+	/// read or implausible values.
+	PhaseLockReport(Option<PhaseLockMessage>),
 	/// A type this server does not implement. Newer clients may send extension
 	/// messages; they are ignored rather than treated as errors.
 	Unknown(u16),
@@ -201,6 +208,10 @@ impl<'a> ControlMessage<'a> {
 				}))
 			},
 			ControlMessageType::SetTriggerEffect => Ok(Self::SetTriggerEffect),
+			ControlMessageType::PhaseLockReport => {
+				require_body(body, phase_lock::REPORT_BYTES)?;
+				Ok(Self::PhaseLockReport(PhaseLockMessage::decode(body)))
+			},
 		}
 	}
 

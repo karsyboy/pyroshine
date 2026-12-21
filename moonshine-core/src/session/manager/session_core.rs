@@ -199,6 +199,15 @@ impl<B: SessionBackend> SessionCore<B> {
 		resumed.or_else(|| guard.live().and_then(|live| live.record.context.hdr_mode))
 	}
 
+	/// Display phase lock steers the capture clock, which only Game Mode's
+	/// compositor owns; Desktop Mode frames follow the desktop's own clock.
+	pub(crate) async fn offers_phase_lock(&self) -> bool {
+		let mut guard = self.lock().await;
+		guard
+			.live()
+			.is_none_or(|live| live.record.context.application.mode.is_game())
+	}
+
 	/// The global startup advertisement belongs to Game Mode only. A stale
 	/// grant or a desktop whose probe has not completed has no codec mask.
 	pub(super) async fn codec_mask_for(&self, grant: &StreamAuthorization, game_codecs: u32) -> Option<u32> {

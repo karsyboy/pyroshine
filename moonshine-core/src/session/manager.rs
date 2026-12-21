@@ -372,6 +372,11 @@ impl SessionManager {
 		self.core.requested_hdr_mode().await
 	}
 
+	/// Whether DESCRIBE offers display phase lock (Game Mode only).
+	pub(crate) async fn offers_phase_lock(&self) -> bool {
+		self.core.offers_phase_lock().await
+	}
+
 	pub(crate) async fn requested_surround_params(&self) -> Option<crate::session::stream::audio::SurroundParams> {
 		self.core.requested_surround_params().await
 	}

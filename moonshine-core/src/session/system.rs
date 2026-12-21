@@ -279,6 +279,7 @@ impl InitializedSession {
 			config.control.clone(),
 			config.address.clone(),
 			endpoints.input,
+			endpoints.phase_lock,
 			device_tag,
 			stop.clone(),
 		)

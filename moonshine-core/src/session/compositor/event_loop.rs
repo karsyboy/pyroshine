@@ -15,10 +15,11 @@ use smithay::reexports::wayland_server::Display;
 use super::capture;
 use super::config::{BenchPointer, CompositorConfig, VrrCapture};
 use super::graphics::Graphics;
-use super::handle::{CompositorContext, CompositorOutputs, CompositorReconfigure};
+use super::handle::{CompositorContext, CompositorOutputs, CompositorReconfigure, CompositorRequests};
 use super::input::{drain_pending_text, process_input};
 use super::state::MoonshineCompositor;
 use crate::session::capture::input::CaptureInputEvent;
+use crate::session::capture::phase_lock::PhaseLockUpdate;
 use crate::session::capture::{CapturePacing, OutputMode};
 use crate::session::manager::SessionShutdownReason;
 
@@ -29,8 +30,7 @@ pub(super) fn run_compositor(
 	config: CompositorConfig,
 	context: CompositorContext,
 	mut outputs: CompositorOutputs,
-	input_rx: Channel<CaptureInputEvent>,
-	reconfigure_rx: Channel<CompositorReconfigure>,
+	requests: CompositorRequests,
 	scaling_fit: Arc<AtomicBool>,
 	stop: ShutdownManager<SessionShutdownReason>,
 ) -> Result<(), String> {
@@ -58,8 +58,9 @@ pub(super) fn run_compositor(
 	// it dispatches the loop to terminate XWayland.
 	let refresh_rate = Arc::new(AtomicU32::new(context.refresh_rate.max(1)));
 	let mut session_sources = vec![
-		receive_input(&handle, input_rx)?,
-		apply_reconfigurations(&handle, reconfigure_rx, config.vrr_capture, refresh_rate.clone())?,
+		receive_input(&handle, requests.input)?,
+		apply_reconfigurations(&handle, requests.reconfigure, config.vrr_capture, refresh_rate.clone())?,
+		follow_phase_lock(&handle, requests.phase_lock, refresh_rate.clone())?,
 		start_refresh_timer(&handle, &mut state, refresh_rate, config.bench_pointer)?,
 	];
 	if let Some(demand) = capture_demand {
@@ -137,6 +138,26 @@ fn receive_input(
 		.map_err(|e| format!("Failed to insert input channel: {e}"))
 }
 
+/// Display phase lock reports from the control stream steer the refresh timer.
+fn follow_phase_lock(
+	handle: &LoopHandle<'static, MoonshineCompositor>,
+	updates: Channel<PhaseLockUpdate>,
+	refresh_rate: Arc<AtomicU32>,
+) -> Result<RegistrationToken, String> {
+	handle
+		.insert_source(updates, move |event, _, state: &mut MoonshineCompositor| {
+			if let channel::Event::Msg(update) = event {
+				state.follow_phase_lock(update, nominal_interval(&refresh_rate), Instant::now());
+			}
+		})
+		.map_err(|e| format!("Failed to insert phase lock channel: {e}"))
+}
+
+/// The refresh timer's own interval at the negotiated rate.
+fn nominal_interval(refresh_rate: &AtomicU32) -> Duration {
+	Duration::from_nanos(1_000_000_000 / u64::from(refresh_rate.load(Ordering::Acquire).max(1)))
+}
+
 /// Apply the output mode of each new client epoch.
 fn apply_reconfigurations(
 	handle: &LoopHandle<'static, MoonshineCompositor>,
@@ -186,8 +207,7 @@ fn start_refresh_timer(
 	refresh_rate: Arc<AtomicU32>,
 	bench_pointer: Option<BenchPointer>,
 ) -> Result<RegistrationToken, String> {
-	let interval = move || Duration::from_nanos(1_000_000_000 / u64::from(refresh_rate.load(Ordering::Acquire).max(1)));
-	state.pacing.next_refresh_at = Instant::now() + interval();
+	state.pacing.next_refresh_at = Instant::now() + nominal_interval(&refresh_rate);
 	let mut ticks = 0u32;
 	// Absolute deadlines, so that render time inside the callback doesn't drift
 	// the cadence. `ToDuration` would add the interval *after* the callback
@@ -210,9 +230,12 @@ fn start_refresh_timer(
 				state.refresh_tick(deadline);
 				// Schedule the next frame relative to the ideal wall-clock
 				// target, not relative to "now". This absorbs render-time
-				// jitter and keeps a steady cadence.
+				// jitter and keeps a steady cadence. Display phase lock
+				// stretches or shortens the interval to follow the client.
+				let now = Instant::now();
+				let interval = state.phase_locked_interval(nominal_interval(&refresh_rate), now);
 				state.pacing.next_refresh_at =
-					capture::next_refresh_deadline(state.pacing.next_refresh_at, Instant::now(), interval());
+					capture::next_refresh_deadline(state.pacing.next_refresh_at, now, interval);
 				TimeoutAction::ToInstant(state.pacing.next_refresh_at)
 			},
 		)
