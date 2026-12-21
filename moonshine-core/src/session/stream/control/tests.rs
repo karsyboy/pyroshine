@@ -39,9 +39,9 @@ impl Rng {
 	}
 }
 
-const KNOWN_TYPES: [u16; 15] = [
+const KNOWN_TYPES: [u16; 16] = [
 	0x0001, 0x0109, 0x010b, 0x010e, 0x0200, 0x0201, 0x0204, 0x0206, 0x0302, 0x0301, 0x0307, 0x5500, 0x5501, 0x5502,
-	0x5503,
+	0x5503, 0x5530,
 ];
 
 fn input_data(event: &[u8]) -> Vec<u8> {
@@ -59,9 +59,50 @@ fn fixtures() -> Vec<Vec<u8>> {
 		plaintext_control(0x0307, &[]),
 		plaintext_control(0x0301, &[0; 24]),
 		plaintext_control(0x5502, &[0; 24]),
+		phase_lock_report(16_666_667, 1_500_000),
 		input_data(&key_down),
 		encode_client_control(&KEY, 9, &input_data(&key_down)),
 	]
+}
+
+/// Nightjar's phase lock report: version 1, 30 frames, the period and lead,
+/// no spread.
+fn phase_lock_report(period_ns: u32, lead_ns: i32) -> Vec<u8> {
+	let mut body = vec![1, 0, 30, 0];
+	body.extend(period_ns.to_le_bytes());
+	body.extend(lead_ns.to_le_bytes());
+	body.extend(0u32.to_le_bytes());
+	plaintext_control(0x5530, &body)
+}
+
+#[test]
+fn phase_lock_reports_parse_and_unreadable_ones_are_kept_apart() {
+	use crate::session::capture::phase_lock::{PhaseLockMessage, Report};
+	assert!(matches!(
+		ControlMessage::from_bytes(&phase_lock_report(16_666_667, -700_000)),
+		Ok(ControlMessage::PhaseLockReport(Some(PhaseLockMessage::Report(
+			Report {
+				frames: 30,
+				period_ns: 16_666_667,
+				lead_ns: -700_000,
+				spread_ns: 0,
+			}
+		))))
+	));
+	assert!(matches!(
+		ControlMessage::from_bytes(&plaintext_control(
+			0x5530,
+			&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+		)),
+		Ok(ControlMessage::PhaseLockReport(Some(PhaseLockMessage::Release)))
+	));
+	// A version this host does not read is not a parse error.
+	let mut newer = phase_lock_report(16_666_667, 0);
+	newer[CONTROL_HEADER_LENGTH] = 2;
+	assert!(matches!(
+		ControlMessage::from_bytes(&newer),
+		Ok(ControlMessage::PhaseLockReport(None))
+	));
 }
 
 /// Astra's reproduction (`06 02 00 00`) previously panicked while slicing.
@@ -89,7 +130,7 @@ fn every_truncation_is_bounded() {
 		}
 	}
 	// Types whose layout requires a minimum body report truncation.
-	for (message_type, minimum) in [(0x0001, 24), (0x0206, 4), (0x5502, 21)] {
+	for (message_type, minimum) in [(0x0001, 24), (0x0206, 4), (0x5502, 21), (0x5530, 16)] {
 		for len in 0..minimum {
 			assert!(matches!(
 				ControlMessage::from_bytes(&plaintext_control(message_type, &vec![0; len])),
@@ -435,6 +476,8 @@ mod enet {
 		audio_pauses: Arc<AtomicUsize>,
 		idr: tokio::sync::broadcast::Receiver<()>,
 		presence: watch::Receiver<ClientPresence>,
+		/// Display phase lock updates forwarded to the capture clock.
+		phase_lock: Arc<Mutex<Vec<PhaseLockUpdate>>>,
 	}
 
 	impl Server {
@@ -489,6 +532,20 @@ mod enet {
 					}
 				}
 			});
+			let (phase_lock_tx, phase_lock_updates) = calloop::channel::channel();
+			let phase_lock = Arc::new(Mutex::new(Vec::new()));
+			tokio::spawn({
+				let phase_lock = phase_lock.clone();
+				let stop = stop.clone();
+				async move {
+					while !stop.is_shutdown_triggered() {
+						while let Ok(update) = phase_lock_updates.try_recv() {
+							phase_lock.lock().unwrap().push(update);
+						}
+						tokio::time::sleep(Duration::from_millis(1)).await;
+					}
+				}
+			});
 			let input_handler = InputHandler::new(input_tx, stop.clone(), Default::default(), None).unwrap();
 			let (video_handle, probe) = VideoStreamHandle::for_test();
 			let video_pauses = Arc::new(AtomicUsize::new(0));
@@ -516,6 +573,7 @@ mod enet {
 				stop: stop.clone(),
 				input_handler,
 				host,
+				phase_lock: Some(phase_lock_tx),
 			}
 			.start(
 				Duration::from_secs(stream_timeout),
@@ -541,7 +599,15 @@ mod enet {
 				audio_pauses,
 				idr: probe.idr_rx,
 				presence,
+				phase_lock,
 			}
+		}
+
+		/// Phase lock updates forwarded since the last call.
+		async fn phase_lock_updates(&self) -> Vec<PhaseLockUpdate> {
+			// The collector polls every millisecond.
+			tokio::time::sleep(Duration::from_millis(20)).await;
+			std::mem::take(&mut *self.phase_lock.lock().unwrap())
 		}
 
 		/// Control ownership as last reported to session status.
@@ -699,6 +765,41 @@ mod enet {
 			vec![vec![30], vec![30]],
 			"active disconnect releases the new held key"
 		);
+		server.cancel().await;
+	}
+
+	/// An authenticated client's phase lock reports and release reach the
+	/// capture clock; unreadable ones do not, and a detach releases the lock
+	/// so the next client starts from the host's own timing.
+	#[tokio::test]
+	async fn phase_lock_reports_reach_the_capture_clock_and_detach_releases_it() {
+		use crate::session::capture::phase_lock::Report;
+		let server = Server::start(60);
+		let mut client = server.connect().await;
+		client.send(&KEY, &phase_lock_report(16_666_667, 4_000_000)).await;
+		let mut garbage = phase_lock_report(16_666_667, 4_000_000);
+		garbage[CONTROL_HEADER_LENGTH + 4..CONTROL_HEADER_LENGTH + 8].copy_from_slice(&1u32.to_le_bytes());
+		client.send(&KEY, &garbage).await;
+		client
+			.send(
+				&KEY,
+				&plaintext_control(0x5530, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+			)
+			.await;
+		assert_eq!(
+			server.phase_lock_updates().await,
+			[
+				PhaseLockUpdate::Report(Report {
+					frames: 30,
+					period_ns: 16_666_667,
+					lead_ns: 4_000_000,
+					spread_ns: 0,
+				}),
+				PhaseLockUpdate::Release,
+			]
+		);
+		client.disconnect().await;
+		assert_eq!(server.phase_lock_updates().await, [PhaseLockUpdate::Release]);
 		server.cancel().await;
 	}
 

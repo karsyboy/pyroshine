@@ -13,6 +13,7 @@ use self::{feedback::FeedbackCommand, input::InputHandler};
 use crate::session::SessionContext;
 use crate::session::capture::frame::HdrModeState;
 use crate::session::capture::input::CaptureInputEvent;
+use crate::session::capture::phase_lock::PhaseLockUpdate;
 use crate::session::error::StreamSetupError;
 use crate::session::lifecycle::WorkerGuard;
 use crate::session::manager::SessionShutdownReason;
@@ -85,6 +86,7 @@ pub(crate) struct ControlStream {
 	stop: ShutdownManager<SessionShutdownReason>,
 	input_handler: InputHandler,
 	host: Host,
+	phase_lock: Option<calloop::channel::Sender<PhaseLockUpdate>>,
 }
 
 impl ControlStream {
@@ -92,6 +94,7 @@ impl ControlStream {
 		config: ControlStreamConfig,
 		address: String,
 		input_tx: calloop::channel::Sender<CaptureInputEvent>,
+		phase_lock: Option<calloop::channel::Sender<PhaseLockUpdate>>,
 		device_tag: Option<String>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, StreamSetupError> {
@@ -125,6 +128,7 @@ impl ControlStream {
 			stop: stop_session_manager,
 			input_handler,
 			host,
+			phase_lock,
 		})
 	}
 
@@ -145,6 +149,7 @@ impl ControlStream {
 			video,
 			audio,
 			hdr_metadata,
+			phase_lock: self.phase_lock,
 		};
 		tokio::spawn(async move {
 			let _worker = worker;

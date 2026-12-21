@@ -8,6 +8,7 @@ use crate::session::browser::BrowserCommand;
 use crate::session::browser::BrowserEndpoint;
 use crate::session::browser::BrowserEvent;
 use crate::session::capture::frame::{Hdr10Metadata, HdrModeState};
+use crate::session::capture::phase_lock::{PhaseLockMessage, PhaseLockUpdate};
 use crate::session::error::StreamError;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::keys::ActiveKeys;
@@ -78,6 +79,9 @@ struct ControlLoop {
 	input: InputHandler,
 	video: VideoStreamHandle,
 	audio: AudioStartHandle,
+	/// The capture clock's display phase lock; `None` when the backend does
+	/// not own its clock.
+	phase_lock: Option<calloop::channel::Sender<PhaseLockUpdate>>,
 	audio_triggered: bool,
 	/// Feedback for the client. Replaced with each client, so none reaches the
 	/// next one.
@@ -114,6 +118,7 @@ pub(super) struct ClientMedia {
 	pub video: VideoStreamHandle,
 	pub audio: AudioStartHandle,
 	pub hdr_metadata: watch::Receiver<HdrModeState>,
+	pub phase_lock: Option<calloop::channel::Sender<PhaseLockUpdate>>,
 }
 
 pub(super) async fn run_control_loop(
@@ -148,6 +153,7 @@ pub(super) async fn run_control_loop(
 		input,
 		video: media.video,
 		audio: media.audio,
+		phase_lock: media.phase_lock,
 		audio_triggered: false,
 		feedback_tx,
 		feedback_rx,
@@ -339,10 +345,20 @@ impl ControlLoop {
 	/// and is fatal.
 	async fn detach_client(&mut self) -> Result<(), ControlEnded> {
 		(self.feedback_tx, self.feedback_rx) = feedback_channel();
+		// The next client starts from the host's own timing.
+		self.send_phase_lock(PhaseLockUpdate::Release);
 		self.input.reset().await?;
 		self.audio.pause_for_reconfigure().await?;
 		self.video.pause_for_reconfigure().await?;
 		Ok(())
+	}
+
+	/// Forward a display phase lock update to the capture clock. A compositor
+	/// that already stopped takes no more; the session is ending anyway.
+	fn send_phase_lock(&self, update: PhaseLockUpdate) {
+		if let Some(phase_lock) = &self.phase_lock {
+			let _ = phase_lock.send(update);
+		}
 	}
 
 	/// Forward all queued feedback (bounded by the channel), so producers that
@@ -493,6 +509,9 @@ impl ControlLoop {
 				self.video.invalidate_reference_frames(first, last);
 			},
 			ControlMessage::StartB => {
+				// A new client epoch starts from the host's own timing, also
+				// when it replaced the previous peer without a detach.
+				self.send_phase_lock(PhaseLockUpdate::Release);
 				self.start_streams();
 				return true;
 			},
@@ -510,6 +529,15 @@ impl ControlLoop {
 			},
 			ControlMessage::FrameFecStatus(status) => {
 				self.video.report_fec_status(status);
+			},
+			ControlMessage::PhaseLockReport(Some(message)) => {
+				self.send_phase_lock(match message {
+					PhaseLockMessage::Report(report) => PhaseLockUpdate::Report(report),
+					PhaseLockMessage::Release => PhaseLockUpdate::Release,
+				});
+			},
+			ControlMessage::PhaseLockReport(None) => {
+				tracing::trace!("Ignoring an unreadable display phase lock report");
 			},
 			ControlMessage::Unknown(message_type) => {
 				tracing::trace!("Ignoring unsupported control message type {message_type:#06x}");

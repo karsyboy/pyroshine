@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::MoonshineCompositor;
 use crate::session::capture::CapturePacing;
+use crate::session::capture::phase_lock::{PhaseLock, PhaseLockUpdate, ReportOutcome};
 use crate::session::compositor::capture::{
 	CaptureCadence, CaptureSchedule, CaptureTrigger, DemandOpportunity, PresentationLimiter,
 };
@@ -66,6 +67,10 @@ pub(crate) struct CapturePacer {
 	last_detached_callbacks: Instant,
 	/// Frame callbacks are currently throttled (logged on change).
 	callbacks_throttled: bool,
+
+	/// The client's display phase lock: it steers the refresh timer under
+	/// fixed pacing, and holds flips to its grid under VRR pacing.
+	phase_lock: PhaseLock,
 }
 
 impl CapturePacer {
@@ -90,6 +95,7 @@ impl CapturePacer {
 			detached_frame_rate,
 			last_detached_callbacks: now,
 			callbacks_throttled: false,
+			phase_lock: PhaseLock::default(),
 		}
 	}
 
@@ -172,6 +178,8 @@ impl MoonshineCompositor {
 		}
 		self.pacing.mode = pacing;
 		self.pacing.schedule.begin_tick();
+		// A lock belongs to the client epoch and pacing it was learned under.
+		self.release_phase_lock("capture pacing changed");
 		self.pacing.limiter.set_interval(self.refresh_interval());
 		self.pacing.last_flip_at = None;
 		self.pacing.flip_requested_at = None;
@@ -182,6 +190,74 @@ impl MoonshineCompositor {
 		// Whatever is on screen now is the first content of the new pacing.
 		self.screen_dirty = true;
 		tracing::info!(capture_pacing = pacing.as_str(), "Capture pacing changed");
+	}
+
+	/// Applies a display phase lock update from the control stream.
+	/// `nominal` is the refresh timer's own interval.
+	pub(in crate::session::compositor) fn follow_phase_lock(
+		&mut self,
+		update: PhaseLockUpdate,
+		nominal: Duration,
+		now: Instant,
+	) {
+		let report = match update {
+			PhaseLockUpdate::Release => {
+				self.release_phase_lock("client released it");
+				return;
+			},
+			PhaseLockUpdate::Report(report) => report,
+		};
+		let us = |ns: i64| ns as f64 / 1000.0;
+		match self.pacing.phase_lock.on_report(&report, nominal, now) {
+			ReportOutcome::Engaged(adjustment) => tracing::info!(
+				client_period_us = us(report.period_ns.into()),
+				interval_us = us(adjustment.interval_ns),
+				lead_us = us(report.lead_ns.into()),
+				shift_us = us(adjustment.shift_ns),
+				"Display phase lock engaged: capture follows the client's refresh"
+			),
+			ReportOutcome::Adjusted(adjustment) => tracing::debug!(
+				lead_us = us(report.lead_ns.into()),
+				spread_us = us(report.spread_ns.into()),
+				error_us = us(adjustment.error_ns),
+				shift_us = us(adjustment.shift_ns),
+				trim_ns = adjustment.trim_ns,
+				interval_us = us(adjustment.interval_ns),
+				"Display phase lock report"
+			),
+			ReportOutcome::Scattered => tracing::debug!(
+				spread_us = us(report.spread_ns.into()),
+				"Display phase lock report too scattered; holding phase"
+			),
+			ReportOutcome::Incommensurate => tracing::debug!(
+				client_period_us = us(report.period_ns.into()),
+				nominal_us = us(nominal.as_nanos() as i64),
+				"Display phase lock not applicable: the client's refresh does not divide the stream rate"
+			),
+		}
+	}
+
+	fn release_phase_lock(&mut self, reason: &'static str) {
+		if self.pacing.phase_lock.locked() {
+			self.pacing.phase_lock.release();
+			tracing::info!(
+				reason,
+				"Display phase lock released: capture back on the host's own timing"
+			);
+		}
+	}
+
+	/// The refresh timer's next interval: `nominal`, or the phase-locked one.
+	pub(in crate::session::compositor) fn phase_locked_interval(
+		&mut self,
+		nominal: Duration,
+		now: Instant,
+	) -> Duration {
+		let (interval, timed_out) = self.pacing.phase_lock.next_interval(nominal, now);
+		if timed_out {
+			tracing::info!("Display phase lock released: no client report within 3 s");
+		}
+		interval
 	}
 
 	/// Content changed at `at` (a latched commit). Under VRR pacing this asks
@@ -216,8 +292,11 @@ impl MoonshineCompositor {
 		let now = Instant::now();
 		// The heartbeat runs only after a quiet interval, so it never needs the
 		// limiter; counting it would hold back the source's next real frame.
+		// Under display phase lock, the locked grid takes the limiter's place.
 		let due = if trigger == CaptureTrigger::Heartbeat {
 			now
+		} else if let Some(slot) = self.pacing.phase_lock.flip_slot(now) {
+			slot
 		} else {
 			self.pacing.limiter.next_delivery(now)
 		};
@@ -244,6 +323,9 @@ impl MoonshineCompositor {
 		}
 		if trigger != CaptureTrigger::Heartbeat {
 			self.pacing.limiter.delivered(now);
+			if self.pacing.phase_lock.flip_delivered(self.refresh_interval(), now) {
+				tracing::info!("Display phase lock released: no client report within 3 s");
+			}
 		}
 		self.pacing.last_flip_at = Some(now);
 		self.pacing.deadline = self.pacing.flip_requested_at.take().unwrap_or(now);
@@ -260,10 +342,20 @@ impl MoonshineCompositor {
 		if self.pacing.limiter.interval() != interval {
 			self.pacing.limiter.set_interval(interval);
 		}
-		if let Some(last) = self.pacing.last_flip_at
-			&& last + interval > now
+		// Quiet means a full interval without a flip, and under display phase
+		// lock also the grid's slot passed: a heartbeat's frame callbacks then
+		// keep a game paced by them on the grid.
+		let quiet_from = self.pacing.last_flip_at.map(|last| {
+			let after_interval = last + interval;
+			self.pacing
+				.phase_lock
+				.flip_slot(now)
+				.map_or(after_interval, |slot| slot.max(after_interval))
+		});
+		if let Some(quiet_from) = quiet_from
+			&& quiet_from > now
 		{
-			self.pacing.next_refresh_at = last + interval;
+			self.pacing.next_refresh_at = quiet_from;
 			return self.pacing.next_refresh_at;
 		}
 		if self.pacing.flip_timer.is_none() && !self.pacing.flip_scheduled {

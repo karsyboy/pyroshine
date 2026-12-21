@@ -124,10 +124,18 @@ always sends it, with the configured default `[frame_limit]`:
 | `FrameLimiterEnabled` | `1` unless `mode = "off"` |
 | `VirtualDisplayFrameLimiterEnabled` | `1` for `mode = "stream"` |
 | `FrameLimiterFpsLimitMilliHz` | `fps` × 1000 for `mode = "custom"`, else `0` |
+| `VirtualDisplayCapable`, `VirtualDisplayDriverReady` | `1`: every Game Mode session has its own output at the client's size and rate, and Desktop Mode streams a virtual output |
+| `VirtualDisplayHDRCapable` | `1` when a 10-bit encoder (HEVC Main10, AV1 Main10 or PyroWave HDR) passed its probe |
 
 The features it unlocks, all served here:
 
 - `clientVrrRequested=1` at launch and resume, which selects VRR capture.
+  Nightjar sends it, with its VRR setting on, only to a host that also reports
+  a virtual display. Desktop Mode keeps the fixed refresh clock.
+- A virtual display request (`virtualDisplay=1&scaleFactor=`) is accepted and
+  needs nothing further; the output scale comes from the application's
+  configuration. Nightjar on Android then asks for the stream in its window's
+  shape.
 - Decimal refresh rates (see [display modes](#display-modes)).
 - `/bitrate` (see [live bitrate](#live-bitrate)).
 - Host-confirmed replacement. Such a client launches a different application
@@ -150,6 +158,7 @@ them as follows:
 | --- | --- |
 | `<ControllerIdentityVersion>1` in `/serverinfo` | Nightjar then sends each controller's USB identity before its arrival, which selects the native virtual model (see [client identification](NATIVE_CONTROLLERS.md#client-identification)) |
 | `x-ss-video[0].pyrowaveLinkMbps`, `x-rl-video[0].clientWireless` in ANNOUNCE | The client's wired link speed for PyroWave pacing, or its wireless route (see [transport pacing](PYROWAVE.md#transport-pacing-and-diagnostics)) |
+| `a=x-rl-control:0x5530` in DESCRIBE (Game Mode) | Nightjar sends display phase lock reports on the control stream, and the capture clock times frames to reach it just before its display latches (see [display phase lock](PIPELINE_OPTIMIZATION.md#display-phase-lock)) |
 | Box art | `/appasset` answers 404 for an application without artwork or an unknown application, which Nightjar reads as "no cover" and fills from its own sources. A malformed request answers 400 |
 
 Record-framed PyroWave frames too large for uniform FEC keep parity on their
