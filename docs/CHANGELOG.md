@@ -40,6 +40,7 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Fixed
 
+- **Controller hotplug in Game Mode.** The sandbox publishes HID device names after mounting the devices so Wine can read their native HID descriptors on discovery.
 - **Surround sound on clients with their own Opus layout, such as LG webOS TVs.** Pyroshine now encodes 5.1 and 7.1 with the layout a client asks for in `surroundParams` and advertises it, instead of only recording it for launch scripts (from upstream Moonshine, by Ulises Britos). It applies per connection, so a client that resumes the session with another layout gets its own.
 - **The sandbox starts when Pyroshine cannot see all of `/dev`.** Under a mandatory access control policy that confines Pyroshine, as in a container, one `/dev` entry it could not look up stopped every application from starting ("Can't get type of source /dev/autofs"). Such entries are now left out (from upstream Moonshine, by Joshua Ferguson).
 - **Nightjar's high-bitrate PyroWave frames keep FEC.** A record-framed PyroWave frame too large for any protected four-block layout (from about 560 Mb/s at 60 FPS) was sent without parity. Its critical prefix, which a client needs to show the frame at all, now keeps the requested parity, as Nightjar expects; a lost detail packet then costs detail instead of the frame. See [FEC policy](PYROWAVE.md#fec-policy).
