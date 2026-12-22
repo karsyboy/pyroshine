@@ -14,6 +14,8 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ## [Unreleased]
 
+## [v0.26.0-prerelease.1] - 2026-12-22
+
 ### Removed
 
 - **Pyrolight and PyroDeck are no longer supported; Nightjar is Pyroshine's client.** Both projects are archived. Pyroshine now speaks PyroWave only in the record-framed form Nightjar and other Nonary-derived clients use, and drops everything only Pyrolight or PyroDeck used:
