@@ -3,6 +3,7 @@
 use crate::session::{
 	APP_LAUNCH_HTTP_TIMEOUT_SECS, SessionContext, SessionKeyData, SessionKeys,
 	application::SessionMode,
+	error::SessionError,
 	failure::{Problem, SessionFailure},
 	keys::RtspKeyError,
 	manager::LiveBitrateRefusal,
@@ -309,14 +310,23 @@ impl Webserver {
 			.map_err(Rejection::invalid)?
 			.with_rtsp_encryption(encrypted_rtsp);
 		let request = resume_parameters(params, client_identity)?;
+		// Do not consume the key when nothing runs: the client answers this by
+		// launching instead, and Nightjar sends the same key again for that.
+		if self.session_manager.nothing_to_resume().await {
+			return Err(nothing_to_resume());
+		}
 		// Complete admission before rotating the current authorization or keys.
 		self.reserve_rtsp_key(&keys).await?;
 		self.session_manager
 			.resume_session(keys, request, peer_address.ip())
 			.await
-			.map_err(|error| {
-				tracing::warn!(%error, "Cannot resume the session");
-				Rejection::invalid("Failed to update session keys")
+			.map_err(|error| match error {
+				// It ended since the check above.
+				SessionError::NoSession | SessionError::Stopping => nothing_to_resume(),
+				error => {
+					tracing::warn!(%error, "Cannot resume the session");
+					Rejection::invalid("Failed to update session keys")
+				},
 			})?;
 		Ok(encrypted_rtsp)
 	}
@@ -401,6 +411,12 @@ impl Webserver {
 			Err(_) => bitrate_reply(200, Some("Applies with the next frame"), kbps),
 		}
 	}
+}
+
+/// The answer to a `/resume` while no session runs or the running one is
+/// ending. GameStream clients recognize Sunshine's status and launch instead.
+fn nothing_to_resume() -> Rejection {
+	Rejection::new(503, "No running app to resume")
 }
 
 /// Format an IP address for use as the host part of an RTSP URL. IPv6 addresses

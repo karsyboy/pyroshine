@@ -1131,6 +1131,36 @@ async fn retained_session_reports_current_authorized_client() {
 	h.assert_released().await;
 }
 
+/// `/resume` answers that nothing runs only while no session exists or the
+/// session is ending, never for one that is starting or can be resumed.
+#[tokio::test]
+async fn nothing_to_resume_only_without_a_session_or_while_it_ends() {
+	let h = Harness::new();
+	let resume = || h.core.resume_session(keys(), ResumeRequest::default(), h.client);
+	assert!(h.core.nothing_to_resume().await);
+	assert_eq!(resume().await, Err(SessionError::NoSession));
+
+	h.initialize().await.unwrap();
+	assert!(!h.core.nothing_to_resume().await);
+	assert_eq!(resume().await, Err(SessionError::Busy));
+
+	h.core.launch_session().await.unwrap();
+	assert!(!h.core.nothing_to_resume().await);
+	resume().await.unwrap();
+
+	h.hold(Op::StopApplication);
+	let core = h.core.clone();
+	let stopping = tokio::spawn(async move { core.stop_session().await });
+	h.entered(Op::StopApplication, 1).await;
+	assert_eq!(h.phase().await, "stopping");
+	assert!(h.core.nothing_to_resume().await);
+	assert_eq!(resume().await, Err(SessionError::NoSession));
+	h.release(Op::StopApplication);
+	stopping.await.unwrap().unwrap();
+	assert!(h.core.nothing_to_resume().await);
+	h.assert_released().await;
+}
+
 #[tokio::test]
 async fn rejected_resume_preserves_reported_client_and_authorization() {
 	let h = Harness::new();

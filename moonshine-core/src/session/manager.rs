@@ -415,6 +415,12 @@ impl SessionManager {
 		self.core.stop_desktop_if_epoch(epoch).await
 	}
 
+	/// Whether a `/resume` has no session to return to: none runs, or the
+	/// running one is ending. A session that is still starting is not this.
+	pub(crate) async fn nothing_to_resume(&self) -> bool {
+		self.core.nothing_to_resume().await
+	}
+
 	/// Update keys and retain authenticated session-level resume parameters.
 	pub(crate) async fn resume_session(
 		&self,

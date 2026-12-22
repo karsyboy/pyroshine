@@ -44,6 +44,8 @@ use tokio::net::TcpListener;
 const HTTP_PORT: u16 = 47989;
 const REMOTE: &str = "192.168.1.50:50000";
 const LOCAL: &str = "127.0.0.1:40000";
+/// The attributes of the `/resume` answer when no session runs.
+const NOTHING_TO_RESUME: &str = "status_code=\"503\" status_message=\"No running app to resume\"";
 
 struct Fixture {
 	server: Webserver,
@@ -1004,7 +1006,7 @@ async fn malformed_resume_from_another_client_preserves_reported_address() {
 		let response = body_text(server.resume(launch_params(&[(name, value)]), None, peer, None).await).await;
 		assert!(response.contains("status_code=\"400\""), "{name}: {response}");
 		assert!(
-			!response.contains("Failed to update session keys"),
+			!response.contains("Failed to update session keys") && !response.contains(NOTHING_TO_RESUME),
 			"rejected before the manager"
 		);
 		assert_eq!(
@@ -1016,6 +1018,100 @@ async fn malformed_resume_from_another_client_preserves_reported_address() {
 		assert_eq!(view.client_ip, client);
 		assert_eq!(view.epoch, original.epoch);
 	}
+	server.session_manager.stop_session().await.unwrap();
+}
+
+fn session_context(client_ip: IpAddr) -> SessionContext {
+	SessionContext {
+		application: Default::default(),
+		application_id: 1,
+		launch_metadata: Default::default(),
+		resolution: (1920, 1080),
+		refresh_rate: 60,
+		hdr: false,
+		hdr_mode: None,
+		audio_channels: AudioChannels::Stereo,
+		audio_channel_mask: 3,
+		client_ip,
+		client_identity: None,
+		vrr_requested: false,
+		browser: None,
+		keys: SessionKeys::Keys(SessionKeyData::from_params(&"07".repeat(16), "1").unwrap()),
+	}
+}
+
+/// Clients launch instead when `/resume` says that nothing runs, and Nightjar
+/// sends the same encrypted RTSP key again for that, so the answer must not
+/// consume it. A session that runs but cannot be resumed yet is not reported so.
+#[tokio::test]
+async fn resume_without_a_running_session_leaves_the_key_for_a_launch() {
+	let fixture = fixture(true, WebLimits::default());
+	let server = &fixture.server;
+	let peer: SocketAddr = REMOTE.parse().unwrap();
+	let resume = |key: &'static str| async move {
+		let params = launch_params(&[("corever", Some("1")), ("rikey", Some(key))]);
+		body_text(server.resume(params, None, peer, None).await).await
+	};
+	let encrypted = |key| {
+		SessionKeyData::from_params(key, "1")
+			.unwrap()
+			.with_rtsp_encryption(true)
+	};
+
+	let idle_key = "01010101010101010101010101010101";
+	for _ in 0..2 {
+		let idle = resume(idle_key).await;
+		assert!(idle.contains(NOTHING_TO_RESUME), "{idle}");
+	}
+	assert!(server.reserve_rtsp_key(&encrypted(idle_key)).await.is_ok());
+
+	let _foreground = server
+		.session_manager
+		.reporting_session_for_test(session_context(peer.ip()))
+		.await;
+	let starting = resume("02020202020202020202020202020202").await;
+	assert!(
+		starting.contains("status_code=\"400\"") && starting.contains("Failed to update session keys"),
+		"{starting}"
+	);
+
+	server.session_manager.request_stop_for_test().await;
+	let ending_key = "03030303030303030303030303030303";
+	let ending = resume(ending_key).await;
+	assert!(ending.contains(NOTHING_TO_RESUME), "{ending}");
+	assert!(server.reserve_rtsp_key(&encrypted(ending_key)).await.is_ok());
+	server.session_manager.stop_session().await.unwrap();
+}
+
+/// Whether a session runs is told only to a client that may resume it: an
+/// unpaired client, and one the encryption policy refuses, get the same answer
+/// either way.
+#[tokio::test]
+async fn refused_resume_does_not_tell_whether_a_session_runs() {
+	use crate::session::stream::encryption::EncryptionPolicy;
+
+	let mut fixture = fixture(true, WebLimits::default());
+	fixture.server.encryption_policy = EncryptionPolicy::new(2, 2);
+	let server = &fixture.server;
+	let peer: SocketAddr = REMOTE.parse().unwrap();
+	let refusals = || async {
+		let mut unpaired = caller(peer, None, true);
+		unpaired.fingerprint = Some("unpaired".into());
+		let params = launch_params(&[("corever", Some("1"))]);
+		let response = server.serve_paired("/resume", params, &unpaired).await;
+		assert_eq!(response.status(), 401);
+		let unpaired = body_text(response).await;
+		let unencrypted = body_text(server.resume(launch_params(&[]), None, peer, None).await).await;
+		assert!(unencrypted.contains("status_code=\"403\""), "{unencrypted}");
+		(unpaired, unencrypted)
+	};
+
+	let idle = refusals().await;
+	let _foreground = server
+		.session_manager
+		.reporting_session_for_test(session_context(peer.ip()))
+		.await;
+	assert_eq!(refusals().await, idle);
 	server.session_manager.stop_session().await.unwrap();
 }
 
@@ -1179,7 +1275,7 @@ async fn malformed_launch_and_resume_values_change_nothing() {
 		if name != "appid" {
 			assert!(resume.contains("status_code=\"400\""), "{name}={value:?}: {resume}");
 			assert!(
-				!resume.contains("Failed to update session keys"),
+				!resume.contains("Failed to update session keys") && !resume.contains(NOTHING_TO_RESUME),
 				"{name}={value:?}: {resume}"
 			);
 		}
@@ -1202,7 +1298,7 @@ async fn malformed_launch_and_resume_values_change_nothing() {
 		let launch = body_text(server.launch(launch_params(&[(name, value)]), None, peer, None).await).await;
 		assert!(launch.contains("find application"), "{launch}");
 		let resume = body_text(server.resume(launch_params(&[(name, value)]), None, peer, None).await).await;
-		assert!(resume.contains("Failed to update session keys"), "{resume}");
+		assert!(resume.contains(NOTHING_TO_RESUME), "{resume}");
 	}
 
 	assert!(server.session_manager.get_session_context().await.is_none());

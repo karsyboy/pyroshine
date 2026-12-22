@@ -445,6 +445,15 @@ impl<B: SessionBackend> SessionCore<B> {
 		}
 	}
 
+	/// Whether [`resume_session`](Self::resume_session) would find no session,
+	/// or only one that is ending.
+	pub(crate) async fn nothing_to_resume(&self) -> bool {
+		self.lock()
+			.await
+			.live()
+			.is_none_or(|live| live.record.stop.is_shutdown_triggered())
+	}
+
 	/// Update keys and retain authenticated session-level resume parameters.
 	///
 	/// A resume starts a new authorization generation for `client_ip`: the

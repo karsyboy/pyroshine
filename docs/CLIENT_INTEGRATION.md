@@ -22,6 +22,16 @@ management interface's problem log):
 | `session_busy` | Another session is starting or stopping. |
 | `launch_timeout` | The application did not reach an active state in time. |
 
+## Resuming when nothing runs
+
+`/resume` answers status 503, `No running app to resume`, when no session runs
+or the running one is ending, as Sunshine does. The client can launch the
+application instead: the launch waits for the previous session to finish
+stopping. The refused `/resume` does not consume its `rikey`, so the launch may
+send the same one. Other refusals keep their own status; 400
+`Failed to update session keys` means that a session exists but cannot be
+resumed, for example because it is still starting.
+
 ## Display modes
 
 `/launch` and `/resume` take `mode=WIDTHxHEIGHTxREFRESH`. Besides whole
