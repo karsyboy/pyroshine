@@ -428,6 +428,30 @@ jobs:
           ./release-validation.json
           ./SHA256SUMS
 
+  # Keeps the releases page short: the newest nightly carries the previous ones
+  # as zips, and a stable release removes the nightlies that led to it. Only
+  # releases are deleted; every tag stays.
+  tidy:
+    name: Tidy nightlies
+    needs: [prepare, publish]
+    if: ${{ !inputs.dry_run && (needs.prepare.outputs.prerelease == 'true' || !contains(needs.prepare.outputs.tag, '-')) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: tidy-nightlies
+      cancel-in-progress: false
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.prepare.outputs.sha }}
+
+    - name: Fold or remove the previous nightlies
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+      run: python3 scripts/nightly_releases.py --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
+
   # Publishes the release to the [pyrowave] pacman repository by starting the
   # Publish workflow of karsyboy/pyrowave-packages: stable releases as
   # pyroshine-bin, prereleases as pyroshine-prerelease-bin. Other suffixed tags

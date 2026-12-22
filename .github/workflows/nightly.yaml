@@ -4,7 +4,8 @@ name: Nightly
 # writes the next vX.Y.Z-prerelease.N version and its changelog entry to a
 # commit that only the tag points to, so dev itself never carries prerelease
 # versions; the release workflow then runs its gates on that commit and
-# publishes it as a GitHub prerelease and as pyroshine-prerelease-bin.
+# publishes it as a GitHub prerelease and as pyroshine-prerelease-bin. The
+# previous nightlies move onto it as zips (scripts/nightly_releases.py).
 #
 # The tag is pushed with the workflow's own token, which starts no other
 # workflow, so release.yaml does not build it a second time.

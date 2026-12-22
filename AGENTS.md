@@ -193,6 +193,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features
 cargo machete
 python3 scripts/changelog.py check
 python3 -m unittest discover -s scripts -p 'test_changelog.py'
+python3 -m unittest discover -s scripts -p 'test_nightly_releases.py'
 python3 -m unittest discover -s scripts -p 'test_bench_results.py'
 python3 -m unittest discover -s scripts -p 'test_vendor_dependency.py'
 scripts/vendor-pixelforge.sh --check

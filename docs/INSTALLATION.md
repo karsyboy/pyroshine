@@ -70,7 +70,8 @@ sudo pacman -Syu pyroshine-bin
 ```
 
 `pyroshine-prerelease-bin` follows the nightly prereleases instead: a new build
-for every change merged for testing.
+for every change merged for testing. If one breaks something, you can
+[roll back](#roll-back-a-nightly).
 
 **Downloaded packages.** Download the package for your distribution from the
 [releases page](https://github.com/karsyboy/pyroshine/releases). Each release
@@ -313,6 +314,36 @@ still uses them. The packaged unit always reads
 [service override](CONFIGURATION.md#file-location-and-loading). Hosts upgraded
 from builds with a presentation layer need the
 [presentation migration](NATIVE_PRESENTATION.md#upgrade-migration).
+
+### Roll back a nightly
+
+The newest nightly on the [releases page](https://github.com/karsyboy/pyroshine/releases)
+lists the five nightlies before it under **Previous nightlies**.
+
+**Arch Linux / CachyOS.** The pacman repository keeps the same number of older
+`pyroshine-prerelease-bin` packages. Install one by its version, which is
+written without the first `-`:
+
+```sh
+sudo pacman -U https://github.com/karsyboy/pyrowave-packages/releases/download/x86_64/pyroshine-prerelease-bin-0.26.0prerelease.7-1-x86_64.pkg.tar.zst
+```
+
+The next `sudo pacman -Syu` moves you to the newest nightly again. To stay on the
+older one for now, use `sudo pacman -Syu --ignore pyroshine-prerelease-bin`.
+
+**Debian, Ubuntu, Fedora and RHEL.** Download the zip of the version you want,
+unpack it and install the package from its folder:
+
+```sh
+sudo apt install --allow-downgrades ./pyroshine_*.deb
+```
+
+```sh
+sudo rpm -U --oldpackage ./pyroshine-[0-9]*.rpm
+```
+
+Then restart the service. The install script cannot install from a zip, so
+SteamOS and other portable installs cannot roll back this way.
 
 ## Service diagnostics
 
