@@ -356,8 +356,7 @@ device rules.
 
 ### Automated validation
 
-Run the workspace checks in [CONTRIBUTING](../CONTRIBUTING.md#validation), including
-locked build/test/clippy and fmt. Input tests include model/fallback policies,
+Run the [workspace checks](../CONTRIBUTING.md#run-the-checks). Input tests include model/fallback policies,
 wire decoding, same-slot replacement, owner transfer, active-mask removal,
 reconnect, neutralization and Edge regressions. Each profile's tests check its
 identity, report mapping (Edge and Elite paddles, the Elite descriptor's size

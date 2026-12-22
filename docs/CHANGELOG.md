@@ -10,7 +10,7 @@ those discrepancies are recorded rather than rewriting release history.
 
 Add upcoming changes under **Unreleased**. The release workflow requires a dated,
 nonempty entry matching both the tag and workspace version and publishes that
-entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#publishing-a-release).
+entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ## [Unreleased]
 

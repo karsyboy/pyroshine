@@ -37,7 +37,9 @@ guide for the area you change. Each guide ends with its validation steps.
 
 | Area | Guide |
 | --- | --- |
-| Build, install from source, CI and releases | [Contributor guide](../CONTRIBUTING.md) |
+| Report a bug or open a pull request | [Contributing](../CONTRIBUTING.md) |
+| Build and install from source | [Building from source](BUILDING.md) |
+| Nightlies and stable releases | [Releasing](RELEASING.md) |
 | Coding-agent rules and upstream policy | [AGENTS.md](../AGENTS.md) |
 | Session states, negotiation, authorization, browser clients and teardown | [Session lifecycle](SESSION_LIFECYCLE.md) |
 | Mode changes, epochs and reconnect acceptance | [Reconnect validation](reconnect-validation.md) |

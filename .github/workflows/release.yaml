@@ -432,7 +432,7 @@ jobs:
   # Publish workflow of karsyboy/pyrowave-packages: stable releases as
   # pyroshine-bin, prereleases as pyroshine-prerelease-bin. Other suffixed tags
   # (v1.2.3-rc.1) are not published there. Needs the PACKAGES_DISPATCH_TOKEN
-  # secret; see CONTRIBUTING.md.
+  # secret; see docs/RELEASING.md.
   pacman:
     name: Update pacman repository
     needs: [prepare, publish]

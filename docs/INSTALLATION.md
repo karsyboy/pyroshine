@@ -16,7 +16,7 @@ getconf GNU_LIBC_VERSION
 
 A `.deb` or `.rpm` installing is not proof that an older Debian, Ubuntu,
 Fedora or RHEL release works. On an older system, upgrade the distribution or
-[build from source](../CONTRIBUTING.md#manually-building-the-app); do not
+[build from source](BUILDING.md); do not
 replace its glibc by hand. Pyroshine also needs systemd, Linux 5.3 or newer,
 and `dbus-daemon`. Game Mode and local management do not need a login,
 lingering or the host user manager. A monitor or desktop session is optional.
@@ -212,7 +212,7 @@ run it with `--uninstall`. The copy in `/opt/pyroshine/bin/` reinstalls the
 version it came with, not the latest one.
 
 For binaries you built yourself, see
-[manual installation](../CONTRIBUTING.md#manual-installation-and-upgrade).
+[install your build](BUILDING.md#install-your-build).
 
 ## Headless setup
 

@@ -553,7 +553,7 @@ main() {
   glibc="${glibc#glibc }"
   [[ -n "$glibc" ]] || die "Pyroshine needs glibc, and this system does not use it"
   if [[ "$(printf '%s\n' "$MIN_GLIBC" "$glibc" | sort -V | head -n1)" != "$MIN_GLIBC" ]]; then
-    die "Pyroshine needs glibc ${MIN_GLIBC} or newer, and ${OS_NAME} has ${glibc}. Upgrade the distro, or build from source (see CONTRIBUTING.md)."
+    die "Pyroshine needs glibc ${MIN_GLIBC} or newer, and ${OS_NAME} has ${glibc}. Upgrade the distro, or build from source (see docs/BUILDING.md)."
   fi
 
   if [[ "$METHOD" == "pacman" ]]; then

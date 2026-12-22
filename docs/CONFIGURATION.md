@@ -966,4 +966,4 @@ Logging is controlled by `MOONSHINE_LOG`, and an explicit PyroWave library can b
 `MOONSHINE_PYROWAVE_LIBRARY`. For service environment changes, use a systemd
 `[Service]` override with `Environment=...` and restart. Detailed library and
 GPU validation guidance lives in [PYROWAVE.md](PYROWAVE.md); build and installation
-instructions live in [CONTRIBUTING.md](../CONTRIBUTING.md).
+instructions live in [BUILDING.md](BUILDING.md).

@@ -155,7 +155,7 @@ run; the next graphical login uses the desktop's persisted display settings.
 A journal from another login is retained and reported, never blindly applied.
 
 For a source build, install the user unit following
-[Contributing](../CONTRIBUTING.md). The main server command can create a separate
+[Install your build](BUILDING.md#install-your-build). The main server command can create a separate
 transient user unit using its own executable when the installed unit is absent.
 The standalone `moonshine-desktop-probe` needs the guard installed or already
 started with the server executable. Use `--status` to query the running guard

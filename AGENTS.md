@@ -114,7 +114,7 @@ Other areas:
 | Native controllers | `docs/NATIVE_CONTROLLERS.md`, `docs/DUALSENSE_EDGE.md` |
 | Pairing, trust state, TLS identity | `docs/SECURITY_ADMINISTRATION.md` |
 | Tests, hardware tests, baselines | `docs/TESTING.md`, `docs/CAPABILITIES.md`, `docs/BENCHMARKING.md`, `docs/LONG_SESSION_PERFORMANCE.md` |
-| Build, packaging, releases | `CONTRIBUTING.md`, `docs/INSTALLATION.md`, `docs/NIXOS.md` |
+| Build, packaging, releases | `docs/BUILDING.md`, `docs/INSTALLATION.md`, `docs/NIXOS.md`, `docs/RELEASING.md` |
 | Release notes | `docs/CHANGELOG.md`; `docs/UPSTREAM_CHANGELOG.md` is an archive |
 
 ## Architectural rules
@@ -183,7 +183,7 @@ Other areas:
 ## Checks
 
 Run from the repository root; iterate with the narrowest test. Native build
-prerequisites are in `CONTRIBUTING.md`. CI (`.github/workflows/ci.yaml`) runs:
+prerequisites are in `docs/BUILDING.md`. CI (`.github/workflows/ci.yaml`) runs:
 
 ```sh
 cargo fmt --all -- --check
@@ -204,7 +204,7 @@ python3 scripts/known_defects.py
 
 CI also builds PyroWave and runs the ignored
 `session::stream::video::pyrowave::tests::ffi_loads_pinned_api` test against
-it; `CONTRIBUTING.md` has the invocation. Web interface changes also run
+it; `docs/TESTING.md` has the invocation. Web interface changes also run
 `npm ci && npm run typecheck && npm test && npm run build` in `web/`.
 Management tests need `dbus-daemon`.
 
@@ -232,7 +232,7 @@ Management tests need `dbus-daemon`.
 `dev` collects merged work for testing and builds a nightly prerelease from every
 merge; `main` holds tested work, and merging `dev` into it publishes the stable
 release.
-[CONTRIBUTING.md](CONTRIBUTING.md#branches-and-pull-requests) has the full path.
+[RELEASING.md](docs/RELEASING.md) has the full path.
 
 - Branch from `dev` and target pull requests at `dev`, never at `main`. Only the
   `dev` to `main` release pull request targets `main`, and it is merged with a
@@ -255,7 +255,7 @@ release.
 
 Documentation has two audiences:
 
-- **User guides** (`README.md`, `INSTALLATION.md`, `MANAGEMENT.md`,
+- **User guides** (`README.md`, `INSTALLATION.md`, `BUILDING.md`, `MANAGEMENT.md`,
   `CONFIGURATION.md`, `TIPS.md`, `SECURITY_ADMINISTRATION.md`, `NIXOS.md`):
   task-oriented, plain language, numbered steps with the command next to each
   step, who runs it and what success looks like.

@@ -1,7 +1,7 @@
 name: CI
 
 # Pull requests merge into dev; dev merges into main for a release
-# (CONTRIBUTING.md, "Branches and pull requests").
+# (docs/RELEASING.md).
 on:
   push:
     branches: [ "main", "dev" ]
@@ -52,7 +52,7 @@ jobs:
           git fetch --quiet --depth=1 origin 'refs/tags/*:refs/tags/*'
           tag="$(git tag --list | python3 scripts/changelog.py pending)"
           if [[ -z "${tag}" ]]; then
-            echo "The workspace version is already released. Prepare the next release on dev first (CONTRIBUTING.md, \"Publishing a release\")." >&2
+            echo "The workspace version is already released. Prepare the next release on dev first (docs/RELEASING.md)." >&2
             exit 1
           fi
           echo "Merging this pull request releases ${tag}." | tee -a "${GITHUB_STEP_SUMMARY}"
