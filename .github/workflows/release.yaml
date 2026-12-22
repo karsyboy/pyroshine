@@ -380,6 +380,11 @@ jobs:
         for fmt in deb rpm archlinux; do
           nfpm package --config nfpm.yaml --packager "$fmt" --target .
         done
+        # A prerelease's .deb and .rpm are named with a `~`, which GitHub publishes as `.`.
+        # Use the published names, so SHA256SUMS and the install script find the files.
+        for file in pyroshine*~*; do
+          [[ ! -e "$file" ]] || mv "$file" "${file//\~/.}"
+        done
 
     # Bare asset names, as they are downloaded: `sha256sum -c --ignore-missing SHA256SUMS` works
     # in a download folder, and the install script checks each download against this file.

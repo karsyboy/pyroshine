@@ -49,7 +49,7 @@ def zip_name(tag):
 
 
 def asset_name(name):
-    """GitHub's name for an uploaded file: it stores the `~` of .deb and .rpm prereleases as `.`."""
+    """GitHub's name for an uploaded file, where a `~` becomes `.` (SHA256SUMS up to v0.26.0-prerelease.9 has the `~`)."""
     return name.replace("~", ".")
 
 
