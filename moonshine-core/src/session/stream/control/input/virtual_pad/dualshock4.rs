@@ -215,7 +215,8 @@ impl Profile for DualShock4 {
 			bus: if self.usb { uhid::BUS_USB } else { uhid::BUS_BLUETOOTH },
 			vendor: 0x054C,
 			product: 0x05C4,
-			version: 0x0100,
+			// The HID version of the real pad on each bus; SDL's evdev mappings include it.
+			version: if self.usb { 0x0111 } else { 0x0100 },
 			descriptor: if self.usb { USB_DESCRIPTOR } else { BT_DESCRIPTOR },
 		}
 	}
@@ -268,7 +269,8 @@ impl Profile for DualShock4 {
 	fn feature_report(&mut self, number: u8) -> Option<Vec<u8>> {
 		let report = match number {
 			// Only Bluetooth reports carry a CRC.
-			USB_CALIBRATION_REPORT if self.usb => return Some(USB_CALIBRATION.to_vec()),
+			// SDL reads this one over Bluetooth too, and without it ignores the calibration.
+			USB_CALIBRATION_REPORT => return Some(USB_CALIBRATION.to_vec()),
 			CALIBRATION_REPORT if !self.usb => CALIBRATION.to_vec(),
 			PAIRING_REPORT => {
 				let mut report = PAIRING.to_vec();
@@ -436,7 +438,7 @@ mod tests {
 			&[0x40, 0x1F, 0x40, 0x1F, 0x40, 0x1F, 0xC0, 0xE0, 0xC0, 0xE0, 0xC0, 0xE0]
 		);
 		assert!(crc::check(crc::FEATURE_SEED, &calibration));
-		assert!(pad.feature_report(USB_CALIBRATION_REPORT).is_none());
+		assert_eq!(pad.feature_report(USB_CALIBRATION_REPORT).unwrap(), USB_CALIBRATION);
 		let pairing = pad.feature_report(PAIRING_REPORT).unwrap();
 		assert_eq!(&pairing[0..7], &[0x12, 0x00, 0x01, 0x33, 0x22, 0x11, 0x00]);
 		assert_eq!(pad.feature_report(FIRMWARE_REPORT).unwrap().len(), 49);
