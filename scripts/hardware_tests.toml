@@ -154,6 +154,11 @@ requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
+name = "session::compositor::xwayland_tests::big_picture_created_above_the_stream_size_fills_the_stream"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
 name = "session::compositor::xwayland_tests::maximized_window_frame_overhang_keeps_the_stream_size"
 requires = ["render-node", "xwayland"]
 timeout = 120

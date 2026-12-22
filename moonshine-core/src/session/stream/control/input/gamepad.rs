@@ -69,6 +69,8 @@ pub struct GamepadConfig {
 	pub home_button: HomeButtonConfig,
 	/// Virtual controller model; auto uses metadata and the configured fallbacks.
 	pub emulation: GamepadEmulation,
+	/// Host-side HID transport for the selected Sony model.
+	pub sony_transport: SonyTransport,
 	/// Model for a generic Xbox announcement in Auto.
 	pub xbox_fallback: XboxFallback,
 	/// Model for a generic PlayStation announcement in Auto.
@@ -127,6 +129,27 @@ impl GamepadEmulation {
 			Self::SteamControllerClassic => ProfileKind::SteamControllerClassic,
 			Self::SteamDeck => ProfileKind::SteamDeck,
 		})
+	}
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SonyTransport {
+	#[default]
+	Bluetooth,
+	Usb,
+}
+
+impl SonyTransport {
+	pub(crate) const ALL: [Self; 2] = [Self::Bluetooth, Self::Usb];
+
+	fn apply(self, model: ProfileKind) -> ProfileKind {
+		match (self, model) {
+			(Self::Usb, ProfileKind::DualShock4) => ProfileKind::DualShock4Usb,
+			(Self::Usb, ProfileKind::DualSense) => ProfileKind::DualSenseUsb,
+			(Self::Usb, ProfileKind::DualSenseEdge) => ProfileKind::DualSenseEdgeUsb,
+			_ => model,
+		}
 	}
 }
 
@@ -352,15 +375,23 @@ impl GamepadInfo {
 	}
 
 	/// This arrival with the model that `identity` names. An arrival that already
-	/// already carries model bits keeps them: the client knew better.
+	/// carries model bits keeps them: the client knew better. So does an arrival of
+	/// another family than the hardware's: the user chose that type in the client
+	/// (Nightjar's "Emulated controller" and "Connect as"), which still sends the
+	/// hardware's identity.
 	pub fn identified(mut self, identity: ControllerIdentity) -> Self {
 		if self.capabilities & MODEL_CAPABILITIES != 0 {
 			return self;
 		}
-		if let Some((kind, model)) = identity.native_model() {
-			self.kind = kind;
-			self.capabilities |= model;
-		} else if let Some(model) = identity.exact_playstation_model() {
+		let accepts = |family| self.kind == GamepadKind::Unknown || self.kind == family;
+		if let Some((family, model)) = identity.native_model() {
+			if accepts(family) {
+				self.kind = family;
+				self.capabilities |= model;
+			}
+		} else if let Some(model) = identity.exact_playstation_model()
+			&& accepts(GamepadKind::PlayStation)
+		{
 			self.kind = GamepadKind::PlayStation;
 			self.identified_model = Some(model);
 		}
@@ -421,6 +452,10 @@ impl GamepadInfo {
 	/// The virtual pad this arrival produces under `config`'s emulation policy and motion
 	/// profile. It decides both creation and whether a slot's device can be reused.
 	pub fn virtual_identity(&self, config: &GamepadConfig) -> VirtualIdentity {
+		config.sony_transport.apply(self.virtual_model(config))
+	}
+
+	fn virtual_model(&self, config: &GamepadConfig) -> ProfileKind {
 		if let Some(model) = config.emulation.forced_model() {
 			return model;
 		}
@@ -995,10 +1030,10 @@ mod compatibility_tests {
 			(0x045e, 0x0b00, XBOX, ProfileKind::XboxElite),
 			(0x045e, 0x0b05, XBOX, ProfileKind::XboxElite),
 			(0x045e, 0x0b22, XBOX, ProfileKind::XboxElite),
-			(0x28de, 0x1102, XBOX, ProfileKind::SteamControllerClassic),
+			(0x28de, 0x1102, 0, ProfileKind::SteamControllerClassic),
 			(0x28de, 0x1142, 0, ProfileKind::SteamControllerClassic),
-			(0x28de, 0x1205, XBOX, ProfileKind::SteamDeck),
-			(0x28de, 0x1302, XBOX, ProfileKind::SteamController),
+			(0x28de, 0x1205, 0, ProfileKind::SteamDeck),
+			(0x28de, 0x1302, 0, ProfileKind::SteamController),
 			(0x28de, 0x1304, 0, ProfileKind::SteamController),
 			(0x054c, 0x0df2, 2, ProfileKind::DualSenseEdge),
 			(0x054c, 0x0ce6, 2, ProfileKind::DualSense),
@@ -1040,11 +1075,44 @@ mod compatibility_tests {
 		let named = info(4, 0x800).identified(identity(0x28de, 0x1205));
 		assert_eq!(named.virtual_identity(&auto()), ProfileKind::SteamControllerClassic);
 		// An explicit emulation policy still wins over the hardware.
-		let forced = info(XBOX, 0).identified(identity(0x28de, 0x1205));
+		let forced = info(0, 0).identified(identity(0x28de, 0x1205));
 		assert_eq!(
 			forced.virtual_identity(&policy(GamepadEmulation::Xbox)),
 			ProfileKind::XboxOne
 		);
+	}
+
+	/// A family other than the hardware's is the user's choice in the client.
+	#[test]
+	fn controller_identities_keep_the_type_chosen_in_the_client() {
+		const XBOX: u8 = 1;
+		const PLAYSTATION: u8 = 2;
+		const NINTENDO: u8 = 3;
+		const STEAM: u8 = 4;
+		for (vendor, product, chosen, expected) in [
+			// DualSense, DualSense Edge and DUALSHOCK 4.
+			(0x054c, 0x0ce6, XBOX, ProfileKind::XboxOne),
+			(0x054c, 0x0df2, XBOX, ProfileKind::XboxOne),
+			(0x054c, 0x09cc, XBOX, ProfileKind::XboxOne),
+			(0x054c, 0x0ce6, NINTENDO, ProfileKind::SwitchPro),
+			(0x054c, 0x0ce6, STEAM, ProfileKind::SteamController),
+			// Xbox Elite.
+			(0x045e, 0x0b00, PLAYSTATION, ProfileKind::DualSense),
+			// Steam Controllers and the Steam Deck.
+			(0x28de, 0x1102, XBOX, ProfileKind::XboxOne),
+			(0x28de, 0x1205, XBOX, ProfileKind::XboxOne),
+			(0x28de, 0x1205, PLAYSTATION, ProfileKind::DualSense),
+			(0x28de, 0x1302, XBOX, ProfileKind::XboxOne),
+		] {
+			let arrival = info(chosen, 0x02);
+			let identified = arrival.identified(identity(vendor, product));
+			assert_eq!(identified, arrival, "{vendor:04x}:{product:04x} as {chosen}");
+			assert_eq!(
+				identified.virtual_identity(&auto()),
+				expected,
+				"{vendor:04x}:{product:04x} as {chosen}"
+			);
+		}
 	}
 
 	#[test]
@@ -1086,6 +1154,35 @@ mod compatibility_tests {
 				);
 			}
 		}
+	}
+
+	#[test]
+	fn sony_transport_applies_after_model_selection() {
+		use ProfileKind::*;
+		let mut config = GamepadConfig {
+			sony_transport: SonyTransport::Usb,
+			..auto()
+		};
+		let generic = info(2, 0);
+		let edge = info(2, GamepadCapability::DualSenseEdge as u16);
+		assert_eq!(generic.virtual_identity(&config), DualSenseUsb);
+		config.playstation_fallback = PlayStationFallback::Dualshock4;
+		assert_eq!(generic.virtual_identity(&config), DualShock4Usb);
+		assert_eq!(edge.virtual_identity(&config), DualSenseEdgeUsb);
+		assert_eq!(info(1, 0).virtual_identity(&config), XboxOne);
+		assert_eq!(
+			info(0, GamepadCapability::Gyro as u16).virtual_identity(&config),
+			DualSenseUsb
+		);
+
+		config.emulation = GamepadEmulation::Dualsense;
+		assert_eq!(edge.virtual_identity(&config), DualSenseUsb);
+		config.emulation = GamepadEmulation::DualsenseEdge;
+		assert_eq!(generic.virtual_identity(&config), DualSenseEdgeUsb);
+		config.emulation = GamepadEmulation::Playstation;
+		assert_eq!(generic.virtual_identity(&config), DualSenseUsb);
+		config.sony_transport = SonyTransport::Bluetooth;
+		assert_eq!(generic.virtual_identity(&config), DualSense);
 	}
 
 	#[test]

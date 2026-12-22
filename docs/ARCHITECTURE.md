@@ -7,7 +7,9 @@ lifecycle from startup to shutdown, and the invariants every change keeps.
 Each section links to the guide that holds the detailed contracts and their
 validation steps.
 
-Build, install, CI and release procedures live in [CONTRIBUTING.md](../CONTRIBUTING.md).
+To contribute, start with [CONTRIBUTING.md](../CONTRIBUTING.md); builds are in
+[BUILDING.md](BUILDING.md), CI in [TESTING.md](TESTING.md) and releases in
+[RELEASING.md](RELEASING.md).
 User-facing configuration lives in [CONFIGURATION.md](CONFIGURATION.md).
 
 ## Workspace

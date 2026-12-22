@@ -13,7 +13,7 @@ use crate::session::application::{
 };
 use crate::session::frame_limit::{FrameLimitMethod, FrameLimitMode, FrameLimitOverride};
 use crate::session::stream::control::input::{
-	gamepad::{GamepadEmulation, MotionProfile, PlayStationFallback, XboxFallback},
+	gamepad::{GamepadEmulation, MotionProfile, PlayStationFallback, SonyTransport, XboxFallback},
 	touchpad::{GamepadOverride, TouchpadGesture, TouchpadMode, TouchpadToggle},
 };
 
@@ -95,6 +95,8 @@ pub struct ApplicationOverride {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub(crate) gamepad_emulation: Option<GamepadEmulation>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) gamepad_sony_transport: Option<SonyTransport>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub(crate) gamepad_xbox_fallback: Option<XboxFallback>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub(crate) gamepad_playstation_fallback: Option<PlayStationFallback>,
@@ -140,6 +142,7 @@ impl ApplicationOverride {
 	fn gamepad(&self) -> GamepadOverride {
 		GamepadOverride {
 			gamepad_emulation: self.gamepad_emulation,
+			gamepad_sony_transport: self.gamepad_sony_transport,
 			gamepad_xbox_fallback: self.gamepad_xbox_fallback,
 			gamepad_playstation_fallback: self.gamepad_playstation_fallback,
 			gamepad_motion_profile: self.gamepad_motion_profile,

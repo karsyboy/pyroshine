@@ -142,6 +142,7 @@ mod ownership_tests {
 	use std::time::Duration;
 
 	const PLAYSTATION: u8 = 2;
+	const UNKNOWN: u8 = 0;
 	const XBOX: u8 = 1;
 
 	fn arrival(index: u8, kind: u8) -> InputEvent {
@@ -753,12 +754,12 @@ mod ownership_tests {
 			panic!("{count} devices were not created");
 		}
 		let (owner, _rx) = mpsc::channel(64);
-		// A Steam Deck that Nightjar announces as an Xbox pad, and an Elite
+		// A Steam Deck that Nightjar announces without a family, and an Elite
 		// Series 2 for another controller number.
 		h.send(identity(0, 0x28de, 0x1205), &owner).await;
 		h.send(identity(1, 0x045e, 0x0b22), &owner).await;
 		h.send(arrival(1, XBOX), &owner).await;
-		h.send(arrival(0, XBOX), &owner).await;
+		h.send(arrival(0, UNKNOWN), &owner).await;
 		created(&h, 2).await;
 		assert_eq!(models(&h), vec![ProfileKind::XboxElite, ProfileKind::SteamDeck]);
 		// The identity was taken: a later bare arrival is the generic model again.

@@ -218,7 +218,7 @@ a game that renders faster are captured the same way.
 ## Runtime acceptance
 
 Build with `cargo build --release --workspace`. Use the pinned PyroWave library
-from the [contributor instructions](../CONTRIBUTING.md). The commands below run
+from [building from source](BUILDING.md#build). The commands below run
 the production session/capture/encoder path, with loopback transport. They do
 not validate Moonlight decoding or a client's physical HDR display. Close an
 existing Pyroshine session before running the benchmark: it competes for the GPU.

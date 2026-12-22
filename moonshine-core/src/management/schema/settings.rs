@@ -227,7 +227,7 @@ fn input() -> Section {
 			.into_iter()
 			.map(|(path, label, help, kind)| {
 				let field = setting(&format!("stream.control.gamepad.{path}"), label, help, kind);
-				if path == "emulation" {
+				if matches!(path, "emulation" | "sony_transport") {
 					field
 				} else {
 					field

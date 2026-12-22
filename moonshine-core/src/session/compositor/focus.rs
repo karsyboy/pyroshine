@@ -394,6 +394,17 @@ impl WindowMetadata {
 				.intersects(WindowFlags::OVERLAY | WindowFlags::NOTIFICATION | WindowFlags::EXTERNAL_OVERLAY)
 	}
 
+	/// Returns `true` if a window held at the output size keeps a larger size
+	/// of its own, for the output to be fitted around it.
+	///
+	/// Only a game's size is a resolution it draws at. Steam creates Big
+	/// Picture at 1280x800 on every screen and lays it out again at the size
+	/// it is given, so keeping that size left bars beside Steam on a stream
+	/// smaller than it on one axis (half a 1080p screen).
+	pub fn keeps_size_above_output(&self) -> bool {
+		self.should_fill_output() && !self.is_steam()
+	}
+
 	/// Returns `true` if the window has skipTaskbar AND skipPager but is not fullscreen.
 	/// Gamescope: `win_skip_and_not_fullscreen()`
 	pub fn skip_and_not_fullscreen(&self) -> bool {
@@ -1212,6 +1223,14 @@ mod tests {
 	#[test]
 	fn test_steam_big_picture_is_held_at_output_size_without_the_fullscreen_state() {
 		assert!(make_meta(&[("app_id", "769")]).should_fill_output());
+	}
+
+	#[test]
+	fn test_only_a_game_keeps_a_size_above_the_output() {
+		assert!(make_meta(&[("app_id", "12345"), ("fullscreen", "true")]).keeps_size_above_output());
+		assert!(!make_meta(&[("app_id", "12345")]).keeps_size_above_output());
+		assert!(!make_meta(&[("app_id", "769")]).keeps_size_above_output());
+		assert!(!make_meta(&[("app_id", "769"), ("fullscreen", "true")]).keeps_size_above_output());
 	}
 
 	#[test]

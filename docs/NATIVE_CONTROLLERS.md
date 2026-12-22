@@ -20,8 +20,8 @@ not Steam's recognition. Valve exposes a subset of firmware features, as below.
 | Steam Deck built-in / Valve `1205` | Steam / Deck | USB uhid `28de:1205` (`hid-steam`) | Four rear buttons; QAM | Gyro/accel when SDL exposes them | Two pads with audited SDL3 + sdl2-compat; none with native SDL2 | Native simple rumble forwarded; pulse waveforms unsupported; no controller battery report |
 | Steam family without a model (upstream Moonlight's Deck) | Steam / none or both | USB uhid `28de:1302`, the 2026 Steam Controller (hidraw only) | Four rear buttons | Gyro/accel | Two trackpads | Rumble |
 | Generic PlayStation | PS / none | The configured PlayStation fallback (DualSense `054c:0ce6` by default) | Per pad | Yes | Yes | Per pad |
-| DualSense or DUALSHOCK 4 named by Nightjar | PS / identity | Bluetooth uhid `054c:0ce6` or `054c:05c4`, whatever the fallback | None | Yes | Yes | Per pad |
-| DualSense Edge / Sony `054c:0df2` | PS / Edge | Bluetooth uhid `054c:0df2` | Four native Edge controls | Yes | Yes | Rumble, LED, adaptive triggers, battery |
+| DualSense or DUALSHOCK 4 named by Nightjar | PS / identity | USB or Bluetooth uhid `054c:0ce6` or `054c:05c4`, whatever the fallback | None | Yes | Yes | Per pad |
+| DualSense Edge / Sony `054c:0df2` | PS / Edge | USB or Bluetooth uhid `054c:0df2` | Four native Edge controls | Yes | Yes | Rumble, LED, adaptive triggers, battery |
 | Nintendo / SDL Nintendo family | Nintendo / none | USB uhid `057e:2009` (`hid-nintendo`) | None | Yes | No | Rumble |
 | Unknown family with motion | none | The `motion_profile` pad (DualSense by default) | None | Yes | Per pad | Per pad |
 
@@ -34,7 +34,7 @@ Series 2 over Bluetooth LE: Linux has no uhid-compatible Series 1 transport, and
 SDL reads the paddles from the Series 2 Bluetooth report. The GIP keyboard PID
 `0b02` is deliberately excluded.
 
-**Controller type** offers Auto and all nine virtual models in
+**Controller type** offers Auto and the available virtual profiles in
 [the configuration reference](CONFIGURATION.md#streamcontrolgamepad).
 Selecting a model forces its virtual identity. The client's capabilities still
 determine which physical controls and feedback it can use. Existing
@@ -54,6 +54,30 @@ In Auto, choose one of the following fallbacks:
   DUALSHOCK 4 and DualSense Edge. **Off** uses an Xbox Wireless Controller without motion.
 
 Apply changes by restarting Pyroshine.
+
+## Choose the Sony controller transport
+
+1. Open **Settings → Controllers & keyboard** and set **Sony controller transport**
+   to **Bluetooth** (the default) or **USB**. Use **Library** to override it for an
+   individual game. This setting applies when the selected virtual model is
+   DUALSHOCK 4, DualSense or DualSense Edge, including models selected in Auto.
+2. Apply the server restart and start a new session. The virtual controller uses
+   the chosen HID transport even when the physical controller connects to the
+   client over a different bus. USB controller audio interfaces are unavailable.
+
+For a discovered application, set these fields in its existing override. For a
+manual application, use the same fields in its existing entry.
+
+```toml
+gamepad_emulation = "dualsense_edge"
+gamepad_sony_transport = "usb"
+```
+
+For local verification use `moonshine-pad-test --kind dualshock4-usb`,
+`dualsense-usb` or `dualsense-edge-usb`. Compare launch, hotplug and reconnect,
+including touchpad, motion, LED, rumble, and adaptive triggers on supported clients.
+For Windows-side enumeration and notifications through Wine or Proton, use the
+[Lutris controller hotplug probe](../examples/controller-hotplug/README.md).
 
 ## Choose a controller for a game
 
@@ -226,7 +250,11 @@ model bits of the table above, so the same native models follow. A DualSense
 or DUALSHOCK 4 has no model bit: the identity names its model directly, ahead
 of `playstation_fallback`. An arrival
 that already carries a model bit keeps it, other identities change nothing,
-and an identity still pending when the controlling peer changes is dropped:
+and an identity still pending when the controlling peer changes is dropped.
+The identity only refines an arrival of unknown family or of the family in the
+table. Nightjar sends the hardware's identity even when its **Emulated
+controller** or **Connect as** setting picks another type, so an arrival of a
+different family is the user's choice and stays as it is:
 
 | Vendor | Products | Family and model |
 | --- | --- | --- |
@@ -328,8 +356,7 @@ device rules.
 
 ### Automated validation
 
-Run the workspace checks in [CONTRIBUTING](../CONTRIBUTING.md#validation), including
-locked build/test/clippy and fmt. Input tests include model/fallback policies,
+Run the [workspace checks](../CONTRIBUTING.md#run-the-checks). Input tests include model/fallback policies,
 wire decoding, same-slot replacement, owner transfer, active-mask removal,
 reconnect, neutralization and Edge regressions. Each profile's tests check its
 identity, report mapping (Edge and Elite paddles, the Elite descriptor's size

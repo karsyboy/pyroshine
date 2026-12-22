@@ -18,7 +18,7 @@ fails on limits you pass explicitly (see [benchmarking](BENCHMARKING.md#comparin
 
 ## Hardware-independent tests and CI gates
 
-CI (`.github/workflows/ci.yaml`) runs, on every pull request to `main`:
+CI (`.github/workflows/ci.yaml`) runs on every pull request to `dev` or `main`:
 
 | Gate | Command |
 | --- | --- |
@@ -30,10 +30,11 @@ CI (`.github/workflows/ci.yaml`) runs, on every pull request to `main`:
 | Benchmark and hardware tooling | `python3 -m unittest discover -s scripts -p 'test_bench_results.py'` |
 | Documentation | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features` |
 | Unused dependencies | `cargo machete` |
-| Pinned PyroWave ABI | the `ffi_loads_pinned_api` invocation in the CI file |
+| Pinned PyroWave ABI | the `ffi_loads_pinned_api` test, [below](#hardware-tests) |
 | Known defects | `python3 scripts/known_defects.py` |
-| Changelog | `python3 scripts/changelog.py check` |
-| Vendored sources | `scripts/vendor-pixelforge.sh --check`/`--test`, `scripts/vendor-pyrowave.sh --check` |
+| Changelog and release tooling | `python3 scripts/changelog.py check`, and `python3 -m unittest discover -s scripts -p '<file>'` for `test_changelog.py` and `test_nightly_releases.py` |
+| Vendored sources | `scripts/vendor-pixelforge.sh --check`/`--test`, `scripts/vendor-pyrowave.sh --check`, `scripts/vendor-tokio-enet.sh --check`/`--test`, and `python3 -m unittest discover -s scripts -p 'test_vendor_dependency.py'` |
+| Web interface | in `web/`: `npm ci && npm run typecheck && npm test && npm run build` |
 
 The session state machine is covered by deterministic tests against a fake
 backend in `moonshine-core/src/session/manager/lifecycle_tests.rs`: every
@@ -45,6 +46,20 @@ retained controllers are in `session/stream/control/`; media epochs, endpoint
 discovery and pause/stop interruption in `session/stream/video/tests.rs` and
 `session/stream/audio/mod.rs` and `audio/pulse_server/tests/`; what an encoder answers to reported losses in
 `session/stream/video/pipeline/recovery.rs`.
+
+The parsers and protocol handlers for client input have seeded, bounded fuzz
+tests in the ordinary suite. For a longer campaign, scale their iterations and
+pick another reproducible seed:
+
+```sh
+MOONSHINE_FUZZ_ITERATIONS=50 MOONSHINE_FUZZ_SEED=7 \
+  cargo test -p moonshine-core --lib -- mutated_ arbitrary_bytes_never_panic
+```
+
+A confirmed defect that is not fixed yet can have an ignored test that states
+the correct behavior, listed in `scripts/known_defects.toml`. The known-defects
+gate requires that test to keep failing for its recorded reason; the fix removes
+its `#[ignore]` and its entry together.
 
 Managed Desktop Mode has a separate [physical KDE/GNOME acceptance matrix](DESKTOP_MODE.md#validation).
 Its injected-platform recovery tests do not establish compositor or audio compatibility.
@@ -63,6 +78,15 @@ python3 scripts/hardware_tests.py run --json ~/hw/report.json \
   --pyrowave-library /tmp/pyrowave-install/lib/libpyrowave-shared.so.1
 # A host that must exercise the GPU fails when it cannot:
 python3 scripts/hardware_tests.py run --json ~/hw/report.json --require render-node vulkan-video-encode
+```
+
+To run selected tests, name them after `--only`. This one checks the C API of
+the PyroWave library you built, as CI does:
+
+```sh
+python3 scripts/hardware_tests.py run --json ~/hw/pyrowave.json \
+  --pyrowave-library /tmp/pyrowave-install/lib/libpyrowave-shared.so.1 \
+  --only session::stream::video::pyrowave::tests::ffi_loads_pinned_api
 ```
 
 A test passes only when its harness reports exactly one passed test. Each
@@ -92,7 +116,8 @@ The sandbox tests (requirement `sandbox`: bubblewrap that can nest) run
 sandboxes named `pyroshine-test-<pid>-*` and never touch the live service's;
 the XWayland tests start private
 compositors. The device test creates virtual controllers through
-`/dev/uhid`.
+`/dev/uhid`. To check one by hand in a game or `evtest`, `moonshine-pad-test`
+creates a pad and moves its sticks, buttons and touchpad.
 
 ## Lifecycle cycles on real hardware
 

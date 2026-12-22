@@ -10,9 +10,11 @@ those discrepancies are recorded rather than rewriting release history.
 
 Add upcoming changes under **Unreleased**. The release workflow requires a dated,
 nonempty entry matching both the tag and workspace version and publishes that
-entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#publishing-a-release).
+entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ## [Unreleased]
+
+## [v0.26.0] - 2026-12-22
 
 ### Removed
 
@@ -26,6 +28,7 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Added
 
+- **Sony USB and Bluetooth profiles.** Choose the host-side HID transport for DUALSHOCK 4, DualSense and DualSense Edge globally or per game. Bluetooth remains the default.
 - **Hide files from applications, and give them longer to exit** (from upstream Moonshine, by Joshua Ferguson). `hide` in the `[sandbox]` table lists files and folders that applications must not see, such as Pyroshine's private key and the list of paired clients: in the sandbox a folder is empty and a file cannot be opened. `stop_timeout_secs` (5 seconds by default, up to 30) is how long applications get to exit when a stream stops, for games that save when they exit. Both are under Settings → Games & desktop → Sandbox. See [`[sandbox]`](CONFIGURATION.md#sandbox).
 - **Frames timed to Nightjar's screen (display phase lock).** In Game Mode, Pyroshine now takes Nightjar's phase lock reports and moves its capture timing so each frame reaches the client just before the display refreshes, at the display's exact rate (59.94 Hz included). Frames no longer drift through the refresh, waiting up to a whole refresh or being replaced before they are shown. It applies when Nightjar paces with V-Sync, and in split screen, with VRR too: the side beside the one that presents is timed to that side's frames, so both PCs' pictures go out together. A game slower than the stream is never held back. Desktop Mode keeps its own timing. See [display phase lock](PIPELINE_OPTIMIZATION.md#display-phase-lock).
 - **Nightjar uses VRR capture and stops warning about a missing virtual display** (from upstream Moonshine, by Hans Gaiser). `/serverinfo` now reports each session's display as a virtual display, which it is: Game Mode gives every session its own output at the client's size and rate. Nightjar with its VRR setting on now asks for presentation-driven capture, so a game that does not run at exactly the stream rate keeps its own frame timing, and Nightjar no longer shows "virtual display unavailable" when its virtual display setting is on. HDR is offered on it when the GPU encodes 10-bit video.
@@ -34,11 +37,17 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Changed
 
+- **NixOS: name the `main` branch in your flake input.** New work is now merged into `dev`, the repository's default branch, so `github:karsyboy/pyroshine` follows untested builds. Use `github:karsyboy/pyroshine/main` for stable releases. See [NixOS](NIXOS.md#install-and-configure).
 - **Pixelforge v0.16.0.** Pyroshine's Vulkan Video encoder library is updated to Pixelforge v0.16.0 (by Hans Gaiser; fixes #36). H.264 and HEVC streams now carry their frame rate, so decoders that take it from the stream, such as LG webOS TVs, no longer drop frames above 60 FPS. It also limits H.264 reference marking per slice and waits for the GPU to go idle before it destroys a device. Pyroshine's own Pixelforge changes are carried forward.
 - **Nightjar's wired link speed paces PyroWave.** On a wired network, Nightjar's frames are now sent at the link's burst share instead of being spread across the bitrate window. A client that reports a wireless route keeps bitrate pacing. See [transport pacing](PYROWAVE.md#transport-pacing-and-diagnostics).
 
 ### Fixed
 
+- **Steam fills the picture in Nightjar's split screen.** On a stream narrower or shorter than 1280x800, such as half of a 1080p screen (960x1080 or 1920x540) or 720p, Steam kept its 1280x800 startup size and was scaled down with black bars beside it. Steam now takes the stream's size from the start and after a resume. Games set above the stream's resolution are still shown whole.
+- **A game that just closed starts again instead of failing to resume.** When a client asked to resume and nothing was running any more, or the session was ending, Pyroshine answered "Failed to update session keys" (400), which clients could not tell from a real failure. It now answers "No running app to resume" (503) as other GameStream hosts do, and a client that launches the game instead can reuse its session key. See [client integration](CLIENT_INTEGRATION.md#resuming-when-nothing-runs).
+- **The controller type chosen in Nightjar takes effect.** Pyroshine replaced it with the type of the physical controller, so a DualSense set to Xbox in **Emulated controller** or **Connect as** still appeared as a DualSense. It now names the exact model only when the client leaves the type alone.
+- **A failed control connection is reported as such.** The status page could name input handling instead, because the input thread ends with it.
+- **Controller hotplug in Game Mode.** The sandbox publishes HID device names after mounting the devices so Wine can read their native HID descriptors on discovery.
 - **Surround sound on clients with their own Opus layout, such as LG webOS TVs.** Pyroshine now encodes 5.1 and 7.1 with the layout a client asks for in `surroundParams` and advertises it, instead of only recording it for launch scripts (from upstream Moonshine, by Ulises Britos). It applies per connection, so a client that resumes the session with another layout gets its own.
 - **The sandbox starts when Pyroshine cannot see all of `/dev`.** Under a mandatory access control policy that confines Pyroshine, as in a container, one `/dev` entry it could not look up stopped every application from starting ("Can't get type of source /dev/autofs"). Such entries are now left out (from upstream Moonshine, by Joshua Ferguson).
 - **Nightjar's high-bitrate PyroWave frames keep FEC.** A record-framed PyroWave frame too large for any protected four-block layout (from about 560 Mb/s at 60 FPS) was sent without parity. Its critical prefix, which a client needs to show the frame at all, now keeps the requested parity, as Nightjar expects; a lost detail packet then costs detail instead of the frame. See [FEC policy](PYROWAVE.md#fec-policy).

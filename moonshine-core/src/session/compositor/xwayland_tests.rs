@@ -15,11 +15,26 @@ fn launch() -> (
 	crate::session::capture::CaptureEndpoints,
 	super::LaunchedCompositor,
 ) {
-	let (stop, handles, launched, _) = launch_with_foreground();
+	launch_at(WIDTH.into(), HEIGHT.into())
+}
+
+/// [`launch`] with a stream of `width`x`height`.
+fn launch_at(
+	width: u32,
+	height: u32,
+) -> (
+	async_shutdown::ShutdownManager<SessionShutdownReason>,
+	crate::session::capture::CaptureEndpoints,
+	super::LaunchedCompositor,
+) {
+	let (stop, handles, launched, _) = launch_with_foreground(width, height);
 	(stop, handles, launched)
 }
 
-fn launch_with_foreground() -> (
+fn launch_with_foreground(
+	width: u32,
+	height: u32,
+) -> (
 	async_shutdown::ShutdownManager<SessionShutdownReason>,
 	crate::session::capture::CaptureEndpoints,
 	super::LaunchedCompositor,
@@ -33,8 +48,8 @@ fn launch_with_foreground() -> (
 			..Default::default()
 		},
 		CompositorContext {
-			width: WIDTH.into(),
-			height: HEIGHT.into(),
+			width,
+			height,
 			refresh_rate: 60,
 			hdr: false,
 			output_scale: 1.0,
@@ -50,7 +65,7 @@ fn launch_with_foreground() -> (
 #[test]
 #[ignore = "needs a GPU render node and Xwayland"]
 fn foreground_follows_primary_focus_titles_and_window_lifetime() {
-	let (stop, _handles, launched, mut foreground) = launch_with_foreground();
+	let (stop, _handles, launched, mut foreground) = launch_with_foreground(WIDTH.into(), HEIGHT.into());
 	let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
 	let root = conn.setup().roots[screen_num].root;
 	let set_title = |window, title: &str| {
@@ -1161,6 +1176,89 @@ fn fullscreen_game_above_the_stream_resolution_is_fitted_not_cropped() {
 
 	drop(conn);
 	shut_down(stop);
+}
+
+/// Steam creates its Big Picture window at 1280x800, whatever the screen is,
+/// and follows the size it is given. That default exceeds half a 1080p screen
+/// on one axis, so treating it as a game's own resolution grew the output
+/// around it and left bars beside Steam. Steam must fill the stream at every
+/// size: from the start, after its own requests, and when a client resumes.
+#[test]
+#[ignore = "needs a GPU render node and Xwayland"]
+fn big_picture_created_above_the_stream_size_fills_the_stream() {
+	const STEAM_DEFAULT: (u16, u16) = (1280, 800);
+	// Side by side, top and bottom, and a 16:9 size below Steam's default.
+	for stream in [(960u16, 1080u16), (1920, 540), (1280, 720)] {
+		let (stop, _handles, mut launched) = launch_at(stream.0.into(), stream.1.into());
+		let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
+		let root = conn.setup().roots[screen_num].root;
+
+		let steam = conn.generate_id().unwrap();
+		conn.create_window(
+			x11rb::COPY_DEPTH_FROM_PARENT,
+			steam,
+			root,
+			0,
+			0,
+			STEAM_DEFAULT.0,
+			STEAM_DEFAULT.1,
+			0,
+			WindowClass::INPUT_OUTPUT,
+			x11rb::COPY_FROM_PARENT,
+			&CreateWindowAux::new().background_pixel(0),
+		)
+		.unwrap();
+		set_cardinal(&conn, steam, b"STEAM_GAME", 769);
+		conn.map_window(steam).unwrap();
+		conn.flush().unwrap();
+		request_fullscreen(&conn, root, steam);
+		assert!(wait_until(
+			|| cardinal(&conn, root, b"_NET_ACTIVE_WINDOW") == Some(steam)
+		));
+
+		// The screen's size, and Steam's size and place on it.
+		let layout = || {
+			let size = |window| {
+				let geometry = conn.get_geometry(window).unwrap().reply().unwrap();
+				(geometry.width, geometry.height)
+			};
+			let place = conn.translate_coordinates(steam, root, 0, 0).unwrap().reply().unwrap();
+			(size(root), size(steam), (place.dst_x, place.dst_y))
+		};
+		let fills = |stream| wait_until(|| layout() == (stream, stream, (0, 0)));
+		let settle = || std::thread::sleep(std::time::Duration::from_millis(300));
+
+		assert!(fills(stream), "at start on {stream:?}: {:?}", layout());
+		conn.configure_window(
+			steam,
+			&x11rb::protocol::xproto::ConfigureWindowAux::new()
+				.width(u32::from(STEAM_DEFAULT.0))
+				.height(u32::from(STEAM_DEFAULT.1)),
+		)
+		.unwrap();
+		conn.flush().unwrap();
+		settle();
+		assert!(fills(stream), "after its request on {stream:?}: {:?}", layout());
+
+		// A client resuming full screen, then split again.
+		for resumed in [(1920u16, 1080u16), stream] {
+			tokio::runtime::Builder::new_current_thread()
+				.build()
+				.unwrap()
+				.block_on(launched.reconfigure(crate::session::capture::OutputMode {
+					width: resumed.0.into(),
+					height: resumed.1.into(),
+					refresh_rate: 60,
+					hdr: false,
+					capture_pacing: crate::session::capture::CapturePacing::Fixed,
+				}))
+				.expect("live reconfiguration");
+			assert!(fills(resumed), "resumed at {resumed:?}: {:?}", layout());
+		}
+
+		drop(conn);
+		shut_down(stop);
+	}
 }
 
 /// A maximized Wine window overhangs the screen by its frame on every side,

@@ -3,10 +3,26 @@ description: Installs system dependencies for Moonshine
 runs:
   using: composite
   steps:
-    - name: Install dependencies
+    # The Ubuntu mirror sometimes takes ten minutes to serve these. The same
+    # packages are missing from every machine with the same runner image.
+    - name: Identify the runner image
+      id: image
+      run: echo "version=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
+      shell: bash
+
+    - name: Restore packages
+      id: packages
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/packages
+        key: packages-${{ steps.image.outputs.version }}-${{ runner.arch }}-${{ hashFiles('.github/actions/install-dependencies/*') }}
+
+    - name: Download packages
+      if: steps.packages.outputs.cache-hit != 'true'
       run: |
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends \
+        apt() { sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::Retries=3 "$@"; }
+        apt update
+        apt install -y --no-install-recommends --download-only \
           build-essential \
           clang \
           cmake \
@@ -21,4 +37,10 @@ runs:
           libwayland-dev \
           libxkbcommon-dev \
           pkg-config
+        mkdir -p "$RUNNER_TEMP/packages"
+        cp /var/cache/apt/archives/*.deb "$RUNNER_TEMP/packages/"
+      shell: bash
+
+    - name: Install packages
+      run: sudo apt-get install -y --no-install-recommends "$RUNNER_TEMP"/packages/*.deb
       shell: bash

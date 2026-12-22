@@ -102,6 +102,7 @@
           "moonlight_tvos_workaround": false,
           "motion_profile": "dualsense",
           "playstation_fallback": "dualsense",
+          "sony_transport": "bluetooth",
           "touchpad_corner": "on",
           "touchpad_mode": "native",
           "touchpad_options_switch": "disabled",
@@ -466,6 +467,33 @@
         },
         "label": "Controller type",
         "path": "stream.control.gamepad.emulation",
+        "required": false,
+        "section": "input"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Controllers",
+        "help": "Choose how DUALSHOCK 4, DualSense, and DualSense Edge appear to the game.",
+        "kind": {
+          "options": [
+            {
+              "description": "Use the wireless Sony HID reports.",
+              "label": "Bluetooth",
+              "value": "bluetooth"
+            },
+            {
+              "description": "Use the wired Sony HID reports.",
+              "label": "USB",
+              "value": "usb"
+            }
+          ],
+          "type": "choice",
+          "unset_label": null
+        },
+        "label": "Sony controller transport",
+        "path": "stream.control.gamepad.sony_transport",
         "required": false,
         "section": "input"
       },
@@ -2794,6 +2822,33 @@
               "applies_when": [],
               "caution": null,
               "heading": null,
+              "help": "Choose how DUALSHOCK 4, DualSense, and DualSense Edge appear to the game.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Use the wireless Sony HID reports.",
+                    "label": "Bluetooth",
+                    "value": "bluetooth"
+                  },
+                  {
+                    "description": "Use the wired Sony HID reports.",
+                    "label": "USB",
+                    "value": "usb"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Global setting"
+              },
+              "label": "Sony controller transport",
+              "path": "gamepad_sony_transport",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": false,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
               "help": "With Automatic selected, choose the model for an Xbox controller announced without an identifiable model.",
               "kind": {
                 "options": [
@@ -3656,6 +3711,33 @@
               },
               "label": "Controller type",
               "path": "gamepad_emulation",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": false,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Choose how DUALSHOCK 4, DualSense, and DualSense Edge appear to the game.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Use the wireless Sony HID reports.",
+                    "label": "Bluetooth",
+                    "value": "bluetooth"
+                  },
+                  {
+                    "description": "Use the wired Sony HID reports.",
+                    "label": "USB",
+                    "value": "usb"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Inherit"
+              },
+              "label": "Sony controller transport",
+              "path": "gamepad_sony_transport",
               "required": false,
               "section": "applications"
             },

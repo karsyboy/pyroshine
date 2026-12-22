@@ -68,6 +68,15 @@ impl SessionManager {
 		sender
 	}
 
+	/// Ask the live test session to stop, as its application's exit does,
+	/// before any teardown takes it over.
+	pub(crate) async fn request_stop_for_test(&self) {
+		let mut guard = self.core.lock().await;
+		let stop = &guard.live().expect("a live test session").record.stop;
+		stop.trigger_shutdown(super::SessionShutdownReason::ApplicationStopped)
+			.unwrap();
+	}
+
 	/// Attach a Steam game state to the live test session, as launching a
 	/// Steam game does.
 	pub(crate) async fn report_steam_game_for_test(

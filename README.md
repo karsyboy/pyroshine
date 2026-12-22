@@ -3,105 +3,70 @@
 <p align="center"><img src="assets/logo-no-text.png" alt="Pyroshine" width="160"></p>
 
 <p align="center">
-  <a href="https://github.com/karsyboy/pyroshine/actions/workflows/ci.yaml"><img src="https://github.com/karsyboy/pyroshine/actions/workflows/ci.yaml/badge.svg" alt="CI status"></a>
-  <a href="https://github.com/karsyboy/pyroshine/actions/workflows/release.yaml"><img src="https://github.com/karsyboy/pyroshine/actions/workflows/release.yaml/badge.svg" alt="Release status"></a>
+  <a href="https://github.com/karsyboy/pyroshine/actions/workflows/ci.yaml"><img src="https://github.com/karsyboy/pyroshine/actions/workflows/ci.yaml/badge.svg?branch=main" alt="CI status"></a>
+  <a href="https://github.com/karsyboy/pyroshine/actions/workflows/stable.yaml"><img src="https://github.com/karsyboy/pyroshine/actions/workflows/stable.yaml/badge.svg?branch=main" alt="Release status"></a>
+  <a href="https://github.com/karsyboy/pyroshine/actions/workflows/nightly.yaml"><img src="https://github.com/karsyboy/pyroshine/actions/workflows/nightly.yaml/badge.svg?branch=dev" alt="Nightly status"></a>
 </p>
 
 Pyroshine is a Linux game-streaming server based on
-[Moonshine](https://github.com/hgaiser/moonshine). It runs each game in its
-own hidden session on the host and streams it to
+[Moonshine](https://github.com/hgaiser/moonshine). It runs each game in its own
+hidden session and streams it to
 [Nightjar](https://github.com/RamazanKara/nightjar) or another
-[Moonlight](https://moonlight-stream.org/)-compatible client. Your desktop
-stays usable while you stream, and the host needs no monitor or desktop login.
-Nightjar runs on Windows, Linux, macOS, Android, iOS and the
-[Steam Deck](https://github.com/RamazanKara/nightjar/blob/main/docs/steam-deck.md).
+[Moonlight](https://moonlight-stream.org/)-compatible client. Your desktop stays
+usable while you stream, and the host needs no monitor or desktop login.
 
-- H.264, HEVC and AV1 hardware encoding for any Moonlight-compatible client.
-- PyroWave, a high-bandwidth wavelet codec for Nightjar on a fast local
-  network, in 4:2:0 or 4:4:4, SDR or HDR10.
-- [Native HDR](docs/NATIVE_PRESENTATION.md), and VRR capture when the client
-  asks for it (Nightjar's Real VRR).
-- Keyboard, mouse, touch, pen, controllers with haptics, and surround sound.
-  Xbox Elite, Steam Controller, Steam Deck and DualSense Edge stream as
-  themselves with Nightjar ([details](docs/NATIVE_CONTROLLERS.md)).
-- A [web interface](docs/MANAGEMENT.md) for pairing, settings, applications,
-  stream status and diagnostics, which also streams to a browser. A tray icon
-  appears while you are signed in to a desktop.
+- **Video:** H.264, HEVC and AV1 hardware encoding for any Moonlight-compatible
+  client, and PyroWave, a high-bandwidth codec for Nightjar on a fast local
+  network. [HDR](docs/NATIVE_PRESENTATION.md) and variable refresh rate are
+  supported.
+- **Input and audio:** keyboard, mouse, touch, pen, surround sound, microphone,
+  and controllers with haptics. With Nightjar, models such as DualSense Edge,
+  Xbox Elite and Steam Controller [appear as themselves](docs/NATIVE_CONTROLLERS.md).
+- **Your real desktop:** optional [Desktop Mode](docs/DESKTOP_MODE.md) streams
+  the KDE Plasma or GNOME desktop you are signed in to.
+- **Web interface:** [pair devices, change settings, manage applications, watch
+  the stream](docs/MANAGEMENT.md), or play in the browser. A tray icon appears
+  while you are signed in to a desktop.
 
 ## Requirements
 
-- **System:** x86_64 Linux with systemd and **glibc 2.39 or newer** for the
-  prebuilt releases (check with `getconf GNU_LIBC_VERSION`). Older systems
-  need a [source build](CONTRIBUTING.md#manually-building-the-app).
-- **GPU:** one GPU that both captures and encodes. For H.264/HEVC/AV1 it needs
-  a hardware encoder; Intel GPUs also need `intel-media-driver`. A GPU without
-  one can still stream PyroWave to Nightjar. The health check in
-  [step 2](#2-start) tells you what your GPU supports; see
-  [GPU compatibility](docs/GPU_COMPATIBILITY.md).
-- **Steam:** native Steam installed at `/usr/bin/steam` by the user who will
-  stream. Flatpak Steam and other launchers work after
-  [a configuration change](docs/TIPS.md#steam-or-games-are-missing).
-- **Client:** [Nightjar](https://github.com/RamazanKara/nightjar), or Moonlight
-  6.0 or newer, on a trusted LAN or VPN.
+- **System:** x86_64 Linux with systemd and glibc 2.39 or newer (check with
+  `getconf GNU_LIBC_VERSION`). On an older system,
+  [build from source](docs/BUILDING.md).
+- **GPU:** a GPU with a hardware video encoder. Intel GPUs also need
+  `intel-media-driver`. A GPU without an encoder can still stream PyroWave to
+  Nightjar. See [GPU compatibility](docs/GPU_COMPATIBILITY.md).
+- **Steam:** native Steam at `/usr/bin/steam`. Flatpak Steam and other launchers
+  need [a configuration change](docs/TIPS.md#steam-or-games-are-missing).
+- **Client:** Nightjar (Windows, Linux, macOS, Android, iOS or Steam Deck), or
+  Moonlight 6.0 or newer, on a trusted LAN or VPN.
 
-PyroWave additionally needs Nightjar and a hardware Vulkan GPU on both ends.
-HDR needs a compatible game, client and display. Both are optional. The full
-list is in [platform compatibility](docs/INSTALLATION.md#platform-compatibility).
-
-## Installation
-
-Pick the row for your host, then follow the [quick start](#quick-start).
-
-| Host | How to install | Notes |
-| --- | --- | --- |
-| Arch Linux, CachyOS | [`[pyrowave]` pacman repository](#1-install) | Updates arrive with `sudo pacman -Syu`. |
-| Debian, Ubuntu, Fedora, RHEL | [Release package](#1-install) | Or use the install script, which picks the package for you. |
-| Fedora Atomic (Bazzite, Silverblue, Kinoite) | [Install script](docs/INSTALLATION.md#install-script-and-steamos) | Reboot after installing, before step 2. |
-| SteamOS and other distributions | [Install script](docs/INSTALLATION.md#install-script-and-steamos) | Installs to `/opt/pyroshine`; run in Desktop Mode. |
-| Any host without a desktop login | One of the above, plus [headless setup](docs/INSTALLATION.md#headless-setup) | Needed for logged-out streaming and gamepads. |
-| NixOS | [NixOS guide](docs/NIXOS.md) | Uses the `moonshine` command and `moonshine.service`. |
-
-Every installation includes the server, the web interface and the tray. It
-does not start the server or open the firewall. Upgrades and every other
-method are in the [installation guide](docs/INSTALLATION.md).
+HDR also needs a compatible game, client and display. The full list is in
+[platform compatibility](docs/INSTALLATION.md#platform-compatibility).
 
 ## Quick start
 
-Run each command **on the host, as the user who owns your Steam library**
-(the streaming user). Do not run Pyroshine as root; commands that need root
-start with `sudo`.
+Run each command **on the host, as the user who owns your Steam library**. Do
+not run Pyroshine as root; commands that need root start with `sudo`.
 
 ### 1. Install
 
-1. Install Steam and at least one game as the streaming user.
-2. Install Pyroshine for your system:
+Install Steam and at least one game first. Then install Pyroshine:
 
-   - **Arch Linux / CachyOS:** add the
-     [`[pyrowave]` repository](https://github.com/karsyboy/pyrowave-packages#setup),
-     then run:
+| Host | How to install |
+| --- | --- |
+| Arch Linux, CachyOS | Add the [`[pyrowave]` repository](https://github.com/karsyboy/pyrowave-packages#setup), then run `sudo pacman -Syu pyroshine-bin` |
+| Debian, Ubuntu | Download the `.deb` from the [latest release](https://github.com/karsyboy/pyroshine/releases/latest), then run `sudo apt install ./pyroshine_*.deb` |
+| Fedora, RHEL | Download the `.rpm` from the [latest release](https://github.com/karsyboy/pyroshine/releases/latest), then run `sudo dnf install ./pyroshine-[0-9]*.rpm` |
+| Fedora Atomic (Bazzite, Silverblue, Kinoite) | Use the [install script](docs/INSTALLATION.md#install-script-and-steamos), then reboot |
+| SteamOS and other distributions | Use the [install script](docs/INSTALLATION.md#install-script-and-steamos); on SteamOS, in Desktop Mode |
+| NixOS | Follow the [NixOS guide](docs/NIXOS.md) instead of this quick start |
 
-     ```sh
-     sudo pacman -Syu pyroshine-bin
-     ```
+If nobody signs in to a desktop on the host, also do the
+[headless setup](docs/INSTALLATION.md#headless-setup), which gamepads need.
 
-   - **Debian / Ubuntu / Fedora / RHEL:** download your package from the
-     [releases page](https://github.com/karsyboy/pyroshine/releases), then
-     run one of these in the download folder:
-
-     ```sh
-     sudo apt install ./pyroshine_*.deb
-     ```
-
-     ```sh
-     sudo dnf install ./pyroshine-[0-9]*.rpm
-     ```
-
-   - **Fedora Atomic, SteamOS and other distributions:** follow the
-     [install script guide](docs/INSTALLATION.md#install-script-and-steamos),
-     then come back to step 2.
-
-3. On a headless host, complete the
-   [headless setup](docs/INSTALLATION.md#headless-setup) now.
+Installing does not start the server or open the firewall. Upgrades and nightly
+builds are in the [installation guide](docs/INSTALLATION.md).
 
 ### 2. Start
 
@@ -182,20 +147,18 @@ active stream: select **Restart now** in the web interface.
 
 ## Streaming with PyroWave
 
-1. Pair Nightjar as above.
-2. In Nightjar's settings, choose **PyroWave** as the video codec. It is
-   offered when the client's GPU can decode it and the host advertises it.
-3. Start with SDR and 4:2:0. Turn on HDR or 4:4:4 once that works.
-4. Pick a bitrate your network can carry. PyroWave needs far more bandwidth
-   than the standard codecs; on a wired link, Nightjar's default for the
-   resolution and link speed is a good start.
+PyroWave needs Nightjar, a hardware Vulkan GPU on both ends and far more
+bandwidth than the other codecs.
+
+1. In Nightjar's settings, choose **PyroWave** as the video codec. It is offered
+   when both the host and the client's GPU support it.
+2. Start with SDR and 4:2:0. Turn on HDR or 4:4:4 once that works.
+3. Keep Nightjar's default bitrate at first; it follows your resolution, frame rate
+   and codec.
 
 If the host cannot stream the chosen mode, the stream fails with an error
-instead of switching codecs. See
-[Nightjar's PyroWave notes](https://github.com/RamazanKara/nightjar/blob/main/docs/pyrowave-decode.md)
-for the client side and the
-[PyroWave bitrate tip](docs/TIPS.md#stop-high-pyrowave-bitrates-from-losing-frames-on-the-host)
-for links of 1 Gb/s and faster.
+instead of switching codecs. On links of 1 Gb/s and faster, see the
+[bitrate tip](docs/TIPS.md#stop-high-pyrowave-bitrates-from-losing-frames-on-the-host).
 
 ## Troubleshooting
 
@@ -209,11 +172,8 @@ for links of 1 Gb/s and faster.
 | A launch or stream fails with an error | [Why a launch failed](docs/TIPS.md#read-why-a-launch-or-stream-failed) |
 | PyroWave is not offered | [PyroWave unavailable](docs/TIPS.md#pyrowave-is-not-offered) |
 
-When you [report a bug](https://github.com/karsyboy/pyroshine/issues), attach
-a support bundle: run `pyroshine diag` as the streaming user, or use
-**Logs → Diagnostics → Save support bundle**
-([details](docs/TIPS.md#collect-a-support-bundle)). Also say which client and
-stream settings you used.
+Found a bug? [Report it](CONTRIBUTING.md#report-a-bug) with a support bundle from
+`pyroshine diag`.
 
 ## Documentation
 
@@ -223,13 +183,18 @@ stream settings you used.
 - [Configuration reference](docs/CONFIGURATION.md)
 - [NixOS](docs/NIXOS.md)
 - [All documentation](docs/README.md)
-- [Building, testing and releasing](CONTRIBUTING.md)
+- [Changelog](docs/CHANGELOG.md)
+
+## Contributing
+
+Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md)
+covers both in a few steps; pull requests go to the `dev` branch.
 
 ## AI-assisted development
 
-AI coding tools, including Codex, assist implementation, testing and documentation.
-The maintainer directs the project. All changes require the same review,
-validation and security standards, whether written by a human or with AI assistance.
+AI coding tools, including Claude Code and Codex, help with implementation,
+testing and documentation. The maintainer directs the project, and every change
+meets the same review, validation and security standards.
 
 ## License and credits
 

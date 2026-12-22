@@ -53,10 +53,11 @@ describe("settings that depend on another", () => {
   it("offers model-specific controller choices and separate Auto fallbacks", () => {
     const prefix = "stream.control.gamepad";
     const controller = field(`${prefix}.emulation`).kind;
+    const transport = field(`${prefix}.sony_transport`);
     const xbox = field(`${prefix}.xbox_fallback`);
     const playstation = field(`${prefix}.playstation_fallback`);
     const motion = field(`${prefix}.motion_profile`);
-    if (controller.type !== "choice" || xbox.kind.type !== "choice" || playstation.kind.type !== "choice" || motion.kind.type !== "choice") {
+    if (controller.type !== "choice" || transport.kind.type !== "choice" || xbox.kind.type !== "choice" || playstation.kind.type !== "choice" || motion.kind.type !== "choice") {
       throw new Error("Controller settings should be choices");
     }
     expect(controller.options.filter((option) => !option.legacy).map((option) => option.label)).toEqual([
@@ -64,7 +65,9 @@ describe("settings that depend on another", () => {
       "DUALSHOCK 4", "DualSense", "DualSense Edge", "Nintendo Switch Pro Controller",
       "Steam Controller (2015)", "Steam Controller (2026)", "Steam Deck",
     ]);
-    expect(controller.options.find((option) => option.legacy)?.value).toBe("playstation");
+    expect(controller.options.filter((option) => option.legacy).map((option) => option.value)).toEqual(["playstation"]);
+    expect(transport.kind.options.map((option) => option.value)).toEqual(["bluetooth", "usb"]);
+    expect(applies(transport, setPath(defaults, `${prefix}.emulation`, "dualsense"))).toBe(true);
     expect(xbox.kind.options.map((option) => option.label)).toEqual([
       "Xbox Wireless Controller", "Xbox Elite Wireless Controller Series 2",
     ]);

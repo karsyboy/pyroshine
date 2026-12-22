@@ -54,7 +54,10 @@ pub(crate) enum ProfileKind {
 	DualSense,
 	/// A DualSense Edge: a DualSense with four back and function buttons.
 	DualSenseEdge,
+	DualSenseUsb,
+	DualSenseEdgeUsb,
 	DualShock4,
+	DualShock4Usb,
 	SwitchPro,
 	/// The Steam Controller (2026 model).
 	SteamController,
@@ -75,9 +78,9 @@ impl ProfileKind {
 
 	pub(crate) fn model_label(self) -> &'static str {
 		match self {
-			Self::DualSense => "DualSense",
-			Self::DualSenseEdge => "DualSense Edge",
-			Self::DualShock4 => "DUALSHOCK 4",
+			Self::DualSense | Self::DualSenseUsb => "DualSense",
+			Self::DualSenseEdge | Self::DualSenseEdgeUsb => "DualSense Edge",
+			Self::DualShock4 | Self::DualShock4Usb => "DUALSHOCK 4",
 			Self::SwitchPro => "Nintendo Switch Pro Controller",
 			Self::SteamController => "Steam Controller (2026)",
 			Self::SteamControllerClassic => "Steam Controller (2015)",
@@ -91,9 +94,9 @@ impl ProfileKind {
 	/// the vendor and product ID instead.
 	pub fn name(self) -> &'static str {
 		match self {
-			Self::DualSense => "Moonshine PS5 controller",
-			Self::DualSenseEdge => "Moonshine DualSense Edge controller",
-			Self::DualShock4 => "Moonshine PS4 controller",
+			Self::DualSense | Self::DualSenseUsb => "Moonshine PS5 controller",
+			Self::DualSenseEdge | Self::DualSenseEdgeUsb => "Moonshine DualSense Edge controller",
+			Self::DualShock4 | Self::DualShock4Usb => "Moonshine PS4 controller",
 			Self::SwitchPro => "Moonshine Switch controller",
 			Self::SteamController => "Moonshine Steam controller",
 			// hid-steam names its own input devices; these keep the native product names.
@@ -121,9 +124,12 @@ impl ProfileKind {
 
 	fn profile(self, mac: [u8; 6]) -> Box<dyn Profile> {
 		match self {
-			Self::DualSense => Box::new(dualsense::DualSense::new(mac, false)),
-			Self::DualSenseEdge => Box::new(dualsense::DualSense::new(mac, true)),
-			Self::DualShock4 => Box::new(dualshock4::DualShock4::new(mac)),
+			Self::DualSense => Box::new(dualsense::DualSense::new(mac, false, false)),
+			Self::DualSenseUsb => Box::new(dualsense::DualSense::new(mac, false, true)),
+			Self::DualSenseEdge => Box::new(dualsense::DualSense::new(mac, true, false)),
+			Self::DualSenseEdgeUsb => Box::new(dualsense::DualSense::new(mac, true, true)),
+			Self::DualShock4 => Box::new(dualshock4::DualShock4::new(mac, false)),
+			Self::DualShock4Usb => Box::new(dualshock4::DualShock4::new(mac, true)),
 			Self::SwitchPro => Box::new(switch_pro::SwitchPro::new(mac)),
 			Self::SteamController => Box::new(steam_controller::SteamController::new(mac)),
 			Self::SteamControllerClassic => Box::new(steam_native::SteamNative::new(mac, false)),

@@ -74,6 +74,24 @@ class ChangelogTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "latest dated"):
             changelog.release_notes(self.root)
 
+    def test_version_in_development_needs_no_entry_yet(self):
+        self.set_version("1.3.0")
+        with self.assertRaisesRegex(ValueError, "Version copies differ"):
+            changelog.check_workspace(self.root)
+        changelog.sync_versions(self.root)
+        changelog.check_workspace(self.root)
+        with self.assertRaisesRegex(ValueError, "latest dated"):
+            changelog.pending(self.root, ["v1.2.3"])
+        self.assertEqual(
+            changelog.nightly(self.root, "2026-10-01", ["v1.2.3", "v1.2.4-prerelease.1"]), "v1.3.0-prerelease.1"
+        )
+
+    def test_workspace_version_below_the_latest_entry_is_rejected(self):
+        self.set_version("1.2.2")
+        changelog.sync_versions(self.root)
+        with self.assertRaisesRegex(ValueError, "latest dated"):
+            changelog.check_workspace(self.root)
+
     def test_empty_or_placeholder_notes_block_release(self):
         for notes in ["", "- TODO", "- TBD"]:
             with self.subTest(notes=notes):
@@ -156,6 +174,57 @@ class ChangelogTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unreleased"):
             changelog.prepare(self.root, "2026-10-01")
         self.assertEqual(self.path.read_text(), before)
+
+    def test_pending_release_must_be_prepared_and_complete(self):
+        self.assertIsNone(changelog.pending(self.root, ["v1.2.2", "v1.2.3"]), "already released")
+        with self.assertRaisesRegex(ValueError, "Unreleased still has notes"):
+            changelog.pending(self.root, ["v1.2.2"])
+        self.set_version("1.2.4")
+        with self.assertRaises(ValueError):
+            changelog.pending(self.root, ["v1.2.3"])
+        changelog.prepare(self.root, "2026-10-01")
+        self.assertEqual(changelog.pending(self.root, ["v1.2.3", "v1.2.4-prerelease.1"]), "v1.2.4")
+
+    def test_pending_release_must_be_newer_than_every_release(self):
+        self.set_version("1.2.4")
+        changelog.prepare(self.root, "2026-10-01")
+        with self.assertRaisesRegex(ValueError, "older than the latest release, v1.10.0"):
+            changelog.pending(self.root, ["v1.2.3", "v1.9.0", "v1.10.0"])
+        self.assertEqual(changelog.pending(self.root, ["v1.2.3", "v1.3.0-prerelease.1", "v0.16.1.1"]), "v1.2.4")
+
+    def test_pending_release_is_never_a_prerelease(self):
+        self.set_version("1.2.4-prerelease.1")
+        changelog.prepare(self.root, "2026-10-01")
+        with self.assertRaisesRegex(ValueError, "stable versions only"):
+            changelog.pending(self.root, ["v1.2.3"])
+
+    def test_nightly_numbers_the_next_patch_and_keeps_history(self):
+        old_history = self.path.read_text().split("## [v1.2.3]", 1)[1]
+        tags = ["v1.2.2", "v1.2.3", "v1.2.3-prerelease.7", "v1.2.4-prerelease.2", "v1.2.4-prerelease.10"]
+        self.assertEqual(changelog.nightly(self.root, "2026-10-01", tags), "v1.2.4-prerelease.11")
+        self.assertEqual(changelog.workspace_version(self.root), "1.2.4-prerelease.11")
+        self.assertEqual(
+            changelog.release_notes(self.root, "v1.2.4-prerelease.11"), "### Fixed\n\n- Next release fix.\n"
+        )
+        self.assertEqual(self.path.read_text().split("## [v1.2.3]", 1)[1], old_history)
+
+    def test_nightly_without_notes_says_so(self):
+        self.path.write_text(self.path.read_text().replace("### Fixed\n\n- Next release fix.\n\n", "", 1))
+        tag = changelog.nightly(self.root, "2026-10-01", ["v1.2.3"])
+        self.assertEqual(tag, "v1.2.4-prerelease.1")
+        self.assertIn("No user-visible changes", changelog.release_notes(self.root, tag))
+
+    def test_nightly_of_a_prepared_release_is_its_candidate(self):
+        self.set_version("1.3.0")
+        changelog.prepare(self.root, "2026-10-01")
+        text = self.path.read_text()
+        self.path.write_text(text.replace("## [Unreleased]\n", "## [Unreleased]\n\n### Added\n\n- Late addition.\n", 1))
+        tag = changelog.nightly(self.root, "2026-10-02", ["v1.2.3", "v1.2.4-prerelease.4"])
+        self.assertEqual(tag, "v1.3.0-prerelease.1")
+        notes = changelog.release_notes(self.root, tag)
+        self.assertIn("Late addition.", notes)
+        self.assertIn("Next release fix.", notes)
+        self.assertNotIn("v1.3.0", changelog.sections(self.path.read_text()))
 
     def test_new_tags_require_semver_but_preserve_legacy_history(self):
         self.path.write_text(self.path.read_text() + "\n## [v0.16.1.1] - 2026-09-28\n\n- Legacy notes.\n")

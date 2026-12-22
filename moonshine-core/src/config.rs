@@ -405,7 +405,7 @@ mod tests {
 	#[test]
 	fn gamepad_overrides_distinguish_inherit_from_auto() {
 		use crate::session::stream::control::input::gamepad::{
-			GamepadEmulation, MotionProfile, PlayStationFallback, XboxFallback,
+			GamepadEmulation, MotionProfile, PlayStationFallback, SonyTransport, XboxFallback,
 		};
 		use crate::session::stream::control::input::touchpad::{TouchpadGesture, TouchpadMode, TouchpadToggle};
 
@@ -429,6 +429,7 @@ command = ["game"]
 gamepad_emulation = "auto"
 gamepad_xbox_fallback = "xbox"
 gamepad_playstation_fallback = "dualsense"
+gamepad_sony_transport = "usb"
 touchpad_mode = "native"
 touchpad_options_switch = "off"
 
@@ -437,6 +438,7 @@ key = "lutris:game"
 gamepad_emulation = "auto"
 gamepad_xbox_fallback = "xbox"
 gamepad_motion_profile = "dualsense_edge"
+gamepad_sony_transport = "usb"
 touchpad_scroll = "off"
 touchpad_options_switch = "l3_r3"
 "#,
@@ -450,6 +452,7 @@ touchpad_options_switch = "l3_r3"
 		};
 		let inherited = resolve(&config.applications[0]);
 		assert_eq!(inherited.emulation, GamepadEmulation::Xbox);
+		assert_eq!(inherited.sony_transport, SonyTransport::Bluetooth);
 		assert_eq!(inherited.xbox_fallback, XboxFallback::XboxElite);
 		assert_eq!(inherited.playstation_fallback, PlayStationFallback::DualsenseEdge);
 		assert_eq!(inherited.touchpad.touchpad_mode, TouchpadMode::Both);
@@ -457,6 +460,7 @@ touchpad_options_switch = "l3_r3"
 		assert_eq!(inherited.touchpad.touchpad_scroll, TouchpadGesture::On);
 		let auto = resolve(&config.applications[1]);
 		assert_eq!(auto.emulation, GamepadEmulation::Auto);
+		assert_eq!(auto.sony_transport, SonyTransport::Usb);
 		assert_eq!(auto.xbox_fallback, XboxFallback::Xbox);
 		assert_eq!(auto.playstation_fallback, PlayStationFallback::Dualsense);
 		assert_eq!(auto.motion_profile, MotionProfile::Dualsense);
@@ -467,6 +471,7 @@ touchpad_options_switch = "l3_r3"
 		config.application_overrides[0].apply(&mut discovered);
 		let discovered = resolve(&discovered);
 		assert_eq!(discovered.emulation, GamepadEmulation::Auto);
+		assert_eq!(discovered.sony_transport, SonyTransport::Usb);
 		assert_eq!(discovered.xbox_fallback, XboxFallback::Xbox);
 		assert_eq!(discovered.motion_profile, MotionProfile::DualsenseEdge);
 		assert_eq!(discovered.touchpad.touchpad_scroll, TouchpadGesture::Off);

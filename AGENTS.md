@@ -114,7 +114,7 @@ Other areas:
 | Native controllers | `docs/NATIVE_CONTROLLERS.md`, `docs/DUALSENSE_EDGE.md` |
 | Pairing, trust state, TLS identity | `docs/SECURITY_ADMINISTRATION.md` |
 | Tests, hardware tests, baselines | `docs/TESTING.md`, `docs/CAPABILITIES.md`, `docs/BENCHMARKING.md`, `docs/LONG_SESSION_PERFORMANCE.md` |
-| Build, packaging, releases | `CONTRIBUTING.md`, `docs/INSTALLATION.md`, `docs/NIXOS.md` |
+| Build, packaging, releases | `docs/BUILDING.md`, `docs/INSTALLATION.md`, `docs/NIXOS.md`, `docs/RELEASING.md` |
 | Release notes | `docs/CHANGELOG.md`; `docs/UPSTREAM_CHANGELOG.md` is an archive |
 
 ## Architectural rules
@@ -183,7 +183,7 @@ Other areas:
 ## Checks
 
 Run from the repository root; iterate with the narrowest test. Native build
-prerequisites are in `CONTRIBUTING.md`. CI (`.github/workflows/ci.yaml`) runs:
+prerequisites are in `docs/BUILDING.md`. CI (`.github/workflows/ci.yaml`) runs:
 
 ```sh
 cargo fmt --all -- --check
@@ -193,6 +193,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features
 cargo machete
 python3 scripts/changelog.py check
 python3 -m unittest discover -s scripts -p 'test_changelog.py'
+python3 -m unittest discover -s scripts -p 'test_nightly_releases.py'
 python3 -m unittest discover -s scripts -p 'test_bench_results.py'
 python3 -m unittest discover -s scripts -p 'test_vendor_dependency.py'
 scripts/vendor-pixelforge.sh --check
@@ -204,7 +205,7 @@ python3 scripts/known_defects.py
 
 CI also builds PyroWave and runs the ignored
 `session::stream::video::pyrowave::tests::ffi_loads_pinned_api` test against
-it; `CONTRIBUTING.md` has the invocation. Web interface changes also run
+it; `docs/TESTING.md` has the invocation. Web interface changes also run
 `npm ci && npm run typecheck && npm test && npm run build` in `web/`.
 Management tests need `dbus-daemon`.
 
@@ -227,6 +228,21 @@ Management tests need `dbus-daemon`.
 - Documentation-only changes need Markdown, relative-link, anchor and path
   checks and `git diff --check`, not a native build.
 
+## Branches
+
+`dev` collects merged work for testing and builds a nightly prerelease from every
+merge; `main` holds tested work, and merging `dev` into it publishes the stable
+release.
+[RELEASING.md](docs/RELEASING.md) has the full path.
+
+- Branch from `dev` and target pull requests at `dev`, never at `main`. Only the
+  `dev` to `main` release pull request targets `main`, and it is merged with a
+  merge commit.
+- Upstream synchronization and dependency updates also go to `dev` first.
+- A merge into `main` is a public release: never do it without the owner's
+  explicit approval. Do not commit or push directly to `main`, and do not edit versions for a
+  nightly; its workflow numbers it.
+
 ## Changes and documentation
 
 - Remove obsolete paths when a replacement is complete; add compatibility
@@ -240,7 +256,7 @@ Management tests need `dbus-daemon`.
 
 Documentation has two audiences:
 
-- **User guides** (`README.md`, `INSTALLATION.md`, `MANAGEMENT.md`,
+- **User guides** (`README.md`, `INSTALLATION.md`, `BUILDING.md`, `MANAGEMENT.md`,
   `CONFIGURATION.md`, `TIPS.md`, `SECURITY_ADMINISTRATION.md`, `NIXOS.md`):
   task-oriented, plain language, numbered steps with the command next to each
   step, who runs it and what success looks like.
@@ -257,6 +273,9 @@ topic one authoritative place and link to it. Link new guides from
 document locations or repository-wide rules change.
 
 ## Upstream synchronization
+
+Approved upstream changes go through `dev` like any other change, on their own
+branch, and reach `main` only with a tested release.
 
 Upstream is [Moonshine](https://github.com/hgaiser/moonshine), configured as
 the `upstream` remote (branch `main`); `origin` is the fork. Verify with

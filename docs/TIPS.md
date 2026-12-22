@@ -116,7 +116,7 @@ same client.
 ### Missing libraries or an older system
 
 If startup reports `GLIBC_2.39 not found`, upgrade the distribution or
-[build from source](../CONTRIBUTING.md#manually-building-the-app). If a `.so`
+[build from source](BUILDING.md). If a `.so`
 is missing, package users should check that the package manager installed the
 dependencies; portable users must install the
 [host libraries](INSTALLATION.md#run-the-script). For a portable install,
@@ -443,7 +443,7 @@ sudo usermod -aG pyroshine "$USER"
 ```
 
 Manual installs also need the shipped polkit rule and group; see
-[manual installation](../CONTRIBUTING.md#manual-installation-and-upgrade).
+[install your build](BUILDING.md#install-your-build).
 Without them the health check warns and the host may suspend, but streaming
 works. To turn sleep inhibition off, set this at the top of the configuration:
 

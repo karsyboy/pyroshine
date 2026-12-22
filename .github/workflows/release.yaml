@@ -1,18 +1,25 @@
 name: Release
 
-# Prerelease tags (vX.Y.Z-prerelease[.N]) are built by prerelease.yaml, which
-# calls this workflow; a tag containing "prerelease" is published as a GitHub
-# prerelease and reaches the [pyrowave] repository as pyroshine-prerelease-bin.
+# Stable releases come from stable.yaml, which tags each merge of dev into main
+# and calls this workflow. A stable tag pushed by hand is built directly.
+#
+# Prerelease tags (vX.Y.Z-prerelease[.N]) come from nightly.yaml, which tags each
+# merge into dev and calls this workflow. One pushed by hand is built directly.
+# A tag containing "prerelease" is published as a GitHub prerelease and reaches
+# the [pyrowave] repository as pyroshine-prerelease-bin.
 on:
   push:
     tags:
       - "v[0-9]*"
-      - "!v*prerelease*"
   workflow_dispatch:
     inputs:
       tag:
         description: Tag to build (e.g. v0.13.0 or v0.18.0-prerelease.1)
         required: true
+      dry_run:
+        description: Run every check and build the packages, but publish nothing
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       tag:
@@ -23,18 +30,24 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# Only the publish job may write.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  # Every gate runs on the exact commit being released; a release never relies
-  # on CI having passed for some other commit. Results and provenance are
-  # recorded in release-validation.json and shipped with the release.
-  validate:
-    name: Validate release commit
+  # The checks and the build run side by side on the exact commit being
+  # released, and nothing is published unless all of them pass; a release never
+  # relies on CI having passed for some other commit.
+  #
+  # Compiled dependencies and PyroWave are reused from earlier runs of dev and
+  # main while their sources, lock file and Rust version are unchanged; caches
+  # made by pull requests are not visible here. Pyroshine itself is always
+  # compiled.
+  prepare:
+    name: Resolve release commit
     runs-on: ubuntu-24.04
     outputs:
-      sha: ${{ steps.record.outputs.sha }}
+      sha: ${{ steps.commit.outputs.sha }}
       tag: ${{ steps.tag.outputs.tag }}
       version: ${{ steps.tag.outputs.version }}
       prerelease: ${{ steps.tag.outputs.prerelease }}
@@ -68,38 +81,103 @@ jobs:
       with:
         ref: ${{ steps.tag.outputs.tag }}
 
+    # dev is released by merging it into main first. Suffixed tags
+    # (prereleases, -rc.1) may be cut from any branch.
+    - name: Require a stable tag to be on main
+      if: ${{ !contains(steps.tag.outputs.tag, '-') }}
+      run: |
+        git fetch --quiet --unshallow origin +refs/heads/main:refs/remotes/origin/main
+        git merge-base --is-ancestor HEAD origin/main || {
+          echo "${{ steps.tag.outputs.tag }} is not on main; merge dev into main and tag that commit." >&2
+          exit 1
+        }
+
+    - name: Check the changelog and versions
+      run: |
+        python3 -m unittest discover -s scripts -p 'test_changelog.py'
+        python3 scripts/changelog.py check --tag "${{ steps.tag.outputs.tag }}"
+
+    - name: Record the commit
+      id: commit
+      run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  lint:
+    name: ${{ matrix.name }}
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - name: Clippy and formatting
+            components: clippy, rustfmt
+            run: |
+              cargo fmt --all -- --check
+              cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+          - name: Documentation
+            run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --all-features
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.prepare.outputs.sha }}
+
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable
       with:
-        components: clippy, rustfmt
+        components: ${{ matrix.components }}
 
     - name: Install dependencies
       uses: ./.github/actions/install-dependencies
 
-    - uses: actions/setup-node@v7
-      with:
-        node-version: 22
-        cache: npm
-        cache-dependency-path: web/package-lock.json
+    - name: ${{ matrix.name }}
+      run: ${{ matrix.run }}
 
-    - name: Server checks
+  # Results and provenance are recorded in release-validation.json and shipped
+  # with the release.
+  test:
+    name: Tests
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.prepare.outputs.sha }}
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Install dependencies
+      uses: ./.github/actions/install-dependencies
+
+    - name: Restore compiled dependencies
+      uses: Swatinem/rust-cache@v2
+      with:
+        cache-bin: false
+
+    - name: Restore PyroWave
+      id: pyrowave
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/pyrowave-install
+        key: pyrowave-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('vendor/pyrowave/**', 'scripts/build-pyrowave.sh') }}
+
+    - name: Build pinned PyroWave
+      if: steps.pyrowave.outputs.cache-hit != 'true'
+      run: ./scripts/build-pyrowave.sh "$RUNNER_TEMP/pyrowave" "$RUNNER_TEMP/pyrowave-install"
+
+    - name: Test suite
       run: |
         set -o pipefail
         mkdir -p "$RUNNER_TEMP/validation"
-        python3 -m unittest discover -s scripts -p 'test_changelog.py'
-        python3 scripts/changelog.py check --tag "${{ steps.tag.outputs.tag }}"
-        cargo fmt --all -- --check
-        cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
-        RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --all-features
         cargo test --locked --workspace --all-features 2>&1 | tee "$RUNNER_TEMP/validation/tests.log"
 
+    # The same packages and features as above, so nothing is compiled twice.
     - name: Pinned PyroWave FFI check (must run, not be skipped)
       run: |
         set -o pipefail
-        ./scripts/build-pyrowave.sh "$RUNNER_TEMP/pyrowave" "$RUNNER_TEMP/pyrowave-install"
         MOONSHINE_TEST_PYROWAVE=1 \
         MOONSHINE_PYROWAVE_LIBRARY="$RUNNER_TEMP/pyrowave-install/lib/libpyrowave-shared.so.1" \
-          cargo test --locked -p moonshine-core session::stream::video::pyrowave::tests::ffi_loads_pinned_api \
+          cargo test --locked --workspace --all-features --lib \
+          session::stream::video::pyrowave::tests::ffi_loads_pinned_api \
           -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/validation/pyrowave-ffi.log"
         grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/validation/pyrowave-ffi.log"
         grep -q 'pyrowave-ffi: loaded' "$RUNNER_TEMP/validation/pyrowave-ffi.log"
@@ -107,16 +185,7 @@ jobs:
     - name: Known defects
       run: python3 scripts/known_defects.py --json "$RUNNER_TEMP/validation/known-defects.json"
 
-    - name: Web interface checks
-      working-directory: web
-      run: |
-        npm ci
-        npm run typecheck
-        npm test
-        npm run build
-
     - name: Record validation
-      id: record
       run: |
         python3 scripts/record_baseline.py --out "$RUNNER_TEMP/validation/provenance" --metadata-only
         python3 - "$RUNNER_TEMP/validation" <<'PY'
@@ -136,44 +205,57 @@ jobs:
         (root / "release-validation.json").write_text(json.dumps(record, indent=2) + "\n")
         assert all(t[0] == "ok" and t[2] == "0" for t in tests), "a test suite failed"
         PY
-        echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
         name: release-validation
         path: ${{ runner.temp }}/validation/release-validation.json
 
-  build:
-    name: Build and package
-    needs: validate
-    # Publishing requires approval in the 'release' environment: the reviewer
-    # confirms the documented hardware acceptance (docs/reconnect-validation.md,
-    # REPORT section 9) was run for exactly this commit.
-    environment: release
-    # Pin to ubuntu-24.04 (glibc 2.39) so the release binary runs on
-    # Ubuntu 24.04+, Fedora 40+, Arch, ...
+  # The web interface ships as static files in the server package; Node.js is
+  # needed only here. Its build records this version (pyroshine-web.json), which
+  # the server checks against its own.
+  web:
+    name: Web interface
+    needs: prepare
     runs-on: ubuntu-24.04
-
+    defaults:
+      run:
+        working-directory: web
     steps:
     - uses: actions/checkout@v7
       with:
-        ref: ${{ needs.validate.outputs.tag }}
+        ref: ${{ needs.prepare.outputs.sha }}
 
-    - name: Build the validated commit only
-      env:
-        VALIDATED: ${{ needs.validate.outputs.sha }}
-      run: test "$(git rev-parse HEAD)" = "$VALIDATED"
-
-    - uses: actions/download-artifact@v4
+    - uses: actions/setup-node@v7
       with:
-        name: release-validation
+        node-version: 22
+        cache: npm
+        cache-dependency-path: web/package-lock.json
 
-    - name: Validate changelog and extract release notes
-      env:
-        RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+    - name: Check and build
       run: |
-        python3 scripts/changelog.py check --tag "$RELEASE_TAG"
-        python3 scripts/changelog.py notes --tag "$RELEASE_TAG" > "$RUNNER_TEMP/release-notes.md"
+        npm ci
+        npm run typecheck
+        npm test
+        npm run build
+        test "$(python3 -c 'import json; print(json.load(open("dist/pyroshine-web.json"))["version"])')" = "${{ needs.prepare.outputs.version }}"
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: web-dist
+        path: web/dist
+        if-no-files-found: error
+
+  build:
+    name: Build
+    needs: prepare
+    # Pin to ubuntu-24.04 (glibc 2.39) so the release binary runs on
+    # Ubuntu 24.04+, Fedora 40+, Arch, ...
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.prepare.outputs.sha }}
 
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable
@@ -181,39 +263,85 @@ jobs:
     - name: Install dependencies
       uses: ./.github/actions/install-dependencies
 
-    - name: Build pinned PyroWave
-      run: |
-        ./scripts/build-pyrowave.sh "$RUNNER_TEMP/pyrowave" "$RUNNER_TEMP/pyrowave-install"
-        mkdir -p ./target/release
-        cp -L "$RUNNER_TEMP/pyrowave-install/lib/libpyrowave-shared.so.1" \
-          ./target/release/libpyrowave-shared.so.1
-
-    - name: Build
-      run: cargo build --release --workspace
-
-    # The web interface ships as static files in the server package; Node.js
-    # is needed only here. Its build records this version (pyroshine-web.json),
-    # which the server checks against its own.
-    - uses: actions/setup-node@v7
+    - name: Restore compiled dependencies
+      uses: Swatinem/rust-cache@v2
       with:
-        node-version: 22
-        cache: npm
-        cache-dependency-path: web/package-lock.json
+        cache-bin: false
 
-    - name: Build web interface
-      working-directory: web
-      run: |
-        npm ci
-        npm run build
-        test "$(python3 -c 'import json; print(json.load(open("dist/pyroshine-web.json"))["version"])')" = "${{ needs.validate.outputs.version }}"
+    - name: Restore PyroWave
+      id: pyrowave
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/pyrowave-install
+        key: pyrowave-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('vendor/pyrowave/**', 'scripts/build-pyrowave.sh') }}
 
-    - name: Strip
+    - name: Build pinned PyroWave
+      if: steps.pyrowave.outputs.cache-hit != 'true'
+      run: ./scripts/build-pyrowave.sh "$RUNNER_TEMP/pyrowave" "$RUNNER_TEMP/pyrowave-install"
+
+    # Only the server is shipped; the workspace's test tools are not built.
+    - name: Build
       run: |
+        cargo build --locked --release -p moonshine
         strip ./target/release/moonshine
+        mkdir -p "$RUNNER_TEMP/binaries"
+        cp ./target/release/moonshine "$RUNNER_TEMP/binaries/"
+        cp -L "$RUNNER_TEMP/pyrowave-install/lib/libpyrowave-shared.so.1" "$RUNNER_TEMP/binaries/"
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: binaries
+        path: ${{ runner.temp }}/binaries
+        if-no-files-found: error
+
+  publish:
+    name: Package and publish
+    needs: [prepare, lint, test, web, build]
+    # When the 'release' environment requires approval, the reviewer confirms
+    # the documented hardware acceptance (docs/reconnect-validation.md, REPORT
+    # section 9) was run for exactly this commit.
+    environment: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.prepare.outputs.tag }}
+
+    - name: Publish the checked commit only
+      env:
+        CHECKED: ${{ needs.prepare.outputs.sha }}
+      run: test "$(git rev-parse HEAD)" = "$CHECKED"
+
+    - uses: actions/download-artifact@v8
+      with:
+        name: release-validation
+
+    - uses: actions/download-artifact@v8
+      with:
+        name: binaries
+        path: target/release
+
+    - uses: actions/download-artifact@v8
+      with:
+        name: web-dist
+        path: web/dist
+
+    # Artifacts do not keep file permissions.
+    - name: Restore the executable bit
+      run: chmod 755 ./target/release/moonshine
+
+    - name: Validate changelog and extract release notes
+      env:
+        RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+      run: |
+        python3 scripts/changelog.py check --tag "$RELEASE_TAG"
+        python3 scripts/changelog.py notes --tag "$RELEASE_TAG" > "$RUNNER_TEMP/release-notes.md"
 
     - name: Bake version into install script
       run: |
-        sed -i 's/VERSION="__VERSION__"/VERSION="${{ needs.validate.outputs.tag }}"/' ./dist/pyroshine-install.sh
+        sed -i 's/VERSION="__VERSION__"/VERSION="${{ needs.prepare.outputs.tag }}"/' ./dist/pyroshine-install.sh
 
     # Portable tarball with an FHS-ish layout (bin/, lib/, share/).
     - name: Package portable tarball
@@ -231,7 +359,7 @@ jobs:
         cp ./dist/pyroshine-install.sh ./dist/pyroshine-gamescope "$STAGE/bin/"
         cp README.md CONTRIBUTING.md LICENSE "$STAGE/"
         cp -R docs "$STAGE/docs"
-        tar --zstd -cf "./pyroshine-${{ needs.validate.outputs.tag }}-linux-amd64.tar.zst" \
+        tar --zstd -cf "./pyroshine-${{ needs.prepare.outputs.tag }}-linux-amd64.tar.zst" \
           -C "$RUNNER_TEMP" pyroshine
 
     - name: Install nfpm
@@ -248,9 +376,14 @@ jobs:
 
     - name: Package native formats
       run: |
-        export VERSION="${{ needs.validate.outputs.version }}"
+        export VERSION="${{ needs.prepare.outputs.version }}"
         for fmt in deb rpm archlinux; do
           nfpm package --config nfpm.yaml --packager "$fmt" --target .
+        done
+        # A prerelease's .deb and .rpm are named with a `~`, which GitHub publishes as `.`.
+        # Use the published names, so SHA256SUMS and the install script find the files.
+        for file in pyroshine*~*; do
+          [[ ! -e "$file" ]] || mv "$file" "${file//\~/.}"
         done
 
     # Bare asset names, as they are downloaded: `sha256sum -c --ignore-missing SHA256SUMS` works
@@ -259,7 +392,7 @@ jobs:
       run: |
         cp ./dist/pyroshine-install.sh .
         sha256sum \
-          pyroshine-${{ needs.validate.outputs.tag }}-linux-amd64.tar.zst \
+          pyroshine-${{ needs.prepare.outputs.tag }}-linux-amd64.tar.zst \
           pyroshine_*.deb \
           pyroshine-*.rpm \
           pyroshine-*.pkg.tar.zst \
@@ -268,15 +401,31 @@ jobs:
           > SHA256SUMS
         cat SHA256SUMS
 
-    - name: Create GitHub release
-      uses: softprops/action-gh-release@v2
+    # A dry run keeps its packages with the workflow run instead.
+    - name: Keep the dry run's packages
+      if: ${{ inputs.dry_run }}
+      uses: actions/upload-artifact@v7
       with:
-        tag_name: ${{ needs.validate.outputs.tag }}
+        name: dry-run-packages
+        retention-days: 3
+        path: |
+          ./pyroshine*.tar.zst
+          ./pyroshine_*.deb
+          ./pyroshine-*.rpm
+          ./pyroshine-install.sh
+          ./release-validation.json
+          ./SHA256SUMS
+
+    - name: Create GitHub release
+      if: ${{ !inputs.dry_run }}
+      uses: softprops/action-gh-release@v3
+      with:
+        tag_name: ${{ needs.prepare.outputs.tag }}
         body_path: ${{ runner.temp }}/release-notes.md
-        prerelease: ${{ needs.validate.outputs.prerelease }}
+        prerelease: ${{ needs.prepare.outputs.prerelease }}
         fail_on_unmatched_files: true
         files: |
-          ./pyroshine-${{ needs.validate.outputs.tag }}-linux-amd64.tar.zst
+          ./pyroshine-${{ needs.prepare.outputs.tag }}-linux-amd64.tar.zst
           ./pyroshine_*.deb
           ./pyroshine-*.rpm
           ./pyroshine-*.pkg.tar.zst
@@ -284,15 +433,39 @@ jobs:
           ./release-validation.json
           ./SHA256SUMS
 
+  # Keeps the releases page short: the newest nightly carries the previous ones
+  # as zips, and a stable release removes the nightlies that led to it. Only
+  # releases are deleted; every tag stays.
+  tidy:
+    name: Tidy nightlies
+    needs: [prepare, publish]
+    if: ${{ !inputs.dry_run && (needs.prepare.outputs.prerelease == 'true' || !contains(needs.prepare.outputs.tag, '-')) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: tidy-nightlies
+      cancel-in-progress: false
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.prepare.outputs.sha }}
+
+    - name: Fold or remove the previous nightlies
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+      run: python3 scripts/nightly_releases.py --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
+
   # Publishes the release to the [pyrowave] pacman repository by starting the
   # Publish workflow of karsyboy/pyrowave-packages: stable releases as
   # pyroshine-bin, prereleases as pyroshine-prerelease-bin. Other suffixed tags
   # (v1.2.3-rc.1) are not published there. Needs the PACKAGES_DISPATCH_TOKEN
-  # secret; see CONTRIBUTING.md.
+  # secret; see docs/RELEASING.md.
   pacman:
     name: Update pacman repository
-    needs: [validate, build]
-    if: ${{ needs.validate.outputs.prerelease == 'true' || !contains(needs.validate.outputs.tag, '-') }}
+    needs: [prepare, publish]
+    if: ${{ !inputs.dry_run && (needs.prepare.outputs.prerelease == 'true' || !contains(needs.prepare.outputs.tag, '-')) }}
     runs-on: ubuntu-24.04
     steps:
     - name: Start the pyrowave-packages Publish workflow

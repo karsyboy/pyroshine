@@ -1015,10 +1015,14 @@ mod tests {
 				assert_eq!(stats.outcome.submitted_datagrams, 100);
 				assert!(stats.backpressure_rebases >= 1);
 				assert_eq!(socket.chunk_starts.len(), 100usize.div_ceil(segments));
-				// An overdue third chunk cannot follow the second immediately:
-				// it keeps (most of) its 1x share of the frame's pacing window.
+				// The stall is in the first chunk. The two after it keep their 1x
+				// shares of the pacing window instead of catching up. Compare with
+				// the first chunk: a late wakeup of the second legitimately
+				// shortens its gap to the third.
+				assert!(segments > 10);
 				let share = stats.pacing_duration.mul_f64(segments as f64 / 100.0);
-				assert!(socket.chunk_starts[2].duration_since(socket.chunk_starts[1]) >= share.mul_f64(0.75));
+				let earliest = Duration::from_millis(stall) + share * 2 - Duration::from_micros(1);
+				assert!(socket.chunk_starts[2].duration_since(socket.chunk_starts[0]) >= earliest);
 			}
 		}
 	}
