@@ -1,4 +1,4 @@
-//! A DualSense (PS5) pad over Bluetooth, or a DualSense Edge.
+//! DualSense and DualSense Edge HID profiles for Bluetooth and USB.
 //!
 //! The Edge uses the DualSense's reports; its back buttons and function buttons are the high
 //! four bits of the third button byte, which `hid-playstation` and SDL read only for the Edge's
@@ -11,8 +11,10 @@ use super::{
 	buttons, crc, scale_i16, uhid,
 };
 
-const INPUT_REPORT: u8 = 0x31;
-const INPUT_REPORT_SIZE: usize = 78;
+const BT_INPUT_REPORT: u8 = 0x31;
+const BT_INPUT_REPORT_SIZE: usize = 78;
+const USB_INPUT_REPORT: u8 = 0x01;
+const USB_INPUT_REPORT_SIZE: usize = 64;
 const USB_OUTPUT_REPORT: u8 = 0x02;
 const BT_OUTPUT_REPORT: u8 = 0x31;
 
@@ -40,7 +42,7 @@ const TOUCHPAD_WIDTH: f32 = 1920.0;
 const TOUCHPAD_HEIGHT: f32 = 1080.0;
 
 /// The Bluetooth report descriptor of a DualSense.
-const DESCRIPTOR: &[u8] = &[
+const BT_DESCRIPTOR: &[u8] = &[
 	0x05, 0x01, // Usage Page (Generic Desktop)
 	0x09, 0x05, // Usage (Game Pad)
 	0xA1, 0x01, // Collection (Application)
@@ -177,6 +179,32 @@ const DESCRIPTOR: &[u8] = &[
 	0xC0, // End Collection
 ];
 
+/// Wired gamepad collection with the USB report sizes used by hid-playstation.
+#[rustfmt::skip]
+const USB_DESCRIPTOR: &[u8] = &[
+	0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, // Generic Desktop Game Pad
+	0x85, USB_INPUT_REPORT,
+	0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35, // Four stick axes
+	0x09, 0x33, 0x09, 0x34, // Two analog triggers
+	0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x06, 0x81, 0x02,
+	0x06, 0x00, 0xFF, 0x09, 0x20, 0x95, 0x01, 0x81, 0x02, // Sequence
+	0x05, 0x01, 0x09, 0x39, 0x25, 0x07, 0x35, 0x00, 0x46, 0x3B, 0x01, // Hat
+	0x65, 0x14, 0x75, 0x04, 0x95, 0x01, 0x81, 0x42,
+	0x65, 0x00, 0x45, 0x00,
+	0x05, 0x09, 0x19, 0x01, 0x29, 0x0F, 0x25, 0x01, // Fifteen buttons
+	0x75, 0x01, 0x95, 0x0F, 0x81, 0x02,
+	0x06, 0x00, 0xFF, 0x09, 0x21, // Remaining button bits, including Edge controls
+	0x75, 0x0D, 0x95, 0x01, 0x81, 0x02,
+	0x09, 0x22, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 52, 0x81, 0x02, // Motion, touch and status
+	// 48 bytes with the ID, as on the real pad: Windows programs write exactly that much, and
+	// Wine rejects a shorter write than the descriptor declares. The kernel may send more.
+	0x85, USB_OUTPUT_REPORT,  0x09, 0x23, 0x95, 47, 0x91, 0x02,
+	0x85, CALIBRATION_REPORT, 0x09, 0x33, 0x95, 40, 0xB1, 0x02,
+	0x85, PAIRING_REPORT,     0x09, 0x24, 0x95, 19, 0xB1, 0x02,
+	0x85, FIRMWARE_REPORT,    0x09, 0x26, 0x95, 63, 0xB1, 0x02,
+	0xC0,
+];
+
 /// Feature report 0x05: the motion sensors' calibration. The last four bytes hold the CRC.
 const CALIBRATION: [u8; 41] = [
 	0x05, // Report ID
@@ -226,6 +254,7 @@ const EDGE_BUTTONS: [(u32, u8); 4] = [
 pub(super) struct DualSense {
 	mac: [u8; 6],
 	edge: bool,
+	usb: bool,
 	sequence: u8,
 	start: Instant,
 	/// The last trigger effects sent to the client, as (type, parameters), left and right.
@@ -235,10 +264,11 @@ pub(super) struct DualSense {
 }
 
 impl DualSense {
-	pub fn new(mac: [u8; 6], edge: bool) -> Self {
+	pub fn new(mac: [u8; 6], edge: bool, usb: bool) -> Self {
 		Self {
 			mac,
 			edge,
+			usb,
 			sequence: 0,
 			start: Instant::now(),
 			last_left_effect: None,
@@ -332,13 +362,13 @@ pub(super) fn signed_feature(mut report: Vec<u8>) -> Vec<u8> {
 impl Profile for DualSense {
 	fn identity(&self) -> Identity {
 		Identity {
-			bus: uhid::BUS_BLUETOOTH,
+			bus: if self.usb { uhid::BUS_USB } else { uhid::BUS_BLUETOOTH },
 			vendor: 0x054C,
 			product: if self.edge { 0x0DF2 } else { 0x0CE6 },
 			// A DualSense on Bluetooth. SDL's evdev mappings know the pad by this version (the
 			// driver reports it as 0x8100).
-			version: 0x0100,
-			descriptor: DESCRIPTOR,
+			version: if self.usb { 0x0111 } else { 0x0100 },
+			descriptor: if self.usb { USB_DESCRIPTOR } else { BT_DESCRIPTOR },
 		}
 	}
 
@@ -347,9 +377,13 @@ impl Profile for DualSense {
 		// The sensor timestamp counts in units of 1/3 µs.
 		let timestamp = (self.start.elapsed().as_nanos() / 333) as u32;
 
-		let mut report = vec![0u8; INPUT_REPORT_SIZE];
-		report[0] = INPUT_REPORT;
-		let p = 2;
+		let (report_id, size, p) = if self.usb {
+			(USB_INPUT_REPORT, USB_INPUT_REPORT_SIZE, 1)
+		} else {
+			(BT_INPUT_REPORT, BT_INPUT_REPORT_SIZE, 2)
+		};
+		let mut report = vec![0; size];
+		report[0] = report_id;
 		report[p] = axis_u8(state.left_stick.0);
 		report[p + 1] = axis_u8_inverted(state.left_stick.1);
 		report[p + 2] = axis_u8(state.right_stick.0);
@@ -377,7 +411,9 @@ impl Profile for DualSense {
 		report[p + 36..p + 40].copy_from_slice(&touch_point(&state.touch[1], TOUCHPAD_HEIGHT));
 		report[p + 52] = battery_byte(state);
 		report[p + 53] = 0x0C;
-		crc::sign(crc::INPUT_SEED, &mut report);
+		if !self.usb {
+			crc::sign(crc::INPUT_SEED, &mut report);
+		}
 		report
 	}
 
@@ -394,15 +430,15 @@ impl Profile for DualSense {
 			FIRMWARE_REPORT => FIRMWARE.to_vec(),
 			_ => return None,
 		};
-		Some(signed_feature(report))
+		Some(if self.usb { report } else { signed_feature(report) })
 	}
 
 	fn output_report(&mut self, report: &[u8], _state: &PadState, reaction: &mut Reaction) {
 		let offset = match report.first() {
-			Some(&USB_OUTPUT_REPORT) => 1,
+			Some(&USB_OUTPUT_REPORT) if self.usb => 1,
 			// The kernel puts a tag byte after the sequence byte and leaves the "HID" bit (0x02)
 			// clear; SDL sets that bit and has no tag.
-			Some(&BT_OUTPUT_REPORT) if report.len() > 1 => {
+			Some(&BT_OUTPUT_REPORT) if !self.usb && report.len() > 1 => {
 				if report[1] & 0x02 != 0 {
 					2
 				} else {
@@ -474,7 +510,7 @@ mod tests {
 
 	#[test]
 	fn neutral_report() {
-		let mut pad = DualSense::new(MAC, false);
+		let mut pad = DualSense::new(MAC, false, false);
 		let state = PadState {
 			accel: [0.0; 3],
 			..Default::default()
@@ -496,7 +532,7 @@ mod tests {
 
 	#[test]
 	fn buttons_sticks_triggers_and_motion() {
-		let mut pad = DualSense::new(MAC, false);
+		let mut pad = DualSense::new(MAC, false, false);
 		let state = PadState {
 			buttons: buttons::A
 				| buttons::Y
@@ -542,8 +578,66 @@ mod tests {
 	}
 
 	#[test]
+	fn usb_reports_preserve_dualsense_and_edge_controls() {
+		let state = PadState {
+			buttons: buttons::A | buttons::PADDLE1 | buttons::TOUCHPAD,
+			right_trigger: 0xFF,
+			..Default::default()
+		};
+		for (edge, product, buttons) in [(false, 0x0CE6, 0x02), (true, 0x0DF2, 0x82)] {
+			let mut pad = DualSense::new(MAC, edge, true);
+			let identity = pad.identity();
+			assert_eq!((identity.bus, identity.product), (uhid::BUS_USB, product));
+			let report = pad.input_report(&state);
+			assert_eq!(report.len(), 64);
+			assert_eq!(
+				&report[..11],
+				&[0x01, 0x80, 0x80, 0x80, 0x80, 0, 0xFF, 1, 0x28, 8, buttons]
+			);
+			assert_eq!([report[33], report[37]], [0x80, 0x80]);
+			assert_eq!(pad.feature_report(CALIBRATION_REPORT).unwrap(), CALIBRATION);
+			assert_eq!(pad.feature_report(FIRMWARE_REPORT).unwrap(), FIRMWARE);
+
+			let mut output = [0; 63];
+			output[0] = USB_OUTPUT_REPORT;
+			output[1] = FLAG0_RUMBLE | FLAG0_RIGHT_TRIGGER;
+			output[2] = FLAG1_LIGHTBAR;
+			output[3..5].copy_from_slice(&[0x10, 0x20]);
+			output[11] = 0x21;
+			output[45..48].copy_from_slice(&[1, 2, 3]);
+			let mut reaction = Reaction::default();
+			pad.output_report(&output, &state, &mut reaction);
+			assert!(matches!(
+				&reaction.feedback[..],
+				[
+					Feedback::Rumble { .. },
+					Feedback::TriggerEffect { type_right: 0x21, .. },
+					Feedback::Led {
+						red: 1,
+						green: 2,
+						blue: 3
+					}
+				]
+			));
+			let mut reaction = Reaction::default();
+			pad.output_report(&kernel_report(&[FLAG0_RUMBLE]), &state, &mut reaction);
+			assert!(reaction.feedback.is_empty());
+			let mut stop = [0; 63];
+			stop[0] = USB_OUTPUT_REPORT;
+			pad.output_report(&stop, &state, &mut reaction);
+			assert_eq!(
+				reaction.feedback,
+				[Feedback::Rumble {
+					low_frequency: 0,
+					high_frequency: 0
+				}]
+			);
+		}
+	}
+
+	#[test]
 	fn feature_reports() {
-		let mut pad = DualSense::new(MAC, false);
+		let mut pad = DualSense::new(MAC, false, false);
 		let pairing = pad.feature_report(PAIRING_REPORT).unwrap();
 		assert_eq!(&pairing[0..8], &[0x09, 0x00, 0x02, 0x33, 0x22, 0x11, 0x00, 0x08]);
 		assert!(crc::check(crc::FEATURE_SEED, &pairing));
@@ -568,7 +662,7 @@ mod tests {
 
 	#[test]
 	fn parses_rumble_and_lightbar() {
-		let mut pad = DualSense::new(MAC, false);
+		let mut pad = DualSense::new(MAC, false, false);
 		let mut common = [0u8; 47];
 		common[0] = FLAG0_RUMBLE | 0x02;
 		common[1] = FLAG1_LIGHTBAR;
@@ -592,11 +686,13 @@ mod tests {
 			]
 		);
 
-		// USB layout, and the empty report that stops the motors.
-		let mut usb = vec![0u8; 48];
-		usb[0] = 0x02;
+		// An empty output report stops the motors on its own transport.
+		let mut usb = [0; 63];
+		usb[0] = USB_OUTPUT_REPORT;
 		let mut reaction = Reaction::default();
 		pad.output_report(&usb, &PadState::default(), &mut reaction);
+		assert!(reaction.feedback.is_empty());
+		pad.output_report(&kernel_report(&[]), &PadState::default(), &mut reaction);
 		assert_eq!(
 			reaction.feedback,
 			vec![Feedback::Rumble {
@@ -608,7 +704,7 @@ mod tests {
 
 	#[test]
 	fn trigger_effects_are_sent_once() {
-		let mut pad = DualSense::new(MAC, false);
+		let mut pad = DualSense::new(MAC, false, false);
 		// SDL's layout: 0x31, 0x02 (HID bit), common part.
 		let mut report = vec![0u8; 78];
 		report[0] = 0x31;
@@ -641,8 +737,8 @@ mod tests {
 	/// a DualSense ignores them.
 	#[test]
 	fn edge_buttons() {
-		let mut edge = DualSense::new(MAC, true);
-		let mut plain = DualSense::new(MAC, false);
+		let mut edge = DualSense::new(MAC, true, false);
+		let mut plain = DualSense::new(MAC, false, false);
 		assert_eq!(edge.identity().product, 0x0DF2);
 		assert_eq!(plain.identity().product, 0x0CE6);
 		for pressed in 0u32..16 {
@@ -667,7 +763,7 @@ mod tests {
 	/// reports shorter than their common part are ignored rather than read past their end.
 	#[test]
 	fn unsupported_and_truncated_reports() {
-		let mut pad = DualSense::new(MAC, true);
+		let mut pad = DualSense::new(MAC, true, false);
 		for number in (0..=255u8).filter(|n| ![CALIBRATION_REPORT, PAIRING_REPORT, FIRMWARE_REPORT].contains(n)) {
 			assert_eq!(pad.feature_report(number), None);
 		}

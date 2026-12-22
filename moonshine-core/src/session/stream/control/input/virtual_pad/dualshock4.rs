@@ -1,4 +1,4 @@
-//! A DualShock 4 (PS4) pad over Bluetooth.
+//! DualShock 4 (PS4) HID profiles for Bluetooth and USB.
 
 use std::time::{Duration, Instant};
 
@@ -8,8 +8,10 @@ use super::{
 	uhid,
 };
 
-const INPUT_REPORT: u8 = 0x11;
-const INPUT_REPORT_SIZE: usize = 78;
+const BT_INPUT_REPORT: u8 = 0x11;
+const BT_INPUT_REPORT_SIZE: usize = 78;
+const USB_INPUT_REPORT: u8 = 0x01;
+const USB_INPUT_REPORT_SIZE: usize = 64;
 const USB_OUTPUT_REPORT: u8 = 0x05;
 const BT_OUTPUT_REPORT: u8 = 0x11;
 
@@ -32,7 +34,7 @@ const ACCEL_SCALE: f32 = 8192.0 / GRAVITY;
 const TOUCHPAD_HEIGHT: f32 = 942.0;
 
 /// The Bluetooth report descriptor of a DualShock 4.
-const DESCRIPTOR: &[u8] = &[
+const BT_DESCRIPTOR: &[u8] = &[
 	0x05, 0x01, // Usage Page (Generic Desktop)
 	0x09, 0x05, // Usage (Game Pad)
 	0xA1, 0x01, // Collection (Application)
@@ -104,6 +106,31 @@ const DESCRIPTOR: &[u8] = &[
 	0xC0, // End Collection
 ];
 
+/// Wired DS4 gamepad controls followed by the native vendor payload. The report
+/// sizes and IDs also match those consumed by Linux's hid-playstation driver.
+#[rustfmt::skip]
+const USB_DESCRIPTOR: &[u8] = &[
+    0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, // Generic Desktop Game Pad
+    0x85, USB_INPUT_REPORT,
+    0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35, // Four stick axes
+    0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x04, 0x81, 0x02,
+    0x09, 0x39, 0x25, 0x07, 0x35, 0x00, 0x46, 0x3B, 0x01, // Hat
+    0x65, 0x14, 0x75, 0x04, 0x95, 0x01, 0x81, 0x42,
+    0x65, 0x00, 0x45, 0x00, // Clear the hat's physical range and unit
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x0E, 0x25, 0x01, // Fourteen buttons
+    0x75, 0x01, 0x95, 0x0E, 0x81, 0x02,
+    0x06, 0x00, 0xFF, 0x09, 0x20, // Six vendor bits
+    0x75, 0x06, 0x95, 0x01, 0x81, 0x02,
+    0x05, 0x01, 0x09, 0x33, 0x09, 0x34, // Two analog triggers
+    0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x02, 0x81, 0x02,
+    0x06, 0x00, 0xFF, 0x09, 0x21, 0x95, 54, 0x81, 0x02, // Motion, status and touch
+    0x85, USB_OUTPUT_REPORT,      0x09, 0x22, 0x95, 31, 0x91, 0x02,
+    0x85, USB_CALIBRATION_REPORT, 0x09, 0x24, 0x95, 36, 0xB1, 0x02,
+    0x85, PAIRING_REPORT,         0x09, 0x25, 0x95, 15, 0xB1, 0x02,
+    0x85, FIRMWARE_REPORT,        0x09, 0x26, 0x95, 48, 0xB1, 0x02,
+    0xC0,
+];
+
 /// Feature report 0x05: the motion sensors' calibration, in the Bluetooth order (the three gyro
 /// "plus" values, then the three "minus" values). The last four bytes hold the CRC.
 ///
@@ -132,7 +159,6 @@ const CALIBRATION: [u8; 41] = [
 ];
 
 /// Feature report 0x02: the same calibration in the USB order (plus and minus for each axis).
-/// SDL reads it over Bluetooth too, before report 0x05.
 const USB_CALIBRATION: [u8; 37] = [
 	0x02, // Report ID
 	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // gyro biases
@@ -157,13 +183,15 @@ const FIRMWARE: [u8; 49] = [
 ];
 
 pub(super) struct DualShock4 {
+	usb: bool,
 	mac: [u8; 6],
 	start: Instant,
 }
 
 impl DualShock4 {
-	pub fn new(mac: [u8; 6]) -> Self {
+	pub fn new(mac: [u8; 6], usb: bool) -> Self {
 		Self {
+			usb,
 			mac,
 			start: Instant::now(),
 		}
@@ -184,11 +212,12 @@ fn battery_status(state: &PadState) -> u8 {
 impl Profile for DualShock4 {
 	fn identity(&self) -> Identity {
 		Identity {
-			bus: uhid::BUS_BLUETOOTH,
+			bus: if self.usb { uhid::BUS_USB } else { uhid::BUS_BLUETOOTH },
 			vendor: 0x054C,
 			product: 0x05C4,
-			version: 0x0100,
-			descriptor: DESCRIPTOR,
+			// The HID version of the real pad on each bus; SDL's evdev mappings include it.
+			version: if self.usb { 0x0111 } else { 0x0100 },
+			descriptor: if self.usb { USB_DESCRIPTOR } else { BT_DESCRIPTOR },
 		}
 	}
 
@@ -196,11 +225,17 @@ impl Profile for DualShock4 {
 		// The sensor timestamp counts in units of 16/3 µs.
 		let timestamp = ((self.start.elapsed().as_micros() * 3) / 16) as u16;
 
-		let mut report = vec![0u8; INPUT_REPORT_SIZE];
-		report[0] = INPUT_REPORT;
-		// Full report (HID data present).
-		report[1] = 0x80;
-		let p = 3;
+		let (report_id, size, p) = if self.usb {
+			(USB_INPUT_REPORT, USB_INPUT_REPORT_SIZE, 1)
+		} else {
+			(BT_INPUT_REPORT, BT_INPUT_REPORT_SIZE, 3)
+		};
+		let mut report = vec![0; size];
+		report[0] = report_id;
+		if !self.usb {
+			// Full report (HID data present).
+			report[1] = 0x80;
+		}
 		report[p] = axis_u8(state.left_stick.0);
 		report[p + 1] = axis_u8_inverted(state.left_stick.1);
 		report[p + 2] = axis_u8(state.right_stick.0);
@@ -218,19 +253,25 @@ impl Profile for DualShock4 {
 		report[p + 11] = ((u32::from(state.battery_percent.min(100)) * 255 + 50) / 100) as u8;
 		write_motion(&mut report, p + 12, state, GYRO_SCALE, ACCEL_SCALE);
 		report[p + 29] = battery_status(state);
+		if self.usb {
+			report[p + 29] |= 0x10;
+		}
 		// One touch report: a timestamp byte and two points.
 		report[p + 32] = 1;
 		report[p + 34..p + 38].copy_from_slice(&touch_point(&state.touch[0], TOUCHPAD_HEIGHT));
 		report[p + 38..p + 42].copy_from_slice(&touch_point(&state.touch[1], TOUCHPAD_HEIGHT));
-		crc::sign(crc::INPUT_SEED, &mut report);
+		if !self.usb {
+			crc::sign(crc::INPUT_SEED, &mut report);
+		}
 		report
 	}
 
 	fn feature_report(&mut self, number: u8) -> Option<Vec<u8>> {
 		let report = match number {
 			// Only Bluetooth reports carry a CRC.
+			// SDL reads this one over Bluetooth too, and without it ignores the calibration.
 			USB_CALIBRATION_REPORT => return Some(USB_CALIBRATION.to_vec()),
-			CALIBRATION_REPORT => CALIBRATION.to_vec(),
+			CALIBRATION_REPORT if !self.usb => CALIBRATION.to_vec(),
 			PAIRING_REPORT => {
 				let mut report = PAIRING.to_vec();
 				for (i, byte) in self.mac.iter().rev().enumerate() {
@@ -241,13 +282,13 @@ impl Profile for DualShock4 {
 			FIRMWARE_REPORT => FIRMWARE.to_vec(),
 			_ => return None,
 		};
-		Some(signed_feature(report))
+		Some(if self.usb { report } else { signed_feature(report) })
 	}
 
 	fn output_report(&mut self, report: &[u8], _state: &PadState, reaction: &mut Reaction) {
 		let offset = match report.first() {
-			Some(&USB_OUTPUT_REPORT) if report.len() >= 32 => 1,
-			Some(&BT_OUTPUT_REPORT) if report.len() >= 78 => {
+			Some(&USB_OUTPUT_REPORT) if self.usb && report.len() >= 32 => 1,
+			Some(&BT_OUTPUT_REPORT) if !self.usb && report.len() >= 78 => {
 				// A report that claims a CRC but has a wrong one is ignored (SDL sends one to
 				// keep the connection alive).
 				if report[1] & HW_CONTROL_CRC != 0 && !crc::check(crc::OUTPUT_SEED, report) {
@@ -296,7 +337,7 @@ mod tests {
 
 	#[test]
 	fn report_layout() {
-		let mut pad = DualShock4::new(MAC);
+		let mut pad = DualShock4::new(MAC, false);
 		let state = PadState {
 			buttons: buttons::B | buttons::DOWN | buttons::RIGHT_SHOULDER | buttons::BACK | buttons::HOME,
 			left_trigger: 0,
@@ -334,17 +375,70 @@ mod tests {
 	}
 
 	#[test]
+	fn usb_reports_use_the_wired_layout() {
+		let mut pad = DualShock4::new(MAC, true);
+		let identity = pad.identity();
+		assert_eq!(
+			(identity.bus, identity.vendor, identity.product),
+			(uhid::BUS_USB, 0x054C, 0x05C4)
+		);
+
+		let state = PadState {
+			buttons: buttons::A | buttons::TOUCHPAD,
+			right_trigger: 0xFF,
+			battery_state: BatteryState::Discharging,
+			battery_percent: 30,
+			..Default::default()
+		};
+		let report = pad.input_report(&state);
+		assert_eq!(report.len(), 64);
+		assert_eq!(
+			&report[..10],
+			&[0x01, 0x80, 0x80, 0x80, 0x80, 0x28, 0x08, 0x02, 0, 0xFF]
+		);
+		assert_eq!(report[30], 0x13);
+		assert_eq!(report[33], 1);
+		assert_eq!([report[35], report[39]], [0x80, 0x80]);
+		assert!(report[43..].iter().all(|&byte| byte == 0));
+
+		assert_eq!(pad.feature_report(0x02).unwrap(), USB_CALIBRATION);
+		assert_eq!(
+			&pad.feature_report(0x12).unwrap()[..7],
+			&[0x12, 0, 1, 0x33, 0x22, 0x11, 0]
+		);
+		assert_eq!(pad.feature_report(0xA3).unwrap(), FIRMWARE);
+		assert!(pad.feature_report(0x05).is_none());
+
+		let mut output = [0; 32];
+		output[..9].copy_from_slice(&[0x05, FLAG0_RUMBLE | FLAG0_LIGHTBAR, 0, 0, 0x10, 0x20, 1, 2, 3]);
+		let mut reaction = Reaction::default();
+		pad.output_report(&output, &state, &mut reaction);
+		assert_eq!(
+			reaction.feedback,
+			vec![
+				Feedback::Rumble {
+					low_frequency: 0x2020,
+					high_frequency: 0x1010,
+				},
+				Feedback::Led {
+					red: 1,
+					green: 2,
+					blue: 3
+				},
+			]
+		);
+	}
+
+	#[test]
 	fn feature_reports() {
-		let mut pad = DualShock4::new(MAC);
+		let mut pad = DualShock4::new(MAC, false);
 		let calibration = pad.feature_report(CALIBRATION_REPORT).unwrap();
 		assert_eq!(
 			&calibration[7..19],
 			&[0x40, 0x1F, 0x40, 0x1F, 0x40, 0x1F, 0xC0, 0xE0, 0xC0, 0xE0, 0xC0, 0xE0]
 		);
 		assert!(crc::check(crc::FEATURE_SEED, &calibration));
-		let usb_calibration = pad.feature_report(USB_CALIBRATION_REPORT).unwrap();
-		assert_eq!(&usb_calibration[7..11], &[0x40, 0x1F, 0xC0, 0xE0]);
-		assert_eq!(usb_calibration.len(), 37);
+		assert_eq!(pad.feature_report(USB_CALIBRATION_REPORT).unwrap(), USB_CALIBRATION);
 		let pairing = pad.feature_report(PAIRING_REPORT).unwrap();
 		assert_eq!(&pairing[0..7], &[0x12, 0x00, 0x01, 0x33, 0x22, 0x11, 0x00]);
 		assert_eq!(pad.feature_report(FIRMWARE_REPORT).unwrap().len(), 49);
@@ -353,7 +447,7 @@ mod tests {
 
 	#[test]
 	fn output_reports() {
-		let mut pad = DualShock4::new(MAC);
+		let mut pad = DualShock4::new(MAC, false);
 		let mut report = vec![0u8; 78];
 		report[0] = 0x11;
 		report[1] = 0xC0;
@@ -387,17 +481,10 @@ mod tests {
 		pad.output_report(&keep_alive, &PadState::default(), &mut reaction);
 		assert!(reaction.feedback.is_empty());
 
-		// USB report 0x05 without flags stops the motors.
-		let mut usb = vec![0u8; 32];
-		usb[0] = 0x05;
-		let mut reaction = Reaction::default();
+		// Bluetooth pads ignore wired output.
+		let mut usb = [0; 32];
+		usb[0] = USB_OUTPUT_REPORT;
 		pad.output_report(&usb, &PadState::default(), &mut reaction);
-		assert_eq!(
-			reaction.feedback,
-			vec![Feedback::Rumble {
-				low_frequency: 0,
-				high_frequency: 0
-			}]
-		);
+		assert!(reaction.feedback.is_empty());
 	}
 }
