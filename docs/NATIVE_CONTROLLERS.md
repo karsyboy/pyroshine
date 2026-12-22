@@ -250,7 +250,11 @@ model bits of the table above, so the same native models follow. A DualSense
 or DUALSHOCK 4 has no model bit: the identity names its model directly, ahead
 of `playstation_fallback`. An arrival
 that already carries a model bit keeps it, other identities change nothing,
-and an identity still pending when the controlling peer changes is dropped:
+and an identity still pending when the controlling peer changes is dropped.
+The identity only refines an arrival of unknown family or of the family in the
+table. Nightjar sends the hardware's identity even when its **Emulated
+controller** or **Connect as** setting picks another type, so an arrival of a
+different family is the user's choice and stays as it is:
 
 | Vendor | Products | Family and model |
 | --- | --- | --- |
