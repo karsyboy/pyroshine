@@ -9,6 +9,30 @@ Keep changes focused and explain the resulting behavior and validation in your
 pull request. Preserve upstream license notices and the internal `moonshine`
 names used by crates, configuration, state, and environment variables. The public packaged command and service are named `pyroshine`.
 
+## Branches and pull requests
+
+Two branches are permanent:
+
+| Branch | Holds | Builds |
+| --- | --- | --- |
+| `dev` | Merged work that is being tested | A nightly prerelease for every merge |
+| `main` | Tested work only | A stable release for every merge of `dev` |
+
+Every change takes the same path, including dependency updates and changes
+brought in from upstream Moonshine, Pixelforge or PyroWave:
+
+1. Create a feature branch from `dev`.
+2. Open a pull request against `dev`, the default branch.
+3. Merge it once CI passes. The merge builds a [nightly](#nightlies-and-prereleases).
+4. Test the nightly. Fix what it shows with further pull requests to `dev`.
+5. When `dev` is ready, prepare the release on it and open a pull request from
+   `dev` to `main`.
+6. Merge it. The merge [publishes the stable release](#publishing-a-release).
+
+Merge `dev` into `main` with a **merge commit**. A squash or rebase gives `main`
+different commits than `dev`, and the next release pull request conflicts with
+them. Delete a feature branch after its merge; never delete `dev`.
+
 ## Manually building the app
 
 Run the following from the repository root. Install a current stable Rust
@@ -311,14 +335,18 @@ reconnect cycles, and the [reconnect checks](docs/reconnect-validation.md) with
 real clients) passed on that commit. A skipped or unexecuted hardware check is
 not a pass; list it in the release notes instead.
 
-Before releasing, update `[workspace.package].version` in `Cargo.toml`. It is the
-only version to edit: `prepare` (below) writes it to every other copy — the
+`dev` carries the version being developed. Raise it in a pull request to `dev` as
+soon as the next version is decided: update `[workspace.package].version` in
+`Cargo.toml` and run `python3 scripts/changelog.py sync-versions`. The notes stay
+under `Unreleased`, and nightlies become prereleases of that version. Edit no
+other version: `sync-versions` and `prepare` (below) write it to every copy — the
 workspace members in `Cargo.lock` and the web interface's `package.json` and
 `package-lock.json` (its build stamps the version the server checks) — and
-`check` fails while any copy differs. To synchronize
-without preparing a release, run `python3 scripts/changelog.py sync-versions`.
-Then prepare the changelog using Python 3.11 or newer (no additional packages
-are needed):
+`check` fails while any copy differs.
+
+When `dev` is ready, prepare the release there, in a pull request like any other,
+so that `dev` and `main` keep the same version and changelog. Use Python 3.11 or
+newer (no additional packages are needed):
 
 ```sh
 # Replace the date with the intended release date.
@@ -342,12 +370,31 @@ them. If a release tag was pushed before preparation, rerunning that tag still
 checks the old commit. The release tag must point to a commit containing the
 prepared entry.
 
-Run the workspace checks above and verify the packaged service and PyroWave
-library before tagging that commit. Use the same semantic version as the
-workspace and changelog:
+Merging the preparation into `dev` builds one more nightly, numbered as a
+prerelease of the version being released: the release candidate. Verify its
+packaged service and PyroWave library, then open the pull request from `dev` to
+`main`. Its Changelog check names the release that merging will cut, and GitHub
+blocks the merge until it passes. It fails when:
+
+- the version was not raised: it is already released, or lower than the latest
+  release;
+- the version is a prerelease, or its copies or changelog entry are missing;
+- notes merged since the preparation are still under `Unreleased`; move those
+  into the release's entry.
+
+**Merging that pull request publishes the release.** The
+[stable release workflow](.github/workflows/stable.yaml) tags the merge commit
+`vX.Y.Z` from the workspace version and runs the release workflow on it; there is
+no tag to push. If the version is already released, it warns and publishes
+nothing.
+
+To release by hand instead, for example after a failed tag job, push the tag
+yourself. The release workflow refuses a stable tag whose commit is not on
+`main`:
 
 ```sh
 # Example only: replace with the version being released.
+git switch main && git pull --ff-only
 git tag -a vX.Y.Z -m "Pyroshine vX.Y.Z"
 git push origin vX.Y.Z
 ```
@@ -366,10 +413,23 @@ It can also be run with `workflow_dispatch` for an existing tag. Check that the
 workflow succeeded and all assets are attached, then test installation and an
 upgrade from the previous release.
 
-### Prereleases
+### Nightlies and prereleases
 
-A prerelease follows the same steps with a `-prerelease` or `-prerelease.N`
-version, for example `0.18.0-prerelease.1` in `Cargo.toml` and a dated
+The [nightly workflow](.github/workflows/nightly.yaml) runs on every push to
+`dev`. It numbers the build as the next `vX.Y.Z-prerelease.N`, where `X.Y.Z` is
+the version on `dev`, or the patch after it while that version is the last
+release. It writes that version and the `Unreleased` notes to a
+commit only the tag points to, then runs the release workflow on it. Nothing is
+committed to `dev`, and there is no prerelease version to edit. When several merges arrive
+during a build, the next nightly contains all of them. To build `dev` again,
+start the workflow with `workflow_dispatch` on `dev`.
+
+A failed build keeps its tag without a release, and the next nightly takes the
+next number. Re-run the failed jobs to publish the same one.
+
+To cut a prerelease by hand, for example from a feature branch, follow the
+release steps on that branch with a `-prerelease` or `-prerelease.N` version,
+for example `0.18.0-prerelease.1` in `Cargo.toml` and a dated
 `## [v0.18.0-prerelease.1]` changelog entry:
 
 ```sh

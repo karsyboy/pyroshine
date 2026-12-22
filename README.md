@@ -3,8 +3,8 @@
 <p align="center"><img src="assets/logo-no-text.png" alt="Pyroshine" width="160"></p>
 
 <p align="center">
-  <a href="https://github.com/karsyboy/pyroshine/actions/workflows/ci.yaml"><img src="https://github.com/karsyboy/pyroshine/actions/workflows/ci.yaml/badge.svg" alt="CI status"></a>
-  <a href="https://github.com/karsyboy/pyroshine/actions/workflows/release.yaml"><img src="https://github.com/karsyboy/pyroshine/actions/workflows/release.yaml/badge.svg" alt="Release status"></a>
+  <a href="https://github.com/karsyboy/pyroshine/actions/workflows/ci.yaml"><img src="https://github.com/karsyboy/pyroshine/actions/workflows/ci.yaml/badge.svg?branch=main" alt="CI status"></a>
+  <a href="https://github.com/karsyboy/pyroshine/actions/workflows/stable.yaml"><img src="https://github.com/karsyboy/pyroshine/actions/workflows/stable.yaml/badge.svg?branch=main" alt="Release status"></a>
 </p>
 
 Pyroshine is a Linux game-streaming server based on

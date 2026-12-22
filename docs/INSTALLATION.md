@@ -69,7 +69,8 @@ then install the package. Later updates come with your normal system upgrade.
 sudo pacman -Syu pyroshine-bin
 ```
 
-`pyroshine-prerelease-bin` follows prereleases instead.
+`pyroshine-prerelease-bin` follows the nightly prereleases instead: a new build
+for every change merged for testing.
 
 **Downloaded packages.** Download the package for your distribution from the
 [releases page](https://github.com/karsyboy/pyroshine/releases). Each release

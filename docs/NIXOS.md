@@ -18,7 +18,7 @@ itself while its user is signed in to a desktop, as on other distributions.
 1. Add Pyroshine to your system flake's inputs:
 
    ```nix
-   inputs.pyroshine.url = "github:karsyboy/pyroshine";
+   inputs.pyroshine.url = "github:karsyboy/pyroshine/main";
    ```
 
    Pass your flake inputs to the NixOS configuration as usual (for example with
@@ -145,7 +145,7 @@ sudo nixos-rebuild switch
 ## Package-only builds and development
 
 ```sh
-nix build github:karsyboy/pyroshine
+nix build github:karsyboy/pyroshine/main
 ./result/bin/moonshine --help
 ```
 

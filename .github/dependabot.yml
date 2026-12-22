@@ -1,6 +1,6 @@
 # Dependency update pull requests. Minor and patch updates are grouped per
 # ecosystem; major updates arrive individually because they usually need code
-# changes. See
+# changes. They go to dev like every other change. See
 # https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
 #
 # The vendored Pixelforge and PyroWave trees are generated from pinned
@@ -12,6 +12,7 @@ version: 2
 updates:
   - package-ecosystem: cargo
     directory: /
+    target-branch: dev
     exclude-paths:
       - "vendor/**"
     schedule:
@@ -30,6 +31,7 @@ updates:
 
   - package-ecosystem: npm
     directory: /web
+    target-branch: dev
     schedule:
       interval: weekly
       day: monday
@@ -42,6 +44,7 @@ updates:
 
   - package-ecosystem: github-actions
     directory: /
+    target-branch: dev
     schedule:
       interval: weekly
       day: monday

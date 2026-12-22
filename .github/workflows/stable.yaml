@@ -1,0 +1,57 @@
+name: Stable release
+
+# Merging dev into main cuts the stable release: the first job tags the merge
+# commit with the workspace version, and the release workflow then runs its
+# gates on that commit and publishes it. CI's Changelog job checks on the pull
+# request that the release is prepared, so a merge that passed it can be tagged.
+#
+# The tag is pushed with the workflow's own token, which starts no other
+# workflow, so release.yaml does not build it a second time.
+on:
+  push:
+    branches: [ "main" ]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: stable
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: Tag the release
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # All tags, to see whether this version is released already.
+          fetch-depth: 0
+
+      - name: Tag the prepared version
+        id: tag
+        run: |
+          set -euo pipefail
+          tag="$(git tag --list | python3 scripts/changelog.py pending)"
+          if [[ -z "${tag}" ]]; then
+            echo "::warning::The workspace version is already released, so this push releases nothing."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag --annotate "${tag}" --message "Pyroshine ${tag}"
+          git push origin "refs/tags/${tag}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "Releasing ${tag} from ${GITHUB_SHA}." >> "${GITHUB_STEP_SUMMARY}"
+
+  release:
+    name: Stable release
+    needs: tag
+    if: needs.tag.outputs.tag != ''
+    uses: ./.github/workflows/release.yaml
+    with:
+      tag: ${{ needs.tag.outputs.tag }}
+    # PACKAGES_DISPATCH_TOKEN for the pacman job.
+    secrets: inherit

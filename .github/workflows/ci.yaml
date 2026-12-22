@@ -1,12 +1,12 @@
 name: CI
 
-# version-* branches are maintained release lines; they get the same checks
-# as main so their commits are validated before a release tag is cut.
+# Pull requests merge into dev; dev merges into main for a release
+# (CONTRIBUTING.md, "Branches and pull requests").
 on:
   push:
-    branches: [ "main", "version-*" ]
+    branches: [ "main", "dev" ]
   pull_request:
-    branches: [ "main", "version-*" ]
+    branches: [ "main", "dev" ]
 
 env:
   CARGO_TERM_COLOR: always
@@ -44,6 +44,18 @@ jobs:
         run: python3 -m unittest discover -s scripts -p 'test_changelog.py'
       - name: Check workspace release notes
         run: python3 scripts/changelog.py check
+      # Merging into main releases the workspace version (stable.yaml).
+      - name: Check that the release is prepared
+        if: github.base_ref == 'main'
+        run: |
+          set -euo pipefail
+          git fetch --quiet --depth=1 origin 'refs/tags/*:refs/tags/*'
+          tag="$(git tag --list | python3 scripts/changelog.py pending)"
+          if [[ -z "${tag}" ]]; then
+            echo "The workspace version is already released. Prepare the next release on dev first (CONTRIBUTING.md, \"Publishing a release\")." >&2
+            exit 1
+          fi
+          echo "Merging this pull request releases ${tag}." | tee -a "${GITHUB_STEP_SUMMARY}"
 
   bench-tooling:
     name: Benchmark and hardware-test tooling
