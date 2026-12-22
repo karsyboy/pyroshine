@@ -157,6 +157,22 @@ class ChangelogTests(unittest.TestCase):
             changelog.prepare(self.root, "2026-10-01")
         self.assertEqual(self.path.read_text(), before)
 
+    def test_pending_release_must_be_prepared_and_complete(self):
+        self.assertIsNone(changelog.pending(self.root, ["v1.2.2", "v1.2.3"]), "already released")
+        with self.assertRaisesRegex(ValueError, "Unreleased still has notes"):
+            changelog.pending(self.root, ["v1.2.2"])
+        self.set_version("1.2.4")
+        with self.assertRaises(ValueError):
+            changelog.pending(self.root, ["v1.2.3"])
+        changelog.prepare(self.root, "2026-10-01")
+        self.assertEqual(changelog.pending(self.root, ["v1.2.3", "v1.2.4-prerelease.1"]), "v1.2.4")
+
+    def test_pending_release_is_never_a_prerelease(self):
+        self.set_version("1.2.4-prerelease.1")
+        changelog.prepare(self.root, "2026-10-01")
+        with self.assertRaisesRegex(ValueError, "stable versions only"):
+            changelog.pending(self.root, ["v1.2.3"])
+
     def test_nightly_numbers_the_next_patch_and_keeps_history(self):
         old_history = self.path.read_text().split("## [v1.2.3]", 1)[1]
         tags = ["v1.2.2", "v1.2.3", "v1.2.3-prerelease.7", "v1.2.4-prerelease.2", "v1.2.4-prerelease.10"]

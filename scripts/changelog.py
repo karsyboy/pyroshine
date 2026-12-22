@@ -4,7 +4,8 @@
 The workspace version (`[workspace.package].version` in Cargo.toml) is the
 single release version. `check` validates the changelog against it and that
 every other copy of it agrees; `sync-versions` (also run by `prepare`) writes
-it to those copies. `nightly` turns the checkout into the next prerelease.
+it to those copies. `nightly` turns the checkout into the next prerelease; `pending` names the
+stable release that merging into main would cut.
 """
 
 import argparse
@@ -184,6 +185,19 @@ def prepare(root, date):
     return tag
 
 
+def pending(root, tags):
+    """The tag of the prepared stable release, or None when that version is already released."""
+    tag = "v" + workspace_version(root)
+    if tag in set(tags):
+        return None
+    if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+        raise ValueError(f"main releases stable versions only, not {tag}.")
+    release_notes(root, tag)
+    if has_notes(sections((root / "docs/CHANGELOG.md").read_text())["Unreleased"][2]):
+        raise ValueError(f"Unreleased still has notes. Move them into the {tag} entry, which this release publishes.")
+    return tag
+
+
 def nightly(root, date, tags):
     """Make the checkout the next prerelease of the coming version; returns its tag.
 
@@ -245,6 +259,10 @@ def main():
         "nightly", help="Make the checkout the next prerelease; reads the existing tags from stdin and writes its tag to stdout"
     )
     night.add_argument("--date", required=True, help="Build date in YYYY-MM-DD format")
+    commands.add_parser(
+        "pending",
+        help="Check that a stable release is prepared and write its tag; reads the existing tags from stdin and writes nothing if the version is released",
+    )
     commands.add_parser("sync-versions", help="Write the workspace version to every other copy of it")
     args = parser.parse_args()
     try:
@@ -252,6 +270,10 @@ def main():
             print(f"Prepared {prepare(ROOT, args.date)} in docs/CHANGELOG.md and synchronized versions; review and commit before tagging.")
         elif args.command == "nightly":
             print(nightly(ROOT, args.date, sys.stdin.read().split()))
+        elif args.command == "pending":
+            tag = pending(ROOT, sys.stdin.read().split())
+            if tag:
+                print(tag)
         elif args.command == "sync-versions":
             changed = sync_versions(ROOT)
             print(f"Updated {', '.join(changed)}." if changed else f"All versions already match {workspace_version(ROOT)}.")

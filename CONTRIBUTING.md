@@ -16,18 +16,18 @@ Two branches are permanent:
 | Branch | Holds | Builds |
 | --- | --- | --- |
 | `dev` | Merged work that is being tested | A nightly prerelease for every merge |
-| `main` | Tested work only | The stable releases |
+| `main` | Tested work only | A stable release for every merge of `dev` |
 
 Every change takes the same path, including dependency updates and changes
 brought in from upstream Moonshine, Pixelforge or PyroWave:
 
 1. Create a feature branch from `dev`.
-2. Open a pull request **against `dev`** (GitHub offers `main` by default).
+2. Open a pull request against `dev`, the default branch.
 3. Merge it once CI passes. The merge builds a [nightly](#nightlies-and-prereleases).
 4. Test the nightly. Fix what it shows with further pull requests to `dev`.
 5. When `dev` is ready, prepare the release on it and open a pull request from
    `dev` to `main`.
-6. Merge that and [cut the release](#publishing-a-release) from `main`.
+6. Merge it. The merge [publishes the stable release](#publishing-a-release).
 
 Merge `dev` into `main` with a **merge commit**. A squash or rebase gives `main`
 different commits than `dev`, and the next release pull request conflicts with
@@ -370,9 +370,20 @@ prepared entry.
 
 Merging the preparation into `dev` builds one more nightly, numbered as a
 prerelease of the version being released: the release candidate. Verify its
-packaged service and PyroWave library, then merge `dev` into `main` and, once CI
-is green there, tag `main`. Use the same semantic version as the workspace and
-changelog:
+packaged service and PyroWave library, then open the pull request from `dev` to
+`main`. Its Changelog check names the release that merging will cut, and fails if
+the version is already released or notes merged since the preparation are still
+under `Unreleased`; move those into the release's entry.
+
+**Merging that pull request publishes the release.** The
+[stable release workflow](.github/workflows/stable.yaml) tags the merge commit
+`vX.Y.Z` from the workspace version and runs the release workflow on it; there is
+no tag to push. If the version is already released, it warns and publishes
+nothing.
+
+To release by hand instead, for example after a failed tag job, push the tag
+yourself. The release workflow refuses a stable tag whose commit is not on
+`main`:
 
 ```sh
 # Example only: replace with the version being released.
@@ -380,16 +391,6 @@ git switch main && git pull --ff-only
 git tag -a vX.Y.Z -m "Pyroshine vX.Y.Z"
 git push origin vX.Y.Z
 ```
-
-The release workflow refuses a stable tag whose commit is not on `main`.
-Afterwards, bring `dev` up to `main`'s merge commit; this builds no nightly:
-
-```sh
-git switch dev && git merge --ff-only main && git push origin dev
-```
-
-If `dev` has already moved on, skip this step; the next release brings the two
-together.
 
 CI checks the changelog against the workspace version. The
 [release workflow](.github/workflows/release.yaml) checks the tagged commit

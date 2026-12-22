@@ -1,5 +1,8 @@
 name: Release
 
+# Stable releases come from stable.yaml, which tags each merge of dev into main
+# and calls this workflow. A stable tag pushed by hand is built directly.
+#
 # Prerelease tags (vX.Y.Z-prerelease[.N]) are built by nightly.yaml (merges into
 # dev) and prerelease.yaml (tags pushed by hand), which call this workflow; a
 # tag containing "prerelease" is published as a GitHub prerelease and reaches

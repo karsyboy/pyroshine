@@ -230,14 +230,16 @@ Management tests need `dbus-daemon`.
 ## Branches
 
 `dev` collects merged work for testing and builds a nightly prerelease from every
-merge; `main` holds tested work, and stable releases are tagged only there.
+merge; `main` holds tested work, and merging `dev` into it publishes the stable
+release.
 [CONTRIBUTING.md](CONTRIBUTING.md#branches-and-pull-requests) has the full path.
 
 - Branch from `dev` and target pull requests at `dev`, never at `main`. Only the
   `dev` to `main` release pull request targets `main`, and it is merged with a
   merge commit.
 - Upstream synchronization and dependency updates also go to `dev` first.
-- Do not commit or push directly to `main`, and do not edit versions for a
+- A merge into `main` is a public release: never do it without the owner's
+  explicit approval. Do not commit or push directly to `main`, and do not edit versions for a
   nightly; its workflow numbers it.
 
 ## Changes and documentation
