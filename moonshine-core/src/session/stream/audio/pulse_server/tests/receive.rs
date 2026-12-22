@@ -621,6 +621,17 @@ async fn drains_finish_short_tails_and_keep_the_stream() {
 				.concat()
 			};
 
+			let plays_beyond = |before: u32| {
+				let deadline = Instant::now() + Duration::from_secs(5);
+				while audible.load(Ordering::Relaxed) <= before {
+					if Instant::now() >= deadline {
+						return false;
+					}
+					std::thread::sleep(Duration::from_millis(5));
+				}
+				true
+			};
+
 			let auth = pulse::Command::Auth(pulse::AuthParams {
 				version: pulse::MAX_VERSION,
 				..Default::default()
@@ -680,8 +691,7 @@ async fn drains_finish_short_tails_and_keep_the_stream() {
 				.write_all(&[tail(100), command(4, &pulse::Command::DrainPlaybackStream(channel))].concat())
 				.unwrap();
 			assert!(matches!(answer(&mut client), (4, pulse::Command::Reply, _)));
-			std::thread::sleep(Duration::from_millis(50));
-			assert!(audible.load(Ordering::Relaxed) > 0, "the tail was played");
+			assert!(plays_beyond(0), "the tail was played");
 
 			// The stream still exists and asks for audio again.
 			let requested = requests.get();
@@ -691,15 +701,15 @@ async fn drains_finish_short_tails_and_keep_the_stream() {
 			});
 			client.write_all(&command(5, &latency)).unwrap();
 			assert!(matches!(answer(&mut client), (5, pulse::Command::Reply, _)));
+			// The audio goes first: triggered while empty, the stream could
+			// underrun before it arrives and then wait for a full prebuffer.
+			let before = audible.load(Ordering::Relaxed);
 			client
-				.write_all(&command(6, &pulse::Command::TriggerPlaybackStream(channel)))
+				.write_all(&[tail(4800), command(6, &pulse::Command::TriggerPlaybackStream(channel))].concat())
 				.unwrap();
 			assert!(matches!(answer(&mut client), (6, pulse::Command::Reply, _)));
 			assert!(requests.get() > requested, "the drained stream requests audio");
-			let before = audible.load(Ordering::Relaxed);
-			client.write_all(&tail(4800)).unwrap();
-			std::thread::sleep(Duration::from_millis(100));
-			assert!(audible.load(Ordering::Relaxed) > before, "writes after a drain play");
+			assert!(plays_beyond(before), "writes after a drain play");
 
 			// A corked stream keeps its drain pending; deleting it answers the
 			// drain with an error before the delete's acknowledgement.
