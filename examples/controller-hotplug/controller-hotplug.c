@@ -5,8 +5,10 @@
 #include <dbt.h>
 #include <dinput.h>
 #include <hidsdi.h>
+#include <hidpi.h>
 #include <xinput.h>
 
+#include <stddef.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +21,7 @@ static HDEVNOTIFY hid_notification;
 static IDirectInput8A *direct_input;
 static BOOL read_raw;
 static unsigned raw_messages;
+static char raw_axes[256];
 static wchar_t log_path[MAX_PATH];
 
 static void log_event(const char *format, ...)
@@ -90,6 +93,7 @@ static BOOL CALLBACK direct_device(const DIDEVICEINSTANCEA *instance, void *data
 static void sample(void)
 {
     static char last[4096] = "initial";
+    static char last_axes[sizeof(raw_axes)];
     char snapshot[sizeof(last)] = "";
     raw_devices(snapshot, sizeof(snapshot));
     if (direct_input)
@@ -107,6 +111,49 @@ static void sample(void)
         log_event("HID input reports since previous sample: %u", raw_messages);
         raw_messages = 0;
     }
+    if (strcmp(last_axes, raw_axes)) {
+        if (raw_axes[0])
+            log_event("%s", raw_axes);
+        strcpy(last_axes, raw_axes);
+    }
+}
+
+static void record_raw_axes(const RAWINPUT *packet, UINT size)
+{
+    static const char *names[] = {"X", "Y", "Z", "Rx", "Ry", "Rz"};
+    const size_t offset = offsetof(RAWINPUT, data.hid.bRawData);
+    if (size < offset || packet->header.dwType != RIM_TYPEHID)
+        return;
+    const RAWHID *hid = &packet->data.hid;
+    if (!hid->dwSizeHid || !hid->dwCount || hid->dwCount > (size - offset) / hid->dwSizeHid)
+        return;
+    raw_messages += hid->dwCount;
+
+    RID_DEVICE_INFO info = { .cbSize = sizeof(info) };
+    UINT info_size = sizeof(info);
+    HANDLE device = packet->header.hDevice;
+    if (GetRawInputDeviceInfoA(device, RIDI_DEVICEINFO, &info, &info_size) == (UINT)-1 ||
+        info.hid.usUsagePage != 1 || (info.hid.usUsage != 4 && info.hid.usUsage != 5))
+        return;
+
+    UINT preparsed_size = 0;
+    if (GetRawInputDeviceInfoA(device, RIDI_PREPARSEDDATA, NULL, &preparsed_size) == (UINT)-1 || !preparsed_size)
+        return;
+    PHIDP_PREPARSED_DATA preparsed = malloc(preparsed_size);
+    if (!preparsed)
+        return;
+    if (GetRawInputDeviceInfoA(device, RIDI_PREPARSEDDATA, preparsed, &preparsed_size) != (UINT)-1) {
+        PCHAR report = (PCHAR)hid->bRawData + (size_t)(hid->dwCount - 1) * hid->dwSizeHid;
+        snprintf(raw_axes, sizeof(raw_axes), "HID axes %04lx:%04lx report=%02x bytes=%lu",
+                 info.hid.dwVendorId, info.hid.dwProductId, (unsigned char)report[0], hid->dwSizeHid);
+        for (USAGE i = 0; i < ARRAYSIZE(names); ++i) {
+            ULONG value;
+            if (HidP_GetUsageValue(HidP_Input, 1, 0, (USAGE)(0x30 + i), &value, preparsed,
+                                   report, hid->dwSizeHid) == HIDP_STATUS_SUCCESS)
+                append(raw_axes, sizeof(raw_axes), " %s=%ld", names[i], (LONG)value);
+        }
+    }
+    free(preparsed);
 }
 
 static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
@@ -117,6 +164,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
         return 0;
     case WM_INPUT_DEVICE_CHANGE:
         log_event("WM_INPUT_DEVICE_CHANGE %s", wparam == GIDC_ARRIVAL ? "arrival" : "removal");
+        raw_axes[0] = '\0';
         return 0;
     case WM_DEVICECHANGE:
         if (wparam == DBT_DEVICEARRIVAL || wparam == DBT_DEVICEREMOVECOMPLETE)
@@ -131,8 +179,9 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
                 if (GetRawInputData((HRAWINPUT)lparam, RID_INPUT, NULL, &size, sizeof(packet.header)) == 0) {
                     void *data = malloc(size);
                     if (data) {
-                        if (GetRawInputData((HRAWINPUT)lparam, RID_INPUT, data, &size, sizeof(packet.header)) != (UINT)-1)
-                            raw_messages++;
+                        UINT received = GetRawInputData((HRAWINPUT)lparam, RID_INPUT, data, &size, sizeof(packet.header));
+                        if (received != (UINT)-1)
+                            record_raw_axes(data, received);
                         free(data);
                     }
                 }

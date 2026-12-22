@@ -34,6 +34,17 @@ The diagnostic polls each Windows API, so a device can appear in the log
 without an arrival notification. It cannot establish which API a specific
 game uses or what glyphs that game will display.
 
-To see whether Wine delivers actual Raw Input reports, set the probe's Lutris
-arguments to `--read-raw` and repeat in a separate run. This mode consumes HID
-input, which can affect Sony XInput fallback in some Proton builds.
+To test Wine's direct device watcher in Game Mode, set the DWORD
+`DisableUdevd` to `1` under
+`HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\WineBus` in the probe's
+dedicated prefix. Close all Wine processes for that prefix before the next
+run. With this setting Wine uses inotify to discover sandbox device nodes as
+soon as Pyroshine publishes their names.
+
+To inspect drift or axis mapping, set the probe's Lutris arguments to
+`--read-raw`. Leave both sticks untouched for a few seconds, then move only the
+right stick vertically and release it. Compare the `HID axes` lines before,
+during and after the movement. These are the axis values Wine exposes in the
+HID report, alongside its report ID and length. Run this mode separately from
+identification tests because consuming HID input can affect Sony XInput
+fallback in some Proton builds.
