@@ -349,6 +349,7 @@ button workaround applies to both modes.
 | Setting | Type / default | Effect |
 | --- | --- | --- |
 | `emulation` | string, `"auto"` | Select `auto`, `xbox` (Xbox Wireless Controller), `xbox_elite` (Xbox Elite Wireless Controller Series 2), `dualshock4`, `dualsense`, `dualsense_edge`, `switch_pro`, `steam_controller_classic` (2015), `steam_controller` (2026) or `steam_deck`. An explicit model takes precedence over client metadata. |
+| `sony_transport` | string, `"bluetooth"` | Select `bluetooth` or `usb` for the virtual DUALSHOCK 4, DualSense, or DualSense Edge, including in Auto. Set `gamepad_sony_transport` to override it for one application. |
 | `xbox_fallback` | string, `"xbox"` | In Auto, select `xbox` (Xbox Wireless Controller) or `xbox_elite` (Xbox Elite Wireless Controller Series 2) for generic Xbox announcements. An explicit Elite announcement takes precedence. |
 | `playstation_fallback` | string, `"dualsense"` | In Auto, select `dualsense`, `dualshock4` or `dualsense_edge` for generic PlayStation announcements. An explicit DualSense Edge announcement, or a DualSense or DUALSHOCK 4 that Nightjar names, takes precedence. |
 | `motion_profile` | string, `"dualsense"` | In Auto, select `dualsense`, `dualsense_edge`, `dualshock4`, `switch_pro`, `steam_controller` (2026) or `off` (Xbox Wireless Controller) for an unknown controller with a gyroscope or accelerometer. Unknown controllers without motion use Xbox Wireless Controller. |
@@ -408,6 +409,7 @@ Recommended example:
 [stream.control.gamepad]
 emulation = "auto"
 xbox_fallback = "xbox"
+sony_transport = "bluetooth"
 playstation_fallback = "dualsense"
 motion_profile = "dualsense"
 moonlight_tvos_workaround = false
@@ -478,6 +480,7 @@ retains the NVIDIA/AMD/other preference and stable node sorting.
 | `launch_timeout_secs` | nonnegative integer, `2` | An exit within this many seconds of the launch counts as a failed launch, which the client sees. The wait for host preparation is separate; HTTP/browser launch has a total 60-second wait, including preparation. |
 | `profile` | optional string, unset | Run the application with a home folder of its own, `~/.local/share/moonshine/profiles/<name>`, and a private `/tmp`, for example [a second Steam account](TIPS.md#use-another-steam-account-in-the-stream). Letters, digits, `_`, `-` and `.`, not starting with `.`. The folder is created at the first launch. |
 | `gamepad_emulation` | optional string | Overrides `emulation` in [the controller settings](#streamcontrolgamepad). Omit to inherit. Explicit `"auto"` uses client metadata even if the global setting forces a model. |
+| `gamepad_sony_transport` | optional string | Overrides `sony_transport` for the application. Omit to inherit. |
 | `gamepad_xbox_fallback`, `gamepad_playstation_fallback`, `gamepad_motion_profile` | optional strings | Override the Auto fallbacks for this application. Omitted values inherit independently. |
 | `touchpad_mode`, `touchpad_options_switch`, `touchpad_scroll`, `touchpad_sensitivity`, `touchpad_tap`, `touchpad_press`, `touchpad_two_finger`, `touchpad_corner` | optional | Game Mode only. Same values as [the controller settings](#streamcontrolgamepad). Omitted fields inherit individually. Both manual applications and discovered application overrides support these fields. |
 | `host_gamepads` | boolean, `false` | Also give the application the computer's own controllers. By default the sandbox shows it only the stream's gamepads. |

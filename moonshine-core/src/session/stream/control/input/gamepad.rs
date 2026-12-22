@@ -69,6 +69,8 @@ pub struct GamepadConfig {
 	pub home_button: HomeButtonConfig,
 	/// Virtual controller model; auto uses metadata and the configured fallbacks.
 	pub emulation: GamepadEmulation,
+	/// Host-side HID transport for the selected Sony model.
+	pub sony_transport: SonyTransport,
 	/// Model for a generic Xbox announcement in Auto.
 	pub xbox_fallback: XboxFallback,
 	/// Model for a generic PlayStation announcement in Auto.
@@ -127,6 +129,27 @@ impl GamepadEmulation {
 			Self::SteamControllerClassic => ProfileKind::SteamControllerClassic,
 			Self::SteamDeck => ProfileKind::SteamDeck,
 		})
+	}
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SonyTransport {
+	#[default]
+	Bluetooth,
+	Usb,
+}
+
+impl SonyTransport {
+	pub(crate) const ALL: [Self; 2] = [Self::Bluetooth, Self::Usb];
+
+	fn apply(self, model: ProfileKind) -> ProfileKind {
+		match (self, model) {
+			(Self::Usb, ProfileKind::DualShock4) => ProfileKind::DualShock4Usb,
+			(Self::Usb, ProfileKind::DualSense) => ProfileKind::DualSenseUsb,
+			(Self::Usb, ProfileKind::DualSenseEdge) => ProfileKind::DualSenseEdgeUsb,
+			_ => model,
+		}
 	}
 }
 
@@ -421,6 +444,10 @@ impl GamepadInfo {
 	/// The virtual pad this arrival produces under `config`'s emulation policy and motion
 	/// profile. It decides both creation and whether a slot's device can be reused.
 	pub fn virtual_identity(&self, config: &GamepadConfig) -> VirtualIdentity {
+		config.sony_transport.apply(self.virtual_model(config))
+	}
+
+	fn virtual_model(&self, config: &GamepadConfig) -> ProfileKind {
 		if let Some(model) = config.emulation.forced_model() {
 			return model;
 		}
@@ -1086,6 +1113,35 @@ mod compatibility_tests {
 				);
 			}
 		}
+	}
+
+	#[test]
+	fn sony_transport_applies_after_model_selection() {
+		use ProfileKind::*;
+		let mut config = GamepadConfig {
+			sony_transport: SonyTransport::Usb,
+			..auto()
+		};
+		let generic = info(2, 0);
+		let edge = info(2, GamepadCapability::DualSenseEdge as u16);
+		assert_eq!(generic.virtual_identity(&config), DualSenseUsb);
+		config.playstation_fallback = PlayStationFallback::Dualshock4;
+		assert_eq!(generic.virtual_identity(&config), DualShock4Usb);
+		assert_eq!(edge.virtual_identity(&config), DualSenseEdgeUsb);
+		assert_eq!(info(1, 0).virtual_identity(&config), XboxOne);
+		assert_eq!(
+			info(0, GamepadCapability::Gyro as u16).virtual_identity(&config),
+			DualSenseUsb
+		);
+
+		config.emulation = GamepadEmulation::Dualsense;
+		assert_eq!(edge.virtual_identity(&config), DualSenseUsb);
+		config.emulation = GamepadEmulation::DualsenseEdge;
+		assert_eq!(generic.virtual_identity(&config), DualSenseEdgeUsb);
+		config.emulation = GamepadEmulation::Playstation;
+		assert_eq!(generic.virtual_identity(&config), DualSenseUsb);
+		config.sony_transport = SonyTransport::Bluetooth;
+		assert_eq!(generic.virtual_identity(&config), DualSense);
 	}
 
 	#[test]

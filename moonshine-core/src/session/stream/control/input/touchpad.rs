@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::gamepad::{
 	GamepadConfig, GamepadEmulation, GamepadInfo, GamepadTouch, GamepadUpdate, MotionProfile, PlayStationFallback,
-	VirtualIdentity, XboxFallback,
+	SonyTransport, VirtualIdentity, XboxFallback,
 };
 use super::gamepads::SLOTS;
 use super::mouse::{MouseButton, MouseButtons};
@@ -133,6 +133,8 @@ pub struct GamepadOverride {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub gamepad_emulation: Option<GamepadEmulation>,
 	#[serde(skip_serializing_if = "Option::is_none")]
+	pub gamepad_sony_transport: Option<SonyTransport>,
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub gamepad_xbox_fallback: Option<XboxFallback>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub gamepad_playstation_fallback: Option<PlayStationFallback>,
@@ -159,6 +161,7 @@ pub struct GamepadOverride {
 impl GamepadOverride {
 	pub(crate) fn apply(self, config: &mut GamepadConfig) {
 		config.emulation = self.gamepad_emulation.unwrap_or(config.emulation);
+		config.sony_transport = self.gamepad_sony_transport.unwrap_or(config.sony_transport);
 		config.xbox_fallback = self.gamepad_xbox_fallback.unwrap_or(config.xbox_fallback);
 		config.playstation_fallback = self.gamepad_playstation_fallback.unwrap_or(config.playstation_fallback);
 		config.motion_profile = self.gamepad_motion_profile.unwrap_or(config.motion_profile);

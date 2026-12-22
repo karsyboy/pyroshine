@@ -19,7 +19,7 @@ use crate::session::compositor::{CaptureMode, VirtualConnectorStrategy, VrrCaptu
 use crate::session::frame_limit::{FrameLimitMethod, FrameLimitMode};
 use crate::session::stream::audio::AudioQuality;
 use crate::session::stream::control::input::gamepad::{
-	GamepadEmulation, HomeTrigger, MotionProfile, PlayStationFallback, XboxFallback,
+	GamepadEmulation, HomeTrigger, MotionProfile, PlayStationFallback, SonyTransport, XboxFallback,
 };
 use crate::session::stream::control::input::touchpad::{TouchpadGesture, TouchpadMode, TouchpadToggle};
 use crate::session::stream::video::{
@@ -258,7 +258,7 @@ fn touchpad_fields() -> [(&'static str, &'static str, &'static str, FieldKind); 
 	]
 }
 
-fn controller_fields() -> [(&'static str, &'static str, &'static str, FieldKind); 4] {
+fn controller_fields() -> [(&'static str, &'static str, &'static str, FieldKind); 5] {
 	let mut emulation = choices(&GamepadEmulation::ALL, |mode| {
 		if let Some(model) = mode.forced_model() {
 			(model.model_label(), "Present this model to the game.")
@@ -282,6 +282,15 @@ fn controller_fields() -> [(&'static str, &'static str, &'static str, FieldKind)
 			"Controller type",
 			"Virtual controller model presented to games.",
 			emulation,
+		),
+		(
+			"sony_transport",
+			"Sony controller transport",
+			"Choose how DUALSHOCK 4, DualSense, and DualSense Edge appear to the game.",
+			choices(&SonyTransport::ALL, |transport| match transport {
+				SonyTransport::Bluetooth => ("Bluetooth", "Use the wireless Sony HID reports."),
+				SonyTransport::Usb => ("USB", "Use the wired Sony HID reports."),
+			}),
 		),
 		(
 			"xbox_fallback",
@@ -1003,6 +1012,7 @@ pub(crate) mod tests {
 			"output_scale": 1.5,
 			"host_gamepads": true,
 			"gamepad_emulation": "dualshock4",
+			"gamepad_sony_transport": "usb",
 			"gamepad_xbox_fallback": "xbox_elite",
 			"gamepad_playstation_fallback": "dualsense",
 			"gamepad_motion_profile": "dualsense_edge",
