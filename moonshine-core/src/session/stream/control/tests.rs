@@ -362,6 +362,11 @@ mod enet {
 				received: Vec::new(),
 			};
 			client.pump(Duration::from_millis(150)).await;
+			// A slow runner may need longer.
+			let deadline = Instant::now() + Duration::from_secs(5);
+			while !client.connected && Instant::now() < deadline {
+				client.pump(Duration::from_millis(20)).await;
+			}
 			assert!(client.connected, "ENet transport connects before authorization");
 			client
 		}

@@ -276,6 +276,13 @@ mod tests {
 		};
 		std::fs::copy(sleep, &copy).unwrap();
 		let mut child = std::process::Command::new(&copy).arg("30").spawn().unwrap();
+		// `spawn` can return just before the kernel switches the child's `exe`.
+		let exe = format!("/proc/{}/exe", child.id());
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+		while std::fs::read_link(&exe).unwrap() != copy {
+			assert!(std::time::Instant::now() < deadline, "the child runs the copy");
+			std::thread::sleep(std::time::Duration::from_millis(1));
+		}
 		assert!(!super::executable_replaced(child.id() as i32));
 		std::fs::remove_file(&copy).unwrap();
 		assert!(super::executable_replaced(child.id() as i32));

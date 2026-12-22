@@ -185,6 +185,9 @@ impl ControlLoop {
 				// Workers end in any order once the session stops.
 				if !self.stop.is_shutdown_triggered() {
 					tracing::error!(%error, "The control stream cannot go on");
+					// Before the input handler is dropped: its thread then ends
+					// too, and could be recorded as the reason instead.
+					let _ = self.stop.trigger_shutdown(SessionShutdownReason::ControlStreamStopped);
 				}
 				break;
 			}
