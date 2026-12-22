@@ -278,6 +278,12 @@ the output size and stays exportable, and a request that fills a screen already
 grown for the game (Wine maximizing it again) keeps the recorded size, so the
 screen never grows in steps after Wine.
 
+Steam's own windows never keep a larger size. Steam creates Big Picture at
+1280x800 on every screen and lays it out again at the size it is given, so that
+size is a default rather than a resolution; fitting the output around it left
+bars beside Steam on streams smaller than it on one axis, such as half of a
+1080p screen (960x1080 or 1920x540) or 720p.
+
 Passive notifications are excluded from primary focus, dropdown selection, and
 pointer hit testing. Mapping, updating, or unmapping one changes the video scene
 but does not reapply unchanged input targets. Compositor-owned root properties
@@ -556,6 +562,9 @@ own place,
 fullscreen game larger than the stream to keep its size, XWayland's screen to
 cover it, pointer input to reach its far corner, and a smaller request to restore
 the output size,
+`big_picture_created_above_the_stream_size_fills_the_stream` requires Steam's
+window, created at 1280x800, to fill half-screen and 720p streams from the start,
+after asking for that size again, and across a resume at another size,
 `maximized_window_frame_overhang_keeps_the_stream_size` requires a maximized
 window's frame overhang to leave the window at the output size and the screen
 unchanged, also on a screen grown for a larger game,
