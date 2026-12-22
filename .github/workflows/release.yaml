@@ -3,15 +3,14 @@ name: Release
 # Stable releases come from stable.yaml, which tags each merge of dev into main
 # and calls this workflow. A stable tag pushed by hand is built directly.
 #
-# Prerelease tags (vX.Y.Z-prerelease[.N]) are built by nightly.yaml (merges into
-# dev) and prerelease.yaml (tags pushed by hand), which call this workflow; a
-# tag containing "prerelease" is published as a GitHub prerelease and reaches
+# Prerelease tags (vX.Y.Z-prerelease[.N]) come from nightly.yaml, which tags each
+# merge into dev and calls this workflow. One pushed by hand is built directly.
+# A tag containing "prerelease" is published as a GitHub prerelease and reaches
 # the [pyrowave] repository as pyroshine-prerelease-bin.
 on:
   push:
     tags:
       - "v[0-9]*"
-      - "!v*prerelease*"
   workflow_dispatch:
     inputs:
       tag:

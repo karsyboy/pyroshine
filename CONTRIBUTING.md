@@ -446,13 +446,10 @@ git tag -a v0.18.0-prerelease.1 -m "Pyroshine v0.18.0-prerelease.1"
 git push origin v0.18.0-prerelease.1
 ```
 
-The [prerelease workflow](.github/workflows/prerelease.yaml) runs the release
-workflow for these tags, with the same validation, `release` environment
-approval and assets, and marks the GitHub release as a prerelease; the
-release workflow itself ignores them. It can also be run with
-`workflow_dispatch` for an existing prerelease tag. Other suffixed tags such as
-`v1.2.3-rc.1` go through the release workflow as before and are not published
-to the pacman repository.
+The release workflow builds the pushed tag with the same checks and assets, and
+marks the GitHub release as a prerelease. Other suffixed tags such as
+`v1.2.3-rc.1` are built the same way, but are not published to the pacman
+repository.
 
 Packaging is defined in [nfpm.yaml](nfpm.yaml) (one package: the server with
 its tray, the web interface's files and the application-menu entry; it replaces
