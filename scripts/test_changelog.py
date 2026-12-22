@@ -157,6 +157,34 @@ class ChangelogTests(unittest.TestCase):
             changelog.prepare(self.root, "2026-10-01")
         self.assertEqual(self.path.read_text(), before)
 
+    def test_nightly_numbers_the_next_patch_and_keeps_history(self):
+        old_history = self.path.read_text().split("## [v1.2.3]", 1)[1]
+        tags = ["v1.2.2", "v1.2.3", "v1.2.3-prerelease.7", "v1.2.4-prerelease.2", "v1.2.4-prerelease.10"]
+        self.assertEqual(changelog.nightly(self.root, "2026-10-01", tags), "v1.2.4-prerelease.11")
+        self.assertEqual(changelog.workspace_version(self.root), "1.2.4-prerelease.11")
+        self.assertEqual(
+            changelog.release_notes(self.root, "v1.2.4-prerelease.11"), "### Fixed\n\n- Next release fix.\n"
+        )
+        self.assertEqual(self.path.read_text().split("## [v1.2.3]", 1)[1], old_history)
+
+    def test_nightly_without_notes_says_so(self):
+        self.path.write_text(self.path.read_text().replace("### Fixed\n\n- Next release fix.\n\n", "", 1))
+        tag = changelog.nightly(self.root, "2026-10-01", ["v1.2.3"])
+        self.assertEqual(tag, "v1.2.4-prerelease.1")
+        self.assertIn("No user-visible changes", changelog.release_notes(self.root, tag))
+
+    def test_nightly_of_a_prepared_release_is_its_candidate(self):
+        self.set_version("1.3.0")
+        changelog.prepare(self.root, "2026-10-01")
+        text = self.path.read_text()
+        self.path.write_text(text.replace("## [Unreleased]\n", "## [Unreleased]\n\n### Added\n\n- Late addition.\n", 1))
+        tag = changelog.nightly(self.root, "2026-10-02", ["v1.2.3", "v1.2.4-prerelease.4"])
+        self.assertEqual(tag, "v1.3.0-prerelease.1")
+        notes = changelog.release_notes(self.root, tag)
+        self.assertIn("Late addition.", notes)
+        self.assertIn("Next release fix.", notes)
+        self.assertNotIn("v1.3.0", changelog.sections(self.path.read_text()))
+
     def test_new_tags_require_semver_but_preserve_legacy_history(self):
         self.path.write_text(self.path.read_text() + "\n## [v0.16.1.1] - 2026-09-28\n\n- Legacy notes.\n")
         changelog.release_notes(self.root)

@@ -227,6 +227,19 @@ Management tests need `dbus-daemon`.
 - Documentation-only changes need Markdown, relative-link, anchor and path
   checks and `git diff --check`, not a native build.
 
+## Branches
+
+`dev` collects merged work for testing and builds a nightly prerelease from every
+merge; `main` holds tested work, and stable releases are tagged only there.
+[CONTRIBUTING.md](CONTRIBUTING.md#branches-and-pull-requests) has the full path.
+
+- Branch from `dev` and target pull requests at `dev`, never at `main`. Only the
+  `dev` to `main` release pull request targets `main`, and it is merged with a
+  merge commit.
+- Upstream synchronization and dependency updates also go to `dev` first.
+- Do not commit or push directly to `main`, and do not edit versions for a
+  nightly; its workflow numbers it.
+
 ## Changes and documentation
 
 - Remove obsolete paths when a replacement is complete; add compatibility
@@ -257,6 +270,9 @@ topic one authoritative place and link to it. Link new guides from
 document locations or repository-wide rules change.
 
 ## Upstream synchronization
+
+Approved upstream changes go through `dev` like any other change, on their own
+branch, and reach `main` only with a tested release.
 
 Upstream is [Moonshine](https://github.com/hgaiser/moonshine), configured as
 the `upstream` remote (branch `main`); `origin` is the fork. Verify with

@@ -4,7 +4,7 @@
 The workspace version (`[workspace.package].version` in Cargo.toml) is the
 single release version. `check` validates the changelog against it and that
 every other copy of it agrees; `sync-versions` (also run by `prepare`) writes
-it to those copies.
+it to those copies. `nightly` turns the checkout into the next prerelease.
 """
 
 import argparse
@@ -184,6 +184,54 @@ def prepare(root, date):
     return tag
 
 
+def nightly(root, date, tags):
+    """Make the checkout the next prerelease of the coming version; returns its tag.
+
+    `tags` are the existing release tags. While the workspace version is a
+    released one, the coming version is its next patch, the lowest it can be, so
+    whichever version is released next replaces the nightlies. Once a release is
+    prepared, it is that version, and the nightly is its release candidate.
+    """
+    date = datetime.date.fromisoformat(date).isoformat()
+    tags = set(tags)
+    major, minor, patch = map(int, re.match(r"(\d+)\.(\d+)\.(\d+)", workspace_version(root)).groups())
+    if f"v{major}.{minor}.{patch}" in tags:
+        patch += 1
+    coming = f"v{major}.{minor}.{patch}"
+    numbered = re.compile(re.escape(coming) + r"-prerelease(?:\.(\d+))?")
+    used = [int(match[1] or 0) for match in map(numbered.fullmatch, tags) if match]
+    tag = f"{coming}-prerelease.{max(used, default=0) + 1}"
+
+    path = root / "docs/CHANGELOG.md"
+    text = path.read_text()
+    entries = sections(text)
+    start, end, body = entries["Unreleased"]
+    notes = [body] if has_notes(body) else []
+    if coming in entries:
+        # The prepared release's notes become this nightly's.
+        prepared_start, end, prepared = entries[coming]
+        if prepared_start != entries["Unreleased"][1]:
+            raise ValueError(f"{coming} must be the latest dated changelog entry.")
+        notes.append(prepared)
+    notes = "\n\n".join(notes) or "### Changed\n\n- No user-visible changes since the last release."
+    updated = f"{text[:start]}## [Unreleased]\n\n## [{tag}] - {date}\n\n{notes}\n\n{text[end:]}"
+    sections(updated)
+
+    manifest = root / "Cargo.toml"
+    cargo, count = re.subn(
+        r'(^\[workspace\.package\]\n(?:(?!\[).*\n)*?version = ")[^"]*(")',
+        lambda m: m[1] + tag[1:] + m[2],
+        manifest.read_text(),
+        flags=re.MULTILINE,
+    )
+    if count != 1:
+        raise ValueError("Cargo.toml has no single workspace version.")
+    manifest.write_text(cargo)
+    sync_versions(root)
+    path.write_text(updated)
+    return tag
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -193,11 +241,17 @@ def main():
     notes.add_argument("--tag", required=True)
     finalize = commands.add_parser("prepare", help="Move Unreleased notes to the workspace version")
     finalize.add_argument("--date", required=True, help="Release date in YYYY-MM-DD format")
+    night = commands.add_parser(
+        "nightly", help="Make the checkout the next prerelease; reads the existing tags from stdin and writes its tag to stdout"
+    )
+    night.add_argument("--date", required=True, help="Build date in YYYY-MM-DD format")
     commands.add_parser("sync-versions", help="Write the workspace version to every other copy of it")
     args = parser.parse_args()
     try:
         if args.command == "prepare":
             print(f"Prepared {prepare(ROOT, args.date)} in docs/CHANGELOG.md and synchronized versions; review and commit before tagging.")
+        elif args.command == "nightly":
+            print(nightly(ROOT, args.date, sys.stdin.read().split()))
         elif args.command == "sync-versions":
             changed = sync_versions(ROOT)
             print(f"Updated {', '.join(changed)}." if changed else f"All versions already match {workspace_version(ROOT)}.")

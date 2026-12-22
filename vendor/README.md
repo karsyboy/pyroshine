@@ -63,7 +63,7 @@ The daily [Vendor upstream workflow](../.github/workflows/vendor-upstream.yaml)
 proposes updates: when PyroWave's default branch or a newer
 Pixelforge release tag moves past the pin, it regenerates the tree with the existing patches,
 moves the Cargo pins, runs `--check` and opens a `vendor-update/<dependency>`
-pull request. If regeneration fails, usually because a patch no longer
+pull request against `dev`. If regeneration fails, usually because a patch no longer
 applies, it opens an issue instead. Merging that pull request is the approval;
 the checklist in its description covers the steps below that it cannot run.
 CI runs on these pull requests only when the `VENDOR_UPDATE_TOKEN` secret is set.

@@ -1,8 +1,9 @@
 name: Release
 
-# Prerelease tags (vX.Y.Z-prerelease[.N]) are built by prerelease.yaml, which
-# calls this workflow; a tag containing "prerelease" is published as a GitHub
-# prerelease and reaches the [pyrowave] repository as pyroshine-prerelease-bin.
+# Prerelease tags (vX.Y.Z-prerelease[.N]) are built by nightly.yaml (merges into
+# dev) and prerelease.yaml (tags pushed by hand), which call this workflow; a
+# tag containing "prerelease" is published as a GitHub prerelease and reaches
+# the [pyrowave] repository as pyroshine-prerelease-bin.
 on:
   push:
     tags:
@@ -67,6 +68,17 @@ jobs:
     - uses: actions/checkout@v7
       with:
         ref: ${{ steps.tag.outputs.tag }}
+
+    # dev is released by merging it into main first. Suffixed tags
+    # (prereleases, -rc.1) may be cut from any branch.
+    - name: Require a stable tag to be on main
+      if: ${{ !contains(steps.tag.outputs.tag, '-') }}
+      run: |
+        git fetch --quiet --unshallow origin +refs/heads/main:refs/remotes/origin/main
+        git merge-base --is-ancestor HEAD origin/main || {
+          echo "${{ steps.tag.outputs.tag }} is not on main; merge dev into main and tag that commit." >&2
+          exit 1
+        }
 
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable

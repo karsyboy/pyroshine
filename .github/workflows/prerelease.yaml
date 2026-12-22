@@ -1,5 +1,8 @@
 name: Prerelease
 
+# Merges into dev are built by nightly.yaml. This workflow is for prerelease
+# tags pushed by hand.
+#
 # Builds prerelease tags (v1.2.3-prerelease or v1.2.3-prerelease.1) with the
 # release workflow itself: the same gates on the tagged commit, the same
 # 'release' environment approval and the same packages. The GitHub release is

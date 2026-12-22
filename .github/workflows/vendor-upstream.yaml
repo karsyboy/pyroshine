@@ -52,11 +52,13 @@ jobs:
       UPSTREAM: ${{ matrix.upstream }}
       TRACK: ${{ matrix.track }}
       BRANCH: vendor-update/${{ matrix.dependency }}
-      BASE_BRANCH: ${{ github.event.repository.default_branch }}
+      # Upstream updates are tested on dev before they reach main.
+      BASE_BRANCH: dev
       GH_TOKEN: ${{ secrets.VENDOR_UPDATE_TOKEN || github.token }}
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ env.BASE_BRANCH }}
           token: ${{ secrets.VENDOR_UPDATE_TOKEN || github.token }}
 
       - name: Compare the pin with upstream
@@ -206,8 +208,6 @@ jobs:
             printf -- '- [ ] Drop any patch upstream now provides; update `vendor/%s/LOCAL_CHANGES.md`.\n' "${DEPENDENCY}"
             printf -- '- [ ] `scripts/vendor-%s.sh --test` and the workspace CI pass.\n' "${DEPENDENCY}"
             printf -- '- [ ] Hardware acceptance checks in `LOCAL_CHANGES.md` and the Nix build.\n'
-            if [[ "${DEPENDENCY}" == pyrowave ]]; then
-            fi
             printf '\n_Opened by the Vendor upstream workflow. A newer upstream revision updates this branch and pull request._\n'
           } > "${RUNNER_TEMP}/body.md"
           pr="$(gh pr list --head "${BRANCH}" --state open --json number --jq '.[0].number // empty')"

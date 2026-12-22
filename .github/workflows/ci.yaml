@@ -1,12 +1,12 @@
 name: CI
 
-# version-* branches are maintained release lines; they get the same checks
-# as main so their commits are validated before a release tag is cut.
+# Pull requests merge into dev; dev merges into main for a release
+# (CONTRIBUTING.md, "Branches and pull requests").
 on:
   push:
-    branches: [ "main", "version-*" ]
+    branches: [ "main", "dev" ]
   pull_request:
-    branches: [ "main", "version-*" ]
+    branches: [ "main", "dev" ]
 
 env:
   CARGO_TERM_COLOR: always
