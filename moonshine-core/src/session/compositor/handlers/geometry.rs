@@ -134,13 +134,13 @@ impl MoonshineCompositor {
 			.to_i32_ceil()
 	}
 
-	/// The size above the stream a window held at the output size asked for.
+	/// The size above the stream a game held at the output size asked for.
 	/// A recorded size the stream has since grown to cover is dropped, so
 	/// the window follows the output again.
 	fn game_size_above_stream(&mut self, window: &Window) -> Option<Size<i32, Logical>> {
 		let stream = self.stream_output_size();
 		let meta = self.window_metadata.get_mut(window)?;
-		if !meta.should_fill_output() {
+		if !meta.keeps_size_above_output() {
 			return None;
 		}
 		match meta.size_above_output {

@@ -41,6 +41,7 @@ entry as the GitHub release notes. See [release preparation](../CONTRIBUTING.md#
 
 ### Fixed
 
+- **Steam fills the picture in Nightjar's split screen.** On a stream narrower or shorter than 1280x800, such as half of a 1080p screen (960x1080 or 1920x540) or 720p, Steam kept its 1280x800 startup size and was scaled down with black bars beside it. Steam now takes the stream's size from the start and after a resume. Games set above the stream's resolution are still shown whole.
 - **The controller type chosen in Nightjar takes effect.** Pyroshine replaced it with the type of the physical controller, so a DualSense set to Xbox in **Emulated controller** or **Connect as** still appeared as a DualSense. It now names the exact model only when the client leaves the type alone.
 - **A failed control connection is reported as such.** The status page could name input handling instead, because the input thread ends with it.
 - **Controller hotplug in Game Mode.** The sandbox publishes HID device names after mounting the devices so Wine can read their native HID descriptors on discovery.
