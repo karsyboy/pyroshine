@@ -32,7 +32,7 @@ CI (`.github/workflows/ci.yaml`) runs on every pull request to `dev` or `main`:
 | Unused dependencies | `cargo machete` |
 | Pinned PyroWave ABI | the `ffi_loads_pinned_api` test, [below](#hardware-tests) |
 | Known defects | `python3 scripts/known_defects.py` |
-| Changelog | `python3 scripts/changelog.py check` and `python3 -m unittest discover -s scripts -p 'test_changelog.py'` |
+| Changelog and release tooling | `python3 scripts/changelog.py check`, and `python3 -m unittest discover -s scripts -p '<file>'` for `test_changelog.py` and `test_nightly_releases.py` |
 | Vendored sources | `scripts/vendor-pixelforge.sh --check`/`--test`, `scripts/vendor-pyrowave.sh --check`, `scripts/vendor-tokio-enet.sh --check`/`--test`, and `python3 -m unittest discover -s scripts -p 'test_vendor_dependency.py'` |
 | Web interface | in `web/`: `npm ci && npm run typecheck && npm test && npm run build` |
 

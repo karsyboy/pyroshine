@@ -40,8 +40,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - name: Test changelog tooling
-        run: python3 -m unittest discover -s scripts -p 'test_changelog.py'
+      - name: Test changelog and release tooling
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_changelog.py'
+          python3 -m unittest discover -s scripts -p 'test_nightly_releases.py'
       - name: Check workspace release notes
         run: python3 scripts/changelog.py check
       # Merging into main releases the workspace version (stable.yaml).

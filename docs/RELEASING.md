@@ -55,6 +55,9 @@ notes to a commit that only the tag points to, so there is nothing to edit on
 
 - Several merges during one build share the next nightly.
 - To build `dev` again, run the workflow by hand on `dev`.
+- The releases page shows only the newest nightly. The previous five are attached
+  to it as one zip each, and a stable release removes the nightlies that led to
+  it. The tags stay, so any version can be built again.
 - A failed build keeps its number. Re-run its failed jobs to publish it, or let
   the next nightly take the next number.
 
@@ -82,6 +85,17 @@ existing tag and `dry_run`: it checks and builds everything but publishes
 nothing. Compiled dependencies come from the Actions cache; delete the
 repository's caches to build everything from source.
 
+### Tidying nightlies
+
+The **Tidy nightlies** job runs [`scripts/nightly_releases.py`](../scripts/nightly_releases.py)
+after publishing. It deletes an older nightly's release only once its zip is
+attached to the newest nightly and its checksum matches. If the job fails, re-run
+it; the release itself is already published. To see what it would do:
+
+```sh
+python3 scripts/nightly_releases.py --repo karsyboy/pyroshine --tag vX.Y.Z-prerelease.N --dry-run
+```
+
 ### Pacman repository
 
 After publishing, the workflow starts **Publish** in
@@ -105,5 +119,5 @@ git push origin vX.Y.Z
 
 For a prerelease from another branch, set the version to `X.Y.Z-prerelease.N`,
 run `sync-versions` and `prepare` on that branch, then tag and push it the same
-way. Other suffixes, such as `v1.2.3-rc.1`, are built too but do not reach the
-pacman repository.
+way. It joins the nightlies on the releases page. Other suffixes, such as
+`v1.2.3-rc.1`, are built too but do not reach the pacman repository.
