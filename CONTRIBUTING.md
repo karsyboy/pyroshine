@@ -417,6 +417,11 @@ change to the workflow from its branch. Check that the
 workflow succeeded and all assets are attached, then test installation and an
 upgrade from the previous release.
 
+Stable releases, nightlies and prereleases all run this workflow. It reuses
+compiled dependencies and the PyroWave library from earlier runs, so the first
+run after a dependency, Rust or PyroWave change takes longer. To build
+everything from source, delete the repository's Actions caches first.
+
 ### Nightlies and prereleases
 
 The [nightly workflow](.github/workflows/nightly.yaml) runs on every push to
@@ -430,10 +435,6 @@ start the workflow with `workflow_dispatch` on `dev`.
 
 A failed build keeps its tag without a release, and the next nightly takes the
 next number. Re-run the failed jobs to publish the same one.
-
-Prereleases reuse compiled dependencies and the PyroWave library from earlier
-runs, so the first one after a dependency, Rust or PyroWave change takes longer.
-Stable releases build everything from source.
 
 To cut a prerelease by hand, for example from a feature branch, follow the
 release steps on that branch with a `-prerelease` or `-prerelease.N` version,

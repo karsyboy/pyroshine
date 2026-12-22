@@ -40,8 +40,10 @@ jobs:
   # released, and nothing is published unless all of them pass; a release never
   # relies on CI having passed for some other commit.
   #
-  # Prereleases reuse compiled dependencies and PyroWave from earlier runs.
-  # Stable releases build everything from source.
+  # Compiled dependencies and PyroWave are reused from earlier runs of dev and
+  # main while their sources, lock file and Rust version are unchanged; caches
+  # made by pull requests are not visible here. Pyroshine itself is always
+  # compiled.
   prepare:
     name: Resolve release commit
     runs-on: ubuntu-24.04
@@ -148,14 +150,12 @@ jobs:
       uses: ./.github/actions/install-dependencies
 
     - name: Restore compiled dependencies
-      if: needs.prepare.outputs.prerelease == 'true'
       uses: Swatinem/rust-cache@v2
       with:
         cache-bin: false
 
     - name: Restore PyroWave
       id: pyrowave
-      if: needs.prepare.outputs.prerelease == 'true'
       uses: actions/cache@v6
       with:
         path: ${{ runner.temp }}/pyrowave-install
@@ -265,14 +265,12 @@ jobs:
       uses: ./.github/actions/install-dependencies
 
     - name: Restore compiled dependencies
-      if: needs.prepare.outputs.prerelease == 'true'
       uses: Swatinem/rust-cache@v2
       with:
         cache-bin: false
 
     - name: Restore PyroWave
       id: pyrowave
-      if: needs.prepare.outputs.prerelease == 'true'
       uses: actions/cache@v6
       with:
         path: ${{ runner.temp }}/pyrowave-install
