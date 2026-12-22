@@ -206,7 +206,7 @@ jobs:
         assert all(t[0] == "ok" and t[2] == "0" for t in tests), "a test suite failed"
         PY
 
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
         name: release-validation
         path: ${{ runner.temp }}/validation/release-validation.json
@@ -240,7 +240,7 @@ jobs:
         npm run build
         test "$(python3 -c 'import json; print(json.load(open("dist/pyroshine-web.json"))["version"])')" = "${{ needs.prepare.outputs.version }}"
 
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
         name: web-dist
         path: web/dist
@@ -288,7 +288,7 @@ jobs:
         cp ./target/release/moonshine "$RUNNER_TEMP/binaries/"
         cp -L "$RUNNER_TEMP/pyrowave-install/lib/libpyrowave-shared.so.1" "$RUNNER_TEMP/binaries/"
 
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
         name: binaries
         path: ${{ runner.temp }}/binaries
@@ -314,16 +314,16 @@ jobs:
         CHECKED: ${{ needs.prepare.outputs.sha }}
       run: test "$(git rev-parse HEAD)" = "$CHECKED"
 
-    - uses: actions/download-artifact@v4
+    - uses: actions/download-artifact@v8
       with:
         name: release-validation
 
-    - uses: actions/download-artifact@v4
+    - uses: actions/download-artifact@v8
       with:
         name: binaries
         path: target/release
 
-    - uses: actions/download-artifact@v4
+    - uses: actions/download-artifact@v8
       with:
         name: web-dist
         path: web/dist
@@ -399,7 +399,7 @@ jobs:
     # A dry run keeps its packages with the workflow run instead.
     - name: Keep the dry run's packages
       if: ${{ inputs.dry_run }}
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: dry-run-packages
         retention-days: 3
@@ -413,7 +413,7 @@ jobs:
 
     - name: Create GitHub release
       if: ${{ !inputs.dry_run }}
-      uses: softprops/action-gh-release@v2
+      uses: softprops/action-gh-release@v3
       with:
         tag_name: ${{ needs.prepare.outputs.tag }}
         body_path: ${{ runner.temp }}/release-notes.md
