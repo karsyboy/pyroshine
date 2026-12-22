@@ -335,16 +335,18 @@ reconnect cycles, and the [reconnect checks](docs/reconnect-validation.md) with
 real clients) passed on that commit. A skipped or unexecuted hardware check is
 not a pass; list it in the release notes instead.
 
-Prepare the release on `dev`, in a pull request like any other, so that `dev` and
-`main` keep the same version and changelog. Update
-`[workspace.package].version` in `Cargo.toml`. It is the
-only version to edit: `prepare` (below) writes it to every other copy — the
+`dev` carries the version being developed. Raise it in a pull request to `dev` as
+soon as the next version is decided: update `[workspace.package].version` in
+`Cargo.toml` and run `python3 scripts/changelog.py sync-versions`. The notes stay
+under `Unreleased`, and nightlies become prereleases of that version. Edit no
+other version: `sync-versions` and `prepare` (below) write it to every copy — the
 workspace members in `Cargo.lock` and the web interface's `package.json` and
 `package-lock.json` (its build stamps the version the server checks) — and
-`check` fails while any copy differs. To synchronize
-without preparing a release, run `python3 scripts/changelog.py sync-versions`.
-Then prepare the changelog using Python 3.11 or newer (no additional packages
-are needed):
+`check` fails while any copy differs.
+
+When `dev` is ready, prepare the release there, in a pull request like any other,
+so that `dev` and `main` keep the same version and changelog. Use Python 3.11 or
+newer (no additional packages are needed):
 
 ```sh
 # Replace the date with the intended release date.
@@ -415,10 +417,10 @@ upgrade from the previous release.
 
 The [nightly workflow](.github/workflows/nightly.yaml) runs on every push to
 `dev`. It numbers the build as the next `vX.Y.Z-prerelease.N`, where `X.Y.Z` is
-the patch after the last release, or the version of a release that is prepared
-but not tagged yet. It writes that version and the `Unreleased` notes to a
+the version on `dev`, or the patch after it while that version is the last
+release. It writes that version and the `Unreleased` notes to a
 commit only the tag points to, then runs the release workflow on it. Nothing is
-committed to `dev`, and there is no version to edit. When several merges arrive
+committed to `dev`, and there is no prerelease version to edit. When several merges arrive
 during a build, the next nightly contains all of them. To build `dev` again,
 start the workflow with `workflow_dispatch` on `dev`.
 

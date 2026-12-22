@@ -74,6 +74,24 @@ class ChangelogTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "latest dated"):
             changelog.release_notes(self.root)
 
+    def test_version_in_development_needs_no_entry_yet(self):
+        self.set_version("1.3.0")
+        with self.assertRaisesRegex(ValueError, "Version copies differ"):
+            changelog.check_workspace(self.root)
+        changelog.sync_versions(self.root)
+        changelog.check_workspace(self.root)
+        with self.assertRaisesRegex(ValueError, "latest dated"):
+            changelog.pending(self.root, ["v1.2.3"])
+        self.assertEqual(
+            changelog.nightly(self.root, "2026-10-01", ["v1.2.3", "v1.2.4-prerelease.1"]), "v1.3.0-prerelease.1"
+        )
+
+    def test_workspace_version_below_the_latest_entry_is_rejected(self):
+        self.set_version("1.2.2")
+        changelog.sync_versions(self.root)
+        with self.assertRaisesRegex(ValueError, "latest dated"):
+            changelog.check_workspace(self.root)
+
     def test_empty_or_placeholder_notes_block_release(self):
         for notes in ["", "- TODO", "- TBD"]:
             with self.subTest(notes=notes):
