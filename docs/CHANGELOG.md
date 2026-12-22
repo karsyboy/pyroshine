@@ -14,7 +14,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ## [Unreleased]
 
-## [v0.26.0] - 2026-12-22
+## [v0.26.0-prerelease.12] - 2026-12-22
 
 ### Removed
 
