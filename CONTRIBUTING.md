@@ -371,9 +371,14 @@ prepared entry.
 Merging the preparation into `dev` builds one more nightly, numbered as a
 prerelease of the version being released: the release candidate. Verify its
 packaged service and PyroWave library, then open the pull request from `dev` to
-`main`. Its Changelog check names the release that merging will cut, and fails if
-the version is already released or notes merged since the preparation are still
-under `Unreleased`; move those into the release's entry.
+`main`. Its Changelog check names the release that merging will cut, and GitHub
+blocks the merge until it passes. It fails when:
+
+- the version was not raised: it is already released, or lower than the latest
+  release;
+- the version is a prerelease, or its copies or changelog entry are missing;
+- notes merged since the preparation are still under `Unreleased`; move those
+  into the release's entry.
 
 **Merging that pull request publishes the release.** The
 [stable release workflow](.github/workflows/stable.yaml) tags the merge commit

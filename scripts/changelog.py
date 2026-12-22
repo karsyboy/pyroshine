@@ -192,6 +192,10 @@ def pending(root, tags):
         return None
     if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
         raise ValueError(f"main releases stable versions only, not {tag}.")
+    released = [tuple(map(int, t[1:].split("."))) for t in tags if re.fullmatch(r"v\d+\.\d+\.\d+", t)]
+    if released and tuple(map(int, tag[1:].split("."))) < max(released):
+        latest = "v" + ".".join(map(str, max(released)))
+        raise ValueError(f"{tag} is older than the latest release, {latest}. Raise the workspace version.")
     release_notes(root, tag)
     if has_notes(sections((root / "docs/CHANGELOG.md").read_text())["Unreleased"][2]):
         raise ValueError(f"Unreleased still has notes. Move them into the {tag} entry, which this release publishes.")

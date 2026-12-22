@@ -167,6 +167,13 @@ class ChangelogTests(unittest.TestCase):
         changelog.prepare(self.root, "2026-10-01")
         self.assertEqual(changelog.pending(self.root, ["v1.2.3", "v1.2.4-prerelease.1"]), "v1.2.4")
 
+    def test_pending_release_must_be_newer_than_every_release(self):
+        self.set_version("1.2.4")
+        changelog.prepare(self.root, "2026-10-01")
+        with self.assertRaisesRegex(ValueError, "older than the latest release, v1.10.0"):
+            changelog.pending(self.root, ["v1.2.3", "v1.9.0", "v1.10.0"])
+        self.assertEqual(changelog.pending(self.root, ["v1.2.3", "v1.3.0-prerelease.1", "v0.16.1.1"]), "v1.2.4")
+
     def test_pending_release_is_never_a_prerelease(self):
         self.set_version("1.2.4-prerelease.1")
         changelog.prepare(self.root, "2026-10-01")
