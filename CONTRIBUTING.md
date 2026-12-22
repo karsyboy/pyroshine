@@ -321,14 +321,16 @@ use `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, or `Security` sections
 The [upstream history](docs/UPSTREAM_CHANGELOG.md) is an archive and should not
 receive new fork release entries.
 
-The release workflow validates the exact tagged commit before building it:
+The release workflow validates the exact tagged commit and publishes nothing
+unless every check passes. The checks run in parallel with the build:
 formatting, Clippy, rustdoc, the workspace tests, the pinned PyroWave FFI
 check (it must run, not be skipped), `scripts/known_defects.py`, and the web
 interface checks. It records the commit,
 `Cargo.lock` hash, Git and native pins, toolchain and every suite's result in
 `release-validation.json`, published with the release and included in
-`SHA256SUMS`. Building and publishing then waits for approval in the GitHub
-`release` environment: configure required reviewers for it, and approve only
+`SHA256SUMS`. Publishing uses the GitHub `release` environment, and waits for
+approval only if that environment has required reviewers. Configure them to hold
+releases, and approve only
 after the hardware acceptance (GPU tests with `MOONSHINE_TEST_GPU=1`, the controller device tests with
 `MOONSHINE_TEST_DEVICES=1`, benchmark lifecycle and
 reconnect cycles, and the [reconnect checks](docs/reconnect-validation.md) with
@@ -401,7 +403,7 @@ git push origin vX.Y.Z
 
 CI checks the changelog against the workspace version. The
 [release workflow](.github/workflows/release.yaml) checks the tagged commit
-before building: the tag must match `Cargo.toml`, and the latest dated changelog
+first: the tag must match `Cargo.toml`, and the latest dated changelog
 entry must match that version and contain change bullets. Missing entries,
 invalid dates, duplicate headings, or placeholder-only notes stop publication.
 The matching entry becomes the GitHub release body, keeping published notes
@@ -409,9 +411,16 @@ aligned with the repository.
 
 The workflow builds on Ubuntu 24.04 and publishes a GitHub Release containing the
 portable x86_64 archive, installer, Debian/RPM/Arch packages, and `SHA256SUMS`.
-It can also be run with `workflow_dispatch` for an existing tag. Check that the
+It can also be run with `workflow_dispatch` for an existing tag; `dry_run` runs
+every check and builds the packages without publishing them, for testing a
+change to the workflow from its branch. Check that the
 workflow succeeded and all assets are attached, then test installation and an
 upgrade from the previous release.
+
+Stable releases, nightlies and prereleases all run this workflow. It reuses
+compiled dependencies and the PyroWave library from earlier runs, so the first
+run after a dependency, Rust or PyroWave change takes longer. To build
+everything from source, delete the repository's Actions caches first.
 
 ### Nightlies and prereleases
 
@@ -437,13 +446,10 @@ git tag -a v0.18.0-prerelease.1 -m "Pyroshine v0.18.0-prerelease.1"
 git push origin v0.18.0-prerelease.1
 ```
 
-The [prerelease workflow](.github/workflows/prerelease.yaml) runs the release
-workflow for these tags, with the same validation, `release` environment
-approval and assets, and marks the GitHub release as a prerelease; the
-release workflow itself ignores them. It can also be run with
-`workflow_dispatch` for an existing prerelease tag. Other suffixed tags such as
-`v1.2.3-rc.1` go through the release workflow as before and are not published
-to the pacman repository.
+The release workflow builds the pushed tag with the same checks and assets, and
+marks the GitHub release as a prerelease. Other suffixed tags such as
+`v1.2.3-rc.1` are built the same way, but are not published to the pacman
+repository.
 
 Packaging is defined in [nfpm.yaml](nfpm.yaml) (one package: the server with
 its tray, the web interface's files and the application-menu entry; it replaces

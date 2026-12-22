@@ -7,7 +7,7 @@ name: Nightly
 # publishes it as a GitHub prerelease and as pyroshine-prerelease-bin.
 #
 # The tag is pushed with the workflow's own token, which starts no other
-# workflow, so prerelease.yaml does not build it a second time.
+# workflow, so release.yaml does not build it a second time.
 on:
   push:
     branches: [ "dev" ]
