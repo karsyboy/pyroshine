@@ -96,8 +96,9 @@ color declaration. Conversion occurs in the existing texture draw, with
 programs compiled once at startup, without an additional GPU pass. An HDR
 primary application produces a BT.2020/PQ composition; scRGB is converted once,
 PQ textures retain their encoding, and SDR overlays are anchored to 203-nit
-reference white. An SDR primary produces an SDR composition and clips HDR
-highlights; this is not a perceptual tone mapper. The primary application's rendered surface tree supplies composition metadata,
+reference white. An SDR primary produces an SDR composition, as does every scene of
+an SDR stream; HDR surfaces in it [roll their highlights
+off](#hdr-applications-in-an-sdr-stream). The primary application's rendered surface tree supplies composition metadata,
 including native Vulkan subsurfaces. Visibility and opaque coverage use the
 same scaling and positioning as the draw. An opaque foreground that covers
 the output prevents a hidden HDR application from supplying metadata. When
@@ -110,6 +111,21 @@ composition. A clean, eligible HDR surface still exports directly. This
 correctness requirement is a performance limitation for mixed-color overlays;
 it does not force every frame through composition. See
 [capture eligibility and Steam scene behavior](COMPOSITOR.md).
+
+### HDR applications in an SDR stream
+
+An application can keep presenting HDR when the client is SDR, for example after a
+reconnect from another device. Composition then converts it in its texture draw with
+the highlight roll-off of ITU-R BT.2390 (EETF): from the picture's peak to SDR white,
+which stands for 203 nits. Light below a knee, about 88 nits for a 1000-nit picture, is
+unchanged; 203 nits becomes 229 of 255, and brighter light keeps its steps up to the
+peak. The curve scales a color by its brightest channel, so highlights keep their hue,
+and a color outside BT.709 loses saturation instead of a channel.
+
+The peak is the declared MaxCLL, or else the mastering display's, between 400 and
+2000 nits. 0 and 10000 nits, the limit of PQ, count as undeclared; the peak is then
+1000 nits. SDR surfaces are never changed, and HDR streams are not affected. Desktop
+Mode captures the desktop's own SDR picture.
 
 ## Wine and Proton
 

@@ -1,10 +1,11 @@
 //! Render elements of the composited scene and their placement on the output.
 
+use crate::session::compositor::color_render::ColorProgram;
 use crate::session::compositor::cursor::PointerRenderElement;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement, RescaleRenderElement};
 use smithay::backend::renderer::element::{Element, Id, RenderElement};
-use smithay::backend::renderer::gles::{GlesError, GlesFrame, GlesRenderer, GlesTexProgram};
+use smithay::backend::renderer::gles::{GlesError, GlesFrame, GlesRenderer};
 use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions};
 use smithay::desktop::space::SpaceRenderElements;
 use smithay::utils::Point;
@@ -14,9 +15,9 @@ use smithay::utils::Point;
 pub(crate) enum OutputRenderElements {
 	Space(
 		SpaceRenderElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>,
-		Option<GlesTexProgram>,
+		Option<ColorProgram>,
 	),
-	Pointer(PointerRenderElement<GlesRenderer>, Option<GlesTexProgram>),
+	Pointer(PointerRenderElement<GlesRenderer>, Option<ColorProgram>),
 }
 
 impl Element for OutputRenderElements {
@@ -109,7 +110,7 @@ impl RenderElement<GlesRenderer> for OutputRenderElements {
 			Self::Space(_, p) | Self::Pointer(_, p) => p,
 		};
 		if let Some(program) = program {
-			frame.override_default_tex_program(program.clone(), Vec::new());
+			program.apply(frame);
 		}
 		let result = match self {
 			Self::Space(e, _) => e.draw(frame, src, dst, damage, opaque_regions, cache),

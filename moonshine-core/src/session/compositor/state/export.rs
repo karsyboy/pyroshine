@@ -403,11 +403,11 @@ impl MoonshineCompositor {
 			self.composition_color_space = target;
 		}
 		elements.for_each_element_mut(|element| {
-			let source = self
+			let description = self
 				.color_management
 				.as_ref()
-				.map_or(0, |cm| cm.element_encoding(element.id()));
-			let shader = self.color_shaders.program(source, target);
+				.and_then(|cm| cm.element_description(element.id()));
+			let shader = self.color_shaders.program(description, target);
 			match element {
 				OutputRenderElements::Space(_, program) | OutputRenderElements::Pointer(_, program) => {
 					*program = shader
