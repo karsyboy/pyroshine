@@ -127,19 +127,24 @@ pub(super) fn write_rtp_header(buf: &mut [u8], sequence_number: u16, timestamp: 
 	buf[8..12].copy_from_slice(&0u32.to_be_bytes()); // ssrc
 }
 
+/// In `extra_flags`: the client confirms the frame once it decoded it (Sunshine's
+/// long-term reference flag; control message `0x0350`).
+pub(super) const EXTRA_FLAG_ACKNOWLEDGE: u8 = 1;
+
 /// Write an NvVideoPacket directly into a byte slice.
 pub(super) fn write_nv_video_packet(
 	buf: &mut [u8],
 	stream_packet_index: u32,
 	frame_index: u32,
 	flags: u8,
+	extra_flags: u8,
 	multi_fec_blocks: u8,
 	fec_info: u32,
 ) {
 	buf[0..4].copy_from_slice(&stream_packet_index.to_le_bytes());
 	buf[4..8].copy_from_slice(&frame_index.to_le_bytes());
 	buf[8] = flags;
-	buf[9] = 0; // reserved
+	buf[9] = extra_flags;
 	buf[10] = 0x10; // multi_fec_flags
 	buf[11] = multi_fec_blocks;
 	buf[12..16].copy_from_slice(&fec_info.to_le_bytes());

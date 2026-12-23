@@ -59,12 +59,19 @@ impl LossRecovery {
 		if first == 0 || first > last || self.submitted - self.epoch_base >= u64::from(u32::MAX) {
 			return LossAnswer::KeyFrame;
 		}
-		let display_order = |frame: u32| self.epoch_base + (u64::from(frame) - 1);
-		let first = display_order(first);
-		if covered_by(self.answered, first, display_order(last)) {
+		let at = |frame: u32| self.epoch_base + (u64::from(frame) - 1);
+		let first = at(first);
+		if covered_by(self.answered, first, at(last)) {
 			return LossAnswer::AlreadyAnswered;
 		}
 		LossAnswer::InvalidateFrom(first)
+	}
+
+	/// The display order of the client's frame `frame`, if it was sent.
+	pub(super) fn display_order(&self, frame: u32) -> Option<u64> {
+		let place = u64::from(frame.checked_sub(1)?);
+		(place < self.submitted - self.epoch_base && self.submitted - self.epoch_base < u64::from(u32::MAX))
+			.then(|| self.epoch_base + place)
 	}
 
 	/// The encoder dropped the references from `first` on. Without a surviving
@@ -118,6 +125,10 @@ mod tests {
 		let recovery = epoch(20);
 		assert_eq!(recovery.lost(1, 1), LossAnswer::InvalidateFrom(100));
 		assert_eq!(recovery.lost(11, 12), LossAnswer::InvalidateFrom(110));
+		assert_eq!(recovery.display_order(1), Some(100));
+		assert_eq!(recovery.display_order(20), Some(119));
+		assert_eq!(recovery.display_order(21), None, "not sent yet");
+		assert_eq!(recovery.display_order(0), None);
 	}
 
 	#[test]

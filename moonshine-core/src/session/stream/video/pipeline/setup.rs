@@ -256,7 +256,17 @@ impl VideoPipelineInner {
 			);
 		}
 
-		let encoder = Encoder::new(context, config).map_err(|e| format!("Failed to create encoder: {e}"))?;
+		// The confirmed frame and the one waiting for it take two more places in
+		// the picture buffer, which a large frame may not leave.
+		let config = config.with_acknowledged_references(ctx.acknowledged_references);
+		let encoder = match Encoder::new(context.clone(), config.clone()) {
+			Err(error) if ctx.acknowledged_references => {
+				tracing::warn!(%error, "Cannot keep confirmed frames; a long loss needs a key frame");
+				Encoder::new(context, config.with_acknowledged_references(false))
+			},
+			result => result,
+		}
+		.map_err(|e| format!("Failed to create encoder: {e}"))?;
 		let input = encoder.input_image_extent();
 		let extent = convert::conversion_extent(codec, ctx.width, ctx.height)?;
 		if extent.0 > input.width || extent.1 > input.height {

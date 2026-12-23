@@ -24,9 +24,7 @@ pub(crate) struct VideoStreamHandle {
 	pub(crate) rate_control: rate::RateControl,
 	pub(super) start: StartLatch,
 	pub(super) idr_tx: broadcast::Sender<()>,
-	/// Reference frame invalidation requests, carrying the inclusive
-	/// `[first, last]` client frame-index range the client could not decode.
-	pub(super) invalidate_tx: broadcast::Sender<(u32, u32)>,
+	pub(super) reference_tx: broadcast::Sender<ReferenceReport>,
 	pub(super) reset_tx: std::sync::mpsc::Sender<pipeline::EpochActivation>,
 	pub(super) fec_feedback_tx: watch::Sender<FrameFecStatus>,
 	/// Totals of the client's FEC reports, for management telemetry.
@@ -40,6 +38,16 @@ pub(crate) struct VideoStreamHandle {
 	/// Wakes the encoder, which sleeps while no client receives frames, after
 	/// a command is queued for it.
 	pub(super) demand: MediaDemand,
+}
+
+/// What the client says about frames, by its own numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::session::stream) enum ReferenceReport {
+	/// It could not decode the frames `first..=last`.
+	Lost { first: u32, last: u32 },
+	/// It decoded a frame that was marked for it
+	/// ([`VideoStreamContext::acknowledged_references`]).
+	Decoded(u32),
 }
 
 pub(in crate::session::stream) struct VideoReconfigureCommand {
@@ -71,7 +79,12 @@ impl VideoStreamHandle {
 	/// a surviving reference where possible, falling back to an IDR only when no
 	/// reference survives — much cheaper than always re-sending a keyframe.
 	pub fn invalidate_reference_frames(&self, first: u32, last: u32) {
-		let _ = self.invalidate_tx.send((first, last));
+		let _ = self.reference_tx.send(ReferenceReport::Lost { first, last });
+	}
+
+	/// The client decoded the marked frame with this number.
+	pub fn acknowledge_reference_frame(&self, frame: u32) {
+		let _ = self.reference_tx.send(ReferenceReport::Decoded(frame));
 	}
 
 	/// Reset the stream's frame/sequence counters for a resuming client.
@@ -180,7 +193,7 @@ impl VideoStreamHandle {
 			pause_tx: watch::channel(0u64).0,
 			start: StartLatch::new(),
 			idr_tx,
-			invalidate_tx: broadcast::channel(16).0,
+			reference_tx: broadcast::channel(16).0,
 			reset_tx: std::sync::mpsc::channel().0,
 			fec_feedback_tx: watch::channel(FrameFecStatus::default()).0,
 			counters: Default::default(),

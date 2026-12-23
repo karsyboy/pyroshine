@@ -318,6 +318,7 @@ impl PacketConsumer {
 			packet_size: self.outputs.context.packet_size,
 			fec_percentage: self.fec.percentage(),
 			minimum_fec_packets: self.fec.minimum_packets(self.outputs.context.minimum_fec_packets),
+			asks_acknowledgement: packet.asks_acknowledgement,
 		};
 		self.send_packets(packet, frame, &context, credit, stats).await
 	}

@@ -147,6 +147,7 @@ impl Settings {
 			qos: false,
 			format,
 			max_reference_frames: 1,
+			acknowledged_references: false,
 			encrypt_video: self.encrypt,
 			capture_timing: false,
 			link_mbps: 0,

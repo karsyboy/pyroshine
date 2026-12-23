@@ -462,7 +462,8 @@ session, for example to paste a password or a chat link:
 
 What you copy on one side can then be pasted on the other. Images up to 64 KB are
 shared the same way; larger ones, up to 16 MB, with the clipboard buttons in
-Nightjar's Control Center. Only allow devices you trust: they see everything that
+Nightjar's Control Center. Nightjar for Android has only the buttons with
+Pyroshine. Only allow devices you trust: they see everything that
 is copied in the session. Desktop Mode does not share its clipboard.
 
 ### Run commands on the PC from a device

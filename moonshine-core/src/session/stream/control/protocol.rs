@@ -33,6 +33,8 @@ pub(super) enum ControlMessageType {
 	RequestIdrFrame = 0x0302,
 	InvalidateReferenceFrames = 0x0301,
 	StartB = 0x0307,
+	/// The client decoded a frame marked for it.
+	FrameDecoded = 0x0350,
 	RumbleTriggers = 0x5500,
 	SetMotionEvent = 0x5501,
 	FrameFecStatus = 0x5502,
@@ -71,6 +73,7 @@ impl TryFrom<u16> for ControlMessageType {
 			x if x == Self::RequestIdrFrame as u16 => Ok(Self::RequestIdrFrame),
 			x if x == Self::InvalidateReferenceFrames as u16 => Ok(Self::InvalidateReferenceFrames),
 			x if x == Self::StartB as u16 => Ok(Self::StartB),
+			x if x == Self::FrameDecoded as u16 => Ok(Self::FrameDecoded),
 			x if x == Self::RumbleTriggers as u16 => Ok(Self::RumbleTriggers),
 			x if x == Self::SetMotionEvent as u16 => Ok(Self::SetMotionEvent),
 			x if x == Self::FrameFecStatus as u16 => Ok(Self::FrameFecStatus),
@@ -123,6 +126,8 @@ pub(super) enum ControlMessage<'a> {
 		last: u32,
 	},
 	StartB,
+	/// Its number in the client's epoch.
+	FrameDecoded(u32),
 	RumbleTriggers,
 	SetMotionEvent,
 	FrameFecStatus(FrameFecStatus),
@@ -226,6 +231,10 @@ impl<'a> ControlMessage<'a> {
 			},
 			ControlMessageType::RequestIdrFrame => Ok(Self::RequestIdrFrame),
 			ControlMessageType::StartB => Ok(Self::StartB),
+			ControlMessageType::FrameDecoded => Ok(Self::FrameDecoded(u32::from_le_bytes(field(
+				buffer,
+				CONTROL_HEADER_LENGTH,
+			)?))),
 			ControlMessageType::HdrMode => Ok(Self::HdrMode),
 			ControlMessageType::RumbleTriggers => Ok(Self::RumbleTriggers),
 			ControlMessageType::SetMotionEvent => Ok(Self::SetMotionEvent),

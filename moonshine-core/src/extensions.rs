@@ -114,6 +114,7 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 		 <GamepadOverrideVersion>1</GamepadOverrideVersion>\
 		 <HardwareMetricsVersion>{}</HardwareMetricsVersion>\
 		 <HostPlatform>linux</HostPlatform>\
+		 <LtrAckVersion>1</LtrAckVersion>\
 		 <PenBarrelRollVersion>{}</PenBarrelRollVersion>\
 		 <PipelineRatesVersion>{}</PipelineRatesVersion>\
 		 <QuickSuspendVersion>{}</QuickSuspendVersion>{optional}",

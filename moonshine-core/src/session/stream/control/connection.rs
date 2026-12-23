@@ -865,6 +865,10 @@ impl ControlLoop {
 				self.video.counters().record_reference_invalidation();
 				self.video.invalidate_reference_frames(first, last);
 			},
+			ControlMessage::FrameDecoded(frame) => {
+				tracing::trace!(frame, "The client confirmed a frame");
+				self.video.acknowledge_reference_frame(frame);
+			},
 			ControlMessage::StartB => {
 				// A new client epoch starts from the host's own timing, also
 				// when it replaced the previous peer without a detach.

@@ -43,6 +43,10 @@ pub struct VideoStreamContext {
 	/// Maximum number of reference frames for the video encoder.
 	pub max_reference_frames: u32,
 
+	/// The client confirms marked frames, and the encoder keeps the newest
+	/// confirmed one to recover from.
+	pub acknowledged_references: bool,
+
 	/// Whether the client has enabled video encryption.
 	pub encrypt_video: bool,
 
@@ -200,6 +204,7 @@ impl VideoStreamContext {
 		changed!(minimum_fec_packets, "minimum FEC packets");
 		changed!(qos, "QoS");
 		changed!(max_reference_frames, "max reference frames");
+		changed!(acknowledged_references, "acknowledged references");
 		changed!(encrypt_video, "video encryption");
 		changed!(capture_timing, "capture timing");
 		changed!(link_mbps, "host link speed");

@@ -305,6 +305,7 @@ impl RtspServer {
 			qos: qos_type != "0",
 			format,
 			max_reference_frames,
+			acknowledged_references: grant.options().acknowledges_frames,
 			encrypt_video: encryption.video,
 			capture_timing: negotiated_capture_timing(sdp),
 			link_mbps: link_budget::host_link_mbps(grant.client_ip()),

@@ -38,6 +38,21 @@ A refusal changes nothing and does not consume the request's `rikey`.
 An unpaired one gets none: Nightjar takes the field as support for typing a
 one-time PIN, and Pyroshine has only [pairing links](#pairing).
 
+## Confirmed frames
+
+After a loss the encoder predicts from the newest frame before it. A loss longer than
+the reference window (100 to 150 ms at 60 FPS) leaves none, and only a key frame helped.
+
+`LtrAckVersion` 1 in `/serverinfo` offers a way out. For a client that launches or
+resumes with `rlLtrAck=1`, the encoder now and then marks a frame (bit 0 of byte 25 in
+each packet). The client confirms it with control message `0x0350` and the frame number
+once it is decoded. The newest confirmed frame stays outside the window, for up to 240
+frames (AV1: 120), and an invalidation can go back to it.
+
+Only the Vulkan Video encoder keeps such frames. It takes two more places in the picture
+buffer; where a large frame leaves none, the stream goes on without. VA-API, NVENC and
+PyroWave never mark a frame.
+
 ## Clipboard
 
 Game Mode shares the clipboard of its applications with a client that has the
