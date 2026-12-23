@@ -294,6 +294,7 @@ impl InitializedSession {
 				phase_lock: endpoints.phase_lock,
 				cursor: endpoints.cursor,
 				pause,
+				pause_after_disconnect: config.pause_after_disconnect,
 			},
 			device_tag,
 			stop.clone(),

@@ -135,6 +135,8 @@ pub struct SessionManagerConfig {
 	pub control: ControlStreamConfig,
 	/// Time the active client may go without a control ping.
 	pub stream_timeout: Duration,
+	/// How long after its client left the application is paused, if ever.
+	pub pause_after_disconnect: Option<Duration>,
 	pub inhibit_sleep: bool,
 	/// `[frame_limit]`, applied when an application launches.
 	pub frame_limit: FrameLimitConfig,
@@ -155,6 +157,8 @@ impl SessionManagerConfig {
 			audio: settings.stream.audio.clone(),
 			control: settings.stream.control.clone(),
 			stream_timeout: Duration::from_secs(settings.stream.timeout),
+			pause_after_disconnect: (settings.stream.pause_after_disconnect_secs > 0)
+				.then(|| Duration::from_secs(settings.stream.pause_after_disconnect_secs)),
 			inhibit_sleep: settings.inhibit_sleep,
 			frame_limit: settings.frame_limit.clone(),
 			sandbox: settings.sandbox.clone(),

@@ -522,6 +522,10 @@ mod enet {
 		/// `video_alive: false` drops the video packet worker, so pausing video
 		/// fails as it does when that subsystem has died.
 		fn start_with(stream_timeout: u64, video_alive: bool) -> Self {
+			Self::start_pausing(stream_timeout, video_alive, None)
+		}
+
+		fn start_pausing(stream_timeout: u64, video_alive: bool, pause_after_disconnect: Option<Duration>) -> Self {
 			let mut authorization =
 				StreamAuthorization::new(AuthorizationGeneration::new(1), CLIENT_IP.into()).unwrap();
 			authorization.require_session_id();
@@ -614,6 +618,7 @@ mod enet {
 					phase_lock: Some(phase_lock_tx),
 					cursor: Some(CursorEndpoint { separate, view }),
 					pause: Some(pause.clone()),
+					pause_after_disconnect,
 				},
 			}
 			.start(
@@ -771,6 +776,44 @@ mod enet {
 		next.send(&NEW_KEY, &key_down_a()).await;
 		assert_eq!(server.presses(), 1);
 		assert!(states(&next, &NEW_KEY).is_empty(), "it never asked");
+		server.cancel().await;
+	}
+
+	/// With `pause_after_disconnect_secs`, a game whose client stays away is
+	/// paused, once it was away long enough and not while it streams.
+	#[tokio::test]
+	async fn an_abandoned_game_is_paused_until_the_next_stream() {
+		let patience = Duration::from_millis(400);
+		let mut server = Server::start_pausing(60, true, Some(patience));
+		let mut client = server.connect().await;
+		client.send(&KEY, &start_b()).await;
+		client.pump(patience * 2).await;
+		assert_eq!(server.pause.state(), None, "it is being played");
+
+		// Back in time.
+		client.disconnect().await;
+		assert_eq!(server.pause.state(), None, "a short interruption pauses nothing");
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
+		let mut client = server.connect().await;
+		client.send(&NEW_KEY, &start_b()).await;
+		client.pump(patience * 2).await;
+		assert_eq!(server.pause.state(), None, "the new stream ended the wait");
+
+		client.disconnect().await;
+		tokio::time::sleep(patience * 2).await;
+		assert!(server.pause.state().is_some(), "nobody came back");
+
+		// A client that resumes but starts no stream does not count.
+		const THIRD_KEY: [u8; 16] = [9; 16];
+		server.resume(AuthorizationGeneration::new(3), THIRD_KEY);
+		tokio::time::sleep(patience * 2).await;
+		assert!(server.pause.state().is_some());
+		let mut client = server.connect().await;
+		client.send(&THIRD_KEY, &start_b()).await;
+		client.pump(patience * 2).await;
+		assert_eq!(server.pause.state(), None);
+		client.send(&THIRD_KEY, &key_down_a()).await;
+		assert_eq!(server.presses(), 1);
 		server.cancel().await;
 	}
 

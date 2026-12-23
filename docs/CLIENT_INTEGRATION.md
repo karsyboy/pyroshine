@@ -237,6 +237,10 @@ stream stays connected and shows the last picture.
   added.
 - The pause outlasts the client. The next stream of the session resumes the
   application.
+- Disconnecting does not pause the application by itself, unless the operator sets
+  [`[stream].pause_after_disconnect_secs`](CONFIGURATION.md#stream). That needs
+  nothing from the client. The wait begins when the client leaves and ends when a
+  client starts a stream; `/resume` alone starts it again.
 - Stopping the session resumes it first, so it can save and exit by itself. If
   Pyroshine is killed, its service ends the application as always; a frozen
   process does not escape that.
@@ -296,6 +300,7 @@ cargo test -p moonshine-core --lib -- app_scanner::catalog webserver steam_insta
 - `webserver::security_tests::serverinfo_advertises_client_feature_versions`.
 - Pausing: `sandbox::freezer::tests`, `control::pause::tests`,
   `control::tests::enet::a_paused_game_gets_no_input_and_runs_for_the_next_stream`,
+  `control::tests::enet::an_abandoned_game_is_paused_until_the_next_stream`,
   and with a real sandbox
   `application::tests::sandbox::a_paused_application_stands_still_and_exits_cleanly`.
 - Pointer: `control::cursor::tests` (wire formats, image cache, delivery),

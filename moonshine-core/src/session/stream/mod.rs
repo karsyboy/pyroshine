@@ -41,6 +41,10 @@ pub struct StreamConfig {
 	/// treated as gone. Its input is released and media delivery paused, but
 	/// the session and application keep running for a later resume.
 	pub timeout: u64,
+
+	/// Seconds after the client left until the application is paused; 0 never
+	/// does. Game Mode only.
+	pub pause_after_disconnect_secs: u64,
 }
 
 impl Default for StreamConfig {
@@ -53,6 +57,7 @@ impl Default for StreamConfig {
 			audio: Default::default(),
 			control: Default::default(),
 			timeout: 60,
+			pause_after_disconnect_secs: 0,
 		}
 	}
 }

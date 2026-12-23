@@ -21,7 +21,7 @@ use crate::session::stream::control::input::InputStopped;
 use crate::session::stream::video::VideoStreamHandle;
 use async_shutdown::ShutdownManager;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio_enet::{Event, Host, Packet, PacketMode, PeerId, PeerState};
@@ -137,6 +137,7 @@ pub(super) struct ClientMedia {
 	pub phase_lock: Option<calloop::channel::Sender<PhaseLockUpdate>>,
 	pub cursor: Option<CursorEndpoint>,
 	pub pause: Option<Arc<GamePause>>,
+	pub pause_after_disconnect: Option<Duration>,
 }
 
 pub(super) async fn run_control_loop(
@@ -176,7 +177,9 @@ pub(super) async fn run_control_loop(
 		phase_lock: media.phase_lock,
 		cursor: media.cursor,
 		client_pointer: None,
-		pause: media.pause.map(PauseControl::new),
+		pause: media
+			.pause
+			.map(|game| PauseControl::new(game, media.pause_after_disconnect)),
 		pointer_sequence: 0,
 		audio_triggered: false,
 		feedback_tx,
@@ -212,30 +215,59 @@ struct PauseControl {
 	/// What the client was last told, once it asked.
 	reported: Option<Paused>,
 	asked: bool,
+	/// How long an application without a stream keeps running, if limited.
+	patience: Option<Duration>,
+	/// When it is paused; `None` while a client streams it.
+	due: Option<Instant>,
 }
 
 impl PauseControl {
-	fn new(game: Arc<GamePause>) -> Self {
+	fn new(game: Arc<GamePause>, patience: Option<Duration>) -> Self {
 		Self {
 			state: game.subscribe(),
 			game,
 			answers: mpsc::channel(4),
 			reported: None,
 			asked: false,
+			patience,
+			due: None,
 		}
+	}
+
+	/// Pause the application, whose client did not come back.
+	fn pause_abandoned(&mut self) {
+		self.due = None;
+		let game = self.game.clone();
+		tokio::spawn(async move {
+			match game.pause().await {
+				Ok(_) => tracing::info!("No client came back; the application stays paused until the next stream"),
+				Err(error) => tracing::warn!(%error, "Cannot pause the application after its client left"),
+			}
+		});
 	}
 }
 
 /// The application was paused or resumed, or an attempt to do so ended (with
-/// its answer).
+/// its answer). Pauses the application when its client stayed away.
 async fn pause_changed(pause: &mut Option<PauseControl>) -> Option<Message> {
 	let Some(pause) = pause else {
 		return std::future::pending().await;
+	};
+	let due = pause.due;
+	let abandoned = async {
+		match due {
+			Some(due) => tokio::time::sleep_until(due.into()).await,
+			None => std::future::pending().await,
+		}
 	};
 	tokio::select! {
 		// The sender lives in `pause.game`.
 		_ = pause.state.changed() => None,
 		answer = pause.answers.1.recv() => answer,
+		() = abandoned => {
+			pause.pause_abandoned();
+			None
+		},
 	}
 }
 
@@ -333,10 +365,10 @@ impl ControlLoop {
 		// incoming UDP connections still wake `recv_from`.
 		let timeout = Duration::from_millis(if attached { 100 } else { 250 });
 		let timeout = self.input.touchpad_deadline().map_or(timeout, |deadline| {
-			timeout.min(deadline.saturating_duration_since(std::time::Instant::now()))
+			timeout.min(deadline.saturating_duration_since(Instant::now()))
 		});
 		let timeout = self.reports.due_at().map_or(timeout, |due| {
-			timeout.min(due.saturating_duration_since(std::time::Instant::now()))
+			timeout.min(due.saturating_duration_since(Instant::now()))
 		});
 		tokio::select! {
 			biased;
@@ -431,6 +463,8 @@ impl ControlLoop {
 		if let Some(pause) = &mut self.pause {
 			pause.asked = false;
 			pause.answers = mpsc::channel(4);
+			// Until a stream starts: a client that only connects may still fail.
+			pause.due = pause.patience.map(|patience| Instant::now() + patience);
 			// Its attempt to pause may still fail, with nobody left to hear it.
 			let paused = pause.game.state().is_some();
 			self.input.set_paused(paused).await?;
@@ -600,7 +634,7 @@ impl ControlLoop {
 	}
 
 	async fn send_due_reports(&mut self) {
-		let now = std::time::Instant::now();
+		let now = Instant::now();
 		if self.reports.due_at().is_some_and(|due| due <= now) {
 			let messages = self.reports.due(self.video.telemetry(), now);
 			self.send_overlay(messages).await;
@@ -631,7 +665,8 @@ impl ControlLoop {
 	fn start_streams(&mut self) {
 		// Whoever starts a stream wants to play. Also ends a pause that the last
 		// client asked for and that is still under way.
-		if let Some(pause) = &self.pause {
+		if let Some(pause) = &mut self.pause {
+			pause.due = None;
 			let game = pause.game.clone();
 			tokio::spawn(async move {
 				if let Err(error) = game.resume().await {
@@ -704,7 +739,7 @@ impl ControlLoop {
 
 	/// Authenticate and dispatch a packet; true when it started the streams.
 	async fn handle_packet(&mut self, peer_id: PeerId, data: &[u8]) -> bool {
-		let received = std::time::Instant::now();
+		let received = Instant::now();
 		self.cipher.sync(&self.keys_rx.borrow());
 		let decrypted = match self.peers.authenticate_with(peer_id, data, &mut self.cipher) {
 			Ok(decrypted) => decrypted,
@@ -745,7 +780,7 @@ impl ControlLoop {
 				return true;
 			},
 			ControlMessage::Ping => {
-				self.peers.keep_alive(peer_id, std::time::Instant::now());
+				self.peers.keep_alive(peer_id, Instant::now());
 				if let Some(peer) = self.host.peer(peer_id) {
 					self.video.counters().record_rtt(peer.round_trip_time());
 				}
@@ -800,7 +835,7 @@ impl ControlLoop {
 	/// arrived is credited before its sender can be expired. A detached session
 	/// has no deadline, so this never repeats against an absent peer.
 	async fn expire_silent_peer(&mut self) -> Result<(), ControlEnded> {
-		let Some(peer_id) = self.peers.take_expired(std::time::Instant::now()) else {
+		let Some(peer_id) = self.peers.take_expired(Instant::now()) else {
 			return Ok(());
 		};
 		tracing::info!(

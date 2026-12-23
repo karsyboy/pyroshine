@@ -94,6 +94,8 @@ pub(crate) struct ClientControls {
 	pub phase_lock: Option<calloop::channel::Sender<PhaseLockUpdate>>,
 	pub cursor: Option<CursorEndpoint>,
 	pub pause: Option<Arc<GamePause>>,
+	/// Pause the application this long after its client left.
+	pub pause_after_disconnect: Option<Duration>,
 }
 
 pub(crate) struct ControlStream {
@@ -166,6 +168,7 @@ impl ControlStream {
 			phase_lock: self.controls.phase_lock,
 			cursor: self.controls.cursor,
 			pause: self.controls.pause,
+			pause_after_disconnect: self.controls.pause_after_disconnect,
 		};
 		tokio::spawn(async move {
 			let _worker = worker;
