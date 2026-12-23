@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use aws_lc_rs::encoding::AsDer;
 use aws_lc_rs::rand::SecureRandom;
 use rcgen::{
-	BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose, SerialNumber,
+	CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SerialNumber,
 };
 
 use crate::config::Config;
@@ -199,8 +199,7 @@ fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, TlsError> {
 /// Creates a 2048-bit RSA key pair and a self-signed X.509 certificate valid for
 /// 10 years. The certificate includes the following properties:
 /// - Common Name: "Moonshine"
-/// - CA constraint: unconstrained (can sign other certificates)
-/// - Key usages: digital signature, key encipherment, key agreement
+/// - TLS server end entity with digital signature key usage
 /// - Serial number: random 64-bit value
 pub(crate) fn create_certificate() -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
 	let key = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048)?;
@@ -228,12 +227,9 @@ pub(crate) fn self_signed_certificate(
 	distinguished_name.push(DnType::CommonName, "Moonshine");
 	params.distinguished_name = distinguished_name;
 
-	params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-	params.key_usages = vec![
-		KeyUsagePurpose::DigitalSignature,
-		KeyUsagePurpose::KeyEncipherment,
-		KeyUsagePurpose::KeyAgreement,
-	];
+	params.is_ca = IsCa::ExplicitNoCa;
+	params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+	params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
 
 	let key_pair = KeyPair::from_pem(&key_pem)?;
 	let cert = params.self_signed(&key_pair)?;
@@ -349,6 +345,44 @@ fn initialize_identity(cert: &Path, key: &Path) -> Result<(String, String), Box<
 #[cfg(test)]
 mod identity_tests {
 	use super::*;
+
+	#[test]
+	fn new_identity_is_a_server_leaf_and_legacy_ca_is_preserved() {
+		let (certificate, private_key) = create_certificate().unwrap();
+		let (_, pem) = x509_parser::pem::parse_x509_pem(certificate.as_bytes()).unwrap();
+		let cert = pem.parse_x509().unwrap();
+		assert!(!cert.basic_constraints().unwrap().unwrap().value.ca);
+		let usage = cert.key_usage().unwrap().unwrap().value;
+		assert!(usage.digital_signature());
+		assert!(!usage.key_agreement());
+		assert!(cert.extended_key_usage().unwrap().unwrap().value.server_auth);
+		assert!(!cert.extended_key_usage().unwrap().unwrap().value.client_auth);
+
+		let mut legacy = CertificateParams::default();
+		legacy.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+		legacy.distinguished_name = DistinguishedName::new();
+		legacy.distinguished_name.push(DnType::CommonName, "Moonshine");
+		legacy.key_usages = vec![
+			KeyUsagePurpose::DigitalSignature,
+			KeyUsagePurpose::KeyEncipherment,
+			KeyUsagePurpose::KeyAgreement,
+		];
+		let legacy_cert = legacy
+			.self_signed(&KeyPair::from_pem(&private_key).unwrap())
+			.unwrap()
+			.pem();
+		let directory = tempfile::tempdir().unwrap();
+		let cert_path = directory.path().join("server.pem");
+		let key_path = directory.path().join("server.key");
+		std::fs::write(&cert_path, &legacy_cert).unwrap();
+		std::fs::write(&key_path, &private_key).unwrap();
+
+		let (loaded_cert, loaded_key) = initialize_identity(&cert_path, &key_path).unwrap();
+		assert_eq!(loaded_cert, legacy_cert);
+		assert!(loaded_key == private_key);
+		assert_eq!(std::fs::read_to_string(&cert_path).unwrap(), legacy_cert);
+		assert!(std::fs::read_to_string(&key_path).unwrap() == private_key);
+	}
 
 	#[test]
 	fn interrupted_creation_child_probe() {

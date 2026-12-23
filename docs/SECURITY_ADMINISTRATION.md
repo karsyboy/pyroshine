@@ -249,6 +249,10 @@ routes after restart without another operator-approved pairing.
 
 ## TLS identity permissions and recovery
 
+New self-signed host identities use a TLS server leaf certificate. Existing
+identities, including older CA-marked certificates, are loaded as stored so
+paired clients keep their pinned host identity.
+
 Generated keys, recovery journals and staging files use mode **0600**, including
 under umask 000 or 022. Packaged systemd services also use `UMask=0077`. Existing
 valid certificate/key files are loaded without replacement or chmod, including
