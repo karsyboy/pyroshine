@@ -350,6 +350,11 @@ impl ClientManager {
 		Ok(changed)
 	}
 
+	/// The name that the operator gave a paired certificate.
+	pub(crate) fn label(&self, fingerprint: &str) -> Option<String> {
+		self.state.label(fingerprint)
+	}
+
 	/// What a paired certificate may do. Nothing if its trust cannot be read.
 	pub(crate) fn permissions(&self, fingerprint: &str) -> ClientPermissions {
 		match self.state.client_permissions(fingerprint) {

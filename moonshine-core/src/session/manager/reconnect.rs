@@ -17,6 +17,7 @@ use tokio::sync::watch;
 
 use super::SessionShutdownReason;
 use super::backend::{ResumePlan, SessionBackend, StartRequest};
+use super::client_view::StreamMove;
 use super::session_core::SessionCore;
 use super::state::{PendingStreams, SessionManagerInner, SessionState};
 use super::transition::{TransitionKind, TransitionTicket};
@@ -553,7 +554,9 @@ impl<B: SessionBackend> SessionCore<B> {
 				})?;
 		}
 		if let Some(live) = guard.live() {
-			live.record.owner = request.client_identity.clone();
+			let owner = request.client_identity.clone();
+			let previous = std::mem::replace(&mut live.record.owner, owner.clone());
+			live.record.moved = StreamMove::after(live.record.moved.take(), previous, owner);
 		}
 		guard
 			.rotate_authorization(client_ip, request.options.clone(), request.browser.clone())

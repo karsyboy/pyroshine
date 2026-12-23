@@ -137,6 +137,7 @@ impl Webserver {
 			(Method::GET, "power") => self.power_offer(client, permissions).await,
 			(Method::GET, "library") => self.native_library(client, known.as_deref()).await,
 			(Method::GET, "session") => self.native_session(client, permissions).await,
+			(Method::POST, "session/continue-here") => self.continue_here(client, permissions).await,
 			(Method::POST, "session/disconnect") => self.end_stream(client, permissions).await,
 			// Promises that the game keeps running. Game Mode's lives in its session
 			// and never took this PC's screen or sound: only the stream has to end.
@@ -183,6 +184,24 @@ impl Webserver {
 		}
 	}
 
+	/// Another device's stream ends, and this one resumes the session next.
+	async fn continue_here(&self, client: &str, permissions: ClientPermissions) -> Answer {
+		let (_, session) = self.session_manager.client_session(client).await;
+		let session = session.ok_or_else(Refusal::no_session)?;
+		if !may_act(&session, permissions) {
+			return Err(Refusal::new(
+				StatusCode::FORBIDDEN,
+				"permission_required",
+				"This device may not take over what another one is playing.",
+			));
+		}
+		self.session_manager
+			.make_way(Some(client))
+			.await
+			.map_err(|_| Refusal::no_session())?;
+		self.native_session(client, permissions).await
+	}
+
 	async fn end_session(&self, client: &str, permissions: ClientPermissions) -> Answer {
 		let scope = self.session_scope(Some(client));
 		match self.session_manager.stop_session_in_scope(&scope).await {
@@ -200,9 +219,15 @@ impl Webserver {
 	}
 
 	async fn capabilities(&self, permissions: ClientPermissions) -> Value {
-		let mut features = ["library", "session", "session.close_game", "session.quick_suspend"]
-			.map(String::from)
-			.to_vec();
+		let mut features = [
+			"library",
+			"session",
+			"session.close_game",
+			"session.continue_here",
+			"session.quick_suspend",
+		]
+		.map(String::from)
+		.to_vec();
 		features.extend(self.power_features().await);
 		json!({
 			"api_version": VERSION,
@@ -259,7 +284,14 @@ impl Webserver {
 
 	async fn native_session(&self, client: &str, permissions: ClientPermissions) -> Answer {
 		let (phase, session) = self.session_manager.client_session(client).await;
-		let view = session_view(phase, session.as_ref(), permissions);
+		let name = |client: Option<&str>| match client {
+			Some(client) => self
+				.client_manager
+				.label(client)
+				.unwrap_or_else(|| "another device".into()),
+			None => "a web browser".into(),
+		};
+		let view = session_view(phase, session.as_ref(), permissions, &name);
 		Ok(json_response(StatusCode::OK, &view))
 	}
 }
@@ -407,8 +439,15 @@ fn may_act(session: &ClientSession, permissions: ClientPermissions) -> bool {
 ///
 /// A client that may take over another device's session is not told whose it is:
 /// Nightjar offers neither Resume nor Quit for a game it knows to be another
-/// device's. One that may not is told so, without the game.
-fn session_view(phase: SessionPhase, session: Option<&ClientSession>, permissions: ClientPermissions) -> Value {
+/// device's. `playing_on` says so instead, while the other one streams, and
+/// Nightjar then offers to continue here. A client that may not is told
+/// `other_device`, without the game. `name` gives a client's name.
+fn session_view(
+	phase: SessionPhase,
+	session: Option<&ClientSession>,
+	permissions: ClientPermissions,
+	name: &dyn Fn(Option<&str>) -> String,
+) -> Value {
 	let state = match phase {
 		SessionPhase::Idle => "idle",
 		SessionPhase::Starting | SessionPhase::Reconnecting => "launching",
@@ -454,6 +493,18 @@ fn session_view(phase: SessionPhase, session: Option<&ClientSession>, permission
 		"game_running": session.is_some(),
 		"actions": actions,
 	});
+	if let Some(session) = admitted.filter(|_| !yours && matches!(state, "launching" | "streaming")) {
+		view["playing_on"] = json!({ "device": name(session.owner_client.as_deref()), "app": view["app"] });
+	}
+	if let Some(moved) = session.and_then(|session| session.moved.as_ref()) {
+		// Only a client that may see other clients' sessions learns whose it is.
+		let device = if permissions.other_sessions {
+			name(moved.to.as_deref())
+		} else {
+			String::new()
+		};
+		view["moved_to"] = json!({ "device": device, "since_unix_ms": unix_ms(moved.since) });
+	}
 	if let Some(session) = session.filter(|_| yours) {
 		view["since_unix_ms"] = unix_ms(session.started_at).into();
 		view["owns_game"] = true.into();
@@ -516,6 +567,8 @@ mod tests {
 	fn session(owner: SessionOwner) -> ClientSession {
 		ClientSession {
 			owner,
+			owner_client: (owner != SessionOwner::NoDevice).then(|| "tv".into()),
+			moved: None,
 			application_id: 7,
 			title: "Portal 2".into(),
 			started_at: UNIX_EPOCH + std::time::Duration::from_secs(5),
@@ -560,10 +613,47 @@ mod tests {
 		assert_ne!(played(1, &[])["revision"], played(1, &["Puzzles"])["revision"]);
 	}
 
+	fn name(client: Option<&str>) -> String {
+		client.map_or("a browser", |_| "Living room TV").to_owned()
+	}
+
+	#[test]
+	fn another_devices_game_can_be_continued_here() {
+		let view = |phase, owner, permissions| session_view(phase, Some(&session(owner)), permissions, &name);
+		let playing = view(
+			SessionPhase::Streaming,
+			SessionOwner::OtherDevice,
+			ClientPermissions::ALL,
+		);
+		assert_eq!(playing["playing_on"]["device"], "Living room TV");
+		assert_eq!(playing["playing_on"]["app"], playing["app"]);
+		let browser = view(SessionPhase::Streaming, SessionOwner::NoDevice, ClientPermissions::ALL);
+		assert_eq!(browser["playing_on"]["device"], "a browser");
+		for (phase, owner, permissions) in [
+			// It just goes on here: nobody plays.
+			(
+				SessionPhase::ClientDisconnected,
+				SessionOwner::OtherDevice,
+				ClientPermissions::ALL,
+			),
+			(SessionPhase::Streaming, SessionOwner::You, ClientPermissions::ALL),
+			(
+				SessionPhase::Streaming,
+				SessionOwner::OtherDevice,
+				ClientPermissions::NONE,
+			),
+		] {
+			assert!(
+				view(phase, owner, permissions).get("playing_on").is_none(),
+				"{phase:?} {owner:?}"
+			);
+		}
+	}
+
 	#[test]
 	fn the_state_follows_the_stream() {
 		let own = session(SessionOwner::You);
-		let view = |phase| session_view(phase, Some(&own), ClientPermissions::NONE);
+		let view = |phase| session_view(phase, Some(&own), ClientPermissions::NONE, &name);
 		let allowed = |view: &Value| -> Vec<String> {
 			let actions = view["actions"].as_array().unwrap().iter();
 			actions
@@ -582,7 +672,7 @@ mod tests {
 		assert_eq!(view(SessionPhase::Streaming)["revision"], streaming["revision"]);
 		assert_eq!(allowed(&view(SessionPhase::Starting)), ["close_game"]);
 		// Its session is gone already.
-		let stopping = session_view(SessionPhase::Stopping, None, ClientPermissions::ALL);
+		let stopping = session_view(SessionPhase::Stopping, None, ClientPermissions::ALL, &name);
 		assert_eq!(stopping["state"], "stopping");
 		assert!(allowed(&stopping).is_empty());
 	}

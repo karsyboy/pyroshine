@@ -189,6 +189,7 @@ async fn a_session_is_shown_and_ended_as_the_client_is_allowed() {
 	assert_eq!((&idle["state"], &idle["owner"]), (&json!("idle"), &json!("none")));
 	assert_eq!(idle["actions"], json!([]));
 	assert_eq!(host.post("owner", "session/disconnect").await.status, 409);
+	assert_eq!(host.post("owner", "session/continue-here").await.status, 409);
 
 	let run = || async {
 		let mut context = session_context(PEER.parse::<SocketAddr>().unwrap().ip());
@@ -242,6 +243,17 @@ async fn a_session_is_shown_and_ended_as_the_client_is_allowed() {
 	assert_eq!(host.get("owner", "session").await["game_running"], true);
 	let peer = PEER.parse::<SocketAddr>().unwrap().ip();
 	assert!(host.server.session_manager.authorize_stream(peer).await.is_none());
+
+	let refused = host.post("restricted", "session/continue-here").await;
+	assert_eq!(
+		(refused.status, &refused.body["error"]["code"]),
+		(403, &json!("permission_required"))
+	);
+	assert_eq!(host.post("trusted", "session/continue-here").await.status, 200);
+	assert_eq!(
+		host.get("owner", "session").await["moved_to"]["device"],
+		"another device"
+	);
 
 	let closed = host.post("trusted", "session/close-game").await;
 	assert_eq!((closed.status, &closed.body["state"]), (200, &json!("idle")));

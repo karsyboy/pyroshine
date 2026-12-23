@@ -358,6 +358,10 @@ impl PersistentState {
 		})
 	}
 
+	pub(crate) fn label(&self, fingerprint: &str) -> Option<String> {
+		self.data.read().ok()?.client_metadata.get(fingerprint)?.label.clone()
+	}
+
 	/// What a still-trusted certificate may do; `None` if it is not paired.
 	pub(crate) fn client_permissions(&self, fingerprint: &str) -> Result<Option<ClientPermissions>, StateError> {
 		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
