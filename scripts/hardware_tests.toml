@@ -97,6 +97,11 @@ requires = ["render-node"]
 timeout = 120
 
 [[test]]
+name = "session::compositor::color_render::tests::hdr_highlights_roll_off_in_an_sdr_picture"
+requires = ["render-node"]
+timeout = 120
+
+[[test]]
 name = "session::compositor::xwayland_process::tests::child_process_helper"
 kind = "helper"
 

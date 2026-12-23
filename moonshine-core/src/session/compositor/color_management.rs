@@ -266,18 +266,12 @@ impl ColorManagementState {
 		None
 	}
 
-	/// Match a draw element to its own surface declaration; undeclared elements
-	/// (including cursors and XWayland) use the default SDR encoding.
-	pub fn element_encoding(&self, id: &smithay::backend::renderer::element::Id) -> usize {
+	/// What a draw element's own surface declares; nothing for undeclared
+	/// elements, including cursors and XWayland.
+	pub fn element_description(&self, id: &smithay::backend::renderer::element::Id) -> Option<ImageDescription> {
 		self.declared
 			.get(id)
-			.and_then(|s| self.surface_description(s))
-			.map_or(0, |desc| match desc.transfer_function {
-				TransferFunction::Srgb => 0,
-				TransferFunction::St2084Pq => 1,
-				TransferFunction::ScrgbLinear => 2,
-				TransferFunction::Gamma22 => 3,
-			})
+			.and_then(|surface| self.surface_description(surface))
 	}
 
 	/// Clean up tracking for a destroyed surface.
