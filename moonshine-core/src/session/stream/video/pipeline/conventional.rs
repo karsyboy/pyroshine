@@ -32,6 +32,7 @@ use super::failure::{EncodeFailure, EncodeStage, FailurePolicy, Recovery, Source
 use super::io::{ConsumerOutputs, EncoderCommands, PipelineIo};
 use super::overlay::{OverlaySupport, import_overlay};
 use super::recovery::{LossAnswer, LossRecovery};
+use super::still::StillPicture;
 use super::worker::{ConsumerThread, send_blocking};
 use super::{RENDER_READY_BOUND, VideoPipelineInner, convert, hdr_sei};
 use crate::session::capture::admission::{CaptureReceiver, OverlayCaps};
@@ -154,6 +155,7 @@ struct ConventionalEpoch<'a> {
 	metadata_refresh: hdr_sei::MetadataRefresh,
 
 	last_frame_time: Instant,
+	still: StillPicture,
 	last_drop_warning: Option<Instant>,
 	convert_window: convert::ConvertWindow,
 
@@ -292,6 +294,7 @@ impl<'a> ConventionalEpoch<'a> {
 			recovery: LossRecovery::continuing(skipped.unwrap_or(0)),
 			failures: FailurePolicy::default(),
 			frame_interval: Duration::from_secs_f64(1.0 / ctx.fps as f64),
+			still: StillPicture::new(Duration::from_secs_f64(1.0 / ctx.fps as f64)),
 			has_encoded: false,
 			last_output: false,
 			last_vrr_capture: false,
@@ -506,7 +509,8 @@ impl<'a> ConventionalEpoch<'a> {
 
 	/// No capture arrived: the scene is static, or nobody watches it.
 	fn without_capture(&mut self) -> Result<(), LoopError> {
-		if (self.recovery.awaits_frame() || self.rate.pending.is_some())
+		let sharpen = self.still.due(Instant::now());
+		if (self.recovery.awaits_frame() || self.rate.pending.is_some() || sharpen)
 			&& self.has_encoded
 			&& self.last_output
 			&& self.credits.available()
@@ -525,9 +529,12 @@ impl<'a> ConventionalEpoch<'a> {
 	}
 
 	/// Encode the latest converted frame again (see [`encode_static_recovery`]),
-	/// for a client that waits for a frame or a rate that waits for one.
+	/// for a client that waits for a frame, a rate that waits for one, or to
+	/// sharpen a picture that stopped changing.
 	fn replay_last_frame(&mut self) -> Result<(), LoopError> {
-		tracing::debug!("Re-encoding last frame for pending recovery or rate control (no re-import)");
+		if self.recovery.awaits_frame() || self.rate.pending.is_some() {
+			tracing::debug!("Re-encoding last frame for pending recovery or rate control (no re-import)");
+		}
 		// A replay has no new source frame; timestamp the submission now.
 		let now = Instant::now();
 		let converter = &mut self.converter;
@@ -562,6 +569,7 @@ impl<'a> ConventionalEpoch<'a> {
 					buffer_index: usize::MAX,
 				};
 				self.telemetry.rates.repeated();
+				self.still.repeated(now);
 				// A consumer that is gone is noticed with the next capture.
 				self.hand_to_consumer(context, future, display_order);
 			},
@@ -689,6 +697,9 @@ impl<'a> ConventionalEpoch<'a> {
 			Ok(future) => {
 				self.failures.record_success();
 				self.telemetry.rates.submitted();
+				if !frame.unchanged {
+					self.still.changed(Instant::now());
+				}
 				self.last_vrr_capture = frame.vrr_capture;
 				self.last_capture_origin = frame.origin;
 				let context = FrameContext {

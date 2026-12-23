@@ -353,6 +353,9 @@ pub(crate) struct ExportedFrame {
 	/// pacing. The RTP timestamp is derived from it, so a client can recover
 	/// the source cadence; it is never later than `created_at`.
 	pub source_time: Instant,
+	/// The same picture as the last frame, sent because nothing changed for a
+	/// while.
+	pub unchanged: bool,
 	/// Captured with VRR (presentation-driven) pacing; diagnostics only.
 	pub vrr_capture: bool,
 	/// GLES preparation/submission start, retained across the fence wait.
@@ -434,6 +437,7 @@ impl ExportedFrame {
 			height: dmabuf.height(),
 			created_at,
 			source_time: created_at,
+			unchanged: false,
 			vrr_capture: false,
 			composition_started_at: None,
 			buffer_index,
@@ -546,6 +550,7 @@ impl ExportedFrame {
 			height: 1080,
 			created_at,
 			source_time: created_at,
+			unchanged: false,
 			vrr_capture: false,
 			composition_started_at: None,
 			buffer_index: 0,

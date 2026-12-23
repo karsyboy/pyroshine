@@ -29,6 +29,7 @@ mod padding;
 mod pyrowave;
 mod recovery;
 mod setup;
+mod still;
 #[cfg(test)]
 mod tests;
 pub(crate) mod vaapi;
