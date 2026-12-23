@@ -62,6 +62,8 @@ pub(super) struct SessionRecord {
 	/// resumed the session. `None` for a browser or a local tool. Unlike the
 	/// context's `client_identity`, it follows each resume.
 	pub(super) owner: Option<String>,
+	/// The last time the stream went to another client.
+	pub(super) moved: Option<super::client_view::StreamMove>,
 	/// Compositor state belongs to this session lifetime, not a client generation.
 	pub(super) foreground: watch::Receiver<Option<crate::session::status::ForegroundApplication>>,
 	/// Steam's state of the launched game, once a Steam game was launched.

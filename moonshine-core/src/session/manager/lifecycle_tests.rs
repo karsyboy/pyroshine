@@ -14,6 +14,7 @@ use crate::session::error::StreamError;
 use crate::session::failure::StopCauseSlot;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::StartLatch;
+use crate::session::manager::SessionOwner;
 use crate::session::manager::teardown::SESSION_TEARDOWN_DEADLINE;
 use crate::session::manager::transition::TransitionKind;
 use moonshine_management::dto::ClientPermissions;
@@ -2674,6 +2675,50 @@ async fn a_scoped_client_acts_only_on_its_own_session() {
 		.unwrap();
 	h.core.stop_session_in_scope(&own("b")).await.unwrap();
 	h.assert_released().await;
+}
+
+/// The client that loses its stream is told so before the other one's keys
+/// apply, and learns where it went until that is settled.
+#[tokio::test]
+async fn a_client_makes_way_for_the_one_that_continues() {
+	let h = Harness::new();
+	let mut launch = context();
+	launch.client_identity = Some("tv".into());
+	h.core.initialize_session(launch).await.unwrap();
+	h.core.launch_session().await.unwrap();
+	let moved = async |client: &str| h.core.client_session(client).await.unwrap().moved.map(|moved| moved.to);
+	let authorization = async || h.core.lock().await.authorization_tx.as_ref().unwrap().borrow().clone();
+	assert_eq!(h.core.make_way(Some("tv")).await, Ok(false), "it is its own");
+	assert_eq!(h.core.make_way(Some("phone")).await, Ok(false), "no stream yet to end");
+	assert!(!authorization().await.dismissed());
+	let grant = h.grant().await;
+	h.announce(&grant).await.unwrap();
+	h.core.start_session(&grant).await.unwrap();
+
+	let playing = authorization().await;
+	assert_eq!(h.core.make_way(Some("phone")).await, Ok(true));
+	let told = authorization().await;
+	assert!(told.dismissed() && told.generation() == playing.generation());
+	assert_eq!(moved("tv").await, Some(Some("phone".into())), "on its way");
+	assert_eq!(moved("phone").await, None);
+	assert_eq!(h.core.client_session("tv").await.unwrap().owner, SessionOwner::You);
+
+	let resume = |client: &str| ResumeRequest {
+		client_identity: Some(client.into()),
+		..ResumeRequest::default()
+	};
+	h.core.resume_session(keys(), resume("phone"), h.client).await.unwrap();
+	assert!(!authorization().await.dismissed());
+	assert_eq!(h.core.client_session("phone").await.unwrap().owner, SessionOwner::You);
+	assert_eq!(moved("tv").await, Some(Some("phone".into())));
+	// Back again, without asking first.
+	h.core.resume_session(keys(), resume("tv"), h.client).await.unwrap();
+	assert_eq!(
+		(moved("tv").await, moved("phone").await),
+		(None, Some(Some("tv".into())))
+	);
+	h.core.stop_session().await.unwrap();
+	assert_eq!(h.core.make_way(Some("tv")).await, Err(SessionError::NoSession));
 }
 
 /// A paired client may send nothing until its stored permissions are applied,

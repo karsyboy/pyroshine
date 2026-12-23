@@ -363,6 +363,8 @@ impl Webserver {
 		}
 		// Complete admission before rotating the current authorization or keys.
 		self.reserve_rtsp_key(&keys).await?;
+		// A session that ended meanwhile is reported below.
+		let _ = self.session_manager.make_way(request.client_identity.as_deref()).await;
 		self.session_manager
 			.resume_session(keys, request, peer_address.ip())
 			.await

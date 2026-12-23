@@ -48,6 +48,7 @@ impl SessionManager {
 				epoch: SessionEpoch::new(1),
 				stop: ShutdownManager::new(),
 				launch_stop: ShutdownManager::new(),
+				moved: None,
 				owner: context.client_identity.clone(),
 				context,
 				foreground,

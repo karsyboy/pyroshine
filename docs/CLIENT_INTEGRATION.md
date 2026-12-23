@@ -238,13 +238,15 @@ still gets the pointer's state.
 | `GET capabilities` | This host, the features below and the client's permissions |
 | `GET library` | The games of `/applist`, with an `ETag` |
 | `GET session` | The session's state, its game, and what this client may do |
+| `POST session/continue-here` | [Moves the game to this client](#continuing-on-another-device), which resumes it next |
 | `POST session/disconnect` | Ends this client's stream. The session goes on; only a resume lets a client stream again. |
 | `POST session/end` | "The game keeps running": the same in Game Mode, whose game lives in the session. In Desktop Mode it ends the session, and the desktop's applications go on. |
 | `POST session/close-game` | Ends the session and its game, like `/cancel` |
 | `GET` or `POST session/suspend`, `POST session/resume` | [Pauses](#pausing-the-game) the game. Nightjar on Android uses only these. |
 | `GET power`, `POST power/restart`, `power/shutdown`, `power/hibernate` | [Turns the PC off](#turning-the-pc-off) |
 
-Features: `library`, `session`, `session.close_game`, `session.quick_suspend`, and
+Features: `library`, `session`, `session.close_game`, `session.continue_here`,
+`session.quick_suspend`, and
 `power.restart`, `power.shutdown` and `power.hibernate` when logind allows them.
 `host_control` stands for the permission to use other devices' sessions.
 
@@ -265,6 +267,25 @@ These rules follow from how Nightjar reads the answers:
   it does not say: `0` would mean never. Only collections change the `revision`.
 - A client whose stream was ended is sent a termination first. Otherwise it takes that
   for a lost connection and reconnects.
+
+### Continuing on another device
+
+A client that may use other devices' sessions can take over a running stream. Any
+`/resume` does it, Moonlight's too; `session/continue-here` is the same step by itself.
+
+1. The client that streams gets a termination while its keys still apply. One whose
+   connection only broke would come back and take the stream away again.
+2. The session stays that client's until the new one resumes. For 20 seconds, its
+   `GET session` says `moved_to` with the new device's name; if that one never comes,
+   it says `owns_game` again and Nightjar offers the game.
+3. After the resume, `moved_to` stays for two minutes or until the game moves on.
+
+- `playing_on` names the streaming device to a client that may take over. Nightjar then
+  asks before it resumes. A session that nobody streams has none, and just goes on.
+- Without the permission, a client learns that its stream moved, but not where to.
+- Names are those the operator gave the clients.
+- A session has one stream. "Stream here too" in Nightjar's question therefore also
+  moves the game.
 
 ### Turning the PC off
 
