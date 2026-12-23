@@ -150,6 +150,8 @@ impl Config {
 			}
 		}
 
+		crate::session::stream::control::validate_pc_commands(&self.stream.control.commands)?;
+
 		self.address
 			.parse::<std::net::IpAddr>()
 			.map_err(|error| format!("address '{}' is not an IP address: {error}", self.address))?;

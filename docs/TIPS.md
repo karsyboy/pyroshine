@@ -451,6 +451,28 @@ works. To turn sleep inhibition off, set this at the top of the configuration:
 inhibit_sleep = false
 ```
 
+### Run commands on the PC from a device
+
+Nightjar's stream menu can run commands that you name, for example to lock the
+screen or switch a monitor off:
+
+1. In the web interface, open **Settings → General → PC commands**, add a name and
+   a command, save, and restart Pyroshine. Or in `config.toml`:
+
+   ```toml
+   [[stream.control.command]]
+   name = "Lock the screen"
+   command = ["loginctl", "lock-sessions"]
+   ```
+
+2. Under **Clients → Permissions**, turn on **Run PC commands** for the device.
+3. During a stream, open Nightjar's Control Center and select **PC → PC commands**.
+
+A command runs as your user outside the game's sandbox, with your desktop
+session's sound and notifications, and without a shell. For shell syntax, use
+`["sh", "-c", "..."]`. A device sees and runs only what is named here. The log
+says when each command ran and how it ended.
+
 ### Turn the PC off from a device
 
 Nightjar can put the PC to sleep, hibernate it, restart it or shut it down from

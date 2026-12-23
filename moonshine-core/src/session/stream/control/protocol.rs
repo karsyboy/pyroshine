@@ -10,6 +10,7 @@ use super::cursor::{self, CursorRequest};
 use super::keyboard_layout;
 use super::overlay::{self, ClockProbe, ReportRequest};
 use super::pause::{self, PauseRequest};
+use super::pc_commands;
 use crate::session::capture::input::KeyboardLayout;
 
 /// Control message header: little-endian type and body length.
@@ -47,6 +48,8 @@ pub(super) enum ControlMessageType {
 	/// The client pauses or resumes the game (see `pause`).
 	PauseRequest = pause::MESSAGE_TYPE,
 	KeyboardLayout = keyboard_layout::MESSAGE_TYPE,
+	/// The client runs a command of the configuration (see `pc_commands`).
+	PcCommand = pc_commands::MESSAGE_TYPE,
 }
 
 impl TryFrom<u16> for ControlMessageType {
@@ -77,6 +80,7 @@ impl TryFrom<u16> for ControlMessageType {
 			x if x == Self::CursorRequest as u16 => Ok(Self::CursorRequest),
 			x if x == Self::PauseRequest as u16 => Ok(Self::PauseRequest),
 			x if x == Self::KeyboardLayout as u16 => Ok(Self::KeyboardLayout),
+			x if x == Self::PcCommand as u16 => Ok(Self::PcCommand),
 			_ => Err(()),
 		}
 	}
@@ -130,6 +134,8 @@ pub(super) enum ControlMessage<'a> {
 	PauseRequest(Option<PauseRequest>),
 	/// `None` for one that changes nothing here.
 	KeyboardLayout(Option<KeyboardLayout>),
+	/// The place of a command.
+	PcCommand(Option<usize>),
 	/// A type this server does not implement. Newer clients may send extension
 	/// messages; they are ignored rather than treated as errors.
 	Unknown(u16),
@@ -250,6 +256,7 @@ impl<'a> ControlMessage<'a> {
 			ControlMessageType::CursorRequest => Ok(Self::CursorRequest(CursorRequest::decode(body))),
 			ControlMessageType::PauseRequest => Ok(Self::PauseRequest(PauseRequest::decode(body))),
 			ControlMessageType::KeyboardLayout => Ok(Self::KeyboardLayout(keyboard_layout::decode(body))),
+			ControlMessageType::PcCommand => Ok(Self::PcCommand(pc_commands::decode(body))),
 		}
 	}
 

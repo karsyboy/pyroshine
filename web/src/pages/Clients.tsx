@@ -180,6 +180,12 @@ const PERMISSIONS: { key: keyof ClientPermissions; label: string; help: string; 
     help: "Let another device pair by entering the PIN it shows.",
     extra: true,
   },
+  {
+    key: "commands",
+    label: "Run PC commands",
+    help: "The commands named in Settings, General.",
+    extra: true,
+  },
 ];
 
 /// What one client may do. Each switch saves at once and applies to a running stream.

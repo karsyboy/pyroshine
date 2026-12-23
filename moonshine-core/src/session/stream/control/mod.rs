@@ -27,6 +27,7 @@ use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 
 mod feedback;
 pub(crate) mod input;
+mod pc_commands;
 mod peers;
 
 mod browser;
@@ -43,6 +44,8 @@ mod protocol;
 pub(in crate::session::stream) use self::cipher::ControlCipher;
 use self::connection::{ClientMedia, run_control_loop};
 pub(crate) use self::launch_curtain::LaunchProgress;
+pub use self::pc_commands::PcCommand;
+pub(crate) use self::pc_commands::validate as validate_pc_commands;
 pub(in crate::session::stream) use self::protocol::ControlParseError;
 
 /// Configuration for the control stream.
@@ -54,6 +57,10 @@ pub struct ControlStreamConfig {
 
 	/// Configuration for gamepad input remapping (e.g. hold-to-Home).
 	pub gamepad: GamepadConfig,
+
+	/// What clients with the permission may run on this PC.
+	#[serde(rename = "command")]
+	pub commands: Vec<PcCommand>,
 }
 
 impl Default for ControlStreamConfig {
@@ -61,6 +68,7 @@ impl Default for ControlStreamConfig {
 		Self {
 			port: 47999,
 			gamepad: GamepadConfig::default(),
+			commands: Vec::new(),
 		}
 	}
 }
@@ -113,6 +121,7 @@ pub(crate) struct ControlStream {
 	input_handler: InputHandler,
 	host: Host,
 	controls: ClientControls,
+	commands: Vec<PcCommand>,
 }
 
 impl ControlStream {
@@ -157,6 +166,7 @@ impl ControlStream {
 			input_handler,
 			host,
 			controls,
+			commands: config.commands,
 		})
 	}
 
@@ -180,6 +190,7 @@ impl ControlStream {
 			phase_lock: self.controls.phase_lock,
 			cursor: self.controls.cursor,
 			pause_after_disconnect: self.controls.pause_after_disconnect,
+			commands: pc_commands::PcCommands::new(self.commands),
 		};
 		tokio::spawn(async move {
 			let _worker = worker;

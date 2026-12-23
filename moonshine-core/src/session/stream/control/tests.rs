@@ -618,6 +618,7 @@ mod enet {
 			let presence_tx = Arc::new(watch::channel(ClientPresence::default()).0);
 			let presence = presence_tx.subscribe();
 			ControlStream {
+				commands: Vec::new(),
 				stop: stop.clone(),
 				input_handler,
 				host,

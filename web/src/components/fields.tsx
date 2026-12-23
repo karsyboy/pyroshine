@@ -206,6 +206,39 @@ function PrepCommandListEditor({ value, onChange, disabled }: { value: PrepComma
   );
 }
 
+type NamedCommand = { name: string; command: string[] };
+
+function NamedCommandListEditor({ value, onChange, disabled }: { value: NamedCommand[]; onChange: (value: NamedCommand[]) => void; disabled?: boolean }) {
+  const set = (index: number, change: Partial<NamedCommand>) =>
+    onChange(value.map((entry, i) => (i === index ? { ...entry, ...change } : entry)));
+  return (
+    <Stack sx={{ gap: 1.5 }}>
+      {value.map((entry, index) => (
+        <Box key={index} sx={{ border: 1, borderColor: "divider", borderRadius: 2, p: 1.5 }}>
+          <Stack direction="row" sx={{ gap: 1, alignItems: "center", mb: 1.5 }}>
+            <TextField
+              label="Name"
+              value={entry.name}
+              disabled={disabled}
+              placeholder="Lock the screen"
+              onChange={(event) => set(index, { name: event.target.value.slice(0, 64) })}
+            />
+            <IconButton size="small" aria-label={`Remove command ${index + 1}`} disabled={disabled} onClick={() => onChange(value.filter((_, i) => i !== index))}>
+              <Close fontSize="small" />
+            </IconButton>
+          </Stack>
+          <CommandEditor value={entry.command} disabled={disabled} label={entry.name || `Command ${index + 1}`} onChange={(command) => set(index, { command })} />
+        </Box>
+      ))}
+      <Box>
+        <Button size="small" startIcon={<Add />} disabled={disabled} onClick={() => onChange([...value, { name: "", command: [""] }])}>
+          Add command
+        </Button>
+      </Box>
+    </Stack>
+  );
+}
+
 function PathListEditor({
   value,
   onChange,
@@ -484,6 +517,13 @@ export function FieldControl(props: ControlProps) {
           {error && <FormHelperText error>{error}</FormHelperText>}
         </>
       );
+    case "named_command_list":
+      return (
+        <>
+          <NamedCommandListEditor value={(value as NamedCommand[]) ?? []} disabled={disabled} onChange={onChange} />
+          {error && <FormHelperText error>{error}</FormHelperText>}
+        </>
+      );
     case "path_list":
       return (
         <>
@@ -526,7 +566,7 @@ export function FieldRow({
   children: ReactNode;
 }) {
   const inline = spec.kind.type === "bool";
-  const wide = ["command", "command_list", "prep_command_list", "path_list", "text_list", "environment"].includes(spec.kind.type);
+  const wide = ["command", "command_list", "prep_command_list", "named_command_list", "path_list", "text_list", "environment"].includes(spec.kind.type);
   return (
     // Stacks by the width the row gets, not the window's: menus and dialogs take part of it.
     <Box sx={{ containerType: "inline-size" }}>

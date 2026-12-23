@@ -155,15 +155,15 @@ can make one. Treat it like a password until it is used.
 
 **Another client's approval** needs the `approve_devices` permission, checked again
 when the new client finishes. The new client gets no permission that its approver
-lacks, and neither `power` nor `approve_devices`. A wrong PIN blocks approvals for
+lacks, and none that is off by default. A wrong PIN blocks approvals for
 the same address (an IPv6 /64 counts as one) for 30 seconds, and the third within
 five minutes for the rest of that time; the operator can still approve. The name a
 new client shows is its own choice, so compare the address.
 
 ## Client permissions
 
-Every paired client may do everything except turn the PC off and approve other
-clients until the operator changes it, in the web interface under **Clients → Permissions**. A change is saved at once and
+Every paired client may do everything except turn the PC off, approve other
+clients and run PC commands until the operator changes it, in the web interface under **Clients → Permissions**. A change is saved at once and
 applies to a running stream: input the client still holds is released.
 
 | Permission | Name in `state.toml` | Without it |
@@ -176,6 +176,7 @@ applies to a running stream: input the client still holds is released.
 | Microphone | `microphone` | Its audio is dropped. |
 | Sleep, restart and shut down | `power` (off by default) | Its requests are refused. Allowing it also takes a [one-time setup](TIPS.md#turn-the-pc-off-from-a-device). |
 | Approve new devices | `approve_devices` (off by default) | It neither sees nor answers pairing requests. |
+| Run PC commands | `commands` (off by default) | It neither sees nor runs the [configured commands](TIPS.md#run-commands-on-the-pc-from-a-device). |
 
 A session belongs to the certificate that launched or last resumed it, whatever
 address the client uses. A session started in the web interface belongs to no

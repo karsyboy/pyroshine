@@ -104,6 +104,8 @@ pub struct Webserver {
 	/// Configured default frame limit, described in `/serverinfo`.
 	frame_limit: FrameLimitConfig,
 	offers: HostOffers,
+	/// The names of the configured PC commands, in order.
+	pc_commands: std::sync::Arc<[String]>,
 	power: std::sync::Arc<crate::power::Power>,
 	/// Pending confirmations of `/launch` replacing the running application.
 	replacements: std::sync::Arc<std::sync::Mutex<ReplacementConfirmations>>,
@@ -154,6 +156,13 @@ impl Webserver {
 			hardware_metrics: HardwareMetrics::new(&runtime.host.gpu_name),
 			frame_limit: settings.frame_limit.clone(),
 			offers: HostOffers::from(&**settings),
+			pc_commands: settings
+				.stream
+				.control
+				.commands
+				.iter()
+				.map(|command| command.name.clone())
+				.collect(),
 			power: Default::default(),
 			replacements: Default::default(),
 			shutdown,

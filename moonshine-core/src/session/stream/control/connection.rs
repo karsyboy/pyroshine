@@ -33,6 +33,7 @@ use super::cursor::{ClientPointer, CursorRequest, Delivery};
 use super::launch_curtain::LaunchCurtain;
 use super::overlay::{ClientReports, ClockProbe, Message};
 use super::pause::{Operation, PauseRequest, state_message};
+use super::pc_commands::PcCommands;
 use super::presence::publish_presence;
 use super::protocol::{ControlMessage, build_hdr_mode_payload, build_termination_payload};
 
@@ -97,6 +98,7 @@ struct ControlLoop {
 	pause: Option<PauseControl>,
 	/// How far the application's start is, for a client that asked.
 	launch_curtain: LaunchCurtain,
+	commands: PcCommands,
 	/// Numbers every pointer position of the stream.
 	pointer_sequence: u32,
 	audio_triggered: bool,
@@ -144,6 +146,7 @@ pub(super) struct ClientMedia {
 	pub phase_lock: Option<calloop::channel::Sender<PhaseLockUpdate>>,
 	pub cursor: Option<CursorEndpoint>,
 	pub pause_after_disconnect: Option<Duration>,
+	pub commands: PcCommands,
 }
 
 pub(super) async fn run_control_loop(
@@ -190,6 +193,7 @@ pub(super) async fn run_control_loop(
 		pause: pause.map(|game| PauseControl::new(game, media.pause_after_disconnect)),
 		pointer_sequence: 0,
 		launch_curtain,
+		commands: media.commands,
 		audio_triggered: false,
 		feedback_tx,
 		feedback_rx,
@@ -869,6 +873,10 @@ impl ControlLoop {
 			ControlMessage::KeyboardLayout(Some(layout)) => {
 				tracing::debug!(?layout, "The client's keyboard layout");
 				self.input.follow_keyboard(Some(layout));
+			},
+			ControlMessage::PcCommand(Some(place)) => {
+				let allowed = self.authorization_rx.borrow().permissions().commands;
+				self.commands.run(place, allowed);
 			},
 			ControlMessage::ClockProbe(Some(probe)) => self.answer_clock_probe(probe, received).await,
 			ControlMessage::ReportRequest(Some(request)) => {

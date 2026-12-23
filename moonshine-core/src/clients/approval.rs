@@ -146,6 +146,7 @@ impl ClientManager {
 			microphone: own.microphone && new.microphone,
 			power: own.power && new.power,
 			approve_devices: own.approve_devices && new.approve_devices,
+			commands: own.commands && new.commands,
 		})
 	}
 }

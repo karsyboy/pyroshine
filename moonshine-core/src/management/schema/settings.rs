@@ -885,6 +885,13 @@ fn general() -> Section {
 			"Show a tray icon and pairing notifications on your desktop.",
 			FieldKind::Bool,
 		),
+		setting(
+			"stream.control.command",
+			"PC commands",
+			"Commands that a device can run on this PC from Nightjar's stream menu, by the names given here. Only \
+			 devices with the permission \"Run PC commands\" see them (Clients).",
+			FieldKind::NamedCommandList,
+		),
 	])
 }
 

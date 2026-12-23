@@ -85,6 +85,7 @@ pub(super) fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 		hdr_supported: false,
 		frame_limit: Default::default(),
 		offers: Default::default(),
+		pc_commands: Default::default(),
 		power: Default::default(),
 		replacements: Default::default(),
 		shutdown,

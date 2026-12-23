@@ -38,6 +38,14 @@ A refusal changes nothing and does not consume the request's `rikey`.
 `Permission` as support for typing a one-time PIN, and Pyroshine has only
 [pairing links](#pairing).
 
+## PC commands
+
+`/serverinfo` lists the names of the configured `[[stream.control.command]]` entries as
+`<ServerCommand>`, in order, to a paired client that may run them. During its stream the
+client sends control message `0x3000` with the place of one, as one byte or as a
+little-endian u32 (`session/stream/control/pc_commands.rs`). At most one runs per second,
+and there is no answer. The permission is checked again for each message.
+
 ## Resuming when nothing runs
 
 `/resume` answers status 503, `No running app to resume`, when no session runs
