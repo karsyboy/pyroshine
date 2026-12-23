@@ -59,7 +59,7 @@ impl PipelineCounters {
 	}
 
 	/// In the order of a report's rates.
-	fn counts(&self) -> [u64; 5] {
+	pub(crate) fn counts(&self) -> [u64; 5] {
 		[
 			&*self.source,
 			&self.captured,
@@ -125,6 +125,22 @@ impl RateReports {
 	}
 }
 
+/// Frames per second of each stage in millihertz, in the order of a report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Rates(pub [u32; 5]);
+
+impl Rates {
+	/// From the [`PipelineCounters::counts`] at both ends of `window`.
+	pub(crate) fn between(window: Duration, before: &[u64; 5], after: &[u64; 5]) -> Self {
+		let window_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX).max(1);
+		Self(std::array::from_fn(|stage| {
+			let millihertz = after[stage].saturating_sub(before[stage]).saturating_mul(1_000_000) / window_ms;
+			// u32::MAX would mean that the host cannot count the stage.
+			u32::try_from(millihertz).unwrap_or(u32::MAX).min(u32::MAX - 1)
+		}))
+	}
+}
+
 /// Little-endian: version u8, flags u8 (bit 0: shorter than the interval, never
 /// so here), reserved u16, window u32 in ms, then the five rates as u32 in mHz.
 fn encode_report(window: Duration, before: &[u64; 5], after: &[u64; 5]) -> [u8; REPORT_BYTES] {
@@ -132,11 +148,9 @@ fn encode_report(window: Duration, before: &[u64; 5], after: &[u64; 5]) -> [u8; 
 	let mut report = [0; REPORT_BYTES];
 	report[0] = VERSION;
 	report[4..8].copy_from_slice(&window_ms.to_le_bytes());
-	for ((before, after), rate) in before.iter().zip(after).zip(report[8..].as_chunks_mut::<4>().0) {
-		let millihertz = after.saturating_sub(*before).saturating_mul(1_000_000) / u64::from(window_ms);
-		// u32::MAX would mean that the host cannot count the stage.
-		let millihertz = u32::try_from(millihertz).unwrap_or(u32::MAX).min(u32::MAX - 1);
-		*rate = millihertz.to_le_bytes();
+	let Rates(rates) = Rates::between(window, before, after);
+	for (rate, field) in rates.iter().zip(report[8..].as_chunks_mut::<4>().0) {
+		*field = rate.to_le_bytes();
 	}
 	report
 }

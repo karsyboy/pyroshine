@@ -61,7 +61,7 @@ impl Refusal {
 		Self::new(StatusCode::NOT_FOUND, "not_found", "This PC does not offer that.")
 	}
 
-	fn no_session() -> Self {
+	pub(super) fn no_session() -> Self {
 		Self::new(StatusCode::CONFLICT, "no_session", "Nothing is running on this PC.")
 	}
 
@@ -131,6 +131,9 @@ impl Webserver {
 		if let (&Method::POST, Some(action)) = (&method, route.strip_prefix("power/")) {
 			return self.power_action(client, permissions, action, &body).await;
 		}
+		if let (&Method::POST, "stream/doctor/apply") = (&method, route.as_str()) {
+			return self.apply_remedy(client, permissions, &body).await;
+		}
 		if let (&Method::GET | &Method::POST, Some(action)) = (&method, route.strip_prefix("pairing/")) {
 			if (action == "requests") != (method == Method::GET) {
 				return Err(Refusal::not_offered());
@@ -142,6 +145,7 @@ impl Webserver {
 		no_arguments(&body)?;
 		match (method, route.as_str()) {
 			(Method::GET, "capabilities") => Ok(json_response(StatusCode::OK, &self.capabilities(permissions).await)),
+			(Method::GET, "stream/doctor") => self.examine_stream(client, permissions).await,
 			(Method::GET, "power") => self.power_offer(client, permissions).await,
 			(Method::GET, "library") => self.native_library(client, known.as_deref()).await,
 			(Method::GET, "session") => self.native_session(client, permissions).await,
@@ -233,6 +237,7 @@ impl Webserver {
 			"session.close_game",
 			"session.continue_here",
 			"session.quick_suspend",
+			"stream.doctor_v2",
 		]
 		.map(String::from)
 		.to_vec();

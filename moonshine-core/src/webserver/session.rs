@@ -430,10 +430,24 @@ impl Webserver {
 				0,
 			);
 		};
-		let update = match self.session_manager.client_set_bitrate(client, kbps * 1000).await {
+		match self.apply_live_bitrate(client, kbps).await {
+			Ok(LiveBitrate::Applied(accepted)) => bitrate_reply(200, None, accepted),
+			Ok(LiveBitrate::Staged) => bitrate_reply(200, Some("Applies with the next frame"), kbps),
+			Err((status, message)) => bitrate_reply(status, Some(&message), 0),
+		}
+	}
+
+	/// Change the bitrate of the client's own stream, and wait until the encoder
+	/// took it. Fails with the status and message for the client.
+	pub(super) async fn apply_live_bitrate(&self, client: &str, kbps: u32) -> Result<LiveBitrate, (u16, String)> {
+		let update = match self
+			.session_manager
+			.client_set_bitrate(client, kbps.saturating_mul(1000))
+			.await
+		{
 			Ok(update) => update,
-			Err(refusal @ LiveBitrateRefusal::NoStream) => return bitrate_reply(404, Some(&refusal.to_string()), 0),
-			Err(refusal) => return bitrate_reply(409, Some(&refusal.to_string()), 0),
+			Err(refusal @ LiveBitrateRefusal::NoStream) => return Err((404, refusal.to_string())),
+			Err(refusal) => return Err((409, refusal.to_string())),
 		};
 		match tokio::time::timeout(LIVE_BITRATE_REPLY_TIMEOUT, update).await {
 			Ok(Ok(RateUpdate {
@@ -447,20 +461,20 @@ impl Webserver {
 					accepted_kbps = accepted,
 					"Client changed the live bitrate"
 				);
-				bitrate_reply(200, None, accepted)
+				Ok(LiveBitrate::Applied(accepted))
 			},
 			Ok(Ok(update)) => {
 				let message = update
 					.error
 					.unwrap_or_else(|| "The bitrate was replaced by a newer request or a reconnect".into());
 				tracing::info!(requested_kbps = kbps, state = ?update.state, "Live bitrate not applied: {message}");
-				bitrate_reply(409, Some(&message), 0)
+				Err((409, message))
 			},
-			Ok(Err(_)) => bitrate_reply(409, Some("The video encoder stopped"), 0),
+			Ok(Err(_)) => Err((409, "The video encoder stopped".into())),
 			// No picture was encoded in time (a static VRR scene sends none): the
 			// request stays staged for this generation and applies with the next
 			// one, unless a newer request or a reconnect replaces it first.
-			Err(_) => bitrate_reply(200, Some("Applies with the next frame"), kbps),
+			Err(_) => Ok(LiveBitrate::Staged),
 		}
 	}
 }
@@ -478,6 +492,14 @@ fn rtsp_host(ip: IpAddr) -> String {
 		IpAddr::V4(v4) => v4.to_string(),
 		IpAddr::V6(v6) => format!("[{v6}]"),
 	}
+}
+
+/// What became of a live bitrate.
+pub(super) enum LiveBitrate {
+	/// The encoder runs with this many kbps.
+	Applied(u32),
+	/// It takes effect with the next frame.
+	Staged,
 }
 
 /// Largest live bitrate: the encoder's rate is in bits per second as a `u32`.

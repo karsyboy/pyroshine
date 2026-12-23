@@ -206,6 +206,7 @@ pub struct SessionManager {
 	client_keyboard: bool,
 	/// How long a session waits for its client before it counts as away.
 	client_patience: Duration,
+	pub(super) doctor: crate::session::doctor::StreamDoctor,
 }
 
 impl SessionManager {
@@ -239,6 +240,7 @@ impl SessionManager {
 			problems_tx: broadcast::channel(32).0,
 			client_keyboard,
 			client_patience: attach,
+			doctor: Default::default(),
 		})
 	}
 

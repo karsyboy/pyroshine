@@ -571,6 +571,10 @@ impl ActiveSession {
 		self.video_handle.rate_control.clone()
 	}
 
+	pub(crate) fn telemetry(&self) -> &stream::video::ClientTelemetry {
+		self.video_handle.telemetry()
+	}
+
 	/// Reset the video stream's frame counters and force an IDR for a resuming client.
 	pub(crate) async fn reset_video_stream(&self, generation: AuthorizationGeneration) -> Result<(), StreamError> {
 		self.video_handle.request_reset(generation).await

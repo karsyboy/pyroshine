@@ -2,6 +2,8 @@
 
 use super::SessionManager;
 use super::state::SessionState;
+use crate::session::doctor::EncoderFacts;
+use crate::session::stream::video::{EncoderBackend, VideoCodec};
 
 /// Why a live bitrate request was not staged.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +92,39 @@ impl SessionManager {
 		};
 		let negotiated = u32::try_from(live.record.streams.as_ref()?.0.bitrate).unwrap_or(u32::MAX);
 		Some((active.rate_control().applied().unwrap_or(negotiated), negotiated))
+	}
+
+	/// The stream that `client` receives: its generation, how it is encoded, and
+	/// what its pipeline counted. `None` without one.
+	pub(crate) async fn stream_facts(
+		&self,
+		client: &str,
+	) -> Option<(crate::session::ids::AuthorizationGeneration, EncoderFacts, [u64; 5])> {
+		let presence = *self.presence_tx.borrow();
+		let mut guard = self.core.lock().await;
+		let generation = guard.authorization_tx.as_ref()?.borrow().generation();
+		if !presence.attached || presence.generation != generation {
+			return None;
+		}
+		let live = guard.live()?;
+		if live.record.owner.as_deref() != Some(client) {
+			return None;
+		}
+		let Some(SessionState::Active(active)) = &live.state else {
+			return None;
+		};
+		let context = live.record.streams.as_ref()?.0.clone();
+		let negotiated = u32::try_from(context.bitrate).unwrap_or(u32::MAX);
+		let telemetry = active.telemetry();
+		let facts = EncoderFacts {
+			backend: match context.format.codec {
+				VideoCodec::PyroWave => "pyrowave",
+				_ => telemetry.encoder().map_or("unknown", EncoderBackend::id),
+			},
+			bitrate_kbps: active.rate_control().applied().unwrap_or(negotiated).div_ceil(1000),
+			context,
+		};
+		Some((generation, facts, telemetry.rates.counts()))
 	}
 
 	/// Last rate request for diagnostics; a staged rate is not yet installed.

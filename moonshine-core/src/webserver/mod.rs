@@ -48,6 +48,7 @@ mod responses;
 mod server;
 mod server_info;
 mod session;
+mod stream_doctor;
 
 pub use self::config::WebserverConfig;
 use self::replacement::ReplacementConfirmations;
