@@ -20,7 +20,7 @@ use super::transport::gso_socket::UdpGsoSocket;
 use super::config::VideoStreamConfig;
 use super::context::VideoStreamContext;
 use super::handle::VideoStreamHandle;
-use super::stats::FrameStats;
+use super::stats::{ClientTelemetry, FrameStats};
 use super::transport::{PacketSender, VideoPacketMessage};
 use super::{diagnostics, rate};
 
@@ -133,6 +133,8 @@ impl VideoStream {
 		let pacing = context.frame_pacing();
 		let (rate_control, rate_rx) = rate::channel(generation);
 
+		let telemetry = std::sync::Arc::new(ClientTelemetry::new(frame_rx.source_frames()));
+
 		// Spawn packet handler — registered now, gated behind the start latch.
 		let demand = MediaDemand::new();
 		let worker = WorkerGuard::register(&stop, SessionShutdownReason::VideoPacketHandlerStopped)?;
@@ -173,7 +175,8 @@ impl VideoStream {
 			demand: demand.clone(),
 			packets: packet_tx.clone(),
 			hdr_metadata: hdr_metadata_tx,
-			stats: stats_tx,
+			stats: stats_tx.clone(),
+			telemetry: telemetry.clone(),
 			stop,
 			stop_cause,
 		}
@@ -187,6 +190,8 @@ impl VideoStream {
 			reset_tx,
 			fec_feedback_tx,
 			counters,
+			telemetry,
+			stats: stats_tx,
 			packet_tx,
 			pause_tx,
 			reconfigure_tx,

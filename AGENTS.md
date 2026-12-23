@@ -74,7 +74,7 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | `session/stream/video/pipeline/` | Encoder epochs (`conventional.rs`, `pyrowave.rs`) and their packet consumers, frame credits, loss recovery, DMA-BUF import, compute conversion, conventional encoders behind `backend.rs` (Pixelforge/Vulkan Video, `vaapi/`, `nvenc/` with generated `sys.rs` bindings), HDR metadata, padding removal, failure classification |
 | `session/status.rs` | Public session phase |
 | `management/` | Operations (`ops.rs`), event hub, web interface (`web/`, including WebTransport streams and `auth.rs`), D-Bus adapter, config store, editor schema, telemetry, history, update checks |
-| `gpu_sensors/`, `support/` | GPU readings for telemetry; redacted support bundles |
+| `gpu_sensors/`, `hardware_metrics.rs`, `support/` | GPU readings for telemetry; CPU and GPU load for a client's overlay; redacted support bundles |
 
 Other areas:
 

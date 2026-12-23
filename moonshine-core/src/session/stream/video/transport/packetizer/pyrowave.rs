@@ -1,7 +1,7 @@
 //! Packetizes a PyroWave frame straight from the encoder's mapped bitstream.
 
 use super::plan::{FecWarnings, FrameInfo, FramePlan};
-use super::wire::{PAYLOAD_OFFSET, VIDEO_FRAME_HEADER_SIZE};
+use super::wire::PAYLOAD_OFFSET;
 use super::{PacketizeError, PreparedFrame};
 use crate::session::stream::video::pyrowave::{MappedPyroWaveFrame, RawBitstreamPacket};
 use crate::session::stream::video::pyrowave_protocol::PyroWaveDialect;
@@ -41,7 +41,7 @@ pub(crate) fn prepare_pyrowave_mapped(
 	// the blocks, as PyroWave's decoder takes them.
 	let plan = FramePlan::new(frame, mapped.total_bytes(), None, warnings)?;
 	PreparedFrame::write(plan, framing.encrypt, shard_pool, sequence_number, |plan, writer| {
-		writer.write_slice(&plan.header);
+		writer.write_slice(plan.header.as_bytes());
 		writer.write_slice(mapped.header());
 		active_blocks(mapped).for_each(|block| writer.write_slice(block));
 		Ok(())
@@ -84,7 +84,7 @@ fn prepare_records(
 	let mut critical_end = 8;
 	let mut prepared = PreparedFrame::write(plan, encrypt, shard_pool, sequence_number, |plan, writer| {
 		writer.mark_current_shard_record_start();
-		writer.write_slice(&plan.header);
+		writer.write_slice(plan.header.as_bytes());
 		writer.write_slice(mapped.header());
 		let mut offset = 8;
 		let mut detail_seen = false;
@@ -116,7 +116,7 @@ fn prepare_records(
 	if critical_end != planned_critical_bytes {
 		return Err(PacketizeError::Records);
 	}
-	let critical_packets = (VIDEO_FRAME_HEADER_SIZE + critical_end).div_ceil(prepared.plan.payload_size);
+	let critical_packets = (prepared.plan.header.as_bytes().len() + critical_end).div_ceil(prepared.plan.payload_size);
 	let critical_packets = u16::try_from(critical_packets).map_err(|_| PacketizeError::Records)?;
 	prepared.first_shard()[PAYLOAD_OFFSET + 6..PAYLOAD_OFFSET + 8].copy_from_slice(&critical_packets.to_le_bytes());
 	Ok(prepared)

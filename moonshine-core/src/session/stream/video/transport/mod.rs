@@ -14,7 +14,7 @@ pub(crate) mod link_budget;
 mod pacing_timer;
 pub(in crate::session::stream::video) mod packetizer;
 pub(in crate::session::stream::video) mod qdisc_stats;
-pub(in crate::session::stream::video) mod rtp_clock;
+pub(in crate::session::stream) mod rtp_clock;
 pub(in crate::session::stream::video) mod shard_batch;
 
 pub(in crate::session::stream::video) use self::delivery::PacketSender;

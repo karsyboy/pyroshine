@@ -306,6 +306,7 @@ impl RtspServer {
 			format,
 			max_reference_frames,
 			encrypt_video: encryption.video,
+			capture_timing: negotiated_capture_timing(sdp),
 			link_mbps: link_budget::host_link_mbps(grant.client_ip()),
 			client_link_mbps: pyrowave.client_link_mbps,
 			pacing_link_mbps: 0,
@@ -576,6 +577,12 @@ pub(super) fn negotiated_pyrowave_sdr_as_sdr(dialect: Option<PyroWaveDialect>, s
 
 /// The channel layout an ANNOUNCE asks for.
 ///
+/// Whether the client reads a capture time after each frame header, which
+/// DESCRIBE offers as `x-ss-video.captureTiming:1`.
+pub(super) fn negotiated_capture_timing(session: &Session) -> bool {
+	get_optional_sdp_attribute::<u32>(session, "x-ml-video.captureTiming") == Some(1)
+}
+
 /// Moonlight states its layout in `x-nv-audio.surround.numChannels` and
 /// `channelMask` on every ANNOUNCE (with `enable=0` for stereo). Only a client
 /// that states no channel count falls back to `requested`, the layout of the

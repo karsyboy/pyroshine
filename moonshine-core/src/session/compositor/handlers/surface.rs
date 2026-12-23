@@ -181,7 +181,8 @@ impl CompositorHandler for MoonshineCompositor {
 		// so this is the moment new content became presentable. Only a new (or
 		// removed) buffer is new content: frame-callback-only or subsurface
 		// state commits must not open a VRR flip of the old scene.
-		if !is_sync_subsurface(surface) && surface_tree_buffer_changed(surface) {
+		let new_content = !is_sync_subsurface(surface) && surface_tree_buffer_changed(surface);
+		if new_content {
 			self.note_content_change(std::time::Instant::now());
 		}
 		// The application's frames may arrive on a desynchronized subsurface
@@ -196,6 +197,9 @@ impl CompositorHandler for MoonshineCompositor {
 					root == *focus
 				})) {
 			self.note_source_commit();
+			if new_content {
+				self.frame_tx.note_source_frame();
+			}
 		}
 
 		// Whether this surface already had a buffer before this commit, to

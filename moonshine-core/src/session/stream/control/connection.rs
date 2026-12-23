@@ -27,6 +27,7 @@ use tokio_enet::{Event, Host, Packet, PacketMode, PeerId, PeerState};
 use super::ControlStreamContext;
 use super::browser::BrowserControl;
 use super::cipher::ControlCipher;
+use super::overlay::{ClientReports, ClockProbe, Message};
 use super::presence::publish_presence;
 use super::protocol::{ControlMessage, build_hdr_mode_payload, build_termination_payload};
 
@@ -40,6 +41,7 @@ fn send_to_peer(
 	keys: &ActiveKeys,
 	cipher: &mut ControlCipher,
 	payload: &[u8],
+	mode: PacketMode,
 	label: &str,
 ) {
 	let Ok(sequence_number) = keys.material().nonces().control.reserve(1) else {
@@ -54,7 +56,7 @@ fn send_to_peer(
 		&& peer.state() == PeerState::Connected
 	{
 		let _ = peer
-			.send(0, Packet::new(packet, PacketMode::ReliableSequenced))
+			.send(0, Packet::new(packet, mode))
 			.map_err(|e| tracing::warn!("Failed to send {label} to peer: {e}"));
 	}
 }
@@ -87,6 +89,8 @@ struct ControlLoop {
 	/// next one.
 	feedback_tx: mpsc::Sender<FeedbackCommand>,
 	feedback_rx: mpsc::Receiver<FeedbackCommand>,
+	/// The client's statistics overlay. Replaced with each client, too.
+	reports: ClientReports,
 	presence_tx: Arc<watch::Sender<ClientPresence>>,
 	presence: ClientPresence,
 	stream_timeout: Duration,
@@ -159,6 +163,7 @@ pub(super) async fn run_control_loop(
 		audio_triggered: false,
 		feedback_tx,
 		feedback_rx,
+		reports: ClientReports::default(),
 		presence_tx,
 		presence,
 		stream_timeout,
@@ -205,6 +210,7 @@ impl ControlLoop {
 		// Reports the previous pass's outcome.
 		publish_presence(&self.presence_tx, &self.peers, &self.browser, &mut self.presence);
 		self.send_queued_feedback().await;
+		self.send_due_reports().await;
 
 		// A browser's commands must not wait for the ENet poll. While a browser owns the session,
 		// ENet only serves connections to refuse, so it is polled between commands.
@@ -265,6 +271,9 @@ impl ControlLoop {
 		let timeout = self.input.touchpad_deadline().map_or(timeout, |deadline| {
 			timeout.min(deadline.saturating_duration_since(std::time::Instant::now()))
 		});
+		let timeout = self.reports.due_at().map_or(timeout, |due| {
+			timeout.min(due.saturating_duration_since(std::time::Instant::now()))
+		});
 		tokio::select! {
 			biased;
 			_ = self.stop.wait_shutdown_triggered() => Ok(Wake::Stop),
@@ -323,6 +332,7 @@ impl ControlLoop {
 		// authenticated it, and there is no network peer to wait for.
 		self.browser = endpoint.and_then(BrowserControl::adopt);
 		let stale_peers = self.peers.begin_generation(generation);
+		self.reports = ClientReports::default();
 		(self.feedback_tx, self.feedback_rx) = feedback_channel();
 		if had_owner {
 			self.input.reset().await?;
@@ -354,6 +364,7 @@ impl ControlLoop {
 	/// and is fatal.
 	async fn detach_client(&mut self) -> Result<(), ControlEnded> {
 		(self.feedback_tx, self.feedback_rx) = feedback_channel();
+		self.reports = ClientReports::default();
 		// The next client starts from the host's own timing.
 		self.send_phase_lock(PhaseLockUpdate::Release);
 		self.input.reset().await?;
@@ -397,10 +408,40 @@ impl ControlLoop {
 	}
 
 	fn send_to_client(&mut self, payload: &[u8], label: &str) {
+		self.send_to_client_as(payload, PacketMode::ReliableSequenced, label);
+	}
+
+	fn send_to_client_as(&mut self, payload: &[u8], mode: PacketMode, label: &str) {
 		if let Some(peer_id) = self.peers.active() {
 			let keys = self.keys_rx.borrow().clone();
-			send_to_peer(&mut self.host, peer_id, &keys, &mut self.cipher, payload, label);
+			send_to_peer(&mut self.host, peer_id, &keys, &mut self.cipher, payload, mode, label);
 		}
+	}
+
+	/// Send messages for the client's overlay at once. They may be lost, and
+	/// never hold up or wait behind anything else on the channel.
+	async fn send_overlay(&mut self, messages: impl IntoIterator<Item = Message>) {
+		let mut sent = false;
+		for message in messages {
+			self.send_to_client_as(&message.as_packet(), PacketMode::Unsequenced, "overlay statistics");
+			sent = true;
+		}
+		if sent {
+			let _ = self.host.flush().await;
+		}
+	}
+
+	async fn send_due_reports(&mut self) {
+		let now = std::time::Instant::now();
+		if self.reports.due_at().is_some_and(|due| due <= now) {
+			let messages = self.reports.due(self.video.telemetry(), now);
+			self.send_overlay(messages).await;
+		}
+	}
+
+	async fn answer_clock_probe(&mut self, probe: ClockProbe, received: std::time::Instant) {
+		let answer = probe.answer(self.video.telemetry(), received);
+		self.send_overlay(answer).await;
 	}
 
 	/// Tell the active peer the current HDR state, with the same values as the
@@ -485,6 +526,7 @@ impl ControlLoop {
 
 	/// Authenticate and dispatch a packet; true when it started the streams.
 	async fn handle_packet(&mut self, peer_id: PeerId, data: &[u8]) -> bool {
+		let received = std::time::Instant::now();
 		self.cipher.sync(&self.keys_rx.borrow());
 		let decrypted = match self.peers.authenticate_with(peer_id, data, &mut self.cipher) {
 			Ok(decrypted) => decrypted,
@@ -547,6 +589,11 @@ impl ControlLoop {
 			},
 			ControlMessage::PhaseLockReport(None) => {
 				tracing::trace!("Ignoring an unreadable display phase lock report");
+			},
+			ControlMessage::ClockProbe(Some(probe)) => self.answer_clock_probe(probe, received).await,
+			ControlMessage::ReportRequest(Some(request)) => {
+				tracing::debug!(?request, "The client's statistics overlay asks for reports");
+				self.reports.request(request, &self.video, received);
 			},
 			ControlMessage::Unknown(message_type) => {
 				tracing::trace!("Ignoring unsupported control message type {message_type:#06x}");

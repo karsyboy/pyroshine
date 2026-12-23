@@ -45,7 +45,7 @@ use crate::session::stream::video::rate::{PendingRate, RateState};
 use crate::session::stream::video::transport::fec::{EncoderBudget, FecController};
 use crate::session::stream::video::transport::packetizer::Packetizer;
 use crate::session::stream::video::transport::shard_batch::FrameCredits;
-use crate::session::stream::video::{ColorRange, VideoStreamConfig, VideoStreamContext};
+use crate::session::stream::video::{ClientTelemetry, ColorRange, VideoStreamConfig, VideoStreamContext};
 
 mod consumer;
 mod latency;
@@ -126,6 +126,7 @@ struct ConventionalEpoch<'a> {
 	commands: &'a mut EncoderCommands,
 	hdr_metadata: &'a watch::Sender<HdrModeState>,
 	stop: &'a ShutdownManager<SessionShutdownReason>,
+	telemetry: &'a ClientTelemetry,
 
 	/// Frames from submission through network completion or discard (see
 	/// `credits`). Releasing one wakes this thread.
@@ -237,6 +238,7 @@ impl<'a> ConventionalEpoch<'a> {
 				ConsumerOutputs {
 					packets: io.packets.clone(),
 					stats: io.stats.clone(),
+					telemetry: io.telemetry.clone(),
 					context: ctx.clone(),
 					config: config.clone(),
 				},
@@ -272,6 +274,7 @@ impl<'a> ConventionalEpoch<'a> {
 			commands: &mut io.commands,
 			hdr_metadata: &io.hdr_metadata,
 			stop: &io.stop,
+			telemetry: &io.telemetry,
 			credits,
 			rate: EncoderRate {
 				budget,
@@ -323,6 +326,7 @@ impl<'a> ConventionalEpoch<'a> {
 
 			match self.next_capture(wakes) {
 				Ok(frame) => {
+					self.telemetry.rates.captured();
 					if self.encode_capture(frame)?.is_break() {
 						break;
 					}
@@ -540,6 +544,7 @@ impl<'a> ConventionalEpoch<'a> {
 					hdr_metadata: self.hdr_state.metadata,
 					buffer_index: usize::MAX,
 				};
+				self.telemetry.rates.repeated();
 				// A consumer that is gone is noticed with the next capture.
 				self.hand_to_consumer(context, future, display_order);
 			},
@@ -666,6 +671,7 @@ impl<'a> ConventionalEpoch<'a> {
 		match encoded {
 			Ok(future) => {
 				self.failures.record_success();
+				self.telemetry.rates.submitted();
 				self.last_vrr_capture = frame.vrr_capture;
 				self.last_capture_origin = frame.origin;
 				let context = FrameContext {

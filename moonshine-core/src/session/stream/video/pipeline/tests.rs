@@ -36,6 +36,7 @@ async fn resume_ack_waits_for_transport_epoch_and_reports_activation_failure() {
 			ConsumerOutputs {
 				packets: packet_tx,
 				stats: stats_tx,
+				telemetry: Default::default(),
 				context: context.clone(),
 				config: VideoStreamConfig::default(),
 			},
@@ -125,6 +126,7 @@ async fn stale_fec_feedback_is_ignored_on_consumer_start_and_reset() {
 		ConsumerOutputs {
 			packets: packet_tx,
 			stats: stats_tx,
+			telemetry: Default::default(),
 			context: context.clone(),
 			config,
 		},

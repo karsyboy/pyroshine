@@ -1527,6 +1527,17 @@ fn degenerate_contexts_are_rejected() {
 		..valid_context()
 	};
 	assert_eq!(minimum.validate(), Ok(()));
+	// The first shard also carries a negotiated capture time.
+	let timed = VideoStreamContext {
+		capture_timing: true,
+		..minimum
+	};
+	assert!(timed.validate().is_err());
+	let timed = VideoStreamContext {
+		packet_size: packetizer::MIN_TIMED_VIDEO_PACKET_SIZE,
+		..timed
+	};
+	assert_eq!(timed.validate(), Ok(()));
 }
 
 #[test]

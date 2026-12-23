@@ -17,6 +17,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 ### Added
 
 - **Permissions for each paired device.** Under **Clients → Permissions** you can now decide whether a device may start applications, use other devices' sessions, and send keyboard, pointer, controller or microphone input. A change applies at once, even while the device streams. Devices keep full access until you restrict them. The permission model is based on upstream Moonshine's, by Hans Gaiser. See [client permissions](SECURITY_ADMINISTRATION.md#client-permissions).
+- **Nightjar's statistics overlay shows what the host does.** The overlay's **Statistics** and **Debug** views now also show how long each picture spends on the PC and in its encoder, the time from capture to your screen, how many frames per second the game presents and Pyroshine captures, encodes and sends, and the PC's CPU and GPU load, clocks, temperature, power and video memory. It works with every codec, in Game Mode and Desktop Mode, and needs no setting on the host. Nothing is sent to a client that does not ask. On Android, Nightjar asks only Rubylight hosts for the time on the PC, so that line stays empty there. The frame rates and hardware readings are based on upstream Moonshine's, by Hans Gaiser. See [client integration](CLIENT_INTEGRATION.md#statistics-overlay).
 
 ### Changed
 

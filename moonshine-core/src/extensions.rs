@@ -7,8 +7,11 @@
 //! disagree, and only for messages the control stream handles
 //! (`control::protocol` has the test).
 
+use crate::hardware_metrics;
 use crate::session::capture::phase_lock;
 use crate::session::stream::control::input::gamepad::ControllerIdentity;
+use crate::session::stream::control::overlay;
+use crate::session::stream::video::pipeline_rates;
 
 /// What depends on the session a DESCRIBE answers for.
 #[derive(Clone, Copy, Debug, Default)]
@@ -20,7 +23,8 @@ pub(crate) struct SessionOffers {
 /// The Rubylight control messages a client may send to a session with `offers`.
 /// Clients send them only when they are listed.
 pub(crate) fn control_messages(offers: SessionOffers) -> Vec<u16> {
-	let mut messages = Vec::new();
+	// The statistics overlay.
+	let mut messages = vec![overlay::HOST_TIMING, overlay::CLOCK_SYNC, pipeline_rates::MESSAGE_TYPE];
 	if offers.phase_lock {
 		messages.push(phase_lock::REPORT_MESSAGE_TYPE);
 	}
@@ -29,12 +33,10 @@ pub(crate) fn control_messages(offers: SessionOffers) -> Vec<u16> {
 
 /// The extension lines of a DESCRIBE answer, each ending in CRLF.
 pub(crate) fn describe_lines(offers: SessionOffers) -> String {
-	let messages = control_messages(offers);
-	if messages.is_empty() {
-		return String::new();
-	}
-	let ids: Vec<_> = messages.iter().map(|id| format!("{id:#06x}")).collect();
-	format!("a=x-rl-control:{}\r\n", ids.join(","))
+	let ids: Vec<_> = control_messages(offers).iter().map(|id| format!("{id:#06x}")).collect();
+	// `captureTiming`: a client that opts in finds each frame's capture time
+	// after the frame header (`FrameInfo::capture_time`).
+	format!("a=x-rl-control:{}\r\na=x-ss-video.captureTiming:1\r\n", ids.join(","))
 }
 
 /// The extension elements of every `/serverinfo`.
@@ -42,7 +44,11 @@ pub(crate) fn serverinfo_fields() -> String {
 	// Nightjar then names each controller's USB identity before its arrival,
 	// from which the native virtual models are chosen.
 	format!(
-		"<ControllerIdentityVersion>{}</ControllerIdentityVersion>",
-		ControllerIdentity::VERSION
+		"<ControllerIdentityVersion>{}</ControllerIdentityVersion>\
+		 <HardwareMetricsVersion>{}</HardwareMetricsVersion>\
+		 <PipelineRatesVersion>{}</PipelineRatesVersion>",
+		ControllerIdentity::VERSION,
+		hardware_metrics::VERSION,
+		pipeline_rates::VERSION,
 	)
 }

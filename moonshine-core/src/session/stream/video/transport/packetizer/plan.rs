@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use super::PacketizeError;
-use super::wire::{FrameType, MAX_FEC_BLOCKS, NV_VIDEO_PACKET_SIZE, VIDEO_FRAME_HEADER_SIZE, video_frame_header};
+use super::wire::{FrameHeader, FrameType, MAX_FEC_BLOCKS, NV_VIDEO_PACKET_SIZE};
 
 /// Maximum allowed number of shards in the encoder (data + parity).
 pub(crate) const MAX_SHARDS: usize = 255;
@@ -18,6 +18,11 @@ pub struct FrameInfo {
 	pub rtp_timestamp: u32,
 	/// Capture-to-packetization latency in units of 100 µs.
 	pub processing_latency: u16,
+	/// When the content became current ([`RtpClock::capture_time`]), for a
+	/// client that negotiated capture times.
+	///
+	/// [`RtpClock::capture_time`]: crate::session::stream::video::transport::rtp_clock::RtpClock::capture_time
+	pub capture_time: Option<u64>,
 	/// The negotiated `packetSize`: NV header and payload of a shard.
 	pub packet_size: usize,
 	/// Parity requested for every block, in percent of its data shards.
@@ -29,8 +34,8 @@ pub struct FrameInfo {
 /// The shards and blocks of one frame.
 pub(super) struct FramePlan {
 	pub(super) frame: FrameInfo,
-	/// The video frame header, which precedes the encoded data.
-	pub(super) header: [u8; VIDEO_FRAME_HEADER_SIZE],
+	/// Precedes the encoded data.
+	pub(super) header: FrameHeader,
 	pub(super) encoded_bytes: usize,
 	/// Payload bytes per shard.
 	pub(super) payload_size: usize,
@@ -45,7 +50,7 @@ pub(super) struct FramePlan {
 
 impl FramePlan {
 	/// `critical_bytes`, for a PyroWave record frame, is the length of its
-	/// critical prefix after the video frame header: the sequence header and
+	/// critical prefix after the frame header: the sequence header and
 	/// the coarse-band records, which decode without the detail after them.
 	/// A frame too large for any protected uniform layout then keeps parity
 	/// on that prefix (see [`critical_layout`]).
@@ -60,13 +65,20 @@ impl FramePlan {
 			.checked_sub(NV_VIDEO_PACKET_SIZE)
 			.filter(|size| *size != 0)
 			.ok_or(PacketizeError::PacketSize(frame.packet_size))?;
-		let bytes = VIDEO_FRAME_HEADER_SIZE + encoded_bytes;
+		let header_bytes = FrameHeader::size(frame.capture_time);
+		let bytes = header_bytes + encoded_bytes;
 		let data_shards = bytes.div_ceil(payload_size);
 		let last_payload_len = bytes - (data_shards - 1) * payload_size;
+		let header = FrameHeader::new(
+			frame.frame_type,
+			frame.processing_latency,
+			frame.capture_time,
+			last_payload_len as u32,
+		);
 		let minimum_parity = frame.minimum_fec_packets as usize;
 		let layout = packet_layout(data_shards, frame.fec_percentage, minimum_parity, MAX_FEC_BLOCKS)?;
 		let critical = critical_bytes.filter(|_| layout.disable_fec).and_then(|critical| {
-			let critical_shards = (VIDEO_FRAME_HEADER_SIZE + critical).div_ceil(payload_size);
+			let critical_shards = (header_bytes + critical).div_ceil(payload_size);
 			critical_layout(
 				data_shards,
 				critical_shards,
@@ -80,7 +92,7 @@ impl FramePlan {
 		if let Some(critical) = critical {
 			return Ok(Self {
 				frame,
-				header: video_frame_header(frame.frame_type, frame.processing_latency, last_payload_len as u32),
+				header,
 				encoded_bytes,
 				payload_size,
 				data_shards,
@@ -119,7 +131,7 @@ impl FramePlan {
 		}
 		Ok(Self {
 			frame,
-			header: video_frame_header(frame.frame_type, frame.processing_latency, last_payload_len as u32),
+			header,
 			encoded_bytes,
 			payload_size,
 			data_shards,

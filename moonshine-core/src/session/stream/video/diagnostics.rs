@@ -412,6 +412,8 @@ mod tests {
 		window.started = Instant::now() - INTERVAL;
 		let original_start = window.started;
 		let stats = FrameStats {
+			frame_number: 1,
+			content_time: None,
 			channel_wait: Duration::from_micros(1),
 			import: Duration::from_micros(2),
 			convert: Duration::from_micros(3),

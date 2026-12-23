@@ -184,11 +184,46 @@ them as follows:
 | `<ControllerIdentityVersion>1` in `/serverinfo` | Nightjar then sends each controller's USB identity before its arrival, which selects the native virtual model (see [client identification](NATIVE_CONTROLLERS.md#client-identification)) |
 | `x-ss-video[0].pyrowaveLinkMbps`, `x-rl-video[0].clientWireless` in ANNOUNCE | The client's wired link speed for PyroWave pacing, or its wireless route (see [transport pacing](PYROWAVE.md#transport-pacing-and-diagnostics)) |
 | `a=x-rl-control:0x5530` in DESCRIBE (Game Mode) | Nightjar sends display phase lock reports on the control stream, and the capture clock times frames to reach it just before its display latches (see [display phase lock](PIPELINE_OPTIMIZATION.md#display-phase-lock)) |
+| `a=x-rl-control:0x5536,0x5537,0x553d` and `a=x-ss-video.captureTiming:1` in DESCRIBE, `<HardwareMetricsVersion>1` and `<PipelineRatesVersion>1` in `/serverinfo` | Host readings for the client's [statistics overlay](#statistics-overlay) |
 | Box art | `/appasset` answers 404 for an application without artwork or an unknown application, which Nightjar reads as "no cover" and fills from its own sources. A malformed request answers 400 |
 
 Record-framed PyroWave frames too large for uniform FEC keep parity on their
 critical prefix, the layout Nightjar's receiver expects (see
 [FEC policy](PYROWAVE.md#fec-policy)).
+
+### Statistics overlay
+
+A client that shows statistics asks for each of these on its own. Without a
+request, or without the ANNOUNCE opt-in, nothing is sent and no sensor is read.
+
+| What | How | Contents |
+| --- | --- | --- |
+| Capture time per frame | `x-ml-video.captureTiming:1` in ANNOUNCE | 8 bytes (little-endian microseconds) after the 8-byte video frame header, in the first shard of every frame of every codec. The header's last-shard length and PyroWave's critical packet count include them |
+| Clock | Control `0x5510` (8 bytes: the client's time), answered with `0x5511`; or `0x5537`, answered with the same type | The client's time, then when the host received the probe and when it answered. No answer before the video stream runs |
+| Time per picture | Control `0x5536` | A report about every 50 ms with up to 17 pictures: from the content time to the last packet in the socket, split into the wait for the encoder (with the capture and conversion inside it), the encode and the send. Replayed and partly sent frames have no record |
+| Frame rates | Control `0x553d`, every 0.5 to 10 s | Frames the application presented, captured, given to the encoder, sent, and encoded again without new content |
+| CPU and GPU | `GET /api/hardware-metrics` (HTTPS, paired client certificate) | JSON with the CPU load and the stream's GPU: load, encoder load, clocks, temperatures, power and video memory. At most one reading per second; a sensor the GPU lacks is left out |
+
+All times are microseconds since the RTP clock's origin of the client's epoch
+(`video::transport::rtp_clock::MediaClock`), because Nightjar mixes them with
+RTP timestamps when one is missing. They start over with every reconnect.
+
+A picture's time starts when its content became current
+(`ExportedFrame::source_time`), not when the game began to draw it: under fixed
+pacing that is the refresh deadline it was sampled at, under VRR pacing the
+moment the finished picture arrived. The overlay's latency therefore includes
+capture, encoding, network, decoding and the display, but not the game.
+
+`/api/hardware-metrics` answers with a JSON `error` and status 409 unless the
+calling device owns the session and has negotiated its stream, and 503 when the
+sensors do not answer within 1.5 seconds. Nightjar stops asking after a 403, 404
+or 409. The CPU load is missing from the first sample, since it is an average
+since the previous one.
+
+`0x5536`'s request also says whether the client wants a slower game's pictures
+repeated; Pyroshine ignores it, as hosts before Rubylight 8.1 do. Nightjar on
+Android sends the request only to a host that names itself Rubylight, so it
+shows no time on the PC for Pyroshine.
 
 ## Validation
 
@@ -203,6 +238,12 @@ cargo test -p moonshine-core --lib -- app_scanner::catalog webserver steam_insta
   saved shortcut launch IDs, custom art, profile/file watches, catalog refresh,
   rename stability and retention during failed reads.
 - `webserver::security_tests::serverinfo_advertises_client_feature_versions`.
+- Statistics overlay: `control::overlay::tests` and `video::pipeline_rates::tests`
+  (wire formats, stages within the total, batching),
+  `control::tests::enet::the_overlay_is_answered_per_client`,
+  `rtp_clock::tests::the_media_clock_follows_the_epoch`,
+  `packetizer::tests::capture_times_*` and
+  `webserver::security_tests::hardware_metrics_need_the_callers_own_stream`.
 - `session::steam_game::tests`: log parsing from real Steam lines, the state
   machine, tailing across partial writes and rotation, read bounds, and the
   observer ending with the session.

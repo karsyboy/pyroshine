@@ -15,6 +15,7 @@ use crate::{
 	app_scanner::Library,
 	clients::{ClientManager, RevokeError},
 	config::RuntimeConfig,
+	hardware_metrics::HardwareMetrics,
 	ingress::Ingress,
 	session::{frame_limit::FrameLimitConfig, manager::SessionManager},
 	tls::TlsAcceptor,
@@ -42,7 +43,7 @@ mod session;
 
 pub use self::config::WebserverConfig;
 use self::replacement::ReplacementConfirmations;
-use self::responses::{Rejection, bad_request, not_found};
+use self::responses::{Rejection, bad_request, json_error, json_response, not_found};
 pub(crate) use self::server::WebLimits;
 use self::server::{MAX_HTTP_CONNECTIONS, bind_listener, operator_listen_address, resolve_listen_address};
 
@@ -57,6 +58,7 @@ const PAIRED_ROUTES: &[&str] = &[
 	"/cancel",
 	"/bitrate",
 	"/unpair",
+	"/api/hardware-metrics",
 ];
 
 const END_STREAM_FIRST: &str = "End the stream before bandwidth calibration";
@@ -89,6 +91,7 @@ pub struct Webserver {
 	server_certs: String,
 	supported_codecs: u32,
 	hdr_supported: bool,
+	hardware_metrics: HardwareMetrics,
 	/// Configured default frame limit, described in `/serverinfo`.
 	frame_limit: FrameLimitConfig,
 	/// Pending confirmations of `/launch` replacing the running application.
@@ -137,6 +140,7 @@ impl Webserver {
 			server_certs: identity.certificate,
 			supported_codecs: runtime.host.supported_codecs,
 			hdr_supported: runtime.hdr_advertised(),
+			hardware_metrics: HardwareMetrics::new(&runtime.host.gpu_name),
 			frame_limit: settings.frame_limit.clone(),
 			replacements: Default::default(),
 			shutdown,
@@ -282,7 +286,19 @@ impl Webserver {
 			},
 			"/cancel" => self.cancel(fingerprint).await,
 			"/bitrate" => self.set_live_bitrate(params, fingerprint).await,
+			"/api/hardware-metrics" => self.read_hardware_metrics(fingerprint).await,
 			_ => not_found(),
+		}
+	}
+
+	/// CPU and GPU load for the overlay of the client that is streaming.
+	async fn read_hardware_metrics(&self, fingerprint: &str) -> Response<Full<Bytes>> {
+		let Some(gpu) = self.session_manager.stream_gpu(fingerprint).await else {
+			return json_error(StatusCode::CONFLICT, "An active video stream is required");
+		};
+		match self.hardware_metrics.sample(gpu).await {
+			Some(sample) => json_response(StatusCode::OK, &sample),
+			None => json_error(StatusCode::SERVICE_UNAVAILABLE, "Hardware metrics timed out"),
 		}
 	}
 

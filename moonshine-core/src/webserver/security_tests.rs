@@ -81,6 +81,7 @@ fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 		session_manager: SessionManager::for_test(shutdown.clone()),
 		server_certs: server_cert,
 		supported_codecs: 0,
+		hardware_metrics: crate::hardware_metrics::HardwareMetrics::new("Test GPU"),
 		hdr_supported: false,
 		frame_limit: Default::default(),
 		replacements: Default::default(),
@@ -1629,6 +1630,9 @@ async fn serverinfo_advertises_client_feature_versions() {
 	}
 	// Nightjar sends controller identities only to a host that lists this.
 	assert_eq!(xml_value(&body, "ControllerIdentityVersion"), "1");
+	// And asks for these in its statistics overlay.
+	assert_eq!(xml_value(&body, "HardwareMetricsVersion"), "1");
+	assert_eq!(xml_value(&body, "PipelineRatesVersion"), "1");
 	// Every session is a virtual display; Nightjar then offers host VRR.
 	assert_eq!(xml_value(&body, "VirtualDisplayCapable"), "1");
 	assert_eq!(xml_value(&body, "VirtualDisplayDriverReady"), "1");
@@ -1897,6 +1901,64 @@ async fn permissions_protect_another_clients_session() {
 	let _foreground = run().await;
 	request("owner", "/unpair", &[]).await;
 	assert!(!running().await);
+	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
+}
+
+/// Hardware readings go to the device that streams, and nobody else.
+#[tokio::test]
+async fn hardware_metrics_need_the_callers_own_stream() {
+	let fixture = fixture(true, WebLimits::default());
+	let server = &fixture.server;
+	let (status, _) = http(server, REMOTE, get("/api/hardware-metrics", "192.168.1.10")).await;
+	assert_eq!(status, 404, "not served over plain HTTP");
+
+	let trust = fixture.client_manager.persistent_state();
+	for client in ["owner", "other"] {
+		trust.pair(client.into(), client.into()).unwrap();
+	}
+	let peer: SocketAddr = REMOTE.parse().unwrap();
+	let read = |client: &'static str| async move {
+		let caller = Caller {
+			fingerprint: Some(client.to_string()),
+			..caller(peer, None, true)
+		};
+		let response = server
+			.serve_paired("/api/hardware-metrics", Default::default(), &caller)
+			.await;
+		assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+		assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+		let status = response.status().as_u16();
+		let body: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
+		(status, body)
+	};
+	assert_eq!(read("owner").await.0, 409, "no session");
+
+	let mut context = session_context(peer.ip());
+	context.client_identity = Some("owner".into());
+	let _foreground = server.session_manager.reporting_session_for_test(context).await;
+	let (status, body) = read("owner").await;
+	assert_eq!(
+		(status, body["error"].as_str()),
+		(409, Some("An active video stream is required"))
+	);
+
+	server
+		.session_manager
+		.negotiated_for_test("/nonexistent/renderD128".into())
+		.await;
+	let (status, body) = read("owner").await;
+	assert_eq!(status, 200);
+	assert_eq!((&body["version"], &body["interval_ms"]), (&1.into(), &1000.into()));
+	assert!(body["cpu"].is_object() && body["gpus"].is_array(), "{body}");
+	assert_eq!(read("other").await.0, 409, "another device's stream");
+	let stranger = Caller {
+		fingerprint: Some("stranger".into()),
+		..caller(peer, None, true)
+	};
+	let refused = server
+		.serve_paired("/api/hardware-metrics", Default::default(), &stranger)
+		.await;
+	assert_eq!(refused.status(), 401);
 	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
 }
 

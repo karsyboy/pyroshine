@@ -3,6 +3,8 @@
 //! One [`PipelineIo`] lives as long as the encoding thread; every encoder
 //! epoch borrows it.
 
+use std::sync::Arc;
+
 use async_shutdown::ShutdownManager;
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -14,7 +16,7 @@ use crate::session::stream::video::handle::VideoReconfigureCommand;
 use crate::session::stream::video::rate::RateReceiver;
 use crate::session::stream::video::transport::VideoPacketMessage;
 use crate::session::stream::video::transport::fec::FrameFecStatus;
-use crate::session::stream::video::{FrameStats, VideoStreamConfig, VideoStreamContext};
+use crate::session::stream::video::{ClientTelemetry, FrameStats, VideoStreamConfig, VideoStreamContext};
 
 /// What the client and the session manager ask of the encoder.
 pub(crate) struct EncoderCommands {
@@ -39,6 +41,7 @@ pub(super) struct PipelineIo {
 	pub(super) packets: mpsc::Sender<VideoPacketMessage>,
 	pub(super) hdr_metadata: watch::Sender<HdrModeState>,
 	pub(super) stats: broadcast::Sender<FrameStats>,
+	pub(super) telemetry: Arc<ClientTelemetry>,
 	pub(super) stop: ShutdownManager<SessionShutdownReason>,
 }
 
@@ -46,6 +49,7 @@ pub(super) struct PipelineIo {
 pub(super) struct ConsumerOutputs {
 	pub(super) packets: mpsc::Sender<VideoPacketMessage>,
 	pub(super) stats: broadcast::Sender<FrameStats>,
+	pub(super) telemetry: Arc<ClientTelemetry>,
 	pub(super) context: VideoStreamContext,
 	pub(super) config: VideoStreamConfig,
 }

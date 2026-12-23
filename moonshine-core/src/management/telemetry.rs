@@ -599,6 +599,8 @@ mod tests {
 
 	fn frame(encoded: usize, wire: usize, encode_us: u64, key: bool) -> FrameStats {
 		FrameStats {
+			frame_number: 1,
+			content_time: None,
 			channel_wait: Duration::from_micros(10),
 			import: Duration::from_micros(100),
 			convert: Duration::ZERO,

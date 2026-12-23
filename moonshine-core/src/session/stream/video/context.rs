@@ -46,6 +46,10 @@ pub struct VideoStreamContext {
 	/// Whether the client has enabled video encryption.
 	pub encrypt_video: bool,
 
+	/// Whether each frame's header carries its capture time
+	/// (`x-ml-video.captureTiming:1`).
+	pub capture_timing: bool,
+
 	/// Physical Ethernet speed in Mb/s of the host interface that routes to the
 	/// client, 0 when unknown (Wi-Fi, bridges, VPNs, browser streams). With
 	/// [`Self::client_link_mbps`] it bounds the PyroWave bitrate, its FEC and
@@ -110,11 +114,15 @@ impl VideoStreamContext {
 	pub(crate) fn validate(&self) -> Result<(), String> {
 		crate::session::negotiation::validate_display_mode(self.width, self.height, self.fps)?;
 		self.format.validate().map_err(str::to_string)?;
-		if self.packet_size < packetizer::MIN_VIDEO_PACKET_SIZE {
+		let minimum = if self.capture_timing {
+			packetizer::MIN_TIMED_VIDEO_PACKET_SIZE
+		} else {
+			packetizer::MIN_VIDEO_PACKET_SIZE
+		};
+		if self.packet_size < minimum {
 			return Err(format!(
-				"video packet size {} is below the {}-byte protocol minimum",
-				self.packet_size,
-				packetizer::MIN_VIDEO_PACKET_SIZE
+				"video packet size {} is below the {minimum}-byte protocol minimum",
+				self.packet_size
 			));
 		}
 		match packetizer::wire_shard_size(self.packet_size, self.encrypt_video) {
@@ -193,6 +201,7 @@ impl VideoStreamContext {
 		changed!(qos, "QoS");
 		changed!(max_reference_frames, "max reference frames");
 		changed!(encrypt_video, "video encryption");
+		changed!(capture_timing, "capture timing");
 		changed!(link_mbps, "host link speed");
 		changed!(client_link_mbps, "client link speed");
 		changed!(pacing_link_mbps, "PyroWave pacing");

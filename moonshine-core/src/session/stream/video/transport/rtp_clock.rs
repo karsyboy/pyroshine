@@ -14,33 +14,76 @@
 //!
 //! [`ExportedFrame::source_time`]: crate::session::capture::frame::ExportedFrame
 
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const RTP_CLOCK_HZ: u128 = 90_000;
 
+/// The start of the current epoch's RTP timeline, for the control stream.
+///
+/// Everything the host tells a client about when something happened (capture
+/// times in the frame header, clock probe answers, host timing reports) is in
+/// microseconds since this instant. Nightjar compares those times with each
+/// other and, when one is missing, with the frame's RTP timestamp, so they must
+/// all share the RTP clock's origin.
+#[derive(Debug, Default)]
+pub(crate) struct MediaClock {
+	origin: Mutex<Option<Instant>>,
+}
+
+impl MediaClock {
+	fn set(&self, origin: Option<Instant>) {
+		*self.origin.lock().unwrap_or_else(PoisonError::into_inner) = origin;
+	}
+
+	/// The epoch ended; nothing has a time until the next one starts.
+	pub(crate) fn stop(&self) {
+		self.set(None);
+	}
+
+	/// Microseconds from the epoch's start to `at`; `None` before it.
+	pub(crate) fn micros(&self, at: Instant) -> Option<u64> {
+		let origin = (*self.origin.lock().unwrap_or_else(PoisonError::into_inner))?;
+		at.checked_duration_since(origin)
+			.map(|elapsed| elapsed.as_micros() as u64)
+	}
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct RtpClock {
 	origin: Option<Instant>,
+	/// Told every origin.
+	shared: Arc<MediaClock>,
 	last: Option<u64>,
 	/// Content time of the last frame with new content, for diagnostics.
 	last_content: Option<Instant>,
 }
 
 impl RtpClock {
-	/// A clock whose epoch starts now.
-	pub(crate) fn new() -> Self {
-		Self {
-			origin: Some(Instant::now()),
-			last: None,
-			last_content: None,
-		}
+	/// A clock whose epoch starts now, published in `shared`.
+	pub(crate) fn new(shared: Arc<MediaClock>) -> Self {
+		let mut clock = Self {
+			shared,
+			..Self::default()
+		};
+		clock.reset(Instant::now());
+		clock
 	}
 
 	/// Start a new epoch (client reconnect/resume) at `origin`.
 	pub(crate) fn reset(&mut self, origin: Instant) {
 		self.origin = Some(origin);
+		self.shared.set(Some(origin));
 		self.last = None;
 		self.last_content = None;
+	}
+
+	/// When the content became current, as the client's frame header carries it:
+	/// microseconds on the [`MediaClock`], 0 (no time) before the epoch.
+	pub(crate) fn capture_time(&self, source_time: Instant) -> u64 {
+		self.origin
+			.and_then(|origin| source_time.checked_duration_since(origin))
+			.map_or(0, |elapsed| elapsed.as_micros() as u64)
 	}
 
 	/// Content-time interval since the previous frame with new content: the
@@ -107,6 +150,29 @@ mod tests {
 		);
 		clock.reset(origin + Duration::from_secs(1));
 		assert_eq!(clock.content_interval(origin + Duration::from_secs(2)), Duration::ZERO);
+	}
+
+	/// The control stream's times and the frames' share one origin, which moves
+	/// with the client's epoch.
+	#[test]
+	fn the_media_clock_follows_the_epoch() {
+		let shared = Arc::new(MediaClock::default());
+		let start = Instant::now();
+		assert_eq!(shared.micros(start), None, "no epoch yet");
+		let mut clock = RtpClock::new(shared.clone());
+		clock.reset(start);
+		let content = start + Duration::from_millis(40);
+		assert_eq!(shared.micros(content), Some(40_000));
+		assert_eq!(clock.capture_time(content), 40_000);
+		assert_eq!(clock.timestamp(content), 3600, "the same instant at 90 kHz");
+
+		let resumed = start + Duration::from_secs(9);
+		clock.reset(resumed);
+		assert_eq!(shared.micros(resumed + Duration::from_micros(7)), Some(7));
+		assert_eq!(shared.micros(content), None, "content of the previous epoch");
+		assert_eq!(clock.capture_time(content), 0);
+		shared.stop();
+		assert_eq!(shared.micros(resumed), None);
 	}
 
 	#[test]

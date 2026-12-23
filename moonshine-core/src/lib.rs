@@ -8,6 +8,7 @@ pub(crate) mod durable;
 pub(crate) mod extensions;
 pub(crate) mod gpu;
 pub(crate) mod gpu_sensors;
+pub(crate) mod hardware_metrics;
 pub mod healthcheck;
 pub(crate) mod ingress;
 pub mod management;

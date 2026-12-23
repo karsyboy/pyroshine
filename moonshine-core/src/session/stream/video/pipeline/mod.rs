@@ -54,7 +54,7 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::MediaDemand;
 use crate::session::stream::video::transport::VideoPacketMessage;
 use crate::session::stream::video::transport::fec_pool::fec_thread_pool;
-use crate::session::stream::video::{FrameStats, VideoCodec, VideoStreamConfig, VideoStreamContext};
+use crate::session::stream::video::{ClientTelemetry, FrameStats, VideoCodec, VideoStreamConfig, VideoStreamContext};
 use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 
 pub use self::backend::{EncoderBackend, EncoderPreference, EncoderTable};
@@ -87,6 +87,7 @@ pub(crate) struct VideoPipeline {
 	pub packets: mpsc::Sender<VideoPacketMessage>,
 	pub hdr_metadata: watch::Sender<HdrModeState>,
 	pub stats: broadcast::Sender<FrameStats>,
+	pub telemetry: Arc<ClientTelemetry>,
 	pub stop: ShutdownManager<SessionShutdownReason>,
 	/// Receives the failure that ends the stream.
 	pub stop_cause: StopCauseSlot,
@@ -135,6 +136,7 @@ impl VideoPipeline {
 			packets: self.packets,
 			hdr_metadata: self.hdr_metadata,
 			stats: self.stats,
+			telemetry: self.telemetry,
 			stop: self.stop,
 		};
 		let start = self.start;
@@ -226,6 +228,8 @@ impl VideoPipelineInner {
 				return;
 			}
 			io.frames.reset();
+			// Until this epoch's RTP clock starts, no time means anything.
+			io.telemetry.clock.stop();
 			self.demand.reset_attach_grace();
 			match self.run_epoch(io, &mut pending) {
 				Ok(LoopExit::Reconfigure(command)) => {
