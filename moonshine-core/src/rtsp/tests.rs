@@ -124,6 +124,19 @@ mod negotiation_domains {
 		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 	}
 
+	/// Frames carry capture times only for a client that says it reads them.
+	#[test]
+	fn capture_times_need_the_clients_opt_in() {
+		use crate::rtsp::announce::negotiated_capture_timing;
+		let offer = crate::extensions::describe_lines(Default::default());
+		assert!(offer.contains("a=x-ss-video.captureTiming:1\r\n"), "{offer}");
+		let negotiated =
+			|attributes: &[(&str, &str)]| negotiated_capture_timing(&parse_sdp(sdp(attributes).as_bytes()).unwrap());
+		assert!(!negotiated(&[]), "stock Moonlight");
+		assert!(negotiated(&[("x-ml-video.captureTiming", "1")]));
+		assert!(!negotiated(&[("x-ml-video.captureTiming", "0")]));
+	}
+
 	/// DESCRIBE names PyroWave with the rtpmap and bitstream ID Nightjar reads,
 	/// and nothing of the retired client's. ANNOUNCE takes bitStreamFormat 3 from the
 	/// record clients, with chroma and HDR from their own attributes; the
@@ -1034,8 +1047,8 @@ async fn describe_advertises_the_clients_surround_layout() {
 	shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 }
 
-/// Game Mode lists Nightjar's phase lock report in `a=x-rl-control`, in the
-/// hex form Nightjar parses; Desktop Mode does not offer it.
+/// `a=x-rl-control` lists Nightjar's messages in the hex form it parses: the
+/// statistics overlay's in both modes, the phase lock report in Game Mode only.
 #[tokio::test]
 async fn describe_offers_phase_lock_in_game_mode_only() {
 	use super::*;
@@ -1049,8 +1062,8 @@ async fn describe_offers_phase_lock_in_game_mode_only() {
 			.filter_map(|line| line.strip_prefix("a=x-rl-control:").map(str::to_owned))
 			.collect::<Vec<_>>()
 	};
-	assert_eq!(control(true), ["0x5530"]);
-	assert!(control(false).is_empty());
+	assert_eq!(control(true), ["0x5536,0x5537,0x553d,0x5530"]);
+	assert_eq!(control(false), ["0x5536,0x5537,0x553d"]);
 	// Without a live session (as here) DESCRIBE offers it.
 	assert!(server.session_manager.offers_phase_lock().await);
 	shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();

@@ -41,7 +41,7 @@ use crate::session::stream::video::transport::rtp_clock::RtpClock;
 use crate::session::stream::video::transport::shard_batch::{
 	FrameCredits, PyroWaveCompletion, QueueDepth, ShardBufferPool,
 };
-use crate::session::stream::video::{VideoStreamConfig, VideoStreamContext};
+use crate::session::stream::video::{ClientTelemetry, VideoStreamConfig, VideoStreamContext};
 
 mod consumer;
 
@@ -121,6 +121,9 @@ impl FramePreparer<'_> {
 				frame_number,
 				rtp_timestamp,
 				processing_latency: latency,
+				capture_time: ctx
+					.capture_timing
+					.then(|| self.rtp_clock.capture_time(times.source_time)),
 				packet_size: ctx.packet_size,
 				fec_percentage: fec.percentage(),
 				minimum_fec_packets: fec.minimum_packets(ctx.minimum_fec_packets),
@@ -223,6 +226,7 @@ struct PyroWaveEpoch<'a> {
 	commands: &'a mut EncoderCommands,
 	hdr_metadata: &'a watch::Sender<HdrModeState>,
 	stop: &'a ShutdownManager<SessionShutdownReason>,
+	telemetry: &'a ClientTelemetry,
 
 	preparer: FramePreparer<'a>,
 	/// Frames admitted and not yet transport-complete (see `credits`). Capture
@@ -373,6 +377,7 @@ impl<'a> PyroWaveEpoch<'a> {
 				ConsumerOutputs {
 					packets: io.packets.clone(),
 					stats: io.stats.clone(),
+					telemetry: io.telemetry.clone(),
 					context: ctx.clone(),
 					config: config.clone(),
 				},
@@ -395,13 +400,14 @@ impl<'a> PyroWaveEpoch<'a> {
 			commands: &mut io.commands,
 			hdr_metadata: &io.hdr_metadata,
 			stop: &io.stop,
+			telemetry: &io.telemetry,
 			preparer: FramePreparer {
 				ctx,
 				authorization: pipeline.authorization_rx.clone(),
 				shard_pool,
 				frame_number: 0,
 				sequence_number: 0,
-				rtp_clock: RtpClock::new(),
+				rtp_clock: RtpClock::new(io.telemetry.clock.clone()),
 				fec_warnings: FecWarnings::default(),
 			},
 			credits,
@@ -456,7 +462,10 @@ impl<'a> PyroWaveEpoch<'a> {
 				return self.finish(LoopExit::Release);
 			}
 			let message = match self.next_capture(wakes) {
-				Ok(frame) => self.encode_capture(frame)?,
+				Ok(frame) => {
+					self.telemetry.rates.captured();
+					self.encode_capture(frame)?
+				},
 				Err(RecvTimeoutError::Timeout) => self.replay_last_frame()?,
 				Err(RecvTimeoutError::Disconnected) => break,
 			};
@@ -651,6 +660,7 @@ impl<'a> PyroWaveEpoch<'a> {
 			},
 		};
 		self.failures.record_success();
+		self.telemetry.rates.submitted();
 		// get_mapped_raw_bitstream waited for the GPU fence, so the compositor
 		// buffer is no longer referenced by PyroWave.
 		frame.consumed.store(true, Ordering::Release);
@@ -668,6 +678,7 @@ impl<'a> PyroWaveEpoch<'a> {
 		let source = PyroWaveSource {
 			created_at: frame.created_at,
 			source_time: frame.source_time,
+			new_content: true,
 			pacing_origin,
 			buffer_index: frame.buffer_index,
 			channel_wait: received_at.saturating_duration_since(frame.created_at),
@@ -717,9 +728,11 @@ impl<'a> PyroWaveEpoch<'a> {
 			},
 			std::mem::take(&mut self.waits),
 		)?;
+		self.telemetry.rates.repeated();
 		let source = PyroWaveSource {
 			created_at: now,
 			source_time: now,
+			new_content: false,
 			pacing_origin: now,
 			buffer_index: usize::MAX,
 			channel_wait: Duration::ZERO,

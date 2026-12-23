@@ -1,4 +1,4 @@
-use crate::session::stream::video::stats::FrameStats;
+use crate::session::stream::video::stats::{ClientTelemetry, FrameStats};
 use std::sync::{
 	Arc,
 	atomic::{AtomicUsize, Ordering},
@@ -188,6 +188,7 @@ pub(in crate::session::stream::video) enum BatchObserver {
 	PyroWave {
 		stats: FrameStats,
 		stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
+		telemetry: Arc<ClientTelemetry>,
 		completion_tx: std::sync::mpsc::SyncSender<PyroWaveCompletion>,
 		epoch: u64,
 		frame_number: u32,
@@ -199,6 +200,7 @@ pub(in crate::session::stream::video) enum BatchObserver {
 	Conventional {
 		stats: FrameStats,
 		stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
+		telemetry: Arc<ClientTelemetry>,
 		idr_tx: tokio::sync::broadcast::Sender<()>,
 		packet_count: usize,
 		packetized: Instant,
@@ -214,6 +216,7 @@ impl BatchObserver {
 			Self::PyroWave {
 				mut stats,
 				stats_tx,
+				telemetry,
 				completion_tx,
 				epoch,
 				frame_number,
@@ -238,11 +241,15 @@ impl BatchObserver {
 					rate_generation,
 					send: stats.send,
 				});
+				if completion.disposition == CompletionDisposition::Submitted {
+					telemetry.rates.sent();
+				}
 				let _ = stats_tx.send(stats);
 			},
 			Self::Conventional {
 				mut stats,
 				stats_tx,
+				telemetry,
 				idr_tx,
 				packet_count,
 				packetized,
@@ -260,6 +267,9 @@ impl BatchObserver {
 					packet_count.saturating_sub(stats.packet_count + stats.failed_packet_count);
 				if completion.disposition == CompletionDisposition::Failed {
 					let _ = idr_tx.send(());
+				}
+				if completion.disposition == CompletionDisposition::Submitted {
+					telemetry.rates.sent();
 				}
 				let _ = stats_tx.send(stats);
 			},

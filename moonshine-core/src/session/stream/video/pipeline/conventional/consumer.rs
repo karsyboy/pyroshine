@@ -115,6 +115,7 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 	);
 	// Ignore any FEC report carried over from a previous pipeline or epoch.
 	fec_feedback.borrow_and_update();
+	let rtp_clock = RtpClock::new(outputs.telemetry.clock.clone());
 	PacketConsumer {
 		diagnostics: PipelineWindow::new(config.log_stats),
 		latency: LatencySummary::new(config.log_stats),
@@ -129,7 +130,7 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 		network_queue: Arc::new(QueueDepth::default()),
 		frame_number: 0,
 		sequence_number: 0,
-		rtp_clock: RtpClock::new(),
+		rtp_clock,
 		logged_padding: false,
 	}
 	.run(messages)
@@ -264,8 +265,15 @@ impl PacketConsumer {
 		} else {
 			Duration::ZERO
 		};
+		let capture_time = self
+			.outputs
+			.context
+			.capture_timing
+			.then(|| self.rtp_clock.capture_time(context.source_time));
 		self.frame_number += 1;
 		let stats = FrameStats {
+			frame_number: self.frame_number,
+			content_time: context.new_content.then_some(context.source_time),
 			channel_wait: context.channel_wait,
 			import: context.import,
 			convert: context.convert,
@@ -306,6 +314,7 @@ impl PacketConsumer {
 			frame_number: self.frame_number,
 			rtp_timestamp,
 			processing_latency: 0,
+			capture_time,
 			packet_size: self.outputs.context.packet_size,
 			fec_percentage: self.fec.percentage(),
 			minimum_fec_packets: self.fec.minimum_packets(self.outputs.context.minimum_fec_packets),
@@ -395,6 +404,7 @@ impl PacketConsumer {
 		shards.set_observer(BatchObserver::Conventional {
 			stats: stats.clone(),
 			stats_tx: self.outputs.stats.clone(),
+			telemetry: self.outputs.telemetry.clone(),
 			idr_tx: self.encoder.key_frame.clone(),
 			packet_count,
 			packetized: packetized_at,

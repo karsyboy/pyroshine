@@ -427,6 +427,11 @@ impl SessionManager {
 		self.core.admits_scope(scope).await
 	}
 
+	/// The GPU of the stream that `client` receives; `None` without one.
+	pub(crate) async fn stream_gpu(&self, client: &str) -> Option<std::path::PathBuf> {
+		self.core.stream_gpu(client).await
+	}
+
 	/// Apply the owner's stored permissions to the running session.
 	pub(crate) async fn refresh_permissions(&self, lookup: impl FnOnce(&str) -> ClientPermissions) {
 		self.core.refresh_permissions(lookup).await;

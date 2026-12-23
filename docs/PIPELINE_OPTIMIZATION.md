@@ -83,7 +83,8 @@ the sampled refresh deadline under fixed pacing; under VRR pacing the latch
 time of the newest captured buffer, or the flip time when the limiter held the
 flip (the content is then sampled at the flip). The video stream derives the
 90 kHz RTP timestamp from it relative to the client epoch (`video::rtp_clock`),
-as Sunshine and GameStream do. Timestamps are strictly increasing, never zero,
+as Sunshine and GameStream do, and shares that origin with the control stream for
+the client's [statistics overlay](CLIENT_INTEGRATION.md#statistics-overlay). Timestamps are strictly increasing, never zero,
 wrap at 32 bits, and restart near zero when a reconnecting client starts a new
 epoch; replays of the last frame (static-scene IDR, PyroWave resend) are stamped
 when they are sent. Moonlight clients use RTP only as frame PTS; loss detection

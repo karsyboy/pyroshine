@@ -50,6 +50,7 @@ fn info(
 		frame_number,
 		rtp_timestamp,
 		processing_latency,
+		capture_time: None,
 		packet_size,
 		fec_percentage,
 		minimum_fec_packets,
@@ -109,7 +110,7 @@ impl TestPacketizer {
 		let plan = FramePlan::new(frame, data.len(), Some(critical_bytes), &mut packetizer.warnings)?;
 		let encrypt = packetizer.encryption.is_enabled();
 		let mut prepared = PreparedFrame::write(plan, encrypt, &packetizer.shard_pool, sequence, |plan, writer| {
-			writer.write_slice(&plan.header);
+			writer.write_slice(plan.header.as_bytes());
 			writer.write_slice(data);
 			Ok(())
 		})?;
@@ -1248,6 +1249,110 @@ fn mapped_record_frames_find_the_critical_prefix_from_metadata() {
 					.iter()
 					.all(|&(_, percentage)| percentage == 0)
 			);
+		}
+	}
+}
+
+/// A client that negotiated capture times finds eight more bytes after the
+/// frame header. Everything counted from the frame's start moves with them:
+/// the last shard's length, the shards' record starts and the critical prefix.
+#[test]
+fn capture_times_follow_the_frame_header() {
+	let time = 0x0102_0304_0506_0708;
+	let timed = |frame: FrameInfo| FrameInfo {
+		capture_time: Some(time),
+		..frame
+	};
+	let payload = |batch: &ShardBatch| -> Vec<u8> {
+		batch.as_bytes()[..batch.data_shards() * batch.shard_size()]
+			.chunks_exact(batch.shard_size())
+			.flat_map(|shard| shard[PAYLOAD_OFFSET..].to_vec())
+			.collect()
+	};
+	let packet_size = 80;
+	let payload_size = packet_size - NV_VIDEO_PACKET_SIZE;
+	// The second length fills its shards exactly only with the time.
+	for encoded in [5, 2 * payload_size - 16, 300] {
+		let data = frame(7, encoded);
+		let mut sequence = 0;
+		let batch = packetizer()
+			.packetizer
+			.packetize(
+				&data,
+				timed(info(FrameType::Predicted, packet_size, 0, 0, 1, 9000, 12)),
+				&mut sequence,
+			)
+			.unwrap();
+		let bytes = payload(&batch);
+		assert_eq!(batch.data_shards(), (16 + encoded).div_ceil(payload_size));
+		assert_eq!((bytes[0], &bytes[1..3], bytes[3]), (1, &[12, 0][..], 1));
+		let last = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+		assert_eq!((batch.data_shards() - 1) * payload_size + last, 16 + encoded);
+		assert_eq!(bytes[8..16], time.to_le_bytes());
+		assert_eq!(bytes[16..16 + encoded], data);
+	}
+}
+
+/// The same for PyroWave records, which clients place by the marked shards.
+#[test]
+fn capture_times_move_pyrowave_records() {
+	use crate::session::stream::video::format::ChromaFormat;
+	use crate::session::stream::video::pyrowave::{MappedPyroWaveFrame, RawBitstreamPacket};
+
+	// Coarse and detail records of 12 words; block numbers from 3840x2160.
+	let coarse_blocks = (3840usize.div_ceil(32)).div_ceil(32) * (2160usize.div_ceil(32)).div_ceil(32) * 12;
+	let (mut bitstream, mut meta) = (Vec::new(), Vec::new());
+	for block in 0..coarse_blocks + 40 {
+		let words = 12u32;
+		meta.push(RawBitstreamPacket {
+			offset_u32: (bitstream.len() / 4) as u32,
+			num_words: words,
+		});
+		bitstream.extend((words << 16).to_le_bytes());
+		bitstream.extend(((block as u32) << 8).to_le_bytes());
+		bitstream.resize(bitstream.len() + (words as usize - 2) * 4, block as u8);
+	}
+	let shape = FrameShape {
+		width: 3840,
+		height: 2160,
+		chroma: ChromaFormat::Yuv420,
+		hdr: false,
+		narrow_range: false,
+	};
+	let mapped = MappedPyroWaveFrame::from_raw(shape, &meta, &bitstream, EncodeTimes::default()).unwrap();
+	let payload_size = 64;
+	for (capture_time, header) in [(None, 8), (Some(77), 16)] {
+		let mut packetizer = packetizer();
+		packetizer.set_pyrowave_dialect(Some(PyroWaveDialect::RecordFramed));
+		let (pool, mut sequence, mut warnings) = (packetizer.shard_pool(), 0, FecWarnings::default());
+		let prepared = prepare_pyrowave_mapped(
+			&mapped,
+			PyroWaveFraming {
+				dialect: Some(PyroWaveDialect::RecordFramed),
+				encrypt: false,
+			},
+			FrameInfo {
+				capture_time,
+				..info(FrameType::Key, payload_size + NV_VIDEO_PACKET_SIZE, 0, 0, 1, 9000, 0)
+			},
+			&pool,
+			&mut sequence,
+			&mut warnings,
+		)
+		.unwrap();
+		let batch = packetizer.finish_prepared(prepared).unwrap();
+		let shards: Vec<_> = batch.as_bytes().chunks_exact(batch.shard_size()).collect();
+		let first = &shards[0][PAYLOAD_OFFSET..];
+		assert_eq!(first[header..header + 8], mapped.header()[..8]);
+		if let Some(time) = capture_time {
+			assert_eq!(first[8..16], u64::to_le_bytes(time));
+		}
+		// After the header and the 8-byte sequence header, a record every 48 bytes.
+		let critical = (header + 8 + coarse_blocks * 48).div_ceil(payload_size);
+		assert_eq!(usize::from(u16::from_le_bytes([first[6], first[7]])), critical);
+		for (index, shard) in shards.iter().enumerate().skip(1) {
+			let starts_record = (index * payload_size - header - 8).is_multiple_of(48);
+			assert_eq!(shard[NV_PACKET_OFFSET + 9] & 0x80 != 0, starts_record, "shard {index}");
 		}
 	}
 }

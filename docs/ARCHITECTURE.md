@@ -89,7 +89,7 @@ flowchart LR
 | `session/stream/audio/` | PulseAudio-compatible capture server, Opus encoding, FEC, encryption and UDP; the client microphone (`microphone.rs`: receive, decrypt, Opus decode, bounded playout feed) played as a Pulse source or a Desktop Mode PipeWire source | — |
 | `session/stream/control/` | ENet control channel, peer authorization, input decoding and routing, virtual controllers, client feedback | Wayland focus |
 | `management/` | Management operations behind the web interface and the local D-Bus transports: status, pairing, clients, configuration store, telemetry, history | Session, pairing or trust decisions (it calls the owners) |
-| `gpu_sensors/` | Capture GPU sensors and per-process GPU time for telemetry and support bundles | Anything on a media path (it runs on blocking threads, once per second) |
+| `gpu_sensors/` | Capture GPU sensors and per-process GPU time for telemetry, support bundles and a client's overlay (`hardware_metrics.rs`) | Anything on a media path (it runs on blocking threads, once per second) |
 | `support/` | Redacted support bundles: collection, redaction, archive | Changing server state (it only reads) |
 | `session/status.rs` | Public session phase from manager status and control-stream ownership | Lifecycle transitions |
 

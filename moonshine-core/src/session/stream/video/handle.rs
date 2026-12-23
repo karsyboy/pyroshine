@@ -11,7 +11,7 @@ use super::transport::fec::FrameFecStatus;
 
 use super::context::VideoStreamContext;
 use super::transport::VideoPacketMessage;
-use super::{pipeline, rate};
+use super::{ClientTelemetry, FrameStats, pipeline, rate};
 
 const STOPPED: StreamError = StreamError::WorkerStopped(Worker::Video);
 
@@ -31,6 +31,9 @@ pub(crate) struct VideoStreamHandle {
 	pub(super) fec_feedback_tx: watch::Sender<FrameFecStatus>,
 	/// Totals of the client's FEC reports, for management telemetry.
 	pub(super) counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
+	/// Times and rates for the client's statistics overlay.
+	pub(super) telemetry: std::sync::Arc<ClientTelemetry>,
+	pub(super) stats: broadcast::Sender<FrameStats>,
 	pub(super) packet_tx: mpsc::Sender<VideoPacketMessage>,
 	pub(super) pause_tx: watch::Sender<u64>,
 	pub(super) reconfigure_tx: std::sync::mpsc::Sender<VideoReconfigureCommand>,
@@ -129,6 +132,16 @@ impl VideoStreamHandle {
 		&self.counters
 	}
 
+	/// Times and rates for the client's statistics overlay.
+	pub(crate) fn telemetry(&self) -> &ClientTelemetry {
+		&self.telemetry
+	}
+
+	/// Statistics of every frame from now on, once it is sent.
+	pub(crate) fn frame_stats(&self) -> broadcast::Receiver<FrameStats> {
+		self.stats.subscribe()
+	}
+
 	pub(crate) fn report_fec_status(&self, mut status: FrameFecStatus) {
 		tracing::trace!(
 			frame_index = status.frame_index,
@@ -171,6 +184,8 @@ impl VideoStreamHandle {
 			reset_tx: std::sync::mpsc::channel().0,
 			fec_feedback_tx: watch::channel(FrameFecStatus::default()).0,
 			counters: Default::default(),
+			telemetry: Default::default(),
+			stats: broadcast::channel(256).0,
 			packet_tx,
 			reconfigure_tx: std::sync::mpsc::channel().0,
 			demand: MediaDemand::new(),

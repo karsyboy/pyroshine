@@ -86,6 +86,21 @@ pub(super) fn xml_error(status_code: u16, message: &str) -> Response<Full<Bytes>
 	}
 }
 
+/// A JSON answer of a Rubylight API, whose clients read the HTTP status.
+pub(super) fn json_response(status: StatusCode, body: &impl serde::Serialize) -> Response<Full<Bytes>> {
+	let body = serde_json::to_vec(body).expect("a document of plain values");
+	Response::builder()
+		.status(status)
+		.header(header::CONTENT_TYPE, "application/json")
+		.header(header::CACHE_CONTROL, "no-store")
+		.body(Full::new(Bytes::from(body)))
+		.expect("a static head")
+}
+
+pub(super) fn json_error(status: StatusCode, message: &str) -> Response<Full<Bytes>> {
+	json_response(status, &serde_json::json!({ "error": message }))
+}
+
 pub(super) fn unauthorized(message: &str) -> Response<Full<Bytes>> {
 	Response::builder()
 		.status(StatusCode::UNAUTHORIZED)

@@ -36,9 +36,16 @@ pub enum FrameType {
 /// Bytes of the header before a frame's encoded data.
 pub(super) const VIDEO_FRAME_HEADER_SIZE: usize = 8;
 
+/// Bytes of the capture time after the video frame header, for a client that
+/// negotiated `captureTiming`.
+pub(super) const CAPTURE_TIME_SIZE: usize = 8;
+
 /// Smallest negotiable `packetSize`: the NV packet header plus the video
 /// frame header, so a frame's first shard carries its complete frame header.
 pub(crate) const MIN_VIDEO_PACKET_SIZE: usize = NV_VIDEO_PACKET_SIZE + VIDEO_FRAME_HEADER_SIZE;
+
+/// [`MIN_VIDEO_PACKET_SIZE`] with a capture time in the first shard.
+pub(crate) const MIN_TIMED_VIDEO_PACKET_SIZE: usize = MIN_VIDEO_PACKET_SIZE + CAPTURE_TIME_SIZE;
 
 /// UDP payload bytes of one shard for a negotiated `packetSize`.
 ///
@@ -52,19 +59,46 @@ pub(crate) fn wire_shard_size(packet_size: usize, encrypted: bool) -> Option<usi
 		.checked_add(prefix)
 }
 
-/// The header before a frame's encoded data. `last_payload_len` is the payload
-/// of the last data shard, and the latency is in units of 100 µs.
-pub(super) fn video_frame_header(
-	frame_type: FrameType,
-	processing_latency: u16,
-	last_payload_len: u32,
-) -> [u8; VIDEO_FRAME_HEADER_SIZE] {
-	let mut header = [0; VIDEO_FRAME_HEADER_SIZE];
-	header[0] = 0x01;
-	header[1..3].copy_from_slice(&processing_latency.to_le_bytes());
-	header[3] = frame_type as u8;
-	header[4..8].copy_from_slice(&last_payload_len.to_le_bytes());
-	header
+/// What precedes a frame's encoded data: the video frame header and, when
+/// negotiated, the capture time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FrameHeader {
+	bytes: [u8; VIDEO_FRAME_HEADER_SIZE + CAPTURE_TIME_SIZE],
+	len: usize,
+}
+
+impl FrameHeader {
+	/// Bytes of a header with or without a capture time.
+	pub(super) const fn size(capture_time: Option<u64>) -> usize {
+		match capture_time {
+			Some(_) => VIDEO_FRAME_HEADER_SIZE + CAPTURE_TIME_SIZE,
+			None => VIDEO_FRAME_HEADER_SIZE,
+		}
+	}
+
+	/// `last_payload_len` is the payload of the last data shard, and the
+	/// latency is in units of 100 µs.
+	pub(super) fn new(
+		frame_type: FrameType,
+		processing_latency: u16,
+		capture_time: Option<u64>,
+		last_payload_len: u32,
+	) -> Self {
+		let mut bytes = [0; VIDEO_FRAME_HEADER_SIZE + CAPTURE_TIME_SIZE];
+		bytes[0] = 0x01;
+		bytes[1..3].copy_from_slice(&processing_latency.to_le_bytes());
+		bytes[3] = frame_type as u8;
+		bytes[4..8].copy_from_slice(&last_payload_len.to_le_bytes());
+		bytes[8..].copy_from_slice(&capture_time.unwrap_or(0).to_le_bytes());
+		Self {
+			bytes,
+			len: Self::size(capture_time),
+		}
+	}
+
+	pub(super) fn as_bytes(&self) -> &[u8] {
+		&self.bytes[..self.len]
+	}
 }
 
 /// GameStream has two bits each for the current (bits 4–5) and last (bits 6–7)

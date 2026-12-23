@@ -69,6 +69,18 @@ impl SessionManager {
 		sender
 	}
 
+	/// The live test session negotiated its streams, captured on `render_node`.
+	pub(crate) async fn negotiated_for_test(&self, render_node: std::path::PathBuf) {
+		let mut guard = self.core.lock().await;
+		let record = &mut guard.live().expect("a live test session").record;
+		record.streams = Some(Default::default());
+		record.capture = Some(crate::session::capture::CaptureDetails {
+			render_node,
+			hdr: false,
+			desktop: None,
+		});
+	}
+
 	/// Ask the live test session to stop, as its application's exit does,
 	/// before any teardown takes it over.
 	pub(crate) async fn request_stop_for_test(&self) {

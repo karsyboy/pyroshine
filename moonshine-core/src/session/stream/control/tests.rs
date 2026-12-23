@@ -39,9 +39,9 @@ impl Rng {
 	}
 }
 
-const KNOWN_TYPES: [u16; 16] = [
+const KNOWN_TYPES: [u16; 20] = [
 	0x0001, 0x0109, 0x010b, 0x010e, 0x0200, 0x0201, 0x0204, 0x0206, 0x0302, 0x0301, 0x0307, 0x5500, 0x5501, 0x5502,
-	0x5503, 0x5530,
+	0x5503, 0x5530, 0x5510, 0x5536, 0x5537, 0x553d,
 ];
 
 /// A client may wait for the answer to a message that DESCRIBE lists, so
@@ -72,6 +72,10 @@ fn fixtures() -> Vec<Vec<u8>> {
 		plaintext_control(0x0301, &[0; 24]),
 		plaintext_control(0x5502, &[0; 24]),
 		phase_lock_report(16_666_667, 1_500_000),
+		plaintext_control(0x5510, &[1; 8]),
+		plaintext_control(0x5536, &[1, 1, 0, 0]),
+		plaintext_control(0x5537, &[1; 16]),
+		plaintext_control(0x553d, &[1, 1, 0xe8, 0x03]),
 		input_data(&key_down),
 		encode_client_control(&KEY, 9, &input_data(&key_down)),
 	]
@@ -493,6 +497,8 @@ mod enet {
 		audio_pauses: Arc<AtomicUsize>,
 		idr: tokio::sync::broadcast::Receiver<()>,
 		presence: watch::Receiver<ClientPresence>,
+		/// The video stream's clock and frame counts.
+		video: VideoStreamHandle,
 		/// Display phase lock updates forwarded to the capture clock.
 		phase_lock: Arc<Mutex<Vec<PhaseLockUpdate>>>,
 	}
@@ -599,7 +605,7 @@ mod enet {
 					authorization_rx,
 					presence: presence_tx,
 				},
-				video_handle,
+				video_handle.clone(),
 				audio_trigger,
 				hdr_rx,
 			);
@@ -616,6 +622,7 @@ mod enet {
 				audio_pauses,
 				idr: probe.idr_rx,
 				presence,
+				video: video_handle,
 				phase_lock,
 			}
 		}
@@ -692,6 +699,53 @@ mod enet {
 			})
 			.expect("control port released");
 		}
+	}
+
+	/// The statistics overlay: a client gets what it asked for, on the clock of
+	/// the frames it receives, and the next client starts without any reports.
+	#[tokio::test]
+	async fn the_overlay_is_answered_per_client() {
+		use crate::session::stream::video::transport::rtp_clock::RtpClock;
+
+		const RATES: [u8; 4] = [1, 1, 0xF4, 0x01]; // every 500 ms
+		let messages = |client: &Client, key: &[u8], message_type: u16| -> Vec<Vec<u8>> {
+			client
+				.feedback(key)
+				.into_iter()
+				.filter(|message| message.starts_with(&message_type.to_le_bytes()))
+				.map(|message| message[4..].to_vec())
+				.collect()
+		};
+		let mut server = Server::start(60);
+		let mut client = server.connect().await;
+		let probe = plaintext_control(0x5510, &7u64.to_le_bytes());
+		client.send(&KEY, &probe).await;
+		assert!(messages(&client, &KEY, 0x5511).is_empty(), "no video, no clock");
+
+		let _clock = RtpClock::new(server.video.telemetry().clock.clone());
+		client.send(&KEY, &probe).await;
+		let answers = messages(&client, &KEY, 0x5511);
+		assert_eq!(answers.len(), 1);
+		assert_eq!((answers[0].len(), &answers[0][..8]), (24, &7u64.to_le_bytes()[..]));
+
+		client.send(&KEY, &plaintext_control(0x553d, &RATES)).await;
+		server.video.telemetry().rates.captured();
+		client.pump(Duration::from_millis(600)).await;
+		let reports = messages(&client, &KEY, 0x553d);
+		assert_eq!(reports.len(), 1);
+		let captured = u32::from_le_bytes(reports[0][12..16].try_into().unwrap());
+		assert!(
+			(1_000..=2_000).contains(&captured),
+			"one frame in half a second: {captured}"
+		);
+
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
+		let mut next = server.connect().await;
+		next.send(&NEW_KEY, &ping()).await;
+		next.pump(Duration::from_millis(700)).await;
+		assert!(messages(&next, &NEW_KEY, 0x553d).is_empty(), "it asked for nothing");
+		server.assert_alive("overlay messages");
+		server.cancel().await;
 	}
 
 	/// Two-peer regression for SEC-002/BUG-001 over real loopback ENet:

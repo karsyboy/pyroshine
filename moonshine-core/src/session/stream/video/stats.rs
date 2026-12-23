@@ -1,10 +1,40 @@
 //! Per-frame statistics of the video pipeline.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::time::Instant;
+
+use super::pipeline_rates::PipelineCounters;
+use super::transport::rtp_clock::MediaClock;
+
+/// What the control stream needs to answer a client's statistics overlay. One
+/// lives as long as the video stream, across its client epochs.
+#[derive(Debug, Default)]
+pub(crate) struct ClientTelemetry {
+	pub clock: Arc<MediaClock>,
+	pub rates: PipelineCounters,
+}
+
+impl ClientTelemetry {
+	/// `source_frames` counts what the capture backend's source presents.
+	pub(crate) fn new(source_frames: Arc<AtomicU64>) -> Self {
+		Self {
+			clock: Arc::default(),
+			rates: PipelineCounters::new(source_frames),
+		}
+	}
+}
+
 /// Per-frame encoding statistics emitted by the video pipeline.
 ///
 /// Sent via `broadcast` channel, receivable through `SessionManager::bench_stats_receiver()`.
 #[derive(Clone, Debug, Default)]
 pub struct FrameStats {
+	/// The frame's number in the client's epoch, as its packets carry it.
+	pub frame_number: u32,
+	/// When the content became current (`ExportedFrame::source_time`); `None`
+	/// for a replay, which has no new content.
+	pub content_time: Option<Instant>,
 	/// Time the frame spent waiting in the compositor's output channel.
 	pub channel_wait: std::time::Duration,
 	/// Time spent importing the DMA-BUF into Vulkan.

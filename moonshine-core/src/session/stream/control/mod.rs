@@ -29,6 +29,7 @@ mod peers;
 mod browser;
 mod cipher;
 mod connection;
+pub(crate) mod overlay;
 mod presence;
 mod protocol;
 

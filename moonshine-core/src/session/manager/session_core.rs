@@ -122,6 +122,15 @@ impl<B: SessionBackend> SessionCore<B> {
 		self.lock().await.admits_scope(scope)
 	}
 
+	/// The GPU of the stream that `client` negotiated in its own session.
+	pub(crate) async fn stream_gpu(&self, client: &str) -> Option<std::path::PathBuf> {
+		let mut guard = self.lock().await;
+		let record = &guard.live()?.record;
+		let streams = record.owner.as_deref() == Some(client) && record.streams.is_some();
+		let capture = record.capture.as_ref().filter(|_| streams)?;
+		Some(capture.render_node.clone())
+	}
+
 	/// Apply the owner's current permissions to the running session. `lookup`
 	/// reads them while the manager is locked, so of two concurrent refreshes
 	/// the later one always sees the newest stored permissions.

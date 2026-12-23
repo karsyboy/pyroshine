@@ -934,7 +934,10 @@ impl Inner {
 			}
 			self.status.received += 1;
 			let pts = match inspection {
-				Ok(Some(pts)) => pts,
+				Ok(Some(pts)) => {
+					self.sender.note_source_frame();
+					pts
+				},
 				Ok(None) => {
 					// A cursor-only or empty update cannot replace the last
 					// usable picture or consume its capture credit.

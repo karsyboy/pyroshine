@@ -80,6 +80,8 @@ pub(crate) struct CaptureSender {
 	overlay_caps: Arc<AtomicU8>,
 	/// See [`CaptureReceiver::set_delivering`].
 	delivering: Arc<AtomicBool>,
+	/// See [`Self::note_source_frame`].
+	source_frames: Arc<AtomicU64>,
 	tx: mpsc::SyncSender<ExportedFrame>,
 	demand_source: Option<PingSource>,
 	state: Arc<AtomicU64>,
@@ -89,6 +91,7 @@ pub(crate) struct CaptureReceiver {
 	/// Whether the active consumer composites `ExportedFrame::overlay`.
 	overlay_caps: Arc<AtomicU8>,
 	delivering: Arc<AtomicBool>,
+	source_frames: Arc<AtomicU64>,
 	rx: mpsc::Receiver<ExportedFrame>,
 	demand: Option<Ping>,
 	state: Arc<AtomicU64>,
@@ -106,6 +109,7 @@ pub(crate) fn capture_channel() -> (CaptureSender, CaptureReceiver) {
 	let overlay_caps = Arc::new(AtomicU8::new(0));
 	// Until a consumer says otherwise, frames are wanted.
 	let delivering = Arc::new(AtomicBool::new(true));
+	let source_frames = Arc::new(AtomicU64::new(0));
 	let (demand, demand_source) = match make_ping() {
 		Ok((ping, source)) => (Some(ping), Some(source)),
 		Err(error) => {
@@ -118,6 +122,7 @@ pub(crate) fn capture_channel() -> (CaptureSender, CaptureReceiver) {
 			context: context.clone(),
 			overlay_caps: overlay_caps.clone(),
 			delivering: delivering.clone(),
+			source_frames: source_frames.clone(),
 			tx,
 			demand_source,
 			state: state.clone(),
@@ -126,6 +131,7 @@ pub(crate) fn capture_channel() -> (CaptureSender, CaptureReceiver) {
 			context,
 			overlay_caps,
 			delivering,
+			source_frames,
 			rx,
 			state,
 			demand,
@@ -140,6 +146,7 @@ impl CaptureSender {
 			context: self.context.clone(),
 			overlay_caps: self.overlay_caps.clone(),
 			delivering: self.delivering.clone(),
+			source_frames: self.source_frames.clone(),
 			tx: self.tx.clone(),
 			demand_source: None,
 			state: self.state.clone(),
@@ -194,6 +201,10 @@ impl CaptureSender {
 	pub(crate) fn delivering(&self) -> bool {
 		self.delivering.load(Ordering::Acquire)
 	}
+	/// The application or desktop presented a frame, captured or not.
+	pub(crate) fn note_source_frame(&self) {
+		self.source_frames.fetch_add(1, Ordering::Relaxed);
+	}
 	pub(crate) fn occupied(&self) -> bool {
 		self.state.load(Ordering::Acquire) & STATE_MASK == OCCUPIED
 	}
@@ -231,6 +242,10 @@ impl CaptureReceiver {
 	/// application down (`[compositor] detached_frame_rate`).
 	pub(crate) fn set_delivering(&self, delivering: bool) {
 		self.delivering.store(delivering, Ordering::Release);
+	}
+	/// Frames the application or desktop presented since the capture started.
+	pub(crate) fn source_frames(&self) -> Arc<AtomicU64> {
+		self.source_frames.clone()
 	}
 	/// Declare which frame overlay layers this consumer composites.
 	pub(crate) fn set_overlay_caps(&self, caps: OverlayCaps) {

@@ -20,7 +20,7 @@ use self::plan::FramePlan;
 pub(crate) use self::plan::{FecWarnings, FrameInfo, MAX_SHARDS};
 pub(crate) use self::pyrowave::{PyroWaveFraming, prepare_pyrowave_mapped};
 pub(in crate::session::stream::video) use self::wire::ENC_PREFIX_SIZE;
-pub(crate) use self::wire::{FrameType, MIN_VIDEO_PACKET_SIZE, wire_shard_size};
+pub(crate) use self::wire::{FrameType, MIN_TIMED_VIDEO_PACKET_SIZE, MIN_VIDEO_PACKET_SIZE, wire_shard_size};
 use self::wire::{NV_PACKET_OFFSET, NV_VIDEO_PACKET_SIZE, PAYLOAD_OFFSET, fec_info_base, multi_fec_blocks};
 use self::writer::ShardPayloadWriter;
 use crate::session::SessionKeysReceiver;
@@ -134,7 +134,7 @@ impl Packetizer {
 		let plan = FramePlan::new(frame, encoded_data.len(), None, &mut self.warnings)?;
 		let encrypt = self.encryption.is_enabled();
 		let prepared = PreparedFrame::write(plan, encrypt, &self.shard_pool, sequence_number, |plan, writer| {
-			writer.write_slice(&plan.header);
+			writer.write_slice(plan.header.as_bytes());
 			writer.write_slice(encoded_data);
 			Ok(())
 		})?;
