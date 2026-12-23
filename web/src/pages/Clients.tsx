@@ -23,9 +23,11 @@ import EditOutlined from "@mui/icons-material/EditOutlined";
 import TuneOutlined from "@mui/icons-material/TuneOutlined";
 import Fingerprint from "@mui/icons-material/Fingerprint";
 import Devices from "@mui/icons-material/Devices";
+import QrCode2 from "@mui/icons-material/QrCode2";
 import PhonelinkLock from "@mui/icons-material/PhonelinkLock";
+import { encode } from "uqr";
 import { api, errorKind, errorMessage } from "../api/client";
-import type { ClientPermissions, PairedClient, PendingPairing } from "../api/types";
+import type { ClientPermissions, PairedClient, PairingLink, PendingPairing } from "../api/types";
 import { ConfirmDialog, PageHeader } from "../components/common";
 import { useDaemon, useNow } from "../state/daemon";
 import { fingerprint, relative } from "../util/format";
@@ -87,7 +89,7 @@ function PendingCard({ request, deadline, focused }: { request: PendingPairing; 
           <Stack sx={{ gap: 1, flex: 1, minWidth: 0 }}>
             <Stack direction="row" sx={{ alignItems: "center", gap: 1 }}>
               <PhonelinkLock color="primary" />
-              <Typography variant="h6">Pairing request from {request.requester}</Typography>
+              <Typography variant="h6">Pairing request from {request.name ?? request.requester}</Typography>
             </Stack>
             <Stack direction="row" sx={{ alignItems: "center", gap: 1, color: "text.secondary" }}>
               <Fingerprint fontSize="small" />
@@ -98,11 +100,12 @@ function PendingCard({ request, deadline, focused }: { request: PendingPairing; 
               </Tooltip>
             </Stack>
             <Typography variant="body2" color="text.secondary">
-              Client ID {request.client_id} · received {relative(request.received_at_ms, now)}
+              {request.name && `${request.requester} · `}Client ID {request.client_id} · received{" "}
+              {relative(request.received_at_ms, now)}
             </Typography>
             <Typography variant="body2" color="text.secondary">
-              Moonlight does not send a device name. Check the requester address before approving, and only enter a PIN
-              that a client you are pairing right now shows.
+              {request.name ? "Any device can use any name." : "Moonlight does not send a device name."} Check the address
+              before approving, and only enter a PIN that a client you are pairing right now shows.
             </Typography>
           </Stack>
 
@@ -130,7 +133,7 @@ function PendingCard({ request, deadline, focused }: { request: PendingPairing; 
                   label="Name this client (optional)"
                   value={label}
                   onChange={(event) => setLabel(event.target.value.slice(0, 64))}
-                  placeholder="Living room TV"
+                  placeholder={request.name ?? "Living room TV"}
                 />
                 <Stack direction="row" sx={{ gap: 1 }}>
                   <Button variant="contained" startIcon={<Check />} disabled={!pinValid || busy} onClick={() => void approve()} sx={{ flex: 1 }}>
@@ -153,7 +156,8 @@ function PendingCard({ request, deadline, focused }: { request: PendingPairing; 
   );
 }
 
-const PERMISSIONS: { key: keyof ClientPermissions; label: string; help: string }[] = [
+/// `extra` ones are off for a new client.
+const PERMISSIONS: { key: keyof ClientPermissions; label: string; help: string; extra?: true }[] = [
   { key: "launch", label: "Start applications", help: "It can always return to its own running session." },
   {
     key: "other_sessions",
@@ -168,6 +172,13 @@ const PERMISSIONS: { key: keyof ClientPermissions; label: string; help: string }
     key: "power",
     label: "Sleep, restart and shut down",
     help: "While nothing is running. Needs a one-time setup on this PC, see the Tips guide.",
+    extra: true,
+  },
+  {
+    key: "approve_devices",
+    label: "Approve new devices",
+    help: "Let another device pair by entering the PIN it shows.",
+    extra: true,
   },
 ];
 
@@ -218,7 +229,7 @@ function ClientRow({ client }: { client: PairedClient }) {
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [expanded, setExpanded] = useState(false);
-  const limited = PERMISSIONS.filter(({ key }) => !client.permissions[key]).length;
+  const limited = PERMISSIONS.filter(({ key, extra }) => !extra && !client.permissions[key]).length;
   const streaming = daemon.session?.phase !== "idle" && daemon.session?.phase !== undefined;
 
   const rename = async () => {
@@ -329,6 +340,114 @@ function ClientRow({ client }: { client: PairedClient }) {
   );
 }
 
+/// `text` as a QR code, dark on light in every theme so that cameras read it.
+export function QrCode({ text }: { text: string }) {
+  const { data, size } = encode(text, { border: 4 });
+  const path = data.flatMap((row, y) => row.map((dark, x) => (dark ? `M${x} ${y}h1v1h-1z` : ""))).join("");
+  return (
+    <svg viewBox={`0 0 ${size} ${size}`} width={240} height={240} role="img" aria-label="Pairing code" shapeRendering="crispEdges">
+      <rect width={size} height={size} rx={2} fill="#fff" />
+      <path d={path} fill="#000" />
+    </svg>
+  );
+}
+
+/// Pairs Nightjar without a PIN: a code to scan, or the same link to open.
+function PairingLinkCard({ clients }: { clients: PairedClient[] }) {
+  const daemon = useDaemon();
+  const [shown, setShown] = useState<{ link: PairingLink; until: number; before: Set<string> } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const now = useNow();
+  const remaining = shown ? shown.until - now : 0;
+  const joined = shown && clients.find((client) => !shown.before.has(client.fingerprint));
+
+  useEffect(() => {
+    if (!joined) return;
+    daemon.notify("success", `${joined.label ?? "The new client"} is paired.`);
+    setShown(null);
+  }, [joined?.fingerprint]);
+
+  const create = async () => {
+    setBusy(true);
+    setCopied(false);
+    try {
+      const link = await api.createPairingLink();
+      setShown({ link, until: Date.now() + link.expires_in_ms, before: new Set(clients.map((client) => client.fingerprint)) });
+    } catch (e) {
+      daemon.notify("error", errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const withdraw = async () => {
+    setShown(null);
+    try {
+      await api.withdrawPairingLink();
+    } catch (e) {
+      daemon.notify("error", errorMessage(e));
+    }
+  };
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(shown?.link.link ?? "");
+      setCopied(true);
+    } catch {
+      daemon.notify("warning", "The browser did not allow copying. Select the link and copy it.");
+    }
+  };
+
+  return (
+    <Card>
+      <CardContent sx={{ p: 3 }}>
+        {shown && remaining > 0 ? (
+          <Stack direction={{ xs: "column", sm: "row" }} sx={{ gap: 3, alignItems: { sm: "center" } }}>
+            <QrCode text={shown.link.link} />
+            <Stack sx={{ gap: 1.5, flex: 1, minWidth: 0 }}>
+              <Typography variant="h6">Scan this code in Nightjar</Typography>
+              <Typography variant="body2" color="text.secondary">
+                On a phone or tablet: Add PC, then Scan QR code. On a computer, paste the link in Add PC. The device must
+                reach this PC at {shown.link.address}.
+              </Typography>
+              <TextField
+                size="small"
+                label="Pairing link"
+                value={shown.link.link}
+                onFocus={(event) => event.target.select()}
+                slotProps={{ input: { readOnly: true } }}
+              />
+              <Stack direction="row" sx={{ gap: 1, flexWrap: "wrap" }}>
+                <Button variant="contained" onClick={() => void copy()}>
+                  {copied ? "Copied" : "Copy link"}
+                </Button>
+                <Button color="inherit" onClick={() => void withdraw()}>
+                  Cancel
+                </Button>
+              </Stack>
+              <Typography variant="caption" color="text.secondary">
+                Works once, for another {Math.floor(remaining / 60000)}:
+                {String(Math.floor((remaining % 60000) / 1000)).padStart(2, "0")}. Whoever has it can pair.
+              </Typography>
+            </Stack>
+          </Stack>
+        ) : (
+          <Stack direction={{ xs: "column", sm: "row" }} sx={{ gap: 2, alignItems: { sm: "center" } }}>
+            <Box sx={{ flex: 1 }}>
+              <Typography sx={{ mb: 0.5 }}>{shown ? "The pairing code expired." : "Pair without a PIN"}</Typography>
+              <Typography variant="body2" color="text.secondary">
+                Show a code that Nightjar scans, or a link to open on the device. Moonlight needs the PIN.
+              </Typography>
+            </Box>
+            <Button variant="outlined" startIcon={<QrCode2 />} disabled={busy} onClick={() => void create()}>
+              Show code
+            </Button>
+          </Stack>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 export function ClientsPage({ request }: { request: string | null }) {
   const daemon = useDaemon();
   const requests = daemon.pairing?.requests ?? [];
@@ -379,6 +498,7 @@ export function ClientsPage({ request }: { request: string | null }) {
             />
           ))
         )}
+        {daemon.pairing?.enabled && daemon.clients && <PairingLinkCard clients={clients} />}
       </Stack>
 
       <Stack direction="row" sx={{ alignItems: "baseline", gap: 1, mb: 1.5 }}>

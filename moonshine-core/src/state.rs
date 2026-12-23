@@ -38,6 +38,14 @@ fn permission_fields(permissions: ClientPermissions) -> Result<PermissionOverrid
 		.collect())
 }
 
+/// The ones that differ from the defaults.
+fn changed_permissions(permissions: ClientPermissions) -> Result<PermissionOverrides, StateError> {
+	let defaults = permission_fields(ClientPermissions::default())?;
+	let mut changed = permission_fields(permissions)?;
+	changed.retain(|name, allowed| defaults.get(name) != Some(allowed));
+	Ok(changed)
+}
+
 fn resolve_permissions(overrides: Option<&PermissionOverrides>) -> Result<ClientPermissions, StateError> {
 	let Some(overrides) = overrides else {
 		return Ok(ClientPermissions::default());
@@ -316,14 +324,27 @@ impl PersistentState {
 		self.pair_with_label(id, fingerprint, None)
 	}
 
-	/// Trust `fingerprint` for `id`, recording when it was paired and, if
-	/// given, the operator's name for it (an existing name is kept otherwise).
+	#[cfg(test)]
 	pub(crate) fn pair_with_label(
 		&self,
 		id: String,
 		fingerprint: String,
 		label: Option<String>,
 	) -> Result<bool, StateError> {
+		self.pair_with(id, fingerprint, label, None)
+	}
+
+	/// Trust `fingerprint` for `id`, recording when it was paired and, if
+	/// given, its name (an existing name is kept otherwise). `permissions` are
+	/// for a certificate that was not paired before.
+	pub(crate) fn pair_with(
+		&self,
+		id: String,
+		fingerprint: String,
+		label: Option<String>,
+		permissions: Option<ClientPermissions>,
+	) -> Result<bool, StateError> {
+		let overrides = permissions.map(changed_permissions).transpose()?;
 		let paired_at = std::time::SystemTime::now()
 			.duration_since(std::time::UNIX_EPOCH)
 			.map(|elapsed| elapsed.as_secs())
@@ -332,6 +353,9 @@ impl PersistentState {
 			let client_added = data.clients.insert(id.clone());
 			let cert_added = data.paired_certs.insert(fingerprint.clone());
 			let association_added = data.client_certs.entry(id).or_default().insert(fingerprint.clone());
+			if let Some(overrides) = overrides.filter(|overrides| cert_added && !overrides.is_empty()) {
+				data.client_permissions.insert(fingerprint.clone(), overrides);
+			}
 			let metadata = data.client_metadata.entry(fingerprint).or_default();
 			metadata.paired_at = paired_at.or(metadata.paired_at);
 			if label.is_some() {

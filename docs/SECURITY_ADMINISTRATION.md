@@ -10,7 +10,8 @@ Approve only pairings you initiated. Check the requester address and, when you
 can compare it, the certificate fingerprint. A remote client cannot approve
 itself. Keep streaming on a trusted LAN/VPN.
 
-The GameStream listeners offer no approval route: the former host-local
+On the streaming ports, only a paired client with [that
+permission](#pairing-without-the-operators-pin) can approve: the former host-local
 `/pin` page answers 410, because any local user or process could use it.
 
 ## Stream encryption
@@ -144,10 +145,25 @@ before exposing the server.
 per certificate fingerprint. It is display-only and never consulted for trust;
 versions without it ignore the table. Revocation removes a certificate's entry.
 
+## Pairing without the operator's PIN
+
+**Pairing links** (**Clients → Show code**) carry the host's certificate
+fingerprint and a random 16-digit PIN and 128-bit passphrase. The client proves
+that it has them without sending them. A link works once, for three minutes, and
+stops after three wrong proofs; a new one replaces it. Only the signed-in operator
+can make one. Treat it like a password until it is used.
+
+**Another client's approval** needs the `approve_devices` permission, checked again
+when the new client finishes. The new client gets no permission that its approver
+lacks, and neither `power` nor `approve_devices`. A wrong PIN blocks approvals for
+the same address (an IPv6 /64 counts as one) for 30 seconds, and the third within
+five minutes for the rest of that time; the operator can still approve. The name a
+new client shows is its own choice, so compare the address.
+
 ## Client permissions
 
-Every paired client may do everything except turn the PC off until the operator
-changes it, in the web interface under **Clients → Permissions**. A change is saved at once and
+Every paired client may do everything except turn the PC off and approve other
+clients until the operator changes it, in the web interface under **Clients → Permissions**. A change is saved at once and
 applies to a running stream: input the client still holds is released.
 
 | Permission | Name in `state.toml` | Without it |
@@ -159,6 +175,7 @@ applies to a running stream: input the client still holds is released.
 | Controllers | `controllers` | Controllers do not appear. After allowing them, reconnect the stream or the controller. |
 | Microphone | `microphone` | Its audio is dropped. |
 | Sleep, restart and shut down | `power` (off by default) | Its requests are refused. Allowing it also takes a [one-time setup](TIPS.md#turn-the-pc-off-from-a-device). |
+| Approve new devices | `approve_devices` (off by default) | It neither sees nor answers pairing requests. |
 
 A session belongs to the certificate that launched or last resumed it, whatever
 address the client uses. A session started in the web interface belongs to no

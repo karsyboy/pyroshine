@@ -160,16 +160,16 @@ fn shown_token(client_manager: &ClientManager, unique_id: &str) -> String {
 }
 
 /// Moonlight's side of the pairing protocol.
-struct PairingClient {
+pub(super) struct PairingClient {
 	unique_id: String,
 	cert_pem: String,
 	key_pem: String,
-	salt: [u8; 16],
+	pub(super) salt: [u8; 16],
 	pin: String,
 }
 
 impl PairingClient {
-	fn new(unique_id: &str, pin: &str) -> Self {
+	pub(super) fn new(unique_id: &str, pin: &str) -> Self {
 		let (cert_pem, key_pem) = crate::tls::create_certificate().unwrap();
 		Self::with_identity(unique_id, pin, cert_pem, key_pem)
 	}
@@ -193,15 +193,24 @@ impl PairingClient {
 		}
 	}
 
-	fn fingerprint(&self) -> String {
+	pub(super) fn fingerprint(&self) -> String {
 		let (_, pem) = x509_parser::pem::parse_x509_pem(self.cert_pem.as_bytes()).unwrap();
 		hex::encode(Sha256::digest(&pem.contents))
 	}
 
 	/// Step 1, which blocks until the operator approves.
-	fn request_server_cert(&self, server: &Webserver) -> tokio::task::JoinHandle<(u16, String)> {
+	pub(super) fn request_server_cert(&self, server: &Webserver) -> tokio::task::JoinHandle<(u16, String)> {
+		self.request_server_cert_with(server, "")
+	}
+
+	/// With more parameters, each after a `&`.
+	pub(super) fn request_server_cert_with(
+		&self,
+		server: &Webserver,
+		more: &str,
+	) -> tokio::task::JoinHandle<(u16, String)> {
 		let path = format!(
-			"/pair?uniqueid={}&devicename=roth&updateState=1&phrase=getservercert&salt={}&clientcert={}",
+			"/pair?uniqueid={}&devicename=roth&updateState=1&phrase=getservercert&salt={}&clientcert={}{more}",
 			self.unique_id,
 			hex::encode(self.salt),
 			hex::encode(&self.cert_pem)
@@ -210,7 +219,7 @@ impl PairingClient {
 		tokio::spawn(async move { http(&server, REMOTE, get(&path, "192.168.1.10:47989")).await })
 	}
 
-	async fn wait_pending(&self, client_manager: &ClientManager) {
+	pub(super) async fn wait_pending(&self, client_manager: &ClientManager) {
 		let deadline = Instant::now() + Duration::from_secs(5);
 		while client_manager.pending_approval(&self.unique_id).is_none() {
 			assert!(Instant::now() < deadline, "pairing request was not registered");
@@ -220,7 +229,7 @@ impl PairingClient {
 
 	/// Steps 2–5 over HTTP from the client's address. Returns whether the
 	/// server accepted the final pairing secret.
-	async fn complete(&self, server: &Webserver) -> bool {
+	pub(super) async fn complete(&self, server: &Webserver) -> bool {
 		let key = create_key(&self.salt, &self.pin).unwrap();
 		let pair = |query: String| {
 			let request = get(

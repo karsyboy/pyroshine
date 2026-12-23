@@ -179,8 +179,17 @@ export interface HealthReport {
   rechecked?: boolean;
 }
 
+/// Lets one client pair without a PIN, until it is used or expires.
+export interface PairingLink {
+  link: string;
+  address: string;
+  expires_in_ms: number;
+}
+
 export interface PendingPairing {
   client_id: string;
+  /** What the client calls itself. Moonlight sends none. */
+  name: string | null;
   request: string;
   requester: string;
   fingerprint: string | null;
@@ -212,6 +221,8 @@ export interface ClientPermissions {
   microphone: boolean;
   /** Make the PC sleep, hibernate, restart or shut down. */
   power: boolean;
+  /** Let new clients pair, with the PIN they show. */
+  approve_devices: boolean;
 }
 
 export interface PairedClient {

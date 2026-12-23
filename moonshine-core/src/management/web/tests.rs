@@ -34,7 +34,12 @@ async fn start() -> Server {
 	std::fs::write(&config_path, CONFIG).unwrap();
 	let shutdown = async_shutdown::ShutdownManager::new();
 	let sessions = SessionManager::for_test(shutdown.clone());
-	let clients = ClientManager::isolated(directory.path().join("state.toml"));
+	let certificate = rcgen::generate_simple_self_signed(vec!["host".into()])
+		.unwrap()
+		.cert
+		.pem();
+	let clients =
+		ClientManager::isolated_with_identity(directory.path().join("state.toml"), certificate, String::new());
 	clients.ensure_cleanup(shutdown.clone());
 	let mut config = Config::default();
 	config.webserver.enable_pairing = true;
@@ -369,7 +374,7 @@ async fn changes_need_this_origin_and_the_session_csrf_token() {
 	// Permissions follow the same rules, and a request must name each one.
 	let mut permissions = json!({
 		"launch": true, "other_sessions": false, "keyboard": true,
-		"pointer": true, "controllers": true, "microphone": true, "power": true,
+		"pointer": true, "controllers": true, "microphone": true, "power": true, "approve_devices": false,
 	});
 	let change =
 		|permissions: &serde_json::Value| json!({ "fingerprint": "00".repeat(32), "permissions": permissions });
@@ -542,6 +547,29 @@ async fn sign_out_and_password_changes_end_sessions() {
 }
 
 #[tokio::test]
+async fn a_pairing_link_is_made_only_for_the_operator() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	let path = "/api/v1/pairing/link";
+	assert_eq!(browser.send("POST", path, &[], Some("{}")).await.status, 401);
+	browser.sign_in(&server).await;
+	assert_eq!(browser.send("POST", path, &[], Some("{}")).await.status, 403);
+	assert_eq!(browser.get(path).await.status, 405);
+	let made = browser.post(path, json!({})).await;
+	assert_eq!(made.status, 200, "{}", made.body);
+	let made = made.json();
+	let link = made["link"].as_str().unwrap();
+	assert!(
+		link.starts_with("rubylight://pair?v=1&host=") && !link.contains('+'),
+		"{link}"
+	);
+	for part in ["&port=", "&otp=", "&pass=", "&id=", "&fp=", "&name="] {
+		assert!(link.contains(part), "{link}");
+	}
+	assert_eq!(made["expires_in_ms"], 180_000);
+}
+
+#[tokio::test]
 async fn pairing_is_approved_for_exactly_the_shown_request() {
 	let server = start().await;
 	let mut browser = Browser::new(&server);
@@ -562,7 +590,9 @@ async fn pairing_is_approved_for_exactly_the_shown_request() {
 			requester: "192.168.1.50".parse().unwrap(),
 			received_at: SystemTime::now(),
 			approval_deadline: tokio::time::Instant::now() + Duration::from_secs(300),
+			name: None,
 			label: None,
+			approver: None,
 			key: None,
 			server_secret: None,
 			server_challenge: None,

@@ -112,6 +112,7 @@ fn display_address(address: IpAddr) -> String {
 fn pending_pairing(pending: crate::clients::PendingApproval) -> PendingPairing {
 	PendingPairing {
 		client_id: pending.client_id,
+		name: pending.name,
 		request: pending.approval,
 		requester: display_address(pending.requester),
 		fingerprint: pending.fingerprint,

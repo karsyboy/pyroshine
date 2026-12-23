@@ -178,6 +178,8 @@ export const http: Backend = {
   approvePairing: (clientId, requestToken, pin, label) =>
     request("POST", "pairing/approve", { client_id: clientId, request: requestToken, pin, label }),
   rejectPairing: (clientId, requestToken) => request("POST", "pairing/reject", { client_id: clientId, request: requestToken }),
+  createPairingLink: () => request("POST", "pairing/link", {}),
+  withdrawPairingLink: () => request("DELETE", "pairing/link"),
   renameClient: (fingerprint, label) => request("POST", "clients/rename", { fingerprint, label }),
   setClientPermissions: (fingerprint, permissions) => request("POST", "clients/permissions", { fingerprint, permissions }),
   revokeClient: (fingerprint) => request("POST", "clients/revoke", { fingerprint }),

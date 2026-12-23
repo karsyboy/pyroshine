@@ -130,6 +130,11 @@ fn paired_xml_response(inner: impl std::fmt::Display) -> Response<Full<Bytes>> {
 	response
 }
 
+/// How a client is told no without an error.
+fn declined() -> Response<Full<Bytes>> {
+	super::responses::xml_document("<root status_code=\"200\"><paired>0</paired></root>".into())
+}
+
 /// What pairing needs from the server.
 pub(super) struct Pairing<'a> {
 	pub local_address: Option<SocketAddr>,
@@ -206,6 +211,21 @@ impl Pairing<'_> {
 				"Failed to parse salt value, expected exactly 16 values but got {e:?}"
 			))
 		})?;
+		// Moonlight's constant names no device.
+		let name = params
+			.remove("devicename")
+			.filter(|name| name != "roth")
+			.and_then(|name| crate::clients::normalize_client_label(&name).ok().flatten());
+		let invited = match params.remove("otpauth") {
+			Some(proof) => match self.clients.redeem_invitation(&salt, &proof) {
+				Some(pin) => Some(pin),
+				None => {
+					tracing::warn!(requester = %self.peer_address, "Refused a pairing link that is wrong, used or expired");
+					return Ok(declined());
+				},
+			},
+			None => None,
+		};
 		const NOT_STARTED: &str = "Failed to start pairing client";
 		let approval = new_approval_token().map_err(step_failed(NOT_STARTED))?;
 
@@ -228,7 +248,9 @@ impl Pairing<'_> {
 				requester: self.peer_address.ip(),
 				received_at: SystemTime::now(),
 				approval_deadline: Instant::now() + self.approval_timeout,
+				name,
 				label: None,
+				approver: None,
 				key: None,
 				server_secret: None,
 				server_challenge: None,
@@ -241,7 +263,12 @@ impl Pairing<'_> {
 			approval: &approval,
 			approved: false,
 		};
-		if self.local_address.is_some() {
+		if let Some(pin) = invited {
+			self.clients
+				.register_pin_with_label(&id, &pin, &approval, None)
+				.map_err(step_failed(NOT_STARTED))?;
+			tracing::info!(requester = %self.peer_address, "Pairing a client that has the pairing link");
+		} else if self.local_address.is_some() {
 			self.tell_operator();
 		}
 

@@ -14,6 +14,7 @@
 //! | `GET auth/sessions`, `DELETE auth/sessions/{id}` | Signed-in browsers; sign one out |
 //! | `GET overview` | Server, session, pairing, clients and statistics at once |
 //! | `GET server`, `POST server/restart`, `GET session`, `POST session/end` | |
+//! | `POST pairing/link`, `DELETE pairing/link` | A link that lets one client pair without a PIN |
 //! | `GET pairing`, `POST pairing/approve`, `POST pairing/reject` | Exact request token required |
 //! | `GET clients`, `POST clients/rename`, `POST clients/revoke` | |
 //! | `GET config`, `POST config/validate`, `PUT config` | `PUT` needs the revision it edits |
@@ -324,6 +325,14 @@ impl SignedIn<'_> {
 			(&Method::GET, "pairing") => Ok(json(&management.op_pairing())),
 			(&Method::POST, "pairing/approve") => self.approve_pairing(request).await,
 			(&Method::POST, "pairing/reject") => self.reject_pairing(request).await,
+			(&Method::POST, "pairing/link") => {
+				audit!(self, "create_pairing_link");
+				Ok(json(&management.op_create_pairing_link(&self.actor)?))
+			},
+			(&Method::DELETE, "pairing/link") => {
+				management.op_withdraw_pairing_link();
+				Ok(no_content())
+			},
 			(&Method::GET, "clients") => Ok(json(&management.op_clients()?)),
 			(&Method::POST, "clients/rename") => self.rename_client(request).await,
 			(&Method::POST, "clients/permissions") => self.set_client_permissions(request).await,
@@ -570,8 +579,10 @@ fn is_known(route: &str) -> bool {
 		"session/end",
 		"pairing",
 		"pairing/approve",
+		"pairing/link",
 		"pairing/reject",
 		"clients",
+		"clients/permissions",
 		"clients/rename",
 		"clients/revoke",
 		"config",

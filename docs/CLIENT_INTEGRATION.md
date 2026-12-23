@@ -35,7 +35,8 @@ refusals have status 403 and a message to show:
 
 A refusal changes nothing and does not consume the request's `rikey`.
 `/serverinfo` does not list permissions: Nightjar takes the presence of
-`Permission` as support for one-time PIN pairing, which Pyroshine does not have.
+`Permission` as support for typing a one-time PIN, and Pyroshine has only
+[pairing links](#pairing).
 
 ## Resuming when nothing runs
 
@@ -243,11 +244,13 @@ still gets the pointer's state.
 | `POST session/end` | "The game keeps running": the same in Game Mode, whose game lives in the session. In Desktop Mode it ends the session, and the desktop's applications go on. |
 | `POST session/close-game` | Ends the session and its game, like `/cancel` |
 | `GET` or `POST session/suspend`, `POST session/resume` | [Pauses](#pausing-the-game) the game. Nightjar on Android uses only these. |
+| `GET pairing/requests`, `POST pairing/approve`, `pairing/deny` | [Lets another device in](#pairing) |
 | `GET power`, `POST power/restart`, `power/shutdown`, `power/hibernate` | [Turns the PC off](#turning-the-pc-off) |
 
 Features: `library`, `session`, `session.close_game`, `session.continue_here`,
 `session.quick_suspend`, and
-`power.restart`, `power.shutdown` and `power.hibernate` when logind allows them.
+`power.restart`, `power.shutdown` and `power.hibernate` when logind allows them, and
+`pairing.approve` while pairing is on.
 `host_control` stands for the permission to use other devices' sessions.
 
 These rules follow from how Nightjar reads the answers:
@@ -267,6 +270,22 @@ These rules follow from how Nightjar reads the answers:
   it does not say: `0` would mean never. Only collections change the `revision`.
 - A client whose stream was ended is sent a termination first. Otherwise it takes that
   for a lost connection and reconnects.
+
+### Pairing
+
+- **Link.** The web interface shows `rubylight://pair?v=1&host=&port=&otp=&pass=&id=&fp=&name=`
+  as a QR code. The client pairs as usual and adds `otpauth` to the first request: the
+  SHA-256, in hex, of the PIN, its salt in uppercase hex and the passphrase. A link that
+  is wrong, used or expired is answered with `<paired>0</paired>` at once.
+- **Approval.** `pairing/approve` takes `{"id", "pin"}` with the four digits of the new
+  device and answers within ten seconds: its name, or `wrong_pin`, `pairing_unconfirmed`,
+  `pairing_cooldown`, `pairing_ended` or `not_found`. `pairing_approve` in the
+  permissions says whether the client may.
+- `devicename` in `/pair` is shown to whoever approves and becomes the client's name
+  unless the operator gives another. Moonlight's constant `roth` is ignored.
+
+[Security administration](SECURITY_ADMINISTRATION.md#pairing-without-the-operators-pin)
+has the limits.
 
 ### Continuing on another device
 
