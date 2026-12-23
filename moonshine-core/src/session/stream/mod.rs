@@ -46,6 +46,10 @@ pub struct StreamConfig {
 	/// does. Game Mode only.
 	pub pause_after_disconnect_secs: u64,
 
+	/// Seconds after the client left until the session and its application are
+	/// ended; 0 never does. Game Mode only.
+	pub close_after_disconnect_secs: u64,
+
 	/// Let a client cover the stream until the application's window is in front.
 	/// Game Mode only.
 	pub launch_curtain: bool,
@@ -62,6 +66,7 @@ impl Default for StreamConfig {
 			control: Default::default(),
 			timeout: 60,
 			pause_after_disconnect_secs: 0,
+			close_after_disconnect_secs: 0,
 			launch_curtain: false,
 		}
 	}

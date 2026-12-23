@@ -141,8 +141,13 @@ impl Config {
 			return Err("desktop.disconnect_grace_secs must be between 0 and 86400".into());
 		}
 
-		if self.stream.pause_after_disconnect_secs > 86400 {
-			return Err("stream.pause_after_disconnect_secs must be between 0 and 86400".into());
+		for (name, seconds) in [
+			("pause_after_disconnect_secs", self.stream.pause_after_disconnect_secs),
+			("close_after_disconnect_secs", self.stream.close_after_disconnect_secs),
+		] {
+			if seconds > 86400 {
+				return Err(format!("stream.{name} must be between 0 and 86400"));
+			}
 		}
 
 		self.address
@@ -601,6 +606,10 @@ touchpad_options_switch = "l3_r3"
 			(
 				"[stream]\npause_after_disconnect_secs = 86401",
 				"stream.pause_after_disconnect_secs",
+			),
+			(
+				"[stream]\nclose_after_disconnect_secs = 86401",
+				"stream.close_after_disconnect_secs",
 			),
 			("[library]\npoll_interval_secs = 0", "library.poll_interval_secs"),
 			("[library]\npoll_interval_secs = 86401", "library.poll_interval_secs"),

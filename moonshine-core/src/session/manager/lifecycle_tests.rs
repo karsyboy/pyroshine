@@ -616,6 +616,58 @@ async fn launch_metadata_survives_resume_and_negotiated_mode_changes() {
 	h.assert_released().await;
 }
 
+/// With `close_after_disconnect_secs`, a session whose client stays away ends
+/// with its application; one that is streamed again goes on.
+#[tokio::test]
+async fn a_session_whose_client_stays_away_ends() {
+	use crate::session::status::{ClientPresence, LifecycleStatus};
+	let patience = Duration::from_millis(200);
+	let h = Harness::new();
+	let (presence, seen) = watch::channel(ClientPresence::default());
+	super::away::spawn_away_deadline(h.core.clone(), seen, patience);
+	h.core.initialize_session(context()).await.unwrap();
+	h.core.launch_session().await.unwrap();
+	let grant = h.grant().await;
+	h.announce(&grant).await.unwrap();
+	h.core.start_session(&grant).await.unwrap();
+	tokio::time::sleep(patience * 2).await;
+	assert_eq!(h.phase().await, "active", "no client streamed it yet");
+
+	let attached = |generation, attached| {
+		presence.send_replace(ClientPresence {
+			generation,
+			attached,
+			was_attached: true,
+		});
+	};
+	attached(grant.generation(), true);
+	tokio::time::sleep(patience * 2).await;
+	attached(grant.generation(), false);
+	tokio::time::sleep(patience / 4).await;
+	h.core
+		.resume_session(keys(), ResumeRequest::default(), h.client)
+		.await
+		.unwrap();
+	let grant = h.grant().await;
+	attached(grant.generation(), true);
+	tokio::time::sleep(patience * 2).await;
+	assert_eq!(h.phase().await, "active", "it came back in time");
+
+	attached(grant.generation(), false);
+	let mut status = h.core.subscribe_status();
+	tokio::time::timeout(
+		Duration::from_secs(5),
+		status.wait_for(|status| status.lifecycle == LifecycleStatus::Idle),
+	)
+	.await
+	.expect("the session ends")
+	.unwrap();
+	let stop = status.borrow().last_stop.clone().unwrap();
+	assert_eq!(stop.reason, SessionShutdownReason::ClientStayedAway);
+	assert!(stop.completed());
+	h.assert_released().await;
+}
+
 #[tokio::test]
 async fn capture_pacing_follows_each_generations_vrr_request() {
 	let h = Harness::new();

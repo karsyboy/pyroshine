@@ -147,7 +147,7 @@ configuration in which a listener port is 0 (clients are told these ports, so
 they must be fixed), two TCP listeners (`webserver.port`,
 `webserver.port_https`, `stream.port`) or two UDP listeners
 (`stream.video.port`, `stream.audio.port`, `stream.control.port` and, while the
-microphone is on, `stream.audio.microphone_port`) share a port, `[stream].timeout` is outside 1–86400, `[stream].pause_after_disconnect_secs` is above 86400, or whose `address` is not an IP
+microphone is on, `stream.audio.microphone_port`) share a port, `[stream].timeout` is outside 1–86400, `[stream].pause_after_disconnect_secs` or `close_after_disconnect_secs` is above 86400, or whose `address` is not an IP
 address. The web interface's settings editor applies the same checks.
 
 Pair through the [web interface](MANAGEMENT.md#pair-a-client) or
@@ -213,8 +213,9 @@ is moved aside (`history.sqlite3.corrupt-<time>`) and a new one started.
 | `port` | integer, `48010` | RTSP negotiation listener port (TCP). |
 | `lan_encryption_mode` | integer 0–2, unset (effective `0`) | LAN encryption policy; `1` when the legacy `video.encrypt` opt-in is true and no explicit LAN policy is set. |
 | `wan_encryption_mode` | integer 0–2, unset (effective `1`) | WAN encryption policy. |
-| `timeout` | integer from 1 to 86400, `60` | Seconds the streaming client may go without a control ping before it is treated as disconnected: its held input is released and media delivery pauses, as for a clean disconnect. The session and application keep running, without a further deadline, until a resume or an explicit quit. |
+| `timeout` | integer from 1 to 86400, `60` | Seconds the streaming client may go without a control ping before it is treated as disconnected: its held input is released and media delivery pauses, as for a clean disconnect. The session and application keep running until a resume or an explicit quit, unless one of the next two settings is on. |
 | `pause_after_disconnect_secs` | integer from 0 to 86400, `0` | Seconds after the client disconnected until the application is [paused](CLIENT_INTEGRATION.md#pausing-the-game); it runs again for the next stream. `0` never pauses it. Works with every client. A lost connection counts as a disconnect only after `timeout`. A paused application uses no CPU or GPU time, but online games lose their connection and downloads stop, also Steam's. Game Mode only, and it needs a delegated cgroup, as the packaged service has. |
+| `close_after_disconnect_secs` | integer from 0 to 86400, `0` | Seconds after the client disconnected until the application is closed and the session ended, unless a client streams it again. `0` never ends it. The application is asked to exit, as when a client quits it, so progress it has not saved may be lost. A lost connection counts as a disconnect only after `timeout`. With `pause_after_disconnect_secs` as well, both count from the disconnect; a paused application runs again first, so that it can exit by itself. Game Mode only: Desktop Mode has `[desktop].disconnect_grace_secs`. |
 | `launch_curtain` | boolean, `false` | Let Nightjar [cover the stream](CLIENT_INTEGRATION.md#launch-curtain) with the game's cover until the game's window is in front. Game Mode only. Takes effect after a restart. |
 | `video` | table | Video transport settings below. |
 | `audio` | table | Audio transport settings below. |
