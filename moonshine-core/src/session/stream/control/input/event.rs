@@ -78,6 +78,11 @@ impl InputEvent {
 		}
 	}
 
+	/// Whether this only says which controller there is.
+	pub fn announces_controller(&self) -> bool {
+		matches!(self, Self::GamepadInfo(_) | Self::ControllerIdentity(_))
+	}
+
 	pub fn from_bytes(buffer: &[u8]) -> Result<Self, InputError> {
 		let event_type = u32::from_le_bytes(*payload("an input event", buffer)?);
 		let payload = &buffer[4..];

@@ -51,6 +51,12 @@ name = "gpu_sensors::tests::reads_this_hosts_gpus"
 requires = ["render-node"]
 
 [[test]]
+name = "session::application::tests::sandbox::a_paused_application_stands_still_and_exits_cleanly"
+requires = ["sandbox"]
+env = { MOONSHINE_TEST_SANDBOX = "1" }
+timeout = 60
+
+[[test]]
 name = "session::application::tests::sandbox::natural_exit_waits_for_host_cleanup_before_session_shutdown"
 requires = ["sandbox"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }

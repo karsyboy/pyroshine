@@ -1034,12 +1034,12 @@ async fn describe_advertises_the_clients_surround_layout() {
 	let shutdown = ShutdownManager::new();
 	let server = RtspServer::for_test(SessionManager::for_test(shutdown.clone()), RtspLimits::default());
 	let peer = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-	let standard = server.description_for_codecs(peer, server.supported_codecs, None, true);
+	let standard = server.description_for_codecs(peer, server.supported_codecs, None, Default::default());
 	// The normal-quality 5.1 entry is GFE-rotated (LFE last); high quality is uncoupled.
 	assert_eq!(layouts(&standard, '6'), ["642014235", "660012345"]);
 
 	let webos = SurroundParams::parse("642014523").ok();
-	let client = server.description_for_codecs(peer, server.supported_codecs, webos, true);
+	let client = server.description_for_codecs(peer, server.supported_codecs, webos, Default::default());
 	// Rotated for normal quality, which moonlight-common-c undoes to [0, 1, 4, 5, 2, 3].
 	assert_eq!(layouts(&client, '6'), ["642014235", "642014523"]);
 	assert_eq!(layouts(&client, '2'), layouts(&standard, '2'));
@@ -1055,16 +1055,19 @@ async fn describe_offers_what_needs_our_compositor_in_game_mode_only() {
 	let shutdown = ShutdownManager::new();
 	let server = RtspServer::for_test(SessionManager::for_test(shutdown.clone()), RtspLimits::default());
 	let peer = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-	let control = |game_mode| {
+	let control = |game_mode, pause| {
+		let offers = crate::extensions::SessionOffers { game_mode, pause };
 		server
-			.description_for_codecs(peer, server.supported_codecs, None, game_mode)
+			.description_for_codecs(peer, server.supported_codecs, None, offers)
 			.lines()
 			.filter_map(|line| line.strip_prefix("a=x-rl-control:").map(str::to_owned))
 			.collect::<Vec<_>>()
 	};
-	assert_eq!(control(true), ["0x5536,0x5537,0x553d,0x5530,0x5540,0x5542"]);
-	assert_eq!(control(false), ["0x5536,0x5537,0x553d"]);
+	assert_eq!(control(true, false), ["0x5536,0x5537,0x553d,0x5530,0x5540,0x5542"]);
+	// Only for an application that can be paused.
+	assert!(control(true, true)[0].contains("0x554b"));
+	assert_eq!(control(false, false), ["0x5536,0x5537,0x553d"]);
 	// Without a live session (as here) DESCRIBE offers it.
-	assert!(server.session_manager.offers_game_mode().await);
+	assert!(server.session_manager.offers().await.game_mode);
 	shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 }

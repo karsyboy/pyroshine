@@ -374,9 +374,9 @@ impl SessionManager {
 		self.core.requested_hdr_mode().await
 	}
 
-	/// Whether DESCRIBE offers display phase lock (Game Mode only).
-	pub(crate) async fn offers_game_mode(&self) -> bool {
-		self.core.offers_game_mode().await
+	/// What DESCRIBE offers beyond stock Moonlight for the live session.
+	pub(crate) async fn offers(&self) -> crate::extensions::SessionOffers {
+		self.core.offers().await
 	}
 
 	pub(crate) async fn requested_surround_params(&self) -> Option<crate::session::stream::audio::SurroundParams> {

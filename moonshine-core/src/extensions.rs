@@ -10,7 +10,7 @@
 use crate::hardware_metrics;
 use crate::session::capture::phase_lock;
 use crate::session::stream::control::input::gamepad::ControllerIdentity;
-use crate::session::stream::control::{cursor, overlay};
+use crate::session::stream::control::{cursor, overlay, pause};
 use crate::session::stream::video::pipeline_rates;
 
 /// What depends on the session a DESCRIBE answers for.
@@ -19,6 +19,8 @@ pub(crate) struct SessionOffers {
 	/// Game Mode draws its own output: it owns the capture clock (display phase
 	/// lock) and can leave the pointer out of the picture.
 	pub game_mode: bool,
+	/// The launched application can be paused.
+	pub pause: bool,
 }
 
 /// The Rubylight control messages a client may send to a session with `offers`.
@@ -29,6 +31,9 @@ pub(crate) fn control_messages(offers: SessionOffers) -> Vec<u16> {
 	if offers.game_mode {
 		messages.push(phase_lock::REPORT_MESSAGE_TYPE);
 		messages.push(cursor::REQUEST);
+	}
+	if offers.pause {
+		messages.push(pause::MESSAGE_TYPE);
 	}
 	messages
 }
@@ -55,10 +60,12 @@ pub(crate) fn serverinfo_fields() -> String {
 		"<ControllerIdentityVersion>{}</ControllerIdentityVersion>\
 		 <CursorShapeVersion>{}</CursorShapeVersion>\
 		 <HardwareMetricsVersion>{}</HardwareMetricsVersion>\
-		 <PipelineRatesVersion>{}</PipelineRatesVersion>",
+		 <PipelineRatesVersion>{}</PipelineRatesVersion>\
+		 <QuickSuspendVersion>{}</QuickSuspendVersion>",
 		ControllerIdentity::VERSION,
 		cursor::VERSION,
 		hardware_metrics::VERSION,
 		pipeline_rates::VERSION,
+		pause::VERSION,
 	)
 }

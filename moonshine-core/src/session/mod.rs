@@ -17,6 +17,7 @@ pub mod keys;
 pub(crate) mod lifecycle;
 pub mod manager;
 pub(crate) mod negotiation;
+pub(crate) mod pause;
 pub(crate) mod status;
 pub(crate) mod steam_game;
 pub(crate) mod steam_instance;

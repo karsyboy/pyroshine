@@ -38,8 +38,8 @@ impl RtspServer {
 			return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
 		};
 		let surround_params = self.session_manager.requested_surround_params().await;
-		let game_mode = self.session_manager.offers_game_mode().await;
-		let description = self.description_for_codecs(grant.client_ip(), supported_codecs, surround_params, game_mode);
+		let offers = self.session_manager.offers().await;
+		let description = self.description_for_codecs(grant.client_ip(), supported_codecs, surround_params, offers);
 		tracing::debug!("SDP session data: \n{}", description.trim());
 		rtsp_types::Response::builder(request.version(), rtsp_types::StatusCode::Ok)
 			.header(headers::CSEQ, cseq.to_string())

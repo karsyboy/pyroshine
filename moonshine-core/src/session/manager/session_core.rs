@@ -1,6 +1,7 @@
 //! The manager lock, status publication and read-only queries of the session.
 
 use crate::ShutdownReason;
+use crate::extensions::SessionOffers;
 use crate::session::SessionContext;
 use crate::session::SessionKeyData;
 use crate::session::SessionScope;
@@ -228,13 +229,20 @@ impl<B: SessionBackend> SessionCore<B> {
 		resumed.or_else(|| guard.live().and_then(|live| live.record.context.hdr_mode))
 	}
 
-	/// Display phase lock steers the capture clock, which only Game Mode's
-	/// compositor owns; Desktop Mode frames follow the desktop's own clock.
-	pub(crate) async fn offers_game_mode(&self) -> bool {
+	/// What DESCRIBE offers beyond stock Moonlight for the live session. Without
+	/// one (the RTSP protocol tests), as Game Mode before its application runs.
+	pub(crate) async fn offers(&self) -> SessionOffers {
 		let mut guard = self.lock().await;
-		guard
-			.live()
-			.is_none_or(|live| live.record.context.application.mode.is_game())
+		let Some(live) = guard.live() else {
+			return SessionOffers {
+				game_mode: true,
+				pause: false,
+			};
+		};
+		SessionOffers {
+			game_mode: live.record.context.application.mode.is_game(),
+			pause: live.record.application_unit.is_some_and(crate::sandbox::pausable),
+		}
 	}
 
 	/// The global startup advertisement belongs to Game Mode only. A stale

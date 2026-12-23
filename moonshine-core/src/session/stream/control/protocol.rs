@@ -8,6 +8,7 @@ use crate::session::stream::video::transport::fec::FrameFecStatus;
 use super::cipher::ENCRYPTION_TAG_LENGTH;
 use super::cursor::{self, CursorRequest};
 use super::overlay::{self, ClockProbe, ReportRequest};
+use super::pause::{self, PauseRequest};
 
 /// Control message header: little-endian type and body length.
 pub(super) const CONTROL_HEADER_LENGTH: usize = 4;
@@ -41,6 +42,8 @@ pub(super) enum ControlMessageType {
 	PipelineRates = pipeline_rates::MESSAGE_TYPE,
 	/// The client draws the pointer itself (see `cursor`).
 	CursorRequest = cursor::REQUEST,
+	/// The client pauses or resumes the game (see `pause`).
+	PauseRequest = pause::MESSAGE_TYPE,
 }
 
 impl TryFrom<u16> for ControlMessageType {
@@ -69,6 +72,7 @@ impl TryFrom<u16> for ControlMessageType {
 			x if x == Self::HostTiming as u16 => Ok(Self::HostTiming),
 			x if x == Self::PipelineRates as u16 => Ok(Self::PipelineRates),
 			x if x == Self::CursorRequest as u16 => Ok(Self::CursorRequest),
+			x if x == Self::PauseRequest as u16 => Ok(Self::PauseRequest),
 			_ => Err(()),
 		}
 	}
@@ -119,6 +123,7 @@ pub(super) enum ControlMessage<'a> {
 	ClockProbe(Option<ClockProbe>),
 	ReportRequest(Option<ReportRequest>),
 	CursorRequest(Option<CursorRequest>),
+	PauseRequest(Option<PauseRequest>),
 	/// A type this server does not implement. Newer clients may send extension
 	/// messages; they are ignored rather than treated as errors.
 	Unknown(u16),
@@ -237,6 +242,7 @@ impl<'a> ControlMessage<'a> {
 			ControlMessageType::HostTiming => Ok(Self::ReportRequest(ReportRequest::decode_host_timing(body))),
 			ControlMessageType::PipelineRates => Ok(Self::ReportRequest(ReportRequest::decode_rates(body))),
 			ControlMessageType::CursorRequest => Ok(Self::CursorRequest(CursorRequest::decode(body))),
+			ControlMessageType::PauseRequest => Ok(Self::PauseRequest(PauseRequest::decode(body))),
 		}
 	}
 

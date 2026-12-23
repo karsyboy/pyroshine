@@ -186,6 +186,7 @@ them as follows:
 | `a=x-rl-control:0x5530` in DESCRIBE (Game Mode) | Nightjar sends display phase lock reports on the control stream, and the capture clock times frames to reach it just before its display latches (see [display phase lock](PIPELINE_OPTIMIZATION.md#display-phase-lock)) |
 | `a=x-rl-control:0x5536,0x5537,0x553d` and `a=x-ss-video.captureTiming:1` in DESCRIBE, `<HardwareMetricsVersion>1` and `<PipelineRatesVersion>1` in `/serverinfo` | Host readings for the client's [statistics overlay](#statistics-overlay) |
 | `a=x-rl-control:0x5540,0x5542` in DESCRIBE (Game Mode), `<CursorShapeVersion>3` in `/serverinfo` | Nightjar draws the [pointer](#pointer-drawn-by-the-client) itself, and its automatic mouse mode works |
+| `a=x-rl-control:0x554b` in DESCRIBE (an application that can be paused), `<QuickSuspendVersion>1` in `/serverinfo` | Nightjar offers to [pause the game](#pausing-the-game) |
 | Box art | `/appasset` answers 404 for an application without artwork or an unknown application, which Nightjar reads as "no cover" and fills from its own sources. A malformed request answers 400 |
 
 Record-framed PyroWave frames too large for uniform FEC keep parity on their
@@ -218,6 +219,33 @@ The request ends with the client: the next one sees the pointer in the video
 until it asks. Browser streams and Desktop Mode always have it in the video;
 Desktop Mode does not list the messages. A client without the pointer permission
 still gets the pointer's state.
+
+### Pausing the game
+
+The client asks on the control stream (`0x554B`: query, pause or resume), and the
+host answers with the state, or says why it refused. After a client's first
+request it also hears of changes it did not ask for.
+
+A pause freezes the application sandbox's cgroup, so it covers everything the
+application started, Steam and its helpers included, and takes well under a
+millisecond. Pyroshine's own processes, XWayland among them, are outside it: the
+stream stays connected and shows the last picture.
+
+- Input is dropped while the application is paused, and what the client holds is
+  released before. A paused application reads nothing, so its connection to the
+  compositor would otherwise fill up and be closed. New controllers are still
+  added.
+- The pause outlasts the client. The next stream of the session resumes the
+  application.
+- Stopping the session resumes it first, so it can save and exit by itself. If
+  Pyroshine is killed, its service ends the application as always; a frozen
+  process does not escape that.
+- `0x554B` is offered only when the sandbox has a cgroup of its own, which needs a
+  delegated one (`Delegate=yes`, as in the packaged service). Desktop Mode does
+  not offer it.
+
+Nightjar on Android also wants the pause in Rubylight's native API, which
+Pyroshine does not have, so it shows no button there.
 
 ### Statistics overlay
 
@@ -266,6 +294,10 @@ cargo test -p moonshine-core --lib -- app_scanner::catalog webserver steam_insta
   saved shortcut launch IDs, custom art, profile/file watches, catalog refresh,
   rename stability and retention during failed reads.
 - `webserver::security_tests::serverinfo_advertises_client_feature_versions`.
+- Pausing: `sandbox::freezer::tests`, `control::pause::tests`,
+  `control::tests::enet::a_paused_game_gets_no_input_and_runs_for_the_next_stream`,
+  and with a real sandbox
+  `application::tests::sandbox::a_paused_application_stands_still_and_exits_cleanly`.
 - Pointer: `control::cursor::tests` (wire formats, image cache, delivery),
   `client_cursor::tests`, `capture::cursor::tests`,
   `control::tests::enet::the_pointer_is_separate_only_while_the_client_draws_it`,

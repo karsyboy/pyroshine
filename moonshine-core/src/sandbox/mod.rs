@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 mod device_helper;
 mod devices;
+mod freezer;
 mod host_commands;
 mod hostdev;
 mod init;
@@ -35,9 +36,10 @@ mod uinput_seat;
 mod user_manager;
 
 pub(crate) use devices::announce as announce_nodes;
+pub(crate) use freezer::FreezeError;
 pub(crate) use launcher::{
 	ExitOutcome, LaunchError, LaunchSpec, STOP_DEADLINE, SandboxedApplication, StopError, init_pid, is_running,
-	stop_named,
+	pausable, pause, resume, stop_named,
 };
 
 /// Join a stopped host worker without waiting indefinitely on an unresponsive kernel or helper.

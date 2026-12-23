@@ -18,6 +18,7 @@ use crate::session::capture::phase_lock::PhaseLockUpdate;
 use crate::session::error::StreamSetupError;
 use crate::session::lifecycle::WorkerGuard;
 use crate::session::manager::SessionShutdownReason;
+use crate::session::pause::GamePause;
 use crate::session::status::ClientPresence;
 use crate::session::stream::audio::AudioStartHandle;
 use crate::session::stream::video::VideoStreamHandle;
@@ -32,6 +33,7 @@ mod cipher;
 mod connection;
 pub(crate) mod cursor;
 pub(crate) mod overlay;
+pub(crate) mod pause;
 mod presence;
 mod protocol;
 
@@ -85,12 +87,20 @@ impl ControlStreamContext {
 	}
 }
 
+/// What a client can control beyond input, where the capture backend and the
+/// application support it. Desktop Mode has none of it.
+#[derive(Default)]
+pub(crate) struct ClientControls {
+	pub phase_lock: Option<calloop::channel::Sender<PhaseLockUpdate>>,
+	pub cursor: Option<CursorEndpoint>,
+	pub pause: Option<Arc<GamePause>>,
+}
+
 pub(crate) struct ControlStream {
 	stop: ShutdownManager<SessionShutdownReason>,
 	input_handler: InputHandler,
 	host: Host,
-	phase_lock: Option<calloop::channel::Sender<PhaseLockUpdate>>,
-	cursor: Option<CursorEndpoint>,
+	controls: ClientControls,
 }
 
 impl ControlStream {
@@ -98,8 +108,7 @@ impl ControlStream {
 		config: ControlStreamConfig,
 		address: String,
 		input_tx: calloop::channel::Sender<CaptureInputEvent>,
-		phase_lock: Option<calloop::channel::Sender<PhaseLockUpdate>>,
-		cursor: Option<CursorEndpoint>,
+		controls: ClientControls,
 		device_tag: Option<String>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, StreamSetupError> {
@@ -133,8 +142,7 @@ impl ControlStream {
 			stop: stop_session_manager,
 			input_handler,
 			host,
-			phase_lock,
-			cursor,
+			controls,
 		})
 	}
 
@@ -155,8 +163,9 @@ impl ControlStream {
 			video,
 			audio,
 			hdr_metadata,
-			phase_lock: self.phase_lock,
-			cursor: self.cursor,
+			phase_lock: self.controls.phase_lock,
+			cursor: self.controls.cursor,
+			pause: self.controls.pause,
 		};
 		tokio::spawn(async move {
 			let _worker = worker;

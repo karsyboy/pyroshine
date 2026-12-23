@@ -58,18 +58,17 @@ impl RtspServer {
 
 	#[cfg(test)]
 	pub(super) fn description_for(&self, peer: IpAddr) -> String {
-		self.description_for_codecs(peer, self.supported_codecs, None, true)
+		self.description_for_codecs(peer, self.supported_codecs, None, SessionOffers::default())
 	}
 
 	/// The SDP description; `surround_params` replaces the standard layouts of
 	/// its channel count with the client's own (see [`SurroundParams`]).
-	/// `game_mode` offers what needs our own compositor.
 	pub(super) fn description_for_codecs(
 		&self,
 		peer: IpAddr,
 		supported_codecs: u32,
 		surround_params: Option<SurroundParams>,
-		game_mode: bool,
+		offers: SessionOffers,
 	) -> String {
 		let mode = self.encryption_policy.mode_for(peer);
 		// This is a very simple SDP description, the minimal that Moonlight requires.
@@ -84,7 +83,7 @@ impl RtspServer {
 			"a=x-ss-general.encryptionRequested:{}\r\n",
 			Self::encryption_flags_requested(mode)
 		));
-		result.push_str(&describe_lines(SessionOffers { game_mode }));
+		result.push_str(&describe_lines(offers));
 		result.push_str("sprop-parameter-sets=AAAAAU\r\n");
 		result.push_str("a=x-nv-video[0].refPicInvalidation:1\r\n");
 		result.push_str("a=rtpmap:98 AV1/90000\r\n");
