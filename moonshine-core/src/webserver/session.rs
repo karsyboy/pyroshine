@@ -255,6 +255,7 @@ impl Webserver {
 				client_ip: peer_address.ip(),
 				client_identity,
 				vrr_requested: request.vrr_requested,
+				launch_curtain: self.launch_curtain && request.launch_curtain,
 				browser: None,
 			})
 			.await
@@ -341,7 +342,8 @@ impl Webserver {
 			.map_err(Rejection::invalid)?
 			.with_rtsp_encryption(encrypted_rtsp);
 		let scope = self.session_scope(client_identity.as_deref());
-		let request = resume_parameters(params, client_identity, scope)?;
+		let mut request = resume_parameters(params, client_identity, scope)?;
+		request.launch_curtain &= self.launch_curtain;
 		// Do not consume the key when nothing runs: the client answers this by
 		// launching instead, and Nightjar sends the same key again for that.
 		if self.session_manager.nothing_to_resume().await {

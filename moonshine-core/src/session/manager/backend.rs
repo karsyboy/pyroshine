@@ -9,6 +9,7 @@ use crate::session::failure::{SessionFailure, StopCauseSlot};
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::StartLatch;
 use crate::session::stream::audio::AudioStreamContext;
+use crate::session::stream::control::LaunchProgress;
 use crate::session::stream::video::VideoStreamContext;
 use async_shutdown::ShutdownManager;
 use std::future::Future;
@@ -28,6 +29,7 @@ pub(crate) struct StartRequest {
 	pub capture_pacing: CapturePacing,
 	pub generation: AuthorizationGeneration,
 	pub authorization_rx: AuthorizationReceiver,
+	pub launch: LaunchProgress,
 	pub stop: ShutdownManager<SessionShutdownReason>,
 }
 

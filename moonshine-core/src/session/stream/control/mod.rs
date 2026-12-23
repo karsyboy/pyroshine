@@ -32,6 +32,7 @@ mod browser;
 mod cipher;
 mod connection;
 pub(crate) mod cursor;
+pub(crate) mod launch_curtain;
 pub(crate) mod overlay;
 pub(crate) mod pause;
 mod presence;
@@ -39,6 +40,7 @@ mod protocol;
 
 pub(in crate::session::stream) use self::cipher::ControlCipher;
 use self::connection::{ClientMedia, run_control_loop};
+pub(crate) use self::launch_curtain::LaunchProgress;
 pub(in crate::session::stream) use self::protocol::ControlParseError;
 
 /// Configuration for the control stream.
@@ -69,6 +71,7 @@ pub(crate) struct ControlStreamContext {
 	pub authorization_rx: AuthorizationReceiver,
 	/// Where active-peer ownership is reported for session status.
 	pub presence: Arc<watch::Sender<ClientPresence>>,
+	pub launch: LaunchProgress,
 }
 
 impl ControlStreamContext {
@@ -78,11 +81,13 @@ impl ControlStreamContext {
 		ctx: &SessionContext,
 		authorization_rx: AuthorizationReceiver,
 		presence: Arc<watch::Sender<ClientPresence>>,
+		launch: LaunchProgress,
 	) -> Self {
 		Self {
 			keys_rx: ctx.keys.clone_rx().expect("session keys not initialized"),
 			authorization_rx,
 			presence,
+			launch,
 		}
 	}
 }

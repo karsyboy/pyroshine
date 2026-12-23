@@ -118,6 +118,9 @@ pub struct SessionContext {
 	/// The launching client asked for VRR presentation (`clientVrrRequested`).
 	/// Carried by its authorization generation, like a resume's request.
 	pub vrr_requested: bool,
+	/// The launching client wants to hear how far the start is
+	/// (`control::launch_curtain`). Carried in the same way.
+	pub launch_curtain: bool,
 
 	/// The browser that launched the session from the web interface, instead of a network
 	/// client (see `session::browser`). Carried by its authorization generation.
@@ -153,6 +156,8 @@ pub(crate) struct ResumeRequest {
 	pub surround_params: Option<crate::session::stream::audio::SurroundParams>,
 	/// `clientVrrRequested`; absent means not requested by this client.
 	pub vrr_requested: bool,
+	/// `rlLaunchCurtain`, likewise.
+	pub launch_curtain: bool,
 	/// A browser resumes the session from the web interface.
 	pub browser: Option<std::sync::Arc<browser::BrowserEndpoint>>,
 }

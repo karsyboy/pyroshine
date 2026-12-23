@@ -10,7 +10,7 @@
 use crate::hardware_metrics;
 use crate::session::capture::phase_lock;
 use crate::session::stream::control::input::gamepad::ControllerIdentity;
-use crate::session::stream::control::{cursor, overlay, pause};
+use crate::session::stream::control::{cursor, launch_curtain, overlay, pause};
 use crate::session::stream::video::pipeline_rates;
 
 /// What depends on the session a DESCRIBE answers for.
@@ -21,6 +21,8 @@ pub(crate) struct SessionOffers {
 	pub game_mode: bool,
 	/// The launched application can be paused.
 	pub pause: bool,
+	/// The client asked how far the application's start is.
+	pub launch_curtain: bool,
 }
 
 /// The Rubylight control messages a client may send to a session with `offers`.
@@ -42,9 +44,11 @@ pub(crate) fn control_messages(offers: SessionOffers) -> Vec<u16> {
 pub(crate) fn describe_lines(offers: SessionOffers) -> String {
 	// A client asks for positions only when the host's own message is listed too.
 	let positions = offers.game_mode.then_some(cursor::POSITION);
+	let launch = offers.launch_curtain.then_some(launch_curtain::MESSAGE_TYPE);
 	let ids: Vec<_> = control_messages(offers)
 		.into_iter()
 		.chain(positions)
+		.chain(launch)
 		.map(|id| format!("{id:#06x}"))
 		.collect();
 	// `captureTiming`: a client that opts in finds each frame's capture time
@@ -52,8 +56,17 @@ pub(crate) fn describe_lines(offers: SessionOffers) -> String {
 	format!("a=x-rl-control:{}\r\na=x-ss-video.captureTiming:1\r\n", ids.join(","))
 }
 
-/// The extension elements of every `/serverinfo`.
-pub(crate) fn serverinfo_fields() -> String {
+/// The extension elements of every `/serverinfo`. A client asks for the launch
+/// curtain only when the host has it (`curtain`).
+pub(crate) fn serverinfo_fields(curtain: bool) -> String {
+	let curtain = if curtain {
+		format!(
+			"<LaunchCurtainVersion>{}</LaunchCurtainVersion>",
+			launch_curtain::VERSION
+		)
+	} else {
+		String::new()
+	};
 	// Nightjar then names each controller's USB identity before its arrival,
 	// from which the native virtual models are chosen.
 	format!(
@@ -61,7 +74,7 @@ pub(crate) fn serverinfo_fields() -> String {
 		 <CursorShapeVersion>{}</CursorShapeVersion>\
 		 <HardwareMetricsVersion>{}</HardwareMetricsVersion>\
 		 <PipelineRatesVersion>{}</PipelineRatesVersion>\
-		 <QuickSuspendVersion>{}</QuickSuspendVersion>",
+		 <QuickSuspendVersion>{}</QuickSuspendVersion>{curtain}",
 		ControllerIdentity::VERSION,
 		cursor::VERSION,
 		hardware_metrics::VERSION,

@@ -498,6 +498,7 @@ fn context() -> SessionContext {
 		client_ip: "127.0.0.1".parse().unwrap(),
 		client_identity: None,
 		vrr_requested: false,
+		launch_curtain: false,
 		browser: None,
 	}
 }
@@ -621,10 +622,12 @@ async fn capture_pacing_follows_each_generations_vrr_request() {
 	let h = Harness::new();
 	let mut launch = context();
 	launch.vrr_requested = true;
+	launch.launch_curtain = true;
 	h.core.initialize_session(launch).await.unwrap();
 	h.core.launch_session().await.unwrap();
 	let grant = h.grant().await;
 	assert!(grant.vrr_requested());
+	assert!(grant.launch_curtain() && h.core.offers().await.launch_curtain);
 	h.announce(&grant).await.unwrap();
 	h.core.start_session(&grant).await.unwrap();
 	assert_eq!(*h.backend().start_pacing.lock().unwrap(), [CapturePacing::Vrr]);
@@ -640,6 +643,7 @@ async fn capture_pacing_follows_each_generations_vrr_request() {
 		h.core.resume_session(keys(), request, h.client).await.unwrap();
 		let grant = h.grant().await;
 		assert_eq!(grant.vrr_requested(), requested);
+		assert!(!grant.launch_curtain(), "not carried over from the launch");
 		h.announce(&grant).await.unwrap();
 		h.core.start_session(&grant).await.unwrap();
 		let plans = h.backend().plans.lock().unwrap();
@@ -665,7 +669,10 @@ async fn foreground_changes_are_session_scoped_and_survive_reconnect() {
 	let sender = h.backend().foreground_tx.lock().unwrap().as_ref().unwrap().clone();
 	let epoch = h.core.session_view().await.unwrap().epoch;
 	for title in ["Steam", "Grim Dawn", "Grim Dawn - Running", "Steam"] {
-		sender.send_replace(Some(ForegroundApplication { title: title.into() }));
+		sender.send_replace(Some(ForegroundApplication {
+			title: title.into(),
+			steam: false,
+		}));
 		changes.changed().await.unwrap();
 		changes.borrow_and_update();
 		let view = h.core.session_view().await.unwrap();
@@ -679,6 +686,7 @@ async fn foreground_changes_are_session_scoped_and_survive_reconnect() {
 	// its client authorization. Neither operation replaces compositor state.
 	sender.send_replace(Some(ForegroundApplication {
 		title: "Grim Dawn".into(),
+		steam: false,
 	}));
 	h.core
 		.resume_session(keys(), ResumeRequest::default(), h.client)
@@ -708,6 +716,7 @@ async fn foreground_changes_are_session_scoped_and_survive_reconnect() {
 	// An old compositor's sender cannot update a replacement session.
 	sender.send_replace(Some(ForegroundApplication {
 		title: "Old game".into(),
+		steam: false,
 	}));
 	assert!(h.core.session_view().await.unwrap().foreground_application.is_none());
 	h.core.stop(SessionShutdownReason::UserStopped).await.unwrap();

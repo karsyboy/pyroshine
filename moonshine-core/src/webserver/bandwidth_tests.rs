@@ -161,6 +161,7 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 		hardware_metrics: crate::hardware_metrics::HardwareMetrics::new("Test GPU"),
 		hdr_supported: false,
 		frame_limit: Default::default(),
+		launch_curtain: false,
 		replacements: Default::default(),
 		shutdown,
 		limits: WebLimits::default(),

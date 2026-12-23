@@ -59,6 +59,7 @@ impl SessionManager {
 						client_ip: peer,
 						client_identity: None,
 						vrr_requested: false,
+						launch_curtain: false,
 						browser: Some(endpoint.clone()),
 					})
 					.await

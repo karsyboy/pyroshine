@@ -115,6 +115,7 @@
         },
         "port": 47999
       },
+      "launch_curtain": false,
       "pause_after_disconnect_secs": 0,
       "port": 48010,
       "timeout": 60,
@@ -1373,6 +1374,20 @@
         },
         "label": "PyroWave pacing",
         "path": "stream.video.pyrowave_pacing",
+        "required": false,
+        "section": "connection"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Starting a game",
+        "help": "Nightjar shows the game's cover until the game's window is in front, instead of a black screen or Steam's windows. It tells you when Steam updates the game or waits for you, and you can always show the screen. Not for Desktop Mode.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Cover the screen while a game starts",
+        "path": "stream.launch_curtain",
         "required": false,
         "section": "connection"
       },

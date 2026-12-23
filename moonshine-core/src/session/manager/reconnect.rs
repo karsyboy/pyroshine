@@ -9,6 +9,7 @@ use crate::session::capture::CapturePacing;
 use crate::session::error::{SessionError, StreamError};
 use crate::session::lifecycle::StartLatch;
 use crate::session::stream::audio::AudioStreamContext;
+use crate::session::stream::control::LaunchProgress;
 use crate::session::stream::video::VideoStreamContext;
 use std::net::IpAddr;
 use std::time::Instant;
@@ -131,6 +132,11 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 					capture_pacing,
 					generation,
 					authorization_rx,
+					launch: LaunchProgress {
+						started: Instant::now(),
+						foreground: live.record.foreground.clone(),
+						steam_game: live.record.steam_game.clone(),
+					},
 					stop: live.record.stop.clone(),
 				},
 			),
@@ -549,7 +555,12 @@ impl<B: SessionBackend> SessionCore<B> {
 			live.record.owner = request.client_identity.clone();
 		}
 		guard
-			.rotate_authorization(client_ip, request.vrr_requested, request.browser.clone())
+			.rotate_authorization(
+				client_ip,
+				request.vrr_requested,
+				request.launch_curtain,
+				request.browser.clone(),
+			)
 			.map_err(|_| SessionError::Authorization)?;
 		// The admitted keys and authorization are published under the same lock.
 		// Legacy plaintext RTSP can still reuse keys without resetting host nonces.
