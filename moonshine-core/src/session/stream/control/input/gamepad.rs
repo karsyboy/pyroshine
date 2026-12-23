@@ -80,6 +80,10 @@ pub struct GamepadConfig {
 	pub motion_profile: MotionProfile,
 	#[serde(flatten)]
 	pub touchpad: super::touchpad::TouchpadConfig,
+	/// The pad the client picked for this game ([`client_choice`]). It knows what
+	/// the player wants, so it comes before all of the above.
+	#[serde(skip)]
+	pub(crate) client_choice: Option<VirtualIdentity>,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,6 +378,40 @@ impl GamepadInfo {
 		})
 	}
 
+	/// The controllers a client lists at a launch: comma-separated entries of
+	/// `index:kind:capabilities:buttons` in decimal, as each one's arrival will
+	/// say. What cannot be read is left out: the pad is then made at the arrival.
+	pub(crate) fn parse_list(list: &str) -> Vec<Self> {
+		let mut controllers: Vec<Self> = Vec::new();
+		for entry in list.split(',') {
+			let mut fields = entry.split(':').map(str::trim);
+			let mut number = || fields.next()?.parse::<u32>().ok();
+			let (Some(index), Some(kind), Some(capabilities), Some(supported_buttons)) =
+				(number(), number(), number(), number())
+			else {
+				continue;
+			};
+			let (Ok(index), Some(kind), Ok(capabilities)) = (
+				u8::try_from(index),
+				u8::try_from(kind).ok().and_then(GamepadKind::from_repr),
+				u16::try_from(capabilities),
+			) else {
+				continue;
+			};
+			if usize::from(index) >= super::gamepads::SLOTS || controllers.iter().any(|known| known.index == index) {
+				continue;
+			}
+			controllers.push(Self {
+				index,
+				kind,
+				capabilities,
+				supported_buttons,
+				identified_model: None,
+			});
+		}
+		controllers
+	}
+
 	/// This arrival with the model that `identity` names. An arrival that already
 	/// carries model bits keeps them: the client knew better. So does an arrival of
 	/// another family than the hardware's: the user chose that type in the client
@@ -452,7 +490,8 @@ impl GamepadInfo {
 	/// The virtual pad this arrival produces under `config`'s emulation policy and motion
 	/// profile. It decides both creation and whether a slot's device can be reused.
 	pub fn virtual_identity(&self, config: &GamepadConfig) -> VirtualIdentity {
-		config.sony_transport.apply(self.virtual_model(config))
+		let model = config.client_choice.unwrap_or_else(|| self.virtual_model(config));
+		config.sony_transport.apply(model)
 	}
 
 	fn virtual_model(&self, config: &GamepadConfig) -> ProfileKind {
@@ -496,6 +535,20 @@ impl GamepadInfo {
 			},
 		}
 	}
+}
+
+/// The pad behind one of Rubylight's `rlGamepad` names. `None` for `auto` and
+/// names this host does not know, which leave the host's own choice.
+pub(crate) fn client_choice(name: &str) -> Option<VirtualIdentity> {
+	Some(match name.trim().to_ascii_lowercase().as_str() {
+		"vhf_xbox" | "vhf_xbox_one" | "vigem_x360" => ProfileKind::XboxOne,
+		"vhf_ds4" | "vigem_ds4" => ProfileKind::DualShock4,
+		"vhf_ds5" => ProfileKind::DualSense,
+		"usbip_ds5" => ProfileKind::DualSenseUsb,
+		"vhf_switch" | "usbip_switch2" => ProfileKind::SwitchPro,
+		"vhf_steam" => ProfileKind::SteamController,
+		_ => return None,
+	})
 }
 
 /// The virtual pad models; the model decides native hardware identity and slot recreation.

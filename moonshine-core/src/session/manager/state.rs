@@ -1,5 +1,6 @@
 //! Authoritative lifecycle state of the one session the manager owns.
 
+use crate::session::ClientOptions;
 use crate::session::ResumeRequest;
 use crate::session::SessionContext;
 use crate::session::SessionKeysSender;
@@ -227,13 +228,11 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 	pub(super) fn rotate_authorization(
 		&mut self,
 		client_ip: IpAddr,
-		vrr_requested: bool,
-		launch_curtain: bool,
+		options: ClientOptions,
 		browser: Option<Arc<crate::session::browser::BrowserEndpoint>>,
 	) -> Result<(), aws_lc_rs::error::Unspecified> {
 		let mut authorization = StreamAuthorization::new(self.next_generation, client_ip)?
-			.with_vrr_requested(vrr_requested)
-			.with_launch_curtain(launch_curtain)
+			.with_options(options)
 			.with_browser(browser);
 		if self.live().is_some_and(|live| live.record.owner.is_some()) {
 			authorization.set_permissions(ClientPermissions::NONE);

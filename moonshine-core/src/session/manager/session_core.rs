@@ -236,7 +236,7 @@ impl<B: SessionBackend> SessionCore<B> {
 		let launch_curtain = guard
 			.authorization_tx
 			.as_ref()
-			.is_some_and(|authorization| authorization.borrow().launch_curtain());
+			.is_some_and(|authorization| authorization.borrow().options().launch_curtain);
 		let Some(live) = guard.live() else {
 			return SessionOffers {
 				game_mode: true,

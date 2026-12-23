@@ -73,11 +73,13 @@ impl InputHandler {
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		gamepad_config: GamepadConfig,
 		device_tag: Option<String>,
+		controllers: Vec<GamepadInfo>,
 	) -> Result<Self, StreamSetupError> {
 		Self::with_gamepads(
 			input_tx,
 			stop_session_manager,
 			gamepad_config,
+			controllers,
 			move |info: &GamepadInfo, route: FeedbackRoute, identity: VirtualIdentity| {
 				Gamepad::new(info, route, identity, device_tag.as_deref())
 			},
@@ -88,6 +90,7 @@ impl InputHandler {
 		input_tx: calloop::channel::Sender<CaptureInputEvent>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		gamepad_config: GamepadConfig,
+		controllers: Vec<GamepadInfo>,
 		create_gamepad: F,
 	) -> Result<Self, StreamSetupError>
 	where
@@ -114,7 +117,14 @@ impl InputHandler {
 					let local = tokio::task::LocalSet::new();
 					local
 						.run_until(async move {
-							run_gamepad_handler(gamepad_rx, stop_session_manager, gamepad_config, create_gamepad).await;
+							run_gamepad_handler(
+								gamepad_rx,
+								stop_session_manager,
+								gamepad_config,
+								controllers,
+								create_gamepad,
+							)
+							.await;
 						})
 						.await;
 				});
@@ -134,6 +144,14 @@ impl InputHandler {
 			permissions: ClientPermissions::ALL,
 			paused: false,
 		})
+	}
+
+	/// The pad a new client picked for its controllers, before the host's choice.
+	pub(super) async fn choose_gamepad(&self, choice: Option<gamepad::VirtualIdentity>) -> Result<(), InputStopped> {
+		self.gamepad_tx
+			.send(GamepadCommand::Choice(choice))
+			.await
+			.map_err(|_| InputStopped)
 	}
 
 	/// Follow the client's permissions. If it lost one while streaming,

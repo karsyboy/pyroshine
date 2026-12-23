@@ -515,8 +515,7 @@ fn context(args: &Args, settings: Settings, cycle: u32) -> SessionContext {
 		hdr_mode: None,
 		client_ip: Ipv4Addr::LOCALHOST.into(),
 		client_identity: None,
-		vrr_requested: args.vrr,
-		launch_curtain: false,
+		options: moonshine_core::session::ClientOptions::with_vrr(args.vrr),
 		browser: None,
 	}
 }

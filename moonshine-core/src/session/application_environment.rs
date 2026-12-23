@@ -57,7 +57,7 @@ pub(super) fn snapshot(context: &SessionContext, hdr_supported: bool) -> HashMap
 		"MOONSHINE_CLIENT_AUDIO_CHANNEL_MASK".into(),
 		context.audio_channel_mask.to_string(),
 	);
-	env.insert("MOONSHINE_CLIENT_VRR".into(), context.vrr_requested.to_string());
+	env.insert("MOONSHINE_CLIENT_VRR".into(), context.options.vrr_requested.to_string());
 	// Unlike an epoch or an application ID, this identifies one launch even
 	// across service restarts. It is not a credential and is not used for auth.
 	env.insert("MOONSHINE_SESSION_ID".into(), uuid::Uuid::new_v4().to_string());
@@ -90,8 +90,7 @@ mod tests {
 			hdr_mode: None,
 			client_ip: std::net::Ipv4Addr::LOCALHOST.into(),
 			client_identity: Some("not-an-environment-value".into()),
-			vrr_requested: true,
-			launch_curtain: false,
+			options: crate::session::ClientOptions::with_vrr(true),
 			browser: None,
 		}
 	}

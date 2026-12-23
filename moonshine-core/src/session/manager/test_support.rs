@@ -109,7 +109,7 @@ impl SessionManager {
 
 	pub(crate) async fn authorize_encrypted_rtsp_for_test(&self, client_ip: IpAddr, keys: SessionKeyData) {
 		let mut guard = self.core.lock().await;
-		guard.rotate_authorization(client_ip, false, false, None).unwrap();
+		guard.rotate_authorization(client_ip, Default::default(), None).unwrap();
 		let keys = keys.with_rtsp_encryption(true);
 		guard.key_ledger.reserve_rtsp_key(&keys).unwrap();
 		let keys = guard.key_ledger.publish(keys);
@@ -121,7 +121,7 @@ impl SessionManager {
 impl<B: SessionBackend> SessionCore<B> {
 	pub(crate) async fn authorize_client_for_test(&self, client_ip: IpAddr) -> StreamAuthorization {
 		let mut guard = self.lock().await;
-		guard.rotate_authorization(client_ip, false, false, None).unwrap();
+		guard.rotate_authorization(client_ip, Default::default(), None).unwrap();
 		guard.authorization_tx.as_ref().unwrap().borrow().clone()
 	}
 }

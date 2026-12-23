@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio_enet::{Host, HostConfig};
 
+use self::input::gamepad::GamepadInfo;
 pub use self::input::gamepad::{GamepadConfig, GamepadEmulation, MotionProfile, PlayStationFallback, XboxFallback};
 pub use self::input::touchpad::{GamepadOverride, TouchpadConfig, TouchpadGesture, TouchpadMode, TouchpadToggle};
 use self::{feedback::FeedbackCommand, input::InputHandler};
@@ -118,6 +119,7 @@ impl ControlStream {
 		input_tx: calloop::channel::Sender<CaptureInputEvent>,
 		controls: ClientControls,
 		device_tag: Option<String>,
+		controllers: Vec<GamepadInfo>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, StreamSetupError> {
 		let input_handler = InputHandler::new(
@@ -125,6 +127,7 @@ impl ControlStream {
 			stop_session_manager.clone(),
 			config.gamepad.clone(),
 			device_tag,
+			controllers,
 		)?;
 
 		let socket_address = SocketAddr::new(
