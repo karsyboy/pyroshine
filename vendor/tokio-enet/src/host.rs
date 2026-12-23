@@ -1497,25 +1497,9 @@ impl Host {
             return Ok(());
         }
 
-        // Track unsequenced window.
-        let index = unsequenced_group.wrapping_sub(peer.incoming_unsequenced_group);
-        if index >= peer::UNSEQUENCED_WINDOW_SIZE as u16 {
+        if !peer.accept_unsequenced(unsequenced_group) {
             return Ok(());
         }
-
-        if index >= peer::UNSEQUENCED_WINDOW_SIZE as u16 - 32 {
-            // Window shifted far enough, realign to window boundary.
-            peer.incoming_unsequenced_group = unsequenced_group
-                .wrapping_sub(unsequenced_group % peer::UNSEQUENCED_WINDOW_SIZE as u16);
-            peer.unsequenced_window = [0; peer::UNSEQUENCED_WINDOW_SIZE / 32];
-        }
-
-        let window_idx = (unsequenced_group / 32) as usize % (peer::UNSEQUENCED_WINDOW_SIZE / 32);
-        let bit = 1u32 << (unsequenced_group % 32);
-        if peer.unsequenced_window[window_idx] & bit != 0 {
-            return Ok(()); // duplicate
-        }
-        peer.unsequenced_window[window_idx] |= bit;
 
         let packet = Packet::new(&data, PacketMode::Unsequenced);
         self.queue_receive_event(peer_idx, channel_id, packet);

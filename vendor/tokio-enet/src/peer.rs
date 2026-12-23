@@ -51,6 +51,7 @@ pub const TIMEOUT_MAXIMUM: u32 = 30000;
 pub const PING_INTERVAL: u32 = 500;
 pub const UNSEQUENCED_WINDOWS: usize = 64;
 pub const UNSEQUENCED_WINDOW_SIZE: usize = 1024;
+const FREE_UNSEQUENCED_WINDOWS: usize = 32;
 
 /// A queued acknowledgement to be sent.
 #[derive(Debug, Clone)]
@@ -158,6 +159,26 @@ pub struct Peer {
 }
 
 impl Peer {
+    // As in C ENet: the window of groups already seen moves to the group's own
+    // window when that is another one. A group further ahead than the free
+    // windows is an old one from before the 16-bit number wrapped.
+    pub(crate) fn accept_unsequenced(&mut self, group: u16) -> bool {
+        let index = usize::from(group) % UNSEQUENCED_WINDOW_SIZE;
+        let window = group - index as u16;
+        let ahead = usize::from(group.wrapping_sub(self.incoming_unsequenced_group));
+        if ahead >= FREE_UNSEQUENCED_WINDOWS * UNSEQUENCED_WINDOW_SIZE {
+            return false;
+        }
+        if window != self.incoming_unsequenced_group {
+            self.incoming_unsequenced_group = window;
+            self.unsequenced_window = [0; UNSEQUENCED_WINDOW_SIZE / 32];
+        }
+        let bit = 1u32 << (index % 32);
+        let seen = self.unsequenced_window[index / 32] & bit != 0;
+        self.unsequenced_window[index / 32] |= bit;
+        !seen
+    }
+
     pub(crate) fn new(id: PeerId, address: SocketAddr) -> Self {
         Self {
             id,
@@ -798,5 +819,33 @@ impl Peer {
             variance_ms = self.round_trip_time_variance,
             "RTT updated"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer() -> Peer {
+        Peer::new(PeerId(0), "127.0.0.1:1".parse().unwrap())
+    }
+
+    #[test]
+    fn unsequenced_groups_are_accepted_once_across_windows_and_the_wrap() {
+        let mut peer = peer();
+        for group in (1..=u16::MAX).chain(0..=2000) {
+            assert!(peer.accept_unsequenced(group), "{group}");
+            assert!(!peer.accept_unsequenced(group), "{group} twice");
+        }
+    }
+
+    #[test]
+    fn unsequenced_groups_may_skip_but_not_come_from_an_earlier_window() {
+        let mut peer = peer();
+        assert!(peer.accept_unsequenced(5));
+        assert!(peer.accept_unsequenced(3));
+        // Everything between was lost.
+        assert!(peer.accept_unsequenced(20_000));
+        assert!(!peer.accept_unsequenced(4));
     }
 }
