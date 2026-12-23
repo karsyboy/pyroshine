@@ -3,6 +3,7 @@
 use crate::sandbox::StopError;
 use crate::session::AuthorizationReceiver;
 use crate::session::SessionContext;
+use crate::session::authorization::ClientMover;
 use crate::session::capture::CapturePacing;
 use crate::session::error::StreamError;
 use crate::session::failure::{SessionFailure, StopCauseSlot};
@@ -32,6 +33,7 @@ pub(crate) struct StartRequest {
 	pub capture_pacing: CapturePacing,
 	pub generation: AuthorizationGeneration,
 	pub authorization_rx: AuthorizationReceiver,
+	pub mover: ClientMover,
 	pub launch: LaunchProgress,
 	/// Where the client's requests for another mode go.
 	pub mode_requests: watch::Sender<NewestRequest>,

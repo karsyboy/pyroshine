@@ -264,11 +264,14 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 		}
 	}
 
-	/// Whether `grant` belongs to the current generation.
+	/// Whether `grant` belongs to the current generation, and its client is still
+	/// where the grant says: what was negotiated for one address does not hold at
+	/// another.
 	pub(super) fn is_current(&self, grant: &StreamAuthorization) -> bool {
-		self.authorization_tx
-			.as_ref()
-			.is_some_and(|tx| tx.borrow().generation() == grant.generation())
+		self.authorization_tx.as_ref().is_some_and(|tx| {
+			let current = tx.borrow();
+			current.generation() == grant.generation() && current.client_ip() == grant.client_ip()
+		})
 	}
 
 	pub(super) fn live(&mut self) -> Option<&mut LiveSession<B>> {

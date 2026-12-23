@@ -19,6 +19,7 @@
 
 use crate::session::error::{SessionError, SessionManagerError};
 use crate::session::ids::SessionEpoch;
+use crate::session::stream::encryption::{EncryptionMode, EncryptionPolicy};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -149,6 +150,8 @@ pub struct SessionManagerConfig {
 	/// How long after its client left the session is ended, if ever.
 	pub close_after_disconnect: Option<Duration>,
 	pub inhibit_sleep: bool,
+	/// Where a client's stream may go when its address changes.
+	pub encryption_policy: EncryptionPolicy,
 	/// `[frame_limit]`, applied when an application launches.
 	pub frame_limit: FrameLimitConfig,
 	/// `[sandbox]`, for each application.
@@ -173,6 +176,7 @@ impl SessionManagerConfig {
 			pause_after_disconnect: seconds(settings.stream.pause_after_disconnect_secs),
 			close_after_disconnect: seconds(settings.stream.close_after_disconnect_secs),
 			inhibit_sleep: settings.inhibit_sleep,
+			encryption_policy: settings.stream.encryption_policy(),
 			frame_limit: settings.frame_limit.clone(),
 			sandbox: settings.sandbox.clone(),
 			encoder_table,
@@ -369,6 +373,12 @@ impl SessionManager {
 		peer: IpAddr,
 	) -> Option<(StreamAuthorization, Option<crate::session::keys::ActiveKeys>)> {
 		self.core.authorize_rtsp(peer).await
+	}
+
+	/// The ANNOUNCE of `grant` was accepted under `mode`: the client's stream may
+	/// follow it to where the policy asks for no more.
+	pub(crate) async fn record_encryption_mode(&self, grant: &StreamAuthorization, mode: EncryptionMode) {
+		self.core.record_encryption_mode(grant, mode).await;
 	}
 
 	/// Set the video and audio stream contexts after receiving RTSP ANNOUNCE.

@@ -346,6 +346,19 @@ of it, so you can open its settings and change the resolution. Smaller windows
 are scaled up. To render at a different internal resolution on purpose, use
 [Gamescope](#use-gamescope-with-the-clients-resolution).
 
+### Change networks during a stream
+
+Nightjar keeps a stream when your device gets another address, for example when you unplug
+the cable and Wi-Fi takes over. It is on by default, except on mobile data: for that, set
+**Seamless network roaming** in Nightjar's settings to **Any network**.
+
+The device must still reach this PC at the address it connected to. A stream you started
+with the PC's home address cannot continue outside your home. With a VPN such as Tailscale
+or WireGuard, connect to the PC's VPN address: it works everywhere.
+
+If the stream started without encryption at home and the device moves outside, Nightjar
+reconnects instead, because Pyroshine then encrypts the stream.
+
 ## Bug reports
 
 ### Collect a support bundle

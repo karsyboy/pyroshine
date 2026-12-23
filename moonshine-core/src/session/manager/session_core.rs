@@ -9,6 +9,7 @@ use crate::session::authorization::StreamAuthorization;
 use crate::session::error::SessionManagerError;
 use crate::session::keys::RtspKeyError;
 use crate::session::status::ManagerStatus;
+use crate::session::stream::encryption::EncryptionMode;
 use crate::session::stream::video::VideoStreamContext;
 use async_shutdown::ShutdownManager;
 use moonshine_management::dto::{ClientPermissions, ClientSettings};
@@ -183,7 +184,24 @@ impl<B: SessionBackend> SessionCore<B> {
 			return None;
 		}
 		let keys = guard.keys_tx.as_ref().map(|tx| tx.borrow().clone());
-		Some((authorization, keys.filter(|keys| keys.rtsp_encrypted)))
+		let keys = keys.filter(|keys| keys.rtsp_encrypted);
+		// Plaintext RTSP knows its client by the address alone. That is no proof at
+		// an address it moved to, which it may share with others.
+		if authorization.roamed() && keys.is_none() {
+			tracing::warn!(%peer, "Refused plaintext RTSP from the address that the client moved to");
+			return None;
+		}
+		Some((authorization, keys))
+	}
+
+	/// The ANNOUNCE of `grant` was accepted under `mode`.
+	pub(super) async fn record_encryption_mode(&self, grant: &StreamAuthorization, mode: EncryptionMode) {
+		let guard = self.lock().await;
+		if guard.is_current(grant)
+			&& let Some(tx) = &guard.authorization_tx
+		{
+			tx.send_modify(|authorization| authorization.record_encryption_mode(mode));
+		}
 	}
 
 	/// Context of the live session, including one inside a transition.

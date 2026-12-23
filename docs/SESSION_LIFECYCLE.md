@@ -88,6 +88,18 @@ Negotiation invariants:
 - Media PINGs must come from that address and, for clients announcing
   `ML_FF_SESSION_ID_V1`, echo the generation's ping payload; source ports may
   differ for NAT. A PING discovers an endpoint but cannot activate a paused epoch.
+- Within a generation the address changes only through `ClientMover`, after the
+  client proved the new one to the control stream (`stream/control/roaming.rs`).
+  Everything that admits or sends by address reads it from the authorization, so
+  nothing goes to the old address from then on, and video, audio and microphone
+  resume with the client's next datagrams. The generation, keys, input and epochs
+  stay. The move and its conditions are one atomic step: the generation is current
+  and not dismissed, the client uses session identifiers, and `EncryptionPolicy`
+  asks for no more at the new address than the ANNOUNCE satisfied. Otherwise the
+  client must resume and negotiate again. A grant from before the move cannot
+  announce or play, and a client that moved negotiates over encrypted RTSP only,
+  because it may share the new address with others. Sequence numbers belong to the
+  key (`KeyNonces`), as for every other AES-GCM use of it.
 - The control stream (`stream/control/peers.rs`) admits candidates by address
   and connect data, but dispatches only the peer that authenticates with the
   HTTPS-delivered AES-GCM key. Only that active peer extends the stream timeout

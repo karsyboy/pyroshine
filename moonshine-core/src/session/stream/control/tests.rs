@@ -551,6 +551,7 @@ mod enet {
 
 			let host = Host::new(HostConfig {
 				address: Some(SocketAddr::new(CLIENT_IP.into(), 0)),
+				intercept: Some(crate::session::stream::control::roaming::is_roaming),
 				peer_count: 16,
 				channel_limit: 0x30,
 				..Default::default()
@@ -642,6 +643,8 @@ mod enet {
 				ControlStreamContext {
 					keys_rx,
 					authorization_rx,
+					mover: crate::session::authorization::ClientMover::new(&authorization_tx),
+					encryption_policy: Default::default(),
 					presence: presence_tx,
 					launch: LaunchProgress {
 						started: std::time::Instant::now(),
@@ -1394,6 +1397,91 @@ mod enet {
 		let presence = server.presence.clone();
 		server.cancel().await;
 		assert!(!presence.borrow().attached, "a stopped control stream owns no client");
+	}
+
+	/// A client proves a new address with its launch key, and the connection,
+	/// its input and its stream go on there. A copy of its request does not.
+	#[tokio::test]
+	async fn a_client_moves_to_the_address_it_proves() {
+		use crate::session::stream::control::roaming::RoamingClient;
+		let mut server = Server::start(60);
+		let mut client = server.connect().await;
+		client.send(&KEY, &ping()).await;
+		assert!(server.presence().attached);
+		while server.idr.try_recv().is_ok() {}
+		server.authorization_tx.send_modify(|authorization| {
+			authorization.require_session_id();
+			authorization.record_media_encryption(true);
+		});
+		let generation = server.authorization_tx.borrow().generation();
+		let address = |server: &Server| server.authorization_tx.borrow().client_ip();
+
+		let bind = |ip: &'static str| tokio::net::UdpSocket::bind((ip, 0));
+		let (moved, thief) = (bind("127.0.0.2").await.unwrap(), bind("127.0.0.9").await.unwrap());
+		let mut answer = [0u8; 128];
+		let within = Duration::from_millis(500);
+		let mut roaming = RoamingClient::new(KEY);
+		let probe = roaming.probe(7);
+		moved.send_to(&probe, server.addr).await.unwrap();
+		let (len, _) = tokio::time::timeout(within, moved.recv_from(&mut answer))
+			.await
+			.expect("a challenge")
+			.unwrap();
+		let challenge = roaming.challenge(&answer[..len], 7);
+		assert_eq!(address(&server), CLIENT_IP, "a request alone moves nothing");
+
+		let confirm = roaming.confirm(challenge);
+		for datagram in [&probe, &confirm] {
+			thief.send_to(datagram, server.addr).await.unwrap();
+		}
+		let stolen = tokio::time::timeout(Duration::from_millis(100), thief.recv_from(&mut answer)).await;
+		assert!(stolen.is_err(), "copies get no answer");
+		assert_eq!(address(&server), CLIENT_IP);
+
+		let confirm = roaming.confirm(challenge);
+		moved.send_to(&confirm, server.addr).await.unwrap();
+		let mut migrated = false;
+		let mut continued = false;
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while !(migrated && continued) && Instant::now() < deadline {
+			let Ok(received) = tokio::time::timeout(within, moved.recv_from(&mut answer)).await else {
+				continue;
+			};
+			let datagram = &answer[..received.unwrap().0];
+			if roaming.is_migrated(datagram, challenge) {
+				migrated = true;
+			} else {
+				// ENet's own pings.
+				continued = true;
+			}
+		}
+		assert!(migrated && continued, "answered {migrated}, connection {continued}");
+		assert_eq!(address(&server), Ipv4Addr::new(127, 0, 0, 2));
+		assert_eq!(server.authorization_tx.borrow().generation(), generation);
+		assert!(server.idr.try_recv().is_ok(), "a picture to start from");
+		assert!(server.presence().attached);
+		server.cancel().await;
+	}
+
+	/// Datagrams that only look like a roaming client's need no key. They must not
+	/// keep a client that vanished attached.
+	#[tokio::test]
+	async fn a_flood_of_forged_requests_does_not_hold_a_silent_client() {
+		let server = Server::start(SHORT_TIMEOUT);
+		let mut client = server.connect().await;
+		client.send(&KEY, &ping()).await;
+		assert!(server.presence().attached);
+		let anyone = tokio::net::UdpSocket::bind("127.0.0.9:0").await.unwrap();
+		let mut forged = [0u8; 52];
+		forged[..4].copy_from_slice(&[0x0f, 0xfe, 0x52, 0x4d]);
+		let deadline = Instant::now() + timeouts(6.0);
+		while server.presence().attached && Instant::now() < deadline {
+			anyone.send_to(&forged, server.addr).await.unwrap();
+			// ENet answers, but the client says nothing.
+			client.pump(Duration::from_millis(5)).await;
+		}
+		assert!(!server.presence().attached);
+		server.cancel().await;
 	}
 
 	/// A client that vanishes without an ENet disconnect (crash, suspend,

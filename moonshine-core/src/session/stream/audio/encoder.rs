@@ -871,6 +871,25 @@ mod tests {
 			.unwrap();
 		assert_eq!(&buf[..len], b"direct-audio");
 
+		// A client that proved another address is not reached at the old one.
+		use crate::session::stream::encryption::EncryptionPolicy;
+		auth_tx.send_modify(|authorization| {
+			authorization.require_session_id();
+			authorization.record_media_encryption(true);
+		});
+		let mover = crate::session::authorization::ClientMover::new(&auth_tx);
+		for (address, outcome) in [
+			("127.0.0.3", DirectSendOutcome::Drop),
+			("127.0.0.1", DirectSendOutcome::Sent),
+		] {
+			assert!(mover.move_client(
+				AuthorizationGeneration::new(1),
+				address.parse().unwrap(),
+				EncryptionPolicy::new(0, 0)
+			));
+			assert_eq!(target.try_send(AuthorizationGeneration::new(1), b"moved"), outcome);
+		}
+
 		// Pause clears the target immediately.
 		target.publish(true, true, AuthorizationGeneration::new(1), None);
 		assert_eq!(

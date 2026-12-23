@@ -1,7 +1,8 @@
 //! Sunshine-compatible network classification and stream encryption policy.
 use std::net::{IpAddr, Ipv6Addr};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// From the least to the most encryption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EncryptionMode {
 	Never,
 	Opportunistic,

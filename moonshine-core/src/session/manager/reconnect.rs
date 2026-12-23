@@ -4,7 +4,7 @@
 use crate::session::ResumeRequest;
 use crate::session::SessionContext;
 use crate::session::SessionKeyData;
-use crate::session::authorization::StreamAuthorization;
+use crate::session::authorization::{ClientMover, StreamAuthorization};
 use crate::session::capture::CapturePacing;
 use crate::session::error::{SessionError, StreamError};
 use crate::session::lifecycle::StartLatch;
@@ -92,11 +92,12 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 				SessionError::Replaced
 			});
 		}
-		let authorization_rx = self
+		let authorization_tx = self
 			.authorization_tx
 			.as_ref()
-			.map(watch::Sender::subscribe)
 			.expect("a current grant implies an authorization channel");
+		let authorization_rx = authorization_tx.subscribe();
+		let mover = ClientMover::new(authorization_tx);
 		let Some(keys) = self.keys_tx.as_ref().map(|keys_tx| keys_tx.borrow().clone()) else {
 			tracing::warn!("StartSession rejected: the session has no published keys");
 			return Err(SessionError::NoKeys);
@@ -137,6 +138,7 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 					capture_pacing,
 					generation,
 					authorization_rx,
+					mover,
 					launch: LaunchProgress {
 						started: Instant::now(),
 						foreground: live.record.foreground.clone(),
@@ -605,9 +607,15 @@ fn publish_pending<B: SessionBackend>(
 	pending: PendingStreams,
 	session_id_v1: bool,
 ) {
+	let encrypted = pending.video.encrypt_video && pending.audio.encrypt_audio;
 	guard.pending = Some(pending);
 	guard.progress_at = Instant::now();
-	if session_id_v1 && let Some(tx) = &guard.authorization_tx {
-		tx.send_modify(StreamAuthorization::require_session_id);
+	if let Some(tx) = &guard.authorization_tx {
+		tx.send_modify(|authorization| {
+			authorization.record_media_encryption(encrypted);
+			if session_id_v1 {
+				authorization.require_session_id();
+			}
+		});
 	}
 }

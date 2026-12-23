@@ -236,3 +236,28 @@ fn encryption_mode_change_reconfigures_but_key_refresh_does_not() {
 		ReconnectDecision::FastResume
 	);
 }
+
+/// What was agreed for one address does not hold at the one a client moves to,
+/// where others may be too.
+#[tokio::test]
+async fn a_moved_client_negotiates_only_over_encrypted_rtsp() {
+	use crate::session::authorization::ClientMover;
+	use crate::session::stream::encryption::EncryptionPolicy;
+	let manager = SessionManager::for_test(ShutdownManager::new());
+	let (home, away) = ("192.168.1.20".parse().unwrap(), "203.0.113.9".parse().unwrap());
+	let before = manager.authorize_client_for_test(home).await;
+	assert!(manager.authorize_rtsp(home).await.is_some(), "plaintext, as before");
+	{
+		let guard = manager.core.lock().await;
+		let tx = guard.authorization_tx.as_ref().unwrap();
+		tx.send_modify(|authorization| {
+			authorization.require_session_id();
+			authorization.record_media_encryption(true);
+		});
+		let mover = ClientMover::new(tx);
+		assert!(mover.move_client(before.generation(), away, EncryptionPolicy::default()));
+		assert!(!guard.is_current(&before), "an ANNOUNCE from before the move");
+	}
+	assert!(manager.authorize_rtsp(home).await.is_none());
+	assert!(manager.authorize_rtsp(away).await.is_none());
+}

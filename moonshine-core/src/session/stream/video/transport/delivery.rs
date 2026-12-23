@@ -144,8 +144,9 @@ struct Delivery {
 	sender: PacketSender,
 	started: bool,
 	paused: bool,
-	/// The discovered endpoint and the generation that discovered it.
-	endpoint: Option<(AuthorizationGeneration, SocketAddr)>,
+	/// The discovered endpoint, for the generation and the move it was
+	/// discovered in.
+	endpoint: Option<((AuthorizationGeneration, u32), SocketAddr)>,
 	window: TransportWindow,
 	queue_drops: EgressQueueDrops,
 	/// Rate-limits the GSO-fallback warning.
@@ -228,7 +229,7 @@ impl Delivery {
 		let authorization = self.sender.authorization.borrow();
 		if authorization.admits_media_ping(MediaStream::Video, address, datagram) {
 			tracing::trace!("Received video stream PING message from {address}.");
-			self.endpoint = Some((authorization.generation(), address));
+			self.endpoint = Some(((authorization.generation(), authorization.moves()), address));
 		} else {
 			tracing::debug!(%address, len = datagram.len(), "Ignoring unauthorized video endpoint discovery datagram");
 		}
@@ -250,8 +251,8 @@ impl Delivery {
 
 	/// Where the active epoch's frames may be sent now.
 	fn deliverable(&self) -> Option<SocketAddr> {
-		let current = self.sender.authorization.borrow().generation();
-		deliverable(self.endpoint, self.enabled(), self.sender.generation, current)
+		let current = self.sender.authorization.borrow();
+		deliverable(self.endpoint, self.enabled(), self.sender.generation, &current)
 	}
 
 	fn update_demand(&self) {
@@ -355,7 +356,13 @@ impl Delivery {
 		// Checked between paced chunks, where the sender does not await.
 		let pauses = sender.pauses.clone();
 		let mut authorization = sender.authorization.clone();
-		let mut authorized = authorization.borrow_and_update().generation() == generation;
+		let (mut authorized, roamed) = {
+			let current = authorization.borrow_and_update();
+			(current.generation() == generation, current.roamed())
+		};
+		let pacing = sender
+			.pacing
+			.map(|pacing| if roamed { pacing.on_an_unknown_link() } else { pacing });
 		let should_stop = move || {
 			if authorization.has_changed().unwrap_or(false) {
 				authorized = authorization.borrow_and_update().generation() == generation;
@@ -365,7 +372,7 @@ impl Delivery {
 		let send = stop.wrap_cancel(
 			sender
 				.socket
-				.send_batch_interruptible(batch, address, sender.pacing, should_stop),
+				.send_batch_interruptible(batch, address, pacing, should_stop),
 		);
 		let sent = while_authorized(&mut sender.pauses, &mut sender.authorization, generation, send).await;
 		match sent {
@@ -452,16 +459,18 @@ fn trace_frame(batch: &ShardBatch, stats: &SendStats, fps: u32) {
 
 /// The endpoint a batch may be sent to: only once started and not paused, only
 /// to the endpoint the active epoch's generation discovered, and only while
-/// that generation is the current authorization.
+/// that generation is the current authorization. After a move only a new PING
+/// tells where the client is; until then the encoder waits, and starts with the
+/// key frame that the move asked for.
 fn deliverable(
-	client_address: Option<(AuthorizationGeneration, SocketAddr)>,
+	client_address: Option<((AuthorizationGeneration, u32), SocketAddr)>,
 	enabled: bool,
 	active_generation: AuthorizationGeneration,
-	current_generation: AuthorizationGeneration,
+	current: &StreamAuthorization,
 ) -> Option<SocketAddr> {
 	client_address
 		.filter(|(discovered, _)| {
-			enabled && *discovered == active_generation && current_generation == active_generation
+			enabled && current.generation() == active_generation && *discovered == (active_generation, current.moves())
 		})
 		.map(|(_, address)| address)
 }

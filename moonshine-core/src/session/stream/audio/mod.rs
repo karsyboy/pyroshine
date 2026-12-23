@@ -473,6 +473,24 @@ mod tests {
 		.await
 		.unwrap();
 		assert!(receives(&old, &[1]).await);
+
+		// The client proves another address and comes back: nothing goes to the
+		// old one meanwhile.
+		use crate::session::stream::encryption::EncryptionPolicy;
+		auth_tx.send_modify(|authorization| authorization.record_media_encryption(true));
+		let mover = crate::session::authorization::ClientMover::new(&auth_tx);
+		assert!(mover.move_client(
+			AuthorizationGeneration::new(1),
+			"127.0.0.3".parse().unwrap(),
+			EncryptionPolicy::new(0, 0)
+		));
+		tx.send(AudioPacketMessage::Packet {
+			generation: AuthorizationGeneration::new(1),
+			data: vec![9],
+		})
+		.await
+		.unwrap();
+		assert!(!receives(&old, &[9]).await);
 		let pause = || async {
 			let (ready, waiting) = tokio::sync::oneshot::channel();
 			tx.send(AudioPacketMessage::Pause(ready)).await.unwrap();

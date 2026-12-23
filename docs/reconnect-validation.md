@@ -165,3 +165,11 @@ For a full stop, run several launch → stream → quit cycles and confirm
 `pgrep -P "$(pgrep -x pyroshine)" -x Xwayland` returns nothing and no new
 `/tmp/.X*-lock` remains after each `Session stopped; ready for a new session.`;
 a resume keeps the same XWayland PID and display.
+
+## A client that changes its address
+
+With roaming ([client integration](CLIENT_INTEGRATION.md#a-client-whose-address-changes))
+no reconnect happens. Remove the client's address during a stream and add another: the log
+names both addresses once, the same generation goes on, and picture, sound, microphone and
+held keys continue. Repeat with PyroWave between two wired ends, and from an unencrypted LAN
+stream to a WAN address: that one is refused and must end in a resume with encryption.

@@ -158,6 +158,19 @@ pub(crate) struct FramePacing {
 	pub burst_bps: u64,
 }
 
+impl FramePacing {
+	/// The pacing for a client that left the link it was made for: a PyroWave
+	/// frame spreads across its bitrate window again. The burst of a conventional
+	/// frame depends on the bitrate, and `link_bps` on this host.
+	pub(crate) fn on_an_unknown_link(self) -> Self {
+		let link_paced = !self.frame_interval.is_zero();
+		Self {
+			burst_bps: if link_paced { 0 } else { self.burst_bps },
+			..self
+		}
+	}
+}
+
 /// A late frame finishes within this many tenths of its capture slot, so the
 /// frame captured at the next tick does not wait behind it.
 pub(in crate::session::stream::video) const LATE_FRAME_SLOT_TENTHS: u32 = 9;
@@ -1461,6 +1474,28 @@ mod tests {
 			.deadline_for(300)
 			.saturating_duration_since(origin + Duration::from_millis(5));
 		assert!(remainder >= Duration::from_millis(4), "{remainder:?}");
+	}
+
+	#[test]
+	fn only_a_link_paced_frame_slows_down_on_an_unknown_link() {
+		let link_paced = FramePacing {
+			bitrate_bps: 200_000_000,
+			frame_interval: Duration::from_millis(16),
+			link_bps: 2_000_000_000,
+			burst_bps: 800_000_000,
+		};
+		assert_eq!(
+			link_paced.on_an_unknown_link(),
+			FramePacing {
+				burst_bps: 0,
+				..link_paced
+			}
+		);
+		let conventional = FramePacing {
+			frame_interval: Duration::ZERO,
+			..link_paced
+		};
+		assert_eq!(conventional.on_an_unknown_link(), conventional);
 	}
 
 	/// A client reports arrivals by the RTP sequence number, which the sender
