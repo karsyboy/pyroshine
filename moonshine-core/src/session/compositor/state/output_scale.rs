@@ -43,7 +43,7 @@ impl MoonshineCompositor {
 	/// The transform of the window receiving pointer input, which absolute and
 	/// relative pointer motion must invert, and which the cursor is drawn with.
 	/// Gamescope: `focusedWindowScaleX/Y` follow the input focus window.
-	pub(super) fn input_output_scale(&self) -> Option<SceneTransform> {
+	pub(in crate::session::compositor) fn input_output_scale(&self) -> Option<SceneTransform> {
 		match self.focus.pointer.as_ref() {
 			Some(window) => self.layer_output_scale(window),
 			None => self.compute_output_scale(),
@@ -166,6 +166,20 @@ impl MoonshineCompositor {
 		))
 	}
 
+	/// Where the output shows a scene point: the inverse of [`Self::output_to_scene`].
+	pub(in crate::session::compositor) fn scene_to_output(&self, point: Point<f64, Logical>) -> Point<f64, Logical> {
+		let Some((scale, origin)) = self.input_output_scale() else {
+			return point;
+		};
+		let origin = origin
+			.to_f64()
+			.to_logical(self.output.current_scale().fractional_scale());
+		Point::from((
+			(point.x - origin.x) * scale.scale_x + scale.offset_x,
+			(point.y - origin.y) * scale.scale_y + scale.offset_y,
+		))
+	}
+
 	/// Scene-space per output-pixel ratio for relative input, inverting the
 	/// output scaling (`1.0` per axis when no scaling is active).
 	pub fn scene_input_ratio(&self) -> (f64, f64) {
@@ -191,7 +205,7 @@ impl MoonshineCompositor {
 	/// Scaling the composed scene from the buffer size would apply that viewport
 	/// transform twice, causing fractional-scale clients to appear blurred or
 	/// cropped. Fall back to the buffer size only before a surface view exists.
-	fn surface_source_size(surface: &WlSurface) -> Option<(i32, i32)> {
+	pub(in crate::session::compositor) fn surface_source_size(surface: &WlSurface) -> Option<(i32, i32)> {
 		with_renderer_surface_state(surface, |st| {
 			select_surface_source_size(
 				st.surface_size().map(|s| (s.w, s.h)),

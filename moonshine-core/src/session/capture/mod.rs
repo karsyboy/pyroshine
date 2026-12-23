@@ -33,6 +33,7 @@
 //! provide. See `docs/CAPTURE_BACKENDS.md` for the contract a backend meets.
 
 pub(crate) mod admission;
+pub(crate) mod cursor;
 pub(crate) mod frame;
 pub(crate) mod input;
 pub(crate) mod phase_lock;
@@ -172,6 +173,9 @@ pub(crate) struct CaptureEndpoints {
 	/// Display phase lock reports for the capture clock; `None` for a backend
 	/// that does not own its clock (Desktop Mode follows the desktop's).
 	pub phase_lock: Option<calloop::channel::Sender<phase_lock::PhaseLockUpdate>>,
+	/// The pointer for a client that draws it itself; `None` for a backend
+	/// whose frames always show it (Desktop Mode).
+	pub cursor: Option<cursor::CursorEndpoint>,
 }
 
 /// Configuration of every backend; the session's backend uses its part.
@@ -184,8 +188,8 @@ pub(crate) struct CaptureSettings {
 
 /// A session's capture source before it runs.
 pub(crate) enum CaptureSource {
-	Isolated(Compositor),
-	Desktop(portal::PortalCapture),
+	Isolated(Box<Compositor>),
+	Desktop(Box<portal::PortalCapture>),
 }
 
 impl CaptureSource {
@@ -207,7 +211,7 @@ impl CaptureSource {
 					stop,
 					foreground_tx,
 				);
-				(Self::Isolated(compositor), endpoints)
+				(Self::Isolated(Box::new(compositor)), endpoints)
 			},
 			CaptureBackend::Desktop => {
 				let config = portal::PortalCaptureConfig {
@@ -222,7 +226,7 @@ impl CaptureSource {
 					resolution: context.resolution,
 				};
 				let (capture, endpoints) = portal::PortalCapture::new(config, stop, cause);
-				(Self::Desktop(capture), endpoints)
+				(Self::Desktop(Box::new(capture)), endpoints)
 			},
 		}
 	}

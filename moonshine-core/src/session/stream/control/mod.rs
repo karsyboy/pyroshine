@@ -11,6 +11,7 @@ pub use self::input::gamepad::{GamepadConfig, GamepadEmulation, MotionProfile, P
 pub use self::input::touchpad::{GamepadOverride, TouchpadConfig, TouchpadGesture, TouchpadMode, TouchpadToggle};
 use self::{feedback::FeedbackCommand, input::InputHandler};
 use crate::session::SessionContext;
+use crate::session::capture::cursor::CursorEndpoint;
 use crate::session::capture::frame::HdrModeState;
 use crate::session::capture::input::CaptureInputEvent;
 use crate::session::capture::phase_lock::PhaseLockUpdate;
@@ -29,6 +30,7 @@ mod peers;
 mod browser;
 mod cipher;
 mod connection;
+pub(crate) mod cursor;
 pub(crate) mod overlay;
 mod presence;
 mod protocol;
@@ -88,6 +90,7 @@ pub(crate) struct ControlStream {
 	input_handler: InputHandler,
 	host: Host,
 	phase_lock: Option<calloop::channel::Sender<PhaseLockUpdate>>,
+	cursor: Option<CursorEndpoint>,
 }
 
 impl ControlStream {
@@ -96,6 +99,7 @@ impl ControlStream {
 		address: String,
 		input_tx: calloop::channel::Sender<CaptureInputEvent>,
 		phase_lock: Option<calloop::channel::Sender<PhaseLockUpdate>>,
+		cursor: Option<CursorEndpoint>,
 		device_tag: Option<String>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, StreamSetupError> {
@@ -130,6 +134,7 @@ impl ControlStream {
 			input_handler,
 			host,
 			phase_lock,
+			cursor,
 		})
 	}
 
@@ -151,6 +156,7 @@ impl ControlStream {
 			audio,
 			hdr_metadata,
 			phase_lock: self.phase_lock,
+			cursor: self.cursor,
 		};
 		tokio::spawn(async move {
 			let _worker = worker;

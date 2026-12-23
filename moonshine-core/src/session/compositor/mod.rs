@@ -8,6 +8,7 @@
 //! scene rendered into GBM-backed DMA-BUFs.
 
 mod capture;
+mod client_cursor;
 mod color_management;
 mod color_render;
 mod cursor;

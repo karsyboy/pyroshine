@@ -39,16 +39,16 @@ impl Rng {
 	}
 }
 
-const KNOWN_TYPES: [u16; 20] = [
+const KNOWN_TYPES: [u16; 21] = [
 	0x0001, 0x0109, 0x010b, 0x010e, 0x0200, 0x0201, 0x0204, 0x0206, 0x0302, 0x0301, 0x0307, 0x5500, 0x5501, 0x5502,
-	0x5503, 0x5530, 0x5510, 0x5536, 0x5537, 0x553d,
+	0x5503, 0x5530, 0x5510, 0x5536, 0x5537, 0x553d, 0x5540,
 ];
 
 /// A client may wait for the answer to a message that DESCRIBE lists, so
 /// nothing is listed that the control stream does not know.
 #[test]
 fn every_advertised_control_message_is_handled() {
-	let everything = crate::extensions::SessionOffers { phase_lock: true };
+	let everything = crate::extensions::SessionOffers { game_mode: true };
 	let advertised = crate::extensions::control_messages(everything);
 	assert!(!advertised.is_empty());
 	for id in advertised {
@@ -76,6 +76,7 @@ fn fixtures() -> Vec<Vec<u8>> {
 		plaintext_control(0x5536, &[1, 1, 0, 0]),
 		plaintext_control(0x5537, &[1; 16]),
 		plaintext_control(0x553d, &[1, 1, 0xe8, 0x03]),
+		plaintext_control(0x5540, &[2, 1, 96, 0, 3]),
 		input_data(&key_down),
 		encode_client_control(&KEY, 9, &input_data(&key_down)),
 	]
@@ -327,6 +328,7 @@ fn arbitrary_bytes_never_panic() {
 }
 
 mod enet {
+	use crate::session::capture::cursor::{CursorEndpoint, CursorShape, CursorView};
 	use crate::session::ids::AuthorizationGeneration;
 	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 	use std::sync::atomic::{AtomicUsize, Ordering};
@@ -499,6 +501,9 @@ mod enet {
 		presence: watch::Receiver<ClientPresence>,
 		/// The video stream's clock and frame counts.
 		video: VideoStreamHandle,
+		/// Whether the client draws the pointer, as told to the compositor.
+		separations: calloop::channel::Channel<bool>,
+		cursor_tx: watch::Sender<Option<CursorView>>,
 		/// Display phase lock updates forwarded to the capture clock.
 		phase_lock: Arc<Mutex<Vec<PhaseLockUpdate>>>,
 	}
@@ -569,6 +574,8 @@ mod enet {
 					}
 				}
 			});
+			let (separate, separations) = calloop::channel::channel();
+			let (cursor_tx, view) = watch::channel(None);
 			let input_handler = InputHandler::new(input_tx, stop.clone(), Default::default(), None).unwrap();
 			let (video_handle, probe) = VideoStreamHandle::for_test();
 			let video_pauses = Arc::new(AtomicUsize::new(0));
@@ -597,6 +604,7 @@ mod enet {
 				input_handler,
 				host,
 				phase_lock: Some(phase_lock_tx),
+				cursor: Some(CursorEndpoint { separate, view }),
 			}
 			.start(
 				Duration::from_secs(stream_timeout),
@@ -623,6 +631,8 @@ mod enet {
 				idr: probe.idr_rx,
 				presence,
 				video: video_handle,
+				separations,
+				cursor_tx,
 				phase_lock,
 			}
 		}
@@ -699,6 +709,76 @@ mod enet {
 			})
 			.expect("control port released");
 		}
+	}
+
+	/// A client draws the pointer from its request until it stops or leaves; the
+	/// compositor is told each time, and the next client starts without it.
+	#[tokio::test]
+	async fn the_pointer_is_separate_only_while_the_client_draws_it() {
+		let draw = plaintext_control(0x5540, &[2, 1, 127, 0, 3]);
+		let stop = plaintext_control(0x5540, &[2, 0, 0, 0, 0]);
+		let kinds = |client: &Client, key: &[u8]| -> Vec<(u16, u8)> {
+			client
+				.feedback(key)
+				.iter()
+				.map(|message| (u16::from_le_bytes([message[0], message[1]]), message[5]))
+				.filter(|(message_type, _)| [0x5541, 0x5542].contains(message_type))
+				.collect()
+		};
+		let view = CursorView {
+			shape: CursorShape::Default,
+			visible: true,
+			position: (1, 2),
+			clip: None,
+			warps: 0,
+		};
+		let mut server = Server::start(60);
+		let mut client = server.connect().await;
+		server.cursor_tx.send_replace(Some(view.clone()));
+		client.send(&KEY, &ping()).await;
+		assert!(kinds(&client, &KEY).is_empty(), "it asked for nothing");
+		assert!(server.separations.try_recv().is_err());
+
+		server.cursor_tx.send_replace(None);
+		client.send(&KEY, &draw).await;
+		assert_eq!(server.separations.try_recv(), Ok(true));
+		assert!(kinds(&client, &KEY).is_empty(), "the frames may still show it");
+		server.cursor_tx.send_replace(Some(view.clone()));
+		client.pump(Duration::from_millis(100)).await;
+		// The default pointer, then the state both ways, in any order.
+		let mut sent = kinds(&client, &KEY);
+		sent.sort_unstable();
+		assert_eq!(sent, [(0x5541, 1), (0x5542, 1), (0x5542, 1)]);
+
+		client.received.clear();
+		client.send(&KEY, &draw).await;
+		assert_eq!(kinds(&client, &KEY).len(), 3, "a new request gets everything again");
+		client.send(&KEY, &stop).await;
+		client.received.clear();
+		assert_eq!(server.separations.try_recv(), Ok(true));
+		assert_eq!(server.separations.try_recv(), Ok(false));
+		server
+			.cursor_tx
+			.send_modify(|view| view.as_mut().unwrap().position.0 = 9);
+		client.pump(Duration::from_millis(100)).await;
+		assert!(kinds(&client, &KEY).is_empty(), "it stopped");
+
+		client.send(&KEY, &draw).await;
+		assert_eq!(server.separations.try_recv(), Ok(true));
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
+		let mut next = server.connect().await;
+		next.send(&NEW_KEY, &ping()).await;
+		assert_eq!(
+			server.separations.try_recv(),
+			Ok(false),
+			"the next client sees it in the frames"
+		);
+		server
+			.cursor_tx
+			.send_modify(|view| view.as_mut().unwrap().position.0 = 10);
+		next.pump(Duration::from_millis(100)).await;
+		assert!(kinds(&next, &NEW_KEY).is_empty());
+		server.cancel().await;
 	}
 
 	/// The statistics overlay: a client gets what it asked for, on the clock of

@@ -18,6 +18,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 - **Permissions for each paired device.** Under **Clients → Permissions** you can now decide whether a device may start applications, use other devices' sessions, and send keyboard, pointer, controller or microphone input. A change applies at once, even while the device streams. Devices keep full access until you restrict them. The permission model is based on upstream Moonshine's, by Hans Gaiser. See [client permissions](SECURITY_ADMINISTRATION.md#client-permissions).
 - **Nightjar's statistics overlay shows what the host does.** The overlay's **Statistics** and **Debug** views now also show how long each picture spends on the PC and in its encoder, the time from capture to your screen, how many frames per second the game presents and Pyroshine captures, encodes and sends, and the PC's CPU and GPU load, clocks, temperature, power and video memory. It works with every codec, in Game Mode and Desktop Mode, and needs no setting on the host. Nothing is sent to a client that does not ask. On Android, Nightjar asks only Rubylight hosts for the time on the PC, so that line stays empty there. The frame rates and hardware readings are based on upstream Moonshine's, by Hans Gaiser. See [client integration](CLIENT_INTEGRATION.md#statistics-overlay).
+- **Nightjar draws the mouse pointer itself, and switches mouse modes on its own** (Game Mode; based on upstream Moonshine's, by Hans Gaiser). In menus, launchers and strategy games the pointer now moves on your own screen without waiting for the stream, with the game's own pointer image. When a game hides the pointer for mouse look, Nightjar captures the mouse, and gives it back when the pointer returns. This is Nightjar's **Automatic** mouse mode, its default, so the mouse behaves differently from the first stream after this update; choose **Captured** in Nightjar for the previous behavior. Desktop Mode is unchanged. See [client integration](CLIENT_INTEGRATION.md#pointer-drawn-by-the-client).
 
 ### Changed
 
@@ -25,6 +26,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Fixed
 
+- **The mouse pointer changes its image when it should.** A game or launcher that changed its pointer, for example to a hand or a text cursor, could keep showing the previous one in the stream until it hid the pointer once. XWayland waits to be told that the previous image was shown, and Pyroshine never told it.
 - **A device can be kept from ending another device's session.** Any paired device could quit, replace or take over the session of another one, or end it by unpairing itself. Turn off **Use other devices' sessions** for a device to prevent that.
 
 ## [v0.26.0] - 2026-12-22

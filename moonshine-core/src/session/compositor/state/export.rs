@@ -39,6 +39,9 @@ impl MoonshineCompositor {
 		// The previous composited frame's callbacks precede this capture's.
 		self.finish_deferred_presentation();
 		let send_callbacks = self.callbacks_due(send_callbacks);
+		if send_callbacks {
+			self.send_cursor_callbacks();
+		}
 		self.refresh_scene();
 		let wanted = self.recycle_scanout_buffers();
 		self.report_capture_stats();
@@ -56,7 +59,11 @@ impl MoonshineCompositor {
 			return;
 		};
 		// Cursor lifetime is handled before scanout/static-screen decisions.
-		let cursor = self.cursor.presented(Instant::now()).cloned();
+		let cursor = self
+			.cursor
+			.presented(Instant::now())
+			.filter(|_| !self.client_cursor.separate())
+			.cloned();
 		match self.direct_export(cursor.as_ref()) {
 			Ok(export) => self.publish_directly(export, credit, send_callbacks),
 			Err(reason) => {
@@ -100,21 +107,23 @@ impl MoonshineCompositor {
 		// A held cursor whose hide outlasted the hold disappears now.
 		if self.cursor.settle(Instant::now()) {
 			tracing::debug!("Cursor hidden");
-			self.screen_dirty = true;
+			self.cursor_changed();
 		}
 		if self.cursor.reset_dead_surface() {
 			tracing::debug!(
 				visible = self.cursor.visible(),
 				"Cursor surface destroyed; using active fallback"
 			);
-			self.screen_dirty = true;
+			self.cursor_changed();
 		}
 		// Detect cursor-only movement as a screen change.
 		if self.cursor_position != self.last_cursor_position {
-			self.screen_dirty = true;
 			self.last_cursor_position = self.cursor_position;
-			// Moved since the last capture; this capture shows it now.
-			self.pacing.content_changed_at = Some(Instant::now());
+			if !self.client_cursor.separate() {
+				self.screen_dirty = true;
+				// Moved since the last capture; this capture shows it now.
+				self.pacing.content_changed_at = Some(Instant::now());
+			}
 		}
 	}
 

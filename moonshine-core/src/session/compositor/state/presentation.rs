@@ -1,10 +1,11 @@
 //! Frame callbacks and presentation feedback for captured surfaces.
 
 use smithay::desktop::Window;
-use smithay::desktop::utils::OutputPresentationFeedback;
+use smithay::desktop::utils::{OutputPresentationFeedback, send_frames_surface_tree};
+use smithay::input::pointer::CursorImageStatus;
 use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
-use smithay::utils::Monotonic;
+use smithay::utils::{IsAlive, Monotonic};
 use smithay::wayland::presentation::Refresh;
 
 use super::MoonshineCompositor;
@@ -28,6 +29,23 @@ impl MoonshineCompositor {
 			Some(std::time::Duration::ZERO),
 			|_, _| Some(self.output.clone()),
 		);
+	}
+
+	/// Let the application draw its next pointer image. The pointer's surface
+	/// belongs to no window, and XWayland keeps a new image to itself until the
+	/// callback of the previous one.
+	pub(super) fn send_cursor_callbacks(&self) {
+		if let CursorImageStatus::Surface(surface) = &self.cursor.image
+			&& surface.alive()
+		{
+			send_frames_surface_tree(
+				surface,
+				&self.output,
+				self.clock.now(),
+				Some(std::time::Duration::ZERO),
+				|_, _| Some(self.output.clone()),
+			);
+		}
 	}
 
 	/// Send frame callbacks (on a refresh tick) and presentation feedback for

@@ -211,7 +211,7 @@ fn process_sandbox_input(message: SandboxInputMessage, state: &mut MoonshineComp
 }
 
 /// The surface under a point, and its origin.
-type SurfaceUnder = Option<(<MoonshineCompositor as SeatHandler>::PointerFocus, Point<f64, Logical>)>;
+pub(super) type SurfaceUnder = Option<(<MoonshineCompositor as SeatHandler>::PointerFocus, Point<f64, Logical>)>;
 
 /// Inject already-routed input on the compositor's calloop thread.
 fn inject_input(event: CaptureInputEvent, state: &mut MoonshineCompositor) {
@@ -278,7 +278,7 @@ fn inject_input(event: CaptureInputEvent, state: &mut MoonshineCompositor) {
 		pointer => {
 			// Pointer use activates the fallback cursor; it never overrides an app hide.
 			state.cursor.activate_pointer();
-			state.screen_dirty = true;
+			state.cursor_changed();
 			inject_pointer(pointer, state, time);
 		},
 	}
@@ -843,7 +843,7 @@ fn clamp_cursor(state: &mut MoonshineCompositor) {
 /// 1. An interactive Steam input-focus window, then a dropdown (override
 ///    window), when they accept pointer input.
 /// 2. The topmost actual scene surface accepting input.
-fn find_surface_under(state: &MoonshineCompositor) -> SurfaceUnder {
+pub(super) fn find_surface_under(state: &MoonshineCompositor) -> SurfaceUnder {
 	find_surface_at(state, state.cursor_position)
 }
 

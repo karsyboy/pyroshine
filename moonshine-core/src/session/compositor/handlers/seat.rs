@@ -119,6 +119,7 @@ impl PointerConstraintsHandler for MoonshineCompositor {
 			// pointer.motion() calls use the updated position (e.g. after
 			// the game calls SetCursorPos to reset the cursor to center).
 			self.cursor_position = new_pos;
+			self.client_cursor.warped();
 		}
 	}
 }

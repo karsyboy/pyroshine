@@ -61,6 +61,7 @@ pub(super) fn run_compositor(
 		receive_input(&handle, requests.input)?,
 		apply_reconfigurations(&handle, requests.reconfigure, config.vrr_capture, refresh_rate.clone())?,
 		follow_phase_lock(&handle, requests.phase_lock, refresh_rate.clone())?,
+		separate_cursor(&handle, requests.separate_cursor)?,
 		start_refresh_timer(&handle, &mut state, refresh_rate, config.bench_pointer)?,
 	];
 	if let Some(demand) = capture_demand {
@@ -88,6 +89,7 @@ pub(super) fn run_compositor(
 		event_loop
 			.dispatch(None, &mut state)
 			.map_err(|e| format!("Event loop dispatch error: {e}"))?;
+		state.report_cursor();
 		if state.capture_failed {
 			let _ = stop.trigger_shutdown(SessionShutdownReason::CompositorStopped);
 		}
@@ -151,6 +153,20 @@ fn follow_phase_lock(
 			}
 		})
 		.map_err(|e| format!("Failed to insert phase lock channel: {e}"))
+}
+
+/// A client starts or stops drawing the pointer itself.
+fn separate_cursor(
+	handle: &LoopHandle<'static, MoonshineCompositor>,
+	requests: Channel<bool>,
+) -> Result<RegistrationToken, String> {
+	handle
+		.insert_source(requests, |event, _, state: &mut MoonshineCompositor| {
+			if let channel::Event::Msg(separate) = event {
+				state.separate_cursor(separate);
+			}
+		})
+		.map_err(|e| format!("Failed to insert cursor channel: {e}"))
 }
 
 /// The refresh timer's own interval at the negotiated rate.
