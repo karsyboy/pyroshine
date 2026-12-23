@@ -182,6 +182,7 @@ export const http: Backend = {
   withdrawPairingLink: () => request("DELETE", "pairing/link"),
   renameClient: (fingerprint, label) => request("POST", "clients/rename", { fingerprint, label }),
   setClientPermissions: (fingerprint, permissions) => request("POST", "clients/permissions", { fingerprint, permissions }),
+  setClientSettings: (fingerprint, settings) => request("POST", "clients/settings", { fingerprint, settings }),
   revokeClient: (fingerprint) => request("POST", "clients/revoke", { fingerprint }),
 
   loadConfig: () => json("config"),

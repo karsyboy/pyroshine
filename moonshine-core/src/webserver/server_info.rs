@@ -50,7 +50,11 @@ impl Webserver {
 		if paired {
 			self.add_paired_fields(&mut info, caller).await;
 		}
-		info.0 += &frame_limiter_fields(&self.frame_limit);
+		let settings = match caller.fingerprint.as_deref() {
+			Some(client) if paired => self.client_manager.settings(client),
+			_ => Default::default(),
+		};
+		info.0 += &frame_limiter_fields(&self.frame_limit.for_client(settings.frame_limit));
 		info.0 += &virtual_display_fields(self.supported_codecs);
 		info.0 += &crate::extensions::serverinfo_fields(self.offers);
 		info.add("SupportedDisplayMode", "");

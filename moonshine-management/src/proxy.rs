@@ -42,6 +42,9 @@ pub trait Management {
 	/// Set what a paired client may do: [`crate::dto::ClientPermissions`] as
 	/// JSON.
 	fn set_client_permissions(&self, fingerprint: &str, permissions: &str) -> zbus::Result<()>;
+	/// Set how a paired client's streams differ from the configuration:
+	/// [`crate::dto::ClientSettings`] as JSON.
+	fn set_client_settings(&self, fingerprint: &str, settings: &str) -> zbus::Result<()>;
 
 	/// [`crate::dto::ConfigDocument`].
 	fn get_config(&self) -> zbus::Result<String>;

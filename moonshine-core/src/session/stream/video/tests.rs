@@ -1338,6 +1338,10 @@ fn only_display_properties_change_the_compositor_output_mode() {
 			..active.clone()
 		},
 		VideoStreamContext {
+			adaptive_bitrate: !active.adaptive_bitrate,
+			..active.clone()
+		},
+		VideoStreamContext {
 			packet_size: 1024,
 			minimum_fec_packets: 4,
 			qos: !active.qos,

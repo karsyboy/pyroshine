@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime};
 
 use futures_util::StreamExt;
 use moonshine_management::dto::{
-	ClientPermissions, ClientsSnapshot, ConfigDocument, ConfigSaved, PairingOutcome, PairingResolution,
-	PairingSnapshot, PendingPairing, SaveOutcome, ServerInfo, SessionPhase, SessionSnapshot,
+	ClientFrameLimit, ClientPermissions, ClientSettings, ClientsSnapshot, ConfigDocument, ConfigSaved, PairingOutcome,
+	PairingResolution, PairingSnapshot, PendingPairing, SaveOutcome, ServerInfo, SessionPhase, SessionSnapshot,
 };
 use moonshine_management::{ManagementError, ManagementProxy, UI_BUS_NAME};
 use tokio::sync::Notify;
@@ -544,6 +544,34 @@ async fn paired_clients_are_listed_renamed_and_revoked_through_trust_state() {
 		),
 		"invalid"
 	);
+
+	// So do its stream settings, which only name what differs.
+	assert_eq!(client.settings, ClientSettings::default());
+	let limited = ClientSettings {
+		max_bitrate_kbps: Some(20_000),
+		frame_limit: Some(ClientFrameLimit::Fps(60)),
+		..Default::default()
+	};
+	proxy
+		.set_client_settings(
+			&fingerprint,
+			"{\"max_bitrate_kbps\":20000,\"frame_limit\":{\"fps\":60}}",
+		)
+		.await
+		.unwrap();
+	let changed_settings: ClientsSnapshot = next(&mut changed).await;
+	assert!(
+		changed_settings
+			.clients
+			.iter()
+			.any(|client| client.fingerprint == fingerprint && client.settings == limited)
+	);
+	for refused in ["{\"max_bitrate_kbps\":1}", "{\"frame_limit\":\"sometimes\"}"] {
+		assert_eq!(
+			error_kind(proxy.set_client_settings(&fingerprint, refused).await.unwrap_err()),
+			"invalid"
+		);
+	}
 
 	// Revocation by fingerprint keeps the other certificate that shares the
 	// (common) Moonlight client ID.

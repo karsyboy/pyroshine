@@ -15,8 +15,9 @@ use crate::session::ids::SessionEpoch;
 use crate::state::StateError;
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
-	ClientPermissions, ClientsSnapshot, ConfigDocument, ConfigSaved, ConfigSchema, HealthReport, LibrarySnapshot,
-	PairingLink, PairingSnapshot, SaveOutcome, ServerEvent, ServerInfo, SessionSnapshot, StreamStats, ValidationReport,
+	ClientPermissions, ClientSettings, ClientsSnapshot, ConfigDocument, ConfigSaved, ConfigSchema, HealthReport,
+	LibrarySnapshot, PairingLink, PairingSnapshot, SaveOutcome, ServerEvent, ServerInfo, SessionSnapshot, StreamStats,
+	ValidationReport,
 };
 
 use super::Management;
@@ -249,6 +250,26 @@ impl Management {
 				error => ManagementError::Failed(format!("The permissions could not be saved: {error}.")),
 			})?;
 		tracing::info!(actor, %fingerprint, ?permissions, "Client permissions changed");
+		Ok(())
+	}
+
+	/// Set how a paired client's streams differ from the configuration, from its
+	/// next launch or resume.
+	pub(crate) fn op_set_client_settings(
+		&self,
+		fingerprint: &str,
+		settings: ClientSettings,
+		actor: &str,
+	) -> Result<(), ManagementError> {
+		let fingerprint = self::fingerprint(fingerprint)?;
+		crate::clients::settings::validate(&settings).map_err(|error| ManagementError::Invalid(format!("{error}.")))?;
+		self.clients
+			.set_settings(&fingerprint, &settings)
+			.map_err(|error| match error {
+				StateError::UnknownClient => ManagementError::NotFound("This client is not paired.".into()),
+				error => ManagementError::Failed(format!("The settings could not be saved: {error}.")),
+			})?;
+		tracing::info!(actor, %fingerprint, ?settings, "Client settings changed");
 		Ok(())
 	}
 

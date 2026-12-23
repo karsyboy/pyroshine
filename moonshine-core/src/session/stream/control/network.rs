@@ -101,7 +101,7 @@ impl NetworkAdaptation {
 	}
 
 	pub(super) fn follow(&mut self, report: &ArrivalReport, generation: AuthorizationGeneration, now: Instant) {
-		if self.bitrate.chosen_by_client(generation) {
+		if !self.source.active() || self.bitrate.chosen_by_client(generation) {
 			return;
 		}
 		let source = &self.source;

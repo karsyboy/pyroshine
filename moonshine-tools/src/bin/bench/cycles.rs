@@ -148,6 +148,7 @@ impl Settings {
 			format,
 			max_reference_frames: 1,
 			acknowledged_references: false,
+			adaptive_bitrate: false,
 			fec_choice: Default::default(),
 			encrypt_video: self.encrypt,
 			capture_timing: false,

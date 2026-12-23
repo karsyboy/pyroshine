@@ -232,6 +232,19 @@ impl ManagementInterface {
 		.await
 	}
 
+	async fn set_client_settings(
+		&self,
+		fingerprint: &str,
+		settings: &str,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<(), ManagementError> {
+		authorize(connection, &header).await?;
+		let settings = serde_json::from_str(settings)
+			.map_err(|error| ManagementError::Invalid(format!("Invalid settings: {error}.")))?;
+		self.management.op_set_client_settings(fingerprint, settings, ACTOR)
+	}
+
 	async fn get_config(
 		&self,
 		#[zbus(connection)] connection: &zbus::Connection,

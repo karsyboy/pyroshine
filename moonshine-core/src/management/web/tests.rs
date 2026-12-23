@@ -390,6 +390,14 @@ async fn changes_need_this_origin_and_the_session_csrf_token() {
 	assert_eq!((reply.status, reply.kind().as_str()), (404, "not_found"));
 	permissions.as_object_mut().unwrap().remove("launch");
 	assert_eq!(browser.post(path, change(&permissions)).await.status, 400);
+
+	// And so do its stream settings.
+	let path = "/api/v1/clients/settings";
+	let change = |limit| json!({ "fingerprint": "00".repeat(32), "settings": { "max_bitrate_kbps": limit } });
+	let body = change(20_000).to_string();
+	assert_eq!(browser.send("POST", path, &[], Some(&body)).await.status, 403);
+	assert_eq!(browser.post(path, change(20_000)).await.status, 404);
+	assert_eq!(browser.post(path, change(1)).await.status, 422);
 }
 
 #[tokio::test]

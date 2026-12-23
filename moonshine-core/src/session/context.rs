@@ -6,6 +6,7 @@ use crate::session::stream::audio::AudioChannels;
 use crate::session::stream::audio::ListeningChoice;
 use crate::session::stream::control::input::gamepad::{GamepadInfo, VirtualIdentity};
 use crate::session::stream::video::transport::fec::FecChoice;
+use moonshine_management::dto::ClientSettings;
 use std::net::IpAddr;
 
 use super::{SessionKeysReceiver, browser};
@@ -87,6 +88,8 @@ pub struct ClientOptions {
 	/// it for this application.
 	pub listening: ListeningChoice,
 	pub remembered_listening: ListeningChoice,
+	/// What the operator set for it.
+	pub settings: ClientSettings,
 	/// It wants to hear the sound on the PC too (`localAudioPlayMode`).
 	pub sound_on_pc: bool,
 	/// Its error correction for the video (`rlFecPercentage`).

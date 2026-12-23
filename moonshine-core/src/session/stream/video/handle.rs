@@ -23,7 +23,7 @@ const STOPPED: StreamError = StreamError::WorkerStopped(Worker::Video);
 #[derive(Clone)]
 pub(crate) struct VideoStreamHandle {
 	pub(crate) rate_control: rate::RateControl,
-	/// `None` unless the host adapts the bitrate to the network.
+	/// `None` in tests only.
 	pub(super) adaptation: Option<std::sync::Arc<AdaptationSource>>,
 	pub(super) start: StartLatch,
 	pub(super) idr_tx: broadcast::Sender<()>,

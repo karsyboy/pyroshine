@@ -69,12 +69,14 @@ impl SessionManager {
 	) -> Result<tokio::sync::oneshot::Receiver<crate::session::stream::video::rate::RateUpdate>, LiveBitrateRefusal>
 	{
 		let mut guard = self.core.lock().await;
-		let generation = guard
-			.authorization_tx
-			.as_ref()
-			.ok_or(LiveBitrateRefusal::NoStream)?
-			.borrow()
-			.generation();
+		let (generation, settings) = {
+			let authorization = guard
+				.authorization_tx
+				.as_ref()
+				.ok_or(LiveBitrateRefusal::NoStream)?
+				.borrow();
+			(authorization.generation(), authorization.options().settings)
+		};
 		let live = guard.live().ok_or(LiveBitrateRefusal::NoStream)?;
 		if client.is_some_and(|client| live.record.owner.as_deref() != Some(client)) {
 			return Err(LiveBitrateRefusal::NoStream);
@@ -87,7 +89,10 @@ impl SessionManager {
 		};
 		let rate = active.rate_control();
 		match client {
-			Some(_) => rate.request_by_client(generation, bitrate),
+			Some(_) => {
+				let bitrate = crate::clients::settings::within_limit(&settings, bitrate as usize);
+				rate.request_by_client(generation, bitrate as u32)
+			},
 			None => rate.request(generation, bitrate),
 		}
 		.map_err(LiveBitrateRefusal::Refused)

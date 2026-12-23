@@ -494,6 +494,9 @@ struct SendRecorder {
 
 impl SendRecorder {
 	fn record(&self, chunk: &[u8], shard_size: usize) {
+		if !self.adaptation.active() {
+			return;
+		}
 		let now = Instant::now();
 		for datagram in chunk.chunks(shard_size) {
 			if let Some(id) = SendLog::packet_id(datagram, self.encrypted) {
@@ -551,13 +554,9 @@ impl UdpGsoSocket {
 		self.direct_pacing = enabled;
 	}
 
-	/// Note every datagram from now on.
-	pub(in crate::session::stream::video) fn log_sends(
-		&mut self,
-		adaptation: Option<Arc<AdaptationSource>>,
-		encrypted: bool,
-	) {
-		self.send_log = adaptation.map(|adaptation| SendRecorder {
+	/// Note every datagram from now on, while `adaptation` is active.
+	pub(in crate::session::stream::video) fn log_sends(&mut self, adaptation: Arc<AdaptationSource>, encrypted: bool) {
+		self.send_log = Some(SendRecorder {
 			adaptation,
 			encrypted,
 			frame: 0,
@@ -1469,8 +1468,12 @@ mod tests {
 	#[tokio::test]
 	async fn an_adapting_stream_logs_every_datagram() {
 		let (mut socket, _receiver, address) = loopback_socket(false).await;
-		let source = Arc::new(AdaptationSource::new(&Default::default(), &Default::default()));
-		socket.log_sends(Some(source.clone()), false);
+		let adapting = crate::session::stream::video::VideoStreamContext {
+			adaptive_bitrate: true,
+			..Default::default()
+		};
+		let source = Arc::new(AdaptationSource::new(&Default::default(), &adapting));
+		socket.log_sends(source.clone(), false);
 		for frame in 1..=2u16 {
 			let mut shards = ShardBuf::new(20, 1200, 0);
 			for (index, shard) in shards.raw_parts_mut().0.chunks_mut(1200).take(20).enumerate() {

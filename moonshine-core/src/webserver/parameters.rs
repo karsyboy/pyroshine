@@ -239,6 +239,7 @@ fn client_options(params: &mut HashMap<String, String>, request: &str) -> Result
 			headphone_surround: on_or_off(params, "audioHeadphoneSurround"),
 		},
 		remembered_listening: Default::default(),
+		settings: Default::default(),
 		// Left for a launch's metadata, which describes it to the application.
 		sound_on_pc: params.get("localAudioPlayMode").is_some_and(|value| value == "1"),
 		vrr_requested,

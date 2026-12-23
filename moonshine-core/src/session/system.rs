@@ -403,7 +403,7 @@ impl InitializedSession {
 					// Fixed for the application's lifetime: a resume at another frame
 					// rate keeps the limit the launching stream set.
 					frame_limit: frame_limit::resolve(
-						frame_limit,
+						&frame_limit.for_client(context.options.settings.frame_limit),
 						&context.application.frame_limit,
 						context.refresh_rate,
 					),

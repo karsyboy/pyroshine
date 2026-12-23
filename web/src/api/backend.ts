@@ -3,6 +3,7 @@
 
 import type {
   ClientPermissions,
+  ClientSettings,
   DesktopStatus,
   AuthState,
   ClientsSnapshot,
@@ -78,6 +79,7 @@ export interface Backend {
   withdrawPairingLink(): Promise<void>;
   renameClient(fingerprint: string, label: string): Promise<void>;
   setClientPermissions(fingerprint: string, permissions: ClientPermissions): Promise<void>;
+  setClientSettings(fingerprint: string, settings: ClientSettings): Promise<void>;
   revokeClient(fingerprint: string): Promise<void>;
 
   loadConfig(): Promise<{ document: ConfigDocument; schema: ConfigSchema }>;
