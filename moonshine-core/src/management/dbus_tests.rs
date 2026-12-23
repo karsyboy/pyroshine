@@ -23,7 +23,7 @@ use crate::config::Config;
 use crate::session::manager::SessionManager;
 
 /// A `dbus-daemon` with a session-bus policy on a private socket.
-struct PrivateBus {
+pub(crate) struct PrivateBus {
 	child: Child,
 	address: String,
 	_directory: tempfile::TempDir,
@@ -44,7 +44,7 @@ fn dbus_daemon() -> std::path::PathBuf {
 }
 
 impl PrivateBus {
-	fn start() -> Self {
+	pub(crate) fn start() -> Self {
 		let directory = tempfile::tempdir().unwrap();
 		let config = directory.path().join("bus.conf");
 		std::fs::write(
@@ -83,7 +83,11 @@ impl PrivateBus {
 		}
 	}
 
-	async fn connect(&self) -> zbus::Connection {
+	pub(crate) fn address(&self) -> &str {
+		&self.address
+	}
+
+	pub(crate) async fn connect(&self) -> zbus::Connection {
 		zbus::connection::Builder::address(self.address.as_str())
 			.unwrap()
 			.build()
@@ -513,7 +517,7 @@ async fn paired_clients_are_listed_renamed_and_revoked_through_trust_state() {
 	);
 
 	// Permissions reach the listing; a document that omits one is refused.
-	assert_eq!(client.permissions, ClientPermissions::ALL);
+	assert_eq!(client.permissions, ClientPermissions::default());
 	let restricted = ClientPermissions {
 		launch: false,
 		..ClientPermissions::ALL

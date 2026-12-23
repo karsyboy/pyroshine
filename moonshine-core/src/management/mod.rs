@@ -29,7 +29,7 @@ pub(crate) mod auth;
 mod config_store;
 mod dbus;
 #[cfg(test)]
-mod dbus_tests;
+pub(crate) mod dbus_tests;
 mod findings;
 pub(crate) mod history;
 mod hub;

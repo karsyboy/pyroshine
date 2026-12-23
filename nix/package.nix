@@ -112,6 +112,9 @@ rustPlatform.buildRustPackage {
     # inhibitor. The group itself is declared in the NixOS module.
     install -Dm644 dist/50-pyroshine-inhibit-sleep.rules \
       $out/share/polkit-1/rules.d/50-pyroshine-inhibit-sleep.rules
+
+    # Not active; see docs/NIXOS.md.
+    install -Dm644 dist/51-pyroshine-power.rules $out/share/pyroshine/51-pyroshine-power.rules
   '';
 
   postFixup = ''

@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use super::security_tests::{Fixture, caller, exchange, fixture, session_context};
 use super::{Caller, WebLimits};
 use crate::app_scanner::{Library, app_uuid, legacy_id};
+use crate::power::tests::FakeLogind;
 use crate::session::application::ApplicationConfig;
 
 const PEER: &str = "192.168.1.50:50000";
@@ -19,6 +20,13 @@ struct Answer {
 }
 
 impl Fixture {
+	async fn permit(&self, client: &str, permissions: ClientPermissions) {
+		self.client_manager
+			.set_permissions(&self.server.session_manager, client, permissions)
+			.await
+			.unwrap();
+	}
+
 	/// A request as the paired client `client`; `headers` each end in CRLF.
 	async fn native(&self, client: Option<&str>, method: &str, route: &str, headers: &str, body: &str) -> Answer {
 		let caller = Caller {
@@ -76,13 +84,9 @@ async fn host() -> Fixture {
 	}
 	let permissions = ClientPermissions {
 		other_sessions: false,
-		..ClientPermissions::ALL
+		..Default::default()
 	};
-	fixture
-		.client_manager
-		.set_permissions(&fixture.server.session_manager, "restricted", permissions)
-		.await
-		.unwrap();
+	fixture.permit("restricted", permissions).await;
 	fixture
 }
 
@@ -124,7 +128,9 @@ async fn capabilities_name_this_host_and_the_clients_permissions() {
 	assert_eq!(capabilities["api_version"], 1);
 	// Nightjar refuses a PC whose ID differs from the one in /serverinfo.
 	assert_eq!(capabilities["host"]["unique_id"], host.server.unique_id.as_str());
-	let all = json!({ "list": true, "view": true, "launch": true, "host_control": true });
+	let all = json!({
+		"list": true, "view": true, "launch": true, "host_control": true, "restart_shutdown": false, "sleep": false,
+	});
 	assert_eq!(capabilities["permissions"], all);
 	let restricted = host.get("restricted", "capabilities").await;
 	assert_eq!(restricted["permissions"]["host_control"], false);
@@ -245,4 +251,158 @@ async fn a_session_is_shown_and_ended_as_the_client_is_allowed() {
 		200,
 		"repeating it is safe"
 	);
+}
+
+/// Whether `logind` was asked for something within the time an accepted request
+/// takes, and for what.
+async fn done(logind: &FakeLogind) -> Vec<&'static str> {
+	for _ in 0..30 {
+		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		let done = std::mem::take(&mut logind.state().done);
+		if !done.is_empty() {
+			return done;
+		}
+	}
+	Vec::new()
+}
+
+/// A host with a logind of its own, where only `trusted` may turn it off.
+async fn host_with_logind() -> (Fixture, FakeLogind, impl Sized) {
+	let mut host = host().await;
+	let (power, logind, bus) = crate::power::tests::fake().await;
+	host.server.power = std::sync::Arc::new(power);
+	host.permit("trusted", ClientPermissions::ALL).await;
+	(host, logind, bus)
+}
+
+#[tokio::test]
+async fn restart_and_shutdown_need_the_permission_a_token_and_an_idle_pc() {
+	let (host, logind, _bus) = host_with_logind().await;
+	let act = async |client: &str, action: &str, token: &Value| {
+		let body = json!({ "token": token }).to_string();
+		let answer = host
+			.native(Some(client), "POST", &format!("power/{action}"), "", &body)
+			.await;
+		(answer.status, answer.body["error"]["code"].clone())
+	};
+
+	let capabilities = host.get("owner", "capabilities").await;
+	let features = capabilities["features"].as_array().unwrap();
+	assert!(features.contains(&json!("power.restart")) && features.contains(&json!("power.shutdown")));
+	assert!(!features.contains(&json!("power.hibernate")), "this PC cannot");
+	assert_eq!(
+		host.get("trusted", "capabilities").await["permissions"]["restart_shutdown"],
+		true
+	);
+
+	let refused = host.get("owner", "power").await;
+	assert_eq!(
+		(&refused["restart"]["available"], &refused["token"]),
+		(&json!(false), &Value::Null)
+	);
+	assert_eq!(
+		act("owner", "restart", &json!("x")).await,
+		(403, json!("permission_required"))
+	);
+
+	let offer = host.get("trusted", "power").await;
+	assert_eq!(offer["shutdown"], json!({ "available": true, "reason": null }));
+	assert_eq!(offer["hibernate"]["available"], false);
+	assert_eq!(
+		act("trusted", "shutdown", &Value::Null).await,
+		(400, json!("invalid_request"))
+	);
+	assert_eq!(
+		act("trusted", "shutdown", &json!("x")).await,
+		(409, json!("token_expired"))
+	);
+	assert_eq!(
+		act("trusted", "hibernate", &offer["token"]).await,
+		(404, json!("not_found"))
+	);
+	assert_eq!(
+		act("trusted", "explode", &offer["token"]).await,
+		(404, json!("not_found"))
+	);
+	assert_eq!(act("trusted", "shutdown", &offer["token"]).await, (202, Value::Null));
+	assert_eq!(
+		act("trusted", "shutdown", &offer["token"]).await,
+		(409, json!("token_expired"))
+	);
+	assert_eq!(done(&logind).await, ["power off"], "once");
+
+	// The permission is taken away while the answer travels.
+	let offer = host.get("trusted", "power").await;
+	assert_eq!(act("trusted", "restart", &offer["token"]).await, (202, Value::Null));
+	host.permit("trusted", ClientPermissions::default()).await;
+	assert!(done(&logind).await.is_empty());
+	host.permit("trusted", ClientPermissions::ALL).await;
+
+	// Something came up between the offer and the confirmation.
+	let offer = host.get("trusted", "power").await;
+	logind.block("shutdown", "Updater", "block");
+	assert_eq!(
+		act("trusted", "restart", &offer["token"]).await,
+		(409, json!("host_in_use"))
+	);
+	logind.state().inhibitors.clear();
+	let context = session_context("10.0.0.2".parse().unwrap());
+	let _foreground = host.server.session_manager.reporting_session_for_test(context).await;
+	let busy = host.get("trusted", "power").await;
+	assert_eq!(busy["restart"]["available"], false);
+	assert!(
+		busy["restart"]["reason"].as_str().unwrap().contains("still running"),
+		"{busy}"
+	);
+	assert_eq!(
+		act("trusted", "restart", &offer["token"]).await,
+		(409, json!("host_in_use"))
+	);
+	assert!(done(&logind).await.is_empty());
+}
+
+#[tokio::test]
+async fn sleep_follows_vibepollos_requests() {
+	let (host, logind, _bus) = host_with_logind().await;
+	let send = async |client: Option<&str>, method: &str, path: &str| {
+		let caller = Caller {
+			fingerprint: client.map(str::to_owned),
+			..caller(PEER.parse::<SocketAddr>().unwrap(), None, true)
+		};
+		let request = format!("{method} {path} HTTP/1.1\r\nHost: pc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+		let answer = exchange(&host.server, caller, request).await;
+		let status: u16 = answer[9..12].parse().unwrap();
+		if path.starts_with("/power-actions") {
+			assert!(answer.contains(&format!("status_code=\"{status}\"")), "{answer}");
+		}
+		(status, answer)
+	};
+	let (_, info) = send(Some("trusted"), "GET", "/serverinfo").await;
+	assert!(
+		info.contains("<PowerActionVersion>1</PowerActionVersion><SleepSupported>1</SleepSupported><SleepAllowed>1<")
+	);
+	let (_, info) = send(Some("owner"), "GET", "/serverinfo").await;
+	assert!(info.contains("<SleepSupported>1</SleepSupported><SleepAllowed>0<"));
+	assert!(!send(None, "GET", "/serverinfo").await.1.contains("Sleep"));
+
+	assert_eq!(send(None, "GET", "/power-actions/v1").await.0, 401);
+	let (status, offer) = send(Some("owner"), "GET", "/power-actions/v1").await;
+	assert!(status == 200 && offer.contains("<SleepAvailable>0<") && !offer.contains("SleepToken>"));
+	assert_eq!(
+		send(Some("owner"), "POST", "/power-actions/v1/sleep?token=x").await.0,
+		403
+	);
+
+	let (_, offer) = send(Some("trusted"), "GET", "/power-actions/v1").await;
+	let token = offer.split_once("<SleepToken>").unwrap().1.split_once('<').unwrap().0;
+	let sleep = format!("/power-actions/v1/sleep?token={token}");
+	assert_eq!(send(Some("trusted"), "GET", &sleep).await.0, 405);
+	assert_eq!(send(Some("trusted"), "POST", "/power-actions/v1/sleep").await.0, 409);
+	let (status, accepted) = send(Some("trusted"), "POST", &sleep).await;
+	assert!(status == 202 && accepted.contains("<SleepAccepted>1<"));
+	assert_eq!(done(&logind).await, ["suspend"]);
+	assert_eq!(send(Some("trusted"), "POST", &sleep).await.0, 409, "spent");
+
+	logind.state().answer = "challenge".into();
+	assert_eq!(send(Some("trusted"), "POST", &sleep).await.0, 501);
 }

@@ -242,8 +242,10 @@ still gets the pointer's state.
 | `POST session/end` | "The game keeps running": the same in Game Mode, whose game lives in the session. In Desktop Mode it ends the session, and the desktop's applications go on. |
 | `POST session/close-game` | Ends the session and its game, like `/cancel` |
 | `GET` or `POST session/suspend`, `POST session/resume` | [Pauses](#pausing-the-game) the game. Nightjar on Android uses only these. |
+| `GET power`, `POST power/restart`, `power/shutdown`, `power/hibernate` | [Turns the PC off](#turning-the-pc-off) |
 
-Features: `library`, `session`, `session.close_game`, `session.quick_suspend`.
+Features: `library`, `session`, `session.close_game`, `session.quick_suspend`, and
+`power.restart`, `power.shutdown` and `power.hibernate` when logind allows them.
 `host_control` stands for the permission to use other devices' sessions.
 
 These rules follow from how Nightjar reads the answers:
@@ -263,6 +265,26 @@ These rules follow from how Nightjar reads the answers:
   it does not say: `0` would mean never. Only collections change the `revision`.
 - A client whose stream was ended is sent a termination first. Otherwise it takes that
   for a lost connection and reconnects.
+
+### Turning the PC off
+
+Sleep has its own requests, Vibepollo's (`webserver/power.rs`). To a paired client,
+`/serverinfo` says whether the PC can (`PowerActionVersion`, `SleepSupported`) and
+whether this client may (`SleepAllowed`).
+
+| Step | Sleep | Restart, shut down, hibernate |
+| --- | --- | --- |
+| Offer, with a token for 30 seconds or the reason why not | `GET /power-actions/v1` | `GET power` |
+| Confirmation; answers 202, then acts | `POST /power-actions/v1/sleep?token=` | `POST power/<action>` with `{"token": "..."}` |
+
+- One permission covers all of them; both `sleep` and `restart_shutdown` report it.
+- logind has the last word (`power.rs`). The polkit rule for it is not active by
+  default: sandboxed applications share the service's groups and the system bus, so
+  they get what the rule allows.
+- Any session, an inhibitor of another program and, through logind, another user's
+  login keep the PC on. All but the last are checked again right before it acts.
+- `wake_from_off` is always false: Pyroshine does not know whether the PC wakes from
+  the network, and clients then warn.
 
 ### Controllers at the launch
 

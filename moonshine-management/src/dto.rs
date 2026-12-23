@@ -454,6 +454,8 @@ pub struct ClientPermissions {
 	pub controllers: bool,
 	/// Send its microphone to the host.
 	pub microphone: bool,
+	/// Make the host sleep, hibernate, restart or shut down.
+	pub power: bool,
 }
 
 impl ClientPermissions {
@@ -464,6 +466,7 @@ impl ClientPermissions {
 		pointer: true,
 		controllers: true,
 		microphone: true,
+		power: true,
 	};
 	pub const NONE: Self = Self {
 		launch: false,
@@ -472,12 +475,17 @@ impl ClientPermissions {
 		pointer: false,
 		controllers: false,
 		microphone: false,
+		power: false,
 	};
 }
 
 impl Default for ClientPermissions {
+	/// Everything but turning the host off, which nobody may be there to undo.
 	fn default() -> Self {
-		Self::ALL
+		Self {
+			power: false,
+			..Self::ALL
+		}
 	}
 }
 

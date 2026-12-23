@@ -148,7 +148,8 @@ once, so it must pair again, and ends the running session if that client owns
 it. Other clients and their sessions are not affected. Pairing times are shown
 for newer pairings; last-connection times cover the current server run.
 
-**Permissions** decides what one client may do. A new client may do everything.
+**Permissions** decides what one client may do. A new client may do everything
+except make this PC sleep, restart or shut down.
 Turn off:
 
 - **Start applications** for a device that should only return to its own game;
@@ -156,6 +157,9 @@ Turn off:
   what another device is playing;
 - **Keyboard**, **Mouse, touch and pen**, **Controllers** or **Microphone** to
   ignore that input.
+
+Turn on **Sleep, restart and shut down** for a device that may [turn this PC
+off](TIPS.md#turn-the-pc-off-from-a-device).
 
 Each switch is saved at once and applies to a running stream. The device shows
 "Another device is using this PC" or "This device may not start applications on

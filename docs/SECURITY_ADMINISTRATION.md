@@ -146,8 +146,8 @@ versions without it ignore the table. Revocation removes a certificate's entry.
 
 ## Client permissions
 
-Every paired client may do everything until the operator restricts it, in the
-web interface under **Clients → Permissions**. A change is saved at once and
+Every paired client may do everything except turn the PC off until the operator
+changes it, in the web interface under **Clients → Permissions**. A change is saved at once and
 applies to a running stream: input the client still holds is released.
 
 | Permission | Name in `state.toml` | Without it |
@@ -158,6 +158,7 @@ applies to a running stream: input the client still holds is released.
 | Mouse, touch and pen | `pointer` | That input is dropped. |
 | Controllers | `controllers` | Controllers do not appear. After allowing them, reconnect the stream or the controller. |
 | Microphone | `microphone` | Its audio is dropped. |
+| Sleep, restart and shut down | `power` (off by default) | Its requests are refused. Allowing it also takes a [one-time setup](TIPS.md#turn-the-pc-off-from-a-device). |
 
 A session belongs to the certificate that launched or last resumed it, whatever
 address the client uses. A session started in the web interface belongs to no

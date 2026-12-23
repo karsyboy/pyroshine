@@ -39,6 +39,7 @@ mod authorization;
 mod config;
 pub(crate) mod native_api;
 mod parameters;
+mod power;
 mod replacement;
 mod responses;
 mod server;
@@ -99,6 +100,7 @@ pub struct Webserver {
 	/// Configured default frame limit, described in `/serverinfo`.
 	frame_limit: FrameLimitConfig,
 	offers: HostOffers,
+	power: std::sync::Arc<crate::power::Power>,
 	/// Pending confirmations of `/launch` replacing the running application.
 	replacements: std::sync::Arc<std::sync::Mutex<ReplacementConfirmations>>,
 	shutdown: ShutdownManager<ShutdownReason>,
@@ -148,6 +150,7 @@ impl Webserver {
 			hardware_metrics: HardwareMetrics::new(&runtime.host.gpu_name),
 			frame_limit: settings.frame_limit.clone(),
 			offers: HostOffers::from(&**settings),
+			power: Default::default(),
 			replacements: Default::default(),
 			shutdown,
 			limits: WebLimits::default(),
@@ -223,6 +226,7 @@ impl Webserver {
 			(_, path) if caller.https && path.starts_with(native_api::PREFIX) => {
 				self.native_api(request, &caller).await
 			},
+			(_, power::SLEEP_OFFER | power::SLEEP) if caller.https => self.sleep_action(request, &caller).await,
 			(&Method::GET, path) if caller.https && PAIRED_ROUTES.contains(&path) => {
 				self.serve_paired(path, params, &caller).await
 			},

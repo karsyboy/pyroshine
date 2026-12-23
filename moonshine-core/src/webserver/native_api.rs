@@ -40,21 +40,25 @@ pub(crate) const VERSION: u32 = 1;
 const MAX_BODY: usize = 16 * 1024;
 
 #[derive(Debug)]
-struct Refusal {
+pub(super) struct Refusal {
 	status: StatusCode,
 	/// What clients branch on.
 	code: &'static str,
 	/// What they show.
-	message: String,
+	pub(super) message: String,
 }
 
 impl Refusal {
-	fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+	pub(super) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
 		Self {
 			status,
 			code,
 			message: message.into(),
 		}
+	}
+
+	pub(super) fn not_offered() -> Self {
+		Self::new(StatusCode::NOT_FOUND, "not_found", "This PC does not offer that.")
 	}
 
 	fn no_session() -> Self {
@@ -80,7 +84,7 @@ impl Refusal {
 	}
 }
 
-type Answer = Result<Response<Full<Bytes>>, Refusal>;
+pub(super) type Answer = Result<Response<Full<Bytes>>, Refusal>;
 
 impl Webserver {
 	/// A request under [`PREFIX`].
@@ -120,11 +124,17 @@ impl Webserver {
 			.and_then(|tag| tag.to_str().ok())
 			.map(str::to_owned);
 		let method = request.method().clone();
-		if method == Method::POST {
-			no_arguments(request).await?;
+		let body = match method {
+			Method::POST => read_body(request).await?,
+			_ => Bytes::new(),
+		};
+		if let (&Method::POST, Some(action)) = (&method, route.strip_prefix("power/")) {
+			return self.power_action(client, permissions, action, &body).await;
 		}
+		no_arguments(&body)?;
 		match (method, route.as_str()) {
-			(Method::GET, "capabilities") => Ok(json_response(StatusCode::OK, &self.capabilities(permissions))),
+			(Method::GET, "capabilities") => Ok(json_response(StatusCode::OK, &self.capabilities(permissions).await)),
+			(Method::GET, "power") => self.power_offer(client, permissions).await,
 			(Method::GET, "library") => self.native_library(client, known.as_deref()).await,
 			(Method::GET, "session") => self.native_session(client, permissions).await,
 			(Method::POST, "session/disconnect") => self.end_stream(client, permissions).await,
@@ -160,11 +170,7 @@ impl Webserver {
 					&suspend_status(session.as_ref(), refused),
 				))
 			},
-			_ => Err(Refusal::new(
-				StatusCode::NOT_FOUND,
-				"not_found",
-				"This PC does not offer that.",
-			)),
+			_ => Err(Refusal::not_offered()),
 		}
 	}
 
@@ -193,7 +199,11 @@ impl Webserver {
 		}
 	}
 
-	fn capabilities(&self, permissions: ClientPermissions) -> Value {
+	async fn capabilities(&self, permissions: ClientPermissions) -> Value {
+		let mut features = ["library", "session", "session.close_game", "session.quick_suspend"]
+			.map(String::from)
+			.to_vec();
+		features.extend(self.power_features().await);
 		json!({
 			"api_version": VERSION,
 			"host": {
@@ -202,7 +212,7 @@ impl Webserver {
 				"unique_id": self.unique_id,
 				"os": "linux",
 			},
-			"features": ["library", "session", "session.close_game", "session.quick_suspend"],
+			"features": features,
 			"permissions": {
 				// Every paired client may see the games and stream.
 				"list": true,
@@ -210,6 +220,9 @@ impl Webserver {
 				"launch": permissions.launch,
 				// Rubylight's grant to close a game somebody else plays.
 				"host_control": permissions.other_sessions,
+				// Two grants there.
+				"restart_shutdown": permissions.power,
+				"sleep": permissions.power,
 			},
 		})
 	}
@@ -251,18 +264,24 @@ impl Webserver {
 	}
 }
 
-/// Every action here is an empty body or `{}`.
-async fn no_arguments(request: Request<hyper::body::Incoming>) -> Result<(), Refusal> {
-	let invalid = |message| Refusal::new(StatusCode::BAD_REQUEST, "invalid_request", message);
-	let body = Limited::new(request.into_body(), MAX_BODY)
+fn invalid(message: &str) -> Refusal {
+	Refusal::new(StatusCode::BAD_REQUEST, "invalid_request", message)
+}
+
+async fn read_body(request: Request<hyper::body::Incoming>) -> Result<Bytes, Refusal> {
+	Limited::new(request.into_body(), MAX_BODY)
 		.collect()
 		.await
-		.map_err(|_| invalid("The request is too large or incomplete."))?
-		.to_bytes();
+		.map(|body| body.to_bytes())
+		.map_err(|_| invalid("The request is too large or incomplete."))
+}
+
+/// An empty body or `{}`.
+fn no_arguments(body: &[u8]) -> Result<(), Refusal> {
 	if body.is_empty() {
 		return Ok(());
 	}
-	match serde_json::from_slice(&body) {
+	match serde_json::from_slice(body) {
 		Ok(Value::Object(fields)) if fields.is_empty() => Ok(()),
 		_ => Err(invalid("The request has fields this PC does not know.")),
 	}
