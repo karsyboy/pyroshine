@@ -39,6 +39,7 @@ use super::catalog::{CatalogSnapshot, SourceInput, UnitInput, reconcile};
 use super::icons::IconIndex;
 use super::identity::IdentityStore;
 use super::overrides::ApplicationOverride;
+use super::play_data::{PlayDataReader, PlayRecords};
 use super::watch::{Wake, WatchTarget, Watcher, fingerprint, wait_readable};
 use super::{ApplicationScannerConfig, Discovered, ScannerKind, UnitError};
 use crate::session::application::ApplicationConfig;
@@ -198,6 +199,7 @@ pub struct Library {
 	control: Option<Arc<Control>>,
 	artwork: Arc<ArtworkCache>,
 	renders: Arc<tokio::sync::Semaphore>,
+	play_data: Arc<PlayDataReader>,
 }
 
 fn unix_millis() -> u64 {
@@ -295,6 +297,7 @@ impl Library {
 		let (publish, view) = watch::channel(Arc::new(initial_view(&manual, &scanners, &options)));
 		let artwork = Arc::new(ArtworkCache::new(paths.artwork.clone()));
 		let renders = Arc::new(tokio::sync::Semaphore::new(ARTWORK_RENDERS));
+		let play_data = Arc::new(PlayDataReader::new(&scanners));
 		let wake = match Wake::new() {
 			Ok(wake) => Arc::new(wake),
 			Err(error) => {
@@ -306,6 +309,7 @@ impl Library {
 					control: None,
 					artwork,
 					renders,
+					play_data,
 				};
 			},
 		};
@@ -336,6 +340,7 @@ impl Library {
 				control: None,
 				artwork,
 				renders,
+				play_data,
 			};
 		}
 		Self {
@@ -343,6 +348,7 @@ impl Library {
 			control: Some(Arc::new(Control { requests, wake, stop })),
 			artwork,
 			renders,
+			play_data,
 		}
 	}
 
@@ -356,6 +362,7 @@ impl Library {
 			control: None,
 			artwork: Arc::new(ArtworkCache::new(None)),
 			renders: Arc::new(tokio::sync::Semaphore::new(ARTWORK_RENDERS)),
+			play_data: Default::default(),
 		}
 	}
 
@@ -371,6 +378,7 @@ impl Library {
 				control: None,
 				artwork: Arc::new(ArtworkCache::new(None)),
 				renders: Arc::new(tokio::sync::Semaphore::new(ARTWORK_RENDERS)),
+				play_data: Default::default(),
 			},
 			sender,
 		)
@@ -386,6 +394,11 @@ impl Library {
 		)
 		.await
 		.is_ok_and(|result| result.is_ok())
+	}
+
+	/// When and how long games were played, by catalog key. Reads files.
+	pub(crate) fn play_data(&self) -> Arc<PlayRecords> {
+		self.play_data.read()
 	}
 
 	/// The current catalog.
