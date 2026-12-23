@@ -33,6 +33,7 @@
 //! provide. See `docs/CAPTURE_BACKENDS.md` for the contract a backend meets.
 
 pub(crate) mod admission;
+pub(crate) mod clipboard;
 pub(crate) mod cursor;
 pub(crate) mod frame;
 pub(crate) mod input;
@@ -176,6 +177,8 @@ pub(crate) struct CaptureEndpoints {
 	/// The pointer for a client that draws it itself; `None` for a backend
 	/// whose frames always show it (Desktop Mode).
 	pub cursor: Option<cursor::CursorEndpoint>,
+	/// `None` for a backend whose clipboard is not the session's (Desktop Mode).
+	pub clipboard: Option<clipboard::Clipboard>,
 }
 
 /// Configuration of every backend; the session's backend uses its part.

@@ -39,6 +39,7 @@ use smithay::wayland::xwayland_shell::XWaylandShellState;
 
 use super::KeyboardConfig;
 use super::client_cursor::ClientCursor;
+use super::clipboard::SessionClipboard;
 use super::color_management::ColorManagementState;
 use super::color_render::ColorShaders;
 use super::config::{CompositorConfig, VrrCapture};
@@ -184,6 +185,7 @@ pub(crate) struct MoonshineCompositor {
 	pub cursor: CursorState,
 	/// The pointer for a client that draws it itself.
 	pub(super) client_cursor: ClientCursor,
+	pub(super) clipboard: SessionClipboard,
 	pub(super) keymap: SessionKeymap,
 	pub pointer_element: PointerElement,
 
@@ -432,6 +434,7 @@ impl MoonshineCompositor {
 			cursor_position,
 			cursor: Default::default(),
 			client_cursor: ClientCursor::new(outputs.cursor_tx),
+			clipboard: SessionClipboard::new(outputs.copied_tx),
 			keymap,
 			pointer_element,
 

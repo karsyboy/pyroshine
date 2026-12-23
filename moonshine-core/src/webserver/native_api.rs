@@ -238,6 +238,7 @@ impl Webserver {
 			"session.continue_here",
 			"session.quick_suspend",
 			"stream.doctor_v2",
+			"clipboard.image",
 		]
 		.map(String::from)
 		.to_vec();

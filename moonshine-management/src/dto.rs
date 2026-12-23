@@ -472,6 +472,8 @@ pub struct ClientPermissions {
 	pub approve_devices: bool,
 	/// Run the commands that the configuration names.
 	pub commands: bool,
+	/// Share the clipboard with the session's applications, both ways.
+	pub clipboard: bool,
 }
 
 impl ClientPermissions {
@@ -485,6 +487,7 @@ impl ClientPermissions {
 		power: true,
 		approve_devices: true,
 		commands: true,
+		clipboard: true,
 	};
 	pub const NONE: Self = Self {
 		launch: false,
@@ -496,17 +499,20 @@ impl ClientPermissions {
 		power: false,
 		approve_devices: false,
 		commands: false,
+		clipboard: false,
 	};
 }
 
 impl Default for ClientPermissions {
 	/// Only what a stream needs: not turning the host off, which nobody may be
-	/// there to undo, nor letting others in or running commands.
+	/// there to undo, nor letting others in, running commands or reading what is
+	/// copied.
 	fn default() -> Self {
 		Self {
 			power: false,
 			approve_devices: false,
 			commands: false,
+			clipboard: false,
 			..Self::ALL
 		}
 	}

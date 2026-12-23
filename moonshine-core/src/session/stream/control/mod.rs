@@ -12,6 +12,7 @@ pub use self::input::gamepad::{GamepadConfig, GamepadEmulation, MotionProfile, P
 pub use self::input::touchpad::{GamepadOverride, TouchpadConfig, TouchpadGesture, TouchpadMode, TouchpadToggle};
 use self::{feedback::FeedbackCommand, input::InputHandler};
 use crate::session::SessionContext;
+use crate::session::capture::clipboard::Clipboard;
 use crate::session::capture::cursor::CursorEndpoint;
 use crate::session::capture::frame::HdrModeState;
 use crate::session::capture::input::CaptureInputEvent;
@@ -25,6 +26,7 @@ use crate::session::stream::audio::AudioStartHandle;
 use crate::session::stream::video::VideoStreamHandle;
 use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 
+pub(crate) mod clipboard;
 mod feedback;
 pub(crate) mod input;
 mod pc_commands;
@@ -114,6 +116,7 @@ pub(crate) struct ClientControls {
 	pub cursor: Option<CursorEndpoint>,
 	/// Pause the application this long after its client left.
 	pub pause_after_disconnect: Option<Duration>,
+	pub clipboard: Option<Clipboard>,
 }
 
 pub(crate) struct ControlStream {
@@ -191,6 +194,7 @@ impl ControlStream {
 			cursor: self.controls.cursor,
 			pause_after_disconnect: self.controls.pause_after_disconnect,
 			commands: pc_commands::PcCommands::new(self.commands),
+			clipboard: self.controls.clipboard.map(clipboard::ClipboardSync::new),
 		};
 		tokio::spawn(async move {
 			let _worker = worker;

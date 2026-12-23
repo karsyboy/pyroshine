@@ -163,7 +163,7 @@ new client shows is its own choice, so compare the address.
 ## Client permissions
 
 Every paired client may do everything except turn the PC off, approve other
-clients and run PC commands until the operator changes it, in the web interface under **Clients → Permissions**. A change is saved at once and
+clients, run PC commands and use the clipboard until the operator changes it, in the web interface under **Clients → Permissions**. A change is saved at once and
 applies to a running stream: input the client still holds is released.
 
 | Permission | Name in `state.toml` | Without it |
@@ -177,6 +177,7 @@ applies to a running stream: input the client still holds is released.
 | Sleep, restart and shut down | `power` (off by default) | Its requests are refused. Allowing it also takes a [one-time setup](TIPS.md#turn-the-pc-off-from-a-device). |
 | Approve new devices | `approve_devices` (off by default) | It neither sees nor answers pairing requests. |
 | Run PC commands | `commands` (off by default) | It neither sees nor runs the [configured commands](TIPS.md#run-commands-on-the-pc-from-a-device). |
+| Clipboard | `clipboard` (off by default) | It neither reads nor sets the [clipboard of a Game Mode session](TIPS.md#copy-and-paste-between-a-device-and-a-game). |
 
 A session belongs to the certificate that launched or last resumed it, whatever
 address the client uses. A session started in the web interface belongs to no

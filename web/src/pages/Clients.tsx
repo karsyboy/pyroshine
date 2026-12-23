@@ -186,6 +186,12 @@ const PERMISSIONS: { key: keyof ClientPermissions; label: string; help: string; 
     help: "The commands named in Settings, General.",
     extra: true,
   },
+  {
+    key: "clipboard",
+    label: "Clipboard",
+    help: "Copy and paste between the device and the game. Also turn on Clipboard sync in Nightjar.",
+    extra: true,
+  },
 ];
 
 /// What one client may do. Each switch saves at once and applies to a running stream.

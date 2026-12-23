@@ -1,5 +1,8 @@
 //! Seat, tablet, selection, output and pointer-constraint protocols.
 
+use std::os::fd::OwnedFd;
+
+use crate::session::compositor::clipboard::SelectionProvider;
 use crate::session::compositor::focus::KeyboardFocusTarget;
 use crate::session::compositor::state::MoonshineCompositor;
 use smithay::backend::input::TabletToolDescriptor;
@@ -8,14 +11,17 @@ use smithay::input::pointer::{CursorImageStatus, PointerHandle};
 use smithay::input::tablet::TabletSeatHandler;
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::Output;
+use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point};
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::pointer_constraints::{ConstraintRemove, PointerConstraintsHandler, with_pointer_constraint};
 use smithay::wayland::seat::WaylandFocus;
-use smithay::wayland::selection::SelectionHandler;
-use smithay::wayland::selection::data_device::{DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler};
+use smithay::wayland::selection::data_device::{
+	DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, set_data_device_focus,
+};
+use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 // ---------------------------------------------------------------------------
 // Process-tree app_id detection (mirrors gamescope's get_appid_from_pid)
 // ---------------------------------------------------------------------------
@@ -36,7 +42,12 @@ impl SeatHandler for MoonshineCompositor {
 		self.set_cursor_image(image);
 	}
 
-	fn focus_changed(&mut self, _seat: &Seat<Self>, focused: Option<&KeyboardFocusTarget>) {
+	fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&KeyboardFocusTarget>) {
+		// Only the focused application is told what is on the clipboard.
+		let client = focused
+			.and_then(|focused| focused.wl_surface())
+			.and_then(|surface| surface.client());
+		set_data_device_focus(&self.display_handle, seat, client);
 		let window_id = focused.map(|f| f.window().x11_surface().map(|x| x.window_id()));
 		tracing::debug!(target: "focus", window_id = ?window_id, "Keyboard focus changed");
 	}
@@ -55,7 +66,26 @@ impl TabletSeatHandler for MoonshineCompositor {
 // -- Selection / Data Device Handlers --
 
 impl SelectionHandler for MoonshineCompositor {
-	type SelectionUserData = ();
+	type SelectionUserData = SelectionProvider;
+
+	fn new_selection(&mut self, target: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
+		if target == SelectionTarget::Clipboard {
+			self.wayland_copied(source.map(|source| source.mime_types()));
+		}
+	}
+
+	fn send_selection(
+		&mut self,
+		target: SelectionTarget,
+		mime_type: String,
+		fd: OwnedFd,
+		_seat: Seat<Self>,
+		provider: &SelectionProvider,
+	) {
+		if target == SelectionTarget::Clipboard {
+			self.paste_to_wayland(mime_type, fd, provider);
+		}
+	}
 }
 
 impl DataDeviceHandler for MoonshineCompositor {

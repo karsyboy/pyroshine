@@ -225,6 +225,8 @@ export interface ClientPermissions {
   approve_devices: boolean;
   /** Run the PC commands of the configuration. */
   commands: boolean;
+  /** Share the clipboard with the game's session, both ways. */
+  clipboard: boolean;
 }
 
 export interface PairedClient {

@@ -38,8 +38,9 @@ mod security_tests;
 
 mod applications;
 mod authorization;
+pub(crate) mod clipboard;
 mod config;
-pub(crate) mod device_approval;
+mod device_approval;
 mod native_api;
 mod parameters;
 mod power;
@@ -239,6 +240,7 @@ impl Webserver {
 			(_, path) if caller.https && path.starts_with(native_api::PREFIX) => {
 				self.native_api(request, &caller).await
 			},
+			(_, clipboard::PATH) if caller.https => self.clipboard(request, params, &caller).await,
 			(_, power::SLEEP_OFFER | power::SLEEP) if caller.https => self.sleep_action(request, &caller).await,
 			(&Method::GET, path) if caller.https && PAIRED_ROUTES.contains(&path) => {
 				self.serve_paired(path, params, &caller).await

@@ -94,6 +94,19 @@ impl SessionManager {
 		Some((active.rate_control().applied().unwrap_or(negotiated), negotiated))
 	}
 
+	/// The clipboard of the session that `client` streams, if it has one.
+	pub(crate) async fn clipboard(&self, client: &str) -> Option<crate::session::capture::clipboard::Clipboard> {
+		let mut guard = self.core.lock().await;
+		let live = guard.live()?;
+		if live.record.owner.as_deref() != Some(client) {
+			return None;
+		}
+		match &live.state {
+			Some(SessionState::Active(active)) => active.clipboard(),
+			_ => None,
+		}
+	}
+
 	/// The stream that `client` receives: its generation, how it is encoded, and
 	/// what its pipeline counted. `None` without one.
 	pub(crate) async fn stream_facts(

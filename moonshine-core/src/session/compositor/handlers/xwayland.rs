@@ -1,5 +1,7 @@
 //! X11 windows: surface association and the window manager.
 
+use std::os::fd::OwnedFd;
+
 use crate::session::compositor::focus::{KeyboardFocusTarget, WindowFlags, WindowMetadata};
 use crate::session::compositor::state::MoonshineCompositor;
 use smithay::backend::input::InputTime;
@@ -8,6 +10,7 @@ use smithay::input::pointer::MotionEvent;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Rectangle, Size};
+use smithay::wayland::selection::SelectionTarget;
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
 use smithay::xwayland::xwm::{Reorder, ResizeEdge, WmWindowProperty, XwmId};
 use smithay::xwayland::{X11Surface, X11Wm, XwmHandler};
@@ -223,6 +226,27 @@ impl MoonshineCompositor {
 impl XwmHandler for MoonshineCompositor {
 	fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
 		self.x11.wm.as_mut().expect("XWayland WM not initialized")
+	}
+
+	// Every application of the session may paste what another one copied.
+	fn allow_selection_access(&mut self, _xwm: XwmId, selection: SelectionTarget) -> bool {
+		selection == SelectionTarget::Clipboard
+	}
+
+	fn send_selection(&mut self, _xwm: XwmId, _selection: SelectionTarget, mime_type: String, fd: OwnedFd) {
+		self.paste_to_x11(mime_type, fd);
+	}
+
+	fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+		if selection == SelectionTarget::Clipboard {
+			self.x11_copied(mime_types);
+		}
+	}
+
+	fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
+		if selection == SelectionTarget::Clipboard {
+			self.x11_copy_gone();
+		}
 	}
 
 	fn disconnected(&mut self, _xwm: XwmId) {

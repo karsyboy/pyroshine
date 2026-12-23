@@ -53,6 +53,7 @@ fn every_advertised_control_message_is_handled() {
 		pause: true,
 		launch_curtain: true,
 		client_keyboard: true,
+		clipboard: true,
 	};
 	let advertised = crate::extensions::control_messages(everything);
 	assert!(!advertised.is_empty());
@@ -82,6 +83,8 @@ fn fixtures() -> Vec<Vec<u8>> {
 		plaintext_control(0x5537, &[1; 16]),
 		plaintext_control(0x553d, &[1, 1, 0xe8, 0x03]),
 		plaintext_control(0x5540, &[2, 1, 96, 0, 3]),
+		plaintext_control(0x3000, &[1]),
+		plaintext_control(0x5508, &[1, 1, 7, 0, 0, 0, 2, 0, 0, 0, b'h', b'i']),
 		plaintext_control(0x554b, &[1, 1, 0, 0, 7, 0, 0, 0, 2]),
 		plaintext_control(0x553e, b"\x01\x03\x02\x00\x00\x00\x00\x00de"),
 		input_data(&key_down),
@@ -626,6 +629,7 @@ mod enet {
 					phase_lock: Some(phase_lock_tx),
 					cursor: Some(CursorEndpoint { separate, view }),
 					pause_after_disconnect,
+					clipboard: None,
 				},
 			}
 			.start(
