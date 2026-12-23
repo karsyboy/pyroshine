@@ -24,6 +24,14 @@ Each reliable fragment advances the group. Unreliable fragments share the
 current group. A reliable packet starts a new group before the unreliable
 counter wraps.
 
+## Unsequenced packets
+
+The published crate rejects every unsequenced packet after group 1023, because the
+window of groups already seen never moves. A client's clock probes, loss reports and
+arrival reports then stop for the rest of the connection. Move the window as C ENet
+does: to the window of the newest group, unless that group is more than 32 windows
+ahead and therefore old.
+
 ## Validation
 
 Run `scripts/vendor-tokio-enet.sh --check` and
