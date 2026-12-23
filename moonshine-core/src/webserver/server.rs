@@ -134,13 +134,17 @@ impl Webserver {
 			},
 		};
 
-		// Extract peer certificate fingerprint from TLS connection for mTLS verification.
-		caller.fingerprint = connection
+		// Authorize each request using the leaf proved by this connection.
+		let Some(cert) = connection
 			.get_ref()
 			.1
 			.peer_certificates()
 			.and_then(|certs| certs.first())
-			.map(|cert| hex::encode(Sha256::digest(cert.as_ref())));
+		else {
+			tracing::warn!(peer = %caller.address, "GameStream TLS connection has no peer certificate");
+			return;
+		};
+		caller.fingerprint = Some(hex::encode(Sha256::digest(cert.as_ref())));
 
 		self.serve_http(TokioIo::new(connection), caller, activity).await;
 	}

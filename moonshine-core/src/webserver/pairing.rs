@@ -149,21 +149,13 @@ pub(super) struct Pairing<'a> {
 impl Pairing<'_> {
 	/// Handle a pairing request from a client.
 	///
-	/// This request consists of multiple steps, all are handled by this function.
-	/// The pairing process follows these steps:
+	/// Over HTTP the client obtains the host certificate and trades encrypted
+	/// challenges, then submits its signed pairing secret. The host persists
+	/// trust at that point. Over HTTPS the client confirms the new credential
+	/// with `phrase=pairchallenge`.
 	///
-	///   1. /pair?phrase=getservercert&clientcert=...&salt=...&uniqueid=...
-	///      Retrieve the server certificate and provide the server with the client certificate and salt.
-	///   2. /pair?clientchallenge=...
-	///      Challenge the server with a test (?).
-	///   3. /pair?serverchallengeresp=...
-	///   4. /pair?phrase=pairchallenge
-	///   5. /pair?clientpairingsecret=...
-	///
-	/// After completing these steps, we have paired with the client.
-	///
-	/// Step 1 waits until the host operator enters the client's PIN on the
-	/// loopback-only approval page (`/pin`), bounded by `approval_timeout`.
+	/// The initial `getservercert` waits for operator approval, bounded by
+	/// `approval_timeout`.
 	pub async fn handle(&self, mut params: Params) -> Response<Full<Bytes>> {
 		let phrase = params.remove("phrase");
 		// Snapshot the generation before a protocol step. Failure cleanup cannot

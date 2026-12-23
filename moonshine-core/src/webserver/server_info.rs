@@ -27,14 +27,9 @@ impl Webserver {
 	/// empty or constant are ones Moonlight expects but does not use.
 	pub(super) async fn server_info(&self, caller: &Caller) -> Response<Full<Bytes>> {
 		let session = self.session_manager.get_session_context().await;
-		// Only HTTPS carries the client certificate, which is what pairing
-		// registers. The `uniqueid` parameter is not unique: Moonlight clients
-		// all send the same one, so it cannot say whether this client is paired.
-		let paired = caller.https
-			&& caller.fingerprint.is_some()
-			&& self
-				.verify_paired_client(&caller.fingerprint, caller.address.ip())
-				.is_none();
+		// The HTTPS route has already checked trust in the peer certificate.
+		// Plain HTTP discovery always reports an unpaired client.
+		let paired = caller.https;
 		let local_ip = caller.local_address.map(|address| address.ip().to_string());
 
 		let mut info = Fields::default();

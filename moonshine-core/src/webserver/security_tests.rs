@@ -257,10 +257,6 @@ impl PairingClient {
 		if status != 200 {
 			return false;
 		}
-		let (status, _) = pair("phrase=pairchallenge".into()).await;
-		if status != 200 {
-			return false;
-		}
 		let mut pairing_secret = client_secret.to_vec();
 		pairing_secret.extend(sign(&client_secret, &self.key_pem).unwrap());
 		let (status, _) = pair(format!("clientpairingsecret={}", hex::encode(pairing_secret))).await;
@@ -456,6 +452,10 @@ async fn rsa_4096_client_pairs() {
 
 	// Its certificate then authenticates HTTPS requests.
 	let address = serve_https(&server).await;
+	let connector = tls_client_with_identity(Some(&client));
+	let path = format!("/pair?uniqueid={}&phrase=pairchallenge", client.unique_id);
+	let (_, response) = tls_request(address, &connector, &path).await;
+	assert_eq!(xml_value(&response, "paired"), "1");
 	assert_eq!(credential_request(address, &client, "/applist").await, 200);
 }
 
@@ -538,11 +538,14 @@ async fn disabled_pairing_rejects_every_pairing_route() {
 	}
 }
 
-fn tls_client() -> tokio_rustls::TlsConnector {
-	tls_client_with_identity(None)
+fn tls_client_with_identity(identity: Option<&PairingClient>) -> tokio_rustls::TlsConnector {
+	tokio_rustls::TlsConnector::from(Arc::new(tls_client_config(identity, rustls::ALL_VERSIONS)))
 }
 
-fn tls_client_with_identity(identity: Option<&PairingClient>) -> tokio_rustls::TlsConnector {
+fn tls_client_config(
+	identity: Option<&PairingClient>,
+	versions: &[&'static rustls::SupportedProtocolVersion],
+) -> rustls::ClientConfig {
 	#[derive(Debug)]
 	struct AcceptAny(Arc<rustls::crypto::CryptoProvider>);
 	impl rustls::client::danger::ServerCertVerifier for AcceptAny {
@@ -578,11 +581,11 @@ fn tls_client_with_identity(identity: Option<&PairingClient>) -> tokio_rustls::T
 	}
 	let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 	let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
-		.with_safe_default_protocol_versions()
+		.with_protocol_versions(versions)
 		.unwrap()
 		.dangerous()
 		.with_custom_certificate_verifier(Arc::new(AcceptAny(provider)));
-	let config = if let Some(client) = identity {
+	if let Some(client) = identity {
 		let certs = rustls_pemfile::certs(&mut std::io::Cursor::new(&client.cert_pem))
 			.collect::<Result<Vec<_>, _>>()
 			.unwrap();
@@ -592,14 +595,13 @@ fn tls_client_with_identity(identity: Option<&PairingClient>) -> tokio_rustls::T
 		builder.with_client_auth_cert(certs, key).unwrap()
 	} else {
 		builder.with_no_client_auth()
-	};
-	tokio_rustls::TlsConnector::from(Arc::new(config))
+	}
 }
 
 async fn serve_https(server: &Webserver) -> SocketAddr {
 	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let address = listener.local_addr().unwrap();
-	let acceptor = TlsAcceptor::from_config(
+	let acceptor = TlsAcceptor::for_gamestream(
 		server.webserver_config.certificate.clone(),
 		server.webserver_config.private_key.clone(),
 	)
@@ -615,19 +617,182 @@ async fn serve_https(server: &Webserver) -> SocketAddr {
 	address
 }
 
-async fn https_server_info(address: SocketAddr) -> String {
+async fn connect_tls(
+	address: SocketAddr,
+	connector: &tokio_rustls::TlsConnector,
+) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
 	let socket = tokio::net::TcpStream::connect(address).await.unwrap();
-	let mut stream = tls_client()
+	connector
 		.connect(ServerName::try_from("localhost").unwrap(), socket)
 		.await
-		.unwrap();
-	stream
-		.write_all(get("/serverinfo", "localhost").as_bytes())
-		.await
-		.unwrap();
+}
+
+async fn tls_request(
+	address: SocketAddr,
+	connector: &tokio_rustls::TlsConnector,
+	path: &str,
+) -> (rustls::HandshakeKind, String) {
+	let mut stream = connect_tls(address, connector).await.unwrap();
+	let kind = stream.get_ref().1.handshake_kind().unwrap();
+	stream.write_all(get(path, "localhost").as_bytes()).await.unwrap();
 	let mut response = Vec::new();
 	stream.read_to_end(&mut response).await.unwrap();
-	String::from_utf8(response).unwrap()
+	(kind, String::from_utf8(response).unwrap())
+}
+
+/// TLS 1.3 may report the alert only when the client reads after its Finished.
+async fn handshake_refusal(address: SocketAddr, client: rustls::ClientConfig) -> rustls::Error {
+	let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+	let io_error = match connect_tls(address, &connector).await {
+		Ok(mut stream) => stream.read(&mut [0]).await.unwrap_err(),
+		Err(error) => error,
+	};
+	*io_error.into_inner().unwrap().downcast::<rustls::Error>().unwrap()
+}
+
+#[tokio::test]
+async fn gamestream_requires_a_client_certificate_and_proof_of_possession() {
+	let Fixture { server, _directory, .. } = fixture(true, WebLimits::default());
+	let address = serve_https(&server).await;
+	let client = PairingClient::new("client", "1234");
+	let other = PairingClient::new("other", "1234");
+	let provider = rustls::crypto::aws_lc_rs::default_provider();
+	let wrong_key = rustls_pemfile::private_key(&mut other.key_pem.as_bytes())
+		.unwrap()
+		.unwrap();
+	let signing_key = provider.key_provider.load_private_key(wrong_key).unwrap();
+	let certs = rustls_pemfile::certs(&mut client.cert_pem.as_bytes())
+		.collect::<Result<Vec<_>, _>>()
+		.unwrap();
+	let mismatched = Arc::new(rustls::sign::SingleCertAndKey::from(rustls::sign::CertifiedKey::new(
+		certs,
+		signing_key,
+	)));
+
+	for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+		let config = tls_client_config(None, &[version]);
+		assert_eq!(
+			handshake_refusal(address, config.clone()).await,
+			rustls::Error::AlertReceived(rustls::AlertDescription::CertificateRequired),
+		);
+		let mut config = config;
+		// Send the mismatched pair to the actual server verifier. The safe
+		// rustls client builder would reject the pair before opening TLS.
+		config.client_auth_cert_resolver = mismatched.clone();
+		assert_eq!(
+			handshake_refusal(address, config).await,
+			rustls::Error::AlertReceived(rustls::AlertDescription::DecryptError),
+		);
+	}
+	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
+}
+
+#[tokio::test]
+async fn paired_x509_v2_client_works_in_tls12_and_tls13() {
+	use x509_parser::prelude::{FromDer, X509Certificate, X509Version};
+
+	let Fixture {
+		server,
+		client_manager,
+		_directory,
+	} = fixture(true, WebLimits::default());
+	let client = PairingClient::new("legacy", "1234");
+	let key = rcgen::KeyPair::from_pem(&client.key_pem).unwrap();
+	let certificate = rcgen::CertificateParams::default().self_signed(&key).unwrap();
+	let (_, parsed) = X509Certificate::from_der(certificate.der()).unwrap();
+
+	// rcgen writes v3. Change the version in this extension-free fixture and
+	// sign the resulting v2 certificate with its own key.
+	let mut tbs = parsed.tbs_certificate.as_ref().to_vec();
+	let version = tbs.windows(5).position(|bytes| bytes == [0xa0, 3, 2, 1, 2]).unwrap();
+	tbs[version + 4] = 1;
+	let signature = sign(&tbs, &client.key_pem).unwrap();
+	let mut der = certificate.der().to_vec();
+	let tbs_start = der
+		.windows(tbs.len())
+		.position(|bytes| bytes == parsed.tbs_certificate.as_ref())
+		.unwrap();
+	der[tbs_start..][..tbs.len()].copy_from_slice(&tbs);
+	let signature_start = der.len() - signature.len();
+	der[signature_start..].copy_from_slice(&signature);
+	assert_eq!(X509Certificate::from_der(&der).unwrap().1.version(), X509Version::V2);
+
+	let fingerprint = hex::encode(Sha256::digest(&der));
+	client_manager.persistent_state().add_paired_cert(fingerprint).unwrap();
+	let address = serve_https(&server).await;
+	let private_key = rustls_pemfile::private_key(&mut client.key_pem.as_bytes())
+		.unwrap()
+		.unwrap();
+	let provider = rustls::crypto::aws_lc_rs::default_provider();
+	let signing_key = provider.key_provider.load_private_key(private_key).unwrap();
+	let certified = rustls::sign::CertifiedKey::new(vec![der.into()], signing_key);
+	let resolver = Arc::new(rustls::sign::SingleCertAndKey::from(certified));
+	for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+		let mut config = tls_client_config(None, &[version]);
+		config.client_auth_cert_resolver = resolver.clone();
+		let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+		let (_, response) = tls_request(address, &connector, "/applist").await;
+		assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+	}
+
+	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
+}
+
+#[tokio::test]
+async fn browser_tls_works_without_a_client_certificate() {
+	let Fixture { server, _directory, .. } = fixture(true, WebLimits::default());
+	let acceptor = TlsAcceptor::for_browsers(
+		&server.webserver_config.certificate,
+		&server.webserver_config.private_key,
+	)
+	.unwrap();
+	let (client_io, server_io) = tokio::io::duplex(8192);
+	let peer = "127.0.0.1:50000".parse().unwrap();
+	let connector = tls_client_with_identity(None);
+	let (server_tls, client_tls) = tokio::join!(
+		acceptor.accept(server_io, peer),
+		connector.connect(ServerName::try_from("localhost").unwrap(), client_io),
+	);
+	assert!(server_tls.unwrap().get_ref().1.peer_certificates().is_none());
+	assert!(client_tls.is_ok());
+}
+
+#[tokio::test]
+async fn https_authorizes_each_credential_independently() {
+	let Fixture {
+		server,
+		client_manager,
+		_directory,
+	} = fixture(true, WebLimits::default());
+	let paired = PairingClient::new("shared-id", "1234");
+	let unknown = PairingClient::new("shared-id", "1234");
+	client_manager
+		.persistent_state()
+		.pair(paired.unique_id.clone(), paired.fingerprint())
+		.unwrap();
+	let address = serve_https(&server).await;
+	let paired = tls_client_with_identity(Some(&paired));
+	let unknown = tls_client_with_identity(Some(&unknown));
+
+	for path in [
+		"/serverinfo?uniqueid=shared-id",
+		"/pair?uniqueid=shared-id&phrase=pairchallenge",
+	] {
+		let ((_, accepted), (_, rejected)) = tokio::join!(
+			tls_request(address, &paired, path),
+			tls_request(address, &unknown, path),
+		);
+		assert!(accepted.contains("status_code=\"200\""), "{accepted}");
+		assert!(rejected.starts_with("HTTP/1.1 200"), "{rejected}");
+		assert!(rejected.contains("status_code=\"401\""), "{rejected}");
+		assert!(!rejected.contains("<PairStatus>") && !rejected.contains("<paired>"));
+	}
+
+	let (status, response) = http(&server, REMOTE, get("/serverinfo?uniqueid=shared-id", "localhost")).await;
+	assert_eq!(status, 200);
+	assert_eq!(xml_value(&response, "PairStatus"), "0");
+	assert_eq!(http(&server, REMOTE, get("/applist", "localhost")).await.0, 404);
+	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
 }
 
 /// A client that never sends a ClientHello neither blocks other clients nor
@@ -638,12 +803,22 @@ async fn idle_tls_connection_does_not_block_valid_clients() {
 		tls_handshake_timeout: Duration::from_millis(400),
 		..Default::default()
 	};
-	let Fixture { server, _directory, .. } = fixture(true, limits);
+	let Fixture {
+		server,
+		client_manager,
+		_directory,
+	} = fixture(true, limits);
+	let client = PairingClient::new("poller", "1234");
+	client_manager
+		.persistent_state()
+		.add_paired_cert(client.fingerprint())
+		.unwrap();
+	let connector = tls_client_with_identity(Some(&client));
 	let address = serve_https(&server).await;
 	let mut idle = tokio::net::TcpStream::connect(address).await.unwrap();
 
 	let started = Instant::now();
-	let response = tokio::time::timeout(Duration::from_secs(5), https_server_info(address))
+	let (_, response) = tokio::time::timeout(Duration::from_secs(5), tls_request(address, &connector, "/serverinfo"))
 		.await
 		.expect("valid client served while another connection is idle");
 	assert!(response.starts_with("HTTP/1.1 200"));
@@ -669,10 +844,14 @@ async fn idle_tls_connection_does_not_block_valid_clients() {
 /// "A TLS error caused the secure connection to fail".
 #[tokio::test]
 async fn abandoned_keep_alive_connections_do_not_lock_out_a_client() {
-	let Fixture { server, _directory, .. } = fixture(true, WebLimits::default());
+	let Fixture {
+		server,
+		client_manager,
+		_directory,
+	} = fixture(true, WebLimits::default());
 	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let address = listener.local_addr().unwrap();
-	let acceptor = TlsAcceptor::from_config(
+	let acceptor = TlsAcceptor::for_gamestream(
 		server.webserver_config.certificate.clone(),
 		server.webserver_config.private_key.clone(),
 	)
@@ -689,17 +868,19 @@ async fn abandoned_keep_alive_connections_do_not_lock_out_a_client() {
 		}
 	});
 
+	let client = PairingClient::new("poller", "1234");
+	client_manager
+		.persistent_state()
+		.add_paired_cert(client.fingerprint())
+		.unwrap();
+	let connector = tls_client_with_identity(Some(&client));
 	let mut abandoned = Vec::new();
 	// Twice the per-address share of the listener.
 	for poll in 0..MAX_HTTP_CONNECTIONS / 2 {
-		let socket = tokio::net::TcpStream::connect(address).await.unwrap();
-		let mut stream = tokio::time::timeout(
-			Duration::from_secs(5),
-			tls_client().connect(ServerName::try_from("localhost").unwrap(), socket),
-		)
-		.await
-		.unwrap()
-		.unwrap_or_else(|e| panic!("poll {poll}: TLS connection refused: {e}"));
+		let mut stream = tokio::time::timeout(Duration::from_secs(5), connect_tls(address, &connector))
+			.await
+			.unwrap()
+			.unwrap_or_else(|e| panic!("poll {poll}: TLS connection refused: {e}"));
 		let request = "GET /serverinfo HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
 		stream.write_all(request.as_bytes()).await.unwrap();
 		let mut response = Vec::new();
@@ -1460,15 +1641,58 @@ async fn disconnect_cleans_unapproved_request() {
 }
 
 async fn credential_request(address: SocketAddr, client: &PairingClient, path: &str) -> u16 {
-	let socket = tokio::net::TcpStream::connect(address).await.unwrap();
-	let mut stream = tls_client_with_identity(Some(client))
-		.connect(ServerName::try_from("localhost").unwrap(), socket)
-		.await
-		.unwrap();
-	stream.write_all(get(path, "localhost").as_bytes()).await.unwrap();
-	let mut response = Vec::new();
-	stream.read_to_end(&mut response).await.unwrap();
-	String::from_utf8(response).unwrap()[9..12].parse().unwrap()
+	let connector = tls_client_with_identity(Some(client));
+	let (_, response) = tls_request(address, &connector, path).await;
+	response[9..12].parse().unwrap()
+}
+
+#[tokio::test]
+async fn revocation_blocks_keep_alive_and_full_tls_reconnects() {
+	let Fixture {
+		server,
+		client_manager,
+		_directory,
+	} = fixture(true, WebLimits::default());
+	let address = serve_https(&server).await;
+	let client = PairingClient::new("client", "1234");
+	let fingerprint = client.fingerprint();
+	let state = client_manager.persistent_state();
+
+	for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+		state.pair(client.unique_id.clone(), fingerprint.clone()).unwrap();
+		// Reuse the same connector and TLS session cache across requests.
+		let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_client_config(Some(&client), &[version])));
+		for _ in 0..2 {
+			let (kind, response) = tls_request(address, &connector, "/applist").await;
+			assert_eq!(kind, rustls::HandshakeKind::Full);
+			assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+		}
+
+		let mut stream = connect_tls(address, &connector).await.unwrap();
+		let request = b"GET /serverinfo HTTP/1.1\r\nHost: localhost\r\n\r\n";
+		stream.write_all(request).await.unwrap();
+		let mut response = Vec::new();
+		let mut buffer = [0; 4096];
+		while !response.ends_with(b"</root>") {
+			let len = stream.read(&mut buffer).await.unwrap();
+			assert_ne!(len, 0);
+			response.extend_from_slice(&buffer[..len]);
+		}
+		assert_eq!(xml_value(std::str::from_utf8(&response).unwrap(), "PairStatus"), "1");
+
+		client_manager
+			.revoke_and_stop_session(&server.session_manager, None, Some(&fingerprint))
+			.await
+			.unwrap();
+		stream.write_all(get("/applist", "localhost").as_bytes()).await.unwrap();
+		response.clear();
+		stream.read_to_end(&mut response).await.unwrap();
+		assert!(response.starts_with(b"HTTP/1.1 401"));
+		let (kind, response) = tls_request(address, &connector, "/applist").await;
+		assert_eq!(kind, rustls::HandshakeKind::Full);
+		assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+	}
+	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
 }
 
 #[tokio::test]
@@ -1673,8 +1897,6 @@ async fn catalog_refresh_during_an_active_stream_leaves_it_untouched() {
 	// Pair status comes from a paired client certificate, never from the
 	// shared `uniqueid` Moonlight clients send.
 	assert!(info.contains("<PairStatus>0</PairStatus>"), "{info}");
-	let https_info = body_text(server.server_info(&caller(peer, None, true)).await).await;
-	assert!(https_info.contains("<PairStatus>0</PairStatus>"), "{https_info}");
 
 	server.session_manager.stop_session().await.unwrap();
 }

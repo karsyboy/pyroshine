@@ -124,9 +124,18 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 		.with_root_certificates(roots.clone())
 		.with_client_auth_cert(certs.clone(), key)
 		.unwrap();
-	let anonymous = rustls::ClientConfig::builder()
+	let (unknown_cert, unknown_key) = crate::tls::create_certificate().unwrap();
+	let unpaired = rustls::ClientConfig::builder()
 		.with_root_certificates(roots)
-		.with_no_client_auth();
+		.with_client_auth_cert(
+			rustls_pemfile::certs(&mut unknown_cert.as_bytes())
+				.collect::<Result<_, _>>()
+				.unwrap(),
+			rustls_pemfile::private_key(&mut unknown_key.as_bytes())
+				.unwrap()
+				.unwrap(),
+		)
+		.unwrap();
 	let shutdown = ShutdownManager::new();
 	let session_manager = SessionManager::new(
 		SessionManagerConfig {
@@ -168,7 +177,7 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 		shutdown,
 		limits: WebLimits::default(),
 	};
-	let acceptor = || TlsAcceptor::from_config(&host_cert, &host_key).unwrap();
+	let acceptor = || TlsAcceptor::for_gamestream(&host_cert, &host_key).unwrap();
 	let response = request(
 		server.clone(),
 		Some(acceptor()),
@@ -183,7 +192,7 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 	let response = request(
 		server.clone(),
 		Some(acceptor()),
-		Some(anonymous.clone()),
+		Some(unpaired.clone()),
 		"/pyrowave-bandwidth-probe",
 	)
 	.await;
@@ -195,8 +204,10 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 		String::from_utf8_lossy(&response)
 			.contains("<PyroWaveBandwidthProbeBytes>33554432</PyroWaveBandwidthProbeBytes>")
 	);
-	let response = request(server.clone(), Some(acceptor()), Some(anonymous), "/serverinfo").await;
-	assert!(!String::from_utf8_lossy(&response).contains("PyroWaveBandwidthProbeBytes"));
+	let response = request(server.clone(), Some(acceptor()), Some(unpaired), "/serverinfo").await;
+	let denied = String::from_utf8_lossy(&response);
+	assert!(denied.contains("status_code=\"401\""));
+	assert!(!denied.contains("PyroWaveBandwidthProbeBytes"));
 	let permit = server.probe_slots.clone().try_acquire_owned().unwrap();
 	let response = request(
 		server.clone(),

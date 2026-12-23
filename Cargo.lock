@@ -2216,6 +2216,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "rustls-pemfile",
+ "rustls-webpki",
  "sdp-types",
  "serde",
  "serde_json",
