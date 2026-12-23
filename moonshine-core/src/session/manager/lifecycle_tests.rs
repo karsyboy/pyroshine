@@ -497,8 +497,7 @@ fn context() -> SessionContext {
 		hdr_mode: None,
 		client_ip: "127.0.0.1".parse().unwrap(),
 		client_identity: None,
-		vrr_requested: false,
-		launch_curtain: false,
+		options: Default::default(),
 		browser: None,
 	}
 }
@@ -621,13 +620,13 @@ async fn launch_metadata_survives_resume_and_negotiated_mode_changes() {
 async fn capture_pacing_follows_each_generations_vrr_request() {
 	let h = Harness::new();
 	let mut launch = context();
-	launch.vrr_requested = true;
-	launch.launch_curtain = true;
+	launch.options.vrr_requested = true;
+	launch.options.launch_curtain = true;
 	h.core.initialize_session(launch).await.unwrap();
 	h.core.launch_session().await.unwrap();
 	let grant = h.grant().await;
-	assert!(grant.vrr_requested());
-	assert!(grant.launch_curtain() && h.core.offers().await.launch_curtain);
+	assert!(grant.options().vrr_requested);
+	assert!(grant.options().launch_curtain && h.core.offers().await.launch_curtain);
 	h.announce(&grant).await.unwrap();
 	h.core.start_session(&grant).await.unwrap();
 	assert_eq!(*h.backend().start_pacing.lock().unwrap(), [CapturePacing::Vrr]);
@@ -637,13 +636,13 @@ async fn capture_pacing_follows_each_generations_vrr_request() {
 	// pacing alone never recreates the video pipeline.
 	for (requested, expected) in [(false, CapturePacing::Fixed), (true, CapturePacing::Vrr)] {
 		let request = ResumeRequest {
-			vrr_requested: requested,
+			options: crate::session::ClientOptions::with_vrr(requested),
 			..ResumeRequest::default()
 		};
 		h.core.resume_session(keys(), request, h.client).await.unwrap();
 		let grant = h.grant().await;
-		assert_eq!(grant.vrr_requested(), requested);
-		assert!(!grant.launch_curtain(), "not carried over from the launch");
+		assert_eq!(grant.options().vrr_requested, requested);
+		assert!(!grant.options().launch_curtain, "not carried over from the launch");
 		h.announce(&grant).await.unwrap();
 		h.core.start_session(&grant).await.unwrap();
 		let plans = h.backend().plans.lock().unwrap();

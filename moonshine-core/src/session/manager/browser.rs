@@ -58,8 +58,7 @@ impl SessionManager {
 						hdr_mode: Some(video.format.hdr),
 						client_ip: peer,
 						client_identity: None,
-						vrr_requested: false,
-						launch_curtain: false,
+						options: Default::default(),
 						browser: Some(endpoint.clone()),
 					})
 					.await

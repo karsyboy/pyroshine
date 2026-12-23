@@ -593,7 +593,8 @@ mod enet {
 			let (foreground_tx, foreground) = watch::channel(None);
 			let (separate, separations) = calloop::channel::channel();
 			let (cursor_tx, view) = watch::channel(None);
-			let input_handler = InputHandler::new(input_tx, stop.clone(), Default::default(), None).unwrap();
+			let input_handler =
+				InputHandler::new(input_tx, stop.clone(), Default::default(), None, Vec::new()).unwrap();
 			let (video_handle, probe) = VideoStreamHandle::for_test();
 			let video_pauses = Arc::new(AtomicUsize::new(0));
 			let mut packet_rx = probe.packet_rx;
@@ -798,7 +799,10 @@ mod enet {
 		let mut server = Server::start(60);
 		let mut next = StreamAuthorization::new(AuthorizationGeneration::new(2), CLIENT_IP.into())
 			.unwrap()
-			.with_launch_curtain(true);
+			.with_options(crate::session::ClientOptions {
+				launch_curtain: true,
+				..Default::default()
+			});
 		next.require_session_id();
 		server.authorization_tx.send_replace(next);
 		let phases = |client: &Client, key: &[u8]| -> Vec<u8> {

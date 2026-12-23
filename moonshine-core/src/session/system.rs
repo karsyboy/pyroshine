@@ -280,6 +280,13 @@ impl InitializedSession {
 		let seat_input = context.application.mode.is_game().then(|| endpoints.input.clone());
 		let mut control = config.control.clone();
 		context.application.apply_gamepad_settings(&mut control.gamepad);
+		control.gamepad.client_choice = context.options.gamepad;
+		// Desktop Mode starts no application that looks for them.
+		let controllers = if context.application.mode.is_game() {
+			context.options.controllers.clone()
+		} else {
+			Vec::new()
+		};
 		// Desktop Mode launches nothing that could be paused.
 		let pause = context
 			.application
@@ -297,6 +304,7 @@ impl InitializedSession {
 				pause_after_disconnect: config.pause_after_disconnect,
 			},
 			device_tag,
+			controllers,
 			stop.clone(),
 		)
 		.map_err(|error| stream_setup_failure("control", config.control.port, &error))?;

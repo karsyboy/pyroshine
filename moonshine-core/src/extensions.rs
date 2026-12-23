@@ -99,11 +99,14 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 		}
 	}
 	// Nightjar then names each controller's USB identity before its arrival,
-	// from which the native virtual models are chosen. By the platform it names
+	// from which the native virtual models are chosen, lists its controllers at a
+	// launch and names the pad picked for a game. By the platform it names
 	// keys and picks its built-in shortcuts.
 	format!(
 		"<ControllerIdentityVersion>{}</ControllerIdentityVersion>\
+		 <ControllerPreparation>1</ControllerPreparation>\
 		 <CursorShapeVersion>{}</CursorShapeVersion>\
+		 <GamepadOverrideVersion>1</GamepadOverrideVersion>\
 		 <HardwareMetricsVersion>{}</HardwareMetricsVersion>\
 		 <HostPlatform>linux</HostPlatform>\
 		 <PenBarrelRollVersion>{}</PenBarrelRollVersion>\

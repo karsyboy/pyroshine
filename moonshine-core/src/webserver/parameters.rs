@@ -2,7 +2,8 @@
 
 use crate::session::negotiation::{self, DisplayMode};
 use crate::session::stream::audio::{AudioChannels, SurroundParams};
-use crate::session::{LaunchMetadata, ResumeRequest, SessionKeyData, SessionScope};
+use crate::session::stream::control::input::gamepad::{self, GamepadInfo};
+use crate::session::{ClientOptions, LaunchMetadata, ResumeRequest, SessionKeyData, SessionScope};
 use std::collections::HashMap;
 
 use super::responses::Rejection;
@@ -17,9 +18,8 @@ pub(super) struct LaunchRequest {
 	pub(super) audio_channels: AudioChannels,
 	pub(super) audio_channel_mask: u32,
 	pub(super) hdr_mode: Option<bool>,
-	pub(super) vrr_requested: bool,
-	/// The client asked for the launch curtain; the host may not have it.
-	pub(super) launch_curtain: bool,
+	/// The host may not grant all of it (see `Webserver::grant_options`).
+	pub(super) options: ClientOptions,
 }
 
 impl LaunchRequest {
@@ -52,8 +52,7 @@ impl LaunchRequest {
 			.unwrap_or((AudioChannels::Stereo, 0x3));
 		let hdr_mode = flag(params, "hdrMode")
 			.map_err(|error| Rejection::invalid(format!("Invalid hdrMode in launch request: {error}.")))?;
-		let vrr_requested = client_vrr_requested(params)
-			.map_err(|error| Rejection::invalid(format!("Invalid clientVrrRequested in launch request: {error}.")))?;
+		let options = client_options(params, "launch")?;
 		Ok(Self {
 			application_id,
 			display,
@@ -63,8 +62,7 @@ impl LaunchRequest {
 			audio_channels,
 			audio_channel_mask,
 			hdr_mode,
-			vrr_requested,
-			launch_curtain: asks_for_launch_curtain(params),
+			options,
 		})
 	}
 }
@@ -107,8 +105,7 @@ pub(super) fn resume_parameters(
 		surround_audio(params).map_err(|reason| Rejection::invalid(format!("Invalid resume request: {reason}.")))?;
 	// Per connection: a client that does not ask (any standard Moonlight)
 	// gets fixed pacing even when the previous client asked for VRR.
-	let vrr_requested = client_vrr_requested(params)
-		.map_err(|error| Rejection::invalid(format!("Invalid clientVrrRequested in resume request: {error}.")))?;
+	let options = client_options(params, "resume")?;
 	let surround_params = params
 		.remove("surroundParams")
 		.and_then(|value| surround_layout(&value));
@@ -121,8 +118,7 @@ pub(super) fn resume_parameters(
 		audio_channels: audio.map(|(channels, _)| channels),
 		audio_channel_mask: audio.map(|(_, mask)| mask),
 		surround_params,
-		vrr_requested,
-		launch_curtain: asks_for_launch_curtain(params),
+		options,
 		browser: None,
 	})
 }
@@ -215,10 +211,21 @@ pub(super) fn client_vrr_requested(params: &mut HashMap<String, String>) -> Resu
 	Ok(flag(params, "clientVrrRequested")?.unwrap_or(false))
 }
 
-/// `rlLaunchCurtain=1`: Nightjar covers the stream until the game's window is
-/// in front (`control::launch_curtain`).
-fn asks_for_launch_curtain(params: &mut HashMap<String, String>) -> bool {
-	params.remove("rlLaunchCurtain").is_some_and(|value| value == "1")
+/// What the client asks for besides the stream itself.
+fn client_options(params: &mut HashMap<String, String>, request: &str) -> Result<ClientOptions, Rejection> {
+	let vrr_requested = client_vrr_requested(params)
+		.map_err(|error| Rejection::invalid(format!("Invalid clientVrrRequested in {request} request: {error}.")))?;
+	Ok(ClientOptions {
+		vrr_requested,
+		launch_curtain: params.remove("rlLaunchCurtain").is_some_and(|value| value == "1"),
+		gamepad: params
+			.remove("rlGamepad")
+			.and_then(|name| gamepad::client_choice(&name)),
+		controllers: params
+			.remove("rlControllers")
+			.map(|list| GamepadInfo::parse_list(&list))
+			.unwrap_or_default(),
+	})
 }
 
 /// Validate the `rikey`/`rikeyid` pair of a launch/resume request. The error

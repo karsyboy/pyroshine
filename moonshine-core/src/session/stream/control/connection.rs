@@ -159,7 +159,7 @@ pub(super) async fn run_control_loop(
 	} = context;
 	let (generation, endpoint) = current_owner(&mut authorization_rx);
 	let mut launch_curtain = LaunchCurtain::new(launch);
-	launch_curtain.begin(authorization_rx.borrow().launch_curtain(), Instant::now());
+	launch_curtain.begin(authorization_rx.borrow().options().launch_curtain, Instant::now());
 	// Read again on the first pass, which applies the permissions.
 	authorization_rx.mark_changed();
 	let presence = ClientPresence {
@@ -452,11 +452,13 @@ impl ControlLoop {
 		self.browser = endpoint.and_then(BrowserControl::adopt);
 		let stale_peers = self.peers.begin_generation(generation);
 		self.forget_client().await?;
-		let asked = self.authorization_rx.borrow().launch_curtain();
+		let asked = self.authorization_rx.borrow().options().launch_curtain;
 		self.launch_curtain.begin(asked, Instant::now());
 		if had_owner {
 			self.input.reset().await?;
 		}
+		let choice = self.authorization_rx.borrow().options().gamepad;
+		self.input.choose_gamepad(choice).await?;
 		self.input.set_permissions(permissions).await?;
 		let mut disconnected = false;
 		for peer_id in stale_peers {

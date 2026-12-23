@@ -1,7 +1,7 @@
 //! `/launch`, `/resume`, `/cancel` and `/bitrate`.
 
 use crate::session::{
-	APP_LAUNCH_HTTP_TIMEOUT_SECS, SessionContext, SessionKeyData, SessionKeys, SessionScope,
+	APP_LAUNCH_HTTP_TIMEOUT_SECS, ClientOptions, SessionContext, SessionKeyData, SessionKeys, SessionScope,
 	application::SessionMode,
 	error::SessionError,
 	failure::{Problem, SessionFailure},
@@ -54,6 +54,15 @@ impl Webserver {
 			},
 			_ => SessionScope::Any,
 		}
+	}
+
+	/// Leave out what the operator does not offer or allow the client.
+	fn grant_options(&self, mut options: ClientOptions, client: Option<&str>) -> ClientOptions {
+		options.launch_curtain &= self.offers.launch_curtain;
+		if client.is_some_and(|client| !self.client_manager.permissions(client).controllers) {
+			options.controllers.clear();
+		}
+		options
 	}
 
 	/// Apply the stored permissions of the session's client, which may send no
@@ -204,6 +213,7 @@ impl Webserver {
 		launch_metadata.set_application(entry);
 		launch_metadata.client_name = self.launch_client_name(client_identity.as_deref());
 
+		let options = self.grant_options(request.options, client_identity.as_deref());
 		let scope = self.session_scope(client_identity.as_deref());
 		if !self.session_manager.admits_scope(&scope).await {
 			return Err(other_owner().into());
@@ -254,8 +264,7 @@ impl Webserver {
 				hdr_mode: request.hdr_mode,
 				client_ip: peer_address.ip(),
 				client_identity,
-				vrr_requested: request.vrr_requested,
-				launch_curtain: self.offers.launch_curtain && request.launch_curtain,
+				options,
 				browser: None,
 			})
 			.await
@@ -343,7 +352,7 @@ impl Webserver {
 			.with_rtsp_encryption(encrypted_rtsp);
 		let scope = self.session_scope(client_identity.as_deref());
 		let mut request = resume_parameters(params, client_identity, scope)?;
-		request.launch_curtain &= self.offers.launch_curtain;
+		request.options = self.grant_options(request.options, request.client_identity.as_deref());
 		// Do not consume the key when nothing runs: the client answers this by
 		// launching instead, and Nightjar sends the same key again for that.
 		if self.session_manager.nothing_to_resume().await {

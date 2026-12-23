@@ -5,7 +5,7 @@ async fn owner_reset_orders_key_modifier_mouse_pointer_text_and_gamepad_cleanup(
 	use super::*;
 	let stop = ShutdownManager::new();
 	let (tx, rx) = calloop::channel::channel();
-	let mut handler = InputHandler::new(tx, stop.clone(), Default::default(), None).unwrap();
+	let mut handler = InputHandler::new(tx, stop.clone(), Default::default(), None, Vec::new()).unwrap();
 	let (feedback, _feedback_rx) = mpsc::channel(10);
 	for event in [
 		InputEvent::KeyDown(keyboard::Key::A),
@@ -175,10 +175,17 @@ mod ownership_tests {
 
 	impl Harness {
 		fn new(config: GamepadConfig) -> Self {
+			Self::launched(config, "")
+		}
+
+		/// With the client's list of controllers at the launch.
+		fn launched(config: GamepadConfig, controllers: &str) -> Self {
 			let stop = ShutdownManager::new();
+			let controllers = GamepadInfo::parse_list(controllers);
 			let (tx, compositor) = calloop::channel::channel();
 			let log = fake::Log::default();
-			let handler = InputHandler::with_gamepads(tx, stop.clone(), config, fake::factory(log.clone())).unwrap();
+			let handler =
+				InputHandler::with_gamepads(tx, stop.clone(), config, controllers, fake::factory(log.clone())).unwrap();
 			Self {
 				handler,
 				compositor,
@@ -223,6 +230,108 @@ mod ownership_tests {
 			self.stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
 			self.stop.wait_shutdown_complete().await;
 			self.log.take()
+		}
+	}
+
+	/// The pads of the controllers a client lists at its launch exist before it
+	/// connects, and its controllers take them over.
+	#[tokio::test]
+	async fn pads_made_at_the_launch_are_taken_by_their_controllers() {
+		let mut h = Harness::launched(GamepadConfig::default(), "0:1:3:0,1:2:255:0");
+		assert_eq!(h.settle(2).await, ["create 0 index 0", "create 1 index 1"]);
+		use virtual_pad::ProfileKind::{DualSense, DualShock4, XboxOne};
+		assert_eq!(*h.log.models.lock().unwrap(), [XboxOne, DualSense]);
+		// The application rumbles before anybody is there.
+		h.log.route(0).deliver(rumble(7));
+
+		// What a client that connects does first.
+		h.handler.choose_gamepad(None).await.unwrap();
+		let (owner, mut rx) = mpsc::channel(16);
+		h.send(arrival(0, XBOX), &owner).await;
+		// Its second controller has not been reported yet.
+		h.send(update(0, 0b01, 0), &owner).await;
+		h.send(arrival(1, PLAYSTATION), &owner).await;
+		h.send(update(1, 0b11, 0), &owner).await;
+		assert_eq!(
+			h.settle(2).await,
+			["pressed 0 0x0", "pressed 1 0x0"],
+			"no pad was replaced"
+		);
+		while rx.try_recv().is_ok() {}
+		h.log.route(1).deliver(rumble(9));
+		assert_eq!(rx.try_recv().unwrap(), rumble(9));
+
+		// Once it arrived, a controller that goes is gone.
+		h.send(update(0, 0b01, 0), &owner).await;
+		let events = h.settle(3).await;
+		assert!(events.contains(&"destroy 1".to_string()), "{events:?}");
+
+		// Another client picks its own pad.
+		h.revoke().await;
+		h.log.take();
+		h.handler
+			.choose_gamepad(gamepad::client_choice("vhf_ds4"))
+			.await
+			.unwrap();
+		let (next, _rx) = mpsc::channel(16);
+		h.send(arrival(0, XBOX), &next).await;
+		h.settle(3).await;
+		assert_eq!(*h.log.models.lock().unwrap(), [XboxOne, DualSense, DualShock4]);
+		h.stop().await;
+	}
+
+	#[test]
+	fn a_launch_lists_controllers_as_their_arrivals_will() {
+		let listed = GamepadInfo::parse_list("0:2:255:1024, 3:1:3:0");
+		let arrival = |index, kind, capabilities, buttons: u32| {
+			let mut bytes = vec![index, kind, capabilities, 0];
+			bytes.extend(buttons.to_le_bytes());
+			GamepadInfo::from_bytes(&bytes).unwrap()
+		};
+		assert_eq!(listed, [arrival(0, 2, 255, 1024), arrival(3, 1, 3, 0)]);
+		for nonsense in [
+			"",
+			",",
+			"0",
+			"0:1:3",
+			"x:1:3:0",
+			"16:1:3:0",
+			"0:9:3:0",
+			"0:300:3:0",
+			"0:1:70000:0",
+			"-1:1:3:0",
+		] {
+			assert!(GamepadInfo::parse_list(nonsense).is_empty(), "{nonsense}");
+		}
+		assert_eq!(
+			GamepadInfo::parse_list("0:1:3:0,0:2:3:0").len(),
+			1,
+			"one pad for each number"
+		);
+	}
+
+	#[test]
+	fn the_clients_pad_comes_before_the_hosts() {
+		use virtual_pad::ProfileKind as Model;
+		let config = |name: &str, sony_transport| GamepadConfig {
+			emulation: gamepad::GamepadEmulation::Xbox,
+			sony_transport,
+			client_choice: gamepad::client_choice(name),
+			..Default::default()
+		};
+		let xbox = GamepadInfo::from_bytes(&[0, XBOX, 3, 0, 0, 0, 0, 0]).unwrap();
+		use gamepad::SonyTransport::{Bluetooth, Usb};
+		for (name, transport, model) in [
+			("auto", Bluetooth, Model::XboxOne),
+			("something new", Bluetooth, Model::XboxOne),
+			(" VHF_DS4 ", Bluetooth, Model::DualShock4),
+			("vhf_ds5", Bluetooth, Model::DualSense),
+			("vhf_ds5", Usb, Model::DualSenseUsb),
+			("usbip_ds5", Bluetooth, Model::DualSenseUsb),
+			("usbip_switch2", Bluetooth, Model::SwitchPro),
+			("vhf_steam", Bluetooth, Model::SteamController),
+		] {
+			assert_eq!(xbox.virtual_identity(&config(name, transport)), model, "{name}");
 		}
 	}
 

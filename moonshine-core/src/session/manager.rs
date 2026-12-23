@@ -309,7 +309,7 @@ impl SessionManager {
 		vrr_requested: bool,
 	) -> Result<(), SessionError> {
 		let request = ResumeRequest {
-			vrr_requested,
+			options: crate::session::ClientOptions::with_vrr(vrr_requested),
 			..ResumeRequest::default()
 		};
 		self.resume_session(keys, request, client_ip).await

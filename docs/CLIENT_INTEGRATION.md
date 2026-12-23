@@ -191,6 +191,8 @@ them as follows:
 | `<KeyboardLayoutVersion>1` in `/serverinfo`, `a=x-rl-control:0x553e` in DESCRIBE (Game Mode; both only with `[compositor.keyboard].layout = "client"`) | Nightjar tells the [layout of its keyboard](#keyboard-layout) |
 | `<PenBarrelRollVersion>1` in `/serverinfo`, `a=x-ss-general.penBarrelRoll:1` in DESCRIBE (Game Mode) | Pen packets may carry the pen's rotation about its own axis (input packet `0x5500000B`) |
 | `<HostPlatform>linux` in `/serverinfo` | Nightjar names keys as Linux does and offers its Linux shortcuts |
+| `<ControllerPreparation>1` in `/serverinfo` | Nightjar lists its controllers in a launch (`rlControllers`), whose pads are [made before the application starts](#controllers-at-the-launch) |
+| `<GamepadOverrideVersion>1` in `/serverinfo` | Nightjar names the pad picked for a game (`rlGamepad` in a launch or resume) |
 | Box art | `/appasset` answers 404 for an application without artwork or an unknown application, which Nightjar reads as "no cover" and fills from its own sources. A malformed request answers 400 |
 
 Record-framed PyroWave frames too large for uniform FEC keep parity on their
@@ -223,6 +225,35 @@ The request ends with the client: the next one sees the pointer in the video
 until it asks. Browser streams and Desktop Mode always have it in the video;
 Desktop Mode does not list the messages. A client without the pointer permission
 still gets the pointer's state.
+
+### Controllers at the launch
+
+Some applications look for controllers only when they start, and a client's
+controllers arrive only once its stream runs. Nightjar therefore lists them in
+`/launch` (`rlControllers`: `index:kind:capabilities:buttons`, comma-separated).
+In Game Mode their pads are made before the application starts, and belong to
+nobody until the controllers arrive.
+
+- An arrival that needs the same model takes the pad over; the application notices
+  nothing. Another model replaces it. The list has no hardware ids, so that happens
+  for example to a DualShock 4 when `playstation_fallback` is a DualSense.
+- Clients report their controllers one after another. A pad whose controller has not
+  been reported yet stays for 5 s after the client's first controller message.
+- A client without the Controllers permission gets no pads.
+
+`rlGamepad` names the pad for all of a client's controllers for this launch or
+resume. It comes before `emulation` in the host's settings and the application's,
+because the player picked it for this game. `sony_transport` still applies, except
+that `usbip_ds5` is always a DualSense on USB. `auto` and unknown names leave the
+host's choice.
+
+| `rlGamepad` | Pad |
+| --- | --- |
+| `vhf_xbox`, `vhf_xbox_one`, `vigem_x360` | Xbox |
+| `vhf_ds4`, `vigem_ds4` | DualShock 4 |
+| `vhf_ds5`, `usbip_ds5` | DualSense |
+| `vhf_switch`, `usbip_switch2` | Switch Pro |
+| `vhf_steam` | Steam Controller |
 
 ### Keyboard layout
 
@@ -336,6 +367,8 @@ cargo test -p moonshine-core --lib -- app_scanner::catalog webserver steam_insta
   saved shortcut launch IDs, custom art, profile/file watches, catalog refresh,
   rename stability and retention during failed reads.
 - `webserver::security_tests::serverinfo_advertises_client_feature_versions`.
+- Controllers: `input::tests::ownership_tests::pads_made_at_the_launch_are_taken_by_their_controllers`
+  and `the_clients_pad_comes_before_the_hosts`.
 - Keyboard layout: `control::keyboard_layout::tests`,
   `compositor::keyboard::keyboard_tests::the_keymap_follows_the_client_only_when_configured`,
   and with a GPU and Xwayland

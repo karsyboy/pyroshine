@@ -18,6 +18,7 @@
 //! an on-path observer. Encrypted RTSP and control messages are authenticated
 //! by AES-GCM with the HTTPS-delivered session key.
 
+use crate::session::ClientOptions;
 use crate::session::ids::AuthorizationGeneration;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -58,11 +59,8 @@ pub struct StreamAuthorization {
 	video_ping_payload: [u8; PING_PAYLOAD_LENGTH],
 	control_connect_data: u32,
 	session_id_v1: bool,
-	/// The launch/resume request asked for VRR presentation
-	/// (`clientVrrRequested=1`). It belongs to this generation's client only.
-	vrr_requested: bool,
-	/// It asked how far the application's start is, and the host tells it.
-	launch_curtain: bool,
+	/// What its launch or resume request asked for.
+	options: ClientOptions,
 	/// The browser this generation streams to, instead of a network client.
 	browser: Option<Arc<BrowserEndpoint>>,
 	/// What the client may send. Unlike the rest, it can change within the
@@ -88,8 +86,7 @@ impl StreamAuthorization {
 			// "no connect data", so keep it nonzero (a decimal without a leading 0).
 			control_connect_data: connect_data.max(1),
 			session_id_v1: false,
-			vrr_requested: false,
-			launch_curtain: false,
+			options: ClientOptions::default(),
 			browser: None,
 			permissions: ClientPermissions::ALL,
 		})
@@ -116,26 +113,13 @@ impl StreamAuthorization {
 		std::mem::replace(&mut self.permissions, permissions) != permissions
 	}
 
-	/// Record the generation's `clientVrrRequested` launch/resume parameter.
-	pub(crate) fn with_vrr_requested(mut self, requested: bool) -> Self {
-		self.vrr_requested = requested;
+	pub(crate) fn with_options(mut self, options: ClientOptions) -> Self {
+		self.options = options;
 		self
 	}
 
-	/// Whether this generation's client paces playback itself on a VRR display
-	/// and asked for presentation-driven capture.
-	pub(crate) fn vrr_requested(&self) -> bool {
-		self.vrr_requested
-	}
-
-	/// Tell this generation's client how far the application's start is.
-	pub(crate) fn with_launch_curtain(mut self, wanted: bool) -> Self {
-		self.launch_curtain = wanted;
-		self
-	}
-
-	pub(crate) fn launch_curtain(&self) -> bool {
-		self.launch_curtain
+	pub(crate) fn options(&self) -> &ClientOptions {
+		&self.options
 	}
 
 	/// Monotonic launch/resume generation; never reused within a server process.

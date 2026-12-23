@@ -117,7 +117,7 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 
 		let PendingStreams { video, audio, .. } = self.pending.take().expect("checked above");
 		let resume_request = self.resume_request.take();
-		let capture_pacing = if grant.vrr_requested() {
+		let capture_pacing = if grant.options().vrr_requested {
 			CapturePacing::Vrr
 		} else {
 			CapturePacing::Fixed
@@ -555,12 +555,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			live.record.owner = request.client_identity.clone();
 		}
 		guard
-			.rotate_authorization(
-				client_ip,
-				request.vrr_requested,
-				request.launch_curtain,
-				request.browser.clone(),
-			)
+			.rotate_authorization(client_ip, request.options.clone(), request.browser.clone())
 			.map_err(|_| SessionError::Authorization)?;
 		// The admitted keys and authorization are published under the same lock.
 		// Legacy plaintext RTSP can still reuse keys without resetting host nonces.

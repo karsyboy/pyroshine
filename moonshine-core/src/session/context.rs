@@ -3,6 +3,7 @@
 use super::application::ApplicationConfig;
 use super::keys::SessionKeyData;
 use crate::session::stream::audio::AudioChannels;
+use crate::session::stream::control::input::gamepad::{GamepadInfo, VirtualIdentity};
 use std::net::IpAddr;
 
 use super::{SessionKeysReceiver, browser};
@@ -68,6 +69,33 @@ impl LaunchMetadata {
 	}
 }
 
+/// What a client asks for in its launch or resume request, for as long as it
+/// owns the session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientOptions {
+	/// It presents on a VRR display and paces itself (`clientVrrRequested`).
+	pub vrr_requested: bool,
+	/// It wants to hear how far the application's start is
+	/// (`control::launch_curtain`).
+	pub launch_curtain: bool,
+	/// The virtual pad for all its controllers (`rlGamepad`), before the host's
+	/// own choice.
+	pub(crate) gamepad: Option<VirtualIdentity>,
+	/// Its controllers at a launch (`rlControllers`), whose pads are made before
+	/// the application starts.
+	pub(crate) controllers: Vec<GamepadInfo>,
+}
+
+impl ClientOptions {
+	/// For local tools.
+	pub fn with_vrr(vrr_requested: bool) -> Self {
+		Self {
+			vrr_requested,
+			..Default::default()
+		}
+	}
+}
+
 /// Context for a session.
 ///
 /// This is created at launch time and contains all the information about the session
@@ -115,12 +143,9 @@ pub struct SessionContext {
 	/// Absent for local tools; never derived from a request's uniqueid or IP.
 	pub client_identity: Option<String>,
 
-	/// The launching client asked for VRR presentation (`clientVrrRequested`).
-	/// Carried by its authorization generation, like a resume's request.
-	pub vrr_requested: bool,
-	/// The launching client wants to hear how far the start is
-	/// (`control::launch_curtain`). Carried in the same way.
-	pub launch_curtain: bool,
+	/// What the launching client asked for. Carried by its authorization
+	/// generation, like a resume's.
+	pub options: ClientOptions,
 
 	/// The browser that launched the session from the web interface, instead of a network
 	/// client (see `session::browser`). Carried by its authorization generation.
@@ -154,10 +179,8 @@ pub(crate) struct ResumeRequest {
 	pub audio_channel_mask: Option<u32>,
 	/// `surroundParams`: this client's own Opus layout, if it sent a valid one.
 	pub surround_params: Option<crate::session::stream::audio::SurroundParams>,
-	/// `clientVrrRequested`; absent means not requested by this client.
-	pub vrr_requested: bool,
-	/// `rlLaunchCurtain`, likewise.
-	pub launch_curtain: bool,
+	/// What this client asked for; nothing carries over from the last one.
+	pub options: ClientOptions,
 	/// A browser resumes the session from the web interface.
 	pub browser: Option<std::sync::Arc<browser::BrowserEndpoint>>,
 }

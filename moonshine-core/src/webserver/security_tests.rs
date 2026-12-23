@@ -902,8 +902,7 @@ async fn rejected_encryption_requests_preserve_the_live_session() {
 			audio_channel_mask: 3,
 			client_ip: lan.ip(),
 			client_identity: None,
-			vrr_requested: false,
-			launch_curtain: false,
+			options: Default::default(),
 			browser: None,
 			keys: SessionKeys::Keys(keys.clone()),
 		})
@@ -997,8 +996,7 @@ async fn malformed_resume_from_another_client_preserves_reported_address() {
 			audio_channel_mask: 3,
 			client_ip: client,
 			client_identity: None,
-			vrr_requested: false,
-			launch_curtain: false,
+			options: Default::default(),
 			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([7; 16]),
@@ -1046,8 +1044,7 @@ fn session_context(client_ip: IpAddr) -> SessionContext {
 		audio_channel_mask: 3,
 		client_ip,
 		client_identity: None,
-		vrr_requested: false,
-		launch_curtain: false,
+		options: Default::default(),
 		browser: None,
 		keys: SessionKeys::Keys(SessionKeyData::from_params(&"07".repeat(16), "1").unwrap()),
 	}
@@ -1139,8 +1136,26 @@ fn a_resume_asks_for_the_launch_curtain_with_1() {
 		let mut params = launch_params(&[("rlLaunchCurtain", value)]);
 		let request =
 			super::parameters::resume_parameters(&mut params, None, crate::session::SessionScope::Any).unwrap();
-		assert_eq!(request.launch_curtain, asked, "{value:?}");
+		assert_eq!(request.options.launch_curtain, asked, "{value:?}");
 	}
+}
+
+#[test]
+fn a_client_names_its_controllers_and_the_pad_for_them() {
+	let mut params = launch_params(&[
+		("rlGamepad", Some("vhf_ds5")),
+		("rlControllers", Some("0:1:3:0,1:2:255:0")),
+	]);
+	let options = super::parameters::resume_parameters(&mut params, None, Default::default())
+		.unwrap()
+		.options;
+	assert!(options.gamepad.is_some());
+	assert_eq!(options.controllers.len(), 2);
+	let mut params = launch_params(&[("rlGamepad", Some("auto")), ("rlControllers", Some("nonsense"))]);
+	let options = super::parameters::resume_parameters(&mut params, None, Default::default())
+		.unwrap()
+		.options;
+	assert_eq!(options, Default::default());
 }
 
 #[test]
@@ -1575,8 +1590,7 @@ async fn catalog_refresh_during_an_active_stream_leaves_it_untouched() {
 			audio_channel_mask: 3,
 			client_ip: client,
 			client_identity: None,
-			vrr_requested: false,
-			launch_curtain: false,
+			options: Default::default(),
 			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([7; 16]),
@@ -1666,6 +1680,8 @@ async fn serverinfo_advertises_client_feature_versions() {
 	);
 	assert_eq!(xml_value(&body, "PenBarrelRollVersion"), "1");
 	assert_eq!(xml_value(&body, "HostPlatform"), "linux");
+	assert_eq!(xml_value(&body, "ControllerPreparation"), "1");
+	assert_eq!(xml_value(&body, "GamepadOverrideVersion"), "1");
 	// And asks for these in its statistics overlay.
 	assert_eq!(xml_value(&body, "HardwareMetricsVersion"), "1");
 	assert_eq!(xml_value(&body, "PipelineRatesVersion"), "1");
@@ -1701,8 +1717,7 @@ async fn session_view_reports_steam_game_state_with_the_running_game() {
 			audio_channel_mask: 3,
 			client_ip: "127.0.0.1".parse().unwrap(),
 			client_identity: None,
-			vrr_requested: false,
-			launch_curtain: false,
+			options: Default::default(),
 			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([7; 16]),
@@ -1822,8 +1837,7 @@ async fn live_bitrate_requires_a_paired_caller_and_its_own_stream() {
 			audio_channel_mask: 3,
 			client_ip: client.ip(),
 			client_identity: Some(owner.clone()),
-			vrr_requested: false,
-			launch_curtain: false,
+			options: Default::default(),
 			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([7; 16]),
@@ -2065,8 +2079,7 @@ async fn launch_of_another_application_asks_for_confirmation_first() {
 			audio_channel_mask: 3,
 			client_ip: peer.ip(),
 			client_identity: None,
-			vrr_requested: false,
-			launch_curtain: false,
+			options: Default::default(),
 			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([7; 16]),

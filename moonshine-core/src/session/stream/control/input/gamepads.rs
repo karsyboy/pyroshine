@@ -25,6 +25,8 @@ pub(super) enum GamepadCommand {
 	/// Input from the active peer, with that peer's feedback channel.
 	Input(InputEvent, mpsc::Sender<FeedbackCommand>),
 	TouchpadSwitch(TouchpadSwitch, mpsc::Sender<FeedbackCommand>),
+	/// The next arrivals are of a client that picked this pad, or none.
+	Choice(Option<VirtualIdentity>),
 	/// The controlling peer lost ownership: neutralize and unbind every
 	/// controller, but keep the devices.
 	RevokeOwner(oneshot::Sender<()>),
@@ -39,29 +41,58 @@ struct Gamepads<D: VirtualGamepad, F> {
 	/// Wakes the timer task for a changed deadline.
 	timer_wake: Arc<Notify>,
 	create: F,
+	awaited: std::sync::Mutex<Awaited>,
+}
+
+/// How long pads made at the launch wait for their controllers, from the
+/// client's first message on.
+const ARRIVAL_WAIT: Duration = Duration::from_secs(5);
+
+/// Pads made at the launch whose controllers have not come yet. Clients report
+/// their controllers one after another, each time as if there were no more.
+#[derive(Default)]
+struct Awaited {
+	pads: u16,
+	until: Option<Instant>,
+}
+
+impl Awaited {
+	fn contains(&mut self, index: usize, now: Instant) -> bool {
+		self.pads & (1 << index) != 0 && now < *self.until.get_or_insert(now + ARRIVAL_WAIT)
+	}
+
+	fn arrived(&mut self, index: usize) {
+		self.pads &= !(1 << index);
+	}
 }
 
 pub(super) async fn run_gamepad_handler<D, F>(
 	mut commands: mpsc::Receiver<GamepadCommand>,
 	stop: ShutdownManager<SessionShutdownReason>,
 	config: GamepadConfig,
+	launch: Vec<GamepadInfo>,
 	create: F,
 ) where
 	D: VirtualGamepad + 'static,
 	F: Fn(&GamepadInfo, FeedbackRoute, VirtualIdentity) -> std::io::Result<D>,
 {
-	let gamepads = Gamepads {
+	let mut gamepads = Gamepads {
 		slots: Arc::new(Mutex::new([const { None }; SLOTS])),
 		identities: std::sync::Mutex::new([None; SLOTS]),
 		config,
 		timer_wake: Arc::new(Notify::new()),
 		create,
+		awaited: Default::default(),
 	};
+	// The application starts later and may look for controllers only once. Nobody
+	// owns these pads until the client's controllers arrive.
+	gamepads.prepare(&launch).await;
 	// Advances gamepads with pending deadlines.
 	let timer = tokio::task::spawn_local(run_timer_task(gamepads.slots.clone(), gamepads.timer_wake.clone()));
 
 	while let Ok(Some(command)) = stop.wrap_cancel(commands.recv()).await {
 		match command {
+			GamepadCommand::Choice(choice) => gamepads.config.client_choice = choice,
 			GamepadCommand::RevokeOwner(done) => {
 				gamepads.revoke_owner().await;
 				let _ = done.send(());
@@ -96,6 +127,22 @@ where
 	D: VirtualGamepad,
 	F: Fn(&GamepadInfo, FeedbackRoute, VirtualIdentity) -> std::io::Result<D>,
 {
+	async fn prepare(&self, launch: &[GamepadInfo]) {
+		let mut slots = self.slots.lock().await;
+		for info in launch {
+			let index = usize::from(info.index);
+			if let Some(slot) = slots.get_mut(index)
+				&& self.connect(slot, info, "launch").is_some()
+			{
+				self.awaited().pads |= 1 << index;
+			}
+		}
+	}
+
+	fn awaited(&self) -> std::sync::MutexGuard<'_, Awaited> {
+		self.awaited.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+	}
+
 	/// The timer uses the same mutex, so after this it can never advance a
 	/// previous owner's state, and no native callback can reach the old (or any)
 	/// peer until a new owner claims a slot. Devices stay connected: a
@@ -142,6 +189,7 @@ where
 					tracing::warn!("Received info for gamepad {}, but there are {SLOTS} slots.", info.index);
 					return;
 				};
+				self.awaited().arrived(info.index.into());
 				if let Some(slot) = self.connect(slot, &info, "arrival") {
 					slot.claim(owner);
 				}
@@ -213,8 +261,10 @@ where
 		// The client reports controllers that are no longer present: that is a
 		// real removal, so destroy the device. The remap state is owned by the
 		// slot, so dropping it resets hold-to-Home.
+		let now = Instant::now();
+		self.awaited().arrived(index);
 		for (index, slot) in slots.iter_mut().enumerate() {
-			if slot.is_some() && !is_active(index) {
+			if slot.is_some() && !is_active(index) && !self.awaited().contains(index, now) {
 				tracing::debug!(index, active_mask = update.active_gamepad_mask, "Gamepad disconnected.");
 				*slot = None;
 			}
@@ -297,5 +347,26 @@ async fn run_timer_task<D: VirtualGamepad>(gamepads: Slots<D>, wake: Arc<Notify>
 				slot.advance(now);
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_pad_made_at_the_launch_waits_only_so_long() {
+		let start = Instant::now();
+		let mut awaited = Awaited {
+			pads: 0b110,
+			until: None,
+		};
+		// The wait starts with the client's first message, however late.
+		assert!(awaited.contains(1, start));
+		assert!(!awaited.contains(0, start));
+		awaited.arrived(1);
+		assert!(!awaited.contains(1, start));
+		assert!(awaited.contains(2, start + ARRIVAL_WAIT - Duration::from_millis(1)));
+		assert!(!awaited.contains(2, start + ARRIVAL_WAIT), "it was unplugged meanwhile");
 	}
 }
