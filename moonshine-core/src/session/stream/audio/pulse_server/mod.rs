@@ -24,6 +24,7 @@ use pulseaudio::protocol::{self as pulse};
 
 use self::client::{Client, ClientWriter, FlushResult, MAX_OUTGOING_BUFFER, Received};
 use self::server_state::ServerState;
+pub(super) use self::server_state::sink_channel_map;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::WorkerGuard;
 use crate::session::manager::SessionShutdownReason;

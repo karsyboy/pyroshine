@@ -110,6 +110,16 @@ an application that is already running may stay in stereo until it restarts. Swi
 again, 7.1 is mixed down as usual. A client that asked for surround places it itself
 (`client_surround`).
 
+## Sound on the PC too
+
+A client that launches or resumes with `localAudioPlayMode=1` (Nightjar's **Keep PC audio
+playing**) also hears the session on the PC in Game Mode. What applications play goes to the
+default output of the desktop user's sound server, PipeWire or PulseAudio, where the volume
+mixer lists it as **Streamed game**. Night mode and headphone surround apply to the client's
+sound only. It plays while the client streams, at most 150 ms behind, and needs a logged-in
+user; without a sound server the log says why and the stream goes on. Desktop Mode has its own
+[audio settings](DESKTOP_MODE.md).
+
 ## Adapting the bitrate to the network
 
 With `[stream.video].adaptive_bitrate`, off by default, the host lowers the video bitrate

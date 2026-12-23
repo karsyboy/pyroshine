@@ -554,6 +554,7 @@ fn negotiate(management: &Management, request: &StreamRequest, peer: IpAddr) -> 
 		audio_config,
 		encrypt_audio: false,
 		listening: config.stream.audio.listening(),
+		sound_on_pc: false,
 	};
 
 	let fec_percent = config.stream.video.fec_percentage.min(100);
