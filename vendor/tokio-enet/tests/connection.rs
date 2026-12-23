@@ -197,3 +197,104 @@ async fn disconnect_event() {
         "expected Disconnect event with data=99, got {event:?}"
     );
 }
+
+/// Pass datagrams between a client and `server` through `path` until `stop`.
+async fn relay(
+    client_side: std::sync::Arc<tokio::net::UdpSocket>,
+    path: tokio::net::UdpSocket,
+    server: std::net::SocketAddr,
+    client: std::net::SocketAddr,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) {
+    let (mut a, mut b) = ([0u8; 2048], [0u8; 2048]);
+    loop {
+        tokio::select! {
+            _ = &mut stop => return,
+            Ok((len, _)) = client_side.recv_from(&mut a) => {
+                path.send_to(&a[..len], server).await.unwrap();
+            }
+            Ok((len, _)) = path.recv_from(&mut b) => {
+                client_side.send_to(&b[..len], client).await.unwrap();
+            }
+        }
+    }
+}
+
+/// A peer whose address changes keeps its connection once the server is told,
+/// and gets what was sent meanwhile. Another protocol shares the port.
+#[tokio::test]
+async fn a_peer_continues_at_another_address() {
+    let mut server = Host::new(HostConfig {
+        address: Some("127.0.0.1:0".parse().unwrap()),
+        channel_limit: 1,
+        intercept: Some(|datagram| datagram.starts_with(b"other")),
+        ..Default::default()
+    })
+    .unwrap();
+    let server_addr = server.local_addr().unwrap();
+    let bind = || tokio::net::UdpSocket::bind("127.0.0.1:0");
+    let entry = std::sync::Arc::new(bind().await.unwrap());
+    let (first, second) = (bind().await.unwrap(), bind().await.unwrap());
+    let moved_to = second.local_addr().unwrap();
+    let mut client = Host::new(HostConfig {
+        address: Some("127.0.0.1:0".parse().unwrap()),
+        ..Default::default()
+    })
+    .unwrap();
+    let client_addr = client.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    tokio::spawn(relay(
+        entry.clone(),
+        first,
+        server_addr,
+        client_addr,
+        stopped,
+    ));
+
+    let _ = client.connect(entry.local_addr().unwrap(), 1, 0).unwrap();
+    let mut peer = None;
+    for _ in 0..100 {
+        let _ = client.service(Duration::from_millis(10)).await.unwrap();
+        if let Some(Event::Connect { peer_id, .. }) =
+            server.service(Duration::from_millis(10)).await.unwrap()
+        {
+            peer = Some(peer_id);
+            break;
+        }
+    }
+    let peer = peer.expect("connected");
+
+    stop.send(()).unwrap();
+    server
+        .peer_mut(peer)
+        .unwrap()
+        .send(0, Packet::new(&b"kept"[..], PacketMode::ReliableSequenced))
+        .unwrap();
+    server.flush().await.unwrap();
+    let outsider = bind().await.unwrap();
+    outsider.send_to(b"other", server_addr).await.unwrap();
+    let event = poll_until(&mut server, |_| true).await;
+    let Some(Event::Intercepted { address, data }) = event else {
+        panic!("expected the datagram, got {event:?}");
+    };
+    assert_eq!(
+        (address, &data[..]),
+        (outsider.local_addr().unwrap(), &b"other"[..])
+    );
+
+    let (_running, stopped) = tokio::sync::oneshot::channel();
+    tokio::spawn(relay(entry, second, server_addr, client_addr, stopped));
+    server.set_peer_address(peer, moved_to);
+    assert_eq!(server.peer(peer).unwrap().address(), moved_to);
+    // At once: the next resend would take seconds.
+    for _ in 0..100 {
+        let _ = server.service(Duration::from_millis(5)).await.unwrap();
+        if let Some(Event::Receive { packet, .. }) =
+            client.service(Duration::from_millis(5)).await.unwrap()
+        {
+            assert_eq!(packet.data(), b"kept");
+            return;
+        }
+    }
+    panic!("the packet did not arrive at the new address");
+}

@@ -20,11 +20,13 @@
 
 use crate::session::ClientOptions;
 use crate::session::ids::AuthorizationGeneration;
+use crate::session::stream::encryption::{EncryptionMode, EncryptionPolicy};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use aws_lc_rs::error::Unspecified;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use tokio::sync::watch;
 
 use crate::session::browser::BrowserEndpoint;
 use moonshine_management::dto::ClientPermissions;
@@ -65,6 +67,14 @@ pub struct StreamAuthorization {
 	browser: Option<Arc<BrowserEndpoint>>,
 	/// Its client was told to go; only another resume lets one stream again.
 	dismissed: bool,
+	/// The strictest encryption mode that its negotiated media satisfy. `None`
+	/// until then: the stream does not go anywhere else.
+	satisfies: Option<EncryptionMode>,
+	/// Its client is at another address than the one that authenticated.
+	roamed: bool,
+	/// How often its client proved an address or port. An endpoint discovered
+	/// before the last time is stale.
+	moves: u32,
 	/// What the client may send. Unlike the rest, it can change within the
 	/// generation: the operator edits it while the client streams.
 	permissions: ClientPermissions,
@@ -91,6 +101,9 @@ impl StreamAuthorization {
 			options: ClientOptions::default(),
 			browser: None,
 			dismissed: false,
+			satisfies: None,
+			roamed: false,
+			moves: 0,
 			permissions: ClientPermissions::ALL,
 		})
 	}
@@ -140,7 +153,8 @@ impl StreamAuthorization {
 		self.generation
 	}
 
-	/// Normalized IP address of the client that authenticated this generation.
+	/// Normalized IP address of this generation's client: where it authenticated
+	/// from, or the one it proved since.
 	pub fn client_ip(&self) -> IpAddr {
 		self.client_ip
 	}
@@ -165,6 +179,37 @@ impl StreamAuthorization {
 	/// legacy IP-only matching.
 	pub(crate) fn require_session_id(&mut self) {
 		self.session_id_v1 = true;
+	}
+
+	/// New media contexts were negotiated.
+	pub(crate) fn record_media_encryption(&mut self, encrypted: bool) {
+		self.satisfies = encrypted.then_some(EncryptionMode::Mandatory);
+	}
+
+	/// They were negotiated under `mode`. Recorded then, because what an address
+	/// counts as can change with this host's own addresses.
+	pub(crate) fn record_encryption_mode(&mut self, mode: EncryptionMode) {
+		self.satisfies = self.satisfies.max(Some(mode));
+	}
+
+	/// Whether the client's stream may go to `address`, where the policy asks for
+	/// `mode`. Not without session identifiers, which tell the client from others
+	/// at a shared address, and not to where its media need more encryption: such
+	/// a client has to negotiate again.
+	fn may_roam_to(&self, address: IpAddr, mode: EncryptionMode) -> bool {
+		// Another port is what a router does that forgot the old one.
+		canonical_ip(address) == self.client_ip
+			|| (self.session_id_v1 && self.satisfies.is_some_and(|satisfied| mode <= satisfied))
+	}
+
+	pub(crate) fn moves(&self) -> u32 {
+		self.moves
+	}
+
+	/// Whether the client moved since it authenticated. What was found out about
+	/// its network then does not hold anymore.
+	pub(crate) fn roamed(&self) -> bool {
+		self.roamed
 	}
 
 	/// Whether a TCP/UDP peer address belongs to the authorized client. Never for a browser's
@@ -193,6 +238,47 @@ impl StreamAuthorization {
 	/// Whether a new ENet peer may become a control candidate for this generation.
 	pub(crate) fn admits_control_connect(&self, from: SocketAddr, data: u32) -> bool {
 		self.admits_peer(from.ip()) && (data == self.control_connect_data || (data == 0 && !self.session_id_v1))
+	}
+}
+
+/// Moves the current client to an address it proved, and changes nothing else.
+#[derive(Clone)]
+pub(crate) struct ClientMover(watch::Sender<StreamAuthorization>);
+
+impl ClientMover {
+	pub(crate) fn new(authorization: &watch::Sender<StreamAuthorization>) -> Self {
+		Self(authorization.clone())
+	}
+
+	/// Whether the client's stream may go to `address` as it was negotiated.
+	pub(crate) fn may_move(&self, address: IpAddr, policy: EncryptionPolicy) -> bool {
+		let mode = policy.mode_for(address);
+		self.0.borrow().may_roam_to(address, mode)
+	}
+
+	/// False if it may not (anymore), or if `generation` was replaced or its
+	/// client told to go meanwhile.
+	pub(crate) fn move_client(
+		&self,
+		generation: AuthorizationGeneration,
+		to: IpAddr,
+		policy: EncryptionPolicy,
+	) -> bool {
+		// Before the lock: it may look at this host's interfaces.
+		let mode = policy.mode_for(to);
+		self.0.send_if_modified(|authorization| {
+			let moves = authorization.generation == generation
+				&& authorization.browser.is_none()
+				&& !authorization.dismissed
+				&& authorization.may_roam_to(to, mode);
+			if moves {
+				let to = canonical_ip(to);
+				authorization.roamed |= to != authorization.client_ip;
+				authorization.client_ip = to;
+				authorization.moves = authorization.moves.wrapping_add(1);
+			}
+			moves
+		})
 	}
 }
 
@@ -319,6 +405,60 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	#[test]
+	fn a_moved_client_is_admitted_from_its_new_address_only() {
+		let policy = EncryptionPolicy::new(0, 1);
+		let mut auth = authorization();
+		auth.require_session_id();
+		auth.record_media_encryption(true);
+		let generation = auth.generation();
+		let ping = session_ping(auth.ping_payload(MediaStream::Video), 1);
+		let (tx, rx) = watch::channel(auth);
+		let mover = ClientMover::new(&tx);
+		let moves = |generation, to: &str| mover.move_client(generation, to.parse().unwrap(), policy);
+		assert!(!moves(AuthorizationGeneration::new(6), "10.1.1.1"));
+		assert!(moves(generation, "192.168.1.20"));
+		assert_eq!((rx.borrow().moves(), rx.borrow().roamed()), (1, false), "another port");
+
+		assert!(moves(generation, "::ffff:10.1.1.1"));
+		let moved = rx.borrow().clone();
+		assert_eq!((moved.moves(), moved.roamed()), (2, true));
+		assert_eq!(moved.generation(), generation);
+		assert!(moved.admits_media_ping(MediaStream::Video, from("10.1.1.1", 5), &ping));
+		assert!(!moved.admits_media_ping(MediaStream::Video, from("192.168.1.20", 5), &ping));
+
+		tx.send_modify(|authorization| {
+			authorization.dismiss();
+		});
+		assert!(!moves(generation, "10.1.1.2"));
+	}
+
+	#[test]
+	fn a_stream_does_not_roam_out_of_its_encryption() {
+		use EncryptionMode::{Mandatory, Never, Opportunistic};
+		let (home, away) = ("192.168.1.30".parse().unwrap(), "203.0.113.9".parse().unwrap());
+		let mut auth = authorization();
+		auth.require_session_id();
+		assert!(!auth.may_roam_to(home, Never), "nothing negotiated yet");
+		assert!(auth.may_roam_to(auth.client_ip(), Mandatory), "another port only");
+		auth.record_media_encryption(false);
+		auth.record_encryption_mode(Never);
+		assert!(auth.may_roam_to(home, Never));
+		assert!(!auth.may_roam_to(away, Opportunistic));
+		// Negotiated without encryption where that was up to the client.
+		auth.record_encryption_mode(Opportunistic);
+		assert!(auth.may_roam_to(away, Opportunistic) && !auth.may_roam_to(away, Mandatory));
+		auth.record_media_encryption(true);
+		assert!(auth.may_roam_to(away, Mandatory));
+		// A new negotiation starts over.
+		auth.record_media_encryption(false);
+		assert!(!auth.may_roam_to(away, Never));
+
+		let mut legacy = authorization();
+		legacy.record_media_encryption(true);
+		assert!(!legacy.may_roam_to(away, Never), "cannot be told from its neighbors");
 	}
 
 	#[test]

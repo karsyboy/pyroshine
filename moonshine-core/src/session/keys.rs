@@ -212,6 +212,9 @@ pub struct KeyNonces {
 	pub control: NonceSequence,
 	pub(crate) rtsp_host: NonceSequence,
 	pub(crate) rtsp_client: NonceSequence,
+	/// Of the key derived for roaming (`stream::control::roaming`).
+	pub(crate) roaming_host: NonceSequence,
+	pub(crate) roaming_client: NonceSequence,
 }
 
 impl KeyNonces {
@@ -224,6 +227,9 @@ impl KeyNonces {
 			// Moonlight starts the client sequence at 1 for a fresh handshake.
 			// Admission prevents a second encrypted handshake with an old key.
 			rtsp_client: NonceSequence::new(1, CONTROL_NONCE_END),
+			// A client goes on where its last connection with the key stopped.
+			roaming_host: NonceSequence::new(floor.roaming_host.max(1), CONTROL_NONCE_END),
+			roaming_client: NonceSequence::new(1, CONTROL_NONCE_END),
 		}
 	}
 
@@ -320,6 +326,7 @@ struct NonceFloor {
 	video: u64,
 	control: u64,
 	rtsp_host: u64,
+	roaming_host: u64,
 }
 
 /// Retained key fingerprints. Each distinct key adds one small entry; past this
@@ -446,6 +453,7 @@ impl KeyLedger {
 			floor.video = floor.video.max(nonces.video.high_water());
 			floor.control = floor.control.max(nonces.control.high_water());
 			floor.rtsp_host = floor.rtsp_host.max(nonces.rtsp_host.high_water());
+			floor.roaming_host = floor.roaming_host.max(nonces.roaming_host.high_water());
 			false
 		});
 	}

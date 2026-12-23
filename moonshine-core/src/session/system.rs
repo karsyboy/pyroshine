@@ -18,6 +18,7 @@ use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::control::ClientControls;
 use crate::session::stream::control::ControlStream;
 use crate::session::stream::control::ControlStreamContext;
+use crate::session::stream::encryption::EncryptionPolicy;
 use crate::session::stream::video::FrameStats;
 use crate::session::stream::video::VideoCodec;
 use crate::session::stream::video::VideoStream;
@@ -99,6 +100,7 @@ impl SessionBackend for SystemSession {
 		};
 		session.start(
 			self.config.stream_timeout,
+			self.config.encryption_policy,
 			request,
 			sleep_inhibitor,
 			self.presence_tx.clone(),
@@ -480,6 +482,7 @@ impl LaunchedSession {
 	pub(crate) fn start(
 		self,
 		stream_timeout: Duration,
+		encryption_policy: EncryptionPolicy,
 		request: StartRequest,
 		sleep_inhibitor: Option<SleepInhibitor>,
 		presence_tx: std::sync::Arc<watch::Sender<status::ClientPresence>>,
@@ -501,6 +504,7 @@ impl LaunchedSession {
 			capture_pacing: _,
 			generation,
 			authorization_rx,
+			mover,
 			launch,
 			mode_requests,
 			pause,
@@ -539,8 +543,16 @@ impl LaunchedSession {
 		let video_handle_for_resume = video_handle.clone();
 
 		// Start control stream — receives both handles.
-		let control_ctx =
-			ControlStreamContext::new(&context, authorization_rx, presence_tx, launch, mode_requests, pause);
+		let control_ctx = ControlStreamContext {
+			keys_rx: context.keys.clone_rx().expect("session keys not initialized"),
+			authorization_rx,
+			mover,
+			encryption_policy,
+			presence: presence_tx,
+			launch,
+			mode_requests,
+			pause,
+		};
 		control_stream.start(
 			stream_timeout,
 			control_ctx,

@@ -39,6 +39,7 @@
 //!                 Event::Disconnect { peer_id, .. } => {
 //!                     println!("Peer {peer_id} disconnected");
 //!                 }
+//!                 Event::Intercepted { .. } => {}
 //!                 Event::Receive { peer_id, channel_id, packet } => {
 //!                     println!("Received {} bytes from peer {peer_id} on channel {channel_id}",
 //!                              packet.len());

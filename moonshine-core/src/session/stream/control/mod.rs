@@ -11,7 +11,7 @@ use self::input::gamepad::GamepadInfo;
 pub use self::input::gamepad::{GamepadConfig, GamepadEmulation, MotionProfile, PlayStationFallback, XboxFallback};
 pub use self::input::touchpad::{GamepadOverride, TouchpadConfig, TouchpadGesture, TouchpadMode, TouchpadToggle};
 use self::{feedback::FeedbackCommand, input::InputHandler};
-use crate::session::SessionContext;
+use crate::session::authorization::ClientMover;
 use crate::session::capture::clipboard::Clipboard;
 use crate::session::capture::cursor::CursorEndpoint;
 use crate::session::capture::frame::HdrModeState;
@@ -24,6 +24,7 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::pause::GamePause;
 use crate::session::status::ClientPresence;
 use crate::session::stream::audio::AudioStartHandle;
+use crate::session::stream::encryption::EncryptionPolicy;
 use crate::session::stream::video::VideoStreamHandle;
 use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 
@@ -44,6 +45,7 @@ pub(crate) mod overlay;
 pub(crate) mod pause;
 mod presence;
 mod protocol;
+pub(crate) mod roaming;
 
 pub(in crate::session::stream) use self::cipher::ControlCipher;
 use self::connection::{ClientMedia, run_control_loop};
@@ -83,6 +85,9 @@ pub(crate) struct ControlStreamContext {
 	pub keys_rx: SessionKeysReceiver,
 	/// Authorized client and generation; peers are bound to it (see `peers`).
 	pub authorization_rx: AuthorizationReceiver,
+	/// Moves the client to another address once it proved it (see `roaming`).
+	pub mover: ClientMover,
+	pub encryption_policy: EncryptionPolicy,
 	/// Where active-peer ownership is reported for session status.
 	pub presence: Arc<watch::Sender<ClientPresence>>,
 	pub launch: LaunchProgress,
@@ -90,28 +95,6 @@ pub(crate) struct ControlStreamContext {
 	pub mode_requests: watch::Sender<NewestRequest>,
 	/// Pauses the application, if the session launched one.
 	pub pause: Option<Arc<GamePause>>,
-}
-
-impl ControlStreamContext {
-	/// Create the control stream's key context. HDR state is delivered through
-	/// the live metadata watch so it can change between reconnect epochs.
-	pub fn new(
-		ctx: &SessionContext,
-		authorization_rx: AuthorizationReceiver,
-		presence: Arc<watch::Sender<ClientPresence>>,
-		launch: LaunchProgress,
-		mode_requests: watch::Sender<NewestRequest>,
-		pause: Option<Arc<GamePause>>,
-	) -> Self {
-		Self {
-			keys_rx: ctx.keys.clone_rx().expect("session keys not initialized"),
-			authorization_rx,
-			presence,
-			launch,
-			mode_requests,
-			pause,
-		}
-	}
 }
 
 /// What a client can control beyond input, where the capture backend and the
@@ -163,6 +146,7 @@ impl ControlStream {
 			address: Some(socket_address),
 			peer_count: 16,
 			channel_limit: 0x30,
+			intercept: Some(roaming::is_roaming),
 			..Default::default()
 		};
 

@@ -13,7 +13,9 @@ use crate::session::capture::phase_lock;
 use crate::session::live_mode::ModeRequest;
 use crate::session::stream::control::input::gamepad::ControllerIdentity;
 use crate::session::stream::control::input::touch::BARREL_ROLL_VERSION;
-use crate::session::stream::control::{clipboard, cursor, keyboard_layout, launch_curtain, network, overlay, pause};
+use crate::session::stream::control::{
+	clipboard, cursor, keyboard_layout, launch_curtain, network, overlay, pause, roaming,
+};
 use crate::session::stream::video::adaptation::arrivals;
 use crate::session::stream::video::pipeline_rates;
 use crate::session::stream::video::transport::fec::LossReport;
@@ -99,7 +101,11 @@ pub(crate) fn describe_lines(offers: SessionOffers) -> String {
 		.collect();
 	// `captureTiming`: a client that opts in finds each frame's capture time
 	// after the frame header (`FrameInfo::capture_time`).
-	let mut lines = format!("a=x-rl-control:{}\r\na=x-ss-video.captureTiming:1\r\n", ids.join(","));
+	let mut lines = format!(
+		"a=x-rl-control:{}\r\na=x-rl-roaming:{}\r\na=x-ss-video.captureTiming:1\r\n",
+		ids.join(","),
+		roaming::VERSION
+	);
 	// Desktop Mode takes no pen.
 	if offers.game_mode {
 		lines += &format!("a=x-ss-general.penBarrelRoll:{BARREL_ROLL_VERSION}\r\n");

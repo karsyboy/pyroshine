@@ -1,9 +1,11 @@
 //! The ENet control loop: adopts, serves and detaches the authorized peer.
 
 use super::peers::ControlPeers;
+use super::roaming::{Action, Roaming};
 use super::{feedback::FeedbackCommand, input::InputHandler};
 use crate::session::AuthorizationReceiver;
 use crate::session::SessionKeysReceiver;
+use crate::session::authorization::ClientMover;
 use crate::session::browser::BrowserCommand;
 use crate::session::browser::BrowserEndpoint;
 use crate::session::browser::BrowserEvent;
@@ -19,8 +21,10 @@ use crate::session::pause::{GamePause, Paused};
 use crate::session::status::ClientPresence;
 use crate::session::stream::audio::AudioStartHandle;
 use crate::session::stream::control::input::InputStopped;
+use crate::session::stream::encryption::EncryptionPolicy;
 use crate::session::stream::video::VideoStreamHandle;
 use async_shutdown::ShutdownManager;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -84,6 +88,9 @@ struct ControlLoop {
 	/// The browser that owns the current generation, instead of a peer.
 	browser: Option<BrowserControl>,
 	authorization_rx: AuthorizationReceiver,
+	mover: ClientMover,
+	encryption_policy: EncryptionPolicy,
+	roaming: Roaming,
 	keys_rx: SessionKeysReceiver,
 	cipher: ControlCipher,
 	hdr_metadata_rx: watch::Receiver<HdrModeState>,
@@ -168,6 +175,8 @@ pub(super) async fn run_control_loop(
 	let ControlStreamContext {
 		keys_rx,
 		mut authorization_rx,
+		mover,
+		encryption_policy,
 		presence: presence_tx,
 		launch,
 		mode_requests,
@@ -194,6 +203,9 @@ pub(super) async fn run_control_loop(
 		peers: ControlPeers::new(generation, stream_timeout),
 		browser: endpoint.and_then(BrowserControl::adopt),
 		authorization_rx,
+		mover,
+		encryption_policy,
+		roaming: Roaming::default(),
 		keys_rx,
 		cipher,
 		hdr_metadata_rx: media.hdr_metadata,
@@ -852,6 +864,59 @@ impl ControlLoop {
 			Event::Receive {
 				peer_id, ref packet, ..
 			} => Ok(self.handle_packet(peer_id, packet.data()).await),
+			Event::Intercepted { address, ref data } => {
+				self.handle_roaming(address, data).await;
+				// Anybody can send such datagrams. A steady stream of them must not
+				// keep the quiet moment away in which a silent client expires.
+				self.expire_silent_peer().await?;
+				Ok(false)
+			},
+		}
+	}
+
+	/// Follow the client to another address. Its video, sound and microphone go
+	/// on there because they read the address from the authorization.
+	async fn handle_roaming(&mut self, source: SocketAddr, datagram: &[u8]) {
+		// Nobody to move, or a browser, which has no address here.
+		let Some((peer_id, current)) = self
+			.peers
+			.active()
+			.and_then(|peer_id| Some((peer_id, self.host.peer(peer_id)?.address())))
+		else {
+			return;
+		};
+		let keys = self.keys_rx.borrow().clone();
+		let may_move = |address: SocketAddr| self.mover.may_move(address.ip(), self.encryption_policy);
+		let now = Instant::now();
+		let answer = match self
+			.roaming
+			.handle(keys.material(), datagram, source, current, may_move, now)
+		{
+			Some(Action::Reply(answer)) => answer,
+			Some(Action::Move(answer)) => {
+				if !self
+					.mover
+					.move_client(self.peers.generation(), source.ip(), self.encryption_policy)
+				{
+					return;
+				}
+				self.host.set_peer_address(peer_id, source);
+				tracing::info!(from = %current, to = %source, "The client's address changed; its stream goes on there");
+				// Media follow with the client's next pings, and start with this.
+				self.video.request_idr_frame();
+				answer
+			},
+			Some(Action::Refused) => {
+				tracing::info!(
+					address = %source,
+					"The client moved to where this stream would need encryption; it has to reconnect"
+				);
+				return;
+			},
+			None => return,
+		};
+		if let Err(error) = self.host.send_to(&answer, source).await {
+			tracing::debug!(%error, %source, "Cannot answer a roaming client");
 		}
 	}
 

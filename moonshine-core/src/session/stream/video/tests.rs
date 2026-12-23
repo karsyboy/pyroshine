@@ -920,6 +920,26 @@ async fn endpoint_discovery_is_bound_to_the_authorized_generation() {
 	assert!(receives(&rebound, 0x44).await);
 	assert!(!receives(&attacker, 0x44).await);
 
+	// A client that proved another address gets nothing at the old one from then
+	// on, and frames at the new one with its first PING there.
+	use crate::session::stream::encryption::EncryptionPolicy;
+	authorization_tx.send_modify(|authorization| authorization.record_media_encryption(true));
+	let mover = crate::session::authorization::ClientMover::new(&authorization_tx);
+	assert!(mover.move_client(
+		AuthorizationGeneration::new(1),
+		"127.0.0.3".parse().unwrap(),
+		EncryptionPolicy::new(0, 0)
+	));
+	send_frame(&tx, 0x45).await;
+	assert!(!receives(&rebound, 0x45).await);
+	let moved = UdpSocket::bind("127.0.0.3:0").await.unwrap();
+	moved.send_to(&session_ping(&current, 5), server).await.unwrap();
+	rebound.send_to(&session_ping(&current, 6), server).await.unwrap();
+	tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+	send_frame(&tx, 0x46).await;
+	assert!(receives(&moved, 0x46).await);
+	assert!(!receives(&rebound, 0x46).await);
+
 	// After a resume, the previous generation's payload is stale, and
 	// nothing reaches either endpoint until the new generation discovers its
 	// endpoint and its epoch is activated (see

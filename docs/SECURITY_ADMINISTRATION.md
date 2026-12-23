@@ -44,6 +44,13 @@ rejects replayed requests. Legacy plaintext RTSP requests do not consume this
 history, but remain subject to the configured policy. This history and the
 nonce counters are in memory, not persisted across service restarts. Clients must generate fresh random session keys.
 
+A running stream follows its client to another address only after the client answered a
+random challenge there, sealed with AES-128-GCM under a key derived from its session key.
+Requests that fail a check get no answer, copies of earlier requests are ignored, and
+nothing is sent to an address that has not answered. An unencrypted stream never moves
+to where the policy asks for encryption. As with QUIC, someone who already relays all of
+a client's traffic can relay this too.
+
 **Do not expose Pyroshine directly to the public internet.** Encryption is an
 additional layer of protection, not an assurance that the network-facing
 service is safe against untrusted peers. Initial discovery and pairing use

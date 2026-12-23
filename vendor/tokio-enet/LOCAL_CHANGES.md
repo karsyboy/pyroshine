@@ -32,6 +32,14 @@ arrival reports then stop for the rest of the connection. Move the window as C E
 does: to the window of the newest group, unless that group is more than 32 windows
 ahead and therefore old.
 
+## Moving a peer
+
+A client whose address changed proves the new one with datagrams of its own on the control
+port (`moonshine-core/src/session/stream/control/roaming.rs`). `HostConfig::intercept` picks
+them out before ENet reads them, `Host::send_to` answers them, and `Host::set_peer_address`
+continues the connection at the proven address. Unacknowledged commands are sent there at once
+with fresh timers, which had grown while the old address did not answer.
+
 ## Validation
 
 Run `scripts/vendor-tokio-enet.sh --check` and

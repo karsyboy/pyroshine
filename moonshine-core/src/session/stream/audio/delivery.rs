@@ -9,7 +9,7 @@ use async_shutdown::ShutdownManager;
 use tokio::sync::mpsc;
 
 use crate::session::AuthorizationReceiver;
-use crate::session::authorization::MediaStream;
+use crate::session::authorization::{MediaStream, canonical_ip};
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::{StartWaiter, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
@@ -102,7 +102,7 @@ impl DirectAudioTarget {
 	}
 
 	pub(crate) fn try_send(&self, generation: AuthorizationGeneration, data: &[u8]) -> DirectSendOutcome {
-		{
+		let client_ip = {
 			let auth = self.authorization.borrow();
 			if auth.generation() != generation {
 				return DirectSendOutcome::Drop;
@@ -110,7 +110,8 @@ impl DirectAudioTarget {
 			if auth.browser().is_some() {
 				return DirectSendOutcome::FallbackChannel;
 			}
-		}
+			auth.client_ip()
+		};
 		if self.active_generation.load(Ordering::Acquire) != generation.get() {
 			return DirectSendOutcome::Drop;
 		}
@@ -124,7 +125,8 @@ impl DirectAudioTarget {
 		let Some((endpoint_gen, addr)) = *endpoint else {
 			return DirectSendOutcome::Drop;
 		};
-		if endpoint_gen != generation {
+		// A client that moved is reached again with its next ping.
+		if endpoint_gen != generation || canonical_ip(addr.ip()) != client_ip {
 			return DirectSendOutcome::Drop;
 		}
 		match self.socket.send_to(data, addr) {
@@ -278,12 +280,12 @@ impl Delivery {
 		if !self.started || self.paused || generation != self.handler.generation {
 			return;
 		}
-		let browser = {
+		let (browser, client_ip) = {
 			let current = self.handler.authorization.borrow();
 			if generation != current.generation() {
 				return;
 			}
-			current.browser().cloned()
+			(current.browser().cloned(), current.client_ip())
 		};
 		if let Some(browser) = browser {
 			// A browser gets the Opus data packets of its unencrypted context;
@@ -293,6 +295,7 @@ impl Delivery {
 			}
 		} else if let Some((discovered, address)) = self.client
 			&& discovered == generation
+			&& canonical_ip(address.ip()) == client_ip
 			&& let Ok(Err(error)) = stop.wrap_cancel(self.handler.socket.send_to(packet, address)).await
 		{
 			tracing::warn!("Failed to send packet to client: {error}");

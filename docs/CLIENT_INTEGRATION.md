@@ -110,6 +110,21 @@ an application that is already running may stay in stereo until it restarts. Swi
 again, 7.1 is mixed down as usual. A client that asked for surround places it itself
 (`client_surround`).
 
+## A client whose address changes
+
+DESCRIBE offers `a=x-rl-roaming:1`. A client that changed networks then keeps its stream
+without a resume: on the control port it proves its new address with its launch key, in four
+52-byte datagrams that Nightjar's `client-roaming.md` specifies. Pyroshine follows that
+document, with these choices of its own:
+
+- Clients that do not ask are bound to their address, as before. Only a client that announced
+  `ML_FF_SESSION_ID_V1` may move to another IP address.
+- A stream that is not encrypted does not move from the LAN to where the
+  [encryption policy](CONFIGURATION.md#stream) wants encryption. The request gets no answer,
+  and the client reconnects after its own patience.
+- After a move, PyroWave frames no longer burst at the speed of the old wired link.
+- Roaming does not extend `[stream].timeout`.
+
 ## Settings the operator makes for one client
 
 The operator can limit a paired client's bitrate, adapt it to the network, limit the frame rate

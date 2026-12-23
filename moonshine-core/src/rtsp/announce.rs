@@ -111,6 +111,8 @@ impl OutputRequest {
 }
 
 struct Encryption {
+	/// What the policy asked for.
+	mode: EncryptionMode,
 	video: bool,
 	audio: bool,
 }
@@ -180,7 +182,11 @@ impl RtspServer {
 					format!("Pyroshine could not apply the client's stream settings to the session: {error}."),
 					SEE_SERVICE_LOG,
 				)
-			})
+			})?;
+		self.session_manager
+			.record_encryption_mode(grant, encryption.mode)
+			.await;
+		Ok(())
 	}
 
 	/// The current authorized generation's address selects the policy. Malformed
@@ -197,6 +203,7 @@ impl RtspServer {
 		let requested = |flag: EncryptionFlags| flags & flag as u32 != 0;
 		let mode = self.encryption_policy.mode_for(grant.client_ip());
 		let encryption = Encryption {
+			mode,
 			video: mode != EncryptionMode::Never && requested(EncryptionFlags::Video),
 			audio: requested(EncryptionFlags::Audio),
 		};
