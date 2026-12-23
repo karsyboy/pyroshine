@@ -1127,11 +1127,12 @@
         "applies_when": [],
         "caution": null,
         "heading": "Keyboard layout",
-        "help": "XKB layout, for example us or de; empty uses the host's keyboard layout (localectl).",
+        "help": "XKB layout, for example us or de; empty uses the host's keyboard layout (localectl). client uses the layout of the client's keyboard, which Nightjar on Windows and Linux tells; for others, the host's.",
         "kind": {
           "optional": false,
           "placeholder": "host layout",
           "suggestions": [
+            "client",
             "us",
             "gb",
             "de",

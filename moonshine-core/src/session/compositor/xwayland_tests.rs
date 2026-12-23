@@ -31,22 +31,29 @@ fn launch_at(
 	(stop, handles, launched)
 }
 
-fn launch_with_foreground(
-	width: u32,
-	height: u32,
-) -> (
+type Launched = (
 	async_shutdown::ShutdownManager<SessionShutdownReason>,
 	crate::session::capture::CaptureEndpoints,
 	super::LaunchedCompositor,
 	tokio::sync::watch::Receiver<Option<crate::session::status::ForegroundApplication>>,
-) {
-	let stop = async_shutdown::ShutdownManager::new();
-	let (foreground_tx, foreground) = tokio::sync::watch::channel(None);
-	let (compositor, handles) = Compositor::new(
+);
+
+fn launch_with_foreground(width: u32, height: u32) -> Launched {
+	launch_configured(
+		width,
+		height,
 		CompositorConfig {
 			steam_mode: true,
 			..Default::default()
 		},
+	)
+}
+
+fn launch_configured(width: u32, height: u32, config: CompositorConfig) -> Launched {
+	let stop = async_shutdown::ShutdownManager::new();
+	let (foreground_tx, foreground) = tokio::sync::watch::channel(None);
+	let (compositor, handles) = Compositor::new(
+		config,
 		CompositorContext {
 			width,
 			height,
@@ -2046,6 +2053,67 @@ fn steam_input_method_types_without_keymap_changes() {
 	assert_eq!(typed, [0x61, 0x5a, 0xff08], "typed keysyms");
 	assert_eq!(mapping_notifies, 0, "the input method must not change the keymap");
 	drop(input_method);
+	drop(conn);
+	shut_down(stop);
+}
+
+/// With `layout = "client"`, X programs (Wine among them) see the layout of the
+/// client's keyboard, are told once per change, and get the host's back.
+#[test]
+#[ignore = "needs a GPU render node and Xwayland"]
+fn the_keymap_follows_the_clients_keyboard() {
+	use crate::session::capture::input::{CaptureInputEvent, KeyboardLayout};
+	use x11rb::protocol::Event;
+	use x11rb::protocol::xproto::ChangeWindowAttributesAux;
+
+	// X keycode of evdev KEY_Y (21 + 8).
+	const Y: u8 = 29;
+	let config = CompositorConfig {
+		steam_mode: true,
+		keyboard: super::KeyboardConfig {
+			layout: "client".into(),
+			..Default::default()
+		},
+		..Default::default()
+	};
+	let (stop, handles, launched, _) = launch_configured(WIDTH.into(), HEIGHT.into(), config);
+	let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
+	let root = conn.setup().roots[screen_num].root;
+	let game = map_fullscreen(&conn, root, &[(b"STEAM_GAME", 219990)]);
+	conn.change_window_attributes(game, &ChangeWindowAttributesAux::new().event_mask(EventMask::KEY_PRESS))
+		.unwrap();
+	conn.flush().unwrap();
+	assert!(wait_until(
+		|| conn.get_input_focus().unwrap().reply().unwrap().focus == game
+	));
+	let keysym = || conn.get_keyboard_mapping(Y, 1).unwrap().reply().unwrap().keysyms[0];
+	let changes = || {
+		conn.get_input_focus().unwrap().reply().unwrap();
+		std::iter::from_fn(|| conn.poll_for_event().unwrap())
+			.filter(|event| matches!(event, Event::MappingNotify(_)))
+			.count()
+	};
+	let send = |layout: Option<KeyboardLayout>| handles.input.send(CaptureInputEvent::KeyboardLayout(layout)).unwrap();
+	// Which one that is depends on the host; the two below differ from each other.
+	let own = keysym();
+	let (de, us) = (KeyboardLayout::new("de", ""), KeyboardLayout::new("us", ""));
+	send(Some(de.clone()));
+	assert!(wait_until(|| keysym() == u32::from(b'z')));
+	send(Some(us));
+	assert!(wait_until(|| keysym() == u32::from(b'y')));
+	send(Some(KeyboardLayout::new("nosuchlayout", "")));
+	send(Some(de.clone()));
+	assert!(
+		wait_until(|| keysym() == u32::from(b'z')),
+		"an unknown layout does no harm"
+	);
+	std::thread::sleep(std::time::Duration::from_millis(100));
+	changes();
+	send(Some(de));
+	std::thread::sleep(std::time::Duration::from_millis(100));
+	assert_eq!(changes(), 0, "the same layout again");
+	send(None);
+	assert!(wait_until(|| keysym() == own));
 	drop(conn);
 	shut_down(stop);
 }

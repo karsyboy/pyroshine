@@ -15,6 +15,7 @@ use crate::{
 	app_scanner::Library,
 	clients::{ClientManager, RevokeError},
 	config::RuntimeConfig,
+	extensions::HostOffers,
 	hardware_metrics::HardwareMetrics,
 	ingress::Ingress,
 	session::{frame_limit::FrameLimitConfig, manager::SessionManager},
@@ -94,8 +95,7 @@ pub struct Webserver {
 	hardware_metrics: HardwareMetrics,
 	/// Configured default frame limit, described in `/serverinfo`.
 	frame_limit: FrameLimitConfig,
-	/// `[stream].launch_curtain`.
-	launch_curtain: bool,
+	offers: HostOffers,
 	/// Pending confirmations of `/launch` replacing the running application.
 	replacements: std::sync::Arc<std::sync::Mutex<ReplacementConfirmations>>,
 	shutdown: ShutdownManager<ShutdownReason>,
@@ -144,7 +144,7 @@ impl Webserver {
 			hdr_supported: runtime.hdr_advertised(),
 			hardware_metrics: HardwareMetrics::new(&runtime.host.gpu_name),
 			frame_limit: settings.frame_limit.clone(),
-			launch_curtain: settings.stream.launch_curtain,
+			offers: HostOffers::from(&**settings),
 			replacements: Default::default(),
 			shutdown,
 			limits: WebLimits::default(),

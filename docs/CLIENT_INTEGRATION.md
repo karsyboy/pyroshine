@@ -188,6 +188,7 @@ them as follows:
 | `a=x-rl-control:0x5540,0x5542` in DESCRIBE (Game Mode), `<CursorShapeVersion>3` in `/serverinfo` | Nightjar draws the [pointer](#pointer-drawn-by-the-client) itself, and its automatic mouse mode works |
 | `a=x-rl-control:0x554b` in DESCRIBE (an application that can be paused), `<QuickSuspendVersion>1` in `/serverinfo` | Nightjar offers to [pause the game](#pausing-the-game) |
 | `<LaunchCurtainVersion>1` in `/serverinfo`, `a=x-rl-control:0x5548` in the DESCRIBE of a launch or resume that sent `rlLaunchCurtain=1` (both only with `[stream].launch_curtain`) | Nightjar [covers the stream](#launch-curtain) until the game's window is in front |
+| `<KeyboardLayoutVersion>1` in `/serverinfo`, `a=x-rl-control:0x553e` in DESCRIBE (Game Mode; both only with `[compositor.keyboard].layout = "client"`) | Nightjar tells the [layout of its keyboard](#keyboard-layout) |
 | Box art | `/appasset` answers 404 for an application without artwork or an unknown application, which Nightjar reads as "no cover" and fills from its own sources. A malformed request answers 400 |
 
 Record-framed PyroWave frames too large for uniform FEC keep parity on their
@@ -220,6 +221,21 @@ The request ends with the client: the next one sees the pointer in the video
 until it asks. Browser streams and Desktop Mode always have it in the video;
 Desktop Mode does not list the messages. A client without the pointer permission
 still gets the pointer's state.
+
+### Keyboard layout
+
+Clients send key positions, which the session's keymap turns into characters. With
+[`[compositor.keyboard].layout = "client"`](CONFIGURATION.md#compositorkeyboard)
+that keymap follows the layout the client reports on the control stream (`0x553E`),
+when its stream starts and whenever it changes.
+
+- XKB names (Nightjar on Linux) and Windows layout ids are used. A language is not:
+  Android sends the one of its on-screen keyboard, which does not describe the keys.
+- A layout this host does not know leaves the keymap as it is.
+- When the client leaves, the host's keymap returns.
+- A client without the Keyboard permission changes nothing.
+- Every change reaches all applications, and Wine rebuilds its keyboard tables on it.
+  The same layout is therefore never set twice.
 
 ### Launch curtain
 
@@ -318,6 +334,10 @@ cargo test -p moonshine-core --lib -- app_scanner::catalog webserver steam_insta
   saved shortcut launch IDs, custom art, profile/file watches, catalog refresh,
   rename stability and retention during failed reads.
 - `webserver::security_tests::serverinfo_advertises_client_feature_versions`.
+- Keyboard layout: `control::keyboard_layout::tests`,
+  `compositor::keyboard::keyboard_tests::the_keymap_follows_the_client_only_when_configured`,
+  and with a GPU and Xwayland
+  `xwayland_tests::the_keymap_follows_the_clients_keyboard`.
 - Launch curtain: `control::launch_curtain::tests`,
   `control::tests::enet::the_launch_curtain_follows_the_window_for_a_client_that_asked`.
 - Pausing: `sandbox::freezer::tests`, `control::pause::tests`,

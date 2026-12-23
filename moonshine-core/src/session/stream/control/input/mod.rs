@@ -149,6 +149,14 @@ impl InputHandler {
 		if lost { self.reset().await } else { Ok(()) }
 	}
 
+	/// The layout of the client's keyboard; `None` once it is gone.
+	pub(super) fn follow_keyboard(&self, layout: Option<crate::session::capture::input::KeyboardLayout>) {
+		if layout.is_none() || self.permissions.keyboard {
+			// A compositor that stopped takes no more; the session is ending.
+			let _ = self.input_tx.send(CaptureInputEvent::KeyboardLayout(layout));
+		}
+	}
+
 	/// Drop input while the application is paused, after releasing what the
 	/// client holds. A paused application reads nothing: its connections would
 	/// fill up and break, and it would act on all of it at once when it resumes.

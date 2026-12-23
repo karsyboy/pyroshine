@@ -7,8 +7,10 @@ use crate::session::stream::video::transport::fec::FrameFecStatus;
 
 use super::cipher::ENCRYPTION_TAG_LENGTH;
 use super::cursor::{self, CursorRequest};
+use super::keyboard_layout;
 use super::overlay::{self, ClockProbe, ReportRequest};
 use super::pause::{self, PauseRequest};
+use crate::session::capture::input::KeyboardLayout;
 
 /// Control message header: little-endian type and body length.
 pub(super) const CONTROL_HEADER_LENGTH: usize = 4;
@@ -44,6 +46,7 @@ pub(super) enum ControlMessageType {
 	CursorRequest = cursor::REQUEST,
 	/// The client pauses or resumes the game (see `pause`).
 	PauseRequest = pause::MESSAGE_TYPE,
+	KeyboardLayout = keyboard_layout::MESSAGE_TYPE,
 }
 
 impl TryFrom<u16> for ControlMessageType {
@@ -73,6 +76,7 @@ impl TryFrom<u16> for ControlMessageType {
 			x if x == Self::PipelineRates as u16 => Ok(Self::PipelineRates),
 			x if x == Self::CursorRequest as u16 => Ok(Self::CursorRequest),
 			x if x == Self::PauseRequest as u16 => Ok(Self::PauseRequest),
+			x if x == Self::KeyboardLayout as u16 => Ok(Self::KeyboardLayout),
 			_ => Err(()),
 		}
 	}
@@ -124,6 +128,8 @@ pub(super) enum ControlMessage<'a> {
 	ReportRequest(Option<ReportRequest>),
 	CursorRequest(Option<CursorRequest>),
 	PauseRequest(Option<PauseRequest>),
+	/// `None` for one that changes nothing here.
+	KeyboardLayout(Option<KeyboardLayout>),
 	/// A type this server does not implement. Newer clients may send extension
 	/// messages; they are ignored rather than treated as errors.
 	Unknown(u16),
@@ -243,6 +249,7 @@ impl<'a> ControlMessage<'a> {
 			ControlMessageType::PipelineRates => Ok(Self::ReportRequest(ReportRequest::decode_rates(body))),
 			ControlMessageType::CursorRequest => Ok(Self::CursorRequest(CursorRequest::decode(body))),
 			ControlMessageType::PauseRequest => Ok(Self::PauseRequest(PauseRequest::decode(body))),
+			ControlMessageType::KeyboardLayout => Ok(Self::KeyboardLayout(keyboard_layout::decode(body))),
 		}
 	}
 

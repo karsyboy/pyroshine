@@ -653,7 +653,7 @@ impl DesktopInput {
 			return;
 		}
 		match event {
-			CaptureInputEvent::SandboxInputReady(_) => {},
+			CaptureInputEvent::SandboxInputReady(_) | CaptureInputEvent::KeyboardLayout(_) => {},
 			CaptureInputEvent::Reset { keys, buttons, ready } => {
 				// The control stream reports what the client held; release
 				// those and anything else still pressed here.

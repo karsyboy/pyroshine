@@ -477,6 +477,7 @@ impl ControlLoop {
 		(self.feedback_tx, self.feedback_rx) = feedback_channel();
 		self.reports = ClientReports::default();
 		self.launch_curtain.begin(false, Instant::now());
+		self.input.follow_keyboard(None);
 		self.stop_client_pointer();
 		if let Some(pause) = &mut self.pause {
 			pause.asked = false;
@@ -838,6 +839,10 @@ impl ControlLoop {
 					pause.asked = true;
 				}
 				self.follow_pause_request(request).await;
+			},
+			ControlMessage::KeyboardLayout(Some(layout)) => {
+				tracing::debug!(?layout, "The client's keyboard layout");
+				self.input.follow_keyboard(Some(layout));
 			},
 			ControlMessage::ClockProbe(Some(probe)) => self.answer_clock_probe(probe, received).await,
 			ControlMessage::ReportRequest(Some(request)) => {

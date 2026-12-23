@@ -190,6 +190,8 @@ pub struct SessionManager {
 	presence_tx: Arc<watch::Sender<ClientPresence>>,
 	/// Failures reported to the operator (see [`Problem`]).
 	problems_tx: broadcast::Sender<Problem>,
+	/// The keymap follows the client's keyboard.
+	client_keyboard: bool,
 }
 
 impl SessionManager {
@@ -202,6 +204,7 @@ impl SessionManager {
 		let presence_tx = Arc::new(watch::channel(ClientPresence::default()).0);
 		let attach = config.stream_timeout.max(Duration::from_secs(1));
 		let grace = Duration::from_secs(config.desktop.disconnect_grace_secs);
+		let client_keyboard = config.compositor.keyboard.follows_client();
 		let backend = SystemSession {
 			config,
 			stats_tx: stats_tx.clone(),
@@ -216,6 +219,7 @@ impl SessionManager {
 			counters,
 			presence_tx,
 			problems_tx: broadcast::channel(32).0,
+			client_keyboard,
 		})
 	}
 
@@ -380,7 +384,11 @@ impl SessionManager {
 
 	/// What DESCRIBE offers beyond stock Moonlight for the live session.
 	pub(crate) async fn offers(&self) -> crate::extensions::SessionOffers {
-		self.core.offers().await
+		let offers = self.core.offers().await;
+		crate::extensions::SessionOffers {
+			client_keyboard: offers.game_mode && self.client_keyboard,
+			..offers
+		}
 	}
 
 	pub(crate) async fn requested_surround_params(&self) -> Option<crate::session::stream::audio::SurroundParams> {
