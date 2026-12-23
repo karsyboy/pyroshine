@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use super::listening::Listener;
 use super::pulse_server::AudioFrame;
 use super::rtp::{MAX_OPUS_PAYLOAD_SIZE, NR_PARITY_SHARDS, RtpPacketizer, audio_iv};
+use super::speakers::{self, Speakers};
 use super::{
 	AudioEncoderReconfigure, AudioFrameReceiver, AudioPacketMessage, AudioStreamContext, DirectAudioTarget,
 	DirectSendOutcome, ListeningSwitches, OpusStreamConfig,
@@ -44,6 +45,8 @@ pub(super) struct AudioEncoder {
 	/// Whether a client wants encoded audio.
 	pub demand: MediaDemand,
 	pub listening: Arc<ListeningSwitches>,
+	/// Applications play into the session's own sound server, not the PC's.
+	pub has_own_server: bool,
 }
 
 /// Where encoded packets go.
@@ -108,6 +111,7 @@ impl AudioEncoder {
 			rtp: RtpPacketizer::new(self.context.packet_duration_ms),
 			encrypt: self.context.encrypt_audio,
 			listener: Listener::new(self.listening.clone(), &self.context),
+			speakers: None,
 			link: self,
 			stop,
 		};
@@ -164,6 +168,7 @@ struct EncoderThread {
 	rtp: RtpPacketizer,
 	encrypt: bool,
 	listener: Listener,
+	speakers: Option<Speakers>,
 	link: AudioEncoder,
 	stop: ShutdownManager<SessionShutdownReason>,
 }
@@ -173,6 +178,7 @@ impl EncoderThread {
 		if !self.wait_for_start() {
 			return;
 		}
+		self.follow_speakers(&self.link.context.clone());
 		for _ in 0..SEED_FRAMES {
 			self.recycle(Vec::new());
 		}
@@ -255,6 +261,16 @@ impl EncoderThread {
 		applied
 	}
 
+	/// Play on the PC as `context` asks, without a gap when nothing changes.
+	fn follow_speakers(&mut self, context: &AudioStreamContext) {
+		let channels = context.capture_channels() as u8;
+		if !(context.sound_on_pc && self.link.has_own_server) {
+			self.speakers = None;
+		} else if self.speakers.as_ref().map(Speakers::channels) != Some(channels) {
+			self.speakers = Some(Speakers::start(channels, speakers::desktop_server()));
+		}
+	}
+
 	fn begin_epoch(
 		&mut self,
 		context: AudioStreamContext,
@@ -265,17 +281,23 @@ impl EncoderThread {
 		self.rtp = RtpPacketizer::new(context.packet_duration_ms);
 		self.encrypt = context.encrypt_audio;
 		self.listener = Listener::new(self.link.listening.clone(), &context);
+		self.follow_speakers(&context);
 		self.link.generation = generation;
 		self.link.keys = keys;
 		while let Ok(stale) = self.link.frames.try_recv() {
 			self.recycle(stale.buf);
 		}
-		self.link.packets.begin_epoch(generation, context.qos)
+		let qos = context.qos;
+		self.link.context = context;
+		self.link.packets.begin_epoch(generation, qos)
 	}
 
 	/// Encode and send one frame, with the repair packets of a block it
 	/// completes. False when the packet handler is gone.
 	fn encode(&mut self, captured: &mut [f32]) -> bool {
+		if let Some(speakers) = &self.speakers {
+			speakers.play(captured);
+		}
 		let pcm = self.listener.process(captured);
 		let sequence_number = self.rtp.sequence_number();
 		let payload = self.rtp.payload();
@@ -370,6 +392,7 @@ mod tests {
 				direct: None,
 			},
 			listening: Arc::new(ListeningSwitches::new(&Default::default())),
+			has_own_server: false,
 			reconfigure: command_rx,
 			start: start.waiter(),
 			demand: demand.clone(),
@@ -447,6 +470,7 @@ mod tests {
 				direct: None,
 			},
 			listening: Arc::new(ListeningSwitches::new(&Default::default())),
+			has_own_server: false,
 			reconfigure: command_rx,
 			start: start.waiter(),
 			demand: crate::session::stream::MediaDemand::new(),
@@ -525,6 +549,7 @@ mod tests {
 			packet_duration_ms: 5,
 			encrypt_audio: true,
 			listening: Default::default(),
+			sound_on_pc: false,
 			..Default::default()
 		};
 		AudioEncoder {
@@ -539,6 +564,7 @@ mod tests {
 				direct: None,
 			},
 			listening: Arc::new(ListeningSwitches::new(&Default::default())),
+			has_own_server: false,
 			reconfigure: command_rx,
 			start: start.waiter(),
 			demand: crate::session::stream::MediaDemand::new(),

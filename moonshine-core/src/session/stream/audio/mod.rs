@@ -31,6 +31,7 @@ mod microphone;
 mod night;
 mod pulse_server;
 mod rtp;
+mod speakers;
 
 pub(crate) use self::config::ALL_AUDIO_CONFIGS;
 pub use self::config::{
@@ -366,6 +367,8 @@ impl AudioStream {
 			start: start.waiter(),
 			demand,
 			listening: listening.clone(),
+			// A desktop's sound is taken from the PC's own server.
+			has_own_server: matches!(self.source, AudioSource::Pulse),
 		}
 		.spawn(self.stop)?;
 
@@ -660,6 +663,7 @@ mod tests {
 				audio_config: AudioConfig::from_channels(channels, mask, cycle % 2 == 0),
 				encrypt_audio: cycle % 4 < 2,
 				listening: Default::default(),
+				sound_on_pc: false,
 			};
 			let keys = ledger.publish(crate::session::SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([cycle as u8; 16]),

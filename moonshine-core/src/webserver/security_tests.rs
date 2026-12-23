@@ -1351,6 +1351,7 @@ fn a_client_chooses_how_it_listens() {
 			.options;
 		assert_eq!(options.listening.night_mode, expected, "{value:?}");
 		assert_eq!(options.listening.headphone_surround, Some(true));
+		assert!(!options.sound_on_pc);
 	}
 }
 
@@ -1429,6 +1430,21 @@ fn launch_metadata_parses_sunshine_values_and_defaults() {
 	}
 	let mut params = launch_params(&[("localAudioPlayMode", Some("0")), ("sops", Some("0"))]);
 	assert_eq!(launch_client_metadata(&mut params), LaunchMetadata::default());
+}
+
+/// The application learns of it too, so a launch reads the value twice.
+#[test]
+fn a_client_hears_the_sound_on_the_pc_after_a_launch_and_a_resume() {
+	use super::parameters::{LaunchRequest, resume_parameters};
+	for (value, asked) in [(None, false), (Some("0"), false), (Some("1"), true)] {
+		let mut params = launch_params(&[("localAudioPlayMode", value)]);
+		let display = LaunchRequest::display(&mut params).unwrap();
+		let launch = LaunchRequest::parse(&mut params, 1, display, false).unwrap();
+		assert_eq!((launch.options.sound_on_pc, launch.metadata.host_audio), (asked, asked));
+		let mut params = launch_params(&[("localAudioPlayMode", value)]);
+		let resume = resume_parameters(&mut params, None, Default::default()).unwrap();
+		assert_eq!(resume.options.sound_on_pc, asked);
+	}
 }
 
 /// Like Sunshine, an unreadable launch-only value falls back to its default

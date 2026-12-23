@@ -45,8 +45,8 @@ impl LaunchRequest {
 		let keys = request_keys(params, "launch")
 			.map_err(Rejection::invalid)?
 			.with_rtsp_encryption(encrypted_rtsp);
-		// These are launch metadata only; they do not enable host audio, game
-		// optimization or any new input/audio behavior.
+		// The options read what the metadata takes away.
+		let options = client_options(params, "launch")?;
 		let metadata = launch_client_metadata(params);
 		// Default: stereo (0x30002).
 		let (audio_channels, audio_channel_mask) = surround_audio(params)
@@ -54,7 +54,6 @@ impl LaunchRequest {
 			.unwrap_or((AudioChannels::Stereo, 0x3));
 		let hdr_mode = flag(params, "hdrMode")
 			.map_err(|error| Rejection::invalid(format!("Invalid hdrMode in launch request: {error}.")))?;
-		let options = client_options(params, "launch")?;
 		Ok(Self {
 			application_id,
 			display,
@@ -240,6 +239,8 @@ fn client_options(params: &mut HashMap<String, String>, request: &str) -> Result
 			headphone_surround: on_or_off(params, "audioHeadphoneSurround"),
 		},
 		remembered_listening: Default::default(),
+		// Left for a launch's metadata, which describes it to the application.
+		sound_on_pc: params.get("localAudioPlayMode").is_some_and(|value| value == "1"),
 		vrr_requested,
 		fec,
 		launch_curtain: params.remove("rlLaunchCurtain").is_some_and(|value| value == "1"),

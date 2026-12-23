@@ -38,7 +38,7 @@ fn capture_spec(channels: u8) -> pulse::SampleSpec {
 
 /// The sink's channel map for a negotiated channel count; playback streams are
 /// routed to these positions (see [`output_positions`]).
-pub(super) fn sink_channel_map(channels: u8) -> pulse::ChannelMap {
+pub(in crate::session::stream::audio) fn sink_channel_map(channels: u8) -> pulse::ChannelMap {
 	pulse::ChannelMap::new(output_positions(channels as usize).iter().copied())
 }
 

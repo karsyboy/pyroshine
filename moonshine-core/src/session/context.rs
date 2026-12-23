@@ -87,6 +87,8 @@ pub struct ClientOptions {
 	/// it for this application.
 	pub listening: ListeningChoice,
 	pub remembered_listening: ListeningChoice,
+	/// It wants to hear the sound on the PC too (`localAudioPlayMode`).
+	pub sound_on_pc: bool,
 	/// Its error correction for the video (`rlFecPercentage`).
 	pub fec: FecChoice,
 	/// The virtual pad for all its controllers (`rlGamepad`), before the host's

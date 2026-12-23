@@ -460,6 +460,7 @@ impl RtspServer {
 				.listening
 				.or(options.remembered_listening)
 				.unwrap_or(self.audio_config.listening()),
+			sound_on_pc: options.sound_on_pc,
 		})
 	}
 

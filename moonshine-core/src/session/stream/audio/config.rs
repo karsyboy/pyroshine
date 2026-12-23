@@ -362,6 +362,8 @@ pub struct AudioStreamContext {
 	pub encrypt_audio: bool,
 	/// How the client's stream starts for its listener.
 	pub listening: Listening,
+	/// The client wants to hear the sound on the PC too (Game Mode).
+	pub sound_on_pc: bool,
 }
 
 impl AudioStreamContext {
