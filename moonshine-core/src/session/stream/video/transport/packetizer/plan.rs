@@ -29,6 +29,8 @@ pub struct FrameInfo {
 	pub fec_percentage: u8,
 	/// Parity shards the client needs at least in every block.
 	pub minimum_fec_packets: u32,
+	/// The client is asked to confirm that it decoded the frame.
+	pub asks_acknowledgement: bool,
 }
 
 /// The shards and blocks of one frame.

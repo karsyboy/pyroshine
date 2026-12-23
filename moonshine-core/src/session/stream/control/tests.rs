@@ -77,6 +77,7 @@ fn fixtures() -> Vec<Vec<u8>> {
 		plaintext_control(0x0307, &[]),
 		plaintext_control(0x0301, &[0; 24]),
 		plaintext_control(0x5502, &[0; 24]),
+		plaintext_control(0x0350, &[9, 0, 0, 0, 0, 0, 0, 0]),
 		phase_lock_report(16_666_667, 1_500_000),
 		plaintext_control(0x5510, &[1; 8]),
 		plaintext_control(0x5536, &[1, 1, 0, 0]),

@@ -46,6 +46,7 @@ fn info(
 	processing_latency: u16,
 ) -> FrameInfo {
 	FrameInfo {
+		asks_acknowledgement: false,
 		frame_type,
 		frame_number,
 		rtp_timestamp,
@@ -1353,6 +1354,29 @@ fn capture_times_move_pyrowave_records() {
 		for (index, shard) in shards.iter().enumerate().skip(1) {
 			let starts_record = (index * payload_size - header - 8).is_multiple_of(48);
 			assert_eq!(shard[NV_PACKET_OFFSET + 9] & 0x80 != 0, starts_record, "shard {index}");
+		}
+	}
+}
+
+/// Byte 25 of a packet, which clients read as Sunshine's `extraFlags`.
+#[test]
+fn a_frame_the_client_should_confirm_is_marked_in_every_packet() {
+	for asks_acknowledgement in [false, true] {
+		let frame_info = FrameInfo {
+			asks_acknowledgement,
+			..info(FrameType::Predicted, 1024, 2, 20, 1, 9000, 12)
+		};
+		let batch = packetizer()
+			.packetizer
+			.packetize(&frame(7, 5000), frame_info, &mut 0)
+			.unwrap();
+		assert!(batch.data_shards() > 1);
+		for shard in batch
+			.as_bytes()
+			.chunks_exact(batch.shard_size())
+			.take(batch.data_shards())
+		{
+			assert_eq!(shard[25], u8::from(asks_acknowledgement));
 		}
 	}
 }

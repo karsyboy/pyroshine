@@ -117,7 +117,7 @@ impl VideoStream {
 
 		// Reference frame invalidation broadcast channel. Sized for a small burst
 		// of loss reports; the encode loop drains all pending each iteration.
-		let (invalidate_tx, _invalidate_rx) = broadcast::channel(16);
+		let (reference_tx, _reference_rx) = broadcast::channel(64);
 
 		// Stream-reset broadcast channel (client reconnect/resume).
 		let (reset_tx, reset_rx) = std::sync::mpsc::channel();
@@ -165,7 +165,7 @@ impl VideoStream {
 			commands: EncoderCommands {
 				idr: idr_tx.subscribe(),
 				idr_tx: idr_tx.clone(),
-				invalidate: invalidate_tx.subscribe(),
+				references: reference_tx.subscribe(),
 				reset: reset_rx,
 				reconfigure: reconfigure_rx,
 				rate: rate_rx,
@@ -186,7 +186,7 @@ impl VideoStream {
 			rate_control,
 			start,
 			idr_tx,
-			invalidate_tx,
+			reference_tx,
 			reset_tx,
 			fec_feedback_tx,
 			counters,

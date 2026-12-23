@@ -169,6 +169,8 @@ pub(crate) struct NativeFormat {
 pub(crate) struct Packet {
 	pub data: Vec<u8>,
 	pub is_key_frame: bool,
+	/// The encoder may keep it to recover from, once the client confirms it.
+	pub asks_acknowledgement: bool,
 }
 
 /// A backend failure, with device loss kept apart from its wording.
@@ -231,6 +233,7 @@ impl Future for PacketFuture {
 				result
 					.map(|packet| Packet {
 						is_key_frame: packet.is_key_frame(),
+						asks_acknowledgement: packet.asks_acknowledgement,
 						data: packet.data,
 					})
 					.map_err(EncodeError::Vulkan)
@@ -371,6 +374,14 @@ impl ConventionalEncoder {
 			Self::Vulkan(encoder) => encoder.invalidate_reference_frames(display_order),
 			Self::Vaapi(encoder) => encoder.invalidate_reference_frames(display_order),
 			Self::Nvenc(encoder) => encoder.invalidate_reference_frames(display_order),
+		}
+	}
+
+	/// The client decoded the frame at `display_order`, whose packet asked for it.
+	/// Only Vulkan Video keeps such frames.
+	pub(crate) fn acknowledge_reference(&mut self, display_order: u64) {
+		if let Self::Vulkan(encoder) = self {
+			encoder.acknowledge_reference(display_order);
 		}
 	}
 

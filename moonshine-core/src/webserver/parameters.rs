@@ -218,6 +218,7 @@ fn client_options(params: &mut HashMap<String, String>, request: &str) -> Result
 	Ok(ClientOptions {
 		vrr_requested,
 		launch_curtain: params.remove("rlLaunchCurtain").is_some_and(|value| value == "1"),
+		acknowledges_frames: params.remove("rlLtrAck").is_some_and(|value| value.trim() == "1"),
 		gamepad: params
 			.remove("rlGamepad")
 			.and_then(|name| gamepad::client_choice(&name)),

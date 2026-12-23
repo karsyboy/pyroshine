@@ -281,6 +281,7 @@ fn video_context(
 		qos: false,
 		format,
 		max_reference_frames: 1,
+		acknowledged_references: false,
 		encrypt_video: args.encrypt_video,
 		capture_timing: false,
 		// The bench sends over loopback, which has no physical link to bound.

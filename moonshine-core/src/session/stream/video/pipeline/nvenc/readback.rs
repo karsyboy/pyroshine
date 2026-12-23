@@ -108,6 +108,7 @@ fn read_frame(shared: &Shared, bitstream: NV_ENC_OUTPUT_PTR, mapped: NV_ENC_INPU
 		Ok(Packet {
 			data,
 			is_key_frame: matches!(lock.pictureType, NV_ENC_PIC_TYPE_IDR | NV_ENC_PIC_TYPE_I),
+			asks_acknowledgement: false,
 		})
 	});
 	let _session = shared.lock.lock().unwrap_or_else(|e| e.into_inner());

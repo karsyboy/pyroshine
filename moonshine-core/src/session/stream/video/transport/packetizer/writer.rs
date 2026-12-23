@@ -2,7 +2,8 @@
 
 use super::plan::{FecBlock, FramePlan};
 use super::wire::{
-	NV_PACKET_OFFSET, PAYLOAD_OFFSET, RtpFlag, fec_info_base, multi_fec_blocks, write_nv_video_packet, write_rtp_header,
+	EXTRA_FLAG_ACKNOWLEDGE, NV_PACKET_OFFSET, PAYLOAD_OFFSET, RtpFlag, fec_info_base, multi_fec_blocks,
+	write_nv_video_packet, write_rtp_header,
 };
 use crate::session::stream::video::transport::shard_batch::ShardBuf;
 
@@ -46,6 +47,11 @@ impl<'a> ShardPayloadWriter<'a> {
 			0,
 			plan.frame.frame_number,
 			0,
+			if plan.frame.asks_acknowledgement {
+				EXTRA_FLAG_ACKNOWLEDGE
+			} else {
+				0
+			},
 			multi_fec_blocks(0, last_block_index),
 			0,
 		);

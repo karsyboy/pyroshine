@@ -127,6 +127,7 @@ impl FramePreparer<'_> {
 				packet_size: ctx.packet_size,
 				fec_percentage: fec.percentage(),
 				minimum_fec_packets: fec.minimum_packets(ctx.minimum_fec_packets),
+				asks_acknowledgement: false,
 			};
 			let prepared = prepare_pyrowave_mapped(
 				mapped,
@@ -452,7 +453,7 @@ impl<'a> PyroWaveEpoch<'a> {
 			}
 			// Loss reports require no encoder-state invalidation. Drain the channel
 			// so it cannot lag.
-			while self.commands.invalidate.try_recv().is_ok() {}
+			while self.commands.references.try_recv().is_ok() {}
 			self.follow_loss();
 
 			// No captures while no client can receive them (PERF-001), and no

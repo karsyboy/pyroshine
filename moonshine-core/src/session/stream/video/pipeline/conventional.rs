@@ -41,6 +41,7 @@ use crate::session::capture::frame::{
 };
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::NegotiatedVideoFormat;
+use crate::session::stream::video::handle::ReferenceReport;
 use crate::session::stream::video::rate::{PendingRate, RateState};
 use crate::session::stream::video::transport::fec::{EncoderBudget, FecController};
 use crate::session::stream::video::transport::packetizer::Packetizer;
@@ -442,17 +443,26 @@ impl<'a> ConventionalEpoch<'a> {
 	/// reference survives).
 	fn collect_losses(&mut self) {
 		loop {
-			match self.commands.invalidate.try_recv() {
-				Ok((first, last)) => match self.recovery.lost(first, last) {
+			match self.commands.references.try_recv() {
+				Ok(ReferenceReport::Decoded(frame)) => {
+					if let Some(display_order) = self.recovery.display_order(frame) {
+						self.encoder.acknowledge_reference(display_order);
+					}
+				},
+				Ok(ReferenceReport::Lost { first, last }) => match self.recovery.lost(first, last) {
 					LossAnswer::KeyFrame => self.request_key_frame(),
 					LossAnswer::AlreadyAnswered => tracing::trace!(
 						"Skipping reference frame invalidation from client frame {first}, already answered"
 					),
 					LossAnswer::InvalidateFrom(display_order) => {
-						tracing::debug!(
-							"Reference frame invalidation requested from client frame {first} (display order {display_order})"
-						);
 						let recovered = self.encoder.invalidate_reference_frames(display_order);
+						tracing::debug!(
+							first,
+							last,
+							display_order,
+							recovered,
+							"The client lost frames; without an intact reference a key frame follows"
+						);
 						self.recovery.invalidated(display_order, recovered);
 					},
 				},

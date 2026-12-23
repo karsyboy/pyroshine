@@ -12,7 +12,7 @@ use super::EpochActivation;
 use crate::session::capture::admission::CaptureReceiver;
 use crate::session::capture::frame::HdrModeState;
 use crate::session::manager::SessionShutdownReason;
-use crate::session::stream::video::handle::VideoReconfigureCommand;
+use crate::session::stream::video::handle::{ReferenceReport, VideoReconfigureCommand};
 use crate::session::stream::video::rate::RateReceiver;
 use crate::session::stream::video::transport::VideoPacketMessage;
 use crate::session::stream::video::transport::fec::FrameFecStatus;
@@ -25,7 +25,7 @@ pub(crate) struct EncoderCommands {
 	pub idr: broadcast::Receiver<()>,
 	pub idr_tx: broadcast::Sender<()>,
 	/// Inclusive client frame ranges that could not be decoded.
-	pub invalidate: broadcast::Receiver<(u32, u32)>,
+	pub references: broadcast::Receiver<ReferenceReport>,
 	/// Epochs that keep the encoder.
 	pub reset: std::sync::mpsc::Receiver<EpochActivation>,
 	/// Epochs that need a new encoder.

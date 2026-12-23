@@ -78,6 +78,9 @@ pub struct ClientOptions {
 	/// It wants to hear how far the application's start is
 	/// (`control::launch_curtain`).
 	pub launch_curtain: bool,
+	/// It confirms the frames marked for it, so that the encoder can fall back on
+	/// one of them after a loss (`rlLtrAck`).
+	pub acknowledges_frames: bool,
 	/// The virtual pad for all its controllers (`rlGamepad`), before the host's
 	/// own choice.
 	pub(crate) gamepad: Option<VirtualIdentity>,
