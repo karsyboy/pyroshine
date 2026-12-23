@@ -7,10 +7,11 @@
 //! disagree, and only for messages the control stream handles
 //! (`control::protocol` has the test).
 
+use crate::config::Config;
 use crate::hardware_metrics;
 use crate::session::capture::phase_lock;
 use crate::session::stream::control::input::gamepad::ControllerIdentity;
-use crate::session::stream::control::{cursor, launch_curtain, overlay, pause};
+use crate::session::stream::control::{cursor, keyboard_layout, launch_curtain, overlay, pause};
 use crate::session::stream::video::pipeline_rates;
 
 /// What depends on the session a DESCRIBE answers for.
@@ -23,6 +24,26 @@ pub(crate) struct SessionOffers {
 	pub pause: bool,
 	/// The client asked how far the application's start is.
 	pub launch_curtain: bool,
+	/// The keymap follows the client's keyboard.
+	pub client_keyboard: bool,
+}
+
+/// What the operator turns on.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HostOffers {
+	/// `[stream].launch_curtain`.
+	pub launch_curtain: bool,
+	/// `[compositor.keyboard].layout = "client"`.
+	pub client_keyboard: bool,
+}
+
+impl From<&Config> for HostOffers {
+	fn from(config: &Config) -> Self {
+		Self {
+			launch_curtain: config.stream.launch_curtain,
+			client_keyboard: config.compositor.keyboard.follows_client(),
+		}
+	}
 }
 
 /// The Rubylight control messages a client may send to a session with `offers`.
@@ -36,6 +57,9 @@ pub(crate) fn control_messages(offers: SessionOffers) -> Vec<u16> {
 	}
 	if offers.pause {
 		messages.push(pause::MESSAGE_TYPE);
+	}
+	if offers.client_keyboard {
+		messages.push(keyboard_layout::MESSAGE_TYPE);
 	}
 	messages
 }
@@ -56,17 +80,18 @@ pub(crate) fn describe_lines(offers: SessionOffers) -> String {
 	format!("a=x-rl-control:{}\r\na=x-ss-video.captureTiming:1\r\n", ids.join(","))
 }
 
-/// The extension elements of every `/serverinfo`. A client asks for the launch
-/// curtain only when the host has it (`curtain`).
-pub(crate) fn serverinfo_fields(curtain: bool) -> String {
-	let curtain = if curtain {
-		format!(
-			"<LaunchCurtainVersion>{}</LaunchCurtainVersion>",
-			launch_curtain::VERSION
-		)
-	} else {
-		String::new()
-	};
+/// The extension elements of every `/serverinfo`.
+pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
+	// A client asks for these only when the host has them.
+	let mut optional = String::new();
+	for (on, name, version) in [
+		(host.launch_curtain, "LaunchCurtainVersion", launch_curtain::VERSION),
+		(host.client_keyboard, "KeyboardLayoutVersion", keyboard_layout::VERSION),
+	] {
+		if on {
+			optional += &format!("<{name}>{version}</{name}>");
+		}
+	}
 	// Nightjar then names each controller's USB identity before its arrival,
 	// from which the native virtual models are chosen.
 	format!(
@@ -74,7 +99,7 @@ pub(crate) fn serverinfo_fields(curtain: bool) -> String {
 		 <CursorShapeVersion>{}</CursorShapeVersion>\
 		 <HardwareMetricsVersion>{}</HardwareMetricsVersion>\
 		 <PipelineRatesVersion>{}</PipelineRatesVersion>\
-		 <QuickSuspendVersion>{}</QuickSuspendVersion>{curtain}",
+		 <QuickSuspendVersion>{}</QuickSuspendVersion>{optional}",
 		ControllerIdentity::VERSION,
 		cursor::VERSION,
 		hardware_metrics::VERSION,

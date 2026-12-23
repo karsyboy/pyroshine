@@ -84,7 +84,7 @@ fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 		hardware_metrics: crate::hardware_metrics::HardwareMetrics::new("Test GPU"),
 		hdr_supported: false,
 		frame_limit: Default::default(),
-		launch_curtain: false,
+		offers: Default::default(),
 		replacements: Default::default(),
 		shutdown,
 		limits,
@@ -1655,7 +1655,15 @@ async fn serverinfo_advertises_client_feature_versions() {
 	assert_eq!(xml_value(&body, "QuickSuspendVersion"), "1");
 	// Off by default: Nightjar then does not ask for it.
 	assert!(!body.contains("LaunchCurtainVersion"), "{body}");
-	assert!(crate::extensions::serverinfo_fields(true).contains("<LaunchCurtainVersion>1</LaunchCurtainVersion>"));
+	assert!(!body.contains("KeyboardLayoutVersion"), "{body}");
+	let mut config = crate::config::Config::default();
+	config.stream.launch_curtain = true;
+	config.compositor.keyboard.layout = "client".into();
+	assert!(
+		crate::extensions::serverinfo_fields((&config).into()).ends_with(
+			"<LaunchCurtainVersion>1</LaunchCurtainVersion><KeyboardLayoutVersion>1</KeyboardLayoutVersion>"
+		)
+	);
 	// And asks for these in its statistics overlay.
 	assert_eq!(xml_value(&body, "HardwareMetricsVersion"), "1");
 	assert_eq!(xml_value(&body, "PipelineRatesVersion"), "1");

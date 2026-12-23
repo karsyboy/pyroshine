@@ -457,10 +457,14 @@ retains the NVIDIA/AMD/other preference and stable node sorting.
 
 | Setting | Type / default | Effect |
 | --- | --- | --- |
-| `layout` | string, `""` | XKB layout name, for example `us` or `de`. Empty uses the host's X11 keymap from systemd-localed (what `localectl` shows), read for each stream, and `us` when it cannot be read. |
+| `layout` | string, `""` | XKB layout name, for example `us` or `de`. Empty uses the host's X11 keymap from systemd-localed (what `localectl` shows), read for each stream, and `us` when it cannot be read. `client` uses the layout of the client's keyboard, so that each key types what its label shows; the host's until the client tells it, and for clients that do not. Nightjar on Windows and Linux tells it. |
 | `variant` | string, `""` | XKB layout variant; empty uses the layout default, or the host's when `layout` is empty. |
 | `model` | string, `""` | XKB keyboard model; empty uses XKB's default, or the host's when `layout` is empty. |
 | `options` | optional string, unset | XKB options such as `caps:escape`. Omit to use no explicit options, or the host's when `layout` is empty. |
+
+With `layout = "client"`, `variant` is not used, and `model` and `options` keep their
+meaning. When the client has the host's layout, the host's variant and further
+layouts stay. Desktop Mode always uses the desktop's own layout.
 
 ## `[[application]]`
 

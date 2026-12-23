@@ -226,6 +226,7 @@ fn inject_input(event: CaptureInputEvent, state: &mut MoonshineCompositor) {
 			release_pen(state, time);
 			let _ = ready.send(());
 		},
+		Event::KeyboardLayout(layout) => state.follow_client_keyboard(layout.as_ref()),
 		Event::KeyDown { keycode } => key(state, keycode, KeyState::Pressed, time),
 		Event::KeyUp { keycode } => key(state, keycode, KeyState::Released, time),
 		Event::TypeText { text } => {

@@ -103,6 +103,23 @@ impl SandboxInputQueue {
 	}
 }
 
+/// A keyboard layout as XKB names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeyboardLayout {
+	pub layout: String,
+	/// Empty for the layout's default.
+	pub variant: String,
+}
+
+impl KeyboardLayout {
+	pub(crate) fn new(layout: &str, variant: &str) -> Self {
+		Self {
+			layout: layout.into(),
+			variant: variant.into(),
+		}
+	}
+}
+
 /// Input events the control stream or Game Mode sandbox sends to the capture backend.
 ///
 /// Transport-level events crossing the tokio→calloop boundary: input data
@@ -121,6 +138,9 @@ pub(crate) enum CaptureInputEvent {
 		buttons: Vec<u32>,
 		ready: tokio::sync::oneshot::Sender<()>,
 	},
+	/// The layout of the client's keyboard; `None` once it is gone. Desktop Mode
+	/// ignores it: the layout there is the desktop's.
+	KeyboardLayout(Option<KeyboardLayout>),
 	/// A key was pressed. `keycode` is a Linux evdev keycode.
 	KeyDown {
 		keycode: u32,

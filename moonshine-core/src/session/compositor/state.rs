@@ -13,7 +13,6 @@ use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::{ImportDma, TextureFilter};
 use smithay::desktop::{PopupManager, Space, Window};
-use smithay::input::keyboard::XkbConfig;
 use smithay::input::tablet::TabletSeatTrait;
 use smithay::input::{Seat, SeatState};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
@@ -48,6 +47,7 @@ use super::focus::WindowMetadata;
 use super::focus_windows::FocusWindows;
 use super::graphics::Graphics;
 use super::handle::{CompositorContext, CompositorOutputs};
+use super::keyboard::SessionKeymap;
 use super::scaling::UpscaleScaler;
 use crate::session::capture::CaptureCapabilities;
 use crate::session::capture::frame::FrameColorSpace;
@@ -184,6 +184,7 @@ pub(crate) struct MoonshineCompositor {
 	pub cursor: CursorState,
 	/// The pointer for a client that draws it itself.
 	pub(super) client_cursor: ClientCursor,
+	pub(super) keymap: SessionKeymap,
 	pub pointer_element: PointerElement,
 
 	// -- Windows and focus --
@@ -351,7 +352,8 @@ impl MoonshineCompositor {
 		output.create_global::<Self>(&display_handle);
 
 		let mut seat_state = SeatState::new();
-		let (seat, pen) = create_seat(&mut seat_state, &display_handle, &config.keyboard.resolve());
+		let keymap = SessionKeymap::new(&config.keyboard);
+		let (seat, pen) = create_seat(&mut seat_state, &display_handle, keymap.current());
 		let (wayland_display, wayland_socket_token) = listen(&handle, display_handle.clone());
 
 		// Map the output in the space so that space_render_elements()
@@ -430,6 +432,7 @@ impl MoonshineCompositor {
 			cursor_position,
 			cursor: Default::default(),
 			client_cursor: ClientCursor::new(outputs.cursor_tx),
+			keymap,
 			pointer_element,
 
 			space,
@@ -519,16 +522,8 @@ fn create_seat(
 	display_handle: &DisplayHandle,
 	keyboard: &KeyboardConfig,
 ) -> (Seat<MoonshineCompositor>, super::input::PenState) {
-	// An empty name keeps xkbcommon's default.
-	let xkb_config = XkbConfig {
-		layout: &keyboard.layout,
-		variant: &keyboard.variant,
-		model: &keyboard.model,
-		options: keyboard.options.clone().filter(|options| !options.is_empty()),
-		..Default::default()
-	};
 	let mut seat = seat_state.new_wl_seat(display_handle, "moonshine");
-	seat.add_keyboard(xkb_config, 200, 25)
+	seat.add_keyboard(keyboard.xkb(), 200, 25)
 		.expect("Failed to add keyboard to seat");
 	seat.add_pointer();
 	seat.add_touch();

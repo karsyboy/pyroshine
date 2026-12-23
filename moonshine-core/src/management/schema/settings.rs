@@ -331,8 +331,10 @@ fn input() -> Section {
 			setting(
 				"compositor.keyboard.layout",
 				"Layout",
-				"XKB layout, for example us or de; empty uses the host's keyboard layout (localectl).",
-				text(false, Some("host layout"), &["us", "gb", "de", "fr", "es", "it", "jp"]),
+				"XKB layout, for example us or de; empty uses the host's keyboard layout (localectl). client uses \
+				 the layout of the client's keyboard, which Nightjar on Windows and Linux tells; for others, the \
+				 host's.",
+				text(false, Some("host layout"), &["client", "us", "gb", "de", "fr", "es", "it", "jp"]),
 			),
 			setting(
 				"compositor.keyboard.variant",

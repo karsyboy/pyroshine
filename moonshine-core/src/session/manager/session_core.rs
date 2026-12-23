@@ -242,12 +242,14 @@ impl<B: SessionBackend> SessionCore<B> {
 				game_mode: true,
 				pause: false,
 				launch_curtain: false,
+				client_keyboard: false,
 			};
 		};
 		let game_mode = live.record.context.application.mode.is_game();
 		SessionOffers {
 			game_mode,
 			launch_curtain: game_mode && launch_curtain,
+			client_keyboard: false,
 			pause: live.record.application_unit.is_some_and(crate::sandbox::pausable),
 		}
 	}

@@ -39,9 +39,9 @@ impl Rng {
 	}
 }
 
-const KNOWN_TYPES: [u16; 22] = [
+const KNOWN_TYPES: [u16; 23] = [
 	0x0001, 0x0109, 0x010b, 0x010e, 0x0200, 0x0201, 0x0204, 0x0206, 0x0302, 0x0301, 0x0307, 0x5500, 0x5501, 0x5502,
-	0x5503, 0x5530, 0x5510, 0x5536, 0x5537, 0x553d, 0x5540, 0x554b,
+	0x5503, 0x5530, 0x5510, 0x5536, 0x5537, 0x553d, 0x5540, 0x554b, 0x553e,
 ];
 
 /// A client may wait for the answer to a message that DESCRIBE lists, so
@@ -52,6 +52,7 @@ fn every_advertised_control_message_is_handled() {
 		game_mode: true,
 		pause: true,
 		launch_curtain: true,
+		client_keyboard: true,
 	};
 	let advertised = crate::extensions::control_messages(everything);
 	assert!(!advertised.is_empty());
@@ -82,6 +83,7 @@ fn fixtures() -> Vec<Vec<u8>> {
 		plaintext_control(0x553d, &[1, 1, 0xe8, 0x03]),
 		plaintext_control(0x5540, &[2, 1, 96, 0, 3]),
 		plaintext_control(0x554b, &[1, 1, 0, 0, 7, 0, 0, 0, 2]),
+		plaintext_control(0x553e, b"\x01\x03\x02\x00\x00\x00\x00\x00de"),
 		input_data(&key_down),
 		encode_client_control(&KEY, 9, &input_data(&key_down)),
 	]
