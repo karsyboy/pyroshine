@@ -326,6 +326,13 @@ measurement on other hardware; it is a diagnostic, not a setting. Benchmark
 summaries report frame age, the encoder-slot wait and how many frames were
 outstanding at each submission (see [benchmarking](BENCHMARKING.md#output)).
 
+A picture that stopped changing for 100 ms is encoded again at the stream's rate for
+half a second, then less and less often until the compositor's repeat once a second is
+enough (`pipeline/still.rs`). Each repeat spends another frame's share of the bitrate on
+what the moving picture left out. Captures that the compositor sends without a change
+(`ExportedFrame::unchanged`) do not start this again, and a game above ten frames a second
+never does. PyroWave does not need it: each of its frames is coded whole.
+
 A requested IDR on a static scene (no new capture within a frame interval) is
 replayed from the converter, not from the encoder's input image: Pixelforge
 rotates two input slots and advances on every encode, so the current slot

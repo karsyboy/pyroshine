@@ -276,6 +276,14 @@ async fn pyrowave_credits_overlap_paced_sends_within_their_bound() {
 		.await
 		.unwrap();
 	let order = receiver.await.unwrap();
+	// The sender records a frame only after its last datagram, which the
+	// receiver may already have.
+	let recorded = async {
+		while completions.lock().unwrap().len() < FRAMES as usize {
+			tokio::time::sleep(Duration::from_millis(1)).await;
+		}
+	};
+	let _ = tokio::time::timeout(Duration::from_secs(2), recorded).await;
 	let completions = completions.lock().unwrap().clone();
 
 	assert_eq!(most_outstanding, 2);

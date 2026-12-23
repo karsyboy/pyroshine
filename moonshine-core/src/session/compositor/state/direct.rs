@@ -482,6 +482,7 @@ impl MoonshineCompositor {
 		frame.overlays = overlays;
 		let source_time = self.pacing.source_time();
 		frame.source_time = source_time;
+		frame.unchanged = !self.screen_dirty;
 		frame.vrr_capture = self.pacing.is_vrr();
 
 		// Hold the client Buffer alive until the encoder finishes reading.

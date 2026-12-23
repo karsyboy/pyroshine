@@ -221,6 +221,7 @@ impl MoonshineCompositor {
 		frame.ready = ready;
 		let source_time = self.pacing.source_time();
 		frame.source_time = source_time;
+		frame.unchanged = !self.screen_dirty;
 		frame.vrr_capture = self.pacing.is_vrr();
 
 		let published = match self.frame_tx.try_send(frame, credit) {
