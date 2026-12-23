@@ -30,6 +30,7 @@ use super::ControlStreamContext;
 use super::browser::BrowserControl;
 use super::cipher::ControlCipher;
 use super::cursor::{ClientPointer, CursorRequest, Delivery};
+use super::launch_curtain::LaunchCurtain;
 use super::overlay::{ClientReports, ClockProbe, Message};
 use super::pause::{Operation, PauseRequest, state_message};
 use super::presence::publish_presence;
@@ -94,6 +95,8 @@ struct ControlLoop {
 	client_pointer: Option<ClientPointer>,
 	/// Pauses the application; `None` when the session launched none.
 	pause: Option<PauseControl>,
+	/// How far the application's start is, for a client that asked.
+	launch_curtain: LaunchCurtain,
 	/// Numbers every pointer position of the stream.
 	pointer_sequence: u32,
 	audio_triggered: bool,
@@ -152,8 +155,11 @@ pub(super) async fn run_control_loop(
 		keys_rx,
 		mut authorization_rx,
 		presence: presence_tx,
+		launch,
 	} = context;
 	let (generation, endpoint) = current_owner(&mut authorization_rx);
+	let mut launch_curtain = LaunchCurtain::new(launch);
+	launch_curtain.begin(authorization_rx.borrow().launch_curtain(), Instant::now());
 	// Read again on the first pass, which applies the permissions.
 	authorization_rx.mark_changed();
 	let presence = ClientPresence {
@@ -181,6 +187,7 @@ pub(super) async fn run_control_loop(
 			.pause
 			.map(|game| PauseControl::new(game, media.pause_after_disconnect)),
 		pointer_sequence: 0,
+		launch_curtain,
 		audio_triggered: false,
 		feedback_tx,
 		feedback_rx,
@@ -367,9 +374,16 @@ impl ControlLoop {
 		let timeout = self.input.touchpad_deadline().map_or(timeout, |deadline| {
 			timeout.min(deadline.saturating_duration_since(Instant::now()))
 		});
-		let timeout = self.reports.due_at().map_or(timeout, |due| {
-			timeout.min(due.saturating_duration_since(Instant::now()))
-		});
+		let curtain = self.launch_curtain.due_at().filter(|_| attached);
+		let timeout = self
+			.reports
+			.due_at()
+			.into_iter()
+			.chain(curtain)
+			.min()
+			.map_or(timeout, |due| {
+				timeout.min(due.saturating_duration_since(Instant::now()))
+			});
 		tokio::select! {
 			biased;
 			_ = self.stop.wait_shutdown_triggered() => Ok(Wake::Stop),
@@ -396,6 +410,7 @@ impl ControlLoop {
 				self.send_pointer().await;
 				Ok(Wake::Served)
 			},
+			() = self.launch_curtain.changed(), if attached => Ok(Wake::Served),
 			answer = pause_changed(&mut self.pause) => {
 				self.follow_pause(answer).await?;
 				Ok(Wake::Served)
@@ -437,6 +452,8 @@ impl ControlLoop {
 		self.browser = endpoint.and_then(BrowserControl::adopt);
 		let stale_peers = self.peers.begin_generation(generation);
 		self.forget_client().await?;
+		let asked = self.authorization_rx.borrow().launch_curtain();
+		self.launch_curtain.begin(asked, Instant::now());
 		if had_owner {
 			self.input.reset().await?;
 		}
@@ -459,6 +476,7 @@ impl ControlLoop {
 	async fn forget_client(&mut self) -> Result<(), ControlEnded> {
 		(self.feedback_tx, self.feedback_rx) = feedback_channel();
 		self.reports = ClientReports::default();
+		self.launch_curtain.begin(false, Instant::now());
 		self.stop_client_pointer();
 		if let Some(pause) = &mut self.pause {
 			pause.asked = false;
@@ -638,6 +656,13 @@ impl ControlLoop {
 		if self.reports.due_at().is_some_and(|due| due <= now) {
 			let messages = self.reports.due(self.video.telemetry(), now);
 			self.send_overlay(messages).await;
+		}
+		// The first message waits for the client: it is the newest state then.
+		if self.peers.active().is_some()
+			&& let Some(message) = self.launch_curtain.poll(now)
+		{
+			self.send_to_client(&message.as_packet(), "launch curtain");
+			let _ = self.host.flush().await;
 		}
 	}
 

@@ -131,6 +131,8 @@ impl TeardownFailure {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ForegroundApplication {
 	pub title: String,
+	/// A window of Steam itself, not of a game.
+	pub steam: bool,
 }
 
 /// Control-stream ownership of the current generation.

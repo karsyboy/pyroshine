@@ -18,6 +18,8 @@ pub(super) struct LaunchRequest {
 	pub(super) audio_channel_mask: u32,
 	pub(super) hdr_mode: Option<bool>,
 	pub(super) vrr_requested: bool,
+	/// The client asked for the launch curtain; the host may not have it.
+	pub(super) launch_curtain: bool,
 }
 
 impl LaunchRequest {
@@ -62,6 +64,7 @@ impl LaunchRequest {
 			audio_channel_mask,
 			hdr_mode,
 			vrr_requested,
+			launch_curtain: asks_for_launch_curtain(params),
 		})
 	}
 }
@@ -119,6 +122,7 @@ pub(super) fn resume_parameters(
 		audio_channel_mask: audio.map(|(_, mask)| mask),
 		surround_params,
 		vrr_requested,
+		launch_curtain: asks_for_launch_curtain(params),
 		browser: None,
 	})
 }
@@ -209,6 +213,12 @@ fn surround_layout(value: &str) -> Option<SurroundParams> {
 /// absent means not requested.
 pub(super) fn client_vrr_requested(params: &mut HashMap<String, String>) -> Result<bool, std::num::ParseIntError> {
 	Ok(flag(params, "clientVrrRequested")?.unwrap_or(false))
+}
+
+/// `rlLaunchCurtain=1`: Nightjar covers the stream until the game's window is
+/// in front (`control::launch_curtain`).
+fn asks_for_launch_curtain(params: &mut HashMap<String, String>) -> bool {
+	params.remove("rlLaunchCurtain").is_some_and(|value| value == "1")
 }
 
 /// Validate the `rikey`/`rikeyid` pair of a launch/resume request. The error

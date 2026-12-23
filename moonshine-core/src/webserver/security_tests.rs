@@ -84,6 +84,7 @@ fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 		hardware_metrics: crate::hardware_metrics::HardwareMetrics::new("Test GPU"),
 		hdr_supported: false,
 		frame_limit: Default::default(),
+		launch_curtain: false,
 		replacements: Default::default(),
 		shutdown,
 		limits,
@@ -902,6 +903,7 @@ async fn rejected_encryption_requests_preserve_the_live_session() {
 			client_ip: lan.ip(),
 			client_identity: None,
 			vrr_requested: false,
+			launch_curtain: false,
 			browser: None,
 			keys: SessionKeys::Keys(keys.clone()),
 		})
@@ -996,6 +998,7 @@ async fn malformed_resume_from_another_client_preserves_reported_address() {
 			client_ip: client,
 			client_identity: None,
 			vrr_requested: false,
+			launch_curtain: false,
 			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([7; 16]),
@@ -1044,6 +1047,7 @@ fn session_context(client_ip: IpAddr) -> SessionContext {
 		client_ip,
 		client_identity: None,
 		vrr_requested: false,
+		launch_curtain: false,
 		browser: None,
 		keys: SessionKeys::Keys(SessionKeyData::from_params(&"07".repeat(16), "1").unwrap()),
 	}
@@ -1122,6 +1126,21 @@ async fn refused_resume_does_not_tell_whether_a_session_runs() {
 		.await;
 	assert_eq!(refusals().await, idle);
 	server.session_manager.stop_session().await.unwrap();
+}
+
+#[test]
+fn a_resume_asks_for_the_launch_curtain_with_1() {
+	for (value, asked) in [
+		(None, false),
+		(Some("0"), false),
+		(Some("yes"), false),
+		(Some("1"), true),
+	] {
+		let mut params = launch_params(&[("rlLaunchCurtain", value)]);
+		let request =
+			super::parameters::resume_parameters(&mut params, None, crate::session::SessionScope::Any).unwrap();
+		assert_eq!(request.launch_curtain, asked, "{value:?}");
+	}
 }
 
 #[test]
@@ -1557,6 +1576,7 @@ async fn catalog_refresh_during_an_active_stream_leaves_it_untouched() {
 			client_ip: client,
 			client_identity: None,
 			vrr_requested: false,
+			launch_curtain: false,
 			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([7; 16]),
@@ -1633,6 +1653,9 @@ async fn serverinfo_advertises_client_feature_versions() {
 	// Version 3 lets its automatic mouse mode follow the application's pointer.
 	assert_eq!(xml_value(&body, "CursorShapeVersion"), "3");
 	assert_eq!(xml_value(&body, "QuickSuspendVersion"), "1");
+	// Off by default: Nightjar then does not ask for it.
+	assert!(!body.contains("LaunchCurtainVersion"), "{body}");
+	assert!(crate::extensions::serverinfo_fields(true).contains("<LaunchCurtainVersion>1</LaunchCurtainVersion>"));
 	// And asks for these in its statistics overlay.
 	assert_eq!(xml_value(&body, "HardwareMetricsVersion"), "1");
 	assert_eq!(xml_value(&body, "PipelineRatesVersion"), "1");
@@ -1669,6 +1692,7 @@ async fn session_view_reports_steam_game_state_with_the_running_game() {
 			client_ip: "127.0.0.1".parse().unwrap(),
 			client_identity: None,
 			vrr_requested: false,
+			launch_curtain: false,
 			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([7; 16]),
@@ -1789,6 +1813,7 @@ async fn live_bitrate_requires_a_paired_caller_and_its_own_stream() {
 			client_ip: client.ip(),
 			client_identity: Some(owner.clone()),
 			vrr_requested: false,
+			launch_curtain: false,
 			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([7; 16]),
@@ -2031,6 +2056,7 @@ async fn launch_of_another_application_asks_for_confirmation_first() {
 			client_ip: peer.ip(),
 			client_identity: None,
 			vrr_requested: false,
+			launch_curtain: false,
 			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([7; 16]),

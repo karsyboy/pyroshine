@@ -187,6 +187,7 @@ them as follows:
 | `a=x-rl-control:0x5536,0x5537,0x553d` and `a=x-ss-video.captureTiming:1` in DESCRIBE, `<HardwareMetricsVersion>1` and `<PipelineRatesVersion>1` in `/serverinfo` | Host readings for the client's [statistics overlay](#statistics-overlay) |
 | `a=x-rl-control:0x5540,0x5542` in DESCRIBE (Game Mode), `<CursorShapeVersion>3` in `/serverinfo` | Nightjar draws the [pointer](#pointer-drawn-by-the-client) itself, and its automatic mouse mode works |
 | `a=x-rl-control:0x554b` in DESCRIBE (an application that can be paused), `<QuickSuspendVersion>1` in `/serverinfo` | Nightjar offers to [pause the game](#pausing-the-game) |
+| `<LaunchCurtainVersion>1` in `/serverinfo`, `a=x-rl-control:0x5548` in the DESCRIBE of a launch or resume that sent `rlLaunchCurtain=1` (both only with `[stream].launch_curtain`) | Nightjar [covers the stream](#launch-curtain) until the game's window is in front |
 | Box art | `/appasset` answers 404 for an application without artwork or an unknown application, which Nightjar reads as "no cover" and fills from its own sources. A malformed request answers 400 |
 
 Record-framed PyroWave frames too large for uniform FEC keep parity on their
@@ -219,6 +220,25 @@ The request ends with the client: the next one sees the pointer in the video
 until it asks. Browser streams and Desktop Mode always have it in the video;
 Desktop Mode does not list the messages. A client without the pointer permission
 still gets the pointer's state.
+
+### Launch curtain
+
+With [`[stream].launch_curtain`](CONFIGURATION.md#stream) on, a client that sent
+`rlLaunchCurtain=1` hears how far the start of the application is (`0x5548`).
+Nightjar shows the game's cover meanwhile, instead of a black screen or Steam. The
+stream runs underneath the whole time, and the player can always choose **Show PC
+screen**.
+
+| Sent | When |
+| --- | --- |
+| Starting | Nothing else applies. Repeated every 2 s: a client lifts the curtain when it hears nothing for 10 s. |
+| Attention needed, "update" | Steam's logs say that it updates the game. |
+| Attention needed, "prompt" | Steam was in front for 20 s and has not started the game: it may want a sign-in or an answer. In Game Mode all of Steam is one window, so its title tells nothing. |
+| Ready | A window that is not Steam's was in front for half a second. At once for a client that comes while the application is in front. |
+| Timed out | 45 s after the stream started. |
+
+Steam's own window counts as the application when Steam itself was launched, or
+once the game has ended. Nothing more is sent after ready or timed out.
 
 ### Pausing the game
 
@@ -298,6 +318,8 @@ cargo test -p moonshine-core --lib -- app_scanner::catalog webserver steam_insta
   saved shortcut launch IDs, custom art, profile/file watches, catalog refresh,
   rename stability and retention during failed reads.
 - `webserver::security_tests::serverinfo_advertises_client_feature_versions`.
+- Launch curtain: `control::launch_curtain::tests`,
+  `control::tests::enet::the_launch_curtain_follows_the_window_for_a_client_that_asked`.
 - Pausing: `sandbox::freezer::tests`, `control::pause::tests`,
   `control::tests::enet::a_paused_game_gets_no_input_and_runs_for_the_next_stream`,
   `control::tests::enet::an_abandoned_game_is_paused_until_the_next_stream`,

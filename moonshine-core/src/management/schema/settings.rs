@@ -427,6 +427,17 @@ fn connection() -> Section {
 		],
 	)
 	.part(
+		"Starting a game",
+		vec![setting(
+			"stream.launch_curtain",
+			"Cover the screen while a game starts",
+			"Nightjar shows the game's cover until the game's window is in front, instead of a black screen or \
+			 Steam's windows. It tells you when Steam updates the game or waits for you, and you can always \
+			 show the screen. Not for Desktop Mode.",
+			FieldKind::Bool,
+		)],
+	)
+	.part(
 		"Lost connections",
 		vec![setting(
 			"stream.timeout",

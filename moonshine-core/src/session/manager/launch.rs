@@ -113,6 +113,7 @@ impl<B: SessionBackend> SessionCore<B> {
 
 		let client_ip = context.client_ip;
 		let vrr_requested = context.vrr_requested;
+		let launch_curtain = context.launch_curtain;
 		let browser = context.browser.clone();
 		let core = self.clone();
 		let task = tokio::spawn(async move {
@@ -130,7 +131,10 @@ impl<B: SessionBackend> SessionCore<B> {
 					if guard.committable(&ticket).is_none() {
 						guard.orphan(&ticket, state);
 						Err(SessionFailure::cancelled())
-					} else if guard.rotate_authorization(client_ip, vrr_requested, browser).is_err() {
+					} else if guard
+						.rotate_authorization(client_ip, vrr_requested, launch_curtain, browser)
+						.is_err()
+					{
 						let failure = SessionFailure::see_log(
 							"internal_error",
 							"Pyroshine could not authorize the client for the new session.",

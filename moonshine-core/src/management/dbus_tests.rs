@@ -298,6 +298,7 @@ async fn foreground_only_changes_emit_session_snapshots_without_lifecycle_change
 			client_ip: "127.0.0.1".parse().unwrap(),
 			client_identity: None,
 			vrr_requested: false,
+			launch_curtain: false,
 			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				RemoteInputKey::from_bytes([7; 16]),
@@ -313,7 +314,10 @@ async fn foreground_only_changes_emit_session_snapshots_without_lifecycle_change
 		None,
 		Some("Steam"),
 	] {
-		sender.send_replace(title.map(|title| ForegroundApplication { title: title.into() }));
+		sender.send_replace(title.map(|title| ForegroundApplication {
+			title: title.into(),
+			steam: false,
+		}));
 		let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
 			loop {
 				let snapshot: SessionSnapshot = next(&mut signals).await;
@@ -367,6 +371,7 @@ async fn authorization_changes_emit_current_client_address() {
 			client_ip: "127.0.0.1".parse().unwrap(),
 			client_identity: None,
 			vrr_requested: false,
+			launch_curtain: false,
 			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
 				RemoteInputKey::from_bytes([7; 16]),

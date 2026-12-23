@@ -91,6 +91,7 @@ mod tests {
 			client_ip: std::net::Ipv4Addr::LOCALHOST.into(),
 			client_identity: Some("not-an-environment-value".into()),
 			vrr_requested: true,
+			launch_curtain: false,
 			browser: None,
 		}
 	}

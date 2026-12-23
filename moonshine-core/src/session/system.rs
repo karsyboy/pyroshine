@@ -490,6 +490,7 @@ impl LaunchedSession {
 			capture_pacing: _,
 			generation,
 			authorization_rx,
+			launch,
 			stop,
 		} = request;
 
@@ -525,7 +526,7 @@ impl LaunchedSession {
 		let video_handle_for_resume = video_handle.clone();
 
 		// Start control stream — receives both handles.
-		let control_ctx = ControlStreamContext::new(&context, authorization_rx, presence_tx);
+		let control_ctx = ControlStreamContext::new(&context, authorization_rx, presence_tx, launch);
 		control_stream.start(
 			stream_timeout,
 			control_ctx,

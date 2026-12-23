@@ -51,6 +51,7 @@ fn every_advertised_control_message_is_handled() {
 	let everything = crate::extensions::SessionOffers {
 		game_mode: true,
 		pause: true,
+		launch_curtain: true,
 	};
 	let advertised = crate::extensions::control_messages(everything);
 	assert!(!advertised.is_empty());
@@ -345,6 +346,7 @@ mod enet {
 	use crate::session::authorization::StreamAuthorization;
 	use crate::session::keys::KeyLedger;
 	use crate::session::pause::GamePause;
+	use crate::session::status::ForegroundApplication;
 	use crate::session::stream::video::transport::VideoPacketMessage;
 	use crate::session::{RemoteInputKey, RemoteInputKeyId, SessionKeyData};
 
@@ -510,6 +512,7 @@ mod enet {
 		separations: calloop::channel::Channel<bool>,
 		cursor_tx: watch::Sender<Option<CursorView>>,
 		pause: Arc<GamePause>,
+		foreground_tx: watch::Sender<Option<ForegroundApplication>>,
 		/// Display phase lock updates forwarded to the capture clock.
 		phase_lock: Arc<Mutex<Vec<PhaseLockUpdate>>>,
 	}
@@ -585,6 +588,7 @@ mod enet {
 				}
 			});
 			let pause = Arc::new(GamePause::for_test());
+			let (foreground_tx, foreground) = watch::channel(None);
 			let (separate, separations) = calloop::channel::channel();
 			let (cursor_tx, view) = watch::channel(None);
 			let input_handler = InputHandler::new(input_tx, stop.clone(), Default::default(), None).unwrap();
@@ -627,6 +631,11 @@ mod enet {
 					keys_rx,
 					authorization_rx,
 					presence: presence_tx,
+					launch: LaunchProgress {
+						started: std::time::Instant::now(),
+						foreground,
+						steam_game: None,
+					},
 				},
 				video_handle.clone(),
 				audio_trigger,
@@ -649,6 +658,7 @@ mod enet {
 				separations,
 				cursor_tx,
 				pause,
+				foreground_tx,
 				phase_lock,
 			}
 		}
@@ -776,6 +786,43 @@ mod enet {
 		next.send(&NEW_KEY, &key_down_a()).await;
 		assert_eq!(server.presses(), 1);
 		assert!(states(&next, &NEW_KEY).is_empty(), "it never asked");
+		server.cancel().await;
+	}
+
+	/// A client that asked hears when the game's window is in front; one that did
+	/// not hears nothing.
+	#[tokio::test]
+	async fn the_launch_curtain_follows_the_window_for_a_client_that_asked() {
+		let mut server = Server::start(60);
+		let mut next = StreamAuthorization::new(AuthorizationGeneration::new(2), CLIENT_IP.into())
+			.unwrap()
+			.with_launch_curtain(true);
+		next.require_session_id();
+		server.authorization_tx.send_replace(next);
+		let phases = |client: &Client, key: &[u8]| -> Vec<u8> {
+			client
+				.feedback(key)
+				.iter()
+				.filter(|message| message.starts_with(&0x5548_u16.to_le_bytes()))
+				.map(|message| message[5])
+				.collect()
+		};
+		let mut client = server.connect().await;
+		client.send(&KEY, &start_b()).await;
+		client.pump(Duration::from_millis(100)).await;
+		assert_eq!(phases(&client, &KEY), [1], "starting");
+		server.foreground_tx.send_replace(Some(ForegroundApplication {
+			title: "Game".into(),
+			steam: false,
+		}));
+		client.pump(Duration::from_millis(700)).await;
+		assert_eq!(phases(&client, &KEY).last(), Some(&5), "ready");
+
+		server.resume(AuthorizationGeneration::new(3), NEW_KEY);
+		let mut plain = server.connect().await;
+		plain.send(&NEW_KEY, &start_b()).await;
+		plain.pump(Duration::from_millis(100)).await;
+		assert!(phases(&plain, &NEW_KEY).is_empty());
 		server.cancel().await;
 	}
 

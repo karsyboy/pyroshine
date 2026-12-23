@@ -215,6 +215,7 @@ is moved aside (`history.sqlite3.corrupt-<time>`) and a new one started.
 | `wan_encryption_mode` | integer 0–2, unset (effective `1`) | WAN encryption policy. |
 | `timeout` | integer from 1 to 86400, `60` | Seconds the streaming client may go without a control ping before it is treated as disconnected: its held input is released and media delivery pauses, as for a clean disconnect. The session and application keep running, without a further deadline, until a resume or an explicit quit. |
 | `pause_after_disconnect_secs` | integer from 0 to 86400, `0` | Seconds after the client disconnected until the application is [paused](CLIENT_INTEGRATION.md#pausing-the-game); it runs again for the next stream. `0` never pauses it. Works with every client. A lost connection counts as a disconnect only after `timeout`. A paused application uses no CPU or GPU time, but online games lose their connection and downloads stop, also Steam's. Game Mode only, and it needs a delegated cgroup, as the packaged service has. |
+| `launch_curtain` | boolean, `false` | Let Nightjar [cover the stream](CLIENT_INTEGRATION.md#launch-curtain) with the game's cover until the game's window is in front. Game Mode only. Takes effect after a restart. |
 | `video` | table | Video transport settings below. |
 | `audio` | table | Audio transport settings below. |
 | `control` | table | Control transport and gamepad settings below. |

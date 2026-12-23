@@ -256,6 +256,7 @@ fn session_context(args: &Args, workload: &Workload, resolution: (u32, u32)) -> 
 		client_ip: Ipv4Addr::LOCALHOST.into(),
 		client_identity: None,
 		vrr_requested: args.vrr,
+		launch_curtain: false,
 		browser: None,
 	}
 }

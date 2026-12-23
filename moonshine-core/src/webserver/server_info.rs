@@ -55,7 +55,7 @@ impl Webserver {
 		}
 		info.0 += &frame_limiter_fields(&self.frame_limit);
 		info.0 += &virtual_display_fields(self.supported_codecs);
-		info.0 += &crate::extensions::serverinfo_fields();
+		info.0 += &crate::extensions::serverinfo_fields(self.launch_curtain);
 		info.add("SupportedDisplayMode", "");
 		info.add("PairStatus", u8::from(paired));
 		info.add("currentgame", session.as_ref().map_or(0, |s| s.application_id));

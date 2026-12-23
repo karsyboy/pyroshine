@@ -233,14 +233,21 @@ impl<B: SessionBackend> SessionCore<B> {
 	/// one (the RTSP protocol tests), as Game Mode before its application runs.
 	pub(crate) async fn offers(&self) -> SessionOffers {
 		let mut guard = self.lock().await;
+		let launch_curtain = guard
+			.authorization_tx
+			.as_ref()
+			.is_some_and(|authorization| authorization.borrow().launch_curtain());
 		let Some(live) = guard.live() else {
 			return SessionOffers {
 				game_mode: true,
 				pause: false,
+				launch_curtain: false,
 			};
 		};
+		let game_mode = live.record.context.application.mode.is_game();
 		SessionOffers {
-			game_mode: live.record.context.application.mode.is_game(),
+			game_mode,
+			launch_curtain: game_mode && launch_curtain,
 			pause: live.record.application_unit.is_some_and(crate::sandbox::pausable),
 		}
 	}

@@ -247,6 +247,7 @@ impl XwmHandler for MoonshineCompositor {
 				if focus.is_app_id_property(atom) {
 					self.refresh_x11_metadata(&window, |meta, new| meta.take_app(&new));
 					self.reevaluate_focus();
+					self.refresh_foreground_application();
 				} else if focus.is_overlay_property(atom) {
 					self.overlay_property_changed(&window, Some(atom));
 				}

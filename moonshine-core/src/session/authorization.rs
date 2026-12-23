@@ -61,6 +61,8 @@ pub struct StreamAuthorization {
 	/// The launch/resume request asked for VRR presentation
 	/// (`clientVrrRequested=1`). It belongs to this generation's client only.
 	vrr_requested: bool,
+	/// It asked how far the application's start is, and the host tells it.
+	launch_curtain: bool,
 	/// The browser this generation streams to, instead of a network client.
 	browser: Option<Arc<BrowserEndpoint>>,
 	/// What the client may send. Unlike the rest, it can change within the
@@ -87,6 +89,7 @@ impl StreamAuthorization {
 			control_connect_data: connect_data.max(1),
 			session_id_v1: false,
 			vrr_requested: false,
+			launch_curtain: false,
 			browser: None,
 			permissions: ClientPermissions::ALL,
 		})
@@ -123,6 +126,16 @@ impl StreamAuthorization {
 	/// and asked for presentation-driven capture.
 	pub(crate) fn vrr_requested(&self) -> bool {
 		self.vrr_requested
+	}
+
+	/// Tell this generation's client how far the application's start is.
+	pub(crate) fn with_launch_curtain(mut self, wanted: bool) -> Self {
+		self.launch_curtain = wanted;
+		self
+	}
+
+	pub(crate) fn launch_curtain(&self) -> bool {
+		self.launch_curtain
 	}
 
 	/// Monotonic launch/resume generation; never reused within a server process.
