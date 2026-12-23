@@ -61,6 +61,8 @@ pub(crate) struct InputHandler {
 	gamepad_tx: mpsc::Sender<GamepadCommand>,
 	/// What the client that owns the session may send.
 	permissions: ClientPermissions,
+	/// See [`Self::set_paused`].
+	paused: bool,
 }
 
 impl InputHandler {
@@ -130,6 +132,7 @@ impl InputHandler {
 			gamepad_tx,
 			keys: Default::default(),
 			permissions: ClientPermissions::ALL,
+			paused: false,
 		})
 	}
 
@@ -144,6 +147,16 @@ impl InputHandler {
 			|| (before.pointer && !permissions.pointer)
 			|| (before.controllers && !permissions.controllers);
 		if lost { self.reset().await } else { Ok(()) }
+	}
+
+	/// Drop input while the application is paused, after releasing what the
+	/// client holds. A paused application reads nothing: its connections would
+	/// fill up and break, and it would act on all of it at once when it resumes.
+	pub(super) async fn set_paused(&mut self, paused: bool) -> Result<(), InputStopped> {
+		if std::mem::replace(&mut self.paused, paused) == paused || !paused {
+			return Ok(());
+		}
+		self.reset().await
 	}
 
 	async fn handle_input(&mut self, event: InputEvent, feedback: &mpsc::Sender<FeedbackCommand>) {
@@ -337,6 +350,8 @@ impl InputHandler {
 			Ok(event) if !event.allowed(&self.permissions) => {
 				tracing::trace!("Dropping input the client may not send: {event:?}");
 			},
+			// Controllers may come while the application is paused; it finds them later.
+			Ok(event) if self.paused && !event.announces_controller() => {},
 			Ok(event) => self.handle_input(event, feedback).await,
 			Err(InputError::NoKey) => {},
 			Err(error) => tracing::warn!(%error, "Ignoring an input event"),

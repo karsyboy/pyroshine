@@ -51,7 +51,7 @@ pub(in crate::sandbox) use self::mounts::{MountPlan, bwrap_args};
 pub(in crate::sandbox) use self::process_io::{Priority, standard_io};
 use self::process_io::{describe_exit, dup_to_fixed, open_own_executable, pipe, read_child_pid, read_ready, write_all};
 use self::registry::{Resources, Running, registry, unregister};
-pub(crate) use self::registry::{init_pid, is_running, stop_named};
+pub(crate) use self::registry::{init_pid, is_running, pausable, pause, resume, stop_named};
 
 /// How much longer than the init's own budget (the stop timeout) Pyroshine waits for the sandbox
 /// to stop, before it sends SIGKILL to the init.
@@ -213,6 +213,7 @@ impl SandboxedApplication {
 		let (done_tx, done) = tokio::sync::watch::channel(None);
 		let owner = Arc::new(Running {
 			init_pid: AtomicU32::new(0),
+			freezer: Default::default(),
 			stop,
 			done,
 		});
@@ -362,7 +363,7 @@ fn exit_outcome(status: std::io::Result<std::process::ExitStatus>) -> ExitOutcom
 
 async fn finish_lifecycle(
 	mut process: SandboxProcess,
-	owner: &Running,
+	owner: &Arc<Running>,
 	host: &HostCommands,
 	completed: &[PrepCommand],
 	post: &[Vec<String>],
@@ -370,9 +371,13 @@ async fn finish_lifecycle(
 	stop_wait: Duration,
 ) -> Result<(), StopError> {
 	let stopped = if let Some(init) = process.init.take() {
-		tokio::task::spawn_blocking(move || stop_init(&init, stop_wait))
-			.await
-			.unwrap_or(false)
+		let owner = owner.clone();
+		tokio::task::spawn_blocking(move || {
+			owner.freezer.retire();
+			stop_init(&init, stop_wait)
+		})
+		.await
+		.unwrap_or(false)
 	} else {
 		// No pidfd means the init was never released to start the application.
 		true
@@ -524,6 +529,7 @@ async fn start_sandbox(
 		.filter(|dir| dir.is_absolute() && dir.is_dir())
 		.ok_or_else(|| LaunchError::Setup("No usable service runtime directory".into()))?;
 	let user_manager = prepare_user_manager(spec, &runtime_dir).map(|(cgroup, manager)| {
+		owner.freezer.attach(cgroup.path().into());
 		process.resources.cgroup = Some(cgroup);
 		manager
 	});

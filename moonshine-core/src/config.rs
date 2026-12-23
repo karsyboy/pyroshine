@@ -141,6 +141,10 @@ impl Config {
 			return Err("desktop.disconnect_grace_secs must be between 0 and 86400".into());
 		}
 
+		if self.stream.pause_after_disconnect_secs > 86400 {
+			return Err("stream.pause_after_disconnect_secs must be between 0 and 86400".into());
+		}
+
 		self.address
 			.parse::<std::net::IpAddr>()
 			.map_err(|error| format!("address '{}' is not an IP address: {error}", self.address))?;
@@ -594,6 +598,10 @@ touchpad_options_switch = "l3_r3"
 			("[stream]\nwan_encryption_mode = 3", "stream.wan_encryption_mode"),
 			("[stream]\ntimeout = 86401", "stream.timeout"),
 			("[stream]\ntimeout = 9223372036854775807", "stream.timeout"),
+			(
+				"[stream]\npause_after_disconnect_secs = 86401",
+				"stream.pause_after_disconnect_secs",
+			),
 			("[library]\npoll_interval_secs = 0", "library.poll_interval_secs"),
 			("[library]\npoll_interval_secs = 86401", "library.poll_interval_secs"),
 			("[stream]\nport = 0", "stream.port"),

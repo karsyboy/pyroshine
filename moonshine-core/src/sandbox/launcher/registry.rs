@@ -1,6 +1,7 @@
 //! The sandboxes that run, by name, so that any of them can be found and stopped.
 
 use crate::sandbox::devices::DeviceTask;
+use crate::sandbox::freezer::{FreezeError, Freezer};
 use crate::sandbox::uinput_proxy::UinputProxy;
 use crate::sandbox::user_manager::SandboxCgroup;
 use std::collections::HashMap;
@@ -13,6 +14,7 @@ use super::{KILL_WAIT, STOP_DEADLINE, StopError};
 /// One owner is registered before any host command runs. It is not replaced until cleanup succeeds.
 pub(super) struct Running {
 	pub(super) init_pid: AtomicU32,
+	pub(super) freezer: Freezer,
 	pub(super) stop: tokio::sync::watch::Sender<bool>,
 	pub(super) done: tokio::sync::watch::Receiver<Option<Result<(), StopError>>>,
 }
@@ -101,6 +103,30 @@ pub(crate) fn init_pid(name: &str) -> Option<u32> {
 		.and_then(|running| running.get(name))
 		.map(|running| running.init_pid.load(Ordering::Acquire))
 		.filter(|pid| *pid != 0)
+}
+
+fn find(name: &str) -> Result<Arc<Running>, FreezeError> {
+	registry()
+		.as_ref()
+		.and_then(|running| running.get(name))
+		.cloned()
+		.ok_or(FreezeError::Unavailable)
+}
+
+/// Whether [`pause`] can work. Blocks briefly.
+pub(crate) fn pausable(name: &str) -> bool {
+	find(name).is_ok_and(|running| running.freezer.available())
+}
+
+/// Pause every process of the sandbox; returns how many. Blocks for up to two
+/// seconds.
+pub(crate) fn pause(name: &str) -> Result<usize, FreezeError> {
+	find(name)?.freezer.freeze()
+}
+
+/// Let the processes of a paused sandbox run. Blocks.
+pub(crate) fn resume(name: &str) -> Result<(), FreezeError> {
+	find(name)?.freezer.thaw()
 }
 
 pub(super) fn unregister(name: &str, running: &Arc<Running>) {

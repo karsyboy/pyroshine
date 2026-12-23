@@ -11,10 +11,12 @@ use super::failure::{SessionFailure, StopCauseSlot};
 use super::inhibit::SleepInhibitor;
 use super::lifecycle::StartLatch;
 use super::manager::{ResumePlan, SessionBackend, SessionManagerConfig, SessionShutdownReason, StartRequest};
+use super::pause::GamePause;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::stream::audio::AudioSource;
 use crate::session::stream::audio::AudioStream;
 use crate::session::stream::audio::AudioStreamContext;
+use crate::session::stream::control::ClientControls;
 use crate::session::stream::control::ControlStream;
 use crate::session::stream::control::ControlStreamContext;
 use crate::session::stream::video::FrameStats;
@@ -24,6 +26,7 @@ use crate::session::stream::video::VideoStreamContext;
 use crate::session::stream::video::VideoStreamHandle;
 use crate::session::stream::video::VideoStreamIo;
 use async_shutdown::ShutdownManager;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -277,12 +280,22 @@ impl InitializedSession {
 		let seat_input = context.application.mode.is_game().then(|| endpoints.input.clone());
 		let mut control = config.control.clone();
 		context.application.apply_gamepad_settings(&mut control.gamepad);
+		// Desktop Mode launches nothing that could be paused.
+		let pause = context
+			.application
+			.mode
+			.is_game()
+			.then(|| Arc::new(GamePause::new(application_unit_name())));
 		let control_stream = ControlStream::new(
 			control,
 			config.address.clone(),
 			endpoints.input,
-			endpoints.phase_lock,
-			endpoints.cursor,
+			ClientControls {
+				phase_lock: endpoints.phase_lock,
+				cursor: endpoints.cursor,
+				pause,
+				pause_after_disconnect: config.pause_after_disconnect,
+			},
 			device_tag,
 			stop.clone(),
 		)

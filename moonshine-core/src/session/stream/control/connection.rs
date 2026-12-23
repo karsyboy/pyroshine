@@ -14,13 +14,14 @@ use crate::session::error::StreamError;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::keys::ActiveKeys;
 use crate::session::manager::SessionShutdownReason;
+use crate::session::pause::{GamePause, Paused};
 use crate::session::status::ClientPresence;
 use crate::session::stream::audio::AudioStartHandle;
 use crate::session::stream::control::input::InputStopped;
 use crate::session::stream::video::VideoStreamHandle;
 use async_shutdown::ShutdownManager;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio_enet::{Event, Host, Packet, PacketMode, PeerId, PeerState};
@@ -30,6 +31,7 @@ use super::browser::BrowserControl;
 use super::cipher::ControlCipher;
 use super::cursor::{ClientPointer, CursorRequest, Delivery};
 use super::overlay::{ClientReports, ClockProbe, Message};
+use super::pause::{Operation, PauseRequest, state_message};
 use super::presence::publish_presence;
 use super::protocol::{ControlMessage, build_hdr_mode_payload, build_termination_payload};
 
@@ -90,6 +92,8 @@ struct ControlLoop {
 	cursor: Option<CursorEndpoint>,
 	/// The pointer as the client draws it, while it does.
 	client_pointer: Option<ClientPointer>,
+	/// Pauses the application; `None` when the session launched none.
+	pause: Option<PauseControl>,
 	/// Numbers every pointer position of the stream.
 	pointer_sequence: u32,
 	audio_triggered: bool,
@@ -132,6 +136,8 @@ pub(super) struct ClientMedia {
 	pub hdr_metadata: watch::Receiver<HdrModeState>,
 	pub phase_lock: Option<calloop::channel::Sender<PhaseLockUpdate>>,
 	pub cursor: Option<CursorEndpoint>,
+	pub pause: Option<Arc<GamePause>>,
+	pub pause_after_disconnect: Option<Duration>,
 }
 
 pub(super) async fn run_control_loop(
@@ -171,6 +177,9 @@ pub(super) async fn run_control_loop(
 		phase_lock: media.phase_lock,
 		cursor: media.cursor,
 		client_pointer: None,
+		pause: media
+			.pause
+			.map(|game| PauseControl::new(game, media.pause_after_disconnect)),
 		pointer_sequence: 0,
 		audio_triggered: false,
 		feedback_tx,
@@ -195,6 +204,71 @@ fn current_owner(
 ) -> (AuthorizationGeneration, Option<Arc<BrowserEndpoint>>) {
 	let authorization = authorization_rx.borrow_and_update();
 	(authorization.generation(), authorization.browser().cloned())
+}
+
+/// The application's pause as this loop follows it.
+struct PauseControl {
+	game: Arc<GamePause>,
+	state: watch::Receiver<Option<Paused>>,
+	/// Answers to the client's requests. Replaced with each client.
+	answers: (mpsc::Sender<Message>, mpsc::Receiver<Message>),
+	/// What the client was last told, once it asked.
+	reported: Option<Paused>,
+	asked: bool,
+	/// How long an application without a stream keeps running, if limited.
+	patience: Option<Duration>,
+	/// When it is paused; `None` while a client streams it.
+	due: Option<Instant>,
+}
+
+impl PauseControl {
+	fn new(game: Arc<GamePause>, patience: Option<Duration>) -> Self {
+		Self {
+			state: game.subscribe(),
+			game,
+			answers: mpsc::channel(4),
+			reported: None,
+			asked: false,
+			patience,
+			due: None,
+		}
+	}
+
+	/// Pause the application, whose client did not come back.
+	fn pause_abandoned(&mut self) {
+		self.due = None;
+		let game = self.game.clone();
+		tokio::spawn(async move {
+			match game.pause().await {
+				Ok(_) => tracing::info!("No client came back; the application stays paused until the next stream"),
+				Err(error) => tracing::warn!(%error, "Cannot pause the application after its client left"),
+			}
+		});
+	}
+}
+
+/// The application was paused or resumed, or an attempt to do so ended (with
+/// its answer). Pauses the application when its client stayed away.
+async fn pause_changed(pause: &mut Option<PauseControl>) -> Option<Message> {
+	let Some(pause) = pause else {
+		return std::future::pending().await;
+	};
+	let due = pause.due;
+	let abandoned = async {
+		match due {
+			Some(due) => tokio::time::sleep_until(due.into()).await,
+			None => std::future::pending().await,
+		}
+	};
+	tokio::select! {
+		// The sender lives in `pause.game`.
+		_ = pause.state.changed() => None,
+		answer = pause.answers.1.recv() => answer,
+		() = abandoned => {
+			pause.pause_abandoned();
+			None
+		},
+	}
 }
 
 /// The backend reported a new pointer. Never ends without one that reports.
@@ -291,10 +365,10 @@ impl ControlLoop {
 		// incoming UDP connections still wake `recv_from`.
 		let timeout = Duration::from_millis(if attached { 100 } else { 250 });
 		let timeout = self.input.touchpad_deadline().map_or(timeout, |deadline| {
-			timeout.min(deadline.saturating_duration_since(std::time::Instant::now()))
+			timeout.min(deadline.saturating_duration_since(Instant::now()))
 		});
 		let timeout = self.reports.due_at().map_or(timeout, |due| {
-			timeout.min(due.saturating_duration_since(std::time::Instant::now()))
+			timeout.min(due.saturating_duration_since(Instant::now()))
 		});
 		tokio::select! {
 			biased;
@@ -320,6 +394,10 @@ impl ControlLoop {
 			},
 			() = pointer_changed(&mut self.cursor), if self.client_pointer.is_some() => {
 				self.send_pointer().await;
+				Ok(Wake::Served)
+			},
+			answer = pause_changed(&mut self.pause) => {
+				self.follow_pause(answer).await?;
 				Ok(Wake::Served)
 			},
 			event = self.host.service(timeout) => Ok(Wake::Enet(event?)),
@@ -358,9 +436,7 @@ impl ControlLoop {
 		// authenticated it, and there is no network peer to wait for.
 		self.browser = endpoint.and_then(BrowserControl::adopt);
 		let stale_peers = self.peers.begin_generation(generation);
-		self.reports = ClientReports::default();
-		self.stop_client_pointer();
-		(self.feedback_tx, self.feedback_rx) = feedback_channel();
+		self.forget_client().await?;
 		if had_owner {
 			self.input.reset().await?;
 		}
@@ -379,6 +455,23 @@ impl ControlLoop {
 		Ok(())
 	}
 
+	/// Drop everything the client asked for or is still to be sent.
+	async fn forget_client(&mut self) -> Result<(), ControlEnded> {
+		(self.feedback_tx, self.feedback_rx) = feedback_channel();
+		self.reports = ClientReports::default();
+		self.stop_client_pointer();
+		if let Some(pause) = &mut self.pause {
+			pause.asked = false;
+			pause.answers = mpsc::channel(4);
+			// Until a stream starts: a client that only connects may still fail.
+			pause.due = pause.patience.map(|patience| Instant::now() + patience);
+			// Its attempt to pause may still fail, with nobody left to hear it.
+			let paused = pause.game.state().is_some();
+			self.input.set_paused(paused).await?;
+		}
+		Ok(())
+	}
+
 	/// Detach the session from its retired client: release the input it
 	/// holds, drop feedback queued for it and stop high-bitrate traffic to its UDP
 	/// endpoints. The application, compositor and stream workers are retained;
@@ -390,9 +483,7 @@ impl ControlLoop {
 	/// never detach its replacement. An error means a session subsystem is gone
 	/// and is fatal.
 	async fn detach_client(&mut self) -> Result<(), ControlEnded> {
-		(self.feedback_tx, self.feedback_rx) = feedback_channel();
-		self.reports = ClientReports::default();
-		self.stop_client_pointer();
+		self.forget_client().await?;
 		// The next client starts from the host's own timing.
 		self.send_phase_lock(PhaseLockUpdate::Release);
 		self.input.reset().await?;
@@ -426,6 +517,41 @@ impl ControlLoop {
 			},
 			CursorRequest::Stop => self.stop_client_pointer(),
 		}
+	}
+
+	/// Carry out a pause or resume off this loop, which keeps the connection
+	/// alive meanwhile. `follow_pause` sends the answer.
+	async fn follow_pause_request(&mut self, request: PauseRequest) {
+		let Some(pause) = &self.pause else {
+			return;
+		};
+		// Before the application stops reading; `follow_pause` undoes it if the
+		// pause fails.
+		if request.operation == Operation::Pause && self.input.set_paused(true).await.is_err() {
+			return;
+		}
+		let (game, answers) = (pause.game.clone(), pause.answers.0.clone());
+		tokio::spawn(async move {
+			let _ = answers.send(request.carry_out(&game).await).await;
+		});
+	}
+
+	/// The application was paused or resumed, or an attempt ended with `answer`
+	/// for the client.
+	async fn follow_pause(&mut self, answer: Option<Message>) -> Result<(), ControlEnded> {
+		let Some(pause) = &mut self.pause else {
+			return Ok(());
+		};
+		let paused = *pause.state.borrow_and_update();
+		self.input.set_paused(paused.is_some()).await?;
+		let changed = std::mem::replace(&mut pause.reported, paused) != paused;
+		// A client that never asked does not know the message.
+		let message = answer.or_else(|| (changed && pause.asked).then(|| state_message(0, paused)));
+		if let Some(message) = message {
+			self.send_to_client(&message.as_packet(), "pause state");
+			let _ = self.host.flush().await;
+		}
+		Ok(())
 	}
 
 	/// Frames show the pointer again.
@@ -508,7 +634,7 @@ impl ControlLoop {
 	}
 
 	async fn send_due_reports(&mut self) {
-		let now = std::time::Instant::now();
+		let now = Instant::now();
 		if self.reports.due_at().is_some_and(|due| due <= now) {
 			let messages = self.reports.due(self.video.telemetry(), now);
 			self.send_overlay(messages).await;
@@ -537,6 +663,17 @@ impl ControlLoop {
 	}
 
 	fn start_streams(&mut self) {
+		// Whoever starts a stream wants to play. Also ends a pause that the last
+		// client asked for and that is still under way.
+		if let Some(pause) = &mut self.pause {
+			pause.due = None;
+			let game = pause.game.clone();
+			tokio::spawn(async move {
+				if let Err(error) = game.resume().await {
+					tracing::error!(%error, "Cannot resume the paused application for a new stream");
+				}
+			});
+		}
 		self.video.trigger();
 		if !self.audio_triggered {
 			self.audio.trigger();
@@ -602,7 +739,7 @@ impl ControlLoop {
 
 	/// Authenticate and dispatch a packet; true when it started the streams.
 	async fn handle_packet(&mut self, peer_id: PeerId, data: &[u8]) -> bool {
-		let received = std::time::Instant::now();
+		let received = Instant::now();
 		self.cipher.sync(&self.keys_rx.borrow());
 		let decrypted = match self.peers.authenticate_with(peer_id, data, &mut self.cipher) {
 			Ok(decrypted) => decrypted,
@@ -643,7 +780,7 @@ impl ControlLoop {
 				return true;
 			},
 			ControlMessage::Ping => {
-				self.peers.keep_alive(peer_id, std::time::Instant::now());
+				self.peers.keep_alive(peer_id, Instant::now());
 				if let Some(peer) = self.host.peer(peer_id) {
 					self.video.counters().record_rtt(peer.round_trip_time());
 				}
@@ -670,6 +807,13 @@ impl ControlLoop {
 				tracing::debug!(?request, "The client asks for the pointer");
 				self.follow_cursor_request(request).await;
 			},
+			ControlMessage::PauseRequest(Some(request)) => {
+				tracing::debug!(?request, "The client's request about pausing the game");
+				if let Some(pause) = &mut self.pause {
+					pause.asked = true;
+				}
+				self.follow_pause_request(request).await;
+			},
 			ControlMessage::ClockProbe(Some(probe)) => self.answer_clock_probe(probe, received).await,
 			ControlMessage::ReportRequest(Some(request)) => {
 				tracing::debug!(?request, "The client's statistics overlay asks for reports");
@@ -691,7 +835,7 @@ impl ControlLoop {
 	/// arrived is credited before its sender can be expired. A detached session
 	/// has no deadline, so this never repeats against an absent peer.
 	async fn expire_silent_peer(&mut self) -> Result<(), ControlEnded> {
-		let Some(peer_id) = self.peers.take_expired(std::time::Instant::now()) else {
+		let Some(peer_id) = self.peers.take_expired(Instant::now()) else {
 			return Ok(());
 		};
 		tracing::info!(

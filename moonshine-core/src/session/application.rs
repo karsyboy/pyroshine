@@ -688,6 +688,65 @@ mod tests {
 			stop_application_unit(&unit).await.unwrap();
 		}
 
+		/// A pause stops every process of the application, a resume lets them go on, and an
+		/// application that is stopped while paused still gets to exit by itself.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+		#[ignore = "needs bubblewrap: MOONSHINE_TEST_SANDBOX=1"]
+		async fn a_paused_application_stands_still_and_exits_cleanly() {
+			use crate::session::pause::GamePause;
+			require_sandbox();
+			let directory = tempfile::tempdir().unwrap();
+			let script = "trap 'echo saved > saved; exit 0' TERM
+				(while :; do echo >> child; sleep 0.02; done) &
+				while :; do echo >> main; sleep 0.02; done";
+			let mut config = shell("Game", script, 0);
+			config.working_directory = Some(directory.path().to_path_buf());
+			let (launched, unit, _, _) = launch("pause", config).await;
+			let application = launched.unwrap();
+			let progress = || {
+				["main", "child"]
+					.map(|file| std::fs::metadata(directory.path().join(file)).map_or(0, |file| file.len()))
+			};
+			let moves = || async {
+				let before = progress();
+				tokio::time::sleep(Duration::from_millis(300)).await;
+				let after = progress();
+				[after[0] > before[0], after[1] > before[1]]
+			};
+			assert!(
+				crate::sandbox::pausable(&unit),
+				"the sandbox has no cgroup: is this service delegated?"
+			);
+			assert_eq!(moves().await, [true; 2]);
+
+			let game = GamePause::new(&unit);
+			let started = std::time::Instant::now();
+			let paused = game.pause().await.unwrap();
+			eprintln!("paused {} processes in {:?}", paused.processes, started.elapsed());
+			assert!(paused.processes >= 3, "{paused:?}");
+			assert_eq!(moves().await, [false; 2]);
+			assert_eq!(game.pause().await.unwrap(), paused, "a second pause changes nothing");
+			game.resume().await.unwrap();
+			assert_eq!(moves().await, [true; 2]);
+
+			game.pause().await.unwrap();
+			drop(application);
+			let started = std::time::Instant::now();
+			stop_application_unit(&unit)
+				.await
+				.expect("the stop establishes termination");
+			eprintln!("stopped in {:?}", started.elapsed());
+			assert!(
+				started.elapsed() < Duration::from_secs(3),
+				"it was not killed after a timeout"
+			);
+			assert_eq!(
+				std::fs::read_to_string(directory.path().join("saved")).unwrap(),
+				"saved\n"
+			);
+			assert!(!crate::sandbox::pausable(&unit));
+		}
+
 		/// The application, and its pre and post commands, start in the configured working
 		/// directory.
 		#[tokio::test(flavor = "multi_thread", worker_threads = 2)]

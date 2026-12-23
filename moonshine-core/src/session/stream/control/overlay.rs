@@ -78,7 +78,7 @@ impl ClockProbe {
 }
 
 /// A message for the client.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Message {
 	pub(super) message_type: u16,
 	pub(super) body: Vec<u8>,

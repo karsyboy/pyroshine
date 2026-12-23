@@ -1632,6 +1632,7 @@ async fn serverinfo_advertises_client_feature_versions() {
 	assert_eq!(xml_value(&body, "ControllerIdentityVersion"), "1");
 	// Version 3 lets its automatic mouse mode follow the application's pointer.
 	assert_eq!(xml_value(&body, "CursorShapeVersion"), "3");
+	assert_eq!(xml_value(&body, "QuickSuspendVersion"), "1");
 	// And asks for these in its statistics overlay.
 	assert_eq!(xml_value(&body, "HardwareMetricsVersion"), "1");
 	assert_eq!(xml_value(&body, "PipelineRatesVersion"), "1");

@@ -39,16 +39,19 @@ impl Rng {
 	}
 }
 
-const KNOWN_TYPES: [u16; 21] = [
+const KNOWN_TYPES: [u16; 22] = [
 	0x0001, 0x0109, 0x010b, 0x010e, 0x0200, 0x0201, 0x0204, 0x0206, 0x0302, 0x0301, 0x0307, 0x5500, 0x5501, 0x5502,
-	0x5503, 0x5530, 0x5510, 0x5536, 0x5537, 0x553d, 0x5540,
+	0x5503, 0x5530, 0x5510, 0x5536, 0x5537, 0x553d, 0x5540, 0x554b,
 ];
 
 /// A client may wait for the answer to a message that DESCRIBE lists, so
 /// nothing is listed that the control stream does not know.
 #[test]
 fn every_advertised_control_message_is_handled() {
-	let everything = crate::extensions::SessionOffers { game_mode: true };
+	let everything = crate::extensions::SessionOffers {
+		game_mode: true,
+		pause: true,
+	};
 	let advertised = crate::extensions::control_messages(everything);
 	assert!(!advertised.is_empty());
 	for id in advertised {
@@ -77,6 +80,7 @@ fn fixtures() -> Vec<Vec<u8>> {
 		plaintext_control(0x5537, &[1; 16]),
 		plaintext_control(0x553d, &[1, 1, 0xe8, 0x03]),
 		plaintext_control(0x5540, &[2, 1, 96, 0, 3]),
+		plaintext_control(0x554b, &[1, 1, 0, 0, 7, 0, 0, 0, 2]),
 		input_data(&key_down),
 		encode_client_control(&KEY, 9, &input_data(&key_down)),
 	]
@@ -340,6 +344,7 @@ mod enet {
 	use super::*;
 	use crate::session::authorization::StreamAuthorization;
 	use crate::session::keys::KeyLedger;
+	use crate::session::pause::GamePause;
 	use crate::session::stream::video::transport::VideoPacketMessage;
 	use crate::session::{RemoteInputKey, RemoteInputKeyId, SessionKeyData};
 
@@ -504,6 +509,7 @@ mod enet {
 		/// Whether the client draws the pointer, as told to the compositor.
 		separations: calloop::channel::Channel<bool>,
 		cursor_tx: watch::Sender<Option<CursorView>>,
+		pause: Arc<GamePause>,
 		/// Display phase lock updates forwarded to the capture clock.
 		phase_lock: Arc<Mutex<Vec<PhaseLockUpdate>>>,
 	}
@@ -516,6 +522,10 @@ mod enet {
 		/// `video_alive: false` drops the video packet worker, so pausing video
 		/// fails as it does when that subsystem has died.
 		fn start_with(stream_timeout: u64, video_alive: bool) -> Self {
+			Self::start_pausing(stream_timeout, video_alive, None)
+		}
+
+		fn start_pausing(stream_timeout: u64, video_alive: bool, pause_after_disconnect: Option<Duration>) -> Self {
 			let mut authorization =
 				StreamAuthorization::new(AuthorizationGeneration::new(1), CLIENT_IP.into()).unwrap();
 			authorization.require_session_id();
@@ -574,6 +584,7 @@ mod enet {
 					}
 				}
 			});
+			let pause = Arc::new(GamePause::for_test());
 			let (separate, separations) = calloop::channel::channel();
 			let (cursor_tx, view) = watch::channel(None);
 			let input_handler = InputHandler::new(input_tx, stop.clone(), Default::default(), None).unwrap();
@@ -603,8 +614,12 @@ mod enet {
 				stop: stop.clone(),
 				input_handler,
 				host,
-				phase_lock: Some(phase_lock_tx),
-				cursor: Some(CursorEndpoint { separate, view }),
+				controls: ClientControls {
+					phase_lock: Some(phase_lock_tx),
+					cursor: Some(CursorEndpoint { separate, view }),
+					pause: Some(pause.clone()),
+					pause_after_disconnect,
+				},
 			}
 			.start(
 				Duration::from_secs(stream_timeout),
@@ -633,6 +648,7 @@ mod enet {
 				video: video_handle,
 				separations,
 				cursor_tx,
+				pause,
 				phase_lock,
 			}
 		}
@@ -709,6 +725,96 @@ mod enet {
 			})
 			.expect("control port released");
 		}
+	}
+
+	/// The client pauses the game: it hears so, nothing it does reaches the
+	/// paused game, what it held is released before, and playing goes on after a
+	/// resume or for the next stream.
+	#[tokio::test]
+	async fn a_paused_game_gets_no_input_and_runs_for_the_next_stream() {
+		let request = |id: u8, operation: u8| plaintext_control(0x554b, &[1, 1, 0, 0, id, 0, 0, 0, operation]);
+		// The request id and the state of each report.
+		let states = |client: &Client, key: &[u8]| -> Vec<(u8, u8)> {
+			client
+				.feedback(key)
+				.iter()
+				.filter(|message| message.starts_with(&0x554b_u16.to_le_bytes()))
+				.map(|message| (message[8], message[12]))
+				.collect()
+		};
+		let mut server = Server::start(60);
+		let mut client = server.connect().await;
+		client.send(&KEY, &start_b()).await;
+		client.send(&KEY, &request(1, 1)).await;
+		assert_eq!(states(&client, &KEY), [(1, 1)], "it runs");
+		client.send(&KEY, &key_down_a()).await;
+		assert_eq!(server.presses(), 1);
+
+		client.send(&KEY, &request(2, 2)).await;
+		client.pump(Duration::from_millis(50)).await;
+		assert!(states(&client, &KEY).contains(&(2, 2)), "{:?}", states(&client, &KEY));
+		assert_eq!(server.resets(), [vec![30]], "the held key is released first");
+		client.send(&KEY, &key_down_a()).await;
+		assert_eq!(server.presses(), 0, "the paused game gets nothing");
+		assert!(server.pause.state().is_some());
+
+		client.send(&KEY, &request(3, 3)).await;
+		client.pump(Duration::from_millis(50)).await;
+		assert!(states(&client, &KEY).contains(&(3, 1)));
+		client.send(&KEY, &key_down_a()).await;
+		assert_eq!(server.presses(), 1, "it plays on");
+
+		// Paused when the client leaves, and running for the next one.
+		client.send(&KEY, &request(4, 2)).await;
+		client.disconnect().await;
+		assert!(server.pause.state().is_some(), "a pause outlasts its client");
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
+		let mut next = server.connect().await;
+		next.send(&NEW_KEY, &start_b()).await;
+		next.pump(Duration::from_millis(50)).await;
+		assert_eq!(server.pause.state(), None);
+		next.send(&NEW_KEY, &key_down_a()).await;
+		assert_eq!(server.presses(), 1);
+		assert!(states(&next, &NEW_KEY).is_empty(), "it never asked");
+		server.cancel().await;
+	}
+
+	/// With `pause_after_disconnect_secs`, a game whose client stays away is
+	/// paused, once it was away long enough and not while it streams.
+	#[tokio::test]
+	async fn an_abandoned_game_is_paused_until_the_next_stream() {
+		let patience = Duration::from_millis(400);
+		let mut server = Server::start_pausing(60, true, Some(patience));
+		let mut client = server.connect().await;
+		client.send(&KEY, &start_b()).await;
+		client.pump(patience * 2).await;
+		assert_eq!(server.pause.state(), None, "it is being played");
+
+		// Back in time.
+		client.disconnect().await;
+		assert_eq!(server.pause.state(), None, "a short interruption pauses nothing");
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
+		let mut client = server.connect().await;
+		client.send(&NEW_KEY, &start_b()).await;
+		client.pump(patience * 2).await;
+		assert_eq!(server.pause.state(), None, "the new stream ended the wait");
+
+		client.disconnect().await;
+		tokio::time::sleep(patience * 2).await;
+		assert!(server.pause.state().is_some(), "nobody came back");
+
+		// A client that resumes but starts no stream does not count.
+		const THIRD_KEY: [u8; 16] = [9; 16];
+		server.resume(AuthorizationGeneration::new(3), THIRD_KEY);
+		tokio::time::sleep(patience * 2).await;
+		assert!(server.pause.state().is_some());
+		let mut client = server.connect().await;
+		client.send(&THIRD_KEY, &start_b()).await;
+		client.pump(patience * 2).await;
+		assert_eq!(server.pause.state(), None);
+		client.send(&THIRD_KEY, &key_down_a()).await;
+		assert_eq!(server.presses(), 1);
+		server.cancel().await;
 	}
 
 	/// A client draws the pointer from its request until it stops or leaves; the
