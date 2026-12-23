@@ -62,7 +62,7 @@ The implementation is under `moonshine-core/src/session/`:
 | Wayland and X11 protocol handlers, applying focus | `compositor/handlers.rs`, `compositor/handlers/` |
 | Capture eligibility | `compositor/capture.rs` |
 | Admission and the frame contract shared by every backend | `capture/{admission,frame}.rs` |
-| Cursor | `compositor/cursor.rs` |
+| Cursor | `compositor/cursor.rs`; for a client that draws it, `compositor/client_cursor.rs` |
 | Focus selection, the selected windows and Steam classification | `compositor/{focus,focus_windows,x11_focus}.rs`, `compositor/x11_focus/` |
 | Input injection | `compositor/input.rs` |
 | Native color protocols and draws | `compositor/{color_management,color_render}.rs`, `compositor/color_management/` |
@@ -160,6 +160,21 @@ diagnostics. Buffer dimensions, lifetime, crop, scale, rotation, position, and t
 existing DMA-BUF checks still apply. Eligibility performs no X11 queries and
 allocates no window list. Current color management passes through pixel data and
 metadata; no new color conversion or SDR intermediate is introduced.
+
+### Cursor drawn by the client
+
+While a client draws the cursor (`separate_cursor`), no frame shows it: moving it
+or changing its image neither marks the scene dirty nor prevents direct export.
+`report_cursor` runs after every event loop dispatch and publishes the whole
+state (`capture::cursor::CursorView`) through a watch channel, so the control
+stream always sends the newest one. What the client is told is in
+[client integration](CLIENT_INTEGRATION.md#pointer-drawn-by-the-client).
+
+The cursor's surface gets frame callbacks on every refresh tick, whoever draws
+it. XWayland holds a new image back until the callback of the previous one.
+
+`with_pointer_constraint` holds the surface's state lock. Read anything else of
+that surface before it; doing so inside blocks the compositor for good.
 
 ### Late composition (cursor and Steam notifications)
 

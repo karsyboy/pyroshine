@@ -7,6 +7,7 @@ use crate::session::SessionKeysReceiver;
 use crate::session::browser::BrowserCommand;
 use crate::session::browser::BrowserEndpoint;
 use crate::session::browser::BrowserEvent;
+use crate::session::capture::cursor::CursorEndpoint;
 use crate::session::capture::frame::{Hdr10Metadata, HdrModeState};
 use crate::session::capture::phase_lock::{PhaseLockMessage, PhaseLockUpdate};
 use crate::session::error::StreamError;
@@ -27,6 +28,7 @@ use tokio_enet::{Event, Host, Packet, PacketMode, PeerId, PeerState};
 use super::ControlStreamContext;
 use super::browser::BrowserControl;
 use super::cipher::ControlCipher;
+use super::cursor::{ClientPointer, CursorRequest, Delivery};
 use super::overlay::{ClientReports, ClockProbe, Message};
 use super::presence::publish_presence;
 use super::protocol::{ControlMessage, build_hdr_mode_payload, build_termination_payload};
@@ -84,6 +86,12 @@ struct ControlLoop {
 	/// The capture clock's display phase lock; `None` when the backend does
 	/// not own its clock.
 	phase_lock: Option<calloop::channel::Sender<PhaseLockUpdate>>,
+	/// The backend's pointer; `None` when its frames always show it.
+	cursor: Option<CursorEndpoint>,
+	/// The pointer as the client draws it, while it does.
+	client_pointer: Option<ClientPointer>,
+	/// Numbers every pointer position of the stream.
+	pointer_sequence: u32,
 	audio_triggered: bool,
 	/// Feedback for the client. Replaced with each client, so none reaches the
 	/// next one.
@@ -123,6 +131,7 @@ pub(super) struct ClientMedia {
 	pub audio: AudioStartHandle,
 	pub hdr_metadata: watch::Receiver<HdrModeState>,
 	pub phase_lock: Option<calloop::channel::Sender<PhaseLockUpdate>>,
+	pub cursor: Option<CursorEndpoint>,
 }
 
 pub(super) async fn run_control_loop(
@@ -160,6 +169,9 @@ pub(super) async fn run_control_loop(
 		video: media.video,
 		audio: media.audio,
 		phase_lock: media.phase_lock,
+		cursor: media.cursor,
+		client_pointer: None,
+		pointer_sequence: 0,
 		audio_triggered: false,
 		feedback_tx,
 		feedback_rx,
@@ -183,6 +195,16 @@ fn current_owner(
 ) -> (AuthorizationGeneration, Option<Arc<BrowserEndpoint>>) {
 	let authorization = authorization_rx.borrow_and_update();
 	(authorization.generation(), authorization.browser().cloned())
+}
+
+/// The backend reported a new pointer. Never ends without one that reports.
+async fn pointer_changed(cursor: &mut Option<CursorEndpoint>) {
+	if let Some(cursor) = cursor
+		&& cursor.view.changed().await.is_ok()
+	{
+		return;
+	}
+	std::future::pending().await
 }
 
 impl ControlLoop {
@@ -296,6 +318,10 @@ impl ControlLoop {
 				self.send_hdr_state("metadata update").await;
 				Ok(Wake::Served)
 			},
+			() = pointer_changed(&mut self.cursor), if self.client_pointer.is_some() => {
+				self.send_pointer().await;
+				Ok(Wake::Served)
+			},
 			event = self.host.service(timeout) => Ok(Wake::Enet(event?)),
 		}
 	}
@@ -333,6 +359,7 @@ impl ControlLoop {
 		self.browser = endpoint.and_then(BrowserControl::adopt);
 		let stale_peers = self.peers.begin_generation(generation);
 		self.reports = ClientReports::default();
+		self.stop_client_pointer();
 		(self.feedback_tx, self.feedback_rx) = feedback_channel();
 		if had_owner {
 			self.input.reset().await?;
@@ -365,6 +392,7 @@ impl ControlLoop {
 	async fn detach_client(&mut self) -> Result<(), ControlEnded> {
 		(self.feedback_tx, self.feedback_rx) = feedback_channel();
 		self.reports = ClientReports::default();
+		self.stop_client_pointer();
 		// The next client starts from the host's own timing.
 		self.send_phase_lock(PhaseLockUpdate::Release);
 		self.input.reset().await?;
@@ -378,6 +406,54 @@ impl ControlLoop {
 	fn send_phase_lock(&self, update: PhaseLockUpdate) {
 		if let Some(phase_lock) = &self.phase_lock {
 			let _ = phase_lock.send(update);
+		}
+	}
+
+	/// The client starts or stops drawing the pointer. Every start is a new
+	/// session: the client has forgotten what it was sent before.
+	async fn follow_cursor_request(&mut self, request: CursorRequest) {
+		let Some(cursor) = &mut self.cursor else {
+			return;
+		};
+		match request {
+			CursorRequest::Draw { max_edge, place } => {
+				self.client_pointer = Some(ClientPointer::new(max_edge, place));
+				// A compositor that stopped takes no more; the session is ending.
+				let _ = cursor.separate.send(true);
+				// At once when the pointer is separate already, else with the
+				// compositor's first report.
+				self.send_pointer().await;
+			},
+			CursorRequest::Stop => self.stop_client_pointer(),
+		}
+	}
+
+	/// Frames show the pointer again.
+	fn stop_client_pointer(&mut self) {
+		if self.client_pointer.take().is_some()
+			&& let Some(cursor) = &self.cursor
+		{
+			let _ = cursor.separate.send(false);
+		}
+	}
+
+	async fn send_pointer(&mut self) {
+		let (Some(cursor), Some(pointer)) = (&mut self.cursor, &mut self.client_pointer) else {
+			return;
+		};
+		let Some(view) = cursor.view.borrow_and_update().clone() else {
+			return;
+		};
+		let messages = pointer.update(&view, &mut self.pointer_sequence);
+		for (message, delivery) in &messages {
+			let mode = match delivery {
+				Delivery::Reliable => PacketMode::ReliableSequenced,
+				Delivery::Unreliable => PacketMode::Unsequenced,
+			};
+			self.send_to_client_as(&message.as_packet(), mode, "pointer");
+		}
+		if !messages.is_empty() {
+			let _ = self.host.flush().await;
 		}
 	}
 
@@ -589,6 +665,10 @@ impl ControlLoop {
 			},
 			ControlMessage::PhaseLockReport(None) => {
 				tracing::trace!("Ignoring an unreadable display phase lock report");
+			},
+			ControlMessage::CursorRequest(Some(request)) => {
+				tracing::debug!(?request, "The client asks for the pointer");
+				self.follow_cursor_request(request).await;
 			},
 			ControlMessage::ClockProbe(Some(probe)) => self.answer_clock_probe(probe, received).await,
 			ControlMessage::ReportRequest(Some(request)) => {

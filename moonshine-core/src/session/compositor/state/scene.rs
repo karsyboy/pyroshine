@@ -123,7 +123,7 @@ impl MoonshineCompositor {
 		if changed || was_visible != self.cursor.visible() {
 			tracing::debug!(image = ?self.cursor.image, was_visible, visible = self.cursor.visible(), "Cursor state changed");
 		}
-		self.screen_dirty = true;
+		self.cursor_changed();
 	}
 
 	/// Clear all dropdown/override windows.

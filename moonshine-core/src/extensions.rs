@@ -10,14 +10,15 @@
 use crate::hardware_metrics;
 use crate::session::capture::phase_lock;
 use crate::session::stream::control::input::gamepad::ControllerIdentity;
-use crate::session::stream::control::overlay;
+use crate::session::stream::control::{cursor, overlay};
 use crate::session::stream::video::pipeline_rates;
 
 /// What depends on the session a DESCRIBE answers for.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SessionOffers {
-	/// Display phase lock: only Game Mode owns its capture clock.
-	pub phase_lock: bool,
+	/// Game Mode draws its own output: it owns the capture clock (display phase
+	/// lock) and can leave the pointer out of the picture.
+	pub game_mode: bool,
 }
 
 /// The Rubylight control messages a client may send to a session with `offers`.
@@ -25,15 +26,22 @@ pub(crate) struct SessionOffers {
 pub(crate) fn control_messages(offers: SessionOffers) -> Vec<u16> {
 	// The statistics overlay.
 	let mut messages = vec![overlay::HOST_TIMING, overlay::CLOCK_SYNC, pipeline_rates::MESSAGE_TYPE];
-	if offers.phase_lock {
+	if offers.game_mode {
 		messages.push(phase_lock::REPORT_MESSAGE_TYPE);
+		messages.push(cursor::REQUEST);
 	}
 	messages
 }
 
 /// The extension lines of a DESCRIBE answer, each ending in CRLF.
 pub(crate) fn describe_lines(offers: SessionOffers) -> String {
-	let ids: Vec<_> = control_messages(offers).iter().map(|id| format!("{id:#06x}")).collect();
+	// A client asks for positions only when the host's own message is listed too.
+	let positions = offers.game_mode.then_some(cursor::POSITION);
+	let ids: Vec<_> = control_messages(offers)
+		.into_iter()
+		.chain(positions)
+		.map(|id| format!("{id:#06x}"))
+		.collect();
 	// `captureTiming`: a client that opts in finds each frame's capture time
 	// after the frame header (`FrameInfo::capture_time`).
 	format!("a=x-rl-control:{}\r\na=x-ss-video.captureTiming:1\r\n", ids.join(","))
@@ -45,9 +53,11 @@ pub(crate) fn serverinfo_fields() -> String {
 	// from which the native virtual models are chosen.
 	format!(
 		"<ControllerIdentityVersion>{}</ControllerIdentityVersion>\
+		 <CursorShapeVersion>{}</CursorShapeVersion>\
 		 <HardwareMetricsVersion>{}</HardwareMetricsVersion>\
 		 <PipelineRatesVersion>{}</PipelineRatesVersion>",
 		ControllerIdentity::VERSION,
+		cursor::VERSION,
 		hardware_metrics::VERSION,
 		pipeline_rates::VERSION,
 	)

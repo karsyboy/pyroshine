@@ -39,6 +39,7 @@ use smithay::wayland::xdg_activation::XdgActivationState;
 use smithay::wayland::xwayland_shell::XWaylandShellState;
 
 use super::KeyboardConfig;
+use super::client_cursor::ClientCursor;
 use super::color_management::ColorManagementState;
 use super::color_render::ColorShaders;
 use super::config::{CompositorConfig, VrrCapture};
@@ -181,6 +182,8 @@ pub(crate) struct MoonshineCompositor {
 	pub input_method: super::input_method::InputMethodState,
 	pub cursor_position: Point<f64, Logical>,
 	pub cursor: CursorState,
+	/// The pointer for a client that draws it itself.
+	pub(super) client_cursor: ClientCursor,
 	pub pointer_element: PointerElement,
 
 	// -- Windows and focus --
@@ -426,6 +429,7 @@ impl MoonshineCompositor {
 			input_method: super::input_method::InputMethodState::new(&display_handle),
 			cursor_position,
 			cursor: Default::default(),
+			client_cursor: ClientCursor::new(outputs.cursor_tx),
 			pointer_element,
 
 			space,

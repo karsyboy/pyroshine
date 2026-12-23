@@ -2150,3 +2150,182 @@ fn sandbox_keyboard_and_pointer_reach_the_focused_window() {
 	drop(conn);
 	shut_down(stop);
 }
+
+/// The pointer as a client that draws it gets it: out of the frames, with the
+/// application's image, hidden when the application hides it, confined where it
+/// is grabbed, and counted when the application puts it back.
+#[test]
+#[ignore = "needs a GPU render node and Xwayland"]
+fn a_client_that_draws_the_pointer_follows_the_application() {
+	use crate::session::capture::cursor::{CursorShape, CursorView};
+	use crate::session::capture::input::CaptureInputEvent;
+	use x11rb::protocol::xproto::{ChangeWindowAttributesAux, GrabMode};
+
+	let (stop, handles, launched) = launch();
+	let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
+	let root = conn.setup().roots[screen_num].root;
+	// A windowed game, placed by itself after mapping, as Wine does.
+	let (left, top, width, height) = (200u16, 100u16, 640u16, 400u16);
+	let game = conn.generate_id().unwrap();
+	conn.create_window(
+		x11rb::COPY_DEPTH_FROM_PARENT,
+		game,
+		root,
+		0,
+		0,
+		width,
+		height,
+		0,
+		WindowClass::INPUT_OUTPUT,
+		x11rb::COPY_FROM_PARENT,
+		&CreateWindowAux::new().background_pixel(0),
+	)
+	.unwrap();
+	set_cardinal(&conn, game, b"STEAM_GAME", 219990);
+	conn.map_window(game).unwrap();
+	let place = x11rb::protocol::xproto::ConfigureWindowAux::new()
+		.x(i32::from(left))
+		.y(i32::from(top));
+	conn.configure_window(game, &place).unwrap();
+	conn.flush().unwrap();
+	assert!(wait_until(
+		|| conn.get_input_focus().unwrap().reply().unwrap().focus == game
+	));
+	// A 16x16 red square with its hotspot at (3, 5), and the empty image that
+	// Wine hides the pointer with.
+	let cursor = |visible: bool| {
+		let pixmap = conn.generate_id().unwrap();
+		conn.create_pixmap(1, pixmap, root, 16, 16).unwrap();
+		let gc = conn.generate_id().unwrap();
+		conn.create_gc(
+			gc,
+			pixmap,
+			&x11rb::protocol::xproto::CreateGCAux::new().foreground(u32::from(visible)),
+		)
+		.unwrap();
+		let whole = x11rb::protocol::xproto::Rectangle {
+			x: 0,
+			y: 0,
+			width: 16,
+			height: 16,
+		};
+		conn.poly_fill_rectangle(pixmap, gc, &[whole]).unwrap();
+		let cursor = conn.generate_id().unwrap();
+		conn.create_cursor(cursor, pixmap, pixmap, u16::MAX, 0, 0, 0, 0, 0, 3, 5)
+			.unwrap();
+		cursor
+	};
+	let (red, empty) = (cursor(true), cursor(false));
+	let show = |cursor| {
+		conn.change_window_attributes(game, &ChangeWindowAttributesAux::new().cursor(cursor))
+			.unwrap();
+		conn.flush().unwrap();
+	};
+	let endpoint = handles.cursor.as_ref().expect("Game Mode separates its pointer");
+	let view = || endpoint.view.borrow().clone();
+	let move_to = |x: i16, y: i16| {
+		let (screen_width, screen_height) = (WIDTH as i16, HEIGHT as i16);
+		let event = CaptureInputEvent::MouseMoveAbsolute {
+			x,
+			y,
+			screen_width,
+			screen_height,
+		};
+		handles.input.send(event).unwrap();
+	};
+	let normalized = |at: u16, length: u16| (u32::from(at) * 65535).div_ceil(u32::from(length) - 1) as u16;
+	let near = |a: u16, b: u16| a.abs_diff(b) <= 60;
+	show(red);
+	move_to(640, 360);
+	// XWayland sends a new image only once the previous one's frame callback
+	// came, so this also needs the pointer's surface to get callbacks.
+	FrameReader::new()
+		.shows(&handles.frames, &[((642, 360), [255, 0, 0])])
+		.unwrap_or_else(|colors| panic!("the frames show another pointer: {colors:?}"));
+	assert_eq!(view(), None, "nobody asked");
+
+	endpoint.separate.send(true).unwrap();
+	let shows_red = |view: Option<CursorView>| {
+		view.is_some_and(|view| {
+			let CursorShape::Image(image) = &view.shape else {
+				return false;
+			};
+			view.visible
+				&& (image.width, image.height, image.hotspot) == (16, 16, (3, 5))
+				&& image.rgba.starts_with(&[255, 0, 0, 255])
+				&& near(view.position.0, normalized(640, WIDTH))
+				&& near(view.position.1, normalized(360, HEIGHT))
+				&& view.clip.is_none()
+		})
+	};
+	assert!(wait_until(|| shows_red(view())), "{:?}", view());
+	// The window is black; the pointer would be red at this point.
+	FrameReader::new()
+		.shows(&handles.frames, &[((642, 360), [0, 0, 0])])
+		.unwrap_or_else(|colors| panic!("the frames still show the pointer: {colors:?}"));
+
+	// The game keeps the pointer inside its window.
+	let grab = conn
+		.grab_pointer(
+			true,
+			game,
+			EventMask::POINTER_MOTION,
+			GrabMode::ASYNC,
+			GrabMode::ASYNC,
+			game,
+			x11rb::NONE,
+			x11rb::CURRENT_TIME,
+		)
+		.unwrap()
+		.reply()
+		.unwrap();
+	assert_eq!(grab.status, x11rb::protocol::xproto::GrabStatus::SUCCESS);
+	let area = [
+		normalized(left, WIDTH),
+		normalized(top, HEIGHT),
+		normalized(left + width - 1, WIDTH),
+		normalized(top + height - 1, HEIGHT),
+	];
+	let confined = |view: Option<CursorView>| {
+		view.and_then(|view| view.clip)
+			.is_some_and(|clip| clip.iter().zip(area).all(|(edge, expected)| near(*edge, expected)))
+	};
+	assert!(
+		wait_until(|| confined(view())),
+		"{area:?}, {:?}",
+		view().map(|view| view.clip)
+	);
+	conn.ungrab_pointer(x11rb::CURRENT_TIME).unwrap();
+	conn.flush().unwrap();
+	assert!(
+		wait_until(|| view().is_some_and(|view| view.clip.is_none())),
+		"{:?}",
+		view()
+	);
+
+	// Hidden, then put back in the middle as a game does with mouse look.
+	show(empty);
+	assert!(wait_until(|| view().is_some_and(|view| !view.visible)), "{:?}", view());
+	let warps = view().unwrap().warps;
+	for _ in 0..3 {
+		conn.warp_pointer(x11rb::NONE, game, 0, 0, 0, 0, 320, 200).unwrap();
+		conn.flush().unwrap();
+		std::thread::sleep(std::time::Duration::from_millis(50));
+	}
+	assert!(
+		wait_until(|| view().is_some_and(|view| view.warps > warps)),
+		"{:?}",
+		view()
+	);
+	show(red);
+	assert!(wait_until(|| view().is_some_and(|view| view.visible)), "{:?}", view());
+
+	endpoint.separate.send(false).unwrap();
+	assert!(wait_until(|| view().is_none()));
+	move_to(640, 360);
+	FrameReader::new()
+		.shows(&handles.frames, &[((642, 360), [255, 0, 0])])
+		.unwrap_or_else(|colors| panic!("the frames show the pointer again: {colors:?}"));
+	drop(conn);
+	shut_down(stop);
+}

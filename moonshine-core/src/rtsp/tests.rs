@@ -1048,23 +1048,23 @@ async fn describe_advertises_the_clients_surround_layout() {
 }
 
 /// `a=x-rl-control` lists Nightjar's messages in the hex form it parses: the
-/// statistics overlay's in both modes, the phase lock report in Game Mode only.
+/// statistics overlay's in both modes, phase lock and the pointer in Game Mode only.
 #[tokio::test]
-async fn describe_offers_phase_lock_in_game_mode_only() {
+async fn describe_offers_what_needs_our_compositor_in_game_mode_only() {
 	use super::*;
 	let shutdown = ShutdownManager::new();
 	let server = RtspServer::for_test(SessionManager::for_test(shutdown.clone()), RtspLimits::default());
 	let peer = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-	let control = |phase_lock| {
+	let control = |game_mode| {
 		server
-			.description_for_codecs(peer, server.supported_codecs, None, phase_lock)
+			.description_for_codecs(peer, server.supported_codecs, None, game_mode)
 			.lines()
 			.filter_map(|line| line.strip_prefix("a=x-rl-control:").map(str::to_owned))
 			.collect::<Vec<_>>()
 	};
-	assert_eq!(control(true), ["0x5536,0x5537,0x553d,0x5530"]);
+	assert_eq!(control(true), ["0x5536,0x5537,0x553d,0x5530,0x5540,0x5542"]);
 	assert_eq!(control(false), ["0x5536,0x5537,0x553d"]);
 	// Without a live session (as here) DESCRIBE offers it.
-	assert!(server.session_manager.offers_phase_lock().await);
+	assert!(server.session_manager.offers_game_mode().await);
 	shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 }

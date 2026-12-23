@@ -175,13 +175,17 @@ impl CompositorHandler for MoonshineCompositor {
 		});
 
 		// Mark the screen as dirty so the next timer tick renders and sends a frame.
-		self.screen_dirty = true;
-		self.pacing.commit_generation = self.pacing.commit_generation.wrapping_add(1);
+		// A pointer that the client draws is in no frame.
+		let in_frames = !self.is_separate_cursor(surface);
+		if in_frames {
+			self.screen_dirty = true;
+			self.pacing.commit_generation = self.pacing.commit_generation.wrapping_add(1);
+		}
 		// Commits are applied once their buffer is readable (`latch_when_ready`),
 		// so this is the moment new content became presentable. Only a new (or
 		// removed) buffer is new content: frame-callback-only or subsurface
 		// state commits must not open a VRR flip of the old scene.
-		let new_content = !is_sync_subsurface(surface) && surface_tree_buffer_changed(surface);
+		let new_content = in_frames && !is_sync_subsurface(surface) && surface_tree_buffer_changed(surface);
 		if new_content {
 			self.note_content_change(std::time::Instant::now());
 		}

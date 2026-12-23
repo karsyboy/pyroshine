@@ -230,7 +230,7 @@ impl<B: SessionBackend> SessionCore<B> {
 
 	/// Display phase lock steers the capture clock, which only Game Mode's
 	/// compositor owns; Desktop Mode frames follow the desktop's own clock.
-	pub(crate) async fn offers_phase_lock(&self) -> bool {
+	pub(crate) async fn offers_game_mode(&self) -> bool {
 		let mut guard = self.lock().await;
 		guard
 			.live()

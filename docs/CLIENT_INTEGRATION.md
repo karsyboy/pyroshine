@@ -185,11 +185,39 @@ them as follows:
 | `x-ss-video[0].pyrowaveLinkMbps`, `x-rl-video[0].clientWireless` in ANNOUNCE | The client's wired link speed for PyroWave pacing, or its wireless route (see [transport pacing](PYROWAVE.md#transport-pacing-and-diagnostics)) |
 | `a=x-rl-control:0x5530` in DESCRIBE (Game Mode) | Nightjar sends display phase lock reports on the control stream, and the capture clock times frames to reach it just before its display latches (see [display phase lock](PIPELINE_OPTIMIZATION.md#display-phase-lock)) |
 | `a=x-rl-control:0x5536,0x5537,0x553d` and `a=x-ss-video.captureTiming:1` in DESCRIBE, `<HardwareMetricsVersion>1` and `<PipelineRatesVersion>1` in `/serverinfo` | Host readings for the client's [statistics overlay](#statistics-overlay) |
+| `a=x-rl-control:0x5540,0x5542` in DESCRIBE (Game Mode), `<CursorShapeVersion>3` in `/serverinfo` | Nightjar draws the [pointer](#pointer-drawn-by-the-client) itself, and its automatic mouse mode works |
 | Box art | `/appasset` answers 404 for an application without artwork or an unknown application, which Nightjar reads as "no cover" and fills from its own sources. A malformed request answers 400 |
 
 Record-framed PyroWave frames too large for uniform FEC keep parity on their
 critical prefix, the layout Nightjar's receiver expects (see
 [FEC policy](PYROWAVE.md#fec-policy)).
+
+### Pointer drawn by the client
+
+Nightjar's `docs/protocol/cursor-shape.md` defines the messages. A client asks
+with `0x5540`. From then on frames carry no pointer, and the host sends:
+
+| Message | Contents |
+| --- | --- |
+| `0x5541`, reliable | Hide, the client's default arrow, or an image: RGBA at the size it has in the stream, shrunk to the edge the client takes (at most 127 pixels). An image goes once while it is among the last 32 |
+| `0x5542`, unreliable | The pointer's place, and for a client that asks for the state also whether it is visible and the area an application confines it to. A change of visibility or area also goes reliably, because the client switches between absolute and relative input on it |
+
+The state follows the application as a local mouse would:
+
+- Hidden: the application sets no pointer or a wholly transparent image. A hide
+  shorter than one refresh, as Proton makes around every `SetCursorPos`, is not
+  reported (see [cursor warps](COMPOSITOR.md#game-driven-cursor-warps-and-transient-hides)).
+- Confined: an active `zwp_confined_pointer_v1`, which XWayland and Wine create
+  for `XGrabPointer` and `ClipCursor`. An area as large as the picture counts as
+  none. A pointer that is locked while visible is an area of one point.
+- Put back: each time the application places the pointer itself, the state goes
+  again even if nothing changed. A client recognizes mouse look with a visible
+  pointer by it.
+
+The request ends with the client: the next one sees the pointer in the video
+until it asks. Browser streams and Desktop Mode always have it in the video;
+Desktop Mode does not list the messages. A client without the pointer permission
+still gets the pointer's state.
 
 ### Statistics overlay
 
@@ -238,6 +266,11 @@ cargo test -p moonshine-core --lib -- app_scanner::catalog webserver steam_insta
   saved shortcut launch IDs, custom art, profile/file watches, catalog refresh,
   rename stability and retention during failed reads.
 - `webserver::security_tests::serverinfo_advertises_client_feature_versions`.
+- Pointer: `control::cursor::tests` (wire formats, image cache, delivery),
+  `client_cursor::tests`, `capture::cursor::tests`,
+  `control::tests::enet::the_pointer_is_separate_only_while_the_client_draws_it`,
+  and on a GPU with XWayland
+  `xwayland_tests::a_client_that_draws_the_pointer_follows_the_application`.
 - Statistics overlay: `control::overlay::tests` and `video::pipeline_rates::tests`
   (wire formats, stages within the total, batching),
   `control::tests::enet::the_overlay_is_answered_per_client`,

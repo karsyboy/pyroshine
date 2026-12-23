@@ -116,6 +116,7 @@ impl PortalCapture {
 				frames,
 				input,
 				phase_lock: None,
+				cursor: None,
 			},
 		)
 	}

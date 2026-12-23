@@ -6,6 +6,7 @@ use crate::session::stream::video::pipeline_rates;
 use crate::session::stream::video::transport::fec::FrameFecStatus;
 
 use super::cipher::ENCRYPTION_TAG_LENGTH;
+use super::cursor::{self, CursorRequest};
 use super::overlay::{self, ClockProbe, ReportRequest};
 
 /// Control message header: little-endian type and body length.
@@ -38,6 +39,8 @@ pub(super) enum ControlMessageType {
 	ClockSync = overlay::CLOCK_SYNC,
 	HostTiming = overlay::HOST_TIMING,
 	PipelineRates = pipeline_rates::MESSAGE_TYPE,
+	/// The client draws the pointer itself (see `cursor`).
+	CursorRequest = cursor::REQUEST,
 }
 
 impl TryFrom<u16> for ControlMessageType {
@@ -65,6 +68,7 @@ impl TryFrom<u16> for ControlMessageType {
 			x if x == Self::ClockSync as u16 => Ok(Self::ClockSync),
 			x if x == Self::HostTiming as u16 => Ok(Self::HostTiming),
 			x if x == Self::PipelineRates as u16 => Ok(Self::PipelineRates),
+			x if x == Self::CursorRequest as u16 => Ok(Self::CursorRequest),
 			_ => Err(()),
 		}
 	}
@@ -114,6 +118,7 @@ pub(super) enum ControlMessage<'a> {
 	/// this host does not read them.
 	ClockProbe(Option<ClockProbe>),
 	ReportRequest(Option<ReportRequest>),
+	CursorRequest(Option<CursorRequest>),
 	/// A type this server does not implement. Newer clients may send extension
 	/// messages; they are ignored rather than treated as errors.
 	Unknown(u16),
@@ -231,6 +236,7 @@ impl<'a> ControlMessage<'a> {
 			ControlMessageType::ClockSync => Ok(Self::ClockProbe(ClockProbe::decode_sync(body))),
 			ControlMessageType::HostTiming => Ok(Self::ReportRequest(ReportRequest::decode_host_timing(body))),
 			ControlMessageType::PipelineRates => Ok(Self::ReportRequest(ReportRequest::decode_rates(body))),
+			ControlMessageType::CursorRequest => Ok(Self::CursorRequest(CursorRequest::decode(body))),
 		}
 	}
 
