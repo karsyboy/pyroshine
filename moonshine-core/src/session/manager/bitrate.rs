@@ -76,10 +76,12 @@ impl SessionManager {
 		let Some(SessionState::Active(active)) = &live.state else {
 			return Err(LiveBitrateRefusal::NoStream);
 		};
-		active
-			.rate_control()
-			.request(generation, bitrate)
-			.map_err(LiveBitrateRefusal::Refused)
+		let rate = active.rate_control();
+		match client {
+			Some(_) => rate.request_by_client(generation, bitrate),
+			None => rate.request(generation, bitrate),
+		}
+		.map_err(LiveBitrateRefusal::Refused)
 	}
 
 	/// Encoder bitrate of the streaming video as (current, negotiated) bits

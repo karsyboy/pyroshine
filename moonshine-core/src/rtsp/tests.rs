@@ -1062,6 +1062,7 @@ async fn describe_offers_what_needs_our_compositor_in_game_mode_only() {
 			launch_curtain: false,
 			client_keyboard: false,
 			clipboard: false,
+			adaptive_bitrate: false,
 		};
 		server
 			.description_for_codecs(peer, server.supported_codecs, None, offers)
@@ -1076,6 +1077,16 @@ async fn describe_offers_what_needs_our_compositor_in_game_mode_only() {
 	// Only for an application that can be paused.
 	assert!(control(true, true)[0].contains("0x554b"));
 	assert_eq!(control(false, false), ["0x5536,0x5537,0x553d,0x5539"]);
+	// Only while the host adapts: a client then stops lowering the bitrate itself.
+	let adapting = crate::extensions::SessionOffers {
+		adaptive_bitrate: true,
+		..Default::default()
+	};
+	let lines = server.description_for_codecs(peer, server.supported_codecs, None, adapting);
+	assert!(
+		lines.contains("a=x-rl-control:0x5536,0x5537,0x553d,0x5539,0x5547,0x5538\r\n"),
+		"{lines}"
+	);
 	let pen = |game_mode| {
 		let offers = crate::extensions::SessionOffers {
 			game_mode,

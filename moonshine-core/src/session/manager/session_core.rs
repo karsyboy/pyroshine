@@ -246,6 +246,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				pause: false,
 				launch_curtain: false,
 				client_keyboard: false,
+				adaptive_bitrate: false,
 				clipboard: false,
 			};
 		};
@@ -254,6 +255,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			game_mode,
 			launch_curtain: game_mode && launch_curtain,
 			client_keyboard: false,
+			adaptive_bitrate: false,
 			clipboard: game_mode && clipboard,
 			pause: live.record.application_unit.is_some_and(crate::sandbox::pausable),
 		}

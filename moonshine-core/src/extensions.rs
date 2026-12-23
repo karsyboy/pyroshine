@@ -12,7 +12,8 @@ use crate::hardware_metrics;
 use crate::session::capture::phase_lock;
 use crate::session::stream::control::input::gamepad::ControllerIdentity;
 use crate::session::stream::control::input::touch::BARREL_ROLL_VERSION;
-use crate::session::stream::control::{clipboard, cursor, keyboard_layout, launch_curtain, overlay, pause};
+use crate::session::stream::control::{clipboard, cursor, keyboard_layout, launch_curtain, network, overlay, pause};
+use crate::session::stream::video::adaptation::arrivals;
 use crate::session::stream::video::pipeline_rates;
 use crate::session::stream::video::transport::fec::LossReport;
 
@@ -30,6 +31,9 @@ pub(crate) struct SessionOffers {
 	pub client_keyboard: bool,
 	/// The client may use the clipboard of the session's applications.
 	pub clipboard: bool,
+	/// The host adapts the bitrate to the network. A client then stops doing so
+	/// itself.
+	pub adaptive_bitrate: bool,
 }
 
 /// What the operator turns on.
@@ -69,6 +73,10 @@ pub(crate) fn control_messages(offers: SessionOffers) -> Vec<u16> {
 	}
 	if offers.client_keyboard {
 		messages.push(keyboard_layout::MESSAGE_TYPE);
+	}
+	if offers.adaptive_bitrate {
+		messages.push(arrivals::MESSAGE_TYPE);
+		messages.push(network::NOTICE_MESSAGE_TYPE);
 	}
 	if offers.clipboard {
 		messages.push(clipboard::MESSAGE_TYPE);

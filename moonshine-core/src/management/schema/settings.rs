@@ -409,6 +409,13 @@ fn connection() -> Section {
 		"Sending",
 		vec![
 			setting(
+				"stream.video.adaptive_bitrate",
+				"Adapt the bitrate to the network",
+				"Lower the bitrate while the network cannot carry it, and raise it again. For Nightjar, which then no \
+				 longer does so itself.",
+				FieldKind::Bool,
+			),
+			setting(
 				"stream.video.max_packet_size",
 				"Packet size cap",
 				"Upper bound for the client's video packet size in bytes; 0 disables the cap and values below 200 \

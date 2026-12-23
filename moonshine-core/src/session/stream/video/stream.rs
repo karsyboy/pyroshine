@@ -10,6 +10,7 @@ use crate::session::stream::video::pipeline::EncoderCommands;
 use crate::session::stream::video::pipeline::EncoderTable;
 use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 use async_shutdown::ShutdownManager;
+use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, watch};
 // The UDP bandwidth calibration probe (`crate::calibration`) reuses the
 // production sender so its datagrams leave with the stream's GSO cadence and pacing.
@@ -17,6 +18,7 @@ use super::pipeline::VideoPipeline;
 use super::transport::fec::{FrameFecStatus, LossReport};
 use super::transport::gso_socket::UdpGsoSocket;
 
+use super::adaptation::AdaptationSource;
 use super::config::VideoStreamConfig;
 use super::context::VideoStreamContext;
 use super::handle::VideoStreamHandle;
@@ -92,7 +94,7 @@ impl VideoStream {
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<VideoStreamHandle, StreamSetupError> {
 		let Self {
-			socket,
+			mut socket,
 			config,
 			encoder_table,
 			capture_sdr_only,
@@ -108,6 +110,11 @@ impl VideoStream {
 
 		// Apply QoS to UDP socket.
 		crate::session::stream::qos::apply(&socket, crate::session::stream::qos::MediaClass::Video, context.qos);
+
+		let adaptation = config
+			.adaptive_bitrate
+			.then(|| Arc::new(AdaptationSource::new(&config, &context)));
+		socket.log_sends(adaptation.clone(), context.encrypt_video);
 
 		// Persistent gate for pipeline + packet handler.
 		let start = StartLatch::new();
@@ -186,6 +193,7 @@ impl VideoStream {
 
 		Ok(VideoStreamHandle {
 			rate_control,
+			adaptation,
 			start,
 			idr_tx,
 			reference_tx,

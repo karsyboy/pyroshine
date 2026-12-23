@@ -38,6 +38,7 @@ mod connection;
 pub(crate) mod cursor;
 pub(crate) mod keyboard_layout;
 pub(crate) mod launch_curtain;
+pub(crate) mod network;
 pub(crate) mod overlay;
 pub(crate) mod pause;
 mod presence;

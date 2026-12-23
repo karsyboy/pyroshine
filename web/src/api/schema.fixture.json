@@ -122,6 +122,7 @@
       "port": 48010,
       "timeout": 60,
       "video": {
+        "adaptive_bitrate": false,
         "conversion_queue": "auto",
         "encoder": "auto",
         "encrypt": false,
@@ -1327,6 +1328,20 @@
         },
         "label": "Error correction threads",
         "path": "stream.video.fec_threads",
+        "required": false,
+        "section": "connection"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Sending",
+        "help": "Lower the bitrate while the network cannot carry it, and raise it again. For Nightjar, which then no longer does so itself.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Adapt the bitrate to the network",
+        "path": "stream.video.adaptive_bitrate",
         "required": false,
         "section": "connection"
       },

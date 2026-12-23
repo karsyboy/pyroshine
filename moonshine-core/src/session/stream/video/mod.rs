@@ -4,10 +4,12 @@
 //! - `stream` creates the socket and spawns the workers; `handle` commands
 //!   them.
 //! - `pipeline` turns captured frames into encoded packets.
+//! - `adaptation` lowers the bitrate while the network cannot carry it.
 //! - `transport` packetizes, protects, paces and sends them. It never touches
 //!   GPU resources: a batch carries the frame credit that its release returns
 //!   to the pipeline.
 
+pub(crate) mod adaptation;
 mod config;
 mod context;
 mod diagnostics;

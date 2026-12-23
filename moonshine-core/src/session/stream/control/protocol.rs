@@ -2,6 +2,7 @@
 
 use crate::session::capture::frame::Hdr10Metadata;
 use crate::session::capture::phase_lock::{self, PhaseLockMessage};
+use crate::session::stream::video::adaptation::arrivals::{self, ArrivalReport};
 use crate::session::stream::video::pipeline_rates;
 use crate::session::stream::video::transport::fec::{FrameFecStatus, LossReport};
 
@@ -9,6 +10,7 @@ use super::cipher::ENCRYPTION_TAG_LENGTH;
 use super::clipboard;
 use super::cursor::{self, CursorRequest};
 use super::keyboard_layout;
+use super::network;
 use super::overlay::{self, ClockProbe, ReportRequest};
 use super::pause::{self, PauseRequest};
 use super::pc_commands;
@@ -42,6 +44,8 @@ pub(super) enum ControlMessageType {
 	/// Nightjar's display phase lock report (`a=x-rl-control` in DESCRIBE).
 	PhaseLockReport = phase_lock::REPORT_MESSAGE_TYPE,
 	LossReport = LossReport::MESSAGE_TYPE,
+	ArrivalReport = arrivals::MESSAGE_TYPE,
+	LinkNotices = network::NOTICE_MESSAGE_TYPE,
 	/// Questions for the client's statistics overlay (see `overlay`).
 	CaptureClock = overlay::CAPTURE_CLOCK_REQUEST,
 	ClockSync = overlay::CLOCK_SYNC,
@@ -81,6 +85,8 @@ impl TryFrom<u16> for ControlMessageType {
 			x if x == Self::SetTriggerEffect as u16 => Ok(Self::SetTriggerEffect),
 			x if x == Self::PhaseLockReport as u16 => Ok(Self::PhaseLockReport),
 			x if x == Self::LossReport as u16 => Ok(Self::LossReport),
+			x if x == Self::ArrivalReport as u16 => Ok(Self::ArrivalReport),
+			x if x == Self::LinkNotices as u16 => Ok(Self::LinkNotices),
 			x if x == Self::CaptureClock as u16 => Ok(Self::CaptureClock),
 			x if x == Self::ClockSync as u16 => Ok(Self::ClockSync),
 			x if x == Self::HostTiming as u16 => Ok(Self::HostTiming),
@@ -138,6 +144,9 @@ pub(super) enum ControlMessage<'a> {
 	/// read or implausible values.
 	PhaseLockReport(Option<PhaseLockMessage>),
 	LossReport(Option<LossReport>),
+	ArrivalReport(Option<ArrivalReport>),
+	/// The client wants to hear when the bitrate follows the network, or not.
+	LinkNotices(Option<bool>),
 	/// Clock probes and report requests of the client's overlay, `None` when
 	/// this host does not read them.
 	ClockProbe(Option<ClockProbe>),
@@ -267,6 +276,8 @@ impl<'a> ControlMessage<'a> {
 				Ok(Self::PhaseLockReport(PhaseLockMessage::decode(body)))
 			},
 			ControlMessageType::LossReport => Ok(Self::LossReport(LossReport::decode(body))),
+			ControlMessageType::ArrivalReport => Ok(Self::ArrivalReport(ArrivalReport::parse(body))),
+			ControlMessageType::LinkNotices => Ok(Self::LinkNotices(network::decode_request(body))),
 			ControlMessageType::CaptureClock => Ok(Self::ClockProbe(ClockProbe::decode_capture(body))),
 			ControlMessageType::ClockSync => Ok(Self::ClockProbe(ClockProbe::decode_sync(body))),
 			ControlMessageType::HostTiming => Ok(Self::ReportRequest(ReportRequest::decode_host_timing(body))),
