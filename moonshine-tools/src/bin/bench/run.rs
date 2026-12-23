@@ -282,6 +282,7 @@ fn video_context(
 		format,
 		max_reference_frames: 1,
 		acknowledged_references: false,
+		fec_choice: Default::default(),
 		encrypt_video: args.encrypt_video,
 		capture_timing: false,
 		// The bench sends over loopback, which has no physical link to bound.

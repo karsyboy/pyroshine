@@ -1156,6 +1156,22 @@ fn a_resume_asks_for_the_launch_curtain_with_1() {
 }
 
 #[test]
+fn a_client_chooses_its_error_correction() {
+	use crate::session::stream::video::transport::fec::FecChoice;
+	for (value, expected) in [
+		(None, Some(FecChoice::Host)),
+		(Some("auto"), Some(FecChoice::Auto)),
+		(Some("30"), Some(FecChoice::Fixed(30))),
+		(Some("lots"), None),
+	] {
+		let mut params = launch_params(&[("rlFecPercentage", value), ("rlLtrAck", Some("1"))]);
+		let options = super::parameters::resume_parameters(&mut params, None, Default::default()).map(|r| r.options);
+		assert_eq!(options.as_ref().ok().map(|options| options.fec), expected, "{value:?}");
+		assert!(options.is_err() || options.is_ok_and(|options| options.acknowledges_frames));
+	}
+}
+
+#[test]
 fn a_client_names_its_controllers_and_the_pad_for_them() {
 	let mut params = launch_params(&[
 		("rlGamepad", Some("vhf_ds5")),

@@ -43,7 +43,7 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::NegotiatedVideoFormat;
 use crate::session::stream::video::handle::ReferenceReport;
 use crate::session::stream::video::rate::{PendingRate, RateState};
-use crate::session::stream::video::transport::fec::{EncoderBudget, FecController};
+use crate::session::stream::video::transport::fec::EncoderBudget;
 use crate::session::stream::video::transport::packetizer::Packetizer;
 use crate::session::stream::video::transport::shard_batch::FrameCredits;
 use crate::session::stream::video::{ClientTelemetry, ColorRange, VideoStreamConfig, VideoStreamContext};
@@ -221,15 +221,9 @@ impl<'a> ConventionalEpoch<'a> {
 		// cadence. It is an OS thread so CPU-bound packetization and FEC never
 		// occupy a Tokio worker.
 		let credits = Arc::new(FrameCredits::new(conventional_credit_limit()));
-		let initial_parity = FecController::new(
-			config.fec_mode,
-			config.fec_percentage,
-			config.fec_min_percentage,
-			config.fec_max_percentage,
-			false,
-		)
-		.percentage();
-		let mut budget = EncoderBudget::new(config.fec_mode, initial_parity, ctx.bitrate as u64);
+		let fec = config.fec(ctx);
+		let initial_parity = fec.controller(false).percentage();
+		let mut budget = EncoderBudget::new(fec.mode, initial_parity, ctx.bitrate as u64);
 		let (consumer_tx, consumer_rx) = mpsc::channel(MAX_FRAMES_IN_FLIGHT + 2);
 		let consumer = ConsumerThread::spawn(
 			&io.runtime,
@@ -251,6 +245,7 @@ impl<'a> ConventionalEpoch<'a> {
 					packet_buffers: encoder.packet_buffer_pool(),
 				},
 				io.commands.fec_feedback.clone(),
+				io.commands.loss_reports.clone(),
 				pipeline.authorization_rx.clone(),
 			),
 		)?;

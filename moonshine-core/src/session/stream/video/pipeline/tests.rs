@@ -9,7 +9,6 @@ use crate::session::stream::video::pipeline::conventional::run_packet_consumer;
 use crate::session::stream::video::pipeline::convert::ConvertFormat;
 use crate::session::stream::video::pipeline::credits::DEFAULT_FRAMES_IN_FLIGHT;
 use crate::session::stream::video::pipeline::io::ConsumerOutputs;
-use crate::session::stream::video::transport::fec::FecController;
 use crate::session::stream::video::transport::fec::FrameFecStatus;
 use crate::session::stream::video::transport::packetizer::Packetizer;
 use crate::session::stream::video::transport::shard_batch::FrameCredits;
@@ -48,6 +47,7 @@ async fn resume_ack_waits_for_transport_epoch_and_reports_activation_failure() {
 				packet_buffers: None,
 			},
 			fec_rx,
+			watch::channel(Default::default()).1,
 			watch::channel(
 				crate::session::authorization::StreamAuthorization::new(
 					AuthorizationGeneration::new(1),
@@ -109,14 +109,10 @@ async fn stale_fec_feedback_is_ignored_on_consumer_start_and_reset() {
 	});
 	let parity_level = Arc::new(std::sync::atomic::AtomicU8::new(5));
 	let config = VideoStreamConfig::default();
-	let expected_initial = FecController::new(
-		config.fec_mode,
-		config.fec_percentage,
-		config.fec_min_percentage,
-		config.fec_max_percentage,
-		false,
-	)
-	.percentage();
+	let expected_initial = config
+		.fec(&VideoStreamContext::default())
+		.controller(false)
+		.percentage();
 	let context = VideoStreamContext {
 		fps: 60,
 		..Default::default()
@@ -138,6 +134,7 @@ async fn stale_fec_feedback_is_ignored_on_consumer_start_and_reset() {
 			packet_buffers: None,
 		},
 		fec_rx,
+		watch::channel(Default::default()).1,
 		watch::channel(
 			crate::session::authorization::StreamAuthorization::new(
 				AuthorizationGeneration::new(1),

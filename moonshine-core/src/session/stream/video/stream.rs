@@ -14,7 +14,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 // The UDP bandwidth calibration probe (`crate::calibration`) reuses the
 // production sender so its datagrams leave with the stream's GSO cadence and pacing.
 use super::pipeline::VideoPipeline;
-use super::transport::fec::FrameFecStatus;
+use super::transport::fec::{FrameFecStatus, LossReport};
 use super::transport::gso_socket::UdpGsoSocket;
 
 use super::config::VideoStreamConfig;
@@ -122,6 +122,7 @@ impl VideoStream {
 		// Stream-reset broadcast channel (client reconnect/resume).
 		let (reset_tx, reset_rx) = std::sync::mpsc::channel();
 		let (fec_feedback_tx, fec_feedback_rx) = watch::channel(FrameFecStatus::default());
+		let (loss_report_tx, loss_report_rx) = watch::channel(LossReport::default());
 
 		// Packet channel.
 		let (packet_tx, packet_rx) = mpsc::channel::<VideoPacketMessage>(128);
@@ -170,6 +171,7 @@ impl VideoStream {
 				reconfigure: reconfigure_rx,
 				rate: rate_rx,
 				fec_feedback: fec_feedback_rx,
+				loss_reports: loss_report_rx,
 			},
 			start: start.waiter(),
 			demand: demand.clone(),
@@ -189,6 +191,7 @@ impl VideoStream {
 			reference_tx,
 			reset_tx,
 			fec_feedback_tx,
+			loss_report_tx,
 			counters,
 			telemetry,
 			stats: stats_tx,

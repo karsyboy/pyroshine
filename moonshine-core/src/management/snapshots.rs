@@ -281,17 +281,18 @@ fn transport_details(
 	video_config: &VideoStreamConfig,
 ) -> TransportDetails {
 	use crate::session::stream::video::transport::fec::FecMode;
+	let fec = video_config.fec(video);
 	let known = |mbps: u64| (mbps > 0).then_some(mbps);
 	TransportDetails {
-		fec_mode: match video_config.fec_mode {
+		fec_mode: match fec.mode {
 			FecMode::Off => "off",
 			FecMode::Fixed => "fixed",
 			FecMode::Auto => "auto",
 		}
 		.into(),
-		fec_percentage: video_config.fec_percentage,
-		fec_min_percentage: video_config.fec_min_percentage,
-		fec_max_percentage: video_config.fec_max_percentage,
+		fec_percentage: fec.percentage,
+		fec_min_percentage: fec.min,
+		fec_max_percentage: fec.max,
 		pacing: (video.format.codec == VideoCodec::PyroWave)
 			.then(|| if video.pacing_link_mbps > 0 { "link" } else { "bitrate" }.into()),
 		host_link_mbps: known(video.link_mbps),

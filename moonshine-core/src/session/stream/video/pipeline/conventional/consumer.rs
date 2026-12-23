@@ -15,7 +15,7 @@ use crate::session::stream::video::pipeline::failure::{
 use crate::session::stream::video::pipeline::io::ConsumerOutputs;
 use crate::session::stream::video::pipeline::{hdr_sei, padding};
 use crate::session::stream::video::transport::VideoPacketMessage;
-use crate::session::stream::video::transport::fec::{FecController, FrameFecStatus};
+use crate::session::stream::video::transport::fec::{FecChoice, FecController, FrameFecStatus, LossReport};
 use crate::session::stream::video::transport::link_budget::conventional_burst_bps;
 use crate::session::stream::video::transport::packetizer::{FrameInfo, FrameType, Packetizer};
 use crate::session::stream::video::transport::rtp_clock::RtpClock;
@@ -103,18 +103,14 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 	packetizer: Packetizer,
 	encoder: EncoderLink,
 	mut fec_feedback: watch::Receiver<FrameFecStatus>,
+	mut loss_reports: watch::Receiver<LossReport>,
 	authorization: AuthorizationReceiver,
 ) -> Result<(), String> {
 	let config = &outputs.config;
-	let fec = FecController::new(
-		config.fec_mode,
-		config.fec_percentage,
-		config.fec_min_percentage,
-		config.fec_max_percentage,
-		false,
-	);
+	let fec = config.fec(&outputs.context).controller(false);
 	// Ignore any FEC report carried over from a previous pipeline or epoch.
 	fec_feedback.borrow_and_update();
+	loss_reports.borrow_and_update();
 	let rtp_clock = RtpClock::new(outputs.telemetry.clock.clone());
 	PacketConsumer {
 		diagnostics: PipelineWindow::new(config.log_stats),
@@ -124,6 +120,7 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 		packetizer,
 		encoder,
 		fec_feedback,
+		loss_reports,
 		authorization,
 		fec,
 		failures: FailurePolicy::default(),
@@ -154,6 +151,7 @@ struct PacketConsumer {
 	packetizer: Packetizer,
 	encoder: EncoderLink,
 	fec_feedback: watch::Receiver<FrameFecStatus>,
+	loss_reports: watch::Receiver<LossReport>,
 	authorization: AuthorizationReceiver,
 	fec: FecController,
 	failures: FailurePolicy,
@@ -214,6 +212,7 @@ impl PacketConsumer {
 		self.frame_number = 0;
 		self.sequence_number = 0;
 		self.fec_feedback.borrow_and_update();
+		self.loss_reports.borrow_and_update();
 		self.fec.restart(now);
 		self.encoder
 			.parity_level
@@ -225,7 +224,15 @@ impl PacketConsumer {
 		if self.fec_feedback.has_changed().unwrap_or(false) {
 			self.fec.observe(*self.fec_feedback.borrow_and_update());
 		}
-		self.fec.tick(Instant::now());
+		let now = Instant::now();
+		if self.loss_reports.has_changed().unwrap_or(false) {
+			let report = *self.loss_reports.borrow_and_update();
+			// Nightjar sends them to every host that takes them, whatever it chose.
+			if self.outputs.context.fec_choice == FecChoice::Auto {
+				self.fec.observe_interval(report, now);
+			}
+		}
+		self.fec.tick(now);
 		self.encoder
 			.parity_level
 			.store(self.fec.percentage(), Ordering::Relaxed);

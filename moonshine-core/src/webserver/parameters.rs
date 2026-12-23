@@ -3,6 +3,7 @@
 use crate::session::negotiation::{self, DisplayMode};
 use crate::session::stream::audio::{AudioChannels, SurroundParams};
 use crate::session::stream::control::input::gamepad::{self, GamepadInfo};
+use crate::session::stream::video::transport::fec::FecChoice;
 use crate::session::{ClientOptions, LaunchMetadata, ResumeRequest, SessionKeyData, SessionScope};
 use std::collections::HashMap;
 
@@ -215,8 +216,14 @@ pub(super) fn client_vrr_requested(params: &mut HashMap<String, String>) -> Resu
 fn client_options(params: &mut HashMap<String, String>, request: &str) -> Result<ClientOptions, Rejection> {
 	let vrr_requested = client_vrr_requested(params)
 		.map_err(|error| Rejection::invalid(format!("Invalid clientVrrRequested in {request} request: {error}.")))?;
+	let fec = match params.remove("rlFecPercentage") {
+		Some(value) => FecChoice::parse(&value)
+			.ok_or_else(|| Rejection::invalid(format!("Invalid rlFecPercentage in {request} request.")))?,
+		None => FecChoice::Host,
+	};
 	Ok(ClientOptions {
 		vrr_requested,
+		fec,
 		launch_curtain: params.remove("rlLaunchCurtain").is_some_and(|value| value == "1"),
 		acknowledges_frames: params.remove("rlLtrAck").is_some_and(|value| value.trim() == "1"),
 		gamepad: params

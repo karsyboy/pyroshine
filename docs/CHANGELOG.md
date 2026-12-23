@@ -23,7 +23,8 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Play times and collections in Nightjar.** Steam and Lutris games show when and how long you played them on this PC, and Steam games the collections they are in, except hidden games. See [play times](APPLICATION_CATALOG.md#play-times-and-collections).
 - **Turn the PC off from a device.** Nightjar can put the PC to sleep, hibernate it, restart it or shut it down while nothing is running. It is off until you set it up once and allow it for the device: see [turn the PC off from a device](TIPS.md#turn-the-pc-off-from-a-device).
 - **Continue a game on another device.** When a game already streams to another device, Nightjar says which one and offers **Continue here**. The other device then shows where the game went. Name your devices under **Clients** in the web interface.
-- **Smoother recovery from short dropouts with Nightjar.** After losing more than about a tenth of a second, the stream continues from a frame that Nightjar confirmed, instead of sending a large key frame. For H.264, HEVC and AV1 with Vulkan Video.
+- **Error correction chosen in Nightjar** (based on upstream Moonshine's, by Hans Gaiser). Its **Error correction** setting now works with Pyroshine: Automatic follows the loss Nightjar measures, or pick a fixed share. For H.264, HEVC and AV1; PyroWave keeps the PC's setting.
+- **Smoother recovery from short dropouts with Nightjar** (based on upstream Moonshine's, by Hans Gaiser). After losing more than about a tenth of a second, the stream continues from a frame that Nightjar confirmed, instead of sending a large key frame. For H.264, HEVC and AV1 with Vulkan Video.
 - **Copy and paste between Nightjar and a game.** Text and images copied on the device can be pasted in Game Mode, and the other way round. It is off until you allow **Clipboard** for the device and turn on Clipboard sync in Nightjar. See [copy and paste](TIPS.md#copy-and-paste-between-a-device-and-a-game).
 - **Run your own commands from Nightjar.** Name commands under **Settings → General → PC commands** and allow a device to run them, for example to lock the screen from the couch. No device may until you turn on **Run PC commands** for it. See [run commands on the PC from a device](TIPS.md#run-commands-on-the-pc-from-a-device).
 - **Stream Doctor in Nightjar.** When a stream stutters, Nightjar's Stream Doctor can now tell whether capture, conversion, encoding or sending on this PC made frames late, and try a lower bitrate with an undo.
@@ -45,6 +46,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Fixed
 
+- **Automatic error correction no longer costs quality on a clean link.** With `fec_mode = "auto"`, H.264, HEVC and AV1 streams gave up the highest possible share (25%) from the start, on top of the share in use.
 - **Copy and paste between Game Mode applications.** Wayland applications were never told what is on the clipboard, and X11 and Wayland ones did not share it.
 - **Two devices no longer fight over a stream.** A device whose stream another one took over saw only a broken connection, so it could reconnect and take the stream back. It is now told that its stream ended.
 - **Pens work again in Game Mode.** Since 0.16, no program received pen or stylus input from a client, because the pen was never announced to programs. A stroke is now also one contact, not a new one for every movement.
