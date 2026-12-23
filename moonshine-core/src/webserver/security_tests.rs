@@ -65,6 +65,7 @@ pub(super) fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 	let shutdown = ShutdownManager::new();
 	let server = Webserver {
 		probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+		listening_choices: Default::default(),
 		name: "SecurityTest".into(),
 		rtsp_port: 48010,
 		encryption_policy: Default::default(),
@@ -1152,6 +1153,23 @@ fn a_resume_asks_for_the_launch_curtain_with_1() {
 		let request =
 			super::parameters::resume_parameters(&mut params, None, crate::session::SessionScope::Any).unwrap();
 		assert_eq!(request.options.launch_curtain, asked, "{value:?}");
+	}
+}
+
+#[test]
+fn a_client_chooses_how_it_listens() {
+	for (value, expected) in [
+		(None, None),
+		(Some("on"), Some(true)),
+		(Some("off"), Some(false)),
+		(Some("1"), None),
+	] {
+		let mut params = launch_params(&[("audioNightMode", value), ("audioHeadphoneSurround", Some("on"))]);
+		let options = super::parameters::resume_parameters(&mut params, None, Default::default())
+			.unwrap()
+			.options;
+		assert_eq!(options.listening.night_mode, expected, "{value:?}");
+		assert_eq!(options.listening.headphone_surround, Some(true));
 	}
 }
 

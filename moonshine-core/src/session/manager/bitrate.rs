@@ -3,7 +3,16 @@
 use super::SessionManager;
 use super::state::SessionState;
 use crate::session::doctor::EncoderFacts;
+use crate::session::stream::audio::{ListeningChoice, ListeningSwitches};
 use crate::session::stream::video::{EncoderBackend, VideoCodec};
+
+/// How a client listens to its stream.
+pub(crate) struct ClientListening {
+	pub(crate) switches: std::sync::Arc<ListeningSwitches>,
+	/// What its launch or resume named.
+	pub(crate) named: ListeningChoice,
+	pub(crate) application_id: i32,
+}
 
 /// Why a live bitrate request was not staged.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,6 +116,31 @@ impl SessionManager {
 			Some(SessionState::Active(active)) => active.clipboard(),
 			_ => None,
 		}
+	}
+
+	/// How `client` listens to the stream it receives. `None` without one.
+	pub(crate) async fn listening(&self, client: &str) -> Option<ClientListening> {
+		let presence = *self.presence_tx.borrow();
+		let mut guard = self.core.lock().await;
+		let (generation, named) = {
+			let authorization = guard.authorization_tx.as_ref()?.borrow();
+			(authorization.generation(), authorization.options().listening)
+		};
+		if !presence.attached || presence.generation != generation {
+			return None;
+		}
+		let live = guard.live()?;
+		if live.record.owner.as_deref() != Some(client) {
+			return None;
+		}
+		let Some(SessionState::Active(active)) = &live.state else {
+			return None;
+		};
+		Some(ClientListening {
+			switches: active.listening(),
+			named,
+			application_id: live.record.context.application_id,
+		})
 	}
 
 	/// The stream that `client` receives: its generation, how it is encoded, and

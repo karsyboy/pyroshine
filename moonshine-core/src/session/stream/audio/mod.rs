@@ -24,8 +24,11 @@ mod delivery;
 mod desktop;
 mod encoder;
 mod frame_queue;
+mod headphones;
 mod interval_timer;
+mod listening;
 mod microphone;
+mod night;
 mod pulse_server;
 mod rtp;
 
@@ -37,6 +40,8 @@ pub use self::config::{
 use self::delivery::PacketHandler;
 pub(crate) use self::delivery::{AudioPacketMessage, DirectAudioTarget, DirectSendOutcome};
 pub(crate) use self::frame_queue::{AudioFrameReceiver, AudioFrameSender, audio_frame_channel};
+pub(crate) use self::listening::ListeningSwitches;
+pub use self::listening::{Listening, ListeningChoice};
 
 /// Handle returned by `AudioStream::start` that gates the encoder and packet handler.
 ///
@@ -49,6 +54,8 @@ pub(crate) struct AudioStartHandle {
 	packet_tx: mpsc::Sender<AudioPacketMessage>,
 	encoder_reconfigure_tx: crossbeam_channel::Sender<AudioEncoderReconfigure>,
 	pulse_reconfigure_tx: crossbeam_channel::Sender<PulseReconfigure>,
+	/// The client may switch these during its stream.
+	listening: Arc<ListeningSwitches>,
 }
 
 #[cfg(test)]
@@ -74,6 +81,7 @@ impl AudioStartHandle {
 			packet_tx,
 			encoder_reconfigure_tx: crossbeam_channel::unbounded().0,
 			pulse_reconfigure_tx: crossbeam_channel::unbounded().0,
+			listening: Arc::new(ListeningSwitches::new(&Default::default())),
 		};
 		(handle, pauses)
 	}
@@ -110,6 +118,10 @@ impl AudioStartHandle {
 		self.start.clone()
 	}
 
+	pub(crate) fn listening(&self) -> &Arc<ListeningSwitches> {
+		&self.listening
+	}
+
 	pub async fn pause_for_reconfigure(&self) -> Result<(), StreamError> {
 		let (ready, waiting) = tokio::sync::oneshot::channel();
 		self.packet_tx
@@ -136,7 +148,7 @@ impl AudioStartHandle {
 				.send(PulseReconfigure {
 					generation,
 					reconfigure_capture,
-					channels: context.audio_config.channels as u8,
+					channels: context.capture_channels() as u8,
 					packet_duration_ms: context.packet_duration_ms,
 					applied: pulse_applied,
 				})
@@ -147,6 +159,7 @@ impl AudioStartHandle {
 			})?;
 		}
 
+		self.listening.start(&context);
 		let (applied, waiting) = tokio::sync::oneshot::channel();
 		self.encoder_reconfigure_tx
 			.send(AudioEncoderReconfigure {
@@ -296,7 +309,7 @@ impl AudioStream {
 		}
 
 		// The audio source starts immediately: it has no network impact.
-		let channels = context.audio_config.channels as u8;
+		let channels = context.capture_channels() as u8;
 		let packet_duration_ms = context.packet_duration_ms;
 		let (frame_tx, frame_rx) = audio_frame_channel(3);
 		let (frame_recycle_tx, frame_recycle_rx) = crossbeam_channel::bounded(3);
@@ -337,6 +350,7 @@ impl AudioStream {
 		}
 
 		let (encoder_reconfigure_tx, reconfigure) = crossbeam_channel::unbounded();
+		let listening = Arc::new(ListeningSwitches::new(&context));
 		AudioEncoder {
 			sample_rate: CAPTURE_SAMPLE_RATE,
 			context,
@@ -351,6 +365,7 @@ impl AudioStream {
 			reconfigure,
 			start: start.waiter(),
 			demand,
+			listening: listening.clone(),
 		}
 		.spawn(self.stop)?;
 
@@ -359,6 +374,7 @@ impl AudioStream {
 			packet_tx,
 			encoder_reconfigure_tx,
 			pulse_reconfigure_tx,
+			listening,
 		})
 	}
 }
@@ -643,6 +659,7 @@ mod tests {
 				qos: false,
 				audio_config: AudioConfig::from_channels(channels, mask, cycle % 2 == 0),
 				encrypt_audio: cycle % 4 < 2,
+				listening: Default::default(),
 			};
 			let keys = ledger.publish(crate::session::SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([cycle as u8; 16]),

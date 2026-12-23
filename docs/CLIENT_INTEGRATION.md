@@ -93,6 +93,23 @@ quality. Rates are rounded to whole frames per second.
 
 A reconnect negotiates its mode again and starts from there.
 
+## Night mode and headphone surround
+
+The native API offers both to every paired client (`audio.night_mode`,
+`audio.headphone_surround`). `GET audio` reads them and `POST audio/settings` switches them
+for the client's own stream. `/launch` and `/resume` take `audioNightMode` and
+`audioHeadphoneSurround`, each `on` or `off`.
+
+A stream starts with what its launch names, else with what the client last switched for the
+same application since the server started, else with `[stream.audio]`. A change applies from
+the next packet and is never saved.
+
+Headphone surround needs the application's sound in 7.1. A stereo stream that starts with it
+captures 7.1; one that switches it on later gets it from its next stream (`next_stream`), and
+an application that is already running may stay in stereo until it restarts. Switched off
+again, 7.1 is mixed down as usual. A client that asked for surround places it itself
+(`client_surround`).
+
 ## Adapting the bitrate to the network
 
 With `[stream.video].adaptive_bitrate`, off by default, the host lowers the video bitrate

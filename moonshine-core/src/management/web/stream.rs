@@ -553,6 +553,7 @@ fn negotiate(management: &Management, request: &StreamRequest, peer: IpAddr) -> 
 		// 1280), so surround uses the normal quality.
 		audio_config,
 		encrypt_audio: false,
+		listening: config.stream.audio.listening(),
 	};
 
 	let fec_percent = config.stream.video.fec_percentage.min(100);

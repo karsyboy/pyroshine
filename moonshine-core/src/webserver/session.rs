@@ -56,8 +56,17 @@ impl Webserver {
 		}
 	}
 
-	/// Leave out what the operator does not offer or allow the client.
-	fn grant_options(&self, mut options: ClientOptions, client: Option<&str>) -> ClientOptions {
+	/// Leave out what the operator does not offer or allow the client, and add
+	/// what it last switched for `application`.
+	fn grant_options(
+		&self,
+		mut options: ClientOptions,
+		client: Option<&str>,
+		application: Option<i32>,
+	) -> ClientOptions {
+		if let (Some(client), Some(application)) = (client, application) {
+			options.remembered_listening = self.listening_choices.of(client, application);
+		}
 		options.launch_curtain &= self.offers.launch_curtain;
 		if client.is_some_and(|client| !self.client_manager.permissions(client).controllers) {
 			options.controllers.clear();
@@ -213,7 +222,7 @@ impl Webserver {
 		launch_metadata.set_application(entry);
 		launch_metadata.client_name = self.launch_client_name(client_identity.as_deref());
 
-		let options = self.grant_options(request.options, client_identity.as_deref());
+		let options = self.grant_options(request.options, client_identity.as_deref(), Some(application_id));
 		let scope = self.session_scope(client_identity.as_deref());
 		if !self.session_manager.admits_scope(&scope).await {
 			return Err(other_owner().into());
@@ -352,7 +361,12 @@ impl Webserver {
 			.with_rtsp_encryption(encrypted_rtsp);
 		let scope = self.session_scope(client_identity.as_deref());
 		let mut request = resume_parameters(params, client_identity, scope)?;
-		request.options = self.grant_options(request.options, request.client_identity.as_deref());
+		let application = match request.client_identity.as_deref() {
+			Some(client) => self.session_manager.client_session(client).await.1,
+			None => None,
+		}
+		.map(|session| session.application_id);
+		request.options = self.grant_options(request.options, request.client_identity.as_deref(), application);
 		// Do not consume the key when nothing runs: the client answers this by
 		// launching instead, and Nightjar sends the same key again for that.
 		if self.session_manager.nothing_to_resume().await {

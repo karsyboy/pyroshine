@@ -477,3 +477,23 @@ async fn the_clipboard_is_for_a_permitted_client_that_streams() {
 	assert_eq!(send(Some("trusted"), "type=files").await, 400);
 	assert_eq!(send(Some("trusted"), "type=text").await, 403, "no stream");
 }
+
+/// Both are offered, and say so when there is no stream to change.
+#[tokio::test]
+async fn listening_needs_the_clients_own_stream() {
+	let host = host().await;
+	let features = host.get("owner", "capabilities").await["features"].clone();
+	for feature in ["audio.night_mode", "audio.headphone_surround"] {
+		assert!(features.as_array().unwrap().contains(&json!(feature)), "{features}");
+	}
+	let audio = host.get("owner", "audio").await;
+	assert_eq!(audio["settings"][0]["reason"], "no_session");
+	let change = json!({ "changes": [{ "id": "audio.night_mode", "value": true }] }).to_string();
+	let answer = host.native(Some("owner"), "POST", "audio/settings", "", &change).await;
+	assert_eq!(
+		(answer.status, &answer.body["error"]["code"]),
+		(409, &json!("no_session"))
+	);
+	let answer = host.native(None, "GET", "audio", "", "").await;
+	assert_eq!(answer.status, 403);
+}

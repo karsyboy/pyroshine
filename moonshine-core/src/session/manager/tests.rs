@@ -34,6 +34,7 @@ fn audio() -> AudioStreamContext {
 		qos: true,
 		audio_config: AudioConfig::from_channels(AudioChannels::Stereo, 0x3, true),
 		encrypt_audio: false,
+		listening: Default::default(),
 	}
 }
 

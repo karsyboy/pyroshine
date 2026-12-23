@@ -57,6 +57,11 @@ impl Refusal {
 		}
 	}
 
+	#[cfg(test)]
+	pub(super) fn status(&self) -> StatusCode {
+		self.status
+	}
+
 	pub(super) fn not_offered() -> Self {
 		Self::new(StatusCode::NOT_FOUND, "not_found", "This PC does not offer that.")
 	}
@@ -142,8 +147,12 @@ impl Webserver {
 			drop(authorization);
 			return self.device_approval(client, permissions, action, &body).await;
 		}
+		if let (&Method::POST, "audio/settings") = (&method, route.as_str()) {
+			return self.change_listening(client, &body).await;
+		}
 		no_arguments(&body)?;
 		match (method, route.as_str()) {
+			(Method::GET, "audio") => self.listening(client).await,
 			(Method::GET, "capabilities") => Ok(json_response(StatusCode::OK, &self.capabilities(permissions).await)),
 			(Method::GET, "stream/doctor") => self.examine_stream(client, permissions).await,
 			(Method::GET, "power") => self.power_offer(client, permissions).await,
@@ -242,6 +251,7 @@ impl Webserver {
 		]
 		.map(String::from)
 		.to_vec();
+		features.extend(super::listening::FEATURES.map(String::from));
 		features.extend(self.power_features().await);
 		if self.webserver_config.enable_pairing {
 			features.push("pairing.approve".into());

@@ -7,11 +7,12 @@ use async_shutdown::ShutdownManager;
 use crossbeam_channel::{RecvTimeoutError, TryRecvError};
 use tokio::sync::mpsc;
 
+use super::listening::Listener;
 use super::pulse_server::AudioFrame;
 use super::rtp::{MAX_OPUS_PAYLOAD_SIZE, NR_PARITY_SHARDS, RtpPacketizer, audio_iv};
 use super::{
 	AudioEncoderReconfigure, AudioFrameReceiver, AudioPacketMessage, AudioStreamContext, DirectAudioTarget,
-	DirectSendOutcome, OpusStreamConfig,
+	DirectSendOutcome, ListeningSwitches, OpusStreamConfig,
 };
 use crate::crypto::encrypt_cbc_in_place;
 use crate::session::error::StreamSetupError;
@@ -42,6 +43,7 @@ pub(super) struct AudioEncoder {
 	pub start: StartWaiter,
 	/// Whether a client wants encoded audio.
 	pub demand: MediaDemand,
+	pub listening: Arc<ListeningSwitches>,
 }
 
 /// Where encoded packets go.
@@ -105,6 +107,7 @@ impl AudioEncoder {
 			opus,
 			rtp: RtpPacketizer::new(self.context.packet_duration_ms),
 			encrypt: self.context.encrypt_audio,
+			listener: Listener::new(self.listening.clone(), &self.context),
 			link: self,
 			stop,
 		};
@@ -160,6 +163,7 @@ struct EncoderThread {
 	opus: opus::MSEncoder,
 	rtp: RtpPacketizer,
 	encrypt: bool,
+	listener: Listener,
 	link: AudioEncoder,
 	stop: ShutdownManager<SessionShutdownReason>,
 }
@@ -172,8 +176,8 @@ impl EncoderThread {
 		for _ in 0..SEED_FRAMES {
 			self.recycle(Vec::new());
 		}
-		while let Some(frame) = self.next_frame() {
-			let delivered = self.encode(&frame.buf);
+		while let Some(mut frame) = self.next_frame() {
+			let delivered = self.encode(&mut frame.buf);
 			self.recycle(frame.buf);
 			if !delivered {
 				tracing::debug!("The audio packet handler ended.");
@@ -260,6 +264,7 @@ impl EncoderThread {
 		self.opus = create_encoder(self.link.sample_rate, &context)?;
 		self.rtp = RtpPacketizer::new(context.packet_duration_ms);
 		self.encrypt = context.encrypt_audio;
+		self.listener = Listener::new(self.link.listening.clone(), &context);
 		self.link.generation = generation;
 		self.link.keys = keys;
 		while let Ok(stale) = self.link.frames.try_recv() {
@@ -270,7 +275,8 @@ impl EncoderThread {
 
 	/// Encode and send one frame, with the repair packets of a block it
 	/// completes. False when the packet handler is gone.
-	fn encode(&mut self, pcm: &[f32]) -> bool {
+	fn encode(&mut self, captured: &mut [f32]) -> bool {
+		let pcm = self.listener.process(captured);
 		let sequence_number = self.rtp.sequence_number();
 		let payload = self.rtp.payload();
 		let encoded = match self.opus.encode_float(pcm, &mut payload[..MAX_OPUS_PAYLOAD_SIZE]) {
@@ -363,6 +369,7 @@ mod tests {
 				handler: packets,
 				direct: None,
 			},
+			listening: Arc::new(ListeningSwitches::new(&Default::default())),
 			reconfigure: command_rx,
 			start: start.waiter(),
 			demand: demand.clone(),
@@ -439,6 +446,7 @@ mod tests {
 				handler: packets,
 				direct: None,
 			},
+			listening: Arc::new(ListeningSwitches::new(&Default::default())),
 			reconfigure: command_rx,
 			start: start.waiter(),
 			demand: crate::session::stream::MediaDemand::new(),
@@ -516,6 +524,7 @@ mod tests {
 		let mut context = AudioStreamContext {
 			packet_duration_ms: 5,
 			encrypt_audio: true,
+			listening: Default::default(),
 			..Default::default()
 		};
 		AudioEncoder {
@@ -529,6 +538,7 @@ mod tests {
 				handler: packets,
 				direct: None,
 			},
+			listening: Arc::new(ListeningSwitches::new(&Default::default())),
 			reconfigure: command_rx,
 			start: start.waiter(),
 			demand: crate::session::stream::MediaDemand::new(),

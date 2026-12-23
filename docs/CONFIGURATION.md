@@ -309,6 +309,8 @@ Requests whose datagram would exceed one UDP payload (65507 bytes) are rejected.
 | `port` | integer, `48000` | Audio listener port (UDP). |
 | `quality` | string, `"standard"` | Opus bitrate of stereo and normal-quality surround audio: `standard`, `high` or `maximum` (table below). |
 | `opus_complexity` | integer, `10` | Opus encoder complexity from `0` to `10`. Lower values use less host CPU; values outside this range are rejected. |
+| `night_mode` | boolean, `false` | Streams start with night mode: quiet sounds such as speech come up and loud ones go down. Nightjar can switch it for its own stream. |
+| `headphone_surround` | boolean, `false` | Stereo streams start with headphone surround: applications play in 7.1, which is placed around a headphone listener. Off, or for a client that asks for surround itself, nothing changes. Nightjar can switch it for its own stream. |
 | `microphone` | boolean, `true` | Let clients send their microphone (Nightjar's **Send microphone to the PC**). The client turns it on; nothing is received otherwise. Game Mode applications get it as the default input device; in Desktop Mode, choose **Pyroshine client microphone** as the input. |
 | `microphone_port` | integer, `48001` | Microphone listener port (UDP), used while `microphone` is on. |
 

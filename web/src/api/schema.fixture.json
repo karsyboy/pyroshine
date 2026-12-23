@@ -84,8 +84,10 @@
     },
     "stream": {
       "audio": {
+        "headphone_surround": false,
         "microphone": true,
         "microphone_port": 48001,
+        "night_mode": false,
         "opus_complexity": 10,
         "port": 48000,
         "quality": "standard"
@@ -385,6 +387,34 @@
         },
         "label": "Opus complexity",
         "path": "stream.audio.opus_complexity",
+        "required": false,
+        "section": "audio"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": null,
+        "help": "Streams start with quiet sounds louder and loud ones softer, for listening at a low volume. Nightjar can switch it for its own stream.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Night mode",
+        "path": "stream.audio.night_mode",
+        "required": false,
+        "section": "audio"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": null,
+        "help": "Stereo streams start with the application's 7.1 sound placed around a headphone listener. Nightjar can switch it for its own stream.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Headphone surround",
+        "path": "stream.audio.headphone_surround",
         "required": false,
         "section": "audio"
       },

@@ -385,6 +385,7 @@ mod audio_details_tests {
 			qos: false,
 			audio_config: config,
 			encrypt_audio: true,
+			listening: Default::default(),
 		});
 		assert_eq!(stereo.quality.as_deref(), Some("maximum"));
 		assert!(!stereo.high_quality);
@@ -399,6 +400,7 @@ mod audio_details_tests {
 			qos: false,
 			audio_config: AudioConfig::from_channels(AudioChannels::Surround71, 0x63f, true),
 			encrypt_audio: false,
+			listening: Default::default(),
 		});
 		assert_eq!(surround.quality.as_deref(), Some("standard"));
 		assert!(surround.high_quality);

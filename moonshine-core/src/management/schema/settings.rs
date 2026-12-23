@@ -205,6 +205,20 @@ fn audio() -> Section {
 			integer(0.0, 10.0, None),
 		),
 		setting(
+			"stream.audio.night_mode",
+			"Night mode",
+			"Streams start with quiet sounds louder and loud ones softer, for listening at a low volume. \
+			 Nightjar can switch it for its own stream.",
+			FieldKind::Bool,
+		),
+		setting(
+			"stream.audio.headphone_surround",
+			"Headphone surround",
+			"Stereo streams start with the application's 7.1 sound placed around a headphone listener. \
+			 Nightjar can switch it for its own stream.",
+			FieldKind::Bool,
+		),
+		setting(
 			"stream.audio.microphone",
 			"Client microphone",
 			"Let clients that offer it (Nightjar) send their microphone. Applications hear it as the \

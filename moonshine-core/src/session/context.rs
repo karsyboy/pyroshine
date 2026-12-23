@@ -3,6 +3,7 @@
 use super::application::ApplicationConfig;
 use super::keys::SessionKeyData;
 use crate::session::stream::audio::AudioChannels;
+use crate::session::stream::audio::ListeningChoice;
 use crate::session::stream::control::input::gamepad::{GamepadInfo, VirtualIdentity};
 use crate::session::stream::video::transport::fec::FecChoice;
 use std::net::IpAddr;
@@ -82,6 +83,10 @@ pub struct ClientOptions {
 	/// It confirms the frames marked for it, so that the encoder can fall back on
 	/// one of them after a loss (`rlLtrAck`).
 	pub acknowledges_frames: bool,
+	/// How it wants to listen: as its launch says, or else as it last switched
+	/// it for this application.
+	pub listening: ListeningChoice,
+	pub remembered_listening: ListeningChoice,
 	/// Its error correction for the video (`rlFecPercentage`).
 	pub fec: FecChoice,
 	/// The virtual pad for all its controllers (`rlGamepad`), before the host's

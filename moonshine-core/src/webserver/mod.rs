@@ -41,6 +41,7 @@ mod authorization;
 pub(crate) mod clipboard;
 mod config;
 mod device_approval;
+mod listening;
 mod native_api;
 mod parameters;
 mod power;
@@ -111,6 +112,8 @@ pub struct Webserver {
 	/// Pending confirmations of `/launch` replacing the running application.
 	replacements: std::sync::Arc<std::sync::Mutex<ReplacementConfirmations>>,
 	shutdown: ShutdownManager<ShutdownReason>,
+	/// What clients last switched for their listeners.
+	listening_choices: std::sync::Arc<listening::ListeningChoices>,
 	limits: WebLimits,
 }
 
@@ -166,6 +169,7 @@ impl Webserver {
 				.collect(),
 			power: Default::default(),
 			replacements: Default::default(),
+			listening_choices: Default::default(),
 			shutdown,
 			limits: WebLimits::default(),
 		};
