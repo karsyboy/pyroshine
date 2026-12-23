@@ -28,6 +28,8 @@ mod bandwidth;
 pub(crate) use bandwidth::{routed_interface, routed_link_mbps};
 #[cfg(test)]
 mod bandwidth_tests;
+#[cfg(test)]
+mod native_api_tests;
 mod pairing;
 #[cfg(test)]
 mod security_tests;
@@ -35,6 +37,7 @@ mod security_tests;
 mod applications;
 mod authorization;
 mod config;
+pub(crate) mod native_api;
 mod parameters;
 mod replacement;
 mod responses;
@@ -216,6 +219,9 @@ impl Webserver {
 			(&Method::GET, "/pair") => self.pair(params, &caller).await,
 			(&Method::GET, "/pyrowave-bandwidth-probe") if caller.https => {
 				return Ok(self.bandwidth_probe(&caller).await);
+			},
+			(_, path) if caller.https && path.starts_with(native_api::PREFIX) => {
+				self.native_api(request, &caller).await
 			},
 			(&Method::GET, path) if caller.https && PAIRED_ROUTES.contains(&path) => {
 				self.serve_paired(path, params, &caller).await

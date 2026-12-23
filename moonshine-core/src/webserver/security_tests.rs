@@ -47,13 +47,13 @@ const LOCAL: &str = "127.0.0.1:40000";
 /// The attributes of the `/resume` answer when no session runs.
 const NOTHING_TO_RESUME: &str = "status_code=\"503\" status_message=\"No running app to resume\"";
 
-struct Fixture {
-	server: Webserver,
-	client_manager: ClientManager,
+pub(super) struct Fixture {
+	pub(super) server: Webserver,
+	pub(super) client_manager: ClientManager,
 	_directory: tempfile::TempDir,
 }
 
-fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
+pub(super) fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 	let directory = tempfile::tempdir().unwrap();
 	let (server_cert, server_key) = crate::tls::create_certificate().unwrap();
 	let certificate = directory.path().join("host.pem");
@@ -98,15 +98,25 @@ fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 
 /// One HTTP/1.1 exchange over an in-memory connection from `peer`.
 async fn http(server: &Webserver, peer: &str, request: String) -> (u16, String) {
+	let local = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), HTTP_PORT));
+	let response = exchange(server, caller(peer.parse().unwrap(), local, false), request).await;
+	let status = response[9..12].parse().unwrap();
+	let body = response
+		.split_once("\r\n\r\n")
+		.map(|(_, body)| body.to_string())
+		.unwrap();
+	(status, body)
+}
+
+/// The whole answer to `request`, sent as `caller`.
+pub(super) async fn exchange(server: &Webserver, caller: Caller, request: String) -> String {
 	let (client, serving) = tokio::io::duplex(256 * 1024);
 	let server = server.clone();
-	let peer: SocketAddr = peer.parse().unwrap();
 	let task = tokio::spawn(async move {
-		let local = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), HTTP_PORT));
 		server
 			.serve_http(
 				TokioIo::new(serving),
-				caller(peer, local, false),
+				caller,
 				crate::ingress::ConnectionActivity::untracked(),
 			)
 			.await;
@@ -116,13 +126,7 @@ async fn http(server: &Webserver, peer: &str, request: String) -> (u16, String) 
 	let mut response = Vec::new();
 	read.read_to_end(&mut response).await.unwrap();
 	task.await.unwrap();
-	let response = String::from_utf8(response).unwrap();
-	let status = response[9..12].parse().unwrap();
-	let body = response
-		.split_once("\r\n\r\n")
-		.map(|(_, body)| body.to_string())
-		.unwrap();
-	(status, body)
+	String::from_utf8(response).unwrap()
 }
 
 fn get(path: &str, host: &str) -> String {
@@ -254,7 +258,7 @@ impl PairingClient {
 }
 
 /// A caller without a TLS certificate.
-fn caller(address: SocketAddr, local_address: Option<SocketAddr>, https: bool) -> Caller {
+pub(super) fn caller(address: SocketAddr, local_address: Option<SocketAddr>, https: bool) -> Caller {
 	Caller {
 		address,
 		local_address,
@@ -1031,7 +1035,7 @@ async fn malformed_resume_from_another_client_preserves_reported_address() {
 	server.session_manager.stop_session().await.unwrap();
 }
 
-fn session_context(client_ip: IpAddr) -> SessionContext {
+pub(super) fn session_context(client_ip: IpAddr) -> SessionContext {
 	SessionContext {
 		application: Default::default(),
 		application_id: 1,
@@ -1679,6 +1683,8 @@ async fn serverinfo_advertises_client_feature_versions() {
 		)
 	);
 	assert_eq!(xml_value(&body, "PenBarrelRollVersion"), "1");
+	// Served, but only to a paired client: this one is not.
+	assert_eq!(xml_value(&body, "NativeApiVersion"), "0");
 	assert_eq!(xml_value(&body, "HostPlatform"), "linux");
 	assert_eq!(xml_value(&body, "ControllerPreparation"), "1");
 	assert_eq!(xml_value(&body, "GamepadOverrideVersion"), "1");

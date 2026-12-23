@@ -47,7 +47,7 @@ fn other_owner() -> Rejection {
 impl Webserver {
 	/// The sessions the client's permissions let it end, replace or resume.
 	/// Local callers have no certificate and no restrictions.
-	fn session_scope(&self, client: Option<&str>) -> SessionScope {
+	pub(super) fn session_scope(&self, client: Option<&str>) -> SessionScope {
 		match client {
 			Some(client) if !self.client_manager.permissions(client).other_sessions => {
 				SessionScope::OwnedBy(client.to_string())

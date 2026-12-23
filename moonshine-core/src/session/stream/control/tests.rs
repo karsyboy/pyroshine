@@ -624,7 +624,6 @@ mod enet {
 				controls: ClientControls {
 					phase_lock: Some(phase_lock_tx),
 					cursor: Some(CursorEndpoint { separate, view }),
-					pause: Some(pause.clone()),
 					pause_after_disconnect,
 				},
 			}
@@ -639,6 +638,7 @@ mod enet {
 						foreground,
 						steam_game: None,
 					},
+					pause: Some(pause.clone()),
 				},
 				video_handle.clone(),
 				audio_trigger,
@@ -1182,6 +1182,39 @@ mod enet {
 		assert_eq!(server.pauses(), (1, 1));
 		assert_eq!(server.resets().len(), 1);
 		server.assert_alive("resumed session");
+		server.cancel().await;
+	}
+
+	/// A client told to go is detached as if it had left, and cannot come back
+	/// without another resume; the session goes on.
+	#[tokio::test]
+	async fn a_dismissed_client_leaves_the_session_running() {
+		let mut server = Server::start(60);
+		let mut client = server.connect().await;
+		client.send(&KEY, &start_b()).await;
+		client.send(&KEY, &key_down_a()).await;
+		assert!(server.authorization_tx.send_if_modified(StreamAuthorization::dismiss));
+		client.pump(Duration::from_millis(50)).await;
+		assert_eq!(server.resets(), vec![vec![30]], "held key released");
+		assert_eq!(server.pauses(), (1, 1));
+		let presence = *server.presence.borrow();
+		assert!(!presence.attached && presence.was_attached);
+		assert!(
+			client
+				.feedback(&KEY)
+				.iter()
+				.any(|message| message.starts_with(&0x0109_u16.to_le_bytes())),
+			"told that it is over, so that it does not reconnect"
+		);
+		client.send(&KEY, &key_down_a()).await;
+		assert_eq!(server.presses(), 1, "only the press before");
+		assert!(!server.authorization_tx.borrow().admits_peer(CLIENT_IP.into()));
+		server.assert_alive("the session goes on");
+
+		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
+		let mut next = server.connect().await;
+		next.send(&NEW_KEY, &key_down_a()).await;
+		assert_eq!(server.presses(), 1);
 		server.cancel().await;
 	}
 

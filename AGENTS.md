@@ -56,7 +56,7 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | `app_scanner/` | Application catalog: launcher scanners, change watching, stable IDs and visibility (`library.toml`), reconciliation, box art, worker |
 | `extensions.rs` | Everything advertised beyond stock Moonlight in `/serverinfo` and DESCRIBE; list a control message only once it is handled |
 | `clients.rs`, `state.rs`, `durable.rs`, `tls.rs`, `crypto.rs` | Paired-client trust and permissions, durable `state.toml`, atomic private writes, TLS identity, AES helpers |
-| `webserver/` | GameStream HTTP/HTTPS API, operator pairing, PyroWave bandwidth probe |
+| `webserver/` | GameStream HTTP/HTTPS API, Rubylight's native API (`native_api.rs`), operator pairing, PyroWave bandwidth probe |
 | `rtsp.rs`, `rtsp/`, `ingress.rs`, `discovery.rs` | RTSP server and negotiation (`announce.rs`); bounded connection supervision; mDNS |
 | `session/manager.rs`, `session/manager/`, `session/system.rs`, `session/lifecycle.rs` | Session states, transitions, teardown ownership; the production backend that creates resources; worker guards and start latches |
 | `session/ids.rs`, `session/error.rs`, `session/failure.rs` | Distinct epoch, authorization and transition ids; typed session, stream and stream-setup errors; operator-facing failures |

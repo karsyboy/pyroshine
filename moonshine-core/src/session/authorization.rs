@@ -63,6 +63,8 @@ pub struct StreamAuthorization {
 	options: ClientOptions,
 	/// The browser this generation streams to, instead of a network client.
 	browser: Option<Arc<BrowserEndpoint>>,
+	/// Its client was told to go; only another resume lets one stream again.
+	dismissed: bool,
 	/// What the client may send. Unlike the rest, it can change within the
 	/// generation: the operator edits it while the client streams.
 	permissions: ClientPermissions,
@@ -88,6 +90,7 @@ impl StreamAuthorization {
 			session_id_v1: false,
 			options: ClientOptions::default(),
 			browser: None,
+			dismissed: false,
 			permissions: ClientPermissions::ALL,
 		})
 	}
@@ -101,6 +104,16 @@ impl StreamAuthorization {
 	/// The browser this generation streams to.
 	pub(crate) fn browser(&self) -> Option<&Arc<BrowserEndpoint>> {
 		self.browser.as_ref()
+	}
+
+	/// End this generation's stream; the session goes on. Returns whether it was
+	/// not ended before.
+	pub(crate) fn dismiss(&mut self) -> bool {
+		!std::mem::replace(&mut self.dismissed, true)
+	}
+
+	pub(crate) fn dismissed(&self) -> bool {
+		self.dismissed
 	}
 
 	/// What the generation's client may send.
@@ -155,9 +168,9 @@ impl StreamAuthorization {
 	}
 
 	/// Whether a TCP/UDP peer address belongs to the authorized client. Never for a browser's
-	/// generation: its client is not on the network.
+	/// generation, whose client is not on the network, or for one that was told to go.
 	pub fn admits_peer(&self, ip: IpAddr) -> bool {
-		self.browser.is_none() && canonical_ip(ip) == self.client_ip
+		self.browser.is_none() && !self.dismissed && canonical_ip(ip) == self.client_ip
 	}
 
 	/// Whether a datagram may (re)discover the client endpoint of a media stream.

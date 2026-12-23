@@ -137,6 +137,7 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 						foreground: live.record.foreground.clone(),
 						steam_game: live.record.steam_game.clone(),
 					},
+					pause: live.record.pause.clone(),
 					stop: live.record.stop.clone(),
 				},
 			),

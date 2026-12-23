@@ -97,6 +97,16 @@ pub(crate) fn derived_id(key: &str, attempt: u32) -> i32 {
 	if id == 0 { 1 } else { id }
 }
 
+/// A UUID (version 8, custom) for the Moonlight ID `id`.
+pub(crate) fn app_uuid(id: i32) -> String {
+	let digest = Sha256::new()
+		.chain_update(b"pyroshine-application-uuid\0")
+		.chain_update(id.to_le_bytes())
+		.finalize();
+	let bytes = digest[..16].try_into().expect("16 bytes");
+	uuid::Builder::from_custom_bytes(bytes).into_uuid().to_string()
+}
+
 fn unix_seconds() -> u64 {
 	std::time::SystemTime::now()
 		.duration_since(std::time::UNIX_EPOCH)

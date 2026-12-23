@@ -20,7 +20,7 @@ The manager's parts are in `session/manager/`:
 | `launch.rs`, `reconnect.rs`, `teardown.rs` | The transitions |
 | `backend.rs` | `SessionBackend`, the seam to everything that creates resources; `session/system.rs` is the production one |
 | `session_core.rs` | The lock, status publication and queries |
-| `bitrate.rs`, `browser.rs`, `desktop.rs`, `away.rs` | Live bitrate requests, the web interface's Play page, Desktop Mode's deadlines, ending a Game Mode session whose client stays away |
+| `bitrate.rs`, `browser.rs`, `desktop.rs`, `away.rs`, `client_view.rs` | Live bitrate requests, the web interface's Play page, Desktop Mode's deadlines, ending a Game Mode session whose client stays away, what one paired client may see of the session |
 
 A refused request names its reason (`SessionError`) to the caller and changes
 nothing.

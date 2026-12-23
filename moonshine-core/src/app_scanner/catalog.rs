@@ -28,7 +28,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use super::identity::{IdentityStore, derived_id, legacy_id, title_key};
+use super::identity::{IdentityStore, app_uuid, derived_id, legacy_id, title_key};
 use super::overrides::{ApplicationOverride, ClearField};
 use super::{ArtworkOrigin, Discovered, ScannerKind};
 use crate::session::application::ApplicationConfig;
@@ -93,6 +93,12 @@ pub struct CatalogEntry {
 }
 
 impl CatalogEntry {
+	/// The entry's UUID in the native API, which knows no Moonlight IDs. It follows
+	/// the ID, so it survives renames as the ID does.
+	pub fn uuid(&self) -> String {
+		app_uuid(self.id)
+	}
+
 	pub fn is_manual(&self) -> bool {
 		matches!(self.origin, Origin::Manual { .. })
 	}

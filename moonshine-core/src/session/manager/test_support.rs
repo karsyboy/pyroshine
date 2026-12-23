@@ -54,6 +54,7 @@ impl SessionManager {
 				steam_game: None,
 				streams: None,
 				application_unit: None,
+				pause: None,
 				start_latches: Vec::new(),
 				started_at: SystemTime::now(),
 				first_generation: None,

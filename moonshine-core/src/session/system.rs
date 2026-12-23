@@ -11,7 +11,6 @@ use super::failure::{SessionFailure, StopCauseSlot};
 use super::inhibit::SleepInhibitor;
 use super::lifecycle::StartLatch;
 use super::manager::{ResumePlan, SessionBackend, SessionManagerConfig, SessionShutdownReason, StartRequest};
-use super::pause::GamePause;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::stream::audio::AudioSource;
 use crate::session::stream::audio::AudioStream;
@@ -26,7 +25,6 @@ use crate::session::stream::video::VideoStreamContext;
 use crate::session::stream::video::VideoStreamHandle;
 use crate::session::stream::video::VideoStreamIo;
 use async_shutdown::ShutdownManager;
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -287,12 +285,6 @@ impl InitializedSession {
 		} else {
 			Vec::new()
 		};
-		// Desktop Mode launches nothing that could be paused.
-		let pause = context
-			.application
-			.mode
-			.is_game()
-			.then(|| Arc::new(GamePause::new(application_unit_name())));
 		let control_stream = ControlStream::new(
 			control,
 			config.address.clone(),
@@ -300,7 +292,6 @@ impl InitializedSession {
 			ClientControls {
 				phase_lock: endpoints.phase_lock,
 				cursor: endpoints.cursor,
-				pause,
 				pause_after_disconnect: config.pause_after_disconnect,
 			},
 			device_tag,
@@ -499,6 +490,7 @@ impl LaunchedSession {
 			generation,
 			authorization_rx,
 			launch,
+			pause,
 			stop,
 		} = request;
 
@@ -534,7 +526,7 @@ impl LaunchedSession {
 		let video_handle_for_resume = video_handle.clone();
 
 		// Start control stream — receives both handles.
-		let control_ctx = ControlStreamContext::new(&context, authorization_rx, presence_tx, launch);
+		let control_ctx = ControlStreamContext::new(&context, authorization_rx, presence_tx, launch, pause);
 		control_stream.start(
 			stream_timeout,
 			control_ctx,
