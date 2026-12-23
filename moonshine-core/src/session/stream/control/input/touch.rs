@@ -73,9 +73,33 @@ pub(crate) struct Pen {
 	pub pressure_or_distance: f32,
 	pub rotation: u16,
 	pub tilt: u8,
+	/// Rotation about the pen's own axis, in degrees clockwise (0 to 359), if
+	/// the client tells it.
+	pub barrel_roll: Option<u16>,
 }
 
+/// `PenBarrelRollVersion` in `/serverinfo`: [`Pen::with_barrel_roll`] is taken.
+pub(crate) const BARREL_ROLL_VERSION: u8 = 1;
+
+const BARREL_ROLL_UNKNOWN: u16 = 0xFFFF;
+
 impl Pen {
+	/// A pen event with the roll (u16) and a reserved u16 after it.
+	pub fn with_barrel_roll(buffer: &[u8]) -> Result<Self, InputError> {
+		let buffer: &[u8; POINTER_PAYLOAD_SIZE + 4] = payload("a pen event with its roll", buffer)?;
+		let roll = u16::from_le_bytes([buffer[POINTER_PAYLOAD_SIZE], buffer[POINTER_PAYLOAD_SIZE + 1]]);
+		if roll >= 360 && roll != BARREL_ROLL_UNKNOWN {
+			return Err(InputError::Unknown {
+				what: "pen roll",
+				value: roll.into(),
+			});
+		}
+		Ok(Self {
+			barrel_roll: (roll < 360).then_some(roll),
+			..Self::from_bytes(buffer)?
+		})
+	}
+
 	pub fn from_bytes(buffer: &[u8]) -> Result<Self, InputError> {
 		let buffer: &[u8; POINTER_PAYLOAD_SIZE] = payload("a pen event", buffer)?;
 
@@ -104,6 +128,7 @@ impl Pen {
 			pressure_or_distance,
 			rotation: u16::from_le_bytes(buffer[16..18].try_into().unwrap()),
 			tilt: buffer[18],
+			barrel_roll: None,
 		})
 	}
 }
@@ -148,6 +173,19 @@ mod tests {
 		assert_eq!(pen.pressure_or_distance, 0.6);
 		assert_eq!(pen.rotation, 270);
 		assert_eq!(pen.tilt, 35);
+		assert_eq!(pen.barrel_roll, None);
+
+		let rolled = |roll: u16| {
+			let mut rolled = payload.to_vec();
+			rolled.extend(roll.to_le_bytes());
+			rolled.extend([0, 0]);
+			Pen::with_barrel_roll(&rolled)
+		};
+		let pen = rolled(359).unwrap();
+		assert_eq!((pen.x, pen.tilt, pen.barrel_roll), (0.25, 35, Some(359)));
+		assert_eq!(rolled(0xFFFF).unwrap().barrel_roll, None);
+		assert!(rolled(360).is_err());
+		assert!(Pen::with_barrel_roll(&payload).is_err());
 	}
 
 	#[test]

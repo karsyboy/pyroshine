@@ -203,6 +203,8 @@ pub(crate) enum CaptureInputEvent {
 		pressure_or_distance: f32,
 		rotation: u16,
 		tilt: u8,
+		/// Degrees clockwise about the pen's own axis.
+		barrel_roll: Option<u16>,
 	},
 	/// Text received from the Moonlight clipboard ("type clipboard text").
 	/// Committed to the focused client via the text-input protocol.

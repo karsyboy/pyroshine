@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::hardware_metrics;
 use crate::session::capture::phase_lock;
 use crate::session::stream::control::input::gamepad::ControllerIdentity;
+use crate::session::stream::control::input::touch::BARREL_ROLL_VERSION;
 use crate::session::stream::control::{cursor, keyboard_layout, launch_curtain, overlay, pause};
 use crate::session::stream::video::pipeline_rates;
 
@@ -77,7 +78,12 @@ pub(crate) fn describe_lines(offers: SessionOffers) -> String {
 		.collect();
 	// `captureTiming`: a client that opts in finds each frame's capture time
 	// after the frame header (`FrameInfo::capture_time`).
-	format!("a=x-rl-control:{}\r\na=x-ss-video.captureTiming:1\r\n", ids.join(","))
+	let mut lines = format!("a=x-rl-control:{}\r\na=x-ss-video.captureTiming:1\r\n", ids.join(","));
+	// Desktop Mode takes no pen.
+	if offers.game_mode {
+		lines += &format!("a=x-ss-general.penBarrelRoll:{BARREL_ROLL_VERSION}\r\n");
+	}
+	lines
 }
 
 /// The extension elements of every `/serverinfo`.
@@ -93,16 +99,20 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 		}
 	}
 	// Nightjar then names each controller's USB identity before its arrival,
-	// from which the native virtual models are chosen.
+	// from which the native virtual models are chosen. By the platform it names
+	// keys and picks its built-in shortcuts.
 	format!(
 		"<ControllerIdentityVersion>{}</ControllerIdentityVersion>\
 		 <CursorShapeVersion>{}</CursorShapeVersion>\
 		 <HardwareMetricsVersion>{}</HardwareMetricsVersion>\
+		 <HostPlatform>linux</HostPlatform>\
+		 <PenBarrelRollVersion>{}</PenBarrelRollVersion>\
 		 <PipelineRatesVersion>{}</PipelineRatesVersion>\
 		 <QuickSuspendVersion>{}</QuickSuspendVersion>{optional}",
 		ControllerIdentity::VERSION,
 		cursor::VERSION,
 		hardware_metrics::VERSION,
+		BARREL_ROLL_VERSION,
 		pipeline_rates::VERSION,
 		pause::VERSION,
 	)

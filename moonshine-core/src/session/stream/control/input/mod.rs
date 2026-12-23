@@ -35,7 +35,7 @@ mod remap;
 mod slot;
 #[cfg(test)]
 mod tests;
-mod touch;
+pub(crate) mod touch;
 pub(crate) mod touchpad;
 #[cfg(test)]
 mod touchpad_tests;
@@ -236,6 +236,7 @@ impl InputHandler {
 					pressure_or_distance: event.pressure_or_distance,
 					rotation: event.rotation,
 					tilt: event.tilt,
+					barrel_roll: event.barrel_roll,
 				});
 			},
 			InputEvent::Utf8Text(text) => {

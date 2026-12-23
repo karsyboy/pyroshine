@@ -1664,6 +1664,8 @@ async fn serverinfo_advertises_client_feature_versions() {
 			"<LaunchCurtainVersion>1</LaunchCurtainVersion><KeyboardLayoutVersion>1</KeyboardLayoutVersion>"
 		)
 	);
+	assert_eq!(xml_value(&body, "PenBarrelRollVersion"), "1");
+	assert_eq!(xml_value(&body, "HostPlatform"), "linux");
 	// And asks for these in its statistics overlay.
 	assert_eq!(xml_value(&body, "HardwareMetricsVersion"), "1");
 	assert_eq!(xml_value(&body, "PipelineRatesVersion"), "1");

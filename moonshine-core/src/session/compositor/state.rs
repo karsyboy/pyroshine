@@ -528,7 +528,8 @@ fn create_seat(
 	seat.add_pointer();
 	seat.add_touch();
 	let pen = super::input::PenState::new();
-	seat.tablet_seat().add_tablet(&pen.tablet);
+	// `add_tablet` would keep it from applications.
+	seat.tablet_seat().add_wp_tablet(display_handle, &pen.tablet);
 	(seat, pen)
 }
 

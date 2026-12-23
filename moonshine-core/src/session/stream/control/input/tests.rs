@@ -27,6 +27,7 @@ async fn owner_reset_orders_key_modifier_mouse_pointer_text_and_gamepad_cleanup(
 			pressure_or_distance: 0.5,
 			rotation: 0,
 			tilt: 0,
+			barrel_roll: None,
 		}),
 	] {
 		handler.handle_input(event, &feedback).await;
