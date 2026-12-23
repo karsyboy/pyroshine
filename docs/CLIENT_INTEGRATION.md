@@ -244,11 +244,12 @@ still gets the pointer's state.
 | `POST session/end` | "The game keeps running": the same in Game Mode, whose game lives in the session. In Desktop Mode it ends the session, and the desktop's applications go on. |
 | `POST session/close-game` | Ends the session and its game, like `/cancel` |
 | `GET` or `POST session/suspend`, `POST session/resume` | [Pauses](#pausing-the-game) the game. Nightjar on Android uses only these. |
+| `GET stream/doctor`, `POST stream/doctor/apply` | [Why frames are late](#stream-doctor), and a remedy to try |
 | `GET pairing/requests`, `POST pairing/approve`, `pairing/deny` | [Lets another device in](#pairing) |
 | `GET power`, `POST power/restart`, `power/shutdown`, `power/hibernate` | [Turns the PC off](#turning-the-pc-off) |
 
 Features: `library`, `session`, `session.close_game`, `session.continue_here`,
-`session.quick_suspend`, and
+`session.quick_suspend`, `stream.doctor_v2`, and
 `power.restart`, `power.shutdown` and `power.hibernate` when logind allows them, and
 `pairing.approve` while pairing is on.
 `host_control` stands for the permission to use other devices' sessions.
@@ -270,6 +271,30 @@ These rules follow from how Nightjar reads the answers:
   it does not say: `0` would mean never. Only collections change the `revision`.
 - A client whose stream was ended is sent a termination first. Otherwise it takes that
   for a lost connection and reconnects.
+
+### Stream Doctor
+
+`GET stream/doctor` tells the client that receives the stream which stage made frames
+late in the last 30 seconds (`session/doctor.rs`). Nightjar combines it with what it
+measures itself.
+
+| Stage | Of each frame's statistics |
+| --- | --- |
+| `capture` | Age of the content when captured, wait in the capture channel |
+| `convert` | Import, color conversion, submission |
+| `encode` | Wait for the encoder's input slot, encoding |
+| `packetize` | Packetizing, wait for the sender |
+| `send` | Sending, which is paced over a part of the frame time |
+
+- A frame is late when it took at least half a frame time longer than the median. Each
+  stage's loss is what it took beyond its own median in those frames. No stage is named
+  when all lost less than one frame time together.
+- Frames are collected from the first request until a minute after the last one. The first
+  answer therefore has no `host_stages`.
+- The only remedy is `bitrate_stepdown`: a fifth less, not below 500 kbps, as `/bitrate`
+  would set it. `undo` restores the bitrate unless something else has changed it since. It
+  needs the permission to start applications and ends with the stream.
+- `problems` is always empty.
 
 ### Pairing
 

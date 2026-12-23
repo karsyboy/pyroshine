@@ -283,6 +283,7 @@ impl VideoPipelineInner {
 				.map_err(EncoderError::Runtime);
 		}
 		let setup = self.create_encoder().map_err(EncoderError::Setup)?;
+		io.telemetry.set_encoder(setup.backend);
 		let converter = self.create_converter(&setup)?;
 		self.run_encoding_loop(io, setup.encoder, converter, pending.take())
 			.map_err(EncoderError::Runtime)

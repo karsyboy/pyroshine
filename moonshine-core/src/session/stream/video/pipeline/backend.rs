@@ -65,6 +65,15 @@ impl EncoderBackend {
 		}
 	}
 
+	/// Its name to clients.
+	pub(crate) fn id(self) -> &'static str {
+		match self {
+			Self::Vulkan => "vulkan",
+			Self::Vaapi => "vaapi",
+			Self::Nvenc => "nvenc",
+		}
+	}
+
 	/// The converter output this backend encodes a format from, or why the
 	/// combination is not implemented.
 	pub(crate) fn convert_format(self, chroma: ChromaFormat, depth: BitDepth) -> Result<ConvertFormat, &'static str> {

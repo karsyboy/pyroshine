@@ -1,9 +1,10 @@
 //! Per-frame statistics of the video pipeline.
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
+use super::EncoderBackend;
 use super::pipeline_rates::PipelineCounters;
 use super::transport::rtp_clock::MediaClock;
 
@@ -13,6 +14,8 @@ use super::transport::rtp_clock::MediaClock;
 pub(crate) struct ClientTelemetry {
 	pub clock: Arc<MediaClock>,
 	pub rates: PipelineCounters,
+	/// The conventional encoder that runs, once one was made.
+	encoder: Mutex<Option<EncoderBackend>>,
 }
 
 impl ClientTelemetry {
@@ -21,7 +24,16 @@ impl ClientTelemetry {
 		Self {
 			clock: Arc::default(),
 			rates: PipelineCounters::new(source_frames),
+			encoder: Mutex::default(),
 		}
+	}
+
+	pub(crate) fn set_encoder(&self, backend: EncoderBackend) {
+		*self.encoder.lock().unwrap_or_else(PoisonError::into_inner) = Some(backend);
+	}
+
+	pub(crate) fn encoder(&self) -> Option<EncoderBackend> {
+		*self.encoder.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 }
 

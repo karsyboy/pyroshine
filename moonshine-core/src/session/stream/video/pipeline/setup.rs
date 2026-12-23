@@ -24,6 +24,7 @@ fn pixelforge_codec(codec: VideoCodec) -> Result<Codec, String> {
 /// An epoch's conventional encoder and what its converter must produce.
 pub(super) struct EncoderSetup {
 	pub(super) encoder: ConventionalEncoder,
+	pub(super) backend: EncoderBackend,
 	convert: ConvertFormat,
 	/// Extent the converter writes: the frame padded to the encoder's alignment.
 	extent: (u32, u32),
@@ -145,6 +146,7 @@ impl VideoPipelineInner {
 				let encoder = vaapi::VaapiEncoder::new(&self.capture_context, native)?;
 				let (convert, extent) = encoder.conversion();
 				EncoderSetup {
+					backend,
 					encoder: ConventionalEncoder::Vaapi(encoder),
 					convert,
 					extent,
@@ -155,6 +157,7 @@ impl VideoPipelineInner {
 				let encoder = nvenc::NvencEncoder::new(&self.capture_context, native)?;
 				let (convert, extent, row_alignment) = encoder.conversion();
 				EncoderSetup {
+					backend,
 					encoder: ConventionalEncoder::Nvenc(encoder),
 					convert,
 					extent,
@@ -263,6 +266,7 @@ impl VideoPipelineInner {
 			));
 		}
 		Ok(EncoderSetup {
+			backend: EncoderBackend::Vulkan,
 			encoder: ConventionalEncoder::Vulkan(backend::VulkanEncoder::new(encoder)),
 			convert,
 			extent,
