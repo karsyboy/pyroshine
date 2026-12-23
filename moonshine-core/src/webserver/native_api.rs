@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 
 use super::responses::json_response;
 use super::{Caller, Webserver};
+use crate::app_scanner::play_data::PlayRecords;
 use crate::app_scanner::{CatalogEntry, CatalogSnapshot, Origin, ScannerKind, app_uuid};
 use crate::sandbox::FreezeError;
 use crate::session::error::SessionError;
@@ -217,8 +218,9 @@ impl Webserver {
 		let (_, session) = self.session_manager.client_session(client).await;
 		let running = session.map(|session| session.application_id);
 		let catalog = self.library.catalog();
+		let games = self.library.clone();
 		// Reads the time and size of every cover.
-		let library = tokio::task::spawn_blocking(move || library(&catalog, running))
+		let library = tokio::task::spawn_blocking(move || library(&catalog, &games.play_data(), running))
 			.await
 			.map_err(|error| {
 				tracing::error!(%error, "Cannot list the games");
@@ -278,7 +280,7 @@ fn unix_ms(time: SystemTime) -> u64 {
 }
 
 /// The games of `/applist`, with the same IDs and UUIDs. Reads files.
-fn library(catalog: &CatalogSnapshot, running: Option<i32>) -> Value {
+fn library(catalog: &CatalogSnapshot, play: &PlayRecords, running: Option<i32>) -> Value {
 	let mut revision = DefaultHasher::new();
 	let mut listed = HashSet::new();
 	let games: Vec<Value> = catalog
@@ -291,9 +293,19 @@ fn library(catalog: &CatalogSnapshot, running: Option<i32>) -> Value {
 			{
 				game["game_id"] = Value::Null;
 			}
+			let played = identity(entry).and_then(|identity| play.get(&identity));
+			if let Some(played) = played.filter(|played| !played.collections.is_empty()) {
+				game["collections"] = json!(played.collections);
+			}
 			game.to_string().hash(&mut revision);
-			// Not part of the revision: a start changes nothing about the games.
+			// Not part of the revision: playing changes nothing about the games.
 			game["running"] = (running == Some(entry.id)).into();
+			if let Some(time) = played.and_then(|played| played.last_played) {
+				game["last_played"] = time.into();
+			}
+			if let Some(minutes) = played.and_then(|played| played.minutes) {
+				game["playtime_minutes"] = minutes.into();
+			}
 			game
 		})
 		.collect();
@@ -333,6 +345,14 @@ fn store(entry: &CatalogEntry) -> Option<(&'static str, String, &'static str)> {
 				ScannerKind::Steam.short_label(),
 			)
 		}),
+	}
+}
+
+/// The game's key in the play data: its own, or that of the Steam game it starts.
+fn identity(entry: &CatalogEntry) -> Option<String> {
+	match &entry.origin {
+		Origin::Discovered { .. } => Some(entry.key.clone()),
+		Origin::Manual { .. } => crate::app_scanner::launcher_target(&entry.application.command),
 	}
 }
 
@@ -483,6 +503,42 @@ mod tests {
 			desktop: false,
 			pause: Some(Arc::new(GamePause::for_test())),
 		}
+	}
+
+	#[test]
+	fn games_carry_what_their_launcher_knows() {
+		use crate::app_scanner::play_data::PlayData;
+		let catalog = CatalogSnapshot::from_applications(&[crate::session::application::ApplicationConfig {
+			title: "Portal 2".into(),
+			command: vec!["steam".into(), "steam://rungameid/620".into()],
+			..Default::default()
+		}]);
+		let unknown = library(&catalog, &PlayRecords::new(), None);
+		assert!(
+			unknown["games"][0].get("last_played").is_none(),
+			"not 0, which means never"
+		);
+		assert!(unknown["games"][0].get("collections").is_none());
+		let played = |minutes, collections: &[&str]| {
+			let data = PlayData {
+				last_played: Some(1_788_025_796),
+				minutes: Some(minutes),
+				collections: collections.iter().map(|name| name.to_string()).collect(),
+			};
+			library(&catalog, &[("steam:620".to_string(), data)].into(), None)
+		};
+		let game = &played(5412, &["Puzzles"])["games"][0];
+		assert_eq!(
+			(&game["last_played"], &game["playtime_minutes"]),
+			(&json!(1_788_025_796), &json!(5412))
+		);
+		assert_eq!(game["collections"], json!(["Puzzles"]));
+		assert_eq!(
+			played(1, &[])["revision"],
+			played(2, &[])["revision"],
+			"playing is no change"
+		);
+		assert_ne!(played(1, &[])["revision"], played(1, &["Puzzles"])["revision"]);
 	}
 
 	#[test]

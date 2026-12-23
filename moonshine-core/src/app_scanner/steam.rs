@@ -178,6 +178,11 @@ fn discovered(
 	Discovered::new(game_id, application).with_artwork(candidates, origin)
 }
 
+/// What `steam://rungameid/` takes for a non-Steam shortcut.
+pub(super) fn shortcut_game_id(app_id: u32) -> u64 {
+	(u64::from(app_id) << 32) | 0x0200_0000
+}
+
 fn scan_shortcuts(config: &SteamApplicationScannerConfig, steam_dir: &SteamDir, art: &ArtLocations) -> Option<Unit> {
 	let userdata = steam_dir.path().join("userdata");
 	let key = userdata.display().to_string();
@@ -197,7 +202,7 @@ fn scan_shortcuts(config: &SteamApplicationScannerConfig, steam_dir: &SteamDir, 
 			// and executable. Use the saved ID, not Shortcut::steam_id()'s CRC.
 			// The low word marks a shortcut; Steam retains its launch options,
 			// working directory and Proton configuration when it launches it.
-			let game_id = ((u64::from(shortcut.app_id) << 32) | 0x0200_0000).to_string();
+			let game_id = shortcut_game_id(shortcut.app_id).to_string();
 			entries.push(discovered(config, shortcut.app_name, game_id, shortcut.app_id, art));
 		}
 		entries.sort_by(|a, b| a.native_id.cmp(&b.native_id));

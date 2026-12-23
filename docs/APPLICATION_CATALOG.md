@@ -101,6 +101,23 @@ tile, and caches the PNG keyed by the source's path, size, mtime and inode
 (128 MiB / 2,048 files, least recently used first). Undecodable sources are
 skipped until they change. Nothing is fetched from the network.
 
+## Play times and collections
+
+The native API tells clients when and how long a game was played, and which
+collections it is in (`app_scanner/play_data.rs`):
+
+| Launcher | Source |
+| --- | --- |
+| Steam | `localconfig.vdf` and the cloud storage of the account whose settings changed last. Dynamic collections are left out, since only Steam can apply their rules, and so is the user's "hidden" one. |
+| Lutris | `lastplayed` and `playtime` in `pga.db` |
+
+Other launchers' games have none. A configured `[[application]]` that starts a Steam
+or Lutris game has that game's.
+
+Launchers write these files all the time, so they are neither watched nor part of the
+catalog: a client's request reads them, and only again after a change. Pyroshine never
+writes to them.
+
 ## Validation
 
 - The `app_scanner` unit tests cover each launcher's parser, identities

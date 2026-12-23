@@ -38,6 +38,7 @@ pub(crate) mod icons;
 pub(crate) mod identity;
 pub mod lutris;
 pub mod overrides;
+pub(crate) mod play_data;
 pub mod service;
 pub mod steam;
 pub(crate) mod watch;
