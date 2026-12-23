@@ -30,6 +30,10 @@ pub struct VideoStreamConfig {
 	/// Upper bound for automatic FEC.
 	pub fec_max_percentage: u8,
 
+	/// Lower the bitrate while the network to a client that reports arrivals
+	/// cannot carry it, and raise it again (`adaptation`).
+	pub adaptive_bitrate: bool,
+
 	/// Legacy LAN video encryption opt-in, used only without an explicit LAN policy.
 	#[serde(default)]
 	pub encrypt: bool,
@@ -147,6 +151,8 @@ impl Default for VideoStreamConfig {
 			fec_mode: FecMode::Fixed,
 			fec_min_percentage: 0,
 			fec_max_percentage: 25,
+			// A client that is offered this turns its own control off.
+			adaptive_bitrate: false,
 			encrypt: false,
 			log_frame_spikes: false,
 			log_stats: true,

@@ -1,5 +1,8 @@
+use crate::session::stream::video::adaptation::AdaptationSource;
+use crate::session::stream::video::adaptation::arrivals::SendLog;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use quinn_udp::{Transmit, UdpSockRef, UdpSocketState};
@@ -466,6 +469,8 @@ fn sleep_until_direct(
 /// but its chunk boundaries are paced from encoded bytes, negotiated bitrate,
 /// and actual per-frame wire bytes.
 pub(crate) struct UdpGsoSocket {
+	/// Notes every datagram of a stream that adapts to the network.
+	send_log: Option<SendRecorder>,
 	#[cfg(test)]
 	pub(in crate::session::stream::video) faults: SendFaults,
 	#[cfg(test)]
@@ -476,6 +481,26 @@ pub(crate) struct UdpGsoSocket {
 	direct_pacing: bool,
 	pacing_timer: Option<PacingTimer>,
 	pacing_timer_initialized: bool,
+}
+
+/// Notes when each datagram was sent, for the client's arrival reports.
+struct SendRecorder {
+	adaptation: Arc<AdaptationSource>,
+	/// Where a datagram carries its id.
+	encrypted: bool,
+	/// The frame being sent.
+	frame: u16,
+}
+
+impl SendRecorder {
+	fn record(&self, chunk: &[u8], shard_size: usize) {
+		let now = Instant::now();
+		for datagram in chunk.chunks(shard_size) {
+			if let Some(id) = SendLog::packet_id(datagram, self.encrypted) {
+				self.adaptation.log.record(id, datagram.len(), self.frame, now);
+			}
+		}
+	}
 }
 
 impl std::os::fd::AsRawFd for UdpGsoSocket {
@@ -510,6 +535,7 @@ impl UdpGsoSocket {
 			faults: SendFaults::default(),
 			#[cfg(test)]
 			chunk_starts: Vec::new(),
+			send_log: None,
 			socket,
 			udp_state,
 			disable_gso,
@@ -523,6 +549,26 @@ impl UdpGsoSocket {
 	/// dedicated OS thread (`video-tx`) rather than a shared Tokio worker.
 	pub(crate) fn set_direct_pacing(&mut self, enabled: bool) {
 		self.direct_pacing = enabled;
+	}
+
+	/// Note every datagram from now on.
+	pub(in crate::session::stream::video) fn log_sends(
+		&mut self,
+		adaptation: Option<Arc<AdaptationSource>>,
+		encrypted: bool,
+	) {
+		self.send_log = adaptation.map(|adaptation| SendRecorder {
+			adaptation,
+			encrypted,
+			frame: 0,
+		});
+	}
+
+	/// The next epoch's datagrams are encrypted, or not.
+	pub(in crate::session::stream::video) fn expect_encryption(&mut self, encrypted: bool) {
+		if let Some(log) = &mut self.send_log {
+			log.encrypted = encrypted;
+		}
 	}
 
 	#[cfg(test)]
@@ -582,6 +628,9 @@ impl UdpGsoSocket {
 		if shard_size == 0 || batch.shard_count() == 0 {
 			return Some(stats);
 		}
+		if let Some(log) = &mut self.send_log {
+			log.frame = log.frame.wrapping_add(1);
+		}
 		let gso = !self.disable_gso && self.udp_state.max_gso_segments() > 1;
 		let segments_per_send = self.segments_per_send(shard_size);
 		stats.gso_segments_per_send = if gso { segments_per_send } else { 0 };
@@ -615,6 +664,9 @@ impl UdpGsoSocket {
 			}
 			let would_block_before = send.stats.would_block_events;
 			send.chunk(chunk).await?;
+			if let Some(log) = &send.socket.send_log {
+				log.record(chunk, shard_size);
+			}
 			let chunk_wire_bytes = u64::try_from(chunk.len()).unwrap_or(u64::MAX).saturating_add(
 				u64::try_from(send.stats.final_chunk_segments)
 					.unwrap_or(u64::MAX)
@@ -856,6 +908,7 @@ mod tests {
 		let udp_state = UdpSocketState::new(UdpSockRef::from(raw_socket.as_std())).unwrap();
 		(
 			UdpGsoSocket {
+				send_log: None,
 				faults: SendFaults::default(),
 				chunk_starts: Vec::new(),
 				socket: raw_socket,
@@ -1409,6 +1462,28 @@ mod tests {
 			.deadline_for(300)
 			.saturating_duration_since(origin + Duration::from_millis(5));
 		assert!(remainder >= Duration::from_millis(4), "{remainder:?}");
+	}
+
+	/// A client reports arrivals by the RTP sequence number, which the sender
+	/// looks up again.
+	#[tokio::test]
+	async fn an_adapting_stream_logs_every_datagram() {
+		let (mut socket, _receiver, address) = loopback_socket(false).await;
+		let source = Arc::new(AdaptationSource::new(&Default::default(), &Default::default()));
+		socket.log_sends(Some(source.clone()), false);
+		for frame in 1..=2u16 {
+			let mut shards = ShardBuf::new(20, 1200, 0);
+			for (index, shard) in shards.raw_parts_mut().0.chunks_mut(1200).take(20).enumerate() {
+				shard[2..4].copy_from_slice(&(frame * 100 + index as u16).to_be_bytes());
+			}
+			let mut batch = shards.into_batch();
+			batch.set_frame_metadata(1, 20 * 1200, 20, 0, 1);
+			socket.send_batch(&mut batch, address, None).await;
+			for id in frame * 100..frame * 100 + 20 {
+				let sent = source.log.sent(id);
+				assert_eq!((sent.size, sent.frame), (1200, frame), "{id}");
+			}
+		}
 	}
 
 	#[tokio::test]

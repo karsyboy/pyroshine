@@ -283,6 +283,7 @@ impl Delivery {
 				self.sender.fps = context.fps;
 				self.sender.generation = generation;
 				self.paused = false;
+				self.sender.socket.expect_encryption(context.encrypt_video);
 				qos::apply(&self.sender.socket, qos::MediaClass::Video, context.qos);
 				let _ = ready.send(());
 			},

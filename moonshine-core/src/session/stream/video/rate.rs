@@ -41,6 +41,8 @@ struct State {
 	closed: bool,
 	command: Option<Command>,
 	status: Option<(u64, RateUpdate)>,
+	/// The generation whose client chose its bitrate itself.
+	chosen: Option<AuthorizationGeneration>,
 }
 struct Shared {
 	generation: AtomicU64,
@@ -75,10 +77,50 @@ impl RateControl {
 		generation: AuthorizationGeneration,
 		bitrate: u32,
 	) -> Result<oneshot::Receiver<RateUpdate>, String> {
+		self.request_locked(&mut self.state(), generation, bitrate)
+	}
+
+	/// The client asks for `bitrate`. From then on the host does not change it
+	/// for the network.
+	pub fn request_by_client(
+		&self,
+		generation: AuthorizationGeneration,
+		bitrate: u32,
+	) -> Result<oneshot::Receiver<RateUpdate>, String> {
+		let mut state = self.state();
+		let waiting = self.request_locked(&mut state, generation, bitrate)?;
+		state.chosen = Some(generation);
+		Ok(waiting)
+	}
+
+	/// Change the bitrate for the network, unless the client chose one.
+	pub fn adapt(&self, generation: AuthorizationGeneration, bitrate: u32) {
+		let mut state = self.state();
+		if state.chosen == Some(generation) {
+			return;
+		}
+		if let Err(error) = self.request_locked(&mut state, generation, bitrate) {
+			tracing::debug!(%error, "Cannot adapt the bitrate to the network");
+		}
+	}
+
+	pub fn chosen_by_client(&self, generation: AuthorizationGeneration) -> bool {
+		self.state().chosen == Some(generation)
+	}
+
+	fn state(&self) -> std::sync::MutexGuard<'_, State> {
+		self.0.state.lock().unwrap_or_else(|e| e.into_inner())
+	}
+
+	fn request_locked(
+		&self,
+		state: &mut State,
+		generation: AuthorizationGeneration,
+		bitrate: u32,
+	) -> Result<oneshot::Receiver<RateUpdate>, String> {
 		if bitrate == 0 {
 			return Err("live bitrate must be non-zero".into());
 		}
-		let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
 		if state.closed {
 			return Err("video rate control is closed".into());
 		}
@@ -246,6 +288,23 @@ impl Drop for RateReceiver {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn a_clients_choice_ends_the_adaptation_of_its_generation() {
+		let generation = AuthorizationGeneration::new(1);
+		let (control, receiver) = channel(generation);
+		control.adapt(generation, 8_000_000);
+		assert_eq!(receiver.take().unwrap().requested(), 8_000_000);
+		assert!(!control.chosen_by_client(generation));
+		let _waiting = control.request_by_client(generation, 12_000_000).unwrap();
+		control.adapt(generation, 4_000_000);
+		assert_eq!(receiver.take().unwrap().requested(), 12_000_000);
+		// The next client starts over.
+		let next = AuthorizationGeneration::new(2);
+		receiver.activate(next);
+		control.adapt(next, 5_000_000);
+		assert_eq!(receiver.take().unwrap().requested(), 5_000_000);
+	}
+
 	#[test]
 	fn changes_coalesce_and_apply_only_after_installation() {
 		let (control, receiver) = channel(AuthorizationGeneration::new(1));

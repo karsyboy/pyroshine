@@ -32,6 +32,7 @@ use super::cipher::ControlCipher;
 use super::clipboard::{ClipboardEvent, ClipboardSync};
 use super::cursor::{ClientPointer, CursorRequest, Delivery};
 use super::launch_curtain::LaunchCurtain;
+use super::network::NetworkAdaptation;
 use super::overlay::{ClientReports, ClockProbe, Message};
 use super::pause::{Operation, PauseRequest, state_message};
 use super::pc_commands::PcCommands;
@@ -101,6 +102,8 @@ struct ControlLoop {
 	launch_curtain: LaunchCurtain,
 	commands: PcCommands,
 	clipboard: Option<ClipboardSync>,
+	/// `None` unless the host adapts the bitrate to the network.
+	network: Option<NetworkAdaptation>,
 	/// Numbers every pointer position of the stream.
 	pointer_sequence: u32,
 	audio_triggered: bool,
@@ -179,6 +182,10 @@ pub(super) async fn run_control_loop(
 	presence_tx.send_replace(presence);
 	let (feedback_tx, feedback_rx) = feedback_channel();
 	let cipher = ControlCipher::from_keys(&keys_rx.borrow());
+	let network = media
+		.video
+		.adaptation()
+		.map(|source| NetworkAdaptation::new(source.clone(), media.video.rate_control.clone()));
 	ControlLoop {
 		host,
 		peers: ControlPeers::new(generation, stream_timeout),
@@ -198,6 +205,7 @@ pub(super) async fn run_control_loop(
 		launch_curtain,
 		commands: media.commands,
 		clipboard: media.clipboard,
+		network,
 		audio_triggered: false,
 		feedback_tx,
 		feedback_rx,
@@ -528,6 +536,9 @@ impl ControlLoop {
 		if let Some(clipboard) = &mut self.clipboard {
 			clipboard.forget_client();
 		}
+		if let Some(network) = &mut self.network {
+			network.forget_client();
+		}
 		if let Some(pause) = &mut self.pause {
 			pause.asked = false;
 			pause.answers = mpsc::channel(4);
@@ -725,6 +736,16 @@ impl ControlLoop {
 			let messages = self.reports.due(self.video.telemetry(), now);
 			self.send_overlay(messages).await;
 		}
+		let generation = self.peers.generation();
+		if self.peers.active().is_some()
+			&& let Some(message) = self
+				.network
+				.as_mut()
+				.and_then(|network| network.notice(generation, now))
+		{
+			self.send_to_client(&message.as_packet(), "link notice");
+			let _ = self.host.flush().await;
+		}
 		// The first message waits for the client: it is the newest state then.
 		if self.peers.active().is_some()
 			&& let Some(message) = self.launch_curtain.poll(now)
@@ -897,6 +918,21 @@ impl ControlLoop {
 			},
 			ControlMessage::LossReport(None) => {
 				tracing::debug!("Ignoring an unreadable loss report");
+			},
+			ControlMessage::ArrivalReport(Some(report)) => {
+				let generation = self.peers.generation();
+				if let Some(network) = &mut self.network {
+					network.follow(&report, generation, received);
+				}
+			},
+			ControlMessage::ArrivalReport(None) => {
+				tracing::debug!("Ignoring an unreadable arrival report");
+			},
+			ControlMessage::LinkNotices(wanted) => {
+				tracing::debug!(?wanted, "The client asks for link notices");
+				if let (Some(network), Some(wanted)) = (&mut self.network, wanted) {
+					network.request_notices(wanted);
+				}
 			},
 			ControlMessage::PhaseLockReport(Some(message)) => {
 				self.send_phase_lock(match message {

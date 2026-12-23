@@ -75,6 +75,34 @@ that was lost still raises it at once, as described in
 [FEC policy](PYROWAVE.md#fec-policy). Nightjar sends the reports to every host that lists the
 message; without `auto` they change nothing.
 
+## Adapting the bitrate to the network
+
+With `[stream.video].adaptive_bitrate`, off by default, the host lowers the video bitrate
+while the network cannot carry it. DESCRIBE then lists two control messages. Nightjar
+stops lowering the bitrate itself as soon as `0x5538` is listed, so neither is listed while
+the setting is off.
+
+| Message | Direction | Meaning |
+| --- | --- | --- |
+| `0x5547` | client to host | About every 50 ms: when each video packet arrived, or that it did not |
+| `0x5538` | client to host | Whether the client wants notices |
+| `0x5538` | host to client | The negotiated and the current bitrate, and whether the network limits it |
+
+The host compares the arrivals with the times it sent the packets:
+
+- **A queue that grows** or **more than 10% loss** lowers the bitrate to 85% of what arrived,
+  at most every 0.3 seconds.
+- **Less than 2% loss without a queue** raises it: 8% per second, more slowly near the rate at
+  which a queue last grew, and never above the negotiated bitrate.
+- **Loss between the two** and short outages change nothing. Error correction handles those.
+
+The lowest bitrate is 1 Mb/s, or 20 Mb/s with PyroWave. Changes need no key frame. A client
+that sets a bitrate with [`/bitrate`](#live-bitrate) takes over for the rest of its stream. A
+reconnect starts again at its negotiated bitrate.
+
+When the PC's own network interface is the bottleneck, sending waits instead of a queue
+growing, and the frame rate falls rather than the bitrate.
+
 ## Clipboard
 
 Game Mode shares the clipboard of its applications with a client that has the

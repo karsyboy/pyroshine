@@ -7,6 +7,7 @@ use crate::session::stream::MediaDemand;
 use tokio::sync::{broadcast, mpsc, watch};
 // The UDP bandwidth calibration probe (`crate::calibration`) reuses the
 // production sender so its datagrams leave with the stream's GSO cadence and pacing.
+use super::adaptation::AdaptationSource;
 use super::transport::fec::{FrameFecStatus, LossReport};
 
 use super::context::VideoStreamContext;
@@ -22,6 +23,8 @@ const STOPPED: StreamError = StreamError::WorkerStopped(Worker::Video);
 #[derive(Clone)]
 pub(crate) struct VideoStreamHandle {
 	pub(crate) rate_control: rate::RateControl,
+	/// `None` unless the host adapts the bitrate to the network.
+	pub(super) adaptation: Option<std::sync::Arc<AdaptationSource>>,
 	pub(super) start: StartLatch,
 	pub(super) idr_tx: broadcast::Sender<()>,
 	pub(super) reference_tx: broadcast::Sender<ReferenceReport>,
@@ -126,6 +129,9 @@ impl VideoStreamHandle {
 		context: VideoStreamContext,
 		generation: AuthorizationGeneration,
 	) -> Result<(), StreamError> {
+		if let Some(adaptation) = &self.adaptation {
+			adaptation.renegotiate(&context);
+		}
 		let (applied, waiting) = tokio::sync::oneshot::channel();
 		self.reconfigure_tx
 			.send(VideoReconfigureCommand {
@@ -177,6 +183,10 @@ impl VideoStreamHandle {
 		self.fec_feedback_tx.send_replace(status);
 	}
 
+	pub(crate) fn adaptation(&self) -> Option<&std::sync::Arc<AdaptationSource>> {
+		self.adaptation.as_ref()
+	}
+
 	/// What the client's link lost lately.
 	pub(crate) fn report_loss(&self, report: LossReport) {
 		self.loss_report_tx.send_replace(report);
@@ -197,6 +207,7 @@ impl VideoStreamHandle {
 		let handle = Self {
 			rate_control: rate::channel(AuthorizationGeneration::new(0)).0,
 			pause_tx: watch::channel(0u64).0,
+			adaptation: None,
 			start: StartLatch::new(),
 			idr_tx,
 			reference_tx: broadcast::channel(16).0,
