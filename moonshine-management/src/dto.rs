@@ -435,6 +435,52 @@ pub struct ClientsSnapshot {
 	pub legacy_client_ids: Vec<String>,
 }
 
+/// What a paired client may do. The defaults are what a newly paired client
+/// gets; only differences from them are stored, so a permission added later
+/// applies to existing clients with its default. A document must name every
+/// permission: an omitted one is an error, never a grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientPermissions {
+	/// Start applications.
+	pub launch: bool,
+	/// End, replace or take over a session that another client owns. A client
+	/// may always resume and end its own.
+	pub other_sessions: bool,
+	/// Keyboard and text input.
+	pub keyboard: bool,
+	/// Mouse, touch and pen input.
+	pub pointer: bool,
+	/// Game controllers.
+	pub controllers: bool,
+	/// Send its microphone to the host.
+	pub microphone: bool,
+}
+
+impl ClientPermissions {
+	pub const ALL: Self = Self {
+		launch: true,
+		other_sessions: true,
+		keyboard: true,
+		pointer: true,
+		controllers: true,
+		microphone: true,
+	};
+	pub const NONE: Self = Self {
+		launch: false,
+		other_sessions: false,
+		keyboard: false,
+		pointer: false,
+		controllers: false,
+		microphone: false,
+	};
+}
+
+impl Default for ClientPermissions {
+	fn default() -> Self {
+		Self::ALL
+	}
+}
+
 /// One trusted client certificate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedClient {
@@ -449,6 +495,7 @@ pub struct PairedClient {
 	/// Last authenticated request since the daemon started.
 	pub last_seen_ms: Option<u64>,
 	pub last_address: Option<String>,
+	pub permissions: ClientPermissions,
 }
 
 /// The configuration file as the daemon reads it, sent by `GetConfig`.

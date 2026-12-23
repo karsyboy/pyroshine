@@ -37,8 +37,8 @@ mod context;
 mod system;
 mod unit;
 
-pub(crate) use self::context::ResumeRequest;
 pub use self::context::{LaunchMetadata, SessionContext, SessionKeys};
+pub(crate) use self::context::{ResumeRequest, SessionScope};
 pub(crate) use self::system::SystemSession;
 pub use self::unit::{application_running, application_unit_name, pulse_runtime_subdir, use_default_application_unit};
 

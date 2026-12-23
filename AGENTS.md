@@ -54,7 +54,8 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | Root `src/tray/` | Desktop tray (`ksni`, notifications, browser launcher; no GUI toolkit), run by the server as a child process (`launcher.rs`) |
 | `config.rs`, `healthcheck.rs`, `healthcheck/`, `gpu.rs` | Config stages (`Config`, `ValidatedConfig`, `RuntimeConfig`) and defaults; host checks, encoder probing (`encoders.rs`) and capability bits (`codecs.rs`); capture/encode GPU identity |
 | `app_scanner/` | Application catalog: launcher scanners, change watching, stable IDs and visibility (`library.toml`), reconciliation, box art, worker |
-| `clients.rs`, `state.rs`, `durable.rs`, `tls.rs`, `crypto.rs` | Paired-client trust, durable `state.toml`, atomic private writes, TLS identity, AES helpers |
+| `extensions.rs` | Everything advertised beyond stock Moonlight in `/serverinfo` and DESCRIBE; list a control message only once it is handled |
+| `clients.rs`, `state.rs`, `durable.rs`, `tls.rs`, `crypto.rs` | Paired-client trust and permissions, durable `state.toml`, atomic private writes, TLS identity, AES helpers |
 | `webserver/` | GameStream HTTP/HTTPS API, operator pairing, PyroWave bandwidth probe |
 | `rtsp.rs`, `rtsp/`, `ingress.rs`, `discovery.rs` | RTSP server and negotiation (`announce.rs`); bounded connection supervision; mDNS |
 | `session/manager.rs`, `session/manager/`, `session/system.rs`, `session/lifecycle.rs` | Session states, transitions, teardown ownership; the production backend that creates resources; worker guards and start latches |

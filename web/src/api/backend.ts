@@ -2,6 +2,7 @@
 // Pyroshine server (`/api/v1/`).
 
 import type {
+  ClientPermissions,
   DesktopStatus,
   AuthState,
   ClientsSnapshot,
@@ -73,6 +74,7 @@ export interface Backend {
   approvePairing(clientId: string, request: string, pin: string, label: string): Promise<void>;
   rejectPairing(clientId: string, request: string): Promise<void>;
   renameClient(fingerprint: string, label: string): Promise<void>;
+  setClientPermissions(fingerprint: string, permissions: ClientPermissions): Promise<void>;
   revokeClient(fingerprint: string): Promise<void>;
 
   loadConfig(): Promise<{ document: ConfigDocument; schema: ConfigSchema }>;

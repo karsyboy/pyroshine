@@ -22,6 +22,21 @@ management interface's problem log):
 | `session_busy` | Another session is starting or stopping. |
 | `launch_timeout` | The application did not reach an active state in time. |
 
+## Refused by permissions
+
+The host operator can restrict a paired client
+([client permissions](SECURITY_ADMINISTRATION.md#client-permissions)). The
+refusals have status 403 and a message to show:
+
+| Message | Request |
+| --- | --- |
+| `This device may not start applications on this PC` | `/launch` |
+| `Another device is using this PC` | `/cancel`, `/resume` or a replacing `/launch`, while another client owns the session |
+
+A refusal changes nothing and does not consume the request's `rikey`.
+`/serverinfo` does not list permissions: Nightjar takes the presence of
+`Permission` as support for one-time PIN pairing, which Pyroshine does not have.
+
 ## Resuming when nothing runs
 
 `/resume` answers status 503, `No running app to resume`, when no session runs
@@ -109,7 +124,7 @@ budget is aligned down to 4 bytes.
 | --- | --- | --- |
 | 200 | accepted kbps | Applied from the next encoded picture. If no picture is encoded within a second (a static VRR scene), the reply carries the requested kbps and the change applies with the next picture. |
 | 400 | 0 | `bitrate` missing, zero or above 4294967 kbps. |
-| 404 | 0 | No video is streaming, or the caller's address does not hold the stream's authorization. |
+| 404 | 0 | No video is streaming, or the caller's certificate does not own the session. |
 | 409 | 0 | A reconnect is in progress, a newer request or reconnect replaced it, or the encoder refused the rate (a PyroWave frame budget outside 1 KiB to 3 MiB). |
 
 Errors use the GameStream convention of HTTP 200 with the status in the XML.

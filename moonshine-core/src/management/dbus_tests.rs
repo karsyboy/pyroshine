@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime};
 
 use futures_util::StreamExt;
 use moonshine_management::dto::{
-	ClientsSnapshot, ConfigDocument, ConfigSaved, PairingOutcome, PairingResolution, PairingSnapshot, PendingPairing,
-	SaveOutcome, ServerInfo, SessionPhase, SessionSnapshot,
+	ClientPermissions, ClientsSnapshot, ConfigDocument, ConfigSaved, PairingOutcome, PairingResolution,
+	PairingSnapshot, PendingPairing, SaveOutcome, ServerInfo, SessionPhase, SessionSnapshot,
 };
 use moonshine_management::{ManagementError, ManagementProxy, UI_BUS_NAME};
 use tokio::sync::Notify;
@@ -506,6 +506,33 @@ async fn paired_clients_are_listed_renamed_and_revoked_through_trust_state() {
 	assert_eq!(client.label.as_deref(), Some("Steam Deck"));
 	assert_eq!(
 		error_kind(proxy.rename_client(&fingerprint, &"x".repeat(65)).await.unwrap_err()),
+		"invalid"
+	);
+
+	// Permissions reach the listing; a document that omits one is refused.
+	assert_eq!(client.permissions, ClientPermissions::ALL);
+	let restricted = ClientPermissions {
+		launch: false,
+		..ClientPermissions::ALL
+	};
+	proxy
+		.set_client_permissions(&fingerprint, &serde_json::to_string(&restricted).unwrap())
+		.await
+		.unwrap();
+	let changed_permissions: ClientsSnapshot = next(&mut changed).await;
+	let client = changed_permissions
+		.clients
+		.iter()
+		.find(|client| client.fingerprint == fingerprint)
+		.unwrap();
+	assert_eq!(client.permissions, restricted);
+	assert_eq!(
+		error_kind(
+			proxy
+				.set_client_permissions(&fingerprint, "{\"launch\":true}")
+				.await
+				.unwrap_err()
+		),
 		"invalid"
 	);
 

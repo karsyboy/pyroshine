@@ -202,6 +202,16 @@ export interface PairingResolution {
   outcome: PairingOutcome;
 }
 
+/// What a paired client may do. A change must name every permission.
+export interface ClientPermissions {
+  launch: boolean;
+  other_sessions: boolean;
+  keyboard: boolean;
+  pointer: boolean;
+  controllers: boolean;
+  microphone: boolean;
+}
+
 export interface PairedClient {
   fingerprint: string;
   client_ids: string[];
@@ -209,6 +219,7 @@ export interface PairedClient {
   paired_at_ms: number | null;
   last_seen_ms: number | null;
   last_address: string | null;
+  permissions: ClientPermissions;
 }
 
 export interface ClientsSnapshot {

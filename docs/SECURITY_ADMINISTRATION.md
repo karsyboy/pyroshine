@@ -144,6 +144,32 @@ before exposing the server.
 per certificate fingerprint. It is display-only and never consulted for trust;
 versions without it ignore the table. Revocation removes a certificate's entry.
 
+## Client permissions
+
+Every paired client may do everything until the operator restricts it, in the
+web interface under **Clients → Permissions**. A change is saved at once and
+applies to a running stream: input the client still holds is released.
+
+| Permission | Name in `state.toml` | Without it |
+| --- | --- | --- |
+| Start applications | `launch` | `/launch` answers 403. The client can still resume and end a session it owns. |
+| Use other devices' sessions | `other_sessions` | `/cancel`, `/resume` and a `/launch` that would replace the application answer 403 while another client owns the session. |
+| Keyboard | `keyboard` | Keys and typed text are dropped. |
+| Mouse, touch and pen | `pointer` | That input is dropped. |
+| Controllers | `controllers` | Controllers do not appear. After allowing them, reconnect the stream or the controller. |
+| Microphone | `microphone` | Its audio is dropped. |
+
+A session belongs to the certificate that launched or last resumed it, whatever
+address the client uses. A session started in the web interface belongs to no
+paired client, so a client without `other_sessions` cannot touch it. The host
+operator can always end a session.
+
+`client_permissions` in `state.toml` holds only the differences from the
+defaults, per certificate fingerprint. If trust cannot be read, a client gets no
+permissions. Revocation removes the entry, so a client that pairs again starts
+with the defaults. Versions without permissions ignore the table, allow
+everything and drop it when they next save the file.
+
 ## Revoke a client
 
 In the web interface, select **Revoke** on the client in **Clients**; it revokes
@@ -175,9 +201,10 @@ and plain-HTTP GET `/unpair` returns 404. Older clients that issue an
 unauthenticated GET during pairing cleanup must retry pairing normally.
 
 Revocation clears pending approvals, drains in-flight launch/resume/cancel
-operations, and stops the active stream before returning success. Sessions do
-not yet record the TLS credential owner, so **any revocation stops any active
-stream**, including another client's. Other paired certificates remain valid
+operations, and stops the session before returning success if the revoked
+certificate [owns it](#client-permissions). Another client's session goes on:
+each resume replaces the keys and the authorization, so an earlier owner holds
+nothing that still works. Other paired certificates remain valid
 and may launch again. If teardown fails, trust remains revoked but the operation
 reports failure. Existing TLS connections recheck trust on each protected
 request. Revoked credentials cannot launch, resume or call other protected HTTPS

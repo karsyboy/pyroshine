@@ -124,12 +124,26 @@ pub struct SessionContext {
 	pub browser: Option<std::sync::Arc<browser::BrowserEndpoint>>,
 }
 
+/// The sessions a request may act on. The session manager checks it under its
+/// lock, together with the change it guards.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SessionScope {
+	/// Whoever owns the session: the host operator, local tools, and clients
+	/// permitted to act on other clients' sessions.
+	#[default]
+	Any,
+	/// Only a session this certificate launched or last resumed.
+	OwnedBy(String),
+}
+
 /// Session-level values carried by the authenticated HTTP `/resume` request.
 /// RTSP ANNOUNCE remains authoritative for encoded stream properties; these
 /// values are retained to drive and diagnose compositor/capture changes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ResumeRequest {
 	pub client_identity: Option<String>,
+	/// Whose session the client may resume.
+	pub scope: SessionScope,
 	pub resolution: Option<(u32, u32)>,
 	pub refresh_rate: Option<u32>,
 	pub hdr: Option<bool>,

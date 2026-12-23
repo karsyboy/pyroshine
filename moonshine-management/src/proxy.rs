@@ -39,6 +39,9 @@ pub trait Management {
 	fn revoke_client(&self, fingerprint: &str) -> zbus::Result<()>;
 	/// Set (or clear, with an empty string) the operator's name for a client.
 	fn rename_client(&self, fingerprint: &str, label: &str) -> zbus::Result<()>;
+	/// Set what a paired client may do: [`crate::dto::ClientPermissions`] as
+	/// JSON.
+	fn set_client_permissions(&self, fingerprint: &str, permissions: &str) -> zbus::Result<()>;
 
 	/// [`crate::dto::ConfigDocument`].
 	fn get_config(&self) -> zbus::Result<String>;

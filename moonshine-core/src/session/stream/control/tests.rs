@@ -44,6 +44,18 @@ const KNOWN_TYPES: [u16; 16] = [
 	0x5503, 0x5530,
 ];
 
+/// A client may wait for the answer to a message that DESCRIBE lists, so
+/// nothing is listed that the control stream does not know.
+#[test]
+fn every_advertised_control_message_is_handled() {
+	let everything = crate::extensions::SessionOffers { phase_lock: true };
+	let advertised = crate::extensions::control_messages(everything);
+	assert!(!advertised.is_empty());
+	for id in advertised {
+		assert!(ControlMessageType::try_from(id).is_ok(), "{id:#06x}");
+	}
+}
+
 fn input_data(event: &[u8]) -> Vec<u8> {
 	let mut body = (event.len() as u32).to_be_bytes().to_vec();
 	body.extend(event);
@@ -770,6 +782,43 @@ mod enet {
 			vec![vec![30], vec![30]],
 			"active disconnect releases the new held key"
 		);
+		server.cancel().await;
+	}
+
+	/// The operator can take input away from a client while it streams: what it
+	/// holds is released, later input is dropped, and the stream goes on.
+	#[tokio::test]
+	async fn permissions_apply_to_the_running_stream() {
+		use moonshine_management::dto::ClientPermissions;
+		let mut server = Server::start(60);
+		let mut client = server.connect().await;
+		client.send(&KEY, &key_down_a()).await;
+		assert_eq!(server.presses(), 1);
+
+		let set = |permissions| {
+			server
+				.authorization_tx
+				.send_if_modified(|authorization| authorization.set_permissions(permissions));
+		};
+		set(ClientPermissions {
+			keyboard: false,
+			..ClientPermissions::ALL
+		});
+		client.pump(Duration::from_millis(50)).await;
+		assert_eq!(server.resets(), vec![vec![30]], "the held key is released");
+		client.send(&KEY, &key_down_a()).await;
+		assert_eq!(server.presses(), 0);
+
+		set(ClientPermissions::ALL);
+		client.pump(Duration::from_millis(50)).await;
+		client.send(&KEY, &key_down_a()).await;
+		assert_eq!(server.presses(), 1);
+		assert_eq!(server.resets().len(), 1, "gaining a permission releases nothing");
+
+		client.send(&KEY, &request_idr()).await;
+		assert_eq!(server.idrs(), 1);
+		assert_eq!(server.pauses(), (0, 0));
+		assert!(!client.disconnected);
 		server.cancel().await;
 	}
 

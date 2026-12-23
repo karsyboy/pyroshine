@@ -212,6 +212,26 @@ impl ManagementInterface {
 		self.management.op_rename_client(fingerprint, label)
 	}
 
+	async fn set_client_permissions(
+		&self,
+		fingerprint: &str,
+		permissions: &str,
+		#[zbus(connection)] connection: &zbus::Connection,
+		#[zbus(header)] header: Header<'_>,
+	) -> Result<(), ManagementError> {
+		authorize(connection, &header).await?;
+		let permissions = serde_json::from_str(permissions)
+			.map_err(|error| ManagementError::Invalid(format!("Invalid permissions: {error}.")))?;
+		let management = self.management.clone();
+		let fingerprint = fingerprint.to_string();
+		on_runtime(&self.management, async move {
+			management
+				.op_set_client_permissions(&fingerprint, permissions, ACTOR)
+				.await
+		})
+		.await
+	}
+
 	async fn get_config(
 		&self,
 		#[zbus(connection)] connection: &zbus::Connection,

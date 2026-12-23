@@ -5,6 +5,7 @@ pub(crate) mod crypto;
 pub mod desktop;
 pub mod discovery;
 pub(crate) mod durable;
+pub(crate) mod extensions;
 pub(crate) mod gpu;
 pub(crate) mod gpu_sensors;
 pub mod healthcheck;

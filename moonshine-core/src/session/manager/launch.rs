@@ -86,6 +86,7 @@ impl<B: SessionBackend> SessionCore<B> {
 					epoch,
 					stop: stop.clone(),
 					launch_stop: ShutdownManager::new(),
+					owner: context.client_identity.clone(),
 					context: context.clone(),
 					foreground,
 					steam_game: None,

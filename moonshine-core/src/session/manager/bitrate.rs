@@ -1,7 +1,5 @@
 //! Live encoder bitrate requests against the streaming epoch.
 
-use std::net::IpAddr;
-
 use super::SessionManager;
 use super::state::SessionState;
 
@@ -41,37 +39,35 @@ impl SessionManager {
 	}
 
 	/// Stage an encoder bitrate requested by the streaming client
-	/// itself (`GET /bitrate`). Only the peer holding the current authorization
+	/// itself (`GET /bitrate`). Only the paired client that owns the session
 	/// may change it, and only for that generation: a reconnect renegotiates
 	/// the bitrate in its own ANNOUNCE and makes an unapplied request stale.
 	pub(crate) async fn client_set_bitrate(
 		&self,
-		peer: IpAddr,
+		client: &str,
 		bitrate: u32,
 	) -> Result<tokio::sync::oneshot::Receiver<crate::session::stream::video::rate::RateUpdate>, LiveBitrateRefusal>
 	{
-		self.request_live_bitrate(Some(peer), bitrate).await
+		self.request_live_bitrate(Some(client), bitrate).await
 	}
 
 	async fn request_live_bitrate(
 		&self,
-		peer: Option<IpAddr>,
+		client: Option<&str>,
 		bitrate: u32,
 	) -> Result<tokio::sync::oneshot::Receiver<crate::session::stream::video::rate::RateUpdate>, LiveBitrateRefusal>
 	{
 		let mut guard = self.core.lock().await;
-		let generation = {
-			let authorization = guard
-				.authorization_tx
-				.as_ref()
-				.ok_or(LiveBitrateRefusal::NoStream)?
-				.borrow();
-			if peer.is_some_and(|peer| !authorization.admits_peer(peer)) {
-				return Err(LiveBitrateRefusal::NoStream);
-			}
-			authorization.generation()
-		};
+		let generation = guard
+			.authorization_tx
+			.as_ref()
+			.ok_or(LiveBitrateRefusal::NoStream)?
+			.borrow()
+			.generation();
 		let live = guard.live().ok_or(LiveBitrateRefusal::NoStream)?;
+		if client.is_some_and(|client| live.record.owner.as_deref() != Some(client)) {
+			return Err(LiveBitrateRefusal::NoStream);
+		}
 		if live.transition.is_some() {
 			return Err(LiveBitrateRefusal::Transition);
 		}

@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use async_shutdown::ShutdownManager;
+use moonshine_management::dto::ClientPermissions;
 use tokio::sync::mpsc;
 
 use self::error::InputError;
@@ -58,6 +59,8 @@ pub(crate) struct InputHandler {
 	buttons: Option<GamepadButtons>,
 	input_tx: calloop::channel::Sender<CaptureInputEvent>,
 	gamepad_tx: mpsc::Sender<GamepadCommand>,
+	/// What the client that owns the session may send.
+	permissions: ClientPermissions,
 }
 
 impl InputHandler {
@@ -126,7 +129,21 @@ impl InputHandler {
 			input_tx,
 			gamepad_tx,
 			keys: Default::default(),
+			permissions: ClientPermissions::ALL,
 		})
+	}
+
+	/// Follow the client's permissions. If it lost one while streaming,
+	/// everything it holds is released: it can no longer do that itself.
+	pub(super) async fn set_permissions(&mut self, permissions: ClientPermissions) -> Result<(), InputStopped> {
+		let before = std::mem::replace(&mut self.permissions, permissions);
+		if before != permissions {
+			tracing::info!(?permissions, "The client's permissions changed");
+		}
+		let lost = (before.keyboard && !permissions.keyboard)
+			|| (before.pointer && !permissions.pointer)
+			|| (before.controllers && !permissions.controllers);
+		if lost { self.reset().await } else { Ok(()) }
 	}
 
 	async fn handle_input(&mut self, event: InputEvent, feedback: &mpsc::Sender<FeedbackCommand>) {
@@ -317,6 +334,9 @@ impl InputHandler {
 	/// Apply one input packet of the client that owns the session.
 	pub async fn handle_raw_input(&mut self, event: &[u8], feedback: &mpsc::Sender<FeedbackCommand>) {
 		match InputEvent::from_bytes(event) {
+			Ok(event) if !event.allowed(&self.permissions) => {
+				tracing::trace!("Dropping input the client may not send: {event:?}");
+			},
 			Ok(event) => self.handle_input(event, feedback).await,
 			Err(InputError::NoKey) => {},
 			Err(error) => tracing::warn!(%error, "Ignoring an input event"),

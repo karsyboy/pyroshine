@@ -1,5 +1,6 @@
 //! The client's input events (Moonlight's input packets).
 
+use moonshine_management::dto::ClientPermissions;
 use strum_macros::FromRepr;
 
 use super::error::{InputError, payload};
@@ -55,6 +56,28 @@ pub(super) enum InputEvent {
 }
 
 impl InputEvent {
+	/// Whether a client with `permissions` may send this.
+	pub fn allowed(&self, permissions: &ClientPermissions) -> bool {
+		match self {
+			Self::KeyDown(_) | Self::KeyUp(_) | Self::Utf8Text(_) => permissions.keyboard,
+			Self::MouseMoveAbsolute(_)
+			| Self::MouseMoveRelative(_)
+			| Self::MouseButtonDown(_)
+			| Self::MouseButtonUp(_)
+			| Self::MouseScrollVertical(_)
+			| Self::MouseScrollHorizontal(_)
+			| Self::Touch(_)
+			| Self::Pen(_) => permissions.pointer,
+			Self::GamepadInfo(_)
+			| Self::GamepadTouch(_)
+			| Self::GamepadMotion(_)
+			| Self::GamepadBattery(_)
+			| Self::ControllerIdentity(_)
+			| Self::GamepadUpdate(_)
+			| Self::GamepadEnableHaptics => permissions.controllers,
+		}
+	}
+
 	pub fn from_bytes(buffer: &[u8]) -> Result<Self, InputError> {
 		let event_type = u32::from_le_bytes(*payload("an input event", buffer)?);
 		let payload = &buffer[4..];

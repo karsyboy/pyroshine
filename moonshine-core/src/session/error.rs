@@ -91,6 +91,8 @@ pub enum SessionError {
 	/// A later `/launch` or `/resume` took the session over.
 	#[error("another launch or resume replaced this client's authorization")]
 	Replaced,
+	#[error("another device owns the session")]
+	OtherOwner,
 	#[error("no stream settings were announced for this authorization")]
 	NotAnnounced,
 	#[error("{0}")]

@@ -2,7 +2,7 @@
 
 use crate::session::negotiation::{self, DisplayMode};
 use crate::session::stream::audio::{AudioChannels, SurroundParams};
-use crate::session::{LaunchMetadata, ResumeRequest, SessionKeyData};
+use crate::session::{LaunchMetadata, ResumeRequest, SessionKeyData, SessionScope};
 use std::collections::HashMap;
 
 use super::responses::Rejection;
@@ -91,6 +91,7 @@ fn surround_audio(params: &mut HashMap<String, String>) -> Result<Option<(AudioC
 pub(super) fn resume_parameters(
 	params: &mut HashMap<String, String>,
 	client_identity: Option<String>,
+	scope: SessionScope,
 ) -> Result<ResumeRequest, Rejection> {
 	let display = params
 		.remove("mode")
@@ -110,6 +111,7 @@ pub(super) fn resume_parameters(
 		.and_then(|value| surround_layout(&value));
 	Ok(ResumeRequest {
 		client_identity,
+		scope,
 		resolution: display.as_ref().map(|mode| (mode.width, mode.height)),
 		refresh_rate: display.as_ref().map(|mode| mode.refresh_rate),
 		hdr,

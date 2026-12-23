@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_shutdown::ShutdownManager;
+use moonshine_management::dto::ClientPermissions;
 use tokio::sync::{broadcast, watch};
 
 use crate::ShutdownReason;
@@ -32,6 +33,7 @@ use crate::session::FrameStats;
 use crate::session::ResumeRequest;
 use crate::session::SessionContext;
 use crate::session::SessionKeyData;
+use crate::session::SessionScope;
 use crate::session::SystemSession;
 use crate::session::authorization::StreamAuthorization;
 use crate::session::compositor::CompositorConfig;
@@ -407,8 +409,27 @@ impl SessionManager {
 		self.core.stop_session().await
 	}
 
-	pub(crate) async fn stop_session_if_application(&self, expected_id: i32) -> Result<bool, SessionError> {
-		self.core.stop_session_if_application(expected_id).await
+	/// Stop the session for a client whose permissions cover `scope`.
+	pub(crate) async fn stop_session_in_scope(&self, scope: &SessionScope) -> Result<(), SessionError> {
+		self.core.stop_session_in_scope(scope).await
+	}
+
+	pub(crate) async fn stop_session_if_application(
+		&self,
+		expected_id: i32,
+		scope: &SessionScope,
+	) -> Result<bool, SessionError> {
+		self.core.stop_session_if_application(expected_id, scope).await
+	}
+
+	/// Whether a client limited to `scope` may act on the live session, if any.
+	pub(crate) async fn admits_scope(&self, scope: &SessionScope) -> bool {
+		self.core.admits_scope(scope).await
+	}
+
+	/// Apply the owner's stored permissions to the running session.
+	pub(crate) async fn refresh_permissions(&self, lookup: impl FnOnce(&str) -> ClientPermissions) {
+		self.core.refresh_permissions(lookup).await;
 	}
 
 	pub(crate) async fn stop_desktop_if_epoch(&self, epoch: SessionEpoch) -> Result<(), SessionError> {
