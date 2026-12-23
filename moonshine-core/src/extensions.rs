@@ -99,11 +99,13 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 		}
 	}
 	// Nightjar then names each controller's USB identity before its arrival,
-	// from which the native virtual models are chosen.
+	// from which the native virtual models are chosen. By the platform it names
+	// keys and picks its built-in shortcuts.
 	format!(
 		"<ControllerIdentityVersion>{}</ControllerIdentityVersion>\
 		 <CursorShapeVersion>{}</CursorShapeVersion>\
 		 <HardwareMetricsVersion>{}</HardwareMetricsVersion>\
+		 <HostPlatform>linux</HostPlatform>\
 		 <PenBarrelRollVersion>{}</PenBarrelRollVersion>\
 		 <PipelineRatesVersion>{}</PipelineRatesVersion>\
 		 <QuickSuspendVersion>{}</QuickSuspendVersion>{optional}",

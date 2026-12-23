@@ -24,6 +24,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **The game's cover while it starts** (Game Mode, Nightjar, off by default; based on upstream Moonshine's, by Hans Gaiser). With `[stream].launch_curtain`, or **Cover the screen while a game starts** in the web interface's streaming settings, Nightjar shows the game's cover until the game's window is in front, instead of a black screen or Steam. It says when Steam updates the game or seems to wait for you, and **Show PC screen** is always there. See [client integration](CLIENT_INTEGRATION.md#launch-curtain).
 - **The keyboard layout of your client** (Game Mode, Nightjar on Windows and Linux; based on upstream Moonshine's, by Hans Gaiser). With `[compositor.keyboard].layout = "client"`, keys type what their labels on your client's keyboard show, also when it has another layout than the host. The default is still the host's layout. See [configuration](CONFIGURATION.md#compositorkeyboard).
 - **The pen's barrel roll** (Game Mode; based on upstream Moonshine's, by Hans Gaiser). Programs get the rotation of a pen about its own axis, for clients and pens that report it, such as Nightjar.
+- **Nightjar knows that the host runs Linux.** Its shortcut menu then shows names such as Super, and its built-in shortcuts for Linux.
 
 ### Changed
 
