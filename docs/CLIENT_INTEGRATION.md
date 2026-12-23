@@ -110,6 +110,14 @@ an application that is already running may stay in stereo until it restarts. Swi
 again, 7.1 is mixed down as usual. A client that asked for surround places it itself
 (`client_surround`).
 
+## Settings the operator makes for one client
+
+The operator can limit a paired client's bitrate, adapt it to the network, limit the frame rate
+of the games it starts, and choose how it starts to listen ([manage
+clients](MANAGEMENT.md#manage-clients)). A client needs nothing for this: `/serverinfo` and
+DESCRIBE already answer with its own values. What it asks for in a launch or resume request comes
+first, except above its highest bitrate, which also bounds `GET /bitrate`.
+
 ## Sound on the PC too
 
 A client that launches or resumes with `localAudioPlayMode=1` (Nightjar's **Keep PC audio

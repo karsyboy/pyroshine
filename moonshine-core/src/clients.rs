@@ -17,7 +17,7 @@ use aws_lc_rs::signature::KeyPair;
 use aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA256;
 use aws_lc_rs::signature::RSA_PKCS1_SHA256;
 use aws_lc_rs::signature::RsaKeyPair;
-use moonshine_management::dto::{ClientPermissions, PairingOutcome};
+use moonshine_management::dto::{ClientPermissions, ClientSettings, PairingOutcome};
 use sha2::Digest;
 use sha2::Sha256;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +28,7 @@ use x509_parser::prelude::*;
 
 mod approval;
 mod invitation;
+pub(crate) mod settings;
 
 pub(crate) use approval::NotApproved;
 #[cfg(test)]
@@ -401,6 +402,22 @@ impl ClientManager {
 			self.emit(PairingEvent::TrustChanged);
 		}
 		sessions.refresh_permissions(|owner| self.permissions(owner)).await;
+		Ok(())
+	}
+
+	/// How a paired certificate's streams differ from the configuration.
+	pub(crate) fn settings(&self, fingerprint: &str) -> ClientSettings {
+		self.state.client_settings(fingerprint).unwrap_or_else(|error| {
+			tracing::error!(%error, "Cannot read a client's stream settings");
+			ClientSettings::default()
+		})
+	}
+
+	/// Store them for the client's next launch or resume.
+	pub(crate) fn set_settings(&self, fingerprint: &str, settings: &ClientSettings) -> Result<(), StateError> {
+		if self.state.set_client_settings(fingerprint, settings)? {
+			self.emit(PairingEvent::TrustChanged);
+		}
 		Ok(())
 	}
 

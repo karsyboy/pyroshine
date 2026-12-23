@@ -28,6 +28,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use moonshine_management::dto::ClientFrameLimit;
 use serde::{Deserialize, Serialize};
 
 /// Frame limit policy.
@@ -92,7 +93,7 @@ pub struct FrameLimitOverride {
 	pub frame_limit_method: Option<FrameLimitMethod>,
 }
 
-fn validate_fps(name: &str, fps: u32) -> Result<(), String> {
+pub(crate) fn validate_fps(name: &str, fps: u32) -> Result<(), String> {
 	if (MIN_FPS..=MAX_FPS).contains(&fps) {
 		Ok(())
 	} else {
@@ -101,6 +102,21 @@ fn validate_fps(name: &str, fps: u32) -> Result<(), String> {
 }
 
 impl FrameLimitConfig {
+	/// The default for applications that a client with `limit` starts.
+	pub(crate) fn for_client(&self, limit: Option<ClientFrameLimit>) -> Self {
+		let mut config = self.clone();
+		match limit {
+			None => {},
+			Some(ClientFrameLimit::Off) => config.mode = FrameLimitMode::Off,
+			Some(ClientFrameLimit::Stream) => config.mode = FrameLimitMode::Stream,
+			Some(ClientFrameLimit::Fps(fps)) => {
+				config.mode = FrameLimitMode::Custom;
+				config.fps = fps;
+			},
+		}
+		config
+	}
+
 	pub fn validate(&self) -> Result<(), String> {
 		validate_fps("frame_limit.fps", self.fps)
 	}
@@ -339,6 +355,31 @@ mod tests {
 		// Custom without an application rate uses the global one.
 		let global_custom = global(FrameLimitMode::Custom, 48, FrameLimitMethod::Proton);
 		assert_eq!(resolve(&global_custom, &none, 120).unwrap().fps, 48);
+	}
+
+	/// The application's own limit comes before the client's, which comes before
+	/// the configuration's.
+	#[test]
+	fn a_clients_limit_replaces_the_default() {
+		let host = FrameLimitConfig {
+			mode: FrameLimitMode::Custom,
+			fps: 48,
+			method: FrameLimitMethod::Mangohud,
+		};
+		let none = FrameLimitOverride::default();
+		let fps = |limit, application: &FrameLimitOverride| {
+			resolve(&host.for_client(limit), application, 120).map(|limit| (limit.fps, limit.method))
+		};
+		let mangohud = FrameLimitMethod::Mangohud;
+		assert_eq!(fps(None, &none), Some((48, mangohud)));
+		assert_eq!(fps(Some(ClientFrameLimit::Off), &none), None);
+		assert_eq!(fps(Some(ClientFrameLimit::Stream), &none), Some((120, mangohud)));
+		assert_eq!(fps(Some(ClientFrameLimit::Fps(60)), &none), Some((60, mangohud)));
+		let application = FrameLimitOverride {
+			frame_limit_mode: Some(FrameLimitMode::Off),
+			..Default::default()
+		};
+		assert_eq!(fps(Some(ClientFrameLimit::Fps(60)), &application), None);
 	}
 
 	#[test]

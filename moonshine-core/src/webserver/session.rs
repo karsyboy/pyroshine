@@ -57,8 +57,8 @@ impl Webserver {
 	}
 
 	/// Leave out what the operator does not offer or allow the client, and add
-	/// what it last switched for `application`.
-	fn grant_options(
+	/// its settings and what it last switched for `application`.
+	pub(super) fn grant_options(
 		&self,
 		mut options: ClientOptions,
 		client: Option<&str>,
@@ -66,6 +66,9 @@ impl Webserver {
 	) -> ClientOptions {
 		if let (Some(client), Some(application)) = (client, application) {
 			options.remembered_listening = self.listening_choices.of(client, application);
+		}
+		if let Some(client) = client {
+			options.settings = self.client_manager.settings(client);
 		}
 		options.launch_curtain &= self.offers.launch_curtain;
 		if client.is_some_and(|client| !self.client_manager.permissions(client).controllers) {

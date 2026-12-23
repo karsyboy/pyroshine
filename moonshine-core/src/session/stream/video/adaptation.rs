@@ -17,6 +17,7 @@ mod estimator;
 mod sim;
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -101,10 +102,11 @@ impl StreamRate {
 	}
 }
 
-/// What the controller of a stream's current client works with. Only a host with
-/// `adaptive_bitrate` keeps it.
+/// What the controller of a stream's current client works with.
 pub(crate) struct AdaptationSource {
 	pub(crate) log: SendLog,
+	/// The current client's bitrate follows its network.
+	active: AtomicBool,
 	config: VideoStreamConfig,
 	rate: Mutex<StreamRate>,
 }
@@ -113,6 +115,7 @@ impl AdaptationSource {
 	pub(super) fn new(config: &VideoStreamConfig, ctx: &VideoStreamContext) -> Self {
 		Self {
 			log: SendLog::starting_at(Instant::now()),
+			active: AtomicBool::new(ctx.adaptive_bitrate),
 			config: config.clone(),
 			rate: Mutex::new(StreamRate::new(config, ctx)),
 		}
@@ -120,7 +123,12 @@ impl AdaptationSource {
 
 	/// The next client negotiated `ctx`.
 	pub(super) fn renegotiate(&self, ctx: &VideoStreamContext) {
+		self.active.store(ctx.adaptive_bitrate, Ordering::Relaxed);
 		*self.rate.lock().unwrap_or_else(PoisonError::into_inner) = StreamRate::new(&self.config, ctx);
+	}
+
+	pub(crate) fn active(&self) -> bool {
+		self.active.load(Ordering::Relaxed)
 	}
 
 	pub(crate) fn rate(&self) -> StreamRate {

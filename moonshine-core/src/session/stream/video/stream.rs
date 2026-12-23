@@ -111,9 +111,8 @@ impl VideoStream {
 		// Apply QoS to UDP socket.
 		crate::session::stream::qos::apply(&socket, crate::session::stream::qos::MediaClass::Video, context.qos);
 
-		let adaptation = config
-			.adaptive_bitrate
-			.then(|| Arc::new(AdaptationSource::new(&config, &context)));
+		// Kept for clients that do not need it too: a later one may.
+		let adaptation = Arc::new(AdaptationSource::new(&config, &context));
 		socket.log_sends(adaptation.clone(), context.encrypt_video);
 
 		// Persistent gate for pipeline + packet handler.
@@ -193,7 +192,7 @@ impl VideoStream {
 
 		Ok(VideoStreamHandle {
 			rate_control,
-			adaptation,
+			adaptation: Some(adaptation),
 			start,
 			idr_tx,
 			reference_tx,

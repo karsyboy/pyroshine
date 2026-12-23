@@ -244,6 +244,16 @@ impl RtspServer {
 			);
 			Refusal::malformed()
 		})?;
+		let settings = grant.options().settings;
+		let requested = bitrate;
+		let bitrate = crate::clients::settings::within_limit(&settings, requested);
+		if bitrate < requested {
+			tracing::info!(
+				requested_bitrate_bps = requested,
+				bitrate_bps = bitrate,
+				"Lowering the bitrate to this client's limit"
+			);
+		}
 		let minimum_fec_packets = required(sdp, "x-nv-vqos[0].fec.minRequiredFecPackets")?;
 		let qos_type: String = required(sdp, "x-nv-vqos[0].qosTrafficType")?;
 		// Which PyroWave value arrived (100, 16 or 3) shows which clients still
@@ -308,6 +318,7 @@ impl RtspServer {
 			format,
 			max_reference_frames,
 			acknowledged_references: grant.options().acknowledges_frames,
+			adaptive_bitrate: settings.adaptive_bitrate.unwrap_or(self.video_config.adaptive_bitrate),
 			encrypt_video: encryption.video,
 			capture_timing: negotiated_capture_timing(sdp),
 			link_mbps: link_budget::host_link_mbps(grant.client_ip()),
@@ -459,6 +470,7 @@ impl RtspServer {
 			listening: options
 				.listening
 				.or(options.remembered_listening)
+				.or(crate::clients::settings::listening(&options.settings))
 				.unwrap_or(self.audio_config.listening()),
 			sound_on_pc: options.sound_on_pc,
 		})

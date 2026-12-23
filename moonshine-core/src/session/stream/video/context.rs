@@ -51,6 +51,9 @@ pub struct VideoStreamContext {
 	/// confirmed one to recover from.
 	pub acknowledged_references: bool,
 
+	/// The bitrate follows the client's network (`adaptation`).
+	pub adaptive_bitrate: bool,
+
 	/// Whether the client has enabled video encryption.
 	pub encrypt_video: bool,
 
@@ -171,10 +174,6 @@ impl VideoStreamContext {
 		Ok(())
 	}
 
-	/// Names of negotiated properties whose change requires a new stream epoch.
-	///
-	/// Keep this list next to the context definition so newly-added negotiated
-	/// fields cannot silently fall through the reconnect fast path.
 	/// The virtual-output properties this stream requires from the compositor.
 	pub(crate) fn output_mode(
 		&self,
@@ -189,11 +188,37 @@ impl VideoStreamContext {
 		}
 	}
 
+	/// Names of negotiated properties whose change requires a new stream epoch.
+	///
+	/// Keep this list next to the context definition so newly-added negotiated
+	/// fields cannot silently fall through the reconnect fast path.
 	pub(crate) fn changed_fields(&self, requested: &Self) -> Vec<&'static str> {
+		// Every field, so that a new one does not compile until it is compared.
+		let Self {
+			pyrowave_dialect,
+			pyrowave_sdr_as_sdr,
+			width,
+			height,
+			fps,
+			packet_size,
+			bitrate,
+			minimum_fec_packets,
+			fec_choice,
+			qos,
+			format,
+			max_reference_frames,
+			acknowledged_references,
+			adaptive_bitrate,
+			encrypt_video,
+			capture_timing,
+			link_mbps,
+			client_link_mbps,
+			pacing_link_mbps,
+		} = requested;
 		let mut changed = Vec::new();
 		macro_rules! changed {
 			($field:ident, $name:literal) => {
-				if self.$field != requested.$field {
+				if self.$field != *$field {
 					changed.push($name);
 				}
 			};
@@ -210,43 +235,44 @@ impl VideoStreamContext {
 		changed!(qos, "QoS");
 		changed!(max_reference_frames, "max reference frames");
 		changed!(acknowledged_references, "acknowledged references");
+		changed!(adaptive_bitrate, "adaptive bitrate");
 		changed!(encrypt_video, "video encryption");
 		changed!(capture_timing, "capture timing");
 		changed!(link_mbps, "host link speed");
 		changed!(client_link_mbps, "client link speed");
 		changed!(pacing_link_mbps, "PyroWave pacing");
-		if self.format.codec != requested.format.codec {
+		if self.format.codec != format.codec {
 			changed.push("codec");
 		}
-		if self.format.chroma != requested.format.chroma {
+		if self.format.chroma != format.chroma {
 			changed.push("chroma sampling");
 		}
-		if self.format.bit_depth != requested.format.bit_depth {
+		if self.format.bit_depth != format.bit_depth {
 			changed.push("bit depth");
 		}
-		if self.format.hdr != requested.format.hdr {
+		if self.format.hdr != format.hdr {
 			changed.push("dynamic range");
 		}
-		if self.format.primaries != requested.format.primaries {
+		if self.format.primaries != format.primaries {
 			changed.push("color primaries");
 		}
-		if self.format.transfer != requested.format.transfer {
+		if self.format.transfer != format.transfer {
 			changed.push("transfer function");
 		}
-		if self.format.matrix != requested.format.matrix {
+		if self.format.matrix != format.matrix {
 			changed.push("matrix coefficients");
 		}
-		if self.format.range != requested.format.range {
+		if self.format.range != format.range {
 			changed.push("color range");
 		}
-		let known_format_change = self.format.codec != requested.format.codec
-			|| self.format.chroma != requested.format.chroma
-			|| self.format.bit_depth != requested.format.bit_depth
-			|| self.format.hdr != requested.format.hdr
-			|| self.format.primaries != requested.format.primaries
-			|| self.format.transfer != requested.format.transfer
-			|| self.format.matrix != requested.format.matrix
-			|| self.format.range != requested.format.range;
+		let known_format_change = self.format.codec != format.codec
+			|| self.format.chroma != format.chroma
+			|| self.format.bit_depth != format.bit_depth
+			|| self.format.hdr != format.hdr
+			|| self.format.primaries != format.primaries
+			|| self.format.transfer != format.transfer
+			|| self.format.matrix != format.matrix
+			|| self.format.range != format.range;
 		if self.format != requested.format && !known_format_change {
 			changed.push("other video format property");
 		}

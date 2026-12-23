@@ -4,8 +4,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-use moonshine_management::dto::ClientPermissions;
+use moonshine_management::dto::{ClientPermissions, ClientSettings};
 use serde::{Deserialize, Serialize};
+
+use crate::clients::settings;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct StateData {
@@ -26,6 +28,10 @@ struct StateData {
 	/// not know are kept for the version that does.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	client_permissions: BTreeMap<String, PermissionOverrides>,
+	/// Per paired certificate fingerprint, its [`ClientSettings`]. Kept as a
+	/// table so that one that cannot be read costs no client its trust.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	client_settings: BTreeMap<String, toml::Table>,
 }
 
 type PermissionOverrides = BTreeMap<String, bool>;
@@ -80,6 +86,7 @@ impl StateData {
 			client_certs: Default::default(),
 			client_metadata: Default::default(),
 			client_permissions: Default::default(),
+			client_settings: Default::default(),
 		}
 	}
 }
@@ -93,6 +100,7 @@ pub(crate) struct PairedCredential {
 	pub label: Option<String>,
 	pub paired_at: Option<u64>,
 	pub permissions: ClientPermissions,
+	pub settings: ClientSettings,
 }
 
 /// Path of the durable state file.
@@ -427,6 +435,29 @@ impl PersistentState {
 		})
 	}
 
+	/// How a paired certificate's streams differ from the configuration.
+	pub(crate) fn client_settings(&self, fingerprint: &str) -> Result<ClientSettings, StateError> {
+		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
+		Ok(settings::read(data.client_settings.get(fingerprint)))
+	}
+
+	/// Fails for an unknown certificate.
+	pub(crate) fn set_client_settings(&self, fingerprint: &str, settings: &ClientSettings) -> Result<bool, StateError> {
+		self.transaction(|data| {
+			if !data.paired_certs.contains(fingerprint) {
+				return Err(StateError::UnknownClient);
+			}
+			let before = data.client_settings.remove(fingerprint).unwrap_or_default();
+			let mut stored = before.clone();
+			settings::write(&mut stored, settings)?;
+			let changed = stored != before;
+			if !stored.is_empty() {
+				data.client_settings.insert(fingerprint.to_string(), stored);
+			}
+			Ok(changed)
+		})
+	}
+
 	/// Paired certificates (sorted by fingerprint) and the legacy client IDs
 	/// that have no known certificate association.
 	pub(crate) fn paired_credentials(&self) -> Result<(Vec<PairedCredential>, Vec<String>), StateError> {
@@ -449,6 +480,7 @@ impl PersistentState {
 					label: metadata.label,
 					paired_at: metadata.paired_at,
 					permissions: resolve_permissions(data.client_permissions.get(fingerprint))?,
+					settings: settings::read(data.client_settings.get(fingerprint)),
 				})
 			})
 			.collect::<Result<_, StateError>>()?;
@@ -485,6 +517,7 @@ impl PersistentState {
 				}
 				data.client_metadata.remove(fp);
 				data.client_permissions.remove(fp);
+				data.client_settings.remove(fp);
 			}
 			data.client_certs.retain(|client, certs| {
 				certs.retain(|fp| !targets.contains(fp));
@@ -681,6 +714,36 @@ mod tests {
 	}
 
 	#[test]
+	fn settings_are_kept_per_client_and_end_with_trust() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("state.toml");
+		std::fs::write(
+			&path,
+			"unique_id = 'u'\npaired_certs = ['a', 'b']\n[client_settings.b]\nmax_bitrate_kbps = 'fast'\n",
+		)
+		.unwrap();
+		let state = PersistentState::load(path.clone()).unwrap();
+		assert!(state.has_paired_cert("b".into()).unwrap(), "still trusted");
+		let night = ClientSettings {
+			night_mode: Some(true),
+			..Default::default()
+		};
+		assert!(state.set_client_settings("a", &night).unwrap());
+		assert!(!state.set_client_settings("a", &night).unwrap(), "unchanged");
+		assert!(matches!(
+			state.set_client_settings("unknown", &night),
+			Err(StateError::UnknownClient)
+		));
+
+		let restarted = PersistentState::load(path.clone()).unwrap();
+		assert_eq!(restarted.client_settings("a").unwrap(), night);
+		assert_eq!(restarted.client_settings("b").unwrap(), ClientSettings::default());
+		restarted.revoke(None, Some("a")).unwrap();
+		restarted.pair("A".into(), "a".into()).unwrap();
+		assert_eq!(restarted.client_settings("a").unwrap(), ClientSettings::default());
+	}
+
+	#[test]
 	fn operator_metadata_is_optional_display_state_removed_with_trust() {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("state.toml");
@@ -700,6 +763,7 @@ mod tests {
 				label: None,
 				paired_at: None,
 				permissions: ClientPermissions::default(),
+				settings: ClientSettings::default(),
 			}]
 		);
 		assert_eq!(legacy, vec!["legacy".to_string()]);

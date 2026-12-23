@@ -411,9 +411,10 @@ impl SessionManager {
 	/// What DESCRIBE offers beyond stock Moonlight for the live session.
 	pub(crate) async fn offers(&self) -> crate::extensions::SessionOffers {
 		let offers = self.core.offers().await;
+		let settings = self.core.client_settings().await;
 		crate::extensions::SessionOffers {
 			client_keyboard: offers.game_mode && self.client_keyboard,
-			adaptive_bitrate: self.adaptive_bitrate,
+			adaptive_bitrate: settings.adaptive_bitrate.unwrap_or(self.adaptive_bitrate),
 			..offers
 		}
 	}

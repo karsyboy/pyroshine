@@ -193,6 +193,20 @@ Each switch is saved at once and applies to a running stream. The device shows
 this PC" when it is refused. See
 [client permissions](SECURITY_ADMINISTRATION.md#client-permissions).
 
+**Stream settings** makes one device's streams differ from the PC's settings, for
+example night mode only on the TV or a lower bitrate only on the phone:
+
+| Setting | What it does |
+| --- | --- |
+| **Highest bitrate** | The device never gets more, whatever it asks for. PyroWave needs a high bitrate, so leave this empty for a device that uses it |
+| **Adapt the bitrate to the network** | For Nightjar: lowers the bitrate while the connection cannot keep up |
+| **Night mode**, **Headphone surround** | How the device starts to listen. What you switch in Nightjar's in-stream menu comes first until Pyroshine restarts |
+| **Frame limit** | For games this device starts. A game's own limit comes first |
+
+**PC default** follows [the configuration](CONFIGURATION.md). A change is saved at once
+and applies the next time the device connects; the frame limit applies to the next game
+it starts.
+
 For certificate details and revoking from a terminal, see
 [security administration](SECURITY_ADMINISTRATION.md#revoke-a-client).
 

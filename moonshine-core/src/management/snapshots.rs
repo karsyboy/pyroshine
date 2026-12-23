@@ -98,6 +98,7 @@ impl Management {
 					last_seen_ms: client.last_seen.map(|(time, _)| unix_millis(time)),
 					last_address: client.last_seen.map(|(_, address)| display_address(address)),
 					permissions: client.credential.permissions,
+					settings: client.credential.settings,
 				})
 				.collect(),
 			legacy_client_ids,

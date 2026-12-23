@@ -878,6 +878,7 @@ async fn foreground_changes_are_session_scoped_and_survive_reconnect() {
 fn video() -> VideoStreamContext {
 	VideoStreamContext {
 		acknowledged_references: false,
+		adaptive_bitrate: false,
 		fec_choice: Default::default(),
 		pyrowave_dialect: None,
 		pyrowave_sdr_as_sdr: false,

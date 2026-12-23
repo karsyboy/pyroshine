@@ -11,7 +11,7 @@ use crate::session::keys::RtspKeyError;
 use crate::session::status::ManagerStatus;
 use crate::session::stream::video::VideoStreamContext;
 use async_shutdown::ShutdownManager;
-use moonshine_management::dto::ClientPermissions;
+use moonshine_management::dto::{ClientPermissions, ClientSettings};
 use std::net::IpAddr;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -227,6 +227,16 @@ impl<B: SessionBackend> SessionCore<B> {
 		let mut guard = self.lock().await;
 		let resumed = guard.resume_request.as_ref().and_then(|request| request.hdr);
 		resumed.or_else(|| guard.live().and_then(|live| live.record.context.hdr_mode))
+	}
+
+	/// What the operator set for the client that owns the session.
+	pub(crate) async fn client_settings(&self) -> ClientSettings {
+		self.lock()
+			.await
+			.authorization_tx
+			.as_ref()
+			.map(|authorization| authorization.borrow().options().settings)
+			.unwrap_or_default()
 	}
 
 	/// What DESCRIBE offers beyond stock Moonlight for the live session. Without

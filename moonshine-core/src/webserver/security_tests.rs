@@ -2418,6 +2418,38 @@ async fn launch_of_another_application_asks_for_confirmation_first() {
 	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
 }
 
+/// The operator's settings for one client reach its launch and resume, and no
+/// other client's.
+#[tokio::test]
+async fn a_clients_settings_travel_with_its_request() {
+	use moonshine_management::dto::{ClientFrameLimit, ClientSettings};
+	let fixture = fixture(true, WebLimits::default());
+	let clients = &fixture.server.client_manager;
+	for client in ["a", "b"] {
+		clients.persistent_state().add_paired_cert(client.into()).unwrap();
+	}
+	let settings = ClientSettings {
+		max_bitrate_kbps: Some(20_000),
+		frame_limit: Some(ClientFrameLimit::Fps(60)),
+		..Default::default()
+	};
+	clients.set_settings("a", &settings).unwrap();
+	let granted = |client| {
+		fixture
+			.server
+			.grant_options(Default::default(), client, Some(1))
+			.settings
+	};
+	assert_eq!(granted(Some("a")), settings);
+	assert_eq!(granted(Some("b")), ClientSettings::default());
+	assert_eq!(granted(None), ClientSettings::default());
+	fixture
+		.server
+		.shutdown
+		.trigger_shutdown(ShutdownReason::AppQuit)
+		.unwrap();
+}
+
 /// The frame-limiter description doubles as Nightjar's marker of Vibepollo's
 /// stream extensions, so it is present on every serverinfo.
 #[tokio::test]

@@ -518,6 +518,41 @@ impl Default for ClientPermissions {
 	}
 }
 
+/// How a paired client's streams differ from the configuration. `None` is what
+/// the configuration says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientSettings {
+	/// The most the client gets of what it asks for, in kbit/s.
+	pub max_bitrate_kbps: Option<u32>,
+	pub adaptive_bitrate: Option<bool>,
+	/// For applications that the client starts and that have no limit of their
+	/// own.
+	pub frame_limit: Option<ClientFrameLimit>,
+	pub night_mode: Option<bool>,
+	pub headphone_surround: Option<bool>,
+}
+
+impl ClientSettings {
+	/// The names of the fields.
+	pub const NAMES: [&str; 5] = [
+		"max_bitrate_kbps",
+		"adaptive_bitrate",
+		"frame_limit",
+		"night_mode",
+		"headphone_surround",
+	];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClientFrameLimit {
+	Off,
+	/// The frame rate of the stream.
+	Stream,
+	Fps(u32),
+}
+
 /// One trusted client certificate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedClient {
@@ -533,6 +568,7 @@ pub struct PairedClient {
 	pub last_seen_ms: Option<u64>,
 	pub last_address: Option<String>,
 	pub permissions: ClientPermissions,
+	pub settings: ClientSettings,
 }
 
 /// The configuration file as the daemon reads it, sent by `GetConfig`.

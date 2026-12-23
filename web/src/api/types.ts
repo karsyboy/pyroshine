@@ -229,6 +229,18 @@ export interface ClientPermissions {
   clipboard: boolean;
 }
 
+export type ClientFrameLimit = "off" | "stream" | { fps: number };
+
+/// How a client's streams differ from the settings; `null` is as they say.
+export interface ClientSettings {
+  /** The most it gets of what it asks for. */
+  max_bitrate_kbps: number | null;
+  adaptive_bitrate: boolean | null;
+  frame_limit: ClientFrameLimit | null;
+  night_mode: boolean | null;
+  headphone_surround: boolean | null;
+}
+
 export interface PairedClient {
   fingerprint: string;
   client_ids: string[];
@@ -237,6 +249,7 @@ export interface PairedClient {
   last_seen_ms: number | null;
   last_address: string | null;
   permissions: ClientPermissions;
+  settings: ClientSettings;
 }
 
 export interface ClientsSnapshot {

@@ -11,6 +11,7 @@ import FormControlLabel from "@mui/material/FormControlLabel";
 import IconButton from "@mui/material/IconButton";
 import InputAdornment from "@mui/material/InputAdornment";
 import LinearProgress from "@mui/material/LinearProgress";
+import MenuItem from "@mui/material/MenuItem";
 import Stack from "@mui/material/Stack";
 import Switch from "@mui/material/Switch";
 import TextField from "@mui/material/TextField";
@@ -20,6 +21,7 @@ import Check from "@mui/icons-material/Check";
 import Close from "@mui/icons-material/Close";
 import DeleteOutline from "@mui/icons-material/DeleteOutlineOutlined";
 import EditOutlined from "@mui/icons-material/EditOutlined";
+import LockOutlined from "@mui/icons-material/LockOutlined";
 import TuneOutlined from "@mui/icons-material/TuneOutlined";
 import Fingerprint from "@mui/icons-material/Fingerprint";
 import Devices from "@mui/icons-material/Devices";
@@ -27,7 +29,7 @@ import QrCode2 from "@mui/icons-material/QrCode2";
 import PhonelinkLock from "@mui/icons-material/PhonelinkLock";
 import { encode } from "uqr";
 import { api, errorKind, errorMessage } from "../api/client";
-import type { ClientPermissions, PairedClient, PairingLink, PendingPairing } from "../api/types";
+import type { ClientPermissions, ClientSettings, PairedClient, PairingLink, PendingPairing } from "../api/types";
 import { ConfirmDialog, PageHeader } from "../components/common";
 import { useDaemon, useNow } from "../state/daemon";
 import { fingerprint, relative } from "../util/format";
@@ -233,6 +235,149 @@ export function PermissionsPanel({ client }: { client: PairedClient }) {
   );
 }
 
+type SwitchedSetting = "adaptive_bitrate" | "night_mode" | "headphone_surround";
+
+const SWITCHED_SETTINGS: { key: SwitchedSetting; label: string; help: string }[] = [
+  { key: "adaptive_bitrate", label: "Adapt the bitrate to the network", help: "For Nightjar. Lowers the bitrate while the connection cannot keep up." },
+  { key: "night_mode", label: "Night mode", help: "Brings quiet sounds up and loud ones down." },
+  { key: "headphone_surround", label: "Headphone surround", help: "For stereo streams: places a game's 7.1 sound around the listener." },
+];
+
+/// A number that is saved when the field is left or Enter is pressed. Empty is `null`.
+function NumberSetting({
+  label,
+  help,
+  unit,
+  value,
+  bounds,
+  optional,
+  disabled,
+  onSave,
+}: {
+  label: string;
+  help: string;
+  unit: string;
+  value: number | null;
+  bounds: [number, number];
+  optional?: boolean;
+  disabled: boolean;
+  onSave: (value: number | null) => void;
+}) {
+  const [text, setText] = useState(value === null ? "" : String(value));
+  const [saved, setSaved] = useState(value);
+  if (value !== saved) {
+    setSaved(value);
+    setText(value === null ? "" : String(value));
+  }
+  const parsed = text.trim() === "" ? null : Number(text);
+  const invalid = parsed === null ? !optional : !(parsed >= bounds[0] && parsed <= bounds[1]);
+  const save = () => {
+    if (!invalid && parsed !== value) onSave(parsed);
+  };
+  return (
+    <TextField
+      type="number"
+      label={label}
+      value={text}
+      disabled={disabled}
+      error={invalid}
+      placeholder={optional ? "No limit" : undefined}
+      helperText={invalid ? `Between ${bounds[0]} and ${bounds[1]}` : help}
+      onChange={(event) => setText(event.target.value)}
+      onBlur={save}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") save();
+      }}
+      slotProps={{
+        inputLabel: { shrink: true },
+        htmlInput: { min: bounds[0], max: bounds[1], step: "any" },
+        input: { endAdornment: <InputAdornment position="end">{unit}</InputAdornment> },
+      }}
+    />
+  );
+}
+
+/// How one client's streams differ from the settings. Each change saves at once.
+export function ClientSettingsPanel({ client }: { client: PairedClient }) {
+  const daemon = useDaemon();
+  const [busy, setBusy] = useState(false);
+  const { settings } = client;
+  const limit = settings.frame_limit;
+
+  const change = async (changes: Partial<ClientSettings>) => {
+    setBusy(true);
+    try {
+      await api.setClientSettings(client.fingerprint, { ...settings, ...changes });
+    } catch (e) {
+      daemon.notify("error", errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Box sx={{ pt: 2, pl: { md: 5 } }}>
+      <Typography variant="body2" color="text.secondary" sx={{ mb: 2.5 }}>
+        These apply from the next connection. What the device itself chooses comes first, except above the highest bitrate.
+      </Typography>
+      <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", md: "1fr 1fr" }, columnGap: 3, rowGap: 2.5 }}>
+        <NumberSetting
+          label="Highest bitrate"
+          help="Leave empty for no limit. PyroWave needs a high one."
+          unit="Mb/s"
+          value={settings.max_bitrate_kbps === null ? null : settings.max_bitrate_kbps / 1000}
+          bounds={[0.5, 4000]}
+          optional
+          disabled={busy}
+          onSave={(value) => void change({ max_bitrate_kbps: value === null ? null : Math.round(value * 1000) })}
+        />
+        {SWITCHED_SETTINGS.map(({ key, label, help }) => (
+          <TextField
+            key={key}
+            select
+            label={label}
+            helperText={help}
+            disabled={busy}
+            value={settings[key] === null ? "default" : settings[key] ? "on" : "off"}
+            onChange={(event) => void change({ [key]: event.target.value === "default" ? null : event.target.value === "on" })}
+          >
+            <MenuItem value="default">PC default</MenuItem>
+            <MenuItem value="on">On</MenuItem>
+            <MenuItem value="off">Off</MenuItem>
+          </TextField>
+        ))}
+        <TextField
+          select
+          label="Frame limit"
+          helperText="For games it starts, unless the game has a limit of its own."
+          disabled={busy}
+          value={limit === null ? "default" : typeof limit === "string" ? limit : "fps"}
+          onChange={(event) => {
+            const value = event.target.value;
+            void change({ frame_limit: value === "default" ? null : value === "fps" ? { fps: 60 } : (value as "off" | "stream") });
+          }}
+        >
+          <MenuItem value="default">PC default</MenuItem>
+          <MenuItem value="off">Off</MenuItem>
+          <MenuItem value="stream">The stream's frame rate</MenuItem>
+          <MenuItem value="fps">A fixed frame rate</MenuItem>
+        </TextField>
+        {limit !== null && typeof limit === "object" && (
+          <NumberSetting
+            label="Frames per second"
+            help="The most that the game draws."
+            unit="FPS"
+            value={limit.fps}
+            bounds={[10, 1000]}
+            disabled={busy}
+            onSave={(fps) => fps !== null && void change({ frame_limit: { fps: Math.round(fps) } })}
+          />
+        )}
+      </Box>
+    </Box>
+  );
+}
+
 function ClientRow({ client }: { client: PairedClient }) {
   const daemon = useDaemon();
   const now = useNow(15000);
@@ -240,7 +385,9 @@ function ClientRow({ client }: { client: PairedClient }) {
   const [label, setLabel] = useState(client.label ?? "");
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState<"permissions" | "settings" | null>(null);
+  const toggle = (panel: "permissions" | "settings") => setExpanded(expanded === panel ? null : panel);
+  const changed = Object.values(client.settings).filter((value) => value !== null).length;
   const limited = PERMISSIONS.filter(({ key, extra }) => !extra && !client.permissions[key]).length;
   const streaming = daemon.session?.phase !== "idle" && daemon.session?.phase !== undefined;
 
@@ -267,9 +414,9 @@ function ClientRow({ client }: { client: PairedClient }) {
 
   return (
     <Box sx={{ py: 2, px: 3 }}>
-      <Stack direction="row" sx={{ alignItems: "center", gap: 2, flexWrap: { xs: "wrap", md: "nowrap" } }}>
+      <Stack direction="row" sx={{ alignItems: "center", gap: 2, flexWrap: "wrap" }}>
         <Devices color="action" />
-        <Box sx={{ flex: "1 1 200px", minWidth: 0 }}>
+        <Box sx={{ flex: "1 1 260px", minWidth: 0 }}>
           {editing ? (
             <Stack direction="row" sx={{ gap: 1, alignItems: "center", maxWidth: 420 }}>
               <TextField
@@ -318,13 +465,22 @@ function ClientRow({ client }: { client: PairedClient }) {
               : "Not seen since Pyroshine started"}
           </Typography>
         </Box>
-        <Stack direction="row" sx={{ gap: 1, ml: "auto" }}>
+        <Stack direction="row" sx={{ gap: 1, ml: "auto", flexWrap: "wrap", justifyContent: "flex-end", "& button": { whiteSpace: "nowrap" } }}>
           <Button
             color="inherit"
             variant="text"
             startIcon={<TuneOutlined />}
-            aria-expanded={expanded}
-            onClick={() => setExpanded(!expanded)}
+            aria-expanded={expanded === "settings"}
+            onClick={() => toggle("settings")}
+          >
+            {changed > 0 ? `Stream settings (${changed})` : "Stream settings"}
+          </Button>
+          <Button
+            color="inherit"
+            variant="text"
+            startIcon={<LockOutlined />}
+            aria-expanded={expanded === "permissions"}
+            onClick={() => toggle("permissions")}
           >
             {limited > 0 ? `Permissions (${limited} off)` : "Permissions"}
           </Button>
@@ -333,7 +489,10 @@ function ClientRow({ client }: { client: PairedClient }) {
           </Button>
         </Stack>
       </Stack>
-      <Collapse in={expanded} unmountOnExit>
+      <Collapse in={expanded === "settings"} unmountOnExit>
+        <ClientSettingsPanel client={client} />
+      </Collapse>
+      <Collapse in={expanded === "permissions"} unmountOnExit>
         <PermissionsPanel client={client} />
       </Collapse>
       <ConfirmDialog
