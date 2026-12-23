@@ -145,6 +145,11 @@ requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
+name = "session::compositor::xwayland_tests::a_pen_and_its_barrel_roll_reach_applications"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
 name = "session::compositor::xwayland_tests::the_keymap_follows_the_clients_keyboard"
 requires = ["render-node", "xwayland"]
 timeout = 120

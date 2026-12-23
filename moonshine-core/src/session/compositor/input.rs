@@ -47,6 +47,8 @@ pub(super) struct PenState {
 	tool: Option<u8>,
 	/// The client's last button mask.
 	buttons: u8,
+	/// The tip touches the surface.
+	down: bool,
 }
 
 impl PenState {
@@ -59,6 +61,7 @@ impl PenState {
 			},
 			tool: None,
 			buttons: 0,
+			down: false,
 		}
 	}
 }
@@ -310,6 +313,7 @@ fn inject_pointer(event: CaptureInputEvent, state: &mut MoonshineCompositor, tim
 			pressure_or_distance,
 			rotation,
 			tilt,
+			barrel_roll,
 		} => {
 			let input = PenInput {
 				event_kind,
@@ -320,6 +324,7 @@ fn inject_pointer(event: CaptureInputEvent, state: &mut MoonshineCompositor, tim
 				pressure_or_distance,
 				rotation,
 				tilt,
+				barrel_roll,
 			};
 			process_pen_input(state, input, SERIAL_COUNTER.next_serial(), time);
 		},
@@ -607,6 +612,7 @@ struct PenInput {
 	pressure_or_distance: f32,
 	rotation: u16,
 	tilt: u8,
+	barrel_roll: Option<u16>,
 }
 
 const POINTER_EVENT_HOVER: u8 = 0x00;
@@ -634,7 +640,8 @@ fn pen_tool_descriptor(tool_kind: u8) -> TabletToolDescriptor {
 		hardware_id_wacom: 0,
 		capabilities: TabletToolCapabilities::PRESSURE
 			| TabletToolCapabilities::DISTANCE
-			| TabletToolCapabilities::TILT,
+			| TabletToolCapabilities::TILT
+			| TabletToolCapabilities::ROTATION,
 	}
 }
 
@@ -645,10 +652,13 @@ fn get_pen_tool(state: &mut MoonshineCompositor, tool_kind: u8) -> TabletToolHan
 		return tool;
 	}
 
-	tablet_seat.add_tool(&descriptor)
+	// `add_tool` would keep it from applications.
+	let display = state.display_handle.clone();
+	tablet_seat.add_wp_tool(state, &display, &descriptor)
 }
 
 fn release_pen(state: &mut MoonshineCompositor, time: InputTime) {
+	state.pen.down = false;
 	let Some(tool_kind) = state.pen.tool.take() else {
 		state.pen.buttons = 0;
 		return;
@@ -766,6 +776,9 @@ fn process_pen_input(
 		let magnitude = f64::from(event.tilt.min(90));
 		axis = axis.tilt(magnitude * angle.sin(), -magnitude * angle.cos());
 	}
+	if let Some(roll) = event.barrel_roll {
+		axis = axis.rotation(roll.into());
+	}
 	tool.axis(state, axis);
 
 	tool.motion(state, focus, &TabletMotionEvent { location, serial, time });
@@ -773,7 +786,9 @@ fn process_pen_input(
 	state.pen.buttons = event.buttons;
 
 	match event.event_kind {
-		POINTER_EVENT_DOWN | POINTER_EVENT_MOVE => {
+		// A stroke is one contact, however many moves it has.
+		POINTER_EVENT_DOWN | POINTER_EVENT_MOVE if !state.pen.down => {
+			state.pen.down = true;
 			tool.down(
 				state,
 				&TabletDownEvent {
@@ -782,7 +797,8 @@ fn process_pen_input(
 				},
 			);
 		},
-		POINTER_EVENT_UP => {
+		POINTER_EVENT_UP if state.pen.down => {
+			state.pen.down = false;
 			tool.up(
 				state,
 				&TabletUpEvent {

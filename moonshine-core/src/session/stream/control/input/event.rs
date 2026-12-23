@@ -22,6 +22,7 @@ enum InputEventType {
 	MouseScrollHorizontal = 0x55000001,
 	Touch = 0x55000002,
 	Pen = 0x55000003,
+	PenBarrelRoll = 0x5500000B,
 	GamepadInfo = 0x55000004, // Called ControllerArrival in Moonlight.
 	GamepadTouch = 0x55000005,
 	GamepadMotion = 0x55000006,
@@ -101,6 +102,7 @@ impl InputEvent {
 			InputEventType::MouseScrollHorizontal => Self::MouseScrollHorizontal(MouseScroll::from_bytes(payload)?),
 			InputEventType::Touch => Self::Touch(Touch::from_bytes(payload)?),
 			InputEventType::Pen => Self::Pen(Pen::from_bytes(payload)?),
+			InputEventType::PenBarrelRoll => Self::Pen(Pen::with_barrel_roll(payload)?),
 			InputEventType::GamepadInfo => Self::GamepadInfo(GamepadInfo::from_bytes(payload)?),
 			InputEventType::GamepadTouch => Self::GamepadTouch(GamepadTouch::from_bytes(payload)?),
 			InputEventType::GamepadMotion => Self::GamepadMotion(GamepadMotion::from_bytes(payload)?),

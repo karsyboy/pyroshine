@@ -1072,6 +1072,14 @@ async fn describe_offers_what_needs_our_compositor_in_game_mode_only() {
 	// Only for an application that can be paused.
 	assert!(control(true, true)[0].contains("0x554b"));
 	assert_eq!(control(false, false), ["0x5536,0x5537,0x553d"]);
+	let pen = |game_mode| {
+		let offers = crate::extensions::SessionOffers {
+			game_mode,
+			..Default::default()
+		};
+		crate::extensions::describe_lines(offers).contains("a=x-ss-general.penBarrelRoll:1\r\n")
+	};
+	assert!(pen(true) && !pen(false));
 	// Only to a client whose launch asked, and where the operator turned it on.
 	let asked = crate::extensions::SessionOffers {
 		launch_curtain: true,

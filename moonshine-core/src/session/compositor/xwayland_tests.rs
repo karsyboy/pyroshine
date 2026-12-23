@@ -2057,6 +2057,93 @@ fn steam_input_method_types_without_keymap_changes() {
 	shut_down(stop);
 }
 
+/// A pen draws in X programs: a stroke is one press, and its roll is an axis of
+/// the tablet.
+#[test]
+#[ignore = "needs a GPU render node and Xwayland"]
+fn a_pen_and_its_barrel_roll_reach_applications() {
+	use crate::session::capture::input::CaptureInputEvent;
+	use x11rb::protocol::Event;
+	use x11rb::protocol::xinput::{ConnectionExt as _, Device, DeviceClassData};
+	use x11rb::protocol::xproto::ChangeWindowAttributesAux;
+
+	/// XWayland's axis for the rotation, in steps of a fifth of a degree.
+	const ROTATION_AXIS: u16 = 5;
+	let (stop, handles, launched) = launch();
+	let (conn, screen_num) = x11rb::connect(Some(&format!(":{}", launched.ready().display.xdisplay))).unwrap();
+	let root = conn.setup().roots[screen_num].root;
+	let game = map_fullscreen(&conn, root, &[(b"STEAM_GAME", 219990)]);
+	assert!(wait_until(
+		|| conn.get_input_focus().unwrap().reply().unwrap().focus == game
+	));
+	conn.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
+	let buttons = EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE;
+	conn.change_window_attributes(game, &ChangeWindowAttributesAux::new().event_mask(buttons))
+		.unwrap();
+	conn.flush().unwrap();
+	let draw = |event_kind: u8, x: f32, barrel_roll: Option<u16>| {
+		handles
+			.input
+			.send(CaptureInputEvent::Pen {
+				event_kind,
+				tool_kind: 1,
+				buttons: 0,
+				x,
+				y: 0.5,
+				pressure_or_distance: 0.5,
+				rotation: 0,
+				tilt: 10,
+				barrel_roll,
+			})
+			.unwrap();
+	};
+	// The stylus' rotation in steps.
+	let rotation = || {
+		let devices = conn.xinput_xi_query_device(Device::ALL).unwrap().reply().unwrap().infos;
+		devices
+			.iter()
+			.filter(|device| String::from_utf8_lossy(&device.name).contains("stylus"))
+			.flat_map(|device| &device.classes)
+			.find_map(|class| match &class.data {
+				DeviceClassData::Valuator(axis) if axis.number == ROTATION_AXIS => Some(axis.value.integral),
+				_ => None,
+			})
+	};
+	draw(1, 0.4, Some(0));
+	draw(3, 0.5, Some(0));
+	assert!(wait_until(|| rotation().is_some()));
+	std::thread::sleep(std::time::Duration::from_millis(100));
+	let neutral = rotation().unwrap();
+	// XWayland rounds.
+	let turned = |steps: i32| (steps.abs() - 90 * 5).abs() <= 1;
+	draw(3, 0.6, Some(90));
+	assert!(
+		wait_until(|| turned(rotation().unwrap() - neutral)),
+		"{neutral} -> {:?}",
+		rotation()
+	);
+	// A pen that stops telling it keeps the last.
+	draw(3, 0.7, None);
+	std::thread::sleep(std::time::Duration::from_millis(100));
+	assert!(turned(rotation().unwrap() - neutral));
+
+	draw(2, 0.7, None);
+	draw(1, 0.3, None);
+	draw(2, 0.3, None);
+	std::thread::sleep(std::time::Duration::from_millis(100));
+	conn.get_input_focus().unwrap().reply().unwrap();
+	let strokes: Vec<bool> = std::iter::from_fn(|| conn.poll_for_event().unwrap())
+		.filter_map(|event| match event {
+			Event::ButtonPress(_) => Some(true),
+			Event::ButtonRelease(_) => Some(false),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(strokes, [true, false, true, false]);
+	drop(conn);
+	shut_down(stop);
+}
+
 /// With `layout = "client"`, X programs (Wine among them) see the layout of the
 /// client's keyboard, are told once per change, and get the host's back.
 #[test]
