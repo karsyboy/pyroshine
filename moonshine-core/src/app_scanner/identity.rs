@@ -128,6 +128,15 @@ pub(crate) struct Record {
 	pub removed_ms: Option<u64>,
 }
 
+/// An application that the operator hid from clients, as a settings backup
+/// keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiddenApplication {
+	pub key: String,
+	pub id: i32,
+	pub title: String,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct StateFile {
 	#[serde(default)]
@@ -247,6 +256,41 @@ impl IdentityStore {
 			},
 			_ => false,
 		}
+	}
+
+	pub(crate) fn hidden(&self) -> Vec<HiddenApplication> {
+		self.records
+			.iter()
+			.filter(|(_, record)| record.hidden)
+			.map(|(key, record)| HiddenApplication {
+				key: key.clone(),
+				id: record.id,
+				title: record.title.clone(),
+			})
+			.collect()
+	}
+
+	/// Hide exactly `wanted`. One that is not known yet is recorded like a
+	/// removed application, so that it is hidden once a scan finds it.
+	pub(crate) fn restore_hidden(&mut self, wanted: Vec<HiddenApplication>, now_ms: u64) {
+		let keys: HashSet<&str> = wanted.iter().map(|application| application.key.as_str()).collect();
+		for (key, record) in &mut self.records {
+			let hidden = keys.contains(key.as_str());
+			self.dirty |= record.hidden != hidden;
+			record.hidden = hidden;
+		}
+		for application in wanted {
+			self.records.entry(application.key).or_insert_with(|| {
+				self.dirty = true;
+				Record {
+					id: application.id & i32::MAX,
+					title: application.title,
+					hidden: true,
+					removed_ms: Some(now_ms),
+				}
+			});
+		}
+		self.prune();
 	}
 
 	/// Assign an ID to every present discovered application, in catalog
@@ -527,6 +571,39 @@ mod tests {
 		assert_eq!(moved, id);
 		assert!(store.is_hidden("heroic:gog/1"));
 		assert!(store.record("steam:1").is_none());
+	}
+
+	#[test]
+	fn restored_choices_apply_to_known_and_later_applications() {
+		let mut store = IdentityStore::in_memory();
+		let present = |keys: &[&str]| -> Vec<(String, String)> {
+			keys.iter()
+				.map(|key| (key.to_string(), format!("Game {key}")))
+				.collect()
+		};
+		let ids = store.assign(&present(&["steam:1", "steam:2"]), &HashSet::new(), 1);
+		store.set_hidden("steam:1", true);
+		let later = HiddenApplication {
+			key: "steam:3".into(),
+			id: 77,
+			title: "Game steam:3".into(),
+		};
+		let known = HiddenApplication {
+			key: "steam:2".into(),
+			id: 5,
+			title: "Another name".into(),
+		};
+		store.restore_hidden(vec![known, later.clone()], 2);
+		assert!(!store.is_hidden("steam:1"));
+		assert_eq!(
+			store.record("steam:2").unwrap().id,
+			ids["steam:2"],
+			"known ones keep their ID"
+		);
+		assert_eq!(store.hidden().len(), 2);
+		let ids = store.assign(&present(&["steam:1", "steam:2", "steam:3"]), &HashSet::new(), 3);
+		assert_eq!(ids["steam:3"], 77);
+		assert!(store.hidden().contains(&later));
 	}
 
 	#[test]

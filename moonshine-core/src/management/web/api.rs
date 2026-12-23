@@ -17,7 +17,9 @@
 //! | `POST pairing/link`, `DELETE pairing/link` | A link that lets one client pair without a PIN |
 //! | `GET pairing`, `POST pairing/approve`, `POST pairing/reject` | Exact request token required |
 //! | `GET clients`, `POST clients/rename`, `POST clients/revoke` | |
+//! | `POST clients/permissions`, `POST clients/settings` | What a client may do; how its streams differ |
 //! | `GET config`, `POST config/validate`, `PUT config` | `PUT` needs the revision it edits |
+//! | `GET backup`, `POST backup/check`, `POST backup/restore` | The settings in one file; a restore needs the revision that the check named |
 //! | `GET library`, `GET library/artwork?key=`, `POST library/rescan`, `POST library/hidden` | |
 //! | `GET events/recent`, `POST health/run`, `GET diagnostics/report`, `POST diagnostics/bundle` | |
 //! | `GET history?limit&before`, `GET history/{id}`, `DELETE history` | Session history, newest first |
@@ -41,6 +43,7 @@ use super::http::{
 };
 use crate::management::Management;
 use crate::management::auth::{Auth, AuthError, AuthStatus, MAX_LIFETIME, NewSession, Session};
+use crate::management::backup::Backup;
 
 /// Body limit of everything but configuration saves.
 const SMALL_BODY: usize = 16 * 1024;
@@ -89,6 +92,14 @@ struct PermissionsRequest {
 struct SettingsRequest {
 	fingerprint: String,
 	settings: ClientSettings,
+}
+
+#[derive(Deserialize)]
+struct RestoreRequest {
+	backup: Value,
+	/// The configuration that the plan named.
+	#[serde(default)]
+	revision: String,
 }
 
 #[derive(Deserialize)]
@@ -355,6 +366,25 @@ impl SignedIn<'_> {
 			},
 			(&Method::PUT, "config") => self.save_config(request).await,
 
+			(&Method::GET, "backup") => {
+				audit!(self, "backup");
+				Ok(json(&management.op_backup().await?))
+			},
+			(&Method::POST, "backup/check") => {
+				let restore: RestoreRequest = read_json(request, MAX_BODY).await?;
+				Ok(json(
+					&management.op_plan_restore(&Backup::parse(restore.backup)?).await?,
+				))
+			},
+			(&Method::POST, "backup/restore") => {
+				let restore: RestoreRequest = read_json(request, MAX_BODY).await?;
+				audit!(self, "restore_backup");
+				let backup = Backup::parse(restore.backup)?;
+				Ok(json(
+					&management.op_restore(&backup, &restore.revision, &self.actor).await?,
+				))
+			},
+
 			(&Method::GET, "library") => Ok(json(&management.op_library())),
 			(&Method::GET, "library/artwork") => self.artwork(request.uri().query()).await,
 			(&Method::POST, "library/rescan") => {
@@ -600,6 +630,10 @@ fn is_known(route: &str) -> bool {
 		"clients/permissions",
 		"clients/rename",
 		"clients/revoke",
+		"clients/settings",
+		"backup",
+		"backup/check",
+		"backup/restore",
 		"config",
 		"config/validate",
 		"library",

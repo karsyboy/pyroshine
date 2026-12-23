@@ -48,7 +48,7 @@ use crate::session::application::ApplicationConfig;
 pub use self::artwork::ArtworkOrigin;
 pub use self::catalog::{CatalogEntry, CatalogSnapshot, EntryState, Origin};
 pub(crate) use self::identity::app_uuid;
-pub use self::identity::legacy_id;
+pub use self::identity::{HiddenApplication, legacy_id};
 pub use self::service::{Library, LibraryConfig, LibraryView, SourceHealth, SourceStatus};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

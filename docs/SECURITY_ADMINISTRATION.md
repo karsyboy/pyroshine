@@ -207,6 +207,11 @@ permissions. Revocation removes the entry, so a client that pairs again starts
 with the defaults. Versions without permissions ignore the table, allow
 everything and drop it when they next save the file.
 
+A [settings backup](MANAGEMENT.md#back-up-and-restore-the-settings) holds these permissions
+but no certificate, key or administrator password. Restoring one needs a signed-in
+administrator and never pairs a client: entries for clients that are not paired here are
+ignored. It can set commands that Pyroshine runs, like any configuration change.
+
 ## Revoke a client
 
 In the web interface, select **Revoke** on the client in **Clients**; it revokes

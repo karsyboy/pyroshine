@@ -252,6 +252,33 @@ export interface PairedClient {
   settings: ClientSettings;
 }
 
+/// A settings backup as the server made it; the page only passes it on.
+export interface SettingsBackup {
+  created_at_ms: number;
+  [part: string]: unknown;
+}
+
+/// What restoring a backup would change.
+export interface RestorePlan {
+  created_at_ms: number;
+  /** The Pyroshine that made it. */
+  server: string;
+  revision: string;
+  changed_paths: string[];
+  /** Paired clients that change, by name. */
+  clients: string[];
+  /** Clients in the backup that are not paired with this PC. */
+  unknown_clients: number;
+  /** Applications that become hidden or visible. */
+  applications: number;
+}
+
+export interface Restored {
+  /** Where the settings before the restore are kept. */
+  copy: string;
+  restart_required: boolean;
+}
+
 export interface ClientsSnapshot {
   clients: PairedClient[];
   legacy_client_ids: string[];

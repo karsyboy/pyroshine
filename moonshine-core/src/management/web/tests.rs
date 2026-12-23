@@ -415,6 +415,78 @@ async fn desktop_controls_require_authentication_and_csrf_before_any_host_action
 }
 
 #[tokio::test]
+async fn a_backup_restores_the_settings_after_a_check() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	assert_eq!(browser.get("/api/v1/backup").await.status, 401);
+	browser.sign_in(&server).await;
+	let fingerprint = "ab".repeat(32);
+	let state = server.clients.persistent_state();
+	state
+		.pair_with_label("tv".into(), fingerprint.clone(), Some("TV".into()))
+		.unwrap();
+	let settings = moonshine_management::dto::ClientSettings {
+		night_mode: Some(true),
+		..Default::default()
+	};
+	server.clients.set_settings(&fingerprint, &settings).unwrap();
+	let backup = browser.get("/api/v1/backup").await.json();
+	let text = backup.to_string();
+	assert!(!text.contains("PRIVATE") && !text.contains("\"unique_id"), "{text}");
+
+	// Another state, then back.
+	let config = browser.get("/api/v1/config").await.json()["document"].clone();
+	let mut values = config["values"].clone();
+	values["name"] = json!("Renamed");
+	let save = json!({ "values": values, "revision": config["revision"] });
+	assert_eq!(browser.put("/api/v1/config", save).await.status, 200);
+	server.clients.set_settings(&fingerprint, &Default::default()).unwrap();
+	server.clients.set_client_label(&fingerprint, None).unwrap();
+
+	let plan = browser
+		.post("/api/v1/backup/check", json!({ "backup": backup }))
+		.await
+		.json();
+	assert_eq!(plan["changed_paths"], json!(["name"]));
+	assert_eq!(plan["clients"], json!([fingerprint]));
+	assert_eq!(
+		(&plan["unknown_clients"], &plan["applications"]),
+		(&json!(0), &json!(0))
+	);
+
+	let restore = |revision: &Value| json!({ "backup": backup, "revision": revision });
+	let body = restore(&plan["revision"]).to_string();
+	let forged = browser.send("POST", "/api/v1/backup/restore", &[], Some(&body)).await;
+	assert_eq!(forged.status, 403);
+	// The configuration changed after the check: nothing is restored.
+	let stale = browser
+		.post("/api/v1/backup/restore", restore(&config["revision"]))
+		.await;
+	assert_eq!(stale.status, 409);
+	assert_eq!(state.client_settings(&fingerprint).unwrap(), Default::default());
+
+	let restored = browser.post("/api/v1/backup/restore", restore(&plan["revision"])).await;
+	assert_eq!(restored.status, 200, "{}", restored.body);
+	let copy = std::fs::read_to_string(restored.json()["copy"].as_str().unwrap()).unwrap();
+	assert!(copy.contains("Renamed"));
+	assert_eq!(state.client_settings(&fingerprint).unwrap(), settings);
+	assert_eq!(server.clients.label(&fingerprint).as_deref(), Some("TV"));
+	let again = browser
+		.post("/api/v1/backup/check", json!({ "backup": backup }))
+		.await
+		.json();
+	assert_eq!((&again["changed_paths"], &again["clients"]), (&json!([]), &json!([])));
+
+	// A backup that would not start the server is refused by the check.
+	let mut broken = backup.clone();
+	broken["config"]["address"] = json!("nowhere");
+	for refused in [broken, json!({ "format": "other" })] {
+		let reply = browser.post("/api/v1/backup/check", json!({ "backup": refused })).await;
+		assert_eq!(reply.status, 422, "{}", reply.body);
+	}
+}
+
+#[tokio::test]
 async fn browser_stream_tokens_need_a_session_and_csrf_and_pin_the_certificate() {
 	let server = start().await;
 	let mut browser = Browser::new(&server);

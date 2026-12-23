@@ -4,6 +4,9 @@
 import type {
   ClientPermissions,
   ClientSettings,
+  RestorePlan,
+  Restored,
+  SettingsBackup,
   DesktopStatus,
   AuthState,
   ClientsSnapshot,
@@ -80,6 +83,11 @@ export interface Backend {
   renameClient(fingerprint: string, label: string): Promise<void>;
   setClientPermissions(fingerprint: string, permissions: ClientPermissions): Promise<void>;
   setClientSettings(fingerprint: string, settings: ClientSettings): Promise<void>;
+
+  backup(): Promise<SettingsBackup>;
+  /** What restoring `backup` would change. Fails for a file that is no backup. */
+  checkBackup(backup: unknown): Promise<RestorePlan>;
+  restoreBackup(backup: unknown, revision: string): Promise<Restored>;
   revokeClient(fingerprint: string): Promise<void>;
 
   loadConfig(): Promise<{ document: ConfigDocument; schema: ConfigSchema }>;
