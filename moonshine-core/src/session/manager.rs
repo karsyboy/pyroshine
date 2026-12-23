@@ -66,7 +66,7 @@ mod transition;
 
 use self::away::spawn_away_deadline;
 pub(crate) use self::backend::{ModePlan, ResumePlan, SessionBackend, StartRequest};
-pub(crate) use self::bitrate::LiveBitrateRefusal;
+pub(crate) use self::bitrate::{ClientListening, LiveBitrateRefusal};
 pub(crate) use self::client_view::{ClientSession, SessionOwner};
 use self::desktop::spawn_desktop_deadlines;
 pub(crate) use self::session_core::SessionCore;

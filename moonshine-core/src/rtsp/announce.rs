@@ -2,6 +2,7 @@
 //! contexts to the session manager.
 
 use crate::healthcheck::{codec_profile_labels, supports_video_format};
+use crate::session::ClientOptions;
 use crate::session::authorization::{ML_FF_SESSION_ID_V1, StreamAuthorization};
 use crate::session::failure::{Problem, SEE_SERVICE_LOG};
 use crate::session::negotiation;
@@ -165,7 +166,7 @@ impl RtspServer {
 		let output = OutputRequest::parse(&sdp)?;
 		let encryption = self.negotiate_encryption(&sdp, grant)?;
 		let mut video = self.negotiate_video(&sdp, &output, &encryption, grant).await?;
-		let audio = self.negotiate_audio(&sdp, &encryption).await?;
+		let audio = self.negotiate_audio(&sdp, &encryption, grant.options()).await?;
 		self.fit_conventional_bitrate(&mut video, &audio);
 
 		let client_features: u32 = get_optional_sdp_attribute(&sdp, "x-ml-general.featureFlags").unwrap_or(0);
@@ -419,7 +420,12 @@ impl RtspServer {
 		}
 	}
 
-	async fn negotiate_audio(&self, sdp: &Session, encryption: &Encryption) -> Result<AudioStreamContext, Refusal> {
+	async fn negotiate_audio(
+		&self,
+		sdp: &Session,
+		encryption: &Encryption,
+		options: &ClientOptions,
+	) -> Result<AudioStreamContext, Refusal> {
 		let packet_duration_ms: u32 = required(sdp, "x-nv-aqos.packetDuration")?;
 		// Unsupported durations used to fall back to 5 ms silently.
 		negotiation::validate_audio_packet_duration(packet_duration_ms)
@@ -450,6 +456,10 @@ impl RtspServer {
 			qos: qos_type != "0",
 			audio_config,
 			encrypt_audio: encryption.audio,
+			listening: options
+				.listening
+				.or(options.remembered_listening)
+				.unwrap_or(self.audio_config.listening()),
 		})
 	}
 

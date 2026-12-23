@@ -587,6 +587,10 @@ impl ActiveSession {
 		self.video_handle.rate_control.clone()
 	}
 
+	pub(crate) fn listening(&self) -> std::sync::Arc<stream::audio::ListeningSwitches> {
+		self.audio_handle.listening().clone()
+	}
+
 	pub(crate) fn clipboard(&self) -> Option<capture::clipboard::Clipboard> {
 		self.clipboard.clone()
 	}
@@ -656,7 +660,7 @@ impl ActiveSession {
 		keys: keys::ActiveKeys,
 	) -> Result<(), StreamError> {
 		let reconfigure_capture = self.audio_context.packet_duration_ms != context.packet_duration_ms
-			|| self.audio_context.audio_config.channels != context.audio_config.channels;
+			|| self.audio_context.capture_channels() != context.capture_channels();
 		self.audio_handle
 			.reconfigure(context.clone(), reconfigure_capture, generation, keys)
 			.await?;

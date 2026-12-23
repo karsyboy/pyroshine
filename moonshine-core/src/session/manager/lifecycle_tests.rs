@@ -909,6 +909,7 @@ fn audio() -> AudioStreamContext {
 		qos: true,
 		audio_config: AudioConfig::from_channels(AudioChannels::Stereo, 0x3, true),
 		encrypt_audio: false,
+		listening: Default::default(),
 	}
 }
 
@@ -2068,6 +2069,7 @@ impl Matrix {
 			packet_duration_ms: if self.ten_ms { 10 } else { 5 },
 			audio_config: AudioConfig::from_channels(channels, mask, self.high_quality),
 			encrypt_audio: self.encrypt,
+			listening: Default::default(),
 			..audio()
 		}
 	}

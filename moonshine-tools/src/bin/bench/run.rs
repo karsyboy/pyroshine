@@ -300,6 +300,7 @@ fn audio_context() -> AudioStreamContext {
 		qos: false,
 		audio_config: AudioConfig::default(),
 		encrypt_audio: false,
+		listening: Default::default(),
 	}
 }
 

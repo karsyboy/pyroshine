@@ -164,6 +164,7 @@ impl Settings {
 			qos: false,
 			audio_config: AudioConfig::from_channels(channels, mask, !self.low_quality),
 			encrypt_audio: self.encrypt,
+			listening: Default::default(),
 		}
 	}
 }

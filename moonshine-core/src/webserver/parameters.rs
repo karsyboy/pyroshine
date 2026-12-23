@@ -1,6 +1,7 @@
 //! Query parameters of launch and resume requests.
 
 use crate::session::negotiation::{self, DisplayMode};
+use crate::session::stream::audio::ListeningChoice;
 use crate::session::stream::audio::{AudioChannels, SurroundParams};
 use crate::session::stream::control::input::gamepad::{self, GamepadInfo};
 use crate::session::stream::video::transport::fec::FecChoice;
@@ -212,6 +213,18 @@ pub(super) fn client_vrr_requested(params: &mut HashMap<String, String>) -> Resu
 	Ok(flag(params, "clientVrrRequested")?.unwrap_or(false))
 }
 
+/// `on` or `off`; anything else is as if the client had not asked.
+fn on_or_off(params: &mut HashMap<String, String>, name: &str) -> Option<bool> {
+	match params.remove(name)?.as_str() {
+		"on" => Some(true),
+		"off" => Some(false),
+		value => {
+			tracing::debug!(name, value, "Ignoring a launch parameter that is neither on nor off");
+			None
+		},
+	}
+}
+
 /// What the client asks for besides the stream itself.
 fn client_options(params: &mut HashMap<String, String>, request: &str) -> Result<ClientOptions, Rejection> {
 	let vrr_requested = client_vrr_requested(params)
@@ -222,6 +235,11 @@ fn client_options(params: &mut HashMap<String, String>, request: &str) -> Result
 		None => FecChoice::Host,
 	};
 	Ok(ClientOptions {
+		listening: ListeningChoice {
+			night_mode: on_or_off(params, "audioNightMode"),
+			headphone_surround: on_or_off(params, "audioHeadphoneSurround"),
+		},
+		remembered_listening: Default::default(),
 		vrr_requested,
 		fec,
 		launch_curtain: params.remove("rlLaunchCurtain").is_some_and(|value| value == "1"),

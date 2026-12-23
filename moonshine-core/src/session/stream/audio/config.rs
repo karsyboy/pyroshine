@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use strum_macros::Display;
 
 use super::encoder;
+use super::listening::Listening;
 
 /// Configuration for the audio stream.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -19,6 +20,13 @@ pub struct AudioStreamConfig {
 	/// Opus encoder complexity, from 0 (lowest CPU use) to 10 (highest quality).
 	pub opus_complexity: i32,
 
+	/// Streams start with night mode: quiet sounds come up and loud ones go down.
+	pub night_mode: bool,
+
+	/// Stereo streams start with headphone surround: the application plays in
+	/// 7.1, which is rendered for headphones.
+	pub headphone_surround: bool,
+
 	/// Offer clients a microphone stream (Apollo's microphone passthrough)
 	/// and play it to applications as the session's microphone.
 	pub microphone: bool,
@@ -27,12 +35,24 @@ pub struct AudioStreamConfig {
 	pub microphone_port: u16,
 }
 
+impl AudioStreamConfig {
+	/// How streams start unless their client chose otherwise.
+	pub(crate) fn listening(&self) -> Listening {
+		Listening {
+			night_mode: self.night_mode,
+			headphone_surround: self.headphone_surround,
+		}
+	}
+}
+
 impl Default for AudioStreamConfig {
 	fn default() -> Self {
 		Self {
 			port: 48000,
 			quality: AudioQuality::default(),
 			opus_complexity: 10,
+			night_mode: false,
+			headphone_surround: false,
 			microphone: true,
 			microphone_port: 48001,
 		}
@@ -340,9 +360,19 @@ pub struct AudioStreamContext {
 	pub audio_config: AudioConfig,
 	/// Whether the client has enabled audio encryption.
 	pub encrypt_audio: bool,
+	/// How the client's stream starts for its listener.
+	pub listening: Listening,
 }
 
 impl AudioStreamContext {
+	/// The channels the application plays in.
+	pub(crate) fn capture_channels(&self) -> AudioChannels {
+		match self.audio_config.channels {
+			AudioChannels::Stereo if self.listening.headphone_surround => AudioChannels::Surround71,
+			channels => channels,
+		}
+	}
+
 	/// The Opus bitrate the encoder uses for this context.
 	pub fn opus_bitrate(&self) -> u32 {
 		encoder::opus_bitrate(&self.audio_config.stream_config, self.packet_duration_ms)
