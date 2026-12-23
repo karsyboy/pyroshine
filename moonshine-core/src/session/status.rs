@@ -245,6 +245,11 @@ pub(crate) fn describe_stop(reason: SessionShutdownReason) -> (&'static str, &'s
 			"Desktop Mode ended after its reconnect deadline.",
 			false,
 		),
+		Reason::ClientStayedAway => (
+			"client_stayed_away",
+			"The session was ended because no client came back.",
+			false,
+		),
 		Reason::DesktopCaptureStopped => ("desktop_capture_ended", "The desktop capture ended.", true),
 		Reason::TransitionFailed => (
 			"transition_failed",

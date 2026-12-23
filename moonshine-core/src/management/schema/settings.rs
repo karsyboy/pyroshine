@@ -450,15 +450,25 @@ fn connection() -> Section {
 		)],
 	)
 	.part(
-		"Pause",
-		vec![setting(
-			"stream.pause_after_disconnect_secs",
-			"Pause the game after a disconnect",
-			"How long after the client disconnects the game is paused, until a client streams it again. 0 never \
+		"After a disconnect",
+		vec![
+			setting(
+				"stream.pause_after_disconnect_secs",
+				"Pause the game after a disconnect",
+				"How long after the client disconnects the game is paused, until a client streams it again. 0 never \
 			 pauses it. A paused game uses no CPU or GPU time, but online games lose their connection, and \
 			 downloads stop, also Steam's. Desktop Mode is never paused.",
-			integer(0.0, 86_400.0, Some("s")),
-		)],
+				integer(0.0, 86_400.0, Some("s")),
+			),
+			setting(
+				"stream.close_after_disconnect_secs",
+				"End the game after a disconnect",
+				"How long after the client disconnects the game is closed and the session ended, if no client streams \
+			 it again. 0 never ends it. The game is asked to exit, as when you quit it in the client: progress \
+			 it has not saved may be lost. Desktop Mode has its own reconnect grace.",
+				integer(0.0, 86_400.0, Some("s")),
+			),
+		],
 	)
 }
 

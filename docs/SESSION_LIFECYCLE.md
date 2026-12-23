@@ -20,7 +20,7 @@ The manager's parts are in `session/manager/`:
 | `launch.rs`, `reconnect.rs`, `teardown.rs` | The transitions |
 | `backend.rs` | `SessionBackend`, the seam to everything that creates resources; `session/system.rs` is the production one |
 | `session_core.rs` | The lock, status publication and queries |
-| `bitrate.rs`, `browser.rs`, `desktop.rs` | Live bitrate requests, the web interface's Play page, Desktop Mode's deadlines |
+| `bitrate.rs`, `browser.rs`, `desktop.rs`, `away.rs` | Live bitrate requests, the web interface's Play page, Desktop Mode's deadlines, ending a Game Mode session whose client stays away |
 
 A refused request names its reason (`SessionError`) to the caller and changes
 nothing.
@@ -171,6 +171,12 @@ the interface's own origin and host name. Its self-signed certificate is
 replaced every 10 days and pinned by the page (`serverCertificateHashes`).
 
 ## Session ownership and shutdown
+
+Losing the client does not end a Game Mode session by itself. The operator can limit
+how long it waits (`[stream].close_after_disconnect_secs`, `manager/away.rs`): the
+wait starts when a client that streamed leaves, starts again with each `/resume`,
+and ends when a client owns the control stream. A session nobody streamed yet is
+not limited. Expiry is an ordinary teardown with the reason `client_stayed_away`.
 
 The manager's lifecycle is explicit; absence of state never means idle:
 

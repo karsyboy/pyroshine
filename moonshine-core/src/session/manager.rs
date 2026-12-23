@@ -46,6 +46,7 @@ use crate::session::stream::control::ControlStreamConfig;
 use crate::session::stream::video::VideoStreamContext;
 use crate::session::stream::video::{EncoderTable, VideoStreamConfig};
 
+mod away;
 mod backend;
 mod bitrate;
 mod browser;
@@ -59,6 +60,7 @@ mod teardown;
 mod test_support;
 mod transition;
 
+use self::away::spawn_away_deadline;
 pub(crate) use self::backend::{ResumePlan, SessionBackend, StartRequest};
 pub(crate) use self::bitrate::LiveBitrateRefusal;
 use self::desktop::spawn_desktop_deadlines;
@@ -95,6 +97,8 @@ pub enum SessionShutdownReason {
 	DesktopCaptureStopped,
 	/// Desktop reconnect grace or initial client-attachment deadline expired.
 	DesktopGraceExpired,
+	/// Nobody streamed the session again within the time the operator allows.
+	ClientStayedAway,
 	/// A launch, start or reconfiguration failed after changing resources.
 	TransitionFailed,
 }
@@ -137,6 +141,8 @@ pub struct SessionManagerConfig {
 	pub stream_timeout: Duration,
 	/// How long after its client left the application is paused, if ever.
 	pub pause_after_disconnect: Option<Duration>,
+	/// How long after its client left the session is ended, if ever.
+	pub close_after_disconnect: Option<Duration>,
 	pub inhibit_sleep: bool,
 	/// `[frame_limit]`, applied when an application launches.
 	pub frame_limit: FrameLimitConfig,
@@ -149,6 +155,8 @@ pub struct SessionManagerConfig {
 
 impl SessionManagerConfig {
 	fn new(settings: &Config, encoder_table: EncoderTable) -> Self {
+		// 0 stands for never.
+		let seconds = |seconds| (seconds > 0).then(|| Duration::from_secs(seconds));
 		Self {
 			address: settings.address.clone(),
 			compositor: settings.compositor.clone(),
@@ -157,8 +165,8 @@ impl SessionManagerConfig {
 			audio: settings.stream.audio.clone(),
 			control: settings.stream.control.clone(),
 			stream_timeout: Duration::from_secs(settings.stream.timeout),
-			pause_after_disconnect: (settings.stream.pause_after_disconnect_secs > 0)
-				.then(|| Duration::from_secs(settings.stream.pause_after_disconnect_secs)),
+			pause_after_disconnect: seconds(settings.stream.pause_after_disconnect_secs),
+			close_after_disconnect: seconds(settings.stream.close_after_disconnect_secs),
 			inhibit_sleep: settings.inhibit_sleep,
 			frame_limit: settings.frame_limit.clone(),
 			sandbox: settings.sandbox.clone(),
@@ -204,6 +212,7 @@ impl SessionManager {
 		let presence_tx = Arc::new(watch::channel(ClientPresence::default()).0);
 		let attach = config.stream_timeout.max(Duration::from_secs(1));
 		let grace = Duration::from_secs(config.desktop.disconnect_grace_secs);
+		let close_after = config.close_after_disconnect;
 		let client_keyboard = config.compositor.keyboard.follows_client();
 		let backend = SystemSession {
 			config,
@@ -213,6 +222,9 @@ impl SessionManager {
 		};
 		let core = SessionCore::new(backend, shutdown)?;
 		spawn_desktop_deadlines(core.clone(), presence_tx.subscribe(), attach, grace);
+		if let Some(patience) = close_after {
+			spawn_away_deadline(core.clone(), presence_tx.subscribe(), patience);
+		}
 		Ok(Self {
 			core,
 			stats_tx,
