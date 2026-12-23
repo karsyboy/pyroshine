@@ -38,6 +38,7 @@ async fn resume_ack_waits_for_transport_epoch_and_reports_activation_failure() {
 				telemetry: Default::default(),
 				context: context.clone(),
 				config: VideoStreamConfig::default(),
+				handover: Default::default(),
 			},
 			Packetizer::new(false, keys_rx),
 			EncoderLink {
@@ -125,6 +126,7 @@ async fn stale_fec_feedback_is_ignored_on_consumer_start_and_reset() {
 			telemetry: Default::default(),
 			context: context.clone(),
 			config,
+			handover: Default::default(),
 		},
 		Packetizer::new(false, keys_rx),
 		EncoderLink {
@@ -489,6 +491,7 @@ fn epoch_wake_after_detached_release_resets_attach_grace() {
 				.send(VideoReconfigureCommand {
 					context: next_ctx,
 					generation: AuthorizationGeneration::new(2),
+					continues: false,
 					applied: applied_tx,
 				})
 				.unwrap();

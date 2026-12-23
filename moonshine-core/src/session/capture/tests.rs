@@ -129,8 +129,9 @@ fn initialization_failure_is_reported_and_stops_the_session() {
 		result,
 		Err("Failed to open render node /dev/dri/renderD128: No such device".to_string())
 	);
-	assert_eq!(stop.shutdown_reason(), Some(REASON));
+	// The thread reports its error before it stops the session.
 	completed(&stop);
+	assert_eq!(stop.shutdown_reason(), Some(REASON));
 	assert_eq!(drops.load(Ordering::SeqCst), 1);
 	assert_eq!(tx.context_owners(), 2);
 }

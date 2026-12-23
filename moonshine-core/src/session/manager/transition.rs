@@ -19,6 +19,8 @@ pub(super) enum TransitionKind {
 	Start,
 	Announce,
 	Resume,
+	/// The client changes the size or frame rate of its stream.
+	ChangeMode,
 }
 
 impl From<TransitionKind> for TransitionStatus {
@@ -28,7 +30,7 @@ impl From<TransitionKind> for TransitionStatus {
 			TransitionKind::Launch => Self::Launch,
 			TransitionKind::Start => Self::Start,
 			TransitionKind::Announce => Self::Announce,
-			TransitionKind::Resume => Self::Resume,
+			TransitionKind::Resume | TransitionKind::ChangeMode => Self::Resume,
 		}
 	}
 }

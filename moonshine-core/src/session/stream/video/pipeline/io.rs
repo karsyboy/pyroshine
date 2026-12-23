@@ -3,7 +3,7 @@
 //! One [`PipelineIo`] lives as long as the encoding thread; every encoder
 //! epoch borrows it.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_shutdown::ShutdownManager;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -16,6 +16,7 @@ use crate::session::stream::video::handle::{ReferenceReport, VideoReconfigureCom
 use crate::session::stream::video::rate::RateReceiver;
 use crate::session::stream::video::transport::VideoPacketMessage;
 use crate::session::stream::video::transport::fec::{FrameFecStatus, LossReport};
+use crate::session::stream::video::transport::rtp_clock::RtpClock;
 use crate::session::stream::video::{ClientTelemetry, FrameStats, VideoStreamConfig, VideoStreamContext};
 
 /// What the client and the session manager ask of the encoder.
@@ -46,6 +47,37 @@ pub(super) struct PipelineIo {
 	pub(super) stop: ShutdownManager<SessionShutdownReason>,
 }
 
+/// Where a packet consumer stopped, for the next encoder of the same client epoch:
+/// the client's frame numbers and clock go on.
+pub(super) struct Continuation {
+	pub(super) frame_number: u32,
+	pub(super) sequence_number: u32,
+	pub(super) rtp_clock: RtpClock,
+}
+
+/// Left by a consumer that ends, taken by the next one.
+#[derive(Clone, Default)]
+pub(super) struct Handover(Arc<Mutex<Option<Continuation>>>);
+
+impl Handover {
+	pub(super) fn leave(&self, continuation: Continuation) {
+		*self.lock() = Some(continuation);
+	}
+
+	pub(super) fn take(&self) -> Option<Continuation> {
+		self.lock().take()
+	}
+
+	/// The frames that the client already received.
+	pub(super) fn frames(&self) -> Option<u32> {
+		self.lock().as_ref().map(|continuation| continuation.frame_number)
+	}
+
+	fn lock(&self) -> MutexGuard<'_, Option<Continuation>> {
+		self.0.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+}
+
 /// What a packet consumer needs besides its message channel and packetizer.
 pub(super) struct ConsumerOutputs {
 	pub(super) packets: mpsc::Sender<VideoPacketMessage>,
@@ -53,6 +85,7 @@ pub(super) struct ConsumerOutputs {
 	pub(super) telemetry: Arc<ClientTelemetry>,
 	pub(super) context: VideoStreamContext,
 	pub(super) config: VideoStreamConfig,
+	pub(super) handover: Handover,
 }
 
 impl ConsumerOutputs {

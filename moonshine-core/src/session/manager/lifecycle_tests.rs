@@ -14,6 +14,7 @@ use crate::session::error::StreamError;
 use crate::session::failure::StopCauseSlot;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::StartLatch;
+use crate::session::live_mode::ModeRequest;
 use crate::session::manager::SessionOwner;
 use crate::session::manager::teardown::SESSION_TEARDOWN_DEADLINE;
 use crate::session::manager::transition::TransitionKind;
@@ -36,15 +37,17 @@ enum Op {
 	Start,
 	Pause,
 	Resume,
+	ChangeMode,
 	StopApplication,
 }
 
-const ALL_OPS: [Op; 6] = [
+const ALL_OPS: [Op; 7] = [
 	Op::Initialize,
 	Op::Launch,
 	Op::Start,
 	Op::Pause,
 	Op::Resume,
+	Op::ChangeMode,
 	Op::StopApplication,
 ];
 
@@ -115,6 +118,9 @@ struct FakeBackend {
 	foreground_tx: std::sync::Mutex<Option<watch::Sender<Option<crate::session::status::ForegroundApplication>>>>,
 	/// Every reconnect plan the backend ran.
 	plans: std::sync::Mutex<Vec<PlanRecord>>,
+	/// Every change of mode the backend ran, and whether it finds no encoder.
+	modes: std::sync::Mutex<Vec<ModePlan>>,
+	mode_refused: AtomicBool,
 	/// Capture pacing of every first PLAY.
 	start_pacing: std::sync::Mutex<Vec<CapturePacing>>,
 }
@@ -146,6 +152,8 @@ impl FakeBackend {
 			cleanup_fails: AtomicBool::new(false),
 			foreground_tx: std::sync::Mutex::new(None),
 			plans: std::sync::Mutex::new(Vec::new()),
+			modes: std::sync::Mutex::new(Vec::new()),
+			mode_refused: AtomicBool::new(false),
 			start_pacing: std::sync::Mutex::new(Vec::new()),
 		}
 	}
@@ -303,6 +311,12 @@ impl SessionBackend for FakeBackend {
 		self.gate(Op::Resume).await.map_err(|()| FAILED)
 	}
 
+	async fn change_mode(&self, _session: &mut FakeSession, plan: ModePlan) -> Result<bool, StreamError> {
+		self.modes.lock().unwrap().push(plan);
+		self.gate(Op::ChangeMode).await.map_err(|()| FAILED)?;
+		Ok(!self.mode_refused.load(Ordering::SeqCst))
+	}
+
 	async fn stop_application(&self, _unit_name: &str) -> Result<(), StopError> {
 		if self.exit_on_stop.load(Ordering::SeqCst)
 			&& let Some(cause) = self.session_cause.lock().unwrap().as_ref()
@@ -396,6 +410,7 @@ impl Harness {
 					TransitionKind::Start => "starting",
 					TransitionKind::Announce => "announcing",
 					TransitionKind::Resume => "resuming",
+					TransitionKind::ChangeMode => "changing",
 				},
 				(Some(state), None) => state.name(),
 				(None, None) => panic!("state absent without a transition"),
@@ -707,6 +722,91 @@ async fn capture_pacing_follows_each_generations_vrr_request() {
 }
 
 #[tokio::test]
+async fn a_client_changes_its_mode_during_the_stream() {
+	let h = Harness::new();
+	let grant = h.active().await;
+	let mode = |width, height, fps| ModeRequest { width, height, fps };
+	let negotiated = video();
+	let same = mode(negotiated.width, negotiated.height, negotiated.fps);
+	assert_eq!(h.core.change_mode(grant.generation(), same).await, Ok(false));
+	assert_eq!(h.calls(Op::ChangeMode), 0, "nothing to do");
+	let next = AuthorizationGeneration::new(grant.generation().get() + 1);
+	let other = h.core.change_mode(next, mode(1280, 720, 60)).await;
+	assert_eq!(other, Err(SessionError::Replaced));
+
+	assert_eq!(
+		h.core.change_mode(grant.generation(), mode(1280, 720, 90)).await,
+		Ok(true)
+	);
+	assert_eq!(h.phase().await, "active");
+	let plan = h.core.backend.modes.lock().unwrap().last().cloned().unwrap();
+	assert_eq!((plan.video.width, plan.video.height, plan.video.fps), (1280, 720, 90));
+	assert_eq!(plan.video.changed_fields(&negotiated), ["width", "height", "fps"]);
+	assert_eq!(plan.generation, grant.generation());
+
+	// The stream goes on in its last mode when there is no encoder for the next.
+	h.core.backend.mode_refused.store(true, Ordering::SeqCst);
+	assert_eq!(
+		h.core.change_mode(grant.generation(), mode(8192, 8192, 60)).await,
+		Ok(false)
+	);
+	assert_eq!(h.phase().await, "active");
+	assert_eq!(
+		h.core.change_mode(grant.generation(), mode(1280, 720, 90)).await,
+		Ok(false)
+	);
+	assert_eq!(h.calls(Op::ChangeMode), 2, "1280x720 at 90 is still the current mode");
+
+	// A client that comes back is compared with the mode that runs.
+	h.core
+		.resume_session(keys(), ResumeRequest::default(), h.client)
+		.await
+		.unwrap();
+	let grant = h.grant().await;
+	h.announce(&grant).await.unwrap();
+	h.core.start_session(&grant).await.unwrap();
+	assert!(h.core.backend.plans.lock().unwrap().last().unwrap().video_recreated);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mode_requests_settle_and_are_spaced() {
+	let h = Harness::new();
+	let grant = h.active().await;
+	let (requests, newest) = watch::channel(None);
+	let follower = tokio::spawn(h.core.clone().follow_mode_requests(newest));
+	let ask = |width| {
+		let request = ModeRequest {
+			width,
+			height: 720,
+			fps: 60,
+		};
+		requests.send_replace(Some((grant.generation(), request)));
+	};
+	for width in [1000, 1100, 1200] {
+		ask(width);
+		tokio::time::sleep(Duration::from_millis(150)).await;
+	}
+	assert_eq!(h.calls(Op::ChangeMode), 0, "the window still moves");
+	h.entered(Op::ChangeMode, 1).await;
+	ask(1300);
+	tokio::time::sleep(Duration::from_millis(900)).await;
+	assert_eq!(h.calls(Op::ChangeMode), 1, "too soon after the last");
+	tokio::time::sleep(Duration::from_millis(200)).await;
+	let widths: Vec<_> = h
+		.core
+		.backend
+		.modes
+		.lock()
+		.unwrap()
+		.iter()
+		.map(|plan| plan.video.width)
+		.collect();
+	assert_eq!(widths, [1200, 1300]);
+	drop(requests);
+	follower.await.unwrap();
+}
+
+#[tokio::test]
 async fn foreground_changes_are_session_scoped_and_survive_reconnect() {
 	use crate::session::status::ForegroundApplication;
 	let h = Harness::new();
@@ -844,13 +944,30 @@ async fn hold_at(h: &Harness, op: Op) -> tokio::task::JoinHandle<Result<(), ()>>
 			let grant = h.resumed().await;
 			tokio::spawn(async move { core.start_session(&grant).await.map_err(drop) })
 		},
+		Op::ChangeMode => {
+			let generation = h.active().await.generation();
+			tokio::spawn(async move { core.change_mode(generation, OTHER_MODE).await.map(drop).map_err(drop) })
+		},
 		Op::StopApplication => unreachable!("not a transition"),
 	};
 	h.entered(op, 1).await;
 	task
 }
 
-const TRANSITIONS: [Op; 5] = [Op::Initialize, Op::Launch, Op::Start, Op::Pause, Op::Resume];
+const TRANSITIONS: [Op; 6] = [
+	Op::Initialize,
+	Op::Launch,
+	Op::Start,
+	Op::Pause,
+	Op::Resume,
+	Op::ChangeMode,
+];
+
+const OTHER_MODE: ModeRequest = ModeRequest {
+	width: 1280,
+	height: 720,
+	fps: 90,
+};
 
 /// Every refusal names its reason, and a refused request changes nothing.
 #[tokio::test]
@@ -920,7 +1037,7 @@ async fn stop_cancels_every_transition_await() {
 /// tears the whole session down instead of leaving partial state.
 #[tokio::test]
 async fn failure_of_each_transition_tears_down_deterministically() {
-	for op in [Op::Initialize, Op::Launch, Op::Start, Op::Resume] {
+	for op in [Op::Initialize, Op::Launch, Op::Start, Op::Resume, Op::ChangeMode] {
 		let h = Harness::new();
 		h.fail(op);
 		let result = match op {
@@ -938,6 +1055,10 @@ async fn failure_of_each_transition_tears_down_deterministically() {
 			Op::Resume => {
 				let grant = h.resumed().await;
 				h.core.start_session(&grant).await.map_err(drop)
+			},
+			Op::ChangeMode => {
+				let generation = h.active().await.generation();
+				h.core.change_mode(generation, OTHER_MODE).await.map(drop).map_err(drop)
 			},
 			_ => unreachable!(),
 		};

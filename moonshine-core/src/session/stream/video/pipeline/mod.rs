@@ -44,7 +44,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use self::demand::{DETACHED_ENCODER_RELEASE, DemandTracker, PAUSED_WAKE_BOUND};
 use self::epoch::{LoopExit, wait_for_epoch_activation};
 use self::error::{EncoderError, encoder_stop_cause};
-use self::io::PipelineIo;
+use self::io::{Handover, PipelineIo};
 use crate::session::capture::admission::CaptureReceiver;
 use crate::session::capture::frame::HdrModeState;
 use crate::session::error::StreamSetupError;
@@ -128,6 +128,7 @@ impl VideoPipeline {
 			fec_pool,
 			stop_cause: self.stop_cause,
 			authorization_rx: self.authorization,
+			handover: Handover::default(),
 		};
 		let io = PipelineIo {
 			runtime,
@@ -170,6 +171,8 @@ struct VideoPipelineInner {
 	fec_pool: Option<Arc<rayon::ThreadPool>>,
 	stop_cause: StopCauseSlot,
 	authorization_rx: AuthorizationReceiver,
+	/// From one encoder to the next while the client keeps playing.
+	handover: Handover,
 }
 
 impl VideoPipelineInner {
@@ -220,6 +223,8 @@ impl VideoPipelineInner {
 	/// Run encoder epochs until the session stops or encoding fails.
 	fn run_epochs(&mut self, io: &mut PipelineIo) {
 		let mut pending: Option<EpochActivation> = None;
+		// What to go back to when there is no encoder for a change of mode.
+		let mut previous: Option<VideoStreamContext> = None;
 		loop {
 			if io.stop.is_shutdown_triggered() {
 				if let Some(activation) = pending.take() {
@@ -229,17 +234,24 @@ impl VideoPipelineInner {
 			}
 			io.frames.reset();
 			// Until this epoch's RTP clock starts, no time means anything.
-			io.telemetry.clock.stop();
+			if self.handover.frames().is_none() {
+				io.telemetry.clock.stop();
+			}
 			self.demand.reset_attach_grace();
 			match self.run_epoch(io, &mut pending) {
 				Ok(LoopExit::Reconfigure(command)) => {
-					self.context = command.context;
+					let old = std::mem::replace(&mut self.context, command.context);
+					previous = command.continues.then_some(old);
+					if !command.continues {
+						self.handover.take();
+					}
 					pending = Some(EpochActivation {
 						generation: command.generation,
 						applied: command.applied,
 					});
 				},
 				Ok(LoopExit::Release) => {
+					self.handover.take();
 					tracing::info!(
 						detached_secs = DETACHED_ENCODER_RELEASE.as_secs(),
 						"Released the video encoder while no client is attached"
@@ -257,6 +269,14 @@ impl VideoPipelineInner {
 					}
 				},
 				Ok(LoopExit::Stop) => return,
+				// `pending` is still here, so the new encoder never ran.
+				Err(error) if pending.is_some() && previous.is_some() => {
+					tracing::warn!(%error, "No encoder for the client's new mode; keeping the old one");
+					self.context = previous.take().expect("checked above");
+					if let Some(activation) = pending.take() {
+						let _ = activation.applied.send(Err(()));
+					}
+				},
 				Err(error) => {
 					if let Some(activation) = pending.take() {
 						let _ = activation.applied.send(Err(()));

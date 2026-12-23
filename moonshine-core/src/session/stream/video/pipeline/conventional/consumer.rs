@@ -12,7 +12,7 @@ use crate::session::stream::video::pipeline::error::{apply_failure, encoder_fail
 use crate::session::stream::video::pipeline::failure::{
 	EncodeFailure, EncodeStage, FailurePolicy, Recovery, SourceAccess,
 };
-use crate::session::stream::video::pipeline::io::ConsumerOutputs;
+use crate::session::stream::video::pipeline::io::{ConsumerOutputs, Continuation};
 use crate::session::stream::video::pipeline::{hdr_sei, padding};
 use crate::session::stream::video::transport::VideoPacketMessage;
 use crate::session::stream::video::transport::fec::{FecChoice, FecController, FrameFecStatus, LossReport};
@@ -111,7 +111,15 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 	// Ignore any FEC report carried over from a previous pipeline or epoch.
 	fec_feedback.borrow_and_update();
 	loss_reports.borrow_and_update();
-	let rtp_clock = RtpClock::new(outputs.telemetry.clock.clone());
+	let Continuation {
+		frame_number,
+		sequence_number,
+		rtp_clock,
+	} = outputs.handover.take().unwrap_or_else(|| Continuation {
+		frame_number: 0,
+		sequence_number: 0,
+		rtp_clock: RtpClock::new(outputs.telemetry.clock.clone()),
+	});
 	PacketConsumer {
 		diagnostics: PipelineWindow::new(config.log_stats),
 		latency: LatencySummary::new(config.log_stats),
@@ -125,8 +133,8 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 		fec,
 		failures: FailurePolicy::default(),
 		network_queue: Arc::new(QueueDepth::default()),
-		frame_number: 0,
-		sequence_number: 0,
+		frame_number,
+		sequence_number,
 		rtp_clock,
 		logged_padding: false,
 	}
@@ -191,6 +199,11 @@ impl PacketConsumer {
 				break;
 			}
 		}
+		self.outputs.handover.leave(Continuation {
+			frame_number: self.frame_number,
+			sequence_number: self.sequence_number,
+			rtp_clock: self.rtp_clock,
+		});
 		Ok(())
 	}
 

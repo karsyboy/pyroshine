@@ -6,8 +6,11 @@
 //! once per submitted frame, so within an epoch
 //!
 //! ```text
-//! display order = epoch_base + (client frame number - 1)
+//! display order = epoch_base + (client frame number - 1 - skipped)
 //! ```
+//!
+//! where `skipped` are the frames that the client already had from an earlier
+//! encoder of the same epoch.
 //!
 //! A rare readback drop can skew this by a frame, which at worst invalidates
 //! one reference too many and ends in a (safe) IDR.
@@ -37,12 +40,22 @@ pub(super) struct LossRecovery {
 	submitted: u64,
 	/// Display order of the epoch's first frame.
 	epoch_base: u64,
+	/// The client's frames from before this encoder.
+	skipped: u32,
 	/// The last invalidation: its first lost display order, and the display
 	/// order of the frame answering it.
 	answered: Option<(u64, u64)>,
 }
 
 impl LossRecovery {
+	/// A new encoder for a client that already received `skipped` frames.
+	pub(super) fn continuing(skipped: u32) -> Self {
+		Self {
+			skipped,
+			..Self::default()
+		}
+	}
+
 	/// Start an epoch at `next` with a key frame: the client's numbering
 	/// restarts and nothing it lost before matters.
 	pub(super) fn restart(&mut self, next: u64) {
@@ -59,7 +72,11 @@ impl LossRecovery {
 		if first == 0 || first > last || self.submitted - self.epoch_base >= u64::from(u32::MAX) {
 			return LossAnswer::KeyFrame;
 		}
-		let at = |frame: u32| self.epoch_base + (u64::from(frame) - 1);
+		// This encoder began with a key frame, which answers what came before.
+		if last <= self.skipped {
+			return LossAnswer::AlreadyAnswered;
+		}
+		let at = |frame: u32| self.epoch_base + u64::from(frame.saturating_sub(1).saturating_sub(self.skipped));
 		let first = at(first);
 		if covered_by(self.answered, first, at(last)) {
 			return LossAnswer::AlreadyAnswered;
@@ -69,7 +86,7 @@ impl LossRecovery {
 
 	/// The display order of the client's frame `frame`, if it was sent.
 	pub(super) fn display_order(&self, frame: u32) -> Option<u64> {
-		let place = u64::from(frame.checked_sub(1)?);
+		let place = u64::from(frame.checked_sub(1)?.checked_sub(self.skipped)?);
 		(place < self.submitted - self.epoch_base && self.submitted - self.epoch_base < u64::from(u32::MAX))
 			.then(|| self.epoch_base + place)
 	}
@@ -111,6 +128,18 @@ fn covered_by(answered: Option<(u64, u64)>, first: u64, last: u64) -> bool {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn another_encoder_goes_on_with_the_clients_numbers() {
+		let mut recovery = LossRecovery::continuing(500);
+		recovery.submitted(20);
+		assert_eq!(recovery.display_order(501), Some(0));
+		assert_eq!(recovery.display_order(500), None);
+		assert_eq!(recovery.lost(490, 500), LossAnswer::AlreadyAnswered);
+		// The key frame itself was lost too.
+		assert_eq!(recovery.lost(499, 502), LossAnswer::InvalidateFrom(0));
+		assert_eq!(recovery.lost(511, 512), LossAnswer::InvalidateFrom(10));
+	}
 
 	/// An epoch that started at display order 100 and submitted `frames`.
 	fn epoch(frames: u64) -> LossRecovery {

@@ -13,6 +13,7 @@ use crate::session::capture::phase_lock::{PhaseLockMessage, PhaseLockUpdate};
 use crate::session::error::StreamError;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::keys::ActiveKeys;
+use crate::session::live_mode::NewestRequest;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::pause::{GamePause, Paused};
 use crate::session::status::ClientPresence;
@@ -104,6 +105,7 @@ struct ControlLoop {
 	clipboard: Option<ClipboardSync>,
 	/// `None` unless the host adapts the bitrate to the network.
 	network: Option<NetworkAdaptation>,
+	mode_requests: watch::Sender<NewestRequest>,
 	/// Numbers every pointer position of the stream.
 	pointer_sequence: u32,
 	audio_triggered: bool,
@@ -168,6 +170,7 @@ pub(super) async fn run_control_loop(
 		mut authorization_rx,
 		presence: presence_tx,
 		launch,
+		mode_requests,
 		pause,
 	} = context;
 	let (generation, endpoint) = current_owner(&mut authorization_rx);
@@ -206,6 +209,7 @@ pub(super) async fn run_control_loop(
 		commands: media.commands,
 		clipboard: media.clipboard,
 		network,
+		mode_requests,
 		audio_triggered: false,
 		feedback_tx,
 		feedback_rx,
@@ -918,6 +922,16 @@ impl ControlLoop {
 			},
 			ControlMessage::LossReport(None) => {
 				tracing::debug!("Ignoring an unreadable loss report");
+			},
+			ControlMessage::ModeRequest(Some(request)) => {
+				tracing::debug!(?request, "The client asks for another mode");
+				// The lock belongs to the old rate; its next reports lock again.
+				self.send_phase_lock(PhaseLockUpdate::Release);
+				self.mode_requests
+					.send_replace(Some((self.peers.generation(), request)));
+			},
+			ControlMessage::ModeRequest(None) => {
+				tracing::debug!("Ignoring an unusable mode request");
 			},
 			ControlMessage::ArrivalReport(Some(report)) => {
 				let generation = self.peers.generation();

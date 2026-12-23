@@ -58,6 +58,9 @@ pub(in crate::session::stream) struct VideoReconfigureCommand {
 	pub context: VideoStreamContext,
 	/// The authorization generation the reconfigured epoch is activated for.
 	pub generation: AuthorizationGeneration,
+	/// The client keeps playing: its frame numbers go on, and the old encoder
+	/// comes back if there is none for `context`.
+	pub continues: bool,
 	pub applied: tokio::sync::oneshot::Sender<Result<(), ()>>,
 }
 
@@ -132,19 +135,40 @@ impl VideoStreamHandle {
 		if let Some(adaptation) = &self.adaptation {
 			adaptation.renegotiate(&context);
 		}
+		if self.replace_encoder(context, generation, false).await? {
+			Ok(())
+		} else {
+			Err(STOPPED)
+		}
+	}
+
+	/// Encode with `context` from now on, for the client that is playing. False
+	/// if there is no encoder for it; the stream then goes on as before.
+	pub async fn change_mode(
+		&self,
+		context: VideoStreamContext,
+		generation: AuthorizationGeneration,
+	) -> Result<bool, StreamError> {
+		self.replace_encoder(context, generation, true).await
+	}
+
+	async fn replace_encoder(
+		&self,
+		context: VideoStreamContext,
+		generation: AuthorizationGeneration,
+		continues: bool,
+	) -> Result<bool, StreamError> {
 		let (applied, waiting) = tokio::sync::oneshot::channel();
 		self.reconfigure_tx
 			.send(VideoReconfigureCommand {
 				context,
 				generation,
+				continues,
 				applied,
 			})
 			.map_err(|_| STOPPED)?;
 		self.demand.wake();
-		match waiting.await {
-			Ok(Ok(())) => Ok(()),
-			Ok(Err(())) | Err(_) => Err(STOPPED),
-		}
+		waiting.await.map(|applied| applied.is_ok()).map_err(|_| STOPPED)
 	}
 
 	/// The stream's event counts, for management telemetry.

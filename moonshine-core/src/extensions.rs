@@ -10,6 +10,7 @@
 use crate::config::Config;
 use crate::hardware_metrics;
 use crate::session::capture::phase_lock;
+use crate::session::live_mode::ModeRequest;
 use crate::session::stream::control::input::gamepad::ControllerIdentity;
 use crate::session::stream::control::input::touch::BARREL_ROLL_VERSION;
 use crate::session::stream::control::{clipboard, cursor, keyboard_layout, launch_curtain, network, overlay, pause};
@@ -67,6 +68,7 @@ pub(crate) fn control_messages(offers: SessionOffers) -> Vec<u16> {
 	if offers.game_mode {
 		messages.push(phase_lock::REPORT_MESSAGE_TYPE);
 		messages.push(cursor::REQUEST);
+		messages.push(ModeRequest::MESSAGE_TYPE);
 	}
 	if offers.pause {
 		messages.push(pause::MESSAGE_TYPE);

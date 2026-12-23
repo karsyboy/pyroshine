@@ -8,6 +8,7 @@ use crate::session::authorization::StreamAuthorization;
 use crate::session::capture::CapturePacing;
 use crate::session::error::{SessionError, StreamError};
 use crate::session::lifecycle::StartLatch;
+use crate::session::live_mode::NewestRequest;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::control::LaunchProgress;
 use crate::session::stream::video::VideoStreamContext;
@@ -55,6 +56,8 @@ struct PreparedStart<B: SessionBackend> {
 	ticket: TransitionTicket,
 	work: StartWork<B>,
 	streams: (VideoStreamContext, AudioStreamContext),
+	/// The other end of [`StartRequest::mode_requests`].
+	mode_requests: watch::Receiver<NewestRequest>,
 }
 
 enum StartWork<B: SessionBackend> {
@@ -123,6 +126,7 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 		} else {
 			CapturePacing::Fixed
 		};
+		let (mode_requests_tx, mode_requests) = watch::channel(None);
 		let live = self.live().expect("checked above");
 		let work = match live.state.take().expect("checked above") {
 			SessionState::Launched(launched) => StartWork::Start(
@@ -138,6 +142,7 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 						foreground: live.record.foreground.clone(),
 						steam_game: live.record.steam_game.clone(),
 					},
+					mode_requests: mode_requests_tx,
 					pause: live.record.pause.clone(),
 					stop: live.record.stop.clone(),
 				},
@@ -170,6 +175,7 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 			ticket,
 			work,
 			streams: (video, audio),
+			mode_requests,
 		})
 	}
 }
@@ -384,7 +390,12 @@ impl<B: SessionBackend> SessionCore<B> {
 
 	/// Start or resume the streams and commit the result.
 	async fn run_start(&self, prepared: PreparedStart<B>, grant: &StreamAuthorization) -> Result<(), SessionError> {
-		let PreparedStart { ticket, work, streams } = prepared;
+		let PreparedStart {
+			ticket,
+			work,
+			streams,
+			mode_requests,
+		} = prepared;
 		let reconnect = matches!(work, StartWork::Resume(..));
 		let outcome: StartOutcome<B> = match work {
 			StartWork::Start(launched, request) => {
@@ -421,6 +432,8 @@ impl<B: SessionBackend> SessionCore<B> {
 				record_negotiated_mode(&mut live.record.context, &streams.0, &streams.1);
 				live.record.streams = Some(streams);
 				if let Some(latches) = latches {
+					// Ends with the session's control stream.
+					tokio::spawn(self.clone().follow_mode_requests(mode_requests));
 					live.record.start_latches = latches;
 				}
 				live.state = Some(state);
@@ -575,7 +588,11 @@ impl<B: SessionBackend> SessionCore<B> {
 }
 
 /// Publish the negotiated output/audio mode an epoch actually runs with.
-fn record_negotiated_mode(context: &mut SessionContext, video: &VideoStreamContext, audio: &AudioStreamContext) {
+pub(super) fn record_negotiated_mode(
+	context: &mut SessionContext,
+	video: &VideoStreamContext,
+	audio: &AudioStreamContext,
+) {
 	context.resolution = (video.width, video.height);
 	context.refresh_rate = video.fps;
 	context.hdr = video.format.hdr;
