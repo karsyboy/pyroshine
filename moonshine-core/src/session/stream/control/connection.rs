@@ -29,6 +29,7 @@ use tokio_enet::{Event, Host, Packet, PacketMode, PeerId, PeerState};
 use super::ControlStreamContext;
 use super::browser::BrowserControl;
 use super::cipher::ControlCipher;
+use super::clipboard::{ClipboardEvent, ClipboardSync};
 use super::cursor::{ClientPointer, CursorRequest, Delivery};
 use super::launch_curtain::LaunchCurtain;
 use super::overlay::{ClientReports, ClockProbe, Message};
@@ -99,6 +100,7 @@ struct ControlLoop {
 	/// How far the application's start is, for a client that asked.
 	launch_curtain: LaunchCurtain,
 	commands: PcCommands,
+	clipboard: Option<ClipboardSync>,
 	/// Numbers every pointer position of the stream.
 	pointer_sequence: u32,
 	audio_triggered: bool,
@@ -147,6 +149,7 @@ pub(super) struct ClientMedia {
 	pub cursor: Option<CursorEndpoint>,
 	pub pause_after_disconnect: Option<Duration>,
 	pub commands: PcCommands,
+	pub clipboard: Option<ClipboardSync>,
 }
 
 pub(super) async fn run_control_loop(
@@ -194,6 +197,7 @@ pub(super) async fn run_control_loop(
 		pointer_sequence: 0,
 		launch_curtain,
 		commands: media.commands,
+		clipboard: media.clipboard,
 		audio_triggered: false,
 		feedback_tx,
 		feedback_rx,
@@ -281,6 +285,14 @@ async fn pause_changed(pause: &mut Option<PauseControl>) -> Option<Message> {
 			pause.pause_abandoned();
 			None
 		},
+	}
+}
+
+/// An application copied something for a client that wants it.
+async fn clipboard_changed(clipboard: &mut Option<ClipboardSync>) -> ClipboardEvent {
+	match clipboard {
+		Some(clipboard) if clipboard.wanted() => clipboard.event().await,
+		_ => std::future::pending().await,
 	}
 }
 
@@ -417,6 +429,10 @@ impl ControlLoop {
 				Ok(Wake::Served)
 			},
 			() = self.launch_curtain.changed(), if attached => Ok(Wake::Served),
+			event = clipboard_changed(&mut self.clipboard), if attached => {
+				self.share_copy(event).await;
+				Ok(Wake::Served)
+			},
 			answer = pause_changed(&mut self.pause) => {
 				self.follow_pause(answer).await?;
 				Ok(Wake::Served)
@@ -509,6 +525,9 @@ impl ControlLoop {
 		self.launch_curtain.begin(false, Instant::now());
 		self.input.follow_keyboard(None);
 		self.stop_client_pointer();
+		if let Some(clipboard) = &mut self.clipboard {
+			clipboard.forget_client();
+		}
 		if let Some(pause) = &mut self.pause {
 			pause.asked = false;
 			pause.answers = mpsc::channel(4);
@@ -519,6 +538,24 @@ impl ControlLoop {
 			self.input.set_paused(paused).await?;
 		}
 		Ok(())
+	}
+
+	/// Get what an application copied, or send it to the client.
+	async fn share_copy(&mut self, event: ClipboardEvent) {
+		// The operator may have taken the permission away.
+		let allowed = self.authorization_rx.borrow().permissions().clipboard;
+		let Some(clipboard) = self.clipboard.as_mut().filter(|_| allowed) else {
+			return;
+		};
+		match event {
+			ClipboardEvent::Copied(copied) => clipboard.fetch(copied),
+			ClipboardEvent::Read(item) => {
+				if let Some(message) = clipboard.message(&item) {
+					self.send_to_client(&message.as_packet(), "clipboard");
+					let _ = self.host.flush().await;
+				}
+			},
+		}
 	}
 
 	/// Detach the session from its retired client: release the input it
@@ -877,6 +914,12 @@ impl ControlLoop {
 			ControlMessage::PcCommand(Some(place)) => {
 				let allowed = self.authorization_rx.borrow().permissions().commands;
 				self.commands.run(place, allowed);
+			},
+			ControlMessage::Clipboard(Some(frame)) => {
+				let allowed = self.authorization_rx.borrow().permissions().clipboard;
+				if let Some(clipboard) = &mut self.clipboard {
+					clipboard.follow_client(frame, allowed);
+				}
 			},
 			ControlMessage::ClockProbe(Some(probe)) => self.answer_clock_probe(probe, received).await,
 			ControlMessage::ReportRequest(Some(request)) => {

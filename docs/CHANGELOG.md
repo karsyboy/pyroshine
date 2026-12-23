@@ -23,6 +23,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Play times and collections in Nightjar.** Steam and Lutris games show when and how long you played them on this PC, and Steam games the collections they are in, except hidden games. See [play times](APPLICATION_CATALOG.md#play-times-and-collections).
 - **Turn the PC off from a device.** Nightjar can put the PC to sleep, hibernate it, restart it or shut it down while nothing is running. It is off until you set it up once and allow it for the device: see [turn the PC off from a device](TIPS.md#turn-the-pc-off-from-a-device).
 - **Continue a game on another device.** When a game already streams to another device, Nightjar says which one and offers **Continue here**. The other device then shows where the game went. Name your devices under **Clients** in the web interface.
+- **Copy and paste between Nightjar and a game.** Text and images copied on the device can be pasted in Game Mode, and the other way round. It is off until you allow **Clipboard** for the device and turn on Clipboard sync in Nightjar. See [copy and paste](TIPS.md#copy-and-paste-between-a-device-and-a-game).
 - **Run your own commands from Nightjar.** Name commands under **Settings → General → PC commands** and allow a device to run them, for example to lock the screen from the couch. No device may until you turn on **Run PC commands** for it. See [run commands on the PC from a device](TIPS.md#run-commands-on-the-pc-from-a-device).
 - **Stream Doctor in Nightjar.** When a stream stutters, Nightjar's Stream Doctor can now tell whether capture, conversion, encoding or sending on this PC made frames late, and try a lower bitrate with an undo.
 - **Pair by scanning a code.** **Clients → Show code** in the web interface shows a QR code and a link with which Nightjar pairs without a PIN. See [pair without a PIN](MANAGEMENT.md#pair-without-a-pin).
@@ -43,6 +44,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Fixed
 
+- **Copy and paste between Game Mode applications.** Wayland applications were never told what is on the clipboard, and X11 and Wayland ones did not share it.
 - **Two devices no longer fight over a stream.** A device whose stream another one took over saw only a broken connection, so it could reconnect and take the stream back. It is now told that its stream ended.
 - **Pens work again in Game Mode.** Since 0.16, no program received pen or stylus input from a client, because the pen was never announced to programs. A stroke is now also one contact, not a new one for every movement.
 - **The mouse pointer changes its image when it should.** A game or launcher that changed its pointer, for example to a hand or a text cursor, could keep showing the previous one in the stream until it hid the pointer once. XWayland waits to be told that the previous image was shown, and Pyroshine never told it.

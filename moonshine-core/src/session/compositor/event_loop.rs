@@ -62,6 +62,7 @@ pub(super) fn run_compositor(
 		apply_reconfigurations(&handle, requests.reconfigure, config.vrr_capture, refresh_rate.clone())?,
 		follow_phase_lock(&handle, requests.phase_lock, refresh_rate.clone())?,
 		separate_cursor(&handle, requests.separate_cursor)?,
+		serve_clipboard(&handle, requests.clipboard)?,
 		start_refresh_timer(&handle, &mut state, refresh_rate, config.bench_pointer)?,
 	];
 	if let Some(demand) = capture_demand {
@@ -167,6 +168,20 @@ fn separate_cursor(
 			}
 		})
 		.map_err(|e| format!("Failed to insert cursor channel: {e}"))
+}
+
+/// The client copied something, or takes what an application copied.
+fn serve_clipboard(
+	handle: &LoopHandle<'static, MoonshineCompositor>,
+	requests: Channel<crate::session::capture::clipboard::ClipboardRequest>,
+) -> Result<RegistrationToken, String> {
+	handle
+		.insert_source(requests, |event, _, state: &mut MoonshineCompositor| {
+			if let channel::Event::Msg(request) = event {
+				state.serve_clipboard(request);
+			}
+		})
+		.map_err(|e| format!("Failed to insert clipboard channel: {e}"))
 }
 
 /// The refresh timer's own interval at the negotiated rate.

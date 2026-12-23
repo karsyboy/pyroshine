@@ -451,6 +451,20 @@ works. To turn sleep inhibition off, set this at the top of the configuration:
 inhibit_sleep = false
 ```
 
+### Copy and paste between a device and a game
+
+In Game Mode, Nightjar can share its clipboard with the applications of the
+session, for example to paste a password or a chat link:
+
+1. In the web interface, select **Clients → Permissions** and turn on **Clipboard**
+   for the device.
+2. In Nightjar's settings, turn on **Clipboard sync**, and start the stream again.
+
+What you copy on one side can then be pasted on the other. Images up to 64 KB are
+shared the same way; larger ones, up to 16 MB, with the clipboard buttons in
+Nightjar's Control Center. Only allow devices you trust: they see everything that
+is copied in the session. Desktop Mode does not share its clipboard.
+
 ### Run commands on the PC from a device
 
 Nightjar's stream menu can run commands that you name, for example to lock the

@@ -6,6 +6,7 @@ use crate::session::stream::video::pipeline_rates;
 use crate::session::stream::video::transport::fec::FrameFecStatus;
 
 use super::cipher::ENCRYPTION_TAG_LENGTH;
+use super::clipboard;
 use super::cursor::{self, CursorRequest};
 use super::keyboard_layout;
 use super::overlay::{self, ClockProbe, ReportRequest};
@@ -50,6 +51,8 @@ pub(super) enum ControlMessageType {
 	KeyboardLayout = keyboard_layout::MESSAGE_TYPE,
 	/// The client runs a command of the configuration (see `pc_commands`).
 	PcCommand = pc_commands::MESSAGE_TYPE,
+	/// The client copied something (see `clipboard`).
+	Clipboard = clipboard::MESSAGE_TYPE,
 }
 
 impl TryFrom<u16> for ControlMessageType {
@@ -81,6 +84,7 @@ impl TryFrom<u16> for ControlMessageType {
 			x if x == Self::PauseRequest as u16 => Ok(Self::PauseRequest),
 			x if x == Self::KeyboardLayout as u16 => Ok(Self::KeyboardLayout),
 			x if x == Self::PcCommand as u16 => Ok(Self::PcCommand),
+			x if x == Self::Clipboard as u16 => Ok(Self::Clipboard),
 			_ => Err(()),
 		}
 	}
@@ -136,6 +140,7 @@ pub(super) enum ControlMessage<'a> {
 	KeyboardLayout(Option<KeyboardLayout>),
 	/// The place of a command.
 	PcCommand(Option<usize>),
+	Clipboard(Option<clipboard::Frame>),
 	/// A type this server does not implement. Newer clients may send extension
 	/// messages; they are ignored rather than treated as errors.
 	Unknown(u16),
@@ -257,6 +262,7 @@ impl<'a> ControlMessage<'a> {
 			ControlMessageType::PauseRequest => Ok(Self::PauseRequest(PauseRequest::decode(body))),
 			ControlMessageType::KeyboardLayout => Ok(Self::KeyboardLayout(keyboard_layout::decode(body))),
 			ControlMessageType::PcCommand => Ok(Self::PcCommand(pc_commands::decode(body))),
+			ControlMessageType::Clipboard => Ok(Self::Clipboard(clipboard::Frame::decode(body))),
 		}
 	}
 

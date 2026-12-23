@@ -448,4 +448,32 @@ async fn pc_commands_are_named_only_to_clients_that_may_run_them() {
 	for client in [None, Some("owner")] {
 		assert!(!info(client).await.contains("ServerCommand"), "{client:?}");
 	}
+	// Apollo's bits: list, view, launch, all input; with everything also the
+	// clipboard and commands.
+	assert!(info(Some("owner")).await.contains("<Permission>117448448</Permission>"));
+	assert!(listed.contains("<Permission>118693632</Permission>"), "{listed}");
+	assert!(
+		!info(None).await.contains("Permission"),
+		"it would offer a one-time PIN"
+	);
+}
+
+#[tokio::test]
+async fn the_clipboard_is_for_a_permitted_client_that_streams() {
+	let host = host().await;
+	host.permit("trusted", ClientPermissions::ALL).await;
+	let send = async |client: Option<&str>, query: &str| {
+		let caller = Caller {
+			fingerprint: client.map(str::to_owned),
+			..caller(PEER.parse::<SocketAddr>().unwrap(), None, true)
+		};
+		let request = format!("GET /actions/clipboard?{query} HTTP/1.1\r\nHost: pc\r\nConnection: close\r\n\r\n");
+		exchange(&host.server, caller, request).await[9..12]
+			.parse::<u16>()
+			.unwrap()
+	};
+	assert_eq!(send(None, "type=text").await, 401);
+	assert_eq!(send(Some("owner"), "type=text").await, 403, "no permission");
+	assert_eq!(send(Some("trusted"), "type=files").await, 400);
+	assert_eq!(send(Some("trusted"), "type=text").await, 403, "no stream");
 }

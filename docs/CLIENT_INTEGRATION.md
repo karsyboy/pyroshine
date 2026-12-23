@@ -34,9 +34,27 @@ refusals have status 403 and a message to show:
 | `Another device is using this PC` | `/cancel`, `/resume` or a replacing `/launch`, while another client owns the session |
 
 A refusal changes nothing and does not consume the request's `rikey`.
-`/serverinfo` does not list permissions: Nightjar takes the presence of
-`Permission` as support for typing a one-time PIN, and Pyroshine has only
-[pairing links](#pairing).
+`/serverinfo` tells a paired client its permissions as Apollo's bits (`Permission`).
+An unpaired one gets none: Nightjar takes the field as support for typing a
+one-time PIN, and Pyroshine has only [pairing links](#pairing).
+
+## Clipboard
+
+Game Mode shares the clipboard of its applications with a client that has the
+permission. `session/compositor/clipboard.rs` holds it for X11 and Wayland
+applications alike; copies are read only when a client takes them.
+
+| Way | For |
+| --- | --- |
+| Control message `0x5508`, both ways, listed in DESCRIBE | Copies up to 64 KB, as they happen. An empty text from the client asks for the applications' copies. |
+| `GET` and `POST /actions/clipboard?type=text` or `type=png` | Copies up to 1 MiB of text or 16 MiB of PNG, on request (`webserver/clipboard.rs`) |
+
+- Both need the permission, checked for each copy, and the client's own running stream.
+- A frame that comes back with a token the host sent is dropped, so copies do not bounce.
+- An application copy that offers both is sent as text.
+- The content never appears in the log.
+- Desktop Mode lists nothing: the desktop would have to give its consent for the
+  clipboard, and may ask for it again on a PC where nobody can answer.
 
 ## PC commands
 
@@ -257,7 +275,7 @@ still gets the pointer's state.
 | `GET power`, `POST power/restart`, `power/shutdown`, `power/hibernate` | [Turns the PC off](#turning-the-pc-off) |
 
 Features: `library`, `session`, `session.close_game`, `session.continue_here`,
-`session.quick_suspend`, `stream.doctor_v2`, and
+`session.quick_suspend`, `stream.doctor_v2`, `clipboard.image`, and
 `power.restart`, `power.shutdown` and `power.hibernate` when logind allows them, and
 `pairing.approve` while pairing is on.
 `host_control` stands for the permission to use other devices' sessions.

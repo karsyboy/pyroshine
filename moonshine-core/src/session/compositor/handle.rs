@@ -7,6 +7,7 @@ use std::sync::mpsc;
 // The shared capture contract this backend produces; submodules reach it as
 // `super::super::frame` and `super::super::admission`.
 use super::admission::{CaptureSender, capture_channel};
+use crate::session::capture::clipboard::{Clipboard, ClipboardRequest, Copied};
 use crate::session::capture::cursor::{CursorEndpoint, CursorView};
 use crate::session::capture::input::CaptureInputEvent;
 use crate::session::capture::phase_lock::PhaseLockUpdate;
@@ -45,6 +46,7 @@ pub(super) struct CompositorRequests {
 	pub(super) input: calloop::channel::Channel<CaptureInputEvent>,
 	pub(super) phase_lock: calloop::channel::Channel<PhaseLockUpdate>,
 	pub(super) separate_cursor: calloop::channel::Channel<bool>,
+	pub(super) clipboard: calloop::channel::Channel<ClipboardRequest>,
 	pub(super) reconfigure: calloop::channel::Channel<CompositorReconfigure>,
 }
 
@@ -53,6 +55,7 @@ pub(super) struct CompositorOutputs {
 	pub(super) frame_tx: CaptureSender,
 	pub(super) ready_tx: mpsc::SyncSender<CompositorReady>,
 	pub(super) cursor_tx: tokio::sync::watch::Sender<Option<CursorView>>,
+	pub(super) copied_tx: tokio::sync::watch::Sender<Copied>,
 	pub(super) foreground_tx: tokio::sync::watch::Sender<Option<crate::session::status::ForegroundApplication>>,
 }
 
@@ -63,6 +66,7 @@ pub(crate) struct Compositor {
 	stop: ShutdownManager<SessionShutdownReason>,
 	frame_tx: CaptureSender,
 	cursor_tx: tokio::sync::watch::Sender<Option<CursorView>>,
+	copied_tx: tokio::sync::watch::Sender<Copied>,
 	foreground_tx: tokio::sync::watch::Sender<Option<crate::session::status::ForegroundApplication>>,
 	requests: CompositorRequests,
 	reconfigure_tx: calloop::channel::Sender<CompositorReconfigure>,
@@ -118,6 +122,8 @@ impl Compositor {
 		let (phase_lock, phase_lock_rx) = calloop::channel::channel();
 		let (separate, separate_cursor) = calloop::channel::channel();
 		let (cursor_tx, view) = tokio::sync::watch::channel(None);
+		let (clipboard_tx, clipboard) = calloop::channel::channel();
+		let (copied_tx, copied) = tokio::sync::watch::channel(Copied::default());
 		let (reconfigure_tx, reconfigure_rx) = calloop::channel::channel();
 
 		(
@@ -127,11 +133,13 @@ impl Compositor {
 				stop,
 				frame_tx,
 				cursor_tx,
+				copied_tx,
 				foreground_tx,
 				requests: CompositorRequests {
 					input: input_rx,
 					phase_lock: phase_lock_rx,
 					separate_cursor,
+					clipboard,
 					reconfigure: reconfigure_rx,
 				},
 				reconfigure_tx,
@@ -141,6 +149,10 @@ impl Compositor {
 				input,
 				phase_lock: Some(phase_lock),
 				cursor: Some(CursorEndpoint { separate, view }),
+				clipboard: Some(Clipboard {
+					requests: clipboard_tx,
+					copied,
+				}),
 			},
 		)
 	}
@@ -154,6 +166,7 @@ impl Compositor {
 			stop,
 			frame_tx,
 			cursor_tx,
+			copied_tx,
 			foreground_tx,
 			requests,
 			reconfigure_tx,
@@ -186,6 +199,7 @@ impl Compositor {
 					frame_tx,
 					ready_tx,
 					cursor_tx,
+					copied_tx,
 					foreground_tx,
 				};
 				run_compositor(config, context, outputs, requests, thread_scaling_fit, thread_stop)

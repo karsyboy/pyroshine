@@ -9,6 +9,7 @@
 
 mod capture;
 mod client_cursor;
+mod clipboard;
 mod color_management;
 mod color_render;
 mod cursor;

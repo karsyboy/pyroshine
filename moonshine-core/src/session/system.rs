@@ -200,6 +200,7 @@ fn start_failure(worker: Worker, error: &StreamSetupError) -> StreamError {
 
 /// Initialized session state — components created, capture and app not yet started.
 pub(crate) struct InitializedSession {
+	clipboard: Option<capture::clipboard::Clipboard>,
 	/// Game Mode: the compositor's input channel, for the sandbox's uinput relay.
 	seat_input: Option<calloop::channel::Sender<capture::input::CaptureInputEvent>>,
 	context: SessionContext,
@@ -293,6 +294,7 @@ impl InitializedSession {
 				phase_lock: endpoints.phase_lock,
 				cursor: endpoints.cursor,
 				pause_after_disconnect: config.pause_after_disconnect,
+				clipboard: endpoints.clipboard.clone(),
 			},
 			device_tag,
 			controllers,
@@ -301,6 +303,7 @@ impl InitializedSession {
 		.map_err(|error| stream_setup_failure("control", config.control.port, &error))?;
 
 		Ok(Self {
+			clipboard: endpoints.clipboard,
 			seat_input,
 			context,
 			capture,
@@ -324,6 +327,7 @@ impl InitializedSession {
 		launch_stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<LaunchedSession, SessionFailure> {
 		let Self {
+			clipboard,
 			seat_input,
 			context,
 			capture,
@@ -362,6 +366,7 @@ impl InitializedSession {
 		// Desktop Mode streams what already runs: no application is launched.
 		let Some(display) = capture.application_display() else {
 			return Ok(LaunchedSession {
+				clipboard,
 				context,
 				application: None,
 				video_stream,
@@ -416,6 +421,7 @@ impl InitializedSession {
 		};
 
 		Ok(LaunchedSession {
+			clipboard,
 			context,
 			application: Some(application),
 			video_stream,
@@ -429,6 +435,7 @@ impl InitializedSession {
 
 /// Launched session state — capture and app running, waiting for RTSP negotiation.
 pub(crate) struct LaunchedSession {
+	clipboard: Option<capture::clipboard::Clipboard>,
 	context: SessionContext,
 	/// The launched application; `None` in Desktop Mode.
 	application: Option<Application>,
@@ -474,6 +481,7 @@ impl LaunchedSession {
 		presence_tx: std::sync::Arc<watch::Sender<status::ClientPresence>>,
 	) -> Result<(ActiveSession, Vec<StartLatch>), StreamError> {
 		let Self {
+			clipboard,
 			context,
 			capture,
 			application,
@@ -537,6 +545,7 @@ impl LaunchedSession {
 
 		Ok((
 			ActiveSession {
+				clipboard,
 				_application: application,
 				capture,
 				video_handle: video_handle_for_resume,
@@ -555,6 +564,7 @@ impl LaunchedSession {
 /// The authoritative session context (as reported to HTTP/RTSP) lives in the
 /// manager's session record; this keeps only what reconfiguration consumes.
 pub(crate) struct ActiveSession {
+	clipboard: Option<capture::clipboard::Clipboard>,
 	_application: Option<Application>,
 	capture: LiveCapture,
 	video_handle: VideoStreamHandle,
@@ -569,6 +579,10 @@ pub(crate) struct ActiveSession {
 impl ActiveSession {
 	pub(crate) fn rate_control(&self) -> stream::video::rate::RateControl {
 		self.video_handle.rate_control.clone()
+	}
+
+	pub(crate) fn clipboard(&self) -> Option<capture::clipboard::Clipboard> {
+		self.clipboard.clone()
 	}
 
 	pub(crate) fn telemetry(&self) -> &stream::video::ClientTelemetry {

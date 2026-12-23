@@ -6,6 +6,7 @@ use crate::webserver::Caller;
 use crate::webserver::responses::xml_document;
 use http_body_util::Full;
 use hyper::{Response, body::Bytes};
+use moonshine_management::dto::ClientPermissions;
 use network_interface::NetworkInterfaceConfig;
 use std::net::IpAddr;
 
@@ -76,7 +77,9 @@ impl Webserver {
 	/// What only a paired client is told.
 	async fn add_paired_fields(&self, info: &mut Fields, caller: &Caller) {
 		let client = caller.fingerprint.as_deref().unwrap_or_default();
-		if self.client_manager.permissions(client).commands {
+		let permissions = self.client_manager.permissions(client);
+		info.add("Permission", apollo_permissions(permissions));
+		if permissions.commands {
 			for name in self.pc_commands.iter() {
 				info.add("ServerCommand", escape_xml(name));
 			}
@@ -98,6 +101,25 @@ impl Webserver {
 			info.add("RustHostInitialEncoderBitrateKbps", negotiated.div_ceil(1000));
 		}
 	}
+}
+
+/// Apollo's bits for what a client may do. Nightjar offers the clipboard only by
+/// them. Not sent to an unpaired one, which would then offer to type a one-time PIN.
+fn apollo_permissions(permissions: ClientPermissions) -> u32 {
+	const LIST_AND_VIEW: u32 = 1 << 24 | 1 << 25;
+	[
+		(permissions.controllers, 1 << 8),
+		// Touch, pen and mouse.
+		(permissions.pointer, 1 << 9 | 1 << 10 | 1 << 11),
+		(permissions.keyboard, 1 << 12),
+		// Set and read.
+		(permissions.clipboard, 1 << 16 | 1 << 17),
+		(permissions.commands, 1 << 20),
+		(permissions.launch, 1 << 26),
+	]
+	.into_iter()
+	.filter(|(allowed, _)| *allowed)
+	.fold(LIST_AND_VIEW, |bits, (_, bit)| bits | bit)
 }
 
 /// Elements of an XML document, in order.
