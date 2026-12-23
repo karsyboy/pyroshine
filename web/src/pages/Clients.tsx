@@ -164,6 +164,11 @@ const PERMISSIONS: { key: keyof ClientPermissions; label: string; help: string }
   { key: "pointer", label: "Mouse, touch and pen", help: "Everything that moves or clicks the pointer." },
   { key: "controllers", label: "Controllers", help: "After turning this on, reconnect the stream or the controller." },
   { key: "microphone", label: "Microphone", help: "Send its microphone to this PC." },
+  {
+    key: "power",
+    label: "Sleep, restart and shut down",
+    help: "While nothing is running. Needs a one-time setup on this PC, see the Tips guide.",
+  },
 ];
 
 /// What one client may do. Each switch saves at once and applies to a running stream.

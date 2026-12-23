@@ -369,7 +369,7 @@ async fn changes_need_this_origin_and_the_session_csrf_token() {
 	// Permissions follow the same rules, and a request must name each one.
 	let mut permissions = json!({
 		"launch": true, "other_sessions": false, "keyboard": true,
-		"pointer": true, "controllers": true, "microphone": true,
+		"pointer": true, "controllers": true, "microphone": true, "power": true,
 	});
 	let change =
 		|permissions: &serde_json::Value| json!({ "fingerprint": "00".repeat(32), "permissions": permissions });

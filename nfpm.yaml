@@ -60,6 +60,9 @@ contents:
     dst: /usr/lib/systemd/system/pyroshine@.service
   - src: ./dist/50-pyroshine-inhibit-sleep.rules
     dst: /usr/share/polkit-1/rules.d/50-pyroshine-inhibit-sleep.rules
+  # Not active: the owner copies it to /etc/polkit-1/rules.d (docs/TIPS.md).
+  - src: ./dist/51-pyroshine-power.rules
+    dst: /usr/share/pyroshine/51-pyroshine-power.rules
   - src: ./dist/pyroshine-sysusers.conf
     dst: /usr/lib/sysusers.d/pyroshine.conf
   # The web management interface's files, built from web/ (the release

@@ -601,25 +601,28 @@ mod tests {
 		let path = dir.path().join("state.toml");
 		std::fs::write(
 			&path,
-			"unique_id = 'u'\npaired_certs = ['a', 'b']\n[client_permissions.b]\nmicrophone = false\npower = true\n",
+			"unique_id = 'u'\npaired_certs = ['a', 'b']\n[client_permissions.b]\nmicrophone = false\nfuture = true\n",
 		)
 		.unwrap();
 		let state = PersistentState::load(path.clone()).unwrap();
-		assert_eq!(state.client_permissions("a").unwrap(), Some(ClientPermissions::ALL));
+		assert_eq!(
+			state.client_permissions("a").unwrap(),
+			Some(ClientPermissions::default())
+		);
 		assert_eq!(state.client_permissions("unknown").unwrap(), None);
 		let no_microphone = ClientPermissions {
 			microphone: false,
-			..ClientPermissions::ALL
+			..ClientPermissions::default()
 		};
 		assert_eq!(state.client_permissions("b").unwrap(), Some(no_microphone));
 
 		let restricted = ClientPermissions {
 			other_sessions: false,
-			..ClientPermissions::ALL
+			..ClientPermissions::default()
 		};
 		assert!(state.set_client_permissions("a", restricted).unwrap());
 		assert!(!state.set_client_permissions("a", restricted).unwrap(), "unchanged");
-		assert!(state.set_client_permissions("b", ClientPermissions::ALL).unwrap());
+		assert!(state.set_client_permissions("b", ClientPermissions::default()).unwrap());
 		assert!(matches!(
 			state.set_client_permissions("unknown", restricted),
 			Err(StateError::UnknownClient)
@@ -627,20 +630,26 @@ mod tests {
 
 		let restarted = PersistentState::load(path.clone()).unwrap();
 		assert_eq!(restarted.client_permissions("a").unwrap(), Some(restricted));
-		assert_eq!(restarted.client_permissions("b").unwrap(), Some(ClientPermissions::ALL));
+		assert_eq!(
+			restarted.client_permissions("b").unwrap(),
+			Some(ClientPermissions::default())
+		);
 		{
 			let data = restarted.data.read().unwrap();
 			assert_eq!(
 				data.client_permissions["a"],
 				BTreeMap::from([("other_sessions".into(), false)])
 			);
-			assert_eq!(data.client_permissions["b"], BTreeMap::from([("power".into(), true)]));
+			assert_eq!(data.client_permissions["b"], BTreeMap::from([("future".into(), true)]));
 		}
 
 		// Pairing the certificate again after a revocation starts afresh.
 		restarted.revoke(None, Some("a")).unwrap();
 		restarted.pair("A".into(), "a".into()).unwrap();
-		assert_eq!(restarted.client_permissions("a").unwrap(), Some(ClientPermissions::ALL));
+		assert_eq!(
+			restarted.client_permissions("a").unwrap(),
+			Some(ClientPermissions::default())
+		);
 	}
 
 	#[test]
@@ -662,7 +671,7 @@ mod tests {
 				client_ids: vec!["A".into()],
 				label: None,
 				paired_at: None,
-				permissions: ClientPermissions::ALL,
+				permissions: ClientPermissions::default(),
 			}]
 		);
 		assert_eq!(legacy, vec!["legacy".to_string()]);

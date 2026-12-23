@@ -451,6 +451,31 @@ works. To turn sleep inhibition off, set this at the top of the configuration:
 inhibit_sleep = false
 ```
 
+### Turn the PC off from a device
+
+Nightjar can put the PC to sleep, hibernate it, restart it or shut it down from
+its PCs page. Both steps are needed:
+
+1. Once per PC, let Pyroshine do it:
+
+   ```sh
+   sudo install -m644 /usr/share/pyroshine/51-pyroshine-power.rules /etc/polkit-1/rules.d/
+   ```
+
+   Portable installs have the file in `/opt/pyroshine/share/pyroshine`; on NixOS,
+   see [headless input and sleep](NIXOS.md#headless-input-and-sleep).
+2. In the web interface, select **Clients → Permissions** and turn on **Sleep,
+   restart and shut down** for the device.
+
+The rule also covers applications in Game Mode, such as Steam and its power
+menu. Whoever may stream can then turn the PC off there, with or without the
+permission. To take it back, delete
+`/etc/polkit-1/rules.d/51-pyroshine-power.rules`.
+
+Nothing happens while a game or stream is running on the PC, while another
+program holds it back (an update, for example), or while another user is logged
+in. To wake the PC again, turn on Wake-on-LAN in its firmware and network settings.
+
 ### Run games in high-performance mode
 
 Install [GameMode](https://github.com/FeralInteractive/gamemode), then set

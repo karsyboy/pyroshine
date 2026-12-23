@@ -347,6 +347,8 @@ install_opt() {
     "cp '${S}/share/pyroshine/pyroshine-modules.conf' /etc/modules-load.d/pyroshine.conf"
     "cp '${S}/share/pyroshine/pyroshine-sysusers.conf' /etc/sysusers.d/pyroshine.conf"
     "cp '${S}/share/pyroshine/50-pyroshine-inhibit-sleep.rules' /etc/polkit-1/rules.d/50-pyroshine-inhibit-sleep.rules"
+    # Not active until the owner copies it there too (docs/TIPS.md)
+    "cp '${S}/share/pyroshine/51-pyroshine-power.rules' '${PYROSHINE_HOME}/share/pyroshine/51-pyroshine-power.rules'"
 
     # The application-menu entry for the web interface (the server shows the tray itself)
     "sed 's|^Exec=pyroshine |Exec=${PYROSHINE_HOME}/bin/pyroshine |' '${S}/share/pyroshine/pyroshine.desktop' > /usr/local/share/applications/pyroshine.desktop"
@@ -392,6 +394,7 @@ uninstall_cmds() {
         "rm -f /etc/sysusers.d/pyroshine.conf"
         "rm -f /etc/vulkan/implicit_layer.d/VkLayer_pyroshine_wsi.json"
         "rm -f /etc/polkit-1/rules.d/50-pyroshine-inhibit-sleep.rules"
+        "rm -f /etc/polkit-1/rules.d/51-pyroshine-power.rules"
         "rm -f /etc/profile.d/pyroshine.sh"
         "rm -f /etc/atomic-update.conf.d/pyroshine.conf"
         "rm -f /usr/local/share/applications/pyroshine.desktop"

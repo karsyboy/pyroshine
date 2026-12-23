@@ -210,6 +210,8 @@ export interface ClientPermissions {
   pointer: boolean;
   controllers: boolean;
   microphone: boolean;
+  /** Make the PC sleep, hibernate, restart or shut down. */
+  power: boolean;
 }
 
 export interface PairedClient {

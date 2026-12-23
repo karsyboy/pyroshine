@@ -12,6 +12,7 @@ pub(crate) mod hardware_metrics;
 pub mod healthcheck;
 pub(crate) mod ingress;
 pub mod management;
+pub(crate) mod power;
 pub mod rtsp;
 pub mod runtime;
 pub mod sandbox;

@@ -124,6 +124,14 @@ groups optional. The service grants `video` for GPU access. A monitor and GUI ar
 required. See [input troubleshooting](TIPS.md#keyboard-mouse-or-gamepads-do-not-work)
 for module/device checks.
 
+To let devices with the permission [turn the PC off](TIPS.md#turn-the-pc-off-from-a-device),
+activate the rule that the package ships:
+
+```nix
+security.polkit.extraConfig = builtins.readFile
+  "${config.services.moonshine.package}/share/pyroshine/51-pyroshine-power.rules";
+```
+
 ## Settings and upgrades
 
 Change `services.moonshine.settings` and run `sudo nixos-rebuild switch`; changes

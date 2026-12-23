@@ -75,6 +75,9 @@ impl Webserver {
 
 	/// What only a paired client is told.
 	async fn add_paired_fields(&self, info: &mut Fields, caller: &Caller) {
+		for (name, value) in self.sleep_fields(caller).await {
+			info.add(name, value);
+		}
 		if self.supported_codecs & (CODEC_PYROWAVE | CODEC_PYROWAVE_444) != 0 {
 			let link = caller
 				.local_address

@@ -1,0 +1,14 @@
+// Allow members of the 'pyroshine' group to suspend, hibernate, restart and
+// power off this PC, so that a device with the permission can (docs/TIPS.md).
+// Not active until you copy it to /etc/polkit-1/rules.d: applications in Game
+// Mode, such as Steam with its power menu, run in this group too.
+// While another user is logged in, logind asks for more than this.
+polkit.addRule(function(action, subject) {
+    if (["org.freedesktop.login1.suspend",
+         "org.freedesktop.login1.hibernate",
+         "org.freedesktop.login1.reboot",
+         "org.freedesktop.login1.power-off"].indexOf(action.id) >= 0
+        && subject.isInGroup("pyroshine")) {
+        return polkit.Result.YES;
+    }
+});
