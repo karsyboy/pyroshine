@@ -37,7 +37,7 @@ use tokio::sync::watch;
 use super::artwork::ArtworkCache;
 use super::catalog::{CatalogSnapshot, SourceInput, UnitInput, reconcile};
 use super::icons::IconIndex;
-use super::identity::IdentityStore;
+use super::identity::{HiddenApplication, IdentityStore};
 use super::overrides::ApplicationOverride;
 use super::play_data::{PlayDataReader, PlayRecords};
 use super::watch::{Wake, WatchTarget, Watcher, fingerprint, wait_readable};
@@ -151,6 +151,11 @@ enum Request {
 	SetHidden {
 		key: String,
 		hidden: bool,
+		reply: tokio::sync::oneshot::Sender<Result<(), LibraryError>>,
+	},
+	Hidden(tokio::sync::oneshot::Sender<Vec<HiddenApplication>>),
+	RestoreHidden {
+		applications: Vec<HiddenApplication>,
 		reply: tokio::sync::oneshot::Sender<Result<(), LibraryError>>,
 	},
 	Stop,
@@ -420,6 +425,35 @@ impl Library {
 		})
 	}
 
+	/// The applications hidden from clients, also ones no longer installed.
+	pub(crate) async fn hidden(&self) -> Result<Vec<HiddenApplication>, LibraryError> {
+		if self.control.is_none() {
+			// A fixed list has only manual entries.
+			return Ok(Vec::new());
+		}
+		self.ask(Request::Hidden).await
+	}
+
+	/// Hide exactly `applications`.
+	pub(crate) async fn restore_hidden(&self, applications: Vec<HiddenApplication>) -> Result<(), LibraryError> {
+		if applications.is_empty() && self.control.is_none() {
+			return Ok(());
+		}
+		self.ask(|reply| Request::RestoreHidden { applications, reply }).await?
+	}
+
+	async fn ask<T>(
+		&self,
+		request: impl FnOnce(tokio::sync::oneshot::Sender<T>) -> Request,
+	) -> Result<T, LibraryError> {
+		let stopped = || LibraryError::Unavailable("The application library stopped.".into());
+		let control = self.control()?;
+		let (reply, answer) = tokio::sync::oneshot::channel();
+		control.requests.send(request(reply)).map_err(|_| stopped())?;
+		control.wake.wake();
+		answer.await.map_err(|_| stopped())
+	}
+
 	/// Scan every source now (in the background).
 	pub fn rescan(&self) -> Result<(), LibraryError> {
 		let control = self.control()?;
@@ -434,20 +468,8 @@ impl Library {
 	/// Show or hide a discovered application. The choice is saved and
 	/// survives restarts and upgrades.
 	pub async fn set_hidden(&self, key: &str, hidden: bool) -> Result<(), LibraryError> {
-		let control = self.control()?;
-		let (reply, answer) = tokio::sync::oneshot::channel();
-		control
-			.requests
-			.send(Request::SetHidden {
-				key: key.to_string(),
-				hidden,
-				reply,
-			})
-			.map_err(|_| LibraryError::Unavailable("The application library stopped.".into()))?;
-		control.wake.wake();
-		answer
-			.await
-			.map_err(|_| LibraryError::Unavailable("The application library stopped.".into()))?
+		let key = key.to_string();
+		self.ask(|reply| Request::SetHidden { key, hidden, reply }).await?
 	}
 
 	/// The Moonlight box art tile for the first usable candidate. Decoding
@@ -690,6 +712,12 @@ impl Worker {
 					Ok(Request::SetHidden { key, hidden, reply }) => {
 						let _ = reply.send(self.set_hidden(&key, hidden));
 					},
+					Ok(Request::Hidden(reply)) => {
+						let _ = reply.send(self.identity.hidden());
+					},
+					Ok(Request::RestoreHidden { applications, reply }) => {
+						let _ = reply.send(self.restore_hidden(applications));
+					},
 					Err(crossbeam_channel::TryRecvError::Empty) => break,
 				}
 			}
@@ -899,6 +927,15 @@ impl Worker {
 		}
 		let watched = self.watcher.as_ref().is_some_and(|watcher| watcher.complete(index));
 		source.status = status(source, now_ms, duration, watched);
+	}
+
+	fn restore_hidden(&mut self, applications: Vec<HiddenApplication>) -> Result<(), LibraryError> {
+		self.identity.restore_hidden(applications, unix_millis());
+		self.identity
+			.save()
+			.map_err(|error| LibraryError::Failed(format!("The choices could not be saved: {error}")))?;
+		self.rebuild();
+		Ok(())
 	}
 
 	fn set_hidden(&mut self, key: &str, hidden: bool) -> Result<(), LibraryError> {

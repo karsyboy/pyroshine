@@ -26,6 +26,7 @@
 //! management bus name or the web listener is unavailable.
 
 pub(crate) mod auth;
+mod backup;
 mod config_store;
 mod dbus;
 #[cfg(test)]

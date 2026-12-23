@@ -30,6 +30,7 @@ pyroshine tray/pair/web/diag/open              │         config store, Library
 | Name a client | Optional, display-only metadata in `state.toml`, written through the state transaction |
 | Configuration | `config_store` (below) |
 | Run health check | `healthcheck::recheck_in_server` (below), serialized |
+| Backup, check, restore | `management/backup.rs` (web only). A restore names the configuration revision that was checked, keeps a copy beside the state file, saves the configuration through `config_store` first, then the settings of clients paired here and the hidden applications. A backup holds no trust and grants none |
 | Library, rescan, show/hide, box art | `app_scanner::Library` (see [Application catalog](APPLICATION_CATALOG.md)); box art is the cached `/appasset` rendering |
 | Restart | Triggers the global shutdown with `ShutdownReason::Restart` after answering; once shutdown completes, `src/restart.rs` marks every descriptor close-on-exec and executes the executable path recorded at startup (an upgrade takes effect) with the original arguments, keeping the PID, so it works without a supervisor |
 | Show tray | Wakes the server's tray launcher (`src/tray/launcher.rs`), which starts a tray hidden from its menu again; `pyroshine open` asks when no tray answers |

@@ -518,6 +518,27 @@ anything itself. Dismiss a release to stop reminders about it.
 process, **Restart Pyroshine**, the commands to restart the service and read
 its log, the administrator password and the signed-in browsers.
 
+### Back up and restore the settings
+
+A backup is one file with everything you set: the configuration with its applications
+and scanners, the games you hid, and each device's name, permissions and stream
+settings.
+
+1. Select **Settings → Maintenance → Save a backup**. The browser downloads
+   `pyroshine-settings-<date>.json`.
+2. To go back, or to set up another PC, select **Restore from a file** and choose it.
+3. Check what changes, then select **Restore**.
+4. Select **Restart Pyroshine** if the page asks for it.
+
+A backup has no passwords, keys or certificates, so it pairs no devices: pair them with
+the other PC first, and then restore. It does hold the commands you configured, so
+restore only files that you made. Each PC keeps its own certificate files and web
+interface folder.
+
+The settings from before a restore stay on this PC, in
+`~/.local/share/moonshine/backups/` (the newest five). Restore such a file the same way
+to undo.
+
 ## Desktop tray
 
 While you are signed in to a desktop, the service shows a tray icon with
