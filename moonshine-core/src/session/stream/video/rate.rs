@@ -169,6 +169,10 @@ impl RateControl {
 }
 
 impl RateReceiver {
+	/// The rate that replaced the negotiated one for the current generation.
+	pub fn applied(&self) -> Option<u32> {
+		RateControl(self.0.clone()).applied()
+	}
 	pub fn activate(&self, generation: AuthorizationGeneration) {
 		if self.0.generation.swap(generation.get(), Ordering::AcqRel) != generation.get() {
 			// A new generation starts at its own negotiated rate.

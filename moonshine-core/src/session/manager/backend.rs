@@ -8,6 +8,7 @@ use crate::session::error::StreamError;
 use crate::session::failure::{SessionFailure, StopCauseSlot};
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::StartLatch;
+use crate::session::live_mode::NewestRequest;
 use crate::session::pause::GamePause;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::control::LaunchProgress;
@@ -32,6 +33,8 @@ pub(crate) struct StartRequest {
 	pub generation: AuthorizationGeneration,
 	pub authorization_rx: AuthorizationReceiver,
 	pub launch: LaunchProgress,
+	/// Where the client's requests for another mode go.
+	pub mode_requests: watch::Sender<NewestRequest>,
 	/// `None` when the session launches no application.
 	pub pause: Option<Arc<GamePause>>,
 	pub stop: ShutdownManager<SessionShutdownReason>,
@@ -54,6 +57,14 @@ pub(crate) struct ResumePlan {
 	pub capture_pacing: CapturePacing,
 	pub generation: AuthorizationGeneration,
 	pub keys: crate::session::keys::ActiveKeys,
+}
+
+/// Another size or frame rate for the client that is playing.
+#[derive(Clone, Debug)]
+pub(crate) struct ModePlan {
+	pub video: VideoStreamContext,
+	pub capture_pacing: CapturePacing,
+	pub generation: AuthorizationGeneration,
 }
 
 /// The resource-owning work behind each manager transition.
@@ -106,6 +117,14 @@ pub(crate) trait SessionBackend: Send + Sync + 'static {
 		session: &mut Self::Active,
 		plan: ResumePlan,
 	) -> impl Future<Output = Result<(), StreamError>> + Send;
+
+	/// Change the mode without interrupting the client. False if it cannot be
+	/// encoded; the stream then goes on as before.
+	fn change_mode(
+		&self,
+		session: &mut Self::Active,
+		plan: ModePlan,
+	) -> impl Future<Output = Result<bool, StreamError>> + Send;
 
 	/// Stop the application and complete host cleanup. Must be idempotent; `Ok` for an
 	/// absent owner. `Err` keeps the session from being reported idle.

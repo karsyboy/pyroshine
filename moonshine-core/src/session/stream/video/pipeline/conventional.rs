@@ -224,6 +224,8 @@ impl<'a> ConventionalEpoch<'a> {
 		let fec = config.fec(ctx);
 		let initial_parity = fec.controller(false).percentage();
 		let mut budget = EncoderBudget::new(fec.mode, initial_parity, ctx.bitrate as u64);
+		// Before the consumer takes them over.
+		let skipped = pipeline.handover.frames();
 		let (consumer_tx, consumer_rx) = mpsc::channel(MAX_FRAMES_IN_FLIGHT + 2);
 		let consumer = ConsumerThread::spawn(
 			&io.runtime,
@@ -236,6 +238,7 @@ impl<'a> ConventionalEpoch<'a> {
 					telemetry: io.telemetry.clone(),
 					context: ctx.clone(),
 					config: config.clone(),
+					handover: pipeline.handover.clone(),
 				},
 				packetizer,
 				EncoderLink {
@@ -256,7 +259,16 @@ impl<'a> ConventionalEpoch<'a> {
 				.union(OverlayCaps::DMABUF)
 				.union(OverlayCaps::PQ_SOURCE),
 		);
-		let installed = install_negotiated_rate(&mut encoder, ctx)?;
+		// A client that keeps playing keeps the bitrate it runs at.
+		let installed = match skipped.and_then(|_| io.commands.rate.applied()) {
+			Some(bitrate) => {
+				let installed = encoder.set_bitrate(bitrate)?;
+				send_blocking(&consumer_tx, ConsumerMessage::PacingBitrate(u64::from(installed)))
+					.map_err(|_| "video consumer stopped before its first frame")?;
+				installed
+			},
+			None => install_negotiated_rate(&mut encoder, ctx)?,
+		};
 		budget.set_cap(u64::from(installed));
 		Ok(Self {
 			_overlays: overlays,
@@ -277,7 +289,7 @@ impl<'a> ConventionalEpoch<'a> {
 				installed,
 				pending: None,
 			},
-			recovery: LossRecovery::default(),
+			recovery: LossRecovery::continuing(skipped.unwrap_or(0)),
 			failures: FailurePolicy::default(),
 			frame_interval: Duration::from_secs_f64(1.0 / ctx.fps as f64),
 			has_encoded: false,

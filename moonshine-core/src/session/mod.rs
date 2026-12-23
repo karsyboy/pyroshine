@@ -16,6 +16,7 @@ pub mod ids;
 pub mod inhibit;
 pub mod keys;
 pub(crate) mod lifecycle;
+pub(crate) mod live_mode;
 pub mod manager;
 pub(crate) mod negotiation;
 pub(crate) mod pause;

@@ -55,6 +55,7 @@ mod browser;
 mod client_view;
 mod desktop;
 mod launch;
+mod live_mode;
 mod reconnect;
 mod session_core;
 mod state;
@@ -64,7 +65,7 @@ mod test_support;
 mod transition;
 
 use self::away::spawn_away_deadline;
-pub(crate) use self::backend::{ResumePlan, SessionBackend, StartRequest};
+pub(crate) use self::backend::{ModePlan, ResumePlan, SessionBackend, StartRequest};
 pub(crate) use self::bitrate::LiveBitrateRefusal;
 pub(crate) use self::client_view::{ClientSession, SessionOwner};
 use self::desktop::spawn_desktop_deadlines;

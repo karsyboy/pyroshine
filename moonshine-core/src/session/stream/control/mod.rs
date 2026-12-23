@@ -19,6 +19,7 @@ use crate::session::capture::input::CaptureInputEvent;
 use crate::session::capture::phase_lock::PhaseLockUpdate;
 use crate::session::error::StreamSetupError;
 use crate::session::lifecycle::WorkerGuard;
+use crate::session::live_mode::NewestRequest;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::pause::GamePause;
 use crate::session::status::ClientPresence;
@@ -85,6 +86,8 @@ pub(crate) struct ControlStreamContext {
 	/// Where active-peer ownership is reported for session status.
 	pub presence: Arc<watch::Sender<ClientPresence>>,
 	pub launch: LaunchProgress,
+	/// Where the client's requests for another size or frame rate go.
+	pub mode_requests: watch::Sender<NewestRequest>,
 	/// Pauses the application, if the session launched one.
 	pub pause: Option<Arc<GamePause>>,
 }
@@ -97,6 +100,7 @@ impl ControlStreamContext {
 		authorization_rx: AuthorizationReceiver,
 		presence: Arc<watch::Sender<ClientPresence>>,
 		launch: LaunchProgress,
+		mode_requests: watch::Sender<NewestRequest>,
 		pause: Option<Arc<GamePause>>,
 	) -> Self {
 		Self {
@@ -104,6 +108,7 @@ impl ControlStreamContext {
 			authorization_rx,
 			presence,
 			launch,
+			mode_requests,
 			pause,
 		}
 	}

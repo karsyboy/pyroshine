@@ -10,7 +10,7 @@ use super::error::{StreamError, StreamSetupError, Worker};
 use super::failure::{SessionFailure, StopCauseSlot};
 use super::inhibit::SleepInhibitor;
 use super::lifecycle::StartLatch;
-use super::manager::{ResumePlan, SessionBackend, SessionManagerConfig, SessionShutdownReason, StartRequest};
+use super::manager::{ModePlan, ResumePlan, SessionBackend, SessionManagerConfig, SessionShutdownReason, StartRequest};
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::stream::audio::AudioSource;
 use crate::session::stream::audio::AudioStream;
@@ -144,6 +144,10 @@ impl SessionBackend for SystemSession {
 			.reconfigure_audio(plan.audio, plan.generation, plan.keys)
 			.await?;
 		Ok(())
+	}
+
+	async fn change_mode(&self, session: &mut ActiveSession, plan: ModePlan) -> Result<bool, StreamError> {
+		session.change_mode(plan).await
 	}
 
 	async fn stop_application(&self, unit_name: &str) -> Result<(), crate::sandbox::StopError> {
@@ -498,6 +502,7 @@ impl LaunchedSession {
 			generation,
 			authorization_rx,
 			launch,
+			mode_requests,
 			pause,
 			stop,
 		} = request;
@@ -534,7 +539,8 @@ impl LaunchedSession {
 		let video_handle_for_resume = video_handle.clone();
 
 		// Start control stream — receives both handles.
-		let control_ctx = ControlStreamContext::new(&context, authorization_rx, presence_tx, launch, pause);
+		let control_ctx =
+			ControlStreamContext::new(&context, authorization_rx, presence_tx, launch, mode_requests, pause);
 		control_stream.start(
 			stream_timeout,
 			control_ctx,
@@ -623,6 +629,24 @@ impl ActiveSession {
 		self.video_handle.reconfigure(context.clone(), generation).await?;
 		self.video_context = context;
 		Ok(())
+	}
+
+	/// The encoder goes first: without one for the new mode nothing changes.
+	/// Until the output follows, its pictures are scaled.
+	async fn change_mode(&mut self, plan: ModePlan) -> Result<bool, StreamError> {
+		let ModePlan {
+			video,
+			capture_pacing,
+			generation,
+		} = plan;
+		if !self.video_handle.change_mode(video.clone(), generation).await? {
+			return Ok(false);
+		}
+		if let Err(error) = self.capture.reconfigure(video.output_mode(capture_pacing)).await {
+			tracing::warn!(%error, "The output keeps its mode; the picture is scaled to the client's");
+		}
+		self.video_context = video;
+		Ok(true)
 	}
 
 	pub(crate) async fn reconfigure_audio(

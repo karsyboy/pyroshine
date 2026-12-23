@@ -75,6 +75,24 @@ that was lost still raises it at once, as described in
 [FEC policy](PYROWAVE.md#fec-policy). Nightjar sends the reports to every host that lists the
 message; without `auto` they change nothing.
 
+## Another size or frame rate during a stream
+
+In Game Mode, DESCRIBE lists control message `0x5532`. With it a client asks for another
+size and frame rate without reconnecting: Nightjar's **Stream size** editor and automatic
+quality. Rates are rounded to whole frames per second.
+
+- **Requests settle first.** The newest one is carried out once no other came for 200 ms,
+  and at most once a second.
+- **The encoder switches between two frames.** The first frame of the new size is a key
+  frame. Frame numbers, RTP time, the bitrate and everything else that was negotiated go on.
+- **The game's output follows**, as a monitor that changes its mode. Until it has, or if the
+  game keeps its size, the picture is scaled.
+- **There is no reply.** Without an encoder for the new mode the stream keeps the old one and
+  sends a key frame.
+- **PyroWave and Desktop Mode** keep their mode.
+
+A reconnect negotiates its mode again and starts from there.
+
 ## Adapting the bitrate to the network
 
 With `[stream.video].adaptive_bitrate`, off by default, the host lowers the video bitrate

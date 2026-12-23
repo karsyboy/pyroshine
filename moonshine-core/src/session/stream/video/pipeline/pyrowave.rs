@@ -375,6 +375,7 @@ impl<'a> PyroWaveEpoch<'a> {
 					telemetry: io.telemetry.clone(),
 					context: ctx.clone(),
 					config: config.clone(),
+					handover: Default::default(),
 				},
 				packetizer,
 				credits.clone(),
