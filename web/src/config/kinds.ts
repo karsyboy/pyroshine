@@ -13,6 +13,7 @@ export const renderedKinds: FieldKind["type"][] = [
   "command",
   "command_list",
   "prep_command_list",
+  "named_command_list",
   "path_list",
   "text_list",
   "environment",

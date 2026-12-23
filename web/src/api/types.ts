@@ -223,6 +223,8 @@ export interface ClientPermissions {
   power: boolean;
   /** Let new clients pair, with the PIN they show. */
   approve_devices: boolean;
+  /** Run the PC commands of the configuration. */
+  commands: boolean;
 }
 
 export interface PairedClient {
@@ -457,6 +459,7 @@ export type FieldKind =
   | { type: "command"; placeholders: string[] }
   | { type: "command_list" }
   | { type: "prep_command_list" }
+  | { type: "named_command_list" }
   | { type: "path_list"; expands: boolean }
   | { type: "text_list"; placeholder: string | null }
   | { type: "environment" }

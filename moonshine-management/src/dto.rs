@@ -470,6 +470,8 @@ pub struct ClientPermissions {
 	pub power: bool,
 	/// Let new clients pair, with the PIN they show.
 	pub approve_devices: bool,
+	/// Run the commands that the configuration names.
+	pub commands: bool,
 }
 
 impl ClientPermissions {
@@ -482,6 +484,7 @@ impl ClientPermissions {
 		microphone: true,
 		power: true,
 		approve_devices: true,
+		commands: true,
 	};
 	pub const NONE: Self = Self {
 		launch: false,
@@ -492,16 +495,18 @@ impl ClientPermissions {
 		microphone: false,
 		power: false,
 		approve_devices: false,
+		commands: false,
 	};
 }
 
 impl Default for ClientPermissions {
-	/// Not turning the host off, which nobody may be there to undo, nor letting
-	/// others in.
+	/// Only what a stream needs: not turning the host off, which nobody may be
+	/// there to undo, nor letting others in or running commands.
 	fn default() -> Self {
 		Self {
 			power: false,
 			approve_devices: false,
+			commands: false,
 			..Self::ALL
 		}
 	}
@@ -1058,6 +1063,8 @@ pub enum FieldKind {
 	/// A list of argument vectors (pre/post hooks).
 	CommandList,
 	/// Ordered pairs of Do and Undo argument vectors.
+	/// `{ name, command }` entries.
+	NamedCommandList,
 	PrepCommandList,
 	/// A list of paths.
 	PathList {

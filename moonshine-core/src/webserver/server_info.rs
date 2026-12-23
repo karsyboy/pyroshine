@@ -75,6 +75,12 @@ impl Webserver {
 
 	/// What only a paired client is told.
 	async fn add_paired_fields(&self, info: &mut Fields, caller: &Caller) {
+		let client = caller.fingerprint.as_deref().unwrap_or_default();
+		if self.client_manager.permissions(client).commands {
+			for name in self.pc_commands.iter() {
+				info.add("ServerCommand", escape_xml(name));
+			}
+		}
 		for (name, value) in self.sleep_fields(caller).await {
 			info.add(name, value);
 		}

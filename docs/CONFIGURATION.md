@@ -340,6 +340,7 @@ to 1,088,000 bits/s.
 | --- | --- | --- |
 | `port` | integer, `47999` | Control/input listener port (UDP). |
 | `gamepad` | table | Virtual controller and Home-button settings below. |
+| `command` | array of tables, `[]` | Commands that a client with the permission may [run on this PC](TIPS.md#run-commands-on-the-pc-from-a-device). Each has a `name` (up to 64 characters) that the client shows, and a `command` array: the program and its arguments, without a shell. At most 64. |
 
 ### `[stream.control.gamepad]`
 

@@ -426,3 +426,26 @@ async fn sleep_follows_vibepollos_requests() {
 	logind.state().answer = "challenge".into();
 	assert_eq!(send(Some("trusted"), "POST", &sleep).await.0, 501);
 }
+
+#[tokio::test]
+async fn pc_commands_are_named_only_to_clients_that_may_run_them() {
+	let mut host = host().await;
+	host.server.pc_commands = ["Lock & leave".to_string(), "Mute".to_string()].into();
+	host.permit("trusted", ClientPermissions::ALL).await;
+	let info = async |client: Option<&str>| {
+		let caller = Caller {
+			fingerprint: client.map(str::to_owned),
+			..caller(PEER.parse::<SocketAddr>().unwrap(), None, true)
+		};
+		let request = "GET /serverinfo HTTP/1.1\r\nHost: pc\r\nConnection: close\r\n\r\n";
+		exchange(&host.server, caller, request.into()).await
+	};
+	let listed = info(Some("trusted")).await;
+	assert!(
+		listed.contains("<ServerCommand>Lock &amp; leave</ServerCommand><ServerCommand>Mute</ServerCommand>"),
+		"{listed}"
+	);
+	for client in [None, Some("owner")] {
+		assert!(!info(client).await.contains("ServerCommand"), "{client:?}");
+	}
+}

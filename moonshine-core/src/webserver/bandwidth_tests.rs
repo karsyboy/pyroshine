@@ -162,6 +162,7 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 		hdr_supported: false,
 		frame_limit: Default::default(),
 		offers: Default::default(),
+		pc_commands: Default::default(),
 		power: Default::default(),
 		replacements: Default::default(),
 		shutdown,

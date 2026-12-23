@@ -172,7 +172,8 @@ it. Other clients and their sessions are not affected. Pairing times are shown
 for newer pairings; last-connection times cover the current server run.
 
 **Permissions** decides what one client may do. A new client may do everything
-except make this PC sleep, restart or shut down, or approve other devices.
+except make this PC sleep, restart or shut down, approve other devices, or run
+PC commands.
 Turn off:
 
 - **Start applications** for a device that should only return to its own game;
@@ -182,8 +183,9 @@ Turn off:
   ignore that input.
 
 Turn on **Sleep, restart and shut down** for a device that may [turn this PC
-off](TIPS.md#turn-the-pc-off-from-a-device), and **Approve new devices** for one
-that may [let others in](#approve-from-another-device).
+off](TIPS.md#turn-the-pc-off-from-a-device), **Approve new devices** for one that
+may [let others in](#approve-from-another-device), and **Run PC commands** for one
+that may [run the commands you named](TIPS.md#run-commands-on-the-pc-from-a-device).
 
 Each switch is saved at once and applies to a running stream. The device shows
 "Another device is using this PC" or "This device may not start applications on
