@@ -26,6 +26,14 @@ use tokio::sync::{Notify, broadcast};
 use tokio::time::Instant;
 use x509_parser::prelude::*;
 
+mod approval;
+mod invitation;
+
+pub(crate) use approval::NotApproved;
+#[cfg(test)]
+pub(crate) use invitation::tests::proof as invitation_proof;
+pub(crate) use invitation::{LIFETIME as INVITATION_LIFETIME, Secret as InvitationSecret};
+
 use crate::session::SessionScope;
 use crate::session::error::SessionError;
 use crate::session::manager::SessionManager;
@@ -83,8 +91,14 @@ pub(crate) struct PendingClient {
 	pub(crate) received_at: SystemTime,
 	pub(crate) approval_deadline: Instant,
 
+	/// What the client calls itself, if it says so.
+	pub(crate) name: Option<String>,
+
 	/// Name the operator gave the client while approving it.
 	pub(crate) label: Option<String>,
+
+	/// The paired client that let it in, instead of the operator.
+	pub(crate) approver: Option<String>,
 
 	/// Cryptographic key.
 	pub(crate) key: Option<[u8; 16]>,
@@ -102,6 +116,7 @@ pub(crate) struct PendingClient {
 /// A pending pairing request as presented to the operator.
 pub(crate) struct PendingApproval {
 	pub(crate) client_id: String,
+	pub(crate) name: Option<String>,
 	pub(crate) approval: String,
 	pub(crate) requester: IpAddr,
 	pub(crate) fingerprint: Option<String>,
@@ -115,6 +130,7 @@ impl PendingApproval {
 	fn of(client: &PendingClient) -> Self {
 		Self {
 			client_id: client.id.clone(),
+			name: client.name.clone(),
 			approval: client.approval.clone(),
 			requester: client.requester,
 			fingerprint: cert_pem_fingerprint(&client.pem),
@@ -221,6 +237,9 @@ pub struct ClientManager {
 	operator_ui: Arc<AtomicBool>,
 	/// Where the operator approves pairing: the web interface's pairing page.
 	operator_page: Arc<Mutex<Option<String>>>,
+	invitations: Arc<invitation::Invitations>,
+	/// Entered by paired clients, not by the operator.
+	wrong_pins: Arc<approval::WrongPins>,
 }
 
 impl ClientManager {
@@ -246,6 +265,8 @@ impl ClientManager {
 			last_seen: Default::default(),
 			operator_ui: Default::default(),
 			operator_page: Default::default(),
+			invitations: Default::default(),
+			wrong_pins: Default::default(),
 		}
 	}
 
@@ -272,6 +293,8 @@ impl ClientManager {
 			last_seen: Default::default(),
 			operator_ui: Default::default(),
 			operator_page: Default::default(),
+			invitations: Default::default(),
+			wrong_pins: Default::default(),
 		})
 	}
 
@@ -588,6 +611,25 @@ impl ClientManager {
 		false
 	}
 
+	/// A secret for a pairing link, instead of the one that waits.
+	pub(crate) fn invite(&self) -> Result<InvitationSecret, PairingError> {
+		self.invitations.create(Instant::now())
+	}
+
+	pub(crate) fn withdraw_invitation(&self) {
+		self.invitations.cancel();
+	}
+
+	/// The PIN of the pairing link that the client with `salt` proves to have.
+	pub(crate) fn redeem_invitation(&self, salt: &[u8], proof: &str) -> Option<String> {
+		self.invitations.redeem(salt, proof, Instant::now())
+	}
+
+	/// SHA-256 of this host's certificate, which a pairing link names.
+	pub(crate) fn host_fingerprint(&self) -> Option<String> {
+		cert_pem_fingerprint(&self.server_cert_pem)
+	}
+
 	/// The operator rejects the pending request identified by `approval`.
 	/// Its waiter answers the client with an error; a request that replaced
 	/// it under the same client ID is unaffected.
@@ -611,6 +653,17 @@ impl ClientManager {
 		approval: &str,
 		label: Option<String>,
 	) -> Result<(), PairingError> {
+		self.register_approval(id, pin, approval, label, None)
+	}
+
+	fn register_approval(
+		&self,
+		id: &str,
+		pin: &str,
+		approval: &str,
+		label: Option<String>,
+		approver: Option<&str>,
+	) -> Result<(), PairingError> {
 		if pin.is_empty() || pin.len() > 16 || !pin.bytes().all(|b| b.is_ascii_digit()) {
 			return Err(PairingError::InvalidPin);
 		}
@@ -625,7 +678,8 @@ impl ClientManager {
 		}
 		let key = create_key(&client.salt, pin).map_err(PairingError::crypto("cannot derive the client's key"))?;
 		client.key = Some(key);
-		client.label = label;
+		client.label = label.or_else(|| client.name.clone());
+		client.approver = approver.map(str::to_owned);
 		client.pin_notify.notify_one();
 		self.emit(PairingEvent::Approved {
 			client_id: client.id.clone(),
@@ -725,8 +779,13 @@ impl ClientManager {
 		verify_pairing_secret(client, client_secret)
 			.map_err(PairingError::crypto("the client's pairing secret is wrong"))?;
 		let fingerprint = cert_pem_fingerprint(&client.pem).ok_or(PairingError::Malformed)?;
+		let permissions = client
+			.approver
+			.as_deref()
+			.map(|approver| self.handed_on(approver))
+			.transpose()?;
 		self.state
-			.pair_with_label(client.id.clone(), fingerprint, client.label.clone())?;
+			.pair_with(client.id.clone(), fingerprint, client.label.clone(), permissions)?;
 		Ok(())
 	}
 }
@@ -881,7 +940,9 @@ mod pairing_lifecycle_tests {
 			requester: "192.0.2.1".parse().unwrap(),
 			received_at: SystemTime::now(),
 			approval_deadline: Instant::now() + Duration::from_secs(seconds),
+			name: None,
 			label: None,
+			approver: None,
 			deadline: Instant::now() + Duration::from_secs(seconds),
 			key: None,
 			server_secret: None,

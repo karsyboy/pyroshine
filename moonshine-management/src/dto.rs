@@ -388,6 +388,9 @@ pub struct PendingPairing {
 	/// Client ID sent by Moonlight. Many clients send the same ID, so it does
 	/// not identify a device; the certificate fingerprint does.
 	pub client_id: String,
+	/// What the client calls itself, which proves nothing. Moonlight sends none.
+	#[serde(default)]
+	pub name: Option<String>,
 	pub request: String,
 	pub requester: String,
 	/// SHA-256 of the client certificate (hex).
@@ -397,6 +400,15 @@ pub struct PendingPairing {
 	pub approval_expires_in_ms: u64,
 	/// A PIN was accepted; the client is completing the protocol.
 	pub approved: bool,
+}
+
+/// A link that lets one client pair without a PIN, until it is used or expires.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingLink {
+	pub link: String,
+	/// The address that the link names.
+	pub address: String,
+	pub expires_in_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -456,6 +468,8 @@ pub struct ClientPermissions {
 	pub microphone: bool,
 	/// Make the host sleep, hibernate, restart or shut down.
 	pub power: bool,
+	/// Let new clients pair, with the PIN they show.
+	pub approve_devices: bool,
 }
 
 impl ClientPermissions {
@@ -467,6 +481,7 @@ impl ClientPermissions {
 		controllers: true,
 		microphone: true,
 		power: true,
+		approve_devices: true,
 	};
 	pub const NONE: Self = Self {
 		launch: false,
@@ -476,14 +491,17 @@ impl ClientPermissions {
 		controllers: false,
 		microphone: false,
 		power: false,
+		approve_devices: false,
 	};
 }
 
 impl Default for ClientPermissions {
-	/// Everything but turning the host off, which nobody may be there to undo.
+	/// Not turning the host off, which nobody may be there to undo, nor letting
+	/// others in.
 	fn default() -> Self {
 		Self {
 			power: false,
+			approve_devices: false,
 			..Self::ALL
 		}
 	}

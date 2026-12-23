@@ -15,6 +15,7 @@ import type {
   LibrarySnapshot,
   StreamToken,
   Overview,
+  PairingLink,
   PairingResolution,
   PairingSnapshot,
   SaveOutcome,
@@ -73,6 +74,8 @@ export interface Backend {
   restart(): Promise<void>;
   approvePairing(clientId: string, request: string, pin: string, label: string): Promise<void>;
   rejectPairing(clientId: string, request: string): Promise<void>;
+  createPairingLink(): Promise<PairingLink>;
+  withdrawPairingLink(): Promise<void>;
   renameClient(fingerprint: string, label: string): Promise<void>;
   setClientPermissions(fingerprint: string, permissions: ClientPermissions): Promise<void>;
   revokeClient(fingerprint: string): Promise<void>;

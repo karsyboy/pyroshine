@@ -100,7 +100,7 @@ impl Webserver {
 
 	async fn answer_native(&self, request: Request<hyper::body::Incoming>, caller: &Caller) -> Answer {
 		// A session may not end or change while its client's trust is revoked.
-		let _authorization = if request.method() == Method::GET {
+		let authorization = if request.method() == Method::GET {
 			None
 		} else {
 			Some(self.client_manager.authorization_gate.read().await)
@@ -130,6 +130,14 @@ impl Webserver {
 		};
 		if let (&Method::POST, Some(action)) = (&method, route.strip_prefix("power/")) {
 			return self.power_action(client, permissions, action, &body).await;
+		}
+		if let (&Method::GET | &Method::POST, Some(action)) = (&method, route.strip_prefix("pairing/")) {
+			if (action == "requests") != (method == Method::GET) {
+				return Err(Refusal::not_offered());
+			}
+			// Waits for the new client, which must not hold a revocation up.
+			drop(authorization);
+			return self.device_approval(client, permissions, action, &body).await;
 		}
 		no_arguments(&body)?;
 		match (method, route.as_str()) {
@@ -229,6 +237,9 @@ impl Webserver {
 		.map(String::from)
 		.to_vec();
 		features.extend(self.power_features().await);
+		if self.webserver_config.enable_pairing {
+			features.push("pairing.approve".into());
+		}
 		json!({
 			"api_version": VERSION,
 			"host": {
@@ -248,6 +259,7 @@ impl Webserver {
 				// Two grants there.
 				"restart_shutdown": permissions.power,
 				"sleep": permissions.power,
+				"pairing_approve": permissions.approve_devices,
 			},
 		})
 	}

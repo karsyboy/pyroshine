@@ -13,10 +13,10 @@ use crate::session::application::ApplicationConfig;
 
 const PEER: &str = "192.168.1.50:50000";
 
-struct Answer {
-	status: u16,
+pub(super) struct Answer {
+	pub(super) status: u16,
 	head: String,
-	body: Value,
+	pub(super) body: Value,
 }
 
 impl Fixture {
@@ -28,7 +28,14 @@ impl Fixture {
 	}
 
 	/// A request as the paired client `client`; `headers` each end in CRLF.
-	async fn native(&self, client: Option<&str>, method: &str, route: &str, headers: &str, body: &str) -> Answer {
+	pub(super) async fn native(
+		&self,
+		client: Option<&str>,
+		method: &str,
+		route: &str,
+		headers: &str,
+		body: &str,
+	) -> Answer {
 		let caller = Caller {
 			fingerprint: client.map(str::to_owned),
 			..caller(PEER.parse::<SocketAddr>().unwrap(), None, true)
@@ -46,7 +53,7 @@ impl Fixture {
 		}
 	}
 
-	async fn get(&self, client: &str, route: &str) -> Value {
+	pub(super) async fn get(&self, client: &str, route: &str) -> Value {
 		let answer = self.native(Some(client), "GET", route, "", "").await;
 		assert_eq!(answer.status, 200, "{route}: {}", answer.body);
 		answer.body
@@ -130,6 +137,7 @@ async fn capabilities_name_this_host_and_the_clients_permissions() {
 	assert_eq!(capabilities["host"]["unique_id"], host.server.unique_id.as_str());
 	let all = json!({
 		"list": true, "view": true, "launch": true, "host_control": true, "restart_shutdown": false, "sleep": false,
+		"pairing_approve": false,
 	});
 	assert_eq!(capabilities["permissions"], all);
 	let restricted = host.get("restricted", "capabilities").await;

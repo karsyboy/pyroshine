@@ -159,6 +159,7 @@ struct Harness {
 
 fn request(id: &str, token: &str) -> PendingPairing {
 	PendingPairing {
+		name: None,
 		client_id: id.into(),
 		request: token.into(),
 		requester: "192.0.2.7".into(),

@@ -9,12 +9,14 @@
 //! Tokio runtime (the D-Bus adapter hands them over; the web server already
 //! runs there).
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
 use crate::session::ids::SessionEpoch;
 use crate::state::StateError;
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
 	ClientPermissions, ClientsSnapshot, ConfigDocument, ConfigSaved, ConfigSchema, HealthReport, LibrarySnapshot,
-	PairingSnapshot, SaveOutcome, ServerEvent, ServerInfo, SessionSnapshot, StreamStats, ValidationReport,
+	PairingLink, PairingSnapshot, SaveOutcome, ServerEvent, ServerInfo, SessionSnapshot, StreamStats, ValidationReport,
 };
 
 use super::Management;
@@ -138,6 +140,45 @@ impl Management {
 			.map_err(|error| ManagementError::Failed(format!("The PIN could not be applied: {error}.")))?;
 		tracing::info!(actor, requester = %pending.requester, "Pairing PIN entered through the management interface");
 		Ok(())
+	}
+
+	/// A link with which one client pairs without a PIN. It replaces an earlier one.
+	pub(crate) fn op_create_pairing_link(&self, actor: &str) -> Result<PairingLink, ManagementError> {
+		if !self.pairing_enabled {
+			return Err(ManagementError::Conflict("Pairing is turned off.".into()));
+		}
+		let failed = |reason: &str| ManagementError::Failed(format!("The pairing link could not be made: {reason}."));
+		let address =
+			reachable_address(&self.running_config.address).ok_or_else(|| failed("this PC has no network address"))?;
+		let host_id = self.clients.persistent_state().get_uuid();
+		let host_id = host_id.map_err(|error| failed(&error.to_string()))?;
+		let certificate = self.clients.host_fingerprint();
+		let certificate = certificate.ok_or_else(|| failed("this PC's certificate cannot be read"))?;
+		let secret = self.clients.invite().map_err(|error| failed(&error.to_string()))?;
+		// Rubylight's scheme, which Nightjar opens.
+		let query = url::form_urlencoded::Serializer::new(String::new())
+			.append_pair("v", "1")
+			.append_pair("host", &address.to_string())
+			.append_pair("port", &self.running_config.webserver.port.to_string())
+			.append_pair("otp", &secret.pin)
+			.append_pair("pass", &secret.passphrase)
+			.append_pair("id", &host_id)
+			.append_pair("fp", &certificate)
+			.append_pair("name", &self.running_config.name)
+			.finish()
+			// Nightjar takes a plus literally.
+			.replace('+', "%20");
+		let link = format!("rubylight://pair?{query}");
+		tracing::info!(actor, "Pairing link made");
+		Ok(PairingLink {
+			link,
+			address: address.to_string(),
+			expires_in_ms: crate::clients::INVITATION_LIFETIME.as_millis() as u64,
+		})
+	}
+
+	pub(crate) fn op_withdraw_pairing_link(&self) {
+		self.clients.withdraw_invitation();
 	}
 
 	pub(crate) fn op_reject_pairing(&self, client_id: &str, request: &str, actor: &str) -> Result<(), ManagementError> {
@@ -372,6 +413,46 @@ impl super::Management {
 	}
 }
 
+/// Where clients on the network reach this PC: the address it listens on, that of
+/// its way out, or that in a network without one.
+fn reachable_address(listen: &str) -> Option<IpAddr> {
+	if let Ok(address) = listen.parse::<IpAddr>()
+		&& !address.is_unspecified()
+	{
+		return Some(address);
+	}
+	// Documentation addresses, which only the default route covers.
+	let outside = [
+		IpAddr::from([192, 0, 2, 1]),
+		Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into(),
+	];
+	let routes = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+	outside.into_iter().chain(connected_networks(&routes)).find_map(|peer| {
+		let any = match peer {
+			IpAddr::V4(_) => IpAddr::from(Ipv4Addr::UNSPECIFIED),
+			IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+		};
+		// Sends nothing: the system only picks the interface.
+		let socket = std::net::UdpSocket::bind((any, 0)).ok()?;
+		socket.connect((peer, 9)).ok()?;
+		Some(socket.local_addr().ok()?.ip())
+	})
+}
+
+/// An address in each network of `/proc/net/route` that needs no gateway.
+fn connected_networks(routes: &str) -> Vec<IpAddr> {
+	let address = |hex: &str| u32::from_str_radix(hex, 16).ok().map(u32::from_be);
+	routes
+		.lines()
+		.skip(1)
+		.filter_map(|line| {
+			let mut fields = line.split_whitespace().skip(1);
+			let (network, gateway) = (address(fields.next()?)?, address(fields.next()?)?);
+			(gateway == 0 && network != 0).then(|| Ipv4Addr::from(network | 1).into())
+		})
+		.collect()
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -392,5 +473,17 @@ mod tests {
 		assert!(bounded("", "client ID", 8).is_err());
 		assert!(bounded("123456789", "client ID", 8).is_err());
 		assert_eq!(bounded("abc", "client ID", 8).unwrap(), "abc");
+	}
+
+	#[test]
+	fn networks_without_a_gateway_are_found() {
+		let routes = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n\
+			eth0\t00000000\t0132A8C0\t0003\t0\t0\t100\t00000000\n\
+			eth0\t0032A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\n";
+		assert_eq!(
+			super::connected_networks(routes),
+			[std::net::IpAddr::from([192, 168, 50, 1])]
+		);
+		assert_eq!(super::reachable_address("10.0.0.7"), Some([10, 0, 0, 7].into()));
 	}
 }

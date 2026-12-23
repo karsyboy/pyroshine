@@ -116,6 +116,29 @@ Pairing worked when **Client paired** appears, the device is listed under
 A PIN belongs to one request. When the client sends a new request, enter its
 new PIN. A failed or expired pairing needs a fresh request from the client.
 
+### Pair without a PIN
+
+Nightjar can pair from a code that this PC shows:
+
+1. Open **Clients** and select **Show code**.
+2. On a phone or tablet, open **Add PC → Scan QR code** in Nightjar and scan it.
+   On a computer, select **Copy link** here and paste it in **Add PC**.
+
+The code works once, for three minutes. Whoever has it can pair, so do not post
+it anywhere. Moonlight needs the PIN.
+
+### Approve from another device
+
+A paired device can let a new one in, for example a TV far from this PC:
+
+1. Under **Clients → Permissions**, turn on **Approve new devices** for the
+   device you trust with it.
+2. Start pairing on the new device. Nightjar on the trusted device shows that it
+   wants to pair.
+3. Select that, check the address and enter the PIN that the new device shows.
+
+The new device gets no more permissions than the one that let it in.
+
 ### Pair from a terminal
 
 Use this when you cannot reach the web interface, or prefer a terminal.
@@ -149,7 +172,7 @@ it. Other clients and their sessions are not affected. Pairing times are shown
 for newer pairings; last-connection times cover the current server run.
 
 **Permissions** decides what one client may do. A new client may do everything
-except make this PC sleep, restart or shut down.
+except make this PC sleep, restart or shut down, or approve other devices.
 Turn off:
 
 - **Start applications** for a device that should only return to its own game;
@@ -159,7 +182,8 @@ Turn off:
   ignore that input.
 
 Turn on **Sleep, restart and shut down** for a device that may [turn this PC
-off](TIPS.md#turn-the-pc-off-from-a-device).
+off](TIPS.md#turn-the-pc-off-from-a-device), and **Approve new devices** for one
+that may [let others in](#approve-from-another-device).
 
 Each switch is saved at once and applies to a running stream. The device shows
 "Another device is using this PC" or "This device may not start applications on

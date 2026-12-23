@@ -29,6 +29,8 @@ pub(crate) use bandwidth::{routed_interface, routed_link_mbps};
 #[cfg(test)]
 mod bandwidth_tests;
 #[cfg(test)]
+mod device_approval_tests;
+#[cfg(test)]
 mod native_api_tests;
 mod pairing;
 #[cfg(test)]
@@ -37,7 +39,8 @@ mod security_tests;
 mod applications;
 mod authorization;
 mod config;
-pub(crate) mod native_api;
+pub(crate) mod device_approval;
+mod native_api;
 mod parameters;
 mod power;
 mod replacement;
