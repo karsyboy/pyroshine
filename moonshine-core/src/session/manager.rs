@@ -39,7 +39,9 @@ use crate::session::authorization::StreamAuthorization;
 use crate::session::compositor::CompositorConfig;
 use crate::session::failure::{Problem, SessionFailure};
 use crate::session::keys::RtspKeyError;
-use crate::session::status::{ClientPresence, LifecycleStatus, ManagerStatus, TeardownFailure};
+use crate::session::status::{
+	ClientPresence, LifecycleStatus, ManagerStatus, SessionPhase, TeardownFailure, derive_phase,
+};
 use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::control::ControlStreamConfig;
@@ -50,6 +52,7 @@ mod away;
 mod backend;
 mod bitrate;
 mod browser;
+mod client_view;
 mod desktop;
 mod launch;
 mod reconnect;
@@ -63,6 +66,7 @@ mod transition;
 use self::away::spawn_away_deadline;
 pub(crate) use self::backend::{ResumePlan, SessionBackend, StartRequest};
 pub(crate) use self::bitrate::LiveBitrateRefusal;
+pub(crate) use self::client_view::{ClientSession, SessionOwner};
 use self::desktop::spawn_desktop_deadlines;
 pub(crate) use self::session_core::SessionCore;
 pub(crate) use self::state::SessionView;
@@ -200,6 +204,8 @@ pub struct SessionManager {
 	problems_tx: broadcast::Sender<Problem>,
 	/// The keymap follows the client's keyboard.
 	client_keyboard: bool,
+	/// How long a session waits for its client before it counts as away.
+	client_patience: Duration,
 }
 
 impl SessionManager {
@@ -232,6 +238,7 @@ impl SessionManager {
 			presence_tx,
 			problems_tx: broadcast::channel(32).0,
 			client_keyboard,
+			client_patience: attach,
 		})
 	}
 
@@ -444,6 +451,25 @@ impl SessionManager {
 		scope: &SessionScope,
 	) -> Result<bool, SessionError> {
 		self.core.stop_session_if_application(expected_id, scope).await
+	}
+
+	/// The public phase, and the live session as `client` may see it.
+	pub(crate) async fn client_session(&self, client: &str) -> (SessionPhase, Option<ClientSession>) {
+		let session = self.core.client_session(client).await;
+		let status = self.core.subscribe_status().borrow().clone();
+		let presence = *self.presence_tx.borrow();
+		let phase = derive_phase(&status, &presence, std::time::Instant::now(), self.client_patience);
+		(phase, session)
+	}
+
+	/// End the stream of `client`, which owns the session, and keep the session.
+	pub(crate) async fn dismiss_client(&self, client: &str) -> Result<(), SessionError> {
+		let mut presence = self.presence_tx.subscribe();
+		self.core.dismiss_client(client).await?;
+		// The control stream lets it go; whoever reads the session next should see
+		// that.
+		let _ = tokio::time::timeout(Duration::from_secs(1), presence.wait_for(|presence| !presence.attached)).await;
+		Ok(())
 	}
 
 	/// Whether a client limited to `scope` may act on the live session, if any.

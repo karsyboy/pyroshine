@@ -1,0 +1,534 @@
+//! Rubylight's native API (`/api/native/v1`), as far as Pyroshine serves it:
+//! what this host offers a paired client, its games, and the running session.
+//!
+//! Nightjar reads the capabilities, the library and the session together and
+//! treats them as one answer, so none of the three may be served without the
+//! others. It takes a library it cannot read for a PC without games, and matches
+//! games to `/applist` by their Moonlight ID: that list has no UUIDs, because
+//! Nightjar would then look for a game's saved settings under the UUID only.
+//!
+//! Everything here is for the certificate of a paired client; the
+//! `uniqueid` and `uuid` it adds to every query are ignored. Refusals carry the
+//! real HTTP status, unlike GameStream's (`responses`).
+
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Bytes;
+use hyper::header::{self, HeaderValue};
+use hyper::{Method, Request, Response, StatusCode};
+use moonshine_management::dto::ClientPermissions;
+use serde_json::{Value, json};
+
+use super::responses::json_response;
+use super::{Caller, Webserver};
+use crate::app_scanner::{CatalogEntry, CatalogSnapshot, Origin, ScannerKind, app_uuid};
+use crate::sandbox::FreezeError;
+use crate::session::error::SessionError;
+use crate::session::manager::{ClientSession, SessionOwner};
+use crate::session::pause::GamePause;
+use crate::session::status::SessionPhase;
+
+pub(super) const PREFIX: &str = "/api/native/v1/";
+/// `NativeApiVersion` in `/serverinfo`.
+pub(crate) const VERSION: u32 = 1;
+
+/// No request needs more.
+const MAX_BODY: usize = 16 * 1024;
+
+#[derive(Debug)]
+struct Refusal {
+	status: StatusCode,
+	/// What clients branch on.
+	code: &'static str,
+	/// What they show.
+	message: String,
+}
+
+impl Refusal {
+	fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+		Self {
+			status,
+			code,
+			message: message.into(),
+		}
+	}
+
+	fn no_session() -> Self {
+		Self::new(StatusCode::CONFLICT, "no_session", "Nothing is running on this PC.")
+	}
+
+	fn not_owner() -> Self {
+		Self::new(
+			StatusCode::CONFLICT,
+			"not_session_owner",
+			"Another device is using this PC.",
+		)
+	}
+
+	fn response(self) -> Response<Full<Bytes>> {
+		let error = json!({
+			"code": self.code,
+			"message": self.message,
+			"setting": null,
+			"retry_after_ms": null,
+		});
+		json_response(self.status, &json!({ "error": error }))
+	}
+}
+
+type Answer = Result<Response<Full<Bytes>>, Refusal>;
+
+impl Webserver {
+	/// A request under [`PREFIX`].
+	pub(super) async fn native_api(
+		&self,
+		request: Request<hyper::body::Incoming>,
+		caller: &Caller,
+	) -> Response<Full<Bytes>> {
+		self.answer_native(request, caller)
+			.await
+			.unwrap_or_else(Refusal::response)
+	}
+
+	async fn answer_native(&self, request: Request<hyper::body::Incoming>, caller: &Caller) -> Answer {
+		// A session may not end or change while its client's trust is revoked.
+		let _authorization = if request.method() == Method::GET {
+			None
+		} else {
+			Some(self.client_manager.authorization_gate.read().await)
+		};
+		if self
+			.verify_paired_client(&caller.fingerprint, caller.address.ip())
+			.is_some()
+		{
+			return Err(Refusal::new(
+				StatusCode::FORBIDDEN,
+				"not_paired",
+				"This device is not paired with this PC.",
+			));
+		}
+		let client = caller.fingerprint.as_deref().unwrap_or_default();
+		let permissions = self.client_manager.permissions(client);
+		let route = request.uri().path().strip_prefix(PREFIX).unwrap_or_default().to_owned();
+		let known = request
+			.headers()
+			.get(header::IF_NONE_MATCH)
+			.and_then(|tag| tag.to_str().ok())
+			.map(str::to_owned);
+		let method = request.method().clone();
+		if method == Method::POST {
+			no_arguments(request).await?;
+		}
+		match (method, route.as_str()) {
+			(Method::GET, "capabilities") => Ok(json_response(StatusCode::OK, &self.capabilities(permissions))),
+			(Method::GET, "library") => self.native_library(client, known.as_deref()).await,
+			(Method::GET, "session") => self.native_session(client, permissions).await,
+			(Method::POST, "session/disconnect") => self.end_stream(client, permissions).await,
+			// Promises that the game keeps running. Game Mode's lives in its session
+			// and never took this PC's screen or sound: only the stream has to end.
+			(Method::POST, "session/end") => {
+				let (_, session) = self.session_manager.client_session(client).await;
+				match session {
+					Some(session) if session.desktop && session.owner == SessionOwner::You => {
+						self.end_session(client, permissions).await
+					},
+					_ => self.end_stream(client, permissions).await,
+				}
+			},
+			(Method::POST, "session/close-game") => self.end_session(client, permissions).await,
+			(Method::GET, "session/suspend") => {
+				let (_, session) = self.session_manager.client_session(client).await;
+				let session = session.filter(|session| may_act(session, permissions));
+				Ok(json_response(StatusCode::OK, &suspend_status(session.as_ref(), None)))
+			},
+			(Method::POST, "session/suspend" | "session/resume") => {
+				let (_, session) = self.session_manager.client_session(client).await;
+				if session.as_ref().is_some_and(|session| !may_act(session, permissions)) {
+					return Ok(json_response(StatusCode::OK, &suspend_status(None, Some("not_owner"))));
+				}
+				let refused = match session.as_ref().and_then(|session| session.pause.as_ref()) {
+					Some(pause) => pause_application(pause, route == "session/suspend").await,
+					// The status says why.
+					None => None,
+				};
+				Ok(json_response(
+					StatusCode::OK,
+					&suspend_status(session.as_ref(), refused),
+				))
+			},
+			_ => Err(Refusal::new(
+				StatusCode::NOT_FOUND,
+				"not_found",
+				"This PC does not offer that.",
+			)),
+		}
+	}
+
+	/// End the client's stream; its session, and the game, go on.
+	async fn end_stream(&self, client: &str, permissions: ClientPermissions) -> Answer {
+		match self.session_manager.dismiss_client(client).await {
+			Ok(()) => self.native_session(client, permissions).await,
+			Err(SessionError::NoSession) => Err(Refusal::no_session()),
+			Err(_) => Err(Refusal::not_owner()),
+		}
+	}
+
+	async fn end_session(&self, client: &str, permissions: ClientPermissions) -> Answer {
+		let scope = self.session_scope(Some(client));
+		match self.session_manager.stop_session_in_scope(&scope).await {
+			Ok(()) => self.native_session(client, permissions).await,
+			Err(SessionError::OtherOwner) => Err(Refusal::not_owner()),
+			Err(error) => {
+				tracing::warn!(%error, "A client could not end the session");
+				Err(Refusal::new(
+					StatusCode::INTERNAL_SERVER_ERROR,
+					"internal",
+					"The session did not end cleanly.",
+				))
+			},
+		}
+	}
+
+	fn capabilities(&self, permissions: ClientPermissions) -> Value {
+		json!({
+			"api_version": VERSION,
+			"host": {
+				"name": self.name,
+				"version": env!("CARGO_PKG_VERSION"),
+				"unique_id": self.unique_id,
+				"os": "linux",
+			},
+			"features": ["library", "session", "session.close_game", "session.quick_suspend"],
+			"permissions": {
+				// Every paired client may see the games and stream.
+				"list": true,
+				"view": true,
+				"launch": permissions.launch,
+				// Rubylight's grant to close a game somebody else plays.
+				"host_control": permissions.other_sessions,
+			},
+		})
+	}
+
+	async fn native_library(&self, client: &str, known: Option<&str>) -> Answer {
+		let (_, session) = self.session_manager.client_session(client).await;
+		let running = session.map(|session| session.application_id);
+		let catalog = self.library.catalog();
+		// Reads the time and size of every cover.
+		let library = tokio::task::spawn_blocking(move || library(&catalog, running))
+			.await
+			.map_err(|error| {
+				tracing::error!(%error, "Cannot list the games");
+				Refusal::new(
+					StatusCode::INTERNAL_SERVER_ERROR,
+					"internal",
+					"The games could not be listed.",
+				)
+			})?;
+		let tag = format!("\"{:016x}\"", hash(&library.to_string()));
+		let mut response = if known == Some(tag.as_str()) {
+			let mut response = Response::new(Full::default());
+			*response.status_mut() = StatusCode::NOT_MODIFIED;
+			response
+		} else {
+			json_response(StatusCode::OK, &library)
+		};
+		if let Ok(tag) = HeaderValue::from_str(&tag) {
+			response.headers_mut().insert(header::ETAG, tag);
+		}
+		Ok(response)
+	}
+
+	async fn native_session(&self, client: &str, permissions: ClientPermissions) -> Answer {
+		let (phase, session) = self.session_manager.client_session(client).await;
+		let view = session_view(phase, session.as_ref(), permissions);
+		Ok(json_response(StatusCode::OK, &view))
+	}
+}
+
+/// Every action here is an empty body or `{}`.
+async fn no_arguments(request: Request<hyper::body::Incoming>) -> Result<(), Refusal> {
+	let invalid = |message| Refusal::new(StatusCode::BAD_REQUEST, "invalid_request", message);
+	let body = Limited::new(request.into_body(), MAX_BODY)
+		.collect()
+		.await
+		.map_err(|_| invalid("The request is too large or incomplete."))?
+		.to_bytes();
+	if body.is_empty() {
+		return Ok(());
+	}
+	match serde_json::from_slice(&body) {
+		Ok(Value::Object(fields)) if fields.is_empty() => Ok(()),
+		_ => Err(invalid("The request has fields this PC does not know.")),
+	}
+}
+
+fn hash(value: &impl Hash) -> u64 {
+	let mut hasher = DefaultHasher::new();
+	value.hash(&mut hasher);
+	hasher.finish()
+}
+
+fn unix_ms(time: SystemTime) -> u64 {
+	time.duration_since(UNIX_EPOCH)
+		.map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+/// The games of `/applist`, with the same IDs and UUIDs. Reads files.
+fn library(catalog: &CatalogSnapshot, running: Option<i32>) -> Value {
+	let mut revision = DefaultHasher::new();
+	let mut listed = HashSet::new();
+	let games: Vec<Value> = catalog
+		.offered()
+		.map(|entry| {
+			let mut game = game(entry);
+			// Clients show two entries of one game as one; both can be started here.
+			if let Some(id) = game["game_id"].as_str()
+				&& !listed.insert(id.to_owned())
+			{
+				game["game_id"] = Value::Null;
+			}
+			game.to_string().hash(&mut revision);
+			// Not part of the revision: a start changes nothing about the games.
+			game["running"] = (running == Some(entry.id)).into();
+			game
+		})
+		.collect();
+	json!({ "revision": format!("{:016x}", revision.finish()), "games": games })
+}
+
+fn game(entry: &CatalogEntry) -> Value {
+	let store = store(entry);
+	json!({
+		"install_id": entry.uuid(),
+		"app_id": entry.id,
+		"title": entry.application.title,
+		// The same game on two hosts has the same one, so a client can merge them.
+		"game_id": store.as_ref().map(|(source, id, _)| format!("{source}:{id}")),
+		"store": store.as_ref().map(|(source, id, name)| json!({ "source": source, "id": id, "name": name })),
+		// Scanners list only what is installed.
+		"installed": (!entry.is_manual()).then_some(true),
+		"running": false,
+		"artwork": artwork(entry),
+	})
+}
+
+/// Where a game comes from: the launcher's name as Rubylight writes it, the
+/// game's ID there, and the launcher's name to show.
+fn store(entry: &CatalogEntry) -> Option<(&'static str, String, &'static str)> {
+	match &entry.origin {
+		Origin::Discovered {
+			kind: kind @ (ScannerKind::Steam | ScannerKind::Epic | ScannerKind::Lutris | ScannerKind::Heroic),
+			native_id,
+			..
+		} => Some((kind.id(), native_id.clone(), kind.short_label())),
+		// An entry that starts a Steam game is that game.
+		_ => crate::session::steam_game::steam_app_id(&entry.application.command).map(|id| {
+			(
+				ScannerKind::Steam.id(),
+				id.to_string(),
+				ScannerKind::Steam.short_label(),
+			)
+		}),
+	}
+}
+
+fn artwork(entry: &CatalogEntry) -> Value {
+	if entry.artwork.is_empty() {
+		return json!({ "version": "" });
+	}
+	// Covers are kept offline until this changes.
+	let files: Vec<_> = entry
+		.artwork
+		.iter()
+		.map(|path| {
+			let file = std::fs::metadata(path).ok();
+			(
+				path,
+				file.as_ref().map(std::fs::Metadata::len),
+				file.and_then(|file| file.modified().ok()),
+			)
+		})
+		.collect();
+	json!({
+		"cover": format!("/appasset?appid={}&AssetType=2&AssetIdx=0", entry.id),
+		"version": format!("{:016x}", hash(&files)),
+	})
+}
+
+/// Whether the client may take over, pause or end the session.
+fn may_act(session: &ClientSession, permissions: ClientPermissions) -> bool {
+	session.owner == SessionOwner::You || permissions.other_sessions
+}
+
+/// The session for a client.
+///
+/// A client that may take over another device's session is not told whose it is:
+/// Nightjar offers neither Resume nor Quit for a game it knows to be another
+/// device's. One that may not is told so, without the game.
+fn session_view(phase: SessionPhase, session: Option<&ClientSession>, permissions: ClientPermissions) -> Value {
+	let state = match phase {
+		SessionPhase::Idle => "idle",
+		SessionPhase::Starting | SessionPhase::Reconnecting => "launching",
+		SessionPhase::Streaming => "streaming",
+		SessionPhase::ClientDisconnected => "suspended",
+		SessionPhase::Stopping | SessionPhase::Error => "stopping",
+	};
+	let yours = session.is_some_and(|session| session.owner == SessionOwner::You);
+	let admitted = session.filter(|session| may_act(session, permissions));
+	let owner = match session {
+		_ if yours => "you",
+		_ if admitted.is_some() => "unknown",
+		None if state == "idle" => "none",
+		_ => "other_device",
+	};
+	let app = admitted.map(|session| {
+		json!({
+			"install_id": app_uuid(session.application_id),
+			"app_id": session.application_id,
+			"title": session.title,
+		})
+	});
+	let action = |id: &str, admitted: bool, refusal: Option<&str>| match (admitted, refusal) {
+		(false, _) => json!({ "id": id, "allowed": false, "reason": "not_session_owner" }),
+		(true, Some(reason)) => json!({ "id": id, "allowed": false, "reason": reason }),
+		(true, None) => json!({ "id": id, "allowed": true }),
+	};
+	let settled = matches!(state, "streaming" | "suspended");
+	let actions = if state == "idle" {
+		Vec::new()
+	} else {
+		vec![
+			action("resume", admitted.is_some(), (!settled).then_some("session_busy")),
+			action("disconnect", yours, (state != "streaming").then_some("not_streaming")),
+			action("end", yours, (!settled).then_some("session_busy")),
+			action("close_game", admitted.is_some(), None),
+		]
+	};
+	let mut view = json!({
+		"state": state,
+		"owner": owner,
+		"app": app,
+		"game_running": session.is_some(),
+		"actions": actions,
+	});
+	if let Some(session) = session.filter(|_| yours) {
+		view["since_unix_ms"] = unix_ms(session.started_at).into();
+		view["owns_game"] = true.into();
+	}
+	// Changes with everything above. JavaScript could not hold all 64 bits.
+	view["revision"] = (hash(&view.to_string()) >> 16).into();
+	view
+}
+
+/// Pause or resume; the reason if that failed.
+async fn pause_application(pause: &GamePause, wanted: bool) -> Option<&'static str> {
+	let done = if wanted {
+		pause.pause().await.map(|_| ())
+	} else {
+		pause.resume().await
+	};
+	done.err().map(|error| {
+		tracing::warn!(%error, wanted, "A client could not pause or resume the application");
+		match error {
+			FreezeError::Unavailable => "no_owned_process",
+			FreezeError::TimedOut | FreezeError::Io(_) => "io_or_os_error",
+		}
+	})
+}
+
+/// The application's pause; `refused` is why the client's request failed.
+fn suspend_status(session: Option<&ClientSession>, refused: Option<&'static str>) -> Value {
+	let pause = session.and_then(|session| session.pause.as_ref());
+	let paused = pause.and_then(|pause| pause.state());
+	let (state, reason) = match (session, pause) {
+		_ if refused.is_some() => ("refused", refused.unwrap_or_default()),
+		(None, _) => ("unavailable", "no_session"),
+		(_, None) => ("unavailable", "no_owned_process"),
+		_ if paused.is_some() => ("suspended", "none"),
+		_ => ("ready", "none"),
+	};
+	let message = match reason {
+		"none" => None,
+		"no_session" => Some("Nothing is running on this PC."),
+		"no_owned_process" => Some("This application cannot be paused."),
+		"not_owner" => Some("Another device is using this PC."),
+		_ => Some("The PC could not pause or resume the application."),
+	};
+	json!({
+		"state": state,
+		"reason": reason,
+		"message": message,
+		"app_title": session.map(|session| &session.title),
+		"suspended_count": paused.map_or(0, |paused| paused.processes),
+		"suspended_since_unix_ms": paused.map(|paused| unix_ms(paused.since)),
+		"suspended_by": null,
+	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::sync::Arc;
+
+	fn session(owner: SessionOwner) -> ClientSession {
+		ClientSession {
+			owner,
+			application_id: 7,
+			title: "Portal 2".into(),
+			started_at: UNIX_EPOCH + std::time::Duration::from_secs(5),
+			desktop: false,
+			pause: Some(Arc::new(GamePause::for_test())),
+		}
+	}
+
+	#[test]
+	fn the_state_follows_the_stream() {
+		let own = session(SessionOwner::You);
+		let view = |phase| session_view(phase, Some(&own), ClientPermissions::NONE);
+		let allowed = |view: &Value| -> Vec<String> {
+			let actions = view["actions"].as_array().unwrap().iter();
+			actions
+				.filter(|action| action["allowed"] == true)
+				.map(|action| action["id"].as_str().unwrap().to_owned())
+				.collect()
+		};
+		let streaming = view(SessionPhase::Streaming);
+		assert_eq!(streaming["state"], "streaming");
+		assert_eq!(streaming["since_unix_ms"], 5000);
+		assert_eq!(allowed(&streaming), ["resume", "disconnect", "end", "close_game"]);
+		let suspended = view(SessionPhase::ClientDisconnected);
+		assert_eq!(suspended["state"], "suspended");
+		assert_eq!(allowed(&suspended), ["resume", "end", "close_game"]);
+		assert_ne!(suspended["revision"], streaming["revision"]);
+		assert_eq!(view(SessionPhase::Streaming)["revision"], streaming["revision"]);
+		assert_eq!(allowed(&view(SessionPhase::Starting)), ["close_game"]);
+		// Its session is gone already.
+		let stopping = session_view(SessionPhase::Stopping, None, ClientPermissions::ALL);
+		assert_eq!(stopping["state"], "stopping");
+		assert!(allowed(&stopping).is_empty());
+	}
+
+	#[tokio::test]
+	async fn a_pause_is_reported_as_it_is() {
+		let session = session(SessionOwner::You);
+		let pause = session.pause.clone().unwrap();
+		assert_eq!(suspend_status(Some(&session), None)["state"], "ready");
+		assert_eq!(pause_application(&pause, true).await, None);
+		let status = suspend_status(Some(&session), None);
+		assert_eq!(
+			(&status["state"], &status["suspended_count"]),
+			(&json!("suspended"), &json!(3))
+		);
+		assert!(status["suspended_since_unix_ms"].is_u64());
+		assert_eq!(pause_application(&pause, false).await, None);
+		assert_eq!(suspend_status(Some(&session), None)["state"], "ready");
+		assert_eq!(suspend_status(None, None)["reason"], "no_session");
+		let refused = suspend_status(Some(&session), Some("io_or_os_error"));
+		assert_eq!(refused["state"], "refused");
+		assert!(refused["message"].is_string());
+	}
+}

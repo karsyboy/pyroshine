@@ -164,6 +164,11 @@ impl ControlPeers {
 		}
 	}
 
+	/// Retire the active peer because its client was told to go.
+	pub(super) fn dismiss(&mut self) -> Option<PeerId> {
+		self.active.take().map(|active| active.id)
+	}
+
 	/// Adopt a new launch/resume generation (new client and key). Returns the
 	/// previous generation's peers, which must be disconnected.
 	pub(super) fn begin_generation(&mut self, generation: AuthorizationGeneration) -> Vec<PeerId> {

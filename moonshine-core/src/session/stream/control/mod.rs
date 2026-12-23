@@ -74,6 +74,8 @@ pub(crate) struct ControlStreamContext {
 	/// Where active-peer ownership is reported for session status.
 	pub presence: Arc<watch::Sender<ClientPresence>>,
 	pub launch: LaunchProgress,
+	/// Pauses the application, if the session launched one.
+	pub pause: Option<Arc<GamePause>>,
 }
 
 impl ControlStreamContext {
@@ -84,12 +86,14 @@ impl ControlStreamContext {
 		authorization_rx: AuthorizationReceiver,
 		presence: Arc<watch::Sender<ClientPresence>>,
 		launch: LaunchProgress,
+		pause: Option<Arc<GamePause>>,
 	) -> Self {
 		Self {
 			keys_rx: ctx.keys.clone_rx().expect("session keys not initialized"),
 			authorization_rx,
 			presence,
 			launch,
+			pause,
 		}
 	}
 }
@@ -100,7 +104,6 @@ impl ControlStreamContext {
 pub(crate) struct ClientControls {
 	pub phase_lock: Option<calloop::channel::Sender<PhaseLockUpdate>>,
 	pub cursor: Option<CursorEndpoint>,
-	pub pause: Option<Arc<GamePause>>,
 	/// Pause the application this long after its client left.
 	pub pause_after_disconnect: Option<Duration>,
 }
@@ -176,7 +179,6 @@ impl ControlStream {
 			hdr_metadata,
 			phase_lock: self.controls.phase_lock,
 			cursor: self.controls.cursor,
-			pause: self.controls.pause,
 			pause_after_disconnect: self.controls.pause_after_disconnect,
 		};
 		tokio::spawn(async move {

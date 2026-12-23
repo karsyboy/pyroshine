@@ -4,7 +4,9 @@ use crate::session::SessionContext;
 use crate::session::SessionKeys;
 use crate::session::application_unit_name;
 use crate::session::failure::{SessionFailure, StopCauseSlot};
+use crate::session::pause::GamePause;
 use async_shutdown::ShutdownManager;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 use tokio::sync::watch;
 
@@ -92,6 +94,7 @@ impl<B: SessionBackend> SessionCore<B> {
 					steam_game: None,
 					streams: None,
 					application_unit: None,
+					pause: None,
 					start_latches: Vec::new(),
 					started_at: SystemTime::now(),
 					first_generation: None,
@@ -207,6 +210,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			// launches no application, so its teardown stops no unit.
 			if live.record.context.application.mode.is_game() {
 				live.record.application_unit = Some(application_unit_name());
+				live.record.pause = Some(Arc::new(GamePause::new(application_unit_name())));
 			}
 			// Before the application starts, so Steam's first log lines (an
 			// update right after start) are not mistaken for earlier history.

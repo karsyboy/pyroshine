@@ -112,6 +112,10 @@ struct ControlLoop {
 	stop: ShutdownManager<SessionShutdownReason>,
 }
 
+/// NVST_DISCONN_SERVER_TERMINATED_CLOSED: clients take it for a graceful end, and
+/// show no error.
+const TERMINATED_BY_HOST: u32 = 0x8003_0023;
+
 /// Why the control loop ends although the session did not stop.
 #[derive(Debug, thiserror::Error)]
 enum ControlEnded {
@@ -139,7 +143,6 @@ pub(super) struct ClientMedia {
 	pub hdr_metadata: watch::Receiver<HdrModeState>,
 	pub phase_lock: Option<calloop::channel::Sender<PhaseLockUpdate>>,
 	pub cursor: Option<CursorEndpoint>,
-	pub pause: Option<Arc<GamePause>>,
 	pub pause_after_disconnect: Option<Duration>,
 }
 
@@ -156,6 +159,7 @@ pub(super) async fn run_control_loop(
 		mut authorization_rx,
 		presence: presence_tx,
 		launch,
+		pause,
 	} = context;
 	let (generation, endpoint) = current_owner(&mut authorization_rx);
 	let mut launch_curtain = LaunchCurtain::new(launch);
@@ -183,9 +187,7 @@ pub(super) async fn run_control_loop(
 		phase_lock: media.phase_lock,
 		cursor: media.cursor,
 		client_pointer: None,
-		pause: media
-			.pause
-			.map(|game| PauseControl::new(game, media.pause_after_disconnect)),
+		pause: pause.map(|game| PauseControl::new(game, media.pause_after_disconnect)),
 		pointer_sequence: 0,
 		launch_curtain,
 		audio_triggered: false,
@@ -438,6 +440,9 @@ impl ControlLoop {
 		if generation == self.peers.generation() {
 			// The operator may have changed what the client may send.
 			self.input.set_permissions(permissions).await?;
+			if self.authorization_rx.borrow().dismissed() {
+				self.dismiss_client().await?;
+			}
 			return Ok(());
 		}
 		let had_owner = self.peers.active().is_some() || self.browser.is_some();
@@ -472,6 +477,25 @@ impl ControlLoop {
 			let _ = self.host.flush().await;
 		}
 		Ok(())
+	}
+
+	/// End the client's stream as if it had disconnected.
+	async fn dismiss_client(&mut self) -> Result<(), ControlEnded> {
+		if self.peers.active().is_none() {
+			return Ok(());
+		}
+		// Else the client takes it for a lost connection and comes back.
+		self.send_to_client(&build_termination_payload(TERMINATED_BY_HOST), "termination");
+		let _ = self.host.flush().await;
+		let Some(peer_id) = self.peers.dismiss() else {
+			return Ok(());
+		};
+		tracing::info!(%peer_id, "The client ended its stream from outside of it; the session goes on");
+		if let Some(peer) = self.host.peer_mut(peer_id) {
+			peer.disconnect(0);
+		}
+		let _ = self.host.flush().await;
+		self.detach_client().await
 	}
 
 	/// Drop everything the client asked for or is still to be sent.
@@ -892,9 +916,7 @@ impl ControlLoop {
 				.endpoint
 				.send_event(BrowserEvent::Ended("The session ended.".to_string()));
 		}
-		// NVST_DISCONN_SERVER_TERMINATED_CLOSED (0x80030023) is recognized by the
-		// client as a graceful shutdown so it does not display an error.
-		self.send_to_client(&build_termination_payload(0x80030023), "termination");
+		self.send_to_client(&build_termination_payload(TERMINATED_BY_HOST), "termination");
 		let _ = self.host.flush().await;
 		// Explicitly drop the ENet host before the delay shutdown token
 		// to ensure the socket is released before wait_shutdown_complete

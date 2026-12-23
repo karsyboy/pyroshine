@@ -8,11 +8,13 @@ use crate::session::error::StreamError;
 use crate::session::failure::{SessionFailure, StopCauseSlot};
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::StartLatch;
+use crate::session::pause::GamePause;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::control::LaunchProgress;
 use crate::session::stream::video::VideoStreamContext;
 use async_shutdown::ShutdownManager;
 use std::future::Future;
+use std::sync::Arc;
 use tokio::sync::watch;
 
 use super::SessionShutdownReason;
@@ -30,6 +32,8 @@ pub(crate) struct StartRequest {
 	pub generation: AuthorizationGeneration,
 	pub authorization_rx: AuthorizationReceiver,
 	pub launch: LaunchProgress,
+	/// `None` when the session launches no application.
+	pub pause: Option<Arc<GamePause>>,
 	pub stop: ShutdownManager<SessionShutdownReason>,
 }
 

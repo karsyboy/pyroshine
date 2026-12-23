@@ -12,6 +12,7 @@ use crate::session::ids::SessionEpoch;
 use crate::session::ids::TransitionId;
 use crate::session::keys::KeyLedger;
 use crate::session::lifecycle::StartLatch;
+use crate::session::pause::GamePause;
 use crate::session::status::{LifecycleStatus, LiveStatus, ManagerStatus, StopRecord};
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::video::VideoStreamContext;
@@ -70,6 +71,8 @@ pub(super) struct SessionRecord {
 	/// Application unit this session may own. Recorded before the launch is
 	/// attempted so teardown stops it even when the launch was cancelled.
 	pub(super) application_unit: Option<&'static str>,
+	/// Pauses that application, for its client's stream and the HTTP API alike.
+	pub(super) pause: Option<Arc<GamePause>>,
 	/// Start latches of the live stream workers.
 	pub(super) start_latches: Vec<StartLatch>,
 	/// When the launch was accepted, for status reporting.

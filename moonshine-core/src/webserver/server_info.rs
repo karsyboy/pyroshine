@@ -9,6 +9,7 @@ use hyper::{Response, body::Bytes};
 use network_interface::NetworkInterfaceConfig;
 use std::net::IpAddr;
 
+use super::native_api;
 use super::responses::escape_xml;
 use super::{Webserver, bandwidth};
 
@@ -59,6 +60,8 @@ impl Webserver {
 		info.add("SupportedDisplayMode", "");
 		info.add("PairStatus", u8::from(paired));
 		info.add("currentgame", session.as_ref().map_or(0, |s| s.application_id));
+		// 0: served, but not to a client that is not paired yet.
+		info.add("NativeApiVersion", if paired { native_api::VERSION } else { 0 });
 		info.add(
 			"state",
 			if session.is_some() {

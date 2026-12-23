@@ -193,6 +193,7 @@ them as follows:
 | `<HostPlatform>linux` in `/serverinfo` | Nightjar names keys as Linux does and offers its Linux shortcuts |
 | `<ControllerPreparation>1` in `/serverinfo` | Nightjar lists its controllers in a launch (`rlControllers`), whose pads are [made before the application starts](#controllers-at-the-launch) |
 | `<GamepadOverrideVersion>1` in `/serverinfo` | Nightjar names the pad picked for a game (`rlGamepad` in a launch or resume) |
+| `<NativeApiVersion>1` in `/serverinfo` for a paired client over HTTPS, else `0` | Nightjar reads the games and the session from the [native API](#native-api) |
 | Box art | `/appasset` answers 404 for an application without artwork or an unknown application, which Nightjar reads as "no cover" and fills from its own sources. A malformed request answers 400 |
 
 Record-framed PyroWave frames too large for uniform FEC keep parity on their
@@ -225,6 +226,40 @@ The request ends with the client: the next one sees the pointer in the video
 until it asks. Browser streams and Desktop Mode always have it in the video;
 Desktop Mode does not list the messages. A client without the pointer permission
 still gets the pointer's state.
+
+### Native API
+
+`https://<host>:47984/api/native/v1/`, for the certificate of a paired client
+(`webserver/native_api.rs`). Answers are JSON with real HTTP statuses; a refusal is
+`{"error": {"code", "message", "setting", "retry_after_ms"}}`.
+
+| Route | Answer |
+| --- | --- |
+| `GET capabilities` | This host, the features below and the client's permissions |
+| `GET library` | The games of `/applist`, with an `ETag` |
+| `GET session` | The session's state, its game, and what this client may do |
+| `POST session/disconnect` | Ends this client's stream. The session goes on; only a resume lets a client stream again. |
+| `POST session/end` | "The game keeps running": the same in Game Mode, whose game lives in the session. In Desktop Mode it ends the session, and the desktop's applications go on. |
+| `POST session/close-game` | Ends the session and its game, like `/cancel` |
+| `GET` or `POST session/suspend`, `POST session/resume` | [Pauses](#pausing-the-game) the game. Nightjar on Android uses only these. |
+
+Features: `library`, `session`, `session.close_game`, `session.quick_suspend`.
+`host_control` stands for the permission to use other devices' sessions.
+
+These rules follow from how Nightjar reads the answers:
+
+- Capabilities, library and session are one answer to it. If one fails, its Games
+  page is empty and does not fall back to `/applist`, so they ship together.
+- `/applist` has no `<UUID>`. With one, desktop Nightjar looks for a game's saved
+  settings under the UUID only, and existing ones would be lost. It matches the
+  library by `app_id` instead; `install_id` is derived from that ID.
+- `host.unique_id` is the `uniqueid` of `/serverinfo`: another one is "a different PC".
+- A client that may use another device's session sees `owner: "unknown"` and the game.
+  For a game of `other_device`, Nightjar offers neither Resume nor Quit. A client
+  that may not is told `other_device`, without the game.
+- Two entries of one game (`game_id`) show as one, so only the first has it.
+- A client whose stream was ended is sent a termination first. Otherwise it takes that
+  for a lost connection and reconnects.
 
 ### Controllers at the launch
 
@@ -317,8 +352,8 @@ stream stays connected and shows the last picture.
   delegated one (`Delegate=yes`, as in the packaged service). Desktop Mode does
   not offer it.
 
-Nightjar on Android also wants the pause in Rubylight's native API, which
-Pyroshine does not have, so it shows no button there.
+Nightjar on Android pauses through the [native API](#native-api) instead of the
+control stream.
 
 ### Statistics overlay
 
@@ -367,6 +402,8 @@ cargo test -p moonshine-core --lib -- app_scanner::catalog webserver steam_insta
   saved shortcut launch IDs, custom art, profile/file watches, catalog refresh,
   rename stability and retention during failed reads.
 - `webserver::security_tests::serverinfo_advertises_client_feature_versions`.
+- Native API: `native_api::tests`, `native_api_tests` and
+  `control::tests::enet::a_dismissed_client_leaves_the_session_running`.
 - Controllers: `input::tests::ownership_tests::pads_made_at_the_launch_are_taken_by_their_controllers`
   and `the_clients_pad_comes_before_the_hosts`.
 - Keyboard layout: `control::keyboard_layout::tests`,
