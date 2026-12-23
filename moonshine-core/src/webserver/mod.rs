@@ -61,6 +61,8 @@ type Params = std::collections::HashMap<String, String>;
 
 /// HTTPS routes only a paired client may use.
 const PAIRED_ROUTES: &[&str] = &[
+	"/serverinfo",
+	"/pair",
 	"/applist",
 	"/appasset",
 	"/launch",
@@ -203,7 +205,7 @@ impl Webserver {
 
 		// Run HTTPS webserver.
 		let https_address = resolve_listen_address(address, server.webserver_config.port_https)?;
-		let acceptor = TlsAcceptor::from_config(
+		let acceptor = TlsAcceptor::for_gamestream(
 			server.webserver_config.certificate.clone(),
 			server.webserver_config.private_key.clone(),
 		)?;
@@ -232,8 +234,8 @@ impl Webserver {
 		tracing::debug!("Received {method} request for {path}.");
 
 		let response = match (&method, path.as_str()) {
-			(&Method::GET, "/serverinfo") => self.server_info(&caller).await,
-			(&Method::GET, "/pair") => self.pair(params, &caller).await,
+			(&Method::GET, "/serverinfo") if !caller.https => self.server_info(&caller).await,
+			(&Method::GET, "/pair") if !caller.https => self.pair(params, &caller).await,
 			(&Method::GET, "/pyrowave-bandwidth-probe") if caller.https => {
 				return Ok(self.bandwidth_probe(&caller).await);
 			},
@@ -264,7 +266,8 @@ impl Webserver {
 		Ok(response.map(BodyExt::boxed_unsync))
 	}
 
-	/// Pairing needs no trust: it is how a client gets it.
+	/// Initial pairing runs over HTTP. The HTTPS confirmation uses the
+	/// credential registered at the end of the HTTP exchange.
 	async fn pair(&self, params: Params, caller: &Caller) -> Response<Full<Bytes>> {
 		if !self.webserver_config.enable_pairing {
 			tracing::warn!("Pairing is disabled in configuration.");
@@ -292,13 +295,21 @@ impl Webserver {
 			None
 		};
 		if let Some(refusal) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
-			return refusal;
+			// Moonlight reads the status from XML for host discovery and
+			// pairing confirmation. Keep the existing errors on other routes.
+			return if matches!(path, "/serverinfo" | "/pair") {
+				responses::xml_error(refusal.status().as_u16(), "Client certificate is not authorized.")
+			} else {
+				refusal
+			};
 		}
 		let fingerprint = caller.fingerprint.as_deref().unwrap_or_default();
 		if path == "/launch" && !self.client_manager.permissions(fingerprint).launch {
 			return Rejection::new(403, "This device may not start applications on this PC").response();
 		}
 		match path {
+			"/serverinfo" => self.server_info(caller).await,
+			"/pair" => self.pair(params, caller).await,
 			"/applist" => self.app_list(),
 			"/appasset" => self.app_asset(params).await,
 			// TLS self-revocation targets the authenticated credential, never a

@@ -55,6 +55,23 @@ LAN/WAN classification is a policy selector, not a trust or authorization
 check. Use a trusted LAN or VPN and restrict the GameStream listeners by
 firewall. Do not forward the separate management listener to the internet.
 
+## GameStream client authentication
+
+GameStream HTTPS requires a client certificate and proof of possession of its
+private key on every TLS connection. Self-signed client certificates work
+because pairing registers the exact certificate fingerprint. Pyroshine checks
+that fingerprint against current trust before serving protected requests,
+including HTTPS discovery and pairing confirmation. The HTTP `uniqueid`
+parameter does not establish a client's identity.
+
+Use GameStream HTTP for discovery and the initial PIN or pairing-link exchange.
+The signed pairing secret registers the client certificate before Moonlight
+confirms pairing over HTTPS. A client with an unknown or revoked certificate
+can complete TLS with its own key, but protected requests are refused. TLS
+session resumption is disabled on this listener, so reconnecting requires a
+fresh proof of possession. An open connection still checks current trust on
+each protected request.
+
 ## Web management
 
 The [web interface](MANAGEMENT.md) has its own listener (default

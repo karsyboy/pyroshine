@@ -47,6 +47,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Fixed
 
+- **GameStream HTTPS requires a client certificate.** Pyroshine checks current pairing trust for HTTPS discovery and pairing confirmation. Initial discovery and PIN pairing still start over HTTP. See [GameStream client authentication](SECURITY_ADMINISTRATION.md#gamestream-client-authentication).
 - **Nightjar's statistics and automatic error correction no longer stop after a few minutes.** Pyroshine ignored a client's clock probes and reports about lost video after the first 1,023 of them in a stream.
 - **Automatic error correction no longer costs quality on a clean link.** With `fec_mode = "auto"`, H.264, HEVC and AV1 streams gave up the highest possible share (25%) from the start, on top of the share in use.
 - **Copy and paste between Game Mode applications.** Wayland applications were never told what is on the clipboard, and X11 and Wayland ones did not share it.

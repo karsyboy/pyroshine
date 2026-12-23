@@ -262,9 +262,9 @@ The features it unlocks, all served here:
   asks its user and repeats the request. A repeat from the same client
   certificate, for the same application and the same running session, within
   60 seconds stops the running application and launches the new one. Any other
-  request re-arms the prompt. A launch of the running application itself, or
-  one without a client certificate, is unchanged and reports the running
-  session.
+  request re-arms the prompt. A paired client launching the running application
+  receives the existing session response. See [GameStream client authentication](SECURITY_ADMINISTRATION.md#gamestream-client-authentication)
+  for the HTTPS requirements.
 
 ## Nightjar extensions
 
