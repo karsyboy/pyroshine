@@ -491,6 +491,9 @@ impl<B: SessionBackend> SessionCore<B> {
 				return Err(SessionError::Busy);
 			}
 		}
+		if !guard.admits_scope(&request.scope) {
+			return Err(SessionError::OtherOwner);
+		}
 		let resumable = match guard.live() {
 			Some(live) if live.record.stop.is_shutdown_triggered() => {
 				tracing::warn!("Session is shutting down; rejecting resume key update.");
@@ -541,6 +544,9 @@ impl<B: SessionBackend> SessionCore<B> {
 					tracing::warn!("Cannot apply the resuming client's desktop scale: {e}");
 					SessionError::Desktop(e.to_string())
 				})?;
+		}
+		if let Some(live) = guard.live() {
+			live.record.owner = request.client_identity.clone();
 		}
 		guard
 			.rotate_authorization(client_ip, request.vrr_requested, request.browser.clone())

@@ -3,12 +3,14 @@
 use crate::ShutdownReason;
 use crate::session::SessionContext;
 use crate::session::SessionKeyData;
+use crate::session::SessionScope;
 use crate::session::authorization::StreamAuthorization;
 use crate::session::error::SessionManagerError;
 use crate::session::keys::RtspKeyError;
 use crate::session::status::ManagerStatus;
 use crate::session::stream::video::VideoStreamContext;
 use async_shutdown::ShutdownManager;
+use moonshine_management::dto::ClientPermissions;
 use std::net::IpAddr;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -115,7 +117,25 @@ impl<B: SessionBackend> SessionCore<B> {
 		})
 	}
 
-	/// Authorize an RTSP peer for the current launch/resume generation.
+	/// Whether a client limited to `scope` may act on the live session, if any.
+	pub(crate) async fn admits_scope(&self, scope: &SessionScope) -> bool {
+		self.lock().await.admits_scope(scope)
+	}
+
+	/// Apply the owner's current permissions to the running session. `lookup`
+	/// reads them while the manager is locked, so of two concurrent refreshes
+	/// the later one always sees the newest stored permissions.
+	pub(crate) async fn refresh_permissions(&self, lookup: impl FnOnce(&str) -> ClientPermissions) {
+		let mut guard = self.lock().await;
+		let Some(owner) = guard.live().and_then(|live| live.record.owner.clone()) else {
+			return;
+		};
+		let permissions = lookup(&owner);
+		if let Some(tx) = &guard.authorization_tx {
+			tx.send_if_modified(|authorization| authorization.set_permissions(permissions));
+		}
+	}
+
 	/// The current generation, when it belongs to `endpoint` (see `session::browser`).
 	pub(crate) async fn browser_grant(
 		&self,

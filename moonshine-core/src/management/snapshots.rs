@@ -97,6 +97,7 @@ impl Management {
 					paired_at_ms: client.credential.paired_at.map(|seconds| seconds.saturating_mul(1000)),
 					last_seen_ms: client.last_seen.map(|(time, _)| unix_millis(time)),
 					last_address: client.last_seen.map(|(_, address)| display_address(address)),
+					permissions: client.credential.permissions,
 				})
 				.collect(),
 			legacy_client_ids,

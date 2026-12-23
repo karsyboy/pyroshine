@@ -17,7 +17,7 @@ use aws_lc_rs::signature::KeyPair;
 use aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA256;
 use aws_lc_rs::signature::RSA_PKCS1_SHA256;
 use aws_lc_rs::signature::RsaKeyPair;
-use moonshine_management::dto::PairingOutcome;
+use moonshine_management::dto::{ClientPermissions, PairingOutcome};
 use sha2::Digest;
 use sha2::Sha256;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +26,8 @@ use tokio::sync::{Notify, broadcast};
 use tokio::time::Instant;
 use x509_parser::prelude::*;
 
+use crate::session::SessionScope;
+use crate::session::error::SessionError;
 use crate::session::manager::SessionManager;
 pub use crate::state::StateError;
 use crate::state::{PairedCredential, PersistentState};
@@ -348,13 +350,38 @@ impl ClientManager {
 		Ok(changed)
 	}
 
+	/// What a paired certificate may do. Nothing if its trust cannot be read.
+	pub(crate) fn permissions(&self, fingerprint: &str) -> ClientPermissions {
+		match self.state.client_permissions(fingerprint) {
+			Ok(permissions) => permissions.unwrap_or(ClientPermissions::NONE),
+			Err(error) => {
+				tracing::error!(%error, "Cannot read a client's permissions; refusing it everything");
+				ClientPermissions::NONE
+			},
+		}
+	}
+
+	/// Store what a paired certificate may do, and apply it to its running
+	/// session at once.
+	pub(crate) async fn set_permissions(
+		&self,
+		sessions: &SessionManager,
+		fingerprint: &str,
+		permissions: ClientPermissions,
+	) -> Result<(), StateError> {
+		if self.state.set_client_permissions(fingerprint, permissions)? {
+			self.emit(PairingEvent::TrustChanged);
+		}
+		sessions.refresh_permissions(|owner| self.permissions(owner)).await;
+		Ok(())
+	}
+
 	/// The canonical revocation: revoke durable trust, drain in-flight
 	/// launch/resume/cancel requests, clear pending approvals and stop the
-	/// active session.
+	/// session if a revoked client owns it.
 	///
-	/// Sessions do not record the TLS credential that launched them, so any
-	/// revocation conservatively stops any active session instead of leaving
-	/// stale keys in use.
+	/// Another client's session goes on: each resume replaces the keys and the
+	/// authorization, so an earlier owner holds nothing that still works.
 	pub(crate) async fn revoke_and_stop_session(
 		&self,
 		sessions: &SessionManager,
@@ -362,13 +389,17 @@ impl ClientManager {
 		fingerprint: Option<&str>,
 	) -> Result<(), RevokeError> {
 		let _authorization = self.authorization_gate.write().await;
-		if !matches!(self.revoke(id, fingerprint), Ok(true)) {
+		let revoked = self.revoke(id, fingerprint).map_err(|_| RevokeError::NotRevoked)?;
+		if revoked.is_empty() {
 			return Err(RevokeError::NotRevoked);
 		}
-		sessions
-			.stop_session()
-			.await
-			.map_err(|_| RevokeError::SessionStopFailed)
+		for client in revoked {
+			match sessions.stop_session_in_scope(&SessionScope::OwnedBy(client)).await {
+				Ok(()) | Err(SessionError::OtherOwner) => {},
+				Err(_) => return Err(RevokeError::SessionStopFailed),
+			}
+		}
+		Ok(())
 	}
 
 	pub fn persistent_state(&self) -> &PersistentState {
@@ -505,19 +536,19 @@ impl ClientManager {
 		})
 	}
 
-	pub(crate) fn revoke(&self, id: Option<&str>, fingerprint: Option<&str>) -> Result<bool, StateError> {
+	pub(crate) fn revoke(&self, id: Option<&str>, fingerprint: Option<&str>) -> Result<Vec<String>, StateError> {
 		// Serializes against completion: an already-approved transaction cannot
 		// restore the credential just revoked. New requests need new approval.
 		let mut inner = self.pending_clients.write().map_err(|_| StateError::Poisoned)?;
-		let changed = self.state.revoke(id, fingerprint)?;
-		if changed {
+		let revoked = self.state.revoke(id, fingerprint)?;
+		if !revoked.is_empty() {
 			Self::clear_pending(&mut inner, &self.events);
 			if let Ok(mut seen) = self.last_seen.lock() {
 				seen.retain(|fingerprint, _| self.state.has_paired_cert(fingerprint.clone()).unwrap_or(false));
 			}
 			self.emit(PairingEvent::TrustChanged);
 		}
-		Ok(changed)
+		Ok(revoked)
 	}
 
 	/// Describe the pending request for `id` to the operator.

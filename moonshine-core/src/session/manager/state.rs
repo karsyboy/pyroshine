@@ -3,6 +3,7 @@
 use crate::session::ResumeRequest;
 use crate::session::SessionContext;
 use crate::session::SessionKeysSender;
+use crate::session::SessionScope;
 use crate::session::authorization::StreamAuthorization;
 use crate::session::failure::StopCauseSlot;
 use crate::session::ids::AuthorizationGeneration;
@@ -14,6 +15,7 @@ use crate::session::status::{LifecycleStatus, LiveStatus, ManagerStatus, StopRec
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::video::VideoStreamContext;
 use async_shutdown::ShutdownManager;
+use moonshine_management::dto::ClientPermissions;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
@@ -54,6 +56,10 @@ pub(super) struct SessionRecord {
 	pub(super) launch_stop: ShutdownManager<SessionShutdownReason>,
 	/// Authoritative context reported to HTTP/RTSP.
 	pub(super) context: SessionContext,
+	/// Certificate fingerprint of the paired client that launched or last
+	/// resumed the session. `None` for a browser or a local tool. Unlike the
+	/// context's `client_identity`, it follows each resume.
+	pub(super) owner: Option<String>,
 	/// Compositor state belongs to this session lifetime, not a client generation.
 	pub(super) foreground: watch::Receiver<Option<crate::session::status::ForegroundApplication>>,
 	/// Steam's state of the launched game, once a Steam game was launched.
@@ -214,15 +220,22 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 
 	/// Start a new authorization generation for `client_ip`, replacing every
 	/// identifier the previous generation handed out.
+	///
+	/// The session's owner must already be recorded: a paired client may send
+	/// no input until its permissions are applied
+	/// ([`SessionCore::refresh_permissions`](super::session_core::SessionCore::refresh_permissions)).
 	pub(super) fn rotate_authorization(
 		&mut self,
 		client_ip: IpAddr,
 		vrr_requested: bool,
 		browser: Option<Arc<crate::session::browser::BrowserEndpoint>>,
 	) -> Result<(), aws_lc_rs::error::Unspecified> {
-		let authorization = StreamAuthorization::new(self.next_generation, client_ip)?
+		let mut authorization = StreamAuthorization::new(self.next_generation, client_ip)?
 			.with_vrr_requested(vrr_requested)
 			.with_browser(browser);
+		if self.live().is_some_and(|live| live.record.owner.is_some()) {
+			authorization.set_permissions(ClientPermissions::NONE);
+		}
 		self.next_generation.advance();
 		self.progress_at = Instant::now();
 		match &self.authorization_tx {
@@ -232,6 +245,17 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 			None => self.authorization_tx = Some(watch::channel(authorization).0),
 		}
 		Ok(())
+	}
+
+	/// Whether a client limited to `scope` may act on the live session. Without
+	/// one there is nothing to protect.
+	pub(super) fn admits_scope(&mut self, scope: &SessionScope) -> bool {
+		match scope {
+			SessionScope::Any => true,
+			SessionScope::OwnedBy(client) => self
+				.live()
+				.is_none_or(|live| live.record.owner.as_deref() == Some(client)),
+		}
 	}
 
 	/// Whether `grant` belongs to the current generation.

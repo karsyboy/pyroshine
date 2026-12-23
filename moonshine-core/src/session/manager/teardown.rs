@@ -2,6 +2,7 @@
 
 use crate::ShutdownReason;
 use crate::sandbox::StopError;
+use crate::session::SessionScope;
 use crate::session::error::SessionError;
 use crate::session::ids::SessionEpoch;
 use crate::session::status::{StopRecord, TeardownFailure};
@@ -300,11 +301,35 @@ impl<B: SessionBackend> SessionCore<B> {
 		self.stop(SessionShutdownReason::UserStopped).await
 	}
 
-	/// Compare and stop under the lifecycle lock. An integration's stale End
-	/// Game action cannot tear down a different application that replaced it.
-	pub(crate) async fn stop_session_if_application(&self, expected_id: i32) -> Result<bool, SessionError> {
+	/// Stop the session for a client, if `scope` covers it. Ownership is
+	/// compared under the lifecycle lock: a session that another client resumed
+	/// meanwhile is not stopped.
+	pub(crate) async fn stop_session_in_scope(&self, scope: &SessionScope) -> Result<(), SessionError> {
 		let waiter = {
 			let mut guard = self.lock().await;
+			if !guard.admits_scope(scope) {
+				return Err(SessionError::OtherOwner);
+			}
+			self.begin_teardown(&mut guard, None, SessionShutdownReason::UserStopped)
+		};
+		match waiter {
+			Some(waiter) => waiter.wait().await,
+			None => Ok(()),
+		}
+	}
+
+	/// Compare and stop under the lifecycle lock. An integration's stale End
+	/// Game action cannot tear down a different application that replaced it.
+	pub(crate) async fn stop_session_if_application(
+		&self,
+		expected_id: i32,
+		scope: &SessionScope,
+	) -> Result<bool, SessionError> {
+		let waiter = {
+			let mut guard = self.lock().await;
+			if !guard.admits_scope(scope) {
+				return Err(SessionError::OtherOwner);
+			}
 			if !matches!(&guard.lifecycle, Lifecycle::Live(live) if live.record.context.application_id == expected_id) {
 				return Ok(false);
 			}

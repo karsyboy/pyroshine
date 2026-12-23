@@ -135,6 +135,8 @@ pub(super) async fn run_control_loop(
 		presence: presence_tx,
 	} = context;
 	let (generation, endpoint) = current_owner(&mut authorization_rx);
+	// Read again on the first pass, which applies the permissions.
+	authorization_rx.mark_changed();
 	let presence = ClientPresence {
 		generation,
 		..Default::default()
@@ -304,7 +306,10 @@ impl ControlLoop {
 	/// acknowledgement they control.
 	async fn adopt_generation(&mut self) -> Result<(), ControlEnded> {
 		let (generation, endpoint) = current_owner(&mut self.authorization_rx);
+		let permissions = self.authorization_rx.borrow().permissions();
 		if generation == self.peers.generation() {
+			// The operator may have changed what the client may send.
+			self.input.set_permissions(permissions).await?;
 			return Ok(());
 		}
 		let had_owner = self.peers.active().is_some() || self.browser.is_some();
@@ -322,6 +327,7 @@ impl ControlLoop {
 		if had_owner {
 			self.input.reset().await?;
 		}
+		self.input.set_permissions(permissions).await?;
 		let mut disconnected = false;
 		for peer_id in stale_peers {
 			tracing::info!(%peer_id, "Disconnecting control peer of a replaced launch/resume generation");

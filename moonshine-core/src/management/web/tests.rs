@@ -365,6 +365,26 @@ async fn changes_need_this_origin_and_the_session_csrf_token() {
 		)
 		.await;
 	assert_eq!((reply.status, reply.kind().as_str()), (404, "not_found"));
+
+	// Permissions follow the same rules, and a request must name each one.
+	let mut permissions = json!({
+		"launch": true, "other_sessions": false, "keyboard": true,
+		"pointer": true, "controllers": true, "microphone": true,
+	});
+	let change =
+		|permissions: &serde_json::Value| json!({ "fingerprint": "00".repeat(32), "permissions": permissions });
+	let path = "/api/v1/clients/permissions";
+	assert_eq!(
+		browser
+			.send("POST", path, &[], Some(&change(&permissions).to_string()))
+			.await
+			.status,
+		403
+	);
+	let reply = browser.post(path, change(&permissions)).await;
+	assert_eq!((reply.status, reply.kind().as_str()), (404, "not_found"));
+	permissions.as_object_mut().unwrap().remove("launch");
+	assert_eq!(browser.post(path, change(&permissions)).await.status, 400);
 }
 
 #[tokio::test]

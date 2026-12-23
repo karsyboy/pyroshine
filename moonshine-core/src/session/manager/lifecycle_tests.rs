@@ -8,6 +8,7 @@
 
 use crate::sandbox::StopError;
 use crate::session::SessionKeys;
+use crate::session::SessionScope;
 use crate::session::capture::CapturePacing;
 use crate::session::error::StreamError;
 use crate::session::failure::StopCauseSlot;
@@ -15,6 +16,7 @@ use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::StartLatch;
 use crate::session::manager::teardown::SESSION_TEARDOWN_DEADLINE;
 use crate::session::manager::transition::TransitionKind;
+use moonshine_management::dto::ClientPermissions;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2564,15 +2566,111 @@ mod desktop_mode {
 	}
 }
 
+/// The session belongs to the client that launched or last resumed it. A client
+/// limited to its own sessions cannot stop, replace or resume another's, and a
+/// refusal changes nothing.
+#[tokio::test]
+async fn a_scoped_client_acts_only_on_its_own_session() {
+	let own = |client: &str| SessionScope::OwnedBy(client.to_string());
+	let resume = |client: &str, scope| ResumeRequest {
+		client_identity: Some(client.to_string()),
+		scope,
+		..ResumeRequest::default()
+	};
+	let h = Harness::new();
+	assert!(h.core.admits_scope(&own("a")).await, "nothing runs");
+	let mut launch = context();
+	launch.client_identity = Some("a".into());
+	h.core.initialize_session(launch).await.unwrap();
+	h.core.launch_session().await.unwrap();
+	let grant = h.grant().await;
+
+	let refused = Err(SessionError::OtherOwner);
+	assert_eq!(h.core.stop_session_in_scope(&own("b")).await, refused);
+	assert_eq!(
+		h.core.stop_session_if_application(1, &own("b")).await,
+		Err(SessionError::OtherOwner)
+	);
+	assert_eq!(
+		h.core.resume_session(keys(), resume("b", own("b")), h.client).await,
+		refused
+	);
+	assert_eq!(
+		h.grant().await,
+		grant,
+		"a refused resume keeps the owner's authorization"
+	);
+
+	// A permitted takeover moves the ownership.
+	h.core
+		.resume_session(keys(), resume("b", SessionScope::Any), h.client)
+		.await
+		.unwrap();
+	assert_eq!(h.core.stop_session_in_scope(&own("a")).await, refused);
+	h.core
+		.resume_session(keys(), resume("b", own("b")), h.client)
+		.await
+		.unwrap();
+	h.core.stop_session_in_scope(&own("b")).await.unwrap();
+	h.assert_released().await;
+}
+
+/// A paired client may send nothing until its stored permissions are applied,
+/// and a change of them stays within its authorization generation.
+#[tokio::test]
+async fn permissions_follow_the_session_owner() {
+	let h = Harness::new();
+	let mut launch = context();
+	launch.client_identity = Some("a".into());
+	h.core.initialize_session(launch).await.unwrap();
+	h.core.launch_session().await.unwrap();
+	let launched = h.grant().await;
+	assert_eq!(launched.permissions(), ClientPermissions::NONE);
+
+	let no_keyboard = ClientPermissions {
+		keyboard: false,
+		..ClientPermissions::ALL
+	};
+	let apply = |owner: &str| {
+		assert_eq!(owner, "a");
+		no_keyboard
+	};
+	h.core.refresh_permissions(apply).await;
+	let applied = h.grant().await;
+	assert_eq!(applied.permissions(), no_keyboard);
+	assert_eq!(applied.generation(), launched.generation());
+
+	let request = ResumeRequest {
+		client_identity: Some("b".into()),
+		..ResumeRequest::default()
+	};
+	h.core.resume_session(keys(), request, h.client).await.unwrap();
+	assert_eq!(h.grant().await.permissions(), ClientPermissions::NONE);
+
+	// A local tool or a browser has no stored permissions and no limits.
+	h.core
+		.resume_session(keys(), ResumeRequest::default(), h.client)
+		.await
+		.unwrap();
+	h.core.refresh_permissions(|_| unreachable!("no paired owner")).await;
+	assert_eq!(h.grant().await.permissions(), ClientPermissions::ALL);
+	h.core.stop_session().await.unwrap();
+}
+
 #[tokio::test]
 async fn conditional_stop_preserves_an_unrelated_application() {
 	let h = Harness::new();
 	h.active().await;
-	assert!(!h.core.stop_session_if_application(99).await.unwrap());
+	assert!(
+		!h.core
+			.stop_session_if_application(99, &SessionScope::Any)
+			.await
+			.unwrap()
+	);
 	assert_eq!(h.core.get_session_context().await.unwrap().application_id, 1);
 	assert_eq!(h.counters().unit_stops.load(Ordering::SeqCst), 0);
-	assert!(h.core.stop_session_if_application(1).await.unwrap());
+	assert!(h.core.stop_session_if_application(1, &SessionScope::Any).await.unwrap());
 	h.assert_released().await;
 	assert_eq!(h.counters().unit_stops.load(Ordering::SeqCst), 1);
-	assert!(!h.core.stop_session_if_application(1).await.unwrap());
+	assert!(!h.core.stop_session_if_application(1, &SessionScope::Any).await.unwrap());
 }

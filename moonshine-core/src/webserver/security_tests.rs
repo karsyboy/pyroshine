@@ -871,6 +871,14 @@ async fn rejected_encryption_requests_preserve_the_live_session() {
 			..Default::default()
 		},
 	]);
+	// The handlers below run behind the pairing check.
+	for client in ["client", "other-client"] {
+		fixture
+			.client_manager
+			.persistent_state()
+			.add_paired_cert(client.into())
+			.unwrap();
+	}
 	let server = &fixture.server;
 	let entry = server.library.catalog().find(legacy_id("First")).unwrap().clone();
 	let next = legacy_id("Second").to_string();
@@ -1731,13 +1739,15 @@ async fn live_bitrate_requires_a_paired_caller_and_its_own_stream() {
 	);
 
 	let client: SocketAddr = "192.168.1.50:50000".parse().unwrap();
-	let reply = |params: &[(&str, &str)], peer: SocketAddr| {
+	let owner = paired.fingerprint();
+	let reply = |params: &[(&str, &str)], client: &str| {
 		let params = params
 			.iter()
 			.map(|(name, value)| (name.to_string(), value.to_string()))
 			.collect();
 		let server = server.clone();
-		async move { body_text(server.set_live_bitrate(params, peer).await).await }
+		let client = client.to_string();
+		async move { body_text(server.set_live_bitrate(params, &client).await).await }
 	};
 	for params in [
 		&[][..],
@@ -1746,17 +1756,17 @@ async fn live_bitrate_requires_a_paired_caller_and_its_own_stream() {
 		&[("bitrate", "20 Mbps")][..],
 		&[("bitrate", "4294968")][..],
 	] {
-		let body = reply(params, client).await;
+		let body = reply(params, &owner).await;
 		assert!(body.contains("status_code=\"400\""), "{params:?}: {body}");
 		assert_eq!(xml_value(&body, "bitrate"), "0");
 	}
 
-	let idle = reply(&[("bitrate", "20000")], client).await;
+	let idle = reply(&[("bitrate", "20000")], &owner).await;
 	assert!(idle.contains("status_code=\"404\""), "{idle}");
 	assert_eq!(xml_value(&idle, "bitrate"), "0");
 
-	// A launched session without running video, and a paired peer other than
-	// the authorized one, are both "no stream for this client".
+	// A launched session without running video, and a paired client that does
+	// not own the session, are both "no stream for this client".
 	let _foreground = server
 		.session_manager
 		.reporting_session_for_test(SessionContext {
@@ -1770,7 +1780,7 @@ async fn live_bitrate_requires_a_paired_caller_and_its_own_stream() {
 			audio_channels: AudioChannels::Stereo,
 			audio_channel_mask: 3,
 			client_ip: client.ip(),
-			client_identity: None,
+			client_identity: Some(owner.clone()),
 			vrr_requested: false,
 			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(
@@ -1780,9 +1790,9 @@ async fn live_bitrate_requires_a_paired_caller_and_its_own_stream() {
 		})
 		.await;
 	let grant = server.session_manager.authorize_client_for_test(client.ip()).await;
-	for peer in [client, "192.168.1.51:50000".parse().unwrap()] {
-		let body = reply(&[("bitrate", "4294967")], peer).await;
-		assert!(body.contains("status_code=\"404\""), "{peer}: {body}");
+	for caller in [owner.as_str(), "another-client"] {
+		let body = reply(&[("bitrate", "4294967")], caller).await;
+		assert!(body.contains("status_code=\"404\""), "{caller}: {body}");
 		assert_eq!(xml_value(&body, "bitrate"), "0");
 	}
 	assert_eq!(
@@ -1791,6 +1801,102 @@ async fn live_bitrate_requires_a_paired_caller_and_its_own_stream() {
 		"a bitrate request never rotates the authorization"
 	);
 	server.session_manager.stop_session().await.unwrap();
+	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
+}
+
+/// A client limited to its own sessions gets 403 for everything that would end,
+/// replace or take over another client's, including by unpairing itself, while
+/// the session's owner and an unrestricted client keep their full use of it.
+#[tokio::test]
+async fn permissions_protect_another_clients_session() {
+	use crate::app_scanner::{Library, legacy_id};
+	use crate::session::application::ApplicationConfig;
+	use moonshine_management::dto::ClientPermissions;
+
+	let mut fixture = fixture(true, WebLimits::default());
+	fixture.server.library = Library::fixed(&[ApplicationConfig {
+		title: "Steam".into(),
+		command: vec!["/usr/bin/steam".into()],
+		..Default::default()
+	}]);
+	let server = &fixture.server;
+	let trust = fixture.client_manager.persistent_state();
+	for client in ["owner", "restricted", "trusted"] {
+		trust.pair(client.into(), client.into()).unwrap();
+	}
+	let peer: SocketAddr = REMOTE.parse().unwrap();
+	let request = |client: &str, path: &'static str, params: &[(&str, Option<&str>)]| {
+		let caller = Caller {
+			fingerprint: Some(client.to_string()),
+			..caller(peer, None, true)
+		};
+		let params = launch_params(params);
+		async move { body_text(server.serve_paired(path, params, &caller).await).await }
+	};
+	let running = || async { server.session_manager.session_view().await.is_some() };
+	let run = || async {
+		let mut context = session_context(peer.ip());
+		context.client_identity = Some("owner".into());
+		server.session_manager.reporting_session_for_test(context).await
+	};
+	let steam = legacy_id("Steam").to_string();
+	let permissions = |change: fn(&mut ClientPermissions)| {
+		let mut permissions = ClientPermissions::ALL;
+		change(&mut permissions);
+		permissions
+	};
+	let set = |client: &'static str, permissions| {
+		fixture
+			.client_manager
+			.set_permissions(&server.session_manager, client, permissions)
+	};
+	set("restricted", permissions(|p| p.other_sessions = false))
+		.await
+		.unwrap();
+
+	let _foreground = run().await;
+	for (path, params) in [
+		("/cancel", &[][..]),
+		("/resume", &[][..]),
+		("/launch", &[("appid", Some(steam.as_str()))][..]),
+	] {
+		let refused = request("restricted", path, params).await;
+		assert!(
+			refused.contains("status_code=\"403\"") && refused.contains("Another device is using this PC"),
+			"{path}: {refused}"
+		);
+		assert!(running().await, "{path}");
+	}
+	let unpaired = request("restricted", "/unpair", &[]).await;
+	assert!(unpaired.contains("status_code=\"200\""), "{unpaired}");
+	assert!(!fixture.client_manager.is_cert_paired("restricted").unwrap());
+	assert!(
+		running().await,
+		"unpairing itself leaves the other client's session alone"
+	);
+
+	// An unrestricted client is asked before it replaces the application, and
+	// may end the session.
+	let prompt = request("trusted", "/launch", &[("appid", Some(&steam))]).await;
+	assert!(prompt.contains("status_code=\"410\""), "{prompt}");
+	assert!(request("trusted", "/cancel", &[]).await.contains("<cancel>1</cancel>"));
+	assert!(!running().await);
+
+	// The owner needs no permission for its own session, only for launching.
+	set("owner", ClientPermissions::NONE).await.unwrap();
+	let _foreground = run().await;
+	assert!(request("owner", "/cancel", &[]).await.contains("<cancel>1</cancel>"));
+	assert!(!running().await);
+	let refused = request("owner", "/launch", &[("appid", Some(&steam))]).await;
+	assert!(
+		refused.contains("status_code=\"403\"") && refused.contains("may not start applications"),
+		"{refused}"
+	);
+
+	// Unpairing the owner still ends its session.
+	let _foreground = run().await;
+	request("owner", "/unpair", &[]).await;
+	assert!(!running().await);
 	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
 }
 
@@ -1837,6 +1943,11 @@ async fn launch_of_another_application_asks_for_confirmation_first() {
 	};
 	let mut fixture = fixture(true, WebLimits::default());
 	fixture.server.library = Library::fixed(&[application("Steam"), application("Portal 2")]);
+	fixture
+		.client_manager
+		.persistent_state()
+		.add_paired_cert("a".into())
+		.unwrap();
 	let server = &fixture.server;
 	let entry = server.library.catalog().find(legacy_id("Portal 2")).unwrap().clone();
 	let peer: SocketAddr = "192.168.1.50:50000".parse().unwrap();

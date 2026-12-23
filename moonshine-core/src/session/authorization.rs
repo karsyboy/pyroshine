@@ -26,6 +26,7 @@ use aws_lc_rs::error::Unspecified;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
 use crate::session::browser::BrowserEndpoint;
+use moonshine_management::dto::ClientPermissions;
 
 /// Moonlight `x-ml-general.featureFlags` bit for `X-SS-Ping-Payload` and
 /// `X-SS-Connect-Data` support.
@@ -62,6 +63,9 @@ pub struct StreamAuthorization {
 	vrr_requested: bool,
 	/// The browser this generation streams to, instead of a network client.
 	browser: Option<Arc<BrowserEndpoint>>,
+	/// What the client may send. Unlike the rest, it can change within the
+	/// generation: the operator edits it while the client streams.
+	permissions: ClientPermissions,
 }
 
 impl StreamAuthorization {
@@ -84,6 +88,7 @@ impl StreamAuthorization {
 			session_id_v1: false,
 			vrr_requested: false,
 			browser: None,
+			permissions: ClientPermissions::ALL,
 		})
 	}
 
@@ -96,6 +101,16 @@ impl StreamAuthorization {
 	/// The browser this generation streams to.
 	pub(crate) fn browser(&self) -> Option<&Arc<BrowserEndpoint>> {
 		self.browser.as_ref()
+	}
+
+	/// What the generation's client may send.
+	pub(crate) fn permissions(&self) -> ClientPermissions {
+		self.permissions
+	}
+
+	/// Returns whether that changed anything.
+	pub(crate) fn set_permissions(&mut self, permissions: ClientPermissions) -> bool {
+		std::mem::replace(&mut self.permissions, permissions) != permissions
 	}
 
 	/// Record the generation's `clientVrrRequested` launch/resume parameter.

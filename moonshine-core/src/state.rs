@@ -1,9 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
+use moonshine_management::dto::ClientPermissions;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -20,6 +21,36 @@ struct StateData {
 	/// and display-only: trust decisions never read it.
 	#[serde(default, skip_serializing_if = "HashMap::is_empty")]
 	client_metadata: HashMap<String, ClientMetadata>,
+	/// Per paired certificate fingerprint, the permissions that differ from
+	/// [`ClientPermissions::default`], by field name. Names this version does
+	/// not know are kept for the version that does.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	client_permissions: BTreeMap<String, PermissionOverrides>,
+}
+
+type PermissionOverrides = BTreeMap<String, bool>;
+
+/// The permissions by field name.
+fn permission_fields(permissions: ClientPermissions) -> Result<PermissionOverrides, StateError> {
+	Ok(toml::Table::try_from(permissions)?
+		.into_iter()
+		.filter_map(|(name, value)| Some((name, value.as_bool()?)))
+		.collect())
+}
+
+fn resolve_permissions(overrides: Option<&PermissionOverrides>) -> Result<ClientPermissions, StateError> {
+	let Some(overrides) = overrides else {
+		return Ok(ClientPermissions::default());
+	};
+	let mut fields = permission_fields(ClientPermissions::default())?;
+	fields.extend(overrides.iter().map(|(name, allowed)| (name.clone(), *allowed)));
+	let table: toml::Table = fields
+		.into_iter()
+		.map(|(name, allowed)| (name, toml::Value::Boolean(allowed)))
+		.collect();
+	// The defaults name every field as a boolean and unknown names are
+	// ignored, so this cannot fail; if it did, the client is refused.
+	table.try_into().map_err(|_| StateError::Unavailable)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +71,7 @@ impl StateData {
 			paired_certs: Default::default(),
 			client_certs: Default::default(),
 			client_metadata: Default::default(),
+			client_permissions: Default::default(),
 		}
 	}
 }
@@ -52,6 +84,7 @@ pub(crate) struct PairedCredential {
 	pub client_ids: Vec<String>,
 	pub label: Option<String>,
 	pub paired_at: Option<u64>,
+	pub permissions: ClientPermissions,
 }
 
 /// Path of the durable state file.
@@ -325,6 +358,47 @@ impl PersistentState {
 		})
 	}
 
+	/// What a still-trusted certificate may do; `None` if it is not paired.
+	pub(crate) fn client_permissions(&self, fingerprint: &str) -> Result<Option<ClientPermissions>, StateError> {
+		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
+		if !self.available.load(Ordering::Acquire) {
+			return Err(StateError::Unavailable);
+		}
+		if !data.paired_certs.contains(fingerprint) {
+			return Ok(None);
+		}
+		resolve_permissions(data.client_permissions.get(fingerprint)).map(Some)
+	}
+
+	/// Set what a paired certificate may do. Fails for an unknown certificate.
+	pub(crate) fn set_client_permissions(
+		&self,
+		fingerprint: &str,
+		permissions: ClientPermissions,
+	) -> Result<bool, StateError> {
+		let defaults = permission_fields(ClientPermissions::default())?;
+		let wanted = permission_fields(permissions)?;
+		self.transaction(|data| {
+			if !data.paired_certs.contains(fingerprint) {
+				return Err(StateError::UnknownClient);
+			}
+			let mut overrides = data.client_permissions.remove(fingerprint).unwrap_or_default();
+			let before = overrides.clone();
+			for (name, allowed) in wanted {
+				if defaults.get(&name) == Some(&allowed) {
+					overrides.remove(&name);
+				} else {
+					overrides.insert(name, allowed);
+				}
+			}
+			let changed = overrides != before;
+			if !overrides.is_empty() {
+				data.client_permissions.insert(fingerprint.to_string(), overrides);
+			}
+			Ok(changed)
+		})
+	}
+
 	/// Paired certificates (sorted by fingerprint) and the legacy client IDs
 	/// that have no known certificate association.
 	pub(crate) fn paired_credentials(&self) -> Result<(Vec<PairedCredential>, Vec<String>), StateError> {
@@ -341,14 +415,15 @@ impl PersistentState {
 					.collect();
 				client_ids.sort();
 				let metadata = data.client_metadata.get(fingerprint).cloned().unwrap_or_default();
-				PairedCredential {
+				Ok(PairedCredential {
 					fingerprint: fingerprint.clone(),
 					client_ids,
 					label: metadata.label,
 					paired_at: metadata.paired_at,
-				}
+					permissions: resolve_permissions(data.client_permissions.get(fingerprint))?,
+				})
 			})
-			.collect();
+			.collect::<Result<_, StateError>>()?;
 		credentials.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
 		let mut legacy: Vec<_> = data
 			.clients
@@ -360,9 +435,11 @@ impl PersistentState {
 		Ok((credentials, legacy))
 	}
 
-	/// Revoke a credential and every known alias for it. Legacy IDs are retained
+	/// Revoke a credential and every known alias for it; returns the
+	/// certificates that lost their trust. Legacy IDs are retained
 	/// when their certificate association is unknown, but cannot authorize TLS.
-	pub(crate) fn revoke(&self, id: Option<&str>, fingerprint: Option<&str>) -> Result<bool, StateError> {
+	pub(crate) fn revoke(&self, id: Option<&str>, fingerprint: Option<&str>) -> Result<Vec<String>, StateError> {
+		let mut revoked = Vec::new();
 		self.transaction(|data| {
 			let targets = if let Some(fp) = fingerprint {
 				HashSet::from([fp.to_string()])
@@ -374,10 +451,12 @@ impl PersistentState {
 			} else {
 				return Err(StateError::UnknownClient);
 			};
-			let mut changed = false;
 			for fp in &targets {
-				changed |= data.paired_certs.remove(fp);
+				if data.paired_certs.remove(fp) {
+					revoked.push(fp.clone());
+				}
 				data.client_metadata.remove(fp);
+				data.client_permissions.remove(fp);
 			}
 			data.client_certs.retain(|client, certs| {
 				certs.retain(|fp| !targets.contains(fp));
@@ -388,8 +467,9 @@ impl PersistentState {
 					true
 				}
 			});
-			Ok(changed)
-		})
+			Ok(!revoked.is_empty())
+		})?;
+		Ok(revoked)
 	}
 
 	#[cfg(test)]
@@ -458,7 +538,7 @@ mod tests {
 		state.pair("A".into(), "cert-A".into()).unwrap();
 		state.pair("alias-A".into(), "cert-A".into()).unwrap();
 		state.pair("B".into(), "cert-B".into()).unwrap();
-		assert!(state.revoke(Some("A"), None).unwrap());
+		assert!(!state.revoke(Some("A"), None).unwrap().is_empty());
 		let restarted = PersistentState::load(path).unwrap();
 		assert_eq!(restarted.get_uuid().unwrap(), uuid);
 		assert!(!restarted.has_client("A".into()).unwrap());
@@ -466,7 +546,7 @@ mod tests {
 		assert!(!restarted.has_paired_cert("cert-A".into()).unwrap());
 		assert!(restarted.has_paired_cert("cert-B".into()).unwrap());
 		assert!(restarted.has_paired_cert("legacy-cert".into()).unwrap());
-		assert!(restarted.revoke(None, Some("legacy-cert")).unwrap());
+		assert_eq!(restarted.revoke(None, Some("legacy-cert")).unwrap(), ["legacy-cert"]);
 		assert!(restarted.has_client("legacy".into()).unwrap());
 	}
 
@@ -512,6 +592,57 @@ mod tests {
 		assert_eq!(data.client_certs.len(), 32);
 	}
 
+	/// Only differences from the defaults are stored, so a permission added
+	/// later gets its own default on every client, and names from a newer
+	/// version survive a save by this one.
+	#[test]
+	fn permissions_store_differences_and_end_with_trust() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("state.toml");
+		std::fs::write(
+			&path,
+			"unique_id = 'u'\npaired_certs = ['a', 'b']\n[client_permissions.b]\nmicrophone = false\npower = true\n",
+		)
+		.unwrap();
+		let state = PersistentState::load(path.clone()).unwrap();
+		assert_eq!(state.client_permissions("a").unwrap(), Some(ClientPermissions::ALL));
+		assert_eq!(state.client_permissions("unknown").unwrap(), None);
+		let no_microphone = ClientPermissions {
+			microphone: false,
+			..ClientPermissions::ALL
+		};
+		assert_eq!(state.client_permissions("b").unwrap(), Some(no_microphone));
+
+		let restricted = ClientPermissions {
+			other_sessions: false,
+			..ClientPermissions::ALL
+		};
+		assert!(state.set_client_permissions("a", restricted).unwrap());
+		assert!(!state.set_client_permissions("a", restricted).unwrap(), "unchanged");
+		assert!(state.set_client_permissions("b", ClientPermissions::ALL).unwrap());
+		assert!(matches!(
+			state.set_client_permissions("unknown", restricted),
+			Err(StateError::UnknownClient)
+		));
+
+		let restarted = PersistentState::load(path.clone()).unwrap();
+		assert_eq!(restarted.client_permissions("a").unwrap(), Some(restricted));
+		assert_eq!(restarted.client_permissions("b").unwrap(), Some(ClientPermissions::ALL));
+		{
+			let data = restarted.data.read().unwrap();
+			assert_eq!(
+				data.client_permissions["a"],
+				BTreeMap::from([("other_sessions".into(), false)])
+			);
+			assert_eq!(data.client_permissions["b"], BTreeMap::from([("power".into(), true)]));
+		}
+
+		// Pairing the certificate again after a revocation starts afresh.
+		restarted.revoke(None, Some("a")).unwrap();
+		restarted.pair("A".into(), "a".into()).unwrap();
+		assert_eq!(restarted.client_permissions("a").unwrap(), Some(ClientPermissions::ALL));
+	}
+
 	#[test]
 	fn operator_metadata_is_optional_display_state_removed_with_trust() {
 		let dir = tempfile::tempdir().unwrap();
@@ -531,6 +662,7 @@ mod tests {
 				client_ids: vec!["A".into()],
 				label: None,
 				paired_at: None,
+				permissions: ClientPermissions::ALL,
 			}]
 		);
 		assert_eq!(legacy, vec!["legacy".to_string()]);
@@ -549,7 +681,7 @@ mod tests {
 		assert_eq!(credentials[1].client_ids, vec!["B".to_string(), "B2".to_string()]);
 		assert!(credentials[1].paired_at.is_some());
 
-		assert!(restarted.revoke(None, Some("cert-B")).unwrap());
+		assert_eq!(restarted.revoke(None, Some("cert-B")).unwrap(), ["cert-B"]);
 		assert!(!std::fs::read_to_string(&path).unwrap().contains("Laptop"));
 		assert!(restarted.set_label("cert-A", None).unwrap());
 		assert!(!std::fs::read_to_string(&path).unwrap().contains("client_metadata"));

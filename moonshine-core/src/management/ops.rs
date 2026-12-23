@@ -13,8 +13,8 @@ use crate::session::ids::SessionEpoch;
 use crate::state::StateError;
 use moonshine_management::ManagementError;
 use moonshine_management::dto::{
-	ClientsSnapshot, ConfigDocument, ConfigSaved, ConfigSchema, HealthReport, LibrarySnapshot, PairingSnapshot,
-	SaveOutcome, ServerEvent, ServerInfo, SessionSnapshot, StreamStats, ValidationReport,
+	ClientPermissions, ClientsSnapshot, ConfigDocument, ConfigSaved, ConfigSchema, HealthReport, LibrarySnapshot,
+	PairingSnapshot, SaveOutcome, ServerEvent, ServerInfo, SessionSnapshot, StreamStats, ValidationReport,
 };
 
 use super::Management;
@@ -190,6 +190,25 @@ impl Management {
 				StateError::UnknownClient => ManagementError::NotFound("This client is not paired.".into()),
 				error => ManagementError::Failed(format!("The client could not be renamed: {error}.")),
 			})
+	}
+
+	/// Set what a paired client may do; a running session follows at once.
+	pub(crate) async fn op_set_client_permissions(
+		&self,
+		fingerprint: &str,
+		permissions: ClientPermissions,
+		actor: &str,
+	) -> Result<(), ManagementError> {
+		let fingerprint = self::fingerprint(fingerprint)?;
+		self.clients
+			.set_permissions(&self.sessions, &fingerprint, permissions)
+			.await
+			.map_err(|error| match error {
+				StateError::UnknownClient => ManagementError::NotFound("This client is not paired.".into()),
+				error => ManagementError::Failed(format!("The permissions could not be saved: {error}.")),
+			})?;
+		tracing::info!(actor, %fingerprint, ?permissions, "Client permissions changed");
+		Ok(())
 	}
 
 	pub(crate) fn op_config(&self) -> Result<ConfigDocument, ManagementError> {

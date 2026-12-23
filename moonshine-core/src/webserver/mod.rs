@@ -42,7 +42,7 @@ mod session;
 
 pub use self::config::WebserverConfig;
 use self::replacement::ReplacementConfirmations;
-use self::responses::{bad_request, not_found};
+use self::responses::{Rejection, bad_request, not_found};
 pub(crate) use self::server::WebLimits;
 use self::server::{MAX_HTTP_CONNECTIONS, bind_listener, operator_listen_address, resolve_listen_address};
 
@@ -263,6 +263,9 @@ impl Webserver {
 			return refusal;
 		}
 		let fingerprint = caller.fingerprint.as_deref().unwrap_or_default();
+		if path == "/launch" && !self.client_manager.permissions(fingerprint).launch {
+			return Rejection::new(403, "This device may not start applications on this PC").response();
+		}
 		match path {
 			"/applist" => self.app_list(),
 			"/appasset" => self.app_asset(params).await,
@@ -277,8 +280,8 @@ impl Webserver {
 				self.resume(params, caller.local_address, caller.address, caller.fingerprint.clone())
 					.await
 			},
-			"/cancel" => self.cancel().await,
-			"/bitrate" => self.set_live_bitrate(params, caller.address).await,
+			"/cancel" => self.cancel(fingerprint).await,
+			"/bitrate" => self.set_live_bitrate(params, fingerprint).await,
 			_ => not_found(),
 		}
 	}

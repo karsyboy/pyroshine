@@ -500,6 +500,10 @@ async fn receive(
 				let keys = keys_rx.borrow().clone();
 				let outcome = {
 					let authorization = authorization_rx.borrow();
+					// Dropped silently: the client streams on without knowing.
+					if !authorization.permissions().microphone {
+						continue;
+					}
 					receiver.receive(&buf[..len], from, &keys, |ip| authorization.admits_peer(ip))
 				};
 				match outcome {
@@ -785,6 +789,18 @@ mod tests {
 		})
 		.await
 		.expect("five packets are queued");
+
+		// The operator can take the microphone away while the client streams.
+		authorization_tx.send_modify(|authorization| {
+			authorization.set_permissions(moonshine_management::dto::ClientPermissions {
+				microphone: false,
+				..moonshine_management::dto::ClientPermissions::ALL
+			});
+		});
+		let refused = seal(5, &tone(&mut encoder, 5), true);
+		client.send_to(&refused, target).await.unwrap();
+		tokio::time::sleep(Duration::from_millis(100)).await;
+		assert_eq!(queued(), ms(50));
 
 		// Another client of the session's address space is not admitted.
 		authorization_tx.send_replace(

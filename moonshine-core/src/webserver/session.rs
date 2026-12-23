@@ -1,7 +1,7 @@
 //! `/launch`, `/resume`, `/cancel` and `/bitrate`.
 
 use crate::session::{
-	APP_LAUNCH_HTTP_TIMEOUT_SECS, SessionContext, SessionKeyData, SessionKeys,
+	APP_LAUNCH_HTTP_TIMEOUT_SECS, SessionContext, SessionKeyData, SessionKeys, SessionScope,
 	application::SessionMode,
 	error::SessionError,
 	failure::{Problem, SessionFailure},
@@ -39,7 +39,31 @@ impl From<Rejection> for LaunchError {
 	}
 }
 
+/// The answer to a request for a session that the client may not touch.
+fn other_owner() -> Rejection {
+	Rejection::new(403, "Another device is using this PC")
+}
+
 impl Webserver {
+	/// The sessions the client's permissions let it end, replace or resume.
+	/// Local callers have no certificate and no restrictions.
+	fn session_scope(&self, client: Option<&str>) -> SessionScope {
+		match client {
+			Some(client) if !self.client_manager.permissions(client).other_sessions => {
+				SessionScope::OwnedBy(client.to_string())
+			},
+			_ => SessionScope::Any,
+		}
+	}
+
+	/// Apply the stored permissions of the session's client, which may send no
+	/// input before.
+	async fn apply_permissions(&self) {
+		self.session_manager
+			.refresh_permissions(|owner| self.client_manager.permissions(owner))
+			.await;
+	}
+
 	/// Answer a failed `/launch` with the cause, which Moonlight shows in its
 	/// error dialog, and report it to the management interface.
 	fn launch_failed(&self, title: &str, failure: &SessionFailure) -> Response<Full<Bytes>> {
@@ -180,6 +204,10 @@ impl Webserver {
 		launch_metadata.set_application(entry);
 		launch_metadata.client_name = self.launch_client_name(client_identity.as_deref());
 
+		let scope = self.session_scope(client_identity.as_deref());
+		if !self.session_manager.admits_scope(&scope).await {
+			return Err(other_owner().into());
+		}
 		let replaced = self
 			.confirm_replacement(application_id, client_identity.as_deref())
 			.await?;
@@ -192,8 +220,10 @@ impl Webserver {
 				requested = application_id,
 				"Client confirmed replacing the running application"
 			);
-			if self.session_manager.stop_session_if_application(running).await.is_err() {
-				return Err(Rejection::new(503, "Failed to stop the running application").into());
+			match self.session_manager.stop_session_if_application(running, &scope).await {
+				Ok(_) => {},
+				Err(SessionError::OtherOwner) => return Err(other_owner().into()),
+				Err(_) => return Err(Rejection::new(503, "Failed to stop the running application").into()),
 			}
 		}
 
@@ -229,6 +259,7 @@ impl Webserver {
 			})
 			.await
 			.map_err(failed)?;
+		self.apply_permissions().await;
 
 		let launched = tokio::time::timeout(
 			std::time::Duration::from_secs(APP_LAUNCH_HTTP_TIMEOUT_SECS),
@@ -309,11 +340,15 @@ impl Webserver {
 		let keys = request_keys(params, "resume")
 			.map_err(Rejection::invalid)?
 			.with_rtsp_encryption(encrypted_rtsp);
-		let request = resume_parameters(params, client_identity)?;
+		let scope = self.session_scope(client_identity.as_deref());
+		let request = resume_parameters(params, client_identity, scope)?;
 		// Do not consume the key when nothing runs: the client answers this by
 		// launching instead, and Nightjar sends the same key again for that.
 		if self.session_manager.nothing_to_resume().await {
 			return Err(nothing_to_resume());
+		}
+		if !self.session_manager.admits_scope(&request.scope).await {
+			return Err(other_owner());
 		}
 		// Complete admission before rotating the current authorization or keys.
 		self.reserve_rtsp_key(&keys).await?;
@@ -323,16 +358,24 @@ impl Webserver {
 			.map_err(|error| match error {
 				// It ended since the check above.
 				SessionError::NoSession | SessionError::Stopping => nothing_to_resume(),
+				SessionError::OtherOwner => other_owner(),
 				error => {
 					tracing::warn!(%error, "Cannot resume the session");
 					Rejection::invalid("Failed to update session keys")
 				},
 			})?;
+		self.apply_permissions().await;
 		Ok(encrypted_rtsp)
 	}
 
-	pub(super) async fn cancel(&self) -> Response<Full<Bytes>> {
-		if let Err(error) = self.session_manager.stop_session().await {
+	/// End the session, if it is the client's own or its permissions cover
+	/// other clients' sessions.
+	pub(super) async fn cancel(&self, client: &str) -> Response<Full<Bytes>> {
+		let scope = self.session_scope(Some(client));
+		if let Err(error) = self.session_manager.stop_session_in_scope(&scope).await {
+			if matches!(error, SessionError::OtherOwner) {
+				return other_owner().response();
+			}
 			let message = "Failed to stop session".to_string();
 			tracing::warn!(%error, "{message}");
 			return bad_request(message);
@@ -359,7 +402,7 @@ impl Webserver {
 	pub(super) async fn set_live_bitrate(
 		&self,
 		params: HashMap<String, String>,
-		peer_address: SocketAddr,
+		client: &str,
 	) -> Response<Full<Bytes>> {
 		let Some(kbps) = params
 			.get("bitrate")
@@ -374,11 +417,7 @@ impl Webserver {
 				0,
 			);
 		};
-		let update = match self
-			.session_manager
-			.client_set_bitrate(peer_address.ip(), kbps * 1000)
-			.await
-		{
+		let update = match self.session_manager.client_set_bitrate(client, kbps * 1000).await {
 			Ok(update) => update,
 			Err(refusal @ LiveBitrateRefusal::NoStream) => return bitrate_reply(404, Some(&refusal.to_string()), 0),
 			Err(refusal) => return bitrate_reply(409, Some(&refusal.to_string()), 0),

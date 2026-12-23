@@ -14,6 +14,18 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ## [Unreleased]
 
+### Added
+
+- **Permissions for each paired device.** Under **Clients → Permissions** you can now decide whether a device may start applications, use other devices' sessions, and send keyboard, pointer, controller or microphone input. A change applies at once, even while the device streams. Devices keep full access until you restrict them. The permission model is based on upstream Moonshine's, by Hans Gaiser. See [client permissions](SECURITY_ADMINISTRATION.md#client-permissions).
+
+### Changed
+
+- **Unpairing a device no longer ends another device's stream.** Pyroshine now knows which paired device a session belongs to, and ends it only when that device is unpaired.
+
+### Fixed
+
+- **A device can be kept from ending another device's session.** Any paired device could quit, replace or take over the session of another one, or end it by unpairing itself. Turn off **Use other devices' sessions** for a device to prevent that.
+
 ## [v0.26.0] - 2026-12-22
 
 ### Removed

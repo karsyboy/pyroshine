@@ -5,11 +5,14 @@ import Button from "@mui/material/Button";
 import Card from "@mui/material/Card";
 import CardContent from "@mui/material/CardContent";
 import Chip from "@mui/material/Chip";
+import Collapse from "@mui/material/Collapse";
 import Divider from "@mui/material/Divider";
+import FormControlLabel from "@mui/material/FormControlLabel";
 import IconButton from "@mui/material/IconButton";
 import InputAdornment from "@mui/material/InputAdornment";
 import LinearProgress from "@mui/material/LinearProgress";
 import Stack from "@mui/material/Stack";
+import Switch from "@mui/material/Switch";
 import TextField from "@mui/material/TextField";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
@@ -17,11 +20,12 @@ import Check from "@mui/icons-material/Check";
 import Close from "@mui/icons-material/Close";
 import DeleteOutline from "@mui/icons-material/DeleteOutlineOutlined";
 import EditOutlined from "@mui/icons-material/EditOutlined";
+import TuneOutlined from "@mui/icons-material/TuneOutlined";
 import Fingerprint from "@mui/icons-material/Fingerprint";
 import Devices from "@mui/icons-material/Devices";
 import PhonelinkLock from "@mui/icons-material/PhonelinkLock";
 import { api, errorKind, errorMessage } from "../api/client";
-import type { PairedClient, PendingPairing } from "../api/types";
+import type { ClientPermissions, PairedClient, PendingPairing } from "../api/types";
 import { ConfirmDialog, PageHeader } from "../components/common";
 import { useDaemon, useNow } from "../state/daemon";
 import { fingerprint, relative } from "../util/format";
@@ -149,6 +153,58 @@ function PendingCard({ request, deadline, focused }: { request: PendingPairing; 
   );
 }
 
+const PERMISSIONS: { key: keyof ClientPermissions; label: string; help: string }[] = [
+  { key: "launch", label: "Start applications", help: "It can always return to its own running session." },
+  {
+    key: "other_sessions",
+    label: "Use other devices' sessions",
+    help: "End, replace or take over what another device is playing.",
+  },
+  { key: "keyboard", label: "Keyboard", help: "Keys and typed text." },
+  { key: "pointer", label: "Mouse, touch and pen", help: "Everything that moves or clicks the pointer." },
+  { key: "controllers", label: "Controllers", help: "After turning this on, reconnect the stream or the controller." },
+  { key: "microphone", label: "Microphone", help: "Send its microphone to this PC." },
+];
+
+/// What one client may do. Each switch saves at once and applies to a running stream.
+export function PermissionsPanel({ client }: { client: PairedClient }) {
+  const daemon = useDaemon();
+  const [busy, setBusy] = useState(false);
+
+  const change = async (key: keyof ClientPermissions, allowed: boolean) => {
+    setBusy(true);
+    try {
+      await api.setClientPermissions(client.fingerprint, { ...client.permissions, [key]: allowed });
+    } catch (e) {
+      daemon.notify("error", errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", md: "1fr 1fr" }, columnGap: 3, rowGap: 1, pt: 2, pl: { md: 5 } }}>
+      {PERMISSIONS.map(({ key, label, help }) => (
+        <FormControlLabel
+          key={key}
+          sx={{ alignItems: "flex-start", mr: 0 }}
+          control={
+            <Switch checked={client.permissions[key]} disabled={busy} onChange={(event) => void change(key, event.target.checked)} />
+          }
+          label={
+            <Box sx={{ pt: 0.75 }}>
+              <Typography variant="body2">{label}</Typography>
+              <Typography variant="caption" color="text.secondary">
+                {help}
+              </Typography>
+            </Box>
+          }
+        />
+      ))}
+    </Box>
+  );
+}
+
 function ClientRow({ client }: { client: PairedClient }) {
   const daemon = useDaemon();
   const now = useNow(15000);
@@ -156,6 +212,8 @@ function ClientRow({ client }: { client: PairedClient }) {
   const [label, setLabel] = useState(client.label ?? "");
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const limited = PERMISSIONS.filter(({ key }) => !client.permissions[key]).length;
   const streaming = daemon.session?.phase !== "idle" && daemon.session?.phase !== undefined;
 
   const rename = async () => {
@@ -181,9 +239,9 @@ function ClientRow({ client }: { client: PairedClient }) {
 
   return (
     <Box sx={{ py: 2, px: 3 }}>
-      <Stack direction="row" sx={{ alignItems: "center", gap: 2 }}>
+      <Stack direction="row" sx={{ alignItems: "center", gap: 2, flexWrap: { xs: "wrap", md: "nowrap" } }}>
         <Devices color="action" />
-        <Box sx={{ flex: 1, minWidth: 0 }}>
+        <Box sx={{ flex: "1 1 200px", minWidth: 0 }}>
           {editing ? (
             <Stack direction="row" sx={{ gap: 1, alignItems: "center", maxWidth: 420 }}>
               <TextField
@@ -232,10 +290,24 @@ function ClientRow({ client }: { client: PairedClient }) {
               : "Not seen since Pyroshine started"}
           </Typography>
         </Box>
-        <Button color="error" variant="text" startIcon={<DeleteOutline />} onClick={() => setConfirm(true)}>
-          Revoke
-        </Button>
+        <Stack direction="row" sx={{ gap: 1, ml: "auto" }}>
+          <Button
+            color="inherit"
+            variant="text"
+            startIcon={<TuneOutlined />}
+            aria-expanded={expanded}
+            onClick={() => setExpanded(!expanded)}
+          >
+            {limited > 0 ? `Permissions (${limited} off)` : "Permissions"}
+          </Button>
+          <Button color="error" variant="text" startIcon={<DeleteOutline />} onClick={() => setConfirm(true)}>
+            Revoke
+          </Button>
+        </Stack>
       </Stack>
+      <Collapse in={expanded} unmountOnExit>
+        <PermissionsPanel client={client} />
+      </Collapse>
       <ConfirmDialog
         open={confirm}
         title="Revoke this client?"
@@ -246,7 +318,7 @@ function ClientRow({ client }: { client: PairedClient }) {
         onClose={() => setConfirm(false)}
       >
         {client.label ?? "This client"} will need to pair again before it can connect.
-        {streaming && " This also ends the current stream."}
+        {streaming && " If it owns the running session, that ends too."}
       </ConfirmDialog>
     </Box>
   );

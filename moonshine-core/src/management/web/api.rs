@@ -29,6 +29,7 @@ use hyper::body::Incoming;
 use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use moonshine_management::ManagementError;
+use moonshine_management::dto::ClientPermissions;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -75,6 +76,12 @@ struct ClientRequest {
 	fingerprint: String,
 	#[serde(default)]
 	label: String,
+}
+
+#[derive(Deserialize)]
+struct PermissionsRequest {
+	fingerprint: String,
+	permissions: ClientPermissions,
 }
 
 #[derive(Deserialize)]
@@ -319,6 +326,7 @@ impl SignedIn<'_> {
 			(&Method::POST, "pairing/reject") => self.reject_pairing(request).await,
 			(&Method::GET, "clients") => Ok(json(&management.op_clients()?)),
 			(&Method::POST, "clients/rename") => self.rename_client(request).await,
+			(&Method::POST, "clients/permissions") => self.set_client_permissions(request).await,
 			(&Method::POST, "clients/revoke") => self.revoke_client(request).await,
 
 			(&Method::GET, "config") => Ok(json(&json!({
@@ -468,6 +476,15 @@ impl SignedIn<'_> {
 		let rename: ClientRequest = read_json(request, SMALL_BODY).await?;
 		audit!(self, "rename_client");
 		self.management.op_rename_client(&rename.fingerprint, &rename.label)?;
+		Ok(no_content())
+	}
+
+	async fn set_client_permissions(&self, request: Request<Incoming>) -> Answer {
+		let change: PermissionsRequest = read_json(request, SMALL_BODY).await?;
+		audit!(self, "set_client_permissions");
+		self.management
+			.op_set_client_permissions(&change.fingerprint, change.permissions, &self.actor)
+			.await?;
 		Ok(no_content())
 	}
 

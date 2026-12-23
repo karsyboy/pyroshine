@@ -144,9 +144,23 @@ request, or a server restart needs a new attempt.
 ## Manage clients
 
 In **Clients**, the pencil renames a device. **Revoke** removes its trust at
-once, so it must pair again. Revoking **any** client ends the active stream,
-even another client's. Other clients stay trusted. Pairing times are shown for
-newer pairings; last-connection times cover the current server run.
+once, so it must pair again, and ends the running session if that client owns
+it. Other clients and their sessions are not affected. Pairing times are shown
+for newer pairings; last-connection times cover the current server run.
+
+**Permissions** decides what one client may do. A new client may do everything.
+Turn off:
+
+- **Start applications** for a device that should only return to its own game;
+- **Use other devices' sessions** so that it cannot end, replace or take over
+  what another device is playing;
+- **Keyboard**, **Mouse, touch and pen**, **Controllers** or **Microphone** to
+  ignore that input.
+
+Each switch is saved at once and applies to a running stream. The device shows
+"Another device is using this PC" or "This device may not start applications on
+this PC" when it is refused. See
+[client permissions](SECURITY_ADMINISTRATION.md#client-permissions).
 
 For certificate details and revoking from a terminal, see
 [security administration](SECURITY_ADMINISTRATION.md#revoke-a-client).

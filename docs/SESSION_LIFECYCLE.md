@@ -92,6 +92,14 @@ Negotiation invariants:
   and connect data, but dispatches only the peer that authenticates with the
   HTTPS-delivered AES-GCM key. Only that active peer extends the stream timeout
   and receives feedback.
+- The session record names its owner: the certificate that launched or last
+  resumed it, or none for a browser and local tools. Requests that end, replace
+  or resume a session carry a `SessionScope`, which the manager compares with the
+  owner under its lock, together with the change.
+- The authorization carries what the client may send. A paired client starts
+  with nothing; the web server applies its stored permissions before it answers
+  the launch or resume. A later change stays within the generation, so workers
+  must compare generations, not treat every authorization change as a new client.
 - Session keys (`session/keys.rs`) carry a server-owned generation; consumers
   detect changes by generation, never by the client's `rikeyid`. AES-GCM nonce
   counters for video and control belong to the key bytes through a
