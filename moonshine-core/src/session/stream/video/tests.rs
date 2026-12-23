@@ -31,7 +31,7 @@ use crate::session::stream::video::format::ChromaFormat;
 use crate::session::stream::video::format::ColorRange;
 use crate::session::stream::video::format::NegotiatedVideoFormat;
 use crate::session::stream::video::format::VideoCodec;
-use crate::session::stream::video::transport::fec::FecMode;
+use crate::session::stream::video::transport::fec::{FecChoice, FecMode};
 use crate::session::stream::video::transport::gso_socket;
 use crate::session::stream::video::transport::gso_socket::FramePacing;
 use crate::session::stream::video::transport::gso_socket::UdpGsoSocket;
@@ -1233,6 +1233,22 @@ async fn pause_is_acknowledged_before_start() {
 	tokio::time::timeout(Duration::from_secs(1), stop.wait_shutdown_complete())
 		.await
 		.unwrap();
+}
+
+/// Automatic parity comes off the bitrate while the stream runs, so none is
+/// taken off before; PyroWave keeps the host's settings.
+#[test]
+fn a_clients_error_correction_replaces_the_hosts_except_for_pyrowave() {
+	let config = VideoStreamConfig::default();
+	let mut ctx = VideoStreamContext {
+		fec_choice: FecChoice::Auto,
+		..Default::default()
+	};
+	assert_eq!(config.fec(&ctx).reserved(), 0);
+	ctx.fec_choice = FecChoice::Fixed(30);
+	assert_eq!(config.fec(&ctx).reserved(), 30);
+	ctx.format.codec = VideoCodec::PyroWave;
+	assert_eq!(config.fec(&ctx).reserved(), 20);
 }
 
 /// The negotiated PyroWave bitrate is bounded by the host's link at the

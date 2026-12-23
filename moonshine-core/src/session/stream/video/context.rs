@@ -3,6 +3,7 @@
 // The UDP bandwidth calibration probe (`crate::calibration`) reuses the
 // production sender so its datagrams leave with the stream's GSO cadence and pacing.
 use super::format::{ChromaFormat, NegotiatedVideoFormat, VideoCodec};
+use super::transport::fec::FecChoice;
 use super::transport::gso_socket::FramePacing;
 
 use super::pyrowave_protocol;
@@ -33,6 +34,9 @@ pub struct VideoStreamContext {
 
 	/// Minimum number of FEC packets to include for each frame.
 	pub minimum_fec_packets: u32,
+
+	/// The parity the client asks for (`VideoStreamConfig::fec`).
+	pub fec_choice: FecChoice,
 
 	/// Whether to apply QoS markings to video stream packets.
 	pub qos: bool,
@@ -202,6 +206,7 @@ impl VideoStreamContext {
 		changed!(packet_size, "packet size");
 		changed!(bitrate, "bitrate");
 		changed!(minimum_fec_packets, "minimum FEC packets");
+		changed!(fec_choice, "error correction");
 		changed!(qos, "QoS");
 		changed!(max_reference_frames, "max reference frames");
 		changed!(acknowledged_references, "acknowledged references");

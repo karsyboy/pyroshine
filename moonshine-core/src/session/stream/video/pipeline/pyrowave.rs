@@ -304,13 +304,7 @@ impl<'a> PyroWaveEpoch<'a> {
 		let config = &pipeline.config;
 		let quality_reference_bytes =
 			quality_reference_frame_bytes(ctx.width, ctx.height, ctx.format.chroma, ctx.format.bit_depth);
-		let mut fec = FecController::new(
-			config.fec_mode,
-			config.fec_percentage,
-			config.fec_min_percentage,
-			config.fec_max_percentage,
-			true,
-		);
+		let mut fec = config.fec(ctx).controller(true);
 		fec.limit_max(link_fec_ceiling(config, ctx, ctx.bitrate));
 		let link_bitrate = config.pyrowave_link_bitrate(ctx);
 		let parity = EncoderBudget::new(config.fec_mode, fec.percentage(), ctx.bitrate as u64);

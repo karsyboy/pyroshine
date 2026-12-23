@@ -14,6 +14,7 @@ use crate::session::stream::control::input::gamepad::ControllerIdentity;
 use crate::session::stream::control::input::touch::BARREL_ROLL_VERSION;
 use crate::session::stream::control::{clipboard, cursor, keyboard_layout, launch_curtain, overlay, pause};
 use crate::session::stream::video::pipeline_rates;
+use crate::session::stream::video::transport::fec::LossReport;
 
 /// What depends on the session a DESCRIBE answers for.
 #[derive(Clone, Copy, Debug, Default)]
@@ -53,7 +54,12 @@ impl From<&Config> for HostOffers {
 /// Clients send them only when they are listed.
 pub(crate) fn control_messages(offers: SessionOffers) -> Vec<u16> {
 	// The statistics overlay.
-	let mut messages = vec![overlay::HOST_TIMING, overlay::CLOCK_SYNC, pipeline_rates::MESSAGE_TYPE];
+	let mut messages = vec![
+		overlay::HOST_TIMING,
+		overlay::CLOCK_SYNC,
+		pipeline_rates::MESSAGE_TYPE,
+		LossReport::MESSAGE_TYPE,
+	];
 	if offers.game_mode {
 		messages.push(phase_lock::REPORT_MESSAGE_TYPE);
 		messages.push(cursor::REQUEST);
@@ -111,6 +117,7 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 		"<ControllerIdentityVersion>{}</ControllerIdentityVersion>\
 		 <ControllerPreparation>1</ControllerPreparation>\
 		 <CursorShapeVersion>{}</CursorShapeVersion>\
+		 <FecControlVersion>{}</FecControlVersion>\
 		 <GamepadOverrideVersion>1</GamepadOverrideVersion>\
 		 <HardwareMetricsVersion>{}</HardwareMetricsVersion>\
 		 <HostPlatform>linux</HostPlatform>\
@@ -120,6 +127,7 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 		 <QuickSuspendVersion>{}</QuickSuspendVersion>{optional}",
 		ControllerIdentity::VERSION,
 		cursor::VERSION,
+		LossReport::VERSION,
 		hardware_metrics::VERSION,
 		BARREL_ROLL_VERSION,
 		pipeline_rates::VERSION,

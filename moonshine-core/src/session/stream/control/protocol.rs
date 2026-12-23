@@ -3,7 +3,7 @@
 use crate::session::capture::frame::Hdr10Metadata;
 use crate::session::capture::phase_lock::{self, PhaseLockMessage};
 use crate::session::stream::video::pipeline_rates;
-use crate::session::stream::video::transport::fec::FrameFecStatus;
+use crate::session::stream::video::transport::fec::{FrameFecStatus, LossReport};
 
 use super::cipher::ENCRYPTION_TAG_LENGTH;
 use super::clipboard;
@@ -41,6 +41,7 @@ pub(super) enum ControlMessageType {
 	SetTriggerEffect = 0x5503,
 	/// Nightjar's display phase lock report (`a=x-rl-control` in DESCRIBE).
 	PhaseLockReport = phase_lock::REPORT_MESSAGE_TYPE,
+	LossReport = LossReport::MESSAGE_TYPE,
 	/// Questions for the client's statistics overlay (see `overlay`).
 	CaptureClock = overlay::CAPTURE_CLOCK_REQUEST,
 	ClockSync = overlay::CLOCK_SYNC,
@@ -79,6 +80,7 @@ impl TryFrom<u16> for ControlMessageType {
 			x if x == Self::FrameFecStatus as u16 => Ok(Self::FrameFecStatus),
 			x if x == Self::SetTriggerEffect as u16 => Ok(Self::SetTriggerEffect),
 			x if x == Self::PhaseLockReport as u16 => Ok(Self::PhaseLockReport),
+			x if x == Self::LossReport as u16 => Ok(Self::LossReport),
 			x if x == Self::CaptureClock as u16 => Ok(Self::CaptureClock),
 			x if x == Self::ClockSync as u16 => Ok(Self::ClockSync),
 			x if x == Self::HostTiming as u16 => Ok(Self::HostTiming),
@@ -135,6 +137,7 @@ pub(super) enum ControlMessage<'a> {
 	/// A display phase lock report, `None` for a version this host does not
 	/// read or implausible values.
 	PhaseLockReport(Option<PhaseLockMessage>),
+	LossReport(Option<LossReport>),
 	/// Clock probes and report requests of the client's overlay, `None` when
 	/// this host does not read them.
 	ClockProbe(Option<ClockProbe>),
@@ -263,6 +266,7 @@ impl<'a> ControlMessage<'a> {
 				require_body(body, phase_lock::REPORT_BYTES)?;
 				Ok(Self::PhaseLockReport(PhaseLockMessage::decode(body)))
 			},
+			ControlMessageType::LossReport => Ok(Self::LossReport(LossReport::decode(body))),
 			ControlMessageType::CaptureClock => Ok(Self::ClockProbe(ClockProbe::decode_capture(body))),
 			ControlMessageType::ClockSync => Ok(Self::ClockProbe(ClockProbe::decode_sync(body))),
 			ControlMessageType::HostTiming => Ok(Self::ReportRequest(ReportRequest::decode_host_timing(body))),

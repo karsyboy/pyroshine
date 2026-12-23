@@ -302,6 +302,7 @@ impl RtspServer {
 			packet_size,
 			bitrate,
 			minimum_fec_packets,
+			fec_choice: grant.options().fec,
 			qos: qos_type != "0",
 			format,
 			max_reference_frames,
@@ -411,7 +412,7 @@ impl RtspServer {
 				requested_bitrate_bps = video.bitrate,
 				bitrate_bps = link_bitrate,
 				link_mbps = video.link_mbps,
-				fec_percentage = self.video_config.least_fec_percentage(),
+				fec_percentage = self.video_config.fec(video).least(),
 				"Lowering the PyroWave bitrate to what the host's network link can send"
 			);
 			video.bitrate = link_bitrate;
@@ -464,7 +465,7 @@ impl RtspServer {
 		let requested = video.bitrate;
 		video.bitrate = video_bitrate_within(
 			requested,
-			self.video_config.worst_case_fec_percentage(),
+			self.video_config.fec(video).reserved(),
 			audio.audio_config.stream_config.bitrate as usize,
 		);
 		tracing::info!(

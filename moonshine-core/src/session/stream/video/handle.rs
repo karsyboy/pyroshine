@@ -7,7 +7,7 @@ use crate::session::stream::MediaDemand;
 use tokio::sync::{broadcast, mpsc, watch};
 // The UDP bandwidth calibration probe (`crate::calibration`) reuses the
 // production sender so its datagrams leave with the stream's GSO cadence and pacing.
-use super::transport::fec::FrameFecStatus;
+use super::transport::fec::{FrameFecStatus, LossReport};
 
 use super::context::VideoStreamContext;
 use super::transport::VideoPacketMessage;
@@ -27,6 +27,7 @@ pub(crate) struct VideoStreamHandle {
 	pub(super) reference_tx: broadcast::Sender<ReferenceReport>,
 	pub(super) reset_tx: std::sync::mpsc::Sender<pipeline::EpochActivation>,
 	pub(super) fec_feedback_tx: watch::Sender<FrameFecStatus>,
+	pub(super) loss_report_tx: watch::Sender<LossReport>,
 	/// Totals of the client's FEC reports, for management telemetry.
 	pub(super) counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 	/// Times and rates for the client's statistics overlay.
@@ -176,6 +177,11 @@ impl VideoStreamHandle {
 		self.fec_feedback_tx.send_replace(status);
 	}
 
+	/// What the client's link lost lately.
+	pub(crate) fn report_loss(&self, report: LossReport) {
+		self.loss_report_tx.send_replace(report);
+	}
+
 	/// The stream's start latch, for external triggering (e.g. bench binary).
 	pub(crate) fn start_latch(&self) -> StartLatch {
 		self.start.clone()
@@ -196,6 +202,7 @@ impl VideoStreamHandle {
 			reference_tx: broadcast::channel(16).0,
 			reset_tx: std::sync::mpsc::channel().0,
 			fec_feedback_tx: watch::channel(FrameFecStatus::default()).0,
+			loss_report_tx: watch::channel(LossReport::default()).0,
 			counters: Default::default(),
 			telemetry: Default::default(),
 			stats: broadcast::channel(256).0,

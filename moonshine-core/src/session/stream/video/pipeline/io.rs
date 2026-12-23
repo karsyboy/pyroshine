@@ -15,7 +15,7 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::handle::{ReferenceReport, VideoReconfigureCommand};
 use crate::session::stream::video::rate::RateReceiver;
 use crate::session::stream::video::transport::VideoPacketMessage;
-use crate::session::stream::video::transport::fec::FrameFecStatus;
+use crate::session::stream::video::transport::fec::{FrameFecStatus, LossReport};
 use crate::session::stream::video::{ClientTelemetry, FrameStats, VideoStreamConfig, VideoStreamContext};
 
 /// What the client and the session manager ask of the encoder.
@@ -32,6 +32,7 @@ pub(crate) struct EncoderCommands {
 	pub reconfigure: std::sync::mpsc::Receiver<VideoReconfigureCommand>,
 	pub rate: RateReceiver,
 	pub fec_feedback: watch::Receiver<FrameFecStatus>,
+	pub loss_reports: watch::Receiver<LossReport>,
 }
 
 pub(super) struct PipelineIo {

@@ -294,6 +294,9 @@ below `fec_min_percentage`): parity the link cannot carry is dropped together
 with the data it protects. A stream at the link's full bitrate therefore runs
 at the minimum parity.
 
+A client can choose the error correction of its own stream, except with PyroWave
+([Error correction chosen by the client](CLIENT_INTEGRATION.md#error-correction-chosen-by-the-client)).
+
 Large frames must fit representable Reed-Solomon blocks: at most 255 shards
 each, at most four blocks per frame in GameStream's header. At 1392-byte packets
 that keeps 20% parity only up to 848 data shards, about 1.1 Gb/s at 120 FPS; a

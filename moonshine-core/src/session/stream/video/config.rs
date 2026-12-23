@@ -1,10 +1,11 @@
 //! Configuration of the video stream.
 
+use super::VideoCodec;
 use super::transport::link_budget::PyroWavePacing;
 use serde::{Deserialize, Serialize};
 // The UDP bandwidth calibration probe (`crate::calibration`) reuses the
 // production sender so its datagrams leave with the stream's GSO cadence and pacing.
-use super::transport::fec::FecMode;
+use super::transport::fec::{FecMode, FecPolicy};
 
 use super::context::VideoStreamContext;
 use super::transport::{link_budget, packetizer};
@@ -111,23 +112,19 @@ impl VideoStreamConfig {
 }
 
 impl VideoStreamConfig {
-	/// The parity percentage a stream may reach: none when FEC is off, the
-	/// configured one when fixed, the upper bound when automatic.
-	pub fn worst_case_fec_percentage(&self) -> u8 {
-		match self.fec_mode {
-			FecMode::Off => 0,
-			FecMode::Fixed => self.fec_percentage,
-			FecMode::Auto => self.fec_max_percentage.max(self.fec_percentage),
-		}
-	}
-
-	/// The parity percentage a stream cannot go below: the configured one when
-	/// fixed, the lower bound when automatic.
-	pub fn least_fec_percentage(&self) -> u8 {
-		match self.fec_mode {
-			FecMode::Off => 0,
-			FecMode::Fixed => self.fec_percentage,
-			FecMode::Auto => self.fec_min_percentage,
+	/// The parity of a stream with `ctx`: the client's choice, except that
+	/// PyroWave keeps the host's.
+	pub(crate) fn fec(&self, ctx: &VideoStreamContext) -> FecPolicy {
+		let host = FecPolicy {
+			mode: self.fec_mode,
+			percentage: self.fec_percentage,
+			min: self.fec_min_percentage,
+			max: self.fec_max_percentage,
+		};
+		if ctx.format.codec == VideoCodec::PyroWave {
+			host
+		} else {
+			ctx.fec_choice.policy(host)
 		}
 	}
 
@@ -135,7 +132,7 @@ impl VideoStreamConfig {
 	/// stream's least FEC (automatic FEC then only uses the headroom left, see
 	/// [`link_budget::fec_ceiling`]). `None` when the link is unknown.
 	pub(crate) fn pyrowave_link_bitrate(&self, ctx: &VideoStreamContext) -> Option<usize> {
-		link_budget::max_video_bitrate(ctx.path_link_mbps(), ctx.packet_size, self.least_fec_percentage())
+		link_budget::max_video_bitrate(ctx.path_link_mbps(), ctx.packet_size, self.fec(ctx).least())
 			.map(|bps| usize::try_from(bps).unwrap_or(usize::MAX))
 	}
 }

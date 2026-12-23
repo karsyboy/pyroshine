@@ -53,6 +53,28 @@ Only the Vulkan Video encoder keeps such frames. It takes two more places in the
 buffer; where a large frame leaves none, the stream goes on without. VA-API, NVENC and
 PyroWave never mark a frame.
 
+## Error correction chosen by the client
+
+`FecControlVersion` 1 in `/serverinfo` offers it. `rlFecPercentage` on `/launch` or
+`/resume` picks the parity of an H.264, HEVC or AV1 stream:
+
+| Value | Effect |
+| --- | --- |
+| `host`, or absent | `[stream.video]` decides |
+| `auto` | Automatic, between 10% and 50%, starting at `fec_percentage`; inside the bitrate |
+| `0` to `255` | Fixed, at most 50%, on top of the video bitrate and within the client's total |
+| Anything else | The request is refused |
+
+The client's choice also replaces `fec_mode = "off"`. PyroWave keeps the PC's settings.
+
+With `auto`, control message `0x5539` sets the level. About once a second it counts the
+packets of the finished blocks and those that never arrived. Protection rises at once to
+three times the lost share plus two points, holds for 10 seconds and falls no further than
+the latest report asks. Loss that parity repaired does not raise it any further. A block
+that was lost still raises it at once, as described in
+[FEC policy](PYROWAVE.md#fec-policy). Nightjar sends the reports to every host that lists the
+message; without `auto` they change nothing.
+
 ## Clipboard
 
 Game Mode shares the clipboard of its applications with a client that has the

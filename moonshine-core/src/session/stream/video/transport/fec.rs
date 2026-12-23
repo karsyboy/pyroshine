@@ -13,6 +13,123 @@ pub enum FecMode {
 	Auto,
 }
 
+/// The parity a stream sends: the host's settings, or what its client chose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FecPolicy {
+	pub mode: FecMode,
+	/// The fixed parity, or where automatic parity starts.
+	pub percentage: u8,
+	pub min: u8,
+	pub max: u8,
+}
+
+impl FecPolicy {
+	pub(crate) fn controller(self, pyrowave: bool) -> FecController {
+		FecController::new(self.mode, self.percentage, self.min, self.max, pyrowave)
+	}
+
+	/// The parity to take off a stream's bitrate before it starts. Automatic
+	/// parity comes off as it changes ([`EncoderBudget`]), so nothing here.
+	pub(crate) fn reserved(self) -> u8 {
+		match self.mode {
+			FecMode::Fixed => self.percentage,
+			FecMode::Off | FecMode::Auto => 0,
+		}
+	}
+
+	/// The parity a stream cannot go below.
+	pub(crate) fn least(self) -> u8 {
+		match self.mode {
+			FecMode::Off => 0,
+			FecMode::Fixed => self.percentage,
+			FecMode::Auto => self.min,
+		}
+	}
+}
+
+/// The parity a client asks for (`rlFecPercentage`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FecChoice {
+	/// The host's settings.
+	#[default]
+	Host,
+	/// Follow the losses the client reports.
+	Auto,
+	/// A fixed share, in percent of the data.
+	Fixed(u8),
+}
+
+impl FecChoice {
+	/// The most parity a client gets.
+	const MAX: u8 = 50;
+	/// The least automatic parity. A client asks for it because its link loses
+	/// packets, and the first loss of a clean stretch should cost no frame.
+	const AUTO_MIN: u8 = 10;
+
+	/// `host`, `auto` or 0 to 255; `None` for anything else.
+	pub(crate) fn parse(value: &str) -> Option<Self> {
+		match value {
+			"host" => Some(Self::Host),
+			"auto" => Some(Self::Auto),
+			_ if value.bytes().all(|byte| byte.is_ascii_digit()) => value.parse().ok().map(Self::Fixed),
+			_ => None,
+		}
+	}
+
+	pub(crate) fn policy(self, host: FecPolicy) -> FecPolicy {
+		match self {
+			Self::Host => host,
+			Self::Auto => FecPolicy {
+				mode: FecMode::Auto,
+				percentage: host.percentage,
+				min: Self::AUTO_MIN,
+				max: Self::MAX,
+			},
+			Self::Fixed(share) => FecPolicy {
+				mode: FecMode::Fixed,
+				percentage: share.min(Self::MAX),
+				..host
+			},
+		}
+	}
+}
+
+/// What a client's link lost in about a second (control message `0x5539`). It
+/// also counts blocks of which nothing arrived, which no [`FrameFecStatus`]
+/// reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LossReport {
+	pub data_shards: u32,
+	pub parity_shards: u32,
+	pub missing_shards: u32,
+	pub unrecovered_blocks: u16,
+}
+
+impl LossReport {
+	pub(crate) const MESSAGE_TYPE: u16 = 0x5539;
+	/// `FecControlVersion` in `/serverinfo`.
+	pub(crate) const VERSION: u32 = 1;
+
+	/// `None` for a report that contradicts itself.
+	pub(crate) fn decode(body: &[u8]) -> Option<Self> {
+		let body: &[u8; 24] = body.first_chunk()?;
+		let word = |at: usize| u32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]);
+		let report = Self {
+			data_shards: word(8),
+			parity_shards: word(12),
+			missing_shards: word(16),
+			unrecovered_blocks: u16::from_le_bytes([body[20], body[21]]),
+		};
+		let interval_ms = u16::from_le_bytes([body[22], body[23]]);
+		(body[0] != 0 && u64::from(report.missing_shards) <= report.shards() && (250..=5000).contains(&interval_ms))
+			.then_some(report)
+	}
+
+	fn shards(&self) -> u64 {
+		u64::from(self.data_shards) + u64::from(self.parity_shards)
+	}
+}
+
 /// One decoded Sunshine `SS_FRAME_FEC_STATUS` report.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FrameFecStatus {
@@ -207,6 +324,13 @@ pub(crate) struct FecController {
 	/// Protection is not lowered before this instant: the client lost
 	/// packets recently.
 	hold_until: Option<std::time::Instant>,
+	/// A lost block raised protection since the last [`LossReport`], which
+	/// counts that block again.
+	raised_since_report: bool,
+	/// The protection the last [`LossReport`] asks for. A client that sends
+	/// them says what its link loses, so repaired loss no longer raises
+	/// protection step by step, and it falls only this far.
+	needed: Option<u8>,
 }
 
 impl FecController {
@@ -246,6 +370,8 @@ impl FecController {
 			pyrowave,
 			last_max_warning: None,
 			hold_until: None,
+			raised_since_report: false,
+			needed: None,
 		}
 	}
 
@@ -285,8 +411,11 @@ impl FecController {
 		self.window_reports += 1;
 		self.window_missing_data += missing_data;
 		if missing_data > 0 {
-			self.hold_until = Some(now + self.hold());
-			if missing_data <= usable_parity {
+			let recovered = missing_data <= usable_parity;
+			if !recovered || self.needed.is_none() {
+				self.hold_until = Some(now + self.hold());
+			}
+			if recovered {
 				self.window_recovered_blocks += 1;
 			} else {
 				self.window_unrecoverable_blocks += 1;
@@ -315,6 +444,7 @@ impl FecController {
 		self.current = raised.clamp(self.min, self.max);
 		self.clean_windows = 0;
 		if self.current != previous {
+			self.raised_since_report = true;
 			tracing::info!(
 				previous_fec_percentage = previous,
 				effective_fec_percentage = self.current,
@@ -322,6 +452,43 @@ impl FecController {
 				total_data_packets = report.total_data_packets,
 				frame_fec_percentage = report.fec_percentage,
 				"Raised automatic video FEC after an unrecoverable block"
+			);
+		}
+	}
+
+	/// Follow the loss of a whole interval: three times its share, because
+	/// losses come in bursts, and two points. A lost block no other report
+	/// mentioned adds a step. Lowering stays with the clean windows.
+	pub(crate) fn observe_interval(&mut self, report: LossReport, now: std::time::Instant) {
+		let raised = std::mem::take(&mut self.raised_since_report);
+		if self.mode != FecMode::Auto {
+			return;
+		}
+		if report.missing_shards == 0 {
+			self.needed = Some(self.min);
+			return;
+		}
+		let previous = self.current;
+		let needed = (u64::from(report.missing_shards) * 300).div_ceil(report.shards().max(1)) + 2;
+		let needed = u8::try_from(needed).unwrap_or(u8::MAX).clamp(self.min, self.max);
+		self.needed = Some(needed);
+		if needed >= self.current || report.unrecovered_blocks > 0 {
+			self.hold_until = Some(now + self.hold());
+			self.clean_windows = 0;
+		}
+		self.current = self.current.max(needed);
+		if report.unrecovered_blocks > 0 && !raised {
+			self.current = self.current.max(previous.saturating_add(4));
+		}
+		self.current = self.current.clamp(self.min, self.max);
+		if self.current != previous {
+			tracing::info!(
+				previous_fec_percentage = previous,
+				effective_fec_percentage = self.current,
+				missing_packets = report.missing_shards,
+				packets = report.shards(),
+				unrecovered_blocks = report.unrecovered_blocks,
+				"Raised automatic video FEC to the loss the client reported"
 			);
 		}
 	}
@@ -343,6 +510,8 @@ impl FecController {
 		}
 		self.clean_windows = 0;
 		self.hold_until = None;
+		self.raised_since_report = false;
+		self.needed = None;
 		self.restart_window(now);
 	}
 
@@ -368,10 +537,10 @@ impl FecController {
 		if self.window_unrecoverable_blocks > 0 {
 			// Already raised when the report arrived.
 			self.clean_windows = 0;
-		} else if self.window_recovered_blocks >= 3 || self.window_missing_data >= 6 {
+		} else if self.needed.is_none() && (self.window_recovered_blocks >= 3 || self.window_missing_data >= 6) {
 			self.current = self.current.saturating_add(2);
 			self.clean_windows = 0;
-		} else if self.window_recovered_blocks > 0 || self.window_missing_data > 0 {
+		} else if self.needed.is_none() && (self.window_recovered_blocks > 0 || self.window_missing_data > 0) {
 			self.current = self.current.saturating_add(1);
 			self.clean_windows = 0;
 		} else if self.hold_until.is_some_and(|until| now < until) {
@@ -388,7 +557,8 @@ impl FecController {
 				(5, 1)
 			};
 			if self.clean_windows >= clean_windows_before_decay {
-				self.current = self.current.saturating_sub(step);
+				let floor = self.needed.unwrap_or(0).min(self.current);
+				self.current = self.current.saturating_sub(step).max(floor);
 				self.clean_windows = 0;
 			}
 		}
@@ -450,6 +620,115 @@ mod tests {
 		for n in from..=to {
 			controller.tick(start + SECOND * n);
 		}
+	}
+
+	#[test]
+	fn a_client_chooses_within_bounds() {
+		let host = FecPolicy {
+			mode: FecMode::Off,
+			percentage: 20,
+			min: 0,
+			max: 25,
+		};
+		let policy = |value: &str| FecChoice::parse(value).map(|choice| choice.policy(host));
+		assert_eq!(policy("host"), Some(host));
+		let auto = policy("auto").unwrap();
+		assert_eq!((auto.mode, auto.min, auto.max), (FecMode::Auto, 10, 50));
+		assert_eq!((auto.reserved(), auto.least()), (0, 10));
+		let fixed = policy("30").unwrap();
+		assert_eq!((fixed.mode, fixed.reserved(), fixed.least()), (FecMode::Fixed, 30, 30));
+		assert_eq!(policy("255").unwrap().percentage, 50);
+		for refused in ["", "256", "-1", "+5", "Auto", "20%"] {
+			assert_eq!(policy(refused), None, "{refused}");
+		}
+	}
+
+	fn loss(missing: u32, unrecovered_blocks: u16) -> LossReport {
+		LossReport {
+			data_shards: 900,
+			parity_shards: 100,
+			missing_shards: missing,
+			unrecovered_blocks,
+		}
+	}
+
+	#[test]
+	fn loss_reports_are_checked() {
+		let encode = |version: u8, missing: u32, interval: u16| {
+			let mut body = vec![version, 0, 0, 0, 7, 0, 0, 0];
+			for word in [900, 100, missing] {
+				body.extend_from_slice(&u32::to_le_bytes(word));
+			}
+			body.extend_from_slice(&2u16.to_le_bytes());
+			body.extend_from_slice(&interval.to_le_bytes());
+			body
+		};
+		assert_eq!(LossReport::decode(&encode(1, 30, 1000)), Some(loss(30, 2)));
+		assert_eq!(LossReport::decode(&encode(0, 30, 1000)), None);
+		assert_eq!(
+			LossReport::decode(&encode(1, 1001, 1000)),
+			None,
+			"more missing than sent"
+		);
+		assert_eq!(LossReport::decode(&encode(1, 30, 100)), None);
+		assert_eq!(LossReport::decode(&encode(1, 30, 1000)[..23]), None);
+	}
+
+	#[test]
+	fn reported_loss_raises_protection_and_holds_it() {
+		let start = Instant::now();
+		let mut controller = auto(10, 10, 50, false, start);
+		controller.observe_interval(loss(0, 0), start);
+		assert_eq!(controller.percentage(), 10);
+		// 5% lost: three times that and two points.
+		controller.observe_interval(loss(50, 0), start);
+		assert_eq!(controller.percentage(), 17);
+		// The same loss does not add up, but a block lost to it adds a step.
+		controller.observe_interval(loss(50, 0), start);
+		assert_eq!(controller.percentage(), 17);
+		controller.observe_interval(loss(50, 1), start);
+		assert_eq!(controller.percentage(), 21);
+		clean_windows(&mut controller, start, 1, 9);
+		assert_eq!(controller.percentage(), 21, "held");
+		controller.observe_interval(loss(0, 0), start);
+		clean_windows(&mut controller, start, 10, 600);
+		assert_eq!(controller.percentage(), 10);
+		controller.observe_interval(loss(900, 9), start);
+		assert_eq!(controller.percentage(), 50);
+	}
+
+	/// Steady loss that parity repairs neither adds up nor keeps the level a
+	/// burst needed.
+	#[test]
+	fn repaired_loss_settles_at_what_the_client_needs() {
+		let start = Instant::now();
+		let mut controller = auto(20, 10, 50, false, start);
+		controller.observe_at(report(1, 30, 20, 20), start);
+		assert_eq!(controller.percentage(), 45);
+		for n in 1..=200u32 {
+			let now = start + SECOND * n;
+			controller.observe_at(report(u64::from(n) + 1, 4, 20, 45), now);
+			controller.observe_interval(loss(40, 0), now);
+			controller.tick(now);
+		}
+		// 4%: three times that and two points.
+		assert_eq!(controller.percentage(), 14);
+	}
+
+	/// The client reports a lost block at once and counts it again in its
+	/// interval.
+	#[test]
+	fn a_lost_block_raises_protection_once() {
+		let start = Instant::now();
+		let mut controller = auto(10, 10, 50, false, start);
+		controller.observe_at(report(1, 14, 10, 10), start);
+		let raised = controller.percentage();
+		assert_eq!(raised, 21);
+		controller.observe_interval(loss(24, 1), start);
+		assert_eq!(controller.percentage(), raised);
+		let mut fixed = FecController::new(FecMode::Fixed, 20, 0, 25, false);
+		fixed.observe_interval(loss(500, 9), start);
+		assert_eq!(fixed.percentage(), 20);
 	}
 
 	/// Parity stays inside the bitrate: the encoder's share drops at once

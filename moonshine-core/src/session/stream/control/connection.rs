@@ -891,6 +891,13 @@ impl ControlLoop {
 			ControlMessage::FrameFecStatus(status) => {
 				self.video.report_fec_status(status);
 			},
+			ControlMessage::LossReport(Some(report)) => {
+				tracing::trace!(?report, "The client reports its losses");
+				self.video.report_loss(report);
+			},
+			ControlMessage::LossReport(None) => {
+				tracing::debug!("Ignoring an unreadable loss report");
+			},
 			ControlMessage::PhaseLockReport(Some(message)) => {
 				self.send_phase_lock(match message {
 					PhaseLockMessage::Report(report) => PhaseLockUpdate::Report(report),
