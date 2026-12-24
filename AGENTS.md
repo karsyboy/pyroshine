@@ -67,7 +67,7 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | `session/capture/` | Capture backend seam, start/readiness contract, frame contract (`frame.rs`) and capture admission (`admission.rs`) |
 | `session/compositor/` | Game Mode capture backend: headless Smithay compositor, the capture steps (`state/`: scene, pacing, direct and composited export), protocol handlers (`handlers/`), focus, cursor, clipboard, Steam classification, input injection, XWayland, color management |
 | `desktop/` | Desktop Mode: the separately supervised output/audio guard (`guard.rs`, `guard/`), KDE/GNOME adapters (`native/`), lifecycle RPC, recovery and reconnect grace |
-| `session/stream/audio/` | The session's own PipeWire (`pipewire/`: daemons, sinks, clock, client microphone), Opus, audio FEC/encryption, UDP |
+| `session/stream/audio/` | Embedded PulseAudio-compatible server, Opus, audio FEC/encryption, UDP, client microphone |
 | `session/stream/control/` | ENet control protocol, peer authorization, clipboard sync, PC commands, input routing (`input/`), connected controllers (`input/gamepads.rs`), uhid virtual pads (`input/virtual_pad/`), feedback, clients that change their address (`roaming.rs`) |
 | `session/stream/video/` | Formats, negotiated context, stream handle, diagnostics; PyroWave C API (`pyrowave.rs`, `pyrowave/`) and negotiation (`pyrowave_protocol.rs`); HLG, Dolby Vision and packed 4:4:4 negotiation (`picture_protocol.rs`) |
 | `session/stream/video/adaptation.rs`, `adaptation/` | Bitrate that follows the network: arrival reports, delay estimate, controller and its simulated network |

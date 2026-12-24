@@ -16,7 +16,7 @@ use self::gamepad_buttons::GamepadButtons;
 use self::gamepads::{GamepadCommand, run_gamepad_handler};
 use self::mouse::MouseButtons;
 use self::ownership::FeedbackRoute;
-use self::pad_sound::PadSoundMessage;
+use self::pad_sound::PadSoundStatus;
 use self::touch::PointerEventKind;
 use self::touchpad::TouchpadMouse;
 use crate::session::capture::input::CaptureInputEvent;
@@ -82,14 +82,14 @@ impl InputHandler {
 		device_tag: Option<String>,
 		controllers: Vec<GamepadInfo>,
 	) -> Result<Self, StreamSetupError> {
-		let sound = gamepad_config.sound.clone();
+		let sound = gamepad_config.sound;
 		Self::with_gamepads(
 			input_tx,
 			stop_session_manager,
 			gamepad_config,
 			controllers,
 			move |info: &GamepadInfo, route: FeedbackRoute, identity: VirtualIdentity| {
-				Gamepad::new(info, route, identity, device_tag.as_deref(), sound.as_ref())
+				Gamepad::new(info, route, identity, device_tag.as_deref(), sound)
 			},
 		)
 	}
@@ -403,15 +403,8 @@ impl InputHandler {
 	}
 
 	/// Apply what the client says about the sound of one of its controllers.
-	pub async fn handle_pad_sound(&mut self, message: PadSoundMessage, feedback: &mpsc::Sender<FeedbackCommand>) {
-		let message = if self.permissions.microphone {
-			Some(message)
-		} else {
-			message.without_microphone()
-		};
-		if let Some(message) = message {
-			self.handle_event(InputEvent::PadSound(message), feedback).await;
-		}
+	pub async fn handle_pad_sound(&mut self, status: PadSoundStatus, feedback: &mpsc::Sender<FeedbackCommand>) {
+		self.handle_event(InputEvent::PadSound(status), feedback).await;
 	}
 
 	async fn handle_event(&mut self, event: InputEvent, feedback: &mpsc::Sender<FeedbackCommand>) {

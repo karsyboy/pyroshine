@@ -554,7 +554,7 @@ them as follows:
 | `<LaunchCurtainVersion>1` in `/serverinfo`, `a=x-rl-control:0x5548` in the DESCRIBE of a launch or resume that sent `rlLaunchCurtain=1` (both only with `[stream].launch_curtain`) | Nightjar [covers the stream](#launch-curtain) until the game's window is in front |
 | `<KeyboardLayoutVersion>1` in `/serverinfo`, `a=x-rl-control:0x553e` in DESCRIBE (Game Mode; both only with `[compositor.keyboard].layout = "client"`) | Nightjar tells the [layout of its keyboard](#keyboard-layout) |
 | `<AudioCodecs>3`, `<AudioHiResPcmVersion>1` and `<AudioLayouts>15` in `/serverinfo`, `a=x-rl-audio.*` in DESCRIBE | [Lossless sound](#lossless-sound), [7.1.4](#714-surround) and [repeated packets](#repeated-audio-packets) for a client that asks for them |
-| `a=x-rl-control:0x5533,0x5535` in DESCRIBE (Game Mode), with `0x5534` while `[stream.audio].microphone` is on | The [sound of a DualSense](NATIVE_CONTROLLERS.md#dualsense-sound-and-haptics) |
+| `a=x-rl-control:0x5533,0x5535` in DESCRIBE (Game Mode) | The [sound of a DualSense](NATIVE_CONTROLLERS.md#dualsense-sound-and-haptics) |
 | `<HdrFormats>` in `/serverinfo`, `a=x-rl-video.hdrFormats` in DESCRIBE | Nightjar picks an [HDR format](#hlg) for its display |
 | `a=x-rl-video.packed444Version:1` and `a=x-rl-video.packed444Modes` in DESCRIBE | Nightjar's Sharp color gets [full color without a 4:4:4 decoder](#full-color-without-a-444-decoder) |
 | `<HdrDynamicControl>1` in `/serverinfo` | Nightjar can ask for a stream [without HDR10+](#brightness-of-each-picture) |

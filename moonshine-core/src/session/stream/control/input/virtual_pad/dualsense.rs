@@ -7,8 +7,8 @@
 //! A Bluetooth pad gets its sound in output reports 0x32 to 0x39: a sequence byte, then packets,
 //! each with a type (its top bit set), a length and its data, then the CRC. The host reads the
 //! packets with the output state, with the actuators' samples (3 kHz, 8-bit, stereo) and with the
-//! speaker's Opus packet, which lasts as long as 32 of those samples. A USB pad has a sound card
-//! instead.
+//! speaker's Opus packet, which lasts as long as 32 of those samples. A USB pad would have a sound
+//! card instead; a virtual one has none.
 
 use std::time::{Duration, Instant};
 

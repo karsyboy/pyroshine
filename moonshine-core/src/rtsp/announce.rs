@@ -594,7 +594,11 @@ impl RtspServer {
 			qos: qos_type != "0",
 			audio_config,
 			encrypt_audio: encryption.audio,
-			listening: options.listening_or(self.audio_config.listening()),
+			listening: options
+				.listening
+				.or(options.remembered_listening)
+				.or(crate::clients::settings::listening(&options.settings))
+				.unwrap_or(self.audio_config.listening()),
 			sound_on_pc: options.sound_on_pc,
 			codec: choice.codec,
 			redundancy: false,

@@ -59,9 +59,8 @@ pub(in crate::sandbox) enum Hidden {
 #[derive(Debug, Default)]
 pub(in crate::sandbox) struct PrivateRuntime {
 	pub dir: PathBuf,
-	/// The entries to keep and where they appear: the compositor's Wayland
-	/// socket and the session's sound server.
-	pub binds: Vec<(PathBuf, PathBuf)>,
+	/// The host's entries to keep: the compositor's Wayland socket and the PulseAudio folder.
+	pub binds: Vec<PathBuf>,
 }
 
 /// The bwrap arguments, without the command.
@@ -121,8 +120,8 @@ pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 	if let Some(runtime) = &plan.private_runtime {
 		push(&[&"--dir", &"/run/user"]);
 		push(&[&"--perms", &"0700", &"--tmpfs", &runtime.dir]);
-		for (source, target) in &runtime.binds {
-			push(&[&"--bind", source, target]);
+		for path in &runtime.binds {
+			push(&[&"--bind", path, path]);
 		}
 		// Some applications assume the conventional runtime path. In this
 		// namespace only, point it at the private runtime, never the host's.
@@ -227,7 +226,7 @@ pub(super) fn env_value<'a>(envs: &'a [String], key: &str) -> Option<&'a str> {
 		.filter(|value| !value.is_empty())
 }
 
-/// The private runtime retains only the session's folder (its PipeWire) and the
+/// The private runtime retains only the session's PulseAudio folder and the
 /// compositor's Wayland socket. It never mounts a host session bus.
 pub(super) fn private_runtime(dir: &Path, spec: &LaunchSpec) -> PrivateRuntime {
 	let mut binds = vec![dir.join(&spec.session_name)];
@@ -238,15 +237,6 @@ pub(super) fn private_runtime(dir: &Path, spec: &LaunchSpec) -> PrivateRuntime {
 	}
 	binds.retain(|path| path.starts_with(dir) && path.exists());
 	binds.sort();
-	let mut binds: Vec<(PathBuf, PathBuf)> = binds.into_iter().map(|path| (path.clone(), path)).collect();
-	// The session's PipeWire also at the usual places, for clients that do not
-	// read `PIPEWIRE_REMOTE` or `PULSE_SERVER`, such as those in Steam's container.
-	for name in ["pipewire-0", "pulse"] {
-		let source = dir.join(&spec.session_name).join(name);
-		if source.exists() {
-			binds.push((source, dir.join(name)));
-		}
-	}
 	PrivateRuntime {
 		dir: dir.to_path_buf(),
 		binds,

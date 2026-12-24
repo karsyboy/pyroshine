@@ -21,8 +21,8 @@ sudo apt-get install -y --no-install-recommends \
 Other distributions need the matching development packages. With Nix,
 `nix develop` provides the Rust build environment.
 
-To run your build, the host also needs bubblewrap, `dbus-daemon`, Xwayland,
-PipeWire, WirePlumber 0.5 or newer and a working GPU driver; see
+To run your build, the host also needs bubblewrap, `dbus-daemon`, Xwayland and
+a working GPU driver; see
 [platform compatibility](INSTALLATION.md#platform-compatibility).
 
 ## Build

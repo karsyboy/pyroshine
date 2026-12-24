@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
@@ -41,8 +41,8 @@ pub(crate) struct ApplicationContext {
 	/// Game Mode: the compositor's input channel, for the keyboards and mice the
 	/// application creates through the uinput proxy.
 	pub seat_input: Option<calloop::channel::Sender<crate::session::capture::input::CaptureInputEvent>>,
-	/// The session's sound server.
-	pub audio: crate::session::stream::audio::AudioSockets,
+	/// Path to the PulseAudio socket created by the audio stream.
+	pub pulse_socket_path: PathBuf,
 	/// X11 display number reported by XWayland (e.g. `0` → `":0"`).
 	pub xdisplay: u32,
 	/// Wayland socket name reported by the compositor.
@@ -329,10 +329,7 @@ mod tests {
 			device_name: "test".into(),
 			sandbox: Default::default(),
 			seat_input: None,
-			audio: crate::session::stream::audio::AudioSockets {
-				pipewire: "/tmp/audio/pipewire-0".into(),
-				pulse: "/tmp/audio/pulse/native".into(),
-			},
+			pulse_socket_path: "/tmp/audio/socket".into(),
 			xdisplay: 5,
 			wayland_display: "wayland-pyroshine-test".into(),
 			hdr: true,
@@ -470,10 +467,7 @@ mod tests {
 				session_name,
 				sandbox: Default::default(),
 				seat_input: None,
-				audio: crate::session::stream::audio::AudioSockets {
-					pipewire: "/tmp/pyroshine-test-audio/pipewire-0".into(),
-					pulse: "/tmp/pyroshine-test-audio/pulse/native".into(),
-				},
+				pulse_socket_path: "/tmp/pyroshine-test-audio/native".into(),
 				xdisplay: 99,
 				wayland_display: "wayland-pyroshine-test".into(),
 				hdr: false,
@@ -526,57 +520,6 @@ mod tests {
 						.collect::<Vec<u32>>()
 				})
 				.collect()
-		}
-
-		/// The application reaches the session's PipeWire by its variables and,
-		/// for clients that do not read them, at the usual places; never the
-		/// desktop's.
-		#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-		#[ignore = "needs bubblewrap, pipewire, WirePlumber 0.5 and pactl: MOONSHINE_TEST_SANDBOX=1"]
-		async fn sandbox_applications_reach_only_the_sessions_sound_server() {
-			use crate::session::stream::audio::{AudioChannels, pipewire::SessionAudio};
-			require_sandbox();
-			let mut context = context("audio");
-			let directory = dirs::runtime_dir().unwrap().join(&context.session_name);
-			std::fs::create_dir_all(&directory).unwrap();
-			let stop = ShutdownManager::new();
-			let server = tokio::task::spawn_blocking({
-				let (directory, stop) = (directory.clone(), stop.clone());
-				move || SessionAudio::launch(&directory, AudioChannels::Stereo, None, stop)
-			})
-			.await
-			.unwrap()
-			.unwrap();
-			context.audio = server.sockets().clone();
-			let unit = context.unit_name.clone();
-			let results = tempfile::tempdir().unwrap();
-			let script = format!(
-				"cd {}; ask() {{ pactl get-default-sink > pulse-$1 2>&1; pw-cli ls Node > native-$1 2>&1; }}; ask set; \
-				 unset PULSE_SERVER PULSE_RUNTIME_PATH PIPEWIRE_REMOTE; ask unset; touch done; sleep 60",
-				results.path().display()
-			);
-			let cause = StopCauseSlot::default();
-			let application = Application::spawn(shell("Test", &script, 2), context, stop.clone(), cause).await;
-			let read = |name: &str| std::fs::read_to_string(results.path().join(name)).unwrap_or_default();
-			for _ in 0..100 {
-				if results.path().join("done").exists() {
-					break;
-				}
-				tokio::time::sleep(Duration::from_millis(50)).await;
-			}
-			let _ = stop_application_unit(&unit).await;
-			stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
-			stop.wait_shutdown_complete().await;
-			std::fs::remove_dir_all(&directory).unwrap();
-			assert!(application.is_ok(), "{:?}", application.err());
-			for variables in ["set", "unset"] {
-				assert_eq!(read(&format!("pulse-{variables}")).trim(), "moonshine", "{variables}");
-				let nodes = read(&format!("native-{variables}"));
-				assert!(
-					nodes.contains("\"moonshine\"") && !nodes.contains("alsa"),
-					"{variables}: {nodes}"
-				);
-			}
 		}
 
 		#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -958,11 +901,11 @@ mod tests {
 		assert!(env.contains(&"DISPLAY=:5".into()));
 		assert!(env.contains(&"WAYLAND_DISPLAY=wayland-pyroshine-test".into()));
 		assert!(env.contains(&"XDG_SESSION_TYPE=wayland".into()));
-		// PulseAudio and native PipeWire clients both reach the session's own
-		// server, never the user's.
-		assert!(env.contains(&"PULSE_SERVER=unix:/tmp/audio/pulse/native".into()));
-		assert!(env.contains(&"PULSE_RUNTIME_PATH=/tmp/audio/pulse".into()));
-		assert!(env.contains(&"PIPEWIRE_REMOTE=/tmp/audio/pipewire-0".into()));
+		// Audio reaches only the stream's server: PulseAudio clients by
+		// PULSE_SERVER, native PipeWire clients by a remote that never exists
+		// (they fall back to PulseAudio) instead of the user's PipeWire.
+		assert!(env.contains(&"PULSE_SERVER=unix:/tmp/audio/socket".into()));
+		assert!(env.contains(&"PIPEWIRE_REMOTE=/tmp/audio/no-pipewire".into()));
 		assert!(env.iter().all(|e| !super::config::obsolete_presentation_environment(
 			e.split('=').next().unwrap(),
 			e.split_once('=').unwrap().1

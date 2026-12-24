@@ -46,8 +46,6 @@ pub(crate) struct SessionOffers {
 	/// The host adapts the bitrate to the network. A client then stops doing so
 	/// itself.
 	pub adaptive_bitrate: bool,
-	/// The host takes a client's microphone.
-	pub microphone: bool,
 	/// Kinds of pictures beyond the stock ones.
 	pub picture: PictureOffers,
 }
@@ -92,11 +90,7 @@ pub(crate) fn control_messages(offers: SessionOffers) -> Vec<u16> {
 		messages.push(ModeRequest::MESSAGE_TYPE);
 		messages.push(display_luminance::MESSAGE_TYPE);
 		messages.push(text_field::MESSAGE_TYPE);
-		// A DualSense's sound, which needs the session's own sound server.
 		messages.push(pad_sound::CONTROL_MESSAGE);
-		if offers.microphone {
-			messages.push(pad_sound::MICROPHONE_MESSAGE);
-		}
 	}
 	if offers.screen_change {
 		messages.push(screen_change::MESSAGE_TYPE);

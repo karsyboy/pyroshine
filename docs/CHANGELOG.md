@@ -19,7 +19,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Sharp text on devices without 4:4:4.** Nightjar's Sharp color setting now gets full color inside an ordinary H.265 or AV1 stream, for devices whose decoder cannot do 4:4:4. (Based on upstream Moonshine's.)
 - **HDR screens can adapt to each picture.** The new setting **Tell HDR screens about each picture** sends HDR10+, or Dolby Vision when Nightjar asks for it, with H.265 and AV1. It is off by default. (Based on upstream Moonshine's.)
 - **HLG**, another kind of HDR, for devices whose screen prefers it. (Based on upstream Moonshine's.)
-- **DualSense controllers play the game's detailed vibration and speaker sound**, and games can use the controller's microphone, in Game Mode with Nightjar. (Based on upstream Moonshine's.)
+- **DualSense controllers play the detailed vibration and speaker sound** that a game sends to a Bluetooth DualSense, as games in GE-Proton can, in Game Mode with Nightjar. (Based on upstream Moonshine's.)
 - **Lossless sound** for devices that ask for it, and repeated sound packets while the network loses some. (Based on upstream Moonshine's.)
 - **7.1.4 surround sound** for devices that support it. (Based on upstream Moonshine's.)
 - **Safer pairing with Nightjar.** The PIN itself is no longer something that a listener on the network could work out. Nightjar uses this by itself, and Moonlight pairs as before. (Based on upstream Moonshine's.)
@@ -69,8 +69,6 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Changed
 
-- **Game Mode needs PipeWire and WirePlumber 0.5 or newer, so it no longer runs on Ubuntu 24.04** and distributions based on it, which have WirePlumber 0.4. Upgrade the distribution before you update Pyroshine. The packages depend on both programs.
-- **Sound arrives about 50 ms sooner in Game Mode.** Each session now runs its own PipeWire sound server instead of Pyroshine's own replacement, and programs that use PipeWire directly need no workarounds any more. (From upstream Moonshine, by Hans Gaiser.)
 - **Better picture in games that run slower than the stream.** With H.264, HEVC and AV1, a 30 FPS game in a 60 FPS stream used only half of the bitrate. Each frame may now be up to twice as large. (Based on upstream Moonshine's, by Hans Gaiser.)
 - **Fewer lost frames on slow network ports and adapters.** After a device loses three frames within two seconds, H.264, HEVC and AV1 frames are sent to it more slowly. (Based on upstream Moonshine's, by Hans Gaiser.)
 - **HDR games look right on SDR devices** (Game Mode). When a game shows HDR and the device you stream to does not, bright skies, fire and lamps keep their color and detail instead of turning into white or yellow patches. Plain white is slightly less bright than before in such games. SDR games and HDR streams are unchanged.

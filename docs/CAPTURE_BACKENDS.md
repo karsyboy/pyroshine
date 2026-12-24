@@ -149,7 +149,7 @@ for capability requirements and acceptance checks.
 | Capture pacing | Refresh timer, or presentation-driven flips | The capture source's frame delivery | Same |
 | Cursor and overlays | Late composition or GLES composition | Embedded by the desktop, or cursor metadata | Same |
 | Steam focus and overlays | The compositor's Steam model | Not controlled by Pyroshine | Not controlled by Pyroshine |
-| Audio | The session's own PipeWire | The desktop's audio output | Same |
+| Audio | The session's PulseAudio-compatible server | The desktop's audio output | Same |
 | Controllers | uhid virtual pads | Unchanged | Unchanged |
 
 ## Managed PipeWire completion and ownership

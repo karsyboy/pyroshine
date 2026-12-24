@@ -1,45 +1,36 @@
 //! The sound of a DualSense that the client has on USB or Bluetooth: the actuators'
-//! waveform, the pad's speaker (or headset) and its microphone.
+//! waveform and the pad's speaker (or headset).
 //!
-//! A game plays them in one of two ways, and both end here:
-//!
-//! - on the pad's sound card, which each such pad gets in the session's PipeWire
-//!   ([`crate::session::stream::audio::pipewire::pad_card`]);
-//! - in the output reports that Bluetooth pads take ([`super::virtual_pad`]), as
-//!   GE-Proton does for a pad without a sound card.
+//! A game plays them in the output reports that Bluetooth pads take
+//! ([`super::virtual_pad`]), as GE-Proton does. A virtual pad has no sound card, so
+//! a game that looks for the one of a USB pad finds none, and none of it records.
 //!
 //! The client gets message [`HAPTICS_MESSAGE`] for the actuators, in blocks of 1 ms
 //! so that an effect does not wait for its block to fill, and [`SPEAKER_MESSAGE`]
 //! for the speaker, each with a 12-byte header and 16-bit stereo samples at 48 kHz.
-//! Its microphone comes in the same form ([`MICROPHONE_MESSAGE`]), in blocks of up to
-//! 5 ms. A silent stream sends nothing, so that the pad goes back to its ordinary
-//! rumble. Based on Moonshine's.
+//! A silent stream sends nothing, so that the pad goes back to its ordinary rumble.
+//! Based on Moonshine's.
 //!
 //! Like the pad, all this outlives its client. The next one starts without any of
 //! it, until it announces a pad that plays sound.
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::ownership::FeedbackRoute;
-use crate::session::stream::audio::pipewire::SampleRing;
 use crate::session::stream::control::feedback::PadSoundCommand;
 
 pub(crate) const HAPTICS_MESSAGE: u16 = 0x5601;
 pub(crate) const SPEAKER_MESSAGE: u16 = 0x5533;
-pub(crate) const MICROPHONE_MESSAGE: u16 = 0x5534;
 /// What the client's pad has open (operation 1), the pad's volumes (2), and the
 /// host's answer to the former (3).
 pub(crate) const CONTROL_MESSAGE: u16 = 0x5535;
 
-/// The client's flags in [`CONTROL_MESSAGE`]: it plays the speaker, it records.
+/// The client's flag in [`CONTROL_MESSAGE`] for a speaker that plays. The others are
+/// for a microphone.
 const PLAYS: u8 = 1;
-const RECORDS: u8 = 2;
 
-/// Stereo frames in a block of the microphone, at most.
-pub(crate) const MICROPHONE_BLOCK: usize = 240;
 /// Stereo frames in a block for the actuators: 1 ms.
 pub(crate) const HAPTICS_BLOCK: usize = 48;
 /// Stereo frames in a block for the speaker: 2.5 ms. ENet does not split these
@@ -50,14 +41,6 @@ const HEADER_BYTES: usize = 12;
 const SILENT_FRAMES: usize = 960;
 /// How long the client's report of its pad holds. It sends one each second.
 const STATUS_HOLDS: Duration = Duration::from_secs(4);
-
-/// Where the pads' sound cards go, and whether they have a microphone.
-#[derive(Clone, Debug)]
-pub(crate) struct PadSoundConfig {
-	/// The session's PipeWire.
-	pub socket: PathBuf,
-	pub microphone: bool,
-}
 
 /// One frame of a stream: left and right.
 pub(crate) type Frame = [i16; 2];
@@ -113,13 +96,11 @@ pub(crate) struct PadSound {
 	pad: u8,
 	/// The client's pad plays the actuators' waveform now.
 	haptics: AtomicBool,
-	microphone_offered: bool,
 	route: FeedbackRoute,
 	/// The streams of the actuators and the speaker.
 	streams: [Mutex<Blocks>; 2],
 	/// What the client's pad has open, and when it said so.
 	status: Mutex<Option<(u8, Instant)>>,
-	microphone: Mutex<SampleRing>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -127,25 +108,23 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl PadSound {
-	pub fn new(pad: u8, microphone: bool, route: FeedbackRoute) -> Self {
+	pub fn new(pad: u8, route: FeedbackRoute) -> Self {
 		Self {
 			pad,
 			haptics: AtomicBool::new(false),
-			microphone_offered: microphone,
 			route,
 			streams: Default::default(),
 			status: Default::default(),
-			microphone: Mutex::new(SampleRing::new(2, MICROPHONE_BLOCK * 2, MICROPHONE_BLOCK * 6)),
 		}
 	}
 
 	/// A pad whose client has it, and what that client gets.
 	#[cfg(test)]
-	pub fn owned(pad: u8, microphone: bool) -> (Self, tokio::sync::mpsc::Receiver<super::FeedbackCommand>) {
+	pub fn owned(pad: u8) -> (Self, tokio::sync::mpsc::Receiver<super::FeedbackCommand>) {
 		let (owner, client) = tokio::sync::mpsc::channel(64);
 		let route = FeedbackRoute::new(pad, false, Default::default());
 		route.claim(&owner);
-		(Self::new(pad, microphone, route), client)
+		(Self::new(pad, route), client)
 	}
 
 	/// Whether the client's pad plays the actuators' waveform.
@@ -157,19 +136,13 @@ impl PadSound {
 	pub fn forget_client(&self) {
 		self.set_haptics(false);
 		*lock(&self.status) = None;
-		lock(&self.microphone).clear();
-	}
-
-	/// Whether the card has a microphone.
-	pub fn has_microphone(&self) -> bool {
-		self.microphone_offered
 	}
 
 	/// The game plays `frames` on `stream`.
 	pub fn play(&self, stream: Stream, frames: &[Frame]) {
 		let (kind, size, wanted) = match stream {
 			Stream::Haptics => (HAPTICS_MESSAGE, HAPTICS_BLOCK, self.haptics.load(Ordering::Relaxed)),
-			Stream::Speaker => (SPEAKER_MESSAGE, SPEAKER_BLOCK, self.has_open(PLAYS)),
+			Stream::Speaker => (SPEAKER_MESSAGE, SPEAKER_BLOCK, self.plays()),
 		};
 		if wanted {
 			lock(&self.streams[stream as usize]).push(self.pad, size, frames, |body| self.send(kind, body));
@@ -180,7 +153,7 @@ impl PadSound {
 	/// bytes of its output report, then the headphone, speaker and microphone
 	/// volumes, the route, the light and the mute bits.
 	pub fn control(&self, fields: [u8; 8]) {
-		if self.has_open(PLAYS | RECORDS) {
+		if self.plays() {
 			self.send_control(2, &fields);
 		}
 	}
@@ -188,16 +161,10 @@ impl PadSound {
 	/// The client's report of what its pad has open. The host answers what it takes.
 	pub fn set_status(&self, flags: u8) {
 		let before = lock(&self.status).replace((flags, Instant::now()));
-		let accepted = PLAYS | if self.microphone_offered { flags & RECORDS } else { 0 };
 		if before.map(|(before, _)| before) != Some(flags) {
-			tracing::debug!(
-				pad = self.pad,
-				flags,
-				accepted,
-				"The sound that the client's controller has"
-			);
+			tracing::debug!(pad = self.pad, flags, "The sound that the client's controller has");
 		}
-		self.send_control(3, &[accepted, 0, 0, 0]);
+		self.send_control(3, &[PLAYS, 0, 0, 0]);
 	}
 
 	fn send_control(&self, operation: u8, fields: &[u8]) {
@@ -210,65 +177,24 @@ impl PadSound {
 		self.route.deliver_sound(PadSoundCommand { kind, body });
 	}
 
-	/// The pad's microphone, from the client.
-	pub fn record(&self, samples: &[f32]) {
-		if self.microphone_offered {
-			lock(&self.microphone).push(samples);
-		}
-	}
-
-	/// Fill `out` with the pad's microphone, for the game.
-	pub fn read_microphone(&self, out: &mut [f32]) {
-		lock(&self.microphone).pop(out);
-	}
-
-	fn has_open(&self, flags: u8) -> bool {
-		lock(&self.status).is_some_and(|(open, at)| open & flags != 0 && at.elapsed() < STATUS_HOLDS)
+	/// The client's pad plays the speaker's sound now.
+	fn plays(&self) -> bool {
+		lock(&self.status).is_some_and(|(open, at)| open & PLAYS != 0 && at.elapsed() < STATUS_HOLDS)
 	}
 }
 
-/// What a client says about a pad's sound.
-#[derive(Debug, PartialEq)]
-pub(crate) enum PadSoundMessage {
-	Status { pad: u8, flags: u8 },
-	Microphone { pad: u8, samples: Vec<f32> },
+/// What a client says its pad has open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PadSoundStatus {
+	pub pad: u8,
+	pub flags: u8,
 }
 
-impl PadSoundMessage {
-	pub fn decode(kind: u16, body: &[u8]) -> Option<Self> {
-		let pad = u8::try_from(u16::from_le_bytes([*body.get(2)?, *body.get(3)?]))
-			.ok()
-			.filter(|pad| *pad < 16)?;
-		match (kind, body) {
-			(CONTROL_MESSAGE, [1, 1, _, _, flags @ 0..16, 0, 0, 0]) => Some(Self::Status { pad, flags: *flags }),
-			(MICROPHONE_MESSAGE, [1, 1, _, _, _, _, _, _, low, high, 0, 0, samples @ ..]) => {
-				let frames = usize::from(u16::from_le_bytes([*low, *high]));
-				let valid = (1..=MICROPHONE_BLOCK).contains(&frames) && samples.len() == frames * 4;
-				valid.then(|| Self::Microphone {
-					pad,
-					samples: (samples.as_chunks::<2>().0.iter())
-						.map(|sample| f32::from(i16::from_le_bytes(*sample)) / 32768.0)
-						.collect(),
-				})
-			},
+impl PadSoundStatus {
+	pub fn decode(body: &[u8]) -> Option<Self> {
+		match *body {
+			[1, 1, pad @ 0..16, 0, flags @ 0..16, 0, 0, 0] => Some(Self { pad, flags }),
 			_ => None,
-		}
-	}
-
-	/// What a client without the permission for a microphone may say.
-	pub fn without_microphone(self) -> Option<Self> {
-		match self {
-			Self::Status { pad, flags } => Some(Self::Status {
-				pad,
-				flags: flags & !RECORDS,
-			}),
-			Self::Microphone { .. } => None,
-		}
-	}
-
-	pub fn pad(&self) -> u8 {
-		match self {
-			Self::Status { pad, .. } | Self::Microphone { pad, .. } => *pad,
 		}
 	}
 }
@@ -291,7 +217,7 @@ mod tests {
 
 	#[test]
 	fn sound_goes_out_in_blocks_and_silence_ends_it() {
-		let (sound, mut client) = PadSound::owned(3, false);
+		let (sound, mut client) = PadSound::owned(3);
 		sound.play(Stream::Haptics, &[[258, -1]; 240]);
 		assert!(next(&mut client).is_none());
 		sound.set_haptics(true);
@@ -309,12 +235,12 @@ mod tests {
 
 	#[test]
 	fn the_speaker_plays_while_the_client_has_it_open() {
-		let (sound, mut client) = PadSound::owned(1, true);
+		let (sound, mut client) = PadSound::owned(1);
 		sound.play(Stream::Speaker, &[[1, 1]; 240]);
 		sound.play(Stream::Haptics, &[[1, 1]; 240]);
 		assert!(next(&mut client).is_none());
 		sound.set_status(3);
-		assert_eq!(next(&mut client), Some((0x5535, vec![1, 3, 1, 0, 3, 0, 0, 0])));
+		assert_eq!(next(&mut client), Some((0x5535, vec![1, 3, 1, 0, 1, 0, 0, 0])));
 		sound.play(Stream::Speaker, &[[1, 1]; 240]);
 		for _ in 0..2 {
 			let (kind, body) = next(&mut client).unwrap();
@@ -330,10 +256,9 @@ mod tests {
 	/// The pad outlives its client; nothing of its sound may.
 	#[test]
 	fn the_next_client_gets_nothing_it_did_not_ask_for() {
-		let (sound, mut first) = PadSound::owned(0, true);
+		let (sound, mut first) = PadSound::owned(0);
 		sound.set_haptics(true);
 		sound.set_status(3);
-		sound.record(&[0.5; MICROPHONE_BLOCK * 4]);
 		next(&mut first).unwrap();
 		sound.forget_client();
 		sound.route.revoke();
@@ -343,31 +268,17 @@ mod tests {
 		sound.play(Stream::Speaker, &[[1, 1]; 240]);
 		sound.control([0x20, 0, 0, 100, 0, 0, 0, 0]);
 		assert!(next(&mut first).is_none() && next(&mut second).is_none());
-		let mut recorded = [1.0; 8];
-		sound.read_microphone(&mut recorded);
-		assert_eq!(recorded, [0.0; 8]);
 	}
 
 	#[test]
-	fn the_clients_messages_are_checked() {
-		let status = PadSoundMessage::decode(0x5535, &[1, 1, 2, 0, 5, 0, 0, 0]);
-		assert_eq!(status, Some(PadSoundMessage::Status { pad: 2, flags: 5 }));
-		assert_eq!(PadSoundMessage::decode(0x5535, &[1, 1, 16, 0, 5, 0, 0, 0]), None);
-		assert_eq!(PadSoundMessage::decode(0x5535, &[1, 1, 2, 0, 16, 0, 0, 0]), None);
-		let message = [1, 1, 2, 0, 9, 0, 0, 0, 1, 0, 0, 0, 0, 0x40, 0, 0xc0];
-		let microphone = PadSoundMessage::decode(0x5534, &message).unwrap();
+	fn the_clients_report_is_checked() {
+		let status = |body: &[u8]| PadSoundStatus::decode(body);
 		assert_eq!(
-			microphone,
-			PadSoundMessage::Microphone {
-				pad: 2,
-				samples: vec![0.5, -0.5]
-			}
+			status(&[1, 1, 2, 0, 5, 0, 0, 0]),
+			Some(PadSoundStatus { pad: 2, flags: 5 })
 		);
-		assert_eq!(PadSoundMessage::decode(0x5534, &message[..15]), None);
-
-		// Without the permission for a microphone.
-		assert_eq!(microphone.without_microphone(), None);
-		let status = PadSoundMessage::Status { pad: 2, flags: 3 }.without_microphone();
-		assert_eq!(status, Some(PadSoundMessage::Status { pad: 2, flags: 1 }));
+		assert_eq!(status(&[1, 1, 16, 0, 5, 0, 0, 0]), None);
+		assert_eq!(status(&[1, 1, 2, 0, 16, 0, 0, 0]), None);
+		assert_eq!(status(&[1, 1, 2, 0, 5, 0, 0]), None);
 	}
 }

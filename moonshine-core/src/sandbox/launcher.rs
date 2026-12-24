@@ -1222,14 +1222,7 @@ mod tests {
 			run_entries: vec![("/run/user".into(), None)],
 			private_runtime: Some(PrivateRuntime {
 				dir: "/run/user/1000".into(),
-				binds: vec![
-					("/run/user/1000/moonshine".into(), "/run/user/1000/moonshine".into()),
-					("/run/user/1000/wayland-1".into(), "/run/user/1000/wayland-1".into()),
-					(
-						"/run/user/1000/moonshine/pipewire-0".into(),
-						"/run/user/1000/pipewire-0".into(),
-					),
-				],
+				binds: vec!["/run/user/1000/moonshine".into(), "/run/user/1000/wayland-1".into()],
 			}),
 			..Default::default()
 		};
@@ -1242,14 +1235,6 @@ mod tests {
 		assert!(has(
 			&a,
 			&["--bind", "/run/user/1000/wayland-1", "/run/user/1000/wayland-1"]
-		));
-		assert!(has(
-			&a,
-			&[
-				"--bind",
-				"/run/user/1000/moonshine/pipewire-0",
-				"/run/user/1000/pipewire-0"
-			]
 		));
 		assert!(!a.iter().any(|arg| arg.ends_with("/bus")));
 		assert!(!has(&a, &["--bind", "/run/user", "/run/user"]));
@@ -1268,7 +1253,7 @@ mod tests {
 			run_entries: vec![("/run/user".into(), None)],
 			private_runtime: Some(PrivateRuntime {
 				dir: runtime.clone(),
-				binds: vec![(runtime.join("wayland-1"), runtime.join("wayland-1"))],
+				binds: vec![runtime.join("wayland-1")],
 			}),
 			..Default::default()
 		};

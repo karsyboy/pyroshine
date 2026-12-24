@@ -82,39 +82,30 @@ For Windows-side enumeration and notifications through Wine or Proton, use the
 ## DualSense sound and haptics
 
 In Game Mode, a client's DualSense or DualSense Edge plays the detailed haptics
-and the speaker sound that a game has for it, and the game can hear the
-controller's microphone. Nothing needs to be set up on the host. The client must
-support it (Nightjar does) and the game must see a DualSense: the virtual model is
-DualSense or DualSense Edge, with either transport.
+and the speaker sound that a game sends to a Bluetooth controller. The client must
+support it (Nightjar does), and the virtual controller must be a DualSense or
+DualSense Edge with the Bluetooth transport, which is the default.
 
-A game reaches the controller in two ways, and both work:
-
-- **Its sound card.** Once the client announces a controller that plays haptics,
-  the session's PipeWire gets a card with the names of a real one
-  (`alsa_output.usb-Sony_Interactive_Entertainment_DualSense_Wireless_Controller-00.analog-surround-40`):
-  the speaker on the front channels, the actuators on the rear ones. It is never
-  the default output or microphone, and stays while the virtual controller does.
-- **Bluetooth output reports** `0x32` to `0x39`, which carry the same sound for a
-  controller without a card.
+The sound is taken from the Bluetooth output reports `0x32` to `0x39`, which
+GE-Proton writes, for example. The virtual controller has no sound card, so a game
+that plays only to the card of a USB controller gives ordinary rumble, and no game
+can record the controller's microphone. The
+[client's microphone](CONFIGURATION.md#streamaudio) is separate and works.
 
 | Message | Direction | Content |
 | --- | --- | --- |
 | `0x5601` | To the client | The actuators' waveform, 1 ms a message |
 | `0x5533` | To the client | The speaker, 2.5 ms a message |
-| `0x5534` | From the client | The microphone, up to 5 ms a message |
 | `0x5535` | Both | What the client's controller has open (each second), the host's answer, and the volumes that the game sets |
 
 Sound is 48 kHz, 16-bit stereo behind a 12-byte header. It goes to the client
 unreliably, because late sound is worth nothing, and stops after 20 ms of silence,
 so that the controller goes back to ordinary rumble. `0x5601` goes only to a
-controller whose arrival has capability `0x8000`, the others only while the
-client reports them open.
+controller whose arrival has capability `0x8000`, the speaker only while the
+client reports it open.
 
-The [device's permissions](SECURITY_ADMINISTRATION.md) apply: without
-**Controllers** none of this is taken, without **Microphone** the controller's
-microphone is refused, and `[stream.audio].microphone = false` removes it for
-everyone. Desktop Mode has no sound server of its own, so its controllers have no
-card and rumble as before.
+Without the [device's permission](SECURITY_ADMINISTRATION.md) **Controllers** none
+of this is taken. In Desktop Mode, controllers rumble as before.
 
 ## Choose a controller for a game
 
@@ -405,13 +396,6 @@ output-report feedback.
 
 ```sh
 cargo test --locked -p moonshine-core session::stream::control::input
-```
-
-A controller's sound card is tested with a real player and recorder in the
-session's PipeWire:
-
-```sh
-MOONSHINE_TEST_PIPEWIRE=1 cargo test -p moonshine-core a_controllers_sound_card -- --ignored --nocapture
 ```
 
 With `/dev/uhid` access, the device tests create real pads and check their

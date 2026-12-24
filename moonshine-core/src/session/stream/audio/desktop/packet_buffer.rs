@@ -2,8 +2,6 @@
 
 use std::collections::VecDeque;
 
-use crate::session::stream::audio::AudioChannels;
-
 /// Packets buffered before the oldest are dropped.
 pub(super) const MAX_BUFFERED_PACKETS: usize = 3;
 
@@ -18,10 +16,10 @@ pub(super) struct PacketBuffer {
 }
 
 impl PacketBuffer {
-	pub(super) fn new(channels: AudioChannels, packet_frames: usize) -> Self {
+	pub(super) fn new(channels: u8, packet_frames: usize) -> Self {
 		Self {
 			samples: VecDeque::new(),
-			channels: channels as usize,
+			channels: usize::from(channels),
 			packet_frames,
 			dropped: 0,
 			underruns: 0,
@@ -33,7 +31,7 @@ impl PacketBuffer {
 	}
 
 	/// Append captured samples, dropping the oldest whole frames beyond the bound.
-	pub(super) fn push(&mut self, samples: impl IntoIterator<Item = f32>) {
+	pub(super) fn push(&mut self, samples: &[f32]) {
 		self.samples.extend(samples);
 		let limit = self.packet_len() * MAX_BUFFERED_PACKETS;
 		if self.samples.len() > limit {
@@ -69,12 +67,12 @@ mod tests {
 
 	#[test]
 	fn packets_are_padded_with_silence_and_backlog_is_bounded() {
-		let mut buffer = PacketBuffer::new(AudioChannels::Stereo, 240);
+		let mut buffer = PacketBuffer::new(2, 240);
 		let mut out = Vec::new();
 		buffer.pop(&mut out);
 		assert_eq!(out, vec![0.0; 480]);
 		// Ten packets arrive at once (a stalled tick): only three remain.
-		buffer.push(vec![0.5; 4800]);
+		buffer.push(&vec![0.5; 4800]);
 		assert_eq!(buffer.samples.len(), 480 * MAX_BUFFERED_PACKETS);
 		for _ in 0..MAX_BUFFERED_PACKETS {
 			buffer.pop(&mut out);
@@ -83,7 +81,7 @@ mod tests {
 		buffer.pop(&mut out);
 		assert!(out.iter().all(|&s| s == 0.0));
 		// A partial period is kept at frame granularity and padded.
-		buffer.push([0.25; 6]);
+		buffer.push(&[0.25; 6]);
 		buffer.pop(&mut out);
 		assert_eq!(&out[..6], &[0.25; 6]);
 		assert!(out[6..].iter().all(|&s| s == 0.0));

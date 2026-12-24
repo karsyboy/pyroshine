@@ -39,9 +39,9 @@ impl Rng {
 	}
 }
 
-const KNOWN_TYPES: [u16; 25] = [
+const KNOWN_TYPES: [u16; 24] = [
 	0x0001, 0x0109, 0x010b, 0x010e, 0x0200, 0x0201, 0x0204, 0x0206, 0x0302, 0x0301, 0x0307, 0x5500, 0x5501, 0x5502,
-	0x5503, 0x5530, 0x5510, 0x5536, 0x5537, 0x553d, 0x5540, 0x554b, 0x553e, 0x5534, 0x5535,
+	0x5503, 0x5530, 0x5510, 0x5536, 0x5537, 0x553d, 0x5540, 0x554b, 0x553e, 0x5535,
 ];
 
 /// A client may wait for the answer to a message that DESCRIBE lists, so
@@ -57,7 +57,6 @@ fn every_advertised_control_message_is_handled() {
 		clipboard: true,
 		usb: true,
 		adaptive_bitrate: true,
-		microphone: true,
 		picture: Default::default(),
 	};
 	let advertised = crate::extensions::control_messages(everything);
@@ -92,7 +91,6 @@ fn fixtures() -> Vec<Vec<u8>> {
 		plaintext_control(0x5537, &[1; 16]),
 		plaintext_control(0x553d, &[1, 1, 0xe8, 0x03]),
 		plaintext_control(0x5535, &[1, 1, 2, 0, 3, 0, 0, 0]),
-		plaintext_control(0x5534, &[1, 1, 2, 0, 9, 0, 0, 0, 1, 0, 0, 0, 0, 0x40, 0, 0xc0]),
 		plaintext_control(0x5540, &[2, 1, 96, 0, 3]),
 		plaintext_control(0x3000, &[1]),
 		plaintext_control(0x5508, &[1, 1, 7, 0, 0, 0, 2, 0, 0, 0, b'h', b'i']),

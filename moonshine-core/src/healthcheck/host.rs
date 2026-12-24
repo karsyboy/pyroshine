@@ -99,28 +99,6 @@ pub(super) fn check_dbus_daemon(report: &mut HealthReport) {
 	}
 }
 
-/// Each Game Mode session runs a PipeWire and a WirePlumber of its own (fatal:
-/// without them, no application starts).
-pub(super) fn check_audio_server(report: &mut HealthReport) {
-	let start = Instant::now();
-	match crate::session::stream::audio::pipewire::check_host() {
-		Ok(wireplumber) => report.add_passed(
-			"Audio server",
-			format!("PipeWire and WirePlumber {wireplumber} are installed"),
-			start.elapsed().as_millis() as u64,
-		),
-		Err(error) => report.add_failed(
-			"Audio server",
-			format!(
-				"  {error}. Every Game Mode session runs its own PipeWire and WirePlumber (0.5 or newer) for the \
-				 application's sound.\n  Debian, Ubuntu 24.10 or newer: `sudo apt install pipewire wireplumber`\n  \
-				 Fedora: `sudo dnf install pipewire wireplumber`\n  Arch: `sudo pacman -S pipewire wireplumber`"
-			),
-			start.elapsed().as_millis() as u64,
-		),
-	}
-}
-
 pub(super) fn check_xdg_runtime(report: &mut HealthReport) {
 	let start = Instant::now();
 	match std::env::var("XDG_RUNTIME_DIR") {

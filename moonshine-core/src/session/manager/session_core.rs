@@ -305,7 +305,6 @@ impl<B: SessionBackend> SessionCore<B> {
 				adaptive_bitrate: false,
 				clipboard: false,
 				usb: false,
-				microphone: false,
 				picture: Default::default(),
 			};
 		};
@@ -319,7 +318,6 @@ impl<B: SessionBackend> SessionCore<B> {
 			picture: Default::default(),
 			clipboard: game_mode && clipboard,
 			usb,
-			microphone: false,
 			pause: live.record.application_unit.is_some_and(crate::sandbox::pausable),
 		}
 	}

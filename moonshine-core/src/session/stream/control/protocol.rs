@@ -11,7 +11,7 @@ use crate::session::stream::video::transport::fec::{FrameFecStatus, LossReport};
 use super::cipher::ENCRYPTION_TAG_LENGTH;
 use super::clipboard;
 use super::cursor::{self, CursorRequest};
-use super::input::pad_sound::{self, PadSoundMessage};
+use super::input::pad_sound::{self, PadSoundStatus};
 use super::keyboard_layout;
 use super::network;
 use super::overlay::{self, ClockProbe, ReportRequest};
@@ -73,8 +73,7 @@ pub(super) enum ControlMessageType {
 	Clipboard = clipboard::MESSAGE_TYPE,
 	/// The client plugs in or unplugs a USB device (see `crate::usb`).
 	Usb = crate::usb::message::MESSAGE,
-	/// A controller's microphone and what sound it has (see `input::pad_sound`).
-	PadMicrophone = pad_sound::MICROPHONE_MESSAGE,
+	/// What sound a controller has open (see `input::pad_sound`).
 	PadSoundControl = pad_sound::CONTROL_MESSAGE,
 }
 
@@ -117,7 +116,6 @@ impl TryFrom<u16> for ControlMessageType {
 			x if x == Self::PcCommand as u16 => Ok(Self::PcCommand),
 			x if x == Self::Clipboard as u16 => Ok(Self::Clipboard),
 			x if x == Self::Usb as u16 => Ok(Self::Usb),
-			x if x == Self::PadMicrophone as u16 => Ok(Self::PadMicrophone),
 			x if x == Self::PadSoundControl as u16 => Ok(Self::PadSoundControl),
 			_ => Err(()),
 		}
@@ -188,7 +186,7 @@ pub(super) enum ControlMessage<'a> {
 	PcCommand(Option<usize>),
 	Clipboard(Option<clipboard::Frame>),
 	Usb(&'a [u8]),
-	PadSound(Option<PadSoundMessage>),
+	PadSound(Option<PadSoundStatus>),
 	/// A type this server does not implement. Newer clients may send extension
 	/// messages; they are ignored rather than treated as errors.
 	Unknown(u16),
@@ -323,9 +321,7 @@ impl<'a> ControlMessage<'a> {
 			ControlMessageType::PcCommand => Ok(Self::PcCommand(pc_commands::decode(body))),
 			ControlMessageType::Clipboard => Ok(Self::Clipboard(clipboard::Frame::decode(body))),
 			ControlMessageType::Usb => Ok(Self::Usb(body)),
-			kind @ (ControlMessageType::PadMicrophone | ControlMessageType::PadSoundControl) => {
-				Ok(Self::PadSound(PadSoundMessage::decode(kind as u16, body)))
-			},
+			ControlMessageType::PadSoundControl => Ok(Self::PadSound(PadSoundStatus::decode(body))),
 		}
 	}
 

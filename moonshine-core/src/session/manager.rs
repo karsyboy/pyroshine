@@ -7,7 +7,7 @@
 //!   `Launched`, `Active`) or a transition that has checked the state out.
 //!   Absence of state therefore always means "a transition owns it", never idle.
 //! - `Stopping`: a single teardown task owns everything. Replacement waits for
-//!   it, so new sessions never race the previous session's ports, sound server,
+//!   it, so new sessions never race the previous session's ports, Pulse socket,
 //!   application unit or GPU objects.
 //!
 //! Slow work (systemd, compositor start, worker spawn, pause/reconfigure) runs
@@ -90,9 +90,8 @@ pub enum SessionShutdownReason {
 	VideoEncoderStopped,
 	/// Audio packet handler stopped unexpectedly.
 	AudioPacketHandlerStopped,
-	/// The audio source (the session's sound server, or Desktop Mode's capture)
-	/// stopped unexpectedly.
-	AudioServerStopped,
+	/// PulseAudio server stopped unexpectedly.
+	PulseServerStopped,
 	/// Audio encoder stopped unexpectedly.
 	AudioEncoderStopped,
 	/// Control stream stopped unexpectedly.
@@ -218,8 +217,6 @@ pub struct SessionManager {
 	/// `[stream.video].adaptive_bitrate`.
 	adaptive_bitrate: bool,
 	usb: Arc<UsbHost>,
-	/// `[stream.audio].microphone`.
-	microphone: bool,
 	/// What Game Mode streams can carry beyond the stock formats, and whether
 	/// Game Mode shows HDR.
 	picture: Arc<PictureModes>,
@@ -245,7 +242,6 @@ impl SessionManager {
 		let client_keyboard = config.compositor.keyboard.follows_client();
 		let adaptive_bitrate = config.video.adaptive_bitrate;
 		let usb = config.usb.clone();
-		let microphone = config.audio.microphone;
 		let picture = config.encoder_table.picture().clone();
 		let hdr = config.compositor.hdr;
 		let dynamic_hdr = config.video.dynamic_hdr;
@@ -269,7 +265,6 @@ impl SessionManager {
 			client_keyboard,
 			adaptive_bitrate,
 			usb,
-			microphone,
 			picture,
 			hdr,
 			dynamic_hdr,
@@ -469,7 +464,6 @@ impl SessionManager {
 			client_keyboard: offers.game_mode && self.client_keyboard,
 			adaptive_bitrate: settings.adaptive_bitrate.unwrap_or(self.adaptive_bitrate),
 			usb: offers.usb && self.usb.offered(),
-			microphone: self.microphone,
 			picture: PictureOffers::new(&modes, size, hdr, self.dynamic_hdr),
 			..offers
 		}

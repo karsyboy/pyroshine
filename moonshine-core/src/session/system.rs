@@ -12,16 +12,12 @@ use super::inhibit::SleepInhibitor;
 use super::lifecycle::StartLatch;
 use super::manager::{ModePlan, ResumePlan, SessionBackend, SessionManagerConfig, SessionShutdownReason, StartRequest};
 use crate::session::ids::AuthorizationGeneration;
-use crate::session::stream::audio::AudioChannels;
 use crate::session::stream::audio::AudioSource;
 use crate::session::stream::audio::AudioStream;
-use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::audio::AudioStreamContext;
-use crate::session::stream::audio::pipewire::AudioServerError;
 use crate::session::stream::control::ClientControls;
 use crate::session::stream::control::ControlStream;
 use crate::session::stream::control::ControlStreamContext;
-use crate::session::stream::control::input::pad_sound::PadSoundConfig;
 use crate::session::stream::encryption::EncryptionPolicy;
 use crate::session::stream::video::FrameStats;
 use crate::session::stream::video::VideoCodec;
@@ -34,7 +30,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use super::context::SessionContext;
-use super::unit::{application_unit_name, session_runtime_subdir};
+use super::unit::{application_unit_name, pulse_runtime_subdir};
 use super::{application, application_environment, capture, failure, frame_limit, keys, status, stream};
 
 /// Configuration and shared channels used to build production sessions.
@@ -203,28 +199,6 @@ fn stream_setup_failure(stream: &str, port: u16, error: &StreamSetupError) -> Se
 	))
 }
 
-/// The session's own PipeWire could not be started.
-fn audio_server_failure(error: &AudioServerError) -> SessionFailure {
-	tracing::error!(%error, "Cannot start the session's sound server");
-	SessionFailure::new(
-		"audio_server_failed",
-		"Pyroshine could not start the sound server of the session.",
-	)
-	.with_hint(format!(
-		"Install PipeWire and WirePlumber 0.5 or newer; the health check says what is missing. {}",
-		failure::SEE_SERVICE_LOG
-	))
-}
-
-/// The layout the application finds until its client negotiated one: what that
-/// client's stream will most likely have.
-fn launch_audio_layout(context: &SessionContext, config: &AudioStreamConfig) -> AudioChannels {
-	context
-		.options
-		.listening_or(config.listening())
-		.capture_channels(context.audio_channels)
-}
-
 fn start_failure(worker: Worker, error: &StreamSetupError) -> StreamError {
 	tracing::error!(%worker, %error, "Cannot start a stream");
 	StreamError::Start(worker)
@@ -281,19 +255,14 @@ impl InitializedSession {
 			foreground_tx,
 		);
 		let audio_source = match capture_backend {
-			CaptureBackend::Isolated => AudioSource::Session {
-				channels: launch_audio_layout(&context, &config.audio),
-			},
+			CaptureBackend::Isolated => AudioSource::Pulse,
 			CaptureBackend::Desktop => AudioSource::Desktop {
 				capture: config.desktop.audio,
 			},
 		};
 		let audio = AudioStream::new(config.audio.clone(), config.address.clone(), audio_source, stop.clone())
 			.await
-			.map_err(|error| match error {
-				StreamSetupError::AudioServer(error) => audio_server_failure(&error),
-				error => stream_setup_failure("audio", config.audio.port, &error),
-			})?
+			.map_err(|error| stream_setup_failure("audio", config.audio.port, &error))?
 			.with_counters(backend.counters.clone());
 		let video_stream = VideoStream::new(
 			config.video.clone(),
@@ -310,7 +279,7 @@ impl InitializedSession {
 		.await
 		.map_err(|error| stream_setup_failure("video", config.video.port, &error))?;
 		// Game Mode's pads go to the application's sandbox; Desktop Mode's to the desktop.
-		let device_name = crate::sandbox::unique_device_name(session_runtime_subdir());
+		let device_name = crate::sandbox::unique_device_name(pulse_runtime_subdir());
 		let device_tag = context
 			.application
 			.mode
@@ -320,11 +289,7 @@ impl InitializedSession {
 		let mut control = config.control.clone();
 		context.application.apply_gamepad_settings(&mut control.gamepad);
 		control.gamepad.client_choice = context.options.gamepad;
-		// The session's own sound server; Desktop Mode has none.
-		control.gamepad.sound = audio.sockets().map(|sockets| PadSoundConfig {
-			socket: sockets.pipewire.clone(),
-			microphone: config.audio.microphone,
-		});
+		control.gamepad.sound = context.application.mode.is_game();
 		// Desktop Mode starts no application that looks for them.
 		let controllers = if context.application.mode.is_game() {
 			context.options.controllers.clone()
@@ -425,10 +390,7 @@ impl InitializedSession {
 				hdr_metadata_rx,
 			});
 		};
-		let sockets = audio.sockets().cloned().ok_or_else(|| {
-			tracing::error!("An application was to be launched without a sound server");
-			SessionFailure::see_log("internal_error", "The session has no sound server.")
-		})?;
+		let pulse_socket_path = audio.pulse_socket_path.clone();
 		let limits = context.application.stream_limits;
 		let hdr = capabilities.hdr() && limits.allows_hdr();
 		let extra_env = application_environment::snapshot(&context, hdr);
@@ -442,10 +404,10 @@ impl InitializedSession {
 				ApplicationContext {
 					seat_input,
 					unit_name: application_unit_name().to_string(),
-					session_name: session_runtime_subdir().to_string(),
+					session_name: pulse_runtime_subdir().to_string(),
 					device_name,
 					sandbox: sandbox.clone(),
-					audio: sockets,
+					pulse_socket_path,
 					xdisplay: display.xdisplay,
 					wayland_display: display.wayland_display.clone(),
 					// Keep HDR-capable application paths enabled so a later reconnect can

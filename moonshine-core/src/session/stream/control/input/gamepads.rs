@@ -211,11 +211,11 @@ where
 					.await
 			},
 			InputEvent::GamepadUpdate(update) => self.update(&update, owner).await,
-			InputEvent::PadSound(message) => {
+			InputEvent::PadSound(status) => {
 				// The client may go on for a moment after a controller is gone.
-				if let Some(Some(slot)) = self.slots.lock().await.get_mut(usize::from(message.pad())) {
+				if let Some(Some(slot)) = self.slots.lock().await.get_mut(usize::from(status.pad)) {
 					slot.claim(owner);
-					slot.device.sound_message(&message);
+					slot.device.set_sound_status(status.flags);
 				}
 			},
 			// Haptics are always on.

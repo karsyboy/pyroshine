@@ -20,9 +20,9 @@
 #   vulkan-video-encode  a Vulkan device exposing VK_KHR_video_encode_queue
 #   xwayland             the Xwayland binary
 #   ffmpeg               the ffmpeg binary (decodes encoder output)
-#   session-pipewire     pipewire with its pw-play, pw-record and pw-dump, and WirePlumber 0.5 or newer
-#   pacat                libpulse's clients (pacat, parecord, pactl)
+#   pacat                libpulse's pacat client
 #   openal-info          OpenAL Soft's openal-info (1.23 or newer prefers PipeWire)
+#   pipewire             the user's PipeWire socket ($XDG_RUNTIME_DIR/pipewire-0)
 #   systemd-user         a reachable user systemd manager
 #   sandbox              bubblewrap that can nest a sandbox (the application sandbox)
 #   kde-wayland          a signed-in, unlocked KDE Wayland session
@@ -59,12 +59,6 @@ timeout = 60
 [[test]]
 name = "session::application::tests::sandbox::natural_exit_waits_for_host_cleanup_before_session_shutdown"
 requires = ["sandbox"]
-env = { MOONSHINE_TEST_SANDBOX = "1" }
-timeout = 60
-
-[[test]]
-name = "session::application::tests::sandbox::sandbox_applications_reach_only_the_sessions_sound_server"
-requires = ["sandbox", "session-pipewire", "pacat"]
 env = { MOONSHINE_TEST_SANDBOX = "1" }
 timeout = 60
 
@@ -236,124 +230,20 @@ requires = ["render-node", "xwayland"]
 timeout = 120
 
 [[test]]
-name = "session::stream::audio::pipewire::tests::a_frozen_application_stops_no_clock"
-requires = ["session-pipewire", "pacat"]
-env = { MOONSHINE_TEST_PIPEWIRE = "1" }
-timeout = 120
+name = "session::stream::audio::pulse_server::tests::receive::real_pulse_clients_play_every_layout_and_may_vanish"
+requires = ["pacat"]
+env = { MOONSHINE_TEST_PULSE_CLIENT = "1" }
 
 [[test]]
-name = "session::stream::audio::pipewire::tests::a_session_without_a_stream_stops_its_server"
-requires = ["session-pipewire"]
-env = { MOONSHINE_TEST_PIPEWIRE = "1" }
-timeout = 120
+name = "session::stream::audio::pulse_server::tests::receive::real_pulse_clients_record_the_microphone"
+requires = ["pacat"]
+env = { MOONSHINE_TEST_PULSE_CLIENT = "1" }
 
 [[test]]
-name = "session::stream::audio::pipewire::tests::a_stream_at_another_rate_keeps_its_quality"
-requires = ["session-pipewire", "pacat"]
-env = { MOONSHINE_TEST_PIPEWIRE = "1" }
-timeout = 120
-
-[[test]]
-name = "session::stream::audio::pipewire::tests::a_stream_bound_to_the_output_survives_a_new_layout"
-requires = ["session-pipewire"]
-env = { MOONSHINE_TEST_PIPEWIRE = "1" }
-timeout = 120
-
-[[test]]
-name = "session::stream::audio::pipewire::tests::an_older_streams_channels_keep_their_places"
-requires = ["session-pipewire", "pacat"]
-env = { MOONSHINE_TEST_PIPEWIRE = "1" }
-timeout = 120
-
-[[test]]
-name = "session::stream::audio::pipewire::tests::applications_play_on_across_reconnects"
-requires = ["session-pipewire", "pacat"]
-env = { MOONSHINE_TEST_PIPEWIRE = "1" }
-timeout = 120
-
-[[test]]
-name = "session::stream::audio::pipewire::tests::applications_record_the_microphone"
-requires = ["session-pipewire", "pacat"]
-env = { MOONSHINE_TEST_PIPEWIRE = "1" }
-timeout = 120
-
-[[test]]
-name = "session::stream::audio::pipewire::tests::channels_reach_their_speakers"
-requires = ["session-pipewire", "pacat"]
-env = { MOONSHINE_TEST_PIPEWIRE = "1" }
-timeout = 120
-
-[[test]]
-name = "session::stream::audio::pipewire::tests::clients_come_and_go"
-requires = ["session-pipewire", "pacat"]
-env = { MOONSHINE_TEST_PIPEWIRE = "1" }
-timeout = 120
-
-[[test]]
-name = "session::stream::audio::pipewire::tests::desktop_mode_records_another_pipewire"
-requires = ["session-pipewire", "pacat"]
-env = { MOONSHINE_TEST_PIPEWIRE = "1" }
-timeout = 120
-
-[[test]]
-name = "session::stream::audio::pipewire::tests::every_server_starts_on_a_busy_host"
-requires = ["session-pipewire"]
-env = { MOONSHINE_TEST_PIPEWIRE = "1" }
-timeout = 120
-
-[[test]]
-name = "session::stream::audio::pipewire::tests::a_controllers_sound_card_plays_on_the_clients_controller"
-requires = ["session-pipewire", "pacat"]
-env = { MOONSHINE_TEST_PIPEWIRE = "1" }
-timeout = 120
-
-[[test]]
-name = "session::stream::audio::pipewire::tests::openal_finds_the_sessions_output"
-requires = ["session-pipewire", "openal-info"]
-env = { MOONSHINE_TEST_PIPEWIRE = "1" }
-timeout = 120
-
-[[test]]
-name = "session::stream::audio::pipewire::tests::the_clock_runs_without_sound_and_stops_without_a_listener"
-requires = ["session-pipewire"]
-env = { MOONSHINE_TEST_PIPEWIRE = "1" }
-timeout = 120
-
-[[test]]
-name = "session::stream::audio::pipewire::tests::the_output_has_a_volume"
-requires = ["session-pipewire", "pacat"]
-env = { MOONSHINE_TEST_PIPEWIRE = "1" }
-timeout = 120
-
-[[test]]
-name = "session::stream::audio::pipewire::tests::the_pcs_speakers_play_the_session"
-requires = ["session-pipewire"]
-env = { MOONSHINE_TEST_PIPEWIRE = "1" }
-timeout = 120
-
-[[test]]
-name = "session::stream::audio::pipewire::tests::the_session_has_no_other_devices"
-requires = ["session-pipewire", "pacat"]
-env = { MOONSHINE_TEST_PIPEWIRE = "1" }
-timeout = 120
-
-[[test]]
-name = "session::stream::audio::pipewire::tests::the_sound_outlives_wireplumber_but_not_pipewire"
-requires = ["session-pipewire", "pacat"]
-env = { MOONSHINE_TEST_PIPEWIRE = "1" }
-timeout = 120
-
-[[test]]
-name = "session::stream::audio::tests::real_game_mode_audio_sessions_release_a_fixed_port"
-requires = ["session-pipewire"]
-env = { MOONSHINE_TEST_PIPEWIRE = "1" }
-timeout = 120
-
-[[test]]
-name = "session::stream::audio::pipewire::tests::latency_from_an_application_to_the_encoder"
-kind = "informational"
-requires = ["session-pipewire", "pacat"]
-env = { MOONSHINE_TEST_PIPEWIRE = "1" }
+name = "session::stream::audio::pulse_server::tests::receive::pipewire_preferring_clients_use_the_stream_server"
+requires = ["openal-info", "pipewire"]
+env = { MOONSHINE_TEST_PULSE_CLIENT = "1" }
+timeout = 60
 
 [[test]]
 name = "session::stream::control::input::gamepad::compatibility_tests::native_devices_join_their_threads_on_destruction"

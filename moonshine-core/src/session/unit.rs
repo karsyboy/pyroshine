@@ -1,4 +1,4 @@
-//! Names this process's application lifecycle and session directory.
+//! Names this process's application lifecycle and PulseAudio directory.
 
 /// Fixed name of the application's transient user-systemd unit. Only one
 /// session exists at a time, and a replacement cannot launch until the previous
@@ -12,7 +12,7 @@ static DEFAULT_UNIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::ne
 /// Make `name` this process's application unit when `MOONSHINE_APPLICATION_UNIT`
 /// does not name one. A second session manager on the account (the benchmark)
 /// calls this before its first session: starting a session stops a leftover
-/// unit of the same name and replaces the session's sound server, which would end a
+/// unit of the same name and replaces the PulseAudio socket, which would end a
 /// live server's session. Returns false (and changes nothing) for an invalid
 /// name, or once the name is in use.
 pub fn use_default_application_unit(name: &'static str) -> bool {
@@ -45,14 +45,14 @@ pub fn application_running() -> bool {
 	crate::sandbox::is_running(application_unit_name())
 }
 
-/// The `$XDG_RUNTIME_DIR` subdirectory of the sessions' sound server:
+/// The `$XDG_RUNTIME_DIR` subdirectory of the sessions' PulseAudio socket:
 /// `moonshine` for the server's unit, else the application unit's stem, so a
-/// benchmark or test instance does not replace the server's.
-pub fn session_runtime_subdir() -> &'static str {
-	runtime_subdir_for(application_unit_name())
+/// benchmark or test instance does not replace the server's socket.
+pub fn pulse_runtime_subdir() -> &'static str {
+	pulse_subdir_for(application_unit_name())
 }
 
-fn runtime_subdir_for(unit: &str) -> &str {
+fn pulse_subdir_for(unit: &str) -> &str {
 	if unit == APPLICATION_UNIT_NAME {
 		return "moonshine";
 	}
@@ -88,8 +88,8 @@ mod unit_name_tests {
 		}
 	}
 	#[test]
-	fn other_units_get_their_own_directory() {
-		assert_eq!(super::runtime_subdir_for("moonshine-session.service"), "moonshine");
-		assert_eq!(super::runtime_subdir_for("moonshine-bench.service"), "moonshine-bench");
+	fn other_units_get_their_own_pulse_directory() {
+		assert_eq!(super::pulse_subdir_for("moonshine-session.service"), "moonshine");
+		assert_eq!(super::pulse_subdir_for("moonshine-bench.service"), "moonshine-bench");
 	}
 }

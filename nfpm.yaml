@@ -130,9 +130,6 @@ overrides:
       - xwayland
       # Every Game Mode application runs in a bubblewrap sandbox.
       - bubblewrap
-      # Each Game Mode session runs its own PipeWire and WirePlumber for its sound.
-      - pipewire
-      - wireplumber (>= 0.5)
       - dbus-daemon
     # The tray opens the browser through the desktop portal or xdg-open;
     # libva is loaded at runtime for VA-API encoding (Intel GPUs).
@@ -159,9 +156,6 @@ overrides:
       - xorg-x11-server-Xwayland
       # Every Game Mode application runs in a bubblewrap sandbox.
       - bubblewrap
-      # Each Game Mode session runs its own PipeWire and WirePlumber for its sound.
-      - pipewire
-      - wireplumber >= 0.5
       - dbus-daemon
     recommends:
       - xdg-desktop-portal
@@ -186,7 +180,4 @@ overrides:
       - xorg-xwayland
       # Every Game Mode application runs in a bubblewrap sandbox.
       - bubblewrap
-      # Each Game Mode session runs its own PipeWire and WirePlumber for its sound.
-      - pipewire
-      - wireplumber
       - dbus

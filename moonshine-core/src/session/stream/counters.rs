@@ -3,7 +3,7 @@
 //! Each count is recorded where its event already happens: the client's FEC
 //! reports, keyframe and reference-invalidation requests and pings on the
 //! control stream, socket waits and host queue drops in the video sender,
-//! late mixes in the session's sound server. Recording is a relaxed atomic add,
+//! audio underruns in the Pulse server. Recording is a relaxed atomic add,
 //! once per event (at most once per frame), never per packet. The telemetry
 //! aggregator reads the counters once per statistics window and reports the
 //! difference; the maxima reset on each reading, which only that one reader

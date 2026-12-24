@@ -50,10 +50,10 @@ pub(crate) enum StreamSetupError {
 	Address(String),
 	#[error("cannot open the ENet host: {0}")]
 	Control(#[source] tokio_enet::Error),
-	#[error("no runtime directory for the session's sound server")]
+	#[error("no runtime directory for the PulseAudio socket")]
 	NoRuntimeDirectory,
-	#[error("cannot start the session's sound server: {0}")]
-	AudioServer(#[from] crate::session::stream::audio::pipewire::AudioServerError),
+	#[error("cannot open the PulseAudio socket: {0}")]
+	PulseSocket(#[source] std::io::Error),
 	#[error("cannot start the audio source: {0}")]
 	AudioSource(#[source] Box<dyn std::error::Error + Send + Sync>),
 	#[error("cannot {step} the Opus encoder: {source}")]

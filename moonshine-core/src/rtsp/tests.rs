@@ -1222,7 +1222,6 @@ async fn describe_offers_what_needs_our_compositor_in_game_mode_only() {
 			clipboard: false,
 			adaptive_bitrate: false,
 			usb: false,
-			microphone: false,
 			picture: Default::default(),
 		};
 		server
@@ -1235,13 +1234,6 @@ async fn describe_offers_what_needs_our_compositor_in_game_mode_only() {
 		control(true, false),
 		["0x5536,0x5537,0x553d,0x5539,0x5530,0x5540,0x5532,0x5531,0x553b,0x5535,0x5542,0x5533"]
 	);
-	// A controller's microphone only where the host takes one.
-	let microphone = crate::extensions::SessionOffers {
-		game_mode: true,
-		microphone: true,
-		..Default::default()
-	};
-	assert!(crate::extensions::control_messages(microphone).contains(&0x5534));
 	// Only for an application that can be paused.
 	assert!(control(true, true)[0].contains("0x554b"));
 	assert_eq!(control(false, false), ["0x5536,0x5537,0x553d,0x5539"]);

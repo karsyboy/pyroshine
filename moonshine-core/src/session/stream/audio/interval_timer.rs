@@ -1,5 +1,6 @@
-//! Periodic monotonic timerfd for the audio packet clocks, polled beside
-//! PipeWire's loop.
+//! Periodic monotonic timerfd for the audio packet clocks. Replaces the
+//! unmaintained `mio-timerfd` crate (which pinned the vulnerable mio 0.7); the
+//! fd is polled directly or registered with mio through `SourceFd`.
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::time::Duration;

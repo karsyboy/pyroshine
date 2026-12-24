@@ -1,6 +1,6 @@
 //! Audio settings, and the Opus layouts clients can negotiate.
 
-use super::CAPTURE_SAMPLE_RATE;
+use super::pulse_server::CAPTURE_SAMPLE_RATE;
 use serde::{Deserialize, Serialize};
 use strum_macros::Display;
 
@@ -415,7 +415,10 @@ pub struct AudioStreamContext {
 impl AudioStreamContext {
 	/// The channels the application plays in.
 	pub(crate) fn capture_channels(&self) -> AudioChannels {
-		self.listening.capture_channels(self.audio_config.channels)
+		match self.audio_config.channels {
+			AudioChannels::Stereo if self.listening.headphone_surround => AudioChannels::Surround71,
+			channels => channels,
+		}
 	}
 
 	/// The audio in each packet, in microseconds.

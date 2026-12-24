@@ -1190,7 +1190,7 @@ impl ControlLoop {
 					clipboard.follow_client(frame, allowed);
 				}
 			},
-			ControlMessage::PadSound(Some(message)) => self.input.handle_pad_sound(message, &self.feedback_tx).await,
+			ControlMessage::PadSound(Some(status)) => self.input.handle_pad_sound(status, &self.feedback_tx).await,
 			ControlMessage::ClockProbe(Some(probe)) => self.answer_clock_probe(probe, received).await,
 			ControlMessage::ReportRequest(Some(request)) => {
 				tracing::debug!(?request, "The client's statistics overlay asks for reports");

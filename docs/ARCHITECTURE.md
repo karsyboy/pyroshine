@@ -47,7 +47,7 @@ flowchart LR
     subgraph Session["Session (one at a time)"]
       COMP["session/compositor/<br/>headless Smithay + XWayland"]
       VID["stream/video/<br/>pipeline, packetizer, FEC, UDP"]
-      AUD["stream/audio/<br/>PipeWire, Opus, UDP"]
+      AUD["stream/audio/<br/>Pulse server, Opus, UDP"]
       CTL["stream/control/<br/>ENet control, input, feedback"]
     end
   end
@@ -60,7 +60,7 @@ flowchart LR
   RTSP --> MGR
   MGR --> Session
   APP -- "Wayland / XWayland surfaces" --> COMP
-  APP -- "PulseAudio, PipeWire" --> AUD
+  APP -- "PulseAudio protocol" --> AUD
   COMP -- "DMA-BUF frames" --> VID -- "RTP video" --> C
   AUD -- "RTP audio" --> C
   C -- "input, StartB, IDR, FEC status" --> CTL
@@ -86,7 +86,7 @@ flowchart LR
 | `session/capture/` | Capture backend selection, start and readiness contract, capabilities, output mode; the shared frame contract (`frame.rs`) and capture admission (`admission.rs`) | Scene, focus, encoding |
 | `session/compositor/` | The isolated capture backend: Wayland/XWayland server, scene, focus, cursor, Steam classification, output, capture and frame export | Codec negotiation, transport |
 | `session/stream/video/` | Import, convert and encode captured frames; packetize, protect, encrypt, pace and send | Scene composition |
-| `session/stream/audio/` | The session's own PipeWire (`pipewire/`), Opus encoding, FEC, encryption and UDP; the client microphone (`microphone.rs`: receive, decrypt, Opus decode, bounded playout feed) played as a source in the session's PipeWire or, in Desktop Mode, the desktop's | — |
+| `session/stream/audio/` | PulseAudio-compatible capture server, Opus encoding, FEC, encryption and UDP; the client microphone (`microphone.rs`: receive, decrypt, Opus decode, bounded playout feed) played as a Pulse source or a Desktop Mode PipeWire source | — |
 | `session/stream/control/` | ENet control channel, peer authorization, input decoding and routing, virtual controllers, client feedback | Wayland focus |
 | `management/` | Management operations behind the web interface and the local D-Bus transports: status, pairing, clients, configuration store, telemetry, history | Session, pairing or trust decisions (it calls the owners) |
 | `gpu_sensors/` | Capture GPU sensors and per-process GPU time for telemetry, support bundles and a client's overlay (`hardware_metrics.rs`) | Anything on a media path (it runs on blocking threads, once per second) |
@@ -150,13 +150,12 @@ runs on dedicated threads that communicate through bounded channels:
 | `video-pipeline` thread | DMA-BUF import, conversion and encoding (Pixelforge or PyroWave) |
 | `video-packetize` thread, one per encoder epoch | Awaits each encoded packet; packetization, FEC and encryption |
 | `video-tx` thread | Paces and sends packets over UDP; endpoint discovery and epoch activation |
-| `session-audio` thread | The session's `pipewire` and `wireplumber` processes, Pyroshine's sinks and microphone in them, and the clock that drives their graph |
+| `pulse-server` thread | PulseAudio protocol server for the application, including the microphone source's record streams |
 | Microphone receive task | Receives, decrypts and decodes the client's microphone datagrams into the playout feed; failures cost only the microphone |
 | `audio-encode` thread and audio packet task | Opus encoding, audio FEC/encryption and UDP send |
 | Control task | ENet service loop, message decoding, input routing, feedback |
 | `gamepad-input` thread | Virtual controller state updates |
 | `virtual-pad` thread, one per controller | The pad's uhid device: input reports, kernel requests (feature reports, rumble, LEDs) and feedback |
-| `pad-card` thread, one per DualSense whose client plays its sound | The pad's sound card in the session's PipeWire, with its own 1 ms clock |
 | Manager-owned tasks | Session transitions and teardown |
 | `library` thread | Application discovery, change detection and catalog publication, at nice 10 and idle I/O priority |
 
@@ -224,9 +223,8 @@ sequenceDiagram
    authorization generation and session keys, then initializes and launches the
    session: the compositor starts (with XWayland), and the application starts
    in its bubblewrap sandbox (`sandbox/`) with `WAYLAND_DISPLAY`, `DISPLAY`,
-   `PULSE_SERVER` and `PIPEWIRE_REMOTE`, which name the session's own sound
-   server (see [audio path](#audio-path)). That server starts before the
-   application.
+   `PULSE_SERVER` and a `PIPEWIRE_REMOTE` that never exists (see
+   [audio path](#audio-path)).
    A Steam command without `pre_command` hooks is refused first while another
    Steam client of the user runs (`session/steam_instance.rs`), since Steam's
    single-instance hand-off would open the game on the host's desktop. For a
@@ -434,36 +432,19 @@ capture, cadence, pipeline, transport, import and process summaries
 ## Audio path
 
 ```text
-application ─PulseAudio / PipeWire / ALSA─▶ pipewire + wireplumber ─▶ session-audio thread ─PCM─▶ audio-encode thread ─▶ audio packet task ─UDP─▶ client
-                                            (one pair per session)    (sink = graph driver)      Opus → optional AES-CBC → RS FEC
+application ─PulseAudio protocol─▶ pulse-server thread ─PCM─▶ audio-encode thread ─▶ audio packet task ─UDP─▶ client
+                                   (sink, resampling)        Opus → optional AES-CBC → RS FEC
 ```
 
-Each Game Mode session runs a `pipewire` and a `wireplumber` of its own
-(`stream/audio/pipewire/`), in the session's folder in the runtime directory.
-Their environment is their own: no session bus, no device monitors, and
-configuration and state in that folder, so they cannot open the computer's
-sound cards and the desktop's PipeWire does not see them. WirePlumber must be
-0.5 or newer, because older ones do not read that configuration. Applications
-find the server through `PULSE_SERVER` and `PIPEWIRE_REMOTE`, and in the sandbox
-also at the usual places in `$XDG_RUNTIME_DIR`. PipeWire speaks the PulseAudio
-protocol and converts sample formats and rates.
-
-- **One clock.** Pyroshine's sink is a stream that drives the graph: every 5 ms
-  the `session-audio` thread runs one cycle of 240 frames, and the mix that comes
-  back is a packet, or half of a 10 ms one. A tick without a mix sends silence,
-  and a mix that comes too late is dropped, so the client's delay never grows.
-  The cycle length and the PulseAudio server's request size belong together (see
-  `pipewire/daemon.rs`).
-- **One sink per speaker layout.** A client that reconnects with another layout
-  gets a new default sink; the earlier ones stay until the session ends, and
-  their mixes are folded into the stream's layout. Applications therefore never
-  lose their output. SDL falls silent for good when its output is removed, and
-  Wine binds a game's stream to one output. A WirePlumber hook
-  (`keep-target.lua`) leaves streams where they are, because WirePlumber
-  sometimes crosses the channels of a stream that it moves between layouts.
-- **Supervision.** A WirePlumber that exits is started again; what plays goes on
-  without it. PipeWire's exit ends the session. Both stop before the session's
-  shutdown completes, and with Pyroshine if it is killed.
+`stream/audio/pulse_server/` is an embedded PulseAudio-compatible server whose
+socket is passed to the application as `PULSE_SERVER`. Native PipeWire clients
+ignore that variable, and SDL3 (with SDL2 through sdl2-compat) and OpenAL Soft
+prefer PipeWire, so the sandbox's `PIPEWIRE_REMOTE` names a socket that never
+exists: they fail to reach the user's PipeWire, whose devices are the host's,
+and fall back to PulseAudio. It mixes and converts application streams into the
+negotiated layout (stereo, 5.1, 7.1 or 7.1.4). It is built in, instead of a
+PipeWire and WirePlumber per session, because those need WirePlumber 0.5, which
+Ubuntu 24.04 does not have.
 
 The encoder produces Opus packets of the negotiated duration (5 or 10 ms), or PCM
 packets cut from the same frames for a client that asks for them (`pcm.rs`), and
@@ -477,6 +458,10 @@ endpoint discovery and sending in `delivery.rs`. Reconnects follow the epoch bar
 
 The client chooses the layout; the Opus bitrate comes from
 `[stream.audio] quality` (see [audio quality](CLIENT_INTEGRATION.md#audio-quality)).
+The server's single Pulse thread serves every client, the capture clock and
+reconfiguration, so no client may hold it: a receive pass reads at most
+256 KiB before others get a turn, and unread replies above 64 MiB drop the
+client.
 
 ## Control and input path
 

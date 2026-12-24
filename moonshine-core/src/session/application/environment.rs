@@ -176,30 +176,42 @@ pub(super) async fn frame_limit_environment(
 	applied.variables
 }
 
-/// Build environment variables for the application based on the context (e.g. display, sound server).
+/// File name, in the session's audio directory, that `PIPEWIRE_REMOTE` names.
+/// Nothing ever listens there (see [`make_envs`]).
+const NO_PIPEWIRE_REMOTE: &str = "no-pipewire";
+
+/// Build environment variables for the application based on the context (e.g. display, PulseAudio socket).
 pub(crate) fn make_envs(
 	context: &ApplicationContext,
 	frame_limit: &[(String, String)],
 	config_env: &BTreeMap<String, String>,
 ) -> Result<Vec<String>, SessionFailure> {
-	let audio_dir = context.audio.pulse.parent().ok_or_else(|| {
+	let audio_dir = context.pulse_socket_path.parent().ok_or_else(|| {
 		tracing::error!("Failed to get parent directory of PulseAudio socket.");
 		SessionFailure::see_log("internal_error", "The audio socket path is invalid.")
 	})?;
 	// Build environment variables as "KEY=value" strings for systemd.
 	let mut envs: Vec<String> = vec![
-		format!("PULSE_SERVER=unix:{}", context.audio.pulse.display()),
+		format!("PULSE_SERVER=unix:{}", context.pulse_socket_path.display()),
 		format!("PULSE_RUNTIME_PATH={}", audio_dir.to_string_lossy()),
-		// Native PipeWire clients (SDL3, OpenAL Soft, JACK and ALSA through
-		// PipeWire's plugins) ignore PULSE_SERVER.
-		format!("PIPEWIRE_REMOTE={}", context.audio.pipewire.display()),
+		// The stream's audio server speaks only the PulseAudio protocol. Native
+		// PipeWire clients ignore PULSE_SERVER and would reach the user's real
+		// PipeWire through $XDG_RUNTIME_DIR, playing on the host's devices
+		// instead of the stream. SDL3 (and SDL2 through sdl2-compat) and OpenAL
+		// Soft prefer PipeWire; a remote that never exists makes them fall back
+		// to their PulseAudio backend, as PROTON_USE_PIPEWIRE does for Proton.
+		// Portal clients connect through a passed fd and are unaffected.
+		format!(
+			"PIPEWIRE_REMOTE={}",
+			audio_dir.join(NO_PIPEWIRE_REMOTE).to_string_lossy()
+		),
 		format!("DISPLAY=:{}", context.xdisplay),
 		format!("WAYLAND_DISPLAY={}", context.wayland_display),
 		// The isolated compositor is Wayland, even when XWayland is available.
 		// Applications such as input remappers use this to select their backend.
 		"XDG_SESSION_TYPE=wayland".to_string(),
-		// Proton's winepulse.drv is the most tested way to the session's
-		// PipeWire; winepipewire.drv would reach it too.
+		// Force Proton to use winepulse.drv instead of winepipewire.drv,
+		// so it respects PULSE_SERVER and routes audio through Moonshine.
 		"PROTON_USE_PIPEWIRE=0".to_string(),
 	];
 

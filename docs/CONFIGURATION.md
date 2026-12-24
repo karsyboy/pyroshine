@@ -604,10 +604,13 @@ client-supplied metadata as data in scripts, not as shell code.
 See [tips](TIPS.md) for Gamescope and hooks and the
 [environment example](../examples/application-hooks/README.md).
 
-In Game Mode an application's sound goes only to the stream. Each session runs a
-PipeWire of its own, which PulseAudio, PipeWire, JACK and ALSA applications (the
-last two through PipeWire's plugins) all find. It has one output and, with the
-microphone on, one input: the computer's own sound devices are not there.
+In Game Mode an application's sound goes only to the stream. PulseAudio clients
+reach Pyroshine's audio server through `PULSE_SERVER`; `PIPEWIRE_REMOTE` keeps
+native PipeWire clients away from the desktop's PipeWire, so libraries such as
+SDL and OpenAL Soft use PulseAudio instead. An application that can output only
+through PipeWire, JACK or ALSA's PipeWire plugin has no stream audio. To give
+one application the desktop's PipeWire anyway (its sound then plays on the
+host), set `env = { PIPEWIRE_REMOTE = "pipewire-0" }` for it.
 
 ```toml
 [[application]]
