@@ -11,6 +11,8 @@ RuntimeDirectoryMode=0700
 ExecStart=/usr/bin/pyroshine /home/%i/.config/moonshine/config.toml
 Environment=MOONSHINE_LOG=moonshine=info
 Restart=always
+# A GPU can appear late at boot: do not use up the start limit before its driver is ready.
+RestartSec=5
 # Let the main process stop its owned sandbox and host cleanup before systemd kills the cgroup.
 KillMode=mixed
 TimeoutStopSec=270

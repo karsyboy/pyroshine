@@ -40,6 +40,7 @@ use crate::webserver::WebserverConfig;
 
 mod api;
 mod assets;
+mod congestion;
 mod events;
 mod http;
 mod stream;

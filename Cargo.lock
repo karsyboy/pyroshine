@@ -2204,6 +2204,7 @@ dependencies = [
  "pixelforge",
  "pixelforge-ash",
  "pulseaudio",
+ "quinn-proto",
  "quinn-udp 0.6.3",
  "rayon",
  "rcgen",
