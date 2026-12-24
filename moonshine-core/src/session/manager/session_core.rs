@@ -12,6 +12,7 @@ use crate::session::keys::RtspKeyError;
 use crate::session::status::ManagerStatus;
 use crate::session::stream::cipher::SessionCiphers;
 use crate::session::stream::encryption::EncryptionMode;
+use crate::session::stream::video::PictureModes;
 use crate::session::stream::video::VideoStreamContext;
 use async_shutdown::ShutdownManager;
 use moonshine_management::dto::{ClientPermissions, ClientSettings};
@@ -305,6 +306,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				clipboard: false,
 				usb: false,
 				microphone: false,
+				picture: Default::default(),
 			};
 		};
 		let game_mode = live.record.context.application.mode.is_game();
@@ -314,11 +316,36 @@ impl<B: SessionBackend> SessionCore<B> {
 			screen_change: game_mode && screen_change,
 			client_keyboard: false,
 			adaptive_bitrate: false,
+			picture: Default::default(),
 			clipboard: game_mode && clipboard,
 			usb,
 			microphone: false,
 			pause: live.record.application_unit.is_some_and(crate::sandbox::pausable),
 		}
+	}
+
+	/// The size of the picture the client asked for over HTTP. The one it announces
+	/// can still be another.
+	pub(super) async fn requested_size(&self) -> Option<(u32, u32)> {
+		let mut guard = self.lock().await;
+		let resumed = guard.resume_request.as_ref().and_then(|request| request.resolution);
+		resumed.or_else(|| guard.live().map(|live| live.record.context.resolution))
+	}
+
+	/// What the encoders of a live desktop session's GPU can carry; `None` in
+	/// Game Mode and without a session.
+	pub(super) async fn desktop_picture_modes(&self) -> Option<Arc<PictureModes>> {
+		let mut guard = self.lock().await;
+		let live = guard.live()?;
+		if live.record.context.application.mode.is_game() {
+			return None;
+		}
+		let probed = live.record.desktop_video.as_ref();
+		Some(
+			probed
+				.map(|video| video.encoder_table.picture().clone())
+				.unwrap_or_default(),
+		)
 	}
 
 	/// The global startup advertisement belongs to Game Mode only. A stale

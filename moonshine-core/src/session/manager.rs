@@ -48,7 +48,8 @@ use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::control::ControlStreamConfig;
 use crate::session::stream::video::VideoStreamContext;
-use crate::session::stream::video::{EncoderTable, VideoStreamConfig};
+use crate::session::stream::video::picture_protocol::PictureOffers;
+use crate::session::stream::video::{EncoderTable, PictureModes, VideoStreamConfig};
 
 mod away;
 mod backend;
@@ -219,6 +220,12 @@ pub struct SessionManager {
 	usb: Arc<UsbHost>,
 	/// `[stream.audio].microphone`.
 	microphone: bool,
+	/// What Game Mode streams can carry beyond the stock formats, and whether
+	/// Game Mode shows HDR.
+	picture: Arc<PictureModes>,
+	hdr: bool,
+	/// `[stream.video].dynamic_hdr`.
+	dynamic_hdr: bool,
 	/// How long a session waits for its client before it counts as away.
 	client_patience: Duration,
 	pub(super) doctor: crate::session::doctor::StreamDoctor,
@@ -239,6 +246,9 @@ impl SessionManager {
 		let adaptive_bitrate = config.video.adaptive_bitrate;
 		let usb = config.usb.clone();
 		let microphone = config.audio.microphone;
+		let picture = config.encoder_table.picture().clone();
+		let hdr = config.compositor.hdr;
+		let dynamic_hdr = config.video.dynamic_hdr;
 		let backend = SystemSession {
 			config,
 			stats_tx: stats_tx.clone(),
@@ -260,6 +270,9 @@ impl SessionManager {
 			adaptive_bitrate,
 			usb,
 			microphone,
+			picture,
+			hdr,
+			dynamic_hdr,
 			client_patience: attach,
 			doctor: Default::default(),
 		})
@@ -448,11 +461,16 @@ impl SessionManager {
 	pub(crate) async fn offers(&self) -> crate::extensions::SessionOffers {
 		let offers = self.core.offers().await;
 		let settings = self.core.client_settings().await;
+		let size = self.core.requested_size().await;
+		let modes = self.picture_modes().await;
+		// A desktop is captured in SDR.
+		let hdr = offers.game_mode && self.hdr && self.stream_limits().await.allows_hdr();
 		crate::extensions::SessionOffers {
 			client_keyboard: offers.game_mode && self.client_keyboard,
 			adaptive_bitrate: settings.adaptive_bitrate.unwrap_or(self.adaptive_bitrate),
 			usb: offers.usb && self.usb.offered(),
 			microphone: self.microphone,
+			picture: PictureOffers::new(&modes, size, hdr, self.dynamic_hdr),
 			..offers
 		}
 	}
@@ -465,6 +483,14 @@ impl SessionManager {
 	#[cfg(test)]
 	pub(crate) fn set_usb(&mut self, usb: Arc<UsbHost>) {
 		self.usb = usb;
+	}
+
+	/// What the encoders of the live session's GPU can carry.
+	pub(crate) async fn picture_modes(&self) -> Arc<PictureModes> {
+		self.core
+			.desktop_picture_modes()
+			.await
+			.unwrap_or_else(|| self.picture.clone())
 	}
 
 	pub(crate) async fn requested_surround_params(&self) -> Option<crate::session::stream::audio::SurroundParams> {

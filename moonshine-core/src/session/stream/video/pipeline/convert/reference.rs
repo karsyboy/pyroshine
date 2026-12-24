@@ -4,7 +4,8 @@
 //! The equations follow the standards rather than the shader: luma weights
 //! Kr/Kb of Rec. ITU-R BT.709 / BT.2020 (non-constant luminance), Cb and Cr as
 //! scaled B-Y and R-Y differences, SMPTE ST 2084 (PQ), the IEC 61966-2-1 sRGB
-//! decoding function, the Rec. ITU-R BT.2087 primaries conversion, and the
+//! decoding function, the HLG OETF and OOTF of Rec. ITU-R BT.2100 (1000 nits,
+//! system gamma 1.2), the Rec. ITU-R BT.2087 primaries conversion, and the
 //! Rec. ITU-R BT.2100 / ITU-T H.273 quantization with round-to-nearest. 4:2:0
 //! chroma is the mean of the 2x2 co-sited pixels ([`ChromaSiting::Center`])
 //! or, left-sited, the [1 2 1]/4 horizontal filter around the even column
@@ -13,13 +14,15 @@
 //! may differ by one code where a value lies on a rounding boundary.
 
 use super::{ChromaSiting, ColorSpace, ConvertFormat};
+use crate::session::capture::frame::FrameColorSpace;
+use crate::session::stream::video::picture_protocol::packed_444_size;
 
 /// Color conversion parameters of one frame.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Color {
 	pub space: ColorSpace,
 	pub full_range: bool,
-	/// Nits of the SDR/scRGB reference white in the PQ conversions.
+	/// Nits of the SDR/scRGB reference white in the HDR conversions.
 	pub sdr_white_nits: f32,
 	/// 4:2:0 chroma position; ignored for 4:4:4.
 	pub siting: ChromaSiting,
@@ -57,6 +60,40 @@ fn pq(linear: f64) -> f64 {
 	((C1 + C2 * lm1) / (1.0 + C3 * lm1)).powf(M2)
 }
 
+fn pq_to_nits(signal: f64) -> f64 {
+	const M1: f64 = 2610.0 / 16384.0;
+	const M2: f64 = 2523.0 / 4096.0 * 128.0;
+	const C1: f64 = 3424.0 / 4096.0;
+	const C2: f64 = 2413.0 / 4096.0 * 32.0;
+	const C3: f64 = 2392.0 / 4096.0 * 32.0;
+	let power = signal.clamp(0.0, 1.0).powf(1.0 / M2);
+	10_000.0 * ((power - C1).max(0.0) / (C2 - C3 * power)).powf(1.0 / M1)
+}
+
+/// The HLG signal that a 1000 nit display with system gamma 1.2 shows as `nits`.
+fn hlg(nits: [f64; 3]) -> [f64; 3] {
+	const A: f64 = 0.178_832_77;
+	const B: f64 = 1.0 - 4.0 * A;
+	// 0.5 - A * ln(4 * A).
+	const C: f64 = 0.559_910_73;
+	const GAMMA: f64 = 1.2;
+	let display = nits.map(|c| (c / 1000.0).clamp(0.0, 1.0));
+	let luminance = 0.2627 * display[0] + 0.6780 * display[1] + 0.0593 * display[2];
+	display.map(|c| {
+		// Display light is scene light times the scene luminance to (gamma - 1).
+		let scene = if luminance > 0.0 {
+			(c / luminance.powf((GAMMA - 1.0) / GAMMA)).min(1.0)
+		} else {
+			0.0
+		};
+		if scene <= 1.0 / 12.0 {
+			(3.0 * scene).sqrt()
+		} else {
+			A * (12.0 * scene - B).ln() + C
+		}
+	})
+}
+
 fn srgb_to_linear(value: f64) -> f64 {
 	let value = value.clamp(0.0, 1.0);
 	if value <= 0.04045 {
@@ -87,13 +124,25 @@ fn bt709_to_bt2020([r, g, b]: [f64; 3]) -> [f64; 3] {
 /// sample in the source's signal encoding.
 pub(crate) fn ycbcr(rgb: [f32; 3], color: Color) -> [f64; 3] {
 	let rgb = rgb.map(f64::from);
-	let scale = f64::from(color.sdr_white_nits) / 10_000.0;
+	let white = f64::from(color.sdr_white_nits);
+	let scale = white / 10_000.0;
 	let signal = match color.space {
 		ColorSpace::Bt709 | ColorSpace::Bt2020 => rgb,
 		ColorSpace::SrgbToBt2020Pq => bt709_to_bt2020(rgb.map(srgb_to_linear)).map(|c| pq(c * scale)),
 		ColorSpace::Bt709LinearToBt2020Pq => bt709_to_bt2020(rgb).map(|c| pq(c * scale)),
 		ColorSpace::Gamma22ToSrgb => rgb.map(|c| linear_to_srgb(c.clamp(0.0, 1.0).powf(2.2))),
 		ColorSpace::Bt1886ToSrgb => rgb.map(|c| linear_to_srgb(c.clamp(0.0, 1.0).powf(2.4))),
+		ColorSpace::Bt2020PqToHlg => hlg(rgb.map(pq_to_nits)),
+		ColorSpace::Bt709LinearToHlg => hlg(bt709_to_bt2020(rgb).map(|c| c * white)),
+		ColorSpace::Gamma22ToBt2020Pq | ColorSpace::Bt1886ToBt2020Pq => {
+			let gamma = if color.space == ColorSpace::Gamma22ToBt2020Pq {
+				2.2
+			} else {
+				2.4
+			};
+			bt709_to_bt2020(rgb.map(|c| c.clamp(0.0, 1.0).powf(gamma))).map(|c| pq(c * scale))
+		},
+		ColorSpace::SrgbToHlg => hlg(bt709_to_bt2020(rgb.map(srgb_to_linear)).map(|c| c * white)),
 	};
 	let (kr, kb) = match color.space {
 		ColorSpace::Bt709 | ColorSpace::Gamma22ToSrgb | ColorSpace::Bt1886ToSrgb => (0.2126, 0.0722),
@@ -116,12 +165,27 @@ pub(crate) fn ycbcr(rgb: [f32; 3], color: Color) -> [f64; 3] {
 /// the SDR reference white and premultiplied again.
 #[cfg(test)]
 pub(crate) fn layer_signal([r, g, b, a]: [f64; 4], color: Color) -> [f64; 4] {
-	if !matches!(color.space, ColorSpace::Bt2020) || a <= 0.0 {
+	if !matches!(color.space, ColorSpace::Bt2020 | ColorSpace::Bt2020PqToHlg) || a <= 0.0 {
 		return [r, g, b, a];
 	}
 	let scale = f64::from(color.sdr_white_nits) / 10_000.0;
 	let [r, g, b] = bt709_to_bt2020([r / a, g / a, b / a].map(srgb_to_linear)).map(|c| pq(c * scale) * a);
 	[r, g, b, a]
+}
+
+/// The BT.2020 PQ signal of a captured pixel, for the picture's light.
+/// `white_nits`: the luminance of 1.0, for a source that is not PQ.
+pub(super) fn pq_signal(rgb: [f32; 3], space: FrameColorSpace, white_nits: f32) -> [f64; 3] {
+	let rgb = rgb.map(f64::from);
+	let gamma = |gamma: f64| rgb.map(|c| c.clamp(0.0, 1.0).powf(gamma));
+	let linear = match space {
+		FrameColorSpace::Bt2020Pq => return rgb.map(|c| c.clamp(0.0, 1.0)),
+		FrameColorSpace::ScrgbLinear => rgb,
+		FrameColorSpace::Srgb => rgb.map(srgb_to_linear),
+		FrameColorSpace::Gamma22 => gamma(2.2),
+		FrameColorSpace::Bt1886 => gamma(2.4),
+	};
+	bt709_to_bt2020(linear).map(|c| pq(c * f64::from(white_nits) / 10_000.0).min(1.0))
 }
 
 fn round_clamped(value: f64, bits: u32) -> u16 {
@@ -203,6 +267,91 @@ pub(crate) fn convert(
 		}
 	}
 	planes
+}
+
+/// Where a packed 4:4:4 picture of `coded` size keeps the chroma of picture pixel
+/// (x, y): an index into [`Planes::chroma`], or the two into [`Planes::luma`].
+enum PackedChroma {
+	Pair(usize),
+	Luma([usize; 2]),
+}
+
+fn packed_chroma((width, height): (u32, u32), x: u32, y: u32) -> PackedChroma {
+	let (width, half) = (width as usize, height as usize / 2);
+	let (x, y) = (x as usize, y as usize);
+	if x.is_multiple_of(2) {
+		PackedChroma::Pair(y * (width / 2) + x / 2)
+	} else {
+		let cb = (half + y) * width + x / 2;
+		PackedChroma::Luma([cb, cb + width / 2])
+	}
+}
+
+/// The 4:4:4 format with the samples of a 4:2:0 one.
+fn unpacked(format: ConvertFormat) -> ConvertFormat {
+	match format.bit_depth() {
+		10 => ConvertFormat::Yuv444P10,
+		_ => ConvertFormat::Yuv444,
+	}
+}
+
+/// Expected planes of `frame` as packed 4:4:4 in `format`, in an encoder input of
+/// `extent`. The rows below the packed picture repeat its last ones.
+pub(crate) fn pack_444(
+	format: ConvertFormat,
+	color: Color,
+	frame: (u32, u32),
+	extent: (u32, u32),
+	rgb: &dyn Fn(u32, u32) -> [f32; 3],
+) -> Planes {
+	let coded = packed_444_size(frame.0, frame.1);
+	assert!(extent.0 == coded.0 && extent.1 >= coded.1);
+	let padded = (coded.0, coded.1 / 2);
+	let picture = convert(unpacked(format), color, frame, padded, rgb, &|_| true);
+	let mut planes = Planes::new(extent, (extent.0 / 2, extent.1 / 2));
+	for y in 0..padded.1 {
+		for x in 0..padded.0 {
+			let index = (y * padded.0 + x) as usize;
+			planes.luma[index] = picture.luma[index];
+			let [cb, cr] = picture.chroma[index];
+			match packed_chroma(coded, x, y) {
+				PackedChroma::Pair(index) => planes.chroma[index] = [cb, cr],
+				PackedChroma::Luma(indices) => {
+					planes.luma[indices[0]] = cb;
+					planes.luma[indices[1]] = cr;
+				},
+			}
+		}
+	}
+	let width = extent.0 as usize;
+	for y in coded.1 as usize..extent.1 as usize {
+		let last = (coded.1 as usize - 1) * width;
+		planes.luma.copy_within(last..last + width, y * width);
+	}
+	for y in coded.1 as usize / 2..extent.1 as usize / 2 {
+		let last = (coded.1 as usize / 2 - 1) * (width / 2);
+		planes.chroma.copy_within(last..last + width / 2, y * (width / 2));
+	}
+	planes
+}
+
+/// The 4:4:4 picture of `frame` size in a decoded packed picture.
+#[cfg(test)]
+pub(crate) fn unpack_444(packed: &Planes, frame: (u32, u32)) -> Planes {
+	let coded = packed_444_size(frame.0, frame.1);
+	assert_eq!(packed.extent, coded);
+	let mut picture = Planes::new(frame, frame);
+	for y in 0..frame.1 {
+		for x in 0..frame.0 {
+			let index = (y * frame.0 + x) as usize;
+			picture.luma[index] = packed.luma[(y * coded.0 + x) as usize];
+			picture.chroma[index] = match packed_chroma(coded, x, y) {
+				PackedChroma::Pair(index) => packed.chroma[index],
+				PackedChroma::Luma(indices) => indices.map(|index| packed.luma[index]),
+			};
+		}
+	}
+	picture
 }
 
 /// Outcome of a plane comparison within the tolerance.

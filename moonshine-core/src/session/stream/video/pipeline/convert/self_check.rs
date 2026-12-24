@@ -8,6 +8,7 @@ use super::{
 	ChromaSiting, ColorSpace, ConversionQueueMode, ConvertFormat, ConverterConfig, InputConverter, SourceBinding,
 	reference,
 };
+use crate::session::stream::video::picture_protocol::packed_444_size;
 
 /// Frame and conversion extents of the self-check: one partial block in each
 /// direction, with edge padding in both directions for 4:2:0 and none for
@@ -57,22 +58,54 @@ impl std::fmt::Display for SelfCheckFailure {
 	}
 }
 
+/// What a self-check converts the pattern to.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SelfCheck<'a> {
+	pub format: ConvertFormat,
+	/// Packed 4:4:4 in `format`.
+	pub packed_444: bool,
+	/// The color conversions. The pattern is read as whatever each converts from.
+	pub spaces: &'a [ColorSpace],
+}
+
+impl SelfCheck<'static> {
+	/// What every stream in `format` needs.
+	pub(crate) fn basic(format: ConvertFormat) -> Self {
+		Self {
+			format,
+			packed_444: false,
+			spaces: &[ColorSpace::Bt709],
+		}
+	}
+}
+
 /// Convert the self-check pattern on `mode`'s queue and compare with
-/// [`reference`] (BT.709, limited range). Stream setup runs it for every
-/// converter; the health check runs it for every format a verified profile
-/// needs.
+/// [`reference`] (limited range). Stream setup runs it for every converter; the
+/// health check runs it for everything it offers.
 pub(crate) fn self_check(
 	context: &VideoContext,
 	mode: ConversionQueueMode,
-	format: ConvertFormat,
+	check: SelfCheck<'_>,
 ) -> Result<(), SelfCheckFailure> {
-	self_check_inner(context, mode, format).map_err(|detail| SelfCheckFailure { format, detail })
+	self_check_inner(context, mode, check).map_err(|detail| SelfCheckFailure {
+		format: check.format,
+		detail,
+	})
 }
 
-fn self_check_inner(context: &VideoContext, mode: ConversionQueueMode, format: ConvertFormat) -> Result<(), String> {
+fn self_check_inner(context: &VideoContext, mode: ConversionQueueMode, check: SelfCheck<'_>) -> Result<(), String> {
+	let SelfCheck {
+		format,
+		packed_444,
+		spaces,
+	} = check;
 	let frame = SELF_CHECK_FRAME;
-	let subsampled = format.subsampled();
-	let extent = if subsampled {
+	let subsampled = format.subsampled() && !packed_444;
+	let extent = if packed_444 {
+		// Higher than the packed picture, as an encoder's input can be.
+		let (width, height) = packed_444_size(frame.0, frame.1);
+		(width, height + 16)
+	} else if subsampled {
 		(frame.0.next_multiple_of(2), frame.1.next_multiple_of(2))
 	} else {
 		frame
@@ -87,6 +120,8 @@ fn self_check_inner(context: &VideoContext, mode: ConversionQueueMode, format: C
 			row_alignment: 4,
 			color_space: ColorSpace::Bt709,
 			full_range: false,
+			conversions: spaces,
+			packed_444,
 		},
 		true,
 	)?;
@@ -105,7 +140,17 @@ fn self_check_inner(context: &VideoContext, mode: ConversionQueueMode, format: C
 	} else {
 		&[ChromaSiting::Center]
 	};
-	for &siting in sitings {
+	for (&space, &siting) in spaces
+		.iter()
+		.flat_map(|space| sitings.iter().map(move |siting| (space, siting)))
+	{
+		let color = reference::Color {
+			space,
+			full_range: false,
+			sdr_white_nits: 203.0,
+			siting,
+		};
+		converter.set_color(space, color.full_range, color.sdr_white_nits);
 		converter.set_chroma_siting(siting);
 		converter
 			.convert_to_host(
@@ -120,38 +165,31 @@ fn self_check_inner(context: &VideoContext, mode: ConversionQueueMode, format: C
 			)
 			.map_err(|e| format!("conversion failed: {e}"))?;
 		let actual = converter.layout().read_planes(converter.readback())?;
-		let expected = reference::convert(
-			format,
-			reference::Color {
-				space: ColorSpace::Bt709,
-				full_range: false,
-				sdr_white_nits: 203.0,
-				siting,
-			},
-			frame,
-			extent,
-			&rgb,
-			&|_| true,
-		);
+		let expected = if packed_444 {
+			reference::pack_444(format, color, frame, extent, &rgb)
+		} else {
+			reference::convert(format, color, frame, extent, &rgb, &|_| true)
+		};
+		let what = if packed_444 { "packed 4:4:4, " } else { "" };
 		reference::compare(&expected, &actual, 1, &|_| true)
-			.map_err(|detail| format!("{siting:?} chroma: {detail}"))?;
+			.map_err(|detail| format!("{what}{space:?}, {siting:?} chroma: {detail}"))?;
 	}
 	Ok(())
 }
 
 /// The self-check's source image (RGBA8, GENERAL layout) and view, freed on
 /// drop. Uploaded through the converter's own queue and command buffer.
-struct SelfCheckSource {
+pub(super) struct SelfCheckSource {
 	context: VideoContext,
 	image: vk::Image,
 	memory: vk::DeviceMemory,
-	view: vk::ImageView,
+	pub(super) view: vk::ImageView,
 	staging: vk::Buffer,
 	staging_memory: vk::DeviceMemory,
 }
 
 impl SelfCheckSource {
-	fn new(converter: &mut InputConverter, extent: (u32, u32), pixels: &[u8]) -> Result<Self, String> {
+	pub(super) fn new(converter: &mut InputConverter, extent: (u32, u32), pixels: &[u8]) -> Result<Self, String> {
 		let mut source = Self {
 			context: converter.context.clone(),
 			image: vk::Image::null(),

@@ -20,7 +20,9 @@ pub use self::codecs::{
 	profile_bit, server_codec_mode_support, supports_video_format,
 };
 pub(crate) use self::encoders::probe_vulkan_capabilities;
-use self::encoders::{COLOR_CONVERSION, check_codecs, check_color_conversion};
+#[cfg(test)]
+pub(crate) use self::encoders::vulkan_encoder_signals_hlg;
+use self::encoders::{COLOR_CONVERSION, check_codecs, check_color_conversion, check_picture_modes};
 use self::gpu::{check_dmabuf, check_egl, check_render_node_open, check_render_nodes, check_vulkan};
 pub(crate) use self::gpu::{find_render_node, find_render_node_without_override};
 use self::host::{
@@ -83,6 +85,7 @@ pub(crate) fn probe_desktop_video(
 		.to_string();
 	check_codecs(&mut report, Some(context), preference);
 	check_color_conversion(&mut report, Some(context), queue);
+	check_picture_modes(&mut report, Some(context), queue, false);
 	report.dma_buf_supported = check_dmabuf(&mut report, Some(context));
 	if !report.dma_buf_supported || report.supported_codecs == 0 {
 		return Err(report
@@ -121,6 +124,7 @@ fn run_gpu_checks(
 	let vk_context = check_vulkan(report, render_node_open.as_ref().filter(|_| egl_result.is_some()));
 	check_codecs(report, vk_context.as_ref(), preference);
 	check_color_conversion(report, vk_context.as_ref(), conversion_queue);
+	check_picture_modes(report, vk_context.as_ref(), conversion_queue, true);
 	report.dma_buf_supported = check_dmabuf(report, vk_context.as_ref());
 
 	if let Some(ref ctx) = vk_context {

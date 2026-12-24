@@ -15,6 +15,7 @@ mod context;
 mod diagnostics;
 mod format;
 mod handle;
+pub(crate) mod picture_protocol;
 mod pipeline;
 pub(crate) mod pipeline_rates;
 pub(crate) mod pyrowave;
@@ -30,12 +31,15 @@ mod tests;
 pub use self::config::{VideoStreamConfig, video_bitrate_within};
 pub use self::context::VideoStreamContext;
 pub use self::format::{
-	BitDepth, ChromaFormat, ColorPrimaries, ColorRange, MatrixCoefficients, NegotiatedVideoFormat,
+	BitDepth, ChromaFormat, ColorPrimaries, ColorRange, DynamicHdr, MatrixCoefficients, NegotiatedVideoFormat,
 	PYROWAVE_BITSTREAM_FORMAT, TransferFunction, VideoChromaSampling, VideoCodec, VideoDynamicRange, VideoFormat,
 };
 pub(crate) use self::handle::VideoStreamHandle;
 pub(crate) use self::pipeline::KcmpProbe;
-pub use self::pipeline::{ConversionQueueMode, EncoderBackend, EncoderPreference, EncoderTable};
+pub(crate) use self::pipeline::backend::PROBE_EXTENT;
+pub use self::pipeline::{
+	CodedLimit, ConversionQueueMode, EncoderBackend, EncoderPreference, EncoderTable, PackedProfile, PictureModes,
+};
 pub(crate) use self::pipeline::{convert, dmabuf, encode_caps, nvenc, vaapi};
 pub use self::pyrowave::PyroWaveQueueMode;
 pub(crate) use self::stats::ClientTelemetry;

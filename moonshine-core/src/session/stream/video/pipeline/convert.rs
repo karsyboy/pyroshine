@@ -39,24 +39,25 @@
 mod gpu;
 mod layer_texture;
 mod layout;
+pub(crate) mod light;
 mod output;
 mod pipeline;
 pub(crate) mod reference;
 mod self_check;
 mod stats;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use ash::vk::{self, TaggedStructure};
 use pixelforge::VideoContext;
 
 use self::gpu::{allocate, barrier, color_range, creating, transition};
 use self::layer_texture::LayerTexture;
-use self::layout::color_space_code;
 pub(crate) use self::layout::{ChromaSiting, ColorSpace, ConvertFormat, Layout, conversion_extent, format_label};
+use self::layout::{Packing, color_space_code};
 use self::output::BufferWriter;
 use self::pipeline::{ConvertPipeline, PushConstants, SampledView, dispatchable, workgroups};
-pub(crate) use self::self_check::{SelfCheckFailure, self_check};
+pub(crate) use self::self_check::{SelfCheck, SelfCheckFailure, self_check};
 pub(crate) use self::stats::ConvertWindow;
 use super::dmabuf::DmaBufImport;
 use crate::session::capture::frame::{MAX_OVERLAYS, OverlayImage, fit_viewport};
@@ -205,7 +206,7 @@ struct SourceBinding {
 
 /// What a converter converts, fixed for its lifetime.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ConverterConfig {
+pub(crate) struct ConverterConfig<'a> {
 	pub queue: ConversionQueueMode,
 	/// Size of the captures and of the picture the client shows.
 	pub frame: (u32, u32),
@@ -216,6 +217,11 @@ pub(crate) struct ConverterConfig {
 	pub row_alignment: u32,
 	pub color_space: ColorSpace,
 	pub full_range: bool,
+	/// Conversions the stream may need that the check of every converter does not
+	/// cover; verified when the converter is created.
+	pub conversions: &'a [ColorSpace],
+	/// Write the frame as packed 4:4:4. `extent` is then that of the packed picture.
+	pub packed_444: bool,
 }
 
 /// Where a recorded conversion goes.
@@ -256,6 +262,8 @@ pub(crate) struct InputConverter {
 	width: u32,
 	height: u32,
 	layout: Layout,
+	/// The pipelines have the conversions of [`ColorSpace::is_other`].
+	other_colors: bool,
 	color_space: ColorSpace,
 	full_range: bool,
 	sdr_white_nits: f32,
@@ -307,15 +315,24 @@ impl InputConverter {
 	/// and its output is compared with [`reference`]; a mismatch is returned
 	/// as an error that locates the defect, since every frame would be
 	/// corrupted the same way.
-	pub(crate) fn new(context: VideoContext, config: ConverterConfig) -> Result<Self, ConverterError> {
+	pub(crate) fn new(context: VideoContext, config: ConverterConfig<'_>) -> Result<Self, ConverterError> {
 		let converter = Self::create(context.clone(), config, false).map_err(ConverterError::Create)?;
-		self_check(&context, config.queue, config.format)?;
+		let check = SelfCheck {
+			format: config.format,
+			packed_444: config.packed_444,
+			spaces: &[ColorSpace::Bt709],
+		};
+		self_check(&context, config.queue, check)?;
+		if !config.conversions.is_empty() {
+			let spaces = config.conversions;
+			self_check(&context, config.queue, SelfCheck { spaces, ..check })?;
+		}
 		Ok(converter)
 	}
 
 	/// With `readback`, the output is converted into host-visible memory instead
 	/// of an encoder's input.
-	fn create(context: VideoContext, config: ConverterConfig, readback: bool) -> Result<Self, String> {
+	fn create(context: VideoContext, config: ConverterConfig<'_>, readback: bool) -> Result<Self, String> {
 		let ((width, height), extent) = (config.frame, config.extent);
 		if width == 0 || height == 0 || extent.0 < width || extent.1 < height {
 			return Err(format!(
@@ -324,6 +341,18 @@ impl InputConverter {
 			));
 		}
 		let layout = Layout::aligned(config.format, extent, config.row_alignment)?;
+		let packing = if config.packed_444 {
+			let packing = Packing::new(config.format, config.frame, extent).ok_or_else(|| {
+				format!(
+					"{width}x{height} does not pack into {:?} {}x{}",
+					config.format, extent.0, extent.1
+				)
+			})?;
+			Some(packing)
+		} else {
+			None
+		};
+		let blocks = packing.map_or(layout.blocks, |packing| packing.blocks);
 		let limits = context.device_properties().limits;
 		if layout.size > u64::from(limits.max_storage_buffer_range) {
 			return Err(format!(
@@ -331,8 +360,8 @@ impl InputConverter {
 				config.format, extent.0, extent.1, layout.size, limits.max_storage_buffer_range
 			));
 		}
-		if !dispatchable(&limits, layout.blocks) {
-			let groups = workgroups(layout.blocks);
+		if !dispatchable(&limits, blocks) {
+			let groups = workgroups(blocks);
 			return Err(format!(
 				"{}x{} needs {}x{} workgroups; this GPU dispatches at most {}x{}",
 				extent.0,
@@ -343,6 +372,7 @@ impl InputConverter {
 				limits.max_compute_work_group_count[1]
 			));
 		}
+		let other_colors = config.color_space.is_other() || config.conversions.iter().any(|space| space.is_other());
 		let queue = ConversionQueue::select(&context, config.queue, !readback);
 		let mut converter = Self {
 			queue: queue.queue,
@@ -352,12 +382,16 @@ impl InputConverter {
 			width,
 			height,
 			layout,
+			other_colors,
 			color_space: config.color_space,
 			full_range: config.full_range,
 			sdr_white_nits: 203.0,
 			chroma_siting: ChromaSiting::Center,
 			sampler: vk::Sampler::null(),
-			pipeline: ConvertPipeline::to_buffer(&context, layout.blocks)?,
+			pipeline: match packing {
+				Some(packing) => ConvertPipeline::to_packed_buffer(&context, packing, other_colors)?,
+				None => ConvertPipeline::to_buffer(&context, other_colors, blocks)?,
+			},
 			direct: None,
 			output_buffer: vk::Buffer::null(),
 			output_memory: vk::DeviceMemory::null(),
@@ -381,13 +415,18 @@ impl InputConverter {
 		converter.create_resources(queue.timestamps)?;
 		if readback {
 			converter.ensure_output_buffer(true)?;
-		} else if !layout.info.packed() {
+		} else if !layout.info.packed() && packing.is_none() {
 			let blocks = (
 				extent.0.div_ceil(DIRECT_BLOCK_SIZE),
 				extent.1.div_ceil(DIRECT_BLOCK_SIZE),
 			);
 			if dispatchable(&limits, blocks) {
-				converter.direct = Some(ConvertPipeline::to_image(&converter.context, &layout.info, blocks)?);
+				converter.direct = Some(ConvertPipeline::to_image(
+					&converter.context,
+					&layout.info,
+					other_colors,
+					blocks,
+				)?);
 			}
 		}
 		// 1x1 placeholders keep the layer bindings valid without layers.
@@ -505,6 +544,10 @@ impl InputConverter {
 	}
 
 	pub(crate) fn set_color(&mut self, color_space: ColorSpace, full_range: bool, sdr_white_nits: f32) {
+		debug_assert!(
+			self.other_colors || !color_space.is_other(),
+			"{color_space:?} is not among the converter's conversions"
+		);
 		self.color_space = color_space;
 		self.full_range = full_range;
 		self.sdr_white_nits = sdr_white_nits;
@@ -721,7 +764,7 @@ impl InputConverter {
 				layout.luma_pitch,
 				layout.chroma_offset,
 				layout.chroma_pitch,
-				layout.blocks,
+				self.pipeline.blocks,
 			),
 		};
 		PushConstants {

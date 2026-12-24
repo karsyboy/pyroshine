@@ -98,8 +98,8 @@ struct Args {
 	#[arg(long, default_value = "h264", value_parser = ["h264", "hevc", "av1", "pyrowave"])]
 	codec: String,
 
-	/// Chroma sampling mode.
-	#[arg(long, default_value = "420", value_parser = ["420", "444"])]
+	/// Chroma sampling mode; "packed" is 4:4:4 in a 4:2:0 stream.
+	#[arg(long, default_value = "420", value_parser = ["420", "444", "packed"])]
 	chroma: String,
 
 	/// Scaler/encoder bit depth.
@@ -274,7 +274,8 @@ fn parse_codec(s: &str) -> VideoCodec {
 
 fn selected_format(args: &Args, codec: VideoCodec) -> Result<NegotiatedVideoFormat, Box<dyn std::error::Error>> {
 	let chroma = match args.chroma.as_str() {
-		"420" => ChromaFormat::Yuv420,
+		// Packed 4:4:4 is a 4:2:0 stream.
+		"420" | "packed" => ChromaFormat::Yuv420,
 		"444" => ChromaFormat::Yuv444,
 		_ => unreachable!(),
 	};
@@ -297,6 +298,7 @@ fn selected_format(args: &Args, codec: VideoCodec) -> Result<NegotiatedVideoForm
 	// Preserve the command-line choice so contradictory HDR + 8-bit input is
 	// reported rather than silently changed by the HDR10 constructor.
 	format.bit_depth = bit_depth;
+	format.packed_444 = args.chroma == "packed";
 	format.validate().map_err(|reason| boxed_error(reason.to_string()))?;
 	Ok(format)
 }

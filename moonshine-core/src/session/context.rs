@@ -90,6 +90,8 @@ pub struct ClientOptions {
 	/// The size of text and controls that suits its screen, in percent
 	/// (`rlDisplayScale`, 100 to 500).
 	pub(crate) display_scale: Option<u32>,
+	/// It wants no HDR10+ (`rlHdrDynamic=0`), whatever the host's setting says.
+	pub no_hdr10_plus: bool,
 	/// How bright its HDR display is, when it knows.
 	pub(crate) display_luminance: Option<DisplayLuminance>,
 	/// How it wants to listen: as its launch says, or else as it last switched

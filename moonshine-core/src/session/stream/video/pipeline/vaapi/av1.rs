@@ -45,8 +45,8 @@ const SWITCHABLE: u32 = 4;
 const BASE_Q_IDX: u32 = 128;
 /// Placeholder `cdef_params()`: damping 3, `cdef_bits` 0, one zero strength.
 const CDEF_BITS: u32 = 0;
-const MAX_TILE_WIDTH: u32 = 4096;
-const MAX_TILE_AREA: u32 = 4096 * 2304;
+pub(super) const MAX_TILE_WIDTH: u32 = 4096;
+pub(super) const MAX_TILE_AREA: u32 = 4096 * 2304;
 const MAX_TILE_COLS: u32 = 64;
 const MAX_TILE_ROWS: u32 = 64;
 /// libva: the frame header OBU has a four-byte `obu_size`.

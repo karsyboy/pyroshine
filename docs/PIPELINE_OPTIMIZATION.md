@@ -237,6 +237,15 @@ with `bufferRowLength`, so any extent works without partial-word writes and the
 samples past it are never copied. H.264 and HEVC cannot crop 4:2:0 to an odd
 extent; stream validation rejects those (4:4:4 and AV1 accept them).
 
+[Packed 4:4:4](CLIENT_INTEGRATION.md#full-color-without-a-444-decoder) is a conversion of
+its own (`shaders/convert_packed.comp`). It writes the planes of an ordinary NV12 or P010
+picture, so every encoder takes it like one; the encoder's configuration has the packed
+size (`VideoStreamContext::coded_size`), while the converter's *frame* stays the picture.
+Cb and Cr of the odd columns are single samples in the luma plane: an 8-bit invocation
+owns eight columns by two rows, so that it writes whole words of them. It always goes
+through the output buffer, as each sample's place depends on its column. The rows an
+encoder's input has below the packed picture repeat the last row of each plane.
+
 The vendored Pixelforge patches also round the input and DPB image widths up
 to 64 texels within the GPU's maximum coded width. This keeps NVIDIA's 8-bit
 4:4:4 chroma pitch consistent at widths such as 1360, 1440 and 2400: input
@@ -272,8 +281,16 @@ loops. Every converter first converts a small edge-padded pattern on its queue
 `convert/reference.rs` (standard
 BT.709/BT.2020/PQ equations, round-to-nearest quantization); a mismatch fails
 the stream setup with an error naming the plane and block column, rather than
-streaming corrupted color. Edit `pipeline/shaders/convert.comp` and regenerate
-the embedded SPIR-V with `scripts/build-shaders.sh`.
+streaming corrupted color. The colors of all converter shaders are in
+`pipeline/shaders/convert_color.glsl`, and what each writes in `convert.comp` (a buffer)
+and `convert_packed.comp` (a buffer; both build on `convert_buffer.glsl`) and
+`convert_image.glsl` (the encoder's image). Regenerate the embedded SPIR-V with
+`scripts/build-shaders.sh`.
+
+That check covers what every stream needs. A stream with a conversion of its own, such as
+PQ to HLG, has it checked too (`ConverterConfig::conversions`). The startup probe runs the
+same checks (`check_picture_modes` in `healthcheck/encoders.rs`) and keeps their result in
+`PictureModes`; a failure withdraws that format, not the encoder profile.
 
 The conversion submits to the dedicated compute family by default
 (`conversion_queue`), which measured lower game-FPS impact than the graphics
@@ -295,6 +312,15 @@ conversion completion before submitting. Pixelforge's readback thread recycles
 caller-returned `Vec<u8>` packet buffers through a bounded `PacketBufferPool`
 (`Encoder::packet_buffer_pool`) to avoid per-frame `mmap`/page-fault overhead
 on large compressed frames.
+
+A stream with HDR10+ or Dolby Vision data (`[stream.video].dynamic_hdr`) measures each HDR
+capture with one more dispatch (`shaders/light.comp`, `convert/light.rs`): the brightest
+value of each channel and a histogram. It runs on the converter's queue after the encode was
+submitted and the frame handed to its consumer, so it delays neither; the consumer uses the
+newest measurement there is, of this picture or the one before. The encoding thread waits for
+it, and the capture's import and buffer are released only then, so it adds its time to how
+long the game's buffer is held (`light_is_measured_right_on_gpu` prints it for a 4K picture).
+Other streams create no meter and release the capture right after the conversion.
 
 Conventional encoding uses Pixelforge's asynchronous pipeline with two owned
 completion credits spanning submission, readback, packetization, queue residence

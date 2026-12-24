@@ -43,6 +43,7 @@ use sys::*;
 
 use super::backend::{EncodeError, NativeFormat, PROBE_EXTENT, PacketFuture};
 use super::convert::{ConvertFormat, Target};
+use super::picture::CodedLimit;
 use crate::session::stream::video::{BitDepth, ChromaFormat, VideoCodec};
 
 mod buffers;
@@ -837,6 +838,21 @@ pub(crate) fn probe(
 	let encoder = VaapiEncoder::create(context, format, encode_key_frame)?;
 	remember_verified(&encoder.node, encoder.profile, encoder.entrypoint);
 	Ok(())
+}
+
+/// The largest picture that streams of a probed profile code; `None` when the driver
+/// does not say.
+pub(crate) fn largest_picture(
+	context: &VideoContext,
+	codec: VideoCodec,
+	chroma: ChromaFormat,
+	depth: BitDepth,
+) -> Result<Option<CodedLimit>, String> {
+	let profile = profile(codec, chroma, depth)?;
+	let node = crate::gpu::render_node(context).ok_or("the capture GPU reports no DRM render node")?;
+	let display = Display::open(&node)?;
+	let entrypoint = verified_entrypoint(&node, profile.profile).ok_or("the profile was not probed")?;
+	capabilities::largest_picture(&display, &profile, entrypoint)
 }
 
 /// Encode one frame and check that it is a key frame.

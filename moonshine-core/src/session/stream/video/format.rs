@@ -117,6 +117,8 @@ pub enum TransferFunction {
 	#[default]
 	Srgb,
 	Pq,
+	/// ARIB STD-B67, for a client that asks for it instead of PQ.
+	Hlg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -159,6 +161,16 @@ impl TryFrom<u32> for VideoDynamicRange {
 	}
 }
 
+/// What an HDR10 stream tells the client's screen about each picture. The picture itself
+/// stays HDR10.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DynamicHdr {
+	/// SMPTE ST 2094-40.
+	Hdr10Plus,
+	/// Profile 8.1 in HEVC and 10.1 in AV1, both in limited range.
+	DolbyVision,
+}
+
 /// The complete, immutable format selected for a stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NegotiatedVideoFormat {
@@ -170,6 +182,11 @@ pub struct NegotiatedVideoFormat {
 	pub matrix: MatrixCoefficients,
 	pub range: ColorRange,
 	pub hdr: bool,
+	/// The 4:2:0 stream carries a 4:4:4 picture as its samples
+	/// (`picture_protocol::packed_444_size`).
+	pub packed_444: bool,
+	/// Measured and sent with every HDR picture; `None` measures nothing.
+	pub dynamic_hdr: Option<DynamicHdr>,
 }
 
 impl NegotiatedVideoFormat {
@@ -183,6 +200,8 @@ impl NegotiatedVideoFormat {
 			matrix: MatrixCoefficients::Bt709,
 			range,
 			hdr: false,
+			packed_444: false,
+			dynamic_hdr: None,
 		}
 	}
 
@@ -196,6 +215,16 @@ impl NegotiatedVideoFormat {
 			matrix: MatrixCoefficients::Bt2020Ncl,
 			range,
 			hdr: true,
+			packed_444: false,
+			dynamic_hdr: None,
+		}
+	}
+
+	/// HDR with the HLG transfer, which carries no HDR10 metadata.
+	pub const fn hlg(codec: VideoCodec, chroma: ChromaFormat, range: ColorRange) -> Self {
+		Self {
+			transfer: TransferFunction::Hlg,
+			..Self::hdr10(codec, chroma, range)
 		}
 	}
 
@@ -207,18 +236,55 @@ impl NegotiatedVideoFormat {
 		}
 	}
 
+	/// Whether SDR pictures of an HDR stream become HDR too. A packed stream does
+	/// not say what its samples are, so they cannot change with the picture, and a
+	/// Dolby Vision decoder needs its data with every one.
+	pub const fn stays_hdr(self) -> bool {
+		self.hdr && (self.packed_444 || matches!(self.dynamic_hdr, Some(DynamicHdr::DolbyVision)))
+	}
+
+	/// The chroma that the client shows.
+	pub fn chroma_label(self) -> String {
+		if self.packed_444 {
+			"4:4:4 (packed)".into()
+		} else {
+			self.chroma.to_string()
+		}
+	}
+
 	/// Reject internally contradictory formats before GPU initialization.
 	pub fn validate(self) -> Result<(), &'static str> {
 		if self.hdr
 			&& (self.bit_depth != BitDepth::Ten
 				|| self.primaries != ColorPrimaries::Bt2020
-				|| self.transfer != TransferFunction::Pq
+				|| self.transfer == TransferFunction::Srgb
 				|| self.matrix != MatrixCoefficients::Bt2020Ncl)
 		{
-			return Err("HDR10 requires 10-bit BT.2020 primaries, PQ transfer, and BT.2020 NCL matrix");
+			return Err("HDR requires 10-bit BT.2020 primaries, PQ or HLG transfer, and BT.2020 NCL matrix");
 		}
-		if !self.hdr && self.transfer == TransferFunction::Pq {
-			return Err("PQ transfer must be marked as HDR");
+		if !self.hdr && self.transfer != TransferFunction::Srgb {
+			return Err("PQ and HLG transfer must be marked as HDR");
+		}
+		// The color fields of PyroWave's sequence header know sRGB and PQ only.
+		if self.codec == VideoCodec::PyroWave && self.transfer == TransferFunction::Hlg {
+			return Err("PyroWave cannot signal HLG");
+		}
+		if self.packed_444
+			&& (self.chroma != ChromaFormat::Yuv420
+				|| !matches!(self.codec, VideoCodec::Hevc | VideoCodec::Av1)
+				|| self.transfer == TransferFunction::Hlg)
+		{
+			return Err("packed 4:4:4 needs a 4:2:0 HEVC or AV1 stream, SDR or PQ");
+		}
+		if self.dynamic_hdr.is_some()
+			&& (self.transfer != TransferFunction::Pq || !matches!(self.codec, VideoCodec::Hevc | VideoCodec::Av1))
+		{
+			return Err("HDR10+ and Dolby Vision need an HDR10 stream in HEVC or AV1");
+		}
+		if self.dynamic_hdr == Some(DynamicHdr::DolbyVision)
+			&& (self.chroma != ChromaFormat::Yuv420 || self.range != ColorRange::Limited || self.packed_444)
+		{
+			return Err("Dolby Vision needs a 4:2:0 stream in limited range");
 		}
 		Ok(())
 	}
@@ -269,6 +335,76 @@ mod tests {
 						.is_ok()
 				);
 			}
+		}
+	}
+
+	#[test]
+	fn hlg_is_hdr_of_the_video_codecs() {
+		let mode = |codec| NegotiatedVideoFormat::hlg(codec, ChromaFormat::Yuv420, ColorRange::Limited);
+		assert_eq!(mode(VideoCodec::Hevc).validate(), Ok(()));
+		assert_eq!(mode(VideoCodec::Av1).validate(), Ok(()));
+		assert!(mode(VideoCodec::PyroWave).validate().is_err());
+		let sdr = NegotiatedVideoFormat {
+			hdr: false,
+			..mode(VideoCodec::Hevc)
+		};
+		assert!(sdr.validate().is_err());
+	}
+
+	#[test]
+	fn packed_444_is_a_420_stream_of_hevc_or_av1() {
+		let packed = |format| NegotiatedVideoFormat {
+			packed_444: true,
+			..format
+		};
+		let sdr = |codec, chroma| NegotiatedVideoFormat::sdr(codec, chroma, BitDepth::Eight, ColorRange::Full);
+		for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+			let sdr = packed(sdr(codec, ChromaFormat::Yuv420));
+			let hdr = packed(NegotiatedVideoFormat::hdr10(
+				codec,
+				ChromaFormat::Yuv420,
+				ColorRange::Full,
+			));
+			assert_eq!((sdr.validate(), sdr.stays_hdr()), (Ok(()), false));
+			assert_eq!((hdr.validate(), hdr.stays_hdr()), (Ok(()), true));
+		}
+		for refused in [
+			sdr(VideoCodec::H264, ChromaFormat::Yuv420),
+			sdr(VideoCodec::PyroWave, ChromaFormat::Yuv420),
+			sdr(VideoCodec::Hevc, ChromaFormat::Yuv444),
+			NegotiatedVideoFormat::hlg(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Full),
+		] {
+			assert!(packed(refused).validate().is_err(), "{refused:?}");
+		}
+	}
+
+	#[test]
+	fn dynamic_metadata_belongs_to_hdr10() {
+		let with = |kind, format| NegotiatedVideoFormat {
+			dynamic_hdr: Some(kind),
+			..format
+		};
+		let hdr10 = |codec, range| NegotiatedVideoFormat::hdr10(codec, ChromaFormat::Yuv420, range);
+		for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+			let plus = with(DynamicHdr::Hdr10Plus, hdr10(codec, ColorRange::Full));
+			let vision = with(DynamicHdr::DolbyVision, hdr10(codec, ColorRange::Limited));
+			assert_eq!((plus.validate(), plus.stays_hdr()), (Ok(()), false));
+			assert_eq!((vision.validate(), vision.stays_hdr()), (Ok(()), true));
+		}
+		let limited = ColorRange::Limited;
+		for refused in [
+			with(DynamicHdr::DolbyVision, hdr10(VideoCodec::Hevc, ColorRange::Full)),
+			with(DynamicHdr::Hdr10Plus, hdr10(VideoCodec::PyroWave, limited)),
+			with(
+				DynamicHdr::Hdr10Plus,
+				NegotiatedVideoFormat::hlg(VideoCodec::Hevc, ChromaFormat::Yuv420, limited),
+			),
+			with(
+				DynamicHdr::Hdr10Plus,
+				NegotiatedVideoFormat::sdr(VideoCodec::Hevc, ChromaFormat::Yuv420, BitDepth::Ten, limited),
+			),
+		] {
+			assert!(refused.validate().is_err(), "{refused:?}");
 		}
 	}
 

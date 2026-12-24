@@ -23,6 +23,7 @@ use super::color::{
 	BT2408_SDR_REFERENCE_NITS, SCRGB_REFERENCE_WHITE_NITS, color_description_for, drm_fourcc_to_vk, signaled,
 };
 use super::content_rate::ContentRate;
+use super::convert::light::{Light, LightMeter};
 use super::convert::{ColorSpace, InputConverter, Target};
 use super::credits::{MAX_FRAMES_IN_FLIGHT, conventional_credit_limit};
 use super::demand::DemandTracker;
@@ -48,7 +49,9 @@ use crate::session::stream::video::rate::{PendingRate, RateState};
 use crate::session::stream::video::transport::fec::EncoderBudget;
 use crate::session::stream::video::transport::packetizer::Packetizer;
 use crate::session::stream::video::transport::shard_batch::FrameCredits;
-use crate::session::stream::video::{ClientTelemetry, ColorRange, VideoStreamConfig, VideoStreamContext};
+use crate::session::stream::video::{
+	ClientTelemetry, ColorRange, TransferFunction, VideoStreamConfig, VideoStreamContext,
+};
 
 mod consumer;
 mod latency;
@@ -161,6 +164,11 @@ struct ConventionalEpoch<'a> {
 	content_rate: ContentRate,
 	last_drop_warning: Option<Instant>,
 	convert_window: convert::ConvertWindow,
+	/// Measures the HDR pictures of a stream with dynamic metadata, before the converter
+	/// it works with goes.
+	light_meter: Option<LightMeter>,
+	/// The newest picture's light, for the consumer.
+	light: watch::Sender<Option<Arc<Light>>>,
 
 	converter: InputConverter,
 	encoder: ConventionalEncoder,
@@ -188,9 +196,10 @@ impl VideoPipelineInner {
 	}
 }
 
-/// A desktop output remains SDR when the client selects an HDR-capable profile.
+/// A desktop output remains SDR when the client selects an HDR-capable profile, unless
+/// the stream turns SDR pictures into HDR.
 fn initial_conventional_hdr_state(format: NegotiatedVideoFormat, capture_sdr_only: bool) -> HdrModeState {
-	HdrModeState::new(format.hdr && !capture_sdr_only)
+	HdrModeState::new(format.hdr && (!capture_sdr_only || format.stays_hdr()))
 }
 
 #[cfg(test)]
@@ -200,6 +209,11 @@ fn desktop_main10_does_not_announce_hdr_before_sdr_pixels() {
 	let format = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited);
 	assert_eq!(initial_conventional_hdr_state(format, true), HdrModeState::new(false));
 	assert_eq!(initial_conventional_hdr_state(format, false), HdrModeState::new(true));
+	let packed = NegotiatedVideoFormat {
+		packed_444: true,
+		..format
+	};
+	assert_eq!(initial_conventional_hdr_state(packed, true), HdrModeState::new(true));
 	assert_eq!(
 		initial_conventional_hdr_state(NegotiatedVideoFormat::default(), true),
 		HdrModeState::new(false)
@@ -232,6 +246,7 @@ impl<'a> ConventionalEpoch<'a> {
 		// Before the consumer takes them over.
 		let skipped = pipeline.handover.frames();
 		let (consumer_tx, consumer_rx) = mpsc::channel(MAX_FRAMES_IN_FLIGHT + 2);
+		let (light, light_rx) = watch::channel(None);
 		let consumer = ConsumerThread::spawn(
 			&io.runtime,
 			"video-packetize",
@@ -251,6 +266,7 @@ impl<'a> ConventionalEpoch<'a> {
 					key_frame: io.commands.idr_tx.clone(),
 					parity_level: budget.level(),
 					packet_buffers: encoder.packet_buffer_pool(),
+					light: light_rx,
 				},
 				io.commands.fec_feedback.clone(),
 				io.commands.loss_reports.clone(),
@@ -309,6 +325,8 @@ impl<'a> ConventionalEpoch<'a> {
 			last_frame_time: Instant::now(),
 			last_drop_warning: None,
 			convert_window: convert::ConvertWindow::default(),
+			light_meter: light_meter(ctx, &pipeline.capture_context),
+			light,
 			converter,
 			encoder,
 		})
@@ -583,7 +601,8 @@ impl<'a> ConventionalEpoch<'a> {
 					outstanding: 0,
 					submit: submitted_at.duration_since(now),
 					submitted_at,
-					inject_hdr: self.signals_hdr(),
+					inject_hdr: self.carries_hdr10_metadata(),
+					encodes_hdr: self.encodes_hdr(),
 					recovers_invalidation: false,
 					hdr_metadata: self.hdr_state.metadata,
 					buffer_index: usize::MAX,
@@ -633,8 +652,15 @@ impl<'a> ConventionalEpoch<'a> {
 		Ok(())
 	}
 
-	fn signals_hdr(&self) -> bool {
-		self.signaled.is_some_and(|description| description.is_hdr())
+	/// Whether the samples are HDR, whatever the stream says about them.
+	fn encodes_hdr(&self) -> bool {
+		self.ctx.format.stays_hdr() || self.signaled.is_some_and(|description| description.is_hdr())
+	}
+
+	/// Whether key frames carry HDR10 metadata. HLG has none, and a packed picture is
+	/// no HDR picture for a decoder: its client gets them on the control stream.
+	fn carries_hdr10_metadata(&self) -> bool {
+		self.encodes_hdr() && self.ctx.format.transfer == TransferFunction::Pq && !self.ctx.format.packed_444
 	}
 
 	/// Drop `frame` for `failure`, releasing its source if no GPU work can
@@ -688,21 +714,15 @@ impl<'a> ConventionalEpoch<'a> {
 			self.convert_window.maybe_log(self.converter.async_compute);
 		}
 
-		// The DMA-BUF content has been read into the encoder's input image —
-		// signal the compositor that this GBM buffer is free.
-		frame.consumed.store(true, Ordering::Release);
 		self.last_output = true;
 		let (target, slot_wait) = (input.target, input.slot_wait);
-		// Keep no client buffer imported between frames. Implicit
-		// synchronization makes this device's later submissions, the
-		// video encode among them, wait for whatever the game is
-		// rendering into any buffer that stays imported: under a
-		// GPU-bound game at 4K60 that added ~8.5 ms to every frame
-		// (frame age 14.3 ms; 5.8 ms imported per frame). Mapping each
-		// new import costs ~0.3 ms of submission time when the GPU is
-		// otherwise idle; see PIPELINE_OPTIMIZATION.md.
-		// The converter destroyed its views of them after its fence.
-		drop(input);
+		// A picture to measure is read once more, after its frame is on its way.
+		let measured = if self.light_meter.is_some() && self.encodes_hdr() {
+			Some(input)
+		} else {
+			release_capture(&frame, input);
+			None
+		};
 
 		// Encoders without GPU chaining (VA-API, NVENC) submit now that the
 		// conversion has completed.
@@ -715,6 +735,7 @@ impl<'a> ConventionalEpoch<'a> {
 				(encoded, finished.duration_since(started), finished)
 			},
 		};
+		let mut consumer_gone = false;
 		match encoded {
 			Ok(future) => {
 				self.failures.record_success();
@@ -737,15 +758,13 @@ impl<'a> ConventionalEpoch<'a> {
 					outstanding: 0,
 					submit,
 					submitted_at,
-					inject_hdr: self.signals_hdr(),
+					inject_hdr: self.carries_hdr10_metadata(),
+					encodes_hdr: self.encodes_hdr(),
 					recovers_invalidation: false,
 					hdr_metadata,
 					buffer_index: frame.buffer_index,
 				};
-				if !self.hand_to_consumer(context, future, display_order) {
-					tracing::debug!("Packet consumer gone; stopping encoding loop.");
-					return Ok(ControlFlow::Break(()));
-				}
+				consumer_gone = !self.hand_to_consumer(context, future, display_order);
 			},
 			Err(error) => {
 				if metadata_key_frame {
@@ -760,11 +779,60 @@ impl<'a> ConventionalEpoch<'a> {
 				}
 			},
 		}
+		if let Some(input) = measured {
+			self.measure_light(&frame, input)?;
+		}
+		if consumer_gone {
+			tracing::debug!("Packet consumer gone; stopping encoding loop.");
+			return Ok(ControlFlow::Break(()));
+		}
 		if !self.recovery.key_frame {
 			self.last_frame_time = Instant::now();
 		}
 		self.has_encoded = true;
 		Ok(NEXT)
+	}
+
+	/// Measure how bright a converted capture is, then release it. A stream whose meter
+	/// fails goes on without: its pictures are HDR10 all the same.
+	fn measure_light(&mut self, frame: &ExportedFrame, input: EncodeInput) -> Result<(), LoopError> {
+		let Some(meter) = &mut self.light_meter else {
+			release_capture(frame, input);
+			return Ok(());
+		};
+		let white_nits = if frame.color_space == FrameColorSpace::ScrgbLinear {
+			SCRGB_REFERENCE_WHITE_NITS
+		} else {
+			BT2408_SDR_REFERENCE_NITS
+		};
+		let started = Instant::now();
+		let measured = self
+			.converter
+			.measure(meter, &input.source, input.format, frame.color_space, white_nits);
+		tracing::trace!(
+			took_us = started.elapsed().as_micros() as u64,
+			"Measured a picture's light"
+		);
+		match measured {
+			Ok(light) => _ = self.light.send_replace(light.map(Arc::new)),
+			Err(error) => {
+				let error = conversion_error(error);
+				if error.device_lost() {
+					// The GPU can still read the capture, so neither its buffer nor its
+					// import is released: the device ends with the stream.
+					std::mem::forget(input);
+					return Err(LoopError {
+						message: format!("Measuring a picture failed: {error}"),
+						device_lost: true,
+					});
+				}
+				tracing::warn!(%error, "Cannot measure a picture; the stream goes on without its brightness");
+				self.light_meter = None;
+				self.light.send_replace(None);
+			},
+		}
+		release_capture(frame, input);
+		Ok(())
 	}
 
 	/// Import a capture and its layers, and wait for an encoder input. `None`
@@ -907,7 +975,8 @@ impl<'a> ConventionalEpoch<'a> {
 	/// white in nits.
 	///
 	/// In HDR mode the encoder's signalling also follows the frame: SDR frames
-	/// are encoded as sRGB and HDR frames as BT.2020+PQ. Gamma 2.2 frames are
+	/// are encoded as sRGB and HDR frames as BT.2020+PQ, or +HLG for a client that
+	/// asked for it. Gamma 2.2 frames are
 	/// re-encoded as the sRGB the stream signals, in SDR and HDR sessions alike.
 	fn follow_color(&mut self, frame: &ExportedFrame) -> Result<(ColorSpace, f32), LoopError> {
 		if !self.ctx.format.hdr {
@@ -920,32 +989,27 @@ impl<'a> ConventionalEpoch<'a> {
 			};
 			return Ok((space, BT2408_SDR_REFERENCE_NITS));
 		}
-		// The reference white only matters for the scRGB path: per IEC 61966-2-2,
-		// scRGB 1.0 == 80 cd/m². The other paths ignore it.
-		let (space, description, white_nits) = match frame.color_space {
-			FrameColorSpace::Srgb => (ColorSpace::Bt709, ColorDescription::srgb(), BT2408_SDR_REFERENCE_NITS),
-			FrameColorSpace::Gamma22 => (
-				ColorSpace::Gamma22ToSrgb,
-				ColorDescription::srgb(),
-				BT2408_SDR_REFERENCE_NITS,
-			),
-			FrameColorSpace::Bt1886 => (
-				ColorSpace::Bt1886ToSrgb,
-				ColorDescription::srgb(),
-				BT2408_SDR_REFERENCE_NITS,
-			),
-			FrameColorSpace::Bt2020Pq => (
-				ColorSpace::Bt2020,
-				ColorDescription::bt2020_pq(),
-				BT2408_SDR_REFERENCE_NITS,
-			),
-			FrameColorSpace::ScrgbLinear => (
-				ColorSpace::Bt709LinearToBt2020Pq,
-				ColorDescription::bt2020_pq(),
-				SCRGB_REFERENCE_WHITE_NITS,
-			),
+		// SDR frames leave HDR where the stream can say so. The reference white only
+		// matters for conversions to HDR: per IEC 61966-2-2, scRGB 1.0 == 80 cd/m².
+		let stays_hdr = self.ctx.format.stays_hdr();
+		let hlg = self.ctx.format.transfer == TransferFunction::Hlg;
+		let (space, white_nits) = match frame.color_space {
+			FrameColorSpace::Srgb if stays_hdr => (ColorSpace::SrgbToBt2020Pq, BT2408_SDR_REFERENCE_NITS),
+			FrameColorSpace::Srgb => (ColorSpace::Bt709, BT2408_SDR_REFERENCE_NITS),
+			FrameColorSpace::Gamma22 if stays_hdr => (ColorSpace::Gamma22ToBt2020Pq, BT2408_SDR_REFERENCE_NITS),
+			FrameColorSpace::Gamma22 => (ColorSpace::Gamma22ToSrgb, BT2408_SDR_REFERENCE_NITS),
+			FrameColorSpace::Bt1886 if stays_hdr => (ColorSpace::Bt1886ToBt2020Pq, BT2408_SDR_REFERENCE_NITS),
+			FrameColorSpace::Bt1886 => (ColorSpace::Bt1886ToSrgb, BT2408_SDR_REFERENCE_NITS),
+			FrameColorSpace::Bt2020Pq if hlg => (ColorSpace::Bt2020PqToHlg, BT2408_SDR_REFERENCE_NITS),
+			FrameColorSpace::Bt2020Pq => (ColorSpace::Bt2020, BT2408_SDR_REFERENCE_NITS),
+			FrameColorSpace::ScrgbLinear if hlg => (ColorSpace::Bt709LinearToHlg, SCRGB_REFERENCE_WHITE_NITS),
+			FrameColorSpace::ScrgbLinear => (ColorSpace::Bt709LinearToBt2020Pq, SCRGB_REFERENCE_WHITE_NITS),
 		};
-		let description = signaled(description, self.ctx.format);
+		let description = if frame.color_space.is_hdr() || stays_hdr {
+			color_description_for(self.ctx.format)?
+		} else {
+			signaled(ColorDescription::srgb(), self.ctx.format)
+		};
 		// Switch the encoder's signalling first: the converter follows only once
 		// the encoder accepted it, so the two stay in sync.
 		if self.signaled != Some(description) {
@@ -960,6 +1024,10 @@ impl<'a> ConventionalEpoch<'a> {
 					device_lost: error.device_lost(),
 				})?;
 			self.signaled = Some(description);
+			// What was measured before belongs to other pictures.
+			if self.light_meter.is_some() {
+				self.light.send_replace(None);
+			}
 		}
 		Ok((space, white_nits))
 	}
@@ -974,14 +1042,18 @@ impl<'a> ConventionalEpoch<'a> {
 			return (self.hdr_state.metadata, false);
 		}
 		let mut key_frame = false;
+		let hdr10 = self.ctx.format.transfer == TransferFunction::Pq;
 		let state = HdrModeState {
-			enabled: self.signals_hdr(),
-			metadata: frame.hdr_metadata,
+			enabled: self.encodes_hdr(),
+			// HLG is made for the display that HDR10's fallback describes, whatever
+			// the content was mastered on.
+			metadata: frame.hdr_metadata.filter(|_| hdr10),
 		};
 		// Metadata-only changes keep the PQ color description, so nothing else
 		// makes the next frame a key frame carrying it.
 		if state.enabled {
-			let changed = self.hdr_state.enabled && state.metadata != self.hdr_state.metadata;
+			let changed =
+				self.carries_hdr10_metadata() && self.hdr_state.enabled && state.metadata != self.hdr_state.metadata;
 			if self.metadata_refresh.due(changed, now) {
 				tracing::debug!("HDR metadata changed; encoding a key frame to carry it");
 				self.request_key_frame();
@@ -998,7 +1070,9 @@ impl<'a> ConventionalEpoch<'a> {
 					mastering_peak_nits = ?m.mastering.map(|d| d.max_luminance / 10_000),
 					"Content switched to HDR (BT.2020/PQ)"
 				),
-				(true, None) => tracing::info!("Content switched to HDR (BT.2020/PQ)"),
+				(true, None) => {
+					tracing::info!("Content switched to HDR (BT.2020/{})", if hdr10 { "PQ" } else { "HLG" })
+				},
 				(false, _) => tracing::info!("Content switched to SDR (sRGB)"),
 			}
 			self.hdr_state = state.clone();
@@ -1133,6 +1207,34 @@ impl<'a> ConventionalEpoch<'a> {
 fn install_negotiated_rate(encoder: &mut ConventionalEncoder, ctx: &VideoStreamContext) -> Result<u32, LoopError> {
 	let bitrate = ctx.bitrate.try_into().map_err(|_| "bitrate exceeds u32")?;
 	Ok(encoder.set_bitrate(bitrate)?)
+}
+
+/// The capture's content has been read: free its buffer for the compositor.
+///
+/// Keep no client buffer imported between frames. Implicit synchronization makes this
+/// device's later submissions, the video encode among them, wait for whatever the game is
+/// rendering into any buffer that stays imported: under a GPU-bound game at 4K60 that added
+/// ~8.5 ms to every frame (frame age 14.3 ms; 5.8 ms imported per frame). Mapping each new
+/// import costs ~0.3 ms of submission time when the GPU is otherwise idle; see
+/// PIPELINE_OPTIMIZATION.md. The converter destroyed its views of them after its fence.
+fn release_capture(frame: &ExportedFrame, input: EncodeInput) {
+	frame.consumed.store(true, Ordering::Release);
+	drop(input);
+}
+
+/// The meter of a stream that tells the client's screen about each picture.
+fn light_meter(ctx: &VideoStreamContext, context: &pixelforge::VideoContext) -> Option<LightMeter> {
+	let kind = ctx.format.dynamic_hdr?;
+	match LightMeter::new(context) {
+		Ok(meter) => {
+			tracing::info!(?kind, "Measuring the light of each HDR picture");
+			Some(meter)
+		},
+		Err(error) => {
+			tracing::warn!(error, ?kind, "Cannot measure the light of pictures");
+			None
+		},
+	}
 }
 
 type LayerImports = [Option<DmaBufImport>; MAX_OVERLAYS];

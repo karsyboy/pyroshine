@@ -1,10 +1,15 @@
 //! Which video profiles this GPU really encodes, and with the right colors.
 
+use crate::session::stream::video::PROBE_EXTENT;
 use crate::session::stream::video::pyrowave::{PyroWaveEncoder, SOURCE_PATCHES, SOURCE_REVISION, SOURCE_URL};
 use crate::session::stream::video::{
-	BitDepth, ChromaFormat, ConversionQueueMode, EncoderBackend, EncoderPreference, VideoCodec, convert,
+	BitDepth, ChromaFormat, CodedLimit, ConversionQueueMode, EncoderBackend, EncoderPreference, PackedProfile,
+	PictureModes, VideoCodec, convert,
 };
-use pixelforge::{Codec, EncodeConfig, Encoder, EncoderCapabilities, RateControl, VideoContext};
+use pixelforge::{
+	Codec, ColorDescription, EncodeConfig, Encoder, EncoderCapabilities, Frame, RateControl, Source, StreamColor,
+	VideoContext,
+};
 use std::time::Instant;
 
 use super::codecs::{
@@ -266,16 +271,19 @@ fn probe_backend(
 
 /// Well below every encoder's maximum: probes test support, not limits.
 const PROBE_BITRATE: u32 = 10_000_000;
+/// Enough to create an encoder, but not to encode a frame everywhere.
+const VULKAN_PROBE_EXTENT: (u32, u32) = (128, 128);
 
 fn vulkan_probe_config(
 	codec: VideoCodec,
 	chroma: ChromaFormat,
 	depth: BitDepth,
+	(width, height): (u32, u32),
 ) -> Result<(Codec, EncodeConfig), String> {
 	let (codec, base) = match codec {
-		VideoCodec::H264 => (Codec::H264, EncodeConfig::h264(128, 128)),
-		VideoCodec::Hevc => (Codec::H265, EncodeConfig::h265(128, 128)),
-		VideoCodec::Av1 => (Codec::AV1, EncodeConfig::av1(128, 128)),
+		VideoCodec::H264 => (Codec::H264, EncodeConfig::h264(width, height)),
+		VideoCodec::Hevc => (Codec::H265, EncodeConfig::h265(width, height)),
+		VideoCodec::Av1 => (Codec::AV1, EncodeConfig::av1(width, height)),
 		VideoCodec::PyroWave => return Err("PyroWave is not a Vulkan Video codec".into()),
 	};
 	let config = base
@@ -307,13 +315,13 @@ pub(crate) fn probe_vulkan_capabilities(
 		Codec::H265 => VideoCodec::Hevc,
 		Codec::AV1 => VideoCodec::Av1,
 	};
-	let (codec, config) = vulkan_probe_config(video_codec, chroma, depth)?;
+	let (codec, config) = vulkan_probe_config(video_codec, chroma, depth, VULKAN_PROBE_EXTENT)?;
 	let caps = EncoderCapabilities::query(ctx, &config).map_err(|error| error.to_string())?;
 	crate::session::stream::video::encode_caps::cbr_target(&caps, codec, u64::from(PROBE_BITRATE)).map(drop)
 }
 
 fn probe_vulkan(ctx: &VideoContext, codec: VideoCodec, chroma: ChromaFormat, depth: BitDepth) -> Result<(), String> {
-	let (pixelforge_codec, config) = vulkan_probe_config(codec, chroma, depth)?;
+	let (pixelforge_codec, config) = vulkan_probe_config(codec, chroma, depth, VULKAN_PROBE_EXTENT)?;
 	probe_vulkan_capabilities(ctx, pixelforge_codec, chroma, depth)?;
 	Encoder::new(ctx.clone(), config)
 		.map(drop)
@@ -393,8 +401,179 @@ pub(super) fn check_color_conversion(
 		return;
 	};
 	record_color_conversion(report, |format| {
-		convert::self_check(context, mode, format).map_err(|failure| failure.detail)
+		convert::self_check(context, mode, convert::SelfCheck::basic(format)).map_err(|failure| failure.detail)
 	});
+}
+
+/// Find what the encoders can carry beyond the stock formats. Each of these has
+/// a color conversion of its own, checked like the ones every stream needs, but a
+/// failure only keeps the format itself from clients. `hdr`: the pictures can be HDR.
+pub(super) fn check_picture_modes(
+	report: &mut HealthReport,
+	context: Option<&VideoContext>,
+	mode: ConversionQueueMode,
+	hdr: bool,
+) {
+	let Some(context) = context else {
+		return;
+	};
+	let passes = |what: &str, check: convert::SelfCheck| match convert::self_check(context, mode, check) {
+		Ok(()) => true,
+		Err(failure) => {
+			tracing::warn!(%failure, "{what} is not offered to clients");
+			false
+		},
+	};
+	let ten_bit = |what: &str, spaces: &'static [convert::ColorSpace]| {
+		let mut formats = conversion_formats(report)
+			.into_iter()
+			.map(|(format, _)| format)
+			.filter(|format| format.bit_depth() == 10)
+			.peekable();
+		formats.peek().is_some()
+			&& formats.all(|format| {
+				passes(
+					what,
+					convert::SelfCheck {
+						spaces,
+						..convert::SelfCheck::basic(format)
+					},
+				)
+			})
+	};
+	let hlg = hdr && ten_bit("HLG", convert::ColorSpace::TO_HLG) && vulkan_signals_hlg(report, context);
+	let sdr_in_hdr = ten_bit("SDR in an HDR stream", convert::ColorSpace::SDR_TO_PQ);
+	let packed_444 = report
+		.gpu
+		.profiles
+		.iter()
+		.filter(|probe| report.supported_codecs & probe.bit != 0)
+		.filter_map(|probe| {
+			let &(codec, chroma, depth, bit, label) =
+				CONVENTIONAL_PROFILES.iter().find(|profile| profile.3 == probe.bit)?;
+			if chroma != ChromaFormat::Yuv420 || codec == VideoCodec::H264 {
+				return None;
+			}
+			let backend = probe.backend?;
+			let limit = match largest_picture(context, backend, codec, chroma, depth) {
+				Ok(limit) => limit?,
+				Err(error) => {
+					tracing::warn!(
+						error,
+						label,
+						"Cannot find the largest picture; packed 4:4:4 is not offered"
+					);
+					return None;
+				},
+			};
+			let check = convert::SelfCheck {
+				packed_444: true,
+				..convert::SelfCheck::basic(backend.convert_format(chroma, depth).ok()?)
+			};
+			((depth == BitDepth::Eight || sdr_in_hdr) && passes("Packed 4:4:4", check))
+				.then_some(PackedProfile { bit, limit })
+		})
+		.collect();
+	let measures_light = hdr
+		&& convert::light::self_check_light(context, mode)
+			.inspect_err(|error| tracing::warn!(error, "HDR10+ and Dolby Vision are not offered to clients"))
+			.is_ok();
+	let dolby_vision = [CODEC_HEVC_MAIN10, CODEC_AV1_MAIN10]
+		.into_iter()
+		.filter(|bit| hdr && sdr_in_hdr && report.supported_codecs & bit != 0)
+		.collect();
+	report.gpu.picture = PictureModes {
+		hlg,
+		packed_444,
+		measures_light,
+		dolby_vision,
+	};
+}
+
+/// The largest picture a backend codes with a probed profile, where it says.
+fn largest_picture(
+	context: &VideoContext,
+	backend: EncoderBackend,
+	codec: VideoCodec,
+	chroma: ChromaFormat,
+	depth: BitDepth,
+) -> Result<Option<CodedLimit>, String> {
+	use crate::session::stream::video::{encode_caps, nvenc, vaapi};
+	match backend {
+		EncoderBackend::Vulkan => {
+			let (codec, config) = vulkan_probe_config(codec, chroma, depth, VULKAN_PROBE_EXTENT)?;
+			let caps = EncoderCapabilities::query(context, &config).map_err(|error| error.to_string())?;
+			Ok(Some(encode_caps::largest_picture(&caps, codec)))
+		},
+		EncoderBackend::Vaapi => vaapi::largest_picture(context, codec, chroma, depth),
+		EncoderBackend::Nvenc => nvenc::largest_picture(context, codec, chroma, depth).map(Some),
+	}
+}
+
+/// Whether every 10-bit profile that Vulkan Video encodes says HLG in its stream.
+/// The headers of the other backends are ours.
+fn vulkan_signals_hlg(report: &HealthReport, context: &VideoContext) -> bool {
+	let encoded_by_vulkan = report
+		.gpu
+		.profiles
+		.iter()
+		.filter(|probe| report.supported_codecs & probe.bit != 0 && probe.backend == Some(EncoderBackend::Vulkan));
+	encoded_by_vulkan
+		.filter_map(|probe| CONVENTIONAL_PROFILES.iter().find(|profile| profile.3 == probe.bit))
+		.filter(|(_, _, depth, ..)| *depth == BitDepth::Ten)
+		.all(
+			|&(codec, chroma, depth, _, label)| match vulkan_encoder_signals_hlg(context, codec, chroma, depth) {
+				Ok(true) => true,
+				Ok(false) => {
+					tracing::info!("HLG is not offered: the {label} encoder does not signal it");
+					false
+				},
+				Err(error) => {
+					tracing::warn!(error, "HLG is not offered: the {label} encoder failed its check");
+					false
+				},
+			},
+		)
+}
+
+/// Whether Vulkan Video's stream says HLG when asked to. The encoder library and the
+/// driver write its headers, and one that does not know a transfer names another.
+///
+/// Two key frames of the same black picture that differ in nothing but their
+/// transfer are the same bytes only when it was not written.
+pub(crate) fn vulkan_encoder_signals_hlg(
+	context: &VideoContext,
+	codec: VideoCodec,
+	chroma: ChromaFormat,
+	depth: BitDepth,
+) -> Result<bool, String> {
+	let hlg = ColorDescription::bt2020_hlg();
+	let other = ColorDescription {
+		transfer_characteristics: ColorDescription::bt709().transfer_characteristics,
+		..hlg
+	};
+	let key_frame = |color| vulkan_key_frame(context, codec, chroma, depth, color);
+	Ok(key_frame(hlg)? != key_frame(other)?)
+}
+
+/// A key frame of a black picture in `color`.
+fn vulkan_key_frame(
+	context: &VideoContext,
+	codec: VideoCodec,
+	chroma: ChromaFormat,
+	depth: BitDepth,
+	color: ColorDescription,
+) -> Result<Vec<u8>, String> {
+	let (_, config) = vulkan_probe_config(codec, chroma, depth, PROBE_EXTENT)?;
+	let config = config.with_source(Source::Yuv).with_color(StreamColor::Other(color));
+	let mut encoder = Encoder::new(context.clone(), config).map_err(|error| error.to_string())?;
+	let slot = encoder.input_slot().map_err(|error| error.to_string())?;
+	let frame = encoder.submit(Frame::input(slot)).map_err(|error| error.to_string())?;
+	let runtime = tokio::runtime::Builder::new_current_thread()
+		.build()
+		.map_err(|error| error.to_string())?;
+	let packet = runtime.block_on(frame).map_err(|error| error.to_string())?;
+	Ok(packet.data)
 }
 
 /// [`check_color_conversion`] with the self-check supplied by the caller.

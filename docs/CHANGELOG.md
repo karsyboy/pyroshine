@@ -16,6 +16,9 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Added
 
+- **Sharp text on devices without 4:4:4.** Nightjar's Sharp color setting now gets full color inside an ordinary H.265 or AV1 stream, for devices whose decoder cannot do 4:4:4. (Based on upstream Moonshine's.)
+- **HDR screens can adapt to each picture.** The new setting **Tell HDR screens about each picture** sends HDR10+, or Dolby Vision when Nightjar asks for it, with H.265 and AV1. It is off by default. (Based on upstream Moonshine's.)
+- **HLG**, another kind of HDR, for devices whose screen prefers it. (Based on upstream Moonshine's.)
 - **DualSense controllers play the game's detailed vibration and speaker sound**, and games can use the controller's microphone, in Game Mode with Nightjar. (Based on upstream Moonshine's.)
 - **Lossless sound** for devices that ask for it, and repeated sound packets while the network loses some. (Based on upstream Moonshine's.)
 - **7.1.4 surround sound** for devices that support it. (Based on upstream Moonshine's.)

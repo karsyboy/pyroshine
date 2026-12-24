@@ -42,6 +42,10 @@ provide the captured surface's metadata.
 | BT.2020 + PQ | `Bt2020Pq` | RGB/YUV conversion using BT.2020; no additional PQ OETF |
 | Linear sRGB / Windows-scRGB | `ScrgbLinear` | BT.709 to BT.2020 matrix, 80 cd/m² per linear unit, then PQ |
 
+A client can ask for [HLG](CLIENT_INTEGRATION.md#hlg) instead of PQ. The conventional
+converter then turns both HDR sources into HLG as its last step, so composition, late
+layers and everything before the encoder stay in PQ.
+
 SDR streams carry sRGB-encoded samples and say so: signaling the BT.709
 transfer would make decoders apply BT.1886, which renders the same samples
 darker than PyroWave, which also signals sRGB. Gamma 2.2 surfaces are composed

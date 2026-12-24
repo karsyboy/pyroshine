@@ -1,6 +1,6 @@
 //! The result of a health check, and how it is printed and logged.
 
-use crate::session::stream::video::{EncoderBackend, EncoderPreference, EncoderTable};
+use crate::session::stream::video::{EncoderBackend, EncoderPreference, EncoderTable, PictureModes};
 use std::borrow::Cow;
 use std::io::IsTerminal;
 use std::time::Duration;
@@ -41,6 +41,8 @@ pub struct GpuDetails {
 	pub driver: String,
 	/// Vulkan Video encode support of the capture device (see `gpu::encode_status`).
 	pub vulkan_video_encode: String,
+	/// What the encoders can carry beyond the stock formats.
+	pub picture: PictureModes,
 	/// Every profile in [`CODEC_PROFILES`](super::codecs::CODEC_PROFILES) order that was probed.
 	pub profiles: Vec<ProfileProbe>,
 }
@@ -67,6 +69,7 @@ impl GpuDetails {
 				table.insert(probe.bit, backend);
 			}
 		}
+		table.set_picture(self.picture.clone());
 		table
 	}
 }

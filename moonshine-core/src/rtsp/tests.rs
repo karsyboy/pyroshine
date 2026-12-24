@@ -226,6 +226,50 @@ mod negotiation_domains {
 		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 	}
 
+	/// Packed 4:4:4 is taken where the encoder is large enough. Nightjar connects again
+	/// without it when a 400 names it in the reason phrase.
+	#[tokio::test]
+	async fn packed_444_is_accepted_or_refused_by_name() {
+		use crate::session::stream::video::{CodedLimit, PackedProfile, PictureModes};
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone()).with_picture_modes(PictureModes {
+			packed_444: vec![PackedProfile {
+				bit: CODEC_HEVC,
+				limit: CodedLimit {
+					width: 4096,
+					height: 4320,
+					samples: None,
+				},
+			}],
+			..Default::default()
+		});
+		let grant = manager.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
+		let mut server = RtspServer::for_test(manager, RtspLimits::default());
+		server.supported_codecs = CODEC_HEVC | crate::healthcheck::CODEC_AV1_MAIN8;
+		let ask = async |overrides: &[(&str, &str)]| {
+			let request = rtsp_types::Request::builder(Method::Announce, rtsp_types::Version::V1_0)
+				.header(headers::CSEQ, "6")
+				.build(sdp(overrides).into_bytes());
+			let response = server.handle_announce_request(&request, 6, &grant).await;
+			(u16::from(response.status()), response.reason_phrase().to_string())
+		};
+		const PACKED: (&str, &str) = ("x-rl-video[0].chromaPacking", "1");
+		// 3840x2160. An accepted request reaches the test manager, which has no session.
+		assert_eq!(ask(&[PACKED]).await.0, 500);
+		assert_eq!(ask(&[("x-rl-video[0].chromaPacking", "0")]).await.0, 500);
+		for refused in [
+			&[PACKED, ("x-nv-video[0].clientViewportHt", "2400")][..],
+			&[PACKED, ("x-nv-vqos[0].bitStreamFormat", "2")],
+			&[("x-rl-video[0].chromaPacking", "2")],
+			&[("x-rl-video[0].chromaPacking", "")],
+		] {
+			let (status, reason) = ask(refused).await;
+			assert_eq!(status, 400, "{refused:?}");
+			assert!(reason.contains("packed"), "{refused:?}: {reason}");
+		}
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
 	/// Frames carry capture times only for a client that says it reads them.
 	#[test]
 	fn capture_times_need_the_clients_opt_in() {
@@ -1179,6 +1223,7 @@ async fn describe_offers_what_needs_our_compositor_in_game_mode_only() {
 			adaptive_bitrate: false,
 			usb: false,
 			microphone: false,
+			picture: Default::default(),
 		};
 		server
 			.description_for_codecs(peer, server.supported_codecs, None, offers)

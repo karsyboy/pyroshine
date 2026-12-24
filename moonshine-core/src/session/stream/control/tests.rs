@@ -58,6 +58,7 @@ fn every_advertised_control_message_is_handled() {
 		usb: true,
 		adaptive_bitrate: true,
 		microphone: true,
+		picture: Default::default(),
 	};
 	let advertised = crate::extensions::control_messages(everything);
 	assert!(!advertised.is_empty());

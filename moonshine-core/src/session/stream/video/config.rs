@@ -34,6 +34,10 @@ pub struct VideoStreamConfig {
 	/// cannot carry it, and raise it again (`adaptation`).
 	pub adaptive_bitrate: bool,
 
+	/// Measure the light of each HDR picture and tell the client's screen: as HDR10+
+	/// (HEVC and AV1), or as Dolby Vision for a client that asks for it.
+	pub dynamic_hdr: bool,
+
 	/// Legacy LAN video encryption opt-in, used only without an explicit LAN policy.
 	#[serde(default)]
 	pub encrypt: bool,
@@ -153,6 +157,8 @@ impl Default for VideoStreamConfig {
 			fec_max_percentage: 25,
 			// A client that is offered this turns its own control off.
 			adaptive_bitrate: false,
+			// Costs GPU time for each picture, and few screens use it.
+			dynamic_hdr: false,
 			encrypt: false,
 			log_frame_spikes: false,
 			log_stats: true,

@@ -1,0 +1,121 @@
+#version 450
+// The light of a captured picture, for the HDR formats that tell the client's screen
+// about it (`convert/light.rs`): the brightest value of each channel, and a histogram of
+// each pixel's brightest channel, both as BT.2020 PQ signal.
+//
+// Kept free of private arrays and data-dependent loops (see `convert.comp`).
+
+// Each invocation reads 2x2 pixels, so a group covers 32x32.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+const uint BINS = 1024u;
+
+// `LightSource` codes.
+const uint SOURCE_PQ = 0u;
+const uint SOURCE_SCRGB = 1u;
+const uint SOURCE_SRGB = 2u;
+const uint SOURCE_GAMMA = 3u;
+
+layout(push_constant) uniform PushConstants {
+    uvec2 size;
+    uint source;
+    // Of SOURCE_GAMMA.
+    float gamma;
+    // The luminance of 1.0, for a source that is not PQ.
+    float white_nits;
+} params;
+
+layout(binding = 0) uniform sampler2D picture;
+
+layout(std430, binding = 1) buffer Light {
+    // PQ signal, 0..65535.
+    uint brightest[3];
+    uint histogram[BINS];
+} light;
+
+shared uint group_histogram[BINS];
+shared uint group_brightest[3];
+
+const float PQ_M1 = 0.1593017578125;
+const float PQ_M2 = 78.84375;
+const float PQ_C1 = 0.8359375;
+const float PQ_C2 = 18.8515625;
+const float PQ_C3 = 18.6875;
+
+vec3 linear_to_pq(vec3 L) {
+    vec3 Lm1 = pow(clamp(L, 0.0, 1.0), vec3(PQ_M1));
+    return pow((PQ_C1 + PQ_C2 * Lm1) / (1.0 + PQ_C3 * Lm1), vec3(PQ_M2));
+}
+
+vec3 signal(vec3 rgb) {
+    if (params.source == SOURCE_PQ)
+        return clamp(rgb, 0.0, 1.0);
+    if (params.source == SOURCE_SRGB) {
+        rgb = clamp(rgb, 0.0, 1.0);
+        rgb = mix(pow((rgb + 0.055) / 1.055, vec3(2.4)), rgb / 12.92, lessThanEqual(rgb, vec3(0.04045)));
+    } else if (params.source == SOURCE_GAMMA) {
+        rgb = pow(clamp(rgb, 0.0, 1.0), vec3(params.gamma));
+    }
+    // Rec. ITU-R BT.2087 linear BT.709 -> BT.2020 primaries.
+    vec3 rgb2020 = vec3(
+        0.6274 * rgb.r + 0.3293 * rgb.g + 0.0433 * rgb.b,
+        0.0691 * rgb.r + 0.9195 * rgb.g + 0.0114 * rgb.b,
+        0.0164 * rgb.r + 0.0880 * rgb.g + 0.8956 * rgb.b
+    );
+    return linear_to_pq(rgb2020 * (params.white_nits / 10000.0));
+}
+
+void count(vec3 pixel) {
+    float value = max(pixel.r, max(pixel.g, pixel.b));
+    atomicAdd(group_histogram[min(uint(value * float(BINS)), BINS - 1u)], 1u);
+}
+
+void clear(uint bin) {
+    group_histogram[bin] = 0u;
+}
+
+void collect(uint bin) {
+    if (group_histogram[bin] != 0u)
+        atomicAdd(light.histogram[bin], group_histogram[bin]);
+}
+
+void main() {
+    uint index = gl_LocalInvocationIndex;
+    clear(index);
+    clear(index + 256u);
+    clear(index + 512u);
+    clear(index + 768u);
+    if (index < 3u)
+        group_brightest[index] = 0u;
+    barrier();
+
+    uvec2 corner = gl_GlobalInvocationID.xy * 2u;
+    if (all(lessThan(corner, params.size))) {
+        // Between the four pixels, so that the gather takes exactly these. The last
+        // pixel of an odd side counts twice.
+        vec2 at = (vec2(corner) + 1.0) / vec2(params.size);
+        vec4 r = textureGather(picture, at, 0);
+        vec4 g = textureGather(picture, at, 1);
+        vec4 b = textureGather(picture, at, 2);
+        vec3 p0 = signal(vec3(r.x, g.x, b.x));
+        vec3 p1 = signal(vec3(r.y, g.y, b.y));
+        vec3 p2 = signal(vec3(r.z, g.z, b.z));
+        vec3 p3 = signal(vec3(r.w, g.w, b.w));
+        count(p0);
+        count(p1);
+        count(p2);
+        count(p3);
+        uvec3 levels = uvec3(max(max(p0, p1), max(p2, p3)) * 65535.0 + 0.5);
+        atomicMax(group_brightest[0], levels.r);
+        atomicMax(group_brightest[1], levels.g);
+        atomicMax(group_brightest[2], levels.b);
+    }
+    barrier();
+
+    collect(index);
+    collect(index + 256u);
+    collect(index + 512u);
+    collect(index + 768u);
+    if (index < 3u)
+        atomicMax(light.brightest[index], group_brightest[index]);
+}

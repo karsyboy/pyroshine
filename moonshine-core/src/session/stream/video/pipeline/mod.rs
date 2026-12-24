@@ -22,15 +22,19 @@ pub(crate) mod encode_caps;
 mod epoch;
 mod error;
 pub(super) mod failure;
+mod hdr_dynamic;
 mod hdr_sei;
 mod io;
 pub(crate) mod nvenc;
 mod overlay;
 mod padding;
+mod picture;
 mod pyrowave;
 mod recovery;
 mod setup;
 mod still;
+#[cfg(test)]
+mod stream_tests;
 #[cfg(test)]
 mod tests;
 pub(crate) mod vaapi;
@@ -64,6 +68,7 @@ pub use self::convert::ConversionQueueMode;
 pub(crate) use self::dmabuf::KcmpProbe;
 pub(crate) use self::epoch::EpochActivation;
 pub(crate) use self::io::EncoderCommands;
+pub use self::picture::{CodedLimit, PackedProfile, PictureModes};
 
 /// Longest wait for the compositor's render of a composited capture
 /// (`ExportedFrame::wait_ready`): it bounds a GPU that stopped, like the

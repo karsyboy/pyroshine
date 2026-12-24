@@ -21,6 +21,7 @@ use crate::session::stream::control::{
 	clipboard, cursor, keyboard_layout, launch_curtain, network, overlay, pause, roaming, screen_change, text_field,
 };
 use crate::session::stream::video::adaptation::arrivals;
+use crate::session::stream::video::picture_protocol::PictureOffers;
 use crate::session::stream::video::pipeline_rates;
 use crate::session::stream::video::transport::fec::LossReport;
 
@@ -47,9 +48,11 @@ pub(crate) struct SessionOffers {
 	pub adaptive_bitrate: bool,
 	/// The host takes a client's microphone.
 	pub microphone: bool,
+	/// Kinds of pictures beyond the stock ones.
+	pub picture: PictureOffers,
 }
 
-/// What the operator turns on.
+/// What the operator turns on, and what the host can do.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct HostOffers {
 	/// `[stream].launch_curtain`.
@@ -58,6 +61,8 @@ pub(crate) struct HostOffers {
 	pub client_keyboard: bool,
 	/// `[webserver].enable_pairing`.
 	pub pairing: bool,
+	/// What the GPU's encoders can carry.
+	pub picture: PictureOffers,
 }
 
 impl From<&Config> for HostOffers {
@@ -66,6 +71,7 @@ impl From<&Config> for HostOffers {
 			launch_curtain: config.stream.launch_curtain,
 			client_keyboard: config.compositor.keyboard.follows_client(),
 			pairing: config.webserver.enable_pairing,
+			picture: PictureOffers::default(),
 		}
 	}
 }
@@ -155,7 +161,7 @@ pub(crate) fn describe_lines(offers: SessionOffers) -> String {
 	if offers.game_mode {
 		lines += &format!("a=x-ss-general.penBarrelRoll:{BARREL_ROLL_VERSION}\r\n");
 	}
-	lines
+	lines + &offers.picture.describe_lines()
 }
 
 /// The extension elements of every `/serverinfo`.
@@ -179,6 +185,7 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 			optional += &format!("<{name}>{version}</{name}>");
 		}
 	}
+	optional += &host.picture.serverinfo_fields();
 	// Nightjar then names each controller's USB identity before its arrival,
 	// from which the native virtual models are chosen, lists its controllers at a
 	// launch and names the pad picked for a game. By the platform it names
@@ -196,6 +203,7 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 		 <GamepadOverrideVersion>1</GamepadOverrideVersion>\
 		 <HardwareMetricsVersion>{}</HardwareMetricsVersion>\
 		 <HdrCalibrationVersion>{}</HdrCalibrationVersion>\
+		 <HdrDynamicControl>1</HdrDynamicControl>\
 		 <HostPlatform>linux</HostPlatform>\
 		 <LtrAckVersion>1</LtrAckVersion>\
 		 <PenBarrelRollVersion>{}</PenBarrelRollVersion>\

@@ -195,7 +195,10 @@ impl Webserver {
 			hdr_supported: runtime.hdr_advertised(),
 			hardware_metrics: HardwareMetrics::new(&runtime.host.gpu_name),
 			frame_limit: settings.frame_limit.clone(),
-			offers: HostOffers::from(&**settings),
+			offers: HostOffers {
+				picture: runtime.picture_offers(),
+				..HostOffers::from(&**settings)
+			},
 			pc_commands: settings
 				.stream
 				.control

@@ -255,6 +255,7 @@ fn client_options(params: &mut HashMap<String, String>, request: &str) -> Result
 		vrr_requested,
 		fec,
 		launch_curtain: params.remove("rlLaunchCurtain").is_some_and(|value| value == "1"),
+		no_hdr10_plus: params.remove("rlHdrDynamic").is_some_and(|value| value.trim() == "0"),
 		acknowledges_frames: params.remove("rlLtrAck").is_some_and(|value| value.trim() == "1"),
 		gamepad: params
 			.remove("rlGamepad")

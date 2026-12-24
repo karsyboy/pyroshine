@@ -1,0 +1,88 @@
+#version 450
+// RGB -> packed 4:4:4, in a buffer with the planes of an NV12 or P010 picture
+// (`Layout`), for a client that has no 4:4:4 decoder.
+//
+// The 4:2:0 picture is twice as high as the 4:4:4 one that its samples are. The luma
+// of the upper half is the picture's. The chroma plane holds the chroma of the even
+// columns, and the luma of the lower half that of the odd columns: Cb on the left, Cr
+// on the right. The picture is padded to a multiple of 64 columns and 8 rows with its
+// edges (`picture_protocol::packed_444_size`).
+//
+// Each invocation writes whole 32-bit words of its own, as in `convert.comp`: four
+// columns of two rows for 10-bit samples, and eight for 8-bit ones, as Cb and Cr of
+// the odd columns are single samples.
+//
+// Kept free of private arrays and data-dependent loops (see `convert.comp`).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// P010 rather than NV12.
+layout(constant_id = 0) const uint TEN_BIT = 0u;
+
+#include "convert_buffer.glsl"
+
+uint packed_width() { return (params.width + 63u) & ~63u; }
+
+// Rows of each half.
+uint packed_rows() { return (params.height + 7u) & ~7u; }
+
+void pack_row(uint bx, uint y, bool hit0, bool hit1) {
+    // The encoder's input can be higher than the packed picture. Rows past the
+    // picture's fill that padding with the last row of each plane.
+    uint from = min(y, packed_rows() - 1u);
+    bool in_picture = y == from;
+    bool in_chroma = 2u * y * params.luma_pitch < params.chroma_offset;
+    uint luma = y * params.luma_pitch + 2u * bx;
+    uint chroma = params.chroma_offset + y * params.chroma_pitch + 2u * bx;
+    uint odd_cb = (packed_rows() + y) * params.luma_pitch + bx;
+    uint odd_cr = odd_cb + packed_width() / (TEN_BIT != 0u ? 4u : 8u);
+
+    uint x = bx * (TEN_BIT != 0u ? 4u : 8u);
+    vec3 p0 = pixel(x, from, hit0, hit1);
+    vec3 p1 = pixel(x + 1u, from, hit0, hit1);
+    vec3 p2 = pixel(x + 2u, from, hit0, hit1);
+    vec3 p3 = pixel(x + 3u, from, hit0, hit1);
+    if (TEN_BIT != 0u) {
+        if (in_picture) {
+            output_data[luma] = pack_y10(p0, p1);
+            output_data[luma + 1u] = pack_y10(p2, p3);
+        }
+        if (in_chroma) {
+            output_data[chroma] = pack_c10(p0.yz);
+            output_data[chroma + 1u] = pack_c10(p2.yz);
+        }
+        output_data[odd_cb] = pack_c10(vec2(p1.y, p3.y));
+        output_data[odd_cr] = pack_c10(vec2(p1.z, p3.z));
+    } else {
+        vec3 p4 = pixel(x + 4u, from, hit0, hit1);
+        vec3 p5 = pixel(x + 5u, from, hit0, hit1);
+        vec3 p6 = pixel(x + 6u, from, hit0, hit1);
+        vec3 p7 = pixel(x + 7u, from, hit0, hit1);
+        if (in_picture) {
+            output_data[luma] = pack_y8(p0, p1, p2, p3);
+            output_data[luma + 1u] = pack_y8(p4, p5, p6, p7);
+        }
+        if (in_chroma) {
+            output_data[chroma] = pack_c8(p0.yz, p2.yz);
+            output_data[chroma + 1u] = pack_c8(p4.yz, p6.yz);
+        }
+        output_data[odd_cb] = pack_c8(vec2(p1.y, p3.y), vec2(p5.y, p7.y));
+        output_data[odd_cr] = pack_c8(vec2(p1.z, p3.z), vec2(p5.z, p7.z));
+    }
+}
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x;
+    uint by = gl_GlobalInvocationID.y;
+    if (bx >= params.blocks_x || by >= params.blocks_y) return;
+    uint columns = TEN_BIT != 0u ? 4u : 8u;
+    uint y = by * 2u;
+    int min_x = int(min(bx * columns, params.width - 1u));
+    int max_x = int(min(bx * columns + columns - 1u, params.width - 1u));
+    int min_y = int(min(y, params.height - 1u));
+    int max_y = int(min(y + 1u, params.height - 1u));
+    bool hit0 = layer_hits_block(params.layer_rect[0], min_x, max_x, min_y, max_y);
+    bool hit1 = layer_hits_block(params.layer_rect[1], min_x, max_x, min_y, max_y);
+    pack_row(bx, y, hit0, hit1);
+    pack_row(bx, y + 1u, hit0, hit1);
+}

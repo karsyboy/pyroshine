@@ -16,6 +16,8 @@
 
 use pixelforge::{Codec, EncoderCapabilities};
 
+use super::picture::CodedLimit;
+
 /// Whether a frame is within the coded extents this profile supports.
 pub(crate) fn check_frame(caps: &EncoderCapabilities, codec: Codec, width: u32, height: u32) -> Result<(), String> {
 	let min = caps.min_coded_extent;
@@ -28,6 +30,26 @@ pub(crate) fn check_frame(caps: &EncoderCapabilities, codec: Codec, width: u32, 
 	caps.coded_extent(codec, width, height)
 		.map(|_| ())
 		.map_err(|error| error.to_string())
+}
+
+/// The largest picture this profile codes.
+pub(crate) fn largest_picture(caps: &EncoderCapabilities, codec: Codec) -> CodedLimit {
+	// `EncoderCapabilities::coded_extent` rounds a picture up to a common multiple of
+	// the codec's block and the device's granularity.
+	let largest = |maximum: u32, granularity: u32| {
+		let granularity = granularity.max(1);
+		let block = pixelforge::codec_block_size(codec);
+		let unit = (1..=granularity)
+			.map(|factor| block * factor)
+			.find(|unit| unit.is_multiple_of(granularity))
+			.unwrap_or(block);
+		maximum / unit * unit
+	};
+	CodedLimit {
+		width: largest(caps.max_coded_extent.width, caps.picture_access_granularity.width),
+		height: largest(caps.max_coded_extent.height, caps.picture_access_granularity.height),
+		samples: None,
+	}
 }
 
 /// The encoder's constant-bitrate target for a stream that requested
@@ -99,6 +121,21 @@ mod tests {
 				.unwrap_err()
 				.contains("no constant-bitrate")
 		);
+	}
+
+	#[test]
+	fn the_largest_picture_is_whole_blocks_and_fits() {
+		let caps = EncoderCapabilities {
+			max_coded_extent: vk::Extent2D {
+				width: 4096,
+				height: 4320,
+			},
+			..caps((128, 128), (64, 16))
+		};
+		let largest = largest_picture(&caps, Codec::AV1);
+		assert_eq!((largest.width, largest.height), (4096, 4320 / 64 * 64));
+		assert!(check_frame(&caps, Codec::AV1, largest.width, largest.height).is_ok());
+		assert!(check_frame(&caps, Codec::AV1, largest.width, largest.height + 1).is_err());
 	}
 
 	#[test]
