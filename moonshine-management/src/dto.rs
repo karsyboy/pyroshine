@@ -873,7 +873,7 @@ impl ClientSettings {
 		"profile",
 		"profile_choices",
 		"desktop_mode",
-		"profile",
+		"stream_profile",
 	];
 
 	/// Whether the client has the Main profile: it is assigned to it, or to none.

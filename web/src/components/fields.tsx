@@ -416,6 +416,8 @@ export function FieldControl(props: ControlProps) {
         legacy: "legacy" in option && option.legacy,
       })).filter((option) => !option.legacy || option.value === String(value));
       const current = options.find((option) => option.value === String(value));
+      const showUnset = kind.unset_label && (value == null || !options.some((option) => option.label === kind.unset_label));
+      const choices = showUnset ? options.filter((option) => option.label !== kind.unset_label) : options;
       return (
         <TextField
           select
@@ -435,8 +437,8 @@ export function FieldControl(props: ControlProps) {
             },
           }}
         >
-          {kind.unset_label && <MenuItem value="">{kind.unset_label}</MenuItem>}
-          {options.map((option) => (
+          {showUnset && <MenuItem value="">{kind.unset_label}</MenuItem>}
+          {choices.map((option) => (
             <MenuItem key={option.value} value={option.value} disabled={option.legacy}>
               <Stack>
                 <span>{option.label}</span>

@@ -122,9 +122,9 @@ it from the home screen and add it again.
    shows a PIN. If the host is not listed, add its LAN or VPN address.
 2. Open **Clients**. The request appears at once; the tray's **Pairing
    request** notification opens it directly.
-3. Check that the request comes from your device. Enter its PIN, name it if
-   you like, and select **Pair**. Select **Reject** for requests you did not
-   start.
+3. Check that the request comes from your device. Enter its PIN, choose a
+   **Device type** icon and the client **Family**, and select **Pair**. You can
+   also name the device. Select **Reject** for requests you did not start.
 
 Pairing worked when **Client paired** appears, the device is listed under
 **Paired clients**, and the client shows the host's applications.
@@ -136,7 +136,8 @@ new PIN. A failed or expired pairing needs a fresh request from the client.
 
 Nightjar can pair from a code that this PC shows:
 
-1. Open **Clients** and select **Show code**.
+1. Open **Clients**, choose a **Device type** icon and select **Show code**.
+   Pairing with the code sets the client family to **Nightjar**.
 2. On a phone or tablet, open **Add PC → Scan QR code** in Nightjar and scan it.
    On a computer, select **Copy link** here and paste it in **Add PC**.
 
@@ -209,8 +210,10 @@ Each switch is saved at once and applies to a running stream. The device shows
 this PC" when it is refused. See
 [client permissions](SECURITY_ADMINISTRATION.md#client-permissions).
 
-**Stream settings** makes one device's streams differ from the PC's settings, for
-example night mode only on the TV or a lower bitrate only on the phone:
+Select the icon beside a client's name to choose **PC**, **Smartphone**,
+**Tablet**, **Console**, **TV** or **Generic**. An explicitly selected
+**Family** appears below the name. Open **Settings** to change the family or set stream preferences, such as night
+mode on the TV or a lower bitrate on the tablet.
 
 | Setting | What it does |
 | --- | --- |
@@ -228,6 +231,33 @@ Once there are [profiles](#profiles), each device also shows which ones it has. 
 
 For certificate details and revoking from a terminal, see
 [security administration](SECURITY_ADMINISTRATION.md#revoke-a-client).
+
+To adjust a device’s Game Mode stream settings:
+
+1. Under **Clients → Paired clients**, match the device by its certificate
+   fingerprint and open **Settings**.
+2. Select a **Family**, or leave it on **Automatic** to show hints from the next
+   launch or resume. **Automatic** compatibility uses **Foundation Sunshine**
+   when you select **Moonlight macOS Enhanced**, **Moonlight V+ for PC** or
+   **VoidLink**. You can override it with **Standard** or **Foundation Sunshine**.
+3. For **HDR display luminance**, choose **Automatic** to use the current
+   display report or host reference. Choose **Manual**, enter the minimum, peak
+   and maximum average in nits. The values save together when you leave the
+   fields or press Enter, once all three are valid.
+4. For **Auto HDR permission**, choose **Follow application setting** to use
+   the game profile, or **Block SDR expansion** for this client.
+   The tuning fields are enabled when expansion is allowed. The manual
+   luminance fields and fixed FPS value are also visible in other modes and
+   become editable when you select their corresponding mode.
+5. Check **Active profile** for the family, compatibility and display range
+   used by the current connection. Disconnect and resume to apply a saved
+   change to a running game.
+
+The game inherits the global mode and backend unless its profile specifies
+them. The paired client can override peak, SDR white, middle gray, intensity,
+contrast and saturation. Leave a field blank to inherit it. The veto takes
+precedence over the application's mode. Renaming a device retains its profile.
+Revoking it removes the profile along with its pairing.
 
 ## Profiles
 

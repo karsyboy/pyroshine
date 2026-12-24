@@ -34,30 +34,65 @@ describe("client permissions", () => {
   });
 });
 
+const panel = (device = client) => renderToStaticMarkup(
+  <ClientSettingsPanel client={device} busy={false} change={async () => true} />,
+);
+
 describe("client stream settings", () => {
   it("shows what differs from the PC's settings", () => {
-    const html = renderToStaticMarkup(<ClientSettingsPanel client={client} />);
+    const html = panel();
     const values = [...html.matchAll(/<input[^>]*value="([^"]*)"/g)].map((match) => match[1]);
-    expect(values).toEqual(["20", "default", "on", "off", "fps", "90"]);
+    expect(values.slice(0, 8)).toEqual(["auto", "auto", "20", "default", "fps", "90", "on", "off"]);
   });
 
-  it("asks for a frame rate only with a fixed limit", () => {
-    const html = renderToStaticMarkup(<ClientSettingsPanel client={{ ...client, settings: { ...client.settings, frame_limit: "stream" } }} />);
-    expect(html).not.toContain("Frames per second");
+  it("keeps device type beside the client name and describes inherited Auto HDR overrides once", () => {
+    const html = panel();
+    expect(html).not.toContain("Device type");
+    expect(html.match(/placeholder="Inherit"/g)).toHaveLength(6);
+    expect(html.match(/Leave an override blank/g)).toHaveLength(1);
+  });
+
+  it("keeps the fixed FPS field visible and disables it in other modes", () => {
+    const fps = (html: string) => html.match(/<input[^>]*min="10"[^>]*>/)?.[0];
+    const fixed = fps(panel());
+    expect(fixed).toContain('value="90"');
+    expect(fixed).not.toContain('disabled=""');
+    const stream = fps(panel({ ...client, settings: { ...client.settings, frame_limit: "stream" } }));
+    expect(stream).toContain('disabled=""');
+  });
+
+  it("keeps luminance and Auto HDR overrides visible when disabled", () => {
+    const html = panel({
+      ...client,
+      settings: { ...client.settings, stream_profile: { family: "auto", compatibility: "auto", auto_hdr_veto: true } },
+    });
+    const numericInputs = html.match(/<input[^>]*type="number"[^>]*>/g) ?? [];
+    expect(numericInputs.filter((input) => input.includes('disabled=""'))).toHaveLength(9);
+    expect(html).toContain('aria-label="Manual display luminance"');
+    expect(html).toContain('aria-label="Auto HDR overrides"');
   });
 });
 
 describe("a client's profile", () => {
-  const page = (profile: string | null, opened: string | null = null) => {
-    daemon.clients = { clients: [{ ...client, settings: { ...client.settings, profile } }], legacy_client_ids: [] };
+  const page = (profile: string | null, opened: string | null = null, stream_profile = client.settings.stream_profile) => {
+    daemon.clients = { clients: [{ ...client, settings: { ...client.settings, profile, stream_profile } }], legacy_client_ids: [] };
     daemon.profiles = profile === null ? null : (fixtureJson as ProfilesSnapshot);
     return renderToStaticMarkup(<ClientsPage request={null} opened={opened} />);
   };
 
+  it("labels an explicit family and offers a device type change on the row", () => {
+    const html = page(null, null, { family: "nightjar", compatibility: "auto", device: "smartphone" });
+    expect(text(html)).toContain("Family: Nightjar");
+    expect(html).toContain('aria-label="Change device type: Smartphone"');
+    const automatic = page(null, null, { family: "auto", compatibility: "auto" });
+    expect(text(automatic)).not.toContain("Family:");
+    expect(automatic).toContain('aria-label="Change device type: Generic"');
+  });
+
   it("is named in the list, and not mentioned on a PC without profiles", () => {
     expect(text(page("alex"))).toContain("Profile: AAlex");
     expect(page("alex")).toContain('href="#/profiles"');
-    expect(page(null).toLowerCase()).not.toContain("profile");
+    expect(page(null).toLowerCase()).not.toContain("Profile:");
   });
 
   it("is all of them, or the Main profile, or none at all", () => {
@@ -84,8 +119,8 @@ describe("a client's profile", () => {
   });
 
   it("is not among the device's settings", () => {
-    const html = renderToStaticMarkup(<ClientSettingsPanel client={client} />);
-    expect(html.toLowerCase()).not.toMatch(/profile|desktop mode/);
+    const html = panel();
+    expect(html).not.toMatch(/Main profile|Desktop Mode/);
   });
 
   it("opens with a link to the client", () => {

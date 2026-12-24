@@ -109,6 +109,26 @@ describe("settings that depend on another", () => {
     expect(applies(scroll, both)).toBe(true);
   });
 
+  it("shows host Auto HDR controls under Picture only while their modes apply", () => {
+    const hdr = field("compositor.hdr");
+    const mode = field("compositor.auto_hdr.auto_hdr_mode");
+    const backend = field("compositor.auto_hdr.auto_hdr_backend");
+    const gpu = field("compositor.gpu");
+    const hdrOn = setPath(defaults, hdr.path, true);
+    expect([hdr, mode, backend].map(({ heading }) => heading)).toEqual(["Picture", "Picture", "Picture"]);
+    expect(gpu.heading).toBe("Capture and encoding");
+    expect([hdr, mode, backend, gpu].map((item) => schema.fields.indexOf(item))).toEqual(
+      [hdr, mode, backend, gpu].map((item) => schema.fields.indexOf(item)).sort((a, b) => a - b),
+    );
+    expect(applies(mode, hdrOn)).toBe(true);
+    expect(applies(backend, setPath(hdrOn, mode.path, null))).toBe(true);
+    expect(applies(backend, setPath(hdrOn, mode.path, "explicit_sdr"))).toBe(true);
+    expect(applies(backend, setPath(hdrOn, mode.path, "off"))).toBe(false);
+    const hdrOff = setPath(hdrOn, hdr.path, false);
+    expect(applies(mode, hdrOff)).toBe(false);
+    expect(applies(backend, hdrOff)).toBe(false);
+  });
+
   it("say what makes them apply", () => {
     expect(conditionText(field("frame_limit.fps"), schema)).toContain("Applies when Frame limit is Custom");
     expect(conditionText(field("desktop.disconnect_grace_secs"), schema)).toContain(" is On");
