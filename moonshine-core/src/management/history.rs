@@ -325,7 +325,7 @@ impl Accumulator {
 			key_frames: Some(self.key_frames),
 			source_fps_avg: average(self.source_fps),
 			composited_percent: (self.captured_frames > 0)
-				.then(|| self.composited_frames as f64 * 100.0 / self.captured_frames as f64),
+				.then_some(self.composited_frames as f64 * 100.0 / self.captured_frames as f64),
 			samples_dropped: Some(self.samples_dropped),
 			fec: (self.fec.windows > 0).then(|| FecSummary {
 				percent_avg: if self.fec.frames > 0 {
@@ -343,7 +343,7 @@ impl Accumulator {
 				windows_with_unrecoverable_loss: self.fec.windows_with_unrecoverable_loss,
 				worst_block_loss_percent: self.fec.worst_block_loss_percent,
 				block_data_packets_avg: (self.fec.client_reports > 0)
-					.then(|| self.fec.block_data_packets as f64 / self.fec.client_reports as f64),
+					.then_some(self.fec.block_data_packets as f64 / self.fec.client_reports as f64),
 				at_max_ms: self.fec.at_max_ms,
 			}),
 			network: (self.network.windows > 0).then(|| NetworkStats {

@@ -116,7 +116,7 @@ impl GpuTimer {
 	}
 	/// Mean measured composition GPU time per sampled composited capture, in ms.
 	pub fn mean_ms_per_composited_capture(&self) -> Option<f64> {
-		(self.samples != 0).then(|| self.nanoseconds as f64 / self.samples as f64 / 1e6)
+		(self.samples != 0).then_some(self.nanoseconds as f64 / self.samples as f64 / 1e6)
 	}
 	/// Estimated total composition GPU time across `composited_frames` in this
 	/// window, in ms. Returns `Some(0.0)` when no frames were composited.

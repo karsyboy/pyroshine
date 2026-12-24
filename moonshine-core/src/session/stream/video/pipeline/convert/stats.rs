@@ -28,7 +28,7 @@ impl ConvertWindow {
 		tracing::info!(
 			async_compute,
 			converted_frames = self.frames,
-			convert_gpu_us = (self.gpu_samples != 0).then(|| self.gpu_ns as f64 / self.gpu_samples as f64 / 1e3),
+			convert_gpu_us = (self.gpu_samples != 0).then_some(self.gpu_ns as f64 / self.gpu_samples as f64 / 1e3),
 			late_layer_frames = self.late_layer_frames,
 			"Video conversion summary"
 		);
