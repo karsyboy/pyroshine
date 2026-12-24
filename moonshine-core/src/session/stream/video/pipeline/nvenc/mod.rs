@@ -31,6 +31,7 @@ use sys::*;
 
 use super::backend::{EncodeError, NativeFormat, PROBE_EXTENT, PacketFuture};
 use super::convert::{ConvertFormat, Layout, Target};
+use super::picture::CodedLimit;
 use crate::session::stream::video::{BitDepth, ChromaFormat, VideoCodec};
 
 mod library;
@@ -99,6 +100,7 @@ pub(crate) struct NvencEncoder {
 	codec: VideoCodec,
 	width: u32,
 	height: u32,
+	largest: CodedLimit,
 	reference_invalidation: bool,
 	recovery: recovery::Recovery,
 	bitrate_ceiling: u32,
@@ -174,6 +176,11 @@ impl NvencEncoder {
 			codec: format.codec,
 			width: format.width,
 			height: format.height,
+			largest: CodedLimit {
+				width: 0,
+				height: 0,
+				samples: None,
+			},
 			reference_invalidation: false,
 			recovery: recovery::Recovery::default(),
 			bitrate_ceiling: format.bitrate,
@@ -268,6 +275,11 @@ impl NvencEncoder {
 			self.caps(profile.codec, NV_ENC_CAPS_WIDTH_MAX),
 			self.caps(profile.codec, NV_ENC_CAPS_HEIGHT_MAX),
 		);
+		self.largest = CodedLimit {
+			width: max_width.max(0) as u32,
+			height: max_height.max(0) as u32,
+			samples: None,
+		};
 		if format.width as i32 > max_width || format.height as i32 > max_height {
 			return Err(EncodeError::native(format!(
 				"NVENC {} encodes at most {max_width}x{max_height}",
@@ -877,16 +889,23 @@ impl Drop for NvencEncoder {
 	}
 }
 
-/// Create an encoder for `codec`/`chroma`/`depth` on the capture GPU and
-/// encode one frame: the startup probe of an NVENC profile.
-pub(crate) fn probe(
+/// The largest picture that streams of a profile code.
+pub(crate) fn largest_picture(
 	context: &VideoContext,
 	codec: VideoCodec,
 	chroma: ChromaFormat,
 	depth: BitDepth,
-) -> Result<(), String> {
-	profile(codec, chroma, depth)?;
-	let mut encoder = NvencEncoder::new(
+) -> Result<CodedLimit, String> {
+	Ok(probe_encoder(context, codec, chroma, depth)?.largest)
+}
+
+fn probe_encoder(
+	context: &VideoContext,
+	codec: VideoCodec,
+	chroma: ChromaFormat,
+	depth: BitDepth,
+) -> Result<NvencEncoder, String> {
+	NvencEncoder::new(
 		context,
 		NativeFormat {
 			codec,
@@ -898,7 +917,18 @@ pub(crate) fn probe(
 			bitrate: 10_000_000,
 			color: ColorDescription::srgb(),
 		},
-	)?;
+	)
+}
+
+/// Create an encoder for `codec`/`chroma`/`depth` on the capture GPU and
+/// encode one frame: the startup probe of an NVENC profile.
+pub(crate) fn probe(
+	context: &VideoContext,
+	codec: VideoCodec,
+	chroma: ChromaFormat,
+	depth: BitDepth,
+) -> Result<(), String> {
+	let mut encoder = probe_encoder(context, codec, chroma, depth)?;
 	let target = encoder.input_target().map_err(|e| e.to_string())?;
 	let PacketFuture::Native(receiver) = encoder.encode(target).map_err(|e| e.to_string())? else {
 		unreachable!("NVENC frames resolve through the readback thread")

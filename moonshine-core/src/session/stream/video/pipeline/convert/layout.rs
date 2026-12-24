@@ -4,6 +4,7 @@ use ash::vk;
 use pixelforge::Codec;
 
 use super::reference;
+use crate::session::stream::video::picture_protocol::packed_444_size;
 
 /// Pixels per shader invocation in the buffer shader (one 4x2 block).
 const BLOCK_WIDTH: u32 = 4;
@@ -112,13 +113,6 @@ pub(crate) enum ColorSpace {
 	Bt2020,
 	/// sRGB input to BT.2020 + PQ: SDR content in an HDR stream. Applies the
 	/// inverse sRGB EOTF, BT.709 to BT.2020 gamut mapping and the PQ OETF.
-	#[cfg_attr(
-		not(test),
-		expect(
-			dead_code,
-			reason = "shader mode verified by the reference tests; no capture path selects it"
-		)
-	)]
 	SrgbToBt2020Pq,
 	/// scRGB input (linear BT.709, FP16) to BT.2020 + PQ, for
 	/// `VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT` content. The input is already
@@ -146,11 +140,18 @@ pub(crate) enum ColorSpace {
 		)
 	)]
 	SrgbToHlg,
+	/// [`Self::SrgbToBt2020Pq`] for gamma 2.2 input.
+	Gamma22ToBt2020Pq,
+	/// [`Self::SrgbToBt2020Pq`] for BT.1886 (gamma 2.4) input.
+	Bt1886ToBt2020Pq,
 }
 
 impl ColorSpace {
 	/// What an HLG stream converts its HDR frames with.
 	pub(crate) const TO_HLG: &'static [Self] = &[Self::Bt2020PqToHlg, Self::Bt709LinearToHlg];
+	/// What an HDR stream that cannot turn to SDR converts its SDR frames with.
+	pub(crate) const SDR_TO_PQ: &'static [Self] =
+		&[Self::SrgbToBt2020Pq, Self::Gamma22ToBt2020Pq, Self::Bt1886ToBt2020Pq];
 
 	/// Whether only a pipeline with `OTHER_COLORS` has the conversion.
 	pub(super) fn is_other(self) -> bool {
@@ -169,6 +170,8 @@ pub(super) fn color_space_code(color_space: ColorSpace) -> u32 {
 		ColorSpace::Bt2020PqToHlg => 6,
 		ColorSpace::Bt709LinearToHlg => 7,
 		ColorSpace::SrgbToHlg => 8,
+		ColorSpace::Gamma22ToBt2020Pq => 9,
+		ColorSpace::Bt1886ToBt2020Pq => 10,
 	}
 }
 
@@ -224,6 +227,34 @@ pub(crate) fn conversion_extent(codec: Codec, width: u32, height: u32) -> Result
 	) {
 		(Some(w), Some(h)) if width != 0 && height != 0 => Ok((w, h)),
 		_ => Err(format!("{width}x{height} has no {codec:?} conversion extent")),
+	}
+}
+
+/// How `convert_packed.comp` writes packed 4:4:4: into the [`Layout`] of an ordinary
+/// NV12 or P010 picture, but in blocks of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Packing {
+	pub(super) ten_bit: bool,
+	/// Invocation grid. It covers the rows of the picture and, below them, those of
+	/// the encoder's padding.
+	pub(super) blocks: (u32, u32),
+}
+
+impl Packing {
+	/// `None` when the packed `frame` does not fill the width of `extent`, or a
+	/// layout is not 4:2:0.
+	pub(super) fn new(format: ConvertFormat, frame: (u32, u32), extent: (u32, u32)) -> Option<Self> {
+		let (ten_bit, columns) = match format {
+			ConvertFormat::Nv12 => (false, 8),
+			ConvertFormat::P010 => (true, 4),
+			_ => return None,
+		};
+		let (width, height) = packed_444_size(frame.0, frame.1);
+		let half = height / 2;
+		(extent.0 == width && extent.1 >= height && extent.1.is_multiple_of(4)).then(|| Self {
+			ten_bit,
+			blocks: (width / columns, (extent.1 - half) / BLOCK_HEIGHT),
+		})
 	}
 }
 

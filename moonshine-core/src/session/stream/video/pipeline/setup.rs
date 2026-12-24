@@ -59,8 +59,10 @@ impl VideoPipelineInner {
 				full_range: ctx.format.range == ColorRange::Full,
 				conversions: match ctx.format.transfer {
 					TransferFunction::Hlg => ColorSpace::TO_HLG,
+					_ if ctx.format.stays_hdr() => ColorSpace::SDR_TO_PQ,
 					TransferFunction::Srgb | TransferFunction::Pq => &[],
 				},
+				packed_444: ctx.format.packed_444,
 			},
 		)
 		.map(|mut converter| {
@@ -134,12 +136,13 @@ impl VideoPipelineInner {
 		let convert = backend
 			.convert_format(ctx.format.chroma, ctx.format.bit_depth)
 			.map_err(str::to_string)?;
+		let coded = ctx.coded_size();
 		let native = backend::NativeFormat {
 			codec: ctx.format.codec,
 			chroma: ctx.format.chroma,
 			bit_depth: ctx.format.bit_depth,
-			width: ctx.width,
-			height: ctx.height,
+			width: coded.0,
+			height: coded.1,
 			fps: ctx.fps,
 			bitrate: u32::try_from(ctx.bitrate).unwrap_or(u32::MAX),
 			color: color_description,
@@ -172,7 +175,7 @@ impl VideoPipelineInner {
 		tracing::info!(
 			backend = backend.label(),
 			codec = %ctx.format.codec,
-			chroma = %ctx.format.chroma,
+			chroma = ctx.format.chroma_label(),
 			bit_depth = ctx.format.bit_depth.bits(),
 			"Encoding with {}",
 			backend.label()
@@ -207,10 +210,11 @@ impl VideoPipelineInner {
 
 		// Create encode configuration. The bitrate is set once the profile's
 		// limits are known.
+		let (width, height) = ctx.coded_size();
 		let config = match codec {
-			Codec::H264 => EncodeConfig::h264(ctx.width, ctx.height),
-			Codec::H265 => EncodeConfig::h265(ctx.width, ctx.height),
-			Codec::AV1 => EncodeConfig::av1(ctx.width, ctx.height),
+			Codec::H264 => EncodeConfig::h264(width, height),
+			Codec::H265 => EncodeConfig::h265(width, height),
+			Codec::AV1 => EncodeConfig::av1(width, height),
 		}
 		.with_encoder_tuning_mode(EncoderTuningMode::LowLatency)
 		.with_chroma_format(chroma_format)
@@ -234,7 +238,7 @@ impl VideoPipelineInner {
 		// the frame size, which drivers do not support below that minimum.
 		let caps = pixelforge::EncoderCapabilities::query(&context, &config)
 			.map_err(|e| format!("Failed to query encoder capabilities: {e}"))?;
-		encode_caps::check_frame(&caps, codec, ctx.width, ctx.height)?;
+		encode_caps::check_frame(&caps, codec, width, height)?;
 		let requested_bitrate = ctx.bitrate as u64;
 		let target_bitrate = encode_caps::cbr_target(&caps, codec, requested_bitrate)?;
 		if u64::from(target_bitrate) < requested_bitrate {
@@ -248,12 +252,11 @@ impl VideoPipelineInner {
 			bitrate: target_bitrate,
 		});
 		if let Some(alignment) = caps.av1_coded_picture_alignment
-			&& (!ctx.width.is_multiple_of(alignment.width.max(1))
-				|| !ctx.height.is_multiple_of(alignment.height.max(1)))
+			&& (!width.is_multiple_of(alignment.width.max(1)) || !height.is_multiple_of(alignment.height.max(1)))
 		{
 			tracing::info!(
-				width = ctx.width,
-				height = ctx.height,
+				width,
+				height,
 				alignment_width = alignment.width,
 				alignment_height = alignment.height,
 				"AV1 frames are coded on this GPU's picture grid; the stream signals the requested size as the render size"
@@ -272,7 +275,7 @@ impl VideoPipelineInner {
 		}
 		.map_err(|e| format!("Failed to create encoder: {e}"))?;
 		let input = encoder.input_image_extent();
-		let extent = convert::conversion_extent(codec, ctx.width, ctx.height)?;
+		let extent = convert::conversion_extent(codec, width, height)?;
 		if extent.0 > input.width || extent.1 > input.height {
 			return Err(format!(
 				"conversion extent {}x{} exceeds the encoder input {}x{}",

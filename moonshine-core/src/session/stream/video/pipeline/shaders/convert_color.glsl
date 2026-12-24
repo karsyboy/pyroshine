@@ -14,6 +14,8 @@ const uint COLOR_BT1886_TO_SRGB = 5u;    // gamma 2.4
 const uint COLOR_PQ_TO_HLG = 6u;
 const uint COLOR_SCRGB_TO_HLG = 7u;
 const uint COLOR_SRGB_TO_HLG = 8u;
+const uint COLOR_GAMMA22_TO_PQ = 9u;
+const uint COLOR_BT1886_TO_PQ = 10u;
 
 // Whether the stream needs a conversion that few do. False leaves them out of the
 // pipeline, so other streams have neither their cost nor their size.
@@ -170,6 +172,11 @@ vec3 read_rgb(ivec2 coord, bool hit0, bool hit1) {
     // GLES compositor blends these elements into its output buffer.
     if (hit0) rgb = blend_layer0(rgb, coord);
     if (hit1) rgb = blend_layer1(rgb, coord);
+    if (OTHER_COLORS && params.color_space >= COLOR_GAMMA22_TO_PQ) {
+        float gamma = params.color_space == COLOR_GAMMA22_TO_PQ ? 2.2 : 2.4;
+        vec3 linear_2020 = bt709_to_bt2020(pow(clamp(rgb, 0.0, 1.0), vec3(gamma)));
+        return linear_to_pq(linear_2020 * (params.sdr_white_nits / 10000.0));
+    }
     if (OTHER_COLORS && params.color_space >= COLOR_PQ_TO_HLG) {
         if (params.color_space == COLOR_PQ_TO_HLG)
             return nits_to_hlg(pq_to_linear(rgb) * 10000.0);

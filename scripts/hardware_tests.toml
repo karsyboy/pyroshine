@@ -350,3 +350,13 @@ env = { MOONSHINE_TEST_GPU = "1" }
 name = "session::stream::video::pipeline::stream_tests::hlg_streams_decode_on_gpu"
 requires = ["render-node", "ffmpeg"]
 env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::stream_tests::packed_444_follows_mode_and_format_changes_on_gpu"
+requires = ["render-node", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::stream_tests::packed_444_streams_decode_on_gpu"
+requires = ["render-node", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }

@@ -268,6 +268,33 @@ with HDR mode off, as in an HDR10 stream.
 PyroWave has no HLG: its scaler and sequence header know sRGB and PQ only, so the flag for
 it (`0x80`) is never set.
 
+## Full color without a 4:4:4 decoder
+
+Few decoders take 4:4:4, and 4:2:0 blurs small colored text. *Packed 4:4:4* carries the
+full color in an ordinary 4:2:0 HEVC or AV1 stream, for a client that puts the picture
+together again on its GPU: Nightjar's **Sharp color**. Any encoder can make it, also one
+without a 4:4:4 profile.
+
+DESCRIBE offers it as `a=x-rl-video.packed444Version:1` and
+`a=x-rl-video.packed444Modes`, whose bits name the profiles: `1` HEVC, `2` HEVC 10-bit,
+`4` AV1, `8` AV1 10-bit. A client adds `x-rl-video[0].chromaPacking:1` to its ANNOUNCE.
+
+- **The coded picture** is the width rounded up to 64 by twice the height rounded up to 8.
+  The luma of its upper half is the picture's. The chroma planes hold the chroma of the
+  even columns, and the luma of the lower half that of the odd ones: Cb on the left, Cr on
+  the right. The viewport in ANNOUNCE stays the picture's size.
+- **It has to fit the encoder.** A profile is offered only when the packed picture of the
+  launch or resume's size is within the encoder's limits.
+- **The stream says SDR** with the range the client asked for, whatever its samples are,
+  so that no player takes the coded picture for an HDR one. With `dynamicRangeMode=1` the
+  samples are HDR10 for the whole stream: SDR pictures are converted, with their white at
+  203 nits, and HDR mode stays on. The HDR metadata travels on the control stream only.
+- **A request that cannot be met is refused** with status 400 and a reason phrase that
+  contains `packed`, by which Nightjar knows it and connects without. That goes for another
+  version, H.264, PyroWave, HLG, and a picture too large for the encoder.
+- **Another size during the stream** works as for other streams. If the packed picture
+  does not fit at the new size, the stream keeps its mode.
+
 ## Audio quality
 
 The stream layout and the bitrate are negotiated separately, independent of the
@@ -376,6 +403,7 @@ them as follows:
 | `<LaunchCurtainVersion>1` in `/serverinfo`, `a=x-rl-control:0x5548` in the DESCRIBE of a launch or resume that sent `rlLaunchCurtain=1` (both only with `[stream].launch_curtain`) | Nightjar [covers the stream](#launch-curtain) until the game's window is in front |
 | `<KeyboardLayoutVersion>1` in `/serverinfo`, `a=x-rl-control:0x553e` in DESCRIBE (Game Mode; both only with `[compositor.keyboard].layout = "client"`) | Nightjar tells the [layout of its keyboard](#keyboard-layout) |
 | `<HdrFormats>` in `/serverinfo`, `a=x-rl-video.hdrFormats` in DESCRIBE | Nightjar picks an [HDR format](#hlg) for its display |
+| `a=x-rl-video.packed444Version:1` and `a=x-rl-video.packed444Modes` in DESCRIBE | Nightjar's Sharp color gets [full color without a 4:4:4 decoder](#full-color-without-a-444-decoder) |
 | `<PenBarrelRollVersion>1` in `/serverinfo`, `a=x-ss-general.penBarrelRoll:1` in DESCRIBE (Game Mode) | Pen packets may carry the pen's rotation about its own axis (input packet `0x5500000B`) |
 | `<HostPlatform>linux` in `/serverinfo` | Nightjar names keys as Linux does and offers its Linux shortcuts |
 | `<ControllerPreparation>1` in `/serverinfo` | Nightjar lists its controllers in a launch (`rlControllers`), whose pads are [made before the application starts](#controllers-at-the-launch) |
@@ -717,9 +745,11 @@ cargo test -p moonshine-core --lib -- app_scanner::catalog webserver steam_insta
   `rtsp::tests::profile_axes_follow_dynamic_range_and_chroma` and
   `session::manager::lifecycle_tests::requested_hdr_mode_follows_the_launch_then_each_resume`:
   10-bit SDR from an explicit `hdrMode=0`.
-- `session::stream::video::picture_protocol::tests`: what is offered and which HDR
-  format a request gets. `pipeline::stream_tests::hlg_streams_decode_on_gpu` decodes the
-  streams of every encoder on the GPU.
+- `session::stream::video::picture_protocol::tests` and
+  `rtsp::tests::negotiation_domains::packed_444_is_accepted_or_refused_by_name`: what is
+  offered, which format a request gets and what is refused.
+  `pipeline::stream_tests` (GPU) decodes HLG and packed streams of every encoder, through
+  size and format changes, and compares them with the source.
 - `webserver::security_tests::live_bitrate_requires_a_paired_caller_and_its_own_stream`
   (paired HTTPS only, value domain, no stream, foreign peer) and
   `session::stream::video::rate::tests` (coalescing, generation scoping,

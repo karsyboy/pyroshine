@@ -6,6 +6,7 @@ use super::format::{ChromaFormat, NegotiatedVideoFormat, VideoCodec};
 use super::transport::fec::FecChoice;
 use super::transport::gso_socket::FramePacing;
 
+use super::picture_protocol::packed_444_size;
 use super::pyrowave_protocol;
 use super::transport::{gso_socket, link_budget, packetizer};
 
@@ -77,6 +78,15 @@ pub struct VideoStreamContext {
 }
 
 impl VideoStreamContext {
+	/// Size of the picture that the encoder codes.
+	pub(crate) fn coded_size(&self) -> (u32, u32) {
+		if self.format.packed_444 {
+			packed_444_size(self.width, self.height)
+		} else {
+			(self.width, self.height)
+		}
+	}
+
 	/// Transmit pacing for video frames.
 	///
 	/// PyroWave paces against capture timestamps across its bitrate window or
@@ -162,8 +172,10 @@ impl VideoStreamContext {
 		// H.264 and HEVC encode whole 4:2:0 chroma samples and crop the coded
 		// picture in units of two luma samples (CropUnitX/Y, SubWidthC and
 		// SubHeightC are 2), so an odd extent would decode one pixel larger.
-		// AV1 signals the exact frame size and 4:4:4 crops per pixel.
-		if matches!(self.format.codec, VideoCodec::H264 | VideoCodec::Hevc)
+		// AV1 signals the exact frame size and 4:4:4 crops per pixel. A packed picture
+		// is even whatever it holds.
+		if !self.format.packed_444
+			&& matches!(self.format.codec, VideoCodec::H264 | VideoCodec::Hevc)
 			&& self.format.chroma == ChromaFormat::Yuv420
 			&& (!self.width.is_multiple_of(2) || !self.height.is_multiple_of(2))
 		{
@@ -267,6 +279,9 @@ impl VideoStreamContext {
 		if self.format.range != format.range {
 			changed.push("color range");
 		}
+		if self.format.packed_444 != format.packed_444 {
+			changed.push("packed 4:4:4");
+		}
 		let known_format_change = self.format.codec != format.codec
 			|| self.format.chroma != format.chroma
 			|| self.format.bit_depth != format.bit_depth
@@ -274,7 +289,8 @@ impl VideoStreamContext {
 			|| self.format.primaries != format.primaries
 			|| self.format.transfer != format.transfer
 			|| self.format.matrix != format.matrix
-			|| self.format.range != format.range;
+			|| self.format.range != format.range
+			|| self.format.packed_444 != format.packed_444;
 		if self.format != requested.format && !known_format_change {
 			changed.push("other video format property");
 		}

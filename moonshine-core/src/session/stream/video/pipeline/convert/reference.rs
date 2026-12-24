@@ -14,6 +14,7 @@
 //! may differ by one code where a value lies on a rounding boundary.
 
 use super::{ChromaSiting, ColorSpace, ConvertFormat};
+use crate::session::stream::video::picture_protocol::packed_444_size;
 
 /// Color conversion parameters of one frame.
 #[derive(Clone, Copy, Debug)]
@@ -132,6 +133,14 @@ pub(crate) fn ycbcr(rgb: [f32; 3], color: Color) -> [f64; 3] {
 		ColorSpace::Bt1886ToSrgb => rgb.map(|c| linear_to_srgb(c.clamp(0.0, 1.0).powf(2.4))),
 		ColorSpace::Bt2020PqToHlg => hlg(rgb.map(pq_to_nits)),
 		ColorSpace::Bt709LinearToHlg => hlg(bt709_to_bt2020(rgb).map(|c| c * white)),
+		ColorSpace::Gamma22ToBt2020Pq | ColorSpace::Bt1886ToBt2020Pq => {
+			let gamma = if color.space == ColorSpace::Gamma22ToBt2020Pq {
+				2.2
+			} else {
+				2.4
+			};
+			bt709_to_bt2020(rgb.map(|c| c.clamp(0.0, 1.0).powf(gamma))).map(|c| pq(c * scale))
+		},
 		ColorSpace::SrgbToHlg => hlg(bt709_to_bt2020(rgb.map(srgb_to_linear)).map(|c| c * white)),
 	};
 	let (kr, kb) = match color.space {
@@ -242,6 +251,91 @@ pub(crate) fn convert(
 		}
 	}
 	planes
+}
+
+/// Where a packed 4:4:4 picture of `coded` size keeps the chroma of picture pixel
+/// (x, y): an index into [`Planes::chroma`], or the two into [`Planes::luma`].
+enum PackedChroma {
+	Pair(usize),
+	Luma([usize; 2]),
+}
+
+fn packed_chroma((width, height): (u32, u32), x: u32, y: u32) -> PackedChroma {
+	let (width, half) = (width as usize, height as usize / 2);
+	let (x, y) = (x as usize, y as usize);
+	if x.is_multiple_of(2) {
+		PackedChroma::Pair(y * (width / 2) + x / 2)
+	} else {
+		let cb = (half + y) * width + x / 2;
+		PackedChroma::Luma([cb, cb + width / 2])
+	}
+}
+
+/// The 4:4:4 format with the samples of a 4:2:0 one.
+fn unpacked(format: ConvertFormat) -> ConvertFormat {
+	match format.bit_depth() {
+		10 => ConvertFormat::Yuv444P10,
+		_ => ConvertFormat::Yuv444,
+	}
+}
+
+/// Expected planes of `frame` as packed 4:4:4 in `format`, in an encoder input of
+/// `extent`. The rows below the packed picture repeat its last ones.
+pub(crate) fn pack_444(
+	format: ConvertFormat,
+	color: Color,
+	frame: (u32, u32),
+	extent: (u32, u32),
+	rgb: &dyn Fn(u32, u32) -> [f32; 3],
+) -> Planes {
+	let coded = packed_444_size(frame.0, frame.1);
+	assert!(extent.0 == coded.0 && extent.1 >= coded.1);
+	let padded = (coded.0, coded.1 / 2);
+	let picture = convert(unpacked(format), color, frame, padded, rgb, &|_| true);
+	let mut planes = Planes::new(extent, (extent.0 / 2, extent.1 / 2));
+	for y in 0..padded.1 {
+		for x in 0..padded.0 {
+			let index = (y * padded.0 + x) as usize;
+			planes.luma[index] = picture.luma[index];
+			let [cb, cr] = picture.chroma[index];
+			match packed_chroma(coded, x, y) {
+				PackedChroma::Pair(index) => planes.chroma[index] = [cb, cr],
+				PackedChroma::Luma(indices) => {
+					planes.luma[indices[0]] = cb;
+					planes.luma[indices[1]] = cr;
+				},
+			}
+		}
+	}
+	let width = extent.0 as usize;
+	for y in coded.1 as usize..extent.1 as usize {
+		let last = (coded.1 as usize - 1) * width;
+		planes.luma.copy_within(last..last + width, y * width);
+	}
+	for y in coded.1 as usize / 2..extent.1 as usize / 2 {
+		let last = (coded.1 as usize / 2 - 1) * (width / 2);
+		planes.chroma.copy_within(last..last + width / 2, y * (width / 2));
+	}
+	planes
+}
+
+/// The 4:4:4 picture of `frame` size in a decoded packed picture.
+#[cfg(test)]
+pub(crate) fn unpack_444(packed: &Planes, frame: (u32, u32)) -> Planes {
+	let coded = packed_444_size(frame.0, frame.1);
+	assert_eq!(packed.extent, coded);
+	let mut picture = Planes::new(frame, frame);
+	for y in 0..frame.1 {
+		for x in 0..frame.0 {
+			let index = (y * frame.0 + x) as usize;
+			picture.luma[index] = packed.luma[(y * coded.0 + x) as usize];
+			picture.chroma[index] = match packed_chroma(coded, x, y) {
+				PackedChroma::Pair(index) => packed.chroma[index],
+				PackedChroma::Luma(indices) => indices.map(|index| packed.luma[index]),
+			};
+		}
+	}
+	picture
 }
 
 /// Outcome of a plane comparison within the tolerance.

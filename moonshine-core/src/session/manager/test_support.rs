@@ -7,6 +7,7 @@ use crate::session::authorization::StreamAuthorization;
 use crate::session::failure::StopCauseSlot;
 use crate::session::manager::SessionEpoch;
 use crate::session::manager::SessionManagerConfig;
+use crate::session::stream::video::PictureModes;
 use async_shutdown::ShutdownManager;
 use std::net::IpAddr;
 use std::time::SystemTime;
@@ -31,6 +32,12 @@ impl SessionManager {
 			shutdown,
 		)
 		.unwrap()
+	}
+
+	/// What Game Mode's encoders can carry, as if the startup probe had found it.
+	pub(crate) fn with_picture_modes(mut self, modes: PictureModes) -> Self {
+		self.picture = std::sync::Arc::new(modes);
+		self
 	}
 
 	/// Seed reporting state without opening the production compositor or audio

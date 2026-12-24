@@ -37,7 +37,9 @@ pub use self::format::{
 pub(crate) use self::handle::VideoStreamHandle;
 pub(crate) use self::pipeline::KcmpProbe;
 pub(crate) use self::pipeline::backend::PROBE_EXTENT;
-pub use self::pipeline::{ConversionQueueMode, EncoderBackend, EncoderPreference, EncoderTable, PictureModes};
+pub use self::pipeline::{
+	CodedLimit, ConversionQueueMode, EncoderBackend, EncoderPreference, EncoderTable, PackedProfile, PictureModes,
+};
 pub(crate) use self::pipeline::{convert, dmabuf, encode_caps, nvenc, vaapi};
 pub use self::pyrowave::PyroWaveQueueMode;
 pub(crate) use self::stats::ClientTelemetry;

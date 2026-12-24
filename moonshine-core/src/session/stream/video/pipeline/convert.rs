@@ -52,11 +52,11 @@ use pixelforge::VideoContext;
 
 use self::gpu::{allocate, barrier, color_range, creating, transition};
 use self::layer_texture::LayerTexture;
-use self::layout::color_space_code;
 pub(crate) use self::layout::{ChromaSiting, ColorSpace, ConvertFormat, Layout, conversion_extent, format_label};
+use self::layout::{Packing, color_space_code};
 use self::output::BufferWriter;
 use self::pipeline::{ConvertPipeline, PushConstants, SampledView, dispatchable, workgroups};
-pub(crate) use self::self_check::{SelfCheckFailure, self_check, self_check_colors};
+pub(crate) use self::self_check::{SelfCheck, SelfCheckFailure, self_check};
 pub(crate) use self::stats::ConvertWindow;
 use super::dmabuf::DmaBufImport;
 use crate::session::capture::frame::{MAX_OVERLAYS, OverlayImage, fit_viewport};
@@ -219,6 +219,8 @@ pub(crate) struct ConverterConfig<'a> {
 	/// Conversions the stream may need that the check of every converter does not
 	/// cover; verified when the converter is created.
 	pub conversions: &'a [ColorSpace],
+	/// Write the frame as packed 4:4:4. `extent` is then that of the packed picture.
+	pub packed_444: bool,
 }
 
 /// Where a recorded conversion goes.
@@ -314,8 +316,16 @@ impl InputConverter {
 	/// corrupted the same way.
 	pub(crate) fn new(context: VideoContext, config: ConverterConfig<'_>) -> Result<Self, ConverterError> {
 		let converter = Self::create(context.clone(), config, false).map_err(ConverterError::Create)?;
-		self_check(&context, config.queue, config.format)?;
-		self_check_colors(&context, config.queue, config.format, config.conversions)?;
+		let check = SelfCheck {
+			format: config.format,
+			packed_444: config.packed_444,
+			spaces: &[ColorSpace::Bt709],
+		};
+		self_check(&context, config.queue, check)?;
+		if !config.conversions.is_empty() {
+			let spaces = config.conversions;
+			self_check(&context, config.queue, SelfCheck { spaces, ..check })?;
+		}
 		Ok(converter)
 	}
 
@@ -330,6 +340,18 @@ impl InputConverter {
 			));
 		}
 		let layout = Layout::aligned(config.format, extent, config.row_alignment)?;
+		let packing = if config.packed_444 {
+			let packing = Packing::new(config.format, config.frame, extent).ok_or_else(|| {
+				format!(
+					"{width}x{height} does not pack into {:?} {}x{}",
+					config.format, extent.0, extent.1
+				)
+			})?;
+			Some(packing)
+		} else {
+			None
+		};
+		let blocks = packing.map_or(layout.blocks, |packing| packing.blocks);
 		let limits = context.device_properties().limits;
 		if layout.size > u64::from(limits.max_storage_buffer_range) {
 			return Err(format!(
@@ -337,8 +359,8 @@ impl InputConverter {
 				config.format, extent.0, extent.1, layout.size, limits.max_storage_buffer_range
 			));
 		}
-		if !dispatchable(&limits, layout.blocks) {
-			let groups = workgroups(layout.blocks);
+		if !dispatchable(&limits, blocks) {
+			let groups = workgroups(blocks);
 			return Err(format!(
 				"{}x{} needs {}x{} workgroups; this GPU dispatches at most {}x{}",
 				extent.0,
@@ -365,7 +387,10 @@ impl InputConverter {
 			sdr_white_nits: 203.0,
 			chroma_siting: ChromaSiting::Center,
 			sampler: vk::Sampler::null(),
-			pipeline: ConvertPipeline::to_buffer(&context, other_colors, layout.blocks)?,
+			pipeline: match packing {
+				Some(packing) => ConvertPipeline::to_packed_buffer(&context, packing, other_colors)?,
+				None => ConvertPipeline::to_buffer(&context, other_colors, blocks)?,
+			},
 			direct: None,
 			output_buffer: vk::Buffer::null(),
 			output_memory: vk::DeviceMemory::null(),
@@ -389,7 +414,7 @@ impl InputConverter {
 		converter.create_resources(queue.timestamps)?;
 		if readback {
 			converter.ensure_output_buffer(true)?;
-		} else if !layout.info.packed() {
+		} else if !layout.info.packed() && packing.is_none() {
 			let blocks = (
 				extent.0.div_ceil(DIRECT_BLOCK_SIZE),
 				extent.1.div_ceil(DIRECT_BLOCK_SIZE),
@@ -738,7 +763,7 @@ impl InputConverter {
 				layout.luma_pitch,
 				layout.chroma_offset,
 				layout.chroma_pitch,
-				layout.blocks,
+				self.pipeline.blocks,
 			),
 		};
 		PushConstants {

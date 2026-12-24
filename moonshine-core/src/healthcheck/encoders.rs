@@ -3,7 +3,8 @@
 use crate::session::stream::video::PROBE_EXTENT;
 use crate::session::stream::video::pyrowave::{PyroWaveEncoder, SOURCE_PATCHES, SOURCE_REVISION, SOURCE_URL};
 use crate::session::stream::video::{
-	BitDepth, ChromaFormat, ConversionQueueMode, EncoderBackend, EncoderPreference, VideoCodec, convert,
+	BitDepth, ChromaFormat, CodedLimit, ConversionQueueMode, EncoderBackend, EncoderPreference, PackedProfile,
+	PictureModes, VideoCodec, convert,
 };
 use pixelforge::{
 	Codec, ColorDescription, EncodeConfig, Encoder, EncoderCapabilities, Frame, RateControl, Source, StreamColor,
@@ -400,7 +401,7 @@ pub(super) fn check_color_conversion(
 		return;
 	};
 	record_color_conversion(report, |format| {
-		convert::self_check(context, mode, format).map_err(|failure| failure.detail)
+		convert::self_check(context, mode, convert::SelfCheck::basic(format)).map_err(|failure| failure.detail)
 	});
 }
 
@@ -415,24 +416,84 @@ pub(super) fn check_picture_modes(
 	let Some(context) = context else {
 		return;
 	};
-	let ten_bit: Vec<_> = conversion_formats(report)
-		.into_iter()
-		.map(|(format, _)| format)
-		.filter(|format| format.bit_depth() == 10)
-		.collect();
-	let passes = |what: &str, spaces: &[convert::ColorSpace]| {
-		!ten_bit.is_empty()
-			&& ten_bit.iter().all(
-				|&format| match convert::self_check_colors(context, mode, format, spaces) {
-					Ok(()) => true,
-					Err(failure) => {
-						tracing::warn!(%failure, "{what} is not offered to clients");
-						false
-					},
-				},
-			)
+	let passes = |what: &str, check: convert::SelfCheck| match convert::self_check(context, mode, check) {
+		Ok(()) => true,
+		Err(failure) => {
+			tracing::warn!(%failure, "{what} is not offered to clients");
+			false
+		},
 	};
-	report.gpu.picture.hlg = passes("HLG", convert::ColorSpace::TO_HLG) && vulkan_signals_hlg(report, context);
+	let ten_bit = |what: &str, spaces: &'static [convert::ColorSpace]| {
+		let mut formats = conversion_formats(report)
+			.into_iter()
+			.map(|(format, _)| format)
+			.filter(|format| format.bit_depth() == 10)
+			.peekable();
+		formats.peek().is_some()
+			&& formats.all(|format| {
+				passes(
+					what,
+					convert::SelfCheck {
+						spaces,
+						..convert::SelfCheck::basic(format)
+					},
+				)
+			})
+	};
+	let hlg = ten_bit("HLG", convert::ColorSpace::TO_HLG) && vulkan_signals_hlg(report, context);
+	let sdr_in_hdr = ten_bit("SDR in an HDR stream", convert::ColorSpace::SDR_TO_PQ);
+	let packed_444 = report
+		.gpu
+		.profiles
+		.iter()
+		.filter(|probe| report.supported_codecs & probe.bit != 0)
+		.filter_map(|probe| {
+			let &(codec, chroma, depth, bit, label) =
+				CONVENTIONAL_PROFILES.iter().find(|profile| profile.3 == probe.bit)?;
+			if chroma != ChromaFormat::Yuv420 || codec == VideoCodec::H264 {
+				return None;
+			}
+			let backend = probe.backend?;
+			let limit = match largest_picture(context, backend, codec, chroma, depth) {
+				Ok(limit) => limit?,
+				Err(error) => {
+					tracing::warn!(
+						error,
+						label,
+						"Cannot find the largest picture; packed 4:4:4 is not offered"
+					);
+					return None;
+				},
+			};
+			let check = convert::SelfCheck {
+				packed_444: true,
+				..convert::SelfCheck::basic(backend.convert_format(chroma, depth).ok()?)
+			};
+			((depth == BitDepth::Eight || sdr_in_hdr) && passes("Packed 4:4:4", check))
+				.then_some(PackedProfile { bit, limit })
+		})
+		.collect();
+	report.gpu.picture = PictureModes { hlg, packed_444 };
+}
+
+/// The largest picture a backend codes with a probed profile, where it says.
+fn largest_picture(
+	context: &VideoContext,
+	backend: EncoderBackend,
+	codec: VideoCodec,
+	chroma: ChromaFormat,
+	depth: BitDepth,
+) -> Result<Option<CodedLimit>, String> {
+	use crate::session::stream::video::{encode_caps, nvenc, vaapi};
+	match backend {
+		EncoderBackend::Vulkan => {
+			let (codec, config) = vulkan_probe_config(codec, chroma, depth, VULKAN_PROBE_EXTENT)?;
+			let caps = EncoderCapabilities::query(context, &config).map_err(|error| error.to_string())?;
+			Ok(Some(encode_caps::largest_picture(&caps, codec)))
+		},
+		EncoderBackend::Vaapi => vaapi::largest_picture(context, codec, chroma, depth),
+		EncoderBackend::Nvenc => nvenc::largest_picture(context, codec, chroma, depth).map(Some),
+	}
 }
 
 /// Whether every 10-bit profile that Vulkan Video encodes says HLG in its stream.

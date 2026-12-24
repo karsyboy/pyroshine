@@ -26,6 +26,9 @@ pub(super) fn drm_fourcc_to_vk(fourcc: u32) -> Result<vk::Format, String> {
 
 pub(super) fn color_description_for(format: NegotiatedVideoFormat) -> Result<ColorDescription, String> {
 	let description = match (format.primaries, format.transfer) {
+		// The client knows what a packed picture's samples are. A player that took the
+		// coded picture for an HDR one would tone-map them.
+		_ if format.packed_444 => ColorDescription::srgb(),
 		(ColorPrimaries::Bt709, TransferFunction::Srgb) => ColorDescription::srgb(),
 		(ColorPrimaries::Bt2020, TransferFunction::Pq) => ColorDescription::bt2020_pq(),
 		(ColorPrimaries::Bt2020, TransferFunction::Hlg) => ColorDescription::bt2020_hlg(),
@@ -38,7 +41,8 @@ pub(super) fn color_description_for(format: NegotiatedVideoFormat) -> Result<Col
 /// position, so every description the encoder signals (initial and per
 /// frame) describes the samples the converter writes.
 pub(super) fn signaled(description: ColorDescription, format: NegotiatedVideoFormat) -> ColorDescription {
-	let location = if format.chroma == ChromaFormat::Yuv420 {
+	// The chroma plane of a packed picture is no subsampled chroma.
+	let location = if format.chroma == ChromaFormat::Yuv420 && !format.packed_444 {
 		chroma_siting_for(format).location()
 	} else {
 		pixelforge::ChromaLocation::Unspecified

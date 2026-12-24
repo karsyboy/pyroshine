@@ -224,7 +224,7 @@ fn session_details(
 				}
 				.into(),
 				codec_label: format.codec.to_string(),
-				chroma: format.chroma.to_string(),
+				chroma: format.chroma_label(),
 				bit_depth: format.bit_depth.bits(),
 				dynamic_range: match format.transfer {
 					TransferFunction::Srgb => "SDR",

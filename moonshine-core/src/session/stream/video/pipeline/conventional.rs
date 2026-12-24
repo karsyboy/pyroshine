@@ -190,9 +190,10 @@ impl VideoPipelineInner {
 	}
 }
 
-/// A desktop output remains SDR when the client selects an HDR-capable profile.
+/// A desktop output remains SDR when the client selects an HDR-capable profile, unless
+/// the stream turns SDR pictures into HDR.
 fn initial_conventional_hdr_state(format: NegotiatedVideoFormat, capture_sdr_only: bool) -> HdrModeState {
-	HdrModeState::new(format.hdr && !capture_sdr_only)
+	HdrModeState::new(format.hdr && (!capture_sdr_only || format.stays_hdr()))
 }
 
 #[cfg(test)]
@@ -202,6 +203,11 @@ fn desktop_main10_does_not_announce_hdr_before_sdr_pixels() {
 	let format = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited);
 	assert_eq!(initial_conventional_hdr_state(format, true), HdrModeState::new(false));
 	assert_eq!(initial_conventional_hdr_state(format, false), HdrModeState::new(true));
+	let packed = NegotiatedVideoFormat {
+		packed_444: true,
+		..format
+	};
+	assert_eq!(initial_conventional_hdr_state(packed, true), HdrModeState::new(true));
 	assert_eq!(
 		initial_conventional_hdr_state(NegotiatedVideoFormat::default(), true),
 		HdrModeState::new(false)
@@ -585,7 +591,7 @@ impl<'a> ConventionalEpoch<'a> {
 					outstanding: 0,
 					submit: submitted_at.duration_since(now),
 					submitted_at,
-					inject_hdr: self.signals_hdr10(),
+					inject_hdr: self.carries_hdr10_metadata(),
 					recovers_invalidation: false,
 					hdr_metadata: self.hdr_state.metadata,
 					buffer_index: usize::MAX,
@@ -635,13 +641,15 @@ impl<'a> ConventionalEpoch<'a> {
 		Ok(())
 	}
 
-	fn signals_hdr(&self) -> bool {
-		self.signaled.is_some_and(|description| description.is_hdr())
+	/// Whether the samples are HDR, whatever the stream says about them.
+	fn encodes_hdr(&self) -> bool {
+		self.ctx.format.stays_hdr() || self.signaled.is_some_and(|description| description.is_hdr())
 	}
 
-	/// Whether key frames carry HDR10 metadata. HLG has none.
-	fn signals_hdr10(&self) -> bool {
-		self.signals_hdr() && self.ctx.format.transfer == TransferFunction::Pq
+	/// Whether key frames carry HDR10 metadata. HLG has none, and a packed picture is
+	/// no HDR picture for a decoder: its client gets them on the control stream.
+	fn carries_hdr10_metadata(&self) -> bool {
+		self.encodes_hdr() && self.ctx.format.transfer == TransferFunction::Pq && !self.ctx.format.packed_444
 	}
 
 	/// Drop `frame` for `failure`, releasing its source if no GPU work can
@@ -744,7 +752,7 @@ impl<'a> ConventionalEpoch<'a> {
 					outstanding: 0,
 					submit,
 					submitted_at,
-					inject_hdr: self.signals_hdr10(),
+					inject_hdr: self.carries_hdr10_metadata(),
 					recovers_invalidation: false,
 					hdr_metadata,
 					buffer_index: frame.buffer_index,
@@ -928,43 +936,27 @@ impl<'a> ConventionalEpoch<'a> {
 			};
 			return Ok((space, BT2408_SDR_REFERENCE_NITS));
 		}
+		// SDR frames leave HDR where the stream can say so. The reference white only
+		// matters for conversions to HDR: per IEC 61966-2-2, scRGB 1.0 == 80 cd/m².
+		let stays_hdr = self.ctx.format.stays_hdr();
 		let hlg = self.ctx.format.transfer == TransferFunction::Hlg;
-		// The reference white only matters for the scRGB path: per IEC 61966-2-2,
-		// scRGB 1.0 == 80 cd/m². The other paths ignore it.
-		let (space, description, white_nits) = match frame.color_space {
-			FrameColorSpace::Srgb => (ColorSpace::Bt709, ColorDescription::srgb(), BT2408_SDR_REFERENCE_NITS),
-			FrameColorSpace::Gamma22 => (
-				ColorSpace::Gamma22ToSrgb,
-				ColorDescription::srgb(),
-				BT2408_SDR_REFERENCE_NITS,
-			),
-			FrameColorSpace::Bt1886 => (
-				ColorSpace::Bt1886ToSrgb,
-				ColorDescription::srgb(),
-				BT2408_SDR_REFERENCE_NITS,
-			),
-			FrameColorSpace::Bt2020Pq if hlg => (
-				ColorSpace::Bt2020PqToHlg,
-				ColorDescription::bt2020_hlg(),
-				BT2408_SDR_REFERENCE_NITS,
-			),
-			FrameColorSpace::Bt2020Pq => (
-				ColorSpace::Bt2020,
-				ColorDescription::bt2020_pq(),
-				BT2408_SDR_REFERENCE_NITS,
-			),
-			FrameColorSpace::ScrgbLinear if hlg => (
-				ColorSpace::Bt709LinearToHlg,
-				ColorDescription::bt2020_hlg(),
-				SCRGB_REFERENCE_WHITE_NITS,
-			),
-			FrameColorSpace::ScrgbLinear => (
-				ColorSpace::Bt709LinearToBt2020Pq,
-				ColorDescription::bt2020_pq(),
-				SCRGB_REFERENCE_WHITE_NITS,
-			),
+		let (space, white_nits) = match frame.color_space {
+			FrameColorSpace::Srgb if stays_hdr => (ColorSpace::SrgbToBt2020Pq, BT2408_SDR_REFERENCE_NITS),
+			FrameColorSpace::Srgb => (ColorSpace::Bt709, BT2408_SDR_REFERENCE_NITS),
+			FrameColorSpace::Gamma22 if stays_hdr => (ColorSpace::Gamma22ToBt2020Pq, BT2408_SDR_REFERENCE_NITS),
+			FrameColorSpace::Gamma22 => (ColorSpace::Gamma22ToSrgb, BT2408_SDR_REFERENCE_NITS),
+			FrameColorSpace::Bt1886 if stays_hdr => (ColorSpace::Bt1886ToBt2020Pq, BT2408_SDR_REFERENCE_NITS),
+			FrameColorSpace::Bt1886 => (ColorSpace::Bt1886ToSrgb, BT2408_SDR_REFERENCE_NITS),
+			FrameColorSpace::Bt2020Pq if hlg => (ColorSpace::Bt2020PqToHlg, BT2408_SDR_REFERENCE_NITS),
+			FrameColorSpace::Bt2020Pq => (ColorSpace::Bt2020, BT2408_SDR_REFERENCE_NITS),
+			FrameColorSpace::ScrgbLinear if hlg => (ColorSpace::Bt709LinearToHlg, SCRGB_REFERENCE_WHITE_NITS),
+			FrameColorSpace::ScrgbLinear => (ColorSpace::Bt709LinearToBt2020Pq, SCRGB_REFERENCE_WHITE_NITS),
 		};
-		let description = signaled(description, self.ctx.format);
+		let description = if frame.color_space.is_hdr() || stays_hdr {
+			color_description_for(self.ctx.format)?
+		} else {
+			signaled(ColorDescription::srgb(), self.ctx.format)
+		};
 		// Switch the encoder's signalling first: the converter follows only once
 		// the encoder accepted it, so the two stay in sync.
 		if self.signaled != Some(description) {
@@ -995,7 +987,7 @@ impl<'a> ConventionalEpoch<'a> {
 		let mut key_frame = false;
 		let hdr10 = self.ctx.format.transfer == TransferFunction::Pq;
 		let state = HdrModeState {
-			enabled: self.signals_hdr(),
+			enabled: self.encodes_hdr(),
 			// HLG is made for the display that HDR10's fallback describes, whatever
 			// the content was mastered on.
 			metadata: frame.hdr_metadata.filter(|_| hdr10),
@@ -1003,7 +995,8 @@ impl<'a> ConventionalEpoch<'a> {
 		// Metadata-only changes keep the PQ color description, so nothing else
 		// makes the next frame a key frame carrying it.
 		if state.enabled {
-			let changed = self.hdr_state.enabled && state.metadata != self.hdr_state.metadata;
+			let changed =
+				self.carries_hdr10_metadata() && self.hdr_state.enabled && state.metadata != self.hdr_state.metadata;
 			if self.metadata_refresh.due(changed, now) {
 				tracing::debug!("HDR metadata changed; encoding a key frame to carry it");
 				self.request_key_frame();

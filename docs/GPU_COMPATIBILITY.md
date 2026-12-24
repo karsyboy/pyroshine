@@ -91,7 +91,10 @@ a library or extension name:
   HLG needs a 10-bit profile, the converter's self-check of the conversion to HLG, and, for
   Vulkan Video, a key frame that says HLG: the encoder library and the driver write those
   headers. A failure withdraws HLG for every codec, as a client asks for it before it knows
-  which encoder it gets.
+  which encoder it gets. Packed 4:4:4 is kept per profile with the largest picture its
+  encoder codes: `maxCodedExtent` (Vulkan Video), the driver's maximum picture size and one
+  AV1 tile (VA-API), or the width and height capabilities (NVENC). A driver that names no
+  maximum offers no packed 4:4:4.
 - A stream's encoder bitrate is the negotiated bitrate limited to the
   profile's maximum (`maxBitrate`; 120 Mbps for H.264/HEVC on an RTX 3080),
   logged when it applies; Pixelforge rejects a rate-control mode or bitrate

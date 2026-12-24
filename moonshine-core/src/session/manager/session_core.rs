@@ -292,9 +292,17 @@ impl<B: SessionBackend> SessionCore<B> {
 		}
 	}
 
+	/// The size of the picture the client asked for over HTTP. The one it announces
+	/// can still be another.
+	pub(super) async fn requested_size(&self) -> Option<(u32, u32)> {
+		let mut guard = self.lock().await;
+		let resumed = guard.resume_request.as_ref().and_then(|request| request.resolution);
+		resumed.or_else(|| guard.live().map(|live| live.record.context.resolution))
+	}
+
 	/// What the encoders of a live desktop session's GPU can carry; `None` in
 	/// Game Mode and without a session.
-	pub(super) async fn desktop_picture_modes(&self) -> Option<PictureModes> {
+	pub(super) async fn desktop_picture_modes(&self) -> Option<Arc<PictureModes>> {
 		let mut guard = self.lock().await;
 		let live = guard.live()?;
 		if live.record.context.application.mode.is_game() {

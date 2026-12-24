@@ -2,11 +2,13 @@
 
 use std::ffi::c_int;
 
+use super::av1;
 use super::library::Display;
 use super::profile::{Kind, Profile};
 use super::recovery;
 use super::surface::format_label;
 use super::sys::*;
+use crate::session::stream::video::pipeline::picture::CodedLimit;
 
 /// The attributes of one profile's entry point.
 pub(super) struct Capabilities {
@@ -104,6 +106,37 @@ impl Capabilities {
 		// GStreamer send them: Mesa codes slices only from packed headers.
 		Ok(required | (self.packed_headers & VA_ENC_PACKED_HEADER_SLICE))
 	}
+}
+
+/// The largest picture the entry point codes, if the driver says.
+pub(super) fn largest_picture(
+	display: &Display,
+	profile: &Profile,
+	entrypoint: VAEntrypoint,
+) -> Result<Option<CodedLimit>, String> {
+	let types = [VAConfigAttribMaxPictureWidth, VAConfigAttribMaxPictureHeight];
+	let values = attributes(display, profile, entrypoint, "picture size attributes", &types)?;
+	if values
+		.iter()
+		.any(|&value| value == VA_ATTRIB_NOT_SUPPORTED || value == 0)
+	{
+		return Ok(None);
+	}
+	let (width, height) = (values[0], values[1]);
+	Ok(Some(if profile.kind == Kind::Av1 {
+		CodedLimit {
+			width: width.min(av1::MAX_TILE_WIDTH),
+			height,
+			// Our streams are one tile.
+			samples: Some(av1::MAX_TILE_AREA.into()),
+		}
+	} else {
+		CodedLimit {
+			width,
+			height,
+			samples: None,
+		}
+	}))
 }
 
 /// The values of `types`.

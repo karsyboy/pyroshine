@@ -214,7 +214,7 @@ pub struct SessionManager {
 	adaptive_bitrate: bool,
 	/// What Game Mode streams can carry beyond the stock formats, and whether
 	/// Game Mode shows HDR.
-	picture: PictureModes,
+	picture: Arc<PictureModes>,
 	hdr: bool,
 	/// How long a session waits for its client before it counts as away.
 	client_patience: Duration,
@@ -431,17 +431,19 @@ impl SessionManager {
 	pub(crate) async fn offers(&self) -> crate::extensions::SessionOffers {
 		let offers = self.core.offers().await;
 		let settings = self.core.client_settings().await;
+		let size = self.core.requested_size().await;
+		let modes = self.picture_modes().await;
 		crate::extensions::SessionOffers {
 			client_keyboard: offers.game_mode && self.client_keyboard,
 			adaptive_bitrate: settings.adaptive_bitrate.unwrap_or(self.adaptive_bitrate),
 			// A desktop is captured in SDR.
-			picture: PictureOffers::new(&self.picture_modes().await, offers.game_mode && self.hdr),
+			picture: PictureOffers::new(&modes, size, offers.game_mode && self.hdr),
 			..offers
 		}
 	}
 
 	/// What the encoders of the live session's GPU can carry.
-	async fn picture_modes(&self) -> PictureModes {
+	pub(crate) async fn picture_modes(&self) -> Arc<PictureModes> {
 		self.core
 			.desktop_picture_modes()
 			.await

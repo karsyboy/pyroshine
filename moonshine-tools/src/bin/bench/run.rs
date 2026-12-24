@@ -66,7 +66,7 @@ impl Workload {
 			"fps": self.fps,
 			"bitrate_bps": args.bitrate,
 			"rate_changes": args.rate_change,
-			"chroma": format.map(|format| format.chroma.to_string()).unwrap_or_else(|| args.chroma.clone()),
+			"chroma": format.map(|format| format.chroma_label()).unwrap_or_else(|| args.chroma.clone()),
 			"bit_depth": format.map(|format| format.bit_depth.bits()),
 			"range": format.map(|format| format!("{:?}", format.range).to_lowercase()),
 			"hdr": args.hdr,
@@ -155,7 +155,7 @@ fn log_workload(args: &Args, workload: &Workload, format: NegotiatedVideoFormat)
 	tracing::info!("  fps:        {}", workload.fps);
 	tracing::info!("  bitrate:    {} bps", args.bitrate);
 	tracing::info!("  codec:      {}", workload.codec);
-	tracing::info!("  chroma:     {}", format.chroma);
+	tracing::info!("  chroma:     {}", format.chroma_label());
 	tracing::info!("  bit depth:  {}", format.bit_depth.bits());
 	tracing::info!("  range:      {:?}", format.range);
 	tracing::info!("  hdr:        {}", args.hdr);

@@ -6,11 +6,13 @@ use pixelforge::VideoContext;
 
 use super::GROUP_SIZE;
 use super::gpu::creating;
-use super::layout::FormatInfo;
+use super::layout::{FormatInfo, Packing};
 use crate::session::capture::frame::MAX_OVERLAYS;
 
 /// Precompiled from `shaders/convert.comp` by `scripts/build-shaders.sh`.
 pub(super) const CONVERT_SPIRV: &[u8] = include_bytes!("../shaders/convert.spv");
+/// Precompiled from `shaders/convert_packed.comp` by `scripts/build-shaders.sh`.
+const CONVERT_PACKED_SPIRV: &[u8] = include_bytes!("../shaders/convert_packed.spv");
 /// Precompiled from `shaders/convert_image_8.comp` by `scripts/build-shaders.sh`.
 const CONVERT_IMAGE_8_SPIRV: &[u8] = include_bytes!("../shaders/convert_image_8.spv");
 /// Precompiled from `shaders/convert_image_10.comp` by `scripts/build-shaders.sh`.
@@ -73,8 +75,9 @@ pub(super) struct ConvertPipeline {
 
 struct Shader {
 	spirv: &'static [u8],
-	/// Specialization constant 0; for the buffer shader, which has none, unused.
-	subsampled: bool,
+	/// Specialization constant 0: 4:2:0 in the image shaders, 10-bit samples in the
+	/// packed one. `convert.comp` has none.
+	variant: bool,
 	/// Specialization constant 1: [`ColorSpace::is_other`](super::ColorSpace::is_other).
 	other_colors: bool,
 	output: vk::DescriptorType,
@@ -87,12 +90,28 @@ impl ConvertPipeline {
 	pub(super) fn to_buffer(context: &VideoContext, other_colors: bool, blocks: (u32, u32)) -> Result<Self, String> {
 		let shader = Shader {
 			spirv: CONVERT_SPIRV,
-			subsampled: false,
+			variant: false,
 			other_colors,
 			output: vk::DescriptorType::STORAGE_BUFFER,
 			output_bindings: &[OUTPUT],
 		};
 		Self::new(context, &shader, blocks).map_err(|error| format!("converter {error}"))
+	}
+
+	/// Writes packed 4:4:4 into a storage buffer.
+	pub(super) fn to_packed_buffer(
+		context: &VideoContext,
+		packing: Packing,
+		other_colors: bool,
+	) -> Result<Self, String> {
+		let shader = Shader {
+			spirv: CONVERT_PACKED_SPIRV,
+			variant: packing.ten_bit,
+			other_colors,
+			output: vk::DescriptorType::STORAGE_BUFFER,
+			output_bindings: &[OUTPUT],
+		};
+		Self::new(context, &shader, packing.blocks).map_err(|error| format!("packed converter {error}"))
 	}
 
 	/// Writes the planes of a two-plane image through integer `STORAGE` views
@@ -109,7 +128,7 @@ impl ConvertPipeline {
 			} else {
 				CONVERT_IMAGE_8_SPIRV
 			},
-			subsampled: format.subsampled,
+			variant: format.subsampled,
 			other_colors,
 			output: vk::DescriptorType::STORAGE_IMAGE,
 			output_bindings: &[OUTPUT, SECOND_PLANE],
@@ -175,7 +194,7 @@ impl ConvertPipeline {
 			size: 4,
 		});
 		let mut values = [0; 8];
-		values[..4].copy_from_slice(&u32::from(shader.subsampled).to_ne_bytes());
+		values[..4].copy_from_slice(&u32::from(shader.variant).to_ne_bytes());
 		values[4..].copy_from_slice(&u32::from(shader.other_colors).to_ne_bytes());
 		// An ID that a shader does not have is ignored.
 		let specialization = vk::SpecializationInfo::default().map_entries(&constants).data(&values);
@@ -252,7 +271,7 @@ impl ConvertPipeline {
 		}
 	}
 
-	/// Write the output of a pipeline created with [`Self::to_buffer`].
+	/// Write the output of a pipeline that writes a buffer.
 	///
 	/// # Safety
 	///

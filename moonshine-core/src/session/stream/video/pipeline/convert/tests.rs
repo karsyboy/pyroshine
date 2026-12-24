@@ -4,12 +4,14 @@
 
 use pixelforge::Codec;
 
+use super::layout::Packing;
 use super::layout::format_info;
 use super::output::external_buffer_handoff;
 use super::pipeline::CONVERT_SPIRV;
 use super::reference::{self, Color, Planes};
 use super::self_check::{SELF_CHECK_FRAME, self_check_pixel};
 use super::*;
+use crate::session::stream::video::picture_protocol::packed_444_size;
 use crate::session::stream::video::pipeline::EncoderBackend;
 
 /// The 4x2 block that wrote each 32-bit word of a layout, following the
@@ -258,6 +260,78 @@ fn every_copied_byte_has_exactly_one_writer() {
 			assert_eq!(c.buffer_offset % 4, 0);
 			assert!(y.buffer_row_length >= y.image_extent.width && c.buffer_row_length >= c.image_extent.width);
 		}
+	}
+}
+
+/// The words that `convert_packed.comp` writes: each once, and with them every sample
+/// of both planes.
+#[test]
+fn packed_444_fills_both_planes_once() {
+	for (format, samples) in [(ConvertFormat::Nv12, 4), (ConvertFormat::P010, 2)] {
+		for frame in [(1u32, 1u32), (65, 9), (1366, 768), (1920, 1080)] {
+			let (width, height) = packed_444_size(frame.0, frame.1);
+			for extent in [(width, height), conversion_extent(Codec::H265, width, height).unwrap()] {
+				let layout = Layout::aligned(format, extent, 256).unwrap();
+				let packing = Packing::new(format, frame, extent).unwrap();
+				assert_eq!(packing.ten_bit, samples == 2);
+				let half = height / 2;
+				let mut written = vec![0u8; (layout.size / 4) as usize];
+				for y in 0..packing.blocks.1 * 2 {
+					for bx in 0..packing.blocks.0 {
+						let mut write = |word: u32| written[word as usize] += 1;
+						if y < half {
+							write(y * layout.luma_pitch + 2 * bx);
+							write(y * layout.luma_pitch + 2 * bx + 1);
+						}
+						if 2 * y * layout.luma_pitch < layout.chroma_offset {
+							write(layout.chroma_offset + y * layout.chroma_pitch + 2 * bx);
+							write(layout.chroma_offset + y * layout.chroma_pitch + 2 * bx + 1);
+						}
+						let odd = (half + y) * layout.luma_pitch + bx;
+						write(odd);
+						write(odd + width / 2 / samples);
+					}
+				}
+				let label = format!("{format:?} {frame:?} in {extent:?}");
+				let row = width / samples;
+				for (index, &count) in written.iter().enumerate() {
+					let padding = index as u32 % layout.luma_pitch >= row;
+					assert_eq!(count, u8::from(!padding), "{label}: word {index}");
+				}
+			}
+		}
+	}
+	assert_eq!(
+		Packing::new(ConvertFormat::Nv12, (65, 9), (64, 32)),
+		None,
+		"narrower than the packed picture"
+	);
+	assert_eq!(Packing::new(ConvertFormat::Yuv444, (64, 8), (64, 16)), None);
+}
+
+/// Unpacking gives back every sample of the 4:4:4 picture, from the places where
+/// Nightjar looks for them (`packed444::Geometry::sample`).
+#[test]
+fn packed_444_keeps_every_sample() {
+	let frame = (67, 13);
+	let rgb = |x: u32, y: u32| [x as f32 / 66.0, y as f32 / 12.0, ((x * 7 + y * 5) % 11) as f32 / 10.0];
+	for (packed, plain) in [
+		(ConvertFormat::Nv12, ConvertFormat::Yuv444),
+		(ConvertFormat::P010, ConvertFormat::Yuv444P10),
+	] {
+		let coded = packed_444_size(frame.0, frame.1);
+		assert_eq!(coded, (128, 32));
+		let planes = reference::pack_444(packed, BT709_LIMITED, frame, coded, &rgb);
+		let picture = reference::convert(plain, BT709_LIMITED, frame, frame, &rgb, &|_| true);
+		assert_eq!(reference::unpack_444(&planes, frame), picture);
+		// (4, 3) is even, (5, 3) odd, and (127, 15) padding.
+		let sample = |x: usize, y: usize| picture.chroma[y * 67 + x];
+		assert_eq!(planes.chroma[3 * 64 + 2], sample(4, 3));
+		assert_eq!([planes.luma[19 * 128 + 2], planes.luma[19 * 128 + 66]], sample(5, 3));
+		assert_eq!(
+			[planes.luma[31 * 128 + 63], planes.luma[31 * 128 + 127]],
+			sample(66, 12)
+		);
 	}
 }
 
@@ -758,6 +832,7 @@ pub(in crate::session::stream::video::pipeline) mod gpu {
 						color_space: ColorSpace::Bt709,
 						full_range: true,
 						conversions: &[],
+						packed_444: false,
 					},
 				)
 				.unwrap();
@@ -1214,6 +1289,7 @@ pub(in crate::session::stream::video::pipeline) mod gpu {
 	/// One converter run compared with the reference.
 	struct Case {
 		format: ConvertFormat,
+		packed_444: bool,
 		frame: (u32, u32),
 		extent: (u32, u32),
 		color: Color,
@@ -1254,6 +1330,7 @@ pub(in crate::session::stream::video::pipeline) mod gpu {
 				color_space: case.color.space,
 				full_range: case.color.full_range,
 				conversions: &[],
+				packed_444: case.packed_444,
 			},
 			true,
 		)?;
@@ -1287,6 +1364,10 @@ pub(in crate::session::stream::video::pipeline) mod gpu {
 				case.color,
 			)
 		};
+		if case.packed_444 {
+			let expected = reference::pack_444(case.format, case.color, case.frame, case.extent, &rgb);
+			return reference::compare(&expected, &actual, 1, &|_| true);
+		}
 		let row = rows(case.extent);
 		let expected = reference::convert(case.format, case.color, case.frame, case.extent, &rgb, &row);
 		reference::compare(&expected, &actual, 1, &row)
@@ -1333,13 +1414,14 @@ pub(in crate::session::stream::video::pipeline) mod gpu {
 					color_space: ColorSpace::Bt709,
 					full_range: false,
 					conversions: &[],
+					packed_444: false,
 				},
 				false,
 			);
 			let create = started.elapsed();
 			drop(created);
 			let started = std::time::Instant::now();
-			let checked = self_check(&context, ConversionQueueMode::Auto, format);
+			let checked = self_check(&context, ConversionQueueMode::Auto, SelfCheck::basic(format));
 			eprintln!(
 				"{format:?}: converter creation {:.2} ms, self-check {:.2} ms",
 				create.as_secs_f64() * 1e3,
@@ -1359,6 +1441,7 @@ pub(in crate::session::stream::video::pipeline) mod gpu {
 					color_space: ColorSpace::Bt709,
 					full_range: false,
 					conversions: &[],
+					packed_444: false,
 				},
 			) {
 				failures.push(format!("{format:?} self-check: {e}"));
@@ -1402,6 +1485,7 @@ pub(in crate::session::stream::video::pipeline) mod gpu {
 				for extent in extents {
 					let case = Case {
 						format,
+						packed_444: false,
 						frame,
 						extent,
 						color: BT709_LIMITED,
@@ -1435,6 +1519,8 @@ pub(in crate::session::stream::video::pipeline) mod gpu {
 					ColorSpace::Bt2020PqToHlg,
 					ColorSpace::Bt709LinearToHlg,
 					ColorSpace::SrgbToHlg,
+					ColorSpace::Gamma22ToBt2020Pq,
+					ColorSpace::Bt1886ToBt2020Pq,
 				] {
 					for full_range in [false, true] {
 						for siting in [ChromaSiting::Center, ChromaSiting::Left] {
@@ -1443,6 +1529,7 @@ pub(in crate::session::stream::video::pipeline) mod gpu {
 							}
 							let case = Case {
 								format,
+								packed_444: false,
 								frame,
 								extent: tight_extent(format, frame),
 								color: Color {
@@ -1480,6 +1567,7 @@ pub(in crate::session::stream::video::pipeline) mod gpu {
 		for format in FORMATS {
 			let case = Case {
 				format,
+				packed_444: false,
 				frame: (121, 61),
 				extent: tight_extent(format, (121, 61)),
 				color: BT709_LIMITED,
@@ -1493,10 +1581,74 @@ pub(in crate::session::stream::video::pipeline) mod gpu {
 			);
 		}
 
+		packed_444(&context, &mut rng, &mut failures);
 		layers_at_frame_edges(&context, &mut rng, &mut failures);
 		copy_into_planar_images(&context, &mut rng, &mut failures);
 		scaled_sources(&context, &mut rng, &mut failures);
 		assert!(failures.is_empty(), "converter mismatches: {failures:#?}");
+	}
+
+	/// Packed 4:4:4 in the encoder inputs of both codecs that carry it, which can be
+	/// higher than the packed picture.
+	fn packed_444(context: &VideoContext, rng: &mut Rng, failures: &mut Vec<String>) {
+		let sizes = [
+			(1, 1),
+			(63, 7),
+			(65, 9),
+			(1366, 768),
+			(1365, 767),
+			(1920, 1080),
+			(2560, 1440),
+		];
+		for frame in sizes {
+			let source = pattern(rng, vk::Format::R8G8B8A8_UNORM, frame);
+			let image = source_image(context, frame, vk::Format::R8G8B8A8_UNORM, &source);
+			let (width, height) = packed_444_size(frame.0, frame.1);
+			let mut extents = vec![(width, height)];
+			for codec in [Codec::H265, Codec::AV1] {
+				let extent = conversion_extent(codec, width, height).unwrap();
+				if !extents.contains(&extent) {
+					extents.push(extent);
+				}
+			}
+			for (format, extent) in [ConvertFormat::Nv12, ConvertFormat::P010]
+				.into_iter()
+				.flat_map(|format| extents.iter().map(move |&extent| (format, extent)))
+			{
+				let mut colors = vec![BT709_LIMITED];
+				if frame == (1365, 767) {
+					colors.extend(
+						ColorSpace::SDR_TO_PQ
+							.iter()
+							.chain(&[ColorSpace::Bt2020])
+							.map(|&space| Color {
+								space,
+								full_range: true,
+								..BT709_LIMITED
+							}),
+					);
+				}
+				for color in colors {
+					let case = Case {
+						format,
+						packed_444: true,
+						frame,
+						extent,
+						color,
+						source_format: vk::Format::R8G8B8A8_UNORM,
+						source_extent: frame,
+					};
+					assert_agreement(
+						&format!(
+							"packed 4:4:4 in {format:?} {}x{} -> {}x{} {:?}",
+							frame.0, frame.1, extent.0, extent.1, color.space
+						),
+						check(context, &case, &image, &source, (&[None, None], &[])),
+						failures,
+					);
+				}
+			}
+		}
 	}
 
 	/// Desktop Mode's scaled path (`ExportedFrame::scale_to_stream`): at an
@@ -1535,6 +1687,7 @@ pub(in crate::session::stream::video::pipeline) mod gpu {
 							color_space: BT709_LIMITED.space,
 							full_range: BT709_LIMITED.full_range,
 							conversions: &[],
+							packed_444: false,
 						},
 						true,
 					)?;
@@ -1667,6 +1820,7 @@ pub(in crate::session::stream::video::pipeline) mod gpu {
 			for (color, label) in [(BT709_LIMITED, "SDR"), (pq, "PQ"), (hlg, "PQ for HLG")] {
 				let case = Case {
 					format,
+					packed_444: false,
 					frame,
 					extent: conversion_extent(Codec::H264, frame.0, frame.1).unwrap(),
 					color,
@@ -1679,6 +1833,22 @@ pub(in crate::session::stream::video::pipeline) mod gpu {
 					failures,
 				);
 			}
+		}
+		for format in [ConvertFormat::Nv12, ConvertFormat::P010] {
+			let case = Case {
+				format,
+				packed_444: true,
+				frame,
+				extent: packed_444_size(frame.0, frame.1),
+				color: pq,
+				source_format: vk::Format::R8G8B8A8_UNORM,
+				source_extent: frame,
+			};
+			assert_agreement(
+				&format!("packed 4:4:4 in {format:?}, notification + cursor over PQ"),
+				check(context, &case, &image, &source, (&layers, &reference_layers)),
+				failures,
+			);
 		}
 	}
 
@@ -1925,6 +2095,7 @@ pub(in crate::session::stream::video::pipeline) mod gpu {
 						color_space: color.space,
 						full_range: color.full_range,
 						conversions: &[],
+						packed_444: false,
 					},
 				)
 				.unwrap();
@@ -2459,6 +2630,7 @@ pub(in crate::session::stream::video::pipeline) mod gpu {
 						color_space: ColorSpace::Bt709,
 						full_range: color.full_range,
 						conversions: &[],
+						packed_444: false,
 					},
 				)
 				.unwrap();
@@ -2697,6 +2869,7 @@ pub(in crate::session::stream::video::pipeline) mod gpu {
 						color_space: ColorSpace::Bt709,
 						full_range: color.full_range,
 						conversions: &[],
+						packed_444: false,
 					},
 				)
 				.unwrap();
@@ -3026,6 +3199,7 @@ pub(in crate::session::stream::video::pipeline) mod gpu {
 					color_space: ColorSpace::Bt709,
 					full_range: true,
 					conversions: &[],
+					packed_444: false,
 				},
 			)
 			.unwrap();
@@ -3133,6 +3307,7 @@ pub(in crate::session::stream::video::pipeline) mod gpu {
 							color_space: ColorSpace::Bt709,
 							full_range: false,
 							conversions: &[],
+							packed_444: false,
 						},
 					)
 					.unwrap();

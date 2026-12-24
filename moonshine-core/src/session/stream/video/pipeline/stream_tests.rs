@@ -30,6 +30,7 @@ use crate::session::lifecycle::StartLatch;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::MediaDemand;
 use crate::session::stream::video::handle::VideoReconfigureCommand;
+use crate::session::stream::video::picture_protocol::packed_444_size;
 use crate::session::stream::video::transport::VideoPacketMessage;
 use crate::session::stream::video::{
 	BitDepth, ChromaFormat, ColorRange, NegotiatedVideoFormat, VideoCodec, VideoStreamConfig, VideoStreamContext, rate,
@@ -422,7 +423,7 @@ fn save(label: &str, stream: &[u8], case: CodecCase) {
 	}
 }
 
-/// The conversion a stream that may be HLG uses for a picture.
+/// The conversion a stream uses for a picture.
 fn color(picture: &Picture, format: NegotiatedVideoFormat) -> Color {
 	use crate::session::stream::video::TransferFunction::Hlg;
 	let hlg = format.transfer == Hlg;
@@ -431,6 +432,9 @@ fn color(picture: &Picture, format: NegotiatedVideoFormat) -> Color {
 		FrameColorSpace::Bt2020Pq => ColorSpace::Bt2020,
 		FrameColorSpace::ScrgbLinear if hlg => ColorSpace::Bt709LinearToHlg,
 		FrameColorSpace::ScrgbLinear => ColorSpace::Bt709LinearToBt2020Pq,
+		FrameColorSpace::Srgb if format.stays_hdr() => ColorSpace::SrgbToBt2020Pq,
+		FrameColorSpace::Gamma22 if format.stays_hdr() => ColorSpace::Gamma22ToBt2020Pq,
+		FrameColorSpace::Bt1886 if format.stays_hdr() => ColorSpace::Bt1886ToBt2020Pq,
 		FrameColorSpace::Srgb => ColorSpace::Bt709,
 		FrameColorSpace::Gamma22 => ColorSpace::Gamma22ToSrgb,
 		FrameColorSpace::Bt1886 => ColorSpace::Bt1886ToSrgb,
@@ -665,4 +669,199 @@ fn hlg_streams_decode_on_gpu() {
 			assert_eq!(side_data(key_frame).len(), metadata, "{encoder:?} {transfer}");
 		}
 	}
+}
+
+/// A client's view of packed 4:4:4: the decoded pictures unpack to full-resolution color
+/// as close to the source as a native 4:4:4 stream's, and the stream says SDR, also when
+/// it holds HDR. SDR pictures of an HDR stream become HDR.
+/// `MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core packed_444_streams_decode -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a GPU with an HEVC or AV1 encoder and ffmpeg: MOONSHINE_TEST_GPU=1"]
+fn packed_444_streams_decode_on_gpu() {
+	gpu::require();
+	let context = gpu::context();
+	let mut painter = painter();
+	let mut failures = Vec::new();
+	let mut checked = 0;
+	// The last is not a multiple of anything, as a window's size can be.
+	for size in [(1920, 1080), (1366, 768), (1365, 767)] {
+		// Fine colored text is what 4:2:0 loses.
+		let bars = gpu::smooth(size);
+		let text = |x: u32, y: u32| match (x % 160 < 40 && y % 90 < 30, (x / 2 + y / 3) % 2) {
+			(true, 0) => [0.7, 0.25, 0.25],
+			(true, _) => [0.2, 0.3, 0.65],
+			_ => bars(x, y),
+		};
+		let desktop = paint(&mut painter, size, FrameColorSpace::Srgb, text);
+		let gamma = paint(&mut painter, size, FrameColorSpace::Gamma22, &bars);
+		let mut game = paint(&mut painter, size, FrameColorSpace::Bt2020Pq, |x, y| {
+			text(x, y).map(|c| 0.1 + 0.6 * c)
+		});
+		game.metadata = Some(metadata());
+		let linear = paint(&mut painter, size, FrameColorSpace::ScrgbLinear, |x, y| {
+			bars(x, y).map(|c| 8.0 * c * c)
+		});
+		for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+			let sdr = NegotiatedVideoFormat::sdr(codec, ChromaFormat::Yuv420, BitDepth::Eight, ColorRange::Full);
+			let hdr = NegotiatedVideoFormat::hdr10(codec, ChromaFormat::Yuv420, ColorRange::Limited);
+			for format in [sdr, hdr] {
+				let format = NegotiatedVideoFormat {
+					packed_444: true,
+					..format
+				};
+				let mut pointed = paint(&mut painter, size, desktop.space, |x, y| desktop.pixel(x, y));
+				add_cursor(&mut pointed, format);
+				let pictures: &[&Picture] = if format.hdr {
+					&[&game, &pointed, &linear, &gamma, &game]
+				} else {
+					&[&desktop, &pointed, &gamma, &desktop]
+				};
+				for encoder in encoders(&context, format) {
+					checked += 1;
+					let label = format!(
+						"{encoder:?} {codec} {}-bit packed {}x{}",
+						format.bit_depth.bits(),
+						size.0,
+						size.1
+					);
+					let config = VideoStreamConfig {
+						encoder,
+						..Default::default()
+					};
+					let mut stream = Stream::start(&context, config, stream_context(format, size), false);
+					for picture in pictures {
+						stream.show(picture);
+						let mode = stream.hdr_mode();
+						assert_eq!(mode.enabled, format.hdr, "{label}");
+						assert_eq!(mode.metadata, picture.metadata, "{label}");
+					}
+					let frames = stream.finish();
+					let data = joined(&frames);
+					save(&label, &data, case(format));
+					let probed = probe(&data, case(format));
+					assert_eq!(probed.len(), frames.len(), "{label}");
+					for frame in &probed {
+						assert_eq!(frame["color_transfer"], "iec61966-2-1", "{label}");
+						assert_eq!(frame["color_primaries"], "bt709", "{label}");
+						assert_eq!(frame["color_range"], if format.hdr { "tv" } else { "pc" }, "{label}");
+						assert_eq!(side_data(frame), [""; 0], "{label}");
+					}
+					let keys = probed.iter().filter(|frame| frame["key_frame"] == 1).count();
+					assert_eq!(keys, 1, "{label}: nothing but the start needs a key frame");
+					check_unpacked(&label, &data, &frames, pictures, format, &mut failures);
+				}
+			}
+		}
+	}
+	assert!(checked > 0, "no HEVC or AV1 encoder on this GPU");
+	assert!(failures.is_empty(), "packed 4:4:4 mismatches: {failures:#?}");
+}
+
+/// Decode a packed stream, unpack it and compare each frame with its picture in 4:4:4.
+fn check_unpacked(
+	label: &str,
+	data: &[u8],
+	frames: &[(Vec<u8>, usize)],
+	pictures: &[&Picture],
+	format: NegotiatedVideoFormat,
+	failures: &mut Vec<String>,
+) {
+	let (width, height, decoded) = gpu::decode(data, case(format)).unwrap();
+	assert_eq!(decoded.len(), frames.len(), "{label}");
+	let output = match format.bit_depth {
+		BitDepth::Eight => ConvertFormat::Yuv444,
+		BitDepth::Ten => ConvertFormat::Yuv444P10,
+	};
+	for ([luma, cb, cr], (_, shows)) in decoded.into_iter().zip(frames) {
+		let picture = pictures[*shows];
+		assert_eq!(
+			(width, height),
+			packed_444_size(picture.size.0, picture.size.1),
+			"{label}"
+		);
+		let packed = Planes {
+			extent: (width, height),
+			chroma_extent: (width / 2, height / 2),
+			luma,
+			chroma: cb.into_iter().zip(cr).map(|(cb, cr)| [cb, cr]).collect(),
+		};
+		let unpacked = reference::unpack_444(&packed, picture.size);
+		let expected = reference::convert(
+			output,
+			color(picture, format),
+			picture.size,
+			picture.size,
+			&|x, y| picture.pixel(x, y),
+			&|_| true,
+		);
+		let chroma = |plane: usize| unpacked.chroma.iter().map(|pair| pair[plane]).collect();
+		gpu::compare_decoded(
+			&format!("{label}, picture {shows}"),
+			&expected,
+			&[[unpacked.luma.clone(), chroma(0), chroma(1)]],
+			picture.size,
+			format.bit_depth == BitDepth::Ten,
+			failures,
+		);
+	}
+}
+
+/// A packed stream changes its size while the client keeps playing, and reconnects as
+/// another format and back.
+/// `MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core packed_444_follows -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a GPU with an HEVC encoder and ffmpeg: MOONSHINE_TEST_GPU=1"]
+fn packed_444_follows_mode_and_format_changes_on_gpu() {
+	gpu::require();
+	let context = gpu::context();
+	let mut painter = painter();
+	let mut picture = |size| paint(&mut painter, size, FrameColorSpace::Srgb, gpu::smooth(size));
+	let (small, large) = (picture((1280, 720)), picture((1920, 1080)));
+	let plain = NegotiatedVideoFormat::sdr(
+		VideoCodec::Hevc,
+		ChromaFormat::Yuv420,
+		BitDepth::Eight,
+		ColorRange::Limited,
+	);
+	let packed = NegotiatedVideoFormat {
+		packed_444: true,
+		..plain
+	};
+	let mut failures = Vec::new();
+	let encoders = encoders(&context, packed);
+	assert!(!encoders.is_empty(), "no HEVC encoder on this GPU");
+	for encoder in encoders {
+		let config = VideoStreamConfig {
+			encoder,
+			..Default::default()
+		};
+		let start = stream_context(packed, small.size);
+		assert_eq!(
+			start.changed_fields(&stream_context(plain, small.size)),
+			["packed 4:4:4"]
+		);
+		let mut stream = Stream::start(&context, config, start, false);
+		stream.show(&small);
+		let first = stream.change(stream_context(packed, large.size), true);
+		stream.pictures = 0;
+		stream.show(&large);
+		let second = stream.change(stream_context(plain, large.size), false);
+		stream.pictures = 0;
+		stream.show(&large);
+		let third = stream.change(stream_context(packed, large.size), false);
+		stream.pictures = 0;
+		stream.show(&large);
+		let last = stream.finish();
+		for (label, frames, picture) in [
+			("start", first, &small),
+			("resized", second, &large),
+			("back", last, &large),
+		] {
+			let label = format!("{encoder:?} {label}");
+			check_unpacked(&label, &joined(&frames), &frames, &[picture], packed, &mut failures);
+		}
+		let (width, height, _) = gpu::decode(&joined(&third), case(plain)).unwrap();
+		assert_eq!((width, height), large.size, "{encoder:?}: an ordinary stream again");
+	}
+	assert!(failures.is_empty(), "packed 4:4:4 mismatches: {failures:#?}");
 }

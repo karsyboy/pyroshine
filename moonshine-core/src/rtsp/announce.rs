@@ -13,7 +13,7 @@ use crate::session::stream::encryption::EncryptionMode;
 use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::VideoStreamContext;
-use crate::session::stream::video::picture_protocol::HDR_FORMAT_ATTRIBUTE;
+use crate::session::stream::video::picture_protocol::{HDR_FORMAT_ATTRIBUTE, PACKED_444_ATTRIBUTE, with_packed_444};
 use crate::session::stream::video::pyrowave_protocol::{
 	BITSTREAM_ID, CLIENT_WIRELESS_ATTRIBUTE, LINK_MBPS_ATTRIBUTE, PyroWaveDialect, record_client_follows_hdr_mode,
 };
@@ -27,23 +27,31 @@ use std::str::FromStr;
 
 use super::RtspServer;
 use super::capabilities::EncryptionFlags;
-use super::responses::{rtsp_response, text_response};
+use super::responses::{refusal_response, rtsp_response, text_response};
 use super::sdp::{get_optional_sdp_attribute, get_sdp_attribute, parse_sdp, unique_sdp_attribute};
 
 /// Why an ANNOUNCE is refused: what the client is told, and what the operator
 /// is when the client can show no more than the RTSP status.
 struct Refusal {
 	status: StatusCode,
-	/// Response body for clients that log it.
-	body: Option<String>,
+	answer: Answer,
 	problem: Option<Problem>,
+}
+
+/// What a refusal tells the client beyond its status.
+enum Answer {
+	Nothing,
+	/// A response body, for clients that log it.
+	Body(String),
+	/// A reason phrase in place of the status' own, for clients that read it.
+	Reason(&'static str),
 }
 
 impl Refusal {
 	fn status(status: StatusCode) -> Self {
 		Self {
 			status,
-			body: None,
+			answer: Answer::Nothing,
 			problem: None,
 		}
 	}
@@ -53,7 +61,7 @@ impl Refusal {
 	}
 
 	fn with_body(mut self, body: impl Into<String>) -> Self {
-		self.body = Some(body.into());
+		self.answer = Answer::Body(body.into());
 		self
 	}
 
@@ -72,6 +80,16 @@ impl Refusal {
 				format!("The client's PyroWave stream request was rejected: {reason}."),
 				"Use a client that sends record-framed PyroWave, such as Nightjar, and update it and Pyroshine.",
 			)
+	}
+
+	/// Nightjar knows this refusal by the reason phrase and connects again without
+	/// packed 4:4:4, so it is no problem of the operator's.
+	fn packed_444(reason: &'static str) -> Self {
+		tracing::warn!(reason, "Refusing packed 4:4:4");
+		Self {
+			answer: Answer::Reason(reason),
+			..Self::malformed()
+		}
 	}
 
 	fn audio(reason: &str, hint: &str) -> Self {
@@ -145,13 +163,18 @@ impl RtspServer {
 	) -> rtsp_types::Response<Vec<u8>> {
 		match self.announce(request.body(), grant).await {
 			Ok(()) => rtsp_response(cseq, request.version(), StatusCode::Ok),
-			Err(Refusal { status, body, problem }) => {
+			Err(Refusal {
+				status,
+				answer,
+				problem,
+			}) => {
 				if let Some(problem) = problem {
 					self.session_manager.report_problem(problem);
 				}
-				match body {
-					Some(body) => text_response(cseq, request.version(), status, &body),
-					None => rtsp_response(cseq, request.version(), status),
+				match answer {
+					Answer::Reason(reason) => refusal_response(cseq, request.version(), status, reason),
+					Answer::Body(body) => text_response(cseq, request.version(), status, &body),
+					Answer::Nothing => rtsp_response(cseq, request.version(), status),
 				}
 			},
 		}
@@ -293,11 +316,20 @@ impl RtspServer {
 			.ok_or_else(Refusal::malformed)?;
 		let format = Self::supported_format(supported_codecs, codec, axes, requested_range(sdp))?;
 		let picture = self.session_manager.offers().await.picture;
+		let modes = self.session_manager.picture_modes().await;
 		let format = picture.with_hdr_format(format, get_optional_sdp_attribute(sdp, HDR_FORMAT_ATTRIBUTE));
+		let format = with_packed_444(
+			&modes,
+			format,
+			(output.width, output.height),
+			unique_sdp_attribute(sdp, PACKED_444_ATTRIBUTE)
+				.map_err(|_| Refusal::packed_444("the request for packed 4:4:4 is malformed"))?,
+		)
+		.map_err(Refusal::packed_444)?;
 
 		tracing::info!(
 			codec = %format.codec,
-			chroma = %format.chroma,
+			chroma = format.chroma_label(),
 			bit_depth = format.bit_depth.bits(),
 			primaries = ?format.primaries,
 			transfer = ?format.transfer,

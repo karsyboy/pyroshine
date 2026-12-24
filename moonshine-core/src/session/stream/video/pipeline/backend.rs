@@ -13,6 +13,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use pixelforge::{ColorDescription, Frame, InputSlot, PixelForgeError, Source, StreamColor};
@@ -101,7 +102,7 @@ pub struct EncoderTable {
 	profiles: Vec<(u32, EncoderBackend)>,
 	identity: Option<([u8; 16], EncoderPreference)>,
 	/// What these encoders can carry beyond the stock formats.
-	picture: PictureModes,
+	picture: Arc<PictureModes>,
 }
 
 impl EncoderTable {
@@ -125,12 +126,12 @@ impl EncoderTable {
 		self.identity = Some((uuid, preference));
 	}
 
-	pub fn picture(&self) -> &PictureModes {
+	pub fn picture(&self) -> &Arc<PictureModes> {
 		&self.picture
 	}
 
 	pub(crate) fn set_picture(&mut self, picture: PictureModes) {
-		self.picture = picture;
+		self.picture = Arc::new(picture);
 	}
 
 	/// A completed probe is authoritative, including profiles it withdrew.

@@ -237,6 +237,15 @@ with `bufferRowLength`, so any extent works without partial-word writes and the
 samples past it are never copied. H.264 and HEVC cannot crop 4:2:0 to an odd
 extent; stream validation rejects those (4:4:4 and AV1 accept them).
 
+[Packed 4:4:4](CLIENT_INTEGRATION.md#full-color-without-a-444-decoder) is a conversion of
+its own (`shaders/convert_packed.comp`). It writes the planes of an ordinary NV12 or P010
+picture, so every encoder takes it like one; the encoder's configuration has the packed
+size (`VideoStreamContext::coded_size`), while the converter's *frame* stays the picture.
+Cb and Cr of the odd columns are single samples in the luma plane: an 8-bit invocation
+owns eight columns by two rows, so that it writes whole words of them. It always goes
+through the output buffer, as each sample's place depends on its column. The rows an
+encoder's input has below the packed picture repeat the last row of each plane.
+
 The vendored Pixelforge patches also round the input and DPB image widths up
 to 64 texels within the GPU's maximum coded width. This keeps NVIDIA's 8-bit
 4:4:4 chroma pitch consistent at widths such as 1360, 1440 and 2400: input
@@ -274,7 +283,8 @@ BT.709/BT.2020/PQ equations, round-to-nearest quantization); a mismatch fails
 the stream setup with an error naming the plane and block column, rather than
 streaming corrupted color. The colors of all converter shaders are in
 `pipeline/shaders/convert_color.glsl`, and what each writes in `convert.comp` (a buffer)
-and `convert_image.glsl` (the encoder's image). Regenerate the embedded SPIR-V with
+and `convert_packed.comp` (a buffer; both build on `convert_buffer.glsl`) and
+`convert_image.glsl` (the encoder's image). Regenerate the embedded SPIR-V with
 `scripts/build-shaders.sh`.
 
 That check covers what every stream needs. A stream with a conversion of its own, such as

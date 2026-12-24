@@ -355,7 +355,7 @@ impl RuntimeConfig {
 
 	/// Kinds of pictures beyond the stock ones that Game Mode streams offer.
 	pub(crate) fn picture_offers(&self) -> PictureOffers {
-		PictureOffers::new(self.host.encoder_table.picture(), self.hdr_advertised())
+		PictureOffers::new(self.host.encoder_table.picture(), None, self.hdr_advertised())
 	}
 }
 
