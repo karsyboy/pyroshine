@@ -33,6 +33,9 @@ mod device_approval_tests;
 #[cfg(test)]
 mod native_api_tests;
 mod pairing;
+mod pake;
+#[cfg(test)]
+mod pake_tests;
 #[cfg(test)]
 mod security_tests;
 
@@ -251,6 +254,7 @@ impl Webserver {
 			(_, path) if caller.https && path.starts_with(native_api::PREFIX) => {
 				self.native_api(request, &caller).await
 			},
+			(_, pake::START | pake::FINISH) if caller.https => self.pair_with_pake(request, &caller).await,
 			(_, clipboard::PATH) if caller.https => self.clipboard(request, params, &caller).await,
 			(_, power::SLEEP_OFFER | power::SLEEP) if caller.https => self.sleep_action(request, &caller).await,
 			(&Method::GET, path) if caller.https && PAIRED_ROUTES.contains(&path) => {
@@ -282,6 +286,10 @@ impl Webserver {
 			tracing::warn!("Pairing is disabled in configuration.");
 			return bad_request("Pairing is disabled.".to_string());
 		}
+		self.pairing(caller).handle(params).await
+	}
+
+	fn pairing(&self, caller: &Caller) -> Pairing<'_> {
 		Pairing {
 			local_address: caller.local_address,
 			peer_address: caller.address,
@@ -290,8 +298,6 @@ impl Webserver {
 			approval_timeout: self.limits.pairing_approval_timeout,
 			shutdown: &self.shutdown,
 		}
-		.handle(params)
-		.await
 	}
 
 	/// [`PAIRED_ROUTES`], for a client whose certificate is trusted.

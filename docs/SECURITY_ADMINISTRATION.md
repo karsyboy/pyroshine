@@ -71,7 +71,8 @@ that fingerprint against current trust before serving protected requests,
 including HTTPS discovery and pairing confirmation. The HTTP `uniqueid`
 parameter does not establish a client's identity.
 
-Use GameStream HTTP for discovery and the initial PIN or pairing-link exchange.
+Moonlight uses GameStream HTTP for discovery and the initial PIN or pairing-link exchange;
+Nightjar pairs [over HTTPS](#how-the-pin-is-checked).
 The signed pairing secret registers the client certificate before Moonlight
 confirms pairing over HTTPS. A client with an unknown or revoked certificate
 can complete TLS with its own key, but protected requests are refused. TLS
@@ -125,7 +126,7 @@ secrets or private keys. It is not reachable over the network.
 
 ## Pending transactions
 
-The server admits at most 32 pending pairings. Client IDs are limited to 256
+The server admits at most 32 pending pairings, of both kinds. Client IDs are limited to 256
 bytes and certificates to 16 KiB. Approval has five minutes; the complete
 transaction expires one minute later, including requests abandoned after PIN
 submission. A single sweep task removes expired transactions within another
@@ -141,6 +142,42 @@ desktop notifications are coalesced to at most one per 30 seconds, with at most
 one notification worker, and do not wait for a click. They and the service log
 name where to approve; no link approves anything by itself. Global shutdown
 clears pending requests. New approval is required after restart.
+
+## How the PIN is checked
+
+Moonlight and Nightjar ask for the same PIN, but use it differently:
+
+- **Moonlight** encrypts its handshake over HTTP with a key made from the PIN. A recording of
+  that handshake gives the PIN away at once. Somebody who can change the traffic while you pair
+  can use it to pose as this PC towards the client.
+- **Nightjar** runs a SPAKE2 exchange over HTTPS (`PairingPakeVersion` 1), also from a pairing
+  link. A recording does not help to guess the PIN. Each run lets the other side test a single
+  PIN, and the result depends on the TLS certificates that both sides see: somebody in between,
+  with a certificate of their own, fails even with the right PIN.
+
+The operator enters the PIN in the same way for both. The certificate that is trusted is the
+one whose key the client proved to have in the TLS connections of the exchange.
+
+| Limit of the SPAKE2 exchange | Behavior |
+| --- | --- |
+| Wrong PINs | Five answers within five minutes that no right proof followed stop it for every client, until the oldest is five minutes old. An answer needs a PIN that somebody entered, or a pairing link, so nobody on the network can use this up alone. Meanwhile nobody is asked for a PIN and no pairing link is used up. |
+| Time | The client has a minute for its proof. Nightjar goes away silently if the PIN was wrong, so the request fails only then. |
+| Proof | Works once, and only over a connection with the certificate that started. Compared in constant time. |
+| Requests over HTTP | Cannot reach, replace or end an exchange. |
+| Pending requests | At most eight from one address (an IPv6 /64 counts as one), within the 32 above. |
+
+PINs and keys are not logged.
+
+What it does not protect against:
+
+- **Hiding the offer.** Somebody who can change the traffic can remove the field from the
+  unencrypted `/serverinfo`, or answer the new requests with 404. Nightjar then pairs as
+  Moonlight does, and neither side says so. A pairing link still helps there, because it names
+  this PC's certificate and Nightjar refuses any other.
+- **A PIN for the wrong request.** Moonlight's pairing stays available next to it. Enter a PIN
+  only for the device in front of you, and compare its address.
+
+So pair on a network that you trust.
 
 ## Durable trust and migration
 
