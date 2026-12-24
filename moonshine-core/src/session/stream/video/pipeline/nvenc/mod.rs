@@ -35,7 +35,7 @@ use crate::session::stream::video::{BitDepth, ChromaFormat, VideoCodec};
 
 #[cfg(test)]
 mod failure_tests;
-mod library;
+pub(super) mod library;
 mod profile;
 mod readback;
 

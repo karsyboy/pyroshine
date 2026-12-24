@@ -38,6 +38,8 @@ impl Session {
 				refresh_rate,
 				hdr: false,
 				display_luminance: None,
+				auto_hdr: Default::default(),
+				output_luminance: None,
 				output_scale: 1.0,
 				log_stats: false,
 			},
@@ -63,6 +65,8 @@ impl Session {
 				refresh_rate,
 				hdr: false,
 				capture_pacing: CapturePacing::Vrr,
+				auto_hdr_output: Default::default(),
+				output_luminance: None,
 			}))
 			.expect("VRR pacing");
 	}

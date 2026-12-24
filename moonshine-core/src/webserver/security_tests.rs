@@ -348,6 +348,8 @@ async fn plain_http_revokes_no_client_whoever_asks() {
 /// same-user tray or `pyroshine pair`), which need the displayed request.
 #[tokio::test]
 async fn pairing_requires_operator_approval_outside_the_gamestream_routes() {
+	use moonshine_management::dto::{ClientDevice, ClientFamilyPreference, ClientProfile};
+
 	let Fixture {
 		server,
 		client_manager,
@@ -377,9 +379,15 @@ async fn pairing_requires_operator_approval_outside_the_gamestream_routes() {
 			.is_err()
 	);
 	assert!(client_manager.register_pin(&client.unique_id, "12ab", &token).is_err());
+	let profile = ClientProfile {
+		device: Some(ClientDevice::Pc),
+		family: ClientFamilyPreference::QtVPlus,
+		..Default::default()
+	};
 	client_manager
-		.register_pin(&client.unique_id, &client.pin, &token)
+		.register_pin_with_profile(&client.unique_id, &client.pin, &token, None, Some(profile))
 		.unwrap();
+	assert!(client_manager.settings(&client.fingerprint()).stream_profile.is_none());
 	let (status, body) = tokio::time::timeout(Duration::from_secs(5), server_cert)
 		.await
 		.unwrap()
@@ -390,6 +398,7 @@ async fn pairing_requires_operator_approval_outside_the_gamestream_routes() {
 	assert!(client.complete(&server).await);
 	assert!(client_manager.is_cert_paired(&client.fingerprint()).unwrap());
 	assert!(client_manager.pending_approval(&client.unique_id).is_none());
+	assert_eq!(client_manager.settings(&client.fingerprint()).stream_profile, Some(profile));
 }
 
 /// A client with an RSA-4096 identity pairs (its larger signatures pass the pairing secret check)
@@ -1077,6 +1086,7 @@ async fn rejected_encryption_requests_preserve_the_live_session() {
 			refresh_rate: 60,
 			hdr: false,
 			hdr_mode: None,
+			output_luminance: None,
 			audio_channels: AudioChannels::Stereo,
 			audio_channel_mask: 3,
 			client_ip: lan.ip(),
@@ -1095,8 +1105,8 @@ async fn rejected_encryption_requests_preserve_the_live_session() {
 	let original = server.session_manager.session_view().await.unwrap();
 	for (corever, code) in [(None, 403), (Some("0"), 403), (Some("bad"), 400)] {
 		let params = launch_params(&[("appid", Some(&next)), ("corever", corever)]);
-		let launch = body_text(server.launch(params.clone(), None, wan, "client").await).await;
-		let resume = body_text(server.resume(params, None, wan, "client").await).await;
+		let launch = body_text(server.launch(params.clone(), None, wan, "client", Default::default()).await).await;
+		let resume = body_text(server.resume(params, None, wan, "client", Default::default()).await).await;
 		let status = format!("status_code=\"{code}\"");
 		assert!(launch.contains(&status), "{corever:?}: {launch}");
 		assert!(resume.contains(&status), "{corever:?}: {resume}");
@@ -1109,16 +1119,16 @@ async fn rejected_encryption_requests_preserve_the_live_session() {
 		("rikey", Some(key_hex)),
 		("rikeyid", Some("2")),
 	]);
-	let resume = body_text(server.resume(params.clone(), None, wan, "client").await).await;
+	let resume = body_text(server.resume(params.clone(), None, wan, "client", Default::default()).await).await;
 	assert!(
 		resume.contains("status_code=\"400\"") && resume.contains("fresh session key"),
 		"{resume}"
 	);
 	// An initial replacement prompt changes no session state; a confirmed
 	// launch using the old key is rejected before the existing app is stopped.
-	let prompt = body_text(server.launch(params.clone(), None, wan, "client").await).await;
+	let prompt = body_text(server.launch(params.clone(), None, wan, "client", Default::default()).await).await;
 	assert!(prompt.contains("status_code=\"410\""), "{prompt}");
-	let launch = body_text(server.launch(params, None, wan, "client").await).await;
+	let launch = body_text(server.launch(params, None, wan, "client", Default::default()).await).await;
 	assert!(
 		launch.contains("status_code=\"400\"") && launch.contains("fresh session key"),
 		"{launch}"
@@ -1128,7 +1138,7 @@ async fn rejected_encryption_requests_preserve_the_live_session() {
 	// A fresh key is not consumed by the first replacement confirmation prompt.
 	let fresh = "08080808080808080808080808080808";
 	let params = launch_params(&[("appid", Some(&next)), ("corever", Some("1")), ("rikey", Some(fresh))]);
-	let prompt = body_text(server.launch(params, None, wan, "other-client").await).await;
+	let prompt = body_text(server.launch(params, None, wan, "other-client", Default::default()).await).await;
 	assert!(prompt.contains("status_code=\"410\""), "{prompt}");
 	let fresh = SessionKeyData::from_params(fresh, "3")
 		.unwrap()
@@ -1171,6 +1181,7 @@ async fn malformed_resume_from_another_client_preserves_reported_address() {
 			refresh_rate: 60,
 			hdr: false,
 			hdr_mode: None,
+			output_luminance: None,
 			audio_channels: AudioChannels::Stereo,
 			audio_channel_mask: 3,
 			client_ip: client,
@@ -1194,7 +1205,7 @@ async fn malformed_resume_from_another_client_preserves_reported_address() {
 	] {
 		let response = body_text(
 			server
-				.resume(launch_params(&[(name, value)]), None, peer, "client")
+				.resume(launch_params(&[(name, value)]), None, peer, "client", Default::default())
 				.await,
 		)
 		.await;
@@ -1224,6 +1235,7 @@ pub(super) fn session_context(client_ip: IpAddr) -> SessionContext {
 		refresh_rate: 60,
 		hdr: false,
 		hdr_mode: None,
+		output_luminance: None,
 		audio_channels: AudioChannels::Stereo,
 		audio_channel_mask: 3,
 		client_ip,
@@ -1246,7 +1258,7 @@ async fn resume_without_a_running_session_leaves_the_key_for_a_launch() {
 	let peer: SocketAddr = REMOTE.parse().unwrap();
 	let resume = |key: &'static str| async move {
 		let params = launch_params(&[("corever", Some("1")), ("rikey", Some(key))]);
-		body_text(server.resume(params, None, peer, "client").await).await
+		body_text(server.resume(params, None, peer, "client", Default::default()).await).await
 	};
 	let encrypted = |key| {
 		SessionKeyData::from_params(key, "1")
@@ -1314,10 +1326,12 @@ async fn refused_resume_does_not_tell_whether_a_session_runs() {
 		let mut unpaired = caller(peer, None, true);
 		unpaired.fingerprint = Some("unpaired".into());
 		let params = launch_params(&[("corever", Some("1"))]);
-		let response = server.serve_paired("/resume", params, &unpaired).await;
+		let response = server
+			.serve_paired("/resume", params, &unpaired, Default::default())
+			.await;
 		assert_eq!(response.status(), 401);
 		let unpaired = body_text(response).await;
-		let unencrypted = body_text(server.resume(launch_params(&[]), None, peer, "client").await).await;
+		let unencrypted = body_text(server.resume(launch_params(&[]), None, peer, "client", Default::default()).await).await;
 		assert!(unencrypted.contains("status_code=\"403\""), "{unencrypted}");
 		(unpaired, unencrypted)
 	};
@@ -1504,7 +1518,7 @@ async fn malformed_launch_metadata_does_not_refuse_the_launch() {
 		("appid", Some("987654")),
 		("corever", Some("1")),
 	]);
-	let launch = body_text(server.launch(params, None, peer, "client").await).await;
+	let launch = body_text(server.launch(params, None, peer, "client", Default::default()).await).await;
 	assert!(!launch.contains("Invalid launch request"), "{launch}");
 	assert!(launch.contains("find application"), "{launch}");
 }
@@ -1565,7 +1579,7 @@ async fn malformed_launch_and_resume_values_change_nothing() {
 	for (name, value) in malformed {
 		let launch = body_text(
 			server
-				.launch(launch_params(&[(name, value)]), None, peer, "client")
+				.launch(launch_params(&[(name, value)]), None, peer, "client", Default::default())
 				.await,
 		)
 		.await;
@@ -1576,7 +1590,7 @@ async fn malformed_launch_and_resume_values_change_nothing() {
 		);
 		let resume = body_text(
 			server
-				.resume(launch_params(&[(name, value)]), None, peer, "client")
+				.resume(launch_params(&[(name, value)]), None, peer, "client", Default::default())
 				.await,
 		)
 		.await;
@@ -1605,14 +1619,14 @@ async fn malformed_launch_and_resume_values_change_nothing() {
 	] {
 		let launch = body_text(
 			server
-				.launch(launch_params(&[(name, value)]), None, peer, "client")
+				.launch(launch_params(&[(name, value)]), None, peer, "client", Default::default())
 				.await,
 		)
 		.await;
 		assert!(launch.contains("find application"), "{launch}");
 		let resume = body_text(
 			server
-				.resume(launch_params(&[(name, value)]), None, peer, "client")
+				.resume(launch_params(&[(name, value)]), None, peer, "client", Default::default())
 				.await,
 		)
 		.await;
@@ -1958,6 +1972,7 @@ async fn catalog_refresh_during_an_active_stream_leaves_it_untouched() {
 			refresh_rate: 60,
 			hdr: false,
 			hdr_mode: None,
+			output_luminance: None,
 			audio_channels: AudioChannels::Stereo,
 			audio_channel_mask: 3,
 			client_ip: client,
@@ -2005,7 +2020,7 @@ async fn catalog_refresh_during_an_active_stream_leaves_it_untouched() {
 
 	// Clients are still told the game they launched is running.
 	let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
-	let info = body_text(server.server_info(&caller(peer, None, false)).await).await;
+	let info = body_text(server.server_info(&caller(peer, None, false), Default::default()).await).await;
 	assert!(
 		info.contains(&format!("<currentgame>{}</currentgame>", entry.id)),
 		"{info}"
@@ -2087,6 +2102,7 @@ async fn session_view_reports_steam_game_state_with_the_running_game() {
 			refresh_rate: 60,
 			hdr: false,
 			hdr_mode: None,
+			output_luminance: None,
 			audio_channels: AudioChannels::Stereo,
 			audio_channel_mask: 3,
 			client_ip: "127.0.0.1".parse().unwrap(),
@@ -2207,6 +2223,7 @@ async fn live_bitrate_requires_a_paired_caller_and_its_own_stream() {
 			refresh_rate: 60,
 			hdr: false,
 			hdr_mode: None,
+			output_luminance: None,
 			audio_channels: AudioChannels::Stereo,
 			audio_channel_mask: 3,
 			client_ip: client.ip(),
@@ -2261,7 +2278,7 @@ async fn permissions_protect_another_clients_session() {
 			..caller(peer, None, true)
 		};
 		let params = launch_params(params);
-		async move { body_text(server.serve_paired(path, params, &caller).await).await }
+		async move { body_text(server.serve_paired(path, params, &caller, Default::default()).await).await }
 	};
 	let running = || async { server.session_manager.session_view().await.is_some() };
 	let run = || async {
@@ -2349,7 +2366,7 @@ async fn hardware_metrics_need_the_callers_own_stream() {
 			..caller(peer, None, true)
 		};
 		let response = server
-			.serve_paired("/api/hardware-metrics", Default::default(), &caller)
+			.serve_paired("/api/hardware-metrics", Default::default(), &caller, Default::default())
 			.await;
 		assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
 		assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
@@ -2382,7 +2399,12 @@ async fn hardware_metrics_need_the_callers_own_stream() {
 		..caller(peer, None, true)
 	};
 	let refused = server
-		.serve_paired("/api/hardware-metrics", Default::default(), &stranger)
+		.serve_paired(
+			"/api/hardware-metrics",
+			Default::default(),
+			&stranger,
+			Default::default(),
+		)
 		.await;
 	assert_eq!(refused.status(), 401);
 	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
@@ -2449,6 +2471,7 @@ async fn launch_of_another_application_asks_for_confirmation_first() {
 			refresh_rate: 60,
 			hdr: false,
 			hdr_mode: None,
+			output_luminance: None,
 			audio_channels: AudioChannels::Stereo,
 			audio_channel_mask: 3,
 			client_ip: peer.ip(),
@@ -2467,7 +2490,7 @@ async fn launch_of_another_application_asks_for_confirmation_first() {
 
 	let prompt = body_text(
 		server
-			.launch(launch_params(&[("appid", Some(&steam))]), None, peer, "a")
+			.launch(launch_params(&[("appid", Some(&steam))]), None, peer, "a", Default::default())
 			.await,
 	)
 	.await;
@@ -2477,7 +2500,7 @@ async fn launch_of_another_application_asks_for_confirmation_first() {
 	// The running application itself keeps the previous answer.
 	let same = body_text(
 		server
-			.launch(launch_params(&[("appid", Some(&portal))]), None, peer, "a")
+			.launch(launch_params(&[("appid", Some(&portal))]), None, peer, "a", Default::default())
 			.await,
 	)
 	.await;
@@ -2716,4 +2739,45 @@ async fn missing_box_art_is_not_found_and_a_malformed_request_is_bad() {
 	assert_eq!(asset(Some(legacy_id("Missing").to_string())).await.status(), 404);
 	assert_eq!(asset(Some("cover".to_string())).await.status(), 400);
 	assert_eq!(asset(None).await.status(), 400);
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_observation_server_info_is_paired_peer_bound_and_single_use() {
+	let Fixture {
+		server,
+		client_manager,
+		_directory,
+	} = fixture(true, WebLimits::default());
+	let state = client_manager.persistent_state();
+	let peer: SocketAddr = "192.0.2.1:50000".parse().unwrap();
+	let other: SocketAddr = "192.0.2.2:50000".parse().unwrap();
+	let mut paired = caller(peer, None, true);
+	paired.fingerprint = Some("cert-A".into());
+	let clients = &server.client_manager;
+
+	let server_info = |agent| server.serve_paired("/serverinfo", Default::default(), &paired, agent);
+	let unpaired = body_text(server_info(FamilyHint::MacEnhanced).await).await;
+	assert!(unpaired.contains("status_code=\"401\""), "{unpaired}");
+	assert_eq!(clients.take_server_info("cert-A", peer.ip()), None);
+
+	state.pair("A".into(), "cert-A".into()).unwrap();
+	state.pair("B".into(), "cert-B".into()).unwrap();
+	let info = body_text(server_info(FamilyHint::MacEnhanced).await).await;
+	let repeated = body_text(server_info(FamilyHint::QtVPlus).await).await;
+	assert_eq!(info, repeated);
+	assert!(info.contains("<PairStatus>1</PairStatus>"));
+	assert!(!info.contains("MacEnhanced"));
+	assert_eq!(clients.take_server_info("cert-B", peer.ip()), None);
+	assert_eq!(clients.take_server_info("cert-A", other.ip()), None);
+	assert_eq!(clients.take_server_info("cert-A", peer.ip()), Some(FamilyHint::QtVPlus));
+	assert_eq!(clients.take_server_info("cert-A", peer.ip()), None);
+
+	server_info(FamilyHint::MacEnhanced).await;
+	tokio::time::advance(Duration::from_secs(61)).await;
+	assert_eq!(clients.take_server_info("cert-A", peer.ip()), None);
+
+	paired.https = false;
+	let public = body_text(server.server_info(&paired, FamilyHint::VoidLink).await).await;
+	assert!(public.contains("<PairStatus>0</PairStatus>"));
+	assert_eq!(clients.take_server_info("cert-A", peer.ip()), None);
 }

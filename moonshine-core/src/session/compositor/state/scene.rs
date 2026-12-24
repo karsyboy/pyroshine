@@ -10,10 +10,15 @@ use smithay::input::pointer::CursorImageStatus;
 use smithay::output::Output;
 use smithay::utils::Point;
 
+use crate::session::auto_hdr::{self, AutoHdrConfig, AutoHdrMode, ClientPermission, Expansion, Primary, Scene};
+use crate::session::capture::frame::FrameColorSpace;
+use crate::session::stream::video::NegotiatedVideoFormat;
+
 use super::MoonshineCompositor;
 use super::output_scale::surface_origin;
 
 /// Visual layers in back-to-front order; independent of input targets.
+#[derive(Clone, Copy)]
 pub(super) struct SceneLayers<'a> {
 	pub(super) decorations: &'a [smithay::desktop::Window],
 	pub(super) upper: [Option<&'a smithay::desktop::Window>; 5],
@@ -261,4 +266,217 @@ pub(super) fn hidden_behind_focus(
 	game_focus.is_some_and(|focus| focus != window)
 		&& input_focus != Some(window)
 		&& meta.is_some_and(|m| m.is_steam_backdrop())
+}
+
+/// Diagnostics belong to this compositor and the applied output mode. Only
+/// opt-in applications inspect their scene, and only transitions are logged.
+pub(in crate::session::compositor) struct AutoHdrDiagnostics {
+	base_config: AutoHdrConfig,
+	config: AutoHdrConfig,
+	output: Option<(NegotiatedVideoFormat, ClientPermission)>,
+	last: Option<(Scene, FrameColorSpace, bool, Expansion)>,
+}
+
+impl AutoHdrDiagnostics {
+	pub(super) fn new(config: AutoHdrConfig) -> Self {
+		Self {
+			base_config: config,
+			config,
+			output: None,
+			last: None,
+		}
+	}
+
+	pub(in crate::session::compositor) fn configure(
+		&mut self,
+		output: Option<(NegotiatedVideoFormat, ClientPermission)>,
+	) -> bool {
+		let previously_observed = self.observes_scene();
+		if self.output != output {
+			self.config = self.base_config;
+			if let Some((_, ClientPermission::AllowWithTuning(tuning))) = output {
+				let candidate = self.config.with_overrides(AutoHdrConfig::from_tuning(tuning));
+				match candidate.validate("client Auto HDR override") {
+					Ok(()) => self.config = candidate,
+					Err(error) => tracing::warn!(%error, "Using application Auto HDR settings"),
+				}
+			}
+			self.output = output;
+			self.last = None;
+			if self.config.auto_hdr_mode.unwrap_or_default() == AutoHdrMode::Off
+				&& let Some((
+					format,
+					ClientPermission::Allow | ClientPermission::AllowWithTuning(_) | ClientPermission::Veto,
+				)) = output
+			{
+				tracing::debug!(target: "moonshine_core::auto_hdr", ?format, decision = "off", "Auto HDR decision");
+			}
+			return previously_observed || self.observes_scene();
+		}
+		false
+	}
+
+	pub(super) fn observes_scene(&self) -> bool {
+		let Some((format, permission)) = self.output else {
+			return false;
+		};
+		match self.config.auto_hdr_mode.unwrap_or_default() {
+			AutoHdrMode::Off => false,
+			AutoHdrMode::Auto => {
+				// Skip per-frame scene inspection for clients that cannot use the default effect.
+				format.hdr
+					&& matches!(
+						permission,
+						ClientPermission::Allow | ClientPermission::AllowWithTuning(_)
+					)
+			},
+			AutoHdrMode::ExplicitSdr => true,
+		}
+	}
+
+	pub(super) fn decision(&self, scene: Scene) -> Option<Expansion> {
+		let (negotiated, permission) = self.output?;
+		Some(auto_hdr::decide(self.config, permission, negotiated, scene))
+	}
+
+	pub(super) fn observe(&mut self, scene: Scene, capture: FrameColorSpace, overlay: bool) -> Option<Expansion> {
+		let (negotiated, permission) = self.output?;
+		let decision = auto_hdr::decide(self.config, permission, negotiated, scene);
+		let current = Some((scene, capture, overlay, decision));
+		if self.last != current {
+			self.last = current;
+			tracing::debug!(
+				target: "moonshine_core::auto_hdr", ?scene, ?capture, ?negotiated, ?permission, overlay, ?decision,
+				"Auto HDR decision"
+			);
+		}
+		Some(decision)
+	}
+}
+
+impl MoonshineCompositor {
+	pub(super) fn auto_hdr_primary(&self, window: Option<&smithay::desktop::Window>) -> Primary {
+		let Some(window) = window else { return Primary::Missing };
+		let meta = self.window_metadata.get(window);
+		match meta {
+			Some(meta) if meta.is_steam() => Primary::Launcher,
+			Some(meta) if meta.excluded_from_primary_focus() => Primary::Missing,
+			Some(meta) if meta.has_game_id() || meta.steam_app_id != 0 => Primary::Game,
+			_ => Primary::Unidentified,
+		}
+	}
+}
+
+#[cfg(test)]
+mod auto_hdr_tests {
+	use super::*;
+	use crate::session::auto_hdr::{Exclusion, SdrToHdr};
+	use crate::session::stream::video::{ChromaFormat, ColorRange, VideoCodec};
+
+	#[test]
+	fn auto_hdr_client_tuning_is_scoped_to_the_current_output() {
+		use moonshine_management::dto::AutoHdrTuning;
+		let global = AutoHdrConfig {
+			auto_hdr_mode: Some(AutoHdrMode::Auto),
+			auto_hdr_peak_nits: Some(750),
+			..Default::default()
+		};
+		let application = AutoHdrConfig {
+			auto_hdr_mode: Some(AutoHdrMode::ExplicitSdr),
+			auto_hdr_sdr_white_nits: Some(100),
+			..Default::default()
+		};
+		let mut diagnostics = AutoHdrDiagnostics::new(global.with_overrides(application));
+		let format = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited);
+		let scene = Scene {
+			primary: Primary::Unidentified,
+			source: FrameColorSpace::Srgb,
+			mixed: false,
+			inseparable_overlay: false,
+		};
+		let check = |diagnostics: &AutoHdrDiagnostics, peak| match diagnostics.decision(scene) {
+			Some(Expansion::Convert(SdrToHdr::VulkanItm(parameters))) => {
+				assert_eq!(parameters.peak_nits, peak);
+				assert_eq!(parameters.sdr_white_nits, 100);
+			},
+			decision => panic!("expected expansion, got {decision:?}"),
+		};
+		for (client, expected) in [
+			(
+				ClientPermission::AllowWithTuning(AutoHdrTuning {
+					peak_nits: Some(195),
+					..Default::default()
+				}),
+				195,
+			),
+			(
+				ClientPermission::AllowWithTuning(AutoHdrTuning {
+					middle_gray_nits: Some(150),
+					..Default::default()
+				}),
+				750,
+			),
+			(ClientPermission::Allow, 750),
+		] {
+			diagnostics.configure(Some((format, client)));
+			check(&diagnostics, expected);
+		}
+		diagnostics.configure(Some((format, ClientPermission::Veto)));
+		assert_eq!(
+			diagnostics.decision(scene),
+			Some(Expansion::Excluded(Exclusion::DeviceVeto))
+		);
+	}
+
+	#[test]
+	fn auto_hdr_scene_transitions_follow_the_current_output() {
+		let mut diagnostics = AutoHdrDiagnostics::new(AutoHdrConfig {
+			auto_hdr_mode: Some(AutoHdrMode::ExplicitSdr),
+			..Default::default()
+		});
+		let format = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited);
+		let sdr = Scene {
+			primary: Primary::Game,
+			source: FrameColorSpace::Srgb,
+			mixed: false,
+			inseparable_overlay: false,
+		};
+		let launcher = Scene {
+			primary: Primary::Launcher,
+			..sdr
+		};
+		let pq = Scene {
+			source: FrameColorSpace::Bt2020Pq,
+			..sdr
+		};
+		diagnostics.observe(sdr, sdr.source, false);
+		assert!(diagnostics.last.is_none());
+
+		let output = Some((format, ClientPermission::Allow));
+		diagnostics.configure(output);
+		for (scene, overlay, excluded) in [
+			(launcher, false, Some(Exclusion::Launcher)),
+			(sdr, false, None),
+			(sdr, true, None),
+			(pq, true, Some(Exclusion::NativeHdr)),
+			(launcher, false, Some(Exclusion::Launcher)),
+		] {
+			diagnostics.observe(scene, scene.source, overlay);
+			let (observed, capture, observed_overlay, decision) = diagnostics.last.unwrap();
+			assert_eq!((observed, capture, observed_overlay), (scene, scene.source, overlay));
+			match excluded {
+				Some(reason) => assert_eq!(decision, Expansion::Excluded(reason)),
+				None => assert!(matches!(decision, Expansion::Convert(SdrToHdr::VulkanItm(_)))),
+			}
+		}
+
+		diagnostics.configure(output);
+		assert!(diagnostics.last.is_some());
+		diagnostics.configure(Some((format, ClientPermission::Veto)));
+		assert!(diagnostics.last.is_none());
+		diagnostics.observe(sdr, sdr.source, false);
+		assert_eq!(diagnostics.last.unwrap().3, Expansion::Excluded(Exclusion::DeviceVeto));
+		diagnostics.configure(None);
+		assert!(diagnostics.last.is_none());
+	}
 }

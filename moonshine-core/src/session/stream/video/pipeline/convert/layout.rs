@@ -4,6 +4,7 @@ use ash::vk;
 use pixelforge::Codec;
 
 use super::reference;
+use crate::session::auto_hdr::AutoHdrParameters;
 
 /// Pixels per shader invocation in the buffer shader (one 4x2 block).
 const BLOCK_WIDTH: u32 = 4;
@@ -112,13 +113,6 @@ pub(crate) enum ColorSpace {
 	Bt2020,
 	/// sRGB input to BT.2020 + PQ: SDR content in an HDR stream. Applies the
 	/// inverse sRGB EOTF, BT.709 to BT.2020 gamut mapping and the PQ OETF.
-	#[cfg_attr(
-		not(test),
-		expect(
-			dead_code,
-			reason = "shader mode verified by the reference tests; no capture path selects it"
-		)
-	)]
 	SrgbToBt2020Pq,
 	/// scRGB input (linear BT.709, FP16) to BT.2020 + PQ, for
 	/// `VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT` content. The input is already
@@ -140,6 +134,8 @@ pub(crate) enum ColorSpace {
 	Gamma22ToSrgbBt601,
 	/// [`Self::Bt1886ToSrgb`] with the BT.601 matrix.
 	Bt1886ToSrgbBt601,
+	/// Inverse tone mapping of a captured SDR base to BT.2020 PQ.
+	AutoHdr(AutoHdrParameters),
 }
 
 impl ColorSpace {
@@ -151,7 +147,7 @@ impl ColorSpace {
 			Self::Bt709 | Self::Bt601 => Self::Bt601,
 			Self::Gamma22ToSrgb | Self::Gamma22ToSrgbBt601 => Self::Gamma22ToSrgbBt601,
 			Self::Bt1886ToSrgb | Self::Bt1886ToSrgbBt601 => Self::Bt1886ToSrgbBt601,
-			Self::Bt2020 | Self::SrgbToBt2020Pq | Self::Bt709LinearToBt2020Pq => self,
+			Self::Bt2020 | Self::SrgbToBt2020Pq | Self::Bt709LinearToBt2020Pq | Self::AutoHdr(_) => self,
 		}
 	}
 }
@@ -170,6 +166,7 @@ pub(super) fn color_space_code(color_space: ColorSpace) -> u32 {
 		ColorSpace::Bt601 => BT601_MATRIX,
 		ColorSpace::Gamma22ToSrgbBt601 => 4 | BT601_MATRIX,
 		ColorSpace::Bt1886ToSrgbBt601 => 5 | BT601_MATRIX,
+		ColorSpace::AutoHdr(_) => 6,
 	}
 }
 

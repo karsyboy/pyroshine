@@ -4,7 +4,9 @@
 //! request, and what it switches during a stream, still comes first; the bitrate limit always
 //! holds.
 
-use moonshine_management::dto::{ClientFrameLimit, ClientSettings, HOST_PROFILE, NO_PROFILE};
+use moonshine_management::dto::{ClientFrameLimit, ClientProfile, ClientSettings, HOST_PROFILE, NO_PROFILE};
+
+use crate::session::auto_hdr::AutoHdrConfig;
 
 use crate::profiles;
 use crate::session::frame_limit;
@@ -25,6 +27,13 @@ const NIGHTLY_NAMES: [&str; 2] = ["steam_profile", "profile_only"];
 /// Every name that says something about profiles.
 const ABOUT_PROFILES: [&str; 5] = [PROFILE, CHOICES, DESKTOP_MODE, NIGHTLY_NAMES[0], NIGHTLY_NAMES[1]];
 
+pub(crate) fn validate_profile(profile: &ClientProfile) -> Result<(), String> {
+	if let Some(tuning) = profile.auto_hdr_tuning {
+		AutoHdrConfig::from_tuning(tuning).validate_overrides("Client Auto HDR tuning")?;
+	}
+	Ok(())
+}
+
 /// Check what the settings say by themselves. Whether their profiles exist is up to
 /// [`crate::profiles`]: a backup may name ones that this PC gets later.
 pub(crate) fn validate(settings: &ClientSettings) -> Result<(), String> {
@@ -37,6 +46,9 @@ pub(crate) fn validate(settings: &ClientSettings) -> Result<(), String> {
 			BITRATE_LIMITS.start(),
 			BITRATE_LIMITS.end()
 		));
+	}
+	if let Some(profile) = &settings.stream_profile {
+		validate_profile(profile)?;
 	}
 	if let Some(ClientFrameLimit::Fps(fps)) = settings.frame_limit {
 		frame_limit::validate_fps("The frame limit", fps)?;
@@ -65,6 +77,16 @@ pub(crate) fn read(stored: Option<&toml::Table>) -> ClientSettings {
 	for name in [PROFILE, CHOICES].into_iter().chain(NIGHTLY_NAMES) {
 		current.remove(name);
 	}
+	let stream_profile = current.remove("stream_profile").or_else(|| {
+		stored.get(PROFILE).filter(|value| value.is_table()).cloned()
+	}).and_then(|value| {
+		value
+			.try_into::<ClientProfile>()
+			.map_err(|error| error.to_string())
+			.and_then(|profile| validate_profile(&profile).map(|()| profile))
+			.map_err(|error| tracing::warn!(%error, "Ignoring an unreadable client profile"))
+			.ok()
+	});
 	let settings = current
 		.try_into()
 		.map_err(|error: toml::de::Error| error.to_string())
@@ -84,6 +106,7 @@ pub(crate) fn read(stored: Option<&toml::Table>) -> ClientSettings {
 		..settings
 	};
 	settings.settle();
+	settings.stream_profile = stream_profile;
 	settings
 }
 
@@ -188,6 +211,10 @@ mod tests {
 			profile: Some("alex".into()),
 			profile_choices: vec!["alex".into(), HOST_PROFILE.into()],
 			desktop_mode: false,
+			stream_profile: Some(ClientProfile {
+				auto_hdr_veto: true,
+				..Default::default()
+			}),
 		}
 	}
 

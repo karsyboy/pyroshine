@@ -19,7 +19,7 @@ use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::{mpsc, watch};
 
 use super::backend::{ConventionalEncoder, EncodeError, EncoderInput, PacketFuture};
-use super::color::{color_description_for, drm_fourcc_to_vk, frame_color};
+use super::color::{color_description_for, drm_fourcc_to_vk, frame_color, signaled};
 use super::convert::{ColorSpace, InputConverter, Target};
 use super::credits::{MAX_FRAMES_IN_FLIGHT, conventional_credit_limit};
 use super::demand::DemandTracker;
@@ -33,6 +33,7 @@ use super::recovery::{LossAnswer, LossRecovery};
 use super::still::StillPicture;
 use super::worker::{ConsumerThread, send_blocking};
 use super::{RENDER_READY_BOUND, VideoPipelineInner, convert, hdr_sei};
+use crate::session::auto_hdr::SdrToHdr;
 use crate::session::capture::admission::{CaptureReceiver, OverlayCaps};
 use crate::session::capture::frame::{
 	CaptureOrigin, ExportedFrame, FrameOverlay, HdrMetadata, HdrModeState, MAX_OVERLAYS, OverlayContent,
@@ -155,6 +156,8 @@ struct ConventionalEpoch<'a> {
 	still: StillPicture,
 	last_drop_warning: Option<Instant>,
 	convert_window: convert::ConvertWindow,
+	true_hdr_failed: bool,
+	true_hdr_active: bool,
 
 	converter: InputConverter,
 	encoder: ConventionalEncoder,
@@ -311,6 +314,8 @@ impl<'a> ConventionalEpoch<'a> {
 			last_frame_time: Instant::now(),
 			last_drop_warning: None,
 			convert_window: convert::ConvertWindow::default(),
+			true_hdr_failed: false,
+			true_hdr_active: false,
 			converter,
 			encoder,
 		})
@@ -708,7 +713,7 @@ impl<'a> ConventionalEpoch<'a> {
 		// it reads nothing, so that is done while the render still runs. Only this
 		// thread submits to the encoders' device, and nothing until the conversion,
 		// so no other work is made to wait for the render.
-		let Some(input) = self.acquire_input(&frame)? else {
+		let Some(input) = self.acquire_input(&mut frame)? else {
 			return Ok(NEXT);
 		};
 		if let Err(error) = frame.wait_ready(RENDER_READY_BOUND) {
@@ -730,12 +735,26 @@ impl<'a> ConventionalEpoch<'a> {
 		);
 		if let Err(error) = conversion.converted {
 			self.last_output = false;
-			self.conversion_failed(&frame, input, &error, conversion.encode)?;
+			if metadata_key_frame {
+				self.metadata_refresh.failed();
+			}
+			let recovery = self.conversion_failed(&frame, input, &error, conversion.encode);
+			if self.converter.true_hdr_access_unknown() {
+				// Pending Vulkan/CUDA work can still refer to the original
+				// capture or a late layer. Retain their leases with the imports.
+				crate::kept::keep(frame);
+			}
+			recovery?;
 			return Ok(NEXT);
 		}
 		if self.config.log_stats {
 			self.convert_window.maybe_log(self.converter.async_compute);
 		}
+		let true_hdr_active = matches!(frame.sdr_to_hdr, Some(SdrToHdr::TrueHdr { .. }));
+		if true_hdr_active && !self.true_hdr_active {
+			tracing::info!(target: "moonshine_core::auto_hdr", backend = "true_hdr", "Auto HDR backend active");
+		}
+		self.true_hdr_active = true_hdr_active;
 
 		// The DMA-BUF content has been read into the encoder's input image —
 		// signal the compositor that this GBM buffer is free.
@@ -819,7 +838,7 @@ impl<'a> ConventionalEpoch<'a> {
 
 	/// Import a capture and its layers, and wait for an encoder input. `None`
 	/// when the frame was dropped.
-	fn acquire_input(&mut self, frame: &ExportedFrame) -> Result<Option<EncodeInput>, LoopError> {
+	fn acquire_input(&mut self, frame: &mut ExportedFrame) -> Result<Option<EncodeInput>, LoopError> {
 		tracing::trace!(
 			"Received frame: format=0x{:08X}, modifier={:#x}, {}x{}, planes={}",
 			frame.format,
@@ -846,9 +865,6 @@ impl<'a> ConventionalEpoch<'a> {
 				return Ok(None);
 			},
 		};
-		let (color_space, white_nits) = self.follow_color(frame)?;
-		self.converter
-			.set_color(color_space, self.ctx.format.range == ColorRange::Full, white_nits);
 		let layers = match self.import_layers(frame) {
 			Ok(layers) => layers,
 			Err(message) => {
@@ -856,6 +872,10 @@ impl<'a> ConventionalEpoch<'a> {
 				return Ok(None);
 			},
 		};
+		if let Err(error) = self.select_auto_hdr(frame) {
+			frame.consumed.store(true, Ordering::Release);
+			return Err(error);
+		}
 		// Blocks until the readback of the frame submitted earlier into this slot
 		// has freed it (the encoder's pipeline depth).
 		let slot_started = Instant::now();
@@ -879,6 +899,9 @@ impl<'a> ConventionalEpoch<'a> {
 				return Ok(None);
 			},
 		};
+		let (color_space, white_nits) = self.follow_color(frame)?;
+		self.converter
+			.set_color(color_space, self.ctx.format.range == ColorRange::Full, white_nits);
 		Ok(Some(EncodeInput {
 			source,
 			format,
@@ -886,6 +909,32 @@ impl<'a> ConventionalEpoch<'a> {
 			target,
 			slot_wait: slot_started.elapsed(),
 		}))
+	}
+
+	fn select_auto_hdr(&mut self, frame: &mut ExportedFrame) -> Result<(), LoopError> {
+		self.converter.clear_true_hdr();
+		let Some(SdrToHdr::TrueHdr { parameters, fallback }) = frame.sdr_to_hdr else {
+			return Ok(());
+		};
+		if self.true_hdr_failed && fallback {
+			frame.sdr_to_hdr = Some(SdrToHdr::VulkanItm(parameters));
+			return Ok(());
+		}
+		let selected = if frame.scale_to_stream {
+			Err("TrueHDR needs an output-sized game layer".into())
+		} else {
+			self.converter.enable_true_hdr(parameters, frame.color_space)
+		};
+		match selected {
+			Ok(()) => Ok(()),
+			Err(error) if fallback => {
+				tracing::warn!(target: "moonshine_core::auto_hdr", %error, backend = "vulkan_itm", "TrueHDR unavailable, using Vulkan ITM");
+				self.true_hdr_failed = true;
+				frame.sdr_to_hdr = Some(SdrToHdr::VulkanItm(parameters));
+				Ok(())
+			},
+			Err(error) => Err(format!("Requested TrueHDR is unavailable: {error}").into()),
+		}
 	}
 
 	fn warn_backpressure(&mut self) {
@@ -961,6 +1010,27 @@ impl<'a> ConventionalEpoch<'a> {
 			// One description for the whole SDR session, signaled at creation.
 			return Ok((space, white_nits));
 		}
+		// The reference white only matters for the scRGB path: per IEC 61966-2-2,
+		// scRGB 1.0 == 80 cd/m². The other paths ignore it.
+		let (space, description, white_nits) = match frame.sdr_to_hdr {
+			Some(SdrToHdr::VulkanItm(itm)) => (
+				ColorSpace::AutoHdr(itm),
+				ColorDescription::bt2020_pq(),
+				f32::from(itm.sdr_white_nits),
+			),
+			Some(SdrToHdr::TrueHdr { parameters, .. }) => (
+				ColorSpace::Bt2020,
+				ColorDescription::bt2020_pq(),
+				f32::from(parameters.sdr_white_nits),
+			),
+			Some(SdrToHdr::ReferenceWhite(white_nits)) => (
+				ColorSpace::SrgbToBt2020Pq,
+				ColorDescription::bt2020_pq(),
+				f32::from(white_nits),
+			),
+			None => (space, description, white_nits),
+		};
+		let description = signaled(description, self.ctx.format);
 		// Switch the encoder's signalling first: the converter follows only once
 		// the encoder accepted it, so the two stay in sync.
 		if self.signaled != Some(description) {
@@ -992,7 +1062,12 @@ impl<'a> ConventionalEpoch<'a> {
 		let mut key_frame = false;
 		let state = HdrModeState {
 			enabled: self.signals_hdr(),
-			metadata: frame.hdr_metadata,
+			metadata: match frame.sdr_to_hdr {
+				Some(SdrToHdr::VulkanItm(itm)) => Some(itm.mastering()),
+				Some(SdrToHdr::TrueHdr { parameters, .. }) => Some(parameters.mastering()),
+				Some(SdrToHdr::ReferenceWhite(_)) => None,
+				None => frame.hdr_metadata,
+			},
 		};
 		// Metadata-only changes keep the PQ color description, so nothing else
 		// makes the next frame a key frame carrying it.

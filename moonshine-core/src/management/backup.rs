@@ -409,7 +409,15 @@ impl Management {
 			self.op_rename_client(&client.fingerprint, label)?;
 			self.op_set_client_permissions(&client.fingerprint, saved.permissions()?, actor)
 				.await?;
-			self.store_client_settings(&client.fingerprint, &saved.settings, actor)?;
+			let _authorization = self.clients.authorization_gate.write().await;
+			self.store_client_settings(
+				&client.fingerprint,
+				&moonshine_management::dto::ClientSettings {
+					stream_profile: Some(saved.settings.stream_profile.unwrap_or_default()),
+					..saved.settings.clone()
+				},
+				actor,
+			)?;
 		}
 		self.publish_profiles();
 		self.library.restore_hidden(backup.hidden_applications.clone()).await?;

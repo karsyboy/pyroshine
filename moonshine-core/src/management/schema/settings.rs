@@ -95,16 +95,32 @@ pub(super) fn sections() -> Vec<Section> {
 }
 
 fn video() -> Section {
+	let hdr = "compositor.hdr";
+	let auto_hdr_mode = "compositor.auto_hdr.auto_hdr_mode";
+	let mut picture = vec![setting(
+		hdr,
+		"HDR",
+		"Allow HDR when the GPU and client support it. Disabling it stops advertising HDR.",
+		FieldKind::Bool,
+	)];
+	picture.extend(
+		auto_hdr_fields("video", "compositor.auto_hdr.")
+			.into_iter()
+			.map(|spec| {
+				let mut field = Field(spec).applies_when(hdr, &[json!(true)]);
+				if field.0.path != auto_hdr_mode {
+					field = field.applies_when(auto_hdr_mode, &[Value::Null, json!("auto"), json!("explicit_sdr")]);
+					field.0.applies_when_all = true;
+				}
+				field
+			}),
+	);
+
 	Section::new("video", "Streaming", "Video", "Picture, GPU and encoding.")
+		.part("Picture", picture)
 		.part(
-			"Picture",
+			"Capture and encoding",
 			vec![
-				setting(
-					"compositor.hdr",
-					"HDR",
-					"Allow HDR when the GPU and client support it. Disabling it stops advertising HDR.",
-					FieldKind::Bool,
-				),
 				setting(
 					"compositor.gpu",
 					"GPU",
@@ -113,11 +129,6 @@ fn video() -> Section {
 					text(true, Some("Automatic"), &["/dev/dri/renderD128", "/dev/dri/renderD129"]),
 				)
 				.caution("The capture GPU must be the GPU Vulkan encodes on, or startup fails."),
-			],
-		)
-		.part(
-			"Capture and encoding",
-			vec![
 				setting(
 					"stream.video.encoder",
 					"H.264/HEVC/AV1 encoder",

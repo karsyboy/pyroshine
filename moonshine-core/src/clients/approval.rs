@@ -95,8 +95,15 @@ impl ClientManager {
 			.ok_or(NotApproved::Gone)?;
 		self.wrong_pins.check(request.requester, Instant::now())?;
 		let mut events = self.subscribe();
-		self.register_approval(&request.client_id, pin, approval, request.name.clone(), Some(approver))
-			.map_err(|_| NotApproved::Gone)?;
+		self.register_approval(
+			&request.client_id,
+			pin,
+			approval,
+			request.name.clone(),
+			None,
+			Some(approver),
+		)
+		.map_err(|_| NotApproved::Gone)?;
 		let outcome = async {
 			loop {
 				match events.recv().await {

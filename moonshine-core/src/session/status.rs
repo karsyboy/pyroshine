@@ -40,6 +40,15 @@ pub(crate) struct ManagerStatus {
 	pub last_stop: Option<StopRecord>,
 }
 
+impl ManagerStatus {
+	pub(crate) fn client_profile(&self) -> Option<&super::client_observation::AuthorizedClientProfile> {
+		match &self.lifecycle {
+			LifecycleStatus::Live(live) if !live.stopping => live.client_profile.as_ref(),
+			_ => None,
+		}
+	}
+}
+
 impl Default for ManagerStatus {
 	fn default() -> Self {
 		Self {
@@ -71,6 +80,7 @@ pub(crate) struct LiveStatus {
 	pub reconnect_pending: bool,
 	/// Current launch/resume authorization generation.
 	pub generation: Option<AuthorizationGeneration>,
+	pub client_profile: Option<super::client_observation::AuthorizedClientProfile>,
 	/// Generation created by the session's `/launch`.
 	pub first_generation: Option<AuthorizationGeneration>,
 	/// The player still chooses the profile that the application is to run in.
@@ -300,6 +310,7 @@ mod tests {
 			first_generation: Some(AuthorizationGeneration::new(1)),
 			choosing: false,
 			profile: None,
+			client_profile: None,
 			awaiting_since: Instant::now(),
 		};
 		f(&mut live);

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-use moonshine_management::dto::{ClientPermissions, ClientSettings, HOST_PROFILE, NO_PROFILE};
+use moonshine_management::dto::{ClientPermissions, ClientProfile, ClientSettings, HOST_PROFILE, NO_PROFILE};
 use serde::{Deserialize, Serialize};
 
 use crate::clients::settings;
@@ -85,7 +85,7 @@ fn resolve_permissions(overrides: Option<&PermissionOverrides>) -> Result<Client
 	table.try_into().map_err(|_| StateError::Unavailable)
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct ClientMetadata {
 	/// Name assigned by the host operator.
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -93,9 +93,25 @@ struct ClientMetadata {
 	/// Unix time of the most recent completed pairing, in seconds.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	paired_at: Option<u64>,
+	// Read profiles saved by the earlier development builds.
+	#[serde(default, rename = "profile", skip_serializing_if = "Option::is_none")]
+	legacy_profile: Option<toml::Value>,
 }
 
 impl StateData {
+	fn settings_for(&self, fingerprint: &str) -> ClientSettings {
+		let mut settings = settings::read(self.client_settings.get(fingerprint));
+		if settings.stream_profile.is_none() {
+			settings.stream_profile = self
+				.client_metadata
+				.get(fingerprint)
+				.and_then(|metadata| metadata.legacy_profile.clone())
+				.and_then(|stored| stored.try_into::<ClientProfile>().ok())
+				.filter(|profile| settings::validate_profile(profile).is_ok());
+		}
+		settings
+	}
+
 	fn new() -> Self {
 		Self {
 			unique_id: uuid::Uuid::new_v4().to_string(),
@@ -135,13 +151,19 @@ impl StateData {
 		if !self.paired_certs.contains(fingerprint) {
 			return Err(StateError::UnknownClient);
 		}
+		let mut settings = self.settings_for(fingerprint);
 		let before = self.client_settings.remove(fingerprint).unwrap_or_default();
-		let mut settings = settings::read(Some(&before));
 		change(&mut settings);
+		settings.stream_profile = settings.stream_profile.filter(|profile| *profile != ClientProfile::default());
 		settings.settle();
 		let mut stored = before.clone();
 		settings::write(&mut stored, &settings)?;
-		let changed = stored != before;
+		let migrated = self
+			.client_metadata
+			.get_mut(fingerprint)
+			.and_then(|metadata| metadata.legacy_profile.take())
+			.is_some();
+		let changed = stored != before || migrated;
 		if !stored.is_empty() {
 			self.client_settings.insert(fingerprint.to_string(), stored);
 		}
@@ -537,7 +559,7 @@ impl PersistentState {
 		fingerprint: String,
 		label: Option<String>,
 	) -> Result<bool, StateError> {
-		self.pair_with(id, fingerprint, label, None)
+		self.pair_with(id, fingerprint, label, None, None)
 	}
 
 	/// Trust `fingerprint` for `id`, recording when it was paired and, if
@@ -549,6 +571,7 @@ impl PersistentState {
 		fingerprint: String,
 		label: Option<String>,
 		permissions: Option<ClientPermissions>,
+		profile: Option<ClientProfile>,
 	) -> Result<bool, StateError> {
 		let overrides = permissions.map(changed_permissions).transpose()?;
 		let paired_at = std::time::SystemTime::now()
@@ -561,6 +584,9 @@ impl PersistentState {
 			let association_added = data.client_certs.entry(id).or_default().insert(fingerprint.clone());
 			if let Some(overrides) = overrides.filter(|overrides| cert_added && !overrides.is_empty()) {
 				data.client_permissions.insert(fingerprint.clone(), overrides);
+			}
+			if cert_added && let Some(profile) = profile {
+				data.change_client_settings(&fingerprint, |settings| settings.stream_profile = Some(profile))?;
 			}
 			let metadata = data.client_metadata.entry(fingerprint).or_default();
 			metadata.paired_at = paired_at.or(metadata.paired_at);
@@ -636,7 +662,7 @@ impl PersistentState {
 	/// How a paired certificate's streams differ from the configuration.
 	pub(crate) fn client_settings(&self, fingerprint: &str) -> Result<ClientSettings, StateError> {
 		let data = self.data.read().map_err(|_| StateError::Poisoned)?;
-		Ok(settings::read(data.client_settings.get(fingerprint)))
+		Ok(data.settings_for(fingerprint))
 	}
 
 	/// Fails for an unknown certificate.
@@ -793,7 +819,7 @@ impl PersistentState {
 					label: metadata.label,
 					paired_at: metadata.paired_at,
 					permissions: resolve_permissions(data.client_permissions.get(fingerprint))?,
-					settings: settings::read(data.client_settings.get(fingerprint)),
+					settings: data.settings_for(fingerprint),
 				})
 			})
 			.collect::<Result<_, StateError>>()?;
@@ -1203,6 +1229,72 @@ profile_choices = ["alex", "@host"]
 		);
 		let restarted = PersistentState::load(path.clone()).unwrap();
 		assert_eq!(restarted.client_settings("a").unwrap(), given);
+	}
+
+	#[test]
+	fn legacy_profiles_migrate_without_changing_trust_or_stream_settings() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("state.toml");
+		std::fs::write(
+			&path,
+			r#"unique_id = 'u'
+paired_certs = ['a', 'b', 'c']
+[client_metadata.a.profile]
+auto_hdr_veto = true
+[client_metadata.b]
+profile = 'invalid'
+[client_settings.a]
+max_bitrate_kbps = 25000
+[client_settings.b]
+night_mode = true
+[client_settings.c]
+profile = 'invalid'
+headphone_surround = false
+"#,
+		)
+		.unwrap();
+		let state = PersistentState::load(path.clone()).unwrap();
+		let a = state.client_settings("a").unwrap();
+		assert_eq!(a.max_bitrate_kbps, Some(25000));
+		assert!(a.profile.unwrap().auto_hdr_veto);
+		assert!(state.has_paired_cert("b".into()).unwrap());
+		let b = state.client_settings("b").unwrap();
+		assert_eq!(b.night_mode, Some(true));
+		assert!(b.profile.is_none());
+		let c = state.client_settings("c").unwrap();
+		assert_eq!(c.headphone_surround, Some(false));
+		assert!(c.profile.is_none());
+
+		assert!(
+			state
+				.set_client_settings(
+					"a",
+					&ClientSettings {
+						profile: None,
+						..a.clone()
+					}
+				)
+				.unwrap()
+		);
+		let restarted = PersistentState::load(path).unwrap();
+		assert_eq!(restarted.client_settings("a").unwrap(), a);
+		assert!(
+			restarted.data.read().unwrap().client_metadata["a"]
+				.legacy_profile
+				.is_none()
+		);
+		assert!(
+			restarted
+				.set_client_settings(
+					"a",
+					&ClientSettings {
+						stream_profile: Some(ClientProfile::default()),
+						..a
+					}
+				)
+				.unwrap()
+		);
+		assert!(restarted.client_settings("a").unwrap().profile.is_none());
 	}
 
 	#[test]

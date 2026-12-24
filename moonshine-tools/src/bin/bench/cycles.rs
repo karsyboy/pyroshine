@@ -134,6 +134,8 @@ impl Settings {
 		let bitrate = if self.high_bitrate { 50_000_000 } else { 20_000_000 };
 		let (width, height) = self.resolution();
 		VideoStreamContext {
+			output_luminance: None,
+			auto_hdr_permission: Default::default(),
 			pyrowave_sdr_as_sdr: pyrowave,
 			width,
 			height,
@@ -519,6 +521,7 @@ fn context(args: &Args, settings: Settings, cycle: u32) -> SessionContext {
 		audio_channel_mask,
 		hdr: settings.hdr,
 		hdr_mode: None,
+		output_luminance: None,
 		client_ip: Ipv4Addr::LOCALHOST.into(),
 		client_identity: None,
 		options: moonshine_core::session::ClientOptions::with_vrr(args.vrr),

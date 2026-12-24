@@ -111,6 +111,11 @@ pub(crate) struct OutputMode {
 	pub height: u32,
 	pub refresh_rate: u32,
 	pub hdr: bool,
+	pub output_luminance: Option<moonshine_management::dto::ResolvedLuminance>,
+	pub auto_hdr_output: Option<(
+		crate::session::stream::video::NegotiatedVideoFormat,
+		crate::session::auto_hdr::ClientPermission,
+	)>,
 	/// Capture pacing the current client asked for; the backend may restrict
 	/// it (see [`CaptureCapabilities::presentation_pacing`]).
 	pub capture_pacing: CapturePacing,

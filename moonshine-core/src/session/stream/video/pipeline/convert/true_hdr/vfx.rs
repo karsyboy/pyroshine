@@ -1,0 +1,338 @@
+//! Runtime-loaded Maxine VFX 1.3.1 ABI and a retained effect per CUDA device.
+
+use std::{
+	collections::HashMap,
+	ffi::{c_char, c_int, c_void},
+	os::unix::fs::OpenOptionsExt,
+	path::PathBuf,
+	ptr,
+	sync::{Mutex, OnceLock},
+};
+
+use libloading::Library;
+use pixelforge::VideoContext;
+
+use crate::session::{
+	auto_hdr::AutoHdrParameters,
+	stream::video::pipeline::nvenc::{
+		library::{CudaContext, CudaInterop},
+		sys::{CUdeviceptr, CUstream},
+	},
+};
+
+type Handle = *mut c_void;
+type Status = c_int;
+
+/// The Linux x86-64 SDK's NvCVImage. Only the SDK initializes and reads it.
+#[repr(C, align(8))]
+struct Image([u8; 64]);
+
+/// Kept at stable addresses while the effect uses these descriptors. VFX
+/// 1.3.1 produced black output when the descriptor address was reused between
+/// SetImage calls, despite the header documenting a shallow copy.
+pub(super) struct Images {
+	_images: Box<[Image; 2]>,
+}
+
+type InitImage = unsafe extern "C" fn(*mut Image, u32, u32, i32, *mut c_void, c_int, c_int, u32, u32) -> Status;
+
+struct Api {
+	_library: Library,
+	create: unsafe extern "C" fn(*const c_char, *mut Handle) -> Status,
+	destroy: unsafe extern "C" fn(Handle),
+	load: unsafe extern "C" fn(Handle) -> Status,
+	run: unsafe extern "C" fn(Handle, c_int) -> Status,
+	stream: unsafe extern "C" fn(Handle, *const c_char, CUstream) -> Status,
+	set_u32: unsafe extern "C" fn(Handle, *const c_char, u32) -> Status,
+	init_image: InitImage,
+	set_image: unsafe extern "C" fn(Handle, *const c_char, *mut Image) -> Status,
+}
+
+impl Api {
+	fn load() -> Result<Self, String> {
+		let path = configured_library().ok_or("MOONSHINE_TRUEHDR_LIBRARY is unset")??;
+		if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+			return Err("TrueHDR requires the Linux x86-64 VFX ABI".into());
+		}
+		// SAFETY: this is an explicitly configured NVIDIA runtime. The version
+		// query precedes use of any SDK structure. Symbols remain mapped in Api.
+		unsafe {
+			let library = Library::new(&path).map_err(|error| error.to_string())?;
+			let version = *library
+				.get::<unsafe extern "C" fn(*mut u32) -> Status>(b"NvVFX_GetVersion\0")
+				.map_err(|error| error.to_string())?;
+			let mut value = 0;
+			check(version(&mut value), "NvVFX_GetVersion")?;
+			if value != 0x0103_0100 {
+				return Err(format!("TrueHDR needs VFX 1.3.1.0, runtime version is {value:#010x}"));
+			}
+			macro_rules! symbol {
+				($name:literal) => {
+					*library
+						.get(concat!($name, "\0").as_bytes())
+						.map_err(|error| error.to_string())?
+				};
+			}
+			Ok(Self {
+				create: symbol!("NvVFX_CreateEffect"),
+				destroy: symbol!("NvVFX_DestroyEffect"),
+				load: symbol!("NvVFX_Load"),
+				run: symbol!("NvVFX_Run"),
+				stream: symbol!("NvVFX_SetCudaStream"),
+				set_u32: symbol!("NvVFX_SetU32"),
+				init_image: symbol!("NvCVImage_Init"),
+				set_image: symbol!("NvVFX_SetImage"),
+				_library: library,
+			})
+		}
+	}
+}
+
+pub(in crate::session::stream::video::pipeline::convert) fn configured_library() -> Option<Result<PathBuf, String>> {
+	let path = std::env::var_os("MOONSHINE_TRUEHDR_LIBRARY").filter(|path| !path.is_empty())?;
+	let path = PathBuf::from(path);
+	Some(validate_library_path(
+		path,
+		std::env::var_os("HOME").is_some_and(|home| !home.is_empty()),
+	))
+}
+
+fn validate_library_path(path: PathBuf, has_home: bool) -> Result<PathBuf, String> {
+	if !path.is_absolute() {
+		return Err("MOONSHINE_TRUEHDR_LIBRARY must be an absolute path".into());
+	}
+	if !has_home {
+		// This SDK aborts instead of returning an error when HOME is absent.
+		return Err("TrueHDR requires HOME for the server account".into());
+	}
+	let file = std::fs::OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_NONBLOCK)
+		.open(&path)
+		.map_err(|error| format!("TrueHDR runtime is unreadable: {error}"))?;
+	if !file.metadata().map_err(|error| error.to_string())?.is_file() {
+		return Err("MOONSHINE_TRUEHDR_LIBRARY must name a library file".into());
+	}
+	Ok(path)
+}
+
+fn check(status: Status, operation: &str) -> Result<(), String> {
+	if status == 0 {
+		Ok(())
+	} else {
+		Err(format!("{operation} returned VFX status {status}"))
+	}
+}
+
+pub(super) struct Effect {
+	api: &'static Api,
+	pub(super) cuda: CudaContext,
+	pub(super) interop: CudaInterop,
+	pub(super) stream: CUstream,
+	handle: Handle,
+	parameters: Option<AutoHdrParameters>,
+}
+
+// SAFETY: an effect has exclusive ownership while checked out. Every CUDA and
+// VFX call makes the retained CUDA context current on the calling thread.
+unsafe impl Send for Effect {}
+
+impl Effect {
+	fn new(context: &VideoContext) -> Result<Self, String> {
+		static API: OnceLock<Result<Api, String>> = OnceLock::new();
+		let api = API.get_or_init(Api::load).as_ref().map_err(Clone::clone)?;
+		let cuda = CudaContext::for_vulkan(context)?;
+		let interop = cuda.cuda.interop()?;
+		let mut effect = Self {
+			api,
+			cuda,
+			interop,
+			stream: ptr::null_mut(),
+			handle: ptr::null_mut(),
+			parameters: None,
+		};
+		let _current = effect.cuda.push().map_err(|error| error.to_string())?;
+		// SAFETY: the retained context is current, and every owned handle is
+		// stored before the next SDK call so a partial setup is destroyed.
+		unsafe {
+			effect
+				.cuda
+				.cuda
+				.check((effect.interop.create_stream)(&mut effect.stream, 0), "cuStreamCreate")?;
+			check(
+				(api.create)(c"TrueHDR".as_ptr(), &mut effect.handle),
+				"NvVFX_CreateEffect",
+			)?;
+			check(
+				(api.stream)(effect.handle, c"CudaStream".as_ptr(), effect.stream),
+				"NvVFX_SetCudaStream",
+			)?;
+			check((api.load)(effect.handle), "NvVFX_Load")?;
+		}
+		drop(_current);
+		Ok(effect)
+	}
+
+	pub(super) fn configure(&mut self, parameters: AutoHdrParameters) -> Result<(), String> {
+		if self.parameters == Some(parameters) {
+			return Ok(());
+		}
+		let _current = self.cuda.push().map_err(|error| error.to_string())?;
+		for (name, value) in [
+			(c"Luminance", parameters.peak_nits),
+			(c"Contrast", parameters.contrast_percent),
+			(c"Saturation", parameters.saturation_percent),
+		] {
+			// SAFETY: the exclusive effect is idle and the CUDA context current.
+			unsafe {
+				check(
+					(self.api.set_u32)(self.handle, name.as_ptr(), u32::from(value)),
+					name.to_str().unwrap(),
+				)?
+			};
+		}
+		self.parameters = Some(parameters);
+		Ok(())
+	}
+
+	/// # Safety
+	///
+	/// Both ranges have this extent and pitch and outlive all inference work.
+	pub(super) unsafe fn bind_images(
+		&self,
+		input: CUdeviceptr,
+		output: CUdeviceptr,
+		(width, height): (u32, u32),
+		pitch: i32,
+	) -> Result<Images, String> {
+		let mut images = Box::new([Image([0; 64]), Image([0; 64])]);
+		for (image, (name, pointer, format, component)) in images.iter_mut().zip([
+			(c"SrcImage0", input, 6, 1),    // NVCV_RGBA, NVCV_U8
+			(c"DstImage0", output, 13, 11), // NVCV_RGB10A2, NVCV_P32
+		]) {
+			// SAFETY: current context and image allocations are guaranteed by
+			// the caller. SetImage copies the descriptor without owning pixels.
+			unsafe {
+				check(
+					(self.api.init_image)(
+						image,
+						width,
+						height,
+						pitch,
+						pointer as *mut c_void,
+						format,
+						component,
+						0,
+						1,
+					),
+					"NvCVImage_Init",
+				)?;
+				check(
+					(self.api.set_image)(self.handle, name.as_ptr(), image),
+					"NvVFX_SetImage",
+				)?;
+			}
+		}
+		Ok(Images { _images: images })
+	}
+
+	/// # Safety
+	///
+	/// The descriptors and CUDA allocations live through the completion signal,
+	/// and the effect's context is current.
+	pub(super) unsafe fn run(&self) -> Result<(), String> {
+		// SAFETY: guaranteed by the caller.
+		unsafe { check((self.api.run)(self.handle, 1), "NvVFX_Run") }
+	}
+}
+
+impl Drop for Effect {
+	fn drop(&mut self) {
+		let Ok(_current) = self.cuda.push() else { return };
+		// SAFETY: effects are only dropped before frame submission or after
+		// completion. A failed in-flight conversion retires and retains its slot.
+		unsafe {
+			if !self.handle.is_null() {
+				(self.api.destroy)(self.handle);
+			}
+			if !self.stream.is_null() {
+				(self.interop.destroy_stream)(self.stream);
+			}
+		}
+	}
+}
+
+/// Load at most once per GPU and process. VFX 1.3.1 leaks three eventfds on
+/// every Load/Destroy cycle, even at idle. A lease is returned after normal
+/// epoch teardown. An abandoned slot leaves the GPU entry disabled.
+type Pool = HashMap<[u8; 16], Option<Box<Effect>>>;
+static EFFECTS: Mutex<Option<Pool>> = Mutex::new(None);
+
+pub(super) struct Lease {
+	uuid: [u8; 16],
+	pub(super) effect: Option<Box<Effect>>,
+}
+
+impl Lease {
+	pub(super) fn acquire(context: &VideoContext) -> Result<Self, String> {
+		let uuid = crate::gpu::device_uuid(context);
+		use std::collections::hash_map::Entry;
+		let cached = {
+			let mut effects = EFFECTS.lock().unwrap();
+			match effects.get_or_insert_with(HashMap::new).entry(uuid) {
+				Entry::Occupied(mut entry) => Some(entry.get_mut().take().ok_or("TrueHDR GPU is busy or retired")?),
+				Entry::Vacant(entry) => {
+					entry.insert(None);
+					None
+				},
+			}
+		};
+		let effect = match cached {
+			Some(effect) => effect,
+			None => Box::new(Effect::new(context)?),
+		};
+		Ok(Self {
+			uuid,
+			effect: Some(effect),
+		})
+	}
+}
+
+impl Drop for Lease {
+	fn drop(&mut self) {
+		if let Some(effect) = self.effect.take() {
+			EFFECTS
+				.lock()
+				.unwrap()
+				.as_mut()
+				.unwrap()
+				.insert(self.uuid, Some(effect));
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn true_hdr_requires_absolute_readable_library_and_login_environment() {
+		let readable = std::env::current_exe().unwrap();
+		assert_eq!(validate_library_path(readable.clone(), true), Ok(readable.clone()));
+		assert!(
+			validate_library_path(readable.clone(), false)
+				.unwrap_err()
+				.contains("HOME")
+		);
+		assert!(
+			validate_library_path(PathBuf::from("libVideoFX.so"), true)
+				.unwrap_err()
+				.contains("absolute")
+		);
+		assert!(
+			validate_library_path(readable.join("libVideoFX.so"), true)
+				.unwrap_err()
+				.contains("unreadable")
+		);
+	}
+}

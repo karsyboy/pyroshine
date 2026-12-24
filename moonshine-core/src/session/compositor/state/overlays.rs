@@ -27,7 +27,7 @@ use crate::session::compositor::frame::{
 };
 
 /// Only GLES composition reproduces the layer.
-struct NeedsGles;
+pub(super) struct NeedsGles;
 
 /// Pixels copied once per content change for the encoder's late composition,
 /// keyed by the surface they came from and its commit.
@@ -107,7 +107,7 @@ impl MoonshineCompositor {
 	/// where GLES composition would draw it. `None` when that is needed to
 	/// reproduce it (scaled, transformed, cropped, DMA-BUF or multi-surface
 	/// cursors). Callers have already excluded output scaling.
-	fn cursor_overlay(&mut self, presented: &CursorImageStatus) -> Option<FrameOverlay> {
+	pub(super) fn cursor_overlay(&mut self, presented: &CursorImageStatus) -> Option<FrameOverlay> {
 		if self.output.current_scale().fractional_scale() != 1.0 {
 			return None;
 		}
@@ -179,7 +179,7 @@ impl MoonshineCompositor {
 	/// nothing; `Err` when only GLES can reproduce it (scaled, transformed,
 	/// cropped, multi-surface, multi-plane or unsupported formats). A DMA-BUF
 	/// layer also returns the client buffer to hold until the encoder read it.
-	fn notification_overlay(&mut self) -> Result<Option<(FrameOverlay, Option<HeldBuffer>)>, NeedsGles> {
+	pub(super) fn notification_overlay(&mut self) -> Result<Option<(FrameOverlay, Option<HeldBuffer>)>, NeedsGles> {
 		let Some(window) = self.focus.notification.as_ref() else {
 			return Ok(None);
 		};
@@ -190,7 +190,7 @@ impl MoonshineCompositor {
 		if opacity == 0.0 || !self.space.elements().any(|w| w == window) {
 			return Ok(None);
 		}
-		if self.layer_output_scale(window).is_some() {
+		if self.output.current_scale().fractional_scale() != 1.0 || self.layer_output_scale(window).is_some() {
 			return Err(NeedsGles);
 		}
 		let output = self.space.output_geometry(&self.output).ok_or(NeedsGles)?;
@@ -205,7 +205,12 @@ impl MoonshineCompositor {
 			.color_management
 			.as_ref()
 			.is_some_and(|cm| cm.surface_color_space(&surface) != FrameColorSpace::Srgb);
-		if hdr || has_subsurface_content(&surface) {
+		if hdr
+			|| has_subsurface_content(&surface)
+			|| smithay::desktop::PopupManager::popups_for_surface(&surface)
+				.next()
+				.is_some()
+		{
 			return Err(NeedsGles);
 		}
 		let attached = with_renderer_surface_state(&surface, |state| {

@@ -51,6 +51,9 @@ pub struct CompositorConfig {
 	/// Whether to enable HDR mode in the compositor if the client supports it.
 	pub hdr: bool,
 
+	/// Auto HDR defaults for Game Mode applications.
+	pub auto_hdr: crate::session::auto_hdr::AutoHdrConfig,
+
 	/// Steam integration mode, equivalent to gamescope's `-e`: Steam names the
 	/// focused window, and only its windows are candidates while it has any.
 	pub steam_mode: bool,
@@ -80,6 +83,7 @@ impl Default for CompositorConfig {
 			capture_mode: CaptureMode::Auto,
 			vrr_capture: VrrCapture::Auto,
 			hdr: true,
+			auto_hdr: crate::session::auto_hdr::AutoHdrConfig::game_mode_defaults(),
 			steam_mode: true,
 			keyboard: KeyboardConfig::default(),
 			detached_frame_rate: 0,

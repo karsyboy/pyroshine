@@ -122,7 +122,7 @@ impl ManagementInterface {
 	) -> Result<(), ManagementError> {
 		authorize(connection, &header).await?;
 		self.management
-			.op_approve_pairing(client_id, request, pin, label, ACTOR)
+			.op_approve_pairing(client_id, request, pin, label, None, ACTOR)
 	}
 
 	async fn get_clients(

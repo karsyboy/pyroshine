@@ -517,6 +517,8 @@ pub struct ClientSettings {
 	/// The profile, by id, that the client used last, or if it used none yet the first of
 	/// [`Self::profile_choices`]. `None` is the Main profile, the account that runs Pyroshine.
 	pub profile: Option<String>,
+	/// Device-specific compatibility and HDR settings.
+	pub stream_profile: Option<ClientProfile>,
 	/// The profiles that the client is assigned to, by id or [`HOST_PROFILE`]. It is offered what
 	/// runs in them and nothing else. Empty: it is assigned to none, and has the Main profile.
 	/// Only [`NO_PROFILE`]: it has not even that.
@@ -541,6 +543,7 @@ struct ReadClientSettings {
 	night_mode: Option<bool>,
 	headphone_surround: Option<bool>,
 	profile: Option<String>,
+	stream_profile: Option<ClientProfile>,
 	profile_choices: Vec<String>,
 	desktop_mode: Option<bool>,
 	/// UPGRADE: from the nightlies of 0.27, remove in 0.28. The names under which they wrote a
@@ -560,6 +563,7 @@ impl From<ReadClientSettings> for ClientSettings {
 			night_mode: read.night_mode,
 			headphone_surround: read.headphone_surround,
 			profile: read.profile,
+			stream_profile: read.stream_profile,
 			profile_choices: read.profile_choices,
 			desktop_mode: read.desktop_mode.unwrap_or(true),
 		};
@@ -805,6 +809,8 @@ pub struct SharedGame {
 	pub title: String,
 	/// The space it uses, once, for all profiles.
 	pub size_bytes: Option<u64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub profile: Option<ClientProfile>,
 }
 
 /// How long the profiles were played, from the session history, sent by `GET profiles/played`.
@@ -858,7 +864,7 @@ pub const NO_PROFILE: &str = "@none";
 
 impl ClientSettings {
 	/// The names of the fields.
-	pub const NAMES: [&str; 8] = [
+	pub const NAMES: [&str; 9] = [
 		"max_bitrate_kbps",
 		"adaptive_bitrate",
 		"frame_limit",
@@ -867,6 +873,7 @@ impl ClientSettings {
 		"profile",
 		"profile_choices",
 		"desktop_mode",
+		"profile",
 	];
 
 	/// Whether the client has the Main profile: it is assigned to it, or to none.
@@ -926,6 +933,173 @@ pub enum ClientFrameLimit {
 	Fps(u32),
 }
 
+/// Per-certificate overrides of Auto HDR rendering parameters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoHdrTuning {
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub peak_nits: Option<u16>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub sdr_white_nits: Option<u16>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub middle_gray_nits: Option<u16>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub intensity_percent: Option<u16>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub contrast_percent: Option<u16>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub saturation_percent: Option<u16>,
+}
+
+/// Operator preferences for the next native Game Mode authorization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientProfile {
+	/// The kind of hardware selected by the operator.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub device: Option<ClientDevice>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub auto_hdr_tuning: Option<AutoHdrTuning>,
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub auto_hdr_veto: bool,
+	pub family: ClientFamilyPreference,
+	pub compatibility: ClientCompatibility,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub luminance: Option<DisplayLuminance>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientDevice {
+	Pc,
+	Smartphone,
+	Tablet,
+	Console,
+	Tv,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientFamilyPreference {
+	#[default]
+	Auto,
+	MacEnhanced,
+	QtVPlus,
+	MoonlightApple,
+	VoidLink,
+	Nightjar,
+}
+
+impl ClientProfile {
+	/// Resolve the operator's compatibility choice for the selected family.
+	pub fn effective_compatibility(self) -> ClientCompatibility {
+		match (self.compatibility, self.family) {
+			(
+				ClientCompatibility::Auto,
+				ClientFamilyPreference::MacEnhanced
+				| ClientFamilyPreference::QtVPlus
+				| ClientFamilyPreference::VoidLink,
+			) => ClientCompatibility::Foundation,
+			(compatibility, _) => compatibility,
+		}
+	}
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientCompatibility {
+	#[default]
+	Auto,
+	Standard,
+	Foundation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientFamilySource {
+	Manual,
+	Detected,
+	Unknown,
+	Conflicting,
+}
+
+/// Validated display limits in cd/m², distinct from the content's light levels.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "DisplayLuminanceValues", into = "DisplayLuminanceValues")]
+pub struct DisplayLuminance(DisplayLuminanceValues);
+
+// Validation excludes NaN and infinity.
+impl Eq for DisplayLuminance {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisplayLuminanceValues {
+	pub min_nits: f64,
+	pub max_nits: f64,
+	pub max_average_nits: f64,
+}
+
+impl TryFrom<DisplayLuminanceValues> for DisplayLuminance {
+	type Error = &'static str;
+
+	fn try_from(values: DisplayLuminanceValues) -> Result<Self, Self::Error> {
+		if !(0.0..=100.0).contains(&values.min_nits) {
+			return Err("min_nits");
+		}
+		if !(1.0..=10_000.0).contains(&values.max_nits) {
+			return Err("max_nits");
+		}
+		if !(1.0..=values.max_nits).contains(&values.max_average_nits) || values.min_nits > values.max_average_nits {
+			return Err("max_average_nits");
+		}
+		Ok(Self(values))
+	}
+}
+
+impl From<DisplayLuminance> for DisplayLuminanceValues {
+	fn from(luminance: DisplayLuminance) -> Self {
+		luminance.0
+	}
+}
+
+impl DisplayLuminance {
+	/// The virtual output's existing PQ luminance range.
+	pub const HOST_REFERENCE: Self = Self(DisplayLuminanceValues {
+		min_nits: 0.0,
+		max_nits: 10_000.0,
+		max_average_nits: 10_000.0,
+	});
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LuminanceSource {
+	Manual,
+	Client,
+	Host,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedLuminance {
+	pub source: LuminanceSource,
+	pub limits: DisplayLuminance,
+}
+
+/// Policy snapshot for the current authorization. An unresolved family is absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveClientProfile {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub auto_hdr_tuning: Option<AutoHdrTuning>,
+	#[serde(default)]
+	pub auto_hdr_veto: bool,
+	pub family: Option<ClientFamilyPreference>,
+	pub family_source: ClientFamilySource,
+	pub compatibility: ClientCompatibility,
+	/// Display limits selected at authorization. PQ uses these on the virtual output.
+	#[serde(default)]
+	pub luminance: Option<ResolvedLuminance>,
+}
+
 /// One trusted client certificate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedClient {
@@ -942,6 +1116,8 @@ pub struct PairedClient {
 	pub last_address: Option<String>,
 	pub permissions: ClientPermissions,
 	pub settings: ClientSettings,
+	#[serde(default)]
+	pub authorized_profile: Option<EffectiveClientProfile>,
 }
 
 /// The configuration file as the daemon reads it.
@@ -1396,8 +1572,11 @@ pub struct FieldSpec {
 	pub kind: FieldKind,
 	/// Heading within the section, shared by neighbouring settings.
 	pub heading: Option<String>,
-	/// The setting has an effect while any of these holds; always when empty.
+	/// The conditions under which the setting has an effect.
 	pub applies_when: Vec<AppliesWhen>,
+	/// Require every condition to hold. The default is to require any one.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub applies_when_all: bool,
 	/// Rarely needed or diagnostic; shown under "advanced".
 	pub advanced: bool,
 	/// Changing it can break streaming or weaken security if misused.

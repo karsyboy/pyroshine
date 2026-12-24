@@ -1521,9 +1521,9 @@ fn a_changed_sdr_matrix_requires_a_new_stream_epoch() {
 }
 
 #[test]
-fn only_display_properties_change_the_compositor_output_mode() {
+fn compositor_output_mode_tracks_display_and_auto_hdr_inputs() {
 	let active = valid_context();
-	let media_only = [
+	let diagnostics_formats = [
 		VideoStreamContext {
 			format: NegotiatedVideoFormat::sdr(
 				VideoCodec::PyroWave,
@@ -1537,6 +1537,35 @@ fn only_display_properties_change_the_compositor_output_mode() {
 			format: NegotiatedVideoFormat::sdr(VideoCodec::Av1, ChromaFormat::Yuv420, BitDepth::Ten, ColorRange::Full),
 			..active.clone()
 		},
+	];
+	let base = active.output_mode(CapturePacing::Fixed);
+	for requested in diagnostics_formats {
+		assert!(!active.changed_fields(&requested).is_empty());
+		let mode = requested.output_mode(CapturePacing::Fixed);
+		assert_eq!(
+			mode.auto_hdr_output,
+			Some((requested.format, requested.auto_hdr_permission))
+		);
+		assert_ne!(mode.auto_hdr_output, base.auto_hdr_output);
+		assert_eq!(
+			crate::session::capture::OutputMode {
+				auto_hdr_output: base.auto_hdr_output,
+				..mode
+			},
+			base
+		);
+	}
+	let veto = VideoStreamContext {
+		auto_hdr_permission: crate::session::auto_hdr::ClientPermission::Veto,
+		..active.clone()
+	};
+	assert_eq!(active.changed_fields(&veto), vec!["Auto HDR permission"]);
+	assert_ne!(
+		veto.output_mode(CapturePacing::Fixed).auto_hdr_output,
+		base.auto_hdr_output
+	);
+
+	let media_only = [
 		VideoStreamContext {
 			bitrate: 150_000_000,
 			..active.clone()

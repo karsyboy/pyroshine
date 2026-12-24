@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use moonshine_management::dto::{ClientPermissions, PairingOutcome};
+use moonshine_management::dto::{ClientDevice, ClientFamilyPreference, ClientPermissions, PairingOutcome};
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
@@ -240,7 +240,7 @@ async fn failed_attempts_run_out_and_do_not_cost_a_link() {
 		let (status, _) = answered(&host, Device([attempt; 32]), "0000", "1234").await.1;
 		assert_eq!(status, 200, "{attempt}");
 	}
-	let link = host.client_manager.invite().unwrap();
+	let link = host.client_manager.invite(None).unwrap();
 	let salt = [7; 16];
 	let start_with_link = |device: Device| {
 		let exchange = Exchange::new(&link.pin, device.0, host_certificate(&host));
@@ -268,7 +268,7 @@ async fn failed_attempts_run_out_and_do_not_cost_a_link() {
 
 	// Another server, whose link still works: the PIN is in it.
 	let host = fixture(true, WebLimits::default());
-	let link = host.client_manager.invite().unwrap();
+	let link = host.client_manager.invite(Some(ClientDevice::Tv)).unwrap();
 	let exchange = Exchange::new(&link.pin, TV.0, host_certificate(&host));
 	let mut body = start_body(&exchange);
 	body["salt_hex"] = hex::encode(salt).into();
@@ -280,6 +280,9 @@ async fn failed_attempts_run_out_and_do_not_cost_a_link() {
 	let right = proof(exchange, &answer).unwrap();
 	assert_eq!(finish(&host, TV, &answer, &right).await.0, 200);
 	assert!(paired(&host, TV));
+	let profile = host.client_manager.settings(&TV.fingerprint()).stream_profile.unwrap();
+	assert_eq!(profile.device, Some(ClientDevice::Tv));
+	assert_eq!(profile.family, ClientFamilyPreference::Nightjar);
 	assert_eq!(send(&host, ATTACKER, "start", &body).await.unwrap().0, 403, "used");
 }
 
