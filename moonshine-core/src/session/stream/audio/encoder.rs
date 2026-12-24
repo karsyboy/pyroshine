@@ -847,6 +847,15 @@ mod tests {
 		let (auth_tx, auth_rx) = tokio::sync::watch::channel(auth);
 		let target = DirectAudioTarget::from_tokio(&server, auth_rx).unwrap();
 
+		// Nothing is overdue before the stream starts, and then only until the
+		// client's connection comes.
+		target.publish(false, false, AuthorizationGeneration::new(1), None);
+		assert_eq!(target.unconnected().time(), None);
+		target.publish(true, false, AuthorizationGeneration::new(1), None);
+		let waiting = target.unconnected().time().unwrap();
+		target.publish(true, false, AuthorizationGeneration::new(1), None);
+		assert!(target.unconnected().time().unwrap() >= waiting, "the wait goes on");
+
 		// Before publish, datagrams are dropped without waking the channel.
 		assert_eq!(
 			target.try_send(AuthorizationGeneration::new(1), b"early"),
@@ -864,6 +873,7 @@ mod tests {
 			target.try_send(AuthorizationGeneration::new(1), b"direct-audio"),
 			DirectSendOutcome::Sent
 		);
+		assert_eq!(target.unconnected().time(), None);
 		let mut buf = [0u8; 32];
 		let (len, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
 			.await

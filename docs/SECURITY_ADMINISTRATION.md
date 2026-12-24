@@ -71,7 +71,8 @@ that fingerprint against current trust before serving protected requests,
 including HTTPS discovery and pairing confirmation. The HTTP `uniqueid`
 parameter does not establish a client's identity.
 
-Use GameStream HTTP for discovery and the initial PIN or pairing-link exchange.
+Moonlight uses GameStream HTTP for discovery and the initial PIN or pairing-link exchange;
+Nightjar pairs [over HTTPS](#how-the-pin-is-checked).
 The signed pairing secret registers the client certificate before Moonlight
 confirms pairing over HTTPS. A client with an unknown or revoked certificate
 can complete TLS with its own key, but protected requests are refused. TLS
@@ -121,7 +122,7 @@ secrets or private keys. It is not reachable over the network.
 
 ## Pending transactions
 
-The server admits at most 32 pending pairings. Client IDs are limited to 256
+The server admits at most 32 pending pairings, of both kinds. Client IDs are limited to 256
 bytes and certificates to 16 KiB. Approval has five minutes; the complete
 transaction expires one minute later, including requests abandoned after PIN
 submission. A single sweep task removes expired transactions within another
@@ -137,6 +138,27 @@ desktop notifications are coalesced to at most one per 30 seconds, with at most
 one notification worker, and do not wait for a click. They and the service log
 name where to approve; no link approves anything by itself. Global shutdown
 clears pending requests. New approval is required after restart.
+
+## How the PIN is checked
+
+Moonlight and Nightjar ask for the same PIN, but use it differently:
+
+- **Moonlight** encrypts its handshake over HTTP with a key made from the PIN. Somebody who
+  controls the network while you pair can try all 10,000 PINs against it.
+- **Nightjar** runs a SPAKE2 exchange over HTTPS (`PairingPakeVersion` 1). Each run lets the
+  other side test a single PIN, and the result depends on both TLS certificates: somebody in
+  between, with certificates of its own, fails even with the right PIN. Pairing links use it
+  too.
+
+Limits of the SPAKE2 exchange: five answers within five minutes that no right proof followed
+stop it for every client until the oldest is five minutes old. The host counts an answer
+before the client can test the PIN. Nobody is asked for a PIN and no pairing link is used up
+meanwhile. The client has a minute for its proof, which works once and only over a connection
+with the certificate that started. Proofs are compared in constant time, and neither PINs nor
+keys are logged.
+
+Someone who can change the unencrypted `/serverinfo` can hide the field, and Nightjar then pairs
+as Moonlight does. Pair on a network that you trust.
 
 ## Durable trust and migration
 
@@ -187,7 +209,7 @@ new client shows is its own choice, so compare the address.
 ## Client permissions
 
 Every paired client may do everything except turn the PC off, approve other
-clients, run PC commands and use the clipboard until the operator changes it, in the web interface under **Clients → Permissions**. A change is saved at once and
+clients, run PC commands, use the clipboard and transfer files until the operator changes it, in the web interface under **Clients → Permissions**. A change is saved at once and
 applies to a running stream: input the client still holds is released.
 
 | Permission | Name in `state.toml` | Without it |
@@ -203,6 +225,8 @@ applies to a running stream: input the client still holds is released.
 | Run PC commands | `commands` (off by default) | It neither sees nor runs the [configured commands](TIPS.md#run-commands-on-the-pc-from-a-device). |
 | Clipboard | `clipboard` (off by default) | It neither reads nor sets the [clipboard of a Game Mode session](TIPS.md#copy-and-paste-between-a-device-and-a-game). |
 | USB devices | `usb` (off by default) | It cannot attach USB devices, and those it attached are unplugged. Even when allowed, this needs [`[usb]`](CONFIGURATION.md#usb). |
+| Send files to this PC | `upload_files` (off by default) | It puts no file into the [transfer folder or a shared folder](#file-transfer). |
+| Take files from this PC | `download_files` (off by default) | It sees neither the transfer folder nor the shared folders. |
 
 A session belongs to the certificate that launched or last resumed it, whatever
 address the client uses. A session started in the web interface belongs to no
@@ -219,6 +243,31 @@ A [settings backup](MANAGEMENT.md#back-up-and-restore-the-settings) holds these 
 but no certificate, key or administrator password. Restoring one needs a signed-in
 administrator and never pairs a client: entries for clients that are not paired here are
 ignored. It can set commands that Pyroshine runs, like any configuration change.
+
+## File transfer
+
+[File transfer](TIPS.md#send-files-between-this-pc-and-a-device) is off until the operator turns
+it on, and then needs a permission for each direction that a new client does not have.
+
+- **No path leaves its folder.** The kernel resolves each path from the open folder (`openat2`
+  with `RESOLVE_BENEATH` and `RESOLVE_NO_SYMLINKS`), so `..`, absolute paths, links and
+  directories that are swapped meanwhile lead nowhere. This needs Linux 5.6 or newer; without it
+  every transfer is refused.
+- **Names that start with a dot do not exist** for clients, for reading and writing. A shared
+  home folder then does not give away `~/.ssh` or Pyroshine's own key. `/` and Pyroshine's own
+  folders cannot be shared.
+- **Only plain files are served**, never links, pipes or devices.
+- **Nothing is replaced.** An upload arrives in a hidden file and gets its name once all of it
+  came. A name that is taken gets a number. New files have mode 0600.
+- **Limits.** A client sends one file at a time, four clients at once; eight downloads run at
+  once. An upload states its size, which may be at most `max_file_mib`, and has to leave 512 MiB
+  of the disk free. A transfer that stands still for a minute ends.
+- **A change counts at once.** Transfers check the permission every second and end when it, or
+  the client's trust, is gone.
+- **`devices` of a shared folder are certificate fingerprints**, not names, because a new client
+  chooses its own name.
+
+The log says that a file was sent or taken and its size, but its name only at debug level.
 
 ## Revoke a client
 

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio_enet::{Host, HostConfig};
 
+pub(crate) use self::input::InputTrouble;
 use self::input::gamepad::GamepadInfo;
 pub use self::input::gamepad::{GamepadConfig, GamepadEmulation, MotionProfile, PlayStationFallback, XboxFallback};
 pub use self::input::touchpad::{GamepadOverride, TouchpadConfig, TouchpadGesture, TouchpadMode, TouchpadToggle};
@@ -52,7 +53,9 @@ pub(crate) mod text_field;
 
 pub(in crate::session::stream) use self::cipher::ControlCipher;
 use self::connection::{ClientMedia, run_control_loop};
-pub(crate) use self::launch_curtain::LaunchProgress;
+pub(crate) use self::launch_curtain::{LaunchProgress, SharedCurtain, ShownCurtain};
+#[cfg(test)]
+pub(crate) use self::launch_curtain::{Phase as CurtainPhase, Prompt as CurtainPrompt};
 pub use self::pc_commands::PcCommand;
 pub(crate) use self::pc_commands::validate as validate_pc_commands;
 pub(in crate::session::stream) use self::protocol::ControlParseError;
@@ -169,6 +172,11 @@ impl ControlStream {
 			commands: config.commands,
 			device_tag,
 		})
+	}
+
+	/// What goes wrong with the client's input, while the stream runs.
+	pub(crate) fn input_trouble(&self) -> Arc<InputTrouble> {
+		self.input_handler.trouble()
 	}
 
 	pub fn start(

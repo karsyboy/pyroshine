@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use moonshine_management::dto::ClientPermissions;
 use serde_json::{Value, json};
 
-use super::security_tests::{Fixture, caller, exchange, fixture, session_context};
+use super::security_tests::{Fixture, caller, exchange, fixture, raw_exchange, session_context};
 use super::{Caller, WebLimits};
 use crate::app_scanner::{Library, app_uuid, legacy_id};
 use crate::power::tests::FakeLogind;
@@ -41,7 +41,8 @@ impl Fixture {
 			..caller(PEER.parse::<SocketAddr>().unwrap(), None, true)
 		};
 		let request = format!(
-			"{method} /api/native/v1/{route}?uniqueid=1&uuid=2 HTTP/1.1\r\nHost: pc\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+			"{method} /api/native/v1/{route}{}uniqueid=1&uuid=2 HTTP/1.1\r\nHost: pc\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+			if route.contains('?') { "&" } else { "?" },
 			body.len()
 		);
 		let response = exchange(&self.server, caller, request).await;
@@ -51,6 +52,12 @@ impl Fixture {
 			head: head.to_ascii_lowercase(),
 			body: serde_json::from_str(body).unwrap_or(Value::Null),
 		}
+	}
+
+	/// A GET with a query of its own.
+	async fn native_query(&self, client: &str, route: &str, query: &str, headers: &str) -> Answer {
+		self.native(Some(client), "GET", &format!("{route}?{query}&x=1"), headers, "")
+			.await
 	}
 
 	pub(super) async fn get(&self, client: &str, route: &str) -> Value {
@@ -114,7 +121,7 @@ async fn only_paired_clients_are_served() {
 			);
 		}
 	}
-	let answer = host.native(Some("owner"), "GET", "wake", "", "").await;
+	let answer = host.native(Some("owner"), "GET", "dvr", "", "").await;
 	assert_eq!(
 		(answer.status, &answer.body["error"]["code"]),
 		(404, &json!("not_found"))
@@ -137,11 +144,69 @@ async fn capabilities_name_this_host_and_the_clients_permissions() {
 	assert_eq!(capabilities["host"]["unique_id"], host.server.unique_id.as_str());
 	let all = json!({
 		"list": true, "view": true, "launch": true, "host_control": true, "restart_shutdown": false, "sleep": false,
-		"pairing_approve": false, "usb": false
+		"pairing_approve": false, "usb": false, "file_upload": false, "file_download": false, "shared_folders": false,
 	});
 	assert_eq!(capabilities["permissions"], all);
 	let restricted = host.get("restricted", "capabilities").await;
 	assert_eq!(restricted["permissions"]["host_control"], false);
+}
+
+#[tokio::test]
+async fn a_client_learns_how_to_wake_this_pc_and_how_it_gets_here() {
+	let host = host().await;
+	let features = host.get("owner", "capabilities").await["features"].clone();
+	assert!(features.as_array().unwrap().contains(&json!("wake")));
+	let wake = host.get("owner", "wake").await;
+	assert!(
+		wake["targets"].is_array() && wake["system"]["sleep"].is_string(),
+		"{wake}"
+	);
+	assert_eq!(host.native(Some("stranger"), "GET", "wake", "", "").await.status, 403);
+
+	let send = async |client: Option<&str>, path: &str| {
+		let caller = Caller {
+			fingerprint: client.map(str::to_owned),
+			..caller(PEER.parse::<SocketAddr>().unwrap(), None, true)
+		};
+		let request = format!("GET {path} HTTP/1.1\r\nHost: pc\r\nConnection: close\r\n\r\n");
+		exchange(&host.server, caller, request).await
+	};
+	let path = "/api/network-path?uniqueid=1";
+	let answer = send(Some("owner"), path).await;
+	assert!(answer.ends_with(r#"{"kind":"unknown","version":1}"#), "{answer}");
+	assert!(send(Some("stranger"), path).await.starts_with("HTTP/1.1 401"));
+	assert!(send(None, path).await.starts_with("HTTP/1.1 401"));
+	let info = send(Some("owner"), "/serverinfo").await;
+	assert!(info.contains("<NetworkPathVersion>1</NetworkPathVersion>"));
+}
+
+#[tokio::test]
+async fn a_paired_client_measures_its_link_while_nobody_streams() {
+	let host = host().await;
+	let send = async |client: Option<&str>, https: bool, query: &str| {
+		let caller = Caller {
+			fingerprint: client.map(str::to_owned),
+			..caller(PEER.parse::<SocketAddr>().unwrap(), None, https)
+		};
+		let request = format!("GET /bandwidth-probe{query} HTTP/1.1\r\nHost: pc\r\nConnection: close\r\n\r\n");
+		raw_exchange(&host.server, caller, request).await
+	};
+	let status = |answer: &[u8]| String::from_utf8_lossy(&answer[9..12]).parse::<u16>().unwrap();
+	assert_eq!(status(&send(None, true, "").await), 401);
+	assert_eq!(status(&send(Some("stranger"), true, "").await), 401);
+	assert_eq!(status(&send(Some("owner"), false, "").await), 404, "not over HTTP");
+	assert_eq!(status(&send(Some("owner"), true, "?bytes=many").await), 400);
+	let answer = send(Some("owner"), true, "?bytes=100000&uniqueid=1").await;
+	assert_eq!(status(&answer), 200);
+	let head = String::from_utf8_lossy(&answer[..200]).to_ascii_lowercase();
+	assert!(head.contains("content-type: application/octet-stream") && !head.contains("content-length"));
+	assert!((100_000..101_000).contains(&answer.len()), "{}", answer.len());
+
+	let permit = host.server.link_probe_slots.clone().acquire_owned().await.unwrap();
+	assert_eq!(status(&send(Some("owner"), true, "").await), 429);
+	drop(permit);
+	let info = send(Some("owner"), true, "").await;
+	assert_eq!(status(&info), 200);
 }
 
 #[tokio::test]
@@ -271,6 +336,134 @@ async fn a_session_is_shown_and_ended_as_the_client_is_allowed() {
 		200,
 		"repeating it is safe"
 	);
+}
+
+#[tokio::test]
+async fn the_launch_curtain_is_offered_when_it_is_on_and_lifted_by_its_player() {
+	let mut host = host().await;
+	let offered = async |host: &Fixture| {
+		let features = host.get("owner", "capabilities").await["features"].clone();
+		features.as_array().unwrap().contains(&json!("session.launch_curtain"))
+	};
+	assert!(!offered(&host).await);
+	host.server.offers.launch_curtain = true;
+	assert!(offered(&host).await);
+	let dismiss = "session/curtain/dismiss";
+	assert_eq!(host.get("owner", "session/curtain").await["active"], false);
+	let refused = host.post("owner", dismiss).await;
+	assert_eq!(
+		(refused.status, &refused.body["error"]["code"]),
+		(409, &json!("no_session"))
+	);
+
+	let mut context = session_context(PEER.parse::<SocketAddr>().unwrap().ip());
+	context.client_identity = Some("owner".into());
+	context.options.launch_curtain = true;
+	let _foreground = host.server.session_manager.reporting_session_for_test(context).await;
+	let starting = host.get("owner", "session/curtain").await;
+	assert_eq!(
+		(&starting["active"], &starting["phase"]),
+		(&json!(true), &json!("starting_app"))
+	);
+	let refused = host.post("restricted", dismiss).await;
+	assert_eq!(
+		(refused.status, &refused.body["error"]["code"]),
+		(409, &json!("not_session_owner"))
+	);
+	assert_eq!(host.native(None, "POST", dismiss, "", "{}").await.status, 403);
+	let answer = host.native(Some("owner"), "POST", dismiss, "", "{\"all\":true}").await;
+	assert_eq!(answer.status, 400);
+	assert_eq!(host.post("owner", dismiss).await.status, 200);
+}
+
+#[tokio::test]
+async fn devices_keep_their_stream_profiles_on_this_pc() {
+	let mut host = host().await;
+	let directory = tempfile::tempdir().unwrap();
+	let cover = directory.path().join("cover.png");
+	image::RgbImage::new(60, 80).save(&cover).unwrap();
+	host.server.library = Library::fixed(&[ApplicationConfig {
+		title: "Portal 2".into(),
+		boxart: Some(cover),
+		..toml::from_str("title = ''\ncommand = ['steam']\nstream_max_fps = 60").unwrap()
+	}]);
+	let portal = legacy_id("Portal 2");
+	let snapshot = async |client: &str, query: &str| host.get(client, &format!("hub/snapshot{query}")).await;
+	let first = snapshot("owner", "").await;
+	assert_eq!(
+		(&first["profiles"], &first["snapshot_revision"]),
+		(&json!([]), &json!(0))
+	);
+	assert_eq!(first["host_unique_id"], host.server.unique_id.as_str());
+	assert_eq!(
+		first["host_overrides_summary"],
+		json!([{ "app_id": portal, "source": "app", "locked_keys": ["fps"] }])
+	);
+	let device = first["caller_device_uuid"].as_str().unwrap().to_owned();
+	assert!(device != "owner" && device.len() == 32, "{device}");
+
+	// The digest is that of the cover it serves.
+	let entry = &first["covers"][0];
+	let etag = format!("etag: \"{}\"", entry["etag"].as_str().unwrap());
+	assert_eq!(
+		(&entry["app_id"], &entry["mime"]),
+		(&json!(portal), &json!("image/png"))
+	);
+	let known = format!("If-None-Match: \"{}\"\r\n", entry["etag"].as_str().unwrap());
+	let unchanged = host
+		.native(Some("owner"), "GET", &format!("hub/covers/{portal}"), &known, "")
+		.await;
+	assert!(unchanged.status == 304 && unchanged.head.contains(&etag));
+	assert_eq!(
+		host.native(Some("owner"), "GET", "hub/covers/7", "", "").await.status,
+		404
+	);
+
+	let change = async |client: Option<&str>, method: &str, base: &str, body: &Value| {
+		let headers = match base {
+			"" => String::new(),
+			base => format!("If-Match: {base}\r\n"),
+		};
+		let body = if body.is_null() {
+			String::new()
+		} else {
+			body.to_string()
+		};
+		host.native(client, method, "hub/profiles/couch", &headers, &body).await
+	};
+	let couch = json!({ "scope": "device", "name": "Couch", "stream": { "fps": 90 } });
+	assert_eq!(change(None, "PUT", "0", &couch).await.status, 403);
+	assert_eq!(change(Some("stranger"), "PUT", "0", &couch).await.status, 403);
+	assert_eq!(change(Some("owner"), "PUT", "", &couch).await.status, 428);
+	let saved = change(Some("owner"), "PUT", "\"0\"", &couch).await;
+	assert_eq!((saved.status, &saved.body["revision"]), (200, &json!(1)));
+	assert_eq!(saved.body["owner_device_uuid"], device.as_str());
+	let conflict = change(Some("owner"), "PUT", "\"0\"", &couch).await;
+	assert_eq!(
+		(conflict.status, &conflict.body["error"]["code"]),
+		(409, &json!("revision_conflict"))
+	);
+	assert!(conflict.head.contains("x-hub-current-revision: 1"), "{}", conflict.head);
+	let large = json!({ "scope": "device", "name": "Couch", "stream": { "x": "y".repeat(70_000) } });
+	assert_eq!(change(Some("owner"), "PUT", "\"1\"", &large).await.status, 413);
+	assert_eq!(
+		change(Some("trusted"), "DELETE", "\"1\"", &Value::Null).await.status,
+		403
+	);
+
+	// Another device finds it only if it may use the others' sessions.
+	assert_eq!(snapshot("owner", "").await["profiles"][0]["name"], "Couch");
+	let count = async |client: &str, query: &str| {
+		// `native` ends each path with its own query.
+		let headers = "";
+		let answer = host.native_query(client, "hub/snapshot", query, headers).await;
+		answer.body["profiles"].as_array().unwrap().len()
+	};
+	assert_eq!(count("trusted", "").await, 0);
+	assert_eq!(count("trusted", "all_devices=1").await, 1);
+	assert_eq!(count("restricted", "all_devices=1").await, 0);
+	let deleted = change(Some("owner"), "DELETE", "\"1\"", &Value::Null).await;
+	assert_eq!(deleted.body, json!({ "deleted": true, "snapshot_revision": 2 }));
 }
 
 /// Whether `logind` was asked for something within the time an accepted request

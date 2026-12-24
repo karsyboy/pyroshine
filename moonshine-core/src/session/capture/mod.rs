@@ -108,6 +108,9 @@ impl CapturePacing {
 /// belong to the video pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OutputMode {
+	/// The size of the client's picture, to which the output is enlarged when the
+	/// application's screen is limited.
+	pub picture: (u32, u32),
 	pub width: u32,
 	pub height: u32,
 	pub refresh_rate: u32,

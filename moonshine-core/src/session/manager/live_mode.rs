@@ -85,11 +85,12 @@ impl<B: SessionBackend> SessionCore<B> {
 				tracing::debug!("PyroWave keeps its mode during a stream");
 				return Ok(false);
 			}
-			if (video.width, video.height, video.fps) == (request.width, request.height, request.fps) {
+			let fps = video.limits.fps(request.fps);
+			if (video.width, video.height, video.fps) == (request.width, request.height, fps) {
 				return Ok(false);
 			}
 			let mut video = video.clone();
-			(video.width, video.height, video.fps) = (request.width, request.height, request.fps);
+			(video.width, video.height, video.fps) = (request.width, request.height, fps);
 			video.validate().map_err(SessionError::InvalidStream)?;
 			let audio = audio.clone();
 			let ticket = guard.begin_transition(TransitionKind::ChangeMode)?;

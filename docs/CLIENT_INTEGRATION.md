@@ -178,10 +178,28 @@ document, with these choices of its own:
 ## Settings the operator makes for one client
 
 The operator can limit a paired client's bitrate, adapt it to the network, limit the frame rate
-of the games it starts, and choose how it starts to listen ([manage
-clients](MANAGEMENT.md#manage-clients)). A client needs nothing for this: `/serverinfo` and
+of the games it starts, choose how it starts to listen, and give it a Steam account of its own
+([manage clients](MANAGEMENT.md#manage-clients)). A client needs nothing for this: `/serverinfo` and
 DESCRIBE already answer with its own values. What it asks for in a launch or resume request comes
 first, except above its highest bitrate, which also bounds `GET /bitrate`.
+
+A `/resume` of a game that runs with another Steam account than the client's own setting asks for
+carries `<clientWarning>steam_account_kept</clientWarning>` and `<clientWarningMessage>`, which
+Nightjar shows once the stream runs.
+
+## Limits of one application
+
+The operator can also [limit the stream of an application](TIPS.md#limit-the-stream-of-one-application).
+Pyroshine applies the limits to the launch, the ANNOUNCE, `/bitrate` and a change of the frame
+rate during the stream, and clients need nothing for it:
+
+- **Bitrate and frame rate** are lowered as if the client had asked for less.
+- **Size.** The stream keeps the size of the ANNOUNCE, because clients set their decoders up for
+  it. Only the application's screen is smaller, and the encoder enlarges it.
+- **HDR.** H.264, HEVC and AV1 become 10-bit SDR, so the decoder's profile stays. PyroWave
+  keeps its HDR10 format and carries SDR content, with HDR mode off for clients that follow it.
+
+A reconnect is compared after the limits, so a client that asks for the same gets a fast resume.
 
 ## Sound on the PC too
 
@@ -365,6 +383,17 @@ During a stream, a paired client's `/serverinfo` reports the encoder rates as
 `<RustHostInitialEncoderBitrateKbps>` (negotiated), Rubylight's names, which
 Nightjar's automatic bitrate starts from.
 
+## The first bitrate
+
+`GET /bandwidth-probe?bytes=<n>` (HTTPS, paired client certificate) answers with that many random
+bytes, 4 MiB without `bytes` and at most 64 MiB. Nightjar times it to choose the bitrate it starts
+with, except for PyroWave, which has [its own](PYROWAVE.md#bitrate-and-bandwidth).
+`BandwidthProbeVersion` 1 in `/serverinfo` offers it.
+
+The host stops after three seconds. The body is chunked, so what arrived until then is a
+measurement too. It answers 409 while somebody streams and 429 while two others measure; the
+client then starts as if there were no probe.
+
 ## Vibepollo extensions
 
 Clients built for Vibepollo, such as Nightjar, enable a group of features when
@@ -471,12 +500,18 @@ still gets the pointer's state.
 | `POST session/end` | "The game keeps running": the same in Game Mode, whose game lives in the session. In Desktop Mode it ends the session, and the desktop's applications go on. |
 | `POST session/close-game` | Ends the session and its game, like `/cancel` |
 | `GET` or `POST session/suspend`, `POST session/resume` | [Pauses](#pausing-the-game) the game. Nightjar on Android uses only these. |
+| `GET session/curtain`, `POST session/curtain/dismiss` | How far the application's start is, and [lifts the screen](#launch-curtain) that hides it |
 | `GET stream/doctor`, `POST stream/doctor/apply` | [Why frames are late](#stream-doctor), and a remedy to try |
+| `GET wake` | The [network adapters](#waking-the-pc-and-the-way-to-it) that can wake the PC |
+| `GET hub/snapshot`, `PUT` or `DELETE hub/profiles/<id>`, `GET hub/covers/<app_id>` | [Hub Sync](#hub-sync) |
+| `GET` or `POST files`, `GET files/content`, `GET folders`, `folders/<id>/entries`, `GET` or `PUT folders/<id>/content` | [Files](#files) |
 | `GET pairing/requests`, `POST pairing/approve`, `pairing/deny` | [Lets another device in](#pairing) |
 | `GET power`, `POST power/restart`, `power/shutdown`, `power/hibernate` | [Turns the PC off](#turning-the-pc-off) |
 
 Features: `library`, `session`, `session.close_game`, `session.continue_here`,
-`session.quick_suspend`, `stream.doctor_v2`, `clipboard.image`, and
+`session.quick_suspend`, `stream.doctor_v2`, `clipboard.image`, `wake`, `hub.sync`,
+`session.launch_curtain` with `[stream].launch_curtain`, `files.upload` and `files.download` with
+`[files].transfer`, `folders` with a shared folder, and
 `power.restart`, `power.shutdown` and `power.hibernate` when logind allows them, and
 `pairing.approve` while pairing is on, and `usb` while the host takes USB devices.
 `host_control` stands for the permission to use other devices' sessions.
@@ -493,9 +528,10 @@ These rules follow from how Nightjar reads the answers:
   For a game of `other_device`, Nightjar offers neither Resume nor Quit. A client
   that may not is told `other_device`, without the game.
 - Two entries of one game (`game_id`) show as one, so only the first has it.
-- `last_played`, `playtime_minutes` and `collections` come from the
+- `last_played`, `playtime_minutes`, `collections` and `update` come from the
   [launcher](APPLICATION_CATALOG.md#play-times-and-collections), and are left out when
-  it does not say: `0` would mean never. Only collections change the `revision`.
+  it does not say: `0` would mean never. Only collections and updates change the `revision`.
+  The feature `library.updates` is not listed: with it, a client offers to start the update.
 - A client whose stream was ended is sent a termination first. Otherwise it takes that
   for a lost connection and reconnects.
 
@@ -521,7 +557,12 @@ measures itself.
 - The only remedy is `bitrate_stepdown`: a fifth less, not below 500 kbps, as `/bitrate`
   would set it. `undo` restores the bitrate unless something else has changed it since. It
   needs the permission to start applications and ends with the stream.
-- `problems` is always empty.
+- `problems` names what is wrong now, the most disruptive first:
+  - `sound_not_connected`: the stream has run for 5 seconds and no ping of the client's audio
+    connection came. Never for a browser.
+  - `controller_driver`: no virtual controller could be made for one of its controllers.
+  - `input_not_allowed`: within the last 10 seconds it sent input that its
+    [permissions](SECURITY_ADMINISTRATION.md#client-permissions) do not allow.
 
 ### Pairing
 
@@ -529,6 +570,20 @@ measures itself.
   as a QR code. The client pairs as usual and adds `otpauth` to the first request: the
   SHA-256, in hex, of the PIN, its salt in uppercase hex and the passphrase. A link that
   is wrong, used or expired is answered with `<paired>0</paired>` at once.
+- **SPAKE2.** `PairingPakeVersion` 1 in `/serverinfo`, while pairing is on. Nightjar then pairs
+  over HTTPS with the certificate that it wants to pair, also from a link
+  (`webserver/pake.rs`):
+
+  | Request | Body | Answer |
+  | --- | --- | --- |
+  | `POST /access/v1/pake/start` | `unique_id`, `name`, `client_msg_hex`; from a link also `otp_auth` and `salt_hex` | Once the PIN is there: `session_id`, `host_msg_hex`, `host_confirm_hex` |
+  | `POST /access/v1/pake/finish` | `session_id`, `client_confirm_hex` | `{"paired": true}` |
+
+  A refusal is `{"error": "..."}` with 400, 403 (turned away, or the PIN was wrong), 408 (nobody
+  entered it) or 429 (too many attempts). Each side proves the key with the HMAC-SHA256 of
+  `rubylight-pair-host-v1` or `rubylight-pair-client-v1` and the SHA-256 of the client's and the
+  host's certificate. See [how the PIN is
+  checked](SECURITY_ADMINISTRATION.md#how-the-pin-is-checked).
 - **Approval.** `pairing/approve` takes `{"id", "pin"}` with the four digits of the new
   device and answers within ten seconds: its name, or `wrong_pin`, `pairing_unconfirmed`,
   `pairing_cooldown`, `pairing_ended` or `not_found`. `pairing_approve` in the
@@ -538,6 +593,48 @@ measures itself.
 
 [Security administration](SECURITY_ADMINISTRATION.md#pairing-without-the-operators-pin)
 has the limits.
+
+### Files
+
+With [`[files]`](CONFIGURATION.md#files) a client sends and takes files (`webserver/files.rs`).
+`file_upload`, `file_download` and `shared_folders` in its permissions say what it may do.
+
+| Route | Does |
+| --- | --- |
+| `GET files` | Lists the plain files of the transfer folder, with its path, the room on the disk and the largest upload |
+| `POST files?name=` | Sends one file of exactly `Content-Length` bytes. Answers 201 with the name it got |
+| `GET files/content?name=` | Takes one |
+| `GET folders` | The shared folders for this client: `id`, `name`, and `access` (`read` or `write`) |
+| `GET folders/<id>/entries?path=` | Lists a directory; `path` is relative, with `/` between names |
+| `GET` or `PUT folders/<id>/content?path=` | Takes or sends one, as above. The directory must exist |
+
+Refusals: 403 `forbidden`, `file_transfer_disabled`, `folders_disabled` and `folder_unreadable`,
+400 `invalid_name` and `incomplete_upload`, 404 `not_found`, 409 `transfer_busy`, 411
+`length_required`, 413 `too_large`, 507 `insufficient_storage`. A folder that is not shared with
+the client answers 404, and so does whatever leads out of a folder. At most 10,000 entries of a
+directory are listed. There are no ranges and no WebDAV. [Security
+administration](SECURITY_ADMINISTRATION.md#file-transfer) has the limits.
+
+### Hub Sync
+
+Nightjar's devices keep their stream profiles on the PC, so each finds those of the others
+(`webserver/hub.rs`). Pyroshine stores them in `hub.json` beside `state.toml` and does not use
+them itself.
+
+- A profile has the scope `device`, which only its device may change, or `shared`, which every
+  paired client may. `PUT` and `DELETE` name the revision they start from in `If-Match`, `"0"`
+  for a new profile. A newer one refuses them with 409 and `X-Hub-Current-Revision`.
+- The snapshot has the client's own profiles and the shared ones. `?all_devices=1` adds those of
+  other devices for a client that may use their sessions. A device is named by a digest that
+  only this PC makes, not by its certificate's fingerprint.
+- A device keeps up to 32 profiles of 64 KiB, and there are up to 32 shared ones. Those of a
+  revoked client go with the next change.
+- `covers` has the SHA-256 of what `/appasset` serves. A snapshot renders new covers for at most
+  two seconds and leaves the rest to the next one.
+- `host_overrides_summary` names what the PC sets: each application's
+  [limits](#limits-of-one-application) (`max_bitrate`, `resolution`, `fps`, `hdr`), and for
+  `app_id` 0 the client's own highest bitrate.
+- `input_decks` is always empty.
 
 ### Continuing on another device
 
@@ -577,6 +674,17 @@ whether this client may (`SleepAllowed`).
   login keep the PC on. All but the last are checked again right before it acts.
 - `wake_from_off` is always false: Pyroshine does not know whether the PC wakes from
   the network, and clients then warn.
+
+### Waking the PC, and the way to it
+
+`GET wake` lists the PC's physical network adapters: the address for a magic packet, the
+broadcast addresses of their networks, and whether the client came through them. An adapter
+is `ready` when its driver may wake the PC, which it says while wake-on-LAN is on, and
+`needs_setup` otherwise. Changing that takes root: `sudo ethtool -s <adapter> wol g`.
+
+`GET /api/network-path` (HTTPS, paired client certificate; `NetworkPathVersion` 1 in a paired
+client's `/serverinfo`) says whether Tailscale reaches the client directly: `direct`, `relay`,
+`peer_relay`, or `unknown` for any other network and without the `tailscale` command.
 
 ### Controllers at the launch
 
@@ -636,10 +744,16 @@ screen**.
 | Attention needed, "update" | Steam's logs say that it updates the game. |
 | Attention needed, "prompt" | Steam was in front for 20 s and has not started the game: it may want a sign-in or an answer. In Game Mode all of Steam is one window, so its title tells nothing. |
 | Ready | A window that is not Steam's was in front for half a second. At once for a client that comes while the application is in front. |
+| Dismissed | The player lifted the screen through the native API. |
 | Timed out | 45 s after the stream started. |
 
 Steam's own window counts as the application when Steam itself was launched, or
-once the game has ended. Nothing more is sent after ready or timed out.
+once the game has ended. Nothing more is sent after ready, dismissed or timed out.
+
+The [native API](#native-api) tells the same at `session/curtain`, from the launch on:
+`preparing` and `starting_app` before the stream runs. `POST session/curtain/dismiss` lifts
+the screen for the client that plays. Nightjar sends it for **Show PC screen**, so the host
+stops waiting.
 
 ### Pausing the game
 

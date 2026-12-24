@@ -143,6 +143,7 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 						started: Instant::now(),
 						foreground: live.record.foreground.clone(),
 						steam_game: live.record.steam_game.clone(),
+						shared: live.record.curtain.clone(),
 					},
 					mode_requests: mode_requests_tx,
 					pause: live.record.pause.clone(),
@@ -242,8 +243,12 @@ fn log_renegotiation(
 	let differs = request
 		.resolution
 		.is_some_and(|value| value != (video.width, video.height))
-		|| request.refresh_rate.is_some_and(|value| value != video.fps)
-		|| request.hdr.is_some_and(|value| value != video.format.hdr);
+		|| request
+			.refresh_rate
+			.is_some_and(|value| video.limits.fps(value) != video.fps)
+		|| request
+			.hdr
+			.is_some_and(|value| (value && video.limits.allows_hdr()) != video.format.hdr);
 	if differs {
 		tracing::warn!(
 			?request,

@@ -969,6 +969,7 @@ fn live_output_reconfiguration_resizes_windows_held_at_output_size() {
 		.block_on(launched.reconfigure(crate::session::capture::OutputMode {
 			width: 1920,
 			height: 1080,
+			picture: (1920, 1080),
 			refresh_rate: 60,
 			hdr: false,
 			capture_pacing: crate::session::capture::CapturePacing::Fixed,
@@ -1154,6 +1155,7 @@ fn fullscreen_game_above_the_stream_resolution_is_fitted_not_cropped() {
 			.block_on(launched.reconfigure(crate::session::capture::OutputMode {
 				width,
 				height,
+				picture: (width, height),
 				refresh_rate: 60,
 				hdr: false,
 				capture_pacing: crate::session::capture::CapturePacing::Fixed,
@@ -1256,6 +1258,7 @@ fn big_picture_created_above_the_stream_size_fills_the_stream() {
 				.block_on(launched.reconfigure(crate::session::capture::OutputMode {
 					width: resumed.0.into(),
 					height: resumed.1.into(),
+					picture: (resumed.0.into(), resumed.1.into()),
 					refresh_rate: 60,
 					hdr: false,
 					capture_pacing: crate::session::capture::CapturePacing::Fixed,

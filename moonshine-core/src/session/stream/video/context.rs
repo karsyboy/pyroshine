@@ -8,6 +8,7 @@ use super::transport::gso_socket::FramePacing;
 
 use super::pyrowave_protocol;
 use super::transport::{gso_socket, link_budget, packetizer};
+use crate::session::application::StreamLimits;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VideoStreamContext {
@@ -78,6 +79,9 @@ pub struct VideoStreamContext {
 	/// Pace in Mb/s at which a PyroWave client measured that frames reach it
 	/// whole, 0 when it did not. It replaces the pace from the links.
 	pub measured_pace_mbps: u64,
+	/// The application's limits. Bitrate and frame rate are within them already;
+	/// its screen follows them too (`output_mode`).
+	pub limits: StreamLimits,
 }
 
 impl VideoStreamContext {
@@ -188,11 +192,14 @@ impl VideoStreamContext {
 		&self,
 		capture_pacing: crate::session::capture::CapturePacing,
 	) -> crate::session::capture::OutputMode {
+		let (width, height) = self.limits.screen(self.width, self.height);
 		crate::session::capture::OutputMode {
-			width: self.width,
-			height: self.height,
+			width,
+			height,
+			picture: (self.width, self.height),
 			refresh_rate: self.fps,
-			hdr: self.format.hdr,
+			// PyroWave has no 10-bit SDR format, so its stream may be HDR10 all the same.
+			hdr: self.format.hdr && self.limits.allows_hdr(),
 			capture_pacing,
 		}
 	}
@@ -224,6 +231,7 @@ impl VideoStreamContext {
 			client_link_mbps,
 			pacing_link_mbps,
 			measured_pace_mbps,
+			limits,
 		} = requested;
 		let mut changed = Vec::new();
 		macro_rules! changed {
@@ -252,6 +260,7 @@ impl VideoStreamContext {
 		changed!(client_link_mbps, "client link speed");
 		changed!(pacing_link_mbps, "PyroWave pacing");
 		changed!(measured_pace_mbps, "measured PyroWave pace");
+		changed!(limits, "stream limits");
 		if self.format.codec != format.codec {
 			changed.push("codec");
 		}

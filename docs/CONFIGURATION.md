@@ -502,6 +502,10 @@ layouts stay. Desktop Mode always uses the desktop's own layout.
 | `frame_limit_mode` | optional `"off"`, `"stream"` or `"custom"`; unset uses [`[frame_limit]`](#frame_limit) | Frame limiting for this application. `"off"` opts out of a global limit. |
 | `frame_limit_fps` | optional integer `10`–`1000` | Frame rate for `"custom"`; unset uses `frame_limit.fps`. |
 | `frame_limit_method` | optional `"proton"` or `"mangohud"` | Limiter for this application; unset uses `frame_limit.method`. |
+| `stream_max_bitrate_kbps` | optional integer `500`–`4000000` | The highest video bitrate of the application's streams in kbit/s, whatever the client asks for. A client's own [highest bitrate](MANAGEMENT.md#manage-clients) still counts if it is lower. PyroWave needs a high one. |
+| `stream_max_size` | optional string such as `"1920x1080"` | The largest screen the application gets, for a game that is too slow at the client's size. A larger stream keeps its size, and the encoder enlarges the picture, so every client can show it. The screen keeps the stream's shape: `2560x1600` becomes `1728x1080`. |
+| `stream_max_fps` | optional integer `10`–`1000` | The highest frame rate of the application's streams. A frame limit above it counts as this one. |
+| `stream_sdr_only` | boolean, `false` | The application and its streams are SDR, also for a client that asks for HDR. |
 
 Commands are argument arrays rather than shell scripts. For shell syntax,
 variable expansion, pipes, or redirection, explicitly run a shell, for example
@@ -917,6 +921,36 @@ frame_limit_mode = "off"
   `frame_limit_mode = "off"` for such games, or the two limits may disagree.
 - Settings change at the next launch of a game; `pyroshine healthcheck` and the
   web interface's **Logs → Diagnostics** report what the configured limiter covers on this host.
+
+## `[files]`
+
+[Source](../moonshine-core/src/webserver/files/config.rs). File transfer with Nightjar, off by
+default. Each client also needs its [permission](SECURITY_ADMINISTRATION.md#client-permissions).
+See [the steps](TIPS.md#send-files-between-this-pc-and-a-device) and
+[what protects the PC](SECURITY_ADMINISTRATION.md#file-transfer).
+
+| Setting | Type / default | Effect |
+| --- | --- | --- |
+| `transfer` | boolean, `false` | Let clients send files to the transfer folder and take them from it. |
+| `folder` | optional path string, unset | The transfer folder. `~` and environment variables are expanded. Unset is `Pyroshine` in your download folder. It is created when it is first used. |
+| `max_file_mib` | integer `1`–`1048576`, `4096` | The largest file a client may send, also to a shared folder, in MiB. |
+| `[[files.shared_folder]]` | array of tables, `[]` | Folders that clients browse, also while `transfer` is off. |
+
+| Shared folder | Type / default | Effect |
+| --- | --- | --- |
+| `name` | string, required | What clients call it. |
+| `path` | path string, required | The folder. `~` and environment variables are expanded. Not `/` or a folder with Pyroshine's own files. |
+| `write` | boolean, `false` | Clients that may send files can add some here. They cannot change or delete any. |
+| `devices` | array of strings, `[]` | Certificate fingerprints of the clients that see it, as on the **Clients** page. Empty: every client that may take files. |
+
+```toml
+[files]
+transfer = true
+
+[[files.shared_folder]]
+name = "Music"
+path = "~/Music"
+```
 
 ## `[sandbox]`
 

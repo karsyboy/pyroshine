@@ -427,6 +427,17 @@ The other scanners take a `profile` too (see
 own Steam library, so it downloads its games again, and Steam lets one
 account play one game at a time.
 
+To give each device an account of its own, set the profile on the device instead: in the
+web interface under **Clients → Stream settings → Steam profile**, enter a name. When
+that device starts Steam or a Steam game, Steam runs in that profile.
+
+- An application with a `profile` keeps its own.
+- A game that runs keeps its account. When a device with another profile continues it,
+  Nightjar says so.
+- The list of games stays that of the PC's Steam. Steam offers to install a game that the
+  profile does not have.
+- A `pre_command` that closes the desktop's Steam still runs.
+
 To delete a profile, remove its folder while no stream uses it. This deletes
 its login, settings, games and any saves that are not in the cloud. If `rm`
 refuses, run `chmod -R u+w` on the folder first (Steam leaves some folders
@@ -435,6 +446,25 @@ read-only):
 ```sh
 rm -rf ~/.local/share/moonshine/profiles/<name>
 ```
+
+### Limit the stream of one application
+
+A game may be too slow at the size of your TV, or need no more than 60 FPS. Set limits for
+it in the web interface under **Applications**, or in the configuration:
+
+```toml
+[[application]]
+title = "Desktop"
+command = ["/usr/bin/startplasma-wayland"]
+stream_max_fps = 60              # the highest frame rate
+stream_max_size = "1920x1080"    # the largest screen the application gets
+stream_max_bitrate_kbps = 20000  # the highest bitrate
+stream_sdr_only = true           # never HDR
+```
+
+Each one is optional. They hold for every device, whatever it asks for. Where the device has
+a limit of its own, the lower one counts. For a game that a scanner found, put them into an
+[override](CONFIGURATION.md#application_override).
 
 ### Leave a Steam stream from Steam's power menu
 
@@ -463,6 +493,27 @@ works. To turn sleep inhibition off, set this at the top of the configuration:
 ```toml
 inhibit_sleep = false
 ```
+
+### Send files between this PC and a device
+
+Nightjar can send files to one folder on this PC and take them back, and browse folders that
+you share.
+
+1. In the web interface, open **Settings → File transfer**. Turn on **Transfer folder**, or
+   select **Share a folder** and enter a name and a path. Save and restart Pyroshine.
+2. In **Clients → Permissions**, turn on **Send files to this PC** or **Take files from this
+   PC** for the device.
+
+Nightjar then offers the PC's files. The transfer folder is `Pyroshine` in your download folder
+unless you choose another one.
+
+- A file never replaces another one: a second `photo.jpg` becomes `photo (2).jpg`.
+- Devices cannot delete or rename files.
+- Hidden files (names that start with a dot) and links are left out.
+- For a shared folder you can pick the devices that see it, and whether devices that may send
+  files can add some.
+
+[What protects your files](SECURITY_ADMINISTRATION.md#file-transfer) has the details.
 
 ### Copy and paste between a device and a game
 

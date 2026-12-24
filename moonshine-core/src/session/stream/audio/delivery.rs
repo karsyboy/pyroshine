@@ -33,6 +33,20 @@ pub(crate) struct DirectAudioTarget {
 	/// (about 250 a second with FEC), so failures are logged at most every
 	/// [`SEND_ERROR_LOG_INTERVAL`].
 	last_send_error: Mutex<Option<Instant>>,
+	/// Outlives the socket: whoever asks must not keep the port open.
+	unconnected: Arc<Unconnected>,
+}
+
+/// Since when a running stream has had nowhere to send its sound.
+#[derive(Default)]
+pub(crate) struct Unconnected(Mutex<Option<(AuthorizationGeneration, Instant)>>);
+
+impl Unconnected {
+	/// How long the stream has been running without a ping of the client's audio
+	/// connection.
+	pub(super) fn time(&self) -> Option<Duration> {
+		self.0.lock().unwrap().map(|(_, since)| since.elapsed())
+	}
 }
 
 const SEND_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -61,6 +75,7 @@ impl DirectAudioTarget {
 			active_generation: AtomicU64::new(0),
 			queued_backlog: AtomicUsize::new(0),
 			last_send_error: Mutex::new(None),
+			unconnected: Default::default(),
 		})
 	}
 
@@ -99,6 +114,18 @@ impl DirectAudioTarget {
 			self.active_generation.store(0, Ordering::Release);
 			*self.endpoint.lock().unwrap() = None;
 		}
+		let connected = client_address.is_some_and(|(discovered, _)| discovered == active_generation);
+		let mut unconnected = self.unconnected.0.lock().unwrap();
+		*unconnected = match *unconnected {
+			// A browser's sound goes another way.
+			_ if !started || paused || connected || self.authorization.borrow().browser().is_some() => None,
+			Some((generation, since)) if generation == active_generation => Some((generation, since)),
+			_ => Some((active_generation, Instant::now())),
+		};
+	}
+
+	pub(super) fn unconnected(&self) -> Arc<Unconnected> {
+		self.unconnected.clone()
 	}
 
 	pub(crate) fn try_send(&self, generation: AuthorizationGeneration, data: &[u8]) -> DirectSendOutcome {

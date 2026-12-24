@@ -6,11 +6,12 @@
 
 use moonshine_management::dto::{ClientFrameLimit, ClientSettings};
 
+use crate::sandbox::profiles;
 use crate::session::frame_limit;
 use crate::session::stream::audio::ListeningChoice;
 
 /// In kbit/s. Less is no picture, more no network.
-const BITRATE_LIMITS: std::ops::RangeInclusive<u32> = 500..=4_000_000;
+pub(crate) const BITRATE_LIMITS: std::ops::RangeInclusive<u32> = 500..=4_000_000;
 
 pub(crate) fn validate(settings: &ClientSettings) -> Result<(), String> {
 	if settings
@@ -23,9 +24,13 @@ pub(crate) fn validate(settings: &ClientSettings) -> Result<(), String> {
 			BITRATE_LIMITS.end()
 		));
 	}
-	match settings.frame_limit {
-		Some(ClientFrameLimit::Fps(fps)) => frame_limit::validate_fps("The frame limit", fps),
-		_ => Ok(()),
+	if let Some(ClientFrameLimit::Fps(fps)) = settings.frame_limit {
+		frame_limit::validate_fps("The frame limit", fps)?;
+	}
+	match &settings.steam_profile {
+		// Whoever shows this ends the sentence.
+		Some(name) => profiles::validate_name(name).map_err(|error| error.trim_end_matches('.').to_owned()),
+		None => Ok(()),
 	}
 }
 
@@ -80,6 +85,7 @@ mod tests {
 			frame_limit: Some(ClientFrameLimit::Fps(60)),
 			night_mode: Some(true),
 			headphone_surround: Some(false),
+			steam_profile: Some("alice".into()),
 		}
 	}
 
@@ -114,6 +120,8 @@ mod tests {
 			"max_bitrate_kbps = 'fast'",
 			"frame_limit = 'sometimes'",
 			"frame_limit = { fps = 1 }",
+			"steam_profile = '../alice'",
+			"steam_profile = ''",
 		] {
 			let stored = toml::from_str(text).unwrap();
 			assert_eq!(read(Some(&stored)), ClientSettings::default(), "{text}");

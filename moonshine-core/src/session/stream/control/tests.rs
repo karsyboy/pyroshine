@@ -690,6 +690,7 @@ mod enet {
 						started: std::time::Instant::now(),
 						foreground,
 						steam_game: None,
+						shared: Default::default(),
 					},
 					mode_requests: watch::channel(None).0,
 					pause: Some(pause.clone()),

@@ -105,6 +105,10 @@ pub struct ApplicationConfig {
 	#[serde(flatten)]
 	pub frame_limit: crate::session::frame_limit::FrameLimitOverride,
 
+	/// Limits of its stream.
+	#[serde(flatten)]
+	pub stream_limits: super::limits::StreamLimits,
+
 	/// Controller settings resolved when a new session starts.
 	#[serde(flatten)]
 	pub gamepad: crate::session::stream::control::GamepadOverride,
@@ -155,6 +159,7 @@ impl Default for ApplicationConfig {
 			stderr: None,
 			launch_timeout_secs: default_launch_timeout(),
 			frame_limit: Default::default(),
+			stream_limits: Default::default(),
 			gamepad: Default::default(),
 			env: BTreeMap::new(),
 			profile: None,

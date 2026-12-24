@@ -374,7 +374,7 @@ async fn changes_need_this_origin_and_the_session_csrf_token() {
 	// Permissions follow the same rules, and a request must name each one.
 	let mut permissions = json!({
 		"launch": true, "other_sessions": false, "keyboard": true,
-		"pointer": true, "controllers": true, "microphone": true, "power": true, "approve_devices": false, "commands": false, "clipboard": false, "usb": false,
+		"pointer": true, "controllers": true, "microphone": true, "power": true, "approve_devices": false, "commands": false, "clipboard": false, "usb": false, "upload_files": false, "download_files": false,
 	});
 	let change =
 		|permissions: &serde_json::Value| json!({ "fingerprint": "00".repeat(32), "permissions": permissions });
@@ -677,6 +677,7 @@ async fn pairing_is_approved_for_exactly_the_shown_request() {
 			server_secret: None,
 			server_challenge: None,
 			client_hash: None,
+			pake: None,
 		})
 		.unwrap();
 	let pairing = browser.get("/api/v1/pairing").await.json();

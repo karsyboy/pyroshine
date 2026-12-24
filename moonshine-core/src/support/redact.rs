@@ -316,6 +316,9 @@ fn collect_known_setting(field: FieldSpec, prefix: &str, known: &mut BTreeSet<St
 			known.insert(format!("{path}.do"));
 			known.insert(format!("{path}.undo"));
 		},
+		FieldKind::SharedFolderList => {
+			known.extend(["name", "path", "devices"].map(|key| format!("{path}.{key}")));
+		},
 		_ => {
 			known.insert(path);
 		},

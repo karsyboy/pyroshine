@@ -200,6 +200,18 @@ const PERMISSIONS: { key: keyof ClientPermissions; label: string; help: string; 
     help: "Plug the device's USB devices into this PC, as if they were here. Turn on USB forwarding in Settings, General first.",
     extra: true,
   },
+  {
+    key: "upload_files",
+    label: "Send files to this PC",
+    help: "To the folders in Settings, File transfer.",
+    extra: true,
+  },
+  {
+    key: "download_files",
+    label: "Take files from this PC",
+    help: "From the folders in Settings, File transfer.",
+    extra: true,
+  },
 ];
 
 /// What one client may do. Each switch saves at once and applies to a running stream.
@@ -303,6 +315,42 @@ function NumberSetting({
   );
 }
 
+/// The names that `sandbox/profiles.rs` takes.
+const PROFILE_NAME = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$/;
+
+/// The profile's name, saved when the field is left or Enter is pressed. Empty is `null`.
+function ProfileSetting({ value, disabled, onSave }: { value: string | null; disabled: boolean; onSave: (value: string | null) => void }) {
+  const [text, setText] = useState(value ?? "");
+  const [saved, setSaved] = useState(value);
+  if (value !== saved) {
+    setSaved(value);
+    setText(value ?? "");
+  }
+  const name = text.trim() || null;
+  const invalid = name !== null && !PROFILE_NAME.test(name);
+  const save = () => {
+    if (!invalid && name !== value) onSave(name);
+  };
+  return (
+    <TextField
+      label="Steam profile"
+      value={text}
+      disabled={disabled}
+      error={invalid}
+      placeholder="The PC's Steam"
+      helperText={
+        invalid ? "Letters, digits, dots, dashes and underscores" : "Any name. Steam then has its own account and games for this device."
+      }
+      onChange={(event) => setText(event.target.value)}
+      onBlur={save}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") save();
+      }}
+      slotProps={{ inputLabel: { shrink: true }, htmlInput: { maxLength: 64, autoComplete: "off", spellCheck: false } }}
+    />
+  );
+}
+
 /// How one client's streams differ from the settings. Each change saves at once.
 export function ClientSettingsPanel({ client }: { client: PairedClient }) {
   const daemon = useDaemon();
@@ -379,6 +427,7 @@ export function ClientSettingsPanel({ client }: { client: PairedClient }) {
             onSave={(fps) => fps !== null && void change({ frame_limit: { fps: Math.round(fps) } })}
           />
         )}
+        <ProfileSetting value={settings.steam_profile} disabled={busy} onSave={(steam_profile) => void change({ steam_profile })} />
       </Box>
     </Box>
   );

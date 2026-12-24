@@ -1,8 +1,8 @@
-//! When and how long games were played, and the user's collections, from their
-//! launchers.
+//! When and how long games were played, the user's collections and waiting
+//! updates, from the games' launchers.
 //!
 //! Launchers write these files all the time, Steam while a game runs even every
-//! few minutes. They are therefore no part of the catalog and not watched: a
+//! few minutes and while it downloads every few seconds. They are therefore no part of the catalog and not watched: a
 //! client's request reads them, and only again once a file changed.
 
 use std::collections::HashMap;
@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{ApplicationScannerConfig, expand_path_for};
@@ -27,6 +28,27 @@ pub(crate) struct PlayData {
 	pub minutes: Option<u64>,
 	/// Names, sorted.
 	pub collections: Vec<String>,
+	pub update: Option<GameUpdate>,
+}
+
+/// What the launcher still has to download for an installed game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct GameUpdate {
+	state: UpdateState,
+	/// The size of the download, once the launcher knows it.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	bytes_total: Option<u64>,
+	/// How much of it is there; only with the size.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	bytes_done: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum UpdateState {
+	Waiting,
+	Updating,
+	Paused,
 }
 
 /// By the identity in the catalog, such as `steam:620`.
@@ -52,7 +74,7 @@ impl PlayDataReader {
 	/// The current records. Reads files. One that cannot be read counts as empty:
 	/// clients then show nothing about its games.
 	pub(crate) fn read(&self) -> Arc<PlayRecords> {
-		let sources: Vec<Source> = self.scanners.iter().filter_map(Source::of).collect();
+		let sources: Vec<Source> = self.scanners.iter().flat_map(Source::of).collect();
 		let stamps: Vec<Stamp> = sources.iter().flat_map(Source::files).map(stamp).collect();
 		let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
 		if last.0 != stamps {
@@ -79,31 +101,47 @@ enum Source {
 		played: PathBuf,
 		collections: PathBuf,
 	},
+	/// `appmanifest_<id>.acf` of Steam's installed games.
+	SteamGames(Vec<PathBuf>),
 	Lutris(PathBuf),
+	Heroic(PathBuf),
 }
 
 impl Source {
-	fn of(scanner: &ApplicationScannerConfig) -> Option<Self> {
+	fn of(scanner: &ApplicationScannerConfig) -> Vec<Self> {
+		let expand = |path: &Path, profile: &Option<String>| expand_path_for(path, profile.as_deref());
 		match scanner {
 			ApplicationScannerConfig::Steam(config) => {
-				let root = expand_path_for(&config.library, config.profile.as_deref())?;
-				let config = last_used_account(&root)?;
-				Some(Self::Steam {
+				let Some(root) = expand(&config.library, &config.profile) else {
+					return Vec::new();
+				};
+				let account = last_used_account(&root).map(|config| Self::Steam {
 					played: config.join("localconfig.vdf"),
 					collections: config.join("cloudstorage/cloud-storage-namespace-1.json"),
-				})
+				});
+				account
+					.into_iter()
+					.chain([Self::SteamGames(steam_manifests(&root))])
+					.collect()
 			},
-			ApplicationScannerConfig::Lutris(config) => Some(Self::Lutris(expand_path_for(
-				&config.pga_db,
-				config.profile.as_deref(),
-			)?)),
-			_ => None,
+			ApplicationScannerConfig::Lutris(config) => {
+				let database = expand(&config.pga_db, &config.profile);
+				database.map(Self::Lutris).into_iter().collect()
+			},
+			ApplicationScannerConfig::Heroic(config) => {
+				let directory = expand(&config.config_dir, &config.profile);
+				let times = directory.map(|directory| directory.join("store/timestamp.json"));
+				times.map(Self::Heroic).into_iter().collect()
+			},
+			_ => Vec::new(),
 		}
 	}
 
 	fn files(&self) -> Vec<PathBuf> {
 		match self {
 			Self::Steam { played, collections } => vec![played.clone(), collections.clone()],
+			Self::SteamGames(manifests) => manifests.clone(),
+			Self::Heroic(times) => vec![times.clone()],
 			Self::Lutris(database) => {
 				let mut journal = database.clone().into_os_string();
 				journal.push("-wal");
@@ -120,6 +158,21 @@ impl Source {
 				}
 				if let Some(text) = read_text(collections) {
 					steam_collections(&text, records);
+				}
+			},
+			Self::SteamGames(manifests) => {
+				for manifest in manifests {
+					let app_id = manifest.file_stem().and_then(|name| name.to_str());
+					let app_id = app_id.and_then(|name| name.strip_prefix("appmanifest_"));
+					let update = read_text(manifest).and_then(|text| steam_update(&text));
+					if let (Some(identity), Some(update)) = (app_id.and_then(steam_identity), update) {
+						records.entry(identity).or_default().update = Some(update);
+					}
+				}
+			},
+			Self::Heroic(times) => {
+				if let Some(text) = read_text(times) {
+					heroic_play_times(&text, records);
 				}
 			},
 			Self::Lutris(database) => {
@@ -210,6 +263,135 @@ fn steam_play_times(text: &str, records: &mut PlayRecords) {
 			},
 		}
 	}
+}
+
+/// The manifests in all of Steam's library folders, sorted.
+fn steam_manifests(root: &Path) -> Vec<PathBuf> {
+	let libraries = steamlocate::SteamDir::from_dir(root).and_then(|steam| steam.library_paths());
+	let mut manifests: Vec<PathBuf> = libraries
+		.unwrap_or_default()
+		.iter()
+		.filter_map(|library| std::fs::read_dir(library.join("steamapps")).ok())
+		.flat_map(|files| files.flatten().map(|file| file.path()))
+		.filter(|file| file.extension().is_some_and(|extension| extension == "acf"))
+		.collect();
+	manifests.sort();
+	manifests
+}
+
+/// The update in the manifest of an installed game. `None` also for a file that
+/// Steam has not written to its end.
+fn steam_update(manifest: &str) -> Option<GameUpdate> {
+	// Steam's `EAppState`.
+	const UPDATE_REQUIRED: u64 = 1 << 1;
+	const FULLY_INSTALLED: u64 = 1 << 2;
+	const UPDATE_RUNNING: u64 = 1 << 8;
+	const UPDATE_PAUSED: u64 = 1 << 9;
+	const UPDATE_STARTED: u64 = 1 << 10;
+	/// It prepares, downloads, unpacks or moves the files.
+	const WORKING: u64 = 1 << 19 | 1 << 20 | 1 << 21 | 1 << 22;
+
+	let mut depth = 0;
+	let mut key = None;
+	let mut values = HashMap::new();
+	let mut complete = false;
+	for token in vdf_tokens(manifest) {
+		match token {
+			Token::Open => {
+				depth += 1;
+				key = None;
+			},
+			Token::Close => {
+				depth -= 1;
+				key = None;
+				complete = depth == 0;
+			},
+			Token::Text(value) => match key.take() {
+				None => key = Some(value.to_ascii_lowercase()),
+				Some(name) => {
+					if depth == 1
+						&& let Ok(value) = value.parse::<u64>()
+					{
+						values.insert(name, value);
+					}
+				},
+			},
+		}
+	}
+	let flags = *values.get("stateflags").filter(|_| complete)?;
+	if flags & FULLY_INSTALLED == 0 {
+		return None;
+	}
+	let state = if flags & UPDATE_PAUSED != 0 {
+		UpdateState::Paused
+	} else if flags & (UPDATE_RUNNING | WORKING) != 0 {
+		UpdateState::Updating
+	} else if flags & UPDATE_STARTED != 0 {
+		// Started before, and nothing runs now.
+		UpdateState::Paused
+	} else if flags & UPDATE_REQUIRED != 0 {
+		UpdateState::Waiting
+	} else {
+		return None;
+	};
+	let bytes_total = values.get("bytestodownload").copied().filter(|bytes| *bytes > 0);
+	let downloaded = values.get("bytesdownloaded").copied().unwrap_or(0);
+	Some(GameUpdate {
+		state,
+		bytes_total,
+		bytes_done: bytes_total.map(|total| downloaded.min(total)),
+	})
+}
+
+/// Heroic's times of each game that was played, by its `app_name`: when last
+/// (ISO 8601, UTC) and how many minutes.
+fn heroic_play_times(text: &str, records: &mut PlayRecords) {
+	#[derive(Deserialize)]
+	#[serde(rename_all = "camelCase", default)]
+	#[derive(Default)]
+	struct Times {
+		last_played: String,
+		total_played: f64,
+	}
+	/// Heroic's stores and the games added by hand. The file does not say which
+	/// one a game is of.
+	const RUNNERS: [&str; 5] = ["legendary", "gog", "nile", "zoom", "sideload"];
+	let Ok(games) = serde_json::from_str::<HashMap<String, Value>>(text) else {
+		return;
+	};
+	for (name, times) in games {
+		let Ok(times) = serde_json::from_value::<Times>(times) else {
+			continue;
+		};
+		for runner in RUNNERS {
+			let record = records.entry(format!("heroic:{runner}/{name}")).or_default();
+			record.last_played = unix_seconds(&times.last_played).filter(|time| *time >= EARLIEST_START);
+			record.minutes = Some(times.total_played.max(0.0) as u64);
+		}
+	}
+}
+
+/// The seconds since 1970 of a time as JavaScript writes it, such as
+/// `2024-05-01T12:34:56.789Z`.
+fn unix_seconds(text: &str) -> Option<u64> {
+	fn numbers(text: &str, separator: char) -> Option<Vec<u64>> {
+		text.split(separator).map(|part| part.parse().ok()).collect()
+	}
+	let (date, time) = text.strip_suffix('Z')?.split_once('T')?;
+	let [year @ 1970..=9999, month @ 1..=12, day @ 1..=31] = numbers(date, '-')?[..] else {
+		return None;
+	};
+	let [hour @ 0..=23, minute @ 0..=59, second @ 0..=60] = numbers(time.split('.').next()?, ':')?[..] else {
+		return None;
+	};
+	// Years that start in March have their leap day at the end.
+	let (year, month) = if month > 2 {
+		(year, month - 3)
+	} else {
+		(year - 1, month + 9)
+	};
+	let days = year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + day - 1;
+	Some((days - 719_468) * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
 enum Token {
@@ -307,6 +489,7 @@ fn lutris_play_times(database: &Path, records: &mut PlayRecords) -> rusqlite::Re
 					.filter(|time| *time >= EARLIEST_START),
 				minutes: hours.map(|hours| (hours * 60.0).round() as u64),
 				collections: Vec::new(),
+				update: None,
 			},
 		);
 	}
@@ -348,6 +531,7 @@ mod tests {
 			last_played,
 			minutes: Some(minutes),
 			collections: Vec::new(),
+			update: None,
 		};
 		assert_eq!(records["steam:620"], play(Some(1_788_025_796), 5412));
 		assert_eq!(records["steam:730"], play(None, 0), "a day after 1970 is no start");
@@ -414,6 +598,101 @@ mod tests {
 		assert!(Arc::ptr_eq(&first, &reader.read()), "nothing changed");
 		write("2", "300", 10);
 		assert_eq!(reader.read()["steam:620"].minutes, Some(300));
+	}
+
+	#[test]
+	fn a_manifest_says_what_is_left_of_an_update() {
+		let text = |flags: u32, total: u64, done: u64| {
+			format!(
+				"\"AppState\"\n{{\n\t\"appid\"\t\t\"400\"\n\t\"StateFlags\"\t\t\"{flags}\"\n\t\"BytesToDownload\"\t\t\"{total}\"\n\t\
+				 \"BytesDownloaded\"\t\t\"{done}\"\n\t\"InstalledDepots\"\n\t{{\n\t\t\"1\" {{ \"StateFlags\" \"6\" }}\n\t}}\n}}\n"
+			)
+		};
+		let update = |state, bytes_total, bytes_done| {
+			Some(GameUpdate {
+				state,
+				bytes_total,
+				bytes_done,
+			})
+		};
+		for (flags, total, done, expected) in [
+			// Steam leaves the sizes of the last download there.
+			(4, 100, 100, None),
+			// Its first download is no update.
+			(1026, 100, 10, None),
+			(6, 0, 0, update(UpdateState::Waiting, None, None)),
+			(6, 100, 0, update(UpdateState::Waiting, Some(100), Some(0))),
+			(
+				4 | 2 | 256 | 1024 | 1 << 20,
+				100,
+				40,
+				update(UpdateState::Updating, Some(100), Some(40)),
+			),
+			(
+				4 | 2 | 512 | 1024,
+				100,
+				140,
+				update(UpdateState::Paused, Some(100), Some(100)),
+			),
+			(1030, 100, 40, update(UpdateState::Paused, Some(100), Some(40))),
+		] {
+			assert_eq!(steam_update(&text(flags, total, done)), expected, "{flags}");
+		}
+		let whole = text(6, 100, 0);
+		for end in 0..whole.trim_end().len() {
+			assert_eq!(steam_update(&whole[..end]), None, "{}", &whole[..end]);
+		}
+	}
+
+	#[test]
+	fn updates_are_followed_in_every_library_folder() {
+		let directory = tempfile::tempdir().unwrap();
+		let (root, other) = (directory.path().join("steam"), directory.path().join("other"));
+		steam_root(&root, &[&root, &other]);
+		let reader = PlayDataReader::new(&[ApplicationScannerConfig::Steam(config(&root))]);
+		assert!(reader.read().is_empty());
+		let write = |flags: &str| {
+			let manifest = other.join("steamapps/appmanifest_620.acf");
+			std::fs::write(manifest, format!("\"AppState\" {{ \"StateFlags\" \"{flags}\" }}")).unwrap();
+		};
+		write("6");
+		assert_eq!(
+			reader.read()["steam:620"].update.map(|update| update.state),
+			Some(UpdateState::Waiting)
+		);
+		write("1540");
+		assert_eq!(
+			reader.read()["steam:620"].update.map(|update| update.state),
+			Some(UpdateState::Paused)
+		);
+		write("4");
+		assert!(reader.read().get("steam:620").is_none());
+	}
+
+	#[test]
+	fn heroic_writes_times_like_javascript() {
+		assert_eq!(unix_seconds("1970-01-01T00:00:00.000Z"), Some(0));
+		assert_eq!(unix_seconds("2024-02-29T12:34:56.789Z"), Some(1_709_210_096));
+		assert_eq!(unix_seconds("2000-03-01T00:00:00Z"), Some(951_868_800));
+		for wrong in [
+			"",
+			"yesterday",
+			"2024-13-01T00:00:00Z",
+			"2024-01-01 00:00:00",
+			"1969-01-01T00:00:00Z",
+			"2024-01-01T99999999999999999:00:00Z",
+		] {
+			assert_eq!(unix_seconds(wrong), None, "{wrong}");
+		}
+		let mut records = PlayRecords::new();
+		let text = r#"{"Fig":{"firstPlayed":"2024-01-01T00:00:00.000Z","lastPlayed":"2024-02-29T12:34:56.789Z","totalPlayed":61.5},
+			"New":{"totalPlayed":0},"Odd":7}"#;
+		heroic_play_times(text, &mut records);
+		let fig = &records["heroic:legendary/Fig"];
+		assert_eq!((fig.last_played, fig.minutes), (Some(1_709_210_096), Some(61)));
+		assert_eq!(records["heroic:gog/New"].last_played, None);
+		assert!(!records.contains_key("heroic:gog/Odd"));
+		heroic_play_times("{\"Fig\":", &mut records);
 	}
 
 	#[test]

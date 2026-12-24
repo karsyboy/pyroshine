@@ -68,7 +68,7 @@ export function libraryOverrideKeys(catalog: LibraryApplication[], applications:
     if (index === null) continue;
     const item = applications[index];
     if (Object.entries(item).some(([path, value]) =>
-      value != null && value !== "" && /^(gamepad_|touchpad_|frame_limit_)/.test(path)
+      value != null && value !== "" && value !== false && /^(gamepad_|touchpad_|frame_limit_|stream_)/.test(path)
     )) keys.add(app.key);
   }
   return keys;

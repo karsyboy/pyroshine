@@ -27,6 +27,7 @@ fn video(codec: VideoCodec) -> VideoStreamContext {
 		client_link_mbps: 0,
 		pacing_link_mbps: 0,
 		measured_pace_mbps: 0,
+		limits: Default::default(),
 	}
 }
 

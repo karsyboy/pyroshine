@@ -69,7 +69,7 @@ mod transition;
 use self::away::spawn_away_deadline;
 pub(crate) use self::backend::{ModePlan, ResumePlan, SessionBackend, StartRequest};
 pub(crate) use self::bitrate::{ClientListening, LiveBitrateRefusal};
-pub(crate) use self::client_view::{ClientSession, SessionOwner};
+pub(crate) use self::client_view::{ClientCurtain, ClientSession, SessionOwner};
 use self::desktop::spawn_desktop_deadlines;
 pub(crate) use self::session_core::SessionCore;
 pub(crate) use self::state::SessionView;
@@ -433,6 +433,11 @@ impl SessionManager {
 		self.core.requested_hdr_mode().await
 	}
 
+	/// The limits of the live application's stream.
+	pub(crate) async fn stream_limits(&self) -> crate::session::application::StreamLimits {
+		self.core.stream_limits().await
+	}
+
 	/// What DESCRIBE offers beyond stock Moonlight for the live session.
 	pub(crate) async fn offers(&self) -> crate::extensions::SessionOffers {
 		let offers = self.core.offers().await;
@@ -505,6 +510,11 @@ impl SessionManager {
 		let presence = *self.presence_tx.borrow();
 		let phase = derive_phase(&status, &presence, std::time::Instant::now(), self.client_patience);
 		(phase, session)
+	}
+
+	/// The screen over the start of the application, as `client` may see it.
+	pub(crate) async fn client_curtain(&self, client: &str) -> Option<ClientCurtain> {
+		self.core.client_curtain(client).await
 	}
 
 	/// End the stream of `client`, which owns the session, and keep the session.

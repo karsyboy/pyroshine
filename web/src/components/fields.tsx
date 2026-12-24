@@ -5,6 +5,7 @@ import Autocomplete from "@mui/material/Autocomplete";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
 import Chip from "@mui/material/Chip";
+import FormControlLabel from "@mui/material/FormControlLabel";
 import FormHelperText from "@mui/material/FormHelperText";
 import IconButton from "@mui/material/IconButton";
 import InputAdornment from "@mui/material/InputAdornment";
@@ -20,6 +21,8 @@ import FolderOutlined from "@mui/icons-material/FolderOutlined";
 import WarningAmber from "@mui/icons-material/WarningAmber";
 import { useEffect, useState, type ReactNode } from "react";
 import type { FieldSpec } from "../api/types";
+import { useDaemon } from "../state/daemon";
+import { fingerprint } from "../util/format";
 
 export interface ControlProps {
   spec: FieldSpec;
@@ -233,6 +236,89 @@ function NamedCommandListEditor({ value, onChange, disabled }: { value: NamedCom
       <Box>
         <Button size="small" startIcon={<Add />} disabled={disabled} onClick={() => onChange([...value, { name: "", command: [""] }])}>
           Add command
+        </Button>
+      </Box>
+    </Stack>
+  );
+}
+
+type SharedFolder = { name: string; path: string; write?: boolean; devices?: string[] };
+
+/// Which devices see a folder: all that may take files, or the ones picked here.
+function DevicePicker({ value, onChange, disabled }: { value: string[]; onChange: (value: string[]) => void; disabled?: boolean }) {
+  const clients = useDaemon().clients?.clients ?? [];
+  const known = clients.map((client) => ({ id: client.fingerprint, name: client.label ?? `Client ${fingerprint(client.fingerprint)}` }));
+  const picked = value.map((id) => id.toLowerCase());
+  // One that was revoked stays until it is taken off the list.
+  const gone = picked.filter((id) => !known.some((client) => client.id === id)).map((id) => ({ id, name: `Unknown device ${fingerprint(id)}` }));
+  const options = [...known, ...gone];
+  return (
+    <TextField
+      select
+      size="small"
+      label="Shared with"
+      value={picked}
+      disabled={disabled}
+      onChange={(event) => onChange(([] as string[]).concat(event.target.value as unknown as string[]))}
+      slotProps={{
+        inputLabel: { shrink: true },
+        select: {
+          multiple: true,
+          displayEmpty: true,
+          renderValue: (ids) =>
+            (ids as string[]).length === 0
+              ? "Every device that may take files"
+              : (ids as string[]).map((id) => options.find((option) => option.id === id)?.name ?? id).join(", "),
+        },
+      }}
+    >
+      {options.length === 0 && <MenuItem disabled>No paired clients</MenuItem>}
+      {options.map((option) => (
+        <MenuItem key={option.id} value={option.id}>
+          {option.name}
+        </MenuItem>
+      ))}
+    </TextField>
+  );
+}
+
+function SharedFolderListEditor({ value, onChange, disabled }: { value: SharedFolder[]; onChange: (value: SharedFolder[]) => void; disabled?: boolean }) {
+  const set = (index: number, change: Partial<SharedFolder>) =>
+    onChange(value.map((entry, i) => (i === index ? { ...entry, ...change } : entry)));
+  return (
+    <Stack sx={{ gap: 1.5 }}>
+      {value.map((entry, index) => (
+        <Stack key={index} sx={{ border: 1, borderColor: "divider", borderRadius: 2, p: 1.5, gap: 1.5 }}>
+          <Stack direction="row" sx={{ gap: 1, alignItems: "center" }}>
+            <TextField
+              label="Name"
+              value={entry.name}
+              disabled={disabled}
+              placeholder="Music"
+              onChange={(event) => set(index, { name: event.target.value.slice(0, 64) })}
+            />
+            <IconButton size="small" aria-label={`Stop sharing folder ${index + 1}`} disabled={disabled} onClick={() => onChange(value.filter((_, i) => i !== index))}>
+              <Close fontSize="small" />
+            </IconButton>
+          </Stack>
+          <TextField
+            label="Folder"
+            value={entry.path}
+            disabled={disabled}
+            placeholder="~/Music"
+            onChange={(event) => set(index, { path: event.target.value })}
+            slotProps={{ htmlInput: { spellCheck: false } }}
+          />
+          <DevicePicker value={entry.devices ?? []} disabled={disabled} onChange={(devices) => set(index, { devices })} />
+          <FormControlLabel
+            control={<Switch checked={entry.write ?? false} disabled={disabled} onChange={(event) => set(index, { write: event.target.checked })} />}
+            label={<Typography variant="body2">Devices that may send files can add some here</Typography>}
+          />
+        </Stack>
+      ))}
+      <Box>
+        <Button size="small" startIcon={<Add />} disabled={disabled} onClick={() => onChange([...value, { name: "", path: "", write: false }])}>
+          Share a folder
         </Button>
       </Box>
     </Stack>
@@ -524,6 +610,13 @@ export function FieldControl(props: ControlProps) {
           {error && <FormHelperText error>{error}</FormHelperText>}
         </>
       );
+    case "shared_folder_list":
+      return (
+        <>
+          <SharedFolderListEditor value={(value as SharedFolder[]) ?? []} disabled={disabled} onChange={onChange} />
+          {error && <FormHelperText error>{error}</FormHelperText>}
+        </>
+      );
     case "path_list":
       return (
         <>
@@ -566,7 +659,7 @@ export function FieldRow({
   children: ReactNode;
 }) {
   const inline = spec.kind.type === "bool";
-  const wide = ["command", "command_list", "prep_command_list", "named_command_list", "path_list", "text_list", "environment"].includes(spec.kind.type);
+  const wide = ["command", "command_list", "prep_command_list", "named_command_list", "shared_folder_list", "path_list", "text_list", "environment"].includes(spec.kind.type);
   return (
     // Stacks by the width the row gets, not the window's: menus and dialogs take part of it.
     <Box sx={{ containerType: "inline-size" }}>

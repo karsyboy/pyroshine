@@ -5,6 +5,7 @@ use crate::extensions::SessionOffers;
 use crate::session::SessionContext;
 use crate::session::SessionKeyData;
 use crate::session::SessionScope;
+use crate::session::application::StreamLimits;
 use crate::session::authorization::StreamAuthorization;
 use crate::session::error::SessionManagerError;
 use crate::session::keys::RtspKeyError;
@@ -255,8 +256,17 @@ impl<B: SessionBackend> SessionCore<B> {
 
 	pub(crate) async fn requested_hdr_mode(&self) -> Option<bool> {
 		let mut guard = self.lock().await;
+		if guard.live().is_some_and(|live| !live.record.limits().allows_hdr()) {
+			return Some(false);
+		}
 		let resumed = guard.resume_request.as_ref().and_then(|request| request.hdr);
 		resumed.or_else(|| guard.live().and_then(|live| live.record.context.hdr_mode))
+	}
+
+	/// The limits of the live application's stream.
+	pub(crate) async fn stream_limits(&self) -> StreamLimits {
+		let mut guard = self.lock().await;
+		guard.live().map(|live| live.record.limits()).unwrap_or_default()
 	}
 
 	/// What the operator set for the client that owns the session.
@@ -265,7 +275,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			.await
 			.authorization_tx
 			.as_ref()
-			.map(|authorization| authorization.borrow().options().settings)
+			.map(|authorization| authorization.borrow().options().settings.clone())
 			.unwrap_or_default()
 	}
 
@@ -337,15 +347,20 @@ impl<B: SessionBackend> SessionCore<B> {
 		let live = guard
 			.live()
 			.ok_or_else(|| "No session runs to negotiate.".to_string())?;
-		if live.record.context.application.mode.is_game() {
-			offer.select_game()
+		let limits = live.record.limits();
+		let mut video = if live.record.context.application.mode.is_game() {
+			offer.select_game(limits.allows_hdr())
 		} else {
 			let mask = live
 				.record
 				.desktop_codec_mask
 				.ok_or_else(|| "Desktop video capabilities are not ready.".to_string())?;
 			offer.select_desktop(mask)
-		}
+		}?;
+		video.fps = limits.fps(video.fps);
+		video.bitrate = limits.bitrate(video.bitrate);
+		video.limits = limits;
+		Ok(video)
 	}
 
 	/// Open every stream start latch of the live session (bench/external start).

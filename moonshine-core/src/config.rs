@@ -17,6 +17,7 @@ use crate::session::stream::StreamConfig;
 pub use crate::session::stream::control::input::gamepad::GamepadConfig;
 use crate::session::stream::video::EncoderTable;
 use crate::webserver::WebserverConfig;
+pub use crate::webserver::files::FilesConfig;
 
 /// The configuration file: user-editable settings, not yet checked (see
 /// [`ValidatedConfig`] and [`RuntimeConfig`]).
@@ -84,6 +85,8 @@ pub struct Config {
 
 	/// USB devices of the clients (off by default).
 	pub usb: crate::usb::UsbConfig,
+	/// File transfer with paired clients (off by default).
+	pub files: FilesConfig,
 }
 
 fn default_inhibit_sleep() -> bool {
@@ -162,6 +165,7 @@ impl Config {
 		self.history.validate()?;
 		self.sandbox.validate()?;
 		self.usb.validate()?;
+		self.files.validate()?;
 
 		for (path, mode) in [
 			("stream.lan_encryption_mode", self.stream.lan_encryption_mode),
@@ -218,6 +222,7 @@ impl Config {
 		for application in &self.applications {
 			let owner = format!("application '{}'", application.title);
 			application.frame_limit.validate(&owner)?;
+			application.stream_limits.validate(&owner)?;
 			application.gamepad.validate(&owner)?;
 			crate::session::application::validate_environment(&application.env, &owner)?;
 			crate::session::application::validate_prep_commands(&application.prep_command, &owner)?;
@@ -410,6 +415,7 @@ impl Default for Config {
 			inhibit_sleep: true,
 			sandbox: SandboxConfig::default(),
 			usb: Default::default(),
+			files: FilesConfig::default(),
 		}
 	}
 }

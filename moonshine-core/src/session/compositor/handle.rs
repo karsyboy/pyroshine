@@ -187,6 +187,7 @@ impl Compositor {
 		let requested = OutputMode {
 			width: context.width,
 			height: context.height,
+			picture: (context.width, context.height),
 			refresh_rate: context.refresh_rate,
 			hdr: context.hdr,
 			capture_pacing: CapturePacing::Fixed,
@@ -293,6 +294,7 @@ mod reconfigure_tests {
 		let mode = OutputMode {
 			width: 2880,
 			height: 1920,
+			picture: (2880, 1920),
 			refresh_rate: 120,
 			hdr: false,
 			capture_pacing: CapturePacing::Fixed,

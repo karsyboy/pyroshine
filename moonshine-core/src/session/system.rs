@@ -390,7 +390,9 @@ impl InitializedSession {
 			});
 		};
 		let pulse_socket_path = audio.pulse_socket_path.clone();
-		let extra_env = application_environment::snapshot(&context, capabilities.hdr());
+		let limits = context.application.stream_limits;
+		let hdr = capabilities.hdr() && limits.allows_hdr();
+		let extra_env = application_environment::snapshot(&context, hdr);
 
 		if launch_stop.is_shutdown_triggered() {
 			return Err(SessionFailure::cancelled());
@@ -409,13 +411,14 @@ impl InitializedSession {
 					wayland_display: display.wayland_display.clone(),
 					// Keep HDR-capable application paths enabled so a later reconnect can
 					// switch SDR/HDR without relaunching the application.
-					hdr: capabilities.hdr(),
+					hdr,
 					// Fixed for the application's lifetime: a resume at another frame
 					// rate keeps the limit the launching stream set.
 					frame_limit: frame_limit::resolve(
 						&frame_limit.for_client(context.options.settings.frame_limit),
 						&context.application.frame_limit,
 						context.refresh_rate,
+						limits.stream_max_fps,
 					),
 					extra_env,
 				},
@@ -470,10 +473,11 @@ impl LaunchedSession {
 	) -> Result<(), StreamError> {
 		self.capture.validate_video(video.format)?;
 		self.capture.set_scaling_fit(video.format.codec != VideoCodec::PyroWave);
-		let effective_hdr = self.capture.reconfigure(video.output_mode(capture_pacing)).await?;
-		if !hdr_state_acceptable(video.format.hdr, effective_hdr, self.capture.capabilities().hdr()) {
+		let output = video.output_mode(capture_pacing);
+		let effective_hdr = self.capture.reconfigure(output).await?;
+		if !hdr_state_acceptable(output.hdr, effective_hdr, self.capture.capabilities().hdr()) {
 			tracing::warn!(
-				requested_hdr = video.format.hdr,
+				requested_hdr = output.hdr,
 				effective_hdr,
 				"Compositor could not apply the negotiated HDR mode; refusing PLAY"
 			);
@@ -551,6 +555,7 @@ impl LaunchedSession {
 		let video_handle_for_resume = video_handle.clone();
 
 		// Start control stream — receives both handles.
+		let input_trouble = control_stream.input_trouble();
 		let control_ctx = ControlStreamContext {
 			keys_rx: context.keys.clone_rx().expect("session keys not initialized"),
 			authorization_rx,
@@ -578,6 +583,7 @@ impl LaunchedSession {
 				audio_handle: audio_handle_for_resume,
 				video_context: video_ctx,
 				audio_context: audio_ctx,
+				input_trouble,
 				_sleep_inhibitor: sleep_inhibitor,
 			},
 			latches,
@@ -597,6 +603,7 @@ pub(crate) struct ActiveSession {
 	audio_handle: stream::audio::AudioStartHandle,
 	video_context: VideoStreamContext,
 	audio_context: AudioStreamContext,
+	input_trouble: std::sync::Arc<stream::control::InputTrouble>,
 	/// Held while the session is active to keep the host awake; dropped on teardown.
 	/// Held: dropping it lets the host suspend again.
 	_sleep_inhibitor: Option<SleepInhibitor>,
@@ -609,6 +616,19 @@ impl ActiveSession {
 
 	pub(crate) fn listening(&self) -> std::sync::Arc<stream::audio::ListeningSwitches> {
 		self.audio_handle.listening().clone()
+	}
+
+	/// What is wrong with the stream now, by Stream Doctor's names, the most
+	/// disruptive first.
+	pub(crate) fn problems(&self) -> Vec<&'static str> {
+		[
+			(self.audio_handle.unconnected(), "sound_not_connected"),
+			(self.input_trouble.pads_fail(), "controller_driver"),
+			(self.input_trouble.input_refused(), "input_not_allowed"),
+		]
+		.into_iter()
+		.filter_map(|(wrong, problem)| wrong.then_some(problem))
+		.collect()
 	}
 
 	pub(crate) fn clipboard(&self) -> Option<capture::clipboard::Clipboard> {
@@ -641,10 +661,11 @@ impl ActiveSession {
 		self.capture.validate_video(context.format)?;
 		self.capture
 			.set_scaling_fit(context.format.codec != VideoCodec::PyroWave);
-		let effective_hdr = self.capture.reconfigure(context.output_mode(capture_pacing)).await?;
-		if !hdr_state_acceptable(context.format.hdr, effective_hdr, self.capture.capabilities().hdr()) {
+		let output = context.output_mode(capture_pacing);
+		let effective_hdr = self.capture.reconfigure(output).await?;
+		if !hdr_state_acceptable(output.hdr, effective_hdr, self.capture.capabilities().hdr()) {
 			tracing::warn!(
-				requested_hdr = context.format.hdr,
+				requested_hdr = output.hdr,
 				effective_hdr,
 				"Compositor could not apply the negotiated HDR mode"
 			);

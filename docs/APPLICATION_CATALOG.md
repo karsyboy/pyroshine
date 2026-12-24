@@ -103,13 +103,16 @@ skipped until they change. Nothing is fetched from the network.
 
 ## Play times and collections
 
-The native API tells clients when and how long a game was played, and which
-collections it is in (`app_scanner/play_data.rs`):
+The native API tells clients when and how long a game was played, which
+collections it is in, and whether an update waits, runs or is paused
+(`app_scanner/play_data.rs`):
 
 | Launcher | Source |
 | --- | --- |
 | Steam | `localconfig.vdf` and the cloud storage of the account whose settings changed last. Dynamic collections are left out, since only Steam can apply their rules, and so is the user's "hidden" one. |
+| Steam | `StateFlags` and the download's size in the manifests of installed games. Steam updates a game before it starts it. |
 | Lutris | `lastplayed` and `playtime` in `pga.db` |
+| Heroic | `store/timestamp.json` |
 
 Other launchers' games have none. A configured `[[application]]` that starts a Steam
 or Lutris game has that game's.

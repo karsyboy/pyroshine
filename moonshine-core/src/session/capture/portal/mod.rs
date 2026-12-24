@@ -290,6 +290,7 @@ mod takeover_tests {
 					.block_on(launched.reconfigure(OutputMode {
 						width: 2880,
 						height: 1920,
+						picture: (2880, 1920),
 						refresh_rate: 60,
 						hdr: false,
 						capture_pacing: super::super::CapturePacing::Fixed,
@@ -355,6 +356,7 @@ mod takeover_tests {
 					let configured = runtime.block_on(launched.reconfigure(OutputMode {
 						width,
 						height,
+						picture: (width, height),
 						refresh_rate,
 						hdr: false,
 						capture_pacing: super::super::CapturePacing::Fixed,

@@ -93,6 +93,7 @@ impl<B: SessionBackend> SessionCore<B> {
 					context: context.clone(),
 					foreground,
 					steam_game: None,
+					curtain: Default::default(),
 					streams: None,
 					application_unit: None,
 					pause: None,

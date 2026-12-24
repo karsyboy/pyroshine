@@ -115,6 +115,10 @@ impl Webserver {
 			mac_address: local_address.and_then(|address| get_mac_address(address.ip())),
 			https: tls.is_some(),
 			fingerprint: None,
+			socket: tls.as_ref().and_then(|_| {
+				let socket = std::os::fd::AsFd::as_fd(&connection).try_clone_to_owned();
+				socket.ok().map(std::sync::Arc::new)
+			}),
 		};
 		let connection = ActivityIo::new(connection, activity.clone());
 

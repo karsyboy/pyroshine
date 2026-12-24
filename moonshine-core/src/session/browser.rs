@@ -208,8 +208,9 @@ pub(crate) struct BrowserVideoOffer {
 }
 
 impl BrowserVideoOffer {
-	pub(crate) fn select_game(&self) -> Result<VideoStreamContext, String> {
-		self.select(self.game_codecs, self.game_hdr)
+	/// `hdr`: the application may stream in HDR.
+	pub(crate) fn select_game(&self, hdr: bool) -> Result<VideoStreamContext, String> {
+		self.select(self.game_codecs, self.game_hdr && hdr)
 	}
 
 	/// The desktop capture currently supplies SDR pixels. The browser has separate decoder

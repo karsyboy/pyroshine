@@ -280,6 +280,53 @@ mod ownership_tests {
 		h.stop().await;
 	}
 
+	/// What the Stream Doctor tells the client about its input.
+	#[tokio::test]
+	async fn missing_pads_and_refused_input_are_trouble_of_this_client_only() {
+		let stop = ShutdownManager::new();
+		let (tx, compositor) = calloop::channel::channel();
+		let create = |_: &GamepadInfo, _: FeedbackRoute, _: VirtualIdentity| -> std::io::Result<fake::Pad> {
+			Err(std::io::ErrorKind::PermissionDenied.into())
+		};
+		let handler = InputHandler::with_gamepads(tx, stop.clone(), Default::default(), Vec::new(), create).unwrap();
+		let trouble = handler.trouble();
+		let log = fake::Log::default();
+		let mut h = Harness {
+			handler,
+			compositor,
+			log,
+			stop,
+		};
+		let (owner, _rx) = mpsc::channel(16);
+		let settle = async |wanted: bool| {
+			for _ in 0..200 {
+				if trouble.pads_fail() == wanted {
+					return;
+				}
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+			panic!("pads_fail never became {wanted}");
+		};
+		assert!(!trouble.pads_fail() && !trouble.input_refused());
+		h.send(arrival(1, XBOX), &owner).await;
+		settle(true).await;
+		// It was unplugged.
+		h.send(update(0, 0, 0), &owner).await;
+		settle(false).await;
+
+		// The packet of a relative mouse movement.
+		let mut packet = vec![0x07, 0, 0, 0];
+		packet.extend([0, 1, 0, 1]);
+		h.handler.handle_raw_input(&packet, &owner).await;
+		assert!(!trouble.input_refused());
+		h.handler.permissions = ClientPermissions::NONE;
+		h.handler.handle_raw_input(&packet, &owner).await;
+		assert!(trouble.input_refused());
+		h.revoke().await;
+		assert!(!trouble.input_refused(), "the next client did nothing yet");
+		h.stop().await;
+	}
+
 	#[test]
 	fn a_launch_lists_controllers_as_their_arrivals_will() {
 		let listed = GamepadInfo::parse_list("0:2:255:1024, 3:1:3:0");

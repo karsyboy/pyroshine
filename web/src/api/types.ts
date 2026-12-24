@@ -229,6 +229,10 @@ export interface ClientPermissions {
   clipboard: boolean;
   /** Attach its USB devices to this PC. */
   usb: boolean;
+  /** Send files to the transfer folder and to shared folders that allow it. */
+  upload_files: boolean;
+  /** Take files from the transfer folder and the shared folders. */
+  download_files: boolean;
 }
 
 export type ClientFrameLimit = "off" | "stream" | { fps: number };
@@ -241,6 +245,8 @@ export interface ClientSettings {
   frame_limit: ClientFrameLimit | null;
   night_mode: boolean | null;
   headphone_surround: boolean | null;
+  /** The sandbox profile in which Steam runs for it. */
+  steam_profile: string | null;
 }
 
 export interface PairedClient {
@@ -504,6 +510,7 @@ export type FieldKind =
   | { type: "command_list" }
   | { type: "prep_command_list" }
   | { type: "named_command_list" }
+  | { type: "shared_folder_list" }
   | { type: "path_list"; expands: boolean }
   | { type: "text_list"; placeholder: string | null }
   | { type: "environment" }

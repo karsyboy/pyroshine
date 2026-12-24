@@ -476,6 +476,10 @@ pub struct ClientPermissions {
 	pub clipboard: bool,
 	/// Attach its USB devices to the host.
 	pub usb: bool,
+	/// Send files to the transfer folder, and to shared folders that allow it.
+	pub upload_files: bool,
+	/// Take files from the transfer folder and the shared folders.
+	pub download_files: bool,
 }
 
 impl ClientPermissions {
@@ -491,6 +495,8 @@ impl ClientPermissions {
 		commands: true,
 		clipboard: true,
 		usb: true,
+		upload_files: true,
+		download_files: true,
 	};
 	pub const NONE: Self = Self {
 		launch: false,
@@ -504,13 +510,15 @@ impl ClientPermissions {
 		commands: false,
 		clipboard: false,
 		usb: false,
+		upload_files: false,
+		download_files: false,
 	};
 }
 
 impl Default for ClientPermissions {
 	/// Only what a stream needs: not turning the host off, which nobody may be
 	/// there to undo, nor letting others in, running commands, reading what is
-	/// copied or plugging in devices.
+	/// copied, plugging in devices or touching files.
 	fn default() -> Self {
 		Self {
 			power: false,
@@ -518,6 +526,8 @@ impl Default for ClientPermissions {
 			commands: false,
 			clipboard: false,
 			usb: false,
+			upload_files: false,
+			download_files: false,
 			..Self::ALL
 		}
 	}
@@ -525,7 +535,7 @@ impl Default for ClientPermissions {
 
 /// How a paired client's streams differ from the configuration. `None` is what
 /// the configuration says.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClientSettings {
 	/// The most the client gets of what it asks for, in kbit/s.
@@ -536,16 +546,20 @@ pub struct ClientSettings {
 	pub frame_limit: Option<ClientFrameLimit>,
 	pub night_mode: Option<bool>,
 	pub headphone_surround: Option<bool>,
+	/// The sandbox profile, a home folder of its own, in which Steam runs when the
+	/// client starts it or one of its games.
+	pub steam_profile: Option<String>,
 }
 
 impl ClientSettings {
 	/// The names of the fields.
-	pub const NAMES: [&str; 5] = [
+	pub const NAMES: [&str; 6] = [
 		"max_bitrate_kbps",
 		"adaptive_bitrate",
 		"frame_limit",
 		"night_mode",
 		"headphone_surround",
+		"steam_profile",
 	];
 }
 
@@ -1112,6 +1126,8 @@ pub enum FieldKind {
 	/// Ordered pairs of Do and Undo argument vectors.
 	/// `{ name, command }` entries.
 	NamedCommandList,
+	/// `{ name, path, write, devices }` entries.
+	SharedFolderList,
 	PrepCommandList,
 	/// A list of paths.
 	PathList {

@@ -70,7 +70,7 @@ impl Refusal {
 		Self::new(StatusCode::CONFLICT, "no_session", "Nothing is running on this PC.")
 	}
 
-	fn not_owner() -> Self {
+	pub(super) fn not_owner() -> Self {
 		Self::new(
 			StatusCode::CONFLICT,
 			"not_session_owner",
@@ -78,7 +78,7 @@ impl Refusal {
 		)
 	}
 
-	fn response(self) -> Response<Full<Bytes>> {
+	pub(super) fn response(self) -> Response<Full<Bytes>> {
 		let error = json!({
 			"code": self.code,
 			"message": self.message,
@@ -103,17 +103,10 @@ impl Webserver {
 			.unwrap_or_else(Refusal::response)
 	}
 
-	async fn answer_native(&self, request: Request<hyper::body::Incoming>, caller: &Caller) -> Answer {
-		// A session may not end or change while its client's trust is revoked.
-		let authorization = if request.method() == Method::GET {
-			None
-		} else {
-			Some(self.client_manager.authorization_gate.read().await)
-		};
-		if self
-			.verify_paired_client(&caller.fingerprint, caller.address.ip())
-			.is_some()
-		{
+	/// The paired client that `caller` is, and what it may do.
+	pub(super) fn native_client<'a>(&self, caller: &'a Caller) -> Result<(&'a str, ClientPermissions), Refusal> {
+		let refused = self.verify_paired_client(&caller.fingerprint, caller.address.ip());
+		if refused.is_some() {
 			return Err(Refusal::new(
 				StatusCode::FORBIDDEN,
 				"not_paired",
@@ -121,7 +114,17 @@ impl Webserver {
 			));
 		}
 		let client = caller.fingerprint.as_deref().unwrap_or_default();
-		let permissions = self.client_manager.permissions(client);
+		Ok((client, self.client_manager.permissions(client)))
+	}
+
+	async fn answer_native(&self, request: Request<hyper::body::Incoming>, caller: &Caller) -> Answer {
+		// A session may not end or change while its client's trust is revoked.
+		let authorization = if request.method() == Method::GET {
+			None
+		} else {
+			Some(self.client_manager.authorization_gate.read().await)
+		};
+		let (client, permissions) = self.native_client(caller)?;
 		let route = request.uri().path().strip_prefix(PREFIX).unwrap_or_default().to_owned();
 		if (request.method(), route.as_str()) == (&Method::GET, crate::usb::TUNNEL_ROUTE) {
 			return self.usb_tunnel(request, client, permissions).await;
@@ -131,6 +134,9 @@ impl Webserver {
 			.get(header::IF_NONE_MATCH)
 			.and_then(|tag| tag.to_str().ok())
 			.map(str::to_owned);
+		if let Some(route) = route.strip_prefix("hub/") {
+			return self.hub_request(request, route, client, permissions).await;
+		}
 		let method = request.method().clone();
 		let body = match method {
 			Method::POST => read_body(request).await?,
@@ -156,11 +162,17 @@ impl Webserver {
 		no_arguments(&body)?;
 		match (method, route.as_str()) {
 			(Method::GET, "audio") => self.listening(client).await,
-			(Method::GET, "capabilities") => Ok(json_response(StatusCode::OK, &self.capabilities(permissions).await)),
+			(Method::GET, "capabilities") => Ok(json_response(
+				StatusCode::OK,
+				&self.capabilities(client, permissions).await,
+			)),
 			(Method::GET, "stream/doctor") => self.examine_stream(client, permissions).await,
 			(Method::GET, "power") => self.power_offer(client, permissions).await,
 			(Method::GET, "library") => self.native_library(client, known.as_deref()).await,
+			(Method::GET, "wake") => super::wake::status(caller.local_address.map(|local| local.ip())).await,
 			(Method::GET, "session") => self.native_session(client, permissions).await,
+			(Method::GET, "session/curtain") => self.curtain(client, permissions).await,
+			(Method::POST, "session/curtain/dismiss") => self.dismiss_curtain(client, permissions).await,
 			(Method::POST, "session/continue-here") => self.continue_here(client, permissions).await,
 			(Method::POST, "session/disconnect") => self.end_stream(client, permissions).await,
 			// Promises that the game keeps running. Game Mode's lives in its session
@@ -242,7 +254,7 @@ impl Webserver {
 		}
 	}
 
-	async fn capabilities(&self, permissions: ClientPermissions) -> Value {
+	pub(super) async fn capabilities(&self, client: &str, permissions: ClientPermissions) -> Value {
 		let mut features = [
 			"library",
 			"session",
@@ -251,18 +263,24 @@ impl Webserver {
 			"session.quick_suspend",
 			"stream.doctor_v2",
 			"clipboard.image",
+			"wake",
+			"hub.sync",
 		]
 		.map(String::from)
 		.to_vec();
 		features.extend(super::listening::FEATURES.map(String::from));
 		features.extend(self.power_features().await);
+		if self.offers.launch_curtain {
+			features.push("session.launch_curtain".into());
+		}
 		if self.webserver_config.enable_pairing {
 			features.push("pairing.approve".into());
 		}
 		if self.session_manager.usb().offered() {
 			features.push("usb".into());
 		}
-		json!({
+		features.extend(self.files.features().into_iter().map(String::from));
+		let mut capabilities = json!({
 			"api_version": VERSION,
 			"host": {
 				"name": self.name,
@@ -284,7 +302,11 @@ impl Webserver {
 				"pairing_approve": permissions.approve_devices,
 				"usb": permissions.usb,
 			},
-		})
+		});
+		for (name, granted) in self.files.grants(client, permissions) {
+			capabilities["permissions"][name] = granted.into();
+		}
+		capabilities
 	}
 
 	async fn native_library(&self, client: &str, known: Option<&str>) -> Answer {
@@ -360,7 +382,7 @@ fn hash(value: &impl Hash) -> u64 {
 	hasher.finish()
 }
 
-fn unix_ms(time: SystemTime) -> u64 {
+pub(super) fn unix_ms(time: SystemTime) -> u64 {
 	time.duration_since(UNIX_EPOCH)
 		.map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
@@ -382,6 +404,9 @@ fn library(catalog: &CatalogSnapshot, play: &PlayRecords, running: Option<i32>) 
 			let played = identity(entry).and_then(|identity| play.get(&identity));
 			if let Some(played) = played.filter(|played| !played.collections.is_empty()) {
 				game["collections"] = json!(played.collections);
+			}
+			if let Some(update) = played.and_then(|played| played.update) {
+				game["update"] = json!(update);
 			}
 			game.to_string().hash(&mut revision);
 			// Not part of the revision: playing changes nothing about the games.
@@ -446,7 +471,14 @@ fn artwork(entry: &CatalogEntry) -> Value {
 	if entry.artwork.is_empty() {
 		return json!({ "version": "" });
 	}
-	// Covers are kept offline until this changes.
+	json!({
+		"cover": format!("/appasset?appid={}&AssetType=2&AssetIdx=0", entry.id),
+		"version": artwork_version(entry),
+	})
+}
+
+/// Clients keep a cover until this changes. Reads the files' times and sizes.
+pub(super) fn artwork_version(entry: &CatalogEntry) -> String {
 	let files: Vec<_> = entry
 		.artwork
 		.iter()
@@ -459,10 +491,7 @@ fn artwork(entry: &CatalogEntry) -> Value {
 			)
 		})
 		.collect();
-	json!({
-		"cover": format!("/appasset?appid={}&AssetType=2&AssetIdx=0", entry.id),
-		"version": format!("{:016x}", hash(&files)),
-	})
+	format!("{:016x}", hash(&files))
 }
 
 /// Whether the client may take over, pause or end the session.
@@ -631,6 +660,7 @@ mod tests {
 				last_played: Some(1_788_025_796),
 				minutes: Some(minutes),
 				collections: collections.iter().map(|name| name.to_string()).collect(),
+				..Default::default()
 			};
 			library(&catalog, &[("steam:620".to_string(), data)].into(), None)
 		};

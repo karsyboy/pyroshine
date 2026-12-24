@@ -149,6 +149,8 @@ impl ClientManager {
 			commands: own.commands && new.commands,
 			clipboard: own.clipboard && new.clipboard,
 			usb: own.usb && new.usb,
+			upload_files: own.upload_files && new.upload_files,
+			download_files: own.download_files && new.download_files,
 		})
 	}
 }

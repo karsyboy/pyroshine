@@ -18,7 +18,7 @@ use crate::{
 	extensions::HostOffers,
 	hardware_metrics::HardwareMetrics,
 	ingress::Ingress,
-	session::{frame_limit::FrameLimitConfig, manager::SessionManager},
+	session::{frame_limit::FrameLimitConfig, manager::SessionManager, status::SessionPhase},
 	tls::TlsAcceptor,
 };
 
@@ -34,6 +34,9 @@ mod device_approval_tests;
 #[cfg(test)]
 mod native_api_tests;
 mod pairing;
+mod pake;
+#[cfg(test)]
+mod pake_tests;
 #[cfg(test)]
 mod security_tests;
 
@@ -42,8 +45,13 @@ mod authorization;
 pub(crate) mod clipboard;
 mod config;
 mod device_approval;
+pub(crate) mod files;
+mod hub;
+mod launch_curtain;
+mod link_probe;
 mod listening;
 mod native_api;
+mod network_path;
 mod parameters;
 mod power;
 mod replacement;
@@ -53,8 +61,10 @@ mod server_info;
 mod session;
 mod stream_doctor;
 mod usb_tunnel;
+mod wake;
 
 pub use self::config::WebserverConfig;
+pub(crate) use self::link_probe::VERSION as BANDWIDTH_PROBE_VERSION;
 use self::replacement::ReplacementConfirmations;
 use self::responses::{Rejection, bad_request, json_error, json_response, not_found};
 pub(crate) use self::server::WebLimits;
@@ -74,6 +84,7 @@ const PAIRED_ROUTES: &[&str] = &[
 	"/bitrate",
 	"/unpair",
 	"/api/hardware-metrics",
+	network_path::PATH,
 ];
 
 const END_STREAM_FIRST: &str = "End the stream before bandwidth calibration";
@@ -88,11 +99,14 @@ struct Caller {
 	https: bool,
 	/// Fingerprint of the TLS certificate the client presented.
 	fingerprint: Option<String>,
+	/// The HTTPS connection's socket, for the bandwidth probe to adjust.
+	socket: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
 }
 
 #[derive(Clone)]
 pub struct Webserver {
 	probe_slots: std::sync::Arc<tokio::sync::Semaphore>,
+	link_probe_slots: std::sync::Arc<tokio::sync::Semaphore>,
 	name: String,
 	rtsp_port: u16,
 	encryption_policy: crate::session::stream::encryption::EncryptionPolicy,
@@ -119,6 +133,9 @@ pub struct Webserver {
 	video: VideoNetwork,
 	/// The test of the way to a client with UDP packets.
 	udp_probes: udp_probe::UdpProbes,
+	files: std::sync::Arc<files::Files>,
+	/// The stream profiles that clients keep here.
+	hub: std::sync::Arc<hub::Hub>,
 	/// What clients last switched for their listeners.
 	listening_choices: std::sync::Arc<listening::ListeningChoices>,
 	limits: WebLimits,
@@ -159,8 +176,12 @@ impl Webserver {
 	) -> Result<Self, WebserverError> {
 		let settings = &runtime.settings;
 		let address = &settings.address;
+		let hub = hub::Hub::beside(client_manager.persistent_state().path());
 		let server = Self {
+			files: std::sync::Arc::new(files::Files::new(settings.files.clone())),
+			hub: std::sync::Arc::new(hub),
 			probe_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+			link_probe_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(link_probe::SLOTS)),
 			name: settings.name.clone(),
 			rtsp_port: settings.stream.port,
 			encryption_policy: settings.stream.encryption_policy(),
@@ -265,9 +286,16 @@ impl Webserver {
 			(&Method::GET, udp_probe::PATH) if caller.https => {
 				return Ok(self.udp_probe(&params, &caller).await);
 			},
+			(&Method::GET, link_probe::PATH) if caller.https => {
+				return Ok(self.link_probe(params.get("bytes").map(String::as_str), &caller).await);
+			},
+			(_, path) if caller.https && path.strip_prefix(native_api::PREFIX).is_some_and(files::serves) => {
+				return Ok(self.file_request(request, &caller).await);
+			},
 			(_, path) if caller.https && path.starts_with(native_api::PREFIX) => {
 				self.native_api(request, &caller).await
 			},
+			(_, pake::START | pake::FINISH) if caller.https => self.pair_with_pake(request, &caller).await,
 			(_, clipboard::PATH) if caller.https => self.clipboard(request, params, &caller).await,
 			(_, power::SLEEP_OFFER | power::SLEEP) if caller.https => self.sleep_action(request, &caller).await,
 			(&Method::GET, path) if caller.https && PAIRED_ROUTES.contains(&path) => {
@@ -299,6 +327,10 @@ impl Webserver {
 			tracing::warn!("Pairing is disabled in configuration.");
 			return bad_request("Pairing is disabled.".to_string());
 		}
+		self.pairing(caller).handle(params).await
+	}
+
+	fn pairing(&self, caller: &Caller) -> Pairing<'_> {
 		Pairing {
 			local_address: caller.local_address,
 			peer_address: caller.address,
@@ -307,8 +339,6 @@ impl Webserver {
 			approval_timeout: self.limits.pairing_approval_timeout,
 			shutdown: &self.shutdown,
 		}
-		.handle(params)
-		.await
 	}
 
 	/// [`PAIRED_ROUTES`], for a client whose certificate is trusted.
@@ -351,6 +381,7 @@ impl Webserver {
 			},
 			"/cancel" => self.cancel(fingerprint).await,
 			"/bitrate" => self.set_live_bitrate(params, fingerprint).await,
+			network_path::PATH => json_response(StatusCode::OK, &network_path::answer(caller.address.ip()).await),
 			"/api/hardware-metrics" => self.read_hardware_metrics(fingerprint).await,
 			_ => not_found(),
 		}
@@ -426,6 +457,29 @@ impl Webserver {
 			.header(udp_probe::PORT_HEADER, port)
 			.body(answer.boxed_unsync())
 			.expect("a valid response")
+	}
+
+	/// The HTTPS download a client chooses its first bitrate by.
+	async fn link_probe(&self, bytes: Option<&str>, caller: &Caller) -> Response<bandwidth::ResponseBody> {
+		let refuse = |status, message| json_error(status, message).map(BodyExt::boxed_unsync);
+		if let Some(refusal) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
+			return refusal.map(BodyExt::boxed_unsync);
+		}
+		let Some(bytes) = link_probe::requested(bytes) else {
+			return refuse(StatusCode::BAD_REQUEST, "The number of bytes is not a number");
+		};
+		// It would disturb whoever plays.
+		let client = caller.fingerprint.as_deref().unwrap_or_default();
+		if self.session_manager.client_session(client).await.0 == SessionPhase::Streaming {
+			return refuse(StatusCode::CONFLICT, "A stream is running");
+		}
+		let Ok(permit) = self.link_probe_slots.clone().try_acquire_owned() else {
+			return refuse(StatusCode::TOO_MANY_REQUESTS, "Other devices are measuring");
+		};
+		if let Some(socket) = &caller.socket {
+			link_probe::limit_unsent(std::os::fd::AsFd::as_fd(&**socket));
+		}
+		link_probe::response(bytes, permit)
 	}
 
 	fn operator_page_moved(&self) -> Response<Full<Bytes>> {

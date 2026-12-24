@@ -38,8 +38,9 @@ impl SessionManager {
 				};
 				// Validate the offer before launching. Desktop capability selection is deferred
 				// until its real GPU has been probed; this preliminary check assumes all codecs.
+				let limits = application.stream_limits;
 				let video = if application.mode.is_game() {
-					offer.select_game()?
+					offer.select_game(limits.allows_hdr())?
 				} else {
 					offer.select_desktop(u32::MAX)?
 				};
@@ -49,8 +50,8 @@ impl SessionManager {
 						application,
 						application_id,
 						launch_metadata,
-						resolution: (video.width, video.height),
-						refresh_rate: video.fps,
+						resolution: limits.screen(video.width, video.height),
+						refresh_rate: limits.fps(video.fps),
 						keys: crate::session::SessionKeys::Keys(keys),
 						audio_channels: audio.audio_config.channels,
 						audio_channel_mask: audio.audio_config.channel_mask,

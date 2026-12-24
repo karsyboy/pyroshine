@@ -5,16 +5,18 @@
 //!
 //! The client draws the screen and always lets the player leave it. It lifts it
 //! when the host says so or has said nothing for 10 s, so an unchanged state is
-//! repeated.
+//! repeated. The native API shows the same state and lets the player lift the screen
+//! there ([`SharedCurtain`]).
 //!
 //! Layout, little-endian: version u8, phase u8, flags u8, prompt u8, sequence
 //! u32, milliseconds since the start u32, launcher length u8, title length u16,
 //! reason length u16, and the three texts. After upstream Moonshine's
 //! `launch_curtain.rs` (37a24abe).
 
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use super::overlay::Message;
 use crate::session::status::ForegroundApplication;
@@ -39,19 +41,122 @@ const LIMIT_REASON: &str = "No window of the application came to the front withi
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-enum Phase {
+pub(crate) enum Phase {
 	Starting = 1,
 	AttentionNeeded = 4,
 	Ready = 5,
+	/// The player wants to see the PC's screen.
+	Dismissed = 6,
 	TimedOut = 7,
+}
+
+impl Phase {
+	/// Its name in the native API.
+	pub(crate) fn id(self) -> &'static str {
+		match self {
+			Self::Starting => "starting_app",
+			Self::AttentionNeeded => "attention_needed",
+			Self::Ready => "ready",
+			Self::Dismissed => "dismissed",
+			Self::TimedOut => "timed_out",
+		}
+	}
+
+	pub(crate) fn reason(self) -> Option<&'static str> {
+		(self == Self::TimedOut).then_some(LIMIT_REASON)
+	}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-enum Prompt {
+pub(crate) enum Prompt {
 	None = 0,
 	Update = 1,
 	Other = 3,
+}
+
+impl Prompt {
+	pub(crate) fn id(self) -> Option<&'static str> {
+		match self {
+			Self::None => None,
+			Self::Update => Some("update"),
+			Self::Other => Some("prompt"),
+		}
+	}
+}
+
+/// A session's screen as the native API shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShownCurtain {
+	/// Grows with every change. The first is 1.
+	pub revision: u64,
+	/// It covers the client's stream.
+	pub up: bool,
+	pub phase: Phase,
+	pub prompt: Prompt,
+	/// Since when `prompt` is there.
+	pub prompt_since: SystemTime,
+	/// When the application was started, once a stream runs.
+	pub started: Option<Instant>,
+}
+
+/// What the control stream and the native API share about the screen. One for
+/// each session.
+#[derive(Default)]
+pub(crate) struct SharedCurtain {
+	shown: Mutex<ShownCurtain>,
+	dismissed: Notify,
+}
+
+impl Default for ShownCurtain {
+	fn default() -> Self {
+		Self {
+			revision: 1,
+			up: false,
+			phase: Phase::Ready,
+			prompt: Prompt::None,
+			prompt_since: SystemTime::UNIX_EPOCH,
+			started: None,
+		}
+	}
+}
+
+impl std::fmt::Debug for SharedCurtain {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		self.shown().fmt(f)
+	}
+}
+
+impl SharedCurtain {
+	pub(crate) fn shown(&self) -> ShownCurtain {
+		*self.shown.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	/// The player wants to see the PC's screen. Without one that is up, nothing
+	/// happens.
+	pub(crate) fn dismiss(&self) -> bool {
+		let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+		if !shown.up {
+			return false;
+		}
+		shown.show(false, Phase::Dismissed, Prompt::None);
+		// The client hears of it from the control stream.
+		self.dismissed.notify_one();
+		true
+	}
+}
+
+impl ShownCurtain {
+	fn show(&mut self, up: bool, phase: Phase, prompt: Prompt) {
+		if (self.up, self.phase, self.prompt) == (up, phase, prompt) {
+			return;
+		}
+		if self.prompt != prompt {
+			self.prompt_since = SystemTime::now();
+		}
+		(self.up, self.phase, self.prompt) = (up, phase, prompt);
+		self.revision += 1;
+	}
 }
 
 /// The application's window was seen.
@@ -66,6 +171,7 @@ pub(crate) struct LaunchProgress {
 	pub foreground: watch::Receiver<Option<ForegroundApplication>>,
 	/// For a game that Steam starts; Steam's own windows are then not the game.
 	pub steam_game: Option<watch::Receiver<Option<SteamGame>>>,
+	pub shared: Arc<SharedCurtain>,
 }
 
 /// The window in front, as far as it matters here.
@@ -102,6 +208,8 @@ impl LaunchCurtain {
 	/// Another client; `asked` for the messages or not.
 	pub(super) fn begin(&mut self, asked: bool, now: Instant) {
 		let front = self.front();
+		let phase = if asked { Phase::Starting } else { Phase::Ready };
+		self.publish(asked, phase, Prompt::None);
 		self.curtain = asked.then(|| Curtain {
 			// A game that ran before the client came needs no wait.
 			since: match front {
@@ -114,7 +222,18 @@ impl LaunchCurtain {
 		});
 	}
 
-	/// The window in front or Steam's state changed. Never ends without a client
+	fn publish(&self, up: bool, phase: Phase, prompt: Prompt) {
+		let mut shown = self
+			.progress
+			.shared
+			.shown
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		shown.started = Some(self.progress.started);
+		shown.show(up, phase, prompt);
+	}
+
+	/// The window in front or Steam's state changed, or the player lifts the screen. Never ends without a client
 	/// that waits for it.
 	pub(super) async fn changed(&mut self) {
 		if self.curtain.is_none() {
@@ -136,6 +255,7 @@ impl LaunchCurtain {
 		tokio::select! {
 			() = steam => {},
 			() = foreground => {},
+			() = self.progress.shared.dismissed.notified() => {},
 		}
 	}
 
@@ -167,7 +287,11 @@ impl LaunchCurtain {
 			curtain.since = now;
 		}
 		let elapsed = now.saturating_duration_since(self.progress.started);
-		let (phase, prompt) = self.state(now, elapsed)?;
+		let dismissed = self.progress.shared.shown().phase == Phase::Dismissed;
+		let (phase, prompt) = match dismissed {
+			true => (Phase::Dismissed, Prompt::None),
+			false => self.state(now, elapsed)?,
+		};
 		let curtain = self.curtain.as_mut()?;
 		if curtain.last.is_some_and(|(sent, last_phase, last_prompt)| {
 			(last_phase, last_prompt) == (phase, prompt) && now.saturating_duration_since(sent) < REPEAT
@@ -191,12 +315,14 @@ impl LaunchCurtain {
 			""
 		};
 		let body = encode(phase, prompt, curtain.sequence, elapsed, launcher);
-		if matches!(phase, Phase::Ready | Phase::TimedOut) {
+		let up = matches!(phase, Phase::Starting | Phase::AttentionNeeded);
+		if !up {
 			self.curtain = None;
 		} else {
 			curtain.sequence = curtain.sequence.wrapping_add(1);
 			curtain.last = Some((now, phase, prompt));
 		}
+		self.publish(up, phase, prompt);
 		Some(Message {
 			message_type: MESSAGE_TYPE,
 			body,
@@ -245,10 +371,10 @@ impl LaunchCurtain {
 fn encode(phase: Phase, prompt: Prompt, sequence: u32, elapsed: Duration, launcher: &str) -> Vec<u8> {
 	let flags = match phase {
 		Phase::Ready => WINDOW_SEEN,
-		Phase::TimedOut => 0,
+		Phase::Dismissed | Phase::TimedOut => 0,
 		Phase::Starting | Phase::AttentionNeeded => DISMISSIBLE,
 	};
-	let reason = if phase == Phase::TimedOut { LIMIT_REASON } else { "" };
+	let reason = phase.reason().unwrap_or_default();
 	let mut body = vec![VERSION, phase as u8, flags, prompt as u8];
 	body.extend(sequence.to_le_bytes());
 	body.extend(u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX).to_le_bytes());
@@ -281,6 +407,7 @@ mod tests {
 				started: at,
 				foreground: front,
 				steam_game: steam_game.then_some(state),
+				shared: Default::default(),
 			});
 			curtain.begin(true, at);
 			Self {
@@ -388,12 +515,47 @@ mod tests {
 		assert_eq!(start.poll(60.0), None);
 	}
 
+	/// The native API shows what the client is told, and the player lifts the
+	/// screen from there.
+	#[test]
+	fn the_player_lifts_the_screen() {
+		let mut start = Start::new(true);
+		let shared = start.curtain.progress.shared.clone();
+		assert!(shared.shown().up);
+		start.steam_says(SteamGameState::Updating);
+		start.poll(0.0);
+		let shown = shared.shown();
+		assert_eq!(
+			(shown.up, shown.phase, shown.prompt),
+			(true, Phase::AttentionNeeded, Prompt::Update)
+		);
+		assert_ne!(shown.prompt_since, SystemTime::UNIX_EPOCH);
+		start.poll(2.0);
+		assert_eq!(shared.shown().revision, shown.revision, "only repeated");
+
+		assert!(shared.dismiss());
+		assert_eq!((shared.shown().up, shared.shown().phase), (false, Phase::Dismissed));
+		assert!(shared.shown().revision > shown.revision);
+		assert_eq!(start.poll(2.1), Some((6, 0)), "the client hears of it at once");
+		assert_eq!(start.poll(5.0), None);
+		assert!(!shared.dismiss(), "there is none");
+
+		// The next client starts with its own.
+		start.curtain.begin(true, start.at);
+		assert_eq!(start.poll(6.0), Some((4, 1)));
+		start.curtain.begin(false, start.at);
+		assert_eq!((shared.shown().up, shared.shown().phase), (false, Phase::Ready));
+		assert!(!shared.dismiss());
+	}
+
 	#[tokio::test]
 	async fn a_change_wakes_only_for_a_client_that_waits() {
 		let mut start = Start::new(true);
 		start.show("Game", false);
 		start.curtain.changed().await;
 		start.steam_says(SteamGameState::Running);
+		start.curtain.changed().await;
+		start.curtain.progress.shared.dismiss();
 		start.curtain.changed().await;
 		start.curtain.begin(false, start.at);
 		start.show("Other", false);
