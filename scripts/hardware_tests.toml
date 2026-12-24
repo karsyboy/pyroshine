@@ -281,6 +281,11 @@ requires = ["render-node", "vulkan-video-encode"]
 env = { MOONSHINE_TEST_GPU = "1" }
 
 [[test]]
+name = "session::stream::video::pipeline::convert::tests::first_read_keeps_imported_pixels_on_gpu"
+requires = ["render-node", "vulkan-video-encode"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
 name = "session::stream::video::pipeline::convert::tests::encoder_input_slots_rotate_on_gpu"
 requires = ["render-node", "vulkan-video-encode"]
 env = { MOONSHINE_TEST_GPU = "1" }

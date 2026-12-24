@@ -607,6 +607,16 @@ fn encoder_rate_control_limits_on_gpu() {
 	gpu::rate_control_limits();
 }
 
+/// The first read of an imported game image keeps its pixels, with every
+/// modifier the driver offers, compressed ones included
+/// (`MOONSHINE_TEST_GPU=1 ... first_read_keeps -- --ignored --nocapture`).
+#[test]
+#[ignore = "needs a Vulkan Video GPU: MOONSHINE_TEST_GPU=1"]
+fn first_read_keeps_imported_pixels_on_gpu() {
+	gpu::require();
+	gpu::first_reads();
+}
+
 /// Informational: GPU and wall time per conversion for aligned and
 /// unaligned extents (`MOONSHINE_TEST_GPU=1 ... converter_timing -- --ignored --nocapture`).
 #[test]
@@ -618,6 +628,7 @@ fn converter_timing_on_gpu() {
 
 mod gpu {
 	use crate::session::capture::frame::OverlayFormat;
+	use crate::session::stream::video::pipeline::dmabuf::{DmaBufImporter, DmaBufPlane};
 	use pixelforge::{
 		BitDepth as EncodeBitDepth, ChromaFormat as PixelFormat, EncodeConfig, Encoder, RateControl, StreamColor,
 	};
@@ -748,14 +759,20 @@ mod gpu {
 
 	/// One-shot command buffer on the compute queue.
 	fn submit(context: &VideoContext, record: impl FnOnce(vk::CommandBuffer)) {
+		submit_to(
+			context,
+			(context.compute_queue_family(), context.compute_queue()),
+			record,
+		);
+	}
+
+	/// [`submit`] on a chosen queue.
+	fn submit_to(context: &VideoContext, (family, queue): (u32, vk::Queue), record: impl FnOnce(vk::CommandBuffer)) {
 		let device = context.device();
 		// SAFETY: test-owned objects; waits for completion before returning.
 		unsafe {
 			let pool = device
-				.create_command_pool(
-					&vk::CommandPoolCreateInfo::default().queue_family_index(context.compute_queue_family()),
-					None,
-				)
+				.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family), None)
 				.unwrap();
 			let cmd = device
 				.allocate_command_buffers(
@@ -772,12 +789,12 @@ mod gpu {
 			let cmds = [cmd];
 			device
 				.queue_submit(
-					context.compute_queue(),
+					queue,
 					&[vk::SubmitInfo::default().command_buffers(&cmds)],
 					vk::Fence::null(),
 				)
 				.unwrap();
-			device.queue_wait_idle(context.compute_queue()).unwrap();
+			device.queue_wait_idle(queue).unwrap();
 			device.destroy_command_pool(pool, None);
 		}
 	}
@@ -1089,6 +1106,18 @@ mod gpu {
 		bytes: &[u8],
 		layers: (&Layers<'_>, &[TestLayer]),
 	) -> Result<reference::Agreement, String> {
+		check_use(context, case, source, bytes, layers, false)
+	}
+
+	/// [`check`]; with `first_use`, `source` is a DMA-BUF its producer released.
+	fn check_use(
+		context: &VideoContext,
+		case: &Case,
+		source: &DmaBufImport,
+		bytes: &[u8],
+		layers: (&Layers<'_>, &[TestLayer]),
+		first_use: bool,
+	) -> Result<reference::Agreement, String> {
 		let mut converter = InputConverter::create(
 			context.clone(),
 			ConverterConfig {
@@ -1114,7 +1143,7 @@ mod gpu {
 					view,
 					extent: case.source_extent,
 					scaled: false,
-					first_use: false,
+					first_use,
 				},
 				layers.0,
 			)
@@ -1135,6 +1164,256 @@ mod gpu {
 		let row = rows(case.extent);
 		let expected = reference::convert(case.format, case.color, case.frame, case.extent, &rgb, &row);
 		reference::compare(&expected, &actual, 1, &row)
+	}
+
+	/// A modifier of `format` with its plane count, for images that a game
+	/// renders to and the converter samples.
+	fn modifiers(context: &VideoContext, format: vk::Format) -> Vec<(u64, u32)> {
+		let query = |list: &mut vk::DrmFormatModifierPropertiesListEXT<'_>| {
+			let mut props = vk::FormatProperties2::default().push(list);
+			// SAFETY: a plain query with a live output chain.
+			unsafe {
+				context.instance().get_physical_device_format_properties2(
+					context.physical_device(),
+					format,
+					&mut props,
+				);
+			}
+		};
+		let mut count = vk::DrmFormatModifierPropertiesListEXT::default();
+		query(&mut count);
+		let mut found = vec![vk::DrmFormatModifierPropertiesEXT::default(); count.drm_format_modifier_count as usize];
+		query(&mut vk::DrmFormatModifierPropertiesListEXT::default().drm_format_modifier_properties(&mut found));
+		let needed = vk::FormatFeatureFlags::SAMPLED_IMAGE
+			| vk::FormatFeatureFlags::TRANSFER_DST
+			| vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+		found
+			.iter()
+			.filter(|m| m.drm_format_modifier_tiling_features.contains(needed))
+			.map(|m| (m.drm_format_modifier, m.drm_format_modifier_plane_count))
+			.collect()
+	}
+
+	/// Render a picture as a game does, release it to a foreign reader and
+	/// export it: a clear over the whole image, which compression stores as
+	/// metadata only, then `bytes` over its lower half if given.
+	fn foreign_picture(
+		context: &VideoContext,
+		(w, h): (u32, u32),
+		format: vk::Format,
+		(modifier, plane_count): (u64, u32),
+		clear: [f32; 4],
+		lower_half: Option<&[u8]>,
+	) -> Result<(DmaBufImport, Vec<DmaBufPlane>, std::os::fd::OwnedFd), String> {
+		let device = context.device();
+		let modifiers = [modifier];
+		let mut list = vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&modifiers);
+		let mut external =
+			vk::ExternalMemoryImageCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+		let info = vk::ImageCreateInfo::default()
+			.image_type(vk::ImageType::TYPE_2D)
+			.format(format)
+			.extent(vk::Extent3D {
+				width: w,
+				height: h,
+				depth: 1,
+			})
+			.mip_levels(1)
+			.array_layers(1)
+			.samples(vk::SampleCountFlags::TYPE_1)
+			.tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+			.usage(
+				vk::ImageUsageFlags::SAMPLED
+					| vk::ImageUsageFlags::TRANSFER_DST
+					| vk::ImageUsageFlags::COLOR_ATTACHMENT,
+			)
+			.push(&mut list)
+			.push(&mut external);
+		// SAFETY: test-owned objects on a live device; `submit_to` waits for
+		// the GPU before anything is freed.
+		let (image, memory, fd, planes) = unsafe {
+			let image = device.create_image(&info, None).map_err(|e| format!("image: {e}"))?;
+			let req = device.get_image_memory_requirements(image);
+			let ty = find_memory_type(context, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+				.map_err(|e| format!("memory type: {e:?}"))?;
+			let mut export =
+				vk::ExportMemoryAllocateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+			let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+			let memory = device
+				.allocate_memory(
+					&vk::MemoryAllocateInfo::default()
+						.allocation_size(req.size)
+						.memory_type_index(ty)
+						.push(&mut export)
+						.push(&mut dedicated),
+					None,
+				)
+				.map_err(|e| format!("memory: {e}"))?;
+			device
+				.bind_image_memory(image, memory, 0)
+				.map_err(|e| format!("bind: {e}"))?;
+			let fd = ash::khr::external_memory_fd::Device::load(context.instance(), device)
+				.get_memory_fd(
+					&vk::MemoryGetFdInfoKHR::default()
+						.memory(memory)
+						.handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT),
+				)
+				.map_err(|e| format!("export: {e}"))?;
+			let planes: Vec<DmaBufPlane> = (0..plane_count)
+				.map(|plane| {
+					let aspect = [
+						vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
+						vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
+						vk::ImageAspectFlags::MEMORY_PLANE_2_EXT,
+						vk::ImageAspectFlags::MEMORY_PLANE_3_EXT,
+					][plane as usize];
+					let layout =
+						device.get_image_subresource_layout(image, vk::ImageSubresource::default().aspect_mask(aspect));
+					DmaBufPlane {
+						fd,
+						offset: layout.offset as u32,
+						stride: layout.row_pitch as u32,
+						modifier,
+					}
+				})
+				.collect();
+			(
+				image,
+				memory,
+				<std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd),
+				planes,
+			)
+		};
+		let staging = lower_half.map(|bytes| {
+			let staging = host_buffer(context, bytes.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC);
+			// SAFETY: the mapping holds bytes.len() bytes.
+			unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), staging.2, bytes.len()) };
+			staging
+		});
+		let (family, queue) = (context.graphics_queue_family(), context.graphics_queue());
+		let color = vk::ImageAspectFlags::COLOR;
+		submit_to(context, (family, queue), |cmd| unsafe {
+			let start = image_barrier(
+				image,
+				vk::ImageLayout::UNDEFINED,
+				vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+				color,
+			);
+			barrier(context, cmd, &[start]);
+			device.cmd_clear_color_image(
+				cmd,
+				image,
+				vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+				&vk::ClearColorValue { float32: clear },
+				&[color_range()],
+			);
+			if let Some(staging) = &staging {
+				let written = image_barrier(
+					image,
+					vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+					vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+					color,
+				);
+				barrier(context, cmd, &[written]);
+				device.cmd_copy_buffer_to_image(
+					cmd,
+					staging.0,
+					image,
+					vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+					&[vk::BufferImageCopy {
+						image_subresource: vk::ImageSubresourceLayers {
+							aspect_mask: color,
+							mip_level: 0,
+							base_array_layer: 0,
+							layer_count: 1,
+						},
+						image_offset: vk::Offset3D {
+							x: 0,
+							y: (h / 2) as i32,
+							z: 0,
+						},
+						image_extent: vk::Extent3D {
+							width: w,
+							height: h - h / 2,
+							depth: 1,
+						},
+						..Default::default()
+					}],
+				);
+			}
+			let release = image_barrier(
+				image,
+				vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+				vk::ImageLayout::GENERAL,
+				color,
+			)
+			.src_queue_family_index(family)
+			.dst_queue_family_index(dmabuf_producer_family(context.has_queue_family_foreign()));
+			barrier(context, cmd, &[release]);
+		});
+		if let Some(staging) = staging {
+			free_buffer(context, staging);
+		}
+		Ok((DmaBufImport::for_test(context.clone(), image, memory, w, h), planes, fd))
+	}
+
+	pub(super) fn first_reads() {
+		let context = context();
+		eprintln!("device: {}", device_name(&context));
+		let importer = DmaBufImporter::new(context.clone());
+		let (mut failures, mut rng, mut read) = (Vec::new(), Rng(0xf1), 0);
+		let format = vk::Format::B8G8R8A8_UNORM;
+		let (w, h) = (1280u32, 720u32);
+		let upper = (w * (h / 2) * 4) as usize;
+		for modifier in modifiers(&context, format) {
+			for lower_half in [false, true] {
+				// BGRA code values 51, 102, 204: exact in 8 bits.
+				let mut bytes = [51u8, 102, 204, 255].repeat((w * h) as usize);
+				if lower_half {
+					let detail = pattern(&mut rng, format, (w, h));
+					bytes[upper..].copy_from_slice(&detail[upper..]);
+				}
+				let label = format!(
+					"modifier {:#018x}, {} planes, {}",
+					modifier.0,
+					modifier.1,
+					if lower_half { "half detailed" } else { "one color" }
+				);
+				let picture = foreign_picture(
+					&context,
+					(w, h),
+					format,
+					modifier,
+					[0.8, 0.4, 0.2, 1.0],
+					lower_half.then(|| &bytes[upper..]),
+				);
+				let (_owner, planes, _fd) = match picture {
+					Ok(picture) => picture,
+					Err(e) => {
+						eprintln!("{label}: skipped, {e}");
+						continue;
+					},
+				};
+				let case = Case {
+					frame: (w, h),
+					extent: tight_extent(ConvertFormat::Nv12, (w, h)),
+					format: ConvertFormat::Nv12,
+					source_format: format,
+					source_extent: (w, h),
+					color: BT709_LIMITED,
+				};
+				// Production imports a buffer again for every frame.
+				for frame in 1..=2 {
+					let result = importer
+						.import(w, h, format, &planes)
+						.and_then(|import| check_use(&context, &case, &import, &bytes, (&[None, None], &[]), true));
+					assert_agreement(&format!("{label}, frame {frame}"), result, &mut failures);
+				}
+				read += 1;
+			}
+		}
+		assert!(read > 0, "no modifier could be exported and read");
+		assert!(failures.is_empty(), "{}", failures.join("\n"));
 	}
 
 	/// At most this share of samples may sit on the other side of a rounding
