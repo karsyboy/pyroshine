@@ -1,10 +1,11 @@
 //! Device support queries for encode formats.
 
 use super::bframes::{BFrameSupport, av1_support, h264_support, h265_support};
+use super::capabilities::EncoderCapabilities;
 use super::codec::query_video_capabilities;
 use super::profile::{av1_profile, h264_profile_idc, h265_profile_idc};
 use super::rgb::rgb_conversion_profile;
-use super::{BitDepth, ChromaFormat, Codec};
+use super::{BitDepth, ChromaFormat, Codec, EncodeConfig};
 use crate::vulkan::VideoContext;
 use ash::vk;
 use ash::vk::TaggedStructure;
@@ -51,6 +52,35 @@ impl VideoContext {
             result,
         )
         .is_some()
+    }
+
+    /// Check whether the device can encode pictures of `width` x `height` with
+    /// `codec` in the given chroma format and bit depth: whether an
+    /// [`Encoder`](crate::Encoder) of that size is within the device's limit.
+    /// For packed 4:4:4, ask for
+    /// [`packed_yuv444_size`](crate::packed_yuv444_size).
+    pub fn supports_encode_size(
+        &self,
+        codec: Codec,
+        chroma_format: ChromaFormat,
+        bit_depth: BitDepth,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        if !self.supports_encode(codec) {
+            return false;
+        }
+        // The encoder's own query and rule, so that this never disagrees with it.
+        let mut config = EncodeConfig::new(codec, width, height);
+        config.chroma_format = chroma_format;
+        config.bit_depth = bit_depth;
+        match EncoderCapabilities::query(self, &config) {
+            Ok(caps) => caps.coded_extent(codec, width, height).is_ok(),
+            Err(error) => {
+                tracing::debug!("{codec:?} size limit {chroma_format:?} {bit_depth:?}: {error}");
+                false
+            }
+        }
     }
 
     /// Check what the device can do with B-frames for `codec` in the given

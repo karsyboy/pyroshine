@@ -201,6 +201,3 @@ index 00240f9..3ec84e0 100644
                  memory_properties,
                  device_properties,
                  supported_encode_codecs: encode_plan.map(|e| e.codecs.clone()).unwrap_or_default(),
--- 
-2.56.1
-

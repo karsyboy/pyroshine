@@ -19,10 +19,10 @@ Subject: [PATCH 03/13] Expose encoder capabilities and actual extents from
  create mode 100644 src/encoder/capabilities.rs
 
 diff --git a/src/encoder/api.rs b/src/encoder/api.rs
-index 5c3b20e..2db8e90 100644
+index 3e59433..57df670 100644
 --- a/src/encoder/api.rs
 +++ b/src/encoder/api.rs
-@@ -152,6 +152,25 @@ impl Encoder {
+@@ -156,6 +156,25 @@ impl Encoder {
          })
      }
  
@@ -49,12 +49,12 @@ index 5c3b20e..2db8e90 100644
      pub fn conversion(&self) -> Conversion {
          self.conversion
 diff --git a/src/encoder/av1/init.rs b/src/encoder/av1/init.rs
-index 672ef13..082dee3 100644
+index 49ea2d2..66972a7 100644
 --- a/src/encoder/av1/init.rs
 +++ b/src/encoder/av1/init.rs
 @@ -1,4 +1,4 @@
--use super::{Av1, MIN_BITSTREAM_BUFFER_SIZE, SUPERBLOCK_SIZE};
-+use super::{Av1, MIN_BITSTREAM_BUFFER_SIZE};
+-use super::{Av1, MIN_BITSTREAM_BUFFER_SIZE, SUPERBLOCK_SIZE, level};
++use super::{Av1, MIN_BITSTREAM_BUFFER_SIZE, level};
  use crate::encoder::references::ReferenceSet;
  
  use crate::converter::RgbFormat;
@@ -321,7 +321,7 @@ index 0000000..7c7d666
 +    }
 +}
 diff --git a/src/encoder/codec.rs b/src/encoder/codec.rs
-index 206d837..5f53367 100644
+index 3f1a944..5f53367 100644
 --- a/src/encoder/codec.rs
 +++ b/src/encoder/codec.rs
 @@ -26,8 +26,8 @@ use crate::encoder::pipeline::{
@@ -366,7 +366,7 @@ index 206d837..5f53367 100644
  }
  
  /// Check `config.quality_level` against the device's
-@@ -1306,6 +1312,7 @@ pub(crate) fn query_video_caps(
+@@ -1306,27 +1312,10 @@ pub(crate) fn query_video_caps(
          min_bitstream_buffer_size_alignment: capabilities.min_bitstream_buffer_size_alignment,
          flags: capabilities.flags,
          std_header_version: capabilities.std_header_version,
@@ -374,10 +374,33 @@ index 206d837..5f53367 100644
      })
  }
  
-@@ -1350,33 +1357,13 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
+-/// The coded extent for a picture of `size`: aligned to lcm(codec block size,
+-/// device granularity), then clamped up to the device minimum and re-aligned.
+-pub(crate) fn aligned_extent(
+-    size: (u32, u32),
+-    align_unit: u32,
+-    granularity: vk::Extent2D,
+-    min: vk::Extent2D,
+-) -> (u32, u32) {
+-    let side = |size: u32, granularity: u32, min: u32| {
+-        let align = lcm(align_unit, granularity.max(1));
+-        align_up(align_up(size, align).max(min), align)
+-    };
+-    (
+-        side(size.0, granularity.width, min.width),
+-        side(size.1, granularity.height, min.height),
+-    )
+-}
+-
+ /// Width of the encoder input images for a coded width.
+ ///
+ /// Pyroshine local change: input images are 64 texels wide-aligned (within
+@@ -1366,29 +1355,15 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
+     let capabilities = req.caps;
+     check_b_frame_support(config, req.b_frame_support)?;
  
-     // Align the coded extent to lcm(codec block size, device granularity), then
-     // clamp up to the device minimum and re-align.
++    // Align the coded extent to lcm(codec block size, device granularity), then
++    // clamp up to the device minimum and re-align.
 +    let public_caps = super::EncoderCapabilities::from_caps(capabilities);
 +    let coded_extent = public_caps.coded_extent(config.codec, width, height)?;
 +    let input_image_extent = public_caps.input_image_extent(config.codec, width, height)?;
@@ -385,15 +408,11 @@ index 206d837..5f53367 100644
 +    let aligned_height = coded_extent.height;
      let gran_w = capabilities.picture_access_granularity.width.max(1);
      let gran_h = capabilities.picture_access_granularity.height.max(1);
--    let align_w = lcm(req.align_unit, gran_w);
--    let align_h = lcm(req.align_unit, gran_h);
--    let aligned_width = align_up(
--        align_up(width, align_w).max(capabilities.min_coded_extent.width),
--        align_w,
--    );
--    let aligned_height = align_up(
--        align_up(height, align_h).max(capabilities.min_coded_extent.height),
--        align_h,
+-    let (aligned_width, aligned_height) = aligned_extent(
+-        (width, height),
+-        req.align_unit,
+-        capabilities.picture_access_granularity,
+-        capabilities.min_coded_extent,
 -    );
 -    if aligned_width > capabilities.max_coded_extent.width
 -        || aligned_height > capabilities.max_coded_extent.height
@@ -413,7 +432,7 @@ index 206d837..5f53367 100644
      tracing::info!(
          "Using coded extent {}x{} (granularity {}x{}, min {}x{}, max {}x{})",
          aligned_width,
-@@ -1616,7 +1603,7 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
+@@ -1628,7 +1603,7 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
      let pipeline = EncodePipeline::new(&PipelineConfig {
          context,
          aligned_height,
@@ -422,7 +441,7 @@ index 206d837..5f53367 100644
          picture_format,
          rgb_input: req.rgb_input.is_some(),
          chroma_format: config.chroma_format,
-@@ -1644,6 +1631,8 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
+@@ -1656,6 +1631,8 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
          session,
          session_params: vk::VideoSessionParametersKHR::null(),
          session_memory,
@@ -462,7 +481,7 @@ index 757d9c2..ed8d822 100644
              // The same limit as H.264, which is well within the 16-bit POC
              // distances a reference picture set can name.
 diff --git a/src/encoder/mod.rs b/src/encoder/mod.rs
-index 90e0bf9..6b12048 100644
+index 9a8afe1..8533747 100644
 --- a/src/encoder/mod.rs
 +++ b/src/encoder/mod.rs
 @@ -7,6 +7,8 @@
@@ -529,11 +548,93 @@ index 1c8fcb6..50b5ce7 100644
 -        assert_eq!(align_up(130, lcm(32, 16)), 160);
 -    }
  }
+diff --git a/src/encoder/support.rs b/src/encoder/support.rs
+index 2a82c42..3b2d44d 100644
+--- a/src/encoder/support.rs
++++ b/src/encoder/support.rs
+@@ -1,10 +1,11 @@
+ //! Device support queries for encode formats.
+ 
+ use super::bframes::{BFrameSupport, av1_support, h264_support, h265_support};
+-use super::codec::{aligned_extent, query_video_capabilities};
++use super::capabilities::EncoderCapabilities;
++use super::codec::query_video_capabilities;
+ use super::profile::{av1_profile, h264_profile_idc, h265_profile_idc};
+ use super::rgb::rgb_conversion_profile;
+-use super::{BitDepth, ChromaFormat, Codec};
++use super::{BitDepth, ChromaFormat, Codec, EncodeConfig};
+ use crate::vulkan::VideoContext;
+ use ash::vk;
+ use ash::vk::TaggedStructure;
+@@ -17,9 +18,6 @@ pub(crate) struct ProfileCaps {
+     pub b_frames: BFrameSupport,
+     /// `VkVideoEncodeCapabilitiesKHR::maxQualityLevels`.
+     pub max_quality_levels: u32,
+-    pub picture_access_granularity: vk::Extent2D,
+-    pub min_coded_extent: vk::Extent2D,
+-    pub max_coded_extent: vk::Extent2D,
+ }
+ 
+ /// Why [`VideoContext::query_encode_profile`] has no answer to give.
+@@ -72,25 +70,17 @@ impl VideoContext {
+         if !self.supports_encode(codec) {
+             return false;
+         }
+-        let align_unit = match codec {
+-            Codec::H264 => super::h264::MB_SIZE,
+-            Codec::H265 => super::h265::CTB_SIZE,
+-            Codec::AV1 => super::av1::SUPERBLOCK_SIZE,
+-        };
+-        let result = self.query_encode_profile(codec, chroma_format, bit_depth, None, |_, caps| {
+-            let (width, height) = aligned_extent(
+-                (width, height),
+-                align_unit,
+-                caps.picture_access_granularity,
+-                caps.min_coded_extent,
+-            );
+-            width <= caps.max_coded_extent.width && height <= caps.max_coded_extent.height
+-        });
+-        report(
+-            &format!("{codec:?} size limit {chroma_format:?} {bit_depth:?}"),
+-            result,
+-        )
+-        .unwrap_or(false)
++        // The encoder's own query and rule, so that this never disagrees with it.
++        let mut config = EncodeConfig::new(codec, width, height);
++        config.chroma_format = chroma_format;
++        config.bit_depth = bit_depth;
++        match EncoderCapabilities::query(self, &config) {
++            Ok(caps) => caps.coded_extent(codec, width, height).is_ok(),
++            Err(error) => {
++                tracing::debug!("{codec:?} size limit {chroma_format:?} {bit_depth:?}: {error}");
++                false
++            }
++        }
+     }
+ 
+     /// Check what the device can do with B-frames for `codec` in the given
+@@ -192,16 +182,10 @@ impl VideoContext {
+                 match query_video_capabilities(self, &profile_info, &mut caps) {
+                     vk::Result::SUCCESS => {
+                         let max_active = caps.max_active_reference_pictures;
+-                        let picture_access_granularity = caps.picture_access_granularity;
+-                        let min_coded_extent = caps.min_coded_extent;
+-                        let max_coded_extent = caps.max_coded_extent;
+                         let vendor_id = self.device_properties().vendor_id;
+                         let caps = ProfileCaps {
+                             b_frames: $b_frames(vendor_id, &codec_caps, max_active),
+                             max_quality_levels: encode_caps.max_quality_levels,
+-                            picture_access_granularity,
+-                            min_coded_extent,
+-                            max_coded_extent,
+                         };
+                         Ok(then(&profile_info, caps))
+                     }
 diff --git a/src/lib.rs b/src/lib.rs
-index bba13d1..aced163 100644
+index cffc50a..28b944b 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -568,7 +568,8 @@ pub use encoder::external::{DmaBuf, DmaBufFormat, DmaBufImage, DmaBufModifier, D
+@@ -569,7 +569,8 @@ pub use encoder::external::{DmaBuf, DmaBufFormat, DmaBufImage, DmaBufModifier, D
  pub use encoder::{
      BFrameReferences, BFrameSupport, BitDepth, ChromaFormat, Codec, ColorDescription, Dimensions,
      EncodeConfig, EncodeContentHint, EncodeFuture, EncodeUsageHint, EncodedPacket, Encoder,
@@ -563,6 +664,3 @@ index 61a714a..4b9e42c 100644
  /// Align a value up to the next multiple of the given alignment.
  pub(crate) fn align_up(value: u32, alignment: u32) -> u32 {
      if alignment <= 1 {
--- 
-2.56.1
-

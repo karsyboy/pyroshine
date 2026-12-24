@@ -323,6 +323,3 @@ index c968f04..00240f9 100644
                  supported_decode_codecs,
                  has_push_descriptor: encode_plan.is_some_and(|e| e.push_descriptor)
                      || plan.has_pyrowave(),
--- 
-2.56.1
-

@@ -1,5 +1,5 @@
 diff --git a/src/encoder/api.rs b/src/encoder/api.rs
-index 254a938..8be5f48 100644
+index f7e9486..84eef17 100644
 --- a/src/encoder/api.rs
 +++ b/src/encoder/api.rs
 @@ -8,7 +8,9 @@ use super::frame::{Frame, FrameSource, InputSlot};
@@ -13,7 +13,7 @@ index 254a938..8be5f48 100644
  use crate::converter::ColorConverter;
  use crate::error::{PixelForgeError, Result};
  use crate::sync::TimelinePoint;
-@@ -175,6 +177,14 @@ impl Encoder {
+@@ -179,6 +181,14 @@ impl Encoder {
          self.inner.common().input_image_extent
      }
  
@@ -29,10 +29,10 @@ index 254a938..8be5f48 100644
      pub fn conversion(&self) -> Conversion {
          self.conversion
 diff --git a/src/encoder/mod.rs b/src/encoder/mod.rs
-index ff08b49..dbe7917 100644
+index e8218a2..6c11e4b 100644
 --- a/src/encoder/mod.rs
 +++ b/src/encoder/mod.rs
-@@ -813,7 +813,7 @@ impl EncodeConfig {
+@@ -881,7 +881,7 @@ impl EncodeConfig {
  pub use api::Encoder;
  pub use bframes::{BFrameReferences, BFrameSupport, MAX_B_FRAMES};
  pub use frame::{Frame, InputSlot};
@@ -206,10 +206,10 @@ index 41560c5..3032fab 100644
 +    }
 +}
 diff --git a/src/lib.rs b/src/lib.rs
-index 46ae30f..ac57f63 100644
+index 192139b..1ac18c4 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -569,7 +569,7 @@ pub use encoder::{
+@@ -570,7 +570,7 @@ pub use encoder::{
      BFrameReferences, BFrameSupport, BitDepth, ChromaFormat, ChromaLocation, Codec,
      ColorDescription, Dimensions, EncodeConfig, EncodeContentHint, EncodeFuture, EncodeUsageHint,
      EncodedPacket, Encoder, EncoderCapabilities, EncoderTuningMode, Frame, FrameRate, FrameType,

@@ -10,10 +10,10 @@ Subject: [PATCH 04/13] Select the capture device by DRM identity with PCI
  2 files changed, 162 insertions(+), 1 deletion(-)
 
 diff --git a/src/lib.rs b/src/lib.rs
-index aced163..ca2fd86 100644
+index 28b944b..7c3bef9 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -578,7 +578,7 @@ pub use encoder::{
+@@ -579,7 +579,7 @@ pub use encoder::{
  pub use error::PixelForgeError;
  pub use image::{DownloadedFrame, YuvDownloader, YuvLayout, YuvUploader};
  pub use sync::TimelinePoint;
@@ -252,6 +252,3 @@ index f0a8983..fcc905a 100644
 +        );
 +    }
 +}
--- 
-2.56.1
-

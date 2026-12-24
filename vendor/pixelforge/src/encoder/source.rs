@@ -110,6 +110,7 @@ pub(crate) struct Plan {
 pub(crate) fn target_space(color: &StreamColor) -> Option<(ColorSpec, ColorRange)> {
     match *color {
         StreamColor::Sdr { range } => Some((ColorSpec::Srgb, range)),
+        StreamColor::Sdr601 { range } => Some((ColorSpec::Bt601, range)),
         StreamColor::Hdr10 { range } => Some((ColorSpec::Bt2020Pq, range)),
         StreamColor::Hlg { range } => Some((ColorSpec::Bt2020Hlg, range)),
         StreamColor::Other(_) => None,
@@ -127,10 +128,31 @@ fn shader_output(chroma_format: ChromaFormat, bit_depth: BitDepth) -> Option<Out
     }
 }
 
+/// Check that a packed picture and the coded size agree: both are public.
+fn check_packed_size(config: &EncodeConfig) -> Result<()> {
+    let Some((width, height)) = config.packed_picture else {
+        return Ok(());
+    };
+    let coded = (config.dimensions.width, config.dimensions.height);
+    let expected = super::packed_yuv444_size(width, height);
+    if width == 0 || height == 0 || coded != expected {
+        return Err(PixelForgeError::InvalidInput(format!(
+            "a {width}x{height} picture packs into {}x{}, not {}x{}",
+            expected.0, expected.1, coded.0, coded.1
+        )));
+    }
+    Ok(())
+}
+
 /// Pick the conversion for `config` on this device.
 pub(crate) fn plan(context: &VideoContext, config: &EncodeConfig) -> Result<Plan> {
     let rgb = match config.source {
         Source::Yuv => {
+            if config.packed_picture.is_some() {
+                return Err(PixelForgeError::InvalidInput(
+                    "packing 4:4:4 needs an RGB source".to_string(),
+                ));
+            }
             if config.conversion != ConversionPreference::Auto {
                 return Err(PixelForgeError::InvalidInput(format!(
                     "conversion preference {:?} needs an RGB source",
@@ -152,6 +174,12 @@ pub(crate) fn plan(context: &VideoContext, config: &EncodeConfig) -> Result<Plan
             config.color
         ))
     })?;
+    if config.packed_picture.is_some() && config.chroma_format != ChromaFormat::Yuv420 {
+        return Err(PixelForgeError::InvalidInput(
+            "packed 4:4:4 is carried in a 4:2:0 stream".to_string(),
+        ));
+    }
+    check_packed_size(config)?;
     let encoder = encoder_conversion(context, config, &rgb, target);
     let shader = shader_conversion(context, config, &rgb, target, range);
 
@@ -202,6 +230,9 @@ fn encoder_conversion(
             "RGB input: {reason}"
         )))
     };
+    if config.packed_picture.is_some() {
+        return no("only the colour converter packs 4:4:4".to_string());
+    }
     if rgb.scales_to(config.dimensions.width, config.dimensions.height) {
         return no(format!(
             "{:?} frames have to be scaled to {}x{}, which only the colour converter does",
@@ -211,7 +242,10 @@ fn encoder_conversion(
     if !context.has_video_encode_rgb_conversion() {
         return not_here("the device has no VK_VALVE_video_encode_rgb_conversion".to_string());
     }
-    if rgb.color != target {
+    // BT.601 is sRGB with another matrix.
+    let only_matrix =
+        rgb.color == target || (rgb.color == ColorSpec::Srgb && target == ColorSpec::Bt601);
+    if !only_matrix {
         return no(format!(
             "{:?} to {target:?} needs more than a YUV matrix",
             rgb.color
@@ -268,6 +302,7 @@ fn shader_conversion(
     );
     converter.reference_white_nits = rgb.reference_white_nits;
     converter.input_size = rgb.size;
+    converter.packed_picture = config.packed_picture;
     if !converter.conversion_supported() {
         return Err(converter.unsupported_conversion());
     }
@@ -291,11 +326,16 @@ mod tests {
             }),
             Some((ColorSpec::Bt2020Pq, ColorRange::Full))
         );
-        let bt601 = ColorDescription {
-            matrix_coefficients: 6,
-            ..ColorDescription::bt709()
-        };
-        assert_eq!(target_space(&StreamColor::Other(bt601)), None);
+        assert_eq!(
+            target_space(&StreamColor::Sdr601 {
+                range: ColorRange::Limited
+            }),
+            Some((ColorSpec::Bt601, ColorRange::Limited))
+        );
+        assert_eq!(
+            target_space(&StreamColor::Other(ColorDescription::bt601())),
+            None
+        );
         // Even when the codes say BT.709: an RGB source names its target.
         assert_eq!(
             target_space(&StreamColor::Other(ColorDescription::bt709())),
@@ -309,6 +349,41 @@ mod tests {
         assert!(!rgb.scales_to(1280, 720));
         assert!(!rgb.with_size(1280, 720).scales_to(1280, 720));
         assert!(rgb.with_size(3840, 2160).scales_to(1280, 720));
+    }
+
+    #[test]
+    fn a_packed_stream_says_sdr() {
+        let color = StreamColor::Hdr10 {
+            range: ColorRange::Full,
+        };
+        let config = EncodeConfig::h265(1920, 1080).with_color(color);
+        assert_eq!(config.stream_color(), color);
+        let packed = config.with_packed_yuv444();
+        assert_eq!(packed.packed_picture, Some((1920, 1080)));
+        assert_eq!(
+            (packed.dimensions.width, packed.dimensions.height),
+            (1920, 2160)
+        );
+        assert_eq!(
+            packed.stream_color(),
+            StreamColor::Sdr {
+                range: ColorRange::Full
+            }
+        );
+        let bt601 = StreamColor::Sdr601 {
+            range: ColorRange::Limited,
+        };
+        assert_eq!(packed.with_color(bt601).stream_color(), bt601);
+    }
+
+    #[test]
+    fn a_packed_picture_has_to_fit_the_coded_size() {
+        let mut config = EncodeConfig::h265(1920, 1080);
+        assert!(check_packed_size(&config).is_ok());
+        config = config.with_packed_yuv444();
+        assert!(check_packed_size(&config).is_ok());
+        config.dimensions.height = 1080;
+        assert!(check_packed_size(&config).is_err());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 diff --git a/src/encoder/api.rs b/src/encoder/api.rs
-index 1cd961f..254a938 100644
+index 63ab140..f7e9486 100644
 --- a/src/encoder/api.rs
 +++ b/src/encoder/api.rs
 @@ -32,6 +32,7 @@ pub(crate) fn next_encoder_id() -> u64 {
@@ -20,7 +20,7 @@ index 1cd961f..254a938 100644
      fn encode_frame(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture> {
          CodecEncoder::encode_frame(self, input, sync)
      }
-@@ -305,8 +309,10 @@ impl Encoder {
+@@ -309,8 +313,10 @@ impl Encoder {
                      .to_string(),
              ));
          }
