@@ -152,8 +152,26 @@ async fn follow_problems(management: &Management) {
 /// Publish pairing and trust events.
 async fn follow_pairing(management: &Management) {
 	let mut events = management.clients.subscribe();
+	let mut session = management.sessions.subscribe_status();
+	let mut authorized = session.borrow_and_update().client_profile().cloned();
 	loop {
-		let (pairing_changed, clients_changed) = match events.recv().await {
+		let event = tokio::select! {
+			event = events.recv() => event,
+			result = session.changed() => {
+				if result.is_err() {
+					return;
+				}
+				let current = session.borrow_and_update().client_profile().cloned();
+				if current != authorized {
+					authorized = current;
+					if let Ok(clients) = management.clients_snapshot() {
+						management.hub.publish(EventKind::Clients, json(&clients));
+					}
+				}
+				continue;
+			}
+		};
+		let (pairing_changed, clients_changed) = match event {
 			Ok(PairingEvent::Requested { client_id, approval }) => {
 				if let Some(request) = management.pending(&client_id, &approval) {
 					management.hub.publish(EventKind::PairingRequested, json(&request));

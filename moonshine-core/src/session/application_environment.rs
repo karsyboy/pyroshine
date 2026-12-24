@@ -89,6 +89,7 @@ mod tests {
 			audio_channel_mask: 3,
 			hdr: false,
 			hdr_mode: None,
+			output_luminance: None,
 			client_ip: std::net::Ipv4Addr::LOCALHOST.into(),
 			client_identity: Some("not-an-environment-value".into()),
 			options: crate::session::ClientOptions::with_vrr(true),
@@ -107,6 +108,8 @@ mod tests {
 				assert_eq!(env["MOONSHINE_CLIENT_HDR"], requested.to_string());
 				assert_eq!(env["SUNSHINE_CLIENT_HDR"], requested.to_string());
 				assert!(!env.contains_key("DXVK_HDR"));
+				assert!(!env.contains_key("PROTON_ENABLE_WAYLAND"));
+				assert!(!env.contains_key("PROTON_ENABLE_HDR"));
 				assert!(!env.contains_key("MOONSHINE_HDR"));
 			}
 		}

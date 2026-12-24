@@ -43,6 +43,10 @@ pub struct VideoStreamContext {
 
 	/// Fully negotiated codec, chroma, bit depth, and color representation.
 	pub format: NegotiatedVideoFormat,
+	/// Display limits for the isolated output, independent of frame metadata.
+	pub output_luminance: Option<moonshine_management::dto::ResolvedLuminance>,
+	/// Certificate policy captured by the active authorization.
+	pub auto_hdr_permission: crate::session::auto_hdr::ClientPermission,
 
 	/// Maximum number of reference frames for the video encoder.
 	pub max_reference_frames: u32,
@@ -197,6 +201,8 @@ impl VideoStreamContext {
 			height: self.height,
 			refresh_rate: self.fps,
 			hdr: self.format.hdr,
+			output_luminance: self.output_luminance,
+			auto_hdr_output: Some((self.format, self.auto_hdr_permission)),
 			capture_pacing,
 		}
 	}
@@ -208,6 +214,8 @@ impl VideoStreamContext {
 	pub(crate) fn changed_fields(&self, requested: &Self) -> Vec<&'static str> {
 		// Every field, so that a new one does not compile until it is compared.
 		let Self {
+			output_luminance,
+			auto_hdr_permission,
 			pyrowave_dialect,
 			pyrowave_sdr_as_sdr,
 			width,
@@ -240,6 +248,8 @@ impl VideoStreamContext {
 		changed!(pyrowave_dialect, "PyroWave dialect");
 		changed!(pyrowave_sdr_as_sdr, "PyroWave SDR presentation");
 		changed!(width, "width");
+		changed!(output_luminance, "output luminance");
+		changed!(auto_hdr_permission, "Auto HDR permission");
 		changed!(height, "height");
 		changed!(fps, "fps");
 		changed!(packet_size, "packet size");

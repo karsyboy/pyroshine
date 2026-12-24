@@ -49,13 +49,14 @@ REQUIREMENTS = (
     "vaapi-encode",
     "nvenc",
     "pyrowave-library",
+    "truehdr-library",
     "unsupported-render-node",
 )
 
 
 # Probed environment worth recording beside each result.
 RECORDED_ENVIRONMENT = ("MOONSHINE_TEST_NVML", "MOONSHINE_PYROWAVE_LIBRARY", "MOONSHINE_TEST_RENDER_NODE",
-                        "MOONSHINE_RENDER_NODE")
+                        "MOONSHINE_RENDER_NODE", "MOONSHINE_TRUEHDR_LIBRARY")
 
 
 def load_registry(path=REGISTRY):
@@ -227,6 +228,11 @@ def probe(args):
     found["pyrowave-library"] = (
         bool(library and os.path.exists(library)),
         library or "no PyroWave library (--pyrowave-library or MOONSHINE_PYROWAVE_LIBRARY)",
+    )
+    truehdr = os.environ.get("MOONSHINE_TRUEHDR_LIBRARY")
+    found["truehdr-library"] = (
+        bool(truehdr and Path(truehdr).is_absolute() and Path(truehdr).is_file()),
+        truehdr or "no TrueHDR library (MOONSHINE_TRUEHDR_LIBRARY)",
     )
     unsupported = os.environ.get("MOONSHINE_TEST_UNSUPPORTED_RENDER_NODE")
     found["unsupported-render-node"] = (

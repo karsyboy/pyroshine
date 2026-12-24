@@ -51,7 +51,7 @@ macro_rules! required {
 }
 
 /// CUDA driver API entry points.
-pub(super) struct Cuda {
+pub(in crate::session::stream::video::pipeline) struct Cuda {
 	_library: Library,
 	init: unsafe extern "C" fn(u32) -> CUresult,
 	device_get_count: unsafe extern "C" fn(*mut c_int) -> CUresult,
@@ -61,13 +61,58 @@ pub(super) struct Cuda {
 	primary_ctx_release: unsafe extern "C" fn(CUdevice) -> CUresult,
 	ctx_push: unsafe extern "C" fn(CUcontext) -> CUresult,
 	ctx_pop: unsafe extern "C" fn(*mut CUcontext) -> CUresult,
-	pub(super) import_external_memory:
+	pub(in crate::session::stream::video::pipeline) import_external_memory:
 		unsafe extern "C" fn(*mut CUexternalMemory, *const CUDA_EXTERNAL_MEMORY_HANDLE_DESC) -> CUresult,
-	pub(super) external_memory_get_mapped_buffer:
+	pub(in crate::session::stream::video::pipeline) external_memory_get_mapped_buffer:
 		unsafe extern "C" fn(*mut CUdeviceptr, CUexternalMemory, *const CUDA_EXTERNAL_MEMORY_BUFFER_DESC) -> CUresult,
-	pub(super) destroy_external_memory: unsafe extern "C" fn(CUexternalMemory) -> CUresult,
-	pub(super) mem_free: unsafe extern "C" fn(CUdeviceptr) -> CUresult,
+	pub(in crate::session::stream::video::pipeline) destroy_external_memory:
+		unsafe extern "C" fn(CUexternalMemory) -> CUresult,
+	pub(in crate::session::stream::video::pipeline) mem_free: unsafe extern "C" fn(CUdeviceptr) -> CUresult,
 	get_error_name: unsafe extern "C" fn(CUresult, *mut *const c_char) -> CUresult,
+}
+
+/// CUDA interop entry points used only by the optional TrueHDR path.
+pub(in crate::session::stream::video::pipeline) struct CudaInterop {
+	pub create_stream: unsafe extern "C" fn(*mut CUstream, u32) -> CUresult,
+	pub destroy_stream: unsafe extern "C" fn(CUstream) -> CUresult,
+	pub query_stream: unsafe extern "C" fn(CUstream) -> CUresult,
+	pub import_semaphore:
+		unsafe extern "C" fn(*mut CUexternalSemaphore, *const CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC) -> CUresult,
+	pub destroy_semaphore: unsafe extern "C" fn(CUexternalSemaphore) -> CUresult,
+	pub wait_semaphore: unsafe extern "C" fn(
+		*const CUexternalSemaphore,
+		*const CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS,
+		u32,
+		CUstream,
+	) -> CUresult,
+	pub signal_semaphore: unsafe extern "C" fn(
+		*const CUexternalSemaphore,
+		*const CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS,
+		u32,
+		CUstream,
+	) -> CUresult,
+}
+
+impl Cuda {
+	pub(in crate::session::stream::video::pipeline) fn interop(&self) -> Result<CudaInterop, String> {
+		let library = &self._library;
+		// SAFETY: Types come from the same CUDA driver bindings as `Cuda`.
+		unsafe {
+			Ok(CudaInterop {
+				create_stream: required!(library, "cuStreamCreate", tcuStreamCreate),
+				destroy_stream: required!(library, "cuStreamDestroy_v2", tcuStreamDestroy_v2),
+				query_stream: required!(library, "cuStreamQuery", tcuStreamQuery),
+				import_semaphore: required!(library, "cuImportExternalSemaphore", tcuImportExternalSemaphore),
+				destroy_semaphore: required!(library, "cuDestroyExternalSemaphore", tcuDestroyExternalSemaphore),
+				wait_semaphore: required!(library, "cuWaitExternalSemaphoresAsync", tcuWaitExternalSemaphoresAsync),
+				signal_semaphore: required!(
+					library,
+					"cuSignalExternalSemaphoresAsync",
+					tcuSignalExternalSemaphoresAsync
+				),
+			})
+		}
+	}
 }
 
 fn load_cuda() -> Result<Cuda, String> {
@@ -116,7 +161,11 @@ impl Cuda {
 		}
 	}
 
-	pub(super) fn check(&self, status: CUresult, what: &str) -> Result<(), String> {
+	pub(in crate::session::stream::video::pipeline) fn check(
+		&self,
+		status: CUresult,
+		what: &str,
+	) -> Result<(), String> {
 		if status == CUDA_SUCCESS {
 			Ok(())
 		} else {
@@ -200,15 +249,15 @@ pub(super) fn status_name(status: NVENCSTATUS) -> String {
 }
 
 /// A retained CUDA primary context of one device.
-pub(super) struct CudaContext {
-	pub(super) cuda: &'static Cuda,
+pub(in crate::session::stream::video::pipeline) struct CudaContext {
+	pub(in crate::session::stream::video::pipeline) cuda: &'static Cuda,
 	device: CUdevice,
 	pub(super) context: CUcontext,
 }
 
 impl CudaContext {
 	/// The CUDA device with the capture Vulkan device's UUID.
-	pub(super) fn for_vulkan(vulkan: &VideoContext) -> Result<Self, String> {
+	pub(in crate::session::stream::video::pipeline) fn for_vulkan(vulkan: &VideoContext) -> Result<Self, String> {
 		let cuda = cuda()?;
 		let mut ids = vk::PhysicalDeviceIDProperties::default();
 		let mut properties = vk::PhysicalDeviceProperties2::default().push(&mut ids);
@@ -241,7 +290,7 @@ impl CudaContext {
 	}
 
 	/// Make the context current on this thread until the guard drops.
-	pub(super) fn push(&self) -> Result<Current<'_>, EncodeError> {
+	pub(in crate::session::stream::video::pipeline) fn push(&self) -> Result<Current<'_>, EncodeError> {
 		// SAFETY: a retained context.
 		let status = unsafe { (self.cuda.ctx_push)(self.context) };
 		self.cuda
@@ -258,7 +307,7 @@ impl Drop for CudaContext {
 	}
 }
 
-pub(super) struct Current<'a>(&'a CudaContext);
+pub(in crate::session::stream::video::pipeline) struct Current<'a>(&'a CudaContext);
 
 impl Drop for Current<'_> {
 	fn drop(&mut self) {

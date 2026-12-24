@@ -74,6 +74,9 @@ pub struct CompositorConfig {
 	/// Whether to enable HDR mode in the compositor if the client supports it.
 	pub hdr: bool,
 
+	/// Auto HDR defaults for Game Mode applications.
+	pub auto_hdr: crate::session::auto_hdr::AutoHdrConfig,
+
 	/// Steam integration mode, equivalent to gamescope's `-e`. Promotes the
 	/// connector strategy to [`VirtualConnectorStrategy::SteamControlled`] and
 	/// enables Steam's window filtering.
@@ -104,6 +107,7 @@ impl Default for CompositorConfig {
 			capture_mode: CaptureMode::Auto,
 			vrr_capture: VrrCapture::Auto,
 			hdr: true,
+			auto_hdr: crate::session::auto_hdr::AutoHdrConfig::game_mode_defaults(),
 			steam_mode: true,
 			virtual_connector_strategy: VirtualConnectorStrategy::SingleApplication,
 			keyboard: KeyboardConfig::default(),

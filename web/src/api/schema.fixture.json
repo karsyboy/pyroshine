@@ -28,6 +28,9 @@
       }
     ],
     "compositor": {
+      "auto_hdr": {
+        "auto_hdr_mode": "auto"
+      },
       "capture_mode": "auto",
       "detached_frame_rate": 0,
       "gpu": null,
@@ -151,6 +154,178 @@
   },
   "schema": {
     "fields": [
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Auto HDR",
+        "help": "Expand eligible Game Mode SDR content in HEVC Main10 HDR streams.",
+        "kind": {
+          "options": [
+            {
+              "description": "Keep standard presentation.",
+              "label": "Off",
+              "value": "off"
+            },
+            {
+              "description": "Requires an identified game.",
+              "label": "Automatic",
+              "value": "auto"
+            },
+            {
+              "description": "Allows an unidentified primary application.",
+              "label": "Explicit SDR",
+              "value": "explicit_sdr"
+            }
+          ],
+          "type": "choice",
+          "unset_label": "Automatic"
+        },
+        "label": "Auto HDR",
+        "path": "compositor.auto_hdr.auto_hdr_mode",
+        "required": false,
+        "section": "video"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Auto HDR",
+        "help": "Automatic uses configured TrueHDR when available and falls back to Vulkan ITM.",
+        "kind": {
+          "options": [
+            {
+              "description": "Select an available backend.",
+              "label": "Automatic",
+              "value": "auto"
+            },
+            {
+              "description": "Request Vulkan inverse tone mapping.",
+              "label": "Vulkan ITM",
+              "value": "vulkan_itm"
+            },
+            {
+              "description": "Require the optional NVIDIA TrueHDR runtime on the capture GPU.",
+              "label": "TrueHDR",
+              "value": "true_hdr"
+            }
+          ],
+          "type": "choice",
+          "unset_label": "Automatic"
+        },
+        "label": "Auto HDR backend",
+        "path": "compositor.auto_hdr.auto_hdr_backend",
+        "required": false,
+        "section": "video"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Auto HDR",
+        "help": "Built-in default 1000 nit. Used when SDR expansion is available.",
+        "kind": {
+          "max": 10000.0,
+          "min": 100.0,
+          "optional": true,
+          "type": "integer",
+          "unit": "nit"
+        },
+        "label": "Auto HDR peak",
+        "path": "compositor.auto_hdr.auto_hdr_peak_nits",
+        "required": false,
+        "section": "video"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Auto HDR",
+        "help": "Built-in default 203 nit. Used when SDR expansion is available.",
+        "kind": {
+          "max": 500.0,
+          "min": 80.0,
+          "optional": true,
+          "type": "integer",
+          "unit": "nit"
+        },
+        "label": "Auto HDR SDR white",
+        "path": "compositor.auto_hdr.auto_hdr_sdr_white_nits",
+        "required": false,
+        "section": "video"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Auto HDR",
+        "help": "Built-in default 36 nit. Used when SDR expansion is available.",
+        "kind": {
+          "max": 200.0,
+          "min": 1.0,
+          "optional": true,
+          "type": "integer",
+          "unit": "nit"
+        },
+        "label": "Auto HDR middle gray",
+        "path": "compositor.auto_hdr.auto_hdr_middle_gray_nits",
+        "required": false,
+        "section": "video"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Auto HDR",
+        "help": "Built-in default 100 %. Used when SDR expansion is available.",
+        "kind": {
+          "max": 100.0,
+          "min": 0.0,
+          "optional": true,
+          "type": "integer",
+          "unit": "%"
+        },
+        "label": "Auto HDR intensity",
+        "path": "compositor.auto_hdr.auto_hdr_intensity_percent",
+        "required": false,
+        "section": "video"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Auto HDR",
+        "help": "Built-in default 100 %. Used when SDR expansion is available.",
+        "kind": {
+          "max": 200.0,
+          "min": 50.0,
+          "optional": true,
+          "type": "integer",
+          "unit": "%"
+        },
+        "label": "Auto HDR contrast",
+        "path": "compositor.auto_hdr.auto_hdr_contrast_percent",
+        "required": false,
+        "section": "video"
+      },
+      {
+        "advanced": true,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Auto HDR",
+        "help": "Built-in default 100 %. Used when SDR expansion is available.",
+        "kind": {
+          "max": 200.0,
+          "min": 0.0,
+          "optional": true,
+          "type": "integer",
+          "unit": "%"
+        },
+        "label": "Auto HDR saturation",
+        "path": "compositor.auto_hdr.auto_hdr_saturation_percent",
+        "required": false,
+        "section": "video"
+      },
       {
         "advanced": false,
         "applies_when": [],
@@ -2863,6 +3038,178 @@
               "applies_when": [],
               "caution": null,
               "heading": null,
+              "help": "Expand eligible Game Mode SDR content in HEVC Main10 HDR streams.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Keep standard presentation.",
+                    "label": "Off",
+                    "value": "off"
+                  },
+                  {
+                    "description": "Requires an identified game.",
+                    "label": "Automatic",
+                    "value": "auto"
+                  },
+                  {
+                    "description": "Allows an unidentified primary application.",
+                    "label": "Explicit SDR",
+                    "value": "explicit_sdr"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Global setting"
+              },
+              "label": "Auto HDR",
+              "path": "auto_hdr_mode",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Automatic uses configured TrueHDR when available and falls back to Vulkan ITM.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Select an available backend.",
+                    "label": "Automatic",
+                    "value": "auto"
+                  },
+                  {
+                    "description": "Request Vulkan inverse tone mapping.",
+                    "label": "Vulkan ITM",
+                    "value": "vulkan_itm"
+                  },
+                  {
+                    "description": "Require the optional NVIDIA TrueHDR runtime on the capture GPU.",
+                    "label": "TrueHDR",
+                    "value": "true_hdr"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Global setting"
+              },
+              "label": "Auto HDR backend",
+              "path": "auto_hdr_backend",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Built-in default 1000 nit. Used when SDR expansion is available.",
+              "kind": {
+                "max": 10000.0,
+                "min": 100.0,
+                "optional": true,
+                "type": "integer",
+                "unit": "nit"
+              },
+              "label": "Auto HDR peak",
+              "path": "auto_hdr_peak_nits",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Built-in default 203 nit. Used when SDR expansion is available.",
+              "kind": {
+                "max": 500.0,
+                "min": 80.0,
+                "optional": true,
+                "type": "integer",
+                "unit": "nit"
+              },
+              "label": "Auto HDR SDR white",
+              "path": "auto_hdr_sdr_white_nits",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Built-in default 36 nit. Used when SDR expansion is available.",
+              "kind": {
+                "max": 200.0,
+                "min": 1.0,
+                "optional": true,
+                "type": "integer",
+                "unit": "nit"
+              },
+              "label": "Auto HDR middle gray",
+              "path": "auto_hdr_middle_gray_nits",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Built-in default 100 %. Used when SDR expansion is available.",
+              "kind": {
+                "max": 100.0,
+                "min": 0.0,
+                "optional": true,
+                "type": "integer",
+                "unit": "%"
+              },
+              "label": "Auto HDR intensity",
+              "path": "auto_hdr_intensity_percent",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Built-in default 100 %. Used when SDR expansion is available.",
+              "kind": {
+                "max": 200.0,
+                "min": 50.0,
+                "optional": true,
+                "type": "integer",
+                "unit": "%"
+              },
+              "label": "Auto HDR contrast",
+              "path": "auto_hdr_contrast_percent",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Built-in default 100 %. Used when SDR expansion is available.",
+              "kind": {
+                "max": 200.0,
+                "min": 0.0,
+                "optional": true,
+                "type": "integer",
+                "unit": "%"
+              },
+              "label": "Auto HDR saturation",
+              "path": "auto_hdr_saturation_percent",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": false,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
               "help": "Virtual controller model presented to games.",
               "kind": {
                 "options": [
@@ -3752,6 +4099,178 @@
               },
               "label": "Profile",
               "path": "profile",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": false,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Expand eligible Game Mode SDR content in HEVC Main10 HDR streams.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Keep standard presentation.",
+                    "label": "Off",
+                    "value": "off"
+                  },
+                  {
+                    "description": "Requires an identified game.",
+                    "label": "Automatic",
+                    "value": "auto"
+                  },
+                  {
+                    "description": "Allows an unidentified primary application.",
+                    "label": "Explicit SDR",
+                    "value": "explicit_sdr"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Inherit"
+              },
+              "label": "Auto HDR",
+              "path": "auto_hdr_mode",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Automatic uses configured TrueHDR when available and falls back to Vulkan ITM.",
+              "kind": {
+                "options": [
+                  {
+                    "description": "Select an available backend.",
+                    "label": "Automatic",
+                    "value": "auto"
+                  },
+                  {
+                    "description": "Request Vulkan inverse tone mapping.",
+                    "label": "Vulkan ITM",
+                    "value": "vulkan_itm"
+                  },
+                  {
+                    "description": "Require the optional NVIDIA TrueHDR runtime on the capture GPU.",
+                    "label": "TrueHDR",
+                    "value": "true_hdr"
+                  }
+                ],
+                "type": "choice",
+                "unset_label": "Inherit"
+              },
+              "label": "Auto HDR backend",
+              "path": "auto_hdr_backend",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Built-in default 1000 nit. Used when SDR expansion is available.",
+              "kind": {
+                "max": 10000.0,
+                "min": 100.0,
+                "optional": true,
+                "type": "integer",
+                "unit": "nit"
+              },
+              "label": "Auto HDR peak",
+              "path": "auto_hdr_peak_nits",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Built-in default 203 nit. Used when SDR expansion is available.",
+              "kind": {
+                "max": 500.0,
+                "min": 80.0,
+                "optional": true,
+                "type": "integer",
+                "unit": "nit"
+              },
+              "label": "Auto HDR SDR white",
+              "path": "auto_hdr_sdr_white_nits",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Built-in default 36 nit. Used when SDR expansion is available.",
+              "kind": {
+                "max": 200.0,
+                "min": 1.0,
+                "optional": true,
+                "type": "integer",
+                "unit": "nit"
+              },
+              "label": "Auto HDR middle gray",
+              "path": "auto_hdr_middle_gray_nits",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Built-in default 100 %. Used when SDR expansion is available.",
+              "kind": {
+                "max": 100.0,
+                "min": 0.0,
+                "optional": true,
+                "type": "integer",
+                "unit": "%"
+              },
+              "label": "Auto HDR intensity",
+              "path": "auto_hdr_intensity_percent",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Built-in default 100 %. Used when SDR expansion is available.",
+              "kind": {
+                "max": 200.0,
+                "min": 50.0,
+                "optional": true,
+                "type": "integer",
+                "unit": "%"
+              },
+              "label": "Auto HDR contrast",
+              "path": "auto_hdr_contrast_percent",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "Built-in default 100 %. Used when SDR expansion is available.",
+              "kind": {
+                "max": 200.0,
+                "min": 0.0,
+                "optional": true,
+                "type": "integer",
+                "unit": "%"
+              },
+              "label": "Auto HDR saturation",
+              "path": "auto_hdr_saturation_percent",
               "required": false,
               "section": "applications"
             },

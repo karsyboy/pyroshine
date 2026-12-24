@@ -509,6 +509,7 @@ fn build_application(config: &BottlesApplicationScannerConfig, title: &str, comm
 		launch_timeout_secs: config.launch_timeout_secs,
 		frame_limit: config.frame_limit.clone(),
 		gamepad: Default::default(),
+		auto_hdr: Default::default(),
 		env: config.env.clone(),
 		profile: config.profile.clone(),
 		host_gamepads: false,

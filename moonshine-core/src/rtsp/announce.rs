@@ -4,6 +4,7 @@
 use crate::healthcheck::{codec_profile_labels, supports_video_format};
 use crate::session::ClientOptions;
 use crate::session::authorization::{ML_FF_SESSION_ID_V1, StreamAuthorization};
+use crate::session::client_observation::{AnnounceObservation, AnnounceOffer, Field, RtspObservation};
 use crate::session::failure::{Problem, SEE_SERVICE_LOG};
 use crate::session::negotiation;
 use crate::session::stream::audio::AudioChannels;
@@ -31,6 +32,7 @@ use std::str::FromStr;
 
 use super::RtspServer;
 use super::capabilities::EncryptionFlags;
+use super::requests::client_product;
 use super::responses::{rtsp_response, text_response};
 use super::sdp::{get_optional_sdp_attribute, get_sdp_attribute, parse_sdp, unique_sdp_attribute};
 
@@ -143,6 +145,24 @@ impl PyroWaveOptions {
 	}
 }
 
+fn observe_offer(sdp: &Session) -> AnnounceOffer {
+	let field = |key| match unique_sdp_attribute(sdp, key) {
+		Ok(value) => Field::parse(value),
+		Err(_) => Field::Invalid,
+	};
+	AnnounceOffer {
+		dynamic_range: field("x-nv-video[0].dynamicRangeMode"),
+		bit_depth: field("x-moonshine-video[0].bitDepth"),
+		bitstream_format: field("x-nv-vqos[0].bitStreamFormat"),
+		chroma: field("x-ss-video[0].chromaSamplingType"),
+		encoder_csc: field("x-nv-video[0].encoderCscMode"),
+		feature_flags: field("x-ml-general.featureFlags"),
+		dynamic_hdr_caps: field("x-ss-video[0].dynamicHdrCaps"),
+		dynamic_hdr_preference: field("x-ss-video[0].dynamicHdrPreference"),
+		direct_surface: field("x-ss-video[0].dolbyVisionDirectSurface"),
+	}
+}
+
 impl RtspServer {
 	pub(super) async fn handle_announce_request(
 		&self,
@@ -150,8 +170,29 @@ impl RtspServer {
 		cseq: i32,
 		grant: &StreamAuthorization,
 	) -> rtsp_types::Response<Vec<u8>> {
-		match self.announce(request.body(), grant).await {
-			Ok(()) => rtsp_response(cseq, request.version(), StatusCode::Ok),
+		let mut offer = None;
+		let result = match parse_sdp(request.body()) {
+			Ok(sdp) => {
+				offer = Some(observe_offer(&sdp));
+				self.announce(&sdp, grant).await
+			},
+			Err(_) => {
+				tracing::warn!("Failed to parse ANNOUNCE request as SDP session");
+				Err(Refusal::malformed())
+			},
+		};
+		self.session_manager
+			.observe_rtsp(
+				grant,
+				RtspObservation::Announce(AnnounceObservation {
+					agent: client_product(request),
+					offer,
+					accepted: result.as_ref().ok().copied(),
+				}),
+			)
+			.await;
+		match result {
+			Ok(_) => rtsp_response(cseq, request.version(), StatusCode::Ok),
 			Err(Refusal { status, body, problem }) => {
 				if let Some(problem) = problem {
 					self.session_manager.report_problem(problem);
@@ -166,26 +207,21 @@ impl RtspServer {
 
 	/// Negotiate the streams a client announces and hand them to the session
 	/// manager. Nothing in the session changes before every value is accepted.
-	async fn announce(&self, body: &[u8], grant: &StreamAuthorization) -> Result<(), Refusal> {
-		let sdp = parse_sdp(body).map_err(|error| {
-			tracing::warn!("Failed to parse ANNOUNCE request as SDP session: {error}");
-			Refusal::malformed()
-		})?;
-		tracing::trace!("Received SDP session from ANNOUNCE request: {sdp:#?}");
-
-		let output = OutputRequest::parse(&sdp)?;
-		let encryption = self.negotiate_encryption(&sdp, grant)?;
-		let mut video = self.negotiate_video(&sdp, &output, &encryption, grant).await?;
-		let audio = self.negotiate_audio(&sdp, &encryption, grant.options()).await?;
+	async fn announce(&self, sdp: &Session, grant: &StreamAuthorization) -> Result<NegotiatedVideoFormat, Refusal> {
+		let output = OutputRequest::parse(sdp)?;
+		let encryption = self.negotiate_encryption(sdp, grant)?;
+		let mut video = self.negotiate_video(sdp, &output, &encryption, grant).await?;
+		let audio = self.negotiate_audio(sdp, &encryption, grant.options()).await?;
 		self.fit_conventional_bitrate(&mut video, &audio);
 
-		let client_features: u32 = get_optional_sdp_attribute(&sdp, "x-ml-general.featureFlags").unwrap_or(0);
+		let client_features: u32 = get_optional_sdp_attribute(sdp, "x-ml-general.featureFlags").unwrap_or(0);
 		let session_id_v1 = client_features & ML_FF_SESSION_ID_V1 != 0;
 		let ciphers = encryption.ciphers;
 		if !self.session_manager.choose_ciphers(grant, ciphers).await {
 			tracing::warn!(?ciphers, "The client changed its ciphers after choosing them");
 			return Err(Refusal::malformed().with_body("The session cipher was already chosen"));
 		}
+		let format = video.format;
 		self.session_manager
 			.set_stream_context(grant, video, audio, session_id_v1)
 			.await
@@ -199,7 +235,7 @@ impl RtspServer {
 		self.session_manager
 			.record_encryption_mode(grant, encryption.mode)
 			.await;
-		Ok(())
+		Ok(format)
 	}
 
 	/// The current authorized generation's address selects the policy. Malformed
@@ -287,22 +323,33 @@ impl RtspServer {
 		}
 		let minimum_fec_packets = required(sdp, "x-nv-vqos[0].fec.minRequiredFecPackets")?;
 		let qos_type: String = required(sdp, "x-nv-vqos[0].qosTrafficType")?;
-		// Which PyroWave value arrived (100, 16 or 3) shows which clients still
-		// need the older ones.
 		let bit_stream_format: u32 = required(sdp, "x-nv-vqos[0].bitStreamFormat")?;
 		let codec = VideoFormat::try_from(bit_stream_format).map_err(|()| {
 			tracing::warn!("Invalid video format: {bit_stream_format}");
 			Refusal::malformed()
 		})?;
 		let pyrowave = PyroWaveOptions::parse(codec, sdp)?;
-		let requested_hdr_mode = self.session_manager.requested_hdr_mode().await;
-		let axes = negotiated_video_axes(sdp, codec, requested_hdr_mode).map_err(|()| {
-			tracing::warn!("Client requested malformed or unsupported video profile attributes");
-			Refusal::malformed().with_problem(
-				"video_profile_invalid",
-				"The client requested a malformed or unsupported video profile (dynamic range, chroma or bit depth).",
-				"Reset the client's video settings, or update the client.",
-			)
+		let hdr_request = self
+			.session_manager
+			.requested_hdr(grant)
+			.await
+			.ok_or_else(Refusal::malformed)?;
+		let axes = negotiated_video_axes(sdp, codec, hdr_request.hdr).map_err(|error| match error {
+			VideoAxesError::HlgUnavailable => Refusal::malformed()
+				.with_body("HLG transfer is unavailable")
+				.with_problem(
+					"hlg_unsupported",
+					"The requested HLG transfer is unavailable.",
+					"Select PQ HDR or SDR on the client.",
+				),
+			VideoAxesError::Invalid => {
+				tracing::warn!("Client requested malformed or unsupported video profile attributes");
+				Refusal::malformed().with_problem(
+					"video_profile_invalid",
+					"The client requested a malformed or unsupported video profile (dynamic range or chroma).",
+					"Reset the client's video settings, or update the client.",
+				)
+			},
 		})?;
 		let max_reference_frames = reference_frames(
 			get_optional_sdp_attribute(sdp, "x-nv-video[0].maxNumReferenceFrames").unwrap_or(1),
@@ -347,6 +394,8 @@ impl RtspServer {
 			fec_choice: grant.options().fec,
 			qos: qos_type != "0",
 			format,
+			output_luminance: hdr_request.luminance.filter(|_| format.hdr),
+			auto_hdr_permission: hdr_request.auto_hdr_permission,
 			max_reference_frames,
 			acknowledged_references: grant.options().acknowledges_frames,
 			adaptive_bitrate: settings.adaptive_bitrate.unwrap_or(self.video_config.adaptive_bitrate),
@@ -381,11 +430,7 @@ impl RtspServer {
 		range: ColorRange,
 	) -> Result<NegotiatedVideoFormat, Refusal> {
 		let format = if dynamic_range == VideoDynamicRange::Hdr {
-			let mut format = NegotiatedVideoFormat::hdr10(codec, chroma, range);
-			// Preserve an explicit client bit-depth choice so validation rejects a
-			// contradictory 8-bit HDR request rather than silently promoting it.
-			format.bit_depth = bit_depth;
-			format
+			NegotiatedVideoFormat::hdr10(codec, chroma, range)
 		} else {
 			NegotiatedVideoFormat::sdr(codec, chroma, bit_depth, range)
 		};
@@ -696,6 +741,12 @@ pub(super) fn negotiated_audio_layout(
 	}
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum VideoAxesError {
+	Invalid,
+	HlgUnavailable,
+}
+
 /// Dynamic range, chroma and bit depth of an ANNOUNCE. Missing legacy
 /// attributes have defaults; malformed or unknown values do not.
 ///
@@ -707,16 +758,20 @@ pub(super) fn negotiated_video_axes(
 	session: &sdp_types::Session,
 	codec: VideoCodec,
 	requested_hdr_mode: Option<bool>,
-) -> Result<(VideoDynamicRange, VideoChromaSampling, BitDepth), ()> {
-	fn optional_u32(session: &sdp_types::Session, name: &str) -> Result<Option<u32>, ()> {
+) -> Result<(VideoDynamicRange, VideoChromaSampling, BitDepth), VideoAxesError> {
+	fn optional_u32(session: &sdp_types::Session, name: &str) -> Result<Option<u32>, VideoAxesError> {
 		unique_sdp_attribute(session, name)
-			.map_err(|_| ())?
-			.map(|value| value.parse().map_err(|_| ()))
+			.map_err(|_| VideoAxesError::Invalid)?
+			.map(|value| value.parse().map_err(|_| VideoAxesError::Invalid))
 			.transpose()
 	}
-	let dynamic = VideoDynamicRange::try_from(optional_u32(session, "x-nv-video[0].dynamicRangeMode")?.unwrap_or(0))?;
-	let chroma =
-		VideoChromaSampling::try_from(optional_u32(session, "x-ss-video[0].chromaSamplingType")?.unwrap_or(0))?;
+	let dynamic_value = optional_u32(session, "x-nv-video[0].dynamicRangeMode")?.unwrap_or(0);
+	if dynamic_value == 2 {
+		return Err(VideoAxesError::HlgUnavailable);
+	}
+	let dynamic = VideoDynamicRange::try_from(dynamic_value).map_err(|_| VideoAxesError::Invalid)?;
+	let chroma = VideoChromaSampling::try_from(optional_u32(session, "x-ss-video[0].chromaSamplingType")?.unwrap_or(0))
+		.map_err(|_| VideoAxesError::Invalid)?;
 	let depth = match dynamic {
 		VideoDynamicRange::Hdr => {
 			if requested_hdr_mode == Some(false) && codec != VideoCodec::PyroWave {
@@ -758,5 +813,44 @@ pub(crate) fn reference_frames(requested: u32, fps: u32) -> u32 {
 			.div_ceil(1000)
 			.clamp(MIN_INVALIDATION_REFERENCES, MAX_REFERENCES),
 		n => n,
+	}
+}
+
+#[cfg(test)]
+mod observation_tests {
+	use super::*;
+
+	#[test]
+	fn client_observation_distinguishes_signals_without_assigning_family() {
+		const HDR_RANGE: &str = "x-nv-video[0].dynamicRangeMode";
+		const HDR_CAPS: &str = "x-ss-video[0].dynamicHdrCaps";
+		const HDR_PREFERENCE: &str = "x-ss-video[0].dynamicHdrPreference";
+		const SURFACE: &str = "x-ss-video[0].dolbyVisionDirectSurface";
+		let parse = |attributes: &[(&str, &str)]| {
+			let mut sdp = "v=0\r\no=- 0 0 IN IP4 192.0.2.1\r\ns=test\r\nt=0 0\r\n".to_string();
+			for (key, value) in attributes {
+				sdp.push_str(&format!("a={key}:{value}\r\n"));
+			}
+			observe_offer(&parse_sdp(sdp.as_bytes()).unwrap())
+		};
+		// The iOS/tvOS Moonlight and VoidLink stock HDR paths share this SDP.
+		let apple_and_voidlink = parse(&[(HDR_RANGE, "1")]);
+		assert_eq!(apple_and_voidlink.dynamic_range, Field::Value(1));
+		assert_eq!(apple_and_voidlink.dynamic_hdr_caps, Field::Absent);
+		let mac = parse(&[(HDR_RANGE, "1"), (HDR_CAPS, "9"), (HDR_PREFERENCE, "0"), (SURFACE, "1")]);
+		assert_eq!(mac.dynamic_hdr_caps, Field::Value(9));
+		assert_eq!(mac.direct_surface, Field::Value(1));
+		let vplus = parse(&[(HDR_RANGE, "1"), (HDR_CAPS, "1"), (HDR_PREFERENCE, "0"), (SURFACE, "0")]);
+		assert_eq!(vplus.dynamic_hdr_caps, Field::Value(1));
+		assert_eq!(vplus.direct_surface, Field::Value(0));
+		let explicit_sdr10 = parse(&[(HDR_RANGE, "0"), ("x-moonshine-video[0].bitDepth", "10")]);
+		assert_eq!(explicit_sdr10.dynamic_range, Field::Value(0));
+		assert_eq!(explicit_sdr10.bit_depth, Field::Value(10));
+		assert_eq!(parse(&[(HDR_RANGE, "0")]).bit_depth, Field::Absent);
+		assert_eq!(parse(&[(HDR_CAPS, "junk")]).dynamic_hdr_caps, Field::Invalid);
+		assert_eq!(
+			parse(&[(HDR_CAPS, "2147483648")]).dynamic_hdr_caps,
+			Field::Value(1 << 31)
+		);
 	}
 }

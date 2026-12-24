@@ -104,6 +104,7 @@ mod tests {
 		let at = |seconds| start + Duration::from_secs(seconds);
 		let status = |epoch, generation| ManagerStatus {
 			lifecycle: LifecycleStatus::Live(LiveStatus {
+				client_profile: None,
 				epoch: SessionEpoch::new(epoch),
 				transition: None,
 				streams_committed: true,

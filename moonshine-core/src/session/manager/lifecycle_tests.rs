@@ -515,6 +515,7 @@ fn context() -> SessionContext {
 		audio_channel_mask: 0x3,
 		hdr: false,
 		hdr_mode: None,
+		output_luminance: None,
 		client_ip: "127.0.0.1".parse().unwrap(),
 		client_identity: None,
 		options: Default::default(),
@@ -522,34 +523,228 @@ fn context() -> SessionContext {
 	}
 }
 
-/// ANNOUNCE reads the explicit `hdrMode` of the request that authorized it:
-/// the latest resume that sent one, else the launch.
+/// Each native launch and resume publishes its own client observation.
 #[tokio::test]
-async fn requested_hdr_mode_follows_the_launch_then_each_resume() {
+async fn client_observation_follows_game_launch_resume_and_teardown() {
+	use crate::session::auto_hdr::ClientPermission;
+	use crate::session::client_observation::{FamilyHint, Field, HttpObservation, HttpPhase};
+	use moonshine_management::dto::{
+		ClientCompatibility, ClientFamilyPreference, ClientFamilySource, ClientProfile, DisplayLuminance,
+		LuminanceSource,
+	};
+
 	let h = Harness::new();
-	assert_eq!(h.core.requested_hdr_mode().await, None);
-	let mut launch = context();
-	launch.hdr_mode = Some(false);
-	h.core.initialize_session(launch).await.unwrap();
-	assert_eq!(h.core.requested_hdr_mode().await, Some(false));
+	let launch = HttpObservation {
+		phase: HttpPhase::Launch,
+		paired: true,
+		profile: Some(ClientProfile {
+			auto_hdr_tuning: None,
+			auto_hdr_veto: false,
+			family: ClientFamilyPreference::MacEnhanced,
+			compatibility: ClientCompatibility::Foundation,
+			luminance: None,
+		}),
+		server_info_agent: Some(FamilyHint::QtVPlus),
+		agent: FamilyHint::Unknown,
+		client_name: FamilyHint::Unknown,
+		hdr_mode: Field::Value(1),
+		vrr: Field::Absent,
+		luminance_triplet: Default::default(),
+		sdr_white: Field::Absent,
+	};
+	let mut launch_context = context();
+	launch_context.client_identity = Some("mac-certificate".into());
+	h.core
+		.initialize_session_observed(launch_context, Some(launch))
+		.await
+		.unwrap();
+	h.core.launch_session().await.unwrap();
+	let first = h.grant().await;
+	assert_eq!(
+		h.core.requested_hdr(&first).await.unwrap().auto_hdr_permission,
+		ClientPermission::Allow
+	);
+	h.announce(&first).await.unwrap();
+	h.core.start_session(&first).await.unwrap();
+	assert_eq!(
+		h.core.lock().await.client_observation.as_ref().unwrap().family(),
+		FamilyHint::QtVPlus
+	);
+
+	let status = h.core.subscribe_status();
+	let initial = status.borrow().client_profile().cloned().unwrap();
+	assert_eq!(initial.fingerprint.as_ref(), "mac-certificate");
+	assert_eq!(initial.effective.family, Some(ClientFamilyPreference::MacEnhanced));
+	assert_eq!(initial.effective.family_source, ClientFamilySource::Manual);
+	assert_eq!(initial.effective.compatibility, ClientCompatibility::Foundation);
+
+	// Saving a preference changes durable state while the authorized profile stays pinned.
+	let dir = tempfile::tempdir().unwrap();
+	let clients = crate::clients::ClientManager::isolated(dir.path().join("state.toml"));
+	let state = clients.persistent_state();
+	state.pair("same-client-id".into(), "mac-certificate".into()).unwrap();
+	state.pair("same-client-id".into(), "tv-certificate".into()).unwrap();
+	let standard = ClientProfile {
+		auto_hdr_tuning: None,
+		auto_hdr_veto: true,
+		compatibility: ClientCompatibility::Standard,
+		luminance: Some(DisplayLuminance::HOST_REFERENCE),
+		..Default::default()
+	};
+	clients
+		.set_settings(
+			"mac-certificate",
+			&moonshine_management::dto::ClientSettings {
+				profile: Some(standard),
+				..Default::default()
+			},
+		)
+		.unwrap();
+	assert_eq!(status.borrow().client_profile(), Some(&initial));
+
+	// A reconnect on the same address still has its own HTTP evidence.
+	assert!(
+		h.core
+			.resume_session(
+				keys(),
+				ResumeRequest {
+					client_identity: Some("mac-certificate".into()),
+					observation: Some(HttpObservation {
+						phase: HttpPhase::Resume,
+						profile: Some(
+							state
+								.client_settings("mac-certificate")
+								.unwrap()
+								.profile
+								.unwrap_or_default()
+						),
+						server_info_agent: None,
+						hdr_mode: Field::Value(0),
+						..launch
+					}),
+					..Default::default()
+				},
+				h.client
+			)
+			.await
+			.is_ok()
+	);
+	let second = h.grant().await;
+	assert!(h.core.requested_hdr(&first).await.is_none());
+	assert_eq!(
+		h.core.requested_hdr(&second).await.unwrap().auto_hdr_permission,
+		ClientPermission::Veto
+	);
+	assert_ne!(first.generation(), second.generation());
+	let summary = h.core.lock().await.client_observation.clone().unwrap();
+	assert_eq!(summary.family(), FamilyHint::Unknown);
+	assert_eq!(summary.http.hdr_mode, Field::Value(0));
+	let resumed = status.borrow().client_profile().cloned().unwrap();
+	assert_eq!(resumed.fingerprint.as_ref(), "mac-certificate");
+	assert_eq!(resumed.effective.compatibility, ClientCompatibility::Standard);
+	assert_eq!(resumed.effective.family_source, ClientFamilySource::Unknown);
+	assert_eq!(resumed.effective.luminance.unwrap().source, LuminanceSource::Manual);
+	h.announce(&second).await.unwrap();
+	h.core.start_session(&second).await.unwrap();
+
+	h.core
+		.resume_session(
+			keys(),
+			ResumeRequest {
+				client_identity: Some("tv-certificate".into()),
+				observation: Some(HttpObservation {
+					phase: HttpPhase::Resume,
+					profile: Some(
+						state
+							.client_settings("tv-certificate")
+							.unwrap()
+							.profile
+							.unwrap_or_default(),
+					),
+					server_info_agent: None,
+					agent: FamilyHint::MoonlightApple,
+					..launch
+				}),
+				..Default::default()
+			},
+			h.client,
+		)
+		.await
+		.unwrap();
+	let alternate = status.borrow().client_profile().cloned().unwrap();
+	assert_eq!(alternate.fingerprint.as_ref(), "tv-certificate");
+	assert_eq!(alternate.effective.compatibility, ClientCompatibility::Auto);
+	assert_eq!(alternate.effective.family, Some(ClientFamilyPreference::MoonlightApple));
+	assert_eq!(alternate.effective.family_source, ClientFamilySource::Detected);
+	assert_eq!(alternate.effective.luminance.unwrap().source, LuminanceSource::Host);
+	let third = h.grant().await;
+	assert_eq!(
+		h.core.requested_hdr(&third).await.unwrap().auto_hdr_permission,
+		ClientPermission::Allow
+	);
+	h.announce(&third).await.unwrap();
+	h.core.start_session(&third).await.unwrap();
+
+	h.core.stop_session().await.unwrap();
+	h.assert_released().await;
+	assert!(h.core.lock().await.client_observation.is_none());
+	assert!(status.borrow().client_profile().is_none());
+}
+
+#[tokio::test]
+async fn requested_hdr_and_luminance_follow_the_current_native_grant() {
+	use crate::session::client_observation::{FamilyHint, Field, HttpObservation, HttpPhase, LuminanceOffer};
+	use moonshine_management::dto::{DisplayLuminance, DisplayLuminanceValues, LuminanceSource};
+
+	let h = Harness::new();
+	let client_limits = DisplayLuminance::try_from(DisplayLuminanceValues {
+		min_nits: 0.001234,
+		max_nits: 999.125,
+		max_average_nits: 400.0,
+	})
+	.unwrap();
+	let launch = HttpObservation {
+		phase: HttpPhase::Launch,
+		paired: false,
+		profile: None,
+		server_info_agent: None,
+		agent: FamilyHint::Unknown,
+		client_name: FamilyHint::Unknown,
+		hdr_mode: Field::Value(0),
+		vrr: Field::Absent,
+		luminance_triplet: LuminanceOffer::Value(client_limits),
+		sdr_white: Field::Absent,
+	};
+	h.core
+		.initialize_session_observed(context(), Some(launch))
+		.await
+		.unwrap();
 	h.core.launch_session().await.unwrap();
 	let grant = h.grant().await;
+	let crate::session::client_observation::HdrRequest { hdr, luminance, .. } =
+		h.core.requested_hdr(&grant).await.unwrap();
+	assert_eq!(hdr, Some(false));
+	assert_eq!(luminance.unwrap().source, LuminanceSource::Client);
+	assert_eq!(luminance.unwrap().limits, client_limits);
 	h.announce(&grant).await.unwrap();
 	h.core.start_session(&grant).await.unwrap();
-	assert_eq!(h.core.requested_hdr_mode().await, Some(false));
 
-	for (requested, expected) in [
-		(Some(true), Some(true)),
-		(None, Some(false)),
-		(Some(false), Some(false)),
-	] {
-		let request = ResumeRequest {
-			hdr: requested,
-			..ResumeRequest::default()
-		};
-		h.core.resume_session(keys(), request, h.client).await.unwrap();
-		assert_eq!(h.core.requested_hdr_mode().await, expected, "{requested:?}");
-	}
+	let request = ResumeRequest {
+		observation: Some(HttpObservation {
+			phase: HttpPhase::Resume,
+			hdr_mode: Field::Absent,
+			luminance_triplet: LuminanceOffer::Absent,
+			..launch
+		}),
+		..ResumeRequest::default()
+	};
+	h.core.resume_session(keys(), request, h.client).await.unwrap();
+	assert_eq!(h.core.requested_hdr(&grant).await, None);
+	let crate::session::client_observation::HdrRequest { hdr, luminance, .. } =
+		h.core.requested_hdr(&h.grant().await).await.unwrap();
+	assert_eq!(hdr, None);
+	assert_eq!(luminance.unwrap().source, LuminanceSource::Host);
+	assert_eq!(luminance.unwrap().limits, DisplayLuminance::HOST_REFERENCE);
 }
 
 /// The Opus layout follows the client of each connection: the launch's
@@ -885,6 +1080,8 @@ fn video() -> VideoStreamContext {
 		acknowledged_references: false,
 		adaptive_bitrate: false,
 		fec_choice: Default::default(),
+		output_luminance: None,
+		auto_hdr_permission: Default::default(),
 		pyrowave_dialect: None,
 		pyrowave_sdr_as_sdr: false,
 		width: 1920,
@@ -2117,6 +2314,7 @@ impl Matrix {
 			refresh_rate: self.fps(),
 			hdr: self.hdr,
 			hdr_mode: None,
+			output_luminance: None,
 			audio_channels,
 			audio_channel_mask,
 			..context()

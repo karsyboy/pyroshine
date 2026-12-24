@@ -574,8 +574,20 @@ impl<B: SessionBackend> SessionCore<B> {
 			live.record.curtain_lifted &= previous == owner;
 			live.record.moved = StreamMove::after(live.record.moved.take(), previous, owner);
 		}
+		let observation = request.observation.filter(|_| {
+			request.browser.is_none()
+				&& guard
+					.live()
+					.is_some_and(|live| live.record.context.application.mode.is_game())
+		});
 		guard
-			.rotate_authorization(client_ip, request.options.clone(), request.browser.clone())
+			.rotate_authorization(
+				client_ip,
+				request.options.clone(),
+				request.browser.clone(),
+				observation,
+				request.client_identity.as_deref(),
+			)
 			.map_err(|_| SessionError::Authorization)?;
 		// The admitted keys and authorization are published under the same lock.
 		// Legacy plaintext RTSP can still reuse keys without resetting host nonces.
@@ -599,6 +611,7 @@ pub(super) fn record_negotiated_mode(
 	context.resolution = (video.width, video.height);
 	context.refresh_rate = video.fps;
 	context.hdr = video.format.hdr;
+	context.output_luminance = video.output_luminance;
 	context.audio_channels = audio.audio_config.channels;
 	context.audio_channel_mask = audio.audio_config.channel_mask;
 }

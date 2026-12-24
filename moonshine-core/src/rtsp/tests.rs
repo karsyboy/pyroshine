@@ -69,6 +69,107 @@ mod negotiation_domains {
 	}
 
 	#[tokio::test]
+	async fn client_observation_deduplicates_retries_and_ignores_stale_grants() {
+		use crate::session::client_observation::{FamilyHint, Field, HttpObservation, HttpPhase};
+
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let http = HttpObservation {
+			phase: HttpPhase::Launch,
+			paired: true,
+			profile: None,
+			server_info_agent: Some(FamilyHint::MacEnhanced),
+			agent: FamilyHint::Unknown,
+			client_name: FamilyHint::Unknown,
+			hdr_mode: Field::Value(1),
+			vrr: Field::Absent,
+			luminance_triplet: Default::default(),
+			sdr_white: Field::Absent,
+		};
+		let mac = "127.0.0.1".parse().unwrap();
+		let grant = manager.authorize_observed_client_for_test(mac, http).await;
+		let mut server = RtspServer::for_test(manager.clone(), RtspLimits::default());
+		server.supported_codecs = CODEC_HEVC;
+		let describe = rtsp_types::Request::builder(Method::Describe, rtsp_types::Version::V1_0)
+			.header(headers::CSEQ, "2")
+			.header(headers::USER_AGENT, "MoonlightEnhanced/private-build-marker")
+			.build(Vec::new());
+		let response = server.handle_describe_request(&describe, 2, &grant).await;
+		assert_eq!(response.status(), rtsp_types::StatusCode::Ok);
+		let mut expected = server.description_for_codecs(
+			mac,
+			CODEC_HEVC,
+			manager.requested_surround_params().await,
+			manager.offers().await,
+		);
+		if let Some(size) =
+			crate::session::stream::video::transport::packet_size::offer(mac, server.video_config.max_packet_size)
+		{
+			expected += &format!("a=x-rl-max-packet-size:{size}\r\n");
+		}
+		assert_eq!(response.body(), expected.as_bytes());
+
+		let body = sdp(&[
+			("x-nv-video[0].dynamicRangeMode", "1"),
+			("x-ss-video[0].dynamicHdrCaps", "9"),
+			("x-ss-video[0].dynamicHdrPreference", "0"),
+			("x-ss-video[0].dolbyVisionDirectSurface", "1"),
+		]) + "a=x-moonshine-video[0].bitDepth:10\r\na=x-moonshine-video[0].bitDepth:8\r\na=unknown:private-sdp-value\r\n";
+		let refused = announce(&server, &grant, body.clone()).await;
+		// The retired bit-depth field is observable. This host refuses the unsupported HDR profile.
+		assert_eq!(refused.0, 415);
+		let summary = manager.client_observation_for_test().await.unwrap();
+		assert_eq!(summary.family(), FamilyHint::MacEnhanced);
+		assert_eq!(summary.describe.unwrap().host_codec_mask, CODEC_HEVC);
+		let announce_summary = summary.announce.unwrap();
+		assert_eq!(announce_summary.accepted, None);
+		let offer = announce_summary.offer.unwrap();
+		assert_eq!(offer.dynamic_range, Field::Value(1));
+		assert_eq!(offer.dynamic_hdr_caps, Field::Value(9));
+		assert_eq!(offer.dynamic_hdr_preference, Field::Value(0));
+		assert_eq!(offer.direct_surface, Field::Value(1));
+		assert_eq!(offer.chroma, Field::Absent);
+		assert_eq!(offer.bit_depth, Field::Invalid);
+		assert!(!format!("{summary:?}").contains("private-"));
+		assert_eq!(announce(&server, &grant, body).await, refused);
+		assert_eq!(manager.client_observation_for_test().await, Some(summary));
+
+		let hlg = sdp(&[("x-nv-video[0].dynamicRangeMode", "2")]);
+		assert_eq!(
+			announce(&server, &grant, hlg).await,
+			(400, "HLG transfer is unavailable".into())
+		);
+		let rejected = manager.client_observation_for_test().await.unwrap().announce.unwrap();
+		assert_eq!(rejected.offer.unwrap().dynamic_range, Field::Value(2));
+		assert!(rejected.accepted.is_none());
+
+		let second_peer = "127.0.0.2".parse().unwrap();
+		let second = manager
+			.authorize_observed_client_for_test(
+				second_peer,
+				HttpObservation {
+					phase: HttpPhase::Resume,
+					server_info_agent: None,
+					hdr_mode: Field::Absent,
+					..http
+				},
+			)
+			.await;
+		assert_ne!(second.generation(), grant.generation());
+		assert!(manager.authorize_stream(mac).await.is_none());
+		assert_eq!(
+			server.handle_describe_request(&describe, 2, &grant).await.status(),
+			rtsp_types::StatusCode::BadRequest
+		);
+		announce(&server, &grant, sdp(&[])).await;
+		let latest = manager.client_observation_for_test().await.unwrap();
+		assert_eq!(latest.family(), FamilyHint::Unknown);
+		assert_eq!(latest.describe, None);
+		assert_eq!(latest.announce, None);
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
+	#[tokio::test]
 	async fn mandatory_policy_requires_audio_and_video_on_announce() {
 		let shutdown = ShutdownManager::new();
 		let manager = SessionManager::for_test(shutdown.clone());

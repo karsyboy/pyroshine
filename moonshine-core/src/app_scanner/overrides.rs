@@ -64,6 +64,8 @@ pub enum ClearField {
 #[serde(deny_unknown_fields)]
 pub struct ApplicationOverride {
 	pub key: String,
+	#[serde(flatten)]
+	pub auto_hdr: crate::session::auto_hdr::AutoHdrConfig,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub title: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,6 +224,7 @@ impl ApplicationOverride {
 		}
 		.validate(&owner)?;
 		self.gamepad().validate(&owner)?;
+		self.auto_hdr.validate_overrides(&owner)?;
 		if let Some(profile) = &self.profile {
 			crate::sandbox::profiles::validate_name(profile).map_err(|e| format!("profile of {owner}: {e}"))?;
 		}
@@ -305,6 +308,7 @@ impl ApplicationOverride {
 			app.host_gamepads = *value;
 		}
 		app.gamepad = self.gamepad();
+		app.auto_hdr = self.auto_hdr;
 		if self.clear.contains(&ClearField::FrameLimitMode) {
 			app.frame_limit.frame_limit_mode = None;
 		} else if let Some(value) = &self.frame_limit_mode {

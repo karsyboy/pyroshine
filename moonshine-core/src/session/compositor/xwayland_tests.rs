@@ -60,6 +60,8 @@ fn launch_configured(width: u32, height: u32, config: CompositorConfig) -> Launc
 			refresh_rate: 60,
 			hdr: false,
 			display_luminance: None,
+			output_luminance: None,
+			auto_hdr: Default::default(),
 			output_scale: 1.0,
 			log_stats: false,
 		},
@@ -967,6 +969,8 @@ fn live_output_reconfiguration_resizes_windows_held_at_output_size() {
 		.build()
 		.unwrap()
 		.block_on(launched.reconfigure(crate::session::capture::OutputMode {
+			output_luminance: None,
+			auto_hdr_output: None,
 			width: 1920,
 			height: 1080,
 			refresh_rate: 60,
@@ -1152,6 +1156,8 @@ fn fullscreen_game_above_the_stream_resolution_is_fitted_not_cropped() {
 			.build()
 			.unwrap()
 			.block_on(launched.reconfigure(crate::session::capture::OutputMode {
+				output_luminance: None,
+				auto_hdr_output: None,
 				width,
 				height,
 				refresh_rate: 60,
@@ -1258,6 +1264,8 @@ fn big_picture_created_above_the_stream_size_fills_the_stream() {
 					height: resumed.1.into(),
 					refresh_rate: 60,
 					hdr: false,
+					output_luminance: None,
+					auto_hdr_output: Default::default(),
 					capture_pacing: crate::session::capture::CapturePacing::Fixed,
 				}))
 				.expect("live reconfiguration");
@@ -1501,9 +1509,30 @@ fn destroyed_client_dmabufs_release_their_memory() {
 #[test]
 #[ignore = "needs a GPU render node and Xwayland"]
 fn wine_wayland_swapchain_subsurface_is_exported_directly() {
+	wine_wayland_swapchain_subsurface(super::CaptureMode::Auto, false);
+}
+
+#[test]
+#[ignore = "needs a GPU render node with HDR capture support and Xwayland"]
+fn auto_hdr_wine_swapchain_keeps_the_curve_across_capture_paths() {
+	wine_wayland_swapchain_subsurface(super::CaptureMode::Auto, true);
+	wine_wayland_swapchain_subsurface(super::CaptureMode::Composited, true);
+}
+
+fn wine_wayland_swapchain_subsurface(capture_mode: super::CaptureMode, hdr: bool) {
+	use crate::session::auto_hdr::{AutoHdrConfig, AutoHdrMode, ClientPermission, SdrToHdr};
+	use crate::session::capture::{
+		CapturePacing, OutputMode,
+		admission::OverlayCaps,
+		frame::{CapturePath, FrameColorSpace},
+		input::CaptureInputEvent,
+	};
+	use crate::session::stream::video::{ChromaFormat, ColorRange, NegotiatedVideoFormat, VideoCodec};
 	use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 	use smithay::backend::allocator::{Allocator, Buffer, Fourcc, Modifier, dmabuf::AsDmabuf};
 	use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+	use std::sync::atomic::Ordering;
+	use std::time::{Duration, Instant};
 	use wayland_client::protocol::{
 		wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 	};
@@ -1579,20 +1608,45 @@ fn wine_wayland_swapchain_subsurface_is_exported_directly() {
 	let stop = async_shutdown::ShutdownManager::new();
 	let (foreground, _) = tokio::sync::watch::channel(None);
 	let (compositor, handles) = Compositor::new(
-		CompositorConfig::default(),
+		CompositorConfig {
+			capture_mode,
+			..Default::default()
+		},
 		CompositorContext {
 			width: WIDTH.into(),
 			height: HEIGHT.into(),
 			refresh_rate: 60,
-			hdr: false,
+			hdr,
 			display_luminance: None,
+			output_luminance: None,
+			auto_hdr: AutoHdrConfig {
+				auto_hdr_mode: Some(AutoHdrMode::ExplicitSdr),
+				..Default::default()
+			},
 			output_scale: 1.0,
 			log_stats: false,
 		},
 		stop.clone(),
 		foreground,
 	);
-	let launched = compositor.launch().expect("compositor launch");
+	let mut launched = compositor.launch().expect("compositor launch");
+	let format = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited);
+	let mut output = OutputMode {
+		width: WIDTH.into(),
+		height: HEIGHT.into(),
+		refresh_rate: 60,
+		hdr,
+		output_luminance: None,
+		auto_hdr_output: hdr.then_some((format, ClientPermission::Allow)),
+		capture_pacing: CapturePacing::Fixed,
+	};
+	let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+	if hdr {
+		assert!(runtime.block_on(launched.reconfigure(output)).unwrap());
+		handles
+			.frames
+			.set_overlay_caps(OverlayCaps::PIXELS.union(OverlayCaps::PQ_SOURCE));
+	}
 	let socket = std::path::Path::new(&std::env::var("XDG_RUNTIME_DIR").unwrap())
 		.join(&launched.ready().display.wayland_display);
 	let wayland =
@@ -1696,30 +1750,71 @@ fn wine_wayland_swapchain_subsurface_is_exported_directly() {
 	subsurface.place_above(&toplevel_surface);
 	toplevel_surface.commit();
 
-	let mut origins = Vec::new();
-	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-	while std::time::Instant::now() < deadline {
-		// Fresh swapchain content each round, like a running game.
-		game_surface.attach(Some(&swapchain), 0, 0);
-		game_surface.damage_buffer(0, 0, width, height);
-		game_surface.commit();
-		queue.roundtrip(&mut client).unwrap();
-		if let Ok(frame) = handles.frames.recv_timeout(std::time::Duration::from_millis(100)) {
-			frame.consumed.store(true, std::sync::atomic::Ordering::Release);
-			let origin = frame.origin;
-			drop(frame);
-			origins.push(origin);
-			if origin.path == crate::session::capture::frame::CapturePath::Direct {
-				break;
+	let plain = if capture_mode == super::CaptureMode::Auto {
+		CapturePath::Direct
+	} else {
+		CapturePath::Composited
+	};
+	let parameters = AutoHdrConfig::default().parameters();
+	let itm = hdr.then_some(SdrToHdr::VulkanItm(parameters));
+	let mut await_frame = |path, conversion, late_cursor| {
+		let mut last = None;
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while Instant::now() < deadline {
+			game_surface.attach(Some(&swapchain), 0, 0);
+			game_surface.damage_buffer(0, 0, width, height);
+			game_surface.commit();
+			queue.roundtrip(&mut client).unwrap();
+			if let Ok(mut frame) = handles.frames.recv_timeout(Duration::from_millis(100)) {
+				frame.wait_ready(Duration::from_secs(1)).unwrap();
+				frame.consumed.store(true, Ordering::Release);
+				last = Some((frame.origin, frame.sdr_to_hdr, frame.overlays[1].is_some()));
+				if (frame.origin.path, frame.sdr_to_hdr, frame.overlays[1].is_some()) == (path, conversion, late_cursor)
+				{
+					assert_eq!(frame.color_space, FrameColorSpace::Srgb);
+					assert_eq!(frame.hdr_metadata, None);
+					return;
+				}
 			}
 		}
+		panic!(
+			"expected {path:?} {conversion:?} cursor={late_cursor}; last {last:?}, format {:?}",
+			dmabuf.format()
+		);
+	};
+	await_frame(plain, itm, false);
+	if hdr {
+		handles
+			.input
+			.send(CaptureInputEvent::MouseMoveAbsolute {
+				x: WIDTH as i16 / 2,
+				y: HEIGHT as i16 / 2,
+				screen_width: WIDTH as i16,
+				screen_height: HEIGHT as i16,
+			})
+			.unwrap();
+		let late = if plain == CapturePath::Direct {
+			CapturePath::DirectLate
+		} else {
+			plain
+		};
+		await_frame(late, itm, true);
+
+		// The compositor must keep PQ at the configured reference white
+		// when the visible cursor cannot be blended by the converter.
+		handles.frames.set_overlay_caps(OverlayCaps::NONE);
+		await_frame(
+			CapturePath::Composited,
+			Some(SdrToHdr::ReferenceWhite(parameters.sdr_white_nits)),
+			false,
+		);
+
+		output.hdr = false;
+		output.auto_hdr_output = None;
+		assert!(!runtime.block_on(launched.reconfigure(output)).unwrap());
+		handles.frames.reset();
+		await_frame(CapturePath::Composited, None, false);
 	}
-	assert_eq!(
-		origins.last().map(|origin| origin.path),
-		Some(crate::session::capture::frame::CapturePath::Direct),
-		"the swapchain subsurface ({:?}) was not exported directly: {origins:?}",
-		dmabuf.format()
-	);
 
 	drop((toplevel, subsurface, placeholder, pool, swapchain, params));
 	drop(wayland);

@@ -1,5 +1,6 @@
 //! Direct export of the application's own buffer, without composition.
 
+use crate::session::auto_hdr::{Expansion, Scene, SdrToHdr};
 use crate::session::capture::frame::{ExportedFrame, FrameColorSpace};
 use crate::session::compositor::capture::DirectReject;
 use smithay::backend::allocator::Buffer;
@@ -111,6 +112,7 @@ pub(super) struct DirectExport {
 	overlays: FrameOverlays,
 	/// The client buffer of a DMA-BUF layer in `overlays`.
 	overlay_hold: Option<HeldBuffer>,
+	auto_hdr_scene: Option<Scene>,
 }
 
 impl MoonshineCompositor {
@@ -435,12 +437,41 @@ impl MoonshineCompositor {
 			);
 			return Err(DirectReject::Size);
 		}
+		let auto_hdr_scene = self.auto_hdr.observes_scene().then(|| Scene {
+			primary: self.auto_hdr_primary(self.focus.window.as_ref().filter(|window| *window == &source.window)),
+			source: source.color_space,
+			mixed: false,
+			inseparable_overlay: false,
+		});
+		let composition_required = if source.scaled {
+			// Converter scaling and a GLES render do not sample the same
+			// texels. Keep the existing GLES sampling for expanded scaled games.
+			Some(DirectReject::AutoHdr)
+		} else if !caps.contains(OverlayCaps::PQ_SOURCE) {
+			if overlays[0].is_some() {
+				Some(DirectReject::Notification)
+			} else {
+				overlays[1].as_ref().map(|_| DirectReject::Cursor)
+			}
+		} else {
+			None
+		};
+		if let (Some(reason), Some(scene)) = (composition_required, auto_hdr_scene)
+			&& self
+				.auto_hdr
+				.decision(scene)
+				.and_then(Expansion::conversion)
+				.is_some_and(SdrToHdr::expands)
+		{
+			return Err(reason);
+		}
 		Ok(DirectExport {
 			source,
 			buffer,
 			dmabuf,
 			overlays,
 			overlay_hold,
+			auto_hdr_scene,
 		})
 	}
 
@@ -453,9 +484,16 @@ impl MoonshineCompositor {
 			dmabuf,
 			overlays,
 			overlay_hold,
+			auto_hdr_scene,
 		} = export;
 		let late_notification = overlays[0].is_some();
 		let late_cursor = overlays[1].is_some();
+		let sdr_to_hdr = auto_hdr_scene
+			.and_then(|scene| {
+				self.auto_hdr
+					.observe(scene, source.color_space, late_notification || late_cursor)
+			})
+			.and_then(Expansion::conversion);
 		let (path, path_name) = if late_notification || late_cursor {
 			(CapturePath::DirectLate, "direct+late")
 		} else {
@@ -480,6 +518,7 @@ impl MoonshineCompositor {
 			composition_reason: None,
 		};
 		frame.overlays = overlays;
+		frame.sdr_to_hdr = sdr_to_hdr;
 		let source_time = self.pacing.source_time();
 		frame.source_time = source_time;
 		frame.unchanged = !self.screen_dirty;

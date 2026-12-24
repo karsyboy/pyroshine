@@ -334,6 +334,40 @@ define and their clients send:
 The refresh is rounded to whole hertz (59.94 Hz runs at 60 Hz, as it does for
 a client that sends `60`). Like Apollo, a value of 1000 or more is millihertz.
 
+## Game Mode client diagnostics
+
+Set `MOONSHINE_LOG=moonshine=info,moonshine_core::session::client_observation=debug`
+when starting the server to see the negotiation summary. Its process-local
+authorization generation changes whenever HTTPS launch or resume creates a grant.
+A recent paired HTTPS serverinfo contributes once, within 60 seconds, for the
+same verified certificate and peer address. Public discovery has no generation
+association. DESCRIBE records the host codec mask used to build the reply.
+ANNOUNCE records the client's explicit offer and the format accepted by the
+session manager, if any. An absent field, an explicit zero and invalid input
+appear separately.
+
+Family hints come from an allowlist of leading User-Agent products and the
+exact `clientname=VoidLink` value. Generic agents and names give an unknown
+family. Conflicting brand hints are shown as `Conflicting`, which leaves the
+family unresolved. Pairing status and requested capabilities appear separately
+from the hint. The summary contains only classified evidence and protocol
+fields from an allowlist, including numeric display limits in nits and the
+field name when a luminance report is unusable.
+The summary carries no raw headers, names, query strings, peer addresses, certificates,
+keys or SDP bodies. Identical RTSP retries reuse the current summary.
+
+Paired devices can set their family and compatibility mode in
+[Clients](MANAGEMENT.md#manage-clients). Each native Game Mode launch or
+resume snapshots the preferences of the verified certificate. A manual
+family takes precedence over HTTP hints. With Auto, missing or conflicting
+hints leave the family unresolved. Later RTSP hints continue to appear in
+diagnostics and the snapshot stays fixed for that authorization.
+
+The profile is independent of the client offer and host capabilities. The
+existing format negotiation and GameStream responses apply across the three
+compatibility modes. Foundation selection is stored for the device and
+publishes no Foundation markers.
+
 ## Dynamic range and bit depth
 
 `/launch` and `/resume` take `hdrMode`; RTSP ANNOUNCE takes
@@ -344,15 +378,33 @@ a client that sends `60`). Like Apollo, a value of 1000 or more is millihertz.
 | `0` or absent | any | 8-bit SDR |
 | `1` | `1` or absent | HDR10 (10-bit, BT.2020/PQ) |
 | `1` | `0` | 10-bit SDR (sRGB, BT.709 primaries), H.264/HEVC/AV1 only |
+| `2` | any | HLG request refused with `hlg_unsupported` |
 
 Moonlight clients send `hdrMode=1` with HDR and nothing otherwise. Sunshine
 reads `dynamicRangeMode=1` as 10-bit encoding and HDR as a separate launch
 choice, and Nightjar asks for 10-bit SDR that way: `hdrMode=0` outright, then
 `dynamicRangeMode=1` with HEVC or AV1 Main10. The request is the one that
-authorized the stream: the latest `/resume` that sent `hdrMode`, else the
-launch. PyroWave has no 10-bit SDR format, so its `dynamicRangeMode=1` stays
-HDR10. A codec the GPU cannot encode in 10-bit SDR is refused, as any
-unverified profile is.
+authorized the stream. Native Game Mode uses that request's explicit value
+and records whether it was missing. A resume without the flag retains the
+launch hint for the same verified certificate. A different client uses its own
+offer. PyroWave's `dynamicRangeMode=1` stays HDR10. A codec the GPU cannot
+encode in the negotiated format is refused. Repeating `hdrMode` makes the HTTP
+request invalid, and repeating a numeric profile attribute makes ANNOUNCE invalid.
+
+## HDR display luminance
+
+Native Game Mode clients can send `minBrightness`, `maxBrightness` and
+`maxAverageBrightness` in cd/m² (nits) on launch or resume. Send all three
+once. Values must be finite, with minimum in 0–100, peak in 1–10000, and
+maximum average in 1–10000. Minimum ≤ maximum average ≤ peak.
+An incomplete, repeated or invalid report is ignored as a unit.
+
+The [Wayland output description](NATIVE_PRESENTATION.md#color-ownership) uses
+the saved manual profile first, then the current [Rubylight display
+report](#hdr-display-brightness), then the launch or resume triplet. Without a display
+report or manual limits, the PQ target range is 0–10000 nits and the average
+target is unspecified. The Clients page and debug summary show the Game Mode
+profile's resolved source for the authorization.
 
 ## Audio quality
 

@@ -206,6 +206,8 @@ fn apply_reconfigurations(
 				height,
 				refresh_rate,
 				hdr,
+				output_luminance,
+				auto_hdr_output,
 				capture_pacing,
 			} = request.mode;
 			// A pacing-only change (another client, or VRR toggled) keeps
@@ -216,6 +218,12 @@ fn apply_reconfigurations(
 				state.reconfigure_output(width, height, refresh_rate, hdr)
 			};
 			if result.is_ok() {
+				if state.auto_hdr.configure(auto_hdr_output) {
+					state.redraw_output();
+				}
+				if let Some(cm) = &mut state.color_management {
+					cm.reconfigure(state.hdr, output_luminance);
+				}
 				current_refresh_rate.store(refresh_rate.max(1), Ordering::Release);
 				state.set_capture_pacing(match vrr_capture {
 					VrrCapture::Auto => capture_pacing,

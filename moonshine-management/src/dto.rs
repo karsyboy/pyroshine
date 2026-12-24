@@ -539,17 +539,20 @@ pub struct ClientSettings {
 	/// The sandbox profile, a home folder of its own, in which Steam runs when the
 	/// client starts it or one of its games.
 	pub steam_profile: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub profile: Option<ClientProfile>,
 }
 
 impl ClientSettings {
 	/// The names of the fields.
-	pub const NAMES: [&str; 6] = [
+	pub const NAMES: [&str; 7] = [
 		"max_bitrate_kbps",
 		"adaptive_bitrate",
 		"frame_limit",
 		"night_mode",
 		"headphone_surround",
 		"steam_profile",
+		"profile",
 	];
 }
 
@@ -560,6 +563,144 @@ pub enum ClientFrameLimit {
 	/// The frame rate of the stream.
 	Stream,
 	Fps(u32),
+}
+
+/// Per-certificate overrides of Auto HDR rendering parameters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoHdrTuning {
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub peak_nits: Option<u16>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub sdr_white_nits: Option<u16>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub middle_gray_nits: Option<u16>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub intensity_percent: Option<u16>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub contrast_percent: Option<u16>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub saturation_percent: Option<u16>,
+}
+
+/// Operator preferences for the next native Game Mode authorization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientProfile {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub auto_hdr_tuning: Option<AutoHdrTuning>,
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub auto_hdr_veto: bool,
+	pub family: ClientFamilyPreference,
+	pub compatibility: ClientCompatibility,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub luminance: Option<DisplayLuminance>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientFamilyPreference {
+	#[default]
+	Auto,
+	MacEnhanced,
+	QtVPlus,
+	MoonlightApple,
+	VoidLink,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientCompatibility {
+	#[default]
+	Auto,
+	Standard,
+	Foundation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientFamilySource {
+	Manual,
+	Detected,
+	Unknown,
+	Conflicting,
+}
+
+/// Validated display limits in cd/m², distinct from the content's light levels.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "DisplayLuminanceValues", into = "DisplayLuminanceValues")]
+pub struct DisplayLuminance(DisplayLuminanceValues);
+
+// Validation excludes NaN and infinity.
+impl Eq for DisplayLuminance {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisplayLuminanceValues {
+	pub min_nits: f64,
+	pub max_nits: f64,
+	pub max_average_nits: f64,
+}
+
+impl TryFrom<DisplayLuminanceValues> for DisplayLuminance {
+	type Error = &'static str;
+
+	fn try_from(values: DisplayLuminanceValues) -> Result<Self, Self::Error> {
+		if !(0.0..=100.0).contains(&values.min_nits) {
+			return Err("min_nits");
+		}
+		if !(1.0..=10_000.0).contains(&values.max_nits) {
+			return Err("max_nits");
+		}
+		if !(1.0..=values.max_nits).contains(&values.max_average_nits) || values.min_nits > values.max_average_nits {
+			return Err("max_average_nits");
+		}
+		Ok(Self(values))
+	}
+}
+
+impl From<DisplayLuminance> for DisplayLuminanceValues {
+	fn from(luminance: DisplayLuminance) -> Self {
+		luminance.0
+	}
+}
+
+impl DisplayLuminance {
+	/// The virtual output's existing PQ luminance range.
+	pub const HOST_REFERENCE: Self = Self(DisplayLuminanceValues {
+		min_nits: 0.0,
+		max_nits: 10_000.0,
+		max_average_nits: 10_000.0,
+	});
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LuminanceSource {
+	Manual,
+	Client,
+	Host,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedLuminance {
+	pub source: LuminanceSource,
+	pub limits: DisplayLuminance,
+}
+
+/// Policy snapshot for the current authorization. An unresolved family is absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveClientProfile {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub auto_hdr_tuning: Option<AutoHdrTuning>,
+	#[serde(default)]
+	pub auto_hdr_veto: bool,
+	pub family: Option<ClientFamilyPreference>,
+	pub family_source: ClientFamilySource,
+	pub compatibility: ClientCompatibility,
+	/// Display limits selected at authorization. PQ uses these on the virtual output.
+	#[serde(default)]
+	pub luminance: Option<ResolvedLuminance>,
 }
 
 /// One trusted client certificate.
@@ -578,6 +719,8 @@ pub struct PairedClient {
 	pub last_address: Option<String>,
 	pub permissions: ClientPermissions,
 	pub settings: ClientSettings,
+	#[serde(default)]
+	pub authorized_profile: Option<EffectiveClientProfile>,
 }
 
 /// The configuration file as the daemon reads it, sent by `GetConfig`.

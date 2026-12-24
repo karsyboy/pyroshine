@@ -403,6 +403,97 @@ async fn changes_need_this_origin_and_the_session_csrf_token() {
 }
 
 #[tokio::test]
+async fn client_profile_api_requires_admin_and_validates_each_field() {
+	let server = start().await;
+	let mut browser = Browser::new(&server);
+	let path = "/api/v1/clients/settings";
+	let fingerprint = "ab".repeat(32);
+	let request = json!({ "fingerprint": fingerprint, "settings": { "max_bitrate_kbps": 35_000, "profile": { "family": "mac_enhanced", "compatibility": "foundation" } } });
+	assert_eq!(
+		browser.send("POST", path, &[], Some(&request.to_string())).await.status,
+		401
+	);
+	browser.sign_in(&server).await;
+	assert_eq!(
+		browser.send("POST", path, &[], Some(&request.to_string())).await.status,
+		403
+	);
+	assert_eq!(browser.post(path, request.clone()).await.status, 404);
+
+	server
+		.clients
+		.persistent_state()
+		.pair("client".into(), fingerprint)
+		.unwrap();
+	for (field, invalid) in [
+		("family", json!("unexpected")),
+		("compatibility", json!(17)),
+		("auto_hdr_veto", json!("yes")),
+	] {
+		let mut bad = request.clone();
+		bad["settings"]["profile"][field] = invalid;
+		let reply = browser.post(path, bad).await;
+		assert_eq!((reply.status, reply.kind().as_str()), (400, "invalid"));
+	}
+	let reply = browser.get("/api/v1/clients").await;
+	assert_eq!(reply.json()["clients"][0]["settings"]["profile"], Value::Null);
+	assert_eq!(browser.post(path, request).await.status, 204);
+	let reply = browser.get("/api/v1/clients").await;
+	assert_eq!(
+		reply.json()["clients"][0]["settings"]["profile"],
+		json!({ "family": "mac_enhanced", "compatibility": "foundation" })
+	);
+	assert_eq!(reply.json()["clients"][0]["authorized_profile"], Value::Null);
+	let request = json!({
+		"fingerprint": "ab".repeat(32), "settings": { "max_bitrate_kbps": 35_000, "profile": {
+			"family": "mac_enhanced", "compatibility": "foundation", "auto_hdr_veto": true,
+			"luminance": { "min_nits": 0.001234, "max_nits": 650.25, "max_average_nits": 350 }
+		}}
+	});
+	assert_eq!(browser.post(path, request.clone()).await.status, 204);
+	let mut invalid = request.clone();
+	invalid["settings"]["profile"]["luminance"]["max_average_nits"] = json!(1000);
+	let reply = browser.post(path, invalid).await;
+	assert_eq!((reply.status, reply.kind().as_str()), (400, "invalid"));
+	assert!(
+		reply.json()["error"]["message"]
+			.as_str()
+			.unwrap()
+			.contains("max_average_nits")
+	);
+	let reply = browser.get("/api/v1/clients").await;
+	assert_eq!(
+		reply.json()["clients"][0]["settings"]["profile"]["luminance"]["max_nits"],
+		json!(650.25)
+	);
+	let mut clear = request;
+	clear["settings"]["profile"]["luminance"] = Value::Null;
+
+	assert_eq!(browser.post(path, clear).await.status, 204);
+	let reply = browser.get("/api/v1/clients").await;
+	assert!(
+		reply.json()["clients"][0]["settings"]["profile"]
+			.get("luminance")
+			.is_none()
+	);
+	assert_eq!(reply.json()["clients"][0]["settings"]["profile"]["auto_hdr_veto"], true);
+	assert_eq!(reply.json()["clients"][0]["settings"]["max_bitrate_kbps"], 35_000);
+	assert_eq!(
+		browser
+			.post(
+				path,
+				json!({ "fingerprint": "ab".repeat(32), "settings": { "max_bitrate_kbps": 30_000 } })
+			)
+			.await
+			.status,
+		204
+	);
+	let reply = browser.get("/api/v1/clients").await;
+	assert_eq!(reply.json()["clients"][0]["settings"]["profile"]["auto_hdr_veto"], true);
+	assert_eq!(reply.json()["clients"][0]["settings"]["max_bitrate_kbps"], 30_000);
+}
+
+#[tokio::test]
 async fn desktop_controls_require_authentication_and_csrf_before_any_host_action() {
 	let server = start().await;
 	let mut browser = Browser::new(&server);
@@ -430,6 +521,10 @@ async fn a_backup_restores_the_settings_after_a_check() {
 	let settings = moonshine_management::dto::ClientSettings {
 		night_mode: Some(true),
 		steam_profile: Some("alice".into()),
+		profile: Some(moonshine_management::dto::ClientProfile {
+			auto_hdr_veto: true,
+			..Default::default()
+		}),
 		..Default::default()
 	};
 	server.clients.set_settings(&fingerprint, &settings).unwrap();
@@ -443,7 +538,16 @@ async fn a_backup_restores_the_settings_after_a_check() {
 	values["name"] = json!("Renamed");
 	let save = json!({ "values": values, "revision": config["revision"] });
 	assert_eq!(browser.put("/api/v1/config", save).await.status, 200);
-	server.clients.set_settings(&fingerprint, &Default::default()).unwrap();
+	server
+		.clients
+		.set_settings(
+			&fingerprint,
+			&moonshine_management::dto::ClientSettings {
+				profile: Some(Default::default()),
+				..Default::default()
+			},
+		)
+		.unwrap();
 	server.clients.set_client_label(&fingerprint, None).unwrap();
 
 	let plan = browser

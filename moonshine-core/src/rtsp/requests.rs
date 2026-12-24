@@ -1,6 +1,7 @@
 //! OPTIONS, DESCRIBE, SETUP and PLAY.
 
 use crate::session::authorization::{MediaStream, StreamAuthorization};
+use crate::session::client_observation::{DescribeObservation, FamilyHint, RtspObservation};
 use crate::session::error::{SessionError, StreamError};
 use crate::session::failure::SEE_SERVICE_LOG;
 use crate::session::stream::video::transport::packet_size;
@@ -46,6 +47,15 @@ impl RtspServer {
 			description += &format!("a=x-rl-max-packet-size:{size}\r\n");
 		}
 		tracing::debug!("SDP session data: \n{}", description.trim());
+		self.session_manager
+			.observe_rtsp(
+				grant,
+				RtspObservation::Describe(DescribeObservation {
+					agent: client_product(request),
+					host_codec_mask: supported_codecs,
+				}),
+			)
+			.await;
 		rtsp_types::Response::builder(request.version(), rtsp_types::StatusCode::Ok)
 			.header(headers::CSEQ, cseq.to_string())
 			.build(description.into_bytes())
@@ -164,4 +174,10 @@ impl RtspServer {
 			.header(headers::CSEQ, cseq.to_string())
 			.build(Vec::new())
 	}
+}
+
+pub(super) fn client_product(request: &rtsp_types::Request<Vec<u8>>) -> FamilyHint {
+	request
+		.header(&headers::USER_AGENT)
+		.map_or(FamilyHint::Unknown, |value| FamilyHint::product(value.as_str()))
 }

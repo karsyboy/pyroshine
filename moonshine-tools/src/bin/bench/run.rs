@@ -251,6 +251,7 @@ fn session_context(args: &Args, workload: &Workload, resolution: (u32, u32)) -> 
 		audio_channel_mask: 0x3,
 		hdr: args.hdr,
 		hdr_mode: None,
+		output_luminance: None,
 		// The benchmark is the local client: it discovers the video endpoint
 		// with a legacy PING from loopback.
 		client_ip: Ipv4Addr::LOCALHOST.into(),
@@ -268,6 +269,8 @@ fn video_context(
 ) -> VideoStreamContext {
 	let pyrowave = format.codec == VideoCodec::PyroWave;
 	VideoStreamContext {
+		output_luminance: None,
+		auto_hdr_permission: Default::default(),
 		// PyroWave is framed as Nightjar negotiates it: records, with SDR frames of
 		// an HDR stream sent as SDR.
 		pyrowave_dialect: pyrowave.then_some(PyroWaveDialect::RecordFramed),

@@ -96,6 +96,13 @@ pub(super) fn sections() -> Vec<Section> {
 fn video() -> Section {
 	Section::new("video", "Streaming", "Video", "Picture, GPU and encoding.")
 		.part(
+			"Auto HDR",
+			auto_hdr_fields("video", "compositor.auto_hdr.")
+				.into_iter()
+				.map(Field)
+				.collect(),
+		)
+		.part(
 			"Picture",
 			vec![
 				setting(

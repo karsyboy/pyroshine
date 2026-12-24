@@ -287,6 +287,8 @@ mod takeover_tests {
 				// Even an unchanged initial mode must commit the prepared output.
 				runtime
 					.block_on(launched.reconfigure(OutputMode {
+						output_luminance: None,
+						auto_hdr_output: None,
 						width: 2880,
 						height: 1920,
 						refresh_rate: 60,
@@ -352,6 +354,8 @@ mod takeover_tests {
 						consumed.store(true, std::sync::atomic::Ordering::Release);
 					});
 					let configured = runtime.block_on(launched.reconfigure(OutputMode {
+						output_luminance: None,
+						auto_hdr_output: None,
 						width,
 						height,
 						refresh_rate,

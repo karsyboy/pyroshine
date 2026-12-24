@@ -25,7 +25,7 @@ layout(push_constant) uniform PushConstants {
     // untouched so coded-extent granularity padding keeps its initial values).
     uint extent_x;
     uint color_space;    // 0=BT.709, 1=BT.2020, 2=sRGB->BT.2020+PQ, 3=scRGB linear->BT.2020+PQ,
-                         // 4=gamma 2.2->sRGB, 5=BT.1886 (gamma 2.4)->sRGB
+                         // 4=gamma 2.2->sRGB, 5=BT.1886 (gamma 2.4)->sRGB, 6=Auto HDR
     uint full_range;
     float sdr_white_nits;
     uint extent_y;
@@ -38,7 +38,7 @@ layout(push_constant) uniform PushConstants {
     uint scaled;
     // 4:2:0 chroma position: 0 centered in the 2x2 block, 1 left-sited.
     uint chroma_siting;
-    uint _padding;
+    float itm_saturation;
     // Layer rectangles in output pixels (x, y, width, height), bottom to top;
     // width 0 disables a layer.
     ivec4 layer_rect[2];
@@ -111,8 +111,10 @@ vec3 bt709_to_bt2020(vec3 rgb709) {
 // blended in PQ, as GLES composition does (`compositor/color.frag`): the
 // layer is unpremultiplied, converted to PQ at the SDR reference white, and
 // premultiplied again before the blend.
+#include "auto_hdr.glsl"
+
 vec4 layer_signal(vec4 o) {
-    if (params.color_space != 1u || o.a <= 0.0)
+    if ((params.color_space != 1u && params.color_space != 6u) || o.a <= 0.0)
         return o;
     vec3 nits = bt709_to_bt2020(srgb_to_linear(o.rgb / o.a)) * (params.sdr_white_nits / 10000.0);
     return vec4(linear_to_pq(nits) * o.a, o.a);
@@ -159,6 +161,7 @@ vec3 read_rgb(ivec2 coord, bool hit0, bool hit1) {
         ivec2 texel = min(coord, ivec2(params.source_max_x, params.source_max_y));
         rgb = texelFetch(inputImage, texel, 0).rgb;
     }
+    if (params.color_space == 6u) rgb = auto_hdr_to_pq(rgb);
     if (hit0) rgb = blend_layer0(rgb, coord);
     if (hit1) rgb = blend_layer1(rgb, coord);
     if (params.color_space == 2u) {
@@ -169,7 +172,7 @@ vec3 read_rgb(ivec2 coord, bool hit0, bool hit1) {
         vec3 linear_2020 = bt709_to_bt2020(rgb);
         return linear_to_pq(linear_2020 * (params.sdr_white_nits / 10000.0));
     }
-    if (params.color_space >= 4u) {
+    if (params.color_space == 4u || params.color_space == 5u) {
         float gamma = params.color_space == 4u ? 2.2 : 2.4;
         return linear_to_srgb(pow(clamp(rgb, 0.0, 1.0), vec3(gamma)));
     }
@@ -177,7 +180,7 @@ vec3 read_rgb(ivec2 coord, bool hit0, bool hit1) {
 }
 
 vec3 rgb_to_yuv(vec3 rgb) {
-    bool bt2020 = params.color_space >= 1u && params.color_space <= 3u;
+    bool bt2020 = (params.color_space >= 1u && params.color_space <= 3u) || params.color_space == 6u;
     float kr = bt2020 ? BT2020_KR : BT709_KR;
     float kb = bt2020 ? BT2020_KB : BT709_KB;
     float y = kr * rgb.r + (1.0 - kr - kb) * rgb.g + kb * rgb.b;

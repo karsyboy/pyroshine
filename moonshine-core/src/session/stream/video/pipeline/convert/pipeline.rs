@@ -44,10 +44,11 @@ pub(super) struct PushConstants {
 	pub(super) blocks_y: u32,
 	pub(super) scaled: u32,
 	pub(super) chroma_siting: u32,
-	pub(super) _padding: u32,
+	pub(super) itm_saturation: f32,
 	pub(super) layer_rect: [[i32; 4]; MAX_OVERLAYS],
 	pub(super) layer_opacity: [f32; MAX_OVERLAYS],
 	pub(super) layer_opaque: [u32; MAX_OVERLAYS],
+	/// Viewport for scaled input, or peak/gray/intensity/contrast (f32 bits) for ITM.
 	pub(super) viewport: [u32; 4],
 }
 
@@ -81,6 +82,16 @@ struct Shader {
 }
 
 impl ConvertPipeline {
+	pub(super) fn to_true_hdr_input(context: &VideoContext, blocks: (u32, u32)) -> Result<Self, String> {
+		let shader = Shader {
+			spirv: include_bytes!("../shaders/true_hdr_input.spv"),
+			subsampled: None,
+			output: vk::DescriptorType::STORAGE_BUFFER,
+			output_bindings: &[OUTPUT],
+		};
+		Self::new(context, &shader, blocks).map_err(|error| format!("TrueHDR input converter {error}"))
+	}
+
 	/// Writes the converted planes into a storage buffer.
 	pub(super) fn to_buffer(context: &VideoContext, blocks: (u32, u32)) -> Result<Self, String> {
 		let shader = Shader {

@@ -56,6 +56,7 @@ impl SessionManager {
 						audio_channel_mask: audio.audio_config.channel_mask,
 						hdr: video.format.hdr,
 						hdr_mode: Some(video.format.hdr),
+						output_luminance: None,
 						client_ip: peer,
 						client_identity: None,
 						options: Default::default(),

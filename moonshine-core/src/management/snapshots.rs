@@ -87,10 +87,16 @@ impl Management {
 
 	pub(super) fn clients_snapshot(&self) -> Result<ClientsSnapshot, StateError> {
 		let (clients, legacy_client_ids) = self.clients.paired_clients()?;
+		let status = self.sessions.subscribe_status();
+		let authorized = status.borrow().client_profile().cloned();
 		Ok(ClientsSnapshot {
 			clients: clients
 				.into_iter()
 				.map(|client| PairedClient {
+					authorized_profile: authorized
+						.as_ref()
+						.filter(|profile| *profile.fingerprint == client.credential.fingerprint)
+						.map(|profile| profile.effective),
 					fingerprint: client.credential.fingerprint,
 					client_ids: client.credential.client_ids,
 					label: client.credential.label,
