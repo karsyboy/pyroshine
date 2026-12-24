@@ -23,6 +23,7 @@ use crate::session::capture::text_field::{TextField, TextPurpose};
 
 /// How long an application may take to describe a field.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(1);
+const ASK_AGAIN: Duration = Duration::from_millis(30);
 
 /// How long to wait before another try to reach the session's bus.
 const TRY_AGAIN: Duration = Duration::from_secs(3);
@@ -144,10 +145,7 @@ async fn watch_focus(root: &Path, field: &watch::Sender<Option<TextField>>) -> R
 		let object = (app.to_string(), path.to_string());
 		if has_focus {
 			let described = tokio::time::timeout(ANSWERS_WITHIN, describe(&connection, app.as_str(), path));
-			let change = match described.await {
-				Ok(Ok(Some(described))) => Some(described),
-				_ => None,
-			};
+			let change = described.await.unwrap_or_default();
 			focused = Some(object);
 			set(field, change);
 		} else if focused.as_ref() == Some(&object) {
@@ -192,7 +190,20 @@ fn focus_event(message: &Message) -> Option<bool> {
 }
 
 /// The text field at `path` of `app`, or `None` when it is something else.
-async fn describe(connection: &Connection, app: &str, path: &ObjectPath<'_>) -> zbus::Result<Option<TextField>> {
+///
+/// GTK 4 announces the focus of an application's first field a moment before the field answers, so
+/// a failure is no answer yet. The caller limits the time.
+async fn describe(connection: &Connection, app: &str, path: &ObjectPath<'_>) -> Option<TextField> {
+	loop {
+		match ask_for_field(connection, app, path).await {
+			Ok(field) => return field,
+			Err(error) => tracing::trace!(%error, "The focused object does not answer yet"),
+		}
+		tokio::time::sleep(ASK_AGAIN).await;
+	}
+}
+
+async fn ask_for_field(connection: &Connection, app: &str, path: &ObjectPath<'_>) -> zbus::Result<Option<TextField>> {
 	let ask = |method: &'static str| connection.call_method(Some(app), path, Some(ACCESSIBLE), method, &());
 	let states: Vec<u32> = ask("GetState").await?.body().deserialize()?;
 	let role: u32 = ask("GetRole").await?.body().deserialize()?;

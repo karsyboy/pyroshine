@@ -501,6 +501,7 @@ impl ControlLoop {
 				Ok(Wake::Served)
 			},
 			notice = text_field_changed(&mut self.text_field), if attached => {
+				tracing::debug!(raised = notice[1] == 1, "A text field took or lost the focus");
 				let message = Message { message_type: text_field::MESSAGE_TYPE, body: notice.to_vec() };
 				self.send_to_client(&message.as_packet(), "text field");
 				let _ = self.host.flush().await;
