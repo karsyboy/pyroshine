@@ -2,6 +2,7 @@
 
 use super::application::ApplicationConfig;
 use super::keys::SessionKeyData;
+use crate::session::display_luminance::DisplayLuminance;
 use crate::session::stream::audio::AudioChannels;
 use crate::session::stream::audio::ListeningChoice;
 use crate::session::stream::control::input::gamepad::{GamepadInfo, VirtualIdentity};
@@ -84,6 +85,8 @@ pub struct ClientOptions {
 	/// It confirms the frames marked for it, so that the encoder can fall back on
 	/// one of them after a loss (`rlLtrAck`).
 	pub acknowledges_frames: bool,
+	/// How bright its HDR display is, when it knows.
+	pub(crate) display_luminance: Option<DisplayLuminance>,
 	/// How it wants to listen: as its launch says, or else as it last switched
 	/// it for this application.
 	pub listening: ListeningChoice,

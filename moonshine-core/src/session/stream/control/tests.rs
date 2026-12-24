@@ -92,9 +92,17 @@ fn fixtures() -> Vec<Vec<u8>> {
 		plaintext_control(0x5508, &[1, 1, 7, 0, 0, 0, 2, 0, 0, 0, b'h', b'i']),
 		plaintext_control(0x554b, &[1, 1, 0, 0, 7, 0, 0, 0, 2]),
 		plaintext_control(0x553e, b"\x01\x03\x02\x00\x00\x00\x00\x00de"),
+		display_luminance(80_000),
 		input_data(&key_down),
 		encode_client_control(&KEY, 9, &input_data(&key_down)),
 	]
+}
+
+/// Nightjar's report of a display of this peak, in 0.01 cd/m².
+fn display_luminance(peak: u32) -> Vec<u8> {
+	let mut body = vec![1, 1, 0, 0];
+	body.extend([peak, 0, 500].into_iter().flat_map(u32::to_le_bytes));
+	plaintext_control(0x5531, &body)
 }
 
 /// Nightjar's phase lock report: version 1, 30 frames, the period and lead,
@@ -344,6 +352,7 @@ fn arbitrary_bytes_never_panic() {
 
 mod enet {
 	use crate::session::capture::cursor::{CursorEndpoint, CursorShape, CursorView};
+	use crate::session::display_luminance::DisplayLuminance;
 	use crate::session::ids::AuthorizationGeneration;
 	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 	use std::sync::atomic::{AtomicUsize, Ordering};
@@ -475,10 +484,16 @@ mod enet {
 		}
 
 		fn hdr_messages(&self, key: &[u8]) -> usize {
+			self.hdr_peaks(key).len()
+		}
+
+		/// The mastering peak in each HDR mode message, in cd/m².
+		fn hdr_peaks(&self, key: &[u8]) -> Vec<u16> {
 			self.feedback(key)
 				.iter()
 				.filter(|message| message.starts_with(&0x010e_u16.to_le_bytes()))
-				.count()
+				.map(|message| u16::from_le_bytes([message[21], message[22]]))
+				.collect()
 		}
 	}
 
@@ -512,6 +527,8 @@ mod enet {
 		presses: Arc<AtomicUsize>,
 		/// Keys released by each input reset.
 		resets: Arc<Mutex<Vec<Vec<u32>>>>,
+		/// The peaks of the client's displays, as told to the compositor.
+		displays: Arc<Mutex<Vec<Option<u32>>>>,
 		video_pauses: Arc<AtomicUsize>,
 		audio_pauses: Arc<AtomicUsize>,
 		idr: tokio::sync::broadcast::Receiver<()>,
@@ -562,9 +579,11 @@ mod enet {
 			let (input_tx, input_events) = calloop::channel::channel();
 			let presses = Arc::new(AtomicUsize::new(0));
 			let resets = Arc::new(Mutex::new(Vec::new()));
+			let displays = Arc::new(Mutex::new(Vec::new()));
 			tokio::spawn({
 				let presses = presses.clone();
 				let resets = resets.clone();
+				let displays = displays.clone();
 				let stop = stop.clone();
 				async move {
 					while !stop.is_shutdown_triggered() {
@@ -576,6 +595,9 @@ mod enet {
 								CaptureInputEvent::Reset { keys, ready, .. } => {
 									resets.lock().unwrap().push(keys);
 									ready.send(()).unwrap();
+								},
+								CaptureInputEvent::DisplayLuminance(display) => {
+									displays.lock().unwrap().push(display.map(|display| display.peak));
 								},
 								_ => {},
 							}
@@ -667,6 +689,7 @@ mod enet {
 				hdr_tx,
 				presses,
 				resets,
+				displays,
 				video_pauses,
 				audio_pauses,
 				idr: probe.idr_rx,
@@ -867,6 +890,61 @@ mod enet {
 		plain.send(&NEW_KEY, &start_b()).await;
 		plain.pump(Duration::from_millis(100)).await;
 		assert!(phases(&plain, &NEW_KEY).is_empty());
+		server.cancel().await;
+	}
+
+	/// Every stream starts with the display of its own launch or resume; one that
+	/// the client moves to replaces it, and a report without a peak does not.
+	#[tokio::test]
+	async fn each_client_shows_the_game_on_its_own_display() {
+		let mut server = Server::start(60);
+		let undeclared = |peak| HdrModeState {
+			enabled: true,
+			metadata: Some(
+				DisplayLuminance {
+					min: 0,
+					peak,
+					full_frame: 100,
+				}
+				.hdr_metadata(),
+			),
+		};
+		// The last picture of another client.
+		server.hdr_tx.send_replace(undeclared(1500));
+		let mut next = StreamAuthorization::new(AuthorizationGeneration::new(2), CLIENT_IP.into())
+			.unwrap()
+			.with_options(crate::session::ClientOptions {
+				display_luminance: DisplayLuminance::from_params(
+					&mut [("rlHdrPeakNits".to_string(), "600".to_string())].into(),
+				),
+				..Default::default()
+			});
+		next.require_session_id();
+		server.authorization_tx.send_replace(next);
+		let mut client = server.connect().await;
+		client.send(&KEY, &start_b()).await;
+		client.pump(Duration::from_millis(50)).await;
+		assert_eq!(client.hdr_peaks(&KEY), [600], "not the other client's");
+		client.send(&KEY, &display_luminance(80_000)).await;
+		client.send(&KEY, &display_luminance(0)).await;
+		client.pump(Duration::from_millis(100)).await;
+		assert_eq!(server.displays.lock().unwrap().last(), Some(&Some(800)));
+		assert!(server.displays.lock().unwrap().contains(&Some(600)));
+		// What the game declares itself wins.
+		let mut declared = undeclared(1200);
+		declared.metadata.as_mut().unwrap().assumed = false;
+		server.hdr_tx.send_replace(declared);
+		client.pump(Duration::from_millis(50)).await;
+		assert_eq!(client.hdr_peaks(&KEY), [600, 1200]);
+		server.hdr_tx.send_replace(undeclared(800));
+
+		server.resume(AuthorizationGeneration::new(3), NEW_KEY);
+		client.send(&KEY, &display_luminance(90_000)).await;
+		let mut plain = server.connect().await;
+		plain.send(&NEW_KEY, &start_b()).await;
+		plain.pump(Duration::from_millis(100)).await;
+		assert_eq!(server.displays.lock().unwrap().last(), Some(&None));
+		assert_eq!(plain.hdr_peaks(&NEW_KEY), [1000]);
 		server.cancel().await;
 	}
 

@@ -190,6 +190,11 @@ impl InputHandler {
 		}
 	}
 
+	/// How bright the client's HDR display is.
+	pub(super) fn follow_display(&self, display: Option<crate::session::display_luminance::DisplayLuminance>) {
+		let _ = self.input_tx.send(CaptureInputEvent::DisplayLuminance(display));
+	}
+
 	/// Drop input while the application is paused, after releasing what the
 	/// client holds. A paused application reads nothing: its connections would
 	/// fill up and break, and it would act on all of it at once when it resumes.
