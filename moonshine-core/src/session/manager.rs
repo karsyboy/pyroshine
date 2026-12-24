@@ -387,13 +387,13 @@ impl SessionManager {
 		self.core.authorize_rtsp(peer).await
 	}
 
-	/// Take the cipher that the client of `grant` picked; false if it picked another one before.
-	pub(crate) async fn choose_cipher(
+	/// Take the ciphers that the client of `grant` picked; false if it picked others before.
+	pub(crate) async fn choose_ciphers(
 		&self,
 		grant: &StreamAuthorization,
-		cipher: crate::session::stream::cipher::SessionCipher,
+		ciphers: crate::session::stream::cipher::SessionCiphers,
 	) -> bool {
-		self.core.choose_cipher(grant, cipher).await
+		self.core.choose_ciphers(grant, ciphers).await
 	}
 
 	/// The ANNOUNCE of `grant` was accepted under `mode`: the client's stream may

@@ -1209,19 +1209,22 @@ async fn a_cipher_is_picked_once_for_a_launch_or_resume() {
 	use crate::session::stream::cipher::SessionCipher::{Aes128Gcm, ChaCha20Poly1305};
 	let h = Harness::new();
 	let first = h.active().await;
-	assert!(h.core.choose_cipher(&first, ChaCha20Poly1305).await);
-	assert!(h.core.choose_cipher(&first, ChaCha20Poly1305).await);
-	assert!(!h.core.choose_cipher(&first, Aes128Gcm).await);
+	assert!(h.core.choose_ciphers(&first, ChaCha20Poly1305.into()).await);
+	assert!(h.core.choose_ciphers(&first, ChaCha20Poly1305.into()).await);
+	assert!(!h.core.choose_ciphers(&first, Aes128Gcm.into()).await);
 	assert_eq!(h.keys().await.cipher(), ChaCha20Poly1305);
 	h.core
 		.resume_session(keys_with_id(2), ResumeRequest::default(), h.client)
 		.await
 		.unwrap();
 	let second = h.grant().await;
-	assert!(h.core.choose_cipher(&first, ChaCha20Poly1305).await, "refused later");
+	assert!(
+		h.core.choose_ciphers(&first, ChaCha20Poly1305.into()).await,
+		"refused later"
+	);
 	assert_eq!(h.keys().await.cipher(), Aes128Gcm, "until the new client picks");
-	assert!(h.core.choose_cipher(&second, Aes128Gcm).await);
-	assert!(!h.core.choose_cipher(&second, ChaCha20Poly1305).await);
+	assert!(h.core.choose_ciphers(&second, Aes128Gcm.into()).await);
+	assert!(!h.core.choose_ciphers(&second, ChaCha20Poly1305.into()).await);
 	h.core.stop_session().await.unwrap();
 }
 

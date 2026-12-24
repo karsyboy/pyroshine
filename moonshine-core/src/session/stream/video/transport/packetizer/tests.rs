@@ -465,7 +465,7 @@ fn a_running_epoch_follows_the_clients_cipher() {
 	let before = pack(&mut packetizer);
 	assert!(decrypt_shards(&before, &[0x11; 16]).is_ok(), "AES-128-GCM until then");
 
-	assert!(keys.choose_cipher(SessionCipher::ChaCha20Poly1305));
+	assert!(keys.choose_ciphers(SessionCipher::ChaCha20Poly1305.into()));
 	let (sealed, plain) = (pack(&mut packetizer), pack(&mut TestPacketizer::new(false, rx)));
 	assert!(decrypt_shards(&sealed, &[0x11; 16]).is_err(), "not AES-128-GCM");
 	assert_eq!(sealed.shard_size(), plain.shard_size() + ENC_PREFIX_SIZE);

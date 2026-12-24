@@ -20,6 +20,12 @@
 //! looks like block padding loses it. A once-padded packet of whole blocks that
 //! happens to end like padding is cut by a few bytes; Opus decodes the rest.
 //!
+//! A client that asked for authenticated packets (`stream::cipher`) sets the flags to
+//! 1 and adds 4 bytes to the header: how often the sequence number wrapped,
+//! little-endian. The Opus packet and its tag follow. A packet counts only if its
+//! counter is above every one before under that key, so a copy is never played. Late
+//! packets are dropped either way, so no window of older ones is kept.
+//!
 //! A browser streaming from the web interface sends its packets as plain Opus
 //! over its own encrypted connection (see `session::browser`); they take the same
 //! decoding path while the browser's generation is current.
@@ -45,6 +51,7 @@ use super::rtp::audio_iv;
 use crate::session::keys::ActiveKeys;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::audio::CAPTURE_SAMPLE_RATE;
+use crate::session::stream::cipher::{MediaAead, MediaStream};
 use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 
 /// Datagram type of an Opus microphone packet.
@@ -52,6 +59,9 @@ const PACKET_TYPE_OPUS: u8 = 0x61;
 /// Little-endian magic after the timestamp.
 const MAGIC: u32 = 0x1234_5678;
 const HEADER_LEN: usize = 12;
+/// The flags and the header of an authenticated packet.
+const FLAG_AEAD: u8 = 1;
+const AEAD_HEADER_LEN: usize = 16;
 /// Largest datagram read; clients keep packets within 1400 bytes.
 const MAX_DATAGRAM: usize = 2048;
 
@@ -119,6 +129,49 @@ pub(crate) fn open(keys: &ActiveKeys, packet: &Packet<'_>) -> Result<Vec<u8>, St
 		return Err("empty Opus packet".into());
 	}
 	Ok(opus)
+}
+
+/// Opens the authenticated packets of one key.
+struct AuthenticatedPackets {
+	/// Of the key.
+	generation: u64,
+	aead: MediaAead,
+	/// The Opus packet opened last.
+	opus: Vec<u8>,
+}
+
+impl AuthenticatedPackets {
+	fn new(keys: &ActiveKeys) -> Self {
+		Self {
+			generation: keys.material().generation(),
+			aead: MediaAead::new(MediaStream::Microphone, keys),
+			opus: Vec::new(),
+		}
+	}
+
+	/// Opens a datagram into `self.opus` and returns its sequence number. A copy and a packet from
+	/// before the newest one are late, and anything else that `keys`' client did not send is invalid.
+	fn open(&mut self, keys: &ActiveKeys, datagram: &[u8]) -> Result<u16, Received> {
+		let (header, sealed) = datagram
+			.split_first_chunk::<AEAD_HEADER_LEN>()
+			.ok_or(Received::Invalid)?;
+		if header[..2] != [FLAG_AEAD, PACKET_TYPE_OPUS] || header[8..12] != MAGIC.to_le_bytes() {
+			return Err(Received::Invalid);
+		}
+		let sequence = u16::from_le_bytes([header[2], header[3]]);
+		let round = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+		let counter = u64::from(round) << 16 | u64::from(sequence);
+		let newest = &keys.material().nonces().microphone_client;
+		if counter < newest.high_water() {
+			return Err(Received::Late);
+		}
+		self.aead
+			.open(counter, header, sealed, &mut self.opus)
+			.filter(|()| !self.opus.is_empty())
+			.ok_or(Received::Invalid)?;
+		newest.accept(counter).map_err(|_| Received::Late)?;
+		Ok(sequence)
+	}
 }
 
 /// Decoded microphone audio, mono at [`MICROPHONE_SAMPLE_RATE`], between the
@@ -266,6 +319,8 @@ struct Receiver {
 	/// Samples per packet of the current sender, for concealment.
 	packet_samples: usize,
 	sender: Option<Sender>,
+	/// For a client that authenticates its packets.
+	authenticated: Option<AuthenticatedPackets>,
 	last_packet: Option<Instant>,
 	pcm: Vec<f32>,
 	stats: ReceiveStats,
@@ -279,6 +334,7 @@ impl Receiver {
 			last_sequence: None,
 			packet_samples: ms(10),
 			sender: None,
+			authenticated: None,
 			last_packet: None,
 			pcm: vec![0.0; MAX_PACKET_SAMPLES],
 			stats: ReceiveStats::default(),
@@ -295,21 +351,36 @@ impl Receiver {
 		if !authorized(from.ip()) {
 			return Received::Unauthorized;
 		}
-		let Some(packet) = parse(datagram) else {
-			self.stats.invalid += 1;
-			return Received::Invalid;
-		};
-		let Ok(opus) = open(keys, &packet) else {
-			self.stats.invalid += 1;
-			return Received::Invalid;
-		};
-
 		// A new key (a resume) or client starts a new sender.
 		let sender = Sender::Network {
 			key_generation: keys.material().generation(),
 			client: crate::session::authorization::canonical_ip(from.ip()),
 		};
-		self.play(sender, packet.sequence, &opus)
+		if keys.audio_aead() {
+			let generation = keys.material().generation();
+			let mut packets = (self.authenticated.take())
+				.filter(|packets| packets.generation == generation)
+				.unwrap_or_else(|| AuthenticatedPackets::new(keys));
+			let received = match packets.open(keys, datagram) {
+				Ok(sequence) => self.play(sender, sequence, &packets.opus),
+				Err(refused) => {
+					match refused {
+						Received::Late => self.stats.late += 1,
+						_ => self.stats.invalid += 1,
+					}
+					refused
+				},
+			};
+			self.authenticated = Some(packets);
+			return received;
+		}
+		let Some((sequence, opus)) =
+			parse(datagram).and_then(|packet| Some((packet.sequence, open(keys, &packet).ok()?)))
+		else {
+			self.stats.invalid += 1;
+			return Received::Invalid;
+		};
+		self.play(sender, sequence, &opus)
 	}
 
 	/// Decode one Opus packet of `sender` in sequence order.
@@ -647,6 +718,79 @@ mod tests {
 		}
 		let keys = ActiveKeys::for_test(*b"another-key-16by", KEY_ID);
 		assert!(open(&keys, &parse(&datagram).unwrap()).is_err());
+	}
+
+	/// A changed or cut packet, one without authentication and a copy are not played, also after
+	/// the client came back with the same key, and none of them gets in the way of the real ones.
+	#[test]
+	fn authenticated_packets_play_once() {
+		use crate::session::keys::{KeyLedger, RemoteInputKey, RemoteInputKeyId, SessionKeyData};
+		use crate::session::stream::cipher::{SessionCipher, SessionCiphers, TAG_LEN};
+		let mut ledger = KeyLedger::default();
+		let mut publish = || {
+			let keys = ledger.publish(SessionKeyData::new(
+				RemoteInputKey::from_bytes(KEY),
+				RemoteInputKeyId::new(KEY_ID),
+			));
+			keys.choose_ciphers(SessionCiphers {
+				stream: SessionCipher::ChaCha20Poly1305,
+				audio_aead: true,
+			});
+			keys
+		};
+		let keys = publish();
+		let aead = MediaAead::new(MediaStream::Microphone, &keys);
+		let mut encoder = encoder();
+		let mut packet = |round: u32, sequence: u16| {
+			let mut datagram = vec![FLAG_AEAD, PACKET_TYPE_OPUS];
+			datagram.extend_from_slice(&sequence.to_le_bytes());
+			datagram.extend_from_slice(&1234u32.to_le_bytes());
+			datagram.extend_from_slice(&MAGIC.to_le_bytes());
+			datagram.extend_from_slice(&round.to_le_bytes());
+			let mut opus = tone(&mut encoder, usize::from(sequence));
+			let len = opus.len();
+			opus.resize(len + TAG_LEN, 0);
+			let counter = u64::from(round) << 16 | u64::from(sequence);
+			aead.seal(counter, &datagram, &mut opus, len).unwrap();
+			datagram.extend_from_slice(&opus);
+			datagram
+		};
+		let mut receiver = Receiver::new(MicrophoneFeed::default()).unwrap();
+		let mut receive = |keys: &ActiveKeys, datagram: &[u8]| receiver.receive(datagram, client(), keys, |_| true);
+		let played = |concealed| Received::Played { concealed };
+
+		let (first, lost, next) = (packet(0, 65534), packet(0, 65535), packet(1, 0));
+		assert_eq!(receive(&keys, &first), played(0));
+		assert_eq!(receive(&keys, &first), Received::Late);
+		for index in 0..next.len() {
+			for bit in [0, 7] {
+				let mut changed = next.clone();
+				changed[index] ^= 1 << bit;
+				let refused = receive(&keys, &changed);
+				assert!(
+					matches!(refused, Received::Invalid | Received::Late),
+					"byte {index}, bit {bit}: {refused:?}"
+				);
+			}
+			assert_eq!(receive(&keys, &next[..index]), Received::Invalid, "{index} bytes");
+		}
+		assert_eq!(receive(&keys, &seal(7, &[1, 2, 3], true)), Received::Invalid);
+		assert_eq!(receive(&keys, &next), played(1), "over the wrap");
+		assert_eq!(receive(&keys, &lost), Received::Late, "reordered");
+
+		let again = publish();
+		for datagram in [&first, &lost, &next] {
+			assert_eq!(receive(&again, datagram), Received::Late);
+		}
+		assert_eq!(receive(&again, &packet(1, 1)), played(0));
+		assert_eq!((receiver.stats.packets, receiver.stats.decode_errors), (3, 0));
+
+		// Without the choice such a packet is none.
+		let plain = ActiveKeys::for_test(KEY, KEY_ID);
+		assert_eq!(
+			receiver.receive(&packet(1, 2), client(), &plain, |_| true),
+			Received::Invalid
+		);
 	}
 
 	#[test]

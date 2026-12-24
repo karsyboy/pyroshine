@@ -23,7 +23,7 @@ use std::sync::{Arc, OnceLock};
 
 use sha2::{Digest, Sha256};
 
-use crate::session::stream::cipher::SessionCipher;
+use crate::session::stream::cipher::{SessionCipher, SessionCiphers};
 
 /// AES-128 key length. Moonlight's `remoteInputAesKey` is a fixed 16-byte array
 /// sent as 32 hex digits.
@@ -205,6 +205,9 @@ impl NonceSequence {
 pub const VIDEO_NONCE_END: u64 = u64::MAX;
 /// Host control GCM IVs carry the 32-bit envelope sequence number (bytes 10..12 = "HC").
 pub const CONTROL_NONCE_END: u64 = 1 << 32;
+/// An authenticated audio or microphone packet carries a 32-bit round and a 16-bit sequence number.
+const AUDIO_ROUNDS_END: u64 = 1 << 32;
+const MICROPHONE_NONCE_END: u64 = 1 << 48;
 
 /// All host-originated AES-GCM nonce spaces of one key. Direction bytes in
 /// the wire IVs keep these spaces (and the client's) disjoint.
@@ -217,6 +220,11 @@ pub struct KeyNonces {
 	/// Of the key derived for roaming (`stream::control::roaming`).
 	pub(crate) roaming_host: NonceSequence,
 	pub(crate) roaming_client: NonceSequence,
+	/// Of the key derived for authenticated audio: the upper 32 bits of a packet's counter. Each
+	/// value stands for all 65,536 sequence numbers.
+	pub(crate) audio_rounds: NonceSequence,
+	/// Of the key derived for the client's authenticated microphone packets.
+	pub(crate) microphone_client: NonceSequence,
 }
 
 impl KeyNonces {
@@ -232,6 +240,8 @@ impl KeyNonces {
 			// A client goes on where its last connection with the key stopped.
 			roaming_host: NonceSequence::new(floor.roaming_host.max(1), CONTROL_NONCE_END),
 			roaming_client: NonceSequence::new(1, CONTROL_NONCE_END),
+			audio_rounds: NonceSequence::new(floor.audio_rounds, AUDIO_ROUNDS_END),
+			microphone_client: NonceSequence::new(0, MICROPHONE_NONCE_END),
 		}
 	}
 
@@ -281,20 +291,25 @@ pub struct ActiveKeys {
 	material: Arc<KeyMaterial>,
 	key_id: RemoteInputKeyId,
 	pub(crate) rtsp_encrypted: bool,
-	/// The cipher its client picked, once it did.
-	cipher: Arc<OnceLock<SessionCipher>>,
+	/// The ciphers its client picked, once it did.
+	ciphers: Arc<OnceLock<SessionCiphers>>,
 }
 
 impl ActiveKeys {
 	/// The cipher of the video and control streams.
 	pub(crate) fn cipher(&self) -> SessionCipher {
-		self.cipher.get().copied().unwrap_or_default()
+		self.ciphers.get().copied().unwrap_or_default().stream
+	}
+
+	/// Whether audio and microphone packets are authenticated.
+	pub(crate) fn audio_aead(&self) -> bool {
+		self.ciphers.get().is_some_and(|ciphers| ciphers.audio_aead)
 	}
 
 	/// Take the client's choice. False if it chose another one for these keys before: the streams
 	/// may use that already.
-	pub(crate) fn choose_cipher(&self, cipher: SessionCipher) -> bool {
-		*self.cipher.get_or_init(|| cipher) == cipher
+	pub(crate) fn choose_ciphers(&self, ciphers: SessionCiphers) -> bool {
+		*self.ciphers.get_or_init(|| ciphers) == ciphers
 	}
 
 	pub fn material(&self) -> &Arc<KeyMaterial> {
@@ -332,7 +347,7 @@ impl ActiveKeys {
 			}),
 			key_id: RemoteInputKeyId::new(key_id),
 			rtsp_encrypted: false,
-			cipher: Default::default(),
+			ciphers: Default::default(),
 		}
 	}
 }
@@ -343,6 +358,7 @@ struct NonceFloor {
 	control: u64,
 	rtsp_host: u64,
 	roaming_host: u64,
+	audio_rounds: u64,
 }
 
 /// Retained key fingerprints. Each distinct key adds one small entry; past this
@@ -452,7 +468,7 @@ impl KeyLedger {
 			}),
 			key_id: keys.key_id,
 			rtsp_encrypted: keys.rtsp_encrypted,
-			cipher: Default::default(),
+			ciphers: Default::default(),
 		})
 	}
 
@@ -471,6 +487,7 @@ impl KeyLedger {
 			floor.control = floor.control.max(nonces.control.high_water());
 			floor.rtsp_host = floor.rtsp_host.max(nonces.rtsp_host.high_water());
 			floor.roaming_host = floor.roaming_host.max(nonces.roaming_host.high_water());
+			floor.audio_rounds = floor.audio_rounds.max(nonces.audio_rounds.high_water());
 			false
 		});
 	}

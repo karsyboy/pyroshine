@@ -15,7 +15,7 @@ pub(super) const MAX_PACKET_SIZE: usize = 1400;
 const RTP_HEADER_SIZE: usize = 12;
 const FEC_HEADER_SIZE: usize = 12;
 pub(super) const MAX_SHARD_SIZE: usize = MAX_PACKET_SIZE - FEC_HEADER_SIZE;
-/// Leaves a full block for CBC padding.
+/// Leaves a full block for CBC padding, or as much for the tag of an authenticated packet.
 pub(super) const MAX_OPUS_PAYLOAD_SIZE: usize = MAX_SHARD_SIZE - RTP_HEADER_SIZE - 16;
 
 /// Moonlight's audio FEC reconstructs timestamps by adding the negotiated
@@ -73,6 +73,8 @@ pub(super) struct RtpPacketizer {
 	clock: AudioRtpClock,
 	/// Timestamp of the first packet of the current block.
 	base_timestamp: u32,
+	/// Zero, or the round of an authenticated packet's counter.
+	ssrc: u32,
 	parity: [[u8; MAX_SHARD_SIZE]; NR_PARITY_SHARDS],
 	packet: [u8; MAX_SHARD_SIZE],
 	packet_len: usize,
@@ -85,6 +87,7 @@ impl RtpPacketizer {
 			sequence_number: 0,
 			clock: AudioRtpClock::new(timestamp_step),
 			base_timestamp: 0,
+			ssrc: 0,
 			parity: [[0; MAX_SHARD_SIZE]; NR_PARITY_SHARDS],
 			packet: [0; MAX_SHARD_SIZE],
 			packet_len: 0,
@@ -95,6 +98,29 @@ impl RtpPacketizer {
 	/// The sequence number of the packet being built.
 	pub fn sequence_number(&self) -> u16 {
 		self.sequence_number
+	}
+
+	/// Begin a round of the sequence number, which is at its first one.
+	pub fn begin_round(&mut self, round: u32) {
+		debug_assert_eq!(self.sequence_number, 0);
+		self.ssrc = round;
+	}
+
+	/// What authenticates the packet being built: its header and counter. And where its payload goes.
+	pub fn unsealed(&mut self) -> ([u8; RTP_HEADER_SIZE], u64, &mut [u8]) {
+		let header = self.header(self.clock.next_timestamp);
+		let counter = u64::from(self.ssrc) << 16 | u64::from(self.sequence_number);
+		(header, counter, self.payload())
+	}
+
+	fn header(&self, timestamp: u32) -> [u8; RTP_HEADER_SIZE] {
+		let mut header = [0; RTP_HEADER_SIZE];
+		header[0] = 0x80;
+		header[1] = 97;
+		header[2..4].copy_from_slice(&self.sequence_number.to_be_bytes());
+		header[4..8].copy_from_slice(&timestamp.to_be_bytes());
+		header[8..12].copy_from_slice(&self.ssrc.to_be_bytes());
+		header
 	}
 
 	/// Where the next packet's payload goes.
@@ -111,11 +137,8 @@ impl RtpPacketizer {
 			self.base_timestamp = timestamp;
 		}
 		self.packet_len = RTP_HEADER_SIZE + payload_len;
-		// SSRC stays zero.
-		self.packet[0] = 0x80;
-		self.packet[1] = 97;
-		self.packet[2..4].copy_from_slice(&self.sequence_number.to_be_bytes());
-		self.packet[4..8].copy_from_slice(&timestamp.to_be_bytes());
+		let header = self.header(timestamp);
+		self.packet[..RTP_HEADER_SIZE].copy_from_slice(&header);
 		// Protect exactly the transmitted bytes, including RTP.
 		let packet = &self.packet[..self.packet_len];
 		update_parity(&mut self.parity, column, packet);
@@ -142,7 +165,8 @@ impl RtpPacketizer {
 		repair[13] = 97;
 		repair[14..16].copy_from_slice(&base_sequence.to_be_bytes());
 		repair[16..20].copy_from_slice(&self.base_timestamp.to_be_bytes());
-		repair[20..24].fill(0); // SSRC
+		// A round is a whole number of blocks, so this is the round of all four.
+		repair[20..24].copy_from_slice(&self.ssrc.to_be_bytes());
 		repair[24..].copy_from_slice(&row[RTP_HEADER_SIZE..]);
 		Some(repair)
 	}

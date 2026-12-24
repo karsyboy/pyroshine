@@ -434,7 +434,7 @@ capture, cadence, pipeline, transport, import and process summaries
 
 ```text
 application ─PulseAudio protocol─▶ pulse-server thread ─PCM─▶ audio-encode thread ─▶ audio packet task ─UDP─▶ client
-                                   (sink, resampling)        Opus → optional AES-CBC → RS FEC
+                                   (sink, resampling)        Opus → optional encryption → RS FEC
 ```
 
 `stream/audio/pulse_server/` is an embedded PulseAudio-compatible server whose
@@ -446,7 +446,8 @@ and fall back to PulseAudio. It mixes and converts
 application streams into the negotiated layout (stereo, 5.1, 7.1 or 7.1.4). The
 encoder produces Opus packets of the negotiated duration (5 or 10 ms), or packs
 the samples into PCM packets for a client that asks for lossless sound (`pcm.rs`),
-and encrypts the payload in place when AES-CBC is negotiated. Each RTP packet
+and encrypts the payload in place when that is negotiated: with Moonlight's AES-CBC, or
+authenticated for a client that asks for it (`stream/cipher.rs`). Each RTP packet
 contributes to two parity rows before it goes to the UDP sender. Every fourth
 packet completes the rows, which use Moonlight's fixed audio coefficients.
 Opus bitrate is bounded by Moonlight's 1400-byte audio packet

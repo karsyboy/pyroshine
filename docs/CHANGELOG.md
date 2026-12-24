@@ -58,6 +58,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **7.1.4 surround sound** (Nightjar and other clients that offer it; based on upstream Moonshine's, by Hans Gaiser). Games that play sound from above now can: choose **7.1.4 surround** in the client. Clients with other speakers get the same sound as before.
 - **HDR games know how bright your screen is** (Game Mode, Nightjar; based on upstream Moonshine's, by Hans Gaiser). Until now every HDR game was told that the screen reaches 10,000 nits. Wayland games and players now get the brightness of the screen you play on, also when you move the stream to another one. Nightjar takes it from your device, or from its **HDR display calibration** if you ran that.
 - **Encryption that suits devices without AES instructions** (Nightjar; based on upstream Moonshine's, by Hans Gaiser). Older phones and TV boxes decrypt the stream with less effort: Nightjar asks for ChaCha20 there by itself. All other devices keep AES.
+- **Nobody can tamper with the sound or the microphone** (Nightjar; based on upstream Moonshine's, by Hans Gaiser). With encrypted sound, Nightjar and Pyroshine now notice and drop packets that somebody changed on the way, and microphone packets that somebody recorded and sends again. Nightjar 7.4 and later use it by themselves.
 
 ### Changed
 

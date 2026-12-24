@@ -109,7 +109,7 @@ mod negotiation_domains {
 		assert!(
 			server
 				.description_for(grant.client_ip())
-				.contains("a=x-rl-cipher:3\r\n")
+				.contains("a=x-rl-cipher:7\r\n")
 		);
 		for (choice, expected) in [
 			("0", 500),
@@ -125,6 +125,10 @@ mod negotiation_domains {
 		}
 		let twice = sdp(&[("x-rl-cipher.choice", "1")]) + "a=x-rl-cipher.choice:2\r\n";
 		assert_eq!(announce(&server, &grant, twice).await.0, 400);
+		for (value, expected) in [("0", 500), ("1", 500), ("2", 400), ("", 400)] {
+			let (status, body) = announce(&server, &grant, sdp(&[("x-rl-audio.aead", value)])).await;
+			assert_eq!(status, expected, "{value:?}: {body}");
+		}
 		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 	}
 
