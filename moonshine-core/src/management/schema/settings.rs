@@ -84,6 +84,7 @@ pub(super) fn sections() -> Vec<Section> {
 		game_mode(),
 		desktop(),
 		security(),
+		files(),
 		network(),
 		web(),
 		general(),
@@ -751,6 +752,52 @@ fn security() -> Section {
 			.advanced()
 			.caution("Changing the server identity requires pairing every client again."),
 		],
+	)
+}
+
+fn files() -> Section {
+	let limits = crate::webserver::files::FILE_LIMITS;
+	Section::new(
+		"files",
+		"Access",
+		"File transfer",
+		"Files between this PC and Nightjar. Each device also needs its permission (Clients).",
+	)
+	.part(
+		"Transfer folder",
+		vec![
+			setting(
+				"files.transfer",
+				"Transfer folder",
+				"Let devices send files to one folder on this PC and take them from it. A device needs \"Send files to \
+				 this PC\" or \"Take files from this PC\".",
+				FieldKind::Bool,
+			),
+			setting(
+				"files.folder",
+				"Folder",
+				"Unset is Pyroshine in your download folder. ~ and environment variables are expanded. Hidden files are \
+				 left out.",
+				path(true, true, true),
+			)
+			.applies_when("files.transfer", &[json!(true)]),
+			setting(
+				"files.max_file_mib",
+				"Largest file",
+				"What a device may send at most, also to a shared folder.",
+				integer(*limits.start() as f64, *limits.end() as f64, Some("MiB")),
+			),
+		],
+	)
+	.part(
+		"Shared folders",
+		vec![setting(
+			"files.shared_folder",
+			"Shared folders",
+			"Folders on this PC that devices with \"Take files from this PC\" browse. Names that start with a dot and \
+			 links are left out.",
+			FieldKind::SharedFolderList,
+		)],
 	)
 }
 

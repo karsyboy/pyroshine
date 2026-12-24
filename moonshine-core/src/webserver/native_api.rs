@@ -103,17 +103,10 @@ impl Webserver {
 			.unwrap_or_else(Refusal::response)
 	}
 
-	async fn answer_native(&self, request: Request<hyper::body::Incoming>, caller: &Caller) -> Answer {
-		// A session may not end or change while its client's trust is revoked.
-		let authorization = if request.method() == Method::GET {
-			None
-		} else {
-			Some(self.client_manager.authorization_gate.read().await)
-		};
-		if self
-			.verify_paired_client(&caller.fingerprint, caller.address.ip())
-			.is_some()
-		{
+	/// The paired client that `caller` is, and what it may do.
+	pub(super) fn native_client<'a>(&self, caller: &'a Caller) -> Result<(&'a str, ClientPermissions), Refusal> {
+		let refused = self.verify_paired_client(&caller.fingerprint, caller.address.ip());
+		if refused.is_some() {
 			return Err(Refusal::new(
 				StatusCode::FORBIDDEN,
 				"not_paired",
@@ -121,7 +114,17 @@ impl Webserver {
 			));
 		}
 		let client = caller.fingerprint.as_deref().unwrap_or_default();
-		let permissions = self.client_manager.permissions(client);
+		Ok((client, self.client_manager.permissions(client)))
+	}
+
+	async fn answer_native(&self, request: Request<hyper::body::Incoming>, caller: &Caller) -> Answer {
+		// A session may not end or change while its client's trust is revoked.
+		let authorization = if request.method() == Method::GET {
+			None
+		} else {
+			Some(self.client_manager.authorization_gate.read().await)
+		};
+		let (client, permissions) = self.native_client(caller)?;
 		let route = request.uri().path().strip_prefix(PREFIX).unwrap_or_default().to_owned();
 		let known = request
 			.headers()
@@ -156,7 +159,10 @@ impl Webserver {
 		no_arguments(&body)?;
 		match (method, route.as_str()) {
 			(Method::GET, "audio") => self.listening(client).await,
-			(Method::GET, "capabilities") => Ok(json_response(StatusCode::OK, &self.capabilities(permissions).await)),
+			(Method::GET, "capabilities") => Ok(json_response(
+				StatusCode::OK,
+				&self.capabilities(client, permissions).await,
+			)),
 			(Method::GET, "stream/doctor") => self.examine_stream(client, permissions).await,
 			(Method::GET, "power") => self.power_offer(client, permissions).await,
 			(Method::GET, "library") => self.native_library(client, known.as_deref()).await,
@@ -245,7 +251,7 @@ impl Webserver {
 		}
 	}
 
-	pub(super) async fn capabilities(&self, permissions: ClientPermissions) -> Value {
+	pub(super) async fn capabilities(&self, client: &str, permissions: ClientPermissions) -> Value {
 		let mut features = [
 			"library",
 			"session",
@@ -267,7 +273,8 @@ impl Webserver {
 		if self.webserver_config.enable_pairing {
 			features.push("pairing.approve".into());
 		}
-		json!({
+		features.extend(self.files.features().into_iter().map(String::from));
+		let mut capabilities = json!({
 			"api_version": VERSION,
 			"host": {
 				"name": self.name,
@@ -288,7 +295,11 @@ impl Webserver {
 				"sleep": permissions.power,
 				"pairing_approve": permissions.approve_devices,
 			},
-		})
+		});
+		for (name, granted) in self.files.grants(client, permissions) {
+			capabilities["permissions"][name] = granted.into();
+		}
+		capabilities
 	}
 
 	async fn native_library(&self, client: &str, known: Option<&str>) -> Answer {

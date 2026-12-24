@@ -144,7 +144,7 @@ async fn capabilities_name_this_host_and_the_clients_permissions() {
 	assert_eq!(capabilities["host"]["unique_id"], host.server.unique_id.as_str());
 	let all = json!({
 		"list": true, "view": true, "launch": true, "host_control": true, "restart_shutdown": false, "sleep": false,
-		"pairing_approve": false,
+		"pairing_approve": false, "file_upload": false, "file_download": false, "shared_folders": false,
 	});
 	assert_eq!(capabilities["permissions"], all);
 	let restricted = host.get("restricted", "capabilities").await;

@@ -474,6 +474,10 @@ pub struct ClientPermissions {
 	pub commands: bool,
 	/// Share the clipboard with the session's applications, both ways.
 	pub clipboard: bool,
+	/// Send files to the transfer folder, and to shared folders that allow it.
+	pub upload_files: bool,
+	/// Take files from the transfer folder and the shared folders.
+	pub download_files: bool,
 }
 
 impl ClientPermissions {
@@ -488,6 +492,8 @@ impl ClientPermissions {
 		approve_devices: true,
 		commands: true,
 		clipboard: true,
+		upload_files: true,
+		download_files: true,
 	};
 	pub const NONE: Self = Self {
 		launch: false,
@@ -500,19 +506,23 @@ impl ClientPermissions {
 		approve_devices: false,
 		commands: false,
 		clipboard: false,
+		upload_files: false,
+		download_files: false,
 	};
 }
 
 impl Default for ClientPermissions {
 	/// Only what a stream needs: not turning the host off, which nobody may be
-	/// there to undo, nor letting others in, running commands or reading what is
-	/// copied.
+	/// there to undo, nor letting others in, running commands, reading what is
+	/// copied or touching files.
 	fn default() -> Self {
 		Self {
 			power: false,
 			approve_devices: false,
 			commands: false,
 			clipboard: false,
+			upload_files: false,
+			download_files: false,
 			..Self::ALL
 		}
 	}
@@ -1111,6 +1121,8 @@ pub enum FieldKind {
 	/// Ordered pairs of Do and Undo argument vectors.
 	/// `{ name, command }` entries.
 	NamedCommandList,
+	/// `{ name, path, write, devices }` entries.
+	SharedFolderList,
 	PrepCommandList,
 	/// A list of paths.
 	PathList {

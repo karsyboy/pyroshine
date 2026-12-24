@@ -227,6 +227,10 @@ export interface ClientPermissions {
   commands: boolean;
   /** Share the clipboard with the game's session, both ways. */
   clipboard: boolean;
+  /** Send files to the transfer folder and to shared folders that allow it. */
+  upload_files: boolean;
+  /** Take files from the transfer folder and the shared folders. */
+  download_files: boolean;
 }
 
 export type ClientFrameLimit = "off" | "stream" | { fps: number };
@@ -504,6 +508,7 @@ export type FieldKind =
   | { type: "command_list" }
   | { type: "prep_command_list" }
   | { type: "named_command_list" }
+  | { type: "shared_folder_list" }
   | { type: "path_list"; expands: boolean }
   | { type: "text_list"; placeholder: string | null }
   | { type: "environment" }

@@ -51,6 +51,12 @@
       "input": true,
       "title": "Desktop Mode"
     },
+    "files": {
+      "folder": null,
+      "max_file_mib": 4096,
+      "shared_folder": [],
+      "transfer": false
+    },
     "frame_limit": {
       "fps": 60,
       "method": "proton",
@@ -2075,6 +2081,76 @@
         "path": "webserver.private_key",
         "required": false,
         "section": "security"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Transfer folder",
+        "help": "Let devices send files to one folder on this PC and take them from it. A device needs \"Send files to this PC\" or \"Take files from this PC\".",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "Transfer folder",
+        "path": "files.transfer",
+        "required": false,
+        "section": "files"
+      },
+      {
+        "advanced": false,
+        "applies_when": [
+          {
+            "path": "files.transfer",
+            "values": [
+              true
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": "Transfer folder",
+        "help": "Unset is Pyroshine in your download folder. ~ and environment variables are expanded. Hidden files are left out.",
+        "kind": {
+          "directory": true,
+          "expands": true,
+          "optional": true,
+          "type": "path"
+        },
+        "label": "Folder",
+        "path": "files.folder",
+        "required": false,
+        "section": "files"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Transfer folder",
+        "help": "What a device may send at most, also to a shared folder.",
+        "kind": {
+          "max": 1048576.0,
+          "min": 1.0,
+          "optional": false,
+          "type": "integer",
+          "unit": "MiB"
+        },
+        "label": "Largest file",
+        "path": "files.max_file_mib",
+        "required": false,
+        "section": "files"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": "Shared folders",
+        "help": "Folders on this PC that devices with \"Take files from this PC\" browse. Names that start with a dot and links are left out.",
+        "kind": {
+          "type": "shared_folder_list"
+        },
+        "label": "Shared folders",
+        "path": "files.shared_folder",
+        "required": false,
+        "section": "files"
       },
       {
         "advanced": false,
@@ -6320,6 +6396,12 @@
         "group": "Access",
         "id": "security",
         "title": "Pairing & encryption"
+      },
+      {
+        "description": "Files between this PC and Nightjar. Each device also needs its permission (Clients).",
+        "group": "Access",
+        "id": "files",
+        "title": "File transfer"
       },
       {
         "description": "Address and ports that clients connect to.",

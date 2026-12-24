@@ -485,7 +485,7 @@ impl Webserver {
 		};
 		let device = self.hub_device(client);
 		let (profiles, revision) = self.hub.profiles(&device, others.as_ref());
-		let capabilities = self.capabilities(permissions).await;
+		let capabilities = self.capabilities(client, permissions).await;
 		let codecs: Vec<&str> = [
 			(healthcheck::CODEC_H264, "h264"),
 			(healthcheck::CODEC_HEVC, "hevc"),

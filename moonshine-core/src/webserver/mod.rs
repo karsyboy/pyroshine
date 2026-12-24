@@ -41,6 +41,7 @@ mod authorization;
 pub(crate) mod clipboard;
 mod config;
 mod device_approval;
+pub(crate) mod files;
 mod hub;
 mod launch_curtain;
 mod link_probe;
@@ -124,6 +125,7 @@ pub struct Webserver {
 	/// Pending confirmations of `/launch` replacing the running application.
 	replacements: std::sync::Arc<std::sync::Mutex<ReplacementConfirmations>>,
 	shutdown: ShutdownManager<ShutdownReason>,
+	files: std::sync::Arc<files::Files>,
 	/// The stream profiles that clients keep here.
 	hub: std::sync::Arc<hub::Hub>,
 	/// What clients last switched for their listeners.
@@ -160,6 +162,7 @@ impl Webserver {
 		let address = &settings.address;
 		let hub = hub::Hub::beside(client_manager.persistent_state().path());
 		let server = Self {
+			files: std::sync::Arc::new(files::Files::new(settings.files.clone())),
 			hub: std::sync::Arc::new(hub),
 			probe_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
 			link_probe_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(link_probe::SLOTS)),
@@ -260,6 +263,9 @@ impl Webserver {
 			},
 			(&Method::GET, link_probe::PATH) if caller.https => {
 				return Ok(self.link_probe(params.get("bytes").map(String::as_str), &caller).await);
+			},
+			(_, path) if caller.https && path.strip_prefix(native_api::PREFIX).is_some_and(files::serves) => {
+				return Ok(self.file_request(request, &caller).await);
 			},
 			(_, path) if caller.https && path.starts_with(native_api::PREFIX) => {
 				self.native_api(request, &caller).await

@@ -921,6 +921,36 @@ frame_limit_mode = "off"
 - Settings change at the next launch of a game; `pyroshine healthcheck` and the
   web interface's **Logs → Diagnostics** report what the configured limiter covers on this host.
 
+## `[files]`
+
+[Source](../moonshine-core/src/webserver/files/config.rs). File transfer with Nightjar, off by
+default. Each client also needs its [permission](SECURITY_ADMINISTRATION.md#client-permissions).
+See [the steps](TIPS.md#send-files-between-this-pc-and-a-device) and
+[what protects the PC](SECURITY_ADMINISTRATION.md#file-transfer).
+
+| Setting | Type / default | Effect |
+| --- | --- | --- |
+| `transfer` | boolean, `false` | Let clients send files to the transfer folder and take them from it. |
+| `folder` | optional path string, unset | The transfer folder. `~` and environment variables are expanded. Unset is `Pyroshine` in your download folder. It is created when it is first used. |
+| `max_file_mib` | integer `1`–`1048576`, `4096` | The largest file a client may send, also to a shared folder, in MiB. |
+| `[[files.shared_folder]]` | array of tables, `[]` | Folders that clients browse, also while `transfer` is off. |
+
+| Shared folder | Type / default | Effect |
+| --- | --- | --- |
+| `name` | string, required | What clients call it. |
+| `path` | path string, required | The folder. `~` and environment variables are expanded. Not `/` or a folder with Pyroshine's own files. |
+| `write` | boolean, `false` | Clients that may send files can add some here. They cannot change or delete any. |
+| `devices` | array of strings, `[]` | Certificate fingerprints of the clients that see it, as on the **Clients** page. Empty: every client that may take files. |
+
+```toml
+[files]
+transfer = true
+
+[[files.shared_folder]]
+name = "Music"
+path = "~/Music"
+```
+
 ## `[sandbox]`
 
 [Source](../moonshine-core/src/sandbox/mod.rs). Every Game Mode application

@@ -173,7 +173,7 @@ for newer pairings; last-connection times cover the current server run.
 
 **Permissions** decides what one client may do. A new client may do everything
 except make this PC sleep, restart or shut down, approve other devices, run PC
-commands, or use the clipboard.
+commands, use the clipboard, or transfer files.
 Turn off:
 
 - **Start applications** for a device that should only return to its own game;
@@ -185,8 +185,10 @@ Turn off:
 Turn on **Sleep, restart and shut down** for a device that may [turn this PC
 off](TIPS.md#turn-the-pc-off-from-a-device), **Approve new devices** for one that
 may [let others in](#approve-from-another-device), **Run PC commands** for one that
-may [run the commands you named](TIPS.md#run-commands-on-the-pc-from-a-device), and
-**Clipboard** for one that may [copy and paste](TIPS.md#copy-and-paste-between-a-device-and-a-game).
+may [run the commands you named](TIPS.md#run-commands-on-the-pc-from-a-device),
+**Clipboard** for one that may [copy and paste](TIPS.md#copy-and-paste-between-a-device-and-a-game),
+and **Send files to this PC** or **Take files from this PC** for one that may [transfer
+files](TIPS.md#send-files-between-this-pc-and-a-device).
 
 Each switch is saved at once and applies to a running stream. The device shows
 "Another device is using this PC" or "This device may not start applications on

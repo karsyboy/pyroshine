@@ -148,6 +148,8 @@ impl ClientManager {
 			approve_devices: own.approve_devices && new.approve_devices,
 			commands: own.commands && new.commands,
 			clipboard: own.clipboard && new.clipboard,
+			upload_files: own.upload_files && new.upload_files,
+			download_files: own.download_files && new.download_files,
 		})
 	}
 }

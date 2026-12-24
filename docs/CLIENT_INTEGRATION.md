@@ -436,12 +436,14 @@ still gets the pointer's state.
 | `GET stream/doctor`, `POST stream/doctor/apply` | [Why frames are late](#stream-doctor), and a remedy to try |
 | `GET wake` | The [network adapters](#waking-the-pc-and-the-way-to-it) that can wake the PC |
 | `GET hub/snapshot`, `PUT` or `DELETE hub/profiles/<id>`, `GET hub/covers/<app_id>` | [Hub Sync](#hub-sync) |
+| `GET` or `POST files`, `GET files/content`, `GET folders`, `folders/<id>/entries`, `GET` or `PUT folders/<id>/content` | [Files](#files) |
 | `GET pairing/requests`, `POST pairing/approve`, `pairing/deny` | [Lets another device in](#pairing) |
 | `GET power`, `POST power/restart`, `power/shutdown`, `power/hibernate` | [Turns the PC off](#turning-the-pc-off) |
 
 Features: `library`, `session`, `session.close_game`, `session.continue_here`,
 `session.quick_suspend`, `stream.doctor_v2`, `clipboard.image`, `wake`, `hub.sync`,
-`session.launch_curtain` with `[stream].launch_curtain`, and
+`session.launch_curtain` with `[stream].launch_curtain`, `files.upload` and `files.download` with
+`[files].transfer`, `folders` with a shared folder, and
 `power.restart`, `power.shutdown` and `power.hibernate` when logind allows them, and
 `pairing.approve` while pairing is on.
 `host_control` stands for the permission to use other devices' sessions.
@@ -509,6 +511,27 @@ measures itself.
 
 [Security administration](SECURITY_ADMINISTRATION.md#pairing-without-the-operators-pin)
 has the limits.
+
+### Files
+
+With [`[files]`](CONFIGURATION.md#files) a client sends and takes files (`webserver/files.rs`).
+`file_upload`, `file_download` and `shared_folders` in its permissions say what it may do.
+
+| Route | Does |
+| --- | --- |
+| `GET files` | Lists the plain files of the transfer folder, with its path, the room on the disk and the largest upload |
+| `POST files?name=` | Sends one file of exactly `Content-Length` bytes. Answers 201 with the name it got |
+| `GET files/content?name=` | Takes one |
+| `GET folders` | The shared folders for this client: `id`, `name`, and `access` (`read` or `write`) |
+| `GET folders/<id>/entries?path=` | Lists a directory; `path` is relative, with `/` between names |
+| `GET` or `PUT folders/<id>/content?path=` | Takes or sends one, as above. The directory must exist |
+
+Refusals: 403 `forbidden`, `file_transfer_disabled`, `folders_disabled` and `folder_unreadable`,
+400 `invalid_name` and `incomplete_upload`, 404 `not_found`, 409 `transfer_busy`, 411
+`length_required`, 413 `too_large`, 507 `insufficient_storage`. A folder that is not shared with
+the client answers 404, and so does whatever leads out of a folder. At most 10,000 entries of a
+directory are listed. There are no ranges and no WebDAV. [Security
+administration](SECURITY_ADMINISTRATION.md#file-transfer) has the limits.
 
 ### Hub Sync
 

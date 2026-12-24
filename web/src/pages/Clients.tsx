@@ -194,6 +194,18 @@ const PERMISSIONS: { key: keyof ClientPermissions; label: string; help: string; 
     help: "Copy and paste between the device and the game. Also turn on Clipboard sync in Nightjar.",
     extra: true,
   },
+  {
+    key: "upload_files",
+    label: "Send files to this PC",
+    help: "To the folders in Settings, File transfer.",
+    extra: true,
+  },
+  {
+    key: "download_files",
+    label: "Take files from this PC",
+    help: "From the folders in Settings, File transfer.",
+    extra: true,
+  },
 ];
 
 /// What one client may do. Each switch saves at once and applies to a running stream.

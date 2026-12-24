@@ -17,6 +17,7 @@ use crate::session::stream::StreamConfig;
 pub use crate::session::stream::control::input::gamepad::GamepadConfig;
 use crate::session::stream::video::EncoderTable;
 use crate::webserver::WebserverConfig;
+pub use crate::webserver::files::FilesConfig;
 
 /// The configuration file: user-editable settings, not yet checked (see
 /// [`ValidatedConfig`] and [`RuntimeConfig`]).
@@ -81,6 +82,9 @@ pub struct Config {
 	/// profiles.
 	#[serde(default)]
 	pub sandbox: SandboxConfig,
+
+	/// File transfer with paired clients (off by default).
+	pub files: FilesConfig,
 }
 
 fn default_inhibit_sleep() -> bool {
@@ -158,6 +162,7 @@ impl Config {
 		self.management.validate()?;
 		self.history.validate()?;
 		self.sandbox.validate()?;
+		self.files.validate()?;
 
 		for (path, mode) in [
 			("stream.lan_encryption_mode", self.stream.lan_encryption_mode),
@@ -406,6 +411,7 @@ impl Default for Config {
 			frame_limit: FrameLimitConfig::default(),
 			inhibit_sleep: true,
 			sandbox: SandboxConfig::default(),
+			files: FilesConfig::default(),
 		}
 	}
 }

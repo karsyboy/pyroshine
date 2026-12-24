@@ -97,6 +97,10 @@ export function normalize(values: ConfigValues, fields: FieldSpec[]): ConfigValu
         .filter((entry) => String((entry as Record<string, unknown>).name ?? "").trim() !== "" || (entry.command as unknown[]).length > 0);
       next = setPath(next, field.path, filled);
     }
+    if (field.kind.type === "shared_folder_list") {
+      const filled = (list as Record<string, unknown>[]).filter((folder) => String(folder.name ?? "").trim() !== "" || String(folder.path ?? "").trim() !== "");
+      next = setPath(next, field.path, filled);
+    }
     if (field.kind.type === "applications" && field.path !== "application_override") {
       const item = field.kind.item;
       next = setPath(next, field.path, list.map((entry) => cleanItem(entry as Record<string, unknown>, item)));

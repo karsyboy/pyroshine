@@ -494,6 +494,27 @@ works. To turn sleep inhibition off, set this at the top of the configuration:
 inhibit_sleep = false
 ```
 
+### Send files between this PC and a device
+
+Nightjar can send files to one folder on this PC and take them back, and browse folders that
+you share.
+
+1. In the web interface, open **Settings → File transfer**. Turn on **Transfer folder**, or
+   select **Share a folder** and enter a name and a path. Save and restart Pyroshine.
+2. In **Clients → Permissions**, turn on **Send files to this PC** or **Take files from this
+   PC** for the device.
+
+Nightjar then offers the PC's files. The transfer folder is `Pyroshine` in your download folder
+unless you choose another one.
+
+- A file never replaces another one: a second `photo.jpg` becomes `photo (2).jpg`.
+- Devices cannot delete or rename files.
+- Hidden files (names that start with a dot) and links are left out.
+- For a shared folder you can pick the devices that see it, and whether devices that may send
+  files can add some.
+
+[What protects your files](SECURITY_ADMINISTRATION.md#file-transfer) has the details.
+
 ### Copy and paste between a device and a game
 
 In Game Mode, Nightjar can share its clipboard with the applications of the
