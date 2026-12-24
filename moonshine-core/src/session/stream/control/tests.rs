@@ -246,6 +246,38 @@ fn nested_encrypted_envelope_is_rejected() {
 	assert!(decrypt_control(&KEY, 2, &tag, ciphertext).is_err());
 }
 
+/// The loop makes its cipher before ANNOUNCE names the client's: it must follow.
+#[test]
+fn control_cipher_follows_the_clients_choice() {
+	use crate::session::stream::cipher::SessionCipher;
+
+	let keys = ActiveKeys::for_test(KEY, 77);
+	let mut cipher = ControlCipher::from_keys(&keys);
+	let payload = plaintext_control(0x0302, &[1, 2, 3, 4]);
+	let stock = cipher.encrypt_host(42, &payload).unwrap().to_vec();
+	assert!(keys.choose_ciphers(SessionCipher::ChaCha20Poly1305.into()));
+	cipher.sync(&keys);
+	let chosen = cipher.encrypt_host(42, &payload).unwrap().to_vec();
+	assert_eq!((stock.len(), &stock[..8]), (chosen.len(), &chosen[..8]));
+	assert_ne!(stock[8..], chosen[8..]);
+	// A message under the other cipher is refused.
+	let client = encode_client_control(&KEY, 7, &payload);
+	let Ok(ControlMessage::Encrypted {
+		sequence_number,
+		tag,
+		ciphertext,
+	}) = ControlMessage::from_bytes(&client)
+	else {
+		panic!("expected encrypted client packet");
+	};
+	assert!(cipher.decrypt_client(sequence_number, &tag, ciphertext).is_err());
+	assert!(
+		ControlCipher::from_keys(&ActiveKeys::for_test(KEY, 77))
+			.decrypt_client(sequence_number, &tag, ciphertext)
+			.is_ok()
+	);
+}
+
 #[test]
 fn cached_control_cipher_matches_reference_reuses_buffers_and_rotates_keys() {
 	use crate::session::keys::{KeyLedger, RemoteInputKey, RemoteInputKeyId, SessionKeyData};

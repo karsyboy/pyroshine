@@ -98,11 +98,9 @@ impl Repeats {
 }
 
 /// Bit/s that one copy of each audio data packet takes on the wire: the RTP
-/// header and the payload, which AES-CBC pads to whole blocks.
-pub(super) fn wire_bitrate(payload_bytes: usize, packet_us: u32, encrypted: bool) -> u64 {
-	let payload = payload_bytes as u64;
-	let payload = if encrypted { (payload / 16 + 1) * 16 } else { payload };
-	(RTP_HEADER_SIZE + payload) * 8 * 1_000_000 / u64::from(packet_us.max(1))
+/// header and the payload as it is sent.
+pub(super) fn wire_bitrate(payload_bytes: usize, packet_us: u32) -> u64 {
+	(RTP_HEADER_SIZE + payload_bytes as u64) * 8 * 1_000_000 / u64::from(packet_us.max(1))
 }
 
 /// The last data packets, to send one of them again.
@@ -189,9 +187,9 @@ mod tests {
 	#[test]
 	fn repeats_must_fit_the_bitrate() {
 		// Stereo PCM, encrypted: 960 bytes, padded, and 12 of header each 5 ms.
-		let pcm = wire_bitrate(960, 5_000, true);
+		let pcm = wire_bitrate(960 + 16, 5_000);
 		assert_eq!(pcm, 1_580_800);
-		assert_eq!(wire_bitrate(960, 5_000, false), 1_555_200);
+		assert_eq!(wire_bitrate(960, 5_000), 1_555_200);
 		let now = Instant::now();
 		let repeats = Repeats::for_test(pcm);
 		repeats.report(0.05, now);

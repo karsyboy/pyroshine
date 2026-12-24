@@ -92,6 +92,7 @@ they occur. The verified hardware is listed in [GPU compatibility](GPU_COMPATIBI
 | --- | --- | --- | --- | --- |
 | Video packetization (RTP + NV header) | Implemented | `session/stream/video/transport/packetizer.rs`, `shard_batch.rs` | `packetizer` (byte-exact fingerprints), `shard_batch` | `bench` |
 | Video encryption (AES-GCM, per-generation keys) | Implemented | `transport/packetizer/encryption.rs`, `session/keys.rs` | `packetizer`, `keys::tests` | `bench --encrypt-video` |
+| ChaCha20-Poly1305 for video and control, authenticated audio and microphone | Implemented | `session/stream/cipher.rs` | `cipher::tests`, `packetizer`, `control::tests`, `rtsp::tests`, `encoder`, `microphone` | — (needs a client that asks for it) |
 | Video FEC (off/fixed/auto) | Implemented | `session/stream/video/transport/fec.rs` | `fec` | `bench --fec-mode auto` |
 | GSO batching and send pacing | Implemented | `gso_socket.rs`, `pacing_timer.rs` | `gso_socket` | `bench` (transport summary) |
 | Endpoint discovery bound to the authorized generation | Implemented | `session/authorization.rs`, `video/transport/delivery.rs` | `authorization::tests`, `video::tests::endpoint_discovery_is_bound_…` | `cycles` |

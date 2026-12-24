@@ -1,17 +1,18 @@
-//! AES-GCM encryption of video shards.
+//! Encryption of video shards.
 
 use std::sync::Arc;
 
-use aws_lc_rs::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce as AwsNonce, UnboundKey};
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce as AwsNonce};
 use rayon::prelude::*;
 
 use super::PacketizeError;
 use super::wire::ENC_PREFIX_SIZE;
 use crate::session::SessionKeysReceiver;
 use crate::session::keys::KeyNonces;
+use crate::session::stream::cipher::SessionCipher;
 use crate::session::stream::video::transport::shard_batch::ShardBuf;
 
-/// Minimum shards in a frame to parallelize AES-128-GCM across `fec_pool`.
+/// Minimum shards in a frame to parallelize encryption across `fec_pool`.
 /// Below this (~88 KiB), serial AWS-LC VAES/AES-NI finishes faster than a
 /// thread-pool wakeup.
 const PARALLEL_ENCRYPT_MIN_SHARDS: usize = 64;
@@ -30,10 +31,12 @@ pub(super) struct VideoEncryption {
 struct EpochKey {
 	/// Where a new key is published, read before every frame.
 	source: SessionKeysReceiver,
-	/// Server-owned generation of the published key (not the client key ID).
-	generation: u64,
+	/// Server-owned generation of the published key (not the client key ID), and
+	/// the cipher its client picked. A running epoch sees a resume's key before
+	/// the client's ANNOUNCE picks the cipher, and may go on under both.
+	made_for: (u64, SessionCipher),
 	/// `None` once the key's nonce space is exhausted: nothing more may be
-	/// encrypted with it. Boxed: the expanded AES-GCM key schedule is large.
+	/// encrypted with it. Boxed: the expanded key schedule is large.
 	cipher: Option<Box<LessSafeKey>>,
 	/// Nonces belong to the key, not to this packetizer: a recreated or
 	/// concurrently draining packetizer for the same key shares them.
@@ -42,24 +45,26 @@ struct EpochKey {
 
 impl EpochKey {
 	fn current(source: SessionKeysReceiver) -> Self {
-		let (cipher, generation, nonces) = {
+		let (made_for, cipher, nonces) = {
 			let keys = source.borrow();
-			let material = keys.material();
-			// Key bytes were validated at the HTTP boundary; the type guarantees a
-			// 16-byte AES-128 key, so cipher construction cannot fail here.
-			let unbound = UnboundKey::new(&AES_128_GCM, material.key().as_bytes()).expect("16-byte AES-128 key");
+			let made_for = (keys.material().generation(), keys.cipher());
 			(
-				Box::new(LessSafeKey::new(unbound)),
-				material.generation(),
-				material.nonces().clone(),
+				made_for,
+				Box::new(made_for.1.key(&keys)),
+				keys.material().nonces().clone(),
 			)
 		};
 		Self {
 			source,
-			generation,
+			made_for,
 			cipher: Some(cipher),
 			nonces,
 		}
+	}
+
+	fn is_current(&self) -> bool {
+		let keys = self.source.borrow();
+		self.made_for == (keys.material().generation(), keys.cipher())
 	}
 }
 
@@ -74,12 +79,12 @@ impl VideoEncryption {
 		self.keys.is_some()
 	}
 
-	/// Switch to a newly published key. Fails while the current one is used up.
+	/// Switch to a newly published key or picked cipher. Fails while the current one is used up.
 	pub(super) fn refresh(&mut self) -> Result<(), PacketizeError> {
 		let Some(key) = &mut self.keys else {
 			return Ok(());
 		};
-		if key.source.borrow().material().generation() != key.generation {
+		if !key.is_current() {
 			*key = EpochKey::current(key.source.clone());
 			tracing::debug!("Video encryption key updated");
 		}

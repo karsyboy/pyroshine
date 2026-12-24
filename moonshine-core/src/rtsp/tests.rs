@@ -98,6 +98,40 @@ mod negotiation_domains {
 		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 	}
 
+	/// Reaches the test manager (500: no live session) with a cipher that DESCRIBE offers.
+	#[tokio::test]
+	async fn only_offered_ciphers_are_negotiated() {
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let grant = manager.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
+		let mut server = RtspServer::for_test(manager, RtspLimits::default());
+		server.supported_codecs = CODEC_HEVC;
+		assert!(
+			server
+				.description_for(grant.client_ip())
+				.contains("a=x-rl-cipher:7\r\n")
+		);
+		for (choice, expected) in [
+			("0", 500),
+			("1", 500),
+			("2", 500),
+			("3", 400),
+			("4", 400),
+			("", 400),
+			("x", 400),
+		] {
+			let (status, body) = announce(&server, &grant, sdp(&[("x-rl-cipher.choice", choice)])).await;
+			assert_eq!(status, expected, "{choice:?}: {body}");
+		}
+		let twice = sdp(&[("x-rl-cipher.choice", "1")]) + "a=x-rl-cipher.choice:2\r\n";
+		assert_eq!(announce(&server, &grant, twice).await.0, 400);
+		for (value, expected) in [("0", 500), ("1", 500), ("2", 400), ("", 400)] {
+			let (status, body) = announce(&server, &grant, sdp(&[("x-rl-audio.aead", value)])).await;
+			assert_eq!(status, expected, "{value:?}: {body}");
+		}
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
 	/// Nightjar asks for PyroWave in limited range unless its *full range*
 	/// setting is on, and converts with that setting rather than the
 	/// bitstream header, so the host encodes the requested range.

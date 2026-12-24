@@ -24,6 +24,7 @@ use crate::session::keys::ActiveKeys;
 use crate::session::lifecycle::{StartWaiter, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::MediaDemand;
+use crate::session::stream::cipher::{MediaAead, MediaStream};
 
 /// Empty frames handed to the audio source when encoding starts.
 const SEED_FRAMES: usize = 3;
@@ -70,19 +71,62 @@ impl Payloads {
 	}
 }
 
+/// How a client's packets are encrypted.
+enum Encryption {
+	Off,
+	/// Moonlight's AES-128-CBC.
+	Cbc,
+	/// Authenticated, for a client that asked for it.
+	Aead(MediaAead),
+}
+
 /// Turns the payloads of one client epoch into packets and sends them.
 struct PacketWriter {
 	rtp: RtpPacketizer,
-	encrypt: bool,
+	encryption: Encryption,
 	repeater: Option<Repeater>,
 }
 
 impl PacketWriter {
-	fn new(context: &AudioStreamContext, repeats: &Repeats) -> Self {
+	fn new(context: &AudioStreamContext, keys: &ActiveKeys, repeats: &Repeats) -> Self {
+		let encryption = match (context.encrypt_audio, keys.audio_aead()) {
+			(false, _) => Encryption::Off,
+			(true, false) => Encryption::Cbc,
+			(true, true) => Encryption::Aead(MediaAead::new(MediaStream::Audio, keys)),
+		};
 		Self {
 			rtp: RtpPacketizer::new(context.timestamp_step()),
-			encrypt: context.encrypt_audio,
-			repeater: context.repeater(repeats),
+			encryption,
+			repeater: context.repeater(repeats, keys.audio_aead()),
+		}
+	}
+
+	/// Encrypt the first `payload_len` bytes of the packetizer's payload in place. Returns the
+	/// length to send, or `None` if the packet cannot be.
+	fn protect(&mut self, payload_len: usize, keys: &ActiveKeys) -> Option<usize> {
+		match &self.encryption {
+			Encryption::Off => Some(payload_len),
+			Encryption::Cbc => {
+				let iv = audio_iv(keys.key_id(), self.rtp.sequence_number());
+				encrypt_cbc_in_place(self.rtp.payload(), payload_len, keys.key().as_bytes(), &iv)
+					.map_err(|error| tracing::warn!("Failed to encrypt audio: {error}"))
+					.ok()
+			},
+			Encryption::Aead(aead) => {
+				// The sequence number starts again with every epoch and after 65,536 packets. Each
+				// time it gets the key's next round, so no counter is used twice under a key.
+				if self.rtp.sequence_number() == 0 {
+					let round = keys.material().nonces().audio_rounds.reserve(1);
+					let round = round.map_err(|_| tracing::warn!("The audio key is used up")).ok()?;
+					self.rtp.begin_round(round as u32);
+				}
+				let (header, counter, payload) = self.rtp.unsealed();
+				let sealed = aead.seal(counter, &header, payload, payload_len);
+				if sealed.is_none() {
+					tracing::warn!("Failed to encrypt audio");
+				}
+				sealed
+			},
 		}
 	}
 
@@ -91,17 +135,8 @@ impl PacketWriter {
 	/// packets, and after it the repair packets of a block it completes. False
 	/// when the packet handler is gone.
 	fn send(&mut self, payload_len: usize, link: &AudioEncoder) -> bool {
-		let payload_len = if self.encrypt {
-			let iv = audio_iv(link.keys.key_id(), self.rtp.sequence_number());
-			match encrypt_cbc_in_place(self.rtp.payload(), payload_len, link.keys.key().as_bytes(), &iv) {
-				Ok(encrypted) => encrypted,
-				Err(error) => {
-					tracing::warn!("Failed to encrypt audio: {error}");
-					return true;
-				},
-			}
-		} else {
-			payload_len
+		let Some(payload_len) = self.protect(payload_len, &link.keys) else {
+			return true;
 		};
 		let send = |packet: &[u8]| link.packets.send(link.generation, packet);
 		let packet = self.rtp.finish(payload_len);
@@ -176,7 +211,7 @@ impl AudioEncoder {
 		let worker = WorkerGuard::register(&stop, SessionShutdownReason::AudioEncoderStopped)?;
 		let thread = EncoderThread {
 			payloads,
-			writer: PacketWriter::new(&self.context, &self.repeats),
+			writer: PacketWriter::new(&self.context, &self.keys, &self.repeats),
 			listener: Listener::new(self.listening.clone(), &self.context),
 			speakers: None,
 			link: self,
@@ -344,7 +379,7 @@ impl EncoderThread {
 		keys: ActiveKeys,
 	) -> Result<(), StreamSetupError> {
 		self.payloads = Payloads::new(self.link.sample_rate, &context)?;
-		self.writer = PacketWriter::new(&context, &self.link.repeats);
+		self.writer = PacketWriter::new(&context, &keys, &self.link.repeats);
 		self.listener = Listener::new(self.link.listening.clone(), &context);
 		self.follow_speakers(&context);
 		self.link.generation = generation;
@@ -412,6 +447,191 @@ mod tests {
 			let pcm = vec![0.0f32; 480];
 			let mut encoded = [0u8; MAX_OPUS_PAYLOAD_SIZE];
 			assert!(encoder.encode_float(&pcm, &mut encoded).unwrap() > 0);
+		}
+	}
+
+	use crate::session::keys::{KeyLedger, RemoteInputKey, SessionKeyData};
+	use crate::session::stream::cipher::{SessionCipher, SessionCiphers, TAG_LEN};
+
+	/// The same launch key each time, whose client wants authenticated audio.
+	fn authenticated_keys(ledger: &mut KeyLedger, stream: SessionCipher, key_id: u32) -> ActiveKeys {
+		let keys = ledger.publish(SessionKeyData::new(
+			RemoteInputKey::from_bytes([1; 16]),
+			RemoteInputKeyId::new(key_id),
+		));
+		assert!(keys.choose_ciphers(SessionCiphers {
+			stream,
+			audio_aead: true,
+		}));
+		keys
+	}
+
+	/// An encoder whose thread does not run, for a [`PacketWriter`], and what that sends.
+	fn unstarted(
+		context: &AudioStreamContext,
+		keys: &ActiveKeys,
+		repeats: &Arc<Repeats>,
+	) -> (AudioEncoder, mpsc::Receiver<AudioPacketMessage>) {
+		let (handler, sent) = mpsc::channel(64);
+		let encoder = AudioEncoder {
+			sample_rate: 48_000,
+			context: context.clone(),
+			generation: AuthorizationGeneration::FIRST,
+			keys: keys.clone(),
+			frames: super::super::audio_frame_channel(1).1,
+			recycle: crossbeam_channel::bounded(1).0,
+			packets: PacketLink { handler, direct: None },
+			listening: Arc::new(ListeningSwitches::new(&Default::default())),
+			has_own_server: false,
+			repeats: repeats.clone(),
+			reconfigure: crossbeam_channel::bounded(1).1,
+			start: crate::session::lifecycle::StartLatch::new().waiter(),
+			demand: MediaDemand::new(),
+		};
+		(encoder, sent)
+	}
+
+	/// The packets that `writer` sends for a payload of `len` bytes of `fill`.
+	fn send(
+		writer: &mut PacketWriter,
+		(link, sent): &mut (AudioEncoder, mpsc::Receiver<AudioPacketMessage>),
+		len: usize,
+		fill: u8,
+	) -> Vec<Vec<u8>> {
+		writer.rtp.payload()[..len].fill(fill);
+		assert!(writer.send(len, link));
+		std::iter::from_fn(|| match sent.try_recv() {
+			Ok(AudioPacketMessage::Packet { data, .. }) => Some(data),
+			_ => None,
+		})
+		.collect()
+	}
+
+	/// The counter that an authenticated packet carries.
+	fn counter(packet: &[u8]) -> u64 {
+		let round = u32::from_be_bytes(packet[8..12].try_into().unwrap());
+		u64::from(round) << 16 | u64::from(u16::from_be_bytes([packet[2], packet[3]]))
+	}
+
+	/// Reconnects with the same key and another key id, another cipher or neither, and a sequence
+	/// number that starts again, never bring a counter back.
+	#[test]
+	fn no_counter_is_used_twice_under_a_key() {
+		let context = AudioStreamContext {
+			packet_duration_ms: 5,
+			encrypt_audio: true,
+			..Default::default()
+		};
+		let mut ledger = KeyLedger::default();
+		let mut used = std::collections::HashSet::new();
+		let mut opened = Vec::new();
+		for (cipher, key_id, packets, rounds) in [
+			(SessionCipher::Aes128Gcm, 77, 65_536 + 8, vec![0, 1]),
+			(SessionCipher::Aes128Gcm, 77, 8, vec![2]),
+			(SessionCipher::ChaCha20Poly1305, 77, 8, vec![3]),
+			(SessionCipher::ChaCha20Poly1305, 78, 8, vec![4]),
+		] {
+			let keys = authenticated_keys(&mut ledger, cipher, key_id);
+			let aead = MediaAead::new(MediaStream::Audio, &keys);
+			let mut link = unstarted(&context, &keys, &Default::default());
+			let mut writer = PacketWriter::new(&context, &keys, &Default::default());
+			let mut seen = Vec::new();
+			for n in 0..packets {
+				let sent = send(&mut writer, &mut link, 20, n as u8);
+				let packet = &sent[0];
+				let counter = counter(packet);
+				assert!(used.insert(counter), "{counter:#x} again");
+				assert_eq!(counter as u16, n as u16);
+				let round = (counter >> 16) as u32;
+				if seen.last() != Some(&round) {
+					seen.push(round);
+				}
+				aead.open(counter, &packet[..12], &packet[12..], &mut opened).unwrap();
+				assert_eq!(opened, [n as u8; 20]);
+				assert_eq!(sent.len(), if n % 4 == 3 { 3 } else { 1 });
+				for repair in &sent[1..] {
+					assert_eq!(repair[20..24], round.to_be_bytes(), "the block's round");
+				}
+			}
+			assert_eq!(seen, rounds);
+		}
+	}
+
+	/// The largest packets of every codec and layout keep Moonlight's limit with their tag. A repeat
+	/// is the same datagram, and from any four of a block's six packets a client gets back the
+	/// others exactly, header included, so that they authenticate.
+	#[test]
+	fn authenticated_packets_fit_and_can_be_repeated_and_repaired() {
+		use crate::session::stream::audio::AudioChannels;
+		use crate::session::stream::audio::pcm::PcmFraming;
+		use fec_rs::ReedSolomon;
+		let mut cases = vec![(AudioCodec::Opus, AudioChannels::Stereo, MAX_OPUS_PAYLOAD_SIZE)];
+		for channels in [
+			AudioChannels::Stereo,
+			AudioChannels::Surround51,
+			AudioChannels::Surround71,
+			AudioChannels::Surround714,
+		] {
+			for framing in [PcmFraming::Milliseconds, PcmFraming::Frames] {
+				cases.push((AudioCodec::Pcm(framing), channels, framing.payload_bytes(channels)));
+			}
+		}
+		let mut codec = ReedSolomon::new(4, 2).unwrap();
+		codec.set_parity_matrix(AUDIO_PARITY.as_flattened()).unwrap();
+		for (index, (audio_codec, channels, len)) in cases.into_iter().enumerate() {
+			let mut context = AudioStreamContext {
+				packet_duration_ms: 5,
+				encrypt_audio: true,
+				codec: audio_codec,
+				redundancy: true,
+				..Default::default()
+			};
+			context.audio_config.channels = channels;
+			let cipher = [SessionCipher::Aes128Gcm, SessionCipher::ChaCha20Poly1305][index % 2];
+			let keys = authenticated_keys(&mut KeyLedger::default(), cipher, 77);
+			// A later round than the first, whose number is not zero.
+			keys.material().nonces().audio_rounds.reserve(5).unwrap();
+			let repeats = Arc::new(Repeats::default());
+			repeats.fit_into(1_000_000_000);
+			let mut link = unstarted(&context, &keys, &repeats);
+			let mut writer = PacketWriter::new(&context, &keys, &repeats);
+			repeats.report(1.0, std::time::Instant::now());
+			let (mut data, mut again, mut parity) = (Vec::new(), Vec::new(), Vec::new());
+			for n in 0..12 {
+				for packet in send(&mut writer, &mut link, len, n) {
+					assert!(packet.len() <= MAX_PACKET_SIZE, "{audio_codec} {channels}");
+					if packet[1] == 127 {
+						parity.push(packet);
+					} else if data.contains(&packet) {
+						again.push(packet);
+					} else {
+						assert_eq!(packet.len(), 12 + len + TAG_LEN);
+						assert_eq!(counter(&packet) >> 16, 5);
+						data.push(packet);
+					}
+				}
+			}
+			assert_eq!((data.len(), parity.len()), (12, 6));
+			assert!(again.len() >= 7 && again[..] == data[..again.len()], "in their order");
+
+			let (block, repair) = (&data[4..8], &parity[2..4]);
+			let mut shards: Vec<Option<Vec<u8>>> = (block.iter().map(|packet| &packet[12..]))
+				.chain(repair.iter().map(|packet| &packet[24..]))
+				.map(|shard| Some(shard.to_vec()))
+				.collect();
+			(shards[1], shards[2]) = (None, None);
+			codec.reconstruct(&mut shards).unwrap();
+			for n in [1, 2] {
+				// The header as Nightjar rebuilds it from a repair packet.
+				let base = u16::from_be_bytes([repair[0][14], repair[0][15]]);
+				let timestamp = u32::from_be_bytes(repair[0][16..20].try_into().unwrap());
+				let mut packet = vec![0x80, repair[0][13]];
+				packet.extend((base + n as u16).to_be_bytes());
+				packet.extend((timestamp + n as u32 * context.timestamp_step()).to_be_bytes());
+				packet.extend(&repair[0][20..24]);
+				packet.extend(shards[n].as_ref().unwrap());
+				assert_eq!(packet, block[n], "{audio_codec} {channels}");
+			}
 		}
 	}
 
