@@ -19,6 +19,10 @@ pub(in crate::session::stream::audio) fn positions(channels: AudioChannels) -> &
 		SPA_AUDIO_CHANNEL_RR,
 		SPA_AUDIO_CHANNEL_SL,
 		SPA_AUDIO_CHANNEL_SR,
+		SPA_AUDIO_CHANNEL_TFL,
+		SPA_AUDIO_CHANNEL_TFR,
+		SPA_AUDIO_CHANNEL_TRL,
+		SPA_AUDIO_CHANNEL_TRR,
 	];
 	&SPEAKERS[..channels as usize]
 }
@@ -29,6 +33,7 @@ pub(super) fn position_names(channels: AudioChannels) -> &'static str {
 		AudioChannels::Stereo => "FL,FR",
 		AudioChannels::Surround51 => "FL,FR,FC,LFE,RL,RR",
 		AudioChannels::Surround71 => "FL,FR,FC,LFE,RL,RR,SL,SR",
+		AudioChannels::Surround714 => "FL,FR,FC,LFE,RL,RR,SL,SR,TFL,TFR,TRL,TRR",
 	}
 }
 
@@ -74,6 +79,7 @@ mod tests {
 			AudioChannels::Stereo,
 			AudioChannels::Surround51,
 			AudioChannels::Surround71,
+			AudioChannels::Surround714,
 		] {
 			assert_eq!(positions(channels).len(), channels as usize);
 			assert_eq!(position_names(channels).split(',').count(), channels as usize);

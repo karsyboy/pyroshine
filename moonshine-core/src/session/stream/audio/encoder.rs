@@ -677,6 +677,7 @@ mod tests {
 			(AudioChannels::Stereo, false, 10),
 			(AudioChannels::Surround51, true, 5),
 			(AudioChannels::Surround71, true, 10),
+			(AudioChannels::Surround714, false, 5),
 			(AudioChannels::Stereo, true, 5),
 		]
 		.into_iter()
@@ -915,6 +916,7 @@ mod tests {
 			AudioChannels::Stereo,
 			AudioChannels::Surround51,
 			AudioChannels::Surround71,
+			AudioChannels::Surround714,
 		] {
 			for high_quality in [false, true] {
 				let base = AudioConfig::from_channels(channels, 0, high_quality);

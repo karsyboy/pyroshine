@@ -13,11 +13,15 @@ enum Speaker {
 	RearRight,
 	SideLeft,
 	SideRight,
+	TopFrontLeft,
+	TopFrontRight,
+	TopRearLeft,
+	TopRearRight,
 }
 
 use Speaker::*;
 
-const SPEAKERS: [Speaker; 8] = [
+const SPEAKERS: [Speaker; 12] = [
 	FrontLeft,
 	FrontRight,
 	FrontCenter,
@@ -26,6 +30,10 @@ const SPEAKERS: [Speaker; 8] = [
 	RearRight,
 	SideLeft,
 	SideRight,
+	TopFrontLeft,
+	TopFrontRight,
+	TopRearLeft,
+	TopRearRight,
 ];
 
 const HALF_POWER: f32 = std::f32::consts::FRAC_1_SQRT_2;
@@ -40,6 +48,10 @@ fn nearest(speaker: Speaker) -> &'static [(Speaker, f32)] {
 		RearRight => &[(FrontRight, HALF_POWER)],
 		SideLeft => &[(RearLeft, HALF_POWER), (FrontLeft, HALF_POWER)],
 		SideRight => &[(RearRight, HALF_POWER), (FrontRight, HALF_POWER)],
+		TopFrontLeft => &[(FrontLeft, HALF_POWER)],
+		TopFrontRight => &[(FrontRight, HALF_POWER)],
+		TopRearLeft => &[(RearLeft, HALF_POWER), (FrontLeft, HALF_POWER / 2.0)],
+		TopRearRight => &[(RearRight, HALF_POWER), (FrontRight, HALF_POWER / 2.0)],
 	}
 }
 
@@ -64,9 +76,9 @@ pub(super) fn add(samples: &[f32], from: AudioChannels, mix: &mut [f32], to: Aud
 			continue;
 		}
 		let targets = nearest(*speaker);
-		// The sides have a rear speaker, or else a front one; the others share
-		// theirs between both.
-		let single = matches!(speaker, SideLeft | SideRight);
+		// The center and LFE are shared between both sides; the others go to the
+		// first speaker of theirs that the layout has.
+		let single = !matches!(speaker, FrontCenter | Lfe);
 		for (target, gain) in
 			targets
 				.iter()
@@ -96,6 +108,18 @@ mod tests {
 		const G: f32 = HALF_POWER;
 		assert_eq!(fold(Stereo, Stereo), [1.0, 2.0]);
 		assert_eq!(fold(Stereo, Surround51), [1.0, 2.0, 0.0, 0.0, 0.0, 0.0]);
+		let heights = fold(Surround714, Surround71);
+		let expected = [
+			1.0 + 9.0 * G,
+			2.0 + 10.0 * G,
+			3.0,
+			4.0,
+			5.0 + 11.0 * G,
+			6.0 + 12.0 * G,
+			7.0,
+			8.0,
+		];
+		assert_eq!(heights, expected);
 		assert_eq!(fold(Surround51, Surround71), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0, 0.0]);
 		assert_eq!(
 			fold(Surround71, Surround51),

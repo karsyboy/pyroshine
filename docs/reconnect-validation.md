@@ -22,7 +22,7 @@ and reconnect to the still-running session.
 | Any supported mode | The identical mode |
 | Any supported mode | Same codec/resolution/HDR with a different bitrate |
 | Any supported mode | Same resolution with a different FPS |
-| Stereo | Supported 5.1/7.1 audio layout |
+| Stereo | Supported 5.1/7.1/7.1.4 audio layout |
 
 Repeat reversible mode changes in both directions, including HDR back to SDR
 and surround back to stereo. Where the client exposes them, also vary packet
@@ -140,7 +140,7 @@ For same-mode resume, repeat with unchanged keys and fresh keys. Play recognizab
 PCM before/after the disconnect. Verify silence after Pause acknowledgment even
 when PING discovers the next endpoint; the first new audio must use its current
 key, channel layout, 5/10 ms duration and restarted sequence/FEC group. Change
-quality, stereo/5.1/7.1, Opus/PCM and duration independently and together. Application
+quality, stereo/5.1/7.1/7.1.4, Opus/PCM and duration independently and together. Application
 connections must remain open, with no application restart. Streams that play keep
 their output and are folded into the new layout; what an application opens
 afterwards gets the new one.

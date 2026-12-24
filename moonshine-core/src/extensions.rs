@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::hardware_metrics;
 use crate::session::capture::phase_lock;
 use crate::session::live_mode::ModeRequest;
-use crate::session::stream::audio::pcm;
+use crate::session::stream::audio::{OPUS_HIGH_SURROUND714, OPUS_SURROUND714, pcm};
 use crate::session::stream::control::input::gamepad::ControllerIdentity;
 use crate::session::stream::control::input::touch::BARREL_ROLL_VERSION;
 use crate::session::stream::control::{
@@ -114,6 +114,15 @@ pub(crate) fn describe_lines(offers: SessionOffers) -> String {
 		pcm::OFFERED_CODECS,
 		pcm::OFFERED_PCM_FORMAT
 	);
+	// 7.1.4: Nightjar's attributes, and `surround-params` in the comma form that
+	// other clients with 7.1.4 read. Stock clients look for their own count only.
+	let layouts = [("layout714", OPUS_SURROUND714), ("layout714Hq", OPUS_HIGH_SURROUND714)];
+	for (name, layout) in &layouts {
+		lines += &format!("a=x-rl-audio.{name}:{}\r\n", layout.comma_params());
+	}
+	for (_, layout) in &layouts {
+		lines += &format!("a=fmtp:97 surround-params={}\r\n", layout.comma_params());
+	}
 	// Desktop Mode takes no pen.
 	if offers.game_mode {
 		lines += &format!("a=x-ss-general.penBarrelRoll:{BARREL_ROLL_VERSION}\r\n");
@@ -140,6 +149,7 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 	format!(
 		"<AudioCodecs>{}</AudioCodecs>\
 		 <AudioHiResPcmVersion>{}</AudioHiResPcmVersion>\
+		 <AudioLayouts>15</AudioLayouts>\
 		 <ControllerIdentityVersion>{}</ControllerIdentityVersion>\
 		 <ControllerPreparation>1</ControllerPreparation>\
 		 <CursorShapeVersion>{}</CursorShapeVersion>\

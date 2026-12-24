@@ -263,19 +263,29 @@ connection: a resuming client that sends none gets the standard layouts. A
 value that is not a valid layout (counts Opus cannot use, a mapping that
 leaves a coded channel out) is logged and ignored.
 
+### 7.1.4 surround
+
+`<AudioLayouts>15` in `/serverinfo` and `a=x-rl-audio.layout714` and
+`a=x-rl-audio.layout714Hq` in DESCRIBE say that a client may ask for 12 channels:
+those of 7.1, then top front left and right and top rear left and right. DESCRIBE
+also has both layouts as `surround-params` in a comma form
+(`12,8,4,0,1,2,3,4,5,6,7,8,9,10,11`), because the digits of the usual form end at
+9. Clients without 7.1.4 look for their own channel count and skip these lines.
+
 ### Lossless sound
 
 `<AudioCodecs>3` in `/serverinfo` and `a=x-rl-audio.codecs:3` in DESCRIBE offer PCM
 beside Opus. `x-rl-audio.codec:2` in ANNOUNCE picks it: 48 kHz, 16 bits,
 interleaved in Moonlight's channel order, with the FEC and encryption of Opus
-packets. A packet holds 5 ms of stereo, 2 ms of 5.1 and 1 ms of 7.1, and
+packets. A packet holds 5 ms of stereo, 2 ms of 5.1 and 1 ms of 7.1 or 7.1.4, and
 the RTP timestamp counts milliseconds. With `x-rl-audio.pcmFormat:48000,16`, the
 only format that `a=x-rl-audio.pcmFormats` offers, a packet holds as many samples
 as fit in 1200 bytes and the timestamp counts samples. The client does not wait
 for an answer, so ANNOUNCE is refused with 400 for a codec or format that was not
 offered.
 
-Stereo PCM needs about 1.5 Mbit/s and 7.1 about 6.1 Mbit/s, beside the video bitrate, as Opus does.
+Stereo PCM needs about 1.5 Mbit/s, 7.1 about 6.1 Mbit/s and 7.1.4 about 9.2
+Mbit/s, beside the video bitrate, as Opus does.
 
 ### Repeated audio packets
 
@@ -372,7 +382,7 @@ them as follows:
 | `a=x-rl-control:0x554b` in DESCRIBE (an application that can be paused), `<QuickSuspendVersion>1` in `/serverinfo` | Nightjar offers to [pause the game](#pausing-the-game) |
 | `<LaunchCurtainVersion>1` in `/serverinfo`, `a=x-rl-control:0x5548` in the DESCRIBE of a launch or resume that sent `rlLaunchCurtain=1` (both only with `[stream].launch_curtain`) | Nightjar [covers the stream](#launch-curtain) until the game's window is in front |
 | `<KeyboardLayoutVersion>1` in `/serverinfo`, `a=x-rl-control:0x553e` in DESCRIBE (Game Mode; both only with `[compositor.keyboard].layout = "client"`) | Nightjar tells the [layout of its keyboard](#keyboard-layout) |
-| `<AudioCodecs>3` and `<AudioHiResPcmVersion>1` in `/serverinfo`, `a=x-rl-audio.*` in DESCRIBE | [Lossless sound](#lossless-sound) and [repeated packets](#repeated-audio-packets) for a client that asks for them |
+| `<AudioCodecs>3`, `<AudioHiResPcmVersion>1` and `<AudioLayouts>15` in `/serverinfo`, `a=x-rl-audio.*` in DESCRIBE | [Lossless sound](#lossless-sound), [7.1.4](#714-surround) and [repeated packets](#repeated-audio-packets) for a client that asks for them |
 | `<PenBarrelRollVersion>1` in `/serverinfo`, `a=x-ss-general.penBarrelRoll:1` in DESCRIBE (Game Mode) | Pen packets may carry the pen's rotation about its own axis (input packet `0x5500000B`) |
 | `<HostPlatform>linux` in `/serverinfo` | Nightjar names keys as Linux does and offers its Linux shortcuts |
 | `<ControllerPreparation>1` in `/serverinfo` | Nightjar lists its controllers in a launch (`rlControllers`), whose pads are [made before the application starts](#controllers-at-the-launch) |

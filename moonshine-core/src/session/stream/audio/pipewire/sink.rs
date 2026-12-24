@@ -22,6 +22,7 @@ fn identity(channels: AudioChannels) -> (&'static str, &'static str) {
 		AudioChannels::Stereo => ("moonshine", "Pyroshine"),
 		AudioChannels::Surround51 => ("moonshine-51", "Pyroshine 5.1"),
 		AudioChannels::Surround71 => ("moonshine-71", "Pyroshine 7.1"),
+		AudioChannels::Surround714 => ("moonshine-714", "Pyroshine 7.1.4"),
 	}
 }
 

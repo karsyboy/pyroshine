@@ -24,6 +24,7 @@ pub(super) fn snapshot(context: &SessionContext, hdr_supported: bool) -> HashMap
 		AudioChannels::Stereo => "2.0",
 		AudioChannels::Surround51 => "5.1",
 		AudioChannels::Surround71 => "7.1",
+		AudioChannels::Surround714 => "7.1.4",
 	};
 	let mut env = HashMap::new();
 	// Generate both spellings from the same value. The existing per-application

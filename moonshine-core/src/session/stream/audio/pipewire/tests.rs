@@ -173,6 +173,7 @@ impl Session {
 			AudioChannels::Stereo => "moonshine",
 			AudioChannels::Surround51 => "moonshine-51",
 			AudioChannels::Surround71 => "moonshine-71",
+			AudioChannels::Surround714 => "moonshine-714",
 		};
 		while self.output("pactl", &["get-default-sink"]).trim() != expected {
 			assert!(started.elapsed() < PATIENCE, "{expected} becomes the default output");
@@ -271,7 +272,7 @@ fn applications_play_on_across_reconnects() {
 			(Surround71, 5),
 			(Surround71, 10),
 			(Stereo, 5),
-			(Surround51, 5),
+			(Surround714, 5),
 		] {
 			session.demand.set(false);
 			std::thread::sleep(Duration::from_millis(100));
@@ -333,7 +334,7 @@ fn pacat(
 	(Client(child), writer)
 }
 
-const POSITIONS: [&str; 8] = [
+const POSITIONS: [&str; 12] = [
 	"front-left",
 	"front-right",
 	"front-center",
@@ -342,6 +343,10 @@ const POSITIONS: [&str; 8] = [
 	"rear-right",
 	"side-left",
 	"side-right",
+	"top-front-left",
+	"top-front-right",
+	"top-rear-left",
+	"top-rear-right",
 ];
 
 /// Channels go to the speakers they name, whatever their order; a stream with
@@ -375,7 +380,7 @@ fn channels_reach_their_speakers() {
 			vec![0.1, 0.2, 0.5, 0.6, 0.3, 0.4],
 		),
 	];
-	for channels in [Surround51, Surround71] {
+	for channels in [Surround51, Surround71, Surround714] {
 		let mut heard = vec![0.2, 0.4];
 		heard.resize(channels as usize, 0.0);
 		cases.push((channels, sink_order(2), vec![0.2, 0.4], heard));

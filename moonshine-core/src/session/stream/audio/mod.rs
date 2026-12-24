@@ -33,7 +33,7 @@ mod redundancy;
 mod rtp;
 mod speakers;
 
-pub(crate) use self::config::ALL_AUDIO_CONFIGS;
+pub(crate) use self::config::{ALL_AUDIO_CONFIGS, OPUS_HIGH_SURROUND714, OPUS_SURROUND714};
 pub use self::config::{
 	AudioChannels, AudioConfig, AudioQuality, AudioStreamConfig, AudioStreamContext, OpusStreamConfig, SurroundParams,
 	SurroundParamsError,
@@ -654,7 +654,7 @@ mod tests {
 
 	/// TEST-001: the real audio owners — audio source, Opus encoder thread and
 	/// UDP packet handler — through 100 sessions on one fixed port, alternating
-	/// stereo/5.1/7.1, 5/10 ms packets, quality, encryption and no, single or
+	/// stereo/5.1/7.1/7.1.4, 5/10 ms packets, quality, encryption and no, single or
 	/// duplicated `StartB`. Started cycles must deliver audio to the authorized
 	/// endpoint; every completed stop must have released the port. The source is
 	/// Desktop Mode's silence, which needs no sound server on the host.
@@ -702,7 +702,8 @@ mod tests {
 				(AudioChannels::Stereo, 0x3),
 				(AudioChannels::Surround51, 0x3f),
 				(AudioChannels::Surround71, 0x63f),
-			][cycle as usize % 3];
+				(AudioChannels::Surround714, 0x2d63f),
+			][cycle as usize % 4];
 			let context = AudioStreamContext {
 				packet_duration_ms: if (cycle / 3) % 2 == 0 { 5 } else { 10 },
 				qos: false,

@@ -87,7 +87,7 @@ fn samples(duration: Duration, channels: AudioChannels) -> usize {
 /// The speakers of the session's channels, in their order.
 fn channel_map(channels: AudioChannels) -> pulse::ChannelMap {
 	use pulse::ChannelPosition::*;
-	const SPEAKERS: [pulse::ChannelPosition; 8] = [
+	const SPEAKERS: [pulse::ChannelPosition; 12] = [
 		FrontLeft,
 		FrontRight,
 		FrontCenter,
@@ -96,6 +96,10 @@ fn channel_map(channels: AudioChannels) -> pulse::ChannelMap {
 		RearRight,
 		SideLeft,
 		SideRight,
+		TopFrontLeft,
+		TopFrontRight,
+		TopRearLeft,
+		TopRearRight,
 	];
 	pulse::ChannelMap::new(SPEAKERS[..channels as usize].iter().copied())
 }

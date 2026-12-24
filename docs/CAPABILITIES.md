@@ -96,6 +96,7 @@ they occur. The verified hardware is listed in [GPU compatibility](GPU_COMPATIBI
 | GSO batching and send pacing | Implemented | `gso_socket.rs`, `pacing_timer.rs` | `gso_socket` | `bench` (transport summary) |
 | Endpoint discovery bound to the authorized generation | Implemented | `session/authorization.rs`, `video/transport/delivery.rs` | `authorization::tests`, `video::tests::endpoint_discovery_is_bound_…` | `cycles` |
 | Lossless PCM audio, repeated audio packets | Implemented | `audio/pcm.rs`, `audio/redundancy.rs` | `pcm::tests`, `redundancy::tests`, `rtsp::tests` | — (needs a client) |
+| 7.1.4 audio | Implemented | `audio/config.rs`, `audio/pipewire/` | `audio::config`, `fold::tests`, `encoder` | `hw:channels_reach_their_speakers` with pacat; a client's decoder not checked |
 | Audio encryption and FEC | Implemented | `session/stream/audio/` | `audio::tests` | — (needs a client) |
 | Physical-network behavior (loss, congestion, client decode) | Unverified | — | — | client [reconnect matrix](reconnect-validation.md) |
 
