@@ -46,6 +46,9 @@ pub enum ColorSpec {
     /// HLG: wide gamut, with the hybrid log-gamma curve (ARIB STD-B67) for a
     /// 1000 nit display. Only a target: nothing renders to it.
     Bt2020Hlg = 4,
+    /// SDR in BT.601, for a client that asks for it. Only a target: the pixels
+    /// are those of `Srgb`, and the matrix and the description differ.
+    Bt601 = 5,
 }
 
 impl ColorSpec {
@@ -63,7 +66,7 @@ impl ColorSpec {
         match self {
             Self::Srgb | Self::Bt2020Linear => Some(203.0),
             Self::Bt709Linear => Some(80.0),
-            Self::Bt2020Pq | Self::Bt2020Hlg => None,
+            Self::Bt2020Pq | Self::Bt2020Hlg | Self::Bt601 => None,
         }
     }
 
@@ -72,7 +75,10 @@ impl ColorSpec {
     /// False for the two linear spaces: a video file has no way to record that
     /// it holds linear light, so a player would get it wrong.
     pub fn is_encodable(&self) -> bool {
-        matches!(self, Self::Srgb | Self::Bt2020Pq | Self::Bt2020Hlg)
+        matches!(
+            self,
+            Self::Srgb | Self::Bt2020Pq | Self::Bt2020Hlg | Self::Bt601
+        )
     }
 
     /// What to tell a player about video in this space.
@@ -87,6 +93,7 @@ impl ColorSpec {
             Self::Srgb => Some(ColorDescription::bt709()),
             Self::Bt2020Pq => Some(ColorDescription::bt2020_pq()),
             Self::Bt2020Hlg => Some(ColorDescription::bt2020_hlg()),
+            Self::Bt601 => Some(ColorDescription::bt601()),
             Self::Bt709Linear | Self::Bt2020Linear => None,
         }
     }
@@ -248,6 +255,9 @@ pub(crate) struct ColorConverterConfig {
     /// scales the frame to fit the output, keeps its aspect ratio, and fills
     /// the rest with black, see [`Self::content_rect`].
     pub input_size: Option<(u32, u32)>,
+    /// The picture's size, when it is packed 4:4:4: `width` and `height` are
+    /// then [`packed_yuv444_size`](crate::packed_yuv444_size) of it.
+    pub packed_picture: Option<(u32, u32)>,
     /// Input pixel format.
     pub input_format: RgbFormat,
     /// Output YUV format.
@@ -290,17 +300,23 @@ impl ColorConverterConfig {
             range: color_range,
             reference_white_nits: None,
             input_size: None,
+            packed_picture: None,
         }
     }
 
     /// The input frames' size.
     pub fn input_extent(&self) -> (u32, u32) {
-        self.input_size.unwrap_or((self.width, self.height))
+        self.input_size.unwrap_or(self.picture_size())
+    }
+
+    /// The size of the picture in the output: all of it, unless it is packed.
+    pub fn picture_size(&self) -> (u32, u32) {
+        self.packed_picture.unwrap_or((self.width, self.height))
     }
 
     /// Where the picture goes in the output: `(x, y, width, height)`.
     pub fn content_rect(&self) -> (u32, u32, u32, u32) {
-        fit(self.input_extent(), (self.width, self.height))
+        fit(self.input_extent(), self.picture_size())
     }
 
     /// The value the shader gets: the override, or the source's default.
@@ -324,12 +340,16 @@ impl ColorConverterConfig {
     /// Anything that would need tone mapping or a forward gamma encode is not
     /// implemented, and is rejected rather than silently passed through.
     pub(crate) fn conversion_supported(&self) -> bool {
+        // Nothing renders to BT.601.
+        if self.source == ColorSpec::Bt601 {
+            return false;
+        }
         match self.target {
             // Anything rendered can be converted to HDR; HLG only stays HLG.
             ColorSpec::Bt2020Pq => self.source != ColorSpec::Bt2020Hlg,
             ColorSpec::Bt2020Hlg => true,
             // Converting to SDR would need tone mapping or a gamma curve.
-            ColorSpec::Srgb => matches!(self.source, ColorSpec::Srgb),
+            ColorSpec::Srgb | ColorSpec::Bt601 => matches!(self.source, ColorSpec::Srgb),
             // Cannot be encoded at all, see `ColorSpec::is_encodable`.
             ColorSpec::Bt709Linear | ColorSpec::Bt2020Linear => false,
         }
@@ -437,12 +457,17 @@ impl ColorConverter {
     /// Whether [`Self::reconfigure`] can switch this converter to `config`:
     /// the same size and output, which its buffers are made for.
     pub fn can_become(&self, config: &ColorConverterConfig) -> bool {
-        (config.width, config.height, config.output_format)
-            == (
-                self.config.width,
-                self.config.height,
-                self.config.output_format,
-            )
+        (
+            config.width,
+            config.height,
+            config.output_format,
+            config.packed_picture,
+        ) == (
+            self.config.width,
+            self.config.height,
+            self.config.output_format,
+            self.config.packed_picture,
+        )
     }
 
     /// Switch to `config` for subsequent conversions: its input format,
@@ -871,11 +896,12 @@ impl ColorConverter {
             );
 
             // Push constants: width, height, input_format, output_format,
-            // source, target, range, reference_white_nits, the input's size
-            // and where the picture goes in the output.
+            // source, target, range, reference_white_nits, the input's size,
+            // where the picture goes in the output, and the picture's size.
             let (input_width, input_height) = self.config.input_extent();
             let (rect_x, rect_y, rect_width, rect_height) = self.config.content_rect();
-            let push_constants: [u32; 14] = [
+            let (picture_width, picture_height) = self.config.picture_size();
+            let push_constants: [u32; 16] = [
                 self.config.width,
                 self.config.height,
                 self.config.input_format as u32,
@@ -890,6 +916,8 @@ impl ColorConverter {
                 rect_y,
                 rect_width,
                 rect_height,
+                picture_width,
+                picture_height,
             ];
             let push_constants_bytes: &[u8] = std::slice::from_raw_parts(
                 push_constants.as_ptr() as *const u8,
@@ -1220,6 +1248,8 @@ mod tests {
         assert_eq!(ColorSpec::Bt709Linear as u32, 1);
         assert_eq!(ColorSpec::Bt2020Linear as u32, 2);
         assert_eq!(ColorSpec::Bt2020Pq as u32, 3);
+        assert_eq!(ColorSpec::Bt2020Hlg as u32, 4);
+        assert_eq!(ColorSpec::Bt601 as u32, 5);
     }
 
     #[test]
@@ -1374,6 +1404,24 @@ mod tests {
             .expect("PQ is encodable");
         assert_eq!(hdr, ColorDescription::bt2020_pq());
         assert!(hdr.is_hdr());
+    }
+
+    #[test]
+    fn bt601_is_only_a_target_and_only_for_srgb() {
+        let sdr = config_from(ColorSpec::Srgb, ColorSpec::Bt601, ColorRange::Limited);
+        assert!(sdr.conversion_supported());
+        let description = sdr.color_description().expect("BT.601 is encodable");
+        assert_eq!(description, ColorDescription::bt601());
+        assert!(!description.is_hdr());
+
+        for source in [ColorSpec::Bt709Linear, ColorSpec::Bt2020Pq] {
+            let config = config_from(source, ColorSpec::Bt601, ColorRange::Limited);
+            assert!(!config.conversion_supported(), "{source:?}");
+        }
+        for target in [ColorSpec::Srgb, ColorSpec::Bt601, ColorSpec::Bt2020Pq] {
+            let config = config_from(ColorSpec::Bt601, target, ColorRange::Limited);
+            assert!(!config.conversion_supported(), "{target:?}");
+        }
     }
 
     #[test]

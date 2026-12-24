@@ -36,6 +36,3 @@ index bb07256..6029980 100644
      /// Wait on the CPU until `point` is reached.
      pub(crate) fn wait_point(&self, point: crate::sync::TimelinePoint) -> crate::error::Result<()> {
          let semaphores = [point.semaphore];
--- 
-2.56.1
-

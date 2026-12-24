@@ -12,6 +12,7 @@
 //! instead of forcing a key frame.
 
 mod init;
+mod level;
 mod record;
 mod references;
 mod session_params;
@@ -60,6 +61,9 @@ pub(crate) struct Av1 {
     /// picture's `codedExtent`); see
     /// [`EncoderCapabilities::av1_frame_extent`](crate::EncoderCapabilities::av1_frame_extent).
     frame_extent: vk::Extent2D,
+    /// `seq_level_idx` for operating point 0, chosen from `frame_extent` and
+    /// the frame rate and capped by `VkVideoEncodeAV1CapabilitiesKHR::max_level`.
+    seq_level_idx: ash::vk::native::StdVideoAV1Level,
 }
 
 /// The order hint of the frame with POC `poc`: its place in display order
