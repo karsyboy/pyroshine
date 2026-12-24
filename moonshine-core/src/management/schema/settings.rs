@@ -420,6 +420,17 @@ fn connection() -> Section {
 		],
 	)
 	.part(
+		"HDR",
+		vec![setting(
+			"stream.video.dynamic_hdr",
+			"Tell HDR screens about each picture",
+			"Measure how bright each HDR picture is and send it along: as HDR10+ in HEVC and AV1, or as Dolby \
+			 Vision for a Nightjar client that asks for it. A screen without them shows HDR10 as before. Costs a \
+			 little GPU time for each picture.",
+			FieldKind::Bool,
+		)],
+	)
+	.part(
 		"Sending",
 		vec![
 			setting(

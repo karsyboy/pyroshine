@@ -23,6 +23,7 @@ use super::color::{
 	BT2408_SDR_REFERENCE_NITS, SCRGB_REFERENCE_WHITE_NITS, color_description_for, drm_fourcc_to_vk, signaled,
 };
 use super::content_rate::ContentRate;
+use super::convert::light::{Light, LightMeter};
 use super::convert::{ColorSpace, InputConverter, Target};
 use super::credits::{MAX_FRAMES_IN_FLIGHT, conventional_credit_limit};
 use super::demand::DemandTracker;
@@ -163,6 +164,11 @@ struct ConventionalEpoch<'a> {
 	content_rate: ContentRate,
 	last_drop_warning: Option<Instant>,
 	convert_window: convert::ConvertWindow,
+	/// Measures the HDR pictures of a stream with dynamic metadata, before the converter
+	/// it works with goes.
+	light_meter: Option<LightMeter>,
+	/// The newest picture's light, for the consumer.
+	light: watch::Sender<Option<Arc<Light>>>,
 
 	converter: InputConverter,
 	encoder: ConventionalEncoder,
@@ -240,6 +246,7 @@ impl<'a> ConventionalEpoch<'a> {
 		// Before the consumer takes them over.
 		let skipped = pipeline.handover.frames();
 		let (consumer_tx, consumer_rx) = mpsc::channel(MAX_FRAMES_IN_FLIGHT + 2);
+		let (light, light_rx) = watch::channel(None);
 		let consumer = ConsumerThread::spawn(
 			&io.runtime,
 			"video-packetize",
@@ -259,6 +266,7 @@ impl<'a> ConventionalEpoch<'a> {
 					key_frame: io.commands.idr_tx.clone(),
 					parity_level: budget.level(),
 					packet_buffers: encoder.packet_buffer_pool(),
+					light: light_rx,
 				},
 				io.commands.fec_feedback.clone(),
 				io.commands.loss_reports.clone(),
@@ -317,6 +325,8 @@ impl<'a> ConventionalEpoch<'a> {
 			last_frame_time: Instant::now(),
 			last_drop_warning: None,
 			convert_window: convert::ConvertWindow::default(),
+			light_meter: light_meter(ctx, &pipeline.capture_context),
+			light,
 			converter,
 			encoder,
 		})
@@ -592,6 +602,7 @@ impl<'a> ConventionalEpoch<'a> {
 					submit: submitted_at.duration_since(now),
 					submitted_at,
 					inject_hdr: self.carries_hdr10_metadata(),
+					encodes_hdr: self.encodes_hdr(),
 					recovers_invalidation: false,
 					hdr_metadata: self.hdr_state.metadata,
 					buffer_index: usize::MAX,
@@ -703,21 +714,15 @@ impl<'a> ConventionalEpoch<'a> {
 			self.convert_window.maybe_log(self.converter.async_compute);
 		}
 
-		// The DMA-BUF content has been read into the encoder's input image —
-		// signal the compositor that this GBM buffer is free.
-		frame.consumed.store(true, Ordering::Release);
 		self.last_output = true;
 		let (target, slot_wait) = (input.target, input.slot_wait);
-		// Keep no client buffer imported between frames. Implicit
-		// synchronization makes this device's later submissions, the
-		// video encode among them, wait for whatever the game is
-		// rendering into any buffer that stays imported: under a
-		// GPU-bound game at 4K60 that added ~8.5 ms to every frame
-		// (frame age 14.3 ms; 5.8 ms imported per frame). Mapping each
-		// new import costs ~0.3 ms of submission time when the GPU is
-		// otherwise idle; see PIPELINE_OPTIMIZATION.md.
-		// The converter destroyed its views of them after its fence.
-		drop(input);
+		// A picture to measure is read once more, after its frame is on its way.
+		let measured = if self.light_meter.is_some() && self.encodes_hdr() {
+			Some(input)
+		} else {
+			release_capture(&frame, input);
+			None
+		};
 
 		// Encoders without GPU chaining (VA-API, NVENC) submit now that the
 		// conversion has completed.
@@ -730,6 +735,7 @@ impl<'a> ConventionalEpoch<'a> {
 				(encoded, finished.duration_since(started), finished)
 			},
 		};
+		let mut consumer_gone = false;
 		match encoded {
 			Ok(future) => {
 				self.failures.record_success();
@@ -753,14 +759,12 @@ impl<'a> ConventionalEpoch<'a> {
 					submit,
 					submitted_at,
 					inject_hdr: self.carries_hdr10_metadata(),
+					encodes_hdr: self.encodes_hdr(),
 					recovers_invalidation: false,
 					hdr_metadata,
 					buffer_index: frame.buffer_index,
 				};
-				if !self.hand_to_consumer(context, future, display_order) {
-					tracing::debug!("Packet consumer gone; stopping encoding loop.");
-					return Ok(ControlFlow::Break(()));
-				}
+				consumer_gone = !self.hand_to_consumer(context, future, display_order);
 			},
 			Err(error) => {
 				if metadata_key_frame {
@@ -775,11 +779,60 @@ impl<'a> ConventionalEpoch<'a> {
 				}
 			},
 		}
+		if let Some(input) = measured {
+			self.measure_light(&frame, input)?;
+		}
+		if consumer_gone {
+			tracing::debug!("Packet consumer gone; stopping encoding loop.");
+			return Ok(ControlFlow::Break(()));
+		}
 		if !self.recovery.key_frame {
 			self.last_frame_time = Instant::now();
 		}
 		self.has_encoded = true;
 		Ok(NEXT)
+	}
+
+	/// Measure how bright a converted capture is, then release it. A stream whose meter
+	/// fails goes on without: its pictures are HDR10 all the same.
+	fn measure_light(&mut self, frame: &ExportedFrame, input: EncodeInput) -> Result<(), LoopError> {
+		let Some(meter) = &mut self.light_meter else {
+			release_capture(frame, input);
+			return Ok(());
+		};
+		let white_nits = if frame.color_space == FrameColorSpace::ScrgbLinear {
+			SCRGB_REFERENCE_WHITE_NITS
+		} else {
+			BT2408_SDR_REFERENCE_NITS
+		};
+		let started = Instant::now();
+		let measured = self
+			.converter
+			.measure(meter, &input.source, input.format, frame.color_space, white_nits);
+		tracing::trace!(
+			took_us = started.elapsed().as_micros() as u64,
+			"Measured a picture's light"
+		);
+		match measured {
+			Ok(light) => _ = self.light.send_replace(light.map(Arc::new)),
+			Err(error) => {
+				let error = conversion_error(error);
+				if error.device_lost() {
+					// The GPU can still read the capture, so neither its buffer nor its
+					// import is released: the device ends with the stream.
+					std::mem::forget(input);
+					return Err(LoopError {
+						message: format!("Measuring a picture failed: {error}"),
+						device_lost: true,
+					});
+				}
+				tracing::warn!(%error, "Cannot measure a picture; the stream goes on without its brightness");
+				self.light_meter = None;
+				self.light.send_replace(None);
+			},
+		}
+		release_capture(frame, input);
+		Ok(())
 	}
 
 	/// Import a capture and its layers, and wait for an encoder input. `None`
@@ -971,6 +1024,10 @@ impl<'a> ConventionalEpoch<'a> {
 					device_lost: error.device_lost(),
 				})?;
 			self.signaled = Some(description);
+			// What was measured before belongs to other pictures.
+			if self.light_meter.is_some() {
+				self.light.send_replace(None);
+			}
 		}
 		Ok((space, white_nits))
 	}
@@ -1150,6 +1207,34 @@ impl<'a> ConventionalEpoch<'a> {
 fn install_negotiated_rate(encoder: &mut ConventionalEncoder, ctx: &VideoStreamContext) -> Result<u32, LoopError> {
 	let bitrate = ctx.bitrate.try_into().map_err(|_| "bitrate exceeds u32")?;
 	Ok(encoder.set_bitrate(bitrate)?)
+}
+
+/// The capture's content has been read: free its buffer for the compositor.
+///
+/// Keep no client buffer imported between frames. Implicit synchronization makes this
+/// device's later submissions, the video encode among them, wait for whatever the game is
+/// rendering into any buffer that stays imported: under a GPU-bound game at 4K60 that added
+/// ~8.5 ms to every frame (frame age 14.3 ms; 5.8 ms imported per frame). Mapping each new
+/// import costs ~0.3 ms of submission time when the GPU is otherwise idle; see
+/// PIPELINE_OPTIMIZATION.md. The converter destroyed its views of them after its fence.
+fn release_capture(frame: &ExportedFrame, input: EncodeInput) {
+	frame.consumed.store(true, Ordering::Release);
+	drop(input);
+}
+
+/// The meter of a stream that tells the client's screen about each picture.
+fn light_meter(ctx: &VideoStreamContext, context: &pixelforge::VideoContext) -> Option<LightMeter> {
+	let kind = ctx.format.dynamic_hdr?;
+	match LightMeter::new(context) {
+		Ok(meter) => {
+			tracing::info!(?kind, "Measuring the light of each HDR picture");
+			Some(meter)
+		},
+		Err(error) => {
+			tracing::warn!(error, ?kind, "Cannot measure the light of pictures");
+			None
+		},
+	}
 }
 
 type LayerImports = [Option<DmaBufImport>; MAX_OVERLAYS];

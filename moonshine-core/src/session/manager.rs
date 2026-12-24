@@ -216,6 +216,8 @@ pub struct SessionManager {
 	/// Game Mode shows HDR.
 	picture: Arc<PictureModes>,
 	hdr: bool,
+	/// `[stream.video].dynamic_hdr`.
+	dynamic_hdr: bool,
 	/// How long a session waits for its client before it counts as away.
 	client_patience: Duration,
 	pub(super) doctor: crate::session::doctor::StreamDoctor,
@@ -236,6 +238,7 @@ impl SessionManager {
 		let adaptive_bitrate = config.video.adaptive_bitrate;
 		let picture = config.encoder_table.picture().clone();
 		let hdr = config.compositor.hdr;
+		let dynamic_hdr = config.video.dynamic_hdr;
 		let backend = SystemSession {
 			config,
 			stats_tx: stats_tx.clone(),
@@ -257,6 +260,7 @@ impl SessionManager {
 			adaptive_bitrate,
 			picture,
 			hdr,
+			dynamic_hdr,
 			client_patience: attach,
 			doctor: Default::default(),
 		})
@@ -437,7 +441,7 @@ impl SessionManager {
 			client_keyboard: offers.game_mode && self.client_keyboard,
 			adaptive_bitrate: settings.adaptive_bitrate.unwrap_or(self.adaptive_bitrate),
 			// A desktop is captured in SDR.
-			picture: PictureOffers::new(&modes, size, offers.game_mode && self.hdr),
+			picture: PictureOffers::new(&modes, size, offers.game_mode && self.hdr, self.dynamic_hdr),
 			..offers
 		}
 	}

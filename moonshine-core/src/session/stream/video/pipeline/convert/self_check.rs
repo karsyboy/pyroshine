@@ -179,17 +179,17 @@ fn self_check_inner(context: &VideoContext, mode: ConversionQueueMode, check: Se
 
 /// The self-check's source image (RGBA8, GENERAL layout) and view, freed on
 /// drop. Uploaded through the converter's own queue and command buffer.
-struct SelfCheckSource {
+pub(super) struct SelfCheckSource {
 	context: VideoContext,
 	image: vk::Image,
 	memory: vk::DeviceMemory,
-	view: vk::ImageView,
+	pub(super) view: vk::ImageView,
 	staging: vk::Buffer,
 	staging_memory: vk::DeviceMemory,
 }
 
 impl SelfCheckSource {
-	fn new(converter: &mut InputConverter, extent: (u32, u32), pixels: &[u8]) -> Result<Self, String> {
+	pub(super) fn new(converter: &mut InputConverter, extent: (u32, u32), pixels: &[u8]) -> Result<Self, String> {
 		let mut source = Self {
 			context: converter.context.clone(),
 			image: vk::Image::null(),

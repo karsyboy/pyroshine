@@ -114,6 +114,8 @@ pub(super) fn capabilities(capabilities: &Capabilities) -> Value {
 		"dma_buf_supported": capabilities.dma_buf_supported,
 		"driver": capabilities.gpu.driver,
 		"vulkan_video_encode": capabilities.gpu.vulkan_video_encode,
+		// What the encoders can carry beyond these profiles.
+		"picture": capabilities.gpu.picture,
 		// Every probed profile, with the reason it is not advertised.
 		"profile_probes": capabilities
 			.gpu

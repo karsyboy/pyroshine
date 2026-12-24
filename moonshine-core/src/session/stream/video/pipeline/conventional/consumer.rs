@@ -7,11 +7,13 @@ use crate::session::capture::frame::{CaptureOrigin, Hdr10Metadata, HdrMetadata};
 use crate::session::stream::video::FrameStats;
 use crate::session::stream::video::diagnostics::PipelineWindow;
 use crate::session::stream::video::pipeline::backend::{Packet, PacketFuture};
+use crate::session::stream::video::pipeline::convert::light::Light;
 use crate::session::stream::video::pipeline::epoch::EpochActivation;
 use crate::session::stream::video::pipeline::error::{apply_failure, encoder_failure};
 use crate::session::stream::video::pipeline::failure::{
 	EncodeFailure, EncodeStage, FailurePolicy, Recovery, SourceAccess,
 };
+use crate::session::stream::video::pipeline::hdr_dynamic::DynamicMetadata;
 use crate::session::stream::video::pipeline::io::{ConsumerOutputs, Continuation};
 use crate::session::stream::video::pipeline::{hdr_sei, padding};
 use crate::session::stream::video::transport::VideoPacketMessage;
@@ -58,6 +60,8 @@ pub(in crate::session::stream::video::pipeline) struct FrameContext {
 	/// Whether HDR SEI metadata should be injected on key frames for this frame
 	/// (true when the encoder's VUI is BT.2020+PQ).
 	pub(super) inject_hdr: bool,
+	/// The samples are HDR, so that dynamic metadata describes them.
+	pub(super) encodes_hdr: bool,
 	/// The first frame submitted after a reference frame invalidation, sent as
 	/// a recovery frame unless it is a key frame.
 	pub(super) recovers_invalidation: bool,
@@ -120,6 +124,7 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 		sequence_number: 0,
 		rtp_clock: RtpClock::new(outputs.telemetry.clock.clone()),
 	});
+	let dynamic_metadata = outputs.context.format.dynamic_hdr.map(DynamicMetadata::new);
 	PacketConsumer {
 		diagnostics: PipelineWindow::new(config.log_stats),
 		latency: LatencySummary::new(config.log_stats),
@@ -137,6 +142,7 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 		sequence_number,
 		rtp_clock,
 		logged_padding: false,
+		dynamic_metadata,
 	}
 	.run(messages)
 	.await
@@ -152,6 +158,8 @@ pub(in crate::session::stream::video::pipeline) struct EncoderLink {
 	pub parity_level: Arc<AtomicU8>,
 	/// Returns bitstream buffers to the encoder.
 	pub packet_buffers: Option<pixelforge::PacketBufferPool>,
+	/// The light of the newest measured picture: this one or one before it.
+	pub light: watch::Receiver<Option<Arc<Light>>>,
 }
 
 struct PacketConsumer {
@@ -170,6 +178,7 @@ struct PacketConsumer {
 	rtp_clock: RtpClock,
 	frame_interval: Duration,
 	logged_padding: bool,
+	dynamic_metadata: Option<DynamicMetadata>,
 	latency: LatencySummary,
 	diagnostics: PipelineWindow,
 }
@@ -456,7 +465,8 @@ impl PacketConsumer {
 		apply_failure(&mut self.failures, failure, None).map_err(|error| error.to_string())
 	}
 
-	/// Drop rate-control padding and add the HDR metadata of a key frame.
+	/// Drop rate-control padding, and add the HDR metadata of a key frame and what the
+	/// screen is told about every picture.
 	fn complete_bitstream(&mut self, packet: &mut Packet, context: &FrameContext) {
 		let codec = self.outputs.context.format.codec;
 		// Rate-control padding only consumes bandwidth (see `padding`).
@@ -475,6 +485,11 @@ impl PacketConsumer {
 		if packet.is_key_frame && context.inject_hdr {
 			let metadata = Hdr10Metadata::for_stream(context.hdr_metadata.as_ref());
 			packet.data = hdr_sei::inject_hdr_metadata(&packet.data, &metadata, codec);
+		}
+		if let Some(dynamic) = self.dynamic_metadata.as_mut().filter(|_| context.encodes_hdr) {
+			let metadata = Hdr10Metadata::for_stream(context.hdr_metadata.as_ref());
+			let light = self.encoder.light.borrow().clone();
+			dynamic.add_to(&mut packet.data, codec, light.as_deref(), &metadata, context.created_at);
 		}
 	}
 

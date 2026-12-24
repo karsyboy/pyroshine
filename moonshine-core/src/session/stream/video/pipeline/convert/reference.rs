@@ -14,6 +14,7 @@
 //! may differ by one code where a value lies on a rounding boundary.
 
 use super::{ChromaSiting, ColorSpace, ConvertFormat};
+use crate::session::capture::frame::FrameColorSpace;
 use crate::session::stream::video::picture_protocol::packed_444_size;
 
 /// Color conversion parameters of one frame.
@@ -170,6 +171,21 @@ pub(crate) fn layer_signal([r, g, b, a]: [f64; 4], color: Color) -> [f64; 4] {
 	let scale = f64::from(color.sdr_white_nits) / 10_000.0;
 	let [r, g, b] = bt709_to_bt2020([r / a, g / a, b / a].map(srgb_to_linear)).map(|c| pq(c * scale) * a);
 	[r, g, b, a]
+}
+
+/// The BT.2020 PQ signal of a captured pixel, for the picture's light.
+/// `white_nits`: the luminance of 1.0, for a source that is not PQ.
+pub(super) fn pq_signal(rgb: [f32; 3], space: FrameColorSpace, white_nits: f32) -> [f64; 3] {
+	let rgb = rgb.map(f64::from);
+	let gamma = |gamma: f64| rgb.map(|c| c.clamp(0.0, 1.0).powf(gamma));
+	let linear = match space {
+		FrameColorSpace::Bt2020Pq => return rgb.map(|c| c.clamp(0.0, 1.0)),
+		FrameColorSpace::ScrgbLinear => rgb,
+		FrameColorSpace::Srgb => rgb.map(srgb_to_linear),
+		FrameColorSpace::Gamma22 => gamma(2.2),
+		FrameColorSpace::Bt1886 => gamma(2.4),
+	};
+	bt709_to_bt2020(linear).map(|c| pq(c * f64::from(white_nits) / 10_000.0).min(1.0))
 }
 
 fn round_clamped(value: f64, bits: u32) -> u16 {

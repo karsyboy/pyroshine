@@ -22,6 +22,7 @@ pub(crate) mod encode_caps;
 mod epoch;
 mod error;
 pub(super) mod failure;
+mod hdr_dynamic;
 mod hdr_sei;
 mod io;
 pub(crate) mod nvenc;

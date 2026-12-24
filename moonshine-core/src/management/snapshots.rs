@@ -11,8 +11,8 @@ use crate::session::stream::audio::{AudioQuality, AudioStreamContext};
 use crate::session::stream::video::EncoderPreference;
 use crate::session::stream::video::EncoderTable;
 use crate::session::stream::video::{
-	ColorPrimaries, ColorRange, EncoderBackend, MatrixCoefficients, NegotiatedVideoFormat, TransferFunction,
-	VideoCodec, VideoStreamConfig,
+	ColorPrimaries, ColorRange, DynamicHdr, EncoderBackend, MatrixCoefficients, NegotiatedVideoFormat,
+	TransferFunction, VideoCodec, VideoStreamConfig,
 };
 use crate::state::StateError;
 use moonshine_management::dto::{
@@ -228,7 +228,11 @@ fn session_details(
 				bit_depth: format.bit_depth.bits(),
 				dynamic_range: match format.transfer {
 					TransferFunction::Srgb => "SDR",
-					TransferFunction::Pq => "HDR10",
+					TransferFunction::Pq => match format.dynamic_hdr {
+						None => "HDR10",
+						Some(DynamicHdr::Hdr10Plus) => "HDR10+",
+						Some(DynamicHdr::DolbyVision) => "Dolby Vision",
+					},
 					TransferFunction::Hlg => "HLG",
 				}
 				.into(),

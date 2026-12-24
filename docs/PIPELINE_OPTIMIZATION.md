@@ -313,6 +313,15 @@ caller-returned `Vec<u8>` packet buffers through a bounded `PacketBufferPool`
 (`Encoder::packet_buffer_pool`) to avoid per-frame `mmap`/page-fault overhead
 on large compressed frames.
 
+A stream with HDR10+ or Dolby Vision data (`[stream.video].dynamic_hdr`) measures each HDR
+capture with one more dispatch (`shaders/light.comp`, `convert/light.rs`): the brightest
+value of each channel and a histogram. It runs on the converter's queue after the encode was
+submitted and the frame handed to its consumer, so it delays neither; the consumer uses the
+newest measurement there is, of this picture or the one before. The encoding thread waits for
+it, and the capture's import and buffer are released only then, so it adds its time to how
+long the game's buffer is held (`light_is_measured_right_on_gpu` prints it for a 4K picture).
+Other streams create no meter and release the capture right after the conversion.
+
 Conventional encoding uses Pixelforge's asynchronous pipeline with two owned
 completion credits spanning submission, readback, packetization, queue residence
 and socket submission. The capture thread issues demand only below that bound;

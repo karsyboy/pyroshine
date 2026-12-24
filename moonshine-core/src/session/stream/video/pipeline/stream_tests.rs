@@ -33,7 +33,8 @@ use crate::session::stream::video::handle::VideoReconfigureCommand;
 use crate::session::stream::video::picture_protocol::packed_444_size;
 use crate::session::stream::video::transport::VideoPacketMessage;
 use crate::session::stream::video::{
-	BitDepth, ChromaFormat, ColorRange, NegotiatedVideoFormat, VideoCodec, VideoStreamConfig, VideoStreamContext, rate,
+	BitDepth, ChromaFormat, ColorRange, DynamicHdr, NegotiatedVideoFormat, VideoCodec, VideoStreamConfig,
+	VideoStreamContext, rate,
 };
 
 /// Longest wait for anything the pipeline does.
@@ -684,7 +685,16 @@ fn packed_444_streams_decode_on_gpu() {
 	let mut failures = Vec::new();
 	let mut checked = 0;
 	// The last is not a multiple of anything, as a window's size can be.
-	for size in [(1920, 1080), (1366, 768), (1365, 767)] {
+	// `MOONSHINE_TEST_E2E_FRAMES="3840x2160"` replaces them.
+	let sizes = match std::env::var("MOONSHINE_TEST_E2E_FRAMES") {
+		Ok(list) => list
+			.split(',')
+			.filter_map(|size| size.split_once('x'))
+			.map(|(width, height)| (width.parse().unwrap(), height.parse().unwrap()))
+			.collect(),
+		Err(_) => vec![(1920, 1080), (1366, 768), (1365, 767)],
+	};
+	for size in sizes {
 		// Fine colored text is what 4:2:0 loses.
 		let bars = gpu::smooth(size);
 		let text = |x: u32, y: u32| match (x % 160 < 40 && y % 90 < 30, (x / 2 + y / 3) % 2) {
@@ -864,4 +874,146 @@ fn packed_444_follows_mode_and_format_changes_on_gpu() {
 		assert_eq!((width, height), large.size, "{encoder:?}: an ordinary stream again");
 	}
 	assert!(failures.is_empty(), "packed 4:4:4 mismatches: {failures:#?}");
+}
+
+/// The first field of a kind of side data, as a number.
+fn side_value(frame: &serde_json::Value, kind: &str, field: &str) -> Option<f64> {
+	let data = frame["side_data_list"]
+		.as_array()?
+		.iter()
+		.find(|data| data["side_data_type"].as_str().is_some_and(|name| name.contains(kind)))?;
+	// A number, or a fraction as text.
+	data[field].as_f64().or_else(|| {
+		let text = data[field].as_str()?;
+		match text.split_once('/') {
+			Some((value, of)) => Some(value.parse::<f64>().ok()? / of.parse::<f64>().ok()?),
+			None => text.parse().ok(),
+		}
+	})
+}
+
+/// What a screen reads out of HDR10+ and Dolby Vision streams: every HDR picture carries
+/// how bright it is. A HDR10+ stream turns SDR for an SDR picture and says nothing about
+/// it; a Dolby Vision stream stays HDR.
+/// `MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core dynamic_hdr_streams -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a GPU with a 10-bit encoder and ffmpeg: MOONSHINE_TEST_GPU=1"]
+fn dynamic_hdr_streams_say_how_bright_pictures_are_on_gpu() {
+	gpu::require();
+	let context = gpu::context();
+	let mut painter = painter();
+	let bars = gpu::smooth(SIZE);
+	// Of 100 and of 600 nits, on a background of 10.
+	let mut lit = |nits: f32| {
+		let [dark, bright] = [10.0, nits].map(super::convert::light::nits_to_pq);
+		let mut picture = paint(&mut painter, SIZE, FrameColorSpace::Bt2020Pq, |x, _| {
+			if x < SIZE.0 / 10 { [bright; 3] } else { [dark; 3] }
+		});
+		picture.metadata = Some(metadata());
+		picture
+	};
+	let (dim, bright) = (lit(100.0), lit(600.0));
+	let desktop = paint(&mut painter, SIZE, FrameColorSpace::Srgb, &bars);
+	let pictures = [&dim, &dim, &bright, &bright, &desktop, &desktop, &dim, &dim];
+	let mut failures = Vec::new();
+	let mut checked = 0;
+	for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+		for kind in [DynamicHdr::Hdr10Plus, DynamicHdr::DolbyVision] {
+			let format = NegotiatedVideoFormat {
+				dynamic_hdr: Some(kind),
+				..NegotiatedVideoFormat::hdr10(codec, ChromaFormat::Yuv420, ColorRange::Limited)
+			};
+			for encoder in encoders(&context, format) {
+				checked += 1;
+				let label = format!("{encoder:?} {codec} {kind:?}");
+				let config = VideoStreamConfig {
+					encoder,
+					..Default::default()
+				};
+				let mut stream = Stream::start(&context, config, stream_context(format, SIZE), false);
+				for picture in pictures {
+					stream.show(picture);
+					assert_eq!(
+						stream.hdr_mode().enabled,
+						picture.space.is_hdr() || kind == DynamicHdr::DolbyVision,
+						"{label}"
+					);
+				}
+				let frames = stream.finish();
+				let data = joined(&frames);
+				save(&label, &data, case(format));
+				let probed = probe(&data, case(format));
+				assert_eq!(probed.len(), frames.len(), "{label}");
+				let mut before = usize::MAX;
+				for (frame, (_, shows)) in probed.iter().zip(&frames) {
+					let picture = pictures[*shows];
+					let label = format!("{label}, picture {shows}");
+					let hdr = picture.space.is_hdr() || kind == DynamicHdr::DolbyVision;
+					let transfer = if hdr { "smpte2084" } else { "iec61966-2-1" };
+					assert_eq!(frame["color_transfer"], transfer, "{label}");
+					if frame["key_frame"] == 1 && hdr {
+						let peak = side_value(frame, "Mastering", "max_luminance");
+						let expected = if picture.metadata.is_some() { 600.0 } else { 1000.0 };
+						assert_eq!(peak, Some(expected), "{label}: static metadata stays");
+					}
+					// The value can be that of the picture before, so only a repeated
+					// picture's is certain.
+					let repeated = before != usize::MAX && std::ptr::eq(pictures[before], picture);
+					before = *shows;
+					let nits = if std::ptr::eq(picture, &bright) { 600.0 } else { 100.0 };
+					match kind {
+						DynamicHdr::Hdr10Plus => {
+							let peak = side_value(frame, "2094-40", "maxscl").or_else(|| {
+								frame["side_data_list"].as_array()?.iter().find_map(|data| {
+									let first = data["maxscl"].as_array()?.first()?.as_str()?;
+									let (value, of) = first.split_once('/')?;
+									Some(value.parse::<f64>().ok()? / of.parse::<f64>().ok()?)
+								})
+							});
+							eprintln!("{label}: HDR10+ peak {peak:?}");
+							if !hdr {
+								assert!(!side_data(frame).iter().any(|name| name.contains("2094-40")), "{label}");
+							} else if repeated {
+								let peak = peak.unwrap_or_default() * 10_000.0;
+								if (peak - nits).abs() > nits * 0.02 {
+									failures.push(format!("{label}: HDR10+ says {peak} nits, not {nits}"));
+								}
+							}
+						},
+						DynamicHdr::DolbyVision => {
+							let names = side_data(frame);
+							eprintln!("{label}: {names:?}");
+							if !names.iter().any(|name| name.contains("Dolby Vision")) {
+								failures.push(format!("{label}: no Dolby Vision data in {names:?}"));
+							}
+						},
+					}
+				}
+				let (width, height, decoded) = gpu::decode(&data, case(format)).unwrap();
+				for (planes, (_, shows)) in decoded.iter().zip(&frames) {
+					gpu::compare_decoded(
+						&format!("{label}, picture {shows}"),
+						&expected(pictures[*shows], format, (width, height)),
+						std::slice::from_ref(planes),
+						(width, height),
+						true,
+						&mut failures,
+					);
+				}
+			}
+		}
+	}
+	assert!(checked > 0, "no 10-bit encoder on this GPU");
+	assert!(failures.is_empty(), "dynamic HDR mismatches: {failures:#?}");
+}
+
+/// The light of a 4K picture, against the CPU, and how long it takes.
+/// `MOONSHINE_TEST_GPU=1 cargo test --release -p moonshine-core light_is_measured -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a GPU: MOONSHINE_TEST_GPU=1"]
+fn light_is_measured_right_on_gpu() {
+	gpu::require();
+	let context = gpu::context();
+	super::convert::light::self_check_light(&context, Default::default()).unwrap();
+	super::convert::light::measure_4k(&context);
 }

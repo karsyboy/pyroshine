@@ -282,6 +282,9 @@ impl VideoStreamContext {
 		if self.format.packed_444 != format.packed_444 {
 			changed.push("packed 4:4:4");
 		}
+		if self.format.dynamic_hdr != format.dynamic_hdr {
+			changed.push("dynamic HDR metadata");
+		}
 		let known_format_change = self.format.codec != format.codec
 			|| self.format.chroma != format.chroma
 			|| self.format.bit_depth != format.bit_depth
@@ -290,7 +293,8 @@ impl VideoStreamContext {
 			|| self.format.transfer != format.transfer
 			|| self.format.matrix != format.matrix
 			|| self.format.range != format.range
-			|| self.format.packed_444 != format.packed_444;
+			|| self.format.packed_444 != format.packed_444
+			|| self.format.dynamic_hdr != format.dynamic_hdr;
 		if self.format != requested.format && !known_format_change {
 			changed.push("other video format property");
 		}

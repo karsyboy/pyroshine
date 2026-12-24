@@ -39,6 +39,7 @@
 mod gpu;
 mod layer_texture;
 mod layout;
+pub(crate) mod light;
 mod output;
 mod pipeline;
 pub(crate) mod reference;

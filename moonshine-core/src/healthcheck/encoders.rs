@@ -407,11 +407,12 @@ pub(super) fn check_color_conversion(
 
 /// Find what the encoders can carry beyond the stock formats. Each of these has
 /// a color conversion of its own, checked like the ones every stream needs, but a
-/// failure only keeps the format itself from clients.
+/// failure only keeps the format itself from clients. `hdr`: the pictures can be HDR.
 pub(super) fn check_picture_modes(
 	report: &mut HealthReport,
 	context: Option<&VideoContext>,
 	mode: ConversionQueueMode,
+	hdr: bool,
 ) {
 	let Some(context) = context else {
 		return;
@@ -440,7 +441,7 @@ pub(super) fn check_picture_modes(
 				)
 			})
 	};
-	let hlg = ten_bit("HLG", convert::ColorSpace::TO_HLG) && vulkan_signals_hlg(report, context);
+	let hlg = hdr && ten_bit("HLG", convert::ColorSpace::TO_HLG) && vulkan_signals_hlg(report, context);
 	let sdr_in_hdr = ten_bit("SDR in an HDR stream", convert::ColorSpace::SDR_TO_PQ);
 	let packed_444 = report
 		.gpu
@@ -473,7 +474,20 @@ pub(super) fn check_picture_modes(
 				.then_some(PackedProfile { bit, limit })
 		})
 		.collect();
-	report.gpu.picture = PictureModes { hlg, packed_444 };
+	let measures_light = hdr
+		&& convert::light::self_check_light(context, mode)
+			.inspect_err(|error| tracing::warn!(error, "HDR10+ and Dolby Vision are not offered to clients"))
+			.is_ok();
+	let dolby_vision = [CODEC_HEVC_MAIN10, CODEC_AV1_MAIN10]
+		.into_iter()
+		.filter(|bit| hdr && sdr_in_hdr && report.supported_codecs & bit != 0)
+		.collect();
+	report.gpu.picture = PictureModes {
+		hlg,
+		packed_444,
+		measures_light,
+		dolby_vision,
+	};
 }
 
 /// The largest picture a backend codes with a probed profile, where it says.

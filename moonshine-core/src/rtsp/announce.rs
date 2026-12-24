@@ -13,7 +13,9 @@ use crate::session::stream::encryption::EncryptionMode;
 use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::VideoStreamContext;
-use crate::session::stream::video::picture_protocol::{HDR_FORMAT_ATTRIBUTE, PACKED_444_ATTRIBUTE, with_packed_444};
+use crate::session::stream::video::picture_protocol::{
+	HDR_FORMAT_ATTRIBUTE, PACKED_444_ATTRIBUTE, PACKED_HDR10_PLUS_ATTRIBUTE, with_packed_444,
+};
 use crate::session::stream::video::pyrowave_protocol::{
 	BITSTREAM_ID, CLIENT_WIRELESS_ATTRIBUTE, LINK_MBPS_ATTRIBUTE, PyroWaveDialect, record_client_follows_hdr_mode,
 };
@@ -326,6 +328,11 @@ impl RtspServer {
 				.map_err(|_| Refusal::packed_444("the request for packed 4:4:4 is malformed"))?,
 		)
 		.map_err(Refusal::packed_444)?;
+		let format = picture.with_hdr10_plus(
+			format,
+			grant.options().no_hdr10_plus,
+			get_optional_sdp_attribute(sdp, PACKED_HDR10_PLUS_ATTRIBUTE) == Some(1u8),
+		);
 
 		tracing::info!(
 			codec = %format.codec,
@@ -336,6 +343,7 @@ impl RtspServer {
 			matrix = ?format.matrix,
 			range = ?format.range,
 			hdr = format.hdr,
+			dynamic_hdr = ?format.dynamic_hdr,
 			width = output.width,
 			height = output.height,
 			fps = output.fps,

@@ -31,7 +31,7 @@ mod tests;
 pub use self::config::{VideoStreamConfig, video_bitrate_within};
 pub use self::context::VideoStreamContext;
 pub use self::format::{
-	BitDepth, ChromaFormat, ColorPrimaries, ColorRange, MatrixCoefficients, NegotiatedVideoFormat,
+	BitDepth, ChromaFormat, ColorPrimaries, ColorRange, DynamicHdr, MatrixCoefficients, NegotiatedVideoFormat,
 	PYROWAVE_BITSTREAM_FORMAT, TransferFunction, VideoChromaSampling, VideoCodec, VideoDynamicRange, VideoFormat,
 };
 pub(crate) use self::handle::VideoStreamHandle;

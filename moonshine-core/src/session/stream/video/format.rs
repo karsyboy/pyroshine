@@ -161,6 +161,16 @@ impl TryFrom<u32> for VideoDynamicRange {
 	}
 }
 
+/// What an HDR10 stream tells the client's screen about each picture. The picture itself
+/// stays HDR10.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DynamicHdr {
+	/// SMPTE ST 2094-40.
+	Hdr10Plus,
+	/// Profile 8.1 in HEVC and 10.1 in AV1, both in limited range.
+	DolbyVision,
+}
+
 /// The complete, immutable format selected for a stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NegotiatedVideoFormat {
@@ -175,6 +185,8 @@ pub struct NegotiatedVideoFormat {
 	/// The 4:2:0 stream carries a 4:4:4 picture as its samples
 	/// (`picture_protocol::packed_444_size`).
 	pub packed_444: bool,
+	/// Measured and sent with every HDR picture; `None` measures nothing.
+	pub dynamic_hdr: Option<DynamicHdr>,
 }
 
 impl NegotiatedVideoFormat {
@@ -189,6 +201,7 @@ impl NegotiatedVideoFormat {
 			range,
 			hdr: false,
 			packed_444: false,
+			dynamic_hdr: None,
 		}
 	}
 
@@ -203,6 +216,7 @@ impl NegotiatedVideoFormat {
 			range,
 			hdr: true,
 			packed_444: false,
+			dynamic_hdr: None,
 		}
 	}
 
@@ -223,9 +237,10 @@ impl NegotiatedVideoFormat {
 	}
 
 	/// Whether SDR pictures of an HDR stream become HDR too. A packed stream does
-	/// not say what its samples are, so they cannot change with the picture.
+	/// not say what its samples are, so they cannot change with the picture, and a
+	/// Dolby Vision decoder needs its data with every one.
 	pub const fn stays_hdr(self) -> bool {
-		self.hdr && self.packed_444
+		self.hdr && (self.packed_444 || matches!(self.dynamic_hdr, Some(DynamicHdr::DolbyVision)))
 	}
 
 	/// The chroma that the client shows.
@@ -260,6 +275,16 @@ impl NegotiatedVideoFormat {
 				|| self.transfer == TransferFunction::Hlg)
 		{
 			return Err("packed 4:4:4 needs a 4:2:0 HEVC or AV1 stream, SDR or PQ");
+		}
+		if self.dynamic_hdr.is_some()
+			&& (self.transfer != TransferFunction::Pq || !matches!(self.codec, VideoCodec::Hevc | VideoCodec::Av1))
+		{
+			return Err("HDR10+ and Dolby Vision need an HDR10 stream in HEVC or AV1");
+		}
+		if self.dynamic_hdr == Some(DynamicHdr::DolbyVision)
+			&& (self.chroma != ChromaFormat::Yuv420 || self.range != ColorRange::Limited || self.packed_444)
+		{
+			return Err("Dolby Vision needs a 4:2:0 stream in limited range");
 		}
 		Ok(())
 	}
@@ -350,6 +375,36 @@ mod tests {
 			NegotiatedVideoFormat::hlg(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Full),
 		] {
 			assert!(packed(refused).validate().is_err(), "{refused:?}");
+		}
+	}
+
+	#[test]
+	fn dynamic_metadata_belongs_to_hdr10() {
+		let with = |kind, format| NegotiatedVideoFormat {
+			dynamic_hdr: Some(kind),
+			..format
+		};
+		let hdr10 = |codec, range| NegotiatedVideoFormat::hdr10(codec, ChromaFormat::Yuv420, range);
+		for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+			let plus = with(DynamicHdr::Hdr10Plus, hdr10(codec, ColorRange::Full));
+			let vision = with(DynamicHdr::DolbyVision, hdr10(codec, ColorRange::Limited));
+			assert_eq!((plus.validate(), plus.stays_hdr()), (Ok(()), false));
+			assert_eq!((vision.validate(), vision.stays_hdr()), (Ok(()), true));
+		}
+		let limited = ColorRange::Limited;
+		for refused in [
+			with(DynamicHdr::DolbyVision, hdr10(VideoCodec::Hevc, ColorRange::Full)),
+			with(DynamicHdr::Hdr10Plus, hdr10(VideoCodec::PyroWave, limited)),
+			with(
+				DynamicHdr::Hdr10Plus,
+				NegotiatedVideoFormat::hlg(VideoCodec::Hevc, ChromaFormat::Yuv420, limited),
+			),
+			with(
+				DynamicHdr::Hdr10Plus,
+				NegotiatedVideoFormat::sdr(VideoCodec::Hevc, ChromaFormat::Yuv420, BitDepth::Ten, limited),
+			),
+		] {
+			assert!(refused.validate().is_err(), "{refused:?}");
 		}
 	}
 

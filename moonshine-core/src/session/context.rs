@@ -85,6 +85,8 @@ pub struct ClientOptions {
 	/// It confirms the frames marked for it, so that the encoder can fall back on
 	/// one of them after a loss (`rlLtrAck`).
 	pub acknowledges_frames: bool,
+	/// It wants no HDR10+ (`rlHdrDynamic=0`), whatever the host's setting says.
+	pub no_hdr10_plus: bool,
 	/// How bright its HDR display is, when it knows.
 	pub(crate) display_luminance: Option<DisplayLuminance>,
 	/// How it wants to listen: as its launch says, or else as it last switched

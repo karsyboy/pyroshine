@@ -69,7 +69,7 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | `desktop/` | Desktop Mode: the separately supervised output/audio guard (`guard.rs`, `guard/`), KDE/GNOME adapters (`native/`), lifecycle RPC, recovery and reconnect grace |
 | `session/stream/audio/` | Embedded PulseAudio-compatible server, Opus, audio FEC/encryption, UDP, client microphone |
 | `session/stream/control/` | ENet control protocol, peer authorization, clipboard sync, PC commands, input routing (`input/`), connected controllers (`input/gamepads.rs`), uhid virtual pads (`input/virtual_pad/`), feedback, clients that change their address (`roaming.rs`) |
-| `session/stream/video/` | Formats, negotiated context, stream handle, diagnostics; PyroWave C API (`pyrowave.rs`, `pyrowave/`) and negotiation (`pyrowave_protocol.rs`) |
+| `session/stream/video/` | Formats, negotiated context, stream handle, diagnostics; PyroWave C API (`pyrowave.rs`, `pyrowave/`) and negotiation (`pyrowave_protocol.rs`); HLG, Dolby Vision and packed 4:4:4 negotiation (`picture_protocol.rs`) |
 | `session/stream/video/adaptation.rs`, `adaptation/` | Bitrate that follows the network: arrival reports, delay estimate, controller and its simulated network |
 | `session/stream/video/transport/` | Packetization, FEC, GSO, pacing, link budget and the packet sender |
 | `session/stream/video/pipeline/` | Encoder epochs (`conventional.rs`, `pyrowave.rs`) and their packet consumers, frame credits, loss recovery, DMA-BUF import, compute conversion, conventional encoders behind `backend.rs` (Pixelforge/Vulkan Video, `vaapi/`, `nvenc/` with generated `sys.rs` bindings), HDR metadata, padding removal, failure classification |

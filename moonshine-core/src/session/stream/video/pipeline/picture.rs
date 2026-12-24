@@ -13,6 +13,11 @@ pub struct PictureModes {
 	pub hlg: bool,
 	/// The profiles whose 4:2:0 stream can hold a packed 4:4:4 picture.
 	pub packed_444: Vec<PackedProfile>,
+	/// The light of a picture is measured right, for HDR10+ and Dolby Vision.
+	pub measures_light: bool,
+	/// The 10-bit profiles (`healthcheck::CODEC_*` bits) that can be Dolby Vision: SDR
+	/// pictures become HDR there, so that conversion passed too.
+	pub dolby_vision: Vec<u32>,
 }
 
 impl PictureModes {

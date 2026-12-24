@@ -255,10 +255,11 @@ unverified profile is.
 ### HLG
 
 `HdrFormats` in `/serverinfo` and `a=x-rl-video.hdrFormats` in DESCRIBE list the HDR
-formats as bits: `1` PQ, which is HDR10, and `2` HLG. Both are sent only when there is
-more than PQ, and only for Game Mode with HDR on. A client adds
-`x-rl-video[0].hdrFormat:2` to an ANNOUNCE with `dynamicRangeMode=1` to get HLG; without
-it, or with `1`, the stream is HDR10. A value that is not offered streams HDR10 too.
+formats as bits: `1` PQ, which is HDR10, `2` HLG, and those of
+[Dolby Vision](#brightness-of-each-picture). Both are sent only when there is more than
+PQ, and only for Game Mode with HDR on. A client adds `x-rl-video[0].hdrFormat:2` to an
+ANNOUNCE with `dynamicRangeMode=1` to get HLG; without it, or with `1`, the stream is
+HDR10. A value that is not offered streams HDR10 too.
 
 HDR pictures are then converted for BT.2100's nominal display of 1000 nits with a system
 gamma of 1.2; brighter light clips. The SDR reference white is 75% of the signal. The
@@ -267,6 +268,29 @@ with HDR mode off, as in an HDR10 stream.
 
 PyroWave has no HLG: its scaler and sequence header know sRGB and PQ only, so the flag for
 it (`0x80`) is never set.
+
+### Brightness of each picture
+
+With `[stream.video].dynamic_hdr`, off by default, the host measures each HDR picture of a
+Game Mode stream and sends how bright it is, for screens that adapt to that. The picture
+stays HDR10.
+
+- **HDR10+** (SMPTE ST 2094-40) goes with every HDR picture of an HEVC or AV1 stream, to any
+  client; a decoder that does not know it skips it. `<HdrDynamicControl>1` in `/serverinfo`
+  tells that a client can send `rlHdrDynamic=0` on `/launch` or `/resume` to get none. In a
+  packed 4:4:4 stream, only a client that sends `x-rl-video[0].packed444Hdr10Plus:1` gets it,
+  offered by `a=x-rl-video.packed444Hdr10Plus:1` in DESCRIBE.
+- **Dolby Vision** is offered in the HDR formats [above](#hlg), as `4` for profile 8.1 (HEVC)
+  and `16` for profile 10.1 (AV1), and picked with `x-rl-video[0].hdrFormat`. Such a stream
+  is always in limited range and never 4:4:4. Every frame carries its data.
+
+The values come from the picture itself or the one before it, as measuring must not hold
+up the frame. They follow a scene smoothly and start again when the scene changes, and the
+peak rises at once. The first frame has no HDR10+; Dolby Vision starts from the mastering
+display's.
+
+SDR pictures turn an HDR10+ stream to SDR, as they do an HDR10 stream. A Dolby Vision
+stream stays HDR, as its decoder needs the data in every frame: SDR white is at 203 nits.
 
 ## Full color without a 4:4:4 decoder
 
@@ -404,6 +428,7 @@ them as follows:
 | `<KeyboardLayoutVersion>1` in `/serverinfo`, `a=x-rl-control:0x553e` in DESCRIBE (Game Mode; both only with `[compositor.keyboard].layout = "client"`) | Nightjar tells the [layout of its keyboard](#keyboard-layout) |
 | `<HdrFormats>` in `/serverinfo`, `a=x-rl-video.hdrFormats` in DESCRIBE | Nightjar picks an [HDR format](#hlg) for its display |
 | `a=x-rl-video.packed444Version:1` and `a=x-rl-video.packed444Modes` in DESCRIBE | Nightjar's Sharp color gets [full color without a 4:4:4 decoder](#full-color-without-a-444-decoder) |
+| `<HdrDynamicControl>1` in `/serverinfo` | Nightjar can ask for a stream [without HDR10+](#brightness-of-each-picture) |
 | `<PenBarrelRollVersion>1` in `/serverinfo`, `a=x-ss-general.penBarrelRoll:1` in DESCRIBE (Game Mode) | Pen packets may carry the pen's rotation about its own axis (input packet `0x5500000B`) |
 | `<HostPlatform>linux` in `/serverinfo` | Nightjar names keys as Linux does and offers its Linux shortcuts |
 | `<ControllerPreparation>1` in `/serverinfo` | Nightjar lists its controllers in a launch (`rlControllers`), whose pads are [made before the application starts](#controllers-at-the-launch) |

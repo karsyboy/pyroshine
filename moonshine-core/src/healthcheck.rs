@@ -85,7 +85,7 @@ pub(crate) fn probe_desktop_video(
 		.to_string();
 	check_codecs(&mut report, Some(context), preference);
 	check_color_conversion(&mut report, Some(context), queue);
-	check_picture_modes(&mut report, Some(context), queue);
+	check_picture_modes(&mut report, Some(context), queue, false);
 	report.dma_buf_supported = check_dmabuf(&mut report, Some(context));
 	if !report.dma_buf_supported || report.supported_codecs == 0 {
 		return Err(report
@@ -124,7 +124,7 @@ fn run_gpu_checks(
 	let vk_context = check_vulkan(report, render_node_open.as_ref().filter(|_| egl_result.is_some()));
 	check_codecs(report, vk_context.as_ref(), preference);
 	check_color_conversion(report, vk_context.as_ref(), conversion_queue);
-	check_picture_modes(report, vk_context.as_ref(), conversion_queue);
+	check_picture_modes(report, vk_context.as_ref(), conversion_queue, true);
 	report.dma_buf_supported = check_dmabuf(report, vk_context.as_ref());
 
 	if let Some(ref ctx) = vk_context {

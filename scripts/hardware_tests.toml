@@ -347,8 +347,18 @@ requires = ["render-node", "nvenc", "ffmpeg"]
 env = { MOONSHINE_TEST_GPU = "1" }
 
 [[test]]
+name = "session::stream::video::pipeline::stream_tests::dynamic_hdr_streams_say_how_bright_pictures_are_on_gpu"
+requires = ["render-node", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
 name = "session::stream::video::pipeline::stream_tests::hlg_streams_decode_on_gpu"
 requires = ["render-node", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::stream_tests::light_is_measured_right_on_gpu"
+requires = ["render-node"]
 env = { MOONSHINE_TEST_GPU = "1" }
 
 [[test]]
