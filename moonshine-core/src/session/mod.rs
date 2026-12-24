@@ -2,6 +2,7 @@ use tokio::sync::watch;
 
 use crate::session::stream::video::FrameStats;
 
+pub(crate) mod accessibility;
 pub mod application;
 mod application_environment;
 pub mod authorization;

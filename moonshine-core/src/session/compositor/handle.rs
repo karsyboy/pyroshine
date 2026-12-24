@@ -1,6 +1,7 @@
 //! Starts the compositor thread and reconfigures the running compositor.
 
 use crate::session::SessionContext;
+use crate::session::capture::text_field::TextField;
 use crate::session::error::StreamError;
 use async_shutdown::ShutdownManager;
 use std::sync::mpsc;
@@ -59,6 +60,7 @@ pub(super) struct CompositorOutputs {
 	pub(super) ready_tx: mpsc::SyncSender<CompositorReady>,
 	pub(super) cursor_tx: tokio::sync::watch::Sender<Option<CursorView>>,
 	pub(super) copied_tx: tokio::sync::watch::Sender<Copied>,
+	pub(super) text_field_tx: tokio::sync::watch::Sender<Option<TextField>>,
 	pub(super) foreground_tx: tokio::sync::watch::Sender<Option<crate::session::status::ForegroundApplication>>,
 }
 
@@ -70,6 +72,7 @@ pub(crate) struct Compositor {
 	frame_tx: CaptureSender,
 	cursor_tx: tokio::sync::watch::Sender<Option<CursorView>>,
 	copied_tx: tokio::sync::watch::Sender<Copied>,
+	text_field_tx: tokio::sync::watch::Sender<Option<TextField>>,
 	foreground_tx: tokio::sync::watch::Sender<Option<crate::session::status::ForegroundApplication>>,
 	requests: CompositorRequests,
 	reconfigure_tx: calloop::channel::Sender<CompositorReconfigure>,
@@ -128,6 +131,7 @@ impl Compositor {
 		let (cursor_tx, view) = tokio::sync::watch::channel(None);
 		let (clipboard_tx, clipboard) = calloop::channel::channel();
 		let (copied_tx, copied) = tokio::sync::watch::channel(Copied::default());
+		let (text_field_tx, text_field) = tokio::sync::watch::channel(None);
 		let (reconfigure_tx, reconfigure_rx) = calloop::channel::channel();
 
 		(
@@ -138,6 +142,7 @@ impl Compositor {
 				frame_tx,
 				cursor_tx,
 				copied_tx,
+				text_field_tx,
 				foreground_tx,
 				requests: CompositorRequests {
 					input: input_rx,
@@ -157,6 +162,7 @@ impl Compositor {
 					requests: clipboard_tx,
 					copied,
 				}),
+				text_field: Some(text_field),
 			},
 		)
 	}
@@ -171,6 +177,7 @@ impl Compositor {
 			frame_tx,
 			cursor_tx,
 			copied_tx,
+			text_field_tx,
 			foreground_tx,
 			requests,
 			reconfigure_tx,
@@ -204,6 +211,7 @@ impl Compositor {
 					ready_tx,
 					cursor_tx,
 					copied_tx,
+					text_field_tx,
 					foreground_tx,
 				};
 				run_compositor(config, context, outputs, requests, thread_scaling_fit, thread_stop)

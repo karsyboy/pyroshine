@@ -667,6 +667,7 @@ mod enet {
 					phase_lock: Some(phase_lock_tx),
 					cursor: Some(CursorEndpoint { separate, view }),
 					pause_after_disconnect,
+					text_field: None,
 					clipboard: None,
 				},
 			}

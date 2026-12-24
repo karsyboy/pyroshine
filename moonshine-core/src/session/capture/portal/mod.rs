@@ -118,6 +118,7 @@ impl PortalCapture {
 				phase_lock: None,
 				cursor: None,
 				clipboard: None,
+				text_field: None,
 			},
 		)
 	}

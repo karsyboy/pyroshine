@@ -44,9 +44,11 @@ impl SeatHandler for MoonshineCompositor {
 
 	fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&KeyboardFocusTarget>) {
 		// Only the focused application is told what is on the clipboard.
-		let client = focused
+		let surface = focused
 			.and_then(|focused| focused.wl_surface())
-			.and_then(|surface| surface.client());
+			.map(|surface| surface.into_owned());
+		let client = surface.as_ref().and_then(|surface| surface.client());
+		self.text_input.focus(surface);
 		set_data_device_focus(&self.display_handle, seat, client);
 		let window_id = focused.map(|f| f.window().x11_surface().map(|x| x.window_id()));
 		tracing::debug!(target: "focus", window_id = ?window_id, "Keyboard focus changed");

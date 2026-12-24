@@ -181,6 +181,8 @@ pub(crate) struct MoonshineCompositor {
 	pub pending_text: String,
 	/// Steam's on-screen keyboard text (gamescope input-method protocol).
 	pub input_method: super::input_method::InputMethodState,
+	/// The text field of the focused native Wayland application.
+	pub text_input: super::text_input::TextInputState,
 	pub cursor_position: Point<f64, Logical>,
 	pub cursor: CursorState,
 	/// The pointer for a client that draws it itself.
@@ -435,6 +437,7 @@ impl MoonshineCompositor {
 			pen,
 			pending_text: String::new(),
 			input_method: super::input_method::InputMethodState::new(&display_handle),
+			text_input: super::text_input::TextInputState::new(&display_handle, outputs.text_field_tx),
 			cursor_position,
 			cursor: Default::default(),
 			client_cursor: ClientCursor::new(outputs.cursor_tx),

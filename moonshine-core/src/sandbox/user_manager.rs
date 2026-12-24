@@ -56,6 +56,12 @@ const MASKED_UNITS: &[&str] = &[
 	"pulseaudio.service",
 ];
 
+/// The accessibility service, with its settings in memory. It writes "accessibility is on" to the
+/// user's settings when a program listens ([`crate::session::accessibility`] does), and those are
+/// the desktop's too.
+const ACCESSIBILITY_UNIT: &str = "at-spi-dbus-bus.service.d";
+const ACCESSIBILITY_SETTINGS: &str = "[Service]\nEnvironment=GSETTINGS_BACKEND=memory\n";
+
 /// The bus must not start the desktop's notification service. KDE Plasma's only waits until a Plasma
 /// desktop shows the notifications, so an application that sends one would wait for minutes. With
 /// this file, which comes before the system's, it gets an error at once. A desktop in the sandbox
@@ -392,6 +398,9 @@ fn write_units(runtime_dir: &Path) -> std::io::Result<()> {
 	for unit in MASKED_UNITS {
 		std::os::unix::fs::symlink("/dev/null", control.join(unit))?;
 	}
+	let accessibility = control.join(ACCESSIBILITY_UNIT);
+	std::fs::create_dir_all(&accessibility)?;
+	std::fs::write(accessibility.join("pyroshine.conf"), ACCESSIBILITY_SETTINGS)?;
 	write_bus_services(runtime_dir)
 }
 

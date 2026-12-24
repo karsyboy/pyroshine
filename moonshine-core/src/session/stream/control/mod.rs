@@ -17,6 +17,7 @@ use crate::session::capture::cursor::CursorEndpoint;
 use crate::session::capture::frame::HdrModeState;
 use crate::session::capture::input::CaptureInputEvent;
 use crate::session::capture::phase_lock::PhaseLockUpdate;
+use crate::session::capture::text_field::TextField;
 use crate::session::error::StreamSetupError;
 use crate::session::lifecycle::WorkerGuard;
 use crate::session::live_mode::NewestRequest;
@@ -46,6 +47,7 @@ pub(crate) mod pause;
 mod presence;
 mod protocol;
 pub(crate) mod roaming;
+pub(crate) mod text_field;
 
 pub(in crate::session::stream) use self::cipher::ControlCipher;
 use self::connection::{ClientMedia, run_control_loop};
@@ -106,6 +108,7 @@ pub(crate) struct ClientControls {
 	/// Pause the application this long after its client left.
 	pub pause_after_disconnect: Option<Duration>,
 	pub clipboard: Option<Clipboard>,
+	pub text_field: Option<watch::Receiver<Option<TextField>>>,
 }
 
 pub(crate) struct ControlStream {
@@ -185,6 +188,11 @@ impl ControlStream {
 			pause_after_disconnect: self.controls.pause_after_disconnect,
 			commands: pc_commands::PcCommands::new(self.commands),
 			clipboard: self.controls.clipboard.map(clipboard::ClipboardSync::new),
+			text_field: self.controls.text_field.map(|field| {
+				let init = crate::sandbox::init_pid(crate::session::application_unit_name());
+				let root = init.map(|pid| std::path::PathBuf::from(format!("/proc/{pid}/root")));
+				text_field::TextFieldNotices::new(field, root)
+			}),
 		};
 		tokio::spawn(async move {
 			let _worker = worker;

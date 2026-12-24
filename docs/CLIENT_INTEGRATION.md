@@ -75,6 +75,16 @@ that was lost still raises it at once, as described in
 [FEC policy](PYROWAVE.md#fec-policy). Nightjar sends the reports to every host that lists the
 message; without `auto` they change nothing.
 
+## Text fields
+
+`TextInputVersion` 1 in `/serverinfo` and control message `0x553b` in DESCRIBE, in Game Mode. A client that asks
+is told when a text field takes the keyboard focus, and when none has it any more, so it can open its own
+keyboard with the right layout. The client then types as always.
+
+Native Wayland applications say so through `zwp_text_input_v3`, GTK and Qt applications on X11 through the
+accessibility bus of their sandbox, which is watched only while a client asks. Games and Windows applications
+say nothing, and neither does an application whose sandbox has no session bus of its own.
+
 ## Network test and jumbo packets
 
 A paired client can test the way to it with UDP packets while no session runs: `GET /pyrowave-udp-probe`

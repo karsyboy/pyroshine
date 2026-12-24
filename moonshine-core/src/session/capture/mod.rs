@@ -39,6 +39,7 @@ pub(crate) mod frame;
 pub(crate) mod input;
 pub(crate) mod phase_lock;
 pub(crate) mod portal;
+pub(crate) mod text_field;
 
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -179,6 +180,9 @@ pub(crate) struct CaptureEndpoints {
 	pub cursor: Option<cursor::CursorEndpoint>,
 	/// `None` for a backend whose clipboard is not the session's (Desktop Mode).
 	pub clipboard: Option<clipboard::Clipboard>,
+	/// The text field with the keyboard focus; `None` for a backend that does not
+	/// know it (Desktop Mode).
+	pub text_field: Option<tokio::sync::watch::Receiver<Option<text_field::TextField>>>,
 }
 
 /// Configuration of every backend; the session's backend uses its part.

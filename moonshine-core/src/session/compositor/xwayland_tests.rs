@@ -2486,3 +2486,155 @@ fn a_client_that_draws_the_pointer_follows_the_application() {
 	drop(conn);
 	shut_down(stop);
 }
+
+/// A native Wayland application says which text field has the focus, and what it is for.
+#[test]
+#[ignore = "needs a GPU render node and Xwayland"]
+fn a_focused_text_field_is_known() {
+	use crate::session::capture::text_field::{TextField, TextPurpose};
+	use std::os::fd::AsFd;
+	use wayland_client::protocol::{wl_buffer, wl_compositor, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface};
+	use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
+	use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
+		self, ContentHint, ContentPurpose, ZwpTextInputV3,
+	};
+	use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+	#[derive(Default)]
+	struct Client {
+		globals: Vec<(u32, String)>,
+		configured: Option<u32>,
+		entered: usize,
+		left: usize,
+	}
+	impl wayland_client::Dispatch<wl_registry::WlRegistry, ()> for Client {
+		fn event(
+			state: &mut Self,
+			_: &wl_registry::WlRegistry,
+			event: wl_registry::Event,
+			_: &(),
+			_: &wayland_client::Connection,
+			_: &wayland_client::QueueHandle<Self>,
+		) {
+			if let wl_registry::Event::Global { name, interface, .. } = event {
+				state.globals.push((name, interface));
+			}
+		}
+	}
+	impl wayland_client::Dispatch<xdg_surface::XdgSurface, ()> for Client {
+		fn event(
+			state: &mut Self,
+			_: &xdg_surface::XdgSurface,
+			event: xdg_surface::Event,
+			_: &(),
+			_: &wayland_client::Connection,
+			_: &wayland_client::QueueHandle<Self>,
+		) {
+			if let xdg_surface::Event::Configure { serial } = event {
+				state.configured = Some(serial);
+			}
+		}
+	}
+	impl wayland_client::Dispatch<ZwpTextInputV3, ()> for Client {
+		fn event(
+			state: &mut Self,
+			_: &ZwpTextInputV3,
+			event: zwp_text_input_v3::Event,
+			_: &(),
+			_: &wayland_client::Connection,
+			_: &wayland_client::QueueHandle<Self>,
+		) {
+			match event {
+				zwp_text_input_v3::Event::Enter { .. } => state.entered += 1,
+				zwp_text_input_v3::Event::Leave { .. } => state.left += 1,
+				_ => {},
+			}
+		}
+	}
+	wayland_client::delegate_noop!(Client: ignore wl_compositor::WlCompositor);
+	wayland_client::delegate_noop!(Client: ignore wl_surface::WlSurface);
+	wayland_client::delegate_noop!(Client: ignore wl_seat::WlSeat);
+	wayland_client::delegate_noop!(Client: ignore wl_shm::WlShm);
+	wayland_client::delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
+	wayland_client::delegate_noop!(Client: ignore wl_buffer::WlBuffer);
+	wayland_client::delegate_noop!(Client: ignore xdg_wm_base::XdgWmBase);
+	wayland_client::delegate_noop!(Client: ignore xdg_toplevel::XdgToplevel);
+	wayland_client::delegate_noop!(Client: ignore ZwpTextInputManagerV3);
+
+	let (stop, handles, launched) = launch();
+	let field = handles.text_field.clone().expect("Game Mode knows text fields");
+	let is = |expected: Option<TextField>| wait_until(|| *field.borrow() == expected);
+	let socket = std::path::Path::new(&std::env::var("XDG_RUNTIME_DIR").unwrap())
+		.join(&launched.ready().display.wayland_display);
+	let wayland =
+		wayland_client::Connection::from_socket(std::os::unix::net::UnixStream::connect(&socket).unwrap()).unwrap();
+	let mut queue = wayland.new_event_queue();
+	let qh = queue.handle();
+	let registry = wayland.display().get_registry(&qh, ());
+	let mut client = Client::default();
+	queue.roundtrip(&mut client).unwrap();
+	let name = |interface: &str| client.globals.iter().find(|(_, i)| i == interface).expect(interface).0;
+	let compositor: wl_compositor::WlCompositor = registry.bind(name("wl_compositor"), 4, &qh, ());
+	let shm: wl_shm::WlShm = registry.bind(name("wl_shm"), 1, &qh, ());
+	let seat: wl_seat::WlSeat = registry.bind(name("wl_seat"), 5, &qh, ());
+	let wm_base: xdg_wm_base::XdgWmBase = registry.bind(name("xdg_wm_base"), 1, &qh, ());
+	let manager: ZwpTextInputManagerV3 = registry.bind(name("zwp_text_input_manager_v3"), 1, &qh, ());
+	let input = manager.get_text_input(&seat, &qh, ());
+
+	let surface = compositor.create_surface(&qh, ());
+	let xdg = wm_base.get_xdg_surface(&surface, &qh, ());
+	let _toplevel = xdg.get_toplevel(&qh, ());
+	surface.commit();
+	queue.roundtrip(&mut client).unwrap();
+	xdg.ack_configure(client.configured.expect("a configure"));
+	let file = tempfile::tempfile().unwrap();
+	file.set_len(64 * 64 * 4).unwrap();
+	let pool = shm.create_pool(file.as_fd(), 64 * 64 * 4, &qh, ());
+	let buffer = pool.create_buffer(0, 64, 64, 64 * 4, wl_shm::Format::Argb8888, &qh, ());
+	surface.attach(Some(&buffer), 0, 0);
+	surface.damage(0, 0, 64, 64);
+	surface.commit();
+	assert!(wait_until(|| {
+		queue.roundtrip(&mut client).unwrap();
+		client.entered == 1
+	}));
+	assert!(is(None), "no field yet");
+
+	let mut show = |hint, purpose| {
+		input.enable();
+		input.set_content_type(hint, purpose);
+		queue.roundtrip(&mut client).unwrap();
+	};
+	show(ContentHint::Multiline, ContentPurpose::Normal);
+	std::thread::sleep(std::time::Duration::from_millis(50));
+	assert_eq!(*field.borrow(), None, "not committed");
+	input.commit();
+	show(ContentHint::Multiline, ContentPurpose::Normal);
+	assert!(is(Some(TextField {
+		multiline: true,
+		..Default::default()
+	})));
+	show(ContentHint::None, ContentPurpose::Password);
+	input.commit();
+	wayland.flush().unwrap();
+	assert!(is(Some(TextField {
+		purpose: TextPurpose::Password,
+		sensitive: true,
+		..Default::default()
+	})));
+	input.disable();
+	input.commit();
+	wayland.flush().unwrap();
+	assert!(is(None));
+
+	// A field whose application goes away is gone with it.
+	input.enable();
+	input.commit();
+	wayland.flush().unwrap();
+	assert!(is(Some(TextField::default())));
+	drop(queue);
+	drop(wayland);
+	assert!(is(None));
+	assert_eq!(client.left, 0);
+	shut_down(stop);
+}

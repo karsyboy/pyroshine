@@ -16,7 +16,7 @@ use crate::session::stream::cipher;
 use crate::session::stream::control::input::gamepad::ControllerIdentity;
 use crate::session::stream::control::input::touch::BARREL_ROLL_VERSION;
 use crate::session::stream::control::{
-	clipboard, cursor, keyboard_layout, launch_curtain, network, overlay, pause, roaming,
+	clipboard, cursor, keyboard_layout, launch_curtain, network, overlay, pause, roaming, text_field,
 };
 use crate::session::stream::video::adaptation::arrivals;
 use crate::session::stream::video::pipeline_rates;
@@ -74,6 +74,7 @@ pub(crate) fn control_messages(offers: SessionOffers) -> Vec<u16> {
 		messages.push(cursor::REQUEST);
 		messages.push(ModeRequest::MESSAGE_TYPE);
 		messages.push(display_luminance::MESSAGE_TYPE);
+		messages.push(text_field::MESSAGE_TYPE);
 	}
 	if offers.pause {
 		messages.push(pause::MESSAGE_TYPE);
@@ -146,7 +147,8 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 		 <PenBarrelRollVersion>{}</PenBarrelRollVersion>\
 		 <PipelineRatesVersion>{}</PipelineRatesVersion>\
 		 <QuickSuspendVersion>{}</QuickSuspendVersion>\
-		 <SessionCiphers>{}</SessionCiphers>{optional}",
+		 <SessionCiphers>{}</SessionCiphers>\
+		 <TextInputVersion>{}</TextInputVersion>{optional}",
 		ControllerIdentity::VERSION,
 		cursor::VERSION,
 		LossReport::VERSION,
@@ -156,5 +158,6 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 		pipeline_rates::VERSION,
 		pause::VERSION,
 		cipher::OFFERED,
+		text_field::VERSION,
 	)
 }

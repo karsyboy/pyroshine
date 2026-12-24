@@ -23,6 +23,7 @@ pub(crate) mod input;
 mod input_method;
 mod scaling;
 mod state;
+pub(crate) mod text_input;
 mod x11_focus;
 mod xwayland_process;
 

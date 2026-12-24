@@ -304,6 +304,7 @@ impl InitializedSession {
 				cursor: endpoints.cursor,
 				pause_after_disconnect: config.pause_after_disconnect,
 				clipboard: endpoints.clipboard.clone(),
+				text_field: endpoints.text_field,
 			},
 			device_tag,
 			controllers,

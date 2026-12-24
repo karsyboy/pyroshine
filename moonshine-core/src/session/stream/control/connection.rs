@@ -43,6 +43,7 @@ use super::pause::{Operation, PauseRequest, state_message};
 use super::pc_commands::PcCommands;
 use super::presence::publish_presence;
 use super::protocol::{ControlMessage, build_hdr_mode_payload, build_termination_payload};
+use super::text_field::{self, TextFieldNotices};
 
 /// Encrypt and send a host-originated message. Its envelope sequence number
 /// is the GCM nonce counter, so it is allocated from the key's control nonce
@@ -110,6 +111,7 @@ struct ControlLoop {
 	launch_curtain: LaunchCurtain,
 	commands: PcCommands,
 	clipboard: Option<ClipboardSync>,
+	text_field: Option<TextFieldNotices>,
 	/// `None` unless the host adapts the bitrate to the network.
 	network: Option<NetworkAdaptation>,
 	mode_requests: watch::Sender<NewestRequest>,
@@ -162,6 +164,7 @@ pub(super) struct ClientMedia {
 	pub pause_after_disconnect: Option<Duration>,
 	pub commands: PcCommands,
 	pub clipboard: Option<ClipboardSync>,
+	pub text_field: Option<TextFieldNotices>,
 }
 
 pub(super) async fn run_control_loop(
@@ -220,6 +223,7 @@ pub(super) async fn run_control_loop(
 		launch_curtain,
 		commands: media.commands,
 		clipboard: media.clipboard,
+		text_field: media.text_field,
 		network,
 		mode_requests,
 		audio_triggered: false,
@@ -317,6 +321,14 @@ async fn clipboard_changed(clipboard: &mut Option<ClipboardSync>) -> ClipboardEv
 	match clipboard {
 		Some(clipboard) if clipboard.wanted() => clipboard.event().await,
 		_ => std::future::pending().await,
+	}
+}
+
+/// A text field took the focus, or none has it any more, for a client that wants to know.
+async fn text_field_changed(notices: &mut Option<TextFieldNotices>) -> [u8; 16] {
+	match notices {
+		Some(notices) => notices.notice().await,
+		None => std::future::pending().await,
 	}
 }
 
@@ -457,6 +469,12 @@ impl ControlLoop {
 				self.share_copy(event).await;
 				Ok(Wake::Served)
 			},
+			notice = text_field_changed(&mut self.text_field), if attached => {
+				let message = Message { message_type: text_field::MESSAGE_TYPE, body: notice.to_vec() };
+				self.send_to_client(&message.as_packet(), "text field");
+				let _ = self.host.flush().await;
+				Ok(Wake::Served)
+			},
 			answer = pause_changed(&mut self.pause) => {
 				self.follow_pause(answer).await?;
 				Ok(Wake::Served)
@@ -553,6 +571,9 @@ impl ControlLoop {
 		self.stop_client_pointer();
 		if let Some(clipboard) = &mut self.clipboard {
 			clipboard.forget_client();
+		}
+		if let Some(notices) = &mut self.text_field {
+			notices.follow_client(false);
 		}
 		if let Some(network) = &mut self.network {
 			network.forget_client();
@@ -1038,6 +1059,12 @@ impl ControlLoop {
 			ControlMessage::KeyboardLayout(Some(layout)) => {
 				tracing::debug!(?layout, "The client's keyboard layout");
 				self.input.follow_keyboard(Some(layout));
+			},
+			ControlMessage::TextFields(Some(wanted)) => {
+				tracing::debug!(wanted, "The client asks for text field notices");
+				if let Some(notices) = &mut self.text_field {
+					notices.follow_client(wanted);
+				}
 			},
 			ControlMessage::DisplayLuminance(Some(luminance)) => {
 				tracing::info!(?luminance, "The client's picture moved to another display");
