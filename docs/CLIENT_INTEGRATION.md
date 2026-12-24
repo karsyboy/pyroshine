@@ -322,6 +322,38 @@ connection: a resuming client that sends none gets the standard layouts. A
 value that is not a valid layout (counts Opus cannot use, a mapping that
 leaves a coded channel out) is logged and ignored.
 
+### Lossless sound
+
+`<AudioCodecs>3` in `/serverinfo` and `a=x-rl-audio.codecs:3` in DESCRIBE offer PCM
+beside Opus. `x-rl-audio.codec:2` in ANNOUNCE picks it: 48 kHz, 16 bits, little
+endian, interleaved in Moonlight's channel order, with the FEC and encryption of
+Opus packets. Two framings exist:
+
+| ANNOUNCE | Stereo | 5.1 | 7.1 | RTP timestamp counts |
+| --- | --- | --- | --- | --- |
+| `x-rl-audio.codec:2` | 5 ms | 2 ms | 1 ms | milliseconds |
+| and `x-rl-audio.pcmFormat:48000,16` | 300 samples | 100 | 75 | samples of a channel |
+
+`48000,16` is the only format that `a=x-rl-audio.pcmFormats` offers. The client does
+not wait for an answer, so a codec or format that was not offered fails ANNOUNCE
+with 400. 16-bit sound reaches the client bit for bit while one application plays at
+full volume without night mode.
+
+With parity and packet headers, stereo takes about 2.4 Mbit/s and 7.1 about
+9.6 Mbit/s. The video encoder gives up as much, but at most a fifth of the client's
+bitrate, as for Opus.
+
+### Repeated audio packets
+
+A client that sends `x-rl-audio.redundancy:1`, as Nightjar does to a host that offers
+`a=x-rl-audio.pcmFormats`, gets its audio data packets twice while the network loses
+packets: from a loss report (`0x5539`) with at least 1 % lost until 5 s after the last
+one. The repeat is the same datagram, about 5 ms later, so the client drops whichever
+copy comes second. The video encoder gives up the bitrate the repeats need, and there
+are none while they would need more than an eighth of the video's bitrate, which is
+about a tenth of the client's. Stereo PCM, for example, is repeated from about 20
+Mbit/s.
+
 ## Live bitrate
 
 A paired client may change the encoder bitrate of its own stream without
@@ -408,6 +440,7 @@ them as follows:
 | `a=x-rl-control:0x554b` in DESCRIBE (an application that can be paused), `<QuickSuspendVersion>1` in `/serverinfo` | Nightjar offers to [pause the game](#pausing-the-game) |
 | `<LaunchCurtainVersion>1` in `/serverinfo`, `a=x-rl-control:0x5548` in the DESCRIBE of a launch or resume that sent `rlLaunchCurtain=1` (both only with `[stream].launch_curtain`) | Nightjar [covers the stream](#launch-curtain) until the game's window is in front |
 | `<KeyboardLayoutVersion>1` in `/serverinfo`, `a=x-rl-control:0x553e` in DESCRIBE (Game Mode; both only with `[compositor.keyboard].layout = "client"`) | Nightjar tells the [layout of its keyboard](#keyboard-layout) |
+| `<AudioCodecs>3` and `<AudioHiResPcmVersion>1` in `/serverinfo`, `a=x-rl-audio.*` in DESCRIBE | [Lossless sound](#lossless-sound) and [repeated packets](#repeated-audio-packets) for a client that asks for them |
 | `<PenBarrelRollVersion>1` in `/serverinfo`, `a=x-ss-general.penBarrelRoll:1` in DESCRIBE (Game Mode) | Pen packets may carry the pen's rotation about its own axis (input packet `0x5500000B`) |
 | `<HostPlatform>linux` in `/serverinfo` | Nightjar names keys as Linux does and offers its Linux shortcuts |
 | `<ControllerPreparation>1` in `/serverinfo` | Nightjar lists its controllers in a launch (`rlControllers`), whose pads are [made before the application starts](#controllers-at-the-launch) |

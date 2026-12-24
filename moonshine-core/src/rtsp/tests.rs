@@ -206,6 +206,12 @@ mod negotiation_domains {
 				("x-nv-audio.surround.enable", "1"),
 				("x-nv-audio.surround.numChannels", "8"),
 			][..],
+			&[("x-rl-audio.codec", "2")][..],
+			&[
+				("x-rl-audio.codec", "2"),
+				("x-rl-audio.pcmFormat", "48000,16"),
+				("x-rl-audio.redundancy", "1"),
+			][..],
 			// Encrypted jumbo packets that still fit one datagram.
 			&[("x-nv-video[0].packetSize", "65459")][..],
 			// The retired audio quality request is no longer read, even malformed.
@@ -230,6 +236,11 @@ mod negotiation_domains {
 			(&[("x-ml-video.configuredBitrateKbps", "0")][..], "bitrate"),
 			(&[("x-ml-video.configuredBitrateKbps", "5000000")][..], "32-bit"),
 			(&[("x-nv-aqos.packetDuration", "20")][..], "audio packet duration"),
+			(&[("x-rl-audio.codec", "4")][..], "audio codec"),
+			(
+				&[("x-rl-audio.codec", "2"), ("x-rl-audio.pcmFormat", "96000,24")][..],
+				"PCM format",
+			),
 			(&[("x-nv-aqos.packetDuration", "0")][..], "audio packet duration"),
 			(
 				&[

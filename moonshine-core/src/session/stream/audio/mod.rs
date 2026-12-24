@@ -29,7 +29,9 @@ mod interval_timer;
 mod listening;
 mod microphone;
 mod night;
+pub(crate) mod pcm;
 mod pulse_server;
+mod redundancy;
 mod rtp;
 mod speakers;
 
@@ -43,6 +45,8 @@ pub(crate) use self::delivery::{AudioPacketMessage, AudioWait, DirectAudioTarget
 pub(crate) use self::frame_queue::{AudioFrameReceiver, AudioFrameSender, audio_frame_channel};
 pub(crate) use self::listening::ListeningSwitches;
 pub use self::listening::{Listening, ListeningChoice};
+pub use self::pcm::AudioCodec;
+pub(crate) use self::redundancy::Repeats;
 
 /// Handle returned by `AudioStream::start` that gates the encoder and packet handler.
 ///
@@ -209,6 +213,8 @@ pub(crate) struct AudioStream {
 	microphone: Option<microphone::MicrophoneSocket>,
 	source: AudioSource,
 	stop: ShutdownManager<SessionShutdownReason>,
+	/// When to send packets twice.
+	repeats: Arc<Repeats>,
 	/// Counts audio underruns for management telemetry.
 	counters: Arc<crate::session::stream::counters::StreamCounters>,
 }
@@ -217,6 +223,12 @@ impl AudioStream {
 	/// Count this stream's audio underruns in `counters`.
 	pub(crate) fn with_counters(mut self, counters: Arc<crate::session::stream::counters::StreamCounters>) -> Self {
 		self.counters = counters;
+		self
+	}
+
+	/// Send packets twice when `repeats` says so, to clients that take it.
+	pub(crate) fn with_repeats(mut self, repeats: Arc<Repeats>) -> Self {
+		self.repeats = repeats;
 		self
 	}
 
@@ -268,6 +280,7 @@ impl AudioStream {
 			microphone,
 			source,
 			stop,
+			repeats: Default::default(),
 			counters: Default::default(),
 		};
 		if let Some(directory) = pulse_socket_dir {
@@ -378,6 +391,7 @@ impl AudioStream {
 			listening: listening.clone(),
 			// A desktop's sound is taken from the PC's own server.
 			has_own_server: matches!(self.source, AudioSource::Pulse),
+			repeats: self.repeats,
 		}
 		.spawn(self.stop)?;
 
@@ -767,6 +781,7 @@ mod tests {
 				encrypt_audio: cycle % 4 < 2,
 				listening: Default::default(),
 				sound_on_pc: false,
+				..Default::default()
 			};
 			let keys = ledger.publish(crate::session::SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([cycle as u8; 16]),

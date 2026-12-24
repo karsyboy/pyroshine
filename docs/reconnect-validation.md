@@ -140,7 +140,7 @@ For same-mode resume, repeat with unchanged keys and fresh keys. Play recognizab
 PCM before/after the disconnect. Verify silence after Pause acknowledgment even
 when PING discovers the next endpoint; the first new audio must use its current
 key, channel layout, 5/10 ms duration and restarted sequence/FEC group. Change
-quality, stereo/5.1/7.1 and duration independently and together. Pulse application
+quality, stereo/5.1/7.1, Opus/PCM and duration independently and together. Pulse application
 connections must remain open, with no application restart. Existing source streams
 are converted into the new sink layout; applications may choose a new source
 format when they next negotiate playback.

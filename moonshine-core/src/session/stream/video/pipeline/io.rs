@@ -45,6 +45,7 @@ pub(super) struct PipelineIo {
 	pub(super) hdr_metadata: watch::Sender<HdrModeState>,
 	pub(super) stats: broadcast::Sender<FrameStats>,
 	pub(super) telemetry: Arc<ClientTelemetry>,
+	pub(super) audio_repeats: Arc<crate::session::stream::audio::Repeats>,
 	pub(super) stop: ShutdownManager<SessionShutdownReason>,
 }
 

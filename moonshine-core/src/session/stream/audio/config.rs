@@ -6,6 +6,8 @@ use strum_macros::Display;
 
 use super::encoder;
 use super::listening::Listening;
+use super::pcm::{AudioCodec, PcmFraming};
+use super::redundancy::{self, Repeater, Repeats};
 
 /// Configuration for the audio stream.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -352,7 +354,7 @@ impl AudioConfig {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AudioStreamContext {
-	/// Duration of each audio packet in milliseconds, typically 20ms for Opus.
+	/// Audio captured at a time, in milliseconds: an Opus packet's.
 	pub packet_duration_ms: u32,
 	/// Whether to enable QoS on the audio socket.
 	pub qos: bool,
@@ -364,6 +366,10 @@ pub struct AudioStreamContext {
 	pub listening: Listening,
 	/// The client wants to hear the sound on the PC too (Game Mode).
 	pub sound_on_pc: bool,
+	/// What the client picked to receive.
+	pub codec: AudioCodec,
+	/// The client takes packets twice while it loses some.
+	pub redundancy: bool,
 }
 
 impl AudioStreamContext {
@@ -373,6 +379,54 @@ impl AudioStreamContext {
 			AudioChannels::Stereo if self.listening.headphone_surround => AudioChannels::Surround71,
 			channels => channels,
 		}
+	}
+
+	/// The audio in each packet, in microseconds.
+	pub(crate) fn packet_us(&self) -> u32 {
+		match self.codec {
+			AudioCodec::Opus => self.packet_duration_ms * 1000,
+			AudioCodec::Pcm(framing) => framing.packet_us(self.audio_config.channels),
+		}
+	}
+
+	/// How much the RTP timestamp grows with each packet.
+	pub(super) fn timestamp_step(&self) -> u32 {
+		match self.codec {
+			AudioCodec::Opus => self.packet_duration_ms,
+			AudioCodec::Pcm(framing) => framing.timestamp_step(self.audio_config.channels),
+		}
+	}
+
+	/// The bitrate of the sound itself, as it is encoded.
+	pub fn encoded_bitrate(&self) -> u32 {
+		match self.codec {
+			AudioCodec::Opus => self.opus_bitrate(),
+			AudioCodec::Pcm(_) => PcmFraming::bitrate(self.audio_config.channels),
+		}
+	}
+
+	/// What the sound takes of the client's bitrate: for Opus its nominal bitrate,
+	/// as Sunshine counts it, and for PCM what goes over the wire with its parity.
+	pub(crate) fn reserved_bitrate(&self) -> u32 {
+		match self.codec {
+			AudioCodec::Opus => self.audio_config.stream_config.bitrate,
+			AudioCodec::Pcm(_) => u32::try_from(self.wire_bitrate() * 3 / 2).unwrap_or(u32::MAX),
+		}
+	}
+
+	/// What sending each data packet once takes.
+	fn wire_bitrate(&self) -> u64 {
+		let payload = match self.codec {
+			AudioCodec::Opus => self.opus_bitrate() as usize * self.packet_duration_ms as usize / 8000,
+			AudioCodec::Pcm(framing) => framing.payload_bytes(self.audio_config.channels),
+		};
+		redundancy::wire_bitrate(payload, self.packet_us(), self.encrypt_audio)
+	}
+
+	/// The sender's memory for repeats, for a client that takes them.
+	pub(super) fn repeater(&self, repeats: &Repeats) -> Option<Repeater> {
+		repeats.begin_epoch(self.redundancy.then(|| self.wire_bitrate()));
+		self.redundancy.then(|| Repeater::new(self.packet_us()))
 	}
 
 	/// The Opus bitrate the encoder uses for this context.

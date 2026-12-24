@@ -1,4 +1,4 @@
-//! Encodes captured audio with Opus, on its own thread.
+//! Encodes captured audio with Opus or as PCM, on its own thread.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +8,9 @@ use crossbeam_channel::{RecvTimeoutError, TryRecvError};
 use tokio::sync::mpsc;
 
 use super::listening::Listener;
+use super::pcm::{AudioCodec, PcmPacker};
 use super::pulse_server::AudioFrame;
+use super::redundancy::{Repeater, Repeats};
 use super::rtp::{MAX_OPUS_PAYLOAD_SIZE, NR_PARITY_SHARDS, RtpPacketizer, audio_iv};
 use super::speakers::{self, Speakers};
 use super::{
@@ -47,6 +49,70 @@ pub(super) struct AudioEncoder {
 	pub listening: Arc<ListeningSwitches>,
 	/// Applications play into the session's own sound server, not the PC's.
 	pub has_own_server: bool,
+	/// When to send packets twice.
+	pub repeats: Arc<Repeats>,
+}
+
+/// Makes the payloads of a stream's packets.
+enum Payloads {
+	/// One for each captured frame.
+	Opus(opus::MSEncoder),
+	/// Of a size of their own, across the frames.
+	Pcm(PcmPacker),
+}
+
+impl Payloads {
+	fn new(sample_rate: u32, context: &AudioStreamContext) -> Result<Self, StreamSetupError> {
+		Ok(match context.codec {
+			AudioCodec::Opus => Self::Opus(create_encoder(sample_rate, context)?),
+			AudioCodec::Pcm(framing) => Self::Pcm(PcmPacker::new(framing, context.audio_config.channels)),
+		})
+	}
+}
+
+/// Turns the payloads of one client epoch into packets and sends them.
+struct PacketWriter {
+	rtp: RtpPacketizer,
+	encrypt: bool,
+	repeater: Option<Repeater>,
+}
+
+impl PacketWriter {
+	fn new(context: &AudioStreamContext, repeats: &Repeats) -> Self {
+		Self {
+			rtp: RtpPacketizer::new(context.timestamp_step()),
+			encrypt: context.encrypt_audio,
+			repeater: context.repeater(repeats),
+		}
+	}
+
+	/// Send the packet whose payload is the first `payload_len` bytes of the
+	/// packetizer's: before it the repeat that is due, if the client loses
+	/// packets, and after it the repair packets of a block it completes. False
+	/// when the packet handler is gone.
+	fn send(&mut self, payload_len: usize, link: &AudioEncoder) -> bool {
+		let payload_len = if self.encrypt {
+			let iv = audio_iv(link.keys.key_id(), self.rtp.sequence_number());
+			match encrypt_cbc_in_place(self.rtp.payload(), payload_len, link.keys.key().as_bytes(), &iv) {
+				Ok(encrypted) => encrypted,
+				Err(error) => {
+					tracing::warn!("Failed to encrypt audio: {error}");
+					return true;
+				},
+			}
+		} else {
+			payload_len
+		};
+		let send = |packet: &[u8]| link.packets.send(link.generation, packet);
+		let packet = self.rtp.finish(payload_len);
+		if let Some(repeater) = &mut self.repeater
+			&& let Some(repeat) = repeater.replace(packet, &link.repeats)
+			&& !send(repeat)
+		{
+			return false;
+		}
+		send(packet) && (0..NR_PARITY_SHARDS).all(|index| self.rtp.repair(index).is_none_or(send))
+	}
 }
 
 /// Where encoded packets go.
@@ -102,14 +168,15 @@ impl AudioEncoder {
 			streams = stream_config.streams,
 			coupled_streams = stream_config.coupled_streams,
 			complexity = self.context.audio_config.opus_complexity,
+			codec = %self.context.codec,
+			redundancy = self.context.redundancy,
 			"Starting audio encoder"
 		);
-		let opus = create_encoder(self.sample_rate, &self.context)?;
+		let payloads = Payloads::new(self.sample_rate, &self.context)?;
 		let worker = WorkerGuard::register(&stop, SessionShutdownReason::AudioEncoderStopped)?;
 		let thread = EncoderThread {
-			opus,
-			rtp: RtpPacketizer::new(self.context.packet_duration_ms),
-			encrypt: self.context.encrypt_audio,
+			payloads,
+			writer: PacketWriter::new(&self.context, &self.repeats),
 			listener: Listener::new(self.listening.clone(), &self.context),
 			speakers: None,
 			link: self,
@@ -164,9 +231,8 @@ fn create_encoder(sample_rate: u32, context: &AudioStreamContext) -> Result<opus
 }
 
 struct EncoderThread {
-	opus: opus::MSEncoder,
-	rtp: RtpPacketizer,
-	encrypt: bool,
+	payloads: Payloads,
+	writer: PacketWriter,
 	listener: Listener,
 	speakers: Option<Speakers>,
 	link: AudioEncoder,
@@ -277,9 +343,8 @@ impl EncoderThread {
 		generation: AuthorizationGeneration,
 		keys: ActiveKeys,
 	) -> Result<(), StreamSetupError> {
-		self.opus = create_encoder(self.link.sample_rate, &context)?;
-		self.rtp = RtpPacketizer::new(context.packet_duration_ms);
-		self.encrypt = context.encrypt_audio;
+		self.payloads = Payloads::new(self.link.sample_rate, &context)?;
+		self.writer = PacketWriter::new(&context, &self.link.repeats);
 		self.listener = Listener::new(self.link.listening.clone(), &context);
 		self.follow_speakers(&context);
 		self.link.generation = generation;
@@ -292,44 +357,36 @@ impl EncoderThread {
 		self.link.packets.begin_epoch(generation, qos)
 	}
 
-	/// Encode and send one frame, with the repair packets of a block it
-	/// completes. False when the packet handler is gone.
+	/// Encode one frame and send the packets it completes. False when the packet
+	/// handler is gone.
 	fn encode(&mut self, captured: &mut [f32]) -> bool {
 		if let Some(speakers) = &self.speakers {
 			speakers.play(captured);
 		}
-		let pcm = self.listener.process(captured);
-		let sequence_number = self.rtp.sequence_number();
-		let payload = self.rtp.payload();
-		let encoded = match self.opus.encode_float(pcm, &mut payload[..MAX_OPUS_PAYLOAD_SIZE]) {
-			Ok(encoded) => encoded,
-			Err(error) => {
-				tracing::warn!("Failed to encode audio: {error}");
-				if let Err(error) = self.opus.reset_state() {
-					tracing::warn!("Failed to reset Opus encoder state: {error}");
+		let mut samples = self.listener.process(captured);
+		match &mut self.payloads {
+			Payloads::Opus(opus) => {
+				let payload = &mut self.writer.rtp.payload()[..MAX_OPUS_PAYLOAD_SIZE];
+				match opus.encode_float(samples, payload) {
+					Ok(payload_len) => self.writer.send(payload_len, &self.link),
+					Err(error) => {
+						tracing::warn!("Failed to encode audio: {error}");
+						if let Err(error) = opus.reset_state() {
+							tracing::warn!("Failed to reset Opus encoder state: {error}");
+						}
+						true
+					},
 				}
-				return true;
 			},
-		};
-		let payload_len = if self.encrypt {
-			let iv = audio_iv(self.link.keys.key_id(), sequence_number);
-			match encrypt_cbc_in_place(payload, encoded, self.link.keys.key().as_bytes(), &iv) {
-				Ok(encrypted) => encrypted,
-				Err(error) => {
-					tracing::warn!("Failed to encrypt audio: {error}");
-					return true;
-				},
-			}
-		} else {
-			encoded
-		};
-		let (packets, generation) = (&self.link.packets, self.link.generation);
-		packets.send(generation, self.rtp.finish(payload_len))
-			&& (0..NR_PARITY_SHARDS).all(|index| {
-				self.rtp
-					.repair(index)
-					.is_none_or(|repair| packets.send(generation, repair))
-			})
+			Payloads::Pcm(packer) => {
+				while let Some(payload_len) = packer.fill(&mut samples, self.writer.rtp.payload()) {
+					if !self.writer.send(payload_len, &self.link) {
+						return false;
+					}
+				}
+				true
+			},
+		}
 	}
 }
 
@@ -393,6 +450,7 @@ mod tests {
 			},
 			listening: Arc::new(ListeningSwitches::new(&Default::default())),
 			has_own_server: false,
+			repeats: Default::default(),
 			reconfigure: command_rx,
 			start: start.waiter(),
 			demand: demand.clone(),
@@ -471,6 +529,7 @@ mod tests {
 			},
 			listening: Arc::new(ListeningSwitches::new(&Default::default())),
 			has_own_server: false,
+			repeats: Default::default(),
 			reconfigure: command_rx,
 			start: start.waiter(),
 			demand: crate::session::stream::MediaDemand::new(),
@@ -565,6 +624,7 @@ mod tests {
 			},
 			listening: Arc::new(ListeningSwitches::new(&Default::default())),
 			has_own_server: false,
+			repeats: Default::default(),
 			reconfigure: command_rx,
 			start: start.waiter(),
 			demand: crate::session::stream::MediaDemand::new(),
@@ -742,6 +802,115 @@ mod tests {
 		stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
 		drop(frames);
 		drop(commands);
+		stop.wait_shutdown_complete().await;
+	}
+
+	/// PCM leaves as it was captured, in packets of its own size, with parity,
+	/// and twice while the client loses packets.
+	#[tokio::test]
+	async fn pcm_is_sent_unchanged_and_repeated_on_loss() {
+		use crate::session::stream::audio::pcm::PcmFraming;
+		use crate::session::{RemoteInputKey, RemoteInputKeyId, SessionKeyData};
+		const GENERATION: AuthorizationGeneration = AuthorizationGeneration::FIRST;
+		let stop = ShutdownManager::new();
+		let start = crate::session::lifecycle::StartLatch::new();
+		let keys = crate::session::keys::KeyLedger::default().publish(SessionKeyData::new(
+			RemoteInputKey::from_bytes([1; 16]),
+			RemoteInputKeyId::new(1),
+		));
+		let (frames, frame_rx) = super::super::audio_frame_channel(16);
+		let (packets, mut packet_rx) = mpsc::channel(64);
+		let (_commands, command_rx) = crossbeam_channel::unbounded();
+		let repeats = Arc::new(Repeats::default());
+		repeats.fit_into(20_000_000);
+		AudioEncoder {
+			sample_rate: 48_000,
+			context: AudioStreamContext {
+				packet_duration_ms: 5,
+				codec: AudioCodec::Pcm(PcmFraming::Frames),
+				redundancy: true,
+				..Default::default()
+			},
+			generation: GENERATION,
+			keys,
+			frames: frame_rx,
+			recycle: crossbeam_channel::bounded(16).0,
+			packets: PacketLink {
+				handler: packets,
+				direct: None,
+			},
+			listening: Arc::new(ListeningSwitches::new(&Default::default())),
+			has_own_server: false,
+			repeats: repeats.clone(),
+			reconfigure: command_rx,
+			start: start.waiter(),
+			demand: MediaDemand::new(),
+		}
+		.spawn(stop.clone())
+		.unwrap();
+		start.open();
+		// Five frames of 240 make four packets of 300, and complete a block.
+		let captured: Vec<i16> = (0..2400).map(|n| n as i16 * 13).collect();
+		let play = || {
+			for frame in captured.chunks(480) {
+				frames
+					.send(AudioFrame {
+						buf: frame.iter().map(|sample| f32::from(*sample) / 32768.0).collect(),
+						capture_ts_ms: 0,
+						generation: GENERATION,
+					})
+					.unwrap();
+			}
+		};
+		let mut receive = async |count: usize| {
+			let mut received = Vec::new();
+			while received.len() < count {
+				match tokio::time::timeout(Duration::from_secs(2), packet_rx.recv()).await {
+					Ok(Some(AudioPacketMessage::Packet { data, .. })) => received.push(data),
+					_ => panic!("{} of {count} packets", received.len()),
+				}
+			}
+			assert!(
+				tokio::time::timeout(Duration::from_millis(50), packet_rx.recv())
+					.await
+					.is_err(),
+				"no more"
+			);
+			received
+		};
+		let sequence = |packet: &[u8]| u16::from_be_bytes([packet[2], packet[3]]);
+		play();
+		let clean = receive(6).await;
+		let samples: Vec<i16> = clean[..4]
+			.iter()
+			.flat_map(|packet| packet[12..].as_chunks::<2>().0)
+			.map(|sample| i16::from_le_bytes(*sample))
+			.collect();
+		assert_eq!(samples, captured);
+		for (n, packet) in clean[..4].iter().enumerate() {
+			assert_eq!((packet[1], packet.len()), (97, 1212));
+			assert_eq!(
+				packet[4..8],
+				(n as u32 * 300).to_be_bytes(),
+				"the timestamp counts frames"
+			);
+		}
+		assert!(clean[4..].iter().all(|packet| packet[1] == 127));
+
+		repeats.report(0.1, std::time::Instant::now());
+		play();
+		let lossy = receive(10).await;
+		let data: Vec<u16> = (lossy.iter())
+			.filter(|packet| packet[1] == 97)
+			.map(|packet| sequence(packet))
+			.collect();
+		assert_eq!(
+			data,
+			[3, 4, 4, 5, 5, 6, 6, 7],
+			"each packet goes again just before the next"
+		);
+		assert_eq!(lossy[0], clean[3], "as it was");
+		stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
 		stop.wait_shutdown_complete().await;
 	}
 
