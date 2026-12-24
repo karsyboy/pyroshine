@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use steamlocate::{Library, SteamDir};
 
+use super::updates::GameUpdate;
 use super::watch::{Filter, WatchTarget};
 use super::{ArtworkOrigin, Discovered, SourceScan, Unit, UnitError, expand_path_for};
 use crate::session::application::{ApplicationConfig, PrepCommand};
@@ -130,7 +131,12 @@ pub(crate) fn scan(config: &SteamApplicationScannerConfig) -> SourceScan {
 				if TOOL_PREFIXES.iter().any(|prefix| title.starts_with(prefix)) {
 					continue;
 				}
-				entries.push(discovered(config, title, app.app_id.to_string(), app.app_id, &art));
+				let native_id = app.app_id.to_string();
+				let flags = app.state_flags.map_or(0, |flags| flags.0);
+				if let Some(update) = GameUpdate::of(flags, app.bytes_to_download, app.bytes_downloaded) {
+					unit.updates.insert(native_id.clone(), update);
+				}
+				entries.push(discovered(config, title, native_id, app.app_id, &art));
 			}
 			entries.sort_by(|a, b| a.native_id.cmp(&b.native_id));
 			unit.result = Ok(entries);

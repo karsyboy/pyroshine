@@ -492,3 +492,77 @@ async fn sources_without_scanners_publish_the_manual_catalog() {
 	assert_eq!(offered(&library), vec!["Steam"]);
 	assert!(!library.view().scanning);
 }
+
+/// Updates of Steam games follow the manifests in every library folder without
+/// changing the catalog, and are only told as long as they are known.
+#[tokio::test]
+async fn updates_follow_the_manifests_of_every_library_folder() {
+	use crate::app_scanner::updates::{GameUpdate, UpdateState};
+
+	let directory = tempfile::tempdir().unwrap();
+	let root = directory.path().join("Steam");
+	let disk = directory.path().join("disk");
+	let other = disk.join("Library");
+	steam_root(&root, &[&root, &other]);
+	install(&root, 620, "Portal 2");
+	install(&other, 400, "Portal");
+	let manifest = other.join("steamapps/appmanifest_400.acf");
+	let complete = std::fs::read_to_string(&manifest).unwrap();
+	let write = |flags: u32, sizes: &str| {
+		let text = complete.replace(
+			"\"StateFlags\"\t\t\"4\"",
+			&format!("\"StateFlags\"\t\t\"{flags}\"\n{sizes}"),
+		);
+		assert_ne!(text, complete);
+		std::fs::write(&manifest, &text).unwrap();
+		text
+	};
+	let waiting = write(6, "\"BytesToDownload\" \"70\"\n\"BytesDownloaded\" \"0\"");
+	let manual = LibraryConfig {
+		auto_refresh: false,
+		..Default::default()
+	};
+	let still = start(&directory.path().join("still"), vec![steam(&root)], manual);
+	assert!(still.ready(WAIT).await);
+	assert!(still.view().updates.is_empty(), "nothing would take it back");
+
+	let library = start(directory.path(), vec![steam(&root)], LibraryConfig::default());
+	assert!(library.ready(WAIT).await);
+	let update = |view: &LibraryView| view.updates.get("steam:400").copied();
+	let expected = |state, done| {
+		Some(GameUpdate {
+			state,
+			bytes_total: Some(70),
+			bytes_done: Some(done),
+		})
+	};
+	let view = library.view();
+	assert_eq!(update(&view), expected(UpdateState::Waiting, 0));
+	assert_eq!(view.updates.len(), 1);
+	let generation = library.catalog().generation;
+
+	write(1030, "\"BytesToDownload\" \"70\"\n\"BytesDownloaded\" \"30\"");
+	let downloading = expected(UpdateState::Updating, 30);
+	until(&library, "a download", |view| update(view) == downloading).await;
+	// Steam has written only a part of it.
+	for end in [0, 20, waiting.len() - 3] {
+		std::fs::write(&manifest, &waiting[..end]).unwrap();
+		until(&library, "a half-written manifest", |view| {
+			update(view).is_none() && view.sources[0].health == SourceHealth::Partial
+		})
+		.await;
+		std::fs::write(&manifest, &waiting).unwrap();
+		until(&library, "the whole manifest", |view| update(view).is_some()).await;
+	}
+	std::fs::write(&manifest, &complete).unwrap();
+	until(&library, "the end of the update", |view| view.updates.is_empty()).await;
+	assert_eq!(library.catalog().generation, generation, "the games are the same");
+
+	// Its disk is gone: the game is still offered, but nothing is known of it.
+	std::fs::write(&manifest, &waiting).unwrap();
+	until(&library, "another update", |view| update(view).is_some()).await;
+	std::fs::rename(&disk, directory.path().join("unmounted")).unwrap();
+	library.rescan().unwrap();
+	until(&library, "a missing disk", |view| view.updates.is_empty()).await;
+	assert_eq!(offered(&library), vec!["Portal", "Portal 2", "Steam"]);
+}

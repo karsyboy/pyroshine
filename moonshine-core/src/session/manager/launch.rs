@@ -90,6 +90,7 @@ impl<B: SessionBackend> SessionCore<B> {
 					launch_stop: ShutdownManager::new(),
 					owner: context.client_identity.clone(),
 					moved: None,
+					curtain_lifted: false,
 					context: context.clone(),
 					foreground,
 					steam_game: None,

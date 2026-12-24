@@ -353,7 +353,14 @@ impl ControlLoop {
 		self.adopt_current_generation().await?;
 		self.input.flush_touchpad(&self.feedback_tx).await?;
 		// Reports the previous pass's outcome.
-		publish_presence(&self.presence_tx, &self.peers, &self.browser, &mut self.presence);
+		let curtain = self.launch_curtain.shown();
+		publish_presence(
+			&self.presence_tx,
+			&self.peers,
+			&self.browser,
+			curtain,
+			&mut self.presence,
+		);
 		self.send_queued_feedback().await;
 		self.send_due_reports().await;
 
@@ -763,8 +770,9 @@ impl ControlLoop {
 			let _ = self.host.flush().await;
 		}
 		// The first message waits for the client: it is the newest state then.
+		let lifted = self.authorization_rx.borrow().curtain_lifted();
 		if self.peers.active().is_some()
-			&& let Some(message) = self.launch_curtain.poll(now)
+			&& let Some(message) = self.launch_curtain.poll(now, lifted)
 		{
 			self.send_to_client(&message.as_packet(), "launch curtain");
 			let _ = self.host.flush().await;
@@ -1087,7 +1095,10 @@ impl ControlLoop {
 
 	/// Tell the client the session ended before closing the connection.
 	async fn close(mut self) {
-		self.presence_tx.send_modify(|presence| presence.attached = false);
+		self.presence_tx.send_modify(|presence| {
+			presence.attached = false;
+			presence.curtain = None;
+		});
 		if let Some(browser) = self.browser.take() {
 			browser
 				.endpoint

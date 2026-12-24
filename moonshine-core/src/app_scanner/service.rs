@@ -40,6 +40,7 @@ use super::icons::IconIndex;
 use super::identity::{HiddenApplication, IdentityStore};
 use super::overrides::ApplicationOverride;
 use super::play_data::{PlayDataReader, PlayRecords};
+use super::updates::GameUpdates;
 use super::watch::{Wake, WatchTarget, Watcher, fingerprint, wait_readable};
 use super::{ApplicationScannerConfig, Discovered, ScannerKind, UnitError};
 use crate::session::application::ApplicationConfig;
@@ -135,6 +136,9 @@ pub struct LibraryView {
 	pub poll_interval_secs: u64,
 	/// A problem not tied to one source (identity file not writable).
 	pub notice: Option<String>,
+	/// What launchers still have to download. Not part of the catalog, which a
+	/// running download does not change.
+	pub(crate) updates: Arc<GameUpdates>,
 }
 
 /// Why a library request failed.
@@ -243,6 +247,7 @@ fn initial_view(
 		auto_refresh: options.auto_refresh,
 		poll_interval_secs: options.poll_interval_secs,
 		notice: None,
+		updates: Default::default(),
 	}
 }
 
@@ -512,6 +517,9 @@ struct UnitState {
 	stale_since: Option<u64>,
 	#[serde(skip)]
 	error: Option<UnitError>,
+	/// Of the last scan only: nothing says how far they are after it failed.
+	#[serde(skip)]
+	updates: GameUpdates,
 }
 
 struct Source {
@@ -833,6 +841,7 @@ impl Worker {
 							entries: Vec::new(),
 							stale_since: None,
 							error: Some(error),
+							updates: GameUpdates::new(),
 						}
 					} else {
 						UnitState {
@@ -840,6 +849,7 @@ impl Worker {
 							entries: previous.entries.clone(),
 							stale_since: Some(since),
 							error: Some(error),
+							updates: GameUpdates::new(),
 						}
 					}
 				},
@@ -848,6 +858,7 @@ impl Worker {
 					entries: Vec::new(),
 					stale_since: None,
 					error: Some(error),
+					updates: GameUpdates::new(),
 				},
 			}
 		};
@@ -889,6 +900,7 @@ impl Worker {
 								entries,
 								stale_since: None,
 								error,
+								updates: unit.updates,
 							}
 						},
 						Err(error) => {
@@ -1048,6 +1060,27 @@ impl Worker {
 		self.publish_view(false);
 	}
 
+	/// The updates of the entries that the catalog offers: of a game that is in two
+	/// Steam libraries, the first one's. None when scans do not follow changes, since
+	/// they would be shown forever.
+	fn updates(&self) -> GameUpdates {
+		let mut found = HashMap::new();
+		for source in self.sources.iter().filter(|_| self.options.auto_refresh) {
+			for unit in &source.units {
+				for entry in &unit.entries {
+					let key = format!("{}:{}", source.config.kind().id(), entry.native_id);
+					found
+						.entry(key)
+						.or_insert_with(|| unit.updates.get(&entry.native_id).copied());
+				}
+			}
+		}
+		found
+			.into_iter()
+			.filter_map(|(key, update)| Some((key, update?)))
+			.collect()
+	}
+
 	fn save_retained(&mut self) {
 		if !self.retained_dirty {
 			return;
@@ -1087,8 +1120,10 @@ impl Worker {
 		let sources: Vec<SourceStatus> = self.sources.iter().map(|source| source.status.clone()).collect();
 		let notice = self.notice.clone();
 		let last_refresh_ms = self.last_refresh_ms;
+		let updates = self.updates();
 		self.publish.send_if_modified(|view| {
 			let changed = view.scanning != scanning
+				|| *view.updates != updates
 				|| view.sources != sources
 				|| view.notice != notice
 				|| view.last_refresh_ms != last_refresh_ms;
@@ -1098,6 +1133,9 @@ impl Worker {
 				view.sources = sources;
 				view.notice = notice;
 				view.last_refresh_ms = last_refresh_ms;
+				if *view.updates != updates {
+					view.updates = Arc::new(updates);
+				}
 			}
 			changed
 		});

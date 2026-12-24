@@ -5,14 +5,15 @@
 //!
 //! The client draws the screen and always lets the player leave it. It lifts it
 //! when the host says so or has said nothing for 10 s, so an unchanged state is
-//! repeated.
+//! repeated. The native API shows the same state ([`ShownCurtain`]) and lets the
+//! player lift the screen there (`StreamAuthorization::curtain_lifted`).
 //!
 //! Layout, little-endian: version u8, phase u8, flags u8, prompt u8, sequence
 //! u32, milliseconds since the start u32, launcher length u8, title length u16,
 //! reason length u16, and the three texts. After upstream Moonshine's
 //! `launch_curtain.rs` (37a24abe).
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::watch;
 
@@ -39,19 +40,77 @@ const LIMIT_REASON: &str = "No window of the application came to the front withi
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-enum Phase {
+pub(crate) enum Phase {
+	/// Before the application is started. Only the native API shows it.
+	Preparing = 0,
 	Starting = 1,
 	AttentionNeeded = 4,
 	Ready = 5,
+	/// The player wants to see the PC's screen.
+	Dismissed = 6,
 	TimedOut = 7,
+}
+
+impl Phase {
+	/// Whether the screen is still there.
+	pub(crate) fn covers(self) -> bool {
+		matches!(self, Self::Preparing | Self::Starting | Self::AttentionNeeded)
+	}
+
+	/// Its name in the native API.
+	pub(crate) fn id(self) -> &'static str {
+		match self {
+			Self::Preparing => "preparing",
+			Self::Starting => "starting_app",
+			Self::AttentionNeeded => "attention_needed",
+			Self::Ready => "ready",
+			Self::Dismissed => "dismissed",
+			Self::TimedOut => "timed_out",
+		}
+	}
+
+	/// Why the screen lifted without the application, in plain words.
+	pub(crate) fn reason(self) -> Option<&'static str> {
+		(self == Self::TimedOut).then_some(LIMIT_REASON)
+	}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-enum Prompt {
+pub(crate) enum Prompt {
 	None = 0,
 	Update = 1,
 	Other = 3,
+}
+
+impl Prompt {
+	/// Its name in the native API.
+	pub(crate) fn id(self) -> Option<&'static str> {
+		match self {
+			Self::None => None,
+			Self::Update => Some("update"),
+			Self::Other => Some("prompt"),
+		}
+	}
+}
+
+/// What a client's screen shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShownCurtain {
+	pub phase: Phase,
+	pub prompt: Prompt,
+	/// Since when `prompt` is there.
+	pub prompt_since: SystemTime,
+}
+
+impl ShownCurtain {
+	pub(crate) fn new(phase: Phase) -> Self {
+		Self {
+			phase,
+			prompt: Prompt::None,
+			prompt_since: SystemTime::UNIX_EPOCH,
+		}
+	}
 }
 
 /// The application's window was seen.
@@ -89,6 +148,8 @@ struct Curtain {
 pub(super) struct LaunchCurtain {
 	progress: LaunchProgress,
 	curtain: Option<Curtain>,
+	/// What the client was last told.
+	shown: Option<ShownCurtain>,
 }
 
 impl LaunchCurtain {
@@ -96,12 +157,19 @@ impl LaunchCurtain {
 		Self {
 			progress,
 			curtain: None,
+			shown: None,
 		}
+	}
+
+	/// What the client was last told; `None` before that and for one that did not ask.
+	pub(super) fn shown(&self) -> Option<ShownCurtain> {
+		self.shown
 	}
 
 	/// Another client; `asked` for the messages or not.
 	pub(super) fn begin(&mut self, asked: bool, now: Instant) {
 		let front = self.front();
+		self.shown = None;
 		self.curtain = asked.then(|| Curtain {
 			// A game that ran before the client came needs no wait.
 			since: match front {
@@ -158,8 +226,9 @@ impl LaunchCurtain {
 			.min()
 	}
 
-	/// The message to send now, if any.
-	pub(super) fn poll(&mut self, now: Instant) -> Option<Message> {
+	/// The message to send now, if any. `lifted`: the player wants to see the PC's
+	/// screen.
+	pub(super) fn poll(&mut self, now: Instant, lifted: bool) -> Option<Message> {
 		let front = self.front();
 		let curtain = self.curtain.as_mut()?;
 		if curtain.front != front {
@@ -167,7 +236,10 @@ impl LaunchCurtain {
 			curtain.since = now;
 		}
 		let elapsed = now.saturating_duration_since(self.progress.started);
-		let (phase, prompt) = self.state(now, elapsed)?;
+		let (phase, prompt) = match self.state(now, elapsed)? {
+			(phase, _) if lifted && phase != Phase::Ready => (Phase::Dismissed, Prompt::None),
+			state => state,
+		};
 		let curtain = self.curtain.as_mut()?;
 		if curtain.last.is_some_and(|(sent, last_phase, last_prompt)| {
 			(last_phase, last_prompt) == (phase, prompt) && now.saturating_duration_since(sent) < REPEAT
@@ -191,11 +263,17 @@ impl LaunchCurtain {
 			""
 		};
 		let body = encode(phase, prompt, curtain.sequence, elapsed, launcher);
-		if matches!(phase, Phase::Ready | Phase::TimedOut) {
-			self.curtain = None;
-		} else {
+		if phase.covers() {
 			curtain.sequence = curtain.sequence.wrapping_add(1);
 			curtain.last = Some((now, phase, prompt));
+		} else {
+			self.curtain = None;
+		}
+		let shown = self.shown.get_or_insert(ShownCurtain::new(phase));
+		shown.phase = phase;
+		if shown.prompt != prompt {
+			shown.prompt = prompt;
+			shown.prompt_since = SystemTime::now();
 		}
 		Some(Message {
 			message_type: MESSAGE_TYPE,
@@ -245,10 +323,10 @@ impl LaunchCurtain {
 fn encode(phase: Phase, prompt: Prompt, sequence: u32, elapsed: Duration, launcher: &str) -> Vec<u8> {
 	let flags = match phase {
 		Phase::Ready => WINDOW_SEEN,
-		Phase::TimedOut => 0,
-		Phase::Starting | Phase::AttentionNeeded => DISMISSIBLE,
+		Phase::Dismissed | Phase::TimedOut => 0,
+		Phase::Preparing | Phase::Starting | Phase::AttentionNeeded => DISMISSIBLE,
 	};
-	let reason = if phase == Phase::TimedOut { LIMIT_REASON } else { "" };
+	let reason = phase.reason().unwrap_or_default();
 	let mut body = vec![VERSION, phase as u8, flags, prompt as u8];
 	body.extend(sequence.to_le_bytes());
 	body.extend(u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX).to_le_bytes());
@@ -308,7 +386,12 @@ mod tests {
 
 		/// Phase and prompt of the message at `seconds`.
 		fn poll(&mut self, seconds: f32) -> Option<(u8, u8)> {
-			let body = self.curtain.poll(self.at + Duration::from_secs_f32(seconds))?.body;
+			self.poll_lifted(seconds, false)
+		}
+
+		fn poll_lifted(&mut self, seconds: f32, lifted: bool) -> Option<(u8, u8)> {
+			let at = self.at + Duration::from_secs_f32(seconds);
+			let body = self.curtain.poll(at, lifted)?.body;
 			Some((body[1], body[3]))
 		}
 	}
@@ -381,11 +464,40 @@ mod tests {
 	fn the_host_gives_up_with_a_reason() {
 		let mut start = Start::new(false);
 		start.poll(0.0);
-		let body = start.curtain.poll(start.at + LIMIT).unwrap().body;
+		let body = start.curtain.poll(start.at + LIMIT, false).unwrap().body;
 		assert_eq!((body[1], body[2]), (7, 0));
 		assert_eq!(u32::from_le_bytes(body[8..12].try_into().unwrap()), 45_000);
 		assert_eq!(&body[17..], LIMIT_REASON.as_bytes());
 		assert_eq!(start.poll(60.0), None);
+	}
+
+	/// Once for each client that asked, until the application is in front.
+	#[test]
+	fn the_player_lifts_the_screen() {
+		let mut start = Start::new(true);
+		assert_eq!(start.curtain.shown(), None, "nobody was told anything");
+		start.steam_says(SteamGameState::Updating);
+		assert_eq!(start.poll(0.0), Some((4, 1)));
+		let shown = start.curtain.shown().unwrap();
+		assert_eq!((shown.phase, shown.prompt), (Phase::AttentionNeeded, Prompt::Update));
+		assert_ne!(shown.prompt_since, SystemTime::UNIX_EPOCH);
+		start.poll(2.0);
+		assert_eq!(start.curtain.shown(), Some(shown), "only repeated");
+
+		let body = start.curtain.poll(start.at + REPEAT, true).unwrap().body;
+		assert_eq!((body[1], body[2], body[3]), (6, 0, 0), "at once");
+		assert_eq!(start.curtain.shown().map(|shown| shown.phase), Some(Phase::Dismissed));
+		assert_eq!(start.poll_lifted(9.0, true), None, "only once");
+
+		// It comes back while the application still starts, and after the time limit.
+		for seconds in [10.0, 50.0] {
+			start.curtain.begin(true, start.at);
+			assert_eq!(start.curtain.shown(), None);
+			assert_eq!(start.poll_lifted(seconds, true), Some((6, 0)));
+		}
+		start.show("Portal 2", false);
+		start.curtain.begin(true, start.at);
+		assert_eq!(start.poll_lifted(60.0, true), READY, "the game is there");
 	}
 
 	#[tokio::test]
