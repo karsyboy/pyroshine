@@ -28,10 +28,10 @@ chains are alive at once.
  7 files changed, 133 insertions(+), 12 deletions(-)
 
 diff --git a/src/converter/mod.rs b/src/converter/mod.rs
-index 83a1748..d2e79d4 100644
+index 0ea1447..acafbad 100644
 --- a/src/converter/mod.rs
 +++ b/src/converter/mod.rs
-@@ -1140,7 +1140,7 @@ impl Drop for ColorConverter {
+@@ -1168,7 +1168,7 @@ impl Drop for ColorConverter {
              // Not destroyed here: an encode may still be waiting on a point
              // this converter handed out, and that wait outlives the
              // conversion it is waiting for.
@@ -289,6 +289,3 @@ index 4668408..c44bfcf 100644
                  // The caller owns the instance; reporting is theirs to set up.
                  _instance: None,
              }),
--- 
-2.56.1
-

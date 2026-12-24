@@ -1,7 +1,7 @@
 # Local Pixelforge patches
 
 Base: https://github.com/hgaiser/pixelforge, the revision recorded in
-`../pixelforge-patches/UPSTREAM` (v0.16.0, `77a8dc0c69168e3da61175b557c1e592a9f8e6e8`).
+`../pixelforge-patches/UPSTREAM` (v0.18.0, `50ebaea07a2e06f40e9b4a0666cb12414405cf7a`).
 The crate files Pyroshine builds (`Cargo.toml`, `src/`, `shader/`, license, README,
 changelog) are copied with their BSD-2-Clause license, with `benches/` and `tests/`
 so the crate builds and tests on its own: the manifest names a bench target and
@@ -29,7 +29,7 @@ uses `pixelforge-ash` (a crates.io release of the ash revision it used before), 
 | `0009-context-report-queue-family-foreign.patch` | Report through `has_queue_family_foreign()` whether `VK_EXT_queue_family_foreign` is enabled. | VA-API surfaces come from another driver than the Vulkan device that writes them. Their ownership transfers must use `VK_QUEUE_FAMILY_FOREIGN_EXT`; `VK_QUEUE_FAMILY_EXTERNAL` only covers the same device and driver identity. Upstream enables the extension with the `dmabuf` feature. |
 | `0010-encoder-clamp-live-CBR-bitrate-changes.patch` | `Encoder::set_bitrate` clamps a requested CBR target to the startup bitrate and the profile's `maxBitrate`, rejects CQP/VBR and zero, and applies it through upstream's `set_rate_control`; `Encoder::next_display_order` exposes the next actual display order. | Upstream v0.13 changes a running encoder's rate control without RESET (keeping the session and DPB), but refuses a peak above the startup one; Pyroshine's rate adaptation asks for any target and takes the accepted one. Failed attempts can consume display order. |
 | `0011-context-keep-a-graphics-queue-beside-compute.patch` | A context that creates its own device also creates a queue on the first graphics-and-compute family, exposes it as `graphics_queue_family()`/`graphics_queue()`, and shares encoder input images with it; the graphics queue gets its own lock in upstream's per-queue `QueueLocks`. Adopted devices report their compute family. | Upstream selects a compute family without graphics when the device has one (RADV, NVIDIA), which left no graphics queue. Pyroshine's `conversion_queue = "graphics"` converts there to avoid compute-queue starvation under a GPU-bound game. |
-| `0012-encoder-signal-the-sRGB-transfer-for-sRGB-encoded-in.patch` | Add `ColorDescription::srgb()` (H.273 transfer 13) and map it to the AV1 sRGB transfer; H.264/H.265 VUI carry the code point as is. | Pyroshine converts sRGB framebuffers to YCbCr without a transfer change. Signaled as BT.709 transfer, decoders apply BT.1886 and show SDR darker and with more contrast than the host (and than PyroWave, which signals sRGB). |
+| `0012-encoder-signal-the-sRGB-transfer-for-sRGB-encoded-in.patch` | Add `ColorDescription::srgb()` (H.273 transfer 13); H.264/H.265 VUI and, since upstream v0.18, AV1 carry the code point as is. | Pyroshine converts sRGB framebuffers to YCbCr without a transfer change. Signaled as BT.709 transfer, decoders apply BT.1886 and show SDR darker and with more contrast than the host (and than PyroWave, which signals sRGB). |
 | `0013-encoder-signal-the-4-2-0-chroma-sample-position.patch` | Add `ColorDescription::chroma_location` (`ChromaLocation`, default `Left`), written as H.264/H.265 VUI `chroma_loc_info` and AV1 `chroma_sample_position`, for 4:2:0 only. | Upstream always signals left-sited 4:2:0 chroma, which its own RGB conversion produces. Pyroshine's converter centers H.264/HEVC chroma (2x2 mean) and left-sites AV1 chroma, which has no centered code. |
 | `0014-host-query-reset-for-idle-query-pools.patch` | Query and enable Vulkan 1.2 `hostQueryReset` when supported on an owned device; expose `VideoContext::has_host_query_reset()` and use `vkResetQueryPool` for idle per-slot encoder queries, retaining command-buffer resets as fallback. Adopted devices report unsupported. | RADV implements `vkCmdResetQueryPool` with a meta-compute dispatch. Encoder slots return to recording only after their encode fence signals, and the converter waits its fence before reuse, so the host resets avoid that dispatch without resetting in-flight queries. |
 | `0015-direct-storage-input-slots.patch` | Query driver support for `VIDEO_ENCODE_SRC_KHR \| TRANSFER_DST \| TRANSFER_SRC \| STORAGE` with `MUTABLE_FORMAT \| EXTENDED_USAGE` on 2-plane YCbCr encode inputs; when supported, allocate per-slot `PLANE_0`/`PLANE_1` integer `STORAGE` views (`R8_UINT`/`R8G8_UINT` or `R16_UINT`/`R16G16_UINT`) and expose them via `InputSlot::storage_views()`. Strip `STORAGE` from the multi-planar video encode view. | Lets `InputConverter` write converted luma and chroma samples directly into the encoder input image, eliminating the 25–50 MB/frame staging buffer copy on bandwidth-constrained GPUs (cutting 4K P010 conversion on Radeon 760M from ~2.46 ms to ~1.30 ms) while falling back cleanly on drivers without direct storage support. |
@@ -95,6 +95,16 @@ destroys a device it created. Patch 0010's `set_bitrate` sits beside the new
 fixed left-sited chroma location; patch 0016's `PacketBufferPool` import joins
 `FrameRate`. Patch 0003's changes to `codec.rs` and the H.264/H.265 `init.rs`
 merged with upstream's acknowledged-reference changes without edits.
+
+Upstream v0.17.0 adds packed 4:4:4 (`EncodeConfig::with_packed_yuv444`, only in its
+own colour converter) and `VideoContext::supports_encode_size`. Patch 0003 makes
+that check use `EncoderCapabilities`, the rule the encoder itself follows, and
+drops upstream's second copy of the rule (`aligned_extent`).
+
+Upstream v0.18.0 writes the AV1 level that the picture size and frame rate need
+instead of always 3.1, adds BT.601 output and passes the H.273 colour code points
+to AV1 unchanged. Patch 0006 computes the level from its own frame extent, and
+patch 0012 no longer needs its AV1 mapping.
 
 Pyroshine converts frames itself and submits them with
 `Encoder::submit(Frame::input(slot))` from a YUV `Source`, so none of upstream's

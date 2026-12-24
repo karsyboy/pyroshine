@@ -1,4 +1,4 @@
-use super::{Av1, MIN_BITSTREAM_BUFFER_SIZE};
+use super::{Av1, MIN_BITSTREAM_BUFFER_SIZE, level};
 use crate::encoder::references::ReferenceSet;
 
 use crate::converter::RgbFormat;
@@ -105,6 +105,17 @@ impl Av1 {
         let frame_extent = common
             .capabilities
             .av1_frame_extent(config.dimensions.width, config.dimensions.height)?;
+        let rate = config.frame_rate;
+        let frame_rate = rate.numerator.div_ceil(rate.denominator.max(1));
+        let seq_level_idx = level::level_for(
+            &level::Needs {
+                width: frame_extent.width,
+                height: frame_extent.height,
+                frame_rate,
+            },
+            av1_caps.max_level,
+        );
+        info!("AV1 level {seq_level_idx} (as StdVideoAV1Level)");
 
         let codec = Av1 {
             frame_num: 0,
@@ -116,6 +127,7 @@ impl Av1 {
             bidirectional_reference_name_mask: av1_caps.bidirectional_compound_reference_name_mask,
             bidirectional_past_count,
             frame_extent,
+            seq_level_idx,
         };
         debug!(
             "AV1 coded picture alignment {}x{}: frames are coded at {}x{}",

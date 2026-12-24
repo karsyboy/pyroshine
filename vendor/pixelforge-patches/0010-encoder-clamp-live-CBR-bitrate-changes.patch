@@ -13,10 +13,10 @@ display order of the next encode attempt.
  1 file changed, 107 insertions(+)
 
 diff --git a/src/encoder/api.rs b/src/encoder/api.rs
-index 2db8e90..1cd961f 100644
+index 57df670..63ab140 100644
 --- a/src/encoder/api.rs
 +++ b/src/encoder/api.rs
-@@ -254,6 +254,25 @@ impl Encoder {
+@@ -258,6 +258,25 @@ impl Encoder {
          self.inner.common().config.frame_rate
      }
  
@@ -42,7 +42,7 @@ index 2db8e90..1cd961f 100644
      /// The encoder's input image for the next frame, to write it in place.
      ///
      /// Write the frame into [`InputSlot::image`] and submit it with
-@@ -699,3 +718,91 @@ fn create_codec_encoder(
+@@ -707,3 +726,91 @@ fn create_codec_encoder(
          Codec::AV1 => Box::new(super::av1::Av1::create(context, config, rgb_input)?),
      })
  }
@@ -134,6 +134,3 @@ index 2db8e90..1cd961f 100644
 +        }
 +    }
 +}
--- 
-2.56.1
-

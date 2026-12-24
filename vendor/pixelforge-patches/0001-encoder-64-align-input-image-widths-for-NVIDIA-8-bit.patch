@@ -19,11 +19,11 @@ columns.
  3 files changed, 39 insertions(+), 4 deletions(-)
 
 diff --git a/src/encoder/codec.rs b/src/encoder/codec.rs
-index 54af376..206d837 100644
+index af22c10..3f1a944 100644
 --- a/src/encoder/codec.rs
 +++ b/src/encoder/codec.rs
-@@ -1309,6 +1309,26 @@ pub(crate) fn query_video_caps(
-     })
+@@ -1327,6 +1327,26 @@ pub(crate) fn aligned_extent(
+     )
  }
  
 +/// Width of the encoder input images for a coded width.
@@ -49,7 +49,7 @@ index 54af376..206d837 100644
  /// Query capabilities, create the video session, DPB images, command resources,
  /// the encode pipeline and the GOP structure — the ~85% of encoder
  /// initialization that is identical across codecs.
-@@ -1595,8 +1615,8 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
+@@ -1607,8 +1627,8 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
  
      let pipeline = EncodePipeline::new(&PipelineConfig {
          context,
@@ -117,6 +117,3 @@ index 57d410a..1c8fcb6 100644
      #[test]
      fn test_align_up() {
          assert_eq!(align_up(130, 64), 192);
--- 
-2.56.1
-

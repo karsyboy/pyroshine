@@ -200,6 +200,3 @@ index 1c62b1a..2367362 100644
      let coded_extent = public_caps.coded_extent(config.codec, width, height)?;
      let input_image_extent = public_caps.input_image_extent(config.codec, width, height)?;
      let aligned_width = coded_extent.width;
--- 
-2.56.1
-

@@ -34,29 +34,39 @@ ANV reports no alignment yet codes 8x8-aligned frames.
  6 files changed, 104 insertions(+), 47 deletions(-)
 
 diff --git a/src/encoder/av1/init.rs b/src/encoder/av1/init.rs
-index 082dee3..e135be4 100644
+index 66972a7..7d926a4 100644
 --- a/src/encoder/av1/init.rs
 +++ b/src/encoder/av1/init.rs
-@@ -102,6 +102,9 @@ impl Av1 {
+@@ -102,17 +102,15 @@ impl Av1 {
              av1_caps.bidirectional_compound_reference_name_mask
          );
          let common = init.common;
+-        let coded_size = super::coded_size(
+-            config.dimensions.width,
+-            config.dimensions.height,
+-            av1_caps.coded_picture_alignment,
+-        );
 +        let frame_extent = common
 +            .capabilities
 +            .av1_frame_extent(config.dimensions.width, config.dimensions.height)?;
- 
-         let codec = Av1 {
-             frame_num: 0,
-@@ -112,18 +115,14 @@ impl Av1 {
+         let rate = config.frame_rate;
+         let frame_rate = rate.numerator.div_ceil(rate.denominator.max(1));
+         let seq_level_idx = level::level_for(
+             &level::Needs {
+-                width: coded_size.width,
+-                height: coded_size.height,
++                width: frame_extent.width,
++                height: frame_extent.height,
+                 frame_rate,
+             },
+             av1_caps.max_level,
+@@ -128,15 +126,15 @@ impl Av1 {
              single_reference_name_mask: av1_caps.single_reference_name_mask,
              bidirectional_reference_name_mask: av1_caps.bidirectional_compound_reference_name_mask,
              bidirectional_past_count,
--            coded_size: super::coded_size(
--                config.dimensions.width,
--                config.dimensions.height,
--                av1_caps.coded_picture_alignment,
--            ),
+-            coded_size,
 +            frame_extent,
+             seq_level_idx,
          };
          debug!(
              "AV1 coded picture alignment {}x{}: frames are coded at {}x{}",
@@ -70,18 +80,26 @@ index 082dee3..e135be4 100644
  
          let mut encoder = CodecEncoder { common, codec };
 diff --git a/src/encoder/av1/mod.rs b/src/encoder/av1/mod.rs
-index 80ada33..992115f 100644
+index d9d889b..c4b1184 100644
 --- a/src/encoder/av1/mod.rs
 +++ b/src/encoder/av1/mod.rs
-@@ -56,21 +56,10 @@ pub(crate) struct Av1 {
+@@ -57,26 +57,15 @@ pub(crate) struct Av1 {
      /// How many references shown before it a frame that predicts from both
      /// directions uses. It uses one shown after it.
      bidirectional_past_count: u32,
 -    /// The frame size the device codes: the display size aligned up to
 -    /// `codedPictureAlignment`. The sequence header must allow it.
 -    coded_size: vk::Extent2D,
--}
--
+-    /// `seq_level_idx` for operating point 0, chosen from `coded_size` and
++    /// Frame size on the coded picture grid (`max_frame_*` and every
++    /// picture's `codedExtent`); see
++    /// [`EncoderCapabilities::av1_frame_extent`](crate::EncoderCapabilities::av1_frame_extent).
++    frame_extent: vk::Extent2D,
++    /// `seq_level_idx` for operating point 0, chosen from `frame_extent` and
+     /// the frame rate and capped by `VkVideoEncodeAV1CapabilitiesKHR::max_level`.
+     seq_level_idx: ash::vk::native::StdVideoAV1Level,
+ }
+ 
 -/// The frame size a device that codes pictures at `alignment` gives a frame
 -/// of `width` x `height`. The Vulkan spec lets the implementation enlarge the
 -/// coded frame to its alignment; the render size still crops to the display
@@ -92,14 +110,12 @@ index 80ada33..992115f 100644
 -        width: align(width, alignment.width.max(8)),
 -        height: align(height, alignment.height.max(8)),
 -    }
-+    /// Frame size on the coded picture grid (`max_frame_*` and every
-+    /// picture's `codedExtent`); see
-+    /// [`EncoderCapabilities::av1_frame_extent`](crate::EncoderCapabilities::av1_frame_extent).
-+    frame_extent: vk::Extent2D,
- }
- 
+-}
+-
  /// The order hint of the frame with POC `poc`: its place in display order
-@@ -274,19 +263,6 @@ mod tests {
+ /// since the key frame, in the 8 bits the sequence header gives it.
+ fn order_hint(poc: i32) -> u32 {
+@@ -278,19 +267,6 @@ mod tests {
          assert_eq!(SUPERBLOCK_SIZE, 64);
      }
  
@@ -147,7 +163,7 @@ index a8ea0d1..b79774e 100644
          let setup_picture_resource = vk::VideoPictureResourceInfoKHR::default()
              .coded_offset(vk::Offset2D { x: 0, y: 0 })
 diff --git a/src/encoder/av1/session_params.rs b/src/encoder/av1/session_params.rs
-index 756d8df..7ca8e2d 100644
+index b0bc199..4fed94a 100644
 --- a/src/encoder/av1/session_params.rs
 +++ b/src/encoder/av1/session_params.rs
 @@ -18,10 +18,10 @@ impl Av1 {
@@ -288,6 +304,3 @@ index c76a981..8077f58 100644
                  fallback: Some(Access::Copy),
              },
              Conversion::Shader => InputPlan {
--- 
-2.56.1
-

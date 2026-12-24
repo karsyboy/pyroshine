@@ -26,19 +26,6 @@ impl Av1 {
         let frame_width_bits = 32 - (width - 1).leading_zeros();
         let frame_height_bits = 32 - (height - 1).leading_zeros();
 
-        let av1_color_primaries = match desc.color_primaries {
-            9 => ash::vk::native::StdVideoAV1ColorPrimaries_STD_VIDEO_AV1_COLOR_PRIMARIES_BT_2020,
-            _ => ash::vk::native::StdVideoAV1ColorPrimaries_STD_VIDEO_AV1_COLOR_PRIMARIES_BT_709,
-        };
-        let av1_transfer = match desc.transfer_characteristics {
-            13 => ash::vk::native::StdVideoAV1TransferCharacteristics_STD_VIDEO_AV1_TRANSFER_CHARACTERISTICS_SRGB,
-            16 => ash::vk::native::StdVideoAV1TransferCharacteristics_STD_VIDEO_AV1_TRANSFER_CHARACTERISTICS_SMPTE_2084,
-            _ => ash::vk::native::StdVideoAV1TransferCharacteristics_STD_VIDEO_AV1_TRANSFER_CHARACTERISTICS_BT_709,
-        };
-        let av1_matrix = match desc.matrix_coefficients {
-            9 => ash::vk::native::StdVideoAV1MatrixCoefficients_STD_VIDEO_AV1_MATRIX_COEFFICIENTS_BT_2020_NCL,
-            _ => ash::vk::native::StdVideoAV1MatrixCoefficients_STD_VIDEO_AV1_MATRIX_COEFFICIENTS_BT_709,
-        };
         let av1_full_range = if desc.full_range { 1 } else { 0 };
 
         let color_config_flags = ash::vk::native::StdVideoAV1ColorConfigFlags {
@@ -69,9 +56,10 @@ impl Av1 {
             subsampling_x,
             subsampling_y,
             reserved1: 0,
-            color_primaries: av1_color_primaries,
-            transfer_characteristics: av1_transfer,
-            matrix_coefficients: av1_matrix,
+            // AV1 numbers these as H.273 does.
+            color_primaries: desc.color_primaries.into(),
+            transfer_characteristics: desc.transfer_characteristics.into(),
+            matrix_coefficients: desc.matrix_coefficients.into(),
             // Only 4:2:0 carries a position (AV1 spec 5.5.2).
             chroma_sample_position: if subsampling_x == 1 && subsampling_y == 1 {
                 ash::vk::native::StdVideoAV1ChromaSamplePosition::from(
@@ -148,7 +136,7 @@ impl Av1 {
                     ),
             },
             operating_point_idc: 0,
-            seq_level_idx: 5, // Level 3.1
+            seq_level_idx: self.seq_level_idx as u8,
             seq_tier: 0,
             initial_display_delay_minus_1: 0,
             decoder_buffer_delay: 0,
