@@ -153,6 +153,7 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 		.unwrap();
 	let server = Webserver {
 		probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+		video: Default::default(),
 		listening_choices: Default::default(),
 		name: "ProbeTest".into(),
 		rtsp_port: 1,
@@ -206,6 +207,12 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 		String::from_utf8_lossy(&response)
 			.contains("<PyroWaveBandwidthProbeBytes>33554432</PyroWaveBandwidthProbeBytes>")
 	);
+	let info = String::from_utf8_lossy(&response).into_owned();
+	assert!(info.contains("<PyroWaveUdpProbeVersion>1</PyroWaveUdpProbeVersion>"));
+	assert!(info.contains("<PyroWaveCriticalFecPercentage>20</PyroWaveCriticalFecPercentage>"));
+	// The test's connection goes over loopback, whose MTU is 65536.
+	assert!(info.contains("<MaxVideoPacket>8192</MaxVideoPacket>"));
+	let unknown = unpaired.clone();
 	let response = request(server.clone(), Some(acceptor()), Some(unpaired), "/serverinfo").await;
 	let denied = String::from_utf8_lossy(&response);
 	assert!(denied.contains("status_code=\"401\""));
@@ -220,6 +227,31 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 	.await;
 	assert!(response.starts_with(b"HTTP/1.1 429"));
 	drop(permit);
+
+	// The test with UDP packets.
+	let token = "0123456789abcdef0123456789abcdef";
+	let good = format!("/pyrowave-udp-probe?kbps=5000&packetsize=256&token={token}&handshake=1");
+	let udp = |tls: Option<&rustls::ClientConfig>, path: &str| {
+		let (server, acceptor, tls, path) = (server.clone(), tls.map(|_| acceptor()), tls.cloned(), path.to_owned());
+		async move { String::from_utf8_lossy(&request(server, acceptor, tls, &path).await).into_owned() }
+	};
+	let status = |response: &str| response[9..12].to_owned();
+	assert_eq!(status(&udp(Some(&unknown), &good).await), "401");
+	assert_eq!(status(&udp(None, &good).await), "404");
+	let greedy = good.replace("5000", "4000000000");
+	assert_eq!(status(&udp(Some(&paired), &greedy).await), "400");
+	// A client that never says where it listens gets nothing.
+	let answer = udp(Some(&paired), &good).await;
+	assert_eq!(status(&answer), "200");
+	assert!(answer.to_lowercase().contains("x-pyrowave-udp-port: "), "{answer}");
+	assert!(answer.contains("<sent>0</sent>"), "{answer}");
+	let running = server.session_manager.start_network_test().unwrap();
+	assert_eq!(status(&udp(Some(&paired), &good).await), "429");
+	drop(running);
+	let game = super::security_tests::session_context([127, 0, 0, 1].into());
+	let _foreground = server.session_manager.reporting_session_for_test(game).await;
+	assert_eq!(status(&udp(Some(&paired), &good).await), "400");
+
 	let mut unsupported = server;
 	unsupported.supported_codecs = crate::healthcheck::CODEC_H264;
 	let response = request(unsupported, Some(acceptor()), Some(paired), "/pyrowave-bandwidth-probe").await;

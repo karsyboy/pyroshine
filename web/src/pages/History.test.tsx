@@ -149,6 +149,12 @@ describe("session detail", () => {
     expect(html).toContain("Spread across each frame&#x27;s bitrate window (host 2.5 Gb/s); the client reported no wired link (Wi-Fi or an older client)");
   });
 
+  it("says that the client measured the pace", () => {
+    const measured = { ...entry, video: { ...entry.video!, transport: { ...entry.video!.transport!, pacing: "measured", client_link_mbps: null } } };
+    const html = renderToStaticMarkup(<SessionDetail entry={measured} />);
+    expect(html).toContain("At the pace that the client&#x27;s network test found (host 2.5 Gb/s)");
+  });
+
   it("has no graphs for a session recorded before timelines were kept", () => {
     const html = renderToStaticMarkup(<SessionDetail entry={{ ...entry, timeline: undefined }} />);
     expect(html).not.toContain("Session graphs");

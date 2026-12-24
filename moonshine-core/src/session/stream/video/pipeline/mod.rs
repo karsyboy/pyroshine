@@ -55,6 +55,7 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::MediaDemand;
 use crate::session::stream::video::transport::VideoPacketMessage;
 use crate::session::stream::video::transport::fec_pool::fec_thread_pool;
+use crate::session::stream::video::transport::packet_size::JumboPath;
 use crate::session::stream::video::{ClientTelemetry, FrameStats, VideoCodec, VideoStreamConfig, VideoStreamContext};
 use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 
@@ -86,6 +87,7 @@ pub(crate) struct VideoPipeline {
 	pub start: StartWaiter,
 	pub demand: MediaDemand,
 	pub packets: mpsc::Sender<VideoPacketMessage>,
+	pub jumbo: Arc<JumboPath>,
 	pub hdr_metadata: watch::Sender<HdrModeState>,
 	pub stats: broadcast::Sender<FrameStats>,
 	pub telemetry: Arc<ClientTelemetry>,
@@ -130,6 +132,7 @@ impl VideoPipeline {
 			stop_cause: self.stop_cause,
 			authorization_rx: self.authorization,
 			handover: Handover::default(),
+			jumbo: self.jumbo,
 		};
 		let io = PipelineIo {
 			runtime,
@@ -174,6 +177,8 @@ struct VideoPipelineInner {
 	authorization_rx: AuthorizationReceiver,
 	/// From one encoder to the next while the client keeps playing.
 	handover: Handover,
+	/// Whether jumbo packets reach the client.
+	jumbo: Arc<JumboPath>,
 }
 
 impl VideoPipelineInner {

@@ -11,6 +11,7 @@ use tokio::net::UdpSocket;
 
 use super::link_budget;
 use super::pacing_timer::PacingTimer;
+use super::packet_size::JumboPath;
 use super::shard_batch::{ShardBatch, TransportCompletion, TransportOutcome};
 use crate::session::stream::ReadableUdpSocket;
 
@@ -25,6 +26,9 @@ const MAX_PACING_SEGMENTS: usize = 64;
 /// keeps a single drop within ~8.5% of such a block at about three times the
 /// sendmsg rate (≈11k/s at 2 Gb/s), which pacing already spreads.
 const MAX_GSO_SEGMENTS_PER_SEND: usize = 16;
+/// The same bound for jumbo packets: what 16 of the largest usual datagrams (1400 bytes and
+/// 48 of headers) hold.
+const MAX_GSO_BYTES_PER_SEND: usize = MAX_GSO_SEGMENTS_PER_SEND * 1448;
 
 /// Keep the uncontended raw-send path without keeping `EPOLLOUT` registered on
 /// Tokio's reactor. On the rare `WouldBlock`, dedicated `video-tx` threads wait
@@ -110,6 +114,11 @@ fn gso_segments_per_send(max_gso_segments: usize, shard_size: usize) -> usize {
 	max_gso_segments
 		.min(MAX_UDP_PAYLOAD.checked_div(shard_size).unwrap_or(0))
 		.max(1)
+}
+
+/// The datagrams a GSO send may hold, so that parity repairs the loss of all of them.
+fn segments_within_one_drop(shard_size: usize) -> usize {
+	MAX_GSO_SEGMENTS_PER_SEND.min(MAX_GSO_BYTES_PER_SEND.checked_div(shard_size).unwrap_or(0))
 }
 
 fn pacing_segments_per_send(shard_size: usize) -> usize {
@@ -416,6 +425,8 @@ pub(crate) struct SendStats {
 	pub max_pacing_lateness: Duration,
 	pub pacing_rebased: bool,
 	pub backpressure_rebases: u32,
+	/// The route does not carry datagrams of this size.
+	pub oversized: bool,
 }
 
 impl SendStats {
@@ -482,6 +493,7 @@ fn sleep_until_direct(
 /// but its chunk boundaries are paced from encoded bytes, negotiated bitrate,
 /// and actual per-frame wire bytes.
 pub(crate) struct UdpGsoSocket {
+	jumbo: Arc<JumboPath>,
 	/// Notes every datagram of a stream that adapts to the network.
 	send_log: Option<SendRecorder>,
 	#[cfg(test)]
@@ -527,7 +539,13 @@ impl std::os::fd::AsRawFd for UdpGsoSocket {
 
 impl UdpGsoSocket {
 	pub async fn new(address: &str, port: u16) -> std::io::Result<Self> {
-		let socket = ReadableUdpSocket::bind((address, port)).await?;
+		Self::bind((address, port)).await
+	}
+
+	pub(in crate::session::stream::video) async fn bind(
+		address: impl tokio::net::ToSocketAddrs,
+	) -> std::io::Result<Self> {
+		let socket = ReadableUdpSocket::bind(address).await?;
 		// Keep the OS default SO_SNDBUF (`net.core.wmem_default`, ~208 KiB); do
 		// not raise it. For UDP it is the only bound on what one socket queues
 		// below it, since sent bytes stay charged until the NIC completes them.
@@ -551,6 +569,7 @@ impl UdpGsoSocket {
 			faults: SendFaults::default(),
 			#[cfg(test)]
 			chunk_starts: Vec::new(),
+			jumbo: Arc::default(),
 			send_log: None,
 			socket,
 			udp_state,
@@ -565,6 +584,21 @@ impl UdpGsoSocket {
 	/// dedicated OS thread (`video-tx`) rather than a shared Tokio worker.
 	pub(crate) fn set_direct_pacing(&mut self, enabled: bool) {
 		self.direct_pacing = enabled;
+	}
+
+	/// Whether jumbo packets reach the client, for the packetizers.
+	pub(in crate::session::stream::video) fn jumbo_path(&self) -> Arc<JumboPath> {
+		self.jumbo.clone()
+	}
+
+	/// The route carries less than the stream's packets need, so stop sending such. Older
+	/// kernels answer that as they do without GSO, which is then used again.
+	pub(super) fn leave_jumbo_packets(&mut self) {
+		self.jumbo
+			.give_up("this computer's network does not carry them anymore");
+		if let Ok(state) = UdpSocketState::new(UdpSockRef::from(self.socket.as_std())) {
+			self.udp_state = state;
+		}
 	}
 
 	/// Note every datagram from now on, while `adaptation` is active.
@@ -596,7 +630,9 @@ impl UdpGsoSocket {
 	pub fn segments_per_send(&self, shard_size: usize) -> usize {
 		if !self.disable_gso && self.udp_state.max_gso_segments() > 1 {
 			gso_segments_per_send(
-				self.udp_state.max_gso_segments().min(MAX_GSO_SEGMENTS_PER_SEND),
+				self.udp_state
+					.max_gso_segments()
+					.min(segments_within_one_drop(shard_size)),
 				shard_size,
 			)
 		} else {
@@ -900,6 +936,7 @@ impl<S: FnMut() -> bool> ShardSend<'_, S> {
 				self.outcome.submitted_payload_bytes += shard.len();
 			},
 			Err(error) => {
+				self.stats.oversized |= error.raw_os_error() == Some(libc::EMSGSIZE);
 				self.outcome.last_error = Some(error.kind());
 				self.outcome.failed_datagrams += 1;
 			},
@@ -920,6 +957,7 @@ mod tests {
 		let udp_state = UdpSocketState::new(UdpSockRef::from(raw_socket.as_std())).unwrap();
 		(
 			UdpGsoSocket {
+				jumbo: Arc::default(),
 				send_log: None,
 				faults: SendFaults::default(),
 				chunk_starts: Vec::new(),
@@ -1265,10 +1303,14 @@ mod tests {
 		// One qdisc drop removes a whole GSO send. At the 25% FEC maximum, a
 		// 190-shard PyroWave block has 47 parity shards: two dropped groups
 		// must still be repairable.
-		let shard_size = 1392;
-		let segments = gso_segments_per_send(64.min(MAX_GSO_SEGMENTS_PER_SEND), shard_size);
-		assert_eq!(segments, MAX_GSO_SEGMENTS_PER_SEND);
+		// Every size that clients ask for without jumbo packets: up to 1400, and 48 more.
+		for shard_size in [1040, 1392, 1408, 1448] {
+			assert_eq!(segments_within_one_drop(shard_size), MAX_GSO_SEGMENTS_PER_SEND);
+		}
+		let segments = MAX_GSO_SEGMENTS_PER_SEND;
 		assert!(2 * segments <= 190 / 4);
+		// The same frame in jumbo packets has 32 data shards.
+		assert!(2 * segments_within_one_drop(8208) <= 32 / 4);
 	}
 
 	#[test]

@@ -74,6 +74,11 @@ pub struct VideoStreamContext {
 	/// Link whose burst share PyroWave frames are sent at, 0 to pace them at
 	/// the bitrate; resolved from `pyrowave_pacing` and both links at ANNOUNCE.
 	pub pacing_link_mbps: u64,
+
+	/// Pace in Mb/s at which a PyroWave client measured that frames reach it
+	/// whole (`path_test`). It replaces the pace from the links; 0 when there is
+	/// none, or `pyrowave_pacing` wants the bitrate's.
+	pub measured_pace_mbps: u64,
 }
 
 impl VideoStreamContext {
@@ -98,7 +103,7 @@ impl VideoStreamContext {
 				bitrate_bps,
 				frame_interval: std::time::Duration::from_secs(1) / self.fps.max(1),
 				link_bps,
-				burst_bps: link_budget::burst_bps(self.pacing_link_mbps),
+				burst_bps: self.pyrowave_burst_bps(),
 			})
 		} else {
 			Some(FramePacing {
@@ -111,6 +116,14 @@ impl VideoStreamContext {
 				link_bps,
 				burst_bps: link_budget::conventional_burst_bps(bitrate_bps, path_link),
 			})
+		}
+	}
+
+	/// Bits per second a PyroWave frame is sent at; 0 spreads it across its bitrate window.
+	pub(crate) fn pyrowave_burst_bps(&self) -> u64 {
+		match self.measured_pace_mbps {
+			0 => link_budget::burst_bps(self.pacing_link_mbps),
+			measured => measured.saturating_mul(1_000_000),
 		}
 	}
 
@@ -214,6 +227,7 @@ impl VideoStreamContext {
 			link_mbps,
 			client_link_mbps,
 			pacing_link_mbps,
+			measured_pace_mbps,
 		} = requested;
 		let mut changed = Vec::new();
 		macro_rules! changed {
@@ -241,6 +255,7 @@ impl VideoStreamContext {
 		changed!(link_mbps, "host link speed");
 		changed!(client_link_mbps, "client link speed");
 		changed!(pacing_link_mbps, "PyroWave pacing");
+		changed!(measured_pace_mbps, "measured PyroWave pace");
 		if self.format.codec != format.codec {
 			changed.push("codec");
 		}

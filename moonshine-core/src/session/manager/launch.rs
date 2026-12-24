@@ -20,8 +20,10 @@ impl<B: SessionBackend> SessionCore<B> {
 	/// Initialize a new session with the provided context.
 	///
 	/// The session is not launched until `launch_session` is called. A
-	/// previous session that is still stopping is awaited first.
+	/// previous session that is still stopping is awaited first, and a client's
+	/// network test ends: the game needs the network, and the video stream its port.
 	pub(crate) async fn initialize_session(&self, mut context: SessionContext) -> Result<(), SessionFailure> {
+		let _no_test = self.network_tests.hold_off().await;
 		let (ticket, keys_tx, foreground_tx, cause) = loop {
 			let mut guard = self.lock().await;
 			if self.shutdown.is_shutdown_triggered() {

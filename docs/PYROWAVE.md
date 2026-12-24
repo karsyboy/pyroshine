@@ -195,6 +195,11 @@ pacing, because an access point or slower hop downstream would drop or queue
 the burst. `link` also uses link pacing when only one end is known; `bitrate`
 never does. ANNOUNCE logs the resolved mode and burst rate.
 
+A client can also measure the pace at which whole frames reach it
+([network test](CLIENT_INTEGRATION.md#network-test)) and send it as
+`x-ss-video[0].pyrowavePaceMbps`. In the `auto` and `link` modes it then replaces the
+80% share, on any kind of network, until the client moves to another one.
+
 Within that window, the sender's schedule is the same in both modes. The schedule is anchored to the
 capture timestamp, so GPU encode time consumes part of the window rather than
 being added to it. The sender distributes chunks across the remaining time
@@ -213,7 +218,9 @@ rather than overflowing the host's transmit queue.
 A GSO send carries at most 16 datagrams. The qdisc holds each send as one
 skb, and an AQM qdisc such as `fq_codel` drops whole skbs: a full 64 KiB send
 (47 datagrams at 1392-byte shards) is a quarter of a 190-shard FEC block, more
-than the 25% parity maximum repairs, while 16 stay within it twice over.
+than the 25% parity maximum repairs, while 16 stay within it twice over. A send of
+[jumbo packets](CLIENT_INTEGRATION.md#jumbo-packets) holds no more bytes than that, which is
+two of the largest.
 
 Those drops happen after `sendmsg` succeeded and reach no socket or UDP
 counter (`UdpSndbufErrors` counts send-buffer waits the sender retries). The

@@ -16,6 +16,7 @@ use crate::session::stream::video::handle::{ReferenceReport, VideoReconfigureCom
 use crate::session::stream::video::rate::RateReceiver;
 use crate::session::stream::video::transport::VideoPacketMessage;
 use crate::session::stream::video::transport::fec::{FrameFecStatus, LossReport};
+use crate::session::stream::video::transport::packet_size::JumboPath;
 use crate::session::stream::video::transport::rtp_clock::RtpClock;
 use crate::session::stream::video::{ClientTelemetry, FrameStats, VideoStreamConfig, VideoStreamContext};
 
@@ -86,6 +87,7 @@ pub(super) struct ConsumerOutputs {
 	pub(super) context: VideoStreamContext,
 	pub(super) config: VideoStreamConfig,
 	pub(super) handover: Handover,
+	pub(super) jumbo: Arc<JumboPath>,
 }
 
 impl ConsumerOutputs {

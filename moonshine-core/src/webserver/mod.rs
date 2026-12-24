@@ -18,7 +18,7 @@ use crate::{
 	extensions::HostOffers,
 	hardware_metrics::HardwareMetrics,
 	ingress::Ingress,
-	session::{frame_limit::FrameLimitConfig, manager::SessionManager},
+	session::{frame_limit::FrameLimitConfig, manager::SessionManager, stream::video::VideoStreamConfig},
 	tls::TlsAcceptor,
 };
 
@@ -48,6 +48,7 @@ mod listening;
 mod native_api;
 mod network_path;
 mod parameters;
+mod path_test;
 mod power;
 mod replacement;
 mod responses;
@@ -121,6 +122,7 @@ pub struct Webserver {
 	/// Pending confirmations of `/launch` replacing the running application.
 	replacements: std::sync::Arc<std::sync::Mutex<ReplacementConfirmations>>,
 	shutdown: ShutdownManager<ShutdownReason>,
+	video: VideoStreamConfig,
 	/// What clients last switched for their listeners.
 	listening_choices: std::sync::Arc<listening::ListeningChoices>,
 	limits: WebLimits,
@@ -179,6 +181,7 @@ impl Webserver {
 				.collect(),
 			power: Default::default(),
 			replacements: Default::default(),
+			video: settings.stream.video.clone(),
 			listening_choices: Default::default(),
 			shutdown,
 			limits: WebLimits::default(),
@@ -250,6 +253,9 @@ impl Webserver {
 			(&Method::GET, "/pair") if !caller.https => self.pair(params, &caller).await,
 			(&Method::GET, "/pyrowave-bandwidth-probe") if caller.https => {
 				return Ok(self.bandwidth_probe(&caller).await);
+			},
+			(&Method::GET, path_test::PATH) if caller.https => {
+				return Ok(self.path_test(&params, &caller).await);
 			},
 			(_, path) if caller.https && path.starts_with(native_api::PREFIX) => {
 				self.native_api(request, &caller).await

@@ -14,9 +14,11 @@ use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::VideoStreamContext;
 use crate::session::stream::video::pyrowave_protocol::{
-	BITSTREAM_ID, CLIENT_WIRELESS_ATTRIBUTE, LINK_MBPS_ATTRIBUTE, PyroWaveDialect, record_client_follows_hdr_mode,
+	BITSTREAM_ID, CLIENT_WIRELESS_ATTRIBUTE, LINK_MBPS_ATTRIBUTE, MEASURED_PACE_ATTRIBUTE, PyroWaveDialect,
+	record_client_follows_hdr_mode,
 };
-use crate::session::stream::video::transport::link_budget;
+use crate::session::stream::video::transport::link_budget::{self, PyroWavePacing};
+use crate::session::stream::video::transport::packet_size;
 use crate::session::stream::video::{
 	BitDepth, ColorRange, NegotiatedVideoFormat, VideoChromaSampling, VideoCodec, video_bitrate_within,
 };
@@ -122,6 +124,7 @@ struct PyroWaveOptions {
 	dialect: Option<PyroWaveDialect>,
 	sdr_as_sdr: bool,
 	client_link_mbps: u64,
+	measured_pace_mbps: u64,
 }
 
 impl PyroWaveOptions {
@@ -130,6 +133,7 @@ impl PyroWaveOptions {
 		Ok(Self {
 			sdr_as_sdr: negotiated_pyrowave_sdr_as_sdr(dialect, sdp),
 			client_link_mbps: negotiated_client_link_mbps(dialect.is_some(), sdp),
+			measured_pace_mbps: negotiated_pace_mbps(dialect.is_some(), sdp),
 			dialect,
 		})
 	}
@@ -234,9 +238,8 @@ impl RtspServer {
 		encryption: &Encryption,
 		grant: &StreamAuthorization,
 	) -> Result<VideoStreamContext, Refusal> {
-		let packet_size = self
-			.video_config
-			.clamp_packet_size(output.packet_size, encryption.video);
+		let packet_size = packet_size::admit(output.packet_size, encryption.video, grant.client_ip());
+		let packet_size = self.video_config.clamp_packet_size(packet_size, encryption.video);
 		if packet_size != output.packet_size {
 			tracing::info!(
 				"Clamping client video packet size from {} to {packet_size} bytes.",
@@ -331,9 +334,10 @@ impl RtspServer {
 			link_mbps: link_budget::host_link_mbps(grant.client_ip()),
 			client_link_mbps: pyrowave.client_link_mbps,
 			pacing_link_mbps: 0,
+			measured_pace_mbps: 0,
 		};
 		if codec == VideoCodec::PyroWave {
-			self.fit_pyrowave_to_link(&mut video);
+			self.fit_pyrowave_to_link(&mut video, pyrowave.measured_pace_mbps);
 		}
 		// Reject before the session manager pauses or reconfigures anything.
 		video.validate().map_err(|reason| {
@@ -404,7 +408,10 @@ impl RtspServer {
 
 	/// Choose how PyroWave frames are paced, and keep the bitrate within what
 	/// the host's own link can send.
-	fn fit_pyrowave_to_link(&self, video: &mut VideoStreamContext) {
+	fn fit_pyrowave_to_link(&self, video: &mut VideoStreamContext, measured_pace_mbps: u64) {
+		if self.video_config.pyrowave_pacing != PyroWavePacing::Bitrate {
+			video.measured_pace_mbps = measured_pace_mbps;
+		}
 		video.pacing_link_mbps = link_budget::pacing_link_mbps(
 			self.video_config.pyrowave_pacing,
 			video.link_mbps,
@@ -414,9 +421,11 @@ impl RtspServer {
 			mode = ?self.video_config.pyrowave_pacing,
 			host_link_mbps = video.link_mbps,
 			client_link_mbps = video.client_link_mbps,
-			burst_bps = link_budget::burst_bps(video.pacing_link_mbps),
+			burst_bps = video.pyrowave_burst_bps(),
 			"PyroWave frames are {}",
-			if video.pacing_link_mbps == 0 {
+			if video.measured_pace_mbps > 0 {
+				"sent at the pace the client measured"
+			} else if video.pacing_link_mbps == 0 {
 				"spread across their bitrate window"
 			} else {
 				"sent at the wired link's burst share"
@@ -593,6 +602,18 @@ pub(super) fn negotiated_client_link_mbps(pyrowave: bool, session: &sdp_types::S
 		return 0;
 	}
 	mbps
+}
+
+/// The pace at which a PyroWave client measured that frames reach it whole
+/// ([`path_test`](crate::session::stream::video::path_test)); 0 without one, or for a value
+/// that no test gives.
+pub(super) fn negotiated_pace_mbps(pyrowave: bool, session: &sdp_types::Session) -> u64 {
+	unique_sdp_attribute(session, MEASURED_PACE_ATTRIBUTE)
+		.ok()
+		.flatten()
+		.and_then(|value| value.parse().ok())
+		.filter(|mbps| pyrowave && (5..10_000).contains(mbps))
+		.unwrap_or(0)
 }
 
 /// Whether a record-framed PyroWave client presents by the control stream's
