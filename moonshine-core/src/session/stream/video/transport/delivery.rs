@@ -11,6 +11,7 @@ use async_shutdown::ShutdownManager;
 use tokio::sync::{mpsc, watch};
 
 use super::gso_socket::{FramePacing, SendStats, UdpGsoSocket, duration_micros_u64};
+use super::loss_pace::LossPace;
 use super::shard_batch::{CompletionDisposition, ShardBatch};
 use crate::session::AuthorizationReceiver;
 use crate::session::authorization::{MediaStream, StreamAuthorization};
@@ -72,6 +73,7 @@ pub(in crate::session::stream::video) struct PacketSender {
 	pub(in crate::session::stream::video) fps: u32,
 	pub(in crate::session::stream::video) log_stats: bool,
 	pub(in crate::session::stream::video) counters: Arc<StreamCounters>,
+	pub(in crate::session::stream::video) loss_pace: Arc<LossPace>,
 }
 
 impl PacketSender {
@@ -281,6 +283,7 @@ impl Delivery {
 				ready,
 			} => {
 				self.sender.pacing = context.frame_pacing();
+				self.sender.loss_pace.reset();
 				self.sender.fps = context.fps;
 				self.sender.generation = generation;
 				self.paused = false;
@@ -362,7 +365,8 @@ impl Delivery {
 		};
 		let pacing = sender
 			.pacing
-			.map(|pacing| if roamed { pacing.on_an_unknown_link() } else { pacing });
+			.map(|pacing| if roamed { pacing.on_an_unknown_link() } else { pacing })
+			.map(|pacing| sender.loss_pace.apply(pacing, Instant::now()));
 		let should_stop = move || {
 			if authorization.has_changed().unwrap_or(false) {
 				authorized = authorization.borrow_and_update().generation() == generation;

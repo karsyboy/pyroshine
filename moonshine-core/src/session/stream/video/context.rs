@@ -99,6 +99,7 @@ impl VideoStreamContext {
 				frame_interval: std::time::Duration::from_secs(1) / self.fps.max(1),
 				link_bps,
 				burst_bps: link_budget::burst_bps(self.pacing_link_mbps),
+				group: None,
 			})
 		} else {
 			Some(FramePacing {
@@ -110,6 +111,7 @@ impl VideoStreamContext {
 				frame_interval: std::time::Duration::ZERO,
 				link_bps,
 				burst_bps: link_budget::conventional_burst_bps(bitrate_bps, path_link),
+				group: None,
 			})
 		}
 	}

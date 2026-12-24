@@ -9,6 +9,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 // production sender so its datagrams leave with the stream's GSO cadence and pacing.
 use super::adaptation::AdaptationSource;
 use super::transport::fec::{FrameFecStatus, LossReport};
+use super::transport::loss_pace::LossPace;
 
 use super::context::VideoStreamContext;
 use super::transport::VideoPacketMessage;
@@ -31,6 +32,8 @@ pub(crate) struct VideoStreamHandle {
 	pub(super) reset_tx: std::sync::mpsc::Sender<pipeline::EpochActivation>,
 	pub(super) fec_feedback_tx: watch::Sender<FrameFecStatus>,
 	pub(super) loss_report_tx: watch::Sender<LossReport>,
+	/// Slows the packets down when the client loses frames.
+	pub(super) loss_pace: std::sync::Arc<LossPace>,
 	/// Totals of the client's FEC reports, for management telemetry.
 	pub(super) counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 	/// Times and rates for the client's statistics overlay.
@@ -202,6 +205,7 @@ impl VideoStreamHandle {
 			"Received Moonlight frame FEC status"
 		);
 		self.counters.record_fec_status(&status);
+		self.loss_pace.report(&status, std::time::Instant::now());
 		let serial = self.fec_feedback_tx.borrow().serial.wrapping_add(1).max(1);
 		status.serial = serial;
 		self.fec_feedback_tx.send_replace(status);
@@ -239,6 +243,7 @@ impl VideoStreamHandle {
 			fec_feedback_tx: watch::channel(FrameFecStatus::default()).0,
 			loss_report_tx: watch::channel(LossReport::default()).0,
 			counters: Default::default(),
+			loss_pace: Default::default(),
 			telemetry: Default::default(),
 			stats: broadcast::channel(256).0,
 			packet_tx,

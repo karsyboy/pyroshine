@@ -156,9 +156,22 @@ pub(crate) struct FramePacing {
 	/// ([`super::link_budget::burst_bps`]); 0 spreads every frame across its
 	/// bitrate window. The frame still never goes slower than the bitrate.
 	pub burst_bps: u64,
+	/// The most time at `burst_bps` that the datagrams of one send may take;
+	/// `None` for sends as large as GSO makes them.
+	pub group: Option<Duration>,
 }
 
 impl FramePacing {
+	/// How many of a frame's datagrams leave together, at most `segments`.
+	fn segments_per_send(&self, segments: usize, datagram_bytes: usize) -> usize {
+		let Some(group) = self.group else {
+			return segments;
+		};
+		let bytes = u128::from(self.burst_bps / 8) * group.as_nanos() / 1_000_000_000;
+		let fitting = usize::try_from(bytes / datagram_bytes.max(1) as u128).unwrap_or(usize::MAX);
+		fitting.clamp(1, segments)
+	}
+
 	/// The pacing for a client that left the link it was made for: a PyroWave
 	/// frame spreads across its bitrate window again. The burst of a conventional
 	/// frame depends on the bitrate, and `link_bps` on this host.
@@ -644,11 +657,15 @@ impl UdpGsoSocket {
 			log.frame = log.frame.wrapping_add(1);
 		}
 		let gso = !self.disable_gso && self.udp_state.max_gso_segments() > 1;
+		let header_size = network_header_size(addr);
 		let segments_per_send = self.segments_per_send(shard_size);
+		let segments_per_send = pacing.map_or(segments_per_send, |pacing| {
+			pacing.segments_per_send(segments_per_send, shard_size + header_size)
+		});
 		stats.gso_segments_per_send = if gso { segments_per_send } else { 0 };
 		let chunk_bytes = segments_per_send.saturating_mul(shard_size).max(shard_size);
 		let mut pacer = self.schedule(batch, pacing, started, &mut stats);
-		let header_size = network_header_size(addr) as u64;
+		let header_size = header_size as u64;
 
 		let (bytes, outcome) = batch.transport_parts();
 		let mut send = ShardSend {
@@ -941,6 +958,7 @@ mod tests {
 			frame_interval: Duration::from_secs(1) / 60,
 			link_bps: 0,
 			burst_bps: 0,
+			group: None,
 		}
 	}
 
@@ -1483,11 +1501,13 @@ mod tests {
 			frame_interval: Duration::from_millis(16),
 			link_bps: 2_000_000_000,
 			burst_bps: 800_000_000,
+			group: None,
 		};
 		assert_eq!(
 			link_paced.on_an_unknown_link(),
 			FramePacing {
 				burst_bps: 0,
+				group: None,
 				..link_paced
 			}
 		);

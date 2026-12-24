@@ -76,6 +76,7 @@ async fn pause_and_stop_interrupt_blocked_network_work_and_release_all_credits()
 			fps: 120,
 			log_stats: false,
 			counters: Default::default(),
+			loss_pace: Default::default(),
 		}
 		.spawn(handle.start.waiter(), worker(&stop));
 		handle.trigger();
@@ -177,6 +178,7 @@ async fn paced_sender(
 		fps: 120,
 		log_stats: false,
 		counters: Default::default(),
+		loss_pace: Default::default(),
 	}
 	.spawn(handle.start.waiter(), worker(stop));
 	handle.trigger();
@@ -218,6 +220,7 @@ async fn pyrowave_credits_overlap_paced_sends_within_their_bound() {
 		frame_interval: Duration::from_millis(12),
 		link_bps: 0,
 		burst_bps: 0,
+		group: None,
 	};
 	let window = Duration::from_millis(5);
 	let stop = ShutdownManager::new();
@@ -326,6 +329,7 @@ async fn pyrowave_credits_bound_a_stalled_link_and_pause_returns_them() {
 		frame_interval: Duration::from_millis(12),
 		link_bps: 0,
 		burst_bps: 0,
+		group: None,
 	};
 	let stop = ShutdownManager::new();
 	let mut socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
@@ -418,6 +422,7 @@ async fn encoded_frames_reach_only_the_current_started_browser_generation() {
 		fps: 60,
 		log_stats: false,
 		counters: Default::default(),
+		loss_pace: Default::default(),
 	}
 	.spawn(start.waiter(), worker(&stop));
 	let credits = std::sync::Arc::new(AtomicUsize::new(0));
@@ -498,6 +503,7 @@ async fn queued_pause_notification_cannot_pause_the_following_epoch() {
 		fps: 60,
 		log_stats: false,
 		counters: Default::default(),
+		loss_pace: Default::default(),
 	}
 	.spawn(start.waiter(), worker(&stop));
 	let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -561,10 +567,12 @@ async fn reconnect_ping_cannot_deliver_old_batches_before_epoch_activation() {
 			frame_interval: Duration::from_secs(1) / 120,
 			link_bps: 0,
 			burst_bps: 0,
+			group: None,
 		}),
 		fps: 120,
 		log_stats: false,
 		counters: Default::default(),
+		loss_pace: Default::default(),
 	}
 	.spawn(start.waiter(), worker(&stop));
 	start.open();
@@ -651,6 +659,7 @@ async fn spawn_unstarted(
 		fps: 60,
 		log_stats: false,
 		counters: Default::default(),
+		loss_pace: Default::default(),
 	}
 	.spawn(start.waiter(), worker(stop));
 	(address, id, tx)
@@ -883,6 +892,7 @@ async fn endpoint_discovery_is_bound_to_the_authorized_generation() {
 		fps: 60,
 		log_stats: false,
 		counters: Default::default(),
+		loss_pace: Default::default(),
 	}
 	.spawn(start.waiter(), worker(&stop));
 	start.open();
@@ -998,6 +1008,7 @@ async fn authorization_replacement_stops_old_endpoint_delivery() {
 		fps: 60,
 		log_stats: false,
 		counters: Default::default(),
+		loss_pace: Default::default(),
 	}
 	.spawn(start.waiter(), worker(&stop));
 	start.open();
@@ -1087,6 +1098,7 @@ async fn authorization_replacement_interrupts_a_blocked_send() {
 		fps: 120,
 		log_stats: false,
 		counters: Default::default(),
+		loss_pace: Default::default(),
 	}
 	.spawn(start.waiter(), worker(&stop));
 	start.open();
@@ -1156,6 +1168,7 @@ async fn resumed_media_waits_for_the_current_video_endpoint() {
 		fps: 60,
 		log_stats: false,
 		counters: Default::default(),
+		loss_pace: Default::default(),
 	}
 	.spawn(start.waiter(), worker(&stop));
 	start.open();
@@ -1245,6 +1258,7 @@ async fn pause_is_acknowledged_before_start() {
 		fps: 60,
 		log_stats: false,
 		counters: Default::default(),
+		loss_pace: Default::default(),
 	}
 	.spawn(handle.start.waiter(), worker(&stop));
 	let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
