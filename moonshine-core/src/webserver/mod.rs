@@ -43,6 +43,7 @@ mod config;
 mod device_approval;
 mod listening;
 mod native_api;
+mod network_path;
 mod parameters;
 mod power;
 mod replacement;
@@ -51,6 +52,7 @@ mod server;
 mod server_info;
 mod session;
 mod stream_doctor;
+mod wake;
 
 pub use self::config::WebserverConfig;
 use self::replacement::ReplacementConfirmations;
@@ -72,6 +74,7 @@ const PAIRED_ROUTES: &[&str] = &[
 	"/bitrate",
 	"/unpair",
 	"/api/hardware-metrics",
+	network_path::PATH,
 ];
 
 const END_STREAM_FIRST: &str = "End the stream before bandwidth calibration";
@@ -105,6 +108,7 @@ pub struct Webserver {
 	supported_codecs: u32,
 	hdr_supported: bool,
 	hardware_metrics: HardwareMetrics,
+	network_paths: network_path::NetworkPaths,
 	/// Configured default frame limit, described in `/serverinfo`.
 	frame_limit: FrameLimitConfig,
 	offers: HostOffers,
@@ -160,6 +164,7 @@ impl Webserver {
 			supported_codecs: runtime.host.supported_codecs,
 			hdr_supported: runtime.hdr_advertised(),
 			hardware_metrics: HardwareMetrics::new(&runtime.host.gpu_name),
+			network_paths: Default::default(),
 			frame_limit: settings.frame_limit.clone(),
 			offers: HostOffers::from(&**settings),
 			pc_commands: settings
@@ -330,6 +335,11 @@ impl Webserver {
 			"/cancel" => self.cancel(fingerprint).await,
 			"/bitrate" => self.set_live_bitrate(params, fingerprint).await,
 			"/api/hardware-metrics" => self.read_hardware_metrics(fingerprint).await,
+			network_path::PATH => {
+				let kind = self.network_paths.kind(caller.address.ip()).await;
+				let path = serde_json::json!({ "version": network_path::VERSION, "kind": kind });
+				json_response(StatusCode::OK, &path)
+			},
 			_ => not_found(),
 		}
 	}

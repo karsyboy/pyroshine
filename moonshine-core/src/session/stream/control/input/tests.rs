@@ -280,6 +280,70 @@ mod ownership_tests {
 		h.stop().await;
 	}
 
+	/// What the Stream Doctor tells the client about its input.
+	#[tokio::test]
+	async fn missing_pads_and_refused_input_are_trouble_of_this_client_only() {
+		let stop = ShutdownManager::new();
+		let (tx, compositor) = calloop::channel::channel();
+		let create = |_: &GamepadInfo, _: FeedbackRoute, _: VirtualIdentity| -> std::io::Result<fake::Pad> {
+			Err(std::io::ErrorKind::PermissionDenied.into())
+		};
+		let launch = GamepadInfo::parse_list("1:1:3:0");
+		let handler = InputHandler::with_gamepads(tx, stop.clone(), Default::default(), launch, create).unwrap();
+		let trouble = handler.trouble();
+		let mut h = Harness {
+			handler,
+			compositor,
+			log: Default::default(),
+			stop,
+		};
+		let (owner, _rx) = mpsc::channel(16);
+		let pads_fail = async |wanted: bool, when: &str| {
+			for _ in 0..200 {
+				if trouble.pads_fail() == wanted {
+					return;
+				}
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+			panic!("{when}: pads_fail should be {wanted}");
+		};
+		h.handler.choose_gamepad(None).await.unwrap();
+		tokio::time::sleep(Duration::from_millis(50)).await;
+		assert!(!trouble.pads_fail(), "the client did not connect that controller yet");
+		h.send(arrival(1, XBOX), &owner).await;
+		pads_fail(true, "arrived").await;
+		h.send(update(0, 0, 0), &owner).await;
+		pads_fail(false, "unplugged").await;
+		h.send(update(0, 0b1, 0), &owner).await;
+		pads_fail(true, "used without an arrival").await;
+
+		// Little endian magic, then the packet of a relative mouse movement.
+		let moved = [0x07, 0, 0, 0, 0, 9, 0, 0];
+		// What Moonlight clients send at every start.
+		let haptics = [0x0d, 0, 0, 0, 1, 0];
+		let wakes_screen = [[0x07, 0, 0, 0, 0, 1, 0, 1], [0x07, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]];
+		let all = h.handler.permissions;
+		h.handler.handle_raw_input(&moved, &owner).await;
+		assert!(!trouble.input_refused());
+		h.handler.permissions = ClientPermissions::NONE;
+		h.handler.handle_raw_input(&haptics, &owner).await;
+		for packet in wakes_screen {
+			h.handler.handle_raw_input(&packet, &owner).await;
+		}
+		assert!(!trouble.input_refused(), "the player did nothing");
+		h.handler.handle_raw_input(&moved, &owner).await;
+		assert!(trouble.input_refused());
+		h.handler.set_permissions(all).await.unwrap();
+		assert!(!trouble.input_refused(), "it may now");
+
+		h.handler.permissions = ClientPermissions::NONE;
+		h.handler.handle_raw_input(&moved, &owner).await;
+		h.revoke().await;
+		assert!(!trouble.input_refused(), "the next client did nothing yet");
+		assert!(!trouble.pads_fail(), "nor has it a controller");
+		h.stop().await;
+	}
+
 	#[test]
 	fn a_launch_lists_controllers_as_their_arrivals_will() {
 		let listed = GamepadInfo::parse_list("0:2:255:1024, 3:1:3:0");

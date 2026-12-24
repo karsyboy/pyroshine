@@ -79,6 +79,18 @@ impl InputEvent {
 		}
 	}
 
+	/// Whether the player did this. The rest a client sends by itself: at every
+	/// start, Moonlight clients turn haptics on, also without a controller, and
+	/// move the mouse there and back by one to wake the screen.
+	pub fn is_played(&self) -> bool {
+		match self {
+			Self::GamepadInfo(_) | Self::ControllerIdentity(_) => false,
+			Self::GamepadBattery(_) | Self::GamepadEnableHaptics => false,
+			Self::MouseMoveRelative(moved) => moved.x.unsigned_abs().max(moved.y.unsigned_abs()) > 1,
+			_ => true,
+		}
+	}
+
 	/// Whether this only says which controller there is.
 	pub fn announces_controller(&self) -> bool {
 		matches!(self, Self::GamepadInfo(_) | Self::ControllerIdentity(_))

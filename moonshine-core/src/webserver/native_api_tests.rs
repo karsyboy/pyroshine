@@ -104,6 +104,7 @@ async fn only_paired_clients_are_served() {
 		for (method, route) in [
 			("GET", "capabilities"),
 			("GET", "library"),
+			("GET", "wake"),
 			("POST", "session/close-game"),
 		] {
 			let answer = host.native(client, method, route, "", "").await;
@@ -114,7 +115,7 @@ async fn only_paired_clients_are_served() {
 			);
 		}
 	}
-	let answer = host.native(Some("owner"), "GET", "wake", "", "").await;
+	let answer = host.native(Some("owner"), "POST", "wake", "", "").await;
 	assert_eq!(
 		(answer.status, &answer.body["error"]["code"]),
 		(404, &json!("not_found"))
@@ -142,6 +143,38 @@ async fn capabilities_name_this_host_and_the_clients_permissions() {
 	assert_eq!(capabilities["permissions"], all);
 	let restricted = host.get("restricted", "capabilities").await;
 	assert_eq!(restricted["permissions"]["host_control"], false);
+}
+
+#[tokio::test]
+async fn a_client_learns_how_to_wake_this_pc_and_how_it_gets_here() {
+	let host = host().await;
+	let features = host.get("owner", "capabilities").await["features"].clone();
+	assert!(features.as_array().unwrap().contains(&json!("wake")));
+	let wake = host.get("owner", "wake").await;
+	assert!(
+		wake["targets"].is_array() && wake["system"]["sleep"].is_string(),
+		"{wake}"
+	);
+
+	let send = async |client: Option<&str>, https: bool, path: &str| {
+		let caller = Caller {
+			fingerprint: client.map(str::to_owned),
+			..caller(PEER.parse::<SocketAddr>().unwrap(), None, https)
+		};
+		let request = format!("GET {path} HTTP/1.1\r\nHost: pc\r\nConnection: close\r\n\r\n");
+		exchange(&host.server, caller, request).await
+	};
+	let path = "/api/network-path?uniqueid=1";
+	let answer = send(Some("owner"), true, path).await;
+	assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+	assert!(answer.ends_with(r#"{"kind":"unknown","version":1}"#), "{answer}");
+	for client in [None, Some("stranger")] {
+		assert!(send(client, true, path).await.starts_with("HTTP/1.1 401"));
+	}
+	assert!(send(None, false, path).await.starts_with("HTTP/1.1 404"));
+	const VERSION: &str = "<NetworkPathVersion>1</NetworkPathVersion>";
+	assert!(send(Some("owner"), true, "/serverinfo").await.contains(VERSION));
+	assert!(!send(None, false, "/serverinfo").await.contains(VERSION));
 }
 
 #[tokio::test]

@@ -314,7 +314,7 @@ impl StatsWindow {
 	/// counts of the window); `None` without sampled frames.
 	fn finish_fec(&self, client: &StreamTotals) -> Option<FecStats> {
 		let sampled = self.frames - self.samples_dropped;
-		(sampled > 0).then(|| FecStats {
+		(sampled > 0).then_some(FecStats {
 			percent_avg: self.fec_percent_sum as f64 / sampled as f64,
 			percent_min: self.fec_percent_min,
 			percent_max: self.fec_percent_max,
@@ -385,7 +385,7 @@ impl StatsWindow {
 			encoded_bitrate_bps: self.encoded_bytes as f64 * 8.0 * scale / seconds,
 			wire_bitrate_bps: self.wire_bytes as f64 * 8.0 * scale / seconds,
 			transport_overhead_percent: (self.encoded_bytes > 0)
-				.then(|| (self.wire_bytes as f64 / self.encoded_bytes as f64 - 1.0) * 100.0),
+				.then_some((self.wire_bytes as f64 / self.encoded_bytes as f64 - 1.0) * 100.0),
 			packets: self.packets,
 			failed_packets: self.failed_packets,
 			discarded_packets: self.discarded_packets,
@@ -417,7 +417,7 @@ impl StatsWindow {
 /// The window's network counts.
 fn network(counts: &StreamTotals) -> NetworkStats {
 	NetworkStats {
-		rtt_avg_ms: (counts.rtt_samples > 0).then(|| counts.rtt_sum_ms as f64 / counts.rtt_samples as f64),
+		rtt_avg_ms: (counts.rtt_samples > 0).then_some(counts.rtt_sum_ms as f64 / counts.rtt_samples as f64),
 		rtt_max_ms: (counts.rtt_samples > 0).then_some(counts.rtt_max_ms as f64),
 		socket_waits: counts.socket_waits,
 		socket_wait_ms: counts.socket_wait_us as f64 / 1000.0,

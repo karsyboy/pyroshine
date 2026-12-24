@@ -2,7 +2,7 @@
 
 use super::SessionManager;
 use super::state::SessionState;
-use crate::session::doctor::EncoderFacts;
+use crate::session::doctor::{EncoderFacts, StreamFacts};
 use crate::session::stream::audio::{ListeningChoice, ListeningSwitches};
 use crate::session::stream::video::{EncoderBackend, VideoCodec};
 
@@ -148,12 +148,8 @@ impl SessionManager {
 		})
 	}
 
-	/// The stream that `client` receives: its generation, how it is encoded, and
-	/// what its pipeline counted. `None` without one.
-	pub(crate) async fn stream_facts(
-		&self,
-		client: &str,
-	) -> Option<(crate::session::ids::AuthorizationGeneration, EncoderFacts, [u64; 5])> {
+	/// The stream that `client` receives. `None` without one.
+	pub(crate) async fn stream_facts(&self, client: &str) -> Option<StreamFacts> {
 		let presence = *self.presence_tx.borrow();
 		let mut guard = self.core.lock().await;
 		let generation = guard.authorization_tx.as_ref()?.borrow().generation();
@@ -178,7 +174,12 @@ impl SessionManager {
 			bitrate_kbps: active.rate_control().applied().unwrap_or(negotiated).div_ceil(1000),
 			context,
 		};
-		Some((generation, facts, telemetry.rates.counts()))
+		Some(StreamFacts {
+			generation,
+			encoder: facts,
+			counts: telemetry.rates.counts(),
+			problems: active.problems(),
+		})
 	}
 
 	/// Last rate request for diagnostics; a staged rate is not yet installed.

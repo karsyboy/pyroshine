@@ -549,6 +549,7 @@ impl LaunchedSession {
 		let video_handle_for_resume = video_handle.clone();
 
 		// Start control stream — receives both handles.
+		let input_trouble = control_stream.input_trouble();
 		let control_ctx = ControlStreamContext {
 			keys_rx: context.keys.clone_rx().expect("session keys not initialized"),
 			authorization_rx,
@@ -576,6 +577,7 @@ impl LaunchedSession {
 				audio_handle: audio_handle_for_resume,
 				video_context: video_ctx,
 				audio_context: audio_ctx,
+				input_trouble,
 				_sleep_inhibitor: sleep_inhibitor,
 			},
 			latches,
@@ -595,6 +597,7 @@ pub(crate) struct ActiveSession {
 	audio_handle: stream::audio::AudioStartHandle,
 	video_context: VideoStreamContext,
 	audio_context: AudioStreamContext,
+	input_trouble: std::sync::Arc<stream::control::InputTrouble>,
 	/// Held while the session is active to keep the host awake; dropped on teardown.
 	/// Held: dropping it lets the host suspend again.
 	_sleep_inhibitor: Option<SleepInhibitor>,
@@ -607,6 +610,19 @@ impl ActiveSession {
 
 	pub(crate) fn listening(&self) -> std::sync::Arc<stream::audio::ListeningSwitches> {
 		self.audio_handle.listening().clone()
+	}
+
+	/// What is wrong with the stream now, by Stream Doctor's names, the most
+	/// disruptive first.
+	pub(crate) fn problems(&self) -> Vec<&'static str> {
+		[
+			(self.audio_handle.unconnected(), "sound_not_connected"),
+			(self.input_trouble.pads_fail(), "controller_driver"),
+			(self.input_trouble.input_refused(), "input_not_allowed"),
+		]
+		.into_iter()
+		.filter_map(|(wrong, problem)| wrong.then_some(problem))
+		.collect()
 	}
 
 	pub(crate) fn clipboard(&self) -> Option<capture::clipboard::Clipboard> {

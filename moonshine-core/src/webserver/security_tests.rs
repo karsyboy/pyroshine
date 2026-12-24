@@ -83,6 +83,7 @@ pub(super) fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 		server_certs: server_cert,
 		supported_codecs: 0,
 		hardware_metrics: crate::hardware_metrics::HardwareMetrics::new("Test GPU"),
+		network_paths: Default::default(),
 		hdr_supported: false,
 		frame_limit: Default::default(),
 		offers: Default::default(),
