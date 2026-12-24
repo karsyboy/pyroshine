@@ -58,10 +58,27 @@ pub(super) fn snapshot(context: &SessionContext, hdr_supported: bool) -> HashMap
 		context.audio_channel_mask.to_string(),
 	);
 	env.insert("MOONSHINE_CLIENT_VRR".into(), context.options.vrr_requested.to_string());
+	env.extend(context.options.display_scale.into_iter().flat_map(scale));
 	// Unlike an epoch or an application ID, this identifies one launch even
 	// across service restarts. It is not a credential and is not used for auth.
 	env.insert("MOONSHINE_SESSION_ID".into(), uuid::Uuid::new_v4().to_string());
 	env
+}
+
+/// The variables that make an application draw its text and controls at `percent` of their size, for
+/// the toolkits that take one: Qt, GTK 3, Enlightenment and the Steam client's windows. A game draws
+/// its own interface and does not look at them.
+fn scale(percent: u32) -> [(String, String); 5] {
+	let factor = f64::from(percent) / 100.0;
+	[
+		("QT_SCALE_FACTOR", factor.to_string()),
+		// `GDK_SCALE` takes whole numbers only, and works on X11 only.
+		("GDK_DPI_SCALE", factor.to_string()),
+		("ELM_SCALE", factor.to_string()),
+		("STEAM_FORCE_DESKTOPUI_SCALING", factor.to_string()),
+		("XCURSOR_SIZE", (24 * percent / 100).to_string()),
+	]
+	.map(|(name, value)| (name.to_string(), value))
 }
 
 #[cfg(test)]
@@ -93,6 +110,15 @@ mod tests {
 			options: crate::session::ClientOptions::with_vrr(true),
 			browser: None,
 		}
+	}
+
+	#[test]
+	fn text_is_scaled_only_for_a_client_that_asks() {
+		let mut context = context();
+		assert!(!snapshot(&context, false).contains_key("QT_SCALE_FACTOR"));
+		context.options.display_scale = Some(150);
+		let env = snapshot(&context, false);
+		assert_eq!((&*env["QT_SCALE_FACTOR"], &*env["XCURSOR_SIZE"]), ("1.5", "36"));
 	}
 
 	#[test]

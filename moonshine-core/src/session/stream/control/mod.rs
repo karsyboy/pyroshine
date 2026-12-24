@@ -47,6 +47,7 @@ pub(crate) mod pause;
 mod presence;
 mod protocol;
 pub(crate) mod roaming;
+pub(crate) mod screen_change;
 pub(crate) mod text_field;
 
 pub(in crate::session::stream) use self::cipher::ControlCipher;

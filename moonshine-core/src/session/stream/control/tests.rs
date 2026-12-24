@@ -49,6 +49,7 @@ const KNOWN_TYPES: [u16; 23] = [
 #[test]
 fn every_advertised_control_message_is_handled() {
 	let everything = crate::extensions::SessionOffers {
+		screen_change: true,
 		game_mode: true,
 		pause: true,
 		launch_curtain: true,

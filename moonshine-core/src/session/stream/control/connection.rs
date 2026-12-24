@@ -43,6 +43,7 @@ use super::pause::{Operation, PauseRequest, state_message};
 use super::pc_commands::PcCommands;
 use super::presence::publish_presence;
 use super::protocol::{ControlMessage, build_hdr_mode_payload, build_termination_payload};
+use super::screen_change;
 use super::text_field::{self, TextFieldNotices};
 
 /// Encrypt and send a host-originated message. Its envelope sequence number
@@ -1059,6 +1060,17 @@ impl ControlLoop {
 			ControlMessage::KeyboardLayout(Some(layout)) => {
 				tracing::debug!(?layout, "The client's keyboard layout");
 				self.input.follow_keyboard(Some(layout));
+			},
+			ControlMessage::ScreenChange(request) => {
+				let answer = screen_change::answer(request, self.video.size());
+				tracing::debug!(?answer, "The client plays on another screen");
+				if let Some(answer) = answer {
+					let message = Message {
+						message_type: screen_change::MESSAGE_TYPE,
+						body: answer.to_vec(),
+					};
+					self.send_to_client(&message.as_packet(), "screen change");
+				}
 			},
 			ControlMessage::TextFields(Some(wanted)) => {
 				tracing::debug!(wanted, "The client asks for text field notices");

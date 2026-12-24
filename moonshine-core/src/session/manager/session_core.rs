@@ -273,18 +273,22 @@ impl<B: SessionBackend> SessionCore<B> {
 	/// one (the RTSP protocol tests), as Game Mode before its application runs.
 	pub(crate) async fn offers(&self) -> SessionOffers {
 		let mut guard = self.lock().await;
-		let (launch_curtain, clipboard) = guard.authorization_tx.as_ref().map_or((false, false), |authorization| {
+		let client = guard.authorization_tx.as_ref().map(|authorization| {
 			let authorization = authorization.borrow();
+			let options = authorization.options();
 			(
-				authorization.options().launch_curtain,
+				options.launch_curtain,
+				options.screen_change,
 				authorization.permissions().clipboard,
 			)
 		});
+		let (launch_curtain, screen_change, clipboard) = client.unwrap_or_default();
 		let Some(live) = guard.live() else {
 			return SessionOffers {
 				game_mode: true,
 				pause: false,
 				launch_curtain: false,
+				screen_change: false,
 				client_keyboard: false,
 				adaptive_bitrate: false,
 				clipboard: false,
@@ -294,6 +298,7 @@ impl<B: SessionBackend> SessionCore<B> {
 		SessionOffers {
 			game_mode,
 			launch_curtain: game_mode && launch_curtain,
+			screen_change: game_mode && screen_change,
 			client_keyboard: false,
 			adaptive_bitrate: false,
 			clipboard: game_mode && clipboard,

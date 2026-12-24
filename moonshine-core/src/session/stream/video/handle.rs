@@ -26,6 +26,8 @@ pub(crate) struct VideoStreamHandle {
 	pub(crate) rate_control: rate::RateControl,
 	/// `None` in tests only.
 	pub(super) adaptation: Option<std::sync::Arc<AdaptationSource>>,
+	/// Width and height of the picture, packed (see [`Self::size`]).
+	pub(super) size: std::sync::Arc<std::sync::atomic::AtomicU64>,
 	pub(super) start: StartLatch,
 	pub(super) idr_tx: broadcast::Sender<()>,
 	pub(super) reference_tx: broadcast::Sender<ReferenceReport>,
@@ -65,6 +67,10 @@ pub(in crate::session::stream) struct VideoReconfigureCommand {
 	/// comes back if there is none for `context`.
 	pub continues: bool,
 	pub applied: tokio::sync::oneshot::Sender<Result<(), ()>>,
+}
+
+pub(super) fn packed_size(context: &VideoStreamContext) -> u64 {
+	u64::from(context.width) << 32 | u64::from(context.height)
 }
 
 impl VideoStreamHandle {
@@ -161,6 +167,7 @@ impl VideoStreamHandle {
 		generation: AuthorizationGeneration,
 		continues: bool,
 	) -> Result<bool, StreamError> {
+		let size = packed_size(&context);
 		let (applied, waiting) = tokio::sync::oneshot::channel();
 		self.reconfigure_tx
 			.send(VideoReconfigureCommand {
@@ -171,7 +178,17 @@ impl VideoStreamHandle {
 			})
 			.map_err(|_| STOPPED)?;
 		self.demand.wake();
-		waiting.await.map(|applied| applied.is_ok()).map_err(|_| STOPPED)
+		let applied = waiting.await.map_err(|_| STOPPED)?.is_ok();
+		if applied {
+			self.size.store(size, std::sync::atomic::Ordering::Relaxed);
+		}
+		Ok(applied)
+	}
+
+	/// Width and height of the picture that is encoded now.
+	pub(crate) fn size(&self) -> (u32, u32) {
+		let size = self.size.load(std::sync::atomic::Ordering::Relaxed);
+		((size >> 32) as u32, size as u32)
 	}
 
 	/// The stream's event counts, for management telemetry.
@@ -236,6 +253,7 @@ impl VideoStreamHandle {
 			rate_control: rate::channel(AuthorizationGeneration::new(0)).0,
 			pause_tx: watch::channel(0u64).0,
 			adaptation: None,
+			size: Default::default(),
 			start: StartLatch::new(),
 			idr_tx,
 			reference_tx: broadcast::channel(16).0,

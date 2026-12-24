@@ -16,7 +16,7 @@ use super::network;
 use super::overlay::{self, ClockProbe, ReportRequest};
 use super::pause::{self, PauseRequest};
 use super::pc_commands;
-use super::text_field;
+use super::{screen_change, text_field};
 use crate::session::capture::input::KeyboardLayout;
 
 /// Control message header: little-endian type and body length.
@@ -62,6 +62,8 @@ pub(super) enum ControlMessageType {
 	KeyboardLayout = keyboard_layout::MESSAGE_TYPE,
 	/// The client wants to know which text field has the focus (see `text_field`).
 	TextFields = text_field::MESSAGE_TYPE,
+	/// A foldable plays on its other screen (see `screen_change`).
+	ScreenChange = screen_change::MESSAGE_TYPE,
 	/// The picture moved to another display.
 	DisplayLuminance = display_luminance::MESSAGE_TYPE,
 	/// The client runs a command of the configuration (see `pc_commands`).
@@ -104,6 +106,7 @@ impl TryFrom<u16> for ControlMessageType {
 			x if x == Self::PauseRequest as u16 => Ok(Self::PauseRequest),
 			x if x == Self::KeyboardLayout as u16 => Ok(Self::KeyboardLayout),
 			x if x == Self::DisplayLuminance as u16 => Ok(Self::DisplayLuminance),
+			x if x == Self::ScreenChange as u16 => Ok(Self::ScreenChange),
 			x if x == Self::TextFields as u16 => Ok(Self::TextFields),
 			x if x == Self::PcCommand as u16 => Ok(Self::PcCommand),
 			x if x == Self::Clipboard as u16 => Ok(Self::Clipboard),
@@ -167,6 +170,7 @@ pub(super) enum ControlMessage<'a> {
 	PauseRequest(Option<PauseRequest>),
 	/// `None` for one that changes nothing here.
 	KeyboardLayout(Option<KeyboardLayout>),
+	ScreenChange(&'a [u8]),
 	/// Whether to send them; `None` for a request that is not valid.
 	TextFields(Option<bool>),
 	/// `None` for one that says nothing about an HDR display.
@@ -301,6 +305,7 @@ impl<'a> ControlMessage<'a> {
 			ControlMessageType::PipelineRates => Ok(Self::ReportRequest(ReportRequest::decode_rates(body))),
 			ControlMessageType::CursorRequest => Ok(Self::CursorRequest(CursorRequest::decode(body))),
 			ControlMessageType::PauseRequest => Ok(Self::PauseRequest(PauseRequest::decode(body))),
+			ControlMessageType::ScreenChange => Ok(Self::ScreenChange(body)),
 			ControlMessageType::TextFields => Ok(Self::TextFields(text_field::decode_request(body))),
 			ControlMessageType::KeyboardLayout => Ok(Self::KeyboardLayout(keyboard_layout::decode(body))),
 			ControlMessageType::DisplayLuminance => Ok(Self::DisplayLuminance(DisplayLuminance::from_message(body))),

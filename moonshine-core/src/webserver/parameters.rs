@@ -241,6 +241,14 @@ fn client_options(params: &mut HashMap<String, String>, request: &str) -> Result
 		},
 		remembered_listening: Default::default(),
 		display_luminance: DisplayLuminance::from_params(params),
+		screen_change: {
+			let other = params.remove("rlOtherScreen").is_some();
+			params.remove("rlScreenChange").is_some_and(|value| value == "1") && other
+		},
+		display_scale: params
+			.remove("rlDisplayScale")
+			.and_then(|value| value.trim().parse().ok())
+			.filter(|percent| (100..=500).contains(percent)),
 		settings: Default::default(),
 		// Left for a launch's metadata, which describes it to the application.
 		sound_on_pc: params.get("localAudioPlayMode").is_some_and(|value| value == "1"),

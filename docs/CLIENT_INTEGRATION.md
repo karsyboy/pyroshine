@@ -75,6 +75,15 @@ that was lost still raises it at once, as described in
 [FEC policy](PYROWAVE.md#fec-policy). Nightjar sends the reports to every host that lists the
 message; without `auto` they change nothing.
 
+## Foldables and text size
+
+A foldable that launches with `rlScreenChange=1&rlOtherScreen=WxH` finds control message `0x555e` in DESCRIBE. It
+changes the picture's size first, as above, and then asks whether it has the other screen's size.
+
+`rlDisplayScale` (100 to 500 percent) on `/launch` scales the text and controls of Qt, GTK 3 and Enlightenment
+programs and of the Steam client's windows, not of games. `DisplayScaleVersion` 1 offers it. Nightjar 8.1
+sends it only to hosts with a `RustHostVersion`, which Pyroshine is not, so it has no effect there yet.
+
 ## Text fields
 
 `TextInputVersion` 1 in `/serverinfo` and control message `0x553b` in DESCRIBE, in Game Mode. A client that asks

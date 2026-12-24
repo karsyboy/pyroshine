@@ -139,6 +139,7 @@ impl VideoStream {
 		}
 		let (reconfigure_tx, reconfigure_rx) = std::sync::mpsc::channel();
 		let pacing = context.frame_pacing();
+		let size = std::sync::Arc::new(super::handle::packed_size(&context).into());
 		let (rate_control, rate_rx) = rate::channel(generation);
 		let loss_pace = std::sync::Arc::new(LossPace::default());
 
@@ -196,6 +197,7 @@ impl VideoStream {
 		Ok(VideoStreamHandle {
 			rate_control,
 			adaptation: Some(adaptation),
+			size,
 			start,
 			idr_tx,
 			reference_tx,

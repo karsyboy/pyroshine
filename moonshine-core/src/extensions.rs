@@ -16,7 +16,7 @@ use crate::session::stream::cipher;
 use crate::session::stream::control::input::gamepad::ControllerIdentity;
 use crate::session::stream::control::input::touch::BARREL_ROLL_VERSION;
 use crate::session::stream::control::{
-	clipboard, cursor, keyboard_layout, launch_curtain, network, overlay, pause, roaming, text_field,
+	clipboard, cursor, keyboard_layout, launch_curtain, network, overlay, pause, roaming, screen_change, text_field,
 };
 use crate::session::stream::video::adaptation::arrivals;
 use crate::session::stream::video::pipeline_rates;
@@ -32,6 +32,8 @@ pub(crate) struct SessionOffers {
 	pub pause: bool,
 	/// The client asked how far the application's start is.
 	pub launch_curtain: bool,
+	/// The client is a foldable that says which screen it plays on.
+	pub screen_change: bool,
 	/// The keymap follows the client's keyboard.
 	pub client_keyboard: bool,
 	/// The client may use the clipboard of the session's applications.
@@ -75,6 +77,9 @@ pub(crate) fn control_messages(offers: SessionOffers) -> Vec<u16> {
 		messages.push(ModeRequest::MESSAGE_TYPE);
 		messages.push(display_luminance::MESSAGE_TYPE);
 		messages.push(text_field::MESSAGE_TYPE);
+	}
+	if offers.screen_change {
+		messages.push(screen_change::MESSAGE_TYPE);
 	}
 	if offers.pause {
 		messages.push(pause::MESSAGE_TYPE);
@@ -136,6 +141,7 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 	// keys and picks its built-in shortcuts.
 	format!(
 		"<ControllerIdentityVersion>{}</ControllerIdentityVersion>\
+		 <DisplayScaleVersion>1</DisplayScaleVersion>\
 		 <ControllerPreparation>1</ControllerPreparation>\
 		 <CursorShapeVersion>{}</CursorShapeVersion>\
 		 <FecControlVersion>{}</FecControlVersion>\
@@ -147,6 +153,7 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 		 <PenBarrelRollVersion>{}</PenBarrelRollVersion>\
 		 <PipelineRatesVersion>{}</PipelineRatesVersion>\
 		 <QuickSuspendVersion>{}</QuickSuspendVersion>\
+		 <ScreenChangeVersion>{}</ScreenChangeVersion>\
 		 <SessionCiphers>{}</SessionCiphers>\
 		 <TextInputVersion>{}</TextInputVersion>{optional}",
 		ControllerIdentity::VERSION,
@@ -157,6 +164,7 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 		BARREL_ROLL_VERSION,
 		pipeline_rates::VERSION,
 		pause::VERSION,
+		screen_change::VERSION,
 		cipher::OFFERED,
 		text_field::VERSION,
 	)

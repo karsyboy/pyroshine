@@ -1087,6 +1087,7 @@ async fn describe_offers_what_needs_our_compositor_in_game_mode_only() {
 	let peer = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 	let control = |game_mode, pause| {
 		let offers = crate::extensions::SessionOffers {
+			screen_change: false,
 			game_mode,
 			pause,
 			launch_curtain: false,

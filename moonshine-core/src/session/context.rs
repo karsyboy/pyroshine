@@ -85,6 +85,11 @@ pub struct ClientOptions {
 	/// It confirms the frames marked for it, so that the encoder can fall back on
 	/// one of them after a loss (`rlLtrAck`).
 	pub acknowledges_frames: bool,
+	/// A foldable that says which of its screens it plays on (`rlScreenChange`).
+	pub(crate) screen_change: bool,
+	/// The size of text and controls that suits its screen, in percent
+	/// (`rlDisplayScale`, 100 to 500).
+	pub(crate) display_scale: Option<u32>,
 	/// How bright its HDR display is, when it knows.
 	pub(crate) display_luminance: Option<DisplayLuminance>,
 	/// How it wants to listen: as its launch says, or else as it last switched
