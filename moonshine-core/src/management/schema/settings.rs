@@ -913,6 +913,22 @@ fn general() -> Section {
 			 devices with the permission \"Run PC commands\" see them (Clients).",
 			FieldKind::NamedCommandList,
 		),
+		setting(
+			"usb.enabled",
+			"USB forwarding",
+			"Let a device plug its own USB devices into this PC from Nightjar, as if they were here: every program on \
+			 this PC can use them, not only the game. Only devices with the permission \"USB devices\" may (Clients). \
+			 Needs the kernel module vhci-hcd.",
+			FieldKind::Bool,
+		),
+		setting(
+			"usb.max_devices",
+			"Most USB devices",
+			"How many can be plugged in at once.",
+			integer(1.0, crate::usb::MAX_DEVICES as f64, None),
+		)
+		.advanced()
+		.applies_when("usb.enabled", &[json!(true)]),
 	])
 }
 

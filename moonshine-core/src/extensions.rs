@@ -38,6 +38,8 @@ pub(crate) struct SessionOffers {
 	pub client_keyboard: bool,
 	/// The client may use the clipboard of the session's applications.
 	pub clipboard: bool,
+	/// The client may attach its USB devices, and this host can take them.
+	pub usb: bool,
 	/// The host adapts the bitrate to the network. A client then stops doing so
 	/// itself.
 	pub adaptive_bitrate: bool,
@@ -93,6 +95,9 @@ pub(crate) fn control_messages(offers: SessionOffers) -> Vec<u16> {
 	}
 	if offers.clipboard {
 		messages.push(clipboard::MESSAGE_TYPE);
+	}
+	if offers.usb {
+		messages.push(crate::usb::message::MESSAGE);
 	}
 	messages
 }

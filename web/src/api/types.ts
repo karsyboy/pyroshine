@@ -227,6 +227,8 @@ export interface ClientPermissions {
   commands: boolean;
   /** Share the clipboard with the game's session, both ways. */
   clipboard: boolean;
+  /** Attach its USB devices to this PC. */
+  usb: boolean;
 }
 
 export type ClientFrameLimit = "off" | "stream" | { fps: number };

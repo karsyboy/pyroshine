@@ -45,6 +45,7 @@ use super::presence::publish_presence;
 use super::protocol::{ControlMessage, build_hdr_mode_payload, build_termination_payload};
 use super::screen_change;
 use super::text_field::{self, TextFieldNotices};
+use crate::usb::{UsbHost, UsbStream};
 
 /// Encrypt and send a host-originated message. Its envelope sequence number
 /// is the GCM nonce counter, so it is allocated from the key's control nonce
@@ -113,6 +114,7 @@ struct ControlLoop {
 	commands: PcCommands,
 	clipboard: Option<ClipboardSync>,
 	text_field: Option<TextFieldNotices>,
+	usb: Option<UsbDevices>,
 	/// `None` unless the host adapts the bitrate to the network.
 	network: Option<NetworkAdaptation>,
 	mode_requests: watch::Sender<NewestRequest>,
@@ -166,6 +168,23 @@ pub(super) struct ClientMedia {
 	pub commands: PcCommands,
 	pub clipboard: Option<ClipboardSync>,
 	pub text_field: Option<TextFieldNotices>,
+	pub usb: Option<UsbDevices>,
+}
+
+/// The client's USB devices, and what it is to be told about them.
+pub(super) struct UsbDevices {
+	stream: UsbStream,
+	answers: mpsc::Receiver<Vec<u8>>,
+}
+
+impl UsbDevices {
+	pub(super) fn new(host: &Arc<UsbHost>, device_tag: &str) -> Self {
+		let (sender, answers) = mpsc::channel(32);
+		Self {
+			stream: host.stream(device_tag, sender),
+			answers,
+		}
+	}
 }
 
 pub(super) async fn run_control_loop(
@@ -225,6 +244,7 @@ pub(super) async fn run_control_loop(
 		commands: media.commands,
 		clipboard: media.clipboard,
 		text_field: media.text_field,
+		usb: media.usb,
 		network,
 		mode_requests,
 		audio_triggered: false,
@@ -331,6 +351,16 @@ async fn text_field_changed(notices: &mut Option<TextFieldNotices>) -> [u8; 16] 
 		Some(notices) => notices.notice().await,
 		None => std::future::pending().await,
 	}
+}
+
+/// What became of a USB device of the client.
+async fn usb_answer(usb: &mut Option<UsbDevices>) -> Vec<u8> {
+	if let Some(usb) = usb
+		&& let Some(answer) = usb.answers.recv().await
+	{
+		return answer;
+	}
+	std::future::pending().await
 }
 
 /// The backend reported a new pointer. Never ends without one that reports.
@@ -476,6 +506,12 @@ impl ControlLoop {
 				let _ = self.host.flush().await;
 				Ok(Wake::Served)
 			},
+			body = usb_answer(&mut self.usb), if attached => {
+				let message = Message { message_type: crate::usb::message::MESSAGE, body };
+				self.send_to_client(&message.as_packet(), "USB device");
+				let _ = self.host.flush().await;
+				Ok(Wake::Served)
+			},
 			answer = pause_changed(&mut self.pause) => {
 				self.follow_pause(answer).await?;
 				Ok(Wake::Served)
@@ -503,6 +539,9 @@ impl ControlLoop {
 		if generation == self.peers.generation() {
 			// The operator may have changed what the client may send.
 			self.input.set_permissions(permissions).await?;
+			if let Some(usb) = self.usb.as_mut().filter(|_| !permissions.usb) {
+				usb.stream.end();
+			}
 			if self.authorization_rx.borrow().dismissed() {
 				self.dismiss_client().await?;
 			}
@@ -575,6 +614,11 @@ impl ControlLoop {
 		}
 		if let Some(notices) = &mut self.text_field {
 			notices.follow_client(false);
+		}
+		if let Some(usb) = &mut self.usb {
+			usb.stream.reconnected();
+			// Meant for the client that is gone.
+			while usb.answers.try_recv().is_ok() {}
 		}
 		if let Some(network) = &mut self.network {
 			network.forget_client();
@@ -1113,6 +1157,12 @@ impl ControlLoop {
 			ControlMessage::DisplayLuminance(Some(luminance)) => {
 				tracing::info!(?luminance, "The client's picture moved to another display");
 				self.input.follow_display(Some(luminance));
+			},
+			ControlMessage::Usb(body) => {
+				let allowed = self.authorization_rx.borrow().permissions().usb;
+				if let Some(usb) = &self.usb {
+					usb.stream.message(body, allowed);
+				}
 			},
 			ControlMessage::PcCommand(Some(place)) => {
 				let allowed = self.authorization_rx.borrow().permissions().commands;

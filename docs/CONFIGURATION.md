@@ -118,6 +118,7 @@ command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
 | `compositor` | table | GPU, capture, HDR, window focus, and keyboard settings. |
 | `frame_limit` | table, off | Optional frame limiting of launched games; see [`[frame_limit]`](#frame_limit). |
 | `sandbox` | table | The sandbox every Game Mode application runs in; see [`[sandbox]`](#sandbox). |
+| `usb` | table, off | USB devices of the clients; see [`[usb]`](#usb). |
 
 ## `[webserver]`
 
@@ -967,6 +968,39 @@ bubblewrap must be installed and able to nest a sandbox (Steam's games run in
 one). The health check fails without it. On Ubuntu, unprivileged user
 namespaces need the package's AppArmor profile; see
 [the tip](TIPS.md#ubuntu-allow-the-application-sandbox).
+
+## `[usb]`
+
+[Source](../moonshine-core/src/usb/mod.rs). USB forwarding plugs a USB device of
+the client into this PC, over the network, with the kernel's USB/IP driver (from
+upstream Moonshine). Nightjar chooses the device. It is unplugged when the
+stream ends or its client leaves.
+
+| Setting | Type / default | Effect |
+| --- | --- | --- |
+| `enabled` | boolean, `false` | Let clients with the **USB devices** permission attach devices. |
+| `max_devices` | integer `1`–`8`, `4` | The most devices at one time. |
+
+The device belongs to the whole PC, not only to the game. A keyboard can type on
+your desktop and a disk can be opened by any program, so allow it only for
+clients you trust as much as somebody at this PC. The package's udev rules keep
+its keyboards, mice and controllers away from your desktop session.
+
+To turn it on:
+
+1. Load the driver now, and at every start (run as an administrator):
+
+   ```sh
+   sudo modprobe vhci-hcd
+   echo vhci-hcd | sudo tee /etc/modules-load.d/pyroshine-usb.conf
+   ```
+
+2. Set `enabled = true` here, or turn on **Settings → General → USB forwarding**,
+   and restart Pyroshine.
+3. Allow **USB devices** for the client on the **Clients** page.
+
+If the driver cannot be used, Pyroshine logs a warning at startup and offers
+clients nothing.
 
 ## Diagnostics outside config.toml
 

@@ -101,7 +101,7 @@ pub(crate) struct ControlStreamContext {
 }
 
 /// What a client can control beyond input, where the capture backend and the
-/// application support it. Desktop Mode has none of it.
+/// application support it. Desktop Mode has only the USB devices.
 #[derive(Default)]
 pub(crate) struct ClientControls {
 	pub phase_lock: Option<calloop::channel::Sender<PhaseLockUpdate>>,
@@ -110,6 +110,7 @@ pub(crate) struct ClientControls {
 	pub pause_after_disconnect: Option<Duration>,
 	pub clipboard: Option<Clipboard>,
 	pub text_field: Option<watch::Receiver<Option<TextField>>>,
+	pub usb: Option<Arc<crate::usb::UsbHost>>,
 }
 
 pub(crate) struct ControlStream {
@@ -118,6 +119,8 @@ pub(crate) struct ControlStream {
 	host: Host,
 	controls: ClientControls,
 	commands: Vec<PcCommand>,
+	/// The session's devices, for its application's sandbox; `None` in Desktop Mode.
+	device_tag: Option<String>,
 }
 
 impl ControlStream {
@@ -134,7 +137,7 @@ impl ControlStream {
 			input_tx,
 			stop_session_manager.clone(),
 			config.gamepad.clone(),
-			device_tag,
+			device_tag.clone(),
 			controllers,
 		)?;
 
@@ -164,6 +167,7 @@ impl ControlStream {
 			host,
 			controls,
 			commands: config.commands,
+			device_tag,
 		})
 	}
 
@@ -194,6 +198,8 @@ impl ControlStream {
 				let root = init.map(|pid| std::path::PathBuf::from(format!("/proc/{pid}/root")));
 				text_field::TextFieldNotices::new(field, root)
 			}),
+			usb: (self.controls.usb)
+				.map(|host| connection::UsbDevices::new(&host, self.device_tag.as_deref().unwrap_or_default())),
 		};
 		tokio::spawn(async move {
 			let _worker = worker;

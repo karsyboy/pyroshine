@@ -280,9 +280,10 @@ impl<B: SessionBackend> SessionCore<B> {
 				options.launch_curtain,
 				options.screen_change,
 				authorization.permissions().clipboard,
+				authorization.permissions().usb,
 			)
 		});
-		let (launch_curtain, screen_change, clipboard) = client.unwrap_or_default();
+		let (launch_curtain, screen_change, clipboard, usb) = client.unwrap_or_default();
 		let Some(live) = guard.live() else {
 			return SessionOffers {
 				game_mode: true,
@@ -292,6 +293,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				client_keyboard: false,
 				adaptive_bitrate: false,
 				clipboard: false,
+				usb: false,
 			};
 		};
 		let game_mode = live.record.context.application.mode.is_game();
@@ -302,6 +304,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			client_keyboard: false,
 			adaptive_bitrate: false,
 			clipboard: game_mode && clipboard,
+			usb,
 			pause: live.record.application_unit.is_some_and(crate::sandbox::pausable),
 		}
 	}

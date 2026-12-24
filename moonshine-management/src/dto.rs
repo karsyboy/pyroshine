@@ -474,6 +474,8 @@ pub struct ClientPermissions {
 	pub commands: bool,
 	/// Share the clipboard with the session's applications, both ways.
 	pub clipboard: bool,
+	/// Attach its USB devices to the host.
+	pub usb: bool,
 }
 
 impl ClientPermissions {
@@ -488,6 +490,7 @@ impl ClientPermissions {
 		approve_devices: true,
 		commands: true,
 		clipboard: true,
+		usb: true,
 	};
 	pub const NONE: Self = Self {
 		launch: false,
@@ -500,19 +503,21 @@ impl ClientPermissions {
 		approve_devices: false,
 		commands: false,
 		clipboard: false,
+		usb: false,
 	};
 }
 
 impl Default for ClientPermissions {
 	/// Only what a stream needs: not turning the host off, which nobody may be
-	/// there to undo, nor letting others in, running commands or reading what is
-	/// copied.
+	/// there to undo, nor letting others in, running commands, reading what is
+	/// copied or plugging in devices.
 	fn default() -> Self {
 		Self {
 			power: false,
 			approve_devices: false,
 			commands: false,
 			clipboard: false,
+			usb: false,
 			..Self::ALL
 		}
 	}

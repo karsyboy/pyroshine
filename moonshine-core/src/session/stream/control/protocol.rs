@@ -70,6 +70,8 @@ pub(super) enum ControlMessageType {
 	PcCommand = pc_commands::MESSAGE_TYPE,
 	/// The client copied something (see `clipboard`).
 	Clipboard = clipboard::MESSAGE_TYPE,
+	/// The client plugs in or unplugs a USB device (see `crate::usb`).
+	Usb = crate::usb::message::MESSAGE,
 }
 
 impl TryFrom<u16> for ControlMessageType {
@@ -110,6 +112,7 @@ impl TryFrom<u16> for ControlMessageType {
 			x if x == Self::TextFields as u16 => Ok(Self::TextFields),
 			x if x == Self::PcCommand as u16 => Ok(Self::PcCommand),
 			x if x == Self::Clipboard as u16 => Ok(Self::Clipboard),
+			x if x == Self::Usb as u16 => Ok(Self::Usb),
 			_ => Err(()),
 		}
 	}
@@ -178,6 +181,7 @@ pub(super) enum ControlMessage<'a> {
 	/// The place of a command.
 	PcCommand(Option<usize>),
 	Clipboard(Option<clipboard::Frame>),
+	Usb(&'a [u8]),
 	/// A type this server does not implement. Newer clients may send extension
 	/// messages; they are ignored rather than treated as errors.
 	Unknown(u16),
@@ -311,6 +315,7 @@ impl<'a> ControlMessage<'a> {
 			ControlMessageType::DisplayLuminance => Ok(Self::DisplayLuminance(DisplayLuminance::from_message(body))),
 			ControlMessageType::PcCommand => Ok(Self::PcCommand(pc_commands::decode(body))),
 			ControlMessageType::Clipboard => Ok(Self::Clipboard(clipboard::Frame::decode(body))),
+			ControlMessageType::Usb => Ok(Self::Usb(body)),
 		}
 	}
 

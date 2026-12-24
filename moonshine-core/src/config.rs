@@ -81,6 +81,9 @@ pub struct Config {
 	/// profiles.
 	#[serde(default)]
 	pub sandbox: SandboxConfig,
+
+	/// USB devices of the clients (off by default).
+	pub usb: crate::usb::UsbConfig,
 }
 
 fn default_inhibit_sleep() -> bool {
@@ -158,6 +161,7 @@ impl Config {
 		self.management.validate()?;
 		self.history.validate()?;
 		self.sandbox.validate()?;
+		self.usb.validate()?;
 
 		for (path, mode) in [
 			("stream.lan_encryption_mode", self.stream.lan_encryption_mode),
@@ -405,6 +409,7 @@ impl Default for Config {
 			frame_limit: FrameLimitConfig::default(),
 			inhibit_sleep: true,
 			sandbox: SandboxConfig::default(),
+			usb: Default::default(),
 		}
 	}
 }

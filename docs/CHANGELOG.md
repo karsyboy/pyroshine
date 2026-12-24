@@ -16,6 +16,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Added
 
+- **USB forwarding.** Plug a USB device into the computer that runs Nightjar and use it on this PC, for example a racing wheel. It is off by default, and each device needs the new **USB devices** permission. See [`[usb]`](CONFIGURATION.md#usb). (From upstream Moonshine.)
 - **Play in the browser: the PC's own pointer and a shared clipboard.** While the mouse is not captured, the browser draws the PC's pointer itself, so it follows your hand without delay. Text you copy on either side can be pasted on the other; Chrome and Edge ask for permission first, and Firefox only receives. (From upstream Moonshine.)
 - **HDR games know how bright your screen is** (Game Mode, Wayland applications, Wine's Wayland driver included). Nightjar measures your screen; games were always told that it reaches 10,000 nits. (Based on upstream Moonshine's, by Hans Gaiser.)
 - **Nightjar opens its own keyboard when you select a text field** in Linux desktop programs, with the right layout for numbers, addresses and passwords. Games and Windows programs do not say when they show one. (Based on upstream Moonshine's.)

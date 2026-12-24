@@ -20,6 +20,7 @@
 use crate::session::error::{SessionError, SessionManagerError};
 use crate::session::ids::SessionEpoch;
 use crate::session::stream::encryption::{EncryptionMode, EncryptionPolicy};
+use crate::usb::UsbHost;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -156,6 +157,8 @@ pub struct SessionManagerConfig {
 	pub frame_limit: FrameLimitConfig,
 	/// `[sandbox]`, for each application.
 	pub sandbox: SandboxConfig,
+	/// The clients' USB devices.
+	pub usb: Arc<UsbHost>,
 	/// The encoder backend the startup probe chose for each profile. Empty
 	/// when nothing was probed: the pipeline then probes at stream start.
 	pub encoder_table: EncoderTable,
@@ -179,6 +182,7 @@ impl SessionManagerConfig {
 			encryption_policy: settings.stream.encryption_policy(),
 			frame_limit: settings.frame_limit.clone(),
 			sandbox: settings.sandbox.clone(),
+			usb: UsbHost::new(settings.usb.clone()),
 			encoder_table,
 		}
 	}
@@ -211,6 +215,7 @@ pub struct SessionManager {
 	client_keyboard: bool,
 	/// `[stream.video].adaptive_bitrate`.
 	adaptive_bitrate: bool,
+	usb: Arc<UsbHost>,
 	/// How long a session waits for its client before it counts as away.
 	client_patience: Duration,
 	pub(super) doctor: crate::session::doctor::StreamDoctor,
@@ -229,6 +234,7 @@ impl SessionManager {
 		let close_after = config.close_after_disconnect;
 		let client_keyboard = config.compositor.keyboard.follows_client();
 		let adaptive_bitrate = config.video.adaptive_bitrate;
+		let usb = config.usb.clone();
 		let backend = SystemSession {
 			config,
 			stats_tx: stats_tx.clone(),
@@ -248,6 +254,7 @@ impl SessionManager {
 			problems_tx: broadcast::channel(32).0,
 			client_keyboard,
 			adaptive_bitrate,
+			usb,
 			client_patience: attach,
 			doctor: Default::default(),
 		})
@@ -433,6 +440,7 @@ impl SessionManager {
 		crate::extensions::SessionOffers {
 			client_keyboard: offers.game_mode && self.client_keyboard,
 			adaptive_bitrate: settings.adaptive_bitrate.unwrap_or(self.adaptive_bitrate),
+			usb: offers.usb && self.usb.offered(),
 			..offers
 		}
 	}

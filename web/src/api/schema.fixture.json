@@ -141,6 +141,10 @@
         "pyrowave_queue": "auto"
       }
     },
+    "usb": {
+      "enabled": false,
+      "max_devices": 4
+    },
     "webserver": {
       "certificate": "$HOME/.config/moonshine/cert.pem",
       "enable_pairing": true,
@@ -2408,6 +2412,45 @@
         },
         "label": "PC commands",
         "path": "stream.control.command",
+        "required": false,
+        "section": "general"
+      },
+      {
+        "advanced": false,
+        "applies_when": [],
+        "caution": null,
+        "heading": null,
+        "help": "Let a device plug its own USB devices into this PC from Nightjar, as if they were here: every program on this PC can use them, not only the game. Only devices with the permission \"USB devices\" may (Clients). Needs the kernel module vhci-hcd.",
+        "kind": {
+          "type": "bool"
+        },
+        "label": "USB forwarding",
+        "path": "usb.enabled",
+        "required": false,
+        "section": "general"
+      },
+      {
+        "advanced": true,
+        "applies_when": [
+          {
+            "path": "usb.enabled",
+            "values": [
+              true
+            ]
+          }
+        ],
+        "caution": null,
+        "heading": null,
+        "help": "How many can be plugged in at once.",
+        "kind": {
+          "max": 8.0,
+          "min": 1.0,
+          "optional": false,
+          "type": "integer",
+          "unit": null
+        },
+        "label": "Most USB devices",
+        "path": "usb.max_devices",
         "required": false,
         "section": "general"
       },

@@ -202,6 +202,7 @@ applies to a running stream: input the client still holds is released.
 | Approve new devices | `approve_devices` (off by default) | It neither sees nor answers pairing requests. |
 | Run PC commands | `commands` (off by default) | It neither sees nor runs the [configured commands](TIPS.md#run-commands-on-the-pc-from-a-device). |
 | Clipboard | `clipboard` (off by default) | It neither reads nor sets the [clipboard of a Game Mode session](TIPS.md#copy-and-paste-between-a-device-and-a-game). |
+| USB devices | `usb` (off by default) | It cannot attach USB devices, and those it attached are unplugged. Even when allowed, this needs [`[usb]`](CONFIGURATION.md#usb). |
 
 A session belongs to the certificate that launched or last resumed it, whatever
 address the client uses. A session started in the web interface belongs to no

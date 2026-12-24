@@ -55,6 +55,7 @@ fn every_advertised_control_message_is_handled() {
 		launch_curtain: true,
 		client_keyboard: true,
 		clipboard: true,
+		usb: true,
 		adaptive_bitrate: true,
 	};
 	let advertised = crate::extensions::control_messages(everything);
@@ -378,6 +379,7 @@ fn arbitrary_bytes_never_panic() {
 mod enet {
 	use crate::session::capture::cursor::{CursorEndpoint, CursorShape, CursorView};
 	use crate::session::ids::AuthorizationGeneration;
+	use moonshine_management::dto::ClientPermissions;
 	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 	use std::sync::atomic::{AtomicUsize, Ordering};
 	use std::sync::{Arc, Mutex};
@@ -558,6 +560,7 @@ mod enet {
 		foreground_tx: watch::Sender<Option<ForegroundApplication>>,
 		/// Display phase lock updates forwarded to the capture clock.
 		phase_lock: Arc<Mutex<Vec<PhaseLockUpdate>>>,
+		_usb_driver: tempfile::TempDir,
 	}
 
 	impl Server {
@@ -659,8 +662,10 @@ mod enet {
 			let (hdr_tx, hdr_rx) = watch::channel(HdrModeState::new(false));
 			let presence_tx = Arc::new(watch::channel(ClientPresence::default()).0);
 			let presence = presence_tx.subscribe();
+			let (usb_driver, usb) = crate::usb::UsbHost::for_test();
 			ControlStream {
 				commands: Vec::new(),
+				device_tag: None,
 				stop: stop.clone(),
 				input_handler,
 				host,
@@ -670,6 +675,7 @@ mod enet {
 					pause_after_disconnect,
 					text_field: None,
 					clipboard: None,
+					usb: Some(usb),
 				},
 			}
 			.start(
@@ -693,6 +699,7 @@ mod enet {
 				hdr_rx,
 			);
 			Self {
+				_usb_driver: usb_driver,
 				addr,
 				stop,
 				authorization_tx,
@@ -915,6 +922,58 @@ mod enet {
 		assert_eq!(server.pause.state(), None);
 		client.send(&THIRD_KEY, &key_down_a()).await;
 		assert_eq!(server.presses(), 1);
+		server.cancel().await;
+	}
+
+	/// A client's USB devices need its permission, and go when it is taken away.
+	#[tokio::test]
+	async fn usb_devices_follow_the_permission() {
+		let attach = |id: u8| {
+			let mut body = vec![1, 0, 0, 0, id, 0, 0, 0, 0x09, 0x12, 1, 0, 0, 3, 3, 4];
+			body.extend(b"1-1Test");
+			plaintext_control(0x553a, &body)
+		};
+		// The kind of each message, and a status' state and reason.
+		let told = |client: &mut Client| -> Vec<(u8, [u8; 2])> {
+			let messages = client.feedback(&KEY);
+			client.received.clear();
+			(messages.iter())
+				.filter(|message| message[..2] == 0x553au16.to_le_bytes())
+				.map(|message| {
+					(
+						message[5],
+						if message[5] == 3 {
+							[message[12], message[13]]
+						} else {
+							[0; 2]
+						},
+					)
+				})
+				.collect()
+		};
+		let allow = |server: &Server, usb| {
+			server.authorization_tx.send_modify(|authorization| {
+				let permissions = authorization.permissions();
+				authorization.set_permissions(ClientPermissions { usb, ..permissions });
+			});
+		};
+		let mut server = Server::start(60);
+		let mut client = server.connect().await;
+		client.send(&KEY, &attach(1)).await;
+		client.pump(Duration::from_millis(100)).await;
+		assert_eq!(told(&mut client), [(1, [0; 2])], "it may open the tunnel");
+
+		allow(&server, false);
+		client.pump(Duration::from_millis(100)).await;
+		assert_eq!(told(&mut client), [(3, [1, 7])], "detached");
+		client.send(&KEY, &attach(2)).await;
+		client.pump(Duration::from_millis(100)).await;
+		assert_eq!(told(&mut client), [(3, [2, 1])], "refused");
+
+		allow(&server, true);
+		client.send(&KEY, &attach(3)).await;
+		client.pump(Duration::from_millis(100)).await;
+		assert_eq!(told(&mut client), [(1, [0; 2])]);
 		server.cancel().await;
 	}
 
@@ -1329,7 +1388,7 @@ mod enet {
 	#[tokio::test]
 	async fn a_browser_draws_the_pointer_and_sends_nothing_else() {
 		use crate::session::browser::{BrowserCommand, BrowserEndpoint, BrowserEvent};
-		let mut server = Server::start(60);
+		let server = Server::start(60);
 		let (endpoint, mut link) = BrowserEndpoint::new();
 		server.authorization_tx.send_replace(
 			StreamAuthorization::new(AuthorizationGeneration::new(2), CLIENT_IP.into())

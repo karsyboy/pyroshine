@@ -194,6 +194,12 @@ const PERMISSIONS: { key: keyof ClientPermissions; label: string; help: string; 
     help: "Copy and paste between the device and the game. Also turn on Clipboard sync in Nightjar.",
     extra: true,
   },
+  {
+    key: "usb",
+    label: "USB devices",
+    help: "Plug the device's USB devices into this PC, as if they were here. Turn on USB forwarding in Settings, General first.",
+    extra: true,
+  },
 ];
 
 /// What one client may do. Each switch saves at once and applies to a running stream.

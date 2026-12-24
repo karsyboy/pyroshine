@@ -12,7 +12,7 @@ const client: PairedClient = {
   paired_at_ms: null,
   last_seen_ms: null,
   last_address: null,
-  permissions: { launch: true, other_sessions: false, keyboard: true, pointer: true, controllers: true, microphone: false, power: false, approve_devices: false, commands: false, clipboard: false },
+  permissions: { launch: true, other_sessions: false, keyboard: true, pointer: true, controllers: true, microphone: false, power: false, approve_devices: false, commands: false, clipboard: false, usb: false },
   settings: { max_bitrate_kbps: 20000, adaptive_bitrate: null, frame_limit: { fps: 90 }, night_mode: true, headphone_surround: false },
 };
 
@@ -21,7 +21,7 @@ describe("client permissions", () => {
     const html = renderToStaticMarkup(<PermissionsPanel client={client} />);
     const switches = html.match(/<input[^>]*type="checkbox"[^>]*>/g) ?? [];
     expect(switches).toHaveLength(Object.keys(client.permissions).length);
-    expect(switches.map((input) => input.includes("checked"))).toEqual([true, false, true, true, true, false, false, false, false, false]);
+    expect(switches.map((input) => input.includes("checked"))).toEqual([true, false, true, true, true, false, false, false, false, false, false]);
     expect(html).toContain("Use other devices&#x27; sessions");
   });
 });

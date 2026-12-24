@@ -148,6 +148,7 @@ impl ClientManager {
 			approve_devices: own.approve_devices && new.approve_devices,
 			commands: own.commands && new.commands,
 			clipboard: own.clipboard && new.clipboard,
+			usb: own.usb && new.usb,
 		})
 	}
 }

@@ -305,6 +305,7 @@ impl InitializedSession {
 				pause_after_disconnect: config.pause_after_disconnect,
 				clipboard: endpoints.clipboard.clone(),
 				text_field: endpoints.text_field,
+				usb: Some(config.usb.clone()),
 			},
 			device_tag,
 			controllers,

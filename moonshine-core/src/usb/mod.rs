@@ -36,6 +36,9 @@ pub(crate) const TOKEN_HEADER: &str = "x-rubylight-usb-token";
 const TUNNEL_TIMEOUT: Duration = Duration::from_secs(30);
 const IMPORT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The most that `max_devices` may be.
+pub(crate) const MAX_DEVICES: usize = 8;
+
 /// USB forwarding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -56,6 +59,16 @@ impl Default for UsbConfig {
 			enabled: false,
 			max_devices: 4,
 		}
+	}
+}
+
+impl UsbConfig {
+	pub(crate) fn validate(&self) -> Result<(), String> {
+		// The driver's controller has eight ports for each kind of device.
+		if (1..=MAX_DEVICES).contains(&self.max_devices) {
+			return Ok(());
+		}
+		Err(format!("usb.max_devices must be between 1 and {MAX_DEVICES}"))
 	}
 }
 
@@ -108,6 +121,14 @@ struct Forwarded {
 	stopped: Option<oneshot::Receiver<Reason>>,
 }
 
+impl std::fmt::Debug for UsbHost {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("UsbHost")
+			.field("config", &self.config)
+			.finish_non_exhaustive()
+	}
+}
+
 impl UsbHost {
 	pub fn new(config: UsbConfig) -> Arc<Self> {
 		let host = Self::with_driver(config, Vhci::new(vhci::CONTROLLER));
@@ -125,6 +146,18 @@ impl UsbHost {
 			vhci,
 			devices: Mutex::default(),
 		})
+	}
+
+	/// A host that takes devices, with a driver that only looks like one.
+	/// The folder holds the driver's files.
+	#[cfg(test)]
+	pub(crate) fn for_test() -> (tempfile::TempDir, Arc<Self>) {
+		let (dir, vhci) = vhci::tests::driver([4; 4]);
+		let config = UsbConfig {
+			enabled: true,
+			..Default::default()
+		};
+		(dir, Self::with_driver(config, vhci))
 	}
 
 	/// Whether clients can attach devices now.
@@ -272,7 +305,8 @@ impl Drop for UsbStream {
 }
 
 impl UsbStream {
-	fn end(&self) {
+	/// Ends all its devices, and tells the client.
+	pub fn end(&self) {
 		let mut devices = self.host.devices();
 		let ended: Vec<_> = devices
 			.extract_if(.., |device| Arc::ptr_eq(&device.line, &self.line))
