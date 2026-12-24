@@ -109,9 +109,9 @@ pub(crate) fn state_path() -> Option<PathBuf> {
 }
 
 /// Values in the state file that identify this host or its clients, with
-/// the placeholder a support report shows instead: the server ID, client IDs
-/// and operator-assigned client names. Reads the file without locking or
-/// rewriting it, so it is safe while the server runs.
+/// the placeholder a support report shows instead: the server ID, client IDs,
+/// operator-assigned client names and the clients' Steam profiles. Reads the
+/// file without locking or rewriting it, so it is safe while the server runs.
 pub(crate) fn identifying_values(path: &std::path::Path) -> Vec<(String, String)> {
 	let Some(data) = std::fs::read_to_string(path)
 		.ok()
@@ -140,6 +140,19 @@ pub(crate) fn identifying_values(path: &std::path::Path) -> Vec<(String, String)
 			.into_iter()
 			.enumerate()
 			.map(|(index, label)| (label, format!("<client-name-{}>", index + 1))),
+	);
+	let mut profiles: Vec<_> = data
+		.client_settings
+		.values()
+		.filter_map(|stored| settings::read(Some(stored)).steam_profile)
+		.collect();
+	profiles.sort();
+	profiles.dedup();
+	values.extend(
+		profiles
+			.into_iter()
+			.enumerate()
+			.map(|(index, profile)| (profile, format!("<steam-profile-{}>", index + 1))),
 	);
 	values
 }

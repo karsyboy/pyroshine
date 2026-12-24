@@ -251,9 +251,9 @@ impl RtspServer {
 			);
 			Refusal::malformed()
 		})?;
-		let settings = grant.options().settings;
+		let settings = &grant.options().settings;
 		let requested = bitrate;
-		let bitrate = crate::clients::settings::within_limit(&settings, requested);
+		let bitrate = crate::clients::settings::within_limit(settings, requested);
 		if bitrate < requested {
 			tracing::info!(
 				requested_bitrate_bps = requested,

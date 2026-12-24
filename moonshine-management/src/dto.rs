@@ -520,7 +520,7 @@ impl Default for ClientPermissions {
 
 /// How a paired client's streams differ from the configuration. `None` is what
 /// the configuration says.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClientSettings {
 	/// The most the client gets of what it asks for, in kbit/s.
@@ -531,16 +531,20 @@ pub struct ClientSettings {
 	pub frame_limit: Option<ClientFrameLimit>,
 	pub night_mode: Option<bool>,
 	pub headphone_surround: Option<bool>,
+	/// The sandbox profile, a home folder of its own, in which Steam runs when the
+	/// client starts it or one of its games.
+	pub steam_profile: Option<String>,
 }
 
 impl ClientSettings {
 	/// The names of the fields.
-	pub const NAMES: [&str; 5] = [
+	pub const NAMES: [&str; 6] = [
 		"max_bitrate_kbps",
 		"adaptive_bitrate",
 		"frame_limit",
 		"night_mode",
 		"headphone_surround",
+		"steam_profile",
 	];
 }
 

@@ -128,10 +128,15 @@ document, with these choices of its own:
 ## Settings the operator makes for one client
 
 The operator can limit a paired client's bitrate, adapt it to the network, limit the frame rate
-of the games it starts, and choose how it starts to listen ([manage
-clients](MANAGEMENT.md#manage-clients)). A client needs nothing for this: `/serverinfo` and
+of the games it starts, choose how it starts to listen, and give it a Steam account of its own
+([manage clients](MANAGEMENT.md#manage-clients)). A client needs nothing for this: `/serverinfo` and
 DESCRIBE already answer with its own values. What it asks for in a launch or resume request comes
 first, except above its highest bitrate, which also bounds `GET /bitrate`.
+
+The Steam profile applies when the client launches Steam or a Steam game. The reply to a
+`/resume` of one that runs in another profile than it would for this client carries
+`<clientWarning>steam_account_kept</clientWarning>` and `<clientWarningMessage>`, which Nightjar
+shows once the stream runs. No other reply has these elements.
 
 ## Sound on the PC too
 

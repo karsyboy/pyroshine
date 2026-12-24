@@ -379,9 +379,9 @@ GPU details, the configuration, the service status and recent log, and
 `vulkaninfo --summary`.
 
 Identifying values are replaced: the home directory, user and host names, the
-server name, client names and IDs, certificate fingerprints, UUIDs and IP
-addresses (`<lan-ip-1>`, `<ip-1>`, numbered consistently). Review the files
-before sharing.
+server name, client names and IDs, the Steam profiles of devices, certificate
+fingerprints, UUIDs and IP addresses (`<lan-ip-1>`, `<ip-1>`, numbered
+consistently). Review the files before sharing.
 
 When the server cannot be reached (it is stopped, older than the command, or
 runs as another user), `pyroshine diag` collects what it can itself and lists
@@ -427,6 +427,34 @@ The other scanners take a `profile` too (see
 [configuration](CONFIGURATION.md#application_scanner)). Each profile has its
 own Steam library, so it downloads its games again, and Steam lets one
 account play one game at a time.
+
+#### Give a device its own Steam account
+
+1. In the web interface, open **Clients → Stream settings** of the device.
+2. Under **Steam profile**, enter a name, for example `anna`. Devices with the same
+   name share one Steam; `Anna` is another one.
+3. Start Steam or a Steam game from the device, and sign in within the stream, as above.
+
+Good to know:
+
+- Only Steam and its games run in the profile. An application with a `profile` in the
+  configuration keeps that one, and the web interface's **Play** page always uses the
+  PC's Steam.
+- The device still lists the games of the PC's Steam. Steam offers to install a game that
+  the profile does not have. Non-Steam games added to the PC's Steam are not in the
+  profile.
+- A running game keeps its account. When a device with another profile, or with none,
+  continues it, Nightjar says so. Quit the game and start it again to change the account.
+- A `pre_command` that closes the desktop's Steam still runs. You do not need it for a
+  profile.
+- Steam must be installed for the whole PC, as packages do. A Flatpak installed with
+  `--user` is in your home folder, where the profile cannot see it.
+
+#### Delete a profile
+
+Pyroshine never deletes a profile. When you clear the setting or revoke the device, its
+folder stays in `~/.local/share/moonshine/profiles`; enter the same name again to go on
+using it.
 
 To delete a profile, remove its folder while no stream uses it. This deletes
 its login, settings, games and any saves that are not in the cloud. If `rm`
