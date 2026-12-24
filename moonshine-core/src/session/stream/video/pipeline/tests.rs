@@ -39,6 +39,7 @@ async fn resume_ack_waits_for_transport_epoch_and_reports_activation_failure() {
 				context: context.clone(),
 				config: VideoStreamConfig::default(),
 				handover: Default::default(),
+				jumbo: Default::default(),
 			},
 			Packetizer::new(false, keys_rx),
 			EncoderLink {
@@ -127,6 +128,7 @@ async fn stale_fec_feedback_is_ignored_on_consumer_start_and_reset() {
 			context: context.clone(),
 			config,
 			handover: Default::default(),
+			jumbo: Default::default(),
 		},
 		Packetizer::new(false, keys_rx),
 		EncoderLink {

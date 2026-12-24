@@ -1055,6 +1055,75 @@ async fn authorization_replacement_stops_old_endpoint_delivery() {
 	stop.wait_shutdown_complete().await;
 }
 
+/// Jumbo packets passed their test on the way to the client's old address. The key frame
+/// for the new one must not need them; only a new connection may ask for them again.
+#[tokio::test]
+async fn a_client_that_moves_gets_normal_packets_until_it_connects_again() {
+	use crate::session::authorization::ClientMover;
+	use crate::session::stream::encryption::EncryptionMode;
+	use tokio::net::UdpSocket;
+	let socket = UdpGsoSocket::new("0.0.0.0", 0).await.unwrap();
+	let port = socket.local_addr().unwrap().port();
+	let path = socket.jumbo_path();
+	let packet_size = || path.packet_size(8192, 1_000_000);
+	let stop = ShutdownManager::new();
+	let start = StartLatch::new();
+	let (tx, rx) = mpsc::channel(16);
+	let (authorization_tx, authorization_rx) = test_authorization("127.0.0.1");
+	authorization_tx.send_modify(|authorization| {
+		authorization.require_session_id();
+		authorization.record_encryption_mode(EncryptionMode::Mandatory);
+	});
+	PacketSender {
+		packets: rx,
+		pauses: watch::channel(0u64).1,
+		socket,
+		authorization: authorization_rx,
+		generation: AuthorizationGeneration::new(1),
+		demand: MediaDemand::new(),
+		stop: stop.clone(),
+		pacing: None,
+		fps: 60,
+		log_stats: false,
+		counters: Default::default(),
+	}
+	.spawn(start.waiter(), worker(&stop));
+	start.open();
+	let ping = session_ping(&authorization_tx.borrow(), 1);
+	let settle = || tokio::time::sleep(std::time::Duration::from_millis(20));
+	let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+	client.send_to(&ping, ("127.0.0.1", port)).await.unwrap();
+	settle().await;
+	assert_eq!(packet_size(), 8192);
+
+	let moved = "127.0.0.2".parse().unwrap();
+	assert!(ClientMover::new(&authorization_tx).move_client(
+		AuthorizationGeneration::new(1),
+		moved,
+		Default::default()
+	));
+	let client = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+	client.send_to(&ping, ("127.0.0.1", port)).await.unwrap();
+	settle().await;
+	assert!(packet_size() < 1400);
+
+	// A change of mode goes on with the same connection, a resume does not.
+	for (generation, jumbo) in [(1, false), (2, true)] {
+		let (ready, activated) = tokio::sync::oneshot::channel();
+		tx.send(VideoPacketMessage::BeginEpoch {
+			generation: AuthorizationGeneration::new(generation),
+			context: VideoStreamContext::default(),
+			ready,
+		})
+		.await
+		.unwrap();
+		activated.await.unwrap();
+		assert_eq!(packet_size() == 8192, jumbo, "{generation}");
+	}
+	stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
+	stop.wait_shutdown_complete().await;
+}
+
 /// Review 2026-10-05 SEC-001 under load: a resume that replaces the grant
 /// while a paced send is blocked stops it, discards the batch and releases
 /// its network credit; queued batches of the old epoch are discarded too.
@@ -1621,4 +1690,9 @@ fn conventional_frame_pacing_bounds_burst_rate_without_slot_compression() {
 	let pw_pacing = pw.frame_pacing().unwrap();
 	assert_eq!(pw_pacing.frame_interval, std::time::Duration::from_secs(1) / 60);
 	assert_eq!(pw_pacing.burst_bps, 0);
+	// The pace the client measured is the burst rate as it is, not a share of a link.
+	pw.pacing_link_mbps = 1_000;
+	assert_eq!(pw.frame_pacing().unwrap().burst_bps, 800_000_000);
+	pw.measured_pace_mbps = 950;
+	assert_eq!(pw.frame_pacing().unwrap().burst_bps, 950_000_000);
 }

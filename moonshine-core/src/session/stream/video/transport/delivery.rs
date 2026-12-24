@@ -11,6 +11,7 @@ use async_shutdown::ShutdownManager;
 use tokio::sync::{mpsc, watch};
 
 use super::gso_socket::{FramePacing, SendStats, UdpGsoSocket, duration_micros_u64};
+use super::packet_size::{LossWatch, Traffic};
 use super::shard_batch::{CompletionDisposition, ShardBatch};
 use crate::session::AuthorizationReceiver;
 use crate::session::authorization::{MediaStream, StreamAuthorization};
@@ -151,6 +152,9 @@ struct Delivery {
 	queue_drops: EgressQueueDrops,
 	/// Rate-limits the GSO-fallback warning.
 	last_send_warning: Option<Instant>,
+	/// Notices when jumbo packets do not arrive.
+	loss: LossWatch,
+	sent_packets: u64,
 }
 
 impl Delivery {
@@ -162,6 +166,8 @@ impl Delivery {
 			window: TransportWindow::new(sender.log_stats),
 			queue_drops: EgressQueueDrops::new(),
 			last_send_warning: None,
+			loss: LossWatch::default(),
+			sent_packets: 0,
 			sender,
 		}
 	}
@@ -230,6 +236,10 @@ impl Delivery {
 		if authorization.admits_media_ping(MediaStream::Video, address, datagram) {
 			tracing::trace!("Received video stream PING message from {address}.");
 			self.endpoint = Some(((authorization.generation(), authorization.moves()), address));
+			if authorization.roamed() {
+				// Before the encoder makes the key frame for the new address.
+				self.sender.socket.jumbo_path().give_up("the client changed networks");
+			}
 		} else {
 			tracing::debug!(%address, len = datagram.len(), "Ignoring unauthorized video endpoint discovery datagram");
 		}
@@ -282,6 +292,10 @@ impl Delivery {
 			} => {
 				self.sender.pacing = context.frame_pacing();
 				self.sender.fps = context.fps;
+				if generation != self.sender.generation {
+					self.sender.socket.jumbo_path().renew();
+					self.loss = LossWatch::default();
+				}
 				self.sender.generation = generation;
 				self.paused = false;
 				self.sender.socket.expect_encryption(context.encrypt_video);
@@ -420,6 +434,28 @@ impl Delivery {
 		}
 		if tracing::enabled!(tracing::Level::TRACE) {
 			trace_frame(batch, stats, sender.fps);
+		}
+		self.watch_jumbo_packets(stats);
+	}
+
+	/// Go on with normal packets once jumbo packets cannot arrive.
+	fn watch_jumbo_packets(&mut self, stats: &SendStats) {
+		self.sent_packets += stats.outcome.submitted_datagrams as u64;
+		let socket = &mut self.sender.socket;
+		let path = socket.jumbo_path();
+		if !path.in_use() {
+			return;
+		}
+		let counters = &self.sender.counters;
+		let traffic = Traffic {
+			sent: self.sent_packets,
+			arrived: counters.arrived_packets(),
+			requests: counters.recovery_requests(),
+		};
+		if stats.oversized {
+			socket.leave_jumbo_packets();
+		} else if self.loss.follow(traffic, Instant::now()) {
+			path.give_up("they do not reach the client");
 		}
 	}
 }

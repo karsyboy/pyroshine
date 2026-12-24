@@ -13,10 +13,12 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
-use super::video::transport::fec::FrameFecStatus;
+use super::video::transport::fec::{FrameFecStatus, LossReport};
 
 #[derive(Debug, Default)]
 pub(crate) struct StreamCounters {
+	/// Packets that the client's loss reports say arrived.
+	arrived_packets: AtomicU64,
 	fec_reports: AtomicU64,
 	fec_missing_data_packets: AtomicU64,
 	fec_recovered_blocks: AtomicU64,
@@ -80,6 +82,16 @@ impl StreamCounters {
 		}
 	}
 
+	/// What arrived of the blocks that a client finished lately.
+	pub(crate) fn record_loss_report(&self, report: &LossReport) {
+		let arrived = report.shards().saturating_sub(report.missing_shards.into());
+		self.arrived_packets.fetch_add(arrived, Relaxed);
+	}
+
+	pub(crate) fn arrived_packets(&self) -> u64 {
+		self.arrived_packets.load(Relaxed)
+	}
+
 	/// Waits for the socket buffer during one frame's send.
 	pub(crate) fn record_socket_waits(&self, waits: u32, waited: Duration) {
 		if waits > 0 {
@@ -100,6 +112,11 @@ impl StreamCounters {
 
 	pub(crate) fn record_reference_invalidation(&self) {
 		self.reference_invalidations.fetch_add(1, Relaxed);
+	}
+
+	/// What the client asked for so far after it missed frames.
+	pub(crate) fn recovery_requests(&self) -> u64 {
+		self.idr_requests.load(Relaxed) + self.reference_invalidations.load(Relaxed)
 	}
 
 	pub(crate) fn record_audio_underrun(&self) {

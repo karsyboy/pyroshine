@@ -241,6 +241,7 @@ impl<'a> ConventionalEpoch<'a> {
 					context: ctx.clone(),
 					config: config.clone(),
 					handover: pipeline.handover.clone(),
+					jumbo: pipeline.jumbo.clone(),
 				},
 				packetizer,
 				EncoderLink {

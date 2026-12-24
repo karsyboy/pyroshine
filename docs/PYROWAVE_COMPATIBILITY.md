@@ -111,7 +111,8 @@ uses the slowest result and lowest known physical host/client capacity, and
 reserves 20%. Decimal Kbps calculations use checked/wide integer arithmetic.
 941 Mbps measured on 1 GbE yields 752.8 Mbps; 1000 Mbps yields 800 Mbps. There is
 no 400/500 Mbps cap. This calibrates network throughput, not GPU/decode capacity
-or a guarantee of loss-free UDP. Applying a recommendation is a user action.
+or a guarantee of loss-free UDP; the [network test](CLIENT_INTEGRATION.md#network-test)
+sends UDP packets. Applying a recommendation is a user action.
 
 ## Validation limits
 

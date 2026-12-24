@@ -294,8 +294,13 @@ fn transport_details(
 		fec_percentage: fec.percentage,
 		fec_min_percentage: fec.min,
 		fec_max_percentage: fec.max,
-		pacing: (video.format.codec == VideoCodec::PyroWave)
-			.then(|| if video.pacing_link_mbps > 0 { "link" } else { "bitrate" }.into()),
+		pacing: (video.format.codec == VideoCodec::PyroWave).then(|| {
+			match (video.measured_pace_mbps, video.pacing_link_mbps) {
+				(1.., _) => "measured".into(),
+				(0, 1..) => "link".into(),
+				(0, 0) => "bitrate".into(),
+			}
+		}),
 		host_link_mbps: known(video.link_mbps),
 		client_link_mbps: known(video.client_link_mbps),
 	}

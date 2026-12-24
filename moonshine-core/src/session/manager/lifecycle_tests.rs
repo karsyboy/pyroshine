@@ -902,6 +902,7 @@ fn video() -> VideoStreamContext {
 		link_mbps: 0,
 		client_link_mbps: 0,
 		pacing_link_mbps: 0,
+		measured_pace_mbps: 0,
 	}
 }
 

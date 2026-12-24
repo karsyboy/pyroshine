@@ -140,6 +140,7 @@ impl VideoStream {
 		let pacing = context.frame_pacing();
 		let (rate_control, rate_rx) = rate::channel(generation);
 
+		let jumbo = socket.jumbo_path();
 		let telemetry = std::sync::Arc::new(ClientTelemetry::new(frame_rx.source_frames()));
 
 		// Spawn packet handler — registered now, gated behind the start latch.
@@ -182,6 +183,7 @@ impl VideoStream {
 			start: start.waiter(),
 			demand: demand.clone(),
 			packets: packet_tx.clone(),
+			jumbo,
 			hdr_metadata: hdr_metadata_tx,
 			stats: stats_tx.clone(),
 			telemetry: telemetry.clone(),

@@ -25,6 +25,7 @@ export function pacingDescription(transport: TransportDetails): string | null {
   ].filter(Boolean);
   const known = links.length ? ` (${links.join(", ")})` : "";
   const unreported = transport.client_link_mbps ? "" : "; the client reported no wired link (Wi-Fi or an older client)";
+  if (transport.pacing === "measured") return `At the pace that the client's network test found${known}`;
   return transport.pacing === "link"
     ? `At the wired link's burst share${known}${unreported}`
     : `Spread across each frame's bitrate window${known}${unreported}`;

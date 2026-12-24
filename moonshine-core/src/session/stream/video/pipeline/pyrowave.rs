@@ -34,6 +34,7 @@ use crate::session::stream::video::rate::{PendingRate, RateState};
 use crate::session::stream::video::transport::fec::{EncoderBudget, FecController};
 use crate::session::stream::video::transport::gso_socket::duration_micros_u64;
 use crate::session::stream::video::transport::link_budget::fec_ceiling;
+use crate::session::stream::video::transport::packet_size::JumboPath;
 use crate::session::stream::video::transport::packetizer::{
 	FecWarnings, FrameInfo, FrameType, Packetizer, PyroWaveFraming, prepare_pyrowave_mapped,
 };
@@ -62,6 +63,7 @@ struct FramePreparer<'a> {
 	sequence_number: u32,
 	rtp_clock: RtpClock,
 	fec_warnings: FecWarnings,
+	jumbo: Arc<JumboPath>,
 }
 
 /// When a frame was captured and when its content became current. A replay has
@@ -124,7 +126,7 @@ impl FramePreparer<'_> {
 				capture_time: ctx
 					.capture_timing
 					.then(|| self.rtp_clock.capture_time(times.source_time)),
-				packet_size: ctx.packet_size,
+				packet_size: self.jumbo.packet_size(ctx.packet_size, encoded_bytes),
 				fec_percentage: fec.percentage(),
 				minimum_fec_packets: fec.minimum_packets(ctx.minimum_fec_packets),
 				asks_acknowledgement: false,
@@ -376,6 +378,7 @@ impl<'a> PyroWaveEpoch<'a> {
 					context: ctx.clone(),
 					config: config.clone(),
 					handover: Default::default(),
+					jumbo: pipeline.jumbo.clone(),
 				},
 				packetizer,
 				credits.clone(),
@@ -405,6 +408,7 @@ impl<'a> PyroWaveEpoch<'a> {
 				sequence_number: 0,
 				rtp_clock: RtpClock::new(io.telemetry.clock.clone()),
 				fec_warnings: FecWarnings::default(),
+				jumbo: pipeline.jumbo.clone(),
 			},
 			credits,
 			waits: CreditWaits::default(),

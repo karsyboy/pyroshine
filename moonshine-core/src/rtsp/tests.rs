@@ -987,6 +987,26 @@ fn client_link_speed_is_read_from_nightjars_hint() {
 	);
 }
 
+/// The pace that Nightjar measured replaces the one from the links, unless the
+/// operator wants frames spread at the bitrate.
+#[test]
+fn the_measured_pace_is_read_from_nightjars_hint() {
+	use crate::rtsp::announce::negotiated_pace_mbps;
+	let pace = |pyrowave: bool, extra: &str| {
+		let sdp = format!("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\n{extra}");
+		negotiated_pace_mbps(pyrowave, &sdp_types::Session::parse(sdp.as_bytes()).unwrap())
+	};
+	assert_eq!(pace(true, "a=x-ss-video[0].pyrowavePaceMbps:950\r\n"), 950);
+	assert_eq!(pace(false, "a=x-ss-video[0].pyrowavePaceMbps:950\r\n"), 0);
+	for ignored in ["", "0", "4", "10000", "-1", "fast"] {
+		assert_eq!(
+			pace(true, &format!("a=x-ss-video[0].pyrowavePaceMbps:{ignored}\r\n")),
+			0
+		);
+	}
+	assert_eq!(pace(true, ""), 0);
+}
+
 /// The retired audio quality request is gone: DESCRIBE offers no level, and
 /// an ANNOUNCE that still asks for one gets the configured quality.
 #[tokio::test]
