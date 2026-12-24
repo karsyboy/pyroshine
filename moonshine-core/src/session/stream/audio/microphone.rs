@@ -28,7 +28,7 @@
 //! the authorized client's address that decrypt under the current session key,
 //! decodes them in arrival order (late packets are dropped, short gaps are
 //! recovered from in-band FEC or concealed), and queues the samples in a
-//! [`MicrophoneFeed`]. The session's audio server (the embedded Pulse server
+//! [`MicrophoneFeed`]. The session's audio server (its own PipeWire
 //! in Game Mode, a PipeWire source in Desktop Mode) plays the feed out at its
 //! own clock; the feed's bounds keep the microphone's delay small.
 
@@ -180,12 +180,6 @@ impl MicrophoneFeed {
 			state.underruns += 1;
 		}
 		available > 0
-	}
-
-	/// Samples waiting to be played out.
-	#[cfg(test)]
-	pub(crate) fn queued(&self) -> usize {
-		self.state().samples.len()
 	}
 
 	/// Drop queued audio (a new client or sender).

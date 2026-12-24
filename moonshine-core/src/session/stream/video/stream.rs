@@ -17,6 +17,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use super::pipeline::VideoPipeline;
 use super::transport::fec::{FrameFecStatus, LossReport};
 use super::transport::gso_socket::UdpGsoSocket;
+use crate::session::stream::audio::Repeats;
 
 use super::adaptation::AdaptationSource;
 use super::config::VideoStreamConfig;
@@ -131,6 +132,8 @@ impl VideoStream {
 		let (fec_feedback_tx, fec_feedback_rx) = watch::channel(FrameFecStatus::default());
 		let (loss_report_tx, loss_report_rx) = watch::channel(LossReport::default());
 
+		let audio_repeats = Arc::new(Repeats::default());
+
 		// Packet channel.
 		let (packet_tx, packet_rx) = mpsc::channel::<VideoPacketMessage>(128);
 		let (pause_tx, pause_rx) = watch::channel(0u64);
@@ -189,6 +192,7 @@ impl VideoStream {
 			hdr_metadata: hdr_metadata_tx,
 			stats: stats_tx.clone(),
 			telemetry: telemetry.clone(),
+			audio_repeats: audio_repeats.clone(),
 			stop,
 			stop_cause,
 		}
@@ -203,6 +207,7 @@ impl VideoStream {
 			reference_tx,
 			reset_tx,
 			fec_feedback_tx,
+			audio_repeats,
 			loss_report_tx,
 			loss_pace,
 			counters,

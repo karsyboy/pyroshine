@@ -161,7 +161,7 @@ Workloads the GPU cannot encode are recorded as `unsupported` and listed under
 `--metadata-only` records provenance without running anything.
 
 Benchmark applications run in a sandbox named `moonshine-bench.service`
-(`--application-unit`), with their own PulseAudio folder and pad tags, never the
+(`--application-unit`), with their own session folder and pad tags, never the
 live service's. The script still refuses to start while any application sandbox
 runs, because a live session would compete for the GPU; `--netns` keeps its ports and mDNS off the host network.
 
@@ -184,9 +184,9 @@ python3 scripts/record_baseline.py --bench-binary ./moonshine-bench \
 ```
 
 The benchmark starts its application as `moonshine-bench.service` with its
-PulseAudio socket in `$XDG_RUNTIME_DIR/moonshine-bench/pulse`, so it does not
+sound server in `$XDG_RUNTIME_DIR/moonshine-bench`, so it does not
 stop a live service's session on the same account; `MOONSHINE_APPLICATION_UNIT`
-overrides the unit (and the socket directory follows it). To benchmark beside a
+overrides the unit (and the folder follows it). To benchmark beside a
 live service, also give it a network namespace, for example:
 
 ```sh

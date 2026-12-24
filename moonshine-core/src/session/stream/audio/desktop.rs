@@ -19,18 +19,18 @@ use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 
-use super::PulseReconfigure;
 use super::interval_timer::IntervalTimer;
 use super::microphone::MicrophoneFeed;
-use super::pulse_server::{AudioFrame, CAPTURE_SAMPLE_RATE};
+use super::pipewire::{Connection, MicrophoneIdentity, MicrophoneSource};
+use super::{AudioChannels, AudioFrame, AudioReconfigure, CAPTURE_SAMPLE_RATE};
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::WorkerGuard;
 use crate::session::manager::SessionShutdownReason;
 
-mod nodes;
+mod capture;
 mod packet_buffer;
 
-use self::nodes::{Capture, MicrophoneSource, PipeWire, connect, connect_microphone};
+use self::capture::Capture;
 use self::packet_buffer::PacketBuffer;
 
 /// How often the buffer's counters are logged.
@@ -39,17 +39,19 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(30);
 /// The desktop audio capture of a Desktop Mode session, and what it needs from
 /// the stream it serves.
 pub(super) struct DesktopAudio {
+	/// The desktop's PipeWire; its default one if `None`.
+	pub remote: Option<String>,
 	/// False streams silence (`[desktop] audio = false`).
 	pub capture: bool,
 	/// The sink to record; the default one if `None`.
 	pub sink: Option<String>,
-	pub channels: u8,
+	pub channels: AudioChannels,
 	pub packet_duration_ms: u32,
 	pub generation: AuthorizationGeneration,
 	pub frame_tx: super::AudioFrameSender,
 	/// Frames the encoder is done with.
 	pub frame_recycle_rx: crossbeam_channel::Receiver<AudioFrame>,
-	pub reconfigure_rx: crossbeam_channel::Receiver<PulseReconfigure>,
+	pub reconfigure_rx: crossbeam_channel::Receiver<AudioReconfigure>,
 	/// The client's microphone, offered to the desktop as a source.
 	pub microphone: Option<MicrophoneFeed>,
 }
@@ -59,9 +61,9 @@ impl DesktopAudio {
 	pub fn spawn(self, stop: ShutdownManager<SessionShutdownReason>) -> std::io::Result<()> {
 		crate::session::negotiation::validate_audio_packet_duration(self.packet_duration_ms)
 			.map_err(std::io::Error::other)?;
-		// The session's audio source, like the Pulse server it replaces.
+		// The session's audio source, like Game Mode's own server.
 		let worker =
-			WorkerGuard::register(&stop, SessionShutdownReason::PulseServerStopped).map_err(std::io::Error::other)?;
+			WorkerGuard::register(&stop, SessionShutdownReason::AudioServerStopped).map_err(std::io::Error::other)?;
 		std::thread::Builder::new()
 			.name("desktop-audio".into())
 			.spawn(move || {
@@ -91,7 +93,7 @@ struct DesktopAudioThread {
 	// Dropped before the connection they belong to.
 	capture: Option<Capture>,
 	_microphone: Option<MicrophoneSource>,
-	pipewire: Option<PipeWire>,
+	pipewire: Option<Connection>,
 	config: DesktopAudio,
 	clock: IntervalTimer,
 	/// Paces silence while nothing is captured.
@@ -113,9 +115,9 @@ impl DesktopAudioThread {
 			.map_err(|error| format!("no clock: {error}"))?;
 		let microphone = config.microphone.take();
 		let pipewire = if config.capture || microphone.is_some() {
-			match PipeWire::connect() {
+			match Connection::connect(config.remote.take()) {
 				Ok(pipewire) => Some(pipewire),
-				Err(error) if config.capture => return Err(error),
+				Err(error) if config.capture => return Err(format!("cannot reach the desktop's PipeWire: {error}")),
 				Err(error) => {
 					tracing::warn!(%error, "The microphone is unavailable in Desktop Mode");
 					None
@@ -125,23 +127,30 @@ impl DesktopAudioThread {
 			None
 		};
 		let microphone = pipewire.as_ref().zip(microphone).and_then(|(pipewire, feed)| {
-			connect_microphone(pipewire, feed)
+			let identity = MicrophoneIdentity {
+				node_name: "pyroshine.microphone",
+				priority: None,
+			};
+			MicrophoneSource::new(pipewire.core.clone(), identity, feed)
 				.inspect(|_| tracing::info!("Offering the client's microphone as a PipeWire source"))
 				.inspect_err(|error| tracing::warn!(%error, "The microphone is unavailable in Desktop Mode"))
 				.ok()
 		});
 		let capture = match &pipewire {
-			Some(pipewire) if config.capture => Some(connect(
-				pipewire,
-				config.channels,
-				config.packet_frames(),
-				config.sink.as_deref(),
-			)?),
+			Some(pipewire) if config.capture => Some(
+				Capture::new(
+					pipewire.core.clone(),
+					config.channels,
+					config.packet_frames(),
+					config.sink.as_deref(),
+				)
+				.map_err(|error| format!("cannot record the desktop's sound: {error}"))?,
+			),
 			_ => None,
 		};
 		if capture.is_some() {
 			tracing::info!(
-				channels = config.channels,
+				channels = config.channels as u8,
 				packet_duration_ms = config.packet_duration_ms,
 				"Capturing the desktop's audio output"
 			);
@@ -174,22 +183,19 @@ impl DesktopAudioThread {
 		}
 	}
 
-	fn reconfigure(&mut self, request: PulseReconfigure) {
+	fn reconfigure(&mut self, request: AudioReconfigure) {
 		let config = &mut self.config;
 		if request.reconfigure_capture
 			&& (request.channels != config.channels || request.packet_duration_ms != config.packet_duration_ms)
 		{
-			config.channels = match request.channels {
-				6 | 8 => request.channels,
-				_ => 2,
-			};
+			config.channels = request.channels;
 			config.packet_duration_ms = request.packet_duration_ms;
 			let _ = self.clock.set_interval(config.packet_interval());
 			// A new format needs a new stream; PipeWire converts the sink's layout.
 			drop(self.capture.take());
 			self.capture = self.pipewire.as_ref().filter(|_| config.capture).and_then(|pipewire| {
-				connect(
-					pipewire,
+				Capture::new(
+					pipewire.core.clone(),
 					config.channels,
 					config.packet_frames(),
 					config.sink.as_deref(),
@@ -199,7 +205,7 @@ impl DesktopAudioThread {
 			});
 			self.silence = PacketBuffer::new(config.channels, config.packet_frames());
 			tracing::info!(
-				channels = config.channels,
+				channels = config.channels as u8,
 				packet_duration_ms = config.packet_duration_ms,
 				"Reconfigured desktop audio capture"
 			);
@@ -221,7 +227,7 @@ impl DesktopAudioThread {
 		// poll ignores a negative descriptor.
 		let mut fds = [
 			readable(self.clock.as_raw_fd()),
-			readable(self.pipewire.as_ref().map_or(-1, PipeWire::fd)),
+			readable(self.pipewire.as_ref().map_or(-1, Connection::fd)),
 		];
 		// SAFETY: valid pollfd array for the call.
 		let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 50) };

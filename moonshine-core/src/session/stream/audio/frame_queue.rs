@@ -1,9 +1,19 @@
 //! The bounded queue of captured audio frames.
 
-use super::pulse_server::AudioFrame;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+use crate::session::ids::AuthorizationGeneration;
+
+/// One packet of interleaved samples, in the capture's channels.
+pub(crate) struct AudioFrame {
+	pub buf: Vec<f32>,
+	/// The epoch it belongs to.
+	pub generation: AuthorizationGeneration,
+	/// Capture time in milliseconds since the source started.
+	pub capture_ts_ms: u64,
+}
 
 /// Bounded `AudioFrame` queue backed by a plain `Mutex` + `Condvar` (no
 /// `crossbeam_channel` spin-backoff / `sched_yield` loop). At 200 Hz (5 ms

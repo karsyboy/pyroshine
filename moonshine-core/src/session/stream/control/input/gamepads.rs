@@ -211,6 +211,13 @@ where
 					.await
 			},
 			InputEvent::GamepadUpdate(update) => self.update(&update, owner).await,
+			InputEvent::PadSound(message) => {
+				// The client may go on for a moment after a controller is gone.
+				if let Some(Some(slot)) = self.slots.lock().await.get_mut(usize::from(message.pad())) {
+					slot.claim(owner);
+					slot.device.sound_message(&message);
+				}
+			},
 			// Haptics are always on.
 			InputEvent::GamepadEnableHaptics => {},
 			_ => tracing::warn!("Gamepad handler received unexpected non-gamepad event."),

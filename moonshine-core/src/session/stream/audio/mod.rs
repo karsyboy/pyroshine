@@ -1,5 +1,4 @@
-use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use async_shutdown::ShutdownManager;
@@ -9,7 +8,7 @@ use tokio::sync::mpsc;
 
 use self::desktop::DesktopAudio;
 use self::encoder::{AudioEncoder, PacketLink};
-use self::pulse_server::{CAPTURE_SAMPLE_RATE, PulseServer, PulseServerConfig};
+use self::pipewire::{MixOutput, SessionAudio, SessionStream};
 use crate::session::error::{StreamError, StreamSetupError, Worker};
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::lifecycle::{StartLatch, WorkerGuard};
@@ -18,7 +17,6 @@ use crate::session::stream::qos::{self, MediaClass};
 use crate::session::stream::{MediaDemand, ReadableUdpSocket};
 use crate::session::{AuthorizationReceiver, SessionKeysReceiver};
 
-mod buffer;
 mod config;
 mod delivery;
 mod desktop;
@@ -29,11 +27,13 @@ mod interval_timer;
 mod listening;
 mod microphone;
 mod night;
-mod pulse_server;
+pub(crate) mod pcm;
+pub(crate) mod pipewire;
+mod redundancy;
 mod rtp;
 mod speakers;
 
-pub(crate) use self::config::ALL_AUDIO_CONFIGS;
+pub(crate) use self::config::{ALL_AUDIO_CONFIGS, OPUS_HIGH_SURROUND714, OPUS_SURROUND714};
 pub use self::config::{
 	AudioChannels, AudioConfig, AudioQuality, AudioStreamConfig, AudioStreamContext, OpusStreamConfig, SurroundParams,
 	SurroundParamsError,
@@ -41,21 +41,27 @@ pub use self::config::{
 use self::delivery::PacketHandler;
 use self::delivery::Unconnected;
 pub(crate) use self::delivery::{AudioPacketMessage, DirectAudioTarget, DirectSendOutcome};
-pub(crate) use self::frame_queue::{AudioFrameReceiver, AudioFrameSender, audio_frame_channel};
+pub(crate) use self::frame_queue::{AudioFrame, AudioFrameReceiver, AudioFrameSender, audio_frame_channel};
 pub(crate) use self::listening::ListeningSwitches;
 pub use self::listening::{Listening, ListeningChoice};
+pub use self::pcm::AudioCodec;
+pub(crate) use self::pipewire::AudioSockets;
+pub(crate) use self::redundancy::Repeats;
+
+/// The sample rate of every capture, and of the encoder.
+pub(crate) const CAPTURE_SAMPLE_RATE: u32 = 48_000;
 
 /// Handle returned by `AudioStream::start` that gates the encoder and packet handler.
 ///
 /// The encoder and packet handler are registered and spawned immediately, then
-/// wait on a persistent [`StartLatch`] until `trigger()`. PulseServer starts
-/// immediately (it just mixes audio, no network impact).
+/// wait on a persistent [`StartLatch`] until `trigger()`. The audio source
+/// runs from the start (it only mixes audio, no network impact).
 #[derive(Clone)]
 pub(crate) struct AudioStartHandle {
 	start: StartLatch,
 	packet_tx: mpsc::Sender<AudioPacketMessage>,
 	encoder_reconfigure_tx: crossbeam_channel::Sender<AudioEncoderReconfigure>,
-	pulse_reconfigure_tx: crossbeam_channel::Sender<PulseReconfigure>,
+	source_reconfigure_tx: crossbeam_channel::Sender<AudioReconfigure>,
 	/// The client may switch these during its stream.
 	listening: Arc<ListeningSwitches>,
 	unconnected: Arc<Unconnected>,
@@ -83,7 +89,7 @@ impl AudioStartHandle {
 			start: StartLatch::new(),
 			packet_tx,
 			encoder_reconfigure_tx: crossbeam_channel::unbounded().0,
-			pulse_reconfigure_tx: crossbeam_channel::unbounded().0,
+			source_reconfigure_tx: crossbeam_channel::unbounded().0,
 			listening: Arc::new(ListeningSwitches::new(&Default::default())),
 			unconnected: Default::default(),
 		};
@@ -98,10 +104,12 @@ pub(crate) struct AudioEncoderReconfigure {
 	applied: tokio::sync::oneshot::Sender<Result<(), StreamSetupError>>,
 }
 
-pub(crate) struct PulseReconfigure {
+/// What the audio source is told at each new epoch.
+pub(crate) struct AudioReconfigure {
 	generation: AuthorizationGeneration,
+	/// The channels or the packet duration changed.
 	reconfigure_capture: bool,
-	channels: u8,
+	channels: AudioChannels,
 	packet_duration_ms: u32,
 	applied: tokio::sync::oneshot::Sender<Result<(), String>>,
 }
@@ -154,18 +162,18 @@ impl AudioStartHandle {
 		keys: crate::session::keys::ActiveKeys,
 	) -> Result<(), StreamError> {
 		{
-			let (pulse_applied, pulse_waiting) = tokio::sync::oneshot::channel();
-			self.pulse_reconfigure_tx
-				.send(PulseReconfigure {
+			let (applied, waiting) = tokio::sync::oneshot::channel();
+			self.source_reconfigure_tx
+				.send(AudioReconfigure {
 					generation,
 					reconfigure_capture,
-					channels: context.capture_channels() as u8,
+					channels: context.capture_channels(),
 					packet_duration_ms: context.packet_duration_ms,
-					applied: pulse_applied,
+					applied,
 				})
 				.map_err(|_| STOPPED)?;
-			pulse_waiting.await.map_err(|_| STOPPED)?.map_err(|error| {
-				tracing::warn!(%error, "PulseAudio capture reconfiguration failed");
+			waiting.await.map_err(|_| STOPPED)?.map_err(|error| {
+				tracing::warn!(%error, "The audio source cannot use the new settings");
 				StreamError::Start(Worker::Audio)
 			})?;
 		}
@@ -194,24 +202,29 @@ impl AudioStartHandle {
 /// Where a session's audio comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AudioSource {
-	/// The launched application plays into the session's own
-	/// PulseAudio-compatible server (Game Mode).
-	Pulse,
+	/// The launched application plays into the session's own PipeWire (Game
+	/// Mode), in this layout until the client negotiates its stream.
+	Session { channels: AudioChannels },
 	/// The desktop's default output, recorded through PipeWire (Desktop
 	/// Mode); `capture: false` streams silence.
 	Desktop { capture: bool },
 }
 
+/// The opened source.
+enum Source {
+	Session(SessionAudio),
+	Desktop { capture: bool },
+}
+
 pub(crate) struct AudioStream {
-	/// The Pulse server's socket; `None` for desktop audio.
-	pulse_socket: Option<UnixListener>,
-	pub pulse_socket_path: PathBuf,
+	source: Source,
 	pub(crate) desktop_sink: Option<String>,
 	udp_socket: ReadableUdpSocket,
 	/// The client's microphone; `None` when `[stream.audio] microphone` is off.
 	microphone: Option<microphone::MicrophoneSocket>,
-	source: AudioSource,
 	stop: ShutdownManager<SessionShutdownReason>,
+	/// When to send packets twice.
+	repeats: Arc<Repeats>,
 	/// Counts audio underruns for management telemetry.
 	counters: Arc<crate::session::stream::counters::StreamCounters>,
 }
@@ -223,65 +236,71 @@ impl AudioStream {
 		self
 	}
 
+	/// Send packets twice when `repeats` says so, to clients that take it.
+	pub(crate) fn with_repeats(mut self, repeats: Arc<Repeats>) -> Self {
+		self.repeats = repeats;
+		self
+	}
+
+	/// Where the application finds the session's sound server; `None` in
+	/// Desktop Mode.
+	pub(crate) fn sockets(&self) -> Option<&AudioSockets> {
+		match &self.source {
+			Source::Session(server) => Some(server.sockets()),
+			Source::Desktop { .. } => None,
+		}
+	}
+
 	pub async fn new(
 		config: AudioStreamConfig,
 		address: String,
 		source: AudioSource,
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, StreamSetupError> {
-		if let AudioSource::Desktop { .. } = source {
-			return Self::open(&config, &address, source, None, stop).await;
-		}
-		let pulse_socket_dir = dirs::runtime_dir()
+		// Its own per application unit: a benchmark beside the server must not
+		// replace the server's sockets.
+		let directory = dirs::runtime_dir()
 			.ok_or(StreamSetupError::NoRuntimeDirectory)?
-			// Its own per application unit: a benchmark beside the server must
-			// not replace the server's socket.
-			.join(crate::session::pulse_runtime_subdir())
-			.join("pulse");
-		Self::new_in(config, address, stop, &pulse_socket_dir).await
+			.join(crate::session::session_runtime_subdir());
+		Self::new_in(config, address, source, stop, &directory).await
 	}
 
-	/// [`Self::new`] with the PulseAudio socket in `pulse_socket_dir`. Tests use
+	/// [`Self::new`] with the session's sound server in `directory`. Tests use
 	/// a private directory: the fixed production path may belong to a live session.
 	async fn new_in(
 		config: AudioStreamConfig,
 		address: String,
-		stop: ShutdownManager<SessionShutdownReason>,
-		pulse_socket_dir: &Path,
-	) -> Result<Self, StreamSetupError> {
-		Self::open(&config, &address, AudioSource::Pulse, Some(pulse_socket_dir), stop).await
-	}
-
-	async fn open(
-		config: &AudioStreamConfig,
-		address: &str,
 		source: AudioSource,
-		pulse_socket_dir: Option<&Path>,
 		stop: ShutdownManager<SessionShutdownReason>,
+		directory: &Path,
 	) -> Result<Self, StreamSetupError> {
-		let udp_socket = ReadableUdpSocket::bind((address, config.port))
+		let udp_socket = ReadableUdpSocket::bind((address.as_str(), config.port))
 			.await
 			.map_err(StreamSetupError::Socket)?;
-		let microphone = bind_microphone(config, address).await;
-		let mut stream = AudioStream {
-			pulse_socket: None,
-			pulse_socket_path: PathBuf::new(),
+		let microphone = bind_microphone(&config, &address).await;
+		let source = match source {
+			AudioSource::Desktop { capture } => Source::Desktop { capture },
+			// Before the application launches: some look for a sound device only
+			// when they start.
+			AudioSource::Session { channels } => {
+				let feed = microphone.as_ref().map(microphone::MicrophoneSocket::feed);
+				let (directory, stop) = (directory.to_path_buf(), stop.clone());
+				let server =
+					tokio::task::spawn_blocking(move || SessionAudio::launch(&directory, channels, feed, stop))
+						.await
+						.map_err(|error| StreamSetupError::AudioSource(error.into()))??;
+				Source::Session(server)
+			},
+		};
+		Ok(Self {
+			source,
 			desktop_sink: None,
 			udp_socket,
 			microphone,
-			source,
 			stop,
+			repeats: Default::default(),
 			counters: Default::default(),
-		};
-		if let Some(directory) = pulse_socket_dir {
-			// Bound before the application launches, so that it can connect as
-			// soon as it starts.
-			let (socket, path) = bind_pulse_socket(directory).map_err(StreamSetupError::PulseSocket)?;
-			tracing::debug!("Listening for audio messages on {}", path.display());
-			stream.pulse_socket = Some(socket);
-			stream.pulse_socket_path = path;
-		}
-		Ok(stream)
+		})
 	}
 
 	pub fn start(
@@ -315,35 +334,37 @@ impl AudioStream {
 
 		// The microphone plays through the audio source below; receiving it
 		// needs no start signal (the client sends only while it streams).
-		let microphone = self.microphone.as_ref().map(microphone::MicrophoneSocket::feed);
+		let microphone_feed = self.microphone.as_ref().map(microphone::MicrophoneSocket::feed);
 		if let Some(socket) = self.microphone {
 			let _ = socket.spawn(keys_rx.clone(), authorization_rx, self.stop.clone());
 		}
 
 		// The audio source starts immediately: it has no network impact.
-		let channels = context.capture_channels() as u8;
+		let channels = context.capture_channels();
 		let packet_duration_ms = context.packet_duration_ms;
+		crate::session::negotiation::validate_audio_packet_duration(packet_duration_ms)
+			.map_err(|error| StreamSetupError::AudioSource(error.into()))?;
 		let (frame_tx, frame_rx) = audio_frame_channel(3);
 		let (frame_recycle_tx, frame_recycle_rx) = crossbeam_channel::bounded(3);
-		let (pulse_reconfigure_tx, reconfigure_rx) = crossbeam_channel::unbounded();
-		match (self.source, self.pulse_socket) {
-			(AudioSource::Pulse, Some(socket)) => PulseServer::spawn(
-				socket,
-				PulseServerConfig {
-					channels,
-					packet_duration_ms,
+		let (source_reconfigure_tx, reconfigure_rx) = crossbeam_channel::unbounded();
+		// A desktop's sound is taken from the PC's own server.
+		let has_own_server = matches!(self.source, Source::Session(_));
+		match self.source {
+			// Its microphone exists since the server started.
+			Source::Session(server) => server.stream(SessionStream {
+				channels,
+				packet_duration_ms,
+				output: MixOutput {
+					generation,
 					frame_tx,
 					frame_recycle_rx,
-					reconfigure_rx,
-					generation,
 					demand: demand.clone(),
-					microphone,
 					counters: self.counters,
 				},
-				self.stop.clone(),
-			)
-			.map_err(StreamSetupError::AudioSource)?,
-			(AudioSource::Desktop { capture }, _) => DesktopAudio {
+				reconfigure_rx,
+			})?,
+			Source::Desktop { capture } => DesktopAudio {
+				remote: crate::runtime::desktop_pipewire_remote(),
 				capture,
 				sink: self.desktop_sink,
 				channels,
@@ -352,13 +373,10 @@ impl AudioStream {
 				frame_tx,
 				frame_recycle_rx,
 				reconfigure_rx,
-				microphone,
+				microphone: microphone_feed,
 			}
 			.spawn(self.stop.clone())
 			.map_err(|error| StreamSetupError::AudioSource(error.into()))?,
-			(AudioSource::Pulse, None) => {
-				return Err(StreamSetupError::AudioSource("its socket is missing".into()));
-			},
 		}
 
 		let (encoder_reconfigure_tx, reconfigure) = crossbeam_channel::unbounded();
@@ -378,8 +396,8 @@ impl AudioStream {
 			start: start.waiter(),
 			demand,
 			listening: listening.clone(),
-			// A desktop's sound is taken from the PC's own server.
-			has_own_server: matches!(self.source, AudioSource::Pulse),
+			has_own_server,
+			repeats: self.repeats,
 		}
 		.spawn(self.stop)?;
 
@@ -387,19 +405,11 @@ impl AudioStream {
 			start,
 			packet_tx,
 			encoder_reconfigure_tx,
-			pulse_reconfigure_tx,
+			source_reconfigure_tx,
 			listening,
 			unconnected,
 		})
 	}
-}
-
-fn bind_pulse_socket(directory: &Path) -> std::io::Result<(UnixListener, PathBuf)> {
-	std::fs::create_dir_all(directory)?;
-	let path = directory.join("native");
-	// Remove any stale socket file from a previous session.
-	let _ = std::fs::remove_file(&path);
-	Ok((UnixListener::bind(&path)?, path))
 }
 
 /// The microphone socket, when the microphone is on. A port that cannot be
@@ -654,18 +664,35 @@ mod tests {
 			.unwrap();
 	}
 
-	/// TEST-001: the real audio owners — Pulse server, Opus encoder thread and
+	/// TEST-001: the real audio owners — audio source, Opus encoder thread and
 	/// UDP packet handler — through 100 sessions on one fixed port, alternating
-	/// stereo/5.1/7.1, 5/10 ms packets, quality, encryption and no, single or
+	/// stereo/5.1/7.1/7.1.4, 5/10 ms packets, quality, encryption and no, single or
 	/// duplicated `StartB`. Started cycles must deliver audio to the authorized
-	/// endpoint; every completed stop must have released the port.
+	/// endpoint; every completed stop must have released the port. The source is
+	/// Desktop Mode's silence, which needs no sound server on the host.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn hundred_real_audio_sessions_release_a_fixed_port() {
-		let pulse_dir = tempfile::tempdir().unwrap();
+		sessions_release_a_fixed_port(100, AudioSource::Desktop { capture: false }).await;
+	}
+
+	/// The same with the session's own PipeWire.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	#[ignore = "needs pipewire and WirePlumber 0.5: MOONSHINE_TEST_PIPEWIRE=1"]
+	async fn real_game_mode_audio_sessions_release_a_fixed_port() {
+		assert!(
+			std::env::var_os("MOONSHINE_TEST_PIPEWIRE").is_some(),
+			"set MOONSHINE_TEST_PIPEWIRE=1"
+		);
+		let channels = AudioChannels::Stereo;
+		sessions_release_a_fixed_port(12, AudioSource::Session { channels }).await;
+	}
+
+	async fn sessions_release_a_fixed_port(sessions: u32, source: AudioSource) {
+		let runtime_dir = tempfile::tempdir().unwrap();
 		use crate::session::stream::test_support::{construct_on_fixed_port, fixed_udp_port, udp_port_open_here};
 		let port = fixed_udp_port();
 		let mut ledger = crate::session::keys::KeyLedger::default();
-		for cycle in 0..100u32 {
+		for cycle in 0..sessions {
 			let stop = ShutdownManager::new();
 			let audio = construct_on_fixed_port(port, async || {
 				AudioStream::new_in(
@@ -675,8 +702,9 @@ mod tests {
 						..Default::default()
 					},
 					"127.0.0.1".into(),
+					source,
 					stop.clone(),
-					pulse_dir.path(),
+					runtime_dir.path(),
 				)
 				.await
 			})
@@ -686,7 +714,8 @@ mod tests {
 				(AudioChannels::Stereo, 0x3),
 				(AudioChannels::Surround51, 0x3f),
 				(AudioChannels::Surround71, 0x63f),
-			][cycle as usize % 3];
+				(AudioChannels::Surround714, 0x2d63f),
+			][cycle as usize % 4];
 			let context = AudioStreamContext {
 				packet_duration_ms: if (cycle / 3) % 2 == 0 { 5 } else { 10 },
 				qos: false,
@@ -694,6 +723,7 @@ mod tests {
 				encrypt_audio: cycle % 4 < 2,
 				listening: Default::default(),
 				sound_on_pc: false,
+				..Default::default()
 			};
 			let keys = ledger.publish(crate::session::SessionKeyData::new(
 				crate::session::RemoteInputKey::from_bytes([cycle as u8; 16]),

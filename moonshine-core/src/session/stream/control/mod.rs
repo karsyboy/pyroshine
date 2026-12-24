@@ -7,11 +7,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio_enet::{Host, HostConfig};
 
+pub(in crate::session::stream) use self::feedback::FeedbackCommand;
+use self::input::InputHandler;
 pub(crate) use self::input::InputTrouble;
 use self::input::gamepad::GamepadInfo;
 pub use self::input::gamepad::{GamepadConfig, GamepadEmulation, MotionProfile, PlayStationFallback, XboxFallback};
 pub use self::input::touchpad::{GamepadOverride, TouchpadConfig, TouchpadGesture, TouchpadMode, TouchpadToggle};
-use self::{feedback::FeedbackCommand, input::InputHandler};
 use crate::session::authorization::ClientMover;
 use crate::session::capture::clipboard::Clipboard;
 use crate::session::capture::cursor::CursorEndpoint;

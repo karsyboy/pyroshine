@@ -212,7 +212,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				release_freed_memory();
 			},
 			Err(detail) => {
-				// Workers may still own ports, the Pulse socket or GPU objects, or the
+				// Workers may still own ports, the sound server or GPU objects, or the
 				// application may still run: never report idle. Restarting the service
 				// is the only safe recovery.
 				guard.teardown_failed = true;

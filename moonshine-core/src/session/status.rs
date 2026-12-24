@@ -231,7 +231,7 @@ pub(crate) fn describe_stop(reason: SessionShutdownReason) -> (&'static str, &'s
 			"The audio transport stopped unexpectedly.",
 			true,
 		),
-		Reason::PulseServerStopped => ("audio_server_failed", "The audio server stopped unexpectedly.", true),
+		Reason::AudioServerStopped => ("audio_server_failed", "The audio server stopped unexpectedly.", true),
 		Reason::AudioEncoderStopped => ("audio_encoder_failed", "The audio encoder stopped unexpectedly.", true),
 		Reason::ControlStreamStopped => (
 			"control_stream_failed",
@@ -454,7 +454,7 @@ mod tests {
 			Reason::VideoPacketHandlerStopped,
 			Reason::VideoEncoderStopped,
 			Reason::AudioPacketHandlerStopped,
-			Reason::PulseServerStopped,
+			Reason::AudioServerStopped,
 			Reason::AudioEncoderStopped,
 			Reason::ControlStreamStopped,
 			Reason::InputHandlerStopped,

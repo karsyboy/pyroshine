@@ -1,9 +1,13 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use strum_macros::FromRepr;
 
 use super::error::{InputError, payload};
 use super::ownership::FeedbackRoute;
+use super::pad_sound::{PadSound, PadSoundConfig, PadSoundMessage};
 use super::virtual_pad::{self, Feedback, ProfileKind, TouchPoint, VirtualPad};
+use crate::session::stream::audio::pipewire::pad_card::{CardModel, PadCard};
 use crate::session::stream::control::{
 	FeedbackCommand,
 	feedback::{RumbleCommand, RumbleTriggersCommand, SetLedCommand, TriggerEffectCommand},
@@ -84,6 +88,10 @@ pub struct GamepadConfig {
 	/// the player wants, so it comes before all of the above.
 	#[serde(skip)]
 	pub(crate) client_choice: Option<VirtualIdentity>,
+	/// Where a DualSense's sound goes; `None` without a sound server of the
+	/// session's own.
+	#[serde(skip)]
+	pub(crate) sound: Option<PadSoundConfig>,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,6 +295,8 @@ enum GamepadCapability {
 	SteamDeck = 0x1000,
 	/// Refines `XboxElite`; Series 1 and 2 share the virtual Elite Series 2.
 	XboxEliteSeries2 = 0x2000,
+	/// Plays the waveform for a DualSense's actuators (see [`super::pad_sound`]).
+	HapticsPcm = 0x8000,
 }
 
 /// The capability bits that name a controller model rather than a feature.
@@ -446,6 +456,10 @@ impl GamepadInfo {
 			|| self.supported_buttons & super::virtual_pad::buttons::TOUCHPAD != 0
 	}
 
+	pub(super) fn plays_haptics(&self) -> bool {
+		self.has_capability(GamepadCapability::HapticsPcm)
+	}
+
 	pub(super) fn has_trigger_rumble(&self) -> bool {
 		self.has_capability(GamepadCapability::TriggerRumble)
 	}
@@ -567,6 +581,12 @@ pub(crate) trait VirtualGamepad {
 	fn touch(&mut self, touch: &GamepadTouch);
 	fn set_motion(&self, motion: &GamepadMotion);
 	fn set_battery(&self, battery: &GamepadBattery);
+	/// Whether the client's controller plays the waveform for a DualSense's
+	/// actuators now.
+	fn set_haptics(&mut self, _plays: bool) {}
+	fn sound_message(&self, _message: &PadSoundMessage) {}
+	/// The client whose controller played this pad's sound is gone.
+	fn forget_sound(&self) {}
 }
 
 #[derive(Debug)]
@@ -783,6 +803,17 @@ pub(crate) struct Gamepad {
 	next_touch_id: u8,
 	/// Where the client's touches go on the virtual pad.
 	touch_layout: TouchLayout,
+	/// A DualSense's.
+	sound: Option<GamepadSound>,
+}
+
+struct GamepadSound {
+	sound: Arc<PadSound>,
+	config: PadSoundConfig,
+	model: CardModel,
+	/// Once the client had a controller that plays it. It then stays as long as
+	/// the pad: games do not expect it to go.
+	card: Option<PadCard>,
 }
 
 /// Where the client's touches go on the virtual pad's touch points ([`virtual_pad::PadState::touch`]).
@@ -848,6 +879,7 @@ impl Gamepad {
 		route: FeedbackRoute,
 		kind: ProfileKind,
 		device_tag: Option<&str>,
+		sound: Option<&PadSoundConfig>,
 	) -> std::io::Result<Self> {
 		let mac = [0x00, 0x11, 0x22, 0x33, info.index, 0x00];
 		let address = mac.map(|b| format!("{b:02x}")).join(":");
@@ -861,9 +893,31 @@ impl Gamepad {
 		};
 
 		let id = u16::from(info.index);
-		let on_feedback = move |feedback| {
-			// Never blocks: the route coalesces what the owner has no room for.
-			route.deliver(feedback_command(id, feedback));
+		let sound = kind
+			.is_dualsense()
+			.then_some(sound)
+			.flatten()
+			.map(|config| GamepadSound {
+				sound: Arc::new(PadSound::new(info.index, config.microphone, route.clone())),
+				config: config.clone(),
+				model: CardModel {
+					edge: kind.is_edge(),
+					number: info.index,
+				},
+				card: None,
+			});
+		let on_feedback = {
+			let sound = sound.as_ref().map(|sound| sound.sound.clone());
+			move |feedback| match (feedback, &sound) {
+				(Feedback::Sound { stream, frames }, Some(sound)) => sound.play(stream, &frames),
+				(Feedback::SoundControl(fields), Some(sound)) => sound.control(fields),
+				// Never blocks: the route coalesces what the owner has no room for.
+				(feedback, _) => {
+					if let Some(command) = feedback_command(id, feedback) {
+						route.deliver(command);
+					}
+				},
+			}
 		};
 		let pad = VirtualPad::new(kind, &name, &phys, mac, on_feedback)?;
 		tracing::info!(
@@ -875,11 +929,14 @@ impl Gamepad {
 			"Gamepad connected."
 		);
 
-		Ok(Self {
+		let mut gamepad = Self {
 			pad,
 			next_touch_id: 0,
 			touch_layout: info.touch_layout(kind),
-		})
+			sound,
+		};
+		gamepad.set_haptics(info.plays_haptics());
+		Ok(gamepad)
 	}
 }
 
@@ -982,11 +1039,40 @@ impl VirtualGamepad for Gamepad {
 			}
 		});
 	}
+
+	fn set_haptics(&mut self, plays: bool) {
+		let Some(sound) = &mut self.sound else {
+			return;
+		};
+		sound.sound.set_haptics(plays);
+		if plays && sound.card.as_ref().is_none_or(PadCard::ended) {
+			sound.card = PadCard::new(&sound.config.socket, sound.model, sound.sound.clone())
+				.map_err(|error| tracing::warn!(%error, "Cannot make a controller's sound card"))
+				.ok();
+		}
+	}
+
+	fn sound_message(&self, message: &PadSoundMessage) {
+		if let Some(GamepadSound { sound, .. }) = &self.sound {
+			match message {
+				PadSoundMessage::Status { flags, .. } => sound.set_status(*flags),
+				PadSoundMessage::Microphone { samples, .. } => sound.record(samples),
+			}
+		}
+	}
+
+	fn forget_sound(&self) {
+		if let Some(GamepadSound { sound, .. }) = &self.sound {
+			sound.forget_client();
+		}
+	}
 }
 
-/// The message to the client for a pad's feedback.
-fn feedback_command(id: u16, feedback: Feedback) -> FeedbackCommand {
-	match feedback {
+/// The message to the client for a pad's feedback; none for sound, which has its
+/// own way.
+fn feedback_command(id: u16, feedback: Feedback) -> Option<FeedbackCommand> {
+	Some(match feedback {
+		Feedback::Sound { .. } | Feedback::SoundControl(_) => return None,
 		Feedback::Rumble {
 			low_frequency,
 			high_frequency,
@@ -1016,7 +1102,7 @@ fn feedback_command(id: u16, feedback: Feedback) -> FeedbackCommand {
 			left,
 			right,
 		}),
-	}
+	})
 }
 
 #[cfg(test)]
@@ -1530,11 +1616,11 @@ mod compatibility_tests {
 	fn feedback_becomes_the_client_message() {
 		assert_eq!(
 			feedback_command(3, Feedback::TriggerRumble { left: 1, right: 2 }),
-			FeedbackCommand::RumbleTriggers(RumbleTriggersCommand {
+			Some(FeedbackCommand::RumbleTriggers(RumbleTriggersCommand {
 				id: 3,
 				left: 1,
 				right: 2
-			})
+			}))
 		);
 		assert_eq!(
 			feedback_command(
@@ -1545,7 +1631,7 @@ mod compatibility_tests {
 					blue: 3
 				}
 			),
-			FeedbackCommand::SetLed(SetLedCommand { id: 4, rgb: (1, 2, 3) })
+			Some(FeedbackCommand::SetLed(SetLedCommand { id: 4, rgb: (1, 2, 3) }))
 		);
 	}
 
@@ -1567,7 +1653,7 @@ mod compatibility_tests {
 			let info = GamepadInfo::from_bytes(&[index, kind, low, high, 0, 0, 0, 0]).unwrap();
 			let route = FeedbackRoute::new(index, true, Arc::new(tokio::sync::Notify::new()));
 			let identity = info.virtual_identity(&GamepadConfig::default());
-			Gamepad::new(&info, route, identity, tag).expect("device creation")
+			Gamepad::new(&info, route, identity, tag, None).expect("device creation")
 		};
 		// Xbox, DualSense, Switch, Steam Deck, Elite, Edge; and an untagged Xbox pad (Desktop Mode).
 		let pads = [
@@ -1640,7 +1726,7 @@ mod compatibility_tests {
 				let info = GamepadInfo::from_bytes(&[index, kind, low, high, 0, 0, 0, 0]).unwrap();
 				let route = FeedbackRoute::new(index, true, Arc::new(tokio::sync::Notify::new()));
 				let identity = info.virtual_identity(&GamepadConfig::default());
-				pads.push(Gamepad::new(&info, route, identity, None).expect("device creation"));
+				pads.push(Gamepad::new(&info, route, identity, None, None).expect("device creation"));
 			}
 			for buttons in 0..200u32 {
 				for pad in &pads {

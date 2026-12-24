@@ -322,7 +322,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 		.init();
 
 	let args = Args::parse();
-	// A unit and PulseAudio socket of its own, so a benchmark does not stop the
+	// A unit and sound server of its own, so a benchmark does not stop the
 	// session of a server on the same account (MOONSHINE_APPLICATION_UNIT
 	// still overrides it).
 	moonshine_core::session::use_default_application_unit("moonshine-bench.service");

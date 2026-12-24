@@ -107,7 +107,7 @@ export interface AudioDetails {
   channel_mask: number;
   /** GameStream high-quality surround layout (one mono Opus stream per channel). */
   high_quality: boolean;
-  /** Encoded Opus bitrate, after the packet-size limit. */
+  /** Encoded bitrate, after the packet-size limit. */
   opus_bitrate_bps: number;
   packet_duration_ms: number;
   encrypted: boolean;
@@ -116,6 +116,7 @@ export interface AudioDetails {
   opus_streams?: number;
   opus_coupled_streams?: number;
   sample_rate_hz?: number;
+  codec?: "opus" | "pcm" | null;
 }
 
 export interface LastStop {

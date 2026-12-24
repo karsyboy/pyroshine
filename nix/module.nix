@@ -162,9 +162,12 @@ in
       # The compositor spawns Xwayland (X11 games, i.e. most of Steam, run
       # under it) from the unit's PATH.
       # bubblewrap: every Game Mode application runs in a sandbox.
+      # pipewire and wireplumber: each Game Mode session runs its own, for its sound.
       path = [
         pkgs.xwayland
         pkgs.bubblewrap
+        pkgs.pipewire
+        pkgs.wireplumber
         pkgs.dbus
       ];
       environment = {

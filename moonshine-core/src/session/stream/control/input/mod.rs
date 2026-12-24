@@ -16,6 +16,7 @@ use self::gamepad_buttons::GamepadButtons;
 use self::gamepads::{GamepadCommand, run_gamepad_handler};
 use self::mouse::MouseButtons;
 use self::ownership::FeedbackRoute;
+use self::pad_sound::PadSoundMessage;
 use self::touch::PointerEventKind;
 use self::touchpad::TouchpadMouse;
 use crate::session::capture::input::CaptureInputEvent;
@@ -32,6 +33,7 @@ mod gamepads;
 mod keyboard;
 mod mouse;
 mod ownership;
+pub(crate) mod pad_sound;
 mod remap;
 mod slot;
 #[cfg(test)]
@@ -80,13 +82,14 @@ impl InputHandler {
 		device_tag: Option<String>,
 		controllers: Vec<GamepadInfo>,
 	) -> Result<Self, StreamSetupError> {
+		let sound = gamepad_config.sound.clone();
 		Self::with_gamepads(
 			input_tx,
 			stop_session_manager,
 			gamepad_config,
 			controllers,
 			move |info: &GamepadInfo, route: FeedbackRoute, identity: VirtualIdentity| {
-				Gamepad::new(info, route, identity, device_tag.as_deref())
+				Gamepad::new(info, route, identity, device_tag.as_deref(), sound.as_ref())
 			},
 		)
 	}
@@ -393,15 +396,33 @@ impl InputHandler {
 	/// Apply one input packet of the client that owns the session.
 	pub async fn handle_raw_input(&mut self, event: &[u8], feedback: &mpsc::Sender<FeedbackCommand>) {
 		match InputEvent::from_bytes(event) {
-			Ok(event) if !event.allowed(&self.permissions) => {
+			Ok(event) => self.handle_event(event, feedback).await,
+			Err(InputError::NoKey) => {},
+			Err(error) => tracing::warn!(%error, "Ignoring an input event"),
+		}
+	}
+
+	/// Apply what the client says about the sound of one of its controllers.
+	pub async fn handle_pad_sound(&mut self, message: PadSoundMessage, feedback: &mpsc::Sender<FeedbackCommand>) {
+		let message = if self.permissions.microphone {
+			Some(message)
+		} else {
+			message.without_microphone()
+		};
+		if let Some(message) = message {
+			self.handle_event(InputEvent::PadSound(message), feedback).await;
+		}
+	}
+
+	async fn handle_event(&mut self, event: InputEvent, feedback: &mpsc::Sender<FeedbackCommand>) {
+		match event {
+			event if !event.allowed(&self.permissions) => {
 				tracing::trace!("Dropping input the client may not send: {event:?}");
 				self.trouble.refuse();
 			},
 			// Controllers may come while the application is paused; it finds them later.
-			Ok(event) if self.paused && !event.announces_controller() => {},
-			Ok(event) => self.handle_input(event, feedback).await,
-			Err(InputError::NoKey) => {},
-			Err(error) => tracing::warn!(%error, "Ignoring an input event"),
+			event if self.paused && !event.announces_controller() => {},
+			event => self.handle_input(event, feedback).await,
 		}
 	}
 }

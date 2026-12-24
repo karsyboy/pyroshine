@@ -45,7 +45,9 @@ mod unit;
 pub use self::context::{ClientOptions, LaunchMetadata, SessionContext, SessionKeys};
 pub(crate) use self::context::{ResumeRequest, SessionScope};
 pub(crate) use self::system::SystemSession;
-pub use self::unit::{application_running, application_unit_name, pulse_runtime_subdir, use_default_application_unit};
+pub use self::unit::{
+	application_running, application_unit_name, session_runtime_subdir, use_default_application_unit,
+};
 
 pub(crate) type SessionKeysReceiver = watch::Receiver<keys::ActiveKeys>;
 pub(crate) type SessionKeysSender = watch::Sender<keys::ActiveKeys>;

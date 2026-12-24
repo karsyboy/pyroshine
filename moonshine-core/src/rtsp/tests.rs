@@ -308,6 +308,12 @@ mod negotiation_domains {
 				("x-nv-audio.surround.enable", "1"),
 				("x-nv-audio.surround.numChannels", "8"),
 			][..],
+			&[("x-rl-audio.codec", "2")][..],
+			&[
+				("x-rl-audio.codec", "2"),
+				("x-rl-audio.pcmFormat", "48000,16"),
+				("x-rl-audio.redundancy", "1"),
+			][..],
 			// Encrypted jumbo packets that still fit one datagram.
 			&[("x-nv-video[0].packetSize", "65459")][..],
 			// The retired audio quality request is no longer read, even malformed.
@@ -332,6 +338,11 @@ mod negotiation_domains {
 			(&[("x-ml-video.configuredBitrateKbps", "0")][..], "bitrate"),
 			(&[("x-ml-video.configuredBitrateKbps", "5000000")][..], "32-bit"),
 			(&[("x-nv-aqos.packetDuration", "20")][..], "audio packet duration"),
+			(&[("x-rl-audio.codec", "4")][..], "audio codec"),
+			(
+				&[("x-rl-audio.codec", "2"), ("x-rl-audio.pcmFormat", "96000,24")][..],
+				"PCM format",
+			),
 			(&[("x-nv-aqos.packetDuration", "0")][..], "audio packet duration"),
 			(
 				&[
@@ -1167,6 +1178,7 @@ async fn describe_offers_what_needs_our_compositor_in_game_mode_only() {
 			clipboard: false,
 			adaptive_bitrate: false,
 			usb: false,
+			microphone: false,
 		};
 		server
 			.description_for_codecs(peer, server.supported_codecs, None, offers)
@@ -1176,8 +1188,15 @@ async fn describe_offers_what_needs_our_compositor_in_game_mode_only() {
 	};
 	assert_eq!(
 		control(true, false),
-		["0x5536,0x5537,0x553d,0x5539,0x5530,0x5540,0x5532,0x5531,0x553b,0x5542"]
+		["0x5536,0x5537,0x553d,0x5539,0x5530,0x5540,0x5532,0x5531,0x553b,0x5535,0x5542,0x5533"]
 	);
+	// A controller's microphone only where the host takes one.
+	let microphone = crate::extensions::SessionOffers {
+		game_mode: true,
+		microphone: true,
+		..Default::default()
+	};
+	assert!(crate::extensions::control_messages(microphone).contains(&0x5534));
 	// Only for an application that can be paused.
 	assert!(control(true, true)[0].contains("0x554b"));
 	assert_eq!(control(false, false), ["0x5536,0x5537,0x553d,0x5539"]);

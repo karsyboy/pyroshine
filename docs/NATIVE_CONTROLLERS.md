@@ -63,7 +63,7 @@ Apply changes by restarting Pyroshine.
    DUALSHOCK 4, DualSense or DualSense Edge, including models selected in Auto.
 2. Apply the server restart and start a new session. The virtual controller uses
    the chosen HID transport even when the physical controller connects to the
-   client over a different bus. USB controller audio interfaces are unavailable.
+   client over a different bus.
 
 For a discovered application, set these fields in its existing override. For a
 manual application, use the same fields in its existing entry.
@@ -78,6 +78,43 @@ For local verification use `moonshine-pad-test --kind dualshock4-usb`,
 including touchpad, motion, LED, rumble, and adaptive triggers on supported clients.
 For Windows-side enumeration and notifications through Wine or Proton, use the
 [Lutris controller hotplug probe](../examples/controller-hotplug/README.md).
+
+## DualSense sound and haptics
+
+In Game Mode, a client's DualSense or DualSense Edge plays the detailed haptics
+and the speaker sound that a game has for it, and the game can hear the
+controller's microphone. Nothing needs to be set up on the host. The client must
+support it (Nightjar does) and the game must see a DualSense: the virtual model is
+DualSense or DualSense Edge, with either transport.
+
+A game reaches the controller in two ways, and both work:
+
+- **Its sound card.** Once the client announces a controller that plays haptics,
+  the session's PipeWire gets a card with the names of a real one
+  (`alsa_output.usb-Sony_Interactive_Entertainment_DualSense_Wireless_Controller-00.analog-surround-40`):
+  the speaker on the front channels, the actuators on the rear ones. It is never
+  the default output or microphone, and stays while the virtual controller does.
+- **Bluetooth output reports** `0x32` to `0x39`, which carry the same sound for a
+  controller without a card.
+
+| Message | Direction | Content |
+| --- | --- | --- |
+| `0x5601` | To the client | The actuators' waveform, 1 ms a message |
+| `0x5533` | To the client | The speaker, 2.5 ms a message |
+| `0x5534` | From the client | The microphone, up to 5 ms a message |
+| `0x5535` | Both | What the client's controller has open (each second), the host's answer, and the volumes that the game sets |
+
+Sound is 48 kHz, 16-bit stereo behind a 12-byte header. It goes to the client
+unreliably, because late sound is worth nothing, and stops after 20 ms of silence,
+so that the controller goes back to ordinary rumble. `0x5601` goes only to a
+controller whose arrival has capability `0x8000`, the others only while the
+client reports them open.
+
+The [device's permissions](SECURITY_ADMINISTRATION.md) apply: without
+**Controllers** none of this is taken, without **Microphone** the controller's
+microphone is refused, and `[stream.audio].microphone = false` removes it for
+everyone. Desktop Mode has no sound server of its own, so its controllers have no
+card and rumble as before.
 
 ## Choose a controller for a game
 
@@ -224,6 +261,9 @@ capability field, which no other meaning uses:
 | Steam Deck | `0x1000` | Steam |
 | Elite Series 2 modifier | `0x2000` | Xbox with Elite bit; alone selects no subtype |
 
+`0x8000` names no model: the controller plays the waveform for a DualSense's
+actuators ([sound and haptics](#dualsense-sound-and-haptics)).
+
 The 16-byte arrival packet, 34-byte input packet, supported-button mask and
 existing motion/touch/battery packets do not change. Four paddle bits remain
 `0x00010000`, `0x00020000`, `0x00040000`, `0x00080000`.
@@ -365,6 +405,13 @@ output-report feedback.
 
 ```sh
 cargo test --locked -p moonshine-core session::stream::control::input
+```
+
+A controller's sound card is tested with a real player and recorder in the
+session's PipeWire:
+
+```sh
+MOONSHINE_TEST_PIPEWIRE=1 cargo test -p moonshine-core a_controllers_sound_card -- --ignored --nocapture
 ```
 
 With `/dev/uhid` access, the device tests create real pads and check their

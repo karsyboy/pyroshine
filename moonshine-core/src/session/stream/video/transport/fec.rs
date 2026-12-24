@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::session::stream::audio::Repeats;
+
 /// Server policy for video Reed-Solomon protection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -125,6 +127,11 @@ impl LossReport {
 			.then_some(report)
 	}
 
+	/// The share that did not arrive.
+	pub(crate) fn lost(&self) -> f64 {
+		f64::from(self.missing_shards) / self.shards().max(1) as f64
+	}
+
 	fn shards(&self) -> u64 {
 		u64::from(self.data_shards) + u64::from(self.parity_shards)
 	}
@@ -222,20 +229,26 @@ impl ParityBudget {
 /// packet consumer's [`FecController`] publishes ([`Self::level`]) and the
 /// stream's bitrate, and says when the encoder's own bitrate should change.
 /// Only automatic FEC is budgeted; with fixed or no FEC the encoder keeps the
-/// stream's bitrate.
+/// stream's bitrate. Repeated audio packets are budgeted either way.
 #[derive(Debug)]
 pub(crate) struct EncoderBudget {
 	budget: Option<ParityBudget>,
 	level: std::sync::Arc<std::sync::atomic::AtomicU8>,
 	cap: u64,
 	stale: bool,
+	/// Repeated audio packets take their bitrate from the video.
+	repeats: std::sync::Arc<Repeats>,
+	/// What they took at the last poll.
+	repeat_bitrate: u64,
 }
 
 impl EncoderBudget {
 	/// `initial_parity` is where the consumer's controller starts, so the
 	/// first frames are already budgeted for it.
-	pub(crate) fn new(mode: FecMode, initial_parity: u8, cap: u64) -> Self {
+	pub(crate) fn new(mode: FecMode, initial_parity: u8, cap: u64, repeats: std::sync::Arc<Repeats>) -> Self {
 		Self {
+			repeats,
+			repeat_bitrate: 0,
 			budget: (mode == FecMode::Auto).then(ParityBudget::new),
 			level: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(initial_parity)),
 			cap,
@@ -270,16 +283,24 @@ impl EncoderBudget {
 
 	/// The bitrate to give the encoder now, when it should change.
 	pub(crate) fn poll(&mut self, now: std::time::Instant) -> Option<u64> {
-		let budget = self.budget.as_mut()?;
-		let changed = budget
-			.update(self.level.load(std::sync::atomic::Ordering::Relaxed), now)
-			.is_some();
-		if !changed && !self.stale {
-			return None;
+		let repeat_bitrate = self.repeats.bitrate(now);
+		let mut changed = repeat_bitrate != self.repeat_bitrate;
+		self.repeat_bitrate = repeat_bitrate;
+		match self.budget.as_mut() {
+			Some(budget) => {
+				let level = self.level.load(std::sync::atomic::Ordering::Relaxed);
+				changed |= self.stale | budget.update(level, now).is_some();
+			},
+			// The encoder has the whole bitrate already.
+			None => changed |= self.stale && repeat_bitrate > 0,
 		}
 		self.stale = false;
-		let cap = usize::try_from(self.cap).unwrap_or(usize::MAX);
-		Some(ParityBudget::video_bitrate(cap, budget.percent()) as u64)
+		if !changed {
+			return None;
+		}
+		// As for audio itself, at most a fifth.
+		let cap = usize::try_from(self.cap - repeat_bitrate.min(self.cap / 5)).unwrap_or(usize::MAX);
+		Some(ParityBudget::video_bitrate(cap, self.percent()) as u64)
 	}
 
 	pub(crate) fn percent(&self) -> u8 {
@@ -783,11 +804,11 @@ mod tests {
 	fn the_encoder_budget_follows_the_published_parity_and_bitrate() {
 		use std::sync::atomic::Ordering::Relaxed;
 		let start = Instant::now();
-		let mut fixed = EncoderBudget::new(FecMode::Fixed, 20, 100_000_000);
+		let mut fixed = EncoderBudget::new(FecMode::Fixed, 20, 100_000_000, Default::default());
 		assert!(!fixed.enabled());
 		assert_eq!(fixed.poll(start), None, "fixed parity rides on top, as before");
 
-		let mut budget = EncoderBudget::new(FecMode::Auto, 0, 100_000_000);
+		let mut budget = EncoderBudget::new(FecMode::Auto, 0, 100_000_000, Default::default());
 		assert_eq!(
 			budget.poll(start),
 			Some(100_000_000),
@@ -810,12 +831,29 @@ mod tests {
 		assert_eq!(budget.poll(start + SECOND * 3), Some(60_000_000));
 		assert_eq!(budget.percent(), 0);
 
-		let mut started_high = EncoderBudget::new(FecMode::Auto, 20, 120_000_000);
+		let mut started_high = EncoderBudget::new(FecMode::Auto, 20, 120_000_000, Default::default());
 		assert_eq!(
 			started_high.poll(start),
 			Some(100_000_000),
 			"budgeted from the first frame"
 		);
+	}
+
+	/// Repeated audio packets stay inside the client's bitrate, whatever the FEC.
+	#[test]
+	fn the_encoder_makes_room_for_repeated_audio() {
+		let start = Instant::now();
+		for (mode, without) in [(FecMode::Fixed, None), (FecMode::Auto, Some(100_000_000))] {
+			let repeats = std::sync::Arc::new(Repeats::for_test(2_000_000));
+			let mut budget = EncoderBudget::new(mode, 0, 100_000_000, repeats.clone());
+			assert_eq!(budget.poll(start), without);
+			repeats.report(0.05, start);
+			assert_eq!(budget.poll(start), Some(98_000_000));
+			assert_eq!(budget.poll(start), None);
+			budget.set_cap(5_000_000);
+			assert_eq!(budget.poll(start), Some(4_000_000), "at most a fifth");
+			assert_eq!(budget.poll(start + SECOND * 10), Some(5_000_000), "no loss any more");
+		}
 	}
 
 	#[test]

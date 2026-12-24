@@ -16,6 +16,9 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Added
 
+- **DualSense controllers play the game's detailed vibration and speaker sound**, and games can use the controller's microphone, in Game Mode with Nightjar. (Based on upstream Moonshine's.)
+- **Lossless sound** for devices that ask for it, and repeated sound packets while the network loses some. (Based on upstream Moonshine's.)
+- **7.1.4 surround sound** for devices that support it. (Based on upstream Moonshine's.)
 - **Safer pairing with Nightjar.** The PIN itself is no longer something that a listener on the network could work out. Nightjar uses this by itself, and Moonlight pairs as before. (Based on upstream Moonshine's.)
 - **File transfer with Nightjar.** Send files between this PC and a device, and share folders with the devices you choose. It is off by default, and each device needs the new permissions to send and take files. See [`[files]`](CONFIGURATION.md#files). (Based on upstream Moonshine's.)
 - **A Steam profile for each device.** Games that a device starts run in its own Steam profile, so everyone keeps their own account and saves. Choose it on the **Clients** page. (Based on upstream Moonshine's.)
@@ -64,6 +67,8 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Changed
 
+- **Game Mode needs PipeWire and WirePlumber 0.5 or newer, so it no longer runs on Ubuntu 24.04** and distributions based on it, which have WirePlumber 0.4. Upgrade the distribution before you update Pyroshine. The packages depend on both programs.
+- **Sound arrives about 50 ms sooner in Game Mode.** Each session now runs its own PipeWire sound server instead of Pyroshine's own replacement, and programs that use PipeWire directly need no workarounds any more. (From upstream Moonshine, by Hans Gaiser.)
 - **Better picture in games that run slower than the stream.** With H.264, HEVC and AV1, a 30 FPS game in a 60 FPS stream used only half of the bitrate. Each frame may now be up to twice as large. (Based on upstream Moonshine's, by Hans Gaiser.)
 - **Fewer lost frames on slow network ports and adapters.** After a device loses three frames within two seconds, H.264, HEVC and AV1 frames are sent to it more slowly. (Based on upstream Moonshine's, by Hans Gaiser.)
 

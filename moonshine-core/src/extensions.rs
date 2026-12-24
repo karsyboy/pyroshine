@@ -12,8 +12,10 @@ use crate::hardware_metrics;
 use crate::session::capture::phase_lock;
 use crate::session::display_luminance;
 use crate::session::live_mode::ModeRequest;
+use crate::session::stream::audio::{OPUS_HIGH_SURROUND714, OPUS_SURROUND714, pcm};
 use crate::session::stream::cipher;
 use crate::session::stream::control::input::gamepad::ControllerIdentity;
+use crate::session::stream::control::input::pad_sound;
 use crate::session::stream::control::input::touch::BARREL_ROLL_VERSION;
 use crate::session::stream::control::{
 	clipboard, cursor, keyboard_layout, launch_curtain, network, overlay, pause, roaming, screen_change, text_field,
@@ -43,6 +45,8 @@ pub(crate) struct SessionOffers {
 	/// The host adapts the bitrate to the network. A client then stops doing so
 	/// itself.
 	pub adaptive_bitrate: bool,
+	/// The host takes a client's microphone.
+	pub microphone: bool,
 }
 
 /// What the operator turns on.
@@ -82,6 +86,11 @@ pub(crate) fn control_messages(offers: SessionOffers) -> Vec<u16> {
 		messages.push(ModeRequest::MESSAGE_TYPE);
 		messages.push(display_luminance::MESSAGE_TYPE);
 		messages.push(text_field::MESSAGE_TYPE);
+		// A DualSense's sound, which needs the session's own sound server.
+		messages.push(pad_sound::CONTROL_MESSAGE);
+		if offers.microphone {
+			messages.push(pad_sound::MICROPHONE_MESSAGE);
+		}
 	}
 	if offers.screen_change {
 		messages.push(screen_change::MESSAGE_TYPE);
@@ -109,10 +118,12 @@ pub(crate) fn control_messages(offers: SessionOffers) -> Vec<u16> {
 pub(crate) fn describe_lines(offers: SessionOffers) -> String {
 	// A client asks for positions only when the host's own message is listed too.
 	let positions = offers.game_mode.then_some(cursor::POSITION);
+	let speaker = offers.game_mode.then_some(pad_sound::SPEAKER_MESSAGE);
 	let launch = offers.launch_curtain.then_some(launch_curtain::MESSAGE_TYPE);
 	let ids: Vec<_> = control_messages(offers)
 		.into_iter()
 		.chain(positions)
+		.chain(speaker)
 		.chain(launch)
 		.map(|id| format!("{id:#06x}"))
 		.collect();
@@ -124,6 +135,22 @@ pub(crate) fn describe_lines(offers: SessionOffers) -> String {
 		roaming::VERSION,
 		cipher::OFFERED,
 	);
+	// PCM beside Opus, for a client that asks for it. The PCM format also says
+	// that the host repeats audio packets when it is asked to.
+	lines += &format!(
+		"a=x-rl-audio.codecs:{}\r\na=x-rl-audio.pcmFormats:{}\r\n",
+		pcm::OFFERED_CODECS,
+		pcm::OFFERED_PCM_FORMAT
+	);
+	// 7.1.4: Nightjar's attributes, and `surround-params` in the comma form that
+	// other clients with 7.1.4 read. Stock clients look for their own count only.
+	let layouts = [("layout714", OPUS_SURROUND714), ("layout714Hq", OPUS_HIGH_SURROUND714)];
+	for (name, layout) in &layouts {
+		lines += &format!("a=x-rl-audio.{name}:{}\r\n", layout.comma_params());
+	}
+	for (_, layout) in &layouts {
+		lines += &format!("a=fmtp:97 surround-params={}\r\n", layout.comma_params());
+	}
 	// Desktop Mode takes no pen.
 	if offers.game_mode {
 		lines += &format!("a=x-ss-general.penBarrelRoll:{BARREL_ROLL_VERSION}\r\n");
@@ -157,7 +184,10 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 	// launch and names the pad picked for a game. By the platform it names
 	// keys and picks its built-in shortcuts.
 	format!(
-		"<BandwidthProbeVersion>{}</BandwidthProbeVersion>\
+		"<AudioCodecs>{}</AudioCodecs>\
+		 <AudioHiResPcmVersion>{}</AudioHiResPcmVersion>\
+		 <AudioLayouts>15</AudioLayouts>\
+		 <BandwidthProbeVersion>{}</BandwidthProbeVersion>\
 		 <ControllerIdentityVersion>{}</ControllerIdentityVersion>\
 		 <DisplayScaleVersion>1</DisplayScaleVersion>\
 		 <ControllerPreparation>1</ControllerPreparation>\
@@ -174,6 +204,8 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 		 <ScreenChangeVersion>{}</ScreenChangeVersion>\
 		 <SessionCiphers>{}</SessionCiphers>\
 		 <TextInputVersion>{}</TextInputVersion>{optional}",
+		pcm::OFFERED_CODECS,
+		pcm::HIRES_VERSION,
 		crate::webserver::BANDWIDTH_PROBE_VERSION,
 		ControllerIdentity::VERSION,
 		cursor::VERSION,

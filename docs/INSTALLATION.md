@@ -40,6 +40,12 @@ and profiles; the GPU model alone does not tell you what works. See
 - A GPU with no usable encoder still starts the server and offers only
   PyroWave to Nightjar.
 
+**Sound.** Each Game Mode session runs its own PipeWire, which needs `pipewire`
+and **WirePlumber 0.5 or newer**; the packages depend on them. Desktop Mode uses
+the desktop's sound server instead. Ubuntu 24.04 and distributions based on it
+have WirePlumber 0.4, so Game Mode does not start there: upgrade the
+distribution first.
+
 **Application sandbox.** Every Game Mode application runs in a
 [bubblewrap](https://github.com/containers/bubblewrap) sandbox, which needs
 `bwrap` and unprivileged user namespaces. The packages depend on bubblewrap.
@@ -182,8 +188,8 @@ updates when `/etc/atomic-update.conf.d` exists. Compatibility with every
 future SteamOS update is not guaranteed.
 
 The portable release relies on the host for Opus, libxkbcommon,
-GBM/EGL, Wayland, Vulkan and the GPU driver, the C++ runtime, Xwayland and
-bubblewrap. Install missing ones with your system's package mechanism; see
+GBM/EGL, Wayland, Vulkan and the GPU driver, the C++ runtime, Xwayland,
+bubblewrap, PipeWire and WirePlumber. Install missing ones with your system's package mechanism; see
 [missing libraries](TIPS.md#missing-libraries-or-an-older-system).
 
 ### Options

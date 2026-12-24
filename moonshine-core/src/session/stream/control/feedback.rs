@@ -1,3 +1,6 @@
+use tokio_enet::PacketMode;
+
+use crate::session::stream::control::input::pad_sound;
 use crate::session::stream::control::protocol::ControlMessageType;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7,6 +10,7 @@ pub(crate) enum FeedbackCommand {
 	SetLed(SetLedCommand),
 	EnableMotionEvent(EnableMotionEventCommand),
 	TriggerEffect(TriggerEffectCommand),
+	PadSound(PadSoundCommand),
 }
 
 impl FeedbackCommand {
@@ -17,7 +21,30 @@ impl FeedbackCommand {
 			FeedbackCommand::SetLed(command) => command.as_packet().to_vec(),
 			FeedbackCommand::EnableMotionEvent(command) => command.as_packet().to_vec(),
 			FeedbackCommand::TriggerEffect(command) => command.as_packet().to_vec(),
+			FeedbackCommand::PadSound(command) => command.as_packet(),
 		}
+	}
+
+	/// How it goes to the client. Sound that comes late is worthless.
+	pub fn mode(&self) -> PacketMode {
+		match self {
+			FeedbackCommand::PadSound(command) if command.kind != pad_sound::CONTROL_MESSAGE => PacketMode::Unsequenced,
+			_ => PacketMode::ReliableSequenced,
+		}
+	}
+}
+
+/// Sound for a controller, or its settings (see [`pad_sound`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PadSoundCommand {
+	pub kind: u16,
+	pub body: Vec<u8>,
+}
+
+impl PadSoundCommand {
+	fn as_packet(&self) -> Vec<u8> {
+		let length = self.body.len() as u16;
+		[&self.kind.to_le_bytes()[..], &length.to_le_bytes(), &self.body].concat()
 	}
 }
 

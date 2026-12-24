@@ -94,6 +94,7 @@ mod fake {
 	pub struct Pad {
 		id: usize,
 		log: Log,
+		sounds: std::sync::atomic::AtomicBool,
 	}
 
 	pub fn factory(log: Log) -> impl Fn(&GamepadInfo, FeedbackRoute, VirtualIdentity) -> std::io::Result<Pad> + Send {
@@ -105,7 +106,11 @@ mod fake {
 				routes.len() - 1
 			};
 			log.push(format!("create {id} index {}", info.index));
-			Ok(Pad { id, log: log.clone() })
+			Ok(Pad {
+				id,
+				log: log.clone(),
+				sounds: Default::default(),
+			})
 		}
 	}
 
@@ -125,6 +130,23 @@ mod fake {
 		}
 		fn set_motion(&self, _: &GamepadMotion) {}
 		fn set_battery(&self, _: &GamepadBattery) {}
+		fn set_haptics(&mut self, plays: bool) {
+			if plays {
+				self.log.push(format!("haptics {}", self.id));
+			}
+		}
+		fn sound_message(&self, message: &PadSoundMessage) {
+			self.sounds.store(true, std::sync::atomic::Ordering::Relaxed);
+			self.log.push(match message {
+				PadSoundMessage::Status { flags, .. } => format!("sound {} {flags}", self.id),
+				PadSoundMessage::Microphone { samples, .. } => format!("voice {} {}", self.id, samples.len()),
+			});
+		}
+		fn forget_sound(&self) {
+			if self.sounds.swap(false, std::sync::atomic::Ordering::Relaxed) {
+				self.log.push(format!("silence {}", self.id));
+			}
+		}
 	}
 
 	impl Drop for Pad {
@@ -324,6 +346,51 @@ mod ownership_tests {
 		assert!(trouble.input_refused());
 		h.revoke().await;
 		assert!(!trouble.input_refused(), "the next client did nothing yet");
+		h.stop().await;
+	}
+
+	/// A controller's sound follows the client's permissions, and leaves with it.
+	#[tokio::test]
+	async fn a_controllers_sound_needs_the_clients_permissions() {
+		let status = |flags| PadSoundMessage::Status { pad: 0, flags };
+		let voice = || PadSoundMessage::Microphone {
+			pad: 0,
+			samples: vec![0.5; 4],
+		};
+		let mut h = Harness::new(GamepadConfig::default());
+		let (owner, _rx) = mpsc::channel(16);
+		// Before there is a controller.
+		h.handler.handle_pad_sound(status(3), &owner).await;
+		h.send(arrival(0, PLAYSTATION), &owner).await;
+		h.handler.handle_pad_sound(status(3), &owner).await;
+		h.handler.handle_pad_sound(voice(), &owner).await;
+		assert_eq!(h.settle(3).await, ["create 0 index 0", "sound 0 3", "voice 0 4"]);
+
+		// A controller that now plays the waveform is the same controller.
+		let plays = GamepadInfo::from_bytes(&[0, PLAYSTATION, 0xff, 0x80, 0, 0, 0, 0]).unwrap();
+		h.send(InputEvent::GamepadInfo(plays), &owner).await;
+		assert_eq!(h.settle(1).await, ["haptics 0"]);
+
+		let microphone = |microphone| ClientPermissions {
+			microphone,
+			..ClientPermissions::ALL
+		};
+		h.handler.set_permissions(microphone(false)).await.unwrap();
+		h.handler.handle_pad_sound(voice(), &owner).await;
+		h.handler.handle_pad_sound(status(3), &owner).await;
+		assert_eq!(h.settle(1).await, ["sound 0 1"], "it plays, and does not record");
+		h.handler.set_permissions(microphone(true)).await.unwrap();
+
+		h.revoke().await;
+		assert_eq!(h.settle(2).await, ["neutralize 0", "silence 0"]);
+
+		// Without the permission for controllers.
+		h.handler.permissions.controllers = false;
+		h.handler.handle_pad_sound(status(3), &owner).await;
+		h.handler.handle_pad_sound(voice(), &owner).await;
+		h.handler.permissions.controllers = true;
+		h.handler.handle_pad_sound(status(1), &owner).await;
+		assert_eq!(h.settle(1).await, ["sound 0 1"]);
 		h.stop().await;
 	}
 

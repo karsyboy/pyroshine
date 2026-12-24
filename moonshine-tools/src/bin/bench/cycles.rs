@@ -169,6 +169,7 @@ impl Settings {
 			encrypt_audio: self.encrypt,
 			listening: Default::default(),
 			sound_on_pc: false,
+			..Default::default()
 		}
 	}
 }

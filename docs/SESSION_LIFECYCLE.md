@@ -32,7 +32,7 @@ nothing.
 | RTSP PLAY | After checking every prerequisite, constructs initial streams or commits a reconnect transition. The first PLAY applies the ANNOUNCE output mode (resolution, refresh rate, HDR) to the running compositor before starting streams, or fails; the session context then reports the negotiated mode, as after a reconnect |
 | Control `StartB` | Opens the persistent audio/video start latches; tools open the same latches through the manager |
 | HTTP resume | Validates and publishes session keys and retains requested session parameters; RTSP remains authoritative for encoded stream properties. Accepted for a streaming session and for a launched (or launching) one whose client gave up before its first PLAY, where the resuming client's PLAY constructs the initial streams; refused before launch and during the first PLAY |
-| Unchanged reconnect | Pauses both streams, keeps the video pipeline and Pulse sockets, resets client-visible sequencing and encoder state (IDR), and activates transport before PLAY completes |
+| Unchanged reconnect | Pauses both streams, keeps the video pipeline and the applications' sound streams, resets client-visible sequencing and encoder state (IDR), and activates transport before PLAY completes |
 | Changed reconnect | Pauses both epochs, reconfigures compositor output only for resolution, refresh rate or HDR changes (configuring existing windows held at the output size to the new size), and commits new video/audio resources before activating delivery |
 | Failed ANNOUNCE pause | One medium may already be paused and a worker no longer answers; the session is handed to teardown |
 | Cancel, application exit or failure | One teardown stops the application's sandbox and joins every worker; only then can a new launch start |
@@ -74,9 +74,10 @@ Negotiation invariants:
   disappeared before `StartB` can be resumed (unchanged or changed mode).
 - **Audio follows the same barrier.** Every reconnect, including unchanged
   settings, runs Pause → producer reset → begin epoch for audio as for video.
-  Opus and RTP/FEC state are recreated and Pulse discards queued PCM before
-  activation. Pulse client connections survive; a layout change rebuilds output
-  converters without closing application sockets.
+  Opus and RTP/FEC state are recreated and captured PCM is discarded before
+  activation. The applications' sound server and their streams survive; a layout
+  change adds an output and keeps the earlier ones
+  ([audio path](ARCHITECTURE.md#audio-path)).
 
 ## Authorization and keys
 
@@ -146,6 +147,13 @@ from current state) and the gamepad timer task retries until the owner accepts
 it or is revoked. Each pad's thread (input reports and uhid requests) is owned
 and joined by the pad's destructor, which therefore returns only after no
 feedback callback can run and the kernel device is gone.
+
+A DualSense's sound (`control/input/pad_sound.rs`) takes the same route, but is
+dropped instead of retried, and uses at most half of the channel so that other
+feedback always fits. Revoking the owner also forgets what it had open and what
+its microphone recorded; the pad's sound card stays for the game, and the next
+client gets sound once it announces a controller that plays it. The card's thread
+is joined with the pad.
 
 ## Browser clients
 
@@ -218,7 +226,7 @@ launch environment or rerun its pre commands. See
 [Configuration](CONFIGURATION.md) for the environment contract.
 
 **Workers** (compositor, video pipeline thread and packet task, audio encoder
-and packet task, PulseAudio server, control stream, gamepad thread) register a
+and packet task, the session's sound server with its two processes, control stream, gamepad thread) register a
 `lifecycle::WorkerGuard` before they are spawned and drop it last, after their
 sockets, threads, GPU objects and frames. Stream workers produce and send media
 only after `StartB`, through a persistent `lifecycle::StartLatch`: it may open

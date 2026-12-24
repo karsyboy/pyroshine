@@ -304,6 +304,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				adaptive_bitrate: false,
 				clipboard: false,
 				usb: false,
+				microphone: false,
 			};
 		};
 		let game_mode = live.record.context.application.mode.is_game();
@@ -315,6 +316,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			adaptive_bitrate: false,
 			clipboard: game_mode && clipboard,
 			usb,
+			microphone: false,
 			pause: live.record.application_unit.is_some_and(crate::sandbox::pausable),
 		}
 	}

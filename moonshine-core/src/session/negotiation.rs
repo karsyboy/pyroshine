@@ -103,13 +103,16 @@ fn refresh_rate_hz(value: &str) -> Result<u32, String> {
 	u32::try_from(millihertz.saturating_add(500) / 1000).map_err(|_| invalid())
 }
 
-/// Parse a GameStream channel count (stereo, 5.1 or 7.1).
+/// Parse a channel count: GameStream's stereo, 5.1 or 7.1, or 7.1.4.
 pub(crate) fn audio_channels(count: u32) -> Result<AudioChannels, String> {
 	match count {
 		2 => Ok(AudioChannels::Stereo),
 		6 => Ok(AudioChannels::Surround51),
 		8 => Ok(AudioChannels::Surround71),
-		_ => Err(format!("unsupported audio channel count {count} (expected 2, 6 or 8)")),
+		12 => Ok(AudioChannels::Surround714),
+		_ => Err(format!(
+			"unsupported audio channel count {count} (expected 2, 6, 8 or 12)"
+		)),
 	}
 }
 
@@ -222,6 +225,11 @@ mod tests {
 		assert_eq!(
 			surround_audio_info(&((0x63f << 16) | 8).to_string()),
 			Ok((AudioChannels::Surround71, 0x63f))
+		);
+		// Nightjar's 7.1.4, whose mask is cut to the field's 16 bits.
+		assert_eq!(
+			surround_audio_info(&(0xF63Fu32 << 16 | 12).to_string()),
+			Ok((AudioChannels::Surround714, 0xf63f))
 		);
 		for value in ["0", "1", "3", "-1", "x", "4294967296"] {
 			assert!(surround_audio_info(value).is_err(), "{value}");

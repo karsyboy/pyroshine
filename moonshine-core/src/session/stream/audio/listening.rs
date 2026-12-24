@@ -18,6 +18,16 @@ pub struct Listening {
 	pub headphone_surround: bool,
 }
 
+impl Listening {
+	/// The channels the application plays in for a stream with `channels`.
+	pub(crate) fn capture_channels(self, channels: AudioChannels) -> AudioChannels {
+		match channels {
+			AudioChannels::Stereo if self.headphone_surround => AudioChannels::Surround71,
+			channels => channels,
+		}
+	}
+}
+
 /// A client's own choice; `None` leaves it to the next in line.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ListeningChoice {

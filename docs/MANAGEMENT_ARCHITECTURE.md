@@ -195,7 +195,7 @@ statistics are counted where they happen in one `stream::counters::StreamCounter
 manager): FEC reports (with the worst share of a block lost), keyframe and
 reference-invalidation requests and the control channel's round-trip time at
 each client ping on the control stream, socket-buffer waits per frame and host
-queue drops in the video sender, and audio underruns in the Pulse server. Each
+queue drops in the video sender, and late mixes in the session's sound server. Each
 window reports the difference since the previous reading in `fec` and
 `network`; the maxima reset on each reading, which only the aggregator takes.
 Nothing is counted per packet, and the socket wait clock is read only when the
