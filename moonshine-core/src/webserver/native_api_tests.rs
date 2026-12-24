@@ -41,7 +41,8 @@ impl Fixture {
 			..caller(PEER.parse::<SocketAddr>().unwrap(), None, true)
 		};
 		let request = format!(
-			"{method} /api/native/v1/{route}?uniqueid=1&uuid=2 HTTP/1.1\r\nHost: pc\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+			"{method} /api/native/v1/{route}{}uniqueid=1&uuid=2 HTTP/1.1\r\nHost: pc\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+			if route.contains('?') { "&" } else { "?" },
 			body.len()
 		);
 		let response = exchange(&self.server, caller, request).await;
@@ -51,6 +52,12 @@ impl Fixture {
 			head: head.to_ascii_lowercase(),
 			body: serde_json::from_str(body).unwrap_or(Value::Null),
 		}
+	}
+
+	/// A GET with a query of its own.
+	async fn native_query(&self, client: &str, route: &str, query: &str, headers: &str) -> Answer {
+		self.native(Some(client), "GET", &format!("{route}?{query}&x=1"), headers, "")
+			.await
 	}
 
 	pub(super) async fn get(&self, client: &str, route: &str) -> Value {
@@ -367,6 +374,96 @@ async fn the_launch_curtain_is_offered_when_it_is_on_and_lifted_by_its_player() 
 	let answer = host.native(Some("owner"), "POST", dismiss, "", "{\"all\":true}").await;
 	assert_eq!(answer.status, 400);
 	assert_eq!(host.post("owner", dismiss).await.status, 200);
+}
+
+#[tokio::test]
+async fn devices_keep_their_stream_profiles_on_this_pc() {
+	let mut host = host().await;
+	let directory = tempfile::tempdir().unwrap();
+	let cover = directory.path().join("cover.png");
+	image::RgbImage::new(60, 80).save(&cover).unwrap();
+	host.server.library = Library::fixed(&[ApplicationConfig {
+		title: "Portal 2".into(),
+		boxart: Some(cover),
+		..toml::from_str("title = ''\ncommand = ['steam']\nstream_max_fps = 60").unwrap()
+	}]);
+	let portal = legacy_id("Portal 2");
+	let snapshot = async |client: &str, query: &str| host.get(client, &format!("hub/snapshot{query}")).await;
+	let first = snapshot("owner", "").await;
+	assert_eq!(
+		(&first["profiles"], &first["snapshot_revision"]),
+		(&json!([]), &json!(0))
+	);
+	assert_eq!(first["host_unique_id"], host.server.unique_id.as_str());
+	assert_eq!(
+		first["host_overrides_summary"],
+		json!([{ "app_id": portal, "source": "app", "locked_keys": ["fps"] }])
+	);
+	let device = first["caller_device_uuid"].as_str().unwrap().to_owned();
+	assert!(device != "owner" && device.len() == 32, "{device}");
+
+	// The digest is that of the cover it serves.
+	let entry = &first["covers"][0];
+	let etag = format!("etag: \"{}\"", entry["etag"].as_str().unwrap());
+	assert_eq!(
+		(&entry["app_id"], &entry["mime"]),
+		(&json!(portal), &json!("image/png"))
+	);
+	let known = format!("If-None-Match: \"{}\"\r\n", entry["etag"].as_str().unwrap());
+	let unchanged = host
+		.native(Some("owner"), "GET", &format!("hub/covers/{portal}"), &known, "")
+		.await;
+	assert!(unchanged.status == 304 && unchanged.head.contains(&etag));
+	assert_eq!(
+		host.native(Some("owner"), "GET", "hub/covers/7", "", "").await.status,
+		404
+	);
+
+	let change = async |client: Option<&str>, method: &str, base: &str, body: &Value| {
+		let headers = match base {
+			"" => String::new(),
+			base => format!("If-Match: {base}\r\n"),
+		};
+		let body = if body.is_null() {
+			String::new()
+		} else {
+			body.to_string()
+		};
+		host.native(client, method, "hub/profiles/couch", &headers, &body).await
+	};
+	let couch = json!({ "scope": "device", "name": "Couch", "stream": { "fps": 90 } });
+	assert_eq!(change(None, "PUT", "0", &couch).await.status, 403);
+	assert_eq!(change(Some("stranger"), "PUT", "0", &couch).await.status, 403);
+	assert_eq!(change(Some("owner"), "PUT", "", &couch).await.status, 428);
+	let saved = change(Some("owner"), "PUT", "\"0\"", &couch).await;
+	assert_eq!((saved.status, &saved.body["revision"]), (200, &json!(1)));
+	assert_eq!(saved.body["owner_device_uuid"], device.as_str());
+	let conflict = change(Some("owner"), "PUT", "\"0\"", &couch).await;
+	assert_eq!(
+		(conflict.status, &conflict.body["error"]["code"]),
+		(409, &json!("revision_conflict"))
+	);
+	assert!(conflict.head.contains("x-hub-current-revision: 1"), "{}", conflict.head);
+	let large = json!({ "scope": "device", "name": "Couch", "stream": { "x": "y".repeat(70_000) } });
+	assert_eq!(change(Some("owner"), "PUT", "\"1\"", &large).await.status, 413);
+	assert_eq!(
+		change(Some("trusted"), "DELETE", "\"1\"", &Value::Null).await.status,
+		403
+	);
+
+	// Another device finds it only if it may use the others' sessions.
+	assert_eq!(snapshot("owner", "").await["profiles"][0]["name"], "Couch");
+	let count = async |client: &str, query: &str| {
+		// `native` ends each path with its own query.
+		let headers = "";
+		let answer = host.native_query(client, "hub/snapshot", query, headers).await;
+		answer.body["profiles"].as_array().unwrap().len()
+	};
+	assert_eq!(count("trusted", "").await, 0);
+	assert_eq!(count("trusted", "all_devices=1").await, 1);
+	assert_eq!(count("restricted", "all_devices=1").await, 0);
+	let deleted = change(Some("owner"), "DELETE", "\"1\"", &Value::Null).await;
+	assert_eq!(deleted.body, json!({ "deleted": true, "snapshot_revision": 2 }));
 }
 
 /// Whether `logind` was asked for something within the time an accepted request

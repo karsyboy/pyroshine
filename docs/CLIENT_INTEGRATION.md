@@ -435,11 +435,12 @@ still gets the pointer's state.
 | `GET session/curtain`, `POST session/curtain/dismiss` | How far the application's start is, and [lifts the screen](#launch-curtain) that hides it |
 | `GET stream/doctor`, `POST stream/doctor/apply` | [Why frames are late](#stream-doctor), and a remedy to try |
 | `GET wake` | The [network adapters](#waking-the-pc-and-the-way-to-it) that can wake the PC |
+| `GET hub/snapshot`, `PUT` or `DELETE hub/profiles/<id>`, `GET hub/covers/<app_id>` | [Hub Sync](#hub-sync) |
 | `GET pairing/requests`, `POST pairing/approve`, `pairing/deny` | [Lets another device in](#pairing) |
 | `GET power`, `POST power/restart`, `power/shutdown`, `power/hibernate` | [Turns the PC off](#turning-the-pc-off) |
 
 Features: `library`, `session`, `session.close_game`, `session.continue_here`,
-`session.quick_suspend`, `stream.doctor_v2`, `clipboard.image`, `wake`,
+`session.quick_suspend`, `stream.doctor_v2`, `clipboard.image`, `wake`, `hub.sync`,
 `session.launch_curtain` with `[stream].launch_curtain`, and
 `power.restart`, `power.shutdown` and `power.hibernate` when logind allows them, and
 `pairing.approve` while pairing is on.
@@ -508,6 +509,27 @@ measures itself.
 
 [Security administration](SECURITY_ADMINISTRATION.md#pairing-without-the-operators-pin)
 has the limits.
+
+### Hub Sync
+
+Nightjar's devices keep their stream profiles on the PC, so each finds those of the others
+(`webserver/hub.rs`). Pyroshine stores them in `hub.json` beside `state.toml` and does not use
+them itself.
+
+- A profile has the scope `device`, which only its device may change, or `shared`, which every
+  paired client may. `PUT` and `DELETE` name the revision they start from in `If-Match`, `"0"`
+  for a new profile. A newer one refuses them with 409 and `X-Hub-Current-Revision`.
+- The snapshot has the client's own profiles and the shared ones. `?all_devices=1` adds those of
+  other devices for a client that may use their sessions. A device is named by a digest that
+  only this PC makes, not by its certificate's fingerprint.
+- A device keeps up to 32 profiles of 64 KiB, and there are up to 32 shared ones. Those of a
+  revoked client go with the next change.
+- `covers` has the SHA-256 of what `/appasset` serves. A snapshot renders new covers for at most
+  two seconds and leaves the rest to the next one.
+- `host_overrides_summary` names what the PC sets: each application's
+  [limits](#limits-of-one-application) (`max_bitrate`, `resolution`, `fps`, `hdr`), and for
+  `app_id` 0 the client's own highest bitrate.
+- `input_decks` is always empty.
 
 ### Continuing on another device
 

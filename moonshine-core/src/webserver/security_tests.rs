@@ -67,6 +67,7 @@ pub(super) fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 		probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
 		link_probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
 		listening_choices: Default::default(),
+		hub: Arc::new(hub::Hub::beside(&directory.path().join("state.toml"))),
 		name: "SecurityTest".into(),
 		rtsp_port: 48010,
 		encryption_policy: Default::default(),

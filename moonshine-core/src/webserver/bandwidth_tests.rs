@@ -157,6 +157,7 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 		probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
 		link_probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
 		listening_choices: Default::default(),
+		hub: Arc::new(hub::Hub::beside(&directory.path().join("state.toml"))),
 		name: "ProbeTest".into(),
 		rtsp_port: 1,
 		encryption_policy: Default::default(),

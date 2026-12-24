@@ -78,7 +78,7 @@ impl Refusal {
 		)
 	}
 
-	fn response(self) -> Response<Full<Bytes>> {
+	pub(super) fn response(self) -> Response<Full<Bytes>> {
 		let error = json!({
 			"code": self.code,
 			"message": self.message,
@@ -128,6 +128,9 @@ impl Webserver {
 			.get(header::IF_NONE_MATCH)
 			.and_then(|tag| tag.to_str().ok())
 			.map(str::to_owned);
+		if let Some(route) = route.strip_prefix("hub/") {
+			return self.hub_request(request, route, client, permissions).await;
+		}
 		let method = request.method().clone();
 		let body = match method {
 			Method::POST => read_body(request).await?,
@@ -242,7 +245,7 @@ impl Webserver {
 		}
 	}
 
-	async fn capabilities(&self, permissions: ClientPermissions) -> Value {
+	pub(super) async fn capabilities(&self, permissions: ClientPermissions) -> Value {
 		let mut features = [
 			"library",
 			"session",
@@ -252,6 +255,7 @@ impl Webserver {
 			"stream.doctor_v2",
 			"clipboard.image",
 			"wake",
+			"hub.sync",
 		]
 		.map(String::from)
 		.to_vec();
@@ -360,7 +364,7 @@ fn hash(value: &impl Hash) -> u64 {
 	hasher.finish()
 }
 
-fn unix_ms(time: SystemTime) -> u64 {
+pub(super) fn unix_ms(time: SystemTime) -> u64 {
 	time.duration_since(UNIX_EPOCH)
 		.map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
@@ -449,7 +453,14 @@ fn artwork(entry: &CatalogEntry) -> Value {
 	if entry.artwork.is_empty() {
 		return json!({ "version": "" });
 	}
-	// Covers are kept offline until this changes.
+	json!({
+		"cover": format!("/appasset?appid={}&AssetType=2&AssetIdx=0", entry.id),
+		"version": artwork_version(entry),
+	})
+}
+
+/// Clients keep a cover until this changes. Reads the files' times and sizes.
+pub(super) fn artwork_version(entry: &CatalogEntry) -> String {
 	let files: Vec<_> = entry
 		.artwork
 		.iter()
@@ -462,10 +473,7 @@ fn artwork(entry: &CatalogEntry) -> Value {
 			)
 		})
 		.collect();
-	json!({
-		"cover": format!("/appasset?appid={}&AssetType=2&AssetIdx=0", entry.id),
-		"version": format!("{:016x}", hash(&files)),
-	})
+	format!("{:016x}", hash(&files))
 }
 
 /// Whether the client may take over, pause or end the session.

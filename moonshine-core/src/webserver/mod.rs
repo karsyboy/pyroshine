@@ -41,6 +41,7 @@ mod authorization;
 pub(crate) mod clipboard;
 mod config;
 mod device_approval;
+mod hub;
 mod launch_curtain;
 mod link_probe;
 mod listening;
@@ -123,6 +124,8 @@ pub struct Webserver {
 	/// Pending confirmations of `/launch` replacing the running application.
 	replacements: std::sync::Arc<std::sync::Mutex<ReplacementConfirmations>>,
 	shutdown: ShutdownManager<ShutdownReason>,
+	/// The stream profiles that clients keep here.
+	hub: std::sync::Arc<hub::Hub>,
 	/// What clients last switched for their listeners.
 	listening_choices: std::sync::Arc<listening::ListeningChoices>,
 	limits: WebLimits,
@@ -155,7 +158,9 @@ impl Webserver {
 	) -> Result<Self, WebserverError> {
 		let settings = &runtime.settings;
 		let address = &settings.address;
+		let hub = hub::Hub::beside(client_manager.persistent_state().path());
 		let server = Self {
+			hub: std::sync::Arc::new(hub),
 			probe_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
 			link_probe_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(link_probe::SLOTS)),
 			name: settings.name.clone(),
