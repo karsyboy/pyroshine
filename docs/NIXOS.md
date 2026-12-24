@@ -56,10 +56,10 @@ itself while its user is signed in to a desktop, as on other distributions.
    }
    ```
 
-   `openFirewall` opens TCP 47984, 47989 and 48010 and UDP 47998–48000 (or
-   the ports set in `settings`). It does not open the client microphone
-   (UDP 48001), discovery (UDP 5353) or the web interface; add them to
-   `networking.firewall` yourself if you use them. See
+   `openFirewall` opens TCP 47984, 47989 and 48010, and UDP 5353 (discovery)
+   and 47998–48001 (or the ports set in `settings`). It opens the web interface
+   (TCP and UDP 47990) only when `settings.management.address` lets other
+   computers reach it. See
    [network and firewall](INSTALLATION.md#network-and-firewall).
 
    This module replaces the nixpkgs `services.moonshine` module (through
