@@ -391,6 +391,14 @@ queue for 7–15 ms, and the synchronous encode cannot take the next capture
 before it finishes. Overlapping the transport does not change that.
 PyroWave uses direct `clock_nanosleep` pacing on the dedicated `video-tx` OS thread (falling back to a lazily allocated, reusable `CLOCK_MONOTONIC` `timerfd` through Tokio `AsyncFd` or Tokio's ordinary timer when driven on an async worker). Conventional inter-frame codecs (H.264, HEVC, AV1) also pace GSO chunks on the same path, using bounded burst pacing anchored to send time at up to four times the negotiated stream bitrate, never below 100 Mb/s (capped at 80% of the host's known physical Ethernet link). Single-chunk conventional frames still send immediately with zero delay, while large P-frames and unprotected multi-megabyte IDR/scene-change frames stay below the OS default `SO_SNDBUF` (~208 KiB) and do not burst at host NIC line rate into slower downstream hops. GSO and per-datagram fallback share the same readiness retry and observed `WouldBlock` counters. An observed readiness wait or a chunk overrun moves the remaining pacing schedule forward; no overdue later chunks are released together. The maximum within-chunk burst is the payload-capped GSO cadence (also used without GSO).
 
+A client behind a slow port or adapter with a small buffer can lose conventional frames to these
+bursts although the port carries the bitrate. `transport/loss_pace.rs` reads the client's FEC reports:
+three lost frames within two seconds start a trial at one and a half times the stream's rate, never below
+50 Mb/s, in groups of 250 µs. The slower pace is kept only if the client then loses fewer frames, judged
+against full speed when some are still lost, because on a lossy link it would only add delay. An answer
+holds for 30 seconds, and up to ten minutes when the same one is found again. A client that connects, or
+moves to another address, starts at full speed. PyroWave and browser streams are not affected.
+
 Neither the conventional pipeline nor PyroWave caches DMA-BUF imports across
 frames: each imports the frame's source and overlay layers for one submission,
 creates their views for that submission, and destroys views and imports once its
