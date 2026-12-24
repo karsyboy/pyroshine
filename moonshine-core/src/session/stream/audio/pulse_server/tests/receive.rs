@@ -1082,6 +1082,7 @@ async fn pipewire_preferring_clients_use_the_stream_server() {
 		frame_limit: None,
 		sandbox: Default::default(),
 		session_name: "test".into(),
+		device_name: "test".into(),
 	};
 	let envs = crate::session::application::make_envs(&context, &[], &Default::default()).unwrap();
 	let unit = openal_info(&envs);

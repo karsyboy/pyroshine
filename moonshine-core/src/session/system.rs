@@ -209,6 +209,8 @@ pub(crate) struct InitializedSession {
 	clipboard: Option<capture::clipboard::Clipboard>,
 	/// Game Mode: the compositor's input channel, for the sandbox's uinput relay.
 	seat_input: Option<calloop::channel::Sender<capture::input::CaptureInputEvent>>,
+	/// Names the session's input devices.
+	device_name: String,
 	context: SessionContext,
 	capture: CaptureSource,
 	audio_stream: AudioStream,
@@ -277,11 +279,12 @@ impl InitializedSession {
 		.await
 		.map_err(|error| stream_setup_failure("video", config.video.port, &error))?;
 		// Game Mode's pads go to the application's sandbox; Desktop Mode's to the desktop.
+		let device_name = crate::sandbox::unique_device_name(pulse_runtime_subdir());
 		let device_tag = context
 			.application
 			.mode
 			.is_game()
-			.then(|| crate::sandbox::device_tag(pulse_runtime_subdir()));
+			.then(|| crate::sandbox::device_tag(&device_name));
 		let seat_input = context.application.mode.is_game().then(|| endpoints.input.clone());
 		let mut control = config.control.clone();
 		context.application.apply_gamepad_settings(&mut control.gamepad);
@@ -311,6 +314,7 @@ impl InitializedSession {
 		Ok(Self {
 			clipboard: endpoints.clipboard,
 			seat_input,
+			device_name,
 			context,
 			capture,
 			audio_stream: audio,
@@ -335,6 +339,7 @@ impl InitializedSession {
 		let Self {
 			clipboard,
 			seat_input,
+			device_name,
 			context,
 			capture,
 			audio_stream: mut audio,
@@ -395,6 +400,7 @@ impl InitializedSession {
 					seat_input,
 					unit_name: application_unit_name().to_string(),
 					session_name: pulse_runtime_subdir().to_string(),
+					device_name,
 					sandbox: sandbox.clone(),
 					pulse_socket_path,
 					xdisplay: display.xdisplay,

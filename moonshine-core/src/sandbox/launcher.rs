@@ -88,8 +88,9 @@ pub(crate) struct LaunchSpec {
 	pub registry_name: String,
 	/// The application's name, for its lines in the journal.
 	pub name: String,
-	/// Tags the session's pads (see [`super::device_tag`]).
 	pub session_name: String,
+	/// Tags the session's pads (see [`super::device_tag`]) and names its uinput proxy.
+	pub device_name: String,
 	pub command: Vec<String>,
 	/// `KEY=value` entries; the whole environment of the application.
 	pub envs: Vec<String>,
@@ -541,7 +542,24 @@ async fn start_sandbox(
 	.map_err(|e| format!("Cannot encode the init's spec: {e}"))?;
 	process.resources.uinput_proxy = start_uinput_proxy(spec).await;
 
-	let devices = sandbox_devices(&spec.sandbox, spec.host_gamepads);
+	let mut devices = sandbox_devices(&spec.sandbox, spec.host_gamepads);
+	// Without CUSE, the sandbox gets the real /dev/uinput, and the device task adds the virtual
+	// controllers that appear from now on. With CUSE, a proxy that fails can be repaired, so the
+	// sandbox stays isolated.
+	let mut others_virtual = None;
+	if process.resources.uinput_proxy.is_none() {
+		if !Path::new("/dev/cuse").exists() && super::devices::is_ready(HOST_UINPUT) {
+			tracing::warn!(
+				"Applications in the sandbox get the real /dev/uinput: other sessions and the desktop can also get the input devices that they create (such as Steam Input's controllers)."
+			);
+			others_virtual = Some(super::hostdev::virtual_gamepads());
+			devices.push(Entry::Bind(HOST_UINPUT.into()));
+		} else {
+			tracing::warn!(
+				"Applications in the sandbox cannot create input devices (such as Steam Input's controllers). This needs access to /dev/cuse, or to /dev/uinput when there is no /dev/cuse."
+			);
+		}
+	}
 	// The nodes directly in /dev, so the device task can remove them when they go away.
 	let bound_nodes: Vec<String> = devices
 		.iter()
@@ -638,9 +656,10 @@ async fn start_sandbox(
 	write_all(pipes.go, b"1")?;
 
 	process.resources.devices = DeviceTask::start(
-		super::device_tag(&spec.session_name),
+		super::device_tag(&spec.device_name),
 		helper_socket,
 		spec.host_gamepads,
+		others_virtual,
 		bound_nodes,
 	)
 	.inspect_err(|error| tracing::error!(%error, "Controllers connected later will not reach the sandbox"))
@@ -648,19 +667,18 @@ async fn start_sandbox(
 	Ok(())
 }
 
+/// The real uinput device.
+const HOST_UINPUT: &str = "/dev/uinput";
+
 /// The uinput proxy, at `/dev/uinput` in the sandbox. Applications work without it.
 async fn start_uinput_proxy(spec: &LaunchSpec) -> Option<UinputProxy> {
-	let (session_name, tag) = (spec.session_name.clone(), super::device_tag(&spec.session_name));
+	let (device_name, tag) = (spec.device_name.clone(), super::device_tag(&spec.device_name));
 	let seat_input = spec.seat_input.clone();
-	tokio::task::spawn_blocking(move || UinputProxy::start(&session_name, &tag, seat_input))
+	tokio::task::spawn_blocking(move || UinputProxy::start(&device_name, &tag, seat_input))
 		.await
 		.map_err(|e| e.to_string())
 		.and_then(|result| result)
-		.inspect_err(|e| {
-			tracing::warn!(
-				"Applications in the sandbox cannot create input devices (such as Steam Input's controllers): the uinput proxy failed: {e}."
-			)
-		})
+		.inspect_err(|e| tracing::warn!("The uinput proxy failed: {e}."))
 		.ok()
 }
 
@@ -830,6 +848,7 @@ mod tests {
 			sandbox: SandboxConfig::default(),
 			registry_name: name.clone(),
 			name: name.clone(),
+			device_name: name.clone(),
 			session_name: name,
 			command: hook("exit 0"),
 			envs: vec!["PATH=/usr/bin:/bin".into()],
