@@ -24,13 +24,15 @@ use serde_json::{Value, json};
 
 use super::responses::json_response;
 use super::{Caller, Webserver};
-use crate::app_scanner::play_data::PlayRecords;
+use crate::app_scanner::play_data::{PlayRecords, record_key};
+use crate::app_scanner::updates::{GameUpdates, UpdateState, steam_runs};
 use crate::app_scanner::{CatalogEntry, CatalogSnapshot, Origin, ScannerKind, app_uuid};
 use crate::sandbox::FreezeError;
 use crate::session::error::SessionError;
-use crate::session::manager::{ClientSession, SessionOwner};
+use crate::session::manager::{ClientCurtain, ClientSession, SessionOwner};
 use crate::session::pause::GamePause;
 use crate::session::status::SessionPhase;
+use crate::session::stream::control::{CurtainPhase, ShownCurtain};
 
 pub(super) const PREFIX: &str = "/api/native/v1/";
 /// `NativeApiVersion` in `/serverinfo`.
@@ -159,6 +161,14 @@ impl Webserver {
 			(Method::GET, "library") => self.native_library(client, known.as_deref()).await,
 			(Method::GET, "wake") => super::wake::status(caller.local_address.map(|local| local.ip())).await,
 			(Method::GET, "session") => self.native_session(client, permissions).await,
+			(Method::GET, "session/curtain") if self.offers.launch_curtain => self.curtain(client, permissions).await,
+			(Method::POST, "session/curtain/dismiss") if self.offers.launch_curtain => {
+				match self.session_manager.lift_curtain(client).await {
+					Ok(()) => self.curtain(client, permissions).await,
+					Err(SessionError::NoSession) => Err(Refusal::no_session()),
+					Err(_) => Err(Refusal::not_owner()),
+				}
+			},
 			(Method::POST, "session/continue-here") => self.continue_here(client, permissions).await,
 			(Method::POST, "session/disconnect") => self.end_stream(client, permissions).await,
 			// Promises that the game keeps running. Game Mode's lives in its session
@@ -195,6 +205,15 @@ impl Webserver {
 			},
 			_ => Err(Refusal::not_offered()),
 		}
+	}
+
+	/// How far the start of the application is, as the control stream tells it.
+	async fn curtain(&self, client: &str, permissions: ClientPermissions) -> Answer {
+		let curtain = self.session_manager.client_curtain(client).await;
+		Ok(json_response(
+			StatusCode::OK,
+			&curtain_view(curtain.as_ref(), permissions),
+		))
 	}
 
 	/// End the client's stream; its session, and the game, go on.
@@ -255,6 +274,9 @@ impl Webserver {
 		.to_vec();
 		features.extend(super::listening::FEATURES.map(String::from));
 		features.extend(self.power_features().await);
+		if self.offers.launch_curtain {
+			features.push("session.launch_curtain".into());
+		}
 		if self.webserver_config.enable_pairing {
 			features.push("pairing.approve".into());
 		}
@@ -285,19 +307,22 @@ impl Webserver {
 	async fn native_library(&self, client: &str, known: Option<&str>) -> Answer {
 		let (_, session) = self.session_manager.client_session(client).await;
 		let running = session.map(|session| session.application_id);
-		let catalog = self.library.catalog();
 		let games = self.library.clone();
 		// Reads the time and size of every cover.
-		let library = tokio::task::spawn_blocking(move || library(&catalog, &games.play_data(), running))
-			.await
-			.map_err(|error| {
-				tracing::error!(%error, "Cannot list the games");
-				Refusal::new(
-					StatusCode::INTERNAL_SERVER_ERROR,
-					"internal",
-					"The games could not be listed.",
-				)
-			})?;
+		let library = tokio::task::spawn_blocking(move || {
+			let view = games.view();
+			let updates = updates_now(&view.updates, steam_runs);
+			library(&view.catalog, &games.play_data(), &updates, running)
+		})
+		.await
+		.map_err(|error| {
+			tracing::error!(%error, "Cannot list the games");
+			Refusal::new(
+				StatusCode::INTERNAL_SERVER_ERROR,
+				"internal",
+				"The games could not be listed.",
+			)
+		})?;
 		let tag = format!("\"{:016x}\"", hash(&library.to_string()));
 		let mut response = if known == Some(tag.as_str()) {
 			let mut response = Response::new(Full::default());
@@ -360,8 +385,18 @@ fn unix_ms(time: SystemTime) -> u64 {
 		.map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
+/// The updates of the last scan, of which only a running Steam downloads any.
+fn updates_now(updates: &GameUpdates, steam_runs: impl FnOnce() -> bool) -> GameUpdates {
+	let updating = updates.values().any(|update| update.state == UpdateState::Updating);
+	let running = updating && steam_runs();
+	updates
+		.iter()
+		.map(|(identity, update)| (identity.clone(), update.with_steam(running)))
+		.collect()
+}
+
 /// The games of `/applist`, with the same IDs and UUIDs. Reads files.
-fn library(catalog: &CatalogSnapshot, play: &PlayRecords, running: Option<i32>) -> Value {
+fn library(catalog: &CatalogSnapshot, play: &PlayRecords, updates: &GameUpdates, running: Option<i32>) -> Value {
 	let mut revision = DefaultHasher::new();
 	let mut listed = HashSet::new();
 	let games: Vec<Value> = catalog
@@ -374,18 +409,22 @@ fn library(catalog: &CatalogSnapshot, play: &PlayRecords, running: Option<i32>) 
 			{
 				game["game_id"] = Value::Null;
 			}
-			let played = identity(entry).and_then(|identity| play.get(&identity));
+			let identity = identity(entry);
+			let played = identity.as_ref().and_then(|identity| play.get(&record_key(identity)));
 			if let Some(played) = played.filter(|played| !played.collections.is_empty()) {
 				game["collections"] = json!(played.collections);
 			}
 			game.to_string().hash(&mut revision);
-			// Not part of the revision: playing changes nothing about the games.
+			// Not part of the revision: playing or a download changes nothing about the games.
 			game["running"] = (running == Some(entry.id)).into();
 			if let Some(time) = played.and_then(|played| played.last_played) {
 				game["last_played"] = time.into();
 			}
 			if let Some(minutes) = played.and_then(|played| played.minutes) {
 				game["playtime_minutes"] = minutes.into();
+			}
+			if let Some(update) = identity.and_then(|identity| updates.get(&identity)) {
+				game["update"] = json!(update);
 			}
 			game
 		})
@@ -544,6 +583,31 @@ fn session_view(
 	view
 }
 
+/// The launch curtain for a client. One that may not see what others play is told
+/// the same as without a session.
+fn curtain_view(curtain: Option<&ClientCurtain>, permissions: ClientPermissions) -> Value {
+	let curtain = curtain.filter(|curtain| curtain.owner == SessionOwner::You || permissions.other_sessions);
+	let shown = curtain.map_or(ShownCurtain::new(CurtainPhase::Ready), |curtain| curtain.shown);
+	json!({
+		"revision": curtain.map_or(0, |curtain| curtain.revision),
+		"active": shown.phase.covers(),
+		"phase": shown.phase.id(),
+		"dismissible": shown.phase.covers() && curtain.is_some_and(|curtain| curtain.owner == SessionOwner::You),
+		"elapsed_ms": curtain.map_or(0, |curtain| {
+			curtain.started_at.elapsed().unwrap_or_default().as_millis() as u64
+		}),
+		"prompt": shown.prompt.id().map(|kind| json!({
+			// Only Steam's own state tells of one.
+			"launcher": "steam",
+			"kind": kind,
+			// All of Steam is one window, whose title says nothing.
+			"window_title": "",
+			"since_unix_ms": unix_ms(shown.prompt_since),
+		})),
+		"reason": shown.phase.reason(),
+	})
+}
+
 /// Pause or resume; the reason if that failed.
 async fn pause_application(pause: &GamePause, wanted: bool) -> Option<&'static str> {
 	let done = if wanted {
@@ -610,12 +674,13 @@ mod tests {
 	#[test]
 	fn games_carry_what_their_launcher_knows() {
 		use crate::app_scanner::play_data::PlayData;
+		use crate::app_scanner::updates::GameUpdate;
 		let catalog = CatalogSnapshot::from_applications(&[crate::session::application::ApplicationConfig {
 			title: "Portal 2".into(),
 			command: vec!["steam".into(), "steam://rungameid/620".into()],
 			..Default::default()
 		}]);
-		let unknown = library(&catalog, &PlayRecords::new(), None);
+		let unknown = library(&catalog, &PlayRecords::new(), &GameUpdates::new(), None);
 		assert!(
 			unknown["games"][0].get("last_played").is_none(),
 			"not 0, which means never"
@@ -627,7 +692,12 @@ mod tests {
 				minutes: Some(minutes),
 				collections: collections.iter().map(|name| name.to_string()).collect(),
 			};
-			library(&catalog, &[("steam:620".to_string(), data)].into(), None)
+			library(
+				&catalog,
+				&[("steam:620".to_string(), data)].into(),
+				&GameUpdates::new(),
+				None,
+			)
 		};
 		let game = &played(5412, &["Puzzles"])["games"][0];
 		assert_eq!(
@@ -641,6 +711,27 @@ mod tests {
 			"playing is no change"
 		);
 		assert_ne!(played(1, &[])["revision"], played(1, &["Puzzles"])["revision"]);
+
+		let updating = GameUpdate::of(1030, Some(100), Some(40)).unwrap();
+		let updates = GameUpdates::from([("steam:620".to_string(), updating)]);
+		let found = |steam_runs: bool| {
+			let updates = updates_now(&updates, || steam_runs);
+			library(&catalog, &PlayRecords::new(), &updates, None)
+		};
+		assert_eq!(
+			found(true)["games"][0]["update"],
+			json!({ "state": "updating", "bytes_total": 100, "bytes_done": 40 })
+		);
+		assert_eq!(
+			found(false)["games"][0]["update"]["state"],
+			"waiting",
+			"Steam is closed"
+		);
+		assert_eq!(
+			found(true)["revision"],
+			unknown["revision"],
+			"a download is no change of the games"
+		);
 	}
 
 	fn name(client: Option<&str>) -> String {

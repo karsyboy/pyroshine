@@ -571,6 +571,7 @@ impl<B: SessionBackend> SessionCore<B> {
 		if let Some(live) = guard.live() {
 			let owner = request.client_identity.clone();
 			let previous = std::mem::replace(&mut live.record.owner, owner.clone());
+			live.record.curtain_lifted &= previous == owner;
 			live.record.moved = StreamMove::after(live.record.moved.take(), previous, owner);
 		}
 		guard

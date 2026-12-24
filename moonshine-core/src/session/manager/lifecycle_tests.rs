@@ -654,6 +654,7 @@ async fn a_session_whose_client_stays_away_ends() {
 			generation,
 			attached,
 			was_attached: true,
+			..Default::default()
 		});
 	};
 	attached(grant.generation(), true);
@@ -2406,6 +2407,7 @@ mod status {
 			generation,
 			attached,
 			was_attached,
+			..Default::default()
 		}
 	}
 
@@ -2847,6 +2849,93 @@ async fn a_client_makes_way_for_the_one_that_continues() {
 	);
 	h.core.stop_session().await.unwrap();
 	assert_eq!(h.core.make_way(Some("tv")).await, Err(SessionError::NoSession));
+}
+
+/// The player lifts the launch curtain, from the launch on and for all of its own
+/// streams, and nobody else's.
+#[tokio::test]
+async fn the_launch_curtain_is_lifted_by_its_player() {
+	use crate::session::status::ClientPresence;
+	use crate::session::stream::control::{CurtainPhase, ShownCurtain};
+
+	let h = Harness::new();
+	let mut presence = ClientPresence::default();
+	assert_eq!(h.core.lift_curtain("tv", &presence).await, Err(SessionError::NoSession));
+	assert!(h.core.client_curtain("tv", &presence).await.is_none());
+	let asking = |asked| crate::session::ClientOptions {
+		launch_curtain: asked,
+		..Default::default()
+	};
+	let mut launch = context();
+	launch.client_identity = Some("tv".into());
+	launch.options = asking(true);
+	h.core.initialize_session(launch).await.unwrap();
+	let shown = async |presence: &ClientPresence| {
+		let curtain = h.core.client_curtain("tv", presence).await.unwrap();
+		(curtain.shown.phase, curtain.revision)
+	};
+	let lifted = async || {
+		let guard = h.core.lock().await;
+		let authorization = guard.authorization_tx.as_ref().unwrap().borrow().clone();
+		authorization.curtain_lifted()
+	};
+	assert_eq!(shown(&presence).await, (CurtainPhase::Preparing, 1));
+	h.core.launch_session().await.unwrap();
+	assert_eq!(shown(&presence).await, (CurtainPhase::Starting, 2));
+	assert_eq!(shown(&presence).await, (CurtainPhase::Starting, 2), "no change");
+
+	assert_eq!(
+		h.core.lift_curtain("phone", &presence).await,
+		Err(SessionError::OtherOwner)
+	);
+	assert!(!lifted().await);
+	// Its stream does not run yet: it hears so once it does.
+	h.core.lift_curtain("tv", &presence).await.unwrap();
+	assert!(lifted().await);
+	assert_eq!(shown(&presence).await, (CurtainPhase::Dismissed, 3));
+	h.core.lift_curtain("tv", &presence).await.unwrap();
+	assert_eq!(shown(&presence).await, (CurtainPhase::Dismissed, 3));
+
+	let resume = async |client: &str, asked| {
+		let request = ResumeRequest {
+			client_identity: Some(client.into()),
+			options: asking(asked),
+			..ResumeRequest::default()
+		};
+		let grant = h.grant().await;
+		h.announce(&grant).await.unwrap();
+		h.core.start_session(&grant).await.unwrap();
+		h.core.resume_session(keys(), request, h.client).await.unwrap();
+		h.grant().await.generation()
+	};
+	// The next stream of the same player is not covered again, another one's is.
+	resume("tv", true).await;
+	assert!(lifted().await);
+	assert_eq!(shown(&presence).await.0, CurtainPhase::Dismissed);
+	presence.generation = resume("phone", true).await;
+	assert!(!lifted().await);
+	assert_eq!(shown(&presence).await.0, CurtainPhase::Starting);
+	assert_eq!(
+		h.core.lift_curtain("tv", &presence).await,
+		Err(SessionError::OtherOwner)
+	);
+
+	// What the control stream told this generation counts, and once the application
+	// was there, nothing is left to lift.
+	presence.curtain = Some(ShownCurtain::new(CurtainPhase::Ready));
+	assert_eq!(shown(&presence).await.0, CurtainPhase::Ready);
+	h.core.lift_curtain("phone", &presence).await.unwrap();
+	assert!(!lifted().await);
+	let last = resume("phone", true).await;
+	assert_eq!(shown(&presence).await.0, CurtainPhase::Starting, "of an older stream");
+	presence = ClientPresence {
+		generation: last,
+		was_attached: true,
+		..Default::default()
+	};
+	assert_eq!(shown(&presence).await.0, CurtainPhase::Ready, "its client left");
+	resume("phone", false).await;
+	assert_eq!(shown(&presence).await.0, CurtainPhase::Ready, "it did not ask");
 }
 
 /// A paired client may send nothing until its stored permissions are applied,

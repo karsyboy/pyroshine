@@ -67,6 +67,8 @@ pub struct StreamAuthorization {
 	browser: Option<Arc<BrowserEndpoint>>,
 	/// Its client was told to go; only another resume lets one stream again.
 	dismissed: bool,
+	/// Its player wants to see the start of the application.
+	curtain_lifted: bool,
 	/// The strictest encryption mode that its negotiated media satisfy. `None`
 	/// until then: the stream does not go anywhere else.
 	satisfies: Option<EncryptionMode>,
@@ -101,6 +103,7 @@ impl StreamAuthorization {
 			options: ClientOptions::default(),
 			browser: None,
 			dismissed: false,
+			curtain_lifted: false,
 			satisfies: None,
 			roamed: false,
 			moves: 0,
@@ -127,6 +130,16 @@ impl StreamAuthorization {
 
 	pub(crate) fn dismissed(&self) -> bool {
 		self.dismissed
+	}
+
+	/// Whether the player lifted the launch curtain (`control::launch_curtain`).
+	pub(crate) fn curtain_lifted(&self) -> bool {
+		self.curtain_lifted
+	}
+
+	/// Returns whether that changed anything.
+	pub(crate) fn set_curtain_lifted(&mut self, lifted: bool) -> bool {
+		std::mem::replace(&mut self.curtain_lifted, lifted) != lifted
 	}
 
 	/// What the generation's client may send.

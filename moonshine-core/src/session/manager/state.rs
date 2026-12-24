@@ -15,6 +15,7 @@ use crate::session::lifecycle::StartLatch;
 use crate::session::pause::GamePause;
 use crate::session::status::{LifecycleStatus, LiveStatus, ManagerStatus, StopRecord};
 use crate::session::stream::audio::AudioStreamContext;
+use crate::session::stream::control::ShownCurtain;
 use crate::session::stream::video::VideoStreamContext;
 use async_shutdown::ShutdownManager;
 use moonshine_management::dto::ClientPermissions;
@@ -64,6 +65,8 @@ pub(super) struct SessionRecord {
 	pub(super) owner: Option<String>,
 	/// The last time the stream went to another client.
 	pub(super) moved: Option<super::client_view::StreamMove>,
+	/// The owner lifted its launch curtain. Holds for its later streams, too.
+	pub(super) curtain_lifted: bool,
 	/// Compositor state belongs to this session lifetime, not a client generation.
 	pub(super) foreground: watch::Receiver<Option<crate::session::status::ForegroundApplication>>,
 	/// Steam's state of the launched game, once a Steam game was launched.
@@ -172,6 +175,9 @@ pub(super) struct SessionManagerInner<B: SessionBackend> {
 	/// status consumers bound how long a session waits for its client.
 	pub(super) progress_at: Instant,
 
+	/// The launch curtain that the native API showed last, and how often it changed.
+	pub(super) seen_curtain: (Option<ShownCurtain>, u64),
+
 	/// How the most recent session ended.
 	pub(super) last_stop: Option<StopRecord>,
 
@@ -193,6 +199,7 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 			authorization_tx: None,
 			next_generation: AuthorizationGeneration::FIRST,
 			progress_at: Instant::now(),
+			seen_curtain: Default::default(),
 			last_stop: None,
 			teardown_failed: false,
 		}
@@ -239,8 +246,11 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 		let mut authorization = StreamAuthorization::new(self.next_generation, client_ip)?
 			.with_options(options)
 			.with_browser(browser);
-		if self.live().is_some_and(|live| live.record.owner.is_some()) {
-			authorization.set_permissions(ClientPermissions::NONE);
+		if let Some(live) = self.live() {
+			if live.record.owner.is_some() {
+				authorization.set_permissions(ClientPermissions::NONE);
+			}
+			authorization.set_curtain_lifted(live.record.curtain_lifted);
 		}
 		self.next_generation.advance();
 		self.progress_at = Instant::now();

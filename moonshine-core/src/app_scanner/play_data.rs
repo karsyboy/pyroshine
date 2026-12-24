@@ -6,12 +6,13 @@
 //! client's request reads them, and only again once a file changed.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::{ApplicationScannerConfig, expand_path_for};
 
@@ -29,8 +30,17 @@ pub(crate) struct PlayData {
 	pub collections: Vec<String>,
 }
 
-/// By the identity in the catalog, such as `steam:620`.
+/// By [`record_key`].
 pub(crate) type PlayRecords = HashMap<String, PlayData>;
+
+/// Where the records keep the game with this identity in the catalog, such as
+/// `steam:620`. Heroic does not say which store a game is of (`heroic:gog/123`).
+pub(crate) fn record_key(identity: &str) -> String {
+	match identity.strip_prefix("heroic:").and_then(|game| game.split_once('/')) {
+		Some((_, app_name)) => format!("heroic:{app_name}"),
+		None => identity.to_owned(),
+	}
+}
 
 /// A file and what tells that it changed.
 type Stamp = (PathBuf, Option<(u64, Option<SystemTime>)>);
@@ -80,6 +90,7 @@ enum Source {
 		collections: PathBuf,
 	},
 	Lutris(PathBuf),
+	Heroic(PathBuf),
 }
 
 impl Source {
@@ -97,6 +108,10 @@ impl Source {
 				&config.pga_db,
 				config.profile.as_deref(),
 			)?)),
+			ApplicationScannerConfig::Heroic(config) => {
+				let directory = expand_path_for(&config.config_dir, config.profile.as_deref())?;
+				Some(Self::Heroic(directory.join("store/timestamp.json")))
+			},
 			_ => None,
 		}
 	}
@@ -109,6 +124,7 @@ impl Source {
 				journal.push("-wal");
 				vec![database.clone(), journal.into()]
 			},
+			Self::Heroic(times) => vec![times.clone()],
 		}
 	}
 
@@ -129,18 +145,24 @@ impl Source {
 					tracing::debug!(%error, "Cannot read play times from Lutris");
 				}
 			},
+			Self::Heroic(times) => {
+				if let Some(Value::Object(games)) = read_text(times).and_then(|text| serde_json::from_str(&text).ok()) {
+					heroic_play_times("heroic:", &games, records);
+				}
+			},
 		}
 	}
 }
 
 fn read_text(path: &Path) -> Option<String> {
-	let size = std::fs::metadata(path).ok()?.len();
-	if size > MAX_FILE {
+	// Opening anything else, such as a pipe, could wait forever.
+	if !std::fs::metadata(path).ok()?.is_file() {
 		return None;
 	}
-	std::fs::read(path)
-		.ok()
-		.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+	let mut bytes = Vec::new();
+	let file = std::fs::File::open(path).ok()?;
+	file.take(MAX_FILE + 1).read_to_end(&mut bytes).ok()?;
+	(bytes.len() as u64 <= MAX_FILE).then(|| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// The `config` directory of the account whose settings changed last.
@@ -210,6 +232,51 @@ fn steam_play_times(text: &str, records: &mut PlayRecords) {
 			},
 		}
 	}
+}
+
+/// `lastPlayed` (ISO 8601, UTC) and `totalPlayed` (minutes) by `app_name`. Heroic
+/// writes an Amazon game's, which has dots in it, as nested objects.
+fn heroic_play_times(parent: &str, games: &Map<String, Value>, records: &mut PlayRecords) {
+	for (name, game) in games {
+		let Value::Object(game) = game else {
+			continue;
+		};
+		let name = format!("{parent}{name}");
+		let last_played = game.get("lastPlayed").and_then(Value::as_str);
+		let minutes = game.get("totalPlayed").and_then(Value::as_f64);
+		if last_played.is_none() && minutes.is_none() {
+			heroic_play_times(&format!("{name}."), game, records);
+			continue;
+		}
+		let record = records.entry(name).or_default();
+		record.last_played = last_played
+			.and_then(unix_seconds)
+			.filter(|time| *time >= EARLIEST_START);
+		record.minutes = minutes.map(|minutes| minutes as u64);
+	}
+}
+
+/// The seconds since 1970 of a time as JavaScript writes it, such as
+/// `2024-05-01T12:34:56.789Z`.
+fn unix_seconds(text: &str) -> Option<u64> {
+	fn numbers(text: &str, separator: char) -> Option<Vec<u64>> {
+		text.split(separator).map(|part| part.parse().ok()).collect()
+	}
+	let (date, time) = text.strip_suffix('Z')?.split_once('T')?;
+	let [year @ 1970..=9999, month @ 1..=12, day @ 1..=31] = numbers(date, '-')?[..] else {
+		return None;
+	};
+	let [hour @ 0..=23, minute @ 0..=59, second @ 0..=60] = numbers(time.split('.').next()?, ':')?[..] else {
+		return None;
+	};
+	// Years that start in March have their leap day at the end.
+	let (year, month) = if month > 2 {
+		(year, month - 3)
+	} else {
+		(year - 1, month + 9)
+	};
+	let days = year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + day - 1;
+	Some((days - 719_468) * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
 enum Token {
@@ -414,6 +481,58 @@ mod tests {
 		assert!(Arc::ptr_eq(&first, &reader.read()), "nothing changed");
 		write("2", "300", 10);
 		assert_eq!(reader.read()["steam:620"].minutes, Some(300));
+	}
+
+	#[test]
+	fn heroic_writes_times_like_javascript() {
+		assert_eq!(unix_seconds("1970-01-01T00:00:00.000Z"), Some(0));
+		assert_eq!(unix_seconds("2024-02-29T12:34:56.789Z"), Some(1_709_210_096));
+		assert_eq!(unix_seconds("2000-03-01T00:00:00Z"), Some(951_868_800));
+		for wrong in [
+			"",
+			"yesterday",
+			"2024-13-01T00:00:00Z",
+			"2024-01-01 00:00:00",
+			"1969-01-01T00:00:00Z",
+			"2024-01-01T99999999999999999:00:00Z",
+		] {
+			assert_eq!(unix_seconds(wrong), None, "{wrong}");
+		}
+	}
+
+	#[test]
+	fn heroic_games_have_their_times_whatever_their_store() {
+		let directory = tempfile::tempdir().unwrap();
+		let config = serde_json::json!({ "config_dir": directory.path(), "command": ["heroic"] });
+		let reader = PlayDataReader::new(&[ApplicationScannerConfig::Heroic(
+			serde_json::from_value(config).unwrap(),
+		)]);
+		assert!(reader.read().is_empty());
+		let file = directory.path().join("store/timestamp.json");
+		std::fs::create_dir(file.parent().unwrap()).unwrap();
+		let text = r#"{"Fig":{"firstPlayed":"2024-01-01T00:00:00.000Z","lastPlayed":"2024-02-29T12:34:56.789Z","totalPlayed":61},
+			"amzn1":{"adg":{"product":{"a-b":{"lastPlayed":"2024-02-29T12:34:56.789Z","totalPlayed":7}}}},
+			"New":{"firstPlayed":"2024-01-01T00:00:00.000Z"},"Broken":{"lastPlayed":3,"totalPlayed":-5},"Odd":7}"#;
+		std::fs::write(&file, text).unwrap();
+		let records = reader.read();
+		let times = |identity: &str| {
+			let record = records.get(&record_key(identity))?;
+			Some((record.last_played, record.minutes))
+		};
+		assert_eq!(times("heroic:legendary/Fig"), Some((Some(1_709_210_096), Some(61))));
+		assert_eq!(
+			times("heroic:nile/amzn1.adg.product.a-b"),
+			Some((Some(1_709_210_096), Some(7)))
+		);
+		assert_eq!(times("heroic:gog/New"), None, "it is played for the first time");
+		assert_eq!(times("heroic:gog/Broken"), Some((None, Some(0))));
+		assert_eq!(times("heroic:gog/Odd"), None);
+		// Half written, and nothing that could be read to its end.
+		std::fs::write(&file, &text[..80]).unwrap();
+		assert!(reader.read().is_empty());
+		std::fs::remove_file(&file).unwrap();
+		std::os::unix::fs::symlink("/dev/zero", &file).unwrap();
+		assert!(reader.read().is_empty());
 	}
 
 	#[test]
