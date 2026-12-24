@@ -15,6 +15,7 @@
 //! works. A new node directly in `/dev` (for example a `hidraw` or `ttyACM` node of a device that is
 //! plugged in later) comes through the device task, with the same rules.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// The entries that bwrap's `--dev` makes itself, and the ones the sandbox makes in another way.
@@ -118,7 +119,7 @@ pub(super) fn is_hidden(name: &str, host_gamepads: bool) -> bool {
 pub(super) fn is_host_gamepad(sysfs_node: &Path) -> bool {
 	let device = sysfs_node.join("device");
 	let name = std::fs::read_to_string(device.join("name")).unwrap_or_default();
-	if name.starts_with("Pyroshine ") {
+	if name.starts_with("Moonshine ") {
 		return false;
 	}
 	let phys = std::fs::read_to_string(device.join("phys")).unwrap_or_default();
@@ -130,21 +131,22 @@ pub(super) fn is_host_gamepad(sysfs_node: &Path) -> bool {
 	has_gamepad_buttons(&device)
 }
 
-/// The computer's own controllers' input nodes, for `host_gamepads`.
-pub(super) fn host_gamepad_nodes() -> Vec<String> {
-	let Ok(entries) = std::fs::read_dir("/sys/class/input") else {
-		return Vec::new();
-	};
-	let mut nodes: Vec<String> = entries
-		.filter_map(Result::ok)
-		.filter_map(|entry| {
-			let name = entry.file_name().to_str()?.to_string();
-			((name.starts_with("event") || name.starts_with("js")) && is_host_gamepad(&entry.path()))
-				.then(|| format!("/dev/input/{name}"))
-		})
-		.collect();
-	nodes.sort();
-	nodes
+/// Whether a host input node (by its sysfs folder) is a controller that a program made through
+/// `/dev/uinput`, and not one of Pyroshine's pads. When the sandbox has the real `/dev/uinput`,
+/// this is how the controllers that Steam Input makes there come into it. Other virtual devices
+/// stay out: they can be the desktop's, such as a key remapper's keyboard.
+pub(super) fn is_virtual_gamepad(sysfs_node: &Path) -> bool {
+	sysfs_node.starts_with("/sys/devices/virtual/input") && is_host_gamepad(sysfs_node)
+}
+
+/// The nodes of the virtual controllers that exist now (see [`is_virtual_gamepad`]). They are
+/// other programs', such as the desktop's Steam.
+pub(super) fn virtual_gamepads() -> BTreeSet<String> {
+	let entries = std::fs::read_dir("/sys/class/input").into_iter().flatten().flatten();
+	entries
+		.filter(|entry| std::fs::canonicalize(entry.path()).is_ok_and(|path| is_virtual_gamepad(&path)))
+		.map(|entry| format!("/dev/input/{}", entry.file_name().to_string_lossy()))
+		.collect()
 }
 
 /// `HID_PHYS` of a HID device (its `uevent`).

@@ -12,10 +12,9 @@
 //! 4. `add <node>`: clone the node in K (`open_tree`), go back to the sandbox, create an empty
 //!    placeholder file, and attach the clone on it (`move_mount`). Repeat in each nested mount
 //!    namespace, such as pressure-vessel's: those copied the sandbox's mounts when they started, and
-//!    do not get new ones. Publish hidraw names after mounting in the shared `/dev`.
-//! 5. `remove <node>`: remove its public alias if present, unmount the device in the sandbox, and
-//!    delete the placeholder. Deleting a mount point also detaches it in the other namespaces
-//!    (Linux 3.18 and later).
+//!    do not get new ones.
+//! 5. `remove <node>`: unmount it in the sandbox, and delete the placeholder. Deleting a mount point
+//!    also detaches it in the other namespaces (Linux 3.18 and later).
 //!
 //! The commands come on a `SOCK_SEQPACKET` socket at fd 3, one per packet. Each gets the reply `ok`
 //! or `error <message>`. The device helper exits when the socket closes.
@@ -23,11 +22,10 @@
 //! This uses `open_tree` and `move_mount` (Linux 5.2). It must run single-threaded: `setns` into a
 //! user namespace refuses a process with more than one thread.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::Path;
 
 /// Where bwrap mounts the host's `/dev` in the sandbox. The device helper removes it before the
@@ -42,7 +40,6 @@ pub(super) const READY: &str = "ready";
 
 const NS_GET_USERNS: libc::c_ulong = 0xb701;
 const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x4;
-const PLACEHOLDER_MODE: libc::mode_t = 0o600;
 
 pub(super) fn run(args: &[String]) -> i32 {
 	// SAFETY: fd 3 is the socket Pyroshine passed; nothing else owns it.
@@ -51,7 +48,7 @@ pub(super) fn run(args: &[String]) -> i32 {
 		let _ = send(&socket, "error expected the PID of the sandbox's init");
 		return 1;
 	};
-	let mut helper = match DeviceHelper::enter(pid) {
+	let helper = match DeviceHelper::enter(pid) {
 		Ok(helper) => helper,
 		Err(e) => {
 			let _ = send(&socket, &format!("error {e}"));
@@ -146,8 +143,6 @@ struct DeviceHelper {
 	sandbox_ns: OwnedFd,
 	/// K: a private copy of the sandbox's mount namespace that still has [`HOSTDEV`].
 	shadow_ns: OwnedFd,
-	/// Devices whose public name is a symlink to a mounted sibling.
-	staged_hidraw: HashSet<String>,
 }
 
 impl DeviceHelper {
@@ -185,65 +180,48 @@ impl DeviceHelper {
 			host_proc,
 			sandbox_ns,
 			shadow_ns,
-			staged_hidraw: HashSet::new(),
 		})
 	}
 
-	fn add(&mut self, node: &str) -> Result<(), String> {
-		let public = cstring(node)?;
-		let staging = hidraw_mount_name(node);
-		let target = staging
-			.as_ref()
-			.map(|name| cstring(&format!("/dev/{name}")))
-			.transpose()?;
-		let shared_dev = if staging.is_some() {
-			Some(dev_identity().map_err(|e| format!("stat /dev: {e}"))?)
-		} else {
-			None
-		};
-		let target = target.as_ref().unwrap_or(&public);
-		let tree = self.clone_node(node)?;
-		let create_flags = if staging.is_some() { libc::O_EXCL } else { 0 };
-		attach(&tree, target, create_flags)?;
+	fn add(&self, node: &str) -> Result<(), String> {
+		mount_then_publish(node, |target| {
+			let tree = self.clone_node(node)?;
+			attach(&tree, target)?;
 
-		// Nested mount namespaces (pressure-vessel, Steam's runtime). Best effort: the node is in
-		// the sandbox now, so a failure here must not stop the other namespaces, or the remove.
-		for pid in self.nested_namespaces() {
-			if let Err(e) = self
-				.clone_node(node)
-				.and_then(|tree| self.attach_in(pid, &tree, target, &public, shared_dev))
-			{
-				eprintln!("moonshine sandbox-devices: add {node} in the namespace of {pid}: {e}");
-			}
-		}
-		if let Some(name) = staging {
-			// Wine can open and keep the placeholder as soon as it sees IN_CREATE. Give the
-			// mounted device its public name only after the mount is visible.
-			if let Err(error) = symlink(name, node) {
-				if let Err(cleanup) = remove_mount(target) {
-					return Err(format!("publish {node}: {error}; {cleanup}"));
+			// Nested mount namespaces (pressure-vessel, Steam's runtime). Best effort: the node is in
+			// the sandbox now, so a failure here must not stop the other namespaces, or the remove.
+			for pid in self.nested_namespaces() {
+				if let Err(e) = self
+					.clone_node(node)
+					.and_then(|tree| self.attach_in(pid, &tree, target, node))
+				{
+					eprintln!("moonshine sandbox-devices: add {node} in the namespace of {pid}: {e}");
 				}
-				return Err(format!("publish {node}: {error}"));
 			}
-			self.staged_hidraw.insert(node.to_string());
-		}
-		Ok(())
+			Ok(())
+		})
 	}
 
-	fn remove(&mut self, node: &str) -> Result<(), String> {
-		if let Some(name) = hidraw_mount_name(node)
-			&& self.staged_hidraw.contains(node)
-		{
-			match std::fs::remove_file(node) {
-				Ok(()) => (),
-				Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-				Err(error) => return Err(format!("unlink {node}: {error}")),
-			}
-			remove_mount(&cstring(&format!("/dev/{name}"))?)?;
-			self.staged_hidraw.remove(node);
-			Ok(())
-		} else {
-			remove_mount(&cstring(node)?)
+	fn remove(&self, node: &str) -> Result<(), String> {
+		// A node that bwrap mounted at the start has no link.
+		if !Path::new(node).is_symlink() {
+			return Self::detach(&cstring(node)?);
+		}
+		// The link first: a link that stays would keep a later node of this name out.
+		let unlinked = std::fs::remove_file(node).map_err(|e| format!("unlink {node}: {e}"));
+		let detached = Self::detach(&cstring(&hidden_path(node)?)?);
+		unlinked.and(detached)
+	}
+
+	fn detach(target: &CString) -> Result<(), String> {
+		// SAFETY: valid path.
+		let unmounted = check(unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) });
+		// SAFETY: valid path.
+		let unlinked = check(unsafe { libc::unlink(target.as_ptr()) });
+		match (unmounted, unlinked) {
+			(_, Ok(())) => Ok(()),
+			(Err(e), Err(_)) => Err(format!("remove {target:?}: {e}")),
+			(Ok(()), Err(e)) => Err(format!("delete {target:?}: {e}")),
 		}
 	}
 
@@ -278,14 +256,7 @@ impl DeviceHelper {
 	/// Attach a cloned node in another mount namespace. A process cannot return to a parent user
 	/// namespace, so a forked child enters the nested one. A namespace without `/dev/input` has a
 	/// `/dev` of its own (for example `bwrap --dev`), without the sandbox's pads: it is skipped.
-	fn attach_in(
-		&self,
-		pid: i32,
-		tree: &OwnedFd,
-		target: &CString,
-		public: &CString,
-		shared_dev: Option<(u64, u64)>,
-	) -> Result<(), String> {
+	fn attach_in(&self, pid: i32, tree: &OwnedFd, target: &CString, node: &str) -> Result<(), String> {
 		let ns = openat(&self.host_proc, &format!("{pid}/ns/mnt"), libc::O_RDONLY)
 			.map_err(|e| format!("open the namespace of {pid}: {e}"))?;
 		// SAFETY: the device helper is single-threaded, so the child can run normal code after fork.
@@ -297,15 +268,11 @@ impl DeviceHelper {
 			let code = match join(&ns) {
 				Err(_) => 1,
 				Ok(()) if !Path::new("/dev/input").is_dir() => 0,
-				Ok(()) => {
-					// A separate /dev cannot see the sandbox's public symlink.
-					let target = if shared_dev.is_some() && dev_identity().ok() != shared_dev {
-						public
-					} else {
-						target
-					};
-					i32::from(attach(tree, target, 0).is_err())
-				},
+				// With a shared directory the placeholder already exists,
+				// even if the runtime has a read-only bind. A private directory
+				// never sees the sandbox's symlink, so retain direct attachment there.
+				Ok(()) if rustix::fs::lstat(target.as_c_str()).is_ok() => i32::from(mount_node(tree, target).is_err()),
+				Ok(()) => i32::from(cstring(node).and_then(|path| attach(tree, &path)).is_err()),
 			};
 			// SAFETY: exit the child without running the parent's destructors.
 			unsafe { libc::_exit(code) };
@@ -323,6 +290,7 @@ impl DeviceHelper {
 	/// One process for each mount namespace in the sandbox, other than the sandbox's own.
 	fn nested_namespaces(&self) -> Vec<i32> {
 		let own = self.namespace_id(self.init_pid);
+		let mut children = self.children();
 		let mut seen = HashSet::new();
 		let mut pids = Vec::new();
 		let mut stack = vec![self.init_pid];
@@ -333,7 +301,7 @@ impl DeviceHelper {
 			{
 				pids.push(pid);
 			}
-			stack.extend(self.children(pid));
+			stack.extend(children.remove(&pid).unwrap_or_default());
 		}
 		pids
 	}
@@ -346,47 +314,62 @@ impl DeviceHelper {
 		(result == 0).then_some(stat.st_ino)
 	}
 
-	fn children(&self, pid: i32) -> Vec<i32> {
-		let mut children = Vec::new();
-		let Ok(tasks) = read_dir_at(&self.host_proc, &format!("{pid}/task")) else {
-			return children;
-		};
-		for task in tasks {
-			if let Ok(text) = read_at(&self.host_proc, &format!("{pid}/task/{task}/children")) {
-				children.extend(text.split_whitespace().filter_map(|c| c.parse::<i32>().ok()));
+	/// The children of each process, by the parent in its `<pid>/stat`. Not `<pid>/task/<tid>/children`:
+	/// kernels without `CONFIG_PROC_CHILDREN` (Unraid's, for one) do not have it.
+	fn children(&self) -> HashMap<i32, Vec<i32>> {
+		let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
+		for entry in read_dir_at(&self.host_proc, ".").unwrap_or_default() {
+			if let Ok(pid) = entry.parse::<i32>()
+				&& let Ok(stat) = read_at(&self.host_proc, &format!("{pid}/stat"))
+				&& let Some(parent) = parent_of(&stat)
+			{
+				children.entry(parent).or_default().push(pid);
 			}
 		}
 		children
 	}
 }
 
-fn hidraw_mount_name(node: &str) -> Option<String> {
-	let number = node.strip_prefix("/dev/hidraw")?;
-	(!number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
-		.then(|| format!(".moonshine-hidraw{number}"))
+/// Where a node is mounted: a hidden name in the same directory, which the node's own name links to.
+fn hidden_path(node: &str) -> Result<String, String> {
+	let (directory, name) = node.rsplit_once('/').ok_or_else(|| format!("{node:?} is no path"))?;
+	Ok(format!("{directory}/.moonshine-{name}"))
 }
 
-fn dev_identity() -> io::Result<(u64, u64)> {
-	let metadata = std::fs::metadata("/dev")?;
-	Ok((metadata.dev(), metadata.ino()))
+/// Wine opens a node as soon as its name appears. So publish the name, a relative link, only after
+/// the device is mounted in the sandbox and the nested namespaces.
+fn mount_then_publish(node: &str, mount: impl FnOnce(&CString) -> Result<(), String>) -> Result<(), String> {
+	let hidden = hidden_path(node)?;
+	let target = cstring(&hidden)?;
+	mount(&target)?;
+	let name = Path::new(&hidden).file_name().ok_or("missing device name")?;
+	if let Err(e) = std::os::unix::fs::symlink(name, node) {
+		let _ = DeviceHelper::detach(&target);
+		return Err(format!("publish {node}: {e}"));
+	}
+	Ok(())
 }
 
-/// The first hidraw attachment creates its staging file exclusively. Nested namespaces
-/// usually see the same staging file on the shared tmpfs.
-fn attach(tree: &OwnedFd, target: &CString, create_flags: libc::c_int) -> Result<(), String> {
-	// SAFETY: valid path and mode.
+/// Create the placeholder file and attach the cloned node on it, in the current namespace.
+fn attach(tree: &OwnedFd, target: &CString) -> Result<(), String> {
+	// SAFETY: valid path. O_EXCL is not used: in a nested namespace the placeholder already exists
+	// (it is on the same tmpfs).
 	let file = unsafe {
 		libc::open(
 			target.as_ptr(),
-			libc::O_CREAT | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | create_flags,
-			PLACEHOLDER_MODE,
+			libc::O_CREAT | libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+			0o600,
 		)
 	};
 	if file < 0 {
 		return Err(format!("create {target:?}: {}", io::Error::last_os_error()));
 	}
-	// SAFETY: open returned a new descriptor.
-	let _placeholder = unsafe { OwnedFd::from_raw_fd(file) };
+	// SAFETY: a valid fd.
+	unsafe { libc::close(file) };
+	mount_node(tree, target)
+}
+
+fn mount_node(tree: &OwnedFd, target: &CString) -> Result<(), String> {
 	// SAFETY: valid fds and paths.
 	let result = unsafe {
 		libc::syscall(
@@ -399,26 +382,9 @@ fn attach(tree: &OwnedFd, target: &CString, create_flags: libc::c_int) -> Result
 		)
 	};
 	if result < 0 {
-		let error = io::Error::last_os_error();
-		if create_flags & libc::O_EXCL != 0 {
-			// SAFETY: the exclusive create added this path and move_mount failed.
-			unsafe { libc::unlink(target.as_ptr()) };
-		}
-		return Err(format!("mount {target:?}: {error}"));
+		return Err(format!("mount {target:?}: {}", io::Error::last_os_error()));
 	}
 	Ok(())
-}
-
-fn remove_mount(target: &CString) -> Result<(), String> {
-	// SAFETY: valid path.
-	let unmounted = check(unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) });
-	// SAFETY: valid path.
-	let unlinked = check(unsafe { libc::unlink(target.as_ptr()) });
-	match (unmounted, unlinked) {
-		(_, Ok(())) => Ok(()),
-		(Err(e), Err(_)) => Err(format!("remove {target:?}: {e}")),
-		(Ok(()), Err(e)) => Err(format!("delete {target:?}: {e}")),
-	}
 }
 
 /// Join the user namespace that owns a mount namespace, then the mount namespace.
@@ -468,12 +434,20 @@ fn openat(dir: &OwnedFd, path: &str, flags: libc::c_int) -> io::Result<OwnedFd> 
 	Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// The parent pid in the text of `/proc/<pid>/stat`. The command name (field 2) is in parentheses
+/// and can hold spaces and `)`, so the fields are counted from its last `)`: state, then ppid.
+fn parent_of(stat: &str) -> Option<i32> {
+	let rest = &stat[stat.rfind(')')? + 1..];
+	rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Read a file relative to an fd. Not UTF-8 is fine: the kernel can cut a process's name in the
+/// middle of a character.
 fn read_at(dir: &OwnedFd, path: &str) -> io::Result<String> {
-	let fd = openat(dir, path, libc::O_RDONLY)?;
-	let mut file = std::fs::File::from(fd);
-	let mut text = String::new();
-	io::Read::read_to_string(&mut file, &mut text)?;
-	Ok(text)
+	let mut file = std::fs::File::from(openat(dir, path, libc::O_RDONLY)?);
+	let mut bytes = Vec::new();
+	io::Read::read_to_end(&mut file, &mut bytes)?;
+	Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// List a directory relative to an fd. Paths such as `/proc/self/fd/N` do not work here: after
@@ -511,13 +485,39 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn stages_only_hidraw_nodes_and_keeps_staging_names_private() {
-		let name = hidraw_mount_name("/dev/hidraw12").unwrap();
-		assert_eq!(name, ".moonshine-hidraw12");
-		assert!(!is_allowed_node(&format!("/dev/{name}")));
-		assert_eq!(hidraw_mount_name("/dev/hidraw"), None);
-		assert_eq!(hidraw_mount_name("/dev/hidraw1.backup"), None);
-		assert_eq!(hidraw_mount_name("/dev/input/event12"), None);
+	fn a_name_appears_after_the_mounts_and_can_be_reused() {
+		let hidden = hidden_path("/dev/input/event16").unwrap();
+		assert_eq!(hidden, "/dev/input/.moonshine-event16");
+		assert!(!is_allowed_node(&hidden));
+		assert!(!is_allowed_node(&hidden_path("/dev/hidraw3").unwrap()));
+
+		let tmp = tempfile::tempdir().unwrap();
+		let node = tmp.path().join("event16");
+		let path = node.to_str().unwrap();
+		let mounted = hidden_path(path).unwrap();
+		assert!(mount_then_publish(path, |_| Err("mount failed".into())).is_err());
+		assert!(!node.is_symlink());
+		for data in ["a", "b"] {
+			mount_then_publish(path, |target| {
+				assert_eq!(target.to_bytes(), mounted.as_bytes());
+				std::fs::write(&mounted, data).unwrap();
+				assert!(!node.is_symlink());
+				Ok(())
+			})
+			.unwrap();
+			assert_eq!(std::fs::read_link(&node).unwrap(), Path::new(".moonshine-event16"));
+			assert_eq!(std::fs::read_to_string(&node).unwrap(), data);
+			std::fs::remove_file(&node).unwrap();
+			std::fs::remove_file(&mounted).unwrap();
+		}
+	}
+
+	#[test]
+	fn parent_of_stat() {
+		assert_eq!(parent_of("353 (steam) S 313 353 1 0 -1"), Some(313));
+		// A command name with spaces and parentheses.
+		assert_eq!(parent_of("42 (a b) (c)) R 7 42 1 0"), Some(7));
+		assert_eq!(parent_of("garbage"), None);
 	}
 
 	#[test]
