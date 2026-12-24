@@ -136,7 +136,7 @@ pub struct SessionContext {
 	/// Encryption keys for encoding traffic.
 	pub keys: SessionKeys,
 
-	/// Audio channel count (2, 6, or 8).
+	/// Audio channel count (2, 6, 8 or 12).
 	pub audio_channels: AudioChannels,
 
 	/// Audio channel mask.

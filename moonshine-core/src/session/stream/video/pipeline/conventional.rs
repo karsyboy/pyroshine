@@ -225,7 +225,7 @@ impl<'a> ConventionalEpoch<'a> {
 		let credits = Arc::new(FrameCredits::new(conventional_credit_limit()));
 		let fec = config.fec(ctx);
 		let initial_parity = fec.controller(false).percentage();
-		let mut budget = EncoderBudget::new(fec.mode, initial_parity, ctx.bitrate as u64);
+		let mut budget = EncoderBudget::new(fec.mode, initial_parity, ctx.bitrate as u64, io.audio_repeats.clone());
 		// Before the consumer takes them over.
 		let skipped = pipeline.handover.frames();
 		let (consumer_tx, consumer_rx) = mpsc::channel(MAX_FRAMES_IN_FLIGHT + 2);
@@ -426,7 +426,7 @@ impl<'a> ConventionalEpoch<'a> {
 				bitrate_bps = budget.cap(),
 				parity_percentage = budget.percent(),
 				video_bitrate_bps = applied,
-				"Video budget leaves room for automatic FEC"
+				"Video budget leaves room for automatic FEC and repeated audio"
 			),
 			Err(error) => tracing::warn!(%error, "Cannot fit automatic FEC inside the video bitrate"),
 		}

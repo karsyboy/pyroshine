@@ -537,6 +537,7 @@ impl LaunchedSession {
 
 		// Start audio stream — gated, returns AudioStartHandle.
 		let audio_trigger = audio
+			.with_repeats(video_handle.audio_repeats().clone())
 			.start(audio_ctx.clone(), keys_rx, generation, authorization_rx.clone())
 			.map_err(|error| start_failure(Worker::Audio, &error))?;
 

@@ -326,10 +326,12 @@ opus_complexity = 6
 | Stereo | 96 kbit/s | 256 kbit/s | 512 kbit/s |
 | 5.1 | 256 kbit/s | 512 kbit/s | 768 kbit/s |
 | 7.1 | 450 kbit/s | 768 kbit/s | 1024 kbit/s |
+| 7.1.4 | 600 kbit/s | 850 kbit/s | 1056 kbit/s |
 
 Every Moonlight-compatible client decodes these bitrates; only the bitrate
 changes, not the stream layout. A client that requests GameStream high-quality
-surround (Moonlight does at 15 Mbit/s and above) gets its fixed 1536 kbit/s 5.1 or 2048 kbit/s 7.1 layout instead.
+surround (Moonlight does at 15 Mbit/s and above) gets its fixed 1536 kbit/s 5.1, 2048 kbit/s 7.1 or 2112 kbit/s 7.1.4 layout instead. A client that
+asks for lossless sound (**Audio passthrough** in Nightjar) gets PCM instead of Opus.
 
 Channel count, resolution, FPS, bitrate, and video codec are negotiated with the
 client; they are not additional `config.toml` settings. Audio supports 5/10 ms
@@ -568,7 +570,7 @@ launch. These are runtime environment variables, not TOML fields:
 | `MOONSHINE_CLIENT_HDR` | `true` or `false`: the client's original HDR request, even if capture cannot support it. |
 | `MOONSHINE_CLIENT_GCMAP` | Requested gamepad mask as a signed decimal 32-bit integer (`0` if absent). |
 | `MOONSHINE_CLIENT_HOST_AUDIO`, `MOONSHINE_CLIENT_ENABLE_SOPS` | `true` or `false` (default): client requests for host audio and game-settings optimization, not capabilities or enabled functionality. |
-| `MOONSHINE_CLIENT_AUDIO_CONFIGURATION` | `2.0`, `5.1` or `7.1`. |
+| `MOONSHINE_CLIENT_AUDIO_CONFIGURATION` | `2.0`, `5.1`, `7.1` or `7.1.4`. |
 | `MOONSHINE_CLIENT_AUDIO_SURROUND_PARAMS` | The client's `surroundParams` digits (such as `21101`), empty if absent or not in that form. |
 | `MOONSHINE_CLIENT_AUDIO_CHANNELS`, `MOONSHINE_CLIENT_AUDIO_CHANNEL_MASK` | Requested channel count and channel mask, in decimal. |
 | `MOONSHINE_CLIENT_VRR` | `true` or `false`: the client's original VRR request. |

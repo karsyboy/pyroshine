@@ -7,6 +7,7 @@ pub(super) enum DynPlaybackBuffer {
 	Stereo(Box<PlaybackBuffer<[f32; 2]>>),
 	Surround51(Box<PlaybackBuffer<[f32; 6]>>),
 	Surround71(Box<PlaybackBuffer<[f32; 8]>>),
+	Surround714(Box<PlaybackBuffer<[f32; 12]>>),
 }
 
 impl DynPlaybackBuffer {
@@ -19,6 +20,7 @@ impl DynPlaybackBuffer {
 		Ok(match output_spec.channels {
 			6 => Self::Surround51(Box::new(PlaybackBuffer::new(sample_spec, channel_map, output_spec)?)),
 			8 => Self::Surround71(Box::new(PlaybackBuffer::new(sample_spec, channel_map, output_spec)?)),
+			12 => Self::Surround714(Box::new(PlaybackBuffer::new(sample_spec, channel_map, output_spec)?)),
 			_ => Self::Stereo(Box::new(PlaybackBuffer::new(sample_spec, channel_map, output_spec)?)),
 		})
 	}
@@ -28,6 +30,7 @@ impl DynPlaybackBuffer {
 			Self::Stereo(b) => (b.buffer().sample_spec, b.buffer().channel_map),
 			Self::Surround51(b) => (b.buffer().sample_spec, b.buffer().channel_map),
 			Self::Surround71(b) => (b.buffer().sample_spec, b.buffer().channel_map),
+			Self::Surround714(b) => (b.buffer().sample_spec, b.buffer().channel_map),
 		};
 		// Only the channel layout changes; the rates were accepted with the stream.
 		match Self::new(sample_spec, channel_map, output_spec) {
@@ -44,6 +47,7 @@ impl DynPlaybackBuffer {
 			Self::Stereo(b) => b.len_bytes(),
 			Self::Surround51(b) => b.len_bytes(),
 			Self::Surround71(b) => b.len_bytes(),
+			Self::Surround714(b) => b.len_bytes(),
 		}
 	}
 
@@ -53,6 +57,7 @@ impl DynPlaybackBuffer {
 			Self::Stereo(b) => b.is_empty(),
 			Self::Surround51(b) => b.is_empty(),
 			Self::Surround71(b) => b.is_empty(),
+			Self::Surround714(b) => b.is_empty(),
 		}
 	}
 
@@ -61,6 +66,7 @@ impl DynPlaybackBuffer {
 			Self::Stereo(b) => b.write(payload),
 			Self::Surround51(b) => b.write(payload),
 			Self::Surround71(b) => b.write(payload),
+			Self::Surround714(b) => b.write(payload),
 		}
 	}
 
@@ -69,6 +75,7 @@ impl DynPlaybackBuffer {
 			Self::Stereo(b) => b.clear(),
 			Self::Surround51(b) => b.clear(),
 			Self::Surround71(b) => b.clear(),
+			Self::Surround714(b) => b.clear(),
 		}
 	}
 
@@ -77,6 +84,7 @@ impl DynPlaybackBuffer {
 			Self::Stereo(b) => b.buffer().sample_spec,
 			Self::Surround51(b) => b.buffer().sample_spec,
 			Self::Surround71(b) => b.buffer().sample_spec,
+			Self::Surround714(b) => b.buffer().sample_spec,
 		}
 	}
 
@@ -89,6 +97,7 @@ impl DynPlaybackBuffer {
 			Self::Stereo(b) => b.drain_and_mix(num_frames, output, vol, tail),
 			Self::Surround51(b) => b.drain_and_mix(num_frames, output, vol, tail),
 			Self::Surround71(b) => b.drain_and_mix(num_frames, output, vol, tail),
+			Self::Surround714(b) => b.drain_and_mix(num_frames, output, vol, tail),
 		}
 	}
 
@@ -98,6 +107,7 @@ impl DynPlaybackBuffer {
 			Self::Stereo(b) => b.available_frames(),
 			Self::Surround51(b) => b.available_frames(),
 			Self::Surround71(b) => b.available_frames(),
+			Self::Surround714(b) => b.available_frames(),
 		}
 	}
 }
@@ -113,7 +123,7 @@ mod epoch_tests {
 			sample_rate: 48_000,
 		};
 		let mut buffer = DynPlaybackBuffer::new(spec, pulse::ChannelMap::stereo(), spec).unwrap();
-		for channels in [6, 8, 2] {
+		for channels in [6, 8, 12, 2] {
 			buffer.write(&0.8f32.to_le_bytes().repeat(20));
 			buffer.reconfigure_output(pulse::SampleSpec { channels, ..spec });
 			assert!(buffer.is_empty());

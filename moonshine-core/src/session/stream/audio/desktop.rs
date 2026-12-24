@@ -180,7 +180,7 @@ impl DesktopAudioThread {
 			&& (request.channels != config.channels || request.packet_duration_ms != config.packet_duration_ms)
 		{
 			config.channels = match request.channels {
-				6 | 8 => request.channels,
+				6 | 8 | 12 => request.channels,
 				_ => 2,
 			};
 			config.packet_duration_ms = request.packet_duration_ms;

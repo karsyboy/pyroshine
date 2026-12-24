@@ -309,7 +309,12 @@ impl<'a> PyroWaveEpoch<'a> {
 		let mut fec = config.fec(ctx).controller(true);
 		fec.limit_max(link_fec_ceiling(config, ctx, ctx.bitrate));
 		let link_bitrate = config.pyrowave_link_bitrate(ctx);
-		let parity = EncoderBudget::new(config.fec_mode, fec.percentage(), ctx.bitrate as u64);
+		let parity = EncoderBudget::new(
+			config.fec_mode,
+			fec.percentage(),
+			ctx.bitrate as u64,
+			io.audio_repeats.clone(),
+		);
 		tracing::info!(
 			codec = "PyroWave",
 			dialect = ?ctx.pyrowave_dialect,
@@ -595,7 +600,7 @@ impl<'a> PyroWaveEpoch<'a> {
 				bitrate_bps = self.parity.cap(),
 				parity_percentage = self.parity.percent(),
 				video_bitrate_bps = applied,
-				"Video budget leaves room for automatic FEC"
+				"Video budget leaves room for automatic FEC and repeated audio"
 			),
 			Err(error) => tracing::warn!(%error, "Cannot fit automatic FEC inside the video bitrate"),
 		}

@@ -581,9 +581,16 @@ function AudioCard({ session }: { session: SessionDetails }) {
           <Facts
             rows={[
               ["Channels", `${channels(audio.channels)} · mask 0x${audio.channel_mask.toString(16)}`],
-              ["Quality", audioQuality(audio)],
-              ["Opus bitrate", bitrate(audio.opus_bitrate_bps)],
-              ["Opus layout", opusLayout(audio)],
+              ...(audio.codec === "pcm"
+                ? ([
+                    ["Quality", "Lossless (PCM)"],
+                    ["Bitrate", bitrate(audio.opus_bitrate_bps)],
+                  ] as [string, string][])
+                : ([
+                    ["Quality", audioQuality(audio)],
+                    ["Opus bitrate", bitrate(audio.opus_bitrate_bps)],
+                    ["Opus layout", opusLayout(audio)],
+                  ] as [string, string][])),
               ["Sample rate", audio.sample_rate_hz ? `${audio.sample_rate_hz / 1000} kHz` : "—"],
               ["Packet duration", `${audio.packet_duration_ms} ms`],
               ["Encryption", audio.encrypted ? "AES-128-CBC" : "Off"],

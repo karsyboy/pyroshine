@@ -7,7 +7,7 @@ use crate::session::capture::{CaptureBackend, CaptureDetails};
 use crate::session::manager::SessionView;
 use crate::session::status::{self, ClientPresence, ManagerStatus};
 use crate::session::steam_game::{SteamGame, SteamGameState};
-use crate::session::stream::audio::{AudioQuality, AudioStreamContext};
+use crate::session::stream::audio::{AudioCodec, AudioQuality, AudioStreamContext};
 use crate::session::stream::video::EncoderPreference;
 use crate::session::stream::video::EncoderTable;
 use crate::session::stream::video::{
@@ -359,8 +359,8 @@ fn audio_details(audio: AudioStreamContext) -> AudioDetails {
 		channels: audio.audio_config.channels as u8,
 		channel_mask: audio.audio_config.channel_mask,
 		high_quality: audio.audio_config.high_quality,
-		opus_bitrate_bps: audio.opus_bitrate(),
-		packet_duration_ms: audio.packet_duration_ms,
+		opus_bitrate_bps: audio.encoded_bitrate(),
+		packet_duration_ms: (audio.packet_us() + 500) / 1000,
 		encrypted: audio.encrypt_audio,
 		quality: Some(
 			match audio.audio_config.quality {
@@ -373,6 +373,13 @@ fn audio_details(audio: AudioStreamContext) -> AudioDetails {
 		opus_streams: audio.audio_config.stream_config.streams,
 		opus_coupled_streams: audio.audio_config.stream_config.coupled_streams,
 		sample_rate_hz: audio.sample_rate_hz(),
+		codec: Some(
+			match audio.codec {
+				AudioCodec::Opus => "opus",
+				AudioCodec::Pcm(_) => "pcm",
+			}
+			.into(),
+		),
 	}
 }
 
@@ -393,6 +400,7 @@ mod audio_details_tests {
 			encrypt_audio: true,
 			listening: Default::default(),
 			sound_on_pc: false,
+			..Default::default()
 		});
 		assert_eq!(stereo.quality.as_deref(), Some("maximum"));
 		assert!(!stereo.high_quality);
@@ -409,11 +417,24 @@ mod audio_details_tests {
 			encrypt_audio: false,
 			listening: Default::default(),
 			sound_on_pc: false,
+			..Default::default()
 		});
 		assert_eq!(surround.quality.as_deref(), Some("standard"));
 		assert!(surround.high_quality);
 		assert_eq!(surround.opus_bitrate_bps, 1_088_000);
 		assert_eq!((surround.opus_streams, surround.opus_coupled_streams), (8, 0));
+		assert_eq!(surround.codec.as_deref(), Some("opus"));
+
+		let lossless = audio_details(AudioStreamContext {
+			packet_duration_ms: 5,
+			codec: AudioCodec::Pcm(crate::session::stream::audio::pcm::PcmFraming::Frames),
+			..Default::default()
+		});
+		assert_eq!(
+			(lossless.codec.as_deref(), lossless.opus_bitrate_bps),
+			(Some("pcm"), 1_536_000)
+		);
+		assert_eq!(lossless.packet_duration_ms, 6, "300 samples, rounded");
 	}
 }
 

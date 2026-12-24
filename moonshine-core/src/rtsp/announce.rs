@@ -7,8 +7,10 @@ use crate::session::authorization::{ML_FF_SESSION_ID_V1, StreamAuthorization};
 use crate::session::failure::{Problem, SEE_SERVICE_LOG};
 use crate::session::negotiation;
 use crate::session::stream::audio::AudioChannels;
+use crate::session::stream::audio::AudioCodec;
 use crate::session::stream::audio::AudioConfig;
 use crate::session::stream::audio::AudioStreamContext;
+use crate::session::stream::audio::pcm;
 use crate::session::stream::encryption::EncryptionMode;
 use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
@@ -461,13 +463,28 @@ impl RtspServer {
 		let quality_flag: u8 = get_optional_sdp_attribute(sdp, "x-nv-audio.surround.AudioQuality").unwrap_or(1);
 		let requested_layout = self.session_manager.requested_audio_layout().await;
 		let (channels, channel_mask) = negotiated_audio_layout(sdp, requested_layout)
-			.map_err(|reason| Refusal::audio(&reason, "Choose stereo, 5.1 or 7.1 audio in the client."))?;
+			.map_err(|reason| Refusal::audio(&reason, "Choose stereo, 5.1, 7.1 or 7.1.4 audio in the client."))?;
 		// DESCRIBE advertised the same layout, from the same launch or resume.
 		let surround_params = self.session_manager.requested_surround_params().await;
 		let mut audio_config = AudioConfig::from_channels(channels, channel_mask, quality_flag != 0)
 			.with_surround_params(surround_params)
 			.with_quality(self.audio_config.quality);
 		audio_config.opus_complexity = self.audio_config.opus_complexity;
+		// The client does not wait for an answer to its choice, and would misread
+		// any other sound.
+		let attribute = |name| get_optional_sdp_attribute::<String>(sdp, name);
+		let choice = pcm::negotiate(
+			attribute(pcm::CODEC_ATTRIBUTE).as_deref(),
+			attribute(pcm::PCM_FORMAT_ATTRIBUTE).as_deref(),
+			attribute(pcm::REDUNDANCY_ATTRIBUTE).as_deref(),
+		)
+		.map_err(|reason| Refusal::audio(&reason, "Turn off PCM audio in the client, or update it."))?;
+		// PCM packets have sizes of their own, and the longer Opus packets would
+		// only add delay and bursts.
+		let packet_duration_ms = match choice.codec {
+			AudioCodec::Opus => packet_duration_ms,
+			AudioCodec::Pcm(_) => pcm::CAPTURE_MS,
+		};
 		tracing::info!(
 			channels = %audio_config.channels,
 			channel_mask = format_args!("{:#x}", audio_config.channel_mask),
@@ -475,6 +492,8 @@ impl RtspServer {
 			quality = ?audio_config.quality,
 			opus_complexity = audio_config.opus_complexity,
 			bitrate = audio_config.stream_config.bitrate,
+			codec = %choice.codec,
+			repeats = choice.redundancy,
 			packet_duration_ms,
 			"Selected audio mode"
 		);
@@ -489,6 +508,8 @@ impl RtspServer {
 				.or(crate::clients::settings::listening(&options.settings))
 				.unwrap_or(self.audio_config.listening()),
 			sound_on_pc: options.sound_on_pc,
+			codec: choice.codec,
+			redundancy: choice.redundancy,
 		})
 	}
 
@@ -505,7 +526,7 @@ impl RtspServer {
 		video.bitrate = video_bitrate_within(
 			requested,
 			self.video_config.fec(video).reserved(),
-			audio.audio_config.stream_config.bitrate as usize,
+			audio.reserved_bitrate() as usize,
 		);
 		tracing::info!(
 			"Encoding video at {} kb/s to keep the stream, with FEC, audio and packet overhead, within the client's {} kb/s.",
