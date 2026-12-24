@@ -8,6 +8,7 @@ use super::encoder;
 use super::listening::Listening;
 use super::pcm::{AudioCodec, PcmFraming};
 use super::redundancy::{self, Repeater, Repeats};
+use crate::session::stream::cipher::TAG_LEN;
 
 /// Configuration for the audio stream.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -450,22 +451,28 @@ impl AudioStreamContext {
 	pub(crate) fn reserved_bitrate(&self) -> u32 {
 		match self.codec {
 			AudioCodec::Opus => self.audio_config.stream_config.bitrate,
-			AudioCodec::Pcm(_) => u32::try_from(self.wire_bitrate() * 3 / 2).unwrap_or(u32::MAX),
+			// Padding and tag are the same size here: PCM payloads are whole AES blocks.
+			AudioCodec::Pcm(_) => u32::try_from(self.wire_bitrate(false) * 3 / 2).unwrap_or(u32::MAX),
 		}
 	}
 
-	/// What sending each data packet once takes.
-	fn wire_bitrate(&self) -> u64 {
+	/// What sending each data packet once takes. `authenticated`: encrypted packets carry a tag.
+	fn wire_bitrate(&self, authenticated: bool) -> u64 {
 		let payload = match self.codec {
 			AudioCodec::Opus => self.opus_bitrate() as usize * self.packet_duration_ms as usize / 8000,
 			AudioCodec::Pcm(framing) => framing.payload_bytes(self.audio_config.channels),
 		};
-		redundancy::wire_bitrate(payload, self.packet_us(), self.encrypt_audio)
+		let payload = match (self.encrypt_audio, authenticated) {
+			(false, _) => payload,
+			(true, false) => (payload / 16 + 1) * 16,
+			(true, true) => payload + TAG_LEN,
+		};
+		redundancy::wire_bitrate(payload, self.packet_us())
 	}
 
 	/// The sender's memory for repeats, for a client that takes them.
-	pub(super) fn repeater(&self, repeats: &Repeats) -> Option<Repeater> {
-		repeats.begin_epoch(self.redundancy.then(|| self.wire_bitrate()));
+	pub(super) fn repeater(&self, repeats: &Repeats, authenticated: bool) -> Option<Repeater> {
+		repeats.begin_epoch(self.redundancy.then(|| self.wire_bitrate(authenticated)));
 		self.redundancy.then(|| Repeater::new(self.packet_us()))
 	}
 
@@ -559,5 +566,33 @@ mod tests {
 		assert_eq!(stereo.stream_config, OPUS_HIGH_STEREO);
 		let normal = AudioConfig::from_channels(AudioChannels::Surround51, 0x3f, false).with_surround_params(None);
 		assert_eq!(normal.stream_config, OPUS_SURROUND51);
+	}
+
+	/// What a packet's protection adds counts for the repeats: AES-CBC pads to whole blocks, and an
+	/// authenticated packet has a tag. For PCM both are 16 bytes.
+	#[test]
+	fn encryption_counts_for_the_bitrate_on_the_wire() {
+		let mut context = AudioStreamContext {
+			packet_duration_ms: 5,
+			..Default::default()
+		};
+		context.audio_config.stream_config.bitrate = 96_000;
+		// 60 bytes and 12 of header, 200 times a second.
+		assert_eq!(context.wire_bitrate(true), 72 * 8 * 200);
+		context.encrypt_audio = true;
+		assert_eq!(context.wire_bitrate(false), 76 * 8 * 200);
+		assert_eq!(context.wire_bitrate(true), 88 * 8 * 200);
+		for channels in [
+			AudioChannels::Stereo,
+			AudioChannels::Surround51,
+			AudioChannels::Surround71,
+			AudioChannels::Surround714,
+		] {
+			for framing in [PcmFraming::Milliseconds, PcmFraming::Frames] {
+				context.codec = AudioCodec::Pcm(framing);
+				context.audio_config.channels = channels;
+				assert_eq!(context.wire_bitrate(true), context.wire_bitrate(false));
+			}
+		}
 	}
 }

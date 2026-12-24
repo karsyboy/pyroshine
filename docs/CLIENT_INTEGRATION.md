@@ -75,6 +75,42 @@ that was lost still raises it at once, as described in
 [FEC policy](PYROWAVE.md#fec-policy). Nightjar sends the reports to every host that lists the
 message; without `auto` they change nothing.
 
+## Session cipher
+
+`<SessionCiphers>` in `/serverinfo` and `a=x-rl-cipher` in DESCRIBE are a mask of the ciphers the host
+takes: 1 AES-128-GCM, 2 ChaCha20-Poly1305, 4 authenticated audio. A client picks a cipher with `x-rl-cipher.choice` in ANNOUNCE. With 0,
+1 or without the attribute the stream uses AES-128-GCM, as for every other client.
+
+ChaCha20-Poly1305 is faster on devices whose processor has no AES instructions, and slower everywhere else.
+Nightjar asks for it by itself on such devices. It applies to the control stream, and to video where the
+[encryption policy](CONFIGURATION.md#stream) has it encrypted: the choice never turns encryption on or off.
+Packets keep their layout and nonces. The key is HKDF-SHA256 of the launch key, with `rikeyid` (32 bits,
+big-endian) as the salt and `rubylight chacha20-poly1305 v1` as the info.
+
+A value that is not offered gets status 400. The choice is made once for a launch or resume: a second ANNOUNCE
+with another one gets 400, too.
+
+### Authenticated audio
+
+With `x-rl-audio.aead:1` in ANNOUNCE, audio packets (when audio is encrypted) and microphone packets are sealed
+with the cipher of the stream instead of Moonlight's AES-128-CBC, which does not notice a changed packet.
+Released Nightjar (since 7.4) asks for it by itself from every host that offers it.
+
+| | Audio | Microphone |
+| --- | --- | --- |
+| Header, authenticated | The RTP header; its SSRC (big-endian) is the round | The 12 bytes of the plain format with flags 1, then the round (little-endian) |
+| After it | The encrypted payload and a 16-byte tag | The same |
+| Key: HKDF-Expand-SHA256 of the launch key, filled up with zeros to 32 bytes | Info `rl-audio-aead-v1` and `rikeyid` | Info `rl-mic-aead-v1` and `rikeyid` |
+
+The nonce is `rikeyid` and the packet's 64-bit counter: the sequence number, and above it the round, which grows
+each time the sequence number starts again. `rikeyid` and the counter are big-endian. The host takes each audio
+round from the launch key's own counter (`session/keys.rs`), so no nonce comes twice when a client reconnects
+with the same key: a stream may begin at any round. The parity packets protect the sealed packets, and name the
+round of their block as the SSRC in their FEC header.
+
+A microphone packet counts only if its counter is above every one before it under that key, so a copy or a
+late packet is dropped. A client that reconnects with the same key has to go on counting, or use a new key.
+
 ## Network test
 
 `GET /pyrowave-udp-probe` over paired HTTPS lets a client test the way to it with UDP packets, as
@@ -473,6 +509,7 @@ them as follows:
 | `<LaunchCurtainVersion>1` in `/serverinfo`, `a=x-rl-control:0x5548` in the DESCRIBE of a launch or resume that sent `rlLaunchCurtain=1` (both only with `[stream].launch_curtain`) | Nightjar [covers the stream](#launch-curtain) until the game's window is in front |
 | `<KeyboardLayoutVersion>1` in `/serverinfo`, `a=x-rl-control:0x553e` in DESCRIBE (Game Mode; both only with `[compositor.keyboard].layout = "client"`) | Nightjar tells the [layout of its keyboard](#keyboard-layout) |
 | `<AudioCodecs>3` and `<AudioHiResPcmVersion>1` in `/serverinfo`, `a=x-rl-audio.*` in DESCRIBE | [Lossless sound](#lossless-sound) and [repeated packets](#repeated-audio-packets) for a client that asks for them |
+| `<SessionCiphers>` in `/serverinfo`, `a=x-rl-cipher` in DESCRIBE | [ChaCha20-Poly1305](#session-cipher) instead of AES-128-GCM, and [authenticated audio and microphone packets](#authenticated-audio), for a client that asks for them |
 | `<PenBarrelRollVersion>1` in `/serverinfo`, `a=x-ss-general.penBarrelRoll:1` in DESCRIBE (Game Mode) | Pen packets may carry the pen's rotation about its own axis (input packet `0x5500000B`) |
 | `<HostPlatform>linux` in `/serverinfo` | Nightjar names keys as Linux does and offers its Linux shortcuts |
 | `<ControllerPreparation>1` in `/serverinfo` | Nightjar lists its controllers in a launch (`rlControllers`), whose pads are [made before the application starts](#controllers-at-the-launch) |
@@ -850,6 +887,13 @@ cargo test -p moonshine-core --lib -- app_scanner::catalog webserver steam_insta
   `control::tests::enet::a_dismissed_client_leaves_the_session_running`.
 - Controllers: `input::tests::ownership_tests::pads_made_at_the_launch_are_taken_by_their_controllers`
   and `the_clients_pad_comes_before_the_hosts`.
+- Session cipher: `stream::cipher::tests` (keys as Nightjar derives them),
+  `rtsp::tests::negotiation_domains::only_offered_ciphers_are_negotiated`,
+  `packetizer::tests::a_running_epoch_follows_the_clients_cipher`,
+  `control::tests::control_cipher_follows_the_clients_choice`,
+  `audio::encoder::tests::no_counter_is_used_twice_under_a_key`,
+  `audio::encoder::tests::authenticated_packets_fit_and_can_be_repeated_and_repaired` and
+  `audio::microphone::tests::authenticated_packets_play_once`.
 - Keyboard layout: `control::keyboard_layout::tests`,
   `compositor::keyboard::keyboard_tests::the_keymap_follows_the_client_only_when_configured`,
   and with a GPU and Xwayland
