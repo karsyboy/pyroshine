@@ -13,7 +13,7 @@ const client: PairedClient = {
   last_seen_ms: null,
   last_address: null,
   permissions: { launch: true, other_sessions: false, keyboard: true, pointer: true, controllers: true, microphone: false, power: false, approve_devices: false, commands: false, clipboard: false },
-  settings: { max_bitrate_kbps: 20000, adaptive_bitrate: null, frame_limit: { fps: 90 }, night_mode: true, headphone_surround: false },
+  settings: { max_bitrate_kbps: 20000, adaptive_bitrate: null, frame_limit: { fps: 90 }, night_mode: true, headphone_surround: false, steam_profile: "alice" },
 };
 
 describe("client permissions", () => {
@@ -27,10 +27,16 @@ describe("client permissions", () => {
 });
 
 describe("client stream settings", () => {
+  it("shows the Steam profile of the device", () => {
+    const html = renderToStaticMarkup(<ClientSettingsPanel client={client} />);
+    expect(html).toContain("Steam profile");
+    expect(html).toContain('value="alice"');
+  });
+
   it("shows what differs from the PC's settings", () => {
     const html = renderToStaticMarkup(<ClientSettingsPanel client={client} />);
     const values = [...html.matchAll(/<input[^>]*value="([^"]*)"/g)].map((match) => match[1]);
-    expect(values).toEqual(["20", "default", "on", "off", "fps", "90"]);
+    expect(values).toEqual(["20", "default", "on", "off", "fps", "90", "alice"]);
   });
 
   it("asks for a frame rate only with a fixed limit", () => {

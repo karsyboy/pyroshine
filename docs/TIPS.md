@@ -427,6 +427,17 @@ The other scanners take a `profile` too (see
 own Steam library, so it downloads its games again, and Steam lets one
 account play one game at a time.
 
+To give each device an account of its own, set the profile on the device instead: in the
+web interface under **Clients → Stream settings → Steam profile**, enter a name. When
+that device starts Steam or a Steam game, Steam runs in that profile.
+
+- An application with a `profile` keeps its own.
+- A game that runs keeps its account. When a device with another profile continues it,
+  Nightjar says so.
+- The list of games stays that of the PC's Steam. Steam offers to install a game that the
+  profile does not have.
+- A `pre_command` that closes the desktop's Steam still runs.
+
 To delete a profile, remove its folder while no stream uses it. This deletes
 its login, settings, games and any saves that are not in the cloud. If `rm`
 refuses, run `chmod -R u+w` on the folder first (Steam leaves some folders

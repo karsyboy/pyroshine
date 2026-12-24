@@ -102,7 +102,7 @@ impl ClientBackup {
 		Self {
 			name: client.label.clone(),
 			permissions: permission_values(client.permissions),
-			settings: client.settings,
+			settings: client.settings.clone(),
 		}
 	}
 
@@ -122,7 +122,7 @@ impl ClientBackup {
 		Ok(Self {
 			name: normalize_client_label(self.name.as_deref().unwrap_or_default()).map_err(invalid)?,
 			permissions: permission_values(self.permissions()?),
-			settings: self.settings,
+			settings: self.settings.clone(),
 		})
 	}
 }
@@ -291,7 +291,7 @@ impl Management {
 			self.op_rename_client(&client.fingerprint, label)?;
 			self.op_set_client_permissions(&client.fingerprint, saved.permissions()?, actor)
 				.await?;
-			self.op_set_client_settings(&client.fingerprint, saved.settings, actor)?;
+			self.op_set_client_settings(&client.fingerprint, saved.settings.clone(), actor)?;
 		}
 		self.library.restore_hidden(backup.hidden_applications.clone()).await?;
 		tracing::info!(actor, copy = %copy.display(), "Settings restored from a backup");

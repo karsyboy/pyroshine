@@ -50,6 +50,12 @@ pub(crate) fn launches_steam(command: &[String]) -> bool {
 	}
 }
 
+/// Whether `command` starts the Steam client or, through another program, a game
+/// of it.
+pub(crate) fn runs_steam(command: &[String]) -> bool {
+	launches_steam(command) || command.iter().any(|argument| argument.starts_with("steam://"))
+}
+
 /// The first live process named `steam` owned by `uid` under `proc_root`.
 ///
 /// `/proc/<pid>` is owned by the process's effective user, so other users'
@@ -128,6 +134,15 @@ pub(crate) async fn check_current_user(config: &ApplicationConfig) -> Option<Ses
 #[cfg(test)]
 mod tests {
 	use std::fs;
+
+	#[test]
+	fn a_game_that_another_program_starts_through_steam_runs_steam() {
+		let runs = |command: &[&str]| runs_steam(&command.iter().map(|part| part.to_string()).collect::<Vec<_>>());
+		assert!(runs(&["/usr/bin/steam", "-bigpicture"]));
+		assert!(runs(&["gamemoderun", "xdg-open", "steam://rungameid/70"]));
+		assert!(!runs(&["/usr/bin/steamlink"]));
+		assert!(!runs(&[]));
+	}
 
 	use super::*;
 

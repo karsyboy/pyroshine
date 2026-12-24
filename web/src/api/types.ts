@@ -239,6 +239,8 @@ export interface ClientSettings {
   frame_limit: ClientFrameLimit | null;
   night_mode: boolean | null;
   headphone_surround: boolean | null;
+  /** The sandbox profile in which Steam runs for it. */
+  steam_profile: string | null;
 }
 
 export interface PairedClient {

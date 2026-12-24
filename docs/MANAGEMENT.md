@@ -202,10 +202,11 @@ example night mode only on the TV or a lower bitrate only on the phone:
 | **Adapt the bitrate to the network** | For Nightjar: lowers the bitrate while the connection cannot keep up |
 | **Night mode**, **Headphone surround** | How the device starts to listen. What you switch in Nightjar's in-stream menu comes first until Pyroshine restarts |
 | **Frame limit** | For games this device starts. A game's own limit comes first |
+| **Steam profile** | A name. Steam and its games then run [with another account](TIPS.md#use-another-steam-account-in-the-stream) when this device starts them |
 
 **PC default** follows [the configuration](CONFIGURATION.md). A change is saved at once
-and applies the next time the device connects; the frame limit applies to the next game
-it starts.
+and applies the next time the device connects; the frame limit and the Steam profile apply
+to the next game it starts.
 
 For certificate details and revoking from a terminal, see
 [security administration](SECURITY_ADMINISTRATION.md#revoke-a-client).

@@ -2,11 +2,12 @@
 
 use crate::session::{
 	APP_LAUNCH_HTTP_TIMEOUT_SECS, ClientOptions, SessionContext, SessionKeyData, SessionKeys, SessionScope,
-	application::SessionMode,
+	application::{ApplicationConfig, SessionMode},
 	error::SessionError,
 	failure::{Problem, SessionFailure},
 	keys::RtspKeyError,
 	manager::LiveBitrateRefusal,
+	steam_instance::runs_steam,
 	stream::video::rate::{RateState, RateUpdate},
 };
 use http_body_util::Full;
@@ -38,6 +39,18 @@ impl From<Rejection> for LaunchError {
 		Self::Rejected(rejection)
 	}
 }
+
+/// What Nightjar shows once the stream runs: a stable name and the text.
+#[derive(Debug)]
+pub(super) struct ClientWarning {
+	pub(super) code: &'static str,
+	message: &'static str,
+}
+
+const STEAM_ACCOUNT_KEPT: ClientWarning = ClientWarning {
+	code: "steam_account_kept",
+	message: "This game runs with the Steam account it started with, not with the one for this device.",
+};
 
 /// The answer to a request for a session that the client may not touch.
 fn other_owner() -> Rejection {
@@ -75,6 +88,26 @@ impl Webserver {
 			options.controllers.clear();
 		}
 		options
+	}
+
+	/// The sandbox profile in which `application`, an entry of the catalog, runs
+	/// for `client`: its own, else for Steam the one in the client's settings.
+	pub(super) fn profile_for(&self, application: &ApplicationConfig, client: Option<&str>) -> Option<String> {
+		let own = application.profile.clone();
+		own.or_else(|| {
+			let client = client.filter(|_| application.mode.is_game() && runs_steam(&application.command))?;
+			self.client_manager.settings(client).steam_profile
+		})
+	}
+
+	/// What a client that resumes should know: the running game has another Steam
+	/// account than one that it had started itself.
+	pub(super) async fn resume_warning(&self, client: &str) -> Option<ClientWarning> {
+		let session = self.session_manager.get_session_context().await?;
+		let catalog = self.library.catalog();
+		let entry = catalog.find(session.application_id)?;
+		let differs = self.profile_for(&entry.application, Some(client)) != session.application.profile;
+		(differs && runs_steam(&session.application.command)).then_some(STEAM_ACCOUNT_KEPT)
 	}
 
 	/// Apply the stored permissions of the session's client, which may send no
@@ -158,6 +191,7 @@ impl Webserver {
 		element: &str,
 		local_address: Option<SocketAddr>,
 		encrypted_rtsp: bool,
+		warning: Option<ClientWarning>,
 	) -> Response<Full<Bytes>> {
 		let session_url = local_address.map_or_else(String::new, |address| {
 			let scheme = if encrypted_rtsp { "rtspenc" } else { "rtsp" };
@@ -167,9 +201,13 @@ impl Webserver {
 				self.rtsp_port
 			)
 		});
+		let warning = warning.map_or_else(String::new, |ClientWarning { code, message }| {
+			let message = escape_xml(message);
+			format!("<clientWarning>{code}</clientWarning><clientWarningMessage>{message}</clientWarningMessage>")
+		});
 		// Keep GameStream's element order.
 		xml_document(match element {
-			"resume" => format!("<root status_code=\"200\">{session_url}<resume>1</resume></root>"),
+			"resume" => format!("<root status_code=\"200\">{session_url}<resume>1</resume>{warning}</root>"),
 			_ => format!("<root status_code=\"200\"><{element}>1</{element}>{session_url}</root>"),
 		})
 	}
@@ -188,7 +226,7 @@ impl Webserver {
 		};
 		let encrypted_rtsp = request.encrypted_rtsp;
 		match self.start_application(request, peer_address, client_identity).await {
-			Ok(()) => self.session_started("gamesession", local_address, encrypted_rtsp),
+			Ok(()) => self.session_started("gamesession", local_address, encrypted_rtsp, None),
 			Err(LaunchError::Rejected(rejection)) => rejection.response(),
 			Err(LaunchError::Failed { title, failure }) => self.launch_failed(&title, &failure),
 		}
@@ -220,7 +258,12 @@ impl Webserver {
 		let entry = catalog
 			.find(application_id)
 			.ok_or_else(|| Rejection::invalid(format!("Couldn't find application with ID {application_id}.")))?;
-		let application = entry.application.clone();
+		let mut application = entry.application.clone();
+		let profile = self.profile_for(&application, client_identity.as_deref());
+		if application.profile != profile {
+			tracing::info!(profile, "Steam runs in the profile that this client's settings name");
+			application.profile = profile;
+		}
 		let mut launch_metadata = request.metadata;
 		launch_metadata.set_application(entry);
 		launch_metadata.client_name = self.launch_client_name(client_identity.as_deref());
@@ -342,8 +385,15 @@ impl Webserver {
 		peer_address: SocketAddr,
 		client_identity: Option<String>,
 	) -> Response<Full<Bytes>> {
+		let client = client_identity.clone();
 		match self.resume_session(&mut params, peer_address, client_identity).await {
-			Ok(encrypted_rtsp) => self.session_started("resume", local_address, encrypted_rtsp),
+			Ok(encrypted_rtsp) => {
+				let warning = match &client {
+					Some(client) => self.resume_warning(client).await,
+					None => None,
+				};
+				self.session_started("resume", local_address, encrypted_rtsp, warning)
+			},
 			Err(rejection) => rejection.response(),
 		}
 	}

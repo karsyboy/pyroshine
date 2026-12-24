@@ -253,7 +253,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			.await
 			.authorization_tx
 			.as_ref()
-			.map(|authorization| authorization.borrow().options().settings)
+			.map(|authorization| authorization.borrow().options().settings.clone())
 			.unwrap_or_default()
 	}
 

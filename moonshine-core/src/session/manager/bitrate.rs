@@ -75,7 +75,7 @@ impl SessionManager {
 				.as_ref()
 				.ok_or(LiveBitrateRefusal::NoStream)?
 				.borrow();
-			(authorization.generation(), authorization.options().settings)
+			(authorization.generation(), authorization.options().settings.clone())
 		};
 		let live = guard.live().ok_or(LiveBitrateRefusal::NoStream)?;
 		if client.is_some_and(|client| live.record.owner.as_deref() != Some(client)) {
