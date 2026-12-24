@@ -151,6 +151,9 @@ pub(crate) struct HdrMetadata {
 	pub max_cll: Option<u16>,
 	/// Maximum frame-average light level in cd/m² (nits).
 	pub max_fall: Option<u16>,
+	/// The source declared nothing: these are of the client's display, which it was
+	/// told to draw for.
+	pub assumed: bool,
 }
 
 /// HDR10 static metadata in the complete form the bitstream (MDCV/CLL) and
@@ -769,11 +772,13 @@ mod tests {
 			mastering: None,
 			max_cll: Some(800),
 			max_fall: None,
+			assumed: false,
 		}));
 		let complete = Hdr10Metadata::for_stream(Some(&HdrMetadata {
 			mastering: Some(declared),
 			max_cll: Some(800),
 			max_fall: Some(200),
+			assumed: false,
 		}));
 		assert_eq!(none.mastering, MasteringDisplay::HDR10_FALLBACK);
 		assert_eq!((none.max_cll, none.max_fall), (0, 0));

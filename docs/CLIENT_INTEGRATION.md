@@ -129,6 +129,23 @@ error correction no longer fits a stream above about 560 Mb/s at 60 FPS. With ju
   frames, or its reports (`0x5539`) count few of the packets that were sent. Only a new connection gets
   jumbo packets again.
 
+## HDR display brightness
+
+In Game Mode, a client can say how bright its HDR display is. Applications then
+[draw for that display](NATIVE_PRESENTATION.md#the-clients-display).
+
+- **At launch and resume** (`HdrCalibrationVersion` 1 in `/serverinfo`): `rlHdrPeakNits`, and
+  optionally `rlHdrMaxFallNits` and `rlHdrMinMillinits` (thousandths of a nit). Each is a whole
+  number up to 10000. Without a full-frame level it is two fifths of the peak, without a black
+  level 0.05 nits. One unusable value drops all three; the request goes on without them.
+- **During a stream** (control message `0x5531` in DESCRIBE): the display the picture is on now.
+  Nightjar sends it at the start and when the window moves to another display. A report without a
+  peak, of a display that shows no HDR, or with values no display has, changes nothing.
+
+Peaks are taken as 200 to 4000 nits, full-frame levels as 100 to 2000, at most the peak, and black
+levels as at most 0.5 nits. Each launch and resume starts anew: nothing is kept from the client
+before, nor from the same client's last stream.
+
 ## Another size or frame rate during a stream
 
 In Game Mode, DESCRIBE lists control message `0x5532`. With it a client asks for another

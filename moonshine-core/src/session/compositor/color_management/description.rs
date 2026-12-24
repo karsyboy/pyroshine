@@ -1,6 +1,7 @@
 //! Image descriptions: what a client says its pixels mean.
 
 use crate::session::capture::frame::FrameColorSpace;
+use crate::session::display_luminance::DisplayLuminance;
 
 pub(super) fn supported_description(desc: ImageDescription, luminances: Option<(u32, u32, u32)>) -> bool {
 	match (desc.primaries, desc.transfer_function) {
@@ -79,6 +80,16 @@ impl ImageDescription {
 			mastering_luminance: None,
 			mastering_primaries: None,
 			white_point: None,
+		}
+	}
+
+	/// BT.2020 PQ drawn for what `display` shows.
+	pub fn bt2020_pq_for(display: DisplayLuminance) -> Self {
+		Self {
+			max_cll: Some(display.peak),
+			max_fall: Some(display.full_frame),
+			mastering_luminance: Some((display.min, display.peak * 10_000)),
+			..Self::bt2020_pq()
 		}
 	}
 

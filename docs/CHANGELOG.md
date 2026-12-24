@@ -56,6 +56,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Lossless sound** (Nightjar; based on upstream Moonshine's, by Hans Gaiser). With **Audio passthrough** on in Nightjar, sound arrives exactly as the game made it instead of compressed, in every speaker layout. It takes about 2.4 Mbit/s for stereo and 10 Mbit/s for 7.1.
 - **Fewer sound dropouts on a lossy network** (Nightjar; based on upstream Moonshine's, by Hans Gaiser). While the network loses packets, Pyroshine sends each piece of sound twice. The bitrate stays the same: the picture gives up the little that the sound needs. Nothing changes on a network without loss.
 - **7.1.4 surround sound** (Nightjar and other clients that offer it; based on upstream Moonshine's, by Hans Gaiser). Games that play sound from above now can: choose **7.1.4 surround** in the client. Clients with other speakers get the same sound as before.
+- **HDR games know how bright your screen is** (Game Mode, Nightjar; based on upstream Moonshine's, by Hans Gaiser). Until now every HDR game was told that the screen reaches 10,000 nits. Wayland games and players now get the brightness of the screen you play on, also when you move the stream to another one. Nightjar takes it from your device, or from its **HDR display calibration** if you ran that.
 
 ### Changed
 

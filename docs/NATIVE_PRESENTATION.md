@@ -35,6 +35,21 @@ HDR state. Output/preferred-description notifications follow negotiated HDR
 changes on reconnect. A description on a different or hidden window cannot
 provide the captured surface's metadata.
 
+### The client's display
+
+In an HDR stream the preferred description is BT.2020/PQ. Its target luminance is
+the whole PQ range, 0 to 10,000 nits, unless the client said
+[how bright its display is](CLIENT_INTEGRATION.md#hdr-display-brightness): then it is
+that display's black level and peak, with its peak as MaxCLL and its full-frame level
+as MaxFALL. The primary luminance range and the 203-nit reference white stay as they
+are. When the display changes, outputs send `image_description_changed` and surfaces
+`preferred_changed` with an identity that was never used before; applications that
+adapt ask again. SDR streams are not affected, and the range applies as soon as a
+reconnect makes the stream HDR.
+
+Only Wayland applications can ask, Wine's Wayland driver included where it does; X11
+has no such question.
+
 | Surface declaration | Direct exported frame | Encoder behavior |
 | --- | --- | --- |
 | None, sRGB or BT.709 SDR | `Srgb` | RGB/YUV conversion without a transfer change, signaled as sRGB (H.273 transfer 13) |
@@ -77,6 +92,12 @@ scRGB's 80-nit unit is reported as a mastering peak. At the wire
 compatibility values: BT.2020 primaries, D65 and 1000 nits. That fallback is a
 rendering policy for clients that tone-map on these fields, not a statement
 about the source; content light levels alone never change it.
+
+An HDR picture whose application declares no metadata at all goes out with the
+client's display instead, if that is known: its range as the mastering display, its
+peak and full-frame level as MaxCLL and MaxFALL. The application was told to draw for
+it, so the client need not tone-map again. Anything the application declares itself
+is sent as declared and never filled up from the display.
 
 Mastering metadata travels on key frames and decoders keep it until the next.
 A metadata-only change (the PQ description is unchanged, so no header switch
