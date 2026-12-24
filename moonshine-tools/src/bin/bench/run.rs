@@ -341,7 +341,7 @@ async fn start(
 
 /// The pads live on a thread of their own, which removes them after a while.
 fn connect_test_pads(delay: Duration) {
-	let session_name = moonshine_core::session::pulse_runtime_subdir().to_string();
+	let session_name = moonshine_core::session::session_runtime_subdir().to_string();
 	std::thread::spawn(move || {
 		std::thread::sleep(delay);
 		let pads: Vec<_> = [false, true]

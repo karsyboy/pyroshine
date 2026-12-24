@@ -24,8 +24,8 @@ use self::encoders::{COLOR_CONVERSION, check_codecs, check_color_conversion};
 use self::gpu::{check_dmabuf, check_egl, check_render_node_open, check_render_nodes, check_vulkan};
 pub(crate) use self::gpu::{find_render_node, find_render_node_without_override};
 use self::host::{
-	check_dbus_daemon, check_dirs, check_frame_limit, check_inhibit, check_input_group, check_kcmp, check_sandbox,
-	check_uhid, check_uinput, check_xdg_runtime, check_xwayland,
+	check_audio_server, check_dbus_daemon, check_dirs, check_frame_limit, check_inhibit, check_input_group, check_kcmp,
+	check_sandbox, check_uhid, check_uinput, check_xdg_runtime, check_xwayland,
 };
 use self::ports::{check_ports, check_ports_in_server};
 pub use self::report::{
@@ -192,6 +192,7 @@ pub fn recheck_in_server(config: &Config, previous: Option<&HealthReport>, sessi
 	}
 	check_xwayland(&mut report);
 	check_dbus_daemon(&mut report);
+	check_audio_server(&mut report);
 	check_xdg_runtime(&mut report);
 	if config.inhibit_sleep {
 		check_inhibit(&mut report);
@@ -228,6 +229,7 @@ pub fn run_healthcheck(config: Option<&Config>) -> HealthReport {
 
 	check_xwayland(&mut report);
 	check_dbus_daemon(&mut report);
+	check_audio_server(&mut report);
 	check_xdg_runtime(&mut report);
 	if config.is_none_or(|config| config.inhibit_sleep) {
 		check_inhibit(&mut report);

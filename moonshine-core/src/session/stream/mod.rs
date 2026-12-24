@@ -89,7 +89,7 @@ impl StreamConfig {
 /// clear, the video encoder requests no captures and replays nothing, and the
 /// audio encoder recycles PCM without encoding it, so capture, conversion,
 /// encoding and packetization stop after in-flight work drains. The compositor
-/// keeps presenting to the application and the Pulse server keeps serving it.
+/// keeps presenting to the application and its sound server keeps serving it.
 ///
 /// It also wakes an encoder that sleeps while demand is clear: changing demand,
 /// and [`MediaDemand::wake`] for any other command the encoder must see (epoch

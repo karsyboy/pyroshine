@@ -39,7 +39,7 @@ REQUIREMENTS = (
     "ffmpeg",
     "pacat",
     "openal-info",
-    "pipewire",
+    "session-pipewire",
     "systemd-user",
     "sandbox",
     "kde-wayland",
@@ -169,6 +169,18 @@ def nvenc_available(node):
     return True, "libcuda.so.1 and libnvidia-encode.so.1"
 
 
+def session_pipewire():
+    """What a session's own sound server needs; the user's PipeWire is not used."""
+    missing = [tool for tool in ("pipewire", "wireplumber", "pw-play", "pw-record", "pw-dump") if not shutil.which(tool)]
+    if missing:
+        return False, f"{', '.join(missing)} not found"
+    output = subprocess.run(["wireplumber", "--version"], capture_output=True, text=True).stdout
+    version = re.search(r"libwireplumber (\d+)\.(\d+)\S*", output)
+    if not version:
+        return False, "WirePlumber's version is unknown"
+    return (int(version[1]), int(version[2])) >= (0, 5), version[0]
+
+
 def probe(args):
     """Each requirement: (available, detail). Probing never runs a test."""
     nodes = sorted(glob.glob("/dev/dri/renderD*"))
@@ -186,8 +198,7 @@ def probe(args):
                                 ("openal-info", "openal-info")):
         path = shutil.which(binary)
         found[requirement] = (bool(path), path or f"{binary} not found")
-    pipewire = os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), "pipewire-0")
-    found["pipewire"] = (os.path.exists(pipewire), pipewire if os.path.exists(pipewire) else f"no PipeWire socket at {pipewire}")
+    found["session-pipewire"] = session_pipewire()
     systemd = subprocess.run(["systemctl", "--user", "is-system-running"], capture_output=True, text=True) \
         if shutil.which("systemctl") else None
     state = systemd.stdout.strip() if systemd else ""

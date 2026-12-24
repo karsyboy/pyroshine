@@ -3,7 +3,7 @@
 use super::application::ApplicationConfig;
 use super::keys::SessionKeyData;
 use crate::session::stream::audio::AudioChannels;
-use crate::session::stream::audio::ListeningChoice;
+use crate::session::stream::audio::{Listening, ListeningChoice};
 use crate::session::stream::control::input::gamepad::{GamepadInfo, VirtualIdentity};
 use crate::session::stream::video::transport::fec::FecChoice;
 use moonshine_management::dto::ClientSettings;
@@ -109,6 +109,15 @@ impl ClientOptions {
 			vrr_requested,
 			..Default::default()
 		}
+	}
+
+	/// How it listens: its own choice, or else the operator's for it, or else
+	/// the host's.
+	pub(crate) fn listening_or(&self, host: Listening) -> Listening {
+		self.listening
+			.or(self.remembered_listening)
+			.or(crate::clients::settings::listening(&self.settings))
+			.unwrap_or(host)
 	}
 }
 

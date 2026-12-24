@@ -8,11 +8,10 @@ use crossbeam_channel::{RecvTimeoutError, TryRecvError};
 use tokio::sync::mpsc;
 
 use super::listening::Listener;
-use super::pulse_server::AudioFrame;
 use super::rtp::{MAX_OPUS_PAYLOAD_SIZE, NR_PARITY_SHARDS, RtpPacketizer, audio_iv};
 use super::speakers::{self, Speakers};
 use super::{
-	AudioEncoderReconfigure, AudioFrameReceiver, AudioPacketMessage, AudioStreamContext, DirectAudioTarget,
+	AudioEncoderReconfigure, AudioFrame, AudioFrameReceiver, AudioPacketMessage, AudioStreamContext, DirectAudioTarget,
 	DirectSendOutcome, ListeningSwitches, OpusStreamConfig,
 };
 use crate::crypto::encrypt_cbc_in_place;
@@ -233,7 +232,7 @@ impl EncoderThread {
 					return Some(frame);
 				},
 				// While no client receives audio (PERF-001), the PCM is
-				// returned unencoded; Pulse keeps serving the application.
+				// returned unencoded; the audio source keeps serving the application.
 				Ok(frame) => self.recycle(frame.buf),
 				Err(RecvTimeoutError::Timeout) => {},
 				Err(RecvTimeoutError::Disconnected) => {
@@ -263,7 +262,7 @@ impl EncoderThread {
 
 	/// Play on the PC as `context` asks, without a gap when nothing changes.
 	fn follow_speakers(&mut self, context: &AudioStreamContext) {
-		let channels = context.capture_channels() as u8;
+		let channels = context.capture_channels();
 		if !(context.sound_on_pc && self.link.has_own_server) {
 			self.speakers = None;
 		} else if self.speakers.as_ref().map(Speakers::channels) != Some(channels) {
@@ -413,7 +412,7 @@ mod tests {
 				.await
 				.is_err()
 		);
-		// The frames went back to the Pulse server (three pre-seeded plus four).
+		// The frames went back to the audio source (three pre-seeded plus four).
 		let returned =
 			tokio::task::spawn_blocking(move || (0..7).all(|_| recycled.recv_timeout(Duration::from_secs(1)).is_ok()))
 				.await

@@ -7,7 +7,7 @@
 //!   `Launched`, `Active`) or a transition that has checked the state out.
 //!   Absence of state therefore always means "a transition owns it", never idle.
 //! - `Stopping`: a single teardown task owns everything. Replacement waits for
-//!   it, so new sessions never race the previous session's ports, Pulse socket,
+//!   it, so new sessions never race the previous session's ports, sound server,
 //!   application unit or GPU objects.
 //!
 //! Slow work (systemd, compositor start, worker spawn, pause/reconfigure) runs
@@ -88,8 +88,9 @@ pub enum SessionShutdownReason {
 	VideoEncoderStopped,
 	/// Audio packet handler stopped unexpectedly.
 	AudioPacketHandlerStopped,
-	/// PulseAudio server stopped unexpectedly.
-	PulseServerStopped,
+	/// The audio source (the session's sound server, or Desktop Mode's capture)
+	/// stopped unexpectedly.
+	AudioServerStopped,
 	/// Audio encoder stopped unexpectedly.
 	AudioEncoderStopped,
 	/// Control stream stopped unexpectedly.

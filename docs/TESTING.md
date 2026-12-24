@@ -2,7 +2,7 @@
 
 Pyroshine's checks fall into three tiers. Hardware-independent tests run in
 every CI build. Hardware tests and performance baselines need a real GPU (and
-sometimes a user systemd session, input devices or a Pulse client) and are run
+sometimes a user systemd session, input devices or PipeWire's tools) and are run
 on test hosts with the commands below. A tier that did not run is reported as
 not run, never as passed.
 
@@ -44,7 +44,7 @@ affect newer ones; every application sandbox stopped exactly once; bounded
 teardown. Control-stream peer replacement, silent and clean client loss and
 retained controllers are in `session/stream/control/`; media epochs, endpoint
 discovery and pause/stop interruption in `session/stream/video/tests.rs` and
-`session/stream/audio/mod.rs` and `audio/pulse_server/tests/`; what an encoder answers to reported losses in
+`session/stream/audio/mod.rs` and `audio/pipewire/`; what an encoder answers to reported losses in
 `session/stream/video/pipeline/recovery.rs`.
 
 The parsers and protocol handlers for client input have seeded, bounded fuzz
@@ -111,6 +111,11 @@ the regression tests for the compositor-thread teardown order (see
 [architecture](ARCHITECTURE.md)): with the capture device destroyed while the
 exiting compositor thread released its EGL state, eight of them hung on an
 RTX 3080 in release builds, while a debug build's slower teardown passed.
+
+The tests of the session's sound server (`session::stream::audio::pipewire::tests`,
+requirement `session-pipewire`) play and record through a private PipeWire in a
+temporary folder with PulseAudio's and PipeWire's own tools. They neither use nor
+touch the user's PipeWire, and nothing is heard. `ffplay` adds SDL's backends.
 
 The sandbox tests (requirement `sandbox`: bubblewrap that can nest) run
 sandboxes named `pyroshine-test-<pid>-*` and never touch the live service's;

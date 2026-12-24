@@ -16,7 +16,7 @@ use std::time::Duration;
 use pulseaudio::protocol as pulse;
 use pulseaudio::{AsPlaybackSource as _, Client, ClientError, PlaybackStream};
 
-use super::pulse_server::{CAPTURE_SAMPLE_RATE, sink_channel_map};
+use super::{AudioChannels, CAPTURE_SAMPLE_RATE};
 
 /// The sound server of the user's desktop. The environment does not name it: this
 /// process has a runtime directory of its own.
@@ -32,7 +32,7 @@ const BUFFERED: Duration = Duration::from_millis(40);
 
 /// Plays until dropped.
 pub(super) struct Speakers {
-	channels: u8,
+	channels: AudioChannels,
 	packets: crossbeam_channel::Sender<Vec<f32>>,
 	recycled: crossbeam_channel::Receiver<Vec<f32>>,
 }
@@ -49,7 +49,7 @@ enum SpeakersError {
 
 impl Speakers {
 	/// `server` is the sound server's socket.
-	pub(super) fn start(channels: u8, server: PathBuf) -> Self {
+	pub(super) fn start(channels: AudioChannels, server: PathBuf) -> Self {
 		let (packets, incoming) = crossbeam_channel::bounded(16);
 		let (recycle, recycled) = crossbeam_channel::bounded(16);
 		let spawned = std::thread::Builder::new().name("pc-speakers".into()).spawn(move || {
@@ -67,7 +67,7 @@ impl Speakers {
 		}
 	}
 
-	pub(super) fn channels(&self) -> u8 {
+	pub(super) fn channels(&self) -> AudioChannels {
 		self.channels
 	}
 
@@ -80,8 +80,24 @@ impl Speakers {
 	}
 }
 
-fn samples(duration: Duration, channels: u8) -> usize {
-	duration.as_millis() as usize * CAPTURE_SAMPLE_RATE as usize / 1000 * usize::from(channels)
+fn samples(duration: Duration, channels: AudioChannels) -> usize {
+	duration.as_millis() as usize * CAPTURE_SAMPLE_RATE as usize / 1000 * channels as usize
+}
+
+/// The speakers of the session's channels, in their order.
+fn channel_map(channels: AudioChannels) -> pulse::ChannelMap {
+	use pulse::ChannelPosition::*;
+	const SPEAKERS: [pulse::ChannelPosition; 8] = [
+		FrontLeft,
+		FrontRight,
+		FrontCenter,
+		Lfe,
+		RearLeft,
+		RearRight,
+		SideLeft,
+		SideRight,
+	];
+	pulse::ChannelMap::new(SPEAKERS[..channels as usize].iter().copied())
 }
 
 /// Samples between the stream and the speakers.
@@ -89,12 +105,12 @@ fn samples(duration: Duration, channels: u8) -> usize {
 struct Queue(Mutex<VecDeque<f32>>);
 
 impl Queue {
-	fn push(&self, packet: &[f32], channels: u8) {
+	fn push(&self, packet: &[f32], channels: AudioChannels) {
 		let mut queue = self.0.lock().unwrap_or_else(PoisonError::into_inner);
 		queue.extend(packet);
 		// The speakers' clock is slower: the oldest sound goes, whole frames at a time.
 		let excess = queue.len().saturating_sub(samples(MAX_QUEUED, channels));
-		let channels = usize::from(channels);
+		let channels = channels as usize;
 		queue.drain(..excess.div_ceil(channels) * channels);
 	}
 
@@ -110,7 +126,7 @@ impl Queue {
 }
 
 fn play(
-	channels: u8,
+	channels: AudioChannels,
 	server: PathBuf,
 	packets: &crossbeam_channel::Receiver<Vec<f32>>,
 	recycle: &crossbeam_channel::Sender<Vec<f32>>,
@@ -128,7 +144,11 @@ fn play(
 	Ok(())
 }
 
-async fn open(channels: u8, server: PathBuf, queue: Arc<Queue>) -> Result<(Client, PlaybackStream), SpeakersError> {
+async fn open(
+	channels: AudioChannels,
+	server: PathBuf,
+	queue: Arc<Queue>,
+) -> Result<(Client, PlaybackStream), SpeakersError> {
 	let socket = std::os::unix::net::UnixStream::connect(server).map_err(ClientError::from)?;
 	// PulseAudio lets the same user in without a cookie, or with a wrong one.
 	// PipeWire ignores what it says, but refuses one of another length.
@@ -146,11 +166,11 @@ async fn open(channels: u8, server: PathBuf, queue: Arc<Queue>) -> Result<(Clien
 	let mut params = pulse::PlaybackStreamParams {
 		sample_spec: pulse::SampleSpec {
 			format: pulse::SampleFormat::Float32Le,
-			channels,
+			channels: channels as u8,
 			sample_rate: CAPTURE_SAMPLE_RATE,
 		},
-		channel_map: sink_channel_map(channels),
-		cvolume: Some(pulse::ChannelVolume::norm(channels)),
+		channel_map: channel_map(channels),
+		cvolume: Some(pulse::ChannelVolume::norm(channels as u8)),
 		sink_name: Some(output.clone()),
 		buffer_attr: pulse::stream::BufferAttr {
 			max_length: u32::MAX,
@@ -182,12 +202,12 @@ mod tests {
 	#[test]
 	fn the_queue_keeps_whole_frames_of_the_newest_sound() {
 		let queue = Queue::default();
-		let limit = samples(MAX_QUEUED, 2);
+		let limit = samples(MAX_QUEUED, AudioChannels::Stereo);
 		// Left is positive and right negative throughout.
 		let packet: Vec<f32> = (0..limit + 7 * 2)
 			.map(|n| if n % 2 == 0 { n as f32 } else { -(n as f32) })
 			.collect();
-		queue.push(&packet, 2);
+		queue.push(&packet, AudioChannels::Stereo);
 		let mut bytes = vec![0; (limit + 4) * 4];
 		assert_eq!(queue.fill(&mut bytes), bytes.len());
 		let played: Vec<f32> = bytes
@@ -198,61 +218,5 @@ mod tests {
 			.collect();
 		assert_eq!(played[..2], [14.0, -15.0], "the oldest frames went");
 		assert_eq!(played[limit..], [0.0; 4], "then silence");
-	}
-
-	/// The sound arrives at a real sound server: the session's own, here.
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn sound_plays_on_a_sound_server() {
-		use super::super::pulse_server::{PulseServer, PulseServerConfig};
-		use super::super::{AudioFrameReceiver, audio_frame_channel};
-		use crate::session::ids::AuthorizationGeneration;
-		use crate::session::manager::SessionShutdownReason;
-		use crate::session::stream::MediaDemand;
-		use async_shutdown::ShutdownManager;
-
-		let directory = tempfile::tempdir().unwrap();
-		let path = directory.path().join("native");
-		let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-		let (frame_tx, frame_rx): (_, AudioFrameReceiver) = audio_frame_channel(16);
-		let (recycle, frame_recycle_rx) = crossbeam_channel::bounded(16);
-		let (_reconfigure, reconfigure_rx) = crossbeam_channel::unbounded();
-		let demand = MediaDemand::new();
-		demand.set(true);
-		let stop = ShutdownManager::<SessionShutdownReason>::new();
-		PulseServer::spawn(
-			listener,
-			PulseServerConfig {
-				channels: 2,
-				packet_duration_ms: 10,
-				frame_tx,
-				frame_recycle_rx,
-				reconfigure_rx,
-				generation: AuthorizationGeneration::new(1),
-				demand,
-				microphone: None,
-				counters: Default::default(),
-			},
-			stop.clone(),
-		)
-		.unwrap();
-		let speakers = Speakers::start(2, path);
-		let loudest = tokio::task::spawn_blocking(move || {
-			let mut loudest = 0f32;
-			for n in 0..150usize {
-				let packet: Vec<f32> = (0..960)
-					.map(|i| ((n * 480 + i / 2) as f32 * 440.0 / 48_000.0 * std::f32::consts::TAU).sin() / 2.0)
-					.collect();
-				speakers.play(&packet);
-				if let Ok(frame) = frame_rx.recv_timeout(Duration::from_millis(10)) {
-					loudest = frame.buf.iter().fold(loudest, |peak, sample| peak.max(sample.abs()));
-					let _ = recycle.try_send(frame);
-				}
-			}
-			loudest
-		})
-		.await
-		.unwrap();
-		stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
-		assert!(loudest > 0.3, "the mix peaked at {loudest}");
 	}
 }

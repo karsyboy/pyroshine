@@ -182,12 +182,6 @@ impl MicrophoneFeed {
 		available > 0
 	}
 
-	/// Samples waiting to be played out.
-	#[cfg(test)]
-	pub(crate) fn queued(&self) -> usize {
-		self.state().samples.len()
-	}
-
 	/// Drop queued audio (a new client or sender).
 	pub(crate) fn clear(&self) {
 		let mut state = self.state();
