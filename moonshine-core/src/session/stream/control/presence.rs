@@ -1,18 +1,20 @@
 //! Reports which client owns the control stream.
 
+use super::launch_curtain::ShownCurtain;
 use super::peers::ControlPeers;
 use crate::session::status::ClientPresence;
 use tokio::sync::watch;
 
 use super::browser::BrowserControl;
 
-/// Report active-peer ownership to session status. Only a change publishes;
+/// Report active-peer ownership and the client's launch curtain to session status. Only a change publishes;
 /// otherwise this is a few integer comparisons per service pass, and nothing
 /// waits on the receiver.
 pub(super) fn publish_presence(
 	tx: &watch::Sender<ClientPresence>,
 	peers: &ControlPeers,
 	browser: &Option<BrowserControl>,
+	curtain: Option<ShownCurtain>,
 	last: &mut ClientPresence,
 ) {
 	let generation = peers.generation();
@@ -22,6 +24,7 @@ pub(super) fn publish_presence(
 		generation,
 		attached,
 		was_attached,
+		curtain,
 	};
 	if next != *last {
 		*last = next;

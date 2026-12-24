@@ -119,6 +119,7 @@ mod tests {
 			generation: AuthorizationGeneration::new(generation),
 			attached,
 			was_attached: true,
+			..Default::default()
 		};
 		let mut away = Away::default();
 		assert_eq!(

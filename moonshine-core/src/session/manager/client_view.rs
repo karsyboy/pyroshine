@@ -5,8 +5,12 @@ use std::time::{Duration, SystemTime};
 
 use super::backend::SessionBackend;
 use super::session_core::SessionCore;
+use super::state::{SessionManagerInner, SessionState};
+use super::transition::TransitionKind;
 use crate::session::error::SessionError;
 use crate::session::pause::GamePause;
+use crate::session::status::ClientPresence;
+use crate::session::stream::control::{CurtainPhase, ShownCurtain};
 
 /// Whose session it is, from a client's point of view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +19,16 @@ pub(crate) enum SessionOwner {
 	OtherDevice,
 	/// The web interface or a local tool.
 	NoDevice,
+}
+
+impl SessionOwner {
+	fn of(owner: Option<&str>, client: &str) -> Self {
+		match owner {
+			Some(owner) if owner == client => Self::You,
+			Some(_) => Self::OtherDevice,
+			None => Self::NoDevice,
+		}
+	}
 }
 
 /// How long a client whose stream went to another one is told so.
@@ -79,16 +93,103 @@ pub(crate) struct ClientSession {
 	pub pause: Option<Arc<GamePause>>,
 }
 
+/// The launch curtain (`control::launch_curtain`), for one client.
+pub(crate) struct ClientCurtain {
+	pub owner: SessionOwner,
+	pub shown: ShownCurtain,
+	/// Grows when `shown` changes.
+	pub revision: u64,
+	/// When the application was launched.
+	pub started_at: SystemTime,
+}
+
+impl<B: SessionBackend> SessionManagerInner<B> {
+	/// The session's launch curtain. A client that asked for one shows it from its
+	/// launch or resume on, before its stream can tell it anything.
+	fn curtain(&mut self, presence: &ClientPresence) -> Option<ShownCurtain> {
+		let granted = self.authorization_tx.as_ref().map(|tx| {
+			let authorization = tx.borrow();
+			(authorization.generation(), authorization.options().launch_curtain)
+		});
+		let live = self.live()?;
+		let context = &live.record.context;
+		let (generation, asked) = match granted {
+			Some((generation, asked)) => (Some(generation), asked),
+			None => (None, context.options.launch_curtain),
+		};
+		let presence = Some(presence).filter(|presence| Some(presence.generation) == generation);
+		if !asked || !context.application.mode.is_game() {
+			return Some(ShownCurtain::new(CurtainPhase::Ready));
+		}
+		let shown = match presence {
+			Some(ClientPresence {
+				curtain: Some(shown), ..
+			}) => *shown,
+			// It left.
+			Some(presence) if presence.was_attached && !presence.attached => ShownCurtain::new(CurtainPhase::Ready),
+			_ => {
+				let preparing = matches!(live.state, Some(SessionState::Initialized(_)))
+					|| live
+						.transition
+						.is_some_and(|transition| matches!(transition.kind, TransitionKind::Initialize));
+				ShownCurtain::new(if preparing {
+					CurtainPhase::Preparing
+				} else {
+					CurtainPhase::Starting
+				})
+			},
+		};
+		Some(if live.record.curtain_lifted && shown.phase.covers() {
+			// The control stream tells the client next.
+			ShownCurtain::new(CurtainPhase::Dismissed)
+		} else {
+			shown
+		})
+	}
+}
+
 impl<B: SessionBackend> SessionCore<B> {
+	pub(crate) async fn client_curtain(&self, client: &str, presence: &ClientPresence) -> Option<ClientCurtain> {
+		let mut guard = self.lock().await;
+		let shown = guard.curtain(presence);
+		if guard.seen_curtain.0 != shown {
+			guard.seen_curtain = (shown, guard.seen_curtain.1 + 1);
+		}
+		let revision = guard.seen_curtain.1;
+		let record = &guard.live()?.record;
+		Some(ClientCurtain {
+			owner: SessionOwner::of(record.owner.as_deref(), client),
+			shown: shown?,
+			revision,
+			started_at: record.started_at,
+		})
+	}
+
+	/// Lift the launch curtain of `client`, which owns the session, if there is one.
+	pub(crate) async fn lift_curtain(&self, client: &str, presence: &ClientPresence) -> Result<(), SessionError> {
+		let mut guard = self.lock().await;
+		let live = guard.live().ok_or(SessionError::NoSession)?;
+		if live.record.owner.as_deref() != Some(client) {
+			return Err(SessionError::OtherOwner);
+		}
+		if !guard.curtain(presence).is_some_and(|shown| shown.phase.covers()) {
+			return Ok(());
+		}
+		tracing::info!("The player lifted the launch curtain");
+		if let Some(live) = guard.live() {
+			live.record.curtain_lifted = true;
+		}
+		if let Some(tx) = &guard.authorization_tx {
+			tx.send_if_modified(|authorization| authorization.set_curtain_lifted(true));
+		}
+		Ok(())
+	}
+
 	pub(crate) async fn client_session(&self, client: &str) -> Option<ClientSession> {
 		let mut guard = self.lock().await;
 		let record = &guard.live()?.record;
 		Some(ClientSession {
-			owner: match record.owner.as_deref() {
-				Some(owner) if owner == client => SessionOwner::You,
-				Some(_) => SessionOwner::OtherDevice,
-				None => SessionOwner::NoDevice,
-			},
+			owner: SessionOwner::of(record.owner.as_deref(), client),
 			owner_client: record.owner.clone(),
 			moved: record
 				.moved

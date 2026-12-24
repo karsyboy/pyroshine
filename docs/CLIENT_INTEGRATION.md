@@ -409,13 +409,15 @@ still gets the pointer's state.
 | `POST session/end` | "The game keeps running": the same in Game Mode, whose game lives in the session. In Desktop Mode it ends the session, and the desktop's applications go on. |
 | `POST session/close-game` | Ends the session and its game, like `/cancel` |
 | `GET` or `POST session/suspend`, `POST session/resume` | [Pauses](#pausing-the-game) the game. Nightjar on Android uses only these. |
+| `GET session/curtain`, `POST session/curtain/dismiss` | How far the application's start is, and [lifts the screen](#launch-curtain) that hides it. Only with `[stream].launch_curtain`. |
 | `GET stream/doctor`, `POST stream/doctor/apply` | [Why frames are late](#stream-doctor), and a remedy to try |
 | `GET wake` | The [network adapters](#waking-the-pc-and-the-way-to-it) that can wake the PC |
 | `GET pairing/requests`, `POST pairing/approve`, `pairing/deny` | [Lets another device in](#pairing) |
 | `GET power`, `POST power/restart`, `power/shutdown`, `power/hibernate` | [Turns the PC off](#turning-the-pc-off) |
 
 Features: `library`, `session`, `session.close_game`, `session.continue_here`,
-`session.quick_suspend`, `stream.doctor_v2`, `clipboard.image`, `wake`, and
+`session.quick_suspend`, `stream.doctor_v2`, `clipboard.image`, `wake`,
+`session.launch_curtain` with `[stream].launch_curtain`, and
 `power.restart`, `power.shutdown` and `power.hibernate` when logind allows them, and
 `pairing.approve` while pairing is on.
 `host_control` stands for the permission to use other devices' sessions.
@@ -625,10 +627,22 @@ screen**.
 | Attention needed, "update" | Steam's logs say that it updates the game. |
 | Attention needed, "prompt" | Steam was in front for 20 s and has not started the game: it may want a sign-in or an answer. In Game Mode all of Steam is one window, so its title tells nothing. |
 | Ready | A window that is not Steam's was in front for half a second. At once for a client that comes while the application is in front. |
+| Dismissed | The player lifted the screen through the native API. |
 | Timed out | 45 s after the stream started. |
 
 Steam's own window counts as the application when Steam itself was launched, or
-once the game has ended. Nothing more is sent after ready or timed out.
+once the game has ended. Nothing more is sent after ready, dismissed or timed out.
+
+The [native API](#native-api) shows the same at `session/curtain`, from the launch on
+(`preparing`, then `starting_app`, before the stream runs):
+
+- `POST session/curtain/dismiss` lifts the screen for the client that owns the session. It
+  needs no other permission, as ending its own session does not, and repeating it is safe.
+  Nightjar sends it for **Show PC screen**, after it lifted the screen itself.
+- It holds for that client's later streams, so a reconnect does not cover the start again,
+  and ends when another client takes the session over.
+- A client without the permission to use other devices' sessions is told of another one's
+  curtain what it is told without a session.
 
 ### Pausing the game
 
@@ -717,7 +731,9 @@ cargo test -p moonshine-core --lib -- app_scanner::catalog webserver steam_insta
   and with a GPU and Xwayland
   `xwayland_tests::the_keymap_follows_the_clients_keyboard`.
 - Launch curtain: `control::launch_curtain::tests`,
-  `control::tests::enet::the_launch_curtain_follows_the_window_for_a_client_that_asked`.
+  `control::tests::enet::the_launch_curtain_follows_the_window_for_a_client_that_asked`,
+  `lifecycle_tests::the_launch_curtain_is_lifted_by_its_player` and
+  `native_api_tests::the_launch_curtain_is_offered_when_it_is_on_and_lifted_by_its_player`.
 - Pausing: `sandbox::freezer::tests`, `control::pause::tests`,
   `control::tests::enet::a_paused_game_gets_no_input_and_runs_for_the_next_stream`,
   `control::tests::enet::an_abandoned_game_is_paused_until_the_next_stream`,

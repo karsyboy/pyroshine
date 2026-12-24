@@ -837,8 +837,32 @@ mod enet {
 		}));
 		client.pump(Duration::from_millis(700)).await;
 		assert_eq!(phases(&client, &KEY).last(), Some(&5), "ready");
+		let shown = |server: &Server| server.presence().curtain.map(|shown| shown.phase);
+		assert_eq!(shown(&server), Some(super::super::CurtainPhase::Ready));
 
-		server.resume(AuthorizationGeneration::new(3), NEW_KEY);
+		// The player of the next stream wants to see the start.
+		const LIFTING_KEY: [u8; 16] = [9; 16];
+		server.foreground_tx.send_replace(None);
+		let mut next = server.authorization_tx.borrow().clone();
+		server.resume(AuthorizationGeneration::new(3), LIFTING_KEY);
+		next = server
+			.authorization_tx
+			.borrow()
+			.clone()
+			.with_options(next.options().clone());
+		server.authorization_tx.send_replace(next);
+		let mut lifting = server.connect().await;
+		lifting.send(&LIFTING_KEY, &start_b()).await;
+		lifting.pump(Duration::from_millis(100)).await;
+		assert_eq!(phases(&lifting, &LIFTING_KEY), [1]);
+		server
+			.authorization_tx
+			.send_modify(|authorization| assert!(authorization.set_curtain_lifted(true)));
+		lifting.pump(Duration::from_millis(2500)).await;
+		assert_eq!(phases(&lifting, &LIFTING_KEY), [1, 6], "at once and only once");
+		assert_eq!(shown(&server), Some(super::super::CurtainPhase::Dismissed));
+
+		server.resume(AuthorizationGeneration::new(4), NEW_KEY);
 		let mut plain = server.connect().await;
 		plain.send(&NEW_KEY, &start_b()).await;
 		plain.pump(Duration::from_millis(100)).await;
@@ -1342,6 +1366,7 @@ mod enet {
 			generation: AuthorizationGeneration::new(1),
 			attached: false,
 			was_attached: false,
+			..Default::default()
 		};
 		let mut started = server.presence.clone();
 		tokio::time::timeout(
@@ -1367,6 +1392,7 @@ mod enet {
 				generation: AuthorizationGeneration::new(1),
 				attached: false,
 				was_attached: true,
+				..Default::default()
 			},
 			"a disconnect retains a detached session"
 		);
@@ -1380,6 +1406,7 @@ mod enet {
 				generation: AuthorizationGeneration::new(2),
 				attached: false,
 				was_attached: false,
+				..Default::default()
 			},
 			"a resumed generation waits for its own client"
 		);
@@ -1391,6 +1418,7 @@ mod enet {
 				generation: AuthorizationGeneration::new(2),
 				attached: true,
 				was_attached: true,
+				..Default::default()
 			}
 		);
 

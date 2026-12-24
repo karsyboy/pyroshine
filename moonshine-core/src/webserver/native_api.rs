@@ -28,9 +28,10 @@ use crate::app_scanner::play_data::PlayRecords;
 use crate::app_scanner::{CatalogEntry, CatalogSnapshot, Origin, ScannerKind, app_uuid};
 use crate::sandbox::FreezeError;
 use crate::session::error::SessionError;
-use crate::session::manager::{ClientSession, SessionOwner};
+use crate::session::manager::{ClientCurtain, ClientSession, SessionOwner};
 use crate::session::pause::GamePause;
 use crate::session::status::SessionPhase;
+use crate::session::stream::control::{CurtainPhase, ShownCurtain};
 
 pub(super) const PREFIX: &str = "/api/native/v1/";
 /// `NativeApiVersion` in `/serverinfo`.
@@ -159,6 +160,14 @@ impl Webserver {
 			(Method::GET, "library") => self.native_library(client, known.as_deref()).await,
 			(Method::GET, "wake") => super::wake::status(caller.local_address.map(|local| local.ip())).await,
 			(Method::GET, "session") => self.native_session(client, permissions).await,
+			(Method::GET, "session/curtain") if self.offers.launch_curtain => self.curtain(client, permissions).await,
+			(Method::POST, "session/curtain/dismiss") if self.offers.launch_curtain => {
+				match self.session_manager.lift_curtain(client).await {
+					Ok(()) => self.curtain(client, permissions).await,
+					Err(SessionError::NoSession) => Err(Refusal::no_session()),
+					Err(_) => Err(Refusal::not_owner()),
+				}
+			},
 			(Method::POST, "session/continue-here") => self.continue_here(client, permissions).await,
 			(Method::POST, "session/disconnect") => self.end_stream(client, permissions).await,
 			// Promises that the game keeps running. Game Mode's lives in its session
@@ -195,6 +204,15 @@ impl Webserver {
 			},
 			_ => Err(Refusal::not_offered()),
 		}
+	}
+
+	/// How far the start of the application is, as the control stream tells it.
+	async fn curtain(&self, client: &str, permissions: ClientPermissions) -> Answer {
+		let curtain = self.session_manager.client_curtain(client).await;
+		Ok(json_response(
+			StatusCode::OK,
+			&curtain_view(curtain.as_ref(), permissions),
+		))
 	}
 
 	/// End the client's stream; its session, and the game, go on.
@@ -255,6 +273,9 @@ impl Webserver {
 		.to_vec();
 		features.extend(super::listening::FEATURES.map(String::from));
 		features.extend(self.power_features().await);
+		if self.offers.launch_curtain {
+			features.push("session.launch_curtain".into());
+		}
 		if self.webserver_config.enable_pairing {
 			features.push("pairing.approve".into());
 		}
@@ -542,6 +563,31 @@ fn session_view(
 	// Changes with everything above. JavaScript could not hold all 64 bits.
 	view["revision"] = (hash(&view.to_string()) >> 16).into();
 	view
+}
+
+/// The launch curtain for a client. One that may not see what others play is told
+/// the same as without a session.
+fn curtain_view(curtain: Option<&ClientCurtain>, permissions: ClientPermissions) -> Value {
+	let curtain = curtain.filter(|curtain| curtain.owner == SessionOwner::You || permissions.other_sessions);
+	let shown = curtain.map_or(ShownCurtain::new(CurtainPhase::Ready), |curtain| curtain.shown);
+	json!({
+		"revision": curtain.map_or(0, |curtain| curtain.revision),
+		"active": shown.phase.covers(),
+		"phase": shown.phase.id(),
+		"dismissible": shown.phase.covers() && curtain.is_some_and(|curtain| curtain.owner == SessionOwner::You),
+		"elapsed_ms": curtain.map_or(0, |curtain| {
+			curtain.started_at.elapsed().unwrap_or_default().as_millis() as u64
+		}),
+		"prompt": shown.prompt.id().map(|kind| json!({
+			// Only Steam's own state tells of one.
+			"launcher": "steam",
+			"kind": kind,
+			// All of Steam is one window, whose title says nothing.
+			"window_title": "",
+			"since_unix_ms": unix_ms(shown.prompt_since),
+		})),
+		"reason": shown.phase.reason(),
+	})
 }
 
 /// Pause or resume; the reason if that failed.

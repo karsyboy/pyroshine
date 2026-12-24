@@ -306,6 +306,74 @@ async fn a_session_is_shown_and_ended_as_the_client_is_allowed() {
 	);
 }
 
+#[tokio::test]
+async fn the_launch_curtain_is_offered_when_it_is_on_and_lifted_by_its_player() {
+	let mut host = host().await;
+	let dismiss = "session/curtain/dismiss";
+	let offered = async |host: &Fixture| {
+		let features = host.get("owner", "capabilities").await["features"].clone();
+		features.as_array().unwrap().contains(&json!("session.launch_curtain"))
+	};
+	assert!(!offered(&host).await);
+	let refused = |answer: Answer| (answer.status, answer.body["error"]["code"].clone());
+	for (method, route) in [("GET", "session/curtain"), ("POST", dismiss)] {
+		let answer = host.native(Some("owner"), method, route, "", "").await;
+		assert_eq!(refused(answer), (404, json!("not_found")), "{route}");
+	}
+	host.server.offers.launch_curtain = true;
+	assert!(offered(&host).await);
+	let none = host.get("restricted", "session/curtain").await;
+	assert_eq!((&none["active"], &none["phase"]), (&json!(false), &json!("ready")));
+	assert_eq!(refused(host.post("owner", dismiss).await), (409, json!("no_session")));
+
+	let mut context = session_context(PEER.parse::<SocketAddr>().unwrap().ip());
+	context.client_identity = Some("owner".into());
+	context.options.launch_curtain = true;
+	let _foreground = host.server.session_manager.reporting_session_for_test(context).await;
+	let own = host.get("owner", "session/curtain").await;
+	assert_eq!(
+		(&own["active"], &own["phase"], &own["dismissible"], &own["prompt"]),
+		(&json!(true), &json!("starting_app"), &json!(true), &Value::Null)
+	);
+	let trusted = host.get("trusted", "session/curtain").await;
+	assert_eq!(
+		(&trusted["active"], &trusted["dismissible"]),
+		(&json!(true), &json!(false))
+	);
+	assert_eq!(
+		host.get("restricted", "session/curtain").await,
+		none,
+		"it may not see what others play"
+	);
+	for client in ["restricted", "trusted"] {
+		assert_eq!(
+			refused(host.post(client, dismiss).await),
+			(409, json!("not_session_owner"))
+		);
+	}
+	assert_eq!(
+		refused(host.native(None, "POST", dismiss, "", "{}").await),
+		(403, json!("not_paired"))
+	);
+	let answer = host.native(Some("owner"), "POST", dismiss, "", "{\"all\":true}").await;
+	assert_eq!(refused(answer), (400, json!("invalid_request")));
+	assert_eq!(host.get("owner", "session/curtain").await["active"], true);
+
+	for _ in 0..2 {
+		let lifted = host.post("owner", dismiss).await;
+		assert_eq!(
+			(
+				lifted.status,
+				&lifted.body["phase"],
+				&lifted.body["active"],
+				&lifted.body["revision"]
+			),
+			(200, &json!("dismissed"), &json!(false), &json!(2)),
+			"repeating it is safe"
+		);
+	}
+}
+
 /// Whether `logind` was asked for something within the time an accepted request
 /// takes, and for what.
 async fn done(logind: &FakeLogind) -> Vec<&'static str> {

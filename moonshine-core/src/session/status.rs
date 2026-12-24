@@ -8,9 +8,9 @@
 //!
 //! The manager publishes a [`ManagerStatus`] snapshot whenever its state
 //! changes and the control stream publishes [`ClientPresence`] whenever its
-//! active peer changes. [`derive_phase`] combines both into the public
+//! active peer or that peer's launch curtain changes. [`derive_phase`] combines both into the public
 //! [`SessionPhase`]. Neither publication is on a media path: both happen on
-//! lifecycle transitions and peer ownership changes only.
+//! lifecycle transitions, peer ownership and launch curtain changes only.
 
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::ids::SessionEpoch;
@@ -20,6 +20,7 @@ pub use moonshine_management::dto::SessionPhase;
 
 use crate::session::failure::StopCause;
 use crate::session::manager::SessionShutdownReason;
+use crate::session::stream::control::ShownCurtain;
 
 /// Manager transition in progress, as visible to status consumers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +146,8 @@ pub struct ClientPresence {
 	/// A peer has owned this generation (it may still own it). Together with
 	/// `attached == false` this means the client left (disconnect or timeout).
 	pub was_attached: bool,
+	/// What the attached client was last told about its launch curtain.
+	pub(crate) curtain: Option<ShownCurtain>,
 }
 
 /// Combine manager and control-stream state into the public phase.
@@ -288,6 +291,7 @@ mod tests {
 			generation,
 			attached,
 			was_attached,
+			..Default::default()
 		}
 	}
 

@@ -50,7 +50,7 @@ pub(crate) mod roaming;
 
 pub(in crate::session::stream) use self::cipher::ControlCipher;
 use self::connection::{ClientMedia, run_control_loop};
-pub(crate) use self::launch_curtain::LaunchProgress;
+pub(crate) use self::launch_curtain::{LaunchProgress, Phase as CurtainPhase, ShownCurtain};
 pub use self::pc_commands::PcCommand;
 pub(crate) use self::pc_commands::validate as validate_pc_commands;
 pub(in crate::session::stream) use self::protocol::ControlParseError;
