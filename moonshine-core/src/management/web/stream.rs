@@ -547,6 +547,7 @@ fn negotiate(management: &Management, request: &StreamRequest, peer: IpAddr) -> 
 		AudioChannels::Stereo => 0x3,
 		AudioChannels::Surround51 => 0x3f,
 		AudioChannels::Surround71 => 0x63f,
+		AudioChannels::Surround714 => 0x2d63f,
 	};
 	let mut audio_config = AudioConfig::from_channels(channels, channel_mask, channels == AudioChannels::Stereo);
 	audio_config.opus_complexity = config.stream.audio.opus_complexity;
@@ -559,6 +560,7 @@ fn negotiate(management: &Management, request: &StreamRequest, peer: IpAddr) -> 
 		encrypt_audio: false,
 		listening: config.stream.audio.listening(),
 		sound_on_pc: false,
+		..Default::default()
 	};
 
 	let fec_percent = config.stream.video.fec_percentage.min(100);

@@ -257,7 +257,7 @@ pub struct AudioDetails {
 	pub channel_mask: u32,
 	/// GameStream high-quality surround layout (one mono Opus stream per channel).
 	pub high_quality: bool,
-	/// The Opus bitrate encoded, after the packet-size limit of the packet duration.
+	/// The bitrate encoded, after Opus's packet-size limit of the packet duration.
 	pub opus_bitrate_bps: u32,
 	pub packet_duration_ms: u32,
 	pub encrypted: bool,
@@ -273,6 +273,10 @@ pub struct AudioDetails {
 	/// Capture and encoding sample rate. Zero from older daemons.
 	#[serde(default)]
 	pub sample_rate_hz: u32,
+	/// `opus`, or `pcm` for lossless sound, without the Opus fields' meaning.
+	/// Absent from older daemons.
+	#[serde(default)]
+	pub codec: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1562,7 +1566,7 @@ mod tests {
 			"encrypted": true,
 		}))
 		.unwrap();
-		assert_eq!(audio.quality, None);
+		assert_eq!((audio.quality, audio.codec), (None, None));
 		assert_eq!(
 			(audio.opus_streams, audio.opus_coupled_streams, audio.sample_rate_hz),
 			(0, 0, 0)

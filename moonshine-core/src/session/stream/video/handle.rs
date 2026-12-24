@@ -9,6 +9,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 // production sender so its datagrams leave with the stream's GSO cadence and pacing.
 use super::adaptation::AdaptationSource;
 use super::transport::fec::{FrameFecStatus, LossReport};
+use crate::session::stream::audio::Repeats;
 
 use super::context::VideoStreamContext;
 use super::transport::VideoPacketMessage;
@@ -31,6 +32,7 @@ pub(crate) struct VideoStreamHandle {
 	pub(super) reset_tx: std::sync::mpsc::Sender<pipeline::EpochActivation>,
 	pub(super) fec_feedback_tx: watch::Sender<FrameFecStatus>,
 	pub(super) loss_report_tx: watch::Sender<LossReport>,
+	pub(super) audio_repeats: std::sync::Arc<Repeats>,
 	/// Totals of the client's FEC reports, for management telemetry.
 	pub(super) counters: std::sync::Arc<crate::session::stream::counters::StreamCounters>,
 	/// Times and rates for the client's statistics overlay.
@@ -214,7 +216,13 @@ impl VideoStreamHandle {
 	/// What the client's link lost lately.
 	pub(crate) fn report_loss(&self, report: LossReport) {
 		self.counters.record_loss_report(&report);
+		self.audio_repeats.report(report.lost(), std::time::Instant::now());
 		self.loss_report_tx.send_replace(report);
+	}
+
+	/// Whether audio packets are sent twice, by what the client's link loses.
+	pub(crate) fn audio_repeats(&self) -> &std::sync::Arc<Repeats> {
+		&self.audio_repeats
 	}
 
 	/// The stream's start latch, for external triggering (e.g. bench binary).
@@ -239,6 +247,7 @@ impl VideoStreamHandle {
 			reset_tx: std::sync::mpsc::channel().0,
 			fec_feedback_tx: watch::channel(FrameFecStatus::default()).0,
 			loss_report_tx: watch::channel(LossReport::default()).0,
+			audio_repeats: Default::default(),
 			counters: Default::default(),
 			telemetry: Default::default(),
 			stats: broadcast::channel(256).0,

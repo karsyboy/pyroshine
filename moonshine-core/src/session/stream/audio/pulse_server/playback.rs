@@ -6,9 +6,10 @@ use pulseaudio::protocol::{self as pulse};
 use super::Error;
 use super::client::ClientWriter;
 use super::dyn_buffer::DynPlaybackBuffer;
+use crate::session::stream::audio::buffer::MAX_CHANNELS;
 
-/// Pre-allocated zero-volume slice for muted streams (up to 8 channels).
-const ZERO_VOL: [f32; 8] = [0.0; 8];
+/// Pre-allocated zero-volume slice for muted streams.
+const ZERO_VOL: [f32; MAX_CHANNELS] = [0.0; MAX_CHANNELS];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StreamState {

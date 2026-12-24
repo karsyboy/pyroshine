@@ -210,49 +210,55 @@ mod tests {
 		use crate::session::stream::MediaDemand;
 		use async_shutdown::ShutdownManager;
 
-		let directory = tempfile::tempdir().unwrap();
-		let path = directory.path().join("native");
-		let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-		let (frame_tx, frame_rx): (_, AudioFrameReceiver) = audio_frame_channel(16);
-		let (recycle, frame_recycle_rx) = crossbeam_channel::bounded(16);
-		let (_reconfigure, reconfigure_rx) = crossbeam_channel::unbounded();
-		let demand = MediaDemand::new();
-		demand.set(true);
-		let stop = ShutdownManager::<SessionShutdownReason>::new();
-		PulseServer::spawn(
-			listener,
-			PulseServerConfig {
-				channels: 2,
-				packet_duration_ms: 10,
-				frame_tx,
-				frame_recycle_rx,
-				reconfigure_rx,
-				generation: AuthorizationGeneration::new(1),
-				demand,
-				microphone: None,
-				counters: Default::default(),
-			},
-			stop.clone(),
-		)
-		.unwrap();
-		let speakers = Speakers::start(2, path);
-		let loudest = tokio::task::spawn_blocking(move || {
-			let mut loudest = 0f32;
-			for n in 0..150usize {
-				let packet: Vec<f32> = (0..960)
-					.map(|i| ((n * 480 + i / 2) as f32 * 440.0 / 48_000.0 * std::f32::consts::TAU).sin() / 2.0)
-					.collect();
-				speakers.play(&packet);
-				if let Ok(frame) = frame_rx.recv_timeout(Duration::from_millis(10)) {
-					loudest = frame.buf.iter().fold(loudest, |peak, sample| peak.max(sample.abs()));
-					let _ = recycle.try_send(frame);
+		for channels in [2, 12] {
+			let directory = tempfile::tempdir().unwrap();
+			let path = directory.path().join("native");
+			let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+			let (frame_tx, frame_rx): (_, AudioFrameReceiver) = audio_frame_channel(16);
+			let (recycle, frame_recycle_rx) = crossbeam_channel::bounded(16);
+			let (_reconfigure, reconfigure_rx) = crossbeam_channel::unbounded();
+			let demand = MediaDemand::new();
+			demand.set(true);
+			let stop = ShutdownManager::<SessionShutdownReason>::new();
+			PulseServer::spawn(
+				listener,
+				PulseServerConfig {
+					channels,
+					packet_duration_ms: 10,
+					frame_tx,
+					frame_recycle_rx,
+					reconfigure_rx,
+					generation: AuthorizationGeneration::new(1),
+					demand,
+					microphone: None,
+					counters: Default::default(),
+				},
+				stop.clone(),
+			)
+			.unwrap();
+			let speakers = Speakers::start(channels, path);
+			let loudest = tokio::task::spawn_blocking(move || {
+				let mut loudest = 0f32;
+				for n in 0..150usize {
+					let packet: Vec<f32> = (0..480 * usize::from(channels))
+						.map(|i| {
+							((n * 480 + i / usize::from(channels)) as f32 * 440.0 / 48_000.0 * std::f32::consts::TAU)
+								.sin()
+								/ 2.0
+						})
+						.collect();
+					speakers.play(&packet);
+					if let Ok(frame) = frame_rx.recv_timeout(Duration::from_millis(10)) {
+						loudest = frame.buf.iter().fold(loudest, |peak, sample| peak.max(sample.abs()));
+						let _ = recycle.try_send(frame);
+					}
 				}
-			}
-			loudest
-		})
-		.await
-		.unwrap();
-		stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
-		assert!(loudest > 0.3, "the mix peaked at {loudest}");
+				loudest
+			})
+			.await
+			.unwrap();
+			stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
+			assert!(loudest > 0.3, "{channels} channels: the mix peaked at {loudest}");
+		}
 	}
 }

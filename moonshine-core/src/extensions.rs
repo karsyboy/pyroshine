@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::hardware_metrics;
 use crate::session::capture::phase_lock;
 use crate::session::live_mode::ModeRequest;
+use crate::session::stream::audio::{OPUS_HIGH_SURROUND714, OPUS_SURROUND714, pcm};
 use crate::session::stream::control::input::gamepad::ControllerIdentity;
 use crate::session::stream::control::input::touch::BARREL_ROLL_VERSION;
 use crate::session::stream::control::{
@@ -109,6 +110,19 @@ pub(crate) fn describe_lines(offers: SessionOffers) -> String {
 		ids.join(","),
 		roaming::VERSION
 	);
+	// PCM beside Opus, for a client that asks for it. The PCM format also says
+	// that the host repeats audio packets when it is asked to.
+	lines += &format!(
+		"a=x-rl-audio.codecs:{}\r\na=x-rl-audio.pcmFormats:{}\r\n",
+		pcm::OFFERED_CODECS,
+		pcm::OFFERED_PCM_FORMAT
+	);
+	// 7.1.4 in normal and high quality; `surround-params` lists both, too.
+	lines += &format!(
+		"a=x-rl-audio.layout714:{}\r\na=x-rl-audio.layout714Hq:{}\r\n",
+		OPUS_SURROUND714.comma_params(),
+		OPUS_HIGH_SURROUND714.comma_params()
+	);
 	// Desktop Mode takes no pen.
 	if offers.game_mode {
 		lines += &format!("a=x-ss-general.penBarrelRoll:{BARREL_ROLL_VERSION}\r\n");
@@ -140,9 +154,13 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 	// Nightjar then names each controller's USB identity before its arrival,
 	// from which the native virtual models are chosen, lists its controllers at a
 	// launch and names the pad picked for a game. By the platform it names
-	// keys and picks its built-in shortcuts.
+	// keys and picks its built-in shortcuts. The audio layouts are bits: stereo,
+	// 5.1, 7.1 and 7.1.4.
 	format!(
-		"<ControllerIdentityVersion>{}</ControllerIdentityVersion>\
+		"<AudioCodecs>{}</AudioCodecs>\
+		 <AudioHiResPcmVersion>{}</AudioHiResPcmVersion>\
+		 <AudioLayouts>15</AudioLayouts>\
+		 <ControllerIdentityVersion>{}</ControllerIdentityVersion>\
 		 <ControllerPreparation>1</ControllerPreparation>\
 		 <CursorShapeVersion>{}</CursorShapeVersion>\
 		 <FecControlVersion>{}</FecControlVersion>\
@@ -153,6 +171,8 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 		 <PenBarrelRollVersion>{}</PenBarrelRollVersion>\
 		 <PipelineRatesVersion>{}</PipelineRatesVersion>\
 		 <QuickSuspendVersion>{}</QuickSuspendVersion>{optional}",
+		pcm::OFFERED_CODECS,
+		pcm::HIRES_VERSION,
 		ControllerIdentity::VERSION,
 		cursor::VERSION,
 		LossReport::VERSION,

@@ -442,13 +442,16 @@ ignore that variable, and SDL3 (with SDL2 through sdl2-compat) and OpenAL Soft
 prefer PipeWire, so the sandbox's `PIPEWIRE_REMOTE` names a socket that never
 exists: they fail to reach the user's PipeWire, whose devices are the host's,
 and fall back to PulseAudio. It mixes and converts
-application streams into the negotiated layout (stereo, 5.1 or 7.1). The
-encoder produces Opus packets of the negotiated duration (5 or 10 ms) and
-encrypts the payload in place when AES-CBC is negotiated. Each RTP packet
+application streams into the negotiated layout (stereo, 5.1, 7.1 or 7.1.4). The
+encoder produces Opus packets of the negotiated duration (5 or 10 ms), or packs
+the samples into PCM packets for a client that asks for lossless sound (`pcm.rs`),
+and encrypts the payload in place when AES-CBC is negotiated. Each RTP packet
 contributes to two parity rows before it goes to the UDP sender. Every fourth
 packet completes the rows, which use Moonlight's fixed audio coefficients.
 Opus bitrate is bounded by Moonlight's 1400-byte audio packet
-limit. Encoding is in `encoder.rs`, RTP packets and parity in `rtp.rs`, and
+limit. While the client's video reports show loss, a client that takes repeats gets
+each data packet twice (`redundancy.rs`), and the video encoder's budget shrinks by
+as much. Encoding is in `encoder.rs`, RTP packets and parity in `rtp.rs`, and
 endpoint discovery and sending in `delivery.rs`. Reconnects follow the epoch barrier described under negotiation.
 
 The client chooses the layout; the Opus bitrate comes from

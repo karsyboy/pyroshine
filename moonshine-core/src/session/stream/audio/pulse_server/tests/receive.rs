@@ -754,7 +754,7 @@ async fn real_pulse_clients_play_every_layout_and_may_vanish() {
 		std::env::var_os("MOONSHINE_TEST_PULSE_CLIENT").is_some(),
 		"set MOONSHINE_TEST_PULSE_CLIENT=1"
 	);
-	for channels in [2u8, 6, 8] {
+	for channels in [2u8, 6, 8, 12] {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("native");
 		let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();

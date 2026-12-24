@@ -47,6 +47,10 @@ pub(super) fn sink_channel_map_names(channels: u8) -> &'static str {
 	match channels {
 		6 => "front-left,front-right,front-center,lfe,rear-left,rear-right",
 		8 => "front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right",
+		12 => {
+			"front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right,\
+			 top-front-left,top-front-right,top-rear-left,top-rear-right"
+		},
 		_ => "front-left,front-right",
 	}
 }
@@ -73,6 +77,7 @@ impl ServerState {
 		let port_name = match channels {
 			6 => c"Surround 5.1 Output",
 			8 => c"Surround 7.1 Output",
+			12 => c"Surround 7.1.4 Output",
 			_ => c"Stereo Output",
 		};
 		let mut sink = pulse::SinkInfo::new_dummy(1);

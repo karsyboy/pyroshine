@@ -312,7 +312,7 @@ impl PulseServer {
 
 	fn reconfigure(&mut self, channels: u8, packet_duration_ms: u32) -> Result<(), Error> {
 		let channels = match channels {
-			6 | 8 => channels,
+			6 | 8 | 12 => channels,
 			_ => 2,
 		};
 		let clock_rate_hz = clock_rate_hz(packet_duration_ms)?;
