@@ -1,3 +1,7 @@
+import DialogTitle from "@mui/material/DialogTitle";
+import DialogContent from "@mui/material/DialogContent";
+import DialogActions from "@mui/material/DialogActions";
+import Dialog from "@mui/material/Dialog";
 import { useEffect, useRef, useState } from "react";
 import Alert from "@mui/material/Alert";
 import Autocomplete from "@mui/material/Autocomplete";
@@ -30,7 +34,7 @@ import QrCode2 from "@mui/icons-material/QrCode2";
 import PhonelinkLock from "@mui/icons-material/PhonelinkLock";
 import { encode } from "uqr";
 import { api, errorKind, errorMessage } from "../api/client";
-import type { ClientPermissions, ClientSettings, PairedClient, PairingLink, PendingPairing } from "../api/types";
+import type { ClientPermissions, ClientProfile, ClientSettings, DisplayLuminance, EffectiveClientProfile, PairedClient, PairingLink, PendingPairing } from "../api/types";
 import { ConfirmDialog, PageHeader } from "../components/common";
 import { useDaemon, useNow } from "../state/daemon";
 import { fingerprint, relative } from "../util/format";
@@ -370,9 +374,176 @@ function ProfileSetting({
   );
 }
 
+const familyLabels = {
+  auto: "Auto",
+  mac_enhanced: "macOS Enhanced",
+  qt_v_plus: "Qt V+",
+  moonlight_apple: "Moonlight Apple",
+  void_link: "VoidLink",
+} satisfies Record<ClientProfile["family"], string>;
+
+const compatibilityLabels = {
+  auto: "Auto",
+  standard: "Standard",
+  foundation: "Foundation",
+} satisfies Record<ClientProfile["compatibility"], string>;
+
+const sourceLabels = {
+  manual: "manual",
+  detected: "detected at authorization",
+  unknown: "no family hint",
+  conflicting: "conflicting family hints",
+} satisfies Record<EffectiveClientProfile["family_source"], string>;
+
+const autoHdrFields = [
+  ["peak_nits", "Peak (nit)", 100, 10000],
+  ["sdr_white_nits", "SDR white (nit)", 80, 500],
+  ["middle_gray_nits", "Middle gray (nit)", 1, 200],
+  ["intensity_percent", "Intensity (%)", 0, 100],
+  ["contrast_percent", "Contrast (%)", 50, 200],
+  ["saturation_percent", "Saturation (%)", 0, 200],
+] as const;
+
+const luminanceFields = [
+  ["min_nits", "Minimum (nit)"],
+  ["max_nits", "Peak (nit)"],
+  ["max_average_nits", "Maximum average (nit)"],
+] as const;
+
+const luminanceSources = { manual: "Manual", client: "Client", host: "Host reference" };
+
+function describeLuminance(limits: DisplayLuminance) {
+  return `${limits.min_nits}–${limits.max_nits} nit · ${limits.max_average_nits} nit max average`;
+}
+
+function ClientProfileEditor({ client, close }: { client: PairedClient; close: () => void }) {
+  const [profile, setProfile] = useState<ClientProfile>(client.settings.profile ?? { family: "auto", compatibility: "auto" });
+  const [manual, setManual] = useState(!!profile.luminance);
+  const [limits, setLimits] = useState(() => ({
+    min_nits: profile.luminance?.min_nits.toString() ?? "",
+    max_nits: profile.luminance?.max_nits.toString() ?? "",
+    max_average_nits: profile.luminance?.max_average_nits.toString() ?? "",
+  }));
+  const incomplete = manual && luminanceFields.some(([key]) => limits[key] === "");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const save = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      await api.setClientSettings(client.fingerprint, { ...client.settings, profile: {
+        ...profile,
+        auto_hdr_tuning: profile.auto_hdr_tuning ?? null,
+        luminance: manual ? {
+          min_nits: Number(limits.min_nits),
+          max_nits: Number(limits.max_nits),
+          max_average_nits: Number(limits.max_average_nits),
+        } : null,
+      } });
+      close();
+    } catch (e) {
+      setError(errorMessage(e));
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Dialog open onClose={saving ? undefined : close} aria-labelledby="client-profile-title" fullWidth maxWidth="xs">
+      <DialogTitle id="client-profile-title">Game Mode profile</DialogTitle>
+      <DialogContent>
+        <Stack sx={{ gap: 2, pt: 1 }}>
+          <Typography variant="body2" color="text.secondary">
+            {client.label ?? "Unnamed client"} · {fingerprint(client.fingerprint)}
+          </Typography>
+          <TextField
+            select
+            label="Family"
+            value={profile.family}
+            disabled={saving}
+            onChange={(event) => setProfile({ ...profile, family: event.target.value as ClientProfile["family"] })}
+          >
+            {Object.entries(familyLabels).map(([value, label]) => <MenuItem key={value} value={value}>{label}</MenuItem>)}
+          </TextField>
+          <TextField
+            select
+            label="Compatibility"
+            value={profile.compatibility}
+            disabled={saving}
+            onChange={(event) =>
+              setProfile({ ...profile, compatibility: event.target.value as ClientProfile["compatibility"] })
+            }
+          >
+            {Object.entries(compatibilityLabels).map(([value, label]) => <MenuItem key={value} value={value}>{label}</MenuItem>)}
+          </TextField>
+          <TextField
+            select
+            label="HDR display luminance"
+            value={manual ? "manual" : "auto"}
+            disabled={saving}
+            onChange={(event) => setManual(event.target.value === "manual")}
+            helperText="Applies to Game Mode PQ on next launch or resume."
+          >
+            <MenuItem value="auto">Automatic</MenuItem>
+            <MenuItem value="manual">Manual</MenuItem>
+          </TextField>
+          <TextField
+            select
+            label="Auto HDR permission"
+            value={profile.auto_hdr_veto ? "block" : "allow"}
+            disabled={saving}
+            onChange={(event) => setProfile({ ...profile, auto_hdr_veto: event.target.value === "block" })}
+            helperText="Applies at next launch or resume."
+          >
+            <MenuItem value="allow">Follow application setting</MenuItem>
+            <MenuItem value="block">Block SDR expansion</MenuItem>
+          </TextField>
+          {!profile.auto_hdr_veto && autoHdrFields.map(([key, label, min, max]) => (
+            <TextField
+              key={key}
+              label={`Auto HDR ${label}`}
+              type="number"
+              value={profile.auto_hdr_tuning?.[key] ?? ""}
+              placeholder="Inherit"
+              disabled={saving}
+              onChange={(event) => {
+                const tuning = { ...profile.auto_hdr_tuning };
+                if (event.target.value === "") delete tuning[key];
+                else tuning[key] = Number(event.target.value);
+                setProfile({ ...profile, auto_hdr_tuning: Object.keys(tuning).length ? tuning : null });
+              }}
+              slotProps={{ htmlInput: { min, max, step: 1 } }}
+              helperText="Leave blank to inherit the application or global value."
+            />
+          ))}
+          {manual && luminanceFields.map(([key, label]) => (
+            <TextField
+              key={key}
+              label={label}
+              type="number"
+              required
+              value={limits[key]}
+              disabled={saving}
+              onChange={(event) => setLimits({ ...limits, [key]: event.target.value })}
+              slotProps={{ htmlInput: { step: "any" } }}
+            />
+          ))}
+          {error && <Alert severity="error">{error}</Alert>}
+        </Stack>
+      </DialogContent>
+      <DialogActions>
+        <Button onClick={close} disabled={saving}>Cancel</Button>
+        <Button variant="contained" disabled={saving || incomplete} onClick={() => void save()}>Save profile</Button>
+      </DialogActions>
+    </Dialog>
+  );
+}
+
 /// How one client's streams differ from the settings. Each change saves at once.
 export function ClientSettingsPanel({ client }: { client: PairedClient }) {
   const daemon = useDaemon();
+  const [editingProfile, setEditingProfile] = useState(false);
+  const authorized = client.authorized_profile;
   const [busy, setBusy] = useState(false);
   const { settings } = client;
   const limit = settings.frame_limit;
@@ -453,6 +624,16 @@ export function ClientSettingsPanel({ client }: { client: PairedClient }) {
           onSave={(steam_profile) => void change({ steam_profile })}
         />
       </Box>
+      <Stack direction="row" spacing={2} sx={{ mt: 2, alignItems: "center", flexWrap: "wrap" }}>
+        <Button size="small" disabled={busy} onClick={() => setEditingProfile(true)}>HDR and compatibility</Button>
+        {authorized && (
+          <Typography variant="caption" color="text.secondary">
+            Active profile: {authorized.family ? familyLabels[authorized.family] : "Unknown"} ({sourceLabels[authorized.family_source]})
+            {authorized.luminance && ` · ${luminanceSources[authorized.luminance.source]}: ${describeLuminance(authorized.luminance.limits)}`}
+          </Typography>
+        )}
+      </Stack>
+      {editingProfile && <ClientProfileEditor client={client} close={() => setEditingProfile(false)} />}
     </Box>
   );
 }
@@ -466,7 +647,7 @@ function ClientRow({ client }: { client: PairedClient }) {
   const [busy, setBusy] = useState(false);
   const [expanded, setExpanded] = useState<"permissions" | "settings" | null>(null);
   const toggle = (panel: "permissions" | "settings") => setExpanded(expanded === panel ? null : panel);
-  const changed = Object.values(client.settings).filter((value) => value !== null).length;
+  const changed = Object.values(client.settings).filter((value) => value != null).length;
   const limited = PERMISSIONS.filter(({ key, extra }) => !extra && !client.permissions[key]).length;
   const streaming = daemon.session?.phase !== "idle" && daemon.session?.phase !== undefined;
 
