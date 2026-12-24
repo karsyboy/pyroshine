@@ -503,6 +503,8 @@ impl ControlLoop {
 		self.forget_client().await?;
 		let asked = self.authorization_rx.borrow().options().launch_curtain;
 		self.launch_curtain.begin(asked, Instant::now());
+		let display = self.authorization_rx.borrow().options().display_luminance;
+		self.input.follow_display(display);
 		if had_owner {
 			self.input.reset().await?;
 		}
@@ -1036,6 +1038,10 @@ impl ControlLoop {
 			ControlMessage::KeyboardLayout(Some(layout)) => {
 				tracing::debug!(?layout, "The client's keyboard layout");
 				self.input.follow_keyboard(Some(layout));
+			},
+			ControlMessage::DisplayLuminance(Some(luminance)) => {
+				tracing::info!(?luminance, "The client's picture moved to another display");
+				self.input.follow_display(Some(luminance));
 			},
 			ControlMessage::PcCommand(Some(place)) => {
 				let allowed = self.authorization_rx.borrow().permissions().commands;

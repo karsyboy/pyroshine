@@ -87,6 +87,11 @@ env = { MOONSHINE_TEST_GPU = "1" }
 timeout = 120
 
 [[test]]
+name = "session::compositor::color_management::tests::games_are_told_how_bright_the_clients_display_is"
+requires = ["render-node", "xwayland"]
+timeout = 60
+
+[[test]]
 name = "session::compositor::color_management::tests::invalid_native_color_constructors_disconnect_only_the_offending_client"
 requires = ["render-node", "xwayland"]
 timeout = 120

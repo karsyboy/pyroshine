@@ -141,6 +141,9 @@ pub(crate) enum CaptureInputEvent {
 	/// The layout of the client's keyboard; `None` once it is gone. Desktop Mode
 	/// ignores it: the layout there is the desktop's.
 	KeyboardLayout(Option<KeyboardLayout>),
+	/// How bright the client's HDR display is; `None` when it does not know.
+	/// Desktop Mode ignores it: the desktop has displays of its own.
+	DisplayLuminance(Option<crate::session::display_luminance::DisplayLuminance>),
 	/// A key was pressed. `keycode` is a Linux evdev keycode.
 	KeyDown {
 		keycode: u32,

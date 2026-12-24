@@ -1,6 +1,5 @@
 //! The color-management and color-representation protocols.
 
-use crate::session::capture::frame::FrameColorSpace;
 use crate::session::compositor::state::MoonshineCompositor;
 use smithay::reexports::wayland_protocols::wp::color_management::v1::server::{
 	wp_color_management_output_v1, wp_color_management_surface_v1, wp_color_manager_v1, wp_image_description_v1,
@@ -14,13 +13,18 @@ use std::sync::Mutex;
 
 use super::description::{CreatorParams, ImageDescription, Primaries, TransferFunction};
 
+/// An identity that no other description has.
+pub(super) fn next_identity() -> u32 {
+	static ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+	ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(super) fn send_ready(resource: &wp_image_description_v1::WpImageDescriptionV1) {
-	static ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(3);
-	let id = ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	let id = next_identity();
 	if resource.version() >= 2 {
-		resource.ready2((id >> 32) as u32, id as u32);
+		resource.ready2(0, id);
 	} else {
-		resource.ready(id as u32);
+		resource.ready(id);
 	}
 }
 
@@ -177,12 +181,12 @@ impl Dispatch<wp_color_manager_v1::WpColorManagerV1, ()> for MoonshineCompositor
 
 			wp_color_manager_v1::Request::GetSurfaceFeedback { id, surface } => {
 				let resource = data_init.init(id, ColorSurfaceFeedbackData { _surface: surface });
-				if resource.version() >= 2 {
-					resource.preferred_changed2(0, if state.hdr { 2 } else { 1 });
-				} else {
-					resource.preferred_changed(if state.hdr { 2 } else { 1 });
-				}
 				if let Some(cm) = &mut state.color_management {
+					if resource.version() >= 2 {
+						resource.preferred_changed2(0, cm.preferred_identity);
+					} else {
+						resource.preferred_changed(cm.preferred_identity);
+					}
 					cm.feedback.push(resource);
 				}
 			},
@@ -361,7 +365,19 @@ impl Dispatch<wp_image_description_v1::WpImageDescriptionV1, ImageDescriptionUse
 						info.tf_named(wp_color_manager_v1::TransferFunction::St2084Pq);
 						// PQ: 0–10000 cd/m², SDR reference white 203 cd/m².
 						info.luminances(0, 10000, 203);
-						info.target_luminance(0, 10000);
+						match data.desc.mastering_luminance {
+							// What the client's display can show.
+							Some((min, max)) => {
+								info.target_luminance(min, max / 10_000);
+								if let Some(max_cll) = data.desc.max_cll {
+									info.target_max_cll(max_cll);
+								}
+								if let Some(max_fall) = data.desc.max_fall {
+									info.target_max_fall(max_fall);
+								}
+							},
+							None => info.target_luminance(0, 10000),
+						}
 					},
 					TransferFunction::ScrgbLinear => {
 						info.tf_named(wp_color_manager_v1::TransferFunction::ExtLinear);
@@ -406,11 +422,10 @@ impl Dispatch<wp_color_management_output_v1::WpColorManagementOutputV1, ColorOut
 
 			wp_color_management_output_v1::Request::GetImageDescription { image_description } => {
 				// Return a BT.2020+PQ description if HDR is active, otherwise sRGB.
-				let desc = if state.color_management.as_ref().is_some_and(|cm| cm.hdr) {
-					ImageDescription::bt2020_pq()
-				} else {
-					ImageDescription::srgb()
-				};
+				let (desc, identity) = state.color_management.as_ref().map_or_else(
+					|| (ImageDescription::srgb(), next_identity()),
+					|cm| (cm.preferred(), cm.preferred_identity),
+				);
 				let resource = data_init.init(
 					image_description,
 					ImageDescriptionUserData {
@@ -419,11 +434,6 @@ impl Dispatch<wp_color_management_output_v1::WpColorManagementOutputV1, ColorOut
 						information_allowed: true,
 					},
 				);
-				let identity = if desc.to_frame_color_space() == FrameColorSpace::Bt2020Pq {
-					2
-				} else {
-					1
-				};
 				if resource.version() >= 2 {
 					resource.ready2(0, identity);
 				} else {

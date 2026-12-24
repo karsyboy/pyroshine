@@ -75,6 +75,16 @@ that was lost still raises it at once, as described in
 [FEC policy](PYROWAVE.md#fec-policy). Nightjar sends the reports to every host that lists the
 message; without `auto` they change nothing.
 
+## HDR display brightness
+
+`HdrCalibrationVersion` 1 in `/serverinfo` offers it, for Game Mode. A client that knows its display sends
+`rlHdrPeakNits` (1 to 10000), and optionally `rlHdrMaxFallNits` and `rlHdrMinMillinits` (thousandths of a
+nit), on `/launch` and `/resume`. When the picture moves to another display, control message `0x5531` gives the
+new values. Applications that ask for the preferred color description are told these as the target luminance,
+and HDR pictures without metadata of their own get them as metadata. Without them, applications see the whole
+PQ range (10,000 nits), as before. X11 has no such question, so only Wayland applications, Wine's Wayland
+driver included, can use it.
+
 ## Another size or frame rate during a stream
 
 In Game Mode, DESCRIBE lists control message `0x5532`. With it a client asks for another

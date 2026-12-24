@@ -10,6 +10,7 @@
 use crate::config::Config;
 use crate::hardware_metrics;
 use crate::session::capture::phase_lock;
+use crate::session::display_luminance;
 use crate::session::live_mode::ModeRequest;
 use crate::session::stream::control::input::gamepad::ControllerIdentity;
 use crate::session::stream::control::input::touch::BARREL_ROLL_VERSION;
@@ -71,6 +72,7 @@ pub(crate) fn control_messages(offers: SessionOffers) -> Vec<u16> {
 		messages.push(phase_lock::REPORT_MESSAGE_TYPE);
 		messages.push(cursor::REQUEST);
 		messages.push(ModeRequest::MESSAGE_TYPE);
+		messages.push(display_luminance::MESSAGE_TYPE);
 	}
 	if offers.pause {
 		messages.push(pause::MESSAGE_TYPE);
@@ -136,6 +138,7 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 		 <FecControlVersion>{}</FecControlVersion>\
 		 <GamepadOverrideVersion>1</GamepadOverrideVersion>\
 		 <HardwareMetricsVersion>{}</HardwareMetricsVersion>\
+		 <HdrCalibrationVersion>{}</HdrCalibrationVersion>\
 		 <HostPlatform>linux</HostPlatform>\
 		 <LtrAckVersion>1</LtrAckVersion>\
 		 <PenBarrelRollVersion>{}</PenBarrelRollVersion>\
@@ -145,6 +148,7 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 		cursor::VERSION,
 		LossReport::VERSION,
 		hardware_metrics::VERSION,
+		display_luminance::VERSION,
 		BARREL_ROLL_VERSION,
 		pipeline_rates::VERSION,
 		pause::VERSION,

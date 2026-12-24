@@ -1,5 +1,6 @@
 //! Query parameters of launch and resume requests.
 
+use crate::session::display_luminance::DisplayLuminance;
 use crate::session::negotiation::{self, DisplayMode};
 use crate::session::stream::audio::ListeningChoice;
 use crate::session::stream::audio::{AudioChannels, SurroundParams};
@@ -239,6 +240,7 @@ fn client_options(params: &mut HashMap<String, String>, request: &str) -> Result
 			headphone_surround: on_or_off(params, "audioHeadphoneSurround"),
 		},
 		remembered_listening: Default::default(),
+		display_luminance: DisplayLuminance::from_params(params),
 		settings: Default::default(),
 		// Left for a launch's metadata, which describes it to the application.
 		sound_on_pc: params.get("localAudioPlayMode").is_some_and(|value| value == "1"),

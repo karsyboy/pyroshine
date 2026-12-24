@@ -230,6 +230,11 @@ fn inject_input(event: CaptureInputEvent, state: &mut MoonshineCompositor) {
 			let _ = ready.send(());
 		},
 		Event::KeyboardLayout(layout) => state.follow_client_keyboard(layout.as_ref()),
+		Event::DisplayLuminance(display) => {
+			if let Some(color_management) = &mut state.color_management {
+				color_management.show_on(display);
+			}
+		},
 		Event::KeyDown { keycode } => key(state, keycode, KeyState::Pressed, time),
 		Event::KeyUp { keycode } => key(state, keycode, KeyState::Released, time),
 		Event::TypeText { text } => {

@@ -12,6 +12,7 @@ use crate::session::capture::cursor::{CursorEndpoint, CursorView};
 use crate::session::capture::input::CaptureInputEvent;
 use crate::session::capture::phase_lock::PhaseLockUpdate;
 use crate::session::capture::{ApplicationDisplay, CaptureCapabilities, CapturePacing, OutputMode};
+use crate::session::display_luminance::DisplayLuminance;
 use crate::session::manager::SessionShutdownReason;
 
 use super::config::CompositorConfig;
@@ -23,6 +24,8 @@ pub(crate) struct CompositorContext {
 	pub height: u32,
 	pub refresh_rate: u32,
 	pub hdr: bool,
+	/// How bright the client's HDR display is, when it knows.
+	pub display_luminance: Option<DisplayLuminance>,
 	pub output_scale: f64,
 	pub log_stats: bool,
 }
@@ -97,6 +100,7 @@ impl CompositorContext {
 			height: ctx.resolution.1,
 			refresh_rate: ctx.refresh_rate,
 			hdr: ctx.hdr,
+			display_luminance: ctx.options.display_luminance,
 			output_scale,
 			log_stats,
 		}
