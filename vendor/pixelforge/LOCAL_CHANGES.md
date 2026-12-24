@@ -1,7 +1,7 @@
 # Local Pixelforge patches
 
 Base: https://github.com/hgaiser/pixelforge, the revision recorded in
-`../pixelforge-patches/UPSTREAM` (v0.18.0, `50ebaea07a2e06f40e9b4a0666cb12414405cf7a`).
+`../pixelforge-patches/UPSTREAM` (v0.18.1, `7f28be4b8e45ec5f2f7753ad7227fc03359ee9bc`).
 The crate files Pyroshine builds (`Cargo.toml`, `src/`, `shader/`, license, README,
 changelog) are copied with their BSD-2-Clause license, with `benches/` and `tests/`
 so the crate builds and tests on its own: the manifest names a bench target and
