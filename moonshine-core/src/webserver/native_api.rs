@@ -157,6 +157,7 @@ impl Webserver {
 			(Method::GET, "stream/doctor") => self.examine_stream(client, permissions).await,
 			(Method::GET, "power") => self.power_offer(client, permissions).await,
 			(Method::GET, "library") => self.native_library(client, known.as_deref()).await,
+			(Method::GET, "wake") => super::wake::status(caller.local_address.map(|local| local.ip())).await,
 			(Method::GET, "session") => self.native_session(client, permissions).await,
 			(Method::POST, "session/continue-here") => self.continue_here(client, permissions).await,
 			(Method::POST, "session/disconnect") => self.end_stream(client, permissions).await,
@@ -248,6 +249,7 @@ impl Webserver {
 			"session.quick_suspend",
 			"stream.doctor_v2",
 			"clipboard.image",
+			"wake",
 		]
 		.map(String::from)
 		.to_vec();
@@ -347,7 +349,7 @@ fn no_arguments(body: &[u8]) -> Result<(), Refusal> {
 	}
 }
 
-fn hash(value: &impl Hash) -> u64 {
+pub(super) fn hash(value: &impl Hash) -> u64 {
 	let mut hasher = DefaultHasher::new();
 	value.hash(&mut hasher);
 	hasher.finish()

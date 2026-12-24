@@ -404,11 +404,12 @@ still gets the pointer's state.
 | `POST session/close-game` | Ends the session and its game, like `/cancel` |
 | `GET` or `POST session/suspend`, `POST session/resume` | [Pauses](#pausing-the-game) the game. Nightjar on Android uses only these. |
 | `GET stream/doctor`, `POST stream/doctor/apply` | [Why frames are late](#stream-doctor), and a remedy to try |
+| `GET wake` | The [network adapters](#waking-the-pc-and-the-way-to-it) that can wake the PC |
 | `GET pairing/requests`, `POST pairing/approve`, `pairing/deny` | [Lets another device in](#pairing) |
 | `GET power`, `POST power/restart`, `power/shutdown`, `power/hibernate` | [Turns the PC off](#turning-the-pc-off) |
 
 Features: `library`, `session`, `session.close_game`, `session.continue_here`,
-`session.quick_suspend`, `stream.doctor_v2`, `clipboard.image`, and
+`session.quick_suspend`, `stream.doctor_v2`, `clipboard.image`, `wake`, and
 `power.restart`, `power.shutdown` and `power.hibernate` when logind allows them, and
 `pairing.approve` while pairing is on.
 `host_control` stands for the permission to use other devices' sessions.
@@ -518,6 +519,31 @@ whether this client may (`SleepAllowed`).
   login keep the PC on. All but the last are checked again right before it acts.
 - `wake_from_off` is always false: Pyroshine does not know whether the PC wakes from
   the network, and clients then warn.
+
+### Waking the PC, and the way to it
+
+Both answers only report. Pyroshine changes no wake-up setting and never wakes, or puts to
+sleep, anything because of them. Every paired client may read them, over HTTPS.
+
+`GET wake` (`webserver/wake.rs`) shows a client what it needs to wake the PC later. Nightjar
+stores the MAC and broadcast addresses and sends its magic packets to all of them.
+
+| Field | Contents |
+| --- | --- |
+| `targets` | The PC's physical Ethernet and Wi-Fi adapters, also unconnected ones, without their names or IP addresses. Left out are bridges, containers, VPNs, Bluetooth and mobile broadband, and an unconnected adapter while it has a random address. |
+| `mac`, `broadcasts` | The adapter's MAC address, and the broadcast address of each of its IPv4 networks. An adapter in a bridge or bond has those of the bridge or bond. |
+| `route`, `primary` | Whether the client came in through this adapter; over a VPN none is the route. `primary` is that adapter's MAC, else a connected one's. |
+| `state` | Whether the PC lets the adapter wake it: `ready`, `experimental` (Wi-Fi), `needs_setup`, or `unknown`. The adapter's wake-on-LAN mode itself is only for root to read; Linux allows the adapter to wake the PC while it is on. To turn it on: `sudo ethtool -s <adapter> wol g`. |
+| `system` | How the PC suspends: `sleep` is `s3` for suspend to RAM, and `modern_standby` is true for the lighter suspend to idle. `hibernate` says that the kernel can. |
+
+`GET /api/network-path` (`NetworkPathVersion` 1 in a paired client's `/serverinfo`,
+`webserver/network_path.rs`) says how Tailscale reaches the client that asks: `direct`,
+`relay` (Tailscale's servers), `peer_relay`, or `unknown`.
+
+- It is `unknown` for a client without a Tailscale address, without the `tailscale` command in
+  the service's `PATH`, and when Tailscale does not answer within two seconds.
+- Tailscale is asked at most every five seconds (`tailscale status`), only for its state.
+  Nothing else of its answer, such as other devices or addresses, reaches the client.
 
 ### Controllers at the launch
 

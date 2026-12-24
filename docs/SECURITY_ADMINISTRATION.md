@@ -79,6 +79,10 @@ session resumption is disabled on this listener, so reconnecting requires a
 fresh proof of possession. An open connection still checks current trust on
 each protected request.
 
+Every paired client can also read the MAC and broadcast addresses of the PC's network
+adapters, to wake it, and whether Tailscale reaches that client directly. See
+[what these answers hold](CLIENT_INTEGRATION.md#waking-the-pc-and-the-way-to-it).
+
 ## Web management
 
 The [web interface](MANAGEMENT.md) has its own listener (default
