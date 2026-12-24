@@ -381,6 +381,9 @@ fn library(catalog: &CatalogSnapshot, play: &PlayRecords, running: Option<i32>) 
 			if let Some(played) = played.filter(|played| !played.collections.is_empty()) {
 				game["collections"] = json!(played.collections);
 			}
+			if let Some(update) = played.and_then(|played| played.update) {
+				game["update"] = json!(update);
+			}
 			game.to_string().hash(&mut revision);
 			// Not part of the revision: playing changes nothing about the games.
 			game["running"] = (running == Some(entry.id)).into();
@@ -629,6 +632,7 @@ mod tests {
 				last_played: Some(1_788_025_796),
 				minutes: Some(minutes),
 				collections: collections.iter().map(|name| name.to_string()).collect(),
+				..Default::default()
 			};
 			library(&catalog, &[("steam:620".to_string(), data)].into(), None)
 		};

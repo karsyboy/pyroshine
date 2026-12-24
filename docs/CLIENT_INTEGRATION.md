@@ -427,9 +427,10 @@ These rules follow from how Nightjar reads the answers:
   For a game of `other_device`, Nightjar offers neither Resume nor Quit. A client
   that may not is told `other_device`, without the game.
 - Two entries of one game (`game_id`) show as one, so only the first has it.
-- `last_played`, `playtime_minutes` and `collections` come from the
+- `last_played`, `playtime_minutes`, `collections` and `update` come from the
   [launcher](APPLICATION_CATALOG.md#play-times-and-collections), and are left out when
-  it does not say: `0` would mean never. Only collections change the `revision`.
+  it does not say: `0` would mean never. Only collections and updates change the `revision`.
+  The feature `library.updates` is not listed: with it, a client offers to start the update.
 - A client whose stream was ended is sent a termination first. Otherwise it takes that
   for a lost connection and reconnects.
 
