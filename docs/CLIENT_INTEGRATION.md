@@ -453,7 +453,16 @@ measures itself.
 - The only remedy is `bitrate_stepdown`: a fifth less, not below 500 kbps, as `/bitrate`
   would set it. `undo` restores the bitrate unless something else has changed it since. It
   needs the permission to start applications and ends with the stream.
-- `problems` is always empty.
+- `problems` names what is wrong with this client's stream now, in this order. Nightjar
+  shows each with what to do about it, unless the device does not use that part of the stream.
+
+  | Name | Meaning | Ends |
+  | --- | --- | --- |
+  | `sound_not_connected` | 5 seconds into the stream, no ping of the client's audio connection has come. A client that only mutes the sound keeps the connection. | With the first ping |
+  | `controller_driver` | No virtual controller could be made for a controller that the client connected | When one is made, or the controller is unplugged |
+  | `input_not_allowed` | The player used something that the client's [permissions](SECURITY_ADMINISTRATION.md#client-permissions) do not allow. What clients send by themselves at every start does not count; the state that Nightjar sends for a connected controller does. | 10 seconds after the last of it, or when the permissions change |
+
+  All of them start over with a reconnect.
 
 ### Pairing
 

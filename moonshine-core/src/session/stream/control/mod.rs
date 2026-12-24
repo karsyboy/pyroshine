@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio_enet::{Host, HostConfig};
 
+pub(crate) use self::input::InputTrouble;
 use self::input::gamepad::GamepadInfo;
 pub use self::input::gamepad::{GamepadConfig, GamepadEmulation, MotionProfile, PlayStationFallback, XboxFallback};
 pub use self::input::touchpad::{GamepadOverride, TouchpadConfig, TouchpadGesture, TouchpadMode, TouchpadToggle};
@@ -161,6 +162,11 @@ impl ControlStream {
 			controls,
 			commands: config.commands,
 		})
+	}
+
+	/// What goes wrong with the client's input, while the stream runs.
+	pub(crate) fn input_trouble(&self) -> Arc<InputTrouble> {
+		self.input_handler.trouble()
 	}
 
 	pub fn start(

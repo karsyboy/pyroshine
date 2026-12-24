@@ -148,6 +148,34 @@ impl DirectAudioTarget {
 	}
 }
 
+/// Since when a running stream has had nowhere to send its sound: no ping of the
+/// client's audio connection has come for the active generation.
+#[derive(Clone, Default)]
+pub(crate) struct AudioWait(Arc<Mutex<Option<(AuthorizationGeneration, Instant)>>>);
+
+impl AudioWait {
+	/// Clients open the connection while the stream starts.
+	const PATIENCE: Duration = Duration::from_secs(5);
+
+	/// `waiting` is the generation that waits now.
+	fn follow(&self, waiting: Option<AuthorizationGeneration>) {
+		let mut since = self.0.lock().unwrap();
+		if since.map(|(generation, _)| generation) != waiting {
+			*since = waiting.map(|generation| (generation, Instant::now()));
+		}
+	}
+
+	/// The connection should have reached this host by now.
+	pub(crate) fn overdue(&self) -> bool {
+		self.overdue_at(Instant::now())
+	}
+
+	pub(super) fn overdue_at(&self, now: Instant) -> bool {
+		let since = *self.0.lock().unwrap();
+		since.is_some_and(|(_, since)| now.saturating_duration_since(since) > Self::PATIENCE)
+	}
+}
+
 pub(crate) enum AudioPacketMessage {
 	Packet {
 		generation: AuthorizationGeneration,
@@ -176,6 +204,7 @@ pub(super) struct PacketHandler {
 	pub demand: MediaDemand,
 	/// Kept up to date with where the encoder thread may send itself.
 	pub direct: Option<Arc<DirectAudioTarget>>,
+	pub wait: AudioWait,
 }
 
 impl PacketHandler {
@@ -318,7 +347,11 @@ impl Delivery {
 		self.publish();
 	}
 
+	/// The epoch or the client's endpoint may have changed.
 	fn publish(&self) {
+		let generation = self.handler.generation;
+		let waiting = self.started && !self.paused && self.client.is_none_or(|(found, _)| found != generation);
+		self.handler.wait.follow(waiting.then_some(generation));
 		if let Some(direct) = &self.handler.direct {
 			direct.publish(self.started, self.paused, self.handler.generation, self.client);
 		}

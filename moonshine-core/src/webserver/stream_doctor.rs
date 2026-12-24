@@ -67,6 +67,7 @@ fn snapshot(examination: Option<&Examination>, permissions: ClientPermissions) -
 		"live_bitrate_kbps": examination.encoder.bitrate_kbps,
 		"fec_percent": examination.fec_percent,
 	});
+	snapshot["problems"] = json!(examination.problems);
 	let losses = &examination.losses;
 	if losses.frames > 0 {
 		let lost: serde_json::Map<_, _> = STAGES
@@ -207,6 +208,7 @@ mod tests {
 			fec_percent: 20,
 			rates: Some(Rates([1, 2, 3, 4, 5])),
 			trial: None,
+			problems: vec!["sound_not_connected"],
 		}
 	}
 
@@ -222,6 +224,7 @@ mod tests {
 			(&json!("vaapi"), &json!("h264"))
 		);
 		assert_eq!(answer["eligible_remedies"][0]["target_kbps"], 16_000);
+		assert_eq!(answer["problems"], json!(["sound_not_connected"]));
 
 		examined.trial = Some(Trial {
 			id: "t-1".into(),

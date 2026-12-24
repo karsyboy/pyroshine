@@ -39,7 +39,7 @@ pub use self::config::{
 	SurroundParamsError,
 };
 use self::delivery::PacketHandler;
-pub(crate) use self::delivery::{AudioPacketMessage, DirectAudioTarget, DirectSendOutcome};
+pub(crate) use self::delivery::{AudioPacketMessage, AudioWait, DirectAudioTarget, DirectSendOutcome};
 pub(crate) use self::frame_queue::{AudioFrameReceiver, AudioFrameSender, audio_frame_channel};
 pub(crate) use self::listening::ListeningSwitches;
 pub use self::listening::{Listening, ListeningChoice};
@@ -57,6 +57,7 @@ pub(crate) struct AudioStartHandle {
 	pulse_reconfigure_tx: crossbeam_channel::Sender<PulseReconfigure>,
 	/// The client may switch these during its stream.
 	listening: Arc<ListeningSwitches>,
+	wait: AudioWait,
 }
 
 #[cfg(test)]
@@ -83,6 +84,7 @@ impl AudioStartHandle {
 			encoder_reconfigure_tx: crossbeam_channel::unbounded().0,
 			pulse_reconfigure_tx: crossbeam_channel::unbounded().0,
 			listening: Arc::new(ListeningSwitches::new(&Default::default())),
+			wait: Default::default(),
 		};
 		(handle, pauses)
 	}
@@ -121,6 +123,11 @@ impl AudioStartHandle {
 
 	pub(crate) fn listening(&self) -> &Arc<ListeningSwitches> {
 		&self.listening
+	}
+
+	/// The client's audio connection has not reached this host, although it is overdue.
+	pub(crate) fn unconnected(&self) -> bool {
+		self.wait.overdue()
 	}
 
 	pub async fn pause_for_reconfigure(&self) -> Result<(), StreamError> {
@@ -291,6 +298,7 @@ impl AudioStream {
 			.inspect_err(|e| tracing::warn!("Direct audio UDP clone failed, using channel fallback: {e}"))
 			.ok()
 			.map(Arc::new);
+		let wait = AudioWait::default();
 		let worker = WorkerGuard::register(&self.stop, SessionShutdownReason::AudioPacketHandlerStopped)?;
 		PacketHandler {
 			packets: packet_rx,
@@ -299,6 +307,7 @@ impl AudioStream {
 			generation,
 			demand: demand.clone(),
 			direct: direct.clone(),
+			wait: wait.clone(),
 		}
 		.spawn(start.waiter(), self.stop.clone(), worker);
 
@@ -378,6 +387,7 @@ impl AudioStream {
 			encoder_reconfigure_tx,
 			pulse_reconfigure_tx,
 			listening,
+			wait,
 		})
 	}
 }
@@ -438,6 +448,7 @@ mod tests {
 			generation: AuthorizationGeneration::new(1),
 			demand: MediaDemand::new(),
 			direct: None,
+			wait: Default::default(),
 		}
 	}
 
@@ -536,6 +547,80 @@ mod tests {
 		.unwrap();
 		assert!(receives(&new, &[4]).await);
 		assert!(!receives(&old, &[4]).await);
+		stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
+		stop.wait_shutdown_complete().await;
+	}
+
+	/// The Stream Doctor's `sound_not_connected`: only while a stream runs, and
+	/// anew for every client and reconnect.
+	#[tokio::test]
+	async fn a_missing_audio_connection_is_overdue_until_its_first_ping() {
+		let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let server = socket.local_addr().unwrap();
+		let stop = ShutdownManager::new();
+		let start = StartLatch::new();
+		let (tx, rx) = mpsc::channel(4);
+		// Each has a ping of its own.
+		let clients = [1, 2, 3].map(|generation| {
+			StreamAuthorization::new(AuthorizationGeneration::new(generation), "127.0.0.1".parse().unwrap()).unwrap()
+		});
+		let [first, second, third] = &clients;
+		let (auth_tx, auth_rx) = watch::channel(first.clone());
+		let handler = handler(rx, socket, auth_rx);
+		let wait = handler.wait.clone();
+		handler.spawn(start.waiter(), stop.clone(), worker(&stop));
+		let becomes = async |overdue: bool, when: &str| {
+			for _ in 0..200 {
+				if wait.overdue_at(std::time::Instant::now() + Duration::from_secs(6)) == overdue {
+					return;
+				}
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+			panic!("{when}: overdue should be {overdue}");
+		};
+		let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let ping = async |authorization: &StreamAuthorization| {
+			let mut ping = authorization.ping_payload(MediaStream::Audio).as_bytes().to_vec();
+			ping.extend(1u32.to_be_bytes());
+			client.send_to(&ping, server).await.unwrap();
+		};
+		let pause = async || {
+			let (ready, waiting) = tokio::sync::oneshot::channel();
+			tx.send(AudioPacketMessage::Pause(ready)).await.unwrap();
+			waiting.await.unwrap();
+		};
+		let begin = async |authorization: &StreamAuthorization| {
+			let (ready, waiting) = tokio::sync::oneshot::channel();
+			let begin = AudioPacketMessage::BeginEpoch {
+				generation: authorization.generation(),
+				qos: false,
+				ready,
+			};
+			tx.send(begin).await.unwrap();
+			waiting.await.unwrap();
+		};
+
+		becomes(false, "before the start").await;
+		start.open();
+		becomes(true, "without a ping").await;
+		assert!(!wait.overdue(), "a stream that just started");
+		ping(first).await;
+		becomes(false, "after the ping").await;
+
+		// The client left, and comes back without its audio connection.
+		pause().await;
+		becomes(false, "paused").await;
+		auth_tx.send_replace(second.clone());
+		begin(second).await;
+		becomes(true, "reconnected without a ping").await;
+		assert!(!wait.overdue(), "a stream that just started again");
+		// This one's ping comes before its stream starts.
+		pause().await;
+		auth_tx.send_replace(third.clone());
+		ping(third).await;
+		tokio::time::sleep(Duration::from_millis(50)).await;
+		begin(third).await;
+		becomes(false, "reconnected").await;
 		stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
 		stop.wait_shutdown_complete().await;
 	}

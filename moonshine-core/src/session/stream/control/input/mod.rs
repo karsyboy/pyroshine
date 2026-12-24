@@ -2,6 +2,7 @@
 //! backend, controllers to virtual devices.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Instant;
 
 use async_shutdown::ShutdownManager;
@@ -39,7 +40,10 @@ pub(crate) mod touch;
 pub(crate) mod touchpad;
 #[cfg(test)]
 mod touchpad_tests;
+mod trouble;
 pub(crate) mod virtual_pad;
+
+pub(crate) use self::trouble::InputTrouble;
 
 /// The capture backend or the gamepad thread ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -63,6 +67,7 @@ pub(crate) struct InputHandler {
 	permissions: ClientPermissions,
 	/// See [`Self::set_paused`].
 	paused: bool,
+	trouble: Arc<InputTrouble>,
 }
 
 impl InputHandler {
@@ -100,6 +105,8 @@ impl InputHandler {
 		let (gamepad_tx, gamepad_rx) = mpsc::channel(10);
 		let buttons = gamepad_config.moonlight_tvos_workaround.then(GamepadButtons::default);
 		let touchpad = TouchpadMouse::new(gamepad_config.clone());
+		let trouble = Arc::new(InputTrouble::default());
+		let pad_trouble = trouble.clone();
 
 		// Registered before the thread exists so virtual devices are always
 		// destroyed before the session reports completion.
@@ -123,6 +130,7 @@ impl InputHandler {
 								gamepad_config,
 								controllers,
 								create_gamepad,
+								pad_trouble,
 							)
 							.await;
 						})
@@ -143,7 +151,13 @@ impl InputHandler {
 			keys: Default::default(),
 			permissions: ClientPermissions::ALL,
 			paused: false,
+			trouble,
 		})
+	}
+
+	/// What goes wrong with the input of the current client.
+	pub(super) fn trouble(&self) -> Arc<InputTrouble> {
+		self.trouble.clone()
 	}
 
 	/// The pad a new client picked for its controllers, before the host's choice.
@@ -160,6 +174,7 @@ impl InputHandler {
 		let before = std::mem::replace(&mut self.permissions, permissions);
 		if before != permissions {
 			tracing::info!(?permissions, "The client's permissions changed");
+			self.trouble.forget_refusals();
 		}
 		let lost = (before.keyboard && !permissions.keyboard)
 			|| (before.pointer && !permissions.pointer)
@@ -330,6 +345,7 @@ impl InputHandler {
 			.await
 			.map_err(|_| InputStopped)?;
 		gamepads_done.await.map_err(|_| InputStopped)?;
+		self.trouble.forget_refusals();
 		waiting.await.map_err(|_| InputStopped)
 	}
 
@@ -376,6 +392,9 @@ impl InputHandler {
 		match InputEvent::from_bytes(event) {
 			Ok(event) if !event.allowed(&self.permissions) => {
 				tracing::trace!("Dropping input the client may not send: {event:?}");
+				if event.is_played() {
+					self.trouble.refuse();
+				}
 			},
 			// Controllers may come while the application is paused; it finds them later.
 			Ok(event) if self.paused && !event.announces_controller() => {},

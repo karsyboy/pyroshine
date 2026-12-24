@@ -46,6 +46,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Pick the controller type for a game in Nightjar.** Nightjar's emulated controller setting now also offers the exact models, and comes before the host's own setting.
 - **The pen's barrel roll** (Game Mode; based on upstream Moonshine's, by Hans Gaiser). Programs get the rotation of a pen about its own axis, for clients and pens that report it, such as Nightjar.
 - **Nightjar knows that the host runs Linux.** Its shortcut menu then shows names such as Super, and its built-in shortcuts for Linux.
+- **Nightjar says why there is no sound or why a controller does nothing.** Its in-stream menu now shows when the sound connection of your device did not reach the PC, when the PC could not make a virtual controller, and when the device's permissions block its input, each with what to do. (From upstream Moonshine, by Hans Gaiser.)
 
 ### Changed
 
