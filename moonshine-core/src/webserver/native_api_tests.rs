@@ -137,7 +137,7 @@ async fn capabilities_name_this_host_and_the_clients_permissions() {
 	assert_eq!(capabilities["host"]["unique_id"], host.server.unique_id.as_str());
 	let all = json!({
 		"list": true, "view": true, "launch": true, "host_control": true, "restart_shutdown": false, "sleep": false,
-		"pairing_approve": false,
+		"pairing_approve": false, "usb": false
 	});
 	assert_eq!(capabilities["permissions"], all);
 	let restricted = host.get("restricted", "capabilities").await;
@@ -496,4 +496,73 @@ async fn listening_needs_the_clients_own_stream() {
 	);
 	let answer = host.native(None, "GET", "audio", "", "").await;
 	assert_eq!(answer.status, 403);
+}
+
+/// The upgrade, then USB/IP over the same connection until the tunnel closes.
+#[tokio::test]
+async fn a_usb_tunnel_opens_once_for_the_client_that_streams() {
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	let mut host = host().await;
+	let tunnel = async |host: &Fixture, client: &str, headers: String| {
+		let caller = Caller {
+			fingerprint: Some(client.to_owned()),
+			..caller(PEER.parse::<SocketAddr>().unwrap(), None, true)
+		};
+		let (mut connection, serving) = tokio::io::duplex(64 * 1024);
+		let server = host.server.clone();
+		tokio::spawn(async move {
+			let activity = crate::ingress::ConnectionActivity::untracked();
+			server
+				.serve_http(hyper_util::rt::TokioIo::new(serving), caller, activity)
+				.await;
+		});
+		let request = format!("GET /api/native/v1/usb/tunnel HTTP/1.1\r\nHost: pc\r\n{headers}\r\n");
+		connection.write_all(request.as_bytes()).await.unwrap();
+		let mut head = Vec::new();
+		while !head.ends_with(b"\r\n\r\n") {
+			head.push(connection.read_u8().await.unwrap());
+		}
+		(String::from_utf8(head).unwrap(), connection)
+	};
+	let upgrade = |token: &str| {
+		format!("Connection: Upgrade\r\nUpgrade: rubylight-usbip/1\r\nX-Rubylight-Usb-Token: {token}\r\n")
+	};
+	host.permit("owner", ClientPermissions::ALL).await;
+	host.permit("trusted", ClientPermissions::ALL).await;
+	let (head, _) = tunnel(&host, "owner", upgrade("00")).await;
+	assert!(head.starts_with("HTTP/1.1 403"), "off by default: {head}");
+	assert_eq!(host.get("owner", "capabilities").await["permissions"]["usb"], true);
+
+	let (_driver, usb) = crate::usb::UsbHost::for_test();
+	host.server.session_manager.set_usb(usb.clone());
+	let features = host.get("owner", "capabilities").await["features"].clone();
+	assert!(features.as_array().unwrap().contains(&json!("usb")));
+
+	let mut context = session_context(PEER.parse::<SocketAddr>().unwrap().ip());
+	context.client_identity = Some("owner".into());
+	let _session = host.server.session_manager.reporting_session_for_test(context).await;
+	let (sender, mut answers) = tokio::sync::mpsc::channel(4);
+	let stream = usb.stream("tag", sender);
+	let mut attach = vec![1, 0, 0, 0, 1, 0, 0, 0, 0x09, 0x12, 1, 0, 0, 3, 3, 4];
+	attach.extend(b"1-1Test");
+	stream.message(&attach, true);
+	let token = hex::encode(&answers.recv().await.unwrap()[8..]);
+
+	let (head, _) = tunnel(&host, "owner", format!("X-Rubylight-Usb-Token: {token}\r\n")).await;
+	assert!(head.starts_with("HTTP/1.1 400"), "no upgrade: {head}");
+	let (head, _) = tunnel(&host, "trusted", upgrade(&token)).await;
+	assert!(head.starts_with("HTTP/1.1 404"), "it does not stream: {head}");
+	let (head, mut connection) = tunnel(&host, "owner", upgrade(&token)).await;
+	assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+	let mut import = [0; 40];
+	connection.read_exact(&mut import).await.unwrap();
+	assert_eq!(import[..12], [1, 0x11, 0x80, 3, 0, 0, 0, 0, b'1', b'-', b'1', 0]);
+	let (head, _) = tunnel(&host, "owner", upgrade(&token)).await;
+	assert!(head.starts_with("HTTP/1.1 404"), "a token works once: {head}");
+	drop(connection);
+	assert_eq!(answers.recv().await.unwrap()[8..10], [3, 6], "the device never came");
+
+	host.permit("owner", ClientPermissions::default()).await;
+	let (head, _) = tunnel(&host, "owner", upgrade(&token)).await;
+	assert!(head.starts_with("HTTP/1.1 403"), "{head}");
 }

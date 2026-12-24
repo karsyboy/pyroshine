@@ -52,6 +52,7 @@ mod server;
 mod server_info;
 mod session;
 mod stream_doctor;
+mod usb_tunnel;
 
 pub use self::config::WebserverConfig;
 use self::replacement::ReplacementConfirmations;

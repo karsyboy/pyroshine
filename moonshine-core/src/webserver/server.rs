@@ -106,6 +106,8 @@ impl Webserver {
 		tls: Option<std::sync::Arc<TlsAcceptor>>,
 		activity: std::sync::Arc<ConnectionActivity>,
 	) {
+		// The USB tunnel sends many small packets, which must not wait.
+		let _ = connection.set_nodelay(true);
 		let local_address = connection.local_addr().ok().map(unmap_v4_mapped);
 		let mut caller = Caller {
 			address: unmap_v4_mapped(address),
@@ -152,7 +154,7 @@ impl Webserver {
 	/// Serve HTTP/1.1 requests on an established (optionally TLS) connection.
 	pub(super) async fn serve_http<I>(&self, io: I, caller: Caller, activity: std::sync::Arc<ConnectionActivity>)
 	where
-		I: hyper::rt::Read + hyper::rt::Write + Unpin,
+		I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 	{
 		let _ = hyper::server::conn::http1::Builder::new()
 			.timer(TokioTimer::new())
@@ -172,6 +174,8 @@ impl Webserver {
 					}
 				}),
 			)
+			// The USB tunnel leaves HTTP.
+			.with_upgrades()
 			.await;
 	}
 }

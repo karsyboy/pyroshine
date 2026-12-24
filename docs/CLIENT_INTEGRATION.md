@@ -239,6 +239,24 @@ applications alike; copies are read only when a client takes them.
 - Desktop Mode lists nothing: the desktop would have to give its consent for the
   clipboard, and may ask for it again on a PC where nobody can answer.
 
+## USB devices
+
+A client with the permission can attach its USB devices to this PC while
+[`[usb]`](CONFIGURATION.md#usb) is on and the kernel's driver can be used (`usb/`).
+Then DESCRIBE lists control message `0x553A`, and the native API has the feature `usb`.
+
+1. The client asks for a device by its USB numbers and its USB/IP bus id. The answer is a
+   token, or a refusal with its reason.
+2. Within 30 seconds the client opens `GET /api/native/v1/usb/tunnel` with
+   `Upgrade: rubylight-usbip/1` and the token in `X-Rubylight-Usb-Token`. A token works once,
+   and only for the client that owns the session.
+3. From the 101 answer on, the connection carries USB/IP with the client as its server. The host
+   imports the device, checks its numbers, and hands the kernel's `vhci_hcd` one end of a
+   socket pair.
+
+Each device ends with its stream, when the client reconnects, or when its permission is taken
+away; the client is told why. The device's nodes are shown in the application's sandbox.
+
 ## PC commands
 
 `/serverinfo` lists the names of the configured `[[stream.control.command]]` entries as
@@ -460,7 +478,7 @@ still gets the pointer's state.
 Features: `library`, `session`, `session.close_game`, `session.continue_here`,
 `session.quick_suspend`, `stream.doctor_v2`, `clipboard.image`, and
 `power.restart`, `power.shutdown` and `power.hibernate` when logind allows them, and
-`pairing.approve` while pairing is on.
+`pairing.approve` while pairing is on, and `usb` while the host takes USB devices.
 `host_control` stands for the permission to use other devices' sessions.
 
 These rules follow from how Nightjar reads the answers:

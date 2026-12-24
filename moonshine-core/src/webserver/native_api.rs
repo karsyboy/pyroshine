@@ -123,6 +123,9 @@ impl Webserver {
 		let client = caller.fingerprint.as_deref().unwrap_or_default();
 		let permissions = self.client_manager.permissions(client);
 		let route = request.uri().path().strip_prefix(PREFIX).unwrap_or_default().to_owned();
+		if (request.method(), route.as_str()) == (&Method::GET, crate::usb::TUNNEL_ROUTE) {
+			return self.usb_tunnel(request, client, permissions).await;
+		}
 		let known = request
 			.headers()
 			.get(header::IF_NONE_MATCH)
@@ -256,6 +259,9 @@ impl Webserver {
 		if self.webserver_config.enable_pairing {
 			features.push("pairing.approve".into());
 		}
+		if self.session_manager.usb().offered() {
+			features.push("usb".into());
+		}
 		json!({
 			"api_version": VERSION,
 			"host": {
@@ -276,6 +282,7 @@ impl Webserver {
 				"restart_shutdown": permissions.power,
 				"sleep": permissions.power,
 				"pairing_approve": permissions.approve_devices,
+				"usb": permissions.usb,
 			},
 		})
 	}

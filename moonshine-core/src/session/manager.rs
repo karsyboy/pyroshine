@@ -445,6 +445,16 @@ impl SessionManager {
 		}
 	}
 
+	/// The clients' USB devices.
+	pub(crate) fn usb(&self) -> &Arc<UsbHost> {
+		&self.usb
+	}
+
+	#[cfg(test)]
+	pub(crate) fn set_usb(&mut self, usb: Arc<UsbHost>) {
+		self.usb = usb;
+	}
+
 	pub(crate) async fn requested_surround_params(&self) -> Option<crate::session::stream::audio::SurroundParams> {
 		self.core.requested_surround_params().await
 	}

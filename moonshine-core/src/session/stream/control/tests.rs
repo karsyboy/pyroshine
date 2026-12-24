@@ -957,7 +957,7 @@ mod enet {
 				authorization.set_permissions(ClientPermissions { usb, ..permissions });
 			});
 		};
-		let mut server = Server::start(60);
+		let server = Server::start(60);
 		let mut client = server.connect().await;
 		client.send(&KEY, &attach(1)).await;
 		client.pump(Duration::from_millis(100)).await;
