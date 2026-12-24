@@ -437,6 +437,11 @@ These rules follow from how Nightjar reads the answers:
 - `last_played`, `playtime_minutes` and `collections` come from the
   [launcher](APPLICATION_CATALOG.md#play-times-and-collections), and are left out when
   it does not say: `0` would mean never. Only collections change the `revision`.
+- `update` is what [Steam still has to download](APPLICATION_CATALOG.md#updates) for a game:
+  `state` (`waiting`, `updating` or `paused`), and `bytes_total` with `bytes_done` once
+  known. Nightjar shows it with the game. The feature `library.updates` is not listed,
+  because Nightjar would offer **Update now** with it, and this host takes no request to
+  start an update.
 - A client whose stream was ended is sent a termination first. Otherwise it takes that
   for a lost connection and reconnects.
 

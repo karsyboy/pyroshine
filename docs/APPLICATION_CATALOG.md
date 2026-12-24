@@ -110,13 +110,31 @@ collections it is in (`app_scanner/play_data.rs`):
 | --- | --- |
 | Steam | `localconfig.vdf` and the cloud storage of the account whose settings changed last. Dynamic collections are left out, since only Steam can apply their rules, and so is the user's "hidden" one. |
 | Lutris | `lastplayed` and `playtime` in `pga.db` |
+| Heroic | `store/timestamp.json`, for the games of all its stores |
 
-Other launchers' games have none. A configured `[[application]]` that starts a Steam
-or Lutris game has that game's.
+Other launchers' games have none. A configured `[[application]]` that starts a Steam,
+Lutris or Heroic game has that game's.
 
 Launchers write these files all the time, so they are neither watched nor part of the
 catalog: a client's request reads them, and only again after a change. Pyroshine never
 writes to them.
+
+## Updates
+
+The native API also tells which Steam games have an update to download first
+(`app_scanner/updates.rs`). It comes from `StateFlags`, `BytesToDownload` and
+`BytesDownloaded` in the manifests, which a scan reads anyway:
+
+- A request reads no manifest, so a library on a sleeping or unmounted disk does not
+  delay it. What it tells is as old as the last scan: up to 25 seconds during a download.
+- The updates are published beside the catalog, not in it. A running download therefore
+  changes neither the catalog nor its cache on disk.
+- Steam leaves the flags as they are when it is closed during a download. Such an update is
+  waiting, not running, unless a process named `steam` of this user exists.
+- A manifest or library folder that cannot be read has no update, although its games stay
+  in the catalog. With `[library].auto_refresh` off, nothing has one.
+
+Other launchers' files do not say what they have to download.
 
 ## Validation
 

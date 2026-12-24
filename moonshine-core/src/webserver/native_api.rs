@@ -24,7 +24,8 @@ use serde_json::{Value, json};
 
 use super::responses::json_response;
 use super::{Caller, Webserver};
-use crate::app_scanner::play_data::PlayRecords;
+use crate::app_scanner::play_data::{PlayRecords, record_key};
+use crate::app_scanner::updates::{GameUpdates, UpdateState, steam_runs};
 use crate::app_scanner::{CatalogEntry, CatalogSnapshot, Origin, ScannerKind, app_uuid};
 use crate::sandbox::FreezeError;
 use crate::session::error::SessionError;
@@ -306,19 +307,22 @@ impl Webserver {
 	async fn native_library(&self, client: &str, known: Option<&str>) -> Answer {
 		let (_, session) = self.session_manager.client_session(client).await;
 		let running = session.map(|session| session.application_id);
-		let catalog = self.library.catalog();
 		let games = self.library.clone();
 		// Reads the time and size of every cover.
-		let library = tokio::task::spawn_blocking(move || library(&catalog, &games.play_data(), running))
-			.await
-			.map_err(|error| {
-				tracing::error!(%error, "Cannot list the games");
-				Refusal::new(
-					StatusCode::INTERNAL_SERVER_ERROR,
-					"internal",
-					"The games could not be listed.",
-				)
-			})?;
+		let library = tokio::task::spawn_blocking(move || {
+			let view = games.view();
+			let updates = updates_now(&view.updates, steam_runs);
+			library(&view.catalog, &games.play_data(), &updates, running)
+		})
+		.await
+		.map_err(|error| {
+			tracing::error!(%error, "Cannot list the games");
+			Refusal::new(
+				StatusCode::INTERNAL_SERVER_ERROR,
+				"internal",
+				"The games could not be listed.",
+			)
+		})?;
 		let tag = format!("\"{:016x}\"", hash(&library.to_string()));
 		let mut response = if known == Some(tag.as_str()) {
 			let mut response = Response::new(Full::default());
@@ -381,8 +385,18 @@ fn unix_ms(time: SystemTime) -> u64 {
 		.map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
+/// The updates of the last scan, of which only a running Steam downloads any.
+fn updates_now(updates: &GameUpdates, steam_runs: impl FnOnce() -> bool) -> GameUpdates {
+	let updating = updates.values().any(|update| update.state == UpdateState::Updating);
+	let running = updating && steam_runs();
+	updates
+		.iter()
+		.map(|(identity, update)| (identity.clone(), update.with_steam(running)))
+		.collect()
+}
+
 /// The games of `/applist`, with the same IDs and UUIDs. Reads files.
-fn library(catalog: &CatalogSnapshot, play: &PlayRecords, running: Option<i32>) -> Value {
+fn library(catalog: &CatalogSnapshot, play: &PlayRecords, updates: &GameUpdates, running: Option<i32>) -> Value {
 	let mut revision = DefaultHasher::new();
 	let mut listed = HashSet::new();
 	let games: Vec<Value> = catalog
@@ -395,18 +409,22 @@ fn library(catalog: &CatalogSnapshot, play: &PlayRecords, running: Option<i32>) 
 			{
 				game["game_id"] = Value::Null;
 			}
-			let played = identity(entry).and_then(|identity| play.get(&identity));
+			let identity = identity(entry);
+			let played = identity.as_ref().and_then(|identity| play.get(&record_key(identity)));
 			if let Some(played) = played.filter(|played| !played.collections.is_empty()) {
 				game["collections"] = json!(played.collections);
 			}
 			game.to_string().hash(&mut revision);
-			// Not part of the revision: playing changes nothing about the games.
+			// Not part of the revision: playing or a download changes nothing about the games.
 			game["running"] = (running == Some(entry.id)).into();
 			if let Some(time) = played.and_then(|played| played.last_played) {
 				game["last_played"] = time.into();
 			}
 			if let Some(minutes) = played.and_then(|played| played.minutes) {
 				game["playtime_minutes"] = minutes.into();
+			}
+			if let Some(update) = identity.and_then(|identity| updates.get(&identity)) {
+				game["update"] = json!(update);
 			}
 			game
 		})
@@ -656,12 +674,13 @@ mod tests {
 	#[test]
 	fn games_carry_what_their_launcher_knows() {
 		use crate::app_scanner::play_data::PlayData;
+		use crate::app_scanner::updates::GameUpdate;
 		let catalog = CatalogSnapshot::from_applications(&[crate::session::application::ApplicationConfig {
 			title: "Portal 2".into(),
 			command: vec!["steam".into(), "steam://rungameid/620".into()],
 			..Default::default()
 		}]);
-		let unknown = library(&catalog, &PlayRecords::new(), None);
+		let unknown = library(&catalog, &PlayRecords::new(), &GameUpdates::new(), None);
 		assert!(
 			unknown["games"][0].get("last_played").is_none(),
 			"not 0, which means never"
@@ -673,7 +692,12 @@ mod tests {
 				minutes: Some(minutes),
 				collections: collections.iter().map(|name| name.to_string()).collect(),
 			};
-			library(&catalog, &[("steam:620".to_string(), data)].into(), None)
+			library(
+				&catalog,
+				&[("steam:620".to_string(), data)].into(),
+				&GameUpdates::new(),
+				None,
+			)
 		};
 		let game = &played(5412, &["Puzzles"])["games"][0];
 		assert_eq!(
@@ -687,6 +711,27 @@ mod tests {
 			"playing is no change"
 		);
 		assert_ne!(played(1, &[])["revision"], played(1, &["Puzzles"])["revision"]);
+
+		let updating = GameUpdate::of(1030, Some(100), Some(40)).unwrap();
+		let updates = GameUpdates::from([("steam:620".to_string(), updating)]);
+		let found = |steam_runs: bool| {
+			let updates = updates_now(&updates, || steam_runs);
+			library(&catalog, &PlayRecords::new(), &updates, None)
+		};
+		assert_eq!(
+			found(true)["games"][0]["update"],
+			json!({ "state": "updating", "bytes_total": 100, "bytes_done": 40 })
+		);
+		assert_eq!(
+			found(false)["games"][0]["update"]["state"],
+			"waiting",
+			"Steam is closed"
+		);
+		assert_eq!(
+			found(true)["revision"],
+			unknown["revision"],
+			"a download is no change of the games"
+		);
 	}
 
 	fn name(client: Option<&str>) -> String {

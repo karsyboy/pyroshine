@@ -41,9 +41,11 @@ pub mod overrides;
 pub(crate) mod play_data;
 pub mod service;
 pub mod steam;
+pub(crate) mod updates;
 pub(crate) mod watch;
 
 use crate::session::application::ApplicationConfig;
+use updates::GameUpdates;
 
 pub use self::artwork::ArtworkOrigin;
 pub use self::catalog::{CatalogEntry, CatalogSnapshot, EntryState, Origin};
@@ -331,6 +333,8 @@ pub(crate) struct Unit {
 	/// entries are kept (a single half-written Steam manifest must not drop
 	/// that game).
 	pub retain: Vec<String>,
+	/// What the launcher still has to download, by native ID.
+	pub updates: GameUpdates,
 }
 
 impl Unit {
@@ -339,6 +343,7 @@ impl Unit {
 			key: key.into(),
 			result: Ok(entries),
 			retain: Vec::new(),
+			updates: GameUpdates::new(),
 		}
 	}
 
@@ -347,6 +352,7 @@ impl Unit {
 			key: key.into(),
 			result: Err(error),
 			retain: Vec::new(),
+			updates: GameUpdates::new(),
 		}
 	}
 }
