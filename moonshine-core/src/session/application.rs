@@ -30,9 +30,10 @@ pub(crate) struct ApplicationContext {
 	/// The sandbox's registry name (see [`super::application_unit_name`]): one application
 	/// runs under it at a time, and the session's teardown stops it by this name.
 	pub unit_name: String,
-	/// Names the session: tags its pads for the sandbox (see [`crate::sandbox::device_tag`])
-	/// and names its folder in `$XDG_RUNTIME_DIR`.
+	/// Names the session's folder in `$XDG_RUNTIME_DIR`.
 	pub session_name: String,
+	/// Names the session's input devices (see [`crate::sandbox::unique_device_name`]).
+	pub device_name: String,
 	/// The `[sandbox]` settings.
 	pub sandbox: SandboxConfig,
 	/// Game Mode: the compositor's input channel, for the keyboards and mice the
@@ -147,6 +148,7 @@ impl Application {
 			registry_name: context.unit_name.clone(),
 			name: config.title.clone(),
 			session_name: context.session_name,
+			device_name: context.device_name,
 			command: config.command.clone(),
 			envs,
 			working_directory,
@@ -322,6 +324,7 @@ mod tests {
 		super::ApplicationContext {
 			unit_name: "test.service".into(),
 			session_name: "test".into(),
+			device_name: "test".into(),
 			sandbox: Default::default(),
 			seat_input: None,
 			pulse_socket_path: "/tmp/audio/socket".into(),
@@ -458,6 +461,7 @@ mod tests {
 			let session_name = format!("pyroshine-test-{}-{name}", std::process::id());
 			ApplicationContext {
 				unit_name: format!("{session_name}.service"),
+				device_name: session_name.clone(),
 				session_name,
 				sandbox: Default::default(),
 				seat_input: None,

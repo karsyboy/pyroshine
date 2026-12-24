@@ -875,18 +875,6 @@ impl Gamepad {
 			"Gamepad connected."
 		);
 
-		// The device task recognizes the pad's nodes by their HID `phys`; tell it the nodes too,
-		// in case it cannot read that. The driver makes them shortly after the pad.
-		if let Some(tag) = device_tag {
-			let nodes = pad.nodes_waiter();
-			let tag = tag.to_string();
-			std::thread::spawn(move || {
-				let nodes = nodes();
-				tracing::debug!(?nodes, "Virtual gamepad nodes.");
-				crate::sandbox::announce_nodes(&tag, &nodes);
-			});
-		}
-
 		Ok(Self {
 			pad,
 			next_touch_id: 0,

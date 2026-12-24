@@ -204,6 +204,14 @@ pub(super) fn check_sandbox(report: &mut HealthReport) {
 	let start = Instant::now();
 	match std::fs::OpenOptions::new().read(true).write(true).open("/dev/cuse") {
 		Ok(_) => report.add_passed("uinput proxy", "/dev/cuse is usable".into(), elapsed(start)),
+		Err(_) if crate::sandbox::gets_real_uinput() => report.add_warn(
+			"uinput proxy",
+			"  There is no /dev/cuse, so applications in the sandbox get the real /dev/uinput. Steam Input's \
+			 controllers work, but other sessions and the desktop can see them too.\n  If your kernel has the cuse \
+			 module, load it: `sudo modprobe cuse`."
+				.into(),
+			elapsed(start),
+		),
 		Err(e) => report.add_warn(
 			"uinput proxy",
 			format!(

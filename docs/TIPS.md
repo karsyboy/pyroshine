@@ -277,7 +277,8 @@ runs with that group, and the health check warns when it does not. To give one
 application your own controllers too, set
 [`host_gamepads = true`](CONFIGURATION.md#application) on it. Steam Input's
 virtual controllers in the stream need `/dev/cuse` (the `cuse` module); the
-health check reports it as "uinput proxy".
+health check reports it as "uinput proxy". On a kernel without CUSE they use
+`/dev/uinput`, and your desktop can see them.
 
 ## Stream quality and performance
 

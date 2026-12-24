@@ -56,6 +56,9 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Fixed
 
+- **Controllers that connect while a game runs are ready when the game sees them.** Inside Steam's runtime, a game that opened a controller at once could find an empty file and then never see the controller. (From upstream Moonshine, by Ryan Bateman, Joshua Ferguson and Hans Gaiser.)
+- **Controllers work in Game Mode in containers and on kernels such as Unraid's.** In a container with its own network, many controllers never reached the game, and unplugged ones stayed behind. Pyroshine now looks at `/dev` itself instead of waiting for udev's messages, finds Steam's runtime without a kernel option that Unraid leaves out, and gives the sandbox the real `/dev/uinput` when the kernel has no CUSE. Two servers on one computer no longer take each other's controllers. (From upstream Moonshine, by @Gunnm92, Joshua Ferguson and Hans Gaiser.)
+- **`host_gamepads` no longer counts another session's virtual controller as one of this PC's own.**
 - **Programs that send a notification no longer hang for minutes.** With KDE Plasma installed, programs such as Heroic waited for a desktop that is not there. (From upstream Moonshine, by Hans Gaiser.)
 - **Playing in the browser no longer drops frames every 10 seconds at high bitrates.** (From upstream Moonshine, by Hans Gaiser.)
 - **The service waits five seconds before it restarts**, so a graphics driver that loads late at boot does not use up its attempts. (From upstream Moonshine, by @repparw.)
