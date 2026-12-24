@@ -181,6 +181,25 @@ pub(in crate::sandbox) fn bwrap_args(plan: &MountPlan) -> Vec<OsString> {
 	args
 }
 
+/// Where the application starts: its working directory, unless that is a folder of the user's home
+/// that the profile does not have. bwrap would refuse to start there; the home folder it is then.
+pub(super) fn start_directory(spec: &LaunchSpec, home: &Path) -> Option<String> {
+	let directory = spec.working_directory.clone()?;
+	let missing = spec.profile_home.as_ref().is_some_and(|profile| {
+		Path::new(&directory)
+			.strip_prefix(home)
+			.is_ok_and(|inside| !profile.join(inside).is_dir())
+	});
+	if missing {
+		tracing::info!(
+			directory,
+			"The profile has no such folder; the application starts in its home folder"
+		);
+		return None;
+	}
+	Some(directory)
+}
+
 /// The paths of the `hide` setting that exist, with `~` and variables expanded and symbolic links
 /// resolved (a mount on a link would cover its target anyway, and the link must lead to the cover).
 ///

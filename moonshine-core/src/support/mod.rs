@@ -400,7 +400,7 @@ mod tests {
 		let state_path = directory.path().join("state.toml");
 		std::fs::write(
 			&state_path,
-			"unique_id = \"server-id-1234\"\nclients = [\"0123456789ABCDEF\"]\n\n[client_metadata.ab]\nlabel = \"Living room TV\"\n",
+			"unique_id = \"server-id-1234\"\nclients = [\"0123456789ABCDEF\"]\n\n[client_metadata.ab]\nlabel = \"Living room TV\"\n\n[client_settings.ab]\nsteam_profile = \"alice\"\n",
 		)
 		.unwrap();
 		let history = vec![
@@ -420,7 +420,10 @@ mod tests {
 			state_path: Some(state_path),
 			capture_node: None,
 			service: None,
-			notes: vec!["report.json: Alice's Tower at 192.168.4.2 is not running".into()],
+			notes: vec![
+				"report.json: Alice's Tower at 192.168.4.2 is not running".into(),
+				"Steam runs in ~/.local/share/moonshine/profiles/alice".into(),
+			],
 		};
 		let bundle = build(sources, SystemTime::UNIX_EPOCH);
 		assert_eq!(bundle.name, "pyroshine-diag-19700101-000000");
@@ -453,6 +456,7 @@ mod tests {
 				"server-id-1234",
 				"0123456789ABCDEF",
 				"Living room TV",
+				"alice",
 			] {
 				assert!(!text.contains(secret), "{secret} leaked");
 			}

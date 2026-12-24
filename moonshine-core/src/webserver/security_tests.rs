@@ -2451,6 +2451,74 @@ async fn a_clients_settings_travel_with_its_request() {
 		.unwrap();
 }
 
+/// A client's Steam profile is for Steam only, and comes after the application's
+/// own. A game that runs keeps its account, which another client is told.
+#[tokio::test]
+async fn a_client_can_have_a_steam_of_its_own() {
+	use crate::session::application::ApplicationConfig;
+	let mut fixture = fixture(true, WebLimits::default());
+	let application = |title: &str, command: &[&str], profile: Option<&str>| ApplicationConfig {
+		title: title.into(),
+		command: command.iter().map(|part| part.to_string()).collect(),
+		profile: profile.map(str::to_owned),
+		..Default::default()
+	};
+	let game = application("Portal 2", &["/usr/bin/steam", "steam://rungameid/620"], None);
+	let own = application("Family", &["/usr/bin/steam"], Some("family"));
+	let other = application("Browser", &["/usr/bin/firefox"], None);
+	fixture.server.library = crate::app_scanner::Library::fixed(&[game.clone(), own.clone(), other.clone()]);
+	let server = &fixture.server;
+	let clients = &server.client_manager;
+	for client in ["a", "b"] {
+		clients.persistent_state().add_paired_cert(client.into()).unwrap();
+	}
+	let settings = moonshine_management::dto::ClientSettings {
+		steam_profile: Some("alice".into()),
+		..Default::default()
+	};
+	clients.set_settings("a", &settings).unwrap();
+	let profile = |application, client| server.profile_for(application, client);
+	assert_eq!(profile(&game, Some("a")).as_deref(), Some("alice"));
+	assert_eq!(profile(&own, Some("a")).as_deref(), Some("family"));
+	assert_eq!(profile(&other, Some("a")), None);
+	assert_eq!(profile(&game, Some("b")), None);
+	assert_eq!(profile(&game, None), None, "the web interface");
+
+	let desktop = ApplicationConfig {
+		mode: crate::session::application::SessionMode::Desktop,
+		..game.clone()
+	};
+	assert_eq!(profile(&desktop, Some("a")), None, "the desktop's own Steam");
+
+	// The application, the profile it runs in, and whether each client is told.
+	for (application, running, told_a, told_b) in [
+		(&game, None, true, false),
+		(&game, Some("alice"), false, true),
+		(&own, Some("family"), false, false),
+		(&other, None, false, false),
+	] {
+		let mut context = session_context("10.0.0.2".parse().unwrap());
+		context.application_id = crate::app_scanner::legacy_id(&application.title);
+		context.application = ApplicationConfig {
+			profile: running.map(str::to_owned),
+			..application.clone()
+		};
+		let _foreground = server.session_manager.reporting_session_for_test(context).await;
+		for (client, told) in [("a", told_a), ("b", told_b)] {
+			let code = server.resume_warning(client).await.map(|warning| warning.code);
+			assert_eq!(
+				code,
+				told.then_some("steam_account_kept"),
+				"{} {client}",
+				application.title
+			);
+		}
+		server.session_manager.stop_session().await.unwrap();
+	}
+	assert!(server.resume_warning("a").await.is_none(), "nothing runs");
+	server.shutdown.trigger_shutdown(ShutdownReason::AppQuit).unwrap();
+}
+
 /// The frame-limiter description doubles as Nightjar's marker of Vibepollo's
 /// stream extensions, so it is present on every serverinfo.
 #[tokio::test]
