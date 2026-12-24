@@ -878,7 +878,9 @@ impl InputConverter {
 
 	/// The first use of an imported (EXCLUSIVE) DMA-BUF acquires it from its
 	/// producer (`producer_family`); later uses start from the GENERAL layout the
-	/// previous conversion left it in.
+	/// previous conversion left it in. The producer's image counts as GENERAL
+	/// too: from UNDEFINED a driver may discard the pixels, and RADV resets
+	/// their compression (DCC) on GPUs that keep it in the image.
 	fn acquire_client_image(
 		&self,
 		image: vk::Image,
@@ -887,13 +889,9 @@ impl InputConverter {
 	) -> vk::ImageMemoryBarrier<'static> {
 		use vk::{AccessFlags as Access, ImageLayout as Layout};
 		if first_use {
-			transition(
-				image,
-				(Layout::UNDEFINED, layout),
-				(Access::empty(), Access::SHADER_READ),
-			)
-			.src_queue_family_index(self.producer_family)
-			.dst_queue_family_index(self.queue_family)
+			transition(image, (Layout::GENERAL, layout), (Access::empty(), Access::SHADER_READ))
+				.src_queue_family_index(self.producer_family)
+				.dst_queue_family_index(self.queue_family)
 		} else {
 			transition(
 				image,
