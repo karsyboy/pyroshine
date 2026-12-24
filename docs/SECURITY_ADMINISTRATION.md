@@ -44,6 +44,11 @@ rejects replayed requests. Legacy plaintext RTSP requests do not consume this
 history, but remain subject to the configured policy. This history and the
 nonce counters are in memory, not persisted across service restarts. Clients must generate fresh random session keys.
 
+Video and control use AES-128-GCM, or ChaCha20-Poly1305 for a
+[client that asks for it](CLIENT_INTEGRATION.md#session-cipher). Both are authenticated ciphers of
+comparable strength, so somebody who changes the client's choice on the way gains nothing:
+the client and the host then use different ciphers and no stream starts.
+
 A running stream follows its client to another address only after the client answered a
 random challenge there, sealed with AES-128-GCM under a key derived from its session key.
 Requests that fail a check get no answer, copies of earlier requests are ignored, and

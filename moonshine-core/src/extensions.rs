@@ -13,6 +13,7 @@ use crate::session::capture::phase_lock;
 use crate::session::display_luminance;
 use crate::session::live_mode::ModeRequest;
 use crate::session::stream::audio::{OPUS_HIGH_SURROUND714, OPUS_SURROUND714, pcm};
+use crate::session::stream::cipher;
 use crate::session::stream::control::input::gamepad::ControllerIdentity;
 use crate::session::stream::control::input::touch::BARREL_ROLL_VERSION;
 use crate::session::stream::control::{
@@ -108,9 +109,10 @@ pub(crate) fn describe_lines(offers: SessionOffers) -> String {
 	// `captureTiming`: a client that opts in finds each frame's capture time
 	// after the frame header (`FrameInfo::capture_time`).
 	let mut lines = format!(
-		"a=x-rl-control:{}\r\na=x-rl-roaming:{}\r\na=x-ss-video.captureTiming:1\r\n",
+		"a=x-rl-control:{}\r\na=x-rl-roaming:{}\r\na=x-rl-cipher:{}\r\na=x-ss-video.captureTiming:1\r\n",
 		ids.join(","),
-		roaming::VERSION
+		roaming::VERSION,
+		cipher::OFFERED,
 	);
 	// PCM beside Opus, for a client that asks for it. The PCM format also says
 	// that the host repeats audio packets when it is asked to.
@@ -173,7 +175,8 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 		 <LtrAckVersion>1</LtrAckVersion>\
 		 <PenBarrelRollVersion>{}</PenBarrelRollVersion>\
 		 <PipelineRatesVersion>{}</PipelineRatesVersion>\
-		 <QuickSuspendVersion>{}</QuickSuspendVersion>{optional}",
+		 <QuickSuspendVersion>{}</QuickSuspendVersion>\
+		 <SessionCiphers>{}</SessionCiphers>{optional}",
 		pcm::OFFERED_CODECS,
 		pcm::HIRES_VERSION,
 		ControllerIdentity::VERSION,
@@ -184,5 +187,6 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 		BARREL_ROLL_VERSION,
 		pipeline_rates::VERSION,
 		pause::VERSION,
+		cipher::OFFERED,
 	)
 }

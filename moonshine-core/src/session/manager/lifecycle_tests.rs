@@ -479,6 +479,10 @@ impl Harness {
 	}
 
 	/// An active session after a client `/resume`, with ANNOUNCE done.
+	async fn keys(&self) -> crate::session::keys::ActiveKeys {
+		self.core.inner.lock().await.keys_tx.as_ref().unwrap().borrow().clone()
+	}
+
 	async fn resumed(&self) -> StreamAuthorization {
 		self.active().await;
 		self.core
@@ -1198,6 +1202,29 @@ async fn concurrent_announce_and_play_are_ordered() {
 	h.assert_released().await;
 }
 
+/// The streams of a launch may use the picked cipher at once, so it cannot change. A resume
+/// picks again, and a client that it replaced no longer can.
+#[tokio::test]
+async fn a_cipher_is_picked_once_for_a_launch_or_resume() {
+	use crate::session::stream::cipher::SessionCipher::{Aes128Gcm, ChaCha20Poly1305};
+	let h = Harness::new();
+	let first = h.active().await;
+	assert!(h.core.choose_cipher(&first, ChaCha20Poly1305).await);
+	assert!(h.core.choose_cipher(&first, ChaCha20Poly1305).await);
+	assert!(!h.core.choose_cipher(&first, Aes128Gcm).await);
+	assert_eq!(h.keys().await.cipher(), ChaCha20Poly1305);
+	h.core
+		.resume_session(keys_with_id(2), ResumeRequest::default(), h.client)
+		.await
+		.unwrap();
+	let second = h.grant().await;
+	assert!(h.core.choose_cipher(&first, ChaCha20Poly1305).await, "refused later");
+	assert_eq!(h.keys().await.cipher(), Aes128Gcm, "until the new client picks");
+	assert!(h.core.choose_cipher(&second, Aes128Gcm).await);
+	assert!(!h.core.choose_cipher(&second, ChaCha20Poly1305).await);
+	h.core.stop_session().await.unwrap();
+}
+
 /// A LAN session can reconnect from a WAN address with encrypted RTSP and
 /// media. The old plaintext epoch cannot commit after authorization rotates;
 /// both media are paused before the encrypted contexts are activated.
@@ -1399,7 +1426,7 @@ async fn resume_starts_a_launched_session_whose_client_gave_up() {
 		"the abandoned attempt was replaced"
 	);
 	assert_eq!(h.phase().await, "launched");
-	let published = h.core.inner.lock().await.keys_tx.as_ref().unwrap().borrow().clone();
+	let published = h.keys().await;
 	assert_eq!(published.key_id().get(), 7);
 
 	h.announce(&grant).await.unwrap();

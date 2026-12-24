@@ -18,10 +18,12 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use sha2::{Digest, Sha256};
+
+use crate::session::stream::cipher::SessionCipher;
 
 /// AES-128 key length. Moonlight's `remoteInputAesKey` is a fixed 16-byte array
 /// sent as 32 hex digits.
@@ -279,9 +281,22 @@ pub struct ActiveKeys {
 	material: Arc<KeyMaterial>,
 	key_id: RemoteInputKeyId,
 	pub(crate) rtsp_encrypted: bool,
+	/// The cipher its client picked, once it did.
+	cipher: Arc<OnceLock<SessionCipher>>,
 }
 
 impl ActiveKeys {
+	/// The cipher of the video and control streams.
+	pub(crate) fn cipher(&self) -> SessionCipher {
+		self.cipher.get().copied().unwrap_or_default()
+	}
+
+	/// Take the client's choice. False if it chose another one for these keys before: the streams
+	/// may use that already.
+	pub(crate) fn choose_cipher(&self, cipher: SessionCipher) -> bool {
+		*self.cipher.get_or_init(|| cipher) == cipher
+	}
+
 	pub fn material(&self) -> &Arc<KeyMaterial> {
 		&self.material
 	}
@@ -317,6 +332,7 @@ impl ActiveKeys {
 			}),
 			key_id: RemoteInputKeyId::new(key_id),
 			rtsp_encrypted: false,
+			cipher: Default::default(),
 		}
 	}
 }
@@ -436,6 +452,7 @@ impl KeyLedger {
 			}),
 			key_id: keys.key_id,
 			rtsp_encrypted: keys.rtsp_encrypted,
+			cipher: Default::default(),
 		})
 	}
 

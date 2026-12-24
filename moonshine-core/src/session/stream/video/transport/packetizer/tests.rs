@@ -445,6 +445,47 @@ fn encrypted_epochs_never_emit_plaintext() {
 	assert!(decrypt_shards(&batch, &[0x12; 16]).is_err());
 }
 
+/// The cipher that the client picked changes the ciphertext and nothing else. A running epoch
+/// follows the choice: it already uses a resume's key when ANNOUNCE names the cipher, and an
+/// unchanged reconnect keeps its packetizer.
+#[test]
+fn a_running_epoch_follows_the_clients_cipher() {
+	use crate::session::stream::cipher::SessionCipher;
+	use aws_lc_rs::aead::{Aad, Nonce};
+
+	let keys = ActiveKeys::for_test([0x11; 16], 7);
+	let (_tx, rx) = tokio::sync::watch::channel(keys.clone());
+	let data = frame(0xab, 5000);
+	let pack = |packetizer: &mut TestPacketizer| {
+		packetizer
+			.pack(&data, FrameType::Key, 1024, 0, 20, 1, &mut 0, 0, 0)
+			.unwrap()
+	};
+	let mut packetizer = TestPacketizer::new(true, rx.clone());
+	let before = pack(&mut packetizer);
+	assert!(decrypt_shards(&before, &[0x11; 16]).is_ok(), "AES-128-GCM until then");
+
+	assert!(keys.choose_cipher(SessionCipher::ChaCha20Poly1305));
+	let (sealed, plain) = (pack(&mut packetizer), pack(&mut TestPacketizer::new(false, rx)));
+	assert!(decrypt_shards(&sealed, &[0x11; 16]).is_err(), "not AES-128-GCM");
+	assert_eq!(sealed.shard_size(), plain.shard_size() + ENC_PREFIX_SIZE);
+	let key = keys.cipher().key(&keys);
+	let packets = sealed.as_bytes().chunks_exact(sealed.shard_size());
+	for ((packet, original), counter) in packets
+		.zip(plain.as_bytes().chunks_exact(plain.shard_size()))
+		.zip(before.shard_count() as u64..)
+	{
+		let (prefix, ciphertext) = packet.split_at(ENC_PREFIX_SIZE);
+		assert_eq!(prefix[..8], counter.to_le_bytes(), "the key's counter goes on");
+		assert_eq!(prefix[8..16], [0, 0, 0, b'V', 1, 0, 0, 0]);
+		let mut opened = vec![0; ciphertext.len()];
+		let nonce = Nonce::try_assume_unique_for_key(&prefix[..12]).unwrap();
+		key.open_separate_gather(nonce, Aad::empty(), ciphertext, &prefix[16..32], &mut opened)
+			.unwrap();
+		assert_eq!(opened, original);
+	}
+}
+
 /// Every IV emitted under a key across packetizer recreation, unchanged
 /// resume, key-ID-only updates, interleaved packetizers and later reuse of
 /// the key is unique, and every shard decrypts with the epoch's key.

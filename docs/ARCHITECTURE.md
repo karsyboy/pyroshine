@@ -417,7 +417,8 @@ ownership between drivers and frame-failure recovery are in
 **Transport** (`stream/video/transport/`). It never touches GPU resources: a
 batch carries the frame credit that its release returns to the pipeline.
 `packetizer.rs` keeps Moonlight's RTP/NV framing, Reed-Solomon
-FEC covers plaintext shards before optional per-shard AES-GCM encryption,
+FEC covers plaintext shards before optional per-shard encryption (AES-GCM, or
+the ChaCha20-Poly1305 that a client picked, `stream/cipher.rs`),
 `delivery.rs` owns the `video-tx` thread and the client's endpoint, and
 `gso_socket.rs` sends with UDP GSO. PyroWave frames are paced across a
 bitrate-derived window and never faster than the host's Ethernet link. See
@@ -464,7 +465,7 @@ client.
 ## Control and input path
 
 `stream/control/` runs the GameStream control protocol over ENet (UDP). After
-peer authorization it decrypts AES-GCM control messages and dispatches:
+peer authorization it decrypts control messages and dispatches:
 
 | Message class | Destination |
 | --- | --- |

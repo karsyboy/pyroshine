@@ -1956,6 +1956,8 @@ async fn serverinfo_advertises_client_feature_versions() {
 	// Version 3 lets its automatic mouse mode follow the application's pointer.
 	assert_eq!(xml_value(&body, "CursorShapeVersion"), "3");
 	assert_eq!(xml_value(&body, "QuickSuspendVersion"), "1");
+	// AES-128-GCM and ChaCha20-Poly1305.
+	assert_eq!(xml_value(&body, "SessionCiphers"), "3");
 	// Off by default: Nightjar then does not ask for it.
 	assert!(!body.contains("LaunchCurtainVersion"), "{body}");
 	assert!(!body.contains("KeyboardLayoutVersion"), "{body}");
