@@ -16,6 +16,12 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Added
 
+- **HDR games know how bright your screen is** (Game Mode, Wayland applications, Wine's Wayland driver included). Nightjar measures your screen; games were always told that it reaches 10,000 nits. (Based on upstream Moonshine's, by Hans Gaiser.)
+- **Nightjar opens its own keyboard when you select a text field** in Linux desktop programs, with the right layout for numbers, addresses and passwords. Games and Windows programs do not say when they show one. (Based on upstream Moonshine's.)
+- **Jumbo packets and a network test for Nightjar.** On a network with jumbo frames, turn on Nightjar's jumbo setting. The same test lets Nightjar measure the right pace for PyroWave. (Based on upstream Moonshine's.)
+- **ChaCha20 encryption** for devices without AES instructions, when Nightjar asks for it. (Based on upstream Moonshine's.)
+- **Foldable phones** can change between their screens during a stream without reconnecting. (Based on upstream Moonshine's.)
+
 - **Permissions for each paired device.** Under **Clients → Permissions** you can now decide whether a device may start applications, use other devices' sessions, and send keyboard, pointer, controller or microphone input. A change applies at once, even while the device streams. Devices keep full access until you restrict them. The permission model is based on upstream Moonshine's, by Hans Gaiser. See [client permissions](SECURITY_ADMINISTRATION.md#client-permissions).
 - **Nightjar's statistics overlay shows what the host does.** The overlay's **Statistics** and **Debug** views now also show how long each picture spends on the PC and in its encoder, the time from capture to your screen, how many frames per second the game presents and Pyroshine captures, encodes and sends, and the PC's CPU and GPU load, clocks, temperature, power and video memory. It works with every codec, in Game Mode and Desktop Mode, and needs no setting on the host. Nothing is sent to a client that does not ask. On Android, Nightjar asks only Rubylight hosts for the time on the PC, so that line stays empty there. The frame rates and hardware readings are based on upstream Moonshine's, by Hans Gaiser. See [client integration](CLIENT_INTEGRATION.md#statistics-overlay).
 - **Nightjar draws the mouse pointer itself, and switches mouse modes on its own** (Game Mode; based on upstream Moonshine's, by Hans Gaiser). In menus, launchers and strategy games the pointer now moves on your own screen without waiting for the stream, with the game's own pointer image. When a game hides the pointer for mouse look, Nightjar captures the mouse, and gives it back when the pointer returns. This is Nightjar's **Automatic** mouse mode, its default, so the mouse behaves differently from the first stream after this update; choose **Captured** in Nightjar for the previous behavior. Desktop Mode is unchanged. See [client integration](CLIENT_INTEGRATION.md#pointer-drawn-by-the-client).
@@ -49,11 +55,21 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Changed
 
+- **Better picture in games that run slower than the stream.** With H.264, HEVC and AV1, a 30 FPS game in a 60 FPS stream used only half of the bitrate. Each frame may now be up to twice as large. (Based on upstream Moonshine's, by Hans Gaiser.)
+- **Fewer lost frames on slow network ports and adapters.** After a device loses three frames within two seconds, H.264, HEVC and AV1 frames are sent to it more slowly. (Based on upstream Moonshine's, by Hans Gaiser.)
+
 - **HDR games look right on SDR devices** (Game Mode). When a game shows HDR and the device you stream to does not, bright skies, fire and lamps keep their color and detail instead of turning into white or yellow patches. Plain white is slightly less bright than before in such games. SDR games and HDR streams are unchanged.
 - **A picture that stops moving gets sharp at once.** H.264, HEVC and AV1 streams sharpened a still picture by one step a second, so it stayed blurred for several seconds at low bitrates. The last picture is now sent again at the stream's frame rate for half a second.
 - **Unpairing a device no longer ends another device's stream.** Pyroshine now knows which paired device a session belongs to, and ends it only when that device is unpaired.
 
 ### Fixed
+
+- **Controllers that connect while a game runs work at once in Wine and Proton.** A game could open the controller before it was ready and then never see it. (From upstream Moonshine, by @porkloin and Hans Gaiser.)
+- **Controllers work in Game Mode in containers and on kernels such as Unraid's.** Pyroshine now looks at `/dev` itself instead of waiting for udev's messages, finds Steam's runtime without a kernel option that Unraid leaves out, and gives the sandbox the real `/dev/uinput` when the kernel has no CUSE. Two servers on one computer no longer take each other's controllers. (From upstream Moonshine, by @Gunnm92, Joshua Ferguson and Hans Gaiser.)
+- **Programs that send a notification no longer hang for minutes.** With KDE Plasma installed, programs such as Heroic waited for a desktop that is not there. (From upstream Moonshine.)
+- **Playing in the browser no longer drops frames every 10 seconds at high bitrates.** (From upstream Moonshine.)
+- **`host_gamepads` no longer counts another session's virtual controller as one of this PC's own.**
+- **The service waits five seconds before it restarts**, so a graphics driver that loads late at boot does not use up its attempts. The health check no longer warns about sleep when `inhibit_sleep` is off, and the Nix module's `openFirewall` opens the microphone, discovery and web interface ports too.
 
 - **GameStream HTTPS requires a client certificate.** Pyroshine checks current pairing trust for HTTPS discovery and pairing confirmation. Initial discovery and PIN pairing still start over HTTP. See [GameStream client authentication](SECURITY_ADMINISTRATION.md#gamestream-client-authentication).
 - **New host certificates identify the streaming server as a TLS leaf.** Existing certificates stay in use, so previously paired clients keep trusting the same host identity.
