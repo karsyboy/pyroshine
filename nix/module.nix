@@ -26,6 +26,14 @@ let
   # ($HOME et al. are expanded by moonshine at runtime via shellexpand).
   configFile = settingsFormat.generate "moonshine-config.toml" cfg.settings;
 
+  # The web interface listens on this computer only unless its address says
+  # otherwise; its browser stream uses the same port over UDP.
+  webAddress = cfg.settings.management.address or "127.0.0.1";
+  webPorts = lib.optional (
+    (cfg.settings.management.enabled or true)
+    && !(lib.hasPrefix "127." webAddress || webAddress == "::1")
+  ) (cfg.settings.management.port or 47990);
+
 in
 {
   options.services.moonshine = {
@@ -92,8 +100,10 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Open the GameStream ports in the firewall: HTTP pairing/discovery,
-        HTTPS, and RTSP over TCP; video/control/audio over UDP. Port numbers
+        Open Pyroshine's ports in the firewall: HTTP pairing/discovery, HTTPS
+        and RTSP over TCP; mDNS discovery and video/control/audio/microphone
+        over UDP. The web interface and its browser stream are included when
+        `settings.management.address` is not a loopback address. Port numbers
         follow {option}`services.moonshine.settings` where set. Pyroshine is
         not designed for public networks — only enable this on a LAN or
         VPN-facing firewall.
@@ -203,12 +213,14 @@ in
         (cfg.settings.webserver.port_https or 47984)
         (cfg.settings.webserver.port or 47989)
         (cfg.settings.stream.port or 48010)
-      ];
+      ] ++ webPorts;
       allowedUDPPorts = [
+        5353
         (cfg.settings.stream.video.port or 47998)
         (cfg.settings.stream.control.port or 47999)
         (cfg.settings.stream.audio.port or 48000)
-      ];
+        (cfg.settings.stream.audio.microphone_port or 48001)
+      ] ++ webPorts;
     };
   };
 }

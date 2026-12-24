@@ -56,6 +56,13 @@ const MASKED_UNITS: &[&str] = &[
 	"pulseaudio.service",
 ];
 
+/// The bus must not start the desktop's notification service. KDE Plasma's only waits until a Plasma
+/// desktop shows the notifications, so an application that sends one would wait for minutes. With
+/// this file, which comes before the system's, it gets an error at once. A desktop in the sandbox
+/// that takes the name itself still gets the notifications.
+const NOTIFICATIONS_SERVICE: &str = "org.freedesktop.Notifications.service";
+const NOTIFICATIONS: &str = "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=/bin/false\n";
+
 /// How long the init waits for the manager to be ready. It needs about 100 ms.
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -318,6 +325,9 @@ fn standalone_bus_at(
 	spawn: impl FnOnce(&[String], &[(&str, String)]) -> Option<i32>,
 	stop_requested: impl Fn() -> bool,
 ) -> Vec<(&'static str, String)> {
+	if let Err(error) = write_bus_services(runtime) {
+		eprintln!("moonshine sandbox init: write the bus's services: {error}");
+	}
 	let socket = runtime.join(".moonshine-fallback-bus");
 	let address = crate::runtime::unix_address(&socket);
 	let command = [
@@ -373,7 +383,7 @@ fn is_ready(message: &[u8]) -> bool {
 	message.split(|&b| b == b'\n').any(|line| line == b"READY=1")
 }
 
-/// The target and the masks, in the private runtime folder. `user.control` comes before the
+/// The target, the masks and the D-Bus service, in the private runtime folder. `user.control` comes before the
 /// user's own folders in the search path, so the masks win over the user's units.
 fn write_units(runtime_dir: &Path) -> std::io::Result<()> {
 	let control = runtime_dir.join("systemd/user.control");
@@ -382,7 +392,14 @@ fn write_units(runtime_dir: &Path) -> std::io::Result<()> {
 	for unit in MASKED_UNITS {
 		std::os::unix::fs::symlink("/dev/null", control.join(unit))?;
 	}
-	Ok(())
+	write_bus_services(runtime_dir)
+}
+
+/// The D-Bus services that replace the system's, for the manager's bus and the standalone one.
+fn write_bus_services(runtime_dir: &Path) -> std::io::Result<()> {
+	let services = runtime_dir.join("dbus-1/services");
+	std::fs::create_dir_all(&services)?;
+	std::fs::write(services.join(NOTIFICATIONS_SERVICE), NOTIFICATIONS)
 }
 
 #[cfg(test)]

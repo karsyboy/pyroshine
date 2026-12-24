@@ -193,7 +193,9 @@ pub fn recheck_in_server(config: &Config, previous: Option<&HealthReport>, sessi
 	check_xwayland(&mut report);
 	check_dbus_daemon(&mut report);
 	check_xdg_runtime(&mut report);
-	check_inhibit(&mut report);
+	if config.inhibit_sleep {
+		check_inhibit(&mut report);
+	}
 	check_kcmp(&mut report);
 	check_ports_in_server(&mut report, config, session_active);
 	check_uinput(&mut report);
@@ -227,7 +229,9 @@ pub fn run_healthcheck(config: Option<&Config>) -> HealthReport {
 	check_xwayland(&mut report);
 	check_dbus_daemon(&mut report);
 	check_xdg_runtime(&mut report);
-	check_inhibit(&mut report);
+	if config.is_none_or(|config| config.inhibit_sleep) {
+		check_inhibit(&mut report);
+	}
 	check_kcmp(&mut report);
 
 	// --- Ports (requires config) ---

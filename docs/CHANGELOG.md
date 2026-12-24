@@ -56,6 +56,11 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Fixed
 
+- **Programs that send a notification no longer hang for minutes.** With KDE Plasma installed, programs such as Heroic waited for a desktop that is not there. (From upstream Moonshine, by Hans Gaiser.)
+- **Playing in the browser no longer drops frames every 10 seconds at high bitrates.** (From upstream Moonshine, by Hans Gaiser.)
+- **The service waits five seconds before it restarts**, so a graphics driver that loads late at boot does not use up its attempts. (From upstream Moonshine, by @repparw.)
+- **The health check no longer warns about sleep when `inhibit_sleep` is off.** (From upstream Moonshine, by @Gunnm92.)
+- **NixOS: `openFirewall` also opens the microphone and discovery ports**, and the web interface's when other computers may use it. (Based on upstream Moonshine's, by Sandro and Hans Gaiser.)
 - **GameStream HTTPS requires a client certificate.** Pyroshine checks current pairing trust for HTTPS discovery and pairing confirmation. Initial discovery and PIN pairing still start over HTTP. See [GameStream client authentication](SECURITY_ADMINISTRATION.md#gamestream-client-authentication).
 - **New host certificates identify the streaming server as a TLS leaf.** Existing certificates stay in use, so previously paired clients keep trusting the same host identity.
 - **Nightjar's statistics and automatic error correction no longer stop after a few minutes.** Pyroshine ignored a client's clock probes and reports about lost video after the first 1,023 of them in a stream.

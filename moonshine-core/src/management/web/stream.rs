@@ -61,9 +61,9 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use wtransport::endpoint::IncomingSession;
 use wtransport::error::SendDatagramError;
-use wtransport::quinn::congestion;
 use wtransport::{Connection, Endpoint, Identity, RecvStream, SendStream, ServerConfig};
 
+use super::congestion::{self, StreamControllerFactory};
 use super::http::Hosts;
 use crate::management::Management;
 use crate::session::browser::{
@@ -156,6 +156,9 @@ const TOKEN_LIFETIME: Duration = Duration::from_secs(30);
 /// How long a self-signed certificate is used. Browsers accept a certificate by its hash only when
 /// it is valid for at most 14 days, so a new one replaces it before that.
 const CERTIFICATE_ROTATION: Duration = Duration::from_secs(10 * 24 * 60 * 60);
+
+/// How often the sender sets the stream's rate on the connection's congestion controller again.
+const RATE_REFRESH: Duration = Duration::from_secs(1);
 
 /// The size of the datagram send buffer. Larger than a key frame at a high bitrate; the sender
 /// waits long before it fills (see [`MAX_QUEUED_FRAMES`]), because a full buffer drops the oldest
@@ -362,8 +365,9 @@ fn server_config(address: SocketAddr, identity: Identity) -> ServerConfig {
 	// BBR, not Cubic (upstream Moonshine d53a7c5). With a 50 ms round trip, Cubic could not keep
 	// 50 Mbit/s (a delay of up to 2 s without loss, and lost frames with 0.1% loss), and it failed at
 	// 20 Mbit/s when packets arrived out of order. BBR kept the delay of the link in every case, and
-	// was faster on a LAN. Quinn marks its BBR as experimental.
-	transport.congestion_controller_factory(Arc::new(congestion::BbrConfig::default()));
+	// was faster on a LAN. Quinn marks its BBR as experimental. The stream's rate is a floor under
+	// its window (see `congestion`): its ProbeRTT phase stalled high bitrates every 10 seconds.
+	transport.congestion_controller_factory(Arc::new(StreamControllerFactory::default()));
 	ServerConfig::builder()
 		.with_bind_address(address)
 		.with_custom_transport(identity, transport)
@@ -638,6 +642,14 @@ async fn run(
 	let average_frame = (params.bitrate_kbps as usize * 1000 / 8) / params.fps.max(1) as usize
 		* (100 + usize::from(params.fec_percent))
 		/ 100;
+	// The video with its parity; audio is small next to it.
+	let rate = u64::from(params.bitrate_kbps) * 1000 / 8 * (100 + u64::from(params.fec_percent)) / 100;
+	if !congestion::set_stream_rate(connection.quic_connection(), rate) {
+		tracing::warn!("The browser stream's connection has no stream congestion controller; high bitrates can stall.");
+	}
+	// Quinn can give the connection a new controller, without the rate, when the browser's address
+	// changes. So set the rate again from time to time.
+	let mut rate_set_at = Instant::now();
 	let mut audio_sequence = 0u32;
 	let mut audio_too_large = false;
 	let mut skip_until_key_frame = false;
@@ -647,6 +659,10 @@ async fn run(
 		tokio::select! {
 			frame = link.video.recv() => {
 				let Some(frame) = frame else { break };
+				if rate_set_at.elapsed() >= RATE_REFRESH {
+					congestion::set_stream_rate(connection.quic_connection(), rate);
+					rate_set_at = Instant::now();
+				}
 				if skip_until_key_frame && !frame.key_frame {
 					continue;
 				}
