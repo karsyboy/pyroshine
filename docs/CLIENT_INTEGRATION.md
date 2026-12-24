@@ -75,6 +75,60 @@ that was lost still raises it at once, as described in
 [FEC policy](PYROWAVE.md#fec-policy). Nightjar sends the reports to every host that lists the
 message; without `auto` they change nothing.
 
+## Network test
+
+`GET /pyrowave-udp-probe` over paired HTTPS lets a client test the way to it with UDP packets, as
+Vibeshine and Rubylight do. `PyroWaveUdpProbeVersion`, `PyroWaveUdpHandshakeVersion`,
+`PyroWaveUdpProbeBurstVersion` and `PyroWaveWireBudgetVersion` (all 1) in a paired client's
+`/serverinfo` offer it. Nightjar needs all four. The last one means elsewhere that PyroWave's
+bitrate includes headers and parity; here `PyroWaveCriticalFecPercentage` comes on top.
+
+| Parameter | Meaning |
+| --- | --- |
+| `kbps` | 5000 to 3000000, the rate on the wire |
+| `packetsize` | 256 to 8192; each packet has 48 bytes more |
+| `token` | 32 hexadecimal digits |
+| `handshake` | Must be `1` |
+| `fps`, `pacekbps` | Optional: frames per second (10 to 500, else 60), and the rate within a frame (at least `kbps`) |
+
+1. The answer's headers come at once. `X-PyroWave-Udp-Port` is the port for the token: the video
+   port, or another one if that is taken.
+2. The client sends its token there within 1.5 seconds. It counts only from the address of the HTTPS
+   connection. The packets go to the port it came from, which must not be below 1024. Without a
+   token nothing is sent.
+3. The packets come for two seconds, through the video stream's own sender: the token, the packet's
+   number (32 bits, big-endian) and filler.
+4. The body then says how many packets there should be, how many were sent and how long it took.
+
+There is one test at a time. While a session exists the status is 400, by which Nightjar knows that
+nothing was tested. A second test gets 429, and so does the 401st within an hour. The test ends when
+the client closes the connection, and when any session starts: the launch waits until its port is free.
+
+Nightjar's **PyroWave pace calibration** sends what it found as `x-ss-video[0].pyrowavePaceMbps` in
+ANNOUNCE; see [PyroWave pacing](PYROWAVE.md#transport-pacing-and-diagnostics).
+
+## Jumbo packets
+
+When the route to a paired client has an MTU above 1500, `MaxVideoPacket` in `/serverinfo` and
+`a=x-rl-max-packet-size` in DESCRIBE offer the largest video packet, at most 8192 bytes. The route's
+MTU already accounts for a VLAN or VPN. `[stream.video].max_packet_size` lowers or withdraws the offer.
+Nightjar asks for jumbo packets only with its **Jumbo frames** setting on, on a local network, and
+after a network test with that size passed.
+
+They save a few percent of bandwidth, and no CPU time worth mentioning on the host. Their use is
+PyroWave at very high bitrates: a frame has at most four blocks of 255 packets, so with usual packets
+error correction no longer fits a stream above about 560 Mb/s at 60 FPS. With jumbo packets it does.
+
+- **A size that the route cannot carry is lowered** at ANNOUNCE, for every client. Video packets are
+  never fragmented, so such a stream would stay black.
+- **Frames smaller than 16 jumbo packets use normal packets.** Parity is made of whole packets, so few
+  large ones would cost more and protect less.
+- **The stream goes on with normal packets** (1296 bytes) when the client moves to another network,
+  when this PC's network refuses the size, or when they do not reach the client for three seconds in a row.
+  The last rule finds a switch that drops large packets without a word: the client then asks for lost
+  frames, or its reports (`0x5539`) count few of the packets that were sent. Only a new connection gets
+  jumbo packets again.
+
 ## Another size or frame rate during a stream
 
 In Game Mode, DESCRIBE lists control message `0x5532`. With it a client asks for another

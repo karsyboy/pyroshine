@@ -15,6 +15,7 @@ mod context;
 mod diagnostics;
 mod format;
 mod handle;
+pub(crate) mod path_test;
 mod pipeline;
 pub(crate) mod pipeline_rates;
 pub(crate) mod pyrowave;

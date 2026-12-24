@@ -8,7 +8,7 @@ use super::wire::{FrameHeader, FrameType, MAX_FEC_BLOCKS, NV_VIDEO_PACKET_SIZE};
 /// Maximum allowed number of shards in the encoder (data + parity).
 pub(crate) const MAX_SHARDS: usize = 255;
 /// The GameStream FEC header allocates 10 bits to the data-shard count.
-pub(super) const MAX_DATA_SHARDS_WITHOUT_FEC: usize = 1023;
+pub(in crate::session::stream::video::transport) const MAX_DATA_SHARDS_WITHOUT_FEC: usize = 1023;
 
 /// One encoded frame as the transport sees it.
 #[derive(Clone, Copy, Debug)]

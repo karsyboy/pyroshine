@@ -335,7 +335,10 @@ impl PacketConsumer {
 			rtp_timestamp,
 			processing_latency: 0,
 			capture_time,
-			packet_size: self.outputs.context.packet_size,
+			packet_size: self
+				.outputs
+				.jumbo
+				.packet_size(self.outputs.context.packet_size, packet.data.len()),
 			fec_percentage: self.fec.percentage(),
 			minimum_fec_packets: self.fec.minimum_packets(self.outputs.context.minimum_fec_packets),
 			asks_acknowledgement: packet.asks_acknowledgement,

@@ -65,6 +65,7 @@ pub(super) fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 	let shutdown = ShutdownManager::new();
 	let server = Webserver {
 		probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+		video: Default::default(),
 		listening_choices: Default::default(),
 		name: "SecurityTest".into(),
 		rtsp_port: 48010,

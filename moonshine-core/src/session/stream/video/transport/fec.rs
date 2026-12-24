@@ -125,7 +125,7 @@ impl LossReport {
 			.then_some(report)
 	}
 
-	fn shards(&self) -> u64 {
+	pub(crate) fn shards(&self) -> u64 {
 		u64::from(self.data_shards) + u64::from(self.parity_shards)
 	}
 }

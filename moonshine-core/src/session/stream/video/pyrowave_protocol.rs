@@ -38,6 +38,8 @@ impl PyroWaveDialect {
 /// name, which Nightjar sends unasked in every ANNOUNCE whose route is a
 /// known-speed wired link, never as 0).
 pub const LINK_MBPS_ATTRIBUTE: &str = "x-ss-video[0].pyrowaveLinkMbps";
+/// The pace in Mb/s that Nightjar's *PyroWave pace calibration* found for this host.
+pub const MEASURED_PACE_ATTRIBUTE: &str = "x-ss-video[0].pyrowavePaceMbps";
 /// Nightjar's `1` when its route to the host is wireless; absent otherwise.
 pub const CLIENT_WIRELESS_ATTRIBUTE: &str = "x-rl-video[0].clientWireless";
 

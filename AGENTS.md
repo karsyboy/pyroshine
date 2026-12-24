@@ -56,7 +56,7 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | `app_scanner/` | Application catalog: launcher scanners, change watching, stable IDs and visibility (`library.toml`), reconciliation, box art, worker |
 | `extensions.rs` | Everything advertised beyond stock Moonlight in `/serverinfo` and DESCRIBE; list a control message only once it is handled |
 | `clients.rs`, `clients/`, `state.rs`, `durable.rs`, `tls.rs`, `crypto.rs` | Paired-client trust, permissions and stream settings (`settings.rs`), pairing links (`invitation.rs`), approval by other clients (`approval.rs`) and pairing over SPAKE2 (`pake.rs`), durable `state.toml`, atomic private writes, TLS identity, AES helpers |
-| `webserver/`, `power.rs` | GameStream HTTP/HTTPS API, Rubylight's native API (`native_api.rs`), sleep and shutdown through logind (`power.rs` in both), approval of new clients (`device_approval.rs`), operator pairing, PyroWave bandwidth probe |
+| `webserver/`, `power.rs` | GameStream HTTP/HTTPS API, Rubylight's native API (`native_api.rs`), sleep and shutdown through logind (`power.rs` in both), approval of new clients (`device_approval.rs`), operator pairing, PyroWave bandwidth probe, network test (`path_test.rs`) |
 | `rtsp.rs`, `rtsp/`, `ingress.rs`, `discovery.rs` | RTSP server and negotiation (`announce.rs`); bounded connection supervision; mDNS |
 | `session/manager.rs`, `session/manager/`, `session/system.rs`, `session/lifecycle.rs` | Session states, transitions, teardown ownership; the production backend that creates resources; worker guards and start latches |
 | `session/ids.rs`, `session/error.rs`, `session/failure.rs` | Distinct epoch, authorization and transition ids; typed session, stream and stream-setup errors; operator-facing failures |
@@ -69,11 +69,11 @@ Rows use paths under `moonshine-core/src/` unless marked as root.
 | `desktop/` | Desktop Mode: the separately supervised output/audio guard (`guard.rs`, `guard/`), KDE/GNOME adapters (`native/`), lifecycle RPC, recovery and reconnect grace |
 | `session/stream/audio/` | Embedded PulseAudio-compatible server, Opus, audio FEC/encryption, UDP, client microphone |
 | `session/stream/control/` | ENet control protocol, peer authorization, clipboard sync, PC commands, input routing (`input/`), connected controllers (`input/gamepads.rs`), uhid virtual pads (`input/virtual_pad/`), feedback, clients that change their address (`roaming.rs`) |
-| `session/stream/video/` | Formats, negotiated context, stream handle, diagnostics; PyroWave C API (`pyrowave.rs`, `pyrowave/`) and negotiation (`pyrowave_protocol.rs`) |
+| `session/stream/video/` | Formats, negotiated context, stream handle, diagnostics; PyroWave C API (`pyrowave.rs`, `pyrowave/`) and negotiation (`pyrowave_protocol.rs`); the packets of a client's network test (`path_test.rs`) |
 | `session/stream/video/adaptation.rs`, `adaptation/` | Bitrate that follows the network: arrival reports, delay estimate, controller and its simulated network |
-| `session/stream/video/transport/` | Packetization, FEC, GSO, pacing, link budget and the packet sender |
+| `session/stream/video/transport/` | Packetization, FEC, GSO, pacing, packet sizes, link budget and the packet sender |
 | `session/stream/video/pipeline/` | Encoder epochs (`conventional.rs`, `pyrowave.rs`) and their packet consumers, frame credits, loss recovery, DMA-BUF import, compute conversion, conventional encoders behind `backend.rs` (Pixelforge/Vulkan Video, `vaapi/`, `nvenc/` with generated `sys.rs` bindings), HDR metadata, padding removal, failure classification |
-| `session/status.rs`, `session/pause.rs`, `session/live_mode.rs`, `session/doctor.rs` | Public session phase; the application's pause; a client's request for another size or rate; which stage made frames late |
+| `session/status.rs`, `session/pause.rs`, `session/live_mode.rs`, `session/doctor.rs`, `session/network_test.rs` | Public session phase; the application's pause; a client's request for another size or rate; which stage made frames late; when a client may test its network |
 | `management/` | Operations (`ops.rs`), event hub, web interface (`web/`, including WebTransport streams and `auth.rs`), D-Bus adapter, config store, editor schema, telemetry, history, update checks |
 | `gpu_sensors/`, `hardware_metrics.rs`, `support/` | GPU readings for telemetry; CPU and GPU load for a client's overlay; redacted support bundles |
 

@@ -2,7 +2,8 @@
 //!
 //! An encoded frame becomes a [`shard_batch::ShardBatch`]: `packetizer` frames
 //! and encrypts it, `fec` sets its parity, and `delivery` sends it through
-//! `gso_socket`, paced by `pacing_timer` within the host's `link_budget`.
+//! `gso_socket`, paced by `pacing_timer` within the host's `link_budget`. `packet_size`
+//! holds the rules for packets larger than usual.
 //! Dropping or finishing a batch releases the frame credit it carries, so
 //! network backpressure reaches capture admission.
 
@@ -12,6 +13,7 @@ pub(in crate::session::stream::video) mod fec_pool;
 pub(in crate::session::stream::video) mod gso_socket;
 pub(crate) mod link_budget;
 mod pacing_timer;
+pub(crate) mod packet_size;
 pub(in crate::session::stream::video) mod packetizer;
 pub(in crate::session::stream::video) mod qdisc_stats;
 pub(in crate::session::stream) mod rtp_clock;

@@ -2,6 +2,7 @@
 
 use crate::healthcheck::{CODEC_AV1_MAIN10, CODEC_HEVC_MAIN10, CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR};
 use crate::session::frame_limit::{FrameLimitConfig, FrameLimitMode};
+use crate::session::stream::video::transport::packet_size;
 use crate::webserver::Caller;
 use crate::webserver::responses::xml_document;
 use http_body_util::Full;
@@ -13,7 +14,7 @@ use std::net::IpAddr;
 use super::native_api;
 use super::network_path;
 use super::responses::escape_xml;
-use super::{Webserver, bandwidth};
+use super::{Webserver, bandwidth, path_test};
 
 // The negative fourth value is to indicate that we are following the protocol introduced with Sunshine.
 const SERVERINFO_APP_VERSION: &str = "7.1.431.-1";
@@ -94,6 +95,14 @@ impl Webserver {
 				.map_or(0, |local| bandwidth::routed_link_mbps(local.ip(), caller.address.ip()));
 			info.add("PyroWaveHostLinkMbps", link);
 			info.add("PyroWaveBandwidthProbeBytes", bandwidth::PROBE_BYTES);
+			// Nightjar adds it to the video when it works out which rate to test.
+			info.add("PyroWaveCriticalFecPercentage", self.video.pyrowave_fec_percentage());
+		}
+		for version in path_test::VERSIONS {
+			info.add(version, 1);
+		}
+		if let Some(size) = packet_size::offer(caller.address.ip(), self.video.max_packet_size) {
+			info.add("MaxVideoPacket", size);
 		}
 		if let Some((current, negotiated)) = self.session_manager.video_bitrate().await {
 			// Rubylight's names; Nightjar's automatic bitrate starts from the

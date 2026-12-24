@@ -19,6 +19,7 @@ pub(crate) mod lifecycle;
 pub(crate) mod live_mode;
 pub mod manager;
 pub(crate) mod negotiation;
+pub(crate) mod network_test;
 pub(crate) mod pause;
 pub(crate) mod status;
 pub(crate) mod steam_game;

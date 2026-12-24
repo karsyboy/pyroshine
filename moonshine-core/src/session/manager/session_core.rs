@@ -8,6 +8,7 @@ use crate::session::SessionScope;
 use crate::session::authorization::StreamAuthorization;
 use crate::session::error::SessionManagerError;
 use crate::session::keys::RtspKeyError;
+use crate::session::network_test::NetworkTests;
 use crate::session::status::ManagerStatus;
 use crate::session::stream::encryption::EncryptionMode;
 use crate::session::stream::video::VideoStreamContext;
@@ -32,6 +33,7 @@ pub(crate) struct SessionCore<B: SessionBackend> {
 	/// Latest [`ManagerStatus`], republished whenever the manager lock is
 	/// released after a change.
 	pub(super) status: Arc<watch::Sender<ManagerStatus>>,
+	pub(super) network_tests: NetworkTests,
 }
 
 impl<B: SessionBackend> SessionCore<B> {
@@ -45,6 +47,7 @@ impl<B: SessionBackend> SessionCore<B> {
 			backend: Arc::new(backend),
 			shutdown,
 			status: Arc::new(watch::channel(ManagerStatus::default()).0),
+			network_tests: NetworkTests::default(),
 		};
 
 		// Global shutdown owner: tear the session down (application included)

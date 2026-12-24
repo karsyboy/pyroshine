@@ -3,6 +3,7 @@
 use crate::session::authorization::{MediaStream, StreamAuthorization};
 use crate::session::error::{SessionError, StreamError};
 use crate::session::failure::SEE_SERVICE_LOG;
+use crate::session::stream::video::transport::packet_size;
 use rtsp_types::headers;
 use rtsp_types::headers::Transport;
 
@@ -39,7 +40,11 @@ impl RtspServer {
 		};
 		let surround_params = self.session_manager.requested_surround_params().await;
 		let offers = self.session_manager.offers().await;
-		let description = self.description_for_codecs(grant.client_ip(), supported_codecs, surround_params, offers);
+		let peer = grant.client_ip();
+		let mut description = self.description_for_codecs(peer, supported_codecs, surround_params, offers);
+		if let Some(size) = packet_size::offer(peer, self.video_config.max_packet_size) {
+			description += &format!("a=x-rl-max-packet-size:{size}\r\n");
+		}
 		tracing::debug!("SDP session data: \n{}", description.trim());
 		rtsp_types::Response::builder(request.version(), rtsp_types::StatusCode::Ok)
 			.header(headers::CSEQ, cseq.to_string())

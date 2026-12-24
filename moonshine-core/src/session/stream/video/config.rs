@@ -119,17 +119,26 @@ impl VideoStreamConfig {
 	/// The parity of a stream with `ctx`: the client's choice, except that
 	/// PyroWave keeps the host's.
 	pub(crate) fn fec(&self, ctx: &VideoStreamContext) -> FecPolicy {
-		let host = FecPolicy {
-			mode: self.fec_mode,
-			percentage: self.fec_percentage,
-			min: self.fec_min_percentage,
-			max: self.fec_max_percentage,
-		};
+		let host = self.host_fec();
 		if ctx.format.codec == VideoCodec::PyroWave {
 			host
 		} else {
 			ctx.fec_choice.policy(host)
 		}
+	}
+
+	fn host_fec(&self) -> FecPolicy {
+		FecPolicy {
+			mode: self.fec_mode,
+			percentage: self.fec_percentage,
+			min: self.fec_min_percentage,
+			max: self.fec_max_percentage,
+		}
+	}
+
+	/// The parity that a PyroWave stream sends on top of its bitrate.
+	pub(crate) fn pyrowave_fec_percentage(&self) -> u8 {
+		self.host_fec().reserved()
 	}
 
 	/// Highest PyroWave bitrate the host link to the client carries with this

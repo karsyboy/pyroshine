@@ -90,7 +90,7 @@ export interface TransportDetails {
   fec_min_percentage: number;
   fec_max_percentage: number;
   /** PyroWave only: `link` (sent at the wired link's burst share) or `bitrate` (spread over the frame's bitrate window). */
-  pacing?: "link" | "bitrate" | string | null;
+  pacing?: "measured" | "link" | "bitrate" | string | null;
   host_link_mbps?: number | null;
   client_link_mbps?: number | null;
 }

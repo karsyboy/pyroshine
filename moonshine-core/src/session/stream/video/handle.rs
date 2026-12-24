@@ -213,6 +213,7 @@ impl VideoStreamHandle {
 
 	/// What the client's link lost lately.
 	pub(crate) fn report_loss(&self, report: LossReport) {
+		self.counters.record_loss_report(&report);
 		self.loss_report_tx.send_replace(report);
 	}
 

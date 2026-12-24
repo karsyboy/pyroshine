@@ -239,8 +239,9 @@ pub struct TransportDetails {
 	pub fec_percentage: u8,
 	pub fec_min_percentage: u8,
 	pub fec_max_percentage: u8,
-	/// PyroWave only: `link` when frames are sent at the wired link's burst
-	/// share, `bitrate` when spread across their bitrate window.
+	/// PyroWave only: `measured` when frames are sent at the pace the client's
+	/// network test found, `link` at the wired link's burst share, `bitrate` when
+	/// spread across their bitrate window.
 	#[serde(default)]
 	pub pacing: Option<String>,
 	/// Speed of the host's and the client's wired links in Mb/s, when known.

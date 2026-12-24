@@ -19,6 +19,7 @@
 
 use crate::session::error::{SessionError, SessionManagerError};
 use crate::session::ids::SessionEpoch;
+use crate::session::network_test::{NetworkTest, Refused};
 use crate::session::stream::encryption::{EncryptionMode, EncryptionPolicy};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -129,6 +130,7 @@ impl<B: SessionBackend> Clone for SessionCore<B> {
 			backend: self.backend.clone(),
 			shutdown: self.shutdown.clone(),
 			status: self.status.clone(),
+			network_tests: self.network_tests.clone(),
 		}
 	}
 }
@@ -282,6 +284,16 @@ impl SessionManager {
 	/// Whether the session manager has released all session resources.
 	pub fn is_idle(&self) -> bool {
 		matches!(self.core.status.borrow().lifecycle, LifecycleStatus::Idle)
+	}
+
+	/// Let a client test its network, while there is no session.
+	pub(crate) fn start_network_test(&self) -> Result<NetworkTest, Refused> {
+		let test = self.core.network_tests.start()?;
+		if self.is_idle() {
+			Ok(test)
+		} else {
+			Err(Refused::Session)
+		}
 	}
 
 	/// Follow control-stream ownership of the current generation.
