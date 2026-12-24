@@ -12,6 +12,7 @@ pub(crate) mod fec;
 pub(in crate::session::stream::video) mod fec_pool;
 pub(in crate::session::stream::video) mod gso_socket;
 pub(crate) mod link_budget;
+pub(in crate::session::stream::video) mod loss_pace;
 mod pacing_timer;
 pub(crate) mod packet_size;
 pub(in crate::session::stream::video) mod packetizer;

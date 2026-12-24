@@ -503,6 +503,8 @@ pub(crate) struct UdpGsoSocket {
 	socket: ReadableUdpSocket,
 	udp_state: UdpSocketState,
 	disable_gso: bool,
+	/// The most datagrams of one send ([`Self::limit_segments`]).
+	max_segments: usize,
 	direct_pacing: bool,
 	pacing_timer: Option<PacingTimer>,
 	pacing_timer_initialized: bool,
@@ -574,6 +576,7 @@ impl UdpGsoSocket {
 			socket,
 			udp_state,
 			disable_gso,
+			max_segments: MAX_GSO_SEGMENTS_PER_SEND,
 			direct_pacing: false,
 			pacing_timer: None,
 			pacing_timer_initialized: false,
@@ -626,15 +629,26 @@ impl UdpGsoSocket {
 		self.socket.local_addr()
 	}
 
+	/// Submit at most this many datagrams together, for the frames from now on;
+	/// `None` for the usual [`MAX_GSO_SEGMENTS_PER_SEND`].
+	pub(super) fn limit_segments(&mut self, segments: Option<usize>) {
+		self.max_segments = segments.map_or(MAX_GSO_SEGMENTS_PER_SEND, |segments| {
+			segments.clamp(1, MAX_GSO_SEGMENTS_PER_SEND)
+		});
+	}
+
 	/// Datagrams [`Self::send_batch`] submits (and paces) together for a shard size.
 	pub fn segments_per_send(&self, shard_size: usize) -> usize {
 		if !self.disable_gso && self.udp_state.max_gso_segments() > 1 {
 			gso_segments_per_send(
 				self.udp_state
 					.max_gso_segments()
+					.min(self.max_segments)
 					.min(segments_within_one_drop(shard_size)),
 				shard_size,
 			)
+		} else if self.max_segments < MAX_GSO_SEGMENTS_PER_SEND {
+			gso_segments_per_send(self.max_segments, shard_size)
 		} else {
 			pacing_segments_per_send(shard_size)
 		}
@@ -964,6 +978,7 @@ mod tests {
 				socket: raw_socket,
 				udp_state,
 				disable_gso,
+				max_segments: MAX_GSO_SEGMENTS_PER_SEND,
 				direct_pacing: false,
 				pacing_timer: None,
 				pacing_timer_initialized: false,

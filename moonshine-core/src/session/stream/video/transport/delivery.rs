@@ -11,6 +11,7 @@ use async_shutdown::ShutdownManager;
 use tokio::sync::{mpsc, watch};
 
 use super::gso_socket::{FramePacing, SendStats, UdpGsoSocket, duration_micros_u64};
+use super::loss_pace::{LossPace, SlowPace};
 use super::packet_size::{LossWatch, Traffic};
 use super::shard_batch::{CompletionDisposition, ShardBatch};
 use crate::session::AuthorizationReceiver;
@@ -70,6 +71,8 @@ pub(in crate::session::stream::video) struct PacketSender {
 	pub(in crate::session::stream::video) demand: MediaDemand,
 	pub(in crate::session::stream::video) stop: ShutdownManager<SessionShutdownReason>,
 	pub(in crate::session::stream::video) pacing: Option<FramePacing>,
+	/// Slows conventional frames down while the client loses them to bursts.
+	pub(in crate::session::stream::video) loss_pace: Arc<LossPace>,
 	pub(in crate::session::stream::video) fps: u32,
 	pub(in crate::session::stream::video) log_stats: bool,
 	pub(in crate::session::stream::video) counters: Arc<StreamCounters>,
@@ -370,13 +373,25 @@ impl Delivery {
 		// Checked between paced chunks, where the sender does not await.
 		let pauses = sender.pauses.clone();
 		let mut authorization = sender.authorization.clone();
-		let (mut authorized, roamed) = {
+		let (mut authorized, moves, roamed) = {
 			let current = authorization.borrow_and_update();
-			(current.generation() == generation, current.roamed())
+			(current.generation() == generation, current.moves(), current.roamed())
 		};
-		let pacing = sender
+		let mut pacing = sender
 			.pacing
 			.map(|pacing| if roamed { pacing.on_an_unknown_link() } else { pacing });
+		let mut segments = None;
+		// Only PyroWave's frames have a capture slot; they have a pace of their own.
+		if let Some(pacing) = pacing.as_mut().filter(|pacing| pacing.frame_interval.is_zero())
+			&& sender
+				.loss_pace
+				.slows((generation, moves), batch.frame_number(), Instant::now())
+		{
+			let slow = SlowPace::new(pacing.bitrate_bps, batch);
+			pacing.burst_bps = pacing.burst_bps.min(slow.burst_bps);
+			segments = Some(slow.datagrams);
+		}
+		sender.socket.limit_segments(segments);
 		let should_stop = move || {
 			if authorization.has_changed().unwrap_or(false) {
 				authorized = authorization.borrow_and_update().generation() == generation;
