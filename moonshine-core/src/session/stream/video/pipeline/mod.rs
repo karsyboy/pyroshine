@@ -12,6 +12,7 @@
 
 pub(crate) mod backend;
 mod color;
+mod content_rate;
 mod conventional;
 pub(crate) mod convert;
 mod credits;

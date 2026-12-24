@@ -61,6 +61,11 @@ struct ColorState {
 	pending: Option<ColorDescription>,
 }
 
+/// The bits of one frame at `bitrate` and a rate in mHz.
+fn frame_budget(bitrate: u32, millihertz: u32) -> u32 {
+	(u64::from(bitrate) * 1000 / u64::from(millihertz.max(1))).min(u64::from(u32::MAX)) as u32
+}
+
 impl ColorState {
 	fn new(applied: ColorDescription) -> Self {
 		Self { applied, pending: None }
@@ -98,6 +103,8 @@ pub(crate) struct NvencEncoder {
 	recovery: recovery::Recovery,
 	bitrate_ceiling: u32,
 	pending_bitrate: u32,
+	/// The frame rate each frame is budgeted for, in mHz.
+	budget_mhz: u32,
 	/// Input buffers: see `conventional_input_slots`.
 	input_slots: usize,
 	current: usize,
@@ -171,6 +178,7 @@ impl NvencEncoder {
 			recovery: recovery::Recovery::default(),
 			bitrate_ceiling: format.bitrate,
 			pending_bitrate: format.bitrate,
+			budget_mhz: format.fps.max(1).saturating_mul(1000),
 			input_slots,
 			current: 0,
 			submitted: 0,
@@ -298,7 +306,7 @@ impl NvencEncoder {
 		rc.averageBitRate = format.bitrate;
 		rc.maxBitRate = format.bitrate;
 		// One frame of buffer, starting full, as on the other backends.
-		rc.vbvBufferSize = (u64::from(format.bitrate) / u64::from(format.fps.max(1))) as u32;
+		rc.vbvBufferSize = frame_budget(format.bitrate, format.fps.max(1).saturating_mul(1000));
 		rc.vbvInitialDelay = rc.vbvBufferSize;
 		rc.set_zeroReorderDelay(1);
 		rc.set_enableLookahead(0);
@@ -554,19 +562,26 @@ impl NvencEncoder {
 		Ok(accepted)
 	}
 
+	pub(crate) fn set_frame_rate(&mut self, millihertz: u32) -> Result<(), EncodeError> {
+		let previous = std::mem::replace(&mut self.budget_mhz, millihertz);
+		self.apply_bitrate().inspect_err(|_| self.budget_mhz = previous)
+	}
+
 	/// Reconfigure a copy, committing parameters only after SDK acceptance.
 	/// A bitrate-only change leaves resetEncoder/forceIDR clear.
 	fn apply_bitrate(&mut self) -> Result<(), EncodeError> {
-		if self.config.rcParams.averageBitRate == self.pending_bitrate {
+		let buffer = frame_budget(self.pending_bitrate, self.budget_mhz);
+		if self.config.rcParams.averageBitRate == self.pending_bitrate && self.config.rcParams.vbvBufferSize == buffer {
 			return Ok(());
 		}
 		let mut config = *self.config;
 		config.rcParams.averageBitRate = self.pending_bitrate;
 		config.rcParams.maxBitRate = self.pending_bitrate;
-		config.rcParams.vbvBufferSize =
-			self.pending_bitrate / self.init.frameRateNum.max(1) * self.init.frameRateDen.max(1);
+		config.rcParams.vbvBufferSize = buffer;
 		config.rcParams.vbvInitialDelay = config.rcParams.vbvBufferSize;
 		let mut init = *self.init;
+		init.frameRateNum = self.budget_mhz;
+		init.frameRateDen = 1000;
 		init.encodeConfig = &mut config;
 		let mut params = NV_ENC_RECONFIGURE_PARAMS {
 			version: RECONFIGURE_PARAMS_VER,

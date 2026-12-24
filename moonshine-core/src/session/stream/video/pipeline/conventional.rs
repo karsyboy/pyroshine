@@ -22,6 +22,7 @@ use super::backend::{ConventionalEncoder, EncodeError, EncoderInput, PacketFutur
 use super::color::{
 	BT2408_SDR_REFERENCE_NITS, SCRGB_REFERENCE_WHITE_NITS, color_description_for, drm_fourcc_to_vk, signaled,
 };
+use super::content_rate::ContentRate;
 use super::convert::{ColorSpace, InputConverter, Target};
 use super::credits::{MAX_FRAMES_IN_FLIGHT, conventional_credit_limit};
 use super::demand::DemandTracker;
@@ -156,6 +157,8 @@ struct ConventionalEpoch<'a> {
 
 	last_frame_time: Instant,
 	still: StillPicture,
+	/// The rate frames come at, for the encoder's budget of each frame.
+	content_rate: ContentRate,
 	last_drop_warning: Option<Instant>,
 	convert_window: convert::ConvertWindow,
 
@@ -295,6 +298,7 @@ impl<'a> ConventionalEpoch<'a> {
 			failures: FailurePolicy::default(),
 			frame_interval: Duration::from_secs_f64(1.0 / ctx.fps as f64),
 			still: StillPicture::new(Duration::from_secs_f64(1.0 / ctx.fps as f64)),
+			content_rate: ContentRate::new(ctx.fps, Instant::now()),
 			has_encoded: false,
 			last_output: false,
 			last_vrr_capture: false,
@@ -335,6 +339,9 @@ impl<'a> ConventionalEpoch<'a> {
 				return self.finish(LoopExit::Release);
 			}
 
+			if self.demand.wanted() && !self.credits.available() {
+				self.content_rate.limited();
+			}
 			match self.next_capture(wakes) {
 				Ok(frame) => {
 					self.telemetry.rates.captured();
@@ -387,6 +394,8 @@ impl<'a> ConventionalEpoch<'a> {
 		self.rate.installed = install_negotiated_rate(&mut self.encoder, self.ctx)?;
 		self.rate.budget.restart(u64::from(self.rate.installed));
 		self.recovery.restart(self.encoder.next_display_order());
+		let budget = self.content_rate.restart(Instant::now());
+		self.budget_frames_for(budget);
 		self.encoder.request_idr();
 		Ok(())
 	}
@@ -428,6 +437,17 @@ impl<'a> ConventionalEpoch<'a> {
 				"Video budget leaves room for automatic FEC"
 			),
 			Err(error) => tracing::warn!(%error, "Cannot fit automatic FEC inside the video bitrate"),
+		}
+	}
+
+	/// Tell the encoder a new rate to budget each frame for. Its bitrate stays.
+	fn budget_frames_for(&mut self, millihertz: Option<u32>) {
+		let Some(millihertz) = millihertz else {
+			return;
+		};
+		match self.encoder.set_frame_rate(millihertz) {
+			Ok(()) => tracing::debug!(millihertz, "Budgeting each frame for the rate frames come at"),
+			Err(error) => tracing::warn!(%error, millihertz, "The encoder did not take a frame rate"),
 		}
 	}
 
@@ -585,6 +605,8 @@ impl<'a> ConventionalEpoch<'a> {
 	/// Pass a submitted frame on with the credit it holds until it is sent.
 	/// Returns false when the consumer is gone.
 	fn hand_to_consumer(&mut self, context: FrameContext, future: PacketFuture, display_order: u64) -> bool {
+		let budget = self.content_rate.frame(context.submitted_at);
+		self.budget_frames_for(budget);
 		let (credit, outstanding) = self.credits.take();
 		if let Some(rate) = self.rate.pending.take() {
 			self.rate.installed = rate.accepted();

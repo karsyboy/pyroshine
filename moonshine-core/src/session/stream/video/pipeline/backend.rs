@@ -355,6 +355,22 @@ impl ConventionalEncoder {
 		}
 	}
 
+	/// Budget each frame from the next one on for this many frames in 1,000 seconds, with a buffer
+	/// of one frame. The bitrate and the stream's headers stay.
+	pub(crate) fn set_frame_rate(&mut self, millihertz: u32) -> Result<(), EncodeError> {
+		let millihertz = millihertz.max(1);
+		match self {
+			Self::Vulkan(encoder) => encoder
+				.set_frame_rate(millihertz, 1000, (1_000_000 / millihertz).max(1))
+				.map_err(EncodeError::Vulkan),
+			Self::Vaapi(encoder) => {
+				encoder.set_frame_rate(millihertz);
+				Ok(())
+			},
+			Self::Nvenc(encoder) => encoder.set_frame_rate(millihertz),
+		}
+	}
+
 	/// Force the next submitted frame to be an IDR (key) frame.
 	pub(crate) fn request_idr(&mut self) {
 		match self {

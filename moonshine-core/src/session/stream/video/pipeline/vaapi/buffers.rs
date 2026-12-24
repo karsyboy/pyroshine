@@ -64,7 +64,8 @@ impl Buffers<'_> {
 		self.misc(VAEncMiscParameterTypeRateControl, &rate_control)?;
 		// One frame of buffer, starting full: a frame may use one frame's
 		// budget, as the Vulkan Video path's virtual buffer allows.
-		let buffer = (u64::from(setup.bitrate) / u64::from(setup.fps.max(1))).min(u64::from(u32::MAX)) as u32;
+		let buffer =
+			(u64::from(setup.bitrate) * 1000 / u64::from(setup.budget_mhz.max(1))).min(u64::from(u32::MAX)) as u32;
 		self.misc(
 			VAEncMiscParameterTypeHRD,
 			&VAEncMiscParameterHRD {
@@ -76,7 +77,8 @@ impl Buffers<'_> {
 		self.misc(
 			VAEncMiscParameterTypeFrameRate,
 			&VAEncMiscParameterFrameRate {
-				framerate: setup.fps | (1 << 16),
+				// Numerator and denominator have 16 bits each: tenths of a hertz.
+				framerate: (setup.budget_mhz / 100).clamp(1, u32::from(u16::MAX)) | (10 << 16),
 				..Default::default()
 			},
 		)

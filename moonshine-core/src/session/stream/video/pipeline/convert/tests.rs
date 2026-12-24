@@ -607,6 +607,17 @@ fn encoder_rate_control_limits_on_gpu() {
 	gpu::rate_control_limits();
 }
 
+/// Telling an encoder that frames come at half the stream's rate gives each frame about twice the
+/// data, without a key frame, and telling it the stream's rate again takes that back. Every
+/// backend and codec of this GPU.
+/// `MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core frame_budget_follows -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a GPU with a video encoder: MOONSHINE_TEST_GPU=1"]
+fn frame_budget_follows_the_content_rate_on_gpu() {
+	gpu::require();
+	gpu::frame_budget();
+}
+
 /// Informational: GPU and wall time per conversion for aligned and
 /// unaligned extents (`MOONSHINE_TEST_GPU=1 ... converter_timing -- --ignored --nocapture`).
 #[test]
@@ -645,6 +656,128 @@ mod gpu {
 				.wrapping_add(1442695040888963407);
 			(self.0 >> 33) as u32
 		}
+	}
+
+	pub(super) fn frame_budget() {
+		use crate::session::stream::video::pipeline::backend::{ConventionalEncoder, EncoderInput, NativeFormat};
+		use crate::session::stream::video::pipeline::{nvenc, vaapi};
+		use crate::session::stream::video::{BitDepth, ChromaFormat, VideoCodec};
+
+		const FRAME: (u32, u32) = (1280, 720);
+		const BITRATE: u32 = 20_000_000;
+		let context = context();
+		let mut checked = 0;
+		for backend in [EncoderBackend::Vulkan, EncoderBackend::Vaapi, EncoderBackend::Nvenc] {
+			for (codec, vulkan) in [
+				(VideoCodec::H264, Codec::H264),
+				(VideoCodec::Hevc, Codec::H265),
+				(VideoCodec::Av1, Codec::AV1),
+			] {
+				let format = NativeFormat {
+					codec,
+					chroma: ChromaFormat::Yuv420,
+					bit_depth: BitDepth::Eight,
+					width: FRAME.0,
+					height: FRAME.1,
+					fps: 60,
+					bitrate: BITRATE,
+					color: pixelforge::ColorDescription::bt709().with_full_range(true),
+				};
+				let created = match backend {
+					EncoderBackend::Vulkan => {
+						let case = CODEC_CASES
+							.into_iter()
+							.find(|case| case.codec == vulkan && case.depth == EncodeBitDepth::Eight)
+							.unwrap();
+						let config = encoder_config(case, FRAME, true)
+							.with_rate_control(RateControl::Cbr { bitrate: BITRATE })
+							.with_frame_rate(60, 1)
+							.with_virtual_buffer_size_ms(16);
+						Encoder::new(context.clone(), config)
+							.map(|encoder| {
+								let extent = conversion_extent(case.codec, FRAME.0, FRAME.1).unwrap();
+								(
+									ConventionalEncoder::Vulkan(VulkanEncoder::new(encoder)),
+									case.output,
+									extent,
+									4,
+								)
+							})
+							.map_err(|error| error.to_string())
+					},
+					EncoderBackend::Vaapi => vaapi::VaapiEncoder::new(&context, format)
+						.map(|encoder| {
+							let (output, extent) = encoder.conversion();
+							(ConventionalEncoder::Vaapi(encoder), output, extent, 4)
+						})
+						.map_err(|error| error.to_string()),
+					EncoderBackend::Nvenc => nvenc::NvencEncoder::new(&context, format)
+						.map(|encoder| {
+							let (output, extent, alignment) = encoder.conversion();
+							(ConventionalEncoder::Nvenc(encoder), output, extent, alignment)
+						})
+						.map_err(|error| error.to_string()),
+				};
+				let label = format!("{} {codec:?}", backend.label());
+				let (mut encoder, output, extent, row_alignment) = match created {
+					Ok(created) => created,
+					Err(error) => {
+						eprintln!("{label}: not encoded ({error}); skipped");
+						continue;
+					},
+				};
+				checked += 1;
+				let mut converter = InputConverter::new(
+					context.clone(),
+					ConverterConfig {
+						queue: ConversionQueueMode::Auto,
+						frame: FRAME,
+						extent,
+						format: output,
+						row_alignment,
+						color_space: ColorSpace::Bt709,
+						full_range: true,
+					},
+				)
+				.unwrap();
+				// Noise fills whatever each frame may take.
+				let mut rng = Rng(7);
+				let pictures: Vec<_> = (0..4)
+					.map(|_| {
+						let bytes: Vec<u8> = (0..FRAME.0 * FRAME.1).flat_map(|_| rng.next().to_le_bytes()).collect();
+						source_image(&context, FRAME, vk::Format::R8G8B8A8_UNORM, &bytes)
+					})
+					.collect();
+				let mut submitted = 0;
+				let mut mean_size = |encoder: &mut ConventionalEncoder| {
+					let mut bytes = 0;
+					for index in 0..30 {
+						let target = encoder.input_target().unwrap();
+						let picture = &pictures[submitted % pictures.len()];
+						converter
+							.convert(picture, vk::Format::R8G8B8A8_UNORM, false, false, &[None, None], target)
+							.unwrap();
+						let packet = block_on(encoder.encode(target).unwrap()).unwrap();
+						assert_eq!(packet.is_key_frame, submitted == 0, "{label} frame {submitted}");
+						submitted += 1;
+						// The rate control settles first.
+						if index >= 15 {
+							bytes += packet.data.len();
+						}
+					}
+					bytes as f64 / 15.0
+				};
+				let full = mean_size(&mut encoder);
+				encoder.set_frame_rate(30_000).unwrap();
+				let half = mean_size(&mut encoder);
+				encoder.set_frame_rate(60_000).unwrap();
+				let again = mean_size(&mut encoder);
+				eprintln!("{label}: {full:.0} bytes a frame at 60 FPS, {half:.0} at 30, {again:.0} at 60 again");
+				assert!((1.6..2.4).contains(&(half / full)), "{label}: {half} / {full}");
+				assert!((0.8..1.25).contains(&(again / full)), "{label}: {again} / {full}");
+			}
+		}
+		assert!(checked > 0, "no encoder to check");
 	}
 
 	pub(super) fn rate_control_limits() {

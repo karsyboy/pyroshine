@@ -86,6 +86,8 @@ pub(super) struct Setup {
 	pub coded_width: u32,
 	pub coded_height: u32,
 	pub fps: u32,
+	/// The frame rate each frame is budgeted for, in mHz. The headers keep `fps`.
+	pub budget_mhz: u32,
 	pub bitrate: u32,
 	pub max_references: usize,
 	pub chroma_444: bool,
@@ -176,7 +178,7 @@ pub(crate) struct VaapiEncoder {
 	codec: Codec,
 	setup: Setup,
 	bitrate_ceiling: u32,
-	installed_bitrate: u32,
+	installed_rate: (u32, u32),
 	packed_headers: u32,
 	convert: ConvertFormat,
 	/// Input surfaces with their coded buffers: see `conventional_input_slots`.
@@ -260,6 +262,7 @@ impl VaapiEncoder {
 			coded_width: format.width.next_multiple_of(16),
 			coded_height: format.height.next_multiple_of(16),
 			fps: format.fps,
+			budget_mhz: format.fps.max(1).saturating_mul(1000),
 			bitrate: format.bitrate,
 			max_references: capabilities.max_references,
 			chroma_444: format.chroma == ChromaFormat::Yuv444,
@@ -298,7 +301,7 @@ impl VaapiEncoder {
 			index_since_idr: 0,
 			idr_count: 0,
 			bitrate_ceiling: format.bitrate,
-			installed_bitrate: format.bitrate,
+			installed_rate: (format.bitrate, format.fps.max(1).saturating_mul(1000)),
 			idr_pending: true,
 			jobs: None,
 			readback: None,
@@ -474,6 +477,10 @@ impl VaapiEncoder {
 		Ok(accepted)
 	}
 
+	pub(crate) fn set_frame_rate(&mut self, millihertz: u32) {
+		self.setup.budget_mhz = millihertz;
+	}
+
 	#[cfg(test)]
 	pub(crate) fn reference_capacity(&self) -> usize {
 		self.setup.max_references
@@ -629,7 +636,7 @@ impl VaapiEncoder {
 			self.idr_pending = false;
 			self.idr_count += 1;
 		}
-		self.installed_bitrate = self.setup.bitrate;
+		self.installed_rate = (self.setup.bitrate, self.setup.budget_mhz);
 		self.dpb.push(frame.recon, self.submitted, frame.index_since_idr);
 		self.index_since_idr += 1;
 		self.submitted += 1;
@@ -649,7 +656,7 @@ impl VaapiEncoder {
 		} else {
 			self.annex_b_buffers(&mut buffers, frame, coded)?;
 		}
-		if !frame.idr && self.setup.bitrate != self.installed_bitrate {
+		if !frame.idr && (self.setup.bitrate, self.setup.budget_mhz) != self.installed_rate {
 			// RC/HRD change at the next picture; reset=0 preserves prediction.
 			buffers.rate_control(&self.setup)?;
 		}

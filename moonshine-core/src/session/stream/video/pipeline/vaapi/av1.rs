@@ -524,6 +524,7 @@ mod tests {
 			coded_width: width.next_multiple_of(16),
 			coded_height: height.next_multiple_of(16),
 			fps: 60,
+			budget_mhz: 60_000,
 			bitrate: 20_000_000,
 			max_references: 1,
 			chroma_444: false,
