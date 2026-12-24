@@ -227,6 +227,12 @@ The converter then composites late SDR layers and writes P010. The effect and
 CUDA stream are reused per GPU across epochs. Shared image and buffer resources
 belong to the current epoch.
 
+For a local Game Mode measurement, run `moonshine-bench --codec hevc --hdr`
+with `--auto-hdr-backend true_hdr` or `--auto-hdr-backend vulkan_itm` on the same
+SDR workload. The benchmark grants its loopback client permission to expand
+SDR when the backend flag is supplied. The actual backend appears in the
+journal. Client display verification requires a connected HDR client.
+
 
 ### HDR applications in an SDR stream
 
