@@ -1132,7 +1132,7 @@ async fn describe_offers_what_needs_our_compositor_in_game_mode_only() {
 	};
 	assert_eq!(
 		control(true, false),
-		["0x5536,0x5537,0x553d,0x5539,0x5530,0x5540,0x5532,0x5542"]
+		["0x5536,0x5537,0x553d,0x5539,0x5530,0x5540,0x5532,0x5531,0x5542"]
 	);
 	// Only for an application that can be paused.
 	assert!(control(true, true)[0].contains("0x554b"));

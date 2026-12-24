@@ -239,7 +239,7 @@ impl MoonshineCompositor {
 		}
 		let hdr_metadata = color_description
 			.filter(|_| color_space.is_hdr())
-			.and_then(ColorManagementState::description_hdr_metadata);
+			.and_then(|description| self.color_management.as_ref()?.hdr_metadata(description));
 		Ok(DirectSource {
 			window: window.clone(),
 			root: root.into_owned(),

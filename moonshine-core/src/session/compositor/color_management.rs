@@ -4,6 +4,7 @@
 //! than being mislabeled SDR. scRGB uses the encoder's 80 cd/m² linear scale.
 
 use crate::session::compositor::color_management::description::CreatorParams;
+use crate::session::display_luminance::DisplayLuminance;
 use std::collections::HashMap;
 
 use smithay::reexports::wayland_protocols::wp::color_management::v1::server::{
@@ -25,11 +26,11 @@ mod protocol;
 
 use self::description::supported_description;
 pub(crate) use self::description::{ImageDescription, Primaries, TransferFunction};
-use self::protocol::send_ready;
 pub(crate) use self::protocol::{
 	ColorOutputData, ColorRepresentationSurfaceData, ColorSurfaceFeedbackData, CreatorParamsUserData, IccCreatorData,
 	ImageDescriptionInfoData, ImageDescriptionUserData,
 };
+use self::protocol::{new_identity, send_identity, send_preferred, send_ready};
 
 // ---------------------------------------------------------------------------
 // Compositor-level color management state
@@ -65,11 +66,14 @@ pub(crate) struct ColorManagementState {
 	feedback: Vec<wp_color_management_surface_feedback_v1::WpColorManagementSurfaceFeedbackV1>,
 	/// Whether HDR mode was negotiated with the Moonlight client.
 	pub hdr: bool,
+	/// The client's HDR display, if it told how bright that is, and the identity
+	/// of the image description that says so.
+	display: Option<(DisplayLuminance, u64)>,
 }
 
 impl ColorManagementState {
 	/// Create a new state and register the protocol globals.
-	pub fn new(display: &DisplayHandle, hdr: bool) -> Self {
+	pub fn new(display: &DisplayHandle, hdr: bool, client_display: Option<DisplayLuminance>) -> Self {
 		// Advertise wp_color_manager_v1 (interface version 3).
 		display.create_global::<MoonshineCompositor, wp_color_manager_v1::WpColorManagerV1, _>(3, ());
 		// Advertise wp_color_representation_manager_v1 (interface version 1).
@@ -87,6 +91,7 @@ impl ColorManagementState {
 			outputs: Vec::new(),
 			feedback: Vec::new(),
 			hdr,
+			display: client_display.map(|display| (display, new_identity())),
 		}
 	}
 
@@ -96,6 +101,35 @@ impl ColorManagementState {
 			return;
 		}
 		self.hdr = hdr;
+		self.announce_preferred();
+	}
+
+	/// The client shows the stream on `display` now; `None` if it does not know
+	/// how bright that is. True if applications were told of a change.
+	pub fn show_on(&mut self, display: Option<DisplayLuminance>) -> bool {
+		if self.display.map(|(shown, _)| shown) == display {
+			return false;
+		}
+		self.display = display.map(|display| (display, new_identity()));
+		if self.hdr {
+			self.announce_preferred();
+		}
+		self.hdr
+	}
+
+	/// What applications should draw for, and its identity: the stream's encoding,
+	/// and in HDR the part of its range that the client's display shows.
+	fn preferred(&self) -> (ImageDescription, u64) {
+		match self.display {
+			_ if !self.hdr => (ImageDescription::srgb(), protocol::SRGB_IDENTITY),
+			None => (ImageDescription::bt2020_pq(), protocol::PQ_IDENTITY),
+			Some((display, identity)) => (ImageDescription::bt2020_pq_for(display), identity),
+		}
+	}
+
+	/// Tell applications that the preferred description is another one now.
+	fn announce_preferred(&mut self) {
+		let (_, identity) = self.preferred();
 		self.outputs.retain(Resource::is_alive);
 		self.feedback.retain(Resource::is_alive);
 		for resource in &self.outputs {
@@ -107,11 +141,7 @@ impl ColorManagementState {
 			}
 		}
 		for resource in &self.feedback {
-			if resource.version() >= 2 {
-				resource.preferred_changed2(0, if hdr { 2 } else { 1 });
-			} else {
-				resource.preferred_changed(if hdr { 2 } else { 1 });
-			}
+			send_preferred(resource, identity);
 		}
 	}
 
@@ -194,7 +224,7 @@ impl ColorManagementState {
 	}
 
 	pub fn surface_hdr_metadata(&self, surface: &WlSurface) -> Option<HdrMetadata> {
-		Self::description_hdr_metadata(self.surface_description(surface)?)
+		self.hdr_metadata(self.surface_description(surface)?)
 	}
 
 	/// Static metadata of an HDR description, keeping each group's presence.
@@ -242,6 +272,17 @@ impl ColorManagementState {
 			mastering,
 			max_cll: desc.max_cll.map(sat),
 			max_fall: desc.max_fall.map(sat),
+			assumed: false,
+		})
+	}
+
+	/// The metadata to send with a picture of `desc`: what its application
+	/// declared, or else the client's display, which the application was told to
+	/// draw for.
+	pub(crate) fn hdr_metadata(&self, desc: ImageDescription) -> Option<HdrMetadata> {
+		Self::description_hdr_metadata(desc).or_else(|| {
+			let (display, _) = self.display.filter(|_| desc.to_frame_color_space().is_hdr())?;
+			Some(display.hdr_metadata())
 		})
 	}
 
@@ -512,11 +553,10 @@ impl Dispatch<wp_color_management_surface_feedback_v1::WpColorManagementSurfaceF
 					);
 					return;
 				}
-				let desc = if state.color_management.as_ref().is_some_and(|cm| cm.hdr) {
-					ImageDescription::bt2020_pq()
-				} else {
-					ImageDescription::srgb()
-				};
+				let (desc, identity) = state.color_management.as_ref().map_or(
+					(ImageDescription::srgb(), protocol::SRGB_IDENTITY),
+					ColorManagementState::preferred,
+				);
 				tracing::debug!(?desc, "GetPreferred: returning image description");
 				let resource = data_init.init(
 					image_description,
@@ -526,16 +566,7 @@ impl Dispatch<wp_color_management_surface_feedback_v1::WpColorManagementSurfaceF
 						information_allowed: true,
 					},
 				);
-				let identity = if desc.to_frame_color_space() == FrameColorSpace::Bt2020Pq {
-					2
-				} else {
-					1
-				};
-				if resource.version() >= 2 {
-					resource.ready2(0, identity);
-				} else {
-					resource.ready(identity);
-				}
+				send_identity(&resource, identity);
 			},
 
 			_ => {},
@@ -707,6 +738,205 @@ mod tests {
 	wayland_client::delegate_noop!(Peer: ignore native::wp_image_description_v1::WpImageDescriptionV1);
 	wayland_client::delegate_noop!(Peer: ignore native::wp_image_description_info_v1::WpImageDescriptionInfoV1);
 
+	/// What a game learns about the display: the preferred identities announced, and the luminance of
+	/// the description it asked for.
+	#[derive(Default)]
+	struct Game {
+		color_manager_name: u32,
+		compositor_name: u32,
+		preferred: Vec<u32>,
+		target: Option<(u32, u32)>,
+		max_cll: Option<u32>,
+		max_fall: Option<u32>,
+	}
+	impl wayland_client::Dispatch<wl_registry::WlRegistry, ()> for Game {
+		fn event(
+			state: &mut Self,
+			_: &wl_registry::WlRegistry,
+			event: wl_registry::Event,
+			_: &(),
+			_: &Connection,
+			_: &QueueHandle<Self>,
+		) {
+			if let wl_registry::Event::Global { name, interface, .. } = event {
+				match interface.as_str() {
+					"wl_compositor" => state.compositor_name = name,
+					"wp_color_manager_v1" => state.color_manager_name = name,
+					_ => {},
+				}
+			}
+		}
+	}
+	type Feedback = native::wp_color_management_surface_feedback_v1::WpColorManagementSurfaceFeedbackV1;
+	impl wayland_client::Dispatch<Feedback, ()> for Game {
+		fn event(
+			state: &mut Self,
+			_: &Feedback,
+			event: <Feedback as wayland_client::Proxy>::Event,
+			_: &(),
+			_: &Connection,
+			_: &QueueHandle<Self>,
+		) {
+			use native::wp_color_management_surface_feedback_v1::Event;
+			match event {
+				Event::PreferredChanged { identity } => state.preferred.push(identity),
+				Event::PreferredChanged2 { identity_lo, .. } => state.preferred.push(identity_lo),
+				_ => {},
+			}
+		}
+	}
+	type Info = native::wp_image_description_info_v1::WpImageDescriptionInfoV1;
+	impl wayland_client::Dispatch<Info, ()> for Game {
+		fn event(
+			state: &mut Self,
+			_: &Info,
+			event: <Info as wayland_client::Proxy>::Event,
+			_: &(),
+			_: &Connection,
+			_: &QueueHandle<Self>,
+		) {
+			use native::wp_image_description_info_v1::Event;
+			match event {
+				Event::TargetLuminance { min_lum, max_lum } => state.target = Some((min_lum, max_lum)),
+				Event::TargetMaxCll { max_cll } => state.max_cll = Some(max_cll),
+				Event::TargetMaxFall { max_fall } => state.max_fall = Some(max_fall),
+				_ => {},
+			}
+		}
+	}
+	wayland_client::delegate_noop!(Game: ignore wl_compositor::WlCompositor);
+	wayland_client::delegate_noop!(Game: ignore wl_surface::WlSurface);
+	wayland_client::delegate_noop!(Game: ignore native::wp_color_manager_v1::WpColorManagerV1);
+	wayland_client::delegate_noop!(Game: ignore native::wp_image_description_v1::WpImageDescriptionV1);
+
+	#[test]
+	#[ignore = "needs a GPU render node and Xwayland"]
+	fn games_are_told_how_bright_the_clients_display_is() {
+		use super::super::{Compositor, CompositorConfig, CompositorContext};
+		use crate::session::capture::input::CaptureInputEvent;
+		use crate::session::manager::SessionShutdownReason;
+
+		let first = DisplayLuminance {
+			min: 50,
+			peak: 800,
+			full_frame: 300,
+		};
+		let second = DisplayLuminance {
+			min: 500,
+			peak: 400,
+			full_frame: 160,
+		};
+		let stop = async_shutdown::ShutdownManager::new();
+		let (foreground, _) = tokio::sync::watch::channel(None);
+		let (compositor, handles) = Compositor::new(
+			CompositorConfig {
+				hdr: true,
+				..Default::default()
+			},
+			CompositorContext {
+				width: 1280,
+				height: 720,
+				refresh_rate: 60,
+				hdr: true,
+				display_luminance: Some(first),
+				output_scale: 1.0,
+				log_stats: false,
+			},
+			stop.clone(),
+			foreground,
+		);
+		let launched = compositor.launch().unwrap();
+		assert!(launched.ready().capabilities.hdr(), "needs a GPU that captures HDR");
+		let socket = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap())
+			.join(&launched.ready().display.wayland_display);
+		let connection = Connection::from_socket(UnixStream::connect(socket).unwrap()).unwrap();
+		let mut queue = connection.new_event_queue::<Game>();
+		let qh = queue.handle();
+		let registry = connection.display().get_registry(&qh, ());
+		let mut game = Game::default();
+		queue.roundtrip(&mut game).unwrap();
+		let manager: native::wp_color_manager_v1::WpColorManagerV1 = registry.bind(game.color_manager_name, 3, &qh, ());
+		let wl_compositor: wl_compositor::WlCompositor = registry.bind(game.compositor_name, 6, &qh, ());
+		let surface = wl_compositor.create_surface(&qh, ());
+		let feedback = manager.get_surface_feedback(&surface, &qh, ());
+
+		let mut ask = |game: &mut Game| {
+			(game.target, game.max_cll, game.max_fall) = Default::default();
+			let description = feedback.get_preferred(&qh, ());
+			queue.roundtrip(game).unwrap();
+			let _info = description.get_information(&qh, ());
+			queue.roundtrip(game).unwrap();
+			(game.target, game.max_cll, game.max_fall)
+		};
+		assert_eq!(ask(&mut game), (Some((50, 800)), Some(800), Some(300)));
+		assert_eq!(game.preferred.len(), 1);
+
+		let mut show_on = |game: &mut Game, display, announced: usize| {
+			handles
+				.input
+				.send(CaptureInputEvent::DisplayLuminance(display))
+				.unwrap();
+			let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+			loop {
+				let told = ask(game);
+				if game.preferred.len() == announced || std::time::Instant::now() > deadline {
+					return (told, ask(game));
+				}
+			}
+		};
+		let (_, told) = show_on(&mut game, Some(second), 2);
+		assert_eq!(told, (Some((500, 400)), Some(400), Some(160)));
+		// The same display is no change.
+		show_on(&mut game, Some(second), 2);
+		assert_eq!(game.preferred.len(), 2);
+		// A client that does not know: the whole range of the stream, as before.
+		let (_, told) = show_on(&mut game, None, 3);
+		assert_eq!(told, (Some((0, 10_000)), None, None));
+		// The first display again. Its description is a new one, never a reused identity.
+		let (_, told) = show_on(&mut game, Some(first), 4);
+		assert_eq!(told, (Some((50, 800)), Some(800), Some(300)));
+		let mut identities = game.preferred.clone();
+		identities.sort_unstable();
+		identities.dedup();
+		assert_eq!(identities.len(), 4, "{:?}", game.preferred);
+
+		let _ = stop.trigger_shutdown(SessionShutdownReason::UserStopped);
+		tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap()
+			.block_on(async {
+				tokio::time::timeout(std::time::Duration::from_secs(10), stop.wait_shutdown_complete())
+					.await
+					.unwrap();
+			});
+	}
+
+	#[test]
+	fn undeclared_hdr_content_was_drawn_for_the_clients_display() {
+		let mut cm = colors();
+		assert_eq!(cm.hdr_metadata(ImageDescription::bt2020_pq()), None);
+		cm.show_on(Some(DisplayLuminance {
+			min: 500,
+			peak: 600,
+			full_frame: 240,
+		}));
+		let metadata = cm.hdr_metadata(ImageDescription::bt2020_pq()).unwrap();
+		let mastering = metadata.mastering.unwrap();
+		assert_eq!((mastering.min_luminance, mastering.max_luminance), (500, 6_000_000));
+		assert_eq!((metadata.max_cll, metadata.max_fall), (Some(600), Some(240)));
+		assert!(metadata.assumed);
+		assert_eq!(cm.hdr_metadata(ImageDescription::srgb()), None);
+		// Content that says what it is keeps that.
+		let declared = ImageDescription {
+			max_cll: Some(1500),
+			..ImageDescription::bt2020_pq()
+		};
+		let metadata = cm.hdr_metadata(declared).unwrap();
+		assert_eq!((metadata.mastering, metadata.max_cll), (None, Some(1500)));
+		assert!(!metadata.assumed);
+	}
+
 	#[test]
 	#[ignore = "needs a GPU render node and Xwayland"]
 	fn invalid_native_color_constructors_disconnect_only_the_offending_client() {
@@ -721,6 +951,7 @@ mod tests {
 				height: 720,
 				refresh_rate: 60,
 				hdr: false,
+				display_luminance: None,
 				output_scale: 1.0,
 				log_stats: false,
 			},
@@ -858,6 +1089,7 @@ mod tests {
 			outputs: Vec::new(),
 			feedback: Vec::new(),
 			hdr: true,
+			display: None,
 		}
 	}
 	#[test]

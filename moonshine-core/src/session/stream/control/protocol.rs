@@ -2,6 +2,7 @@
 
 use crate::session::capture::frame::Hdr10Metadata;
 use crate::session::capture::phase_lock::{self, PhaseLockMessage};
+use crate::session::display_luminance::{self, DisplayLuminance};
 use crate::session::live_mode::ModeRequest;
 use crate::session::stream::video::adaptation::arrivals::{self, ArrivalReport};
 use crate::session::stream::video::pipeline_rates;
@@ -58,6 +59,8 @@ pub(super) enum ControlMessageType {
 	/// The client pauses or resumes the game (see `pause`).
 	PauseRequest = pause::MESSAGE_TYPE,
 	KeyboardLayout = keyboard_layout::MESSAGE_TYPE,
+	/// The picture moved to another display.
+	DisplayLuminance = display_luminance::MESSAGE_TYPE,
 	/// The client runs a command of the configuration (see `pc_commands`).
 	PcCommand = pc_commands::MESSAGE_TYPE,
 	/// The client copied something (see `clipboard`).
@@ -97,6 +100,7 @@ impl TryFrom<u16> for ControlMessageType {
 			x if x == Self::CursorRequest as u16 => Ok(Self::CursorRequest),
 			x if x == Self::PauseRequest as u16 => Ok(Self::PauseRequest),
 			x if x == Self::KeyboardLayout as u16 => Ok(Self::KeyboardLayout),
+			x if x == Self::DisplayLuminance as u16 => Ok(Self::DisplayLuminance),
 			x if x == Self::PcCommand as u16 => Ok(Self::PcCommand),
 			x if x == Self::Clipboard as u16 => Ok(Self::Clipboard),
 			_ => Err(()),
@@ -159,6 +163,8 @@ pub(super) enum ControlMessage<'a> {
 	PauseRequest(Option<PauseRequest>),
 	/// `None` for one that changes nothing here.
 	KeyboardLayout(Option<KeyboardLayout>),
+	/// `None` for one that says nothing about an HDR display.
+	DisplayLuminance(Option<DisplayLuminance>),
 	/// The place of a command.
 	PcCommand(Option<usize>),
 	Clipboard(Option<clipboard::Frame>),
@@ -290,6 +296,7 @@ impl<'a> ControlMessage<'a> {
 			ControlMessageType::CursorRequest => Ok(Self::CursorRequest(CursorRequest::decode(body))),
 			ControlMessageType::PauseRequest => Ok(Self::PauseRequest(PauseRequest::decode(body))),
 			ControlMessageType::KeyboardLayout => Ok(Self::KeyboardLayout(keyboard_layout::decode(body))),
+			ControlMessageType::DisplayLuminance => Ok(Self::DisplayLuminance(DisplayLuminance::from_message(body))),
 			ControlMessageType::PcCommand => Ok(Self::PcCommand(pc_commands::decode(body))),
 			ControlMessageType::Clipboard => Ok(Self::Clipboard(clipboard::Frame::decode(body))),
 		}

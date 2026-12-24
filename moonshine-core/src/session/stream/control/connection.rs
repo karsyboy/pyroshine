@@ -12,6 +12,7 @@ use crate::session::browser::BrowserEvent;
 use crate::session::capture::cursor::CursorEndpoint;
 use crate::session::capture::frame::{Hdr10Metadata, HdrModeState};
 use crate::session::capture::phase_lock::{PhaseLockMessage, PhaseLockUpdate};
+use crate::session::display_luminance::DisplayLuminance;
 use crate::session::error::StreamError;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::keys::ActiveKeys;
@@ -94,6 +95,8 @@ struct ControlLoop {
 	keys_rx: SessionKeysReceiver,
 	cipher: ControlCipher,
 	hdr_metadata_rx: watch::Receiver<HdrModeState>,
+	/// The client's HDR display, as told to the compositor.
+	display: Option<DisplayLuminance>,
 	input: InputHandler,
 	video: VideoStreamHandle,
 	audio: AudioStartHandle,
@@ -198,7 +201,8 @@ pub(super) async fn run_control_loop(
 		.video
 		.adaptation()
 		.map(|source| NetworkAdaptation::new(source.clone(), media.video.rate_control.clone()));
-	ControlLoop {
+	let display = authorization_rx.borrow().options().display_luminance;
+	let mut control = ControlLoop {
 		host,
 		peers: ControlPeers::new(generation, stream_timeout),
 		browser: endpoint.and_then(BrowserControl::adopt),
@@ -209,6 +213,7 @@ pub(super) async fn run_control_loop(
 		keys_rx,
 		cipher,
 		hdr_metadata_rx: media.hdr_metadata,
+		display: None,
 		input,
 		video: media.video,
 		audio: media.audio,
@@ -230,9 +235,10 @@ pub(super) async fn run_control_loop(
 		presence,
 		stream_timeout,
 		stop,
-	}
-	.run()
-	.await;
+	};
+	// A resume may have come between the launch and this first stream.
+	control.show_on(display);
+	control.run().await;
 }
 
 fn feedback_channel() -> (mpsc::Sender<FeedbackCommand>, mpsc::Receiver<FeedbackCommand>) {
@@ -510,6 +516,8 @@ impl ControlLoop {
 		self.forget_client().await?;
 		let asked = self.authorization_rx.borrow().options().launch_curtain;
 		self.launch_curtain.begin(asked, Instant::now());
+		let display = self.authorization_rx.borrow().options().display_luminance;
+		self.show_on(display);
 		if had_owner {
 			self.input.reset().await?;
 		}
@@ -784,17 +792,30 @@ impl ControlLoop {
 		self.send_overlay(answer).await;
 	}
 
+	/// The client shows the stream on `display` now. Applications keep it once the
+	/// client is gone. Desktop Mode has no use for it: the desktop has displays of
+	/// its own.
+	fn show_on(&mut self, display: Option<DisplayLuminance>) {
+		self.display = display.filter(|_| self.cursor.is_some());
+		self.input.follow_display(self.display);
+	}
+
 	/// Tell the active peer the current HDR state, with the same values as the
 	/// bitstream metadata of the frame (see `Hdr10Metadata::for_stream`). Without
 	/// a peer the state stays unseen, for the next one.
+	///
+	/// Before a client's first frame the state is still the previous client's or
+	/// empty. What the frame will say of an undeclared picture is known already, and
+	/// saying it at once spares the client's decoder a change of metadata.
 	async fn send_hdr_state(&mut self, label: &str) {
 		if self.peers.active().is_none() {
 			return;
 		}
 		let state = self.hdr_metadata_rx.borrow_and_update().clone();
-		let metadata = state
-			.enabled
-			.then(|| Hdr10Metadata::for_stream(state.metadata.as_ref()));
+		let metadata = state.enabled.then(|| {
+			let declared = state.metadata.filter(|metadata| !metadata.assumed);
+			Hdr10Metadata::for_stream(declared.or(self.display.map(DisplayLuminance::hdr_metadata)).as_ref())
+		});
 		self.send_to_client(&build_hdr_mode_payload(state.enabled, metadata.as_ref()), label);
 		tracing::debug!("Sent HDR mode ({label}) to client: enabled={}", state.enabled);
 		let _ = self.host.flush().await;
@@ -1044,6 +1065,12 @@ impl ControlLoop {
 			ControlMessage::KeyboardLayout(Some(layout)) => {
 				tracing::debug!(?layout, "The client's keyboard layout");
 				self.input.follow_keyboard(Some(layout));
+			},
+			ControlMessage::DisplayLuminance(Some(luminance)) => {
+				if self.display != Some(luminance) {
+					tracing::info!(?luminance, "The client's picture moved to another display");
+					self.show_on(Some(luminance));
+				}
 			},
 			ControlMessage::PcCommand(Some(place)) => {
 				let allowed = self.authorization_rx.borrow().permissions().commands;

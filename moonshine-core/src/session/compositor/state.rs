@@ -385,7 +385,11 @@ impl MoonshineCompositor {
 			data_device_state: DataDeviceState::new::<Self>(&display_handle),
 			activation_state: XdgActivationState::new::<Self>(&display_handle),
 			// Native color descriptions remain available for SDR sessions too.
-			color_management: Some(ColorManagementState::new(&display_handle, hdr)),
+			color_management: Some(ColorManagementState::new(
+				&display_handle,
+				hdr,
+				context.display_luminance,
+			)),
 			deferred_info_done: Vec::new(),
 			_globals: globals,
 			wayland_socket_token: Some(wayland_socket_token),
