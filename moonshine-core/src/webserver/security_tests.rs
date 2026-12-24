@@ -65,6 +65,7 @@ pub(super) fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 	let shutdown = ShutdownManager::new();
 	let server = Webserver {
 		probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+		link_probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
 		listening_choices: Default::default(),
 		name: "SecurityTest".into(),
 		rtsp_port: 48010,
@@ -113,6 +114,10 @@ async fn http(server: &Webserver, peer: &str, request: String) -> (u16, String) 
 
 /// The whole answer to `request`, sent as `caller`.
 pub(super) async fn exchange(server: &Webserver, caller: Caller, request: String) -> String {
+	String::from_utf8(raw_exchange(server, caller, request).await).unwrap()
+}
+
+pub(super) async fn raw_exchange(server: &Webserver, caller: Caller, request: String) -> Vec<u8> {
 	let (client, serving) = tokio::io::duplex(256 * 1024);
 	let server = server.clone();
 	let task = tokio::spawn(async move {
@@ -129,7 +134,7 @@ pub(super) async fn exchange(server: &Webserver, caller: Caller, request: String
 	let mut response = Vec::new();
 	read.read_to_end(&mut response).await.unwrap();
 	task.await.unwrap();
-	String::from_utf8(response).unwrap()
+	response
 }
 
 fn get(path: &str, host: &str) -> String {
@@ -273,6 +278,7 @@ pub(super) fn caller(address: SocketAddr, local_address: Option<SocketAddr>, htt
 		mac_address: None,
 		https,
 		fingerprint: None,
+		socket: None,
 	}
 }
 

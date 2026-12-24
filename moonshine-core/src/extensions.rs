@@ -130,7 +130,8 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 	// launch and names the pad picked for a game. By the platform it names
 	// keys and picks its built-in shortcuts.
 	format!(
-		"<ControllerIdentityVersion>{}</ControllerIdentityVersion>\
+		"<BandwidthProbeVersion>{}</BandwidthProbeVersion>\
+		 <ControllerIdentityVersion>{}</ControllerIdentityVersion>\
 		 <ControllerPreparation>1</ControllerPreparation>\
 		 <CursorShapeVersion>{}</CursorShapeVersion>\
 		 <FecControlVersion>{}</FecControlVersion>\
@@ -141,6 +142,7 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 		 <PenBarrelRollVersion>{}</PenBarrelRollVersion>\
 		 <PipelineRatesVersion>{}</PipelineRatesVersion>\
 		 <QuickSuspendVersion>{}</QuickSuspendVersion>{optional}",
+		crate::webserver::BANDWIDTH_PROBE_VERSION,
 		ControllerIdentity::VERSION,
 		cursor::VERSION,
 		LossReport::VERSION,

@@ -315,6 +315,17 @@ During a stream, a paired client's `/serverinfo` reports the encoder rates as
 `<RustHostInitialEncoderBitrateKbps>` (negotiated), Rubylight's names, which
 Nightjar's automatic bitrate starts from.
 
+## The first bitrate
+
+`GET /bandwidth-probe?bytes=<n>` (HTTPS, paired client certificate) answers with that many random
+bytes, 4 MiB without `bytes` and at most 64 MiB. Nightjar times it to choose the bitrate it starts
+with, except for PyroWave, which has [its own](PYROWAVE.md#bitrate-and-bandwidth).
+`BandwidthProbeVersion` 1 in `/serverinfo` offers it.
+
+The host stops after three seconds. The body is chunked, so what arrived until then is a
+measurement too. It answers 409 while somebody streams and 429 while two others measure; the
+client then starts as if there were no probe.
+
 ## Vibepollo extensions
 
 Clients built for Vibepollo, such as Nightjar, enable a group of features when

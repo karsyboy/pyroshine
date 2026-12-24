@@ -18,7 +18,7 @@ use crate::{
 	extensions::HostOffers,
 	hardware_metrics::HardwareMetrics,
 	ingress::Ingress,
-	session::{frame_limit::FrameLimitConfig, manager::SessionManager},
+	session::{frame_limit::FrameLimitConfig, manager::SessionManager, status::SessionPhase},
 	tls::TlsAcceptor,
 };
 
@@ -42,6 +42,7 @@ pub(crate) mod clipboard;
 mod config;
 mod device_approval;
 mod launch_curtain;
+mod link_probe;
 mod listening;
 mod native_api;
 mod network_path;
@@ -56,6 +57,7 @@ mod stream_doctor;
 mod wake;
 
 pub use self::config::WebserverConfig;
+pub(crate) use self::link_probe::VERSION as BANDWIDTH_PROBE_VERSION;
 use self::replacement::ReplacementConfirmations;
 use self::responses::{Rejection, bad_request, json_error, json_response, not_found};
 pub(crate) use self::server::WebLimits;
@@ -90,11 +92,14 @@ struct Caller {
 	https: bool,
 	/// Fingerprint of the TLS certificate the client presented.
 	fingerprint: Option<String>,
+	/// The HTTPS connection's socket, for the bandwidth probe to adjust.
+	socket: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
 }
 
 #[derive(Clone)]
 pub struct Webserver {
 	probe_slots: std::sync::Arc<tokio::sync::Semaphore>,
+	link_probe_slots: std::sync::Arc<tokio::sync::Semaphore>,
 	name: String,
 	rtsp_port: u16,
 	encryption_policy: crate::session::stream::encryption::EncryptionPolicy,
@@ -152,6 +157,7 @@ impl Webserver {
 		let address = &settings.address;
 		let server = Self {
 			probe_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+			link_probe_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(link_probe::SLOTS)),
 			name: settings.name.clone(),
 			rtsp_port: settings.stream.port,
 			encryption_policy: settings.stream.encryption_policy(),
@@ -246,6 +252,9 @@ impl Webserver {
 			(&Method::GET, "/pair") if !caller.https => self.pair(params, &caller).await,
 			(&Method::GET, "/pyrowave-bandwidth-probe") if caller.https => {
 				return Ok(self.bandwidth_probe(&caller).await);
+			},
+			(&Method::GET, link_probe::PATH) if caller.https => {
+				return Ok(self.link_probe(params.get("bytes").map(String::as_str), &caller).await);
 			},
 			(_, path) if caller.https && path.starts_with(native_api::PREFIX) => {
 				self.native_api(request, &caller).await
@@ -374,6 +383,29 @@ impl Webserver {
 			Ok(permit) => bandwidth::response(permit),
 			Err(_) => refuse(StatusCode::TOO_MANY_REQUESTS, ""),
 		}
+	}
+
+	/// The HTTPS download a client chooses its first bitrate by.
+	async fn link_probe(&self, bytes: Option<&str>, caller: &Caller) -> Response<bandwidth::ResponseBody> {
+		let refuse = |status, message| json_error(status, message).map(BodyExt::boxed_unsync);
+		if let Some(refusal) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
+			return refusal.map(BodyExt::boxed_unsync);
+		}
+		let Some(bytes) = link_probe::requested(bytes) else {
+			return refuse(StatusCode::BAD_REQUEST, "The number of bytes is not a number");
+		};
+		// It would disturb whoever plays.
+		let client = caller.fingerprint.as_deref().unwrap_or_default();
+		if self.session_manager.client_session(client).await.0 == SessionPhase::Streaming {
+			return refuse(StatusCode::CONFLICT, "A stream is running");
+		}
+		let Ok(permit) = self.link_probe_slots.clone().try_acquire_owned() else {
+			return refuse(StatusCode::TOO_MANY_REQUESTS, "Other devices are measuring");
+		};
+		if let Some(socket) = &caller.socket {
+			link_probe::limit_unsent(std::os::fd::AsFd::as_fd(&**socket));
+		}
+		link_probe::response(bytes, permit)
 	}
 
 	fn operator_page_moved(&self) -> Response<Full<Bytes>> {

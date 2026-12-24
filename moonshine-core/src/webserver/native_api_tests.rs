@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use moonshine_management::dto::ClientPermissions;
 use serde_json::{Value, json};
 
-use super::security_tests::{Fixture, caller, exchange, fixture, session_context};
+use super::security_tests::{Fixture, caller, exchange, fixture, raw_exchange, session_context};
 use super::{Caller, WebLimits};
 use crate::app_scanner::{Library, app_uuid, legacy_id};
 use crate::power::tests::FakeLogind;
@@ -171,6 +171,35 @@ async fn a_client_learns_how_to_wake_this_pc_and_how_it_gets_here() {
 	assert!(send(None, path).await.starts_with("HTTP/1.1 401"));
 	let info = send(Some("owner"), "/serverinfo").await;
 	assert!(info.contains("<NetworkPathVersion>1</NetworkPathVersion>"));
+}
+
+#[tokio::test]
+async fn a_paired_client_measures_its_link_while_nobody_streams() {
+	let host = host().await;
+	let send = async |client: Option<&str>, https: bool, query: &str| {
+		let caller = Caller {
+			fingerprint: client.map(str::to_owned),
+			..caller(PEER.parse::<SocketAddr>().unwrap(), None, https)
+		};
+		let request = format!("GET /bandwidth-probe{query} HTTP/1.1\r\nHost: pc\r\nConnection: close\r\n\r\n");
+		raw_exchange(&host.server, caller, request).await
+	};
+	let status = |answer: &[u8]| String::from_utf8_lossy(&answer[9..12]).parse::<u16>().unwrap();
+	assert_eq!(status(&send(None, true, "").await), 401);
+	assert_eq!(status(&send(Some("stranger"), true, "").await), 401);
+	assert_eq!(status(&send(Some("owner"), false, "").await), 404, "not over HTTP");
+	assert_eq!(status(&send(Some("owner"), true, "?bytes=many").await), 400);
+	let answer = send(Some("owner"), true, "?bytes=100000&uniqueid=1").await;
+	assert_eq!(status(&answer), 200);
+	let head = String::from_utf8_lossy(&answer[..200]).to_ascii_lowercase();
+	assert!(head.contains("content-type: application/octet-stream") && !head.contains("content-length"));
+	assert!((100_000..101_000).contains(&answer.len()), "{}", answer.len());
+
+	let permit = host.server.link_probe_slots.clone().acquire_owned().await.unwrap();
+	assert_eq!(status(&send(Some("owner"), true, "").await), 429);
+	drop(permit);
+	let info = send(Some("owner"), true, "").await;
+	assert_eq!(status(&info), 200);
 }
 
 #[tokio::test]

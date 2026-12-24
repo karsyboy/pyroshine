@@ -50,6 +50,7 @@ async fn request(
 										mac_address: None,
 										https: true,
 										fingerprint,
+										socket: None,
 									},
 								)
 								.await
@@ -74,6 +75,7 @@ async fn request(
 										mac_address: None,
 										https: false,
 										fingerprint: None,
+										socket: None,
 									},
 								)
 								.await
@@ -153,6 +155,7 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 		.unwrap();
 	let server = Webserver {
 		probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+		link_probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
 		listening_choices: Default::default(),
 		name: "ProbeTest".into(),
 		rtsp_port: 1,
