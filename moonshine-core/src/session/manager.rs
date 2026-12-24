@@ -377,6 +377,14 @@ impl SessionManager {
 
 	/// The ANNOUNCE of `grant` was accepted under `mode`: the client's stream may
 	/// follow it to where the policy asks for no more.
+	pub(crate) async fn choose_cipher(
+		&self,
+		grant: &StreamAuthorization,
+		cipher: crate::session::stream::cipher::SessionCipher,
+	) -> bool {
+		self.core.choose_cipher(grant, cipher).await
+	}
+
 	pub(crate) async fn record_encryption_mode(&self, grant: &StreamAuthorization, mode: EncryptionMode) {
 		self.core.record_encryption_mode(grant, mode).await;
 	}

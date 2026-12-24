@@ -75,6 +75,14 @@ that was lost still raises it at once, as described in
 [FEC policy](PYROWAVE.md#fec-policy). Nightjar sends the reports to every host that lists the
 message; without `auto` they change nothing.
 
+## Session cipher
+
+`SessionCiphers` in `/serverinfo` and `a=x-rl-cipher` in DESCRIBE are a mask of what the host takes: 1
+AES-128-GCM, 2 ChaCha20-Poly1305. A client picks with `x-rl-cipher.choice` in ANNOUNCE; without it the stream
+uses AES-128-GCM, as for every other client. ChaCha20-Poly1305 is faster on devices without AES instructions.
+It applies to video (when encrypted) and control, with a key derived from the launch key. The choice is made
+once for a launch or resume. A value that was not offered, or a second, different choice, is refused.
+
 ## HDR display brightness
 
 `HdrCalibrationVersion` 1 in `/serverinfo` offers it, for Game Mode. A client that knows its display sends

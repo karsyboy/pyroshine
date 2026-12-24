@@ -1,8 +1,8 @@
-//! AES-GCM encryption of video shards.
+//! Encryption of video shards.
 
 use std::sync::Arc;
 
-use aws_lc_rs::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce as AwsNonce, UnboundKey};
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce as AwsNonce};
 use rayon::prelude::*;
 
 use super::PacketizeError;
@@ -45,11 +45,9 @@ impl EpochKey {
 		let (cipher, generation, nonces) = {
 			let keys = source.borrow();
 			let material = keys.material();
-			// Key bytes were validated at the HTTP boundary; the type guarantees a
-			// 16-byte AES-128 key, so cipher construction cannot fail here.
-			let unbound = UnboundKey::new(&AES_128_GCM, material.key().as_bytes()).expect("16-byte AES-128 key");
 			(
-				Box::new(LessSafeKey::new(unbound)),
+				// The client picked it before the epoch started.
+				Box::new(keys.cipher().key(&keys)),
 				material.generation(),
 				material.nonces().clone(),
 			)

@@ -9,6 +9,7 @@ use crate::session::negotiation;
 use crate::session::stream::audio::AudioChannels;
 use crate::session::stream::audio::AudioConfig;
 use crate::session::stream::audio::AudioStreamContext;
+use crate::session::stream::cipher::{self, SessionCipher};
 use crate::session::stream::encryption::EncryptionMode;
 use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
@@ -111,6 +112,8 @@ impl OutputRequest {
 }
 
 struct Encryption {
+	/// Of video and control.
+	cipher: SessionCipher,
 	/// What the policy asked for.
 	mode: EncryptionMode,
 	video: bool,
@@ -173,6 +176,10 @@ impl RtspServer {
 
 		let client_features: u32 = get_optional_sdp_attribute(&sdp, "x-ml-general.featureFlags").unwrap_or(0);
 		let session_id_v1 = client_features & ML_FF_SESSION_ID_V1 != 0;
+		if !self.session_manager.choose_cipher(grant, encryption.cipher).await {
+			tracing::warn!(cipher = ?encryption.cipher, "The client changed its cipher after choosing one");
+			return Err(Refusal::malformed().with_body("The session cipher was already chosen"));
+		}
 		self.session_manager
 			.set_stream_context(grant, video, audio, session_id_v1)
 			.await
@@ -202,7 +209,13 @@ impl RtspServer {
 		};
 		let requested = |flag: EncryptionFlags| flags & flag as u32 != 0;
 		let mode = self.encryption_policy.mode_for(grant.client_ip());
+		let cipher = match unique_sdp_attribute(sdp, cipher::CHOICE_ATTRIBUTE) {
+			Ok(choice) => SessionCipher::from_choice(choice)
+				.ok_or_else(|| Refusal::malformed().with_body("Unsupported session cipher"))?,
+			Err(reason) => return Err(Refusal::malformed().with_body(reason)),
+		};
 		let encryption = Encryption {
+			cipher,
 			mode,
 			video: mode != EncryptionMode::Never && requested(EncryptionFlags::Video),
 			audio: requested(EncryptionFlags::Audio),
@@ -219,6 +232,7 @@ impl RtspServer {
 			?mode,
 			encrypt_video = encryption.video,
 			encrypt_audio = encryption.audio,
+			?cipher,
 			"Negotiated stream encryption"
 		);
 		if self.audio_config.microphone && requested(EncryptionFlags::Microphone) {

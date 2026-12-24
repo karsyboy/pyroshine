@@ -9,6 +9,7 @@ use crate::session::authorization::StreamAuthorization;
 use crate::session::error::SessionManagerError;
 use crate::session::keys::RtspKeyError;
 use crate::session::status::ManagerStatus;
+use crate::session::stream::cipher::SessionCipher;
 use crate::session::stream::encryption::EncryptionMode;
 use crate::session::stream::video::VideoStreamContext;
 use async_shutdown::ShutdownManager;
@@ -192,6 +193,17 @@ impl<B: SessionBackend> SessionCore<B> {
 			return None;
 		}
 		Some((authorization, keys))
+	}
+
+	/// Take the cipher that the client of `grant` picked. False if it picked another one before; a
+	/// client that was replaced is refused later.
+	pub(super) async fn choose_cipher(&self, grant: &StreamAuthorization, cipher: SessionCipher) -> bool {
+		let guard = self.lock().await;
+		!guard.is_current(grant)
+			|| guard
+				.keys_tx
+				.as_ref()
+				.is_none_or(|keys| keys.borrow().choose_cipher(cipher))
 	}
 
 	/// The ANNOUNCE of `grant` was accepted under `mode`.
