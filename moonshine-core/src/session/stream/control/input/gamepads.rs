@@ -13,6 +13,7 @@ use super::gamepad::{
 use super::ownership::FeedbackRoute;
 use super::slot::GamepadSlot;
 use super::touchpad::TouchpadSwitch;
+use super::trouble::InputTrouble;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::control::FeedbackCommand;
 
@@ -42,6 +43,7 @@ struct Gamepads<D: VirtualGamepad, F> {
 	timer_wake: Arc<Notify>,
 	create: F,
 	awaited: std::sync::Mutex<Awaited>,
+	trouble: Arc<InputTrouble>,
 }
 
 /// How long pads made at the launch wait for their controllers, from the
@@ -72,6 +74,7 @@ pub(super) async fn run_gamepad_handler<D, F>(
 	config: GamepadConfig,
 	launch: Vec<GamepadInfo>,
 	create: F,
+	trouble: Arc<InputTrouble>,
 ) where
 	D: VirtualGamepad + 'static,
 	F: Fn(&GamepadInfo, FeedbackRoute, VirtualIdentity) -> std::io::Result<D>,
@@ -83,6 +86,7 @@ pub(super) async fn run_gamepad_handler<D, F>(
 		timer_wake: Arc::new(Notify::new()),
 		create,
 		awaited: Default::default(),
+		trouble,
 	};
 	// The application starts later and may look for controllers only once. Nobody
 	// owns these pads until the client's controllers arrive.
@@ -263,6 +267,7 @@ where
 		// slot, so dropping it resets hold-to-Home.
 		let now = Instant::now();
 		self.awaited().arrived(index);
+		self.trouble.keep_pads(update.active_gamepad_mask);
 		for (index, slot) in slots.iter_mut().enumerate() {
 			if slot.is_some() && !is_active(index) && !self.awaited().contains(index, now) {
 				tracing::debug!(index, active_mask = update.active_gamepad_mask, "Gamepad disconnected.");
@@ -297,7 +302,9 @@ where
 		// Destroy the old UHID device before reusing its MAC. This also handles
 		// late arrivals after compatibility creation and a changed subtype.
 		*slot = None;
-		match GamepadSlot::new(info, &self.config, self.timer_wake.clone(), &self.create) {
+		let created = GamepadSlot::new(info, &self.config, self.timer_wake.clone(), &self.create);
+		self.trouble.pad(info.index.into(), created.is_ok());
+		match created {
 			Ok(created) => Some(slot.insert(created)),
 			Err(error) => {
 				tracing::warn!(index = info.index, %error, "Failed to create a gamepad");

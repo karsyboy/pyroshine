@@ -453,7 +453,12 @@ measures itself.
 - The only remedy is `bitrate_stepdown`: a fifth less, not below 500 kbps, as `/bitrate`
   would set it. `undo` restores the bitrate unless something else has changed it since. It
   needs the permission to start applications and ends with the stream.
-- `problems` is always empty.
+- `problems` names what is wrong now, the most disruptive first:
+  - `sound_not_connected`: the stream has run for 5 seconds and no ping of the client's audio
+    connection came. Never for a browser.
+  - `controller_driver`: no virtual controller could be made for one of its controllers.
+  - `input_not_allowed`: within the last 10 seconds it sent input that its
+    [permissions](SECURITY_ADMINISTRATION.md#client-permissions) do not allow.
 
 ### Pairing
 

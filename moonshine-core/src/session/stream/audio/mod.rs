@@ -39,6 +39,7 @@ pub use self::config::{
 	SurroundParamsError,
 };
 use self::delivery::PacketHandler;
+use self::delivery::Unconnected;
 pub(crate) use self::delivery::{AudioPacketMessage, DirectAudioTarget, DirectSendOutcome};
 pub(crate) use self::frame_queue::{AudioFrameReceiver, AudioFrameSender, audio_frame_channel};
 pub(crate) use self::listening::ListeningSwitches;
@@ -57,6 +58,7 @@ pub(crate) struct AudioStartHandle {
 	pulse_reconfigure_tx: crossbeam_channel::Sender<PulseReconfigure>,
 	/// The client may switch these during its stream.
 	listening: Arc<ListeningSwitches>,
+	unconnected: Arc<Unconnected>,
 }
 
 #[cfg(test)]
@@ -83,6 +85,7 @@ impl AudioStartHandle {
 			encoder_reconfigure_tx: crossbeam_channel::unbounded().0,
 			pulse_reconfigure_tx: crossbeam_channel::unbounded().0,
 			listening: Arc::new(ListeningSwitches::new(&Default::default())),
+			unconnected: Default::default(),
 		};
 		(handle, pauses)
 	}
@@ -121,6 +124,13 @@ impl AudioStartHandle {
 
 	pub(crate) fn listening(&self) -> &Arc<ListeningSwitches> {
 		&self.listening
+	}
+
+	/// The client's audio connection has not reached this host, although it is
+	/// overdue: clients open it when their stream starts.
+	pub(crate) fn unconnected(&self) -> bool {
+		const OVERDUE: std::time::Duration = std::time::Duration::from_secs(5);
+		self.unconnected.time().is_some_and(|waiting| waiting > OVERDUE)
 	}
 
 	pub async fn pause_for_reconfigure(&self) -> Result<(), StreamError> {
@@ -291,6 +301,7 @@ impl AudioStream {
 			.inspect_err(|e| tracing::warn!("Direct audio UDP clone failed, using channel fallback: {e}"))
 			.ok()
 			.map(Arc::new);
+		let unconnected = direct.as_ref().map(|direct| direct.unconnected()).unwrap_or_default();
 		let worker = WorkerGuard::register(&self.stop, SessionShutdownReason::AudioPacketHandlerStopped)?;
 		PacketHandler {
 			packets: packet_rx,
@@ -378,6 +389,7 @@ impl AudioStream {
 			encoder_reconfigure_tx,
 			pulse_reconfigure_tx,
 			listening,
+			unconnected,
 		})
 	}
 }
