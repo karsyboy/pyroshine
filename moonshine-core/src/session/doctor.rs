@@ -93,6 +93,15 @@ pub(crate) struct EncoderFacts {
 	pub bitrate_kbps: u32,
 }
 
+/// A client's stream, as the session manager sees it.
+pub(crate) struct StreamFacts {
+	pub generation: AuthorizationGeneration,
+	pub encoder: EncoderFacts,
+	/// What the pipeline counted.
+	pub counts: [u64; 5],
+	pub problems: Vec<&'static str>,
+}
+
 /// A lower bitrate that the client tries. It ends with the stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Trial {
@@ -107,6 +116,8 @@ pub(crate) struct Examination {
 	pub fec_percent: u8,
 	pub rates: Option<Rates>,
 	pub trial: Option<Trial>,
+	/// What is wrong with the stream now, by Rubylight's names.
+	pub problems: Vec<&'static str>,
 }
 
 #[derive(Default)]
@@ -147,13 +158,13 @@ impl StreamDoctor {
 		state
 	}
 
-	fn examine(
-		&self,
-		generation: AuthorizationGeneration,
-		encoder: EncoderFacts,
-		counts: [u64; 5],
-		frames: impl FnOnce() -> broadcast::Receiver<FrameStats>,
-	) -> Examination {
+	fn examine(&self, stream: StreamFacts, frames: impl FnOnce() -> broadcast::Receiver<FrameStats>) -> Examination {
+		let StreamFacts {
+			generation,
+			encoder,
+			counts,
+			problems,
+		} = stream;
 		let now = Instant::now();
 		let mut state = self.of(generation);
 		state.asked = Some(now);
@@ -180,6 +191,7 @@ impl StreamDoctor {
 			fec_percent,
 			rates,
 			trial,
+			problems,
 		}
 	}
 
@@ -235,17 +247,15 @@ impl State {
 impl SessionManager {
 	/// The stream that `client` receives; `None` without one.
 	pub(crate) async fn examine_stream(&self, client: &str) -> Option<Examination> {
-		let (generation, encoder, counts) = self.stream_facts(client).await?;
-		Some(
-			self.doctor
-				.examine(generation, encoder, counts, || self.frame_stats_receiver()),
-		)
+		let stream = self.stream_facts(client).await?;
+		Some(self.doctor.examine(stream, || self.frame_stats_receiver()))
 	}
 
 	/// Remember a bitrate that `client` tries for its stream, or with `None` that
 	/// it took the last one back.
 	pub(crate) async fn note_trial(&self, client: &str, kbps: Option<(u32, u32)>) -> Result<(), SessionError> {
-		let (generation, ..) = self.stream_facts(client).await.ok_or(SessionError::NoSession)?;
+		let stream = self.stream_facts(client).await.ok_or(SessionError::NoSession)?;
+		let generation = stream.generation;
 		match kbps {
 			Some((applied, previous)) => self.doctor.tried(generation, applied, previous),
 			None => self.doctor.undone(generation),
@@ -316,9 +326,13 @@ mod tests {
 				},
 				bitrate_kbps: 20_000,
 			};
-			doctor.examine(AuthorizationGeneration::new(generation), encoder, counts, || {
-				tx.subscribe()
-			})
+			let stream = StreamFacts {
+				generation: AuthorizationGeneration::new(generation),
+				encoder,
+				counts,
+				problems: Vec::new(),
+			};
+			doctor.examine(stream, || tx.subscribe())
 		};
 		let send = async || {
 			let frame = FrameStats {

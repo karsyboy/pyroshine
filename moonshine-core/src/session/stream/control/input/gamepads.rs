@@ -13,6 +13,7 @@ use super::gamepad::{
 use super::ownership::FeedbackRoute;
 use super::slot::GamepadSlot;
 use super::touchpad::TouchpadSwitch;
+use super::trouble::InputTrouble;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::control::FeedbackCommand;
 
@@ -42,6 +43,7 @@ struct Gamepads<D: VirtualGamepad, F> {
 	timer_wake: Arc<Notify>,
 	create: F,
 	awaited: std::sync::Mutex<Awaited>,
+	trouble: Arc<InputTrouble>,
 }
 
 /// How long pads made at the launch wait for their controllers, from the
@@ -72,6 +74,7 @@ pub(super) async fn run_gamepad_handler<D, F>(
 	config: GamepadConfig,
 	launch: Vec<GamepadInfo>,
 	create: F,
+	trouble: Arc<InputTrouble>,
 ) where
 	D: VirtualGamepad + 'static,
 	F: Fn(&GamepadInfo, FeedbackRoute, VirtualIdentity) -> std::io::Result<D>,
@@ -83,6 +86,7 @@ pub(super) async fn run_gamepad_handler<D, F>(
 		timer_wake: Arc::new(Notify::new()),
 		create,
 		awaited: Default::default(),
+		trouble,
 	};
 	// The application starts later and may look for controllers only once. Nobody
 	// owns these pads until the client's controllers arrive.
@@ -156,6 +160,7 @@ where
 		for slot in self.slots.lock().await.iter_mut().flatten() {
 			slot.revoke_owner();
 		}
+		self.trouble.forget_pads();
 		self.timer_wake.notify_one();
 	}
 
@@ -190,7 +195,9 @@ where
 					return;
 				};
 				self.awaited().arrived(info.index.into());
-				if let Some(slot) = self.connect(slot, &info, "arrival") {
+				let connected = self.connect(slot, &info, "arrival");
+				self.trouble.pad(info.index.into(), connected.is_some());
+				if let Some(slot) = connected {
 					slot.claim(owner);
 				}
 			},
@@ -243,11 +250,12 @@ where
 		// Some clients (e.g. Moonlight Android OSC) send GamepadUpdate without a
 		// preceding GamepadInfo. Auto-create a default gamepad in that case.
 		if slots[index].is_none() && is_active(index) {
-			self.connect(
+			let connected = self.connect(
 				&mut slots[index],
 				&GamepadInfo::default_for_index(index as u8),
 				"missing arrival",
 			);
+			self.trouble.pad(index, connected.is_some());
 		}
 		match &mut slots[index] {
 			Some(slot) => {
@@ -263,6 +271,7 @@ where
 		// slot, so dropping it resets hold-to-Home.
 		let now = Instant::now();
 		self.awaited().arrived(index);
+		self.trouble.keep_pads(update.active_gamepad_mask);
 		for (index, slot) in slots.iter_mut().enumerate() {
 			if slot.is_some() && !is_active(index) && !self.awaited().contains(index, now) {
 				tracing::debug!(index, active_mask = update.active_gamepad_mask, "Gamepad disconnected.");
