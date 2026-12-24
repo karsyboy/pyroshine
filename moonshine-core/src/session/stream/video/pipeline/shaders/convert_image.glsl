@@ -24,8 +24,7 @@ layout(push_constant) uniform PushConstants {
     // Conversion extent written into the target image (samples past this stay
     // untouched so coded-extent granularity padding keeps its initial values).
     uint extent_x;
-    uint color_space;    // 0=BT.709, 1=BT.2020, 2=sRGB->BT.2020+PQ, 3=scRGB linear->BT.2020+PQ,
-                         // 4=gamma 2.2->sRGB, 5=BT.1886 (gamma 2.4)->sRGB
+    uint color_space;    // COLOR_* in convert_color.glsl
     uint full_range;
     float sdr_white_nits;
     uint extent_y;
@@ -60,140 +59,7 @@ layout(binding = 1, r8ui) uniform writeonly uimage2D outLuma;
 layout(binding = 4, rg8ui) uniform writeonly uimage2D outChroma;
 #endif
 
-// Premultiplied layers sampled 1:1 with texelFetch.
-layout(binding = 2) uniform sampler2D layerImage0;
-layout(binding = 3) uniform sampler2D layerImage1;
-
-const float BT709_KR = 0.2126;
-const float BT709_KB = 0.0722;
-const float BT2020_KR = 0.2627;
-const float BT2020_KB = 0.0593;
-
-const float PQ_M1 = 0.1593017578125;
-const float PQ_M2 = 78.84375;
-const float PQ_C1 = 0.8359375;
-const float PQ_C2 = 18.8515625;
-const float PQ_C3 = 18.6875;
-
-vec3 linear_to_pq(vec3 L) {
-    L = max(L, vec3(0.0));
-    vec3 Lm1 = pow(L, vec3(PQ_M1));
-    return pow((PQ_C1 + PQ_C2 * Lm1) / (1.0 + PQ_C3 * Lm1), vec3(PQ_M2));
-}
-
-vec3 linear_to_srgb(vec3 linear) {
-    linear = clamp(linear, 0.0, 1.0);
-    return mix(
-        1.055 * pow(linear, vec3(1.0 / 2.4)) - 0.055,
-        linear * 12.92,
-        lessThanEqual(linear, vec3(0.0031308))
-    );
-}
-
-vec3 srgb_to_linear(vec3 srgb) {
-    srgb = clamp(srgb, 0.0, 1.0);
-    return mix(
-        pow((srgb + 0.055) / 1.055, vec3(2.4)),
-        srgb / 12.92,
-        lessThanEqual(srgb, vec3(0.04045))
-    );
-}
-
-vec3 bt709_to_bt2020(vec3 rgb709) {
-    return vec3(
-        0.6274 * rgb709.r + 0.3293 * rgb709.g + 0.0433 * rgb709.b,
-        0.0691 * rgb709.r + 0.9195 * rgb709.g + 0.0114 * rgb709.b,
-        0.0164 * rgb709.r + 0.0880 * rgb709.g + 0.8956 * rgb709.b
-    );
-}
-
-// Late layers are premultiplied sRGB. Over a BT.2020/PQ source they are
-// blended in PQ, as GLES composition does (`compositor/color.frag`): the
-// layer is unpremultiplied, converted to PQ at the SDR reference white, and
-// premultiplied again before the blend.
-vec4 layer_signal(vec4 o) {
-    if (params.color_space != 1u || o.a <= 0.0)
-        return o;
-    vec3 nits = bt709_to_bt2020(srgb_to_linear(o.rgb / o.a)) * (params.sdr_white_nits / 10000.0);
-    return vec4(linear_to_pq(nits) * o.a, o.a);
-}
-
-vec3 blend_layer0(vec3 dst, ivec2 coord) {
-    ivec4 rect = params.layer_rect[0];
-    ivec2 rel = coord - rect.xy;
-    if (any(lessThan(rel, ivec2(0))) || any(greaterThanEqual(rel, rect.zw)))
-        return dst;
-    vec4 o = texelFetch(layerImage0, rel, 0);
-    if (params.layer_opaque.x != 0u)
-        o.a = 1.0;
-    o = layer_signal(o) * params.layer_opacity.x;
-    return o.rgb + dst * (1.0 - o.a);
-}
-
-vec3 blend_layer1(vec3 dst, ivec2 coord) {
-    ivec4 rect = params.layer_rect[1];
-    ivec2 rel = coord - rect.xy;
-    if (any(lessThan(rel, ivec2(0))) || any(greaterThanEqual(rel, rect.zw)))
-        return dst;
-    vec4 o = texelFetch(layerImage1, rel, 0);
-    if (params.layer_opaque.y != 0u)
-        o.a = 1.0;
-    o = layer_signal(o) * params.layer_opacity.y;
-    return o.rgb + dst * (1.0 - o.a);
-}
-
-vec3 read_rgb(ivec2 coord, bool hit0, bool hit1) {
-    vec3 rgb = vec3(0.0);
-    if (params.scaled != 0u) {
-        ivec2 rel = coord - ivec2(params.viewport.xy);
-        if (all(greaterThanEqual(rel, ivec2(0))) && all(lessThan(rel, ivec2(params.viewport.zw)))) {
-            vec2 size = vec2(params.viewport.zw);
-            vec2 center = (vec2(rel) + 0.5) / size;
-            vec2 quarter = 0.25 / size;
-            rgb = 0.25 * (textureLod(inputImage, center + vec2(-quarter.x, -quarter.y), 0.0).rgb
-                        + textureLod(inputImage, center + vec2( quarter.x, -quarter.y), 0.0).rgb
-                        + textureLod(inputImage, center + vec2(-quarter.x,  quarter.y), 0.0).rgb
-                        + textureLod(inputImage, center + vec2( quarter.x,  quarter.y), 0.0).rgb);
-        }
-    } else {
-        ivec2 texel = min(coord, ivec2(params.source_max_x, params.source_max_y));
-        rgb = texelFetch(inputImage, texel, 0).rgb;
-    }
-    if (hit0) rgb = blend_layer0(rgb, coord);
-    if (hit1) rgb = blend_layer1(rgb, coord);
-    if (params.color_space == 2u) {
-        vec3 linear_2020 = bt709_to_bt2020(srgb_to_linear(rgb));
-        return linear_to_pq(linear_2020 * (params.sdr_white_nits / 10000.0));
-    }
-    if (params.color_space == 3u) {
-        vec3 linear_2020 = bt709_to_bt2020(rgb);
-        return linear_to_pq(linear_2020 * (params.sdr_white_nits / 10000.0));
-    }
-    if (params.color_space >= 4u) {
-        float gamma = params.color_space == 4u ? 2.2 : 2.4;
-        return linear_to_srgb(pow(clamp(rgb, 0.0, 1.0), vec3(gamma)));
-    }
-    return rgb;
-}
-
-vec3 rgb_to_yuv(vec3 rgb) {
-    bool bt2020 = params.color_space >= 1u && params.color_space <= 3u;
-    float kr = bt2020 ? BT2020_KR : BT709_KR;
-    float kb = bt2020 ? BT2020_KB : BT709_KB;
-    float y = kr * rgb.r + (1.0 - kr - kb) * rgb.g + kb * rgb.b;
-    float u = (rgb.b - y) * (0.5 / (1.0 - kb)) + 0.5;
-    float v = (rgb.r - y) * (0.5 / (1.0 - kr)) + 0.5;
-    return clamp(vec3(y, u, v), 0.0, 1.0);
-}
-
-vec3 pixel(uint x, uint y, bool hit0, bool hit1) {
-    ivec2 coord = ivec2(min(x, params.width - 1u), min(y, params.height - 1u));
-    return rgb_to_yuv(read_rgb(coord, hit0, hit1));
-}
-
-uint quantize(float value, float max_code) {
-    return uint(clamp(value + 0.5, 0.0, max_code));
-}
+#include "convert_color.glsl"
 
 #if CONVERT_10BIT
 uint q_y(float y) {
@@ -210,22 +76,6 @@ uint q_c(float c) {
     return quantize(params.full_range == 0u ? (c - 0.5) * 224.0 + 128.0 : (c - 0.5) * 255.0 + 128.0, 255.0);
 }
 #endif
-
-vec2 chroma_420(vec3 p00, vec3 p10, vec3 p01, vec3 p11) {
-    return (p00.yz + p10.yz + p01.yz + p11.yz) / 4.0;
-}
-
-vec2 chroma_420_left(vec3 l0, vec3 c0, vec3 r0, vec3 l1, vec3 c1, vec3 r1) {
-    return (l0.yz + 2.0 * c0.yz + r0.yz + l1.yz + 2.0 * c1.yz + r1.yz) / 8.0;
-}
-
-bool layer_hits_block(ivec4 rect, int min_x, int max_x, int min_y, int max_y) {
-    return rect.z > 0
-        && max_x >= rect.x
-        && min_x < rect.x + rect.z
-        && max_y >= rect.y
-        && min_y < rect.y + rect.w;
-}
 
 void main() {
     uint bx = gl_GlobalInvocationID.x;

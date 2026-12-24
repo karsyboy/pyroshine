@@ -272,8 +272,15 @@ loops. Every converter first converts a small edge-padded pattern on its queue
 `convert/reference.rs` (standard
 BT.709/BT.2020/PQ equations, round-to-nearest quantization); a mismatch fails
 the stream setup with an error naming the plane and block column, rather than
-streaming corrupted color. Edit `pipeline/shaders/convert.comp` and regenerate
-the embedded SPIR-V with `scripts/build-shaders.sh`.
+streaming corrupted color. The colors of all converter shaders are in
+`pipeline/shaders/convert_color.glsl`, and what each writes in `convert.comp` (a buffer)
+and `convert_image.glsl` (the encoder's image). Regenerate the embedded SPIR-V with
+`scripts/build-shaders.sh`.
+
+That check covers what every stream needs. A stream with a conversion of its own, such as
+PQ to HLG, has it checked too (`ConverterConfig::conversions`). The startup probe runs the
+same checks (`check_picture_modes` in `healthcheck/encoders.rs`) and keeps their result in
+`PictureModes`; a failure withdraws that format, not the encoder profile.
 
 The conversion submits to the dedicated compute family by default
 (`conversion_queue`), which measured lower game-FPS impact than the graphics

@@ -47,7 +47,8 @@ use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::control::ControlStreamConfig;
 use crate::session::stream::video::VideoStreamContext;
-use crate::session::stream::video::{EncoderTable, VideoStreamConfig};
+use crate::session::stream::video::picture_protocol::PictureOffers;
+use crate::session::stream::video::{EncoderTable, PictureModes, VideoStreamConfig};
 
 mod away;
 mod backend;
@@ -211,6 +212,10 @@ pub struct SessionManager {
 	client_keyboard: bool,
 	/// `[stream.video].adaptive_bitrate`.
 	adaptive_bitrate: bool,
+	/// What Game Mode streams can carry beyond the stock formats, and whether
+	/// Game Mode shows HDR.
+	picture: PictureModes,
+	hdr: bool,
 	/// How long a session waits for its client before it counts as away.
 	client_patience: Duration,
 	pub(super) doctor: crate::session::doctor::StreamDoctor,
@@ -229,6 +234,8 @@ impl SessionManager {
 		let close_after = config.close_after_disconnect;
 		let client_keyboard = config.compositor.keyboard.follows_client();
 		let adaptive_bitrate = config.video.adaptive_bitrate;
+		let picture = config.encoder_table.picture().clone();
+		let hdr = config.compositor.hdr;
 		let backend = SystemSession {
 			config,
 			stats_tx: stats_tx.clone(),
@@ -248,6 +255,8 @@ impl SessionManager {
 			problems_tx: broadcast::channel(32).0,
 			client_keyboard,
 			adaptive_bitrate,
+			picture,
+			hdr,
 			client_patience: attach,
 			doctor: Default::default(),
 		})
@@ -425,8 +434,18 @@ impl SessionManager {
 		crate::extensions::SessionOffers {
 			client_keyboard: offers.game_mode && self.client_keyboard,
 			adaptive_bitrate: settings.adaptive_bitrate.unwrap_or(self.adaptive_bitrate),
+			// A desktop is captured in SDR.
+			picture: PictureOffers::new(&self.picture_modes().await, offers.game_mode && self.hdr),
 			..offers
 		}
+	}
+
+	/// What the encoders of the live session's GPU can carry.
+	async fn picture_modes(&self) -> PictureModes {
+		self.core
+			.desktop_picture_modes()
+			.await
+			.unwrap_or_else(|| self.picture.clone())
 	}
 
 	pub(crate) async fn requested_surround_params(&self) -> Option<crate::session::stream::audio::SurroundParams> {

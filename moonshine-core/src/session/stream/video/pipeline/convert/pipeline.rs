@@ -73,8 +73,10 @@ pub(super) struct ConvertPipeline {
 
 struct Shader {
 	spirv: &'static [u8],
-	/// Value of specialization constant 0.
-	subsampled: Option<bool>,
+	/// Specialization constant 0; for the buffer shader, which has none, unused.
+	subsampled: bool,
+	/// Specialization constant 1: [`ColorSpace::is_other`](super::ColorSpace::is_other).
+	other_colors: bool,
 	output: vk::DescriptorType,
 	/// One binding for a buffer, two for an image's planes.
 	output_bindings: &'static [u32],
@@ -82,10 +84,11 @@ struct Shader {
 
 impl ConvertPipeline {
 	/// Writes the converted planes into a storage buffer.
-	pub(super) fn to_buffer(context: &VideoContext, blocks: (u32, u32)) -> Result<Self, String> {
+	pub(super) fn to_buffer(context: &VideoContext, other_colors: bool, blocks: (u32, u32)) -> Result<Self, String> {
 		let shader = Shader {
 			spirv: CONVERT_SPIRV,
-			subsampled: None,
+			subsampled: false,
+			other_colors,
 			output: vk::DescriptorType::STORAGE_BUFFER,
 			output_bindings: &[OUTPUT],
 		};
@@ -94,14 +97,20 @@ impl ConvertPipeline {
 
 	/// Writes the planes of a two-plane image through integer `STORAGE` views
 	/// (`R8_UINT`/`R8G8_UINT` or `R16_UINT`/`R16G16_UINT`).
-	pub(super) fn to_image(context: &VideoContext, format: &FormatInfo, blocks: (u32, u32)) -> Result<Self, String> {
+	pub(super) fn to_image(
+		context: &VideoContext,
+		format: &FormatInfo,
+		other_colors: bool,
+		blocks: (u32, u32),
+	) -> Result<Self, String> {
 		let shader = Shader {
 			spirv: if format.luma_bytes == 2 {
 				CONVERT_IMAGE_10_SPIRV
 			} else {
 				CONVERT_IMAGE_8_SPIRV
 			},
-			subsampled: Some(format.subsampled),
+			subsampled: format.subsampled,
+			other_colors,
 			output: vk::DescriptorType::STORAGE_IMAGE,
 			output_bindings: &[OUTPUT, SECOND_PLANE],
 		};
@@ -160,15 +169,16 @@ impl ConvertPipeline {
 			.size(std::mem::size_of::<PushConstants>() as u32)];
 		let code =
 			ash::util::read_spv(&mut std::io::Cursor::new(shader.spirv)).map_err(|e| format!("invalid SPIR-V: {e}"))?;
-		let constant = [vk::SpecializationMapEntry {
-			constant_id: 0,
-			offset: 0,
-			size: std::mem::size_of::<u32>(),
-		}];
-		let constant_value = u32::from(shader.subsampled.unwrap_or_default()).to_ne_bytes();
-		let specialization = vk::SpecializationInfo::default()
-			.map_entries(if shader.subsampled.is_some() { &constant } else { &[] })
-			.data(&constant_value);
+		let constants = [0, 1].map(|id| vk::SpecializationMapEntry {
+			constant_id: id,
+			offset: id * 4,
+			size: 4,
+		});
+		let mut values = [0; 8];
+		values[..4].copy_from_slice(&u32::from(shader.subsampled).to_ne_bytes());
+		values[4..].copy_from_slice(&u32::from(shader.other_colors).to_ne_bytes());
+		// An ID that a shader does not have is ignored.
+		let specialization = vk::SpecializationInfo::default().map_entries(&constants).data(&values);
 
 		// SAFETY: every handle is created on `device` and stored at once, so the
 		// caller destroys it on any later error.

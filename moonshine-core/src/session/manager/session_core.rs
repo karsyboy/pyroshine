@@ -10,6 +10,7 @@ use crate::session::error::SessionManagerError;
 use crate::session::keys::RtspKeyError;
 use crate::session::status::ManagerStatus;
 use crate::session::stream::encryption::EncryptionMode;
+use crate::session::stream::video::PictureModes;
 use crate::session::stream::video::VideoStreamContext;
 use async_shutdown::ShutdownManager;
 use moonshine_management::dto::{ClientPermissions, ClientSettings};
@@ -276,6 +277,7 @@ impl<B: SessionBackend> SessionCore<B> {
 				client_keyboard: false,
 				adaptive_bitrate: false,
 				clipboard: false,
+				picture: Default::default(),
 			};
 		};
 		let game_mode = live.record.context.application.mode.is_game();
@@ -284,9 +286,26 @@ impl<B: SessionBackend> SessionCore<B> {
 			launch_curtain: game_mode && launch_curtain,
 			client_keyboard: false,
 			adaptive_bitrate: false,
+			picture: Default::default(),
 			clipboard: game_mode && clipboard,
 			pause: live.record.application_unit.is_some_and(crate::sandbox::pausable),
 		}
+	}
+
+	/// What the encoders of a live desktop session's GPU can carry; `None` in
+	/// Game Mode and without a session.
+	pub(super) async fn desktop_picture_modes(&self) -> Option<PictureModes> {
+		let mut guard = self.lock().await;
+		let live = guard.live()?;
+		if live.record.context.application.mode.is_game() {
+			return None;
+		}
+		let probed = live.record.desktop_video.as_ref();
+		Some(
+			probed
+				.map(|video| video.encoder_table.picture().clone())
+				.unwrap_or_default(),
+		)
 	}
 
 	/// The global startup advertisement belongs to Game Mode only. A stale

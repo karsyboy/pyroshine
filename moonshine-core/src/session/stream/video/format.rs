@@ -117,6 +117,8 @@ pub enum TransferFunction {
 	#[default]
 	Srgb,
 	Pq,
+	/// ARIB STD-B67, for a client that asks for it instead of PQ.
+	Hlg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -199,6 +201,14 @@ impl NegotiatedVideoFormat {
 		}
 	}
 
+	/// HDR with the HLG transfer, which carries no HDR10 metadata.
+	pub const fn hlg(codec: VideoCodec, chroma: ChromaFormat, range: ColorRange) -> Self {
+		Self {
+			transfer: TransferFunction::Hlg,
+			..Self::hdr10(codec, chroma, range)
+		}
+	}
+
 	pub const fn dynamic_range(self) -> VideoDynamicRange {
 		if self.hdr {
 			VideoDynamicRange::Hdr
@@ -212,13 +222,17 @@ impl NegotiatedVideoFormat {
 		if self.hdr
 			&& (self.bit_depth != BitDepth::Ten
 				|| self.primaries != ColorPrimaries::Bt2020
-				|| self.transfer != TransferFunction::Pq
+				|| self.transfer == TransferFunction::Srgb
 				|| self.matrix != MatrixCoefficients::Bt2020Ncl)
 		{
-			return Err("HDR10 requires 10-bit BT.2020 primaries, PQ transfer, and BT.2020 NCL matrix");
+			return Err("HDR requires 10-bit BT.2020 primaries, PQ or HLG transfer, and BT.2020 NCL matrix");
 		}
-		if !self.hdr && self.transfer == TransferFunction::Pq {
-			return Err("PQ transfer must be marked as HDR");
+		if !self.hdr && self.transfer != TransferFunction::Srgb {
+			return Err("PQ and HLG transfer must be marked as HDR");
+		}
+		// The color fields of PyroWave's sequence header know sRGB and PQ only.
+		if self.codec == VideoCodec::PyroWave && self.transfer == TransferFunction::Hlg {
+			return Err("PyroWave cannot signal HLG");
 		}
 		Ok(())
 	}
@@ -270,6 +284,19 @@ mod tests {
 				);
 			}
 		}
+	}
+
+	#[test]
+	fn hlg_is_hdr_of_the_video_codecs() {
+		let mode = |codec| NegotiatedVideoFormat::hlg(codec, ChromaFormat::Yuv420, ColorRange::Limited);
+		assert_eq!(mode(VideoCodec::Hevc).validate(), Ok(()));
+		assert_eq!(mode(VideoCodec::Av1).validate(), Ok(()));
+		assert!(mode(VideoCodec::PyroWave).validate().is_err());
+		let sdr = NegotiatedVideoFormat {
+			hdr: false,
+			..mode(VideoCodec::Hevc)
+		};
+		assert!(sdr.validate().is_err());
 	}
 
 	#[test]

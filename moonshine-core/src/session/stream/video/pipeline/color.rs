@@ -28,6 +28,7 @@ pub(super) fn color_description_for(format: NegotiatedVideoFormat) -> Result<Col
 	let description = match (format.primaries, format.transfer) {
 		(ColorPrimaries::Bt709, TransferFunction::Srgb) => ColorDescription::srgb(),
 		(ColorPrimaries::Bt2020, TransferFunction::Pq) => ColorDescription::bt2020_pq(),
+		(ColorPrimaries::Bt2020, TransferFunction::Hlg) => ColorDescription::bt2020_hlg(),
 		_ => return Err(format!("Unsupported color description: {format:?}")),
 	};
 	Ok(signaled(description, format))

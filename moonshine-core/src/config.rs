@@ -16,6 +16,7 @@ pub use crate::session::frame_limit::FrameLimitConfig;
 use crate::session::stream::StreamConfig;
 pub use crate::session::stream::control::input::gamepad::GamepadConfig;
 use crate::session::stream::video::EncoderTable;
+use crate::session::stream::video::picture_protocol::PictureOffers;
 use crate::webserver::WebserverConfig;
 
 /// The configuration file: user-editable settings, not yet checked (see
@@ -350,6 +351,11 @@ impl RuntimeConfig {
 	/// left it enabled.
 	pub fn hdr_advertised(&self) -> bool {
 		self.host.hdr && self.settings.compositor.hdr
+	}
+
+	/// Kinds of pictures beyond the stock ones that Game Mode streams offer.
+	pub(crate) fn picture_offers(&self) -> PictureOffers {
+		PictureOffers::new(self.host.encoder_table.picture(), self.hdr_advertised())
 	}
 }
 

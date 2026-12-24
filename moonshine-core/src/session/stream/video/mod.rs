@@ -15,6 +15,7 @@ mod context;
 mod diagnostics;
 mod format;
 mod handle;
+pub(crate) mod picture_protocol;
 mod pipeline;
 pub(crate) mod pipeline_rates;
 pub(crate) mod pyrowave;
@@ -35,7 +36,8 @@ pub use self::format::{
 };
 pub(crate) use self::handle::VideoStreamHandle;
 pub(crate) use self::pipeline::KcmpProbe;
-pub use self::pipeline::{ConversionQueueMode, EncoderBackend, EncoderPreference, EncoderTable};
+pub(crate) use self::pipeline::backend::PROBE_EXTENT;
+pub use self::pipeline::{ConversionQueueMode, EncoderBackend, EncoderPreference, EncoderTable, PictureModes};
 pub(crate) use self::pipeline::{convert, dmabuf, encode_caps, nvenc, vaapi};
 pub use self::pyrowave::PyroWaveQueueMode;
 pub(crate) use self::stats::ClientTelemetry;

@@ -13,6 +13,7 @@ use crate::session::stream::encryption::EncryptionMode;
 use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::VideoStreamContext;
+use crate::session::stream::video::picture_protocol::HDR_FORMAT_ATTRIBUTE;
 use crate::session::stream::video::pyrowave_protocol::{
 	BITSTREAM_ID, CLIENT_WIRELESS_ATTRIBUTE, LINK_MBPS_ATTRIBUTE, PyroWaveDialect, record_client_follows_hdr_mode,
 };
@@ -291,6 +292,8 @@ impl RtspServer {
 			.await
 			.ok_or_else(Refusal::malformed)?;
 		let format = Self::supported_format(supported_codecs, codec, axes, requested_range(sdp))?;
+		let picture = self.session_manager.offers().await.picture;
+		let format = picture.with_hdr_format(format, get_optional_sdp_attribute(sdp, HDR_FORMAT_ATTRIBUTE));
 
 		tracing::info!(
 			codec = %format.codec,

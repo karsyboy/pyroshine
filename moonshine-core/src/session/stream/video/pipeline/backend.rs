@@ -18,6 +18,7 @@ use std::task::{Context, Poll};
 use pixelforge::{ColorDescription, Frame, InputSlot, PixelForgeError, Source, StreamColor};
 
 use super::convert::{ConvertFormat, Target};
+use super::picture::PictureModes;
 use crate::session::stream::video::{BitDepth, ChromaFormat, VideoCodec};
 
 /// Which encoder implementations may encode conventional profiles.
@@ -99,6 +100,8 @@ impl EncoderBackend {
 pub struct EncoderTable {
 	profiles: Vec<(u32, EncoderBackend)>,
 	identity: Option<([u8; 16], EncoderPreference)>,
+	/// What these encoders can carry beyond the stock formats.
+	picture: PictureModes,
 }
 
 impl EncoderTable {
@@ -120,6 +123,14 @@ impl EncoderTable {
 
 	pub(crate) fn bind(&mut self, uuid: [u8; 16], preference: EncoderPreference) {
 		self.identity = Some((uuid, preference));
+	}
+
+	pub fn picture(&self) -> &PictureModes {
+		&self.picture
+	}
+
+	pub(crate) fn set_picture(&mut self, picture: PictureModes) {
+		self.picture = picture;
 	}
 
 	/// A completed probe is authoritative, including profiles it withdrew.
@@ -145,7 +156,7 @@ impl EncoderTable {
 	}
 }
 
-/// Frame extent of a native backend's startup probe: a small stream size
+/// Frame extent of the startup probes that encode a frame: a small stream size
 /// above every encoder's minimum (AMD VCN 5 encodes HEVC from 384 columns).
 pub(crate) const PROBE_EXTENT: (u32, u32) = (1280, 720);
 

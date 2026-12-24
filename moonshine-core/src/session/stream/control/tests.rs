@@ -55,6 +55,7 @@ fn every_advertised_control_message_is_handled() {
 		client_keyboard: true,
 		clipboard: true,
 		adaptive_bitrate: true,
+		picture: Default::default(),
 	};
 	let advertised = crate::extensions::control_messages(everything);
 	assert!(!advertised.is_empty());

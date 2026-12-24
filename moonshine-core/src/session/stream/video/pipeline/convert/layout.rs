@@ -132,6 +132,30 @@ pub(crate) enum ColorSpace {
 	/// BT.709/BT.601 video-transfer input (BT.709 primaries), decoded per
 	/// BT.1886 (gamma 2.4) and re-encoded with the sRGB transfer.
 	Bt1886ToSrgb,
+	/// PQ input (HDR10) to HLG, for a client that asked for HLG. Late layers are
+	/// still blended in PQ, before the conversion.
+	Bt2020PqToHlg,
+	/// scRGB input to BT.2020 + HLG.
+	Bt709LinearToHlg,
+	/// sRGB input to BT.2020 + HLG.
+	#[cfg_attr(
+		not(test),
+		expect(
+			dead_code,
+			reason = "shader mode verified by the reference tests; SDR frames of an HLG stream stay SDR"
+		)
+	)]
+	SrgbToHlg,
+}
+
+impl ColorSpace {
+	/// What an HLG stream converts its HDR frames with.
+	pub(crate) const TO_HLG: &'static [Self] = &[Self::Bt2020PqToHlg, Self::Bt709LinearToHlg];
+
+	/// Whether only a pipeline with `OTHER_COLORS` has the conversion.
+	pub(super) fn is_other(self) -> bool {
+		color_space_code(self) >= color_space_code(Self::Bt2020PqToHlg)
+	}
 }
 
 pub(super) fn color_space_code(color_space: ColorSpace) -> u32 {
@@ -142,6 +166,9 @@ pub(super) fn color_space_code(color_space: ColorSpace) -> u32 {
 		ColorSpace::Bt709LinearToBt2020Pq => 3,
 		ColorSpace::Gamma22ToSrgb => 4,
 		ColorSpace::Bt1886ToSrgb => 5,
+		ColorSpace::Bt2020PqToHlg => 6,
+		ColorSpace::Bt709LinearToHlg => 7,
+		ColorSpace::SrgbToHlg => 8,
 	}
 }
 

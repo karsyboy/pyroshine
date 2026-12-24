@@ -345,3 +345,8 @@ env = { MOONSHINE_TEST_GPU = "1" }
 name = "session::stream::video::pipeline::convert::tests::nvenc_loss_recovery_decodes_on_gpu"
 requires = ["render-node", "nvenc", "ffmpeg"]
 env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::stream_tests::hlg_streams_decode_on_gpu"
+requires = ["render-node", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }

@@ -1063,6 +1063,7 @@ async fn describe_offers_what_needs_our_compositor_in_game_mode_only() {
 			client_keyboard: false,
 			clipboard: false,
 			adaptive_bitrate: false,
+			picture: Default::default(),
 		};
 		server
 			.description_for_codecs(peer, server.supported_codecs, None, offers)

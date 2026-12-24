@@ -48,7 +48,9 @@ use crate::session::stream::video::rate::{PendingRate, RateState};
 use crate::session::stream::video::transport::fec::EncoderBudget;
 use crate::session::stream::video::transport::packetizer::Packetizer;
 use crate::session::stream::video::transport::shard_batch::FrameCredits;
-use crate::session::stream::video::{ClientTelemetry, ColorRange, VideoStreamConfig, VideoStreamContext};
+use crate::session::stream::video::{
+	ClientTelemetry, ColorRange, TransferFunction, VideoStreamConfig, VideoStreamContext,
+};
 
 mod consumer;
 mod latency;
@@ -583,7 +585,7 @@ impl<'a> ConventionalEpoch<'a> {
 					outstanding: 0,
 					submit: submitted_at.duration_since(now),
 					submitted_at,
-					inject_hdr: self.signals_hdr(),
+					inject_hdr: self.signals_hdr10(),
 					recovers_invalidation: false,
 					hdr_metadata: self.hdr_state.metadata,
 					buffer_index: usize::MAX,
@@ -635,6 +637,11 @@ impl<'a> ConventionalEpoch<'a> {
 
 	fn signals_hdr(&self) -> bool {
 		self.signaled.is_some_and(|description| description.is_hdr())
+	}
+
+	/// Whether key frames carry HDR10 metadata. HLG has none.
+	fn signals_hdr10(&self) -> bool {
+		self.signals_hdr() && self.ctx.format.transfer == TransferFunction::Pq
 	}
 
 	/// Drop `frame` for `failure`, releasing its source if no GPU work can
@@ -737,7 +744,7 @@ impl<'a> ConventionalEpoch<'a> {
 					outstanding: 0,
 					submit,
 					submitted_at,
-					inject_hdr: self.signals_hdr(),
+					inject_hdr: self.signals_hdr10(),
 					recovers_invalidation: false,
 					hdr_metadata,
 					buffer_index: frame.buffer_index,
@@ -907,7 +914,8 @@ impl<'a> ConventionalEpoch<'a> {
 	/// white in nits.
 	///
 	/// In HDR mode the encoder's signalling also follows the frame: SDR frames
-	/// are encoded as sRGB and HDR frames as BT.2020+PQ. Gamma 2.2 frames are
+	/// are encoded as sRGB and HDR frames as BT.2020+PQ, or +HLG for a client that
+	/// asked for it. Gamma 2.2 frames are
 	/// re-encoded as the sRGB the stream signals, in SDR and HDR sessions alike.
 	fn follow_color(&mut self, frame: &ExportedFrame) -> Result<(ColorSpace, f32), LoopError> {
 		if !self.ctx.format.hdr {
@@ -920,6 +928,7 @@ impl<'a> ConventionalEpoch<'a> {
 			};
 			return Ok((space, BT2408_SDR_REFERENCE_NITS));
 		}
+		let hlg = self.ctx.format.transfer == TransferFunction::Hlg;
 		// The reference white only matters for the scRGB path: per IEC 61966-2-2,
 		// scRGB 1.0 == 80 cd/m². The other paths ignore it.
 		let (space, description, white_nits) = match frame.color_space {
@@ -934,10 +943,20 @@ impl<'a> ConventionalEpoch<'a> {
 				ColorDescription::srgb(),
 				BT2408_SDR_REFERENCE_NITS,
 			),
+			FrameColorSpace::Bt2020Pq if hlg => (
+				ColorSpace::Bt2020PqToHlg,
+				ColorDescription::bt2020_hlg(),
+				BT2408_SDR_REFERENCE_NITS,
+			),
 			FrameColorSpace::Bt2020Pq => (
 				ColorSpace::Bt2020,
 				ColorDescription::bt2020_pq(),
 				BT2408_SDR_REFERENCE_NITS,
+			),
+			FrameColorSpace::ScrgbLinear if hlg => (
+				ColorSpace::Bt709LinearToHlg,
+				ColorDescription::bt2020_hlg(),
+				SCRGB_REFERENCE_WHITE_NITS,
 			),
 			FrameColorSpace::ScrgbLinear => (
 				ColorSpace::Bt709LinearToBt2020Pq,
@@ -974,9 +993,12 @@ impl<'a> ConventionalEpoch<'a> {
 			return (self.hdr_state.metadata, false);
 		}
 		let mut key_frame = false;
+		let hdr10 = self.ctx.format.transfer == TransferFunction::Pq;
 		let state = HdrModeState {
 			enabled: self.signals_hdr(),
-			metadata: frame.hdr_metadata,
+			// HLG is made for the display that HDR10's fallback describes, whatever
+			// the content was mastered on.
+			metadata: frame.hdr_metadata.filter(|_| hdr10),
 		};
 		// Metadata-only changes keep the PQ color description, so nothing else
 		// makes the next frame a key frame carrying it.
@@ -998,7 +1020,9 @@ impl<'a> ConventionalEpoch<'a> {
 					mastering_peak_nits = ?m.mastering.map(|d| d.max_luminance / 10_000),
 					"Content switched to HDR (BT.2020/PQ)"
 				),
-				(true, None) => tracing::info!("Content switched to HDR (BT.2020/PQ)"),
+				(true, None) => {
+					tracing::info!("Content switched to HDR (BT.2020/{})", if hdr10 { "PQ" } else { "HLG" })
+				},
 				(false, _) => tracing::info!("Content switched to SDR (sRGB)"),
 			}
 			self.hdr_state = state.clone();

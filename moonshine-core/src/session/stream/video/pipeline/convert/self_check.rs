@@ -66,10 +66,29 @@ pub(crate) fn self_check(
 	mode: ConversionQueueMode,
 	format: ConvertFormat,
 ) -> Result<(), SelfCheckFailure> {
-	self_check_inner(context, mode, format).map_err(|detail| SelfCheckFailure { format, detail })
+	self_check_colors(context, mode, format, &[ColorSpace::Bt709])
 }
 
-fn self_check_inner(context: &VideoContext, mode: ConversionQueueMode, format: ConvertFormat) -> Result<(), String> {
+/// [`self_check`] with other color conversions, for the streams that need them.
+/// The pattern is read as whatever each of them converts from.
+pub(crate) fn self_check_colors(
+	context: &VideoContext,
+	mode: ConversionQueueMode,
+	format: ConvertFormat,
+	spaces: &[ColorSpace],
+) -> Result<(), SelfCheckFailure> {
+	if spaces.is_empty() {
+		return Ok(());
+	}
+	self_check_inner(context, mode, format, spaces).map_err(|detail| SelfCheckFailure { format, detail })
+}
+
+fn self_check_inner(
+	context: &VideoContext,
+	mode: ConversionQueueMode,
+	format: ConvertFormat,
+	spaces: &[ColorSpace],
+) -> Result<(), String> {
 	let frame = SELF_CHECK_FRAME;
 	let subsampled = format.subsampled();
 	let extent = if subsampled {
@@ -87,6 +106,7 @@ fn self_check_inner(context: &VideoContext, mode: ConversionQueueMode, format: C
 			row_alignment: 4,
 			color_space: ColorSpace::Bt709,
 			full_range: false,
+			conversions: spaces,
 		},
 		true,
 	)?;
@@ -105,7 +125,17 @@ fn self_check_inner(context: &VideoContext, mode: ConversionQueueMode, format: C
 	} else {
 		&[ChromaSiting::Center]
 	};
-	for &siting in sitings {
+	for (&space, &siting) in spaces
+		.iter()
+		.flat_map(|space| sitings.iter().map(move |siting| (space, siting)))
+	{
+		let color = reference::Color {
+			space,
+			full_range: false,
+			sdr_white_nits: 203.0,
+			siting,
+		};
+		converter.set_color(space, color.full_range, color.sdr_white_nits);
 		converter.set_chroma_siting(siting);
 		converter
 			.convert_to_host(
@@ -120,21 +150,9 @@ fn self_check_inner(context: &VideoContext, mode: ConversionQueueMode, format: C
 			)
 			.map_err(|e| format!("conversion failed: {e}"))?;
 		let actual = converter.layout().read_planes(converter.readback())?;
-		let expected = reference::convert(
-			format,
-			reference::Color {
-				space: ColorSpace::Bt709,
-				full_range: false,
-				sdr_white_nits: 203.0,
-				siting,
-			},
-			frame,
-			extent,
-			&rgb,
-			&|_| true,
-		);
+		let expected = reference::convert(format, color, frame, extent, &rgb, &|_| true);
 		reference::compare(&expected, &actual, 1, &|_| true)
-			.map_err(|detail| format!("{siting:?} chroma: {detail}"))?;
+			.map_err(|detail| format!("{space:?}, {siting:?} chroma: {detail}"))?;
 	}
 	Ok(())
 }

@@ -226,10 +226,16 @@ fn session_details(
 				codec_label: format.codec.to_string(),
 				chroma: format.chroma.to_string(),
 				bit_depth: format.bit_depth.bits(),
-				dynamic_range: if format.hdr { "HDR10" } else { "SDR" }.into(),
+				dynamic_range: match format.transfer {
+					TransferFunction::Srgb => "SDR",
+					TransferFunction::Pq => "HDR10",
+					TransferFunction::Hlg => "HLG",
+				}
+				.into(),
 				transfer: match format.transfer {
 					TransferFunction::Srgb => "sRGB",
 					TransferFunction::Pq => "PQ",
+					TransferFunction::Hlg => "HLG",
 				}
 				.into(),
 				primaries: match format.primaries {

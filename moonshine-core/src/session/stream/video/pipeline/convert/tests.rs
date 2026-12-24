@@ -318,6 +318,26 @@ fn reference_matches_published_code_values() {
 	let [y, cb, cr] = code([1.0; 3], pq, 10);
 	assert!((570..=580).contains(&y), "PQ reference white {y}");
 	assert_eq!((cb, cr), (512, 512));
+	// Rec. BT.2408: HDR reference white is 75% HLG on the 1000 nit display, whose
+	// peak is 100%. Brighter light clips.
+	let signal = |rgb, space, sdr_white_nits| {
+		reference::ycbcr(
+			rgb,
+			Color {
+				space,
+				sdr_white_nits,
+				..BT709_LIMITED
+			},
+		)[0]
+	};
+	let near = |value: f64, wanted: f64| (value - wanted).abs() < 0.002;
+	assert!(near(signal([1.0; 3], ColorSpace::SrgbToHlg, 203.0), 0.75));
+	assert!(near(signal([12.5; 3], ColorSpace::Bt709LinearToHlg, 80.0), 1.0));
+	// PQ: 0, 203, 1000 and 10,000 nits.
+	for (pq, hlg) in [(0.0, 0.0), (0.5807, 0.75), (0.7518, 1.0), (1.0, 1.0)] {
+		let y = signal([pq; 3], ColorSpace::Bt2020PqToHlg, 203.0);
+		assert!(near(y, hlg), "PQ {pq} is HLG {y}, not {hlg}");
+	}
 }
 
 /// Over a PQ source an sRGB cursor lands where GLES composition puts it:
@@ -627,7 +647,7 @@ fn converter_timing_on_gpu() {
 	gpu::timing();
 }
 
-mod gpu {
+pub(in crate::session::stream::video::pipeline) mod gpu {
 	use crate::session::capture::frame::OverlayFormat;
 	use pixelforge::{
 		BitDepth as EncodeBitDepth, ChromaFormat as PixelFormat, EncodeConfig, Encoder, RateControl, StreamColor,
@@ -640,7 +660,7 @@ mod gpu {
 	use crate::session::stream::video::pipeline::encode_caps::check_frame;
 	use pixelforge::EncoderCapabilities;
 
-	pub(super) fn require() {
+	pub(in crate::session::stream::video::pipeline) fn require() {
 		assert!(
 			std::env::var_os("MOONSHINE_TEST_GPU").is_some(),
 			"set MOONSHINE_TEST_GPU=1"
@@ -737,6 +757,7 @@ mod gpu {
 						row_alignment,
 						color_space: ColorSpace::Bt709,
 						full_range: true,
+						conversions: &[],
 					},
 				)
 				.unwrap();
@@ -823,7 +844,7 @@ mod gpu {
 	}
 
 	/// Use the opened capture GPU, exactly as production setup does.
-	fn context() -> VideoContext {
+	pub(in crate::session::stream::video::pipeline) fn context() -> VideoContext {
 		let path = std::env::var("MOONSHINE_TEST_RENDER_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
 		let file = std::fs::File::open(path).expect("open capture render node");
 		crate::gpu::capture_context(&file).expect("a verified capture/encode GPU")
@@ -1036,7 +1057,7 @@ mod gpu {
 		DmaBufImport::for_test(context.clone(), image, memory, w, h)
 	}
 
-	fn half_to_f32(bits: u16) -> f32 {
+	pub(in crate::session::stream::video::pipeline) fn half_to_f32(bits: u16) -> f32 {
 		let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
 		let exponent = i32::from((bits >> 10) & 0x1f);
 		let mantissa = f32::from(bits & 0x3ff);
@@ -1047,7 +1068,7 @@ mod gpu {
 		}
 	}
 
-	fn f32_to_half(v: f32) -> u16 {
+	pub(in crate::session::stream::video::pipeline) fn f32_to_half(v: f32) -> u16 {
 		// Exact for the fixture's values (multiples of 1/1024 below 4).
 		let bits = v.to_bits();
 		let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
@@ -1232,6 +1253,7 @@ mod gpu {
 				row_alignment: 4,
 				color_space: case.color.space,
 				full_range: case.color.full_range,
+				conversions: &[],
 			},
 			true,
 		)?;
@@ -1310,6 +1332,7 @@ mod gpu {
 					row_alignment: 4,
 					color_space: ColorSpace::Bt709,
 					full_range: false,
+					conversions: &[],
 				},
 				false,
 			);
@@ -1335,6 +1358,7 @@ mod gpu {
 					row_alignment: 4,
 					color_space: ColorSpace::Bt709,
 					full_range: false,
+					conversions: &[],
 				},
 			) {
 				failures.push(format!("{format:?} self-check: {e}"));
@@ -1408,6 +1432,9 @@ mod gpu {
 					ColorSpace::Bt709LinearToBt2020Pq,
 					ColorSpace::Gamma22ToSrgb,
 					ColorSpace::Bt1886ToSrgb,
+					ColorSpace::Bt2020PqToHlg,
+					ColorSpace::Bt709LinearToHlg,
+					ColorSpace::SrgbToHlg,
 				] {
 					for full_range in [false, true] {
 						for siting in [ChromaSiting::Center, ChromaSiting::Left] {
@@ -1421,7 +1448,10 @@ mod gpu {
 								color: Color {
 									space,
 									full_range,
-									sdr_white_nits: if space == ColorSpace::Bt709LinearToBt2020Pq {
+									sdr_white_nits: if matches!(
+										space,
+										ColorSpace::Bt709LinearToBt2020Pq | ColorSpace::Bt709LinearToHlg
+									) {
 										80.0
 									} else {
 										203.0
@@ -1504,6 +1534,7 @@ mod gpu {
 							row_alignment: 4,
 							color_space: BT709_LIMITED.space,
 							full_range: BT709_LIMITED.full_range,
+							conversions: &[],
 						},
 						true,
 					)?;
@@ -1628,8 +1659,12 @@ mod gpu {
 			full_range: true,
 			..BT709_LIMITED
 		};
+		let hlg = Color {
+			space: ColorSpace::Bt2020PqToHlg,
+			..pq
+		};
 		for format in FORMATS {
-			for (color, label) in [(BT709_LIMITED, "SDR"), (pq, "PQ")] {
+			for (color, label) in [(BT709_LIMITED, "SDR"), (pq, "PQ"), (hlg, "PQ for HLG")] {
 				let case = Case {
 					format,
 					frame,
@@ -1798,15 +1833,21 @@ mod gpu {
 	fn copy_into_planar_images(context: &VideoContext, rng: &mut Rng, failures: &mut Vec<String>) {
 		for with_storage in [false, true] {
 			let mode = if with_storage { "direct-storage" } else { "copied" };
-			// `true`: a cursor over a PQ source, the HDR game case.
+			// With a color space: a cursor over a PQ source, the HDR game case.
 			for (format, frame, image_extent, pq_cursor) in [
-				(ConvertFormat::Nv12, (1366, 768), (1376, 768), false),
-				(ConvertFormat::Nv12, (1920, 1080), (1920, 1088), false),
-				(ConvertFormat::P010, (1365, 767), (1408, 768), false),
-				(ConvertFormat::P010, (1365, 767), (1408, 768), true),
-				(ConvertFormat::P010, (3, 5), (64, 64), false),
-				(ConvertFormat::Yuv444, (1365, 767), (1376, 768), false),
-				(ConvertFormat::Yuv444P10, (5, 7), (16, 16), false),
+				(ConvertFormat::Nv12, (1366, 768), (1376, 768), None),
+				(ConvertFormat::Nv12, (1920, 1080), (1920, 1088), None),
+				(ConvertFormat::P010, (1365, 767), (1408, 768), None),
+				(ConvertFormat::P010, (1365, 767), (1408, 768), Some(ColorSpace::Bt2020)),
+				(
+					ConvertFormat::P010,
+					(1365, 767),
+					(1408, 768),
+					Some(ColorSpace::Bt2020PqToHlg),
+				),
+				(ConvertFormat::P010, (3, 5), (64, 64), None),
+				(ConvertFormat::Yuv444, (1365, 767), (1376, 768), None),
+				(ConvertFormat::Yuv444P10, (5, 7), (16, 16), None),
 			] {
 				let label = format!(
 					"{format:?} {}x{} {mode} into {}x{}{}",
@@ -1814,7 +1855,10 @@ mod gpu {
 					frame.1,
 					image_extent.0,
 					image_extent.1,
-					if pq_cursor { " with a cursor over PQ" } else { "" }
+					match pq_cursor {
+						Some(space) => format!(" with a cursor over PQ, {space:?}"),
+						None => String::new(),
+					}
 				);
 				let Some(target) = planar_image(context, image_extent, vulkan_format(format), with_storage) else {
 					eprintln!("{label}: skipped, {:?} images unsupported", vulkan_format(format));
@@ -1861,9 +1905,9 @@ mod gpu {
 				});
 				free_buffer(context, sentinel);
 
-				let color = if pq_cursor {
+				let color = if let Some(space) = pq_cursor {
 					Color {
-						space: ColorSpace::Bt2020,
+						space,
 						full_range: true,
 						..BT709_LIMITED
 					}
@@ -1880,6 +1924,7 @@ mod gpu {
 						row_alignment: 4,
 						color_space: color.space,
 						full_range: color.full_range,
+						conversions: &[],
 					},
 				)
 				.unwrap();
@@ -1900,7 +1945,7 @@ mod gpu {
 					format: OverlayFormat::Rgba8,
 					pixels: cursor.clone().into_boxed_slice(),
 				};
-				let layers: Layers<'_> = if pq_cursor {
+				let layers: Layers<'_> = if pq_cursor.is_some() {
 					[
 						None,
 						Some(Layer {
@@ -1915,7 +1960,7 @@ mod gpu {
 				} else {
 					[None, None]
 				};
-				let reference_layers: Vec<TestLayer> = if pq_cursor {
+				let reference_layers: Vec<TestLayer> = if pq_cursor.is_some() {
 					vec![TestLayer {
 						x: cx,
 						y: cy,
@@ -2056,17 +2101,17 @@ mod gpu {
 
 	/// One conventional encoder configuration.
 	#[derive(Clone, Copy, Debug)]
-	struct CodecCase {
-		codec: Codec,
-		depth: EncodeBitDepth,
-		pixel_format: PixelFormat,
+	pub(in crate::session::stream::video::pipeline) struct CodecCase {
+		pub codec: Codec,
+		pub depth: EncodeBitDepth,
+		pub pixel_format: PixelFormat,
 		output: ConvertFormat,
-		demuxer: &'static str,
+		pub demuxer: &'static str,
 		/// ffmpeg raw pixel format of the decoded planes.
 		pix_fmt: &'static str,
 	}
 
-	const CODEC_CASES: [CodecCase; 9] = [
+	pub(in crate::session::stream::video::pipeline) const CODEC_CASES: [CodecCase; 9] = [
 		CodecCase {
 			codec: Codec::H264,
 			depth: EncodeBitDepth::Eight,
@@ -2217,10 +2262,13 @@ mod gpu {
 	}
 
 	/// Planar Y, Cb and Cr samples of one decoded frame.
-	type DecodedFrame = [Vec<u16>; 3];
+	pub(in crate::session::stream::video::pipeline) type DecodedFrame = [Vec<u16>; 3];
 
 	/// Decode a raw elementary stream; returns (width, height, frames).
-	fn decode(stream: &[u8], case: CodecCase) -> Result<(u32, u32, Vec<DecodedFrame>), String> {
+	pub(in crate::session::stream::video::pipeline) fn decode(
+		stream: &[u8],
+		case: CodecCase,
+	) -> Result<(u32, u32, Vec<DecodedFrame>), String> {
 		// Unique per call: tests run in parallel within one process.
 		static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 		let path = std::env::temp_dir().join(format!(
@@ -2244,6 +2292,9 @@ mod gpu {
 		let output = std::process::Command::new("ffmpeg")
 			.args(["-hide_banner", "-loglevel", "error", "-f", case.demuxer, "-i"])
 			.arg(&path)
+			// Every frame alike, or ffmpeg converts those whose colors are signaled
+			// differently from the first one's.
+			.args(["-vf", "setparams=colorspace=bt709"])
 			.args([
 				"-fps_mode",
 				"passthrough",
@@ -2293,7 +2344,7 @@ mod gpu {
 
 	/// Smooth, encodable picture with strong colors: gradients plus color
 	/// bars whose edges fall on odd columns.
-	fn smooth(frame: (u32, u32)) -> impl Fn(u32, u32) -> [f32; 3] {
+	pub(in crate::session::stream::video::pipeline) fn smooth(frame: (u32, u32)) -> impl Fn(u32, u32) -> [f32; 3] {
 		move |x, y| {
 			let (u, v) = (x as f32 / frame.0 as f32, y as f32 / frame.1 as f32);
 			match (x * 7 / frame.0.max(1)) % 4 {
@@ -2407,6 +2458,7 @@ mod gpu {
 						row_alignment: 4,
 						color_space: ColorSpace::Bt709,
 						full_range: color.full_range,
+						conversions: &[],
 					},
 				)
 				.unwrap();
@@ -2644,6 +2696,7 @@ mod gpu {
 						row_alignment: alignment,
 						color_space: ColorSpace::Bt709,
 						full_range: color.full_range,
+						conversions: &[],
 					},
 				)
 				.unwrap();
@@ -2783,7 +2836,7 @@ mod gpu {
 
 	/// Compare decoded frames with the reference planes: lossy coding error
 	/// only (see the thresholds below), per plane and frame.
-	fn compare_decoded(
+	pub(in crate::session::stream::video::pipeline) fn compare_decoded(
 		label: &str,
 		expected: &Planes,
 		frames: &[DecodedFrame],
@@ -2972,6 +3025,7 @@ mod gpu {
 					row_alignment: 4,
 					color_space: ColorSpace::Bt709,
 					full_range: true,
+					conversions: &[],
 				},
 			)
 			.unwrap();
@@ -3078,6 +3132,7 @@ mod gpu {
 							row_alignment: 4,
 							color_space: ColorSpace::Bt709,
 							full_range: false,
+							conversions: &[],
 						},
 					)
 					.unwrap();

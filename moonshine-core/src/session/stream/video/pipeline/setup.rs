@@ -4,7 +4,7 @@ use super::backend::ConventionalEncoder;
 use super::backend::EncoderBackend;
 use super::convert::{ColorSpace, ConvertFormat, InputConverter};
 use crate::session::stream::video::convert::ConverterConfig;
-use crate::session::stream::video::{BitDepth, ChromaFormat, ColorRange, VideoCodec};
+use crate::session::stream::video::{BitDepth, ChromaFormat, ColorRange, TransferFunction, VideoCodec};
 use pixelforge::{Codec, ColorDescription, EncodeConfig, Encoder, EncoderTuningMode, RateControl, Source, StreamColor};
 
 use super::color::{chroma_siting_for, color_description_for};
@@ -51,12 +51,16 @@ impl VideoPipelineInner {
 				extent: setup.extent,
 				format: setup.convert,
 				row_alignment: setup.row_alignment,
-				color_space: if ctx.format.hdr {
-					ColorSpace::Bt2020
-				} else {
-					ColorSpace::Bt709
+				color_space: match ctx.format.transfer {
+					TransferFunction::Srgb => ColorSpace::Bt709,
+					TransferFunction::Pq => ColorSpace::Bt2020,
+					TransferFunction::Hlg => ColorSpace::Bt2020PqToHlg,
 				},
 				full_range: ctx.format.range == ColorRange::Full,
+				conversions: match ctx.format.transfer {
+					TransferFunction::Hlg => ColorSpace::TO_HLG,
+					TransferFunction::Srgb | TransferFunction::Pq => &[],
+				},
 			},
 		)
 		.map(|mut converter| {

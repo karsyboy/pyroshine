@@ -252,6 +252,22 @@ launch. PyroWave has no 10-bit SDR format, so its `dynamicRangeMode=1` stays
 HDR10. A codec the GPU cannot encode in 10-bit SDR is refused, as any
 unverified profile is.
 
+### HLG
+
+`HdrFormats` in `/serverinfo` and `a=x-rl-video.hdrFormats` in DESCRIBE list the HDR
+formats as bits: `1` PQ, which is HDR10, and `2` HLG. Both are sent only when there is
+more than PQ, and only for Game Mode with HDR on. A client adds
+`x-rl-video[0].hdrFormat:2` to an ANNOUNCE with `dynamicRangeMode=1` to get HLG; without
+it, or with `1`, the stream is HDR10. A value that is not offered streams HDR10 too.
+
+HDR pictures are then converted for BT.2100's nominal display of 1000 nits with a system
+gamma of 1.2; brighter light clips. The SDR reference white is 75% of the signal. The
+stream says BT.2020 and ARIB STD-B67 and carries no HDR10 metadata. SDR pictures stay SDR
+with HDR mode off, as in an HDR10 stream.
+
+PyroWave has no HLG: its scaler and sequence header know sRGB and PQ only, so the flag for
+it (`0x80`) is never set.
+
 ## Audio quality
 
 The stream layout and the bitrate are negotiated separately, independent of the
@@ -359,6 +375,7 @@ them as follows:
 | `a=x-rl-control:0x554b` in DESCRIBE (an application that can be paused), `<QuickSuspendVersion>1` in `/serverinfo` | Nightjar offers to [pause the game](#pausing-the-game) |
 | `<LaunchCurtainVersion>1` in `/serverinfo`, `a=x-rl-control:0x5548` in the DESCRIBE of a launch or resume that sent `rlLaunchCurtain=1` (both only with `[stream].launch_curtain`) | Nightjar [covers the stream](#launch-curtain) until the game's window is in front |
 | `<KeyboardLayoutVersion>1` in `/serverinfo`, `a=x-rl-control:0x553e` in DESCRIBE (Game Mode; both only with `[compositor.keyboard].layout = "client"`) | Nightjar tells the [layout of its keyboard](#keyboard-layout) |
+| `<HdrFormats>` in `/serverinfo`, `a=x-rl-video.hdrFormats` in DESCRIBE | Nightjar picks an [HDR format](#hlg) for its display |
 | `<PenBarrelRollVersion>1` in `/serverinfo`, `a=x-ss-general.penBarrelRoll:1` in DESCRIBE (Game Mode) | Pen packets may carry the pen's rotation about its own axis (input packet `0x5500000B`) |
 | `<HostPlatform>linux` in `/serverinfo` | Nightjar names keys as Linux does and offers its Linux shortcuts |
 | `<ControllerPreparation>1` in `/serverinfo` | Nightjar lists its controllers in a launch (`rlControllers`), whose pads are [made before the application starts](#controllers-at-the-launch) |
@@ -700,6 +717,9 @@ cargo test -p moonshine-core --lib -- app_scanner::catalog webserver steam_insta
   `rtsp::tests::profile_axes_follow_dynamic_range_and_chroma` and
   `session::manager::lifecycle_tests::requested_hdr_mode_follows_the_launch_then_each_resume`:
   10-bit SDR from an explicit `hdrMode=0`.
+- `session::stream::video::picture_protocol::tests`: what is offered and which HDR
+  format a request gets. `pipeline::stream_tests::hlg_streams_decode_on_gpu` decodes the
+  streams of every encoder on the GPU.
 - `webserver::security_tests::live_bitrate_requires_a_paired_caller_and_its_own_stream`
   (paired HTTPS only, value domain, no stream, foreign peer) and
   `session::stream::video::rate::tests` (coalescing, generation scoping,

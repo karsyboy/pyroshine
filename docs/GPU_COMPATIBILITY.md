@@ -87,6 +87,11 @@ a library or extension name:
 - Every probed profile keeps its result: the health check lists the profiles
   not offered with their reasons, and `moonshine-bench --capabilities` reports
   the driver, Vulkan Video encode support and each profile's reason.
+- What the encoders can carry beyond these profiles (`PictureModes`) is probed after them.
+  HLG needs a 10-bit profile, the converter's self-check of the conversion to HLG, and, for
+  Vulkan Video, a key frame that says HLG: the encoder library and the driver write those
+  headers. A failure withdraws HLG for every codec, as a client asks for it before it knows
+  which encoder it gets.
 - A stream's encoder bitrate is the negotiated bitrate limited to the
   profile's maximum (`maxBitrate`; 120 Mbps for H.264/HEVC on an RTX 3080),
   logged when it applies; Pixelforge rejects a rate-control mode or bitrate
