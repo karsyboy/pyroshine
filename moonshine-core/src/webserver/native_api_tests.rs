@@ -114,7 +114,7 @@ async fn only_paired_clients_are_served() {
 			);
 		}
 	}
-	let answer = host.native(Some("owner"), "GET", "wake", "", "").await;
+	let answer = host.native(Some("owner"), "GET", "dvr", "", "").await;
 	assert_eq!(
 		(answer.status, &answer.body["error"]["code"]),
 		(404, &json!("not_found"))
@@ -142,6 +142,35 @@ async fn capabilities_name_this_host_and_the_clients_permissions() {
 	assert_eq!(capabilities["permissions"], all);
 	let restricted = host.get("restricted", "capabilities").await;
 	assert_eq!(restricted["permissions"]["host_control"], false);
+}
+
+#[tokio::test]
+async fn a_client_learns_how_to_wake_this_pc_and_how_it_gets_here() {
+	let host = host().await;
+	let features = host.get("owner", "capabilities").await["features"].clone();
+	assert!(features.as_array().unwrap().contains(&json!("wake")));
+	let wake = host.get("owner", "wake").await;
+	assert!(
+		wake["targets"].is_array() && wake["system"]["sleep"].is_string(),
+		"{wake}"
+	);
+	assert_eq!(host.native(Some("stranger"), "GET", "wake", "", "").await.status, 403);
+
+	let send = async |client: Option<&str>, path: &str| {
+		let caller = Caller {
+			fingerprint: client.map(str::to_owned),
+			..caller(PEER.parse::<SocketAddr>().unwrap(), None, true)
+		};
+		let request = format!("GET {path} HTTP/1.1\r\nHost: pc\r\nConnection: close\r\n\r\n");
+		exchange(&host.server, caller, request).await
+	};
+	let path = "/api/network-path?uniqueid=1";
+	let answer = send(Some("owner"), path).await;
+	assert!(answer.ends_with(r#"{"kind":"unknown","version":1}"#), "{answer}");
+	assert!(send(Some("stranger"), path).await.starts_with("HTTP/1.1 401"));
+	assert!(send(None, path).await.starts_with("HTTP/1.1 401"));
+	let info = send(Some("owner"), "/serverinfo").await;
+	assert!(info.contains("<NetworkPathVersion>1</NetworkPathVersion>"));
 }
 
 #[tokio::test]

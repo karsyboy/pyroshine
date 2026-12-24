@@ -157,6 +157,7 @@ impl Webserver {
 			(Method::GET, "stream/doctor") => self.examine_stream(client, permissions).await,
 			(Method::GET, "power") => self.power_offer(client, permissions).await,
 			(Method::GET, "library") => self.native_library(client, known.as_deref()).await,
+			(Method::GET, "wake") => super::wake::status(caller.local_address.map(|local| local.ip())).await,
 			(Method::GET, "session") => self.native_session(client, permissions).await,
 			(Method::GET, "session/curtain") => self.curtain(client, permissions).await,
 			(Method::POST, "session/curtain/dismiss") => self.dismiss_curtain(client, permissions).await,
@@ -250,6 +251,7 @@ impl Webserver {
 			"session.quick_suspend",
 			"stream.doctor_v2",
 			"clipboard.image",
+			"wake",
 		]
 		.map(String::from)
 		.to_vec();

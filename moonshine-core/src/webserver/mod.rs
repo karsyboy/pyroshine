@@ -44,6 +44,7 @@ mod device_approval;
 mod launch_curtain;
 mod listening;
 mod native_api;
+mod network_path;
 mod parameters;
 mod power;
 mod replacement;
@@ -52,6 +53,7 @@ mod server;
 mod server_info;
 mod session;
 mod stream_doctor;
+mod wake;
 
 pub use self::config::WebserverConfig;
 use self::replacement::ReplacementConfirmations;
@@ -73,6 +75,7 @@ const PAIRED_ROUTES: &[&str] = &[
 	"/bitrate",
 	"/unpair",
 	"/api/hardware-metrics",
+	network_path::PATH,
 ];
 
 const END_STREAM_FIRST: &str = "End the stream before bandwidth calibration";
@@ -330,6 +333,7 @@ impl Webserver {
 			},
 			"/cancel" => self.cancel(fingerprint).await,
 			"/bitrate" => self.set_live_bitrate(params, fingerprint).await,
+			network_path::PATH => json_response(StatusCode::OK, &network_path::answer(caller.address.ip()).await),
 			"/api/hardware-metrics" => self.read_hardware_metrics(fingerprint).await,
 			_ => not_found(),
 		}

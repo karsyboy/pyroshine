@@ -405,11 +405,12 @@ still gets the pointer's state.
 | `GET` or `POST session/suspend`, `POST session/resume` | [Pauses](#pausing-the-game) the game. Nightjar on Android uses only these. |
 | `GET session/curtain`, `POST session/curtain/dismiss` | How far the application's start is, and [lifts the screen](#launch-curtain) that hides it |
 | `GET stream/doctor`, `POST stream/doctor/apply` | [Why frames are late](#stream-doctor), and a remedy to try |
+| `GET wake` | The [network adapters](#waking-the-pc-and-the-way-to-it) that can wake the PC |
 | `GET pairing/requests`, `POST pairing/approve`, `pairing/deny` | [Lets another device in](#pairing) |
 | `GET power`, `POST power/restart`, `power/shutdown`, `power/hibernate` | [Turns the PC off](#turning-the-pc-off) |
 
 Features: `library`, `session`, `session.close_game`, `session.continue_here`,
-`session.quick_suspend`, `stream.doctor_v2`, `clipboard.image`,
+`session.quick_suspend`, `stream.doctor_v2`, `clipboard.image`, `wake`,
 `session.launch_curtain` with `[stream].launch_curtain`, and
 `power.restart`, `power.shutdown` and `power.hibernate` when logind allows them, and
 `pairing.approve` while pairing is on.
@@ -517,6 +518,17 @@ whether this client may (`SleepAllowed`).
   login keep the PC on. All but the last are checked again right before it acts.
 - `wake_from_off` is always false: Pyroshine does not know whether the PC wakes from
   the network, and clients then warn.
+
+### Waking the PC, and the way to it
+
+`GET wake` lists the PC's physical network adapters: the address for a magic packet, the
+broadcast addresses of their networks, and whether the client came through them. An adapter
+is `ready` when its driver may wake the PC, which it says while wake-on-LAN is on, and
+`needs_setup` otherwise. Changing that takes root: `sudo ethtool -s <adapter> wol g`.
+
+`GET /api/network-path` (HTTPS, paired client certificate; `NetworkPathVersion` 1 in a paired
+client's `/serverinfo`) says whether Tailscale reaches the client directly: `direct`, `relay`,
+`peer_relay`, or `unknown` for any other network and without the `tailscale` command.
 
 ### Controllers at the launch
 

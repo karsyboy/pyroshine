@@ -11,6 +11,7 @@ use network_interface::NetworkInterfaceConfig;
 use std::net::IpAddr;
 
 use super::native_api;
+use super::network_path;
 use super::responses::escape_xml;
 use super::{Webserver, bandwidth};
 
@@ -78,6 +79,7 @@ impl Webserver {
 		let client = caller.fingerprint.as_deref().unwrap_or_default();
 		let permissions = self.client_manager.permissions(client);
 		info.add("Permission", apollo_permissions(permissions));
+		info.add("NetworkPathVersion", network_path::VERSION);
 		if permissions.commands {
 			for name in self.pc_commands.iter() {
 				info.add("ServerCommand", escape_xml(name));
