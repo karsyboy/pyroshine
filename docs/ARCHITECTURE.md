@@ -156,6 +156,7 @@ runs on dedicated threads that communicate through bounded channels:
 | Control task | ENet service loop, message decoding, input routing, feedback |
 | `gamepad-input` thread | Virtual controller state updates |
 | `virtual-pad` thread, one per controller | The pad's uhid device: input reports, kernel requests (feature reports, rumble, LEDs) and feedback |
+| `pad-card` thread, one per DualSense whose client plays its sound | The pad's sound card in the session's PipeWire, with its own 1 ms clock |
 | Manager-owned tasks | Session transitions and teardown |
 | `library` thread | Application discovery, change detection and catalog publication, at nice 10 and idle I/O priority |
 

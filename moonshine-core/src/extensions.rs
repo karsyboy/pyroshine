@@ -13,6 +13,7 @@ use crate::session::capture::phase_lock;
 use crate::session::live_mode::ModeRequest;
 use crate::session::stream::audio::{OPUS_HIGH_SURROUND714, OPUS_SURROUND714, pcm};
 use crate::session::stream::control::input::gamepad::ControllerIdentity;
+use crate::session::stream::control::input::pad_sound;
 use crate::session::stream::control::input::touch::BARREL_ROLL_VERSION;
 use crate::session::stream::control::{
 	clipboard, cursor, keyboard_layout, launch_curtain, network, overlay, pause, roaming,
@@ -38,6 +39,8 @@ pub(crate) struct SessionOffers {
 	/// The host adapts the bitrate to the network. A client then stops doing so
 	/// itself.
 	pub adaptive_bitrate: bool,
+	/// The host takes a client's microphone.
+	pub microphone: bool,
 }
 
 /// What the operator turns on.
@@ -72,6 +75,11 @@ pub(crate) fn control_messages(offers: SessionOffers) -> Vec<u16> {
 		messages.push(phase_lock::REPORT_MESSAGE_TYPE);
 		messages.push(cursor::REQUEST);
 		messages.push(ModeRequest::MESSAGE_TYPE);
+		// A DualSense's sound, which needs the session's own sound server.
+		messages.push(pad_sound::CONTROL_MESSAGE);
+		if offers.microphone {
+			messages.push(pad_sound::MICROPHONE_MESSAGE);
+		}
 	}
 	if offers.pause {
 		messages.push(pause::MESSAGE_TYPE);
@@ -93,10 +101,12 @@ pub(crate) fn control_messages(offers: SessionOffers) -> Vec<u16> {
 pub(crate) fn describe_lines(offers: SessionOffers) -> String {
 	// A client asks for positions only when the host's own message is listed too.
 	let positions = offers.game_mode.then_some(cursor::POSITION);
+	let speaker = offers.game_mode.then_some(pad_sound::SPEAKER_MESSAGE);
 	let launch = offers.launch_curtain.then_some(launch_curtain::MESSAGE_TYPE);
 	let ids: Vec<_> = control_messages(offers)
 		.into_iter()
 		.chain(positions)
+		.chain(speaker)
 		.chain(launch)
 		.map(|id| format!("{id:#06x}"))
 		.collect();

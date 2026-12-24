@@ -292,6 +292,12 @@ env = { MOONSHINE_TEST_PIPEWIRE = "1" }
 timeout = 120
 
 [[test]]
+name = "session::stream::audio::pipewire::tests::a_controllers_sound_card_plays_on_the_clients_controller"
+requires = ["session-pipewire", "pacat"]
+env = { MOONSHINE_TEST_PIPEWIRE = "1" }
+timeout = 120
+
+[[test]]
 name = "session::stream::audio::pipewire::tests::openal_finds_the_sessions_output"
 requires = ["session-pipewire", "openal-info"]
 env = { MOONSHINE_TEST_PIPEWIRE = "1" }

@@ -528,6 +528,192 @@ fn the_session_has_no_other_devices() {
 	session.stop();
 }
 
+/// `pacat` with the four channels of a controller's card, in real time.
+fn play_on_card(session: &Session, card: &str, blocks: impl Iterator<Item = [i16; 4]> + Send + 'static) -> Playing {
+	let mut child = session
+		.command("pacat")
+		.args(["--playback", "--raw", "--format=s16le", "--rate=48000", "--channels=4"])
+		.args([
+			"--channel-map=front-left,front-right,rear-left,rear-right",
+			"--latency-msec=10",
+		])
+		.arg(format!("--device={card}"))
+		.stdin(Stdio::piped())
+		.spawn()
+		.unwrap();
+	let mut input = child.stdin.take().unwrap();
+	let writer = std::thread::spawn(move || {
+		std::thread::sleep(SECOND / 2);
+		let start = Instant::now();
+		let mut written = Vec::new();
+		for (ms, frame) in blocks.enumerate() {
+			written.push(Instant::now());
+			let frame = frame.map(i16::to_le_bytes);
+			if std::io::Write::write_all(&mut input, &frame.as_flattened().repeat(48)).is_err() {
+				break;
+			}
+			let next = start + Duration::from_millis(ms as u64 + 1);
+			std::thread::sleep(next.saturating_duration_since(Instant::now()));
+		}
+		written
+	});
+	Playing {
+		_client: Client(child),
+		writer,
+	}
+}
+
+struct Playing {
+	_client: Client,
+	/// When each millisecond was written.
+	writer: std::thread::JoinHandle<Vec<Instant>>,
+}
+
+/// A DualSense's card: what a game plays on it goes to the client's controller,
+/// the actuators' part in blocks of 1 ms that do not wait for the session's
+/// cycles; its microphone comes back; and the session's own sound stays as it is.
+#[test]
+#[ignore = "needs pipewire, WirePlumber 0.5 and pacat: MOONSHINE_TEST_PIPEWIRE=1"]
+fn a_controllers_sound_card_plays_on_the_clients_controller() {
+	use super::pad_card::{CardModel, PadCard};
+	use crate::session::stream::control::FeedbackCommand;
+	use crate::session::stream::control::input::pad_sound::PadSound;
+
+	const CARD: &str = "usb-Sony_Interactive_Entertainment_DualSense_Wireless_Controller-00";
+	let mut session = Session::start(AudioChannels::Stereo, 5);
+	let (sound, mut messages) = PadSound::owned(0, true);
+	let sound = Arc::new(sound);
+	let model = CardModel { edge: false, number: 0 };
+	let card = PadCard::new(&session.sockets.pipewire, model, sound.clone()).unwrap();
+	let output = format!("alsa_output.{CARD}.analog-surround-40");
+	let present = |session: &Session| session.output("pactl", &["list", "short", "sinks"]).contains(&output);
+	let started = Instant::now();
+	while !present(&session) {
+		assert!(started.elapsed() < PATIENCE, "the card appears");
+		let _ = session.hear(SECOND / 50, |_| false);
+	}
+	let is_default = |session: &Session| {
+		let info = session.output("pactl", &["info"]);
+		assert!(info.contains("Default Sink: moonshine"), "{info}");
+		assert!(info.contains("Default Source: moonshine_mic\n"), "{info}");
+	};
+	is_default(&session);
+
+	// A game with music in the session's output and effects on the controller.
+	let (_music, _) = pacat(&session, &[], vec![0.4, 0.4], 48_000 * 60);
+	sound.set_haptics(true);
+	let knock = |ms: usize| ms % 100 == 50;
+	let effects = play_on_card(
+		&session,
+		&output,
+		(0..4000).map(move |ms| {
+			let level = if knock(ms) { 20_000 } else { 1 };
+			[level / 2, 1, level, level]
+		}),
+	);
+	let (mut haptics, mut speaker, mut arrivals) = (Vec::new(), 0, Vec::new());
+	let mut heard = 0;
+	let mut reported: Option<Instant> = None;
+	while !effects.writer.is_finished() {
+		// As the client does.
+		if reported.is_none_or(|at| at.elapsed() > SECOND) {
+			sound.set_status(1);
+			reported = Some(Instant::now());
+		}
+		while let Ok(message) = messages.try_recv() {
+			let FeedbackCommand::PadSound(message) = message else {
+				panic!("{message:?}")
+			};
+			let peak = (message.body.get(12..).unwrap_or_default().as_chunks::<2>().0.iter())
+				.map(|sample| i16::from_le_bytes(*sample).unsigned_abs())
+				.max();
+			match message.kind {
+				0x5601 => {
+					arrivals.push(Instant::now());
+					if peak > Some(10_000) {
+						haptics.push(Instant::now());
+					}
+				},
+				0x5533 if peak > Some(5_000) => speaker += 1,
+				_ => {},
+			}
+		}
+		while let Ok(frame) = session.frames.try_recv() {
+			heard += usize::from(peaks(&frame, AudioChannels::Stereo)[0] > 0.3);
+			let _ = session.recycle.try_send(frame);
+		}
+		std::thread::sleep(Duration::from_micros(200));
+	}
+	let written = effects.writer.join().unwrap();
+	let mut delays: Vec<Duration> = haptics
+		.iter()
+		.filter_map(|at| {
+			let (_, sent) = (written.iter().enumerate()).rfind(|(ms, sent)| knock(*ms) && *sent <= at)?;
+			Some(*at - *sent)
+		})
+		.collect();
+	delays.sort();
+	let median = delays[delays.len() / 2];
+	eprintln!(
+		"{} blocks for the actuators, {} knocks after {median:?} ({:?} at most), {speaker} on the speaker, {heard} packets",
+		arrivals.len(),
+		haptics.len(),
+		delays.last(),
+	);
+	assert!(arrivals.len() > 3500, "a block each millisecond: {}", arrivals.len());
+	assert!((38..=82).contains(&haptics.len()), "{} knocks", haptics.len());
+	assert!(speaker >= 38, "{speaker} knocks on the speaker");
+	assert!(median < Duration::from_millis(12), "{median:?}");
+	assert!(heard > 700, "the session's sound goes on: {heard}");
+
+	// Its microphone, which only an application that chooses it records.
+	let mut recorder = session
+		.command("parecord")
+		.args(["--raw", "--format=float32le", "--channels=2", "--latency-msec=10"])
+		.arg(format!("--device=alsa_input.{CARD}.analog-stereo"))
+		.stdout(Stdio::piped())
+		.spawn()
+		.unwrap();
+	let mut recording = recorder.stdout.take().unwrap();
+	let _recorder = Client(recorder);
+	let reader = std::thread::spawn(move || {
+		let mut samples = vec![0u8; 48_000 * 8];
+		std::io::Read::read_exact(&mut recording, &mut samples).unwrap();
+		samples
+	});
+	while !reader.is_finished() {
+		sound.record(&[0.25; 480]);
+		session.hear(SECOND / 200, |_| false);
+	}
+	let recorded = reader.join().unwrap();
+	let present_samples = (recorded.as_chunks::<4>().0.iter())
+		.filter(|sample| (f32::from_le_bytes(**sample) - 0.25).abs() < 0.01)
+		.count();
+	assert!(present_samples > 24_000, "{present_samples} of 96000 samples");
+
+	// Another client with another layout: the card stays, and is never the default.
+	session.reconnect(AudioChannels::Surround71, 10);
+	session.wait_for_layout(AudioChannels::Surround71);
+	assert!(present(&session));
+	is_default(&session);
+	assert!(session.audible(), "the music goes on");
+
+	drop(card);
+	let unplugged = Instant::now();
+	while present(&session) {
+		assert!(unplugged.elapsed() < PATIENCE, "the card goes");
+		let _ = session.hear(SECOND / 50, |_| false);
+	}
+	// A card that outlives the sound server ends by itself.
+	let card = PadCard::new(&session.sockets.pipewire, model, sound).unwrap();
+	session.stop();
+	let stopped = Instant::now();
+	while !card.ended() {
+		assert!(stopped.elapsed() < PATIENCE, "the card ends");
+		std::thread::sleep(SECOND / 50);
+	}
+}
+
 /// Applications that prefer native PipeWire (OpenAL Soft here, like SDL3) find
 /// the session's output with the environment the application gets.
 #[test]

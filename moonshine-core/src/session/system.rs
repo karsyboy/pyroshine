@@ -21,6 +21,7 @@ use crate::session::stream::audio::pipewire::AudioServerError;
 use crate::session::stream::control::ClientControls;
 use crate::session::stream::control::ControlStream;
 use crate::session::stream::control::ControlStreamContext;
+use crate::session::stream::control::input::pad_sound::PadSoundConfig;
 use crate::session::stream::encryption::EncryptionPolicy;
 use crate::session::stream::video::FrameStats;
 use crate::session::stream::video::VideoCodec;
@@ -319,6 +320,11 @@ impl InitializedSession {
 		let mut control = config.control.clone();
 		context.application.apply_gamepad_settings(&mut control.gamepad);
 		control.gamepad.client_choice = context.options.gamepad;
+		// The session's own sound server; Desktop Mode has none.
+		control.gamepad.sound = audio.sockets().map(|sockets| PadSoundConfig {
+			socket: sockets.pipewire.clone(),
+			microphone: config.audio.microphone,
+		});
 		// Desktop Mode starts no application that looks for them.
 		let controllers = if context.application.mode.is_game() {
 			context.options.controllers.clone()

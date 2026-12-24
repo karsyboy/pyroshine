@@ -148,6 +148,13 @@ it or is revoked. Each pad's thread (input reports and uhid requests) is owned
 and joined by the pad's destructor, which therefore returns only after no
 feedback callback can run and the kernel device is gone.
 
+A DualSense's sound (`control/input/pad_sound.rs`) takes the same route, but is
+dropped instead of retried, and uses at most half of the channel so that other
+feedback always fits. Revoking the owner also forgets what it had open and what
+its microphone recorded; the pad's sound card stays for the game, and the next
+client gets sound once it announces a controller that plays it. The card's thread
+is joined with the pad.
+
 ## Browser clients
 
 The web interface's Play page is a client of the same session model

@@ -88,6 +88,7 @@ impl<D: VirtualGamepad> GamepadSlot<D> {
 			self.device.set_touch_layout(layout);
 		}
 		self.route.set_trigger_motors(info.has_trigger_rumble());
+		self.device.set_haptics(info.plays_haptics());
 		self.info = *info;
 	}
 
@@ -119,6 +120,7 @@ impl<D: VirtualGamepad> GamepadSlot<D> {
 		self.share_release = None;
 		self.remap.cancel();
 		self.device.neutralize();
+		self.device.forget_sound();
 		self.route.revoke();
 	}
 

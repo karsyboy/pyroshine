@@ -212,6 +212,8 @@ pub struct SessionManager {
 	client_keyboard: bool,
 	/// `[stream.video].adaptive_bitrate`.
 	adaptive_bitrate: bool,
+	/// `[stream.audio].microphone`.
+	microphone: bool,
 	/// How long a session waits for its client before it counts as away.
 	client_patience: Duration,
 	pub(super) doctor: crate::session::doctor::StreamDoctor,
@@ -230,6 +232,7 @@ impl SessionManager {
 		let close_after = config.close_after_disconnect;
 		let client_keyboard = config.compositor.keyboard.follows_client();
 		let adaptive_bitrate = config.video.adaptive_bitrate;
+		let microphone = config.audio.microphone;
 		let backend = SystemSession {
 			config,
 			stats_tx: stats_tx.clone(),
@@ -249,6 +252,7 @@ impl SessionManager {
 			problems_tx: broadcast::channel(32).0,
 			client_keyboard,
 			adaptive_bitrate,
+			microphone,
 			client_patience: attach,
 			doctor: Default::default(),
 		})
@@ -426,6 +430,7 @@ impl SessionManager {
 		crate::extensions::SessionOffers {
 			client_keyboard: offers.game_mode && self.client_keyboard,
 			adaptive_bitrate: settings.adaptive_bitrate.unwrap_or(self.adaptive_bitrate),
+			microphone: self.microphone,
 			..offers
 		}
 	}

@@ -26,6 +26,8 @@ mod format;
 mod manager;
 mod microphone;
 mod mix;
+pub(crate) mod pad_card;
+mod ring;
 mod sink;
 #[cfg(test)]
 mod tests;
@@ -38,6 +40,7 @@ use self::manager::SessionManager;
 pub(super) use self::microphone::{MicrophoneIdentity, MicrophoneSource};
 use self::mix::Mix;
 pub(super) use self::mix::MixOutput;
+pub(crate) use self::ring::SampleRing;
 use self::sink::Sink;
 use super::interval_timer::IntervalTimer;
 use super::microphone::MicrophoneFeed;

@@ -120,6 +120,8 @@ struct ControlLoop {
 	/// next one.
 	feedback_tx: mpsc::Sender<FeedbackCommand>,
 	feedback_rx: mpsc::Receiver<FeedbackCommand>,
+	/// ENet is set up for a controller's sound (see [`Self::send_feedback`]).
+	carries_sound: bool,
 	/// The client's statistics overlay. Replaced with each client, too.
 	reports: ClientReports,
 	presence_tx: Arc<watch::Sender<ClientPresence>>,
@@ -225,6 +227,7 @@ pub(super) async fn run_control_loop(
 		audio_triggered: false,
 		feedback_tx,
 		feedback_rx,
+		carries_sound: false,
 		reports: ClientReports::default(),
 		presence_tx,
 		presence,
@@ -236,7 +239,8 @@ pub(super) async fn run_control_loop(
 }
 
 fn feedback_channel() -> (mpsc::Sender<FeedbackCommand>, mpsc::Receiver<FeedbackCommand>) {
-	mpsc::channel(10)
+	// A DualSense's sound comes in up to 16 messages at once and uses half of it.
+	mpsc::channel(64)
 }
 
 /// The current generation and, if a browser owns it, its endpoint.
@@ -545,6 +549,7 @@ impl ControlLoop {
 	/// Drop everything the client asked for or is still to be sent.
 	async fn forget_client(&mut self) -> Result<(), ControlEnded> {
 		(self.feedback_tx, self.feedback_rx) = feedback_channel();
+		self.carries_sound = false;
 		self.reports = ClientReports::default();
 		self.launch_curtain.begin(false, Instant::now());
 		self.input.follow_keyboard(None);
@@ -714,11 +719,21 @@ impl ControlLoop {
 
 	/// Queue feedback for the active peer; false without one.
 	fn send_feedback(&mut self, command: FeedbackCommand) -> bool {
-		if self.peers.active().is_none() {
+		let Some(peer_id) = self.peers.active() else {
 			return false;
+		};
+		if command.mode() == PacketMode::Unsequenced {
+			// ENet drops these when the round trip varies, and more each time: do not
+			// let it drop more.
+			if !std::mem::replace(&mut self.carries_sound, true)
+				&& let Some(peer) = self.host.peer_mut(peer_id)
+			{
+				peer.configure_throttle(5000, 2, 0);
+			}
+		} else {
+			tracing::debug!("Sending control feedback command: {command:?}");
 		}
-		tracing::debug!("Sending control feedback command: {command:?}");
-		self.send_to_client(&command.as_packet(), "feedback");
+		self.send_to_client_as(&command.as_packet(), command.mode(), "feedback");
 		true
 	}
 
@@ -1047,6 +1062,7 @@ impl ControlLoop {
 					clipboard.follow_client(frame, allowed);
 				}
 			},
+			ControlMessage::PadSound(Some(message)) => self.input.handle_pad_sound(message, &self.feedback_tx).await,
 			ControlMessage::ClockProbe(Some(probe)) => self.answer_clock_probe(probe, received).await,
 			ControlMessage::ReportRequest(Some(request)) => {
 				tracing::debug!(?request, "The client's statistics overlay asks for reports");

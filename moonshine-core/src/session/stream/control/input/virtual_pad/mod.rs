@@ -11,6 +11,8 @@ use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::pad_sound;
+
 mod crc;
 mod dualsense;
 mod dualshock4;
@@ -71,6 +73,14 @@ pub(crate) enum ProfileKind {
 }
 
 impl ProfileKind {
+	pub fn is_dualsense(self) -> bool {
+		self.is_edge() || matches!(self, Self::DualSense | Self::DualSenseUsb)
+	}
+
+	pub fn is_edge(self) -> bool {
+		matches!(self, Self::DualSenseEdge | Self::DualSenseEdgeUsb)
+	}
+
 	/// Whether the pad has an accelerometer and a gyroscope.
 	pub fn has_motion(self) -> bool {
 		!matches!(self, Self::XboxOne | Self::XboxElite)
@@ -280,6 +290,14 @@ pub(crate) enum Feedback {
 		left: [u8; 10],
 		right: [u8; 10],
 	},
+	/// Sound for a DualSense's actuators or speaker, at 48 kHz.
+	Sound {
+		stream: pad_sound::Stream,
+		frames: Vec<pad_sound::Frame>,
+	},
+	/// A DualSense's volumes, sound route and microphone light, as its output report
+	/// has them (see [`pad_sound::PadSound::control`]).
+	SoundControl([u8; 8]),
 }
 
 /// What a profile does with an output report.

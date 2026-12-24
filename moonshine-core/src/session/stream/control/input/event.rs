@@ -7,6 +7,7 @@ use super::error::{InputError, payload};
 use super::gamepad::{ControllerIdentity, GamepadBattery, GamepadInfo, GamepadMotion, GamepadTouch, GamepadUpdate};
 use super::keyboard::Key;
 use super::mouse::{MouseButton, MouseMoveAbsolute, MouseMoveRelative, MouseScroll};
+use super::pad_sound::PadSoundMessage;
 use super::touch::{Pen, Touch};
 
 #[derive(FromRepr)]
@@ -54,6 +55,8 @@ pub(super) enum InputEvent {
 	GamepadUpdate(GamepadUpdate),
 	GamepadEnableHaptics,
 	Utf8Text(String),
+	/// Not an input packet: a control message about a controller's sound.
+	PadSound(PadSoundMessage),
 }
 
 impl InputEvent {
@@ -75,13 +78,17 @@ impl InputEvent {
 			| Self::GamepadBattery(_)
 			| Self::ControllerIdentity(_)
 			| Self::GamepadUpdate(_)
-			| Self::GamepadEnableHaptics => permissions.controllers,
+			| Self::GamepadEnableHaptics
+			| Self::PadSound(_) => permissions.controllers,
 		}
 	}
 
-	/// Whether this only says which controller there is.
+	/// Whether this only says which controller there is, and what it has.
 	pub fn announces_controller(&self) -> bool {
-		matches!(self, Self::GamepadInfo(_) | Self::ControllerIdentity(_))
+		matches!(
+			self,
+			Self::GamepadInfo(_) | Self::ControllerIdentity(_) | Self::PadSound(PadSoundMessage::Status { .. })
+		)
 	}
 
 	pub fn from_bytes(buffer: &[u8]) -> Result<Self, InputError> {

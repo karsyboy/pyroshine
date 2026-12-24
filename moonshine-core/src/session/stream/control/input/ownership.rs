@@ -36,7 +36,7 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::session::stream::control::FeedbackCommand;
 use crate::session::stream::control::feedback::{
-	EnableMotionEventCommand, RumbleCommand, SetLedCommand, TriggerEffectCommand,
+	EnableMotionEventCommand, PadSoundCommand, RumbleCommand, SetLedCommand, TriggerEffectCommand,
 };
 
 /// `TriggerEffectCommand::trigger_event_flags` bits (DualSense output report).
@@ -110,8 +110,10 @@ impl RouteState {
 					});
 				}
 			},
-			FeedbackCommand::Rumble(_) | FeedbackCommand::RumbleTriggers(_) | FeedbackCommand::EnableMotionEvent(_) => {
-			},
+			FeedbackCommand::Rumble(_)
+			| FeedbackCommand::RumbleTriggers(_)
+			| FeedbackCommand::EnableMotionEvent(_)
+			| FeedbackCommand::PadSound(_) => {},
 		}
 	}
 
@@ -211,6 +213,7 @@ impl RouteState {
 			FeedbackCommand::SetLed(_) => self.pending.led = true,
 			FeedbackCommand::TriggerEffect(_) => self.pending.triggers = true,
 			FeedbackCommand::EnableMotionEvent(_) => self.pending.motion = true,
+			FeedbackCommand::PadSound(_) => return false,
 		}
 		true
 	}
@@ -274,6 +277,18 @@ impl FeedbackRoute {
 		};
 		if retry {
 			self.retry.notify_one();
+		}
+	}
+
+	/// Deliver a controller's sound to the current owner. It comes often, so it
+	/// leaves room for other feedback, and what does not fit is dropped: late sound
+	/// is worth nothing.
+	pub(super) fn deliver_sound(&self, command: PadSoundCommand) {
+		let state = self.state();
+		if let Some(owner) = &state.owner
+			&& owner.capacity() > owner.max_capacity() / 2
+		{
+			let _ = owner.try_send(FeedbackCommand::PadSound(command));
 		}
 	}
 
@@ -645,5 +660,34 @@ mod tests {
 			.as_mut()
 			.poll(&mut std::task::Context::from_waker(waker))
 			.is_ready()
+	}
+
+	/// Sound comes often and may be lost; rumble must not wait for it.
+	#[test]
+	fn sound_leaves_room_for_other_feedback() {
+		let route = route(3, false);
+		let (tx, mut rx) = mpsc::channel(4);
+		let sound = || PadSoundCommand {
+			kind: 0x5601,
+			body: vec![1],
+		};
+		route.deliver_sound(sound());
+		route.claim(&tx);
+		for _ in 0..10 {
+			route.deliver_sound(sound());
+		}
+		route.deliver(rumble(1));
+		assert_eq!(
+			drain(&mut rx),
+			[
+				FeedbackCommand::PadSound(sound()),
+				FeedbackCommand::PadSound(sound()),
+				rumble(1)
+			]
+		);
+		assert!(!route.flush_pending());
+		route.revoke();
+		route.deliver_sound(sound());
+		assert!(drain(&mut rx).is_empty());
 	}
 }
