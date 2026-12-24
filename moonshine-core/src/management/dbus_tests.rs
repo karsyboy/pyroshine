@@ -216,6 +216,7 @@ impl Harness {
 				server_secret: None,
 				server_challenge: None,
 				client_hash: None,
+				pake: None,
 			})
 			.unwrap();
 		approval

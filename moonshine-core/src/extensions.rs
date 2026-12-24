@@ -46,6 +46,8 @@ pub(crate) struct HostOffers {
 	pub launch_curtain: bool,
 	/// `[compositor.keyboard].layout = "client"`.
 	pub client_keyboard: bool,
+	/// `[webserver].enable_pairing`.
+	pub pairing: bool,
 }
 
 impl From<&Config> for HostOffers {
@@ -53,6 +55,7 @@ impl From<&Config> for HostOffers {
 		Self {
 			launch_curtain: config.stream.launch_curtain,
 			client_keyboard: config.compositor.keyboard.follows_client(),
+			pairing: config.webserver.enable_pairing,
 		}
 	}
 }
@@ -118,8 +121,17 @@ pub(crate) fn serverinfo_fields(host: HostOffers) -> String {
 	// A client asks for these only when the host has them.
 	let mut optional = String::new();
 	for (on, name, version) in [
-		(host.launch_curtain, "LaunchCurtainVersion", launch_curtain::VERSION),
-		(host.client_keyboard, "KeyboardLayoutVersion", keyboard_layout::VERSION),
+		(host.pairing, "PairingPakeVersion", crate::clients::pake::VERSION),
+		(
+			host.launch_curtain,
+			"LaunchCurtainVersion",
+			launch_curtain::VERSION.into(),
+		),
+		(
+			host.client_keyboard,
+			"KeyboardLayoutVersion",
+			keyboard_layout::VERSION.into(),
+		),
 	] {
 		if on {
 			optional += &format!("<{name}>{version}</{name}>");

@@ -502,6 +502,20 @@ measures itself.
   as a QR code. The client pairs as usual and adds `otpauth` to the first request: the
   SHA-256, in hex, of the PIN, its salt in uppercase hex and the passphrase. A link that
   is wrong, used or expired is answered with `<paired>0</paired>` at once.
+- **SPAKE2.** `PairingPakeVersion` 1 in `/serverinfo`, while pairing is on. Nightjar then pairs
+  over HTTPS with the certificate that it wants to pair, also from a link
+  (`webserver/pake.rs`):
+
+  | Request | Body | Answer |
+  | --- | --- | --- |
+  | `POST /access/v1/pake/start` | `unique_id`, `name`, `client_msg_hex`; from a link also `otp_auth` and `salt_hex` | Once the PIN is there: `session_id`, `host_msg_hex`, `host_confirm_hex` |
+  | `POST /access/v1/pake/finish` | `session_id`, `client_confirm_hex` | `{"paired": true}` |
+
+  A refusal is `{"error": "..."}` with 400, 403 (turned away, or the PIN was wrong), 408 (nobody
+  entered it) or 429 (too many attempts). Each side proves the key with the HMAC-SHA256 of
+  `rubylight-pair-host-v1` or `rubylight-pair-client-v1` and the SHA-256 of the client's and the
+  host's certificate. See [how the PIN is
+  checked](SECURITY_ADMINISTRATION.md#how-the-pin-is-checked).
 - **Approval.** `pairing/approve` takes `{"id", "pin"}` with the four digits of the new
   device and answers within ten seconds: its name, or `wrong_pin`, `pairing_unconfirmed`,
   `pairing_cooldown`, `pairing_ended` or `not_found`. `pairing_approve` in the

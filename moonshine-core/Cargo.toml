@@ -67,6 +67,7 @@ smithay = { git = "https://github.com/Smithay/smithay", rev = "0ff00983b6007257a
 quinn-proto = { version = "0.11.19", default-features = false }
 quinn-udp = "0.6.3"
 socket2 = "0.6.5"
+spake2 = "0.4.0"
 steamlocate = "2.1.1"
 strum_macros = "0.28.0"
 tempfile = "3.27.0"
@@ -84,6 +85,7 @@ wtransport = { version = "0.7.2", default-features = false, features = ["aws-lc-
 webpki = { package = "rustls-webpki", version = "0.103.15" }
 x509-parser = "0.18.1"
 yaml_serde = "0.10"
+zeroize = "1.8"
 xcursor = "0.3.11"
 # Desktop Mode: the desktop compositor's DMA-BUF main device.
 wayland-client = "0.31"
