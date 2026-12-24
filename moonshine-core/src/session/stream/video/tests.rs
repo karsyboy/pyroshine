@@ -73,6 +73,7 @@ async fn pause_and_stop_interrupt_blocked_network_work_and_release_all_credits()
 			demand: MediaDemand::new(),
 			stop: stop.clone(),
 			pacing: None,
+			loss_pace: Default::default(),
 			fps: 120,
 			log_stats: false,
 			counters: Default::default(),
@@ -174,6 +175,7 @@ async fn paced_sender(
 		demand: MediaDemand::new(),
 		stop: stop.clone(),
 		pacing: Some(pacing),
+		loss_pace: handle.loss_pace.clone(),
 		fps: 120,
 		log_stats: false,
 		counters: Default::default(),
@@ -199,6 +201,54 @@ fn paced_frame(frame: u32, shards: usize, pacing: FramePacing, window: std::time
 	batch.set_frame_metadata(frame, encoded, shards, 0, 1);
 	batch.set_pacing_origin(std::time::Instant::now());
 	batch
+}
+
+/// Frames that the client loses slow down the sends that follow, but not PyroWave's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_frames_slow_down_conventional_sends() {
+	use std::time::{Duration, Instant};
+	const SHARDS: usize = 1000;
+	/// The shortest of eight sends: a busy machine makes some longer.
+	async fn send_time(tx: &mpsc::Sender<VideoPacketMessage>, pacing: FramePacing, first: u32) -> Duration {
+		let mut shortest = Duration::MAX;
+		for frame in first..first + 8 {
+			// As long at its bitrate as its data takes there.
+			let mut batch = paced_frame(frame, SHARDS, pacing, Duration::from_micros(20_480));
+			let (sent, done) = tokio::sync::oneshot::channel();
+			batch.observe_completion(move |completion| {
+				let _ = sent.send(completion.finished_at);
+			});
+			let started = Instant::now();
+			tx.send(VideoPacketMessage::Batch(batch)).await.unwrap();
+			shortest = shortest.min(done.await.unwrap().duration_since(started));
+		}
+		shortest
+	}
+	for (frame_interval, slows) in [(Duration::ZERO, true), (Duration::from_millis(100), false)] {
+		let pacing = FramePacing {
+			bitrate_bps: 100_000_000,
+			frame_interval,
+			link_bps: 0,
+			burst_bps: 400_000_000,
+		};
+		let stop = ShutdownManager::new();
+		let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
+		let (tx, handle, _client) = paced_sender(socket, &stop, pacing).await;
+		let before = send_time(&tx, pacing, 1).await;
+		for frame_index in 6..=8 {
+			handle.report_fec_status(super::transport::fec::FrameFecStatus {
+				frame_index,
+				total_data_packets: 100,
+				received_data_packets: 60,
+				..Default::default()
+			});
+		}
+		let after = send_time(&tx, pacing, 9).await;
+		// 284 KB at 150 Mb/s take 15 ms, and at 400 Mb/s 6 ms.
+		assert_eq!(after >= Duration::from_millis(14), slows, "{before:?} {after:?}");
+		assert!(before < Duration::from_millis(14), "{before:?}");
+		let _ = stop.trigger_shutdown(SessionShutdownReason::VideoPacketHandlerStopped);
+	}
 }
 
 /// The PyroWave admission policy (`FrameCredits`, two credits) against the
@@ -415,6 +465,7 @@ async fn encoded_frames_reach_only_the_current_started_browser_generation() {
 		demand: demand.clone(),
 		stop: stop.clone(),
 		pacing: None,
+		loss_pace: Default::default(),
 		fps: 60,
 		log_stats: false,
 		counters: Default::default(),
@@ -495,6 +546,7 @@ async fn queued_pause_notification_cannot_pause_the_following_epoch() {
 		demand: MediaDemand::new(),
 		stop: stop.clone(),
 		pacing: None,
+		loss_pace: Default::default(),
 		fps: 60,
 		log_stats: false,
 		counters: Default::default(),
@@ -562,6 +614,7 @@ async fn reconnect_ping_cannot_deliver_old_batches_before_epoch_activation() {
 			link_bps: 0,
 			burst_bps: 0,
 		}),
+		loss_pace: Default::default(),
 		fps: 120,
 		log_stats: false,
 		counters: Default::default(),
@@ -648,6 +701,7 @@ async fn spawn_unstarted(
 		demand: MediaDemand::new(),
 		stop: stop.clone(),
 		pacing: None,
+		loss_pace: Default::default(),
 		fps: 60,
 		log_stats: false,
 		counters: Default::default(),
@@ -880,6 +934,7 @@ async fn endpoint_discovery_is_bound_to_the_authorized_generation() {
 		demand: MediaDemand::new(),
 		stop: stop.clone(),
 		pacing: None,
+		loss_pace: Default::default(),
 		fps: 60,
 		log_stats: false,
 		counters: Default::default(),
@@ -995,6 +1050,7 @@ async fn authorization_replacement_stops_old_endpoint_delivery() {
 		demand: MediaDemand::new(),
 		stop: stop.clone(),
 		pacing: None,
+		loss_pace: Default::default(),
 		fps: 60,
 		log_stats: false,
 		counters: Default::default(),
@@ -1083,6 +1139,7 @@ async fn a_client_that_moves_gets_normal_packets_until_it_connects_again() {
 		demand: MediaDemand::new(),
 		stop: stop.clone(),
 		pacing: None,
+		loss_pace: Default::default(),
 		fps: 60,
 		log_stats: false,
 		counters: Default::default(),
@@ -1153,6 +1210,7 @@ async fn authorization_replacement_interrupts_a_blocked_send() {
 		demand: MediaDemand::new(),
 		stop: stop.clone(),
 		pacing: None,
+		loss_pace: Default::default(),
 		fps: 120,
 		log_stats: false,
 		counters: Default::default(),
@@ -1222,6 +1280,7 @@ async fn resumed_media_waits_for_the_current_video_endpoint() {
 		demand: demand.clone(),
 		stop: stop.clone(),
 		pacing: None,
+		loss_pace: Default::default(),
 		fps: 60,
 		log_stats: false,
 		counters: Default::default(),
@@ -1311,6 +1370,7 @@ async fn pause_is_acknowledged_before_start() {
 		demand: MediaDemand::new(),
 		stop: stop.clone(),
 		pacing: None,
+		loss_pace: Default::default(),
 		fps: 60,
 		log_stats: false,
 		counters: Default::default(),
