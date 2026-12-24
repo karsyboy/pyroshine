@@ -264,6 +264,12 @@ the new size, so the whole picture stays visible at its full sharpness: the
 stream reconnects at the new size, which takes a moment, and the game's
 display on the host changes size with it.
 
+**Pointer and clipboard.** Until you click into the stream, which captures the
+mouse, the browser shows the PC's pointer as its own, without delay. Text you
+copy on the PC can be pasted on this device while the page has the focus, and
+the other way round in browsers that let a page read the clipboard: Chrome and
+Edge ask for permission the first time, and Firefox does not offer it.
+
 | Shortcut | Action |
 | --- | --- |
 | Ctrl+Alt+Shift+Q | Disconnect |

@@ -751,6 +751,10 @@ impl ControlLoop {
 	}
 
 	fn send_to_client_as(&mut self, payload: &[u8], mode: PacketMode, label: &str) {
+		if let Some(browser) = &self.browser {
+			browser.endpoint.send_event(BrowserEvent::Feedback(payload.to_vec()));
+			return;
+		}
 		if let Some(peer_id) = self.peers.active() {
 			let keys = self.keys_rx.borrow().clone();
 			send_to_peer(&mut self.host, peer_id, &keys, &mut self.cipher, payload, mode, label);
@@ -840,7 +844,19 @@ impl ControlLoop {
 		let Some(browser) = self.browser.as_mut() else {
 			return Ok(());
 		};
-		let (commands, left) = browser.next_commands().await;
+		// What the session has for the browser must not wait for its next command.
+		let (commands, left) = tokio::select! {
+			biased;
+			() = pointer_changed(&mut self.cursor), if self.client_pointer.is_some() => {
+				self.send_pointer().await;
+				return Ok(());
+			},
+			event = clipboard_changed(&mut self.clipboard) => {
+				self.share_copy(event).await;
+				return Ok(());
+			},
+			commands = browser.next_commands() => commands,
+		};
 		for command in commands {
 			match command {
 				BrowserCommand::Start => self.start_streams(),
@@ -851,6 +867,7 @@ impl ControlLoop {
 				BrowserCommand::InvalidateReferenceFrames { first, last } => {
 					self.video.invalidate_reference_frames(first, last);
 				},
+				BrowserCommand::Control(message) => self.follow_browser(&message).await,
 			}
 		}
 		if left {
@@ -859,6 +876,21 @@ impl ControlLoop {
 			self.detach_client().await?;
 		}
 		Ok(())
+	}
+
+	/// The control messages of a network client that a browser may send too.
+	async fn follow_browser(&mut self, message: &[u8]) {
+		match ControlMessage::from_decrypted(message) {
+			Ok(ControlMessage::CursorRequest(Some(request))) => self.follow_cursor_request(request).await,
+			Ok(ControlMessage::Clipboard(Some(frame))) => {
+				let allowed = self.authorization_rx.borrow().permissions().clipboard;
+				if let Some(clipboard) = &mut self.clipboard {
+					clipboard.follow_client(frame, allowed);
+				}
+			},
+			Ok(message) => tracing::debug!(?message, "Ignored a control message of the browser"),
+			Err(error) => tracing::debug!(?error, "Ignored a malformed control message of the browser"),
+		}
 	}
 
 	/// Handle one ENet event; true when the client started its streams.

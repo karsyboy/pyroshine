@@ -1324,6 +1324,59 @@ mod enet {
 		server.stop.wait_shutdown_complete().await;
 	}
 
+	/// A browser gets the pointer as a network client does, and may send only
+	/// the messages it needs.
+	#[tokio::test]
+	async fn a_browser_draws_the_pointer_and_sends_nothing_else() {
+		use crate::session::browser::{BrowserCommand, BrowserEndpoint, BrowserEvent};
+		let mut server = Server::start(60);
+		let (endpoint, mut link) = BrowserEndpoint::new();
+		server.authorization_tx.send_replace(
+			StreamAuthorization::new(AuthorizationGeneration::new(2), CLIENT_IP.into())
+				.unwrap()
+				.with_browser(Some(endpoint)),
+		);
+		let control = |bytes: &[u8]| BrowserCommand::Control(bytes.to_vec());
+		// Malformed, then a request that only network clients make: both are ignored.
+		link.commands.send(control(&[1, 2, 3])).await.unwrap();
+		link.commands.send(control(&key_down_a())).await.unwrap();
+		link.commands
+			.send(control(&plaintext_control(0x5540, &[1, 1, 96, 0])))
+			.await
+			.unwrap();
+		let deadline = std::time::Instant::now() + Duration::from_secs(5);
+		while server.separations.try_recv() != Ok(true) {
+			assert!(std::time::Instant::now() < deadline, "the compositor is told");
+			tokio::time::sleep(Duration::from_millis(5)).await;
+		}
+		assert_eq!(server.presses(), 0, "input has a message of its own");
+		server.cursor_tx.send_replace(Some(CursorView {
+			shape: CursorShape::Default,
+			visible: true,
+			position: (1, 2),
+			clip: None,
+			warps: 0,
+		}));
+		let event = tokio::time::timeout(Duration::from_secs(5), link.events.recv())
+			.await
+			.expect("the browser gets the pointer");
+		let Some(BrowserEvent::Feedback(message)) = event else {
+			panic!("{event:?}");
+		};
+		assert_eq!((&message[..2], message[5]), (&0x5541u16.to_le_bytes()[..], 1));
+
+		drop(link);
+		let deadline = std::time::Instant::now() + Duration::from_secs(5);
+		while server.separations.try_recv() != Ok(false) {
+			assert!(
+				std::time::Instant::now() < deadline,
+				"the frames show the pointer again"
+			);
+			tokio::time::sleep(Duration::from_millis(5)).await;
+		}
+		server.cancel().await;
+	}
+
 	#[tokio::test]
 	async fn a_closed_browser_link_detaches_the_session_for_resume() {
 		use crate::session::browser::BrowserEndpoint;

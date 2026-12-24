@@ -68,6 +68,9 @@ pub enum BrowserCommand {
 	RequestKeyFrame,
 	/// The frames from `first` were lost; `last` is the newest frame the browser saw.
 	InvalidateReferenceFrames { first: u32, last: u32 },
+	/// A control message as a Nightjar client sends it: type and length (u16, little-endian), then
+	/// the body. The pointer (0x5540) and the clipboard (0x5508) are served.
+	Control(Vec<u8>),
 }
 
 /// What the session tells the browser, besides video and audio.

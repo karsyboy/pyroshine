@@ -45,8 +45,9 @@
 //! | browser | 4 stop | none: end the session |
 //! | browser | 5 ping | browser time f64 (ms) |
 //! | browser | 6 invalidate | first frame u32, last frame u32: frames from `first` were lost, and `last` is the newest frame seen |
+//! | browser | 7 control | a control message of Nightjar's: its type u16, then its body: the pointer (0x5540) and the clipboard (0x5508) |
 //! | server | 1 ready | JSON [`StreamParams`] |
-//! | server | 2 feedback | a Moonlight feedback packet (rumble and so on) |
+//! | server | 2 feedback | a Moonlight feedback packet (rumble and so on), or a control message of Nightjar's (the pointer 0x5541, the clipboard 0x5508): type u16, length u16, body |
 //! | server | 3 ended | the reason, UTF-8 |
 //! | server | 4 pong | the browser time f64 from the ping, server time u64 (µs) |
 //! | server | 5 error | what went wrong, UTF-8 |
@@ -201,6 +202,8 @@ const CLIENT_KEY_FRAME: u8 = 3;
 const CLIENT_STOP: u8 = 4;
 const CLIENT_PING: u8 = 5;
 const CLIENT_INVALIDATE: u8 = 6;
+/// An extension control message: its type (u16, little-endian), then its body.
+const CLIENT_CONTROL: u8 = 7;
 
 const SERVER_READY: u8 = 1;
 const SERVER_FEEDBACK: u8 = 2;
@@ -935,6 +938,15 @@ async fn read_commands(
 					continue;
 				};
 				BrowserCommand::InvalidateReferenceFrames { first, last }
+			},
+			CLIENT_CONTROL => {
+				let Some((kind, body)) = payload.split_first_chunk::<2>() else {
+					continue;
+				};
+				let Ok(length) = u16::try_from(body.len()) else {
+					continue;
+				};
+				BrowserCommand::Control([kind, &length.to_le_bytes(), body].concat())
 			},
 			CLIENT_STOP => {
 				let _ = control.send(ControlEvent::Stop).await;

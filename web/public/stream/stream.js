@@ -16,6 +16,7 @@
 //
 // The Play page (web/src/pages/Play.tsx) opens a stream with `window.MoonshineStream.open(...)`.
 
+import { ExtensionControl } from "./control.js";
 import { FrameShards, parseVideoDatagram } from "./fec.js";
 import { OnScreenPad } from "./stream-pad.js";
 import { gamepadMetadata, mappedButton } from "./stream-gamepad.js";
@@ -24,7 +25,7 @@ const AUDIO_WORKLETS = new URL("./stream-audio.js", import.meta.url).href;
 // Loaded on demand: only a browser with WebGPU decodes PyroWave.
 const PYROWAVE_MODULE = new URL("./pyrowave.js", import.meta.url).href;
 
-const CLIENT = { start: 1, input: 2, keyFrame: 3, stop: 4, ping: 5, invalidate: 6 };
+const CLIENT = { start: 1, input: 2, keyFrame: 3, stop: 4, ping: 5, invalidate: 6, control: 7 };
 const SERVER = { ready: 1, feedback: 2, ended: 3, pong: 4, error: 5, microphone: 6 };
 const DATAGRAM = { video: 1, audio: 2, microphone: 3 };
 
@@ -754,6 +755,8 @@ class Player {
     this.refitting = null;
     this.awaitingFrame = true;
     this.send(CLIENT.start);
+    this.control ??= new ExtensionControl(this, CLIENT.control);
+    this.control.start();
     this.view.focus();
     // A full screen change while it started, or a window that settled after the size was taken.
     if (this.fitPending || (first && this.options.fit)) {
@@ -1564,6 +1567,7 @@ class Player {
   }
 
   onFeedback(payload) {
+    if (this.control?.onFeedback(payload)) return;
     const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
     if (payload.byteLength < 14 || view.getUint16(0, true) !== RUMBLE_DATA) return;
     const slot = view.getUint16(8, true), low = view.getUint16(10, true), high = view.getUint16(12, true);
@@ -1631,6 +1635,7 @@ class Player {
     if (this.closed) return;
     this.closed = true;
     try { this.releaseAll(); } catch { /* The connection is gone. */ }
+    this.control?.close();
     this.stopVibration();
     for (const [target, type, handler, options] of this.listeners) target.removeEventListener(type, handler, options);
     for (const timer of this.timers || []) clearInterval(timer);
