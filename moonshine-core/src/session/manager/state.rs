@@ -93,6 +93,13 @@ pub(super) struct SessionRecord {
 	pub(super) desktop_video: Option<crate::session::capture::portal::DesktopVideoCapabilities>,
 }
 
+impl SessionRecord {
+	/// The limits of the application's stream.
+	pub(super) fn limits(&self) -> crate::session::application::StreamLimits {
+		self.context.application.stream_limits
+	}
+}
+
 pub(super) struct LiveSession<B: SessionBackend> {
 	pub(super) record: SessionRecord,
 	/// `None` only while `transition` has checked the state out.

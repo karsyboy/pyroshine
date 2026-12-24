@@ -757,6 +757,29 @@ async fn a_client_changes_its_mode_during_the_stream() {
 	);
 	assert_eq!(h.calls(Op::ChangeMode), 2, "1280x720 at 90 is still the current mode");
 
+	// The application's limit holds here, too.
+	h.core.backend.mode_refused.store(false, Ordering::SeqCst);
+	h.core
+		.inner
+		.lock()
+		.await
+		.live()
+		.unwrap()
+		.record
+		.streams
+		.as_mut()
+		.unwrap()
+		.0
+		.limits = crate::session::application::StreamLimits {
+		stream_max_fps: Some(60),
+		..Default::default()
+	};
+	assert_eq!(
+		h.core.change_mode(grant.generation(), mode(1920, 1080, 120)).await,
+		Ok(true)
+	);
+	assert_eq!(h.core.backend.modes.lock().unwrap().last().unwrap().video.fps, 60);
+
 	// A client that comes back is compared with the mode that runs.
 	h.core
 		.resume_session(keys(), ResumeRequest::default(), h.client)
@@ -901,6 +924,7 @@ fn video() -> VideoStreamContext {
 		link_mbps: 0,
 		client_link_mbps: 0,
 		pacing_link_mbps: 0,
+		limits: Default::default(),
 	}
 }
 

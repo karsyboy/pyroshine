@@ -126,12 +126,12 @@ describe("library page", () => {
       gamepad_motion_profile: "off", touchpad_mode: "native", touchpad_options_switch: "disabled",
       touchpad_sensitivity: 100, touchpad_scroll: "off", touchpad_press: "on", touchpad_tap: "off",
       touchpad_two_finger: "on", touchpad_corner: "off", frame_limit_mode: "off", frame_limit_method: "proton",
-      frame_limit_fps: 60,
+      frame_limit_fps: 60, stream_max_bitrate_kbps: 20000, stream_max_size: "1920x1080", stream_max_fps: 60, stream_sdr_only: true,
     };
     for (const [path, value] of Object.entries(settings)) {
       expect(renderManual({ [path]: value }), path).toContain("Overrides");
     }
-    expect(renderManual({ touchpad_mode: null, frame_limit_mode: "" })).not.toContain("Overrides");
+    expect(renderManual({ touchpad_mode: null, frame_limit_mode: "", stream_sdr_only: false })).not.toContain("Overrides");
     expect(renderManual({})).not.toContain("Overrides");
   });
 

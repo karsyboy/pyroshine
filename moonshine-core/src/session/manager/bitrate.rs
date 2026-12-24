@@ -84,6 +84,7 @@ impl SessionManager {
 		if live.transition.is_some() {
 			return Err(LiveBitrateRefusal::Transition);
 		}
+		let limits = live.record.limits();
 		let Some(SessionState::Active(active)) = &live.state else {
 			return Err(LiveBitrateRefusal::NoStream);
 		};
@@ -91,7 +92,7 @@ impl SessionManager {
 		match client {
 			Some(_) => {
 				let bitrate = crate::clients::settings::within_limit(&settings, bitrate as usize);
-				rate.request_by_client(generation, bitrate as u32)
+				rate.request_by_client(generation, limits.bitrate(bitrate) as u32)
 			},
 			None => rate.request(generation, bitrate),
 		}

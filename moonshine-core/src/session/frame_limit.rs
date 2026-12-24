@@ -143,14 +143,21 @@ pub struct FrameLimit {
 }
 
 /// Combine the global policy, an application's overrides and the launching
-/// stream's frame rate. `None` means the application launches unchanged.
-pub fn resolve(global: &FrameLimitConfig, application: &FrameLimitOverride, stream_fps: u32) -> Option<FrameLimit> {
+/// stream's frame rate, of which `stream_max` is the application's limit. `None`
+/// means the application launches unchanged.
+pub fn resolve(
+	global: &FrameLimitConfig,
+	application: &FrameLimitOverride,
+	stream_fps: u32,
+	stream_max: Option<u32>,
+) -> Option<FrameLimit> {
 	let mode = application.frame_limit_mode.unwrap_or(global.mode);
 	let fps = match mode {
 		FrameLimitMode::Off => return None,
 		FrameLimitMode::Stream => stream_fps,
 		FrameLimitMode::Custom => application.frame_limit_fps.unwrap_or(global.fps),
 	};
+	let fps = stream_max.map_or(fps, |limit| fps.min(limit));
 	(fps > 0).then_some(FrameLimit {
 		fps: fps.clamp(MIN_FPS, MAX_FPS),
 		method: application.frame_limit_method.unwrap_or(global.method),
@@ -325,10 +332,10 @@ mod tests {
 	#[test]
 	fn off_by_default_and_overrides_win() {
 		let none = FrameLimitOverride::default();
-		assert_eq!(resolve(&FrameLimitConfig::default(), &none, 120), None);
+		assert_eq!(resolve(&FrameLimitConfig::default(), &none, 120, None), None);
 		let stream = global(FrameLimitMode::Stream, 60, FrameLimitMethod::Proton);
 		assert_eq!(
-			resolve(&stream, &none, 120),
+			resolve(&stream, &none, 120, None),
 			Some(FrameLimit {
 				fps: 120,
 				method: FrameLimitMethod::Proton
@@ -339,14 +346,14 @@ mod tests {
 			frame_limit_mode: Some(FrameLimitMode::Off),
 			..Default::default()
 		};
-		assert_eq!(resolve(&stream, &off, 120), None);
+		assert_eq!(resolve(&stream, &off, 120, None), None);
 		let custom = FrameLimitOverride {
 			frame_limit_mode: Some(FrameLimitMode::Custom),
 			frame_limit_fps: Some(90),
 			frame_limit_method: Some(FrameLimitMethod::Mangohud),
 		};
 		assert_eq!(
-			resolve(&FrameLimitConfig::default(), &custom, 120),
+			resolve(&FrameLimitConfig::default(), &custom, 120, None),
 			Some(FrameLimit {
 				fps: 90,
 				method: FrameLimitMethod::Mangohud
@@ -354,7 +361,23 @@ mod tests {
 		);
 		// Custom without an application rate uses the global one.
 		let global_custom = global(FrameLimitMode::Custom, 48, FrameLimitMethod::Proton);
-		assert_eq!(resolve(&global_custom, &none, 120).unwrap().fps, 48);
+		assert_eq!(resolve(&global_custom, &none, 120, None).unwrap().fps, 48);
+	}
+
+	/// A game draws no more than its stream may have, whoever set the frame limit.
+	#[test]
+	fn the_streams_limit_is_never_exceeded() {
+		let custom = global(FrameLimitMode::Custom, 90, FrameLimitMethod::Proton);
+		let none = FrameLimitOverride::default();
+		let fps = |config, max| resolve(config, &none, 120, max).map(|limit| limit.fps);
+		assert_eq!(fps(&custom, Some(60)), Some(60));
+		assert_eq!(fps(&custom, Some(100)), Some(90));
+		let off = global(FrameLimitMode::Off, 90, FrameLimitMethod::Proton);
+		assert_eq!(
+			fps(&off, Some(60)),
+			None,
+			"games that wait for frames follow the stream anyway"
+		);
 	}
 
 	/// The application's own limit comes before the client's, which comes before
@@ -368,7 +391,7 @@ mod tests {
 		};
 		let none = FrameLimitOverride::default();
 		let fps = |limit, application: &FrameLimitOverride| {
-			resolve(&host.for_client(limit), application, 120).map(|limit| (limit.fps, limit.method))
+			resolve(&host.for_client(limit), application, 120, None).map(|limit| (limit.fps, limit.method))
 		};
 		let mangohud = FrameLimitMethod::Mangohud;
 		assert_eq!(fps(None, &none), Some((48, mangohud)));

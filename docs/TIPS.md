@@ -447,6 +447,25 @@ read-only):
 rm -rf ~/.local/share/moonshine/profiles/<name>
 ```
 
+### Limit the stream of one application
+
+A game may be too slow at the size of your TV, or need no more than 60 FPS. Set limits for
+it in the web interface under **Applications**, or in the configuration:
+
+```toml
+[[application]]
+title = "Desktop"
+command = ["/usr/bin/startplasma-wayland"]
+stream_max_fps = 60              # the highest frame rate
+stream_max_size = "1920x1080"    # the largest screen the application gets
+stream_max_bitrate_kbps = 20000  # the highest bitrate
+stream_sdr_only = true           # never HDR
+```
+
+Each one is optional. They hold for every device, whatever it asks for. Where the device has
+a limit of its own, the lower one counts. For a game that a scanner found, put them into an
+[override](CONFIGURATION.md#application_override).
+
 ### Leave a Steam stream from Steam's power menu
 
 With `-steamos3` in the Steam command (the default), Steam's power menu offers

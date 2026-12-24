@@ -567,6 +567,48 @@ fn launch_fields(section: &str, scanner: bool) -> Vec<FieldSpec> {
 	]
 }
 
+/// What an application's stream may have at most, whatever the client asks for.
+fn stream_limit_fields(section: &str) -> Vec<FieldSpec> {
+	vec![
+		Field::new(
+			"stream_max_bitrate_kbps",
+			section,
+			"Highest bitrate",
+			"For streams of the application, whatever the device asks for. A lower limit of the device still counts.",
+			optional(integer(500.0, 4_000_000.0, Some("kbit/s")), ""),
+		)
+		.advanced()
+		.0,
+		Field::new(
+			"stream_max_size",
+			section,
+			"Largest screen",
+			"The screen the application gets for a larger stream, such as 1920x1080. The picture is enlarged to the size of the stream.",
+			text(true, Some("1920x1080"), &["1280x720", "1920x1080", "2560x1440"]),
+		)
+		.advanced()
+		.0,
+		Field::new(
+			"stream_max_fps",
+			section,
+			"Highest frame rate",
+			"For streams of the application, whatever the device asks for. A frame limit above it counts as this one.",
+			optional(integer(10.0, 1000.0, Some("FPS")), ""),
+		)
+		.advanced()
+		.0,
+		Field::new(
+			"stream_sdr_only",
+			section,
+			"SDR only",
+			"The application and its stream are SDR, also for a device that asks for HDR.",
+			FieldKind::Bool,
+		)
+		.advanced()
+		.0,
+	]
+}
+
 fn application_fields() -> Vec<FieldSpec> {
 	let section = "applications";
 	let mut fields = vec![
@@ -631,6 +673,7 @@ fn application_fields() -> Vec<FieldSpec> {
 		.0,
 	];
 	fields.extend(launch_fields(section, false));
+	fields.extend(stream_limit_fields(section));
 	fields.extend(controller_fields().map(|(path, label, help, kind)| {
 		Field::new(
 			&format!("gamepad_{path}"),
@@ -1011,6 +1054,10 @@ pub(crate) mod tests {
 			"boxart": "/tmp/art.png",
 			"output_scale": 1.5,
 			"host_gamepads": true,
+			"stream_max_bitrate_kbps": 50000,
+			"stream_max_size": "1920x1080",
+			"stream_max_fps": 60,
+			"stream_sdr_only": true,
 			"gamepad_emulation": "dualshock4",
 			"gamepad_sony_transport": "usb",
 			"gamepad_xbox_fallback": "xbox_elite",

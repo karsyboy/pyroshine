@@ -207,7 +207,9 @@ fn apply_reconfigurations(
 				refresh_rate,
 				hdr,
 				capture_pacing,
+				picture,
 			} = request.mode;
+			state.client_cursor.set_picture(picture);
 			// A pacing-only change (another client, or VRR toggled) keeps
 			// the output, its damage tracking and the clients' wl_output.
 			let result = if state.output_mode_matches(width, height, refresh_rate, hdr) {

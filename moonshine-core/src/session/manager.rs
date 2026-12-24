@@ -418,6 +418,11 @@ impl SessionManager {
 		self.core.requested_hdr_mode().await
 	}
 
+	/// The limits of the live application's stream.
+	pub(crate) async fn stream_limits(&self) -> crate::session::application::StreamLimits {
+		self.core.stream_limits().await
+	}
+
 	/// What DESCRIBE offers beyond stock Moonlight for the live session.
 	pub(crate) async fn offers(&self) -> crate::extensions::SessionOffers {
 		let offers = self.core.offers().await;

@@ -292,7 +292,8 @@ impl Webserver {
 			}
 		}
 
-		let hdr = request.hdr_mode == Some(true);
+		let limits = application.stream_limits;
+		let hdr = request.hdr_mode == Some(true) && limits.allows_hdr();
 		if application.mode == SessionMode::Desktop && hdr {
 			// The client negotiates its codec profile before it launches. The
 			// stream keeps that format and carries the desktop's SDR frames
@@ -310,8 +311,8 @@ impl Webserver {
 				application,
 				application_id,
 				launch_metadata,
-				resolution: (request.display.width, request.display.height),
-				refresh_rate: request.display.refresh_rate,
+				resolution: limits.screen(request.display.width, request.display.height),
+				refresh_rate: limits.fps(request.display.refresh_rate),
 				keys: SessionKeys::Keys(request.keys),
 				audio_channels: request.audio_channels,
 				audio_channel_mask: request.audio_channel_mask,

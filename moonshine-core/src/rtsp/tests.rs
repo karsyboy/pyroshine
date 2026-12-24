@@ -98,6 +98,78 @@ mod negotiation_domains {
 		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 	}
 
+	/// The application's limits and the client's hold for every request, and a
+	/// client that comes back with the same wishes gets the same stream.
+	#[tokio::test]
+	async fn an_applications_limits_hold_for_every_client() {
+		use crate::healthcheck::{CODEC_HEVC_MAIN10, CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR};
+		use crate::session::capture::CapturePacing;
+		let shutdown = ShutdownManager::new();
+		let manager = SessionManager::for_test(shutdown.clone());
+		let limits = "title = 'Game'\ncommand = ['game']\nstream_max_bitrate_kbps = 50000\n\
+		              stream_max_size = '1920x1080'\nstream_max_fps = 60\nstream_sdr_only = true";
+		let context = crate::session::SessionContext {
+			application: toml::from_str(limits).unwrap(),
+			application_id: 1,
+			launch_metadata: Default::default(),
+			resolution: (1920, 1080),
+			refresh_rate: 60,
+			hdr: false,
+			hdr_mode: Some(true),
+			audio_channels: crate::session::stream::audio::AudioChannels::Stereo,
+			audio_channel_mask: 3,
+			client_ip: "127.0.0.1".parse().unwrap(),
+			client_identity: None,
+			options: Default::default(),
+			browser: None,
+			keys: crate::session::SessionKeys::Keys(
+				crate::session::SessionKeyData::from_params(&"07".repeat(16), "1").unwrap(),
+			),
+		};
+		let _foreground = manager.reporting_session_for_test(context).await;
+		let grant = manager.authorize_client_for_test("127.0.0.1".parse().unwrap()).await;
+		let mut server = RtspServer::for_test(manager, RtspLimits::default());
+		server.supported_codecs =
+			CODEC_HEVC | CODEC_HEVC_MAIN10 | CODEC_PYROWAVE | CODEC_PYROWAVE_444 | CODEC_PYROWAVE_HDR;
+		let negotiate = async |overrides: &[(&str, &str)]| {
+			let negotiated = server.negotiate(sdp(overrides).as_bytes(), &grant).await;
+			negotiated.unwrap_or_else(|refusal| panic!("{refusal:?}")).video
+		};
+		let hdr = ("x-nv-video[0].dynamicRangeMode", "1");
+		let video = negotiate(&[hdr]).await;
+		// The client's decoder gets the size and bit depth that it was set up for.
+		assert_eq!((video.width, video.height, video.fps), (3840, 2160, 60));
+		assert!(video.bitrate <= 50_000_000, "{}", video.bitrate);
+		assert_eq!((video.format.hdr, video.format.bit_depth.bits()), (false, 10));
+		let output = video.output_mode(CapturePacing::Fixed);
+		assert_eq!(
+			(output.width, output.height, output.picture),
+			(1920, 1080, (3840, 2160))
+		);
+		assert!(video.changed_fields(&negotiate(&[hdr]).await).is_empty());
+		// Above the limit nothing is a change, below it is.
+		assert!(
+			video
+				.changed_fields(&negotiate(&[hdr, ("x-nv-video[0].maxFPS", "90")]).await)
+				.is_empty()
+		);
+		assert_eq!(
+			video.changed_fields(&negotiate(&[hdr, ("x-nv-video[0].maxFPS", "30")]).await)[0],
+			"fps"
+		);
+
+		// PyroWave's format stays HDR10, for a picture without HDR.
+		let mut pyrowave: Vec<(&str, &str)> = include_str!("../../tests/protocol/nightjar-announce.sdp")
+			.lines()
+			.filter_map(|line| line.strip_prefix("a=")?.split_once(':'))
+			.collect();
+		pyrowave.push(hdr);
+		let video = negotiate(&pyrowave).await;
+		assert!(video.format.hdr && !video.output_mode(CapturePacing::Fixed).hdr);
+		assert!(video.bitrate <= 50_000_000 && video.fps <= 60);
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
 	/// Nightjar asks for PyroWave in limited range unless its *full range*
 	/// setting is on, and converts with that setting rather than the
 	/// bitstream header, so the host encodes the requested range.

@@ -137,6 +137,20 @@ A `/resume` of a game that runs with another Steam account than the client's own
 carries `<clientWarning>steam_account_kept</clientWarning>` and `<clientWarningMessage>`, which
 Nightjar shows once the stream runs.
 
+## Limits of one application
+
+The operator can also [limit the stream of an application](TIPS.md#limit-the-stream-of-one-application).
+Pyroshine applies the limits to the launch, the ANNOUNCE, `/bitrate` and a change of the frame
+rate during the stream, and clients need nothing for it:
+
+- **Bitrate and frame rate** are lowered as if the client had asked for less.
+- **Size.** The stream keeps the size of the ANNOUNCE, because clients set their decoders up for
+  it. Only the application's screen is smaller, and the encoder enlarges it.
+- **HDR.** H.264, HEVC and AV1 become 10-bit SDR, so the decoder's profile stays. PyroWave
+  keeps its HDR10 format and carries SDR content, with HDR mode off for clients that follow it.
+
+A reconnect is compared after the limits, so a client that asks for the same gets a fast resume.
+
 ## Sound on the PC too
 
 A client that launches or resumes with `localAudioPlayMode=1` (Nightjar's **Keep PC audio

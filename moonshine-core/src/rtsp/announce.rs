@@ -3,6 +3,7 @@
 
 use crate::healthcheck::{codec_profile_labels, supports_video_format};
 use crate::session::ClientOptions;
+use crate::session::application::StreamLimits;
 use crate::session::authorization::{ML_FF_SESSION_ID_V1, StreamAuthorization};
 use crate::session::failure::{Problem, SEE_SERVICE_LOG};
 use crate::session::negotiation;
@@ -31,7 +32,8 @@ use super::sdp::{get_optional_sdp_attribute, get_sdp_attribute, parse_sdp, uniqu
 
 /// Why an ANNOUNCE is refused: what the client is told, and what the operator
 /// is when the client can show no more than the RTSP status.
-struct Refusal {
+#[derive(Debug)]
+pub(super) struct Refusal {
 	status: StatusCode,
 	/// Response body for clients that log it.
 	body: Option<String>,
@@ -110,6 +112,14 @@ impl OutputRequest {
 	}
 }
 
+/// The accepted streams of an ANNOUNCE.
+pub(super) struct Announced {
+	pub(super) video: VideoStreamContext,
+	pub(super) audio: AudioStreamContext,
+	session_id_v1: bool,
+	encryption_mode: EncryptionMode,
+}
+
 struct Encryption {
 	/// What the policy asked for.
 	mode: EncryptionMode,
@@ -159,20 +169,12 @@ impl RtspServer {
 	/// Negotiate the streams a client announces and hand them to the session
 	/// manager. Nothing in the session changes before every value is accepted.
 	async fn announce(&self, body: &[u8], grant: &StreamAuthorization) -> Result<(), Refusal> {
-		let sdp = parse_sdp(body).map_err(|error| {
-			tracing::warn!("Failed to parse ANNOUNCE request as SDP session: {error}");
-			Refusal::malformed()
-		})?;
-		tracing::trace!("Received SDP session from ANNOUNCE request: {sdp:#?}");
-
-		let output = OutputRequest::parse(&sdp)?;
-		let encryption = self.negotiate_encryption(&sdp, grant)?;
-		let mut video = self.negotiate_video(&sdp, &output, &encryption, grant).await?;
-		let audio = self.negotiate_audio(&sdp, &encryption, grant.options()).await?;
-		self.fit_conventional_bitrate(&mut video, &audio);
-
-		let client_features: u32 = get_optional_sdp_attribute(&sdp, "x-ml-general.featureFlags").unwrap_or(0);
-		let session_id_v1 = client_features & ML_FF_SESSION_ID_V1 != 0;
+		let Announced {
+			video,
+			audio,
+			session_id_v1,
+			encryption_mode,
+		} = self.negotiate(body, grant).await?;
 		self.session_manager
 			.set_stream_context(grant, video, audio, session_id_v1)
 			.await
@@ -184,9 +186,41 @@ impl RtspServer {
 				)
 			})?;
 		self.session_manager
-			.record_encryption_mode(grant, encryption.mode)
+			.record_encryption_mode(grant, encryption_mode)
 			.await;
 		Ok(())
+	}
+
+	/// The streams that a client's ANNOUNCE asks for, within every limit.
+	pub(super) async fn negotiate(&self, body: &[u8], grant: &StreamAuthorization) -> Result<Announced, Refusal> {
+		let sdp = parse_sdp(body).map_err(|error| {
+			tracing::warn!("Failed to parse ANNOUNCE request as SDP session: {error}");
+			Refusal::malformed()
+		})?;
+		tracing::trace!("Received SDP session from ANNOUNCE request: {sdp:#?}");
+
+		let mut output = OutputRequest::parse(&sdp)?;
+		let limits = self.session_manager.stream_limits().await;
+		if output.fps > limits.fps(output.fps) {
+			tracing::info!(
+				requested_fps = output.fps,
+				fps = limits.fps(output.fps),
+				"Lowering the frame rate to the application's limit"
+			);
+			output.fps = limits.fps(output.fps);
+		}
+		let encryption = self.negotiate_encryption(&sdp, grant)?;
+		let mut video = self.negotiate_video(&sdp, &output, limits, &encryption, grant).await?;
+		let audio = self.negotiate_audio(&sdp, &encryption, grant.options()).await?;
+		self.fit_conventional_bitrate(&mut video, &audio);
+
+		let client_features: u32 = get_optional_sdp_attribute(&sdp, "x-ml-general.featureFlags").unwrap_or(0);
+		Ok(Announced {
+			video,
+			audio,
+			session_id_v1: client_features & ML_FF_SESSION_ID_V1 != 0,
+			encryption_mode: encryption.mode,
+		})
 	}
 
 	/// The current authorized generation's address selects the policy. Malformed
@@ -231,6 +265,7 @@ impl RtspServer {
 		&self,
 		sdp: &Session,
 		output: &OutputRequest,
+		limits: StreamLimits,
 		encryption: &Encryption,
 		grant: &StreamAuthorization,
 	) -> Result<VideoStreamContext, Refusal> {
@@ -253,12 +288,12 @@ impl RtspServer {
 		})?;
 		let settings = &grant.options().settings;
 		let requested = bitrate;
-		let bitrate = crate::clients::settings::within_limit(settings, requested);
+		let bitrate = crate::clients::settings::within_limit(settings, limits.bitrate(requested));
 		if bitrate < requested {
 			tracing::info!(
 				requested_bitrate_bps = requested,
 				bitrate_bps = bitrate,
-				"Lowering the bitrate to this client's limit"
+				"Lowering the bitrate to the limit of this client or of the application"
 			);
 		}
 		let minimum_fec_packets = required(sdp, "x-nv-vqos[0].fec.minRequiredFecPackets")?;
@@ -331,6 +366,7 @@ impl RtspServer {
 			link_mbps: link_budget::host_link_mbps(grant.client_ip()),
 			client_link_mbps: pyrowave.client_link_mbps,
 			pacing_link_mbps: 0,
+			limits,
 		};
 		if codec == VideoCodec::PyroWave {
 			self.fit_pyrowave_to_link(&mut video);

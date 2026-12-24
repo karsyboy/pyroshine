@@ -501,6 +501,10 @@ layouts stay. Desktop Mode always uses the desktop's own layout.
 | `frame_limit_mode` | optional `"off"`, `"stream"` or `"custom"`; unset uses [`[frame_limit]`](#frame_limit) | Frame limiting for this application. `"off"` opts out of a global limit. |
 | `frame_limit_fps` | optional integer `10`–`1000` | Frame rate for `"custom"`; unset uses `frame_limit.fps`. |
 | `frame_limit_method` | optional `"proton"` or `"mangohud"` | Limiter for this application; unset uses `frame_limit.method`. |
+| `stream_max_bitrate_kbps` | optional integer `500`–`4000000` | The highest video bitrate of the application's streams in kbit/s, whatever the client asks for. A client's own [highest bitrate](MANAGEMENT.md#manage-clients) still counts if it is lower. PyroWave needs a high one. |
+| `stream_max_size` | optional string such as `"1920x1080"` | The largest screen the application gets, for a game that is too slow at the client's size. A larger stream keeps its size, and the encoder enlarges the picture, so every client can show it. The screen keeps the stream's shape: `2560x1600` becomes `1728x1080`. |
+| `stream_max_fps` | optional integer `10`–`1000` | The highest frame rate of the application's streams. A frame limit above it counts as this one. |
+| `stream_sdr_only` | boolean, `false` | The application and its streams are SDR, also for a client that asks for HDR. |
 
 Commands are argument arrays rather than shell scripts. For shell syntax,
 variable expansion, pipes, or redirection, explicitly run a shell, for example

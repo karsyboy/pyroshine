@@ -142,6 +142,7 @@ pub(crate) fn scan(config: &LutrisApplicationScannerConfig) -> SourceScan {
 			stderr: config.stderr.clone(),
 			launch_timeout_secs: config.launch_timeout_secs,
 			frame_limit: config.frame_limit.clone(),
+			stream_limits: Default::default(),
 			gamepad: Default::default(),
 			env: config.env.clone(),
 			profile: config.profile.clone(),

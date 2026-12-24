@@ -41,6 +41,9 @@ pub(super) struct ClientCursor {
 	shape: Option<(ImageSource, Option<CursorShape>)>,
 	/// See [`CursorView::warps`].
 	warps: u64,
+	/// The size of the client's picture, once it is known. It is larger than the
+	/// output when the application's screen is limited.
+	picture: Option<(u32, u32)>,
 }
 
 impl ClientCursor {
@@ -50,7 +53,12 @@ impl ClientCursor {
 			separate: false,
 			shape: None,
 			warps: 0,
+			picture: None,
 		}
+	}
+
+	pub(super) fn set_picture(&mut self, picture: (u32, u32)) {
+		self.picture = Some(picture);
 	}
 
 	/// Whether the client draws the pointer, so frames must not show it.
@@ -166,12 +174,19 @@ impl MoonshineCompositor {
 		let (x, y) = self
 			.input_output_scale()
 			.map_or((1.0, 1.0), |(transform, _)| (transform.scale_x, transform.scale_y));
+		// And then the encoder enlarges it.
+		let (picture_x, picture_y) = self.client_cursor.picture.map_or((1.0, 1.0), |(width, height)| {
+			(
+				f64::from(width) / f64::from(self.width.max(1)),
+				f64::from(height) / f64::from(self.height.max(1)),
+			)
+		});
 		let pixels = |length: i32, factor: f64| (f64::from(length) * scale * factor).round().max(1.0) as u32;
 		Some(ImageSource {
 			surface: surface.id(),
 			commit,
 			hotspot: hotspot.unwrap_or_default(),
-			size: (pixels(size.w, x), pixels(size.h, y)),
+			size: (pixels(size.w, x * picture_x), pixels(size.h, y * picture_y)),
 		})
 	}
 

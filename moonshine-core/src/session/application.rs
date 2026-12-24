@@ -13,6 +13,7 @@ use crate::session::manager::SessionShutdownReason;
 mod config;
 mod environment;
 mod exit;
+mod limits;
 
 use self::config::check_commands;
 pub(crate) use self::config::validate_prep_commands;
@@ -20,6 +21,7 @@ pub use self::config::{ApplicationConfig, PrepCommand, SessionMode, default_laun
 pub(crate) use self::environment::make_envs;
 use self::environment::{base_environment, env_value, frame_limit_environment};
 use self::exit::{ExitReport, ExitStatus, output_hint, spawn_exit_monitor};
+pub(crate) use self::limits::{ScreenSize, StreamLimits};
 
 /// Upper bound of [`stop_application_unit`]. The session manager's teardown allows exactly this
 /// long.

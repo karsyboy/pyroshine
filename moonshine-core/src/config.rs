@@ -214,6 +214,7 @@ impl Config {
 		for application in &self.applications {
 			let owner = format!("application '{}'", application.title);
 			application.frame_limit.validate(&owner)?;
+			application.stream_limits.validate(&owner)?;
 			application.gamepad.validate(&owner)?;
 			crate::session::application::validate_environment(&application.env, &owner)?;
 			crate::session::application::validate_prep_commands(&application.prep_command, &owner)?;

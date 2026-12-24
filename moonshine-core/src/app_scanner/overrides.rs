@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ScannerKind;
 use crate::session::application::{
-	ApplicationConfig, PrepCommand, SessionMode, validate_environment, validate_prep_commands,
+	ApplicationConfig, PrepCommand, ScreenSize, SessionMode, StreamLimits, validate_environment, validate_prep_commands,
 };
 use crate::session::frame_limit::{FrameLimitMethod, FrameLimitMode, FrameLimitOverride};
 use crate::session::stream::control::input::{
@@ -93,6 +93,14 @@ pub struct ApplicationOverride {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub frame_limit_method: Option<FrameLimitMethod>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub stream_max_bitrate_kbps: Option<u32>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub stream_max_size: Option<ScreenSize>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub stream_max_fps: Option<u32>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub stream_sdr_only: Option<bool>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub(crate) gamepad_emulation: Option<GamepadEmulation>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub(crate) gamepad_sony_transport: Option<SonyTransport>,
@@ -139,6 +147,15 @@ pub struct ApplicationOverride {
 }
 
 impl ApplicationOverride {
+	fn stream_limits(&self) -> StreamLimits {
+		StreamLimits {
+			stream_max_bitrate_kbps: self.stream_max_bitrate_kbps,
+			stream_max_size: self.stream_max_size,
+			stream_max_fps: self.stream_max_fps,
+			stream_sdr_only: self.stream_sdr_only.unwrap_or_default(),
+		}
+	}
+
 	fn gamepad(&self) -> GamepadOverride {
 		GamepadOverride {
 			gamepad_emulation: self.gamepad_emulation,
@@ -221,6 +238,7 @@ impl ApplicationOverride {
 			frame_limit_method: self.frame_limit_method,
 		}
 		.validate(&owner)?;
+		self.stream_limits().validate(&owner)?;
 		self.gamepad().validate(&owner)?;
 		if let Some(profile) = &self.profile {
 			crate::sandbox::profiles::validate_name(profile).map_err(|e| format!("profile of {owner}: {e}"))?;
@@ -304,6 +322,8 @@ impl ApplicationOverride {
 		if let Some(value) = &self.host_gamepads {
 			app.host_gamepads = *value;
 		}
+		// Scanners set none.
+		app.stream_limits = self.stream_limits();
 		app.gamepad = self.gamepad();
 		if self.clear.contains(&ClearField::FrameLimitMode) {
 			app.frame_limit.frame_limit_mode = None;

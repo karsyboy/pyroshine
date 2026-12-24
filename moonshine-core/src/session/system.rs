@@ -388,7 +388,9 @@ impl InitializedSession {
 			});
 		};
 		let pulse_socket_path = audio.pulse_socket_path.clone();
-		let extra_env = application_environment::snapshot(&context, capabilities.hdr());
+		let limits = context.application.stream_limits;
+		let hdr = capabilities.hdr() && limits.allows_hdr();
+		let extra_env = application_environment::snapshot(&context, hdr);
 
 		if launch_stop.is_shutdown_triggered() {
 			return Err(SessionFailure::cancelled());
@@ -407,13 +409,14 @@ impl InitializedSession {
 					wayland_display: display.wayland_display.clone(),
 					// Keep HDR-capable application paths enabled so a later reconnect can
 					// switch SDR/HDR without relaunching the application.
-					hdr: capabilities.hdr(),
+					hdr,
 					// Fixed for the application's lifetime: a resume at another frame
 					// rate keeps the limit the launching stream set.
 					frame_limit: frame_limit::resolve(
 						&frame_limit.for_client(context.options.settings.frame_limit),
 						&context.application.frame_limit,
 						context.refresh_rate,
+						limits.stream_max_fps,
 					),
 					extra_env,
 				},
@@ -468,10 +471,11 @@ impl LaunchedSession {
 	) -> Result<(), StreamError> {
 		self.capture.validate_video(video.format)?;
 		self.capture.set_scaling_fit(video.format.codec != VideoCodec::PyroWave);
-		let effective_hdr = self.capture.reconfigure(video.output_mode(capture_pacing)).await?;
-		if !hdr_state_acceptable(video.format.hdr, effective_hdr, self.capture.capabilities().hdr()) {
+		let output = video.output_mode(capture_pacing);
+		let effective_hdr = self.capture.reconfigure(output).await?;
+		if !hdr_state_acceptable(output.hdr, effective_hdr, self.capture.capabilities().hdr()) {
 			tracing::warn!(
-				requested_hdr = video.format.hdr,
+				requested_hdr = output.hdr,
 				effective_hdr,
 				"Compositor could not apply the negotiated HDR mode; refusing PLAY"
 			);
@@ -655,10 +659,11 @@ impl ActiveSession {
 		self.capture.validate_video(context.format)?;
 		self.capture
 			.set_scaling_fit(context.format.codec != VideoCodec::PyroWave);
-		let effective_hdr = self.capture.reconfigure(context.output_mode(capture_pacing)).await?;
-		if !hdr_state_acceptable(context.format.hdr, effective_hdr, self.capture.capabilities().hdr()) {
+		let output = context.output_mode(capture_pacing);
+		let effective_hdr = self.capture.reconfigure(output).await?;
+		if !hdr_state_acceptable(output.hdr, effective_hdr, self.capture.capabilities().hdr()) {
 			tracing::warn!(
-				requested_hdr = context.format.hdr,
+				requested_hdr = output.hdr,
 				effective_hdr,
 				"Compositor could not apply the negotiated HDR mode"
 			);

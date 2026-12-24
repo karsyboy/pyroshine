@@ -1179,7 +1179,7 @@ mod tests {
 		for requested in [true, false] {
 			request.hdr = requested;
 			let start = negotiate(&management, &request, peer).unwrap();
-			let video = start.video.select_game().unwrap();
+			let video = start.video.select_game(true).unwrap();
 			let params = stream_params(&video, &start.audio, 20);
 			assert_eq!(start.launch_metadata.requested_hdr, Some(requested));
 			assert_eq!(start.launch_metadata.application_key, "manual:0");
@@ -1215,7 +1215,7 @@ mod tests {
 			game_codecs: CODEC_AV1_MAIN8 | CODEC_AV1_MAIN10,
 			game_hdr: true,
 		};
-		let game = offer.select_game().unwrap();
+		let game = offer.select_game(true).unwrap();
 		assert_eq!(game.format.codec, VideoCodec::Av1);
 		assert!(game.format.hdr);
 		let desktop = offer.select_desktop(CODEC_H264 | CODEC_HEVC).unwrap();

@@ -2859,6 +2859,77 @@
               "section": "applications"
             },
             {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "For streams of the application, whatever the device asks for. A lower limit of the device still counts.",
+              "kind": {
+                "max": 4000000.0,
+                "min": 500.0,
+                "optional": true,
+                "type": "integer",
+                "unit": "kbit/s"
+              },
+              "label": "Highest bitrate",
+              "path": "stream_max_bitrate_kbps",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "The screen the application gets for a larger stream, such as 1920x1080. The picture is enlarged to the size of the stream.",
+              "kind": {
+                "optional": true,
+                "placeholder": "1920x1080",
+                "suggestions": [
+                  "1280x720",
+                  "1920x1080",
+                  "2560x1440"
+                ],
+                "type": "text"
+              },
+              "label": "Largest screen",
+              "path": "stream_max_size",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "For streams of the application, whatever the device asks for. A frame limit above it counts as this one.",
+              "kind": {
+                "max": 1000.0,
+                "min": 10.0,
+                "optional": true,
+                "type": "integer",
+                "unit": "FPS"
+              },
+              "label": "Highest frame rate",
+              "path": "stream_max_fps",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "The application and its stream are SDR, also for a device that asks for HDR.",
+              "kind": {
+                "type": "bool"
+              },
+              "label": "SDR only",
+              "path": "stream_sdr_only",
+              "required": false,
+              "section": "applications"
+            },
+            {
               "advanced": false,
               "applies_when": [],
               "caution": null,
@@ -3752,6 +3823,77 @@
               },
               "label": "Profile",
               "path": "profile",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "For streams of the application, whatever the device asks for. A lower limit of the device still counts.",
+              "kind": {
+                "max": 4000000.0,
+                "min": 500.0,
+                "optional": true,
+                "type": "integer",
+                "unit": "kbit/s"
+              },
+              "label": "Highest bitrate",
+              "path": "stream_max_bitrate_kbps",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "The screen the application gets for a larger stream, such as 1920x1080. The picture is enlarged to the size of the stream.",
+              "kind": {
+                "optional": true,
+                "placeholder": "1920x1080",
+                "suggestions": [
+                  "1280x720",
+                  "1920x1080",
+                  "2560x1440"
+                ],
+                "type": "text"
+              },
+              "label": "Largest screen",
+              "path": "stream_max_size",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "For streams of the application, whatever the device asks for. A frame limit above it counts as this one.",
+              "kind": {
+                "max": 1000.0,
+                "min": 10.0,
+                "optional": true,
+                "type": "integer",
+                "unit": "FPS"
+              },
+              "label": "Highest frame rate",
+              "path": "stream_max_fps",
+              "required": false,
+              "section": "applications"
+            },
+            {
+              "advanced": true,
+              "applies_when": [],
+              "caution": null,
+              "heading": null,
+              "help": "The application and its stream are SDR, also for a device that asks for HDR.",
+              "kind": {
+                "type": "bool"
+              },
+              "label": "SDR only",
+              "path": "stream_sdr_only",
               "required": false,
               "section": "applications"
             },

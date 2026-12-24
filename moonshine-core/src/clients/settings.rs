@@ -11,7 +11,7 @@ use crate::session::frame_limit;
 use crate::session::stream::audio::ListeningChoice;
 
 /// In kbit/s. Less is no picture, more no network.
-const BITRATE_LIMITS: std::ops::RangeInclusive<u32> = 500..=4_000_000;
+pub(crate) const BITRATE_LIMITS: std::ops::RangeInclusive<u32> = 500..=4_000_000;
 
 pub(crate) fn validate(settings: &ClientSettings) -> Result<(), String> {
 	if settings
