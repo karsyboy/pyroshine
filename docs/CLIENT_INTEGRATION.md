@@ -322,6 +322,21 @@ connection: a resuming client that sends none gets the standard layouts. A
 value that is not a valid layout (counts Opus cannot use, a mapping that
 leaves a coded channel out) is logged and ignored.
 
+### 7.1.4 surround
+
+`<AudioLayouts>15` in `/serverinfo`, and `a=x-rl-audio.layout714` and
+`a=x-rl-audio.layout714Hq` in DESCRIBE, say that a client may ask for 12 channels:
+those of 7.1, then top front left and right, and top rear left and right. DESCRIBE
+also lists both layouts as `surround-params`, after those of the other layouts and
+with commas (`12,8,4,0,1,2,3,4,5,6,7,8,9,10,11`), because the usual form has one digit
+for each number. Clients without 7.1.4 look for their own channel count and skip
+these lines. The high-quality layout uses 176 kbit/s a channel, the most that fits
+Moonlight's audio packets.
+
+An application that plays fewer channels leaves the other speakers silent. One that
+opened 7.1.4 keeps playing after a client with fewer speakers took over: its height
+channels are then mixed into the speakers below them on the same side.
+
 ### Lossless sound
 
 `<AudioCodecs>3` in `/serverinfo` and `a=x-rl-audio.codecs:3` in DESCRIBE offer PCM
@@ -329,18 +344,18 @@ beside Opus. `x-rl-audio.codec:2` in ANNOUNCE picks it: 48 kHz, 16 bits, little
 endian, interleaved in Moonlight's channel order, with the FEC and encryption of
 Opus packets. Two framings exist:
 
-| ANNOUNCE | Stereo | 5.1 | 7.1 | RTP timestamp counts |
-| --- | --- | --- | --- | --- |
-| `x-rl-audio.codec:2` | 5 ms | 2 ms | 1 ms | milliseconds |
-| and `x-rl-audio.pcmFormat:48000,16` | 300 samples | 100 | 75 | samples of a channel |
+| ANNOUNCE | Stereo | 5.1 | 7.1 | 7.1.4 | RTP timestamp counts |
+| --- | --- | --- | --- | --- | --- |
+| `x-rl-audio.codec:2` | 5 ms | 2 ms | 1 ms | 1 ms | milliseconds |
+| and `x-rl-audio.pcmFormat:48000,16` | 300 samples | 100 | 75 | 50 | samples of a channel |
 
 `48000,16` is the only format that `a=x-rl-audio.pcmFormats` offers. The client does
 not wait for an answer, so a codec or format that was not offered fails ANNOUNCE
 with 400. 16-bit sound reaches the client bit for bit while one application plays at
 full volume without night mode.
 
-With parity and packet headers, stereo takes about 2.4 Mbit/s and 7.1 about
-9.6 Mbit/s. The video encoder gives up as much, but at most a fifth of the client's
+With parity and packet headers, stereo takes about 2.4 Mbit/s, 7.1 about
+9.6 Mbit/s and 7.1.4 about 14.2 Mbit/s. The video encoder gives up as much, but at most a fifth of the client's
 bitrate, as for Opus.
 
 ### Repeated audio packets

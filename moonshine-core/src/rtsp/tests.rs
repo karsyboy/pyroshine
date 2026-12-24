@@ -206,6 +206,11 @@ mod negotiation_domains {
 				("x-nv-audio.surround.enable", "1"),
 				("x-nv-audio.surround.numChannels", "8"),
 			][..],
+			&[
+				("x-nv-audio.surround.enable", "1"),
+				("x-nv-audio.surround.numChannels", "12"),
+				("x-nv-audio.surround.channelMask", "63039"),
+			][..],
 			&[("x-rl-audio.codec", "2")][..],
 			&[
 				("x-rl-audio.codec", "2"),
@@ -1075,6 +1080,30 @@ async fn describe_advertises_the_clients_surround_layout() {
 	assert_eq!(layouts(&client, '6'), ["642014235", "642014523"]);
 	assert_eq!(layouts(&client, '2'), layouts(&standard, '2'));
 	assert_eq!(layouts(&client, '8'), layouts(&standard, '8'));
+	shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+}
+
+/// 7.1.4 comes after the layouts that every client knows, normal quality first,
+/// and moonlight-common-c's search for its own channel count finds what it did before.
+#[tokio::test]
+async fn describe_lists_seven_one_four_where_other_clients_skip_it() {
+	use super::*;
+	let shutdown = ShutdownManager::new();
+	let server = RtspServer::for_test(SessionManager::for_test(shutdown.clone()), RtspLimits::default());
+	let description = server.description();
+	let found = |channels: u8| -> Vec<&str> {
+		let prefix = format!("a=fmtp:97 surround-params={channels}");
+		(description.split(prefix.as_str()).skip(1))
+			.map(|rest| rest.lines().next().unwrap())
+			.collect()
+	};
+	assert_eq!(found(6), ["42014235", "60012345"]);
+	assert_eq!(found(8), ["5301467235", "8001234567"]);
+	assert_eq!(
+		found(12),
+		[",8,4,0,1,2,3,4,5,6,7,8,9,10,11", ",12,0,0,1,2,3,4,5,6,7,8,9,10,11"]
+	);
+	assert!(description.find("surround-params=8") < description.find("surround-params=12,"));
 	shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
 }
 

@@ -463,7 +463,7 @@ impl RtspServer {
 		let quality_flag: u8 = get_optional_sdp_attribute(sdp, "x-nv-audio.surround.AudioQuality").unwrap_or(1);
 		let requested_layout = self.session_manager.requested_audio_layout().await;
 		let (channels, channel_mask) = negotiated_audio_layout(sdp, requested_layout)
-			.map_err(|reason| Refusal::audio(&reason, "Choose stereo, 5.1 or 7.1 audio in the client."))?;
+			.map_err(|reason| Refusal::audio(&reason, "Choose stereo, 5.1, 7.1 or 7.1.4 audio in the client."))?;
 		// DESCRIBE advertised the same layout, from the same launch or resume.
 		let surround_params = self.session_manager.requested_surround_params().await;
 		let mut audio_config = AudioConfig::from_channels(channels, channel_mask, quality_flag != 0)

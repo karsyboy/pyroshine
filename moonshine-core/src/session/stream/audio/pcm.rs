@@ -7,9 +7,9 @@
 //! type 97 with the same audio FEC and encryption as Opus. Two framings exist:
 //!
 //! - without `x-rl-audio.pcmFormat` (the usual case): 5 ms a packet for stereo, 2 ms for 5.1 and
-//!   1 ms for 7.1. The RTP timestamp steps by these milliseconds, as for Opus.
+//!   1 ms for 7.1 and 7.1.4. The RTP timestamp steps by these milliseconds, as for Opus.
 //! - with `x-rl-audio.pcmFormat:48000,16`: as many sample frames as 1200 bytes hold (300 for
-//!   stereo, 100 for 5.1, 75 for 7.1). The RTP timestamp steps by that number of
+//!   stereo, 100 for 5.1, 75 for 7.1, 50 for 7.1.4). The RTP timestamp steps by that number of
 //!   sample frames.
 //!
 //! The client does not wait for an answer to its choice, so a PCM format the host does not send
@@ -204,10 +204,11 @@ impl PcmPacker {
 mod tests {
 	use super::*;
 
-	const LAYOUTS: [AudioChannels; 3] = [
+	const LAYOUTS: [AudioChannels; 4] = [
 		AudioChannels::Stereo,
 		AudioChannels::Surround51,
 		AudioChannels::Surround71,
+		AudioChannels::Surround714,
 	];
 
 	#[test]
@@ -253,7 +254,7 @@ mod tests {
 
 	#[test]
 	fn millisecond_packets_match_the_layouts() {
-		let expected = [(2, 240, 960, 5), (6, 96, 1152, 2), (8, 48, 768, 1)];
+		let expected = [(2, 240, 960, 5), (6, 96, 1152, 2), (8, 48, 768, 1), (12, 48, 1152, 1)];
 		for (channels, (count, frames, bytes, step)) in LAYOUTS.into_iter().zip(expected) {
 			let framing = PcmFraming::Milliseconds;
 			assert_eq!(channels as usize, count);
@@ -267,7 +268,7 @@ mod tests {
 
 	#[test]
 	fn frame_packets_fill_1200_bytes() {
-		let expected = [(300, 6250), (100, 2083), (75, 1563)];
+		let expected = [(300, 6250), (100, 2083), (75, 1563), (50, 1042)];
 		for (channels, (frames, us)) in LAYOUTS.into_iter().zip(expected) {
 			let framing = PcmFraming::Frames;
 			assert_eq!(framing.frames_per_packet(channels), frames);

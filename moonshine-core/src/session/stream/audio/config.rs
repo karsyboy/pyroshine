@@ -92,6 +92,9 @@ impl AudioQuality {
 			(AudioChannels::Surround71, Self::Standard) => OPUS_SURROUND71.bitrate,
 			(AudioChannels::Surround71, Self::High) => 768_000,
 			(AudioChannels::Surround71, Self::Maximum) => 1_024_000,
+			(AudioChannels::Surround714, Self::Standard) => OPUS_SURROUND714.bitrate,
+			(AudioChannels::Surround714, Self::High) => 850_000,
+			(AudioChannels::Surround714, Self::Maximum) => 1_056_000,
 		}
 	}
 }
@@ -103,6 +106,8 @@ pub enum AudioChannels {
 	Stereo = 2,
 	Surround51 = 6,
 	Surround71 = 8,
+	/// 7.1 with four height speakers, for clients that list it.
+	Surround714 = 12,
 }
 
 impl From<u8> for AudioChannels {
@@ -110,6 +115,7 @@ impl From<u8> for AudioChannels {
 		match value {
 			6 => Self::Surround51,
 			8 => Self::Surround71,
+			12 => Self::Surround714,
 			_ => Self::Stereo,
 		}
 	}
@@ -121,7 +127,7 @@ pub struct OpusStreamConfig {
 	pub channels: AudioChannels,
 	pub streams: u8,
 	pub coupled_streams: u8,
-	pub mapping: [u8; 8],
+	pub mapping: [u8; 12],
 	pub bitrate: u32,
 }
 
@@ -130,7 +136,7 @@ pub(crate) const OPUS_STEREO: OpusStreamConfig = OpusStreamConfig {
 	channels: AudioChannels::Stereo,
 	streams: 1,
 	coupled_streams: 1,
-	mapping: [0, 1, 0, 0, 0, 0, 0, 0],
+	mapping: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
 	bitrate: 96_000,
 };
 
@@ -138,7 +144,7 @@ pub(crate) const OPUS_HIGH_STEREO: OpusStreamConfig = OpusStreamConfig {
 	channels: AudioChannels::Stereo,
 	streams: 1,
 	coupled_streams: 1,
-	mapping: [0, 1, 0, 0, 0, 0, 0, 0],
+	mapping: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
 	bitrate: 512_000,
 };
 
@@ -146,7 +152,7 @@ pub(crate) const OPUS_SURROUND51: OpusStreamConfig = OpusStreamConfig {
 	channels: AudioChannels::Surround51,
 	streams: 4,
 	coupled_streams: 2,
-	mapping: [0, 1, 4, 5, 2, 3, 0, 0],
+	mapping: [0, 1, 4, 5, 2, 3, 0, 0, 0, 0, 0, 0],
 	bitrate: 256_000,
 };
 
@@ -154,7 +160,7 @@ pub(crate) const OPUS_HIGH_SURROUND51: OpusStreamConfig = OpusStreamConfig {
 	channels: AudioChannels::Surround51,
 	streams: 6,
 	coupled_streams: 0,
-	mapping: [0, 1, 2, 3, 4, 5, 0, 0],
+	mapping: [0, 1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0],
 	bitrate: 1_536_000,
 };
 
@@ -162,7 +168,7 @@ pub(crate) const OPUS_SURROUND71: OpusStreamConfig = OpusStreamConfig {
 	channels: AudioChannels::Surround71,
 	streams: 5,
 	coupled_streams: 3,
-	mapping: [0, 1, 4, 5, 6, 7, 2, 3],
+	mapping: [0, 1, 4, 5, 6, 7, 2, 3, 0, 0, 0, 0],
 	bitrate: 450_000,
 };
 
@@ -170,9 +176,41 @@ pub(crate) const OPUS_HIGH_SURROUND71: OpusStreamConfig = OpusStreamConfig {
 	channels: AudioChannels::Surround71,
 	streams: 8,
 	coupled_streams: 0,
-	mapping: [0, 1, 2, 3, 4, 5, 6, 7],
+	mapping: [0, 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0],
 	bitrate: 2_048_000,
 };
+
+/// 7.1.4: the pairs of 7.1, with center and LFE as one, and the four heights mono.
+pub(crate) const OPUS_SURROUND714: OpusStreamConfig = OpusStreamConfig {
+	channels: AudioChannels::Surround714,
+	streams: 8,
+	coupled_streams: 4,
+	mapping: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+	bitrate: 600_000,
+};
+
+/// A mono stream per channel, at 176 kbit/s each: more would not fit Moonlight's
+/// packets, and the encoder would then starve the last channels.
+pub(crate) const OPUS_HIGH_SURROUND714: OpusStreamConfig = OpusStreamConfig {
+	channels: AudioChannels::Surround714,
+	streams: 12,
+	coupled_streams: 0,
+	mapping: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+	bitrate: 2_112_000,
+};
+
+impl OpusStreamConfig {
+	/// `channels,streams,coupled streams,mapping...`: the form that also carries
+	/// channel numbers above 9.
+	pub(crate) fn comma_params(&self) -> String {
+		[self.channels as u8, self.streams, self.coupled_streams]
+			.iter()
+			.chain(&self.mapping[..self.channels as usize])
+			.map(u8::to_string)
+			.collect::<Vec<_>>()
+			.join(",")
+	}
+}
 
 /// All standard configurations, ordered for RTSP DESCRIBE emission.
 pub(crate) const ALL_AUDIO_CONFIGS: [&OpusStreamConfig; 6] = [
@@ -255,7 +293,7 @@ pub struct SurroundParams {
 	pub channels: AudioChannels,
 	pub streams: u8,
 	pub coupled_streams: u8,
-	pub mapping: [u8; 8],
+	pub mapping: [u8; 12],
 }
 
 impl SurroundParams {
@@ -285,7 +323,7 @@ impl SurroundParams {
 				coupled_streams,
 			});
 		}
-		let mut mapping = [0u8; 8];
+		let mut mapping = [0u8; 12];
 		let mut seen: u16 = 0;
 		for (slot, index) in mapping.iter_mut().zip(3..bytes.len()) {
 			let coded = digit(index);
@@ -338,6 +376,8 @@ impl AudioConfig {
 			(AudioChannels::Surround51, true) => OPUS_HIGH_SURROUND51,
 			(AudioChannels::Surround71, false) => OPUS_SURROUND71,
 			(AudioChannels::Surround71, true) => OPUS_HIGH_SURROUND71,
+			(AudioChannels::Surround714, false) => OPUS_SURROUND714,
+			(AudioChannels::Surround714, true) => OPUS_HIGH_SURROUND714,
 			(_, false) => OPUS_STEREO,
 			(_, true) => OPUS_HIGH_STEREO,
 		};
@@ -449,7 +489,7 @@ mod tests {
 		let webos = SurroundParams::parse("642014523").unwrap();
 		assert_eq!(webos.channels, AudioChannels::Surround51);
 		assert_eq!((webos.streams, webos.coupled_streams), (4, 2));
-		assert_eq!(webos.mapping, [0, 1, 4, 5, 2, 3, 0, 0]);
+		assert_eq!(webos.mapping[..8], [0, 1, 4, 5, 2, 3, 0, 0]);
 
 		let stereo = SurroundParams::parse("21101").unwrap();
 		assert_eq!(stereo.channels, AudioChannels::Stereo);
@@ -458,7 +498,16 @@ mod tests {
 		let surround71 = SurroundParams::parse("85301456723").unwrap();
 		assert_eq!(surround71.channels, AudioChannels::Surround71);
 		assert_eq!((surround71.streams, surround71.coupled_streams), (5, 3));
-		assert_eq!(surround71.mapping, [0, 1, 4, 5, 6, 7, 2, 3]);
+		assert_eq!(surround71.mapping[..8], [0, 1, 4, 5, 6, 7, 2, 3]);
+	}
+
+	#[test]
+	fn seven_one_four_is_described_in_the_comma_form() {
+		assert_eq!(OPUS_SURROUND714.comma_params(), "12,8,4,0,1,2,3,4,5,6,7,8,9,10,11");
+		assert_eq!(
+			OPUS_HIGH_SURROUND714.comma_params(),
+			"12,12,0,0,1,2,3,4,5,6,7,8,9,10,11"
+		);
 	}
 
 	#[test]
@@ -490,7 +539,7 @@ mod tests {
 			(config.stream_config.streams, config.stream_config.coupled_streams),
 			(4, 2)
 		);
-		assert_eq!(config.stream_config.mapping, [0, 1, 4, 5, 2, 3, 0, 0]);
+		assert_eq!(config.stream_config.mapping[..8], [0, 1, 4, 5, 2, 3, 0, 0]);
 		assert_eq!(config.stream_config.bitrate, OPUS_HIGH_SURROUND51.bitrate);
 		// libopus accepts it with the high-quality bitrate, as the encoder sets it.
 		let mut encoder = opus::MSEncoder::new(

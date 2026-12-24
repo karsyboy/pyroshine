@@ -683,6 +683,7 @@ mod tests {
 			(AudioChannels::Stereo, false, 10),
 			(AudioChannels::Surround51, true, 5),
 			(AudioChannels::Surround71, true, 10),
+			(AudioChannels::Surround714, false, 5),
 			(AudioChannels::Stereo, true, 5),
 		]
 		.into_iter()
@@ -926,6 +927,7 @@ mod tests {
 			AudioChannels::Stereo,
 			AudioChannels::Surround51,
 			AudioChannels::Surround71,
+			AudioChannels::Surround714,
 		] {
 			for high_quality in [false, true] {
 				let base = AudioConfig::from_channels(channels, 0, high_quality);
@@ -985,6 +987,69 @@ mod tests {
 				.bitrate,
 			96_000
 		);
+	}
+
+	/// A tone for each channel comes out of the client's decoder on its own channel,
+	/// in every layout, quality and packet duration, and no channel is starved.
+	#[test]
+	fn every_channel_keeps_its_place_through_opus() {
+		use crate::session::stream::audio::{AudioChannels, AudioConfig};
+		let hz = |channel: usize| 400.0 + 200.0 * channel as f64;
+		for channels in [
+			AudioChannels::Stereo,
+			AudioChannels::Surround51,
+			AudioChannels::Surround71,
+			AudioChannels::Surround714,
+		] {
+			for (high_quality, packet_duration_ms) in [(false, 5), (false, 10), (true, 5), (true, 10)] {
+				let count = channels as usize;
+				let context = AudioStreamContext {
+					packet_duration_ms,
+					audio_config: AudioConfig::from_channels(channels, 0, high_quality),
+					..Default::default()
+				};
+				let layout = &context.audio_config.stream_config;
+				let mapping = &layout.mapping[..count];
+				let mut decoder =
+					opus::MSDecoder::new(48_000, layout.streams, layout.coupled_streams, mapping).unwrap();
+				let mut encoder = create_encoder(48_000, &context).unwrap();
+				let frames = 48 * packet_duration_ms as usize;
+				let mut encoded = [0; MAX_OPUS_PAYLOAD_SIZE];
+				let mut heard = vec![0f32; 48_000 * count];
+				for (n, out) in heard.chunks_mut(frames * count).enumerate() {
+					let sound: Vec<f32> = (0..frames * count)
+						.map(|i| {
+							let at = (n * frames + i / count) as f64 / 48_000.0;
+							(at * hz(i % count) * std::f64::consts::TAU).sin() as f32 * 0.25
+						})
+						.collect();
+					let size = encoder.encode_float(&sound, &mut encoded).unwrap();
+					decoder.decode_float(&encoded[..size], out, false).unwrap();
+				}
+				// The level of `tone` on `channel`, in the last half second.
+				let level = |channel: usize, tone: usize| {
+					let (mut sine, mut cosine) = (0f64, 0f64);
+					for frame in 24_000..48_000 {
+						let sample = f64::from(heard[frame * count + channel]);
+						let (s, c) = (frame as f64 / 48_000.0 * hz(tone) * std::f64::consts::TAU).sin_cos();
+						sine += sample * s;
+						cosine += sample * c;
+					}
+					sine.hypot(cosine) / 12_000.0
+				};
+				for channel in 0..count {
+					let own = level(channel, channel);
+					let others = (0..count)
+						.filter(|tone| *tone != channel)
+						.map(|tone| level(channel, tone));
+					let loudest = others.fold(0.0, f64::max);
+					assert!(
+						(0.2..0.3).contains(&own) && loudest < 0.03,
+						"{channels:?} high_quality={high_quality} {packet_duration_ms} ms, channel {channel}: {own} {loudest}"
+					);
+				}
+			}
+		}
 	}
 
 	#[test]

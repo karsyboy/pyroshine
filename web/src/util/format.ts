@@ -58,6 +58,8 @@ export function channels(count: number): string {
       return "5.1 surround";
     case 8:
       return "7.1 surround";
+    case 12:
+      return "7.1.4 surround";
     default:
       return `${count} channels`;
   }

@@ -3,7 +3,7 @@
 use crate::extensions::{SessionOffers, describe_lines};
 use crate::healthcheck::{CODEC_PYROWAVE, CODEC_PYROWAVE_444, CODEC_PYROWAVE_HDR, CODEC_PYROWAVE_MASK};
 use crate::session::stream::audio::AudioChannels;
-use crate::session::stream::audio::{ALL_AUDIO_CONFIGS, SurroundParams};
+use crate::session::stream::audio::{ALL_AUDIO_CONFIGS, OPUS_HIGH_SURROUND714, OPUS_SURROUND714, SurroundParams};
 use crate::session::stream::encryption::EncryptionMode;
 use crate::session::stream::video::pyrowave_protocol::BITSTREAM_ID;
 use std::net::IpAddr;
@@ -124,6 +124,12 @@ impl RtspServer {
 				params.push_str(&format!("{}", m));
 			}
 			result.push_str(&format!("a=fmtp:97 surround-params={}\r\n", params));
+		}
+		// 7.1.4 has channel numbers above 9, so its values are separated by commas,
+		// as other hosts and clients with 7.1.4 write them. moonlight-common-c looks
+		// for the lines that start with its own channel count (6 or 8) and skips these.
+		for config in [OPUS_SURROUND714, OPUS_HIGH_SURROUND714] {
+			result.push_str(&format!("a=fmtp:97 surround-params={}\r\n", config.comma_params()));
 		}
 		// Apollo's microphone offer: the mono Opus rtpmap is what clients look
 		// for, after the `m=audio` line naming the port. Clients without

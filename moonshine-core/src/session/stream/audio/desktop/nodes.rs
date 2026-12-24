@@ -35,6 +35,20 @@ fn positions(channels: u8) -> &'static [u32] {
 			spa_sys::SPA_AUDIO_CHANNEL_SL,
 			spa_sys::SPA_AUDIO_CHANNEL_SR,
 		],
+		12 => &[
+			spa_sys::SPA_AUDIO_CHANNEL_FL,
+			spa_sys::SPA_AUDIO_CHANNEL_FR,
+			spa_sys::SPA_AUDIO_CHANNEL_FC,
+			spa_sys::SPA_AUDIO_CHANNEL_LFE,
+			spa_sys::SPA_AUDIO_CHANNEL_RL,
+			spa_sys::SPA_AUDIO_CHANNEL_RR,
+			spa_sys::SPA_AUDIO_CHANNEL_SL,
+			spa_sys::SPA_AUDIO_CHANNEL_SR,
+			spa_sys::SPA_AUDIO_CHANNEL_TFL,
+			spa_sys::SPA_AUDIO_CHANNEL_TFR,
+			spa_sys::SPA_AUDIO_CHANNEL_TRL,
+			spa_sys::SPA_AUDIO_CHANNEL_TRR,
+		],
 		1 => &[spa_sys::SPA_AUDIO_CHANNEL_MONO],
 		_ => &[spa_sys::SPA_AUDIO_CHANNEL_FL, spa_sys::SPA_AUDIO_CHANNEL_FR],
 	}
@@ -287,5 +301,7 @@ mod tests {
 		assert_eq!(positions(2).len(), 2);
 		assert_eq!(positions(6)[3], spa_sys::SPA_AUDIO_CHANNEL_LFE);
 		assert_eq!(positions(8)[7], spa_sys::SPA_AUDIO_CHANNEL_SR);
+		assert_eq!(positions(12)[..8], *positions(8));
+		assert_eq!(positions(12)[11], spa_sys::SPA_AUDIO_CHANNEL_TRR);
 	}
 }

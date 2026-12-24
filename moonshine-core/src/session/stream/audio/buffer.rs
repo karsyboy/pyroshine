@@ -5,6 +5,9 @@ use pulseaudio::protocol::{self as pulse, ChannelPosition};
 use rubato::Resampler as _;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 
+/// The most channels of an output layout: 7.1.4.
+pub(crate) const MAX_CHANNELS: usize = 12;
+
 /// Output frames per resampler call until the first drain sets the clock's
 /// tick size: 5 ms at the 48 kHz sink rate.
 const INITIAL_RESAMPLE_FRAMES: usize = 240;
@@ -266,13 +269,13 @@ where
 			return;
 		}
 		if self.mixer.gains.is_none()
-			&& F::CHANNELS <= 8
+			&& F::CHANNELS <= MAX_CHANNELS
 			&& !vol.is_empty()
 			&& matches!(
 				self.sample_spec.format,
 				pulse::SampleFormat::Float32Le | pulse::SampleFormat::S16Le
 			) {
-			let mut ch_vol = [0.0f32; 8];
+			let mut ch_vol = [0.0f32; MAX_CHANNELS];
 			for (ch, slot) in ch_vol.iter_mut().take(F::CHANNELS).enumerate() {
 				*slot = vol[ch % vol.len()];
 			}
@@ -424,6 +427,20 @@ pub(crate) fn output_positions(channels: usize) -> &'static [ChannelPosition] {
 			SideLeft,
 			SideRight,
 		],
+		12 => &[
+			FrontLeft,
+			FrontRight,
+			FrontCenter,
+			Lfe,
+			RearLeft,
+			RearRight,
+			SideLeft,
+			SideRight,
+			TopFrontLeft,
+			TopFrontRight,
+			TopRearLeft,
+			TopRearRight,
+		],
 		_ => &[FrontLeft, FrontRight],
 	}
 }
@@ -539,6 +556,8 @@ fn stereo_gains(position: ChannelPosition) -> (f32, f32) {
 		RearCenter => (0.5, 0.5),
 		FrontLeftOfCenter => (1.0, GAIN_CENTER),
 		FrontRightOfCenter => (GAIN_CENTER, 1.0),
+		TopFrontLeft | TopRearLeft => (0.5, 0.0),
+		TopFrontRight | TopRearRight => (0.0, 0.5),
 		// Unknown position: mix equally into both channels at reduced gain.
 		_ => (0.5, 0.5),
 	}
@@ -767,6 +786,34 @@ mod channel_map_tests {
 			out,
 			[1.0 + 3.0 * G + 4.0 * G + 5.0 * G, 2.0 + 3.0 * G + 4.0 * G + 6.0 * G]
 		);
+	}
+
+	/// A game that opened 7.1.4 keeps its heights when the next client has fewer
+	/// speakers, on their own side.
+	#[test]
+	fn heights_reach_their_speakers_or_fold_onto_their_side() {
+		let heights = output_positions(12);
+		let out: [f32; 12] = route(heights);
+		assert_eq!(out, std::array::from_fn(|channel| channel as f32 + 1.0));
+		let out: [f32; 8] = route(heights);
+		assert_eq!(
+			out,
+			[
+				1.0 + 9.0 * G,
+				2.0 + 10.0 * G,
+				3.0,
+				4.0,
+				5.0 + 11.0 * G,
+				6.0 + 12.0 * G,
+				7.0,
+				8.0
+			]
+		);
+		let left: [f32; 2] = route(&[FrontRight, TopFrontLeft, TopRearLeft]);
+		assert_eq!(left, [2.0 * 0.5 + 3.0 * 0.5, 1.0]);
+		// 7.1 in 7.1.4 leaves the heights silent.
+		let out: [f32; 12] = route(output_positions(8));
+		assert_eq!(out[8..], [0.0; 4]);
 	}
 
 	#[test]
