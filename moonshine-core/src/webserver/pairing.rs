@@ -135,6 +135,29 @@ fn declined() -> Response<Full<Bytes>> {
 	super::responses::xml_document("<root status_code=\"200\"><paired>0</paired></root>".into())
 }
 
+/// Why a client that wants to pair does not get on.
+pub(super) enum NotAdmitted {
+	/// The request could not be made or approved.
+	Failed(PairingError),
+	/// Nobody entered the PIN.
+	TimedOut,
+	ShuttingDown,
+	/// It was rejected, or a newer one replaced it.
+	Gone,
+}
+
+/// The request that the operator, or another client, approves.
+pub(super) struct Wish {
+	pub id: String,
+	pub name: Option<String>,
+	/// Moonlight's certificate and salt.
+	pub pem: String,
+	pub salt: [u8; 16],
+	pub pake: Option<crate::clients::pake::Request>,
+	/// The PIN of the pairing link that the client proved to have.
+	pub invited: Option<String>,
+}
+
 /// What pairing needs from the server.
 pub(super) struct Pairing<'a> {
 	pub local_address: Option<SocketAddr>,
@@ -166,6 +189,7 @@ impl Pairing<'_> {
 			(_, Some(id)) => self
 				.clients
 				.pending_approval(id)
+				.filter(|pending| !pending.pake)
 				.map(|pending| (id.clone(), pending.approval)),
 		};
 		let was_approved = cleanup
@@ -218,8 +242,38 @@ impl Pairing<'_> {
 			},
 			None => None,
 		};
-		const NOT_STARTED: &str = "Failed to start pairing client";
-		let approval = new_approval_token().map_err(step_failed(NOT_STARTED))?;
+		let wish = Wish {
+			id,
+			name,
+			pem,
+			salt,
+			pake: None,
+			invited,
+		};
+		self.admit(wish).await.map_err(|reason| match reason {
+			NotAdmitted::Failed(error) => step_failed("Failed to start pairing client")(error),
+			NotAdmitted::TimedOut => "Pairing was not approved in time.".into(),
+			NotAdmitted::ShuttingDown => "Server is shutting down.".into(),
+			NotAdmitted::Gone => "Pairing request expired or was replaced.".into(),
+		})?;
+		Ok(paired_xml_response(format!(
+			"<plaincert>{}</plaincert>",
+			hex::encode(self.server_certificate)
+		)))
+	}
+
+	/// Wait until the client's PIN is entered. Returns the token of its request, which
+	/// is then approved and still pending. It ends if the client goes away meanwhile.
+	pub async fn admit(&self, wish: Wish) -> Result<String, NotAdmitted> {
+		let Wish {
+			id,
+			name,
+			pem,
+			salt,
+			pake,
+			invited,
+		} = wish;
+		let approval = new_approval_token().map_err(NotAdmitted::Failed)?;
 
 		let pin_notify = Arc::new(Notify::new());
 		// Register interest before the request becomes visible to the operator, so a
@@ -247,8 +301,9 @@ impl Pairing<'_> {
 				server_secret: None,
 				server_challenge: None,
 				client_hash: None,
+				pake,
 			})
-			.map_err(step_failed(NOT_STARTED))?;
+			.map_err(NotAdmitted::Failed)?;
 		let mut guard = PairingWaitGuard {
 			manager: self.clients,
 			id: &id,
@@ -258,7 +313,7 @@ impl Pairing<'_> {
 		if let Some(pin) = invited {
 			self.clients
 				.register_pin_with_label(&id, &pin, &approval, None)
-				.map_err(step_failed(NOT_STARTED))?;
+				.map_err(NotAdmitted::Failed)?;
 			tracing::info!(requester = %self.peer_address, "Pairing a client that has the pairing link");
 		} else if self.local_address.is_some() {
 			self.tell_operator();
@@ -268,21 +323,19 @@ impl Pairing<'_> {
 			_ = &mut pin_notified => {},
 			_ = tokio::time::sleep(self.approval_timeout) => {
 				self.clients.cancel_pairing(&id, &approval, PairingOutcome::Expired);
-				return Err("Pairing was not approved in time.".into());
+				return Err(NotAdmitted::TimedOut);
 			},
 			_ = self.shutdown.wait_shutdown_triggered() => {
 				self.clients.cancel_pairing(&id, &approval, PairingOutcome::Cleared);
-				return Err("Server is shutting down.".into());
+				return Err(NotAdmitted::ShuttingDown);
 			},
 		}
 		if !self.clients.approved(&id, &approval) {
-			return Err("Pairing request expired or was replaced.".into());
+			return Err(NotAdmitted::Gone);
 		}
 		guard.approved = true;
-		Ok(paired_xml_response(format!(
-			"<plaincert>{}</plaincert>",
-			hex::encode(self.server_certificate)
-		)))
+		drop(guard);
+		Ok(approval)
 	}
 
 	/// Tell the operator where to approve. Approval needs the web interface's

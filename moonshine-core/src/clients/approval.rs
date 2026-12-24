@@ -61,7 +61,7 @@ impl WrongPins {
 }
 
 /// One device can have all addresses of an IPv6 /64.
-fn network(address: IpAddr) -> IpAddr {
+pub(super) fn network(address: IpAddr) -> IpAddr {
 	match address.to_canonical() {
 		IpAddr::V6(address) => {
 			let [a, b, c, d, ..] = address.segments();
