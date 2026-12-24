@@ -44,8 +44,8 @@ mod process_io;
 mod registry;
 
 use self::mounts::{
-	INIT_PATH, STEAMOS_SESSION_SELECT, hidden_paths, private_runtime, run_entries, sandbox_devices, steam_path,
-	x11_locks, x11_sockets,
+	INIT_PATH, STEAMOS_SESSION_SELECT, hidden_paths, private_runtime, run_entries, sandbox_devices, start_directory,
+	steam_path, x11_locks, x11_sockets,
 };
 pub(in crate::sandbox) use self::mounts::{MountPlan, bwrap_args};
 pub(in crate::sandbox) use self::process_io::{Priority, standard_io};
@@ -580,7 +580,7 @@ async fn start_sandbox(
 		run_entries: run_entries(),
 		home: home.to_path_buf(),
 		profile_home: spec.profile_home.clone(),
-		working_directory: spec.working_directory.clone(),
+		working_directory: start_directory(spec, home),
 		steam_helpers: spec.steam_integration,
 		private_runtime: Some(private_runtime(&runtime_dir, spec)),
 		x11_sockets: x11_sockets(),
@@ -1365,6 +1365,23 @@ mod tests {
 		assert!(pos("/tmp/.X11-unix") < pos("/tmp/.X11-unix/X1"));
 		assert!(!has(&a, &["--bind", "/dev/shm", "/dev/shm"]));
 		assert!(has(&a, &["--chdir", "/home/alice/Games"]));
+	}
+
+	#[test]
+	fn a_profile_without_the_working_directory_starts_in_its_home() {
+		let dir = tempfile::tempdir().unwrap();
+		let (home, profile) = (dir.path().join("home"), dir.path().join("profile"));
+		std::fs::create_dir_all(home.join("Games")).unwrap();
+		std::fs::create_dir_all(&profile).unwrap();
+		let mut spec = hook_spec(&home.join("Games"));
+		let configured = spec.working_directory.clone();
+		assert_eq!(start_directory(&spec, &home), configured);
+		spec.profile_home = Some(profile.clone());
+		assert_eq!(start_directory(&spec, &home), None);
+		std::fs::create_dir(profile.join("Games")).unwrap();
+		assert_eq!(start_directory(&spec, &home), configured);
+		spec.working_directory = Some("/usr".into());
+		assert_eq!(start_directory(&spec, &home).as_deref(), Some("/usr"));
 	}
 
 	#[test]

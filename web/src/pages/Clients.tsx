@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import Alert from "@mui/material/Alert";
+import Autocomplete from "@mui/material/Autocomplete";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
 import Card from "@mui/material/Card";
@@ -297,6 +298,78 @@ function NumberSetting({
   );
 }
 
+/// The names that `validate_name` in `sandbox/profiles.rs` takes.
+const PROFILE_NAME = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$/;
+
+/// What the profile `name` means beside the ones that `others` use.
+export function profileHelp(name: string, others: PairedClient[]): string {
+  if (name === "") {
+    return "Empty: this PC's Steam. With a name, such as anna, games this device starts use a separate Steam with its own sign-in and downloads.";
+  }
+  if (!PROFILE_NAME.test(name)) {
+    return "Use only unaccented letters, digits, dashes, underscores and dots, without spaces or a dot at the start.";
+  }
+  const label = (client: PairedClient) => client.label ?? "another device";
+  const same = others.filter((client) => client.settings.steam_profile === name);
+  if (same.length > 0) return `The same Steam as on ${same.map(label).join(", ")}.`;
+  const similar = others.find((client) => client.settings.steam_profile?.toLowerCase() === name.toLowerCase());
+  if (similar) return `Not the same Steam as “${similar.settings.steam_profile}” on ${label(similar)}: capital letters count.`;
+  return "A separate Steam with its own sign-in and downloads. Applies to the next game this device starts.";
+}
+
+/// The profile's name, saved when the field is left, Enter is pressed or a name of another
+/// device is picked. Empty is `null`.
+function ProfileSetting({
+  value,
+  others,
+  busy,
+  onSave,
+}: {
+  value: string | null;
+  others: PairedClient[];
+  /** While a change is saved. The field keeps the focus, for whoever uses the keyboard. */
+  busy: boolean;
+  onSave: (value: string | null) => void;
+}) {
+  const [text, setText] = useState(value ?? "");
+  const [saved, setSaved] = useState(value);
+  if (value !== saved) {
+    setSaved(value);
+    setText(value ?? "");
+  }
+  const save = (entered: string) => {
+    const name = entered.trim();
+    if ((name === "" || PROFILE_NAME.test(name)) && name !== (value ?? "")) onSave(name || null);
+  };
+  const name = text.trim();
+  return (
+    <Autocomplete
+      freeSolo
+      options={[...new Set(others.flatMap((client) => client.settings.steam_profile ?? []))].sort()}
+      value={value}
+      inputValue={text}
+      readOnly={busy}
+      onInputChange={(_, input) => setText(input)}
+      onChange={(_, picked) => save(picked ?? "")}
+      onBlur={() => save(text)}
+      renderInput={(params) => (
+        <TextField
+          {...params}
+          label="Steam profile"
+          placeholder="This PC's Steam"
+          error={name !== "" && !PROFILE_NAME.test(name)}
+          helperText={profileHelp(name, others)}
+          slotProps={{
+            ...params.slotProps,
+            inputLabel: { ...params.slotProps.inputLabel, shrink: true },
+            htmlInput: { ...params.slotProps.htmlInput, maxLength: 64, spellCheck: false, autoCapitalize: "none" },
+          }}
+        />
+      )}
+    />
+  );
+}
+
 /// How one client's streams differ from the settings. Each change saves at once.
 export function ClientSettingsPanel({ client }: { client: PairedClient }) {
   const daemon = useDaemon();
@@ -373,6 +446,12 @@ export function ClientSettingsPanel({ client }: { client: PairedClient }) {
             onSave={(fps) => fps !== null && void change({ frame_limit: { fps: Math.round(fps) } })}
           />
         )}
+        <ProfileSetting
+          value={settings.steam_profile}
+          others={(daemon.clients?.clients ?? []).filter((other) => other.fingerprint !== client.fingerprint)}
+          busy={busy}
+          onSave={(steam_profile) => void change({ steam_profile })}
+        />
       </Box>
     </Box>
   );
@@ -506,6 +585,7 @@ function ClientRow({ client }: { client: PairedClient }) {
       >
         {client.label ?? "This client"} will need to pair again before it can connect.
         {streaming && " If it owns the running session, that ends too."}
+        {client.settings.steam_profile && ` The Steam profile “${client.settings.steam_profile}” with its games stays on this PC.`}
       </ConfirmDialog>
     </Box>
   );

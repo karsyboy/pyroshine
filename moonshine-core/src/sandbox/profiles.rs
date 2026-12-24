@@ -10,25 +10,26 @@ use std::path::{Path, PathBuf};
 const MAX_NAME_LENGTH: usize = 64;
 
 /// Check a profile name. A name becomes a folder name, so it can only hold letters, digits, `_`,
-/// `-` and `.`, and it cannot start with `.`.
+/// `-` and `.`, and it cannot start with `.`. The error quotes the name with control characters
+/// escaped: D-Bus disconnects a service that replies with a NUL.
 pub fn validate_name(name: &str) -> Result<(), String> {
 	if name.is_empty() {
 		return Err("A profile name cannot be empty.".to_string());
 	}
 	if name.len() > MAX_NAME_LENGTH {
 		return Err(format!(
-			"The profile name \"{name}\" is too long (more than {MAX_NAME_LENGTH} characters)."
+			"A profile name cannot be longer than {MAX_NAME_LENGTH} characters."
 		));
 	}
 	if name.starts_with('.') {
-		return Err(format!("The profile name \"{name}\" cannot start with a dot."));
+		return Err(format!("The profile name {name:?} cannot start with a dot."));
 	}
 	if let Some(c) = name
 		.chars()
 		.find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
 	{
 		return Err(format!(
-			"The profile name \"{name}\" contains \"{c}\". Use only letters, digits, \"_\", \"-\" and \".\"."
+			"The profile name {name:?} contains {c:?}. Use only letters, digits, \"_\", \"-\" and \".\"."
 		));
 	}
 	Ok(())
@@ -150,6 +151,8 @@ mod tests {
 		for name in ["", ".", "..", ".hidden", "a/b", "../etc", "a b", "é", &"a".repeat(65)] {
 			assert!(validate_name(name).is_err(), "{name:?}");
 		}
+		let error = validate_name("a\0\n").unwrap_err();
+		assert!(!error.contains(char::is_control), "{error:?}");
 	}
 
 	#[test]

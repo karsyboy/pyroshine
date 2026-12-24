@@ -398,6 +398,8 @@ async fn changes_need_this_origin_and_the_session_csrf_token() {
 	assert_eq!(browser.send("POST", path, &[], Some(&body)).await.status, 403);
 	assert_eq!(browser.post(path, change(20_000)).await.status, 404);
 	assert_eq!(browser.post(path, change(1)).await.status, 422);
+	let outside = json!({ "fingerprint": "00".repeat(32), "settings": { "steam_profile": "../alice" } });
+	assert_eq!(browser.post(path, outside).await.status, 422);
 }
 
 #[tokio::test]
@@ -427,6 +429,7 @@ async fn a_backup_restores_the_settings_after_a_check() {
 		.unwrap();
 	let settings = moonshine_management::dto::ClientSettings {
 		night_mode: Some(true),
+		steam_profile: Some("alice".into()),
 		..Default::default()
 	};
 	server.clients.set_settings(&fingerprint, &settings).unwrap();

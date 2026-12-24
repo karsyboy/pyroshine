@@ -566,7 +566,13 @@ async fn paired_clients_are_listed_renamed_and_revoked_through_trust_state() {
 			.iter()
 			.any(|client| client.fingerprint == fingerprint && client.settings == limited)
 	);
-	for refused in ["{\"max_bitrate_kbps\":1}", "{\"frame_limit\":\"sometimes\"}"] {
+	for refused in [
+		"{\"max_bitrate_kbps\":1}",
+		"{\"frame_limit\":\"sometimes\"}",
+		"{\"steam_profile\":\"\"}",
+		"{\"steam_profile\":\"a\\u0000\"}",
+		"{\"steam_profile\":\"../../etc\"}",
+	] {
 		assert_eq!(
 			error_kind(proxy.set_client_settings(&fingerprint, refused).await.unwrap_err()),
 			"invalid"

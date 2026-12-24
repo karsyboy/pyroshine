@@ -50,6 +50,12 @@ pub(crate) fn launches_steam(command: &[String]) -> bool {
 	}
 }
 
+/// Whether `command` starts the Steam client or, through another program or a
+/// shell line, opens one of its links (`steam://rungameid/<id>`).
+pub(crate) fn runs_steam(command: &[String]) -> bool {
+	launches_steam(command) || command.iter().any(|argument| argument.contains("steam://"))
+}
+
 /// The first live process named `steam` owned by `uid` under `proc_root`.
 ///
 /// `/proc/<pid>` is owned by the process's effective user, so other users'
@@ -181,6 +187,30 @@ mod tests {
 		assert!(!launches_steam(&command(&["/usr/bin/lutris", "lutris:rungameid/42"])));
 		assert!(!launches_steam(&command(&["/usr/bin/steamtinkerlaunch"])));
 		assert!(!launches_steam(&[]));
+	}
+
+	#[test]
+	fn steam_and_its_games_run_steam_also_through_another_program() {
+		for arguments in [
+			&["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"][..],
+			&["steam", "-gamepadui"],
+			// A non-Steam shortcut has a 64-bit ID.
+			&["/usr/bin/steam", "steam://rungameid/14264378017361854464"],
+			&["/usr/bin/flatpak", "run", "com.valvesoftware.Steam"],
+			&["gamemoderun", "xdg-open", "steam://rungameid/70"],
+			&["/bin/sh", "-c", "MANGOHUD=1 steam steam://rungameid/70"],
+		] {
+			assert!(runs_steam(&command(arguments)), "{arguments:?}");
+		}
+		for arguments in [
+			&["/usr/bin/steamlink"][..],
+			&["/usr/bin/lutris", "lutris:rungameid/42"],
+			&["/usr/bin/firefox", "https://store.steampowered.com"],
+			&["/usr/bin/mpv", "/home/u/steam"],
+			&[],
+		] {
+			assert!(!runs_steam(&command(arguments)), "{arguments:?}");
+		}
 	}
 
 	#[test]

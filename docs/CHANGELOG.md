@@ -48,6 +48,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Nightjar knows that the host runs Linux.** Its shortcut menu then shows names such as Super, and its built-in shortcuts for Linux.
 - **Nightjar says why there is no sound or why a controller does nothing.** Its in-stream menu now shows when the sound connection of your device did not reach the PC, when the PC could not make a virtual controller, and when the device's permissions block its input, each with what to do. (From upstream Moonshine, by Hans Gaiser.)
 - **Nightjar can wake the PC through each of its network adapters**, not only the one it last used, and its remote connection check says whether Tailscale reaches the PC directly or through a slower relay. Wake-on-LAN still has to be on in the PC. (Based on upstream Moonshine's, by Hans Gaiser.)
+- **A Steam account for each device** (Game Mode; based on upstream Moonshine's, by Hans Gaiser). Under **Clients → Stream settings → Steam profile** you can give a device a separate Steam with its own sign-in and games, so that two people can each play with their own account. Devices without it keep using the PC's Steam. See [give a device its own Steam account](TIPS.md#give-a-device-its-own-steam-account).
 
 ### Changed
 
