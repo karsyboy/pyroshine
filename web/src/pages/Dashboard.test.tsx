@@ -263,6 +263,13 @@ describe("audio stream", () => {
     expect(html).toContain("1.1 Mb/s");
   });
 
+  it("names lossless sound", () => {
+    const html = withAudio({ ...stereo, codec: "pcm", opus_bitrate_bps: 1_536_000 });
+    expect(html).toContain("Lossless (PCM)");
+    expect(html).toContain("1.5 Mb/s");
+    expect(html).not.toContain("Opus");
+  });
+
   it("falls back for an older daemon and while negotiating", () => {
     const { quality: _q, opus_streams: _s, opus_coupled_streams: _c, sample_rate_hz: _h, ...older } = stereo;
     const html = withAudio({ ...older, opus_bitrate_bps: 96_000 });

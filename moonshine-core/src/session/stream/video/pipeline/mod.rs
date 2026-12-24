@@ -89,6 +89,7 @@ pub(crate) struct VideoPipeline {
 	pub hdr_metadata: watch::Sender<HdrModeState>,
 	pub stats: broadcast::Sender<FrameStats>,
 	pub telemetry: Arc<ClientTelemetry>,
+	pub audio_repeats: Arc<crate::session::stream::audio::Repeats>,
 	pub stop: ShutdownManager<SessionShutdownReason>,
 	/// Receives the failure that ends the stream.
 	pub stop_cause: StopCauseSlot,
@@ -139,6 +140,7 @@ impl VideoPipeline {
 			hdr_metadata: self.hdr_metadata,
 			stats: self.stats,
 			telemetry: self.telemetry,
+			audio_repeats: self.audio_repeats,
 			stop: self.stop,
 		};
 		let start = self.start;

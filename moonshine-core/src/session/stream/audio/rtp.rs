@@ -19,31 +19,27 @@ pub(super) const MAX_SHARD_SIZE: usize = MAX_PACKET_SIZE - FEC_HEADER_SIZE;
 pub(super) const MAX_OPUS_PAYLOAD_SIZE: usize = MAX_SHARD_SIZE - RTP_HEADER_SIZE - 16;
 
 /// Moonlight's audio FEC reconstructs timestamps by adding the negotiated
-/// packet duration (in milliseconds) for each successive RTP sequence number.
+/// packet duration (in milliseconds, or in sample frames for PCM in Nightjar's
+/// frame format) for each successive RTP sequence number.
 /// A wall-clock timestamp makes packets in one FEC block disagree on their base
 /// timestamp, which defeats recovery (upstream moonshine 70ed9d3/e85815d).
 #[derive(Debug)]
 struct AudioRtpClock {
-	next_timestamp_ms: u32,
-	packet_duration_ms: u32,
+	next_timestamp: u32,
+	step: u32,
 }
 
 impl AudioRtpClock {
-	fn new(packet_duration_ms: u32) -> Self {
-		// Negotiation only accepts 5 or 10 ms; fall back to Pulse's 5 ms default.
-		let packet_duration_ms = match packet_duration_ms {
-			5 | 10 => packet_duration_ms,
-			_ => 5,
-		};
+	fn new(step: u32) -> Self {
 		Self {
-			next_timestamp_ms: 0,
-			packet_duration_ms,
+			next_timestamp: 0,
+			step,
 		}
 	}
 
 	fn next_timestamp(&mut self) -> u32 {
-		let timestamp = self.next_timestamp_ms;
-		self.next_timestamp_ms = timestamp.wrapping_add(self.packet_duration_ms);
+		let timestamp = self.next_timestamp;
+		self.next_timestamp = timestamp.wrapping_add(self.step);
 		timestamp
 	}
 }
@@ -84,10 +80,10 @@ pub(super) struct RtpPacketizer {
 }
 
 impl RtpPacketizer {
-	pub fn new(packet_duration_ms: u32) -> Self {
+	pub fn new(timestamp_step: u32) -> Self {
 		Self {
 			sequence_number: 0,
-			clock: AudioRtpClock::new(packet_duration_ms),
+			clock: AudioRtpClock::new(timestamp_step),
 			base_timestamp: 0,
 			parity: [[0; MAX_SHARD_SIZE]; NR_PARITY_SHARDS],
 			packet: [0; MAX_SHARD_SIZE],
@@ -194,17 +190,10 @@ mod tests {
 	#[test]
 	fn timestamps_wrap_without_overflow() {
 		let mut clock = AudioRtpClock {
-			next_timestamp_ms: u32::MAX - 4,
-			packet_duration_ms: 5,
+			next_timestamp: u32::MAX - 4,
+			step: 5,
 		};
 		assert_eq!(clock.next_timestamp(), u32::MAX - 4);
-		assert_eq!(clock.next_timestamp(), 0);
-		assert_eq!(clock.next_timestamp(), 5);
-	}
-
-	#[test]
-	fn unsupported_packet_duration_falls_back_to_five_ms() {
-		let mut clock = AudioRtpClock::new(0);
 		assert_eq!(clock.next_timestamp(), 0);
 		assert_eq!(clock.next_timestamp(), 5);
 	}

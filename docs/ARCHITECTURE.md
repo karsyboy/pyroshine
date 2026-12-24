@@ -464,12 +464,14 @@ protocol and converts sample formats and rates.
   without it. PipeWire's exit ends the session. Both stop before the session's
   shutdown completes, and with Pyroshine if it is killed.
 
-The encoder produces Opus packets of the negotiated duration (5 or 10 ms) and
+The encoder produces Opus packets of the negotiated duration (5 or 10 ms), or PCM
+packets cut from the same frames for a client that asks for them (`pcm.rs`), and
 encrypts the payload in place when AES-CBC is negotiated. Each RTP packet
 contributes to two parity rows before it goes to the UDP sender. Every fourth
 packet completes the rows, which use Moonlight's fixed audio coefficients.
 Opus bitrate is bounded by Moonlight's 1400-byte audio packet
-limit. Encoding is in `encoder.rs`, RTP packets and parity in `rtp.rs`, and
+limit. A client that takes them gets each packet twice while the network loses some
+(`redundancy.rs`), inside its bitrate. Encoding is in `encoder.rs`, RTP packets and parity in `rtp.rs`, and
 endpoint discovery and sending in `delivery.rs`. Reconnects follow the epoch barrier described under negotiation.
 
 The client chooses the layout; the Opus bitrate comes from

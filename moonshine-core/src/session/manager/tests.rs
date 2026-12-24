@@ -37,6 +37,7 @@ fn audio() -> AudioStreamContext {
 		encrypt_audio: false,
 		listening: Default::default(),
 		sound_on_pc: false,
+		..Default::default()
 	}
 }
 

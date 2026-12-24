@@ -6,6 +6,8 @@ use strum_macros::Display;
 
 use super::encoder;
 use super::listening::Listening;
+use super::pcm::{AudioCodec, PcmFraming};
+use super::redundancy::{self, Repeater, Repeats};
 
 /// Configuration for the audio stream.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -364,12 +366,61 @@ pub struct AudioStreamContext {
 	pub listening: Listening,
 	/// The client wants to hear the sound on the PC too (Game Mode).
 	pub sound_on_pc: bool,
+	/// What the client picked to receive.
+	pub codec: AudioCodec,
+	/// Send packets twice while the client loses some.
+	pub redundancy: bool,
 }
 
 impl AudioStreamContext {
 	/// The channels the application plays in.
 	pub(crate) fn capture_channels(&self) -> AudioChannels {
 		self.listening.capture_channels(self.audio_config.channels)
+	}
+
+	/// The audio in each packet, in microseconds.
+	fn packet_us(&self) -> u32 {
+		match self.codec {
+			AudioCodec::Opus => self.packet_duration_ms * 1000,
+			AudioCodec::Pcm(framing) => framing.packet_us(self.audio_config.channels),
+		}
+	}
+
+	/// How much the RTP timestamp grows with each packet.
+	pub(super) fn timestamp_step(&self) -> u32 {
+		match self.codec {
+			AudioCodec::Opus => self.packet_duration_ms,
+			AudioCodec::Pcm(framing) => framing.timestamp_step(self.audio_config.channels),
+		}
+	}
+
+	/// The sound's bitrate before packet overhead and FEC.
+	pub fn bitrate(&self) -> u32 {
+		match self.codec {
+			AudioCodec::Opus => self.audio_config.stream_config.bitrate,
+			AudioCodec::Pcm(_) => PcmFraming::bitrate(self.audio_config.channels),
+		}
+	}
+
+	/// What sending each data packet once more takes.
+	fn repeat_bitrate(&self) -> u64 {
+		let payload = match self.codec {
+			AudioCodec::Opus => self.opus_bitrate() as usize * self.packet_duration_ms as usize / 8000,
+			AudioCodec::Pcm(framing) => framing.payload_bytes(self.audio_config.channels),
+		};
+		redundancy::wire_bitrate(payload, self.packet_us(), self.encrypt_audio)
+	}
+
+	/// Send packets twice when needed, if that fits in the client's bitrate.
+	pub(crate) fn with_redundancy(mut self, client_bitrate: usize) -> Self {
+		self.redundancy = redundancy::repeats_fit(self.repeat_bitrate(), client_bitrate);
+		self
+	}
+
+	/// The sender's memory for repeats, for a client that takes them.
+	pub(super) fn repeater(&self, repeats: &Repeats) -> Option<Repeater> {
+		repeats.begin_epoch(self.redundancy.then(|| self.repeat_bitrate()));
+		self.redundancy.then(|| Repeater::new(self.packet_us()))
 	}
 
 	/// The Opus bitrate the encoder uses for this context.

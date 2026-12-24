@@ -95,6 +95,7 @@ they occur. The verified hardware is listed in [GPU compatibility](GPU_COMPATIBI
 | Video FEC (off/fixed/auto) | Implemented | `session/stream/video/transport/fec.rs` | `fec` | `bench --fec-mode auto` |
 | GSO batching and send pacing | Implemented | `gso_socket.rs`, `pacing_timer.rs` | `gso_socket` | `bench` (transport summary) |
 | Endpoint discovery bound to the authorized generation | Implemented | `session/authorization.rs`, `video/transport/delivery.rs` | `authorization::tests`, `video::tests::endpoint_discovery_is_bound_…` | `cycles` |
+| Lossless PCM audio, repeated audio packets | Implemented | `audio/pcm.rs`, `audio/redundancy.rs` | `pcm::tests`, `redundancy::tests`, `rtsp::tests` | — (needs a client) |
 | Audio encryption and FEC | Implemented | `session/stream/audio/` | `audio::tests` | — (needs a client) |
 | Physical-network behavior (loss, congestion, client decode) | Unverified | — | — | client [reconnect matrix](reconnect-validation.md) |
 

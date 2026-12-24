@@ -329,7 +329,8 @@ opus_complexity = 6
 
 Every Moonlight-compatible client decodes these bitrates; only the bitrate
 changes, not the stream layout. A client that requests GameStream high-quality
-surround (Moonlight does at 15 Mbit/s and above) gets its fixed 1536 kbit/s 5.1 or 2048 kbit/s 7.1 layout instead.
+surround (Moonlight does at 15 Mbit/s and above) gets its fixed 1536 kbit/s 5.1 or 2048 kbit/s 7.1 layout instead. A client that
+asks for lossless sound (Nightjar) gets PCM, whatever this setting says.
 
 Channel count, resolution, FPS, bitrate, and video codec are negotiated with the
 client; they are not additional `config.toml` settings. Audio supports 5/10 ms

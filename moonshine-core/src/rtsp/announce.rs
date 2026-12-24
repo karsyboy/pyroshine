@@ -9,6 +9,7 @@ use crate::session::negotiation;
 use crate::session::stream::audio::AudioChannels;
 use crate::session::stream::audio::AudioConfig;
 use crate::session::stream::audio::AudioStreamContext;
+use crate::session::stream::audio::pcm;
 use crate::session::stream::encryption::EncryptionMode;
 use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
@@ -459,6 +460,15 @@ impl RtspServer {
 			.with_surround_params(surround_params)
 			.with_quality(self.audio_config.quality);
 		audio_config.opus_complexity = self.audio_config.opus_complexity;
+		// The client does not wait for an answer to its choice, and would misread
+		// any other sound.
+		let attribute = |name| get_optional_sdp_attribute::<String>(sdp, name);
+		let choice = pcm::negotiate(
+			attribute(pcm::CODEC_ATTRIBUTE).as_deref(),
+			attribute(pcm::PCM_FORMAT_ATTRIBUTE).as_deref(),
+			attribute(pcm::REDUNDANCY_ATTRIBUTE).as_deref(),
+		)
+		.map_err(|reason| Refusal::audio(&reason, "Turn off PCM audio in the client, or update it."))?;
 		tracing::info!(
 			channels = %audio_config.channels,
 			channel_mask = format_args!("{:#x}", audio_config.channel_mask),
@@ -466,16 +476,25 @@ impl RtspServer {
 			quality = ?audio_config.quality,
 			opus_complexity = audio_config.opus_complexity,
 			bitrate = audio_config.stream_config.bitrate,
+			codec = %choice.codec,
 			packet_duration_ms,
 			"Selected audio mode"
 		);
-		Ok(AudioStreamContext {
+		let context = AudioStreamContext {
 			packet_duration_ms,
 			qos: qos_type != "0",
 			audio_config,
 			encrypt_audio: encryption.audio,
 			listening: options.listening_or(self.audio_config.listening()),
 			sound_on_pc: options.sound_on_pc,
+			codec: choice.codec,
+			redundancy: false,
+		};
+		// The client's whole bitrate, before anything is taken off for the video.
+		let client_kbps: Option<usize> = get_optional_sdp_attribute(sdp, "x-ml-video.configuredBitrateKbps");
+		Ok(match client_kbps {
+			Some(kbps) if choice.redundancy => context.with_redundancy(kbps.saturating_mul(1000)),
+			_ => context,
 		})
 	}
 
@@ -492,7 +511,7 @@ impl RtspServer {
 		video.bitrate = video_bitrate_within(
 			requested,
 			self.video_config.fec(video).reserved(),
-			audio.audio_config.stream_config.bitrate as usize,
+			audio.bitrate() as usize,
 		);
 		tracing::info!(
 			"Encoding video at {} kb/s to keep the stream, with FEC, audio and packet overhead, within the client's {} kb/s.",
