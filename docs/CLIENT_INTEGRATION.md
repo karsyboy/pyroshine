@@ -358,6 +358,7 @@ them as follows:
 | `<HostPlatform>linux` in `/serverinfo` | Nightjar names keys as Linux does and offers its Linux shortcuts |
 | `<ControllerPreparation>1` in `/serverinfo` | Nightjar lists its controllers in a launch (`rlControllers`), whose pads are [made before the application starts](#controllers-at-the-launch) |
 | `<GamepadOverrideVersion>1` in `/serverinfo` | Nightjar names the pad picked for a game (`rlGamepad` in a launch or resume) |
+| `<PairingPakeVersion>1` in `/serverinfo` (while pairing is on) | Nightjar [pairs over SPAKE2](#pairing) |
 | `<NativeApiVersion>1` in `/serverinfo` for a paired client over HTTPS, else `0` | Nightjar reads the games and the session from the [native API](#native-api) |
 | Box art | `/appasset` answers 404 for an application without artwork or an unknown application, which Nightjar reads as "no cover" and fills from its own sources. A malformed request answers 400 |
 
@@ -476,6 +477,22 @@ measures itself.
   as a QR code. The client pairs as usual and adds `otpauth` to the first request: the
   SHA-256, in hex, of the PIN, its salt in uppercase hex and the passphrase. A link that
   is wrong, used or expired is answered with `<paired>0</paired>` at once.
+- **SPAKE2.** `PairingPakeVersion` 1 in `/serverinfo`, while pairing is on. Nightjar then pairs
+  over HTTPS with the certificate that it wants to pair, also from a link
+  (`webserver/pake.rs`):
+
+  | Request | Body | Answer |
+  | --- | --- | --- |
+  | `POST /access/v1/pake/start` | `unique_id`, `name`, `client_msg_hex`; from a link also `otp_auth` and `salt_hex` | Once the PIN is there: `session_id`, `host_msg_hex`, `host_confirm_hex` |
+  | `POST /access/v1/pake/finish` | `session_id`, `client_confirm_hex` | `{"paired": true}` |
+
+  A refusal is `{"error": "..."}` with 400, 403 (turned away, or the PIN was wrong), 408 (nobody
+  entered it) or 429 (too many attempts or requests). SPAKE2 runs over Ed25519 with the PIN as
+  the password, the client as A, the host as B, and the SHA-256 of their certificates as
+  identities. The host proves the key first. A proof is the HMAC-SHA256, under that key, of
+  `rubylight-pair-host-v1` or `rubylight-pair-client-v1`, the client's identity and the host's.
+  See [how the PIN is
+  checked](SECURITY_ADMINISTRATION.md#how-the-pin-is-checked).
 - **Approval.** `pairing/approve` takes `{"id", "pin"}` with the four digits of the new
   device and answers within ten seconds: its name, or `wrong_pin`, `pairing_unconfirmed`,
   `pairing_cooldown`, `pairing_ended` or `not_found`. `pairing_approve` in the

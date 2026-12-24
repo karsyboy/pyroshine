@@ -680,6 +680,7 @@ async fn pairing_is_approved_for_exactly_the_shown_request() {
 			server_secret: None,
 			server_challenge: None,
 			client_hash: None,
+			pake: None,
 		})
 		.unwrap();
 	let pairing = browser.get("/api/v1/pairing").await.json();

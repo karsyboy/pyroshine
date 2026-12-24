@@ -28,6 +28,7 @@ use x509_parser::prelude::*;
 
 mod approval;
 mod invitation;
+pub(crate) mod pake;
 pub(crate) mod settings;
 
 pub(crate) use approval::NotApproved;
@@ -112,6 +113,24 @@ pub(crate) struct PendingClient {
 
 	/// Cryptographic hash.
 	pub(crate) client_hash: Option<Vec<u8>>,
+
+	/// It pairs over SPAKE2, with none of the certificate, salt and keys above.
+	pub(crate) pake: Option<pake::Request>,
+}
+
+impl PendingClient {
+	/// The SHA-256 of the certificate that would be paired.
+	fn fingerprint(&self) -> Option<String> {
+		match &self.pake {
+			Some(request) => Some(hex::encode(request.certificate)),
+			None => cert_pem_fingerprint(&self.pem),
+		}
+	}
+
+	/// Its PIN was entered.
+	fn is_approved(&self) -> bool {
+		self.key.is_some() || self.pake.as_ref().is_some_and(pake::Request::approved)
+	}
 }
 
 /// A pending pairing request as presented to the operator.
@@ -125,6 +144,8 @@ pub(crate) struct PendingApproval {
 	pub(crate) approval_deadline: Instant,
 	/// The operator's PIN was accepted.
 	pub(crate) approved: bool,
+	/// It pairs over SPAKE2.
+	pub(crate) pake: bool,
 }
 
 impl PendingApproval {
@@ -134,10 +155,11 @@ impl PendingApproval {
 			name: client.name.clone(),
 			approval: client.approval.clone(),
 			requester: client.requester,
-			fingerprint: cert_pem_fingerprint(&client.pem),
+			fingerprint: client.fingerprint(),
 			received_at: client.received_at,
 			approval_deadline: client.approval_deadline,
-			approved: client.key.is_some(),
+			approved: client.is_approved(),
+			pake: client.pake.is_some(),
 		}
 	}
 }
@@ -177,6 +199,10 @@ pub(crate) enum PairingError {
 	AlreadyApproved,
 	#[error("the step was already done, or an earlier one is missing")]
 	OutOfOrder,
+	#[error("the client's proof of the PIN is wrong")]
+	WrongProof,
+	#[error("too many pairing attempts failed")]
+	Exhausted,
 	#[error("{0}")]
 	Crypto(String),
 	#[error(transparent)]
@@ -241,6 +267,7 @@ pub struct ClientManager {
 	invitations: Arc<invitation::Invitations>,
 	/// Entered by paired clients, not by the operator.
 	wrong_pins: Arc<approval::WrongPins>,
+	pake_answers: Arc<pake::Answers>,
 }
 
 impl ClientManager {
@@ -268,6 +295,7 @@ impl ClientManager {
 			operator_page: Default::default(),
 			invitations: Default::default(),
 			wrong_pins: Default::default(),
+			pake_answers: Default::default(),
 		}
 	}
 
@@ -296,6 +324,7 @@ impl ClientManager {
 			operator_page: Default::default(),
 			invitations: Default::default(),
 			wrong_pins: Default::default(),
+			pake_answers: Default::default(),
 		})
 	}
 
@@ -465,12 +494,23 @@ impl ClientManager {
 		if pending_client.id.is_empty()
 			|| pending_client.id.len() > 256
 			|| pending_client.pem.len() > 16 * 1024
-			|| cert_pem_fingerprint(&pending_client.pem).is_none()
+			|| pending_client.fingerprint().is_none()
 		{
 			return Err(PairingError::Malformed);
 		}
+		// Moonlight's pairing starts over plain HTTP, where anybody can use any ID.
+		if inner.get(&pending_client.id).is_some_and(|old| old.pake.is_some()) && pending_client.pake.is_none() {
+			return Err(PairingError::Busy);
+		}
 		if !inner.contains_key(&pending_client.id) && inner.len() >= MAX_PENDING_PAIRINGS {
 			return Err(PairingError::Busy);
+		}
+		if pending_client.pake.is_some() && !inner.contains_key(&pending_client.id) {
+			let from = approval::network(pending_client.requester);
+			let same = |other: &&PendingClient| other.pake.is_some() && approval::network(other.requester) == from;
+			if inner.values().filter(same).count() >= pake::MAX_PER_ADDRESS {
+				return Err(PairingError::Busy);
+			}
 		}
 		let requested = PairingEvent::Requested {
 			client_id: pending_client.id.clone(),
@@ -513,10 +553,16 @@ impl ClientManager {
 		inner.retain(|_, client| {
 			if client.deadline <= Instant::now() {
 				client.pin_notify.notify_one();
+				// A client that sees that its PIN is wrong does not say so over SPAKE2.
+				let went_away = client.pake.as_ref().is_some_and(pake::Request::is_answered);
 				let _ = events.send(PairingEvent::Resolved {
 					client_id: client.id.clone(),
 					approval: client.approval.clone(),
-					outcome: PairingOutcome::Expired,
+					outcome: if went_away {
+						PairingOutcome::Failed
+					} else {
+						PairingOutcome::Expired
+					},
 				});
 				false
 			} else {
@@ -576,7 +622,7 @@ impl ClientManager {
 	pub(crate) fn approved(&self, id: &str, approval: &str) -> bool {
 		self.pending_clients.read().ok().is_some_and(|inner| {
 			inner.get(id).is_some_and(|client| {
-				client.approval == approval && client.key.is_some() && client.deadline > Instant::now()
+				client.approval == approval && client.is_approved() && client.deadline > Instant::now()
 			})
 		})
 	}
@@ -690,11 +736,17 @@ impl ClientManager {
 		if aws_lc_rs::constant_time::verify_slices_are_equal(client.approval.as_bytes(), approval.as_bytes()).is_err() {
 			return Err(PairingError::NotPending);
 		}
-		if client.key.is_some() {
+		if client.is_approved() {
 			return Err(PairingError::AlreadyApproved);
 		}
-		let key = create_key(&client.salt, pin).map_err(PairingError::crypto("cannot derive the client's key"))?;
-		client.key = Some(key);
+		match &mut client.pake {
+			Some(request) => request.pin = Some(pin.to_owned().into()),
+			None => {
+				let key =
+					create_key(&client.salt, pin).map_err(PairingError::crypto("cannot derive the client's key"))?;
+				client.key = Some(key);
+			},
+		}
 		client.label = label.or_else(|| client.name.clone());
 		client.approver = approver.map(str::to_owned);
 		client.pin_notify.notify_one();
@@ -777,32 +829,25 @@ impl ClientManager {
 		}
 		let mut client = inner.remove(id).ok_or(PairingError::NotPending)?;
 		let result = self.complete(&mut client, client_secret);
-		self.emit(PairingEvent::Resolved {
-			client_id: client.id,
-			approval: client.approval,
-			outcome: if result.is_ok() {
-				PairingOutcome::Paired
-			} else {
-				PairingOutcome::Failed
-			},
-		});
-		if result.is_ok() {
-			self.emit(PairingEvent::TrustChanged);
-		}
-		result
+		self.finished(client, result)
 	}
 
 	fn complete(&self, client: &mut PendingClient, client_secret: Vec<u8>) -> Result<(), PairingError> {
 		verify_pairing_secret(client, client_secret)
 			.map_err(PairingError::crypto("the client's pairing secret is wrong"))?;
 		let fingerprint = cert_pem_fingerprint(&client.pem).ok_or(PairingError::Malformed)?;
+		self.trust(client, client.id.clone(), fingerprint)
+	}
+
+	/// Record the client's certificate as paired, with what its approver may give.
+	fn trust(&self, client: &PendingClient, id: String, fingerprint: String) -> Result<(), PairingError> {
 		let permissions = client
 			.approver
 			.as_deref()
 			.map(|approver| self.handed_on(approver))
 			.transpose()?;
 		self.state
-			.pair_with(client.id.clone(), fingerprint, client.label.clone(), permissions)?;
+			.pair_with(id, fingerprint, client.label.clone(), permissions)?;
 		Ok(())
 	}
 }
@@ -965,6 +1010,7 @@ mod pairing_lifecycle_tests {
 			server_secret: None,
 			server_challenge: None,
 			client_hash: None,
+			pake: None,
 		}
 	}
 
