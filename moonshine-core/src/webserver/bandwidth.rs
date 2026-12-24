@@ -45,6 +45,48 @@ pub(crate) fn routed_link_mbps(local: IpAddr, peer: IpAddr) -> u64 {
 	})
 }
 
+/// The largest video packet Nightjar's jumbo packets define.
+const MAX_VIDEO_PACKET: usize = 8192;
+/// What clients ask for at most without them.
+const STOCK_VIDEO_PACKET: usize = 1400;
+/// What a datagram has beyond the packet size: the RTP header (16), UDP (8) and IPv6 (40).
+const DATAGRAM_OVERHEAD: usize = 64;
+
+/// The largest video packet that the host's link to `peer` carries whole, for a client that asks
+/// for jumbo packets. `None` without jumbo frames, or with the configured `limit` (0: none) below
+/// them.
+pub(crate) fn jumbo_video_packet(local: IpAddr, peer: IpAddr, limit: usize) -> Option<usize> {
+	let (name, _) = routed_interface(local, peer)?;
+	let mtu = std::fs::read_to_string(std::path::Path::new("/sys/class/net").join(name).join("mtu")).ok()?;
+	jumbo_packet(mtu.trim().parse().ok()?, limit)
+}
+
+fn jumbo_packet(mtu: usize, limit: usize) -> Option<usize> {
+	if mtu <= 1500 {
+		return None;
+	}
+	let limit = if limit == 0 {
+		MAX_VIDEO_PACKET
+	} else {
+		limit.min(MAX_VIDEO_PACKET)
+	};
+	let packet = (mtu - DATAGRAM_OVERHEAD).min(limit) / 16 * 16;
+	(packet > STOCK_VIDEO_PACKET).then_some(packet)
+}
+
+#[cfg(test)]
+#[test]
+fn jumbo_packets_need_a_link_with_jumbo_frames() {
+	assert_eq!(jumbo_packet(9000, 0), Some(8192));
+	assert_eq!(jumbo_packet(65536, 0), Some(8192));
+	assert_eq!(jumbo_packet(4000, 0), Some(3936));
+	assert_eq!(jumbo_packet(1500, 0), None);
+	assert_eq!(jumbo_packet(0, 0), None);
+	// The configured limit holds.
+	assert_eq!(jumbo_packet(9000, 1200), None);
+	assert_eq!(jumbo_packet(9000, 4100), Some(4096));
+}
+
 /// Name and index of the interface owning the source address the kernel
 /// selects to reach `peer` (no packet is sent).
 pub(crate) fn routed_interface(local: IpAddr, peer: IpAddr) -> Option<(String, u32)> {

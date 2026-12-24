@@ -75,6 +75,19 @@ that was lost still raises it at once, as described in
 [FEC policy](PYROWAVE.md#fec-policy). Nightjar sends the reports to every host that lists the
 message; without `auto` they change nothing.
 
+## Network test and jumbo packets
+
+A paired client can test the way to it with UDP packets while no session runs: `GET /pyrowave-udp-probe`
+(offered by `PyroWaveUdpProbeVersion` and three related versions in `/serverinfo`). Nightjar uses it for two
+things.
+
+- **PyroWave pace.** It sends the pace it measured as `x-ss-video[0].pyrowavePaceMbps` in ANNOUNCE. Frames are
+  then sent at that pace instead of the one derived from both links.
+- **Jumbo packets.** When the host's link to the client has an MTU above 1500, `MaxVideoPacket` in
+  `/serverinfo` and `a=x-rl-max-packet-size` in DESCRIBE give the largest packet, at most 8192 bytes and
+  `[stream.video].max_packet_size`. Nightjar asks for them only with its jumbo setting on and after the test
+  passed. Video datagrams are never fragmented.
+
 ## Session cipher
 
 `SessionCiphers` in `/serverinfo` and `a=x-rl-cipher` in DESCRIBE are a mask of what the host takes: 1

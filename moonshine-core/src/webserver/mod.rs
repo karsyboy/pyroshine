@@ -25,7 +25,8 @@ use crate::{
 use self::pairing::Pairing;
 
 mod bandwidth;
-pub(crate) use bandwidth::{routed_interface, routed_link_mbps};
+mod udp_probe;
+pub(crate) use bandwidth::{jumbo_video_packet, routed_interface, routed_link_mbps};
 #[cfg(test)]
 mod bandwidth_tests;
 #[cfg(test)]
@@ -114,9 +115,20 @@ pub struct Webserver {
 	/// Pending confirmations of `/launch` replacing the running application.
 	replacements: std::sync::Arc<std::sync::Mutex<ReplacementConfirmations>>,
 	shutdown: ShutdownManager<ShutdownReason>,
+	video: VideoNetwork,
+	/// The test of the way to a client with UDP packets.
+	udp_probes: udp_probe::UdpProbes,
 	/// What clients last switched for their listeners.
 	listening_choices: std::sync::Arc<listening::ListeningChoices>,
 	limits: WebLimits,
+}
+
+/// What clients are told about the video stream's packets.
+#[derive(Clone, Copy, Debug)]
+struct VideoNetwork {
+	port: u16,
+	max_packet_size: usize,
+	fec_percentage: u8,
 }
 
 /// Why the GameStream web server did not start.
@@ -171,6 +183,12 @@ impl Webserver {
 				.collect(),
 			power: Default::default(),
 			replacements: Default::default(),
+			video: VideoNetwork {
+				port: settings.stream.video.port,
+				max_packet_size: settings.stream.video.max_packet_size,
+				fec_percentage: settings.stream.video.fec_percentage,
+			},
+			udp_probes: Default::default(),
 			listening_choices: Default::default(),
 			shutdown,
 			limits: WebLimits::default(),
@@ -242,6 +260,9 @@ impl Webserver {
 			(&Method::GET, "/pair") if !caller.https => self.pair(params, &caller).await,
 			(&Method::GET, "/pyrowave-bandwidth-probe") if caller.https => {
 				return Ok(self.bandwidth_probe(&caller).await);
+			},
+			(&Method::GET, udp_probe::PATH) if caller.https => {
+				return Ok(self.udp_probe(&params, &caller).await);
 			},
 			(_, path) if caller.https && path.starts_with(native_api::PREFIX) => {
 				self.native_api(request, &caller).await
@@ -369,6 +390,41 @@ impl Webserver {
 			Ok(permit) => bandwidth::response(permit),
 			Err(_) => refuse(StatusCode::TOO_MANY_REQUESTS, ""),
 		}
+	}
+
+	/// The test of the way to the client with UDP packets, while nothing streams.
+	async fn udp_probe(&self, params: &Params, caller: &Caller) -> Response<bandwidth::ResponseBody> {
+		let refuse = |status, message| json_error(status, message).map(BodyExt::boxed_unsync);
+		if let Some(refusal) = self.verify_paired_client(&caller.fingerprint, caller.address.ip()) {
+			return refusal.map(BodyExt::boxed_unsync);
+		}
+		let Some(request) = udp_probe::Request::parse(params) else {
+			return refuse(
+				StatusCode::BAD_REQUEST,
+				"The network test's settings are outside its limits",
+			);
+		};
+		let Some(local) = caller.local_address else {
+			return refuse(
+				StatusCode::SERVICE_UNAVAILABLE,
+				"The network test needs a direct connection",
+			);
+		};
+		if self.session_manager.get_session_context().await.is_some() {
+			return refuse(StatusCode::CONFLICT, END_STREAM_FIRST);
+		}
+		let Some((port, answer)) = self
+			.udp_probes
+			.start(request, local.ip(), caller.address.ip(), self.video.port)
+		else {
+			return refuse(StatusCode::TOO_MANY_REQUESTS, "Another network test runs");
+		};
+		Response::builder()
+			.header(header::CONTENT_TYPE, "application/xml")
+			.header(header::CACHE_CONTROL, "no-store")
+			.header(udp_probe::PORT_HEADER, port)
+			.body(answer.boxed_unsync())
+			.expect("a valid response")
 	}
 
 	fn operator_page_moved(&self) -> Response<Full<Bytes>> {

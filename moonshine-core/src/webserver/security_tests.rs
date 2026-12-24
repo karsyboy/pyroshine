@@ -65,6 +65,12 @@ pub(super) fn fixture(enable_pairing: bool, limits: WebLimits) -> Fixture {
 	let shutdown = ShutdownManager::new();
 	let server = Webserver {
 		probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+		video: VideoNetwork {
+			port: 0,
+			max_packet_size: 0,
+			fec_percentage: 20,
+		},
+		udp_probes: Default::default(),
 		listening_choices: Default::default(),
 		name: "SecurityTest".into(),
 		rtsp_port: 48010,

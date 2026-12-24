@@ -153,6 +153,12 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 		.unwrap();
 	let server = Webserver {
 		probe_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+		video: VideoNetwork {
+			port: 0,
+			max_packet_size: 0,
+			fec_percentage: 20,
+		},
+		udp_probes: Default::default(),
 		listening_choices: Default::default(),
 		name: "ProbeTest".into(),
 		rtsp_port: 1,
@@ -205,6 +211,8 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 		String::from_utf8_lossy(&response)
 			.contains("<PyroWaveBandwidthProbeBytes>33554432</PyroWaveBandwidthProbeBytes>")
 	);
+	assert!(String::from_utf8_lossy(&response).contains("<PyroWaveUdpProbeVersion>1</PyroWaveUdpProbeVersion>"));
+	let unknown = unpaired.clone();
 	let response = request(server.clone(), Some(acceptor()), Some(unpaired), "/serverinfo").await;
 	let denied = String::from_utf8_lossy(&response);
 	assert!(denied.contains("status_code=\"401\""));
@@ -219,6 +227,31 @@ async fn authenticated_probe_discovery_exact_payload_and_admission() {
 	.await;
 	assert!(response.starts_with(b"HTTP/1.1 429"));
 	drop(permit);
+
+	// The test with UDP packets.
+	let token = "0123456789abcdef0123456789abcdef";
+	let good = format!("/pyrowave-udp-probe?kbps=5000&packetsize=256&token={token}&handshake=1");
+	let udp = |tls: Option<rustls::ClientConfig>, path: String| {
+		let server = server.clone();
+		let acceptor = tls.is_some().then(acceptor);
+		async move { String::from_utf8_lossy(&request(server, acceptor, tls, &path).await).into_owned() }
+	};
+	let status = |response: &str| response[9..12].to_string();
+	assert_eq!(status(&udp(Some(unknown.clone()), good.clone()).await), "401");
+	assert_eq!(status(&udp(None, good.clone()).await), "404");
+	assert_eq!(
+		status(&udp(Some(paired.clone()), good.replace("5000", "4000000000")).await),
+		"400"
+	);
+	// A client that never says where it listens gets nothing.
+	let answer = udp(Some(paired.clone()), good.clone()).await;
+	assert_eq!(status(&answer), "200");
+	assert!(answer.to_lowercase().contains("x-pyrowave-udp-port: "), "{answer}");
+	assert!(answer.contains("<sent>0</sent>"), "{answer}");
+	// A launch holds this; no test starts meanwhile.
+	let launching = server.udp_probes.stop().await;
+	assert_eq!(status(&udp(Some(paired.clone()), good).await), "429");
+	drop(launching);
 	let mut unsupported = server;
 	unsupported.supported_codecs = crate::healthcheck::CODEC_H264;
 	let response = request(unsupported, Some(acceptor()), Some(paired), "/pyrowave-bandwidth-probe").await;

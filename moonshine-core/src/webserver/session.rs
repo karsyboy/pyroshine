@@ -181,6 +181,8 @@ impl Webserver {
 		peer_address: SocketAddr,
 		client_identity: Option<String>,
 	) -> Response<Full<Bytes>> {
+		// The game needs the network, and the video stream its port.
+		let _no_network_test = self.udp_probes.stop().await;
 		// Validate every negotiated value before the session is touched.
 		let request = match self.launch_request(&mut params, peer_address) {
 			Ok(request) => request,

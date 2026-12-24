@@ -92,6 +92,22 @@ impl Webserver {
 				.map_or(0, |local| bandwidth::routed_link_mbps(local.ip(), caller.address.ip()));
 			info.add("PyroWaveHostLinkMbps", link);
 			info.add("PyroWaveBandwidthProbeBytes", bandwidth::PROBE_BYTES);
+			info.add("PyroWaveCriticalFecPercentage", self.video.fec_percentage);
+		}
+		for version in [
+			"PyroWaveUdpProbeVersion",
+			"PyroWaveUdpHandshakeVersion",
+			"PyroWaveUdpProbeBurstVersion",
+			"PyroWaveWireBudgetVersion",
+		] {
+			info.add(version, 1);
+		}
+		let limit = self.video.max_packet_size;
+		if let Some(size) = caller
+			.local_address
+			.and_then(|local| bandwidth::jumbo_video_packet(local.ip(), caller.address.ip(), limit))
+		{
+			info.add("MaxVideoPacket", size);
 		}
 		if let Some((current, negotiated)) = self.session_manager.video_bitrate().await {
 			// Rubylight's names; Nightjar's automatic bitrate starts from the

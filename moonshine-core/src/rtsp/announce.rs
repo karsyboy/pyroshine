@@ -345,6 +345,11 @@ impl RtspServer {
 			link_mbps: link_budget::host_link_mbps(grant.client_ip()),
 			client_link_mbps: pyrowave.client_link_mbps,
 			pacing_link_mbps: 0,
+			measured_pace_mbps: if codec == VideoCodec::PyroWave {
+				negotiated_pace_mbps(sdp)
+			} else {
+				0
+			},
 		};
 		if codec == VideoCodec::PyroWave {
 			self.fit_pyrowave_to_link(&mut video);
@@ -574,6 +579,17 @@ pub(super) fn negotiated_pyrowave_dialect(
 		unique_sdp_attribute(session, "x-ss-video[0].pyrowaveAdaptiveFec")?,
 	)
 	.map(Some)
+}
+
+/// The pace at which the client measured that frames reach it whole (Nightjar's *PyroWave pace*
+/// test, see `webserver::udp_probe`); 0 without one.
+pub(super) fn negotiated_pace_mbps(session: &sdp_types::Session) -> u64 {
+	unique_sdp_attribute(session, "x-ss-video[0].pyrowavePaceMbps")
+		.ok()
+		.flatten()
+		.and_then(|value| value.parse().ok())
+		.filter(|mbps| (1..=1_000_000).contains(mbps))
+		.unwrap_or(0)
 }
 
 /// The wired link speed a PyroWave client reported for its end
