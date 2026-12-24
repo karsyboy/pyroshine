@@ -68,6 +68,8 @@ pub(super) struct SessionRecord {
 	pub(super) foreground: watch::Receiver<Option<crate::session::status::ForegroundApplication>>,
 	/// Steam's state of the launched game, once a Steam game was launched.
 	pub(super) steam_game: Option<watch::Receiver<Option<crate::session::steam_game::SteamGame>>>,
+	/// The screen that a client shows until the application is in front.
+	pub(super) curtain: Arc<crate::session::stream::control::SharedCurtain>,
 	/// Contexts used by the live encoders, once streaming.
 	pub(super) streams: Option<(VideoStreamContext, AudioStreamContext)>,
 	/// Application unit this session may own. Recorded before the launch is

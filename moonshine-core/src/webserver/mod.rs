@@ -41,6 +41,7 @@ mod authorization;
 pub(crate) mod clipboard;
 mod config;
 mod device_approval;
+mod launch_curtain;
 mod listening;
 mod native_api;
 mod parameters;

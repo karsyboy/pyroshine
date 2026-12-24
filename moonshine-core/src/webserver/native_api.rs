@@ -70,7 +70,7 @@ impl Refusal {
 		Self::new(StatusCode::CONFLICT, "no_session", "Nothing is running on this PC.")
 	}
 
-	fn not_owner() -> Self {
+	pub(super) fn not_owner() -> Self {
 		Self::new(
 			StatusCode::CONFLICT,
 			"not_session_owner",
@@ -158,6 +158,8 @@ impl Webserver {
 			(Method::GET, "power") => self.power_offer(client, permissions).await,
 			(Method::GET, "library") => self.native_library(client, known.as_deref()).await,
 			(Method::GET, "session") => self.native_session(client, permissions).await,
+			(Method::GET, "session/curtain") => self.curtain(client, permissions).await,
+			(Method::POST, "session/curtain/dismiss") => self.dismiss_curtain(client, permissions).await,
 			(Method::POST, "session/continue-here") => self.continue_here(client, permissions).await,
 			(Method::POST, "session/disconnect") => self.end_stream(client, permissions).await,
 			// Promises that the game keeps running. Game Mode's lives in its session
@@ -253,6 +255,9 @@ impl Webserver {
 		.to_vec();
 		features.extend(super::listening::FEATURES.map(String::from));
 		features.extend(self.power_features().await);
+		if self.offers.launch_curtain {
+			features.push("session.launch_curtain".into());
+		}
 		if self.webserver_config.enable_pairing {
 			features.push("pairing.approve".into());
 		}

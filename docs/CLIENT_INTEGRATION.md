@@ -403,12 +403,14 @@ still gets the pointer's state.
 | `POST session/end` | "The game keeps running": the same in Game Mode, whose game lives in the session. In Desktop Mode it ends the session, and the desktop's applications go on. |
 | `POST session/close-game` | Ends the session and its game, like `/cancel` |
 | `GET` or `POST session/suspend`, `POST session/resume` | [Pauses](#pausing-the-game) the game. Nightjar on Android uses only these. |
+| `GET session/curtain`, `POST session/curtain/dismiss` | How far the application's start is, and [lifts the screen](#launch-curtain) that hides it |
 | `GET stream/doctor`, `POST stream/doctor/apply` | [Why frames are late](#stream-doctor), and a remedy to try |
 | `GET pairing/requests`, `POST pairing/approve`, `pairing/deny` | [Lets another device in](#pairing) |
 | `GET power`, `POST power/restart`, `power/shutdown`, `power/hibernate` | [Turns the PC off](#turning-the-pc-off) |
 
 Features: `library`, `session`, `session.close_game`, `session.continue_here`,
-`session.quick_suspend`, `stream.doctor_v2`, `clipboard.image`, and
+`session.quick_suspend`, `stream.doctor_v2`, `clipboard.image`,
+`session.launch_curtain` with `[stream].launch_curtain`, and
 `power.restart`, `power.shutdown` and `power.hibernate` when logind allows them, and
 `pairing.approve` while pairing is on.
 `host_control` stands for the permission to use other devices' sessions.
@@ -573,10 +575,16 @@ screen**.
 | Attention needed, "update" | Steam's logs say that it updates the game. |
 | Attention needed, "prompt" | Steam was in front for 20 s and has not started the game: it may want a sign-in or an answer. In Game Mode all of Steam is one window, so its title tells nothing. |
 | Ready | A window that is not Steam's was in front for half a second. At once for a client that comes while the application is in front. |
+| Dismissed | The player lifted the screen through the native API. |
 | Timed out | 45 s after the stream started. |
 
 Steam's own window counts as the application when Steam itself was launched, or
-once the game has ended. Nothing more is sent after ready or timed out.
+once the game has ended. Nothing more is sent after ready, dismissed or timed out.
+
+The [native API](#native-api) tells the same at `session/curtain`, from the launch on:
+`preparing` and `starting_app` before the stream runs. `POST session/curtain/dismiss` lifts
+the screen for the client that plays. Nightjar sends it for **Show PC screen**, so the host
+stops waiting.
 
 ### Pausing the game
 

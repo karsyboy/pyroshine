@@ -53,6 +53,7 @@ impl SessionManager {
 				context,
 				foreground,
 				steam_game: None,
+				curtain: Default::default(),
 				streams: None,
 				application_unit: None,
 				pause: None,

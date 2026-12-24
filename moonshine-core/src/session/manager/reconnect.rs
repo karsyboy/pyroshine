@@ -143,6 +143,7 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 						started: Instant::now(),
 						foreground: live.record.foreground.clone(),
 						steam_game: live.record.steam_game.clone(),
+						shared: live.record.curtain.clone(),
 					},
 					mode_requests: mode_requests_tx,
 					pause: live.record.pause.clone(),

@@ -273,6 +273,44 @@ async fn a_session_is_shown_and_ended_as_the_client_is_allowed() {
 	);
 }
 
+#[tokio::test]
+async fn the_launch_curtain_is_offered_when_it_is_on_and_lifted_by_its_player() {
+	let mut host = host().await;
+	let offered = async |host: &Fixture| {
+		let features = host.get("owner", "capabilities").await["features"].clone();
+		features.as_array().unwrap().contains(&json!("session.launch_curtain"))
+	};
+	assert!(!offered(&host).await);
+	host.server.offers.launch_curtain = true;
+	assert!(offered(&host).await);
+	let dismiss = "session/curtain/dismiss";
+	assert_eq!(host.get("owner", "session/curtain").await["active"], false);
+	let refused = host.post("owner", dismiss).await;
+	assert_eq!(
+		(refused.status, &refused.body["error"]["code"]),
+		(409, &json!("no_session"))
+	);
+
+	let mut context = session_context(PEER.parse::<SocketAddr>().unwrap().ip());
+	context.client_identity = Some("owner".into());
+	context.options.launch_curtain = true;
+	let _foreground = host.server.session_manager.reporting_session_for_test(context).await;
+	let starting = host.get("owner", "session/curtain").await;
+	assert_eq!(
+		(&starting["active"], &starting["phase"]),
+		(&json!(true), &json!("starting_app"))
+	);
+	let refused = host.post("restricted", dismiss).await;
+	assert_eq!(
+		(refused.status, &refused.body["error"]["code"]),
+		(409, &json!("not_session_owner"))
+	);
+	assert_eq!(host.native(None, "POST", dismiss, "", "{}").await.status, 403);
+	let answer = host.native(Some("owner"), "POST", dismiss, "", "{\"all\":true}").await;
+	assert_eq!(answer.status, 400);
+	assert_eq!(host.post("owner", dismiss).await.status, 200);
+}
+
 /// Whether `logind` was asked for something within the time an accepted request
 /// takes, and for what.
 async fn done(logind: &FakeLogind) -> Vec<&'static str> {

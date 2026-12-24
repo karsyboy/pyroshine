@@ -5,8 +5,11 @@ use std::time::{Duration, SystemTime};
 
 use super::backend::SessionBackend;
 use super::session_core::SessionCore;
+use super::state::SessionState;
+use super::transition::TransitionKind;
 use crate::session::error::SessionError;
 use crate::session::pause::GamePause;
+use crate::session::stream::control::{SharedCurtain, ShownCurtain};
 
 /// Whose session it is, from a client's point of view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +82,40 @@ pub(crate) struct ClientSession {
 	pub pause: Option<Arc<GamePause>>,
 }
 
+/// The screen over the start of the session's application, for one client.
+pub(crate) struct ClientCurtain {
+	/// The client owns the session.
+	pub own: bool,
+	/// The step of a launch whose client asked for a screen and does not stream yet.
+	pub starting: Option<&'static str>,
+	pub launched_at: SystemTime,
+	pub shared: Arc<SharedCurtain>,
+	pub shown: ShownCurtain,
+}
+
 impl<B: SessionBackend> SessionCore<B> {
+	pub(crate) async fn client_curtain(&self, client: &str) -> Option<ClientCurtain> {
+		let mut guard = self.lock().await;
+		let live = guard.live()?;
+		let record = &live.record;
+		let asked = record.context.options.launch_curtain && record.context.application.mode.is_game();
+		let preparing = matches!(live.state, Some(SessionState::Initialized(_)))
+			|| live
+				.transition
+				.is_some_and(|transition| matches!(transition.kind, TransitionKind::Initialize));
+		Some(ClientCurtain {
+			own: record.owner.as_deref() == Some(client),
+			starting: (asked && record.streams.is_none()).then_some(if preparing {
+				"preparing"
+			} else {
+				"starting_app"
+			}),
+			launched_at: record.started_at,
+			shown: record.curtain.shown(),
+			shared: record.curtain.clone(),
+		})
+	}
+
 	pub(crate) async fn client_session(&self, client: &str) -> Option<ClientSession> {
 		let mut guard = self.lock().await;
 		let record = &guard.live()?.record;
