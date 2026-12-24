@@ -252,7 +252,7 @@ fn control_cipher_follows_the_clients_choice() {
 	let mut cipher = ControlCipher::from_keys(&keys);
 	let payload = plaintext_control(0x0302, &[1, 2, 3, 4]);
 	let stock = cipher.encrypt_host(42, &payload).unwrap().to_vec();
-	assert!(keys.choose_cipher(SessionCipher::ChaCha20Poly1305));
+	assert!(keys.choose_ciphers(SessionCipher::ChaCha20Poly1305.into()));
 	cipher.sync(&keys);
 	let chosen = cipher.encrypt_host(42, &payload).unwrap().to_vec();
 	assert_eq!((stock.len(), &stock[..8]), (chosen.len(), &chosen[..8]));

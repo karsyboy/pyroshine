@@ -31,7 +31,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **HDR games know how bright your screen is** (Game Mode, Wayland applications, Wine's Wayland driver included). Nightjar measures your screen; games were always told that it reaches 10,000 nits. (Based on upstream Moonshine's, by Hans Gaiser.)
 - **Nightjar opens its own keyboard when you select a text field** in Linux desktop programs, with the right layout for numbers, addresses and passwords. Games and Windows programs do not say when they show one. (Based on upstream Moonshine's.)
 - **Jumbo packets and a network test for Nightjar.** On a network with jumbo frames, turn on Nightjar's jumbo setting. The same test lets Nightjar measure the right pace for PyroWave. (Based on upstream Moonshine's.)
-- **ChaCha20 encryption** for devices without AES instructions, when Nightjar asks for it. (Based on upstream Moonshine's.)
+- **Stronger and faster encryption with Nightjar.** Sound and the microphone can be authenticated, so a changed or recorded packet is noticed, and devices without AES instructions can use ChaCha20. (Based on upstream Moonshine's.)
 - **Foldable phones** can change between their screens during a stream without reconnecting. (Based on upstream Moonshine's.)
 
 - **Permissions for each paired device.** Under **Clients → Permissions** you can now decide whether a device may start applications, use other devices' sessions, and send keyboard, pointer, controller or microphone input. A change applies at once, even while the device streams. Devices keep full access until you restrict them. The permission model is based on upstream Moonshine's, by Hans Gaiser. See [client permissions](SECURITY_ADMINISTRATION.md#client-permissions).

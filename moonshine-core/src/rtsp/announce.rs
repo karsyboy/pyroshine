@@ -11,7 +11,7 @@ use crate::session::stream::audio::AudioChannels;
 use crate::session::stream::audio::AudioConfig;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::audio::pcm;
-use crate::session::stream::cipher::{self, SessionCipher};
+use crate::session::stream::cipher::{self, SessionCipher, SessionCiphers};
 use crate::session::stream::encryption::EncryptionMode;
 use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
@@ -120,13 +120,11 @@ pub(super) struct Announced {
 	pub(super) audio: AudioStreamContext,
 	session_id_v1: bool,
 	encryption_mode: EncryptionMode,
-	/// Of video and control.
-	cipher: SessionCipher,
+	ciphers: SessionCiphers,
 }
 
 struct Encryption {
-	/// Of video and control.
-	cipher: SessionCipher,
+	ciphers: SessionCiphers,
 	/// What the policy asked for.
 	mode: EncryptionMode,
 	video: bool,
@@ -180,10 +178,10 @@ impl RtspServer {
 			audio,
 			session_id_v1,
 			encryption_mode,
-			cipher,
+			ciphers,
 		} = self.negotiate(body, grant).await?;
-		if !self.session_manager.choose_cipher(grant, cipher).await {
-			tracing::warn!(?cipher, "The client changed its cipher after choosing one");
+		if !self.session_manager.choose_ciphers(grant, ciphers).await {
+			tracing::warn!(?ciphers, "The client changed its ciphers after choosing one");
 			return Err(Refusal::malformed().with_body("The session cipher was already chosen"));
 		}
 		self.session_manager
@@ -231,7 +229,7 @@ impl RtspServer {
 			audio,
 			session_id_v1: client_features & ML_FF_SESSION_ID_V1 != 0,
 			encryption_mode: encryption.mode,
-			cipher: encryption.cipher,
+			ciphers: encryption.ciphers,
 		})
 	}
 
@@ -253,8 +251,15 @@ impl RtspServer {
 				.ok_or_else(|| Refusal::malformed().with_body("Unsupported session cipher"))?,
 			Err(reason) => return Err(Refusal::malformed().with_body(reason)),
 		};
+		let audio_aead = match unique_sdp_attribute(sdp, cipher::AUDIO_AEAD_ATTRIBUTE) {
+			Ok(choice) => choice.is_some_and(|choice| choice.trim() == "1"),
+			Err(reason) => return Err(Refusal::malformed().with_body(reason)),
+		};
 		let encryption = Encryption {
-			cipher,
+			ciphers: SessionCiphers {
+				stream: cipher,
+				audio_aead,
+			},
 			mode,
 			video: mode != EncryptionMode::Never && requested(EncryptionFlags::Video),
 			audio: requested(EncryptionFlags::Audio),
@@ -272,6 +277,7 @@ impl RtspServer {
 			encrypt_video = encryption.video,
 			encrypt_audio = encryption.audio,
 			?cipher,
+			audio_aead,
 			"Negotiated stream encryption"
 		);
 		if self.audio_config.microphone && requested(EncryptionFlags::Microphone) {

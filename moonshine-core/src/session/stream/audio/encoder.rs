@@ -23,6 +23,7 @@ use crate::session::keys::ActiveKeys;
 use crate::session::lifecycle::{StartWaiter, WorkerGuard};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::MediaDemand;
+use crate::session::stream::cipher::{MediaAead, MediaStream};
 
 /// Empty frames handed to the audio source when encoding starts.
 const SEED_FRAMES: usize = 3;
@@ -112,6 +113,10 @@ impl PacketLink {
 }
 
 impl AudioEncoder {
+	fn aead(&self) -> Option<MediaAead> {
+		(self.context.encrypt_audio && self.keys.audio_aead()).then(|| MediaAead::new(MediaStream::Audio, &self.keys))
+	}
+
 	/// Start the encoder thread. It ends with the session; a thread that ends
 	/// on its own stops the session.
 	pub fn spawn(self, stop: ShutdownManager<SessionShutdownReason>) -> Result<(), StreamSetupError> {
@@ -133,6 +138,7 @@ impl AudioEncoder {
 			rtp: RtpPacketizer::new(self.context.timestamp_step()),
 			repeater: self.context.repeater(&self.repeats),
 			encrypt: self.context.encrypt_audio,
+			aead: self.aead(),
 			listener: Listener::new(self.listening.clone(), &self.context),
 			speakers: None,
 			link: self,
@@ -191,6 +197,8 @@ struct EncoderThread {
 	rtp: RtpPacketizer,
 	repeater: Option<Repeater>,
 	encrypt: bool,
+	/// Seals the packets of a client that wants them authenticated.
+	aead: Option<MediaAead>,
 	listener: Listener,
 	speakers: Option<Speakers>,
 	link: AudioEncoder,
@@ -314,6 +322,7 @@ impl EncoderThread {
 		}
 		let qos = context.qos;
 		self.link.context = context;
+		self.aead = self.link.aead();
 		self.link.packets.begin_epoch(generation, qos)
 	}
 
@@ -352,7 +361,23 @@ impl EncoderThread {
 	/// Send the packet whose payload is ready, an earlier one again if the client
 	/// loses packets, and the repair packets of a block that is now complete.
 	fn send_packet(&mut self, payload_len: usize) -> bool {
-		let payload_len = if self.encrypt {
+		let payload_len = if let Some(aead) = &self.aead {
+			// Every epoch and every round of the sequence number counts on where the key stopped.
+			if self.rtp.sequence_number() == 0 {
+				let nonces = self.link.keys.material().nonces();
+				let Ok(round) = nonces.audio_rounds.reserve(1) else {
+					tracing::warn!("The key of the audio stream is used up");
+					return true;
+				};
+				self.rtp.begin_round(round as u32);
+			}
+			let (header, counter, payload) = self.rtp.unsealed();
+			let Some(sealed) = aead.seal(counter, &header, payload, payload_len) else {
+				tracing::warn!("Failed to encrypt audio");
+				return true;
+			};
+			sealed
+		} else if self.encrypt {
 			let iv = audio_iv(self.link.keys.key_id(), self.rtp.sequence_number());
 			let key = self.link.keys.key();
 			match encrypt_cbc_in_place(self.rtp.payload(), payload_len, key.as_bytes(), &iv) {
@@ -407,6 +432,103 @@ mod tests {
 			let mut encoded = [0u8; MAX_OPUS_PAYLOAD_SIZE];
 			assert!(encoder.encode_float(&pcm, &mut encoded).unwrap() > 0);
 		}
+	}
+
+	/// No counter is used twice under a key, however often its client reconnects, and the repair
+	/// packets name the round that a lost packet's header has.
+	#[tokio::test]
+	async fn authenticated_packets_never_repeat_a_counter() {
+		use crate::session::keys::{KeyLedger, RemoteInputKey, RemoteInputKeyId, SessionKeyData};
+		use crate::session::stream::cipher::{SessionCipher, SessionCiphers};
+		let stop = ShutdownManager::new();
+		let start = crate::session::lifecycle::StartLatch::new();
+		let mut ledger = KeyLedger::default();
+		let mut publish = || {
+			let keys = ledger.publish(SessionKeyData::new(
+				RemoteInputKey::from_bytes([1; 16]),
+				RemoteInputKeyId::new(77),
+			));
+			keys.choose_ciphers(SessionCiphers {
+				stream: SessionCipher::Aes128Gcm,
+				audio_aead: true,
+			});
+			keys
+		};
+		let (frames, frame_rx) = super::super::audio_frame_channel(16);
+		let (recycle, _recycled) = crossbeam_channel::bounded(16);
+		let (packets, mut packet_rx) = mpsc::channel(32);
+		let (commands, command_rx) = crossbeam_channel::unbounded();
+		let context = AudioStreamContext {
+			packet_duration_ms: 5,
+			encrypt_audio: true,
+			..Default::default()
+		};
+		let keys = publish();
+		let aead = MediaAead::new(MediaStream::Audio, &keys);
+		AudioEncoder {
+			sample_rate: 48_000,
+			context: context.clone(),
+			generation: AuthorizationGeneration::new(1),
+			keys,
+			frames: frame_rx,
+			recycle,
+			packets: PacketLink {
+				handler: packets,
+				direct: None,
+			},
+			listening: Arc::new(ListeningSwitches::new(&Default::default())),
+			has_own_server: false,
+			repeats: Default::default(),
+			reconfigure: command_rx,
+			start: start.waiter(),
+			demand: crate::session::stream::MediaDemand::new(),
+		}
+		.spawn(stop.clone())
+		.unwrap();
+		start.open();
+		for epoch in 0..2u64 {
+			let generation = AuthorizationGeneration::new(epoch + 1);
+			if epoch > 0 {
+				let (applied, done) = tokio::sync::oneshot::channel();
+				commands
+					.send(AudioEncoderReconfigure {
+						context: context.clone(),
+						generation,
+						keys: publish(),
+						applied,
+					})
+					.unwrap();
+				let begun = packet_rx.recv().await;
+				let Some(AudioPacketMessage::BeginEpoch { ready, .. }) = begun else {
+					panic!("expected the epoch");
+				};
+				ready.send(()).unwrap();
+				done.await.unwrap().unwrap();
+			}
+			for index in 0..6u64 {
+				if index < 4 {
+					let frame = AudioFrame {
+						buf: vec![0.5; 480],
+						capture_ts_ms: 0,
+						generation,
+					};
+					frames.send(frame).unwrap();
+				}
+				let packet = tokio::time::timeout(std::time::Duration::from_secs(5), packet_rx.recv()).await;
+				let Some(AudioPacketMessage::Packet { data, .. }) = packet.unwrap() else {
+					panic!("expected a packet");
+				};
+				if index < 4 {
+					let round = u32::from_be_bytes(data[8..12].try_into().unwrap());
+					assert_eq!(u64::from(round), epoch, "each connection has a round of its own");
+					let opened = aead.open(epoch << 16 | index, &data[..12], &data[12..]);
+					assert!(opened.is_some_and(|opus| !opus.is_empty()), "{epoch} {index}");
+				} else {
+					assert_eq!(data[20..24], (epoch as u32).to_be_bytes(), "the block's round");
+				}
+			}
+		}
+		stop.trigger_shutdown(SessionShutdownReason::UserStopped).unwrap();
 	}
 
 	/// Review 2026-10-05 PERF-001: while no client receives audio, PCM is

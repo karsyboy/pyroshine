@@ -109,7 +109,7 @@ mod negotiation_domains {
 		assert!(
 			server
 				.description_for(grant.client_ip())
-				.contains("a=x-rl-cipher:3\r\n")
+				.contains("a=x-rl-cipher:7\r\n")
 		);
 		for (choice, expected) in [
 			("0", 500),

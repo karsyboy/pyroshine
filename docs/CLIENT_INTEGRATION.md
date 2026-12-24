@@ -110,10 +110,17 @@ things.
 ## Session cipher
 
 `SessionCiphers` in `/serverinfo` and `a=x-rl-cipher` in DESCRIBE are a mask of what the host takes: 1
-AES-128-GCM, 2 ChaCha20-Poly1305. A client picks with `x-rl-cipher.choice` in ANNOUNCE; without it the stream
+AES-128-GCM, 2 ChaCha20-Poly1305, 4 authenticated audio. A client picks with `x-rl-cipher.choice` in ANNOUNCE; without it the stream
 uses AES-128-GCM, as for every other client. ChaCha20-Poly1305 is faster on devices without AES instructions.
 It applies to video (when encrypted) and control, with a key derived from the launch key. The choice is made
 once for a launch or resume. A value that was not offered, or a second, different choice, is refused.
+
+With `x-rl-audio.aead:1` in ANNOUNCE, audio (when encrypted) and microphone packets use that cipher instead of
+Moonlight's AES-128-CBC, each with a key of its own, and their headers are authenticated. The packet's 64-bit
+counter is its sequence number below a 32-bit round, which an audio packet carries as its SSRC and a microphone
+packet in four more header bytes. The host takes each audio round from the launch key's ledger
+(`session/keys.rs`), so no counter repeats when a client reconnects: a stream can begin at any round. A
+microphone packet counts only if its counter is above every one before it under that key.
 
 ## HDR display brightness
 

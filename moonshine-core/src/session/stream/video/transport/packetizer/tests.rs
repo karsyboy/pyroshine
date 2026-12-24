@@ -452,7 +452,7 @@ fn a_chosen_cipher_seals_the_same_packets() {
 	use aws_lc_rs::aead::{Aad, Nonce};
 
 	let keys = ActiveKeys::for_test([0x11; 16], 7);
-	assert!(keys.choose_cipher(SessionCipher::ChaCha20Poly1305));
+	assert!(keys.choose_ciphers(SessionCipher::ChaCha20Poly1305.into()));
 	let key = keys.cipher().key(&keys);
 	let (_tx, rx) = tokio::sync::watch::channel(keys);
 	let data = frame(0xab, 5000);
