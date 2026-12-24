@@ -180,7 +180,10 @@ impl Task {
 			Some(_) => input_phys(&sysfs),
 			None => hid_phys(&sysfs),
 		};
-		if phys.is_some_and(|phys| phys.starts_with(&self.tag)) {
+		let devpath = sysfs.to_string_lossy();
+		if phys.is_some_and(|phys| phys.starts_with(&self.tag))
+			|| crate::usb::belongs_to(devpath.trim_start_matches("/sys"), &self.tag)
+		{
 			return true;
 		}
 		match input {
