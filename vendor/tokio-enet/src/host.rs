@@ -1918,9 +1918,11 @@ impl Host {
 
                 cmd.sent_time = service_time;
                 cmd.send_attempts += 1;
-                self.peers[peer_idx].last_send_time = service_time;
 
                 if needs_ack {
+                    // Only these measure the round trip and prove the peer alive, so
+                    // unacknowledged traffic must not put off the next ping.
+                    self.peers[peer_idx].last_send_time = service_time;
                     if cmd.round_trip_timeout == 0 {
                         cmd.round_trip_timeout = std::cmp::max(
                             self.peers[peer_idx].round_trip_time

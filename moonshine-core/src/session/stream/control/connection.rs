@@ -997,8 +997,12 @@ impl ControlLoop {
 			},
 			ControlMessage::Ping => {
 				self.peers.keep_alive(peer_id, Instant::now());
-				if let Some(peer) = self.host.peer(peer_id) {
-					self.video.counters().record_rtt(peer.round_trip_time());
+				if let Some(rtt) = self
+					.host
+					.peer_mut(peer_id)
+					.and_then(|peer| peer.take_measured_round_trip())
+				{
+					self.video.counters().record_rtt(rtt);
 				}
 			},
 			ControlMessage::InputData(event) => {

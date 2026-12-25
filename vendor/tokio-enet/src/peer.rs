@@ -100,6 +100,8 @@ pub struct Peer {
     pub(crate) last_round_trip_time_variance: u32,
     pub(crate) lowest_round_trip_time: u32,
     pub(crate) highest_round_trip_time_variance: u32,
+    /// The newest acknowledgement's round trip, until it is taken.
+    pub(crate) measured_round_trip: Option<u32>,
 
     // Throttling.
     pub(crate) packet_throttle: u32,
@@ -196,6 +198,7 @@ impl Peer {
             last_round_trip_time_variance: 0,
             lowest_round_trip_time: DEFAULT_ROUND_TRIP_TIME,
             highest_round_trip_time_variance: 0,
+            measured_round_trip: None,
             packet_throttle: DEFAULT_PACKET_THROTTLE,
             packet_throttle_limit: PACKET_THROTTLE_SCALE,
             packet_throttle_counter: 0,
@@ -257,6 +260,15 @@ impl Peer {
     /// Get the mean round-trip time in milliseconds.
     pub fn round_trip_time(&self) -> u32 {
         self.round_trip_time
+    }
+
+    /// Take the round trip the newest acknowledgement measured, in milliseconds.
+    /// `None` when nothing was acknowledged since the last call.
+    ///
+    /// The mean starts at 500 ms, approaches the real value by an eighth per
+    /// acknowledgement and, in whole milliseconds, stops up to 7 ms above it.
+    pub fn take_measured_round_trip(&mut self) -> Option<u32> {
+        self.measured_round_trip.take()
     }
 
     /// Get the number of channels.
@@ -631,6 +643,7 @@ impl Peer {
         self.last_round_trip_time_variance = 0;
         self.lowest_round_trip_time = DEFAULT_ROUND_TRIP_TIME;
         self.highest_round_trip_time_variance = 0;
+        self.measured_round_trip = None;
         self.packet_throttle = DEFAULT_PACKET_THROTTLE;
         self.packet_throttle_limit = PACKET_THROTTLE_SCALE;
         self.packet_throttle_counter = 0;
@@ -775,6 +788,7 @@ impl Peer {
         }
 
         let round_trip_time = round_trip_time.max(1);
+        self.measured_round_trip = Some(round_trip_time);
 
         // Exponential moving average, matching C ENet signed arithmetic.
         let diff = round_trip_time.abs_diff(self.round_trip_time);

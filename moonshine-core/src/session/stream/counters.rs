@@ -123,7 +123,7 @@ impl StreamCounters {
 		self.audio_underruns.fetch_add(1, Relaxed);
 	}
 
-	/// The control channel's smoothed round-trip time to the client.
+	/// A round trip to the client, measured on the control channel.
 	pub(crate) fn record_rtt(&self, rtt_ms: u32) {
 		self.rtt_samples.fetch_add(1, Relaxed);
 		self.rtt_sum_ms.fetch_add(u64::from(rtt_ms), Relaxed);

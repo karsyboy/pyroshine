@@ -298,3 +298,50 @@ async fn a_peer_continues_at_another_address() {
     }
     panic!("the packet did not arrive at the new address");
 }
+
+/// Packets nobody acknowledges measure nothing, so they must not keep the
+/// pings from measuring the round trip.
+#[tokio::test]
+async fn unsequenced_traffic_does_not_hold_back_pings() {
+    let mut server = Host::new(HostConfig {
+        address: Some("127.0.0.1:0".parse().unwrap()),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut client = Host::new(HostConfig {
+        address: Some("127.0.0.1:0".parse().unwrap()),
+        ..Default::default()
+    })
+    .unwrap();
+    let _ = client.connect(server.local_addr().unwrap(), 1, 0).unwrap();
+    let mut peer = None;
+    for _ in 0..100 {
+        let _ = client.service(Duration::from_millis(5)).await.unwrap();
+        if let Some(Event::Connect { peer_id, .. }) =
+            server.service(Duration::from_millis(5)).await.unwrap()
+        {
+            peer = Some(peer_id);
+            break;
+        }
+    }
+    let peer = peer.expect("connected");
+    server.peer_mut(peer).unwrap().set_ping_interval(50);
+
+    let mut measured = Vec::new();
+    for _ in 0..60 {
+        server
+            .peer_mut(peer)
+            .unwrap()
+            .send(0, Packet::new(&b"clock"[..], PacketMode::Unsequenced))
+            .unwrap();
+        let _ = server.service(Duration::from_millis(5)).await.unwrap();
+        let _ = client.service(Duration::from_millis(5)).await.unwrap();
+        measured.extend(server.peer_mut(peer).unwrap().take_measured_round_trip());
+    }
+    assert!(measured.len() >= 4, "{measured:?}");
+    assert!(measured.iter().all(|rtt| *rtt < 100), "{measured:?}");
+    assert_eq!(
+        server.peer_mut(peer).unwrap().take_measured_round_trip(),
+        None
+    );
+}

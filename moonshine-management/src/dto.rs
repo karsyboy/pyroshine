@@ -715,8 +715,8 @@ pub struct FecStats {
 /// of them, or a whole session in its summary).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NetworkStats {
-	/// Round-trip time to the client, ENet's smoothed estimate on the control
-	/// channel, read at the client's pings. Absent without pings.
+	/// Round-trip time to the client, as acknowledgements on the control channel
+	/// measured it. Absent when none arrived.
 	#[serde(default)]
 	pub rtt_avg_ms: Option<f64>,
 	#[serde(default)]

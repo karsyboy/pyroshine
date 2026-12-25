@@ -70,6 +70,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Fixed
 
+- **The network round trip in the web interface is right.** With Nightjar it often stayed at around 300 ms for a whole stream on a fast home network, because the host hardly ever measured it and showed a starting guess instead. It is now measured about twice a second and shown as measured. Sessions already in the history keep their old values.
 - **Controllers that connect while a game runs are ready when the game sees them.** Inside Steam's runtime, a game that opened a controller at once could find an empty file and then never see the controller. (From upstream Moonshine, by Ryan Bateman, Joshua Ferguson and Hans Gaiser.)
 - **Controllers work in Game Mode in containers and on kernels such as Unraid's.** In a container with its own network, many controllers never reached the game, and unplugged ones stayed behind. Pyroshine now looks at `/dev` itself instead of waiting for udev's messages, finds Steam's runtime without a kernel option that Unraid leaves out, and gives the sandbox the real `/dev/uinput` when the kernel has no CUSE. Two servers on one computer no longer take each other's controllers. (From upstream Moonshine, by @Gunnm92, Joshua Ferguson and Hans Gaiser.)
 - **No black pictures from compressed game images** (AMD GPUs older than the RX 9000 series with Mesa 26.3 or later; H.264, HEVC and AV1). Pyroshine let the driver discard a game's picture when it started to read it. PyroWave was not affected. (Same cause as in upstream Moonshine, found by Hans Gaiser.)

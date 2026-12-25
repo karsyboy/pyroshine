@@ -40,6 +40,14 @@ them out before ENet reads them, `Host::send_to` answers them, and `Host::set_pe
 continues the connection at the proven address. Unacknowledged commands are sent there at once
 with fresh timers, which had grown while the old address did not answer.
 
+## Measuring the round trip
+
+Only acknowledgements measure the round trip. The published crate pings a peer that was sent
+nothing for 500 ms, but counts unacknowledged packets too, so a client that gets one more often
+(the answers to Nightjar's clock probes, every 250 ms) is never pinged. Only packets that ask
+for an acknowledgement put off the next ping. `Peer::take_measured_round_trip` gives the
+measurements themselves; the mean starts at 500 ms and needs dozens of them to be right.
+
 ## Validation
 
 Run `scripts/vendor-tokio-enet.sh --check` and
