@@ -372,3 +372,9 @@ env = { MOONSHINE_TEST_GPU = "1" }
 name = "session::stream::video::pipeline::convert::tests::true_hdr_converter_and_hevc_across_epochs_on_gpu"
 requires = ["nvidia-gpu", "vulkan-video-encode", "ffmpeg", "truehdr-library"]
 env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::convert::tests::hdr_luminance_matches_reference_on_gpu"
+requires = ["vulkan-video-encode"]
+env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 90

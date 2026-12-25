@@ -61,7 +61,7 @@ mod negotiation_domains {
 		let request = rtsp_types::Request::builder(Method::Announce, rtsp_types::Version::V1_0)
 			.header(headers::CSEQ, "6")
 			.build(body.into_bytes());
-		let response = server.handle_announce_request(&request, 6, grant).await;
+		let response = server.handle_announce_request(&request, 6, grant).await.response;
 		(
 			response.status().into(),
 			String::from_utf8_lossy(response.body()).into_owned(),
@@ -458,6 +458,7 @@ mod negotiation_domains {
 			let status: u16 = server
 				.handle_announce_request(&request, 6, &grant)
 				.await
+				.response
 				.status()
 				.into();
 			// 400 invalid, 415 unsupported combination, 500 no session.

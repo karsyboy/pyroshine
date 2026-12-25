@@ -119,7 +119,7 @@ pub(crate) struct AnnounceOffer {
 	pub chroma: Field<u32>,
 	pub encoder_csc: Field<u32>,
 	pub feature_flags: Field<u32>,
-	pub dynamic_hdr_caps: Field<u32>,
+	pub dynamic_hdr_caps: Field<u64>,
 	pub dynamic_hdr_preference: Field<u32>,
 	pub direct_surface: Field<u32>,
 }
@@ -131,6 +131,7 @@ pub(crate) struct AnnounceObservation {
 	pub offer: Option<AnnounceOffer>,
 	/// Format accepted by the session manager, if negotiation succeeded.
 	pub accepted: Option<NegotiatedVideoFormat>,
+	pub dynamic_hdr: Option<super::dynamic_hdr::Selection>,
 }
 
 pub(crate) enum RtspObservation {

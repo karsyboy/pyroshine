@@ -234,6 +234,62 @@ SDR when the backend flag is supplied. The actual backend appears in the
 journal. Client display verification requires a connected HDR client.
 
 
+### HDR luminance diagnostics
+
+Set `MOONSHINE_HDR_LUMINANCE=1` in the server process environment to measure
+conventional 10-bit PQ frames in Game Mode. It is off by default. Add
+`moonshine_core::hdr_luminance=trace` to `MOONSHINE_LOG` for peak and percentile
+records at packet enqueue. Each record names the authorization generation and
+frame number. Use the same log settings when comparing stream timings, and
+leave this trace off for GPU cost measurements.
+
+The converter measures visible BT.2020 RGB after scaling, HDR conversion and
+late layers, at the input to YCbCr conversion. ST 2084 converts each component
+to cd/m². The histogram uses linear-light BT.2020 luminance. It has a bucket for
+values below 0.25 cd/m² and eight logarithmic buckets per doubling above that
+point. Percentiles use the nearest rank and the midpoint on the logarithmic
+scale (0.125 cd/m² in the first bucket). Separate peaks report weighted
+luminance and the brightest RGB component. The measurement represents the
+pre-quantization signal, before chroma subsampling and compression.
+
+The optional analysis uses one GPU slot and one host readback slot of 1048
+bytes each. A transfer makes the result available at the conversion's existing
+timeline completion. The encoder passes an owned sample with the matching
+packet future under the normal frame credit. Missing or invalid samples,
+SDR frames, dropped frames and static re-encodes carry no measurement.
+Reconnect orders the new generation behind the old frames, and a rebuild
+releases the old slot. Enabling diagnostics alone leaves HDR signaling and
+bitstream metadata unchanged.
+
+The [hardware test](TESTING.md#hardware-tests) compares exact bin counts for
+known PQ and Auto HDR patterns with late layers, including odd widths and
+heights. Peak tolerance is 0.02 cd/m² plus 0.1% of the CPU reference. Percentile
+tolerance is the larger of 0.125 cd/m² and 4.5% for the bin estimate. The same
+test compares converter output bytes with analysis on and off and reports GPU
+p50, p95 and p99 at 1080p and 2160p.
+
+### HDR10+ metadata
+
+[Game Mode negotiation](CLIENT_INTEGRATION.md#dynamic-hdr-offers-in-game-mode)
+enables analysis for accepted HDR10+ streams on NVENC. It uses the same
+conversion slot to measure the maximum of each RGB component, mean MaxRGB
+with 0.1 cd/m² input steps, and the MaxRGB distribution. The distribution
+uses the luminance histogram's bin boundaries and clamps percentile estimates
+to the measured maximum. Content statistics use absolute ST 2084 units.
+The single-window Application 4 version 1 message leaves tone mapping to the
+receiver.
+
+The packet consumer adds one registered T.35 HEVC prefix SEI to a native PQ
+or Vulkan ITM access unit with a valid sample, before its first coded slice.
+Key frames retain MDCV and CLLI. An existing HDR10+ registration is preserved.
+A static re-encode carries the sample of the exact converted pixels it
+replays within the same authorization. A new capture replaces that sample,
+including on SDR, TrueHDR or missing measurements. A failed conversion or
+new authorization clears it. SDR, TrueHDR and frames without a valid
+matching sample use their ordinary signaling. Use `moonshine_core::hdr10_plus=trace` to
+correlate inserted SEI with the authorization generation and frame number
+before packetization. Confirm receipt and use separately on the decoder.
+
 ### HDR applications in an SDR stream
 
 An application can keep presenting HDR when the client is SDR, for example after a

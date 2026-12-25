@@ -23,6 +23,7 @@ const OUTPUT: u32 = 1;
 /// The first of [`MAX_OVERLAYS`] layers.
 const LAYERS: u32 = 2;
 const SECOND_PLANE: u32 = LAYERS + MAX_OVERLAYS as u32;
+const LUMINANCE: u32 = SECOND_PLANE + 1;
 
 /// Mirrors the shader's push-constant block (std430 offsets).
 #[repr(C)]
@@ -74,6 +75,7 @@ pub(super) struct ConvertPipeline {
 
 struct Shader {
 	spirv: &'static [u8],
+	luminance: bool,
 	/// Value of specialization constant 0.
 	subsampled: Option<bool>,
 	output: vk::DescriptorType,
@@ -85,6 +87,7 @@ impl ConvertPipeline {
 	pub(super) fn to_true_hdr_input(context: &VideoContext, blocks: (u32, u32)) -> Result<Self, String> {
 		let shader = Shader {
 			spirv: include_bytes!("../shaders/true_hdr_input.spv"),
+			luminance: false,
 			subsampled: None,
 			output: vk::DescriptorType::STORAGE_BUFFER,
 			output_bindings: &[OUTPUT],
@@ -93,9 +96,14 @@ impl ConvertPipeline {
 	}
 
 	/// Writes the converted planes into a storage buffer.
-	pub(super) fn to_buffer(context: &VideoContext, blocks: (u32, u32)) -> Result<Self, String> {
+	pub(super) fn to_buffer(context: &VideoContext, blocks: (u32, u32), luminance: bool) -> Result<Self, String> {
 		let shader = Shader {
-			spirv: CONVERT_SPIRV,
+			spirv: if luminance {
+				include_bytes!("../shaders/convert_luminance.spv")
+			} else {
+				CONVERT_SPIRV
+			},
+			luminance,
 			subsampled: None,
 			output: vk::DescriptorType::STORAGE_BUFFER,
 			output_bindings: &[OUTPUT],
@@ -105,13 +113,21 @@ impl ConvertPipeline {
 
 	/// Writes the planes of a two-plane image through integer `STORAGE` views
 	/// (`R8_UINT`/`R8G8_UINT` or `R16_UINT`/`R16G16_UINT`).
-	pub(super) fn to_image(context: &VideoContext, format: &FormatInfo, blocks: (u32, u32)) -> Result<Self, String> {
+	pub(super) fn to_image(
+		context: &VideoContext,
+		format: &FormatInfo,
+		blocks: (u32, u32),
+		luminance: bool,
+	) -> Result<Self, String> {
 		let shader = Shader {
-			spirv: if format.luma_bytes == 2 {
+			spirv: if luminance {
+				include_bytes!("../shaders/convert_image_10_luminance.spv")
+			} else if format.luma_bytes == 2 {
 				CONVERT_IMAGE_10_SPIRV
 			} else {
 				CONVERT_IMAGE_8_SPIRV
 			},
+			luminance,
 			subsampled: Some(format.subsampled),
 			output: vk::DescriptorType::STORAGE_IMAGE,
 			output_bindings: &[OUTPUT, SECOND_PLANE],
@@ -157,8 +173,13 @@ impl ConvertPipeline {
 					.iter()
 					.map(|&index| binding(index, shader.output)),
 			)
+			.chain(
+				shader
+					.luminance
+					.then(|| binding(LUMINANCE, vk::DescriptorType::STORAGE_BUFFER)),
+			)
 			.collect();
-		let pool_sizes = [
+		let mut pool_sizes = vec![
 			vk::DescriptorPoolSize::default()
 				.ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
 				.descriptor_count(1 + MAX_OVERLAYS as u32),
@@ -166,6 +187,17 @@ impl ConvertPipeline {
 				.ty(shader.output)
 				.descriptor_count(shader.output_bindings.len() as u32),
 		];
+		if shader.luminance {
+			if shader.output == vk::DescriptorType::STORAGE_BUFFER {
+				pool_sizes[1].descriptor_count += 1;
+			} else {
+				pool_sizes.push(
+					vk::DescriptorPoolSize::default()
+						.ty(vk::DescriptorType::STORAGE_BUFFER)
+						.descriptor_count(1),
+				);
+			}
+		}
 		let push_range = [vk::PushConstantRange::default()
 			.stage_flags(vk::ShaderStageFlags::COMPUTE)
 			.size(std::mem::size_of::<PushConstants>() as u32)];
@@ -259,13 +291,23 @@ impl ConvertPipeline {
 	///
 	/// No pending submission uses the pipeline's descriptor set.
 	pub(super) unsafe fn bind_output_buffer(&self, device: &ash::Device, buffer: vk::Buffer) {
+		unsafe { self.bind_buffer(device, OUTPUT, buffer) };
+	}
+
+	/// # Safety
+	/// The pipeline has the luminance binding and its descriptor set is idle.
+	pub(super) unsafe fn bind_luminance(&self, device: &ash::Device, buffer: vk::Buffer) {
+		unsafe { self.bind_buffer(device, LUMINANCE, buffer) };
+	}
+
+	unsafe fn bind_buffer(&self, device: &ash::Device, binding: u32, buffer: vk::Buffer) {
 		let info = [vk::DescriptorBufferInfo::default()
 			.buffer(buffer)
 			.offset(0)
 			.range(vk::WHOLE_SIZE)];
 		let write = vk::WriteDescriptorSet::default()
 			.dst_set(self.descriptor_set)
-			.dst_binding(OUTPUT)
+			.dst_binding(binding)
 			.descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
 			.buffer_info(&info);
 		// SAFETY: guaranteed by the caller.

@@ -419,6 +419,31 @@ impl SessionManager {
 			.await
 	}
 
+	pub(crate) async fn allows_dynamic_hdr(&self, grant: &StreamAuthorization) -> bool {
+		self.core.allows_dynamic_hdr(grant).await
+	}
+
+	pub(crate) async fn cached_announce(
+		&self,
+		grant: &StreamAuthorization,
+		body: [u8; 32],
+	) -> Option<super::dynamic_hdr::AcceptedAnnounce> {
+		self.core.cached_announce(grant, body).await
+	}
+
+	pub(crate) async fn commit_announce(
+		&self,
+		grant: &StreamAuthorization,
+		video: VideoStreamContext,
+		audio: AudioStreamContext,
+		session_id_v1: bool,
+		accepted: Option<super::dynamic_hdr::AcceptedAnnounce>,
+	) -> Result<Option<super::dynamic_hdr::AcceptedAnnounce>, SessionError> {
+		self.core
+			.commit_stream_context(grant, video, audio, session_id_v1, accepted)
+			.await
+	}
+
 	/// Get the current session context if there is a live session (including
 	/// one in a transition); otherwise return `None`. A session that is
 	/// stopping is not reported.

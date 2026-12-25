@@ -22,7 +22,7 @@ use super::backend::{ConventionalEncoder, EncodeError, EncoderInput, PacketFutur
 use super::color::{
 	BT2408_SDR_REFERENCE_NITS, SCRGB_REFERENCE_WHITE_NITS, color_description_for, drm_fourcc_to_vk, signaled,
 };
-use super::convert::{ColorSpace, InputConverter, Target};
+use super::convert::{ColorSpace, InputConverter, LuminanceSample, Target};
 use super::credits::{MAX_FRAMES_IN_FLIGHT, conventional_credit_limit};
 use super::demand::DemandTracker;
 use super::dmabuf::{DmaBufImport, DmaBufImporter, DmaBufPlane, MAX_PLANES};
@@ -41,6 +41,7 @@ use crate::session::capture::frame::{
 	CaptureOrigin, ExportedFrame, FrameColorSpace, FrameOverlay, HdrMetadata, HdrModeState, MAX_OVERLAYS,
 	OverlayContent,
 };
+use crate::session::ids::AuthorizationGeneration;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::NegotiatedVideoFormat;
 use crate::session::stream::video::handle::ReferenceReport;
@@ -97,7 +98,7 @@ struct EncodeInput {
 
 /// A capture's conversion and, for encoders that chain on the GPU, its encode.
 struct Conversion {
-	converted: Result<(), EncodeError>,
+	converted: Result<Option<convert::LuminanceSample>, EncodeError>,
 	/// The encode submitted behind the conversion; `None` when the encoder
 	/// reads the converted input only once it is complete.
 	encode: Option<Result<PacketFuture, EncodeError>>,
@@ -127,6 +128,7 @@ struct ConventionalEpoch<'a> {
 	demand: &'a DemandTracker,
 	frames: &'a CaptureReceiver,
 	commands: &'a mut EncoderCommands,
+	generation: &'a mut AuthorizationGeneration,
 	hdr_metadata: &'a watch::Sender<HdrModeState>,
 	stop: &'a ShutdownManager<SessionShutdownReason>,
 	telemetry: &'a ClientTelemetry,
@@ -144,6 +146,9 @@ struct ConventionalEpoch<'a> {
 	has_encoded: bool,
 	/// Whether the converter output holds the latest frame, for static recovery.
 	last_output: bool,
+	/// Measurement of the exact converted pixels retained for recovery, in
+	/// the current authorization. Never use it to describe a new capture.
+	last_hdr10_plus_luminance: Option<LuminanceSample>,
 	/// Pacing and origin of the last captured frame, reported for its replays.
 	last_vrr_capture: bool,
 	last_capture_origin: CaptureOrigin,
@@ -211,10 +216,18 @@ impl<'a> ConventionalEpoch<'a> {
 		pipeline: &'a VideoPipelineInner,
 		io: &'a mut PipelineIo,
 		mut encoder: ConventionalEncoder,
-		converter: InputConverter,
+		mut converter: InputConverter,
 	) -> Result<Self, LoopError> {
 		let ctx = &pipeline.context;
 		let config = &pipeline.config;
+		if !ctx.hdr10_plus
+			&& !pipeline.capture_sdr_only
+			&& ctx.format.hdr
+			&& std::env::var("MOONSHINE_HDR_LUMINANCE").as_deref() == Ok("1")
+			&& let Err(error) = converter.enable_luminance()
+		{
+			tracing::warn!(%error, "HDR luminance diagnostics unavailable");
+		}
 		let packetizer =
 			Packetizer::new(ctx.encrypt_video, pipeline.keys_rx.clone()).with_fec_pool(pipeline.fec_pool.clone());
 
@@ -249,6 +262,7 @@ impl<'a> ConventionalEpoch<'a> {
 				packetizer,
 				EncoderLink {
 					credits: credits.clone(),
+					generation: io.generation,
 					key_frame: io.commands.idr_tx.clone(),
 					parity_level: budget.level(),
 					packet_buffers: encoder.packet_buffer_pool(),
@@ -286,6 +300,7 @@ impl<'a> ConventionalEpoch<'a> {
 			demand: &pipeline.demand,
 			frames: &io.frames,
 			commands: &mut io.commands,
+			generation: &mut io.generation,
 			hdr_metadata: &io.hdr_metadata,
 			stop: &io.stop,
 			telemetry: &io.telemetry,
@@ -301,6 +316,7 @@ impl<'a> ConventionalEpoch<'a> {
 			still: StillPicture::new(Duration::from_secs_f64(1.0 / ctx.fps as f64)),
 			has_encoded: false,
 			last_output: false,
+			last_hdr10_plus_luminance: None,
 			last_vrr_capture: false,
 			last_capture_origin: CaptureOrigin::default(),
 			signaled: Some(color_description_for(ctx.format)?),
@@ -383,11 +399,15 @@ impl<'a> ConventionalEpoch<'a> {
 	fn restart_for_client(&mut self, activation: EpochActivation) -> Result<(), LoopError> {
 		tracing::info!("Resetting video frame counter for resumed client and forcing IDR.");
 		self.frames.reset();
+		self.last_hdr10_plus_luminance = None;
 		self.demand.reset_attach_grace();
 		let generation = activation.generation;
 		// The consumer orders activation after every old encoder future/batch.
 		send_blocking(&self.consumer_tx, ConsumerMessage::ResetCounters(activation))
 			.map_err(|_| "video consumer stopped during resume")?;
+		// Keep the active generation if a later live resize fails and the
+		// encoding loop has to recreate this mode without another activation.
+		*self.generation = generation;
 		self.commands.rate.activate(generation);
 		self.rate.pending = None;
 		self.rate.installed = install_negotiated_rate(&mut self.encoder, self.ctx)?;
@@ -572,6 +592,8 @@ impl<'a> ConventionalEpoch<'a> {
 					inject_hdr: self.signals_hdr(),
 					recovers_invalidation: false,
 					hdr_metadata: self.hdr_state.metadata,
+					luminance: self.last_hdr10_plus_luminance.clone(),
+					inject_hdr10_plus: self.signals_hdr() && self.last_hdr10_plus_luminance.is_some(),
 					buffer_index: usize::MAX,
 				};
 				self.telemetry.rates.repeated();
@@ -663,22 +685,26 @@ impl<'a> ConventionalEpoch<'a> {
 			&layers(&frame, &input.layers),
 			input.target,
 		);
-		if let Err(error) = conversion.converted {
-			self.last_output = false;
-			if metadata_key_frame {
-				self.metadata_refresh.failed();
-			}
-			let recovery = self.conversion_failed(&frame, &error, conversion.encode);
-			if self.converter.true_hdr_access_unknown() {
-				// The retired CUDA/Vulkan slot can still refer to the original
-				// capture or a late layer. Retain the imports and their leases
-				// with the abandoned converter until process exit.
-				std::mem::forget(input);
-				std::mem::forget(frame);
-			}
-			recovery?;
-			return Ok(NEXT);
-		}
+		let luminance = match conversion.converted {
+			Ok(luminance) => luminance,
+			Err(error) => {
+				self.last_output = false;
+				self.last_hdr10_plus_luminance = None;
+				if metadata_key_frame {
+					self.metadata_refresh.failed();
+				}
+				let recovery = self.conversion_failed(&frame, &error, conversion.encode);
+				if self.converter.true_hdr_access_unknown() {
+					// The retired CUDA/Vulkan slot can still refer to the original
+					// capture or a late layer. Retain the imports and their leases
+					// with the abandoned converter until process exit.
+					std::mem::forget(input);
+					std::mem::forget(frame);
+				}
+				recovery?;
+				return Ok(NEXT);
+			},
+		};
 		if self.config.log_stats {
 			self.convert_window.maybe_log(self.converter.async_compute);
 		}
@@ -692,6 +718,11 @@ impl<'a> ConventionalEpoch<'a> {
 		// signal the compositor that this GBM buffer is free.
 		frame.consumed.store(true, Ordering::Release);
 		self.last_output = true;
+		// Store the measurement only alongside the matching output. A
+		// conversion to SDR, TrueHDR or a frame with no valid measurement
+		// replaces it even when the subsequent encode fails.
+		let inject_hdr10_plus = self.ctx.hdr10_plus && self.signals_hdr() && !true_hdr_active;
+		self.last_hdr10_plus_luminance = if inject_hdr10_plus { luminance.clone() } else { None };
 		let (target, slot_wait) = (input.target, input.slot_wait);
 		// Keep no client buffer imported between frames. Implicit
 		// synchronization makes this device's later submissions, the
@@ -740,6 +771,8 @@ impl<'a> ConventionalEpoch<'a> {
 					inject_hdr: self.signals_hdr(),
 					recovers_invalidation: false,
 					hdr_metadata,
+					luminance,
+					inject_hdr10_plus,
 					buffer_index: frame.buffer_index,
 				};
 				if !self.hand_to_consumer(context, future, display_order) {
@@ -1081,7 +1114,10 @@ impl<'a> ConventionalEpoch<'a> {
 			let converted = self
 				.converter
 				.convert(source, format, true, frame.scale_to_stream, layers, target)
-				.map(|outcome| window.record(outcome.gpu_ns, frame.has_overlays()))
+				.map(|outcome| {
+					window.record(outcome.gpu_ns, frame.has_overlays());
+					outcome.luminance
+				})
 				.map_err(conversion_error);
 			let finished_at = Instant::now();
 			return Conversion {
@@ -1116,7 +1152,10 @@ impl<'a> ConventionalEpoch<'a> {
 		let converted = self
 			.converter
 			.finish_convert()
-			.map(|outcome| window.record(outcome.gpu_ns, frame.has_overlays()))
+			.map(|outcome| {
+				window.record(outcome.gpu_ns, frame.has_overlays());
+				outcome.luminance
+			})
 			.map_err(conversion_error);
 		let finished_at = Instant::now();
 		Conversion {

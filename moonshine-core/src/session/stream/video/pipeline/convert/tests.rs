@@ -569,6 +569,13 @@ fn auto_hdr_reference_preserves_anchors_and_bounds() {
 }
 
 #[test]
+#[ignore = "needs a Vulkan HEVC GPU: MOONSHINE_TEST_GPU=1"]
+fn hdr_luminance_matches_reference_on_gpu() {
+	gpu::require();
+	gpu::hdr_luminance();
+}
+
+#[test]
 #[ignore = "needs a HEVC Main10 Vulkan Video GPU and ffmpeg: MOONSHINE_TEST_GPU=1"]
 fn auto_hdr_converter_and_hevc_on_gpu() {
 	gpu::require();
@@ -2557,6 +2564,308 @@ mod gpu {
 				_ => [0.5 * v, 0.1, 0.9],
 			}
 		}
+	}
+
+	/// Compare the measured signal before YCbCr packing to an f64 CPU
+	/// reference. Alternating sources with one reused readback slot make
+	/// previous-frame contamination visible.
+	pub(super) fn hdr_luminance() {
+		let context = pixelforge::VideoContextBuilder::new()
+			.require_encode(Codec::H265)
+			.build()
+			.expect("a Vulkan HEVC encoder");
+		eprintln!("HDR luminance on {}", device_name(&context));
+		let rgba = vk::Format::R8G8B8A8_UNORM;
+		let pq = Color {
+			space: ColorSpace::Bt2020,
+			..BT709_LIMITED
+		};
+		let itm = crate::session::auto_hdr::AutoHdrConfig::default().parameters();
+		let auto_hdr = Color {
+			space: ColorSpace::AutoHdr(itm),
+			..pq
+		};
+		let mut histogram_cases = 0;
+		let mut direct_cases = 0;
+		for frame in [(67u32, 33u32), (59, 27)] {
+			let extent = (frame.0.next_multiple_of(16u32), frame.1.next_multiple_of(16u32));
+			let config = ConverterConfig {
+				queue: ConversionQueueMode::Auto,
+				frame,
+				extent,
+				format: ConvertFormat::P010,
+				row_alignment: 4,
+				color_space: pq.space,
+				full_range: pq.full_range,
+			};
+			let make_converter = || InputConverter::create(context.clone(), config, true).unwrap();
+			let mut reference = make_converter();
+			let mut analysis = make_converter();
+			analysis.enable_luminance().unwrap();
+			let direct_target = luminance_target(&context, extent, true);
+			let mut direct = direct_target.as_ref().map(|_| {
+				let mut converter = InputConverter::create(context.clone(), config, false).unwrap();
+				converter.enable_luminance().unwrap();
+				converter
+			});
+			for site in [ChromaSiting::Center, ChromaSiting::Left] {
+				reference.set_chroma_siting(site);
+				analysis.set_chroma_siting(site);
+				if let Some(direct) = &mut direct {
+					direct.set_chroma_siting(site);
+				}
+				for (index, color, overlay) in [
+					(0, pq, false),
+					(1, pq, false),
+					(0, pq, false),
+					(2, pq, true),
+					(3, auto_hdr, true),
+					(4, BT709_LIMITED, false),
+					(5, pq, false),
+				] {
+					let rgb = |x, y| {
+						if index == 0 || (x != frame.0 - 1 && y < frame.1 / 2) {
+							[0, 0, 0]
+						} else {
+							[96 + 18 * index, 87 + 9 * index, 112 + index]
+						}
+					};
+					let bytes = (0..frame.1)
+						.flat_map(|y| (0..frame.0).flat_map(move |x| rgb(x, y).into_iter().chain([255])))
+						.collect::<Vec<_>>();
+					let source = source_image(&context, frame, rgba, &bytes);
+					let cursor = OverlayImage {
+						generation: 1,
+						width: 5,
+						height: 3,
+						format: OverlayFormat::Rgba8,
+						pixels: [96, 128, 77, 128].repeat(15).into_boxed_slice(),
+					};
+					let layers = [
+						None,
+						overlay.then_some(Layer {
+							input: LayerInput::Pixels(&cursor),
+							x: 2,
+							y: 1,
+							width: 5,
+							height: 3,
+							opacity: 0.75,
+						}),
+					];
+					let cpu_layers = overlay.then(|| TestLayer {
+						x: 2,
+						y: 1,
+						width: 5,
+						height: 3,
+						opacity: 0.75,
+						opaque: false,
+						texel: Box::new(|_, _| [96.0 / 255.0, 128.0 / 255.0, 77.0 / 255.0, 128.0 / 255.0]),
+					});
+					for converter in [&mut reference, &mut analysis] {
+						converter.set_color(color.space, color.full_range, color.sdr_white_nits);
+						luminance_to_host(converter, &source, rgba, &layers);
+					}
+					assert_eq!(
+						analysis.readback(),
+						reference.readback(),
+						"case {index} changed encoder input"
+					);
+					let measured = std::mem::take(&mut analysis.pending_luminance);
+					let actual = analysis.completed_luminance(measured);
+					if let (Some(direct), Some(target)) = (&mut direct, &direct_target) {
+						direct.set_color(color.space, color.full_range, color.sdr_white_nits);
+						let measured = direct
+							.convert(&source, rgba, false, false, &layers, luminance_image(target))
+							.unwrap()
+							.luminance;
+						assert_eq!(measured, actual, "direct-storage measurement differs");
+						let readback = host_buffer(&context, direct.layout.size, vk::BufferUsageFlags::TRANSFER_DST);
+						submit(&context, |cmd| unsafe {
+							context.device().cmd_copy_image_to_buffer(
+								cmd,
+								target.image,
+								vk::ImageLayout::GENERAL,
+								readback.0,
+								&direct.layout.copy_regions(),
+							);
+						});
+						// SAFETY: the copy completed and the mapping covers the converter layout.
+						let bytes = unsafe { std::slice::from_raw_parts(readback.2, direct.layout.size as usize) };
+						let actual_planes = direct.layout.read_planes(bytes).unwrap();
+						let expected_planes = reference.layout.read_planes(reference.readback()).unwrap();
+						assert_eq!(actual_planes.luma, expected_planes.luma);
+						assert_eq!(actual_planes.chroma, expected_planes.chroma);
+						free_buffer(&context, readback);
+						direct_cases += 1;
+					}
+					if index == 4 {
+						assert!(actual.is_none(), "SDR inherited an HDR sample");
+						continue;
+					}
+					let actual = actual.expect("complete PQ histogram");
+					let mut expected = [0; 128];
+					let mut peak = 0.0_f64;
+					let mut channel_peaks = [0.0_f64; 3];
+					let mut maxrgb_sum = 0.0;
+					let mut maxrgb_sorted = Vec::new();
+					let mut sorted = Vec::new();
+					for y in 0..frame.1 {
+						for x in 0..frame.0 {
+							let pq = composite(
+								rgb(x, y).map(|c| f32::from(c) / 255.0),
+								(x, y),
+								cpu_layers.as_slice(),
+								color,
+							);
+							let [r, g, b] = pq.map(|v| pq_decode_nits(f64::from(v)));
+							let nits = 0.2627 * r + 0.6780 * g + 0.0593 * b;
+							peak = peak.max(nits);
+							for (peak, component) in channel_peaks.iter_mut().zip([r, g, b]) {
+								*peak = peak.max(component);
+							}
+							let maxrgb = r.max(g).max(b);
+							maxrgb_sum += maxrgb;
+							maxrgb_sorted.push(maxrgb);
+							let bin = if nits < 0.25 {
+								0
+							} else {
+								1 + ((nits * 4.0).log2() * 8.0) as usize
+							};
+							expected[bin] += 1;
+							sorted.push(nits);
+						}
+					}
+					assert_eq!(actual.histogram(), &expected, "PQ histogram case {index} at {frame:?}");
+					for (measured, expected) in actual
+						.channel_peaks
+						.into_iter()
+						.zip(channel_peaks)
+						.chain([(actual.peak_nits, peak)])
+					{
+						assert!(
+							(f64::from(measured) - expected).abs() <= 0.02 + expected * 0.001,
+							"peak case {index}: {measured} vs {expected}"
+						);
+					}
+					let mean = maxrgb_sum / maxrgb_sorted.len() as f64;
+					assert!((f64::from(actual.average_maxrgb_nits) - mean).abs() <= 0.05 + mean * 0.001);
+					maxrgb_sorted.sort_unstable_by(f64::total_cmp);
+					for percentile in [1, 25, 50, 75, 90, 95, 99] {
+						let rank = (maxrgb_sorted.len() * percentile as usize).div_ceil(100);
+						let nits = maxrgb_sorted[rank - 1];
+						let estimate = f64::from(actual.maxrgb_percentile_nits(percentile));
+						assert!((estimate - nits).abs() <= 0.125_f64.max(nits * 0.045));
+					}
+					sorted.sort_unstable_by(f64::total_cmp);
+					for percentile in [50, 95, 99] {
+						let rank = (sorted.len() * percentile as usize).div_ceil(100);
+						let nits = sorted[rank - 1];
+						let estimate = f64::from(actual.percentile_nits(percentile));
+						assert!((estimate - nits).abs() <= 0.125_f64.max(nits * 0.045));
+					}
+					histogram_cases += 1;
+				}
+			}
+		}
+		eprintln!("{histogram_cases} exact CPU/GPU histograms with matched peaks and percentiles");
+		eprintln!("{direct_cases} matching direct-storage cases (zero means unsupported)");
+		for frame in [(1920, 1080), (3840, 2160)] {
+			let config = ConverterConfig {
+				queue: ConversionQueueMode::Auto,
+				frame,
+				extent: frame,
+				format: ConvertFormat::P010,
+				row_alignment: 4,
+				color_space: pq.space,
+				full_range: pq.full_range,
+			};
+			let target = luminance_target(&context, frame, false).expect("P010 conversion target");
+			for (label, bytes) in [
+				("black", [0, 0, 0, 255].repeat((frame.0 * frame.1) as usize)),
+				("mixed", pattern(&mut Rng(0x51a7), rgba, frame)),
+			] {
+				let source = source_image(&context, frame, rgba, &bytes);
+				for enabled in [false, true, true, false] {
+					let mut converter = InputConverter::create(context.clone(), config, false).unwrap();
+					if enabled {
+						converter.enable_luminance().unwrap();
+					}
+					let mut ns = Vec::new();
+					for i in 0..96 {
+						converter.conversions = 0;
+						let outcome = converter
+							.convert(&source, rgba, false, false, &[None, None], luminance_image(&target))
+							.unwrap();
+						if let Some(sample) = outcome.luminance {
+							std::hint::black_box(sample);
+						}
+						if i >= 16 {
+							ns.push(outcome.gpu_ns.expect("GPU timestamps"));
+						}
+					}
+					ns.sort_unstable();
+					let quantile = |percentile: usize| ns[(ns.len() * percentile).div_ceil(100) - 1] / 1000;
+					eprintln!(
+						"{frame:?} {label} analysis={enabled}: {} samples p50/p95/p99={}/{}/{} us",
+						ns.len(),
+						quantile(50),
+						quantile(95),
+						quantile(99)
+					);
+				}
+			}
+		}
+	}
+
+	fn luminance_target(context: &VideoContext, extent: (u32, u32), storage: bool) -> Option<PlanarImage> {
+		let target = planar_image(context, extent, vulkan_format(ConvertFormat::P010), storage)?;
+		submit(context, |cmd| {
+			barrier(
+				context,
+				cmd,
+				&[image_barrier(
+					target.image,
+					vk::ImageLayout::UNDEFINED,
+					vk::ImageLayout::GENERAL,
+					vk::ImageAspectFlags::COLOR,
+				)],
+			);
+		});
+		Some(target)
+	}
+
+	fn luminance_image(target: &PlanarImage) -> Target {
+		Target::Image {
+			image: target.image,
+			layout: vk::ImageLayout::GENERAL,
+			storage_views: target.storage_views,
+		}
+	}
+
+	fn luminance_to_host(
+		converter: &mut InputConverter,
+		source: &DmaBufImport,
+		format: vk::Format,
+		layers: &Layers<'_>,
+	) {
+		let view = converter.source_view(source, format).unwrap();
+		converter
+			.convert_to_host(
+				&SourceBinding {
+					image: source.image(),
+					view,
+					extent: source.extent(),
+					scaled: false,
+					first_use: false,
+				},
+				layers,
+			)
+			.unwrap();
+	}
+
+	fn pq_decode_nits(code: f64) -> f64 {
+		let root = code.clamp(0.0, 1.0).powf(1.0 / 78.84375);
+		10_000.0 * ((root - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * root)).powf(1.0 / 0.1593017578125)
 	}
 
 	pub(super) fn auto_hdr() {

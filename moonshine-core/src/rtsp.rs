@@ -66,6 +66,7 @@ pub struct RtspServer {
 	control_config: ControlStreamConfig,
 	session_manager: SessionManager,
 	supported_codecs: u32,
+	hdr10_plus_nvenc: bool,
 	limits: RtspLimits,
 }
 
@@ -86,6 +87,8 @@ impl RtspServer {
 			control_config: settings.stream.control.clone(),
 			session_manager,
 			supported_codecs: runtime.host.supported_codecs,
+			hdr10_plus_nvenc: runtime.host.encoder_table.get(crate::healthcheck::CODEC_HEVC_MAIN10)
+				== Some(crate::session::stream::video::EncoderBackend::Nvenc),
 			limits: RtspLimits::default(),
 		};
 
@@ -123,6 +126,7 @@ impl RtspServer {
 			control_config: Default::default(),
 			session_manager,
 			supported_codecs: 0,
+			hdr10_plus_nvenc: false,
 			limits,
 		}
 	}
@@ -197,27 +201,26 @@ impl RtspServer {
 
 				match request.method() {
 					Method::Announce => self.handle_announce_request(request, cseq, &grant).await,
-					Method::Describe => self.handle_describe_request(request, cseq, &grant).await,
-					Method::Options => self.handle_options_request(request, cseq),
-					Method::Setup => self.handle_setup_request(request, cseq, &grant),
-					Method::Play => self.handle_play_request(request, cseq, &grant).await,
+					Method::Describe => self.handle_describe_request(request, cseq, &grant).await.into(),
+					Method::Options => self.handle_options_request(request, cseq).into(),
+					Method::Setup => self.handle_setup_request(request, cseq, &grant).into(),
+					Method::Play => self.handle_play_request(request, cseq, &grant).await.into(),
 					method => {
 						tracing::warn!("Received request with unsupported method {:?}", method);
-						rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest)
+						rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest).into()
 					},
 				}
 			},
 			_ => {
 				tracing::warn!("Unknown RTSP message type received");
-				rtsp_response(0, rtsp_types::Version::V2_0, rtsp_types::StatusCode::BadRequest)
+				rtsp_response(0, rtsp_types::Version::V2_0, rtsp_types::StatusCode::BadRequest).into()
 			},
 		};
 
 		tracing::debug!(encrypted = rtsp_keys.is_some(), "Sending RTSP response");
 
-		let mut buffer = Vec::new();
-		response
-			.write(&mut buffer)
+		let mut buffer = response
+			.serialize()
 			.map_err(|e| format!("the response cannot be serialized ({e})"))?;
 
 		if let Some(keys) = &rtsp_keys {

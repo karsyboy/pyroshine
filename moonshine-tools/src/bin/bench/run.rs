@@ -71,6 +71,7 @@ impl Workload {
 			"range": format.map(|format| format!("{:?}", format.range).to_lowercase()),
 			"hdr": args.hdr,
 			"auto_hdr_backend": args.auto_hdr_backend,
+			"hdr10_plus": args.hdr10_plus,
 			"encoder": if self.codec == "pyrowave" { "pyrowave".to_string() } else { args.encoder.clone() },
 			"capture_mode": if args.composited { "composited" } else { "auto" },
 			"vrr": args.vrr,
@@ -284,6 +285,7 @@ fn video_context(
 ) -> VideoStreamContext {
 	let pyrowave = format.codec == VideoCodec::PyroWave;
 	VideoStreamContext {
+		hdr10_plus: args.hdr10_plus,
 		output_luminance: None,
 		auto_hdr_permission: if args.auto_hdr_backend.is_some() {
 			moonshine_core::session::auto_hdr::ClientPermission::Allow

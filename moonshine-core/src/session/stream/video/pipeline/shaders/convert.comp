@@ -285,7 +285,9 @@ uint pack_y410(vec3 p) {
     return (q10_c(p.y) >> 6u) | ((q10_y(p.x) >> 6u) << 10u) | ((q10_c(p.z) >> 6u) << 20u) | (3u << 30u);
 }
 
-void main() {
+#include "hdr_luminance.glsl"
+
+void convert_block() {
     uint bx = gl_GlobalInvocationID.x;
     uint by = gl_GlobalInvocationID.y;
     if (bx >= params.blocks_x || by >= params.blocks_y) return;
@@ -302,14 +304,14 @@ void main() {
     bool hit1 = layer_hits_block(params.layer_rect[1], min_x, max_x, min_y, max_y);
 
     // Row a is y0, row b is y0 + 1.
-    vec3 a0 = pixel(x0, y0, hit0, hit1);
-    vec3 a1 = pixel(x0 + 1u, y0, hit0, hit1);
-    vec3 a2 = pixel(x0 + 2u, y0, hit0, hit1);
-    vec3 a3 = pixel(x0 + 3u, y0, hit0, hit1);
-    vec3 b0 = pixel(x0, y0 + 1u, hit0, hit1);
-    vec3 b1 = pixel(x0 + 1u, y0 + 1u, hit0, hit1);
-    vec3 b2 = pixel(x0 + 2u, y0 + 1u, hit0, hit1);
-    vec3 b3 = pixel(x0 + 3u, y0 + 1u, hit0, hit1);
+    vec3 a0 = frame_pixel(x0, y0, hit0, hit1);
+    vec3 a1 = frame_pixel(x0 + 1u, y0, hit0, hit1);
+    vec3 a2 = frame_pixel(x0 + 2u, y0, hit0, hit1);
+    vec3 a3 = frame_pixel(x0 + 3u, y0, hit0, hit1);
+    vec3 b0 = frame_pixel(x0, y0 + 1u, hit0, hit1);
+    vec3 b1 = frame_pixel(x0 + 1u, y0 + 1u, hit0, hit1);
+    vec3 b2 = frame_pixel(x0 + 2u, y0 + 1u, hit0, hit1);
+    vec3 b3 = frame_pixel(x0 + 3u, y0 + 1u, hit0, hit1);
 
     uint row_a = y0 * params.luma_pitch;
     uint row_b = row_a + params.luma_pitch;
@@ -392,3 +394,11 @@ void main() {
         output_data[cb + 3u] = pack_c10(b3.yz);
     }
 }
+
+#ifdef HDR_LUMINANCE
+void main() {
+    begin_luminance();
+    convert_block();
+    end_luminance();
+}
+#endif

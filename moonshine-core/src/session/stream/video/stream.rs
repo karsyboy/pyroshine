@@ -172,6 +172,7 @@ impl VideoStream {
 			config,
 			encoder_table,
 			capture_sdr_only,
+			generation,
 			context,
 			keys: keys_rx,
 			authorization: authorization_rx,

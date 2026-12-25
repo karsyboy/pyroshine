@@ -122,7 +122,11 @@ Negotiation invariants:
 
 For native Game Mode clients the manager also owns a redacted diagnostic
 summary for the current authorization generation. HTTP seeds the summary at
-rotation. DESCRIBE and ANNOUNCE update it only while their grant is current.
+rotation. DESCRIBE and ANNOUNCE update it only while their grant is current. The
+current authorization also keeps the last accepted dynamic HDR ANNOUNCE
+response and its body digest. Publishing it shares the commit point of the
+stream contexts. A byte-identical retry from the same authorized address
+returns the response without pausing or publishing another epoch.
 Teardown drops it. The diagnostic fields have no role in authorization or stream
 selection. See [Game Mode client diagnostics](CLIENT_INTEGRATION.md#game-mode-client-diagnostics).
 

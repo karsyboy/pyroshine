@@ -44,6 +44,7 @@ async fn resume_ack_waits_for_transport_epoch_and_reports_activation_failure() {
 			Packetizer::new(false, keys_rx),
 			EncoderLink {
 				credits: Arc::new(FrameCredits::new(DEFAULT_FRAMES_IN_FLIGHT)),
+				generation: AuthorizationGeneration::FIRST,
 				key_frame: idr_tx,
 				parity_level: Default::default(),
 				packet_buffers: None,
@@ -133,6 +134,7 @@ async fn stale_fec_feedback_is_ignored_on_consumer_start_and_reset() {
 		Packetizer::new(false, keys_rx),
 		EncoderLink {
 			credits: Arc::new(FrameCredits::new(DEFAULT_FRAMES_IN_FLIGHT)),
+			generation: AuthorizationGeneration::FIRST,
 			key_frame: idr_tx,
 			parity_level: parity_level.clone(),
 			packet_buffers: None,

@@ -90,7 +90,7 @@ fn annex_b_units(data: &mut Vec<u8>, keep: impl Fn(u8) -> bool) {
 ///
 /// Using `memmem` on `[0, 0, 1]` instead of `memchr(1)` avoids ~700 false
 /// loop exits per 4K compressed frame on random `0x01` payload bytes.
-fn start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+pub(super) fn start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
 	static FINDER: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
 		std::sync::LazyLock::new(|| memchr::memmem::Finder::new(&[0, 0, 1]));
 	let search_start = from.saturating_sub(2);

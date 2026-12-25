@@ -642,6 +642,7 @@ async fn client_observation_follows_game_launch_resume_and_teardown() {
 	let resumed = status.borrow().client_profile().cloned().unwrap();
 	assert_eq!(resumed.fingerprint.as_ref(), "mac-certificate");
 	assert_eq!(resumed.effective.compatibility, ClientCompatibility::Standard);
+	assert!(!h.core.allows_dynamic_hdr(&second).await);
 	assert_eq!(resumed.effective.family_source, ClientFamilySource::Unknown);
 	assert_eq!(resumed.effective.luminance.unwrap().source, LuminanceSource::Manual);
 	h.announce(&second).await.unwrap();
@@ -1077,6 +1078,7 @@ async fn foreground_changes_are_session_scoped_and_survive_reconnect() {
 
 fn video() -> VideoStreamContext {
 	VideoStreamContext {
+		hdr10_plus: false,
 		acknowledged_references: false,
 		adaptive_bitrate: false,
 		fec_choice: Default::default(),
@@ -3226,4 +3228,87 @@ async fn conditional_stop_preserves_an_unrelated_application() {
 	h.assert_released().await;
 	assert_eq!(h.counters().unit_stops.load(Ordering::SeqCst), 1);
 	assert!(!h.core.stop_session_if_application(1, &SessionScope::Any).await.unwrap());
+}
+
+#[tokio::test]
+async fn dynamic_hdr_announce_replays_only_the_current_accepted_offer() {
+	use crate::session::dynamic_hdr::{AcceptedAnnounce, Fallback, Format, Selection};
+
+	let h = Harness::new();
+	let first = h.active().await;
+	let second_peer = "127.0.0.2".parse().unwrap();
+	h.core
+		.resume_session(keys(), ResumeRequest::default(), second_peer)
+		.await
+		.unwrap();
+	let grant = h.core.authorize_stream(second_peer).await.unwrap();
+	let accepted = AcceptedAnnounce {
+		body: [1; 32],
+		peer: second_peer,
+		base: video().format,
+		selection: Selection {
+			format: Format::Base,
+			fallback: Some(Fallback::EncoderUnsupported),
+		},
+	};
+	h.hold(Op::Pause);
+	let pending = {
+		let core = h.core.clone();
+		let grant = grant.clone();
+		tokio::spawn(async move {
+			core.commit_stream_context(&grant, video(), audio(), false, Some(accepted))
+				.await
+		})
+	};
+	h.entered(Op::Pause, 1).await;
+	assert_eq!(h.core.cached_announce(&grant, accepted.body).await, None);
+	assert!(h.core.start_session(&grant).await.is_err());
+	let changed = AcceptedAnnounce {
+		body: [2; 32],
+		selection: Selection::default(),
+		..accepted
+	};
+	assert_eq!(
+		h.core
+			.commit_stream_context(&grant, video(), audio(), false, Some(changed))
+			.await,
+		Err(SessionError::Busy)
+	);
+	h.release(Op::Pause);
+	assert_eq!(pending.await.unwrap().unwrap(), Some(accepted));
+	assert_eq!(h.core.cached_announce(&first, accepted.body).await, None);
+	assert_eq!(h.core.cached_announce(&grant, accepted.body).await, Some(accepted));
+	h.core.start_session(&grant).await.unwrap();
+
+	let pauses = h.calls(Op::Pause);
+	assert_eq!(
+		h.core
+			.commit_stream_context(&grant, video(), audio(), false, Some(accepted))
+			.await
+			.unwrap(),
+		Some(accepted)
+	);
+	assert_eq!(h.calls(Op::Pause), pauses, "a retry after PLAY does not pause media");
+	let mut invalid = video();
+	invalid.fps = 0;
+	assert!(
+		h.core
+			.commit_stream_context(&grant, invalid, audio(), false, Some(changed))
+			.await
+			.is_err()
+	);
+	assert_eq!(h.core.cached_announce(&grant, accepted.body).await, Some(accepted));
+
+	h.core
+		.resume_session(keys(), ResumeRequest::default(), second_peer)
+		.await
+		.unwrap();
+	let next = h.core.authorize_stream(second_peer).await.unwrap();
+	assert_eq!(h.core.cached_announce(&grant, accepted.body).await, None);
+	assert_eq!(h.core.cached_announce(&next, accepted.body).await, None);
+	h.core.set_stream_context(&next, video(), audio(), false).await.unwrap();
+	h.core.start_session(&next).await.unwrap();
+	assert_eq!(h.core.cached_announce(&next, changed.body).await, None);
+	h.core.stop_session().await.unwrap();
+	h.assert_released().await;
 }

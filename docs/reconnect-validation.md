@@ -67,6 +67,16 @@ reconnect; PLAY waits for ordered encoder/key/sample/FEC reset and transport act
 before completing, including identical-mode resumes. Dropped paused batches must
 still release PyroWave's send completion/capture credit.
 
+For a client that sends a dynamic HDR offer, repeat the same ANNOUNCE body after
+PLAY and verify that the accepted format and reason are identical and the
+stream keeps running. Resume with a new renderer or no offer and verify that
+the new generation has its own response. The first ANNOUNCE of that generation
+still passes through the media pause barrier. On an eligible NVENC HEVC PQ
+stream, switch between HDR10+ and base only in both directions. Verify that
+the video epoch changes and that the first eligible IDR carries only the new
+epoch's metadata. An identical HDR10+ resume continues with fresh frame
+measurements and restarted counters.
+
 Leave the desktop still during disconnect, then reconnect without moving the
 pointer or typing. The first recovery frame must wait for StartB and the current
 client's video PING, and capture must retain the newest producer picture while

@@ -18,6 +18,9 @@ struct Args {
 	#[arg(long, requires = "hdr", conflicts_with_all = ["desktop", "cycles", "reconnect_cycles", "matrix", "pyrowave_matrix"],
 		value_parser = ["auto", "vulkan_itm", "true_hdr"])]
 	auto_hdr_backend: Option<String>,
+	/// Measure per-frame HDR10+ metadata on HEVC Main10 4:2:0 with NVENC.
+	#[arg(long, requires = "hdr", conflicts_with_all = ["desktop", "cycles", "reconnect_cycles", "matrix", "pyrowave_matrix"])]
+	hdr10_plus: bool,
 	/// Create an Xbox pad and a DualSense for the session this many seconds after the launch,
 	/// and remove them 6 seconds later. Tests the sandbox's device task.
 	#[arg(long)]
@@ -418,14 +421,22 @@ fn write_json(args: &Args, capabilities: Option<&Capabilities>, runs: Vec<serde_
 }
 
 async fn run_single(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
-	if args.auto_hdr_backend.is_some() {
+	if args.auto_hdr_backend.is_some() || args.hdr10_plus {
 		let format = selected_format(args, parse_codec(&args.codec))?;
 		if format.codec != VideoCodec::Hevc
 			|| format.bit_depth != BitDepth::Ten
 			|| format.chroma != ChromaFormat::Yuv420
 		{
-			return Err(boxed_error("--auto-hdr-backend requires HEVC Main10 4:2:0 HDR"));
+			let option = if args.hdr10_plus {
+				"--hdr10-plus"
+			} else {
+				"--auto-hdr-backend"
+			};
+			return Err(boxed_error(format!("{option} requires HEVC Main10 4:2:0 HDR")));
 		}
+	}
+	if args.hdr10_plus && args.encoder != "nvenc" {
+		return Err(boxed_error("--hdr10-plus requires --encoder nvenc"));
 	}
 	let started = unix_now();
 	let capabilities = gating_capabilities(args).await?;

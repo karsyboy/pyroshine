@@ -230,7 +230,9 @@ bool layer_hits_block(ivec4 rect, int min_x, int max_x, int min_y, int max_y) {
         && min_y < rect.y + rect.w;
 }
 
-void main() {
+#include "hdr_luminance.glsl"
+
+void convert_block() {
     uint bx = gl_GlobalInvocationID.x;
     uint by = gl_GlobalInvocationID.y;
     if (bx >= params.blocks_x || by >= params.blocks_y) return;
@@ -245,10 +247,10 @@ void main() {
     bool hit0 = layer_hits_block(params.layer_rect[0], min_x, max_x, min_y, max_y);
     bool hit1 = layer_hits_block(params.layer_rect[1], min_x, max_x, min_y, max_y);
 
-    vec3 a0 = pixel(x0, y0, hit0, hit1);
-    vec3 a1 = pixel(x0 + 1u, y0, hit0, hit1);
-    vec3 b0 = pixel(x0, y0 + 1u, hit0, hit1);
-    vec3 b1 = pixel(x0 + 1u, y0 + 1u, hit0, hit1);
+    vec3 a0 = frame_pixel(x0, y0, hit0, hit1);
+    vec3 a1 = frame_pixel(x0 + 1u, y0, hit0, hit1);
+    vec3 b0 = frame_pixel(x0, y0 + 1u, hit0, hit1);
+    vec3 b1 = frame_pixel(x0 + 1u, y0 + 1u, hit0, hit1);
 
     int ix = int(x0);
     int iy = int(y0);
@@ -286,3 +288,11 @@ void main() {
         }
     }
 }
+
+#ifdef HDR_LUMINANCE
+void main() {
+    begin_luminance();
+    convert_block();
+    end_luminance();
+}
+#endif

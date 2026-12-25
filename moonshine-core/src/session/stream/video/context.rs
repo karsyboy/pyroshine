@@ -43,6 +43,8 @@ pub struct VideoStreamContext {
 
 	/// Fully negotiated codec, chroma, bit depth, and color representation.
 	pub format: NegotiatedVideoFormat,
+	/// Carry per-frame ST 2094-40 in this HEVC epoch.
+	pub hdr10_plus: bool,
 	/// Display limits for the isolated output, independent of frame metadata.
 	pub output_luminance: Option<moonshine_management::dto::ResolvedLuminance>,
 	/// Certificate policy captured by the active authorization.
@@ -86,6 +88,15 @@ pub struct VideoStreamContext {
 }
 
 impl VideoStreamContext {
+	pub(crate) fn hdr10_plus_base(format: NegotiatedVideoFormat) -> bool {
+		use super::format::{BitDepth, TransferFunction};
+		format.codec == VideoCodec::Hevc
+			&& format.chroma == ChromaFormat::Yuv420
+			&& format.bit_depth == BitDepth::Ten
+			&& format.hdr
+			&& format.transfer == TransferFunction::Pq
+	}
+
 	/// Transmit pacing for video frames.
 	///
 	/// PyroWave paces against capture timestamps across its bitrate window or
@@ -142,6 +153,9 @@ impl VideoStreamContext {
 	pub(crate) fn validate(&self) -> Result<(), String> {
 		crate::session::negotiation::validate_display_mode(self.width, self.height, self.fps)?;
 		self.format.validate().map_err(str::to_string)?;
+		if self.hdr10_plus && !Self::hdr10_plus_base(self.format) {
+			return Err("HDR10+ requires HEVC Main10 4:2:0 PQ".into());
+		}
 		let minimum = if self.capture_timing {
 			packetizer::MIN_TIMED_VIDEO_PACKET_SIZE
 		} else {
@@ -227,6 +241,7 @@ impl VideoStreamContext {
 			fec_choice,
 			qos,
 			format,
+			hdr10_plus,
 			max_reference_frames,
 			acknowledged_references,
 			adaptive_bitrate,
@@ -248,6 +263,7 @@ impl VideoStreamContext {
 		changed!(pyrowave_dialect, "PyroWave dialect");
 		changed!(pyrowave_sdr_as_sdr, "PyroWave SDR presentation");
 		changed!(width, "width");
+		changed!(hdr10_plus, "HDR10+");
 		changed!(output_luminance, "output luminance");
 		changed!(auto_hdr_permission, "Auto HDR permission");
 		changed!(height, "height");

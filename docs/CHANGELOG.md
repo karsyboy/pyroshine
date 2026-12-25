@@ -20,6 +20,10 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 - **Game Mode profiles for paired clients.** Set a client family and compatibility mode under Clients → Stream settings. The editor shows the saved profile and the effective choice for the current authorization. See [Manage clients](MANAGEMENT.md#manage-clients).
 
+- **Dynamic HDR negotiation in Game Mode.** Clients that offer dynamic HDR receive the accepted base format and a fallback reason when applicable. [Dynamic HDR offers](CLIENT_INTEGRATION.md#dynamic-hdr-offers-in-game-mode).
+- **HDR10+ in Game Mode.** Compatible clients can request per-frame HDR10+ over HEVC Main10 PQ on NVENC. Native PQ and Vulkan ITM use the same frame measurements, including when the encoder repeats the exact picture. [HDR10+](NATIVE_PRESENTATION.md#hdr10-metadata)
+- **HDR luminance diagnostics.** An opt-in measurement reports frame luminance peaks and percentiles for PQ streams in Game Mode. [HDR luminance diagnostics](NATIVE_PRESENTATION.md#hdr-luminance-diagnostics).
+
 - **HDR display limits in Game Mode.** PQ uses the current client's reported luminance or the host reference. Clients can set per-device limits for the virtual Wayland output. See [HDR display luminance](CLIENT_INTEGRATION.md#hdr-display-luminance).
 
 - **Vulkan Auto HDR in Game Mode.** Opted-in games can expand SDR into HEVC Main10 HDR10 with an adjustable peak. Each paired device can block expansion. [Auto HDR eligibility](NATIVE_PRESENTATION.md#auto-hdr-eligibility).

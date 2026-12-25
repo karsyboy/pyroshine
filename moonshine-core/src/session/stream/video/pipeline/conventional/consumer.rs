@@ -4,9 +4,11 @@
 use crate::session::AuthorizationReceiver;
 use crate::session::browser::EncodedFrame;
 use crate::session::capture::frame::{CaptureOrigin, Hdr10Metadata, HdrMetadata};
+use crate::session::ids::AuthorizationGeneration;
 use crate::session::stream::video::FrameStats;
 use crate::session::stream::video::diagnostics::PipelineWindow;
 use crate::session::stream::video::pipeline::backend::{Packet, PacketFuture};
+use crate::session::stream::video::pipeline::convert::LuminanceSample;
 use crate::session::stream::video::pipeline::epoch::EpochActivation;
 use crate::session::stream::video::pipeline::error::{apply_failure, encoder_failure};
 use crate::session::stream::video::pipeline::failure::{
@@ -27,6 +29,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
 
 use super::latency::LatencySummary;
+
+#[cfg(test)]
+mod tests;
 
 /// Per-submitted-frame context handed to the packet consumer thread, in
 /// submission order. It travels alongside that frame's [`PacketFuture`] in a
@@ -63,6 +68,9 @@ pub(in crate::session::stream::video::pipeline) struct FrameContext {
 	pub(super) recovers_invalidation: bool,
 	/// HDR mastering metadata to inject, if any.
 	pub(super) hdr_metadata: Option<HdrMetadata>,
+	/// Optional measurement of these converted pixels, under the frame credit.
+	pub(super) luminance: Option<LuminanceSample>,
+	pub(super) inject_hdr10_plus: bool,
 	/// Source GBM buffer index (for spike diagnostics); `usize::MAX` for the
 	/// IDR re-encode path, which has no captured frame.
 	pub(super) buffer_index: usize,
@@ -126,6 +134,7 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 		frame_interval: Duration::from_micros(1_000_000 / u64::from(outputs.context.fps)),
 		outputs,
 		packetizer,
+		generation: encoder.generation,
 		encoder,
 		fec_feedback,
 		loss_reports,
@@ -146,6 +155,7 @@ pub(in crate::session::stream::video::pipeline) async fn run_packet_consumer(
 pub(in crate::session::stream::video::pipeline) struct EncoderLink {
 	/// The encoding thread's admission bound; diagnostics only.
 	pub credits: Arc<FrameCredits>,
+	pub generation: AuthorizationGeneration,
 	/// Asks the encoder for a key frame when one it predicts from is not sent.
 	pub key_frame: broadcast::Sender<()>,
 	/// The parity the encoder budgets its next frames for (`EncoderBudget`).
@@ -161,6 +171,7 @@ struct PacketConsumer {
 	fec_feedback: watch::Receiver<FrameFecStatus>,
 	loss_reports: watch::Receiver<LossReport>,
 	authorization: AuthorizationReceiver,
+	generation: AuthorizationGeneration,
 	fec: FecController,
 	failures: FailurePolicy,
 	network_queue: Arc<QueueDepth>,
@@ -189,8 +200,12 @@ impl PacketConsumer {
 				},
 				ConsumerMessage::ResetCounters(activation) => {
 					self.restart();
+					let generation = activation.generation;
 					match self.outputs.begin_epoch(activation).await {
-						Ok(()) => ControlFlow::Continue(()),
+						Ok(()) => {
+							self.generation = generation;
+							ControlFlow::Continue(())
+						},
 						Err(_) => ControlFlow::Break(()),
 					}
 				},
@@ -276,7 +291,7 @@ impl PacketConsumer {
 			},
 		};
 		let encode_wait = Instant::now().saturating_duration_since(context.submitted_at);
-		self.complete_bitstream(&mut packet, &context);
+		let hdr10_plus_inserted = self.complete_bitstream(&mut packet, &context);
 
 		// RTP carries the frame's content time; see `rtp_clock`.
 		let rtp_timestamp = self.rtp_clock.timestamp(context.source_time);
@@ -291,6 +306,15 @@ impl PacketConsumer {
 			.capture_timing
 			.then(|| self.rtp_clock.capture_time(context.source_time));
 		self.frame_number += 1;
+		if hdr10_plus_inserted {
+			tracing::trace!(
+				target: "moonshine_core::hdr10_plus",
+				generation = %self.generation,
+				frame = self.frame_number,
+				replay = !context.new_content,
+				"Prepared HDR10+ prefix SEI"
+			);
+		}
 		let stats = FrameStats {
 			frame_number: self.frame_number,
 			content_time: context.new_content.then_some(context.source_time),
@@ -440,6 +464,23 @@ impl PacketConsumer {
 
 		// Up to here this thread's own work; the observer reports the send.
 		let queued_at = Instant::now();
+		if context.new_content
+			&& let Some(sample) = &context.luminance
+			&& tracing::enabled!(target: "moonshine_core::hdr_luminance", tracing::Level::TRACE)
+			&& self.authorization.borrow().generation() == self.generation
+		{
+			tracing::trace!(
+				target: "moonshine_core::hdr_luminance",
+				generation = %self.generation,
+				frame = frame.frame_number,
+				peak_nits = sample.peak_nits,
+				max_rgb_nits = sample.max_rgb_nits,
+				p50_nits = sample.percentile_nits(50),
+				p95_nits = sample.percentile_nits(95),
+				p99_nits = sample.percentile_nits(99),
+				"HDR luminance at packet enqueue"
+			);
+		}
 		let enqueue = queued_at - packetized_at;
 		self.report(
 			&FrameStats {
@@ -459,8 +500,8 @@ impl PacketConsumer {
 		apply_failure(&mut self.failures, failure, None).map_err(|error| error.to_string())
 	}
 
-	/// Drop rate-control padding and add the HDR metadata of a key frame.
-	fn complete_bitstream(&mut self, packet: &mut Packet, context: &FrameContext) {
+	/// Drop rate-control padding and add the frame’s static and dynamic HDR metadata.
+	fn complete_bitstream(&mut self, packet: &mut Packet, context: &FrameContext) -> bool {
 		let codec = self.outputs.context.format.codec;
 		// Rate-control padding only consumes bandwidth (see `padding`).
 		let padding_bytes = padding::strip(&mut packet.data, codec);
@@ -479,6 +520,12 @@ impl PacketConsumer {
 			let metadata = Hdr10Metadata::for_stream(context.hdr_metadata.as_ref());
 			packet.data = hdr_sei::inject_hdr_metadata(&packet.data, &metadata, codec);
 		}
+		context.inject_hdr10_plus
+			&& self.authorization.borrow().generation() == self.generation
+			&& context
+				.luminance
+				.as_ref()
+				.is_some_and(|sample| hdr_sei::inject_hdr10_plus(&mut packet.data, sample))
 	}
 
 	fn report(&mut self, stats: &FrameStats, buffer_index: usize) {

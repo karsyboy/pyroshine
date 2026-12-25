@@ -304,6 +304,22 @@ impl<B: SessionBackend> SessionCore<B> {
 		})
 	}
 
+	/// Standard compatibility preserves the ordinary ANNOUNCE contract.
+	pub(super) async fn allows_dynamic_hdr(&self, grant: &StreamAuthorization) -> bool {
+		let mut guard = self.lock().await;
+		guard.is_current(grant)
+			&& guard
+				.live()
+				.is_none_or(|live| live.record.context.application.mode.is_game())
+			&& guard
+				.client_observation
+				.as_ref()
+				.and_then(|client| client.profile.as_ref())
+				.is_none_or(|profile| {
+					profile.effective.compatibility != moonshine_management::dto::ClientCompatibility::Standard
+				})
+	}
+
 	/// What the operator set for the client that owns the session.
 	pub(crate) async fn client_settings(&self) -> ClientSettings {
 		self.lock()

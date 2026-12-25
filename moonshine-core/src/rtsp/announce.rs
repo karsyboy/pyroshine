@@ -5,6 +5,7 @@ use crate::healthcheck::{codec_profile_labels, supports_video_format};
 use crate::session::ClientOptions;
 use crate::session::authorization::{ML_FF_SESSION_ID_V1, StreamAuthorization};
 use crate::session::client_observation::{AnnounceObservation, AnnounceOffer, Field, RtspObservation};
+use crate::session::dynamic_hdr::{AcceptedAnnounce, Caps, Format as DynamicHdrFormat, Offer, Preference, Selection};
 use crate::session::failure::{Problem, SEE_SERVICE_LOG};
 use crate::session::negotiation;
 use crate::session::stream::audio::AudioChannels;
@@ -28,16 +29,18 @@ use crate::session::stream::video::{
 };
 use rtsp_types::StatusCode;
 use sdp_types::Session;
+use sha2::{Digest, Sha256};
 use std::str::FromStr;
 
 use super::RtspServer;
 use super::capabilities::EncryptionFlags;
 use super::requests::client_product;
-use super::responses::{rtsp_response, text_response};
+use super::responses::{Reply, rtsp_response, text_response};
 use super::sdp::{get_optional_sdp_attribute, get_sdp_attribute, parse_sdp, unique_sdp_attribute};
 
 /// Why an ANNOUNCE is refused: what the client is told, and what the operator
 /// is when the client can show no more than the RTSP status.
+#[derive(Debug)]
 struct Refusal {
 	status: StatusCode,
 	/// Response body for clients that log it.
@@ -146,21 +149,72 @@ impl PyroWaveOptions {
 }
 
 fn observe_offer(sdp: &Session) -> AnnounceOffer {
-	let field = |key| match unique_sdp_attribute(sdp, key) {
-		Ok(value) => Field::parse(value),
-		Err(_) => Field::Invalid,
-	};
-	AnnounceOffer {
-		dynamic_range: field("x-nv-video[0].dynamicRangeMode"),
-		bit_depth: field("x-moonshine-video[0].bitDepth"),
-		bitstream_format: field("x-nv-vqos[0].bitStreamFormat"),
-		chroma: field("x-ss-video[0].chromaSamplingType"),
-		encoder_csc: field("x-nv-video[0].encoderCscMode"),
-		feature_flags: field("x-ml-general.featureFlags"),
-		dynamic_hdr_caps: field("x-ss-video[0].dynamicHdrCaps"),
-		dynamic_hdr_preference: field("x-ss-video[0].dynamicHdrPreference"),
-		direct_surface: field("x-ss-video[0].dolbyVisionDirectSurface"),
+	fn field<T: FromStr>(sdp: &Session, key: &str) -> Field<T> {
+		match unique_sdp_attribute(sdp, key) {
+			Ok(value) => Field::parse(value),
+			Err(_) => Field::Invalid,
+		}
 	}
+	fn dynamic_field<T: FromStr>(sdp: &Session, key: &str) -> Field<T> {
+		match unique_sdp_attribute(sdp, key) {
+			Ok(Some(value)) if value.bytes().all(|byte| byte.is_ascii_digit()) => Field::parse(Some(value)),
+			Ok(None) => Field::Absent,
+			_ => Field::Invalid,
+		}
+	}
+
+	AnnounceOffer {
+		dynamic_range: field(sdp, "x-nv-video[0].dynamicRangeMode"),
+		bit_depth: field(sdp, "x-moonshine-video[0].bitDepth"),
+		bitstream_format: field(sdp, "x-nv-vqos[0].bitStreamFormat"),
+		chroma: field(sdp, "x-ss-video[0].chromaSamplingType"),
+		encoder_csc: field(sdp, "x-nv-video[0].encoderCscMode"),
+		feature_flags: field(sdp, "x-ml-general.featureFlags"),
+		dynamic_hdr_caps: dynamic_field(sdp, "x-ss-video[0].dynamicHdrCaps"),
+		dynamic_hdr_preference: dynamic_field(sdp, "x-ss-video[0].dynamicHdrPreference"),
+		direct_surface: dynamic_field(sdp, "x-ss-video[0].dolbyVisionDirectSurface"),
+	}
+}
+
+fn dynamic_hdr_offer(offer: AnnounceOffer) -> Result<Option<Offer>, Refusal> {
+	let caps = match offer.dynamic_hdr_caps {
+		Field::Absent => None,
+		Field::Value(bits) => Some(Caps::from_wire(bits)),
+		Field::Invalid => return Err(Refusal::malformed().with_body("Invalid dynamicHdrCaps")),
+	};
+	let preference = match offer.dynamic_hdr_preference {
+		Field::Absent | Field::Value(0) => Preference::Auto,
+		Field::Value(1) => Preference::DolbyVision,
+		Field::Value(2) => Preference::Hdr10Plus,
+		Field::Value(3) => Preference::Base,
+		_ => return Err(Refusal::malformed().with_body("Invalid dynamicHdrPreference")),
+	};
+	let direct_surface = match offer.direct_surface {
+		Field::Absent | Field::Value(0) => false,
+		Field::Value(1) => true,
+		_ => return Err(Refusal::malformed().with_body("Invalid dolbyVisionDirectSurface")),
+	};
+	let reported =
+		caps.is_some() || offer.dynamic_hdr_preference != Field::Absent || offer.direct_surface != Field::Absent;
+	Ok(reported.then_some(Offer {
+		caps,
+		preference,
+		direct_surface,
+	}))
+}
+
+fn announce_response(cseq: i32, version: rtsp_types::Version, selection: Option<Selection>) -> Reply {
+	use rtsp_types::headers;
+
+	let Some(selection) = selection else {
+		return rtsp_response(cseq, version, StatusCode::Ok).into();
+	};
+	let header = headers::HeaderName::from_static_str("X-SS-Dynamic-HDR").expect("ASCII header");
+	let response = rtsp_types::Response::builder(version, StatusCode::Ok)
+		.header(headers::CSEQ, cseq.to_string())
+		.header(header, (selection.format as u8).to_string())
+		.build(Vec::new());
+	Reply::dynamic_hdr(response, selection.fallback)
 }
 
 impl RtspServer {
@@ -169,12 +223,13 @@ impl RtspServer {
 		request: &rtsp_types::Request<Vec<u8>>,
 		cseq: i32,
 		grant: &StreamAuthorization,
-	) -> rtsp_types::Response<Vec<u8>> {
+	) -> Reply {
 		let mut offer = None;
 		let result = match parse_sdp(request.body()) {
 			Ok(sdp) => {
-				offer = Some(observe_offer(&sdp));
-				self.announce(&sdp, grant).await
+				let observed = observe_offer(&sdp);
+				offer = Some(observed);
+				self.announce(&sdp, observed, request.body(), grant).await
 			},
 			Err(_) => {
 				tracing::warn!("Failed to parse ANNOUNCE request as SDP session");
@@ -187,12 +242,13 @@ impl RtspServer {
 				RtspObservation::Announce(AnnounceObservation {
 					agent: client_product(request),
 					offer,
-					accepted: result.as_ref().ok().copied(),
+					accepted: result.as_ref().ok().map(|(format, _)| *format),
+					dynamic_hdr: result.as_ref().ok().and_then(|(_, selection)| *selection),
 				}),
 			)
 			.await;
 		match result {
-			Ok(_) => rtsp_response(cseq, request.version(), StatusCode::Ok),
+			Ok((_, selection)) => announce_response(cseq, request.version(), selection),
 			Err(Refusal { status, body, problem }) => {
 				if let Some(problem) = problem {
 					self.session_manager.report_problem(problem);
@@ -201,13 +257,34 @@ impl RtspServer {
 					Some(body) => text_response(cseq, request.version(), status, &body),
 					None => rtsp_response(cseq, request.version(), status),
 				}
+				.into()
 			},
 		}
 	}
 
 	/// Negotiate the streams a client announces and hand them to the session
 	/// manager. Nothing in the session changes before every value is accepted.
-	async fn announce(&self, sdp: &Session, grant: &StreamAuthorization) -> Result<NegotiatedVideoFormat, Refusal> {
+	async fn announce(
+		&self,
+		sdp: &Session,
+		observed: AnnounceOffer,
+		body: &[u8],
+		grant: &StreamAuthorization,
+	) -> Result<(NegotiatedVideoFormat, Option<Selection>), Refusal> {
+		let dynamic = if (observed.dynamic_hdr_caps != Field::Absent
+			|| observed.dynamic_hdr_preference != Field::Absent
+			|| observed.direct_surface != Field::Absent)
+			&& self.session_manager.allows_dynamic_hdr(grant).await
+		{
+			dynamic_hdr_offer(observed)?.map(|offer| (offer, Sha256::digest(body).into()))
+		} else {
+			None
+		};
+		if let Some((_, body)) = dynamic
+			&& let Some(accepted) = self.session_manager.cached_announce(grant, body).await
+		{
+			return Ok((accepted.base, Some(accepted.selection)));
+		}
 		let output = OutputRequest::parse(sdp)?;
 		let encryption = self.negotiate_encryption(sdp, grant)?;
 		let mut video = self.negotiate_video(sdp, &output, &encryption, grant).await?;
@@ -222,8 +299,23 @@ impl RtspServer {
 			return Err(Refusal::malformed().with_body("The session cipher was already chosen"));
 		}
 		let format = video.format;
-		self.session_manager
-			.set_stream_context(grant, video, audio, session_id_v1)
+		let candidate = dynamic.map(|(offer, body)| AcceptedAnnounce {
+			body,
+			peer: grant.client_ip(),
+			base: format,
+			selection: offer.select(
+				format.into(),
+				if self.hdr10_plus_nvenc && VideoStreamContext::hdr10_plus_base(format) {
+					Caps::HDR10_PLUS
+				} else {
+					Caps::default()
+				},
+			),
+		});
+		video.hdr10_plus = candidate.is_some_and(|candidate| candidate.selection.format == DynamicHdrFormat::Hdr10Plus);
+		let accepted = self
+			.session_manager
+			.commit_announce(grant, video, audio, session_id_v1, candidate)
 			.await
 			.map_err(|error| {
 				Refusal::status(StatusCode::InternalServerError).with_problem(
@@ -235,7 +327,7 @@ impl RtspServer {
 		self.session_manager
 			.record_encryption_mode(grant, encryption.mode)
 			.await;
-		Ok(format)
+		Ok(accepted.map_or((format, None), |accepted| (accepted.base, Some(accepted.selection))))
 	}
 
 	/// The current authorized generation's address selects the policy. Malformed
@@ -383,6 +475,7 @@ impl RtspServer {
 			"Selected video mode"
 		);
 		let mut video = VideoStreamContext {
+			hdr10_plus: false,
 			pyrowave_dialect: pyrowave.dialect,
 			pyrowave_sdr_as_sdr: pyrowave.sdr_as_sdr,
 			width: output.width,
@@ -852,5 +945,70 @@ mod observation_tests {
 			parse(&[(HDR_CAPS, "2147483648")]).dynamic_hdr_caps,
 			Field::Value(1 << 31)
 		);
+	}
+}
+
+#[cfg(test)]
+mod dynamic_hdr_tests {
+	use super::*;
+
+	fn parse(attributes: &str) -> AnnounceOffer {
+		observe_offer(
+			&parse_sdp(format!("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\n{attributes}").as_bytes())
+				.unwrap(),
+		)
+	}
+
+	#[test]
+	fn absent_and_explicit_reports_have_different_responses() {
+		assert!(dynamic_hdr_offer(parse("")).unwrap().is_none());
+		let offer = parse("a=x-ss-video[0].dynamicHdrCaps:0\r\na=x-ss-video[0].dynamicHdrPreference:3\r\n");
+		assert_eq!(offer.dynamic_hdr_caps, Field::Value(0));
+		assert_eq!(offer.direct_surface, Field::Absent);
+		let offer = dynamic_hdr_offer(offer).unwrap().unwrap();
+		assert_eq!(offer.caps, Some(Caps::default()));
+		assert_eq!(offer.preference, Preference::Base);
+
+		let response = |selection| {
+			String::from_utf8(
+				announce_response(6, rtsp_types::Version::V1_0, selection)
+					.serialize()
+					.unwrap(),
+			)
+			.unwrap()
+		};
+		assert!(!response(None).contains("X-SS-Dynamic-HDR"));
+		let result = response(Some(Selection::default()));
+		assert!(result.contains("\r\nX-SS-Dynamic-HDR: 0\r\n"));
+		assert!(!result.contains("X-SS-Dynamic-HDR-Fallback"));
+
+		let dv = dynamic_hdr_offer(parse("a=x-ss-video[0].dynamicHdrPreference:1\r\n"))
+			.unwrap()
+			.unwrap();
+		let base = NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, VideoChromaSampling::Yuv420, ColorRange::Limited);
+		let result = response(Some(dv.select(base.into(), Caps::default())));
+		assert!(result.contains("\r\nX-SS-Dynamic-HDR: 0\r\n"));
+		assert!(result.contains("\r\nX-SS-Dynamic-HDR-Fallback: client_caps_missing\r\n"));
+		assert!(result.contains("\r\nCSeq: 6\r\n"));
+		assert!(result.ends_with("\r\n\r\n"));
+	}
+
+	#[test]
+	fn malformed_fields_and_repeated_attributes_refuse_the_offer() {
+		for (field, values) in [
+			("dynamicHdrCaps", ["-1", "18446744073709551616", "+1"]),
+			("dynamicHdrPreference", ["4", "NaN", ""]),
+			("dolbyVisionDirectSurface", ["2", "-1", ""]),
+		] {
+			let attribute = format!("a=x-ss-video[0].{field}");
+			for value in values {
+				let offer = parse(&format!("{attribute}:{value}\r\n"));
+				let error = dynamic_hdr_offer(offer).err().unwrap();
+				assert_eq!(error.status, StatusCode::BadRequest);
+				assert_eq!(error.body.as_deref(), Some(format!("Invalid {field}").as_str()));
+			}
+			let duplicate = parse(&format!("{attribute}:0\r\n{attribute}:0\r\n"));
+			assert!(dynamic_hdr_offer(duplicate).is_err());
+		}
 	}
 }

@@ -363,10 +363,10 @@ family takes precedence over HTTP hints. With Auto, missing or conflicting
 hints leave the family unresolved. Later RTSP hints continue to appear in
 diagnostics and the snapshot stays fixed for that authorization.
 
-The profile is independent of the client offer and host capabilities. The
-existing format negotiation and GameStream responses apply across the three
-compatibility modes. Foundation selection is stored for the device and
-publishes no Foundation markers.
+The profile is independent of the client offer and host capabilities.
+Standard compatibility uses ordinary format negotiation. Auto and Foundation
+accept explicit Game Mode dynamic HDR offers. No compatibility mode publishes
+Foundation markers.
 
 ## Dynamic range and bit depth
 
@@ -390,6 +390,39 @@ launch hint for the same verified certificate. A different client uses its own
 offer. PyroWave's `dynamicRangeMode=1` stays HDR10. A codec the GPU cannot
 encode in the negotiated format is refused. Repeating `hdrMode` makes the HTTP
 request invalid, and repeating a numeric profile attribute makes ANNOUNCE invalid.
+
+### Dynamic HDR offers in Game Mode
+
+Clients may send the following session-level SDP attributes once per ANNOUNCE:
+
+| Attribute | Values |
+| --- | --- |
+| `x-ss-video[0].dynamicHdrCaps` | Unsigned decimal mask. Bits 0 through 4 offer HDR10+, HDR Vivid PQ, HDR Vivid HLG, Dolby Vision 8.1 and Dolby Vision 8.4 respectively. Higher bits are ignored. |
+| `x-ss-video[0].dynamicHdrPreference` | `0` automatic, `1` Dolby Vision, `2` HDR10+, `3` base only. |
+| `x-ss-video[0].dolbyVisionDirectSurface` | `0` unavailable or `1` available. |
+
+Missing capabilities offer no dynamic format. An explicit zero remains visible
+in the diagnostic summary. Duplicate or malformed extension fields result in
+400. The ordinary video profile is validated before selecting a metadata
+format. Requests for an unavailable base, including HLG, receive the ordinary
+profile error.
+
+A successful ANNOUNCE with any of these fields includes `X-SS-Dynamic-HDR`.
+The value is `1` for an HDR10+ offer accepted on HEVC Main10 4:2:0 PQ when
+the Game Mode encoder probe selected NVENC for that profile. The value is
+`0` for the ordinary base, including a base-only preference or a profile
+selected on another backend. Pyroshine keeps the probed encoder choice.
+When applicable, `X-SS-Dynamic-HDR-Fallback` explains the choice using
+`codec_unsupported`, `colorspace_unsupported`, `client_caps_missing`,
+`direct_surface_missing`, `encoder_unsupported` or `preference`.
+The base uses the negotiated transfer, bit depth and chroma. The existing
+Game Mode negotiation summary includes the accepted choice and reason.
+
+The host omits both headers when the client sends none of the attributes or
+the device uses Standard compatibility.
+An identical body replays the last accepted extension choice on the same
+authorization and peer address, including after PLAY. The CSeq follows the
+retry. A fresh launch or resume negotiates from that client's offer.
 
 ## HDR display luminance
 

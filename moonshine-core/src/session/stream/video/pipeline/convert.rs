@@ -39,6 +39,7 @@
 mod gpu;
 mod layer_texture;
 mod layout;
+mod luminance;
 mod output;
 mod pipeline;
 pub(crate) mod reference;
@@ -55,6 +56,8 @@ use self::gpu::{allocate, barrier, color_range, creating, transition};
 use self::layer_texture::LayerTexture;
 use self::layout::color_space_code;
 pub(crate) use self::layout::{ChromaSiting, ColorSpace, ConvertFormat, Layout, conversion_extent, format_label};
+pub(super) use self::luminance::LuminanceSample;
+use self::luminance::LuminanceSlot;
 use self::output::BufferWriter;
 use self::pipeline::{ConvertPipeline, PushConstants, SampledView, dispatchable, workgroups};
 pub(crate) use self::self_check::{SelfCheckFailure, self_check};
@@ -187,6 +190,7 @@ fn dmabuf_producer_family(has_queue_family_foreign: bool) -> u32 {
 pub(crate) struct ConvertOutcome {
 	/// Measured GPU execution time of the conversion and copy, if supported.
 	pub gpu_ns: Option<u64>,
+	pub(super) luminance: Option<LuminanceSample>,
 }
 
 /// Where the latest completed conversion lives, for static-scene recovery.
@@ -305,6 +309,8 @@ pub(crate) struct InputConverter {
 	conversions: u64,
 	/// Whether the pending conversion writes timestamps into `query_pool`.
 	pending_timestamp: bool,
+	luminance: Option<LuminanceSlot>,
+	pending_luminance: bool,
 	true_hdr: Option<TrueHdr>,
 	true_hdr_gamma: Option<u32>,
 }
@@ -367,7 +373,7 @@ impl InputConverter {
 			sdr_white_nits: 203.0,
 			chroma_siting: ChromaSiting::Center,
 			sampler: vk::Sampler::null(),
-			pipeline: ConvertPipeline::to_buffer(&context, layout.blocks)?,
+			pipeline: ConvertPipeline::to_buffer(&context, layout.blocks, false)?,
 			direct: None,
 			output_buffer: vk::Buffer::null(),
 			output_memory: vk::DeviceMemory::null(),
@@ -385,6 +391,8 @@ impl InputConverter {
 			timestamp_period_ns: f64::from(limits.timestamp_period),
 			conversions: 0,
 			pending_timestamp: false,
+			luminance: None,
+			pending_luminance: false,
 			true_hdr: None,
 			true_hdr_gamma: None,
 			context,
@@ -399,7 +407,12 @@ impl InputConverter {
 				extent.1.div_ceil(DIRECT_BLOCK_SIZE),
 			);
 			if dispatchable(&limits, blocks) {
-				converter.direct = Some(ConvertPipeline::to_image(&converter.context, &layout.info, blocks)?);
+				converter.direct = Some(ConvertPipeline::to_image(
+					&converter.context,
+					&layout.info,
+					blocks,
+					false,
+				)?);
 			}
 		}
 		// 1x1 placeholders keep the layer bindings valid without layers.
@@ -409,6 +422,61 @@ impl InputConverter {
 				.push(LayerTexture::new(&converter.context, (1, 1))?);
 		}
 		Ok(converter)
+	}
+
+	/// Install the diagnostic variants before the first conversion. On failure
+	/// keep the original descriptors and pipelines available for base HDR.
+	pub(super) fn enable_luminance(&mut self) -> Result<(), String> {
+		assert_eq!(self.timeline_value, 0);
+		assert!(self.luminance.is_none());
+		if self.layout.info.luma_bytes != 2 || self.width.checked_mul(self.height).is_none() {
+			return Err("luminance measurement requires addressable 10-bit frames".into());
+		}
+		let mut slot = LuminanceSlot::new(&self.context)?;
+		let device = self.context.device();
+		let mut buffer = match ConvertPipeline::to_buffer(&self.context, self.layout.blocks, true) {
+			Ok(buffer) => buffer,
+			Err(error) => {
+				// SAFETY: the new slot has never been submitted.
+				unsafe { slot.destroy(device) };
+				return Err(error);
+			},
+		};
+		let direct = self
+			.direct
+			.as_ref()
+			.map(|pipeline| ConvertPipeline::to_image(&self.context, &self.layout.info, pipeline.blocks, true))
+			.transpose();
+		let direct = match direct {
+			Ok(direct) => direct,
+			Err(error) => {
+				// SAFETY: the new pipeline and slot have never been submitted.
+				unsafe {
+					buffer.destroy(device);
+					slot.destroy(device);
+				}
+				return Err(error);
+			},
+		};
+		// SAFETY: no conversion has been submitted. The new pipelines and
+		// their descriptor buffers are owned by this converter until teardown.
+		unsafe {
+			buffer.bind_luminance(device, slot.gpu);
+			if self.output_buffer != vk::Buffer::null() {
+				buffer.bind_output_buffer(device, self.output_buffer);
+			}
+			self.pipeline.destroy(device);
+			if let Some(old) = &mut self.direct {
+				old.destroy(device);
+			}
+			if let Some(pipeline) = &direct {
+				pipeline.bind_luminance(device, slot.gpu);
+			}
+		}
+		self.pipeline = buffer;
+		self.direct = direct;
+		self.luminance = Some(slot);
+		Ok(())
 	}
 
 	fn create_resources(&mut self, timestamps: bool) -> Result<(), String> {
@@ -651,12 +719,22 @@ impl InputConverter {
 		self.release_transient_views();
 		let completed = std::mem::replace(&mut self.pending_output, LastOutput::None);
 		let sampled = std::mem::take(&mut self.pending_timestamp);
+		let luminance = std::mem::take(&mut self.pending_luminance);
 		self.last_output = LastOutput::None;
 		waited?;
 		self.last_output = completed;
 		Ok(ConvertOutcome {
 			gpu_ns: sampled.then(|| self.read_timestamps()).flatten(),
+			luminance: self.completed_luminance(luminance),
 		})
+	}
+
+	/// Read only after the existing conversion wait completed successfully.
+	fn completed_luminance(&self, measured: bool) -> Option<LuminanceSample> {
+		let slot = self.luminance.as_ref().filter(|_| measured)?;
+		// SAFETY: callers observed GPU completion, and enable_luminance
+		// checked that width * height fits the counters.
+		unsafe { slot.sample(self.width * self.height) }
 	}
 
 	/// Convert into the host-visible output buffer and wait (self-check).
@@ -831,6 +909,7 @@ impl InputConverter {
 		output: Output,
 	) -> Result<pixelforge::TimelinePoint, vk::Result> {
 		use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
+		self.pending_luminance = false;
 		if self.stalled {
 			return Err(vk::Result::TIMEOUT);
 		}
@@ -854,6 +933,15 @@ impl InputConverter {
 		let device = context.device();
 		let cmd = self.command_buffer;
 		let sampler = self.sampler;
+		let luminance = self.luminance.as_ref().filter(|_| {
+			matches!(
+				self.color_space,
+				ColorSpace::Bt2020
+					| ColorSpace::SrgbToBt2020Pq
+					| ColorSpace::Bt709LinearToBt2020Pq
+					| ColorSpace::AutoHdr(_)
+			)
+		});
 
 		let (pipeline, output_views) = match (output, &mut self.direct) {
 			(Output::Image { views, .. }, Some(direct)) => (direct, Some(views)),
@@ -928,7 +1016,13 @@ impl InputConverter {
 				(Output::Image { .. }, Some(direct)) => direct,
 				_ => &self.pipeline,
 			};
+			if let Some(slot) = luminance {
+				slot.record_clear(device, cmd);
+			}
 			pipeline.record_dispatch(device, cmd, &push);
+			if let Some(slot) = luminance {
+				slot.record_copy(device, cmd);
+			}
 
 			// The source returns to GENERAL for its next use; imported layers
 			// already are in GENERAL.
@@ -960,7 +1054,9 @@ impl InputConverter {
 				device.cmd_write_timestamp(cmd, Stage::BOTTOM_OF_PIPE, self.query_pool, 1);
 			}
 			let wait = true_hdr.map(TrueHdr::ready);
+			let measured = luminance.is_some();
 			let result = self.submit_commands_after(device, wait);
+			self.pending_luminance = measured && result.is_ok();
 			if wait.is_some() && result.is_ok() {
 				self.true_hdr.as_mut().unwrap().submitted();
 			}
@@ -1227,6 +1323,9 @@ impl Drop for InputConverter {
 				direct.destroy(device);
 			}
 			self.pipeline.destroy(device);
+			if let Some(slot) = &mut self.luminance {
+				slot.destroy(device);
+			}
 			device.destroy_query_pool(self.query_pool, None);
 			device.destroy_semaphore(self.timeline, None);
 			device.destroy_command_pool(self.command_pool, None);

@@ -68,7 +68,7 @@ impl VideoPipelineInner {
 	/// and acknowledge it to the session manager.
 	pub(super) fn activate_reconfigured_epoch(
 		&self,
-		io: &PipelineIo,
+		io: &mut PipelineIo,
 		activation: Option<EpochActivation>,
 	) -> Result<(), String> {
 		let Some(EpochActivation { generation, applied }) = activation else {
@@ -87,6 +87,7 @@ impl VideoPipelineInner {
 			let _ = applied.send(Err(()));
 			return Err("video packet handler stopped during reconfiguration".to_string());
 		}
+		io.generation = generation;
 		let _ = applied.send(Ok(()));
 		Ok(())
 	}
