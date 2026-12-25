@@ -53,7 +53,7 @@ impl Buffers<'_> {
 	pub(super) fn rate_control(&mut self, setup: &Setup) -> Result<(), EncodeError> {
 		let mut rate_control = VAEncMiscParameterRateControl {
 			bits_per_second: setup.bitrate,
-			target_percentage: 100,
+			target_percentage: setup.rate_mode.target_percentage(),
 			window_size: 1000,
 			..Default::default()
 		};

@@ -281,6 +281,12 @@ requires = ["render-node", "vulkan-video-encode"]
 env = { MOONSHINE_TEST_GPU = "1" }
 
 [[test]]
+name = "session::stream::video::pipeline::convert::tests::av1_variable_bitrate_stays_within_the_streams_on_gpu"
+requires = ["render-node", "vulkan-video-encode", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 120
+
+[[test]]
 name = "session::stream::video::pipeline::convert::tests::first_read_keeps_imported_pixels_on_gpu"
 requires = ["render-node", "vulkan-video-encode"]
 env = { MOONSHINE_TEST_GPU = "1" }
