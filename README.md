@@ -21,7 +21,7 @@ usable while you stream, and the host needs no monitor or desktop login.
   supported.
 - **Input and audio:** keyboard, mouse, touch, pen, surround sound, microphone,
   and controllers with haptics. With Nightjar, models such as DualSense Edge,
-  Xbox Elite and Steam Controller [appear as themselves](docs/NATIVE_CONTROLLERS.md).
+  Xbox Elite, Steam Controller and 8BitDo Ultimate 2 Wireless [appear as themselves](docs/NATIVE_CONTROLLERS.md).
 - **Your real desktop:** optional [Desktop Mode](docs/DESKTOP_MODE.md) streams
   the KDE Plasma or GNOME desktop you are signed in to.
 - **Web interface:** [pair devices, change settings, manage applications, watch

@@ -293,6 +293,10 @@ pub enum TestPadKind {
 	SteamController,
 	SteamControllerClassic,
 	SteamDeck,
+	EightBitDoUltimate2Wireless,
+	EightBitDoUltimate2CWireless,
+	EightBitDoPro2,
+	EightBitDoPro3,
 }
 
 /// A virtual pad tagged for the sandbox of `session_name`, for tests and tools such as
@@ -317,7 +321,7 @@ impl TestGamepad {
 
 	/// A pad of the given kind, made as a session makes it.
 	pub fn with_kind(session_name: &str, index: u8, kind: TestPadKind) -> Result<Self, String> {
-		use crate::session::stream::control::input::virtual_pad::{ProfileKind, VirtualPad};
+		use crate::session::stream::control::input::virtual_pad::{EightBitDoModel, ProfileKind, VirtualPad};
 
 		let kind = match kind {
 			TestPadKind::Xbox => ProfileKind::XboxOne,
@@ -332,6 +336,10 @@ impl TestGamepad {
 			TestPadKind::SteamController => ProfileKind::SteamController,
 			TestPadKind::SteamControllerClassic => ProfileKind::SteamControllerClassic,
 			TestPadKind::SteamDeck => ProfileKind::SteamDeck,
+			TestPadKind::EightBitDoUltimate2Wireless => ProfileKind::EightBitDo(EightBitDoModel::Ultimate2Wireless),
+			TestPadKind::EightBitDoUltimate2CWireless => ProfileKind::EightBitDo(EightBitDoModel::Ultimate2CWireless),
+			TestPadKind::EightBitDoPro2 => ProfileKind::EightBitDo(EightBitDoModel::Pro2),
+			TestPadKind::EightBitDoPro3 => ProfileKind::EightBitDo(EightBitDoModel::Pro3),
 		};
 		let tag = device_tag(session_name);
 		let phys = format!("{tag}{index}");

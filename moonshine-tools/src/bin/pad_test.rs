@@ -24,6 +24,10 @@ enum Kind {
 	SteamController,
 	SteamControllerClassic,
 	SteamDeck,
+	EightbitdoUltimate2Wireless,
+	EightbitdoUltimate2cWireless,
+	EightbitdoPro2,
+	EightbitdoPro3,
 }
 
 #[derive(Parser)]
@@ -126,6 +130,10 @@ fn main() -> std::process::ExitCode {
 		Kind::SteamController => TestPadKind::SteamController,
 		Kind::SteamControllerClassic => TestPadKind::SteamControllerClassic,
 		Kind::SteamDeck => TestPadKind::SteamDeck,
+		Kind::EightbitdoUltimate2Wireless => TestPadKind::EightBitDoUltimate2Wireless,
+		Kind::EightbitdoUltimate2cWireless => TestPadKind::EightBitDoUltimate2CWireless,
+		Kind::EightbitdoPro2 => TestPadKind::EightBitDoPro2,
+		Kind::EightbitdoPro3 => TestPadKind::EightBitDoPro3,
 	};
 	let pad = match TestGamepad::with_kind(&args.session, args.index, kind) {
 		Ok(pad) => pad,

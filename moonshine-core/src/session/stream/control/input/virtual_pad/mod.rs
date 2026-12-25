@@ -1,12 +1,13 @@
 //! Virtual gamepads on uhid: the kernel's HID driver for the emulated pad (`hid-playstation`,
 //! `hid-nintendo`, `hid-microsoft`, `hid-steam`) makes the input devices, and SDL and Steam can talk
 //! to the `hidraw` node as they talk to a real pad. The Steam Controller (2026 model) has no kernel
-//! driver: only its `hidraw` node exists.
+//! driver: only its `hidraw` node exists. 8BitDo's pads get a plain gamepad from `hid-generic`.
 //!
 //! A [`VirtualPad`] owns one uhid device and one thread. The thread answers the driver's requests
 //! (feature reports, the Switch handshake), turns output reports into [`Feedback`], and sends the
 //! pad's state again at the interval a real pad would, for profiles that need that.
 
+use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,11 +15,14 @@ use std::time::{Duration, Instant};
 mod crc;
 mod dualsense;
 mod dualshock4;
+mod eightbitdo;
 mod steam_controller;
 mod steam_native;
 mod switch_pro;
 mod uhid;
 mod xbox_one;
+
+pub(crate) use eightbitdo::Model as EightBitDoModel;
 
 /// Moonlight's button flags (`*_FLAG` in `Limelight.h`).
 pub(crate) mod buttons {
@@ -68,12 +72,18 @@ pub(crate) enum ProfileKind {
 	XboxOne,
 	/// An Xbox Elite Series 2 on Bluetooth: an Xbox pad with four paddles.
 	XboxElite,
+	/// An 8BitDo pad in its native mode.
+	EightBitDo(EightBitDoModel),
 }
 
 impl ProfileKind {
 	/// Whether the pad has an accelerometer and a gyroscope.
 	pub fn has_motion(self) -> bool {
-		!matches!(self, Self::XboxOne | Self::XboxElite)
+		match self {
+			Self::XboxOne | Self::XboxElite => false,
+			Self::EightBitDo(model) => model.has_motion(),
+			_ => true,
+		}
 	}
 
 	pub(crate) fn model_label(self) -> &'static str {
@@ -87,6 +97,7 @@ impl ProfileKind {
 			Self::SteamDeck => "Steam Deck",
 			Self::XboxOne => "Xbox Wireless Controller",
 			Self::XboxElite => "Xbox Elite Wireless Controller Series 2",
+			Self::EightBitDo(model) => model.label(),
 		}
 	}
 
@@ -104,6 +115,7 @@ impl ProfileKind {
 			Self::SteamDeck => "Steam Deck",
 			Self::XboxOne => "Moonshine XOne controller",
 			Self::XboxElite => "Moonshine Xbox Elite Series 2 controller",
+			Self::EightBitDo(model) => model.name(),
 		}
 	}
 
@@ -136,6 +148,7 @@ impl ProfileKind {
 			Self::SteamDeck => Box::new(steam_native::SteamNative::new(mac, true)),
 			Self::XboxOne => Box::new(xbox_one::XboxOne::new(false)),
 			Self::XboxElite => Box::new(xbox_one::XboxOne::new(true)),
+			Self::EightBitDo(model) => Box::new(eightbitdo::EightBitDo::new(model)),
 		}
 	}
 }
@@ -349,6 +362,12 @@ trait Profile: Send {
 	/// How often a real pad sends its state when nothing changes, if programs rely on that.
 	fn period(&self) -> Option<Duration>;
 
+	/// Whether the pad sends its state only at [`Self::period`], never right away: for pads whose
+	/// readers tell the time by counting reports.
+	fn fixed_rate(&self) -> bool {
+		false
+	}
+
 	/// How often the pad sends its battery report, for pads that send it on their own (programs
 	/// that open the pad later would otherwise never get it). A multiple of [`Self::period`].
 	fn battery_period(&self) -> Option<Duration> {
@@ -362,9 +381,24 @@ const EINVAL: u16 = 22;
 /// How long the pad waits for the kernel to make its nodes.
 const NODES_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The most button changes that wait for a fixed-rate pad's next reports.
+const MAX_WAITING_BUTTONS: usize = 8;
+
 struct Inner {
 	profile: Box<dyn Profile>,
 	state: PadState,
+	/// Button states that a fixed-rate pad ([`Profile::fixed_rate`]) has not sent yet, oldest
+	/// first. The last one is the current one. Without them, a tap between two reports is lost.
+	waiting_buttons: VecDeque<u32>,
+}
+
+impl Inner {
+	fn queue_buttons(&mut self) {
+		if self.waiting_buttons.len() == MAX_WAITING_BUTTONS {
+			self.waiting_buttons.pop_front();
+		}
+		self.waiting_buttons.push_back(self.state.buttons);
+	}
 }
 
 struct Shared {
@@ -389,6 +423,36 @@ impl Shared {
 		if let Some(report) = inner.profile.extra_input_report(&inner.state) {
 			self.write(&uhid::input2(&report));
 		}
+	}
+
+	/// See [`VirtualPad::update`].
+	fn update(&self, change: impl FnOnce(&mut PadState)) {
+		let mut inner = self.lock();
+		let before = inner.state.clone();
+		change(&mut inner.state);
+		if inner.state == before {
+			return;
+		}
+		if !inner.profile.fixed_rate() {
+			self.send_state(&mut inner);
+		} else if inner.state.buttons != before.buttons {
+			inner.queue_buttons();
+		}
+		if (inner.state.battery_state, inner.state.battery_percent) != (before.battery_state, before.battery_percent)
+			&& let Some(report) = inner.profile.battery_report(&inner.state)
+		{
+			self.write(&uhid::input2(&report));
+		}
+	}
+
+	/// Send the state at the pad's interval, with the oldest button change that waits for it.
+	fn send_periodic_state(&self, inner: &mut Inner) {
+		let current = inner.state.buttons;
+		if let Some(waiting) = inner.waiting_buttons.pop_front() {
+			inner.state.buttons = waiting;
+		}
+		self.send_state(inner);
+		inner.state.buttons = current;
 	}
 }
 
@@ -449,7 +513,11 @@ impl VirtualPad {
 		let state = PadState::default();
 		let shared = Arc::new(Shared {
 			fd,
-			inner: Mutex::new(Inner { profile, state }),
+			inner: Mutex::new(Inner {
+				profile,
+				state,
+				waiting_buttons: VecDeque::with_capacity(MAX_WAITING_BUTTONS),
+			}),
 		});
 		let (stop_rx, stop_tx) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
 		let thread = std::thread::Builder::new().name("virtual-pad".into()).spawn({
@@ -466,20 +534,9 @@ impl VirtualPad {
 		})
 	}
 
-	/// Change the state and send it.
+	/// Change the state and send it: right away, or with a fixed-rate pad's next report.
 	pub fn update(&self, change: impl FnOnce(&mut PadState)) {
-		let mut inner = self.shared.lock();
-		let before = inner.state.clone();
-		change(&mut inner.state);
-		if inner.state == before {
-			return;
-		}
-		self.shared.send_state(&mut inner);
-		if (inner.state.battery_state, inner.state.battery_percent) != (before.battery_state, before.battery_percent)
-			&& let Some(report) = inner.profile.battery_report(&inner.state)
-		{
-			self.shared.write(&uhid::input2(&report));
-		}
+		self.shared.update(change);
 	}
 
 	/// Wait until the driver made the pad's nodes, and return them: the `hidraw` node and the
@@ -566,7 +623,7 @@ fn run(
 			&& Instant::now() >= at
 		{
 			let mut inner = shared.lock();
-			shared.send_state(&mut inner);
+			shared.send_periodic_state(&mut inner);
 			if let (Some(at), Some(battery_period)) = (next_battery, battery_period)
 				&& Instant::now() >= at
 				&& let Some(report) = inner.profile.battery_report(&inner.state)
@@ -769,5 +826,51 @@ mod tests {
 		kernel.0.set_nonblocking(true).unwrap();
 		let mut buffer = vec![0u8; uhid::EVENT_SIZE];
 		assert!(kernel.0.recv(&mut buffer).is_err(), "nothing after the destruction");
+	}
+
+	/// A fixed-rate pad sends nothing between its reports, and shows every tap in them.
+	#[test]
+	fn fixed_rate_pads_queue_their_buttons_for_the_next_reports() {
+		let (pad_end, kernel_end) = std::os::unix::net::UnixDatagram::pair().unwrap();
+		kernel_end.set_nonblocking(true).unwrap();
+		let kind = ProfileKind::EightBitDo(EightBitDoModel::Ultimate2Wireless);
+		let shared = Shared {
+			fd: pad_end.into(),
+			inner: Mutex::new(Inner {
+				profile: kind.profile([0; 6]),
+				state: PadState::default(),
+				waiting_buttons: VecDeque::new(),
+			}),
+		};
+		let mut event = [0u8; 64];
+		// The event's type and size come before the report.
+		let mut next_buttons = |report_due: bool| {
+			if report_due {
+				shared.send_periodic_state(&mut shared.lock());
+			}
+			kernel_end.recv(&mut event).ok().map(|_| event[6 + 8])
+		};
+
+		for _ in 0..2 {
+			shared.update(|state| state.buttons = buttons::A);
+			shared.update(|state| state.gyro[0] += 1.0);
+			shared.update(|state| state.buttons = 0);
+		}
+		shared.update(|state| state.buttons = buttons::B);
+		assert_eq!(next_buttons(false), None, "no report between the pad's own");
+		for expected in [1, 0, 1, 0, 2, 2] {
+			assert_eq!(next_buttons(true), Some(expected));
+			assert_eq!(next_buttons(false), None, "one report at a time");
+		}
+
+		// The queue is bounded, and ends with the current state whatever it dropped.
+		for count in 0..MAX_WAITING_BUTTONS as u32 * 3 {
+			shared.update(|state| state.buttons = if count % 2 == 0 { buttons::A } else { 0 });
+		}
+		shared.update(|state| state.buttons = buttons::X);
+		assert_eq!(shared.lock().waiting_buttons.len(), MAX_WAITING_BUTTONS);
+		let sent: Vec<_> = (0..MAX_WAITING_BUTTONS).map(|_| next_buttons(true).unwrap()).collect();
+		assert_eq!(sent.last(), Some(&8));
+		assert_eq!(next_buttons(true), Some(8));
 	}
 }

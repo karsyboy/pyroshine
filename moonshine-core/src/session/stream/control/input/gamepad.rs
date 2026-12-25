@@ -3,7 +3,7 @@ use strum_macros::FromRepr;
 
 use super::error::{InputError, payload};
 use super::ownership::FeedbackRoute;
-use super::virtual_pad::{self, Feedback, ProfileKind, TouchPoint, VirtualPad};
+use super::virtual_pad::{self, EightBitDoModel, Feedback, ProfileKind, TouchPoint, VirtualPad};
 use crate::session::stream::control::{
 	FeedbackCommand,
 	feedback::{RumbleCommand, RumbleTriggersCommand, SetLedCommand, TriggerEffectCommand},
@@ -432,6 +432,12 @@ impl GamepadInfo {
 		{
 			self.kind = GamepadKind::PlayStation;
 			self.identified_model = Some(model);
+		} else if let Some(model) = EightBitDoModel::from_usb(identity.vendor, identity.product)
+			&& (self.kind == GamepadKind::Unknown || self.kind == GamepadKind::Nintendo && model.has_nintendo_labels())
+		{
+			// These pads have no family on the wire. Newer SDLs count the ones with
+			// Nintendo's labels to Nintendo's, and older ones to none.
+			self.identified_model = Some(ProfileKind::EightBitDo(model));
 		}
 		self
 	}
@@ -505,12 +511,14 @@ impl GamepadInfo {
 				ProfileKind::DualSense
 			};
 		}
+		// Nightjar named the exact model: the family's fallback is only for a guess.
+		if let Some(model) = self.identified_model {
+			return model;
+		}
 		match self.kind {
 			GamepadKind::Xbox if self.has_capability(GamepadCapability::XboxElite) => ProfileKind::XboxElite,
 			GamepadKind::Xbox => config.xbox_fallback.model(),
 			GamepadKind::PlayStation if self.is_dualsense_edge() => ProfileKind::DualSenseEdge,
-			// Nightjar named the exact model: the fallback is only for a guess.
-			GamepadKind::PlayStation if let Some(model) = self.identified_model => model,
 			// Stock clients collapse several models into this family. Their button masks
 			// describe mappings, so MISC and paddle bits are not hardware identifiers.
 			GamepadKind::PlayStation => config.playstation_fallback.model(),
@@ -1081,7 +1089,26 @@ mod compatibility_tests {
 			(0x054c, 0x05c4, 2, ProfileKind::DualShock4),
 			(0x054c, 0x09cc, 2, ProfileKind::DualShock4),
 			(0x054c, 0x0ba0, 0, ProfileKind::DualShock4),
+			// 8BitDo's native mode, with and without SDL's Nintendo type for the Pro pads.
+			(
+				0x2dc8,
+				0x6012,
+				0,
+				ProfileKind::EightBitDo(EightBitDoModel::Ultimate2Wireless),
+			),
+			(
+				0x2dc8,
+				0x301b,
+				0,
+				ProfileKind::EightBitDo(EightBitDoModel::Ultimate2CWireless),
+			),
+			(0x2dc8, 0x6003, 0, ProfileKind::EightBitDo(EightBitDoModel::Pro2)),
+			(0x2dc8, 0x6006, 3, ProfileKind::EightBitDo(EightBitDoModel::Pro2)),
+			(0x2dc8, 0x6009, 0, ProfileKind::EightBitDo(EightBitDoModel::Pro3)),
+			(0x2dc8, 0x6009, 3, ProfileKind::EightBitDo(EightBitDoModel::Pro3)),
 			// Unrecognized hardware keeps the client's own family.
+			(0x2dc8, 0x310b, XBOX, ProfileKind::XboxOne),
+			(0x2dc8, 0x6001, 3, ProfileKind::SwitchPro),
 			(0x054c, 0x0e5f, 2, ProfileKind::DualSense),
 			(0x045e, 0x0b12, XBOX, ProfileKind::XboxOne),
 			(0x28de, 0x11ff, XBOX, ProfileKind::XboxOne),
@@ -1121,6 +1148,13 @@ mod compatibility_tests {
 			forced.virtual_identity(&policy(GamepadEmulation::Xbox)),
 			ProfileKind::XboxOne
 		);
+		let forced = info(0, 0x30).identified(identity(0x2dc8, 0x6012));
+		for (emulation, expected) in [
+			(GamepadEmulation::DualsenseEdge, ProfileKind::DualSenseEdge),
+			(GamepadEmulation::Playstation, ProfileKind::DualSense),
+		] {
+			assert_eq!(forced.virtual_identity(&policy(emulation)), expected);
+		}
 	}
 
 	/// A family other than the hardware's is the user's choice in the client.
@@ -1144,6 +1178,11 @@ mod compatibility_tests {
 			(0x28de, 0x1205, XBOX, ProfileKind::XboxOne),
 			(0x28de, 0x1205, PLAYSTATION, ProfileKind::DualSense),
 			(0x28de, 0x1302, XBOX, ProfileKind::XboxOne),
+			// 8BitDo pads.
+			(0x2dc8, 0x6012, XBOX, ProfileKind::XboxOne),
+			(0x2dc8, 0x6012, PLAYSTATION, ProfileKind::DualSense),
+			(0x2dc8, 0x6012, NINTENDO, ProfileKind::SwitchPro),
+			(0x2dc8, 0x6009, XBOX, ProfileKind::XboxOne),
 		] {
 			let arrival = info(chosen, 0x02);
 			let identified = arrival.identified(identity(vendor, product));

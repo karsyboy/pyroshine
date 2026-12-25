@@ -23,6 +23,10 @@ not Steam's recognition. Valve exposes a subset of firmware features, as below.
 | DualSense or DUALSHOCK 4 named by Nightjar | PS / identity | USB or Bluetooth uhid `054c:0ce6` or `054c:05c4`, whatever the fallback | None | Yes | Yes | Per pad |
 | DualSense Edge / Sony `054c:0df2` | PS / Edge | USB or Bluetooth uhid `054c:0df2` | Four native Edge controls | Yes | Yes | Rumble, LED, adaptive triggers, battery |
 | Nintendo / SDL Nintendo family | Nintendo / none | USB uhid `057e:2009` (`hid-nintendo`) | None | Yes | No | Rumble |
+| 8BitDo Ultimate 2 Wireless / `2dc8:6012` | none; named by Nightjar | USB uhid `2dc8:6012` (`hid-generic`) | L4, R4, PL and PR | Yes | No | Rumble, battery |
+| 8BitDo Pro 3 / `2dc8:6009` | none or Nintendo; named by Nightjar | USB uhid `2dc8:6009` (`hid-generic`) | L4, R4, PL and PR | Yes | No | Rumble, battery |
+| 8BitDo Pro 2 / `2dc8:6003`, `6006` | none or Nintendo; named by Nightjar | USB uhid `2dc8:6006` (`hid-generic`) | PL and PR | Yes | No | Rumble, battery |
+| 8BitDo Ultimate 2C Wireless on Bluetooth / `2dc8:301b` | none; named by Nightjar | Bluetooth uhid `2dc8:301b` (`hid-generic`) | L4 and R4 | No | No | None |
 | Unknown family with motion | none | The `motion_profile` pad (DualSense by default) | None | Yes | Per pad | Per pad |
 
 All rows still require physical regression checks. SDL sensors, battery,
@@ -54,6 +58,36 @@ In Auto, choose one of the following fallbacks:
   DUALSHOCK 4 and DualSense Edge. **Off** uses an Xbox Wireless Controller without motion.
 
 Apply changes by restarting Pyroshine.
+
+## Use an 8BitDo controller's extra buttons
+
+Use Nightjar on Windows, macOS or Linux with an 8BitDo Ultimate 2 Wireless, Ultimate 2C
+Wireless, Pro 2 or Pro 3. In Auto, the game then sees that same controller, and
+Steam can assign its extra buttons separately.
+
+1. Put the controller in D-input mode. An Ultimate 2 Wireless on its 2.4 GHz
+   receiver starts in it when you hold **B** while you turn it on; it needs a
+   current firmware in the controller and the receiver. On Bluetooth it is
+   always in this mode. X-input and Switch mode do not report the extra buttons.
+2. Leave the extra buttons unassigned in 8BitDo's Ultimate Software. An assigned
+   button sends the button it stands for instead of its own.
+3. On a Linux client, let your user read the controller directly. Save this rule
+   as `/etc/udev/rules.d/71-8bitdo.rules`, run
+   `sudo udevadm control --reload-rules`, and reconnect the controller:
+
+   ```udev
+   KERNEL=="hidraw*", ATTRS{idVendor}=="2dc8", MODE="0660", TAG+="uaccess"
+   KERNEL=="hidraw*", KERNELS=="*:2DC8:*", MODE="0660", TAG+="uaccess"
+   ```
+
+4. If Steam runs on the client, turn Steam Input off for Nightjar. Otherwise
+   Nightjar sees Steam's virtual Xbox controller.
+5. In the stream, open the controller's settings in Steam and turn on its extra
+   buttons if Steam asks.
+
+Games that run without Steam Input or SDL see a plain gamepad, which some do not
+support. For such a game, set **Controller type** to **DualSense Edge**, which
+also has four extra buttons, or to **Xbox Wireless Controller**.
 
 ## Choose the Sony controller transport
 
@@ -248,7 +282,9 @@ The arrival of that controller number takes the identity once
 (`GamepadInfo::identified`). For the identities below it sets the family and
 model bits of the table above, so the same native models follow. A DualSense
 or DUALSHOCK 4 has no model bit: the identity names its model directly, ahead
-of `playstation_fallback`. An arrival
+of `playstation_fallback`. An 8BitDo pad has no family on the wire either: its identity names its
+model for an arrival of unknown family, and for the Pro 2 and Pro 3 also for a
+Nintendo one, because newer SDL versions count these two to that family. An arrival
 that already carries a model bit keeps it, other identities change nothing,
 and an identity still pending when the controlling peer changes is dropped.
 The identity only refines an arrival of unknown family or of the family in the
@@ -266,6 +302,10 @@ different family is the user's choice and stays as it is:
 | `054c` | `0df2` | PS, DualSense Edge |
 | `054c` | `0ce6` | PS, DualSense |
 | `054c` | `05c4`, `09cc`, `0ba0` | PS, DUALSHOCK 4 |
+| `2dc8` | `6012` | Unknown, 8BitDo Ultimate 2 Wireless |
+| `2dc8` | `301b` | Unknown, 8BitDo Ultimate 2C Wireless |
+| `2dc8` | `6003`, `6006` | Unknown or Nintendo, 8BitDo Pro 2 |
+| `2dc8` | `6009` | Unknown or Nintendo, 8BitDo Pro 3 |
 
 Nightjar also sends a Switch 2 controller's C button as button flag
 `0x00400000` once the field is present. No virtual pad reads that flag, so the
@@ -275,7 +315,7 @@ press has no effect.
 
 `VirtualIdentity` (`ProfileKind` in `control/input/virtual_pad/`) models
 generic Xbox, Elite, DualSense, Edge, DUALSHOCK 4, Switch Pro, the 2026 Steam
-Controller, classic Steam and Deck. It drives both creation and slot
+Controller, classic Steam, Deck and four 8BitDo pads. It drives both creation and slot
 comparison. Different models destroy the previous device before reusing the
 slot; identical models reuse it. Supported-button/capability changes unrelated
 to hardware identity update arrival metadata without unplugging it.
@@ -299,6 +339,33 @@ reads the paddles, rather than the descriptor-based one, which does not.
 `hid-microsoft` binds `0b22` with force feedback. Steam's own recognition must
 be evaluated separately; a passing evdev test is not proof of Elite
 recognition.
+
+The 8BitDo pads (`eightbitdo.rs`) follow SDL's `SDL_hidapi_8bitdo.c`. The kernel
+has no driver for them, so `hid-generic` makes a gamepad with 24 buttons, and SDL
+and Steam read the extra buttons and motion from `hidraw`. Their paddle order is
+the one of SDL's mappings:
+
+| SDL / Moonlight | Ultimate 2 Wireless, Pro 3 | Pro 2 | Ultimate 2C Wireless |
+| --- | --- | --- | --- |
+| PADDLE1 | R4, byte 10 bit 1 | PR, byte 8 bit 2 | R4, byte 8 bit 5 |
+| PADDLE2 | L4, byte 10 bit 0 | PL, byte 8 bit 5 | L4, byte 8 bit 2 |
+| PADDLE3 | PR, byte 8 bit 2 | Unused | Unused |
+| PADDLE4 | PL, byte 8 bit 5 | Unused | Unused |
+
+The face button bits of the Pro 2 and Pro 3 follow their Nintendo labels, so the
+lower button is bit 1 there and bit 0 on the Ultimate pads.
+
+SDL has no clock to read in the Ultimate 2 Wireless' reports. It takes each report
+on USB as one millisecond of motion, because the receiver sends 1000 a second. This
+pad therefore reports every millisecond and never in between
+(`Profile::fixed_rate`); up to eight button changes wait for the next reports, so
+a short tap is not lost. Do not send its changes at once: every extra report
+would make the gyroscope turn too far. The Pro pads carry a microsecond clock, which
+they announce in feature report 6, and send changes at once.
+
+The report descriptor of the Ultimate 2 Wireless is the one of a real receiver in
+D-input mode, which also sends 1000 reports a second. The other three are assembled
+from it and from SDL's layout, and have not been compared with real controllers.
 
 The Valve pads (`steam_native.rs`) create a vendor HID application collection
 with native Valve USB input and feature reports. Classic uses state message 1,
@@ -344,6 +411,7 @@ The report and event contracts are grounded in authoritative implementations:
 
 - [Linux hid-microsoft](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-microsoft.c): Xbox Bluetooth identities and force feedback.
 - [Linux hid-playstation](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-playstation.c), [hid-nintendo](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-nintendo.c): DualSense/Edge/DUALSHOCK 4 and Switch Pro reports.
+- [SDL 8BitDo HIDAPI](https://github.com/libsdl-org/SDL/blob/main/src/joystick/hidapi/SDL_hidapi_8bitdo.c) and [its mappings](https://github.com/libsdl-org/SDL/blob/main/src/joystick/SDL_gamepad.c): 8BitDo report layout, sensor timing, rumble and paddle order.
 - [Linux hid-steam](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-steam.c): controller interface selection, state layouts, feature/serial commands and rumble.
 - [SDL2 USB IDs](https://github.com/libsdl-org/SDL/blob/SDL2/src/joystick/usb_ids.h) and [controller list](https://github.com/libsdl-org/SDL/blob/SDL2/src/joystick/controller_list.h): transport identities.
 - [SDL2 normalized mappings](https://github.com/libsdl-org/SDL/blob/SDL2/src/joystick/SDL_gamecontroller.c), [Xbox HIDAPI](https://github.com/libsdl-org/SDL/blob/SDL2/src/joystick/hidapi/SDL_hidapi_xboxone.c), [classic Steam HIDAPI](https://github.com/libsdl-org/SDL/blob/SDL2/src/joystick/hidapi/SDL_hidapi_steam.c), [Deck HIDAPI](https://github.com/libsdl-org/SDL/blob/SDL2/src/joystick/hidapi/SDL_hidapi_steamdeck.c): input availability and profile limits.
@@ -414,18 +482,23 @@ Steam Deck client where available.
    contacts, release and cancellation in the host layout. With native SDL2 mark
    contacts unavailable. Test simple rumble separately from unsupported pulse
    haptic effects and unavailable left pad click/stick touch controls.
-7. Hold all rear controls, disconnect the physical controller, reconnect, replace
+7. For each 8BitDo pad, start it in D-input mode and confirm its VID/PID in the DEBUG
+   log and in Steam. Check every extra button alone and together, the face buttons
+   against their positions, rumble, and battery. Turn the controller by exactly 360
+   degrees with gyro aiming and compare it with the same controller connected to the
+   host: a different angle means that the report rate is wrong.
+8. Hold all rear controls, disconnect the physical controller, reconnect, replace
    with a different model in the same slot, and restore it. Changed models must
    unplug/recreate; same identity arrivals must reuse. No rear button may stick.
-8. Repeat while disconnecting/reconnecting the stream, transferring ownership,
+9. Repeat while disconnecting/reconnecting the stream, transferring ownership,
    retaining a session, stopping it and switching between single/multiple
    controllers at indices 0 and 15. Feedback must go only to the current owner.
-9. Repeat in explicit Xbox/PlayStation/Nintendo modes. Xbox must show generic
+10. Repeat in explicit Xbox/PlayStation/Nintendo modes. Xbox must show generic
    `045e:0b20`; no native subtype may override this selection. Repeat baseline
    standard Xbox, DualSense, Edge and Nintendo checks, including Edge motion,
    touch, all four controls, adaptive triggers, LED, rumble and battery as in
    [Edge acceptance](DUALSENSE_EDGE.md#physical-and-steam-acceptance-procedure).
-10. Exercise old-client/new-host and new-client/old-host combinations. Require
+11. Exercise old-client/new-host and new-client/old-host combinations. Require
     ordinary controls and existing family fallback; record missing native features
     as expected version limitations. Build Nix and Windows packages in their
     supported environments before release.
