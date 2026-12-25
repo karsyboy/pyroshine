@@ -214,6 +214,9 @@ impl VaapiEncoder {
 			            which hands VA-API surfaces between the two drivers"
 				.into());
 		}
+		if profile.kind == Kind::Av1 {
+			super::encode_caps::check_av1(vulkan)?;
+		}
 		let node = crate::gpu::render_node(vulkan)
 			.ok_or("the capture GPU's Vulkan driver reports no DRM render node for VA-API")?;
 		let display = Arc::new(Display::open(&node)?);

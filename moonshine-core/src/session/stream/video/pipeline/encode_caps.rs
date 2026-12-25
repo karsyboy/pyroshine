@@ -13,8 +13,46 @@
 //! profile without it is not usable (ANV's Gen12 encoder offers only disabled
 //! rate control), and the encoder's target never exceeds the profile's
 //! maximum bitrate (NVIDIA: 120 Mbps for H.264 and HEVC on an RTX 3080).
+//!
+//! AV1 is not encoded at all on GPUs whose video engine it hangs
+//! ([`check_av1`]).
 
-use pixelforge::{Codec, EncoderCapabilities};
+use pixelforge::{Codec, EncoderCapabilities, VideoContext};
+
+/// Whether AV1 may be encoded on this GPU, with any encoder. Check it before
+/// an AV1 encoder is created: the driver offers the codec all the same.
+pub(crate) fn check_av1(context: &VideoContext) -> Result<(), String> {
+	check_av1_engine(crate::gpu::amd_video_engine(context))
+}
+
+/// On AMD's integrated GPUs with VCN 4, AV1 hangs the video engine. The kernel
+/// resets it (`ring vcn_unified_0 timeout`), which ends the stream and every
+/// other use of the engine. Two causes are known, both seen through VA-API:
+///
+/// - Radeon 780M (4.0.2): constant-bitrate rate control, from about 35 Mbps at
+///   60 FPS with a buffer of two frames; larger frames, a smaller buffer and a
+///   still picture bring it on sooner. Streams use a buffer of one frame.
+/// - Radeon 8050S and 8060S (4.0.6): Mesa reuses the session buffer of an
+///   earlier H.264 or HEVC encoder uncleared, and the firmware follows what is
+///   in it. The startup probe creates its encoders in just that order.
+///
+/// Vulkan Video drives the same firmware, in the same mode, and has not been
+/// shown to be safe there. 4.0.5 is the same family without a report either way.
+/// A variable bitrate does not hang, but overshoots: grainy motion took 1.7
+/// times the target on an RX 9070 XT, and single frames 6 times their share.
+/// HEVC has neither problem. Discrete VCN 4 (4.0.0) encodes AV1 with a stream's
+/// settings, and so does VCN 5.
+fn check_av1_engine(amd: Option<(u32, u32, u32)>) -> Result<(), String> {
+	match amd {
+		Some(version @ (4, 0, 2 | 5 | 6)) => {
+			let (major, minor, revision) = version;
+			Err(format!(
+				"AV1 can hang this GPU's video engine (AMD VCN {major}.{minor}.{revision})"
+			))
+		},
+		_ => Ok(()),
+	}
+}
 
 /// Whether a frame is within the coded extents this profile supports.
 pub(crate) fn check_frame(caps: &EncoderCapabilities, codec: Codec, width: u32, height: u32) -> Result<(), String> {
@@ -99,6 +137,18 @@ mod tests {
 				.unwrap_err()
 				.contains("no constant-bitrate")
 		);
+	}
+
+	#[test]
+	fn av1_is_refused_only_where_it_hangs_the_video_engine() {
+		for revision in [2, 5, 6] {
+			let error = check_av1_engine(Some((4, 0, revision))).unwrap_err();
+			assert!(error.contains(&format!("VCN 4.0.{revision}")), "{error}");
+		}
+		// Discrete RDNA 3, RDNA 4, and another vendor or an unknown engine.
+		for engine in [Some((4, 0, 0)), Some((4, 0, 4)), Some((5, 0, 0)), None] {
+			assert_eq!(check_av1_engine(engine), Ok(()), "{engine:?}");
+		}
 	}
 
 	#[test]

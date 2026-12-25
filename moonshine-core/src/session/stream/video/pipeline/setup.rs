@@ -191,6 +191,9 @@ impl VideoPipelineInner {
 		if let Some(reason) = context.encode_unsupported_reason(codec) {
 			return Err(format!("{codec:?} cannot be encoded on this GPU: {reason}"));
 		}
+		if codec == Codec::AV1 {
+			encode_caps::check_av1(&context)?;
+		}
 
 		let chroma_format = match ctx.format.chroma {
 			ChromaFormat::Yuv420 => pixelforge::ChromaFormat::Yuv420,

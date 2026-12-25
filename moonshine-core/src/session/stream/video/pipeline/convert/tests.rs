@@ -637,7 +637,7 @@ mod gpu {
 
 	use super::super::gpu::find_memory_type;
 	use super::*;
-	use crate::session::stream::video::pipeline::encode_caps::check_frame;
+	use crate::session::stream::video::pipeline::encode_caps::{check_av1, check_frame};
 	use pixelforge::EncoderCapabilities;
 
 	pub(super) fn require() {
@@ -663,7 +663,7 @@ mod gpu {
 		let context = context();
 		let mut checked = 0;
 		for codec in [Codec::H264, Codec::H265, Codec::AV1] {
-			if !context.supports_encode(codec) {
+			if !may_encode(&context, codec) {
 				continue;
 			}
 			let base = match codec {
@@ -2287,9 +2287,14 @@ mod gpu {
 		},
 	];
 
+	/// Whether a stream may encode `codec`: a test must not hang the GPU either.
+	fn may_encode(context: &VideoContext, codec: Codec) -> bool {
+		context.supports_encode(codec) && (codec != Codec::AV1 || check_av1(context).is_ok())
+	}
+
 	fn codec_context(codec: Codec) -> Option<VideoContext> {
 		let context = context();
-		context.supports_encode(codec).then_some(context)
+		may_encode(&context, codec).then_some(context)
 	}
 
 	fn encoder(case: CodecCase, (w, h): (u32, u32)) -> Option<(VideoContext, Encoder)> {
@@ -2510,7 +2515,7 @@ mod gpu {
 					// (the stream negotiation rejects these).
 					continue;
 				}
-				if !capture_context.supports_encode(case.codec) {
+				if !may_encode(&capture_context, case.codec) {
 					eprintln!("{label}: not encoded by this GPU; skipped");
 					continue;
 				};

@@ -138,6 +138,14 @@ advertised resolution.
   NVIDIA's EGL-only modifiers (see [compositor](COMPOSITOR.md)).
 - **AMD:** no conventional 4:4:4 profile; AV1 frames must be at least
   320x128; rate-control filler is removed from the bitstream.
+- **AMD integrated graphics with VCN 4** (such as Radeon 780M, 8050S and
+  8060S): AV1 is not offered, with any encoder, because it can hang the video
+  engine (`ring vcn_unified_0 timeout` in the kernel log). Clients use HEVC or
+  H.264 instead. The kernel names the engine in
+  `/sys/class/drm/renderD*/device/ip_discovery/die/0/UVD/0/` (`major`, `minor`,
+  `revision`); 4.0.2, 4.0.5 and 4.0.6 are affected. Discrete Radeon RX 7000 and
+  9000 cards keep AV1. Based on other projects' reports; not tested here on
+  that hardware.
 - **Intel:** Mesa's ANV exposes Vulkan Video encode only on Gen9 to Gen12.5
   and only with the `ANV_DEBUG=video-encode` developer option; on Gen12 that
   encoder has no constant-bitrate rate control, so Pyroshine does not use it.
@@ -186,6 +194,7 @@ reason. Typical reasons are `no queue family supports Vulkan Video encode`
 (the driver has no encoder for this GPU), `the driver does not expose
 VK_KHR_video_encode_av1`, `ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR` (the
 GPU lacks that chroma or bit depth), `has no constant-bitrate rate control`,
+`AV1 can hang this GPU's video engine` (see [the limits](#device-and-driver-limits)),
 `libva.so.2: ... cannot open shared object file` or `no VA-API driver for
 /dev/dri/renderD128` (libva or its driver is missing), and
 `libnvidia-encode.so.1: ...` (no NVIDIA driver).

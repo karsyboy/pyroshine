@@ -193,6 +193,31 @@ pub(crate) fn render_node(context: &VideoContext) -> Option<std::path::PathBuf> 
 	Some(std::path::Path::new("/dev/dri").join(name))
 }
 
+/// The version (major, minor, revision) of an AMD GPU's video engine, VCN.
+/// `None` for another vendor's GPU, or when the kernel does not tell.
+///
+/// No Vulkan property names the engine. The kernel lists the GPU's hardware
+/// blocks in sysfs (`ip_discovery`), where VCN keeps the name UVD.
+pub(crate) fn amd_video_engine(context: &VideoContext) -> Option<(u32, u32, u32)> {
+	const AMD: u32 = 0x1002;
+	if context.device_properties().vendor_id != AMD {
+		return None;
+	}
+	let node = render_node(context)?;
+	video_engine_version(
+		&std::path::Path::new("/sys/class/drm")
+			.join(node.file_name()?)
+			.join("device"),
+	)
+}
+
+/// The version of the first video engine of the PCI device at `device` in sysfs.
+fn video_engine_version(device: &std::path::Path) -> Option<(u32, u32, u32)> {
+	let block = device.join("ip_discovery/die/0/UVD/0");
+	let number = |name| std::fs::read_to_string(block.join(name)).ok()?.trim().parse().ok();
+	Some((number("major")?, number("minor")?, number("revision")?))
+}
+
 const ENCODE_CODECS: [(pixelforge::Codec, &str); 3] = [
 	(pixelforge::Codec::H264, "H.264"),
 	(pixelforge::Codec::H265, "HEVC"),
@@ -385,6 +410,21 @@ impl ImportableModifiers {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn the_video_engine_version_comes_from_the_kernels_block_list() {
+		let device = tempfile::tempdir().unwrap();
+		assert_eq!(video_engine_version(device.path()), None, "a kernel without the list");
+		let block = device.path().join("ip_discovery/die/0/UVD/0");
+		std::fs::create_dir_all(&block).unwrap();
+		for (name, value) in [("major", "4\n"), ("minor", "0\n")] {
+			std::fs::write(block.join(name), value).unwrap();
+		}
+		assert_eq!(video_engine_version(device.path()), None, "an incomplete version");
+		std::fs::write(block.join("revision"), "2\n").unwrap();
+		assert_eq!(video_engine_version(device.path()), Some((4, 0, 2)));
+	}
+
 	#[test]
 	#[ignore = "needs a Vulkan Video GPU: MOONSHINE_TEST_GPU=1"]
 	fn capture_device_selection_on_gpu() {

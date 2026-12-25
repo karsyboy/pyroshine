@@ -302,6 +302,9 @@ pub(crate) fn probe_vulkan_capabilities(
 	if let Some(reason) = ctx.encode_unsupported_reason(codec) {
 		return Err(reason.to_string());
 	}
+	if codec == Codec::AV1 {
+		crate::session::stream::video::encode_caps::check_av1(ctx)?;
+	}
 	let video_codec = match codec {
 		Codec::H264 => VideoCodec::H264,
 		Codec::H265 => VideoCodec::Hevc,
