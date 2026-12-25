@@ -480,7 +480,7 @@ motion-enable requests from virtual controllers, and HDR mode and metadata from
 the video stream.
 
 Virtual controller family follows `[stream.control.gamepad] emulation`:
-Xbox/Elite, PlayStation (including DualSense Edge), Nintendo or native Valve models. Steam
+Xbox/Elite, PlayStation (including DualSense Edge), Nintendo, native Valve or 8BitDo models. Steam
 Input routing on the host is separate from virtual-device delivery. See
 [Compositor](COMPOSITOR.md#steam-classification-and-input) and
 [native controllers](NATIVE_CONTROLLERS.md) and [DualSense Edge](DUALSENSE_EDGE.md).
