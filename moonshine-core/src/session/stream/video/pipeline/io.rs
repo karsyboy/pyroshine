@@ -11,6 +11,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use super::EpochActivation;
 use crate::session::capture::admission::CaptureReceiver;
 use crate::session::capture::frame::HdrModeState;
+use crate::session::ids::AuthorizationGeneration;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::video::handle::{ReferenceReport, VideoReconfigureCommand};
 use crate::session::stream::video::rate::RateReceiver;
@@ -38,6 +39,7 @@ pub(crate) struct EncoderCommands {
 }
 
 pub(super) struct PipelineIo {
+	pub(super) generation: AuthorizationGeneration,
 	pub(super) runtime: tokio::runtime::Handle,
 	pub(super) frames: CaptureReceiver,
 	pub(super) commands: EncoderCommands,

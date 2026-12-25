@@ -161,6 +161,7 @@ impl Stream {
 		let stop = ShutdownManager::new();
 		let stop_cause = StopCauseSlot::default();
 		let mut io = PipelineIo {
+			generation,
 			runtime,
 			frames: receiver,
 			commands: EncoderCommands {

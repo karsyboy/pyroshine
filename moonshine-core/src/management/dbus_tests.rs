@@ -569,6 +569,7 @@ async fn revocation_ends_the_revoked_clients_session() {
 			audio_channel_mask: 3,
 			client_ip: "127.0.0.1".parse().unwrap(),
 			client_identity: Some(owner.clone()),
+			output_luminance: None,
 			options: Default::default(),
 			browser: None,
 			keys: SessionKeys::Keys(SessionKeyData::new(

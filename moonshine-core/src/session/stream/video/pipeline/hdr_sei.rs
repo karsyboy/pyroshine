@@ -5,7 +5,11 @@
 //! - SEI NAL units for H.264 and H.265 bitstreams.
 //! - OBU metadata for AV1 bitstreams.
 //!
-//! Metadata is injected on key frames only, before the first VCL NAL unit.
+//! Static metadata is injected on key frames, before the first VCL NAL unit.
+
+mod hdr10_plus;
+
+pub(super) use hdr10_plus::inject_hdr10_plus;
 
 use crate::session::capture::frame::Hdr10Metadata;
 use crate::session::stream::video::VideoFormat;
@@ -58,20 +62,24 @@ fn build_clli_sei_payload(m: &Hdr10Metadata) -> Vec<u8> {
 /// escaped as `00 00 03 XX` to avoid accidental start-code patterns in the RBSP.
 fn rbsp_escape(data: &[u8]) -> Vec<u8> {
 	let mut out = Vec::with_capacity(data.len());
+	escape_rbsp(data.iter().copied(), |byte| out.push(byte));
+	out
+}
+
+fn escape_rbsp(data: impl IntoIterator<Item = u8>, mut push: impl FnMut(u8)) {
 	let mut consecutive_zeros = 0u32;
-	for &byte in data {
+	for byte in data {
 		if consecutive_zeros >= 2 && byte <= 0x03 {
-			out.push(0x03);
+			push(0x03);
 			consecutive_zeros = 0;
 		}
-		out.push(byte);
+		push(byte);
 		if byte == 0x00 {
 			consecutive_zeros += 1;
 		} else {
 			consecutive_zeros = 0;
 		}
 	}
-	out
 }
 
 /// Wrap an SEI payload into a complete NAL unit (Annex B format with start code).

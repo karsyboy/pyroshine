@@ -12,6 +12,7 @@ pub(crate) mod client_observation;
 pub mod compositor;
 pub(crate) mod display_luminance;
 pub(crate) mod doctor;
+pub(crate) mod dynamic_hdr;
 pub mod error;
 pub mod failure;
 pub mod frame_limit;
