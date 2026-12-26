@@ -91,6 +91,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Pens work again in Game Mode.** Since 0.16, no program received pen or stylus input from a client, because the pen was never announced to programs. A stroke is now also one contact, not a new one for every movement.
 - **The mouse pointer changes its image when it should.** A game or launcher that changed its pointer, for example to a hand or a text cursor, could keep showing the previous one in the stream until it hid the pointer once. XWayland waits to be told that the previous image was shown, and Pyroshine never told it.
 - **A device can be kept from ending another device's session.** Any paired device could quit, replace or take over the session of another one, or end it by unpairing itself. Turn off **Use other devices' sessions** for a device to prevent that.
+- **A very short connection no longer leaves the wrong timer running.** When a device connected and was gone again at once, Desktop Mode could restore the desktop too early or too late, and a game could keep running although it should end some time after a disconnect.
 
 ## [v0.26.0] - 2026-12-22
 

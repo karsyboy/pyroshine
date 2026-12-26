@@ -26,48 +26,42 @@ pub(super) fn spawn_desktop_deadlines(
 			if core.shutdown.is_shutdown_triggered() {
 				return;
 			}
-			let current_presence = *presence.borrow_and_update();
 			let info = {
 				let inner = core.lock().await;
+				// Not before the lock, which may take a while.
+				let present = *presence.borrow_and_update();
 				match &inner.lifecycle {
 					Lifecycle::Live(live)
 						if live.record.context.application.mode
 							== crate::session::application::SessionMode::Desktop =>
 					{
-						live.record.desktop_lease.as_ref().map(|lease| {
-							(
-								live.record.epoch,
-								lease.clone(),
-								inner.authorization_tx.as_ref().map(|tx| tx.borrow().generation())
-									== Some(current_presence.generation)
-									&& current_presence.attached,
-							)
-						})
+						live.record
+							.desktop_lease
+							.as_ref()
+							.map(|lease| (live.record.epoch, lease.clone(), present.of(inner.generation())))
 					},
 					_ => None,
 				}
 			};
 			let now = Instant::now();
 			match info {
-				Some((epoch, lease, attached)) => {
+				Some((epoch, lease, present)) => {
 					if clock.as_ref().is_none_or(|c| c.epoch != epoch) {
 						clock = Some(crate::desktop::grace::Grace::new(epoch, lease, now, attach, grace));
 						published = None;
 					}
 					let current = clock.as_mut().expect("created above");
-					current.observe(now, attached);
+					current.observe(now, &present);
 					if current.expired(now) {
 						let mut inner = core.lock().await;
-						// A reconnect may have authenticated while the lock was pending.
-						let present = *presence.borrow();
-						let attached = inner.authorization_tx.as_ref().map(|tx| tx.borrow().generation())
-							== Some(present.generation)
-							&& present.attached;
-						if !attached {
+						// A client may have come back, and even left again, while the lock
+						// was pending. The next pass then publishes the new deadline.
+						current.observe(Instant::now(), &presence.borrow().of(inner.generation()));
+						if current.expired(Instant::now()) {
 							core.begin_teardown(&mut inner, Some(epoch), SessionShutdownReason::DesktopGraceExpired);
+							clock = None;
+							published = None;
 						}
-						clock = None;
-						published = None;
 					} else if published != Some(current.deadline) {
 						published = Some(current.deadline);
 						grace_revision += 1;

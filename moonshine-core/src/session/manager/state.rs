@@ -205,6 +205,11 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 		}
 	}
 
+	/// The current launch or resume authorization.
+	pub(super) fn generation(&self) -> Option<AuthorizationGeneration> {
+		self.authorization_tx.as_ref().map(|tx| tx.borrow().generation())
+	}
+
 	/// Snapshot published to status consumers (see `session::status`).
 	pub(super) fn status(&self) -> ManagerStatus {
 		let lifecycle = match &self.lifecycle {
@@ -219,7 +224,7 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 					streams_committed: streaming,
 					stopping: live.record.stop.is_shutdown_triggered(),
 					reconnect_pending: streaming && (self.pending.is_some() || self.resume_request.is_some()),
-					generation: self.authorization_tx.as_ref().map(|tx| tx.borrow().generation()),
+					generation: self.generation(),
 					first_generation: live.record.first_generation,
 					awaiting_since: self.progress_at,
 				})

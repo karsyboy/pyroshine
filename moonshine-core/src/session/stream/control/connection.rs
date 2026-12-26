@@ -1127,7 +1127,9 @@ impl ControlLoop {
 	/// Tell the client the session ended before closing the connection.
 	async fn close(mut self) {
 		self.presence_tx.send_modify(|presence| {
-			presence.attached = false;
+			if std::mem::take(&mut presence.attached) {
+				presence.left_at = Some(Instant::now());
+			}
 			presence.curtain = None;
 		});
 		if let Some(browser) = self.browser.take() {

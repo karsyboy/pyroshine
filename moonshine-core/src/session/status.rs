@@ -146,8 +146,23 @@ pub struct ClientPresence {
 	/// A peer has owned this generation (it may still own it). Together with
 	/// `attached == false` this means the client left (disconnect or timeout).
 	pub was_attached: bool,
+	/// When the last owner of this generation left; `None` while one is attached.
+	/// Observers see only the newest value, so this is how they learn of a client
+	/// that came and went between two looks.
+	pub left_at: Option<Instant>,
 	/// What the attached client was last told about its launch curtain.
 	pub(crate) curtain: Option<ShownCurtain>,
+}
+
+impl ClientPresence {
+	/// What this says about `generation`: nothing, if it is about another one.
+	pub(crate) fn of(self, generation: Option<AuthorizationGeneration>) -> Self {
+		if generation == Some(self.generation) {
+			self
+		} else {
+			Self::default()
+		}
+	}
 }
 
 /// Combine manager and control-stream state into the public phase.
