@@ -13,6 +13,7 @@ import TextField from "@mui/material/TextField";
 import ToggleButton from "@mui/material/ToggleButton";
 import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import Typography from "@mui/material/Typography";
+import useMediaQuery from "@mui/material/useMediaQuery";
 import Close from "@mui/icons-material/Close";
 import PlayArrow from "@mui/icons-material/PlayArrow";
 import Tune from "@mui/icons-material/Tune";
@@ -209,6 +210,7 @@ export function settingsSummary(settings: PlaySettings, codecName: string | null
 export function PlayPage() {
   const daemon = useDaemon();
   const library = useLibrary(daemon.connected);
+  const touch = useMediaQuery("(pointer: coarse)");
   const [engine, setEngine] = useState<StreamEngine | null>(null);
   const [engineError, setEngineError] = useState<string | null>(null);
   const [decodable, setDecodable] = useState<BrowserCodec[]>([]);
@@ -462,7 +464,11 @@ export function PlayPage() {
     <Box>
       <PageHeader
         title="Play"
-        subtitle="Stream a game to this browser. Use the mouse, arrow keys or a gamepad to choose; right-click or long-press a game for its own settings."
+        subtitle={
+          touch
+            ? "Tap a game, then Play. Press and hold a game for its own settings."
+            : "Stream a game to this browser. Use the mouse, arrow keys or a gamepad to choose; right-click or long-press a game for its own settings."
+        }
       />
       <Stack spacing={2.5}>
         {engineError && <Alert severity="error">The stream engine did not load: {engineError}</Alert>}
@@ -877,7 +883,7 @@ function SettingsDrawer({
     return settings.bitrateMbps < needed ? { bitrateMbps: needed } : {};
   };
   return (
-    <Drawer anchor="right" open={open} onClose={onClose} slotProps={{ paper: { sx: { width: "min(380px, 100vw)", p: 3, gap: 2.5 } } }}>
+    <Drawer anchor="right" open={open} onClose={onClose} slotProps={{ paper: { sx: { width: "min(380px, 100vw)", p: 3, pt: "max(24px, env(safe-area-inset-top))", pb: "max(24px, env(safe-area-inset-bottom))", gap: 2.5 } } }}>
       <Stack direction="row" sx={{ alignItems: "center", justifyContent: "space-between" }}>
         <Typography component="h2" sx={{ fontFamily: DISPLAY_FONT, fontSize: 24, textTransform: "lowercase" }}>
           Stream settings
@@ -1020,7 +1026,8 @@ function SettingsDrawer({
             </Box>
           }
         />
-        {toggle(
+        {/* An iPhone has no full screen for pages; from the home screen, the app fills the screen. */}
+        {document.fullscreenEnabled && toggle(
           "fullscreen",
           "Full screen",
           `${
@@ -1029,7 +1036,7 @@ function SettingsDrawer({
               : "Start the stream in full screen."
           }${editingApplication ? " For all games on this device." : ""}`,
         )}
-        {toggle("controller", "On-screen controller", "Touch controls for phones and tablets.")}
+        {toggle("controller", "On-screen controller", "Touch controls for phones and tablets. The stream's menu shows and hides them too.")}
         {toggle("stats", "Statistics", "Show latency, frame rate and bitrate.")}
         {toggle("rawMouse", "Raw mouse motion", "Turn off mouse acceleration.")}
       </Stack>
