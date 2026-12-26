@@ -207,6 +207,10 @@ mod tests {
 		// SAFETY: only async-signal-safe calls between fork and exec.
 		unsafe {
 			command.pre_exec(move || {
+				// What this process inherited, as from a CI runner, is not a leak of ours.
+				for fd in 100..1024 {
+					libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+				}
 				if swapped {
 					for (source, _) in fds.iter_mut().flatten() {
 						*source = libc::fcntl(*source, libc::F_DUPFD_CLOEXEC, 200);
