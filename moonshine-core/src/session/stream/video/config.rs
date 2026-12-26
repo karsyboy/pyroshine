@@ -5,7 +5,7 @@ use super::transport::link_budget::PyroWavePacing;
 use serde::{Deserialize, Serialize};
 // The UDP bandwidth calibration probe (`crate::calibration`) reuses the
 // production sender so its datagrams leave with the stream's GSO cadence and pacing.
-use super::transport::fec::{FecMode, FecPolicy};
+use super::transport::fec::{FecChoice, FecMode, FecPolicy};
 
 use super::context::VideoStreamContext;
 use super::transport::{link_budget, packetizer};
@@ -117,10 +117,10 @@ impl VideoStreamConfig {
 
 impl VideoStreamConfig {
 	/// The parity of a stream with `ctx`: the client's choice, except that
-	/// PyroWave keeps the host's.
+	/// PyroWave keeps the host's. A browser gets the host's with every codec.
 	pub(crate) fn fec(&self, ctx: &VideoStreamContext) -> FecPolicy {
 		let host = self.host_fec();
-		if ctx.format.codec == VideoCodec::PyroWave {
+		if ctx.format.codec == VideoCodec::PyroWave && ctx.fec_choice != FecChoice::Unreported {
 			host
 		} else {
 			ctx.fec_choice.policy(host)

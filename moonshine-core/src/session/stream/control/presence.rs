@@ -3,6 +3,7 @@
 use super::launch_curtain::ShownCurtain;
 use super::peers::ControlPeers;
 use crate::session::status::ClientPresence;
+use std::time::Instant;
 use tokio::sync::watch;
 
 use super::browser::BrowserControl;
@@ -19,11 +20,18 @@ pub(super) fn publish_presence(
 ) {
 	let generation = peers.generation();
 	let attached = peers.active().is_some() || browser.is_some();
-	let was_attached = attached || (generation == last.generation && last.was_attached);
+	let same_generation = generation == last.generation;
+	let was_attached = attached || (same_generation && last.was_attached);
+	let left_at = match last {
+		_ if attached || !same_generation => None,
+		ClientPresence { attached: true, .. } => Some(Instant::now()),
+		_ => last.left_at,
+	};
 	let next = ClientPresence {
 		generation,
 		attached,
 		was_attached,
+		left_at,
 		curtain,
 	};
 	if next != *last {

@@ -67,7 +67,7 @@ smithay = { git = "https://github.com/Smithay/smithay", rev = "0ff00983b6007257a
 ] }
 quinn-proto = { version = "0.11.19", default-features = false }
 quinn-udp = "0.6.3"
-socket2 = "0.6.5"
+socket2 = { version = "0.6.5", features = ["all"] }
 # 0.4 needs a curve25519-dalek with RUSTSEC-2026-0620; both compute the same.
 spake2 = { version = "=0.5.0-pre.0", features = ["getrandom"] }
 steamlocate = "2.1.1"

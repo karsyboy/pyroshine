@@ -2,7 +2,7 @@
 //! packetization and hand-over to the sender.
 
 use crate::session::AuthorizationReceiver;
-use crate::session::browser::EncodedFrame;
+use crate::session::browser::{EncodedFrame, FrameReport};
 use crate::session::capture::frame::{CaptureOrigin, Hdr10Metadata, HdrMetadata};
 use crate::session::stream::video::FrameStats;
 use crate::session::stream::video::diagnostics::PipelineWindow;
@@ -46,8 +46,9 @@ pub(in crate::session::stream::video::pipeline) struct FrameContext {
 	/// Pre-encode latency breakdown measured on the encoding thread.
 	pub(super) channel_wait: Duration,
 	pub(super) import: Duration,
+	/// The conversion alone. [`FrameStats::convert`] also includes `slot_wait`.
 	pub(super) convert: Duration,
-	/// Part of `convert` spent waiting for the encoder's input slot.
+	/// Time spent waiting for the encoder's input slot before the conversion.
 	pub(super) slot_wait: Duration,
 	/// Frames outstanding at submission, including this one.
 	pub(super) outstanding: u8,
@@ -296,7 +297,7 @@ impl PacketConsumer {
 			content_time: context.new_content.then_some(context.source_time),
 			channel_wait: context.channel_wait,
 			import: context.import,
-			convert: context.convert,
+			convert: context.convert + context.slot_wait,
 			slot_wait: context.slot_wait,
 			outstanding: context.outstanding,
 			submit: context.submit,
@@ -326,8 +327,9 @@ impl PacketConsumer {
 				frame_number: self.frame_number,
 				captured_at: context.created_at,
 				_credit: Some(credit),
+				report: Some(FrameReport::new(stats, self.outputs.stats.clone(), context.created_at)),
 			};
-			return Ok(self.send_to_browser(frame, stats).await);
+			return Ok(self.send_to_browser(frame).await);
 		}
 		let frame = FrameInfo {
 			frame_type,
@@ -348,19 +350,11 @@ impl PacketConsumer {
 
 	/// A browser does its own framing over an encrypted connection: hand it the
 	/// frame. The packet handler delivers it only while its generation is
-	/// current, like a batch.
-	async fn send_to_browser(&mut self, frame: EncodedFrame, stats: FrameStats) -> ControlFlow<()> {
-		let total = frame.captured_at.elapsed();
+	/// current, like a batch. The frame's report publishes what became of it.
+	async fn send_to_browser(&mut self, frame: EncodedFrame) -> ControlFlow<()> {
 		let flow = self.forward(VideoPacketMessage::Encoded(frame)).await;
 		if flow.is_continue() {
 			self.failures.record_success();
-			let _ = self.outputs.stats.send(FrameStats {
-				total,
-				wire_bytes: stats.encoded_bytes,
-				packet_count: 1,
-				attempted_packet_count: 1,
-				..stats
-			});
 		}
 		flow
 	}
@@ -506,3 +500,6 @@ impl PacketConsumer {
 			.record(stats, self.encoder.credits.outstanding(), self.outputs.queued(), None);
 	}
 }
+
+#[cfg(test)]
+mod tests;

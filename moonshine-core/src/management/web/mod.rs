@@ -307,10 +307,35 @@ fn bind(address: SocketAddr) -> std::io::Result<std::net::TcpListener> {
 		// `::` covers IPv4 too, like the GameStream listeners.
 		socket.set_only_v6(!address.ip().is_unspecified())?;
 	}
-	socket.bind(&address.into())?;
+	if bind_early(&socket, address)? {
+		tracing::warn!(
+			"The web management interface's address {} is not on this host yet. The interface can be reached once \
+			 it is, for example when a VPN has connected. If it never is, correct [management] address.",
+			address.ip()
+		);
+	}
 	socket.listen(128)?;
 	socket.set_nonblocking(true)?;
 	Ok(socket.into())
+}
+
+/// Bind `socket`, also to an address this host does not have yet, and return
+/// whether that was so. The service starts at boot, often before a VPN or
+/// DHCP has assigned the configured address; the kernel then delivers to the
+/// socket from the moment the address appears, so nothing needs to retry.
+fn bind_early(socket: &socket2::Socket, address: SocketAddr) -> std::io::Result<bool> {
+	match socket.bind(&address.into()) {
+		Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable => {
+			if address.is_ipv6() {
+				socket.set_freebind_v6(true)?;
+			} else {
+				socket.set_freebind_v4(true)?;
+			}
+			socket.bind(&address.into())?;
+			Ok(true)
+		},
+		bound => bound.map(|()| false),
+	}
 }
 
 async fn serve_connection(

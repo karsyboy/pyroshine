@@ -19,6 +19,8 @@ struct Away {
 	/// A session nobody streamed yet is still starting.
 	streamed: bool,
 	generation: Option<AuthorizationGeneration>,
+	/// The last departure that started the wait ([`ClientPresence::left_at`]).
+	left_at: Option<Instant>,
 	since: Option<Instant>,
 }
 
@@ -36,9 +38,15 @@ impl Away {
 				..Self::default()
 			};
 		}
-		if presence.attached && live.generation == Some(presence.generation) {
+		let presence = presence.of(live.generation);
+		if presence.attached {
 			self.streamed = true;
 			self.since = None;
+		} else if presence.left_at.is_some() && presence.left_at != self.left_at {
+			// Its client may have come and gone since the last look.
+			self.streamed = true;
+			self.left_at = presence.left_at;
+			self.since = presence.left_at;
 		} else if self.streamed && (self.since.is_none() || self.generation != live.generation) {
 			self.since = Some(now);
 		}
@@ -135,10 +143,26 @@ mod tests {
 		assert_eq!(away.observe(at(7), &status(1, 2), &presence(2, false)), Some(at(6)));
 		assert_eq!(away.observe(at(8), &status(1, 2), &presence(2, true)), None, "back");
 		assert_eq!(away.observe(at(9), &status(1, 2), &presence(2, false)), Some(at(9)));
+		// A visit that nobody saw, and one more, which starts the wait again.
+		let left = |generation, seconds| ClientPresence {
+			left_at: Some(at(seconds)),
+			..presence(generation, false)
+		};
+		assert_eq!(away.observe(at(20), &status(1, 3), &left(2, 9)), Some(at(20)), "stale");
+		assert_eq!(away.observe(at(25), &status(1, 3), &left(3, 22)), Some(at(22)));
+		assert_eq!(away.observe(at(26), &status(1, 3), &left(3, 24)), Some(at(24)));
+		// A resume starts it again, too.
+		assert_eq!(away.observe(at(27), &status(1, 4), &left(3, 24)), Some(at(27)));
+		assert_eq!(away.observe(at(28), &status(1, 4), &presence(4, false)), Some(at(27)));
+		// Once it ended, the same departure does not start it again.
+		assert_eq!(away.observe(at(30), &status(1, 4), &left(4, 29)), Some(at(29)));
+		(away.streamed, away.since) = (false, None);
+		assert_eq!(away.observe(at(31), &status(1, 4), &left(4, 29)), None);
 		// The next session starts from nothing.
-		assert_eq!(away.observe(at(10), &status(2, 3), &presence(2, false)), None);
+		assert_eq!(away.observe(at(40), &status(2, 5), &left(4, 29)), None);
+		assert_eq!(away.observe(at(44), &status(2, 5), &left(5, 42)), Some(at(42)));
 		assert_eq!(
-			away.observe(at(11), &ManagerStatus::default(), &presence(2, false)),
+			away.observe(at(45), &ManagerStatus::default(), &presence(5, false)),
 			None
 		);
 	}

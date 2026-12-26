@@ -21,7 +21,7 @@ mod recovery;
 pub(crate) mod sys;
 
 use std::ffi::c_void;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use ash::vk;
@@ -33,6 +33,8 @@ use super::backend::{EncodeError, NativeFormat, PROBE_EXTENT, PacketFuture};
 use super::convert::{ConvertFormat, Layout, Target};
 use crate::session::stream::video::{BitDepth, ChromaFormat, VideoCodec};
 
+#[cfg(test)]
+mod failure_tests;
 mod library;
 mod profile;
 mod readback;
@@ -144,6 +146,7 @@ impl NvencEncoder {
 			lock: Mutex::new(()),
 			busy: Mutex::new(vec![false; input_slots]),
 			freed: Condvar::new(),
+			lost: OnceLock::new(),
 		});
 
 		let extent = if format.chroma == ChromaFormat::Yuv420 {
@@ -649,8 +652,16 @@ impl NvencEncoder {
 		let (_busy, timeout) = self
 			.shared
 			.freed
-			.wait_timeout_while(busy, SLOT_TIMEOUT, |busy| !wanted(busy))
+			.wait_timeout_while(busy, SLOT_TIMEOUT, |busy| {
+				self.shared.lost.get().is_none() && !wanted(busy)
+			})
 			.unwrap_or_else(|e| e.into_inner());
+		if let Some(message) = self.shared.lost.get() {
+			return Err(EncodeError::Native {
+				message: message.clone(),
+				device_lost: true,
+			});
+		}
 		if timeout.timed_out() {
 			return Err(EncodeError::native("NVENC did not finish a frame within 5 s"));
 		}
@@ -766,20 +777,20 @@ impl NvencEncoder {
 				api.nvEncEncodePicture.ok_or(EncodeError::native("NVENC table"))?(shared.session, &mut picture)
 			};
 			if let Err(error) = shared.check(status, "encode") {
-				// SAFETY: mapped above.
-				unsafe {
-					if let Some(unmap) = api.nvEncUnmapInputResource {
-						unmap(shared.session, map.mappedResource);
-					}
-				}
-				return Err(error);
+				// SAFETY: mapped above, and NVENC rejected the frame.
+				return Err(match unsafe { shared.unmap_input(map.mappedResource) } {
+					Ok(()) => error,
+					Err(unmap) => shared.lose(&EncodeError::native(format!("{error}; {unmap}"))),
+				});
 			}
 			Ok(map.mappedResource)
 		})();
 		let mapped = match submitted {
 			Ok(mapped) => mapped,
 			Err(error) => {
-				shared.busy.lock().unwrap_or_else(|e| e.into_inner())[index] = false;
+				if shared.lost.get().is_none() {
+					shared.busy.lock().unwrap_or_else(|e| e.into_inner())[index] = false;
+				}
 				self.idr_pending = true;
 				return Err(error);
 			},
@@ -794,7 +805,7 @@ impl NvencEncoder {
 			})
 			.is_err()
 		}) {
-			return Err(EncodeError::native("NVENC readback thread stopped"));
+			return Err(shared.lose(&EncodeError::native("the readback thread stopped")));
 		}
 		if self.idr_pending {
 			self.recovery.reset(self.submitted);
@@ -811,6 +822,14 @@ impl Drop for NvencEncoder {
 		self.jobs = None;
 		if let Some(thread) = self.readback.take() {
 			let _ = thread.join();
+		}
+		if self.shared.lost.get().is_some() {
+			// Fail closed, as the VA-API encoder does: NVENC may still use a
+			// frame's buffers, so keep the session, CUDA's imports, the Vulkan
+			// buffers behind them and their device until the process ends.
+			tracing::error!("Keeping NVENC encoder objects: a submitted frame's buffers were not given back");
+			crate::kept::keep((self.shared.clone(), self.vulkan.clone()));
+			return;
 		}
 		let shared = &self.shared;
 		let api = shared.api;

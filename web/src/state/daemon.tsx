@@ -37,8 +37,8 @@ interface DaemonState extends Overview {
   notices: Notice[];
   /// The last pairing resolution, for the pairing page.
   resolution: PairingResolution | null;
-  /// Bumped when the server saves the configuration.
-  configRevision: string | null;
+  /// The last time the server saved the configuration; a new object for every save.
+  configSaved: StreamEvents["config-saved"] | null;
   /// The last session added to the history.
   lastHistoryEntry: HistoryEntry | null;
   /// The last automatic update check.
@@ -78,7 +78,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
   const [events, setEvents] = useState<ServerEvent[]>([]);
   const [notices, setNotices] = useState<Notice[]>([]);
   const [resolution, setResolution] = useState<PairingResolution | null>(null);
-  const [configRevision, setConfigRevision] = useState<string | null>(null);
+  const [configSaved, setConfigSaved] = useState<StreamEvents["config-saved"] | null>(null);
   const [lastHistoryEntry, setLastHistoryEntry] = useState<HistoryEntry | null>(null);
   const [update, setUpdate] = useState<UpdateStatus | null>(null);
   const [librarySnapshot, setLibrarySnapshot] = useState<LibrarySnapshot | null>(null);
@@ -142,7 +142,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
         const outcome = outcomes[resolved.outcome];
         if (outcome) notify(outcome[0], outcome[1]);
       },
-      "config-saved": (saved) => setConfigRevision(saved.revision),
+      "config-saved": setConfigSaved,
       "server-event": (event) => {
         notify(event.level === "error" ? "error" : "warning", event.message);
         setEvents((current) => [...current.slice(-(EVENTS - 1)), event]);
@@ -181,7 +181,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
       events,
       notices,
       resolution,
-      configRevision,
+      configSaved,
       lastHistoryEntry,
       update,
       librarySnapshot,
@@ -199,7 +199,7 @@ export function DaemonProvider({ children }: { children: ReactNode }) {
       events,
       notices,
       resolution,
-      configRevision,
+      configSaved,
       lastHistoryEntry,
       update,
       librarySnapshot,

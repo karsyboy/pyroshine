@@ -17,9 +17,7 @@ use crate::session::stream::ReadableUdpSocket;
 
 /// Maximum payload of one UDP datagram (65535 minus IPv4/UDP headers).
 pub(in crate::session::stream::video) const MAX_UDP_PAYLOAD: usize = 65507;
-/// Use the common 64-segment GSO cadence for pacing even when GSO is off.
-const MAX_PACING_SEGMENTS: usize = 64;
-/// Datagrams per GSO send. A GSO send is one skb in the qdisc, and an AQM
+/// Datagrams per GSO send, and paced together without GSO. A GSO send is one skb in the qdisc, and an AQM
 /// qdisc (fq_codel, the common default) drops whole skbs: at the 47 datagrams
 /// a 64 KiB send holds at 1392-byte shards, one drop removed a quarter of a
 /// 190-shard FEC block, more than the 25% maximum parity can repair. Sixteen
@@ -110,19 +108,9 @@ async fn send_with_readiness(
 	}
 }
 
-fn gso_segments_per_send(max_gso_segments: usize, shard_size: usize) -> usize {
-	max_gso_segments
-		.min(MAX_UDP_PAYLOAD.checked_div(shard_size).unwrap_or(0))
-		.max(1)
-}
-
 /// The datagrams a GSO send may hold, so that parity repairs the loss of all of them.
 fn segments_within_one_drop(shard_size: usize) -> usize {
 	MAX_GSO_SEGMENTS_PER_SEND.min(MAX_GSO_BYTES_PER_SEND.checked_div(shard_size).unwrap_or(0))
-}
-
-fn pacing_segments_per_send(shard_size: usize) -> usize {
-	gso_segments_per_send(MAX_PACING_SEGMENTS, shard_size)
 }
 
 fn network_header_size(addr: SocketAddr) -> usize {
@@ -285,37 +273,19 @@ fn pacing_schedule(
 	}
 }
 
-/// Rebase after observed readiness waits or a chunk overrun that consumed the
-/// next slot. Ordinary healthy send cost does not extend every pacing interval.
-#[cfg_attr(not(test), allow(dead_code))]
-fn rebase_after_chunk(
-	origin: Instant,
-	duration: Duration,
-	preceding: u64,
-	chunk_wire: u64,
-	total: u64,
-	completed: Instant,
-	waited: bool,
-) -> Option<Instant> {
-	if duration.is_zero() {
-		return None;
-	}
-	let offset = scaled_duration(duration, preceding, total);
-	let next = origin + scaled_duration(duration, preceding.saturating_add(chunk_wire), total);
-	if waited || completed >= next {
-		Some(completed.checked_sub(offset).unwrap_or(completed))
-	} else {
-		None
-	}
-}
-
 /// Chunk-level transmit schedule within one frame's pacing window.
 ///
 /// Minor timer wakeup jitter while the frame deadline still has headroom is
 /// absorbed across the remaining chunks (up to [`LATE_FRAME_MAX_SPEEDUP`]) so
 /// one slipped wakeup cannot stretch every remaining chunk past the next
-/// capture slot. Actual kernel `WouldBlock` backpressure or stalls past the
-/// frame deadline rebase at 1x so overdue chunks never dump in a microburst.
+/// capture slot. After actual kernel `WouldBlock` backpressure, or a stall far
+/// past the frame deadline, the rest of the frame moves back by the stall and
+/// keeps the spacing it had, so overdue chunks never dump in a microburst. A
+/// late frame's spacing stays compressed then: the full send buffer already
+/// holds the frame to the rate of this host's link and loses nothing, so a
+/// slower rest arrives later. Measured, it saves packets only in front of a
+/// slower port with a small buffer, which loses most of them without any wait
+/// here.
 struct ChunkPacer {
 	base_duration: Duration,
 	/// Shortest time the link can carry the whole frame in; re-plans never
@@ -373,7 +343,7 @@ impl ChunkPacer {
 		// Absorb wake jitter inside the frame window and minor deadline slips
 		// without counting them as socket backpressure or resetting to 1x spacing.
 		// Actual WouldBlock stalls or multi-window stalls (>= base_duration past
-		// frame_deadline) rebase at 1x to prevent a catch-up microburst.
+		// frame_deadline) keep the spacing to prevent a catch-up microburst.
 		if !waited && completed < self.frame_deadline + self.base_duration {
 			let natural_remaining = scaled_duration(self.base_duration, remaining_wire, self.planned_wire_bytes);
 			let window_remaining = self.frame_deadline.saturating_duration_since(completed);
@@ -388,7 +358,8 @@ impl ChunkPacer {
 			return false;
 		}
 
-		// Preserve 1x inter-chunk spacing on kernel backpressure or multi-slot stalls.
+		// Keep the inter-chunk spacing on kernel backpressure or multi-slot stalls:
+		// the next chunk leaves one share after this one.
 		let segment_total = self.planned_wire_bytes.saturating_sub(self.segment_start_wire);
 		let offset = scaled_duration(
 			self.segment_duration,
@@ -637,21 +608,18 @@ impl UdpGsoSocket {
 		});
 	}
 
-	/// Datagrams [`Self::send_batch`] submits (and paces) together for a shard size.
+	fn gso_enabled(&self) -> bool {
+		!self.disable_gso && self.udp_state.max_gso_segments() > 1
+	}
+
+	/// Datagrams [`Self::send_batch`] paces together for a shard size, and submits
+	/// together with GSO. Without it, the same groups keep the same pace.
 	pub fn segments_per_send(&self, shard_size: usize) -> usize {
-		if !self.disable_gso && self.udp_state.max_gso_segments() > 1 {
-			gso_segments_per_send(
-				self.udp_state
-					.max_gso_segments()
-					.min(self.max_segments)
-					.min(segments_within_one_drop(shard_size)),
-				shard_size,
-			)
-		} else if self.max_segments < MAX_GSO_SEGMENTS_PER_SEND {
-			gso_segments_per_send(self.max_segments, shard_size)
-		} else {
-			pacing_segments_per_send(shard_size)
+		let mut segments = self.max_segments.min(segments_within_one_drop(shard_size));
+		if self.gso_enabled() {
+			segments = segments.min(self.udp_state.max_gso_segments());
 		}
+		segments.max(1)
 	}
 
 	pub async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
@@ -693,7 +661,7 @@ impl UdpGsoSocket {
 		if let Some(log) = &mut self.send_log {
 			log.frame = log.frame.wrapping_add(1);
 		}
-		let gso = !self.disable_gso && self.udp_state.max_gso_segments() > 1;
+		let gso = self.gso_enabled();
 		let segments_per_send = self.segments_per_send(shard_size);
 		stats.gso_segments_per_send = if gso { segments_per_send } else { 0 };
 		let chunk_bytes = segments_per_send.saturating_mul(shard_size).max(shard_size);
@@ -735,8 +703,8 @@ impl UdpGsoSocket {
 					.saturating_mul(header_size),
 			);
 			last_now = Instant::now();
-			// Socket backpressure or full-window stalls rebase remaining chunks at
-			// 1x; minor wakeup jitter inside the frame window is absorbed evenly
+			// Socket backpressure or full-window stalls move the remaining chunks
+			// back as they are; minor wakeup jitter inside the frame window is absorbed evenly
 			// across remaining chunks so frames stay within their capture slot.
 			let waited = send.stats.would_block_events > would_block_before;
 			if pacer.on_chunk_sent(preceding_wire_bytes, chunk_wire_bytes, last_now, waited) {
@@ -1018,28 +986,43 @@ mod tests {
 	}
 
 	#[test]
-	fn chunk_overruns_and_readiness_waits_rebase_without_catch_up() {
+	fn chunks_after_a_stall_keep_their_spacing_without_catch_up() {
 		let origin = Instant::now();
-		let duration = Duration::from_millis(30);
-		for waited in [false, true] {
-			for stall in [100, 500] {
-				let completed = origin + Duration::from_millis(stall);
-				let rebased = rebase_after_chunk(origin, duration, 100, 100, 300, completed, waited).unwrap();
-				let next = rebased + scaled_duration(duration, 200, 300);
-				assert_eq!(next.duration_since(completed), Duration::from_millis(10));
+		let window = Duration::from_millis(30);
+		// On time, and with 10 ms of the window left.
+		for scheduled in [30, 10] {
+			let share = Duration::from_millis(scheduled) / 3;
+			for waited in [false, true] {
+				for stall in [100, 500] {
+					let mut pacer =
+						ChunkPacer::new(origin, Duration::from_millis(scheduled), window, Duration::ZERO, 300);
+					let completed = origin + Duration::from_millis(stall);
+					assert!(pacer.on_chunk_sent(0, 100, completed, waited));
+					assert_close(pacer.deadline_for(100) - completed, share);
+					assert_close(pacer.deadline_for(200) - completed, share * 2);
+					// Another one, after part of the rest.
+					let completed = completed + Duration::from_millis(stall);
+					assert!(pacer.on_chunk_sent(100, 100, completed, waited));
+					assert_close(pacer.deadline_for(200) - completed, share);
+				}
 			}
 		}
+		// A wait counts even when it ends before the next chunk is due.
+		let mut pacer = ChunkPacer::new(origin, window, window, Duration::ZERO, 300);
+		let completed = origin + Duration::from_millis(4);
+		assert!(pacer.on_chunk_sent(0, 100, completed, true));
+		assert_eq!(pacer.deadline_for(100) - completed, Duration::from_millis(10));
+		// An ordinary send within its share changes nothing.
+		let mut pacer = ChunkPacer::new(origin, window, window, Duration::ZERO, 300);
+		assert!(!pacer.on_chunk_sent(0, 100, completed, false));
+		assert_eq!(pacer.deadline_for(100) - origin, Duration::from_millis(10));
+	}
+
+	/// Shares of a window are rounded down to whole nanoseconds.
+	fn assert_close(actual: Duration, expected: Duration) {
 		assert!(
-			rebase_after_chunk(
-				origin,
-				duration,
-				100,
-				100,
-				300,
-				origin + Duration::from_millis(11),
-				false
-			)
-			.is_none()
+			actual.abs_diff(expected) < Duration::from_nanos(4),
+			"{actual:?} instead of {expected:?}"
 		);
 	}
 
@@ -1129,16 +1112,14 @@ mod tests {
 				let stats = socket
 					.send_batch(&mut batch, destination, Some(test_pacing(100_000_000)))
 					.await;
-				let segments = socket.segments_per_send(1408);
 				assert_eq!(stats.outcome.submitted_datagrams, 100);
 				assert!(stats.backpressure_rebases >= 1);
-				assert_eq!(socket.chunk_starts.len(), 100usize.div_ceil(segments));
-				// The stall is in the first chunk. The two after it keep their 1x
+				assert_eq!(socket.chunk_starts.len(), 7);
+				// The stall is in the first chunk. The two after it keep their
 				// shares of the pacing window instead of catching up. Compare with
 				// the first chunk: a late wakeup of the second legitimately
 				// shortens its gap to the third.
-				assert!(segments > 10);
-				let share = stats.pacing_duration.mul_f64(segments as f64 / 100.0);
+				let share = stats.pacing_duration.mul_f64(16.0 / 100.0);
 				let earliest = Duration::from_millis(stall) + share * 2 - Duration::from_micros(1);
 				assert!(socket.chunk_starts[2].duration_since(socket.chunk_starts[0]) >= earliest);
 			}
@@ -1331,51 +1312,13 @@ mod tests {
 	}
 
 	#[test]
-	fn gso_segment_count_cap_binds() {
-		assert_eq!(gso_segments_per_send(8, 100), 8);
-	}
-
-	#[test]
-	fn gso_payload_cap_binds_at_real_moonlight_size() {
-		let shard_size = 1408;
-		let segments = gso_segments_per_send(64, shard_size);
-		assert_eq!(segments, 46);
-		assert_eq!(segments * shard_size, 64768);
-		assert!((segments + 1) * shard_size > MAX_UDP_PAYLOAD);
-	}
-
-	#[test]
-	fn gso_boundary_shard_sizes() {
-		assert_eq!(gso_segments_per_send(64, MAX_UDP_PAYLOAD), 1);
-		assert_eq!(gso_segments_per_send(64, MAX_UDP_PAYLOAD - 1), 1);
-		assert_eq!(gso_segments_per_send(64, MAX_UDP_PAYLOAD + 1), 1);
-		assert_eq!(gso_segments_per_send(64, 0), 1);
-	}
-
-	#[test]
-	fn gso_frame_boundaries_cover_six_through_eight_chunks() {
-		let segments = gso_segments_per_send(64, 1408);
-		for (shards, chunks, final_segments) in [
-			(segments * 6, 6, segments),
-			(segments * 7, 7, segments),
-			(segments * 7 + 1, 8, 1),
-			(segments * 8, 8, segments),
-			(segments * 8 - 7, 8, segments - 7),
-		] {
-			let bytes = vec![0u8; shards * 1408];
-			let actual: Vec<_> = bytes.chunks(segments * 1408).map(|c| c.len() / 1408).collect();
-			assert_eq!(actual.len(), chunks);
-			assert_eq!(*actual.last().unwrap(), final_segments);
-			assert!(actual.iter().all(|&count| count <= segments));
+	fn a_send_always_fits_in_one_datagram_of_the_kernel() {
+		for shard_size in [528usize, 1040, 1200, 1408, 1440, 2000, 8208, MAX_GSO_BYTES_PER_SEND] {
+			assert!(segments_within_one_drop(shard_size) * shard_size <= MAX_UDP_PAYLOAD);
 		}
-	}
-
-	#[test]
-	fn packet_sizes_always_respect_udp_payload_cap() {
-		for shard_size in [528usize, 1040, 1200, 1408, 1440, 2000] {
-			let segments = gso_segments_per_send(64, shard_size);
-			assert!(segments * shard_size <= MAX_UDP_PAYLOAD || segments == 1);
-		}
+		// `segments_per_send` sends these one by one.
+		assert_eq!(segments_within_one_drop(MAX_UDP_PAYLOAD), 0);
+		assert_eq!(segments_within_one_drop(0), 0);
 	}
 
 	#[test]
@@ -1583,6 +1526,33 @@ mod tests {
 		}
 	}
 
+	/// The groups a frame leaves in, each at a time of its own.
+	#[tokio::test]
+	async fn frames_leave_in_the_same_groups_without_gso() {
+		for disable_gso in [false, true] {
+			for (shards, shard_size, limit, groups) in [
+				(40, 1408, None, 3),
+				(16, 1408, None, 1),
+				(17, 1408, None, 2),
+				(40, 1408, Some(4), 10),
+				(7, 8208, None, 4),
+				(7, 8208, Some(4), 4),
+				(3, 60_000, None, 3),
+			] {
+				let (mut socket, _receiver, destination) = loopback_socket(disable_gso).await;
+				socket.limit_segments(limit);
+				let mut batch = test_batch(shards, shard_size, shards * (shard_size - 32));
+				let stats = socket.send_batch(&mut batch, destination, None).await;
+				assert_eq!(stats.outcome.submitted_datagrams, shards);
+				assert_eq!(
+					socket.chunk_starts.len(),
+					groups,
+					"{shards} datagrams of {shard_size} bytes, limit {limit:?}, GSO off: {disable_gso}"
+				);
+			}
+		}
+	}
+
 	#[tokio::test]
 	async fn gso_bypass_sends_every_shard_individually() {
 		let (mut socket, receiver, destination) = loopback_socket(true).await;
@@ -1692,7 +1662,7 @@ mod tests {
 		assert_eq!(pacer.deadline_for(200), origin + Duration::from_millis(21));
 		assert_eq!(pacer.frame_deadline, origin + duration);
 
-		// A full overrun past frame_deadline + base_duration or a readiness wait rebases at 1x.
+		// A full overrun past frame_deadline + base_duration or a readiness wait keeps the spacing.
 		let mut stalled = ChunkPacer::new(origin, duration, duration, Duration::ZERO, 300);
 		let stall_at = origin + Duration::from_millis(100);
 		assert!(stalled.on_chunk_sent(100, 100, stall_at, false));

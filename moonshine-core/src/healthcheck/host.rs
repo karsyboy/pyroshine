@@ -293,13 +293,15 @@ pub(super) fn check_inhibit(report: &mut HealthReport) {
 }
 
 pub(super) fn check_kcmp(report: &mut HealthReport) {
-	/// Explains the fallback when `kcmp(2)` is unavailable.
-	const FALLBACK: &str =
-		"  The PyroWave DMA-BUF import cache compares inode numbers instead (needs Linux 5.3 or later).";
-
 	let start = Instant::now();
 	let probe = KcmpProbe::get();
 	let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+	report_kcmp(report, probe, duration_ms);
+}
+
+fn report_kcmp(report: &mut HealthReport, probe: &KcmpProbe, duration_ms: u64) {
+	/// Explains the fallback when `kcmp(2)` is unavailable.
+	const FALLBACK: &str = "  Pyroshine compares inode numbers instead to check that the planes of a captured image belong to one buffer (needs Linux 5.3 or later).";
 
 	let error = match probe {
 		KcmpProbe::Available => {
@@ -309,7 +311,7 @@ pub(super) fn check_kcmp(report: &mut HealthReport) {
 		KcmpProbe::NoProbeFile(e) => {
 			report.add_failed(
 				"kcmp(2)",
-				format!("  Cannot open /dev/null for kcmp(2) probe: {e}"),
+				format!("  Cannot open /dev/null for kcmp(2) probe: {e}\n{FALLBACK}"),
 				duration_ms,
 			);
 			return;
@@ -334,9 +336,7 @@ pub(super) fn check_kcmp(report: &mut HealthReport) {
 		),
 		_ => report.add_failed(
 			"kcmp(2)",
-			format!(
-				"  kcmp(2) not available: {error}\n  kcmp(2) is required for PyroWave DMA-BUF import cache validation."
-			),
+			format!("  kcmp(2) not available: {error}\n{FALLBACK}"),
 			duration_ms,
 		),
 	}
@@ -534,5 +534,39 @@ pub(super) fn check_frame_limit(report: &mut HealthReport, config: &Config) {
 		);
 	} else {
 		report.add_warn("Frame limiter", format!("  {message}"), elapsed);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::healthcheck::report::CheckOutcome;
+	use std::io::Error;
+
+	/// Whatever makes `kcmp(2)` unavailable, the report names the method that
+	/// `KcmpProbe::method` then selects.
+	#[test]
+	fn an_unavailable_kcmp_names_the_method_used_instead() {
+		let unavailable = |errno| KcmpProbe::Unavailable(Error::from_raw_os_error(errno));
+		for (probe, outcome) in [
+			(unavailable(libc::ENOSYS), CheckOutcome::Warning),
+			(unavailable(libc::EPERM), CheckOutcome::Warning),
+			(unavailable(libc::EACCES), CheckOutcome::Failed),
+			(
+				KcmpProbe::NoProbeFile(Error::from_raw_os_error(libc::ENOENT)),
+				CheckOutcome::Failed,
+			),
+		] {
+			let mut report = HealthReport::empty();
+			report_kcmp(&mut report, &probe, 0);
+			let check = &report.checks[0];
+			assert_eq!(check.outcome, outcome, "{probe:?}");
+			assert!(
+				check.message.contains("compares inode numbers instead"),
+				"{}",
+				check.message
+			);
+			assert!(!check.message.contains("cache"), "{}", check.message);
+		}
 	}
 }

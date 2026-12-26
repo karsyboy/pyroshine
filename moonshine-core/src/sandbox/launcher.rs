@@ -500,18 +500,17 @@ impl ChildPipes {
 		Ok((child, parent))
 	}
 
-	fn numbers(&self) -> Vec<(RawFd, RawFd)> {
-		let mut numbers = vec![
-			(self.info.as_raw_fd(), INFO_FD),
-			(self.go.as_raw_fd(), GO_FD),
-			(self.ready.as_raw_fd(), READY_FD),
-			(self.executable.as_raw_fd(), EXE_FD),
-			(self.manager.as_raw_fd(), MANAGER_FD),
-		];
-		if let Some(read) = &self.session_select {
-			numbers.push((read.as_raw_fd(), SESSION_SELECT_FD));
-		}
-		numbers
+	fn numbers(&self) -> [Option<(RawFd, RawFd)>; 6] {
+		[
+			Some((self.info.as_raw_fd(), INFO_FD)),
+			Some((self.go.as_raw_fd(), GO_FD)),
+			Some((self.ready.as_raw_fd(), READY_FD)),
+			Some((self.executable.as_raw_fd(), EXE_FD)),
+			Some((self.manager.as_raw_fd(), MANAGER_FD)),
+			self.session_select
+				.as_ref()
+				.map(|read| (read.as_raw_fd(), SESSION_SELECT_FD)),
+		]
 	}
 }
 
@@ -782,7 +781,7 @@ async fn start_device_helper(init_pid: i32, helper: &mut Option<std::process::Ch
 
 	let mut command = std::process::Command::new("/proc/self/exe");
 	command.arg(DEVICES_ARG).arg(init_pid.to_string());
-	let fds = [(theirs.as_raw_fd(), SOCKET_FD)];
+	let fds = [Some((theirs.as_raw_fd(), SOCKET_FD))];
 	// SAFETY: only async-signal-safe calls (dup2) between fork and exec.
 	unsafe {
 		command.pre_exec(move || dup_to_fixed(&fds));

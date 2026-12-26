@@ -805,12 +805,16 @@ impl Store {
 			})
 	}
 
+	/// The sessions after the one with id `before` in the list, newest first. There are none after a
+	/// deleted one: sessions leave from the old end, or all at once.
 	fn page(&self, limit: u32, before: Option<i64>) -> rusqlite::Result<(u64, Vec<HistoryEntry>)> {
 		let total: i64 = self
 			.connection
 			.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?;
 		let mut statement = self.connection.prepare(
-			"SELECT id, record FROM sessions WHERE (?1 IS NULL OR id < ?1) ORDER BY started_at_ms DESC, id DESC LIMIT ?2",
+			"SELECT id, record FROM sessions
+			 WHERE ?1 IS NULL OR (started_at_ms, id) < (SELECT started_at_ms, id FROM sessions WHERE id = ?1)
+			 ORDER BY started_at_ms DESC, id DESC LIMIT ?2",
 		)?;
 		let entries = statement
 			.query_map(params![before, i64::from(limit)], |row| {
@@ -1398,6 +1402,45 @@ mod tests {
 		assert!(page[0].ended_at_ms.is_some());
 		use std::os::unix::fs::PermissionsExt;
 		assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+	}
+
+	/// The clock can go back between sessions, so ids do not follow the order
+	/// of the list.
+	#[test]
+	fn pages_continue_in_list_order_after_a_clock_correction() {
+		let directory = tempfile::tempdir().unwrap();
+		let config = HistoryConfig {
+			max_sessions: 10,
+			retention_days: 1,
+			..Default::default()
+		};
+		let now = SystemTime::now();
+		let start = unix_millis(now) - 10_000;
+		let store = Store::open(&directory.path().join("history.sqlite3"), &config, now).unwrap();
+		// The last two started at the same millisecond.
+		for (key, started) in [(1, 100), (2, 300), (3, 200), (4, 200)] {
+			store.write(&entry(key, start + started)).unwrap();
+		}
+		for limit in [1, 2, 3] {
+			let mut listed = Vec::new();
+			while let (_, page) = store.page(limit, listed.last().copied()).unwrap()
+				&& !page.is_empty()
+			{
+				listed.extend(page.iter().map(|entry| entry.id));
+				assert!(listed.len() <= 4, "repeated: {listed:?}");
+			}
+			assert_eq!(listed, [2, 4, 3, 1], "{limit} at a time");
+		}
+
+		// Sessions leave the history from its old end, so none are left after a
+		// deleted one.
+		let store = Store {
+			max_sessions: 2,
+			..store
+		};
+		store.retain(now).unwrap();
+		assert_eq!(store.page(10, None).unwrap().1.len(), 2);
+		assert_eq!(store.page(10, Some(3)).unwrap(), (2, Vec::new()));
 	}
 
 	/// The timeline is kept apart from the record: pages never carry it, one

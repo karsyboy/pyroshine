@@ -160,6 +160,7 @@ impl VideoStream {
 			demand: demand.clone(),
 			stop: stop.clone(),
 			pacing,
+			measured_pace_bps: context.measured_pace_bps(),
 			loss_pace: loss_pace.clone(),
 			fps: context.fps,
 			log_stats: config.log_stats,

@@ -133,7 +133,8 @@ bitrate includes headers and parity; here `PyroWaveCriticalFecPercentage` comes 
    connection. The packets go to the port it came from, which must not be below 1024. Without a
    token nothing is sent.
 3. The packets come for two seconds, through the video stream's own sender: the token, the packet's
-   number (32 bits, big-endian) and filler.
+   number (32 bits, big-endian) and filler. Unlike the stream's, a frame that starts late does not
+   go faster than `pacekbps` to catch up: the client judges that rate.
 4. The body then says how many packets there should be, how many were sent and how long it took.
 
 There is one test at a time. While a session exists the status is 400, by which Nightjar knows that
@@ -142,6 +143,9 @@ the client closes the connection, and when any session starts: the launch waits 
 
 Nightjar's **PyroWave pace calibration** sends what it found as `x-ss-video[0].pyrowavePaceMbps` in
 ANNOUNCE; see [PyroWave pacing](PYROWAVE.md#transport-pacing-and-diagnostics).
+It keeps one pace for each network, whatever the bitrate was. A pace above what the slowest
+link carries depends on that link's buffer, which larger frames overflow: calibrate again
+after raising the bitrate.
 
 ## Jumbo packets
 

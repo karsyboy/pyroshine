@@ -24,7 +24,8 @@ The page has six sections in its menu: **Home** (the stream and the host at a
 glance), **Play**, **Clients**, **Applications**, **Settings** (with
 **Updates** and **Maintenance** tabs) and **Logs** (with **Diagnostics** and
 **Session history** tabs). It follows the device's light or dark appearance;
-the button at the top chooses one.
+the button at the top chooses one. On a phone or tablet the menu is a bar at the
+bottom, and you can [add the page to the home screen](#add-it-to-a-phones-home-screen).
 
 ## Sign in
 
@@ -75,6 +76,7 @@ an SSH tunnel. This is the usual way to manage a headless host.
 | Problem | Check |
 | --- | --- |
 | Connection refused | The service runs (`systemctl status "pyroshine@$USER"`), its log shows **Web management interface available**, and the tunnel is still open. |
+| **Play** cannot connect to `127.0.0.1` | The tunnel carries the page but not the stream. See **Play from another device** under [play in the browser](#play-in-the-browser). |
 | **Open Pyroshine through its own address** | The browser used another host name. Use `127.0.0.1`, or add the name to [`allowed_hosts`](CONFIGURATION.md#management). |
 | Sign-in refused or **Too many failed attempts** | Wait for the delay shown, or reset the password with `pyroshine web setup --reset`. |
 | `pyroshine web setup` cannot reach Pyroshine | Run it as the streaming user, without sudo. Headless management uses the service runtime. |
@@ -82,9 +84,10 @@ an SSH tunnel. This is the usual way to manage a headless host.
 ## Access from another device
 
 An SSH tunnel is the safest choice: the page stays on `127.0.0.1` and SSH
-encrypts and authenticates the connection. To open the page directly over a
-VPN or trusted LAN instead, make it listen on another address. HTTPS is then
-required:
+encrypts and authenticates the connection. Everything but
+[**Play**](#play-in-the-browser) works through it. To open the page directly
+over a VPN or trusted LAN instead, make it listen on another address. HTTPS is
+then required:
 
 ```toml
 [management]
@@ -99,6 +102,19 @@ certificate, which browsers warn about until you accept it; set `certificate`
 and `private_key` to use one your devices trust. Allow TCP 47990 (and UDP
 47990 to [play in the browser](#play-in-the-browser)) only from your trusted
 network, and never forward them from the internet.
+
+### Add it to a phone's home screen
+
+Open the page on the phone or tablet as above, then:
+
+- **iPhone and iPad (Safari):** **Share → Add to Home Screen**.
+- **Android (Chrome):** menu **⋮ → Add to home screen** or **Install app**.
+
+It gets Pyroshine's icon and opens without the browser's address bar. Android
+does this only when the phone trusts the page's certificate; with the
+self-signed one the icon opens the page in the browser, where a stream can still
+use the full screen. If you added the page before an update of its icon, remove
+it from the home screen and add it again.
 
 ## Pair a client
 
@@ -218,10 +234,16 @@ installing a client: video, audio, keyboard, mouse, touch, gamepads, an
 on-screen controller and the microphone.
 
 **Browser requirements.** A recent Chrome, Edge or Firefox with WebTransport
-and WebCodecs. The page must be open as `localhost`/`127.0.0.1` (directly or
-through an SSH tunnel) or over HTTPS. The codec is one that both the browser
-decodes and this GPU encodes: HEVC or H.264. AV1 is not offered yet, because
-Chromium refuses its key frames.
+and WebCodecs. Safari on iOS 26.4 or later has them too, but is not tested.
+The page must be open as `localhost`/`127.0.0.1` on the host itself, or over
+HTTPS. The codec is one that both the browser decodes and this GPU encodes:
+HEVC or H.264. AV1 is not offered yet, because Chromium refuses its key frames.
+
+**Play from another device.** The stream needs UDP to the host, on the page's
+port. `ssh -L` forwards only TCP: through an SSH tunnel you can sign in and
+manage Pyroshine, but **Play** cannot connect. Open the page
+[directly over HTTPS](#access-from-another-device) instead, at the host's LAN
+or VPN address, and allow UDP 47990 as well as TCP 47990.
 
 **PyroWave in the browser.** Where the browser has WebGPU and this computer
 encodes PyroWave, **Stream settings** also offers **PyroWave**: the least
@@ -271,6 +293,24 @@ display on the host changes size with it.
 | Ctrl+Alt+Shift+Z | Release the mouse |
 | Ctrl+Alt+Shift+X | Toggle full screen |
 
+**On a phone or tablet.** The **⋯** button at the top of the stream opens a menu
+with everything in the stream bar, and:
+
+| Control | What it does |
+| --- | --- |
+| **Keyboard** | Opens the device's keyboard, with a row of the keys it lacks (Esc, Tab, Ctrl, Alt, arrows, F1 to F12; swipe for more). Ctrl, Alt, Shift and Win stay down for the next key. **Done** closes it. |
+| **Touch: trackpad** / **Touch: direct** | Moves the mouse like a touchpad (tap to click, two fingers to right-click or scroll), or sends touches where they are on the picture. |
+| **Controller** | Shows a gamepad on the screen, with sliders for its size and how visible it is. |
+| **Stop session** | Ends the game after a second tap. |
+
+The system's Back opens this menu, and Back again leaves the stream while the
+session keeps running. After you lock the device or use another app, the stream
+connects again when you return, as long as the session still runs. With **This
+screen**, the stream is always in landscape: turn the device for the full
+picture. Typing assumes that the PC uses a US keyboard layout; characters
+outside it, such as accents, reach only applications that accept Ctrl+Shift+U
+codes.
+
 **Sessions.** The browser is a client like Moonlight. A Nightjar or Moonlight
 client that resumes the session takes it over, and **Resume here** continues
 a session whose client left. A session that another device is streaming is not
@@ -278,7 +318,7 @@ taken over: end that stream first.
 
 **Network.** The stream uses the page's port over UDP (47990 by default) with
 WebTransport, encrypted with a certificate the page pins. The page's address
-rules apply to it too. From another device, also allow UDP 47990.
+rules apply to it too.
 `[management] browser_streaming = false` turns browser streaming off.
 
 ## Applications
@@ -378,6 +418,9 @@ Saving checks the whole file and keeps your other settings and comments.
 Invalid values are refused with the field highlighted. If the file changed
 since the page loaded it (another browser, a text editor), saving reports a
 conflict and overwrites nothing.
+
+Changes you have not saved stay on the page when it loses its connection to the PC
+for a while. If the file changed in the meantime, the page says so when it is back.
 
 Saved settings apply when Pyroshine restarts, which ends active streams:
 

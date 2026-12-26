@@ -185,6 +185,21 @@ pub(crate) fn serialization_floor(link_bps: u64, wire_bytes: u64, datagrams: u64
 	Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
 }
 
+/// The fastest a frame of `bytes` in `datagrams` may be sent on a way to the client that was
+/// measured to carry whole frames at `pace_bps`.
+///
+/// The pacer sends a late frame faster to make up for its encode time, and every frame is a
+/// little late. Beyond the measured pace, the slowest hop drops what its buffer does not
+/// hold, and a frame that arrives late is better than one that does not arrive. Only a pace
+/// measured for a much lower bitrate gives way, to what gets the frame out within `slot`:
+/// otherwise every frame would wait longer behind the one before.
+pub(crate) fn measured_pace_limit(pace_bps: u64, bytes: u64, datagrams: u64, slot: Duration) -> u64 {
+	let headers = IP_UDP_HEADER_BYTES + ETHERNET_FRAMING_BYTES;
+	let bits = u128::from(bytes.saturating_add(datagrams.saturating_mul(headers))) * 8;
+	let needed = (bits * 1_000_000_000).checked_div(slot.as_nanos()).unwrap_or(0);
+	pace_bps.max(u64::try_from(needed).unwrap_or(u64::MAX))
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

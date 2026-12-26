@@ -14,8 +14,8 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use super::transport::gso_socket::{FramePacing, UdpGsoSocket};
-use super::transport::shard_batch::ShardBuf;
+use super::transport::gso_socket::{FramePacing, SendStats, UdpGsoSocket};
+use super::transport::shard_batch::{ShardBatch, ShardBuf};
 
 /// How long the packets go.
 const RUNS_FOR: Duration = Duration::from_secs(2);
@@ -103,12 +103,6 @@ impl PathTest {
 		stopped: impl Fn() -> bool,
 		result: &mut PathTestResult,
 	) {
-		let pacing = FramePacing {
-			bitrate_bps: self.kbps * 1000,
-			frame_interval: Duration::ZERO,
-			link_bps: 0,
-			burst_bps: self.pace_kbps * 1000,
-		};
 		let frames = self.fps * RUNS_FOR.as_secs();
 		let start = Instant::now();
 		for frame in 0..frames {
@@ -120,22 +114,9 @@ impl PathTest {
 			if numbers.is_empty() {
 				continue;
 			}
-			let mut packets = ShardBuf::new(numbers.clone().count(), self.packet_size + FRAMING, 0);
-			for (index, number) in numbers.enumerate() {
-				let packet = packets.shard_mut(index);
-				packet[..TOKEN_LEN].copy_from_slice(self.token.as_bytes());
-				packet[TOKEN_LEN..TOKEN_LEN + 4].copy_from_slice(&(number as u32).to_be_bytes());
-			}
-			let mut batch = packets.into_batch();
-			let (bytes, packets) = (batch.as_bytes().len(), batch.shard_count());
-			batch.set_frame_metadata(frame as u32, bytes, packets, 0, 1);
+			let mut batch = self.frame(frame as u32, numbers);
 			let due = start + RUNS_FOR.mul_f64(frame as f64 / frames as f64);
-			batch.set_pacing_origin(due);
-			tokio::time::sleep_until(due.into()).await;
-			if let Some(stats) = socket
-				.send_batch_interruptible(&mut batch, client, Some(pacing), &stopped)
-				.await
-			{
+			if let Some(stats) = self.send_frame(socket, client, &mut batch, due, &stopped).await {
 				result.sent += stats.outcome.submitted_datagrams as u64;
 			}
 		}
@@ -143,6 +124,43 @@ impl PathTest {
 			tokio::time::sleep_until((start + RUNS_FOR).into()).await;
 		}
 		result.took = start.elapsed();
+	}
+
+	fn frame(&self, frame: u32, numbers: std::ops::Range<u64>) -> ShardBatch {
+		let mut packets = ShardBuf::new(numbers.clone().count(), self.packet_size + FRAMING, 0);
+		for (index, number) in numbers.enumerate() {
+			let packet = packets.shard_mut(index);
+			packet[..TOKEN_LEN].copy_from_slice(self.token.as_bytes());
+			packet[TOKEN_LEN..TOKEN_LEN + 4].copy_from_slice(&(number as u32).to_be_bytes());
+		}
+		let mut batch = packets.into_batch();
+		let (bytes, packets) = (batch.as_bytes().len(), batch.shard_count());
+		batch.set_frame_metadata(frame, bytes, packets, 0, 1);
+		batch
+	}
+
+	/// Send a frame when it is `due`, or at once if that is over, always at the requested rate.
+	async fn send_frame(
+		&self,
+		socket: &mut UdpGsoSocket,
+		client: SocketAddr,
+		batch: &mut ShardBatch,
+		due: Instant,
+		stopped: impl Fn() -> bool,
+	) -> Option<SendStats> {
+		let pace_bps = self.pace_kbps * 1000;
+		let pacing = FramePacing {
+			bitrate_bps: self.kbps * 1000,
+			frame_interval: Duration::ZERO,
+			// Never faster, neither at the start nor to make up for a delay.
+			link_bps: pace_bps,
+			burst_bps: pace_bps,
+		};
+		// Paced from its actual start: the batch gets no origin.
+		tokio::time::sleep_until(due.into()).await;
+		socket
+			.send_batch_interruptible(batch, client, Some(pacing), stopped)
+			.await
 	}
 }
 
@@ -242,6 +260,33 @@ mod tests {
 		assert_eq!(seen.len() as u64, result.expected);
 		assert!(result.took >= RUNS_FOR);
 		assert!(other.try_recv(&mut buffer).is_err(), "sent to someone else");
+	}
+
+	/// The client judges the rate it asked for. A frame that starts late must not go faster,
+	/// as one of a stream would, or the network fails at a rate that was not tested.
+	#[tokio::test]
+	async fn a_frame_that_starts_late_keeps_the_requested_rate() {
+		let (TestSocket(mut socket), host) = socket().await;
+		// 136 packets take 1506 bytes each with their headers. At an equal rate the frame gets the
+		// time of all these bytes, too.
+		for (pace, window) in [(1_000_000, 1_638_528), (100_000, 16_385_280)] {
+			let test = test(&format!(
+				"kbps=100000&packetsize=1392&token={TOKEN}&handshake=1&pacekbps={pace}"
+			))
+			.unwrap();
+			for late in [0, 2, 40] {
+				let mut frame = test.frame(0, 0..136);
+				let due = Instant::now() - Duration::from_millis(late);
+				let stats = test.send_frame(&mut socket, host, &mut frame, due, || false).await;
+				let stats = stats.unwrap();
+				assert_eq!(
+					stats.scheduled_pacing_duration,
+					Duration::from_nanos(window),
+					"{pace} kb/s, {late} ms late"
+				);
+				assert_eq!(stats.outcome.submitted_datagrams, 136);
+			}
+		}
 	}
 
 	#[tokio::test]

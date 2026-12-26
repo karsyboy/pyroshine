@@ -15,7 +15,7 @@ import { useAuth } from "../state/auth";
 
 function Frame({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <Box sx={{ minHeight: "100vh", display: "grid", placeItems: "center", bgcolor: "background.default", p: 2 }}>
+    <Box sx={{ minHeight: "100dvh", display: "grid", placeItems: "center", bgcolor: "background.default", p: 2, pt: "max(16px, env(safe-area-inset-top))", pb: "max(16px, env(safe-area-inset-bottom))" }}>
       <Card sx={{ width: "100%", maxWidth: 480 }}>
         <CardContent sx={{ p: { xs: 3, sm: 4 } }}>
           <Stack sx={{ gap: 2.5 }}>

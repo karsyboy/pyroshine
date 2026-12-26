@@ -33,6 +33,8 @@ const GNET_QUEUE_DROPS_OFFSET: usize = 8;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::session::stream::video) struct RootQdisc {
 	pub kind: String,
+	/// `major:minor` as one number; zero for the qdisc the kernel chose itself.
+	pub handle: u32,
 	/// Kernel counter; 32 bits, so callers diff it with `wrapping_sub`.
 	pub drops: u32,
 }
@@ -95,6 +97,7 @@ fn parse_messages(mut buf: &[u8], ifindex: u32, root: &mut Option<RootQdisc>) ->
 fn parse_qdisc(payload: &[u8], ifindex: u32) -> Option<RootQdisc> {
 	let tcmsg = payload.get(..TCMSG_BYTES)?;
 	let index = i32::from_ne_bytes(tcmsg[4..8].try_into().unwrap());
+	let handle = u32::from_ne_bytes(tcmsg[8..12].try_into().unwrap());
 	let parent = u32::from_ne_bytes(tcmsg[12..16].try_into().unwrap());
 	if u32::try_from(index).ok()? != ifindex || parent != TC_H_ROOT {
 		return None;
@@ -118,6 +121,7 @@ fn parse_qdisc(payload: &[u8], ifindex: u32) -> Option<RootQdisc> {
 	}
 	Some(RootQdisc {
 		kind,
+		handle,
 		drops: queue_drops.or(legacy_drops)?,
 	})
 }
@@ -236,9 +240,12 @@ mod tests {
 		out
 	}
 
+	const HANDLE: u32 = 0x8001_0000;
+
 	fn qdisc_message(ifindex: i32, parent: u32, kind: &str, stats2_drops: Option<u32>, legacy_drops: u32) -> Vec<u8> {
 		let mut payload = vec![0u8; TCMSG_BYTES];
 		payload[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+		payload[8..12].copy_from_slice(&HANDLE.to_ne_bytes());
 		payload[12..16].copy_from_slice(&parent.to_ne_bytes());
 		payload.extend(attr(TCA_KIND, format!("{kind}\0").as_bytes()));
 		let mut legacy = vec![0u8; 36];
@@ -275,6 +282,7 @@ mod tests {
 			root,
 			Some(RootQdisc {
 				kind: "mq".into(),
+				handle: HANDLE,
 				drops: 311_573
 			})
 		);
