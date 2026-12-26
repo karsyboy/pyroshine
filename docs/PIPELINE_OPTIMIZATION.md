@@ -290,7 +290,13 @@ DMA-BUF and
 transient imports immediately, keeping source buffer hold time unchanged. A GPU
 that stops without reporting device loss stops the stream like device loss
 instead of hanging the encode thread, and the converter refuses further work
-because its submission is still pending. VA-API and NVENC continue to wait for
+because its submission is still pending. Everything that submission uses is then
+kept until the process ends rather than freed: the source and layer imports, the
+converter, the encoder whose input it writes, the self-check's source, and with
+them their Vulkan device, since destroying a device waits for its queues. The
+next session opens a device of its own. Once something was kept, Pyroshine ends without
+the drivers' exit handlers (`kept::exit_process`): NVENC's wait without end for a session
+that is still open. VA-API and NVENC continue to wait for
 conversion completion before submitting. Pixelforge's readback thread recycles
 caller-returned `Vec<u8>` packet buffers through a bounded `PacketBufferPool`
 (`Encoder::packet_buffer_pool`) to avoid per-frame `mmap`/page-fault overhead
@@ -509,7 +515,10 @@ the foreign queue family where the driver has the extension, else from
 encoder's work on it completed: a VA submission that failed after the driver
 may have accepted it is synced first, and if completion cannot be established
 the stream ends and the VA objects are left to the driver rather than
-destroyed. A driver-flagged corrupt VA coded buffer fails the frame, which
+destroyed. The same holds for an NVENC frame whose bitstream could not be
+locked or unlocked, or whose input could not be unmapped: the slot stays
+taken, every later call fails at once with the cause, and the session, its
+buffers and their device are kept until the process ends. A driver-flagged corrupt VA coded buffer fails the frame, which
 forces an IDR. An NVENC color change stays pending until NVENC accepts the
 reconfiguration, so no frame converted for a new color description is encoded
 under the previous one.
@@ -661,6 +670,9 @@ device with `VK_DRIVER_FILES`), plus a decoded stream from a real client:
 MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core converter_matches_reference -- --ignored --nocapture
 MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core encode_decode_matches_reference -- --ignored --nocapture
 MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core static_recovery_decodes -- --ignored --nocapture
+# A GPU that stops during a conversion; the layer reports anything freed too early.
+VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation MOONSHINE_TEST_GPU=1 \
+  cargo test -p moonshine-core stalled_ -- --ignored --nocapture --test-threads=1
 MOONSHINE_TEST_GPU=1 cargo test --release -p moonshine-core converter_timing -- --ignored --nocapture
 ```
 

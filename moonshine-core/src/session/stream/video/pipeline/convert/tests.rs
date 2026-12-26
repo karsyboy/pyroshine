@@ -3236,6 +3236,11 @@ mod gpu {
 					.unwrap();
 				let future = encoder.encode_after(target, &[done]).unwrap();
 				converter.finish_convert().unwrap();
+				assert!(converter.transient_views.is_empty());
+				assert!(
+					converter.transient_views.capacity() > 0,
+					"the next frame reuses the list of views"
+				);
 				stream.extend(block_on(future).unwrap().data);
 			}
 			// Static scene: two recovery keyframes in a row, no new conversion.

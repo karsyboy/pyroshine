@@ -782,7 +782,7 @@ impl Drop for VaapiEncoder {
 			// Fail closed: never destroy surfaces, buffers or the context the
 			// driver may still use, nor terminate their display.
 			tracing::error!("Keeping VA-API encoder objects: a submitted frame's completion is unknown");
-			std::mem::forget(self.shared.clone());
+			crate::kept::keep(self.shared.clone());
 			return;
 		}
 		let display = &self.shared.display;

@@ -56,6 +56,8 @@ use self::layout::color_space_code;
 pub(crate) use self::layout::{ChromaSiting, ColorSpace, ConvertFormat, Layout, conversion_extent, format_label};
 use self::output::BufferWriter;
 use self::pipeline::{ConvertPipeline, PushConstants, SampledView, dispatchable, workgroups};
+#[cfg(test)]
+pub(super) use self::self_check::self_check_sources_destroyed;
 pub(crate) use self::self_check::{SelfCheckFailure, self_check};
 pub(crate) use self::stats::ConvertWindow;
 use super::dmabuf::DmaBufImport;
@@ -288,9 +290,12 @@ pub(crate) struct InputConverter {
 	timeline: vk::Semaphore,
 	/// Value the last submission signals (0 before the first one).
 	timeline_value: u64,
-	/// A wait ran out [`GPU_WAIT_TIMEOUT`]: the command buffer is still pending,
-	/// so every later submission fails without touching it.
-	stalled: bool,
+	/// Work submitted by this converter may never finish, normally because a
+	/// wait ran out [`GPU_WAIT_TIMEOUT`]: the command buffer is still pending, so
+	/// every later submission fails without touching it. Whoever owns something
+	/// the work uses (sources, layers, targets) must keep it instead of freeing
+	/// it.
+	pub(super) stalled: bool,
 	/// Null when the queue family has no timestamps.
 	query_pool: vk::QueryPool,
 	timestamp_period_ns: f64,
@@ -634,7 +639,7 @@ impl InputConverter {
 		if self.stalled {
 			return;
 		}
-		for view in std::mem::take(&mut self.transient_views) {
+		while let Some(view) = self.transient_views.pop() {
 			self.destroy_layer_view(view);
 		}
 	}
@@ -1064,10 +1069,12 @@ impl ConversionQueue {
 impl Drop for InputConverter {
 	fn drop(&mut self) {
 		// A stalled submission may still use every object below, and idling
-		// its queue would never return: leave them to the (ending) device
-		// rather than hang teardown.
+		// its queue would never return: keep them, and with them the device,
+		// whose destruction waits for its queues, rather than hang teardown.
+		// This costs their memory until the process ends, once per GPU hang.
 		if self.stalled {
-			tracing::warn!("Leaving a stalled color converter's GPU objects to the device");
+			tracing::warn!("Keeping a stalled color converter's GPU objects and device");
+			crate::kept::keep(self.context.clone());
 			return;
 		}
 		let device = self.context.device();
