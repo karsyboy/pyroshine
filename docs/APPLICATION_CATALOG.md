@@ -49,8 +49,10 @@ scanned. Watches are re-armed after every scan, which follows replaced,
 unmounted and newly created directories; a queue overflow marks every source
 changed. Every `[library].poll_interval_secs`, a stat-only fingerprint of each
 source's metadata is compared, covering what inotify cannot report. Units that
-failed to parse are retried after 2, 5, 15, 30 and 60 s. `RescanLibrary` scans
-everything at once.
+failed to parse are retried after 2, 5, 15, 30 and 60 s. A source with stale
+entries is scanned when their seven days are over, since a missing drive reports
+no change. Without `[library].auto_refresh`, only a start and `RescanLibrary`
+drop them. `RescanLibrary` scans everything at once.
 
 ## Identity
 

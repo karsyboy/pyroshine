@@ -19,6 +19,7 @@
 //!   compared, which catches anything inotify missed;
 //! - a unit that failed to parse (a launcher rewriting a file) is retried
 //!   with backoff ([`RETRY_BACKOFF`]);
+//! - a source with retained entries (below) is scanned when they expire;
 //! - `RescanLibrary` scans every source immediately.
 //!
 //! A unit that cannot be read keeps the entries of its last successful scan
@@ -695,7 +696,7 @@ impl Worker {
 			let next = self
 				.sources
 				.iter()
-				.filter_map(|source| source.due(now, &self.timing))
+				.filter_map(|source| self.due(source, now))
 				.chain(poll_at)
 				.min();
 			let timeout = next.map_or(Duration::from_secs(3600), |next| next.saturating_duration_since(now));
@@ -782,12 +783,33 @@ impl Worker {
 		}
 	}
 
+	/// When `source` should be scanned next, if it should: also when retained
+	/// entries expire, since a missing drive reports no further change. Asked
+	/// again after every wait, which the periodic check bounds, so a corrected
+	/// clock or a suspended host does not delay it for long.
+	fn due(&self, source: &Source, now: Instant) -> Option<Instant> {
+		let due = source.due(now, &self.timing);
+		if !self.options.auto_refresh {
+			return due;
+		}
+		let expiry = source
+			.units
+			.iter()
+			.filter_map(|unit| unit.stale_since)
+			.min()
+			.map(|since| {
+				let at = since.saturating_add(STALE_RETENTION.as_millis() as u64);
+				now + Duration::from_millis(at.saturating_sub(unix_millis()))
+			});
+		due.into_iter().chain(expiry).min()
+	}
+
 	fn scan_due(&mut self, now: Instant) {
 		let due: Vec<usize> = self
 			.sources
 			.iter()
 			.enumerate()
-			.filter(|(_, source)| source.due(now, &self.timing).is_some_and(|due| due <= now))
+			.filter(|(_, source)| self.due(source, now).is_some_and(|due| due <= now))
 			.map(|(index, _)| index)
 			.collect();
 		if due.is_empty() && self.last_refresh_ms.is_some() {
@@ -834,8 +856,8 @@ impl Worker {
 			match previous {
 				Some(previous) if !previous.entries.is_empty() => {
 					let since = previous.stale_since.unwrap_or(now_ms);
-					if now_ms.saturating_sub(since) > retention {
-						tracing::info!(unit = previous.key, "Dropping entries unavailable for over a week");
+					if now_ms.saturating_sub(since) >= retention {
+						tracing::info!(unit = previous.key, "Dropping entries unavailable for a week");
 						UnitState {
 							key: previous.key.clone(),
 							entries: Vec::new(),

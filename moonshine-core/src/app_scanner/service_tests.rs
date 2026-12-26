@@ -265,6 +265,86 @@ async fn temporarily_inaccessible_storage_keeps_the_last_known_games() {
 	assert_eq!(library.catalog().find(half_life).unwrap().state, EntryState::Available);
 }
 
+/// Games on a drive that stays away are dropped after seven days, although
+/// nothing changes on disk any more, and are back when the drive is.
+#[test]
+fn games_of_a_missing_drive_expire_without_another_change() {
+	let directory = tempfile::tempdir().unwrap();
+	let root = directory.path().join("Steam");
+	let drive = directory.path().join("drive");
+	let unmounted = directory.path().join("drive-unmounted");
+	steam_root(&root, &[&root, &drive]);
+	install(&root, 620, "Portal 2");
+	install(&drive, 70, "Half-Life");
+	let mut worker = worker(directory.path(), vec![steam(&root)], LibraryConfig::default());
+	std::fs::rename(&drive, &unmounted).unwrap();
+	worker.poll();
+	worker.scan_due(Instant::now());
+	let missing_since = |worker: &mut Worker, age: Duration| {
+		let since = unix_millis() - age.as_millis() as u64;
+		let units = &mut worker.sources[0].units;
+		let unit = units.iter_mut().find(|unit| unit.stale_since.is_some()).unwrap();
+		unit.stale_since = Some(since);
+	};
+	let hour = Duration::from_secs(3600);
+
+	missing_since(&mut worker, STALE_RETENTION - hour);
+	let scans = worker.sources[0].status.scans;
+	let now = Instant::now();
+	worker.poll();
+	worker.scan_due(now);
+	assert_eq!(
+		worker.sources[0].status.scans, scans,
+		"an unchanged drive is not scanned"
+	);
+	assert_eq!(published(&worker), ["Half-Life", "Portal 2", "Steam"]);
+	let wait = worker.due(&worker.sources[0], now).unwrap() - now;
+	assert!(wait <= hour && wait > hour - Duration::from_secs(60), "{wait:?}");
+
+	missing_since(&mut worker, STALE_RETENTION);
+	worker.scan_due(Instant::now());
+	assert_eq!(published(&worker), ["Portal 2", "Steam"]);
+	assert_eq!(worker.sources[0].status.scans, scans + 1);
+	assert_eq!(
+		worker.due(&worker.sources[0], Instant::now()),
+		None,
+		"nothing is left to expire"
+	);
+
+	std::fs::rename(&unmounted, &drive).unwrap();
+	worker.poll();
+	worker.scan_due(Instant::now());
+	assert_eq!(published(&worker), ["Half-Life", "Portal 2", "Steam"]);
+	assert_eq!(worker.due(&worker.sources[0], Instant::now()), None);
+}
+
+/// Without automatic refresh the list changes only at startup and on request.
+#[test]
+fn games_of_a_missing_drive_wait_for_a_rescan_without_auto_refresh() {
+	let directory = tempfile::tempdir().unwrap();
+	let root = directory.path().join("Steam");
+	let drive = directory.path().join("drive");
+	steam_root(&root, &[&root, &drive]);
+	install(&drive, 70, "Half-Life");
+	let options = LibraryConfig {
+		auto_refresh: false,
+		..LibraryConfig::default()
+	};
+	let mut worker = worker(directory.path(), vec![steam(&root)], options);
+	std::fs::rename(&drive, directory.path().join("drive-unmounted")).unwrap();
+	worker.sources[0].forced = true;
+	worker.scan_due(Instant::now());
+	for unit in &mut worker.sources[0].units {
+		unit.stale_since = unit.stale_since.map(|_| 1);
+	}
+	assert_eq!(worker.due(&worker.sources[0], Instant::now()), None);
+	worker.scan_due(Instant::now());
+	assert_eq!(published(&worker), ["Half-Life", "Steam"]);
+	worker.sources[0].forced = true;
+	worker.scan_due(Instant::now());
+	assert_eq!(published(&worker), ["Steam"]);
+}
+
 /// A half-written library list fails the scan; the catalog stays as it was,
 /// and the next write (or retry) brings the change in.
 #[tokio::test]
