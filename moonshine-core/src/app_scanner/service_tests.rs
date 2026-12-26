@@ -47,13 +47,34 @@ fn steam(root: &Path) -> ApplicationScannerConfig {
 
 /// Titles offered to clients, sorted.
 fn offered(library: &Library) -> Vec<String> {
-	let mut titles: Vec<String> = library
-		.catalog()
-		.offered()
-		.map(|entry| entry.application.title.clone())
-		.collect();
+	titles(&library.catalog())
+}
+
+fn titles(catalog: &CatalogSnapshot) -> Vec<String> {
+	let mut titles: Vec<String> = catalog.offered().map(|entry| entry.application.title.clone()).collect();
 	titles.sort();
 	titles
+}
+
+/// A worker after its first scan, driven by the test instead of its thread.
+fn worker(directory: &Path, scanners: Vec<ApplicationScannerConfig>, options: LibraryConfig) -> Worker {
+	let (publish, _) = watch::channel(Arc::new(initial_view(&manual(), &scanners, &options)));
+	let input = LibraryInput {
+		manual: manual(),
+		scanners,
+		overrides: Vec::new(),
+		options,
+		paths: paths(directory),
+	};
+	let (_, requests) = crossbeam_channel::unbounded();
+	let wake = Arc::new(Wake::new().unwrap());
+	let mut worker = Worker::new(input, publish, requests, wake, Arc::default(), fast());
+	worker.scan_due(Instant::now());
+	worker
+}
+
+fn published(worker: &Worker) -> Vec<String> {
+	titles(&worker.publish.borrow().catalog)
 }
 
 async fn until(library: &Library, what: &str, condition: impl Fn(&LibraryView) -> bool) -> Arc<LibraryView> {
@@ -401,6 +422,96 @@ async fn visibility_choices_apply_immediately_and_persist() {
 	assert_eq!(offered(&restarted), vec!["Portal 2", "Steam"]);
 	restarted.set_hidden("steam:400", false).await.unwrap();
 	assert_eq!(id_of(&restarted, "Portal"), id);
+}
+
+/// A visibility choice that cannot be saved is refused as a whole, also by the
+/// next refresh, and the same request works once the disk has room again.
+#[test]
+fn a_choice_that_cannot_be_saved_changes_nothing_and_can_be_retried() {
+	let directory = tempfile::tempdir().unwrap();
+	let root = directory.path().join("Steam");
+	steam_root(&root, &[&root]);
+	install(&root, 620, "Portal 2");
+	install(&root, 400, "Portal");
+	let path = paths(directory.path()).identity.unwrap();
+	let mut worker = worker(directory.path(), vec![steam(&root)], LibraryConfig::default());
+	let portal = HiddenApplication {
+		key: "steam:400".into(),
+		id: legacy_id("Portal"),
+		title: "Portal".into(),
+	};
+
+	for from_a_backup in [false, true] {
+		let request = |worker: &mut Worker| match from_a_backup {
+			false => worker.set_hidden("steam:400", true),
+			true => worker.restore_hidden(vec![portal.clone()]),
+		};
+		for (operation, errno, refresh) in [
+			("write", libc::ENOSPC, false),
+			("write", libc::ENOSPC, true),
+			("file_sync", libc::EIO, true),
+			("rename", libc::EIO, false),
+		] {
+			let before = std::fs::read(&path).unwrap();
+			crate::durable::fail_next(operation, errno);
+			assert!(
+				matches!(request(&mut worker), Err(LibraryError::Failed(_))),
+				"{operation}"
+			);
+			assert_eq!(published(&worker), ["Portal", "Portal 2", "Steam"], "{operation}");
+			if refresh {
+				worker.rebuild();
+				assert_eq!(published(&worker), ["Portal", "Portal 2", "Steam"], "{operation}");
+			}
+			assert_eq!(std::fs::read(&path).unwrap(), before, "{operation}");
+
+			assert_eq!(request(&mut worker), Ok(()), "{operation}");
+			assert_eq!(published(&worker), ["Portal 2", "Steam"], "{operation}");
+			assert!(IdentityStore::load(path.clone()).is_hidden("steam:400"), "{operation}");
+			worker.set_hidden("steam:400", false).unwrap();
+		}
+
+		// Only syncing the directory failed: the new file is in place, so the
+		// choice holds, in the catalog as after a restart.
+		crate::durable::fail_next("dir_sync", libc::EIO);
+		assert_eq!(request(&mut worker), Ok(()));
+		assert_eq!(published(&worker), ["Portal 2", "Steam"]);
+		assert!(IdentityStore::load(path.clone()).is_hidden("steam:400"));
+		assert_eq!(worker.notice, None, "saved again, with success");
+		worker.set_hidden("steam:400", false).unwrap();
+	}
+}
+
+/// Choices in a file that this version does not write would be lost at the
+/// next start, so they are refused.
+#[test]
+fn choices_are_refused_when_a_newer_version_wrote_the_file() {
+	let directory = tempfile::tempdir().unwrap();
+	let root = directory.path().join("Steam");
+	steam_root(&root, &[&root]);
+	install(&root, 620, "Portal 2");
+	install(&root, 400, "Portal");
+	let path = paths(directory.path()).identity.unwrap();
+	let text = "version = 99\n\n[[entry]]\nkey = \"steam:400\"\nid = 7\ntitle = \"Portal\"\nhidden = true\n";
+	std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+	std::fs::write(&path, text).unwrap();
+	let mut worker = worker(directory.path(), vec![steam(&root)], LibraryConfig::default());
+
+	for _ in 0..2 {
+		for refused in [
+			worker.set_hidden("steam:400", false),
+			worker.set_hidden("steam:620", true),
+			worker.restore_hidden(Vec::new()),
+		] {
+			assert!(matches!(refused, Err(LibraryError::Failed(_))), "{refused:?}");
+		}
+		worker.rebuild();
+		assert_eq!(published(&worker), ["Portal 2", "Steam"]);
+	}
+	// What the file already says needs no write.
+	assert_eq!(worker.set_hidden("steam:400", true), Ok(()));
+	assert_eq!(worker.restore_hidden(worker.identity.hidden()), Ok(()));
+	assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
 }
 
 /// Unrelated activity next to watched metadata does not scan; a burst of

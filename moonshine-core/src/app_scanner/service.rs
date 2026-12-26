@@ -942,9 +942,8 @@ impl Worker {
 	}
 
 	fn restore_hidden(&mut self, applications: Vec<HiddenApplication>) -> Result<(), LibraryError> {
-		self.identity.restore_hidden(applications, unix_millis());
 		self.identity
-			.save()
+			.commit(|identity| identity.restore_hidden(applications, unix_millis()))
 			.map_err(|error| LibraryError::Failed(format!("The choices could not be saved: {error}")))?;
 		self.rebuild();
 		Ok(())
@@ -968,11 +967,14 @@ impl Worker {
 				entry.application.title
 			)));
 		}
-		if self.identity.set_hidden(key, hidden) {
+		let changed = self
+			.identity
+			.commit(|identity| {
+				identity.set_hidden(key, hidden);
+			})
+			.map_err(|error| LibraryError::Failed(format!("The choice could not be saved: {error}")))?;
+		if changed {
 			tracing::info!(key, hidden, "Application visibility changed");
-			self.identity
-				.save()
-				.map_err(|error| LibraryError::Failed(format!("The choice could not be saved: {error}")))?;
 			self.rebuild();
 		}
 		Ok(())

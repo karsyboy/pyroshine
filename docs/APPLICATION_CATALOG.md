@@ -64,7 +64,9 @@ SHA-256-derived ID instead. The assignment is recorded in `library.toml`, so
 renames, reinstalls, reordering and restarts keep it. An ID of a removed game is
 not reused for another title; at most 10,000 records are kept, removed visible
 entries first. A file written by a newer version is used but never rewritten; a
-corrupt one is moved aside.
+corrupt one is moved aside. Hiding or showing an application, or restoring those
+choices from a backup, takes effect only once it is saved: with a full disk or a
+newer version's file the request fails and the list stays as it was.
 
 Steam non-Steam shortcuts come from `userdata/*/config/shortcuts.vdf`. Their
 identity is `steam:<64-bit rungameid>`: the saved 32-bit shortcut app ID shifted

@@ -93,6 +93,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **A device can be kept from ending another device's session.** Any paired device could quit, replace or take over the session of another one, or end it by unpairing itself. Turn off **Use other devices' sessions** for a device to prevent that.
 - **Programs that play 24-bit sound are no longer almost silent** (Game Mode). Sound in the packed 24-bit format was 256 times too quiet. It is now as loud as the same sound in any other format.
 - **No more silence after a program shrinks its sound buffer** (Game Mode). A program that made its buffer smaller before its sound had started could stay silent for good, because Pyroshine went on waiting for more sound than the new buffer holds.
+- **Hiding a game works after a failed attempt.** When the choice could not be saved, for example because the disk was full, trying again reported success but the game stayed in the list. A choice that cannot be saved is now refused as a whole, also when a newer Pyroshine wrote the file, and the next attempt works.
 
 ## [v0.26.0] - 2026-12-22
 
