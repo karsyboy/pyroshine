@@ -92,6 +92,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **The mouse pointer changes its image when it should.** A game or launcher that changed its pointer, for example to a hand or a text cursor, could keep showing the previous one in the stream until it hid the pointer once. XWayland waits to be told that the previous image was shown, and Pyroshine never told it.
 - **A device can be kept from ending another device's session.** Any paired device could quit, replace or take over the session of another one, or end it by unpairing itself. Turn off **Use other devices' sessions** for a device to prevent that.
 - **A graphics card that stops during a stream no longer leaves the session stuck** (H.264, HEVC and AV1). When it does not finish a picture within five seconds, the stream now ends and says why, and a new one can start as soon as the driver works again. Before, Pyroshine could wait without end, and freed memory that the graphics card was still using.
+- **NVENC streams stop with a clear message when the driver does not give a picture's memory back** (NVIDIA GPUs that encode through NVENC). Pyroshine carried on and could use that memory again while the encoder still read it.
 
 ## [v0.26.0] - 2026-12-22
 

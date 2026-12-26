@@ -514,7 +514,10 @@ the foreign queue family where the driver has the extension, else from
 encoder's work on it completed: a VA submission that failed after the driver
 may have accepted it is synced first, and if completion cannot be established
 the stream ends and the VA objects are left to the driver rather than
-destroyed. A driver-flagged corrupt VA coded buffer fails the frame, which
+destroyed. The same holds for an NVENC frame whose bitstream could not be
+locked or unlocked, or whose input could not be unmapped: the slot stays
+taken, every later call fails at once with the cause, and the session, its
+buffers and their device are kept until the process ends. A driver-flagged corrupt VA coded buffer fails the frame, which
 forces an IDR. An NVENC color change stays pending until NVENC accepts the
 reconfiguration, so no frame converted for a new color description is encoded
 under the previous one.
