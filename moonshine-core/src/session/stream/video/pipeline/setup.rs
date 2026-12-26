@@ -232,7 +232,7 @@ impl VideoPipelineInner {
 			.map_err(|e| format!("Failed to query encoder capabilities: {e}"))?;
 		encode_caps::check_frame(&caps, codec, ctx.width, ctx.height)?;
 		let requested_bitrate = ctx.bitrate as u64;
-		let rate_mode = encode_caps::RateMode::select(codec == Codec::AV1, crate::gpu::amd_video_engine(&context));
+		let rate_mode = encode_caps::RateMode::select(codec == Codec::AV1, encode_caps::Av1Fault::of(&context));
 		let target_bitrate = encode_caps::target_bitrate(&caps, codec, rate_mode, requested_bitrate)?;
 		if rate_mode == encode_caps::RateMode::Variable {
 			tracing::info!("Encoding {codec:?} at a variable bitrate: a constant one can hang this GPU's video engine");

@@ -1,6 +1,6 @@
 //! Which video profiles this GPU really encodes, and with the right colors.
 
-use crate::session::stream::video::encode_caps::{self, RateMode};
+use crate::session::stream::video::encode_caps::{self, Av1Fault, RateMode};
 use crate::session::stream::video::pyrowave::{PyroWaveEncoder, SOURCE_PATCHES, SOURCE_REVISION, SOURCE_URL};
 use crate::session::stream::video::{
 	BitDepth, ChromaFormat, ConversionQueueMode, EncoderBackend, EncoderPreference, VideoCodec, convert,
@@ -280,7 +280,7 @@ fn vulkan_probe_config(
 		VideoCodec::Av1 => (Codec::AV1, EncodeConfig::av1(128, 128)),
 		VideoCodec::PyroWave => return Err("PyroWave is not a Vulkan Video codec".into()),
 	};
-	let mode = RateMode::select(codec == Codec::AV1, crate::gpu::amd_video_engine(ctx));
+	let mode = RateMode::select(codec == Codec::AV1, Av1Fault::of(ctx));
 	let config = base
 		.with_chroma_format(match chroma {
 			ChromaFormat::Yuv420 => pixelforge::ChromaFormat::Yuv420,

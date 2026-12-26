@@ -647,7 +647,7 @@ mod gpu {
 
 	use super::super::gpu::find_memory_type;
 	use super::*;
-	use crate::session::stream::video::pipeline::encode_caps::{RateMode, check_frame};
+	use crate::session::stream::video::pipeline::encode_caps::{Av1Fault, RateMode, check_frame};
 	use pixelforge::EncoderCapabilities;
 
 	pub(super) fn require() {
@@ -2302,9 +2302,9 @@ mod gpu {
 	/// The rate control a stream uses on the test GPU: a constant bitrate would
 	/// hang some with AV1, in a test as in a stream.
 	fn stream_rate_mode(codec: Codec) -> RateMode {
-		static ENGINE: std::sync::OnceLock<Option<(u32, u32, u32)>> = std::sync::OnceLock::new();
-		let engine = *ENGINE.get_or_init(|| crate::gpu::amd_video_engine(&context()));
-		RateMode::select(codec == Codec::AV1, engine)
+		static FAULT: std::sync::OnceLock<Option<Av1Fault>> = std::sync::OnceLock::new();
+		let fault = *FAULT.get_or_init(|| Av1Fault::of(&context()));
+		RateMode::select(codec == Codec::AV1, fault)
 	}
 
 	const STREAM_BITRATE: u32 = 100_000_000;

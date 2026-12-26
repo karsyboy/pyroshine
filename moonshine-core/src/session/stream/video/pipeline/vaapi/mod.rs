@@ -21,8 +21,8 @@
 //! Frames: an IDR (AV1 key frame) on start and on request, otherwise P
 //! frames (low-delay B frames where the driver needs them; AV1 inter frames)
 //! predicting from the previous frame, constant bitrate (variable where that
-//! hangs, see [`RateMode`]) with a one-frame buffer, no frame skipping, no filler. Reference invalidation re-anchors
-//! with an IDR.
+//! hangs, see [`Av1Fault`]) with a one-frame buffer, no frame skipping, no
+//! filler. Reference invalidation re-anchors with an IDR.
 
 mod av1;
 mod bits;
@@ -43,7 +43,7 @@ use sys::*;
 
 use super::backend::{EncodeError, NativeFormat, PROBE_EXTENT, PacketFuture};
 use super::convert::{ConvertFormat, Target};
-use super::encode_caps::{RateMode, vaapi_av1_fault};
+use super::encode_caps::{Av1Fault, RateMode};
 use crate::session::stream::video::{BitDepth, ChromaFormat, VideoCodec};
 
 mod buffers;
@@ -216,10 +216,8 @@ impl VaapiEncoder {
 			            which hands VA-API surfaces between the two drivers"
 				.into());
 		}
-		if profile.kind == Kind::Av1
-			&& let Some(fault) = vaapi_av1_fault(crate::gpu::amd_video_engine(vulkan))
-		{
-			return Err(fault.into());
+		if profile.kind == Kind::Av1 && Av1Fault::of(vulkan) == Some(Av1Fault::VaapiSession) {
+			return Err("AV1 through VA-API can reset this GPU's video engine; Vulkan Video encodes it".into());
 		}
 		let node = crate::gpu::render_node(vulkan)
 			.ok_or("the capture GPU's Vulkan driver reports no DRM render node for VA-API")?;
@@ -260,7 +258,7 @@ impl VaapiEncoder {
 		entrypoint: VAEntrypoint,
 	) -> Result<Self, String> {
 		let capabilities = Capabilities::query(&display, profile, entrypoint)?;
-		let rate_mode = RateMode::select(profile.kind == Kind::Av1, crate::gpu::amd_video_engine(vulkan));
+		let rate_mode = RateMode::select(profile.kind == Kind::Av1, Av1Fault::of(vulkan));
 		let packed_headers = capabilities.packed_headers(profile, rate_mode)?;
 		let setup = Setup {
 			width: format.width,

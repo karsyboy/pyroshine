@@ -10,13 +10,50 @@
 //! the queried limits and reports a precise error instead.
 //!
 //! Conventional streams use constant-bitrate rate control, except where it
-//! hangs the encoder ([`RateMode`]). A profile without the stream's rate
+//! hangs the encoder ([`Av1Fault`]). A profile without the stream's rate
 //! control is not usable (ANV's Gen12 encoder offers only disabled rate
 //! control), and the encoder's target never exceeds the profile's maximum
 //! bitrate (NVIDIA: 120 Mbps for H.264 and HEVC on an RTX 3080).
 
 use ash::vk::VideoEncodeRateControlModeFlagsKHR;
-use pixelforge::{Codec, EncoderCapabilities, RateControl};
+use pixelforge::{Codec, EncoderCapabilities, RateControl, VideoContext};
+
+/// How AV1 hangs the video engine of some AMD integrated GPUs. The kernel then
+/// resets the engine (`ring vcn_unified_0 timeout`), which ends the stream.
+/// Both are reports by other projects, through VA-API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Av1Fault {
+	/// A constant bitrate hangs it. Large frames, a small rate buffer, such as
+	/// a stream's one frame, and a still picture bring it on. A variable
+	/// bitrate with twice the target as its peak does not.
+	ConstantBitrate,
+	/// VA-API hangs it. Mesa gives an encoder the session buffer of an earlier
+	/// encoder of the same process without clearing it, and the firmware
+	/// follows what it finds there: AV1 after H.264 and HEVC, the startup
+	/// probe's own order, makes Mesa abort the process. Vulkan Video, whose
+	/// session memory is Pyroshine's own, encodes AV1 there.
+	VaapiSession,
+}
+
+impl Av1Fault {
+	/// The fault of the GPU's video engine, if it is known to have one.
+	pub(crate) fn of(context: &VideoContext) -> Option<Self> {
+		crate::gpu::amd_video_engine(context).and_then(Self::of_engine)
+	}
+
+	/// Every affected engine, by the version the kernel reports. This list is
+	/// the only place that names them.
+	fn of_engine(version: (u32, u32, u32)) -> Option<Self> {
+		match version {
+			// Phoenix and Hawk Point: Radeon 780M and its siblings.
+			(4, 0, 2) => Some(Self::ConstantBitrate),
+			// Strix Point (no report, the same family) and Strix Halo: Radeon
+			// 8050S and 8060S.
+			(4, 0, 5 | 6) => Some(Self::VaapiSession),
+			_ => None,
+		}
+	}
+}
 
 /// The rate control of a conventional stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,20 +64,12 @@ pub(crate) enum RateMode {
 }
 
 impl RateMode {
-	/// The rate control to encode with. `amd` is the video engine of an AMD
-	/// GPU ([`crate::gpu::amd_video_engine`]).
-	///
-	/// At a constant bitrate, AV1 hangs AMD's integrated VCN 4 (seen on the
-	/// Radeon 780M, 4.0.2, through VA-API): the kernel resets the video engine
-	/// (`ring vcn_unified_0 timeout`), which ends the stream. Large frames, a
-	/// small rate buffer, such as a stream's one frame, and a still picture
-	/// bring it on. A variable bitrate with twice the target as its peak does
-	/// not hang. 4.0.5 and 4.0.6 are the same family. Discrete VCN 4 (4.0.0)
-	/// and VCN 5 encode AV1 at a constant bitrate without trouble.
-	pub(crate) fn select(av1: bool, amd: Option<(u32, u32, u32)>) -> Self {
-		match amd {
-			Some((4, 0, 2 | 5 | 6)) if av1 => Self::Variable,
-			_ => Self::Constant,
+	/// The rate control to encode with on a GPU with `fault`.
+	pub(crate) fn select(av1: bool, fault: Option<Av1Fault>) -> Self {
+		if av1 && fault == Some(Av1Fault::ConstantBitrate) {
+			Self::Variable
+		} else {
+			Self::Constant
 		}
 	}
 
@@ -80,19 +109,6 @@ impl RateMode {
 			Self::Variable => "variable-bitrate",
 		}
 	}
-}
-
-/// Why VA-API must not encode AV1 on an AMD GPU, if so.
-///
-/// Mesa gives an encoder the session buffer of an earlier encoder of the same
-/// process without clearing it, and the firmware of Strix Halo (4.0.6: Radeon
-/// 8050S, 8060S) follows what it finds there. AV1 after H.264 and HEVC, the
-/// startup probe's own order, resets the video engine and makes Mesa abort the
-/// process. 4.0.5 (Strix Point) has no report either way. Vulkan Video, whose
-/// session memory is Pyroshine's own, encodes AV1 there.
-pub(crate) fn vaapi_av1_fault(amd: Option<(u32, u32, u32)>) -> Option<&'static str> {
-	matches!(amd, Some((4, 0, 5 | 6)))
-		.then_some("AV1 through VA-API can reset this GPU's video engine; Vulkan Video encodes it")
 }
 
 /// Whether a frame is within the coded extents this profile supports.
@@ -191,19 +207,27 @@ mod tests {
 	}
 
 	#[test]
-	fn av1_avoids_a_constant_bitrate_only_where_it_hangs_the_video_engine() {
-		for revision in [2, 5, 6] {
-			let engine = Some((4, 0, revision));
-			assert_eq!(RateMode::select(true, engine), RateMode::Variable, "{engine:?}");
-			assert_eq!(RateMode::select(false, engine), RateMode::Constant, "{engine:?}");
+	fn only_the_affected_video_engines_have_an_av1_fault() {
+		for (version, fault) in [
+			((4, 0, 2), Some(Av1Fault::ConstantBitrate)),
+			((4, 0, 5), Some(Av1Fault::VaapiSession)),
+			((4, 0, 6), Some(Av1Fault::VaapiSession)),
+			// Discrete RDNA 3 and RDNA 4.
+			((4, 0, 0), None),
+			((4, 0, 4), None),
+			((5, 0, 0), None),
+		] {
+			assert_eq!(Av1Fault::of_engine(version), fault, "{version:?}");
 		}
-		// Discrete RDNA 3, RDNA 4, and another vendor or an unknown engine.
-		for engine in [Some((4, 0, 0)), Some((4, 0, 4)), Some((5, 0, 0)), None] {
-			assert_eq!(RateMode::select(true, engine), RateMode::Constant, "{engine:?}");
-			assert_eq!(vaapi_av1_fault(engine), None, "{engine:?}");
-		}
-		assert_eq!(vaapi_av1_fault(Some((4, 0, 2))), None);
-		assert!(vaapi_av1_fault(Some((4, 0, 6))).is_some());
+	}
+
+	#[test]
+	fn only_av1_that_a_constant_bitrate_hangs_gets_a_variable_one() {
+		let hangs = Some(Av1Fault::ConstantBitrate);
+		assert_eq!(RateMode::select(true, hangs), RateMode::Variable);
+		assert_eq!(RateMode::select(false, hangs), RateMode::Constant);
+		assert_eq!(RateMode::select(true, Some(Av1Fault::VaapiSession)), RateMode::Constant);
+		assert_eq!(RateMode::select(true, None), RateMode::Constant);
 	}
 
 	#[test]
