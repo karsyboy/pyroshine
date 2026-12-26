@@ -99,7 +99,7 @@ export function useLibraryConfig(): LibraryConfig {
   const startedAt = daemon.server?.started_at_ms;
   useEffect(() => {
     if (daemon.connected) void load();
-  }, [daemon.connected, startedAt, daemon.configRevision, load]);
+  }, [daemon.connected, startedAt, daemon.configSaved, load]);
 
   const fields = loaded?.schema.fields ?? [];
   const applicationsField = fields.find((field) => field.path === "application" && field.kind.type === "applications");

@@ -411,6 +411,9 @@ Invalid values are refused with the field highlighted. If the file changed
 since the page loaded it (another browser, a text editor), saving reports a
 conflict and overwrites nothing.
 
+Changes you have not saved stay on the page when it loses its connection to the PC
+for a while. If the file changed in the meantime, the page says so when it is back.
+
 Saved settings apply when Pyroshine restarts, which ends active streams:
 
 1. Select **Restart now** in the notice after saving, or **Restart Pyroshine**
