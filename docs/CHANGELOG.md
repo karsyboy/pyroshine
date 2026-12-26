@@ -115,6 +115,10 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **A session that ends is no longer shown as running** in a session history that was open meanwhile, also when the page lost its connection for a while. Until now it stayed so until you refreshed the page.
 - **Changing the release channel during an update check** no longer offers a prerelease to somebody who just chose stable releases, or the other way round.
 
+### Security
+
+- **Updated libraries with published security notices.** The libraries that check TLS certificates, read JSON, web addresses and databases, help with encryption and run Pyroshine's network tasks are now at fixed versions. No way to use these problems against Pyroshine is known.
+
 ## [v0.26.0] - 2026-12-22
 
 ### Removed
