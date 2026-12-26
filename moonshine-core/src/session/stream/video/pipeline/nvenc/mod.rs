@@ -828,7 +828,7 @@ impl Drop for NvencEncoder {
 			// frame's buffers, so keep the session, CUDA's imports, the Vulkan
 			// buffers behind them and their device until the process ends.
 			tracing::error!("Keeping NVENC encoder objects: a submitted frame's buffers were not given back");
-			std::mem::forget((self.shared.clone(), self.vulkan.clone()));
+			crate::kept::keep((self.shared.clone(), self.vulkan.clone()));
 			return;
 		}
 		let shared = &self.shared;

@@ -236,12 +236,30 @@ fn read(consumed: &AtomicBool) -> bool {
 
 /// The conversion never finishes: the imported frame, its overlay and the
 /// encoder's input stay alive, the compositor keeps its buffer reserved, the
-/// stream ends with the cause, and the next session streams on a new device.
+/// stream ends with the cause, the next session streams on a new device, and the
+/// process still ends: this runs in one of its own.
 /// `MOONSHINE_TEST_GPU=1 cargo test -p moonshine-core stalled_conversion_keeps -- --ignored --nocapture`,
 /// with `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` for Vulkan's own check.
 #[test]
 #[ignore = "needs a Vulkan Video GPU: MOONSHINE_TEST_GPU=1"]
 fn a_stalled_conversion_keeps_what_the_gpu_still_uses_on_gpu() {
+	const CHILD: &str = "MOONSHINE_TEST_STALL_CHILD";
+	if std::env::var_os(CHILD).is_none() {
+		let name =
+			"session::stream::video::pipeline::stall_tests::a_stalled_conversion_keeps_what_the_gpu_still_uses_on_gpu";
+		let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+			.args(["--ignored", "--exact", name, "--nocapture"])
+			.env(CHILD, "1")
+			.spawn()
+			.unwrap();
+		let status = until(Duration::from_secs(90), || child.try_wait().unwrap());
+		if status.is_none() {
+			child.kill().unwrap();
+			child.wait().unwrap();
+		}
+		assert!(status.expect("the process ends").success());
+		return;
+	}
 	let runtime = tokio::runtime::Runtime::new().unwrap();
 	let _runtime = runtime.enter();
 	let mut streamed = 0;
@@ -299,6 +317,7 @@ fn a_stalled_conversion_keeps_what_the_gpu_still_uses_on_gpu() {
 		assert_eq!((ended.freed, ended.cause.is_none()), (2, true));
 	}
 	assert!(streamed > 0, "no HEVC encoder on this GPU");
+	crate::kept::exit_process(0);
 }
 
 /// The same for the converter's self-check, whose source image is its own.

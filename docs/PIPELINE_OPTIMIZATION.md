@@ -294,7 +294,9 @@ because its submission is still pending. Everything that submission uses is then
 kept until the process ends rather than freed: the source and layer imports, the
 converter, the encoder whose input it writes, the self-check's source, and with
 them their Vulkan device, since destroying a device waits for its queues. The
-next session opens a device of its own. VA-API and NVENC continue to wait for
+next session opens a device of its own. Once something was kept, Pyroshine ends without
+the drivers' exit handlers (`kept::exit_process`): NVENC's wait without end for a session
+that is still open. VA-API and NVENC continue to wait for
 conversion completion before submitting. Pixelforge's readback thread recycles
 caller-returned `Vec<u8>` packet buffers through a bounded `PacketBufferPool`
 (`Encoder::packet_buffer_pool`) to avoid per-frame `mmap`/page-fault overhead

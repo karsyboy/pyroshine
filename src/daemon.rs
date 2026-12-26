@@ -102,7 +102,7 @@ pub async fn run(config_path: PathBuf, health_check: bool) -> Result<(), Startup
 	if reason == ShutdownReason::Restart {
 		restart_in_place(invocation, session_is_idle);
 	}
-	std::process::exit(shutdown::exit_code(reason, session_is_idle));
+	moonshine_core::kept::exit_process(shutdown::exit_code(reason, session_is_idle));
 }
 
 /// Replace this process with a new start. Returns only if that is not possible.
@@ -125,5 +125,5 @@ pub async fn health_check(config_path: PathBuf) -> Result<(), StartupError> {
 	let settings = Config::load_or_create(&config_path)?;
 	let report = tokio::task::spawn_blocking(move || healthcheck::run_healthcheck(Some(&settings))).await?;
 	healthcheck::print_health_report(&report);
-	std::process::exit(if report.all_fatal_passed { 0 } else { 1 });
+	moonshine_core::kept::exit_process(if report.all_fatal_passed { 0 } else { 1 });
 }

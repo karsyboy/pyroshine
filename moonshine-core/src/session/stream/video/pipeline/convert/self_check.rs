@@ -97,7 +97,7 @@ fn self_check_inner(context: &VideoContext, mode: ConversionQueueMode, format: C
 	let checked = check_conversion(&mut converter, &source, frame, extent);
 	if converter.stalled {
 		// The GPU may still use it (see `InputConverter::stalled`).
-		std::mem::forget(source);
+		crate::kept::keep(source);
 	}
 	checked
 }

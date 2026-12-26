@@ -319,7 +319,7 @@ impl<'a> ConventionalEpoch<'a> {
 					// The pending conversion writes this encoder's input, and a
 					// chained encode waits for it: the encoder cannot be freed,
 					// and its own teardown would wait for the stopped GPU.
-					std::mem::forget(self.encoder);
+					crate::kept::keep(self.encoder);
 				}
 				Err(error)
 			},
@@ -1128,7 +1128,7 @@ impl<'a> ConventionalEpoch<'a> {
 		};
 		if self.converter.stalled {
 			// Each import holds the Vulkan context, so the device stays, too.
-			std::mem::forget(input);
+			crate::kept::keep(input);
 		}
 		self.drop_capture(frame, &failure)?;
 		Ok(())

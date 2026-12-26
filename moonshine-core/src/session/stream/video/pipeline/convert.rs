@@ -1074,7 +1074,7 @@ impl Drop for InputConverter {
 		// This costs their memory until the process ends, once per GPU hang.
 		if self.stalled {
 			tracing::warn!("Keeping a stalled color converter's GPU objects and device");
-			std::mem::forget(self.context.clone());
+			crate::kept::keep(self.context.clone());
 			return;
 		}
 		let device = self.context.device();
