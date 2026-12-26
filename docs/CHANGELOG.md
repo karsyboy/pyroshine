@@ -96,6 +96,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **A device can be kept from ending another device's session.** Any paired device could quit, replace or take over the session of another one, or end it by unpairing itself. Turn off **Use other devices' sessions** for a device to prevent that.
 - **Play in the browser follows the error correction mode.** With `fec_mode = "off"` a browser stream still carried repair packets, and with `auto` their share was taken off the picture's bitrate twice. Now `off` sends none, and `auto` uses its starting percentage for the whole stream, because a browser does not report losses. The default (`fixed`, 20 %) is unchanged.
 - **Sound no longer stops when the network is too slow for the picture** (Play in the browser). While a picture waited for the network, up to half a second, sound, the microphone and the browser's requests waited too. They now go on, and a stream that ends meanwhile ends at once.
+- **The dashboard and history show what a browser stream really sent.** Every picture counted as one sent packet, also when it was dropped on the way. Now the packets, their size with error correction, dropped packets and the time spent waiting for the network are counted, as for other clients.
 
 ## [v0.26.0] - 2026-12-22
 

@@ -877,18 +877,24 @@ impl VideoSender {
 	fn send(
 		&mut self,
 		connection: &impl MediaConnection,
-		frame: EncodedFrame,
+		mut frame: EncodedFrame,
 		webtransport: &WebTransport,
 	) -> Result<(), ConnectionLost> {
-		if self.skip_until_key_frame && !frame.key_frame {
-			return Ok(());
-		}
 		let max_datagram = connection.max_datagram_size().ok_or(ConnectionLost)?;
 		if max_datagram <= VIDEO_HEADER {
 			return Err(ConnectionLost);
 		}
+		if let Some(report) = &mut frame.report
+			&& let Some((data, parity)) = self.fec.shards(frame.data.len(), max_datagram - VIDEO_HEADER)
+		{
+			report.planned(data, parity, self.fec.percent as u8);
+		}
+		if self.skip_until_key_frame && !frame.key_frame {
+			return Ok(());
+		}
 		let flags = u8::from(frame.key_frame) | (u8::from(frame.recovery) << 1);
 		let timestamp = webtransport.micros(frame.captured_at);
+		let started = Instant::now();
 		let Some(datagrams) = self.fec.datagrams(
 			&frame.data,
 			frame.frame_number,
@@ -900,6 +906,9 @@ impl VideoSender {
 			self.lose_frame();
 			return Ok(());
 		};
+		if let Some(report) = &mut frame.report {
+			report.packetized(started);
+		}
 		let now = tokio::time::Instant::now();
 		self.waiting = Some(WaitingFrame {
 			bytes: datagrams.iter().map(|datagram| datagram.0.len()).sum(),
@@ -935,7 +944,12 @@ impl VideoSender {
 		}
 
 		for datagram in waiting.datagrams {
-			match connection.send_datagram(datagram.0) {
+			let bytes = datagram.0.len();
+			let sent = connection.send_datagram(datagram.0);
+			if let Some(report) = &mut waiting.frame.report {
+				report.attempted(sent.is_ok().then_some(bytes));
+			}
+			match sent {
 				Ok(()) => {},
 				// The path's datagram size shrank since the shards were cut: the next frame fits.
 				Err(SendDatagramError::TooLarge) => {
@@ -997,6 +1011,20 @@ impl Fec {
 		data
 	}
 
+	/// The data and parity shards that a frame of `length` bytes takes, with at most `max_shard`
+	/// bytes each. `None` when the frame is too large.
+	fn shards(&self, length: usize, max_shard: usize) -> Option<(usize, usize)> {
+		let shards = length.div_ceil(max_shard).max(1);
+		let blocks = shards.div_ceil(self.max_block_data());
+		if blocks > usize::from(u8::MAX) || shards > usize::from(u16::MAX) || u32::try_from(length).is_err() {
+			return None;
+		}
+		let parity = (0..blocks)
+			.map(|block| self.parity(block_data(shards, blocks, block)))
+			.sum();
+		Some((shards, parity))
+	}
+
 	/// The datagrams of a frame, with at most `max_shard` bytes of shard each. `None` when the
 	/// frame is too large.
 	fn datagrams(
@@ -1008,23 +1036,14 @@ impl Fec {
 		max_shard: usize,
 	) -> Option<Vec<Datagram>> {
 		let length = frame.len();
-		let shards = length.div_ceil(max_shard).max(1);
+		let (shards, parity_shards) = self.shards(length, max_shard)?;
 		// Even shards: the padding is less than one byte per shard.
 		let shard_size = length.div_ceil(shards).max(1);
 		let blocks = shards.div_ceil(self.max_block_data());
-		if blocks > usize::from(u8::MAX) || shards > usize::from(u16::MAX) || u32::try_from(length).is_err() {
-			return None;
-		}
-
-		// Spread the shards evenly over the blocks.
-		let block_data = |block| shards / blocks + usize::from(block < shards % blocks);
-		let total = (0..blocks)
-			.map(|block| block_data(block) + self.parity(block_data(block)))
-			.sum();
-		let mut datagrams: Vec<Datagram> = Vec::with_capacity(total);
+		let mut datagrams: Vec<Datagram> = Vec::with_capacity(shards + parity_shards);
 		let mut first = 0;
 		for block in 0..blocks {
-			let data = block_data(block);
+			let data = block_data(shards, blocks, block);
 			let parity = self.parity(data);
 			let block_start = datagrams.len();
 			for index in 0..data + parity {
@@ -1063,6 +1082,11 @@ impl Fec {
 		}
 		Some(datagrams)
 	}
+}
+
+/// The data shards of one block, when `shards` are spread evenly over `blocks`.
+fn block_data(shards: usize, blocks: usize, block: usize) -> usize {
+	shards / blocks + usize::from(block < shards % blocks)
 }
 
 /// A video datagram: its header and one shard. The Reed-Solomon code sees only the shard, so a
@@ -1160,6 +1184,8 @@ mod tests {
 
 	use super::*;
 	use crate::management::HostCapabilities;
+	use crate::session::browser::FrameReport;
+	use crate::session::stream::video::FrameStats;
 	use crate::session::stream::video::transport::NetworkCredit;
 
 	fn webtransport() -> WebTransport {
@@ -1438,6 +1464,8 @@ mod tests {
 		sent: Mutex<Vec<(tokio::time::Instant, Vec<u8>)>>,
 		incoming: tokio::sync::Mutex<mpsc::Receiver<Bytes>>,
 		closed: tokio::sync::Notify,
+		/// How many more datagrams fit the path.
+		accepted: AtomicUsize,
 	}
 
 	impl FakeConnection {
@@ -1471,6 +1499,9 @@ mod tests {
 		}
 
 		fn send_datagram(&self, datagram: Vec<u8>) -> Result<(), SendDatagramError> {
+			let left = self.accepted.load(Ordering::Relaxed);
+			let left = left.checked_sub(1).ok_or(SendDatagramError::TooLarge)?;
+			self.accepted.store(left, Ordering::Relaxed);
 			let mut sent = self.sent.lock().unwrap();
 			sent.push((tokio::time::Instant::now(), datagram));
 			Ok(())
@@ -1502,6 +1533,8 @@ mod tests {
 		task: tokio::task::JoinHandle<Option<String>>,
 		/// The encoder credits that frames hold.
 		credits: Arc<AtomicUsize>,
+		publish: tokio::sync::broadcast::Sender<FrameStats>,
+		stats: tokio::sync::broadcast::Receiver<FrameStats>,
 		_directory: tempfile::TempDir,
 	}
 
@@ -1519,6 +1552,7 @@ mod tests {
 				sent: Mutex::new(Vec::new()),
 				incoming: incoming.into(),
 				closed: tokio::sync::Notify::new(),
+				accepted: AtomicUsize::new(usize::MAX),
 			});
 			let (endpoint, mut link) = BrowserEndpoint::new();
 			let commands = endpoint.take_commands().unwrap();
@@ -1553,7 +1587,10 @@ mod tests {
 					.await
 				}
 			});
+			let (publish, stats) = tokio::sync::broadcast::channel(16);
 			Self {
+				publish,
+				stats,
 				connection,
 				endpoint,
 				control,
@@ -1573,12 +1610,19 @@ mod tests {
 
 		async fn send_frame(&self, number: u32, key_frame: bool) {
 			self.credits.fetch_add(1, Ordering::Relaxed);
+			let stats = FrameStats {
+				frame_number: number,
+				encoded_bytes: 40_000,
+				is_key_frame: key_frame,
+				..Default::default()
+			};
 			let frame = EncodedFrame {
 				data: vec![number as u8; 40_000],
 				key_frame,
 				recovery: false,
 				frame_number: number,
 				captured_at: Instant::now(),
+				report: Some(FrameReport::new(stats, self.publish.clone(), Instant::now())),
 				_credit: Some(NetworkCredit::new(self.credits.clone())),
 			};
 			self.endpoint.send_video(frame).await.unwrap();
@@ -1707,6 +1751,87 @@ mod tests {
 			assert!(started.elapsed() <= Duration::from_millis(1), "{:?}", started.elapsed());
 			assert_eq!(stream.credits.load(Ordering::Relaxed), 0);
 		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn each_frame_counts_once_with_the_packets_that_quic_took() {
+		use crate::management::findings::StreamTarget;
+		use crate::management::telemetry::StatsWindow;
+
+		let mut stream = Stream::start();
+		// 40,000 bytes in 35 data and 7 parity packets.
+		const PACKETS: usize = 42;
+		stream.send_frame(1, true).await;
+		wait(1).await;
+		// Waits too long.
+		stream.fill_queue(true);
+		stream.send_frame(2, false).await;
+		wait(100).await;
+		assert_eq!(stream.stats.len(), 1, "a waiting frame is not done");
+		wait(450).await;
+		// Skipped, because it needs the one before.
+		stream.fill_queue(false);
+		stream.send_frame(3, false).await;
+		wait(1).await;
+		// The path takes a part of it.
+		stream.connection.accepted.store(10, Ordering::Relaxed);
+		stream.send_frame(4, true).await;
+		wait(1).await;
+		stream.connection.accepted.store(usize::MAX, Ordering::Relaxed);
+		stream.send_frame(5, true).await;
+		wait(1).await;
+		// Still waits when the browser leaves.
+		stream.fill_queue(true);
+		stream.send_frame(6, false).await;
+		wait(1).await;
+		stream.connection.closed.notify_one();
+		stream.task.await.unwrap();
+
+		let mut window = StatsWindow::new(Instant::now());
+		let mut seen = Vec::new();
+		while let Ok(stats) = stream.stats.try_recv() {
+			window.record(&stats);
+			assert_eq!(
+				(stats.data_shards, stats.parity_shards, stats.fec_percentage),
+				(35, 7, 20)
+			);
+			assert_eq!(stats.encoded_bytes, 40_000);
+			seen.push((
+				stats.frame_number,
+				stats.attempted_packet_count,
+				stats.packet_count,
+				stats.failed_packet_count,
+				stats.discarded_packet_count,
+			));
+		}
+		assert_eq!(
+			seen,
+			[
+				(1, PACKETS, PACKETS, 0, 0),
+				(2, 0, 0, 0, PACKETS),
+				(3, 0, 0, 0, PACKETS),
+				(4, 11, 10, 1, PACKETS - 11),
+				(5, PACKETS, PACKETS, 0, 0),
+				(6, 0, 0, 0, PACKETS),
+			]
+		);
+		assert_eq!(stream.credits.load(Ordering::Relaxed), 0);
+
+		let sent = stream.connection.sent(DATAGRAM_VIDEO);
+		let bytes: usize = sent.iter().map(|(_, datagram)| datagram.len()).sum();
+		let target = StreamTarget {
+			fps: 60,
+			bitrate_bps: 20_000_000,
+		};
+		let end = Instant::now() + Duration::from_secs(1);
+		let total = window.finish(end, 1, &target, None, Default::default());
+		assert_eq!(total.packets, sent.len() as u64);
+		assert_eq!((total.failed_packets, total.discarded_packets), (1, 157));
+		let wire_bytes = total.wire_bitrate_bps * total.window_ms as f64 / 8000.0;
+		assert!(
+			(wire_bytes / bytes as f64 - 1.0).abs() < 0.01,
+			"{wire_bytes} of {bytes}"
+		);
 	}
 
 	/// The browser reports no losses, so automatic parity is a fixed share for it. Its bitrate is

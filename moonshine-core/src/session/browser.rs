@@ -23,10 +23,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::session::stream::video::transport::NetworkCredit;
-use crate::session::stream::video::{NegotiatedVideoFormat, VideoCodec, VideoStreamContext};
+use crate::session::stream::video::{FrameStats, NegotiatedVideoFormat, VideoCodec, VideoStreamContext};
 
 /// An encoded video frame for the browser, which does its own framing.
 pub struct EncodedFrame {
@@ -43,6 +43,73 @@ pub struct EncodedFrame {
 	/// The encoder's in-flight credit: capture admission waits while frames queue for the
 	/// browser, so a slow connection drops captures instead of queueing them.
 	pub(crate) _credit: Option<NetworkCredit>,
+	/// Published when the frame is dropped, sent or not.
+	pub(crate) report: Option<FrameReport>,
+}
+
+/// The statistics of a frame on its way to the browser. They are published once, when this is
+/// dropped with its frame: they say what the browser's sender noted by then, or that nothing
+/// was sent when the frame never got there.
+pub(crate) struct FrameReport {
+	stats: FrameStats,
+	publish: broadcast::Sender<FrameStats>,
+	captured_at: Instant,
+	handed_over: Instant,
+	packetized: Option<Instant>,
+}
+
+impl FrameReport {
+	pub(crate) fn new(stats: FrameStats, publish: broadcast::Sender<FrameStats>, captured_at: Instant) -> Self {
+		Self {
+			stats,
+			publish,
+			captured_at,
+			handed_over: Instant::now(),
+			packetized: None,
+		}
+	}
+
+	/// The packets that the frame takes. Those not sent count as discarded.
+	pub(crate) fn planned(&mut self, data: usize, parity: usize, parity_percent: u8) {
+		self.stats.data_shards = data;
+		self.stats.parity_shards = parity;
+		self.stats.fec_percentage = parity_percent;
+		self.stats.requested_fec_percentage = parity_percent;
+		self.stats.discarded_packet_count = data + parity;
+	}
+
+	/// The packets are made; from here the frame waits for the network.
+	pub(crate) fn packetized(&mut self, started: Instant) {
+		let now = Instant::now();
+		self.stats.enqueue = started.saturating_duration_since(self.handed_over);
+		self.stats.packetize = now.saturating_duration_since(started);
+		self.packetized = Some(now);
+	}
+
+	/// QUIC took a packet of `bytes` (`Some`), or refused it.
+	pub(crate) fn attempted(&mut self, bytes: Option<usize>) {
+		self.stats.attempted_packet_count += 1;
+		self.stats.discarded_packet_count = self.stats.discarded_packet_count.saturating_sub(1);
+		match bytes {
+			Some(bytes) => {
+				self.stats.packet_count += 1;
+				self.stats.wire_bytes += bytes;
+			},
+			None => self.stats.failed_packet_count += 1,
+		}
+	}
+}
+
+impl Drop for FrameReport {
+	fn drop(&mut self) {
+		let now = Instant::now();
+		match self.packetized {
+			Some(packetized) => self.stats.send = now.saturating_duration_since(packetized),
+			None => self.stats.enqueue = now.saturating_duration_since(self.handed_over),
+		}
+		self.stats.total = now.saturating_duration_since(self.captured_at);
+		let _ = self.publish.send(std::mem::take(&mut self.stats));
+	}
 }
 
 impl std::fmt::Debug for EncodedFrame {

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
-use crate::session::browser::EncodedFrame;
+use crate::session::browser::{EncodedFrame, FrameReport};
 use crate::session::capture::frame::CaptureOrigin;
 use crate::session::stream::video::FrameStats;
 use crate::session::stream::video::diagnostics::PipelineWindow;
@@ -225,25 +225,99 @@ impl PacketConsumer {
 			frame_number,
 			captured_at: source.created_at,
 			_credit: Some(source.credit),
+			report: Some(FrameReport::new(stats, self.outputs.stats.clone(), source.created_at)),
 		};
-		let handed_over = Instant::now();
 		if !self.outputs.send(VideoPacketMessage::Encoded(frame)).await {
 			return Err(SENDER_GONE.into());
 		}
-		// The encode thread applies a staged rate on its first frame's completion.
+		// The encode thread applies a staged rate on its first frame's completion. That does not
+		// wait for the network; the frame's report says later what was sent.
 		let _ = self.completions.try_send(PyroWaveCompletion {
 			epoch: source.epoch,
 			frame_number,
 			rate_generation: source.rate_generation,
 			send: Duration::ZERO,
 		});
-		let _ = self.outputs.stats.send(FrameStats {
-			total: handed_over.saturating_duration_since(source.created_at),
-			wire_bytes: stats.encoded_bytes,
-			packet_count: 1,
-			attempted_packet_count: 1,
-			..stats
-		});
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::session::keys::ActiveKeys;
+	use crate::session::stream::video::{VideoStreamConfig, VideoStreamContext};
+
+	/// A staged rate applies as soon as its first frame is handed over; the frame's statistics
+	/// follow once, when it is sent or dropped.
+	#[tokio::test]
+	async fn a_browser_frame_completes_its_rate_at_once_and_is_counted_when_it_is_done() {
+		let (_keys, keys_rx) = tokio::sync::watch::channel(ActiveKeys::for_test([0; 16], 0));
+		let (messages_tx, messages_rx) = mpsc::channel(2);
+		let (packet_tx, mut packet_rx) = mpsc::channel(2);
+		let (stats_tx, mut stats_rx) = tokio::sync::broadcast::channel(4);
+		let (completion_tx, completions) = std::sync::mpsc::sync_channel(4);
+		let credits = Arc::new(FrameCredits::new(2));
+		let consumer = tokio::spawn(run_pyrowave_packet_consumer(
+			messages_rx,
+			ConsumerOutputs {
+				packets: packet_tx,
+				stats: stats_tx,
+				telemetry: Default::default(),
+				context: VideoStreamContext::default(),
+				config: VideoStreamConfig::default(),
+				handover: Default::default(),
+				jumbo: Default::default(),
+			},
+			Packetizer::new(false, keys_rx),
+			credits.clone(),
+			Default::default(),
+			completion_tx,
+		));
+		let now = Instant::now();
+		let frame = PyroWaveFrame {
+			payload: PyroWavePayload::Browser(vec![7; 5000]),
+			frame_number: 3,
+			source_interval: Duration::ZERO,
+			encoded_bytes: 5000,
+			times: EncodeTimes::default(),
+			prepare: Duration::ZERO,
+			encoded_at: now,
+			credit_waits: 0,
+			credit_wait: Duration::ZERO,
+		};
+		let source = PyroWaveSource {
+			created_at: now,
+			source_time: now,
+			new_content: true,
+			pacing_origin: now,
+			buffer_index: 0,
+			channel_wait: Duration::ZERO,
+			vrr_capture: false,
+			capture_origin: CaptureOrigin::default(),
+			credit: credits.take().0,
+			outstanding: 1,
+			epoch: 1,
+			rate_generation: Some(9),
+			import_cache_len: 0,
+		};
+		messages_tx
+			.send(PyroWaveConsumerMessage::Frame(frame, source))
+			.await
+			.unwrap_or_else(|_| panic!("the consumer stopped"));
+		drop(messages_tx);
+		let Some(VideoPacketMessage::Encoded(frame)) = packet_rx.recv().await else {
+			panic!("expected the encoded frame");
+		};
+		consumer.await.unwrap().unwrap();
+		assert_eq!(completions.try_recv().unwrap().rate_generation, Some(9));
+		assert!(stats_rx.try_recv().is_err(), "nothing was sent yet");
+		drop(frame);
+		assert_eq!(credits.outstanding(), 0);
+		let stats = stats_rx.try_recv().unwrap();
+		assert_eq!((stats.frame_number, stats.encoded_bytes), (3, 5000));
+		assert_eq!((stats.packet_count, stats.wire_bytes), (0, 0));
+		assert!(stats_rx.try_recv().is_err(), "each frame counts once");
+		assert!(completions.try_recv().is_err());
 	}
 }
