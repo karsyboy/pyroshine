@@ -14,6 +14,8 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ## [Unreleased]
 
+## [v0.27.0] - 2026-12-25
+
 ### Added
 
 - **The web interface works like an app on a phone.** Added to the home screen, it has Pyroshine's icon and opens without the browser's bars (on Android, only with a certificate the phone trusts). The pages have a navigation bar at the bottom and keep clear of the notch. See [add it to a phone's home screen](MANAGEMENT.md#add-it-to-a-phones-home-screen).
