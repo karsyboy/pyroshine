@@ -4,7 +4,9 @@
 //! request, and what it switches during a stream, still comes first; the bitrate limit always
 //! holds.
 
-use moonshine_management::dto::{ClientFrameLimit, ClientSettings};
+use moonshine_management::dto::{ClientFrameLimit, ClientProfile, ClientSettings};
+
+use crate::session::auto_hdr::AutoHdrConfig;
 
 use crate::sandbox::profiles;
 use crate::session::frame_limit;
@@ -12,6 +14,13 @@ use crate::session::stream::audio::ListeningChoice;
 
 /// In kbit/s. Less is no picture, more no network.
 const BITRATE_LIMITS: std::ops::RangeInclusive<u32> = 500..=4_000_000;
+
+pub(crate) fn validate_profile(profile: &ClientProfile) -> Result<(), String> {
+	if let Some(tuning) = profile.auto_hdr_tuning {
+		AutoHdrConfig::from_tuning(tuning).validate_overrides("Client Auto HDR tuning")?;
+	}
+	Ok(())
+}
 
 pub(crate) fn validate(settings: &ClientSettings) -> Result<(), String> {
 	if settings
@@ -23,6 +32,9 @@ pub(crate) fn validate(settings: &ClientSettings) -> Result<(), String> {
 			BITRATE_LIMITS.start(),
 			BITRATE_LIMITS.end()
 		));
+	}
+	if let Some(profile) = &settings.profile {
+		validate_profile(profile)?;
 	}
 	if let Some(ClientFrameLimit::Fps(fps)) = settings.frame_limit {
 		frame_limit::validate_fps("The frame limit", fps)?;
@@ -40,15 +52,25 @@ pub(crate) fn read(stored: Option<&toml::Table>) -> ClientSettings {
 	let Some(stored) = stored else {
 		return ClientSettings::default();
 	};
-	stored
-		.clone()
+	let mut stored = stored.clone();
+	let profile = stored.remove("profile").and_then(|value| {
+		value
+			.try_into::<ClientProfile>()
+			.map_err(|error| error.to_string())
+			.and_then(|profile| validate_profile(&profile).map(|()| profile))
+			.map_err(|error| tracing::warn!(%error, "Ignoring an unreadable client profile"))
+			.ok()
+	});
+	let mut settings = stored
 		.try_into()
 		.map_err(|error: toml::de::Error| error.to_string())
 		.and_then(|settings| validate(&settings).map(|()| settings))
 		.unwrap_or_else(|error| {
 			tracing::warn!(error, "Ignoring the unreadable stream settings of a client");
 			ClientSettings::default()
-		})
+		});
+	settings.profile = profile;
+	settings
 }
 
 /// Put `settings` into `stored`. Names this version does not know stay for the version that does.
@@ -86,6 +108,10 @@ mod tests {
 			night_mode: Some(true),
 			headphone_surround: Some(false),
 			steam_profile: Some("alice".into()),
+			profile: Some(ClientProfile {
+				auto_hdr_veto: true,
+				..Default::default()
+			}),
 		}
 	}
 

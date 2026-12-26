@@ -227,6 +227,7 @@ fn report_rejections(rejections: &[u64; DirectReject::COUNT]) {
 	let count = |reason: DirectReject| rejections[reason as usize];
 	tracing::info!(
 		direct_reject_forced_composition = count(ForcedComposition),
+		direct_reject_auto_hdr_scaling = count(AutoHdr),
 		direct_reject_cursor = count(Cursor),
 		direct_reject_overlay = count(Overlay),
 		direct_reject_notification = count(Notification),

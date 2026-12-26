@@ -58,7 +58,7 @@ export function hasDiscoveredOverrides(item: Item): boolean {
   });
 }
 
-// Only manual settings that inherit from a global policy are overrides.
+// Count settings that customize how a manual application streams.
 // Match through the editor's lookup in case the saved list was reordered.
 export function libraryOverrideKeys(catalog: LibraryApplication[], applications: Item[], overrides: Item[]): Set<string> {
   const keys = new Set(overrides.filter(hasDiscoveredOverrides).map((item) => String(item.key)));
@@ -68,7 +68,7 @@ export function libraryOverrideKeys(catalog: LibraryApplication[], applications:
     if (index === null) continue;
     const item = applications[index];
     if (Object.entries(item).some(([path, value]) =>
-      value != null && value !== "" && /^(gamepad_|touchpad_|frame_limit_)/.test(path)
+      value != null && value !== "" && /^(gamepad_|touchpad_|frame_limit_|auto_hdr_)/.test(path)
     )) keys.add(app.key);
   }
   return keys;

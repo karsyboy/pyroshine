@@ -242,9 +242,46 @@ export interface ClientSettings {
   headphone_surround: boolean | null;
   /** The sandbox profile in which Steam runs for it. */
   steam_profile: string | null;
+  profile?: ClientProfile;
+}
+
+export type ClientFamilyPreference = "auto" | "mac_enhanced" | "qt_v_plus" | "moonlight_apple" | "void_link";
+export type ClientCompatibility = "auto" | "standard" | "foundation";
+
+export interface DisplayLuminance {
+  min_nits: number;
+  max_nits: number;
+  max_average_nits: number;
+}
+
+export interface AutoHdrTuning {
+  peak_nits?: number;
+  sdr_white_nits?: number;
+  middle_gray_nits?: number;
+  intensity_percent?: number;
+  contrast_percent?: number;
+  saturation_percent?: number;
+}
+
+export interface ClientProfile {
+  auto_hdr_tuning?: AutoHdrTuning | null;
+  auto_hdr_veto?: boolean;
+  luminance?: DisplayLuminance | null;
+  family: ClientFamilyPreference;
+  compatibility: ClientCompatibility;
+}
+
+export interface EffectiveClientProfile {
+  auto_hdr_tuning?: AutoHdrTuning | null;
+  auto_hdr_veto?: boolean;
+  luminance?: { source: "manual" | "client" | "host"; limits: DisplayLuminance } | null;
+  family: Exclude<ClientFamilyPreference, "auto"> | null;
+  family_source: "manual" | "detected" | "unknown" | "conflicting";
+  compatibility: ClientCompatibility;
 }
 
 export interface PairedClient {
+  authorized_profile?: EffectiveClientProfile | null;
   fingerprint: string;
   client_ids: string[];
   label: string | null;

@@ -43,7 +43,7 @@ impl VideoPipelineInner {
 	pub(super) fn create_converter(&self, setup: &EncoderSetup) -> Result<InputConverter, EncoderError> {
 		let ctx = &self.context;
 		let (extent_width, extent_height) = setup.extent;
-		let converter = InputConverter::new(
+		let mut converter = InputConverter::new(
 			self.capture_context.clone(),
 			ConverterConfig {
 				queue: self.config.conversion_queue,
@@ -69,6 +69,12 @@ impl VideoPipelineInner {
 			},
 			convert::ConverterError::SelfCheck(failure) => EncoderError::ColorConversion(failure),
 		})?;
+		if ctx.hdr10_plus {
+			if self.capture_sdr_only || setup.backend != EncoderBackend::Nvenc {
+				return Err(EncoderError::Setup("HDR10+ requires Game Mode and NVENC".into()));
+			}
+			converter.enable_luminance().map_err(EncoderError::Setup)?;
+		}
 		tracing::info!(
 			async_compute = converter.async_compute,
 			conversion_width = extent_width,

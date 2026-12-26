@@ -538,7 +538,8 @@ impl SignedIn<'_> {
 		let change: SettingsRequest = read_json(request, SMALL_BODY).await?;
 		audit!(self, "set_client_settings");
 		self.management
-			.op_set_client_settings(&change.fingerprint, change.settings, &self.actor)?;
+			.op_set_client_settings(&change.fingerprint, change.settings, &self.actor)
+			.await?;
 		Ok(no_content())
 	}
 

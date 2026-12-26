@@ -79,6 +79,7 @@ impl<B: SessionBackend> SessionCore<B> {
 		guard.pending = None;
 		guard.resume_request = None;
 		guard.authorization_tx = None;
+		guard.client_observation = None;
 		tokio::spawn(self.clone().run_teardown(*live, reason, done));
 		Some(waiter)
 	}

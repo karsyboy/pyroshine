@@ -209,12 +209,17 @@ impl Config {
 				self.library.poll_interval_secs
 			));
 		}
+		self.compositor.auto_hdr.validate("compositor.auto_hdr")?;
 		self.frame_limit.validate()?;
 		self.stream.control.gamepad.touchpad.validate()?;
 		for application in &self.applications {
 			let owner = format!("application '{}'", application.title);
 			application.frame_limit.validate(&owner)?;
 			application.gamepad.validate(&owner)?;
+			self.compositor
+				.auto_hdr
+				.with_overrides(application.auto_hdr)
+				.validate(&owner)?;
 			crate::session::application::validate_environment(&application.env, &owner)?;
 			crate::session::application::validate_prep_commands(&application.prep_command, &owner)?;
 			if let Some(profile) = &application.profile {
@@ -233,6 +238,10 @@ impl Config {
 		let mut override_keys = std::collections::HashSet::new();
 		for entry in &self.application_overrides {
 			entry.validate()?;
+			self.compositor
+				.auto_hdr
+				.with_overrides(entry.auto_hdr)
+				.validate(&format!("application_override {}", entry.key))?;
 			if !override_keys.insert(&entry.key) {
 				return Err(format!("duplicate application_override key: {}", entry.key));
 			}

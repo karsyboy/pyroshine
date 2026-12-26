@@ -13,6 +13,7 @@
 //! | Scaling | `scale_to_stream`: the whole frame fills the stream extent (Desktop Mode); otherwise it is sampled 1:1 |
 //! | Primaries, transfer, matrix | [`FrameColorSpace`], from the source's color declaration |
 //! | Range, chroma | Full-range RGB, so 4:4:4; the encoder converts to the negotiated YUV |
+//! | SDR expansion | `sdr_to_hdr`, a per-frame conversion for the SDR base |
 //! | HDR metadata | `hdr_metadata`, static HDR10 metadata of the source |
 //! | Timestamps | `source_time` (content time, drives RTP), `created_at` (handoff to the channel) |
 //! | Damage | None: every frame is encoded whole |
@@ -63,6 +64,8 @@ use std::time::{Duration, Instant};
 
 use smithay::backend::allocator::Buffer;
 use smithay::backend::allocator::dmabuf::Dmabuf;
+
+use crate::session::auto_hdr::SdrToHdr;
 
 /// Color encoding of a captured frame, as its source declared it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -372,8 +375,10 @@ pub(crate) struct ExportedFrame {
 	pub consumed: Arc<AtomicBool>,
 	/// Color space of the rendered frame.
 	pub color_space: FrameColorSpace,
-	/// Optional HDR metadata from the composited content.
+	/// Optional HDR metadata from the captured content.
 	pub hdr_metadata: Option<HdrMetadata>,
+	/// Convert the SDR base to PQ before blending any late layers.
+	pub(crate) sdr_to_hdr: Option<SdrToHdr>,
 	/// Layers to composite at encode time, bottom to top; all `None` when the
 	/// frame is complete.
 	pub overlays: FrameOverlays,
@@ -447,6 +452,7 @@ impl ExportedFrame {
 			consumed,
 			color_space,
 			hdr_metadata,
+			sdr_to_hdr: None,
 			overlays: Default::default(),
 			origin: CaptureOrigin::default(),
 			scale_to_stream: false,
@@ -560,6 +566,7 @@ impl ExportedFrame {
 			consumed: Arc::new(AtomicBool::new(false)),
 			color_space: FrameColorSpace::Srgb,
 			hdr_metadata: None,
+			sdr_to_hdr: None,
 			overlays: Default::default(),
 			origin: CaptureOrigin::default(),
 			scale_to_stream: false,

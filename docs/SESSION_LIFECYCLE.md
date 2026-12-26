@@ -120,6 +120,16 @@ Negotiation invariants:
   shard or emits none; nonce exhaustion retires the key. Audio uses the
   protocol's AES-CBC IV (`rikeyid` plus RTP sequence).
 
+For native Game Mode clients the manager also owns a redacted diagnostic
+summary for the current authorization generation. HTTP seeds the summary at
+rotation. DESCRIBE and ANNOUNCE update it only while their grant is current. The
+current authorization also keeps the last accepted dynamic HDR ANNOUNCE
+response and its body digest. Publishing it shares the commit point of the
+stream contexts. A byte-identical retry from the same authorized address
+returns the response without pausing or publishing another epoch.
+Teardown drops it. The diagnostic fields have no role in authorization or stream
+selection. See [Game Mode client diagnostics](CLIENT_INTEGRATION.md#game-mode-client-diagnostics).
+
 ## Input ownership across reconnects
 
 The authenticated controlling peer owns input. When it disconnects or its

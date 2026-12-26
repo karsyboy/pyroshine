@@ -6,6 +6,7 @@ use crate::session::SessionContext;
 use crate::session::SessionKeysSender;
 use crate::session::SessionScope;
 use crate::session::authorization::StreamAuthorization;
+use crate::session::client_observation::{ClientObservation, HttpObservation};
 use crate::session::failure::StopCauseSlot;
 use crate::session::ids::AuthorizationGeneration;
 use crate::session::ids::SessionEpoch;
@@ -169,6 +170,7 @@ pub(super) struct SessionManagerInner<B: SessionBackend> {
 
 	/// Next authorization generation. Never reset, so a stale grant from an
 	/// earlier session cannot match a later one.
+	pub(super) client_observation: Option<ClientObservation>,
 	next_generation: AuthorizationGeneration,
 
 	/// Last client-driven protocol progress (launch, resume, ANNOUNCE, PLAY);
@@ -197,6 +199,7 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 			pending: None,
 			resume_request: None,
 			authorization_tx: None,
+			client_observation: None,
 			next_generation: AuthorizationGeneration::FIRST,
 			progress_at: Instant::now(),
 			seen_curtain: Default::default(),
@@ -220,6 +223,10 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 					stopping: live.record.stop.is_shutdown_triggered(),
 					reconnect_pending: streaming && (self.pending.is_some() || self.resume_request.is_some()),
 					generation: self.authorization_tx.as_ref().map(|tx| tx.borrow().generation()),
+					client_profile: self
+						.client_observation
+						.as_ref()
+						.and_then(|observation| observation.profile.clone()),
 					first_generation: live.record.first_generation,
 					awaiting_since: self.progress_at,
 				})
@@ -242,6 +249,8 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 		client_ip: IpAddr,
 		options: ClientOptions,
 		browser: Option<Arc<crate::session::browser::BrowserEndpoint>>,
+		observation: Option<HttpObservation>,
+		verified_fingerprint: Option<&str>,
 	) -> Result<(), aws_lc_rs::error::Unspecified> {
 		let mut authorization = StreamAuthorization::new(self.next_generation, client_ip)?
 			.with_options(options)
@@ -251,6 +260,10 @@ impl<B: SessionBackend> SessionManagerInner<B> {
 				authorization.set_permissions(ClientPermissions::NONE);
 			}
 			authorization.set_curtain_lifted(live.record.curtain_lifted);
+		}
+		self.client_observation = observation.map(|http| ClientObservation::new(http, verified_fingerprint));
+		if let Some(summary) = &self.client_observation {
+			summary.log(self.next_generation, "authorization");
 		}
 		self.next_generation.advance();
 		self.progress_at = Instant::now();

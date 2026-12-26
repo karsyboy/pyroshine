@@ -227,6 +227,9 @@ mod tests {
 		let linear_white = [0x00, 0x3c, 0x00, 0x3c, 0x00, 0x3c, 0x00, 0x3c];
 		let pixel = pixels.draw(&linear_white, Fourcc::Abgr16161616f, linear, Bt2020Pq);
 		assert_near(&pixel[..3], &[124; 3]);
+		// Buffer depth does not declare linear HDR. An sRGB FP16 white is SDR white.
+		let pixel = pixels.draw(&linear_white, Fourcc::Abgr16161616f, srgb, Bt2020Pq);
+		assert_near(&pixel[..3], &[148; 3]);
 		// A BT.709 red primary maps to all three BT.2020 channels. These
 		// ST 2084 code values catch a transposed or omitted gamut matrix.
 		let linear_red = [0x00, 0x3c, 0, 0, 0, 0, 0x00, 0x3c];

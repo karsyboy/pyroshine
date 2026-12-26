@@ -3,6 +3,7 @@
 use crate::session::SessionContext;
 use crate::session::SessionKeys;
 use crate::session::application_unit_name;
+use crate::session::client_observation::HttpObservation;
 use crate::session::failure::{SessionFailure, StopCauseSlot};
 use crate::session::pause::GamePause;
 use async_shutdown::ShutdownManager;
@@ -20,10 +21,25 @@ impl<B: SessionBackend> SessionCore<B> {
 	/// Initialize a new session with the provided context.
 	///
 	/// The session is not launched until `launch_session` is called. A
-	/// previous session that is still stopping is awaited first, and a client's
-	/// network test ends: the game needs the network, and the video stream its port.
-	pub(crate) async fn initialize_session(&self, mut context: SessionContext) -> Result<(), SessionFailure> {
+	/// previous session that is still stopping is awaited first, and a client’s
+	/// network test ends before the game starts.
+	pub(crate) async fn initialize_session(&self, context: SessionContext) -> Result<(), SessionFailure> {
+		self.initialize_session_observed(context, None).await
+	}
+
+	pub(crate) async fn initialize_session_observed(
+		&self,
+		mut context: SessionContext,
+		observation: Option<HttpObservation>,
+	) -> Result<(), SessionFailure> {
 		let _no_test = self.network_tests.hold_off().await;
+		let observation = observation.filter(|_| context.application.mode.is_game() && context.browser.is_none());
+		if context.hdr {
+			context.output_luminance = observation.map(|http| {
+				crate::session::client_observation::ClientObservation::new(http, context.client_identity.as_deref())
+					.luminance()
+			});
+		}
 		let (ticket, keys_tx, foreground_tx, cause) = loop {
 			let mut guard = self.lock().await;
 			if self.shutdown.is_shutdown_triggered() {
@@ -121,6 +137,7 @@ impl<B: SessionBackend> SessionCore<B> {
 		let client_ip = context.client_ip;
 		let options = context.options.clone();
 		let browser = context.browser.clone();
+		let identity = context.client_identity.clone();
 		let core = self.clone();
 		let task = tokio::spawn(async move {
 			let result = ticket
@@ -137,7 +154,10 @@ impl<B: SessionBackend> SessionCore<B> {
 					if guard.committable(&ticket).is_none() {
 						guard.orphan(&ticket, state);
 						Err(SessionFailure::cancelled())
-					} else if guard.rotate_authorization(client_ip, options, browser).is_err() {
+					} else if guard
+						.rotate_authorization(client_ip, options, browser, observation, identity.as_deref())
+						.is_err()
+					{
 						let failure = SessionFailure::see_log(
 							"internal_error",
 							"Pyroshine could not authorize the client for the new session.",

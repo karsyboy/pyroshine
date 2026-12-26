@@ -41,6 +41,14 @@ Transports authenticate the caller and map results; they never re-implement a
 rule. Documents are sanitized views: no session keys, PINs, pairing secrets or
 private keys cross either transport.
 
+`GetClients`, `GET /api/v1/clients` and client change events include the
+saved `settings.profile` and optional `authorized_profile`. The profile uses a family (`auto`, `mac_enhanced`, `qt_v_plus`,
+`moonlight_apple` or `void_link`) and a compatibility mode (`auto`,
+`standard` or `foundation`). A profile save serializes with the native
+launch/resume admission gate. The authorized snapshot belongs to that
+generation and is cleared by teardown. See
+[Game Mode client diagnostics](CLIENT_INTEGRATION.md#game-mode-client-diagnostics).
+
 ## Event hub
 
 The `follow_*` tasks (session, pairing, statistics, problems,
@@ -101,6 +109,14 @@ as a legacy fallback when no private socket is found. `pyroshine pair` pins the
 current unique bus owner and matches completion by client ID and request
 token; PIN submission alone never reports success. The tray's bus name (`io.github.karsyboy.PyroshineUi`) marks it
 present, which hands pairing notifications to it.
+
+The `SetClientSettings` and `POST /api/v1/clients/settings` documents
+include the optional `profile` object. An omitted profile preserves the saved
+one. To clear a profile, send its default values. An explicit profile replaces
+all of its fields, including display luminance, the Auto HDR veto and tuning.
+These settings are backed up with the device's bitrate, frame limit and audio
+settings. Profiles saved by development builds under client metadata are read
+until the next settings write moves them to the current state layout.
 
 ## Session status
 

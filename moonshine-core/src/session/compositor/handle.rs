@@ -26,6 +26,8 @@ pub(crate) struct CompositorContext {
 	pub hdr: bool,
 	/// How bright the client's HDR display is, when it knows.
 	pub display_luminance: Option<DisplayLuminance>,
+	pub output_luminance: Option<moonshine_management::dto::ResolvedLuminance>,
+	pub auto_hdr: crate::session::auto_hdr::AutoHdrConfig,
 	pub output_scale: f64,
 	pub log_stats: bool,
 }
@@ -101,6 +103,8 @@ impl CompositorContext {
 			refresh_rate: ctx.refresh_rate,
 			hdr: ctx.hdr,
 			display_luminance: ctx.options.display_luminance,
+			output_luminance: ctx.output_luminance,
+			auto_hdr: ctx.application.auto_hdr,
 			output_scale,
 			log_stats,
 		}
@@ -182,6 +186,8 @@ impl Compositor {
 			height: context.height,
 			refresh_rate: context.refresh_rate,
 			hdr: context.hdr,
+			output_luminance: context.output_luminance,
+			auto_hdr_output: None,
 			capture_pacing: CapturePacing::Fixed,
 		};
 		// The capture device outlives the compositor thread, EGL thread-local
@@ -283,6 +289,8 @@ mod reconfigure_tests {
 	async fn only_output_mode_changes_reach_the_live_compositor() {
 		let (reconfigure_tx, requests) = calloop::channel::channel();
 		let mode = OutputMode {
+			output_luminance: None,
+			auto_hdr_output: None,
 			width: 2880,
 			height: 1920,
 			refresh_rate: 120,

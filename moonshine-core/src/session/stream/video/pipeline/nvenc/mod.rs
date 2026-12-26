@@ -33,7 +33,7 @@ use super::backend::{EncodeError, NativeFormat, PROBE_EXTENT, PacketFuture};
 use super::convert::{ConvertFormat, Layout, Target};
 use crate::session::stream::video::{BitDepth, ChromaFormat, VideoCodec};
 
-mod library;
+pub(super) mod library;
 mod profile;
 mod readback;
 

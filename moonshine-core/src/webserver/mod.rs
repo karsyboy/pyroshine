@@ -1,3 +1,4 @@
+use crate::session::client_observation::FamilyHint;
 use crate::tls::TlsError;
 use std::{convert::Infallible, net::SocketAddr};
 
@@ -242,14 +243,23 @@ impl Webserver {
 		let params: Params = request
 			.uri()
 			.query()
-			.map(|v| url::form_urlencoded::parse(v.as_bytes()).into_owned().collect())
+			.map(|v| parse_query(v, matches!(request.uri().path(), "/launch" | "/resume")))
 			.unwrap_or_default();
 		let method = request.method().clone();
 		let path = request.uri().path().to_string();
 		tracing::debug!("Received {method} request for {path}.");
 
+		let agent = || {
+			request
+				.headers()
+				.get_all(hyper::header::USER_AGENT)
+				.iter()
+				.filter_map(|value| value.to_str().ok())
+				.map(FamilyHint::product)
+				.fold(FamilyHint::Unknown, FamilyHint::combine)
+		};
 		let response = match (&method, path.as_str()) {
-			(&Method::GET, "/serverinfo") if !caller.https => self.server_info(&caller).await,
+			(&Method::GET, "/serverinfo") if !caller.https => self.server_info(&caller, agent()).await,
 			(&Method::GET, "/pair") if !caller.https => self.pair(params, &caller).await,
 			(&Method::GET, "/pyrowave-bandwidth-probe") if caller.https => {
 				return Ok(self.bandwidth_probe(&caller).await);
@@ -264,7 +274,7 @@ impl Webserver {
 			(_, clipboard::PATH) if caller.https => self.clipboard(request, params, &caller).await,
 			(_, power::SLEEP_OFFER | power::SLEEP) if caller.https => self.sleep_action(request, &caller).await,
 			(&Method::GET, path) if caller.https && PAIRED_ROUTES.contains(&path) => {
-				self.serve_paired(path, params, &caller).await
+				self.serve_paired(path, params, &caller, agent()).await
 			},
 			// The loopback PIN page trusted any local process and user; approval
 			// now needs the web interface's administrator sign-in, the tray or
@@ -307,10 +317,16 @@ impl Webserver {
 	}
 
 	/// [`PAIRED_ROUTES`], for a client whose certificate is trusted.
-	async fn serve_paired(&self, path: &str, params: Params, caller: &Caller) -> Response<Full<Bytes>> {
+	async fn serve_paired(
+		&self,
+		path: &str,
+		params: Params,
+		caller: &Caller,
+		agent: FamilyHint,
+	) -> Response<Full<Bytes>> {
 		// Drain in-flight launch/resume/cancel operations before revoking trust
 		// and stopping sessions. Requests starting afterward recheck durable trust.
-		let _authorization = if matches!(path, "/launch" | "/resume" | "/cancel") {
+		let _authorization = if matches!(path, "/serverinfo" | "/launch" | "/resume" | "/cancel") {
 			Some(self.client_manager.authorization_gate.read().await)
 		} else {
 			None
@@ -329,7 +345,7 @@ impl Webserver {
 			return Rejection::new(403, "This device may not start applications on this PC").response();
 		}
 		match path {
-			"/serverinfo" => self.server_info(caller).await,
+			"/serverinfo" => self.server_info(caller, agent).await,
 			"/pair" => self.pair(params, caller).await,
 			"/applist" => self.app_list(),
 			"/appasset" => self.app_asset(params).await,
@@ -337,12 +353,24 @@ impl Webserver {
 			// caller-supplied uniqueid or fingerprint.
 			"/unpair" => self.unpair(None, Some(fingerprint)).await,
 			"/launch" => {
-				self.launch(params, caller.local_address, caller.address, caller.fingerprint.clone())
-					.await
+				self.launch(
+					params,
+					caller.local_address,
+					caller.address,
+					caller.fingerprint.clone(),
+					agent,
+				)
+				.await
 			},
 			"/resume" => {
-				self.resume(params, caller.local_address, caller.address, caller.fingerprint.clone())
-					.await
+				self.resume(
+					params,
+					caller.local_address,
+					caller.address,
+					caller.fingerprint.clone(),
+					agent,
+				)
+				.await
 			},
 			"/cancel" => self.cancel(fingerprint).await,
 			"/bitrate" => self.set_live_bitrate(params, fingerprint).await,
@@ -432,4 +460,28 @@ impl Webserver {
 			.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
 		response
 	}
+}
+
+/// Reject ambiguous HDR flags and ignore ambiguous luminance reports. Other
+/// query fields retain the historical last-value behavior.
+fn parse_query(query: &str, session_request: bool) -> Params {
+	use std::collections::hash_map::Entry;
+	let mut params = Params::new();
+	for (key, value) in url::form_urlencoded::parse(query.as_bytes()).into_owned() {
+		let unique = session_request
+			&& matches!(
+				key.as_str(),
+				"hdrMode" | "minBrightness" | "maxBrightness" | "maxAverageBrightness"
+			);
+		match params.entry(key) {
+			Entry::Occupied(mut entry) if unique => entry.get_mut().clear(),
+			Entry::Occupied(mut entry) => {
+				entry.insert(value);
+			},
+			Entry::Vacant(entry) => {
+				entry.insert(value);
+			},
+		}
+	}
+	params
 }

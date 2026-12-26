@@ -242,7 +242,9 @@ impl ManagementInterface {
 		authorize(connection, &header).await?;
 		let settings = serde_json::from_str(settings)
 			.map_err(|error| ManagementError::Invalid(format!("Invalid settings: {error}.")))?;
-		self.management.op_set_client_settings(fingerprint, settings, ACTOR)
+		self.management
+			.op_set_client_settings(fingerprint, settings, ACTOR)
+			.await
 	}
 
 	async fn get_config(

@@ -30,6 +30,7 @@
 #   input-devices        writable /dev/uhid
 #   nvidia-gpu           an NVIDIA GPU (sets MOONSHINE_TEST_NVML to its PCI address)
 #   pyrowave-library     the pinned PyroWave library (--pyrowave-library or MOONSHINE_PYROWAVE_LIBRARY)
+#   truehdr-library      an absolute MOONSHINE_TRUEHDR_LIBRARY path for NVIDIA Maxine VFX
 #   unsupported-render-node  MOONSHINE_TEST_UNSUPPORTED_RENDER_NODE naming a GPU without Vulkan Video encode
 
 [[test]]
@@ -93,6 +94,11 @@ timeout = 60
 
 [[test]]
 name = "session::compositor::color_management::tests::invalid_native_color_constructors_disconnect_only_the_offending_client"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::color_management::tests::preferred_luminance_follows_pq_output_across_reconfigure"
 requires = ["render-node", "xwayland"]
 timeout = 120
 
@@ -191,6 +197,11 @@ timeout = 120
 
 [[test]]
 name = "session::compositor::xwayland_tests::maximized_window_frame_overhang_keeps_the_stream_size"
+requires = ["render-node", "xwayland"]
+timeout = 120
+
+[[test]]
+name = "session::compositor::xwayland_tests::auto_hdr_wine_swapchain_keeps_the_curve_across_capture_paths"
 requires = ["render-node", "xwayland"]
 timeout = 120
 
@@ -351,3 +362,19 @@ env = { MOONSHINE_TEST_GPU = "1" }
 name = "session::stream::video::pipeline::convert::tests::nvenc_loss_recovery_decodes_on_gpu"
 requires = ["render-node", "nvenc", "ffmpeg"]
 env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::convert::tests::auto_hdr_converter_and_hevc_on_gpu"
+requires = ["vulkan-video-encode", "ffmpeg"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::convert::tests::true_hdr_converter_and_hevc_across_epochs_on_gpu"
+requires = ["nvidia-gpu", "vulkan-video-encode", "ffmpeg", "truehdr-library"]
+env = { MOONSHINE_TEST_GPU = "1" }
+
+[[test]]
+name = "session::stream::video::pipeline::convert::tests::hdr_luminance_matches_reference_on_gpu"
+requires = ["vulkan-video-encode"]
+env = { MOONSHINE_TEST_GPU = "1" }
+timeout = 90

@@ -7,9 +7,12 @@ use crate::session::stream::video::{BitDepth, ChromaFormat, ColorRange, Negotiat
 
 fn video(codec: VideoCodec) -> VideoStreamContext {
 	VideoStreamContext {
+		hdr10_plus: false,
 		acknowledged_references: false,
 		adaptive_bitrate: false,
 		fec_choice: Default::default(),
+		output_luminance: None,
+		auto_hdr_permission: Default::default(),
 		pyrowave_dialect: None,
 		pyrowave_sdr_as_sdr: false,
 		width: 1920,
@@ -102,6 +105,30 @@ async fn stream_grants_are_bound_to_client_and_generation() {
 	let third = manager.authorize_client_for_test(other).await;
 	assert!(manager.authorize_stream(client).await.is_none());
 	assert_eq!(manager.authorize_stream(other).await, Some(third));
+}
+
+#[test]
+fn hdr10_plus_changes_require_a_new_video_epoch() {
+	let base = VideoStreamContext {
+		format: NegotiatedVideoFormat::hdr10(VideoCodec::Hevc, ChromaFormat::Yuv420, ColorRange::Limited),
+		..video(VideoCodec::Hevc)
+	};
+	let plus = VideoStreamContext {
+		hdr10_plus: true,
+		..base.clone()
+	};
+	assert!(plus.validate().is_ok());
+	assert_video_reconfigure(&base, &plus);
+	assert_video_reconfigure(&plus, &base);
+	assert_eq!(
+		reconnect_decision(&plus, &plus, &audio(), &audio()),
+		ReconnectDecision::FastResume
+	);
+	let sdr = VideoStreamContext {
+		hdr10_plus: true,
+		..video(VideoCodec::Hevc)
+	};
+	assert!(sdr.validate().is_err());
 }
 
 #[test]

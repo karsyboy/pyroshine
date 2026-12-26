@@ -16,6 +16,22 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Added
 
+- **Game Mode client diagnostics.** A debug summary ties paired server discovery, launch or resume, and RTSP negotiation to one authorization generation. It shows client family hints, explicit offers and the accepted video format. See [client diagnostics](CLIENT_INTEGRATION.md#game-mode-client-diagnostics).
+
+- **Game Mode profiles for paired clients.** Set a client family and compatibility mode under Clients → Stream settings. The editor shows the saved profile and the effective choice for the current authorization. See [Manage clients](MANAGEMENT.md#manage-clients).
+
+- **Dynamic HDR negotiation in Game Mode.** Clients that offer dynamic HDR receive the accepted base format and a fallback reason when applicable. [Dynamic HDR offers](CLIENT_INTEGRATION.md#dynamic-hdr-offers-in-game-mode).
+- **HDR10+ in Game Mode.** Compatible clients can request per-frame HDR10+ over HEVC Main10 PQ on NVENC. Native PQ and Vulkan ITM use the same frame measurements, including when the encoder repeats the exact picture. [HDR10+](NATIVE_PRESENTATION.md#hdr10-metadata)
+- **HDR luminance diagnostics.** An opt-in measurement reports frame luminance peaks and percentiles for PQ streams in Game Mode. [HDR luminance diagnostics](NATIVE_PRESENTATION.md#hdr-luminance-diagnostics).
+
+- **HDR display limits in Game Mode.** PQ uses the current client's reported luminance or the host reference. Clients can set per-device limits for the virtual Wayland output. See [HDR display luminance](CLIENT_INTEGRATION.md#hdr-display-luminance).
+
+- **Vulkan Auto HDR in Game Mode.** Opted-in games can expand SDR into HEVC Main10 HDR10 with an adjustable peak. Each paired device can block expansion. [Auto HDR eligibility](NATIVE_PRESENTATION.md#auto-hdr-eligibility).
+- **Auto HDR settings.** Eligible recognized SDR games now use Automatic by default. Set global Game Mode defaults, override them for individual apps, and tune or veto expansion for a paired client.
+- **Direct Auto HDR in Game Mode.** Eligible unscaled games can expand directly from the game buffer. Compatible cursors and Steam notifications blend at the configured SDR white after expansion.
+
+- **Optional NVIDIA TrueHDR in Game Mode.** Eligible SDR games can use the locally installed Maxine VFX runtime for HEVC Main10 HDR10. Automatic mode falls back to Vulkan ITM when runtime setup fails. [NVIDIA TrueHDR](NATIVE_PRESENTATION.md#optional-nvidia-truehdr).
+
 - **Permissions for each paired device.** Under **Clients → Permissions** you can now decide whether a device may start applications, use other devices' sessions, and send keyboard, pointer, controller or microphone input. A change applies at once, even while the device streams. Devices keep full access until you restrict them. The permission model is based on upstream Moonshine's, by Hans Gaiser. See [client permissions](SECURITY_ADMINISTRATION.md#client-permissions).
 - **Nightjar's statistics overlay shows what the host does.** The overlay's **Statistics** and **Debug** views now also show how long each picture spends on the PC and in its encoder, the time from capture to your screen, how many frames per second the game presents and Pyroshine captures, encodes and sends, and the PC's CPU and GPU load, clocks, temperature, power and video memory. It works with every codec, in Game Mode and Desktop Mode, and needs no setting on the host. Nothing is sent to a client that does not ask. On Android, Nightjar asks only Rubylight hosts for the time on the PC, so that line stays empty there. The frame rates and hardware readings are based on upstream Moonshine's, by Hans Gaiser. See [client integration](CLIENT_INTEGRATION.md#statistics-overlay).
 - **Nightjar draws the mouse pointer itself, and switches mouse modes on its own** (Game Mode; based on upstream Moonshine's, by Hans Gaiser). In menus, launchers and strategy games the pointer now moves on your own screen without waiting for the stream, with the game's own pointer image. When a game hides the pointer for mouse look, Nightjar captures the mouse, and gives it back when the pointer returns. This is Nightjar's **Automatic** mouse mode, its default, so the mouse behaves differently from the first stream after this update; choose **Captured** in Nightjar for the previous behavior. Desktop Mode is unchanged. See [client integration](CLIENT_INTEGRATION.md#pointer-drawn-by-the-client).

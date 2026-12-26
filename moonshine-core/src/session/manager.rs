@@ -419,6 +419,31 @@ impl SessionManager {
 			.await
 	}
 
+	pub(crate) async fn allows_dynamic_hdr(&self, grant: &StreamAuthorization) -> bool {
+		self.core.allows_dynamic_hdr(grant).await
+	}
+
+	pub(crate) async fn cached_announce(
+		&self,
+		grant: &StreamAuthorization,
+		body: [u8; 32],
+	) -> Option<super::dynamic_hdr::AcceptedAnnounce> {
+		self.core.cached_announce(grant, body).await
+	}
+
+	pub(crate) async fn commit_announce(
+		&self,
+		grant: &StreamAuthorization,
+		video: VideoStreamContext,
+		audio: AudioStreamContext,
+		session_id_v1: bool,
+		accepted: Option<super::dynamic_hdr::AcceptedAnnounce>,
+	) -> Result<Option<super::dynamic_hdr::AcceptedAnnounce>, SessionError> {
+		self.core
+			.commit_stream_context(grant, video, audio, session_id_v1, accepted)
+			.await
+	}
+
 	/// Get the current session context if there is a live session (including
 	/// one in a transition); otherwise return `None`. A session that is
 	/// stopping is not reported.
@@ -430,13 +455,29 @@ impl SessionManager {
 		self.core.codec_mask_for(grant, game_codecs).await
 	}
 
+	pub(crate) async fn observe_rtsp(
+		&self,
+		grant: &StreamAuthorization,
+		observation: super::client_observation::RtspObservation,
+	) {
+		let mut guard = self.core.lock().await;
+		if guard.is_current(grant)
+			&& let Some(summary) = &mut guard.client_observation
+		{
+			summary.record_rtsp(grant.generation(), observation);
+		}
+	}
+
 	/// Audio layout the current launch or resume request asked for over HTTP.
 	pub(crate) async fn requested_audio_layout(&self) -> Option<(crate::session::stream::audio::AudioChannels, u32)> {
 		self.core.requested_audio_layout().await
 	}
 
-	pub(crate) async fn requested_hdr_mode(&self) -> Option<bool> {
-		self.core.requested_hdr_mode().await
+	pub(crate) async fn requested_hdr(
+		&self,
+		grant: &StreamAuthorization,
+	) -> Option<crate::session::client_observation::HdrRequest> {
+		self.core.requested_hdr(grant).await
 	}
 
 	/// What DESCRIBE offers beyond stock Moonlight for the live session.
@@ -459,6 +500,14 @@ impl SessionManager {
 	/// The session is not launched until `launch_session` is called.
 	pub async fn initialize_session(&self, context: SessionContext) -> Result<(), SessionFailure> {
 		self.core.initialize_session(context).await
+	}
+
+	pub(crate) async fn initialize_session_observed(
+		&self,
+		context: SessionContext,
+		observation: super::client_observation::HttpObservation,
+	) -> Result<(), SessionFailure> {
+		self.core.initialize_session_observed(context, Some(observation)).await
 	}
 
 	/// Launch the session by starting the compositor and application, but don't start streams until RTSP ANNOUNCE is received.

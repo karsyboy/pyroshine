@@ -291,7 +291,15 @@ impl Management {
 			self.op_rename_client(&client.fingerprint, label)?;
 			self.op_set_client_permissions(&client.fingerprint, saved.permissions()?, actor)
 				.await?;
-			self.op_set_client_settings(&client.fingerprint, saved.settings.clone(), actor)?;
+			self.op_set_client_settings(
+				&client.fingerprint,
+				moonshine_management::dto::ClientSettings {
+					profile: Some(saved.settings.profile.unwrap_or_default()),
+					..saved.settings.clone()
+				},
+				actor,
+			)
+			.await?;
 		}
 		self.library.restore_hidden(backup.hidden_applications.clone()).await?;
 		tracing::info!(actor, copy = %copy.display(), "Settings restored from a backup");

@@ -86,6 +86,7 @@ pub(super) struct SceneExtras {
 #[repr(usize)]
 pub(crate) enum DirectReject {
 	ForcedComposition,
+	AutoHdr,
 	Cursor,
 	Overlay,
 	Notification,
@@ -106,12 +107,13 @@ pub(crate) enum DirectReject {
 	Format,
 }
 impl DirectReject {
-	pub const COUNT: usize = 18;
+	pub const COUNT: usize = 19;
 	/// Every reason, indexed by its discriminant.
 	pub const ALL: [Self; Self::COUNT] = {
 		use DirectReject::*;
 		[
 			ForcedComposition,
+			AutoHdr,
 			Cursor,
 			Overlay,
 			Notification,
@@ -137,6 +139,7 @@ impl DirectReject {
 		use DirectReject::*;
 		match self {
 			ForcedComposition => "forced_composition",
+			AutoHdr => "auto_hdr",
 			Cursor => "cursor",
 			Overlay => "steam_overlay",
 			Notification => "notification",
@@ -162,6 +165,7 @@ impl DirectReject {
 		use DirectReject::*;
 		match self {
 			ForcedComposition => "Composition is forced by the configuration",
+			AutoHdr => "Auto HDR uses compositor scaling for this game",
 			Cursor => "A cursor the encoder cannot draw itself is visible",
 			Overlay => "The Steam overlay is open",
 			Notification => "A Steam notification is visible",

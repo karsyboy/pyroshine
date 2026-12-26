@@ -243,7 +243,6 @@ impl<B: SessionBackend> SessionCore<B> {
 		resumed.or(context)
 	}
 
-	/// The current launch or resume request's explicit `hdrMode`, if it sent one.
 	/// The Opus layout the current client asked for with `surroundParams`.
 	/// Per connection: a resuming client that sends none gets the standard
 	/// layouts, whatever the launching client asked for.
@@ -256,10 +255,69 @@ impl<B: SessionBackend> SessionCore<B> {
 		crate::session::stream::audio::SurroundParams::parse(raw).ok()
 	}
 
-	pub(crate) async fn requested_hdr_mode(&self) -> Option<bool> {
+	/// Snapshot the HDR hint and display limits of the grant being negotiated.
+	pub(crate) async fn requested_hdr(
+		&self,
+		grant: &StreamAuthorization,
+	) -> Option<crate::session::client_observation::HdrRequest> {
+		use crate::session::client_observation::Field;
+
 		let mut guard = self.lock().await;
+		if !guard.is_current(grant) {
+			return None;
+		}
+		let observation = guard.client_observation.as_ref();
+		let reported_hdr = observation.map(|summary| summary.http.hdr_mode);
+		let luminance = observation.map(|summary| summary.luminance());
+		let same_verified_client = observation
+			.and_then(|summary| summary.profile.as_ref())
+			.map(|profile| profile.fingerprint.clone());
+		use crate::session::auto_hdr::ClientPermission;
+		let auto_hdr_permission = match observation.and_then(|summary| summary.profile.as_ref()) {
+			Some(profile) if profile.effective.auto_hdr_veto => ClientPermission::Veto,
+			Some(profile) => profile
+				.effective
+				.auto_hdr_tuning
+				.map_or(ClientPermission::Allow, ClientPermission::AllowWithTuning),
+			None => ClientPermission::Unverified,
+		};
 		let resumed = guard.resume_request.as_ref().and_then(|request| request.hdr);
-		resumed.or_else(|| guard.live().and_then(|live| live.record.context.hdr_mode))
+		let launch = guard.live().map(|live| &live.record.context);
+		let hdr = match reported_hdr {
+			Some(Field::Value(value)) => Some(value != 0),
+			// Preserve legacy SDR10 resume for the certificate that launched
+			// the app. A different client supplies an independent offer.
+			Some(Field::Absent) => launch
+				.filter(|context| {
+					same_verified_client.is_some()
+						&& context.client_identity.as_deref() == same_verified_client.as_deref()
+				})
+				.and_then(|context| context.hdr_mode),
+			Some(Field::Invalid) => None,
+			// Browser and Desktop Mode keep their historical HTTP hint handling.
+			None => resumed.or_else(|| launch.and_then(|context| context.hdr_mode)),
+		};
+		Some(crate::session::client_observation::HdrRequest {
+			hdr,
+			luminance,
+			auto_hdr_permission,
+		})
+	}
+
+	/// Standard compatibility preserves the ordinary ANNOUNCE contract.
+	pub(super) async fn allows_dynamic_hdr(&self, grant: &StreamAuthorization) -> bool {
+		let mut guard = self.lock().await;
+		guard.is_current(grant)
+			&& guard
+				.live()
+				.is_none_or(|live| live.record.context.application.mode.is_game())
+			&& guard
+				.client_observation
+				.as_ref()
+				.and_then(|client| client.profile.as_ref())
+				.is_none_or(|profile| {
+					profile.effective.compatibility != moonshine_management::dto::ClientCompatibility::Standard
+				})
 	}
 
 	/// What the operator set for the client that owns the session.

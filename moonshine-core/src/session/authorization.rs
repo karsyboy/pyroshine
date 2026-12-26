@@ -61,6 +61,7 @@ pub struct StreamAuthorization {
 	video_ping_payload: [u8; PING_PAYLOAD_LENGTH],
 	control_connect_data: u32,
 	session_id_v1: bool,
+	pub(super) accepted_announce: Option<super::dynamic_hdr::AcceptedAnnounce>,
 	/// What its launch or resume request asked for.
 	options: ClientOptions,
 	/// The browser this generation streams to, instead of a network client.
@@ -100,6 +101,7 @@ impl StreamAuthorization {
 			// "no connect data", so keep it nonzero (a decimal without a leading 0).
 			control_connect_data: connect_data.max(1),
 			session_id_v1: false,
+			accepted_announce: None,
 			options: ClientOptions::default(),
 			browser: None,
 			dismissed: false,
@@ -286,7 +288,10 @@ impl ClientMover {
 				&& authorization.may_roam_to(to, mode);
 			if moves {
 				let to = canonical_ip(to);
-				authorization.roamed |= to != authorization.client_ip;
+				if to != authorization.client_ip {
+					authorization.roamed = true;
+					authorization.accepted_announce = None;
+				}
 				authorization.client_ip = to;
 				authorization.moves = authorization.moves.wrapping_add(1);
 			}

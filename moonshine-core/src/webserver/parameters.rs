@@ -1,15 +1,70 @@
 //! Query parameters of launch and resume requests.
 
-use crate::session::display_luminance::DisplayLuminance;
+use crate::session::client_observation::{FamilyHint, Field, HttpObservation, HttpPhase, LuminanceOffer};
+use crate::session::display_luminance::DisplayLuminance as RubylightDisplayLuminance;
 use crate::session::negotiation::{self, DisplayMode};
 use crate::session::stream::audio::ListeningChoice;
 use crate::session::stream::audio::{AudioChannels, SurroundParams};
 use crate::session::stream::control::input::gamepad::{self, GamepadInfo};
 use crate::session::stream::video::transport::fec::FecChoice;
 use crate::session::{ClientOptions, LaunchMetadata, ResumeRequest, SessionKeyData, SessionScope};
+use moonshine_management::dto::{DisplayLuminance, DisplayLuminanceValues};
 use std::collections::HashMap;
 
 use super::responses::Rejection;
+
+/// Extract only the allowlisted signals before the existing parsers consume
+/// their parameters. An unusable display report falls back at authorization.
+pub(super) fn observe_http(
+	params: &HashMap<String, String>,
+	phase: HttpPhase,
+	agent: FamilyHint,
+	paired: bool,
+) -> HttpObservation {
+	let get = |key| params.get(key).map(String::as_str);
+	let sdr_white = match Field::<u32>::parse(get("sdrBrightness")) {
+		Field::Absent => Field::Absent,
+		Field::Value(50..=1000) => Field::Value(()),
+		_ => Field::Invalid,
+	};
+	HttpObservation {
+		phase,
+		paired,
+		profile: None,
+		server_info_agent: None,
+		agent,
+		client_name: get("clientname").map_or(FamilyHint::Unknown, FamilyHint::client_name),
+		hdr_mode: Field::parse(get("hdrMode")),
+		vrr: Field::parse(get("clientVrrRequested")),
+		luminance_triplet: luminance(params),
+		sdr_white,
+	}
+}
+
+fn luminance(params: &HashMap<String, String>) -> LuminanceOffer {
+	const FIELDS: [&str; 3] = ["minBrightness", "maxBrightness", "maxAverageBrightness"];
+	if FIELDS.iter().all(|field| !params.contains_key(*field)) {
+		return LuminanceOffer::Absent;
+	}
+	let mut values = [0.0; 3];
+	for (value, field) in values.iter_mut().zip(FIELDS) {
+		let Some(parsed) = params.get(field).and_then(|value| value.parse::<f64>().ok()) else {
+			return LuminanceOffer::Invalid(field);
+		};
+		*value = parsed;
+	}
+	let [min_nits, max_nits, max_average_nits] = values;
+	match DisplayLuminance::try_from(DisplayLuminanceValues {
+		min_nits,
+		max_nits,
+		max_average_nits,
+	}) {
+		Ok(limits) => LuminanceOffer::Value(limits),
+		Err("min_nits") => LuminanceOffer::Invalid(FIELDS[0]),
+		Err("max_nits") => LuminanceOffer::Invalid(FIELDS[1]),
+		Err(_) => LuminanceOffer::Invalid(FIELDS[2]),
+	}
+}
 
 /// A validated `/launch` request.
 pub(super) struct LaunchRequest {
@@ -112,6 +167,7 @@ pub(super) fn resume_parameters(
 		.remove("surroundParams")
 		.and_then(|value| surround_layout(&value));
 	Ok(ResumeRequest {
+		observation: None,
 		client_identity,
 		scope,
 		resolution: display.as_ref().map(|mode| (mode.width, mode.height)),
@@ -240,7 +296,7 @@ fn client_options(params: &mut HashMap<String, String>, request: &str) -> Result
 			headphone_surround: on_or_off(params, "audioHeadphoneSurround"),
 		},
 		remembered_listening: Default::default(),
-		display_luminance: DisplayLuminance::from_params(params),
+		display_luminance: RubylightDisplayLuminance::from_params(params),
 		settings: Default::default(),
 		// Left for a launch's metadata, which describes it to the application.
 		sound_on_pc: params.get("localAudioPlayMode").is_some_and(|value| value == "1"),
@@ -266,4 +322,92 @@ pub(super) fn request_keys(params: &mut HashMap<String, String>, request: &str) 
 	};
 	SessionKeyData::from_params(&key, &key_id)
 		.map_err(|error| format!("Invalid key parameters in {request} request: {error}."))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn client_observation_keeps_only_product_hints_and_allowlisted_fields() {
+		let cases = [
+			("MoonlightEnhanced/1", "renamed", FamilyHint::MacEnhanced),
+			("Moonlight-VPlus/2", "my workstation", FamilyHint::QtVPlus),
+			(
+				"com.moonlight-stream.Moonlight/3 CFNetwork/123",
+				"",
+				FamilyHint::MoonlightApple,
+			),
+			("Moonlight/4", "VoidLink", FamilyHint::VoidLink),
+			("Moonlight/4", "Steam Deck", FamilyHint::Unknown),
+			("Mozilla/5 (VoidLink/2)", "VoidLink bedroom", FamilyHint::Unknown),
+			("NotVoidLink/1", "prefixVoidLink", FamilyHint::Unknown),
+			("VoidLink/not/a/version", "", FamilyHint::Unknown),
+			("", "", FamilyHint::Unknown),
+			("MoonlightEnhanced/1", "VoidLink", FamilyHint::Conflicting),
+		];
+		for (agent, name, family) in cases {
+			let mut params = HashMap::from([
+				("hdrMode".into(), "0".into()),
+				("rikey".into(), "private-test-value".into()),
+				("uniqueid".into(), "private-unit-test-id".into()),
+				("devicename".into(), "private-pairing-label".into()),
+			]);
+			if !name.is_empty() {
+				params.insert("clientname".into(), name.into());
+			}
+			let http = observe_http(&params, HttpPhase::Launch, FamilyHint::product(agent), true);
+			let summary = crate::session::client_observation::ClientObservation::new(http, None);
+			assert_eq!(summary.family(), family, "{agent} {name}");
+			assert!(summary.http.paired);
+			assert_eq!(summary.http.hdr_mode, Field::Value(0));
+			assert_eq!(summary.http.vrr, Field::Absent);
+			assert!(!format!("{summary:?}").contains("private-"));
+		}
+	}
+
+	#[test]
+	fn client_observation_preserves_valid_display_limits_and_identifies_bad_fields() {
+		let mut params = HashMap::from([
+			("minBrightness".into(), "0.001234".into()),
+			("maxBrightness".into(), "999.125".into()),
+			("maxAverageBrightness".into(), "400".into()),
+			("sdrBrightness".into(), "203".into()),
+		]);
+		let observe =
+			|params: &HashMap<String, String>| observe_http(params, HttpPhase::Resume, FamilyHint::Unknown, true);
+		let http = observe(&params);
+		let LuminanceOffer::Value(limits) = http.luminance_triplet else {
+			panic!("expected valid display luminance");
+		};
+		let values = DisplayLuminanceValues::from(limits);
+		assert_eq!(values.min_nits, 0.001234);
+		assert_eq!(values.max_nits, 999.125);
+		assert_eq!(values.max_average_nits, 400.0);
+		assert_eq!(http.sdr_white, Field::Value(()));
+		for value in ["NaN", "inf", "-inf", "0", "10001"] {
+			params.insert("maxBrightness".into(), value.into());
+			assert_eq!(
+				observe(&params).luminance_triplet,
+				LuminanceOffer::Invalid("maxBrightness")
+			);
+		}
+		params.remove("maxBrightness");
+		params.insert("sdrBrightness".into(), "1001".into());
+		let http = observe(&params);
+		assert_eq!(http.luminance_triplet, LuminanceOffer::Invalid("maxBrightness"));
+		assert_eq!(http.sdr_white, Field::Invalid);
+	}
+
+	#[test]
+	fn repeated_http_hdr_parameters_do_not_select_an_arbitrary_value() {
+		let params = super::super::parse_query(
+			"hdrMode=0&hdrMode=1&maxBrightness=900&minBrightness=0&maxAverageBrightness=400&maxBrightness=900",
+			true,
+		);
+		let http = observe_http(&params, HttpPhase::Resume, FamilyHint::Unknown, true);
+		assert_eq!(http.hdr_mode, Field::Invalid);
+		assert_eq!(http.luminance_triplet, LuminanceOffer::Invalid("maxBrightness"));
+		assert!(resume_parameters(&mut params.clone(), None, SessionScope::Any).is_err());
+	}
 }

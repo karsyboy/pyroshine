@@ -617,6 +617,56 @@ launch_timeout_secs = 10
 
 Desktop sessions have [session and login-screen limitations](TIPS.md#run-a-desktop-environment-for-a-full-remote-desktop).
 
+### Auto HDR for a Game Mode application
+
+Set Game Mode defaults under `[compositor.auto_hdr]` or **Settings → Video →
+Auto HDR**. In a manual `[[application]]` or a discovered game's
+`[[application_override]]`, omitted fields inherit those defaults. An
+explicit `"off"` disables expansion for the application. Save and restart
+Pyroshine before launching it. For example, to set a global peak for recognized SDR games:
+
+```toml
+[compositor.auto_hdr]
+auto_hdr_mode = "auto"
+auto_hdr_peak_nits = 750
+```
+
+On the paired client, select HDR and HEVC Main10 4:2:0. In **Clients → Edit
+profile**, leave a tuning field blank to inherit the application's resolved
+value. Client tuning can override the six numeric controls. The application
+and global settings select the mode and backend. The client can veto expansion
+at the next launch or resume. If client tuning makes the effective gray,
+white and peak inconsistent, Pyroshine logs the invalid combination and uses
+the application settings.
+
+The `auto` backend tries NVIDIA TrueHDR when its optional runtime is configured
+and the tuning fits its supported range. It uses Vulkan ITM if setup fails or
+the tuning requires ITM. `true_hdr` requires the runtime and reports setup
+failure for an eligible frame. You can inspect eligibility and the selected
+backend in the journal. [NVIDIA TrueHDR](NATIVE_PRESENTATION.md#optional-nvidia-truehdr).
+
+| Setting | Range or choices | Default |
+| --- | --- | --- |
+| `auto_hdr_mode` | `"off"`, `"auto"`, `"explicit_sdr"` | `"auto"` |
+| `auto_hdr_backend` | `"auto"`, `"vulkan_itm"`, `"true_hdr"` | `"auto"` |
+| `auto_hdr_peak_nits` | 100–10000 nit | 1000 |
+| `auto_hdr_sdr_white_nits` | 80–500 nit | 203 |
+| `auto_hdr_middle_gray_nits` | 1–200 nit | 36 |
+| `auto_hdr_intensity_percent` | 0–100% | 100 |
+| `auto_hdr_contrast_percent` | 50–200% | 100 |
+| `auto_hdr_saturation_percent` | 0–200% | 100 |
+
+Set middle gray below SDR white and SDR white below the peak. For example,
+to diagnose a standalone SDR application without a compositor game ID, add
+these fields to its entry.
+
+```toml
+auto_hdr_mode = "explicit_sdr"
+auto_hdr_backend = "vulkan_itm"
+auto_hdr_peak_nits = 750
+```
+
+
 ## `[desktop]`
 
 [Managed Desktop Mode](DESKTOP_MODE.md) takes over the existing KDE Plasma or

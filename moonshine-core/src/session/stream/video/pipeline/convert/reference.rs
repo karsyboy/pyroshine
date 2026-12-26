@@ -13,6 +13,7 @@
 //! may differ by one code where a value lies on a rounding boundary.
 
 use super::{ChromaSiting, ColorSpace, ConvertFormat};
+use crate::session::auto_hdr::AutoHdrParameters;
 
 /// Color conversion parameters of one frame.
 #[derive(Clone, Copy, Debug)]
@@ -83,6 +84,47 @@ fn bt709_to_bt2020([r, g, b]: [f64; 3]) -> [f64; 3] {
 	]
 }
 
+/// ITM on linear BT.2020 RGB. Reconstruct the chroma around the mapped
+/// luminance, shrinking its excursion only as much as the RGB cube requires.
+pub(super) fn inverse_tone_map(rgb: [f64; 3], itm: AutoHdrParameters) -> [f64; 3] {
+	let [r, g, b] = rgb.map(|c| c.clamp(0.0, 1.0));
+	let y = 0.2627 * r + 0.6780 * g + 0.0593 * b;
+	let white = f64::from(itm.sdr_white_nits);
+	let peak = f64::from(itm.peak_nits);
+	let gray = f64::from(itm.middle_gray_nits);
+	let intensity = f64::from(itm.intensity_percent) / 100.0;
+	if intensity == 0.0 || y == 0.0 {
+		return [r * white, g * white, b * white];
+	}
+	let contrast = f64::from(itm.contrast_percent) / 100.0;
+	let (x0, x1, y0, y1) = if y <= 0.18 {
+		(0.0, 0.18, 0.0, gray)
+	} else if y <= 0.75 {
+		(0.18, 0.75, gray, white)
+	} else {
+		(0.75, 1.0, white, peak)
+	};
+	let expanded = y0 + (y1 - y0) * ((y - x0) / (x1 - x0)).clamp(0.0, 1.0).powf(contrast);
+	let mapped = (1.0 - intensity) * y * white + intensity * expanded;
+	let limit = white + intensity * (peak - white);
+	let saturation = 1.0 + intensity * (f64::from(itm.saturation_percent) / 100.0 - 1.0);
+	let chroma = [r, g, b].map(|channel| (channel / y - 1.0) * mapped);
+	let amount = chroma.iter().fold(saturation, |gain, &delta| {
+		if delta > 0.0 {
+			gain.min((limit - mapped) / delta)
+		} else if delta < 0.0 {
+			gain.min(-mapped / delta)
+		} else {
+			gain
+		}
+	});
+	chroma.map(|delta| (mapped + amount * delta).clamp(0.0, limit))
+}
+
+pub(super) fn auto_hdr_signal(rgb: [f64; 3], itm: AutoHdrParameters) -> [f64; 3] {
+	inverse_tone_map(bt709_to_bt2020(rgb.map(srgb_to_linear)), itm).map(|nits| pq(nits / 10_000.0))
+}
+
 /// Normalized (Y, Cb + 1/2, Cr + 1/2), each clamped to [0, 1], of an RGB
 /// sample in the source's signal encoding.
 pub(crate) fn ycbcr(rgb: [f32; 3], color: Color) -> [f64; 3] {
@@ -90,6 +132,7 @@ pub(crate) fn ycbcr(rgb: [f32; 3], color: Color) -> [f64; 3] {
 	let scale = f64::from(color.sdr_white_nits) / 10_000.0;
 	let signal = match color.space {
 		ColorSpace::Bt709 | ColorSpace::Bt2020 => rgb,
+		ColorSpace::AutoHdr(itm) => auto_hdr_signal(rgb, itm),
 		ColorSpace::SrgbToBt2020Pq => bt709_to_bt2020(rgb.map(srgb_to_linear)).map(|c| pq(c * scale)),
 		ColorSpace::Bt709LinearToBt2020Pq => bt709_to_bt2020(rgb).map(|c| pq(c * scale)),
 		ColorSpace::Gamma22ToSrgb => rgb.map(|c| linear_to_srgb(c.clamp(0.0, 1.0).powf(2.2))),
@@ -116,7 +159,7 @@ pub(crate) fn ycbcr(rgb: [f32; 3], color: Color) -> [f64; 3] {
 /// the SDR reference white and premultiplied again.
 #[cfg(test)]
 pub(crate) fn layer_signal([r, g, b, a]: [f64; 4], color: Color) -> [f64; 4] {
-	if !matches!(color.space, ColorSpace::Bt2020) || a <= 0.0 {
+	if !matches!(color.space, ColorSpace::Bt2020 | ColorSpace::AutoHdr(_)) || a <= 0.0 {
 		return [r, g, b, a];
 	}
 	let scale = f64::from(color.sdr_white_nits) / 10_000.0;

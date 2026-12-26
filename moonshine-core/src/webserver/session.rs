@@ -1,5 +1,6 @@
 //! `/launch`, `/resume`, `/cancel` and `/bitrate`.
 
+use crate::session::client_observation::{FamilyHint, Field, HttpObservation, HttpPhase};
 use crate::session::{
 	APP_LAUNCH_HTTP_TIMEOUT_SECS, ClientOptions, SessionContext, SessionKeyData, SessionKeys, SessionScope,
 	application::{ApplicationConfig, SessionMode},
@@ -22,7 +23,7 @@ use std::{
 };
 
 use super::Webserver;
-use super::parameters::{LaunchRequest, request_keys, resume_parameters};
+use super::parameters::{LaunchRequest, observe_http, request_keys, resume_parameters};
 use super::replacement::REPLACEMENT_CONFIRMATION;
 use super::responses::{Rejection, bad_request, escape_xml, xml_document, xml_error, xml_response};
 
@@ -220,14 +221,24 @@ impl Webserver {
 		local_address: Option<SocketAddr>,
 		peer_address: SocketAddr,
 		client_identity: Option<String>,
+		agent: FamilyHint,
 	) -> Response<Full<Bytes>> {
+		let mut observation = observe_http(&params, HttpPhase::Launch, agent, client_identity.is_some());
 		// Validate every negotiated value before the session is touched.
 		let request = match self.launch_request(&mut params, peer_address) {
 			Ok(request) => request,
 			Err(rejection) => return rejection.response(),
 		};
 		let encrypted_rtsp = request.encrypted_rtsp;
-		match self.start_application(request, peer_address, client_identity).await {
+		if let Err(rejection) =
+			self.observe_paired_profile(&mut observation, client_identity.as_deref(), peer_address.ip())
+		{
+			return rejection.response();
+		}
+		match self
+			.start_application(request, peer_address, client_identity, observation)
+			.await
+		{
 			Ok(()) => self.session_started("gamesession", local_address, encrypted_rtsp, None),
 			Err(LaunchError::Rejected(rejection)) => rejection.response(),
 			Err(LaunchError::Failed { title, failure }) => self.launch_failed(&title, &failure),
@@ -245,6 +256,29 @@ impl Webserver {
 		LaunchRequest::parse(params, application_id, display, encrypted_rtsp)
 	}
 
+	fn observe_paired_profile(
+		&self,
+		observation: &mut HttpObservation,
+		identity: Option<&str>,
+		peer: IpAddr,
+	) -> Result<(), Rejection> {
+		if let Some(identity) = identity {
+			observation.profile = Some(
+				self.client_manager
+					.persistent_state()
+					.client_settings(identity)
+					.map_err(|error| {
+						tracing::warn!(%error, "Cannot read the paired client's profile");
+						Rejection::new(503, "Pairing state is unavailable")
+					})?
+					.profile
+					.unwrap_or_default(),
+			);
+			observation.server_info_agent = self.client_manager.take_server_info(identity, peer);
+		}
+		Ok(())
+	}
+
 	/// Start the requested application, replacing the running one if the client
 	/// confirmed that. Returns once it runs and waits for RTSP.
 	async fn start_application(
@@ -252,6 +286,7 @@ impl Webserver {
 		request: LaunchRequest,
 		peer_address: SocketAddr,
 		client_identity: Option<String>,
+		observation: HttpObservation,
 	) -> Result<(), LaunchError> {
 		let application_id = request.application_id;
 		// The session takes its own copy of the entry: later catalog refreshes
@@ -294,7 +329,9 @@ impl Webserver {
 			}
 		}
 
-		let hdr = request.hdr_mode == Some(true);
+		// An explicit HLG hint cannot initialize the virtual output as PQ.
+		let hdr =
+			request.hdr_mode == Some(true) && (!application.mode.is_game() || observation.hdr_mode != Field::Value(2));
 		if application.mode == SessionMode::Desktop && hdr {
 			// The client negotiates its codec profile before it launches. The
 			// stream keeps that format and carries the desktop's SDR frames
@@ -308,22 +345,26 @@ impl Webserver {
 			failure,
 		};
 		self.session_manager
-			.initialize_session(SessionContext {
-				application,
-				application_id,
-				launch_metadata,
-				resolution: (request.display.width, request.display.height),
-				refresh_rate: request.display.refresh_rate,
-				keys: SessionKeys::Keys(request.keys),
-				audio_channels: request.audio_channels,
-				audio_channel_mask: request.audio_channel_mask,
-				hdr,
-				hdr_mode: request.hdr_mode,
-				client_ip: peer_address.ip(),
-				client_identity,
-				options,
-				browser: None,
-			})
+			.initialize_session_observed(
+				SessionContext {
+					application,
+					application_id,
+					launch_metadata,
+					resolution: (request.display.width, request.display.height),
+					refresh_rate: request.display.refresh_rate,
+					keys: SessionKeys::Keys(request.keys),
+					audio_channels: request.audio_channels,
+					audio_channel_mask: request.audio_channel_mask,
+					hdr,
+					hdr_mode: request.hdr_mode,
+					output_luminance: None,
+					client_ip: peer_address.ip(),
+					client_identity,
+					options,
+					browser: None,
+				},
+				observation,
+			)
 			.await
 			.map_err(failed)?;
 		self.apply_permissions().await;
@@ -386,9 +427,13 @@ impl Webserver {
 		local_address: Option<SocketAddr>,
 		peer_address: SocketAddr,
 		client_identity: Option<String>,
+		agent: FamilyHint,
 	) -> Response<Full<Bytes>> {
 		let client = client_identity.clone();
-		match self.resume_session(&mut params, peer_address, client_identity).await {
+		match self
+			.resume_session(&mut params, peer_address, client_identity, agent)
+			.await
+		{
 			Ok(encrypted_rtsp) => {
 				let warning = match &client {
 					Some(client) => self.resume_warning(client).await,
@@ -407,6 +452,7 @@ impl Webserver {
 		params: &mut HashMap<String, String>,
 		peer_address: SocketAddr,
 		client_identity: Option<String>,
+		agent: FamilyHint,
 	) -> Result<bool, Rejection> {
 		// The whole request is validated before the session manager publishes
 		// keys or rotates authorization, so a malformed resume changes nothing.
@@ -414,6 +460,7 @@ impl Webserver {
 		let keys = request_keys(params, "resume")
 			.map_err(Rejection::invalid)?
 			.with_rtsp_encryption(encrypted_rtsp);
+		let mut observation = observe_http(params, HttpPhase::Resume, agent, client_identity.is_some());
 		let scope = self.session_scope(client_identity.as_deref());
 		let mut request = resume_parameters(params, client_identity, scope)?;
 		let application = match request.client_identity.as_deref() {
@@ -430,6 +477,8 @@ impl Webserver {
 		if !self.session_manager.admits_scope(&request.scope).await {
 			return Err(other_owner());
 		}
+		self.observe_paired_profile(&mut observation, request.client_identity.as_deref(), peer_address.ip())?;
+		request.observation = Some(observation);
 		// Complete admission before rotating the current authorization or keys.
 		self.reserve_rtsp_key(&keys).await?;
 		// A session that ended meanwhile is reported below.

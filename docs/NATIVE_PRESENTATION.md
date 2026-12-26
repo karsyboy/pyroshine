@@ -32,7 +32,12 @@ Descriptions are stored in Smithay's surface transaction cache. They latch
 with the buffer, including synchronized subsurfaces and delayed transactions.
 Unsetting a description, changing to SDR and destroying a surface clear its
 HDR state. Output/preferred-description notifications follow negotiated HDR
-changes on reconnect. A description on a different or hidden window cannot
+changes on reconnect. Game Mode also publishes changed [HDR display limits](CLIENT_INTEGRATION.md#hdr-display-luminance) on reconnect.
+A PQ output and its preferred surface description expose the target range
+and frame-average target from the current authorization. Wayland carries the
+minimum in 0.0001-nit units and the peak and average in whole nits. The PQ
+encoding range and 203-nit reference white retain their normal values. A
+description on a different or hidden window cannot
 provide the captured surface's metadata.
 
 ### The client's display
@@ -126,12 +131,164 @@ the output prevents a hidden HDR application from supplying metadata. When
 the target changes between SDR and HDR, each capture buffer is redrawn in
 full before reuse because the color conversion changes even for undamaged pixels.
 
-The current encoder late-overlay APIs describe SDR layers only. An HDR scene
-with a visible cursor/notification therefore uses color-aware compositor
-composition. A clean, eligible HDR surface still exports directly. This
-correctness requirement is a performance limitation for mixed-color overlays;
-it does not force every frame through composition. See
-[capture eligibility and Steam scene behavior](COMPOSITOR.md).
+The conventional converter can blend supported SDR cursor and notification
+layers over direct PQ at the SDR reference white. Other layers use
+color-aware compositor composition. See [capture eligibility and Steam
+scene behavior](COMPOSITOR.md).
+
+## Auto HDR eligibility
+
+Game Mode defaults to Automatic Auto HDR, which requires the compositor's
+game identity. Explicit SDR permits a standalone primary application with
+unknown game identity. The compositor excludes recognized Steam launcher
+windows, ambiguous scenes with multiple base windows or a visible HDR
+overlay, and native PQ or scRGB. Surface declarations determine color,
+including SDR on an undeclared FP16 buffer. A separable SDR cursor or overlay
+remains outside the candidate game layer.
+
+The authenticated device can block expansion for its next launch or resume.
+Eligibility requires negotiated HEVC Main10 4:2:0 PQ. An opaque,
+unscaled DMA-BUF that represents the whole game can go directly to the
+Vulkan input converter. When the game needs GLES composition, the converter
+applies the same curve to its sRGB base. Supported cursors and Steam
+notifications blend afterward in PQ at the configured SDR white. Auto HDR
+uses GLES for scaled games so sampling matches composite capture.
+
+When a visible SDR layer cannot be separated from an otherwise eligible
+game, the composed image uses fixed-white PQ with the stream's fallback
+HDR10 metadata. This keeps the PQ signal during the scene change and replaces
+the peak declared by the expansion. Native HDR takes precedence and retains its own metadata.
+Interactive Steam overlays, popups and surfaces that require color-aware
+composition follow the compositor's scene rules. An in-game HUD drawn in
+the game buffer follows the game's curve. Debug target `moonshine_core::auto_hdr`
+reports changes in source color, capture encoding, negotiated video and decision.
+[Per-application settings](CONFIGURATION.md#auto-hdr-for-a-game-mode-application).
+
+### Vulkan inverse tone mapping
+
+The shader decodes sRGB and converts the linear RGB to BT.2020. A continuous
+luminance curve maps input anchors `0`, `0.18`, `0.75` and `1` to black,
+middle gray, SDR white and peak in cd/m². Within each interval it raises the
+normalized input position to the contrast multiplier, then interpolates the
+two output anchors. Intensity interpolates between linear SDR at the set
+white and the expanded curve. At 0% the result is fixed-white PQ. At 100%
+the configured anchors take full effect.
+
+Saturation scales chroma around the mapped linear luminance. Its gain is
+limited to keep all RGB channels between black and the intensity-adjusted peak
+without moving luminance or changing the chroma direction. This keeps
+highlights within the BT.2020 gamut. The pipeline applies PQ once, then
+converts to HEVC luma and chroma. It signals the synthetic BT.2020/D65 target
+peak through static HDR10 mastering metadata. MaxCLL and MaxFALL remain
+unknown. Native HDR keeps its source metadata.
+
+The Vulkan converter test compares a neutral ramp, saturated patches and
+translucent cursor against the CPU reference. It then encodes HEVC Main10
+and compares samples decoded by FFmpeg. Game Mode device validation also
+covers original SDR, PQ and scRGB bypass, and reconnect with the same and
+different output settings.
+
+### Optional NVIDIA TrueHDR
+
+TrueHDR uses the NVIDIA Maxine VFX 1.3.1.0 Linux x86-64 runtime and the TrueHDR
+feature on the same GPU as Vulkan capture. Pyroshine loads the library only
+after it receives an eligible SDR frame. Configure the absolute path to the
+runtime's `libVideoFX.so` in `MOONSHINE_TRUEHDR_LIBRARY`. Make the matching VFX
+feature, model, and CUDA 12 dependencies available to the loader for the server
+process. Install these components separately from Pyroshine, using the
+runtime provider's installation instructions. A Core SDK without the TrueHDR
+feature cannot create the effect. The NVIDIA runtime requires the server's
+`HOME`, which the packaged systemd unit supplies through its login environment.
+
+For a packaged server, an administrator can use an instance drop-in. Adjust
+these example paths to the installed runtime and its dependencies. Use folders
+managed by the administrator and keep the library search path scoped to the
+service. Apply the unit after ongoing streams have ended.
+
+```ini
+[Service]
+Environment=MOONSHINE_TRUEHDR_LIBRARY=/usr/local/VideoFX/lib/libVideoFX.so
+Environment=LD_LIBRARY_PATH=/usr/local/VideoFX/lib:/usr/local/VideoFX/features/nvvfxtruehdr:/usr/local/VideoFX/external/cuda/lib
+```
+
+Set the [application backend](CONFIGURATION.md#auto-hdr-for-a-game-mode-application)
+to `"true_hdr"` to require it, or use `"auto"` to try it with ITM fallback on
+initialization failure. For TrueHDR, choose a peak from 400 to 2000 nit and
+retain 100% intensity and the default middle gray. Contrast and saturation
+use the NVIDIA effect's scale. SDR white applies to separable SDR layers.
+Check the `moonshine_core::auto_hdr` journal for the selected backend and any
+fallback. A processing failure with uncertain GPU ownership stops that stream.
+
+Vulkan prepares the SDR game as Rec.709 gamma 2.2 RGBA8. An opaque-FD buffer
+and two timeline semaphores share input and PQ RGB10A2 output with CUDA. The host
+checks CUDA stream completion with a bounded wait before submitting downstream
+Vulkan work, so a failed inference cannot leave an unsignaled GPU wait.
+The converter then composites late SDR layers and writes P010. The effect and
+CUDA stream are reused per GPU across epochs. Shared image and buffer resources
+belong to the current epoch.
+
+For a local Game Mode measurement, run `moonshine-bench --codec hevc --hdr`
+with `--auto-hdr-backend true_hdr` or `--auto-hdr-backend vulkan_itm` on the same
+SDR workload. The benchmark grants its loopback client permission to expand
+SDR when the backend flag is supplied. The actual backend appears in the
+journal. Client display verification requires a connected HDR client.
+
+
+### HDR luminance diagnostics
+
+Set `MOONSHINE_HDR_LUMINANCE=1` in the server process environment to measure
+conventional 10-bit PQ frames in Game Mode. It is off by default. Add
+`moonshine_core::hdr_luminance=trace` to `MOONSHINE_LOG` for peak and percentile
+records at packet enqueue. Each record names the authorization generation and
+frame number. Use the same log settings when comparing stream timings, and
+leave this trace off for GPU cost measurements.
+
+The converter measures visible BT.2020 RGB after scaling, HDR conversion and
+late layers, at the input to YCbCr conversion. ST 2084 converts each component
+to cd/m². The histogram uses linear-light BT.2020 luminance. It has a bucket for
+values below 0.25 cd/m² and eight logarithmic buckets per doubling above that
+point. Percentiles use the nearest rank and the midpoint on the logarithmic
+scale (0.125 cd/m² in the first bucket). Separate peaks report weighted
+luminance and the brightest RGB component. The measurement represents the
+pre-quantization signal, before chroma subsampling and compression.
+
+The optional analysis uses one GPU slot and one host readback slot of 1048
+bytes each. A transfer makes the result available at the conversion's existing
+timeline completion. The encoder passes an owned sample with the matching
+packet future under the normal frame credit. Missing or invalid samples,
+SDR frames, dropped frames and static re-encodes carry no measurement.
+Reconnect orders the new generation behind the old frames, and a rebuild
+releases the old slot. Enabling diagnostics alone leaves HDR signaling and
+bitstream metadata unchanged.
+
+The [hardware test](TESTING.md#hardware-tests) compares exact bin counts for
+known PQ and Auto HDR patterns with late layers, including odd widths and
+heights. Peak tolerance is 0.02 cd/m² plus 0.1% of the CPU reference. Percentile
+tolerance is the larger of 0.125 cd/m² and 4.5% for the bin estimate. The same
+test compares converter output bytes with analysis on and off and reports GPU
+p50, p95 and p99 at 1080p and 2160p.
+
+### HDR10+ metadata
+
+[Game Mode negotiation](CLIENT_INTEGRATION.md#dynamic-hdr-offers-in-game-mode)
+enables analysis for accepted HDR10+ streams on NVENC. It uses the same
+conversion slot to measure the maximum of each RGB component, mean MaxRGB
+with 0.1 cd/m² input steps, and the MaxRGB distribution. The distribution
+uses the luminance histogram's bin boundaries and clamps percentile estimates
+to the measured maximum. Content statistics use absolute ST 2084 units.
+The single-window Application 4 version 1 message leaves tone mapping to the
+receiver.
+
+The packet consumer adds one registered T.35 HEVC prefix SEI to a native PQ
+or Vulkan ITM access unit with a valid sample, before its first coded slice.
+Key frames retain MDCV and CLLI. An existing HDR10+ registration is preserved.
+A static re-encode carries the sample of the exact converted pixels it
+replays within the same authorization. A new capture replaces that sample,
+including on SDR, TrueHDR or missing measurements. A failed conversion or
+new authorization clears it. SDR, TrueHDR and frames without a valid
+matching sample use their ordinary signaling. Use `moonshine_core::hdr10_plus=trace` to
+correlate inserted SEI with the authorization generation and frame number
+before packetization. Confirm receipt and use separately on the decoder.
 
 ### HDR applications in an SDR stream
 
@@ -162,17 +319,17 @@ configured command. See the [upstream Wine release notes](https://github.com/win
 This selects the backend; it does not guarantee that a particular runtime/game
 can declare HDR.
 
-GE-Proton currently documents these per-game Steam launch options:
+For a GE-Proton build with automatic HDR detection, select Wine Wayland in
+the game's Steam launch options:
 
 ```text
-PROTON_ENABLE_WAYLAND=1 PROTON_ENABLE_HDR=1 %command%
+PROTON_ENABLE_WAYLAND=1 %command%
 ```
 
-Both options are needed for its native Wayland HDR path. This is specifically
-GE-Proton's supported mechanism, not a universal switch for every Valve Proton
-release. Choose a build documenting native Wayland support and check its
-[current options](https://github.com/GloriousEggroll/proton-ge-custom#options).
-Pyroshine does not force these variables or change the installed runtime.
+For Lutris, set `PROTON_ENABLE_WAYLAND=1` in the game's environment instead.
+GE-Proton detects HDR from the output when the game and presentation path
+support it. `PROTON_ENABLE_HDR` is a legacy override. Some games also
+require enabling HDR in their own settings. See [GE-Proton's HDR guidance](https://github.com/GloriousEggroll/proton-ge-custom#hdr).
 
 Wine's Wayland driver presents the game on a subsurface above a transparent
 placeholder toplevel. The compositor exports that subsurface directly when it
@@ -191,7 +348,7 @@ GE-Proton keeps Steam Input when the game's Steam Input setting is enabled. For
 an affected build, re-enable it per game:
 
 ```text
-PROTON_ENABLE_WAYLAND=1 PROTON_ENABLE_HDR=1 PROTON_NO_STEAMINPUT=0 %command%
+PROTON_ENABLE_WAYLAND=1 PROTON_NO_STEAMINPUT=0 %command%
 ```
 
 The application/runtime and Mesa's normal Wayland presentation implementation

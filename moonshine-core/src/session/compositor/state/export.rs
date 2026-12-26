@@ -7,10 +7,13 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use smithay::backend::renderer::damage::Error as DamageError;
+use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::{AsRenderElements, Element, Id, RenderElementStates};
+use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::{Bind, Renderer};
 use smithay::desktop::Window;
+use smithay::desktop::space::SpaceRenderElements;
 use smithay::desktop::utils::OutputPresentationFeedback;
 use smithay::input::pointer::{CursorImageAttributes, CursorImageStatus};
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
@@ -22,9 +25,11 @@ use smithay::wayland::seat::WaylandFocus;
 use super::MoonshineCompositor;
 use super::elements::{OutputRenderElements, SceneRenderList, SceneTransform, place_element, visible_hdr_source};
 use super::scene::{SceneLayers, hidden_behind_focus};
+use crate::session::auto_hdr::{Expansion, Scene, SdrToHdr};
+use crate::session::capture::admission::OverlayCaps;
 use crate::session::compositor::admission::{CaptureCredit, CaptureSendError};
 use crate::session::compositor::capture::{DirectReject, prepare_capture_recycling};
-use crate::session::compositor::frame::{CaptureOrigin, CapturePath, ExportedFrame, FrameColorSpace};
+use crate::session::compositor::frame::{CaptureOrigin, CapturePath, ExportedFrame, FrameColorSpace, FrameOverlays};
 
 const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// Completion flags kept for reuse.
@@ -32,6 +37,17 @@ const SPARE_FLAGS: usize = 4;
 
 /// The frame could not be rendered and must not be published.
 struct NotRendered;
+
+#[derive(Default)]
+struct SceneObservation {
+	has_primary: bool,
+	other_base: bool,
+	window_overlay: bool,
+	notification: Option<usize>,
+	cursor_count: usize,
+	hdr_overlay: bool,
+	covered: bool,
+}
 
 impl MoonshineCompositor {
 	/// Capture for a refresh tick (`send_callbacks`) or a deferred slot.
@@ -189,13 +205,85 @@ impl MoonshineCompositor {
 			self.stats.gpu_timer.begin(&mut self.renderer);
 		}
 		let scale = Scale::from(self.output.current_scale().fractional_scale());
-		let mut elements = self.scene_elements(cursor, scale);
-		let hdr_source = self.visible_hdr_surface(&elements, scale);
-		let color_space = if hdr_source.is_some() {
+		let observe = self.auto_hdr.observes_scene();
+		let observed_cursor = observe.then(|| cursor.clone());
+		let (mut elements, scene) = self.scene_elements(cursor, scale, observe);
+		let hdr_source = (self.hdr || observe)
+			.then(|| self.visible_hdr_surface(&elements, scale))
+			.flatten();
+		let color_space = if self.hdr && hdr_source.is_some() {
 			FrameColorSpace::Bt2020Pq
 		} else {
 			FrameColorSpace::Srgb
 		};
+		let mut overlays = FrameOverlays::default();
+		let mut overlay_hold = None;
+		let mut sdr_to_hdr = None;
+		if let Some(scene) = scene {
+			let source = hdr_source
+				.as_ref()
+				.and_then(|surface| {
+					self.color_management
+						.as_ref()
+						.map(|colors| colors.surface_color_space(surface))
+				})
+				.unwrap_or_default();
+			let primary = self.auto_hdr_primary(self.focus.window.as_ref().filter(|_| scene.has_primary));
+			let mut base = Scene {
+				primary,
+				source,
+				mixed: scene.other_base || scene.hdr_overlay,
+				inseparable_overlay: scene.window_overlay,
+			};
+			let has_layers = scene.notification.is_some() || scene.cursor_count != 0;
+			let caps = self.frame_tx.overlay_caps();
+			if has_layers
+				&& caps.contains(OverlayCaps::PQ_SOURCE)
+				&& self
+					.auto_hdr
+					.decision(base)
+					.and_then(Expansion::conversion)
+					.is_some_and(SdrToHdr::expands)
+			{
+				if scene.notification.is_some()
+					&& let Ok(Some((layer, hold))) = self.notification_overlay()
+				{
+					overlays[0] = Some(layer);
+					overlay_hold = hold;
+				}
+				if scene.cursor_count != 0 && self.input_output_scale().is_none() {
+					overlays[1] = observed_cursor.as_ref().and_then(|cursor| self.cursor_overlay(cursor));
+				}
+			}
+			base.inseparable_overlay |= (scene.notification.is_some() && overlays[0].is_none())
+				|| (scene.cursor_count != 0 && overlays[1].is_none())
+				|| !caps.draws(&overlays);
+			sdr_to_hdr = self
+				.auto_hdr
+				.observe(base, color_space, scene.window_overlay || has_layers)
+				.and_then(Expansion::conversion);
+			if sdr_to_hdr.is_some_and(SdrToHdr::expands) {
+				let notification = scene.notification.filter(|_| overlays[0].is_some());
+				let cursor_count = if overlays[1].is_some() { scene.cursor_count } else { 0 };
+				match &mut elements {
+					SceneRenderList::Unscaled(list) => {
+						if let Some(index) = notification {
+							list.remove(index);
+						}
+						list.drain(..cursor_count);
+					},
+					SceneRenderList::Scaled(list) => {
+						if let Some(index) = notification {
+							list.remove(index);
+						}
+						list.drain(..cursor_count);
+					},
+				}
+			} else {
+				overlays = FrameOverlays::default();
+				overlay_hold = None;
+			}
+		}
 		self.convert_colors(&mut elements, color_space);
 		let drawn = self.draw(idx, elements, scale);
 		self.stats.gpu_timer.end(&mut self.renderer);
@@ -209,9 +297,18 @@ impl MoonshineCompositor {
 		let slot = self.buffers.slots[idx].as_ref().expect("acquired capture slot");
 		let consumed = slot.consumed.clone();
 		let hdr_metadata = hdr_source
+			.filter(|_| self.hdr)
 			.as_ref()
 			.and_then(|s| self.color_management.as_ref()?.surface_hdr_metadata(s));
 		let mut frame = ExportedFrame::from_dmabuf(&slot.dmabuf, idx, consumed.clone(), color_space, hdr_metadata);
+		frame.sdr_to_hdr = sdr_to_hdr;
+		let late_notification = overlays[0].is_some();
+		frame.overlays = overlays;
+		// The GLES fence covers the base. The converter reads the notification
+		// under the same consumption flag as that base.
+		if let Some((id, buffer)) = overlay_hold {
+			self.scanout.held.push((consumed.clone(), id, buffer));
+		}
 		frame.composition_started_at = Some(composition_started_at);
 		frame.origin = CaptureOrigin {
 			path: CapturePath::Composited,
@@ -243,7 +340,7 @@ impl MoonshineCompositor {
 			},
 		};
 
-		let feedback = self.composited_feedback(states.as_ref());
+		let feedback = self.composited_feedback(states.as_ref(), late_notification);
 		// Frame callbacks and feedback go out once the render finished, as when
 		// this thread waited for it: sent earlier, they let the client's next
 		// frame reach the GPU ahead of this render and delay the capture.
@@ -297,7 +394,12 @@ impl MoonshineCompositor {
 	}
 
 	/// Everything visible, in front-to-back order: the cursor, then the windows.
-	fn scene_elements(&mut self, cursor: CursorImageStatus, scale: Scale<f64>) -> SceneRenderList {
+	fn scene_elements(
+		&mut self,
+		cursor: CursorImageStatus,
+		scale: Scale<f64>,
+		observe: bool,
+	) -> (SceneRenderList, Option<SceneObservation>) {
 		// Steam overlays and external overlays have their own transforms; every
 		// other window shares the focus window's, and the cursor follows the
 		// transform of the window it points into.
@@ -336,6 +438,45 @@ impl MoonshineCompositor {
 			meta.map_or(1.0, |m| m.opacity as f32 / 255.0)
 		};
 
+		let mut scene = observe.then(|| SceneObservation {
+			cursor_count: cursor_elements.len(),
+			..Default::default()
+		});
+		let colors = self.color_management.as_ref();
+		let bounds = Rectangle::from_size((self.width as i32, self.height as i32).into());
+		let mut observe_element =
+			|element: &SpaceRenderElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>,
+			 window: &Window,
+			 transform,
+			 index| {
+				let Some(scene) = scene.as_mut().filter(|scene| !scene.covered) else {
+					return;
+				};
+				let element = place_element(element, transform, scale.x);
+				let geometry = element.geometry(scale);
+				if element.alpha() == 0.0 || geometry.is_empty() || !geometry.overlaps(bounds) {
+					return;
+				}
+				if focus.window.as_ref() == Some(window) {
+					scene.has_primary = true;
+				} else if layers.upper.contains(&Some(window)) || layers.decorations.contains(window) {
+					scene.hdr_overlay |= colors.is_some_and(|colors| colors.element_color_space(element.id()).is_hdr());
+					if focus.notification.as_ref() == Some(window) {
+						// Inspect the game beneath the notification; this element may
+						// be lifted out of the GLES draw. More than one needs GLES.
+						scene.window_overlay |= scene.notification.replace(index).is_some();
+						return;
+					}
+					scene.window_overlay = true;
+				} else {
+					scene.other_base = true;
+				}
+				scene.covered = element
+					.opaque_regions(scale)
+					.iter()
+					.any(|region| Rectangle::new(region.loc + geometry.loc, region.size).contains_rect(bounds));
+			};
+
 		if !has_transforms {
 			let mut elements = cursor_elements;
 			Self::scene_render_elements(
@@ -344,9 +485,12 @@ impl MoonshineCompositor {
 				&self.output,
 				layers,
 				opacity,
-				|e, _| elements.push(OutputRenderElements::Space(e, None)),
+				|e, window| {
+					observe_element(&e, window, None, elements.len());
+					elements.push(OutputRenderElements::Space(e, None));
+				},
 			);
-			return SceneRenderList::Unscaled(elements);
+			return (SceneRenderList::Unscaled(elements), scene);
 		}
 		let transform_of = |window: &Window| -> Option<SceneTransform> {
 			let layers = [&focus.overlay, &focus.notification, &focus.external_overlay];
@@ -362,9 +506,13 @@ impl MoonshineCompositor {
 			&self.output,
 			layers,
 			opacity,
-			|e, window| elements.push((OutputRenderElements::Space(e, None), transform_of(window))),
+			|e, window| {
+				let transform = transform_of(window);
+				observe_element(&e, window, transform, elements.len());
+				elements.push((OutputRenderElements::Space(e, None), transform));
+			},
 		);
-		SceneRenderList::Scaled(elements)
+		(SceneRenderList::Scaled(elements), scene)
 	}
 
 	/// The focused application's surface with an HDR description that is visible
@@ -374,9 +522,6 @@ impl MoonshineCompositor {
 	/// HDR declaration back to sRGB here; direct export refuses that case
 	/// (`ForcedComposition`) because composition is the conversion.
 	fn visible_hdr_surface(&self, elements: &SceneRenderList, scale: Scale<f64>) -> Option<WlSurface> {
-		if !self.hdr {
-			return None;
-		}
 		let window = self.focus.window.as_ref()?;
 		if !self.space.elements().any(|w| w == window) {
 			return None;
@@ -502,7 +647,11 @@ impl MoonshineCompositor {
 	///
 	/// Native Wayland clients can wait for it before submitting again, even when
 	/// their buffers are composited rather than scanned out.
-	fn composited_feedback(&self, states: Option<&RenderElementStates>) -> OutputPresentationFeedback {
+	fn composited_feedback(
+		&self,
+		states: Option<&RenderElementStates>,
+		late_notification: bool,
+	) -> OutputPresentationFeedback {
 		let mut feedback = OutputPresentationFeedback::new(&self.output);
 		let Some(states) = states else {
 			return feedback;
@@ -510,7 +659,11 @@ impl MoonshineCompositor {
 		for window in self.space.elements() {
 			window.take_presentation_feedback(
 				&mut feedback,
-				|surface, _| states.element_was_presented(surface).then(|| self.output.clone()),
+				|surface, _| {
+					(states.element_was_presented(surface)
+						|| (late_notification && self.focus.notification.as_ref() == Some(window)))
+					.then(|| self.output.clone())
+				},
 				|_, _| wp_presentation_feedback::Kind::empty(),
 			);
 		}

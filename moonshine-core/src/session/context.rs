@@ -153,6 +153,7 @@ pub struct SessionContext {
 	/// Sunshine-family clients (Nightjar) ask for 10-bit SDR alongside an
 	/// ANNOUNCE `dynamicRangeMode=1`, which alone means 10-bit (see `rtsp`).
 	pub hdr_mode: Option<bool>,
+	pub output_luminance: Option<moonshine_management::dto::ResolvedLuminance>,
 
 	/// Address of the paired client that authenticated the original launch.
 	/// The current launch/resume client is owned by `StreamAuthorization`;
@@ -188,6 +189,7 @@ pub(crate) enum SessionScope {
 /// values are retained to drive and diagnose compositor/capture changes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ResumeRequest {
+	pub observation: Option<super::client_observation::HttpObservation>,
 	pub client_identity: Option<String>,
 	/// Whose session the client may resume.
 	pub scope: SessionScope,

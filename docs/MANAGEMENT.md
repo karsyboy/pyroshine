@@ -211,6 +211,29 @@ to the next game it starts.
 For certificate details and revoking from a terminal, see
 [security administration](SECURITY_ADMINISTRATION.md#revoke-a-client).
 
+To assign a Game Mode profile:
+
+1. Under **Clients → Paired clients**, match the device by its certificate
+   fingerprint and choose **Stream settings → HDR and compatibility**.
+2. Select a **Family**, or leave it on **Auto** to use hints from the next
+   launch or resume. Select **Auto**, **Standard**, or **Foundation** in
+   **Compatibility**. Standard keeps historical behavior. All three modes
+   currently use the existing client and host capability negotiation.
+3. For **HDR display luminance**, choose **Automatic** to use the current
+   client report or host reference. Choose **Manual** to enter the minimum,
+   peak and maximum average for this display in nits.
+4. For **Auto HDR permission**, choose **Block SDR expansion** to veto it for
+   this certificate, or **Follow application setting** to use the game
+   profile.
+5. Choose **Save profile**. The saved row updates immediately. **Active profile** shows the profile in use and where the family came from.
+   To apply a change while playing, disconnect and resume from that client.
+
+The game inherits the global mode and backend unless its profile specifies
+them. The paired client can override peak, SDR white, middle gray, intensity,
+contrast and saturation. Leave a field blank to inherit it. The veto takes
+precedence over the application's mode. Renaming a device retains its profile.
+Revoking it removes the profile along with its pairing.
+
 ## Play in the browser
 
 **Play** streams an application to the browser you are using, without

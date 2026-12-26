@@ -14,7 +14,7 @@ use std::net::IpAddr;
 use super::native_api;
 use super::network_path;
 use super::responses::escape_xml;
-use super::{Webserver, bandwidth, path_test};
+use super::{FamilyHint, Webserver, bandwidth, path_test};
 
 // The negative fourth value is to indicate that we are following the protocol introduced with Sunshine.
 const SERVERINFO_APP_VERSION: &str = "7.1.431.-1";
@@ -27,11 +27,15 @@ const MAX_LUMA_PIXELS_HEVC: u32 = 1_869_449_984;
 impl Webserver {
 	/// `/serverinfo`: what clients read before and after pairing. Fields left
 	/// empty or constant are ones Moonlight expects but does not use.
-	pub(super) async fn server_info(&self, caller: &Caller) -> Response<Full<Bytes>> {
+	pub(super) async fn server_info(&self, caller: &Caller, agent: FamilyHint) -> Response<Full<Bytes>> {
 		let session = self.session_manager.get_session_context().await;
 		// The HTTPS route has already checked trust in the peer certificate.
 		// Plain HTTP discovery always reports an unpaired client.
 		let paired = caller.https;
+		if let Some(fingerprint) = caller.fingerprint.as_deref().filter(|_| paired) {
+			self.client_manager
+				.record_server_info(fingerprint, caller.address.ip(), agent);
+		}
 		let local_ip = caller.local_address.map(|address| address.ip().to_string());
 
 		let mut info = Fields::default();

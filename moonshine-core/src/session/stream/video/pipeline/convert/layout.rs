@@ -4,6 +4,7 @@ use ash::vk;
 use pixelforge::Codec;
 
 use super::reference;
+use crate::session::auto_hdr::AutoHdrParameters;
 
 /// Pixels per shader invocation in the buffer shader (one 4x2 block).
 const BLOCK_WIDTH: u32 = 4;
@@ -112,13 +113,6 @@ pub(crate) enum ColorSpace {
 	Bt2020,
 	/// sRGB input to BT.2020 + PQ: SDR content in an HDR stream. Applies the
 	/// inverse sRGB EOTF, BT.709 to BT.2020 gamut mapping and the PQ OETF.
-	#[cfg_attr(
-		not(test),
-		expect(
-			dead_code,
-			reason = "shader mode verified by the reference tests; no capture path selects it"
-		)
-	)]
 	SrgbToBt2020Pq,
 	/// scRGB input (linear BT.709, FP16) to BT.2020 + PQ, for
 	/// `VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT` content. The input is already
@@ -132,6 +126,8 @@ pub(crate) enum ColorSpace {
 	/// BT.709/BT.601 video-transfer input (BT.709 primaries), decoded per
 	/// BT.1886 (gamma 2.4) and re-encoded with the sRGB transfer.
 	Bt1886ToSrgb,
+	/// Inverse tone mapping of a captured SDR base to BT.2020 PQ.
+	AutoHdr(AutoHdrParameters),
 }
 
 pub(super) fn color_space_code(color_space: ColorSpace) -> u32 {
@@ -142,6 +138,7 @@ pub(super) fn color_space_code(color_space: ColorSpace) -> u32 {
 		ColorSpace::Bt709LinearToBt2020Pq => 3,
 		ColorSpace::Gamma22ToSrgb => 4,
 		ColorSpace::Bt1886ToSrgb => 5,
+		ColorSpace::AutoHdr(_) => 6,
 	}
 }
 

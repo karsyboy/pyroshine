@@ -132,6 +132,7 @@ pub(crate) struct MoonshineCompositor {
 	color_shaders: ColorShaders,
 	/// The target transfer function is part of every composited pixel.
 	composition_color_space: FrameColorSpace,
+	pub(super) auto_hdr: scene::AutoHdrDiagnostics,
 	/// Scaling mode used to fit the focused window to the output.
 	pub upscale_scaler: UpscaleScaler,
 	/// Texture filter used when scaling.
@@ -297,9 +298,6 @@ impl MoonshineCompositor {
 		// The previous limiter phase belongs to the old rate.
 		let interval = self.refresh_interval();
 		self.pacing.limiter.set_interval(interval);
-		if let Some(color_management) = self.color_management.as_mut() {
-			color_management.reconfigure(hdr);
-		}
 
 		self.redraw_output();
 		self.resize_windows_to_output();
@@ -389,6 +387,7 @@ impl MoonshineCompositor {
 				&display_handle,
 				hdr,
 				context.display_luminance,
+				context.output_luminance,
 			)),
 			deferred_info_done: Vec::new(),
 			_globals: globals,
@@ -406,6 +405,11 @@ impl MoonshineCompositor {
 			damage_tracker: OutputDamageTracker::from_output(&output),
 			color_shaders: graphics.color_shaders,
 			composition_color_space: FrameColorSpace::Srgb,
+			auto_hdr: scene::AutoHdrDiagnostics::new(
+				crate::session::auto_hdr::AutoHdrConfig::game_mode_defaults()
+					.with_overrides(config.auto_hdr)
+					.with_overrides(context.auto_hdr),
+			),
 			upscale_scaler: UpscaleScaler::from_env(),
 			upscale_filter: TextureFilter::Linear,
 			applied_upscale_filter: None,

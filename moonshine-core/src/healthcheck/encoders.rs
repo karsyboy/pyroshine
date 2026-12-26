@@ -33,6 +33,29 @@ pub(super) fn check_codecs(report: &mut HealthReport, context: Option<&VideoCont
 	summarize(report, &offer, start);
 }
 
+pub(super) fn check_true_hdr_environment(report: &mut HealthReport, context: Option<&VideoContext>) {
+	let Some(environment) = convert::true_hdr_environment() else {
+		return;
+	};
+	let result = environment.and_then(|()| {
+		let Some(context) = context else {
+			return Err("The Vulkan capture GPU is unavailable".into());
+		};
+		if context.device_properties().vendor_id != 0x10de {
+			return Err("The capture GPU is not NVIDIA".into());
+		}
+		Ok(())
+	});
+	match result {
+		Ok(()) => report.add_passed(
+			"TrueHDR environment",
+			"Library is readable on an NVIDIA host. Runtime loads on eligible SDR capture.".into(),
+			0,
+		),
+		Err(error) => report.add_warn("TrueHDR environment", error, 0),
+	}
+}
+
 /// What the host can offer to clients.
 #[derive(Default)]
 struct Offer {

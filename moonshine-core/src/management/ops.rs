@@ -255,7 +255,7 @@ impl Management {
 
 	/// Set how a paired client's streams differ from the configuration, from its
 	/// next launch or resume.
-	pub(crate) fn op_set_client_settings(
+	pub(crate) async fn op_set_client_settings(
 		&self,
 		fingerprint: &str,
 		settings: ClientSettings,
@@ -263,6 +263,7 @@ impl Management {
 	) -> Result<(), ManagementError> {
 		let fingerprint = self::fingerprint(fingerprint)?;
 		crate::clients::settings::validate(&settings).map_err(|error| ManagementError::Invalid(format!("{error}.")))?;
+		let _authorization = self.clients.authorization_gate.write().await;
 		self.clients
 			.set_settings(&fingerprint, &settings)
 			.map_err(|error| match error {
