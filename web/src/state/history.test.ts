@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { HistoryEntry, HistoryPage } from "../api/types";
-import { withEnded, withOlder } from "./history";
+import { withEnded, withNewest, withOlder } from "./history";
 
 const session = (id: number, started = id * 1000, ended: number | null = started + 500): HistoryEntry => ({
   id,
@@ -66,5 +66,35 @@ describe("older sessions", () => {
 
   it("follow a history that got shorter", () => {
     expect(withOlder(page([session(3), session(2)], 5), page([], 2)).total).toBe(2);
+  });
+});
+
+describe("the newest sessions after the connection was lost", () => {
+  const listed = page([session(4, 4000, null), session(3), session(2), session(1)]);
+
+  it("shows what ended and what started, and keeps the older sessions listed", () => {
+    const shown = withNewest(listed, page([session(6), session(5), session(4), session(3)], 6));
+    expect(shown.entries).toEqual([6, 5, 4, 3, 2, 1].map((id) => session(id)));
+    expect(shown.total).toBe(6);
+  });
+
+  it("keeps the list order after the clock went back", () => {
+    // Session 5 belongs between 3 and 2; session 6 is older than all, so "Show older" brings it.
+    const shown = withNewest(listed, page([session(4), session(3), session(5, 2500)], 6));
+    expect(ids(shown)).toEqual([4, 3, 5, 2, 1]);
+    expect(shown.total).toBe(6);
+  });
+
+  it("drops sessions that were removed", () => {
+    expect(ids(withNewest(listed, page([session(4), session(2)], 3)))).toEqual([4, 2, 1]);
+    expect(ids(withNewest(listed, page([session(4), session(2)])))).toEqual([4, 2]);
+    expect(ids(withNewest(listed, page([session(5)])))).toEqual([5]);
+    expect(ids(withNewest(listed, page([])))).toEqual([]);
+  });
+
+  it("starts over when more sessions are new than one answer holds", () => {
+    const shown = withNewest(listed, page([session(9), session(8)], 9));
+    expect(ids(shown)).toEqual([9, 8]);
+    expect(shown.total).toBe(9);
   });
 });

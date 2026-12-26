@@ -25,7 +25,7 @@ import type { HistoryEntry, HistoryPage } from "../api/types";
 import { ConfirmDialog, Facts, Hint, PageHeader } from "../components/common";
 import { SessionCharts, timelineWindows } from "../components/LiveCharts";
 import { useDaemon } from "../state/daemon";
-import { withEnded, withOlder } from "../state/history";
+import { withEnded, withNewest, withOlder } from "../state/history";
 import { bitrate, channels, duration, micros, percent, relative } from "../util/format";
 import { fecPolicy, pacingDescription } from "../util/transport";
 
@@ -340,7 +340,7 @@ export function SessionDetail({ entry, previous }: { entry: HistoryEntry; previo
 }
 
 export function HistoryPageView({ selected, navigate }: { selected: number | null; navigate: (to: string) => void }) {
-  const { lastHistoryEntry, notify } = useDaemon();
+  const { connected, lastHistoryEntry, notify } = useDaemon();
   const [page, setPage] = useState<HistoryPage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -366,11 +366,12 @@ export function HistoryPageView({ selected, navigate }: { selected: number | nul
     }
   }, []);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (keepOlder = false) => {
     try {
       const first = await read();
       if (!first) return;
-      setPage(ended.current.reduce(withEnded, first));
+      const since = ended.current;
+      setPage((current) => since.reduce(withEnded, keepOlder && current ? withNewest(current, first) : first));
       setError(null);
     } catch (e) {
       setError(errorMessage(e));
@@ -380,6 +381,13 @@ export function HistoryPageView({ selected, navigate }: { selected: number | nul
   useEffect(() => {
     void load();
   }, [load]);
+
+  // The end of a session is announced only once, so a page that was cut off asks again.
+  const missed = useRef(!connected);
+  useEffect(() => {
+    if (connected && missed.current) void load(true);
+    missed.current = !connected;
+  }, [connected, load]);
 
   // A session that just ended is shown without reloading. One that ended before this page opened
   // is in the first answer, or was cleared.
@@ -400,7 +408,8 @@ export function HistoryPageView({ selected, navigate }: { selected: number | nul
       setDetail(null);
       return;
     }
-    if (loaded) setDetail(loaded);
+    // Pages carry no timeline; keep the one on screen until the session is fetched again.
+    if (loaded) setDetail((shown) => (shown?.id === loaded.id ? { ...loaded, timeline: shown.timeline } : loaded));
     if (!pageReady) return;
     let current = true;
     api.historyEntry(selected).then(
