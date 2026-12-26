@@ -93,6 +93,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **A device can be kept from ending another device's session.** Any paired device could quit, replace or take over the session of another one, or end it by unpairing itself. Turn off **Use other devices' sessions** for a device to prevent that.
 - **Unsaved settings survive a lost connection.** When a phone locked or the network dropped for a moment, the **Settings** page threw away everything you had not saved. It now keeps your changes, and says so if the settings were changed somewhere else in the meantime. The page also no longer reads the settings over and over after you saved, edited `config.toml` by hand and came back to it.
 - **Session history shows every session after the clock was corrected.** When the PC's clock went back between sessions, **Show older sessions** left some out and repeated others.
+- **A session that ends is no longer shown as running** in a session history that was open meanwhile. Until now it stayed so until you refreshed the page.
 
 ## [v0.26.0] - 2026-12-22
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
@@ -25,6 +25,7 @@ import type { HistoryEntry, HistoryPage } from "../api/types";
 import { ConfirmDialog, Facts, Hint, PageHeader } from "../components/common";
 import { SessionCharts, timelineWindows } from "../components/LiveCharts";
 import { useDaemon } from "../state/daemon";
+import { withEnded, withOlder } from "../state/history";
 import { bitrate, channels, duration, micros, percent, relative } from "../util/format";
 import { fecPolicy, pacingDescription } from "../util/transport";
 
@@ -348,30 +349,46 @@ export function HistoryPageView({ selected, navigate }: { selected: number | nul
   const [confirmClear, setConfirmClear] = useState(false);
   const [detail, setDetail] = useState<HistoryEntry | null>(null);
 
-  const load = useCallback(async () => {
+  const requests = useRef(0);
+  /// Sessions that ended since the last request; its answer may still show them running.
+  const ended = useRef<HistoryEntry[]>([]);
+
+  /// Read a page; `undefined` when a newer request replaced this one.
+  const read = useCallback(async (before?: number) => {
+    const request = ++requests.current;
+    ended.current = [];
     setLoading(true);
     try {
-      setPage(await api.history(PAGE));
+      const answer = await api.history(PAGE, before);
+      return request === requests.current ? answer : undefined;
+    } finally {
+      if (request === requests.current) setLoading(false);
+    }
+  }, []);
+
+  const load = useCallback(async () => {
+    try {
+      const first = await read();
+      if (!first) return;
+      setPage(ended.current.reduce(withEnded, first));
       setError(null);
     } catch (e) {
       setError(errorMessage(e));
-    } finally {
-      setLoading(false);
     }
-  }, []);
+  }, [read]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
-  // A session that just ended appears without reloading.
+  // A session that just ended is shown without reloading. One that ended before this page opened
+  // is in the first answer, or was cleared.
+  const seen = useRef(lastHistoryEntry);
   useEffect(() => {
-    if (!lastHistoryEntry) return;
-    setPage((current) =>
-      current && !current.entries.some((entry) => entry.id === lastHistoryEntry.id)
-        ? { ...current, total: current.total + 1, entries: [lastHistoryEntry, ...current.entries] }
-        : current,
-    );
+    if (!lastHistoryEntry || lastHistoryEntry === seen.current) return;
+    seen.current = lastHistoryEntry;
+    ended.current = [...ended.current, lastHistoryEntry];
+    setPage((current) => current && withEnded(current, lastHistoryEntry));
   }, [lastHistoryEntry]);
 
   // The page's copy shows at once; the session itself is fetched for its graphs (pages carry no
@@ -401,14 +418,13 @@ export function HistoryPageView({ selected, navigate }: { selected: number | nul
 
   const loadOlder = async () => {
     if (!page || page.entries.length === 0) return;
-    setLoading(true);
     try {
-      const older = await api.history(PAGE, page.entries[page.entries.length - 1].id);
-      setPage({ ...older, entries: [...page.entries, ...older.entries] });
+      const older = await read(page.entries[page.entries.length - 1].id);
+      if (!older) return;
+      const since = ended.current;
+      setPage((current) => current && since.reduce(withEnded, withOlder(current, older)));
     } catch (e) {
       notify("error", errorMessage(e));
-    } finally {
-      setLoading(false);
     }
   };
 
