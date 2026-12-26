@@ -273,37 +273,19 @@ fn pacing_schedule(
 	}
 }
 
-/// Rebase after observed readiness waits or a chunk overrun that consumed the
-/// next slot. Ordinary healthy send cost does not extend every pacing interval.
-#[cfg_attr(not(test), allow(dead_code))]
-fn rebase_after_chunk(
-	origin: Instant,
-	duration: Duration,
-	preceding: u64,
-	chunk_wire: u64,
-	total: u64,
-	completed: Instant,
-	waited: bool,
-) -> Option<Instant> {
-	if duration.is_zero() {
-		return None;
-	}
-	let offset = scaled_duration(duration, preceding, total);
-	let next = origin + scaled_duration(duration, preceding.saturating_add(chunk_wire), total);
-	if waited || completed >= next {
-		Some(completed.checked_sub(offset).unwrap_or(completed))
-	} else {
-		None
-	}
-}
-
 /// Chunk-level transmit schedule within one frame's pacing window.
 ///
 /// Minor timer wakeup jitter while the frame deadline still has headroom is
 /// absorbed across the remaining chunks (up to [`LATE_FRAME_MAX_SPEEDUP`]) so
 /// one slipped wakeup cannot stretch every remaining chunk past the next
-/// capture slot. Actual kernel `WouldBlock` backpressure or stalls past the
-/// frame deadline rebase at 1x so overdue chunks never dump in a microburst.
+/// capture slot. After actual kernel `WouldBlock` backpressure, or a stall far
+/// past the frame deadline, the rest of the frame moves back by the stall and
+/// keeps the spacing it had, so overdue chunks never dump in a microburst. A
+/// late frame's spacing stays compressed then: the full send buffer already
+/// holds the frame to the rate of this host's link and loses nothing, so a
+/// slower rest arrives later. Measured, it saves packets only in front of a
+/// slower port with a small buffer, which loses most of them without any wait
+/// here.
 struct ChunkPacer {
 	base_duration: Duration,
 	/// Shortest time the link can carry the whole frame in; re-plans never
@@ -361,7 +343,7 @@ impl ChunkPacer {
 		// Absorb wake jitter inside the frame window and minor deadline slips
 		// without counting them as socket backpressure or resetting to 1x spacing.
 		// Actual WouldBlock stalls or multi-window stalls (>= base_duration past
-		// frame_deadline) rebase at 1x to prevent a catch-up microburst.
+		// frame_deadline) keep the spacing to prevent a catch-up microburst.
 		if !waited && completed < self.frame_deadline + self.base_duration {
 			let natural_remaining = scaled_duration(self.base_duration, remaining_wire, self.planned_wire_bytes);
 			let window_remaining = self.frame_deadline.saturating_duration_since(completed);
@@ -376,7 +358,8 @@ impl ChunkPacer {
 			return false;
 		}
 
-		// Preserve 1x inter-chunk spacing on kernel backpressure or multi-slot stalls.
+		// Keep the inter-chunk spacing on kernel backpressure or multi-slot stalls:
+		// the next chunk leaves one share after this one.
 		let segment_total = self.planned_wire_bytes.saturating_sub(self.segment_start_wire);
 		let offset = scaled_duration(
 			self.segment_duration,
@@ -720,8 +703,8 @@ impl UdpGsoSocket {
 					.saturating_mul(header_size),
 			);
 			last_now = Instant::now();
-			// Socket backpressure or full-window stalls rebase remaining chunks at
-			// 1x; minor wakeup jitter inside the frame window is absorbed evenly
+			// Socket backpressure or full-window stalls move the remaining chunks
+			// back as they are; minor wakeup jitter inside the frame window is absorbed evenly
 			// across remaining chunks so frames stay within their capture slot.
 			let waited = send.stats.would_block_events > would_block_before;
 			if pacer.on_chunk_sent(preceding_wire_bytes, chunk_wire_bytes, last_now, waited) {
@@ -1003,28 +986,43 @@ mod tests {
 	}
 
 	#[test]
-	fn chunk_overruns_and_readiness_waits_rebase_without_catch_up() {
+	fn chunks_after_a_stall_keep_their_spacing_without_catch_up() {
 		let origin = Instant::now();
-		let duration = Duration::from_millis(30);
-		for waited in [false, true] {
-			for stall in [100, 500] {
-				let completed = origin + Duration::from_millis(stall);
-				let rebased = rebase_after_chunk(origin, duration, 100, 100, 300, completed, waited).unwrap();
-				let next = rebased + scaled_duration(duration, 200, 300);
-				assert_eq!(next.duration_since(completed), Duration::from_millis(10));
+		let window = Duration::from_millis(30);
+		// On time, and with 10 ms of the window left.
+		for scheduled in [30, 10] {
+			let share = Duration::from_millis(scheduled) / 3;
+			for waited in [false, true] {
+				for stall in [100, 500] {
+					let mut pacer =
+						ChunkPacer::new(origin, Duration::from_millis(scheduled), window, Duration::ZERO, 300);
+					let completed = origin + Duration::from_millis(stall);
+					assert!(pacer.on_chunk_sent(0, 100, completed, waited));
+					assert_close(pacer.deadline_for(100) - completed, share);
+					assert_close(pacer.deadline_for(200) - completed, share * 2);
+					// Another one, after part of the rest.
+					let completed = completed + Duration::from_millis(stall);
+					assert!(pacer.on_chunk_sent(100, 100, completed, waited));
+					assert_close(pacer.deadline_for(200) - completed, share);
+				}
 			}
 		}
+		// A wait counts even when it ends before the next chunk is due.
+		let mut pacer = ChunkPacer::new(origin, window, window, Duration::ZERO, 300);
+		let completed = origin + Duration::from_millis(4);
+		assert!(pacer.on_chunk_sent(0, 100, completed, true));
+		assert_eq!(pacer.deadline_for(100) - completed, Duration::from_millis(10));
+		// An ordinary send within its share changes nothing.
+		let mut pacer = ChunkPacer::new(origin, window, window, Duration::ZERO, 300);
+		assert!(!pacer.on_chunk_sent(0, 100, completed, false));
+		assert_eq!(pacer.deadline_for(100) - origin, Duration::from_millis(10));
+	}
+
+	/// Shares of a window are rounded down to whole nanoseconds.
+	fn assert_close(actual: Duration, expected: Duration) {
 		assert!(
-			rebase_after_chunk(
-				origin,
-				duration,
-				100,
-				100,
-				300,
-				origin + Duration::from_millis(11),
-				false
-			)
-			.is_none()
+			actual.abs_diff(expected) < Duration::from_nanos(4),
+			"{actual:?} instead of {expected:?}"
 		);
 	}
 
@@ -1117,7 +1115,7 @@ mod tests {
 				assert_eq!(stats.outcome.submitted_datagrams, 100);
 				assert!(stats.backpressure_rebases >= 1);
 				assert_eq!(socket.chunk_starts.len(), 7);
-				// The stall is in the first chunk. The two after it keep their 1x
+				// The stall is in the first chunk. The two after it keep their
 				// shares of the pacing window instead of catching up. Compare with
 				// the first chunk: a late wakeup of the second legitimately
 				// shortens its gap to the third.
@@ -1662,7 +1660,7 @@ mod tests {
 		assert_eq!(pacer.deadline_for(200), origin + Duration::from_millis(21));
 		assert_eq!(pacer.frame_deadline, origin + duration);
 
-		// A full overrun past frame_deadline + base_duration or a readiness wait rebases at 1x.
+		// A full overrun past frame_deadline + base_duration or a readiness wait keeps the spacing.
 		let mut stalled = ChunkPacer::new(origin, duration, duration, Duration::ZERO, 300);
 		let stall_at = origin + Duration::from_millis(100);
 		assert!(stalled.on_chunk_sent(100, 100, stall_at, false));

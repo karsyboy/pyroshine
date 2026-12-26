@@ -210,8 +210,14 @@ next capture slot (nine tenths of the frame interval after capture), never
 slower than the bitrate window. Restarting a full window there would add it to
 the delay and make every following frame wait behind it, for example while the
 GPU stays at idle clocks or a game contends for its queue. If socket
-backpressure consumes scheduled slots, the sender rebases the remaining
-schedule instead of emitting an unbounded catch-up burst. A frame the link
+backpressure consumes scheduled slots, the sender moves the rest of the frame
+back by the wait instead of emitting an unbounded catch-up burst. The rest keeps
+the pace that the frame had, also when a late frame goes faster than the bitrate:
+a wait means that the send buffer is full, and that buffer already holds the
+frame to the speed of this PC's link without losing packets. A slower rest
+measured 2 to 3 ms later at the 95th percentile on a 2.5 Gb/s link whose speed the
+host does not know. It lost fewer packets only when a slower port with less than
+about 512 KB of buffer followed a full link. A frame the link
 cannot carry within its slot takes the link's time and delays the next one,
 rather than overflowing the host's transmit queue.
 
