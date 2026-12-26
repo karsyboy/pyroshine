@@ -19,7 +19,8 @@ impl PacingTimer {
 			TimerfdFlags::NONBLOCK | TimerfdFlags::CLOEXEC,
 		)?;
 		Ok(Self {
-			fd: AsyncFd::with_interest(fd, Interest::READABLE)?,
+			// SAFETY: The timer owns its descriptor and never closes or replaces it.
+			fd: unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE)? },
 		})
 	}
 

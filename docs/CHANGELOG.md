@@ -92,6 +92,10 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **The mouse pointer changes its image when it should.** A game or launcher that changed its pointer, for example to a hand or a text cursor, could keep showing the previous one in the stream until it hid the pointer once. XWayland waits to be told that the previous image was shown, and Pyroshine never told it.
 - **A device can be kept from ending another device's session.** Any paired device could quit, replace or take over the session of another one, or end it by unpairing itself. Turn off **Use other devices' sessions** for a device to prevent that.
 
+### Security
+
+- **Updated libraries with published security notices.** The libraries that check TLS certificates, read JSON and web addresses, help with encryption and run Pyroshine's network tasks are now at fixed versions. No way to use these problems against Pyroshine is known.
+
 ## [v0.26.0] - 2026-12-22
 
 ### Removed

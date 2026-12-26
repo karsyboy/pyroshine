@@ -1163,9 +1163,11 @@ mod tests {
 			UdpSocket::from_std(std::net::UdpSocket::from(OwnedFd::from(sender.try_clone().unwrap()))).unwrap(),
 		)
 		.unwrap();
-		let watcher =
-			tokio::io::unix::AsyncFd::with_interest(sender.try_clone().unwrap(), tokio::io::Interest::WRITABLE)
-				.unwrap();
+		// SAFETY: `watcher` owns the duplicate until the end of the test.
+		let watcher = unsafe {
+			tokio::io::unix::AsyncFd::register_with_interest(sender.try_clone().unwrap(), tokio::io::Interest::WRITABLE)
+		}
+		.unwrap();
 		let fill = || loop {
 			match sender.send(&[0; 1024]) {
 				Ok(_) => {},
