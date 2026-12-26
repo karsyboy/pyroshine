@@ -639,7 +639,7 @@ impl InputConverter {
 		if self.stalled {
 			return;
 		}
-		for view in std::mem::take(&mut self.transient_views) {
+		while let Some(view) = self.transient_views.pop() {
 			self.destroy_layer_view(view);
 		}
 	}
