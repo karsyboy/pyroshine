@@ -248,7 +248,8 @@ and wire bytes, data/parity shard counts, FEC blocks, GSO chunks, final partial
 chunk size, `WouldBlock`/fallback counts, pacing lateness, send duration, and
 effective wire bitrate. For a diagnostic A/B test only, setting
 `MOONSHINE_VIDEO_DISABLE_GSO=1` sends individual shards while retaining the
-same frame-aware pacing cadence. This is intentionally not a configuration
+same frame-aware pacing cadence, in the same groups of up to 16. So does a host
+without UDP GSO. This is intentionally not a configuration
 setting or a recommended production mode.
 
 ## FEC policy
