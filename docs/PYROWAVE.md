@@ -227,6 +227,8 @@ counter (`UdpSndbufErrors` counts send-buffer waits the sender retries). The
 sender reads the drop counter of the root qdisc on the interface that routes to
 the client over rtnetlink every five seconds, and warns at most once a minute
 when it grew during a stream. The counter covers all of the interface's traffic.
+A queue replaced during a stream counts from zero, and a failed reading is repeated
+at the next interval.
 [Tips](TIPS.md#stop-high-pyrowave-bitrates-from-losing-frames-on-the-host)
 covers the `fq` qdisc, which does not drop a single flow for queueing delay.
 
