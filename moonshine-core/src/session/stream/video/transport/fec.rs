@@ -39,6 +39,19 @@ impl FecPolicy {
 		}
 	}
 
+	/// The same for a client that reports no losses: automatic parity has
+	/// nothing to follow, so it stays at the share it starts with.
+	pub(crate) fn without_reports(self) -> Self {
+		match self.mode {
+			FecMode::Auto => Self {
+				mode: FecMode::Fixed,
+				percentage: self.controller(false).percentage(),
+				..self
+			},
+			FecMode::Off | FecMode::Fixed => self,
+		}
+	}
+
 	/// The parity a stream cannot go below.
 	pub(crate) fn least(self) -> u8 {
 		match self.mode {
@@ -59,6 +72,9 @@ pub enum FecChoice {
 	Auto,
 	/// A fixed share, in percent of the data.
 	Fixed(u8),
+	/// The host's settings for a browser, which reports no losses
+	/// ([`FecPolicy::without_reports`]). No client sends this.
+	Unreported,
 }
 
 impl FecChoice {
@@ -81,6 +97,7 @@ impl FecChoice {
 	pub(crate) fn policy(self, host: FecPolicy) -> FecPolicy {
 		match self {
 			Self::Host => host,
+			Self::Unreported => host.without_reports(),
 			Self::Auto => FecPolicy {
 				mode: FecMode::Auto,
 				percentage: host.percentage,

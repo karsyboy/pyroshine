@@ -70,8 +70,10 @@ use crate::session::browser::{
 	BrowserCommand, BrowserEndpoint, BrowserEvent, BrowserLink, BrowserStart, BrowserVideoOffer, EncodedFrame,
 };
 use crate::session::stream::audio::{AudioChannels, AudioConfig, AudioStreamContext};
+use crate::session::stream::video::transport::fec::{FecChoice, FecMode};
 use crate::session::stream::video::{
-	BitDepth, ChromaFormat, ColorRange, NegotiatedVideoFormat, VideoCodec, VideoStreamContext, video_bitrate_within,
+	BitDepth, ChromaFormat, ColorRange, NegotiatedVideoFormat, VideoCodec, VideoStreamConfig, VideoStreamContext,
+	video_bitrate_within,
 };
 
 /// A video codec, as the browser names it.
@@ -489,12 +491,12 @@ async fn session(
 		Ok(start) => {
 			let (endpoint, link) = BrowserEndpoint::new();
 			let audio = start.audio.clone();
-			let fec_percent = management.running_config.stream.video.fec_percentage.min(100);
+			let config = &management.running_config.stream.video;
 			management
 				.sessions
 				.stream_to_browser(start, endpoint)
 				.await
-				.map(|video| (stream_params(&video, &audio, fec_percent), link))
+				.map(|video| (stream_params(&video, &audio, parity_percent(config, &video)), link))
 		},
 		Err(reason) => Err(reason),
 	};
@@ -583,18 +585,17 @@ fn negotiate(management: &Management, request: &StreamRequest, peer: IpAddr) -> 
 		..Default::default()
 	};
 
-	let fec_percent = config.stream.video.fec_percentage.min(100);
-	let requested = usize::try_from(request.bitrate_kbps.clamp(*BITRATE_KBPS.start(), *BITRATE_KBPS.end()))
-		.unwrap_or(usize::MAX)
-		.saturating_mul(1000);
-	let audio_bitrate = usize::try_from(audio.opus_bitrate()).unwrap_or(0);
-	let video = VideoStreamContext {
+	let mut video = VideoStreamContext {
 		width: request.width,
 		height: request.height,
 		fps: request.fps,
 		packet_size: TAKEOVER_PACKET_SIZE,
-		bitrate: video_bitrate_within(requested, fec_percent, audio_bitrate),
 		minimum_fec_packets: 2,
+		fec_choice: match config.stream.video.fec_mode {
+			// The browser reports no losses that automatic parity could follow.
+			FecMode::Auto => FecChoice::Unreported,
+			FecMode::Off | FecMode::Fixed => FecChoice::Host,
+		},
 		qos: false,
 		// The browser recovers from a lost frame with reference frame invalidation, as a Moonlight
 		// client that leaves the reference count to the host does.
@@ -602,6 +603,12 @@ fn negotiate(management: &Management, request: &StreamRequest, peer: IpAddr) -> 
 		encrypt_video: false,
 		..Default::default()
 	};
+	let requested = usize::try_from(request.bitrate_kbps.clamp(*BITRATE_KBPS.start(), *BITRATE_KBPS.end()))
+		.unwrap_or(usize::MAX)
+		.saturating_mul(1000);
+	let audio_bitrate = usize::try_from(audio.opus_bitrate()).unwrap_or(0);
+	// The encoder takes no parity off again: it is a fixed share or none.
+	video.bitrate = video_bitrate_within(requested, parity_percent(&config.stream.video, &video), audio_bitrate);
 	crate::session::negotiation::validate_display_mode(video.width, video.height, video.fps)?;
 	Ok(BrowserStart {
 		application,
@@ -616,6 +623,11 @@ fn negotiate(management: &Management, request: &StreamRequest, peer: IpAddr) -> 
 		},
 		audio,
 	})
+}
+
+/// The parity shards per 100 data shards that the browser gets with `video`.
+fn parity_percent(config: &VideoStreamConfig, video: &VideoStreamContext) -> u8 {
+	config.fec(video).reserved().min(100)
 }
 
 /// SERVER_READY describes the selected stream, not the pre-launch decoder offer.
@@ -1142,18 +1154,20 @@ mod tests {
 		assert_eq!(rebuilt, frame);
 	}
 
-	#[tokio::test]
-	async fn browser_launch_metadata_preserves_catalog_and_requested_hdr() {
-		use crate::app_scanner::{Library, legacy_id};
+	fn management(
+		directory: &std::path::Path,
+		video: VideoStreamConfig,
+		shutdown: &async_shutdown::ShutdownManager<crate::ShutdownReason>,
+	) -> Arc<Management> {
+		use crate::app_scanner::Library;
 		use crate::clients::ClientManager;
 		use crate::config::Config;
 		use crate::management::{ServerFacts, auth::Auth};
 		use crate::session::{application::ApplicationConfig, manager::SessionManager};
 
-		let directory = tempfile::tempdir().unwrap();
-		let config_path = directory.path().join("config.toml");
+		let config_path = directory.join("config.toml");
 		std::fs::write(&config_path, "name = \"Test host\"\n").unwrap();
-		let config = Config {
+		let mut config = Config {
 			applications: vec![ApplicationConfig {
 				title: "Example game".into(),
 				command: vec!["/usr/bin/true".into()],
@@ -1161,13 +1175,13 @@ mod tests {
 			}],
 			..Default::default()
 		};
-		let shutdown = async_shutdown::ShutdownManager::new();
-		let management = Management::new(
+		config.stream.video = video;
+		Management::new(
 			ServerFacts {
 				version: "test".into(),
 				config_path,
 				host: HostCapabilities {
-					supported_codecs: crate::healthcheck::CODEC_H264,
+					supported_codecs: crate::healthcheck::CODEC_H264 | crate::healthcheck::CODEC_PYROWAVE,
 					dma_buf: true,
 					gpu_name: "Test GPU".into(),
 					..Default::default()
@@ -1179,12 +1193,87 @@ mod tests {
 			crate::management::Services {
 				library: Library::fixed(&config.applications),
 				sessions: SessionManager::for_test(shutdown.clone()),
-				clients: ClientManager::isolated(directory.path().join("state.toml")),
-				auth: Arc::new(Auth::open(directory.path().join("management.json"))),
+				clients: ClientManager::isolated(directory.join("state.toml")),
+				auth: Arc::new(Auth::open(directory.join("management.json"))),
 			},
 			None,
 			shutdown.clone(),
-		);
+		)
+		.into()
+	}
+
+	/// The browser reports no losses, so automatic parity is a fixed share for it. Its bitrate is
+	/// reserved once: the encoder takes nothing off a second time.
+	#[tokio::test]
+	async fn parity_follows_the_mode_and_is_reserved_once() {
+		use crate::session::stream::video::transport::fec::EncoderBudget;
+
+		let shutdown = async_shutdown::ShutdownManager::new();
+		for (fec_mode, fec_percentage, fec_min_percentage, fec_max_percentage, expected) in [
+			(FecMode::Off, 20, 0, 25, 0),
+			(FecMode::Fixed, 20, 0, 25, 20),
+			(FecMode::Fixed, 60, 0, 25, 60),
+			(FecMode::Fixed, 200, 0, 25, 100),
+			(FecMode::Fixed, 0, 0, 25, 0),
+			(FecMode::Auto, 20, 5, 25, 20),
+			(FecMode::Auto, 20, 30, 40, 30),
+			(FecMode::Auto, 50, 0, 25, 25),
+			(FecMode::Auto, 0, 0, 25, 0),
+		] {
+			let case = format!("{fec_mode:?} {fec_percentage}% ({fec_min_percentage} to {fec_max_percentage})");
+			let config = VideoStreamConfig {
+				fec_mode,
+				fec_percentage,
+				fec_min_percentage,
+				fec_max_percentage,
+				..Default::default()
+			};
+			let directory = tempfile::tempdir().unwrap();
+			let management = management(directory.path(), config.clone(), &shutdown);
+			for codec in [BrowserCodec::H264, BrowserCodec::Pyrowave] {
+				let request = serde_json::from_value(serde_json::json!({
+					"width": 1920, "height": 1080, "fps": 60, "bitrate_kbps": 125_000, "codecs": [codec],
+				}))
+				.unwrap();
+				let start = negotiate(&management, &request, "127.0.0.1".parse().unwrap()).unwrap();
+				let video = start.video.select_game().unwrap();
+				let percent = parity_percent(&config, &video);
+				assert_eq!(percent, expected, "{case}, {codec:?}");
+				let audio = usize::try_from(start.audio.opus_bitrate()).unwrap();
+				assert_eq!(
+					video.bitrate,
+					video_bitrate_within(125_000_000, expected, audio),
+					"{case}"
+				);
+
+				let datagrams = Fec::new(percent).datagrams(&[7; 50_000], 1, 0, 0, 1000).unwrap();
+				let parity = usize::from(expected).div_ceil(2).max(if expected == 0 { 0 } else { 2 });
+				assert_eq!(datagrams.len(), 50 + parity, "{case}");
+
+				// What the encoder does with the bitrate.
+				let policy = config.fec(&video);
+				let initial = policy.controller(codec == BrowserCodec::Pyrowave).percentage();
+				let mut budget = EncoderBudget::new(policy.mode, initial, video.bitrate as u64, Default::default());
+				assert_eq!(budget.poll(Instant::now()), None, "{case}, {codec:?}");
+
+				// A native client that takes over negotiates a context of its own.
+				let native = VideoStreamContext {
+					format: video.format,
+					..Default::default()
+				};
+				assert_eq!(config.fec(&native).mode, fec_mode, "{case}");
+			}
+		}
+		shutdown.trigger_shutdown(crate::ShutdownReason::AppQuit).unwrap();
+	}
+
+	#[tokio::test]
+	async fn browser_launch_metadata_preserves_catalog_and_requested_hdr() {
+		use crate::app_scanner::legacy_id;
+
+		let directory = tempfile::tempdir().unwrap();
+		let shutdown = async_shutdown::ShutdownManager::new();
+		let management = management(directory.path(), Default::default(), &shutdown);
 		let mut request = StreamRequest {
 			application_id: Some(legacy_id("Example game")),
 			width: 1920,

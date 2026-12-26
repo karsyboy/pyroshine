@@ -291,6 +291,8 @@ encoding, capture cadence, bitrate, FEC, or transport behavior.
 Auto FEC clamps its initial `fec_percentage` to the configured minimum/maximum.
 A client may [choose its own error correction](CLIENT_INTEGRATION.md#error-correction-chosen-by-the-client)
 for H.264, HEVC and AV1.
+[Play in the browser](MANAGEMENT.md#play-in-the-browser) follows `fec_mode` too, but the browser reports no losses:
+with `auto` it gets that initial percentage for the whole stream, taken off the bitrate once.
 FEC adds bandwidth overhead; it does not replace a reliable network connection.
 
 `max_packet_size` is a stream size, not an interface MTU. The UDP payload has
