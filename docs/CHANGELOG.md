@@ -94,7 +94,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 
 ### Security
 
-- **Updated libraries with published security notices.** The libraries that check TLS certificates, read JSON and web addresses, help with encryption and run Pyroshine's network tasks are now at fixed versions. No way to use these problems against Pyroshine is known.
+- **Updated libraries with published security notices.** The libraries that check TLS certificates, read JSON, web addresses and databases, help with encryption and run Pyroshine's network tasks are now at fixed versions. No way to use these problems against Pyroshine is known.
 
 ## [v0.26.0] - 2026-12-22
 
