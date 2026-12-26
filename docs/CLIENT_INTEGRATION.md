@@ -143,6 +143,9 @@ the client closes the connection, and when any session starts: the launch waits 
 
 Nightjar's **PyroWave pace calibration** sends what it found as `x-ss-video[0].pyrowavePaceMbps` in
 ANNOUNCE; see [PyroWave pacing](PYROWAVE.md#transport-pacing-and-diagnostics).
+It keeps one pace for each network, whatever the bitrate was. A pace above what the slowest
+link carries depends on that link's buffer, which larger frames overflow: calibrate again
+after raising the bitrate.
 
 ## Jumbo packets
 

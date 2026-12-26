@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use async_shutdown::ShutdownManager;
 use tokio::sync::{mpsc, watch};
 
-use super::gso_socket::{FramePacing, SendStats, UdpGsoSocket, duration_micros_u64};
+use super::gso_socket::{FramePacing, LATE_FRAME_SLOT_TENTHS, SendStats, UdpGsoSocket, duration_micros_u64};
+use super::link_budget;
 use super::loss_pace::{LossPace, SlowPace};
 use super::packet_size::{LossWatch, Traffic};
 use super::shard_batch::{CompletionDisposition, ShardBatch};
@@ -71,6 +72,8 @@ pub(in crate::session::stream::video) struct PacketSender {
 	pub(in crate::session::stream::video) demand: MediaDemand,
 	pub(in crate::session::stream::video) stop: ShutdownManager<SessionShutdownReason>,
 	pub(in crate::session::stream::video) pacing: Option<FramePacing>,
+	/// The pace at which the client measured that whole frames reach it; 0 without one.
+	pub(in crate::session::stream::video) measured_pace_bps: u64,
 	/// Slows conventional frames down while the client loses them to bursts.
 	pub(in crate::session::stream::video) loss_pace: Arc<LossPace>,
 	pub(in crate::session::stream::video) fps: u32,
@@ -294,6 +297,7 @@ impl Delivery {
 				ready,
 			} => {
 				self.sender.pacing = context.frame_pacing();
+				self.sender.measured_pace_bps = context.measured_pace_bps();
 				self.sender.fps = context.fps;
 				if generation != self.sender.generation {
 					self.sender.socket.jumbo_path().renew();
@@ -377,9 +381,13 @@ impl Delivery {
 			let current = authorization.borrow_and_update();
 			(current.generation() == generation, current.moves(), current.roamed())
 		};
-		let mut pacing = sender
-			.pacing
-			.map(|pacing| if roamed { pacing.on_an_unknown_link() } else { pacing });
+		let mut pacing = sender.pacing.map(|pacing| {
+			if roamed {
+				pacing.on_an_unknown_link()
+			} else {
+				at_measured_pace(pacing, sender.measured_pace_bps, batch)
+			}
+		});
 		let mut segments = None;
 		// Only PyroWave's frames have a capture slot; they have a pace of their own.
 		if let Some(pacing) = pacing.as_mut().filter(|pacing| pacing.frame_interval.is_zero())
@@ -475,6 +483,24 @@ impl Delivery {
 	}
 }
 
+/// `pacing` for a frame that goes no faster than the pace that the client measured.
+fn at_measured_pace(pacing: FramePacing, pace_bps: u64, batch: &ShardBatch) -> FramePacing {
+	if pace_bps == 0 {
+		return pacing;
+	}
+	let limit = link_budget::measured_pace_limit(
+		pace_bps,
+		batch.as_bytes().len() as u64,
+		batch.shard_count() as u64,
+		pacing.frame_interval * LATE_FRAME_SLOT_TENTHS / 10,
+	);
+	let link_bps = match pacing.link_bps {
+		0 => limit,
+		link => link.min(limit),
+	};
+	FramePacing { link_bps, ..pacing }
+}
+
 fn trace_frame(batch: &ShardBatch, stats: &SendStats, fps: u32) {
 	let effective_wire_bitrate = (u128::from(stats.wire_bytes) * 8_000_000)
 		.checked_div(stats.elapsed.as_micros())
@@ -536,4 +562,60 @@ fn browser_deliverable(
 	enabled
 		&& current.generation() == active_generation
 		&& current.browser().is_some_and(|browser| browser.is_connected())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::super::shard_batch::ShardBuf;
+	use super::*;
+
+	/// A frame of 365 packets, 1474 bytes each with their headers: 6.62 ms at 650 Mb/s.
+	fn frame(origin: Instant) -> ShardBatch {
+		let mut batch = ShardBuf::new(365, 1408, 0).into_batch();
+		batch.set_frame_metadata(1, 416_000, 303, 62, 2);
+		batch.set_pacing_origin(origin);
+		batch
+	}
+
+	const PACE: u64 = 650_000_000;
+
+	fn pacing(link_bps: u64) -> FramePacing {
+		FramePacing {
+			bitrate_bps: 200_000_000,
+			frame_interval: Duration::from_secs(1) / 60,
+			link_bps,
+			burst_bps: PACE,
+		}
+	}
+
+	#[tokio::test]
+	async fn a_late_frame_keeps_the_measured_pace() {
+		let mut socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
+		let own = socket.local_addr().unwrap();
+		// Little, and after the frame's window and its whole slot.
+		for late in [0, 1, 8, 20] {
+			let mut batch = frame(Instant::now() - Duration::from_millis(late));
+			let pacing = at_measured_pace(pacing(0), PACE, &batch);
+			let stats = socket
+				.send_batch_interruptible(&mut batch, own, Some(pacing), || false)
+				.await
+				.unwrap();
+			let window = link_budget::serialization_floor(PACE, stats.planned_wire_bytes, 365);
+			assert_eq!(stats.scheduled_pacing_duration, window, "{late} ms late");
+		}
+	}
+
+	#[test]
+	fn the_measured_pace_limits_what_the_link_allows() {
+		let batch = frame(Instant::now());
+		let limit = |link, pace| at_measured_pace(pacing(link), pace, &batch).link_bps;
+		assert_eq!(limit(0, PACE), PACE);
+		assert_eq!(limit(2_325_000_000, PACE), PACE);
+		assert_eq!(limit(500_000_000, PACE), 500_000_000, "never above the link's share");
+		assert_eq!(limit(0, 0), 0, "nothing measured");
+		assert_eq!(limit(2_325_000_000, 0), 2_325_000_000);
+		// Measured for a lower bitrate: 538 kB in the 15 ms that a frame may take.
+		let needed = limit(0, 100_000_000);
+		assert!((286_000_000..288_000_000).contains(&needed), "{needed}");
+	}
 }

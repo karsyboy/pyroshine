@@ -199,6 +199,10 @@ A client can also measure the pace at which whole frames reach it
 ([network test](CLIENT_INTEGRATION.md#network-test)) and send it as
 `x-ss-video[0].pyrowavePaceMbps`. In the `auto` and `link` modes it then replaces the
 80% share, on any kind of network, until the client moves to another one.
+A frame then does not go faster than that pace to make up for its encode time either:
+the network would drop what is beyond it. Only a pace too low for the stream, as one
+measured for a much lower bitrate, gives way to what sends a frame within nine tenths of
+its frame interval.
 
 Within that window, the sender's schedule is the same in both modes. The schedule is anchored to the
 capture timestamp, so GPU encode time consumes part of the window rather than

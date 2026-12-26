@@ -127,6 +127,15 @@ impl VideoStreamContext {
 		}
 	}
 
+	/// [`Self::measured_pace_mbps`] in bits per second, for a PyroWave stream.
+	pub(super) fn measured_pace_bps(&self) -> u64 {
+		if self.format.codec == VideoCodec::PyroWave {
+			self.measured_pace_mbps.saturating_mul(1_000_000)
+		} else {
+			0
+		}
+	}
+
 	/// The slower of the known links between host and client, 0 when neither
 	/// is known.
 	pub(crate) fn path_link_mbps(&self) -> u64 {
