@@ -301,6 +301,12 @@ below `fec_min_percentage`): parity the link cannot carry is dropped together
 with the data it protects. A stream at the link's full bitrate therefore runs
 at the minimum parity.
 
+A browser stream has parity of its own, in the same share, and reports no
+losses. For it, `auto` is the clamped starting percentage as a fixed share,
+with every codec (`FecChoice::Unreported`): it comes off the bitrate at the
+start, and the encoder does not budget for it again. A native client that takes
+the session over gets automatic parity again.
+
 A client can choose the error correction of its own stream, except with PyroWave
 ([Error correction chosen by the client](CLIENT_INTEGRATION.md#error-correction-chosen-by-the-client)).
 
