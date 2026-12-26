@@ -183,7 +183,9 @@ allowed_hosts = ["streambox.lan"]
 
 Startup logs **Web management interface not started** with the reason when
 the listener cannot start (invalid settings, port in use, unreadable
-certificate); streaming still works. The administrator password is not a
+certificate); streaming still works. An address that the PC does not have yet,
+such as a VPN's at boot, is no error: the log says so, and the interface can be
+reached as soon as the address is there. The administrator password is not a
 setting: set it with `pyroshine web setup`.
 
 ## `[history]`
