@@ -91,6 +91,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **Pens work again in Game Mode.** Since 0.16, no program received pen or stylus input from a client, because the pen was never announced to programs. A stroke is now also one contact, not a new one for every movement.
 - **The mouse pointer changes its image when it should.** A game or launcher that changed its pointer, for example to a hand or a text cursor, could keep showing the previous one in the stream until it hid the pointer once. XWayland waits to be told that the previous image was shown, and Pyroshine never told it.
 - **A device can be kept from ending another device's session.** Any paired device could quit, replace or take over the session of another one, or end it by unpairing itself. Turn off **Use other devices' sessions** for a device to prevent that.
+- **Unsaved settings survive a lost connection.** When a phone locked or the network dropped for a moment, the **Settings** page threw away everything you had not saved. It now keeps your changes, and says so if the settings were changed somewhere else in the meantime. The page also no longer reads the settings over and over after you saved, edited `config.toml` by hand and came back to it.
 
 ## [v0.26.0] - 2026-12-22
 
