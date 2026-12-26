@@ -76,6 +76,7 @@ an SSH tunnel. This is the usual way to manage a headless host.
 | Problem | Check |
 | --- | --- |
 | Connection refused | The service runs (`systemctl status "pyroshine@$USER"`), its log shows **Web management interface available**, and the tunnel is still open. |
+| **Play** cannot connect to `127.0.0.1` | The tunnel carries the page but not the stream. See **Play from another device** under [play in the browser](#play-in-the-browser). |
 | **Open Pyroshine through its own address** | The browser used another host name. Use `127.0.0.1`, or add the name to [`allowed_hosts`](CONFIGURATION.md#management). |
 | Sign-in refused or **Too many failed attempts** | Wait for the delay shown, or reset the password with `pyroshine web setup --reset`. |
 | `pyroshine web setup` cannot reach Pyroshine | Run it as the streaming user, without sudo. Headless management uses the service runtime. |
@@ -83,9 +84,10 @@ an SSH tunnel. This is the usual way to manage a headless host.
 ## Access from another device
 
 An SSH tunnel is the safest choice: the page stays on `127.0.0.1` and SSH
-encrypts and authenticates the connection. To open the page directly over a
-VPN or trusted LAN instead, make it listen on another address. HTTPS is then
-required:
+encrypts and authenticates the connection. Everything but
+[**Play**](#play-in-the-browser) works through it. To open the page directly
+over a VPN or trusted LAN instead, make it listen on another address. HTTPS is
+then required:
 
 ```toml
 [management]
@@ -232,10 +234,16 @@ installing a client: video, audio, keyboard, mouse, touch, gamepads, an
 on-screen controller and the microphone.
 
 **Browser requirements.** A recent Chrome, Edge or Firefox with WebTransport
-and WebCodecs. Safari on iOS 26.4 or later has them too, but is not tested. The page must be open as `localhost`/`127.0.0.1` (directly or
-through an SSH tunnel) or over HTTPS. The codec is one that both the browser
-decodes and this GPU encodes: HEVC or H.264. AV1 is not offered yet, because
-Chromium refuses its key frames.
+and WebCodecs. Safari on iOS 26.4 or later has them too, but is not tested.
+The page must be open as `localhost`/`127.0.0.1` on the host itself, or over
+HTTPS. The codec is one that both the browser decodes and this GPU encodes:
+HEVC or H.264. AV1 is not offered yet, because Chromium refuses its key frames.
+
+**Play from another device.** The stream needs UDP to the host, on the page's
+port. `ssh -L` forwards only TCP: through an SSH tunnel you can sign in and
+manage Pyroshine, but **Play** cannot connect. Open the page
+[directly over HTTPS](#access-from-another-device) instead, at the host's LAN
+or VPN address, and allow UDP 47990 as well as TCP 47990.
 
 **PyroWave in the browser.** Where the browser has WebGPU and this computer
 encodes PyroWave, **Stream settings** also offers **PyroWave**: the least
@@ -310,7 +318,7 @@ taken over: end that stream first.
 
 **Network.** The stream uses the page's port over UDP (47990 by default) with
 WebTransport, encrypted with a certificate the page pins. The page's address
-rules apply to it too. From another device, also allow UDP 47990.
+rules apply to it too.
 `[management] browser_streaming = false` turns browser streaming off.
 
 ## Applications

@@ -49,8 +49,10 @@ scanned. Watches are re-armed after every scan, which follows replaced,
 unmounted and newly created directories; a queue overflow marks every source
 changed. Every `[library].poll_interval_secs`, a stat-only fingerprint of each
 source's metadata is compared, covering what inotify cannot report. Units that
-failed to parse are retried after 2, 5, 15, 30 and 60 s. `RescanLibrary` scans
-everything at once.
+failed to parse are retried after 2, 5, 15, 30 and 60 s. A source with stale
+entries is scanned when their seven days are over, since a missing drive reports
+no change. Without `[library].auto_refresh`, only a start and `RescanLibrary`
+drop them. `RescanLibrary` scans everything at once.
 
 ## Identity
 
@@ -64,7 +66,9 @@ SHA-256-derived ID instead. The assignment is recorded in `library.toml`, so
 renames, reinstalls, reordering and restarts keep it. An ID of a removed game is
 not reused for another title; at most 10,000 records are kept, removed visible
 entries first. A file written by a newer version is used but never rewritten; a
-corrupt one is moved aside.
+corrupt one is moved aside. Hiding or showing an application, or restoring those
+choices from a backup, takes effect only once it is saved: with a full disk or a
+newer version's file the request fails and the list stays as it was.
 
 Steam non-Steam shortcuts come from `userdata/*/config/shortcuts.vdf`. Their
 identity is `steam:<64-bit rungameid>`: the saved 32-bit shortcut app ID shifted
