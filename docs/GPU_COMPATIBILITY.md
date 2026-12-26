@@ -138,6 +138,21 @@ advertised resolution.
   NVIDIA's EGL-only modifiers (see [compositor](COMPOSITOR.md)).
 - **AMD:** no conventional 4:4:4 profile; AV1 frames must be at least
   320x128; rate-control filler is removed from the bitstream.
+- **AMD integrated graphics:** AV1 can hang the video engine of some
+  (`ring vcn_unified_0 timeout` in the kernel log), so Pyroshine avoids what
+  causes it. This is based on other projects' reports, not tested here on that
+  hardware.
+  - Radeon 780M and its siblings (engine 4.0.2): a constant bitrate causes it,
+    so AV1 is encoded at a variable one. It aims at half the stream's bitrate
+    and peaks at all of it, so AV1 usually uses less bandwidth than HEVC at the
+    same setting, at slightly lower quality. Grainy, moving pictures can use
+    all of it, and single frames, or very noisy scenes at a low bitrate, more.
+  - Radeon 8050S, 8060S and Strix Point (4.0.5, 4.0.6): a Mesa bug causes it
+    through VA-API, so AV1 is not offered there; `auto` and `vulkan` offer it.
+
+  The kernel names the engine in
+  `/sys/class/drm/renderD*/device/ip_discovery/die/0/UVD/0/` (`major`, `minor`,
+  `revision`).
 - **Intel:** Mesa's ANV exposes Vulkan Video encode only on Gen9 to Gen12.5
   and only with the `ANV_DEBUG=video-encode` developer option; on Gen12 that
   encoder has no constant-bitrate rate control, so Pyroshine does not use it.
@@ -186,6 +201,8 @@ reason. Typical reasons are `no queue family supports Vulkan Video encode`
 (the driver has no encoder for this GPU), `the driver does not expose
 VK_KHR_video_encode_av1`, `ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR` (the
 GPU lacks that chroma or bit depth), `has no constant-bitrate rate control`,
+`AV1 through VA-API can reset this GPU's video engine` (see
+[the limits](#device-and-driver-limits)),
 `libva.so.2: ... cannot open shared object file` or `no VA-API driver for
 /dev/dri/renderD128` (libva or its driver is missing), and
 `libnvidia-encode.so.1: ...` (no NVIDIA driver).

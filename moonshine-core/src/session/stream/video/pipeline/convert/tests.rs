@@ -534,6 +534,16 @@ fn stream_encode_decode_matches_reference_on_gpu() {
 	gpu::encode_decode_matrix(true);
 }
 
+/// The rate control AV1 gets where a constant bitrate hangs the video engine.
+/// Runs on any GPU, and is the check to run on an affected one
+/// (`MOONSHINE_TEST_GPU=1 ... av1_variable_bitrate -- --ignored --nocapture`).
+#[test]
+#[ignore = "needs a Vulkan Video GPU and ffmpeg: MOONSHINE_TEST_GPU=1"]
+fn av1_variable_bitrate_stays_within_the_streams_on_gpu() {
+	gpu::require();
+	gpu::av1_variable_bitrate();
+}
+
 /// The VA-API backend end to end: convert into the imported VA surfaces,
 /// encode with the stream's CBR configuration (with an IDR request and a
 /// reference invalidation mid-stream), decode with `ffmpeg` and compare with
@@ -637,7 +647,7 @@ mod gpu {
 
 	use super::super::gpu::find_memory_type;
 	use super::*;
-	use crate::session::stream::video::pipeline::encode_caps::check_frame;
+	use crate::session::stream::video::pipeline::encode_caps::{Av1Fault, RateMode, check_frame};
 	use pixelforge::EncoderCapabilities;
 
 	pub(super) fn require() {
@@ -659,7 +669,9 @@ mod gpu {
 	}
 
 	pub(super) fn rate_control_limits() {
-		use crate::session::stream::video::pipeline::encode_caps::cbr_target;
+		use crate::session::stream::video::pipeline::encode_caps::target_bitrate;
+		let cbr_target =
+			|caps: &EncoderCapabilities, codec, requested| target_bitrate(caps, codec, RateMode::Constant, requested);
 		let context = context();
 		let mut checked = 0;
 		for codec in [Codec::H264, Codec::H265, Codec::AV1] {
@@ -2287,6 +2299,16 @@ mod gpu {
 		},
 	];
 
+	/// The rate control a stream uses on the test GPU: a constant bitrate would
+	/// hang some with AV1, in a test as in a stream.
+	fn stream_rate_mode(codec: Codec) -> RateMode {
+		static FAULT: std::sync::OnceLock<Option<Av1Fault>> = std::sync::OnceLock::new();
+		let fault = *FAULT.get_or_init(|| Av1Fault::of(&context()));
+		RateMode::select(codec == Codec::AV1, fault)
+	}
+
+	const STREAM_BITRATE: u32 = 100_000_000;
+
 	fn codec_context(codec: Codec) -> Option<VideoContext> {
 		let context = context();
 		context.supports_encode(codec).then_some(context)
@@ -2343,7 +2365,7 @@ mod gpu {
 			config
 				.with_encoder_tuning_mode(pixelforge::EncoderTuningMode::LowLatency)
 				// RTX 3080 H.264 caps maxBitrate at 120 Mbps.
-				.with_rate_control(RateControl::Cbr { bitrate: 100_000_000 })
+				.with_rate_control(stream_rate_mode(case.codec).at(STREAM_BITRATE))
 				.with_frame_rate(116, 1)
 				.with_max_reference_frames(1)
 				.with_virtual_buffer_size_ms(1000 / 116)
@@ -2560,10 +2582,7 @@ mod gpu {
 				let mut padding_bytes = 0;
 				for index in 0..frame_count {
 					if stream_config {
-						let RateControl::Cbr { bitrate: ceiling } = encoder_config(case, frame, true).rate_control
-						else {
-							unreachable!("stream encoders use CBR");
-						};
+						let ceiling = STREAM_BITRATE;
 						let requested = match index {
 							2 => Some(ceiling / 2),
 							5 => Some(ceiling),
@@ -2638,6 +2657,91 @@ mod gpu {
 		}
 		assert!(checked > 0, "no conventional codec could be checked");
 		assert!(failures.is_empty(), "encode/decode mismatches: {failures:#?}");
+	}
+
+	/// AV1 with the rate control for GPUs that a constant bitrate hangs, at a
+	/// bitrate that did hang one: a still picture, then a grainy one that pans.
+	pub(super) fn av1_variable_bitrate() {
+		use crate::session::stream::video::pipeline::backend::{ConventionalEncoder, VulkanEncoder};
+		const FPS: u32 = 60;
+		const BITRATE: u32 = 40_000_000;
+		const PART: usize = 60;
+		let context = context();
+		let engine = crate::gpu::amd_video_engine(&context);
+		eprintln!("{}, AMD video engine {engine:?}", device_name(&context));
+		if !context.supports_encode(Codec::AV1) {
+			eprintln!("no AV1 encoder on this GPU; skipped");
+			return;
+		}
+		let frame = (1920u32, 1080u32);
+		let case = *CODEC_CASES.iter().find(|case| case.codec == Codec::AV1).unwrap();
+		let picture = |shift: u32| {
+			let mut noise = Rng(u64::from(shift));
+			let mut bytes = Vec::with_capacity((frame.0 * frame.1 * 4) as usize);
+			for y in 0..frame.1 {
+				for x in shift * 6..shift * 6 + frame.0 {
+					let grain = if shift > 0 { noise.next() % 7 } else { 3 };
+					let texture = |c: u32| (((x * 3 / 7) ^ (y * (5 + c) / 9)) & 63) + (((x / 37 + y / 23) * 29) & 127);
+					bytes.extend([0, 1, 2].map(|c| (texture(c) + grain) as u8));
+					bytes.push(255);
+				}
+			}
+			source_image(&context, frame, vk::Format::R8G8B8A8_UNORM, &bytes)
+		};
+		let pictures: Vec<_> = (0..PART as u32).map(picture).collect();
+		let config = EncodeConfig::av1(frame.0, frame.1)
+			.with_encoder_tuning_mode(pixelforge::EncoderTuningMode::LowLatency)
+			.with_rate_control(RateMode::Variable.at(BITRATE))
+			.with_frame_rate(FPS, 1)
+			.with_gop_size(0)
+			.with_virtual_buffer_size_ms(1000 / FPS)
+			.with_initial_virtual_buffer_size_ms(0);
+		let encoder = Encoder::new(context.clone(), config).unwrap();
+		let mut encoder = ConventionalEncoder::Vulkan(VulkanEncoder::new(encoder));
+		let mut converter = InputConverter::new(
+			context.clone(),
+			ConverterConfig {
+				queue: ConversionQueueMode::Auto,
+				frame,
+				extent: conversion_extent(Codec::AV1, frame.0, frame.1).unwrap(),
+				format: case.output,
+				row_alignment: 4,
+				color_space: ColorSpace::Bt709,
+				full_range: false,
+			},
+		)
+		.unwrap();
+		let mut stream = Vec::new();
+		// Still, moving, and moving at half the bitrate.
+		for (part, bitrate) in [("still", BITRATE), ("moving", BITRATE), ("moving", BITRATE / 2)] {
+			assert_eq!(encoder.set_bitrate(bitrate).unwrap(), bitrate);
+			let mut sizes = Vec::new();
+			for index in 0..PART {
+				let source = &pictures[if part == "still" { 0 } else { index }];
+				let first = stream.is_empty();
+				let target = encoder.input_target().unwrap();
+				converter
+					.convert(source, vk::Format::R8G8B8A8_UNORM, false, false, &[None, None], target)
+					.unwrap();
+				let mut packet = block_on(encoder.encode(target).unwrap()).unwrap();
+				assert_eq!(packet.is_key_frame, first, "{part} frame {index}");
+				let padding =
+					crate::session::stream::video::pipeline::padding::strip(&mut packet.data, video_format(Codec::AV1));
+				assert_eq!(padding, 0, "{part} frame {index}: a variable bitrate must not pad");
+				sizes.push(packet.data.len());
+				stream.extend(packet.data);
+			}
+			let share = (bitrate / 8 / FPS) as usize;
+			let mean = sizes.iter().sum::<usize>() / PART;
+			let max = sizes.iter().max().unwrap();
+			eprintln!("{part} at {bitrate} bps: mean {mean}, max {max} bytes a frame of {share}");
+			// Grain may exceed the target of half the bitrate, but the stream as
+			// a whole has to stay near what the client's link was told.
+			assert!(mean <= share * 5 / 4, "{part}: far over the stream's bitrate");
+		}
+		let (w, h, frames) = decode(&stream, case).unwrap();
+		assert!(w >= frame.0 && h >= frame.1, "decoded {w}x{h}");
+		assert_eq!(frames.len(), 3 * PART);
 	}
 
 	/// Native (VA-API or NVENC) counterpart of [`encode_decode_matrix`] with

@@ -7,6 +7,7 @@ use super::profile::{Kind, Profile};
 use super::recovery;
 use super::surface::format_label;
 use super::sys::*;
+use crate::session::stream::video::pipeline::encode_caps::RateMode;
 
 /// The attributes of one profile's entry point.
 pub(super) struct Capabilities {
@@ -78,7 +79,7 @@ impl Capabilities {
 	}
 
 	/// Check that the entry point can encode a stream, and return the headers to send it.
-	pub fn packed_headers(&self, profile: &Profile) -> Result<u32, String> {
+	pub fn packed_headers(&self, profile: &Profile, rate_mode: RateMode) -> Result<u32, String> {
 		let supports = |value: u32, flags: u32| value != VA_ATTRIB_NOT_SUPPORTED && value & flags == flags;
 		if !supports(self.rt_formats, profile.rt_format) {
 			return Err(format!(
@@ -87,8 +88,8 @@ impl Capabilities {
 				format_label(profile.convert)
 			));
 		}
-		if !supports(self.rate_control, VA_RC_CBR) {
-			return Err(format!("{} has no constant-bitrate rate control", profile.label));
+		if !supports(self.rate_control, rate_control(rate_mode)) {
+			return Err(format!("{} has no {} rate control", profile.label, rate_mode.label()));
 		}
 		let required = VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE;
 		if !supports(self.packed_headers, required) {
@@ -129,16 +130,24 @@ fn attributes(
 	Ok(attributes.iter().map(|attribute| attribute.value).collect())
 }
 
-/// A constant-bitrate configuration of the entry point.
+fn rate_control(mode: RateMode) -> u32 {
+	match mode {
+		RateMode::Constant => VA_RC_CBR,
+		RateMode::Variable => VA_RC_VBR,
+	}
+}
+
+/// A configuration of the entry point with the stream's rate control.
 pub(super) fn create_config(
 	display: &Display,
 	profile: &Profile,
 	entrypoint: VAEntrypoint,
+	rate_mode: RateMode,
 	packed_headers: u32,
 ) -> Result<VAConfigID, String> {
 	let mut attributes = [
 		(VAConfigAttribRTFormat, profile.rt_format),
-		(VAConfigAttribRateControl, VA_RC_CBR),
+		(VAConfigAttribRateControl, rate_control(rate_mode)),
 		(VAConfigAttribEncPackedHeaders, packed_headers),
 	]
 	.map(|(type_, value)| VAConfigAttrib { type_, value });

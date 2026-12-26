@@ -1,10 +1,11 @@
 //! Which video profiles this GPU really encodes, and with the right colors.
 
+use crate::session::stream::video::encode_caps::{self, Av1Fault, RateMode};
 use crate::session::stream::video::pyrowave::{PyroWaveEncoder, SOURCE_PATCHES, SOURCE_REVISION, SOURCE_URL};
 use crate::session::stream::video::{
 	BitDepth, ChromaFormat, ConversionQueueMode, EncoderBackend, EncoderPreference, VideoCodec, convert,
 };
-use pixelforge::{Codec, EncodeConfig, Encoder, EncoderCapabilities, RateControl, VideoContext};
+use pixelforge::{Codec, EncodeConfig, Encoder, EncoderCapabilities, VideoContext};
 use std::time::Instant;
 
 use super::codecs::{
@@ -268,16 +269,18 @@ fn probe_backend(
 const PROBE_BITRATE: u32 = 10_000_000;
 
 fn vulkan_probe_config(
+	ctx: &VideoContext,
 	codec: VideoCodec,
 	chroma: ChromaFormat,
 	depth: BitDepth,
-) -> Result<(Codec, EncodeConfig), String> {
+) -> Result<(Codec, RateMode, EncodeConfig), String> {
 	let (codec, base) = match codec {
 		VideoCodec::H264 => (Codec::H264, EncodeConfig::h264(128, 128)),
 		VideoCodec::Hevc => (Codec::H265, EncodeConfig::h265(128, 128)),
 		VideoCodec::Av1 => (Codec::AV1, EncodeConfig::av1(128, 128)),
 		VideoCodec::PyroWave => return Err("PyroWave is not a Vulkan Video codec".into()),
 	};
+	let mode = RateMode::select(codec == Codec::AV1, Av1Fault::of(ctx));
 	let config = base
 		.with_chroma_format(match chroma {
 			ChromaFormat::Yuv420 => pixelforge::ChromaFormat::Yuv420,
@@ -287,11 +290,11 @@ fn vulkan_probe_config(
 			BitDepth::Eight => pixelforge::BitDepth::Eight,
 			BitDepth::Ten => pixelforge::BitDepth::Ten,
 		})
-		.with_rate_control(RateControl::Cbr { bitrate: PROBE_BITRATE });
-	Ok((codec, config))
+		.with_rate_control(mode.at(PROBE_BITRATE));
+	Ok((codec, mode, config))
 }
 
-/// Whether Vulkan Video can encode the profile with constant-bitrate rate
+/// Whether Vulkan Video can encode the profile with a stream's rate
 /// control, from capabilities alone (no encoder instance).
 pub(crate) fn probe_vulkan_capabilities(
 	ctx: &VideoContext,
@@ -307,13 +310,13 @@ pub(crate) fn probe_vulkan_capabilities(
 		Codec::H265 => VideoCodec::Hevc,
 		Codec::AV1 => VideoCodec::Av1,
 	};
-	let (codec, config) = vulkan_probe_config(video_codec, chroma, depth)?;
+	let (codec, mode, config) = vulkan_probe_config(ctx, video_codec, chroma, depth)?;
 	let caps = EncoderCapabilities::query(ctx, &config).map_err(|error| error.to_string())?;
-	crate::session::stream::video::encode_caps::cbr_target(&caps, codec, u64::from(PROBE_BITRATE)).map(drop)
+	encode_caps::target_bitrate(&caps, codec, mode, u64::from(PROBE_BITRATE)).map(drop)
 }
 
 fn probe_vulkan(ctx: &VideoContext, codec: VideoCodec, chroma: ChromaFormat, depth: BitDepth) -> Result<(), String> {
-	let (pixelforge_codec, config) = vulkan_probe_config(codec, chroma, depth)?;
+	let (pixelforge_codec, _, config) = vulkan_probe_config(ctx, codec, chroma, depth)?;
 	probe_vulkan_capabilities(ctx, pixelforge_codec, chroma, depth)?;
 	Encoder::new(ctx.clone(), config)
 		.map(drop)

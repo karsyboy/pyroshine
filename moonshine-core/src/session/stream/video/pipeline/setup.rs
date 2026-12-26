@@ -5,7 +5,7 @@ use super::backend::EncoderBackend;
 use super::convert::{ColorSpace, ConvertFormat, InputConverter};
 use crate::session::stream::video::convert::ConverterConfig;
 use crate::session::stream::video::{BitDepth, ChromaFormat, ColorRange, VideoCodec};
-use pixelforge::{Codec, ColorDescription, EncodeConfig, Encoder, EncoderTuningMode, RateControl, Source, StreamColor};
+use pixelforge::{Codec, ColorDescription, EncodeConfig, Encoder, EncoderTuningMode, Source, StreamColor};
 
 use super::color::{chroma_siting_for, color_description_for};
 use super::error::EncoderError;
@@ -232,7 +232,11 @@ impl VideoPipelineInner {
 			.map_err(|e| format!("Failed to query encoder capabilities: {e}"))?;
 		encode_caps::check_frame(&caps, codec, ctx.width, ctx.height)?;
 		let requested_bitrate = ctx.bitrate as u64;
-		let target_bitrate = encode_caps::cbr_target(&caps, codec, requested_bitrate)?;
+		let rate_mode = encode_caps::RateMode::select(codec == Codec::AV1, encode_caps::Av1Fault::of(&context));
+		let target_bitrate = encode_caps::target_bitrate(&caps, codec, rate_mode, requested_bitrate)?;
+		if rate_mode == encode_caps::RateMode::Variable {
+			tracing::info!("Encoding {codec:?} at a variable bitrate: a constant one can hang this GPU's video engine");
+		}
 		if u64::from(target_bitrate) < requested_bitrate {
 			tracing::info!(
 				requested_bps = ctx.bitrate,
@@ -240,9 +244,7 @@ impl VideoPipelineInner {
 				"Encoding at this GPU's maximum {codec:?} bitrate, below the requested bitrate"
 			);
 		}
-		let config = config.with_rate_control(RateControl::Cbr {
-			bitrate: target_bitrate,
-		});
+		let config = config.with_rate_control(rate_mode.at(target_bitrate));
 		if let Some(alignment) = caps.av1_coded_picture_alignment
 			&& (!ctx.width.is_multiple_of(alignment.width.max(1))
 				|| !ctx.height.is_multiple_of(alignment.height.max(1)))

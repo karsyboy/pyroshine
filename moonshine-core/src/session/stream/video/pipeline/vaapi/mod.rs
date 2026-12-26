@@ -20,9 +20,9 @@
 //!
 //! Frames: an IDR (AV1 key frame) on start and on request, otherwise P
 //! frames (low-delay B frames where the driver needs them; AV1 inter frames)
-//! predicting from the previous frame, constant bitrate with a one-frame
-//! buffer, no frame skipping, no filler. Reference invalidation re-anchors
-//! with an IDR.
+//! predicting from the previous frame, constant bitrate (variable where that
+//! hangs, see [`Av1Fault`]) with a one-frame buffer, no frame skipping, no
+//! filler. Reference invalidation re-anchors with an IDR.
 
 mod av1;
 mod bits;
@@ -43,6 +43,7 @@ use sys::*;
 
 use super::backend::{EncodeError, NativeFormat, PROBE_EXTENT, PacketFuture};
 use super::convert::{ConvertFormat, Target};
+use super::encode_caps::{Av1Fault, RateMode};
 use crate::session::stream::video::{BitDepth, ChromaFormat, VideoCodec};
 
 mod buffers;
@@ -87,6 +88,7 @@ pub(super) struct Setup {
 	pub coded_height: u32,
 	pub fps: u32,
 	pub bitrate: u32,
+	pub rate_mode: RateMode,
 	pub max_references: usize,
 	pub chroma_444: bool,
 	pub bit_depth: u32,
@@ -214,6 +216,9 @@ impl VaapiEncoder {
 			            which hands VA-API surfaces between the two drivers"
 				.into());
 		}
+		if profile.kind == Kind::Av1 && Av1Fault::of(vulkan) == Some(Av1Fault::VaapiSession) {
+			return Err("AV1 through VA-API can reset this GPU's video engine; Vulkan Video encodes it".into());
+		}
 		let node = crate::gpu::render_node(vulkan)
 			.ok_or("the capture GPU's Vulkan driver reports no DRM render node for VA-API")?;
 		let display = Arc::new(Display::open(&node)?);
@@ -253,7 +258,8 @@ impl VaapiEncoder {
 		entrypoint: VAEntrypoint,
 	) -> Result<Self, String> {
 		let capabilities = Capabilities::query(&display, profile, entrypoint)?;
-		let packed_headers = capabilities.packed_headers(profile)?;
+		let rate_mode = RateMode::select(profile.kind == Kind::Av1, Av1Fault::of(vulkan));
+		let packed_headers = capabilities.packed_headers(profile, rate_mode)?;
 		let setup = Setup {
 			width: format.width,
 			height: format.height,
@@ -261,13 +267,14 @@ impl VaapiEncoder {
 			coded_height: format.height.next_multiple_of(16),
 			fps: format.fps,
 			bitrate: format.bitrate,
+			rate_mode,
 			max_references: capabilities.max_references,
 			chroma_444: format.chroma == ChromaFormat::Yuv444,
 			bit_depth: u32::from(format.bit_depth.bits()),
 			color: format.color,
 		};
 		let codec = Codec::new(&setup, profile, &capabilities, &display.vendor)?;
-		let config = create_config(&display, profile, entrypoint, packed_headers)?;
+		let config = create_config(&display, profile, entrypoint, rate_mode, packed_headers)?;
 
 		let input_slots = super::credits::conventional_input_slots();
 		let shared = Arc::new(Shared {
@@ -310,6 +317,7 @@ impl VaapiEncoder {
 			driver = %encoder.shared.display.vendor,
 			profile = profile.label,
 			entrypoint = entrypoint_label(entrypoint),
+			rate_control = rate_mode.label(),
 			coded_width = encoder.setup.coded_width,
 			coded_height = encoder.setup.coded_height,
 			"Created VA-API encoder"
