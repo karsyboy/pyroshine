@@ -180,7 +180,7 @@ export function Banner({ live, compact, children }: { live: boolean; compact: bo
       component="header"
       sx={{
         position: "relative",
-        height: compact ? 104 : 196,
+        height: compact ? "calc(104px + env(safe-area-inset-top))" : 196,
         overflow: "hidden",
         bgcolor: "#0e0a1f",
         color: "#eeeaff",
