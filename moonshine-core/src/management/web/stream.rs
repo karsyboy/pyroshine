@@ -813,7 +813,7 @@ async fn send_frame(
 		tracing::warn!("A frame of {} bytes is too large to send.", frame.data.len());
 		return Ok(false);
 	};
-	let bytes: usize = datagrams.iter().map(Vec::len).sum();
+	let bytes: usize = datagrams.iter().map(|datagram| datagram.0.len()).sum();
 
 	// Wait while the queue holds more than a few frames, or the frame does not fit.
 	let quic = connection.quic_connection();
@@ -836,7 +836,7 @@ async fn send_frame(
 	}
 
 	for datagram in datagrams {
-		match connection.send_datagram(datagram) {
+		match connection.send_datagram(datagram.0) {
 			Ok(()) => {},
 			// The path's datagram size shrank since the shards were cut: the next frame fits.
 			Err(SendDatagramError::TooLarge) => return Ok(false),
@@ -890,7 +890,7 @@ impl Fec {
 		flags: u8,
 		timestamp: u64,
 		max_shard: usize,
-	) -> Option<Vec<Vec<u8>>> {
+	) -> Option<Vec<Datagram>> {
 		let length = frame.len();
 		let shards = length.div_ceil(max_shard).max(1);
 		// Even shards: the padding is less than one byte per shard.
@@ -900,35 +900,19 @@ impl Fec {
 			return None;
 		}
 
-		let mut datagrams = Vec::new();
+		// Spread the shards evenly over the blocks.
+		let block_data = |block| shards / blocks + usize::from(block < shards % blocks);
+		let total = (0..blocks)
+			.map(|block| block_data(block) + self.parity(block_data(block)))
+			.sum();
+		let mut datagrams: Vec<Datagram> = Vec::with_capacity(total);
 		let mut first = 0;
 		for block in 0..blocks {
-			// Spread the shards evenly over the blocks.
-			let data = shards / blocks + usize::from(block < shards % blocks);
+			let data = block_data(block);
 			let parity = self.parity(data);
-			let mut block_shards: Vec<Vec<u8>> = (0..data + parity)
-				.map(|index| {
-					let mut shard = vec![0u8; shard_size];
-					if index < data {
-						let start = ((first + index) * shard_size).min(length);
-						let end = (start + shard_size).min(length);
-						shard[..end - start].copy_from_slice(&frame[start..end]);
-					}
-					shard
-				})
-				.collect();
-			if parity > 0 {
-				let codec = match self.codecs.entry((data, parity)) {
-					std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-					std::collections::hash_map::Entry::Vacant(entry) => {
-						entry.insert(fec_rs::ReedSolomon::new(data, parity).ok()?)
-					},
-				};
-				codec.encode(&mut block_shards).ok()?;
-			}
-
-			for (index, shard) in block_shards.into_iter().enumerate() {
-				let mut datagram = Vec::with_capacity(VIDEO_HEADER + shard.len());
+			let block_start = datagrams.len();
+			for index in 0..data + parity {
+				let mut datagram = Vec::with_capacity(VIDEO_HEADER + shard_size);
 				datagram.push(DATAGRAM_VIDEO);
 				datagram.push(flags);
 				datagram.extend_from_slice(&number.to_le_bytes());
@@ -941,12 +925,43 @@ impl Fec {
 				datagram.extend_from_slice(&(first as u16).to_le_bytes());
 				datagram.extend_from_slice(&(length as u32).to_le_bytes());
 				datagram.extend_from_slice(&timestamp.to_le_bytes());
-				datagram.extend_from_slice(&shard);
-				datagrams.push(datagram);
+				if index < data {
+					let start = ((first + index) * shard_size).min(length);
+					let end = (start + shard_size).min(length);
+					datagram.extend_from_slice(&frame[start..end]);
+				}
+				// The padding of the last data shard, and room for parity.
+				datagram.resize(VIDEO_HEADER + shard_size, 0);
+				datagrams.push(Datagram(datagram));
+			}
+			if parity > 0 {
+				let codec = match self.codecs.entry((data, parity)) {
+					std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+					std::collections::hash_map::Entry::Vacant(entry) => {
+						entry.insert(fec_rs::ReedSolomon::new(data, parity).ok()?)
+					},
+				};
+				codec.encode(&mut datagrams[block_start..]).ok()?;
 			}
 			first += data;
 		}
 		Some(datagrams)
+	}
+}
+
+/// A video datagram: its header and one shard. The Reed-Solomon code sees only the shard, so a
+/// shard is made in its datagram and not copied.
+struct Datagram(Vec<u8>);
+
+impl AsRef<[u8]> for Datagram {
+	fn as_ref(&self) -> &[u8] {
+		&self.0[VIDEO_HEADER..]
+	}
+}
+
+impl AsMut<[u8]> for Datagram {
+	fn as_mut(&mut self) -> &mut [u8] {
+		&mut self.0[VIDEO_HEADER..]
 	}
 }
 
@@ -1124,7 +1139,7 @@ mod tests {
 		// Rebuild every block after losing its first `parity` shards.
 		let mut rebuilt = vec![0u8; frame.len()];
 		let mut by_block: HashMap<u8, Vec<&Vec<u8>>> = HashMap::new();
-		for datagram in &datagrams {
+		for Datagram(datagram) in &datagrams {
 			assert_eq!(datagram[0], DATAGRAM_VIDEO);
 			assert_eq!(u32::from_le_bytes(datagram[2..6].try_into().unwrap()), 7);
 			by_block.entry(datagram[6]).or_default().push(datagram);
@@ -1152,6 +1167,102 @@ mod tests {
 			}
 		}
 		assert_eq!(rebuilt, frame);
+	}
+
+	/// The wire format, written the simple way: each shard is made on its own and then copied
+	/// behind its header.
+	fn reference_datagrams(
+		fec: &mut Fec,
+		frame: &[u8],
+		number: u32,
+		flags: u8,
+		timestamp: u64,
+		max_shard: usize,
+	) -> Option<Vec<Vec<u8>>> {
+		let length = frame.len();
+		let shards = length.div_ceil(max_shard).max(1);
+		// Even shards: the padding is less than one byte per shard.
+		let shard_size = length.div_ceil(shards).max(1);
+		let blocks = shards.div_ceil(fec.max_block_data());
+		if blocks > usize::from(u8::MAX) || shards > usize::from(u16::MAX) || u32::try_from(length).is_err() {
+			return None;
+		}
+
+		let mut datagrams = Vec::new();
+		let mut first = 0;
+		for block in 0..blocks {
+			// Spread the shards evenly over the blocks.
+			let data = shards / blocks + usize::from(block < shards % blocks);
+			let parity = fec.parity(data);
+			let mut block_shards: Vec<Vec<u8>> = (0..data + parity)
+				.map(|index| {
+					let mut shard = vec![0u8; shard_size];
+					if index < data {
+						let start = ((first + index) * shard_size).min(length);
+						let end = (start + shard_size).min(length);
+						shard[..end - start].copy_from_slice(&frame[start..end]);
+					}
+					shard
+				})
+				.collect();
+			if parity > 0 {
+				let codec = match fec.codecs.entry((data, parity)) {
+					std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+					std::collections::hash_map::Entry::Vacant(entry) => {
+						entry.insert(fec_rs::ReedSolomon::new(data, parity).ok()?)
+					},
+				};
+				codec.encode(&mut block_shards).ok()?;
+			}
+
+			for (index, shard) in block_shards.into_iter().enumerate() {
+				let mut datagram = Vec::with_capacity(VIDEO_HEADER + shard.len());
+				datagram.push(DATAGRAM_VIDEO);
+				datagram.push(flags);
+				datagram.extend_from_slice(&number.to_le_bytes());
+				datagram.push(block as u8);
+				datagram.push(blocks as u8);
+				datagram.push(index as u8);
+				datagram.push(data as u8);
+				datagram.push(parity as u8);
+				datagram.push(0);
+				datagram.extend_from_slice(&(first as u16).to_le_bytes());
+				datagram.extend_from_slice(&(length as u32).to_le_bytes());
+				datagram.extend_from_slice(&timestamp.to_le_bytes());
+				datagram.extend_from_slice(&shard);
+				datagrams.push(datagram);
+			}
+			first += data;
+		}
+		Some(datagrams)
+	}
+
+	fn bytes(datagrams: Option<Vec<Datagram>>) -> Option<Vec<Vec<u8>>> {
+		datagrams.map(|datagrams| datagrams.into_iter().map(|datagram| datagram.0).collect())
+	}
+
+	#[test]
+	fn datagrams_have_the_bytes_and_order_of_the_wire_format() {
+		// Empty, one byte, exact and partial shards, one and many blocks, and too large.
+		let sizes = [
+			0, 1, 2, 9, 10, 11, 999, 1000, 1001, 1149, 1150, 1151, 12_345, 212_000, 213_000, 293_250, 293_251, 512_000,
+			1_500_000,
+		];
+		let frame: Vec<u8> = (0..1_500_000u32).map(|i| (i * 31 + i / 97) as u8).collect();
+		for percent in [0u8, 1, 20, 50, 100] {
+			let (mut fec, mut reference) = (Fec::new(percent), Fec::new(percent));
+			for max_shard in [10, 1000, 1150, 1424] {
+				for size in sizes {
+					let made = bytes(fec.datagrams(&frame[..size], 123, 1, 42, max_shard));
+					let expected = reference_datagrams(&mut reference, &frame[..size], 123, 1, 42, max_shard);
+					assert!(
+						made == expected,
+						"{size} bytes, {percent}% parity, shards of {max_shard}"
+					);
+				}
+			}
+			assert!(fec.datagrams(&frame, 123, 1, 42, 10).is_none(), "150,000 shards");
+		}
 	}
 
 	fn management(
