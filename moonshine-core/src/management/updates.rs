@@ -372,15 +372,14 @@ impl Updates {
 
 	/// Look up the releases now.
 	pub(crate) async fn check(&self) -> UpdateStatus {
-		let prerelease = {
+		{
 			let mut state = self.state.lock().unwrap();
 			if state.checking {
 				drop(state);
 				return self.status();
 			}
 			state.checking = true;
-			state.preferences.prerelease
-		};
+		}
 		let result = tokio::time::timeout(TIMEOUT, (self.fetch)())
 			.await
 			.unwrap_or_else(|_| Err("The release server did not answer in time.".into()))
@@ -394,7 +393,8 @@ impl Updates {
 			state.last_checked_ms = Some(unix_millis(SystemTime::now()));
 			match result {
 				Ok(releases) => {
-					state.latest = newest(&releases, prerelease);
+					// The answer has every channel; the choice may have changed while it was on its way.
+					state.latest = newest(&releases, state.preferences.prerelease);
 					state.last_error = None;
 				},
 				Err(error) => {
@@ -579,6 +579,38 @@ mod tests {
 		// The running version is never offered as an update.
 		let current = Updates::with(directory.path().join("c.json"), "0.18.1", guidance(), fixed(body));
 		assert!(!current.check().await.update_available);
+	}
+
+	#[tokio::test]
+	async fn a_channel_chosen_during_a_check_decides_its_result() {
+		for (before, after, expected) in [
+			("prerelease", "stable", "0.18.1"),
+			("stable", "prerelease", "0.19.0-rc.1"),
+		] {
+			let directory = tempfile::tempdir().unwrap();
+			let (asked, answer) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+			let fetch: Fetch = {
+				let (asked, answer) = (asked.clone(), answer.clone());
+				Arc::new(move || {
+					let (asked, answer) = (asked.clone(), answer.clone());
+					Box::pin(async move {
+						asked.notify_one();
+						answer.notified().await;
+						Ok(br#"[{"tag_name":"v0.18.1"},{"tag_name":"v0.19.0-rc.1","prerelease":true}]"#.to_vec())
+					})
+				})
+			};
+			let updates = Updates::with(directory.path().join("updates.json"), "0.18.0", guidance(), fetch);
+			updates.set(false, before).unwrap();
+			let (status, ()) = tokio::join!(updates.check(), async {
+				asked.notified().await;
+				updates.set(false, after).unwrap();
+				answer.notify_one();
+			});
+			assert_eq!(status.channel, after);
+			assert_eq!(status.latest.unwrap().version, expected);
+			assert_eq!(updates.status().latest.unwrap().version, expected);
+		}
 	}
 
 	#[test]

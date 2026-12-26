@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::path::Path;
 
-use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
-use network_interface::NetworkInterfaceConfig;
+use mdns_sd::{IfKind, IfPredicate, ServiceDaemon, ServiceInfo};
 
 const SERVICE_TYPE: &str = "_nvstream._tcp.local.";
 
@@ -80,49 +80,49 @@ fn register(address: &str, port: u16, name: &str) -> Result<(ServiceDaemon, Stri
 	Ok((daemon, fullname))
 }
 
+/// The interfaces to advertise on. The daemon asks again whenever an address
+/// appears, so a network that comes up after the service (at boot, or a VPN or
+/// Wi-Fi later) is advertised too.
 fn auto_service_interfaces(include_ipv6: bool) -> Vec<IfKind> {
-	let mut ipv4_indexes = Vec::new();
-	let mut ipv6_indexes = Vec::new();
+	vec![IfKind::Predicate(IfPredicate::new(move |interface| {
+		let address = interface.ip();
+		!address.is_loopback()
+			&& (include_ipv6 || address.is_ipv4())
+			&& !is_internal_bridge(Path::new("/sys/class/net"), &interface.name)
+	}))]
+}
 
-	match network_interface::NetworkInterface::show() {
-		Ok(interfaces) => {
-			for interface in interfaces {
-				if interface.internal {
-					continue;
-				}
+/// Whether `name` is a bridge that only connects containers or virtual
+/// machines on this host (Docker, Podman, libvirt), not one that contains a
+/// network adapter. No other device can reach its address. A client on this
+/// host can, but Docker's masquerading rewrites the source of its packets, so
+/// it launches a session and then never gets the stream's UDP replies.
+fn is_internal_bridge(interfaces: &Path, name: &str) -> bool {
+	interfaces.join(name).join("bridge").exists() && !reaches_adapter(interfaces, name, 0)
+}
 
-				for addr in interface.addr {
-					match addr.ip() {
-						IpAddr::V4(ip) if !ip.is_loopback() && !ipv4_indexes.contains(&interface.index) => {
-							ipv4_indexes.push(interface.index);
-						},
-						IpAddr::V6(ip)
-							if include_ipv6 && !ip.is_loopback() && !ipv6_indexes.contains(&interface.index) =>
-						{
-							ipv6_indexes.push(interface.index);
-						},
-						_ => {},
-					}
-				}
-			}
-		},
-		Err(e) => tracing::warn!("Failed to retrieve network interfaces for mDNS advertisement: {e}"),
+/// Whether `name` is a network adapter or is built on one (`lower_*` links:
+/// bridge ports, bonds and VLANs).
+fn reaches_adapter(interfaces: &Path, name: &str, depth: usize) -> bool {
+	/// Deeper than any real stacking; the kernel's own limit is 8.
+	const MAX_DEPTH: usize = 8;
+	let interface = interfaces.join(name);
+	if interface.join("device").exists() {
+		return true;
 	}
-
-	if ipv4_indexes.is_empty() && ipv6_indexes.is_empty() {
-		let fallback = if include_ipv6 { IfKind::All } else { IfKind::IPv4 };
-		tracing::warn!(
-			"No non-loopback interface found for mDNS advertisement; falling back to {:?} interfaces.",
-			fallback
-		);
-		return vec![fallback];
+	if depth == MAX_DEPTH {
+		return false;
 	}
-
-	ipv4_indexes
-		.into_iter()
-		.map(IfKind::IndexV4)
-		.chain(ipv6_indexes.into_iter().map(IfKind::IndexV6))
-		.collect()
+	let Ok(entries) = std::fs::read_dir(interface) else {
+		return false;
+	};
+	entries.flatten().any(|entry| {
+		entry
+			.file_name()
+			.to_str()
+			.and_then(|entry| entry.strip_prefix("lower_"))
+			.is_some_and(|lower| reaches_adapter(interfaces, lower, depth + 1))
+	})
 }
 
 impl Drop for MdnsDiscovery {
@@ -197,5 +197,34 @@ mod tests {
 	#[test]
 	fn hostname_falls_back_to_all() {
 		assert_eq!(advertise_mode("localhost"), Advertise::All);
+	}
+
+	#[test]
+	fn only_bridges_without_a_network_adapter_are_internal() {
+		let directory = tempfile::tempdir().unwrap();
+		let interfaces = directory.path();
+		for path in [
+			"eno1/device",
+			"tailscale0",
+			"docker0/bridge",
+			"veth1",
+			"br-dev/bridge",
+			"br-dev/lower_veth1",
+			"br0/bridge",
+			"br0/lower_veth1",
+			"br0/lower_eno1",
+			"bond0/lower_eno1",
+			"bond0.10/lower_bond0",
+			"br10/bridge",
+			"br10/lower_bond0.10",
+		] {
+			std::fs::create_dir_all(interfaces.join(path)).unwrap();
+		}
+		for internal in ["docker0", "br-dev"] {
+			assert!(is_internal_bridge(interfaces, internal), "{internal}");
+		}
+		for reachable in ["eno1", "tailscale0", "veth1", "br0", "bond0.10", "br10", "gone"] {
+			assert!(!is_internal_bridge(interfaces, reachable), "{reachable}");
+		}
 	}
 }

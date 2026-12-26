@@ -1,7 +1,7 @@
 // Pure helpers for editing a configuration draft. Paths use the daemon's
 // dotted setting names (`stream.video.fec_mode`).
 
-import type { ConfigValues, FieldSpec } from "../api/types";
+import type { ConfigDocument, ConfigValues, FieldSpec } from "../api/types";
 
 export function getPath(values: unknown, path: string): unknown {
   return path.split(".").reduce<unknown>((value, key) => {
@@ -43,6 +43,22 @@ export function equal(a: unknown, b: unknown): boolean {
 /// Schema fields whose draft value differs from the saved value.
 export function changedFields(fields: FieldSpec[], saved: ConfigValues, draft: ConfigValues): string[] {
   return fields.filter((field) => !equal(getPath(saved, field.path), getPath(draft, field.path))).map((field) => field.path);
+}
+
+/// The draft to go on with after the file was read again: unsaved edits stay, everything else follows
+/// the file. `null` when the file changed while there were edits; the user decides then.
+export function draftAfterReload(
+  fields: FieldSpec[],
+  open: { document: ConfigDocument; draft: ConfigValues } | null,
+  read: ConfigDocument,
+): ConfigValues | null {
+  const edited = open ? changedFields(fields, open.document.values, open.draft) : [];
+  if (!open || edited.length === 0) return read.values;
+  if (open.document.revision === read.revision) {
+    return edited.reduce((draft, path) => setPath(draft, path, getPath(open.draft, path)), read.values);
+  }
+  // The file already says what the edits do: they were saved, and only the answer got lost.
+  return changedFields(fields, read.values, normalize(open.draft, fields)).length === 0 ? read.values : null;
 }
 
 export function move<T>(items: T[], from: number, to: number): T[] {

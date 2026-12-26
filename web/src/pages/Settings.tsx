@@ -25,7 +25,7 @@ import { ConfirmDialog, PageHeader } from "../components/common";
 import { RestartButton } from "../components/Restart";
 import { FieldControl, FieldRow } from "../components/fields";
 import { SIDE_TABS, SectionNav } from "../components/SectionNav";
-import { changedFields, equal, getPath, issueField, normalize, setPath } from "../config/draft";
+import { changedFields, draftAfterReload, equal, getPath, issueField, normalize, setPath } from "../config/draft";
 import { ELSEWHERE, applies, conditionText, findSection, matches, pageSections, runs, searchSettings, valueText } from "../config/sections";
 import { useDaemon } from "../state/daemon";
 import { setPreference, usePreferences } from "../state/preferences";
@@ -91,18 +91,30 @@ export function SettingsPage({ section, navigate }: { section: string | null; na
   const [saving, setSaving] = useState(false);
   const [justSaved, setJustSaved] = useState(false);
   const [conflict, setConflict] = useState(false);
+  /// The file is newer than the edited version; read it again once no edits are left.
+  const [outdated, setOutdated] = useState(false);
   const [discard, setDiscard] = useState(false);
+  const open = useRef<{ document: ConfigDocument; draft: ConfigValues } | null>(null);
+  open.current = document && draft ? { document, draft } : null;
+  const requests = useRef(0);
 
+  // Runs on every reconnect too (a phone that wakes up), so it must not lose unsaved edits.
   const load = useCallback(async () => {
+    const request = ++requests.current;
     setLoadError(null);
     try {
       const loaded = await api.loadConfig();
+      if (request !== requests.current) return;
+      const next = draftAfterReload(loaded.schema.fields, open.current, loaded.document);
+      setConflict(next === null);
+      setOutdated(next === null);
+      if (next === null) return;
       setDocument(loaded.document);
       setSchema(loaded.schema);
-      setDraft(loaded.document.values);
-      setIssues([]);
+      setDraft(next);
+      if (next === loaded.document.values) setIssues([]);
     } catch (error) {
-      setLoadError(errorMessage(error));
+      if (request === requests.current) setLoadError(errorMessage(error));
     }
   }, []);
 
@@ -128,12 +140,18 @@ export function SettingsPage({ section, navigate }: { section: string | null; na
     }
   }, [startedAt, changed.size, load]);
 
-  // Another editor (or another window) saved the file while this page is open.
+  // Another window saved the file while this page is open. Each save counts once: the file can
+  // have changed again since, without the server knowing.
+  const seenSave = useRef(daemon.configSaved);
   useEffect(() => {
-    if (!daemon.configRevision || !document || daemon.configRevision === document.revision || saving) return;
-    if (changed.size === 0) void load();
-    else setConflict(true);
-  }, [daemon.configRevision, document, changed.size, load, saving]);
+    if (saving || !daemon.configSaved || daemon.configSaved === seenSave.current) return;
+    seenSave.current = daemon.configSaved;
+    if (daemon.configSaved.revision !== open.current?.document.revision) void load();
+  }, [daemon.configSaved, saving, load]);
+
+  useEffect(() => {
+    if (outdated && changed.size === 0) void load();
+  }, [outdated, changed.size, load]);
 
   if (loadError) {
     return (
@@ -194,10 +212,10 @@ export function SettingsPage({ section, navigate }: { section: string | null; na
               reset={
                 equal(value, initial)
                   ? undefined
-                  : { defaultText: valueText(field, initial), onReset: () => update(field.path, initial), disabled: readOnly }
+                  : { defaultText: valueText(field, initial), onReset: () => update(field.path, initial), disabled: readOnly || saving }
               }
             >
-              <FieldControl spec={field} value={value} onChange={(next) => update(field.path, next)} error={fieldError(field)} disabled={readOnly} />
+              <FieldControl spec={field} value={value} onChange={(next) => update(field.path, next)} error={fieldError(field)} disabled={readOnly || saving} />
             </FieldRow>
           </Box>
         );
@@ -220,12 +238,17 @@ export function SettingsPage({ section, navigate }: { section: string | null; na
         return;
       }
       const outcome = await api.saveConfig(values, document.revision);
+      // Saved, so no longer an edit that the reload would keep.
+      setDocument({ ...document, revision: outcome.revision, values });
+      setDraft(values);
       await load();
       setJustSaved(outcome.restart_required);
       daemon.notify("success", outcome.restart_required ? "Settings saved. Restart Pyroshine to apply them." : "Settings saved.");
     } catch (error) {
-      if (errorKind(error) === "conflict") setConflict(true);
-      else if (errorKind(error) === "invalid") setIssues([{ path: null, message: errorMessage(error) }]);
+      if (errorKind(error) === "conflict") {
+        setConflict(true);
+        setOutdated(true);
+      } else if (errorKind(error) === "invalid") setIssues([{ path: null, message: errorMessage(error) }]);
       else daemon.notify("error", errorMessage(error));
     } finally {
       setSaving(false);
@@ -361,7 +384,7 @@ export function SettingsPage({ section, navigate }: { section: string | null; na
           elevation={6}
           sx={{
             position: "fixed",
-            bottom: 24,
+            bottom: "calc(24px + var(--bottom-nav, 0px))",
             left: "50%",
             transform: { xs: "translateX(-50%)", md: "translateX(calc(-50% + 126px))" },
             maxWidth: "calc(100vw - 32px)",
@@ -407,7 +430,8 @@ export function SettingsPage({ section, navigate }: { section: string | null; na
         confirm="Reload"
         onConfirm={() => {
           setConflict(false);
-          void load();
+          setDraft(document.values);
+          setIssues([]);
         }}
         onClose={() => setConflict(false)}
       >

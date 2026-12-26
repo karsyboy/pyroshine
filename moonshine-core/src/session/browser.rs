@@ -23,10 +23,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::session::stream::video::transport::NetworkCredit;
-use crate::session::stream::video::{NegotiatedVideoFormat, VideoCodec, VideoStreamContext};
+use crate::session::stream::video::{FrameStats, NegotiatedVideoFormat, VideoCodec, VideoStreamContext};
 
 /// An encoded video frame for the browser, which does its own framing.
 pub struct EncodedFrame {
@@ -43,6 +43,73 @@ pub struct EncodedFrame {
 	/// The encoder's in-flight credit: capture admission waits while frames queue for the
 	/// browser, so a slow connection drops captures instead of queueing them.
 	pub(crate) _credit: Option<NetworkCredit>,
+	/// Published when the frame is dropped, sent or not.
+	pub(crate) report: Option<FrameReport>,
+}
+
+/// The statistics of a frame on its way to the browser. They are published once, when this is
+/// dropped with its frame: they say what the browser's sender noted by then, or that nothing
+/// was sent when the frame never got there.
+pub(crate) struct FrameReport {
+	stats: FrameStats,
+	publish: broadcast::Sender<FrameStats>,
+	captured_at: Instant,
+	handed_over: Instant,
+	packetized: Option<Instant>,
+}
+
+impl FrameReport {
+	pub(crate) fn new(stats: FrameStats, publish: broadcast::Sender<FrameStats>, captured_at: Instant) -> Self {
+		Self {
+			stats,
+			publish,
+			captured_at,
+			handed_over: Instant::now(),
+			packetized: None,
+		}
+	}
+
+	/// The packets that the frame takes. Those not sent count as discarded.
+	pub(crate) fn planned(&mut self, data: usize, parity: usize, parity_percent: u8) {
+		self.stats.data_shards = data;
+		self.stats.parity_shards = parity;
+		self.stats.fec_percentage = parity_percent;
+		self.stats.requested_fec_percentage = parity_percent;
+		self.stats.discarded_packet_count = data + parity;
+	}
+
+	/// The packets are made; from here the frame waits for the network.
+	pub(crate) fn packetized(&mut self, started: Instant) {
+		let now = Instant::now();
+		self.stats.enqueue = started.saturating_duration_since(self.handed_over);
+		self.stats.packetize = now.saturating_duration_since(started);
+		self.packetized = Some(now);
+	}
+
+	/// QUIC took a packet of `bytes` (`Some`), or refused it.
+	pub(crate) fn attempted(&mut self, bytes: Option<usize>) {
+		self.stats.attempted_packet_count += 1;
+		self.stats.discarded_packet_count = self.stats.discarded_packet_count.saturating_sub(1);
+		match bytes {
+			Some(bytes) => {
+				self.stats.packet_count += 1;
+				self.stats.wire_bytes += bytes;
+			},
+			None => self.stats.failed_packet_count += 1,
+		}
+	}
+}
+
+impl Drop for FrameReport {
+	fn drop(&mut self) {
+		let now = Instant::now();
+		match self.packetized {
+			Some(packetized) => self.stats.send = now.saturating_duration_since(packetized),
+			None => self.stats.enqueue = now.saturating_duration_since(self.handed_over),
+		}
+		self.stats.total = now.saturating_duration_since(self.captured_at);
+		let _ = self.publish.send(std::mem::take(&mut self.stats));
+	}
 }
 
 impl std::fmt::Debug for EncodedFrame {
@@ -101,7 +168,7 @@ static NEXT_ENDPOINT: AtomicU64 = AtomicU64::new(1);
 pub struct BrowserEndpoint {
 	id: u64,
 	video: mpsc::Sender<EncodedFrame>,
-	audio: mpsc::Sender<Vec<u8>>,
+	audio: mpsc::Sender<(Instant, Vec<u8>)>,
 	events: mpsc::Sender<BrowserEvent>,
 	/// Taken by the control loop when it adopts the generation.
 	commands: Mutex<Option<mpsc::Receiver<BrowserCommand>>>,
@@ -126,8 +193,8 @@ impl Eq for BrowserEndpoint {}
 /// The browser's side: what the WebTransport connection sends and receives.
 pub struct BrowserLink {
 	pub video: mpsc::Receiver<EncodedFrame>,
-	/// Opus packets.
-	pub audio: mpsc::Receiver<Vec<u8>>,
+	/// Opus packets, with the time at which each was queued.
+	pub audio: mpsc::Receiver<(Instant, Vec<u8>)>,
 	pub events: mpsc::Receiver<BrowserEvent>,
 	/// Dropping this sender detaches the browser from the session.
 	pub commands: mpsc::Sender<BrowserCommand>,
@@ -171,7 +238,7 @@ impl BrowserEndpoint {
 	/// Queue an Opus packet; a full queue drops it (the browser conceals a short gap) rather than
 	/// holding back the audio worker.
 	pub(crate) fn send_audio(&self, opus: Vec<u8>) {
-		let _ = self.audio.try_send(opus);
+		let _ = self.audio.try_send((Instant::now(), opus));
 	}
 
 	pub(crate) fn send_event(&self, event: BrowserEvent) {
@@ -311,6 +378,17 @@ mod tests {
 		assert!(endpoint.is_connected());
 		drop(link);
 		assert!(!endpoint.is_connected());
+	}
+
+	#[test]
+	fn audio_keeps_the_time_at_which_it_was_queued() {
+		let (endpoint, mut link) = BrowserEndpoint::new();
+		endpoint.send_audio(vec![1]);
+		let queued_before = Instant::now();
+		std::thread::sleep(std::time::Duration::from_millis(1));
+		let (at, packet) = link.audio.try_recv().unwrap();
+		assert!(at <= queued_before);
+		assert_eq!(packet, [1]);
 	}
 
 	#[test]
