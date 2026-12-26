@@ -95,6 +95,7 @@ entry as the GitHub release notes. See [releasing](RELEASING.md).
 - **No more silence after a program shrinks its sound buffer** (Game Mode). A program that made its buffer smaller before its sound had started could stay silent for good, because Pyroshine went on waiting for more sound than the new buffer holds.
 - **Hiding a game works after a failed attempt.** When the choice could not be saved, for example because the disk was full, trying again reported success but the game stayed in the list. A choice that cannot be saved is now refused as a whole, also when a newer Pyroshine wrote the file, and the next attempt works.
 - **Games on a drive that is gone leave the list after seven days**, as documented, also when Pyroshine runs all that time. Until now they stayed until a restart or a rescan. They come back with the drive.
+- **The guide says what playing in the browser needs from another device.** An SSH tunnel carries the web interface but not the stream, which needs UDP to the PC, so **Play** fails through it. Open the page over HTTPS instead. See [play in the browser](MANAGEMENT.md#play-in-the-browser).
 
 ## [v0.26.0] - 2026-12-22
 

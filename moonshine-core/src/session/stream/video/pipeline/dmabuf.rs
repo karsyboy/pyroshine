@@ -10,9 +10,10 @@
 //! one (see `PIPELINE_OPTIMIZATION.md`). Importing costs about 15 µs of CPU per
 //! frame plus mapping the buffer at submission.
 //!
-//! The module also identifies DMA-BUFs for callers that do cache imports (the
-//! PyroWave encoder): [`same_buffer`] checks whether two fds refer to one
-//! buffer. [`KcmpProbe`] picks the method once per process:
+//! The module also tells whether the planes of a frame are in one buffer, which
+//! both encoders' imports and the compositor require: [`same_buffer`] checks
+//! whether two fds refer to one buffer. [`KcmpProbe`] picks the method once per
+//! process:
 //! - `kcmp(2)` (preferred). It checks whether two fds share one open file
 //!   description, the kernel's `struct file`. All DMA-BUF fds in a session are
 //!   dups of the exporter's single `struct file`, so this means "same buffer".
@@ -25,11 +26,10 @@
 //! The inode method has one limitation. The kernel numbers these inodes with a
 //! 32-bit counter (`get_next_ino`), shared with pipes, sockets and other
 //! pseudo-files. After about 4 billion new inodes the counter wraps, and a new
-//! buffer could get the inode number of a cached one; the caller's own expiry
-//! and layout checks keep the risk negligible by accident. A local process can
-//! force a collision on purpose, which yields only a stale frame from a buffer
-//! the session already provided; `kcmp(2)` cannot be fooled this way, which is
-//! why it is preferred.
+//! buffer could get the inode number of one that still exists. That both are
+//! planes of one frame is negligible by accident. A local process can force a
+//! collision on purpose, which yields only wrong pixels from buffers it provided
+//! itself; `kcmp(2)` cannot be fooled this way, which is why it is preferred.
 //!
 //! The startup healthcheck reports which method is in use. It warns, but does
 //! not refuse startup, when `kcmp(2)` is unavailable.
@@ -185,8 +185,7 @@ fn kcmp_file(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> io::Result<bool> {
 /// Check whether two open fds refer to the same DMA-BUF, with the method
 /// [`KcmpProbe`] selected. An error counts as different buffers.
 ///
-/// For callers that keep their own `dup` of a buffer, such as the PyroWave
-/// import cache.
+/// The importers and the compositor compare the planes of one frame with it.
 pub(crate) fn same_buffer(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> bool {
 	match KcmpProbe::get().method() {
 		CompareMethod::Kcmp => kcmp_file(a, b).unwrap_or(false),
@@ -564,7 +563,7 @@ mod tests {
 			);
 		}
 
-		// The probed method, as the PyroWave import cache uses it.
+		// The probed method, as the plane checks use it.
 		assert!(same_buffer(buffer.as_fd(), dup.as_fd()));
 		assert!(!same_buffer(buffer.as_fd(), other.as_fd()));
 	}

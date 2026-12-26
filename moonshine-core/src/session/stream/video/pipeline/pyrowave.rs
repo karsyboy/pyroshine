@@ -693,7 +693,7 @@ impl<'a> PyroWaveEpoch<'a> {
 			outstanding,
 			epoch: self.epoch,
 			rate_generation,
-			import_cache_len: self.encoder.import_cache_len(),
+			retained_imports: self.encoder.retained_imports(),
 		};
 		self.follow_hdr(frame.color_space, frame.hdr_metadata);
 		self.last_frame_time = Instant::now();
@@ -719,7 +719,7 @@ impl<'a> PyroWaveEpoch<'a> {
 		}
 		let now = Instant::now();
 		let (credit, outstanding) = self.credits.take();
-		let import_cache_len = self.encoder.import_cache_len();
+		let retained_imports = self.encoder.retained_imports();
 		let Some(mapped) = self.encoder.last_mapped() else {
 			return Ok(None);
 		};
@@ -747,7 +747,7 @@ impl<'a> PyroWaveEpoch<'a> {
 			outstanding,
 			epoch: self.epoch,
 			rate_generation: None,
-			import_cache_len,
+			retained_imports,
 		};
 		Ok(Some(PyroWaveConsumerMessage::Frame(encoded, source)))
 	}
