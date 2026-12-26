@@ -18,8 +18,21 @@ use crate::session::stream::video::pipeline::failure::{EncodeFailure, EncodeStag
 #[derive(Clone, Copy)]
 pub(super) struct LastMapped {
 	shape: FrameShape,
-	times: EncodeTimes,
 	buffers: MappedBuffers,
+}
+
+impl LastMapped {
+	/// The buffers and times of a replay, if the encoder's `current` buffers still hold the
+	/// frame. A replay imports and submits nothing: only this check is its own.
+	fn replay(self, current: impl FnOnce() -> Option<MappedBuffers>) -> Option<(MappedBuffers, EncodeTimes)> {
+		let started = Instant::now();
+		let buffers = current().filter(|buffers| *buffers == self.buffers)?;
+		let times = EncodeTimes {
+			wait: started.elapsed(),
+			..Default::default()
+		};
+		Some((buffers, times))
+	}
 }
 
 /// Keep or discard the replay snapshot after a failed C encode call.
@@ -101,11 +114,8 @@ impl PyroWaveEncoder {
 	pub(crate) fn last_mapped(&mut self) -> Option<MappedPyroWaveFrame<'_>> {
 		// Kept only if the frame is still there.
 		let last = self.last_mapped.take()?;
-		let buffers = self.codec.wait().ok()?;
-		if buffers != last.buffers {
-			return None;
-		}
-		let mapped = self.codec.frame(&buffers, last.shape, last.times).ok()?;
+		let (buffers, times) = last.replay(|| self.codec.wait().ok())?;
+		let mapped = self.codec.frame(&buffers, last.shape, times).ok()?;
 		self.last_mapped = Some(last);
 		Some(mapped)
 	}
@@ -169,7 +179,7 @@ impl PyroWaveEncoder {
 		drop(imports);
 		let mapped = self.codec.frame(&buffers, shape, times)?;
 		self.budget_watch.record(mapped.total_bytes(), self.maximum_frame_bytes);
-		self.last_mapped = Some(LastMapped { shape, times, buffers });
+		self.last_mapped = Some(LastMapped { shape, buffers });
 		Ok(mapped)
 	}
 
@@ -345,6 +355,45 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn a_replay_reports_only_its_own_time() {
+		let buffers = MappedBuffers {
+			bitstream: ptr::without_provenance(0x1000),
+			bitstream_size: 512 * 1024,
+			meta: ptr::without_provenance(0x2000),
+			meta_size: 4096,
+		};
+		let last = LastMapped {
+			shape: FrameShape {
+				width: 1920,
+				height: 1080,
+				chroma: crate::session::stream::video::format::ChromaFormat::Yuv420,
+				hdr: false,
+				narrow_range: false,
+			},
+			buffers,
+		};
+		let check = Duration::from_millis(2);
+		let started = Instant::now();
+		let (replayed, times) = last
+			.replay(|| {
+				std::thread::sleep(check);
+				Some(buffers)
+			})
+			.unwrap();
+		assert_eq!(replayed, buffers);
+		assert_eq!((times.import, times.submit), (Duration::ZERO, Duration::ZERO));
+		assert!((check..=started.elapsed()).contains(&times.wait));
+
+		// The frame is gone.
+		assert!(last.replay(|| None).is_none());
+		let grown = MappedBuffers {
+			bitstream_size: 768 * 1024,
+			..buffers
+		};
+		assert!(last.replay(|| Some(grown)).is_none());
+	}
+
+	#[test]
 	fn replay_state_preserved_on_early_submit_error_and_cleared_on_buffer_replacement() {
 		let original_buffers = MappedBuffers {
 			bitstream: ptr::without_provenance(0x1000),
@@ -360,7 +409,6 @@ mod tests {
 				hdr: true,
 				narrow_range: false,
 			},
-			times: EncodeTimes::default(),
 			buffers: original_buffers,
 		};
 

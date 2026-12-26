@@ -73,6 +73,7 @@ async fn pause_and_stop_interrupt_blocked_network_work_and_release_all_credits()
 			demand: MediaDemand::new(),
 			stop: stop.clone(),
 			pacing: None,
+			measured_pace_bps: 0,
 			loss_pace: Default::default(),
 			fps: 120,
 			log_stats: false,
@@ -175,6 +176,7 @@ async fn paced_sender(
 		demand: MediaDemand::new(),
 		stop: stop.clone(),
 		pacing: Some(pacing),
+		measured_pace_bps: 0,
 		loss_pace: handle.loss_pace.clone(),
 		fps: 120,
 		log_stats: false,
@@ -466,6 +468,7 @@ async fn encoded_frames_reach_only_the_current_started_browser_generation() {
 		demand: demand.clone(),
 		stop: stop.clone(),
 		pacing: None,
+		measured_pace_bps: 0,
 		loss_pace: Default::default(),
 		fps: 60,
 		log_stats: false,
@@ -565,6 +568,7 @@ async fn queued_pause_notification_cannot_pause_the_following_epoch() {
 		demand: MediaDemand::new(),
 		stop: stop.clone(),
 		pacing: None,
+		measured_pace_bps: 0,
 		loss_pace: Default::default(),
 		fps: 60,
 		log_stats: false,
@@ -633,6 +637,7 @@ async fn reconnect_ping_cannot_deliver_old_batches_before_epoch_activation() {
 			link_bps: 0,
 			burst_bps: 0,
 		}),
+		measured_pace_bps: 0,
 		loss_pace: Default::default(),
 		fps: 120,
 		log_stats: false,
@@ -720,6 +725,7 @@ async fn spawn_unstarted(
 		demand: MediaDemand::new(),
 		stop: stop.clone(),
 		pacing: None,
+		measured_pace_bps: 0,
 		loss_pace: Default::default(),
 		fps: 60,
 		log_stats: false,
@@ -953,6 +959,7 @@ async fn endpoint_discovery_is_bound_to_the_authorized_generation() {
 		demand: MediaDemand::new(),
 		stop: stop.clone(),
 		pacing: None,
+		measured_pace_bps: 0,
 		loss_pace: Default::default(),
 		fps: 60,
 		log_stats: false,
@@ -1069,6 +1076,7 @@ async fn authorization_replacement_stops_old_endpoint_delivery() {
 		demand: MediaDemand::new(),
 		stop: stop.clone(),
 		pacing: None,
+		measured_pace_bps: 0,
 		loss_pace: Default::default(),
 		fps: 60,
 		log_stats: false,
@@ -1158,6 +1166,7 @@ async fn a_client_that_moves_gets_normal_packets_until_it_connects_again() {
 		demand: MediaDemand::new(),
 		stop: stop.clone(),
 		pacing: None,
+		measured_pace_bps: 0,
 		loss_pace: Default::default(),
 		fps: 60,
 		log_stats: false,
@@ -1229,6 +1238,7 @@ async fn authorization_replacement_interrupts_a_blocked_send() {
 		demand: MediaDemand::new(),
 		stop: stop.clone(),
 		pacing: None,
+		measured_pace_bps: 0,
 		loss_pace: Default::default(),
 		fps: 120,
 		log_stats: false,
@@ -1299,6 +1309,7 @@ async fn resumed_media_waits_for_the_current_video_endpoint() {
 		demand: demand.clone(),
 		stop: stop.clone(),
 		pacing: None,
+		measured_pace_bps: 0,
 		loss_pace: Default::default(),
 		fps: 60,
 		log_stats: false,
@@ -1389,6 +1400,7 @@ async fn pause_is_acknowledged_before_start() {
 		demand: MediaDemand::new(),
 		stop: stop.clone(),
 		pacing: None,
+		measured_pace_bps: 0,
 		loss_pace: Default::default(),
 		fps: 60,
 		log_stats: false,
@@ -1774,4 +1786,7 @@ fn conventional_frame_pacing_bounds_burst_rate_without_slot_compression() {
 	assert_eq!(pw.frame_pacing().unwrap().burst_bps, 800_000_000);
 	pw.measured_pace_mbps = 950;
 	assert_eq!(pw.frame_pacing().unwrap().burst_bps, 950_000_000);
+	assert_eq!(pw.measured_pace_bps(), 950_000_000);
+	pw.format.codec = VideoCodec::Hevc;
+	assert_eq!(pw.measured_pace_bps(), 0);
 }

@@ -1496,16 +1496,19 @@ mod enet {
 
 		client.disconnect().await;
 		client.pump(Duration::from_millis(50)).await;
+		let left = server.presence();
 		assert_eq!(
-			server.presence(),
+			left,
 			ClientPresence {
 				generation: AuthorizationGeneration::new(1),
 				attached: false,
 				was_attached: true,
+				left_at: left.left_at,
 				..Default::default()
 			},
 			"a disconnect retains a detached session"
 		);
+		assert!(left.left_at.is_some());
 
 		server.resume(AuthorizationGeneration::new(2), NEW_KEY);
 		let mut resumed = server.connect().await;

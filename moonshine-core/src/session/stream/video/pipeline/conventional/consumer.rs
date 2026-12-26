@@ -46,8 +46,9 @@ pub(in crate::session::stream::video::pipeline) struct FrameContext {
 	/// Pre-encode latency breakdown measured on the encoding thread.
 	pub(super) channel_wait: Duration,
 	pub(super) import: Duration,
+	/// The conversion alone. [`FrameStats::convert`] also includes `slot_wait`.
 	pub(super) convert: Duration,
-	/// Part of `convert` spent waiting for the encoder's input slot.
+	/// Time spent waiting for the encoder's input slot before the conversion.
 	pub(super) slot_wait: Duration,
 	/// Frames outstanding at submission, including this one.
 	pub(super) outstanding: u8,
@@ -296,7 +297,7 @@ impl PacketConsumer {
 			content_time: context.new_content.then_some(context.source_time),
 			channel_wait: context.channel_wait,
 			import: context.import,
-			convert: context.convert,
+			convert: context.convert + context.slot_wait,
 			slot_wait: context.slot_wait,
 			outstanding: context.outstanding,
 			submit: context.submit,

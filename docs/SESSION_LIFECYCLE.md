@@ -191,6 +191,8 @@ how long it waits (`[stream].close_after_disconnect_secs`, `manager/away.rs`): t
 wait starts when a client that streamed leaves, starts again with each `/resume`,
 and ends when a client owns the control stream. A session nobody streamed yet is
 not limited. Expiry is an ordinary teardown with the reason `client_stayed_away`.
+This wait and Desktop Mode's grace count from `ClientPresence::left_at`: their tasks
+see only the newest presence, which may skip a client that came and went at once.
 
 The manager's lifecycle is explicit; absence of state never means idle:
 

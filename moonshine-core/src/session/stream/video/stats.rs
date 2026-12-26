@@ -51,7 +51,7 @@ pub struct FrameStats {
 	pub channel_wait: std::time::Duration,
 	/// Time spent importing the DMA-BUF into Vulkan.
 	pub import: std::time::Duration,
-	/// Time spent on GPU color conversion.
+	/// Time spent on GPU color conversion, `slot_wait` included.
 	pub convert: std::time::Duration,
 	/// Part of `convert` spent waiting for the encoder's input slot, i.e. for
 	/// the readback of the frame submitted two encodes earlier.
