@@ -107,8 +107,8 @@ gamepad_emulation = "dualsense_edge"
 gamepad_sony_transport = "usb"
 ```
 
-For local verification use `moonshine-pad-test --kind dualshock4-usb`,
-`dualsense-usb` or `dualsense-edge-usb`. Compare launch, hotplug and reconnect,
+For local verification use [`moonshine-pad-test`](#drive-a-virtual-pad-without-a-client)
+with `--kind dualshock4-usb`, `dualsense-usb` or `dualsense-edge-usb`. Compare launch, hotplug and reconnect,
 including touchpad, motion, LED, rumble, and adaptive triggers on supported clients.
 For Windows-side enumeration and notifications through Wine or Proton, use the
 [Lutris controller hotplug probe](../examples/controller-hotplug/README.md).
@@ -442,8 +442,42 @@ sandbox tags and that every pad's thread is joined on destruction:
 MOONSHINE_TEST_DEVICES=1 cargo test -p moonshine-core gamepad::compatibility_tests -- --ignored --test-threads 1 --nocapture
 ```
 
+### Drive a virtual pad without a client
+
 `moonshine-pad-test --kind <kind>` creates one pad of any model and drives it
-for `evtest`, SDL or Steam checks without a client.
+for `evtest`, SDL or Steam checks. It needs access to `/dev/uhid`.
+
+The pad is tagged like one of a Game Mode session. Where
+`72-pyroshine-isolation.rules` is installed, as with every package, its nodes
+belong to the `pyroshine` group, and programs on your desktop, Steam included,
+cannot open them. Let the user at the seat open the tool's pads until the next
+restart:
+
+1. Add a temporary rule. Its name must sort after the isolation rule and before
+   `73-seat-late.rules`:
+
+   ```sh
+   sudo tee /run/udev/rules.d/72-z-pad-test.rules >/dev/null <<'EOF'
+   SUBSYSTEM=="hidraw", ATTRS{uevent}=="*HID_PHYS=moonshine/moonshine-pad-test/*", TAG+="uaccess"
+   SUBSYSTEM=="input", KERNEL=="event*|js*", ATTRS{uevent}=="*HID_PHYS=moonshine/moonshine-pad-test/*", TAG+="uaccess"
+   EOF
+   sudo udevadm control --reload
+   ```
+
+2. Start the tool without `--session`: the rule matches only its default session
+   name, so the pads of real sessions stay isolated. For example, press the first
+   paddle once a second:
+
+   ```sh
+   cargo run -p moonshine-tools --bin moonshine-pad-test -- --kind dualsense-edge --buttons 0x10000 --seconds 60
+   ```
+
+3. Remove the rule when you are done:
+
+   ```sh
+   sudo rm /run/udev/rules.d/72-z-pad-test.rules
+   sudo udevadm control --reload
+   ```
 
 ### Physical and Steam acceptance
 

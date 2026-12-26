@@ -91,7 +91,8 @@ suppression and the report offsets. Gamepad tests cover standard/Edge/unknown
 metadata, emulation policy, high-bit packet decoding and preservation/release of
 Edge bits through hold-to-Home timers. With `/dev/uhid` access,
 `moonshine-pad-test --kind dualsense-edge` creates the device for `evtest` and
-Steam checks.
+Steam checks. On an installed host both need a
+[temporary rule](NATIVE_CONTROLLERS.md#drive-a-virtual-pad-without-a-client) to open it.
 
 ### Physical and Steam acceptance procedure
 
