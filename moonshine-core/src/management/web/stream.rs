@@ -312,7 +312,15 @@ pub(crate) fn serve(
 		epoch: Instant::now(),
 	});
 	let endpoint = Arc::new(
-		Endpoint::server(server_config(address, identity))
+		bind(address)
+			.and_then(|socket| {
+				Endpoint::server(
+					ServerConfig::builder()
+						.with_bind_socket(socket)
+						.with_custom_transport(identity, transport_config())
+						.build(),
+				)
+			})
 			.map_err(|e| format!("cannot listen for browser streams on udp://{address}: {e}"))?,
 	);
 	tracing::info!("Web management listening for browser streams on udp://{address}");
@@ -332,7 +340,12 @@ pub(crate) fn serve(
 					},
 				};
 				let hash = hash(&identity);
-				if let Err(e) = endpoint.reload_config(server_config(address, identity), false) {
+				// The endpoint keeps its socket; the address is not used.
+				let config = ServerConfig::builder()
+					.with_bind_address(address)
+					.with_custom_transport(identity, transport_config())
+					.build();
+				if let Err(e) = endpoint.reload_config(config, false) {
 					tracing::warn!("Failed to replace the browser streaming certificate: {e}");
 					continue;
 				}
@@ -355,7 +368,17 @@ fn hash(identity: &Identity) -> Vec<u8> {
 	identity.certificate_chain().as_slice()[0].hash().as_ref().to_vec()
 }
 
-fn server_config(address: SocketAddr, identity: Identity) -> ServerConfig {
+/// The UDP socket for browser streams. Like the page's listener, it may be
+/// bound before the host has the address.
+pub(super) fn bind(address: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+	use socket2::{Domain, Protocol, Socket, Type};
+	let socket = Socket::new(Domain::for_address(address), Type::DGRAM, Some(Protocol::UDP))?;
+	super::bind_early(&socket, address)?;
+	socket.set_nonblocking(true)?;
+	Ok(socket.into())
+}
+
+fn transport_config() -> wtransport::config::QuicTransportConfig {
 	let mut transport = wtransport::config::QuicTransportConfig::default();
 	transport.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
 	transport.datagram_receive_buffer_size(Some(256 * 1024));
@@ -368,10 +391,7 @@ fn server_config(address: SocketAddr, identity: Identity) -> ServerConfig {
 	// was faster on a LAN. Quinn marks its BBR as experimental. The stream's rate is a floor under
 	// its window (see `congestion`): its ProbeRTT phase stalled high bitrates every 10 seconds.
 	transport.congestion_controller_factory(Arc::new(StreamControllerFactory::default()));
-	ServerConfig::builder()
-		.with_bind_address(address)
-		.with_custom_transport(identity, transport)
-		.build()
+	transport
 }
 
 async fn accept(
